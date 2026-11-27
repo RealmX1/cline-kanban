@@ -3549,9 +3549,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				};
 			}
 		},
-		getTerminalAgentModelSelectionOptions: async (_workspaceScope, input) => {
+		getTerminalAgentModelSelectionOptions: async (workspaceScope, input) => {
 			const body = parseTerminalAgentModelSelectionOptionsRequest(input);
-			return await getTerminalAgentModelSelectionOptions(body.agentId);
+			return await getTerminalAgentModelSelectionOptions(
+				body.agentId,
+				body.includeCodexStartupPreview ? workspaceScope?.workspacePath : undefined,
+			);
 		},
 		getAvailableAgentSessions: async (workspaceScope, input) => {
 			if (!workspaceScope) {

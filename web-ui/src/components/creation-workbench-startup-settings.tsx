@@ -38,6 +38,7 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 		active: props.active,
 		workspaceId: props.workspaceId,
 		agentId: props.agentId,
+		includeCodexStartupPreview: Boolean(props.onCodexReasoningEffortOverrideChange),
 		agents: props.agents,
 		selectableAgentIds: props.selectableAgentIds,
 		defaultAgentId: props.defaultAgentId,
@@ -51,6 +52,8 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 				: undefined,
 		override: props.codexReasoningEffortOverride,
 		catalog: picker.terminalAgentModelCatalog,
+		codexStartupPreview: picker.codexStartupPreview,
+		startInPlanMode: props.startInPlanMode,
 		catalogWarning: picker.terminalAgentModelCatalogWarning,
 		catalogIsLoading: picker.isLoadingTerminalAgentModels,
 	});

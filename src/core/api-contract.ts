@@ -4644,6 +4644,7 @@ export type RuntimeTaskSessionStartRequest = z.infer<typeof runtimeTaskSessionSt
 
 export const runtimeTerminalAgentModelSelectionOptionsRequestSchema = z.object({
 	agentId: runtimeTerminalAgentModelSelectionAgentIdSchema,
+	includeCodexStartupPreview: z.boolean().optional(),
 });
 export type RuntimeTerminalAgentModelSelectionOptionsRequest = z.infer<
 	typeof runtimeTerminalAgentModelSelectionOptionsRequestSchema
@@ -4683,6 +4684,13 @@ export const runtimeTerminalAgentModelSelectionOptionsResponseSchema = z.object(
 	defaultModelId: z.string().nullable(),
 	defaultLabel: z.string(),
 	options: z.array(runtimeTerminalAgentModelSelectionOptionSchema),
+	codexStartupPreview: z
+		.object({
+			configuredModelId: z.string().nullable(),
+			normalModeReasoningEffort: z.string().nullable(),
+			planModeReasoningEffort: z.string(),
+		})
+		.optional(),
 	warning: z.string().optional(),
 });
 export type RuntimeTerminalAgentModelSelectionOptionsResponse = z.infer<
