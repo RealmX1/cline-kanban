@@ -11,6 +11,7 @@ import {
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
 } from "./paired-peer-kanban-instance-store";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "./peer-kanban-instance-access-json-document-store";
+import { performPeerKanbanInstanceIngressHandshakeAsAccessor } from "./peer-kanban-instance-access-local-administration";
 import {
 	classifyPeerKanbanInstanceIngressRequestFailure,
 	createPeerKanbanInstanceIngressTrpcClient,
@@ -76,10 +77,14 @@ export async function readPeerKanbanInstanceProjectCatalog(
 	record: PairedPeerKanbanInstanceRecordWithAccessToken,
 ): Promise<PeerKanbanInstanceProjectCatalog> {
 	const { accessToken: _accessToken, ...peer } = record;
+	// 与目录同时握手一次，拿所属实例此刻给的档位与「接收新任务」开关（界面据此决定能不能在它的项目里建卡）。
+	// 握手在所属实例那边不写盘（绑定关系不变时）；握手失败不影响目录本身。
+	const handshake = performPeerKanbanInstanceIngressHandshakeAsAccessor(record).catch(() => null);
 	try {
 		const response = await createPeerKanbanInstanceIngressTrpcClient(record, {
 			requestTimeoutMs: PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS,
 		}).projects.list.query();
+		const handshakeResponse = await handshake;
 		const projects = qualifyProjectSummariesFromOwningKanbanInstance(
 			response.projects,
 			record.persistentKanbanInstanceId,
@@ -100,9 +105,16 @@ export async function readPeerKanbanInstanceProjectCatalog(
 			reachability: { status: "reachable" },
 			lastSuccessfulReadAtEpochMs: capturedAtEpochMs,
 			projectsAreFromLastSuccessfulRead: false,
+			owningInstanceAdvertisedAccess: handshakeResponse
+				? {
+						grantedPermissionLevel: handshakeResponse.grantedPermissionLevel,
+						acceptsNewTasksFromPeerInstances: handshakeResponse.acceptsNewTasksFromPeerInstances,
+					}
+				: null,
 			projects,
 		};
 	} catch (error) {
+		await handshake;
 		const failure = classifyPeerKanbanInstanceIngressRequestFailure(error);
 		const snapshot = await readCatalogSnapshot(record.persistentKanbanInstanceId);
 		return {
@@ -110,6 +122,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 			reachability: { status: failure.kind, message: failure.message },
 			lastSuccessfulReadAtEpochMs: snapshot?.capturedAtEpochMs ?? null,
 			projectsAreFromLastSuccessfulRead: snapshot !== null,
+			owningInstanceAdvertisedAccess: null,
 			projects: snapshot?.projects ?? [],
 		};
 	}

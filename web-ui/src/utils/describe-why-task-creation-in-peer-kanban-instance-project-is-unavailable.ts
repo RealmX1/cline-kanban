@@ -1,0 +1,31 @@
+import type { RuntimeProjectSummary } from "@/runtime/types";
+
+// 能不能从本页在另一台已配对设备的项目里建卡。依据是本机最近一次读到的所属实例状态（握手报的档位与「接收新任务」开关）；
+// 未知（null）时放行，交给所属实例在受理时判定——它的拒绝会原样显示。本机项目一律返回 null。
+export function describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(
+	project: Pick<RuntimeProjectSummary, "availability" | "owningPeerKanbanInstance"> | null | undefined,
+): string | null {
+	const owner = project?.owningPeerKanbanInstance;
+	if (!project || !owner) return null;
+	if (project.availability.status !== "available" || owner.reachabilityStatus !== "reachable") {
+		return `「${owner.displayName}」当前读不到，暂时不能在它的项目里建卡。`;
+	}
+	if (owner.grantedPermissionLevel === "read") {
+		return `「${owner.displayName}」给本机的是只读权限（read），不能在它的项目里建卡；需要在那台设备上把授权调到 operate 或以上。`;
+	}
+	if (owner.acceptsNewTasksFromPeerInstances === false) {
+		return `「${owner.displayName}」当前不接收其他设备的新任务；需要在那台设备上运行 kanban instance settings --accepts-new-tasks true。`;
+	}
+	return null;
+}
+
+// 两个项目是否在同一个实例上（都在本机，或都属于同一台已配对设备）。把任务挪到另一个实例的项目永远不经对端通道。
+export function areProjectsOnTheSameKanbanInstance(
+	left: Pick<RuntimeProjectSummary, "owningPeerKanbanInstance"> | null | undefined,
+	right: Pick<RuntimeProjectSummary, "owningPeerKanbanInstance"> | null | undefined,
+): boolean {
+	return (
+		(left?.owningPeerKanbanInstance?.persistentKanbanInstanceId ?? null) ===
+		(right?.owningPeerKanbanInstance?.persistentKanbanInstanceId ?? null)
+	);
+}

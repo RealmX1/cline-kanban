@@ -67,7 +67,7 @@ import type {
 	TaskEditorSubmitOptions,
 	TaskImage,
 } from "@/types";
-import { resolveTaskAutoReviewMode } from "@/types";
+import { resolveTaskAutoReviewMode, TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE } from "@/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 import { useDebouncedEffect } from "@/utils/react-use";
 
@@ -1762,6 +1762,37 @@ export function useTaskEditor({
 			// 留空与省略同义：两者都走「先推导、再异步回填 AI 名字」。
 			const explicitTaskName = (options?.taskNameOverride ?? newTaskName).trim();
 			const title = explicitTaskName || deriveTaskTitleFromPrompt(prompt);
+			if (options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation) {
+				const effectiveAgentId = newTaskAgentId ?? taskCreationDefaultAgentId ?? undefined;
+				// 模型覆盖只在它属于实际会跑的 agent 时随请求带过去；所属实例再按自己的 agent 解析。
+				const modelId =
+					newTaskTerminalAgentModelOverrideSettings?.agentId === effectiveAgentId
+						? newTaskTerminalAgentModelOverrideSettings?.modelId
+						: undefined;
+				options.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation({
+					title,
+					taskDescription: options?.taskDescriptionOverride ?? newTaskDescription,
+					backlogTaskStartReadinessConditionsText:
+						options?.backlogTaskStartReadinessConditionsTextOverride ??
+						newBacklogTaskStartReadinessConditionsText,
+					prompt,
+					baseRef,
+					startInPlanMode: newTaskStartInPlanMode,
+					taskAgentPermissionMode: newTaskAgentPermissionMode,
+					autoReviewEnabled: newTaskAutoReviewEnabled,
+					autoReviewMode: newTaskAutoReviewMode,
+					agentId: newTaskAgentId,
+					modelId,
+					worktreeMode: newTaskWorktreeMode,
+					fieldsNotTransferableToOwningInstance: [
+						newTaskImages.length > 0 ? "图片" : null,
+						newTaskAgentSessionInitialization ? "复用本机的 agent 会话" : null,
+						newTaskCodexReasoningEffortOverride !== undefined ? "Codex 推理强度" : null,
+						newTaskConversationMode !== "operational" ? "对话模式" : null,
+					].filter((label): label is string => label !== null),
+				});
+				return TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE;
+			}
 			if (options?.delegateNewTaskCardPersistenceToRuntimeCreationSubmission) {
 				const workspaceId = options.targetWorkspaceIdOverride ?? taskCreationTargetWorkspaceId;
 				const taskId = takeRuntimeAllocatedTaskIdsForNewTaskCardsOrExplainWhyTaskCreationIsBlocked(

@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { runtimeProjectSummarySchema } from "./api-contract";
-import { pairedPeerKanbanInstanceSummarySchema } from "./peer-kanban-instance-access-contract";
+import {
+	pairedPeerKanbanInstanceSummarySchema,
+	peerKanbanInstanceAccessPermissionLevelSchema,
+} from "./peer-kanban-instance-access-contract";
 
 // 聚合方看到的「某个已配对实例上有哪些项目」。项目 ID 一律是带实例限定的 ID。
 // 对端离线或拒绝访问时不报错：给出原因，并附上上次成功读取的结果与读取时间，由界面和 CLI 标成旧数据。
@@ -21,6 +24,14 @@ export const peerKanbanInstanceProjectCatalogSchema = z.object({
 	lastSuccessfulReadAtEpochMs: z.number().nullable(),
 	// true：projects 来自上次成功读取的落盘快照，不是这次读到的。
 	projectsAreFromLastSuccessfulRead: z.boolean(),
+	// 这次读取时所属实例在握手里报的档位与「接收新任务」开关；握手没成功（或对端读不到）时为 null。
+	owningInstanceAdvertisedAccess: z
+		.object({
+			grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
+			acceptsNewTasksFromPeerInstances: z.boolean(),
+		})
+		.nullable()
+		.default(null),
 	projects: z.array(runtimeProjectSummarySchema),
 });
 export type PeerKanbanInstanceProjectCatalog = z.infer<typeof peerKanbanInstanceProjectCatalogSchema>;

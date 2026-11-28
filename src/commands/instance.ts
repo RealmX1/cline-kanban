@@ -153,6 +153,8 @@ export function registerInstanceCommand(program: Command) {
 						reachability: catalog.reachability,
 						lastSuccessfulReadAtEpochMs: catalog.lastSuccessfulReadAtEpochMs,
 						projectsAreFromLastSuccessfulRead: catalog.projectsAreFromLastSuccessfulRead,
+						// 这次读取时所属实例给本实例的档位与「接收新任务」开关；握手没成功时为 null。
+						owningInstanceAdvertisedAccess: catalog.owningInstanceAdvertisedAccess,
 						projects: catalog.projects.map((project) => ({
 							qualifiedWorkspaceId: project.id,
 							workspaceIdOnOwningInstance: project.id.slice(project.id.indexOf("~") + 1),

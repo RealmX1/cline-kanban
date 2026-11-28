@@ -53,7 +53,35 @@ export type TaskCommentEntry = RuntimeTaskCommentEntry;
  * 这一刻才有意义，没必要常驻在 App 根节点）。**留空与省略是同一件事**——都表示「用描述自动推导标题」，
  * 处理方据此还会去异步取一个 AI 名字回填。
  */
+/**
+ * 在另一台已配对设备的项目里建卡时，编辑器交给所属实例的字段。所属实例自己分配任务号、解析有效设置。
+ * `fieldsNotTransferableToOwningInstance` 列出用户填了、但所属实例收不下的设置（图片、本机会话等），
+ * 调用方据此拒绝提交并说明，而不是悄悄丢掉。
+ */
+export interface NewTaskFieldsForOwningPeerKanbanInstanceCreation {
+	title: string;
+	taskDescription: string;
+	backlogTaskStartReadinessConditionsText: string;
+	prompt: string;
+	baseRef: string;
+	startInPlanMode: boolean;
+	taskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
+	autoReviewEnabled: boolean;
+	autoReviewMode: RuntimeTaskAutoReviewMode;
+	agentId?: RuntimeAgentId;
+	modelId?: string;
+	worktreeMode: RuntimeTaskWorktreeMode;
+	fieldsNotTransferableToOwningInstance: string[];
+}
+
+// handleCreateTask 在只收集字段、不分配本机任务号时返回的占位值：任务号由所属实例分配。
+export const TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE = "task-id-to-be-assigned-by-owning-peer-instance";
+
 export interface TaskEditorSubmitOptions {
+	// 给了就只收集字段交给回调，不分配本机任务号、不改本页看板、不复位表单。
+	onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation?: (
+		fields: NewTaskFieldsForOwningPeerKanbanInstanceCreation,
+	) => void;
 	delegateNewTaskCardPersistenceToRuntimeCreationSubmission?: boolean;
 	onTaskPersistenceRequested?: (persistence: Promise<boolean>) => void;
 	targetWorkspaceIdOverride?: string;

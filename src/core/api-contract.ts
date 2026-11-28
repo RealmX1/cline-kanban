@@ -2605,6 +2605,10 @@ export const runtimeProjectSummarySchema = z.object({
 			reachabilityStatus: z.enum(["reachable", "unreachable", "access_denied", "peer_reported_error"]),
 			// 最近一次从该实例成功读到项目目录的时间；不可达时列出的项目就是那一次读到的。
 			lastSuccessfulReadAtEpochMs: z.number().nullable(),
+			// 所属实例在最近一次握手里报的：给本实例的档位（与 PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS 一致）、
+			// 是否接收其他实例的新任务。不可达或握手没成功时为 null（未知，由所属实例在受理时判定）。
+			grantedPermissionLevel: z.enum(["read", "operate", "act_as_user"]).nullable().optional(),
+			acceptsNewTasksFromPeerInstances: z.boolean().nullable().optional(),
 		})
 		.optional(),
 });

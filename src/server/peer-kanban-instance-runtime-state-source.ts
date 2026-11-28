@@ -66,6 +66,9 @@ function toProjectSummaries(catalog: PeerKanbanInstanceProjectCatalog): RuntimeP
 		displayName: catalog.peer.displayName,
 		reachabilityStatus: catalog.reachability.status,
 		lastSuccessfulReadAtEpochMs: catalog.lastSuccessfulReadAtEpochMs,
+		grantedPermissionLevel: catalog.owningInstanceAdvertisedAccess?.grantedPermissionLevel ?? null,
+		acceptsNewTasksFromPeerInstances:
+			catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
 	};
 	return catalog.projects.map((project) => ({
 		...project,
@@ -179,6 +182,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 			...known,
 			reachability: { status: failure.kind, message: failure.message },
 			projectsAreFromLastSuccessfulRead: true,
+			owningInstanceAdvertisedAccess: null,
 		});
 		scheduleCatalogRetry(peerId);
 		recomputeAndNotifyIfChanged();

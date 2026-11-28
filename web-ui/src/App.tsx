@@ -147,6 +147,10 @@ import {
 } from "@/stores/workspace-metadata-store";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
 import type { BoardCard, BoardData } from "@/types";
+import {
+	areProjectsOnTheSameKanbanInstance,
+	describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable,
+} from "@/utils/describe-why-task-creation-in-peer-kanban-instance-project-is-unavailable";
 
 function BindTaskNavigationToFloatingFormWindowHost({
 	onHostChanged,
@@ -890,23 +894,24 @@ export default function App(): ReactElement {
 
 	// 活跃编辑会话已经固定来源与卡片快照；背景导航只切换看板，不关闭或重铺编辑器。
 
-	// 跨实例统一看板：在其他已配对设备的项目里建卡，目前由所属实例经 CLI 受理（它解析自己的仓库与默认设置，
-	// 并按幂等键只建一次）。界面的建卡流程绑定本机的页面授权与关系写入，这里对远端项目明确拦下并说明去处，
+	// 跨实例统一看板：在其他已配对设备的项目里建卡由所属实例受理（编辑器把字段交给它，它分配任务号、解析自己的默认设置，
+	// 并按幂等键只建一次）。所属实例读不到、只给了只读权限、或关着「接收新任务」时，在打开编辑器之前说明原因，
 	// 而不是让提交在半途失败。
-	const refuseTaskCreationInProjectOfAnotherKanbanInstance = useCallback((workspaceId: string | null): boolean => {
-		if (!workspaceId || !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)) return false;
-		showAppToast(
-			{
-				intent: "warning",
-				icon: "warning-sign",
-				message:
-					"这个项目在另一台设备上，界面暂不支持在其中建卡。请用 CLI：kanban task create --instance <设备> --project <项目> --idempotency-key <键> …",
-				timeout: 9000,
-			},
-			"task-creation-in-peer-kanban-instance-project-unsupported",
-		);
-		return true;
-	}, []);
+	const refuseTaskCreationInProjectOfAnotherKanbanInstance = useCallback(
+		(workspaceId: string | null): boolean => {
+			if (!workspaceId || !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)) return false;
+			const reason = describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(
+				projects.find((project) => project.id === workspaceId),
+			);
+			if (!reason) return false;
+			showAppToast(
+				{ intent: "warning", icon: "warning-sign", message: reason, timeout: 9000 },
+				"task-creation-in-peer-kanban-instance-project-unavailable",
+			);
+			return true;
+		},
+		[projects],
+	);
 	const handleOpenCreateTask = useCallback(() => {
 		if (refuseTaskCreationInProjectOfAnotherKanbanInstance(currentProjectId)) return;
 		openCreateTaskEditorWithoutPeerKanbanInstanceGate();
@@ -965,12 +970,24 @@ export default function App(): ReactElement {
 	const taskCreationTargetProjectFieldOfTaskEditorDialog = useMemo((): TaskCreationTargetProjectField | undefined => {
 		return {
 			taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
+			// 建卡：本机项目，加上此刻能受理新任务的其他设备的项目。编辑：只列与任务同一实例的项目——
+			// 把任务挪到另一个实例永远不经对端通道。
 			selectableProjects: projects
 				.filter((project) => project.availability.status === "available")
+				.filter((project) =>
+					editingTaskId
+						? areProjectsOnTheSameKanbanInstance(
+								project,
+								projects.find((candidate) => candidate.id === editTaskWorkspaceId),
+							)
+						: describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(project) === null,
+				)
 				.sort((left, right) => left.name.localeCompare(right.name))
 				.map((project) => ({
 					workspaceId: project.id,
-					projectName: project.name,
+					projectName: project.owningPeerKanbanInstance
+						? `${project.name} · ${project.owningPeerKanbanInstance.displayName}`
+						: project.name,
 					repositoryPath: project.path,
 					visualIdentity: project.visualIdentity,
 				})),
@@ -981,6 +998,7 @@ export default function App(): ReactElement {
 		};
 	}, [
 		editTaskTargetWorkspaceId,
+		editTaskWorkspaceId,
 		editingTaskId,
 		handleSelectEditTaskTargetProject,
 		handleSelectTaskCreationTargetProject,

@@ -424,6 +424,70 @@ describe(
 			const accessorListAfterCreate = await accessor.cli("task", "list", "--project-path", accessor.repositoryPath);
 			expect((accessorListAfterCreate.json as TaskListing).tasks).toHaveLength(1);
 
+			// ── 界面建卡：浏览器经本机转发调用与 CLI 同一个入口（页面 nonce + 限定项目 ID）；目录带着所属实例的开关 ──────
+			type AdvertisedCatalog = {
+				instances: Array<{
+					owningInstanceAdvertisedAccess: {
+						grantedPermissionLevel: string;
+						acceptsNewTasksFromPeerInstances: boolean;
+					} | null;
+				}>;
+			};
+			const advertisedBeforeWebCreate = (await accessor.cli("instance", "projects"))
+				.json as unknown as AdvertisedCatalog;
+			expect(advertisedBeforeWebCreate.instances[0]?.owningInstanceAdvertisedAccess).toEqual({
+				grantedPermissionLevel: "operate",
+				acceptsNewTasksFromPeerInstances: true,
+			});
+			const createFromWebUi = async (idempotencyKey: string) =>
+				(
+					(await (
+						await fetch(
+							`http://127.0.0.1:${accessor.runtimePort}/api/trpc/workspace.createBacklogTaskCardForPeerInstance`,
+							{
+								method: "POST",
+								headers: {
+									"content-type": "application/json",
+									"x-kanban-workspace-id": `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`,
+									"x-kanban-web-ui-page-load-request-origin-nonce": await issueWebUiPageLoadNonce(
+										accessor.runtimePort,
+									),
+								},
+								body: JSON.stringify({
+									idempotencyKey,
+									requested: {
+										title: "界面在所属实例建的卡",
+										prompt: "界面跨实例建卡回归",
+										startInPlanMode: false,
+									},
+								}),
+							},
+						)
+					).json()) as {
+						result?: {
+							data: { ok: boolean; taskId?: string; owningInstanceDoesNotAcceptNewTasks?: boolean };
+						};
+					}
+				).result?.data;
+			const firstWebCreate = await createFromWebUi("web-ui-integration-key-1");
+			expect(firstWebCreate?.ok, JSON.stringify(firstWebCreate)).toBe(true);
+			const retriedWebCreate = await createFromWebUi("web-ui-integration-key-1");
+			expect(retriedWebCreate?.taskId).toBe(firstWebCreate?.taskId);
+			const owningListAfterWebCreate = await owning.cli("task", "list", "--project-path", owning.repositoryPath);
+			expect(
+				(owningListAfterWebCreate.json as TaskListing).tasks.filter(
+					(task) => task.title === "界面在所属实例建的卡",
+				),
+			).toHaveLength(1);
+			await owning.cli("instance", "settings", "--accepts-new-tasks", "false");
+			const advertisedAfterSwitchOff = (await accessor.cli("instance", "projects"))
+				.json as unknown as AdvertisedCatalog;
+			expect(
+				advertisedAfterSwitchOff.instances[0]?.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances,
+			).toBe(false);
+			const refusedWebCreate = await createFromWebUi("web-ui-integration-key-2");
+			expect(refusedWebCreate).toMatchObject({ ok: false, owningInstanceDoesNotAcceptNewTasks: true });
+
 			// ── 目录、撤权、离线 ─────────────────────────────────────────────────────────
 			type Catalog = {
 				instances: Array<{

@@ -103,6 +103,16 @@ kanban task create --instance ws-b --project cline-kanban --idempotency-key <键
 
 已配对实例的项目出现在项目列表里，带设备徽标。打开后用的是同一套工作台：看板、卡片详情、会话历史、任务终端。所属实例读不到时，徽标变橙并标明离线或访问被拒，悬停显示上次成功读取时间；打开该项目会看到说明页而不是报错。
 
+### 界面建卡
+
+在远端项目里点新建，或在 All projects 的建卡编辑器里选一个远端项目（项目名后带设备名），提交时编辑器把字段交给所属实例受理：入口与 CLI 的 `task create --instance` 相同（`workspace.createBacklogTaskCardForPeerInstance`，operate 档，另受「接收新任务」开关约束）。
+
+- **任务号与有效设置由所属实例决定**：base ref、默认 agent、权限档等按它自己的仓库与配置解析；模型覆盖只在属于实际会跑的 agent 时随请求带过去。
+- **能选哪些项目**：编辑器只列本机项目，以及此刻能受理新任务的远端项目。依据是目录读取时顺带的握手（`owningInstanceAdvertisedAccess`：所属实例给本实例的档位、是否接收新任务）。所属实例读不到、只给了 `read`、或关着开关时，打开编辑器前就说明原因。状态未知时放行，由所属实例在受理时判定。编辑已有任务时只列同一实例的项目：把任务挪到另一个实例永远不经对端通道。
+- **幂等**：浏览器为每次提交选一个键（`web-ui-<uuid>`），连同输入指纹记在 localStorage。结果未确认时先按原键查，查到就是那张卡；用户再点提交，只要内容没变就沿用同一个键，刷新页面后也一样。收到所属实例的明确答复（建成或拒绝）后忘掉这个键。
+- **创建并启动**：建好后用同一个卡片动作启动所属实例上的那张卡。
+- **不做的**：本机的项目归属分析、任务关系的同时记录（关系记在所属实例的账本里）、AI 起名回填。所属实例收不下的设置（图片、复用本机的 agent 会话、Codex 推理强度、非默认对话模式）明确拒绝并列出，不悄悄丢掉。
+
 ### 所属实例离线时的旧数据
 
 本机缓存「上次读到的远端看板」（`src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store.ts`），所属实例读不到时只读展示：
@@ -116,7 +126,7 @@ kanban task create --instance ws-b --project cline-kanban --idempotency-key <键
 远端项目在界面上有这些限制：
 
 - 看板不做整板保存（每个卡片动作都经所属实例执行）；「在本机打开编辑器」与项目管理动作不提供。
-- **新建任务暂不支持，会提示改用 CLI。**
+- 新建任务见下文「界面建卡」。
 - 文件附件不可用（文件会存在本机，所属设备上的 agent 读不到）；卡片编辑器里的内联图片可以用，侧会话首条消息与待答问题答复里的图片不可用。
 - 发送失败后重发同一条消息会沿用原投递请求标识，所属实例按它去重，不会变成两条。
 - 通知只显示本机的；关系、PDV、可视化面板、findings、文件浏览与下载、跨项目搜索、拆出独立任务、撤销或更正结案、删除工作树、自动续跑与连接重试、终端暂存（Ctrl+S）都只在所属实例上可用。在远端项目里触发它们会得到「这个功能暂不支持其他设备上的项目」的明确拒绝。
@@ -194,7 +204,7 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 
 ## 首版没有做的
 
-- 界面上在远端项目里新建任务（CLI 可以）。界面的建卡流程绑定本机的页面授权与关系写入，需要单独设计对端来源如何进入那条授权记录。
+- 界面建卡时同时记录任务关系、AI 起名回填，以及带图片建卡。
 - 远端 ACP 聊天的实时更新、文件浏览与下载、跨项目搜索的汇总（见「界面」一节的完整列表）。
 - 改了显示名或换了发起方后用同一个键重发消息，会因来源行不同被判为幂等冲突（安全拒绝，不会重复投递）。
 - 跨实例通知：通知只显示本机的。
@@ -208,5 +218,5 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 ## 验证
 
 - 单元测试：`test/runtime/peer-kanban-instance-access/`。其中 `peer-kanban-instance-ingress-procedure-guard.test.ts` 逐个 procedure 验证「持最高档 grant 调用未登记的 procedure 被拒」，新增绕过基座守卫的 procedure 会在这里失败。
-- 双实例集成测试：`test/integration/peer-kanban-instance-access-between-two-isolated-instances.integration.test.ts`。两个各有独立 HOME 与端口的真实 runtime，登记同名项目，覆盖配对、读、降档、写、幂等建卡、撤权、离线。
+- 双实例集成测试：`test/integration/peer-kanban-instance-access-between-two-isolated-instances.integration.test.ts`。两个各有独立 HOME 与端口的真实 runtime，登记同名项目，覆盖配对、读、降档、写、CLI 与界面入口的幂等建卡、「接收新任务」开关、撤权、离线时的旧数据回落与撤权后的缓存删除。
 - 手工验证跨实例功能时，两个实例都必须用独立 HOME（关系账本只追加、写进真实 HOME 删不掉），并清掉继承的 `KANBAN_*` 环境变量——尤其是 `KANBAN_AGENT_SESSION_PTY_HOST_SOCKET_PATH`，否则隔离实例会接到常驻实例的 PTY host。

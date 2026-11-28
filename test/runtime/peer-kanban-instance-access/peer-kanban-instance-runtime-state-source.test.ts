@@ -30,7 +30,12 @@ function trpcResult(response: ServerResponse, data: unknown) {
 	response.end(JSON.stringify({ result: { data } }));
 }
 
-async function startFakeOwningInstance(behavior: { hang: boolean; projectName: string; revoked?: boolean }) {
+async function startFakeOwningInstance(behavior: {
+	hang: boolean;
+	projectName: string;
+	revoked?: boolean;
+	advertised?: { grantedPermissionLevel: string; acceptsNewTasksFromPeerInstances: boolean };
+}) {
 	const requestCountsByPath = new Map<string, number>();
 	const server = createServer((request, response) => {
 		const path = new URL(request.url ?? "/", "http://localhost").pathname.replace("/api/trpc/", "");
@@ -54,6 +59,17 @@ async function startFakeOwningInstance(behavior: { hang: boolean; projectName: s
 						availability: { status: "available" },
 					},
 				],
+			});
+			return;
+		}
+		if (path === "peerInstanceAccess.handshakeWithOwningInstance" && behavior.advertised) {
+			trpcResult(response, {
+				owningPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+				owningDisplayName: behavior.projectName,
+				owningPeerProtocolVersion: 1,
+				owningKanbanRuntimeCodeVersion: "0.0.0",
+				grantId: "grant-aaaaaaaaaaaa",
+				...behavior.advertised,
 			});
 			return;
 		}
@@ -171,5 +187,32 @@ describe("聚合方状态源", () => {
 		});
 		expect(removedPeers).toContain("aaaaaaaaaaaa");
 		expect(recorded).toEqual(["aaaaaaaaaaaa~proj"]);
+	}, 30_000);
+
+	it("目录读取顺带握手：项目摘要带上所属实例给的档位与「接收新任务」开关；握手不成功时为未知", async () => {
+		const home = createTempDir("kanban-peer-state-source-advertised-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const advertising = await startFakeOwningInstance({
+			hang: false,
+			projectName: "advertising",
+			advertised: { grantedPermissionLevel: "operate", acceptsNewTasksFromPeerInstances: false },
+		});
+		const silent = await startFakeOwningInstance({ hang: false, projectName: "silent" });
+		await pair("aaaaaaaaaaaa", "advertising", advertising.url);
+		await pair("cccccccccccc", "silent", silent.url);
+		const source = createPeerKanbanInstanceRuntimeStateSource();
+		await source.refreshProjectCatalogs();
+		const owners = Object.fromEntries(
+			source.listPeerProjectSummaries().map((project) => [project.id, project.owningPeerKanbanInstance]),
+		);
+		expect(owners["aaaaaaaaaaaa~proj"]).toMatchObject({
+			grantedPermissionLevel: "operate",
+			acceptsNewTasksFromPeerInstances: false,
+		});
+		expect(owners["cccccccccccc~proj"]).toMatchObject({
+			grantedPermissionLevel: null,
+			acceptsNewTasksFromPeerInstances: null,
+		});
 	}, 30_000);
 });
