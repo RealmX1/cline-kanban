@@ -218,13 +218,15 @@ describe("跨实例建卡", () => {
 		expect((await cardsOnBoard()).map((card) => card.title)).toEqual(["来访实例建的卡", "来访实例建的卡"]);
 	});
 
-	it("不同来源实例恰好用了同一个键互不影响", async () => {
+	it("不同 grant 的来访方恰好用了同一个键互不影响；自报同一个实例 ID 也抢不到别人的键", async () => {
 		const { create, cardsOnBoard } = await scenario();
 		await updatePeerKanbanInstanceAccessLocalSettings({ acceptsNewTasksFromPeerInstances: true });
 		const fromM2 = await create("creation-key-1");
+		// 幂等键的命名空间是所属实例签发的 grantId，不是来访方握手时自报的实例 ID：
+		// 这里故意让第二个来访方自报与第一个相同的实例 ID。
 		const fromMacMini = await create("creation-key-1", "跨实例建卡回归", {
 			...origin(cardActorOnOrigin),
-			originPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+			peerKanbanInstanceAccessGrantId: "grant-2",
 			originKanbanInstanceDisplayName: "Mac mini",
 		});
 		expect(fromMacMini).toMatchObject({ ok: true, createdByEarlierRequestWithSameIdempotencyKey: false });

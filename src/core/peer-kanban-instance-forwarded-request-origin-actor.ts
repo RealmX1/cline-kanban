@@ -5,7 +5,8 @@
 export const KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME =
 	"x-kanban-peer-instance-forwarded-request-origin-actor";
 
-const MAXIMUM_ENCODED_FORWARDED_ACTOR_HEADER_LENGTH = 16 * 1024;
+// 远小于 Node 默认的请求头总上限（16KB）：这个头只是众多请求头之一，贴着总上限会让所属实例直接回 431。
+const MAXIMUM_ENCODED_FORWARDED_ACTOR_HEADER_LENGTH = 4 * 1024;
 
 export function encodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue(actor: unknown): string | null {
 	const encoded = Buffer.from(JSON.stringify(actor ?? null), "utf8").toString("base64url");

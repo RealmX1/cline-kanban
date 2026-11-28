@@ -1,6 +1,10 @@
 import type { IncomingMessage } from "node:http";
 import { connect as connectTcp, type Socket } from "node:net";
 import { connect as connectTls } from "node:tls";
+import {
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
+} from "../core/peer-kanban-instance-access-contract";
 import type { PeerKanbanInstanceQualifiedWorkspaceIdParts } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { findPairedPeerKanbanInstanceRecordWithAccessToken } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { buildPeerKanbanInstanceIngressAuthorizationHeaderValue } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
@@ -53,6 +57,7 @@ export async function forwardTerminalWebSocketUpgradeToOwningPeerKanbanInstance(
 			return value ? [`${name}: ${value}`] : [];
 		}),
 		`Authorization: ${buildPeerKanbanInstanceIngressAuthorizationHeaderValue(peer.accessToken)}`,
+		`${PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME}: ${PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION}`,
 	];
 
 	let piped = false;

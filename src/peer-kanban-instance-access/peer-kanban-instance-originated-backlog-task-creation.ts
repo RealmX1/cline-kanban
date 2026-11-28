@@ -108,7 +108,8 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 	const requested = request.requested;
 	if (requested.prompt.trim().length === 0) return { ok: false, error: "task prompt cannot be empty." };
 
-	const owningInstanceLedgerIdempotencyKey = `peer:${origin.originPersistentKanbanInstanceId}:${request.idempotencyKey.trim()}`;
+	// 命名空间用 grantId（本实例签发、来访方无法自选），不用来访方握手时自报的实例 ID。
+	const owningInstanceLedgerIdempotencyKey = `peer:${origin.peerKanbanInstanceAccessGrantId}:${request.idempotencyKey.trim()}`;
 	const requestFingerprint = fingerprintOf(requested);
 	const journal = journalStoreFor(scope.workspaceId);
 

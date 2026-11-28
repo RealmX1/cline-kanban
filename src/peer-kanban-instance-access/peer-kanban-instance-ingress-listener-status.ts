@@ -27,3 +27,16 @@ export function registerPeerKanbanInstanceIngressListenerReconciliation(
 export async function reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings(): Promise<void> {
 	await reconcileIngressListenerWithPersistedSettings?.();
 }
+
+// grant 被撤销或降档后，让入口立即断开那些已不被允许的长连接（终端）。同样由 runtime server 登记。
+let disconnectLiveConnectionsNoLongerPermittedByTheirGrant: (() => Promise<unknown>) | null = null;
+
+export function registerPeerKanbanInstanceLiveConnectionGrantEnforcement(
+	enforce: (() => Promise<unknown>) | null,
+): void {
+	disconnectLiveConnectionsNoLongerPermittedByTheirGrant = enforce;
+}
+
+export async function enforceCurrentGrantsOnLivePeerKanbanInstanceConnections(): Promise<void> {
+	await disconnectLiveConnectionsNoLongerPermittedByTheirGrant?.();
+}

@@ -4,6 +4,10 @@ import { getHTTPStatusCodeFromError } from "@trpc/server/http";
 import { TRPC_ERROR_CODES_BY_KEY } from "@trpc/server/rpc";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../core/kanban-web-ui-page-load-request-origin-nonce";
 import {
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
+} from "../core/peer-kanban-instance-access-contract";
+import {
 	encodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue,
 	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
@@ -19,10 +23,7 @@ import {
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
-import {
-	buildPeerKanbanInstanceIngressAuthorizationHeaderValue,
-	PEER_KANBAN_INSTANCE_INGRESS_DEFAULT_REQUEST_TIMEOUT_MS,
-} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import { buildPeerKanbanInstanceIngressAuthorizationHeaderValue } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
 
 // 聚合方的 tRPC 转发：浏览器与 CLI 带着限定项目 ID（<实例>~<workspaceId>）发来的请求，由本机 runtime 代为
 // 发往所属实例的对端入口，再把响应交还。所属实例保存权威状态并执行写操作，本机不解释业务内容。
@@ -33,9 +34,39 @@ import {
 // - 页面 nonce 在本机校验；本机不认识的 nonce 按与本机请求相同的方式拒绝，让页面重取后重试。
 //   nonce 与 CLI 声明头都不随请求发往所属实例（它们只在本机有意义）。
 // - 请求里的项目 ID 限定 → 裸；属于别的实例或本机的 ID 直接拒绝。响应里的项目 ID 裸 → 限定。
-// 只对读请求（GET）在连接失败时自动重试一次；写请求结果不明时不重发，由调用方按原幂等键向所属实例对账。
+// 只有读请求（GET）、且只在连接没能建立时，自动重试一次；超时不重试。写请求结果不明时不重发，
+// 明确报「结果未确认」，由调用方按原幂等键向所属实例对账。
 
 const MAXIMUM_FORWARDED_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
+// 两个超时都短于本机 CLI 自己的 tRPC 预算（28 秒）：让调用方先拿到这里给出的明确结论，
+// 而不是先被自己的超时打断、只剩一句笼统的 aborted。
+const FORWARDED_READ_REQUEST_TIMEOUT_MS = 12_000;
+const FORWARDED_WRITE_REQUEST_TIMEOUT_MS = 25_000;
+
+const CONNECTION_ESTABLISHMENT_FAILURE_CODES = new Set([
+	"ECONNREFUSED",
+	"ECONNRESET",
+	"ENOTFOUND",
+	"EAI_AGAIN",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function isConnectionEstablishmentFailure(error: unknown): boolean {
+	let current: unknown = error;
+	for (let depth = 0; depth < 6 && current !== null && typeof current === "object"; depth += 1) {
+		const code = (current as { code?: unknown }).code;
+		if (typeof code === "string" && CONNECTION_ESTABLISHMENT_FAILURE_CODES.has(code)) return true;
+		current = (current as { cause?: unknown }).cause;
+	}
+	return false;
+}
+
+function isRequestTimeoutError(error: unknown): boolean {
+	const name = typeof error === "object" && error !== null ? (error as { name?: unknown }).name : null;
+	return name === "TimeoutError" || name === "AbortError";
+}
 const TRPC_PATH_PREFIX = "/api/trpc/";
 
 type ForwardingRejectionCode = keyof typeof TRPC_ERROR_CODES_BY_KEY;
@@ -189,11 +220,16 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 						);
 		}
 
+		const requestTimeoutMs =
+			method === "GET" ? FORWARDED_READ_REQUEST_TIMEOUT_MS : FORWARDED_WRITE_REQUEST_TIMEOUT_MS;
 		const sendToOwningInstance = async () =>
 			await (dependencies.fetchFromOwningInstance ?? fetch)(upstreamUrl, {
 				method,
 				headers: {
 					authorization: buildPeerKanbanInstanceIngressAuthorizationHeaderValue(peer.accessToken),
+					[PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME]: String(
+						PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+					),
 					"x-kanban-workspace-id": target.workspaceId,
 					// 响应要在本机改写后再交给本机的压缩层，上游不要压缩。
 					"accept-encoding": "identity",
@@ -206,23 +242,39 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 							}),
 				},
 				body: upstreamBody,
-				signal: AbortSignal.timeout(PEER_KANBAN_INSTANCE_INGRESS_DEFAULT_REQUEST_TIMEOUT_MS),
+				signal: AbortSignal.timeout(requestTimeoutMs),
 			});
+		// 写请求一旦发出，任何失败都只能报「结果未确认」：所属实例可能已经执行。
+		const rejectUnconfirmedWrite = (whatHappened: string) =>
+			reject(
+				"BAD_GATEWAY",
+				`${whatHappened}，这次写操作的结果未确认：所属实例「${peer.displayName}」可能已经执行。请重新读取它的状态后再决定是否重试。`,
+			);
 
 		let upstreamResponse: Response;
 		try {
 			upstreamResponse = await sendToOwningInstance();
 		} catch (firstError) {
 			if (method !== "GET") {
+				return rejectUnconfirmedWrite(
+					isRequestTimeoutError(firstError)
+						? `所属实例在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答`
+						: "与所属实例的连接中断",
+				);
+			}
+			// 读请求只在「连接没能建立」时重试一次。超时不重试：对端慢的时候重试只会让它的负载翻倍，
+			// 也会超出调用方自己的等待预算。
+			if (!isConnectionEstablishmentFailure(firstError)) {
 				return reject(
-					"BAD_GATEWAY",
-					`与所属实例「${peer.displayName}」的连接中断，这次写操作的结果未确认；请重新读取所属实例的状态后再决定是否重试。`,
+					isRequestTimeoutError(firstError) ? "GATEWAY_TIMEOUT" : "SERVICE_UNAVAILABLE",
+					isRequestTimeoutError(firstError)
+						? `所属实例「${peer.displayName}」在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答。`
+						: `所属实例「${peer.displayName}」当前不可达。`,
 				);
 			}
 			try {
 				upstreamResponse = await sendToOwningInstance();
 			} catch {
-				void firstError;
 				return reject("SERVICE_UNAVAILABLE", `所属实例「${peer.displayName}」当前不可达。`);
 			}
 		}
@@ -234,7 +286,22 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				`所属实例「${peer.displayName}」拒绝了本实例的访问令牌：授权可能已被撤销，需要在所属实例重新签发并重新配对。`,
 			);
 		}
-		const upstreamText = await upstreamResponse.text();
+		if (upstreamResponse.status === 426) {
+			await upstreamResponse.body?.cancel();
+			return reject(
+				"PRECONDITION_FAILED",
+				`所属实例「${peer.displayName}」与本实例的跨实例协议版本不一致，暂时只能查看它的项目目录；请把两台设备升级到相同版本。`,
+			);
+		}
+		let upstreamText: string;
+		try {
+			upstreamText = await upstreamResponse.text();
+		} catch {
+			// 响应头到了、正文没读完：对写请求同样是「结果未确认」。
+			return method === "GET"
+				? reject("GATEWAY_TIMEOUT", `所属实例「${peer.displayName}」的应答没有传完。`)
+				: rejectUnconfirmedWrite("所属实例的应答没有传完");
+		}
 		let upstreamJson: unknown;
 		try {
 			upstreamJson = JSON.parse(upstreamText);
@@ -256,6 +323,11 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		if (error instanceof PeerKanbanInstanceWorkspaceIdRewriteRejectedError) {
 			return reject("BAD_REQUEST", error.message);
 		}
-		throw error;
+		// 任何没预料到的失败都必须以 tRPC 错误的形式交还，并且不能说成「没发生」：
+		// 抛出去会被外层兜成一个纯文本 404，调用方会以为请求根本没到。
+		return reject(
+			"BAD_GATEWAY",
+			`转发到所属实例时出错，请求的结果未确认：${error instanceof Error ? error.message : String(error)}`,
+		);
 	}
 }

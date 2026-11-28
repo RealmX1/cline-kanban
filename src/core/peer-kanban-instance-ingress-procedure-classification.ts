@@ -27,8 +27,13 @@ export interface PeerKanbanInstanceIngressProcedureClassification {
 const read = (scope: PeerKanbanInstanceIngressProcedureScope = "workspace") =>
 	({ minimumPermissionLevel: "read", scope }) as const;
 const operate = () => ({ minimumPermissionLevel: "operate", scope: "workspace" }) as const;
+const terminal = () => ({ minimumPermissionLevel: "operate_and_terminal", scope: "workspace" }) as const;
 
 export const PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH = "peerInstanceAccess.handshakeWithOwningInstance";
+
+// 协议号与本实例不一致的来访实例仍可调用的 procedure：握手（用来发现不兼容）与项目目录（界面据此列出并标注）。
+export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_PROTOCOL_VERSION: ReadonlySet<string> =
+	new Set([PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH, "projects.list"]);
 
 export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	Record<string, PeerKanbanInstanceIngressProcedureClassification>
@@ -75,8 +80,6 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.getTaskRvfHistory": read(),
 	"runtime.listAgentRaisedPendingUserDecisions": read(),
 	"runtime.listAgentRaisedUserDecisionHistoryForTask": read(),
-	"runtime.getWorkspacePromptLibrary": read(),
-	"runtime.getWorkspaceTaskEditDrafts": read(),
 	"runtime.isTaskParkedAwaitingDispatchedBackgroundWork": read(),
 	"taskEditorCreation.getStatus": read(),
 	"taskEditorCreation.listForTask": read(),
@@ -113,12 +116,9 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.abortTaskChatTurn": operate(),
 	"runtime.cancelTaskChatTurn": operate(),
 	"runtime.exitCodexTaskConversationSessionPlanMode": operate(),
-	"runtime.answerAgentRaisedPendingUserDecision": operate(),
-	"runtime.saveAgentRaisedPendingUserDecisionAnswerDraft": operate(),
-	"runtime.dismissAgentRaisedPendingUserDecision": operate(),
-	"runtime.reconcileAgentRaisedPendingUserDecisionAnswerDelivery": operate(),
-	"runtime.confirmAgentRaisedPendingUserDecisionAnswerHandled": operate(),
-	"runtime.resolveTaskAgentUserDecision": operate(),
+	// prompt 库与未保存的编辑草稿是所属用户的工作内容，不属于「只读查看看板」：读它们与改卡片同档。
+	"runtime.getWorkspacePromptLibrary": operate(),
+	"runtime.getWorkspaceTaskEditDrafts": operate(),
 	"runtime.mutateWorkspaceTaskEditDrafts": operate(),
 	"workspace.ensureWorktree": operate(),
 	// 界面输入框发出的消息：所属实例在正文前加来源行（见路由器里对来访请求的改写）。带幂等键的程序化消息
@@ -127,8 +127,16 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.cancelTaskChatDelivery": operate(),
 
 	// ── 任务操作 + 终端：直接向 agent 的 PTY 写字节 ─────────────────────────────────
-	"runtime.sendTaskSessionInput": { minimumPermissionLevel: "operate_and_terminal", scope: "workspace" },
-	"runtime.refreshTaskTerminal": { minimumPermissionLevel: "operate_and_terminal", scope: "workspace" },
+	"runtime.sendTaskSessionInput": terminal(),
+	"runtime.refreshTaskTerminal": terminal(),
+	// 答复 agent 的待答问题（提问、计划审阅、工具权限）等于替所属用户做决定——批准一次工具调用就是在
+	// 所属机器上放行一条命令，与直接操作终端同级。agent 会把答复当作用户的决定，所以不放在 operate 档。
+	"runtime.answerAgentRaisedPendingUserDecision": terminal(),
+	"runtime.saveAgentRaisedPendingUserDecisionAnswerDraft": terminal(),
+	"runtime.dismissAgentRaisedPendingUserDecision": terminal(),
+	"runtime.reconcileAgentRaisedPendingUserDecisionAnswerDelivery": terminal(),
+	"runtime.confirmAgentRaisedPendingUserDecisionAnswerHandled": terminal(),
+	"runtime.resolveTaskAgentUserDecision": terminal(),
 };
 
 export function resolvePeerKanbanInstanceIngressProcedureClassification(

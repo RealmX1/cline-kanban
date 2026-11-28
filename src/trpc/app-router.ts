@@ -493,10 +493,7 @@ import {
 	backlogTaskStartReadinessAssessmentRequestSchema,
 	backlogTaskStartReadinessAssessmentResponseSchema,
 } from "../core/backlog-task-start-readiness-contract";
-import {
-	projectWorkspaceStateForBrowser,
-	stripRuntimeOnlyTaskSessionSummaryFieldsDeeply,
-} from "../core/browser-task-session-summary-projection";
+import { projectWorkspaceStateForBrowser } from "../core/browser-task-session-summary-projection";
 import {
 	type RuntimeCodexConversationStorageOperationRequest,
 	type RuntimeCodexConversationStorageOperationResponse,
@@ -532,6 +529,7 @@ import {
 	notificationCandidateLifecycleSchema,
 } from "../core/notification-lifecycle-contract";
 import {
+	describePeerKanbanInstanceIngressListenerExposureWarnings,
 	issuedPeerKanbanInstanceAccessGrantSummarySchema,
 	localKanbanInstancePeerAccessOverviewSchema,
 	type PeerKanbanInstanceAccessorPrincipal,
@@ -550,6 +548,10 @@ import {
 	decidePeerKanbanInstanceIngressProcedureAccess,
 	PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH,
 } from "../core/peer-kanban-instance-ingress-procedure-classification";
+import {
+	doesRequestInputReferenceSessionOutsideTaskAgentSessions,
+	sanitizeResponseDataForPeerKanbanInstance,
+} from "../core/peer-kanban-instance-ingress-request-and-response-safeguards";
 import {
 	peerKanbanInstanceOriginatedBacklogTaskCreationRequestSchema,
 	peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema,
@@ -742,6 +744,7 @@ import {
 	pairWithOwningKanbanInstanceUsingPairingCode,
 } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import {
+	enforceCurrentGrantsOnLivePeerKanbanInstanceConnections,
 	getActivePeerKanbanInstanceIngressListener,
 	reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
@@ -749,9 +752,13 @@ import { createBacklogTaskCardForPeerKanbanInstance } from "../peer-kanban-insta
 import {
 	buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation,
 	deliverPeerKanbanInstanceOriginatedTaskMessage,
+	prefixTextWithPeerKanbanInstanceOriginLine,
 	readPeerKanbanInstanceOriginatedTaskMessageStatus,
 } from "../peer-kanban-instance-access/peer-kanban-instance-originated-task-message-delivery";
-import { readPeerKanbanInstanceProjectCatalogs } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
+import {
+	readPeerKanbanInstanceProjectCatalogs,
+	removePeerKanbanInstanceProjectCatalogSnapshot,
+} from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
 import {
 	setPersistentKanbanInstanceDisplayName,
 	updatePeerKanbanInstanceAccessLocalSettings,
@@ -1529,7 +1536,7 @@ const t = initTRPC.context<RuntimeTrpcContext>().create({
 // 所有 procedure 的共同基座：来访实例（对端入口鉴权通过的请求）只能调用分类表里登记、且档位足够的 procedure，
 // 其余一律拒绝；本机请求不带来访身份，直接放行。每个 procedure 都必须从这里（或其派生基座）构造，
 // 不能绕开它直接取 tRPC 的裸 procedure——那会跳过这道默认拒绝的闸（有测试逐个 procedure 验证）。
-const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(async ({ ctx, next, path }) => {
+const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(async ({ ctx, next, path, getRawInput }) => {
 	const principal = ctx.peerKanbanInstanceAccessorPrincipal;
 	if (!principal) return next();
 	const decision = decidePeerKanbanInstanceIngressProcedureAccess(principal.permissionLevel, path);
@@ -1549,8 +1556,15 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(async ({ c
 	) {
 		throw new TRPCError({ code: "FORBIDDEN", message: "这个 grant 尚未完成握手配对。" });
 	}
+	// 用户自己的 shell 终端和侧边栏 agent 不是任务会话：不论 procedure、不论档位，来访请求都不能指向它们。
+	if (doesRequestInputReferenceSessionOutsideTaskAgentSessions(await getRawInput())) {
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: "其他实例只能访问任务的 agent 会话，不能访问所属设备上用户自己的终端或侧边栏会话。",
+		});
+	}
 	const result = await next();
-	return result.ok ? { ...result, data: stripRuntimeOnlyTaskSessionSummaryFieldsDeeply(result.data) } : result;
+	return result.ok ? { ...result, data: sanitizeResponseDataForPeerKanbanInstance(result.data) } : result;
 });
 
 // 带了 runtime 不认识的页面加载 nonce 的请求一律拒绝（可重试，Y-EVENT-9）：继续执行就会把一个页面请求记成
@@ -2143,9 +2157,20 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 	createTaskConversationSession: workspaceProcedure
 		.input(runtimeTaskConversationSessionCreateRequestSchema)
 		.output(runtimeTaskConversationSessionCreateResponseSchema)
-		.mutation(({ ctx, input }) =>
-			ctx.runtimeApi.createTaskConversationSession(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence),
-		),
+		.mutation(({ ctx, input }) => {
+			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			return ctx.runtimeApi.createTaskConversationSession(
+				ctx.workspaceScope,
+				// 其他实例创建的侧会话：首条消息标明来源。
+				peerOrigin
+					? {
+							...input,
+							initialMessage: prefixTextWithPeerKanbanInstanceOriginLine(input.initialMessage, peerOrigin),
+						}
+					: input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
+		}),
 	listTaskConversationSessions: workspaceProcedure
 		.input(runtimeTaskConversationSessionListRequestSchema)
 		.output(runtimeTaskConversationSessionListResponseSchema)
@@ -2175,7 +2200,14 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				input.taskSessionStartOriginDeclaredByClient === "external_entry_point"
 			)
 				await ctx.runtimeApi.recordExplicitTaskConversationSessionStart(ctx.workspaceScope, input.taskId);
-			return await ctx.runtimeApi.startTaskSession(ctx.workspaceScope, input);
+			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			return await ctx.runtimeApi.startTaskSession(
+				ctx.workspaceScope,
+				// 其他实例随启动请求带来的提示词同样是送进 agent 的自由文本，标明来源。
+				peerOrigin
+					? { ...input, prompt: prefixTextWithPeerKanbanInstanceOriginLine(input.prompt, peerOrigin) }
+					: input,
+			);
 		}),
 	stopTaskSession: workspaceProcedure
 		.input(runtimeTaskSessionStopRequestSchema)
@@ -2342,8 +2374,14 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				const presentation = buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(peerOrigin);
 				request = {
 					...input,
-					text: `${presentation.originLine}\n\n${input.text}`,
-					deliveryOrigin: { messageType: "human_message", sourceLabel: presentation.queueSourceLabel },
+					text: prefixTextWithPeerKanbanInstanceOriginLine(input.text, peerOrigin),
+					// 保留界面声明的消息类别（任务操作、评审意见等），标签前加上来源设备与发起方。
+					deliveryOrigin: {
+						messageType: input.deliveryOrigin?.messageType ?? "human_message",
+						sourceLabel: input.deliveryOrigin?.sourceLabel
+							? `${presentation.queueSourceLabel} · ${input.deliveryOrigin.sourceLabel}`
+							: presentation.queueSourceLabel,
+					},
 				};
 			}
 			return await ctx.runtimeApi.sendTaskChatMessage(
@@ -2492,6 +2530,17 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeAvailableAgentSessionsRequestSchema)
 		.output(runtimeAvailableAgentSessionsResponseSchema)
 		.query(async ({ ctx, input }) => {
+			if (ctx.peerKanbanInstanceAccessorPrincipal) {
+				// 来访实例只能在它正在看的那个已登记项目范围内查可复用的会话；整机范围会把所属用户与看板无关的
+				// 会话（标题、目录、对话预览）一并交出去。
+				if (!ctx.workspaceScope) {
+					throw new TRPCError({ code: "BAD_REQUEST", message: "需要指明项目。" });
+				}
+				return await ctx.runtimeApi.getAvailableAgentSessions(ctx.workspaceScope, {
+					...input,
+					searchScope: "current_repository",
+				});
+			}
 			return await ctx.runtimeApi.getAvailableAgentSessions(ctx.workspaceScope, input);
 		}),
 	operateCodexConversationStorage: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
@@ -3064,10 +3113,14 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 });
 
 // 跨实例访问：握手（对端入口上由来访实例调用）与本机管理（只在本机主端口，CLI `kanban instance …`）。
-const describeLocalKanbanInstancePeerAccessOverview = async () => ({
-	...(await describeLocalKanbanInstanceForPeerAccess()),
-	activeIngressListenerInThisRuntimeProcess: getActivePeerKanbanInstanceIngressListener(),
-});
+const describeLocalKanbanInstancePeerAccessOverview = async () => {
+	const overview = await describeLocalKanbanInstanceForPeerAccess();
+	return {
+		...overview,
+		activeIngressListenerInThisRuntimeProcess: getActivePeerKanbanInstanceIngressListener(),
+		warnings: describePeerKanbanInstanceIngressListenerExposureWarnings(overview.settings.ingressListener),
+	};
+};
 const peerKanbanInstanceGrantIdInputSchema = z.object({ grantId: z.string().min(1) });
 const pairedPeerKanbanInstanceNameOrIdInputSchema = z.object({ instance: z.string().min(1) });
 const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
@@ -3123,13 +3176,24 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			}),
 		)
 		.output(z.object({ grant: issuedPeerKanbanInstanceAccessGrantSummarySchema }))
-		.mutation(async ({ input }) => ({
-			grant: await setIssuedPeerKanbanInstanceAccessGrantPermissionLevel(input.grantId, input.permissionLevel),
-		})),
+		.mutation(async ({ input }) => {
+			const grant = await setIssuedPeerKanbanInstanceAccessGrantPermissionLevel(
+				input.grantId,
+				input.permissionLevel,
+			);
+			// 降档立即作用到已建立的长连接，不等定时复核。
+			await enforceCurrentGrantsOnLivePeerKanbanInstanceConnections();
+			return { grant };
+		}),
 	revokeGrant: localInstanceAdministrationProcedure
 		.input(peerKanbanInstanceGrantIdInputSchema)
 		.output(z.object({ grant: issuedPeerKanbanInstanceAccessGrantSummarySchema }))
-		.mutation(async ({ input }) => ({ grant: await revokeIssuedPeerKanbanInstanceAccessGrant(input.grantId) })),
+		.mutation(async ({ input }) => {
+			const grant = await revokeIssuedPeerKanbanInstanceAccessGrant(input.grantId);
+			// 撤销立即断开这个 grant 名下已建立的终端连接。
+			await enforceCurrentGrantsOnLivePeerKanbanInstanceConnections();
+			return { grant };
+		}),
 	pairWithOwningInstance: localInstanceAdministrationProcedure
 		.input(peerKanbanInstancePairingRequestSchema)
 		.output(peerKanbanInstancePairingResponseSchema)
@@ -3160,7 +3224,9 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 		.output(z.object({ removed: z.boolean(), peer: pairedPeerKanbanInstanceSummarySchema }))
 		.mutation(async ({ input }) => {
 			const { accessToken: _accessToken, ...peer } = await resolvePairedPeerKanbanInstanceByNameOrId(input.instance);
-			return { removed: await removePairedPeerKanbanInstance(peer.persistentKanbanInstanceId), peer };
+			const removed = await removePairedPeerKanbanInstance(peer.persistentKanbanInstanceId);
+			await removePeerKanbanInstanceProjectCatalogSnapshot(peer.persistentKanbanInstanceId).catch(() => undefined);
+			return { removed, peer };
 		}),
 });
 

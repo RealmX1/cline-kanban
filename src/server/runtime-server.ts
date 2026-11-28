@@ -100,7 +100,10 @@ import {
 } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
-import { registerPeerKanbanInstanceIngressListenerReconciliation } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import {
+	registerPeerKanbanInstanceIngressListenerReconciliation,
+	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
 import {
 	checkRateLimit,
 	clearRateLimit,
@@ -2601,6 +2604,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		stopProcessFileDescriptorWatermarkMonitor();
 		await terminalWebSocketBridge.close();
 		registerPeerKanbanInstanceIngressListenerReconciliation(null);
+		registerPeerKanbanInstanceLiveConnectionGrantEnforcement(null);
 		await peerKanbanInstanceIngressServerManager?.close();
 		peerKanbanInstanceIngressServerManager = null;
 		await activatedInterWorkUnitRelationLedgerLiveCapture.deactivate();
@@ -2638,7 +2642,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	registerPeerKanbanInstanceIngressListenerReconciliation(
 		peerKanbanInstanceIngressServerManager.reconcileWithPersistedSettings,
 	);
-	await peerKanbanInstanceIngressServerManager.reconcileWithPersistedSettings();
+	registerPeerKanbanInstanceLiveConnectionGrantEnforcement(
+		peerKanbanInstanceIngressServerManager.disconnectLiveConnectionsNoLongerPermittedByTheirGrant,
+	);
+	// 对端入口是可选能力：它起不来（设置损坏、地址未就绪等）只意味着其他实例暂时访问不了本实例，
+	// 绝不能让本机看板的启动失败。
+	await peerKanbanInstanceIngressServerManager.reconcileWithPersistedSettings().catch((error: unknown) => {
+		deps.warn(`对端入口启动失败，本机看板不受影响：${error instanceof Error ? error.message : String(error)}`);
+	});
 	const activeWorkspaceId = deps.workspaceRegistry.getActiveWorkspaceId();
 	const url = activeWorkspaceId
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
@@ -2692,6 +2703,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			}
 			// 不在这里等：在途请求（含触发 handover 的那条 tRPC 响应）照常完成，close 时再等它们收尾。
 			void stopHttpServerFromAcceptingConnections().catch(() => undefined);
+			// 对端入口与主端口同时停止受理：否则来访实例的写请求会落到一个后台服务正在拆除的 runtime 上。
+			void peerKanbanInstanceIngressServerManager?.close().catch(() => undefined);
 			return {
 				waitForRuntimeOwnedBackgroundServicesToStopBeforeSessionDetach: beginRuntimeOwnedBackgroundServicesShutdown,
 				waitForAlreadyStartedQueuedPromptDispatchAttemptsToSettle:

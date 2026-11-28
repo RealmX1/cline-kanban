@@ -75,6 +75,13 @@ export async function listIssuedPeerKanbanInstanceAccessGrants(): Promise<
 	return (await grantStore.read()).grants.map(summarize);
 }
 
+export async function findIssuedPeerKanbanInstanceAccessGrantById(
+	grantId: string,
+): Promise<IssuedPeerKanbanInstanceAccessGrantSummary | null> {
+	const record = (await grantStore.read()).grants.find((candidate) => candidate.grantId === grantId);
+	return record ? summarize(record) : null;
+}
+
 async function updateGrant(
 	grantId: string,
 	change: (record: GrantRecord) => GrantRecord,

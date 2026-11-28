@@ -61,11 +61,13 @@ function sha256Hex(text: string): string {
 	return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+// 幂等键的命名空间用 grantId：它由本实例签发，来访方无法自选。来访方的实例 ID 是握手时自报的，
+// 用它做命名空间会让一个来访方抢占另一个的键。重新配对（新 grant）后旧键不再去重，这是有意的取舍。
 export function buildOwningInstanceLedgerIdempotencyKeyForPeerOriginatedTaskMessage(
-	originPersistentKanbanInstanceId: string,
+	peerKanbanInstanceAccessGrantId: string,
 	idempotencyKey: string,
 ): string {
-	return `peer:${originPersistentKanbanInstanceId}:${idempotencyKey}`;
+	return `peer:${peerKanbanInstanceAccessGrantId}:${idempotencyKey}`;
 }
 
 // 来源实例转述的发起方，压成一句给人和 agent 读的描述。转述无法核验，这里只做展示，不参与任何授权判断。
@@ -80,7 +82,11 @@ function describeForwardedActor(actor: Record<string, unknown> | null): { label:
 		typeof (card as { taskId?: unknown }).taskId === "string"
 	) {
 		const { workspaceId, taskId } = card as { workspaceId: string; taskId: string };
-		return { label: `${workspaceId}/${taskId}`, isAgent: true };
+		// 转述内容来自来访方，会被拼进给 agent 看的来源行：形状不像项目 ID / 任务 ID 的一律不显示，
+		// 不给它夹带换行或伪造文字的机会。
+		return /^[A-Za-z0-9_-]{1,80}$/u.test(workspaceId) && /^[A-Za-z0-9_-]{1,80}$/u.test(taskId)
+			? { label: `${workspaceId}/${taskId}`, isAgent: true }
+			: { label: "", isAgent: true };
 	}
 	if (
 		kind === "kanban_unmanaged_standalone_agent_conversation_session_work_unit" ||
@@ -113,6 +119,23 @@ export function buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(
 	};
 }
 
+// 斜杠命令（`/compact`、`/clear` 等）必须原样到达 agent 的输入框才生效：前面多一行就成了普通文本，
+// Kanban 自己对 `/clear` 的识别和 Codex 的路由也都按首字符判断。只认单行、以 `/命令名` 开头的短文本。
+export function isSingleLineSlashCommandText(text: string): boolean {
+	const trimmed = text.trim();
+	return trimmed.length <= 400 && !/[\r\n]/u.test(trimmed) && /^\/[A-Za-z][\w:-]*(\s|$)/u.test(trimmed);
+}
+
+// 其他实例送进本实例 agent 的自由文本一律在正文前标明来源，agent 才能分辨它不是本机用户的话。
+// 空文本不加（没有内容可归因）；单行斜杠命令不加（见上），它的来源只记在投递来源标签与账本里。
+export function prefixTextWithPeerKanbanInstanceOriginLine(
+	text: string,
+	origin: PeerKanbanInstanceRequestOrigin,
+): string {
+	if (text.trim().length === 0 || isSingleLineSlashCommandText(text)) return text;
+	return `${buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(origin).originLine}\n\n${text}`;
+}
+
 function toRecordJson(record: TaskMessageInjectionRecord | null): Record<string, unknown> | null {
 	return record ? (JSON.parse(JSON.stringify(record)) as Record<string, unknown>) : null;
 }
@@ -134,7 +157,7 @@ export async function readPeerKanbanInstanceOriginatedTaskMessageStatus(
 	request: { taskId: string; idempotencyKey: string },
 ): Promise<PeerKanbanInstanceOriginatedTaskMessageStatusResponse> {
 	const owningInstanceLedgerIdempotencyKey = buildOwningInstanceLedgerIdempotencyKeyForPeerOriginatedTaskMessage(
-		origin.originPersistentKanbanInstanceId,
+		origin.peerKanbanInstanceAccessGrantId,
 		request.idempotencyKey.trim(),
 	);
 	const record = await readRecord(
@@ -156,7 +179,7 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 	const source = request.source.trim();
 	const idempotencyKey = request.idempotencyKey.trim();
 	const owningInstanceLedgerIdempotencyKey = buildOwningInstanceLedgerIdempotencyKeyForPeerOriginatedTaskMessage(
-		origin.originPersistentKanbanInstanceId,
+		origin.peerKanbanInstanceAccessGrantId,
 		idempotencyKey,
 	);
 	const { originLine, queueSourceLabel } = buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(origin);

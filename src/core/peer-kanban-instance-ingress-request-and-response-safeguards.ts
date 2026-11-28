@@ -1,0 +1,79 @@
+import { stripRuntimeOnlyTaskSessionSummaryFieldsDeeply } from "./browser-task-session-summary-projection";
+
+// 对端入口上不随 procedure 而变的两道安全处理，都在路由器的共同基座里对来访请求统一执行：
+// 进来的请求不能指向任务 agent 会话之外的会话；出去的响应不能带仅限本机的字段和 URL 里的凭据。
+
+// 以 `__` 开头的会话 ID 是 Kanban 合成的非任务会话：用户自己的 shell 终端（`__home_terminal__`、
+// `__detail_terminal__:<卡片>`）和侧边栏 agent（`__home_agent__:…`）。它们不属于任何任务，
+// 任何档位的来访实例都不能读、写、停止或接入它们。
+export function isSessionTaskIdOutsideTaskAgentSessions(sessionTaskId: string): boolean {
+	return sessionTaskId.startsWith("__");
+}
+
+const KEY_NAMES_CARRYING_SESSION_OR_TASK_IDS = new Set([
+	"taskId",
+	"taskIds",
+	"workspaceTaskId",
+	"attemptId",
+	"sessionId",
+	"taskConversationSessionId",
+	"targetTaskConversationSessionId",
+	"sourceTaskConversationSessionId",
+	"creatorTaskConversationSessionId",
+]);
+
+// 深度扫描请求输入：任何承载任务或会话 ID 的键只要出现非任务会话的 ID 就算命中。
+// 按键名而不是按 procedure 判断，新开放的 procedure 不需要各自记得加这道检查。
+export function doesRequestInputReferenceSessionOutsideTaskAgentSessions(input: unknown): boolean {
+	if (Array.isArray(input)) return input.some(doesRequestInputReferenceSessionOutsideTaskAgentSessions);
+	if (input === null || typeof input !== "object") return false;
+	for (const [key, value] of Object.entries(input)) {
+		if (KEY_NAMES_CARRYING_SESSION_OR_TASK_IDS.has(key)) {
+			const candidates = Array.isArray(value) ? value : [value];
+			if (
+				candidates.some(
+					(candidate) => typeof candidate === "string" && isSessionTaskIdOutsideTaskAgentSessions(candidate),
+				)
+			)
+				return true;
+		}
+		if (doesRequestInputReferenceSessionOutsideTaskAgentSessions(value)) return true;
+	}
+	return false;
+}
+
+// `https://user:token@host/…` → `https://host/…`。解析不了的（scp 形式的 `git@host:path` 等）原样返回：
+// 那种形式的 `git@` 是登录名，不含口令。
+export function redactCredentialsInGitRemoteUrl(remoteUrl: string): string {
+	if (!/^[a-z][a-z0-9+.-]*:\/\//iu.test(remoteUrl)) return remoteUrl;
+	try {
+		const url = new URL(remoteUrl);
+		if (!url.username && !url.password) return remoteUrl;
+		url.username = "";
+		url.password = "";
+		return url.toString();
+	} catch {
+		return remoteUrl;
+	}
+}
+
+function redactGitRemoteCredentialsDeeply<T>(value: T): T {
+	if (Array.isArray(value)) return value.map((entry) => redactGitRemoteCredentialsDeeply(entry)) as T;
+	if (value === null || typeof value !== "object") return value;
+	const prototype = Object.getPrototypeOf(value);
+	if (prototype !== Object.prototype && prototype !== null) return value;
+	return Object.fromEntries(
+		Object.entries(value).map(([key, entry]) => [
+			key,
+			key === "gitRemoteOriginUrl" && typeof entry === "string"
+				? redactCredentialsInGitRemoteUrl(entry)
+				: redactGitRemoteCredentialsDeeply(entry),
+		]),
+	) as T;
+}
+
+// 给来访实例的任何响应都过这一遍：剔除仅限本机 runtime 的会话字段，抹掉 git 远端 URL 里内嵌的凭据
+// （它会被来访方写进离线快照，撤权后仍留在对方磁盘上）。
+export function sanitizeResponseDataForPeerKanbanInstance<T>(data: T): T {
+	return redactGitRemoteCredentialsDeeply(stripRuntimeOnlyTaskSessionSummaryFieldsDeeply(data));
+}

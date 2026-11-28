@@ -51,6 +51,14 @@ async function readCatalogSnapshot(persistentKanbanInstanceId: string): Promise<
 	}
 }
 
+// 移除配对时一并删掉这个实例的目录快照：快照是从对方读来的数据，不再有访问关系时不该留在本机磁盘上。
+export async function removePeerKanbanInstanceProjectCatalogSnapshot(
+	persistentKanbanInstanceId: string,
+): Promise<void> {
+	const path = catalogSnapshotPath(persistentKanbanInstanceId);
+	await lockedFileSystem.removePath(path, { lock: { type: "file", path }, force: true });
+}
+
 export function qualifyProjectSummariesFromOwningKanbanInstance(
 	projects: readonly RuntimeProjectSummary[],
 	owningPersistentKanbanInstanceId: string,

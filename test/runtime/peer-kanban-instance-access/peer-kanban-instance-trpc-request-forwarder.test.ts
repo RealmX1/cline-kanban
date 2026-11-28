@@ -145,6 +145,7 @@ describe("聚合方的 tRPC 转发", () => {
 		expect(forwarded?.method).toBe("GET");
 		expect(forwarded?.headers.authorization).toBe(`Bearer ${ACCESS_TOKEN}`);
 		expect(forwarded?.headers["x-kanban-workspace-id"]).toBe("cline-kanban");
+		expect(forwarded?.headers["x-kanban-peer-instance-access-protocol-version"]).toBe("1");
 		expect(forwarded?.headers["x-kanban-web-ui-page-load-request-origin-nonce"]).toBeUndefined();
 		expect(forwarded?.headers["x-kanban-cli-invocation-environment-actor-claims"]).toBeUndefined();
 		expect(forwarded?.headers.origin).toBeUndefined();
@@ -230,6 +231,27 @@ describe("聚合方的 tRPC 转发", () => {
 		const result = await call("/api/trpc/workspace.getState", { workspaceId: qualified });
 		expect(result.status).toBe(403);
 		expect(result.body).toEqual(forbidden);
+	});
+
+	it("所属实例报告协议版本不一致时给出明确结论，而不是无法解析", async () => {
+		const { call } = await scenario({ ownerResponse: { status: 426, body: { error: "mismatch" } } });
+		const result = await call("/api/trpc/workspace.getState", { workspaceId: qualified });
+		expect(result.status).toBe(412);
+		expect(result.body).toMatchObject({ error: { data: { code: "PRECONDITION_FAILED" } } });
+		expect(JSON.stringify(result.body)).toContain("协议版本不一致");
+	});
+
+	it("写请求发出后连接失败：报结果未确认，且不重发", async () => {
+		const { call, ownerRequests } = await scenario({ ownerReachable: false });
+		const result = await call("/api/trpc/taskCardAction.updateTaskCardFieldValues?batch=1", {
+			workspaceId: qualified,
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ "0": { taskId: "6fb5e" } }),
+		});
+		expect(result.status).toBe(502);
+		expect(JSON.stringify(result.body)).toContain("结果未确认");
+		expect(ownerRequests).toHaveLength(0);
 	});
 
 	it("所属实例不可达时读请求报告不可达", async () => {

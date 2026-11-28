@@ -8,6 +8,9 @@ import { PERSISTENT_KANBAN_INSTANCE_ID_PATTERN } from "./peer-kanban-instance-qu
 
 // 握手双方协议号不同即视为不兼容（只显示目录、不转发操作）。可转发 procedure 的契约发生不兼容变化时递增。
 export const PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION = 1;
+// 来访实例发往对端入口的每个请求都带自己的协议号；所属实例对协议号不一致的请求只放行握手与项目目录。
+export const PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME =
+	"x-kanban-peer-instance-access-protocol-version";
 
 export const persistentKanbanInstanceIdSchema = z.string().regex(PERSISTENT_KANBAN_INSTANCE_ID_PATTERN);
 
@@ -99,9 +102,21 @@ export const pairedPeerKanbanInstanceSummarySchema = z.object({
 export type PairedPeerKanbanInstanceSummary = z.infer<typeof pairedPeerKanbanInstanceSummarySchema>;
 
 // 握手：来访实例向所属实例的对端入口报上自己的持久身份，所属实例回报自己的身份、授予的档位和当前设置。
+// 来访方自报的显示名只作为 grant 列表里的参考信息，不进消息来源行；仍然压成单行，避免存进一段带换行的文本。
+const selfReportedSingleLineDisplayNameSchema = z
+	.string()
+	.transform((value) =>
+		value
+			.replace(/\p{Cc}+/gu, " ")
+			.replace(/\s+/gu, " ")
+			.trim()
+			.slice(0, 80),
+	)
+	.pipe(z.string().min(1));
+
 export const peerKanbanInstanceIngressHandshakeRequestSchema = z.object({
 	accessorPersistentKanbanInstanceId: persistentKanbanInstanceIdSchema,
-	accessorDisplayName: z.string().min(1).max(80),
+	accessorDisplayName: selfReportedSingleLineDisplayNameSchema,
 	accessorPeerProtocolVersion: z.number().int(),
 	accessorKanbanRuntimeCodeVersion: z.string(),
 });
@@ -120,7 +135,10 @@ export type PeerKanbanInstanceIngressHandshakeResponse = z.infer<
 	typeof peerKanbanInstanceIngressHandshakeResponseSchema
 >;
 
-// 对端入口鉴权通过后挂进 tRPC 上下文的来访方身份。来源实例取自 grant 的绑定，不取请求里的自述。
+// 对端入口鉴权通过后挂进 tRPC 上下文的来访方身份。
+// - grantId 与显示名都由所属实例掌握（显示名是签发时管理员起的），来访方无法影响；
+// - 实例 ID 是来访方首次握手时自报并绑定到这个 grant 的，只用于展示与留档，不能当作不可伪造的身份；
+//   需要「同一来访方」语义的地方（幂等键命名空间等）一律用 grantId。
 export interface PeerKanbanInstanceAccessorPrincipal {
 	grantId: string;
 	permissionLevel: PeerKanbanInstanceAccessPermissionLevel;
@@ -138,7 +156,27 @@ export const localKanbanInstancePeerAccessOverviewSchema = z.object({
 	kanbanRuntimeCodeVersion: z.string(),
 	// 当前这个 runtime 进程实际在监听的对端入口；监听失败（端口被占、地址未就绪）时与 settings.ingressListener 不同。
 	activeIngressListenerInThisRuntimeProcess: peerKanbanInstanceIngressListenerSettingsSchema.nullable(),
+	// 需要管理员留意的事项（例如入口绑在了没有网络层加密的地址上）。没有则为空数组。
+	warnings: z.array(z.string()),
 });
+
+// 对端入口是明文 HTTP：令牌与任务内容不加密，传输安全依赖网络层。
+// - loopback：只有本机进程能连（典型用法是经 SSH 端口转发访问），无需提示；
+// - 100.64.0.0/10：Tailscale 分配的 tailnet 地址，链路由 WireGuard 加密，无需提示；
+// - 其余（0.0.0.0、局域网地址、公网地址）：同网段的任何设备都能看到令牌，必须提示。
+export function describePeerKanbanInstanceIngressListenerExposureWarnings(
+	listener: PeerKanbanInstanceIngressListenerSettings | null,
+): string[] {
+	if (!listener) return [];
+	const host = listener.host.trim().toLowerCase();
+	const isLoopback = host === "localhost" || host === "::1" || host === "[::1]" || /^127\./u.test(host);
+	const tailnetMatch = /^100\.(\d{1,3})\./u.exec(host);
+	const isTailnetAddress = tailnetMatch !== null && Number(tailnetMatch[1]) >= 64 && Number(tailnetMatch[1]) <= 127;
+	if (isLoopback || isTailnetAddress) return [];
+	return [
+		`对端入口绑定在 ${listener.host}，它是明文 HTTP：访问令牌和任务内容在这个网络上不加密。请只绑定到 tailnet 这类已加密网络的地址，或绑定 127.0.0.1 并经 SSH 端口转发访问。`,
+	];
+}
 export type LocalKanbanInstancePeerAccessOverviewResponse = z.infer<typeof localKanbanInstancePeerAccessOverviewSchema>;
 
 export const peerKanbanInstanceAccessLocalSettingsUpdateRequestSchema = z.object({
