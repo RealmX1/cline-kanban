@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { appendFile, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
-import { join } from "node:path";
-import { type PeerTaskClaimRecord, peerTaskClaimRecordSchema } from "../../core/peer-task-claim-local-contract";
+import { dirname, join } from "node:path";
+import {
+	type PeerTaskClaimRecord,
+	type PeerTaskClaimSourceRelationNeighborhoodSnapshot,
+	peerTaskClaimRecordSchema,
+	peerTaskClaimSourceRelationNeighborhoodSnapshotSchema,
+} from "../../core/peer-task-claim-local-contract";
 import { lockedFileSystem } from "../../fs/locked-file-system";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../peer-kanban-instance-access-json-document-store";
 
@@ -132,4 +137,46 @@ export async function readPeerTaskClaimMaterialBlob(claimId: string, sha256: str
 
 export async function removePeerTaskClaimMaterial(claimId: string): Promise<void> {
 	await rm(peerTaskClaimMaterialDirectoryPath(claimId), { recursive: true, force: true });
+}
+
+// 来源关系快照（只读，给界面显示「来源实例上的关系」）：每条认领一个文件，激活时写，丢弃认领时删。
+function sourceRelationNeighborhoodSnapshotPath(claimId: string): string {
+	assertClaimId(claimId);
+	return join(
+		getPeerKanbanInstanceAccessStorageDirectoryPath(),
+		"peer-task-claim-source-relation-neighborhoods",
+		`${claimId}.json`,
+	);
+}
+
+export async function writePeerTaskClaimSourceRelationNeighborhoodSnapshot(
+	claimId: string,
+	snapshot: PeerTaskClaimSourceRelationNeighborhoodSnapshot,
+): Promise<void> {
+	const path = sourceRelationNeighborhoodSnapshotPath(claimId);
+	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+	await lockedFileSystem.writeJsonFileAtomic(
+		path,
+		peerTaskClaimSourceRelationNeighborhoodSnapshotSchema.parse(snapshot),
+		{
+			lock: null,
+		},
+	);
+}
+
+export async function readPeerTaskClaimSourceRelationNeighborhoodSnapshot(
+	claimId: string,
+): Promise<PeerTaskClaimSourceRelationNeighborhoodSnapshot | null> {
+	try {
+		return peerTaskClaimSourceRelationNeighborhoodSnapshotSchema.parse(
+			JSON.parse(await readFile(sourceRelationNeighborhoodSnapshotPath(claimId), "utf8")),
+		);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+}
+
+export async function removePeerTaskClaimSourceRelationNeighborhoodSnapshot(claimId: string): Promise<void> {
+	await rm(sourceRelationNeighborhoodSnapshotPath(claimId), { force: true });
 }

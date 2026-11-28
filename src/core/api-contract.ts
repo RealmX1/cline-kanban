@@ -2982,6 +2982,14 @@ export const runtimeExploratoryFindingEntrySchema = z.object({
 	findingTags: z.array(z.string().max(40)).max(8).optional(),
 	createdAt: z.number(),
 	updatedAt: z.number(),
+	// 跨实例认领（ad16b）带过来的条目：来自哪个实例的哪条 finding。重放按它认出已导入的条目。
+	importedFromPeerInstanceClaim: z
+		.object({
+			claimId: z.string(),
+			sourcePersistentKanbanInstanceId: z.string(),
+			sourceFindingId: z.string(),
+		})
+		.optional(),
 });
 export type RuntimeExploratoryFindingEntry = z.infer<typeof runtimeExploratoryFindingEntrySchema>;
 
@@ -5798,6 +5806,16 @@ export const workspacePromptLibraryMutationSchema = z.discriminatedUnion("kind",
 					message: TASK_SCOPED_PROMPT_MUTATION_MISSING_TASK_ID_MESSAGE,
 					path: ["taskId"],
 				}),
+		),
+	}),
+	// 跨实例认领（ad16b）：把来源卡的任务作用域条目导入本机卡的会话桶。条目已按本机会话 ID 分好桶，
+	// 字段原样保留（时间戳、来源、保真度、草稿使用状态）。按 id 幂等：同一个桶里已有同 id 就跳过（重放）；
+	// 同 id 在别的桶里（A→B→A 时来源的已迁出卡还留着同一批条目）就换成由桶与 id 推出的确定新 id。
+	z.object({
+		kind: z.literal("import_task_scoped_prompts_from_peer_instance_claim"),
+		promptsByTaskId: z.record(
+			z.string().min(1),
+			z.array(storedPromptLibraryEntrySchema.extend({ scope: z.literal("task") })),
 		),
 	}),
 ]);

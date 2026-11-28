@@ -57,6 +57,8 @@ export const peerTaskReleaseNoticeSchema = z.object({
 	code: z.string(),
 	message: z.string(),
 	taskConversationSessionId: z.string().optional(),
+	// 提示只涉及某个附属存储时带上它的名字（例如这一项没能导出）。
+	sideStoreName: z.string().optional(),
 });
 export type PeerTaskReleaseNotice = z.infer<typeof peerTaskReleaseNoticeSchema>;
 
@@ -132,6 +134,8 @@ export const peerTaskReleaseMaterialBlobKindSchema = z.enum([
 	"task_card_snapshot",
 	"task_session_summaries",
 	"native_conversation_archive",
+	// 附属存储（标签是存储名）。来源关系的只读快照也用这个种类（标签 source_relation_neighborhood_snapshot）：
+	// 认不得某个标签的旧版认领方直接忽略它，不会因为新种类整条认领失败。
 	"side_store_snapshot",
 ]);
 

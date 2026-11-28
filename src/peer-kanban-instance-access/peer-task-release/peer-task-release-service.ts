@@ -26,6 +26,7 @@ import {
 import { isAgentSessionCurrentlyGeneratingResponse, resolveSessionFacets } from "../../core/session-activity";
 import { resolveMainTaskConversationSessionId } from "../../core/task-main-conversation-session-binding";
 import { buildTaskCardDetailUserShellTerminalSessionTaskId } from "../../core/user-shell-terminal-session-task-id";
+import type { GetRelationNeighborhoodSummaryResponse } from "../../core/work-unit-relation-read-api-contract";
 import type { PeerKanbanInstanceRequestOrigin } from "../../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { readAgentRaisedPendingUserDecisions } from "../../state/agent-raised-pending-user-decision-store";
 import { writeTaskCardPeerInstanceOwnershipTransfer } from "../../state/task-peer-instance-ownership-transfer-card-writes";
@@ -51,6 +52,12 @@ import {
 	exportPeerTaskNativeConversationArchive,
 	forecastPeerTaskSessionContinuation,
 } from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
+import {
+	exportPeerTaskSideStoreArchive,
+	type PeerTaskSideStoreTransfer,
+	SOURCE_RELATION_NEIGHBORHOOD_SNAPSHOT_LABEL,
+} from "../peer-task-side-stores/peer-task-side-store-transfer";
+import { createPeerTaskSideStoreTransfers } from "../peer-task-side-stores/peer-task-side-store-transfers";
 import { readPeerKanbanInstanceAccessLocalSettings } from "../persistent-kanban-instance-identity-store";
 import {
 	buildPeerTaskReleaseKey,
@@ -66,6 +73,7 @@ import {
 import {
 	adoptPeerTaskReleaseMaterialFile,
 	ensurePeerTaskReleaseMaterialDirectory,
+	hashPeerTaskReleaseMaterialFile,
 	peerTaskReleaseMaterialScratchPathFor,
 	readPeerTaskReleaseMaterialChunk,
 	removePeerTaskReleaseMaterial,
@@ -107,9 +115,19 @@ export interface PeerTaskReleaseServiceDependencies {
 	leaseDurationMs?: number;
 	freezePollIntervalMs?: number;
 	maximumTransferBytes?: number;
+	// 测试注入：缺省导出全部附属存储（prompts、可视化、findings、部署后验证定义、commit provenance）。
+	sideStoreTransfers?: PeerTaskSideStoreTransfer[];
+	// 冻结时读来源卡的一度关系邻域（只读快照随材料给认领方）；缺省不带。
+	readSourceTaskRelationNeighborhood?: (input: {
+		workspaceId: string;
+		taskId: string;
+		taskIncarnationCreatedAtEpochMs: number;
+	}) => Promise<GetRelationNeighborhoodSummaryResponse>;
 }
 
 export class PeerTaskReleaseRequestRejectedError extends Error {}
+
+const MAXIMUM_SOURCE_RELATION_NEIGHBORHOOD_SNAPSHOT_BYTES = 512 * 1024;
 
 function findCardWithColumn(
 	board: { columns: Array<{ id: RuntimeBoardColumnId; cards: RuntimeBoardCard[] }> },
@@ -665,6 +683,61 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		}
 	};
 
+	const sideStoreTransfers = () =>
+		deps.sideStoreTransfers ?? createPeerTaskSideStoreTransfers({ importExploratoryFindings: null });
+
+	const sideStoreExportContextOf = (
+		scope: PeerTaskReleaseWorkspaceScope,
+		record: PeerTaskReleaseRecord,
+		sessionIds: ReadonlySet<string>,
+		scratchDirectoryPath: string,
+	) => ({
+		sourceWorkspaceId: scope.workspaceId,
+		sourceRepositoryPath: scope.workspacePath,
+		sourceTaskId: record.sourceTask.taskId,
+		sourceTaskIncarnationCreatedAtEpochMs: record.sourceTask.taskIncarnationCreatedAtEpochMs,
+		sourceTaskConversationSessionIds: [...sessionIds],
+		scratchDirectoryPath,
+	});
+
+	// commit 时的停写证据（附属存储部分）：重导出每个存储，与冻结时的材料哈希比对。冻结时就没导出成功的存储不比
+	//（认领方已知道它没迁过来）；比对本身失败按「有变化」处理，宁可让认领重来，也不迁走可能过时的内容。
+	const listSideStoresChangedSinceFreeze = async (
+		scope: PeerTaskReleaseWorkspaceScope,
+		record: PeerTaskReleaseRecord,
+		card: RuntimeBoardCard,
+	): Promise<string[]> => {
+		const manifest = record.manifest;
+		if (!manifest) return [];
+		const persisted = await loadPersistedWorkspaceStateById(scope.workspaceId);
+		const sessionIds = collectTaskConversationSessionIds(card, Object.values(persisted.sessions));
+		const changed: string[] = [];
+		for (const transfer of sideStoreTransfers()) {
+			if (manifest.notices.some((notice) => notice.sideStoreName === transfer.storeName)) continue;
+			const frozenBlob = manifest.blobs.find(
+				(blob) => blob.kind === "side_store_snapshot" && blob.label === transfer.storeName,
+			);
+			const archivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "side-store-recheck");
+			const scratchDirectoryPath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "side-store-recheck-work");
+			try {
+				await ensurePeerTaskReleaseMaterialDirectory(record.claimId);
+				const exported = await exportPeerTaskSideStoreArchive({
+					transfer,
+					context: sideStoreExportContextOf(scope, record, sessionIds, scratchDirectoryPath),
+					outputPath: archivePath,
+				});
+				const currentSha256 = exported ? await hashPeerTaskReleaseMaterialFile(archivePath) : null;
+				if (currentSha256 !== (frozenBlob?.sha256 ?? null)) changed.push(transfer.storeDisplayName);
+			} catch {
+				changed.push(transfer.storeDisplayName);
+			} finally {
+				await rm(archivePath, { force: true }).catch(() => undefined);
+				await rm(scratchDirectoryPath, { recursive: true, force: true }).catch(() => undefined);
+			}
+		}
+		return changed;
+	};
+
 	const buildMaterial = async (
 		scope: PeerTaskReleaseWorkspaceScope,
 		record: PeerTaskReleaseRecord,
@@ -752,6 +825,66 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				await rm(scratchDirectoryPath, { recursive: true, force: true }).catch(() => undefined);
 			}
 		}
+		// 附属存储逐个导出，同样共用体量上限；导不出来只记提示（到 B 上这一项没有），不拦迁出。
+		const sideStoreNotices: PeerTaskReleaseNotice[] = [];
+		for (const transfer of sideStoreTransfers()) {
+			const archivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "side-store");
+			const scratchDirectoryPath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "side-store-work");
+			try {
+				const exported = await exportPeerTaskSideStoreArchive({
+					transfer,
+					context: sideStoreExportContextOf(scope, record, sessionIds, scratchDirectoryPath),
+					outputPath: archivePath,
+				});
+				if (!exported) continue;
+				if (exported.byteLength > remainingTransferBytes)
+					throw new Error(
+						`材料 ${Math.ceil(exported.byteLength / 1024 / 1024)} MiB，加上已打包的内容超出每任务 ${Math.floor(maximumTransferBytes / 1024 / 1024)} MiB 的上限。`,
+					);
+				remainingTransferBytes -= exported.byteLength;
+				const adopted = await adoptPeerTaskReleaseMaterialFile(record.claimId, archivePath);
+				blobs.push({
+					sha256: adopted.sha256,
+					byteLength: adopted.byteLength,
+					kind: "side_store_snapshot",
+					label: transfer.storeName,
+				});
+			} catch (error) {
+				await rm(archivePath, { force: true }).catch(() => undefined);
+				sideStoreNotices.push({
+					code: "side_store_not_transferred",
+					message: `${transfer.storeDisplayName}没能导出：${error instanceof Error ? error.message : String(error)}`,
+					sideStoreName: transfer.storeName,
+				});
+			} finally {
+				await rm(scratchDirectoryPath, { recursive: true, force: true }).catch(() => undefined);
+			}
+		}
+		// 关系邻域快照：读不到或太大只记提示。
+		if (deps.readSourceTaskRelationNeighborhood)
+			try {
+				const neighborhood = await deps.readSourceTaskRelationNeighborhood(record.sourceTask);
+				const snapshot = Buffer.from(
+					JSON.stringify({
+						capturedAtEpochMs: frozenAtEpochMs,
+						subjectWorkUnit: neighborhood.subjectWorkUnit,
+						recordedRelations: neighborhood.recordedRelations,
+						assertedRelations: neighborhood.assertedRelations,
+						neighborWorkUnits: neighborhood.neighborWorkUnits,
+						renderedNeighborhoodSummaryText: neighborhood.renderedNeighborhoodSummaryText,
+					}),
+					"utf8",
+				);
+				if (snapshot.length > MAXIMUM_SOURCE_RELATION_NEIGHBORHOOD_SNAPSHOT_BYTES)
+					throw new Error(`快照 ${Math.ceil(snapshot.length / 1024)} KiB，超出上限。`);
+				const written = await writePeerTaskReleaseMaterialBuffer(record.claimId, snapshot);
+				blobs.push({ ...written, kind: "side_store_snapshot", label: SOURCE_RELATION_NEIGHBORHOOD_SNAPSHOT_LABEL });
+			} catch (error) {
+				sideStoreNotices.push({
+					code: "source_relation_neighborhood_not_captured",
+					message: `来源卡的关系没能随材料带上：${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
 		const manifest = peerTaskReleaseMaterialManifestSchema.parse({
 			schemaVersion: 1,
 			claimId: record.claimId,
@@ -775,6 +908,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			notices: [
 				...readiness.notices.map((notice) => ({ code: notice.code, message: notice.detail })),
 				...sessionNotices,
+				...sideStoreNotices,
 			],
 		});
 		return { manifest };
@@ -1114,6 +1248,23 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 								},
 							})
 						: { matches: false as const, mismatches: ["任务工作树不存在"] };
+				// 附属存储同样要停写：冻结之后在本机改过的（界面里改 prompt、确认 finding、注册验证、发布可视化），
+				// 认领方拿到的就是旧版本。逐个重导出与冻结时的材料比对，变了就中止，让认领方重新认领拿到新版本。
+				const changedSideStores =
+					verification.matches && found ? await listSideStoresChangedSinceFreeze(scope, latest, found.card) : [];
+				if (verification.matches && changedSideStores.length) {
+					abortAfterLock = {
+						message: `冻结之后来源上改过这张卡的${changedSideStores.join("、")}，请重新认领以带上最新内容。`,
+					};
+					return {
+						document: null,
+						result: {
+							outcome: "aborted",
+							message: abortAfterLock.message,
+							status: projectPeerTaskReleaseStatus(latest),
+						},
+					};
+				}
 				if (!verification.matches) {
 					abortAfterLock = { message: `冻结之后来源工作树被改动：${verification.mismatches.join("；")}` };
 					return {

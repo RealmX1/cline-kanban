@@ -193,3 +193,35 @@ export async function stageTaskVisualizationPublication(
 		throw error;
 	}
 }
+
+// 跨实例认领导入修订后抬高本机的发布序号（只升不降）：之后本机的新发布序号更大，不会被判成比导入的修订更旧。
+export async function raiseTaskVisualizationPublicationStagingSequenceToAtLeast(input: {
+	runtimeHomeDirectoryPath?: string;
+	workspaceId: string;
+	taskId: string;
+	minimumPublicationStagingSequence: number;
+}): Promise<void> {
+	if (input.minimumPublicationStagingSequence <= 0) return;
+	const stagingSequencePath = taskVisualizationPublicationStagingSequencePath(
+		input.runtimeHomeDirectoryPath ?? getRuntimeHomePath(),
+		input.workspaceId,
+		input.taskId,
+	);
+	await mkdir(dirname(stagingSequencePath), { recursive: true, mode: 0o700 });
+	await lockedFileSystem.withLock({ path: stagingSequencePath }, async () => {
+		let current = 0;
+		try {
+			current = taskVisualizationPublicationStagingSequenceSchema.parse(
+				JSON.parse(await readFile(stagingSequencePath, "utf8")),
+			);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		if (current >= input.minimumPublicationStagingSequence) return;
+		await lockedFileSystem.writeJsonFileAtomic(
+			stagingSequencePath,
+			taskVisualizationPublicationStagingSequenceSchema.parse(input.minimumPublicationStagingSequence),
+			{ lock: null },
+		);
+	});
+}

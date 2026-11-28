@@ -64,7 +64,11 @@ export async function resolvePeerInstanceClaimedTaskAppendSystemPrompt(input: {
 			.flatMap((column) => column.cards)
 			.find((candidate) => candidate.id === input.workspaceTaskId);
 		const transfer = card?.taskPeerInstanceOwnershipTransfer;
-		if (!card || transfer?.role !== "claimed_from_peer_instance" || transfer.phase !== "active") return null;
+		// 激活的认领卡，以及来源不可用时复制出来的独立卡（同样导入了会话）。
+		const isExecutableClaimedCard =
+			(transfer?.role === "claimed_from_peer_instance" && transfer.phase === "active") ||
+			transfer?.role === "copied_from_peer_instance_without_release_evidence";
+		if (!card || !transfer || !isExecutableClaimedCard) return null;
 		let occasion: PeerInstanceClaimedTaskAppendSystemPromptOccasion | null = null;
 		if (input.launchResumesRecordedNativeConversation) {
 			const paths =

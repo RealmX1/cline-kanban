@@ -51,6 +51,7 @@ import type {
 	RuntimeDismissConnectionRetrySessionsResponse,
 	RuntimeExitCodexTaskConversationSessionPlanModeRequest,
 	RuntimeExitCodexTaskConversationSessionPlanModeResponse,
+	RuntimeExploratoryFindingEntry,
 	RuntimeGetExplorationThreadGraphRequest,
 	RuntimeGetExplorationThreadGraphResponse,
 	RuntimeGetExploratoryFindingsRequest,
@@ -530,6 +531,7 @@ import {
 	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 	kanbanWebUiPageLoadRequestOriginNonceIssueResponseSchema,
 	runtimeTaskIdAllocationForNewWebUiTaskCardResponseSchema,
+	type WebUiBoardMutationInitiator,
 	webUiBoardMutationInitiatorSchema,
 } from "../core/kanban-web-ui-page-load-request-origin-nonce";
 import {
@@ -582,6 +584,7 @@ import { peerKanbanInstanceProjectCatalogsResponseSchema } from "../core/peer-ka
 import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import type { PeerTaskClaimInitiator } from "../core/peer-task-claim-contract";
 import {
+	type PeerTaskClaimInitiatorLedgerActorEnvelope,
 	peerTaskClaimCopyAsIndependentTaskRequestSchema,
 	peerTaskClaimCopyAsIndependentTaskResponseSchema,
 	peerTaskClaimDiscardResponseSchema,
@@ -766,6 +769,7 @@ import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relati
 import { resolveKanbanActorFromRequestOriginEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { issueKanbanWebUiPageLoadRequestOriginNonce } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
+import { describeKanbanActorForWebUiBoardMutationInitiator } from "../inter-work-unit-relation-ledger/web-ui-board-mutation-initiator-annotation-pairing-with-board-diff-occurrences";
 import {
 	getNotificationIntelligenceSettings,
 	saveKanbanModelProviderProfile,
@@ -1580,6 +1584,15 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeIngestExploratoryFindingCandidateRequest,
 		) => Promise<RuntimeIngestExploratoryFindingCandidateResponse>;
+		// 跨实例认领导入（第七个写点）：只由 runtime 内的认领作业调用，不对外开 procedure。
+		importFindingsFromPeerInstanceClaim: (
+			workspaceId: string,
+			input: {
+				claimId: string;
+				sourcePersistentKanbanInstanceId: string;
+				findings: RuntimeExploratoryFindingEntry[];
+			},
+		) => Promise<{ importedFindingCount: number }>;
 		getExplorationThreadGraph: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeGetExplorationThreadGraphRequest,
@@ -3893,19 +3906,44 @@ const runtimeApplicationTaskPeerReleaseProcedureRouter = t.router({
 });
 
 // 跨实例认领的来访实例侧（认领到本机）。只给本机用：不在对端分类表里，来访实例调用一律被拒。
-async function resolvePeerTaskClaimInitiator(ctx: RuntimeTrpcContext): Promise<PeerTaskClaimInitiator> {
-	if (ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified")
-		return { initiatorKind: "web_ui_user" };
+// 同时解析账本信封形状的行动者：后台作业写创始来源导入事件时记在发起人名下（只进迁移来历）。
+async function resolvePeerTaskClaimInitiator(
+	ctx: RuntimeTrpcContext,
+	boardMutationInitiator: WebUiBoardMutationInitiator | undefined,
+): Promise<{
+	claimInitiator: PeerTaskClaimInitiator;
+	ledgerActorEnvelope: PeerTaskClaimInitiatorLedgerActorEnvelope | null;
+}> {
 	const resolved = await resolveKanbanActorFromRequestOriginEvidence(
 		ctx.kanbanRequestOriginActorEvidence,
 		createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles(),
 	).catch(() => null);
-	const actor = resolved?.resolvedKanbanActor;
-	if (actor?.kanbanActorKind === "kanban_board_card_work_unit")
-		return { initiatorKind: "kanban_work_unit", workUnit: actor.actingKanbanBoardCardWorkUnit };
-	if (actor?.kanbanActorKind === "kanban_unmanaged_standalone_agent_conversation_session_work_unit")
-		return { initiatorKind: "kanban_work_unit", workUnit: actor.actingStandaloneAgentConversationSession };
-	return { initiatorKind: "unidentified_local_client" };
+	// 页面请求只在带了发起方标注时细化成手势或自动流转（与建卡同一套规则）；CLI 声明头优先，不会走到这里。
+	const actor =
+		resolved?.resolvedKanbanActor.kanbanActorKind ===
+			"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation" &&
+		boardMutationInitiator
+			? describeKanbanActorForWebUiBoardMutationInitiator(boardMutationInitiator)
+			: resolved?.resolvedKanbanActor;
+	const ledgerActorEnvelope =
+		resolved && actor
+			? {
+					resolvedKanbanActor: actor,
+					actorNativeConversationSessionIdentity: resolved.actorNativeConversationSessionIdentity,
+					actorKanbanTaskConversationSessionId: resolved.actorKanbanTaskConversationSessionId,
+					actorRepositoryIdentityAtEventTime: resolved.actorRepositoryIdentityAtEventTime,
+					invokingKanbanCliCodeVersion: resolved.invokingKanbanCliCodeVersion,
+				}
+			: null;
+	const claimInitiator: PeerTaskClaimInitiator =
+		ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified"
+			? { initiatorKind: "web_ui_user" }
+			: actor?.kanbanActorKind === "kanban_board_card_work_unit"
+				? { initiatorKind: "kanban_work_unit", workUnit: actor.actingKanbanBoardCardWorkUnit }
+				: actor?.kanbanActorKind === "kanban_unmanaged_standalone_agent_conversation_session_work_unit"
+					? { initiatorKind: "kanban_work_unit", workUnit: actor.actingStandaloneAgentConversationSession }
+					: { initiatorKind: "unidentified_local_client" };
+	return { claimInitiator, ledgerActorEnvelope };
 }
 const localPeerTaskClaimProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(({ ctx, next }) => {
 	if (ctx.peerKanbanInstanceAccessorPrincipal)
@@ -3931,7 +3969,7 @@ const runtimeApplicationPeerTaskClaimProcedureRouter = t.router({
 		.mutation(
 			async ({ ctx, input }) =>
 				await ctx.peerTaskClaimApi
-					.start(input, await resolvePeerTaskClaimInitiator(ctx))
+					.start(input, await resolvePeerTaskClaimInitiator(ctx, input.boardMutationInitiatorOfClaimedTaskCards))
 					.catch(rethrowPeerTaskClaimRequestError),
 		),
 	getStatus: localPeerTaskClaimProcedure

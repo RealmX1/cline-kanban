@@ -1377,3 +1377,52 @@ export async function mergeTransferredTaskCommitIntegrationProvenance(
 		});
 	});
 }
+
+// ── 跨实例认领（ad16b）─────────────────────────────────────────────────────────────
+// 提交对象随 Git 材料原样到了本机（SHA 不变），所以来源记下的各世代（创建锚点、观测到的任务提交、
+// 已提交改动量的留存历史）在本机照样成立，只需把 taskId 换成本机卡的。来源机器上的工作树快照（绝对路径、
+// reflog 令牌）不带：本机下次探测自己重算。
+
+export async function readTaskCommitIntegrationProvenanceEntryForPeerInstanceClaimExport(
+	workspaceId: string,
+	taskId: string,
+): Promise<unknown | null> {
+	const file = await readProvenanceFile(workspaceId);
+	const entry = file.tasks[taskId];
+	return entry ? { ...entry, lastWorkspaceGitSnapshot: null } : null;
+}
+
+// 本机卡此前只有物化时记的那一世（没有观测到任何任务提交）：整条换成来源的历史。
+// 本机已经观测到自己的提交（不应发生：导入在激活之前）时只把来源的世代接在前面，不动本机的观测。
+// 重放：本机记录的第一世已是来源的第一世，跳过。
+export async function importTaskCommitIntegrationProvenanceFromPeerInstanceClaim(input: {
+	workspaceId: string;
+	targetTaskId: string;
+	sourceEntry: unknown;
+}): Promise<"imported" | "already_imported"> {
+	const source = taskCommitIntegrationProvenanceEntrySchema.parse(input.sourceEntry);
+	return await mutateProvenanceFile(input.workspaceId, (file) => {
+		const existing = file.tasks[input.targetTaskId];
+		const sourceFirstIncarnationId = source.incarnations[0]?.incarnationId;
+		if (existing && sourceFirstIncarnationId && existing.incarnations[0]?.incarnationId === sourceFirstIncarnationId)
+			return "already_imported";
+		const existingHasOwnObservations = Boolean(
+			existing?.incarnations.some((incarnation) => incarnation.observedTaskCommits.length > 0),
+		);
+		file.tasks[input.targetTaskId] = {
+			...source,
+			taskId: input.targetTaskId,
+			baseRef: existing?.baseRef ?? source.baseRef,
+			incarnations:
+				existing && existingHasOwnObservations
+					? [...source.incarnations, ...existing.incarnations]
+					: source.incarnations,
+			lastWorkspaceGitSnapshot: existing && existingHasOwnObservations ? existing.lastWorkspaceGitSnapshot : null,
+			committedLineChangeStatisticsByCommitSha: {
+				...(source.committedLineChangeStatisticsByCommitSha ?? {}),
+				...(existing?.committedLineChangeStatisticsByCommitSha ?? {}),
+			},
+		};
+		return "imported";
+	});
+}

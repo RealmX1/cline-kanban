@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { agentConversationSessionIdentityKeySchema } from "./inter-work-unit-relation-ledger-event-contract";
+import { webUiBoardMutationInitiatorSchema } from "./kanban-web-ui-page-load-request-origin-nonce";
 import { persistentKanbanInstanceIdSchema } from "./peer-kanban-instance-access-contract";
 import {
 	peerInstanceDisplayReferenceSchema,
@@ -16,6 +18,8 @@ import {
 	peerTaskReleasePreviewResponseSchema,
 	peerTaskReleaseRecordPhaseSchema,
 } from "./peer-task-claim-protocol-contract";
+import { taskCreationOriginSchema } from "./task-creation-origin-contract";
+import { getRelationNeighborhoodSummaryResponseSchema } from "./work-unit-relation-read-api-contract";
 
 // 跨实例认领的来访实例侧（B）：本机认领作业的持久记录与本机接口。CLI 与界面都只调本机 runtime，
 // 由 runtime 的作业去调所属实例；作业每一步都幂等，重启后从记录继续。
@@ -37,6 +41,52 @@ export const peerTaskFreshMainSessionHandoverSchema = z.object({
 	untransferredItemTexts: z.array(z.string().max(400)).max(5),
 });
 export type PeerTaskFreshMainSessionHandover = z.infer<typeof peerTaskFreshMainSessionHandoverSchema>;
+
+// 认领发起人的完整行动者解析（账本信封形状）。后台作业写「创始来源导入」事件时记在发起人名下：
+// 发起人只进迁移来历，不顶替创建者（10d58）。读盘容忍：行动者按 passthrough 读。
+export const peerTaskClaimInitiatorLedgerActorEnvelopeSchema = z.object({
+	resolvedKanbanActor: z.object({ kanbanActorKind: z.string() }).passthrough(),
+	actorNativeConversationSessionIdentity: agentConversationSessionIdentityKeySchema.nullable(),
+	actorKanbanTaskConversationSessionId: z.string().nullable(),
+	actorRepositoryIdentityAtEventTime: z.object({ workspaceId: z.string(), repositoryPath: z.string() }).nullable(),
+	invokingKanbanCliCodeVersion: z.string().nullable(),
+});
+export type PeerTaskClaimInitiatorLedgerActorEnvelope = z.infer<typeof peerTaskClaimInitiatorLedgerActorEnvelopeSchema>;
+
+// 来源卡的创始来源：材料下载完后直连来源读一次（workUnit.getTaskCreationOrigin），换算到本机命名空间后存下。
+// 读不到只记原因，不拦认领；导入事件据此写「未记录」以外的创始来源。
+export const peerTaskClaimSourceTaskCreationOriginSchema = z.discriminatedUnion("readState", [
+	z.object({
+		readState: z.literal("read"),
+		readAtEpochMs: z.number().int().nonnegative(),
+		importedTaskCreationOriginSnapshot: taskCreationOriginSchema,
+	}),
+	z.object({
+		readState: z.literal("unavailable"),
+		readAtEpochMs: z.number().int().nonnegative(),
+		unavailableReason: z.string(),
+		// 读取失败（网络、超时、来源账本暂不可读）可以重读：激活与启动恢复时来源多半可达，再读一次，有上限。
+		// 来源给出本机不认识的格式时不重读。
+		retryable: z.boolean().default(false),
+		readAttemptCount: z.number().int().positive().default(1),
+	}),
+]);
+export type PeerTaskClaimSourceTaskCreationOrigin = z.infer<typeof peerTaskClaimSourceTaskCreationOriginSchema>;
+
+// 来源卡在冻结那一刻的一度关系邻域（只读）。引用都在来源实例的命名空间里，本机不据此建关系；
+// 两端都在同一批迁移里的关系由批量认领在本机重建（M5）。
+export const peerTaskClaimSourceRelationNeighborhoodSnapshotSchema = getRelationNeighborhoodSummaryResponseSchema
+	.pick({
+		subjectWorkUnit: true,
+		recordedRelations: true,
+		assertedRelations: true,
+		neighborWorkUnits: true,
+		renderedNeighborhoodSummaryText: true,
+	})
+	.extend({ capturedAtEpochMs: z.number().int().nonnegative() });
+export type PeerTaskClaimSourceRelationNeighborhoodSnapshot = z.infer<
+	typeof peerTaskClaimSourceRelationNeighborhoodSnapshotSchema
+>;
 
 export const peerTaskClaimPhaseSchema = z.enum([
 	"preparing",
@@ -108,9 +158,38 @@ export const peerTaskClaimRecordSchema = z.object({
 			notices: z.array(peerTaskReleaseNoticeSchema),
 			// 主会话回落全新会话时交给新会话的要点（随启动说明注入）；原生续接或没有会话时为 null。
 			freshMainSessionHandover: peerTaskFreshMainSessionHandoverSchema.nullable().default(null),
+			// 来源会话 ID → 本机会话 ID：附属存储导入按它改写会话引用（旧记录没有时按「主会话随卡、其余不变」）。
+			targetSessionIdBySourceSessionId: z.record(z.string(), z.string()).default({}),
+			// 原生对话迁过来了的本机会话：只有它们的历史里有来源的轮次与消息，turn 锚与草稿的已用证据才保留。
+			nativelyContinuedTargetSessionIds: z.array(z.string()).default([]),
 		})
 		.nullable()
 		.default(null),
+	// 附属存储（prompts、可视化、findings、部署后验证定义、commit provenance）的导入进度：逐个存储打完成标记，
+	// 重启后从没做完的继续；全部做完后写 completedAtEpochMs。导不进去的只进提示，不拦激活。
+	sideStoreImport: z
+		.object({
+			completedStoreNames: z.array(z.string()),
+			notices: z.array(peerTaskReleaseNoticeSchema),
+			completedAtEpochMs: z.number().int().nonnegative().nullable(),
+		})
+		.nullable()
+		.default(null),
+	// 来源关系快照另存一个文件（体量可达数百 KiB，不随记录反复重写、也不进 claim-status 的输出）；这里只记状态。
+	sourceRelationNeighborhoodSnapshotState: z.enum(["stored", "unreadable"]).nullable().default(null),
+	// 用户选择「复制为独立新任务」的决定：先落盘再导入内容，中途重启后作业见到它就把复制做完，不再继续认领。
+	copyAsIndependentTaskRequest: z
+		.object({
+			requestedAtEpochMs: z.number().int().nonnegative(),
+			authorization: z.object({ userQuote: z.string().min(1), sourceReference: z.string().min(1) }),
+		})
+		.nullable()
+		.default(null),
+	// 发起认领时解析出的行动者（旧记录没有：导入事件改记在认领服务名下）。
+	claimInitiatorLedgerActorEnvelope: peerTaskClaimInitiatorLedgerActorEnvelopeSchema.nullable().default(null),
+	sourceTaskCreationOrigin: peerTaskClaimSourceTaskCreationOriginSchema.nullable().default(null),
+	// 创始来源导入事件确认写进本机账本的时刻；为 null 时 runtime 启动恢复会再写一次（按幂等键去重）。
+	creationOriginImportEventRecordedAtEpochMs: z.number().int().nonnegative().nullable().default(null),
 });
 export type PeerTaskClaimRecord = z.infer<typeof peerTaskClaimRecordSchema>;
 
@@ -167,6 +246,8 @@ export const peerTaskClaimStartRequestSchema = peerTaskClaimSourceSelectionSchem
 	agentPermissionModeAuthorization: z
 		.object({ userQuote: z.string().trim().min(1), sourceReference: z.string().trim().min(1) })
 		.optional(),
+	// 界面发起时的发起方标注（与建卡同一套规则：只在页面 nonce 已校验时生效，CLI 声明头优先）。
+	boardMutationInitiatorOfClaimedTaskCards: webUiBoardMutationInitiatorSchema.optional(),
 });
 export type PeerTaskClaimStartRequest = z.infer<typeof peerTaskClaimStartRequestSchema>;
 

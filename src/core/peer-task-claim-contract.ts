@@ -97,6 +97,8 @@ export const taskCopiedFromPeerInstanceWithoutReleaseEvidenceStateSchema = z
 		claimInitiator: peerTaskClaimInitiatorSchema,
 		copiedAtEpochMs: z.number().int().nonnegative(),
 		lastChangedAtEpochMs: z.number().int().nonnegative(),
+		// 复制时同样导入会话：主会话怎么接上（启动时追加的说明据此措辞）。
+		mainSessionContinuation: peerTaskClaimMainSessionContinuationSchema.optional(),
 	})
 	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
 	.strip();

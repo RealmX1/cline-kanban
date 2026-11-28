@@ -402,6 +402,12 @@ describe("会话摘要改写成本机形态", () => {
 		expect(unbound.mainSessionContinuation).toBe("fresh_session");
 		expect(unbound.sessions["task-b"]).toBeUndefined();
 		expect(unbound.notices.map((notice) => notice.code)).toContain("former_main_session_not_transferred");
+		// 本机的主会话是卡 ID 上的全新会话：属于来源主会话的附属内容（prompts、findings）跟着它走，
+		// 不能指到没迁过来的那条侧会话上；它也不算原生续接。
+		expect(unbound.targetSessionIdBySourceSessionId[sideSessionId]).toBe("task-b");
+		expect(unbound.nativelyContinuedTargetSessionIds).not.toContain("task-b");
+		expect(bound.targetSessionIdBySourceSessionId[sideSessionId]).toBe(sideSessionId);
+		expect(bound.nativelyContinuedTargetSessionIds).toContain(sideSessionId);
 	});
 });
 

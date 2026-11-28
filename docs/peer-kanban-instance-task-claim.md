@@ -2,7 +2,7 @@
 
 来访实例 B 把已配对的所属实例 A 上的任务认领到本机：卡片、工作树（含未提交改动）与执行权迁到 B，接着在 B 上做。任务 `ad16b`，方案与用户决定见任务卡；跨实例访问的基础（配对、三档权限、对端入口、来访记录）见 `docs/peer-kanban-instance-access-and-unified-board.md`。
 
-本文描述现行机制。当前完成到 M2（单卡核心与会话续接）；附属存储（M3）、界面（M4）、批量（M5）尚未落地，见文末「边界」。
+本文描述现行机制。当前完成到 M3（单卡核心、会话续接、附属存储与创始来源）；界面（M4）、批量（M5）尚未落地，见文末「边界」。
 
 ## 角色与入口
 
@@ -108,7 +108,20 @@
   - **会话摘要改写成本机形态**，在 workspace state 写锁内与主会话绑定一起写入，再装进会话管理器（已打开的终端面板保留订阅）。主会话 ID 随卡换成本机 ID；侧会话 ID 原样沿用，撞上本机别的卡的会话（例如 A→B→A 时 A 的已迁出卡还保留着同一批侧会话）时换成由 claimId 推出的确定新 ID。creator、回报目标、上下文来源、父会话等引用按映射改写（回报目标没迁过来时改指主会话），进展与阶段目标的所属会话一并改写；facet 写完整的 idle 三元组，进程期字段清空；侧会话启动设置里的权限档位与卡片同规则收紧。续接交给现有链路：用户打开任务时前端自动续跑，adapter 按原生 ID 寻址。来源交接过主会话时，只在当前主会话原生续接时把卡绑定到它。
   - **回落。** 其他 agent（Kimi、Cursor、OMP、Droid、Kiro），以及导出、导入或核对失败的会话：主会话不导入摘要（否则重载时会从卡片回填 agentId、被当成可续跑的旧会话），下次启动是全新会话，来源会话的阶段目标、最近进展与没迁过来的内容随启动说明交给它；侧会话只保留元数据与进展（不能恢复）。原因逐条进认领记录的 `sessionImport.notices`。预检列出两端的 Codex 版本，不同时提示 Codex 会话多半会回落。
   - **启动时的说明**（`src/prompts/peer-instance-claimed-task-append-system-prompt.ts`）。只在两种启动时追加到系统提示：续接迁来的原生对话时，点明历史里来源机器上的路径已失效；主会话回落后第一次全新启动时，让它在已有改动上继续、给出交接要点。其余启动不加。说明不占回合，不要求 agent 核对或汇报。
-- **创始来源与迁移来历是两维。** B 上的建卡事件由系统组件写入，不带 `onBehalfOfInitiatingWorkUnit`，所以不会把发起认领的人记成创建者。发起人只记在 `claimInitiator` 里，作为迁移来历。
+- **附属存储**（`src/peer-kanban-instance-access/peer-task-side-stores/`）。A 冻结时每个存储各导出一份可移植文件集材料（blob 种类 `side_store_snapshot`，标签是存储名），与 Git、原生会话共用体量上限；B 在会话导入之后（要用会话 ID 映射，映射存在 `sessionImport.targetSessionIdBySourceSessionId`）、激活之前按下面的顺序经各自唯一写点导入，逐个存储在 `sideStoreImport` 里打完成标记，重启后从没做完的继续。每个存储的导入各自幂等，瞬时失败（文件锁超时之类）重试几次；仍导不出来或导不进去只进提示（`side_store_not_transferred`／`side_store_not_imported`，带 `sideStoreName`），不拦认领。只迁定义与内容，不迁来源机器上的过程状态。
+  - **停写证据同样覆盖附属存储。** 执行围栏只拦 agent，界面与 CLI 仍能在冻结之后改这张卡的 prompt、finding、验证定义与可视化。A 在 commit 时逐个重导出、与冻结时的材料比对哈希（冻结时就没导出成功的不比），变了就按 `source_changed_after_freeze` 中止，提示重新认领，不让 B 拿走过时的版本。
+  - **没有原生续接的会话**（主会话回落、侧会话只剩元数据）：本机历史里没有来源的轮次与消息，findings 的轮次锚降为会话级，草稿的「已用」证据不带（只留「已用」标记）。交接过的主会话没能导入时，来源主会话名下的附属内容归到本机卡 ID 上的全新主会话。
+  - **部署后验证定义**：定义连同资产目录（脚本、fixture，保留可执行位）迁到本机卡上，资产目录改成本机的规范目录（来源自定义的绝对路径不带，否则清理会删到本机同名路径），过与 `verification register` 同一道护栏（`src/deployment/authored-verification-definition-registration-guards.ts`）；带脚本、入口文件却没随资产过来的不注册。验证结论（`verifiedAt`、结案原因、待确认）属于来源的部署组，永不导入。`verificationId` 一律由 claimId 与来源 id 推出（并发的两次认领不会争同一个 id）；本机这张卡上已有这个 id 视为重放，不重新注册（重新注册会换注册号并取消正在执行的验证）。
+  - **commit provenance**：提交对象随 Git 材料到了本机、SHA 不变，所以来源记下的各世代（创建锚点即来源的 base 边界、观测到的任务提交、已提交改动量的留存历史）原样换到本机卡上，替换物化时记的占位世代；来源的工作树快照（绝对路径、reflog 令牌）不带，本机下次探测自己重算。
+  - **任务可视化**：全部已发布修订（修订历史与版本号）迁过来，归属（workspace、任务、会话、仓库路径）改成本机的；入口 HTML 带任务署名时按本机卡重写署名，`revisionId` 随内容重算；当前版本号与发布时间以来源登记表为准（同样内容再发布时修订目录沿用第一次的）。待处理的预览请求不带。本机的发布序号按导出时登记表里的最大序号抬高（重放也抬），免得本机的新发布被判成更旧的版本。可视化 ID 由发布时的 key（没给 key 时是来源机器上源 HTML 的绝对路径）推出，所以没给 key 的可视化在本机重新发布时会成为一个新的可视化。
+  - **任务作用域的 prompts**：按会话 ID 分桶（不是卡 ID），只迁这张卡名下各会话的桶，字段原样保留；草稿的「已用」证据改写到本机的 workspace 与会话。导入走 prompt library 的新 mutation `import_task_scoped_prompts_from_peer_instance_claim`：同一个桶里已有同 id 视为重放，同 id 在别的桶里时换成由桶与 id 推出的确定新 id。
+  - **Exploratory findings**：条目本身没有卡 ID，只迁 provenance 链接指向这张卡会话的条目，链接只留指向这张卡会话的；`turnCheckpointCommit` 置空（来源的 turn checkpoint 不随 Git 材料过来）。写入走 `exploratory-api.ts` 的第七个写点 `importFindingsFromPeerInstanceClaim`（runtime 内部调用，不对外开 procedure），条目带 `importedFromPeerInstanceClaim` 以便重放跳过；同 id 被本机另一条占着时换成确定 id，取代关系随之改写；导入后必须在容量裁剪中全部存活，否则整体放弃并记提示。
+  - **来源上的关系**：A 冻结时把来源卡的一度关系邻域作为只读快照带上（`side_store_snapshot`，标签 `source_relation_neighborhood_snapshot`：认不得这个标签的旧版认领方直接忽略）。B 激活时另存一个文件（`peer-task-claim-source-relation-neighborhoods/<claimId>.json`，`readPeerTaskClaimSourceRelationNeighborhoodSnapshot`），记录里只记 `sourceRelationNeighborhoodSnapshotState`。引用都在来源实例的命名空间里，本机不据此建关系。界面显示「来源实例上的关系」随 M4 接线。
+- **创始来源与迁移来历是两维**（契约由任务 `10d58` 定义，见 `docs/task-creation-origin-metadata.md`）。
+  - B 上的建卡事件意图是 `PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND`，由系统组件写入、不带 `onBehalfOfInitiatingWorkUnit`，投影不为它投影 created_by，所以不会把发起认领的人记成创建者。
+  - 材料下载完后，认领作业直连 A 读 `workUnit.getTaskCreationOrigin`，按本机 schema 校验后用 `buildTaskCreationOriginSnapshotForClaimImportFromDirectSourceKanbanInstanceRead` 换算到本机命名空间（只换算这一次），存进认领记录的 `sourceTaskCreationOrigin`。读取期间观察到撤权的应答丢弃；commit 之前撤权丢弃认领时这个字段与其他读来的内容一起清掉。读取失败（网络、超时、来源账本暂不可读）记为可重试，激活与启动恢复时再读，至多 5 次；来源给出本机不认识的格式时不重读。
+  - 激活（以及复制为独立新任务）之后在后台写 `task_creation_origin_imported_from_source_kanban_instance_card`：主语是本机卡，行动者是发起人（发起认领时解析好的账本行动者存在 `claimInitiatorLedgerActorEnvelope`；界面发起时带 `boardMutationInitiatorOfClaimedTaskCards` 标注才算用户手势），幂等键 `<claimId>:creation-origin-import`。写进账本后在记录上记 `creationOriginImportEventRecordedAtEpochMs`，没记上的由 runtime 启动恢复再写一次。读不到来源的创始来源时不写，卡上显示「未记录」。投影规则没有改，投影版本不变。
+- **复制为独立新任务**同样导入会话与附属存储（来源永久不可用时这是唯一的出路），也写创始来源导入事件；启动时的说明对复制出来的卡同样生效。复制决定（`copyAsIndependentTaskRequest`）先落盘、再导入内容：中途重启后作业见到它就把复制做完，不会回到正常认领、也不会再发 commit。
 
 ## CLI
 
@@ -138,7 +151,7 @@ kanban task release-cancel --claim-id <id> [--project-path <A 上的项目>]   #
   - 侧会话已结清的 operation 记录不随迁。
   - Claude 转录里有 `session-owner`（账号与组织 UUID），B 登录的是另一个账号时 `--resume` 的行为未测；Codex 端到端只在本机实测过。两者留给部署后验证。
 - **没有工作树的卡（M5）。** 现在只迁有工作树的任务；从未启动的 Backlog 卡在预检时就报 `task_worktree_missing`。「只迁卡片、到 B 上再建工作树」随批量与整项目迁移一起做。
-- **附属存储（M3）。** prompts、可视化、findings、PDV 定义、commit provenance、关系与创始来源。关系与创始来源沿用任务 `10d58` 定义的「另一台设备上的任务」引用格式与投影版本安排；它们的采集与还原都是尽力而为，失败只记为「未记录」，不拦认领。
+- **附属存储的已知缺口。** 两端都在同一批迁移里的关系由批量认领在本机重建（M5）；单卡认领只带来源上的关系快照。命令执行历史、RVF 记录、结案历史、交接产物、通知等不迁移，留在来源上可读。
 - **界面（M4）。** 认领对话框、迁出横幅与取消、「已迁出」分组与筛选、来源徽标。
 - **批量与整项目（M5）。** 协议已经按批量设计（入参是列表），共享 bundle 与并发下载还没做。
 - **Git 的已知缺口。** bundle 抓取时 fsck 是否生效还没有测试；两端的换行或编码配置（`core.autocrlf`、`eol`／`text`／`working-tree-encoding` 属性）不同时，树一致不保证磁盘字节一致。

@@ -7,6 +7,7 @@ import type { PeerTaskReleaseStatus } from "../../../src/core/peer-task-claim-pr
 import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { createPeerTaskReleaseService } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import { updatePeerKanbanInstanceAccessLocalSettings } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { mutateWorkspacePromptLibrary } from "../../../src/state/prompt-library-store";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import {
 	loadWorkspaceBoardById,
@@ -157,10 +158,12 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 			getWorkspaceTaskExecutionFenceRegistry(scope.workspaceId).readTaskExecutionFence(sourceTask.taskId),
 		).not.toBeNull();
 		const frozen = await waitForPhase("grant-1", claimId, "frozen");
-		expect(frozen.found && frozen.manifest?.blobs.map((blob) => blob.kind)).toEqual([
-			"git_bundle",
-			"task_card_snapshot",
-			"task_session_summaries",
+		// 工作树建立时记下的 commit provenance 作为附属存储一起带上。
+		expect(frozen.found && frozen.manifest?.blobs.map((blob) => [blob.kind, blob.label ?? null])).toEqual([
+			["git_bundle", null],
+			["task_card_snapshot", null],
+			["task_session_summaries", null],
+			["side_store_snapshot", "task_commit_integration_provenance"],
 		]);
 		// 应答丢失后原样重发：拿到同一条记录。
 		const replayed = await service.request(scope, originOf("grant-1"), {
@@ -289,6 +292,33 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 		expect(
 			getWorkspaceTaskExecutionFenceRegistry(scope.workspaceId).readTaskExecutionFence(sourceTask.taskId),
 		).toBeNull();
+		await service.close();
+	});
+
+	it("冻结之后在来源上改了这张卡的附属存储（例如任务 prompt）：提交时中止，提示重新认领", async () => {
+		const { scope, service, sourceTask, readCard, waitForPhase, evidenceOf } = await scenario();
+		const claimId = randomUUID();
+		await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId, sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		const frozen = await waitForPhase("grant-1", claimId, "frozen");
+		await mutateWorkspacePromptLibrary(scope.workspaceId, {
+			kind: "upsert_prompt",
+			promptId: randomUUID(),
+			text: "冻结之后写的草稿",
+			scope: "task",
+			taskId: sourceTask.taskId,
+		});
+		const response = await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidenceOf(frozen),
+			claimedTaskOnPeerInstance: { workspaceId: "target", taskId: "tgt01", taskIncarnationCreatedAtEpochMs: 5 },
+		});
+		expect(response.outcome).toBe("aborted");
+		expect(response.status).toMatchObject({ phase: "aborted", abortReason: "source_changed_after_freeze" });
+		expect(response.message).toContain("prompts");
+		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
 		await service.close();
 	});
 
