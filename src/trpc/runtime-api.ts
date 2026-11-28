@@ -108,6 +108,7 @@ import type {
 	RuntimeUpdateStatusResponse,
 	TerminalDeliveryStatus,
 } from "../core/api-contract";
+import { runtimeTaskPromptDeliveryHistoryReadRequestSchema } from "../core/api-contract";
 import {
 	parseAgentSessionTransportSwitchRequest,
 	parseAnswerAgentRaisedPendingUserDecisionRequest,
@@ -133,6 +134,7 @@ import {
 import { formatDeferredHarnessGeneratedPromptsAsExplicitUserReleasedPrompt } from "../core/harness-generated-restoration-prompt";
 import { isHomeAgentSessionId, isHomeAgentSessionIdForWorkspace } from "../core/home-agent-session";
 import { buildQueuedProgrammaticInjectionQueueEntryId } from "../core/queued-programmatic-injection-ledger-receipt-mirroring";
+import { buildRuntimeQueuedTaskPromptDeliveryProjection } from "../core/queued-task-prompt-delivery-projection";
 import {
 	isSessionInActiveTurn,
 	isTaskConversationSessionWithoutTaskLifecycleAuthority,
@@ -153,7 +155,6 @@ import {
 	resolveTaskChatMessageTargetConversationSessionSummary,
 } from "../core/task-main-conversation-session-binding";
 import { getTaskMessageInjectionLedgerPath } from "../core/task-message-injection-ledger";
-
 import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
 import {
@@ -196,6 +197,7 @@ import {
 } from "../state/managed-task-prompt-delivery-coordinator";
 import { clearNotificationLog, markTaskNotificationsVisited } from "../state/notification-log-store";
 import { mutateWorkspacePromptLibrary, readWorkspacePromptLibrarySnapshot } from "../state/prompt-library-store";
+import { readQueuedTaskPromptDeliveryHistoryPage } from "../state/queued-task-prompt-delivery-history-archive";
 import {
 	getWorkspaceQueuedTaskPromptDeliveriesPath,
 	isQueuedTaskPromptDeliveryQueueCapacityExhaustedForTask,
@@ -4025,6 +4027,40 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					ok: false,
 					queue: null,
 					projectedEntriesByTaskId: null,
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
+		},
+		getTaskPromptDeliveryHistory: async (workspaceScope, input) => {
+			try {
+				const request = runtimeTaskPromptDeliveryHistoryReadRequestSchema.parse(input);
+				const page = await readQueuedTaskPromptDeliveryHistoryPage({
+					workspaceId: workspaceScope.workspaceId,
+					taskId: request.taskId,
+					limit: request.limit,
+					cursor: request.cursor ?? null,
+				});
+				const nowEpochMs = Date.now();
+				return {
+					ok: true,
+					entries: page.records.map((record) => ({
+						archivedAt: record.archivedAt,
+						archiveReason: record.archiveReason,
+						// 归档条目都已离开调度：不算阻塞原因，也不再比对 Prompt Library 是否改过。
+						projection: buildRuntimeQueuedTaskPromptDeliveryProjection(record.entry, {
+							resolveDispatchBlockReasonForQueuedEntry: () => null,
+							currentPromptLibraryEntryTextSha256ByEntryId: null,
+							nowEpochMs,
+						}),
+						text: record.entry.text,
+					})),
+					nextCursor: page.nextCursor,
+				};
+			} catch (error) {
+				return {
+					ok: false,
+					entries: [],
+					nextCursor: null,
 					error: error instanceof Error ? error.message : String(error),
 				};
 			}

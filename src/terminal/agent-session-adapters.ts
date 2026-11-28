@@ -160,6 +160,9 @@ export interface PreparedAgentLaunch {
 	// session-manager 在 PTY spawn 成功、新会话装载之后调用一次，提交注入回执；准备或 spawn 失败绝不调用。
 	// 后台记账、按幂等键去重、绝不抛错，不影响启动。
 	commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded?: () => void;
+	// 首条 prompt 实际交给 agent 的正文（带图时含图片路径前缀；由 prepareAgentLaunch 在合流点填写，adapter 不设）。
+	// 启动首发的接受核验必须拿它与原生转录比对，而不是拿用户填写的原文。
+	startupPromptTextAsHandedToAgent?: string;
 }
 
 interface HookContext {
@@ -2849,6 +2852,10 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 	});
 	const commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded =
 		interWorkUnitRelationNeighborhoodSessionStartInjection?.commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded;
+	const preparedAgentLaunchWithStartupPromptText: PreparedAgentLaunch = {
+		...preparedAgentLaunch,
+		startupPromptTextAsHandedToAgent: preparedPrompt,
+	};
 	if (
 		!interWorkUnitRelationNeighborhoodAppendSystemPrompt ||
 		!commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded ||
@@ -2857,7 +2864,10 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 			interWorkUnitRelationNeighborhoodAppendSystemPrompt,
 		)
 	) {
-		return preparedAgentLaunch;
+		return preparedAgentLaunchWithStartupPromptText;
 	}
-	return { ...preparedAgentLaunch, commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded };
+	return {
+		...preparedAgentLaunchWithStartupPromptText,
+		commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded,
+	};
 }

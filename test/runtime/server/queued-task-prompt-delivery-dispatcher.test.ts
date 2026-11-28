@@ -636,6 +636,18 @@ describe("queued-task-prompt-delivery-dispatcher — PTY 回执与失败路由",
 	});
 });
 
+describe("queued-task-prompt-delivery-dispatcher — 同一用户回合内阻塞解除", () => {
+	it("模态待答被交还为普通用户回合（无新的停止边沿）时立即出队，不等兜底巡检", async () => {
+		const harness = createHarness();
+		harness.observe(stoppedSummary(1, { userTurnKind: "plan_review" }));
+		await harness.enqueue("q1", "跑测试");
+		expect(harness.sends).toHaveLength(0);
+		harness.observe(stoppedSummary(1, { userTurnKind: "interrupted" }));
+		await harness.dispatcher.whenIdle();
+		expect(harness.sends).toHaveLength(1);
+	});
+});
+
 describe("queued-task-prompt-delivery-dispatcher — 陈旧认领与取消", () => {
 	// 认领与 send 之间会话换了活体（例：用户恰好重启了终端）：认领说的已经不是「这个活体的这一轮」。
 	it("认领之后会话换了活体 ⇒ 释放认领回 queued、什么都不发、不计尝试", async () => {

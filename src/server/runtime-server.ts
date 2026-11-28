@@ -644,6 +644,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			deps.workspaceRegistry
 				.getTerminalManagerForWorkspace(workspaceId)
 				?.hasPendingProgrammaticTaskChatInputDelivery(taskId) ?? false,
+		findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt: (workspaceId, taskId, input) =>
+			deps.workspaceRegistry
+				.getTerminalManagerForWorkspace(workspaceId)
+				?.findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt(taskId, input) ?? null,
 		resolveWorkspaceScope: (workspaceId) => {
 			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
 			return workspacePath === null ? null : { workspaceId, workspacePath };

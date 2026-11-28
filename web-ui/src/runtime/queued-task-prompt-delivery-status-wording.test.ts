@@ -4,7 +4,10 @@ import { describe, expect, it } from "vitest";
 
 import {
 	describeInFlightDeliveryCancelResult,
+	describeQueuedTaskPromptDeliveryLateConfirmation,
+	describeQueuedTaskPromptDeliveryMatchedHumanDelivery,
 	describeQueuedTaskPromptDeliveryStatusChip,
+	describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation,
 	describeQueuedTaskPromptDispatchBlockReason,
 	isQueuedTaskPromptDeliveryInFlight,
 	summarizeQueuedTaskPromptDeliveryCountIndicator,
@@ -109,12 +112,139 @@ describe("queued-task-prompt-delivery-status-wording", () => {
 				projection({ queueEntryId: "d", deliveryState: "settled_failed" }),
 				projection({ queueEntryId: "e", awaitsHumanReconfirmationAfterRuntimeRestart: true }),
 			]),
-		).toEqual({ pendingCount: 3, hasFailedEntries: true, hasEntriesAwaitingReconfirmationAfterRestart: true });
+		).toEqual({
+			pendingCount: 3,
+			hasFailedEntries: true,
+			hasUnconfirmedEntries: false,
+			hasEntriesAwaitingReconfirmationAfterRestart: true,
+		});
 		expect(summarizeQueuedTaskPromptDeliveryCountIndicator([])).toEqual({
 			pendingCount: 0,
 			hasFailedEntries: false,
+			hasUnconfirmedEntries: false,
 			hasEntriesAwaitingReconfirmationAfterRestart: false,
 		});
+	});
+
+	const managedDelivery = (
+		overrides: Partial<NonNullable<RuntimeQueuedTaskPromptDeliveryProjection["managedDelivery"]>> = {},
+	): NonNullable<RuntimeQueuedTaskPromptDeliveryProjection["managedDelivery"]> => ({
+		messageType: "programmatic_injection",
+		deliveryStrategy: "after_agent_turn",
+		sourceLabel: null,
+		imageAttachmentCount: 0,
+		terminalDeliveryReceipt: { status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" },
+		...overrides,
+	});
+
+	it("未确认送达只转 warning 角标；确定没送达才转红", () => {
+		const unconfirmed = projection({
+			queueEntryId: "unconfirmed",
+			deliveryState: "settled_failed",
+			managedDelivery: managedDelivery(),
+		});
+		expect(summarizeQueuedTaskPromptDeliveryCountIndicator([unconfirmed])).toMatchObject({
+			hasFailedEntries: false,
+			hasUnconfirmedEntries: true,
+		});
+		const definitelyFailed = projection({
+			queueEntryId: "failed",
+			deliveryState: "settled_failed",
+			managedDelivery: managedDelivery({
+				terminalDeliveryReceipt: { status: "delivery_failed", reason: "human_terminal_contention_timeout" },
+			}),
+		});
+		expect(summarizeQueuedTaskPromptDeliveryCountIndicator([unconfirmed, definitelyFailed])).toMatchObject({
+			hasFailedEntries: true,
+			hasUnconfirmedEntries: true,
+		});
+	});
+
+	it("未确认送达按投递方式说明；只有可迟到改判的原因才承诺自动改判", () => {
+		const explanation = describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation(
+			projection({ deliveryState: "settled_failed", managedDelivery: managedDelivery() }),
+		);
+		expect(explanation).toContain("已交给 agent");
+		expect(explanation).toContain("自动改判");
+		expect(
+			describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation(
+				projection({
+					deliveryState: "settled_failed",
+					managedDelivery: managedDelivery({ deliveryStrategy: "session_startup" }),
+				}),
+			),
+		).toContain("启动提示");
+		const codexUnconfirmed = describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation(
+			projection({
+				deliveryState: "settled_failed",
+				managedDelivery: managedDelivery({
+					terminalDeliveryReceipt: {
+						status: "delivery_failed",
+						reason: "codex_native_prompt_delivery_unconfirmed",
+					},
+				}),
+			}),
+		);
+		expect(codexUnconfirmed).toContain("不要直接重发");
+		expect(codexUnconfirmed).not.toContain("自动改判");
+	});
+
+	it("原生独立回合的失败只有标记过「提交可能开始」才算未确认送达，预检失败是确定没送到", () => {
+		const nativeIndependentFailure = (submissionMayHaveStartedAtEpochMs: number | null) =>
+			projection({
+				deliveryState: "settled_failed",
+				managedDelivery: managedDelivery({
+					terminalDeliveryReceipt: {
+						status: "delivery_failed",
+						reason: "native_independent_user_turn_session_replaced",
+					},
+				}),
+				nativeIndependentUserTurnSubmissionProgress: {
+					predecessorNativeTurnId: "turn-1",
+					submissionMayHaveStartedAtEpochMs,
+				},
+			});
+		expect(describeQueuedTaskPromptDeliveryStatusChip(nativeIndependentFailure(10))).toEqual({
+			label: "未确认送达",
+			tone: "warning",
+		});
+		expect(describeQueuedTaskPromptDeliveryStatusChip(nativeIndependentFailure(null)).tone).toBe("danger");
+	});
+
+	it("已由人工送达的程序化条目显示未再次发送与匹配方式", () => {
+		const matched = projection({
+			deliveryState: "settled_delivered",
+			managedDelivery: managedDelivery({
+				terminalDeliveryReceipt: { status: "delivered_and_submit_confirmed", reason: null },
+				matchedHumanNativeInput: { eventId: "e", observedAtMs: 1, matchKind: "approximate_substring" },
+			}),
+		});
+		expect(describeQueuedTaskPromptDeliveryStatusChip(matched)).toEqual({ label: "已由人工送达", tone: "success" });
+		expect(describeQueuedTaskPromptDeliveryMatchedHumanDelivery(matched)).toContain(
+			"未再次发送（匹配方式：近似匹配）",
+		);
+	});
+
+	it("迟到改判为送达的条目显示迟到确认并说明先前判断", () => {
+		const lateConfirmed = projection({
+			deliveryState: "settled_delivered",
+			managedDelivery: managedDelivery({
+				terminalDeliveryReceipt: { status: "delivered_and_submit_confirmed", reason: null },
+				recoveredTerminalReceiptAtEpochMs: 10,
+				previousUnconfirmedTerminalDeliveryReceipt: {
+					status: "delivery_failed",
+					reason: "submit_confirmation_budget_exhausted",
+				},
+			}),
+		});
+		expect(describeQueuedTaskPromptDeliveryStatusChip(lateConfirmed)).toEqual({
+			label: "已确认送达（迟到确认）",
+			tone: "success",
+		});
+		expect(describeQueuedTaskPromptDeliveryLateConfirmation(lateConfirmed)).toContain("先前记为未确认送达");
+		expect(
+			describeQueuedTaskPromptDeliveryLateConfirmation(projection({ deliveryState: "settled_delivered" })),
+		).toBeNull();
 	});
 
 	// already_delivered 必须让用户看见，不能吞成「取消成功」。

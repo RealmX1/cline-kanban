@@ -1716,6 +1716,9 @@ describe("prepareAgentLaunch hook strategies", () => {
 		const imagePath = imagePathMatch?.[1] ?? "";
 		expect(existsSync(imagePath)).toBe(true);
 		expect(readFileSync(imagePath).toString("utf8")).toBe("hello");
+		// 启动首发的接受核验拿实际交给 agent 的正文（含图片路径前缀）与原生转录比对，而不是用户填写的原文。
+		expect(launch.startupPromptTextAsHandedToAgent).toContain("Attached reference images:");
+		expect(launch.startupPromptTextAsHandedToAgent).toContain(imagePath);
 	});
 
 	it("defers Codex plan-mode startup input until startup UI is ready", async () => {

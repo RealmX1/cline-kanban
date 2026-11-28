@@ -3337,6 +3337,15 @@ export const managedTaskPromptDeliveryMetadataSchema = z.object({
 	recoveredTerminalReceiptAtEpochMs: z.number().optional(),
 	previousUnconfirmedTerminalDeliveryReceipt: injectionLedgerTerminalDeliveryReceiptSchema.nullable().optional(),
 	previousUnconfirmedDeliveryFailureNote: z.string().nullable().optional(),
+	// 程序化长消息投递前，发现同一原生会话里入队之后已有人工送达的同一内容（全文、子串或近似匹配），
+	// 于是记为送达、未再次发送。证据只引用原生事件身份，不复制人工输入正文。
+	matchedHumanNativeInput: z
+		.object({
+			eventId: z.string().min(1),
+			observedAtMs: z.number(),
+			matchKind: z.enum(["normalized_exact", "exact_substring", "approximate_substring"]),
+		})
+		.optional(),
 });
 export type ManagedTaskPromptDeliveryMetadata = z.infer<typeof managedTaskPromptDeliveryMetadataSchema>;
 
@@ -3596,6 +3605,35 @@ export const runtimeTaskPromptDeliveryQueueResponseSchema = z.object({
 	error: z.string().optional(),
 });
 export type RuntimeTaskPromptDeliveryQueueResponse = z.infer<typeof runtimeTaskPromptDeliveryQueueResponseSchema>;
+
+// 已离开热文件的 Queue 投递记录（长期留存的只追加历史），按任务新到旧分页。只读，不对来访实例开放。
+export const runtimeTaskPromptDeliveryHistoryReadRequestSchema = z.object({
+	taskId: z.string().min(1),
+	limit: z.number().int().min(1).max(100).default(20),
+	cursor: z
+		.object({ beforeSettledAt: z.number(), beforeQueueEntryId: z.string().min(1) })
+		.nullable()
+		.optional(),
+});
+export type RuntimeTaskPromptDeliveryHistoryReadRequest = z.input<
+	typeof runtimeTaskPromptDeliveryHistoryReadRequestSchema
+>;
+
+export const runtimeTaskPromptDeliveryHistoryResponseSchema = z.object({
+	ok: z.boolean(),
+	entries: z.array(
+		z.object({
+			archivedAt: z.number(),
+			archiveReason: z.enum(["retention_window_elapsed", "capacity_overflow", "dismissed", "discarded_with_task"]),
+			projection: runtimeQueuedTaskPromptDeliveryProjectionSchema,
+			// 归档条目已不在热文件里，全文随记录一起返回（与 Queue 读取同一隐私边界）。
+			text: z.string(),
+		}),
+	),
+	nextCursor: z.object({ beforeSettledAt: z.number(), beforeQueueEntryId: z.string() }).nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskPromptDeliveryHistoryResponse = z.infer<typeof runtimeTaskPromptDeliveryHistoryResponseSchema>;
 
 export const runtimeTaskPromptDeliveryQueueMutateRequestSchema = z.object({
 	mutation: queuedTaskPromptDeliveryMutationSchema,

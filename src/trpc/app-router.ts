@@ -179,6 +179,8 @@ import type {
 	RuntimeTaskNameSuggestionResponse,
 	RuntimeTaskParkAwaitingDispatchedBackgroundWorkRequest,
 	RuntimeTaskParkAwaitingDispatchedBackgroundWorkResponse,
+	RuntimeTaskPromptDeliveryHistoryReadRequest,
+	RuntimeTaskPromptDeliveryHistoryResponse,
 	RuntimeTaskPromptDeliveryQueueMutateRequest,
 	RuntimeTaskPromptDeliveryQueueMutateResponse,
 	RuntimeTaskPromptDeliveryQueueReadRequest,
@@ -453,6 +455,8 @@ import {
 	runtimeTaskNameSuggestionResponseSchema,
 	runtimeTaskParkAwaitingDispatchedBackgroundWorkRequestSchema,
 	runtimeTaskParkAwaitingDispatchedBackgroundWorkResponseSchema,
+	runtimeTaskPromptDeliveryHistoryReadRequestSchema,
+	runtimeTaskPromptDeliveryHistoryResponseSchema,
 	runtimeTaskPromptDeliveryQueueMutateRequestSchema,
 	runtimeTaskPromptDeliveryQueueMutateResponseSchema,
 	runtimeTaskPromptDeliveryQueueReadRequestSchema,
@@ -1109,6 +1113,10 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskPromptDeliveryQueueReadRequest,
 		) => Promise<RuntimeTaskPromptDeliveryQueueResponse>;
+		getTaskPromptDeliveryHistory: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskPromptDeliveryHistoryReadRequest,
+		) => Promise<RuntimeTaskPromptDeliveryHistoryResponse>;
 		mutateTaskPromptDeliveryQueue: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskPromptDeliveryQueueMutateRequest,
@@ -2617,6 +2625,12 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskPromptDeliveryQueueResponseSchema)
 		.query(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.getTaskPromptDeliveryQueue(ctx.workspaceScope, input);
+		}),
+	getTaskPromptDeliveryHistory: workspaceProcedure
+		.input(runtimeTaskPromptDeliveryHistoryReadRequestSchema)
+		.output(runtimeTaskPromptDeliveryHistoryResponseSchema)
+		.query(async ({ ctx, input }) => {
+			return await ctx.runtimeApi.getTaskPromptDeliveryHistory(ctx.workspaceScope, input);
 		}),
 	mutateTaskPromptDeliveryQueue: workspaceProcedure
 		.input(runtimeTaskPromptDeliveryQueueMutateRequestSchema)

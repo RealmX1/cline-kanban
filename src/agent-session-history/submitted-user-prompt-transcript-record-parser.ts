@@ -4,6 +4,7 @@ import {
 	readUserMessageText,
 } from "agent-conversation-exploration-thread-graph/harness-claude-code";
 import { readTranscriptRecord } from "./bounded-agent-transcript-reader";
+import { unwrapClaudeCodePastedContentWrappers } from "./claude-code-pasted-content-wrapper-unwrapping";
 
 function readTextBlocks(value: unknown, includeTextBlock: (text: string) => boolean = () => true): string {
 	if (typeof value === "string") return includeTextBlock(value) ? value : "";
@@ -83,7 +84,8 @@ export function extractSubmittedUserPromptFromTranscriptRecord(
 	if (sourceAgentId === "claude") {
 		if (record.isSidechain === true || classifyClaudeCodeTranscriptRecord(record) !== "human_typed_turn_boundary")
 			return null;
-		text = readUserMessageText(record);
+		// 粘贴进来的正文（含 Kanban 的 PTY 投递）被 Claude 包成 pasted_content；先还原再判断与比对。
+		text = unwrapClaudeCodePastedContentWrappers(readUserMessageText(record));
 	} else if (sourceAgentId === "codex") {
 		const payload = readTranscriptRecord(record.payload);
 		if (record.type === "event_msg" && payload?.type === "user_message") {

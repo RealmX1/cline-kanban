@@ -143,6 +143,11 @@ import {
 } from "../core/codex-native-prompt-delivery-journal";
 import { resolveKanbanCommandParts } from "../core/kanban-command";
 import {
+	matchPromptDraftAgainstSubmittedUserPrompt,
+	normalizePromptTextForUsageMatching,
+	type PromptDraftUserPromptMatchKind,
+} from "../core/prompt-draft-user-prompt-matching";
+import {
 	applySessionFacets,
 	canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission,
 	deriveSessionFacetsFromLegacyState,
@@ -159,6 +164,7 @@ import {
 	type SummaryWriteDomainEventTiming,
 	VALIDATION_KEEP_WHILE_AGENT_OUTPUT_QUIET_MS,
 } from "../core/session-activity";
+import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../core/submitted-prompt-text-receipt-equality";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
 import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
@@ -361,6 +367,14 @@ const POST_ADOPTION_RESIZE_NUDGE_RESTORE_DELAY_MS = 150;
 // 期间 agent 被串行的同步 hook 卡住发不出几条新事件。
 const MAX_RECENTLY_APPLIED_HOOK_EVENT_DELIVERY_IDEMPOTENCY_KEYS = 32;
 const MAX_RECENTLY_ACCEPTED_AGENT_CONVERSATION_INPUT_EVENT_IDENTITIES_PER_ACTIVE_PROCESS = 128;
+// 按键后请求转录读取的两拍：第一拍覆盖 Claude 写入中断标记的常见延迟，第二拍兜住观察器冷却与慢盘。
+const CLAUDE_CODE_USER_INTERRUPTION_PROBE_DELAYS_MS = [1_500, 6_000] as const;
+// Claude 中断可交还用户的模态待答：拒绝问题 / 计划 / 授权后按 Esc，TUI 回到空输入框而 hook 不报。
+// needs_input（Notification 兜底的「待输入」）不在此列：它不表示 agent 停在某个具体决定上，中断不改变它。
+const CLAUDE_CODE_MODAL_USER_TURN_KINDS_CLEARED_BY_USER_INTERRUPTION: ReadonlySet<RuntimeTaskSessionUserTurnKind | null> =
+	new Set(["question", "plan_review", "permission"]);
+// 去重只需覆盖「排队等待期间」的人工输入；排队条目最多等到 agent 结束一轮，近期几十条足够。
+const MAX_RECENTLY_ACCEPTED_NATIVE_INPUTS_FOR_PROGRAMMATIC_DELIVERY_DEDUPE = 32;
 const MAX_LIVE_OUTPUT_CHUNKS_BUFFERED_BEFORE_ADOPTED_SESSION_INSTALL = 256;
 // 输出反应（output-reactions）扫描缓冲上限：镜像 workspace-trust 缓冲，约 16KB。
 const MAX_OUTPUT_REACTION_SCAN_BUFFER_CHARS = 16_384;
@@ -431,6 +445,8 @@ const MAX_CONSECUTIVE_IDENTICAL_PREEMPTION_DECLINES_BEFORE_SETTLING =
 // 于是 deadline 强写永远够不到，投递每 RECHECK_MS 空探一次、既不落地也不报错、无限挂起。
 // 到点转终态 delivery_failed{agent_awaiting_user_decision_timeout}——诚实失败远好于永远沉默。
 const TASK_CHAT_INPUT_DELIVERY_MAX_USER_TURN_YIELD_MS = 120_000;
+// 基线补证接受「原生记录比候选登记略早」的余量：前置 hook 与 PTY 回执的登记都可能晚于转录写入数秒。
+const ACCEPTED_INPUT_BASELINE_EVIDENCE_PRECEDING_CANDIDATE_TOLERANCE_MS = 5_000;
 // 写后确认（CR-swallow 闭环）：两处程序化 paste 注入（后台任务消息 与连接中断续跑）写完 bracketed paste 后，
 // 隔这么久起一个确认 tick，检查输出是否在 paste 回显后重新流动。须 ≥ AGENT_OUTPUT_QUIET_THRESHOLD_MS（2s），
 // 使被吞 CR 的 paste 在首个 tick 即读到「输出静默」；留 ~0.5s 余量避免边界抖动。
@@ -1568,6 +1584,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 		string,
 		{ handle: ManagedTaskPromptDeliveryHandle; text: string; runtimeSessionIncarnationId: string }
 	>();
+	// 近期已应用的原生接受输入（正文已还原 harness 包装），只供「人工补投与排队程序化消息撞车」去重：
+	// 程序化条目不跨重启（见语义文档 §11），内存记录足够；有上限，随活体释放。
+	private readonly recentlyAcceptedNativeInputsForProgrammaticDeliveryDedupeByActiveProcess = new WeakMap<
+		ActiveProcessState,
+		{ eventId: string; observedAtMs: number; submittedPromptText: string }[]
+	>();
+	// 已被 Kanban 投递回执（实时回执、启动首发或迟到改判）认领的原生接受事件。迟到改判与人工补投去重都必须
+	// 排除它们：同一条原生输入只能证明一次投递，也不能被当作「人手动送过同样的话」。
+	private readonly acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess = new WeakMap<
+		ActiveProcessState,
+		Set<string>
+	>();
 	// 接受事件去重独立于最新提交 marker；弱引用随活体释放，完整身份隔离原生会话与进程代际。
 	private readonly recentlyAcceptedAgentConversationInputEventIdentitiesByActiveProcess = new WeakMap<
 		ActiveProcessState,
@@ -1583,6 +1611,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 	>();
 	private readonly summaryListeners = new Set<(summary: RuntimeTaskSessionSummary) => void>();
+	private readonly claudeCodeUserInterruptionProbeListeners = new Set<(summary: RuntimeTaskSessionSummary) => void>();
+	private readonly claudeCodeUserInterruptionProbeTimersByTaskId = new Map<string, ReturnType<typeof setTimeout>[]>();
 	private readonly terminalProcessesWithStopRequested = new WeakSet<ActiveProcessState>();
 	private codexReviewMisclassificationPersistenceHandler: CodexReviewMisclassificationPersistenceHandler | null = null;
 	private readonly stallThresholdMs = readStallThresholdMs();
@@ -2391,7 +2421,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			const acceptance = activity?.events.find(
 				(event) =>
 					event.activityKind === "accepted_user_input" &&
-					event.submittedPromptText === managedEntry.text &&
+					areSubmittedPromptTextsEqualForReceiptConfirmation(event.submittedPromptText, managedEntry.text) &&
 					event.observedAtMs >= managedEntry.enqueuedAt,
 			);
 			if (acceptance) {
@@ -3692,6 +3722,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (result.status === "confirmed") {
 			clearResumeSubstantiveGuard(active);
 			this.disarmRestorationContinuationGuard(plan.taskId);
+			// 协议确认的投递之后仍会以原生用户消息被观察到；记为 Kanban 回执认领，不能被当作人工补投。
+			this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(
+				plan.taskId,
+				`codex:${result.evidence.nativeSessionId}:${result.evidence.nativeTurnId}:${result.evidence.nativeUserMessageId}`,
+			);
 			settleActiveProgrammaticDelivery(active, "delivered_and_submit_confirmed", null, result.evidence);
 			this.publishTaskChatInputDeliveryContentionVisibility(plan.taskId, null);
 			logTuiFreezeWarning(
@@ -5001,6 +5036,42 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return () => {
 			this.summaryListeners.delete(listener);
 		};
+	}
+
+	// Claude 的 Esc 中断（含拒绝模态后中断）不发 hook、也不广播 summary，观察器没有理由去读转录，中断标记就会
+	// 一直躺在那里直到下一次真实输入（届时已过时）。人在 Claude 的 agent 回合或模态待答中按键时，按固定的两拍
+	// 请求一次转录读取；读取本身只看新追加的字节，判据仍是转录里的中断标记，按键只是唤醒。
+	onClaudeCodeUserInterruptionProbeRequested(listener: (summary: RuntimeTaskSessionSummary) => void): () => void {
+		this.claudeCodeUserInterruptionProbeListeners.add(listener);
+		return () => {
+			this.claudeCodeUserInterruptionProbeListeners.delete(listener);
+		};
+	}
+
+	private scheduleClaudeCodeUserInterruptionProbes(entry: SessionEntry): void {
+		const taskId = entry.summary.taskId;
+		const facets = resolveSessionFacets(entry.summary);
+		if (
+			entry.summary.agentId !== "claude" ||
+			!(
+				facets.turnOwner === "agent" ||
+				CLAUDE_CODE_MODAL_USER_TURN_KINDS_CLEARED_BY_USER_INTERRUPTION.has(facets.userTurnKind)
+			)
+		)
+			return;
+		for (const timer of this.claudeCodeUserInterruptionProbeTimersByTaskId.get(taskId) ?? []) clearTimeout(timer);
+		const active = entry.active;
+		const timers = CLAUDE_CODE_USER_INTERRUPTION_PROBE_DELAYS_MS.map((delayMs) => {
+			const timer = setTimeout(() => {
+				const current = this.entries.get(taskId);
+				if (!current?.active || current.active !== active) return;
+				for (const listener of this.claudeCodeUserInterruptionProbeListeners)
+					listener(cloneSummary(current.summary));
+			}, delayMs);
+			timer.unref?.();
+			return timer;
+		});
+		this.claudeCodeUserInterruptionProbeTimersByTaskId.set(taskId, timers);
 	}
 
 	// taskIdsAwaitingHostedSessionAdoption：agent session PTY host 里仍有会话、随后将由
@@ -6781,7 +6852,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (managedArgumentStartupRegistration)
 				this.managedArgumentStartupDeliveryByTaskId.set(request.taskId, {
 					handle: managedArgumentStartupRegistration.handle,
-					text: request.prompt ?? "",
+					// 与原生转录比对的是实际交给 agent 的正文（带图时含图片路径），Queue 条目仍记用户原文。
+					text: launch.startupPromptTextAsHandedToAgent ?? request.prompt ?? "",
 					runtimeSessionIncarnationId,
 				});
 			throwIfTaskSessionStartWasCancelled();
@@ -7886,7 +7958,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		entry: SessionEntry,
 		_modalDecisionObserved: boolean,
 	): void {
-		this.settleUnconfirmedManagedArgumentStartupDelivery(entry);
+		// argv 启动首发不在此结算：正文在进程启动时已交给 agent、不在输入框里，人工按键碰不到它；
+		// 模态出现反而说明 prompt 已被处理。它只由原生接受证据（含基线补证）确认，或在进程退出时落定。
 		const active = entry.active;
 		if (!active) return;
 		clearSubmitConfirmTimer(active);
@@ -7956,6 +8029,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		this.automaticFailureContinuationCoordinators.get(taskId)?.cancel("human_terminal_input");
 		this.stopAutomaticSubmissionAndSettleInterruptedDelivery(entry, false);
+		this.scheduleClaudeCodeUserInterruptionProbes(entry);
 		// 单调序号覆盖同毫秒内的输入与清空，不能靠 lastUserInputAt 的墙钟区分竞争输入。
 		this.humanTerminalInputMutationSequenceNumbersByActiveProcess.set(
 			entry.active,
@@ -9313,6 +9387,55 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return cloneSummary(summary);
 	}
 
+	// Claude 的 Esc 中断（含拒绝 ExitPlanMode 等模态后中断）不发任何 hook，会话会一直停在 agent 回合或模态待答，
+	// 空闲门控因此不放行（ad16b 实测：用户只好手动粘贴，随后的 Stop 又放出同一条排队消息）。转录里的中断标记是
+	// 唯一语义证据：标记之后没有任何 hook 或有效活动时，把回合交还用户。沿用存活终端原生中断的既有表示
+	// （reviewReason=hook + userTurnKind=interrupted，同 Kimi）：不触发完成通知，真实 UserPromptSubmit 仍可恢复回合；
+	// 人工在场防护（输入抑制、输入框占用）照常生效。只作用于 Claude。
+	returnTurnToUserAfterClaudeCodeUserInterruption(
+		taskId: string,
+		input: { runtimeSessionIncarnationId: string; nativeSessionId: string; interruptedAtMs: number },
+	): RuntimeTaskSessionSummary | null {
+		const entry = this.entries.get(taskId);
+		if (
+			!entry?.active ||
+			entry.summary.agentId !== "claude" ||
+			entry.summary.runtimeSessionIncarnationId !== input.runtimeSessionIncarnationId ||
+			entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId !== input.nativeSessionId ||
+			!Number.isFinite(input.interruptedAtMs) ||
+			input.interruptedAtMs < (entry.summary.startedAt ?? 0) ||
+			input.interruptedAtMs > now() + 60_000
+		)
+			return null;
+		// 中断之后已有新的 hook、有效活动或新回合：会话已被后续事实推进，标记已过时。
+		const latestEvidenceAtMs = Math.max(
+			entry.summary.lastHookAt ?? 0,
+			entry.summary.lastEffectiveAgentConversationActivityObservation?.observedAtMs ?? 0,
+			entry.summary.agentResponseGenerationTurnStarted?.startedAt ?? 0,
+		);
+		if (latestEvidenceAtMs > input.interruptedAtMs) return null;
+		const facets = resolveSessionFacets(entry.summary);
+		const domainEventTiming = { domainEventObservedAtEpochMs: input.interruptedAtMs };
+		if (facets.turnOwner === "agent")
+			return this.transitionToReview(taskId, "hook", "interrupted", domainEventTiming);
+		if (
+			facets.turnOwner !== "user" ||
+			facets.liveness !== "live" ||
+			!CLAUDE_CODE_MODAL_USER_TURN_KINDS_CLEARED_BY_USER_INTERRUPTION.has(facets.userTurnKind)
+		)
+			return null;
+		// 模态已被用户拒绝或中断：只改写人轴种类，不虚构新回合、输入接受或新的历史交棒。
+		const summary = updateSummary(
+			entry,
+			{ turnOwner: "user", liveness: facets.liveness, userTurnKind: "interrupted", reviewReason: "hook" },
+			undefined,
+			domainEventTiming,
+		);
+		for (const listener of entry.listeners.values()) listener.onState?.(cloneSummary(summary));
+		this.emitSummary(summary);
+		return cloneSummary(summary);
+	}
+
 	recordRecoveredHistoricalHookReviewLifecycleEvent(
 		taskId: string,
 		evidence: {
@@ -9829,6 +9952,146 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return cloneSummary(summary);
 	}
 
+	// 观察器首次建立转录基线时，argv 首发（或刚登记的卡片候选）往往已经写进转录——基线只记位置不发事件，
+	// 这些接受事实于是永远等不到实时边沿（实测 Claude 启动首发全部记为 5 分钟后过期）。这里只做事实补证：
+	// 结算本代启动首发回执、按唯一正文补证当前卡片候选；不发布接受边沿、不改回合、不动 Queue 调度。
+	reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(
+		taskId: string,
+		input: {
+			runtimeSessionIncarnationId: string;
+			nativeSessionId: string;
+			acceptedUserInputs: readonly { eventId?: string; observedAtMs: number; submittedPromptText?: string }[];
+			// 基线窗口未覆盖本代全部记录时，只能证明「存在」（启动首发），不能证明「唯一」（卡片候选）。
+			baselineCoversWholeIncarnation?: boolean;
+		},
+	): void {
+		const entry = this.entries.get(taskId);
+		if (
+			!entry?.active ||
+			entry.summary.runtimeSessionIncarnationId !== input.runtimeSessionIncarnationId ||
+			entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId !== input.nativeSessionId
+		)
+			return;
+		const incarnationStartedAtMs = entry.summary.startedAt ?? Number.POSITIVE_INFINITY;
+		const acceptedUserInputs = input.acceptedUserInputs.filter(
+			(accepted): accepted is { eventId: string; observedAtMs: number; submittedPromptText?: string } =>
+				typeof accepted.eventId === "string" && accepted.observedAtMs >= incarnationStartedAtMs,
+		);
+		const managedStartup = this.managedArgumentStartupDeliveryByTaskId.get(taskId);
+		if (
+			managedStartup &&
+			managedStartup.runtimeSessionIncarnationId === input.runtimeSessionIncarnationId &&
+			acceptedUserInputs.some((accepted) =>
+				areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, managedStartup.text),
+			)
+		) {
+			const startupAcceptance = acceptedUserInputs.find((accepted) =>
+				areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, managedStartup.text),
+			);
+			if (startupAcceptance)
+				this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(
+					taskId,
+					startupAcceptance.eventId,
+				);
+			this.managedArgumentStartupDeliveryByTaskId.delete(taskId);
+			settleManagedTaskPromptDeliveryWithoutBlocking(managedStartup.handle, {
+				status: "delivered_and_submit_confirmed",
+				reason: null,
+			});
+		}
+		const candidate = entry.summary.agentConversationPromptSubmissionAcceptance;
+		if (
+			input.baselineCoversWholeIncarnation !== true ||
+			!candidate ||
+			candidate.status === "accepted" ||
+			!candidate.submittedPromptSha256 ||
+			candidate.runtimeSessionIncarnationId !== input.runtimeSessionIncarnationId
+		)
+			return;
+		const normalization = candidate.submittedPromptTextNormalization ?? "preserve_internal_whitespace";
+		const matches = acceptedUserInputs.filter(
+			(accepted) =>
+				accepted.submittedPromptText !== undefined &&
+				// 前置 hook 可能晚于原生记录登记候选；给几秒余量，但不接受明显更早的同正文旧输入。
+				accepted.observedAtMs >=
+					candidate.attemptedAtMs - ACCEPTED_INPUT_BASELINE_EVIDENCE_PRECEDING_CANDIDATE_TOLERANCE_MS &&
+				submittedPromptSha256(accepted.submittedPromptText, normalization) === candidate.submittedPromptSha256,
+		);
+		// 多条同正文无法分辨哪条对应本候选：保持未知，交给既有的 15 秒提示。
+		const [accepted] = matches;
+		if (matches.length !== 1 || !accepted) return;
+		this.reconcileAgentConversationPromptSubmissionAcceptance(taskId, {
+			attemptedAtMs: candidate.attemptedAtMs,
+			...(candidate.submissionId ? { submissionId: candidate.submissionId } : {}),
+			nativeSessionId: input.nativeSessionId,
+			runtimeSessionIncarnationId: input.runtimeSessionIncarnationId,
+			verification: {
+				checkedAtMs: now(),
+				submittedPromptTextNormalization: normalization,
+				nextCheckAtMs: null,
+				consecutiveUnchangedCheckCount: 0,
+				reason: "native_acceptance_verified",
+			},
+			accepted: { eventId: accepted.eventId, acceptedAtMs: accepted.observedAtMs },
+		});
+	}
+
+	// 由投递回执认领的原生接受事件（见 acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess）。
+	rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId: string, eventId: string): void {
+		const active = this.entries.get(taskId)?.active;
+		if (!active) return;
+		let attributed = this.acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess.get(active);
+		if (!attributed) {
+			attributed = new Set<string>();
+			this.acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess.set(active, attributed);
+		}
+		attributed.add(eventId);
+		if (attributed.size > MAX_RECENTLY_ACCEPTED_AGENT_CONVERSATION_INPUT_EVENT_IDENTITIES_PER_ACTIVE_PROCESS) {
+			const oldest = attributed.values().next().value;
+			if (oldest !== undefined) attributed.delete(oldest);
+		}
+	}
+
+	// 排队的程序化长消息投递前：入队之后同一会话里是否已有人工送达了同一内容（全文、子串或近似匹配）。
+	// 已被 Kanban 回执认领的输入不算——那是 Kanban 自己的投递，不是人工补投。
+	findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt(
+		taskId: string,
+		input: {
+			text: string;
+			acceptedNotBeforeMs: number;
+			runtimeSessionIncarnationId: string;
+			// 同会话里其他 Kanban 投递的正文：与之全文相同的原生输入多半是 Kanban 自己送的（归属标记漏标时的兜底）。
+			otherKanbanDeliveryTexts?: readonly string[];
+		},
+	): { eventId: string; observedAtMs: number; matchKind: PromptDraftUserPromptMatchKind } | null {
+		const entry = this.entries.get(taskId);
+		const active = entry?.active;
+		if (!active || entry.summary.runtimeSessionIncarnationId !== input.runtimeSessionIncarnationId) return null;
+		const recent = this.recentlyAcceptedNativeInputsForProgrammaticDeliveryDedupeByActiveProcess.get(active) ?? [];
+		const otherKanbanDeliveryTexts = new Set(
+			(input.otherKanbanDeliveryTexts ?? []).map((text) => normalizePromptTextForUsageMatching(text)),
+		);
+		for (const accepted of [...recent].reverse()) {
+			if (
+				accepted.observedAtMs < input.acceptedNotBeforeMs ||
+				this.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, accepted.eventId) ||
+				otherKanbanDeliveryTexts.has(normalizePromptTextForUsageMatching(accepted.submittedPromptText))
+			)
+				continue;
+			const matchKind = matchPromptDraftAgainstSubmittedUserPrompt(input.text, accepted.submittedPromptText);
+			if (matchKind) return { eventId: accepted.eventId, observedAtMs: accepted.observedAtMs, matchKind };
+		}
+		return null;
+	}
+
+	isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId: string, eventId: string): boolean {
+		const active = this.entries.get(taskId)?.active;
+		return active
+			? this.acceptedInputEventIdsAttributedToKanbanDeliveryReceiptsByActiveProcess.get(active)?.has(eventId) ===
+					true
+			: false;
+	}
+
 	private rememberAcceptedAgentConversationInputEventIdentity(
 		active: ActiveProcessState,
 		identity: { eventId: string; nativeSessionId: string; runtimeSessionIncarnationId: string },
@@ -9933,8 +10196,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (
 			managedStartup &&
 			managedStartup.runtimeSessionIncarnationId === input.runtimeSessionIncarnationId &&
-			input.submittedPromptText?.replace(/\r\n/g, "\n").trim() === managedStartup.text.replace(/\r\n/g, "\n").trim()
+			areSubmittedPromptTextsEqualForReceiptConfirmation(input.submittedPromptText, managedStartup.text)
 		) {
+			this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, input.eventId);
 			this.managedArgumentStartupDeliveryByTaskId.delete(taskId);
 			settleManagedTaskPromptDeliveryWithoutBlocking(managedStartup.handle, {
 				status: "delivered_and_submit_confirmed",
@@ -9964,9 +10228,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			capturedNativeCursor !== null &&
 			capturedNativeCursor !== undefined &&
 			!capturedNativeCursor.seenEventIds.includes(input.eventId);
-		const nativePromptMatchesReceipt =
-			input.submittedPromptText !== undefined &&
-			input.submittedPromptText.replace(/\r\n/g, "\n").trim() === receipt?.promptText.replace(/\r\n/g, "\n").trim();
+		const nativePromptMatchesReceipt = areSubmittedPromptTextsEqualForReceiptConfirmation(
+			input.submittedPromptText,
+			receipt?.promptText,
+		);
 		const inputMatchesPendingProgrammaticReceipt =
 			receipt?.phase === "awaiting_submit_confirmation" &&
 			receipt.nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn ===
@@ -10065,17 +10330,33 @@ export class TerminalSessionManager implements TerminalSessionService {
 			{ domainEventObservedAtEpochMs: input.observedAtMs },
 		);
 		this.rememberAcceptedAgentConversationInputEventIdentity(entry.active, input);
+		if (input.submittedPromptText?.trim()) {
+			const recent =
+				this.recentlyAcceptedNativeInputsForProgrammaticDeliveryDedupeByActiveProcess.get(entry.active) ?? [];
+			recent.push({
+				eventId: input.eventId,
+				observedAtMs: input.observedAtMs,
+				submittedPromptText: input.submittedPromptText,
+			});
+			if (recent.length > MAX_RECENTLY_ACCEPTED_NATIVE_INPUTS_FOR_PROGRAMMATIC_DELIVERY_DEDUPE)
+				recent.splice(0, recent.length - MAX_RECENTLY_ACCEPTED_NATIVE_INPUTS_FOR_PROGRAMMATIC_DELIVERY_DEDUPE);
+			this.recentlyAcceptedNativeInputsForProgrammaticDeliveryDedupeByActiveProcess.set(entry.active, recent);
+		}
 		if (input.acceptedNativeAgentTurnIsInProgress !== false) {
 			clearResumeSubstantiveGuard(entry.active);
 			this.disarmRestorationContinuationGuard(taskId);
 			this.invalidateCurrentWorkPhaseGoalAfterDeliveredUserPrompt(taskId, input.observedAtMs);
 		}
 		if (inputMatchesPendingProgrammaticReceipt && receipt) {
+			this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, input.eventId);
 			clearSubmitConfirmTimer(entry.active);
 			entry.active.submitConfirmGeneration += 1;
+			// Claude 的 queued_command 是「接收时 agent 正在回合中」的原生证据，比写入时的快照更准。
+			const acceptedBehindActiveClaudeTurn =
+				entry.summary.agentId === "claude" && input.acceptedNativeAgentTurnIsInProgress === true;
 			settleActiveProgrammaticDeliveryOnlyWhenAwaitingSubmitConfirmation(
 				entry.active,
-				receipt.queuedBehindActiveAgentTurn
+				receipt.queuedBehindActiveAgentTurn || acceptedBehindActiveClaudeTurn
 					? "delivered_queued_behind_active_agent_turn"
 					: "delivered_and_submit_confirmed",
 				null,

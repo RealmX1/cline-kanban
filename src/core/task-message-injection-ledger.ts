@@ -116,6 +116,43 @@ export interface TaskMessageInjectionRecord {
 	agent_idle_gated_queue_entry_id?: string;
 	required_native_independent_user_turn_session_id?: string;
 	required_native_independent_user_turn_session_incarnation_id?: string;
+	// 仅「可能已送达」的失败被迟到的原生接受证据改判为送达时才有；原失败回执逐字保留，供调用方对照。
+	late_delivery_confirmation?: TaskMessageLateDeliveryConfirmation;
+}
+
+export interface TaskMessageLateDeliveryConfirmation {
+	confirmed_at: string;
+	previous_terminal_delivery_status: TaskMessageTerminalDeliveryStatus;
+	previous_terminal_delivery_failure_reason?: TaskMessageTerminalDeliveryFailureReason;
+	previous_terminal_delivery_failure_detail?: string;
+	previous_terminal_delivery_status_updated_at: string;
+}
+
+// 账本「写一次即定」的唯一例外：这两种失败都表示「已交给 agent、只是没取得接收证据」，迟到的原生接受
+// 是同一事实的补证而不是重写结论。其余失败（确定没送达、被取消、会话已结束）一律不可改判。
+const LATE_CONFIRMABLE_TERMINAL_DELIVERY_FAILURE_REASONS: ReadonlySet<TaskMessageTerminalDeliveryFailureReason> =
+	new Set(["submit_confirmation_budget_exhausted", "runtime_restarted_before_confirmation"]);
+
+function readTaskMessageLateDeliveryConfirmation(value: unknown): TaskMessageLateDeliveryConfirmation | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (
+		typeof record.confirmed_at !== "string" ||
+		!isTerminalDeliveryStatus(record.previous_terminal_delivery_status) ||
+		typeof record.previous_terminal_delivery_status_updated_at !== "string"
+	)
+		return undefined;
+	return {
+		confirmed_at: record.confirmed_at,
+		previous_terminal_delivery_status: record.previous_terminal_delivery_status,
+		...(isTerminalDeliveryFailureReason(record.previous_terminal_delivery_failure_reason)
+			? { previous_terminal_delivery_failure_reason: record.previous_terminal_delivery_failure_reason }
+			: {}),
+		...(typeof record.previous_terminal_delivery_failure_detail === "string"
+			? { previous_terminal_delivery_failure_detail: record.previous_terminal_delivery_failure_detail }
+			: {}),
+		previous_terminal_delivery_status_updated_at: record.previous_terminal_delivery_status_updated_at,
+	};
 }
 
 export function isTaskMessageInjectionRecordGatedUntilAgentIdle(record: TaskMessageInjectionRecord): boolean {
@@ -124,6 +161,45 @@ export function isTaskMessageInjectionRecordGatedUntilAgentIdle(record: TaskMess
 
 export function getTaskMessageInjectionLedgerPath(workspaceStatePath: string): string {
 	return join(workspaceStatePath, TASK_MESSAGE_INJECTION_LEDGER_FILENAME);
+}
+
+// 「已交给 agent、只是没取得接收证据」的失败：消息可能已送达，调用方不得换新 key 重发（会送两遍）。
+// 与 Queue 的「未确认送达」一档同口径；其中两种还可能被迟到的原生接受证据改判（见 LATE_CONFIRMABLE_…）。
+const POSSIBLY_DELIVERED_TERMINAL_DELIVERY_FAILURE_REASONS: ReadonlySet<TaskMessageTerminalDeliveryFailureReason> =
+	new Set([
+		"submit_confirmation_budget_exhausted",
+		"runtime_restarted_before_confirmation",
+		"codex_native_prompt_delivery_unconfirmed",
+		"native_independent_user_turn_capability_unavailable",
+		"native_independent_user_turn_session_replaced",
+	]);
+
+export function isTaskMessageInjectionRecordPossiblyDelivered(
+	record: Pick<
+		TaskMessageInjectionRecord,
+		"terminal_delivery_status" | "terminal_delivery_failure_reason" | "submission_may_have_started"
+	>,
+): boolean {
+	const reason = record.terminal_delivery_failure_reason;
+	if (record.terminal_delivery_status !== "delivery_failed" || reason === undefined) return false;
+	// 独立原生回合的失败也会在提交前（预检）判出，只有记着「提交可能已开始」的才可能已送达。
+	if (
+		reason === "native_independent_user_turn_capability_unavailable" ||
+		reason === "native_independent_user_turn_session_replaced"
+	)
+		return record.submission_may_have_started === true;
+	return POSSIBLY_DELIVERED_TERMINAL_DELIVERY_FAILURE_REASONS.has(reason);
+}
+
+// 只有这两种失败会被迟到的原生接受证据改判（与 LATE_CONFIRMABLE_TERMINAL_DELIVERY_FAILURE_REASONS 同口径）。
+export function isTaskMessageInjectionRecordLateConfirmable(
+	record: Pick<TaskMessageInjectionRecord, "terminal_delivery_status" | "terminal_delivery_failure_reason">,
+): boolean {
+	return (
+		record.terminal_delivery_status === "delivery_failed" &&
+		record.terminal_delivery_failure_reason !== undefined &&
+		LATE_CONFIRMABLE_TERMINAL_DELIVERY_FAILURE_REASONS.has(record.terminal_delivery_failure_reason)
+	);
 }
 
 export function isTaskMessageTerminalDeliveryStatusSettled(status: TaskMessageTerminalDeliveryStatus): boolean {
@@ -206,6 +282,9 @@ function normalizeLegacyRecord(record: Record<string, unknown>): TaskMessageInje
 			: {}),
 		...(typeof record.agent_idle_gated_queue_entry_id === "string"
 			? { agent_idle_gated_queue_entry_id: record.agent_idle_gated_queue_entry_id }
+			: {}),
+		...(readTaskMessageLateDeliveryConfirmation(record.late_delivery_confirmation)
+			? { late_delivery_confirmation: readTaskMessageLateDeliveryConfirmation(record.late_delivery_confirmation) }
 			: {}),
 	};
 }
@@ -378,6 +457,57 @@ export function applyTerminalDeliveryOutcomeToRecord(
 		...(outcome.failureDetail ? { terminal_delivery_failure_detail: outcome.failureDetail } : {}),
 		terminal_delivery_status_updated_at: outcome.nowIso,
 	};
+}
+
+export type RecordLateConfirmedTerminalDeliveryOutcomeResult =
+	| { outcome: "late_confirmed"; record: TaskMessageInjectionRecord }
+	| { outcome: "not_late_confirmable"; record: TaskMessageInjectionRecord }
+	| { outcome: "unknown_idempotency_key" };
+
+// 把「可能已送达」的失败改判为送达（见 LATE_CONFIRMABLE_TERMINAL_DELIVERY_FAILURE_REASONS）。幂等：
+// 已改判过或原结论不在可改判范围内时原样返回，不覆盖任何已定结论。
+export async function recordTaskMessageLateConfirmedTerminalDeliveryOutcome(input: {
+	ledgerPath: string;
+	taskId: string;
+	idempotencyKey: string;
+	status: Exclude<TaskMessageTerminalDeliveryStatus, "delivery_failed" | "accepted_pending_submit_confirmation">;
+	confirmedAtIso: string;
+	nowIso: string;
+}): Promise<RecordLateConfirmedTerminalDeliveryOutcomeResult> {
+	return await withTaskMessageInjectionLedgerLock<RecordLateConfirmedTerminalDeliveryOutcomeResult>(
+		input.ledgerPath,
+		async (records) => {
+			const existing = findTaskMessageInjectionRecord(records, input.taskId, input.idempotencyKey);
+			if (!existing) return { result: { outcome: "unknown_idempotency_key" } };
+			if (
+				existing.terminal_delivery_status !== "delivery_failed" ||
+				existing.late_delivery_confirmation !== undefined ||
+				existing.terminal_delivery_failure_reason === undefined ||
+				!LATE_CONFIRMABLE_TERMINAL_DELIVERY_FAILURE_REASONS.has(existing.terminal_delivery_failure_reason)
+			)
+				return { result: { outcome: "not_late_confirmable", record: existing } };
+			const record: TaskMessageInjectionRecord = {
+				...applyTerminalDeliveryOutcomeToRecord(existing, {
+					status: input.status,
+					submissionMayHaveStarted: true,
+					nowIso: input.nowIso,
+				}),
+				late_delivery_confirmation: {
+					confirmed_at: input.confirmedAtIso,
+					previous_terminal_delivery_status: existing.terminal_delivery_status,
+					previous_terminal_delivery_failure_reason: existing.terminal_delivery_failure_reason,
+					...(existing.terminal_delivery_failure_detail !== undefined
+						? { previous_terminal_delivery_failure_detail: existing.terminal_delivery_failure_detail }
+						: {}),
+					previous_terminal_delivery_status_updated_at: existing.terminal_delivery_status_updated_at,
+				},
+			};
+			return {
+				records: records.map((item) => (item === existing ? record : item)),
+				result: { outcome: "late_confirmed", record },
+			};
+		},
+	);
 }
 
 export type RecordTerminalDeliveryOutcomeResult =

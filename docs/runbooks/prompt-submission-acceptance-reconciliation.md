@@ -16,6 +16,16 @@ Codex 先读取最近回合的 `summary`，再读取从前驱到最新回合的 
 
 hook 从 stdin 读取 `prompt` 时保留换行、缩进、Tab 和连续空格；正文不经过共用的显示元数据空白清理。新请求与候选携带 `submittedPromptTextNormalization=preserve_internal_whitespace`，摘要只归一化 CRLF 并 trim 外侧空白。旧 CLI 或延迟到达的旧 spool 缺少此字段时按 `collapse_all_whitespace` 解释；程序化提交始终保留内部空白。
 
+## Claude 的转录接受证据
+
+Claude 的接受证据来自绑定转录的 user 记录。三点与 Codex 不同（复盘见 `docs/post-mortems/claude-code-pasted-content-wrapper-and-interrupt-delivery-2026-11-28.md`）：
+
+- **粘贴包装**：2.1.330 起 bracketed paste 被写成 `\n\n<pasted_content id="hhhh">\n原文\n</pasted_content id="hhhh">\n`，转录与 hook `prompt` 都带。转录解析器的 Claude 分支与服务端 hook 入口同时还原，候选 SHA 与回执比对才一致；id 是会话级的，不得当身份。其他 agent 正文里的同样字面量不解包。
+- **基线补证**：观察器首次读取只建基线、不发边沿，而 argv 首发此时往往已在转录里。读取器把本代启动（`summary.startedAt`）之后已在基线里的真人输入单独返回（不截断），并标明 256 KiB 窗口是否覆盖本代全部记录。session manager 用它结算启动首发回执（只需存在），只有窗口覆盖整代、唯一匹配且记录时间不早于候选前 5 秒时才补证卡片候选；不发布接受边沿，接管重启不重放。
+- **回合中途输入**：回合进行中提交的输入记为 `attachment`（`type: queued_command`、`commandMode: prompt`、`origin.kind: human`、`humanTurn: true`），之后不补写 user 记录。活动读取把它当作接受输入（`acceptedNativeAgentTurnIsInProgress: true`）；历史页与草稿用量仍只读 user 记录。
+- **中断标记**：Esc 中断不发 hook，转录里的 `[Request interrupted by user…]` 只用来交还回合（见 Queue 语义文档 § 6），不是输入接受，也不是有效活动。按键会唤醒两次读取，基线里已有的本代标记同样处理。
+- **迟到改判**：观察期内迟到的原生接受经 runtime-state-hub 的接受监听改判「可能已送达」的投递（立即一次，20 秒后再试一次，覆盖实时回执尚未写盘的窄窗口）；空闲门控排队与即时 `task message` 的注入账本都由队列写盘后的镜像同步。
+
 ## 持久历史补证
 
 冷启动时已有候选可能早于活动基线。补证只读取该会话绑定的 Codex 原生 JSONL：先核对 `session_meta` 的原生 ID、工作目录与 `cli` / `vscode` 来源，再核对 `event_msg.item_completed.UserMessage` 的原生 thread/turn/item ID、原事件时间及正文摘要。工具调用、`task_started`、压缩或运行状态都不构成用户接受证据。
