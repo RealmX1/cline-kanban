@@ -78,7 +78,8 @@ async function indexRolloutSegmentPaths(home: string) {
 			if (entry.isDirectory()) directories.push(path);
 			else if (entry.isFile()) {
 				const match = /([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl(?:\.zst)?$/iu.exec(entry.name);
-				if (match) paths.set(match[1], [...(paths.get(match[1]) ?? []), path]);
+				const segmentId = match?.[1];
+				if (segmentId) paths.set(segmentId, [...(paths.get(segmentId) ?? []), path]);
 			}
 		}
 	}
@@ -176,7 +177,8 @@ export async function readCodexPaginatedHistoryLineage(home: string, transcriptP
 	if (currentSize > maximumLineageBytes) throw new Error("分页 lineage 超过字节预算，保留原目录。");
 	const current = await readRolloutSnapshot(home, transcriptPath, currentSize);
 	if (current.nativeSessionId !== nativeSessionId) throw new Error("当前 rollout 的原生身份不符，未转移历史。");
-	const lineage: CodexPaginatedHistoryRolloutSnapshot[] = [current];
+	// 非空元组：调用方取 lineage[0]（当前分片）不必再判空。
+	const lineage: [CodexPaginatedHistoryRolloutSnapshot, ...CodexPaginatedHistoryRolloutSnapshot[]] = [current];
 	const visited = new Set([current.rolloutSegmentId]);
 	const paths = current.historyBase ? await indexRolloutSegmentPaths(home) : new Map<string, string[]>();
 	let bytes = current.byteLength;
@@ -187,9 +189,11 @@ export async function readCodexPaginatedHistoryLineage(home: string, transcriptP
 		bytes += base.end_byte_offset;
 		if (visited.has(base.thread_id) || lineage.length >= maximumLineageSegments || bytes > maximumLineageBytes)
 			throw new Error("分页 lineage 循环或超过有界预算，保留原目录。");
-		if (candidates.length !== 1) throw new Error("分页 lineage 的来源分片缺失或不唯一，保留原目录。");
+		const [candidate] = candidates;
+		if (candidates.length !== 1 || candidate === undefined)
+			throw new Error("分页 lineage 的来源分片缺失或不唯一，保留原目录。");
 		visited.add(base.thread_id);
-		segment = await readRolloutSnapshot(home, candidates[0], base.end_byte_offset);
+		segment = await readRolloutSnapshot(home, candidate, base.end_byte_offset);
 		if (segment.endOrdinalExclusive !== base.end_ordinal_exclusive)
 			throw new Error("分页 lineage 的字节与 ordinal 边界不一致，保留原目录。");
 		lineage.push(segment);
@@ -496,8 +500,10 @@ export async function assertCodexReadDependencyCanBecomeOwnedConversation(input:
 	)
 		throw new Error("目标祖先副本已有独有内容，拒绝覆盖晋升。");
 	const sourceCandidates = (await indexRolloutSegmentPaths(input.sourceHome)).get(marker.rolloutSegmentId) ?? [];
-	if (sourceCandidates.length !== 1) throw new Error("无法证明读取依赖的原始来源，拒绝晋升。");
-	const snapshot = await readRolloutSnapshot(input.sourceHome, sourceCandidates[0], marker.copiedPrefixByteLength);
+	const [sourceCandidate] = sourceCandidates;
+	if (sourceCandidates.length !== 1 || sourceCandidate === undefined)
+		throw new Error("无法证明读取依赖的原始来源，拒绝晋升。");
+	const snapshot = await readRolloutSnapshot(input.sourceHome, sourceCandidate, marker.copiedPrefixByteLength);
 	if (snapshot.nativeSessionId !== input.nativeSessionId || snapshot.sha256 !== marker.copiedPrefixSha256)
 		throw new Error("读取依赖与原始来源前缀不同，拒绝晋升。");
 	const history = new Database(join(input.targetHome, "thread_history_1.sqlite"), {

@@ -1676,6 +1676,12 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 		.optional(),
 	// 会话进程的存储归属；缺省的旧记录按原生转录路径回填，不能按新增会话的默认值解释。
 	codexConversationStorageHomeDirectoryPath: z.string().trim().min(1).optional(),
+	// 跨实例认领迁来的会话：原生转录（转录头与迁移前的回合）里记录的、其他实例上的工作目录。续接后的新回合记的是
+	// 本机目录，Kanban 自己的转录读取器比对 cwd 时把这些目录也算作本会话的。只由认领导入写入，续接不改写。
+	agentNativeConversationTranscriptWorkingDirectoryPathsRecordedOnOtherKanbanInstances: z
+		.array(z.string().min(1))
+		.max(16)
+		.optional(),
 	codexConfigurationWriterBinding: legacyCodexConfigurationWriterBindingSchema.nullable().optional(),
 	codexConfigurationPermissionSelectionSource: z.enum(["profile", "task_local"]).optional(),
 	codexRetiredWriterResumeSettings: z

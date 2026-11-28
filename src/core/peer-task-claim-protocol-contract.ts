@@ -36,6 +36,8 @@ export const peerTaskReleaseBlockerCodeSchema = z.enum([
 	"task_worktree_missing",
 	// 任务名下还有没结束的后台命令执行：冻结要停会话，显式 Stop 会取消它们，所以先让它们结束。
 	"live_task_command_executions",
+	// Claude 会话被搬进了 Claude 的后台守护进程，对话在另一份转录里继续。
+	"claude_session_moved_into_background",
 ]);
 export type PeerTaskReleaseBlockerCode = z.infer<typeof peerTaskReleaseBlockerCodeSchema>;
 
@@ -50,7 +52,12 @@ export const peerTaskReleaseBlockerSchema = z.object({
 export type PeerTaskReleaseBlocker = z.infer<typeof peerTaskReleaseBlockerSchema>;
 
 // 只提示、不迁移的项（stash、upstream 配置、被忽略的文件、不迁移的附属存储……）。
-export const peerTaskReleaseNoticeSchema = z.object({ code: z.string(), message: z.string() });
+// taskConversationSessionId：提示只涉及某个会话时带上（例如该会话的原生对话没能导出），认领方据此逐会话说明。
+export const peerTaskReleaseNoticeSchema = z.object({
+	code: z.string(),
+	message: z.string(),
+	taskConversationSessionId: z.string().optional(),
+});
 export type PeerTaskReleaseNotice = z.infer<typeof peerTaskReleaseNoticeSchema>;
 
 export const peerTaskReleaseSessionContinuationForecastSchema = z.object({
@@ -99,6 +106,8 @@ export const peerTaskReleasePreviewResponseSchema = z.object({
 		recognizedPrerequisiteHaveCommits: z.array(gitObjectIdSchema),
 	}),
 	tasks: z.array(peerTaskReleasePreviewTaskSchema),
+	// 来源上的 agent CLI 版本（读不到为 null；旧版本不带）。
+	sourceNativeAgentCliVersions: z.object({ codex: z.string().nullable() }).optional(),
 });
 export type PeerTaskReleasePreviewResponse = z.infer<typeof peerTaskReleasePreviewResponseSchema>;
 

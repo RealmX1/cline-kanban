@@ -65,7 +65,12 @@ export const taskReleasingToPeerInstanceStateSchema = z
 		// released 时由 B 的 commit 报来：迁移后的卡在 B 上的身份，供墓碑卡跳转。
 		claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema.optional(),
 	})
-	.strict();
+	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
+	.strip();
+
+// 认领激活后主会话怎么接上：按原生身份续接、回落全新会话，或者来源本来就没有会话。启动时追加的说明据此措辞。
+export const peerTaskClaimMainSessionContinuationSchema = z.enum(["native_resume", "fresh_session", "no_session"]);
+export type PeerTaskClaimMainSessionContinuation = z.infer<typeof peerTaskClaimMainSessionContinuationSchema>;
 
 export const taskClaimedFromPeerInstanceStateSchema = z
 	.object({
@@ -76,8 +81,10 @@ export const taskClaimedFromPeerInstanceStateSchema = z
 		phase: peerTaskClaimArrivalPhaseSchema,
 		claimInitiator: peerTaskClaimInitiatorSchema,
 		lastChangedAtEpochMs: z.number().int().nonnegative(),
+		mainSessionContinuation: peerTaskClaimMainSessionContinuationSchema.optional(),
 	})
-	.strict();
+	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
+	.strip();
 
 // 来源永久不可用、又没有迁出证据时，本机用户明确选择「复制为独立新任务」后的卡：可以执行，但来源上的那张卡
 // 可能还在（甚至还在跑），两边各自独立。界面据此显示醒目的提示，不当作正常认领完成。
@@ -91,7 +98,8 @@ export const taskCopiedFromPeerInstanceWithoutReleaseEvidenceStateSchema = z
 		copiedAtEpochMs: z.number().int().nonnegative(),
 		lastChangedAtEpochMs: z.number().int().nonnegative(),
 	})
-	.strict();
+	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
+	.strip();
 
 export const runtimeTaskPeerInstanceOwnershipTransferSchema = z.discriminatedUnion("role", [
 	taskReleasingToPeerInstanceStateSchema,

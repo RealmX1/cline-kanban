@@ -1679,6 +1679,19 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
 			deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath),
 		warn: deps.warn,
+		// 认领来的卡在激活前一直被围栏，本机不可能有它的活进程；内存里若已有同号的空条目（例如打开过卡片详情），
+		// 用导入的摘要覆盖，否则下次整体落盘会把导入的会话冲掉。仍有活进程的条目保留不动。
+		hydrateImportedTaskSessionSummaries: async (workspaceId, workspacePath, sessions) => {
+			const manager = await deps.ensureTerminalManagerForWorkspace(workspaceId, workspacePath);
+			manager.hydrateFromRecord(
+				Object.fromEntries(
+					Object.entries(sessions).filter(([taskId]) => {
+						const existing = manager.getSummary(taskId);
+						return !existing || existing.pid === null;
+					}),
+				),
+			);
+		},
 	});
 	const taskMainSessionHandoverApi = createTaskMainSessionHandoverCoordinator({
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,

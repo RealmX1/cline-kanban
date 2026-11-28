@@ -5,6 +5,7 @@ import {
 	peerInstanceTaskIncarnationReferenceSchema,
 	peerTaskClaimIdSchema,
 	peerTaskClaimInitiatorSchema,
+	peerTaskClaimMainSessionContinuationSchema,
 	peerTaskReleaseBusyStrategySchema,
 } from "./peer-task-claim-contract";
 import {
@@ -28,6 +29,14 @@ import {
 // - active：观察到所属实例 released，本机卡已激活；
 // - discarded：所属实例中止了迁出、用户在 commit 之前丢弃、或 commit 之前观察到撤权，本机物化已清理；
 // - failed：所属实例拒绝受理（阻塞项、开关关闭……），本机什么都没建。
+
+// 主会话回落全新会话时给新会话的交接要点：只放转录之外读不到的结构化事实，不复述卡片内容。
+export const peerTaskFreshMainSessionHandoverSchema = z.object({
+	phaseGoalText: z.string().max(200).nullable(),
+	recentProgressTexts: z.array(z.string().max(240)).max(5),
+	untransferredItemTexts: z.array(z.string().max(400)).max(5),
+});
+export type PeerTaskFreshMainSessionHandover = z.infer<typeof peerTaskFreshMainSessionHandoverSchema>;
 
 export const peerTaskClaimPhaseSchema = z.enum([
 	"preparing",
@@ -91,6 +100,17 @@ export const peerTaskClaimRecordSchema = z.object({
 	custodianRuntimeProcessInstanceId: z.string().nullable(),
 	// 物化时在本机新建的命名分支（来源 HEAD 在命名分支上、本机又没有同名分支时才建）：丢弃认领时一并删掉。
 	createdLocalBranchName: z.string().nullable().default(null),
+	// 激活时导入会话（原生对话与会话摘要）的结果；A 确认迁出之后才导入，撤权丢弃时不需要清理本机原生存储。
+	sessionImport: z
+		.object({
+			completedAtEpochMs: z.number().int().nonnegative(),
+			mainSessionContinuation: peerTaskClaimMainSessionContinuationSchema,
+			notices: z.array(peerTaskReleaseNoticeSchema),
+			// 主会话回落全新会话时交给新会话的要点（随启动说明注入）；原生续接或没有会话时为 null。
+			freshMainSessionHandover: peerTaskFreshMainSessionHandoverSchema.nullable().default(null),
+		})
+		.nullable()
+		.default(null),
 });
 export type PeerTaskClaimRecord = z.infer<typeof peerTaskClaimRecordSchema>;
 
@@ -131,6 +151,12 @@ export const peerTaskClaimPreviewResponseSchema = z.object({
 	targetDefaultTaskAgentPermissionMode: z.string(),
 	// 同一来源任务已经有未结束的认领时直接给出，不另开一条。
 	existingOpenClaims: z.array(z.object({ taskId: z.string(), claimId: z.string(), phase: peerTaskClaimPhaseSchema })),
+	// 两端 Codex CLI 版本对照：不同时 Codex 会话多半回落全新会话（数据库结构不同）。
+	codexCliVersions: z.object({
+		source: z.string().nullable(),
+		target: z.string().nullable(),
+		differ: z.boolean(),
+	}),
 });
 export type PeerTaskClaimPreviewResponse = z.infer<typeof peerTaskClaimPreviewResponseSchema>;
 

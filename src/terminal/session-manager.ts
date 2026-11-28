@@ -5086,16 +5086,21 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (awaitsHostedSessionAdoption) {
 				this.persistedSummariesOfTaskIdsAwaitingHostedSessionAdoption.set(taskId, cloneSummary(summary));
 			}
+			// 已有条目但没有活进程（例如用户先打开过这个会话的终端面板）：沿用它的订阅者与终端镜像，
+			// 否则已连上的面板挂在被替换掉的旧条目上，收不到之后的状态与输出。
+			const previous = this.entries.get(taskId);
+			const carried = previous && previous.active === null ? previous : null;
+			const hydratedSummary = cloneSummary(
+				reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(summary, {
+					logsReconciliation: !awaitsHostedSessionAdoption,
+				}),
+			);
 			this.entries.set(taskId, {
-				summary: cloneSummary(
-					reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess(summary, {
-						logsReconciliation: !awaitsHostedSessionAdoption,
-					}),
-				),
+				summary: hydratedSummary,
 				active: null,
-				terminalStateMirror: null,
-				listenerIdCounter: 1,
-				listeners: new Map(),
+				terminalStateMirror: carried?.terminalStateMirror ?? null,
+				listenerIdCounter: carried?.listenerIdCounter ?? 1,
+				listeners: carried?.listeners ?? new Map(),
 				restartRequest: null,
 				suppressAutoRestartOnExit: false,
 				consecutiveFailedFastExitAutoRestartCount: 0,
@@ -5106,6 +5111,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 				harnessBackgroundSessionReclaimWatchState: createIdleHarnessBackgroundSessionReclaimWatchState(),
 				lastStallLoggedAt: null,
 			});
+		}
+		for (const taskId of Object.keys(record)) {
+			const entry = this.entries.get(taskId);
+			if (entry) for (const listener of entry.listeners.values()) listener.onState?.(cloneSummary(entry.summary));
 		}
 		if (Object.values(record).some((summary) => summary.taskConversationSessionNativeIdentityRecovery))
 			this.ensureStallScanRunning();

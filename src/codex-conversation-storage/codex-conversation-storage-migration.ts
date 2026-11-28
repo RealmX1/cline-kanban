@@ -23,6 +23,7 @@ import {
 import {
 	assertCodexNativeTurnsCoverCapturedPaginatedHistory,
 	assertCodexReadDependencyCanBecomeOwnedConversation,
+	type CodexPaginatedHistoryRolloutSnapshot,
 	copyCodexPaginatedHistoryReadDependencies,
 	getCodexRolloutSegmentIdFromTranscriptPath,
 	readBoundedCodexHistoryProjectionRows,
@@ -57,9 +58,9 @@ const relatedStateTables = new Set([
 	"guardian_review_feedback",
 	"thread_read_receipts",
 ]);
-const migrationDatabaseNames = ["state_5.sqlite", "thread_history_1.sqlite", "goals_1.sqlite", "queue_1.sqlite"];
+export const migrationDatabaseNames = ["state_5.sqlite", "thread_history_1.sqlite", "goals_1.sqlite", "queue_1.sqlite"];
 
-async function assertSupportedNativeCodexVersion(binary: string) {
+export async function assertSupportedNativeCodexVersion(binary: string) {
 	const version = await runExecutable(binary, ["--version"], { timeout: 5_000 });
 	if (version.stdout.trim() !== "codex-cli 0.164.0")
 		throw new Error("历史迁移与回退仅验证了 Codex 0.164.0，当前版本未通过兼容校验。");
@@ -85,7 +86,7 @@ async function assertCodexSqliteStorageIsInsideRecordedHome(home: string) {
 		throw new Error("运行环境使用独立 CODEX_SQLITE_HOME，无法确认历史数据库归属，未自动迁移。");
 }
 
-async function assertDatabasePathsAreNotSharedLinks(home: string) {
+export async function assertDatabasePathsAreNotSharedLinks(home: string) {
 	for (const name of migrationDatabaseNames)
 		for (const suffix of ["", "-wal", "-shm"])
 			await assertCodexStorageWritablePathInsideHome(home, join(home, `${name}${suffix}`));
@@ -155,7 +156,7 @@ export async function readCodexConversationStorageMigrationRecord(home: string, 
 	}
 }
 
-function readNativeThreadRow(home: string, nativeSessionId: string) {
+export function readNativeThreadRow(home: string, nativeSessionId: string) {
 	const database = new Database(join(home, "state_5.sqlite"), { readonly: true, fileMustExist: true });
 	try {
 		const row = database.prepare("SELECT * FROM threads WHERE id = ?").get(nativeSessionId) as SqliteRow | undefined;
@@ -188,7 +189,7 @@ async function readExistingUncommittedCodexConversationTranscriptPath(home: stri
 	}
 }
 
-function assertTranscriptInsideCodexHome(home: string, path: string) {
+export function assertTranscriptInsideCodexHome(home: string, path: string) {
 	const child = relative(resolve(home), resolve(path));
 	if (
 		isAbsolute(child) ||
@@ -233,8 +234,56 @@ function selectConversationTableRows(
 	};
 }
 
+// 一段会话在某个库里按哪个 ID 选行：thread_history 按当前 rollout 分段 ID（分页续写后可能不等于原生 ID），其余库按原生会话 ID。
+export function resolveConversationRowSelectionId(
+	databaseName: string,
+	nativeSessionId: string,
+	historyRolloutSegmentId?: string,
+) {
+	return databaseName === "thread_history_1.sqlite" ? (historyRolloutSegmentId ?? nativeSessionId) : nativeSessionId;
+}
+
+// 可能装着会话行的表；_sqlx_migrations 的选行规则是整表复制，不属于任何一段会话，永远排除。
+function listConversationRowTableNames(database: Database.Database) {
+	return (
+		database
+			.prepare(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('sqlite_sequence', '_sqlx_migrations')",
+			)
+			.all() as { name: string }[]
+	).map((table) => table.name);
+}
+
+// 只读：按 transferConversationDatabases 的同一选行规则，统计一段会话在某库各表里的行数（没有行的表不列出）。
+export function countConversationRowsByTable(database: Database.Database, databaseName: string, selectionId: string) {
+	const counts = new Map<string, number>();
+	for (const tableName of listConversationRowTableNames(database)) {
+		const selection = selectConversationTableRows(database, databaseName, tableName, selectionId);
+		if (selection?.rows.length) counts.set(tableName, selection.rows.length);
+	}
+	return counts;
+}
+
+// 按同一选行规则删除一段会话在某库里的行，返回直接删除的行数（不含外键级联与触发器连带的改动）。
+// 不碰 _sqlx_migrations；事务、外键时机与写锁由调用方负责。
+export function deleteConversationRowsFromDatabase(
+	database: Database.Database,
+	databaseName: string,
+	selectionId: string,
+) {
+	let deleted = 0;
+	for (const tableName of listConversationRowTableNames(database)) {
+		const selection = selectConversationTableRows(database, databaseName, tableName, selectionId);
+		if (!selection?.predicate || !selection.rows.length) continue;
+		deleted += database
+			.prepare(`DELETE FROM ${selection.identifier}${selection.predicate}`)
+			.run(...selection.parameters).changes;
+	}
+	return deleted;
+}
+
 async function assertUnboundTargetHasNoIndependentHistory(record: MigrationRecord) {
-	let targetLineage: Awaited<ReturnType<typeof readCodexPaginatedHistoryLineage>> = [];
+	let targetLineage: CodexPaginatedHistoryRolloutSnapshot[] = [];
 	try {
 		await assertFileIsPrefixOfSource(record.targetTranscriptPath, record.sourceTranscriptPath);
 		targetLineage = await readCodexPaginatedHistoryLineage(
@@ -342,7 +391,7 @@ async function assertCopiedHistoryMatchesSource(record: MigrationRecord) {
 	}
 }
 
-async function transferConversationDatabases(input: {
+export async function transferConversationDatabases(input: {
 	sourceHome: string;
 	targetHome: string;
 	nativeSessionId: string;
@@ -357,10 +406,7 @@ async function transferConversationDatabases(input: {
 	await mkdir(input.backupDirectoryPath, { recursive: true, mode: 0o700 });
 	for (const name of migrationDatabaseNames) {
 		const sourcePath = join(input.sourceHome, name);
-		const historyId =
-			name === "thread_history_1.sqlite"
-				? (input.historyRolloutSegmentId ?? input.nativeSessionId)
-				: input.nativeSessionId;
+		const historyId = resolveConversationRowSelectionId(name, input.nativeSessionId, input.historyRolloutSegmentId);
 		try {
 			await stat(sourcePath);
 		} catch (error) {
@@ -479,7 +525,7 @@ async function transferConversationDatabases(input: {
 	}
 }
 
-function listNativeConversationFamily(home: string, nativeSessionId: string) {
+export function listNativeConversationFamily(home: string, nativeSessionId: string) {
 	const database = new Database(join(home, "state_5.sqlite"), { readonly: true, fileMustExist: true });
 	try {
 		if (database.prepare("SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = ?").get(nativeSessionId))
@@ -504,7 +550,7 @@ function listNativeConversationFamily(home: string, nativeSessionId: string) {
 	}
 }
 
-async function withConversationFamilyLocks<T>(
+export async function withConversationFamilyLocks<T>(
 	home: string,
 	ids: string[],
 	operation: (writerLockGuard: CodexNativeConversationFamilyWriterLockGuard) => Promise<T>,
@@ -523,17 +569,19 @@ function combineCodexNativeWriterLockGuards(
 }
 
 async function withFamilyOperationLocks<T>(home: string, ids: string[], operation: () => Promise<T>): Promise<T> {
-	const visit = (index: number): Promise<T> =>
-		index === ids.length
+	const visit = (index: number): Promise<T> => {
+		const id = ids[index];
+		return id === undefined
 			? operation()
-			: withCodexConversationStorageOperationLock(home, ids[index], () => visit(index + 1));
+			: withCodexConversationStorageOperationLock(home, id, () => visit(index + 1));
+	};
 	return visit(0);
 }
 
-async function verifyCopiedNativeConversation(
+export async function verifyCopiedNativeConversation(
 	binary: string,
 	home: string,
-	record: MigrationRecord,
+	record: Pick<MigrationRecord, "nativeSessionId" | "sourceHomeDirectoryPath" | "targetTranscriptPath">,
 	writerLockGuard: CodexNativeConversationFamilyWriterLockGuard,
 	expectedHome = record.sourceHomeDirectoryPath,
 ) {

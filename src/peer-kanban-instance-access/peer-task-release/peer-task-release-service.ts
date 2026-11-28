@@ -1,4 +1,6 @@
+import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { followClaudeCodeConversationContinuedInChainFromTranscript } from "../../agent-session-history/claude-code-transcript-continued-in-chain";
 import type { RuntimeBoardCard, RuntimeBoardColumnId, RuntimeTaskSessionSummary } from "../../core/api-contract";
 import type {
 	PeerInstanceTaskIncarnationReference,
@@ -44,6 +46,11 @@ import {
 } from "../../workspace/git-working-state-transfer";
 import { getTaskWorkspacePathInfo } from "../../workspace/task-worktree";
 import { listIssuedPeerKanbanInstanceAccessGrants } from "../issued-peer-kanban-instance-access-grant-store";
+import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
+import {
+	exportPeerTaskNativeConversationArchive,
+	forecastPeerTaskSessionContinuation,
+} from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
 import { readPeerKanbanInstanceAccessLocalSettings } from "../persistent-kanban-instance-identity-store";
 import {
 	buildPeerTaskReleaseKey,
@@ -332,6 +339,19 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				code: "pending_agent_raised_user_decisions",
 				message: `agent 还有 ${pendingDecisions.length} 个待答问题；先答复或取消。`,
 			});
+		// Claude 会话被搬进了 Claude 自己的后台守护进程（/background 或空输入框按 ←）：对话在另一份转录里继续，
+		// 守护进程也可能还在写；停本机会话管不到它。先在来源上收回再迁。
+		for (const summary of sessionSummaries) {
+			const transcriptPath = summary.agentNativeConversationSessionIdentity?.transcriptPath;
+			if (!sessionIds.has(summary.taskId) || summary.agentId !== "claude" || !transcriptPath) continue;
+			if (await followClaudeCodeConversationContinuedInChainFromTranscript({ transcriptPath }).catch(() => null))
+				blockers.push({
+					code: "claude_session_moved_into_background",
+					message:
+						"这个 Claude 会话已被搬进 Claude 的后台会话（/background）；先在来源上打开任务把它收回，再迁移。",
+					taskConversationSessionId: summary.taskId,
+				});
+		}
 		for (const summary of sessionSummaries)
 			if (sessionIds.has(summary.taskId) && summary.agentId === "cline")
 				blockers.push({
@@ -428,9 +448,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 								? ("main" as const)
 								: ("side" as const),
 						agentId: summary.agentId ?? null,
-						expectedContinuation: "fresh_session" as const,
-						reason:
-							"这一版只迁移会话的元数据与进展；原生对话续接在后续里程碑提供，届时预检会逐个会话报出续接方式。",
+						...forecastPeerTaskSessionContinuation(summary),
 					},
 				];
 			});
@@ -459,6 +477,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				recognizedPrerequisiteHaveCommits: recognizedHaves,
 			},
 			tasks,
+			sourceNativeAgentCliVersions: { codex: await readCodexCliVersionForPeerTaskClaimPreview() },
 		};
 	};
 
@@ -694,6 +713,45 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			Buffer.from(JSON.stringify(sessionSummaries), "utf8"),
 		);
 		blobs.push({ ...sessionsBlob, kind: "task_session_summaries" });
+		// 原生对话逐会话导出；某个会话导不出来只记提示（到 B 上该会话回落全新会话），不拦整张卡的迁出。
+		const sessionNotices: PeerTaskReleaseNotice[] = [];
+		// 原生会话材料与 Git 共用每任务的体量上限；超出的会话回落全新会话，不拦整张卡。
+		const maximumTransferBytes = deps.maximumTransferBytes ?? DEFAULT_MAXIMUM_TRANSFER_BYTES;
+		let remainingTransferBytes = maximumTransferBytes - adoptedBundle.byteLength;
+		for (const summary of sessionSummaries) {
+			if (forecastPeerTaskSessionContinuation(summary).expectedContinuation !== "native_resume") continue;
+			const archivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "native-conversation");
+			const scratchDirectoryPath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "native-conversation-work");
+			try {
+				const exported = await exportPeerTaskNativeConversationArchive({
+					summary,
+					worktreePath: pathInfo.path,
+					outputPath: archivePath,
+					scratchDirectoryPath,
+				});
+				if (exported.byteLength > remainingTransferBytes)
+					throw new Error(
+						`原生对话材料 ${Math.ceil(exported.byteLength / 1024 / 1024)} MiB，加上已打包的内容超出每任务 ${Math.floor(maximumTransferBytes / 1024 / 1024)} MiB 的上限。`,
+					);
+				remainingTransferBytes -= exported.byteLength;
+				const adopted = await adoptPeerTaskReleaseMaterialFile(record.claimId, archivePath);
+				blobs.push({
+					sha256: adopted.sha256,
+					byteLength: adopted.byteLength,
+					kind: "native_conversation_archive",
+					label: summary.taskId,
+				});
+			} catch (error) {
+				await rm(archivePath, { force: true }).catch(() => undefined);
+				sessionNotices.push({
+					code: "native_conversation_not_transferred",
+					message: `原生对话没能导出：${error instanceof Error ? error.message : String(error)}`,
+					taskConversationSessionId: summary.taskId,
+				});
+			} finally {
+				await rm(scratchDirectoryPath, { recursive: true, force: true }).catch(() => undefined);
+			}
+		}
 		const manifest = peerTaskReleaseMaterialManifestSchema.parse({
 			schemaVersion: 1,
 			claimId: record.claimId,
@@ -714,7 +772,10 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				bundlePrerequisiteCommits: bundle.prerequisiteCommits,
 			},
 			blobs,
-			notices: readiness.notices.map((notice) => ({ code: notice.code, message: notice.detail })),
+			notices: [
+				...readiness.notices.map((notice) => ({ code: notice.code, message: notice.detail })),
+				...sessionNotices,
+			],
 		});
 		return { manifest };
 	};
