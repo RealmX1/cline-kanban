@@ -1,5 +1,10 @@
 import { TRPCError } from "@trpc/server";
 import type { InterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
+import {
+	buildUnavailableTaskCreationOrigin,
+	type GetTaskCreationOriginRequest,
+	type GetTaskCreationOriginResponse,
+} from "../core/task-creation-origin-contract";
 import type {
 	GetRelationNeighborhoodSummaryRequest,
 	GetRelationNeighborhoodSummaryResponse,
@@ -17,6 +22,7 @@ import { assembleDirectlyRelatedTaskPreviewPage } from "../inter-work-unit-relat
 import { InterWorkUnitRelationLedgerUnavailableError } from "../inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker-client";
 import {
 	buildInterWorkUnitRelationWorkUnitKey,
+	findLiveKanbanBoardCardIdentityProjectionByWorkspaceAndTaskId,
 	type KanbanBoardCardIdentityProjection,
 	listKanbanBoardCardIdentityProjectionsByBareTaskId,
 } from "../inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
@@ -26,17 +32,20 @@ import {
 } from "../inter-work-unit-relation-ledger/permanently-deleted-task-history";
 import type { RecordedInterWorkUnitRelationProjectionState } from "../inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events";
 import type { RecordedInterWorkUnitRelationProjectionReader } from "../inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-kept-caught-up-with-ledger";
+import { assembleTaskCreationOriginOfKanbanBoardCardIdentity } from "../inter-work-unit-relation-ledger/task-creation-origin-projection";
 import {
 	assembleRecordedRelationNeighborhoodSummaryOfWorkUnit,
 	buildKanbanBoardCardIdentityResolutionCandidates,
 	buildWorkUnitDisplayEntries,
+	type KanbanInstanceDisplayNameLookupByPersistentKanbanInstanceId,
 } from "../inter-work-unit-relation-ledger/work-unit-relation-neighborhood-summary-assembly";
 import { getNotificationLifecycleArchive } from "../notifications/notification-lifecycle-archive";
+import type { KanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import {
 	readReferenceRelationModelingEditorDraft,
 	saveReferenceRelationModelingEditorDraft,
 } from "../state/reference-relation-modeling-editor-drafts";
-import type { RuntimeTrpcContext } from "./app-router";
+import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router";
 import { buildRelationModelingPreview } from "./work-unit-relation-modeling-preview";
 
 // dd2db 1b 读侧（`workUnit.*` procedure 的 runtime 实现）：跨 project 解析裸 id、一度邻域、会话归属时段、
@@ -53,6 +62,103 @@ export interface CreateWorkUnitRelationReadApiDependencies {
 		workspaceId: string,
 		taskId: string,
 	) => Promise<{ summaryText: string; triggeredAt: number } | null>;
+	// 10d58：本机持久身份与另一实例的显示名（只影响展示；不给就只显示持久实例 ID 或事件当时的快照）。
+	readKanbanInstanceIdentitiesForRelationPresentation?: () => Promise<KanbanInstanceIdentitiesForRelationPresentation>;
+}
+
+const EMPTY_KANBAN_INSTANCE_IDENTITIES_FOR_RELATION_PRESENTATION: KanbanInstanceIdentitiesForRelationPresentation = {
+	localKanbanInstance: null,
+	displayNameByPersistentKanbanInstanceId: new Map(),
+};
+
+async function readKanbanInstanceIdentitiesWithoutFailing(
+	deps: CreateWorkUnitRelationReadApiDependencies,
+): Promise<KanbanInstanceIdentitiesForRelationPresentation> {
+	try {
+		return (
+			(await deps.readKanbanInstanceIdentitiesForRelationPresentation?.()) ??
+			EMPTY_KANBAN_INSTANCE_IDENTITIES_FOR_RELATION_PRESENTATION
+		);
+	} catch {
+		return EMPTY_KANBAN_INSTANCE_IDENTITIES_FOR_RELATION_PRESENTATION;
+	}
+}
+
+function buildKanbanInstanceDisplayNameLookup(
+	identities: KanbanInstanceIdentitiesForRelationPresentation,
+): KanbanInstanceDisplayNameLookupByPersistentKanbanInstanceId {
+	return (persistentKanbanInstanceId) =>
+		identities.displayNameByPersistentKanbanInstanceId.get(persistentKanbanInstanceId) ?? null;
+}
+
+// 10d58：任务创始来源。读时推导、绝不抛给调用方：账本读不到、卡认不出都如实给出状态，不拦任何操作。
+async function readTaskCreationOriginWithoutFailing(
+	deps: CreateWorkUnitRelationReadApiDependencies,
+	workspaceScope: RuntimeTrpcWorkspaceScope,
+	input: GetTaskCreationOriginRequest,
+): Promise<GetTaskCreationOriginResponse> {
+	const identities = await readKanbanInstanceIdentitiesWithoutFailing(deps);
+	const lookupKanbanInstanceDisplayName = buildKanbanInstanceDisplayNameLookup(identities);
+	const responseEnvelope = {
+		owningKanbanInstance: identities.localKanbanInstance,
+		readerPersistentKanbanInstanceId: identities.localKanbanInstance?.persistentKanbanInstanceId ?? null,
+	};
+	try {
+		const taskCreationOrigin = await deps.readRecordedInterWorkUnitRelationProjection(async (reader) => {
+			const identityState = reader.projectionState.kanbanBoardCardIdentityProjectionState;
+			const identity =
+				input.taskIncarnationCreatedAtEpochMs === undefined
+					? findLiveKanbanBoardCardIdentityProjectionByWorkspaceAndTaskId(
+							identityState,
+							workspaceScope.workspaceId,
+							input.taskId,
+						)
+					: (identityState.projectionsByKanbanBoardCardWorkUnitKey.get(
+							buildInterWorkUnitRelationWorkUnitKey({
+								workUnitType: "kanban_board_card",
+								workspaceId: workspaceScope.workspaceId,
+								taskId: input.taskId,
+								taskIncarnationCreatedAtEpochMs: input.taskIncarnationCreatedAtEpochMs,
+							}),
+						) ?? null);
+			const origin = assembleTaskCreationOriginOfKanbanBoardCardIdentity(reader.projectionState, identity, {
+				localKanbanInstance: identities.localKanbanInstance,
+				lookupKanbanInstanceDisplayName,
+			});
+			const derivedFromWorkUnit = origin.derivationSource?.derivedFromWorkUnit;
+			if (!origin.derivationSource || !derivedFromWorkUnit) return origin;
+			// 派生来源的展示名与关系面板同一套（标题、所在项目、是否已删除）；读不出来就留空，不影响其余字段。
+			const [displayEntry] = await buildWorkUnitDisplayEntries(
+				reader,
+				[derivedFromWorkUnit],
+				deps.getWorkspacePathById,
+				{ lookupKanbanInstanceDisplayName },
+			).catch(() => []);
+			return {
+				...origin,
+				derivationSource: {
+					...origin.derivationSource,
+					derivedFromWorkUnitDisplayLabel:
+						displayEntry?.workUnitDisplayLabel ?? origin.derivationSource.derivedFromWorkUnitDisplayLabel,
+					// 关系锚点是来源卡不可变的初始身份；它迁到别的项目后，打开要去它当前所在的项目。
+					derivedFromKanbanBoardCardCurrentWorkspaceId:
+						derivedFromWorkUnit.workUnitType === "kanban_board_card"
+							? (displayEntry?.kanbanBoardCardIdentity?.kanbanBoardCard.workspaceId ?? null)
+							: null,
+				},
+			};
+		});
+		return { ...responseEnvelope, taskCreationOrigin };
+	} catch (error) {
+		return {
+			...responseEnvelope,
+			taskCreationOrigin: buildUnavailableTaskCreationOrigin(
+				error instanceof InterWorkUnitRelationLedgerUnavailableError
+					? `relation_ledger_unavailable: ${error.message}`
+					: `task_creation_origin_read_failed: ${error instanceof Error ? error.message : String(error)}`,
+			),
+		};
+	}
 }
 
 function describeKanbanBoardCardCandidateLocations(projections: KanbanBoardCardIdentityProjection[]): string {
@@ -140,10 +246,21 @@ export function createWorkUnitRelationReadApi(
 	deps: CreateWorkUnitRelationReadApiDependencies,
 ): RuntimeTrpcContext["workUnitRelationReadApi"] {
 	return {
-		getDirectlyRelatedTaskPreviewPage: (input) =>
-			readProjectionTranslatingLedgerUnavailability(deps, (reader) =>
-				assembleDirectlyRelatedTaskPreviewPage(reader, input, deps.getWorkspacePathById),
-			),
+		getTaskCreationOrigin: (workspaceScope, input) =>
+			readTaskCreationOriginWithoutFailing(deps, workspaceScope, input),
+		getDirectlyRelatedTaskPreviewPage: async (input) => {
+			const lookupKanbanInstanceDisplayName = buildKanbanInstanceDisplayNameLookup(
+				await readKanbanInstanceIdentitiesWithoutFailing(deps),
+			);
+			return await readProjectionTranslatingLedgerUnavailability(deps, (reader) =>
+				assembleDirectlyRelatedTaskPreviewPage(
+					reader,
+					input,
+					deps.getWorkspacePathById,
+					lookupKanbanInstanceDisplayName,
+				),
+			);
+		},
 		listPermanentlyDeletedTaskCards: (input) =>
 			readProjectionTranslatingLedgerUnavailability(deps, (reader) =>
 				listPermanentlyDeletedTaskCards(reader, input, deps.getWorkspacePathById),
@@ -154,8 +271,11 @@ export function createWorkUnitRelationReadApi(
 			),
 		readRelationModelingEditorDraft: readReferenceRelationModelingEditorDraft,
 		saveRelationModelingEditorDraft: saveReferenceRelationModelingEditorDraft,
-		getRelationModelingPreview: async (input) =>
-			await readProjectionTranslatingLedgerUnavailability(deps, (reader) =>
+		getRelationModelingPreview: async (input) => {
+			const lookupKanbanInstanceDisplayName = buildKanbanInstanceDisplayNameLookup(
+				await readKanbanInstanceIdentitiesWithoutFailing(deps),
+			);
+			return await readProjectionTranslatingLedgerUnavailability(deps, (reader) =>
 				buildRelationModelingPreview(
 					reader,
 					input.workUnit
@@ -163,8 +283,10 @@ export function createWorkUnitRelationReadApi(
 						: null,
 					input,
 					deps.getWorkspacePathById,
+					lookupKanbanInstanceDisplayName,
 				),
-			),
+			);
+		},
 		suggestReferenceRelationsForTaskModeling:
 			deps.suggestReferenceRelationsForTaskModeling ??
 			(async () => ({
@@ -189,8 +311,11 @@ export function createWorkUnitRelationReadApi(
 			})),
 		getRelationNeighborhoodSummary: async (
 			input: GetRelationNeighborhoodSummaryRequest,
-		): Promise<GetRelationNeighborhoodSummaryResponse> =>
-			await readProjectionTranslatingLedgerUnavailability(
+		): Promise<GetRelationNeighborhoodSummaryResponse> => {
+			const lookupKanbanInstanceDisplayName = buildKanbanInstanceDisplayNameLookup(
+				await readKanbanInstanceIdentitiesWithoutFailing(deps),
+			);
+			return await readProjectionTranslatingLedgerUnavailability(
 				deps,
 				async (reader) =>
 					await assembleRecordedRelationNeighborhoodSummaryOfWorkUnit(
@@ -198,8 +323,10 @@ export function createWorkUnitRelationReadApi(
 						resolveWorkUnitSelectorAgainstRecordedRelationProjection(reader.projectionState, input.workUnit),
 						deps.getWorkspacePathById,
 						input.relationNeighborhoodDepth ?? 1,
+						{ lookupKanbanInstanceDisplayName },
 					),
-			),
+			);
+		},
 		listConversationSessionOwnershipPeriods: async (
 			input: ListConversationSessionOwnershipPeriodsRequest,
 		): Promise<ListConversationSessionOwnershipPeriodsResponse> =>

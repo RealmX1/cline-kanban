@@ -193,7 +193,8 @@ describe("recorded inter-work-unit relation neighborhood read through the runtim
 						relation.recordedRelationKindSpecificAttributes,
 					]),
 				).toEqual([
-					["provenance_created_by", {}],
+					// 10d58：派生那一刻来源卡的主会话绑定（字段不存在 = 主会话就是卡 id）。
+					["provenance_created_by", { sourceCardMainTaskConversationSessionIdFieldSha256AtEvent: null }],
 					["interaction_requirements_amended_by", { amendedCardFieldNames: ["prompt"] }],
 				]);
 				expect(parentNeighborhood.renderedNeighborhoodSummaryText).toContain(

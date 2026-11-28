@@ -1,6 +1,6 @@
 # 今日进展与里程碑庆祝
 
-顶栏的今日进展显示当天进入 Validation、进入 Done 的不同任务数，以及任务内的人工 prompt 数。默认汇总全部已登记项目，展开后可切换单项目；该选择独立于看板的项目范围。
+顶栏的今日进展显示本工作日进入 Validation、进入 Done 的不同任务数，任务内的人工 prompt 数，以及看板任务会话的 token 用量与等效 API 价格。默认汇总全部已登记项目，展开后可切换单项目；该选择独立于看板的项目范围。
 
 ## 交互
 
@@ -10,9 +10,17 @@
 - 最近 3 项成果可以直接打开所属项目的任务。动效遵循系统减少动态效果设置。
 - 首次加载、项目范围切换、历史回填和重连只对齐统计，不回放庆祝。跨页面的领取由服务端原子去重，并持久化。
 
-## 计数
+## 工作日与日界线
 
-统计按浏览器的 IANA 时区与自然日分桶，包含夏令时日期。
+「今日」是**工作日**：在浏览器 IANA 时区的本地墙钟时间达到日界线时切日，日界线之前的活动归前一工作日。日界线默认 04:00，可在展开区设为 00:00–08:00（步长 30 分钟）；设为 00:00 即本地自然日。
+
+- 设置保存在运行时 HOME 的 `daily-work-progress-statistics/work-day-settings.json`，跨设备共享；浏览器 localStorage 只存首屏副本。不放进已确认统计 JSON：那份文件的锁覆盖整轮采集，旧运行时重写时也会丢掉不认识的键。
+- 进展三项的分桶、阶段去重、历史起点、7 日均、纪录、里程碑与 achievementId，以及 token 统计，全部按同一日界线切日。切日用 `src/core/daily-work-progress-work-day.ts` 按本地墙钟判断，不用 epoch 减日界线，夏令时当天的工作日为 23 或 25 小时。
+- 浏览器在下一次日界线到达时重算 dateKey；summary 回显运行时的设置，与本地副本不一致时重算后重读。
+- 改日界线会换掉当天全部 achievementId，运行时先把观察中的视图静默重建基线，已达成的里程碑不会重新庆祝。其他运行时经设置文件的 mtime 感知变化。
+- 秋令时回拨期间，若日界线落在重复的那一小时内，第二遍经过的时段按本地墙钟仍归前一工作日。默认 04:00 不受影响。
+
+## 计数
 
 | 指标 | 来源与规则 |
 | --- | --- |
@@ -28,11 +36,55 @@ Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column�
 
 - 任务指标：1、3、5、10、20、50、100。
 - 人工 prompt：10、25、50、100、200。
-- 具备前 7 个完整自然日后，开放严格超过历史单日最高值、严格超过前 7 天日均两种历史成就；日均包含零活动日。
-- 开始记录当天可能只有部分记录，历史比较从下一完整自然日开始。比较范围随项目选择一致变化。
+- 具备前 7 个完整工作日后，开放严格超过历史单日最高值、严格超过前 7 天日均两种历史成就；日均包含零活动日。
+- 开始记录当天可能只有部分记录，历史比较从下一完整工作日开始。比较范围随项目选择一致变化。
 - 历史纪录和超越日均，每项指标每天各庆祝一次；纪录继续增长时更新数字。
 
 人工 prompt 的历史比较要求来源清单已读取、已纳入来源均读取完整，或有明确的分身排除证据。分身不形成历史缺口；不支持、无法识别、缺少已启动会话转录的来源仍显示部分覆盖。空来源清单不能证明历史完整，即使项目发现成功也保持未知；已确认读取完整且没有输入的转录可以贡献零活动日。
+
+## Token 用量与等效 API 价格
+
+展开区的 token 区块显示总量及三项分解：Input（未缓存输入加 cache write）、Cache read、Output（含 reasoning）。可在「今日 / 近 24 小时 / 近 6 小时 / 近 1 小时」之间切换，滚动窗口只作用于 token 区块。今日下方给出近 7 个完整工作日的日均作参照，不做里程碑或庆祝。顶栏在宽屏追加今日 token 总量，title 给出等效费用。
+
+**范围**：只统计已进入来源清单的看板任务会话，即主会话与侧会话，Claude Code 另含其 subagents。Kanban 后台维护作业（如探索作业）不计入。
+
+| agent | 读取 | 去重键 |
+| --- | --- | --- |
+| Claude Code | assistant 记录的 `message.usage`（含 `cache_creation` 5m/1h 细分、`speed`、`inference_geo`）；主转录与 `<转录去掉 .jsonl>/subagents/agent-*.jsonl` | `claude:<message.id>`：同一 message 的多个内容块行、subagent 与 fork 复制只计一次 |
+| Codex | `event_msg/token_count` 的 `last_token_usage`；模型取同一分段此前最近的 `turn_context` 或 `thread_settings_applied`，套餐取事件的 `rate_limits.plan_type`。`service_tier` 为 fast/priority 按快速档，缺失或 default 为标准档，ultrafast、flex 等原样保留并标为未定价。`model_provider_id` 不是 openai 时单独成组，不套用 OpenAI 价目 | `codex:` 加 `[total_token_usage, last_token_usage]`：重复推送的事件只计一次；`info: null` 跳过 |
+
+Codex 读取同一原生会话的全部物理分段（含 `.jsonl.zst`），每段先按续跑同一判据核对 `session_meta`：必须是该原生会话的用户主会话，记忆整理、审查、subagent 与内部线程不计。分段整段读完，不按 history_base 的 `end_byte_offset` 截断：续接分段与分叉尾部里的请求都真实发生。
+
+Codex 去重键不含会话 id，是有意的取舍：fork 若复制了父会话的 token_count，复制品与原件同键，只计一次。代价是两个不同会话的首个请求若五项计数完全相同会被当成一次。首个请求的 total 等于 last，输入、缓存、输出与 reasoning 同时相同的概率极低。读取 cursor 按物理文件路径记；同一原生会话若被两个项目的来源引用，归属取决于先读到的一方。早于任务建卡时间（复用外部会话的先前工作、fork 复制的父会话内容）或超出保留期的记录不计。Kimi、Cursor、ACP 型 omp 以及缺少可核验逐请求用量的来源只给覆盖提示，不计 token。PTY 型 omp 的 transcript 用量格式未经本机样本核验，v1 同样只给覆盖提示。
+
+**等效 API 价格**是 tokens × 内置价目快照，不是账单：Coding Plan 不按 token 计费，原生转录里也没有美元数。Claude Code 自己的 cost 同样是本地按标价估算，只经 statusline / OTel 暴露。规则如下：
+
+- 价目在 `daily-work-progress-token-usage-pricing.ts`，按具体模型 id 记录每类 token 的 $/MTok，并附 as-of 日期与官方页面地址（Anthropic pricing、OpenAI API pricing）。日期带后缀的快照 id 与同型号同价。`opus`、`latest` 这类会随上游漂移的别名不进价目。
+- 档位规则：
+  - fast：Anthropic 页面只列出 input/output，缓存类按同一倍率推算；OpenAI 直接取 Fast 档。
+  - 长 prompt：Haiku 5.5 超过 100K，OpenAI 超过 272K。
+  - US-only inference：`inference_geo` 不是 global 时按 1.1 倍。
+  - 缺少写入时长细分的 cache write 按较短的一档计价。
+- 未收录的模型照常统计 token，费用不计入，并在覆盖提示中列出模型 id；此时显示的费用是下界。
+- 费用在读取时换算。更新价目快照与 asOfDate 后，新价目对已有用量回溯生效。
+- 资源 journal（`task-agent-conversation-model-token-usage-journal-recorder.ts`）仍只记 harness 自报的 cost，不受本统计影响。
+
+**格子图**按工作日显示近 53 周，每周从周一开始，桌面完整显示，手机横向滚动并默认停在最近几周。着色可在「等效费用 / token 总量 / 仅输入与输出」之间切换，设备本地记住选择。仅输入与输出包含 cache write、不含 cache read。色阶为主题强调色与底色混合的单色相五级：零值一级，非零日按四分位分为四级。早于最早记录的日子显示为无记录。每格 hover 显示日期与三种度量，并附屏幕阅读器用的表格。
+
+**存储**：token 是可从原生转录重建的派生数据，存在运行时 HOME 的 `daily-work-progress-statistics/token-usage-v1.sqlite3`。schema 升级时换新文件从头回填，不做迁移。
+
+- 表：
+  - 逐请求 64 位去重键：保留 402 天。
+  - 每个物理文件的读取 cursor。
+  - 分钟聚合：保留 48 小时，供滚动窗口。
+  - UTC 15 分钟聚合：保留 402 天。时区偏移与日界线都是 15 分钟的整数倍，任何一桶都不跨工作日。
+- 写入用 better-sqlite3 `timeout: 0` 加 `BEGIN IMMEDIATE`，忙时异步退避，WAL。同一事务里先插去重键，只为新插入的请求累加聚合，cursor 按读取时的原值比较后才前移。因此崩溃、重启、多个运行时并发读同一份转录都只计一次。
+- 读取窗口固定 1 MiB，不随本轮剩余预算缩小。长过窗口的行在 16 MiB 以内仍整行读取，更长的才跳过并计入覆盖提示。扫描超长行的字节也计入预算。
+- token 采集在已确认统计 JSON 的锁和进展采集的串行链之外运行，只读本轮已确认的来源清单快照。进展刷新失败时照常采集，庆祝领取不等它。两次采集至少间隔 1 秒，进展回填按 200ms 调度时也一样。每轮最多读 4 MiB：活会话优先，其余轮转回填。
+- 来源的转录文件缺失或读取失败时，只给覆盖提示，不算待回填，也不占回填优先名额，之后随轮转重试。Claude subagents 目录的 mtime 变化即重新列举；Codex 分段在来源路径变化或每 10 分钟重新列举，列举失败的结果不缓存。
+- 「全部项目」只汇总当前已登记的项目，与进展三项口径一致；覆盖起点与 7 日均只看所选范围自己的记录。
+- 汇总在 SQL 里先按项目范围合并。两天以前的部分按 6 小时对齐的分界缓存，只在回填写入更早的数据或其他运行时提交时重算，实时写入只重算最近两天。
+- 库打不开时只停用 token 区块：建库时被其他运行时短暂锁住，下一轮重试；其他错误（例如原生模块 ABI 不匹配）本次运行内不再重试。
 
 ## 数据与接口
 
@@ -42,7 +94,9 @@ Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column�
 
 - dailyWorkProgressStatistics.getSummary：日期、时区及可选项目 → 三项统计、历史比较、里程碑、最近成果、覆盖状态。
 - dailyWorkProgressStatistics.claimCelebrations：原子领取已生成的实时庆祝事件，防止多页面和重启后的重复反馈。
-- daily_work_progress_statistics_updated：全局版本失效消息；客户端按当前选择重新读取统计。
+- dailyWorkProgressStatistics.getTokenUsageSummary：同一请求 → 今日分项与按 provider/套餐拆分、7 日均、近 24 小时分钟桶、约一年工作日序列、价目快照日期与覆盖提示；`generatedAtEpochMs` 是浏览器滚动窗口的锚点，不读设备时钟。
+- dailyWorkProgressStatistics.setWorkDayStart：保存共享日界线。
+- daily_work_progress_statistics_updated：全局版本失效消息；客户端按当前选择重新读取统计。可选 `changedParts`：只有 `token_usage` 时只重读 token 区块，不重读进展或领取庆祝；token 变化的推送按 15 秒合并。
 
 ## 验证
 
@@ -54,6 +108,7 @@ Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column�
 
 `daily-work-progress-collection-cost-window-sample` 诊断通道按 60 秒聚合，沿用诊断日志的大小轮转与保留上限。
 阶段字段记录调用、失败、经过时间、同步计算经过时间、实际读取字节与写盘次数；计数器记录回执比较及 Codex 目录枚举。
+token 采集单独计为 `token_usage_refresh`，下分转录读取、记录折叠、库写入、库查询与投影阶段，计数器另记新插入、重复与跳过的超长行。
 异步阶段包含 I/O 等待和嵌套阶段，阶段时间不能相加，也不能作为该阶段的进程 CPU。日志不保存 prompt、文件路径或逐条转录，
 运行时实例 UUID、origin、journal 写入进程及启动时间用于跨实例、跨重启归属。
 
@@ -77,6 +132,7 @@ Codex 缓存每个 collector 独享，最多保留 1,024 个已验证分段头�
 | `KANBAN_DAILY_WORK_PROGRESS_RECEIPT_INDEX_DISABLED` | 恢复原逐条过滤回执路径，独立保留回执文件读取缓存 |
 | `KANBAN_DAILY_WORK_PROGRESS_CODEX_HISTORY_CACHE_DISABLED` | 恢复原 Codex 目录枚举及前缀读取路径 |
 | `KANBAN_DAILY_WORK_PROGRESS_CANONICAL_RECORD_PERSISTENCE_DISABLED` | 恢复原事实来源扩展字段及来源对象键顺序，便于独立回退规范化写入 |
+| `KANBAN_DAILY_WORK_PROGRESS_TOKEN_USAGE_DISABLED` | 关闭 token 用量采集与 SQLite 存储，token 区块显示已关闭 |
 
 统计持久 schemaVersion 仍为 1；每轮继续在文件锁内重读、解析并校验统计文件，内容无变化不写盘。
 事实仅写既有持久契约字段，来源对象键顺序与 schema 一致，避免后续发现周期仅为清理扩展字段或重排键而写盘。

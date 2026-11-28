@@ -295,9 +295,11 @@ describe(
 
 			// 本机卡已激活；工作树内容与来源冻结时一致（含三种改动）。
 			const targetCard = await readBoardCard(accessor, targetTaskId);
+			// 激活时已导入会话：来源没有启动过会话，主会话按「没有会话」记，启动时是普通的新会话。
 			expect(targetCard?.card.taskPeerInstanceOwnershipTransfer).toMatchObject({
 				role: "claimed_from_peer_instance",
 				phase: "active",
+				mainSessionContinuation: "no_session",
 			});
 			expect(targetCard?.card.title).toBe("要迁走的任务");
 			const targetWorktree = findTaskWorktreePath(accessor, targetTaskId);

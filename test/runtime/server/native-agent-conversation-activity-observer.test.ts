@@ -1066,6 +1066,64 @@ describe("原生会话的可靠输入接受边沿", () => {
 		expect(onActivity).not.toHaveBeenCalled();
 		observer.dispose();
 	});
+	it("初始化基线里已有的本代输入只交给补证出口，不当作实时接受边沿", async () => {
+		const { transcriptPath, summary } = await transcriptFixture();
+		await appendFile(transcriptPath, `${JSON.stringify(userRecord("argv-startup"))}\n`);
+		const onAccepted = vi.fn();
+		const onBaselineEvidence = vi.fn();
+		const observer = createNativeAgentConversationActivityObserver({
+			onAccepted,
+			onAcceptedUserInputsAlreadyPresentWhenActivityBaselineWasEstablished: onBaselineEvidence,
+			cooldownMs: 0,
+			nowMs: () => Date.parse("2026-10-22T10:00:05Z"),
+		});
+		await observer.observeTaskSessionSummary("workspace", summary, () => summary);
+		expect(onAccepted).not.toHaveBeenCalled();
+		expect(onBaselineEvidence).toHaveBeenCalledExactlyOnceWith(
+			{
+				conversationSessionId: "conversation-main",
+				workspaceId: "workspace",
+				runtimeSessionIncarnationId: "incarnation-1",
+				nativeSessionId: "main",
+			},
+			[expect.objectContaining({ eventId: "claude:main:argv-startup", submittedPromptText: "相同正文" })],
+			true,
+		);
+		await observer.observeTaskSessionSummary("workspace", summary, () => summary);
+		expect(onBaselineEvidence).toHaveBeenCalledTimes(1);
+		observer.dispose();
+	});
+	it("新读到的 Claude 中断标记交给中断出口，只传最新一条且不当作接受输入", async () => {
+		const { transcriptPath, summary } = await transcriptFixture();
+		const onAccepted = vi.fn();
+		const onInterruption = vi.fn();
+		const observer = createNativeAgentConversationActivityObserver({
+			onAccepted,
+			onClaudeCodeUserInterruptionObserved: onInterruption,
+			cooldownMs: 0,
+			nowMs: () => Date.parse("2026-10-22T09:00:00Z"),
+		});
+		await observer.observeTaskSessionSummary("workspace", summary, () => summary);
+		const marker = (uuid: string, timestamp: string) =>
+			JSON.stringify({
+				type: "user",
+				sessionId: "main",
+				uuid,
+				timestamp,
+				message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+			});
+		await appendFile(
+			transcriptPath,
+			`${marker("first", "2026-10-22T10:00:00Z")}\n${marker("second", "2026-10-22T10:00:01Z")}\n`,
+		);
+		await observer.observeTaskSessionSummary("workspace", summary, () => summary);
+		expect(onAccepted).not.toHaveBeenCalled();
+		expect(onInterruption).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ conversationSessionId: "conversation-main", nativeSessionId: "main" }),
+			{ eventId: "claude:main:second", observedAtMs: Date.parse("2026-10-22T10:00:01Z") },
+		);
+		observer.dispose();
+	});
 	it("初始化只建基线；新增真实用户记录立即确认，重复正文按原生消息身份区分", async () => {
 		const { transcriptPath, summary } = await transcriptFixture();
 		await appendFile(transcriptPath, `${JSON.stringify(userRecord("old"))}\n`);

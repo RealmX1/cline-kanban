@@ -1,3 +1,4 @@
+import { unwrapClaudeCodePastedContentWrappers } from "../agent-session-history/claude-code-pasted-content-wrapper-unwrapping";
 import { isCodexConversationWithoutPersistedTranscript } from "../commands/hook-events/agent-native-conversation-session-identity-extraction";
 import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
 import type {
@@ -196,6 +197,17 @@ function resolveHookEventObservedAtEpochMs(
 	return Math.min(body.hookEventCapturedAtEpochMs, hookIngestReceivedAtEpochMs);
 }
 
+// Claude 的 UserPromptSubmit `prompt` 与转录 user 记录带同一层粘贴包装；两侧必须同口径还原，
+// 否则 hook 候选的 sha 与程序化回执、转录接受证据各说各话（卡片显示已接受、Queue 却记失败）。
+// 在入口处一次还原，下游的通知判断、暂存、候选登记都只看见用户实际提交的文字。
+function withClaudeCodePastedContentWrappersRemovedFromSubmittedPrompt(
+	body: RuntimeHookIngestRequest,
+): RuntimeHookIngestRequest {
+	if (body.submittedPromptText === undefined || body.metadata?.source?.trim().toLowerCase() !== "claude") return body;
+	const submittedPromptText = unwrapClaudeCodePastedContentWrappers(body.submittedPromptText);
+	return submittedPromptText === body.submittedPromptText ? body : { ...body, submittedPromptText };
+}
+
 export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcContext["hooksApi"] & {
 	ingestRecoverableLifecycleEvent: RecoverableHookReviewLifecycleApplication;
 } {
@@ -232,7 +244,7 @@ export function createHooksApi(deps: CreateHooksApiDependencies): RuntimeTrpcCon
 		} | null = null;
 		let hookNotificationAlreadyProcessed = false;
 		try {
-			const body = parseHookIngestRequest(input);
+			const body = withClaudeCodePastedContentWrappersRemovedFromSubmittedPrompt(parseHookIngestRequest(input));
 			// 旧 CLI 与 host spool 也可能送来污染事件；必须先于通知归档、身份持久化与任何主会话写入。
 			if (
 				body.agentNativeConversationSessionIdentity &&

@@ -7,6 +7,12 @@ import { appendDiagnosticEventToRotatingJsonlJournal } from "./rotating-jsonl-di
 export type DailyWorkProgressCollectionCostStage =
 	| "refresh"
 	| "celebration_claim"
+	| "token_usage_refresh"
+	| "token_usage_transcript_read"
+	| "token_usage_record_fold"
+	| "token_usage_database_write"
+	| "token_usage_database_query"
+	| "token_usage_projection"
 	| "project_discovery"
 	| "workspace_board_read"
 	| "workspace_sessions_read"
@@ -40,7 +46,10 @@ export type DailyWorkProgressCollectionCostCounter =
 	| "codex_directory_candidate_filter_entries"
 	| "codex_verified_history_cache_hits"
 	| "codex_verified_history_cache_invalidations"
-	| "transcript_records";
+	| "transcript_records"
+	| "token_usage_requests_inserted"
+	| "token_usage_requests_duplicated"
+	| "token_usage_oversized_lines_skipped";
 interface DailyWorkProgressCollectionStageCost {
 	calls: number;
 	failures: number;
@@ -224,7 +233,10 @@ export function createDailyWorkProgressCollectionCostRecorder(
 	const timer = enabled ? setInterval(() => flush("interval"), 60_000) : null;
 	timer?.unref();
 	return {
-		async run<T>(stage: "refresh" | "celebration_claim", operation: () => Promise<T>): Promise<T> {
+		async run<T>(
+			stage: "refresh" | "celebration_claim" | "token_usage_refresh",
+			operation: () => Promise<T>,
+		): Promise<T> {
 			if (!enabled || closed) return operation();
 			inFlightOperations++;
 			const operationContext = { ...context, acceptsCostObservations: true };

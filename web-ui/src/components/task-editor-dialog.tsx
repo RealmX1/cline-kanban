@@ -910,6 +910,8 @@ export function TaskEditorDialogForm({
 		const response = await createBacklogTaskCardOnOwningPeerKanbanInstance(qualifiedWorkspaceId, {
 			idempotencyKey,
 			requested,
+			// 10d58：用户在建卡框里提交。本机转发层在页面 nonce 校验通过后据此转述为用户手势；所属实例不采信它。
+			boardMutationInitiatorOfNewBacklogTaskCard: "web_ui_user_gesture",
 		});
 		// 所属实例给出了明确答复（建成或拒绝）：这个键用完了。
 		forgetPeerKanbanInstanceCreationIdempotencyKey(qualifiedWorkspaceId, idempotencyKey);

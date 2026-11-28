@@ -70,6 +70,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **模态待答判据**集中在 `session-activity.ts` 的 `MODAL_USER_DECISION_TURN_KINDS`：有意只收 question / plan_review / permission / needs_input，**绝不含 `review`**——review 是程序化投递的目标态，算进去 = 每次投递让位、永不落地。
 - **卡片历史时间与进程待命时间分开**：药丸只读 `lastAgentConversationUserHandoffObservation` / `lastEffectiveAgentConversationActivityObservation`；恢复进程不刷新历史交棒。`currentAgentProcessUserTurnIdleRetentionStarted` 只驱动本代回收，旧四字段仅兼容读，缺可信历史就隐藏。全文：`docs/agent-output-timestamps.md`。
 - **有效活动必须有会话归属与语义证据**：前置提交 hook、Enter、PTY 重绘不证明接受；原生用户记录或可关联协议处理事件确认后才推进接受边沿。各独立会话各记活动，卡片与默认排序只取当前主绑定；缓存继续用专用请求参考，Cursor 新内容仅作显式估计。全文同上。
+- **Claude 的用户正文必须先还原粘贴包装**：≥2.1.330 的 bracketed paste 在转录与 UserPromptSubmit hook 里都包成 `pasted_content`，读取一律经 `claude-code-pasted-content-wrapper-unwrapping.ts`，且两侧同口径（id 是会话级的，不当身份）；Esc 中断不发任何 hook，只有转录中断标记可交还回合。见 `docs/post-mortems/claude-code-pasted-content-wrapper-and-interrupt-delivery-2026-11-28.md`。
 - **输入接受不能受工具历史预算阻塞**：Codex 用户消息单独记原生位置水位；历史补证只修正标记，不发布新输入或重开回合。持久扫描、按键候选和退出/Rewind 边界见 `docs/runbooks/prompt-submission-acceptance-reconciliation.md`。
 - **Codex 暂存与注入分开**：Ctrl+S／Cmd+S 只走本代原生编辑器桥接，写库失败须非零退出；确认原生清框/恢复后才解锁与回放。注入继续 `turn/start`，旧会话不得转发无效 Ctrl+S。协议与恢复见 `docs/codex-draft-stash-to-prompts.md`。
 - **独立原生回合二次查询恢复只允许确证尚未写入的条目**：`runtime-server` 组合 validator 时须透传写入阶段；提交可能开始标记先持久化，再写正文。阶段丢失会产生“消息已发送、重启仍认为未写入”的危险状态，接线与验收见 `docs/runbooks/native-independent-user-turn-before-submission-query-recovery.md`。
@@ -130,6 +131,7 @@ web-ui：
 | `docs/task-collaboration-sessions.md` | Sessions 角色、跨 agent 协作会话、独立启动快照与恢复边界 |
 | `docs/peer-kanban-instance-access-and-unified-board.md` | 跨实例统一看板：配对与三档权限、对端入口、转发与 ID 改写、跨实例消息与建卡的幂等、来访记录、首版边界 |
 | `docs/peer-kanban-instance-task-claim.md` | 跨实例认领：执行围栏与写入漏斗、迁出/认领状态机与不变式、租约与撤权、Git 材料与回读、CLI、未落地边界 |
+| `docs/task-creation-origin-metadata.md` | 任务创始来源：创建者类别、所在实例、派生来源与来源会话的读时推导，另一实例上的工作单元引用，跨设备建卡的双向来源与认领导入 |
 | `docs/codex-session-restart-additional-startup-arguments.md` | Codex 单次重启参数、覆盖规则、原生旁路与实际 argv/身份/目录证据 |
 | `docs/task-initial-prompt-structured-markup.md` | 任务起草的来源与阶段标签、实际默认设置选择、共享指导注入及历史兼容边界 |
 | `DEVELOPMENT.md` | dev/dogfood 工作流、tmux 长驻约定、hook 事件→状态迁移映射 |

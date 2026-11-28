@@ -35,6 +35,7 @@ import {
 } from "../prompts/append-system-prompt";
 import { resolveExploratoryModeAppendSystemPrompt } from "../prompts/exploratory-mode-append-system-prompt";
 import { resolveInterWorkUnitRelationNeighborhoodSessionStartInjection } from "../prompts/inter-work-unit-relation-neighborhood-append-system-prompt";
+import { resolvePeerInstanceClaimedTaskAppendSystemPrompt } from "../prompts/peer-instance-claimed-task-append-system-prompt";
 import { getRuntimeHomePath } from "../state/workspace-state";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
 import {
@@ -100,6 +101,8 @@ export interface AgentAdapterLaunchInput {
 	// prepareAgentLaunch 解析好的工作单元间关系邻域注入段（dd2db 1b；没有默认可见的关系 / 读不到 ⇒ null），
 	// 与 exploratory 注入段走同样两处组合点。
 	interWorkUnitRelationNeighborhoodAppendSystemPrompt?: string | null;
+	// prepareAgentLaunch 解析好的「本任务从其他实例认领而来」说明（卡不是认领来的 ⇒ null），走同样两处组合点。
+	peerInstanceClaimedTaskAppendSystemPrompt?: string | null;
 	env?: Record<string, string | undefined>;
 	workspaceId?: string;
 	parentSessionId?: string;
@@ -160,6 +163,9 @@ export interface PreparedAgentLaunch {
 	// session-manager 在 PTY spawn 成功、新会话装载之后调用一次，提交注入回执；准备或 spawn 失败绝不调用。
 	// 后台记账、按幂等键去重、绝不抛错，不影响启动。
 	commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded?: () => void;
+	// 首条 prompt 实际交给 agent 的正文（带图时含图片路径前缀；由 prepareAgentLaunch 在合流点填写，adapter 不设）。
+	// 启动首发的接受核验必须拿它与原生转录比对，而不是拿用户填写的原文。
+	startupPromptTextAsHandedToAgent?: string;
 }
 
 interface HookContext {
@@ -1068,6 +1074,7 @@ function resolveAgentAppendSystemPrompt(input: AgentAdapterLaunchInput): string 
 			: null,
 		input.exploratoryModeAppendSystemPrompt,
 		input.interWorkUnitRelationNeighborhoodAppendSystemPrompt,
+		input.peerInstanceClaimedTaskAppendSystemPrompt,
 	);
 }
 
@@ -1092,6 +1099,7 @@ function prependTaskSessionGuidanceToPrompt(input: AgentAdapterLaunchInput): str
 			: null,
 		input.exploratoryModeAppendSystemPrompt,
 		input.interWorkUnitRelationNeighborhoodAppendSystemPrompt,
+		input.peerInstanceClaimedTaskAppendSystemPrompt,
 	);
 	if (!prompt || !taskSessionPrompt) {
 		return input.prompt;
@@ -2838,6 +2846,21 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 	const interWorkUnitRelationNeighborhoodAppendSystemPrompt =
 		interWorkUnitRelationNeighborhoodSessionStartInjection?.interWorkUnitRelationNeighborhoodAppendSystemPromptText ??
 		null;
+	const peerInstanceClaimedTaskAppendSystemPrompt = await resolvePeerInstanceClaimedTaskAppendSystemPrompt({
+		workspaceId: input.workspaceId,
+		workspaceTaskId: input.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId,
+		taskConversationSessionId: input.taskId,
+		workingDirectoryPath: input.cwd,
+		launchResumesRecordedNativeConversation: Boolean(input.observedAgentNativeConversationSessionResumeAddressing),
+		launchStartsFreshConversation:
+			!input.observedAgentNativeConversationSessionResumeAddressing &&
+			!input.resumeFromTrash &&
+			!input.resumePriorAgentConversationWithoutResendingPrompt &&
+			!input.taskAgentSessionInitialization &&
+			!input.taskConversationSessionContextForkSourceNativeSessionId &&
+			!input.forkLatestWorkingDirectorySession &&
+			!input.parentSessionId,
+	});
 	if (input.agentId !== "codex") {
 		warnUnsupportedParentSessionId(input.agentId, input.parentSessionId);
 	}
@@ -2846,9 +2869,14 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 		prompt: preparedPrompt,
 		exploratoryModeAppendSystemPrompt,
 		interWorkUnitRelationNeighborhoodAppendSystemPrompt,
+		peerInstanceClaimedTaskAppendSystemPrompt,
 	});
 	const commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded =
 		interWorkUnitRelationNeighborhoodSessionStartInjection?.commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded;
+	const preparedAgentLaunchWithStartupPromptText: PreparedAgentLaunch = {
+		...preparedAgentLaunch,
+		startupPromptTextAsHandedToAgent: preparedPrompt,
+	};
 	if (
 		!interWorkUnitRelationNeighborhoodAppendSystemPrompt ||
 		!commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded ||
@@ -2857,7 +2885,10 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 			interWorkUnitRelationNeighborhoodAppendSystemPrompt,
 		)
 	) {
-		return preparedAgentLaunch;
+		return preparedAgentLaunchWithStartupPromptText;
 	}
-	return { ...preparedAgentLaunch, commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded };
+	return {
+		...preparedAgentLaunchWithStartupPromptText,
+		commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded,
+	};
 }

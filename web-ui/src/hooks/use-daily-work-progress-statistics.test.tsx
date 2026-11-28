@@ -9,11 +9,25 @@ import type {
 	RuntimeDailyWorkProgressSummary,
 } from "@/runtime/types";
 
-const mocks = vi.hoisted(() => ({ read: vi.fn(), claim: vi.fn() }));
+const mocks = vi.hoisted(() => ({ read: vi.fn(), claim: vi.fn(), setWorkDayStart: vi.fn(), readTokenUsage: vi.fn() }));
 vi.mock("@/runtime/daily-work-progress-statistics-query", () => ({
 	readDailyWorkProgressSummary: mocks.read,
 	claimDailyWorkProgressCelebrations: mocks.claim,
+	setDailyWorkProgressWorkDayStart: mocks.setWorkDayStart,
+	readDailyWorkProgressTokenUsageSummary: mocks.readTokenUsage,
 }));
+/** 只替换「读浏览器时区」的无参调用；按指定时区切日的格式化器仍走原实现。被测代码既直接调用也用 new 构造。 */
+function mockBrowserTimeZone(timeZone: string) {
+	const OriginalDateTimeFormat = Intl.DateTimeFormat;
+	const browserFormatter = OriginalDateTimeFormat("en-US", { timeZone });
+	// biome-ignore lint/complexity/useArrowFunction: 箭头函数不能被 new 调用。
+	const replacement = function (locales?: Intl.LocalesArgument, options?: Intl.DateTimeFormatOptions) {
+		return locales === undefined && options === undefined
+			? browserFormatter
+			: new OriginalDateTimeFormat(locales, options);
+	};
+	vi.spyOn(Intl, "DateTimeFormat").mockImplementation(replacement as unknown as typeof Intl.DateTimeFormat);
+}
 let latest: ReturnType<typeof useDailyWorkProgressStatistics>;
 function Harness() {
 	latest = useDailyWorkProgressStatistics();
@@ -28,6 +42,7 @@ function fixture(): RuntimeDailyWorkProgressSummary {
 		revision: 1,
 		dateKey: "2026-10-23",
 		timeZone: "UTC",
+		workDayStartMinuteOfDay: 240,
 		workspaceId: null,
 		projects: [{ workspaceId: "project", projectName: "项目" }],
 		metrics: [],
@@ -48,6 +63,8 @@ describe("今日进展的展开与庆祝", () => {
 		(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 		summary = fixture();
 		mocks.read.mockImplementation(async () => summary);
+		mocks.readTokenUsage.mockReset();
+		mocks.readTokenUsage.mockImplementation(async () => new Promise(() => {}));
 		mocks.claim.mockImplementation(async (input: RuntimeClaimDailyWorkProgressCelebrationsRequest) =>
 			commitCelebrationClaim(input),
 		);
@@ -181,8 +198,7 @@ describe("今日进展的展开与庆祝", () => {
 					else {
 						const nextTimeZone =
 							Intl.DateTimeFormat().resolvedOptions().timeZone === "Asia/Tokyo" ? "UTC" : "Asia/Tokyo";
-						const changedTimeZoneFormatter = Intl.DateTimeFormat("en-US", { timeZone: nextTimeZone });
-						vi.spyOn(Intl, "DateTimeFormat").mockReturnValue(changedTimeZoneFormatter);
+						mockBrowserTimeZone(nextTimeZone);
 					}
 					window.dispatchEvent(new Event("focus"));
 				}
@@ -354,5 +370,83 @@ describe("今日进展的展开与庆祝", () => {
 		});
 		expect(latest.isExpanded).toBe(true);
 		expect(latest.celebrations.map((achievement) => achievement.achievementId)).toEqual(["prompt-10"]);
+	});
+	describe("工作日日界线", () => {
+		const useBrowserTimeZone = mockBrowserTimeZone;
+		const requestedDateKeys = () =>
+			mocks.read.mock.calls.map(([request]) => (request as { dateKey: string }).dateKey);
+		it("日界线之前属于前一工作日，到日界线时切到新工作日", async () => {
+			useBrowserTimeZone("UTC");
+			vi.setSystemTime(new Date("2026-10-24T02:00:00Z"));
+			mocks.read.mockClear();
+			await mount();
+			expect(requestedDateKeys().at(-1)).toBe("2026-10-23");
+			await act(async () => {
+				vi.advanceTimersByTime(2 * 3_600_000 + 1_000);
+			});
+			expect(requestedDateKeys().at(-1)).toBe("2026-10-24");
+		});
+		it("运行时回显的共享日界线与本地副本不同时，按新日界线重算 dateKey 再读", async () => {
+			useBrowserTimeZone("UTC");
+			vi.setSystemTime(new Date("2026-10-24T02:00:00Z"));
+			summary = { ...summary, workDayStartMinuteOfDay: 0 };
+			mocks.read.mockClear();
+			await mount();
+			expect(requestedDateKeys()).toEqual(["2026-10-23", "2026-10-24"]);
+			expect(latest.workDayStartMinuteOfDay).toBe(0);
+			expect(latest.summary?.workDayStartMinuteOfDay).toBe(0);
+			expect(localStorage.getItem("kanban.daily-work-progress-work-day-start-minute-of-day.v1")).toBe("0");
+		});
+		it("修改日界线写入运行时后采用保存结果；失败时保留原设置并提示", async () => {
+			useBrowserTimeZone("UTC");
+			mocks.setWorkDayStart.mockImplementationOnce(async () => {
+				summary = { ...summary, workDayStartMinuteOfDay: 120 };
+				return { workDayStartMinuteOfDay: 120 };
+			});
+			await mount();
+			await act(async () => {
+				latest.changeWorkDayStart(120);
+			});
+			expect(mocks.setWorkDayStart).toHaveBeenCalledWith({ workDayStartMinuteOfDay: 120 });
+			expect(latest.workDayStartMinuteOfDay).toBe(120);
+			mocks.setWorkDayStart.mockRejectedValueOnce(new Error("offline"));
+			await act(async () => {
+				latest.changeWorkDayStart(60);
+			});
+			expect(latest.workDayStartMinuteOfDay).toBe(120);
+			expect(latest.workDayStartError).not.toBeNull();
+		});
+	});
+	it("只有 token 区块变化时只重读 token 用量，不重读进展与庆祝", async () => {
+		mocks.readTokenUsage.mockImplementation(async () => ({ workDayStartMinuteOfDay: 240 }));
+		await mount();
+		const progressReads = mocks.read.mock.calls.length;
+		const tokenReads = mocks.readTokenUsage.mock.calls.length;
+		await act(async () => {
+			observeDailyWorkProgressStatisticsUpdated(false, ["token_usage"]);
+		});
+		expect(mocks.read.mock.calls.length).toBe(progressReads);
+		expect(mocks.readTokenUsage.mock.calls.length).toBe(tokenReads + 1);
+		await act(async () => {
+			observeDailyWorkProgressStatisticsUpdated();
+		});
+		expect(mocks.read.mock.calls.length).toBe(progressReads + 1);
+		expect(mocks.readTokenUsage.mock.calls.length).toBe(tokenReads + 2);
+	});
+	it("切换项目后不再显示上一范围的 token 用量；新范围读取失败时显示错误", async () => {
+		mocks.readTokenUsage.mockImplementation(async (request: { workspaceId: string | null }) => ({
+			workDayStartMinuteOfDay: 240,
+			workspaceId: request.workspaceId,
+		}));
+		await mount();
+		expect(latest.tokenUsage.summary?.workspaceId).toBeNull();
+		mocks.readTokenUsage.mockImplementation(async () => {
+			throw new Error("offline");
+		});
+		await act(async () => {
+			latest.selectWorkspace("project");
+		});
+		expect(latest.tokenUsage.summary).toBeNull();
+		expect(latest.tokenUsage.error).not.toBeNull();
 	});
 });

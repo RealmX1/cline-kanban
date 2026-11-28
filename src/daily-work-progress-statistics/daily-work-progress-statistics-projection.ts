@@ -4,6 +4,10 @@ import type {
 	RuntimeDailyWorkProgressRequest,
 	RuntimeDailyWorkProgressSummary,
 } from "../core/api-contract";
+import {
+	formatDailyWorkProgressWorkDate,
+	shiftDailyWorkProgressCalendarDate,
+} from "../core/daily-work-progress-work-day";
 
 export interface DailyWorkProgressFact {
 	eventId: string;
@@ -25,6 +29,8 @@ export interface DailyWorkProgressProjectionInput {
 	coverage: readonly DailyWorkProgressWorkspaceCoverage[];
 	projects: RuntimeDailyWorkProgressSummary["projects"];
 	request: RuntimeDailyWorkProgressRequest;
+	/** 运行时共享设置；所有指标的分日、去重、历史比较与 achievementId 都按它切日。 */
+	workDayStartMinuteOfDay: number;
 	revision: number;
 }
 
@@ -33,23 +39,14 @@ const TASK_MILESTONE_VALUES = [1, 3, 5, 10, 20, 50, 100];
 const HUMAN_PROMPT_MILESTONE_VALUES = [10, 25, 50, 100, 200];
 const METRICS: RuntimeDailyWorkProgressMetric[] = ["entered_validation", "entered_done", "human_prompt"];
 
-export function createWorkProgressDateFormatter(timeZone: string): Intl.DateTimeFormat {
-	return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
-}
-export function formatWorkProgressDate(epochMs: number, formatter: Intl.DateTimeFormat): string {
-	const parts = formatter.formatToParts(epochMs);
-	const part = (type: string) => parts.find((value) => value.type === type)?.value ?? "";
-	return `${part("year")}-${part("month")}-${part("day")}`;
-}
-function shiftCalendarDate(dateKey: string, days: number): string {
-	return new Date(Date.parse(`${dateKey}T12:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
-}
+const shiftCalendarDate = shiftDailyWorkProgressCalendarDate;
 
 export function buildDailyWorkProgressSummary(
 	input: DailyWorkProgressProjectionInput,
 ): RuntimeDailyWorkProgressSummary {
-	const { request } = input;
-	const formatter = createWorkProgressDateFormatter(request.timeZone);
+	const { request, workDayStartMinuteOfDay } = input;
+	const formatWorkDate = (epochMs: number) =>
+		formatDailyWorkProgressWorkDate(epochMs, request.timeZone, workDayStartMinuteOfDay);
 	const workspaceIds = new Set(
 		request.workspaceId ? [request.workspaceId] : input.projects.map((project) => project.workspaceId),
 	);
@@ -59,7 +56,7 @@ export function buildDailyWorkProgressSummary(
 	const deduplicatedFacts = new Map<string, DailyWorkProgressFact>();
 	for (const fact of input.facts) {
 		if (!workspaceIds.has(fact.workspaceId) || !Number.isFinite(fact.occurredAtEpochMs)) continue;
-		const date = formatWorkProgressDate(fact.occurredAtEpochMs, formatter);
+		const date = formatWorkDate(fact.occurredAtEpochMs);
 		if (date > request.dateKey) continue;
 		const key =
 			fact.metric === "human_prompt"
@@ -70,7 +67,7 @@ export function buildDailyWorkProgressSummary(
 	const countsByMetricAndDate = new Map<string, number>();
 	const todayFacts: DailyWorkProgressFact[] = [];
 	for (const fact of deduplicatedFacts.values()) {
-		const date = formatWorkProgressDate(fact.occurredAtEpochMs, formatter);
+		const date = formatWorkDate(fact.occurredAtEpochMs);
 		const key = `${fact.metric}:${date}`;
 		countsByMetricAndDate.set(key, (countsByMetricAndDate.get(key) ?? 0) + 1);
 		if (date === request.dateKey) todayFacts.push(fact);
@@ -87,9 +84,8 @@ export function buildDailyWorkProgressSummary(
 			starts.length > 0 && starts.every((start) => start != null)
 				? Math.max(...starts.filter((start): start is number => start != null))
 				: null;
-		// 开始记录当天可能只有半天；从下一自然日开始才有可比较的完整日期。
-		const historyStartDate =
-			completeSince === null ? null : shiftCalendarDate(formatWorkProgressDate(completeSince, formatter), 1);
+		// 开始记录当天可能只有半天；从下一工作日开始才有可比较的完整日期。
+		const historyStartDate = completeSince === null ? null : shiftCalendarDate(formatWorkDate(completeSince), 1);
 		const comparable = historyStartDate !== null && historyStartDate <= shiftCalendarDate(request.dateKey, -7);
 		let historicalDailyRecord: number | null = null;
 		let sevenDayAverage: number | null = null;
@@ -113,6 +109,7 @@ export function buildDailyWorkProgressSummary(
 			comparisonValue: number | null,
 		) =>
 			achievements.push({
+				// 日界线变化后同一 dateKey 覆盖的时段不同；新 ID 只重建基线，不回放已达成的庆祝。
 				achievementId: JSON.stringify([
 					request.timeZone,
 					request.workspaceId,
@@ -120,6 +117,7 @@ export function buildDailyWorkProgressSummary(
 					metric,
 					kind,
 					threshold,
+					workDayStartMinuteOfDay,
 				]),
 				metric,
 				kind,
@@ -145,6 +143,7 @@ export function buildDailyWorkProgressSummary(
 	const warnings = [...new Set(scopedCoverage.flatMap((coverage) => coverage?.warnings ?? ["项目统计记录尚未就绪"]))];
 	return {
 		...request,
+		workDayStartMinuteOfDay,
 		revision: input.revision,
 		projects: input.projects,
 		metrics,

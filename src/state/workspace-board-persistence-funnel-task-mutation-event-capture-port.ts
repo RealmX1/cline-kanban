@@ -135,13 +135,19 @@ export async function allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAv
 }
 
 // runtime 自身组件发起的 board 写入（会话启动后回写卡片观测值等）。
+// 10d58：组件按某个工作单元的请求代为执行时（例如 support triage 按来源任务建卡）传 onBehalfOf，
+// 建卡事件据此投影出来源关系，任务创始来源的「派生来源」就是它（Y-EVENT-10）。
 export function buildTaskMutationIntentForKanbanRuntimeSystemComponent(
 	taskMutationIntentKind: string,
 	kanbanRuntimeSystemComponentName: string,
+	options: { onBehalfOfInitiatingWorkUnit?: InterWorkUnitRelationWorkUnitReference | null } = {},
 ): TaskMutationIntentWithResolvedActor {
 	return {
 		taskMutationIntentKind,
 		resolvedKanbanActor: { kanbanActorKind: "kanban_runtime_system_component", kanbanRuntimeSystemComponentName },
+		...(options.onBehalfOfInitiatingWorkUnit
+			? { onBehalfOfInitiatingWorkUnit: options.onBehalfOfInitiatingWorkUnit }
+			: {}),
 	};
 }
 

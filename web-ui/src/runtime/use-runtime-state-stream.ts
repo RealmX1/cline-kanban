@@ -698,7 +698,8 @@ export function useRuntimeStateStream(
 						return;
 					}
 					if (payload.type === "daily_work_progress_statistics_updated") {
-						observeDailyWorkProgressStatisticsUpdated();
+						// 旧运行时不带 changedParts：按进展与 token 都可能变化处理。
+						observeDailyWorkProgressStatisticsUpdated(false, payload.changedParts);
 						return;
 					}
 					if (

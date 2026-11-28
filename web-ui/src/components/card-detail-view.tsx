@@ -44,6 +44,7 @@ import { PromptLibraryPanel } from "@/components/detail-panels/prompt-library-pa
 import { QueuedTaskPromptDeliveryQueuePanel } from "@/components/detail-panels/queued-task-prompt-delivery-queue-panel";
 import { ReadOnlyTaskConversationHistoryPanel } from "@/components/detail-panels/read-only-task-conversation-history-panel";
 import { TaskConversationSessionsPanel } from "@/components/detail-panels/task-conversation-sessions-panel";
+import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
@@ -506,12 +507,13 @@ function QueuedTaskPromptDeliveryCountBadge({
 }: {
 	indicator: QueuedTaskPromptDeliveryCountIndicator;
 }): React.ReactElement | null {
-	if (indicator.pendingCount === 0 && !indicator.hasFailedEntries) {
+	if (indicator.pendingCount === 0 && !indicator.hasFailedEntries && !indicator.hasUnconfirmedEntries) {
 		return null;
 	}
+	// 红色只给确定没送达的失败；「未确认送达」是可能已送达，转 warning 色，避免诱导重发。
 	const toneClass = indicator.hasFailedEntries
 		? "bg-status-red/20 text-status-red"
-		: indicator.hasEntriesAwaitingReconfirmationAfterRestart
+		: indicator.hasEntriesAwaitingReconfirmationAfterRestart || indicator.hasUnconfirmedEntries
 			? "bg-status-orange/20 text-status-orange"
 			: "bg-accent/20 text-accent";
 	return (
@@ -524,8 +526,10 @@ function QueuedTaskPromptDeliveryCountBadge({
 				indicator.hasEntriesAwaitingReconfirmationAfterRestart
 					? "Queued before Kanban restarted — check whether they are still needed"
 					: indicator.hasFailedEntries
-						? "A queued prompt failed to send"
-						: `${indicator.pendingCount} queued prompt${indicator.pendingCount === 1 ? "" : "s"}`
+						? "有消息确定未送达"
+						: indicator.hasUnconfirmedEntries
+							? "有消息未确认送达：请先在会话里查看，不要直接重发"
+							: `${indicator.pendingCount} queued prompt${indicator.pendingCount === 1 ? "" : "s"}`
 			}
 		>
 			{indicator.pendingCount > 0 ? indicator.pendingCount : "!"}
@@ -2036,6 +2040,13 @@ export function CardDetailView({
 								currentWorkPhaseGoalContent={
 									<AgentWorkProgress summary={activeTaskConversationSessionSummary} isProgressHistoryVisible />
 								}
+								taskCreationOriginContent={
+									<TaskCreationOriginSection
+										projectId={currentProjectId}
+										taskId={selection.card.id}
+										taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
+									/>
+								}
 								onBackToBoard={onBackToBoard}
 								navigationAndToolsControls={mobileControls}
 								key={mobileFocusedTaskIdentity}
@@ -2468,7 +2479,8 @@ export function CardDetailView({
 												}
 												queueNotice={
 													queuedPromptCountIndicator.pendingCount > 0 ||
-													queuedPromptCountIndicator.hasFailedEntries ? (
+													queuedPromptCountIndicator.hasFailedEntries ||
+													queuedPromptCountIndicator.hasUnconfirmedEntries ? (
 														<span>
 															<QueuedTaskPromptDeliveryCountBadge
 																indicator={queuedPromptCountIndicator}

@@ -4,9 +4,10 @@ import {
 	RECORDED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY,
 	type RecordedInterWorkUnitRelation,
 } from "../core/inter-work-unit-recorded-relation-projection-contract";
-import type {
-	AgentConversationSessionIdentityKey,
-	InterWorkUnitRelationWorkUnitReference,
+import {
+	type AgentConversationSessionIdentityKey,
+	assertNeverWorkUnitReference,
+	type RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { WorkUnitDisplayEntry } from "../core/work-unit-relation-read-api-contract";
 import { renderAssertedRelationNeighborhoodSummarySections } from "./asserted-relation-neighborhood-summary-text-rendering";
@@ -40,6 +41,17 @@ function abbreviateNativeConversationSessionIdentity(identityKey: unknown): stri
 function renderRelationDetails(relation: RecordedInterWorkUnitRelation): string {
 	const attributes = relation.recordedRelationKindSpecificAttributes;
 	const details: string[] = [];
+	// 10d58：跨实例来源。「谁发起」是另一台实例的自述，所属实例核验不了，如实写出来。
+	if (attributes.anchorIdentityDeclaredByOriginKanbanInstanceUnverified === true) {
+		const declaringInstance =
+			typeof attributes.originKanbanInstanceDisplayNameAtEvent === "string"
+				? attributes.originKanbanInstanceDisplayNameAtEvent
+				: "the other Kanban instance";
+		details.push(`declared by ${declaringInstance}, unverified`);
+	}
+	if (attributes.importedFromSourceKanbanInstanceAtClaim === true) {
+		details.push("creation origin imported from the source Kanban instance when the task was claimed");
+	}
 	if (relation.relationKind === "provenance_split_from_side_conversation_of") {
 		details.push(
 			`来源会话：${String(attributes.sourceTaskConversationSessionId)}；上下文：${String(attributes.contextInheritance)}；工作树：${String(attributes.worktreeSource)}`,
@@ -81,6 +93,19 @@ function renderRelationDetails(relation: RecordedInterWorkUnitRelation): string 
 	return details.join("; ");
 }
 
+function describeSubjectSelfReference(workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference): string {
+	switch (workUnit.workUnitType) {
+		case "kanban_board_card":
+			return "This task";
+		case "kanban_unmanaged_standalone_agent_conversation_session":
+			return "This standalone session";
+		case "kanban_work_unit_on_other_kanban_instance":
+			return "This work unit on another Kanban instance";
+		default:
+			return assertNeverWorkUnitReference(workUnit);
+	}
+}
+
 export interface RenderedWorkUnitRelationNeighborhoodSummary {
 	renderedNeighborhoodSummaryText: string;
 	hasAnyRelationVisibleByDefault: boolean;
@@ -90,7 +115,7 @@ export interface RenderedWorkUnitRelationNeighborhoodSummary {
 function renderSecondHopNeighborhoodLines(input: {
 	firstHopNeighborWorkUnitKeys: Set<string>;
 	secondHopRecordedRelations: RecordedInterWorkUnitRelation[];
-	labelOf: (workUnit: InterWorkUnitRelationWorkUnitReference) => string;
+	labelOf: (workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference) => string;
 }): string[] {
 	const lines: string[] = [];
 	let collapsedOrMutedSecondHopRelationCount = 0;
@@ -136,9 +161,8 @@ export function renderWorkUnitRelationNeighborhoodSummaryText(input: {
 	conversationSessionOwnershipConflictDiagnosticCount: number;
 }): RenderedWorkUnitRelationNeighborhoodSummary {
 	const subjectWorkUnitKey = input.subjectWorkUnit.workUnitKey;
-	const subjectSelfReference =
-		input.subjectWorkUnit.workUnit.workUnitType === "kanban_board_card" ? "This task" : "This standalone session";
-	const labelOf = (workUnit: InterWorkUnitRelationWorkUnitReference): string =>
+	const subjectSelfReference = describeSubjectSelfReference(input.subjectWorkUnit.workUnit);
+	const labelOf = (workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference): string =>
 		input.workUnitDisplayLabelByWorkUnitKey.get(buildInterWorkUnitRelationWorkUnitKey(workUnit)) ??
 		buildInterWorkUnitRelationWorkUnitKey(workUnit);
 	const visibleLinesBySectionPriority = new Map<number, string[]>();

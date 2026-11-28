@@ -47,7 +47,13 @@ Queue 现在也展示 Kanban 经其他路径主动投递的任务消息，含即
 - 任务离开看板（浏览器整份 PUT 的差集 / CLI delete）即丢弃其队列——队列是待执行的机器动作，不是资产。
   移进 trash 列不算离开。
 - 保质期 24h（绝对时刻 `expiresAt`）：过期转 `expired`，UI 明写「没发」，绝不静默发射。
-- 上限：per-task 20 条**非终态**、per-workspace 200 条**非终态**；裁剪只丢终态条目，任一上限满时入队 / 重排都
+- **长期留存**（7d52d）：热文件只放工作集——非终态条目与 24h 内的终态条目。终态条目因保留期满、超出上限、被
+  Dismiss 或随任务离开看板而离开热文件时，在同一把队列锁内**先**追加进
+  `queued-task-prompt-delivery-history/<encodeURIComponent(taskId)>.jsonl`（只追加，记 `archivedAt` 与
+  `archiveReason`），**再**写热文件；归档写失败则整次写入失败、热文件不改。读取按 `queueEntryId` 去重、新到旧分页
+  （`runtime.getTaskPromptDeliveryHistory`，不对来访实例开放）；Queue 面板「更早的投递记录」展开时才加载。
+  归档暂不自动删除，全局留存策略由任务 9f9fb 盘点决定。
+- 上限：per-task 20 条**非终态**、per-workspace 200 条**非终态**；裁剪只把终态条目移入历史，任一上限满时入队 / 重排都
   **显式拒绝**（响应带 `enqueueRefusedBecauseQueueCapacityIsExhausted`）。每次 mutation 先把过期条目收敛成
   `expired` 再判断，于是过期条目不占容量、可以 Dismiss。
 - 条目记 `workspaceTaskId`（所属看板任务；by-the-way 子会话是它的主任务），主任务离开看板时子会话的队列一并丢弃。
@@ -101,6 +107,14 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
 
 投递带 `source: "kanban_prompt_queue"`，于是 PTY 侧 `deferWhileUserTurn` 生效，是门控 3 之外的第二道保险。
 
+Claude 的 Esc 中断（含拒绝 ExitPlanMode 等模态后中断）不发任何 hook。转录里出现中断标记
+（`[Request interrupted by user]` / `[Request interrupted by user for tool use]`）且其后没有新的 hook 或有效活动时，
+session manager 把 agent 回合或 question / plan_review / permission 模态交还用户（`reviewReason=hook` +
+`userTurnKind=interrupted`，与 Kimi 的存活中断同一表示），门控 1 与 3 随之放行；人工在场防护照常生效，也不触发完成通知。
+中断既不发 hook 也不广播 summary，所以人在这两种状态下按键时，session manager 会在约 1.5s 与 6s 后各请求一次转录读取
+（只是唤醒，判据仍是标记）；观察器首次建基线时已在转录里的本代标记同样会处理。模态被交还后没有新的停止边沿，dispatcher
+在观察到队首阻塞原因变为「无」时补一次出队尝试，「一轮至多交出一次」照旧。
+
 ## 7. 失败路由（`queued-task-prompt-delivery-outcome-routing.ts`）
 
 - **可重试**（确定没进 agent → 回队首、等下一轮、预算 3 次）：`no_active_terminal_session`、
@@ -111,6 +125,22 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
   `runtime_restarted_before_confirmation`、PTY 回执超过等待预算、未知原因。
 - **取消**：`cancelled_before_delivery` → `cancelled`（不是失败）。
 - 契约新增失败原因时，单测会因「落进兜底分支」而红——必须显式分档。
+- **迟到改判**（7d52d）：`submit_confirmation_budget_exhausted` / `runtime_restarted_before_confirmation` 的条目，
+  若在最后一次尝试后 5 分钟（`MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS`）内出现同代、同原生
+  会话、正文严格相等且未被其他回执认领的原生接受输入，就经 `settleManagedTaskPromptDelivery` 的迟到路径改判为送达，
+  保留 `previousUnconfirmed*`；有多条同样可能对应时保持未知。注入账本由镜像同步：`late_delivery_confirmation`
+  保存原失败回执，这是账本「写一次即定」唯一被放宽之处，且只允许从这两种原因升级。
+- **观察期到点的原因**：即时 / 启动消息的 5 分钟观察期到点时，托管者仍是本进程就记
+  `submit_confirmation_budget_exhausted`（观察期内未取得接收证据）；只有真实跨重启才记
+  `runtime_restarted_before_confirmation`。
+- **人工补投去重**（7d52d，用户决定）：程序化条目（`programmaticInjectionLedgerReceiptLink` 或
+  `messageType=programmatic_injection`）且规范化正文 ≥80 字符，认领后、写入前用
+  `matchPromptDraftAgainstSubmittedUserPrompt` 与入队之后同一会话里未被 Kanban 回执认领的原生输入比对（全文 /
+  子串 / 近似，阈值共享不改）；命中就记为送达、附 `managedDelivery.matchedHumanNativeInput`（账本 detail 写明「已由
+  人工输入送达、Kanban 未再次发送」），不再发送，可重新排队。人排条目、短消息、即时消息与要求独立原生回合的条目不参与。
+  证据来自 session manager 的每会话内存环（程序化条目不跨重启，见 § 11）；已被 Kanban 回执认领的输入（含 Codex 协议
+  确认的投递）以及与同会话其他 Kanban 投递全文相同的输入都不算人工补投。
+- **观察期到点由托管者落定**：托管者是另一个仍在运行的实例时，本进程不替它落定，也不记「已重启」。
 
 ## 8. 重启跨越（restart-crossing）
 
@@ -212,7 +242,8 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
 - 三 transport 出口通过真实 runtime 显式启用登记；dispatcher 已拥有等待意图，继续使用原条目和真实回执，不在出队时复制一条“即时消息”。裸 transport/manager 测试默认不触碰用户持久存储。
 - 快捷 Commit/Open PR 与显式发送评审意见都发完整消息，经服务端统一分派；“仅填入输入框”、原生键盘输入、shell 控制字节及无新消息的 resume 不构造消息记录。显示标签不写进控制后台让位的 `source`。
 - deferred 首发及网络恢复消息在 paste 前登记；登记跨 await 后复核活体、原生身份、投递代际和人工输入。若已被人工输入或较新投递取代，真实取消且不写字节。首发登记失败保留原正文，最多三次自动尝试；写后不盲目重贴。
-- argv 首发在 spawn 前登记，由本代原生接受漏斗逐字匹配正文后确认；ACP 首发在 `session/prompt` 前登记，使用协议接受证据。空 prompt 或单纯恢复不记为首发。
+- argv 首发在 spawn 前登记，由本代原生接受漏斗按实际交给 agent 的正文（带图时含图片路径）匹配后确认；观察器首次建立转录基线时，本代启动之后已在转录里的输入也作为基线补证确认首发（不发布接受边沿）。人工按键或模态出现不会让 argv 首发判失败，进程退出时仍按「可能已送达」落定。ACP 首发在 `session/prompt` 前登记，使用协议接受证据。空 prompt 或单纯恢复不记为首发。
+- Claude ≥2.1.330 的粘贴投递在转录与 UserPromptSubmit hook 里都带 `pasted_content` 包装；读取 Claude 用户正文一律经 `claude-code-pasted-content-wrapper-unwrapping.ts` 还原（转录解析器与 hook 入口同口径），否则正文比对永远失败。回合进行中提交的输入记为 `attachment.queued_command`，同样是接受证据，按「排在当前回合之后送达」结算。
 - 异步回执写盘失败最多重试三次，期间不把已发送的业务操作反报成失败。60s sweep 与首屏读取还会核对注入账本，要求宿主任务/key/目标会话/正文 hash 同时匹配。缺证据至观察预算结束则显示“未确认送达”，不重发；迟到的真实回执可补证，并保留先前未知回执与原因。
 - Queue 将等待条目和即时在途条目分开排列，终态按最近结果展示，提供类型筛选与全文读取。取消只提供给实际支持的通道；queued 计数只数等待策略，已送达但在 agent 内等待处理的终态不会冒充仍在 Kanban 排队。
 

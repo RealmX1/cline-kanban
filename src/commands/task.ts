@@ -64,6 +64,7 @@ import {
 	taskCommandExecutionRecoveryObservationRegistrationRequestSchema,
 	taskCommandExecutionSpecificationSchema,
 } from "../core/task-command-execution-contract";
+import { buildUnavailableTaskCreationOrigin } from "../core/task-creation-origin-contract";
 import {
 	resolveMainTaskConversationSessionSummary,
 	resolveTaskChatMessageTargetConversationSessionSummary,
@@ -78,6 +79,8 @@ import {
 	doesTaskMessageInjectionRecordMatchRequestedConversationSession,
 	findTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
+	isTaskMessageInjectionRecordLateConfirmable,
+	isTaskMessageInjectionRecordPossiblyDelivered,
 	isTaskMessageTerminalDeliveryStatusSettled,
 	readTaskMessageInjectionLedger,
 	recordTaskMessageTerminalDeliveryOutcome,
@@ -773,9 +776,9 @@ async function getTaskFromRuntimeWorkspace(
 				.catch(() => null);
 
 	// C5（dd2db 1b 起）：只输出记录型邻域；门段落在阶段 3 加入。关系读不到不让整条命令失败，如实给出原因。
-	const workUnitRelationNeighborhood = workspace.peerInstanceTarget
-		? { neighborhoodUnavailableReason: "关系邻域记在所属实例的账本里，请在所属实例上查询。" }
-		: await runtimeClient.workUnit.getRelationNeighborhoodSummary
+	const workUnitRelationNeighborhoodRead = workspace.peerInstanceTarget
+		? Promise.resolve({ neighborhoodUnavailableReason: "关系邻域记在所属实例的账本里，请在所属实例上查询。" })
+		: runtimeClient.workUnit.getRelationNeighborhoodSummary
 				.query({
 					workUnit: {
 						workUnitSelectorKind: "kanban_board_card_by_bare_task_id",
@@ -788,6 +791,32 @@ async function getTaskFromRuntimeWorkspace(
 					renderedNeighborhoodSummaryText: response.renderedNeighborhoodSummaryText,
 				}))
 				.catch((error: unknown) => ({ neighborhoodUnavailableReason: toErrorMessage(error) }));
+	// 10d58：任务创始来源（创建者、所在实例、派生来源、来源会话、迁移来历）。跨实例目标经本机 runtime 转发给所属实例读，
+	// 指向本机的引用由转发层还原成本机引用。读不到不让整条命令失败（旧 runtime 没有这个 procedure 时同样如此）。
+	// 所属实例当前读不到（回落到本机上次读到的旧看板）时不再去碰它，免得这条只读命令再多等一次转发超时。
+	const taskCreationOriginRead = lastReadBoardFallback
+		? Promise.resolve({
+				taskCreationOrigin: buildUnavailableTaskCreationOrigin(
+					`owning Kanban instance unreadable: ${lastReadBoardFallback.owningInstanceUnreadableReason}`,
+				),
+				owningKanbanInstance: null,
+				readerPersistentKanbanInstanceId: null,
+			})
+		: (async () =>
+				await runtimeClient.workUnit.getTaskCreationOrigin.query({
+					taskId: found.task.id,
+					...(typeof found.task.createdAt === "number"
+						? { taskIncarnationCreatedAtEpochMs: found.task.createdAt }
+						: {}),
+				}))().catch((error: unknown) => ({
+				taskCreationOrigin: buildUnavailableTaskCreationOrigin(toErrorMessage(error)),
+				owningKanbanInstance: null,
+				readerPersistentKanbanInstanceId: null,
+			}));
+	const [workUnitRelationNeighborhood, taskCreationOriginResponse] = await Promise.all([
+		workUnitRelationNeighborhoodRead,
+		taskCreationOriginRead,
+	]);
 
 	return {
 		ok: true,
@@ -796,6 +825,11 @@ async function getTaskFromRuntimeWorkspace(
 		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
 		task: formatTaskRecord(state, found.task, found.columnId),
 		taskWorkspace: taskWorkspaceInfo,
+		taskCreationOrigin: {
+			...taskCreationOriginResponse.taskCreationOrigin,
+			owningKanbanInstance: taskCreationOriginResponse.owningKanbanInstance,
+			readerPersistentKanbanInstanceId: taskCreationOriginResponse.readerPersistentKanbanInstanceId,
+		},
 		workUnitRelationNeighborhood,
 	};
 }
@@ -1773,13 +1807,24 @@ interface TaskMessageCommandResult extends JsonRecord {
 	agent_idle_gate_passed_at?: string | null;
 	required_native_independent_user_turn_session_id?: string;
 	required_native_independent_user_turn_session_incarnation_id?: string;
+	// ↓ 仅「可能已送达」的失败才有：调用方据此不换新 key 重发，按原 key 复查。
+	submission_may_have_started?: true;
+	next_action?: string;
+	late_delivery_confirmation?: TaskMessageInjectionRecord["late_delivery_confirmation"];
+}
+
+// 可能已送达时给调用方的下一步。只有可迟到改判的两种原因才承诺「复查会更新为送达」。
+function describeTaskMessagePossiblyDeliveredNextAction(record: TaskMessageInjectionRecord): string {
+	return isTaskMessageInjectionRecordLateConfirmable(record)
+		? "可能已送达：不要换新 key 重发。先在目标会话里查看是否已出现；稍后用 message-status 按原 key 复查，迟到的接收证据会把它更新为送达。"
+		: "可能已送达：不要换新 key 重发。先在目标会话里查看是否已出现，再决定是否需要补发。";
 }
 
 function hashPrompt(prompt: string): string {
 	return createHash("sha256").update(prompt, "utf8").digest("hex");
 }
 
-function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
+export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
 	return {
 		ok: true,
 		task_id: record.task_id,
@@ -1820,6 +1865,13 @@ function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMes
 					agent_idle_gate_passed_at: record.agent_idle_gate_passed_at ?? null,
 				}
 			: {}),
+		...(isTaskMessageInjectionRecordPossiblyDelivered(record)
+			? {
+					submission_may_have_started: true as const,
+					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
+				}
+			: {}),
+		...(record.late_delivery_confirmation ? { late_delivery_confirmation: record.late_delivery_confirmation } : {}),
 	};
 }
 
@@ -2372,10 +2424,15 @@ interface TaskMessageCancelCommandResult extends JsonRecord {
 	ok: true;
 	task_id: string;
 	idempotency_key: string;
-	cancel_result: "cancelled_before_delivery" | "already_delivered";
+	cancel_result: TaskMessageCancelResultValue;
 	terminal_delivery_status: TaskMessageTerminalDeliveryStatus;
 	terminal_delivery_failure_reason?: TaskMessageTerminalDeliveryFailureReason;
+	submission_may_have_started?: true;
+	next_action?: string;
 }
+
+// delivery_outcome_unconfirmed：取消时投递已落定为「可能已送达」的失败——既没拦下、也不能说已送达。
+type TaskMessageCancelResultValue = "cancelled_before_delivery" | "already_delivered" | "delivery_outcome_unconfirmed";
 
 // runtime 侧的权威取消结论（tRPC cancelTaskChatDelivery 的 cancelResult）。比对外契约多一个取值：
 // no_pending_delivery —— runtime 内存里根本没有这条在途投递（从未到达、已落定、或已被取代）。
@@ -2449,14 +2506,17 @@ export async function resolveTaskMessageCancelResult(input: {
 // 分支，而消息其实要么根本没投出去（no_active_terminal_session 等），要么还躺在输入框里没确认提交
 // （submit_confirmation_budget_exhausted）——那正是 2026-08-08 那 49 分钟事故的形态。
 function resolveTaskMessageCancelResultValue(
-	status: TaskMessageTerminalDeliveryStatus,
+	record: Pick<TaskMessageInjectionRecord, "terminal_delivery_status" | "terminal_delivery_failure_reason">,
 	runtimeCancelResult: RuntimeTaskChatDeliveryCancelResult | null,
-): "cancelled_before_delivery" | "already_delivered" {
+): TaskMessageCancelResultValue {
+	const status = record.terminal_delivery_status;
 	// 只有「已确认提交给 agent」的两个终态才算已送达。
 	if (status === "delivered_and_submit_confirmed" || status === "delivered_queued_behind_active_agent_turn") {
 		return "already_delivered";
 	}
-	// delivery_failed：无论 reason 是什么都不是「已送达」，一律报未送达。
+	// 「可能已送达」的失败（已交给 agent、未取得接收证据）：取消没有拦下任何东西，报成拦下会诱导重发。
+	if (isTaskMessageInjectionRecordPossiblyDelivered(record)) return "delivery_outcome_unconfirmed";
+	// 其余 delivery_failed：确定没进入 agent，报未送达。
 	if (status === "delivery_failed") {
 		return "cancelled_before_delivery";
 	}
@@ -2474,10 +2534,16 @@ export function buildTaskMessageCancelResult(input: {
 		ok: true,
 		task_id: record.task_id,
 		idempotency_key: record.idempotency_key,
-		cancel_result: resolveTaskMessageCancelResultValue(record.terminal_delivery_status, input.runtimeCancelResult),
+		cancel_result: resolveTaskMessageCancelResultValue(record, input.runtimeCancelResult),
 		terminal_delivery_status: record.terminal_delivery_status,
 		...(record.terminal_delivery_failure_reason
 			? { terminal_delivery_failure_reason: record.terminal_delivery_failure_reason }
+			: {}),
+		...(isTaskMessageInjectionRecordPossiblyDelivered(record)
+			? {
+					submission_may_have_started: true as const,
+					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
+				}
 			: {}),
 	};
 }

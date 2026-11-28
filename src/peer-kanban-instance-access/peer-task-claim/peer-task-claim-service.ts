@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { type TRPCClient, TRPCClientError } from "@trpc/client";
 import { z } from "zod";
 import { loadRuntimeConfig } from "../../config/runtime-config";
@@ -7,8 +7,10 @@ import {
 	type RuntimeBoardCard,
 	type RuntimeBoardColumnId,
 	type RuntimeTaskAgentPermissionMode,
+	type RuntimeTaskSessionSummary,
 	runtimeBoardCardSchema,
 	runtimeBoardColumnIdSchema,
+	runtimeTaskSessionSummarySchema,
 } from "../../core/api-contract";
 import type {
 	PeerTaskClaimInitiator,
@@ -23,10 +25,12 @@ import {
 } from "../../core/peer-task-claim-local-contract";
 import {
 	MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES,
+	type PeerTaskReleaseNotice,
 	type PeerTaskReleaseStatus,
 } from "../../core/peer-task-claim-protocol-contract";
 import { resolveTaskAgentPermissionModeFromLegacyAutonomousFlag } from "../../core/task-agent-permission-mode";
 import { createUniqueTaskId } from "../../core/task-id";
+import { resolveMainTaskConversationSessionId } from "../../core/task-main-conversation-session-binding";
 import {
 	getThisRuntimeProcessInstanceId,
 	readLiveRuntimeProcessInstanceIds,
@@ -61,6 +65,12 @@ import {
 	createPeerKanbanInstanceIngressTrpcClient,
 	type PeerKanbanInstanceIngressEndpoint,
 } from "../peer-kanban-instance-ingress-outbound-client";
+import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
+import {
+	buildPeerTaskImportedSessionSummaries,
+	type ImportedPeerTaskNativeConversation,
+	importPeerTaskNativeConversationArchive,
+} from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
 import { computePeerTaskReleaseManifestSha256 } from "../peer-task-release/peer-task-release-journal";
 import {
 	appendPeerTaskClaimMaterialChunk,
@@ -69,6 +79,7 @@ import {
 	listPeerTaskClaimRecords,
 	mutatePeerTaskClaimRecord,
 	peerTaskClaimMaterialBlobPath,
+	peerTaskClaimMaterialDirectoryPath,
 	readPeerTaskClaimMaterialBlob,
 	readPeerTaskClaimMaterialPartialLength,
 	readPeerTaskClaimRecord,
@@ -138,6 +149,14 @@ export interface PeerTaskClaimServiceDependencies {
 		endpoint: PeerKanbanInstanceIngressEndpoint,
 		options: { workspaceId: string; requestTimeoutMs?: number },
 	) => TRPCClient<RuntimeAppRouter>;
+	// 导入的会话摘要写盘后装进本项目的会话管理器（缺省不装：测试或管理器尚未建出时，下次加载项目时从盘上读到）。
+	hydrateImportedTaskSessionSummaries?: (
+		workspaceId: string,
+		workspacePath: string,
+		sessions: Record<string, RuntimeTaskSessionSummary>,
+	) => void | Promise<void>;
+	// 测试注入：缺省落到本机 Claude / Codex 的原生存储。
+	importNativeConversationArchive?: typeof importPeerTaskNativeConversationArchive;
 }
 
 export class PeerTaskClaimRequestError extends Error {}
@@ -242,6 +261,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		phase,
 		claimInitiator: record.claimInitiator,
 		lastChangedAtEpochMs: now(),
+		...(record.sessionImport ? { mainSessionContinuation: record.sessionImport.mainSessionContinuation } : {}),
 	});
 
 	// ── 本机物化的清理（丢弃）────────────────────────────────────────────────────────
@@ -400,6 +420,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			portable.taskAgentPermissionMode = targetDefault;
 		return {
 			...portable,
+			// 主会话绑定不在这里带：要看会话导入的结果（激活时随会话摘要一起写），复制为独立任务时不带。
 			id: record.reservedTargetTaskId,
 			title: source.title,
 			prompt: source.prompt,
@@ -562,6 +583,203 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		return next ?? record;
 	};
 
+	// ── 激活时导入会话 ───────────────────────────────────────────────────────────────
+	// A 已确认迁出之后才导入：撤权丢弃只发生在 commit 之前，那时本机原生存储里还没有任何来自来源的对话。
+	// 每一步都可重放：原生落位对同内容幂等（Codex 带归属标记），摘要按确定的 ID 覆盖本次认领自己的条目。
+	type PreparedClaimedTaskSessionImport = {
+		sourceSummaries: RuntimeTaskSessionSummary[];
+		sourceCardId: string;
+		sourceMainTaskConversationSessionId: string;
+		targetWorktreePath: string;
+		importedNativeConversations: ImportedPeerTaskNativeConversation[];
+		failureReasonBySessionId: Map<string, string>;
+		targetDefault: RuntimeTaskAgentPermissionMode;
+		notices: PeerTaskReleaseNotice[];
+	};
+
+	const prepareClaimedTaskSessionImport = async (
+		record: PeerTaskClaimRecord,
+	): Promise<PreparedClaimedTaskSessionImport | null> => {
+		const manifest = record.manifest;
+		if (!manifest) return null;
+		const sessionsBlob = manifest.blobs.find((blob) => blob.kind === "task_session_summaries");
+		const cardBlob = manifest.blobs.find((blob) => blob.kind === "task_card_snapshot");
+		if (!sessionsBlob || !cardBlob) return null;
+		const snapshot = peerTaskClaimCardSnapshotSchema.parse(
+			JSON.parse((await readPeerTaskClaimMaterialBlob(record.claimId, cardBlob.sha256)).toString("utf8")),
+		);
+		const notices: PeerTaskReleaseNotice[] = [];
+		// 逐条解析：一条不兼容的摘要不连累其他会话。
+		const rawSummaries: unknown = JSON.parse(
+			(await readPeerTaskClaimMaterialBlob(record.claimId, sessionsBlob.sha256)).toString("utf8"),
+		);
+		const sourceSummaries: RuntimeTaskSessionSummary[] = [];
+		for (const raw of Array.isArray(rawSummaries) ? rawSummaries : []) {
+			const parsed = runtimeTaskSessionSummarySchema.safeParse(raw);
+			if (parsed.success) sourceSummaries.push(parsed.data);
+			else
+				notices.push({
+					code: "session_summary_unreadable",
+					message: "来源有一条会话摘要格式无法识别，没有迁过来。",
+				});
+		}
+		const pathInfo = await getTaskWorkspacePathInfo({
+			cwd: record.target.workspacePath,
+			taskId: record.reservedTargetTaskId,
+			baseRef: manifest.git.headCommit,
+			worktreeMode: "branch",
+		});
+		if (!pathInfo.exists) throw new Error("本机工作树不存在，无法导入会话。");
+		const failureReasonBySessionId = new Map<string, string>();
+		for (const notice of manifest.notices)
+			if (notice.taskConversationSessionId)
+				failureReasonBySessionId.set(notice.taskConversationSessionId, notice.message);
+		const sourceMainTaskConversationSessionId = resolveMainTaskConversationSessionId(snapshot.card);
+		const importNativeConversation = deps.importNativeConversationArchive ?? importPeerTaskNativeConversationArchive;
+		const importedNativeConversations: ImportedPeerTaskNativeConversation[] = [];
+		// 主会话先导：侧会话多是从主会话分叉的，主会话的 rollout 先在本机落位，侧会话的分页读取依赖就直接用它。
+		const nativeBlobs = manifest.blobs
+			.filter((blob) => blob.kind === "native_conversation_archive" && blob.label)
+			.sort(
+				(left, right) =>
+					Number(right.label === sourceMainTaskConversationSessionId) -
+					Number(left.label === sourceMainTaskConversationSessionId),
+			);
+		for (const blob of nativeBlobs) {
+			const label = blob.label as string;
+			const sourceIdentity = sourceSummaries.find(
+				(summary) => summary.taskId === label,
+			)?.agentNativeConversationSessionIdentity;
+			try {
+				if (!sourceIdentity) throw new Error("来源摘要里没有这个会话的原生身份。");
+				importedNativeConversations.push(
+					await importNativeConversation({
+						archivePath: peerTaskClaimMaterialBlobPath(record.claimId, blob.sha256),
+						targetWorktreePath: pathInfo.path,
+						scratchDirectoryPath: join(
+							peerTaskClaimMaterialDirectoryPath(record.claimId),
+							`native-import-${blob.sha256}`,
+						),
+						now: now(),
+						expectedTaskConversationSessionId: label,
+						expectedNativeSessionId: sourceIdentity.nativeSessionId,
+						importOwnerKey: record.claimId,
+					}),
+				);
+			} catch (error) {
+				failureReasonBySessionId.set(
+					label,
+					`原生对话没能导入本机：${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+		return {
+			sourceSummaries,
+			sourceCardId: snapshot.card.id,
+			sourceMainTaskConversationSessionId,
+			targetWorktreePath: pathInfo.path,
+			importedNativeConversations,
+			failureReasonBySessionId,
+			targetDefault: resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
+				(await loadRuntimeConfig(record.target.workspacePath)).agentAutonomousModeEnabled,
+			),
+			notices,
+		};
+	};
+
+	const importSessionsBeforeActivation = async (record: PeerTaskClaimRecord): Promise<PeerTaskClaimRecord> => {
+		if (record.sessionImport) return record;
+		let sessionImport: NonNullable<PeerTaskClaimRecord["sessionImport"]>;
+		try {
+			const prepared = await prepareClaimedTaskSessionImport(record);
+			const written = prepared
+				? await mutateWorkspaceState(
+						record.target.workspacePath,
+						intentFor("peer_instance_task_claimed"),
+						(state) => {
+							const card = state.board.columns
+								.flatMap((column) => column.cards)
+								.find((candidate) => candidate.id === record.reservedTargetTaskId);
+							if (
+								card?.createdAt !== record.targetTaskIncarnationCreatedAtEpochMs ||
+								card.taskPeerInstanceOwnershipTransfer?.claimId !== record.claimId
+							)
+								return { board: state.board, value: null, save: false };
+							// 在锁内判定会话 ID 是否被本机别的卡占着：侧会话沿用来源 ID，A→B→A 时会撞上已迁出卡保留的侧会话。
+							const result = buildPeerTaskImportedSessionSummaries({
+								claimId: record.claimId,
+								sourceSummaries: prepared.sourceSummaries,
+								sourceCardId: prepared.sourceCardId,
+								targetCardId: record.reservedTargetTaskId,
+								sourceMainTaskConversationSessionId: prepared.sourceMainTaskConversationSessionId,
+								targetWorktreePath: prepared.targetWorktreePath,
+								importedNativeConversations: prepared.importedNativeConversations,
+								nativeConversationFailureReasonBySessionId: prepared.failureReasonBySessionId,
+								isSessionIdOccupiedByAnotherTask: (sessionId) => {
+									const existing = state.sessions[sessionId];
+									return Boolean(
+										existing &&
+											existing.taskConversationSessionMetadata?.workspaceTaskId !==
+												record.reservedTargetTaskId,
+									);
+								},
+								tightenTaskAgentPermissionMode: (mode) =>
+									PERMISSION_MODE_RANK[mode] > PERMISSION_MODE_RANK[prepared.targetDefault] &&
+									!record.keepSourceAgentPermissionMode
+										? prepared.targetDefault
+										: mode,
+								now: now(),
+							});
+							const binding = result.mainTaskConversationSessionIdBinding;
+							return {
+								board: {
+									...state.board,
+									columns: state.board.columns.map((column) => ({
+										...column,
+										cards: column.cards.map((candidate) => {
+											if (candidate.id !== record.reservedTargetTaskId) return candidate;
+											const { mainTaskConversationSessionId: _previous, ...rest } = candidate;
+											return binding ? { ...rest, mainTaskConversationSessionId: binding } : rest;
+										}),
+									})),
+								},
+								sessions: { ...state.sessions, ...result.sessions },
+								value: result,
+							};
+						},
+					)
+				: null;
+			const result = written?.value ?? null;
+			if (result && Object.keys(result.sessions).length)
+				await deps.hydrateImportedTaskSessionSummaries?.(
+					record.target.workspaceId,
+					record.target.workspacePath,
+					result.sessions,
+				);
+			sessionImport = {
+				completedAtEpochMs: now(),
+				mainSessionContinuation: result?.mainSessionContinuation ?? "no_session",
+				notices: [...(prepared?.notices ?? []), ...(result?.notices ?? [])],
+				freshMainSessionHandover: result?.freshMainSessionHandover ?? null,
+			};
+		} catch (error) {
+			// 会话导入失败不拦激活：执行归属已经在本机，卡片与工作树都是好的；主会话下次启动按全新会话开始。
+			deps.warn(`[peer-task-claim] 导入会话失败 claim=${record.claimId} ${String(error)}`);
+			sessionImport = {
+				completedAtEpochMs: now(),
+				mainSessionContinuation: "fresh_session",
+				notices: [
+					{
+						code: "session_import_failed",
+						message: `会话没能导入，下次启动是全新会话：${error instanceof Error ? error.message : String(error)}`,
+					},
+				],
+				freshMainSessionHandover: null,
+			};
+		}
+		return (await update(record.claimId, () => ({ sessionImport }))) ?? record;
+	};
+
 	const activate = async (record: PeerTaskClaimRecord) => {
 		if (record.targetTaskIncarnationCreatedAtEpochMs === null) throw new Error("认领记录缺少本机卡的代次。");
 		const board = await loadWorkspaceBoardById(record.target.workspaceId);
@@ -591,6 +809,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			broadcastTarget(record);
 			return;
 		}
+		const withSessions = await importSessionsBeforeActivation(record);
 		if (transfer.phase !== "active")
 			await writeTaskCardPeerInstanceOwnershipTransfer({
 				workspaceId: record.target.workspaceId,
@@ -598,7 +817,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				taskId: record.reservedTargetTaskId,
 				taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
 				expectedClaimIdBeforeWrite: record.claimId,
-				nextTransfer: transferOf(record, "active"),
+				nextTransfer: transferOf(withSessions, "active"),
 				intent: intentFor("peer_instance_task_claim_activated"),
 			});
 		const activated = await update(record.claimId, () => ({
@@ -1039,8 +1258,21 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			const open = await findOpenClaimForSourceTask(input.sourcePeerInstanceId, input.sourceWorkspaceId, taskId);
 			if (open) existingOpenClaims.push({ taskId, claimId: open.claimId, phase: open.phase });
 		}
+		const codexCliVersions = {
+			source: source.sourceNativeAgentCliVersions?.codex ?? null,
+			target: await readCodexCliVersionForPeerTaskClaimPreview(),
+		};
+		const codexVersionsDiffer = Boolean(
+			codexCliVersions.source && codexCliVersions.target && codexCliVersions.source !== codexCliVersions.target,
+		);
+		if (codexVersionsDiffer)
+			for (const task of source.tasks)
+				for (const session of task.sessions)
+					if (session.agentId === "codex" && session.expectedContinuation === "native_resume")
+						session.reason = `${session.reason} 注意：两端 Codex 版本不同（来源 ${codexCliVersions.source}，本机 ${codexCliVersions.target}），数据库结构不同时这个会话会回落全新会话；可以先把两端升到同一版本。`;
 		return {
 			source,
+			codexCliVersions: { ...codexCliVersions, differ: codexVersionsDiffer },
 			targetProjectCandidates: candidates,
 			// 只在唯一一个按 origin URL 匹配到的候选时自动选中；只按目录名匹配到的可能是无关仓库，必须显式指定。
 			selectedTargetWorkspaceId:
@@ -1163,6 +1395,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					outcome: null,
 					custodianRuntimeProcessInstanceId: null,
 					createdLocalBranchName: null,
+					sessionImport: null,
 				};
 				// 第一次发送之前先落盘 claimId 与预留的任务号。
 				await mutatePeerTaskClaimRecord(claimId, () => ({ next: record, result: undefined }));

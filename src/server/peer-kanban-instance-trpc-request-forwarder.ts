@@ -2,7 +2,10 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { TRPCError } from "@trpc/server";
 import { getHTTPStatusCodeFromError } from "@trpc/server/http";
 import { TRPC_ERROR_CODES_BY_KEY } from "@trpc/server/rpc";
-import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../core/kanban-web-ui-page-load-request-origin-nonce";
+import {
+	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
+	webUiBoardMutationInitiatorSchema,
+} from "../core/kanban-web-ui-page-load-request-origin-nonce";
 import {
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
@@ -18,7 +21,15 @@ import {
 	qualifyBareWorkspaceIdsFromOwningKanbanInstance,
 	rewriteQualifiedWorkspaceIdsToBareForOwningKanbanInstance,
 } from "../core/peer-kanban-instance-workspace-id-json-rewriting";
+import {
+	relocateTaskCreationOriginFromSourceKanbanInstanceIntoLocalKanbanInstanceNamespace,
+	taskCreationOriginSchema,
+} from "../core/task-creation-origin-contract";
+import type { ResolvedKanbanActorWithEventEnvelopeContext } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
+import { ORIGIN_ACTOR_CONVERSATION_SESSION_CONTEXT_KEY } from "../inter-work-unit-relation-ledger/other-kanban-instance-declared-work-unit-reading";
+import type { TaskCardCreationOnOtherKanbanInstanceConfirmation } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
+import { describeKanbanActorForWebUiBoardMutationInitiator } from "../inter-work-unit-relation-ledger/web-ui-board-mutation-initiator-annotation-pairing-with-board-diff-occurrences";
 import {
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
@@ -101,6 +112,247 @@ function recordForwardedWorkspaceStateReads(
 	});
 }
 
+// 10d58：跨实例建卡的两个确认来源（建卡应答、按原幂等键查到的结果），以及需要在本机改写「读取方」的任务创始来源。
+const PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH = "workspace.createBacklogTaskCardForPeerInstance";
+const PEER_BACKLOG_TASK_CREATION_STATUS_PROCEDURE_PATH = "workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus";
+const TASK_CREATION_ORIGIN_PROCEDURE_PATH = "workUnit.getTaskCreationOrigin";
+
+function readObjectField(value: unknown, fieldName: string): unknown {
+	return typeof value === "object" && value !== null && !Array.isArray(value)
+		? (value as Record<string, unknown>)[fieldName]
+		: undefined;
+}
+
+// tRPC 的 batch 请求体 / input 是 `{ "<序号>": input }`，单发就是 input 本身。
+function readProcedureInputAt(parsedInput: unknown, isBatch: boolean, index: number): unknown {
+	return isBatch ? readObjectField(parsedInput, String(index)) : parsedInput;
+}
+
+function readEnvelopeAt(response: unknown, isBatch: boolean, index: number): unknown {
+	return isBatch ? (Array.isArray(response) ? response[index] : undefined) : response;
+}
+
+// 只认成功的结果；错误信封没有 result。
+function readSuccessfulResultData(envelope: unknown): unknown {
+	return readObjectField(readObjectField(envelope, "result"), "data");
+}
+
+// 浏览器在远端项目里建卡时带的发起方标注：页面 nonce 已在本机校验通过、且本机解析只到「来自页面、缺标注」时，
+// 才细化成用户手势再转述（与本机建卡同一条规则；CLI 声明头仍然优先）。转述头是整个 HTTP 请求共用的，
+// 所以只在这一批全部是建卡、且每一项都带同一个标注时才细化；混进别的写操作或标注不一致时保持「缺标注」。
+function refineLocalRequestOriginActorWithWebUiBoardMutationInitiatorOfPeerBacklogTaskCreation(
+	resolved: ResolvedKanbanActorWithEventEnvelopeContext,
+	input: {
+		procedurePaths: string[];
+		isBatch: boolean;
+		parsedBody: unknown;
+		nonceVerificationStatus: KanbanWebUiPageLoadRequestOriginNonceVerificationStatus;
+	},
+): ResolvedKanbanActorWithEventEnvelopeContext {
+	if (
+		input.nonceVerificationStatus !== "verified" ||
+		resolved.resolvedKanbanActor.kanbanActorKind !==
+			"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation"
+	) {
+		return resolved;
+	}
+	if (
+		input.procedurePaths.length === 0 ||
+		input.procedurePaths.some((procedurePath) => procedurePath !== PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH)
+	) {
+		return resolved;
+	}
+	const initiators = input.procedurePaths.map((_procedurePath, index) =>
+		webUiBoardMutationInitiatorSchema.safeParse(
+			readObjectField(
+				readProcedureInputAt(input.parsedBody, input.isBatch, index),
+				"boardMutationInitiatorOfNewBacklogTaskCard",
+			),
+		),
+	);
+	const [firstInitiator] = initiators;
+	if (
+		!firstInitiator?.success ||
+		initiators.some((initiator) => !initiator.success || initiator.data !== firstInitiator.data)
+	) {
+		return resolved;
+	}
+	return { ...resolved, resolvedKanbanActor: describeKanbanActorForWebUiBoardMutationInitiator(firstInitiator.data) };
+}
+
+// 跨实例建卡的原发起方：在转发建卡请求那一刻按「所属实例 + 项目 + 幂等键」记下（先到者为准）。之后无论是同键重试的
+// 应答还是按原键查到的结果，反向确认事件都记在原发起方名下，不记在补查者名下。只在本进程内存里保留：runtime 重启后
+// 按原键查到的结果不再补记（宁可少一条关系，也不记错人）；同键重试的建卡应答仍记在重试方名下，因为它带着同一个建卡意图。
+const ORIGINAL_REQUEST_ORIGIN_ACTOR_OF_PEER_BACKLOG_TASK_CREATION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const ORIGINAL_REQUEST_ORIGIN_ACTOR_OF_PEER_BACKLOG_TASK_CREATION_MAXIMUM_ENTRIES = 2_000;
+const originalRequestOriginActorOfPeerBacklogTaskCreationByKey = new Map<
+	string,
+	{ actor: ResolvedKanbanActorWithEventEnvelopeContext; recordedAtEpochMs: number }
+>();
+
+function buildPeerBacklogTaskCreationOriginalActorKey(input: {
+	owningPersistentKanbanInstanceId: string;
+	workspaceIdOnOwningKanbanInstance: string;
+	idempotencyKey: string;
+}): string {
+	return JSON.stringify([
+		input.owningPersistentKanbanInstanceId,
+		input.workspaceIdOnOwningKanbanInstance,
+		input.idempotencyKey,
+	]);
+}
+
+function rememberOriginalRequestOriginActorOfPeerBacklogTaskCreation(
+	key: string,
+	actor: ResolvedKanbanActorWithEventEnvelopeContext,
+	nowEpochMs: number,
+): void {
+	for (const [existingKey, entry] of originalRequestOriginActorOfPeerBacklogTaskCreationByKey) {
+		if (
+			nowEpochMs - entry.recordedAtEpochMs <=
+			ORIGINAL_REQUEST_ORIGIN_ACTOR_OF_PEER_BACKLOG_TASK_CREATION_RETENTION_MS
+		)
+			break;
+		originalRequestOriginActorOfPeerBacklogTaskCreationByKey.delete(existingKey);
+	}
+	if (originalRequestOriginActorOfPeerBacklogTaskCreationByKey.has(key)) return;
+	originalRequestOriginActorOfPeerBacklogTaskCreationByKey.set(key, { actor, recordedAtEpochMs: nowEpochMs });
+	while (
+		originalRequestOriginActorOfPeerBacklogTaskCreationByKey.size >
+		ORIGINAL_REQUEST_ORIGIN_ACTOR_OF_PEER_BACKLOG_TASK_CREATION_MAXIMUM_ENTRIES
+	) {
+		const oldestKey = originalRequestOriginActorOfPeerBacklogTaskCreationByKey.keys().next().value;
+		if (oldestKey === undefined) break;
+		originalRequestOriginActorOfPeerBacklogTaskCreationByKey.delete(oldestKey);
+	}
+}
+
+function readPeerBacklogTaskCreationIdempotencyKeys(input: {
+	procedurePaths: string[];
+	isBatch: boolean;
+	parsedBody: unknown;
+}): string[] {
+	return input.procedurePaths.flatMap((procedurePath, index) => {
+		if (procedurePath !== PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH) return [];
+		const idempotencyKey = readObjectField(
+			readProcedureInputAt(input.parsedBody, input.isBatch, index),
+			"idempotencyKey",
+		);
+		return typeof idempotencyKey === "string" ? [idempotencyKey] : [];
+	});
+}
+
+// 转述给所属实例的发起方：本机解析出的行动者 + 10d58 起追加的会话上下文（旧所属实例原样留档、不读它）。
+function buildForwardedRequestOriginActorDeclaration(
+	resolved: ResolvedKanbanActorWithEventEnvelopeContext | null,
+): unknown {
+	if (!resolved) return null;
+	const sessionContext =
+		resolved.actorKanbanTaskConversationSessionId !== null || resolved.actorNativeConversationSessionIdentity !== null
+			? {
+					kanbanTaskConversationSessionId: resolved.actorKanbanTaskConversationSessionId,
+					nativeConversationSessionIdentity: resolved.actorNativeConversationSessionIdentity,
+					...(resolved.actorKanbanTaskConversationSessionRoleInActingCard
+						? { kanbanTaskConversationSessionRole: resolved.actorKanbanTaskConversationSessionRoleInActingCard }
+						: {}),
+				}
+			: null;
+	return sessionContext
+		? { ...resolved.resolvedKanbanActor, [ORIGIN_ACTOR_CONVERSATION_SESSION_CONTEXT_KEY]: sessionContext }
+		: resolved.resolvedKanbanActor;
+}
+
+function collectPeerBacklogTaskCreationConfirmations(input: {
+	procedurePaths: string[];
+	isBatch: boolean;
+	upstreamJson: unknown;
+	parsedBody: unknown;
+	parsedQueryInput: unknown;
+}): Array<{
+	procedurePath: string;
+	taskId: string;
+	taskIncarnationCreatedAtEpochMs: number;
+	idempotencyKey: string | null;
+}> {
+	return input.procedurePaths.flatMap((procedurePath, index) => {
+		if (
+			procedurePath !== PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH &&
+			procedurePath !== PEER_BACKLOG_TASK_CREATION_STATUS_PROCEDURE_PATH
+		) {
+			return [];
+		}
+		const data = readSuccessfulResultData(readEnvelopeAt(input.upstreamJson, input.isBatch, index));
+		const confirmed =
+			procedurePath === PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH
+				? readObjectField(data, "ok") === true
+				: readObjectField(data, "found") === true;
+		const taskId = readObjectField(data, "taskId");
+		const taskIncarnationCreatedAtEpochMs = readObjectField(data, "taskIncarnationCreatedAtEpochMs");
+		if (!confirmed || typeof taskId !== "string" || typeof taskIncarnationCreatedAtEpochMs !== "number") return [];
+		const idempotencyKey = readObjectField(
+			readProcedureInputAt(
+				procedurePath === PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH ? input.parsedBody : input.parsedQueryInput,
+				input.isBatch,
+				index,
+			),
+			"idempotencyKey",
+		);
+		return [
+			{
+				procedurePath,
+				taskId,
+				taskIncarnationCreatedAtEpochMs,
+				idempotencyKey: typeof idempotencyKey === "string" ? idempotencyKey : null,
+			},
+		];
+	});
+}
+
+// 任务创始来源：把应答换算到本机命名空间（所属实例的本机引用 → 另一实例上的工作单元，指向本机的 → 本机引用），
+// 「读取方」改成本机，界面据此显示「本机」。换算只在这里做一次（见 relocate… 的说明）；迁移来历与 subjectKanbanBoardCard
+// 原样保留。应答不合契约时原样交还，由调用方按「暂不可读」处理。
+function rewriteTaskCreationOriginResultsRelativeToLocalKanbanInstance(input: {
+	procedurePaths: string[];
+	isBatch: boolean;
+	qualifiedResponse: unknown;
+	owningPersistentKanbanInstanceId: string;
+	localPersistentKanbanInstanceId: string;
+}): unknown {
+	const rewriteEnvelope = (envelope: unknown): unknown => {
+		const data = readSuccessfulResultData(envelope);
+		if (typeof data !== "object" || data === null) return envelope;
+		const origin = taskCreationOriginSchema.safeParse(readObjectField(data, "taskCreationOrigin"));
+		if (!origin.success) return envelope;
+		const result = readObjectField(envelope, "result") as Record<string, unknown>;
+		return {
+			...(envelope as Record<string, unknown>),
+			result: {
+				...result,
+				data: {
+					...(data as Record<string, unknown>),
+					taskCreationOrigin: relocateTaskCreationOriginFromSourceKanbanInstanceIntoLocalKanbanInstanceNamespace(
+						origin.data,
+						{
+							sourcePersistentKanbanInstanceId: input.owningPersistentKanbanInstanceId,
+							localPersistentKanbanInstanceId: input.localPersistentKanbanInstanceId,
+						},
+					),
+					readerPersistentKanbanInstanceId: input.localPersistentKanbanInstanceId,
+				},
+			},
+		};
+	};
+	if (!input.isBatch) {
+		return input.procedurePaths[0] === TASK_CREATION_ORIGIN_PROCEDURE_PATH
+			? rewriteEnvelope(input.qualifiedResponse)
+			: input.qualifiedResponse;
+	}
+	if (!Array.isArray(input.qualifiedResponse)) return input.qualifiedResponse;
+	return input.qualifiedResponse.map((envelope, index) =>
+		input.procedurePaths[index] === TASK_CREATION_ORIGIN_PROCEDURE_PATH ? rewriteEnvelope(envelope) : envelope,
+	);
+}
+
 type ForwardingRejectionCode = keyof typeof TRPC_ERROR_CODES_BY_KEY;
 
 class ForwardingRejection extends Error {
@@ -163,7 +415,16 @@ export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
 		request: IncomingMessage,
 	) => KanbanWebUiPageLoadRequestOriginNonceVerificationStatus;
 	// 写请求转发前，在本机把发起方（哪张卡的 agent / 哪个页面）解析出来转述给所属实例；它只在本机解析得出来。
-	resolveLocalRequestOriginActor?: (request: IncomingMessage) => Promise<unknown>;
+	// 10d58 起带会话上下文（信封字段），一并转述；跨实例建卡确认后也用它在本机补记反向事件。
+	resolveLocalRequestOriginActor?: (
+		request: IncomingMessage,
+	) => Promise<ResolvedKanbanActorWithEventEnvelopeContext | null>;
+	// 10d58：跨实例建卡得到确认后在本机账本补记「本机的谁在另一实例上建了哪张卡」。必须不阻塞、不抛错。
+	recordTaskCardCreationOnOtherKanbanInstanceConfirmed?: (
+		confirmation: TaskCardCreationOnOtherKanbanInstanceConfirmation,
+	) => void;
+	// 10d58：本机持久实例 ID（读不到为 null）；用来把任务创始来源的「读取方」改成本机。
+	readLocalPersistentKanbanInstanceId?: () => Promise<string | null>;
 	// 测试注入：默认用全局 fetch。
 	fetchFromOwningInstance?: typeof fetch;
 	findPairedPeer?: (
@@ -224,34 +485,70 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		const upstreamUrl = new URL(`${peer.ingressBaseUrl}${TRPC_PATH_PREFIX}${procedurePaths.join(",")}`);
 		if (isBatch) upstreamUrl.searchParams.set("batch", "1");
 		const rawInput = requestUrl.searchParams.get("input");
+		let parsedQueryInput: unknown;
 		if (rawInput !== null) {
+			parsedQueryInput = parseJsonOrReject(rawInput, "请求的 input 参数");
 			upstreamUrl.searchParams.set(
 				"input",
 				JSON.stringify(
 					rewriteQualifiedWorkspaceIdsToBareForOwningKanbanInstance(
-						parseJsonOrReject(rawInput, "请求的 input 参数"),
+						parsedQueryInput,
 						target.persistentKanbanInstanceId,
 					),
 				),
 			);
 		}
 		let upstreamBody: string | undefined;
+		let parsedBody: unknown;
 		let forwardedRequestOriginActorHeaderValue: string | null = null;
+		// 10d58：跨实例建卡的反向确认要用本机行动者；只在会用到时解析（建卡写请求、按原键查询）。
+		let localRequestOriginActor: ResolvedKanbanActorWithEventEnvelopeContext | null = null;
 		if (method === "POST") {
-			// 解析失败不挡请求：所属实例照样知道来自哪个实例，只是「实例上的谁」记为未转述。
-			forwardedRequestOriginActorHeaderValue = encodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue(
-				await dependencies.resolveLocalRequestOriginActor?.(request).catch(() => null),
-			);
 			const bodyText = await readRequestBodyText(request);
+			parsedBody = bodyText.trim().length === 0 ? undefined : parseJsonOrReject(bodyText, "请求体");
 			upstreamBody =
-				bodyText.trim().length === 0
+				parsedBody === undefined
 					? bodyText
 					: JSON.stringify(
 							rewriteQualifiedWorkspaceIdsToBareForOwningKanbanInstance(
-								parseJsonOrReject(bodyText, "请求体"),
+								parsedBody,
 								target.persistentKanbanInstanceId,
 							),
 						);
+			// 解析失败不挡请求：所属实例照样知道来自哪个实例，只是「实例上的谁」记为未转述。
+			const resolvedLocalActor = await dependencies.resolveLocalRequestOriginActor?.(request).catch(() => null);
+			localRequestOriginActor = resolvedLocalActor
+				? refineLocalRequestOriginActorWithWebUiBoardMutationInitiatorOfPeerBacklogTaskCreation(
+						resolvedLocalActor,
+						{
+							procedurePaths,
+							isBatch,
+							parsedBody,
+							nonceVerificationStatus: dependencies.verifyWebUiPageLoadRequestOriginNonce(request),
+						},
+					)
+				: null;
+			forwardedRequestOriginActorHeaderValue = encodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue(
+				buildForwardedRequestOriginActorDeclaration(localRequestOriginActor),
+			);
+			// 发出之前记下原发起方：回执丢失后按原键查到的结果也归到它名下。
+			if (localRequestOriginActor && dependencies.recordTaskCardCreationOnOtherKanbanInstanceConfirmed) {
+				for (const idempotencyKey of readPeerBacklogTaskCreationIdempotencyKeys({
+					procedurePaths,
+					isBatch,
+					parsedBody,
+				})) {
+					rememberOriginalRequestOriginActorOfPeerBacklogTaskCreation(
+						buildPeerBacklogTaskCreationOriginalActorKey({
+							owningPersistentKanbanInstanceId: target.persistentKanbanInstanceId,
+							workspaceIdOnOwningKanbanInstance: target.workspaceId,
+							idempotencyKey,
+						}),
+						localRequestOriginActor,
+						Date.now(),
+					);
+				}
+			}
 		}
 
 		const requestTimeoutMs =
@@ -370,10 +667,68 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				`所属实例「${peer.displayName}」的对端入口拒绝了这次请求（HTTP ${upstreamResponse.status}）：${ingressLevelRejectionMessage}`,
 			);
 		}
-		const qualifiedResponse = qualifyBareWorkspaceIdsFromOwningKanbanInstance(
+		let qualifiedResponse = qualifyBareWorkspaceIdsFromOwningKanbanInstance(
 			upstreamJson,
 			target.persistentKanbanInstanceId,
 		);
+		// 10d58：跨实例建卡得到确认（建卡应答或按原键查到）时在本机补记反向事件，记在原发起方名下。不等待、不改变交还的应答。
+		if (dependencies.recordTaskCardCreationOnOtherKanbanInstanceConfirmed) {
+			try {
+				for (const confirmation of collectPeerBacklogTaskCreationConfirmations({
+					procedurePaths,
+					isBatch,
+					upstreamJson,
+					parsedBody,
+					parsedQueryInput,
+				})) {
+					const originalActor =
+						confirmation.idempotencyKey === null
+							? null
+							: (originalRequestOriginActorOfPeerBacklogTaskCreationByKey.get(
+									buildPeerBacklogTaskCreationOriginalActorKey({
+										owningPersistentKanbanInstanceId: target.persistentKanbanInstanceId,
+										workspaceIdOnOwningKanbanInstance: target.workspaceId,
+										idempotencyKey: confirmation.idempotencyKey,
+									}),
+								)?.actor ?? null);
+					const confirmingActor =
+						originalActor ??
+						(confirmation.procedurePath === PEER_BACKLOG_TASK_CREATION_PROCEDURE_PATH
+							? localRequestOriginActor
+							: null);
+					if (!confirmingActor) continue;
+					dependencies.recordTaskCardCreationOnOtherKanbanInstanceConfirmed({
+						owningPersistentKanbanInstanceId: target.persistentKanbanInstanceId,
+						owningKanbanInstanceDisplayName: peer.displayName,
+						workspaceIdOnOwningKanbanInstance: target.workspaceId,
+						taskId: confirmation.taskId,
+						taskIncarnationCreatedAtEpochMs: confirmation.taskIncarnationCreatedAtEpochMs,
+						peerInstanceOriginatedBacklogTaskCreationIdempotencyKey: confirmation.idempotencyKey,
+						confirmedByProcedurePath: confirmation.procedurePath,
+						localRequestOriginActor: confirmingActor,
+					});
+				}
+			} catch {
+				// 反向记录只是元数据：任何意外都不能影响已经拿到的应答。
+			}
+		}
+		if (
+			procedurePaths.includes(TASK_CREATION_ORIGIN_PROCEDURE_PATH) &&
+			dependencies.readLocalPersistentKanbanInstanceId
+		) {
+			const localPersistentKanbanInstanceId = await dependencies
+				.readLocalPersistentKanbanInstanceId()
+				.catch(() => null);
+			if (localPersistentKanbanInstanceId) {
+				qualifiedResponse = rewriteTaskCreationOriginResultsRelativeToLocalKanbanInstance({
+					procedurePaths,
+					isBatch,
+					qualifiedResponse,
+					owningPersistentKanbanInstanceId: target.persistentKanbanInstanceId,
+					localPersistentKanbanInstanceId,
+				});
+			}
+		}
 		if (dependencies.lastReadWorkspaceBoardStore) {
 			recordForwardedWorkspaceStateReads(dependencies.lastReadWorkspaceBoardStore, {
 				qualifiedWorkspaceId: requestedWorkspaceId,

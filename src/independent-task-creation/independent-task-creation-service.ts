@@ -9,6 +9,7 @@ import {
 	type IndependentTaskCreationDraftEdit,
 	independentTaskCreationDraftSchema,
 } from "../core/independent-task-creation-contract";
+import type { WebUiBoardMutationInitiator } from "../core/kanban-web-ui-page-load-request-origin-nonce";
 import { resolveSessionFacets } from "../core/session-activity";
 import { addTaskToColumn } from "../core/task-board-mutations";
 import { isExplicitFreshTaskConversationSessionContext } from "../core/task-conversation-session-context-source";
@@ -417,7 +418,7 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 
 		create: async (
 			scope: RuntimeTrpcWorkspaceScope,
-			input: { requestId: string },
+			input: { requestId: string; boardMutationInitiatorOfNewBacklogTaskCard?: WebUiBoardMutationInitiator },
 			execution: Pick<RuntimeTrpcContext, "taskCardActionApi">,
 			evidence: KanbanRequestOriginActorEvidence = noActorEvidence,
 		) =>
@@ -499,10 +500,23 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 				if (!existing) {
 					await getGitStdout(["rev-parse", "--verify", "refs/heads/main^{commit}"], scope.workspacePath);
 					const config = await loadRuntimeConfig(scope.workspacePath);
-					const intent = await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
+					const resolvedIntent = await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
 						taskMutationIntentKind: "create_independent_task_from_side_conversation",
 						kanbanRequestOriginActorEvidence: evidence,
 					});
+					// 10d58：页面带了发起方标注时按逐卡标注细化行动者（只在 nonce 已校验时生效，CLI 声明头仍然优先）。
+					const intent = input.boardMutationInitiatorOfNewBacklogTaskCard
+						? {
+								...resolvedIntent,
+								webUiBoardMutationInitiatorAnnotationsForTaskMutationEventCapture: [
+									{
+										taskId,
+										annotatedBoardMutationKind: "task_card_created_on_board" as const,
+										boardMutationInitiator: input.boardMutationInitiatorOfNewBacklogTaskCard,
+									},
+								],
+							}
+						: resolvedIntent;
 					const mutation = await mutateWorkspaceState(scope.workspacePath, intent, (state) => {
 						const created = addTaskToColumn(
 							state.board,

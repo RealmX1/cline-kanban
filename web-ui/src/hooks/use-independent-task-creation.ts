@@ -190,7 +190,11 @@ export function useIndependentTaskCreation(
 				)
 					throw new Error("原任务身份已变化，填写内容已保留，未创建独立任务。");
 			}
-			const result = await client.create.mutate({ requestId: value.requestId });
+			// 10d58：只由用户点「创建」或提交快捷键触发——标为用户手势，创始来源据此记为「人工」。
+			const result = await client.create.mutate({
+				requestId: value.requestId,
+				boardMutationInitiatorOfNewBacklogTaskCard: "web_ui_user_gesture",
+			});
 			replace(result);
 		} catch (cause) {
 			setError(cause instanceof Error ? cause.message : String(cause));

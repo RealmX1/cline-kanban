@@ -181,6 +181,8 @@ import type {
 	RuntimeTaskNameSuggestionResponse,
 	RuntimeTaskParkAwaitingDispatchedBackgroundWorkRequest,
 	RuntimeTaskParkAwaitingDispatchedBackgroundWorkResponse,
+	RuntimeTaskPromptDeliveryHistoryReadRequest,
+	RuntimeTaskPromptDeliveryHistoryResponse,
 	RuntimeTaskPromptDeliveryQueueMutateRequest,
 	RuntimeTaskPromptDeliveryQueueMutateResponse,
 	RuntimeTaskPromptDeliveryQueueReadRequest,
@@ -287,6 +289,7 @@ import {
 	runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema,
 	runtimeDailyWorkProgressRequestSchema,
 	runtimeDailyWorkProgressSummarySchema,
+	runtimeDailyWorkProgressTokenUsageSummarySchema,
 	runtimeDebugResetAllStateResponseSchema,
 	runtimeDeferredRestorationHarnessNotificationsRequestSchema,
 	runtimeDeferredRestorationHarnessNotificationsResponseSchema,
@@ -386,6 +389,8 @@ import {
 	runtimeSaveExploratoryFindingRequestSchema,
 	runtimeSaveExploratoryFindingResponseSchema,
 	runtimeSetCurrentWorkPhaseGoalRequestSchema,
+	runtimeSetDailyWorkProgressWorkDayStartRequestSchema,
+	runtimeSetDailyWorkProgressWorkDayStartResponseSchema,
 	runtimeShellSessionStartRequestSchema,
 	runtimeShellSessionStartResponseSchema,
 	runtimeStopTerminatingHostedAgentSessionsResponseSchema,
@@ -455,6 +460,8 @@ import {
 	runtimeTaskNameSuggestionResponseSchema,
 	runtimeTaskParkAwaitingDispatchedBackgroundWorkRequestSchema,
 	runtimeTaskParkAwaitingDispatchedBackgroundWorkResponseSchema,
+	runtimeTaskPromptDeliveryHistoryReadRequestSchema,
+	runtimeTaskPromptDeliveryHistoryResponseSchema,
 	runtimeTaskPromptDeliveryQueueMutateRequestSchema,
 	runtimeTaskPromptDeliveryQueueMutateResponseSchema,
 	runtimeTaskPromptDeliveryQueueReadRequestSchema,
@@ -523,6 +530,7 @@ import {
 	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 	kanbanWebUiPageLoadRequestOriginNonceIssueResponseSchema,
 	runtimeTaskIdAllocationForNewWebUiTaskCardResponseSchema,
+	webUiBoardMutationInitiatorSchema,
 } from "../core/kanban-web-ui-page-load-request-origin-nonce";
 import {
 	notificationIntelligenceSettingsResponseSchema,
@@ -639,6 +647,12 @@ import {
 	taskCommandExecutionResponseSchema,
 	taskCommandExecutionStartRequestSchema,
 } from "../core/task-command-execution-contract";
+import {
+	type GetTaskCreationOriginRequest,
+	type GetTaskCreationOriginResponse,
+	getTaskCreationOriginRequestSchema,
+	getTaskCreationOriginResponseSchema,
+} from "../core/task-creation-origin-contract";
 import {
 	taskEditorCreationSubmissionLookupSchema,
 	taskEditorCreationSubmissionRequestSchema,
@@ -841,7 +855,10 @@ export interface RuntimeTrpcWorkspaceScope {
 export interface RuntimeTrpcContext {
 	taskEditorCreationSubmissionApi?: TaskEditorCreationSubmissionService;
 	taskCommandExecutionApi?: TaskCommandExecutionService;
-	dailyWorkProgressStatisticsApi?: Pick<DailyWorkProgressStatisticsService, "getSummary" | "claimCelebrations">;
+	dailyWorkProgressStatisticsApi?: Pick<
+		DailyWorkProgressStatisticsService,
+		"getSummary" | "getTokenUsageSummary" | "claimCelebrations" | "setWorkDayStart"
+	>;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	// 跨实例认领：所属实例侧的迁出服务（受理来访实例的认领请求）。
 	peerTaskReleaseApi?: PeerTaskReleaseService;
@@ -1106,6 +1123,10 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskPromptDeliveryQueueReadRequest,
 		) => Promise<RuntimeTaskPromptDeliveryQueueResponse>;
+		getTaskPromptDeliveryHistory: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskPromptDeliveryHistoryReadRequest,
+		) => Promise<RuntimeTaskPromptDeliveryHistoryResponse>;
 		mutateTaskPromptDeliveryQueue: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskPromptDeliveryQueueMutateRequest,
@@ -1492,6 +1513,11 @@ export interface RuntimeTrpcContext {
 			input: ListConversationSessionOwnershipPeriodsRequest,
 		) => Promise<ListConversationSessionOwnershipPeriodsResponse>;
 		getWorkUnitContext: (input: GetWorkUnitContextRequest) => Promise<GetWorkUnitContextResponse>;
+		// 10d58：任务创始来源（workspace 作用域、对端 read 档）。失败不抛，只给 recordState=unavailable。
+		getTaskCreationOrigin: (
+			workspaceScope: RuntimeTrpcWorkspaceScope,
+			input: GetTaskCreationOriginRequest,
+		) => Promise<GetTaskCreationOriginResponse>;
 	};
 	// dd2db 1b：记录型关系的展示偏好（静音）。只在 Web UI、要求已校验的页面 nonce。
 	workUnitRelationPresentationPreferenceApi: {
@@ -1625,14 +1651,19 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 		const principal = ctx.peerKanbanInstanceAccessorPrincipal;
 		if (!principal) return next();
 		// 来访的写操作一律记进所属实例的来访记录（被拒的尝试也记）：档位管能不能做，标记对所有写操作都生效。
-		const recordWriteAttempt = (rawInput: unknown, outcome: "succeeded" | "failed", failureCode: string | null) => {
+		const readTaskIdField = (value: unknown): string | null =>
+			typeof value === "object" && value !== null && typeof (value as { taskId?: unknown }).taskId === "string"
+				? (value as { taskId: string }).taskId
+				: null;
+		// 10d58：入参里没有 taskId 的写操作（例如跨实例建卡）从结果里取，来访记录才能指认建出的那张卡。
+		const recordWriteAttempt = (
+			rawInput: unknown,
+			outcome: "succeeded" | "failed",
+			failureCode: string | null,
+			resultData: unknown = null,
+		) => {
 			if (type !== "mutation" || path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH) return;
-			const taskId =
-				typeof rawInput === "object" &&
-				rawInput !== null &&
-				typeof (rawInput as { taskId?: unknown }).taskId === "string"
-					? (rawInput as { taskId: string }).taskId
-					: null;
+			const taskId = readTaskIdField(rawInput) ?? readTaskIdField(resultData);
 			const { taskIds, claimIds } = extractPeerTaskClaimSubjectsFromRawInput(rawInput);
 			recordPeerKanbanInstanceIngressAccess({
 				...(taskIds.length ? { taskIds } : {}),
@@ -1682,7 +1713,12 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 			});
 		}
 		const result = await next();
-		recordWriteAttempt(rawInput, result.ok ? "succeeded" : "failed", result.ok ? null : result.error.code);
+		recordWriteAttempt(
+			rawInput,
+			result.ok ? "succeeded" : "failed",
+			result.ok ? null : result.error.code,
+			result.ok ? result.data : null,
+		);
 		return result.ok ? { ...result, data: sanitizeResponseDataForPeerKanbanInstance(result.data) } : result;
 	},
 );
@@ -1870,6 +1906,14 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.getSummary(input);
 		}),
+	getTokenUsageSummary: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(runtimeDailyWorkProgressRequestSchema)
+		.output(runtimeDailyWorkProgressTokenUsageSummarySchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.dailyWorkProgressStatisticsApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			return ctx.dailyWorkProgressStatisticsApi.getTokenUsageSummary(input);
+		}),
 	claimCelebrations: peerKanbanInstanceIngressGuardedBaseProcedure
 		.input(runtimeClaimDailyWorkProgressCelebrationsRequestSchema)
 		.output(runtimeClaimDailyWorkProgressCelebrationsResponseSchema)
@@ -1877,6 +1921,14 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.claimCelebrations(input);
+		}),
+	setWorkDayStart: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(runtimeSetDailyWorkProgressWorkDayStartRequestSchema)
+		.output(runtimeSetDailyWorkProgressWorkDayStartResponseSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.dailyWorkProgressStatisticsApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			return ctx.dailyWorkProgressStatisticsApi.setWorkDayStart(input);
 		}),
 });
 
@@ -2134,7 +2186,13 @@ const runtimeApplicationIndependentTaskCreationProcedureRouter = t.router({
 			return ctx.independentTaskCreationApi.generate(ctx.workspaceScope, input);
 		}),
 	create: workspaceProcedure
-		.input(z.object({ requestId: z.string().uuid() }))
+		.input(
+			z.object({
+				requestId: z.string().uuid(),
+				// 10d58：Web UI 的发起方标注（点「分出独立任务」是用户手势）。只在页面 nonce 已校验时生效。
+				boardMutationInitiatorOfNewBacklogTaskCard: webUiBoardMutationInitiatorSchema.optional(),
+			}),
+		)
 		.output(independentTaskCreationDraftSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.independentTaskCreationApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
@@ -2588,6 +2646,12 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(runtimeTaskPromptDeliveryQueueResponseSchema)
 		.query(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.getTaskPromptDeliveryQueue(ctx.workspaceScope, input);
+		}),
+	getTaskPromptDeliveryHistory: workspaceProcedure
+		.input(runtimeTaskPromptDeliveryHistoryReadRequestSchema)
+		.output(runtimeTaskPromptDeliveryHistoryResponseSchema)
+		.query(async ({ ctx, input }) => {
+			return await ctx.runtimeApi.getTaskPromptDeliveryHistory(ctx.workspaceScope, input);
 		}),
 	mutateTaskPromptDeliveryQueue: workspaceProcedure
 		.input(runtimeTaskPromptDeliveryQueueMutateRequestSchema)
@@ -3538,6 +3602,13 @@ const runtimeApplicationWorkUnitProcedureRouter = t.router({
 		.output(getWorkUnitContextResponseSchema)
 		.query(async ({ ctx, input }) => {
 			return await ctx.workUnitRelationReadApi.getWorkUnitContext(input);
+		}),
+	// 10d58：任务创始来源。workspace 作用域，来访实例在 read 档可经转发读到（查看另一台设备上的卡）。
+	getTaskCreationOrigin: workspaceProcedure
+		.input(getTaskCreationOriginRequestSchema)
+		.output(getTaskCreationOriginResponseSchema)
+		.query(async ({ ctx, input }) => {
+			return await ctx.workUnitRelationReadApi.getTaskCreationOrigin(ctx.workspaceScope, input);
 		}),
 	setRecordedRelationPresentationMutePreference: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(setRecordedRelationPresentationMutePreferenceRequestSchema)

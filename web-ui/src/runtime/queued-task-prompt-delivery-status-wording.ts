@@ -46,15 +46,98 @@ export function describeQueuedTaskPromptDeliveryStatusChip(
 	const receipt = projection.managedDelivery?.terminalDeliveryReceipt;
 	if (receipt?.status === "delivered_queued_behind_active_agent_turn")
 		return { label: "已送达，等待 agent 处理", tone: "success" };
-	if (
-		projection.deliveryState === "settled_failed" &&
-		(receipt?.reason === "submit_confirmation_budget_exhausted" ||
-			receipt?.reason === "runtime_restarted_before_confirmation" ||
-			receipt?.reason === "codex_native_prompt_delivery_unconfirmed" ||
-			/may or may not|未.*确认|possibly/i.test(projection.lastDeliveryFailureNote ?? ""))
-	)
-		return { label: "未确认送达", tone: "warning" };
+	if (isQueuedTaskPromptDeliveryPossiblyDelivered(projection)) return { label: "未确认送达", tone: "warning" };
+	if (projection.deliveryState === "settled_delivered" && projection.managedDelivery?.matchedHumanNativeInput)
+		return { label: "已由人工送达", tone: "success" };
+	if (describeQueuedTaskPromptDeliveryLateConfirmation(projection))
+		return { label: "已确认送达（迟到确认）", tone: "success" };
 	return STATUS_CHIP_BY_DELIVERY_STATE[projection.deliveryState];
+}
+
+// 「已交给 agent、只是没取得接收证据」的失败：与路由表的「可能已送达」一档一致（不自动重投、保留可见），
+// 界面用 warning 而不是 danger，避免用户以为确定没送到而手动重贴、造成重复。
+const POSSIBLY_DELIVERED_FAILURE_REASONS: ReadonlySet<string> = new Set([
+	"submit_confirmation_budget_exhausted",
+	"runtime_restarted_before_confirmation",
+	"codex_native_prompt_delivery_unconfirmed",
+	"native_independent_user_turn_capability_unavailable",
+	"native_independent_user_turn_session_replaced",
+]);
+// 独立原生回合的两种失败也会在交给 transport 之前（预检）判出；只有已持久标记「提交可能开始」才算可能已送达。
+const NATIVE_INDEPENDENT_USER_TURN_FAILURE_REASONS: ReadonlySet<string> = new Set([
+	"native_independent_user_turn_capability_unavailable",
+	"native_independent_user_turn_session_replaced",
+]);
+// 只有这两种会被迟到的原生接受证据自动改判为送达。
+const LATE_CONFIRMABLE_FAILURE_REASONS: ReadonlySet<string> = new Set([
+	"submit_confirmation_budget_exhausted",
+	"runtime_restarted_before_confirmation",
+]);
+
+type QueuedTaskPromptDeliveryOutcomeProjection = Pick<RuntimeQueuedTaskPromptDeliveryProjection, "deliveryState"> &
+	Partial<
+		Pick<
+			RuntimeQueuedTaskPromptDeliveryProjection,
+			"managedDelivery" | "lastDeliveryFailureNote" | "nativeIndependentUserTurnSubmissionProgress"
+		>
+	>;
+
+export function isQueuedTaskPromptDeliveryPossiblyDelivered(
+	projection: QueuedTaskPromptDeliveryOutcomeProjection,
+): boolean {
+	if (projection.deliveryState !== "settled_failed") return false;
+	const reason = projection.managedDelivery?.terminalDeliveryReceipt?.reason;
+	if (reason != null && NATIVE_INDEPENDENT_USER_TURN_FAILURE_REASONS.has(reason))
+		return projection.nativeIndependentUserTurnSubmissionProgress?.submissionMayHaveStartedAtEpochMs != null;
+	return (
+		(reason != null && POSSIBLY_DELIVERED_FAILURE_REASONS.has(reason)) ||
+		/may or may not|未.*确认|possibly|可能已/i.test(projection.lastDeliveryFailureNote ?? "")
+	);
+}
+
+/** 未确认送达时说明「消息到了哪一步、该怎么查」；不是未确认送达返回 null。 */
+export function describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation(
+	projection: QueuedTaskPromptDeliveryOutcomeProjection,
+): string | null {
+	if (!isQueuedTaskPromptDeliveryPossiblyDelivered(projection)) return null;
+	const reason = projection.managedDelivery?.terminalDeliveryReceipt?.reason;
+	const lateConfirmationHint =
+		reason != null && LATE_CONFIRMABLE_FAILURE_REASONS.has(reason) ? "迟到的接收证据会自动改判为送达。" : "";
+	// session_startup 同时覆盖启动参数首发与启动后自动粘贴的首发，措辞不区分两者。
+	const handedOver =
+		projection.managedDelivery?.deliveryStrategy === "session_startup" ? "已作为启动提示交给 agent" : "已交给 agent";
+	return `${handedOver}，未取得接收证据。请先在会话里查看是否已出现，不要直接重发。${lateConfirmationHint}`;
+}
+
+const HUMAN_DELIVERY_MATCH_KIND_WORDING = {
+	normalized_exact: "全文相同",
+	exact_substring: "包含全文",
+	approximate_substring: "近似匹配",
+} as const;
+
+/** 程序化长消息投递前发现人工已送达同一内容：说明未再次发送及匹配方式；其余条目返回 null。 */
+export function describeQueuedTaskPromptDeliveryMatchedHumanDelivery(
+	projection: QueuedTaskPromptDeliveryOutcomeProjection,
+): string | null {
+	const matched = projection.managedDelivery?.matchedHumanNativeInput;
+	if (projection.deliveryState !== "settled_delivered" || !matched) return null;
+	return `会话里已有人工送达的同一内容，未再次发送（匹配方式：${HUMAN_DELIVERY_MATCH_KIND_WORDING[matched.matchKind]}）。如判断有误，可重新排队。`;
+}
+
+/** 先记为未确认、后由迟到的原生接受证据改判为送达的条目：说明先前的判断，便于对照。 */
+export function describeQueuedTaskPromptDeliveryLateConfirmation(
+	projection: QueuedTaskPromptDeliveryOutcomeProjection,
+): string | null {
+	const managedDelivery = projection.managedDelivery;
+	const previousReason = managedDelivery?.previousUnconfirmedTerminalDeliveryReceipt?.reason;
+	if (
+		projection.deliveryState !== "settled_delivered" ||
+		managedDelivery?.recoveredTerminalReceiptAtEpochMs == null ||
+		previousReason == null ||
+		!POSSIBLY_DELIVERED_FAILURE_REASONS.has(previousReason)
+	)
+		return null;
+	return "先前记为未确认送达，之后取得 agent 接收证据，已改判为送达。";
 }
 
 export function isTaskPromptDeliveryWaitingForAgentTurn(
@@ -136,8 +219,10 @@ export function isQueuedTaskPromptDeliveryTerminal(
 export interface QueuedTaskPromptDeliveryCountIndicator {
 	// 仍在排队 / 正在发的条数。0 = 不显示角标。
 	pendingCount: number;
-	// 有失败条目：角标转红，提醒用户去决定要不要重排。
+	// 有确定没送达的失败条目：角标转红，提醒用户去决定要不要重排。
 	hasFailedEntries: boolean;
+	// 有「未确认送达」的条目：角标转 warning 色，提醒先查会话再决定，不要直接重发。
+	hasUnconfirmedEntries: boolean;
 	// 有重启后待确认的条目：角标转 warning 色。
 	hasEntriesAwaitingReconfirmationAfterRestart: boolean;
 }
@@ -147,20 +232,23 @@ export function summarizeQueuedTaskPromptDeliveryCountIndicator(
 ): QueuedTaskPromptDeliveryCountIndicator {
 	let pendingCount = 0;
 	let hasFailedEntries = false;
+	let hasUnconfirmedEntries = false;
 	let hasEntriesAwaitingReconfirmationAfterRestart = false;
 	for (const projection of projections) {
 		if (projection.isReadOnlyHistoricalDelivery) continue;
 		if (isTaskPromptDeliveryWaitingForAgentTurn(projection) && !isQueuedTaskPromptDeliveryTerminal(projection)) {
 			pendingCount += 1;
 		}
-		if (projection.deliveryState === "settled_failed") {
+		if (isQueuedTaskPromptDeliveryPossiblyDelivered(projection)) {
+			hasUnconfirmedEntries = true;
+		} else if (projection.deliveryState === "settled_failed") {
 			hasFailedEntries = true;
 		}
 		if (projection.awaitsHumanReconfirmationAfterRuntimeRestart) {
 			hasEntriesAwaitingReconfirmationAfterRestart = true;
 		}
 	}
-	return { pendingCount, hasFailedEntries, hasEntriesAwaitingReconfirmationAfterRestart };
+	return { pendingCount, hasFailedEntries, hasUnconfirmedEntries, hasEntriesAwaitingReconfirmationAfterRestart };
 }
 
 export function describeInFlightDeliveryCancelResult(

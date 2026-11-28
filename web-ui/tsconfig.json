@@ -16,6 +16,7 @@
       "@/*": ["src/*"],
       "@runtime-agent-prompt-image-attachment-reference": ["../src/core/agent-prompt-image-attachment-reference.ts"],
       "@runtime-project-visual-identity": ["../src/core/project-visual-identity.ts"],
+      "@runtime-daily-work-progress-work-day": ["../src/core/daily-work-progress-work-day.ts"],
       "@runtime-parse-additional-agent-startup-arguments": ["../src/core/parse-additional-agent-startup-arguments.ts"],
       "@runtime-agent-catalog": ["../src/core/agent-catalog.ts"],
       "@runtime-agent-session-transport-selection": ["../src/core/agent-session-transport-selection.ts"],
@@ -36,6 +37,7 @@
       "@runtime-work-unit-relation-modeling-api-contract": ["../src/core/work-unit-relation-modeling-api-contract.ts"],
       "@runtime-inter-work-unit-relation-ledger-event-contract": ["../src/core/inter-work-unit-relation-ledger-event-contract.ts"],
       "@runtime-work-unit-relation-read-api-contract": ["../src/core/work-unit-relation-read-api-contract.ts"],
+      "@runtime-task-creation-origin-contract": ["../src/core/task-creation-origin-contract.ts"],
       "@runtime-work-unit-relation-assertion-write-api-contract": [
         "../src/core/work-unit-relation-assertion-write-api-contract.ts"
       ],

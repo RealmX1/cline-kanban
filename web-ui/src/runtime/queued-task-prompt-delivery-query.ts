@@ -6,6 +6,8 @@
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
 	QueuedTaskPromptDeliveryMutation,
+	RuntimeTaskPromptDeliveryHistoryReadRequest,
+	RuntimeTaskPromptDeliveryHistoryResponse,
 	RuntimeTaskPromptDeliveryQueueMutateResponse,
 	RuntimeTaskPromptDeliveryQueueResponse,
 } from "@/runtime/types";
@@ -16,6 +18,16 @@ export async function fetchTaskPromptDeliveryQueue(
 ): Promise<RuntimeTaskPromptDeliveryQueueResponse> {
 	const trpcClient = getRuntimeTrpcClient(workspaceId);
 	return await trpcClient.runtime.getTaskPromptDeliveryQueue.query({}, { signal });
+}
+
+// 已离开热文件的投递记录（长期留存的只追加历史），按任务新到旧分页。
+export async function fetchTaskPromptDeliveryHistory(
+	workspaceId: string,
+	request: RuntimeTaskPromptDeliveryHistoryReadRequest,
+	signal?: AbortSignal,
+): Promise<RuntimeTaskPromptDeliveryHistoryResponse> {
+	const trpcClient = getRuntimeTrpcClient(workspaceId);
+	return await trpcClient.runtime.getTaskPromptDeliveryHistory.query(request, { signal });
 }
 
 export async function mutateTaskPromptDeliveryQueue(

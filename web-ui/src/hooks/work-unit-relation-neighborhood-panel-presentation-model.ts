@@ -19,7 +19,17 @@ import type {
 	GetRelationNeighborhoodSummaryResponse,
 	WorkUnitDisplayEntry,
 } from "@runtime-work-unit-relation-read-api-contract";
+import {
+	areRecordedRelationEndpointWorkUnitReferencesSameWorkUnit,
+	assertNeverRecordedRelationEndpointWorkUnitType,
+	buildPeerQualifiedKanbanBoardCardReferenceOfWorkUnitOnOtherKanbanInstance,
+	buildRecordedRelationEndpointWorkUnitKeyForDisplay,
+	describeWorkUnitOnOtherKanbanInstance,
+	readOtherKanbanInstanceRelationAnnotations,
+	resolveOtherKanbanInstanceDisplayName,
+} from "@/hooks/work-unit-on-other-kanban-instance-display";
 
+// 10d58 起端点可以是另一实例上的工作单元（只来自记录型关系）。
 type InterWorkUnitRelationWorkUnitReference = WorkUnitDisplayEntry["workUnit"];
 
 const VISIBLE_NEIGHBORHOOD_SECTION_TITLE_BY_SECTION_PRIORITY: Record<number, string> = {
@@ -58,7 +68,25 @@ export type WorkUnitRelationNeighborPresentation =
 			neighborWorkUnitType: "kanban_unmanaged_standalone_agent_conversation_session";
 			neighborWorkUnitKey: string;
 			neighborWorkUnitDisplayLabel: string;
+	  }
+	| {
+			// 10d58：另一台设备上的工作单元。本机没有它的卡片内容：不做原地预览，能寻址时经统一看板打开。
+			neighborWorkUnitType: "kanban_work_unit_on_other_kanban_instance";
+			neighborWorkUnitKey: string;
+			// 「ws-b 上的任务 cc1b8」。
+			neighborWorkUnitDisplayLabel: string;
+			owningPersistentKanbanInstanceId: string;
+			owningKanbanInstanceDisplayName: string;
+			// 内层是卡时：本机统一看板里的寻址（限定项目 ID）；内层是独立会话时为 null。
+			neighborKanbanBoardCardOnOtherKanbanInstance: KanbanBoardCardWorkUnitQualifiedReferenceForPresentation | null;
+			neighborOnOtherKanbanInstanceOpenAvailability: NeighborKanbanBoardCardOpenInProjectAvailability;
 	  };
+
+interface KanbanBoardCardWorkUnitQualifiedReferenceForPresentation {
+	workspaceId: string;
+	taskId: string;
+	taskIncarnationCreatedAtEpochMs: number;
+}
 
 export interface WorkUnitRelationSentenceFromPanelSubjectPerspective {
 	relationId: string;
@@ -77,6 +105,10 @@ export interface WorkUnitRelationSentenceFromPanelSubjectPerspective {
 	relationLastUpdatedAt: number;
 	// null = 未静音。
 	relationMutedInPresentationAt: number | null;
+	// 10d58：锚点身份是另一台设备的自述，所属实例核验不了。
+	isAnchorIdentityDeclaredByOtherKanbanInstanceUnverified: boolean;
+	// 10d58：认领时从来源设备导入的创始来源。
+	isImportedFromSourceKanbanInstanceAtClaim: boolean;
 }
 
 export interface WorkUnitRelationNeighborhoodVisibleSection {
@@ -116,23 +148,7 @@ export function areInterWorkUnitRelationWorkUnitReferencesSameWorkUnit(
 	left: InterWorkUnitRelationWorkUnitReference,
 	right: InterWorkUnitRelationWorkUnitReference,
 ): boolean {
-	if (left.workUnitType === "kanban_board_card" && right.workUnitType === "kanban_board_card") {
-		return (
-			left.workspaceId === right.workspaceId &&
-			left.taskId === right.taskId &&
-			left.taskIncarnationCreatedAtEpochMs === right.taskIncarnationCreatedAtEpochMs
-		);
-	}
-	if (
-		left.workUnitType === "kanban_unmanaged_standalone_agent_conversation_session" &&
-		right.workUnitType === "kanban_unmanaged_standalone_agent_conversation_session"
-	) {
-		return (
-			left.conversationSessionHostKanbanAgentId === right.conversationSessionHostKanbanAgentId &&
-			left.nativeConversationSessionId === right.nativeConversationSessionId
-		);
-	}
-	return false;
+	return areRecordedRelationEndpointWorkUnitReferencesSameWorkUnit(left, right);
 }
 
 function readLastPathSegmentOfRepositoryPath(workspaceRepositoryPath: string | null): string | null {
@@ -197,16 +213,59 @@ export function buildWorkUnitRelationNeighborPresentation(input: {
 	knownKanbanProjectByWorkspaceId: KnownKanbanProjectByWorkspaceIdForRelationNeighborhoodPanel;
 }): WorkUnitRelationNeighborPresentation {
 	const { neighborWorkUnit, neighborDisplayEntry } = input;
-	if (neighborWorkUnit.workUnitType === "kanban_unmanaged_standalone_agent_conversation_session") {
-		return {
-			neighborWorkUnitType: "kanban_unmanaged_standalone_agent_conversation_session",
-			neighborWorkUnitKey:
-				neighborDisplayEntry?.workUnitKey ??
-				`kanban_unmanaged_standalone_agent_conversation_session:${neighborWorkUnit.conversationSessionHostKanbanAgentId}:${neighborWorkUnit.nativeConversationSessionId}`,
-			neighborWorkUnitDisplayLabel:
-				neighborDisplayEntry?.workUnitDisplayLabel ??
-				`standalone ${neighborWorkUnit.conversationSessionHostKanbanAgentId} session ${neighborWorkUnit.nativeConversationSessionId}`,
-		};
+	switch (neighborWorkUnit.workUnitType) {
+		case "kanban_unmanaged_standalone_agent_conversation_session":
+			return {
+				neighborWorkUnitType: "kanban_unmanaged_standalone_agent_conversation_session",
+				neighborWorkUnitKey:
+					neighborDisplayEntry?.workUnitKey ??
+					buildRecordedRelationEndpointWorkUnitKeyForDisplay(neighborWorkUnit),
+				neighborWorkUnitDisplayLabel:
+					neighborDisplayEntry?.workUnitDisplayLabel ??
+					`standalone ${neighborWorkUnit.conversationSessionHostKanbanAgentId} session ${neighborWorkUnit.nativeConversationSessionId}`,
+			};
+		case "kanban_work_unit_on_other_kanban_instance": {
+			const owningKanbanInstanceDisplayName = neighborDisplayEntry?.owningKanbanInstanceDisplayName ?? null;
+			const qualifiedCard =
+				buildPeerQualifiedKanbanBoardCardReferenceOfWorkUnitOnOtherKanbanInstance(neighborWorkUnit);
+			return {
+				neighborWorkUnitType: "kanban_work_unit_on_other_kanban_instance",
+				neighborWorkUnitKey:
+					neighborDisplayEntry?.workUnitKey ??
+					buildRecordedRelationEndpointWorkUnitKeyForDisplay(neighborWorkUnit),
+				neighborWorkUnitDisplayLabel: describeWorkUnitOnOtherKanbanInstance(
+					neighborWorkUnit,
+					owningKanbanInstanceDisplayName,
+				),
+				owningPersistentKanbanInstanceId: neighborWorkUnit.owningPersistentKanbanInstanceId,
+				owningKanbanInstanceDisplayName: resolveOtherKanbanInstanceDisplayName(
+					neighborWorkUnit,
+					owningKanbanInstanceDisplayName,
+				),
+				neighborKanbanBoardCardOnOtherKanbanInstance: qualifiedCard
+					? {
+							workspaceId: qualifiedCard.workspaceId,
+							taskId: qualifiedCard.taskId,
+							taskIncarnationCreatedAtEpochMs: qualifiedCard.taskIncarnationCreatedAtEpochMs,
+						}
+					: null,
+				// 统一看板里列出了那台设备的这个项目（已配对）才能打开；否则只显示文字。
+				neighborOnOtherKanbanInstanceOpenAvailability: qualifiedCard
+					? resolveNeighborKanbanBoardCardOpenInProjectAvailability({
+							neighborKanbanBoardCardWorkspaceId: qualifiedCard.workspaceId,
+							neighborKanbanBoardCardPresenceOnBoardStatus: "on_kanban_board",
+							knownKanbanProjectByWorkspaceId: input.knownKanbanProjectByWorkspaceId,
+						})
+					: {
+							isNeighborKanbanBoardCardOpenable: false,
+							neighborKanbanBoardCardNotOpenableReason: "另一台设备上的独立会话，没有对应的任务卡片。",
+						},
+			};
+		}
+		case "kanban_board_card":
+			break;
+		default:
+			return assertNeverRecordedRelationEndpointWorkUnitType(neighborWorkUnit);
 	}
 	const kanbanBoardCardIdentity = neighborDisplayEntry?.kanbanBoardCardIdentity ?? null;
 	// 账本端点和 key 保留 canonical 身份；读卡、项目可用性和导航使用任务当前位置。
@@ -241,6 +300,21 @@ export function buildWorkUnitRelationNeighborPresentation(input: {
 			knownKanbanProjectByWorkspaceId: input.knownKanbanProjectByWorkspaceId,
 		}),
 	};
+}
+
+function describePanelSubjectSelfReferenceInSentence(
+	panelSubjectWorkUnit: InterWorkUnitRelationWorkUnitReference,
+): string {
+	switch (panelSubjectWorkUnit.workUnitType) {
+		case "kanban_board_card":
+			return "This task";
+		case "kanban_unmanaged_standalone_agent_conversation_session":
+			return "This standalone session";
+		case "kanban_work_unit_on_other_kanban_instance":
+			return "This work unit on another Kanban instance";
+		default:
+			return assertNeverRecordedRelationEndpointWorkUnitType(panelSubjectWorkUnit);
+	}
 }
 
 function readChangedKanbanBoardCardFieldNamesFromRelation(relation: RecordedInterWorkUnitRelation): string[] {
@@ -327,6 +401,7 @@ export function buildWorkUnitRelationNeighborhoodPanelPresentation(input: {
 			relationFirstEstablishedAt: relation.relationFirstEstablishedAt,
 			relationLastUpdatedAt: relation.relationLastUpdatedAt,
 			relationMutedInPresentationAt: relation.mutedInPresentationAt,
+			...readOtherKanbanInstanceRelationAnnotations(relation.recordedRelationKindSpecificAttributes),
 		};
 		// 静音只隐藏展示：移出常规分区与折叠计数，归进「已静音」组，用户仍能看见并取消静音。
 		if (relation.mutedInPresentationAt !== null) {
@@ -371,8 +446,7 @@ export function buildWorkUnitRelationNeighborhoodPanelPresentation(input: {
 		panelSubjectTaskTitle:
 			relationNeighborhoodSummary.subjectWorkUnit.kanbanBoardCardIdentity?.currentTitle ??
 			relationNeighborhoodSummary.subjectWorkUnit.workUnitDisplayLabel,
-		panelSubjectSelfReferenceInSentence:
-			panelSubjectWorkUnit.workUnitType === "kanban_board_card" ? "This task" : "This standalone session",
+		panelSubjectSelfReferenceInSentence: describePanelSubjectSelfReferenceInSentence(panelSubjectWorkUnit),
 		visibleSections,
 		collapsedCountGroups,
 		mutedInPresentationRelationSentences: [...mutedInPresentationRelationSentences].sort(

@@ -6,6 +6,10 @@ export enum LocalStorageKey {
 	CodexConfigurationChangeNoticeCollapsed = "codex-configuration-change-notice-collapsed",
 	CodexConfigurationUnconfirmedSourceObservationActions = "kanban.codex-configuration-unconfirmed-source-observation-actions.v1",
 	DailyWorkProgressSelectedWorkspace = "kanban.daily-work-progress-selected-workspace.v1",
+	// 日界线真相源在运行时 work-day-settings.json；这里只是首屏计算 dateKey 用的本地副本。
+	DailyWorkProgressWorkDayStartMinuteOfDay = "kanban.daily-work-progress-work-day-start-minute-of-day.v1",
+	DailyWorkProgressTokenUsageHeatmapMeasure = "kanban.daily-work-progress-token-usage-heatmap-measure.v1",
+	DailyWorkProgressTokenUsageWindow = "kanban.daily-work-progress-token-usage-window.v1",
 	TaskAutoReviewEnabled = "kanban.task-auto-review-enabled",
 	TaskAutoReviewMode = "kanban.task-auto-review-mode",
 	TaskEditDrafts = "kanban.task-edit-drafts.v1",

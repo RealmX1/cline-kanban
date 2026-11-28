@@ -46,7 +46,8 @@ import type {
 	ReadNativeAgentConversationActivityInput,
 } from "../../../src/agent-session-history/native-agent-conversation-activity-reader";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
-import { applySessionFacets } from "../../../src/core/session-activity";
+import { resolveQueuedPromptDispatchBlockReason } from "../../../src/core/queued-task-prompt-delivery-dispatch-eligibility";
+import { applySessionFacets, isNotifiableUserTurn, resolveSessionFacets } from "../../../src/core/session-activity";
 import { createNativeAgentConversationActivityObserver } from "../../../src/server/native-agent-conversation-activity-observer";
 import {
 	TASK_CHAT_INPUT_DELIVERY_WORST_CASE_SETTLEMENT_BUDGET_MS,
@@ -325,6 +326,51 @@ describe("session-manager · 原生提交接受与前置 hook 的时序", () => 
 			submittedPromptTextNormalization: "preserve_internal_whitespace",
 		});
 		expect(write).not.toHaveBeenCalled();
+	});
+	it("人工补投去重只看入队之后、未被 Kanban 回执认领的原生输入，并按近似 / 子串匹配", () => {
+		const manager = new TerminalSessionManager();
+		const taskId = "human-delivery-dedupe";
+		installFakeClaudeEntry(manager, taskId, {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "awaiting_review",
+			reviewReason: "hook",
+		});
+		const programmaticText =
+			"请吸收本机 main 的最新提交，然后按简化 RVF 的流程并行派两位审核者独立审核，整合发现后逐条核实并修复，最后归档审核结论并报告结果，遇到冲突先停下说明。";
+		const enqueuedAt = Date.now();
+		confirmCorrespondingNativeInput(manager, taskId, programmaticText, "before-enqueue", enqueuedAt - 1);
+		const find = () =>
+			manager.findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt(taskId, {
+				text: programmaticText,
+				acceptedNotBeforeMs: enqueuedAt,
+				runtimeSessionIncarnationId: `${taskId}-incarnation`,
+			});
+		expect(find()).toBeNull();
+		confirmCorrespondingNativeInput(
+			manager,
+			taskId,
+			`先看这条：\n${programmaticText}`,
+			"human-paste",
+			enqueuedAt + 10,
+		);
+		expect(find()).toMatchObject({ eventId: "human-paste", matchKind: "exact_substring" });
+		manager.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, "human-paste");
+		expect(find()).toBeNull();
+		confirmCorrespondingNativeInput(
+			manager,
+			taskId,
+			programmaticText.replace("最新提交", "最新的提交"),
+			"human-edited-paste",
+			enqueuedAt + 20,
+		);
+		expect(find()).toMatchObject({ eventId: "human-edited-paste", matchKind: "approximate_substring" });
+		expect(
+			manager.findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt(taskId, {
+				text: programmaticText,
+				acceptedNotBeforeMs: enqueuedAt,
+				runtimeSessionIncarnationId: "another-incarnation",
+			}),
+		).toBeNull();
 	});
 	it("旧 Codex hook 的有损摘要即使匹配实时单行消息，也等待历史唯一性核验", () => {
 		const manager = new TerminalSessionManager();
@@ -3388,5 +3434,169 @@ describe("session-manager · 程序化投递的诚实回执与取消", () => {
 		// ——后者正是为「让位重排不消耗补发预算」补的兜底，只按补发预算算会低估 5s。
 		// 摄入证据那 1.5s 必须单独计入：分离写之后，确认链是从**提交 CR 写入**才起算的。
 		expect(TASK_CHAT_INPUT_DELIVERY_WORST_CASE_SETTLEMENT_BUDGET_MS).toBe(196_500);
+	});
+});
+
+describe("session-manager · Claude 中断标记交还用户回合", () => {
+	const queuedHead = {
+		queueEntryId: "queued-after-interrupt",
+		taskId: "interrupt",
+		text: "排队等 agent 空闲的消息",
+		deliverTogetherWithNextQueuedEntry: false,
+		sourcePromptLibraryEntryId: null,
+		sourcePromptLibraryEntryTextSha256: null,
+		deliveryState: "queued" as const,
+		deliveryAttemptCount: 0,
+		lastAttemptedAt: null,
+		settledAt: null,
+		dispatchIdempotencyKey: null,
+		claimedForSessionIncarnationId: null,
+		claimedAtTurnSequence: null,
+		enqueuedAt: Date.now() - 1_000,
+		expiresAt: Date.now() + 3_600_000,
+		lastDeliveryFailureNote: null,
+		survivedRuntimeRestartAtEpochMs: null,
+		humanReconfirmedAfterRuntimeRestartAtEpochMs: null,
+	};
+	const blockReasonFor = (summary: RuntimeTaskSessionSummary | null) =>
+		resolveQueuedPromptDispatchBlockReason({
+			headEntry: { ...queuedHead, taskId: summary?.taskId ?? "interrupt" },
+			sessionSummary: summary,
+			hasPendingProgrammaticTaskChatInputDelivery: false,
+			nowEpochMs: Date.now(),
+		});
+
+	it.each([
+		{ label: "agent 回合", facets: { turnOwner: "agent", liveness: "live", userTurnKind: null }, state: "running" },
+		{
+			label: "计划评审模态",
+			facets: { turnOwner: "user", liveness: "live", userTurnKind: "plan_review" },
+			state: "awaiting_review",
+		},
+	])("$label 中按 Esc：交还用户回合（interrupted），不触发完成通知，Queue 门控放行", ({ facets, state }) => {
+		const manager = new TerminalSessionManager();
+		const taskId = `interrupt-${state}`;
+		const { entry } = installFakeClaudeEntry(manager, taskId, {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state,
+			reviewReason: state === "running" ? null : "hook",
+			facets,
+		});
+		expect(blockReasonFor(entry.summary)).not.toBeNull();
+		const result = manager.returnTurnToUserAfterClaudeCodeUserInterruption(taskId, {
+			runtimeSessionIncarnationId: `${taskId}-incarnation`,
+			nativeSessionId: `${taskId}-native`,
+			interruptedAtMs: Date.now(),
+		});
+		const after = resolveSessionFacets(entry.summary);
+		expect(result).not.toBeNull();
+		expect(after).toEqual({ turnOwner: "user", liveness: "live", userTurnKind: "interrupted" });
+		expect(entry.summary.reviewReason).toBe("hook");
+		expect(isNotifiableUserTurn(after)).toBe(false);
+		expect(blockReasonFor(entry.summary)).toBeNull();
+	});
+
+	it("中断之后已有新的 hook 时标记过时，不改回合；非 Claude 会话不处理", () => {
+		const manager = new TerminalSessionManager();
+		const taskId = "interrupt-stale";
+		const interruptedAtMs = Date.now() - 5_000;
+		const { entry } = installFakeClaudeEntry(manager, taskId, {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "running",
+			facets: { turnOwner: "agent", liveness: "live", userTurnKind: null },
+		});
+		entry.summary.lastHookAt = Date.now();
+		const reclaim = () =>
+			manager.returnTurnToUserAfterClaudeCodeUserInterruption(taskId, {
+				runtimeSessionIncarnationId: `${taskId}-incarnation`,
+				nativeSessionId: `${taskId}-native`,
+				interruptedAtMs,
+			});
+		expect(reclaim()).toBeNull();
+		expect(resolveSessionFacets(entry.summary).turnOwner).toBe("agent");
+		entry.summary.lastHookAt = null;
+		entry.summary.agentId = "codex";
+		expect(reclaim()).toBeNull();
+		expect(resolveSessionFacets(entry.summary).turnOwner).toBe("agent");
+	});
+});
+
+describe("session-manager · Claude 中断后唤醒转录读取与回合中途送达", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.clearAllTimers();
+		vi.useRealTimers();
+	});
+
+	it("Claude 的 agent 回合中有人按键后分两拍请求转录读取；Codex 与空闲回合不请求", async () => {
+		const manager = new TerminalSessionManager();
+		const probes: string[] = [];
+		manager.onClaudeCodeUserInterruptionProbeRequested((summary) => probes.push(summary.taskId));
+		installFakeClaudeEntry(manager, "probe-claude", {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "running",
+			facets: { turnOwner: "agent", liveness: "live", userTurnKind: null },
+		});
+		const { entry: codexEntry } = installFakeClaudeEntry(manager, "probe-codex", {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "running",
+			facets: { turnOwner: "agent", liveness: "live", userTurnKind: null },
+		});
+		codexEntry.summary.agentId = "codex";
+		installFakeClaudeEntry(manager, "probe-idle", {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "awaiting_review",
+			reviewReason: "hook",
+		});
+		for (const taskId of ["probe-claude", "probe-codex", "probe-idle"])
+			manager.writeInput(taskId, Buffer.from("\u001b"));
+		await vi.advanceTimersByTimeAsync(1_500);
+		expect(probes).toEqual(["probe-claude"]);
+		await vi.advanceTimersByTimeAsync(4_500);
+		expect(probes).toEqual(["probe-claude", "probe-claude"]);
+	});
+
+	it("Claude 的 queued_command 证明接收时 agent 正在回合中：实时回执结算为排在当前回合之后送达", async () => {
+		const manager = new TerminalSessionManager();
+		const taskId = "queued-command-live-receipt";
+		installFakeClaudeEntry(manager, taskId, {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "awaiting_review",
+			reviewReason: "hook",
+		});
+		const outcomes: { status: string; reason: string | null }[] = [];
+		manager.submitTaskChatInputWhenReady(taskId, "回合中途投递", {
+			idempotencyKey: "queued-command",
+			onDeliveryOutcome: (outcome) => outcomes.push(outcome),
+		});
+		await vi.advanceTimersByTimeAsync(SETTLE_MS + PASTE_INGESTION_MAX_WAIT_MS);
+		confirmCorrespondingNativeInput(manager, taskId, "回合中途投递", "queued-command-event", Date.now(), true);
+		await vi.advanceTimersByTimeAsync(SUBMIT_CONFIRM_DELAY_MS);
+		expect(outcomes).toEqual([{ status: "delivered_queued_behind_active_agent_turn", reason: null }]);
+	});
+
+	it("人工补投去重排除与其他 Kanban 投递全文相同的原生输入", () => {
+		const manager = new TerminalSessionManager();
+		const taskId = "dedupe-excludes-kanban-text";
+		installFakeClaudeEntry(manager, taskId, {
+			mirrorSnapshot: CLAUDE_READY_PROMPT,
+			state: "awaiting_review",
+			reviewReason: "hook",
+		});
+		const text =
+			"协作通知：请按简化 RVF 的流程并行派两位审核者独立审核，整合发现后逐条核实并修复，最后归档审核结论并报告结果。轮次一。";
+		const enqueuedAt = Date.now();
+		confirmCorrespondingNativeInput(manager, taskId, text.replace("轮次一", "轮次二"), "kanban-b", enqueuedAt + 5);
+		const find = (otherKanbanDeliveryTexts: string[]) =>
+			manager.findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt(taskId, {
+				text,
+				acceptedNotBeforeMs: enqueuedAt,
+				runtimeSessionIncarnationId: `${taskId}-incarnation`,
+				otherKanbanDeliveryTexts,
+			});
+		expect(find([])).not.toBeNull();
+		expect(find([text.replace("轮次一", "轮次二")])).toBeNull();
 	});
 });

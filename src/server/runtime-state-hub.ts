@@ -102,6 +102,7 @@ import {
 } from "../trpc/task-card-action-api";
 import { createAgentSessionResponseGenerationStopObserver } from "./agent-session-response-generation-stop-observer";
 import { readCodexReplacedQuestionSelectorEvidence } from "./codex-user-question-transcript-reconciliation";
+import { confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance } from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
 import { createNativeAgentConversationActivityObserver } from "./native-agent-conversation-activity-observer";
 import {
 	type PeerKanbanInstanceRuntimeStateSource,
@@ -142,7 +143,10 @@ export interface CreateRuntimeStateHubDependencies {
 
 export interface RuntimeStateHub {
 	broadcastSystemLoadAndRuntimeStatusUpdated: (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot) => void;
-	broadcastDailyWorkProgressStatisticsUpdated?: (revision: number) => void;
+	broadcastDailyWorkProgressStatisticsUpdated?: (
+		revision: number,
+		changedParts?: Array<"progress" | "token_usage">,
+	) => void;
 	attachTaskVisualizationArtifactService?: (service: TaskVisualizationArtifactService) => void;
 	broadcastTaskVisualizationArtifactsUpdated?: (workspaceId: string, taskId: string) => void;
 	registerAgentConversationInputAcceptedListener?: (
@@ -232,6 +236,9 @@ export interface QueuedTaskPromptDeliveryDispatchObserver {
 	observeTaskSessionSummary(workspaceId: string, summary: RuntimeTaskSessionSummary): void;
 	forgetWorkspace(workspaceId: string): void;
 }
+
+// 迟到改判的尝试时刻：立即一次；实时回执可能尚未把失败写盘（15 秒确认窗口边界），20 秒后再试一次。
+const LATE_NATIVE_ACCEPTANCE_CONFIRMATION_ATTEMPT_DELAYS_MS = [0, 20_000] as const;
 
 export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): RuntimeStateHub {
 	const broadcastCostRecorder =
@@ -373,6 +380,32 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				nativeAgentResponseAcceptedUserInputEventId: observation.nativeAgentResponseAcceptedUserInputEventId,
 			});
 		},
+		onClaudeCodeUserInterruptionObserved: (observation, marker) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.returnTurnToUserAfterClaudeCodeUserInterruption?.(observation.conversationSessionId, {
+					runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
+					nativeSessionId: observation.nativeSessionId,
+					interruptedAtMs: marker.observedAtMs,
+				});
+		},
+		onAcceptedUserInputsAlreadyPresentWhenActivityBaselineWasEstablished: (
+			observation,
+			acceptedUserInputs,
+			baselineCoversWholeIncarnation,
+		) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished?.(
+					observation.conversationSessionId,
+					{
+						runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
+						nativeSessionId: observation.nativeSessionId,
+						acceptedUserInputs,
+						baselineCoversWholeIncarnation,
+					},
+				);
+		},
 		onPromptSubmissionAcceptanceReconciliation: (sessionId, workspaceId, result) => {
 			terminalManagersByWorkspaceId
 				.get(workspaceId)
@@ -427,6 +460,55 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					summary: confirmed,
 					submittedPromptText: observation.submittedPromptText,
 				});
+			const acceptedEventId = observation.eventId;
+			const acceptedRuntimeSessionIncarnationId = observation.runtimeSessionIncarnationId;
+			if (
+				confirmed &&
+				observation.submittedPromptText !== undefined &&
+				// manager 不提供归属判断（例如只实现部分接口的测试替身）时不做迟到改判。
+				manager.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt?.(
+					observation.conversationSessionId,
+					acceptedEventId,
+				) === false
+			)
+				// 迟到证据改判不阻塞观察器：失败只少一次改判，不影响已应用的接受边沿。接受事件可能早于实时回执把
+				// 失败写盘（15 秒确认窗口的边界），那时还选不到条目；稍后再试一次，覆盖这个窄窗口。
+				void (async () => {
+					const lateAcceptance = {
+						workspaceId: observation.workspaceId,
+						conversationSessionId: observation.conversationSessionId,
+						runtimeSessionIncarnationId: acceptedRuntimeSessionIncarnationId,
+						nativeSessionId: observation.nativeSessionId,
+						acceptedAtMs: observation.observedAtMs,
+						submittedPromptText: observation.submittedPromptText ?? "",
+						// 只有 Claude 的排队输入（queued_command）以此表示「排在当前回合之后」；其他 agent 语义不同。
+						acceptedNativeAgentTurnIsInProgress:
+							before.agentId === "claude" ? observation.acceptedNativeAgentTurnIsInProgress : undefined,
+					};
+					for (const delayMs of LATE_NATIVE_ACCEPTANCE_CONFIRMATION_ATTEMPT_DELAYS_MS) {
+						if (delayMs > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs).unref?.());
+						if (
+							manager.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt?.(
+								observation.conversationSessionId,
+								acceptedEventId,
+							)
+						)
+							return;
+						const lateConfirmedEntry =
+							await confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance(lateAcceptance);
+						if (lateConfirmedEntry) {
+							manager.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt?.(
+								observation.conversationSessionId,
+								acceptedEventId,
+							);
+							return;
+						}
+					}
+				})().catch((error: unknown) =>
+					logAgentSessionRetentionWarning(
+						`late-native-acceptance-confirmation-failed workspaceId=${observation.workspaceId} taskId=${observation.conversationSessionId} reason=${error instanceof Error ? error.message : String(error)}`,
+					),
+				);
 			return confirmed !== null;
 		},
 		onReadFailed: (error, context) =>
@@ -2062,15 +2144,28 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					manager,
 				);
 			}
-			terminalSummaryUnsubscribeByWorkspaceId.set(workspaceId, unsubscribe);
+			// Claude 中断不发 hook：按键后的读取请求走与 summary 广播相同的观察入口（判据仍是转录中断标记）。
+			const unsubscribeInterruptionProbe = manager.onClaudeCodeUserInterruptionProbeRequested?.((summary) => {
+				void nativeActivityObserver.observeTaskSessionSummary(workspaceId, summary, () =>
+					manager.getSummary(summary.taskId),
+				);
+			});
+			terminalSummaryUnsubscribeByWorkspaceId.set(workspaceId, () => {
+				unsubscribe();
+				unsubscribeInterruptionProbe?.();
+			});
 		},
 		trackAcpTaskSessionService: (workspaceId, workspacePath, service) => {
 			trackConversationTaskSessionService(workspaceId, workspacePath, service, "acp");
 		},
 		broadcastTaskChatMessage,
-		broadcastDailyWorkProgressStatisticsUpdated: (revision) => {
+		broadcastDailyWorkProgressStatisticsUpdated: (revision, changedParts) => {
 			for (const client of runtimeStateClients)
-				sendRuntimeStateMessage(client, { type: "daily_work_progress_statistics_updated", revision });
+				sendRuntimeStateMessage(client, {
+					type: "daily_work_progress_statistics_updated",
+					revision,
+					...(changedParts ? { changedParts } : {}),
+				});
 		},
 		broadcastTaskLookupConversationUpdated: (conversationId, revision) => {
 			for (const client of runtimeStateClients)

@@ -34,6 +34,14 @@ export type QueuedProgrammaticInjectionLedgerUpdate =
 			taskId: string;
 			injectionLedgerIdempotencyKey: string;
 			passedAtEpochMs: number;
+	  }
+	| {
+			// 「可能已送达」的失败被迟到的原生接受证据改判为送达；账本写点自带原因守卫并保留原失败回执。
+			kind: "record_late_confirmed_terminal_delivery_outcome";
+			taskId: string;
+			injectionLedgerIdempotencyKey: string;
+			receipt: InjectionLedgerTerminalDeliveryReceipt;
+			confirmedAtEpochMs: number;
 	  };
 
 function isQueueEntryStateTerminal(state: QueuedTaskPromptDeliveryEntry["deliveryState"]): boolean {
@@ -125,10 +133,43 @@ export function collectInjectionLedgerUpdatesForQueueSnapshotTransition(
 	const afterIndex = indexEntriesByTaskAndQueueEntryId(after);
 	for (const [key, afterEntry] of afterIndex) {
 		const link = afterEntry.programmaticInjectionLedgerReceiptLink ?? null;
+		const beforeEntry = beforeIndex.get(key) ?? null;
+		// 迟到改判对两类有账本记录的条目都要同步：空闲门控排队（link）与即时 task message（injectionLedgerReference，
+		// 其账本由发送出口一次写定，没有别的路径能把改判带过去）。
+		const lateConfirmedAtEpochMs = afterEntry.managedDelivery?.recoveredTerminalReceiptAtEpochMs;
+		const reference = afterEntry.managedDelivery?.injectionLedgerReference;
+		const lateConfirmedReceipt = link
+			? resolveInjectionLedgerReceiptForSettledProgrammaticInjection(afterEntry)
+			: (afterEntry.managedDelivery?.terminalDeliveryReceipt ?? null);
+		const lateConfirmationLedgerTarget = link
+			? {
+					taskId: link.injectionLedgerTaskId ?? afterEntry.taskId,
+					idempotencyKey: link.injectionLedgerIdempotencyKey,
+				}
+			: reference
+				? { taskId: reference.taskId, idempotencyKey: reference.idempotencyKey }
+				: null;
+		if (
+			lateConfirmationLedgerTarget !== null &&
+			lateConfirmedReceipt !== null &&
+			lateConfirmedReceipt.status !== "delivery_failed" &&
+			beforeEntry?.deliveryState === "settled_failed" &&
+			afterEntry.deliveryState === "settled_delivered" &&
+			lateConfirmedAtEpochMs !== undefined &&
+			lateConfirmedAtEpochMs !== beforeEntry.managedDelivery?.recoveredTerminalReceiptAtEpochMs
+		) {
+			updates.push({
+				kind: "record_late_confirmed_terminal_delivery_outcome",
+				taskId: lateConfirmationLedgerTarget.taskId,
+				injectionLedgerIdempotencyKey: lateConfirmationLedgerTarget.idempotencyKey,
+				receipt: lateConfirmedReceipt,
+				confirmedAtEpochMs: lateConfirmedAtEpochMs,
+			});
+			continue;
+		}
 		if (link === null) {
 			continue;
 		}
-		const beforeEntry = beforeIndex.get(key) ?? null;
 		const receipt = resolveInjectionLedgerReceiptForSettledProgrammaticInjection(afterEntry);
 		if (receipt !== null && (beforeEntry === null || !isQueueEntryStateTerminal(beforeEntry.deliveryState))) {
 			updates.push({

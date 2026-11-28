@@ -72,6 +72,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	WorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../core/api-contract";
+import { normalizePromptTextForUsageMatching } from "../core/prompt-draft-user-prompt-matching";
 import {
 	buildAgentResponseGenerationStopEdgeDedupeKey,
 	buildAgentResponseGenerationStopEventIdentity,
@@ -144,6 +145,18 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 	getTaskSessionSummary: (workspaceId: string, taskId: string) => RuntimeTaskSessionSummary | null;
 	// 仅 PTY 有意义；没有终端会话的 task 恒返回 false。
 	hasPendingProgrammaticTaskChatInputDelivery: (workspaceId: string, taskId: string) => boolean;
+	// 人工补投去重（见 isQueuedProgrammaticPromptEligibleForHumanDeliveryDedupe）：入队之后同一会话里已由人工送达的
+	// 同一内容。缺省（单测或无终端会话）时不去重。
+	findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt?: (
+		workspaceId: string,
+		taskId: string,
+		input: {
+			text: string;
+			acceptedNotBeforeMs: number;
+			runtimeSessionIncarnationId: string;
+			otherKanbanDeliveryTexts: readonly string[];
+		},
+	) => NonNullable<QueuedTaskPromptDeliverySettlement["matchedHumanNativeInput"]> | null;
 	resolveWorkspaceScope: (workspaceId: string) => RuntimeTrpcWorkspaceScope | null;
 	// 既有三 transport 统一发送出口。observer 只在 PTY 分支返回 accepted_pending_submit_confirmation 时
 	// 才会被调用，且恰好一次。
@@ -217,6 +230,20 @@ export interface QueuedTaskPromptDeliveryDispatcher {
 	stop(): void;
 	// 测试用：等所有已排上的出队尝试与投影广播落定。
 	whenIdle(): Promise<void>;
+}
+
+// 去重只针对程序化长消息（用户决定）：短消息（「继续」「好的」）重复出现是正常对话，不能据此吞掉投递。
+const MINIMUM_PROGRAMMATIC_PROMPT_NORMALIZED_CHARACTER_COUNT_FOR_HUMAN_DELIVERY_DEDUPE = 80;
+
+function isQueuedProgrammaticPromptEligibleForHumanDeliveryDedupe(entry: QueuedTaskPromptDeliveryEntry): boolean {
+	return (
+		// 要求独立原生回合的条目必须作为一次独立回合送达，人工粘贴不能替代它。
+		!entry.requiredNativeIndependentUserTurnSessionId &&
+		(entry.programmaticInjectionLedgerReceiptLink != null ||
+			entry.managedDelivery?.messageType === "programmatic_injection") &&
+		normalizePromptTextForUsageMatching(entry.text).length >=
+			MINIMUM_PROGRAMMATIC_PROMPT_NORMALIZED_CHARACTER_COUNT_FOR_HUMAN_DELIVERY_DEDUPE
+	);
 }
 
 function buildTaskKey(workspaceId: string, taskId: string): string {
@@ -755,6 +782,43 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 		await commitSnapshotAndBroadcast(workspaceId, claimed.snapshot);
 
+		// 人工补投去重：门控卡住期间人可能已经手动粘贴过同一段话（ad16b 实测重复）。认领之后、一个字节都没写之前
+		// 比对，命中就记为「已由人工送达」，不再发送；只看程序化长消息，人排条目与即时消息不受影响。
+		const humanDelivery =
+			claimed.claimedEntries.length === 1 &&
+			claimedHead &&
+			isQueuedProgrammaticPromptEligibleForHumanDeliveryDedupe(claimedHead)
+				? deps.findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt?.(workspaceId, taskId, {
+						text: claimedHead.text,
+						acceptedNotBeforeMs: claimedHead.enqueuedAt,
+						runtimeSessionIncarnationId: sessionIncarnationId,
+						otherKanbanDeliveryTexts: (claimed.snapshot.entriesByTaskId[taskId] ?? [])
+							.filter(
+								(entry) =>
+									entry.queueEntryId !== claimedHead.queueEntryId &&
+									entry.lastAttemptedAt !== null &&
+									entry.lastAttemptedAt >= claimedHead.enqueuedAt,
+							)
+							.map((entry) => entry.text),
+					})
+				: null;
+		if (humanDelivery) {
+			await settleHandedOffRun(workspaceId, taskId, claimedQueueEntryIds, {
+				outcome: "delivered",
+				failureNote: null,
+				terminalDeliveryReceiptForInjectionLedger: {
+					status: "delivered_and_submit_confirmed",
+					reason: null,
+					// 账本没有专门的字段；说明随回执写进 detail，调用方据此分辨「人工已送达、Kanban 未再发」。
+					failureNote: `已由同会话里的人工输入送达（${humanDelivery.matchKind}），Kanban 未再次发送。`,
+				},
+				matchedHumanNativeInput: humanDelivery,
+			});
+			// 什么都没写进终端，这一轮仍可交出下一条。
+			requestDispatchAttempt(workspaceId, taskId);
+			return;
+		}
+
 		// 认领之后、send 之前的陈旧复核：重读 summary，认领说的还是不是这个活体的这一轮、门控是否仍放行。
 		const summaryAtSend = deps.getTaskSessionSummary(workspaceId, taskId);
 		const scope = deps.resolveWorkspaceScope(workspaceId);
@@ -1045,9 +1109,14 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 		const headBlockReason = resolveBlockReasonForEntry(workspaceId, head, summary);
-		if (lastObservedHeadBlockReasonByTaskKey.get(taskKey) !== headBlockReason) {
+		const previousHeadBlockReason = lastObservedHeadBlockReasonByTaskKey.get(taskKey);
+		if (previousHeadBlockReason !== headBlockReason) {
 			lastObservedHeadBlockReasonByTaskKey.set(taskKey, headBlockReason);
 			scheduleProjectionRebroadcast(workspaceId);
+			// 同一用户回合内阻塞解除（例：Claude 中断后模态待答被交还为普通用户回合）没有新的停止边沿，
+			// 这里补一次出队尝试，不必等兜底巡检；「一轮至多交出一次」仍由 runDispatchAttempt 把关。
+			// 上一次没有观察记录（例：入队时就已阻塞、阻塞原因从未在这里记下）同样算「刚解除」；重复请求会合并。
+			if (headBlockReason === null) requestDispatchAttempt(workspaceId, summary.taskId);
 		}
 	};
 

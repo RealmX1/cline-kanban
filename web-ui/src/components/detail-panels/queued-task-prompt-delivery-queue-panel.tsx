@@ -35,7 +35,10 @@ import { Tooltip } from "@/components/ui/tooltip";
 import type { QueuedTaskPromptDeliveryQueueController } from "@/hooks/use-queued-task-prompt-delivery-queue-controller";
 import type { QueuedTaskPromptDeliveryDebugReference } from "@/runtime/queued-task-prompt-delivery-debug-reference";
 import {
+	describeQueuedTaskPromptDeliveryLateConfirmation,
+	describeQueuedTaskPromptDeliveryMatchedHumanDelivery,
 	describeQueuedTaskPromptDeliveryStatusChip,
+	describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation,
 	describeQueuedTaskPromptDispatchBlockReason,
 	describeTaskPromptDeliveryMessageType,
 	isQueuedTaskPromptDeliveryInFlight,
@@ -43,7 +46,10 @@ import {
 	isTaskPromptDeliveryWaitingForAgentTurn,
 	type QueuedTaskPromptDeliveryStatusChipTone,
 } from "@/runtime/queued-task-prompt-delivery-status-wording";
-import type { RuntimeQueuedTaskPromptDeliveryProjection } from "@/runtime/types";
+import type {
+	RuntimeQueuedTaskPromptDeliveryProjection,
+	RuntimeTaskPromptDeliveryHistoryResponse,
+} from "@/runtime/types";
 import { useDocumentEvent, useInterval } from "@/utils/react-use";
 import { writeTextToSystemClipboardWithInsecureContextFallback } from "@/utils/write-text-to-system-clipboard-with-insecure-context-fallback";
 
@@ -647,6 +653,10 @@ function SettledQueuedPromptRow({
 	nowEpochMs: number;
 	controller: QueuedTaskPromptDeliveryQueueController;
 }): React.ReactElement {
+	const canRequeue =
+		(projection.deliveryState === "settled_failed" ||
+			(projection.deliveryState === "settled_delivered" && projection.managedDelivery?.matchedHumanNativeInput)) &&
+		isTaskPromptDeliveryWaitingForAgentTurn(projection);
 	return (
 		<div
 			data-queued-prompt-entry-id={projection.queueEntryId}
@@ -659,7 +669,7 @@ function SettledQueuedPromptRow({
 					尝试次数：{projection.deliveryAttemptCount}
 				</span>
 				<div className="ml-auto flex items-center gap-0.5">
-					{projection.deliveryState === "settled_failed" && isTaskPromptDeliveryWaitingForAgentTurn(projection) ? (
+					{canRequeue ? (
 						<Tooltip
 							content={
 								isProgrammaticInjectionProjection(projection)
@@ -696,8 +706,31 @@ function SettledQueuedPromptRow({
 				projection={projection}
 				fetchDebugReference={controller.fetchDebugReference}
 			/>
-			{projection.deliveryState === "settled_failed" && projection.lastDeliveryFailureNote ? (
+			<QueuedPromptOutcomeNotes projection={projection} />
+		</div>
+	);
+}
+
+// 终态条目的结果说明（最近结果与更早的历史共用）：未确认送达用 warning 色说明「先查会话、不要直接重发」，
+// 确定没送达才用红色。
+function QueuedPromptOutcomeNotes({
+	projection,
+}: {
+	projection: RuntimeQueuedTaskPromptDeliveryProjection;
+}): React.ReactElement {
+	const unconfirmedOutcomeExplanation = describeQueuedTaskPromptDeliveryUnconfirmedOutcomeExplanation(projection);
+	const lateConfirmation =
+		describeQueuedTaskPromptDeliveryMatchedHumanDelivery(projection) ??
+		describeQueuedTaskPromptDeliveryLateConfirmation(projection);
+	return (
+		<>
+			{unconfirmedOutcomeExplanation ? (
+				<p className="mt-1 text-[11px] leading-4 text-status-orange">{unconfirmedOutcomeExplanation}</p>
+			) : projection.deliveryState === "settled_failed" && projection.lastDeliveryFailureNote ? (
 				<p className="mt-1 text-[11px] leading-4 text-status-red">{projection.lastDeliveryFailureNote}</p>
+			) : null}
+			{lateConfirmation ? (
+				<p className="mt-1 text-[11px] leading-4 text-text-secondary">{lateConfirmation}</p>
 			) : null}
 			{projection.deliveryState === "cancelled" &&
 			projection.lastDeliveryFailureNote &&
@@ -708,6 +741,125 @@ function SettledQueuedPromptRow({
 				<p className="mt-1 text-[11px] leading-4 text-text-tertiary">
 					The agent never became idle before the automation's deadline, so it was not sent.
 				</p>
+			) : null}
+		</>
+	);
+}
+
+const HISTORY_ARCHIVE_REASON_WORDING: Record<
+	RuntimeTaskPromptDeliveryHistoryResponse["entries"][number]["archiveReason"],
+	string
+> = {
+	retention_window_elapsed: "超过 24 小时移入历史",
+	capacity_overflow: "超出列表上限移入历史",
+	dismissed: "从列表移除后保留",
+	discarded_with_task: "随任务离开看板保留",
+};
+
+type QueuedTaskPromptDeliveryHistoryState =
+	| { status: "idle" }
+	| { status: "loading"; entries: RuntimeTaskPromptDeliveryHistoryResponse["entries"] }
+	| {
+			status: "loaded";
+			entries: RuntimeTaskPromptDeliveryHistoryResponse["entries"];
+			nextCursor: RuntimeTaskPromptDeliveryHistoryResponse["nextCursor"];
+	  }
+	| { status: "failed"; entries: RuntimeTaskPromptDeliveryHistoryResponse["entries"]; error: string };
+
+// 已离开热文件的长期历史：默认折叠，展开时才读取，可继续加载更早的记录。只读，不提供重排或移除。
+function QueuedTaskPromptDeliveryHistorySection({
+	fetchHistoryPage,
+	nowEpochMs,
+}: {
+	fetchHistoryPage: NonNullable<QueuedTaskPromptDeliveryQueueController["fetchHistoryPage"]>;
+	nowEpochMs: number;
+}): React.ReactElement {
+	const [isExpanded, setIsExpanded] = useState(false);
+	const [history, setHistory] = useState<QueuedTaskPromptDeliveryHistoryState>({ status: "idle" });
+	// 读取函数随 workspace / 会话换新：切换后丢弃旧列表、旧游标和在途请求的结果，不把上一会话的记录显示在这里。
+	const currentFetchHistoryPageRef = useRef(fetchHistoryPage);
+	useEffect(() => {
+		if (currentFetchHistoryPageRef.current === fetchHistoryPage) return;
+		currentFetchHistoryPageRef.current = fetchHistoryPage;
+		setIsExpanded(false);
+		setHistory({ status: "idle" });
+	}, [fetchHistoryPage]);
+	const loadPage = async (
+		cursor: RuntimeTaskPromptDeliveryHistoryResponse["nextCursor"],
+		previous: RuntimeTaskPromptDeliveryHistoryResponse["entries"],
+	) => {
+		setHistory({ status: "loading", entries: previous });
+		const requestedWith = fetchHistoryPage;
+		const response = await requestedWith(cursor);
+		if (currentFetchHistoryPageRef.current !== requestedWith) return;
+		setHistory(
+			response.ok
+				? { status: "loaded", entries: [...previous, ...response.entries], nextCursor: response.nextCursor }
+				: { status: "failed", entries: previous, error: response.error ?? "读取失败" },
+		);
+	};
+	const toggle = () => {
+		const willExpand = !isExpanded;
+		setIsExpanded(willExpand);
+		if (willExpand && history.status === "idle") void loadPage(null, []);
+	};
+	const entries = history.status === "idle" ? [] : history.entries;
+	return (
+		<div className="mt-3 flex flex-col gap-1">
+			<button
+				type="button"
+				className="flex items-center gap-1 px-1 text-left text-[11px] font-medium uppercase tracking-wide text-text-tertiary hover:text-text-secondary"
+				aria-expanded={isExpanded}
+				onClick={toggle}
+			>
+				{isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+				更早的投递记录
+			</button>
+			{isExpanded ? (
+				<>
+					{entries.map(({ projection, archiveReason, text }) => (
+						<div
+							key={projection.queueEntryId}
+							data-queued-prompt-history-entry-id={projection.queueEntryId}
+							className="rounded-md border border-border bg-surface-1 px-2 py-1.5"
+						>
+							<div className="mb-1 flex flex-wrap items-center gap-1.5">
+								<QueuedPromptStatusChip projection={projection} />
+								<QueuedPromptSourceBadge projection={projection} />
+								<span className="text-[11px] leading-4 text-text-tertiary">
+									{HISTORY_ARCHIVE_REASON_WORDING[archiveReason]}
+								</span>
+							</div>
+							<QueuedPromptTextPreviewAndFullTextCopy projection={projection} fetchFullText={async () => text} />
+							<QueuedPromptDeliveryMetadata projection={projection} nowEpochMs={nowEpochMs} />
+							<QueuedPromptOutcomeNotes projection={projection} />
+						</div>
+					))}
+					{history.status === "loading" ? (
+						<span className="px-1 text-[11px] text-text-tertiary">正在读取…</span>
+					) : null}
+					{history.status === "failed" ? (
+						<div className="flex items-center gap-1.5 px-1 text-[11px] text-status-orange">
+							<span>读取更早的记录失败：{history.error}</span>
+							<Button variant="ghost" size="xs" onClick={() => void loadPage(null, [])}>
+								重试
+							</Button>
+						</div>
+					) : null}
+					{history.status === "loaded" && entries.length === 0 ? (
+						<span className="px-1 text-[11px] text-text-tertiary">没有更早的投递记录。</span>
+					) : null}
+					{history.status === "loaded" && history.nextCursor ? (
+						<Button
+							variant="ghost"
+							size="xs"
+							className="self-start"
+							onClick={() => void loadPage(history.nextCursor, history.entries)}
+						>
+							加载更多
+						</Button>
+					) : null}
+				</>
 			) : null}
 		</div>
 	);
@@ -928,6 +1080,12 @@ export function QueuedTaskPromptDeliveryQueuePanel({
 							/>
 						))}
 					</div>
+				) : null}
+				{controller.fetchHistoryPage ? (
+					<QueuedTaskPromptDeliveryHistorySection
+						fetchHistoryPage={controller.fetchHistoryPage}
+						nowEpochMs={nowEpochMs}
+					/>
 				) : null}
 			</div>
 		</div>

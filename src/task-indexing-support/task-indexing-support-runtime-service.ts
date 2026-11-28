@@ -60,8 +60,10 @@ export function createTaskIndexingSupportRuntimeService(deps: TaskIndexingSuppor
 			includeRecapSources,
 			listLiveSessionSummaries: deps.listLiveSessionSummaries,
 		});
-	const systemIntent = (kind: string) =>
-		buildTaskMutationIntentForKanbanRuntimeSystemComponent(kind, SUPPORT_COMPONENT_NAME);
+	const systemIntent = (
+		kind: string,
+		options: Parameters<typeof buildTaskMutationIntentForKanbanRuntimeSystemComponent>[2] = {},
+	) => buildTaskMutationIntentForKanbanRuntimeSystemComponent(kind, SUPPORT_COMPONENT_NAME, options);
 	const appendRelatedFinding = async (
 		scope: RuntimeTrpcWorkspaceScope,
 		input: {
@@ -132,7 +134,10 @@ export function createTaskIndexingSupportRuntimeService(deps: TaskIndexingSuppor
 					const config = await deps.loadScopedRuntimeConfig(scope);
 					const result = await mutateWorkspaceState(
 						scope.workspacePath,
-						systemIntent("task_indexing_support_incoming_work_item_backlog_task_created"),
+						// 按来源任务的请求代建：创始来源的派生来源就是它。
+						systemIntent("task_indexing_support_incoming_work_item_backlog_task_created", {
+							onBehalfOfInitiatingWorkUnit: item.source_task ?? null,
+						}),
 						(state) => {
 							const existing = state.board.columns
 								.flatMap((column) => column.cards)

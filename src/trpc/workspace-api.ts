@@ -741,12 +741,11 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				throw new TRPCError({ code: "BAD_REQUEST", message: "Task prompt is required." });
 			}
 			const runtimeConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
-			const taskMutationIntentWithResolvedActor =
-				await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
-					taskMutationIntentKind: "runtime_trpc_add_backlog_task",
-					kanbanRequestOriginActorEvidence,
-					kanbanActorResolutionLookups: deps.kanbanActorResolutionLookups,
-				});
+			const resolvedTaskMutationIntent = await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
+				taskMutationIntentKind: "runtime_trpc_add_backlog_task",
+				kanbanRequestOriginActorEvidence,
+				kanbanActorResolutionLookups: deps.kanbanActorResolutionLookups,
+			});
 			// Reuses the exact `kanban task create` core pipeline: atomic locked
 			// load→mutate→save via mutateWorkspaceState + the pure addTaskToColumn. baseRef is
 			// resolved server-side from the workspace's git state (same rule as the CLI).
@@ -761,6 +760,21 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				await allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable({
 					requestingWorkspaceId: workspaceScope.workspaceId,
 				});
+			// 10d58：页面带了发起方标注时按逐卡标注细化行动者（与整板保存、建卡确认同一套规则：只在 nonce 已校验时生效）。
+			// 标注要配上 taskId，所以只在 id 已由登记簿分配时才带。
+			const taskMutationIntentWithResolvedActor =
+				input.boardMutationInitiatorOfNewBacklogTaskCard && allocatedTaskIdForNewBacklogTaskCard !== null
+					? {
+							...resolvedTaskMutationIntent,
+							webUiBoardMutationInitiatorAnnotationsForTaskMutationEventCapture: [
+								{
+									taskId: allocatedTaskIdForNewBacklogTaskCard,
+									annotatedBoardMutationKind: "task_card_created_on_board" as const,
+									boardMutationInitiator: input.boardMutationInitiatorOfNewBacklogTaskCard,
+								},
+							],
+						}
+					: resolvedTaskMutationIntent;
 			const mutationResponse = await mutateWorkspaceState(
 				workspaceScope.workspacePath,
 				taskMutationIntentWithResolvedActor,

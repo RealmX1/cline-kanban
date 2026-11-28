@@ -88,4 +88,8 @@ export const RELATION_GRAPH_LABELS: Record<string, string> = {
 	interaction_requirements_amended_by: "需求由其修订",
 	interaction_execution_configuration_changed_by: "配置由其修改",
 	interaction_board_lifecycle_transitioned_by: "状态由其迁移",
+	// 10d58：跨设备来源的标注（不是关系种类，记录型关系专有属性上的标记）。
+	work_unit_on_other_kanban_instance: "跨设备",
+	anchor_identity_declared_by_other_kanban_instance_unverified: "对方设备自述，未核实",
+	creation_origin_imported_from_source_kanban_instance_at_claim: "认领导入",
 };

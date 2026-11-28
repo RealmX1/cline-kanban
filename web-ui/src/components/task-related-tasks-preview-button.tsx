@@ -3,8 +3,9 @@ import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-w
 import type {
 	DirectlyRelatedTaskPreviewEntry,
 	DirectlyRelatedTaskRelationSummary,
+	GetDirectlyRelatedTaskPreviewPageResponse,
 } from "@runtime-work-unit-relation-read-api-contract";
-import { Eye, Link2, X } from "lucide-react";
+import { ArrowUpRight, Eye, Link2, X } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { RelatedTaskPreviewFullTaskCard } from "@/components/related-task-preview-full-task-card";
@@ -17,6 +18,12 @@ import {
 } from "@/hooks/use-related-task-preview-focus-return-after-modal-dialog";
 import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
 import { resolveAssertedRelationDecisionSourceCategory } from "@/hooks/work-unit-asserted-relation-neighborhood-presentation-model";
+import {
+	buildPeerQualifiedKanbanBoardCardReferenceOfWorkUnitOnOtherKanbanInstance,
+	describeWorkUnitOnOtherKanbanInstance,
+	STANDALONE_SESSION_ON_OTHER_KANBAN_INSTANCE_PREVIEW_UNAVAILABLE_REASON,
+	WORK_UNIT_ON_OTHER_KANBAN_INSTANCE_PREVIEW_UNAVAILABLE_REASON,
+} from "@/hooks/work-unit-on-other-kanban-instance-display";
 import { RELATION_GRAPH_LABELS } from "@/hooks/work-unit-relation-kind-display-labels";
 import { buildQualifiedTaskPreviewIdentityKey } from "@/runtime/directly-related-task-preview-query";
 
@@ -54,7 +61,28 @@ function relationDescription(relation: DirectlyRelatedTaskRelationSummary): stri
 			: asserter
 				? ` · 声明方 ${asserter.conversationSessionHostKanbanAgentId} 独立会话`
 				: "";
-	return `${RELATION_GRAPH_LABELS[relation.relationKind] ?? relation.relationKind} · ${direction} · ${source}${asserterLabel}${relation.mutedInPresentation ? " · 已静音" : ""}`;
+	// 10d58：跨设备来源的标注（旧 runtime 不给这两个字段）。
+	const crossKanbanInstanceAnnotations = [
+		relation.anchorIdentityDeclaredByOtherKanbanInstanceUnverified === true
+			? RELATION_GRAPH_LABELS.anchor_identity_declared_by_other_kanban_instance_unverified
+			: null,
+		relation.importedFromSourceKanbanInstanceAtClaim === true
+			? RELATION_GRAPH_LABELS.creation_origin_imported_from_source_kanban_instance_at_claim
+			: null,
+	]
+		.filter((annotation): annotation is string => annotation !== null)
+		.map((annotation) => ` · ${annotation}`)
+		.join("");
+	return `${RELATION_GRAPH_LABELS[relation.relationKind] ?? relation.relationKind} · ${direction} · ${source}${asserterLabel}${crossKanbanInstanceAnnotations}${relation.mutedInPresentation ? " · 已静音" : ""}`;
+}
+
+type OtherKanbanInstanceRelatedWorkUnit = NonNullable<
+	GetDirectlyRelatedTaskPreviewPageResponse["otherKanbanInstanceWorkUnits"]
+>[number];
+
+// 「关联 N」把另一台设备上的关联也算进去（旧 runtime 不给这个字段，按 0 计）。
+export function countDirectlyRelatedWorkUnitsShownInPreview(page: GetDirectlyRelatedTaskPreviewPageResponse): number {
+	return page.totalTaskCount + (page.otherKanbanInstanceWorkUnits?.length ?? 0);
 }
 
 function isEditingWithinRelatedPreview(): boolean {
@@ -113,8 +141,8 @@ function RelatedTasksPreviewContents({
 	};
 	useEffect(() => () => clearSelectTimer(), []);
 	useEffect(() => {
-		if (load.page) onTotalCount(load.page.totalTaskCount);
-	}, [load.page?.totalTaskCount, onTotalCount]);
+		if (load.page) onTotalCount(countDirectlyRelatedWorkUnitsShownInPreview(load.page));
+	}, [load.page, onTotalCount]);
 	useEffect(() => {
 		if (!load.page || !selectedKey) return;
 		const current = load.page.entries.find(
@@ -200,13 +228,75 @@ function RelatedTasksPreviewContents({
 			</li>
 		);
 	};
+	// 10d58：另一台设备上的关联不做原地卡片预览；统一看板里列出了那台设备的项目时才能打开。
+	const renderOtherKanbanInstanceRow = (related: OtherKanbanInstanceRelatedWorkUnit) => {
+		const label = describeWorkUnitOnOtherKanbanInstance(related.workUnit, related.owningKanbanInstanceDisplayName);
+		const qualifiedCard = buildPeerQualifiedKanbanBoardCardReferenceOfWorkUnitOnOtherKanbanInstance(related.workUnit);
+		const project = qualifiedCard
+			? host?.projects.find((candidate) => candidate.id === qualifiedCard.workspaceId)
+			: null;
+		const openable =
+			qualifiedCard !== null &&
+			project !== null &&
+			project !== undefined &&
+			project.availability?.status !== "unavailable" &&
+			Boolean(host?.onOpenTaskInProject);
+		const descriptions = [...new Set(related.relations.map(relationDescription))];
+		return (
+			<li
+				key={`${related.workUnit.owningPersistentKanbanInstanceId}:${label}`}
+				className="flex min-w-0 gap-1 rounded-md border border-transparent p-1"
+				data-related-other-kanban-instance-work-unit=""
+			>
+				<div className="min-w-0 flex-1 px-1 py-1 text-xs">
+					<span className="font-medium text-text-primary">{label}</span>
+					<p className="m-0 pt-1 text-[10px] leading-relaxed text-text-secondary" title={descriptions.join("\n")}>
+						{descriptions.join("；")}
+					</p>
+					<p className="m-0 pt-1 text-[11px] text-text-tertiary">
+						{qualifiedCard
+							? openable
+								? WORK_UNIT_ON_OTHER_KANBAN_INSTANCE_PREVIEW_UNAVAILABLE_REASON
+								: "另一台设备上的任务；那台设备未配对或项目不在统一看板里，只显示来源。"
+							: STANDALONE_SESSION_ON_OTHER_KANBAN_INSTANCE_PREVIEW_UNAVAILABLE_REASON}
+					</p>
+				</div>
+				{openable && qualifiedCard ? (
+					<button
+						type="button"
+						aria-label={`打开 ${label}`}
+						className="self-start rounded p-2 text-text-secondary hover:bg-surface-1 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-11 max-md:min-w-11"
+						onClick={() =>
+							onNavigate({
+								task: qualifiedCard,
+								title: label,
+								workspaceRepositoryPath: null,
+								lastKnownBoardColumnId: null,
+								permanentlyRemovedFromBoardAt: null,
+								identityKnownToLedger: true,
+								mutedOnly: false,
+								relations: related.relations,
+							})
+						}
+					>
+						<ArrowUpRight size={14} />
+					</button>
+				) : null}
+			</li>
+		);
+	};
+	const otherKanbanInstanceWorkUnits = load.page?.otherKanbanInstanceWorkUnits ?? [];
 	const visibleEntries = load.page?.entries.filter((entry) => !entry.mutedOnly) ?? [];
 	const mutedEntries = load.page?.entries.filter((entry) => entry.mutedOnly) ?? [];
 	return (
 		<div className="grid min-h-0 flex-1 overflow-y-auto md:grid-cols-2">
 			<div className="flex min-h-0 min-w-0 flex-col border-border p-2 md:border-r">
 				<div className="mb-2 flex items-center justify-between px-1 text-xs text-text-secondary">
-					<span>{load.page ? `直接关联 · ${load.page.totalTaskCount} 个任务` : "直接关联任务"}</span>
+					<span>
+						{load.page
+							? `直接关联 · ${load.page.totalTaskCount} 个任务${otherKanbanInstanceWorkUnits.length > 0 ? ` · 另一台设备 ${otherKanbanInstanceWorkUnits.length} 个` : ""}`
+							: "直接关联任务"}
+					</span>
 					<button
 						type="button"
 						onClick={load.retry}
@@ -233,10 +323,20 @@ function RelatedTasksPreviewContents({
 							</button>
 						</div>
 					) : null}
-					{load.page?.totalTaskCount === 0 ? (
+					{load.page && countDirectlyRelatedWorkUnitsShownInPreview(load.page) === 0 ? (
 						<p className="p-2 text-xs text-text-secondary">尚无直接关联任务。</p>
 					) : null}
 					<ul className="m-0 list-none space-y-1 p-0">{visibleEntries.map(renderRow)}</ul>
+					{otherKanbanInstanceWorkUnits.length > 0 ? (
+						<div className="mt-2">
+							<p className="m-0 px-1 pb-1 text-[11px] text-text-tertiary">
+								另一台设备上的关联 · {otherKanbanInstanceWorkUnits.length}
+							</p>
+							<ul className="m-0 list-none space-y-1 p-0">
+								{otherKanbanInstanceWorkUnits.map(renderOtherKanbanInstanceRow)}
+							</ul>
+						</div>
+					) : null}
 					{load.page && load.page.mutedOnlyTaskCount > 0 ? (
 						<details className="mt-2 text-xs text-text-tertiary">
 							<summary className="cursor-pointer rounded px-1 py-2 focus-visible:outline-2 focus-visible:outline-accent">

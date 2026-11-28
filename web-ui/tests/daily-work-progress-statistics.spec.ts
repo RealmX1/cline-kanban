@@ -1,13 +1,14 @@
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
-import type { RuntimeDailyWorkProgressSummary } from "../src/runtime/types";
+import type { RuntimeDailyWorkProgressSummary, RuntimeDailyWorkProgressTokenUsageSummary } from "../src/runtime/types";
 
 function fixture(): RuntimeDailyWorkProgressSummary {
 	return {
 		revision: 1,
 		dateKey: "2026-10-23",
 		timeZone: "UTC",
+		workDayStartMinuteOfDay: 240,
 		workspaceId: null,
 		projects: [
 			{ workspaceId: "project-a", projectName: "cline-kanban" },
@@ -32,6 +33,89 @@ function fixture(): RuntimeDailyWorkProgressSummary {
 				occurredAtEpochMs: Date.now(),
 			},
 		],
+		coverage: { status: "complete", warnings: [] },
+	};
+}
+const emptyTokenBreakdown = {
+	inputTokens: 0,
+	cacheWriteInputTokens: 0,
+	cacheReadInputTokens: 0,
+	outputTokens: 0,
+	reasoningOutputTokens: 0,
+	totalTokens: 0,
+	requestCount: 0,
+	estimatedCostUsd: 0,
+	unpricedTokens: 0,
+};
+function tokenUsageFixture(dateKey: string, generatedAtEpochMs: number): RuntimeDailyWorkProgressTokenUsageSummary {
+	const today = {
+		...emptyTokenBreakdown,
+		inputTokens: 1_200_000,
+		cacheWriteInputTokens: 800_000,
+		cacheReadInputTokens: 46_000_000,
+		outputTokens: 900_000,
+		reasoningOutputTokens: 300_000,
+		totalTokens: 48_100_000,
+		requestCount: 420,
+		estimatedCostUsd: 31.42,
+	};
+	return {
+		status: "ready",
+		unavailableReason: null,
+		generatedAtEpochMs,
+		dateKey,
+		timeZone: "UTC",
+		workDayStartMinuteOfDay: 240,
+		workspaceId: null,
+		today,
+		todayByProvider: [
+			{ ...today, providerId: "anthropic", providerDisplayName: "Anthropic", planLabel: "", estimatedCostUsd: 25.1 },
+			{
+				...emptyTokenBreakdown,
+				providerId: "openai",
+				providerDisplayName: "OpenAI",
+				planLabel: "pro",
+				totalTokens: 3_000_000,
+				estimatedCostUsd: 6.32,
+			},
+		],
+		sevenDayAverage: { totalTokens: 39_000_000, estimatedCostUsd: 27 },
+		recentMinuteBuckets: [
+			{
+				...today,
+				minuteStartEpochMs: generatedAtEpochMs - 10 * 60_000,
+				providerId: "anthropic",
+				planLabel: "",
+			},
+		],
+		dailySeries: Array.from({ length: 120 }, (_, index) => {
+			const date = new Date(Date.parse(`${dateKey}T12:00:00Z`) - index * 86_400_000).toISOString().slice(0, 10);
+			const totalTokens = index % 6 === 5 ? 0 : (index % 9) * 5_000_000 + 1_000_000;
+			return {
+				dateKey: date,
+				totalTokens,
+				inputOutputTokens: totalTokens / 20,
+				estimatedCostUsd: totalTokens / 1_500_000,
+				unpricedTokens: 0,
+			};
+		}).filter((day) => day.totalTokens > 0),
+		coverageStartDateKey: new Date(Date.parse(`${dateKey}T12:00:00Z`) - 119 * 86_400_000).toISOString().slice(0, 10),
+		priceSnapshot: {
+			asOfDate: "2026-11-28",
+			sources: [
+				{
+					providerId: "anthropic",
+					displayName: "Anthropic",
+					sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
+				},
+				{
+					providerId: "openai",
+					displayName: "OpenAI",
+					sourceUrl: "https://developers.openai.com/api/docs/pricing",
+				},
+			],
+		},
+		unpricedModelIds: [],
 		coverage: { status: "complete", warnings: [] },
 	};
 }
@@ -77,6 +161,15 @@ for (const viewport of [
 				let data: unknown = {};
 				if (procedure === "dailyWorkProgressStatistics.getSummary")
 					data = { ...summary, workspaceId: input.workspaceId };
+				if (procedure === "dailyWorkProgressStatistics.getTokenUsageSummary")
+					data = {
+						...tokenUsageFixture(input.dateKey, Date.parse("2026-10-23T12:00:00Z")),
+						workspaceId: input.workspaceId,
+					};
+				if (procedure === "dailyWorkProgressStatistics.setWorkDayStart") {
+					summary = { ...summary, workDayStartMinuteOfDay: input.workDayStartMinuteOfDay };
+					data = { workDayStartMinuteOfDay: input.workDayStartMinuteOfDay };
+				}
 				if (procedure === "dailyWorkProgressStatistics.claimCelebrations") {
 					const achievements = summary.achievements.filter(
 						(achievement) =>
@@ -155,6 +248,51 @@ for (const viewport of [
 		);
 		await expect(region).toHaveCount(0);
 		await trigger.click();
+		// token 区块与格子图：在覆盖层内，手机上格子图自己横向滚动，整页不出现横向溢出。
+		const tokenUsage = region.getByRole("region", { name: "token 用量" });
+		await expect(tokenUsage).toContainText("48.1M");
+		await expect(tokenUsage).toContainText("$31.42");
+		await expect(tokenUsage).toContainText("OpenAI（Codex · pro 套餐）");
+		await expect(tokenUsage).toContainText("近 7 个工作日日均 39M");
+		await expect(page.getByRole("button", { name: "今日进展，全部项目" })).toBeVisible();
+		const heatmap = region.locator('[data-verification-anchor="daily-work-progress-token-usage-heatmap"]');
+		await expect(heatmap.locator("[data-date-key]")).toHaveCount(53 * 7);
+		await expect(heatmap.locator('[data-date-key="2026-10-23"]')).toHaveAttribute("data-level", /[1-4]/);
+		// 默认停在最近几周；先断言滚动位置，再做会把目标滚进视野的 hover。
+		const heatmapScroller = heatmap.locator(".overflow-x-auto");
+		const scroll = await heatmapScroller.evaluate((element) => ({
+			scrollable: element.scrollWidth > element.clientWidth,
+			atEnd: element.scrollLeft + element.clientWidth >= element.scrollWidth - 1,
+		}));
+		if (viewport.name === "手机") expect(scroll).toEqual({ scrollable: true, atEnd: true });
+		else expect(scroll.scrollable).toBe(false);
+		await heatmap.getByRole("radio", { name: "token 总量" }).click();
+		await expect(heatmap.getByRole("radio", { name: "token 总量" })).toHaveAttribute("aria-checked", "true");
+		await heatmap.locator('[data-date-key="2026-10-22"]').hover();
+		await expect(heatmap.getByRole("tooltip")).toContainText("2026-10-22");
+		// 顶行（周一）的 tooltip 不能被任何会裁剪溢出的祖先（横向滚动容器、覆盖层）裁掉。
+		await heatmap.locator('[data-date-key="2026-10-19"]').hover();
+		const tooltip = heatmap.getByRole("tooltip");
+		await expect(tooltip).toContainText("2026-10-19");
+		expect(
+			await tooltip.evaluate((element) => {
+				const box = element.getBoundingClientRect();
+				for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
+					const style = getComputedStyle(ancestor);
+					if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+					const clip = ancestor.getBoundingClientRect();
+					if (box.top < clip.top - 0.5 || box.bottom > clip.bottom + 0.5) return false;
+					if (box.left < clip.left - 0.5 || box.right > clip.right + 0.5) return false;
+				}
+				return box.top >= 0 && box.bottom <= window.innerHeight && box.left >= 0 && box.right <= window.innerWidth;
+			}),
+		).toBe(true);
+		await tokenUsage.getByRole("radio", { name: "近 1 小时" }).click();
+		await expect(tokenUsage).toContainText("48.1M");
+		expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+		await screenshot(page, viewport.name === "桌面" ? "desktop-token-usage.png" : "mobile-token-usage.png");
+		await region.getByRole("combobox", { name: "工作日日界线" }).selectOption("120");
+		await expect(region.getByRole("combobox", { name: "工作日日界线" })).toHaveValue("120");
 		await region.getByRole("combobox", { name: "今日进展统计范围" }).selectOption("project-a");
 		await expect(page.getByRole("button", { name: "今日进展，cline-kanban" })).toBeVisible();
 		await region.getByRole("button", { name: /完成今日进展与里程碑庆祝组件/ }).click();
@@ -187,4 +325,36 @@ test("打包实例：真实 App、HTTP 统计与顶栏展开入口贯通", async
 	await region.getByRole("button", { name: "收起今日进展" }).click();
 	await expect(region).toHaveCount(0);
 	expect(errors).toEqual([]);
+});
+
+test.describe("DST 时区下的工作日", () => {
+	test.use({ timezoneId: "America/New_York" });
+	test("秋令切换日凌晨 03:30（日界线 04:00 前）仍请求前一工作日", async ({ page }) => {
+		await page.clock.install({ time: new Date("2026-11-01T08:30:00Z") });
+		const requestedDateKeys: string[] = [];
+		await page.route("**/api/trpc/**", async (route) => {
+			const url = new URL(route.request().url());
+			const procedures = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
+			const inputs = JSON.parse(route.request().postData() ?? url.searchParams.get("input") ?? "{}");
+			const responses = procedures.map((procedure, index) => {
+				const input = inputs[String(index)] ?? {};
+				if (procedure === "dailyWorkProgressStatistics.getSummary") requestedDateKeys.push(input.dateKey);
+				const data =
+					procedure === "dailyWorkProgressStatistics.getSummary"
+						? { ...fixture(), dateKey: input.dateKey, timeZone: input.timeZone }
+						: procedure === "dailyWorkProgressStatistics.getTokenUsageSummary"
+							? tokenUsageFixture(input.dateKey, Date.parse("2026-11-01T08:30:00Z"))
+							: {};
+				return { result: { data } };
+			});
+			await route.fulfill({
+				contentType: "application/json",
+				body: JSON.stringify(url.searchParams.has("batch") ? responses : responses[0]),
+			});
+		});
+		await openHarness(page);
+		await expect.poll(() => requestedDateKeys.at(-1)).toBe("2026-10-31");
+		await page.clock.fastForward(31 * 60_000);
+		await expect.poll(() => requestedDateKeys.at(-1)).toBe("2026-11-01");
+	});
 });

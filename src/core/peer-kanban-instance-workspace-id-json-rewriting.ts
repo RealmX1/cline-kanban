@@ -43,6 +43,8 @@ const KEY_NAMES_CARRYING_RECORD_KEYED_BY_WORKSPACE_ID = new Set(["mostRecentlyUs
 //   里面恰好叫 `projectId` / `workspaceId` 的字段与看板项目无关，改了就破坏原文。
 // - `actorAsResolvedByOriginKanbanInstance`：来访实例转述的发起方，其中的项目 ID 属于**来访实例**的命名空间，
 //   给它加上所属实例的限定会把来源任务标到错误的机器上。
+// - `workUnitInOwningKanbanInstanceNamespace`（10d58）：「另一实例上的工作单元」的内层引用，项目 ID 属于它写明的
+//   所属实例，不是这次应答的所属实例。
 // 这是一张排除表而不是允许表：漏登记一个不透明子树的后果是其中的同名字段被多改写（原文保真问题），
 // 不会让所属实例的裸项目 ID 混进本机命名空间。
 const KEY_NAMES_OF_OPAQUE_SUBTREES_NOT_REWRITTEN = new Set([
@@ -52,6 +54,7 @@ const KEY_NAMES_OF_OPAQUE_SUBTREES_NOT_REWRITTEN = new Set([
 	"protocolMetadata",
 	"evidence",
 	"actorAsResolvedByOriginKanbanInstance",
+	"workUnitInOwningKanbanInstanceNamespace",
 	"launchSettingsSnapshot",
 	"supplementalLandCompletionEvidence",
 	"supplementalLandCompletionVerification",

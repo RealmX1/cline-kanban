@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { buildTaskMessageCancelResult, resolveTaskMessageCancelResult } from "../../../src/commands/task";
+import {
+	buildTaskMessageCancelResult,
+	resolveTaskMessageCancelResult,
+	toTaskMessageCommandResult,
+} from "../../../src/commands/task";
 import type {
 	TaskMessageInjectionRecord,
 	TaskMessageTerminalDeliveryFailureReason,
@@ -41,9 +45,6 @@ describe("message-cancel 回执：只有确认进入 agent 才算 already_delive
 	it.each<TaskMessageTerminalDeliveryFailureReason>([
 		"superseded_by_later_delivery",
 		"agent_awaiting_user_decision_timeout",
-		"runtime_restarted_before_confirmation",
-		// 写进了输入框但确认不到提交：这恰恰是 49 分钟事故的形态，绝不能报「已送达」。
-		"submit_confirmation_budget_exhausted",
 	])("已落定为 delivery_failed{%s} 时报未送达，真实 reason 原样带出", (reason) => {
 		const result = buildTaskMessageCancelResult({
 			record: buildRecord("delivery_failed", reason),
@@ -51,6 +52,26 @@ describe("message-cancel 回执：只有确认进入 agent 才算 already_delive
 		});
 		expect(result.cancel_result).toBe("cancelled_before_delivery");
 		expect(result.terminal_delivery_failure_reason).toBe(reason);
+		expect(result.submission_may_have_started).toBeUndefined();
+	});
+
+	// 已交给 agent、只是没取得接收证据：既不能报「已送达」（49 分钟事故的形态），也不能报「已拦下」——
+	// 取消什么也没拦住，报拦下会诱导调用方换 key 重发、把同一段话送两遍（Claude 粘贴投递实测多数已送达）。
+	it.each<TaskMessageTerminalDeliveryFailureReason>([
+		"runtime_restarted_before_confirmation",
+		"submit_confirmation_budget_exhausted",
+		"codex_native_prompt_delivery_unconfirmed",
+	])("已落定为 delivery_failed{%s} 时报结果未确认，并提示不要换 key 重发", (reason) => {
+		const result = buildTaskMessageCancelResult({
+			record: buildRecord("delivery_failed", reason),
+			runtimeCancelResult: null,
+		});
+		expect(result).toMatchObject({
+			cancel_result: "delivery_outcome_unconfirmed",
+			terminal_delivery_failure_reason: reason,
+			submission_may_have_started: true,
+			next_action: expect.stringContaining("不要换新 key 重发"),
+		});
 	});
 
 	it("已落定为 delivery_failed{cancelled_before_delivery} 时幂等地报取消成功", () => {
@@ -135,5 +156,45 @@ describe("message-cancel 回执：等账本追上 runtime 的落定（fire-and-f
 				})
 			).cancel_result,
 		).toBe("cancelled_before_delivery");
+	});
+});
+
+describe("message / message-status 回执：可能已送达时给出下一步提示", () => {
+	it("可能已送达的失败带 submission_may_have_started 与 next_action，确定失败与送达不带", () => {
+		expect(
+			toTaskMessageCommandResult(buildRecord("delivery_failed", "submit_confirmation_budget_exhausted")),
+		).toMatchObject({ submission_may_have_started: true, next_action: expect.stringContaining("message-status") });
+		for (const record of [
+			buildRecord("delivery_failed", "no_active_terminal_session"),
+			buildRecord("delivered_and_submit_confirmed"),
+		]) {
+			const result = toTaskMessageCommandResult(record);
+			expect(result.submission_may_have_started).toBeUndefined();
+			expect(result.next_action).toBeUndefined();
+		}
+	});
+
+	it("原生独立回合的失败只在记着「提交可能开始」时提示可能已送达；不可改判的原因不承诺复查会更新", () => {
+		const preflight = buildRecord("delivery_failed", "native_independent_user_turn_session_replaced");
+		expect(toTaskMessageCommandResult(preflight).submission_may_have_started).toBeUndefined();
+		expect(toTaskMessageCommandResult({ ...preflight, submission_may_have_started: true }).next_action).not.toContain(
+			"更新为送达",
+		);
+		expect(
+			toTaskMessageCommandResult(buildRecord("delivery_failed", "runtime_restarted_before_confirmation"))
+				.next_action,
+		).toContain("更新为送达");
+	});
+
+	it("迟到改判后的回执带出原失败对照", () => {
+		const late_delivery_confirmation = {
+			confirmed_at: "2026-11-28T09:30:00.000Z",
+			previous_terminal_delivery_status: "delivery_failed" as const,
+			previous_terminal_delivery_failure_reason: "submit_confirmation_budget_exhausted" as const,
+			previous_terminal_delivery_status_updated_at: "2026-11-28T09:29:57.000Z",
+		};
+		expect(
+			toTaskMessageCommandResult({ ...buildRecord("delivered_and_submit_confirmed"), late_delivery_confirmation }),
+		).toMatchObject({ terminal_delivery_status: "delivered_and_submit_confirmed", late_delivery_confirmation });
 	});
 });

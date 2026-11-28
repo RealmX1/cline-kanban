@@ -5,9 +5,11 @@ import {
 	ASSERTED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY,
 	type AssertedInterWorkUnitReferenceRelationKind,
 } from "../core/inter-work-unit-asserted-relation-kind-registry-contract";
-import type {
-	InterWorkUnitRelationWorkUnitReference,
-	KanbanBoardCardWorkUnitQualifiedReference,
+import {
+	assertNeverWorkUnitReference,
+	type KanbanBoardCardWorkUnitQualifiedReference,
+	type KanbanWorkUnitOnOtherKanbanInstanceReference,
+	type RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type {
 	DirectlyRelatedTaskRelationSummary,
@@ -16,7 +18,11 @@ import type {
 } from "../core/work-unit-relation-read-api-contract";
 import { buildInterWorkUnitRelationWorkUnitKey } from "./kanban-board-card-identity-projection-from-ledger-events";
 import type { RecordedInterWorkUnitRelationProjectionReader } from "./recorded-inter-work-unit-relation-projection-kept-caught-up-with-ledger";
-import type { WorkspaceRepositoryPathLookupByWorkspaceId } from "./work-unit-relation-neighborhood-summary-assembly";
+import {
+	collectKanbanInstanceDisplayNameSnapshotsFromRecordedRelations,
+	type KanbanInstanceDisplayNameLookupByPersistentKanbanInstanceId,
+	type WorkspaceRepositoryPathLookupByWorkspaceId,
+} from "./work-unit-relation-neighborhood-summary-assembly";
 
 const previewCursorSchema = z.object({
 	subjectKey: z.string(),
@@ -28,6 +34,7 @@ export async function assembleDirectlyRelatedTaskPreviewPage(
 	reader: RecordedInterWorkUnitRelationProjectionReader,
 	input: GetDirectlyRelatedTaskPreviewPageRequest,
 	getWorkspacePathById: WorkspaceRepositoryPathLookupByWorkspaceId,
+	lookupKanbanInstanceDisplayName?: KanbanInstanceDisplayNameLookupByPersistentKanbanInstanceId,
 ): Promise<GetDirectlyRelatedTaskPreviewPageResponse> {
 	const state = reader.projectionState;
 	const identities = state.kanbanBoardCardIdentityProjectionState;
@@ -44,22 +51,42 @@ export async function assembleDirectlyRelatedTaskPreviewPage(
 		{ task: KanbanBoardCardWorkUnitQualifiedReference; relations: DirectlyRelatedTaskRelationSummary[] }
 	>();
 	const standaloneSessionKeys = new Set<string>();
+	// 10d58：另一实例上的工作单元不做原地卡片预览（本机没有它的卡片内容），单列出来给界面渲染标签与「打开」。
+	const otherKanbanInstanceNeighbors = new Map<
+		string,
+		{ workUnit: KanbanWorkUnitOnOtherKanbanInstanceReference; relations: DirectlyRelatedTaskRelationSummary[] }
+	>();
 	const addRelation = (
-		subject: InterWorkUnitRelationWorkUnitReference,
-		anchor: InterWorkUnitRelationWorkUnitReference,
+		subject: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+		anchor: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 		summary: DirectlyRelatedTaskRelationSummary,
 	) => {
 		const neighbor = buildInterWorkUnitRelationWorkUnitKey(subject) === subjectKey ? anchor : subject;
 		const key = buildInterWorkUnitRelationWorkUnitKey(neighbor);
 		if (key === subjectKey) return;
-		if (neighbor.workUnitType !== "kanban_board_card") {
-			standaloneSessionKeys.add(key);
-			return;
+		switch (neighbor.workUnitType) {
+			case "kanban_unmanaged_standalone_agent_conversation_session":
+				standaloneSessionKeys.add(key);
+				return;
+			case "kanban_work_unit_on_other_kanban_instance": {
+				const entry = otherKanbanInstanceNeighbors.get(key) ?? { workUnit: neighbor, relations: [] };
+				entry.relations.push(summary);
+				otherKanbanInstanceNeighbors.set(key, entry);
+				return;
+			}
+			case "kanban_board_card": {
+				const entry = neighbors.get(key) ?? { task: neighbor, relations: [] };
+				entry.relations.push(summary);
+				neighbors.set(key, entry);
+				return;
+			}
+			default:
+				assertNeverWorkUnitReference(neighbor);
 		}
-		const entry = neighbors.get(key) ?? { task: neighbor, relations: [] };
-		entry.relations.push(summary);
-		neighbors.set(key, entry);
 	};
+	const recordedRelationsTouchingSubject = [...(state.recordedRelationIdsByWorkUnitKey.get(subjectKey) ?? [])]
+		.map((id) => state.recordedRelationsByRelationId.get(id))
+		.filter((relation) => relation !== undefined);
 	// 只走主体邻接索引，不克隆整条关系的 rationale / evidence，也不扫描无关工作单元。
 	for (const id of state.recordedRelationIdsByWorkUnitKey.get(subjectKey) ?? []) {
 		const relation = state.recordedRelationsByRelationId.get(id);
@@ -76,6 +103,11 @@ export async function assembleDirectlyRelatedTaskPreviewPage(
 			assertionActorKind: null,
 			assertionAsserterWorkUnitRef: null,
 			assertionDecisionSources: [],
+			anchorIdentityDeclaredByOtherKanbanInstanceUnverified:
+				relation.recordedRelationKindSpecificAttributes.anchorIdentityDeclaredByOriginKanbanInstanceUnverified ===
+				true,
+			importedFromSourceKanbanInstanceAtClaim:
+				relation.recordedRelationKindSpecificAttributes.importedFromSourceKanbanInstanceAtClaim === true,
 		});
 	}
 	const assertedState = state.assertedInterWorkUnitRelationProjectionState;
@@ -121,6 +153,7 @@ export async function assembleDirectlyRelatedTaskPreviewPage(
 			JSON.stringify([
 				subjectKey,
 				[...standaloneSessionKeys].sort(),
+				[...otherKanbanInstanceNeighbors.keys()].sort(),
 				entries.map((entry) => [
 					entry.key,
 					entry.relations.slice().sort((left, right) => left.relationId.localeCompare(right.relationId, "en")),
@@ -180,6 +213,28 @@ export async function assembleDirectlyRelatedTaskPreviewPage(
 				relations: entry.relations,
 			};
 		}),
+		otherKanbanInstanceWorkUnits: (() => {
+			const snapshots = collectKanbanInstanceDisplayNameSnapshotsFromRecordedRelations(
+				recordedRelationsTouchingSubject,
+			);
+			return [...otherKanbanInstanceNeighbors.entries()]
+				.sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey, "en"))
+				.map(([, neighbor]) => {
+					let resolvedDisplayName: string | null = null;
+					try {
+						resolvedDisplayName =
+							lookupKanbanInstanceDisplayName?.(neighbor.workUnit.owningPersistentKanbanInstanceId) ?? null;
+					} catch {
+						resolvedDisplayName = null;
+					}
+					return {
+						workUnit: neighbor.workUnit,
+						owningKanbanInstanceDisplayName:
+							resolvedDisplayName ?? snapshots.get(neighbor.workUnit.owningPersistentKanbanInstanceId) ?? null,
+						relations: neighbor.relations,
+					};
+				});
+		})(),
 		totalTaskCount: entries.length,
 		mutedOnlyTaskCount: entries.filter((entry) => entry.mutedOnly).length,
 		standaloneSessionCount: standaloneSessionKeys.size,
