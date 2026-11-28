@@ -19,7 +19,12 @@ export const peerKanbanInstanceOriginatedBacklogTaskCreationRequestSchema = z.ob
 		taskDescription: z.string().optional(),
 		backlogTaskStartReadinessConditionsText: z.string().optional(),
 		prompt: z.string().min(1),
-		baseRef: z.string().optional(),
+		// 之后会成为 git 的位置参数：不接受形似选项的值。
+		baseRef: z
+			.string()
+			.regex(/^[^-^\s][^\s]*$/u, "base ref 不能以 - 或 ^ 开头，也不能含空白")
+			.max(255)
+			.optional(),
 		// 与本机建卡一致：必须显式选择，不从别处推断。
 		startInPlanMode: z.boolean(),
 		taskAgentPermissionMode: runtimeTaskAgentPermissionModeSchema.optional(),
@@ -54,4 +59,22 @@ export const peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema = z.o
 });
 export type PeerKanbanInstanceOriginatedBacklogTaskCreationResponse = z.infer<
 	typeof peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema
+>;
+
+// 按原幂等键查一次建卡的结果（read 档）。
+export const peerKanbanInstanceOriginatedBacklogTaskCreationStatusRequestSchema = z.object({
+	idempotencyKey: z.string().min(8).max(200),
+});
+export const peerKanbanInstanceOriginatedBacklogTaskCreationStatusResponseSchema = z.discriminatedUnion("found", [
+	z.object({ found: z.literal(false) }),
+	z.object({
+		found: z.literal(true),
+		taskId: z.string(),
+		taskIncarnationCreatedAtEpochMs: z.number().nullable(),
+		// 那张卡此后被删除时为 null。
+		createdBacklogTaskCard: runtimeBoardCardSchema.nullable(),
+	}),
+]);
+export type PeerKanbanInstanceOriginatedBacklogTaskCreationStatusResponse = z.infer<
+	typeof peerKanbanInstanceOriginatedBacklogTaskCreationStatusResponseSchema
 >;

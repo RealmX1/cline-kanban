@@ -3,7 +3,9 @@
 //
 // - 本机 workspaceId 只由 `[a-z0-9-]` 组成（见 workspace-state.ts 的 toWorkspaceIdBase），不含 `~`，所以按第一个 `~` 拆分没有歧义。
 // - 持久实例 ID 限定为 12 位 `[a-z0-9]`：不含 `.`（静态资源回退按扩展名判定）、不含路径分隔符。
-// - 限定 ID 绝不能进入本机 workspace scope 解析或任何以 workspaceId 拼路径的代码（那里的断言会直接抛错，这是有意保留的绊线）。
+// - 限定 ID 绝不能进入本机 workspace scope 解析或任何以 workspaceId 拼路径的代码。拦住它的是两道明确的检查：
+//   本机 runtime 在解析 workspace scope 之前把所有带 `~` 的项目 ID 交给转发层（转发不了就拒绝），
+//   以及项目索引里根本查不到这样的 ID。拼路径的函数本身（getWorkspaceDirectoryPath 等）不做校验，不能指望它们兜底。
 
 export const PERSISTENT_KANBAN_INSTANCE_ID_LENGTH = 12;
 export const PERSISTENT_KANBAN_INSTANCE_ID_PATTERN = /^[a-z0-9]{12}$/u;

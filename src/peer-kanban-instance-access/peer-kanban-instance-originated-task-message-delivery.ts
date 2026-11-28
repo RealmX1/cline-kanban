@@ -190,7 +190,8 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 		record: TaskMessageInjectionRecord | null = null,
 	): PeerKanbanInstanceOriginatedTaskMessageDeliveryResponse => ({
 		owningInstanceLedgerIdempotencyKey,
-		deliveredMessageOriginLine: originLine,
+		// 单行斜杠命令原样送达，没有来源行。
+		deliveredMessageOriginLine: isSingleLineSlashCommandText(request.text) ? null : originLine,
 		record: toRecordJson(record),
 		...fields,
 	});
@@ -210,11 +211,30 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 		return respond({ ok: false, error: "正文与摘要不一致，可能在传输中被改动；未投递。" });
 	}
 
-	// 实际投给会话的正文带来源行；账本的正文摘要与幂等比较都按这份实际正文算，
-	// 这样投递协调器按「正文摘要」对账时与账本一致。
-	const deliveredText = `${originLine}\n\n${request.text}`;
+	// 实际投给会话的正文带来源行（单行斜杠命令除外，见 prefixTextWithPeerKanbanInstanceOriginLine）；
+	// 账本的正文摘要与幂等比较都按这份实际正文算，这样投递协调器按「正文摘要」对账时与账本一致。
+	const deliveredText = prefixTextWithPeerKanbanInstanceOriginLine(request.text, origin);
 	const deliveredTextSha256 = sha256Hex(deliveredText);
 	const requestedConversationSessionId = request.targetTaskConversationSessionId?.trim() || undefined;
+	const isSameRequestAsRecorded = (existing: TaskMessageInjectionRecord) =>
+		existing.prompt_sha256 === deliveredTextSha256 &&
+		doesTaskMessageInjectionRecordMatchRequestedConversationSession(existing, requestedConversationSessionId) &&
+		existing.required_native_independent_user_turn_session_id === undefined;
+	const conflict = () =>
+		respond({
+			ok: false,
+			idempotencyConflict: true,
+			error: `Idempotency conflict for task "${taskId}" and key "${idempotencyKey}": prompt hash or target conversation session differs.`,
+		});
+
+	// 先按原请求身份查：已经受理过的请求一律返回当时的记录，不再看卡现在还在不在、代次还对不对。
+	// 否则消息送达后卡被删除或重建，回执丢失的那次重试会得到「找不到任务」，调用方无从知道消息其实已经送到。
+	const recordedByEarlierRequest = await readRecord(ledgerPath, taskId, owningInstanceLedgerIdempotencyKey);
+	if (recordedByEarlierRequest) {
+		return isSameRequestAsRecorded(recordedByEarlierRequest)
+			? respond({ ok: true }, recordedByEarlierRequest)
+			: conflict();
+	}
 
 	const { board, sessions } = await loadPersistedWorkspaceStateById(scope.workspaceId);
 	const card = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === taskId);
@@ -264,15 +284,7 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 		const existing = findTaskMessageInjectionRecord(records, taskId, owningInstanceLedgerIdempotencyKey);
 		if (existing) {
 			return {
-				result:
-					existing.prompt_sha256 === deliveredTextSha256 &&
-					doesTaskMessageInjectionRecordMatchRequestedConversationSession(
-						existing,
-						requestedConversationSessionId,
-					) &&
-					existing.required_native_independent_user_turn_session_id === undefined
-						? { kind: "existing", record: existing }
-						: { kind: "conflict" },
+				result: isSameRequestAsRecorded(existing) ? { kind: "existing", record: existing } : { kind: "conflict" },
 			};
 		}
 		const target = resolveTaskChatMessageTargetConversationSessionSummary(
@@ -294,13 +306,7 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 			result: { kind: "created", targetTaskConversationSessionId: target.taskId },
 		};
 	});
-	if (preflight.kind === "conflict") {
-		return respond({
-			ok: false,
-			idempotencyConflict: true,
-			error: `Idempotency conflict for task "${taskId}" and key "${idempotencyKey}": prompt hash or target conversation session differs.`,
-		});
-	}
+	if (preflight.kind === "conflict") return conflict();
 	if (preflight.kind === "target_session_mismatch") {
 		return respond({ ok: false, error: "目标会话不存在或不属于该任务。" });
 	}

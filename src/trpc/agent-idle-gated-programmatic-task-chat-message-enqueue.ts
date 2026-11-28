@@ -69,6 +69,8 @@ export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 	deps: AgentIdleGatedProgrammaticTaskChatMessageQueueDependencies,
 	workspaceId: string,
 	request: RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest,
+	// 只供 runtime 进程内的调用方使用，不在 tRPC 契约上。
+	serverInternalOptions: { queueDisplaySourceLabel?: string } = {},
 ): Promise<RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponse> {
 	const taskId = request.taskId.trim();
 	const source = request.source.trim();
@@ -224,6 +226,9 @@ export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 				text: request.text,
 				injectionLedgerIdempotencyKey: idempotencyKey,
 				injectionSource: source,
+				...(serverInternalOptions.queueDisplaySourceLabel
+					? { injectionSourceDisplayLabel: serverInternalOptions.queueDisplaySourceLabel }
+					: {}),
 				agentIdleWaitDeadlineAtEpochMs,
 				...nativeRequirement,
 			},

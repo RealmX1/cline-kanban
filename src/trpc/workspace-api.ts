@@ -785,7 +785,12 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				kanbanRequestOriginActorEvidence,
 			);
 		},
-		applyKanbanCliTaskBoardMutation: async (workspaceScope, input, kanbanRequestOriginActorEvidence) => {
+		applyKanbanCliTaskBoardMutation: async (
+			workspaceScope,
+			input,
+			kanbanRequestOriginActorEvidence,
+			serverInternalOptions,
+		) => {
 			return await applyKanbanCliTaskBoardMutation(
 				{
 					broadcastRuntimeWorkspaceStateUpdated: deps.broadcastRuntimeWorkspaceStateUpdated,
@@ -795,6 +800,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				workspaceScope,
 				input,
 				kanbanRequestOriginActorEvidence,
+				serverInternalOptions,
 			);
 		},
 		loadWorkspaceChanges: async (workspaceScope) => {

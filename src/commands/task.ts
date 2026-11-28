@@ -99,7 +99,9 @@ import {
 	type ActivePeerInstanceTaskTarget,
 	activatePeerInstanceTaskTargetFromCommandOptions,
 	assertNoActivePeerInstanceTaskTarget,
+	expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget,
 	getActivePeerInstanceTaskTarget,
+	PeerInstanceTaskTargetRejectedAndReportedError,
 } from "./peer-instance-task-target";
 import { registerAllProjectsTaskGroupQueryCommands } from "./task-all-projects-group-query";
 import { registerTaskNativeHistoryAuditCommand } from "./task-audit-native-history";
@@ -781,11 +783,49 @@ async function createTaskOnPeerInstance(
 			modelId: input.modelId,
 		},
 	};
-	// 所属实例按「来源实例 + 幂等键」去重，所以连接中断、结果不明时用同一个请求再发一次就是「按原请求身份对账」：
-	// 已经建过会返回当时那张卡，没建过才真正建。
-	const response = await client.workspace.createBacklogTaskCardForPeerInstance
-		.mutate(request)
-		.catch(async () => await client.workspace.createBacklogTaskCardForPeerInstance.mutate(request));
+	const deadline = createPeerInstanceCommandDeadline();
+	const resultUnconfirmed = (detail: string) =>
+		new Error(
+			`这次建卡的结果未确认（${detail}）：所属实例「${peerInstanceTarget.owningInstance.displayName}」可能已经建好。` +
+				`用同一个 --idempotency-key ${idempotencyKey} 重试只会得到同一张卡。`,
+		);
+	const create = async (signal: AbortSignal | null) => {
+		if (!signal) throw resultUnconfirmed("CLI 剩余时间不够再发一次请求");
+		return await client.workspace.createBacklogTaskCardForPeerInstance.mutate(request, { signal });
+	};
+	// 所属实例按「grant + 幂等键」去重。结果不明时先按原键查（只读档即可：建卡后被降档也能对账），
+	// 查到就是那张卡；确认没有才用同一个请求再发一次。确定性的失败（参数、权限、开关）直接报出，不重发。
+	let response: Awaited<ReturnType<typeof create>>;
+	try {
+		response = await create(deadline.signal());
+	} catch (creationError) {
+		if (!isPeerInstanceWriteOutcomeUnconfirmed(creationError)) throw creationError;
+		const statusSignal = deadline.signal();
+		const status = statusSignal
+			? await client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus
+					.query({ idempotencyKey }, { signal: statusSignal })
+					.catch(() => null)
+			: null;
+		if (status === null) throw resultUnconfirmed(toErrorMessage(creationError));
+		if (status.found) {
+			response = {
+				ok: true,
+				createdByEarlierRequestWithSameIdempotencyKey: true,
+				createdBacklogTaskCard: status.createdBacklogTaskCard,
+				taskId: status.taskId,
+				...(status.taskIncarnationCreatedAtEpochMs === null
+					? {}
+					: { taskIncarnationCreatedAtEpochMs: status.taskIncarnationCreatedAtEpochMs }),
+			};
+		} else {
+			try {
+				response = await create(deadline.signal());
+			} catch (resendError) {
+				if (!isPeerInstanceWriteOutcomeUnconfirmed(resendError)) throw resendError;
+				throw resultUnconfirmed(toErrorMessage(resendError));
+			}
+		}
+	}
 	if (!response.ok) {
 		process.exitCode = 1;
 		return {
@@ -1070,15 +1110,32 @@ async function updateTaskCommand(input: {
 		throw new Error("task update requires at least one field to change.");
 	}
 
-	const { workspaceId, repoPath: workspaceRepoPath } = await resolveRuntimeWorkspaceRequestTarget(
-		input.projectPath,
-		input.cwd,
-	);
+	const {
+		workspaceId,
+		repoPath: workspaceRepoPath,
+		peerInstanceTarget,
+	} = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
+	if (peerInstanceTarget) {
+		// 这些值指向本机的文件或本机 agent 的原生会话，在所属实例上没有意义；清除（inherit）照常允许。
+		const localOnlyValues = [
+			[input.prepFilePath, "--prep-file-path"],
+			[input.parentSessionId, "--parent-session-id"],
+			[input.taskAgentSessionInitializationId, "--agent-session-initialization-id"],
+		]
+			.filter(([value]) => typeof value === "string")
+			.map(([, optionName]) => optionName);
+		if (localOnlyValues.length > 0) {
+			throw new Error(
+				`这些选项指向本机的文件或会话，不能用于其他实例上的任务：${localOnlyValues.join("、")}（清除用 inherit 仍可以）。`,
+			);
+		}
+	}
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
 	// 只传原始输入：与卡片现值的合并在 runtime 的 board 锁内对最新卡片进行，CLI 这边不做读-改-写，
 	// 否则两次读写之间别人的更新会被这次整卡回写抹掉。
 	const updated = await runtimeClient.taskCardAction.updateTaskCardFieldValues.mutate({
 		taskId: input.taskId,
+		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
 		taskCardFieldUpdate: {
 			taskCardFieldUpdateInputKind: "kanban_cli_task_update_command_raw_arguments",
 			kanbanCliTaskCardFieldUpdateRawInput: {
@@ -1134,6 +1191,7 @@ async function startTask(input: {
 		throw new Error("覆盖条件须同时提供当前复核操作 ID 与原因。");
 	const started = await runtimeClient.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress.mutate({
 		taskId: input.taskId,
+		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
 		overrideUnmetBacklogTaskStartConditions: input.overrideUnmetBacklogStartConditionsOperationId
 			? {
 					operationId: input.overrideUnmetBacklogStartConditionsOperationId,
@@ -2028,10 +2086,46 @@ async function readPeerInstanceTaskMessageStatus(
 	peerInstanceTarget: ActivePeerInstanceTaskTarget,
 	taskId: string,
 	idempotencyKey: string,
+	signal?: AbortSignal,
 ) {
 	return await createRuntimeTrpcClient(
 		peerInstanceTarget.qualifiedWorkspaceId,
-	).runtime.getPeerInstanceOriginatedTaskMessageStatus.query({ taskId, idempotencyKey });
+	).runtime.getPeerInstanceOriginatedTaskMessageStatus.query({ taskId, idempotencyKey }, signal ? { signal } : {});
+}
+
+// 跨实例命令的每一次网络往返都必须落在 CLI 硬超时之内：被硬超时杀掉时 stdout 一个字节都没有，
+// 调用方连「结果未确认、请按原键查询」都拿不到。这里按 CLI 剩余时间给每次请求一个中止信号。
+const PEER_INSTANCE_COMMAND_HARD_TIMEOUT_MARGIN_MS = 2_500;
+const PEER_INSTANCE_COMMAND_MINIMUM_USEFUL_REQUEST_BUDGET_MS = 1_000;
+
+function createPeerInstanceCommandDeadline() {
+	// AbortSignal.timeout 只接受整数毫秒。
+	const deadlineAtEpochMs = Math.floor(
+		Date.now() + resolveCliHardTimeoutMs() - process.uptime() * 1000 - PEER_INSTANCE_COMMAND_HARD_TIMEOUT_MARGIN_MS,
+	);
+	return {
+		remainingMs: () => deadlineAtEpochMs - Date.now(),
+		// 剩余时间不够一次有意义的往返时返回 null：调用方据此直接给出结论，而不是发一个注定超时的请求。
+		signal: (): AbortSignal | null => {
+			const remaining = deadlineAtEpochMs - Date.now();
+			return remaining < PEER_INSTANCE_COMMAND_MINIMUM_USEFUL_REQUEST_BUDGET_MS
+				? null
+				: AbortSignal.timeout(remaining);
+		},
+	};
+}
+
+// 写请求失败后，所属实例是否可能已经执行。权限、参数、对端明确拒绝、确定没发出去——这些不需要对账；
+// 转发层报「结果未确认」、本机等不到应答、连接中断，才需要先按原键查结果。
+function isPeerInstanceWriteOutcomeUnconfirmed(error: unknown): boolean {
+	const code =
+		typeof error === "object" && error !== null
+			? (error as { data?: { code?: unknown } | null }).data?.code
+			: undefined;
+	if (typeof code !== "string") return true;
+	return (
+		code === "BAD_GATEWAY" || code === "GATEWAY_TIMEOUT" || code === "TIMEOUT" || code === "INTERNAL_SERVER_ERROR"
+	);
 }
 
 async function sendTaskMessageToPeerInstanceTask(input: {
@@ -2046,9 +2140,11 @@ async function sendTaskMessageToPeerInstanceTask(input: {
 	waitForTerminalStatus: boolean;
 	waitTimeoutMs?: number;
 }): Promise<JsonRecord> {
+	const deadline = createPeerInstanceCommandDeadline();
 	const client = createRuntimeTrpcClient(input.peerInstanceTarget.qualifiedWorkspaceId);
 	const request = {
 		taskId: input.taskId,
+		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
 		...(input.attemptId ? { targetTaskConversationSessionId: input.attemptId } : {}),
 		text: input.prompt,
 		source: input.source,
@@ -2056,54 +2152,83 @@ async function sendTaskMessageToPeerInstanceTask(input: {
 		promptSha256: input.promptSha256,
 		...(input.agentIdleGate ? { agentIdleGate: input.agentIdleGate } : {}),
 	};
-	let response: Awaited<ReturnType<typeof client.runtime.deliverPeerInstanceOriginatedTaskMessage.mutate>>;
+	const resultUnconfirmed = (detail: string) =>
+		new Error(
+			`这条消息的投递结果未确认（${detail}）：所属实例「${input.peerInstanceTarget.owningInstance.displayName}」可能已经受理。` +
+				`请用 kanban task --instance … message-status --task-id ${input.taskId} --idempotency-key ${input.idempotencyKey} 按原键查询；` +
+				"用同一个键重发也只会得到同一条消息。",
+		);
+	const deliver = async (signal: AbortSignal | null) => {
+		if (!signal) throw resultUnconfirmed("CLI 剩余时间不够再发一次请求");
+		return await client.runtime.deliverPeerInstanceOriginatedTaskMessage.mutate(request, { signal });
+	};
+
+	type DeliveryResponse = Awaited<ReturnType<typeof client.runtime.deliverPeerInstanceOriginatedTaskMessage.mutate>>;
+	let response: DeliveryResponse | null = null;
+	let reconciledAfterTransportFailure: Awaited<ReturnType<typeof readPeerInstanceTaskMessageStatus>> | null = null;
 	try {
-		response = await client.runtime.deliverPeerInstanceOriginatedTaskMessage.mutate(request);
+		response = await deliver(deadline.signal());
 	} catch (deliveryError) {
-		// 请求发出后连接中断，所属实例可能已经受理：先按原请求身份查结果，再决定是否重发。
+		if (!isPeerInstanceWriteOutcomeUnconfirmed(deliveryError)) throw deliveryError;
+		// 请求发出后结果不明，所属实例可能已经受理：先按原请求身份查结果，再决定是否重发。
 		// 查到记录就直接用它；确认没有记录才用同一个键重发一次（所属实例按键去重，重发不会变成第二条消息）。
-		const afterFailure = await readPeerInstanceTaskMessageStatus(
-			input.peerInstanceTarget,
-			input.taskId,
-			input.idempotencyKey,
-		).catch(() => null);
-		if (afterFailure === null) throw deliveryError;
+		const statusSignal = deadline.signal();
+		const afterFailure = statusSignal
+			? await readPeerInstanceTaskMessageStatus(
+					input.peerInstanceTarget,
+					input.taskId,
+					input.idempotencyKey,
+					statusSignal,
+				).catch(() => null)
+			: null;
+		if (afterFailure === null) throw resultUnconfirmed(toErrorMessage(deliveryError));
 		if (afterFailure.found) {
-			return toPeerInstanceTaskMessageCommandResult(input.peerInstanceTarget, input.idempotencyKey, afterFailure, {
-				reconciledByOriginalRequestIdentityAfterTransportFailure: true,
-			});
+			reconciledAfterTransportFailure = afterFailure;
+		} else {
+			try {
+				response = await deliver(deadline.signal());
+			} catch (resendError) {
+				if (!isPeerInstanceWriteOutcomeUnconfirmed(resendError)) throw resendError;
+				throw resultUnconfirmed(toErrorMessage(resendError));
+			}
 		}
-		response = await client.runtime.deliverPeerInstanceOriginatedTaskMessage.mutate(request);
 	}
-	if (!response.ok) throw new Error(response.error ?? "所属实例未受理这条消息。");
-	let latest: { owningInstanceLedgerIdempotencyKey: string; record: Record<string, unknown> | null } = response;
+	if (response && !response.ok) throw new Error(response.error ?? "所属实例未受理这条消息。");
+	let latest: { owningInstanceLedgerIdempotencyKey: string; record: Record<string, unknown> | null } =
+		response ?? (reconciledAfterTransportFailure as NonNullable<typeof reconciledAfterTransportFailure>);
 	if (input.waitForTerminalStatus) {
-		const deadlineAt =
+		const waitUntilEpochMs =
 			Date.now() +
-			resolveTaskMessageTerminalStatusWaitBudgetMs({
-				requestedWaitTimeoutMs: input.waitTimeoutMs ?? TASK_MESSAGE_TERMINAL_STATUS_WAIT_DEFAULT_TIMEOUT_MS,
-				cliHardTimeoutMs: resolveCliHardTimeoutMs(),
-				elapsedSinceCliStartMs: process.uptime() * 1000,
-			});
+			Math.min(input.waitTimeoutMs ?? TASK_MESSAGE_TERMINAL_STATUS_WAIT_DEFAULT_TIMEOUT_MS, deadline.remainingMs());
 		const isSettled = (record: Record<string, unknown> | null) =>
 			record !== null &&
 			isTaskMessageTerminalDeliveryStatusSettled(
 				record.terminal_delivery_status as TaskMessageTerminalDeliveryStatus,
 			);
-		while (!isSettled(latest.record) && Date.now() < deadlineAt) {
+		while (
+			!isSettled(latest.record) &&
+			waitUntilEpochMs - Date.now() >
+				TASK_MESSAGE_TERMINAL_STATUS_POLL_INTERVAL_MS + PEER_INSTANCE_COMMAND_MINIMUM_USEFUL_REQUEST_BUDGET_MS
+		) {
 			await new Promise((resolve) => setTimeout(resolve, TASK_MESSAGE_TERMINAL_STATUS_POLL_INTERVAL_MS));
-			// 等待期间读不到（对端暂时不可达）不算失败：保留上一次读到的真实状态。
+			// 每次轮询都是一次跨机往返，同样不能越过等待截止；读不到（对端暂时不可达）不算失败，保留上一次读到的真实状态。
 			latest =
 				(await readPeerInstanceTaskMessageStatus(
 					input.peerInstanceTarget,
 					input.taskId,
 					input.idempotencyKey,
+					AbortSignal.timeout(Math.max(1, Math.floor(waitUntilEpochMs - Date.now()))),
 				).catch(() => null)) ?? latest;
 		}
 	}
-	return toPeerInstanceTaskMessageCommandResult(input.peerInstanceTarget, input.idempotencyKey, latest, {
-		deliveredMessageOriginLine: response.deliveredMessageOriginLine,
-	});
+	return toPeerInstanceTaskMessageCommandResult(
+		input.peerInstanceTarget,
+		input.idempotencyKey,
+		latest,
+		response
+			? { deliveredMessageOriginLine: response.deliveredMessageOriginLine }
+			: { reconciledByOriginalRequestIdentityAfterTransportFailure: true },
+	);
 }
 
 async function readTaskMessageStatusCommand(input: {
@@ -2291,17 +2416,29 @@ export function registerTaskCommand(program: Command): void {
 	task
 		.option("--instance <name|id>", "把命令指向另一个已配对实例（显示名或持久实例 ID）；须同时给出 --project。")
 		.option("--project <workspaceId>", "所属实例上的项目 ID；只与 --instance 一起使用。")
+		.option(
+			"--expect-task-incarnation <createdAtEpochMs>",
+			"仅与 --instance 一起使用：目标卡的创建时间（task get 输出的 createdAt）。写命令交给所属实例核对，同号任务被删除重建后不会写到新卡上。",
+		)
 		.hook("preAction", async (_taskCommand, actionCommand) => {
 			const subcommandNames: string[] = [];
 			for (let command: Command | null = actionCommand; command && command !== task; command = command.parent) {
 				subcommandNames.unshift(command.name());
 			}
-			await activatePeerInstanceTaskTargetFromCommandOptions({
-				options: task.opts<{ instance?: string; project?: string }>(),
-				taskSubcommandPath: subcommandNames.join(" "),
-				listPairedPeers: async () =>
-					(await createRuntimeTrpcClient(null).peerInstanceAccess.listPairedPeers.query()).peers,
-			});
+			try {
+				await activatePeerInstanceTaskTargetFromCommandOptions({
+					options: task.opts<{ instance?: string; project?: string; expectTaskIncarnation?: string }>(),
+					taskSubcommandPath: subcommandNames.join(" "),
+					subcommandLocalProjectPath: actionCommand.opts<{ projectPath?: string }>().projectPath,
+					subcommandTaskIdOptionValueSource: actionCommand.getOptionValueSource("taskId"),
+					listPairedPeers: async () =>
+						(await createRuntimeTrpcClient(null).peerInstanceAccess.listPairedPeers.query()).peers,
+				});
+			} catch (error) {
+				// 任务命令约定 stdout 是一份 JSON：调用方（常是 agent）按它判断结果，不读 stderr。
+				printJson({ ok: false, error: toErrorMessage(error) });
+				throw new PeerInstanceTaskTargetRejectedAndReportedError(toErrorMessage(error));
+			}
 		});
 	const resolveWorkspaceIdForInjectedTaskSubcommands = async (projectPath: string | undefined) =>
 		getActivePeerInstanceTaskTarget()
@@ -2453,6 +2590,7 @@ export function registerTaskCommand(program: Command): void {
 						workspaceId,
 					).taskCardAction.setTaskCardShelvingStateWithoutSessionSideEffects.mutate({
 						taskId: options.taskId,
+						...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
 						isShelved: commandName === "shelve",
 					});
 					const snapshot = result.taskCardSnapshotAfterAction;

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { resolveTaskCreateEffectiveSettings } from "../commands/task-create-effective-settings-resolution";
 import { loadRuntimeConfig } from "../config/runtime-config";
@@ -10,11 +10,14 @@ import type {
 import type {
 	PeerKanbanInstanceOriginatedBacklogTaskCreationRequest,
 	PeerKanbanInstanceOriginatedBacklogTaskCreationResponse,
+	PeerKanbanInstanceOriginatedBacklogTaskCreationStatusResponse,
 } from "../core/peer-kanban-instance-originated-backlog-task-creation-contract";
+import { createUniqueTaskId } from "../core/task-id";
 import type {
 	KanbanRequestOriginActorEvidence,
 	PeerKanbanInstanceRequestOrigin,
 } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { loadWorkspaceBoardById, loadWorkspaceContext } from "../state/workspace-state";
 import {
 	createPeerKanbanInstanceAccessJsonDocumentStore,
@@ -27,8 +30,11 @@ import { readPeerKanbanInstanceAccessLocalSettings } from "./persistent-kanban-i
 // 「只建一次」靠每个项目一份受理记录（journal）保证，整个受理过程在这份记录的文件锁内完成：
 // - 同键同内容的请求（回执丢失后的重试、并发的两次请求）只会看到先到者留下的记录，返回同一张卡；
 // - 同键不同内容是冲突；
-// - 建卡前先落一条 pending 记录。runtime 在「卡已落盘、记录还没改成 created」之间崩溃时，重试会在看板上
-//   找到 pending 之后出现的、内容与请求一致的那张卡并认领它，而不是再建一张。
+// - 建卡前先落一条 pending 记录，里面写着这次要用的任务 ID（从全局任务身份登记簿取，全机不复用）。
+//   受理在「卡已落盘、记录还没改成 created」之间中断时，重试按这个 ID 在看板上找卡：找到就是那一次建的。
+//   不按内容找：内容相同的卡可以是另一次请求建的，内容也可能在建成后被人编辑过。
+//
+// 「接收新任务」开关在查过受理记录之后才判断：已经建过卡的请求在开关关闭后重放，仍然拿得到原来那张卡。
 
 interface PeerKanbanInstanceWorkspaceScope {
 	workspaceId: string;
@@ -40,7 +46,10 @@ export interface PeerKanbanInstanceOriginatedBacklogTaskCreationDependencies {
 		scope: PeerKanbanInstanceWorkspaceScope,
 		request: RuntimeKanbanCliTaskBoardMutationRequest,
 		evidence: KanbanRequestOriginActorEvidence,
+		serverInternalOptions?: { taskIdAlreadyAllocatedFromGlobalTaskIdentityRegistry?: string },
 	) => Promise<RuntimeKanbanCliTaskBoardMutationResponse>;
+	// 测试注入；缺省走全局任务身份登记簿（runtime 进程内），没有登记簿的进程按本看板现有 ID 生成。
+	allocateTaskIdForNewBacklogTaskCard?: (workspaceId: string) => Promise<string | null>;
 }
 
 const creationRecordSchema = z.object({
@@ -48,6 +57,7 @@ const creationRecordSchema = z.object({
 	requestFingerprint: z.string(),
 	status: z.enum(["pending", "created"]),
 	acceptedAtEpochMs: z.number(),
+	// pending：这次受理预留、建卡时要用的任务 ID。created：实际建出的卡。
 	taskId: z.string().nullable(),
 	taskIncarnationCreatedAtEpochMs: z.number().nullable(),
 });
@@ -57,6 +67,10 @@ const creationJournalSchema = z.object({
 	creations: z.array(creationRecordSchema),
 });
 type CreationJournal = z.infer<typeof creationJournalSchema>;
+
+// 受理记录只为「重试时认得出原请求」服务：保留最近的若干条即可，更早的已完成记录可以丢弃。
+// 未完成的（pending）不参与裁剪——丢了它，对应的重试就会再建一张卡。
+const MAXIMUM_RETAINED_COMPLETED_CREATION_RECORDS = 2_000;
 
 const journalStoresByWorkspaceId = new Map<string, PeerKanbanInstanceAccessJsonDocumentStore<CreationJournal>>();
 function journalStoreFor(workspaceId: string): PeerKanbanInstanceAccessJsonDocumentStore<CreationJournal> {
@@ -82,12 +96,62 @@ function fingerprintOf(requested: PeerKanbanInstanceOriginatedBacklogTaskCreatio
 	return createHash("sha256").update(JSON.stringify(stable), "utf8").digest("hex");
 }
 
-async function findCardOnBoard(
-	workspaceId: string,
-	predicate: (card: RuntimeBoardCard) => boolean,
-): Promise<RuntimeBoardCard | null> {
-	const board = await loadWorkspaceBoardById(workspaceId);
-	return board.columns.flatMap((column) => column.cards).find(predicate) ?? null;
+async function listCardsOnBoard(workspaceId: string): Promise<RuntimeBoardCard[]> {
+	return (await loadWorkspaceBoardById(workspaceId)).columns.flatMap((column) => column.cards);
+}
+
+function buildOwningInstanceLedgerIdempotencyKey(
+	origin: PeerKanbanInstanceRequestOrigin,
+	idempotencyKey: string,
+): string {
+	// 命名空间用 grantId（本实例签发、来访方无法自选），不用来访方握手时自报的实例 ID。
+	return `peer:${origin.peerKanbanInstanceAccessGrantId}:${idempotencyKey.trim()}`;
+}
+
+function withReplacedRecord(current: CreationJournal, record: CreationRecord): CreationJournal {
+	const others = current.creations.filter(
+		(existing) => existing.owningInstanceLedgerIdempotencyKey !== record.owningInstanceLedgerIdempotencyKey,
+	);
+	const completed = others.filter((existing) => existing.status === "created");
+	const overflow = completed.length - MAXIMUM_RETAINED_COMPLETED_CREATION_RECORDS;
+	const dropped =
+		overflow > 0
+			? new Set(
+					[...completed]
+						.sort((left, right) => left.acceptedAtEpochMs - right.acceptedAtEpochMs)
+						.slice(0, overflow)
+						.map((existing) => existing.owningInstanceLedgerIdempotencyKey),
+				)
+			: null;
+	return {
+		schemaVersion: 1,
+		creations: [
+			...(dropped ? others.filter((existing) => !dropped.has(existing.owningInstanceLedgerIdempotencyKey)) : others),
+			record,
+		],
+	};
+}
+
+// 只读：来访方按原幂等键查这次建卡的结果。read 档即可调用，所以建卡之后被降档或建卡请求本身失败时仍能对账。
+export async function readPeerKanbanInstanceOriginatedBacklogTaskCreationStatus(
+	scope: PeerKanbanInstanceWorkspaceScope,
+	origin: PeerKanbanInstanceRequestOrigin,
+	request: { idempotencyKey: string },
+): Promise<PeerKanbanInstanceOriginatedBacklogTaskCreationStatusResponse> {
+	const key = buildOwningInstanceLedgerIdempotencyKey(origin, request.idempotencyKey);
+	const record = (await journalStoreFor(scope.workspaceId).read()).creations.find(
+		(candidate) => candidate.owningInstanceLedgerIdempotencyKey === key,
+	);
+	if (!record || record.taskId === null) return { found: false };
+	const card = (await listCardsOnBoard(scope.workspaceId)).find((candidate) => candidate.id === record.taskId) ?? null;
+	// pending 记录只有在看板上确实有那张卡时才算「已建」。
+	if (record.status === "pending" && !card) return { found: false };
+	return {
+		found: true,
+		taskId: record.taskId,
+		taskIncarnationCreatedAtEpochMs: record.taskIncarnationCreatedAtEpochMs ?? card?.createdAt ?? null,
+		createdBacklogTaskCard: card,
+	};
 }
 
 export async function createBacklogTaskCardForPeerKanbanInstance(
@@ -97,30 +161,18 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 	evidence: KanbanRequestOriginActorEvidence,
 	request: PeerKanbanInstanceOriginatedBacklogTaskCreationRequest,
 ): Promise<PeerKanbanInstanceOriginatedBacklogTaskCreationResponse> {
-	// 「能否接收新任务」与访问权限是两个独立维度：关着时已有任务照常可读可操作，只是不收新卡。
-	if (!(await readPeerKanbanInstanceAccessLocalSettings()).acceptsNewTasksFromPeerInstances) {
-		return {
-			ok: false,
-			owningInstanceDoesNotAcceptNewTasks: true,
-			error: "这个实例当前不接收其他实例的新任务；已有任务不受影响。需要时在这个实例上开启接收新任务。",
-		};
-	}
 	const requested = request.requested;
 	if (requested.prompt.trim().length === 0) return { ok: false, error: "task prompt cannot be empty." };
 
-	// 命名空间用 grantId（本实例签发、来访方无法自选），不用来访方握手时自报的实例 ID。
-	const owningInstanceLedgerIdempotencyKey = `peer:${origin.peerKanbanInstanceAccessGrantId}:${request.idempotencyKey.trim()}`;
+	const owningInstanceLedgerIdempotencyKey = buildOwningInstanceLedgerIdempotencyKey(origin, request.idempotencyKey);
 	const requestFingerprint = fingerprintOf(requested);
 	const journal = journalStoreFor(scope.workspaceId);
-
-	const replaceRecord = (current: CreationJournal, record: CreationRecord): CreationJournal => ({
-		schemaVersion: 1,
-		creations: [
-			...current.creations.filter(
-				(existing) => existing.owningInstanceLedgerIdempotencyKey !== owningInstanceLedgerIdempotencyKey,
-			),
-			record,
-		],
+	const alreadyCreated = (card: RuntimeBoardCard | null, taskId: string, createdAt: number | null) => ({
+		ok: true as const,
+		createdByEarlierRequestWithSameIdempotencyKey: true,
+		createdBacklogTaskCard: card,
+		taskId,
+		...(createdAt === null ? {} : { taskIncarnationCreatedAtEpochMs: createdAt }),
 	});
 
 	// 整个受理过程在 journal 的文件锁内：并发的同键请求在这里排队，后到者看到的是先到者的结果。
@@ -139,50 +191,49 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 			};
 		}
 		if (existing?.status === "created" && existing.taskId !== null) {
-			const card = await findCardOnBoard(
-				scope.workspaceId,
-				(candidate) =>
-					candidate.id === existing.taskId && candidate.createdAt === existing.taskIncarnationCreatedAtEpochMs,
+			const card =
+				(await listCardsOnBoard(scope.workspaceId)).find(
+					(candidate) =>
+						candidate.id === existing.taskId && candidate.createdAt === existing.taskIncarnationCreatedAtEpochMs,
+				) ?? null;
+			return {
+				document: null,
+				result: alreadyCreated(card, existing.taskId, existing.taskIncarnationCreatedAtEpochMs),
+			};
+		}
+		if (existing?.status === "pending" && existing.taskId !== null) {
+			// 上一次受理在建卡前后中断。预留的任务 ID 全机不复用：看板上有这个 ID 的卡，就是那一次建出来的。
+			const reservedTaskId = existing.taskId;
+			const createdByInterruptedAttempt = (await listCardsOnBoard(scope.workspaceId)).find(
+				(candidate) => candidate.id === reservedTaskId,
 			);
+			if (createdByInterruptedAttempt) {
+				return {
+					document: withReplacedRecord(current, {
+						...existing,
+						status: "created",
+						taskIncarnationCreatedAtEpochMs: createdByInterruptedAttempt.createdAt,
+					}),
+					result: alreadyCreated(
+						createdByInterruptedAttempt,
+						createdByInterruptedAttempt.id,
+						createdByInterruptedAttempt.createdAt,
+					),
+				};
+			}
+		}
+
+		// 走到这里才是一次真正的新建。「能否接收新任务」与访问权限是两个独立维度：
+		// 关着时已有任务照常可读可操作，已受理过的建卡请求也照常对账，只是不收新卡。
+		if (!(await readPeerKanbanInstanceAccessLocalSettings()).acceptsNewTasksFromPeerInstances) {
 			return {
 				document: null,
 				result: {
-					ok: true,
-					createdByEarlierRequestWithSameIdempotencyKey: true,
-					createdBacklogTaskCard: card,
-					taskId: existing.taskId,
-					...(existing.taskIncarnationCreatedAtEpochMs === null
-						? {}
-						: { taskIncarnationCreatedAtEpochMs: existing.taskIncarnationCreatedAtEpochMs }),
+					ok: false,
+					owningInstanceDoesNotAcceptNewTasks: true,
+					error: "这个实例当前不接收其他实例的新任务；已有任务不受影响。需要时在这个实例上开启接收新任务。",
 				},
 			};
-		}
-		if (existing?.status === "pending") {
-			// 上一次受理在建卡前后中断。看板上若已有 pending 之后出现、内容一致的卡，就是那一次建出来的。
-			const orphan = await findCardOnBoard(
-				scope.workspaceId,
-				(candidate) =>
-					candidate.createdAt >= existing.acceptedAtEpochMs &&
-					candidate.prompt === requested.prompt &&
-					(requested.title === undefined || candidate.title === requested.title),
-			);
-			if (orphan) {
-				return {
-					document: replaceRecord(current, {
-						...existing,
-						status: "created",
-						taskId: orphan.id,
-						taskIncarnationCreatedAtEpochMs: orphan.createdAt,
-					}),
-					result: {
-						ok: true,
-						createdByEarlierRequestWithSameIdempotencyKey: true,
-						createdBacklogTaskCard: orphan,
-						taskId: orphan.id,
-						taskIncarnationCreatedAtEpochMs: orphan.createdAt,
-					},
-				};
-			}
 		}
 
 		const workspaceContext = await loadWorkspaceContext(scope.workspacePath, { autoCreateIfMissing: false });
@@ -219,17 +270,29 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 			};
 		}
 
-		// 先落 pending，再建卡：见文件头关于崩溃后认领的说明。pending 记录在锁内单独写盘，不能等建卡成功后一起写。
-		const acceptedAtEpochMs = existing?.acceptedAtEpochMs ?? Date.now();
+		// 先取好任务 ID、落 pending，再建卡。pending 在锁内单独写盘，不能等建卡成功后一起写——
+		// 中断后的重试要靠盘上的这个 ID 认出已经建好的卡。
+		const reservedTaskId =
+			(await (
+				deps.allocateTaskIdForNewBacklogTaskCard ??
+				((workspaceId) =>
+					allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable({
+						requestingWorkspaceId: workspaceId,
+					}))
+			)(scope.workspaceId)) ??
+			createUniqueTaskId(
+				new Set(boardBeforeCreate.columns.flatMap((column) => column.cards.map((card) => card.id))),
+				() => randomUUID(),
+			);
 		const pendingRecord: CreationRecord = {
 			owningInstanceLedgerIdempotencyKey,
 			requestFingerprint,
 			status: "pending",
-			acceptedAtEpochMs,
-			taskId: null,
+			acceptedAtEpochMs: existing?.acceptedAtEpochMs ?? Date.now(),
+			taskId: reservedTaskId,
 			taskIncarnationCreatedAtEpochMs: null,
 		};
-		await journal.writeWhileHoldingMutationLock(replaceRecord(current, pendingRecord));
+		await journal.writeWhileHoldingMutationLock(withReplacedRecord(current, pendingRecord));
 
 		const effectiveAgentId = effectiveSettings.resolvedSettings.effectiveAgentId.value;
 		const modelId = effectiveSettings.resolvedSettings.modelId.value;
@@ -264,11 +327,12 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 					},
 				},
 				evidence,
+				{ taskIdAlreadyAllocatedFromGlobalTaskIdentityRegistry: reservedTaskId },
 			)
 		).createdBacklogTaskCard;
 
 		return {
-			document: replaceRecord(current, {
+			document: withReplacedRecord(current, {
 				...pendingRecord,
 				status: "created",
 				taskId: created.id,

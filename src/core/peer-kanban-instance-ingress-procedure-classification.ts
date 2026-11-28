@@ -84,8 +84,10 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"taskEditorCreation.getStatus": read(),
 	"taskEditorCreation.listForTask": read(),
 	"conversationTree.getConversationSessionTurnProjection": read(),
-	// 查自己发过的消息的投递结果：只读，但只查得到本来源实例名下的记录。
+	// 查自己发过的消息、建过的卡的结果：只读，且只查得到本 grant 名下的记录。
+	// 放在只读档是为了对账：写请求发出后被降档或回执丢失时，来访方仍能确认它到底有没有生效。
 	"runtime.getPeerInstanceOriginatedTaskMessageStatus": read(),
+	"workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus": read(),
 
 	// ── 任务操作：发消息 ────────────────────────────────────────────────────────
 	"runtime.deliverPeerInstanceOriginatedTaskMessage": operate(),

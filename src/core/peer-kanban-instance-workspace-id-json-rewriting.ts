@@ -38,6 +38,29 @@ const KEY_NAMES_CARRYING_WORKSPACE_ID_ARRAY = new Set([
 // 值是「以项目 ID 为键的映射」。
 const KEY_NAMES_CARRYING_RECORD_KEYED_BY_WORKSPACE_ID = new Set(["mostRecentlyUsedTaskCreateBaseRefByProjectId"]);
 
+// 不透明子树：里面是别处产生的自由 JSON 或属于别的命名空间的 ID，改写器不进入。
+// - 工具调用的原始入参与结果、协议元数据、各类证据与历史原文：内容是 agent 或外部工具的数据，
+//   里面恰好叫 `projectId` / `workspaceId` 的字段与看板项目无关，改了就破坏原文。
+// - `actorAsResolvedByOriginKanbanInstance`：来访实例转述的发起方，其中的项目 ID 属于**来访实例**的命名空间，
+//   给它加上所属实例的限定会把来源任务标到错误的机器上。
+// 这是一张排除表而不是允许表：漏登记一个不透明子树的后果是其中的同名字段被多改写（原文保真问题），
+// 不会让所属实例的裸项目 ID 混进本机命名空间。
+const KEY_NAMES_OF_OPAQUE_SUBTREES_NOT_REWRITTEN = new Set([
+	"structuredToolCall",
+	"rawInput",
+	"rawOutput",
+	"protocolMetadata",
+	"evidence",
+	"actorAsResolvedByOriginKanbanInstance",
+	"launchSettingsSnapshot",
+	"supplementalLandCompletionEvidence",
+	"supplementalLandCompletionVerification",
+	"historicalCloseoutRecord",
+	"historicalRunSummary",
+	"nativeReceipt",
+	"eventPayload",
+]);
+
 export class PeerKanbanInstanceWorkspaceIdRewriteRejectedError extends Error {}
 
 type RewriteWorkspaceId = (workspaceId: string, keyName: string) => string;
@@ -47,7 +70,9 @@ function rewriteValue(value: unknown, rewriteWorkspaceId: RewriteWorkspaceId): u
 	if (value === null || typeof value !== "object") return value;
 	const rewritten: Record<string, unknown> = {};
 	for (const [key, entry] of Object.entries(value)) {
-		if (KEY_NAMES_CARRYING_ONE_WORKSPACE_ID.has(key) && typeof entry === "string") {
+		if (KEY_NAMES_OF_OPAQUE_SUBTREES_NOT_REWRITTEN.has(key)) {
+			rewritten[key] = entry;
+		} else if (KEY_NAMES_CARRYING_ONE_WORKSPACE_ID.has(key) && typeof entry === "string") {
 			rewritten[key] = rewriteWorkspaceId(entry, key);
 		} else if (KEY_NAMES_CARRYING_WORKSPACE_ID_ARRAY.has(key) && Array.isArray(entry)) {
 			rewritten[key] = entry.map((element) =>
@@ -78,6 +103,8 @@ export function rewriteQualifiedWorkspaceIdsToBareForOwningKanbanInstance<T>(
 	owningPersistentKanbanInstanceId: string,
 ): T {
 	return rewriteValue(value, (workspaceId, keyName) => {
+		// 空字符串表示「没有填」，不是一个项目 ID。
+		if (workspaceId === "") return workspaceId;
 		const parts = parsePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
 		if (!parts) {
 			throw new PeerKanbanInstanceWorkspaceIdRewriteRejectedError(

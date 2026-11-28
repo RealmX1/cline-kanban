@@ -163,6 +163,7 @@ import {
 	recordTaskMessageDeliveryRequestedIntoTaskConversationSessionWithoutBlocking,
 	recordUserQueuedTaskPromptDeliveryRequestedWithoutBlocking,
 } from "../inter-work-unit-relation-ledger/task-message-delivery-request-event-recording";
+import { buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation } from "../peer-kanban-instance-access/peer-kanban-instance-originated-task-message-delivery";
 import {
 	type AgentRaisedPendingUserDecisionAnswerTransportReceipt,
 	createAgentRaisedPendingUserDecisionAnswerDelivery,
@@ -4091,6 +4092,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					},
 					workspaceScope.workspaceId,
 					input,
+					// 来自其他实例的消息：Queue 里显示来源设备与发起方，而不是裸的 --source。
+					kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin
+						? {
+								queueDisplaySourceLabel: buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(
+									kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin,
+								).queueSourceLabel,
+							}
+						: {},
 				);
 				if (enqueueResponse.ok && enqueueResponse.injectionLedgerRecordDisposition === "created") {
 					recordAgentIdleGatedProgrammaticTaskMessageDeliveryRequestedWithoutBlocking({

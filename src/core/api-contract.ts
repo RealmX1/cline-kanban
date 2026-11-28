@@ -3427,6 +3427,9 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 			injectionLedgerTaskId: z.string().optional(),
 			// 调用方的 --source。交给终端投递时原样带上。
 			injectionSource: z.string(),
+			// 只用于 Queue 显示的来源标签（例：来自其他实例的消息显示来源设备与发起方）。
+			// 与 injectionSource 分开：后者承载后台让位语义，不能拿显示文字去改它。缺省时显示 injectionSource。
+			injectionSourceDisplayLabel: z.string().optional(),
 			// 条目落终态那一刻要镜像进账本的回执。只有出队引擎拿到真实终端回执时才写；其余落定路径
 			// （取消 / 过期 / 重启 / 撂下）的回执由落定后的 deliveryState 推出来，见
 			// src/core/queued-programmatic-injection-ledger-receipt-mirroring.ts。

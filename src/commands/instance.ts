@@ -5,7 +5,7 @@
 //   在 B 上：kanban instance settings --ingress-host <B 的可达地址> --ingress-port <端口>（立即生效）；
 //           kanban instance grant issue --accessor-name A --permission read   → 输出一次性配对码
 //   在 A 上：kanban instance peer add --url http://<B>:<端口> --pairing-code <配对码>
-// 撤权在 B 上执行 grant revoke，下一次请求即生效；B 的 runtime 停着时也能撤。
+// 撤权在 B 上执行 grant revoke，下一次请求即生效；B 的 runtime 停着时也能撤、能降档、能关入口。
 
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
@@ -13,7 +13,11 @@ import {
 	type PeerKanbanInstanceAccessPermissionLevel,
 	peerKanbanInstanceAccessPermissionLevelSchema,
 } from "../core/peer-kanban-instance-access-contract";
-import { revokeIssuedPeerKanbanInstanceAccessGrant } from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import {
+	revokeIssuedPeerKanbanInstanceAccessGrant,
+	setIssuedPeerKanbanInstanceAccessGrantPermissionLevel,
+} from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import { updatePeerKanbanInstanceAccessLocalSettings } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { isRuntimeConnectionRefusedTransportError } from "./cli-runtime-request-retry-while-kanban-runtime-restarts";
 import { createRuntimeTrpcClient } from "./task";
 
@@ -88,7 +92,7 @@ export function registerInstanceCommand(program: Command) {
 					if (ingressPort !== null && !(ingressPort >= 1 && ingressPort <= 65535)) {
 						throw new Error("--ingress-port 必须是 1-65535 的整数。");
 					}
-					return await client().peerInstanceAccess.updateLocalInstanceSettings.mutate({
+					const patch = {
 						...(options.acceptsNewTasks === undefined
 							? {}
 							: {
@@ -102,7 +106,18 @@ export function registerInstanceCommand(program: Command) {
 							: options.ingressHost && ingressPort !== null
 								? { ingressListener: { host: options.ingressHost, port: ingressPort } }
 								: {}),
-					});
+					};
+					try {
+						return await client().peerInstanceAccess.updateLocalInstanceSettings.mutate(patch);
+					} catch (error) {
+						// 关掉入口、关掉「接收新任务」不能因为 runtime 没在跑而做不了。离线写入与 runtime 用同一份
+						// schema 校验和同一把文件锁；runtime 下次启动时按新设置起（或不起）入口。
+						if (!isRuntimeConnectionRefusedTransportError(error)) throw error;
+						return {
+							settings: await updatePeerKanbanInstanceAccessLocalSettings(patch),
+							updatedWhileKanbanRuntimeWasNotRunning: true,
+						};
+					}
 				}),
 		);
 
@@ -167,12 +182,22 @@ export function registerInstanceCommand(program: Command) {
 		.requiredOption("--grant-id <id>", "grant 身份。")
 		.requiredOption("--permission <level>", "read | operate | operate_and_terminal。")
 		.action(async (options: { grantId: string; permission: string }) =>
-			runInstanceCommand(() =>
-				client().peerInstanceAccess.setGrantPermissionLevel.mutate({
-					grantId: options.grantId,
-					permissionLevel: parsePermissionLevel(options.permission),
-				}),
-			),
+			runInstanceCommand(async () => {
+				const permissionLevel = parsePermissionLevel(options.permission);
+				try {
+					return await client().peerInstanceAccess.setGrantPermissionLevel.mutate({
+						grantId: options.grantId,
+						permissionLevel,
+					});
+				} catch (error) {
+					// 与 revoke 相同：降档不能等 runtime 起来才能做。
+					if (!isRuntimeConnectionRefusedTransportError(error)) throw error;
+					return {
+						grant: await setIssuedPeerKanbanInstanceAccessGrantPermissionLevel(options.grantId, permissionLevel),
+						changedWhileKanbanRuntimeWasNotRunning: true,
+					};
+				}
+			}),
 		);
 	grant
 		.command("revoke")

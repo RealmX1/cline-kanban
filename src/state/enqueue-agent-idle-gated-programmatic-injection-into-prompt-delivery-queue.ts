@@ -31,6 +31,8 @@ export interface AgentIdleGatedProgrammaticInjectionEnqueueInput {
 	injectionLedgerIdempotencyKey: string;
 	injectionLedgerTaskId?: string;
 	injectionSource: string;
+	// 只用于 Queue 显示；缺省显示 injectionSource。
+	injectionSourceDisplayLabel?: string;
 	// 调用方给的「最多等 agent 空闲到这一刻」。直接当 expiresAt：过期收敛、投影、门控都已按它工作，
 	// 不另造一个只有程序化条目才看的截止字段。
 	agentIdleWaitDeadlineAtEpochMs: number;
@@ -85,6 +87,9 @@ export function applyAgentIdleGatedProgrammaticInjectionEnqueue(
 			injectionLedgerIdempotencyKey: input.injectionLedgerIdempotencyKey,
 			...(input.injectionLedgerTaskId ? { injectionLedgerTaskId: input.injectionLedgerTaskId } : {}),
 			injectionSource: input.injectionSource,
+			...(input.injectionSourceDisplayLabel
+				? { injectionSourceDisplayLabel: input.injectionSourceDisplayLabel }
+				: {}),
 			settledTerminalDeliveryReceipt: null,
 		},
 	};

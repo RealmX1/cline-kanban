@@ -37,6 +37,9 @@ export async function applyKanbanCliTaskBoardMutation(
 	workspaceScope: RuntimeTrpcWorkspaceScope,
 	request: RuntimeKanbanCliTaskBoardMutationRequest,
 	kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+	// 只供 runtime 进程内的调用方使用，不在 tRPC 契约上：调用方已经从全局登记簿取好了任务 ID
+	// （跨实例建卡在受理记录里预留 ID，中断后凭它认领）。任何来自请求的值都不能流到这里。
+	serverInternalOptions: { taskIdAlreadyAllocatedFromGlobalTaskIdentityRegistry?: string } = {},
 ): Promise<RuntimeKanbanCliTaskBoardMutationResponse> {
 	const taskMutationIntentWithResolvedActor = await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
 		taskMutationIntentKind:
@@ -47,11 +50,11 @@ export async function applyKanbanCliTaskBoardMutation(
 
 	const fieldValues = request.backlogTaskCardFieldValuesResolvedByKanbanCli;
 	// Y-EVENT-12：id 由 runtime 对全局 task 身份登记簿分配；漏斗在锁内再校验一次。
-	const allocatedTaskIdForNewBacklogTaskCard = await allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable(
-		{
+	const allocatedTaskIdForNewBacklogTaskCard =
+		serverInternalOptions.taskIdAlreadyAllocatedFromGlobalTaskIdentityRegistry ??
+		(await allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable({
 			requestingWorkspaceId: workspaceScope.workspaceId,
-		},
-	);
+		}));
 	const mutation = await mutateWorkspaceState(
 		workspaceScope.workspacePath,
 		taskMutationIntentWithResolvedActor,

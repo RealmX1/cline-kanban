@@ -555,6 +555,8 @@ import {
 import {
 	peerKanbanInstanceOriginatedBacklogTaskCreationRequestSchema,
 	peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema,
+	peerKanbanInstanceOriginatedBacklogTaskCreationStatusRequestSchema,
+	peerKanbanInstanceOriginatedBacklogTaskCreationStatusResponseSchema,
 } from "../core/peer-kanban-instance-originated-backlog-task-creation-contract";
 import {
 	peerKanbanInstanceOriginatedTaskMessageDeliveryRequestSchema,
@@ -748,7 +750,10 @@ import {
 	getActivePeerKanbanInstanceIngressListener,
 	reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
-import { createBacklogTaskCardForPeerKanbanInstance } from "../peer-kanban-instance-access/peer-kanban-instance-originated-backlog-task-creation";
+import {
+	createBacklogTaskCardForPeerKanbanInstance,
+	readPeerKanbanInstanceOriginatedBacklogTaskCreationStatus,
+} from "../peer-kanban-instance-access/peer-kanban-instance-originated-backlog-task-creation";
 import {
 	buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation,
 	deliverPeerKanbanInstanceOriginatedTaskMessage,
@@ -1186,6 +1191,8 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeKanbanCliTaskBoardMutationRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+			// 仅进程内调用方可用（见实现处的说明）；tRPC procedure 不传这个参数。
+			serverInternalOptions?: { taskIdAlreadyAllocatedFromGlobalTaskIdentityRegistry?: string },
 		) => Promise<RuntimeKanbanCliTaskBoardMutationResponse>;
 		loadWorkspaceChanges: (scope: RuntimeTrpcWorkspaceScope) => Promise<RuntimeWorkspaceChangesResponse>;
 		loadGitLog: (scope: RuntimeTrpcWorkspaceScope, input: RuntimeGitLogRequest) => Promise<RuntimeGitLogResponse>;
@@ -2785,6 +2792,14 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 				ctx.kanbanRequestOriginActorEvidence,
 				input,
 			);
+		}),
+	getPeerInstanceOriginatedBacklogTaskCreationStatus: workspaceProcedure
+		.input(peerKanbanInstanceOriginatedBacklogTaskCreationStatusRequestSchema)
+		.output(peerKanbanInstanceOriginatedBacklogTaskCreationStatusResponseSchema)
+		.query(async ({ ctx, input }) => {
+			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例的查询。" });
+			return await readPeerKanbanInstanceOriginatedBacklogTaskCreationStatus(ctx.workspaceScope, origin, input);
 		}),
 	applyKanbanCliTaskBoardMutation: workspaceProcedure
 		.input(runtimeKanbanCliTaskBoardMutationRequestSchema)

@@ -32,8 +32,8 @@ export const peerKanbanInstanceOriginatedTaskMessageDeliveryResponseSchema = z.o
 	idempotencyConflict: z.boolean().optional(),
 	// 所属实例账本里实际使用的键（带来源实例前缀），供在所属实例上排查时对照。
 	owningInstanceLedgerIdempotencyKey: z.string(),
-	// 所属实例加在正文前的那一行。
-	deliveredMessageOriginLine: z.string(),
+	// 所属实例加在正文前的那一行；正文是单行斜杠命令时原样送达，这里为 null。
+	deliveredMessageOriginLine: z.string().nullable(),
 	record: z.record(z.string(), z.unknown()).nullable(),
 });
 export type PeerKanbanInstanceOriginatedTaskMessageDeliveryResponse = z.infer<

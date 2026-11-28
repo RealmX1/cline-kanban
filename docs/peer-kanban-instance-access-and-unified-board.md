@@ -102,7 +102,7 @@ kanban task create --instance ws-b --project cline-kanban --idempotency-key <键
 3. 请求里的项目 ID 由限定改成裸的；属于别的实例或本机的 ID 直接拒绝。响应里的项目 ID 由裸的改成限定的（`src/core/peer-kanban-instance-workspace-id-json-rewriting.ts`）。承载项目 ID 的键名在该文件里逐个登记，不用后缀匹配。
 4. 只对读请求在连接失败时自动重试一次。写请求结果不明时不重发，报「结果未确认」。
 
-限定项目 ID 绝不能进入本机的 workspace scope 解析：以 `workspaceId` 拼路径的断言会抛错，这是有意保留的绊线。
+限定项目 ID 绝不能进入本机的 workspace scope 解析。拦住它的是两道明确的检查：本机 runtime 在解析 workspace scope 之前把所有带 `~` 的项目 ID 交给转发层（不可转发的 procedure 直接拒绝），以及项目索引里查不到这样的 ID。以 `workspaceId` 拼路径的函数本身不做校验，不能指望它们兜底。
 
 ### 来源归因
 

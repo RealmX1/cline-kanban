@@ -90,6 +90,58 @@ describe("所属实例的响应：裸 ID → 限定 ID", () => {
 		).toEqual(bare);
 	});
 
+	it("不进入不透明子树：工具调用原文与转述的发起方保持原样", () => {
+		const response = {
+			messages: [
+				{
+					workspaceId: "cline-kanban",
+					meta: {
+						structuredToolCall: {
+							rawInput: { projectId: "my-gcp-project", workspaceId: "slack-workspace" },
+							rawOutput: [{ projectId: "another" }],
+							protocolMetadata: { workspaceId: "x" },
+						},
+					},
+				},
+			],
+			history: [
+				{
+					actor: {
+						kanbanActorKind: "kanban_peer_instance_forwarded_actor",
+						originPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+						actorAsResolvedByOriginKanbanInstance: {
+							kanbanActorKind: "kanban_board_card_work_unit",
+							actingKanbanBoardCardWorkUnit: { workspaceId: "cline-kanban", taskId: "cc1b8" },
+						},
+					},
+				},
+				{
+					// 所属实例自己的卡作为行动者：它的项目确实在所属实例上，照常加限定。
+					actor: {
+						kanbanActorKind: "kanban_board_card_work_unit",
+						actingKanbanBoardCardWorkUnit: { workspaceId: "cline-kanban", taskId: "0030c" },
+					},
+				},
+			],
+			report: { evidence: { projectId: "kept" } },
+		};
+		const rewritten = qualifyBareWorkspaceIdsFromOwningKanbanInstance(response, OWNER);
+		expect(rewritten.messages[0]?.workspaceId).toBe(`${OWNER}~cline-kanban`);
+		expect(rewritten.messages[0]?.meta.structuredToolCall).toEqual(response.messages[0]?.meta.structuredToolCall);
+		expect(rewritten.history[0]?.actor.actorAsResolvedByOriginKanbanInstance).toEqual(
+			response.history[0]?.actor.actorAsResolvedByOriginKanbanInstance,
+		);
+		expect(rewritten.history[1]?.actor.actingKanbanBoardCardWorkUnit?.workspaceId).toBe(`${OWNER}~cline-kanban`);
+		expect(rewritten.report.evidence).toEqual({ projectId: "kept" });
+		// 请求方向同样不进入：自由内容里出现这些键名不会让请求被拒。
+		expect(
+			rewriteQualifiedWorkspaceIdsToBareForOwningKanbanInstance(
+				{ workspaceId: `${OWNER}~cline-kanban`, evidence: { projectId: "kept" }, targetWorkspaceId: "" },
+				OWNER,
+			),
+		).toEqual({ workspaceId: "cline-kanban", evidence: { projectId: "kept" }, targetWorkspaceId: "" });
+	});
+
 	it("空字符串和已带限定的值原样保留，不二次包装", () => {
 		const response = { workspaceId: "", projectId: `${OTHER}~x` };
 		expect(qualifyBareWorkspaceIdsFromOwningKanbanInstance(response, OWNER)).toEqual(response);
