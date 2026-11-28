@@ -18,6 +18,7 @@ import {
 import {
 	createPeerTaskClaimService,
 	type PeerTaskClaimService,
+	resolveClaimedTaskAgentPermissionModeCeiling,
 } from "../../../src/peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import {
 	createPeerTaskReleaseService,
@@ -748,6 +749,69 @@ describe("认领服务：复制为独立新任务之后与来源的对账", () =
 		expect(await h.sourceStatus(claimId)).toMatchObject({ phase: "frozen" });
 	});
 
+	const stopRequest = {
+		authorization: { userQuote: "不用再等来源了", sourceReference: "测试" },
+		initiator: { initiatorKind: "web_ui_user" as const },
+	};
+
+	it(
+		"本机用户停止对账：请来源解除围栏，复制卡记为已停止；没有来源关系快照时如实返回",
+		{ timeout: 60_000 },
+		async () => {
+			const h = await harness();
+			const claimId = await h.stallAtCommitSent();
+			h.faults.getStatus = "unreachable";
+			await h.copy(claimId);
+			expect(await h.claim.readSourceRelationNeighborhoodSnapshot(claimId)).toEqual({
+				state: "not_captured",
+				snapshot: null,
+			});
+			const result = await h.claim.stopCopyReconciliation(claimId, stopRequest);
+			expect(result.stopped).toBe(true);
+			expect(result.record?.copyReconciliation).toMatchObject({ state: "stopped" });
+			expect(result.record?.copyReconciliation?.message).toContain("已请来源解除围栏");
+			expect(
+				(await h.targetCard(await h.readRecord(claimId)))?.card.taskPeerInstanceOwnershipTransfer,
+			).toMatchObject({
+				sourceReconciliation: { state: "stopped" },
+			});
+			expect(await h.sourceStatus(claimId)).toMatchObject({ phase: "aborted" });
+			expect((await h.claim.stopCopyReconciliation(claimId, stopRequest)).stopped).toBe(false);
+			expect((await h.readRecord(claimId)).copyReconciliation?.stopRequest).toMatchObject({
+				initiator: { initiatorKind: "web_ui_user" },
+				authorization: { userQuote: "不用再等来源了" },
+			});
+		},
+	);
+
+	it("停止对账时来源不可达：如实记为来源结果未知，不写成两边各自独立", { timeout: 60_000 }, async () => {
+		const h = await harness();
+		const claimId = await h.stallAtCommitSent();
+		h.faults.getStatus = "unreachable";
+		h.faults.cancel = "unreachable";
+		await h.copy(claimId);
+		const result = await h.claim.stopCopyReconciliation(claimId, stopRequest);
+		expect(result.stopped).toBe(true);
+		expect(result.record?.copyReconciliation?.message).toContain("来源上的结果未知");
+	});
+
+	it("停止对账时发现来源其实已迁出：转为正常认领，返回值说明是转认领而不是失败", { timeout: 60_000 }, async () => {
+		const h = await harness();
+		h.faults.commit = "drop_response";
+		const claimId = await h.startClaim();
+		await waitFor(
+			() => h.sourceStatus(claimId),
+			(status) => status?.found === true && status.phase === "released",
+			"来源已迁出",
+		);
+		h.faults.getStatus = "unreachable";
+		await h.waitForRecord(claimId, (record) => record.phase === "commit_sent", "停在 commit_sent");
+		await h.copy(claimId);
+		const result = await h.claim.stopCopyReconciliation(claimId, stopRequest);
+		expect(result).toMatchObject({ stopped: false, upgradedToClaim: true });
+		expect(result.record?.phase).toBe("active");
+	});
+
 	it("复制决定已落盘、复制途中中断：重启后的作业把复制做完并开始对账", { timeout: 60_000 }, async () => {
 		const h = await harness();
 		const claimId = await h.stallAtCommitSent();
@@ -777,6 +841,52 @@ describe("认领服务：复制为独立新任务之后与来源的对账", () =
 		h.faults.getStatus = "online";
 		h.faults.commit = "online";
 		await h.waitForRecord(claimId, (record) => record.phase === "active", "重连后转为正常认领");
+	});
+});
+
+describe("认领服务：发起时的绑定与权限上限", () => {
+	it("发起时来源卡已换代（与预检时看到的不是同一张）就不认领", { timeout: 60_000 }, async () => {
+		const h = await harness();
+		const response = await h.claim.start(
+			{
+				sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+				sourceWorkspaceId: h.sourceScope.workspaceId,
+				taskIds: [SOURCE_TASK_ID],
+				targetWorkspaceId: h.targetScope.workspaceId,
+				busyStrategy: "wait_until_ready",
+				keepSourceAgentPermissionMode: false,
+				expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId: { [SOURCE_TASK_ID]: SOURCE_TASK_CREATED_AT + 1 },
+			},
+			{ claimInitiator: { initiatorKind: "web_ui_user" }, ledgerActorEnvelope: null },
+		);
+		expect(response.claims).toEqual([]);
+		expect(response.notStarted[0]?.message).toContain("已经换代");
+		expect(await h.sourceStatus(randomUUID())).toMatchObject({ found: false });
+		expect((await h.sourceCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+	});
+
+	it("权限档位上限：默认收紧到本机默认档；授权保留时上限是来源卡自己的档位，侧会话更宽的照样收紧", () => {
+		expect(
+			resolveClaimedTaskAgentPermissionModeCeiling(
+				{ keepSourceAgentPermissionMode: false },
+				"ask_for_every_tool_use",
+				"bypass_all_permission_prompts",
+			),
+		).toBe("ask_for_every_tool_use");
+		expect(
+			resolveClaimedTaskAgentPermissionModeCeiling(
+				{ keepSourceAgentPermissionMode: true },
+				"ask_for_every_tool_use",
+				"auto_approve_file_edits_only",
+			),
+		).toBe("auto_approve_file_edits_only");
+		expect(
+			resolveClaimedTaskAgentPermissionModeCeiling(
+				{ keepSourceAgentPermissionMode: true },
+				"auto_approve_file_edits_only",
+				"ask_for_every_tool_use",
+			),
+		).toBe("auto_approve_file_edits_only");
 	});
 });
 

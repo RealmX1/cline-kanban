@@ -1,0 +1,138 @@
+import {
+	buildPeerKanbanInstanceQualifiedWorkspaceId,
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+	parsePeerKanbanInstanceQualifiedWorkspaceId,
+} from "@runtime-peer-kanban-instance-qualified-workspace-id";
+import type { RuntimeProjectSummary, RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
+import type { BoardCard } from "@/types";
+
+// 卡片上跨实例认领相关的判定与文案（纯函数，便于测试）。卡片字段 `taskPeerInstanceOwnershipTransfer` 的语义见
+// src/core/peer-task-claim-contract.ts：A 上 releasing（requested／frozen 时被围栏，released 是已迁出的墓碑卡），
+// B 上 claimed（awaiting_source_release 时被围栏）或 copied（复制为独立新任务，可执行）。
+
+type CardWithTransfer = Pick<BoardCard, "taskPeerInstanceOwnershipTransfer">;
+
+export type ClaimedOrCopiedTaskPeerInstanceOwnershipTransfer = Extract<
+	RuntimeTaskPeerInstanceOwnershipTransfer,
+	{ role: "claimed_from_peer_instance" | "copied_from_peer_instance_without_release_evidence" }
+>;
+
+// 迁移进行中、两侧都被围栏的卡：界面不给启动、移列、编辑与搁置。已迁出的墓碑卡另算（见下）。
+export function isTaskCardFencedByPeerInstanceOwnershipTransfer(card: CardWithTransfer): boolean {
+	const transfer = card.taskPeerInstanceOwnershipTransfer;
+	return (
+		(transfer?.role === "releasing_to_peer_instance" && transfer.phase !== "released") ||
+		(transfer?.role === "claimed_from_peer_instance" && transfer.phase === "awaiting_source_release")
+	);
+}
+
+// 已迁出、或迁移进行中：卡上不给任何会改动执行或位置的动作。
+export function isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card: CardWithTransfer): boolean {
+	const transfer = card.taskPeerInstanceOwnershipTransfer;
+	return (
+		isTaskCardFencedByPeerInstanceOwnershipTransfer(card) ||
+		(transfer?.role === "releasing_to_peer_instance" && transfer.phase === "released")
+	);
+}
+
+export function findProjectSummary(
+	projects: readonly RuntimeProjectSummary[],
+	workspaceId: string | null,
+): RuntimeProjectSummary | null {
+	if (!workspaceId) return null;
+	return projects.find((project) => project.id === workspaceId) ?? null;
+}
+
+// 某台实例上的项目在本机统一看板里的摘要：那台实例就是本机时是裸 workspaceId 的本机项目，否则是限定 ID
+// `<实例>~<workspaceId>` 的远端项目；那台实例不在本机配对列表里（没有这个项目）、或本机实例 ID 还没读到时为 null。
+export function findProjectOfKanbanInstance(
+	projects: readonly RuntimeProjectSummary[],
+	persistentKanbanInstanceId: string,
+	workspaceId: string,
+	localPersistentKanbanInstanceId: string | null,
+): RuntimeProjectSummary | null {
+	if (localPersistentKanbanInstanceId !== null && persistentKanbanInstanceId === localPersistentKanbanInstanceId)
+		return projects.find((project) => project.id === workspaceId && !project.owningPeerKanbanInstance) ?? null;
+	let qualifiedWorkspaceId: string;
+	try {
+		qualifiedWorkspaceId = buildPeerKanbanInstanceQualifiedWorkspaceId({ persistentKanbanInstanceId, workspaceId });
+	} catch {
+		return null;
+	}
+	return findProjectSummary(projects, qualifiedWorkspaceId);
+}
+
+// 远端项目里的卡能不能从这里发起「认领到本机」：依据本机最近一次读到的所属实例状态；未知时放行，由所属实例判定。
+// 返回 null 表示可以；否则是给人看的原因。本机项目的卡不显示入口（返回 undefined）。
+export function describeWhyClaimingTaskFromPeerInstanceProjectIsUnavailable(
+	project: Pick<RuntimeProjectSummary, "id" | "availability" | "owningPeerKanbanInstance"> | null,
+	card: Pick<BoardCard, "taskPeerInstanceOwnershipTransfer">,
+): string | null | undefined {
+	const owner = project?.owningPeerKanbanInstance;
+	if (!project || !owner || !looksLikePeerKanbanInstanceQualifiedWorkspaceId(project.id)) return undefined;
+	const transfer = card.taskPeerInstanceOwnershipTransfer;
+	if (transfer?.role === "releasing_to_peer_instance")
+		return transfer.phase === "released"
+			? `这张卡已经迁到「${transfer.claimingPeerInstance.displayName}」。`
+			: `这张卡正在迁到「${transfer.claimingPeerInstance.displayName}」。`;
+	if (transfer?.role === "claimed_from_peer_instance" && transfer.phase === "awaiting_source_release")
+		return "这张卡本身还在等它的来源实例确认迁出，激活之前不能再认领。";
+	if (project.availability.status !== "available" || owner.reachabilityStatus !== "reachable")
+		return `「${owner.displayName}」当前读不到，暂时不能认领它的任务。`;
+	if (owner.peerProtocolVersionCompatible === false)
+		return `「${owner.displayName}」与本机的跨实例协议版本不一致；请把两台设备升级到相同版本后再认领。`;
+	if (owner.grantedPermissionLevel === "read")
+		return `「${owner.displayName}」给本机的是只读权限（read），认领需要 operate 或以上。`;
+	if (owner.releasesTasksToPeerInstances === false)
+		return `「${owner.displayName}」没有开放认领；需要在那台设备上运行 kanban instance settings --releases-tasks true。`;
+	return null;
+}
+
+export function parseRemoteProjectId(workspaceId: string) {
+	return looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)
+		? parsePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)
+		: null;
+}
+
+const MAIN_SESSION_CONTINUATION_LABEL = {
+	native_resume: "主会话按原生对话续接",
+	fresh_session: "主会话是全新会话（原生对话没能迁过来）",
+	no_session: "来源没有会话",
+} as const;
+
+export function describeMainSessionContinuation(
+	transfer: Extract<
+		RuntimeTaskPeerInstanceOwnershipTransfer,
+		{ role: "claimed_from_peer_instance" | "copied_from_peer_instance_without_release_evidence" }
+	>,
+): string | null {
+	return transfer.mainSessionContinuation ? MAIN_SESSION_CONTINUATION_LABEL[transfer.mainSessionContinuation] : null;
+}
+
+export type CopiedTaskSourceReconciliationPresentation = {
+	label: string;
+	tone: "neutral" | "warning";
+	detail: string | null;
+	canStop: boolean;
+};
+
+// 复制卡与来源的对账状态。没有这个字段的旧卡（复制早于对账功能）不显示。
+export function describeCopiedTaskSourceReconciliation(
+	transfer: Extract<
+		RuntimeTaskPeerInstanceOwnershipTransfer,
+		{ role: "copied_from_peer_instance_without_release_evidence" }
+	>,
+): CopiedTaskSourceReconciliationPresentation | null {
+	const reconciliation = transfer.sourceReconciliation;
+	if (!reconciliation) return null;
+	if (reconciliation.state === "watching")
+		return {
+			label: "正在与来源对账",
+			tone: "neutral",
+			detail: `来源重连、仍冻结且冻结之后没被改过时，这张卡自动转为正常认领；来源已中止迁出时标记为分叉。`,
+			canStop: true,
+		};
+	if (reconciliation.state === "diverged")
+		return { label: "与来源分叉", tone: "warning", detail: reconciliation.message, canStop: false };
+	return { label: "已停止与来源对账", tone: "neutral", detail: reconciliation.message, canStop: false };
+}

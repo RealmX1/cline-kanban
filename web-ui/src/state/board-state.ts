@@ -16,6 +16,7 @@ import type {
 	RuntimeTaskWorktreeMode,
 } from "@/runtime/types";
 import { isAllowedCrossColumnCardMove, type ProgrammaticCardMoveInFlight } from "@/state/drag-rules";
+import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import {
 	type BoardCard,
 	type BoardColumn,
@@ -719,7 +720,7 @@ export function resolveTaskCardDropFromDragResultByTaskId(
 	const destinationCards =
 		board.columns.find((column) => column.id === toColumnId)?.cards.filter((card) => card.id !== selection.card.id) ??
 		[];
-	const visibleDestinationCards = destinationCards.filter((card) => !card.taskShelvingState?.isShelved);
+	const visibleDestinationCards = destinationCards.filter((card) => !isTaskCardDisplayedOutsideItsStage(card));
 	const destinationAnchor = visibleDestinationCards[destination.index];
 	const destinationIndexWithinFullBoard = destinationAnchor
 		? destinationCards.findIndex((card) => card.id === destinationAnchor.id)
@@ -728,7 +729,7 @@ export function resolveTaskCardDropFromDragResultByTaskId(
 		const isDroppedOntoOwnPosition =
 			source.droppableId === destination.droppableId &&
 			selection.column.cards
-				.filter((card) => !card.taskShelvingState?.isShelved)
+				.filter((card) => !isTaskCardDisplayedOutsideItsStage(card))
 				.findIndex((card) => card.id === selection.card.id) === destination.index;
 		// Backlog 按 Description 最后更新时间排序，手动重排会被下一次排序立刻覆盖（同 applyDragResult）。
 		if (isDroppedOntoOwnPosition || fromColumnId === "backlog") {
@@ -768,7 +769,7 @@ export function placeTaskCardIntoBoardColumnAtIndexByTaskId(
 ): { board: BoardData; placed: boolean } {
 	const selection = findCardSelection(board, taskId);
 	const targetColumn = board.columns.find((column) => column.id === targetColumnId);
-	if (!selection || !targetColumn || selection.card.taskShelvingState?.isShelved) {
+	if (!selection || !targetColumn || isTaskCardDisplayedOutsideItsStage(selection.card)) {
 		return { board, placed: false };
 	}
 	const isReorderWithinColumn = selection.column.id === targetColumnId;

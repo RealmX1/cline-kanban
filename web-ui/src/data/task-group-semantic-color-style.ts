@@ -10,6 +10,7 @@ const taskGroupSemanticColors: Record<string, string> = {
 	prompt_cache_warm: "var(--color-status-orange)",
 	remaining: "var(--color-text-secondary)",
 	shelved: "var(--color-text-secondary)",
+	peer_moved_out: "var(--color-text-secondary)",
 };
 
 /** 分组外框与标题共用图标的语义色，卡片内容继续使用中性色。 */

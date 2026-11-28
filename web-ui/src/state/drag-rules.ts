@@ -85,6 +85,8 @@ export function isCardDropDisabled(
 	if (!activeDragSourceColumnId) {
 		return false;
 	}
+	// 已迁出的墓碑卡只读：不能拖进、拖出（含拖进搁置），也不在组内重排。
+	if (columnId === "peer_moved_out" || activeDragSourceColumnId === "peer_moved_out") return true;
 	if (columnId === "shelved") return activeDragSourceColumnId === "shelved";
 	if (activeDragSourceColumnId === "shelved") return false;
 	if (columnId === "review") {

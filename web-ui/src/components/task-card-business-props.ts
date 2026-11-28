@@ -4,6 +4,10 @@ import { collectStableTaskConversationSessionActivityPresentationObservations } 
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import type { BoardCard, BoardColumnId } from "@/types";
 import type { TaskCardMoveIntoDoneRequestHandler } from "@/types/task-card-move-into-done-request";
+import {
+	isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer,
+	isTaskCardFencedByPeerInstanceOwnershipTransfer,
+} from "@/utils/peer-task-claim-card-presentation";
 
 const conversationSessionsGroupedByOwningTask = new WeakMap<
 	Record<string, RuntimeTaskSessionSummary>,
@@ -86,7 +90,9 @@ export function buildTaskCardBusinessProps({
 	workspacePath,
 	defaultAgentId = null,
 }: BuildTaskCardBusinessPropsInput): TaskCardBusinessProps {
-	const isShelved = card.taskShelvingState?.isShelved === true;
+	// 迁移进行中（两侧都被围栏）与已迁出的卡：不给启动、移列、编辑与搁置（运行时同样会拒绝，这里提前不显示）。
+	const isWithheldByPeerTransfer = isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card);
+	const isShelved = card.taskShelvingState?.isShelved === true || isWithheldByPeerTransfer;
 	const isBacklog = columnId === "backlog";
 	const isInProgress = columnId === "in_progress";
 	const isReview = columnId === "review";
@@ -113,25 +119,28 @@ export function buildTaskCardBusinessProps({
 			),
 		selected,
 		// backlog 与 in_progress 两列可启动；「in_progress 且已有活会话时不显示启动按钮」由卡体自己再判一层。
-		onStart: isBacklog || (isInProgress && !isShelved) ? handlers.onStartTask : undefined,
+		onStart:
+			!isWithheldByPeerTransfer && (isBacklog || (isInProgress && !isShelved)) ? handlers.onStartTask : undefined,
 		onMoveToTrash: !isShelved && isArchivableIntoDone ? handlers.onMoveToTrashTask : undefined,
 		onMoveToValidation: !isShelved && isReview ? handlers.onMoveToValidationTask : undefined,
 		// 手动把 In Progress 卡翻入 Review：卡死/空闲会话拖不进 Review 时的兜底入口。
 		onMoveToReview: !isShelved && isInProgress ? handlers.onMoveToReviewTask : undefined,
 		onRestoreFromTrash: !isShelved && isTrash ? handlers.onRestoreFromTrashTask : undefined,
-		onDeleteTask: handlers.onDeleteTask,
+		// 迁移进行中的卡不能删（删了迁移就没有了来源或落点）；已迁出的墓碑卡可以删。
+		onDeleteTask: isTaskCardFencedByPeerInstanceOwnershipTransfer(card) ? undefined : handlers.onDeleteTask,
 		onCancelAutomaticAction: handlers.onCancelAutomaticTaskAction,
-		onSaveTitle: handlers.onSaveTitle,
-		onOpenTaskEditor: isBacklog ? handlers.onEditTask : undefined,
-		onRequestPinToTaskPinboard: handlers.onRequestPinToTaskPinboard,
-		onUnpinFromTaskPinboard: handlers.onUnpinFromTaskPinboard,
-		onSetTaskShelvingState: handlers.onSetTaskShelvingState,
+		// 迁移进行中与已迁出的卡运行时拒绝改字段、置顶也会被整板保存改回：不给入口。
+		onSaveTitle: isWithheldByPeerTransfer ? undefined : handlers.onSaveTitle,
+		onOpenTaskEditor: isBacklog && !isWithheldByPeerTransfer ? handlers.onEditTask : undefined,
+		onRequestPinToTaskPinboard: isWithheldByPeerTransfer ? undefined : handlers.onRequestPinToTaskPinboard,
+		onUnpinFromTaskPinboard: isWithheldByPeerTransfer ? undefined : handlers.onUnpinFromTaskPinboard,
+		onSetTaskShelvingState: isWithheldByPeerTransfer ? undefined : handlers.onSetTaskShelvingState,
 		isMoveToTrashLoading: isArchivableIntoDone ? (handlers.moveToTrashLoadingById?.[card.id] ?? false) : false,
 		isMoveToValidationLoading: isReview ? (handlers.moveToValidationLoadingById?.[card.id] ?? false) : false,
 		isMoveToReviewLoading: isInProgress ? (handlers.moveToReviewLoadingById?.[card.id] ?? false) : false,
 		workspacePath,
 		resolveTaskWorkspaceAbsoluteDirectoryPath: handlers.resolveTaskWorkspaceAbsoluteDirectoryPath,
 		defaultAgentId,
-		onClick: isBacklog ? handlers.onEditTask : onActivateCard,
+		onClick: isBacklog && !isWithheldByPeerTransfer ? handlers.onEditTask : onActivateCard,
 	};
 }

@@ -13,6 +13,7 @@ import {
 	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
 	isTaskCardWithinCrossProjectTaskSwitcherActivityScope,
 } from "../core/cross-project-recently-active-task-switcher-section-assignment";
+import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import {
 	buildTaskActivityDetailFromBoardCardAndTaskSessionFacts,
@@ -124,6 +125,8 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 	}
 	for (const column of input.board.columns) {
 		for (const card of column.cards) {
+			// 已迁到另一台实例的墓碑卡（只读，迁移后的卡在对方实例上）不进跨项目切换器：看板上它们在默认折叠的「已迁出」组里。
+			if (isTaskCardMovedOutToPeerInstance(card)) continue;
 			const mainSessionId = resolveMainTaskConversationSessionId(card);
 			const mainSessionFacts = resolveCurrentMainConversationTaskSessionFactsWithVerifiedCardOwnership(
 				card,

@@ -292,7 +292,8 @@ export function ColumnContextPanel({
 		crossProjectRecentlyActiveTaskSwitcherHost?.isBoardScopeAllProjectsSelected === true;
 
 	const displayGroups = useMemo(() => projectTaskBoardDisplayGroups(selection.allColumns), [selection.allColumns]);
-	const focusedDisplayGroupId = selection.card.taskShelvingState?.isShelved ? "shelved" : selection.column.id;
+	const focusedDisplayGroupId: BoardDisplayGroupId =
+		findTaskDisplayGroupId(selection.allColumns, selection.card.id) ?? selection.column.id;
 	const columnIds = useMemo(() => displayGroups.map((column) => column.id), [displayGroups]);
 	const [isPinnedSectionCollapsed, setIsPinnedSectionCollapsed] = useBooleanLocalStorageValue(
 		LocalStorageKey.TaskPinboardSectionCollapsedInFocusView,
@@ -324,7 +325,8 @@ export function ColumnContextPanel({
 	});
 
 	useEffect(() => {
-		if (focusedDisplayGroupId === "shelved") expandStageSectionWithoutScrolling("shelved");
+		if (focusedDisplayGroupId === "shelved" || focusedDisplayGroupId === "peer_moved_out")
+			expandStageSectionWithoutScrolling(focusedDisplayGroupId);
 	}, [focusedDisplayGroupId, selection.card.id, expandStageSectionWithoutScrolling]);
 
 	const activateCard = useCallback((card: BoardCardModel) => onCardSelect(card.id), [onCardSelect]);

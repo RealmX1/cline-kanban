@@ -112,6 +112,7 @@ import {
 	readPeerTaskClaimMaterialBlob,
 	readPeerTaskClaimMaterialPartialLength,
 	readPeerTaskClaimRecord,
+	readPeerTaskClaimSourceRelationNeighborhoodSnapshot,
 	removePeerTaskClaimMaterial,
 	writePeerTaskClaimSourceRelationNeighborhoodSnapshot,
 } from "./peer-task-claim-record-store";
@@ -229,9 +230,26 @@ class PeerTaskClaimSourceAccessRevokedError extends Error {}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.());
 
+function describePeerTaskClaimInitiatorForMessage(initiator: PeerTaskClaimInitiator): string {
+	if (initiator.initiatorKind === "web_ui_user") return "本机用户（界面）";
+	if (initiator.initiatorKind === "kanban_work_unit") return "本机的任务或会话（经 CLI）";
+	return "本机未识别的客户端";
+}
+
 // 后台作业要接着做的记录：认领还没结束，或者复制之后还在与来源对账。
 function peerTaskClaimRecordNeedsJob(record: PeerTaskClaimRecord): boolean {
 	return !isPeerTaskClaimRecordSettled(record) || isPeerTaskClaimRecordAwaitingCopyReconciliation(record);
+}
+
+// 认领来的会话（主会话与侧会话）权限档位的上限：只收紧、不放宽。默认是本机默认档；本机用户授权「保留来源卡更宽的档位」时，
+// 上限是来源卡自己的档位——授权的是界面与 CLI 展示给用户的那一档，侧会话里更宽的设置照样收紧到它。
+export function resolveClaimedTaskAgentPermissionModeCeiling(
+	record: Pick<PeerTaskClaimRecord, "keepSourceAgentPermissionMode">,
+	targetDefault: RuntimeTaskAgentPermissionMode,
+	sourceCardMode: RuntimeTaskAgentPermissionMode | undefined,
+): RuntimeTaskAgentPermissionMode {
+	if (!record.keepSourceAgentPermissionMode || !sourceCardMode) return targetDefault;
+	return PERMISSION_MODE_RANK[sourceCardMode] > PERMISSION_MODE_RANK[targetDefault] ? sourceCardMode : targetDefault;
 }
 
 function normalizeRemoteUrlForMatching(url: string): string {
@@ -816,7 +834,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		importedNativeConversations: ImportedPeerTaskNativeConversation[];
 		failureReasonBySessionId: Map<string, string>;
 		mainSessionFallbackHandoverMaterial: PeerTaskMainSessionFallbackHandoverMaterial | null;
-		targetDefault: RuntimeTaskAgentPermissionMode;
+		agentPermissionModeCeiling: RuntimeTaskAgentPermissionMode;
 		notices: PeerTaskReleaseNotice[];
 	};
 
@@ -918,8 +936,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			importedNativeConversations,
 			failureReasonBySessionId,
 			mainSessionFallbackHandoverMaterial,
-			targetDefault: resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
-				(await loadRuntimeConfig(record.target.workspacePath)).agentAutonomousModeEnabled,
+			agentPermissionModeCeiling: resolveClaimedTaskAgentPermissionModeCeiling(
+				record,
+				resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
+					(await loadRuntimeConfig(record.target.workspacePath)).agentAutonomousModeEnabled,
+				),
+				snapshot.card.taskAgentPermissionMode,
 			),
 			notices,
 		};
@@ -963,9 +985,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 									);
 								},
 								tightenTaskAgentPermissionMode: (mode) =>
-									PERMISSION_MODE_RANK[mode] > PERMISSION_MODE_RANK[prepared.targetDefault] &&
-									!record.keepSourceAgentPermissionMode
-										? prepared.targetDefault
+									PERMISSION_MODE_RANK[mode] > PERMISSION_MODE_RANK[prepared.agentPermissionModeCeiling]
+										? prepared.agentPermissionModeCeiling
 										: mode,
 								now: now(),
 							});
@@ -2153,6 +2174,15 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					});
 					continue;
 				}
+				const expectedIncarnation = input.expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId?.[task.taskId];
+				if (expectedIncarnation !== undefined && expectedIncarnation !== task.taskIncarnationCreatedAtEpochMs) {
+					notStarted.push({
+						taskId: task.taskId,
+						message: "来源上的这张卡已经换代（删除后任务号被复用），与预检时看到的不是同一张；请重新预检。",
+						blockers: [],
+					});
+					continue;
+				}
 				const board = await loadWorkspaceBoardById(target.workspaceId);
 				const reservedTargetTaskId =
 					(await allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable({
@@ -2309,6 +2339,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				lastObservedSourcePhase: latest.sourceObservedPhase,
 				message: null,
 				settledAtEpochMs: null,
+				stopRequest: null,
 			},
 		}));
 		broadcastTarget(record);
@@ -2361,6 +2392,80 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			}
 		});
 
+	// 本机用户停止对账：不再查来源、不再续租。请来源解除围栏（取消不到也无妨，租约到期后自动解除）；来源恰好已经
+	// 迁出的，执行归属其实已在本机，照样转为认领。
+	const stopCopyReconciliation = async (
+		claimId: string,
+		request: {
+			authorization: { userQuote: string; sourceReference: string };
+			initiator: PeerTaskClaimInitiator;
+		},
+	) =>
+		await withClaimMutex(claimId, async () => {
+			const record = await readPeerTaskClaimRecord(claimId);
+			if (!record) return { stopped: false, upgradedToClaim: false, message: "没有这条认领。", record: null };
+			if (!isPeerTaskClaimRecordAwaitingCopyReconciliation(record))
+				return { stopped: false, upgradedToClaim: false, message: "这条认领不在与来源对账。", record };
+			// 先记下停止的来历（发起者与授权），再去请来源解除围栏。
+			await updateCopyReconciliation(claimId, () => ({
+				stopRequest: {
+					requestedAtEpochMs: now(),
+					initiator: request.initiator,
+					authorization: request.authorization,
+				},
+			}));
+			const pendingResume = resumeTimersByClaimId.get(claimId);
+			if (pendingResume) {
+				clearTimeout(pendingResume.timer);
+				resumeTimersByClaimId.delete(claimId);
+			}
+			let cancelled: PeerTaskReleaseCancelResponse | null = null;
+			try {
+				const client = await sourceClientOf(record, COPY_RECONCILIATION_REQUEST_TIMEOUT_MS);
+				cancelled = await client.taskPeerRelease.cancel.mutate({ claimId });
+			} catch {
+				cancelled = null;
+			}
+			if (cancelled?.outcome === "already_released") {
+				await upgradeCopiedClaimAfterSourceRelease(record);
+				return {
+					stopped: false,
+					upgradedToClaim: true,
+					message: "来源其实已经确认迁出：这张卡已转为正常认领。",
+					record: await readPeerTaskClaimRecord(claimId),
+				};
+			}
+			const by = describePeerTaskClaimInitiatorForMessage(request.initiator);
+			// 取消不到来源时，来源上的结果是未知的：它若仍冻结，不再续租后由租约到期解除；它若已确认迁出（commit 生效、
+			// 应答丢了），来源上的卡已是只读的已迁出卡。如实记下，不写成「两边各自独立」。
+			await settleCopyReconciliation(
+				record,
+				"stopped",
+				cancelled?.outcome === "aborted"
+					? `${by}停止了与来源的对账，已请来源解除围栏；两边的卡各自独立。`
+					: cancelled?.outcome === "not_found"
+						? `${by}停止了与来源的对账；来源找不到这次认领，来源上的结果未知。`
+						: `${by}停止了与来源的对账；当时来源不可达，来源上的结果未知：来源若仍冻结，租约到期后会自动解除围栏；若已确认迁出，来源上的卡是只读的已迁出卡。`,
+				{ writeCard: true },
+			);
+			return {
+				stopped: true,
+				upgradedToClaim: false,
+				message: "已停止与来源的对账。",
+				record: await readPeerTaskClaimRecord(claimId),
+			};
+		});
+
+	const readSourceRelationNeighborhoodSnapshot = async (claimId: string) => {
+		const record = await readPeerTaskClaimRecord(claimId);
+		if (!record || record.sourceRelationNeighborhoodSnapshotState === null)
+			return { state: "not_captured" as const, snapshot: null };
+		if (record.sourceRelationNeighborhoodSnapshotState === "unreadable")
+			return { state: "unreadable" as const, snapshot: null };
+		const snapshot = await readPeerTaskClaimSourceRelationNeighborhoodSnapshot(claimId).catch(() => null);
+		return snapshot ? { state: "stored" as const, snapshot } : { state: "unreadable" as const, snapshot: null };
+	};
+
 	const recoverPending = async () => {
 		for (const record of await listPeerTaskClaimRecords()) {
 			if (peerTaskClaimRecordNeedsJob(record)) startJob(record.claimId);
@@ -2398,6 +2503,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		listStatus,
 		discard,
 		copyAsIndependentTask,
+		stopCopyReconciliation,
+		readSourceRelationNeighborhoodSnapshot,
 		startRecovery,
 		recoverPending,
 		close,

@@ -3,7 +3,8 @@ import { describe, expect, it } from "vitest";
 import { buildTaskCardBusinessProps } from "@/components/task-card-business-props";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import { normalizeBoardData, resolveTaskCardDropFromDragResultByTaskId } from "@/state/board-state";
-import { projectTaskBoardDisplayGroups } from "@/state/task-board-display-groups";
+import { isCardDropDisabled } from "@/state/drag-rules";
+import { findTaskDisplayGroupId, projectTaskBoardDisplayGroups } from "@/state/task-board-display-groups";
 import { collectTasksPinnedToTaskPinboard } from "@/state/task-pinboard-pinning";
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 
@@ -63,7 +64,9 @@ describe("真实 Stage 与 Shelved 展示分组", () => {
 		const original = board();
 		const groups = projectTaskBoardDisplayGroups(original.columns);
 		expect(groups.map((group) => group.id)).toEqual([...stages, "shelved"]);
-		expect(groups.at(-1)?.cards.map((task) => task.id)).toEqual([...stages].reverse());
+		expect(groups.find((group) => group.id === "shelved")?.cards.map((task) => task.id)).toEqual(
+			[...stages].reverse(),
+		);
 		expect(groups.slice(0, 5).flatMap((group) => group.cards.map((task) => task.id))).toEqual(
 			stages.map((stage) => `active-${stage}`),
 		);
@@ -129,5 +132,75 @@ describe("真实 Stage 与 Shelved 展示分组", () => {
 			expect(props.onRestoreFromTrash).toBeUndefined();
 			expect(props.onMoveToTrash).toBeUndefined();
 		}
+	});
+});
+
+describe("已迁到另一台实例的卡（已迁出分组）", () => {
+	const releasing = (phase: "requested" | "frozen" | "released", lastChangedAtEpochMs = 1) => ({
+		role: "releasing_to_peer_instance" as const,
+		claimId: "00000000-0000-4000-8000-000000000001",
+		claimingPeerInstance: { persistentKanbanInstanceId: "bbbbbbbbbbbb", displayName: "M2", grantId: "g" },
+		phase,
+		busyStrategy: "wait_until_ready" as const,
+		requestedAtEpochMs: 1,
+		lastChangedAtEpochMs,
+	});
+	const withTransfer = (base: BoardCard, transfer: BoardCard["taskPeerInstanceOwnershipTransfer"]): BoardCard => ({
+		...base,
+		taskPeerInstanceOwnershipTransfer: transfer,
+	});
+
+	it("已迁出的墓碑卡只出现在「已迁出」一组（优先于搁置），按迁出时间新的在前；迁出进行中的卡留在原 Stage", () => {
+		const columns: BoardData["columns"] = [
+			{
+				id: "in_progress",
+				title: "In Progress",
+				cards: [
+					withTransfer(card("moved-old"), releasing("released", 1)),
+					withTransfer(card("moving"), releasing("frozen")),
+					withTransfer(card("moved-shelved", true), releasing("released", 5)),
+				],
+			},
+			{ id: "review", title: "Review", cards: [withTransfer(card("moved-new"), releasing("released", 9))] },
+		];
+		const groups = projectTaskBoardDisplayGroups(columns);
+		expect(groups.find((group) => group.id === "peer_moved_out")?.cards.map((task) => task.id)).toEqual([
+			"moved-new",
+			"moved-shelved",
+			"moved-old",
+		]);
+		expect(groups.find((group) => group.id === "in_progress")?.cards.map((task) => task.id)).toEqual(["moving"]);
+		expect(groups.find((group) => group.id === "shelved")?.cards).toEqual([]);
+		expect(findTaskDisplayGroupId(columns, "moved-shelved")).toBe("peer_moved_out");
+	});
+
+	it("不能拖进、拖出已迁出分组；迁移进行中与已迁出的卡不给启动、移列、编辑与搁置，迁移进行中的卡不能删", () => {
+		expect(isCardDropDisabled("peer_moved_out", "in_progress")).toBe(true);
+		expect(isCardDropDisabled("shelved", "peer_moved_out")).toBe(true);
+		expect(isCardDropDisabled("review", "peer_moved_out")).toBe(true);
+		const handlers = {
+			onStartTask: () => undefined,
+			onMoveToTrashTask: () => undefined,
+			onSetTaskShelvingState: () => undefined,
+			onDeleteTask: () => undefined,
+			onEditTask: () => undefined,
+		};
+		const fenced = buildTaskCardBusinessProps({
+			card: withTransfer(card("moving"), releasing("frozen")),
+			columnId: "backlog",
+			handlers,
+		});
+		expect(fenced.onStart).toBeUndefined();
+		expect(fenced.onOpenTaskEditor).toBeUndefined();
+		expect(fenced.onSetTaskShelvingState).toBeUndefined();
+		expect(fenced.onDeleteTask).toBeUndefined();
+		const movedOut = buildTaskCardBusinessProps({
+			card: withTransfer(card("moved"), releasing("released")),
+			columnId: "review",
+			handlers,
+		});
+		expect(movedOut.onMoveToTrash).toBeUndefined();
+		expect(movedOut.onSetTaskShelvingState).toBeUndefined();
+		expect(movedOut.onDeleteTask).toBeDefined();
 	});
 });

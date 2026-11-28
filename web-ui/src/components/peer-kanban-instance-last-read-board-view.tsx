@@ -1,3 +1,4 @@
+import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { ChevronDown, ChevronRight, Clock } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -93,9 +94,18 @@ function LastReadBoardColumns({
 	workspaceState: RuntimeWorkspaceStateResponse;
 }): React.ReactElement {
 	const [isClosedColumnExpanded, setIsClosedColumnExpanded] = useState(false);
+	// 已迁到另一台实例的墓碑卡在线时在默认折叠的「已迁出」组里，离线快照里同样不按原 Stage 显示，只计数。
+	const movedOutCardCount = workspaceState.board.columns.reduce(
+		(count, column) => count + column.cards.filter((card) => isTaskCardMovedOutToPeerInstance(card)).length,
+		0,
+	);
 	return (
 		<div className="flex min-h-0 flex-1 gap-3 overflow-x-auto">
-			{workspaceState.board.columns.map((column) => {
+			{workspaceState.board.columns.map((stageColumn) => {
+				const column = {
+					...stageColumn,
+					cards: stageColumn.cards.filter((card) => !isTaskCardMovedOutToPeerInstance(card)),
+				};
 				const isClosedColumn = column.id === "trash";
 				const showCards = !isClosedColumn || isClosedColumnExpanded;
 				return (
@@ -127,6 +137,11 @@ function LastReadBoardColumns({
 					</section>
 				);
 			})}
+			{movedOutCardCount > 0 ? (
+				<p className="shrink-0 self-start px-2 py-2 text-[11px] text-text-tertiary">
+					另有 {movedOutCardCount} 张已迁到其他实例的卡未显示。
+				</p>
+			) : null}
 		</div>
 	);
 }

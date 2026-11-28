@@ -591,10 +591,13 @@ import {
 	peerTaskClaimIdOnlyRequestSchema,
 	peerTaskClaimPreviewRequestSchema,
 	peerTaskClaimPreviewResponseSchema,
+	peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema,
 	peerTaskClaimStartRequestSchema,
 	peerTaskClaimStartResponseSchema,
 	peerTaskClaimStatusRequestSchema,
 	peerTaskClaimStatusResponseSchema,
+	peerTaskClaimStopCopyReconciliationRequestSchema,
+	peerTaskClaimStopCopyReconciliationResponseSchema,
 } from "../core/peer-task-claim-local-contract";
 import {
 	peerTaskReleaseAcknowledgeResponseSchema,
@@ -3985,6 +3988,23 @@ const runtimeApplicationPeerTaskClaimProcedureRouter = t.router({
 		.output(peerTaskClaimCopyAsIndependentTaskResponseSchema)
 		.mutation(
 			async ({ ctx, input }) => await ctx.peerTaskClaimApi.copyAsIndependentTask(input.claimId, input.authorization),
+		),
+	stopCopyReconciliation: localPeerTaskClaimProcedure
+		.input(peerTaskClaimStopCopyReconciliationRequestSchema)
+		.output(peerTaskClaimStopCopyReconciliationResponseSchema)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi.stopCopyReconciliation(input.claimId, {
+					authorization: input.authorization,
+					initiator: (await resolvePeerTaskClaimInitiator(ctx, input.boardMutationInitiator)).claimInitiator,
+				}),
+		),
+	// 来源卡冻结时的关系邻域快照（只读）：界面显示「来源实例上的关系」。
+	getSourceRelationNeighborhoodSnapshot: localPeerTaskClaimProcedure
+		.input(peerTaskClaimIdOnlyRequestSchema)
+		.output(peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema)
+		.query(
+			async ({ ctx, input }) => await ctx.peerTaskClaimApi.readSourceRelationNeighborhoodSnapshot(input.claimId),
 		),
 });
 

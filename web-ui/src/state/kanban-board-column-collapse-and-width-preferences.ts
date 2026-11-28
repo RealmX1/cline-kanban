@@ -18,6 +18,7 @@ const KANBAN_BOARD_COLUMN_IDS_COLLAPSED_BY_DEFAULT: ReadonlySet<BoardDisplayGrou
 	"validation",
 	"trash",
 	"shelved",
+	"peer_moved_out",
 ]);
 
 const KNOWN_KANBAN_BOARD_COLUMN_IDS: ReadonlySet<string> = new Set<BoardDisplayGroupId>([
@@ -27,6 +28,7 @@ const KNOWN_KANBAN_BOARD_COLUMN_IDS: ReadonlySet<string> = new Set<BoardDisplayG
 	"validation",
 	"trash",
 	"shelved",
+	"peer_moved_out",
 ]);
 
 function isKnownKanbanBoardDisplayGroupId(value: string): value is BoardDisplayGroupId {

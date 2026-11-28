@@ -139,6 +139,15 @@ export const peerTaskClaimCopyReconciliationSchema = z.object({
 	lastObservedSourcePhase: peerTaskReleaseRecordPhaseSchema.or(z.enum(["unknown", "unreachable"])),
 	message: z.string().nullable(),
 	settledAtEpochMs: z.number().int().nonnegative().nullable(),
+	// 本机用户或 agent 主动停止对账时的来历：停止之后来源会被请求解除围栏，两边各自可执行，须有授权并记下发起者。
+	stopRequest: z
+		.object({
+			requestedAtEpochMs: z.number().int().nonnegative(),
+			initiator: peerTaskClaimInitiatorSchema,
+			authorization: z.object({ userQuote: z.string().min(1), sourceReference: z.string().min(1) }),
+		})
+		.nullable()
+		.default(null),
 });
 export type PeerTaskClaimCopyReconciliation = z.infer<typeof peerTaskClaimCopyReconciliationSchema>;
 
@@ -287,6 +296,11 @@ export const peerTaskClaimStartRequestSchema = peerTaskClaimSourceSelectionSchem
 		.optional(),
 	// 界面发起时的发起方标注（与建卡同一套规则：只在页面 nonce 已校验时生效，CLI 声明头优先）。
 	boardMutationInitiatorOfClaimedTaskCards: webUiBoardMutationInitiatorSchema.optional(),
+	// 用户预检时看到的那一代卡（任务号 → 创建时间）：发起时来源上的卡已换代（删除后复用了任务号）就不认领，
+	// 免得用户对旧卡的确认冻结并迁走一张新卡。CLI 不带时按发起那一刻预检到的代次绑定。
+	expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId: z
+		.record(z.string(), z.number().int().nonnegative())
+		.optional(),
 });
 export type PeerTaskClaimStartRequest = z.infer<typeof peerTaskClaimStartRequestSchema>;
 
@@ -324,6 +338,31 @@ export const peerTaskClaimCopyAsIndependentTaskResponseSchema = z.object({
 	message: z.string(),
 	record: peerTaskClaimRecordSchema.nullable(),
 });
+// 来源卡在冻结那一刻的关系邻域（只读，给界面显示「来源实例上的关系」）。stored 才有快照。
+export const peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema = z.object({
+	state: z.enum(["stored", "unreadable", "not_captured"]),
+	snapshot: peerTaskClaimSourceRelationNeighborhoodSnapshotSchema.nullable(),
+});
+export type PeerTaskClaimSourceRelationNeighborhoodSnapshotResponse = z.infer<
+	typeof peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema
+>;
+
+// 停止复制之后的对账（只对还在对账的复制记录生效）。停止会请来源解除围栏、两边各自可执行：须本机用户授权。
+export const peerTaskClaimStopCopyReconciliationRequestSchema = z
+	.object({
+		claimId: peerTaskClaimIdSchema,
+		authorization: z.object({ userQuote: z.string().trim().min(1), sourceReference: z.string().trim().min(1) }),
+		boardMutationInitiator: webUiBoardMutationInitiatorSchema.optional(),
+	})
+	.strict();
+export const peerTaskClaimStopCopyReconciliationResponseSchema = z.object({
+	stopped: z.boolean(),
+	// 停止时发现来源其实已经确认迁出：这张卡转为了正常认领（不是失败）。
+	upgradedToClaim: z.boolean(),
+	message: z.string(),
+	record: peerTaskClaimRecordSchema.nullable(),
+});
+
 export const peerTaskClaimDiscardResponseSchema = z.object({
 	discarded: z.boolean(),
 	message: z.string(),

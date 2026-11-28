@@ -1,6 +1,7 @@
 import { Draggable } from "@hello-pangea/dnd";
 import { memo } from "react";
 import { TaskCardBody, type TaskCardBusinessProps } from "@/components/task-card-body";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 
 /**
  * 看板内的可拖任务卡：把卡体（`TaskCardBody`）包进 `@hello-pangea/dnd` 的 `<Draggable>`，
@@ -16,7 +17,12 @@ export const BoardCard = memo(function BoardCard({
 	...businessProps
 }: TaskCardBusinessProps & { index: number; compactRowWithExpandableDetails?: boolean }): React.ReactElement {
 	return (
-		<Draggable draggableId={businessProps.card.id} index={index}>
+		<Draggable
+			draggableId={businessProps.card.id}
+			index={index}
+			// 迁移进行中（两侧都被围栏）与已迁出的卡不能拖：列位置由迁移流程固定，整板保存也会改回原列。
+			isDragDisabled={isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(businessProps.card)}
+		>
 			{(provided, snapshot) => (
 				<TaskCardBody
 					{...businessProps}

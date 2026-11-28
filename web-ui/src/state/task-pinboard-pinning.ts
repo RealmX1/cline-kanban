@@ -1,4 +1,5 @@
 import { isPinnedToTaskPinboard } from "@runtime-task-pinboard-pinning";
+import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 
 /**
@@ -23,7 +24,7 @@ export function collectTasksPinnedToTaskPinboard(board: BoardData): TaskPinnedTo
 	const pinnedTasks: TaskPinnedToTaskPinboard[] = [];
 	for (const column of board.columns) {
 		for (const card of column.cards) {
-			if (card.taskShelvingState?.isShelved || !isPinnedToTaskPinboard(card)) {
+			if (isTaskCardDisplayedOutsideItsStage(card) || !isPinnedToTaskPinboard(card)) {
 				continue;
 			}
 			pinnedTasks.push({ card, columnId: column.id, columnTitle: column.title });

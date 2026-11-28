@@ -51,6 +51,7 @@ import {
 	resolveTaskCardDropFromDragResultByTaskId,
 } from "@/state/board-state";
 import { waitForNewTaskCardPersistedByRuntimeBeforeAgentSessionStart } from "@/state/new-backlog-task-cards-awaiting-runtime-persistence-before-agent-session-start";
+import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import {
 	moveTaskCardBetweenNonTrashColumnsThroughRuntime,
 	moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThroughRuntime,
@@ -86,6 +87,7 @@ import {
 	hasPromptedForBrowserNotificationPermission,
 	requestBrowserNotificationPermission,
 } from "@/utils/notification-permission";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 
 interface TaskGitActionLoadingStateLike {
 	commitSource: string | null;
@@ -553,7 +555,12 @@ export function useBoardInteractions({
 				const taskCardUpdatedAtMs = taskCard?.updatedAt;
 				const facets = resolveSessionFacets(summary);
 				// 会话中断只改变会话状态，不能代替显式结案；保留原列和原工作树以便续跑。
-				if (taskCard?.taskShelvingState?.isShelved || facets.liveness === "interrupted") continue;
+				if (
+					(taskCard && isTaskCardDisplayedOutsideItsStage(taskCard)) ||
+					(taskCard && isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(taskCard)) ||
+					facets.liveness === "interrupted"
+				)
+					continue;
 				if (
 					taskCard?.taskShelvingState &&
 					Math.max(
@@ -1113,7 +1120,11 @@ export function useBoardInteractions({
 				taskIds ??
 				board.columns
 					.find((column) => column.id === "backlog")
-					?.cards.filter((card) => !card.taskShelvingState?.isShelved)
+					?.cards.filter(
+						(card) =>
+							!isTaskCardDisplayedOutsideItsStage(card) &&
+							!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card),
+					)
 					.map((card) => card.id) ??
 				[];
 			if (requestedTaskIds.length === 0) {
@@ -1127,7 +1138,12 @@ export function useBoardInteractions({
 					continue;
 				}
 				const selection = findCardSelection(board, taskId);
-				if (!selection || selection.column.id !== "backlog" || selection.card.taskShelvingState?.isShelved) {
+				if (
+					!selection ||
+					selection.column.id !== "backlog" ||
+					isTaskCardDisplayedOutsideItsStage(selection.card) ||
+					isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card)
+				) {
 					continue;
 				}
 				pendingStarts.push(selection.card);
@@ -1814,7 +1830,7 @@ export function useBoardInteractions({
 		const taskIds =
 			board.columns
 				.find((column) => column.id === "trash")
-				?.cards.filter((card) => !card.taskShelvingState?.isShelved)
+				?.cards.filter((card) => !isTaskCardDisplayedOutsideItsStage(card))
 				.map((card) => card.id) ?? [];
 		setIsClearTrashDialogOpen(false);
 		if (!currentProjectId || taskIds.length === 0) {

@@ -26,8 +26,11 @@ import type {
 
 export type BoardColumnId = RuntimeBoardColumnId;
 
-/** 展示归属与真实 Stage 分开，Shelved 永远不进入持久看板。 */
-export type BoardDisplayGroupId = BoardColumnId | "shelved";
+/**
+ * 展示归属与真实 Stage 分开，Shelved 与「已迁出」永远不进入持久看板。
+ * `peer_moved_out`：已迁到另一台实例的墓碑卡（只读），默认折叠（docs/peer-kanban-instance-task-claim.md）。
+ */
+export type BoardDisplayGroupId = BoardColumnId | "shelved" | "peer_moved_out";
 export interface BoardDisplayGroup {
 	id: BoardDisplayGroupId;
 	title: string;

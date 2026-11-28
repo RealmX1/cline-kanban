@@ -33,6 +33,7 @@ const BOARD_COLUMN_ORDER: BoardDisplayGroupId[] = [
 	"validation",
 	"trash",
 	"shelved",
+	"peer_moved_out",
 ];
 const mobileHomeScrollTopByWorkspacePath = new Map<string | null, number>();
 

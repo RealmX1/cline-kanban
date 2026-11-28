@@ -29,9 +29,9 @@ import { useBooleanLocalStorageValue } from "@/utils/react-use";
  *   不变，等于「点了没反应」。
  */
 
-/** 无显式操作时的默认展开态：Done（trash）默认折叠，其余默认展开。 */
+/** 无显式操作时的默认展开态：Done（trash）、搁置与「已迁出」默认折叠，其余默认展开。 */
 function isStageSectionExpandedByDefault(columnId: string): boolean {
-	return columnId !== "trash" && columnId !== "shelved";
+	return columnId !== "trash" && columnId !== "shelved" && columnId !== "peer_moved_out";
 }
 
 /** 折叠/展开按钮所在的 rail 沿，对应 `SelectedCardPinState` 的钉住方向。 */

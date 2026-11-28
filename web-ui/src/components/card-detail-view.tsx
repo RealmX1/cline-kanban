@@ -112,7 +112,7 @@ import type {
 	RuntimeWorkspaceChangesMode,
 } from "@/runtime/types";
 import { useRuntimeWorkspaceChanges } from "@/runtime/use-runtime-workspace-changes";
-import { projectTaskBoardDisplayGroups } from "@/state/task-board-display-groups";
+import { findTaskDisplayGroupId, projectTaskBoardDisplayGroups } from "@/state/task-board-display-groups";
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceStateVersionValue } from "@/stores/workspace-metadata-store";
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
 import { stashTerminalInputBoxToPromptLibrary } from "@/terminal/terminal-input-box-stash-shortcut";
@@ -124,6 +124,7 @@ import {
 	shouldHandOffKeyboardFocusToAgentEntryNow,
 } from "@/utils/keyboard-focus-handoff-to-agent-entry";
 import { matchesMobileViewportNow } from "@/utils/mobile-viewport-breakpoint";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 import { useUnmount, useWindowEvent } from "@/utils/react-use";
 import { resolveTaskAgentSessionLaunchHistoryEvidence } from "@/utils/task-agent-session-launch-history-evidence";
 
@@ -1183,10 +1184,13 @@ export function CardDetailView({
 
 	// In Progress no longer offers Move to Validation / Move to Done from the agent TUI — those
 	// shortcuts only make sense once a task is in Review (or, for Done, already in Validation).
+	// 搁置、迁移进行中与已迁出的卡不给移列入口。
+	const isMovementWithheldForSelectedCard =
+		!!selection.card.taskShelvingState?.isShelved ||
+		isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card);
 	const showMoveToTrashActions =
-		!selection.card.taskShelvingState?.isShelved &&
-		(selection.column.id === "review" || selection.column.id === "validation");
-	const showMoveToValidationActions = !selection.card.taskShelvingState?.isShelved && selection.column.id === "review";
+		!isMovementWithheldForSelectedCard && (selection.column.id === "review" || selection.column.id === "validation");
+	const showMoveToValidationActions = !isMovementWithheldForSelectedCard && selection.column.id === "review";
 	const isTaskTerminalEnabled =
 		selection.column.id === "in_progress" || selection.column.id === "review" || selection.column.id === "validation";
 	// 详情页分流回答的是「这个**既存**会话该渲染成什么面板」，所以兜底顺序是「运行时观测事实 → 用户意图」，
@@ -1310,7 +1314,8 @@ export function CardDetailView({
 		(step: number) => {
 			const cards =
 				projectTaskBoardDisplayGroups(selection.allColumns).find(
-					(group) => group.id === (selection.card.taskShelvingState?.isShelved ? "shelved" : selection.column.id),
+					(group) =>
+						group.id === (findTaskDisplayGroupId(selection.allColumns, selection.card.id) ?? selection.column.id),
 				)?.cards ?? [];
 			const currentIndex = cards.findIndex((card) => card.id === selection.card.id);
 			if (currentIndex === -1) {
@@ -1322,13 +1327,7 @@ export function CardDetailView({
 				onCardSelect(nextCard.id);
 			}
 		},
-		[
-			onCardSelect,
-			selection.card.id,
-			selection.card.taskShelvingState?.isShelved,
-			selection.column.id,
-			selection.allColumns,
-		],
+		[onCardSelect, selection.card.id, selection.column.id, selection.allColumns],
 	);
 
 	useHotkeys(

@@ -46,6 +46,10 @@ import { notifyError, showAppToast } from "@/components/app-toaster";
 import { AutomaticAgentFailureContinuationNotice } from "@/components/automatic-agent-failure-continuation-notice";
 import { BacklogTaskDescriptionLastUpdatedPill } from "@/components/backlog-task-description-last-updated-pill";
 import { BacklogTaskStartReadinessReviewNotice } from "@/components/backlog-task-start-readiness-review";
+import {
+	ClaimTaskToThisInstanceToolbarButton,
+	TaskCardPeerInstanceOwnershipTransferNotice,
+} from "@/components/peer-task-claim/task-card-peer-instance-ownership-transfer-notice";
 import { PostDeployVerificationEntryNavigationButton } from "@/components/post-deploy-verification/post-deploy-verification-entry-navigation-button";
 import { boardTaskCardAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import { PrimaryActionButtonWithAdditionalActionMenu } from "@/components/primary-action-button-with-additional-action-menu";
@@ -1266,6 +1270,11 @@ export const TaskCardBody = memo(function TaskCardBody(
 						</Tooltip>
 					) : null}
 
+					<ClaimTaskToThisInstanceToolbarButton
+						card={card}
+						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
+						readOnly={Boolean(historicalContext)}
+					/>
 					{onSetTaskShelvingState ? (
 						<Tooltip side="bottom" content={card.taskShelvingState?.isShelved ? "取消搁置" : "搁置任务"}>
 							<Button
@@ -1520,6 +1529,11 @@ export const TaskCardBody = memo(function TaskCardBody(
 						summary={sessionSummary}
 						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
 						executionForbidden={isTrashCard || !!card.taskShelvingState?.isShelved}
+					/>
+					<TaskCardPeerInstanceOwnershipTransferNotice
+						card={card}
+						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
+						readOnly={Boolean(historicalContext)}
 					/>
 				</div>
 				<div

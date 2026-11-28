@@ -1,8 +1,9 @@
 import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-
 import { findCardSelection } from "@/state/board-state";
+import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import type { BoardCard, BoardData, TaskEditorSubmitOptions } from "@/types";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 
 interface UseTaskStartActionsInput {
 	board: BoardData;
@@ -35,7 +36,11 @@ export function getStartableBacklogTaskIds(board: BoardData): string[] {
 	return (
 		board.columns
 			.find((column) => column.id === "backlog")
-			?.cards.filter((card) => !card.taskShelvingState?.isShelved)
+			?.cards.filter(
+				(card) =>
+					!isTaskCardDisplayedOutsideItsStage(card) &&
+					!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card),
+			)
 			.map((card) => card.id) ?? []
 	);
 }

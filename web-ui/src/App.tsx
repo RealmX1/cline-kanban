@@ -28,6 +28,7 @@ import {
 	useNonModalFloatingFormWindowHost,
 } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationCenter } from "@/components/notification-center";
+import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
 import { PermanentlyDeletedTaskHistoryDialog } from "@/components/permanently-deleted-task-history-dialog";
 import { PostDeployVerificationController } from "@/components/post-deploy-verification/post-deploy-verification-controller";
 import { PostDeployVerificationEntryNavigationHostProvider } from "@/components/post-deploy-verification/post-deploy-verification-entry-navigation-host-context";
@@ -2693,10 +2694,12 @@ export default function App(): ReactElement {
 						}}
 					>
 						<TaskCommentsDialogProvider currentWorkspaceId={currentProjectId}>
-							<BindTaskNavigationToFloatingFormWindowHost onHostChanged={setFloatingFormWindowHost} />
-							<PostDeployVerificationTaskClosureFormHost />
-							<SideSessionCreationWorkbench />
-							{isRuntimeDisconnected ? <RuntimeDisconnectedFallback /> : renderedApplicationView}
+							<PeerTaskClaimDialogHostProvider>
+								<BindTaskNavigationToFloatingFormWindowHost onHostChanged={setFloatingFormWindowHost} />
+								<PostDeployVerificationTaskClosureFormHost />
+								<SideSessionCreationWorkbench />
+								{isRuntimeDisconnected ? <RuntimeDisconnectedFallback /> : renderedApplicationView}
+							</PeerTaskClaimDialogHostProvider>
 						</TaskCommentsDialogProvider>
 					</LayoutCustomizationsProvider>
 				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>

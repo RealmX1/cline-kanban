@@ -212,6 +212,28 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 				}),
 		);
 
+	task
+		.command("claim-stop-reconciliation")
+		.description(
+			"停止「复制为独立新任务」之后与来源的对账：本机不再查来源，并请来源解除围栏（来源不可达时由它的租约到期解除）。来源其实已经确认迁出的，这张卡照样转为正常认领。",
+		)
+		.requiredOption("--claim-id <id>", "认领 ID。")
+		.requiredOption("--authorization-user-quote <text>", "用户授权停止对账的原话（停止后两边的卡各自可执行）。")
+		.requiredOption("--authorization-source-reference <text>", "授权原话的出处（会话、时间）。")
+		.action(
+			async (options: { claimId: string; authorizationUserQuote: string; authorizationSourceReference: string }) =>
+				await deps.run(async () => {
+					const response = await deps.createClient(null).peerTaskClaim.stopCopyReconciliation.mutate({
+						claimId: options.claimId,
+						authorization: {
+							userQuote: options.authorizationUserQuote,
+							sourceReference: options.authorizationSourceReference,
+						},
+					});
+					return { ok: response.stopped || response.upgradedToClaim, ...response };
+				}),
+		);
+
 	// 所属实例一侧：本机用户在提交之前取消一次迁出（解除围栏，卡回到可执行）。已迁出的不能取消。
 	task
 		.command("release-cancel")

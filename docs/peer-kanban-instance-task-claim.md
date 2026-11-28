@@ -2,7 +2,7 @@
 
 来访实例 B 把已配对的所属实例 A 上的任务认领到本机：卡片、工作树（含未提交改动）与执行权迁到 B，接着在 B 上做。任务 `ad16b`，方案与用户决定见任务卡；跨实例访问的基础（配对、三档权限、对端入口、来访记录）见 `docs/peer-kanban-instance-access-and-unified-board.md`。
 
-本文描述现行机制。当前完成到 M3.5（单卡核心、会话续接、附属存储与创始来源，以及复制之后与来源的对账）；界面（M4）、批量（M5）尚未落地，见文末「边界」。
+本文描述现行机制。当前完成到 M4（单卡核心、会话续接、附属存储与创始来源、复制之后与来源的对账，以及界面）；批量（M5）尚未落地，见文末「边界」。
 
 ## 角色与入口
 
@@ -21,7 +21,7 @@
 
 - **A 本机接口：** `taskPeerRelease.cancelAsOwningUser`（所属用户在 commit 之前取消，不对来访实例开放；CLI 是 `kanban task release-cancel`）。
 - **对账找回。** `getStatus`、`commit`、`acknowledge`、`cancel` 在本 grant 名下找不到记录时，按同一来访实例（签发 grant 时绑定的持久实例 ID）加 claimId 找回。对方重新配对拿到新 grant 后，旧 grant 名下已迁出、待确认的认领仍能对上。新的受理与材料读取不走找回。claimId 在 A 上全局唯一，跨 grant 或跨项目复用一律拒绝。
-- **B 本机接口 `peerTaskClaim.*`：** `preview`、`start`、`getStatus`、`discard`、`copyAsIndependentTask`。不在对端分类表里，来访实例调用一律被拒。
+- **B 本机接口 `peerTaskClaim.*`：** `preview`、`start`、`getStatus`、`discard`、`copyAsIndependentTask`、`stopCopyReconciliation`、`getSourceRelationNeighborhoodSnapshot`。不在对端分类表里，来访实例调用一律被拒。
 - **开关。** A 的实例设置 `releasesTasksToPeerInstances`，默认关，与档位相互独立；用 `kanban instance settings --releases-tasks true|false` 修改。开关只管新请求，并且在查过已有记录之后才判断：已受理的认领在开关关闭后重放，仍拿得到原结果。目录握手顺带下发这个开关（`owningInstanceAdvertisedAccess.releasesTasksToPeerInstances`）。
 - **审计。** 认领的写接口都建在共同基座上：每次调用（含被拒的尝试）写进 A 的来访记录，批量入参的卡与 claimId 记在条目的 `taskIds`、`claimIds` 里。
 
@@ -106,7 +106,7 @@
 - **向 A 确认只在 B 确实有这张已激活的认领卡时才发**（`acknowledgeSource` 统一判定，激活、对账与启动恢复都经过它）：确认之后 A 会清理材料副本，B 找不到卡时那份副本是恢复的唯一依据。
 - **补发 commit 连续 5 次被 A 报错**（按请求报错，不是不可达）：停止对账、不再续租，A 的冻结随租约到期解除。
 - 每一轮只查一次，下一轮另排定时器（不在作业循环里长时间睡眠）。同一条认领只留一个定时器，更早的取代更晚的：例如 commit 被降档后排了 11 分钟的恢复，之后用户复制，第一轮对账仍按复制后的间隔进行。退避与 commit 失败次数只在内存，runtime 重启后从头计。复制决定已落盘、复制没做完就重启的，恢复后先把复制做完，再开始对账。
-- A 一直不可达时对账一直等，没有单独的停止入口；删除与 A 的配对会让它停下（配对已删除 → `stopped`）。界面上的「停止对账」随 M4 做。
+- A 一直不可达时对账一直等。本机用户可以随时停止（界面上来源详情里的「停止对账」、CLI `claim-stop-reconciliation`）：停止之后两边的卡各自可执行，所以须附授权原话（界面上的确认按钮文案即原话），发起者与授权记在 `copyReconciliation.stopRequest`。停止时不再查 A，并请 A 解除围栏；A 不可达时如实记为「来源上的结果未知」（A 若仍冻结，租约到期后自动解除围栏；若已确认迁出，A 上的卡是只读的已迁出卡）。A 其实已经迁出的照样转为认领，返回 `upgradedToClaim`（不算失败）。删除与 A 的配对也会让它停下。
 - 用户在 A 可达时也选了复制的（复制入口本是给「来源永久不可用」的），第一轮对账就会把它转为正常认领：这正是用户本来要的认领，而且只在 A 证明冻结之后没被改过时才发生。
 
 ## 材料
@@ -143,6 +143,17 @@
   - 激活（以及复制为独立新任务）之后在后台写 `task_creation_origin_imported_from_source_kanban_instance_card`：主语是本机卡，行动者是发起人（发起认领时解析好的账本行动者存在 `claimInitiatorLedgerActorEnvelope`；界面发起时带 `boardMutationInitiatorOfClaimedTaskCards` 标注才算用户手势），幂等键 `<claimId>:creation-origin-import`。写进账本后在记录上记 `creationOriginImportEventRecordedAtEpochMs`，没记上的由 runtime 启动恢复再写一次。读不到来源的创始来源时不写，卡上显示「未记录」。投影规则没有改，投影版本不变。
 - **复制为独立新任务**同样导入会话与附属存储（来源永久不可用时这是唯一的出路），也写创始来源导入事件；启动时的说明对复制出来的卡同样生效。复制决定（`copyAsIndependentTaskRequest`）先落盘、再导入内容：中途重启后作业见到它就把复制做完，认领作业本身不再继续。之后与来源的对账见「状态机」一节。
 
+## 界面
+
+- **认领入口。** 统一看板里另一台实例的项目，卡片工具栏上有「认领到本机」（`web-ui/src/components/peer-task-claim/`）。按本机最近读到的所属实例状态说明不可用的原因（读不到、协议不一致、只读档、对方没开放认领、卡本身正在迁移），未知时放行，由所属实例判定。
+- **认领对话框。** 预检（阻塞项、每个会话的续接方式、预计体量与最大的几项、不会随迁移带走的内容如 stash 与被忽略的文件、两端 Codex 版本）→ 选本机已登记的目标项目（只在唯一一个 origin 相同的候选时预选一次；按仓库匹配不到的本机项目也列出来，标明须确认是同一个仓库；没有候选时提示先在本机添加项目，不在对话框里隐式登记或克隆）、忙碌策略、来源卡权限档位比本机默认宽时的「保留」勾选（勾选即本机用户授权；保留的上限是来源卡自己的档位，侧会话里更宽的设置照样收紧）→ 发起，带 `boardMutationInitiatorOfClaimedTaskCards: "web_ui_user_gesture"` 与预检时看到的卡代次（`expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId`：来源上的卡在两次请求之间换代就不认领）。换目标项目时上一份预检作废，新结果回来之前不能发起。受理后对话框收尾为绑定这条认领的进度视图（轮询 `getStatus`），不留可再次提交的表单；同一张卡已有进行中的认领时直接打开那一条。进度视图里 commit 之前可放弃，materialized／commit_sent 可「复制为本机的独立任务」（明确确认，说明后台对账与两种结局；确认按钮文案即授权原话）。
+- **对话框由页面级宿主持有**（`peer-task-claim-dialog-host.tsx`，挂在 App 根）：卡会随迁移进度换角色、被移进默认折叠的「已迁出」组而卸载，对话框挂在卡上就会在用户盯着进度时消失。卡体只登记要打开哪一个。
+- **卡上的状态**（放在卡体 `task-card-body.tsx` 里、自带动作，主看板、Focus View 与它的孪生卡头、置顶板、跨项目切换器都渲染同一个卡体，所以每个宿主一致）：
+  - A：迁出进行中显示「正在迁到 X（停会话中／等确认）」，本机项目里给「取消迁出」（确认后调 `taskPeerRelease.cancelAsOwningUser`）；已迁出显示「已迁到 X」，点击打开迁移后的卡（X 就是本机时用本机项目的裸 ID，否则要求本机与 X 配对）。
+  - B：等待来源确认时显示「等 X 确认迁出」，点开看进度；认领来的卡与复制出来的卡带「来自 X／复制自 X」徽标（hover 显示来源任务、迁入时间与主会话续接方式），点开是来源详情：来源实例上的关系（冻结时的快照）、复制卡的对账状态与「停止对账」、「打开来源上的卡」。复制卡另显示对账状态（正在对账／与来源分叉／已停止）。
+  - 认领记录与关系快照存在认领方本机。在别的实例的统一看板里看这些卡时（卡所在项目是限定 ID），进度、关系与停止对账都不可用，只显示状态并说明在那台设备上查看；唯一例外是那张卡正在迁到本机（远端来源卡上的提示与工具栏按钮都能打开本机这条认领的进度，对话框关掉之后从这里找回）。判断「是不是本机」用本机的持久实例 ID（`peerInstanceAccess.getLocalInstanceOverview`，只读一次、缓存）。
+- **「已迁出」分组。** 已迁出的墓碑卡单独成组（优先于搁置），只在确有这样的卡时出现，主看板与 Focus View 都默认折叠：默认只看迁移后的卡，展开这一组才看到来源上的已迁出卡。不能拖进拖出，不在跨项目切换器里出现；离线只读视图里也不按原 Stage 显示，只计数。迁移进行中与已迁出的卡不给启动、移列、编辑、改名、置顶与搁置，迁移进行中的卡不能删、不能拖。跨项目切换器的精简行不显示迁移状态，展开卡才显示。
+
 ## CLI
 
 ```bash
@@ -153,6 +164,7 @@ kanban task claim --from-instance <A> --from-project <A 上的 workspaceId> --ta
 kanban task claim-status [--claim-id <id>]
 kanban task claim-discard --claim-id <id>
 kanban task claim-copy-as-independent --claim-id <id> --authorization-user-quote … --authorization-source-reference …
+kanban task claim-stop-reconciliation --claim-id <id> --authorization-user-quote … --authorization-source-reference …   # 停止复制之后与来源的对账
 kanban task release-cancel --claim-id <id> [--project-path <A 上的项目>]   # 在 A 上取消进行中的迁出
 ```
 
@@ -172,7 +184,7 @@ kanban task release-cancel --claim-id <id> [--project-path <A 上的项目>]   #
   - Claude 转录里有 `session-owner`（账号与组织 UUID），B 登录的是另一个账号时 `--resume` 的行为未测；Codex 端到端只在本机实测过。两者留给部署后验证。
 - **没有工作树的卡（M5）。** 现在只迁有工作树的任务；从未启动的 Backlog 卡在预检时就报 `task_worktree_missing`。「只迁卡片、到 B 上再建工作树」随批量与整项目迁移一起做。
 - **附属存储的已知缺口。** 两端都在同一批迁移里的关系由批量认领在本机重建（M5）；单卡认领只带来源上的关系快照。命令执行历史、RVF 记录、结案历史、交接产物、通知等不迁移，留在来源上可读。
-- **界面（M4）。** 认领对话框、迁出横幅与取消、「已迁出」分组与筛选、来源徽标、复制卡的对账与分叉提示。
+- **界面的已知缺口。** 目标项目没登记时对话框只提示去添加项目，不在对话框里登记或克隆（方案原有「目标项目的选择／登记／克隆」，待用户决定是否补）。「已迁出」是默认折叠、有卡才出现的分组，不是方案原写的工具栏筛选按钮（看板没有工具栏筛选体系）。
 - **分叉之后。** 复制卡与来源卡分叉（`diverged`）之后的差异比对与合并（工作树、会话）没有做，界面只提示。
 - **批量与整项目（M5）。** 协议已经按批量设计（入参是列表），共享 bundle 与并发下载还没做。
 - **Git 的已知缺口。** bundle 抓取时 fsck 是否生效还没有测试；两端的换行或编码配置（`core.autocrlf`、`eol`／`text`／`working-tree-encoding` 属性）不同时，树一致不保证磁盘字节一致。
