@@ -320,9 +320,52 @@ describe.sequential("agent-session-reclamation-deadline-store integration", () =
 		});
 	});
 
-	it("上限 200 丢最旧", async () => {
+	it("上限 200 只丢最旧的终态记录，存续很久的 live 期限不会被新记录挤掉", async () => {
 		await withIsolatedWorkspaceHome(async (registerIsolatedWorkspace) => {
 			const { workspaceId } = await registerIsolatedWorkspace("project-a");
+			// 一条最早写入、一直没结算的期限（例如长时间停在用户回合的会话）。
+			await recordAgentSessionRetentionDeadline(
+				workspaceId,
+				stopAnchorInput({ taskId: "task-long-lived", recordedAt: STOPPED_AT }),
+			);
+			// 另一个任务连续 205 轮：每一轮把上一轮置 superseded，于是积累出 204 条终态 + 1 条 live。
+			for (let index = 0; index < 205; index += 1) {
+				await recordAgentSessionRetentionDeadline(
+					workspaceId,
+					stopAnchorInput({
+						taskId: "task-churn",
+						agentResponseGenerationTurnSequence: index,
+						recordedAt: STOPPED_AT + 1 + index,
+					}),
+				);
+			}
+			const records = await readAgentSessionReclamationDeadlineRecords(workspaceId);
+			expect(records).toHaveLength(200);
+			expect(
+				records.find(
+					(record) => record.taskId === "task-long-lived" && record.reclamationState === "grace_running",
+				),
+			).toBeDefined();
+			expect(
+				records.find(
+					(record) =>
+						record.taskId === "task-churn" &&
+						record.agentResponseGenerationTurnSequence === 204 &&
+						record.reclamationState === "grace_running",
+				),
+			).toBeDefined();
+			// 被裁掉的是最旧的终态轮次。
+			expect(
+				records.some(
+					(record) => record.agentResponseGenerationTurnSequence === 0 && record.taskId === "task-churn",
+				),
+			).toBe(false);
+		});
+	});
+
+	it("live 期限本身超过 200 条时一条都不丢（每个 task 至多一条 live，数量受真实会话数约束）", async () => {
+		await withIsolatedWorkspaceHome(async (registerIsolatedWorkspace) => {
+			const { workspaceId } = await registerIsolatedWorkspace("project-live-overflow");
 			for (let index = 0; index < 205; index += 1) {
 				await recordAgentSessionRetentionDeadline(
 					workspaceId,
@@ -330,9 +373,8 @@ describe.sequential("agent-session-reclamation-deadline-store integration", () =
 				);
 			}
 			const records = await readAgentSessionReclamationDeadlineRecords(workspaceId);
-			expect(records).toHaveLength(200);
-			expect(records.some((record) => record.taskId === "task-0")).toBe(false);
-			expect(records.some((record) => record.taskId === "task-204")).toBe(true);
+			expect(records).toHaveLength(205);
+			expect(records.every((record) => isLiveAgentSessionReclamationState(record.reclamationState))).toBe(true);
 		});
 	});
 

@@ -58,6 +58,12 @@ import {
 	resolveHostedAgentSessionDispositionForRuntimeShutdownTrigger,
 	resolveRuntimeShutdownDeadlineMilliseconds,
 } from "./core/runtime-shutdown-trigger";
+import { redactSecretShapedSubstringsInCommandLineText } from "./diagnostics/process-command-line-text-truncation-and-secret-redaction";
+import { getDiagnosticEventJournalWriterProcessStartedAtIso } from "./diagnostics/rotating-jsonl-diagnostic-event-journal";
+import {
+	getInstalledRuntimeProcessStderrMirror,
+	installRuntimeProcessStderrMirror,
+} from "./diagnostics/runtime-process-stderr-mirror";
 import { disablePasscode, generateInternalToken, generatePasscode } from "./security/passcode-manager";
 import { terminateProcessForTimeout } from "./server/process-termination";
 import type { RuntimeExitRequestHandler } from "./server/runtime-server";
@@ -410,6 +416,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 	agentSessionPtyHostModeEnabled: boolean;
 	countAgentSessionsAffectedByRuntimeExit: () => RuntimeAgentSessionCountsAffectedByRuntimeExit;
 	bindRuntimeExitRequestHandler: (handler: RuntimeExitRequestHandler) => void;
+	runtimeProcessInstanceId: string;
 }> {
 	/*
 		Server-only modules are loaded lazily because task-oriented subcommands like
@@ -442,6 +449,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 			setNonPtyAgentSessionsPreventingContinuityProvider,
 			notifyAgentSessionPtyHostDiagnosticsChanged,
 		},
+		{ getThisRuntimeProcessInstanceId },
 	] = await Promise.all([
 		import("./projects/project-path.js"),
 		import("./server/directory-picker.js"),
@@ -453,6 +461,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		import("./server/workspace-registry.js"),
 		import("./update/update.js"),
 		import("./agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-startup.js"),
+		import("./state/runtime-process-instance-heartbeat-registry.js"),
 	]);
 	// 必须先于 workspace registry：registry 建 TerminalSessionManager 时就要拿到 hosted spawner。
 	const agentSessionPtyHostRuntimeFacade = await startAgentSessionPtyHostRuntimeFacadeWhenEnabled({
@@ -692,6 +701,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		bindRuntimeExitRequestHandler: (handler: RuntimeExitRequestHandler) => {
 			runtimeExitRequestHandler = handler;
 		},
+		runtimeProcessInstanceId: getThisRuntimeProcessInstanceId(),
 	};
 }
 
@@ -784,6 +794,13 @@ async function runMainCommand(options: CliOptions, shouldAutoOpenBrowser: boolea
 	}
 	runtimeServerStartedByThisInvocation = true;
 	console.log(`Cline Kanban running at ${runtime.url}`);
+	// 端口可能在启动途中换过（被占用后重试）：先让镜像换到带真实端口标签的分段，再记监听备注。
+	getInstalledRuntimeProcessStderrMirror()?.rolloverIfFileNameLabelChanged();
+	getInstalledRuntimeProcessStderrMirror()?.recordNote("runtime_listening", {
+		url: runtime.url,
+		port: getKanbanRuntimePort(),
+		runtimeProcessInstanceId: runtime.runtimeProcessInstanceId,
+	});
 	if (!options.noOpen && shouldAutoOpenBrowser) {
 		try {
 			openInBrowser(runtime.url, {
@@ -992,9 +1009,29 @@ function createProgram(invocationArgs: string[]): Command {
 	return program;
 }
 
+// 只有起服务的调用才镜像 stderr：`kanban hooks` / `kanban task …` 的 stderr 是写给 agent harness 或调用方看的，
+// 而且它们是短命进程，镜像只会制造成千上万个小文件。
+function installRuntimeProcessStderrMirrorForServerStyleInvocation(argv: readonly string[]): void {
+	installRuntimeProcessStderrMirror({
+		processStartedAtIso: getDiagnosticEventJournalWriterProcessStartedAtIso(),
+		resolveFileNameLabel: () => `p${getKanbanRuntimePort()}`,
+		header: {
+			kanbanVersion: KANBAN_VERSION,
+			nodeVersion: process.version,
+			platform: process.platform,
+			argv: argv.map((argument) => redactSecretShapedSubstringsInCommandLineText(argument)),
+			workingDirectoryPath: process.cwd(),
+		},
+		enableNodeFatalErrorReport: true,
+	});
+}
+
 async function run(): Promise<void> {
 	const argv = process.argv.slice(2);
 	const isServerStyleInvocation = shouldAutoOpenBrowserTabForInvocation(argv);
+	if (isServerStyleInvocation) {
+		installRuntimeProcessStderrMirrorForServerStyleInvocation(argv);
+	}
 	const cancelCliHardTimeout = installCliHardTimeoutIfNeeded(argv, isServerStyleInvocation);
 	const watchInterruptionGuard = installCliTaskGroupWatchInterruptionGuard(argv);
 	let invocationFailed = false;

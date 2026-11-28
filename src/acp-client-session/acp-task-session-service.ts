@@ -32,6 +32,8 @@ import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
 	type TaskPeerInstanceOwnershipTransferExecutionBlock,
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import { redactSecretShapedSubstringsInCommandLineText } from "../diagnostics/process-command-line-text-truncation-and-secret-redaction";
+import { appendDiagnosticEventToRotatingJsonlJournal } from "../diagnostics/rotating-jsonl-diagnostic-event-journal";
 import {
 	renderTaskCollaborationSessionResponsibilityGuidance,
 	resolveHomeAgentAppendSystemPrompt,
@@ -290,6 +292,7 @@ export class AcpTaskSessionService {
 				if (!context) {
 					return;
 				}
+				this.recordAbnormalSelfExitDiagnosticEvidence(taskId, context, detail);
 				this.registry.emitSummary(
 					applyAcpConnectionClosed(context, {
 						exitCode: detail.exitCode,
@@ -1294,6 +1297,34 @@ export class AcpTaskSessionService {
 			pid: null,
 			reviewReason: "error",
 			warningMessage: message,
+		});
+	}
+
+	// ACP 子进程自己退出（非零退出码或被信号杀死）时，把 stderr 尾部写进与 PTY 会话同一个 journal 通道。
+	// 此前它只作为 system 消息追加进内存里的聊天记录，runtime 一重启就没了。
+	private recordAbnormalSelfExitDiagnosticEvidence(
+		taskId: string,
+		context: AcpSessionUpdateContext,
+		detail: AcpConnectionClosedDetail,
+	): void {
+		if (detail.exitCode === 0 && detail.terminationSignal === null) return;
+		const summary = context.entry.summary;
+		appendDiagnosticEventToRotatingJsonlJournal("task-session-abnormal-exit", {
+			taskId,
+			agentId: context.agentId,
+			sessionTransport: "acp_stdio_subprocess",
+			workspaceId: this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId ?? null,
+			workspacePath: summary.workspacePath ?? null,
+			runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+			agentNativeConversationSessionIdentity: summary.agentNativeConversationSessionIdentity
+				? { ...summary.agentNativeConversationSessionIdentity }
+				: null,
+			pid: context.pid ?? null,
+			exitCode: detail.exitCode,
+			signal: detail.terminationSignal,
+			stderrTailText: detail.stderrDiagnostics.trim()
+				? redactSecretShapedSubstringsInCommandLineText(detail.stderrDiagnostics.slice(-16_000))
+				: null,
 		});
 	}
 

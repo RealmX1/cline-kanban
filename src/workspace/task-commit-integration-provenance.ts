@@ -13,6 +13,10 @@ import type {
 import { runtimeTaskRetainedCommittedLineChangeHistorySchema } from "../core/api-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "../state/duplicate-project-consolidation-status";
+import {
+	describeUnreadablePersistedJsonFailure,
+	preserveUnreadablePersistedJsonFileBeforeFailOpenFallback,
+} from "../state/unreadable-persisted-json-file-preservation";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath } from "../state/workspace-state";
 import { computeStablePatchId, readGitHeadInfo, runGit } from "./git-utils";
 import {
@@ -221,11 +225,16 @@ async function readProvenanceFile(
 	}
 	try {
 		const parsed = taskCommitIntegrationProvenanceFileSchema.safeParse(JSON.parse(raw) as unknown);
-		if (requireCompleteRead && !parsed.success) throw parsed.error;
-		return parsed.success ? parsed.data : createEmptyProvenanceFile();
+		if (!parsed.success) throw parsed.error;
+		return parsed.data;
 	} catch (error) {
 		if (requireCompleteRead) throw error;
-		// provenance 损坏时保守降级 unknown；绝不能把不可证明的历史解释成 0。
+		// provenance 损坏时保守降级 unknown；绝不能把不可证明的历史解释成 0。下一次写入会覆盖原文件：先另存原文。
+		await preserveUnreadablePersistedJsonFileBeforeFailOpenFallback({
+			filePath: getTaskCommitIntegrationProvenancePath(workspaceId),
+			storeLabel: "task-commit-integration-provenance",
+			reason: describeUnreadablePersistedJsonFailure(error),
+		});
 		return createEmptyProvenanceFile();
 	}
 }

@@ -32,6 +32,10 @@ import {
 } from "../core/api-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "./duplicate-project-consolidation-status";
+import {
+	describeUnreadablePersistedJsonFailure,
+	preserveUnreadablePersistedJsonFileBeforeFailOpenFallback,
+} from "./unreadable-persisted-json-file-preservation";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath, listWorkspaceIndexEntries } from "./workspace-state";
 
 const AGENT_RAISED_PENDING_USER_DECISION_FILENAME = "agent-raised-pending-user-decisions.json";
@@ -296,12 +300,25 @@ async function readRawDecisions(
 	} catch (error) {
 		if (requireCompleteRead) throw error;
 		// 损坏容错：不让一份坏文件炸掉整个快照构建。代价是那些待答问题不再被重现（与「重复投递
-		// 一个已答问题」相比，这是更安全的失败方向）。
+		// 一个已答问题」相比，这是更安全的失败方向）。下一次写入会覆盖原文件：先另存原文。
+		await preserveUnreadablePersistedJsonFileBeforeFailOpenFallback({
+			filePath: path,
+			storeLabel: "agent-raised-pending-user-decisions",
+			reason: describeUnreadablePersistedJsonFailure(error),
+		});
 		return [];
 	}
 	const parsed = persistedAgentRaisedPendingUserDecisionFileSchema.safeParse(parsedJson);
 	if (requireCompleteRead && !parsed.success) throw parsed.error;
-	return parsed.success ? parsed.data : [];
+	if (!parsed.success) {
+		await preserveUnreadablePersistedJsonFileBeforeFailOpenFallback({
+			filePath: path,
+			storeLabel: "agent-raised-pending-user-decisions",
+			reason: describeUnreadablePersistedJsonFailure(parsed.error),
+		});
+		return [];
+	}
+	return parsed.data;
 }
 
 async function writeDecisions(workspaceId: string, records: PersistedAgentRaisedPendingUserDecision[]): Promise<void> {

@@ -56,6 +56,7 @@ import {
 	WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME,
 } from "../state/workspace-state-snapshot-storage";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { getTaskIncidentEventArchive } from "../task-incident-event-archive/task-incident-event-archive";
 import { mergeTransferredTaskCommitIntegrationProvenance } from "../workspace/task-commit-integration-provenance";
 import type { ActiveRuntimeSessionShutdownResult } from "./active-runtime-session-shutdown";
 import { projectStoppedRuntimeSessionForSafePersistence } from "./safely-stopped-runtime-session-persistence";
@@ -297,6 +298,19 @@ async function mergeAuxiliaryState(receipt: Receipt) {
 		if (sourceText) await merge(receipt.targetWorkspaceId, sourceText);
 	}
 	// 生命周期投递原件只留在持久回执中，不注入目标恢复扫描器，避免重复应用旧事件。
+	// 任务告警档案按 workspace 归档：随任务一起改挂到目标项目。幂等（重放时影响 0 行）。档案只是观察面，
+	// 迁移失败不阻断合并——事件仍留在来源 workspace ID 下，可按 ID 查到——但必须留痕。
+	try {
+		await getTaskIncidentEventArchive().migrateWorkspace(receipt.sourceWorkspaceId, receipt.targetWorkspaceId);
+	} catch (error) {
+		try {
+			process.stderr.write(
+				`[warn] [task-incident-event-archive] workspace_migration_failed sourceWorkspaceId=${receipt.sourceWorkspaceId} targetWorkspaceId=${receipt.targetWorkspaceId} error=${JSON.stringify(error instanceof Error ? error.message : String(error))}\n`,
+			);
+		} catch {
+			// 诊断输出失败不影响合并。
+		}
+	}
 }
 
 export function createDuplicateProjectConsolidationService(deps: Dependencies) {

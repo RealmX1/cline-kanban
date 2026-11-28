@@ -23,6 +23,7 @@ import { readPeerKanbanInstanceAccessLocalSettings } from "../peer-kanban-instan
 import { extractBearerToken } from "../security/passcode-manager";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../trpc/app-router";
 import { withCompressedHttpResponses } from "./http-response-compression";
+import { createTrpcInternalServerErrorDiagnosticLogger } from "./trpc-internal-server-error-diagnostic-logging";
 
 // 对端入口：所属实例上只服务其他 Kanban 实例的独立监听。与浏览器主端口的差别：
 // - 每个请求都必须带本实例签发、未撤销的 grant 令牌；没有「本机免鉴权」这回事。
@@ -141,6 +142,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			if (!principal) throw new Error("对端入口请求缺少已鉴权的来访身份。");
 			return await deps.createTrpcContextForPeerKanbanInstanceAccessor(req, principal);
 		},
+		onError: createTrpcInternalServerErrorDiagnosticLogger("peer_ingress"),
 	});
 	const requestListener = withCompressedHttpResponses(async (request: IncomingMessage, response: ServerResponse) => {
 		try {

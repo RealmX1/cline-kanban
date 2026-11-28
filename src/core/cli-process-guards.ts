@@ -138,6 +138,16 @@ export function mergeAbortSignals(...signals: Array<AbortSignal | undefined | nu
 	return AbortSignal.any(active);
 }
 
+// fatal 是事后最需要定位的一行：只写 message 等于把「在哪里炸的」丢掉。有 stack 就带上（stack 第一行本身
+// 就含 message，不必重复）；拿不到 stack 时退回原来的单行格式。stderr 由运行时镜像落盘，这里是唯一出口。
+export function formatCliFatalErrorText(error: unknown): string {
+	const message = `kanban: fatal: ${safeErrorMessage(error)}`;
+	if (error instanceof Error && typeof error.stack === "string" && error.stack.trim().length > 0) {
+		return `${message}\n${error.stack}`;
+	}
+	return message;
+}
+
 function writeFatalAndExit(message: string, exitCode: number): void {
 	if (handlingFatalError) {
 		exitCliProcess(exitCode);
@@ -156,12 +166,12 @@ export function installCliFatalErrorHandlers(): void {
 
 	process.on("uncaughtException", (error) => {
 		reportFatalError(error);
-		writeFatalAndExit(`kanban: fatal: ${safeErrorMessage(error)}`, 1);
+		writeFatalAndExit(formatCliFatalErrorText(error), 1);
 	});
 
 	process.on("unhandledRejection", (reason) => {
 		reportFatalError(reason);
-		writeFatalAndExit(`kanban: fatal: ${safeErrorMessage(reason)}`, 1);
+		writeFatalAndExit(formatCliFatalErrorText(reason), 1);
 	});
 }
 

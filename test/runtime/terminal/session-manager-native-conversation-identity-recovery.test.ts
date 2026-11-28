@@ -286,6 +286,48 @@ describe("任务会话的原生身份补证恢复", () => {
 		},
 	);
 
+	it("Claude 主会话非零退出同样留下最后一屏，屏幕里的密钥形态子串先脱敏", async () => {
+		const summary: RuntimeTaskSessionSummary = {
+			...createAwaitingIdentitySummary(),
+			taskId: "claude-abnormal-exit",
+			agentId: "claude",
+			taskConversationSessionMetadata: undefined,
+			taskConversationSessionNativeIdentityRecovery: undefined,
+		};
+		const { manager, spawnedProcesses } = createManager(summary);
+		manager.attach(summary.taskId, { onState: vi.fn(), onOutput: vi.fn() });
+		await manager.startTaskSession({
+			taskId: summary.taskId,
+			workspaceTaskId: summary.taskId,
+			agentId: "claude",
+			binary: "isolated-fixture-agent",
+			args: [],
+			cwd: isolatedHome,
+			prompt: "",
+		});
+		spawnedProcesses[0].triggerOutput("API Error: 529 overloaded Authorization: Bearer sk-live-secret-token\r\n");
+		spawnedProcesses[0].triggerExit(1);
+		await vi.waitFor(async () => {
+			await waitForPendingDiagnosticEventJournalWrites();
+			const diagnosticLines = await readFile(
+				getDiagnosticEventJournalActiveFilePath("task-session-abnormal-exit"),
+				"utf8",
+			).catch(() => "");
+			const record = diagnosticLines
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line) as Record<string, unknown>)
+				.find((candidate) => candidate.taskId === summary.taskId);
+			expect(record).toMatchObject({
+				agentId: "claude",
+				exitCode: 1,
+				terminalTailText: expect.stringContaining("API Error: 529 overloaded"),
+			});
+			expect(record?.terminalTailText).not.toContain("sk-live-secret-token");
+		});
+	});
+
 	it("主会话身份与转录迟到时保存恢复请求，跨重启保持三次预算并自动接续一次", async () => {
 		vi.useFakeTimers();
 		vi.setSystemTime(1_000_000);

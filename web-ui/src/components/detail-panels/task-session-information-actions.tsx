@@ -7,6 +7,7 @@ import { Ellipsis, Info } from "lucide-react";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { AgentRaisedUserDecisionHistoryPanel } from "@/components/detail-panels/agent-raised-user-decision-history-panel";
 import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
+import { TaskIncidentHistoryPanel } from "@/components/detail-panels/task-incident-history-panel";
 import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-resource-usage-detail-panel";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
@@ -38,6 +39,7 @@ export function TaskSessionInformationActions({
 				taskId={taskConversationSessionId}
 				pendingUserDecisionIdentityForRefresh={pendingUserDecisionIdentityForRefresh}
 			/>
+			<TaskIncidentHistoryPanel workspaceId={workspaceId} taskId={taskId} />
 			<div className="hidden min-[360px]:contents">
 				<TaskResourceUsageDetailPanel taskCardId={taskId} presentation="toolbar_popover" />
 			</div>

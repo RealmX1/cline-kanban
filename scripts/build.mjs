@@ -177,6 +177,10 @@ try {
 		join(stagingDirectoryPath, "inter-work-unit-relation-ledger-database-worker.mjs"),
 	);
 	await copyFile(
+		"src/task-incident-event-archive/task-incident-event-archive-database-worker.mjs",
+		join(stagingDirectoryPath, "task-incident-event-archive-database-worker.mjs"),
+	);
+	await copyFile(
 		".codex/skills/cline-kanban-local-deploy/scripts/prepare-source-validation-with-evidence-reuse.mjs",
 		join(stagingDirectoryPath, "local-redeployment-source-validation-preparer.mjs"),
 	);

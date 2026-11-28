@@ -115,6 +115,7 @@ import {
 	type TaskCreateRequestedSettings,
 } from "./task-create-effective-settings-resolution";
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
+import { registerTaskIncidentHistoryCommand } from "./task-incident-history";
 import { registerTaskPeerClaimCommands } from "./task-peer-claim";
 import { registerTaskRvfHistoryCommand } from "./task-rvf-history";
 import { registerTaskVisualizationCommand } from "./task-visualization";
@@ -3202,6 +3203,14 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			);
 		});
 	registerTaskNativeHistoryAuditCommand(task, runTaskCommand);
+	registerTaskIncidentHistoryCommand(task, {
+		queryRuntime: (workspaceId, input, timeoutMs) =>
+			createRuntimeTrpcClient(workspaceId, {
+				requestTimeoutMs: timeoutMs,
+				retryWhileKanbanRuntimeRestarts: false,
+			}).runtime.getTaskIncidentHistory.query(input),
+		runTaskCommand,
+	});
 	registerTaskRvfHistoryCommand(task, {
 		queryRuntime: (workspaceId, input, timeoutMs) =>
 			createRuntimeTrpcClient(workspaceId, {

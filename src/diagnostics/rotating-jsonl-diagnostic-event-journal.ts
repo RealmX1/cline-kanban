@@ -1,4 +1,4 @@
-// 结构化诊断事件存储：一个通道一个 JSONL 文件，按大小轮转、按数量保留。
+// 结构化诊断事件存储：一个通道一个目录，按 UTC 日分段、只追加，按「最少天数下限 + 软预算 + 硬上限」保留。
 //
 // 背景：本仓已有若干 `diagnostics/*-logger.ts`（task-session-start、agent-hook-delivery-failure 等）
 // 各自实现「stderr + appendFile 双通道 best-effort」的持久化，但它们**都没有轮转、也没有大小上限**——
@@ -6,19 +6,43 @@
 // 要么被迫降频而丢掉正是排障所需的细粒度。
 //
 // 于是这里把「细粒度机器可读记录」与「人读日志」拆成两层：
-//   - 本模块（机器读）：细粒度事件**一条不丢**地进 JSONL，可 `jq` / `grep` 事后统计，自带轮转不撑爆磁盘；
+//   - 本模块（机器读）：细粒度事件**一条不丢**地进 JSONL，可 `jq` / `grep` 事后统计，自带保留策略不撑爆磁盘；
 //   - stderr（人读）：调用方只在**边沿**（进入/退出异常态）与**周期摘要**时输出，保证终端不被刷屏。
 //
-// 面向复用：任何新的高频 diagnostic 只需在 `DiagnosticEventJournalChannel` 加一个通道名，不必再各自造
-// 一套持久化文件与轮转逻辑。
+// 布局：`<root>/<channel>/<YYYY-MM-DD>[.N].jsonl`。分段**只追加、从不 rename**：同一组文件会被多个进程
+// 共写（3484 / 3485 两个运行时、Codex 控制宿主、`kanban` CLI），早期的 rename 链轮转依赖进程内缓存的
+// 活动文件尺寸，别的进程轮转后缓存即过时，会提前再轮转一次并多挤掉一档旧分片——保留窗口被悄悄压缩。
+// 分段布局下多写入方最坏只是让某一段比阈值稍大。早期布局（`<root>/<channel>[.N].jsonl`）仍按原顺序可读，
+// 并纳入同一保留策略：总量超出软预算时它们最旧、最先被删；没超预算时会一直留着（没有写入方的通道从不执行
+// 保留策略，旧文件同样留着），需要时可以手工删除。
+//
+// 行级原子性：多个进程追加同一段时，每一行用**一次** `write`（O_APPEND）落盘，行与行之间不会交错。
+// 不能用 `fs.promises.appendFile`：它按 512 KiB 分块写，大记录会被别的进程的行插进中间，读出来两行都坏。
+// 新建的分段权限为 0600：部分通道（例如异常退出时的屏幕尾、app-server stderr 尾部）脱敏后仍可能含代码或
+// prompt 片段。
+//
+// 面向复用：任何新的 diagnostic 只需在 `DiagnosticEventJournalChannel` 加一个通道名（必要时选一个保留档），
+// 不必再各自造一套持久化文件与轮转逻辑。
 //
 // 契约：**永不向调用方抛错、永不返回 Promise**。诊断记录失败绝不能影响被诊断的业务路径，也绝不能制造
-// 未处理拒绝。写入按通道串行排队，因此同一通道的行不会交织。
+// 未处理拒绝。写入按通道串行排队，因此同一进程内同一通道的行不会交织。
 
-import { existsSync } from "node:fs";
-import { appendFile, mkdir, rename, rm, stat } from "node:fs/promises";
+import { readdirSync } from "node:fs";
+import { mkdir, open, readdir, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+
+import {
+	buildDailySegmentFileName,
+	formatUtcDayStamp,
+	listDailySegmentFileNamesOldestFirst,
+	listRetainedFileSegments,
+	parseDailySegmentFileName,
+	type RetainedFileSegmentRetentionPolicy,
+	reportRetainedFileSegmentRetentionFloorBreach,
+	resolveHighestExistingDailySegmentOrdinal,
+	selectRetainedFileSegmentsToDelete,
+} from "./retained-append-only-file-segments";
 
 const RUNTIME_HOME_PARENT_DIR = ".cline";
 const RUNTIME_HOME_DIR = "kanban";
@@ -27,18 +51,23 @@ const DIAGNOSTIC_EVENT_JOURNAL_DIR = "diagnostic-event-journals";
 // 测试与离线验证用：把 journal 根目录挪出真实的 ~/.cline，避免污染用户运行目录。
 export const DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR = "KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR";
 
-// 8 MiB × (1 个活动文件 + 4 个轮转文件) = 每通道最多约 40 MiB 上限。
-const DIAGNOSTIC_EVENT_JOURNAL_ACTIVE_FILE_MAX_BYTES = 8 * 1024 * 1024;
-const DIAGNOSTIC_EVENT_JOURNAL_DEFAULT_RETAINED_ROTATED_FILE_COUNT = 4;
+// 单段超过 8 MiB 就在当天另起一段（`.2`、`.3` …）。
+const DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_MAX_BYTES = 8 * 1024 * 1024;
+const DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_FILE_EXTENSION = ".jsonl";
+// 每个进程每个通道至多每 6 小时执行一次保留策略（首次写入时立即执行一次）。
+const DIAGNOSTIC_EVENT_JOURNAL_RETENTION_ENFORCEMENT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 // 通道名同时是文件名，故一律用这里声明的 kebab-case 字面量联合（而非任意字符串），
 // 既是单一声明点，也从类型上杜绝路径注入。
 export type DiagnosticEventJournalChannel =
 	| "daily-work-progress-collection-cost-window-sample"
+	// 当前没有写入方（RVF 编排已移出 Kanban）。保留通道名，是为了历史文件仍能经同一读取入口读出、
+	// 并随保留策略自然老化；docs 里的 runbook 也仍引用这个名字。
 	| "rvf-late-native-closeout-prompt-acceptance-automatic-recovery"
 	| "event-loop-delay-window-sample"
 	| "runtime-state-broadcast-cost-window-sample"
 	| "terminal-board-mutation-snapshot-compaction"
+	// 当前没有写入方，保留理由同上（post-mortem 引用了这个通道）。
 	| "codex-native-control-socket-request-diagnostic"
 	| "git-command-failure"
 	// 以下四个通道原是 2026-08 那次 fd 耗尽调查的临时探针，现已转为常设绊线。转正的理由是根因修复
@@ -51,6 +80,8 @@ export type DiagnosticEventJournalChannel =
 	| "codex-remote-conversation-bootstrap-confirmed"
 	| "task-session-auto-restart-scheduled"
 	| "task-session-abnormal-exit"
+	// Codex app-server 异常收场时 stderr 日志的尾部（≤16 KB，已脱敏）。日志本体随本代启动目录删除，这是唯一副本。
+	| "codex-app-server-abnormal-exit-stderr-tail"
 	| "process-file-descriptor-count-sample"
 	// Kanban 每次调用外部模型 provider 的一条用量记录（用途角色、provider、模型、结果、耗时、token）。
 	// 与上面那些「排障绊线」不同，这一条是为**事后统计**而留的：哪些功能在烧钱、哪家 provider 在超时、
@@ -75,25 +106,83 @@ export type DiagnosticEventJournalChannel =
 	// task worktree 的实体磁盘体积（不跟随符号链接），低频测量。
 	| "task-worktree-disk-usage-measurement";
 
-// 默认保留深度对排障绊线足够（只需覆盖「上一次出事」），但资源占用通道要支持按 task / 时间窗回看
-// 数周：单独放宽。读取侧必须经 listExistingDiagnosticEventJournalShardFilePathsOldestFirst 走同一个
-// resolver，保证「轮转保留了什么」与「报告读到了什么」是同一个窗口。
-const DIAGNOSTIC_EVENT_JOURNAL_RETAINED_ROTATED_FILE_COUNT_OVERRIDES_BY_CHANNEL: Partial<
-	Record<DiagnosticEventJournalChannel, number>
+// 三档保留策略。按字节轮转时保留窗口随流量浮动（高频通道只剩几天），出事时最需要的「上周那次」往往
+// 已被挤掉；这里改为先保证天数下限，只有突破硬上限才越过下限（并在保留报告里如实标出）。
+//   - trip_wire：低频排障绊线，量小，30 天。
+//   - high_frequency_window_sample：每 30 秒一个窗口的性能采样，量大、价值随时间衰减快，14 天。
+//   - statistics：为事后按 task / 时间窗统计而留（资源占用、模型用量、工具调用），三周。
+export type DiagnosticEventJournalRetentionClass = "trip_wire" | "high_frequency_window_sample" | "statistics";
+
+const MEBIBYTE = 1024 * 1024;
+
+export const DIAGNOSTIC_EVENT_JOURNAL_RETENTION_POLICY_BY_CLASS: Readonly<
+	Record<DiagnosticEventJournalRetentionClass, RetainedFileSegmentRetentionPolicy>
 > = {
-	// 25 个活会话估算约 5 MB/天，12 个轮转分片 + 活动文件 ≈ 104 MiB ≈ 三周。
-	"task-attributed-process-lifetime-episode": 12,
-	"task-attributed-process-tree-periodic-resource-snapshot": 12,
-	"agent-tool-call-execution-outcome": 12,
-	"kanban-hook-cli-invocation-resource-usage": 12,
-	"task-agent-conversation-model-token-usage-cumulative-snapshot": 12,
+	trip_wire: { minRetainDays: 30, maxTotalBytes: 40 * MEBIBYTE, hardCapBytes: 200 * MEBIBYTE },
+	high_frequency_window_sample: { minRetainDays: 14, maxTotalBytes: 64 * MEBIBYTE, hardCapBytes: 256 * MEBIBYTE },
+	statistics: { minRetainDays: 21, maxTotalBytes: 104 * MEBIBYTE, hardCapBytes: 512 * MEBIBYTE },
 };
 
-export function resolveDiagnosticEventJournalRetainedRotatedFileCount(channel: DiagnosticEventJournalChannel): number {
-	return (
-		DIAGNOSTIC_EVENT_JOURNAL_RETAINED_ROTATED_FILE_COUNT_OVERRIDES_BY_CHANNEL[channel] ??
-		DIAGNOSTIC_EVENT_JOURNAL_DEFAULT_RETAINED_ROTATED_FILE_COUNT
-	);
+const DIAGNOSTIC_EVENT_JOURNAL_RETENTION_CLASS_OVERRIDES_BY_CHANNEL: Partial<
+	Record<DiagnosticEventJournalChannel, DiagnosticEventJournalRetentionClass>
+> = {
+	"daily-work-progress-collection-cost-window-sample": "high_frequency_window_sample",
+	"event-loop-delay-window-sample": "high_frequency_window_sample",
+	"runtime-state-broadcast-cost-window-sample": "high_frequency_window_sample",
+	"terminal-board-mutation-snapshot-compaction": "high_frequency_window_sample",
+	"process-file-descriptor-count-sample": "high_frequency_window_sample",
+	"model-provider-usage": "statistics",
+	"task-assistance-routing": "statistics",
+	"task-attributed-process-lifetime-episode": "statistics",
+	"task-attributed-process-tree-periodic-resource-snapshot": "statistics",
+	"kanban-runtime-process-self-resource-sample": "statistics",
+	"agent-tool-call-execution-outcome": "statistics",
+	"kanban-hook-cli-invocation-resource-usage": "statistics",
+	"task-agent-conversation-model-token-usage-cumulative-snapshot": "statistics",
+	"task-worktree-disk-usage-measurement": "statistics",
+};
+
+// 用 Record 而不是数组声明：漏登记一个新通道时编译期就报错，保留报告不会悄悄漏掉它。
+const DIAGNOSTIC_EVENT_JOURNAL_CHANNEL_REGISTRY: Readonly<Record<DiagnosticEventJournalChannel, true>> = {
+	"daily-work-progress-collection-cost-window-sample": true,
+	"rvf-late-native-closeout-prompt-acceptance-automatic-recovery": true,
+	"event-loop-delay-window-sample": true,
+	"runtime-state-broadcast-cost-window-sample": true,
+	"terminal-board-mutation-snapshot-compaction": true,
+	"codex-native-control-socket-request-diagnostic": true,
+	"git-command-failure": true,
+	"pty-session-spawn": true,
+	"pty-session-exit": true,
+	"codex-remote-conversation-bootstrap-confirmed": true,
+	"task-session-auto-restart-scheduled": true,
+	"task-session-abnormal-exit": true,
+	"codex-app-server-abnormal-exit-stderr-tail": true,
+	"process-file-descriptor-count-sample": true,
+	"model-provider-usage": true,
+	"task-assistance-routing": true,
+	"task-attributed-process-lifetime-episode": true,
+	"task-attributed-process-tree-periodic-resource-snapshot": true,
+	"kanban-runtime-process-self-resource-sample": true,
+	"agent-tool-call-execution-outcome": true,
+	"kanban-hook-cli-invocation-resource-usage": true,
+	"task-agent-conversation-model-token-usage-cumulative-snapshot": true,
+	"task-worktree-disk-usage-measurement": true,
+};
+
+export const ALL_DIAGNOSTIC_EVENT_JOURNAL_CHANNELS = Object.keys(
+	DIAGNOSTIC_EVENT_JOURNAL_CHANNEL_REGISTRY,
+) as DiagnosticEventJournalChannel[];
+
+export function resolveDiagnosticEventJournalRetentionClass(
+	channel: DiagnosticEventJournalChannel,
+): DiagnosticEventJournalRetentionClass {
+	return DIAGNOSTIC_EVENT_JOURNAL_RETENTION_CLASS_OVERRIDES_BY_CHANNEL[channel] ?? "trip_wire";
+}
+
+export function resolveDiagnosticEventJournalRetentionPolicy(
+	channel: DiagnosticEventJournalChannel,
+): RetainedFileSegmentRetentionPolicy {
+	return DIAGNOSTIC_EVENT_JOURNAL_RETENTION_POLICY_BY_CLASS[resolveDiagnosticEventJournalRetentionClass(channel)];
 }
 
 // 以下字段由本模块权威写入。类型上的 `never` 只能挡住对象字面量与已知形状的展开：一个声明为
@@ -107,15 +196,32 @@ export type DiagnosticEventJournalPayload = Record<string, unknown> & {
 };
 
 interface DiagnosticEventJournalChannelWriteState {
-	// 同通道写入串行化，避免多个 appendFile 并发导致行交织。
+	// 同通道写入串行化：同一进程内的行按调用顺序落盘。
 	pendingWriteChain: Promise<void>;
-	// 活动文件当前字节数；null 表示本进程尚未探测过磁盘上的既有文件。
-	activeFileByteSize: number | null;
+	// 当前写入的分段：UTC 日 + 当天序号 + 本进程看到的字节数。dayStamp 为 null 表示尚未探测磁盘。
+	segmentDayStamp: string | null;
+	segmentOrdinal: number;
+	segmentByteSize: number;
+	lastRetentionEnforcedAtEpochMs: number | null;
 }
 
-// 以「活动文件绝对路径」而非通道名作键：根目录被 env 改写时（测试、离线验证）自然失效重建，
-// 不会把上一份目录的尺寸缓存带到下一份。
-const diagnosticEventJournalWriteStatesByActiveFilePath = new Map<string, DiagnosticEventJournalChannelWriteState>();
+// 以「通道目录绝对路径」而非通道名作键：根目录被 env 改写时（测试、离线验证）自然失效重建，
+// 不会把上一份目录的分段缓存带到下一份。
+const diagnosticEventJournalWriteStatesByChannelDirectoryPath = new Map<
+	string,
+	DiagnosticEventJournalChannelWriteState
+>();
+
+// 记录通道自身的失败也要可见：每个通道第一次失败（以及之后每 100 次）写一行 stderr，由运行时 stderr
+// 镜像落盘。只计数、不抛，诊断写入绝不能影响业务路径。
+const diagnosticEventJournalWriteFailureCountByChannel = new Map<DiagnosticEventJournalChannel, number>();
+
+export function getDiagnosticEventJournalWriteFailureCountsForThisProcess(): ReadonlyMap<
+	DiagnosticEventJournalChannel,
+	number
+> {
+	return diagnosticEventJournalWriteFailureCountByChannel;
+}
 
 export function getDiagnosticEventJournalDirectoryPath(): string {
 	const rootDirOverride = process.env[DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR];
@@ -125,38 +231,70 @@ export function getDiagnosticEventJournalDirectoryPath(): string {
 	return join(homedir(), RUNTIME_HOME_PARENT_DIR, RUNTIME_HOME_DIR, DIAGNOSTIC_EVENT_JOURNAL_DIR);
 }
 
-export function getDiagnosticEventJournalActiveFilePath(channel: DiagnosticEventJournalChannel): string {
-	return join(getDiagnosticEventJournalDirectoryPath(), `${channel}.jsonl`);
+export function getDiagnosticEventJournalChannelDirectoryPath(channel: DiagnosticEventJournalChannel): string {
+	return join(getDiagnosticEventJournalDirectoryPath(), channel);
 }
 
-function getDiagnosticEventJournalRotatedFilePath(
+function isDiagnosticEventJournalDailySegmentFileName(fileName: string): boolean {
+	return parseDailySegmentFileName(fileName, DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_FILE_EXTENSION) !== null;
+}
+
+// 早期布局：`<root>/<channel>.jsonl`（活动文件）与 `<root>/<channel>.<N>.jsonl`（第 N 代轮转文件，N 越大越旧）。
+function parseLegacyDiagnosticEventJournalRotationIndex(
 	channel: DiagnosticEventJournalChannel,
-	rotationIndex: number,
-): string {
-	return join(getDiagnosticEventJournalDirectoryPath(), `${channel}.${rotationIndex}.jsonl`);
+	fileName: string,
+): number | null {
+	if (fileName === `${channel}.jsonl`) return 0;
+	const prefix = `${channel}.`;
+	if (!fileName.startsWith(prefix) || !fileName.endsWith(".jsonl")) return null;
+	const indexText = fileName.slice(prefix.length, fileName.length - ".jsonl".length);
+	return /^[1-9]\d*$/u.test(indexText) ? Number(indexText) : null;
 }
 
-// 读取侧入口：从最旧的轮转分片到活动文件，只列出实际存在的文件。按时间正序拼接即得到完整窗口。
-// 读取途中发生轮转会让某个分片改名，调用方应容忍 ENOENT（跳过即可，丢的只是边界上的几行）。
+function readDirectoryFileNamesSync(directoryPath: string): string[] {
+	try {
+		return readdirSync(directoryPath);
+	} catch {
+		return [];
+	}
+}
+
+// 今天的最新分段（下一次写入的落点，除非它已超过单段上限）。供测试与离线核对直接读取「刚写进去的那几行」。
+export function getDiagnosticEventJournalActiveFilePath(channel: DiagnosticEventJournalChannel): string {
+	const channelDirectoryPath = getDiagnosticEventJournalChannelDirectoryPath(channel);
+	const dayStamp = formatUtcDayStamp(Date.now());
+	const ordinal = resolveHighestExistingDailySegmentOrdinal(
+		readDirectoryFileNamesSync(channelDirectoryPath),
+		dayStamp,
+		DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_FILE_EXTENSION,
+	);
+	return join(
+		channelDirectoryPath,
+		buildDailySegmentFileName(dayStamp, ordinal, DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_FILE_EXTENSION),
+	);
+}
+
+// 读取侧入口：先列早期布局（最旧的轮转代 → 活动文件），再列日分段（按日、按序号）。按此顺序拼接即得到
+// 保留策略留下的完整窗口。多个写入方共写时，相邻分段之间的行可能有少量时间交错，需要严格时序的读者
+// 应按 `recordedAtIso` 排序。读取途中某段被保留策略删除时，调用方应容忍 ENOENT（跳过即可）。
 export function listExistingDiagnosticEventJournalShardFilePathsOldestFirst(
 	channel: DiagnosticEventJournalChannel,
 ): string[] {
-	const shardFilePaths: string[] = [];
-	for (
-		let rotationIndex = resolveDiagnosticEventJournalRetainedRotatedFileCount(channel);
-		rotationIndex >= 1;
-		rotationIndex--
-	) {
-		const rotatedFilePath = getDiagnosticEventJournalRotatedFilePath(channel, rotationIndex);
-		if (existsSync(rotatedFilePath)) {
-			shardFilePaths.push(rotatedFilePath);
-		}
-	}
-	const activeFilePath = getDiagnosticEventJournalActiveFilePath(channel);
-	if (existsSync(activeFilePath)) {
-		shardFilePaths.push(activeFilePath);
-	}
-	return shardFilePaths;
+	const journalDirectoryPath = getDiagnosticEventJournalDirectoryPath();
+	const legacyShardFilePaths = readDirectoryFileNamesSync(journalDirectoryPath)
+		.map((fileName) => ({
+			fileName,
+			rotationIndex: parseLegacyDiagnosticEventJournalRotationIndex(channel, fileName),
+		}))
+		.filter((entry): entry is { fileName: string; rotationIndex: number } => entry.rotationIndex !== null)
+		.sort((left, right) => right.rotationIndex - left.rotationIndex)
+		.map((entry) => join(journalDirectoryPath, entry.fileName));
+	const channelDirectoryPath = getDiagnosticEventJournalChannelDirectoryPath(channel);
+	const dailySegmentFilePaths = listDailySegmentFileNamesOldestFirst(
+		readDirectoryFileNamesSync(channelDirectoryPath),
+		DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_FILE_EXTENSION,
+	).map((fileName) => join(channelDirectoryPath, fileName));
+	return [...legacyShardFilePaths, ...dailySegmentFilePaths];
 }
 
 // journal 落点按用户固定（`~/.cline/kanban/…`），与运行实例无关：同一台机器上并行跑多个 Kanban
@@ -169,12 +307,18 @@ export function listExistingDiagnosticEventJournalShardFilePathsOldestFirst(
 // 旁边，最自然的读法恰好是错的。
 const DIAGNOSTIC_EVENT_JOURNAL_WRITER_PROCESS_ID = process.pid;
 
-// pid 会被操作系统回收复用，而单通道保留 5 个文件 × 8 MiB 可覆盖数十天：同一个 pid 在一份 journal
+// pid 会被操作系统回收复用，而单通道保留数周：同一个 pid 在一份 journal
 // 里既可能属于当前实例，也可能属于几周前那个早已退出的实例，只按 pid 分组会把两次运行的样本混成
 // 一条时间线——恰好毁掉「拆回单进程视角」这个目的。配上进程启动时刻才构成真正唯一的键。
 const DIAGNOSTIC_EVENT_JOURNAL_WRITER_PROCESS_STARTED_AT_ISO = new Date(
 	Date.now() - Math.round(process.uptime() * 1000),
 ).toISOString();
+
+// 供同进程的其他留存通道（例如运行时 stderr 镜像的文件头）复用同一个启动时刻：两边用 (pid, 启动时刻)
+// 作联合键对账时，任何一毫秒的取整差都会让键对不上。
+export function getDiagnosticEventJournalWriterProcessStartedAtIso(): string {
+	return DIAGNOSTIC_EVENT_JOURNAL_WRITER_PROCESS_STARTED_AT_ISO;
+}
 
 // 序列化失败（循环引用、BigInt 等）不得让调用方崩溃：降级成一条自述失败原因的记录，
 // 保住「这一刻确实发生过一个事件」这个事实，而不是整条丢掉。
@@ -211,91 +355,173 @@ export function serializeDiagnosticEventJournalLine(
 	}
 }
 
-function getOrCreateDiagnosticEventJournalWriteState(activeFilePath: string): DiagnosticEventJournalChannelWriteState {
-	const existingState = diagnosticEventJournalWriteStatesByActiveFilePath.get(activeFilePath);
+function getOrCreateDiagnosticEventJournalWriteState(
+	channelDirectoryPath: string,
+): DiagnosticEventJournalChannelWriteState {
+	const existingState = diagnosticEventJournalWriteStatesByChannelDirectoryPath.get(channelDirectoryPath);
 	if (existingState) {
 		return existingState;
 	}
 	const createdState: DiagnosticEventJournalChannelWriteState = {
 		pendingWriteChain: Promise.resolve(),
-		activeFileByteSize: null,
+		segmentDayStamp: null,
+		segmentOrdinal: 1,
+		segmentByteSize: 0,
+		lastRetentionEnforcedAtEpochMs: null,
 	};
-	diagnosticEventJournalWriteStatesByActiveFilePath.set(activeFilePath, createdState);
+	diagnosticEventJournalWriteStatesByChannelDirectoryPath.set(channelDirectoryPath, createdState);
 	return createdState;
 }
 
-async function probeExistingActiveFileByteSize(activeFilePath: string): Promise<number> {
+async function probeExistingFileByteSize(filePath: string): Promise<number> {
 	try {
-		const activeFileStats = await stat(activeFilePath);
-		return activeFileStats.size;
+		return (await stat(filePath)).size;
 	} catch {
-		// 文件不存在（首次写入）即视为 0 字节。
+		// 文件不存在（当天首次写入）即视为 0 字节。
 		return 0;
 	}
 }
 
-async function renameDiagnosticEventJournalFileIfPresent(fromPath: string, toPath: string): Promise<void> {
-	try {
-		await rename(fromPath, toPath);
-	} catch {
-		// 轮转链上缺环（对应序号尚未产生）属正常，忽略。
-	}
+export interface DiagnosticEventJournalChannelRetentionEnforcementResult {
+	readonly deletedFilePaths: readonly string[];
+	readonly retentionFloorBreached: boolean;
 }
 
-// 轮转：删掉最旧的一档，其余整体后移一位，活动文件降为 .1。
-async function rotateDiagnosticEventJournalFiles(channel: DiagnosticEventJournalChannel): Promise<void> {
-	const retainedRotatedFileCount = resolveDiagnosticEventJournalRetainedRotatedFileCount(channel);
-	const oldestRotatedFilePath = getDiagnosticEventJournalRotatedFilePath(channel, retainedRotatedFileCount);
-	await rm(oldestRotatedFilePath, { force: true });
-	for (let rotationIndex = retainedRotatedFileCount - 1; rotationIndex >= 1; rotationIndex--) {
-		await renameDiagnosticEventJournalFileIfPresent(
-			getDiagnosticEventJournalRotatedFilePath(channel, rotationIndex),
-			getDiagnosticEventJournalRotatedFilePath(channel, rotationIndex + 1),
-		);
-	}
-	await renameDiagnosticEventJournalFileIfPresent(
-		getDiagnosticEventJournalActiveFilePath(channel),
-		getDiagnosticEventJournalRotatedFilePath(channel, 1),
+// 早期布局文件与日分段合在一起按同一策略执行：早期文件最旧，自然先被老化掉。
+export async function enforceDiagnosticEventJournalChannelRetention(
+	channel: DiagnosticEventJournalChannel,
+	nowEpochMs: number,
+	protectedFilePaths: ReadonlySet<string> = new Set(),
+): Promise<DiagnosticEventJournalChannelRetentionEnforcementResult> {
+	const [dailySegmentEntries, legacyEntries] = await Promise.all([
+		listRetainedFileSegments(
+			getDiagnosticEventJournalChannelDirectoryPath(channel),
+			isDiagnosticEventJournalDailySegmentFileName,
+		),
+		listRetainedFileSegments(
+			getDiagnosticEventJournalDirectoryPath(),
+			(fileName) => parseLegacyDiagnosticEventJournalRotationIndex(channel, fileName) !== null,
+		),
+	]);
+	const entriesOldestFirst = [...legacyEntries, ...dailySegmentEntries].sort(
+		(left, right) => left.modifiedAtEpochMs - right.modifiedAtEpochMs || left.fileName.localeCompare(right.fileName),
 	);
+	const selection = selectRetainedFileSegmentsToDelete({
+		entriesOldestFirst,
+		policy: resolveDiagnosticEventJournalRetentionPolicy(channel),
+		nowEpochMs,
+		protectedFilePaths,
+	});
+	for (const filePath of selection.filePathsToDelete) {
+		await rm(filePath, { force: true });
+	}
+	if (selection.retentionFloorBreached) {
+		reportRetainedFileSegmentRetentionFloorBreach(`diagnostic-event-journal:${channel}`, {
+			channel,
+			deletedFileCount: selection.filePathsToDelete.length,
+			retainedTotalBytes: selection.retainedTotalBytes,
+		});
+	}
+	return { deletedFilePaths: selection.filePathsToDelete, retentionFloorBreached: selection.retentionFloorBreached };
+}
+
+// 一行一次 write：O_APPEND 下单次 write 的落点由内核原子决定，多个进程追加同一文件时行不会交错。
+async function appendWholeLineWithSingleWrite(filePath: string, line: string): Promise<void> {
+	const handle = await open(filePath, "a", 0o600);
+	try {
+		const bytes = Buffer.from(line, "utf8");
+		let offset = 0;
+		while (offset < bytes.length) {
+			const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset);
+			if (bytesWritten <= 0) throw new Error("diagnostic event journal write made no progress");
+			offset += bytesWritten;
+		}
+	} finally {
+		await handle.close();
+	}
 }
 
 async function appendLineToDiagnosticEventJournalChannel(
 	channel: DiagnosticEventJournalChannel,
-	activeFilePath: string,
+	channelDirectoryPath: string,
 	writeState: DiagnosticEventJournalChannelWriteState,
 	line: string,
 ): Promise<void> {
-	await mkdir(getDiagnosticEventJournalDirectoryPath(), { recursive: true });
-	if (writeState.activeFileByteSize === null) {
-		writeState.activeFileByteSize = await probeExistingActiveFileByteSize(activeFilePath);
+	const nowEpochMs = Date.now();
+	const dayStamp = formatUtcDayStamp(nowEpochMs);
+	await mkdir(channelDirectoryPath, { recursive: true });
+	if (writeState.segmentDayStamp !== dayStamp) {
+		writeState.segmentOrdinal = resolveHighestExistingDailySegmentOrdinal(
+			await readdir(channelDirectoryPath),
+			dayStamp,
+			DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_FILE_EXTENSION,
+		);
+		writeState.segmentByteSize = await probeExistingFileByteSize(
+			join(
+				channelDirectoryPath,
+				buildDailySegmentFileName(
+					dayStamp,
+					writeState.segmentOrdinal,
+					DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_FILE_EXTENSION,
+				),
+			),
+		);
+		writeState.segmentDayStamp = dayStamp;
 	}
 	const lineByteSize = Buffer.byteLength(line, "utf8");
-	// 空文件即便单行超限也不轮转，否则会退化成「每行一个文件」。
+	// 空段即便单行超限也不换段，否则会退化成「每行一个文件」。
 	if (
-		writeState.activeFileByteSize > 0 &&
-		writeState.activeFileByteSize + lineByteSize > DIAGNOSTIC_EVENT_JOURNAL_ACTIVE_FILE_MAX_BYTES
+		writeState.segmentByteSize > 0 &&
+		writeState.segmentByteSize + lineByteSize > DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_MAX_BYTES
 	) {
-		await rotateDiagnosticEventJournalFiles(channel);
-		writeState.activeFileByteSize = 0;
+		writeState.segmentOrdinal += 1;
+		writeState.segmentByteSize = 0;
 	}
-	await appendFile(activeFilePath, line, "utf8");
-	writeState.activeFileByteSize += lineByteSize;
+	const segmentFilePath = join(
+		channelDirectoryPath,
+		buildDailySegmentFileName(dayStamp, writeState.segmentOrdinal, DIAGNOSTIC_EVENT_JOURNAL_SEGMENT_FILE_EXTENSION),
+	);
+	await appendWholeLineWithSingleWrite(segmentFilePath, line);
+	writeState.segmentByteSize += lineByteSize;
+	if (
+		writeState.lastRetentionEnforcedAtEpochMs === null ||
+		nowEpochMs - writeState.lastRetentionEnforcedAtEpochMs >=
+			DIAGNOSTIC_EVENT_JOURNAL_RETENTION_ENFORCEMENT_INTERVAL_MS
+	) {
+		writeState.lastRetentionEnforcedAtEpochMs = nowEpochMs;
+		await enforceDiagnosticEventJournalChannelRetention(channel, nowEpochMs, new Set([segmentFilePath]));
+	}
 }
 
-// fire-and-forget：同步返回，写入排进本通道的串行队列。任何失败都在内部吞掉。
+function reportDiagnosticEventJournalWriteFailure(channel: DiagnosticEventJournalChannel, error: unknown): void {
+	const failureCount = (diagnosticEventJournalWriteFailureCountByChannel.get(channel) ?? 0) + 1;
+	diagnosticEventJournalWriteFailureCountByChannel.set(channel, failureCount);
+	if (failureCount !== 1 && failureCount % 100 !== 0) return;
+	try {
+		const message = error instanceof Error ? error.message : String(error);
+		process.stderr.write(
+			`[warn] [diagnostic-event-journal] write_failed channel=${channel} failureCountThisProcess=${failureCount} error=${JSON.stringify(message)}\n`,
+		);
+	} catch {
+		// 连 stderr 都写不了时只能放弃。
+	}
+}
+
+// fire-and-forget：同步返回，写入排进本通道的串行队列。任何失败都在内部吞掉（但计数并在 stderr 留痕）。
 export function appendDiagnosticEventToRotatingJsonlJournal(
 	channel: DiagnosticEventJournalChannel,
 	payload: DiagnosticEventJournalPayload,
 ): void {
 	const line = serializeDiagnosticEventJournalLine(channel, payload, new Date().toISOString());
-	const activeFilePath = getDiagnosticEventJournalActiveFilePath(channel);
-	const writeState = getOrCreateDiagnosticEventJournalWriteState(activeFilePath);
+	const channelDirectoryPath = getDiagnosticEventJournalChannelDirectoryPath(channel);
+	const writeState = getOrCreateDiagnosticEventJournalWriteState(channelDirectoryPath);
 	writeState.pendingWriteChain = writeState.pendingWriteChain
-		.then(() => appendLineToDiagnosticEventJournalChannel(channel, activeFilePath, writeState, line))
-		.catch(() => {
+		.then(() => appendLineToDiagnosticEventJournalChannel(channel, channelDirectoryPath, writeState, line))
+		.catch((error: unknown) => {
 			// Best-effort persistence only —— 写失败既不冒泡，也不得中断后续写入链。
-			// 磁盘状态已不可信，清空尺寸缓存，下次写入重新探测。
-			writeState.activeFileByteSize = null;
+			// 磁盘状态已不可信，清空分段缓存，下次写入重新探测。
+			writeState.segmentDayStamp = null;
+			reportDiagnosticEventJournalWriteFailure(channel, error);
 		});
 }
 
@@ -303,7 +529,7 @@ export function appendDiagnosticEventToRotatingJsonlJournal(
 export async function waitForPendingDiagnosticEventJournalWrites(): Promise<void> {
 	await Promise.all(
 		Array.from(
-			diagnosticEventJournalWriteStatesByActiveFilePath.values(),
+			diagnosticEventJournalWriteStatesByChannelDirectoryPath.values(),
 			(writeState) => writeState.pendingWriteChain,
 		),
 	);

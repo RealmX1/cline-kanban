@@ -8,11 +8,19 @@ async function verifyNaturalRuntimeCostWindows() {
 	const port = process.env.KANBAN_RUNTIME_PORT || "3484";
 	const runtimeHome = join(homedir(), ".cline", "kanban");
 	const journalDirectory = process.env.KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR || join(runtimeHome, "diagnostic-event-journals");
-	const shardNames = (await readdir(journalDirectory)).filter((name) => /^daily-work-progress-collection-cost-window-sample(?:\.\d+)?\.jsonl$/u.test(name));
+	const channel = "daily-work-progress-collection-cost-window-sample";
+	// 早期布局 `<root>/<channel>[.N].jsonl` 与日分段布局 `<root>/<channel>/<YYYY-MM-DD>[.N].jsonl` 都读。
+	const legacyShardPaths = (await readdir(journalDirectory).catch(() => []))
+		.filter((name) => new RegExp(`^${channel}(?:\\.\\d+)?\\.jsonl$`, "u").test(name))
+		.map((name) => join(journalDirectory, name));
+	const dailySegmentPaths = (await readdir(join(journalDirectory, channel)).catch(() => []))
+		.filter((name) => /^\d{4}-\d{2}-\d{2}(?:\.\d+)?\.jsonl$/u.test(name))
+		.map((name) => join(journalDirectory, channel, name));
+	const shardPaths = [...legacyShardPaths, ...dailySegmentPaths];
 	const candidatesByInstance = new Map();
-	for (const name of shardNames) {
+	for (const shardPath of shardPaths) {
 		let text;
-		try { text = await readFile(join(journalDirectory, name), "utf8"); }
+		try { text = await readFile(shardPath, "utf8"); }
 		catch (error) { if (error.code === "ENOENT") continue; throw error; }
 		for (const line of text.split("\n").filter(Boolean)) {
 			let window;
