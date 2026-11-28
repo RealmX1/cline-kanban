@@ -107,5 +107,22 @@ export function classifyPeerKanbanInstanceIngressRequestFailure(error: unknown):
 			: undefined;
 	if (httpStatus === 401 || httpStatus === 403) return { kind: "access_denied", message };
 	if (typeof httpStatus === "number") return { kind: "peer_reported_error", message };
-	return { kind: "unreachable", message };
+	// 底层只给出「fetch failed」「operation was aborted」这类说法：换成人读得懂的结论，原话附在括号里供排查。
+	const timedOut = findErrorNamedInCauseChain(error, ["TimeoutError", "AbortError"]);
+	return {
+		kind: "unreachable",
+		message: timedOut
+			? `所属实例在限定时间内没有应答（可能在休眠或网络不通）。（${message}）`
+			: `连接不上所属实例（离线、休眠、地址或端口不对）。（${message}）`,
+	};
+}
+
+function findErrorNamedInCauseChain(error: unknown, names: readonly string[]): boolean {
+	let current: unknown = error;
+	for (let depth = 0; depth < 6 && current !== null && typeof current === "object"; depth += 1) {
+		const name = (current as { name?: unknown }).name;
+		if (typeof name === "string" && names.includes(name)) return true;
+		current = (current as { cause?: unknown }).cause;
+	}
+	return false;
 }

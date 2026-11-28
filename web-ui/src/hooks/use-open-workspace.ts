@@ -17,7 +17,7 @@ import {
 	resolveOpenTargetPlatform,
 } from "@/utils/open-targets";
 import {
-	isProjectFilesystemAccessUnavailableBecauseCurrentProjectBelongsToAnotherKanbanInstance,
+	doesProjectBelongToAnotherKanbanInstance,
 	resolveProjectFilesystemAccessRouteForBrowser,
 } from "@/utils/resolve-project-filesystem-access-route-for-browser";
 
@@ -83,7 +83,7 @@ export function useOpenWorkspace({
 		currentProjectId &&
 			workspacePath &&
 			// 项目在另一个 Kanban 实例上：本机既不能替它启动编辑器，Remote-SSH 深链也会指向错误的机器。
-			!isProjectFilesystemAccessUnavailableBecauseCurrentProjectBelongsToAnotherKanbanInstance() &&
+			!doesProjectBelongToAnotherKanbanInstance(currentProjectId) &&
 			(!opensThroughRemoteSshDeepLink || runtimeHostRemoteEditorAccessIdentity),
 	);
 

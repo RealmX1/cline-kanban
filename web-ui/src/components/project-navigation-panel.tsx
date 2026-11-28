@@ -789,8 +789,8 @@ function ProjectRow({
 			</div>
 			{/* 项目管理动作（图标、删除项目数据）只针对本机登记的项目；其他设备上的项目要到所属实例上管理。 */}
 			<div
-				className="kb-project-row-actions flex items-center"
-				style={project.owningPeerKanbanInstance ? { display: "none" } : isMenuOpen ? { opacity: 1 } : undefined}
+				className={cn("kb-project-row-actions flex items-center", project.owningPeerKanbanInstance && "hidden")}
+				style={isMenuOpen ? { opacity: 1 } : undefined}
 			>
 				<DropdownMenu.Root open={isMenuOpen} onOpenChange={setIsMenuOpen}>
 					<DropdownMenu.Trigger asChild>

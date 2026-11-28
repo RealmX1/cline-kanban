@@ -3,7 +3,10 @@ import {
 	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
 import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-ingress-procedure-classification";
-import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
+import {
+	BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME,
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+} from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type { RuntimeAppRouter } from "@runtime-trpc";
 import {
 	createTRPCProxyClient,
@@ -59,10 +62,14 @@ async function fetchRuntimeTrpcResponsePreservingHttpFailure(input: RequestInfo 
 // 还没拿到过 nonce 时不带这个头——runtime 不拒绝不带头的请求，只把它记成裸 tRPC 调用方。
 export function buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(
 	workspaceId: string | null,
+	viewingPeerKanbanInstanceProjectId: string | null = null,
 ): Record<string, string> {
 	const headers: Record<string, string> = {};
 	if (workspaceId) {
 		headers["x-kanban-workspace-id"] = workspaceId;
+	}
+	if (viewingPeerKanbanInstanceProjectId) {
+		headers[BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME] = viewingPeerKanbanInstanceProjectId;
 	}
 	const kanbanWebUiPageLoadRequestOriginNonce = readKanbanWebUiPageLoadRequestOriginNonceForOutgoingRuntimeRequests();
 	if (kanbanWebUiPageLoadRequestOriginNonce) {
@@ -138,18 +145,29 @@ export function getRuntimeTrpcClient(workspaceId: string | null): RuntimeTrpcCli
 	if (existing) {
 		return existing;
 	}
-	const createTransportLinkScopedTo = (scopedWorkspaceId: string | null) =>
+	const createTransportLinkScopedTo = (
+		scopedWorkspaceId: string | null,
+		viewingPeerKanbanInstanceProjectId: string | null = null,
+	) =>
 		splitLink({
 			condition: (operation) => operation.context.sendAsIndependentHttpRequest === true,
 			true: httpLink({
 				url: "/api/trpc",
 				fetch: fetchRuntimeTrpcResponsePreservingHttpFailure,
-				headers: () => buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(scopedWorkspaceId),
+				headers: () =>
+					buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(
+						scopedWorkspaceId,
+						viewingPeerKanbanInstanceProjectId,
+					),
 			}),
 			false: httpBatchLink({
 				url: "/api/trpc",
 				fetch: fetchRuntimeTrpcResponsePreservingHttpFailure,
-				headers: () => buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(scopedWorkspaceId),
+				headers: () =>
+					buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(
+						scopedWorkspaceId,
+						viewingPeerKanbanInstanceProjectId,
+					),
 			}),
 		});
 	const created = createTRPCProxyClient<RuntimeAppRouter>({
@@ -163,7 +181,7 @@ export function getRuntimeTrpcClient(workspaceId: string | null): RuntimeTrpcCli
 						condition: (operation) =>
 							isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(operation.path),
 						true: createTransportLinkScopedTo(workspaceId),
-						false: createTransportLinkScopedTo(null),
+						false: createTransportLinkScopedTo(null, workspaceId),
 					})
 				: createTransportLinkScopedTo(workspaceId),
 		],

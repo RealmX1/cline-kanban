@@ -40,6 +40,7 @@ import {
 	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
 import {
+	BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME,
 	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
 	parsePeerKanbanInstanceQualifiedWorkspaceId,
 } from "../core/peer-kanban-instance-qualified-workspace-id";
@@ -1939,8 +1940,16 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		const scope = await resolveWorkspaceScopeFromRequest(req, requestUrl);
 		// taskCardActionApi 与自动收尾复用同一份 runtimeApi 的起停和投递漏斗。
 		const workspaceApi = createWorkspaceControlApi();
+		const browserViewingPeerKanbanInstanceProjectHeader =
+			req.headers[BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME];
 		return {
 			requestedWorkspaceId: scope.requestedWorkspaceId,
+			browserViewingPeerKanbanInstanceProjectId:
+				!peerKanbanInstanceAccessorPrincipal &&
+				typeof browserViewingPeerKanbanInstanceProjectHeader === "string" &&
+				looksLikePeerKanbanInstanceQualifiedWorkspaceId(browserViewingPeerKanbanInstanceProjectHeader)
+					? browserViewingPeerKanbanInstanceProjectHeader
+					: null,
 			taskCommandExecutionApi,
 			dailyWorkProgressStatisticsApi: dailyWorkProgressStatisticsService,
 			taskIndexingSupportApi,

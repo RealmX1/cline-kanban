@@ -1042,6 +1042,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 		}
 		runtimeStateWorkspaceIdByClient.delete(client);
+		for (const [awaitedWorkspaceId, waiting] of peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId) {
+			if (!waiting.delete(client) || waiting.size > 0) continue;
+			peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(awaitedWorkspaceId);
+		}
 		runtimeStateClients.delete(client);
 		runtimeStateClientsStillAwaitingInitialSnapshotMessage.delete(client);
 		runtimeStateClientsSkippedByProjectsBroadcastWhileAwaitingInitialSnapshot.delete(client);
@@ -1355,54 +1359,90 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	// 只在有浏览器连接时轮询；没有已配对实例时目录读取立刻返回空，开销可以忽略。
 	// 远端看板：只为「此刻有连接正在看」的远端项目读取，内容没变就不下发。
 	// 所属实例暂时读不到时保留浏览器上已有的看板，由项目目录的可达性标出离线与上次读取时间。
+	// 目录刷新与各项目的看板读取互不等待：一台对端挂起只影响它自己的项目（见 peer-kanban-instance-runtime-state-source）。
 	const PEER_KANBAN_INSTANCE_WORKSPACE_STATE_POLL_INTERVAL_MS = 2_500;
 	const PEER_KANBAN_INSTANCE_PROJECT_CATALOG_REFRESH_EVERY_NTH_POLL = 4;
 	let peerKanbanInstanceStatePollTimer: NodeJS.Timeout | null = null;
 	let peerKanbanInstanceStatePollCount = 0;
-	let peerKanbanInstanceStatePollInFlight = false;
+	const peerKanbanInstanceWorkspaceIdsWithStateReadInFlight = new Set<string>();
 	const lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId = new Map<string, string>();
-	const pollPeerKanbanInstanceStateOnce = async (): Promise<void> => {
-		if (!peerKanbanInstanceRuntimeStateSource || peerKanbanInstanceStatePollInFlight) return;
-		peerKanbanInstanceStatePollInFlight = true;
-		try {
-			peerKanbanInstanceStatePollCount += 1;
-			if (peerKanbanInstanceStatePollCount % PEER_KANBAN_INSTANCE_PROJECT_CATALOG_REFRESH_EVERY_NTH_POLL === 1) {
-				if (await peerKanbanInstanceRuntimeStateSource.refreshProjectCatalogs().catch(() => false)) {
-					await broadcastRuntimeProjectsUpdated(null);
-				}
-			}
-			const watchedPeerWorkspaceIds = [...runtimeStateClientsByWorkspaceId.keys()].filter((workspaceId) =>
+	// 在所属实例读不到时打开远端项目的连接：首帧没有看板，所以不进该项目的增量广播名单
+	//（增量需要基线）。所属实例恢复后先给它们发一份带看板的完整快照，再登记进广播名单。
+	const peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId = new Map<string, Set<WebSocket>>();
+	peerKanbanInstanceRuntimeStateSource?.setProjectCatalogsChangedListener(() => {
+		void broadcastRuntimeProjectsUpdated(null).catch(() => undefined);
+	});
+	const sendBaselineSnapshotToPeerKanbanInstanceWorkspaceClientsAwaitingIt = async (
+		workspaceId: string,
+		workspaceState: RuntimeWorkspaceStateResponse,
+	): Promise<void> => {
+		const waiting = peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(workspaceId);
+		if (!waiting || waiting.size === 0) return;
+		peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(workspaceId);
+		const [projectsPayload, notificationLog] = await Promise.all([
+			buildProjectsPayloadForStream(undefined, workspaceId),
+			buildAggregatedNotificationFeed(),
+		]);
+		for (const client of waiting) {
+			if (client.readyState !== WebSocket.OPEN || !versionedStateByClient.has(client)) continue;
+			sendRuntimeStateMessage(client, {
+				type: "snapshot",
+				currentProjectId: projectsPayload.currentProjectId,
+				projects: projectsPayload.projects,
+				workspaceState,
+				workspaceMetadata: null,
+				notificationLog,
+			} satisfies RuntimeStateStreamSnapshotMessage);
+			reconcileRuntimeStateClientWorkspaceBroadcastSubscription(client, workspaceId);
+		}
+	};
+	const pollPeerKanbanInstanceStateOnce = (): void => {
+		const source = peerKanbanInstanceRuntimeStateSource;
+		if (!source) return;
+		peerKanbanInstanceStatePollCount += 1;
+		if (peerKanbanInstanceStatePollCount % PEER_KANBAN_INSTANCE_PROJECT_CATALOG_REFRESH_EVERY_NTH_POLL === 1) {
+			// 不等：目录变化由 source 的回调广播，各对端各自读完各自生效。
+			void source.refreshProjectCatalogs().catch(() => false);
+		}
+		const watchedPeerWorkspaceIds = new Set(
+			[...runtimeStateClientsByWorkspaceId.keys()].filter((workspaceId) =>
 				isPeerKanbanInstanceWorkspaceId(workspaceId),
-			);
-			for (const workspaceId of lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.keys()) {
-				if (!watchedPeerWorkspaceIds.includes(workspaceId))
-					lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.delete(workspaceId);
-			}
-			await Promise.all(
-				watchedPeerWorkspaceIds.map(async (workspaceId) => {
-					let workspaceState: RuntimeWorkspaceStateResponse;
-					try {
-						workspaceState = await peerKanbanInstanceRuntimeStateSource.readWorkspaceState(workspaceId);
-					} catch {
-						return;
-					}
-					const serializedPayload = JSON.stringify({
-						type: "workspace_state_updated",
-						workspaceId,
-						workspaceState,
-					} satisfies RuntimeStateStreamWorkspaceStateMessage);
-					if (
-						lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.get(workspaceId) ===
-						serializedPayload
-					)
-						return;
-					lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.set(workspaceId, serializedPayload);
-					for (const client of runtimeStateClientsByWorkspaceId.get(workspaceId) ?? [])
-						sendSerializedRuntimeStateMessage(client, serializedPayload);
-				}),
-			);
-		} finally {
-			peerKanbanInstanceStatePollInFlight = false;
+			),
+		);
+		for (const workspaceId of lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.keys()) {
+			if (!watchedPeerWorkspaceIds.has(workspaceId))
+				lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.delete(workspaceId);
+		}
+		for (const workspaceId of [
+			...watchedPeerWorkspaceIds,
+			...peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.keys(),
+		]) {
+			// 按项目单飞：上一次读取还没回来就跳过这一轮，慢结果也就不会覆盖更新的结果。
+			if (peerKanbanInstanceWorkspaceIdsWithStateReadInFlight.has(workspaceId)) continue;
+			peerKanbanInstanceWorkspaceIdsWithStateReadInFlight.add(workspaceId);
+			void (async () => {
+				let workspaceState: RuntimeWorkspaceStateResponse;
+				try {
+					workspaceState = await source.readWorkspaceState(workspaceId);
+				} catch {
+					return;
+				}
+				await sendBaselineSnapshotToPeerKanbanInstanceWorkspaceClientsAwaitingIt(workspaceId, workspaceState);
+				const serializedPayload = JSON.stringify({
+					type: "workspace_state_updated",
+					workspaceId,
+					workspaceState,
+				} satisfies RuntimeStateStreamWorkspaceStateMessage);
+				if (
+					lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.get(workspaceId) === serializedPayload
+				)
+					return;
+				lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.set(workspaceId, serializedPayload);
+				for (const client of runtimeStateClientsByWorkspaceId.get(workspaceId) ?? [])
+					sendSerializedRuntimeStateMessage(client, serializedPayload);
+			})()
+				.catch(() => undefined)
+				.finally(() => peerKanbanInstanceWorkspaceIdsWithStateReadInFlight.delete(workspaceId));
 		}
 	};
 	const ensurePeerKanbanInstanceStatePollingMatchesConnectedClients = (): void => {
@@ -1418,11 +1458,11 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
 				return;
 			}
-			void pollPeerKanbanInstanceStateOnce().catch(() => undefined);
+			pollPeerKanbanInstanceStateOnce();
 		}, PEER_KANBAN_INSTANCE_WORKSPACE_STATE_POLL_INTERVAL_MS);
 		peerKanbanInstanceStatePollTimer.unref();
 		// 第一个连接到来时立刻读一次目录，不让其他实例的项目晚一个轮询周期才出现在项目列表里。
-		void pollPeerKanbanInstanceStateOnce().catch(() => undefined);
+		pollPeerKanbanInstanceStateOnce();
 	};
 
 	const reconcileRuntimeStateClientWorkspaceBroadcastSubscription = (
@@ -1504,17 +1544,29 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 							: { type: "projects_updated", ...projects },
 					);
 					if (workspaceId && versioned.snapshot?.workspaceState) {
-						const state = await buildWorkspacePayloadForStream(
-							undefined,
-							workspaceId,
-							versioned.snapshot.workspaceState.repoPath,
-						);
+						let state: RuntimeWorkspaceStateResponse | null;
+						try {
+							state = await buildWorkspacePayloadForStream(
+								undefined,
+								workspaceId,
+								versioned.snapshot.workspaceState.repoPath,
+							);
+						} catch (error) {
+							// 所属实例此刻读不到：保留浏览器上已有的看板，离线由项目目录的可达性标出，不弹一条裸错误。
+							if (
+								!isPeerKanbanInstanceWorkspaceId(workspaceId) ||
+								!(error instanceof PeerKanbanInstanceWorkspaceStateUnavailableError)
+							)
+								throw error;
+							state = null;
+						}
 						if (!versionedStateByClient.has(client)) return;
-						sendRuntimeStateMessage(client, {
-							type: "workspace_state_updated",
-							workspaceId,
-							workspaceState: state,
-						});
+						if (state)
+							sendRuntimeStateMessage(client, {
+								type: "workspace_state_updated",
+								workspaceId,
+								workspaceState: state,
+							});
 					}
 					if (!versioned.snapshot) return;
 					if (forceSnapshot) sendRuntimeStateMessage(client, versioned.snapshot);
@@ -1604,7 +1656,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				let peerWorkspaceStateReadForInitialSnapshot: RuntimeStateStreamSnapshotMessage["workspaceState"] = null;
 				let workspace: ResolvedWorkspaceStreamTarget;
 				if (isPeerKanbanInstanceWorkspaceId(requestedWorkspaceId)) {
-					await peerKanbanInstanceRuntimeStateSource?.refreshProjectCatalogs().catch(() => false);
+					const catalogRefresh = peerKanbanInstanceRuntimeStateSource?.refreshProjectCatalogs().catch(() => false);
+					// 目录里还没有这个项目（runtime 刚起、第一轮目录还没读完）时才等目录：首帧的项目列表要包含它。
+					// 已知的项目不等——一台挂起的对端会让目录读取一直等到探测超时。
+					if (
+						!peerKanbanInstanceRuntimeStateSource
+							?.listPeerProjectSummaries()
+							.some((project) => project.id === requestedWorkspaceId)
+					)
+						await catalogRefresh;
 					try {
 						peerWorkspaceStateReadForInitialSnapshot =
 							await requirePeerKanbanInstanceRuntimeStateSource().readWorkspaceState(requestedWorkspaceId);
@@ -1721,6 +1781,18 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						return;
 					}
 					reconcileRuntimeStateClientWorkspaceBroadcastSubscription(client, monitorWorkspaceId);
+					if (
+						!monitorWorkspaceId &&
+						workspace.status === "unavailable" &&
+						isPeerKanbanInstanceWorkspaceId(workspace.projectId)
+					) {
+						const waiting =
+							peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(workspace.projectId) ??
+							new Set<WebSocket>();
+						waiting.add(client);
+						peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.set(workspace.projectId, waiting);
+						ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+					}
 					if (monitorWorkspaceId) {
 						if (isPeerKanbanInstanceWorkspaceId(monitorWorkspaceId)) {
 							ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();

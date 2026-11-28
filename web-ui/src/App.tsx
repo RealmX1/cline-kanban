@@ -147,7 +147,6 @@ import {
 } from "@/stores/workspace-metadata-store";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
 import type { BoardCard, BoardData } from "@/types";
-import { declareWhetherCurrentProjectBelongsToAnotherKanbanInstance } from "@/utils/resolve-project-filesystem-access-route-for-browser";
 
 function BindTaskNavigationToFloatingFormWindowHost({
 	onHostChanged,
@@ -273,9 +272,8 @@ export default function App(): ReactElement {
 			: null;
 	const isCurrentProjectRuntimeUnavailable = currentUnavailableProject !== null;
 	// 跨实例统一看板：当前项目在另一个已配对实例上。它的看板由所属实例保存，本页不做整板保存；
-	// 只在本机有意义的功能（在本机打开编辑器等）据此关闭。在渲染期同步声明，子组件这一轮就能读到。
+	// 只在本机有意义的功能据此关闭；终端、打开编辑器等按各自所属的项目 ID 判断，不读这个值。
 	const currentProjectBelongsToAnotherKanbanInstance = Boolean(currentProjectSummary?.owningPeerKanbanInstance);
-	declareWhetherCurrentProjectBelongsToAnotherKanbanInstance(currentProjectBelongsToAnotherKanbanInstance);
 	const projectRuntimeWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : currentProjectId;
 	const activeNotificationWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : navigationCurrentProjectId;
 	const isDocumentVisible = useDocumentVisibility();
@@ -300,6 +298,9 @@ export default function App(): ReactElement {
 		workspaceId: projectRuntimeWorkspaceId,
 		refreshKey: streamSnapshotGeneration,
 		pushedProjectedEntriesByTaskId: pushedQueuedTaskPromptDeliveryProjectionsByTaskId,
+		// 远端项目的队列变化不推流（本机 hub 只轮询转发它的看板）。看板每变一次（hub 只在内容变化时下发）
+		// 就重拉一次队列：投递状态的变化总是伴随会话摘要的变化，不会长时间停在旧状态。
+		pullAgainWhenThisChanges: currentProjectBelongsToAnotherKanbanInstance ? streamedWorkspaceState : null,
 	});
 	const isTaskAgentReady = isTaskAgentSetupSatisfied(runtimeProjectConfig);
 	const settingsWorkspaceId = isCurrentProjectRuntimeUnavailable

@@ -25,6 +25,7 @@ import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { TaskImage } from "@/types";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { useDebouncedEffect } from "@/utils/react-use";
+import { doesProjectBelongToAnotherKanbanInstance } from "@/utils/resolve-project-filesystem-access-route-for-browser";
 
 const FILE_MENTION_LIMIT = 8;
 const MENTION_QUERY_DEBOUNCE_MS = 120;
@@ -74,8 +75,8 @@ export function TaskPromptComposer({
 	enabled = true,
 	autoFocus = false,
 	workspaceId = null,
-	showAttachImageButton = true,
-	allowFileAttachments = false,
+	showAttachImageButton: requestedShowAttachImageButton = true,
+	allowFileAttachments: requestedAllowFileAttachments = false,
 	onAttachmentPreparationPendingChange,
 	showPseudoHtmlBlockInsertButton = true,
 	"aria-label": ariaLabel,
@@ -86,6 +87,15 @@ export function TaskPromptComposer({
 	showExpandedEditingControl = true,
 	onImagePreparationPendingChange,
 }: TaskPromptComposerProps): ReactElement {
+	// 其他设备上的项目：文件附件与持久图片都只存在本机，所属设备上的 agent 读不到它们的路径。
+	// 卡片自带的内联图片（调用方接了 onImagesChange）随卡片一起由所属实例保存，不受影响。
+	const projectIsOnAnotherKanbanInstance = doesProjectBelongToAnotherKanbanInstance(workspaceId);
+	const persistentImagesWouldStayOnThisMachine = projectIsOnAnotherKanbanInstance && !onProvidedImagesChange;
+	const allowFileAttachments = requestedAllowFileAttachments && !projectIsOnAnotherKanbanInstance;
+	const showAttachImageButton = requestedShowAttachImageButton && !persistentImagesWouldStayOnThisMachine;
+	const attachmentsRefusedForProjectOnAnotherInstance =
+		(requestedAllowFileAttachments && projectIsOnAnotherKanbanInstance) ||
+		(requestedShowAttachImageButton && persistentImagesWouldStayOnThisMachine);
 	const persistentAttachments = usePersistentAgentPromptImageAttachments({
 		value: storedPromptValue,
 		onValueChange: onStoredPromptValueChange,
@@ -96,12 +106,14 @@ export function TaskPromptComposer({
 	const images = onProvidedImagesChange ? providedImages : persistentAttachments.images;
 	const latestImagesRef = useRef(images);
 	latestImagesRef.current = images;
-	const onImagesChange = onProvidedImagesChange ?? persistentAttachments.onImagesChange;
+	const onImagesChange =
+		onProvidedImagesChange ??
+		(persistentImagesWouldStayOnThisMachine ? undefined : persistentAttachments.onImagesChange);
 	const appendImages = useCallback(
 		(newImages: TaskImage[]) => {
 			if (!newImages.length) return;
 			latestImagesRef.current = [...latestImagesRef.current, ...newImages];
-			onImagesChange(latestImagesRef.current);
+			onImagesChange?.(latestImagesRef.current);
 		},
 		[onImagesChange],
 	);
@@ -622,6 +634,13 @@ export function TaskPromptComposer({
 			{isPreparingAttachments ? (
 				<p role="status" className="mt-1 text-xs text-text-secondary">
 					{allowFileAttachments ? "附件正在保存，完成后再提交。" : "图片正在保存，完成后再提交。"}
+				</p>
+			) : null}
+			{attachmentsRefusedForProjectOnAnotherInstance ? (
+				<p className="mt-1 text-xs text-text-tertiary">
+					{onProvidedImagesChange
+						? "这个项目在另一台设备上：可以附图片，但暂不支持文件附件（文件会存在本机，所属设备上的 agent 读不到）。"
+						: "这个项目在另一台设备上，暂不支持附件：文件和图片会存在本机，所属设备上的 agent 读不到。"}
 				</p>
 			) : null}
 			{(attachmentUploads.errorMessage ?? persistentAttachments.errorMessage) ? (

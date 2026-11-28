@@ -11,6 +11,12 @@ export const PERSISTENT_KANBAN_INSTANCE_ID_LENGTH = 12;
 export const PERSISTENT_KANBAN_INSTANCE_ID_PATTERN = /^[a-z0-9]{12}$/u;
 export const PEER_KANBAN_INSTANCE_QUALIFIED_WORKSPACE_ID_SEPARATOR = "~";
 
+// 浏览器正在看另一个实例上的项目时，对**不能转发**的 procedure 不带项目 scope 发给本机（本机设置、本机项目列表等
+// 照常可用），但附上这个头说明「页面当前在看哪个远端项目」。需要项目 scope 的 procedure 据此给出明确的拒绝，
+// 而不是一句「缺少项目 scope」。它只用于报错措辞，不参与任何授权或 scope 解析。
+export const BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME =
+	"x-kanban-browser-viewing-peer-kanban-instance-project";
+
 export interface PeerKanbanInstanceQualifiedWorkspaceIdParts {
 	persistentKanbanInstanceId: string;
 	workspaceId: string;

@@ -108,6 +108,55 @@ describe("useAgentConversationChatRuntimeActions", () => {
 		}
 	});
 
+	it("结果未确认后重发同一条消息时沿用原投递请求标识；拿到结论或换了内容就用新标识", async () => {
+		let latestSnapshot: HookSnapshot | null = null;
+		await act(async () => {
+			root.render(
+				<HookHarness
+					currentProjectId="bbbbbbbbbbbb~project-1"
+					onSessionSummary={vi.fn()}
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+		});
+		const send = (text: string) => {
+			if (!latestSnapshot) throw new Error("Expected hook snapshot.");
+			return latestSnapshot.sendTaskChatMessage("task-1", text, { mode: "act" });
+		};
+		const deliveryRequestIdOfCall = (index: number) =>
+			(sendTaskChatMessageMutateMock.mock.calls[index]?.[0] as { deliveryRequestId: string }).deliveryRequestId;
+
+		sendTaskChatMessageMutateMock.mockRejectedValueOnce(new Error("结果未确认"));
+		await act(async () => {
+			expect((await send("同一条消息")).ok).toBe(false);
+		});
+		sendTaskChatMessageMutateMock.mockResolvedValueOnce({ ok: true, message: null });
+		await act(async () => {
+			expect((await send("同一条消息")).ok).toBe(true);
+		});
+		expect(deliveryRequestIdOfCall(1)).toBe(deliveryRequestIdOfCall(0));
+
+		// 上一次已拿到结论：再发同样的文字是一条新消息。
+		sendTaskChatMessageMutateMock.mockResolvedValueOnce({ ok: true, message: null });
+		await act(async () => {
+			await send("同一条消息");
+		});
+		expect(deliveryRequestIdOfCall(2)).not.toBe(deliveryRequestIdOfCall(1));
+
+		// 未确认之后改了内容：也是新消息。
+		sendTaskChatMessageMutateMock.mockRejectedValueOnce(new Error("结果未确认"));
+		await act(async () => {
+			await send("第一版");
+		});
+		sendTaskChatMessageMutateMock.mockResolvedValueOnce({ ok: true, message: null });
+		await act(async () => {
+			await send("改过的第二版");
+		});
+		expect(deliveryRequestIdOfCall(4)).not.toBe(deliveryRequestIdOfCall(3));
+	});
+
 	it("routes send, load, abort, and cancel through the runtime client and upserts returned summaries", async () => {
 		const summary = createSummary("task-1");
 		const onSessionSummary = vi.fn();

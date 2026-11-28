@@ -55,7 +55,7 @@ import {
 } from "@/terminal/terminal-scrollback-transcript-extraction";
 import { shouldHandOffKeyboardFocusToAgentEntryNow } from "@/utils/keyboard-focus-handoff-to-agent-entry";
 import { isFirefox, isMacPlatform, isSafari, isWindowsPlatform } from "@/utils/platform";
-import { isBrowserOnTheSameMachineAsAgentRuntimeHost } from "@/utils/resolve-project-filesystem-access-route-for-browser";
+import { isBrowserOnTheSameMachineAsAgentRuntimeHostOfProject } from "@/utils/resolve-project-filesystem-access-route-for-browser";
 
 // 原生 Chrome 窗口隐藏及两万行历史恢复已自动核验；非活跃任务暂停继续独立实验。
 const PAUSE_HIDDEN_PAGE_TERMINAL_OUTPUT_BY_DEFAULT = true;
@@ -579,7 +579,10 @@ class PersistentTerminal {
 				isMacPlatform,
 				isWindowsPlatform,
 				terminalHasSelection: this.terminal.hasSelection(),
-				browserIsOnDifferentMachineThanAgentRuntimeHost: !isBrowserOnTheSameMachineAsAgentRuntimeHost(),
+				// 按这个终端所属的项目判断，不按当前打开的项目。
+				browserIsOnDifferentMachineThanAgentRuntimeHost: !isBrowserOnTheSameMachineAsAgentRuntimeHostOfProject(
+					this.workspaceId,
+				),
 			});
 			if (clipboardShortcutAction.kind === "copy-terminal-selection-to-system-clipboard") {
 				// preventDefault 挡掉浏览器对这组按键的默认动作（Chrome 的 Ctrl+Shift+C 是「检查元素」）。

@@ -833,6 +833,8 @@ export interface RuntimeTrpcContext {
 	};
 	requestedWorkspaceId: string | null;
 	workspaceScope: RuntimeTrpcWorkspaceScope | null;
+	// 浏览器正在看的远端项目（见 BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME）。只用于报错措辞。
+	browserViewingPeerKanbanInstanceProjectId?: string | null;
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
 	// 请求发起方的行动者证据（dd2db 1a）：CLI 调用环境声明头；1a.3 起再加页面加载 nonce。
@@ -1605,7 +1607,13 @@ const localInstanceAdministrationProcedure = procedureRejectingUnknownWebUiPageL
 	},
 );
 
-const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(({ ctx, next }) => {
+const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(({ ctx, next, path }) => {
+	if (!ctx.requestedWorkspaceId && ctx.browserViewingPeerKanbanInstanceProjectId) {
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: `这个功能暂不支持其他设备上的项目（${path}）；请在项目所属的设备上操作。`,
+		});
+	}
 	if (!ctx.requestedWorkspaceId) {
 		throw new TRPCError({
 			code: "BAD_REQUEST",
