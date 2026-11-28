@@ -454,6 +454,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		),
 		collect: createDailyWorkProgressStatisticsCollector(),
 		onUpdated: (revision) => deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(revision),
+		onTokenUsageUpdated: (tokenUsageRevision) =>
+			deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(tokenUsageRevision, ["token_usage"]),
 		warn: deps.warn,
 	});
 	const taskVisualizationArtifactApi = new TaskVisualizationArtifactService({

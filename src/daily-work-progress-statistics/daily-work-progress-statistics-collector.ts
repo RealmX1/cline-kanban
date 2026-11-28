@@ -33,6 +33,8 @@ export interface DailyWorkProgressCollectionResult {
 	projects: RuntimeDailyWorkProgressSummary["projects"];
 	liveFactEventIds: string[];
 	hasPendingHistoricalReads: boolean;
+	/** 最近一次发现轮次里仍是活会话的来源；token 采集用它优先读取。 */
+	activeSourceIdentityKeys?: string[];
 }
 export type DailyWorkProgressCollector = (
 	state: DailyWorkProgressStatisticsStore,
@@ -392,6 +394,11 @@ export function createDailyWorkProgressStatisticsCollector(
 			await setImmediate();
 		}
 		if (allKeys.some((key) => !state.transcriptCursorsByIdentityKey[key])) hasPendingHistoricalReads = true;
-		return { projects, liveFactEventIds, hasPendingHistoricalReads };
+		return {
+			projects,
+			liveFactEventIds,
+			hasPendingHistoricalReads,
+			activeSourceIdentityKeys: [...activeIdentityKeys],
+		};
 	};
 }

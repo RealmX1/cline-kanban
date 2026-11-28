@@ -1,9 +1,14 @@
+import { dirname, join } from "node:path";
 import type {
 	RuntimeClaimDailyWorkProgressCelebrationsRequest,
 	RuntimeClaimDailyWorkProgressCelebrationsResponse,
 	RuntimeDailyWorkProgressRequest,
 	RuntimeDailyWorkProgressSummary,
+	RuntimeDailyWorkProgressTokenUsageSummary,
+	RuntimeSetDailyWorkProgressWorkDayStartRequest,
+	RuntimeSetDailyWorkProgressWorkDayStartResponse,
 } from "../core/api-contract";
+import { DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY } from "../core/daily-work-progress-work-day";
 import {
 	createDailyWorkProgressCollectionCostRecorder,
 	measureDailyWorkProgressSynchronousStage,
@@ -18,12 +23,25 @@ import {
 	type DailyWorkProgressStatisticsStore,
 	mutateDailyWorkProgressStatisticsStore,
 } from "./daily-work-progress-statistics-store";
+import { DAILY_WORK_PROGRESS_TOKEN_USAGE_DATABASE_FILE_NAME } from "./daily-work-progress-token-usage-database";
+import {
+	createDailyWorkProgressTokenUsageTracker,
+	type DailyWorkProgressTokenUsageTracker,
+} from "./daily-work-progress-token-usage-tracker";
+import {
+	createDailyWorkProgressWorkDaySettingsStore,
+	type DailyWorkProgressWorkDaySettingsStore,
+} from "./daily-work-progress-work-day-settings-store";
 
 export interface DailyWorkProgressStatisticsService {
 	getSummary(request: RuntimeDailyWorkProgressRequest): Promise<RuntimeDailyWorkProgressSummary>;
+	getTokenUsageSummary(request: RuntimeDailyWorkProgressRequest): Promise<RuntimeDailyWorkProgressTokenUsageSummary>;
 	claimCelebrations(
 		request: RuntimeClaimDailyWorkProgressCelebrationsRequest,
 	): Promise<RuntimeClaimDailyWorkProgressCelebrationsResponse>;
+	setWorkDayStart(
+		request: RuntimeSetDailyWorkProgressWorkDayStartRequest,
+	): Promise<RuntimeSetDailyWorkProgressWorkDayStartResponse>;
 	refresh(): Promise<void>;
 	start(): void;
 	close(): Promise<void>;
@@ -86,7 +104,12 @@ export function createDailyWorkProgressStatisticsService(deps: {
 	costRecorder?: ReturnType<typeof createDailyWorkProgressCollectionCostRecorder>;
 	readCostRecorderRuntimeIdentity?: () => { runtimeProcessInstanceId: string; runtimeOrigin: string };
 	collect: DailyWorkProgressCollector;
+	workDaySettings?: DailyWorkProgressWorkDaySettingsStore;
+	/** 测试注入；默认按 KANBAN_DAILY_WORK_PROGRESS_TOKEN_USAGE_DISABLED 决定是否启用，库文件与统计 JSON 同目录。 */
+	tokenUsage?: DailyWorkProgressTokenUsageTracker;
 	onUpdated?: (revision: number) => void;
+	/** 只有 token 区块变化；已按固定窗口合并。 */
+	onTokenUsageUpdated?: (tokenUsageRevision: number) => void;
 	now?: () => number;
 	warn: (message: string) => void;
 }): DailyWorkProgressStatisticsService {
@@ -94,6 +117,26 @@ export function createDailyWorkProgressStatisticsService(deps: {
 	const costRecorder =
 		deps.costRecorder ??
 		createDailyWorkProgressCollectionCostRecorder({ readRuntimeIdentity: deps.readCostRecorderRuntimeIdentity });
+	const workDaySettings =
+		deps.workDaySettings ??
+		createDailyWorkProgressWorkDaySettingsStore({
+			filePath: join(dirname(deps.storageFilePath), "work-day-settings.json"),
+			now,
+		});
+	const tokenUsage =
+		deps.tokenUsage ??
+		createDailyWorkProgressTokenUsageTracker({
+			databasePath: join(dirname(deps.storageFilePath), DAILY_WORK_PROGRESS_TOKEN_USAGE_DATABASE_FILE_NAME),
+			disabled: process.env.KANBAN_DAILY_WORK_PROGRESS_TOKEN_USAGE_DISABLED === "1",
+			now,
+			runMeasured: (operation) => costRecorder.run("token_usage_refresh", operation),
+			onUpdated: (tokenUsageRevision) => deps.onTokenUsageUpdated?.(tokenUsageRevision),
+		});
+	let tokenUsageBackfillPending = false;
+	let tokenRefreshInFlight: Promise<void> | null = null;
+	let activeSourceIdentityKeys: string[] = [];
+	let workDayStartMinuteOfDay = DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY;
+	let workDaySettingsProblem: string | null = null;
 	let state = createEmptyDailyWorkProgressStatisticsStore(now());
 	let projects: RuntimeDailyWorkProgressSummary["projects"] = [];
 	let initialized = false;
@@ -120,9 +163,15 @@ export function createDailyWorkProgressStatisticsService(deps: {
 					coverage: buildCoverage(state, projects),
 					projects,
 					request,
+					workDayStartMinuteOfDay,
 					revision: state.revision,
 				}),
 			);
+			if (workDaySettingsProblem && !summary.coverage.warnings.includes(workDaySettingsProblem))
+				summary = {
+					...summary,
+					coverage: { ...summary.coverage, warnings: [...summary.coverage.warnings, workDaySettingsProblem] },
+				};
 			summaryCache.set(key, summary);
 		}
 		return {
@@ -136,11 +185,37 @@ export function createDailyWorkProgressStatisticsService(deps: {
 				.map((achievement) => achievement.achievementId),
 		};
 	}
+	/**
+	 * 读取共享日界线。变化时所有 achievementId 都换新，先把各观察中的视图静默重建基线，
+	 * 否则随后到来的实时事实会把当天已达成的里程碑全部重新判为可庆祝。
+	 */
+	async function synchronizeWorkDaySettings(): Promise<boolean> {
+		let settings: Awaited<ReturnType<DailyWorkProgressWorkDaySettingsStore["read"]>>;
+		try {
+			settings = await workDaySettings.read();
+		} catch {
+			settings = { workDayStartMinuteOfDay, problem: "日界线设置暂时无法读取，沿用上次读到的设置" };
+		}
+		const problemChanged = settings.problem !== workDaySettingsProblem;
+		workDaySettingsProblem = settings.problem;
+		if (settings.workDayStartMinuteOfDay === workDayStartMinuteOfDay) {
+			if (problemChanged) summaryCache.clear();
+			return problemChanged;
+		}
+		workDayStartMinuteOfDay = settings.workDayStartMinuteOfDay;
+		summaryCache.clear();
+		for (const view of views.values())
+			view.achievementIds = new Set(
+				project(view.request).achievements.map((achievement) => achievement.achievementId),
+			);
+		return true;
+	}
 	async function refresh(): Promise<void> {
 		if (closed) return;
 		if (!refreshInFlight)
-			refreshInFlight = serialize(() =>
-				costRecorder.run("refresh", async () => {
+			refreshInFlight = serialize(async () => {
+				await costRecorder.run("refresh", async () => {
+					const workDayChanged = await synchronizeWorkDaySettings();
 					const mutation = await mutateDailyWorkProgressStatisticsStore(deps.storageFilePath, async (current) => {
 						const before = statisticsSignature(current);
 						const precedingFactIds = new Set(Object.keys(current.factsByEventId));
@@ -152,6 +227,7 @@ export function createDailyWorkProgressStatisticsService(deps: {
 						const projectSetChanged = JSON.stringify(projects) !== JSON.stringify(collected.projects);
 						projects = collected.projects;
 						hasPendingHistoricalReads = collected.hasPendingHistoricalReads;
+						activeSourceIdentityKeys = collected.activeSourceIdentityKeys ?? activeSourceIdentityKeys;
 						const changed = before !== statisticsSignature(current) || projectSetChanged;
 						if (changed) current.revision++;
 						state = current;
@@ -198,9 +274,9 @@ export function createDailyWorkProgressStatisticsService(deps: {
 					initialized = true;
 					const recovered = lastRefreshFailed;
 					lastRefreshFailed = false;
-					if (mutation.result || recovered) deps.onUpdated?.(state.revision);
-				}),
-			)
+					if (mutation.result || recovered || workDayChanged) deps.onUpdated?.(state.revision);
+				});
+			})
 				.catch((error: unknown) => {
 					if (!lastRefreshFailed) {
 						lastRefreshFailed = true;
@@ -211,7 +287,31 @@ export function createDailyWorkProgressStatisticsService(deps: {
 				.finally(() => {
 					refreshInFlight = null;
 				});
-		await refreshInFlight;
+		try {
+			await refreshInFlight;
+		} finally {
+			// 进展刷新失败也照常读取 token：两者只共享来源清单快照，互不阻塞。
+			await refreshTokenUsage();
+		}
+	}
+	/**
+	 * token 采集在统计 JSON 锁和串行链之外、单独计量地运行：只读本轮已确认的来源清单快照，
+	 * 失败只降级 token 区块，庆祝领取也不必等它。
+	 */
+	function refreshTokenUsage(): Promise<void> {
+		if (closed) return Promise.resolve();
+		tokenRefreshInFlight ??= tokenUsage
+			.refresh({
+				sourcesByIdentityKey: state.nativeSourcesByIdentityKey,
+				activeIdentityKeys: activeSourceIdentityKeys,
+			})
+			.then((pending) => {
+				tokenUsageBackfillPending = pending;
+			})
+			.finally(() => {
+				tokenRefreshInFlight = null;
+			});
+		return tokenRefreshInFlight;
 	}
 	function schedule(): void {
 		if (closed || timer !== null) return;
@@ -222,7 +322,7 @@ export function createDailyWorkProgressStatisticsService(deps: {
 					.catch(() => deps.warn("今日进展统计更新失败；保留已有记录并稍后重试。"))
 					.finally(schedule);
 			},
-			hasPendingHistoricalReads ? 200 : 2_000,
+			hasPendingHistoricalReads ? 200 : tokenUsageBackfillPending ? 1_000 : 2_000,
 		);
 		timer.unref();
 	}
@@ -249,6 +349,16 @@ export function createDailyWorkProgressStatisticsService(deps: {
 			}
 			return summary;
 		},
+		async getTokenUsageSummary(request) {
+			if (!initialized) await refresh();
+			if (request.workspaceId !== null && !projects.some((project) => project.workspaceId === request.workspaceId))
+				throw new Error("统计项目不在当前已登记项目中");
+			return tokenUsage.getSummary(
+				request,
+				workDayStartMinuteOfDay,
+				projects.map((project) => project.workspaceId),
+			);
+		},
 		async claimCelebrations(request) {
 			if (!initialized) await refresh();
 			if (lastRefreshFailed) throw new Error("统计持久记录暂时不可读，暂不领取庆祝");
@@ -274,6 +384,14 @@ export function createDailyWorkProgressStatisticsService(deps: {
 				}),
 			);
 		},
+		async setWorkDayStart(request) {
+			if (!initialized) await refresh();
+			return serialize(async () => {
+				await workDaySettings.write(request.workDayStartMinuteOfDay);
+				if (await synchronizeWorkDaySettings()) deps.onUpdated?.(state.revision);
+				return { workDayStartMinuteOfDay };
+			});
+		},
 		refresh,
 		start() {
 			schedule();
@@ -283,6 +401,8 @@ export function createDailyWorkProgressStatisticsService(deps: {
 			if (timer !== null) clearTimeout(timer);
 			timer = null;
 			await serializationTail;
+			await tokenRefreshInFlight;
+			tokenUsage.close();
 			costRecorder.close();
 		},
 	};

@@ -85,26 +85,65 @@ function readTokenCount(record: Record<string, unknown> | null, key: string): nu
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
+/** Claude Code 一条 assistant 记录里的 API 用量字段；同一 message.id 的各内容块行携带同一份。 */
+export interface ClaudeAssistantMessageTokenUsageRecord extends ClaudeAssistantMessageUsage {
+	messageId: string;
+	/** cache_creation 细分；旧记录没有细分时为 null。 */
+	cacheCreationEphemeral5mInputTokens: number | null;
+	cacheCreationEphemeral1hInputTokens: number | null;
+	/** output_tokens 中的思考部分（已含在 outputTokens 内）。 */
+	outputThinkingTokens: number | null;
+	serviceTier: string | null;
+	inferenceGeo: string | null;
+	speed: string | null;
+}
+
+export function readClaudeAssistantMessageTokenUsage(
+	transcriptRecord: Record<string, unknown>,
+): ClaudeAssistantMessageTokenUsageRecord | null {
+	if (transcriptRecord.type !== "assistant") return null;
+	const message = asRecord(transcriptRecord.message);
+	const usage = asRecord(message?.usage);
+	const messageId = typeof message?.id === "string" ? message.id : null;
+	if (!message || !usage || messageId === null) return null;
+	const cacheCreation = asRecord(usage.cache_creation);
+	const outputDetails = asRecord(usage.output_tokens_details);
+	const readOptionalString = (key: string) => (typeof usage[key] === "string" ? (usage[key] as string) : null);
+	return {
+		messageId,
+		inputTokens: readTokenCount(usage, "input_tokens"),
+		cacheCreationInputTokens: readTokenCount(usage, "cache_creation_input_tokens"),
+		cacheReadInputTokens: readTokenCount(usage, "cache_read_input_tokens"),
+		outputTokens: readTokenCount(usage, "output_tokens"),
+		modelId: typeof message.model === "string" ? message.model : null,
+		cacheCreationEphemeral5mInputTokens: cacheCreation
+			? readTokenCount(cacheCreation, "ephemeral_5m_input_tokens")
+			: null,
+		cacheCreationEphemeral1hInputTokens: cacheCreation
+			? readTokenCount(cacheCreation, "ephemeral_1h_input_tokens")
+			: null,
+		outputThinkingTokens: outputDetails ? readTokenCount(outputDetails, "thinking_tokens") : null,
+		serviceTier: readOptionalString("service_tier"),
+		inferenceGeo: readOptionalString("inference_geo"),
+		speed: readOptionalString("speed"),
+	};
+}
+
 export function accumulateClaudeTranscriptRecordsIntoTokenUsage(
 	state: ClaudeTranscriptTokenUsageAccumulatorState,
 	transcriptRecords: readonly Record<string, unknown>[],
 ): void {
 	for (const transcriptRecord of transcriptRecords) {
-		if (transcriptRecord.type !== "assistant") {
+		const usage = readClaudeAssistantMessageTokenUsage(transcriptRecord);
+		if (!usage) {
 			continue;
 		}
-		const message = asRecord(transcriptRecord.message);
-		const usage = asRecord(message?.usage);
-		const messageId = typeof message?.id === "string" ? message.id : null;
-		if (!message || !usage || messageId === null) {
-			continue;
-		}
-		state.usageByAssistantMessageId.set(messageId, {
-			inputTokens: readTokenCount(usage, "input_tokens"),
-			cacheCreationInputTokens: readTokenCount(usage, "cache_creation_input_tokens"),
-			cacheReadInputTokens: readTokenCount(usage, "cache_read_input_tokens"),
-			outputTokens: readTokenCount(usage, "output_tokens"),
-			modelId: typeof message.model === "string" ? message.model : null,
+		state.usageByAssistantMessageId.set(usage.messageId, {
+			inputTokens: usage.inputTokens,
+			cacheCreationInputTokens: usage.cacheCreationInputTokens,
+			cacheReadInputTokens: usage.cacheReadInputTokens,
+			outputTokens: usage.outputTokens,
+			modelId: usage.modelId,
 		});
 	}
 }
@@ -153,6 +192,29 @@ export function createCodexRolloutTokenUsageAccumulatorState(): CodexRolloutToke
 	return { latestTotals: null, modelIds: new Set(), transcriptLinesSkippedForExceedingIncrementalReadBudgetCount: 0 };
 }
 
+export interface CodexTokenUsageBreakdown {
+	uncachedInputTokens: number;
+	cachedInputTokens: number;
+	cacheWriteInputTokens: number;
+	/** 已含 reasoning_output_tokens。 */
+	outputTokens: number;
+	reasoningOutputTokens: number;
+}
+
+/** 读 token_count 里的一份用量（total_token_usage 或 last_token_usage）。 */
+export function readCodexTokenUsageBreakdown(usage: Record<string, unknown>): CodexTokenUsageBreakdown {
+	// Codex 的 input_tokens 含已缓存部分；拆成「未缓存输入 + 缓存读」，与 Claude 的口径对齐。
+	const inputTokensIncludingCached = readTokenCount(usage, "input_tokens");
+	const cachedInputTokens = readTokenCount(usage, "cached_input_tokens");
+	return {
+		uncachedInputTokens: Math.max(0, inputTokensIncludingCached - cachedInputTokens),
+		cachedInputTokens,
+		cacheWriteInputTokens: readTokenCount(usage, "cache_write_input_tokens"),
+		outputTokens: readTokenCount(usage, "output_tokens"),
+		reasoningOutputTokens: readTokenCount(usage, "reasoning_output_tokens"),
+	};
+}
+
 export function accumulateCodexRolloutRecordsIntoTokenUsage(
 	state: CodexRolloutTokenUsageAccumulatorState,
 	rolloutRecords: readonly Record<string, unknown>[],
@@ -174,15 +236,13 @@ export function accumulateCodexRolloutRecordsIntoTokenUsage(
 		const primaryRateLimit = asRecord(asRecord(payload.rate_limits)?.primary);
 		const primaryUsedPercent = primaryRateLimit?.used_percent;
 		const contextWindowSize = info?.model_context_window;
-		// Codex 的 input_tokens 含已缓存部分；拆成「未缓存输入 + 缓存读」，与 Claude 的口径对齐。
-		const inputTokensIncludingCached = readTokenCount(totalTokenUsage, "input_tokens");
-		const cachedInputTokens = readTokenCount(totalTokenUsage, "cached_input_tokens");
+		const breakdown = readCodexTokenUsageBreakdown(totalTokenUsage);
 		state.latestTotals = {
-			cumulativeInputTokens: Math.max(0, inputTokensIncludingCached - cachedInputTokens),
-			cumulativeCacheCreationInputTokens: readTokenCount(totalTokenUsage, "cache_write_input_tokens"),
-			cumulativeCacheReadInputTokens: cachedInputTokens,
-			cumulativeOutputTokens: readTokenCount(totalTokenUsage, "output_tokens"),
-			cumulativeReasoningOutputTokens: readTokenCount(totalTokenUsage, "reasoning_output_tokens"),
+			cumulativeInputTokens: breakdown.uncachedInputTokens,
+			cumulativeCacheCreationInputTokens: breakdown.cacheWriteInputTokens,
+			cumulativeCacheReadInputTokens: breakdown.cachedInputTokens,
+			cumulativeOutputTokens: breakdown.outputTokens,
+			cumulativeReasoningOutputTokens: breakdown.reasoningOutputTokens,
 			modelIds: [],
 			assistantMessageCount: 0,
 			codexRateLimitPrimaryUsedPercent: typeof primaryUsedPercent === "number" ? primaryUsedPercent : null,
@@ -212,7 +272,7 @@ interface IncrementallyReadTranscriptFileState<TAccumulatorState> {
 }
 
 // 从 scanStartByteOffset 起找第一个换行，返回它之后的偏移；读到（扫描开始时的）文件尾仍没有换行就返回 null。
-async function findByteOffsetAfterNextNewline(
+export async function findByteOffsetAfterNextNewline(
 	filePath: string,
 	scanStartByteOffset: number,
 	codexSource?: NativeTranscriptReadHandle,

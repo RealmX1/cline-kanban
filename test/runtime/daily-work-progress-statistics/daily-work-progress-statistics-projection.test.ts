@@ -33,6 +33,7 @@ function summarize(facts: DailyWorkProgressFact[], completeSince: number | null 
 			{ workspaceId: "project-b", projectName: "项目 B" },
 		],
 		request: { workspaceId: "project-a", dateKey: today, timeZone: "UTC" },
+		workDayStartMinuteOfDay: 0,
 		revision: 1,
 	});
 }
@@ -66,6 +67,7 @@ describe("今日进展与历史成就", () => {
 			coverage: [],
 			projects: [{ workspaceId: "project-a", projectName: "项目 A" }],
 			request: { workspaceId: null, dateKey: "2026-11-01", timeZone: "America/New_York" },
+			workDayStartMinuteOfDay: 0,
 			revision: 1,
 		});
 		expect(result.metrics[1]?.value).toBe(1);
@@ -107,5 +109,36 @@ describe("今日进展与历史成就", () => {
 		expect(result.metrics[2]?.value).toBe(1);
 		expect(result.recentAccomplishments).toHaveLength(3);
 		expect(result.metrics[1]?.nextMilestoneValue).toBe(10);
+	});
+	it("日界线决定分日、阶段去重与 achievementId", () => {
+		const summarizeWithStart = (facts: DailyWorkProgressFact[], workDayStartMinuteOfDay: number) =>
+			buildDailyWorkProgressSummary({
+				facts,
+				coverage: [],
+				projects: [{ workspaceId: "project-a", projectName: "项目 A" }],
+				request: { workspaceId: null, dateKey: today, timeZone: "UTC" },
+				workDayStartMinuteOfDay,
+				revision: 1,
+			});
+		// 凌晨 02:00 的结案按 04:00 日界线仍属前一工作日；同一任务在 01:00 和次日 05:00 各进入一次 Validation。
+		const lateNight = { ...fact("late", "entered_done"), occurredAtEpochMs: Date.parse(`${today}T02:00:00Z`) };
+		const validationBeforeStart = {
+			...fact("v1", "entered_validation"),
+			taskId: "same",
+			occurredAtEpochMs: Date.parse(`${today}T01:00:00Z`),
+		};
+		const validationAfterStart = {
+			...fact("v2", "entered_validation"),
+			taskId: "same",
+			occurredAtEpochMs: Date.parse(`${today}T05:00:00Z`),
+		};
+		const facts = [lateNight, validationBeforeStart, validationAfterStart];
+		const natural = summarizeWithStart(facts, 0);
+		const shifted = summarizeWithStart(facts, 240);
+		expect(natural.metrics.map((metric) => metric.value)).toEqual([1, 1, 0]);
+		expect(shifted.metrics.map((metric) => metric.value)).toEqual([1, 0, 0]);
+		expect(shifted.workDayStartMinuteOfDay).toBe(240);
+		const naturalIds = new Set(natural.achievements.map((achievement) => achievement.achievementId));
+		expect(shifted.achievements.some((achievement) => naturalIds.has(achievement.achievementId))).toBe(false);
 	});
 });

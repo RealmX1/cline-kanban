@@ -108,6 +108,7 @@ export default defineConfig({
 			),
 			"@": resolve(__dirname, "src"),
 			"@runtime-project-visual-identity": resolve(__dirname, "../src/core/project-visual-identity.ts"),
+			"@runtime-daily-work-progress-work-day": resolve(__dirname, "../src/core/daily-work-progress-work-day.ts"),
 			"@runtime-parse-additional-agent-startup-arguments": resolve(
 				__dirname,
 				"../src/core/parse-additional-agent-startup-arguments.ts",

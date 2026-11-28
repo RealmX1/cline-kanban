@@ -285,6 +285,7 @@ import {
 	runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema,
 	runtimeDailyWorkProgressRequestSchema,
 	runtimeDailyWorkProgressSummarySchema,
+	runtimeDailyWorkProgressTokenUsageSummarySchema,
 	runtimeDebugResetAllStateResponseSchema,
 	runtimeDeferredRestorationHarnessNotificationsRequestSchema,
 	runtimeDeferredRestorationHarnessNotificationsResponseSchema,
@@ -383,6 +384,8 @@ import {
 	runtimeSaveExploratoryFindingRequestSchema,
 	runtimeSaveExploratoryFindingResponseSchema,
 	runtimeSetCurrentWorkPhaseGoalRequestSchema,
+	runtimeSetDailyWorkProgressWorkDayStartRequestSchema,
+	runtimeSetDailyWorkProgressWorkDayStartResponseSchema,
 	runtimeShellSessionStartRequestSchema,
 	runtimeShellSessionStartResponseSchema,
 	runtimeStopTerminatingHostedAgentSessionsResponseSchema,
@@ -842,7 +845,10 @@ export interface RuntimeTrpcWorkspaceScope {
 export interface RuntimeTrpcContext {
 	taskEditorCreationSubmissionApi?: TaskEditorCreationSubmissionService;
 	taskCommandExecutionApi?: TaskCommandExecutionService;
-	dailyWorkProgressStatisticsApi?: Pick<DailyWorkProgressStatisticsService, "getSummary" | "claimCelebrations">;
+	dailyWorkProgressStatisticsApi?: Pick<
+		DailyWorkProgressStatisticsService,
+		"getSummary" | "getTokenUsageSummary" | "claimCelebrations" | "setWorkDayStart"
+	>;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	// 跨实例认领：所属实例侧的迁出服务（受理来访实例的认领请求）。
 	peerTaskReleaseApi?: PeerTaskReleaseService;
@@ -1882,6 +1888,14 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.getSummary(input);
 		}),
+	getTokenUsageSummary: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(runtimeDailyWorkProgressRequestSchema)
+		.output(runtimeDailyWorkProgressTokenUsageSummarySchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.dailyWorkProgressStatisticsApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			return ctx.dailyWorkProgressStatisticsApi.getTokenUsageSummary(input);
+		}),
 	claimCelebrations: peerKanbanInstanceIngressGuardedBaseProcedure
 		.input(runtimeClaimDailyWorkProgressCelebrationsRequestSchema)
 		.output(runtimeClaimDailyWorkProgressCelebrationsResponseSchema)
@@ -1889,6 +1903,14 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.claimCelebrations(input);
+		}),
+	setWorkDayStart: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(runtimeSetDailyWorkProgressWorkDayStartRequestSchema)
+		.output(runtimeSetDailyWorkProgressWorkDayStartResponseSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.dailyWorkProgressStatisticsApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
+			return ctx.dailyWorkProgressStatisticsApi.setWorkDayStart(input);
 		}),
 });
 

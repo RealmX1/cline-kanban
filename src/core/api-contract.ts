@@ -3732,6 +3732,8 @@ export const runtimeStateStreamPromptLibraryUpdatedMessageSchema = z.object({
 export const runtimeStateStreamDailyWorkProgressStatisticsUpdatedMessageSchema = z.object({
 	type: z.literal("daily_work_progress_statistics_updated"),
 	revision: z.number().int().nonnegative(),
+	// 缺省表示进展统计变化；只含 token_usage 时浏览器只重读 token 区块，不重读进展与庆祝。
+	changedParts: z.array(z.enum(["progress", "token_usage"])).optional(),
 });
 
 export const runtimeSystemLoadAndRuntimeStatusSnapshotSchema = z.object({
@@ -7594,10 +7596,30 @@ export const runtimeDailyWorkProgressAchievementSchema = z.object({
 	threshold: z.number().positive().nullable(),
 });
 export type RuntimeDailyWorkProgressAchievement = z.infer<typeof runtimeDailyWorkProgressAchievementSchema>;
+export const runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema = z
+	.number()
+	.int()
+	.min(0)
+	.max(8 * 60)
+	.multipleOf(30);
+export const runtimeSetDailyWorkProgressWorkDayStartRequestSchema = z.object({
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
+});
+export type RuntimeSetDailyWorkProgressWorkDayStartRequest = z.infer<
+	typeof runtimeSetDailyWorkProgressWorkDayStartRequestSchema
+>;
+export const runtimeSetDailyWorkProgressWorkDayStartResponseSchema = z.object({
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
+});
+export type RuntimeSetDailyWorkProgressWorkDayStartResponse = z.infer<
+	typeof runtimeSetDailyWorkProgressWorkDayStartResponseSchema
+>;
 export const runtimeDailyWorkProgressSummarySchema = z.object({
 	revision: z.number().int().nonnegative(),
 	dateKey: z.string(),
 	timeZone: z.string(),
+	// 运行时共享的工作日日界线（本地墙钟分钟）；与浏览器计算 dateKey 用的副本不一致时，浏览器须重算后再请求。
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
 	workspaceId: z.string().nullable(),
 	projects: z.array(z.object({ workspaceId: z.string(), projectName: z.string() })),
 	metrics: z.array(
@@ -7624,6 +7646,78 @@ export const runtimeDailyWorkProgressSummarySchema = z.object({
 	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
 });
 export type RuntimeDailyWorkProgressSummary = z.infer<typeof runtimeDailyWorkProgressSummarySchema>;
+const tokenCountSchema = z.number().int().nonnegative();
+// input 含未缓存输入与缓存写入（cache write）；cache read 单列；output 含 reasoning。
+export const runtimeDailyWorkProgressTokenUsageBreakdownSchema = z.object({
+	inputTokens: tokenCountSchema,
+	cacheWriteInputTokens: tokenCountSchema,
+	cacheReadInputTokens: tokenCountSchema,
+	outputTokens: tokenCountSchema,
+	reasoningOutputTokens: tokenCountSchema,
+	totalTokens: tokenCountSchema,
+	requestCount: tokenCountSchema,
+	/** 已定价部分的等效 API 费用；unpricedTokens > 0 时是下界。 */
+	estimatedCostUsd: z.number().nonnegative(),
+	unpricedTokens: tokenCountSchema,
+});
+export type RuntimeDailyWorkProgressTokenUsageBreakdown = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsageBreakdownSchema
+>;
+export const runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema =
+	runtimeDailyWorkProgressTokenUsageBreakdownSchema.extend({
+		providerId: z.string(),
+		providerDisplayName: z.string(),
+		/** Coding Plan 的套餐标识（如 Codex 的 pro）；转录未给出时为空串。 */
+		planLabel: z.string(),
+	});
+export type RuntimeDailyWorkProgressTokenUsageProviderBreakdown = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema
+>;
+export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
+	status: z.enum(["ready", "disabled", "unavailable"]),
+	unavailableReason: z.string().nullable(),
+	/** 运行时生成本响应的时刻；浏览器以它加本地经过时间为滚动窗口的锚点，不依赖设备时钟。 */
+	generatedAtEpochMs: z.number(),
+	dateKey: z.string(),
+	timeZone: z.string(),
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
+	workspaceId: z.string().nullable(),
+	today: runtimeDailyWorkProgressTokenUsageBreakdownSchema,
+	todayByProvider: z.array(runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema),
+	/** 之前 7 个完整工作日的日均；记录不足 7 个完整工作日时为 null。 */
+	sevenDayAverage: z
+		.object({ totalTokens: z.number().nonnegative(), estimatedCostUsd: z.number().nonnegative() })
+		.nullable(),
+	/** 近 24 小时按分钟、provider 与套餐聚合的稀疏序列，供滚动窗口在浏览器端求和。 */
+	recentMinuteBuckets: z.array(
+		runtimeDailyWorkProgressTokenUsageBreakdownSchema.extend({
+			minuteStartEpochMs: z.number(),
+			providerId: z.string(),
+			planLabel: z.string(),
+		}),
+	),
+	/** 约一年的工作日序列（稀疏，只含有用量的日子）。 */
+	dailySeries: z.array(
+		z.object({
+			dateKey: z.string(),
+			totalTokens: tokenCountSchema,
+			/** 只算输入与输出：含缓存写入，不含缓存读取。 */
+			inputOutputTokens: tokenCountSchema,
+			estimatedCostUsd: z.number().nonnegative(),
+			/** 价目快照里没有的模型或档位的 token；大于 0 时当天费用是下界。 */
+			unpricedTokens: tokenCountSchema,
+		}),
+	),
+	/** 有记录的最早工作日；更早的格子显示为无记录。 */
+	coverageStartDateKey: z.string().nullable(),
+	priceSnapshot: z.object({
+		asOfDate: z.string(),
+		sources: z.array(z.object({ providerId: z.string(), displayName: z.string(), sourceUrl: z.string() })),
+	}),
+	unpricedModelIds: z.array(z.string()),
+	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
+});
+export type RuntimeDailyWorkProgressTokenUsageSummary = z.infer<typeof runtimeDailyWorkProgressTokenUsageSummarySchema>;
 export const runtimeClaimDailyWorkProgressCelebrationsRequestSchema = runtimeDailyWorkProgressRequestSchema.extend({
 	achievementIds: z.array(z.string().max(1024)).max(100),
 });

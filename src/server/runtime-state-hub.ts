@@ -135,7 +135,10 @@ export interface CreateRuntimeStateHubDependencies {
 
 export interface RuntimeStateHub {
 	broadcastSystemLoadAndRuntimeStatusUpdated: (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot) => void;
-	broadcastDailyWorkProgressStatisticsUpdated?: (revision: number) => void;
+	broadcastDailyWorkProgressStatisticsUpdated?: (
+		revision: number,
+		changedParts?: Array<"progress" | "token_usage">,
+	) => void;
 	attachTaskVisualizationArtifactService?: (service: TaskVisualizationArtifactService) => void;
 	broadcastTaskVisualizationArtifactsUpdated?: (workspaceId: string, taskId: string) => void;
 	registerAgentConversationInputAcceptedListener?: (
@@ -2014,9 +2017,13 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			trackConversationTaskSessionService(workspaceId, workspacePath, service, "acp");
 		},
 		broadcastTaskChatMessage,
-		broadcastDailyWorkProgressStatisticsUpdated: (revision) => {
+		broadcastDailyWorkProgressStatisticsUpdated: (revision, changedParts) => {
 			for (const client of runtimeStateClients)
-				sendRuntimeStateMessage(client, { type: "daily_work_progress_statistics_updated", revision });
+				sendRuntimeStateMessage(client, {
+					type: "daily_work_progress_statistics_updated",
+					revision,
+					...(changedParts ? { changedParts } : {}),
+				});
 		},
 		broadcastTaskLookupConversationUpdated: (conversationId, revision) => {
 			for (const client of runtimeStateClients)
