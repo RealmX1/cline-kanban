@@ -172,6 +172,8 @@ import type {
 	RuntimeTaskEditDraftsResponse,
 	RuntimeTaskFileDownloadRequest,
 	RuntimeTaskFileIdentityRequest,
+	RuntimeTaskIncidentHistoryRequest,
+	RuntimeTaskIncidentHistoryResponse,
 	RuntimeTaskIsParkedAwaitingDispatchedBackgroundWorkRequest,
 	RuntimeTaskIsParkedAwaitingDispatchedBackgroundWorkResponse,
 	RuntimeTaskMainSessionPlanResponse,
@@ -288,6 +290,7 @@ import {
 	runtimeDebugResetAllStateResponseSchema,
 	runtimeDeferredRestorationHarnessNotificationsRequestSchema,
 	runtimeDeferredRestorationHarnessNotificationsResponseSchema,
+	runtimeDiagnosticRetentionProcessCountersSchema,
 	runtimeDirectoryListRequestSchema,
 	runtimeDirectoryListResponseSchema,
 	runtimeDismissAgentRaisedPendingUserDecisionRequestSchema,
@@ -443,6 +446,8 @@ import {
 	runtimeTaskEditDraftsResponseSchema,
 	runtimeTaskFileIdentityRequestSchema,
 	runtimeTaskImageSchema,
+	runtimeTaskIncidentHistoryRequestSchema,
+	runtimeTaskIncidentHistoryResponseSchema,
 	runtimeTaskIsParkedAwaitingDispatchedBackgroundWorkRequestSchema,
 	runtimeTaskIsParkedAwaitingDispatchedBackgroundWorkResponseSchema,
 	runtimeTaskMainSessionPlanResponseSchema,
@@ -741,6 +746,7 @@ import {
 	setRecordedRelationPresentationMutePreferenceResponseSchema,
 } from "../core/work-unit-relation-read-api-contract";
 import type { DailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
+import { collectDiagnosticRetentionProcessCounters } from "../diagnostics/diagnostic-retention-process-counters";
 import type { IndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveKanbanActorFromRequestOriginEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
@@ -1074,6 +1080,10 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeDeferredRestorationHarnessNotificationsRequest,
 		) => Promise<RuntimeDeferredRestorationHarnessNotificationsResponse>;
+		getTaskIncidentHistory: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskIncidentHistoryRequest,
+		) => Promise<RuntimeTaskIncidentHistoryResponse>;
 		releaseDeferredRestorationHarnessNotificationsIntoTaskSession: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeDeferredRestorationHarnessNotificationsRequest,
@@ -2529,6 +2539,17 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例的查询。" });
 			return await readPeerKanbanInstanceOriginatedTaskMessageStatus(ctx.workspaceScope, origin, input);
 		}),
+	// 任务告警与失败档案：只读、按任务分页（新到旧）。档案只用于观察与取证，不参与任何决策。
+	getTaskIncidentHistory: workspaceProcedure
+		.input(runtimeTaskIncidentHistoryRequestSchema)
+		.output(runtimeTaskIncidentHistoryResponseSchema)
+		.query(async ({ ctx, input }) => {
+			return await ctx.runtimeApi.getTaskIncidentHistory(ctx.workspaceScope, input);
+		}),
+	// 运行时进程内的诊断留存计数（写失败、下限突破、镜像停用原因等）：只读、只对本机开放。
+	getDiagnosticRetentionProcessCounters: localInstanceAdministrationProcedure
+		.output(runtimeDiagnosticRetentionProcessCountersSchema)
+		.query(() => collectDiagnosticRetentionProcessCounters()),
 	getDeferredRestorationHarnessNotifications: workspaceProcedure
 		.input(runtimeDeferredRestorationHarnessNotificationsRequestSchema)
 		.output(runtimeDeferredRestorationHarnessNotificationsResponseSchema)

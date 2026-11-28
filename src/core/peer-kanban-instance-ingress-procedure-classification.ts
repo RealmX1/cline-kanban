@@ -81,6 +81,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.lookupTaskConversationSessionCreation": read(),
 	"runtime.previewTaskConversationSession": read(),
 	"runtime.getTaskPromptDeliveryQueue": read(),
+	"runtime.getTaskIncidentHistory": read(),
 	"runtime.getTaskMainSessionPlan": read(),
 	"runtime.getTaskMainSessionHandoverStatus": read(),
 	"runtime.getTaskRvfHistory": read(),

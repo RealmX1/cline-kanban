@@ -29,6 +29,7 @@ export function useDeferredRestorationHarnessNotifications({
 	isEnabled: boolean;
 }): {
 	deferredNotifications: RuntimeDeferredRestorationHarnessNotification[];
+	overflowedNotificationCount: number;
 	isReleaseInFlight: boolean;
 	releaseFailureMessage: string | null;
 	releaseDeferredNotifications: () => void;
@@ -36,6 +37,7 @@ export function useDeferredRestorationHarnessNotifications({
 	const [deferredNotifications, setDeferredNotifications] = useState<RuntimeDeferredRestorationHarnessNotification[]>(
 		[],
 	);
+	const [overflowedNotificationCount, setOverflowedNotificationCount] = useState(0);
 	const [isReleaseInFlight, setIsReleaseInFlight] = useState(false);
 	const [releaseFailureMessage, setReleaseFailureMessage] = useState<string | null>(null);
 	const isDocumentVisible = useDocumentVisibility();
@@ -56,6 +58,7 @@ export function useDeferredRestorationHarnessNotifications({
 		currentDeferredNotificationRequestGenerationRef.current += 1;
 		setRenderedDeferredNotificationLedgerIdentity(deferredNotificationLedgerIdentity);
 		setDeferredNotifications([]);
+		setOverflowedNotificationCount(0);
 		setIsReleaseInFlight(false);
 		setReleaseFailureMessage(null);
 	}
@@ -72,11 +75,12 @@ export function useDeferredRestorationHarnessNotifications({
 		}
 		const requestGeneration = currentDeferredNotificationRequestGenerationRef.current;
 		void fetchDeferredRestorationHarnessNotifications(workspaceId, taskId)
-			.then((notifications) => {
+			.then((snapshot) => {
 				if (hasDeferredNotificationRequestBeenSupersededByTaskSwitch(requestGeneration)) {
 					return;
 				}
-				setDeferredNotifications(notifications);
+				setDeferredNotifications(snapshot.notifications);
+				setOverflowedNotificationCount(snapshot.overflowedNotificationCount);
 			})
 			// 读失败只让入口不显示，绝不冒泡：这条信息驱动的是一个可选入口的显隐，不该让详情视图整块炸掉。
 			.catch(() => {
@@ -84,6 +88,7 @@ export function useDeferredRestorationHarnessNotifications({
 					return;
 				}
 				setDeferredNotifications([]);
+				setOverflowedNotificationCount(0);
 			});
 	}, [workspaceId, taskId, hasDeferredNotificationRequestBeenSupersededByTaskSwitch]);
 
@@ -91,6 +96,7 @@ export function useDeferredRestorationHarnessNotifications({
 	useEffect(() => {
 		if (!isPollingEnabled) {
 			setDeferredNotifications([]);
+			setOverflowedNotificationCount(0);
 			return;
 		}
 		refreshDeferredNotifications();
@@ -140,5 +146,11 @@ export function useDeferredRestorationHarnessNotifications({
 		hasDeferredNotificationRequestBeenSupersededByTaskSwitch,
 	]);
 
-	return { deferredNotifications, isReleaseInFlight, releaseFailureMessage, releaseDeferredNotifications };
+	return {
+		deferredNotifications,
+		overflowedNotificationCount,
+		isReleaseInFlight,
+		releaseFailureMessage,
+		releaseDeferredNotifications,
+	};
 }

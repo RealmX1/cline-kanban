@@ -171,6 +171,7 @@ import {
 	type TaskSessionStartOrigin,
 } from "../diagnostics/pty-session-spawn-attribution-probe";
 import { appendDiagnosticEventToRotatingJsonlJournal } from "../diagnostics/rotating-jsonl-diagnostic-event-journal";
+import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import { logTuiFreezeError, logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
 import {
 	beginManagedTaskPromptDelivery,
@@ -178,6 +179,7 @@ import {
 	settleManagedTaskPromptDeliveryWithoutBlocking,
 } from "../state/managed-task-prompt-delivery-coordinator";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
+import { buildRedactedAbnormalExitTerminalTailText } from "./abnormal-exit-terminal-tail-text";
 import {
 	createAgentOutputSubstanceMemory,
 	detectFreshSubstantiveAgentOutputFromStripped,
@@ -1625,7 +1627,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		{ turnIdentity: string; reinspectionRequested: boolean }
 	>();
 	private readonly taskSessionNativeConversationIdentityRecoveryInFlightByTaskId = new Map<string, Promise<void>>();
-	private readonly pendingCodexAbnormalExitEvidenceCaptureByTaskId = new Map<string, Promise<void>>();
+	private readonly pendingAbnormalExitEvidenceCaptureByTaskId = new Map<string, Promise<void>>();
 	private taskSessionNativeConversationIdentityRecoveryStoppedForRuntimeShutdown = false;
 	private programmaticInputDeliveryEligibilityRevokedForRuntimeHandover = false;
 
@@ -7418,10 +7420,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 			exitCode: event.exitCode,
 			interrupted: currentActive.session.wasInterrupted(),
 		});
-		if (summary.agentId === "codex" && event.exitCode !== 0 && !currentActive.session.wasInterrupted()) {
+		// 任何 agent 的非零退出都留下退出前最后一屏（此前只有 Codex 有，Claude 等崩溃前屏幕上显示了什么事后无从得知）。
+		// 屏幕可能含 prompt 片段或命令里的凭据：截尾、逐行限长，再经同一套密钥脱敏，随 journal 的保留窗口老化。
+		if (summary.agentId !== null && event.exitCode !== 0 && !currentActive.session.wasInterrupted()) {
 			const identityAtExit = summary.agentNativeConversationSessionIdentity;
 			const exitEvidence = {
 				taskId,
+				agentId: summary.agentId,
 				workspaceId:
 					summary.codexNativeSessionControlEndpoint?.workspaceId ??
 					(currentEntry.restartRequest?.kind === "task"
@@ -7440,13 +7445,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				.then((screen) => {
 					appendDiagnosticEventToRotatingJsonlJournal("task-session-abnormal-exit", {
 						...exitEvidence,
-						terminalTailText: screen
-							? screen.lines
-									.slice(-40)
-									.map((line) => line.text.slice(0, 400))
-									.join("\n")
-									.slice(-16_000)
-							: null,
+						terminalTailText: screen ? buildRedactedAbnormalExitTerminalTailText(screen.lines) : null,
 					});
 				})
 				.catch(() => {
@@ -7455,10 +7454,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 						terminalTailText: null,
 					});
 				});
-			this.pendingCodexAbnormalExitEvidenceCaptureByTaskId.set(taskId, capture);
+			this.pendingAbnormalExitEvidenceCaptureByTaskId.set(taskId, capture);
 			void capture.finally(() => {
-				if (this.pendingCodexAbnormalExitEvidenceCaptureByTaskId.get(taskId) === capture)
-					this.pendingCodexAbnormalExitEvidenceCaptureByTaskId.delete(taskId);
+				if (this.pendingAbnormalExitEvidenceCaptureByTaskId.get(taskId) === capture)
+					this.pendingAbnormalExitEvidenceCaptureByTaskId.delete(taskId);
 			});
 		}
 		const firstPromptPersistenceWatchAtExit = currentActive.kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch;
@@ -11007,7 +11006,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		const interval = setInterval(() => {
 			// scanForStalls 现为 async（idle-live 自愈需读全屏镜像快照）；吞掉 rejection，绝不让一次扫描异常掀翻 interval。
-			void this.scanForStalls().catch(() => {});
+			// 但必须留痕：日志里没有 stall-detected 本应说明「没卡住」，扫描整轮失败时同样一行都没有，两者要能区分。
+			void this.scanForStalls().catch((error: unknown) =>
+				reportSuppressedFailure("session-manager.scan-for-stalls", error),
+			);
 		}, STALL_SCAN_INTERVAL_MS);
 		// Don't keep Node alive just for this probe; production has other refs.
 		interval.unref?.();
@@ -11353,7 +11355,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		let pendingAutoRestart: Promise<void> | null = null;
 		pendingAutoRestart = (async () => {
 			try {
-				await this.pendingCodexAbnormalExitEvidenceCaptureByTaskId.get(request.taskId);
+				await this.pendingAbnormalExitEvidenceCaptureByTaskId.get(request.taskId);
 				// 自己拿闸门、拿到之后**再复查一次**，而不是直接调 startTaskSession：排队等闸门的这段时间里
 				// 用户完全可能已经把会话停掉、或自己重新起了一条。等待期间 entry.active 是 null，
 				// 停止入口会在各自的空守卫处早退，唯一能拦住这一次的就是这里的复查。

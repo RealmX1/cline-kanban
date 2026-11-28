@@ -156,6 +156,7 @@ import { getTaskMessageInjectionLedgerPath } from "../core/task-message-injectio
 
 import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
+import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import {
 	measureTaskSessionStartupPhase,
 	recordTaskSessionStartDiagnostic,
@@ -205,6 +206,7 @@ import {
 } from "../state/queued-task-prompt-delivery-store";
 import {
 	consumeHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration,
+	countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral,
 	listHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration,
 	type RestorationDeferredHarnessGeneratedPrompt,
 	restoreConsumedHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration,
@@ -226,6 +228,8 @@ import {
 	withTaskClosureLifecycleLocks,
 } from "../task-closure/task-closure-operation-store";
 import { createTaskFileDownloadService } from "../task-file-downloads/task-file-download-service";
+import { getTaskIncidentEventArchive } from "../task-incident-event-archive/task-incident-event-archive";
+import { resolveTaskIncidentHistoryQueryScope } from "../task-incident-event-archive/task-incident-history-query-scope";
 import {
 	readRecordedCreationNameSuggestionResult,
 	suggestTaskNamesFromTaskDescription,
@@ -566,8 +570,11 @@ async function persistResolvedTerminalAgentSessionModelOverrideSettingsOntoCard(
 				options.workspaceScope.workspacePath,
 			);
 		}
-	} catch {
-		// 看板状态没同步不影响会话本身，静默放过。
+	} catch (error) {
+		// 看板状态没同步不影响会话本身，放过——但留痕：模型覆盖设置没写回卡片，下次启动会用错设置。
+		reportSuppressedFailure("runtime-api.persist-resolved-terminal-agent-model-override-onto-card", error, {
+			workspaceId: options.workspaceScope.workspaceId,
+		});
 	}
 }
 
@@ -616,8 +623,12 @@ async function persistMostRecentlyLaunchedAgentSessionAgentIdOntoCard(options: {
 				options.workspaceScope.workspacePath,
 			);
 		}
-	} catch {
-		// 看板状态没同步不影响会话本身，静默放过。
+	} catch (error) {
+		// 看板状态没同步不影响会话本身，放过——但留痕：这一步正是「重启后 TUI 全白」那条 bug 的根因修复点，
+		// 写不进去时事后必须能看出来。
+		reportSuppressedFailure("runtime-api.persist-most-recently-launched-agent-id-onto-card", error, {
+			workspaceId: options.workspaceScope.workspaceId,
+		});
 	}
 }
 
@@ -3824,6 +3835,32 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				});
 			}
 		},
+		// 任务告警与失败档案：只读分页。档案读不出时如实报错，不伪装成「没有告警」。
+		getTaskIncidentHistory: async (workspaceScope, input) => {
+			try {
+				const card = findWorkspaceBoardCard(await loadWorkspaceBoardById(workspaceScope.workspaceId), input.taskId);
+				const scope = await resolveTaskIncidentHistoryQueryScope({
+					workspaceId: workspaceScope.workspaceId,
+					taskCardCreatedAt: card?.createdAt ?? null,
+				});
+				const page = await getTaskIncidentEventArchive().list({
+					workspaceIds: scope.workspaceIds,
+					taskId: input.taskId,
+					occurredAtOrAfter: scope.occurredAtOrAfter,
+					beforeSequence: input.beforeSequence,
+					limit: input.limit ?? 50,
+				});
+				return { ok: true, ...page };
+			} catch (error) {
+				return {
+					ok: false,
+					entries: [],
+					nextBeforeSequence: null,
+					totalCount: 0,
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
+		},
 		// 恢复期被暂存的 harness 通知：只读列出。UI 据此决定要不要渲染一键放行入口。
 		getDeferredRestorationHarnessNotifications: async (workspaceScope, input) => {
 			try {
@@ -3831,8 +3868,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					workspaceId: workspaceScope.workspaceId,
 					taskId: input.taskId,
 				});
+				const overflowedNotificationCount =
+					await countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral({
+						workspaceId: workspaceScope.workspaceId,
+						taskId: input.taskId,
+					});
 				return {
 					ok: true,
+					overflowedNotificationCount,
 					notifications: deferredRecords.map((record) => ({
 						sourceHarness: record.sourceHarness,
 						receivedAt: record.receivedAt,

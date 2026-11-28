@@ -9,11 +9,20 @@ import { createRuntimeTrpcClient } from "./task";
 import type { Command } from "commander";
 import { readDiagnosticEventJournalRecords } from "../diagnostics/diagnostic-event-journal-record-reader";
 import {
+	buildDiagnosticRetentionWindowReport,
+	renderDiagnosticRetentionWindowReportAsText,
+} from "../diagnostics/diagnostic-retention-window-report";
+import {
+	listRuntimeProcessStderrMirrorSegments,
+	readRuntimeProcessStderrMirrorTailLines,
+} from "../diagnostics/runtime-process-stderr-mirror-log-reader";
+import {
 	aggregateTaskResourceUsageReport,
 	type TaskResourceUsageReport,
 	type TaskResourceUsageReportFilter,
 } from "../diagnostics/task-resource-usage-report-aggregation";
 import { renderTaskResourceUsageReportAsText } from "../diagnostics/task-resource-usage-report-text-rendering";
+import { getTaskIncidentEventArchiveDirectory } from "../task-incident-event-archive/task-incident-event-archive";
 
 const REPORT_WINDOW_DURATION_UNIT_MS: Readonly<Record<string, number>> = {
 	m: 60_000,
@@ -74,6 +83,69 @@ export function registerDiagnosticsCommand(program: Command): void {
 	const diagnostics = program
 		.command("diagnostics")
 		.description("Read Kanban's local diagnostic journals (read-only; works without the runtime running).");
+
+	diagnostics
+		.command("retention")
+		.description("只读汇报诊断 journal、运行时 stderr 镜像、外部日志与任务告警档案实际保住的窗口、体积与日均增速。")
+		.option("--json", "输出机器可读 JSON。")
+		.action(async (options: { json?: boolean }) => {
+			// 进程内计数只活在运行时内存里：在线就问它一次（短超时、不重试），离线如实注明。
+			const runtimeProcessCounters = await createRuntimeTrpcClient(null, {
+				requestTimeoutMs: 3_000,
+				retryWhileKanbanRuntimeRestarts: false,
+			})
+				.runtime.getDiagnosticRetentionProcessCounters.query()
+				.then(
+					(counters) => ({ status: "observed" as const, counters }),
+					(error: unknown) => ({
+						status: "unavailable" as const,
+						reason: `端口 ${getKanbanRuntimePort()} 上的运行时不可达或拒绝：${error instanceof Error ? error.message : String(error)}`,
+					}),
+				);
+			const report = await buildDiagnosticRetentionWindowReport({
+				runtimeHomeDirectoryPath: getRuntimeHomePath(),
+				taskIncidentEventArchiveDirectoryPath: getTaskIncidentEventArchiveDirectory(),
+				nowEpochMs: Date.now(),
+				runtimeProcessCounters,
+			});
+			process.stdout.write(
+				options.json ? `${JSON.stringify(report, null, 2)}\n` : renderDiagnosticRetentionWindowReportAsText(report),
+			);
+		});
+
+	diagnostics
+		.command("runtime-process-logs")
+		.description(
+			"只读查看运行时 stderr 镜像（每行带时间戳的 [warn]/[error]/[tui-freeze] 等诊断）：默认打印该端口最近一次运行的末尾若干行。",
+		)
+		// 不能叫 --port：根命令的同名选项会先把它吃掉。
+		.option("--runtime-port <port>", "只看这个端口的运行时（按整次运行归组，取该进程最新一段文件名里的 p<port>）。")
+		.option("--tail <lines>", "打印末尾多少行。", "50")
+		.option("--grep <text>", "只保留包含该子串的行（例如 taskId=abc12）。")
+		.option("--list", "列出全部镜像分段（新到旧），不打印内容。")
+		.action(async (options: { runtimePort?: string; tail: string; grep?: string; list?: boolean }) => {
+			const port = options.runtimePort === undefined ? undefined : Number(options.runtimePort);
+			if (port !== undefined && !Number.isInteger(port)) {
+				process.stderr.write(`Invalid --runtime-port "${options.runtimePort}".\n`);
+				process.exitCode = 1;
+				return;
+			}
+			if (options.list) {
+				const segments = await listRuntimeProcessStderrMirrorSegments({ port });
+				process.stdout.write(`${JSON.stringify(segments, null, 2)}\n`);
+				return;
+			}
+			const tail = await readRuntimeProcessStderrMirrorTailLines({
+				port,
+				lineCount: Math.max(1, Number(options.tail) || 50),
+				grep: options.grep,
+			});
+			if (tail.filePath === null) {
+				process.stdout.write("没有找到运行时 stderr 镜像。\n");
+				return;
+			}
+			process.stdout.write(`# ${tail.filePath}\n${tail.lines.join("\n")}\n`);
+		});
 
 	diagnostics
 		.command("agent-session-pty-hosts")

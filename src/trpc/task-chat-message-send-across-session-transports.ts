@@ -36,6 +36,7 @@ import {
 } from "../state/managed-task-prompt-delivery-coordinator";
 import { getThisRuntimeProcessInstanceId } from "../state/runtime-process-instance-heartbeat-registry";
 import { getWorkspaceDirectoryPath } from "../state/workspace-state";
+import { recordTaskIncidentEvents } from "../task-incident-event-archive/task-incident-event-recording";
 import type { TaskChatInputDeliveryOutcomeObserver, TerminalSessionManager } from "../terminal/session-manager";
 import { stashTaskTerminalInputBoxIntoPromptLibrary } from "../terminal/stash-task-terminal-input-box-into-prompt-library";
 import type { RuntimeTrpcWorkspaceScope } from "./app-router";
@@ -87,6 +88,43 @@ function buildTerminalTaskChatDeliveryMessage(input: {
 			promptSha256: input.promptSha256 ?? null,
 		},
 	};
+}
+
+// 注入账本的终态结果写入失败：此前被 `.catch(() => {})` 吞掉，启动清扫随后会把仍 pending 的记录判成失败，
+// 于是实际已送达的消息事后显示为「失败」，而真实结果一条记录都没留下。这里把真实结果写进任务告警档案，
+// 并留一行 stderr 由运行时镜像落盘。
+function reportTaskMessageInjectionOutcomePersistenceFailure(input: {
+	workspaceId: string;
+	taskId: string;
+	conversationSessionId: string;
+	idempotencyKey: string;
+	outcomeStatus: string;
+	error: unknown;
+}): void {
+	const errorMessage = input.error instanceof Error ? input.error.message : String(input.error);
+	try {
+		process.stderr.write(
+			`[warn] [task-message-injection-ledger] outcome_persistence_failed workspaceId=${input.workspaceId} taskId=${input.taskId} idempotencyKey=${input.idempotencyKey} outcome=${input.outcomeStatus} error=${JSON.stringify(errorMessage)}\n`,
+		);
+	} catch {
+		// 诊断输出失败不影响投递本身。
+	}
+	void recordTaskIncidentEvents([
+		{
+			occurredAt: Date.now(),
+			workspaceId: input.workspaceId,
+			taskId: input.taskId,
+			conversationSessionId: input.conversationSessionId,
+			runtimeSessionIncarnationId: null,
+			agentId: null,
+			source: "explicit",
+			kind: "task_message_injection_outcome_persistence_failed",
+			severity: "warning",
+			code: input.outcomeStatus,
+			message: `程序化消息的真实投递结果为 ${input.outcomeStatus}，但写入注入账本失败；账本里这条记录之后可能被启动清扫误判为失败：${errorMessage}`,
+			details: { idempotencyKey: input.idempotencyKey, outcomeStatus: input.outcomeStatus, errorMessage },
+		},
+	]);
 }
 
 export async function sendTaskChatMessageAcrossSessionTransports(
@@ -223,7 +261,16 @@ async function sendTaskChatMessageThroughSelectedTransport(
 										status: outcome.status,
 										...(outcome.reason ? { failureReason: outcome.reason } : {}),
 										nowIso: new Date().toISOString(),
-									}).catch(() => {});
+									}).catch((error: unknown) =>
+										reportTaskMessageInjectionOutcomePersistenceFailure({
+											workspaceId: workspaceScope.workspaceId,
+											taskId: deps.programmaticInjectionLedgerTaskId ?? body.taskId,
+											conversationSessionId: body.taskId,
+											idempotencyKey: injectionIdempotencyKey,
+											outcomeStatus: outcome.status,
+											error,
+										}),
+									);
 								}
 								deps.onProgrammaticTerminalDeliverySettled?.(outcome);
 							}
@@ -410,9 +457,18 @@ async function sendTaskChatMessageThroughSelectedTransport(
 											}
 										: {}),
 									nowIso: new Date().toISOString(),
-								}).catch(() => {
-									// 账本写失败不影响会话本身；仍 pending 的记录由 runtime 启动清扫兜底判失败。
-								});
+								}).catch((error: unknown) =>
+									// 账本写失败不影响会话本身；仍 pending 的记录由 runtime 启动清扫兜底判失败——
+									// 已送达的消息因此会显示成「失败」，这里必须留下真实结果，否则事后无从更正。
+									reportTaskMessageInjectionOutcomePersistenceFailure({
+										workspaceId: workspaceScope.workspaceId,
+										taskId: deps.programmaticInjectionLedgerTaskId ?? body.taskId,
+										conversationSessionId: body.taskId,
+										idempotencyKey: injectionIdempotencyKey,
+										outcomeStatus: outcome.status,
+										error,
+									}),
+								);
 							}
 							deps.onProgrammaticTerminalDeliverySettled?.(outcome);
 						},

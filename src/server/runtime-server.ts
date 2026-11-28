@@ -79,6 +79,7 @@ import {
 } from "../deployment/post-deploy-verification-done-entry-gate";
 import { startVerificationExecutionRecoveryLifecycle } from "../deployment/verification-execution-recovery";
 import { startEventLoopDelayMonitor } from "../diagnostics/event-loop-delay-monitor";
+import { startExternallyAppendedDiagnosticLogRotation } from "../diagnostics/externally-appended-diagnostic-log-rotation";
 import { startKanbanRuntimeProcessSelfResourceSampleMonitor } from "../diagnostics/kanban-runtime-process-self-resource-sample-monitor";
 import { readPosixProcessResourceTable } from "../diagnostics/posix-process-table-with-resource-columns-reader";
 import { startProcessFileDescriptorWatermarkMonitor } from "../diagnostics/process-file-descriptor-watermark-monitor";
@@ -165,6 +166,7 @@ import { createTaskConversationSessionOperationStore } from "../task-conversatio
 import { createTaskEditorCreationSubmissionService } from "../task-editor-creation/task-editor-creation-submission-service";
 import { recordTaskEditorCreationExplicitStop } from "../task-editor-creation/task-editor-creation-submission-store";
 import { handleTaskFileDownloadHttpRequest } from "../task-file-downloads/task-file-download-http-handler";
+import { closeDefaultTaskIncidentEventArchive } from "../task-incident-event-archive/task-incident-event-archive";
 import { collectTaskIndexingMaterials } from "../task-indexing-support/collect-task-indexing-materials";
 import { readTaskSessionIntentMaterial } from "../task-indexing-support/read-task-session-intent-material";
 import { executeTaskAnalysisApi } from "../task-indexing-support/task-analysis-api-executor";
@@ -240,6 +242,7 @@ import {
 } from "./task-resource-usage-attribution-root-enumeration";
 import { createLiveTaskResourceUsageSnapshotPublisher } from "./task-resource-usage-live-snapshot-publication";
 import { createTransportAwareAgentSessionReclamationExecutor } from "./transport-aware-agent-session-reclamation";
+import { createTrpcInternalServerErrorDiagnosticLogger } from "./trpc-internal-server-error-diagnostic-logging";
 import type { WorkspaceRegistry } from "./workspace-registry";
 
 interface DisposeTrackedWorkspaceResult {
@@ -2266,6 +2269,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		basePath: "/api/trpc/",
 		router: runtimeAppRouter,
 		createContext: async ({ req }) => await createTrpcContext(req),
+		onError: createTrpcInternalServerErrorDiagnosticLogger("runtime"),
 	});
 	let peerKanbanInstanceIngressServerManager: PeerKanbanInstanceIngressServerManager | null = null;
 
@@ -2561,6 +2565,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// 的子系统里间接显形；这条探针让 fd 水位在爆炸前就可见，对任何一类 fd 泄漏回归都同样有效。
 	const stopProcessFileDescriptorWatermarkMonitor = startProcessFileDescriptorWatermarkMonitor();
 	// Kanban 进程自身的内存 / CPU 基线，用于区分固定服务器成本与独立 Agent 进程成本。
+	// 别的进程按路径追加的诊断日志（PTY host、hook 投递失败、会话启动诊断）没有各自的轮转，由运行时单点负责。
+	const stopExternallyAppendedDiagnosticLogRotation = startExternallyAppendedDiagnosticLogRotation({
+		runtimeHomeDirectoryPath: getRuntimeHomePath(),
+	});
 	const stopKanbanRuntimeProcessSelfResourceSampleMonitor = startKanbanRuntimeProcessSelfResourceSampleMonitor({
 		countLiveSessionsWithOsProcess: () => enumerateCurrentTaskResourceUsageAttributionRoots().roots.length,
 	});
@@ -2663,6 +2671,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		await deps.runtimeStateHub.close();
 		stopEventLoopDelayMonitor();
 		stopProcessFileDescriptorWatermarkMonitor();
+		stopExternallyAppendedDiagnosticLogRotation();
 		await terminalWebSocketBridge.close();
 		registerPeerKanbanInstanceIngressListenerReconciliation(null);
 		registerPeerKanbanInstanceLiveConnectionGrantEnforcement(null);
@@ -2670,6 +2679,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		peerKanbanInstanceIngressServerManager = null;
 		await activatedInterWorkUnitRelationLedgerLiveCapture.deactivate();
 		await stopHttpServerFromAcceptingConnections();
+		// 告警档案 worker 里可能还排着关停过程中批量产生的事件（会话中断等）：有界等它落盘并关闭，
+		// 否则会随 process.exit 一起丢掉。等不到也不拖住退出。
+		await Promise.race([
+			closeDefaultTaskIncidentEventArchive().catch(() => undefined),
+			new Promise<void>((resolveTimeout) => setTimeout(resolveTimeout, 3_000).unref()),
+		]);
 	};
 
 	try {

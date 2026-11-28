@@ -5379,6 +5379,92 @@ export const runtimeTaskChatSendRequestSchema = z.object({
 });
 export type RuntimeTaskChatSendRequest = z.infer<typeof runtimeTaskChatSendRequestSchema>;
 
+// ── 任务告警与失败档案（L2）──────────────────────────────────────────────────
+// 任务归属的告警、失败与异常状态转换的长期留存（`src/task-incident-event-archive/`）。session summary 上的
+// warningMessage / reviewReason / exitCode 等都是单槽：下一次转换就把上一个原因冲掉，toast 几秒后消失。
+// 档案把这些边沿逐条落进 SQLite，随任务长期保留。**只用于观察与取证，任何运行时决策都不得读它**——
+// summary 仍是唯一真相源。kind 读侧刻意用 string：新版本写入的新种类，旧版本读出时不能因此整页失败。
+export type RuntimeTaskIncidentEventKind =
+	| "session_warning_raised"
+	| "session_warning_changed"
+	| "session_warning_cleared"
+	| "session_review_reason_entered"
+	| "session_process_exited_nonzero"
+	| "session_liveness_failed"
+	| "session_liveness_interrupted"
+	| "session_connection_retry_started"
+	| "session_connection_retry_ended"
+	| "automatic_failure_continuation_phase_changed"
+	| "session_runtime_reclamation_failed"
+	| "native_conversation_persistence_observation_changed"
+	| "native_conversation_held_by_harness_background_session"
+	| "task_worktree_saved_changes_restore_failed"
+	| "board_card_automatic_move_abandoned"
+	| "task_message_injection_outcome_persistence_failed"
+	| "incident_events_suppressed_by_rate_limit";
+
+export const runtimeTaskIncidentEventSeveritySchema = z.enum(["error", "warning", "info"]);
+export type RuntimeTaskIncidentEventSeverity = z.infer<typeof runtimeTaskIncidentEventSeveritySchema>;
+
+export const runtimeTaskIncidentEventSchema = z.object({
+	sequence: z.number().int().positive(),
+	eventId: z.string(),
+	occurredAt: z.number(),
+	recordedAt: z.number(),
+	workspaceId: z.string(),
+	// 卡片 task ID；侧会话的事件也归到宿主卡片，会话本身记在 conversationSessionId。
+	taskId: z.string(),
+	conversationSessionId: z.string().nullable(),
+	runtimeSessionIncarnationId: z.string().nullable(),
+	agentId: z.string().nullable(),
+	source: z.enum(["summary_edge", "explicit"]),
+	kind: z.string(),
+	severity: runtimeTaskIncidentEventSeveritySchema,
+	code: z.string().nullable(),
+	message: z.string(),
+	details: z.record(z.string(), z.unknown()),
+	recorderRuntimeProcessInstanceId: z.string().nullable(),
+	recorderRuntimePort: z.number().int().nullable(),
+});
+export type RuntimeTaskIncidentEvent = z.infer<typeof runtimeTaskIncidentEventSchema>;
+
+export const runtimeTaskIncidentHistoryRequestSchema = z.object({
+	taskId: z.string().min(1),
+	beforeSequence: z.number().int().positive().optional(),
+	limit: z.number().int().min(1).max(200).optional(),
+});
+export type RuntimeTaskIncidentHistoryRequest = z.infer<typeof runtimeTaskIncidentHistoryRequestSchema>;
+
+export const runtimeTaskIncidentHistoryResponseSchema = z.object({
+	ok: z.boolean(),
+	entries: z.array(runtimeTaskIncidentEventSchema),
+	nextBeforeSequence: z.number().int().positive().nullable(),
+	totalCount: z.number().int().nonnegative(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskIncidentHistoryResponse = z.infer<typeof runtimeTaskIncidentHistoryResponseSchema>;
+
+// 运行时进程内的诊断留存计数：`kanban diagnostics retention` 跑在独立 CLI 进程里，读不到运行时的内存，
+// 因此由运行时经本机只读 procedure 交出。只对本机开放（不进对端分类表）。计数随进程重启清零。
+export const runtimeDiagnosticRetentionProcessCountersSchema = z.object({
+	processId: z.number().int(),
+	processStartedAtIso: z.string(),
+	runtimeProcessInstanceId: z.string(),
+	runtimePort: z.number().int(),
+	diagnosticEventJournalWriteFailureCountByChannel: z.record(z.string(), z.number().int().nonnegative()),
+	retentionFloorBreachCountByLabel: z.record(z.string(), z.number().int().nonnegative()),
+	taskIncidentEventRecordingFailureCount: z.number().int().nonnegative(),
+	suppressedFailureCountBySite: z.record(z.string(), z.number().int().nonnegative()),
+	stderrMirror: z
+		.object({
+			currentSegmentFilePath: z.string().nullable(),
+			disabledReason: z.string().nullable(),
+			droppedLineCount: z.number().int().nonnegative(),
+		})
+		.nullable(),
+});
+export type RuntimeDiagnosticRetentionProcessCounters = z.infer<typeof runtimeDiagnosticRetentionProcessCountersSchema>;
+
 // 恢复期被暂存的 harness 通知：列出（只读，供 UI 决定要不要渲染一键放行入口）与放行（消费账本 →
 // 组装成一条 prompt → 经既有 sendTaskChatMessage 出口投递 → 解除恢复守卫）。
 // promptTextPreview 是截断过的预览：正文可能极长（子 agent 的完整 result 会整段塞在里面），列表接口
@@ -5402,6 +5488,8 @@ export type RuntimeDeferredRestorationHarnessNotificationsRequest = z.infer<
 export const runtimeDeferredRestorationHarnessNotificationsResponseSchema = z.object({
 	ok: z.boolean(),
 	notifications: z.array(runtimeDeferredRestorationHarnessNotificationSchema),
+	// 本轮暂存期间因超出暂存上限被转存（放行时不会带上）的通知条数；正文保存在 workspace 的 overflow 文件里。
+	overflowedNotificationCount: z.number().int().nonnegative().optional(),
 	error: z.string().optional(),
 });
 export type RuntimeDeferredRestorationHarnessNotificationsResponse = z.infer<

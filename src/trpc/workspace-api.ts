@@ -55,6 +55,7 @@ import {
 	writeTaskClosureOperation,
 } from "../task-closure/task-closure-operation-store";
 import { assertTaskWorktreeCleanupHasCurrentVerifiedArchive } from "../task-closure/task-worktree-verified-archive-cleanup-guard";
+import { recordTaskIncidentEvents } from "../task-incident-event-archive/task-incident-event-recording";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import {
 	createEmptyWorkspaceChangesResponse,
@@ -483,6 +484,33 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 					error: ensured.error ?? null,
 					session: null,
 				});
+			}
+			// worktree 建好了、但之前保存的任务改动没能自动恢复：此前只作为 toast 出现 5–7 秒，运行时一条记录都没有，
+			// 用户可能永远不知道改动没回来。记进任务告警档案，并留一行 stderr 由镜像落盘。
+			if (ensured.ok && ensured.warning) {
+				try {
+					process.stderr.write(
+						`[warn] [task-worktree] saved_changes_restore_failed workspaceId=${workspaceScope.workspaceId} taskId=${body.taskId} message=${JSON.stringify(ensured.warning)}\n`,
+					);
+				} catch {
+					// 诊断输出失败不影响返回。
+				}
+				void recordTaskIncidentEvents([
+					{
+						occurredAt: Date.now(),
+						workspaceId: workspaceScope.workspaceId,
+						taskId: body.taskId,
+						conversationSessionId: null,
+						runtimeSessionIncarnationId: null,
+						agentId: null,
+						source: "explicit",
+						kind: "task_worktree_saved_changes_restore_failed",
+						severity: "error",
+						code: null,
+						message: ensured.warning,
+						details: { worktreePath: ensured.path, baseRef: ensured.baseRef, baseCommit: ensured.baseCommit },
+					},
+				]);
 			}
 			return ensured;
 		},

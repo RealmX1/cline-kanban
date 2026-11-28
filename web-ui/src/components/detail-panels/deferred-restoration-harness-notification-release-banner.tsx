@@ -16,8 +16,13 @@ export function DeferredRestorationHarnessNotificationReleaseBanner({
 	workspaceId: string | null;
 	isEnabled: boolean;
 }): React.ReactElement | null {
-	const { deferredNotifications, isReleaseInFlight, releaseFailureMessage, releaseDeferredNotifications } =
-		useDeferredRestorationHarnessNotifications({ workspaceId, taskId, isEnabled });
+	const {
+		deferredNotifications,
+		overflowedNotificationCount,
+		isReleaseInFlight,
+		releaseFailureMessage,
+		releaseDeferredNotifications,
+	} = useDeferredRestorationHarnessNotifications({ workspaceId, taskId, isEnabled });
 
 	if (deferredNotifications.length === 0) {
 		return null;
@@ -34,6 +39,13 @@ export function DeferredRestorationHarnessNotificationReleaseBanner({
 						? "放行会把它们作为一条消息发给 agent，并解除恢复守卫。"
 						: `上次放行失败：${releaseFailureMessage}（通知已放回暂存，可以重试）`}
 				</div>
+				{overflowedNotificationCount > 0 ? (
+					<div className="mt-0.5 text-status-orange">
+						另有 {overflowedNotificationCount}{" "}
+						条更早的通知超出暂存上限，放行时不会带上；正文已转存到项目数据目录的
+						restoration-deferred-harness-generated-prompt-overflow.jsonl。
+					</div>
+				) : null}
 			</div>
 			<Button variant="default" size="xs" disabled={isReleaseInFlight} onClick={releaseDeferredNotifications}>
 				{isReleaseInFlight ? "放行中…" : "放行并发送"}

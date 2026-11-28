@@ -1,4 +1,4 @@
-// 离线读取诊断 journal：按「最旧分片 → 活动文件」顺序读出某通道在时间窗内的全部记录。
+// 离线读取诊断 journal：按「早期布局的轮转代 → 活动文件 → 日分段」从旧到新读出某通道在时间窗内的全部记录。
 // 供 `kanban diagnostics` 报告使用，不依赖运行时在线。只读，绝不写 journal。
 
 import { readFileSync } from "node:fs";
@@ -22,7 +22,7 @@ export function parseDiagnosticEventJournalRecordsFromJsonlText(
 		try {
 			parsed = JSON.parse(line);
 		} catch {
-			// 轮转瞬间或写到一半的尾行：跳过。
+			// 写到一半的尾行（或早期布局轮转瞬间的残行）：跳过。
 			continue;
 		}
 		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -51,7 +51,7 @@ export function readDiagnosticEventJournalRecords(
 		try {
 			shardText = readFileSync(shardFilePath, "utf8");
 		} catch {
-			// 读取途中被轮转改名：丢的只是边界上的几行。
+			// 读取途中被保留策略删除（或早期布局被轮转改名）：跳过该段。
 			continue;
 		}
 		records.push(...parseDiagnosticEventJournalRecordsFromJsonlText(shardText, recordedAtOrAfterEpochMs));

@@ -10,15 +10,26 @@ import type {
 	RuntimeReleaseDeferredRestorationHarnessNotificationsResponse,
 } from "@/runtime/types";
 
+export interface DeferredRestorationHarnessNotificationsSnapshot {
+	notifications: RuntimeDeferredRestorationHarnessNotification[];
+	// 本轮暂存期间因超出暂存上限被转存、放行时不会带上的通知条数（正文在 workspace 的 overflow 文件里）。
+	overflowedNotificationCount: number;
+}
+
 // 读不出账本时回空列表而不是抛：这条信息只驱动一个可选入口的显隐，读失败不该让详情视图整块炸掉。
 export async function fetchDeferredRestorationHarnessNotifications(
 	workspaceId: string,
 	taskId: string,
-): Promise<RuntimeDeferredRestorationHarnessNotification[]> {
+): Promise<DeferredRestorationHarnessNotificationsSnapshot> {
 	const trpcClient = getRuntimeTrpcClient(workspaceId);
 	const response: RuntimeDeferredRestorationHarnessNotificationsResponse =
 		await trpcClient.runtime.getDeferredRestorationHarnessNotifications.query({ taskId });
-	return response.ok ? response.notifications : [];
+	return response.ok
+		? {
+				notifications: response.notifications,
+				overflowedNotificationCount: response.overflowedNotificationCount ?? 0,
+			}
+		: { notifications: [], overflowedNotificationCount: 0 };
 }
 
 export async function releaseDeferredRestorationHarnessNotifications(

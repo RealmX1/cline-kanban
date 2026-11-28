@@ -20,6 +20,10 @@ import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { type RuntimeExploratoryFindingEntry, runtimeExploratoryFindingEntrySchema } from "../core/api-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
+import {
+	describeUnreadablePersistedJsonFailure,
+	preserveUnreadablePersistedJsonFileBeforeFailOpenFallback,
+} from "./unreadable-persisted-json-file-preservation";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath } from "./workspace-state";
 
 const EXPLORATORY_FINDINGS_FILENAME = "exploratory-findings.json";
@@ -96,13 +100,26 @@ async function readRawState(workspaceId: string): Promise<WorkspaceExploratoryFi
 	let parsedJson: unknown;
 	try {
 		parsedJson = JSON.parse(raw) as unknown;
-	} catch {
+	} catch (error) {
 		// 损坏容错：不让一份坏文件炸掉整个读路径。代价是该 workspace 的 findings 不可见
-		// （UI 降级为空列表）——比「把一份过期集合当真相」更安全的失败方向。
+		// （UI 降级为空列表）——比「把一份过期集合当真相」更安全的失败方向。下一次写入会覆盖原文件：先另存原文。
+		await preserveUnreadablePersistedJsonFileBeforeFailOpenFallback({
+			filePath: getExploratoryFindingsPath(workspaceId),
+			storeLabel: "exploratory-findings",
+			reason: describeUnreadablePersistedJsonFailure(error),
+		});
 		return createEmptyExploratoryFindingsState();
 	}
 	const parsed = workspaceExploratoryFindingsStateFileSchema.safeParse(parsedJson);
-	return parsed.success ? parsed.data : createEmptyExploratoryFindingsState();
+	if (!parsed.success) {
+		await preserveUnreadablePersistedJsonFileBeforeFailOpenFallback({
+			filePath: getExploratoryFindingsPath(workspaceId),
+			storeLabel: "exploratory-findings",
+			reason: describeUnreadablePersistedJsonFailure(parsed.error),
+		});
+		return createEmptyExploratoryFindingsState();
+	}
+	return parsed.data;
 }
 
 async function writeState(workspaceId: string, state: WorkspaceExploratoryFindingsState): Promise<void> {

@@ -21,6 +21,10 @@ import {
 } from "../core/api-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "./duplicate-project-consolidation-status";
+import {
+	describeUnreadablePersistedJsonFailure,
+	preserveUnreadablePersistedJsonFileBeforeFailOpenFallback,
+} from "./unreadable-persisted-json-file-preservation";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath, listWorkspaceIndexEntries } from "./workspace-state";
 
 const AGENT_SESSION_RECLAMATION_DEADLINE_FILENAME = "agent-session-reclamation-deadlines.json";
@@ -160,11 +164,25 @@ async function readRawRecords(
 	} catch (error) {
 		if (requireCompleteRead) throw error;
 		// fail-open：期限账本损坏时按「无待回收记录」处理，宁可少回收也不阻断启动、更不误杀。
+		// 下一次写入会覆盖原文件：先另存原文，留住损坏证据。
+		await preserveUnreadablePersistedJsonFileBeforeFailOpenFallback({
+			filePath: path,
+			storeLabel: "agent-session-reclamation-deadlines",
+			reason: describeUnreadablePersistedJsonFailure(error),
+		});
 		return [];
 	}
 	const parsed = persistedAgentSessionReclamationDeadlineFileSchema.safeParse(parsedJson);
 	if (requireCompleteRead && !parsed.success) throw parsed.error;
-	return parsed.success ? parsed.data : [];
+	if (!parsed.success) {
+		await preserveUnreadablePersistedJsonFileBeforeFailOpenFallback({
+			filePath: path,
+			storeLabel: "agent-session-reclamation-deadlines",
+			reason: describeUnreadablePersistedJsonFailure(parsed.error),
+		});
+		return [];
+	}
+	return parsed.data;
 }
 
 async function writeRecords(
@@ -193,17 +211,10 @@ function enqueueWrite<T>(workspaceId: string, operation: () => Promise<T>): Prom
 	return next;
 }
 
-function capRecords(
-	records: PersistedAgentSessionReclamationDeadlineRecord[],
-): PersistedAgentSessionReclamationDeadlineRecord[] {
-	if (records.length <= MAX_RECORDS_PER_WORKSPACE) {
-		return records;
-	}
-	return records.slice(records.length - MAX_RECORDS_PER_WORKSPACE);
-}
-
-// 迁入只裁终态历史。目标上尚未结算的期限留下；终态按创建时间丢最旧，同一快照重放不会换成另一批记录。
-function capMergedReclamationHistory(
+// 只裁终态历史。尚未结算的期限一律留下（它们是回收调度的工作集，裁掉就等于静默取消一次回收）；
+// 终态按创建时间丢最旧，同一快照重放不会换成另一批记录。常规写入与迁入合并共用这一条规则——
+// 此前常规写入按数组尾部切片，一条存续很久的 live 记录会被之后的 200 条新记录挤出去。
+function capReclamationRecordsKeepingUnsettledDeadlines(
 	records: PersistedAgentSessionReclamationDeadlineRecord[],
 ): PersistedAgentSessionReclamationDeadlineRecord[] {
 	if (records.length <= MAX_RECORDS_PER_WORKSPACE) return records;
@@ -313,7 +324,10 @@ export async function recordAgentSessionRetentionDeadline(
 		);
 		await writeRecords(
 			workspaceId,
-			capRecords([...withSuperseded.filter((r) => r.recordId !== recordId), nextRecord]),
+			capReclamationRecordsKeepingUnsettledDeadlines([
+				...withSuperseded.filter((r) => r.recordId !== recordId),
+				nextRecord,
+			]),
 		);
 		return nextRecord;
 	});
@@ -445,7 +459,7 @@ export async function mergeTransferredAgentSessionReclamationHistoryWithinPaused
 			if (previous && JSON.stringify(previous) !== JSON.stringify(record)) throw new Error("会话回收历史发生冲突。");
 			if (!previous) merged.push(record);
 		}
-		await lockedFileSystem.writeJsonFileAtomic(path, capMergedReclamationHistory(merged), {
+		await lockedFileSystem.writeJsonFileAtomic(path, capReclamationRecordsKeepingUnsettledDeadlines(merged), {
 			lock: null,
 			durable: true,
 			fileMode: 0o600,

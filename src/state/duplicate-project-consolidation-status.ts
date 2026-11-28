@@ -55,6 +55,17 @@ async function readWorkspaceControls(workspaceId: string) {
 	return controls;
 }
 
+// 已完成合并、并入了本项目的来源项目 ID。只读：供按 workspace 归档的观察面（任务告警档案）在读时
+// 把来源项目下遗留的历史一并查出来——合并时的迁移失败只影响观察，不该让这段历史从正常入口消失。
+export async function listCompletedDuplicateProjectConsolidationSourceWorkspaceIdsMergedInto(
+	targetWorkspaceId: string,
+): Promise<string[]> {
+	const controls = await readWorkspaceControls(targetWorkspaceId);
+	return Object.values(controls.consolidationsBySourceWorkspaceId)
+		.filter((control) => control.targetWorkspaceId === targetWorkspaceId && control.status === "completed")
+		.map((control) => control.sourceWorkspaceId);
+}
+
 // 在线门禁只读小型控制记录；完整会话、任务快照和失败原件不进入日常查询。
 export async function writeDuplicateProjectConsolidationControl(input: DuplicateProjectConsolidationControl) {
 	const control = duplicateProjectConsolidationControlSchema.parse(input);

@@ -89,6 +89,11 @@ import { buildNotificationFeedEntries } from "../state/notification-feed-builder
 import { readAllNotificationLogs, readNotificationLog } from "../state/notification-log-store";
 import { subscribeToPromptLibraryChanges } from "../state/prompt-library-store";
 import { loadWorkspaceContextById } from "../state/workspace-state";
+import {
+	recordTaskIncidentEvents,
+	type TaskIncidentEventDraft,
+} from "../task-incident-event-archive/task-incident-event-recording";
+import { createTaskIncidentSummaryEdgeObserver } from "../task-incident-event-archive/task-incident-summary-edge-observer";
 import type { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import {
@@ -123,6 +128,8 @@ export { createPeerKanbanInstanceRuntimeStateSource } from "./peer-kanban-instan
 export interface CreateRuntimeStateHubDependencies {
 	// undefined 使用常驻刻度；null 仅用于隔离的开销对照，不新增运行时设置或推流字段。
 	runtimeStateBroadcastCostRecorder?: RuntimeStateBroadcastCostRecorder | null;
+	// 任务告警与失败档案的写入口；缺省写默认档案。测试可注入以断言边沿或关闭写入。
+	recordTaskIncidentEvents?: (drafts: TaskIncidentEventDraft[]) => void;
 	workspaceRegistry: Pick<
 		WorkspaceRegistry,
 		| "resolveWorkspaceForStream"
@@ -464,6 +471,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const pendingTaskSessionSummariesByWorkspaceId = new Map<string, Map<string, RuntimeTaskSessionSummary>>();
 	// 三 transport 共用的「停止生成响应」边沿观察器（见 queueTaskSessionSummaryBroadcast 的挂载点注释）。
 	let queuedTaskPromptDeliveryDispatchObserver: QueuedTaskPromptDeliveryDispatchObserver | null = null;
+	// 任务告警 / 失败边沿观察器（见 queueTaskSessionSummaryBroadcast 的挂载点）：把单槽字段的每一次变化落进档案。
+	const recordTaskIncidentEventDrafts =
+		deps.recordTaskIncidentEvents ??
+		((drafts: TaskIncidentEventDraft[]) => {
+			void recordTaskIncidentEvents(drafts);
+		});
+	const taskIncidentSummaryEdgeObserver = createTaskIncidentSummaryEdgeObserver({
+		record: recordTaskIncidentEventDrafts,
+	});
 	const agentSessionResponseGenerationStopObserver = createAgentSessionResponseGenerationStopObserver({
 		onPersistError: (error, context) => {
 			logAgentSessionRetentionWarning(
@@ -885,10 +901,38 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					}
 				})
 				.catch((error: unknown) => {
+					const failureReason = error instanceof Error ? error.message : String(error);
 					logAgentSessionRetentionWarning(
-						`accepted-input-board-transition-failed workspaceId=${workspaceId} taskId=${summary.taskId} reason=${error instanceof Error ? error.message : String(error)}`,
+						`accepted-input-board-transition-failed workspaceId=${workspaceId} taskId=${summary.taskId} reason=${failureReason}`,
 					);
-					if ((acceptedTransitionAttemptCount.get(transitionKey) ?? 0) < 3) {
+					const attemptCount = acceptedTransitionAttemptCount.get(transitionKey) ?? 0;
+					if (attemptCount >= 3) {
+						// 重试用尽后此前静默放弃：卡片停在原列，原因只在一行滚走的 stderr 里。留一条终态记录。
+						logAgentSessionRetentionWarning(
+							`accepted-input-board-transition-abandoned workspaceId=${workspaceId} taskId=${summary.taskId} attempts=${attemptCount}`,
+						);
+						try {
+							recordTaskIncidentEventDrafts([
+								{
+									occurredAt: Date.now(),
+									workspaceId,
+									taskId: summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId,
+									conversationSessionId: summary.taskId,
+									runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+									agentId: summary.agentId,
+									source: "explicit",
+									kind: "board_card_automatic_move_abandoned",
+									severity: "warning",
+									code: "accepted_input_move_into_in_progress",
+									message: `输入已被 agent 接受，但把卡片移到 In Progress 连续失败 ${attemptCount} 次后放弃：${failureReason}`,
+									details: { attemptCount, failureReason },
+								},
+							]);
+						} catch {
+							// 档案是观察面，不影响挪列流程。
+						}
+					}
+					if (attemptCount < 3) {
 						const retry = setTimeout(() => {
 							acceptedTransitionRetryTimers.delete(retry);
 							const latest = latestNotificationSummaries.get(sessionKey);
@@ -915,6 +959,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			queuedTaskPromptDeliveryDispatchObserver?.observeTaskSessionSummary(workspaceId, summary);
 		} catch {
 			// 出队是附加动作：它的任何异常都不能掀翻 summary 广播链路。
+		}
+		// 告警 / 失败边沿落档。同理挂在「0 客户端提前返回」之前，且异常不得掀翻广播链路。
+		try {
+			taskIncidentSummaryEdgeObserver.observeTaskSessionSummary(workspaceId, summary);
+		} catch {
+			// 档案是观察面：它的异常只影响取证，不影响广播。
 		}
 		const pending =
 			pendingTaskSessionSummariesByWorkspaceId.get(workspaceId) ?? new Map<string, RuntimeTaskSessionSummary>();
@@ -948,6 +998,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		conversationPreviousSummariesBySubscriptionKey.set(subscriptionKey, previousSummariesByTaskId);
 		for (const summary of service.listSummaries()) {
 			previousSummariesByTaskId.set(summary.taskId, summary);
+			// 这些是服务里已有的会话（含从盘上恢复的）：只建告警边沿基线，与终端管理器的水合循环同理。
+			taskIncidentSummaryEdgeObserver.seedBaseline(workspaceId, summary);
 			queueTaskSessionSummaryBroadcast(workspaceId, summary);
 		}
 		const unsubscribe = service.onSummary((summary) => {
@@ -1993,6 +2045,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			// 这个循环的条数 = 该 project 下的全部历史任务（数百条量级），但它**不是**同等数量的瞬时读盘：
 			// 观察器的闸门④把整个进程的在途探测压到常数，这里只是把条目一次性喂进它的队列。
 			for (const hydratedSummary of manager.listSummaries()) {
+				// 水合的 summary 只建告警边沿基线：盘上残留的 warningMessage 等不是「此刻发生」的事件。
+				taskIncidentSummaryEdgeObserver.seedBaseline(workspaceId, hydratedSummary);
 				acceptedEdgeBySession.set(
 					`${workspaceId}:${hydratedSummary.taskId}`,
 					hydratedSummary.agentConversationPromptSubmissionAcceptance?.status === "accepted"
