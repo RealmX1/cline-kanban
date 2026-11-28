@@ -11,6 +11,7 @@ import {
 	type AcpTaskSessionService,
 	createAcpTaskSessionService,
 } from "../acp-client-session/acp-task-session-service";
+import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
@@ -1677,6 +1678,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
 			deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath),
 		warn: deps.warn,
+		// 冻结时取主会话的计划正文与最后一条回复，认领方的主会话 fallback 成全新会话时交给新会话。
+		collectTaskMainSessionHandoverMaterial,
 		// 冻结时随材料带上来源卡的一度关系邻域（只读快照）。
 		readSourceTaskRelationNeighborhood: async (task) =>
 			await createWorkUnitRelationReadApi({

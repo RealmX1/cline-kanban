@@ -5,7 +5,8 @@
 //
 // 只在两种启动时出现，其余启动（B 上新建的会话、全新会话已经跑起来之后的续接）不加，避免重复与过时的信息：
 // - 续接从来源迁来的原生对话：历史里有来源机器上的绝对路径，点明它们已失效；
-// - 主会话没能原生续接、这一次是全新启动：给出来源会话的阶段目标、最近进展与没迁过来的内容，让新会话接着做。
+// - 主会话没能原生续接（fallback 成全新会话）、这一次是全新启动：给出来源会话的阶段目标、最近进展、计划正文、最后一条
+//   agent 回复与没迁过来的内容，让新会话接着做。
 
 import { isHomeAgentSessionId } from "../core/home-agent-session";
 import type { PeerTaskFreshMainSessionHandover } from "../core/peer-task-claim-local-contract";
@@ -42,6 +43,15 @@ export function renderPeerInstanceClaimedTaskAppendSystemPrompt(input: {
 	if (handover?.recentProgressTexts.length)
 		lines.push(`来源会话最近的进展：${handover.recentProgressTexts.join("；")}`);
 	if (handover?.untransferredItemTexts.length) lines.push(`没迁过来的：${handover.untransferredItemTexts.join("；")}`);
+	// 计划正文与最后一条回复取自来源会话冻结那一刻，可能已经过时：以工作树与任务概况的现状为准。
+	if (handover?.planText)
+		lines.push(
+			`来源会话的计划正文（迁移时取自来源，可能已过时，以工作树现状为准）：\n<source-session-plan>\n${handover.planText}\n</source-session-plan>`,
+		);
+	if (handover?.lastAgentMessageText)
+		lines.push(
+			`来源会话最后一条 agent 回复（迁移时取自来源，可能已过时）：\n<source-session-last-agent-message>\n${handover.lastAgentMessageText}\n</source-session-last-agent-message>`,
+		);
 	return lines.join("\n");
 }
 

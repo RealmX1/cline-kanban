@@ -1,9 +1,13 @@
-import { mkdir, readFile, realpath, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { encodeClaudeProjectDirectoryName } from "../../../src/agent-session-history/bounded-agent-transcript-reader";
 import { resolveAgentWorkProgressEntriesForDisplay } from "../../../src/core/agent-work-progress";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import {
+	collectPeerTaskMainSessionFallbackHandoverMaterial,
+	truncatePeerTaskFallbackHandoverText,
+} from "../../../src/peer-kanban-instance-access/peer-task-native-conversation/peer-task-main-session-fallback-handover-material";
 import {
 	buildPeerTaskImportedSessionSummaries,
 	derivePeerTaskClaimRemappedSideSessionId,
@@ -196,7 +200,7 @@ describe("Claude 原生对话跨实例迁移", () => {
 		expect(header.files.map((file) => file.relativePath)).toEqual([`${nativeSessionId}.jsonl`]);
 	});
 
-	it("没有原生身份或 agent 不支持时预报回落", () => {
+	it("没有原生身份或 agent 不支持时预报 fallback", () => {
 		expect(forecastPeerTaskSessionContinuation(summaryOf({})).expectedContinuation).toBe("fresh_session");
 		expect(
 			forecastPeerTaskSessionContinuation(
@@ -375,15 +379,34 @@ describe("会话摘要改写成本机形态", () => {
 		);
 	});
 
-	it("主会话接不上原生对话时不导入它的摘要（避免重载后被当成可续跑），把目标与进展交给全新会话", () => {
-		const result = build({ importedNativeConversations: [importedSide] });
+	it("主会话接不上原生对话时不导入它的摘要（避免重载后被当成可续跑），把目标、进展、计划与最后回复交给全新会话", () => {
+		const result = build({
+			importedNativeConversations: [importedSide],
+			mainSessionFallbackHandoverMaterial: {
+				sourceTaskConversationSessionId: "task-a",
+				planText: "# 计划\n1. 导出",
+				lastAgentMessageText: "导出做完了，下一步导入。",
+			},
+		});
 		expect(result.mainSessionContinuation).toBe("fresh_session");
 		expect(result.sessions["task-b"]).toBeUndefined();
 		expect(result.freshMainSessionHandover).toEqual({
 			phaseGoalText: "做完 M2",
 			recentProgressTexts: ["实现了导出（已完成）"],
 			untransferredItemTexts: [expect.stringContaining("调研")],
+			planText: "# 计划\n1. 导出",
+			lastAgentMessageText: "导出做完了，下一步导入。",
 		});
+		// 属于别的会话的材料（例如交接前的主会话）不用。
+		const mismatched = build({
+			importedNativeConversations: [importedSide],
+			mainSessionFallbackHandoverMaterial: {
+				sourceTaskConversationSessionId: sideSessionId,
+				planText: "别的会话的计划",
+				lastAgentMessageText: null,
+			},
+		});
+		expect(mismatched.freshMainSessionHandover).toMatchObject({ planText: null, lastAgentMessageText: null });
 		// 侧会话的回报目标原本是主会话：主会话没导入，仍改指本机主会话（卡片 ID）。
 		expect(
 			result.sessions[sideSessionId]?.taskConversationSessionMetadata?.defaultReportTargetTaskConversationSessionId,
@@ -434,6 +457,8 @@ describe("认领来的任务启动时追加的说明", () => {
 					phaseGoalText: "做完 M2",
 					recentProgressTexts: ["实现了导出（已完成）"],
 					untransferredItemTexts: [],
+					planText: "# 计划\n1. 导出",
+					lastAgentMessageText: "导出做完了。",
 				},
 			},
 			commandPrefix: "kanban",
@@ -442,5 +467,180 @@ describe("认领来的任务启动时追加的说明", () => {
 		expect(fresh).toContain("不要从头重做");
 		expect(fresh).toContain("来源会话的阶段目标：做完 M2");
 		expect(fresh).toContain("最近的进展：实现了导出（已完成）");
+		expect(fresh).toContain("<source-session-plan>\n# 计划\n1. 导出\n</source-session-plan>");
+		expect(fresh).toContain(
+			"<source-session-last-agent-message>\n导出做完了。\n</source-session-last-agent-message>",
+		);
+		expect(fresh).toContain("可能已过时");
+	});
+});
+
+describe("主会话 fallback 时交给新会话的计划正文与最后一条回复", () => {
+	it("超长时保留开头与结尾，中间标明省略了多少，总长不超上限", () => {
+		const text = `${"头".repeat(100)}${"中".repeat(1000)}${"尾".repeat(100)}`;
+		const truncated = truncatePeerTaskFallbackHandoverText(text, 300);
+		expect(truncated.length).toBeLessThanOrEqual(300);
+		expect(truncated.startsWith("头".repeat(100))).toBe(true);
+		expect(truncated.endsWith("尾".repeat(100))).toBe(true);
+		expect(truncated).toMatch(/中间省略 \d+ 字/u);
+		expect(truncatePeerTaskFallbackHandoverText("  短文本  ", 300)).toBe("短文本");
+	});
+
+	it("未确认的计划文件只认 Claude 计划目录或来源工作树里、不是任务需求引用的那几份，取最新的、不跟软链；超大文件保留头尾；与最后回复重复时不带", async () => {
+		const { path: directory, cleanup } = createTempDir("fallback-handover-plan-selection-");
+		try {
+			const claudeConfig = join(directory, "claude-config");
+			const worktree = join(directory, "worktree");
+			const elsewhere = join(directory, "other-project", ".plan");
+			await mkdir(join(claudeConfig, "plans"), { recursive: true });
+			await mkdir(join(worktree, ".plan"), { recursive: true });
+			await mkdir(elsewhere, { recursive: true });
+			vi.stubEnv("CLAUDE_CONFIG_DIR", claudeConfig);
+			const olderPlan = join(claudeConfig, "plans", "older.md");
+			const newerPlan = join(worktree, ".plan", "newer.md");
+			const referencedInPrompt = join(worktree, ".plan", "reference.md");
+			const unrelated = join(elsewhere, "unrelated.md");
+			const linked = join(claudeConfig, "plans", "linked.md");
+			await writeFile(olderPlan, "较早的计划");
+			await writeFile(newerPlan, "较新的计划");
+			await writeFile(referencedInPrompt, "需求里引用的参考文档");
+			await writeFile(unrelated, "别的项目的计划");
+			await symlink(unrelated, linked);
+			const old = new Date("2026-01-01T00:00:00Z");
+			await utimes(olderPlan, old, old);
+			const newest = new Date("2026-03-01T00:00:00Z");
+			await utimes(referencedInPrompt, newest, newest);
+			await utimes(unrelated, newest, newest);
+			const material = (paths: string[], lastAgentMessage: string | null) => async () => ({
+				taskTitle: "t",
+				taskPrompt: "p",
+				sourceTaskConversationSessionId: "task-a",
+				sourceAgentId: "claude",
+				sourceNativeConversationSessionId: null,
+				workspacePath: worktree,
+				currentWorkPhaseGoal: null,
+				planReferences: paths.map((absolutePath) => ({
+					absolutePath,
+					approvalStatus: "unconfirmed" as const,
+					evidenceDescription: "",
+				})),
+				transcriptReferences: [],
+				lastAgentMessage: lastAgentMessage ? { text: lastAgentMessage, sourceReference: "r" } : null,
+				workspaceGitStatus: null,
+				workspaceHeadCommit: null,
+				missingMaterialDescriptions: [],
+				userContextNotes: "",
+			});
+			const card = {
+				id: "task-a",
+				title: "t",
+				prompt: "参考 .plan/reference.md",
+				startInPlanMode: false,
+				baseRef: "main",
+				createdAt: 1,
+				updatedAt: 1,
+			};
+			const summary = { taskId: "task-a", agentId: "claude" } as RuntimeTaskSessionSummary;
+			const collect = (paths: string[], lastAgentMessage: string | null = "回复") =>
+				collectPeerTaskMainSessionFallbackHandoverMaterial({
+					workspaceId: "ws",
+					card,
+					mainSessionSummary: summary,
+					workspacePath: worktree,
+					collectMaterial: material(paths, lastAgentMessage),
+				});
+			expect((await collect([olderPlan, newerPlan, referencedInPrompt, unrelated, linked]))?.planText).toBe(
+				"较新的计划",
+			);
+			expect((await collect([unrelated, linked]))?.planText).toBeNull();
+			// 最后一条回复已经带着计划时只交回复。
+			expect(await collect([newerPlan], "结论：\n较新的计划\n就这样")).toMatchObject({
+				planText: null,
+				lastAgentMessageText: "结论：\n较新的计划\n就这样",
+			});
+			// 超大的计划文件读开头与结尾，结尾的进度不丢。
+			const large = join(worktree, ".plan", "large.md");
+			await writeFile(large, `开头${"中".repeat(200_000)}结尾的下一步`);
+			const largePlan = (await collect([large]))?.planText ?? "";
+			expect(largePlan.startsWith("开头")).toBe(true);
+			expect(largePlan.endsWith("结尾的下一步")).toBe(true);
+		} finally {
+			cleanup();
+		}
+	});
+
+	it("已批准的计划文件优先于内嵌计划；两样都取不到时不带材料", async () => {
+		const { path: directory, cleanup } = createTempDir("fallback-handover-material-");
+		try {
+			const planPath = join(directory, "plan.md");
+			await writeFile(planPath, "# 已批准的计划\n");
+			const baseMaterial = {
+				taskTitle: "t",
+				taskPrompt: "p",
+				sourceTaskConversationSessionId: "task-a",
+				sourceAgentId: "claude",
+				sourceNativeConversationSessionId: "n",
+				workspacePath: directory,
+				currentWorkPhaseGoal: null,
+				transcriptReferences: [],
+				workspaceGitStatus: null,
+				workspaceHeadCommit: null,
+				missingMaterialDescriptions: [],
+				userContextNotes: "",
+			};
+			const card = {
+				id: "task-a",
+				title: "t",
+				prompt: "p",
+				startInPlanMode: false,
+				baseRef: "main",
+				createdAt: 1,
+				updatedAt: 1,
+			};
+			const summary = { taskId: "task-a", agentId: "claude" } as RuntimeTaskSessionSummary;
+			const collected = await collectPeerTaskMainSessionFallbackHandoverMaterial({
+				workspaceId: "ws",
+				card,
+				mainSessionSummary: summary,
+				workspacePath: directory,
+				collectMaterial: async () => ({
+					...baseMaterial,
+					planReferences: [
+						{ absolutePath: join(directory, "missing.md"), approvalStatus: "approved", evidenceDescription: "" },
+						{ absolutePath: planPath, approvalStatus: "approved", evidenceDescription: "" },
+					],
+					embeddedPlanReferences: [{ text: "内嵌计划", sourceReference: "r", approvalStatus: "unconfirmed" }],
+					lastAgentMessage: { text: "最后一条回复", sourceReference: "r" },
+				}),
+			});
+			expect(collected).toEqual({
+				sourceTaskConversationSessionId: "task-a",
+				planText: "# 已批准的计划",
+				lastAgentMessageText: "最后一条回复",
+			});
+			const embedded = await collectPeerTaskMainSessionFallbackHandoverMaterial({
+				workspaceId: "ws",
+				card,
+				mainSessionSummary: summary,
+				workspacePath: directory,
+				collectMaterial: async () => ({
+					...baseMaterial,
+					planReferences: [],
+					embeddedPlanReferences: [{ text: "内嵌计划", sourceReference: "r", approvalStatus: "unconfirmed" }],
+					lastAgentMessage: null,
+				}),
+			});
+			expect(embedded).toMatchObject({ planText: "内嵌计划", lastAgentMessageText: null });
+			const nothing = await collectPeerTaskMainSessionFallbackHandoverMaterial({
+				workspaceId: "ws",
+				card,
+				mainSessionSummary: summary,
+				workspacePath: directory,
+				collectMaterial: async () => ({ ...baseMaterial, planReferences: [], lastAgentMessage: null }),
+			});
+			expect(nothing).toBeNull();
+		} finally {
+			cleanup();
+		}
 	});
 });

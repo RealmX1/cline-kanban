@@ -15,9 +15,12 @@ import {
 import type {
 	PeerTaskClaimInitiator,
 	RuntimeTaskPeerInstanceOwnershipTransfer,
+	TaskCopiedFromPeerInstanceSourceReconciliation,
 } from "../../core/peer-task-claim-contract";
 import {
+	isPeerTaskClaimRecordAwaitingCopyReconciliation,
 	isPeerTaskClaimRecordSettled,
+	type PeerTaskClaimCopyReconciliation,
 	type PeerTaskClaimInitiatorLedgerActorEnvelope,
 	type PeerTaskClaimPreviewResponse,
 	type PeerTaskClaimRecord,
@@ -28,6 +31,8 @@ import {
 } from "../../core/peer-task-claim-local-contract";
 import {
 	MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES,
+	type PeerTaskReleaseCancelResponse,
+	type PeerTaskReleaseCommitResponse,
 	type PeerTaskReleaseNotice,
 	type PeerTaskReleaseStatus,
 } from "../../core/peer-task-claim-protocol-contract";
@@ -57,6 +62,7 @@ import {
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../../state/workspace-task-execution-fence-registries";
+import { withTaskClosureLifecycleLocks } from "../../task-closure/task-closure-operation-store";
 import type { RuntimeAppRouter } from "../../trpc/app-router";
 import { runGit } from "../../workspace/git-utils";
 import {
@@ -76,6 +82,11 @@ import {
 	type PeerKanbanInstanceIngressEndpoint,
 } from "../peer-kanban-instance-ingress-outbound-client";
 import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
+import {
+	MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
+	type PeerTaskMainSessionFallbackHandoverMaterial,
+	peerTaskMainSessionFallbackHandoverMaterialSchema,
+} from "../peer-task-native-conversation/peer-task-main-session-fallback-handover-material";
 import {
 	buildPeerTaskImportedSessionSummaries,
 	type ImportedPeerTaskNativeConversation,
@@ -125,6 +136,15 @@ const COMMIT_FORBIDDEN_RECONCILIATION_DELAY_MS = 11 * 60 * 1000;
 const BLOB_READ_TIMEOUT_MS = 60_000;
 const SIDE_STORE_IMPORT_ATTEMPT_LIMIT = 3;
 const SIDE_STORE_IMPORT_RETRY_DELAY_MS = 1_000;
+// 复制为独立新任务之后与来源对账的间隔：按退避从 1 分钟起、最长 5 分钟。来源的租约是 10 分钟（来源重启后从重启时刻
+// 重新计时），最长间隔必须明显短于它：来源一恢复，本机在租约到期之前就能查到它，查询本身也为它续租。
+const DEFAULT_COPY_RECONCILIATION_INITIAL_DELAY_MS = 60_000;
+const DEFAULT_COPY_RECONCILIATION_MAXIMUM_DELAY_MS = 5 * 60_000;
+// 来源连续几次找不到这次认领才停止对账；补发 commit 连续几次被来源报错才停止（停止后不再续租，来源的冻结随租约到期解除）。
+const COPY_RECONCILIATION_NOT_FOUND_LIMIT = 3;
+const COPY_RECONCILIATION_COMMIT_FAILURE_LIMIT = 5;
+// 补发 commit 时持有本机这张卡的 closure 锁（挡住结案、再次迁出与删除），请求要有较短的时限。
+const COPY_RECONCILIATION_REQUEST_TIMEOUT_MS = 20_000;
 
 const PERMISSION_MODE_RANK: Record<RuntimeTaskAgentPermissionMode, number> = {
 	ask_for_every_tool_use: 0,
@@ -186,6 +206,9 @@ export interface PeerTaskClaimServiceDependencies {
 	importExploratoryFindingsFromPeerInstanceClaim?: PeerInstanceClaimExploratoryFindingsImporter;
 	// 测试注入：缺省导入全部附属存储。
 	sideStoreTransfers?: PeerTaskSideStoreTransfer[];
+	// 测试注入：复制之后与来源对账的退避（缺省 1 分钟起、最长 5 分钟）。
+	copyReconciliationInitialDelayMs?: number;
+	copyReconciliationMaximumDelayMs?: number;
 }
 
 export class PeerTaskClaimRequestError extends Error {}
@@ -205,6 +228,11 @@ class PeerTaskClaimMaterializationError extends Error {}
 class PeerTaskClaimSourceAccessRevokedError extends Error {}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.());
+
+// 后台作业要接着做的记录：认领还没结束，或者复制之后还在与来源对账。
+function peerTaskClaimRecordNeedsJob(record: PeerTaskClaimRecord): boolean {
+	return !isPeerTaskClaimRecordSettled(record) || isPeerTaskClaimRecordAwaitingCopyReconciliation(record);
+}
 
 function normalizeRemoteUrlForMatching(url: string): string {
 	return url
@@ -228,9 +256,33 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	const revocationGenerationByPeerInstanceId = new Map<string, number>();
 	// 每条作业开始时看到的撤权代次：进入 commit_sent 之前与当前代次比较，作业期间任何地方观察到的撤权都算数。
 	const revocationGenerationAtJobStartByClaimId = new Map<string, number>();
-	const resumeTimersByClaimId = new Map<string, NodeJS.Timeout>();
+	const resumeTimersByClaimId = new Map<string, { timer: NodeJS.Timeout; dueAtEpochMs: number }>();
+	const copyReconciliationInitialDelayMs =
+		deps.copyReconciliationInitialDelayMs ?? DEFAULT_COPY_RECONCILIATION_INITIAL_DELAY_MS;
+	const copyReconciliationMaximumDelayMs =
+		deps.copyReconciliationMaximumDelayMs ?? DEFAULT_COPY_RECONCILIATION_MAXIMUM_DELAY_MS;
+	// 复制之后对账的当前退避与补发 commit 的连续失败次数（只在内存：runtime 重启后从头计）。
+	const copyReconciliationDelayByClaimId = new Map<string, number>();
+	const copyReconciliationCommitFailuresByClaimId = new Map<string, number>();
 	let closed = false;
 	let stopListeningForRevocations: (() => void) | null = null;
+	// 作业循环里的退避与轮询睡眠：关闭时立即叫醒，不让 runtime 退出等一整个退避周期。
+	const wakeSleepingJobs = new Set<() => void>();
+	const sleepUnlessClosed = (ms: number) =>
+		new Promise<void>((resolveSleep) => {
+			if (closed) {
+				resolveSleep();
+				return;
+			}
+			const wake = () => {
+				clearTimeout(timer);
+				wakeSleepingJobs.delete(wake);
+				resolveSleep();
+			};
+			const timer = setTimeout(wake, ms);
+			timer.unref?.();
+			wakeSleepingJobs.add(wake);
+		});
 
 	const intentFor = (kind: string) =>
 		buildTaskMutationIntentForKanbanRuntimeSystemComponent(kind, KANBAN_RUNTIME_SYSTEM_COMPONENT_NAME);
@@ -296,6 +348,21 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		claimInitiator: record.claimInitiator,
 		lastChangedAtEpochMs: now(),
 		...(record.sessionImport ? { mainSessionContinuation: record.sessionImport.mainSessionContinuation } : {}),
+	});
+
+	const copiedTransferOf = (
+		record: PeerTaskClaimRecord,
+		sourceReconciliation: TaskCopiedFromPeerInstanceSourceReconciliation | null,
+	): RuntimeTaskPeerInstanceOwnershipTransfer => ({
+		role: "copied_from_peer_instance_without_release_evidence",
+		claimId: record.claimId,
+		sourcePeerInstance: record.sourcePeerInstance,
+		sourceTask: record.sourceTask,
+		claimInitiator: record.claimInitiator,
+		copiedAtEpochMs: record.copyAsIndependentTaskRequest?.requestedAtEpochMs ?? now(),
+		lastChangedAtEpochMs: now(),
+		...(record.sessionImport ? { mainSessionContinuation: record.sessionImport.mainSessionContinuation } : {}),
+		...(sourceReconciliation ? { sourceReconciliation } : {}),
 	});
 
 	// ── 本机物化的清理（丢弃）────────────────────────────────────────────────────────
@@ -748,6 +815,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		targetWorktreePath: string;
 		importedNativeConversations: ImportedPeerTaskNativeConversation[];
 		failureReasonBySessionId: Map<string, string>;
+		mainSessionFallbackHandoverMaterial: PeerTaskMainSessionFallbackHandoverMaterial | null;
 		targetDefault: RuntimeTaskAgentPermissionMode;
 		notices: PeerTaskReleaseNotice[];
 	};
@@ -785,6 +853,20 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			worktreeMode: "branch",
 		});
 		if (!pathInfo.exists) throw new Error("本机工作树不存在，无法导入会话。");
+		// 主会话 fallback 时交给新会话的计划正文与最后一条回复（旧版来源不带；读不出来就不带，不拦导入）。
+		const fallbackMaterialBlob = manifest.blobs.find(
+			(blob) => blob.kind === "side_store_snapshot" && blob.label === MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
+		);
+		const mainSessionFallbackHandoverMaterial = fallbackMaterialBlob
+			? await readPeerTaskClaimMaterialBlob(record.claimId, fallbackMaterialBlob.sha256)
+					.then((bytes) => {
+						const parsed = peerTaskMainSessionFallbackHandoverMaterialSchema.safeParse(
+							JSON.parse(bytes.toString("utf8")),
+						);
+						return parsed.success ? parsed.data : null;
+					})
+					.catch(() => null)
+			: null;
 		const failureReasonBySessionId = new Map<string, string>();
 		for (const notice of manifest.notices)
 			if (notice.taskConversationSessionId)
@@ -835,6 +917,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			targetWorktreePath: pathInfo.path,
 			importedNativeConversations,
 			failureReasonBySessionId,
+			mainSessionFallbackHandoverMaterial,
 			targetDefault: resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
 				(await loadRuntimeConfig(record.target.workspacePath)).agentAutonomousModeEnabled,
 			),
@@ -870,6 +953,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 								targetWorktreePath: prepared.targetWorktreePath,
 								importedNativeConversations: prepared.importedNativeConversations,
 								nativeConversationFailureReasonBySessionId: prepared.failureReasonBySessionId,
+								mainSessionFallbackHandoverMaterial: prepared.mainSessionFallbackHandoverMaterial,
 								isSessionIdOccupiedByAnotherTask: (sessionId) => {
 									const existing = state.sessions[sessionId];
 									return Boolean(
@@ -1120,8 +1204,30 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		if (activated) await acknowledgeSource(activated);
 	};
 
+	// 确认只在本机确实有这张已激活的认领卡时才发：确认之后来源会清理材料副本（bundle、快照），本机找不到卡时那份副本
+	// 是恢复的唯一依据，不能让来源删掉（激活或对账时写卡失败、之后又被启动恢复补发的，都在这里拦住）。
+	const isClaimedTargetCardActiveOnBoard = async (record: PeerTaskClaimRecord) => {
+		const board = await loadWorkspaceBoardById(record.target.workspaceId).catch(() => null);
+		const card = board?.columns
+			.flatMap((column) => column.cards)
+			.find((candidate) => candidate.id === record.reservedTargetTaskId);
+		const transfer = card?.taskPeerInstanceOwnershipTransfer;
+		return (
+			card?.createdAt === record.targetTaskIncarnationCreatedAtEpochMs &&
+			transfer?.role === "claimed_from_peer_instance" &&
+			transfer.claimId === record.claimId &&
+			transfer.phase === "active"
+		);
+	};
+
 	const acknowledgeSource = async (record: PeerTaskClaimRecord) => {
 		try {
+			if (!(await isClaimedTargetCardActiveOnBoard(record))) {
+				deps.warn(
+					`[peer-task-claim] 本机没有已激活的认领卡，不向来源确认（来源保留材料副本）claim=${record.claimId}`,
+				);
+				return;
+			}
 			const client = await sourceClientOf(record);
 			await client.taskPeerRelease.acknowledge.mutate({ claimId: record.claimId });
 			await update(record.claimId, () => ({ sourceAcknowledgedAtEpochMs: now() }));
@@ -1132,6 +1238,396 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	};
 
 	const observeSourceStatus = (status: PeerTaskReleaseStatus | undefined) => status ?? null;
+
+	// 向来源提交回读证据（认领作业的 commit_sent 与复制之后的对账共用）。来源在锁内核对证据，并重算自己的工作树与附属存储，
+	// 确认冻结之后没被改动（I2）；同一份证据重发得到同样的结果。
+	const sendCommitToSource = async (
+		record: PeerTaskClaimRecord,
+		requestTimeoutMs?: number,
+	): Promise<PeerTaskReleaseCommitResponse> => {
+		if (!record.readbackEvidence || record.targetTaskIncarnationCreatedAtEpochMs === null)
+			throw new Error("认领记录缺少回读证据。");
+		const client = await sourceClientOf(record, requestTimeoutMs);
+		return await client.taskPeerRelease.commit.mutate({
+			claimId: record.claimId,
+			readbackEvidence: record.readbackEvidence,
+			claimedTaskOnPeerInstance: {
+				workspaceId: record.target.workspaceId,
+				taskId: record.reservedTargetTaskId,
+				taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+			},
+		});
+	};
+
+	// ── 复制之后与来源的对账 ─────────────────────────────────────────────────────────
+	// 复制只在本机已物化（来源已冻结：来源卡被围栏、会话已停，本机有完整材料与回读证据）之后才允许。复制之后本机卡照常
+	// 执行，作业在后台继续查来源，重连时按来源的状态收口，不让两边无声地各走各的：
+	// - 来源仍冻结：补发 commit。来源在锁内确认冻结之后没被改动才写 released，本机卡随即转为正常认领（这就是用户本来
+	//   要的认领；本机卡的工作树与会话不动，来源核对的只是它自己的那一份）。
+	// - 来源已经 released（commit 在复制之前就生效了，只是应答丢了）：同样转为正常认领。
+	// - 来源已中止（所属用户取消、租约过期、撤销 grant、冻结之后改过）或拒绝补发的 commit：标记分叉，两边各自可能有新工作。
+	// - 来源找不到这次认领（连续几次）、拒绝访问、配对已删除，或本机这张卡已删除、再次迁走：停止对账。
+	// - 来源不可达：继续等，按退避查（查询本身为来源续租）。
+	// 每一轮的结果是下一轮的延迟；null 表示对账已收口。任何错误都在这里处理完，不落到认领作业的错误处理（那里会丢弃物化）。
+
+	const nextCopyReconciliationDelay = (claimId: string) => {
+		const previous = copyReconciliationDelayByClaimId.get(claimId);
+		const delayMs =
+			previous === undefined
+				? copyReconciliationInitialDelayMs
+				: Math.min(previous * 2, copyReconciliationMaximumDelayMs);
+		copyReconciliationDelayByClaimId.set(claimId, delayMs);
+		return delayMs;
+	};
+
+	const forgetCopyReconciliationProgress = (claimId: string) => {
+		copyReconciliationDelayByClaimId.delete(claimId);
+		copyReconciliationCommitFailuresByClaimId.delete(claimId);
+	};
+
+	const updateCopyReconciliation = async (
+		claimId: string,
+		patch: (current: PeerTaskClaimCopyReconciliation) => Partial<PeerTaskClaimCopyReconciliation>,
+		recordPatch: Partial<PeerTaskClaimRecord> = {},
+	) =>
+		await update(claimId, (latest) =>
+			latest.copyReconciliation
+				? {
+						...recordPatch,
+						copyReconciliation: { ...latest.copyReconciliation, ...patch(latest.copyReconciliation) },
+					}
+				: recordPatch,
+		);
+
+	const keepWatchingSource = async (
+		record: PeerTaskClaimRecord,
+		observation: {
+			lastObservedSourcePhase: PeerTaskClaimCopyReconciliation["lastObservedSourcePhase"];
+			message: string | null;
+			consecutiveNotFoundCount?: number;
+		},
+		delayMs = nextCopyReconciliationDelay(record.claimId),
+	): Promise<number> => {
+		await updateCopyReconciliation(record.claimId, () => ({
+			lastCheckedAtEpochMs: now(),
+			nextCheckAtEpochMs: now() + delayMs,
+			consecutiveNotFoundCount: observation.consecutiveNotFoundCount ?? 0,
+			lastObservedSourcePhase: observation.lastObservedSourcePhase,
+			message: observation.message,
+		}));
+		return delayMs;
+	};
+
+	// 分叉或停止：记录与卡片都写上（卡片只在仍是这次复制时写；写不上只告警，记录照样收口）。
+	const settleCopyReconciliation = async (
+		record: PeerTaskClaimRecord,
+		state: "diverged" | "stopped",
+		message: string,
+		options: { sourceAbortReason?: string | null; writeCard: boolean },
+	): Promise<null> => {
+		if (options.writeCard && record.targetTaskIncarnationCreatedAtEpochMs !== null)
+			await writeTaskCardPeerInstanceOwnershipTransfer({
+				workspaceId: record.target.workspaceId,
+				workspacePath: record.target.workspacePath,
+				taskId: record.reservedTargetTaskId,
+				taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+				expectedClaimIdBeforeWrite: record.claimId,
+				expectedRoleBeforeWrite: "copied_from_peer_instance_without_release_evidence",
+				nextTransfer: copiedTransferOf(record, {
+					state,
+					changedAtEpochMs: now(),
+					message,
+					sourceAbortReason: options.sourceAbortReason ?? null,
+				}),
+				intent: intentFor("peer_instance_task_claim_copy_reconciliation_settled"),
+			}).catch((error: unknown) =>
+				deps.warn(`[peer-task-claim] 对账结果没能写到本机卡上 claim=${record.claimId} ${String(error)}`),
+			);
+		await updateCopyReconciliation(
+			record.claimId,
+			() => ({ state, lastCheckedAtEpochMs: now(), nextCheckAtEpochMs: null, message, settledAtEpochMs: now() }),
+			{ custodianRuntimeProcessInstanceId: null },
+		);
+		forgetCopyReconciliationProgress(record.claimId);
+		broadcastTarget(record);
+		return null;
+	};
+
+	// 来源确认迁出：复制卡转为正常认领。会话与附属存储在复制时已经导入，创始来源导入事件也已按同一幂等键写过。
+	// 卡已经是转好的认领卡（上次写卡之后、记录收口之前进程退出）时不再写卡，只把记录收口。
+	const upgradeCopiedClaimAfterSourceRelease = async (record: PeerTaskClaimRecord): Promise<null> => {
+		let cardMessage: string | null = null;
+		if (record.targetTaskIncarnationCreatedAtEpochMs === null) cardMessage = "认领记录缺少本机卡的代次，卡上没改动。";
+		else if (!(await isClaimedTargetCardActiveOnBoard(record)))
+			try {
+				await writeTaskCardPeerInstanceOwnershipTransfer({
+					workspaceId: record.target.workspaceId,
+					workspacePath: record.target.workspacePath,
+					taskId: record.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+					expectedClaimIdBeforeWrite: record.claimId,
+					expectedRoleBeforeWrite: "copied_from_peer_instance_without_release_evidence",
+					nextTransfer: transferOf(record, "active"),
+					intent: intentFor("peer_instance_task_claim_reconciled_after_copy"),
+				});
+			} catch (error) {
+				// 来源已经迁出，执行归属在本机：卡写不上只如实记下，不回头；也不向来源确认（来源保留材料副本，供人工处理）。
+				cardMessage = `来源已确认迁出，但本机这张卡已删除或在对账期间被改动，卡上没改成正常认领，需要人工处理：${error instanceof Error ? error.message : String(error)}`;
+				deps.warn(`[peer-task-claim] ${cardMessage} claim=${record.claimId}`);
+			}
+		const upgraded = await updateCopyReconciliation(
+			record.claimId,
+			() => ({
+				state: "upgraded_to_claim",
+				lastCheckedAtEpochMs: now(),
+				nextCheckAtEpochMs: null,
+				lastObservedSourcePhase: "released",
+				message: cardMessage,
+				settledAtEpochMs: now(),
+			}),
+			{
+				phase: "active",
+				sourceObservedPhase: "released",
+				activatedAtEpochMs: now(),
+				outcome: {
+					code: "reconciled_after_copy",
+					message: cardMessage ?? "与来源重连后确认来源已迁出：复制出来的卡转为正常认领。",
+				},
+				lastError: null,
+				custodianRuntimeProcessInstanceId: null,
+			},
+		);
+		forgetCopyReconciliationProgress(record.claimId);
+		broadcastTarget(record);
+		// 确认只是让来源可以清理材料副本：不等它，没确认上的由启动恢复再发（卡不在时不发，见 acknowledgeSource）。
+		if (upgraded) void acknowledgeSource(upgraded);
+		return null;
+	};
+
+	// 本机这张卡还是不是这次复制出来的、可以接着对账的卡。在 Done 列（已结案）的照样是：在本机做完的任务正该让来源
+	// 变成已迁出，不能让来源上的旧卡重新可执行。already_upgraded：上次已把卡转为认领、记录还没收口。
+	const inspectCopiedTargetCard = async (
+		record: PeerTaskClaimRecord,
+	): Promise<"ours" | "already_upgraded" | "missing" | "changed"> => {
+		const board = await loadWorkspaceBoardById(record.target.workspaceId);
+		const card = board.columns
+			.flatMap((column) => column.cards)
+			.find(
+				(candidate) =>
+					candidate.id === record.reservedTargetTaskId &&
+					candidate.createdAt === record.targetTaskIncarnationCreatedAtEpochMs,
+			);
+		if (!card) return "missing";
+		const transfer = card.taskPeerInstanceOwnershipTransfer;
+		if (transfer?.claimId !== record.claimId) return "changed";
+		if (transfer.role === "copied_from_peer_instance_without_release_evidence") return "ours";
+		if (transfer.role === "claimed_from_peer_instance" && transfer.phase === "active") return "already_upgraded";
+		return "changed";
+	};
+
+	// 本机复制卡已从看板上删除：多半是不要这份副本、回来源上继续。请来源解除围栏（取消不到也无妨，不再续租后
+	// 来源的租约到期会自动解除）；来源恰好已经迁出的，记为转认领但需要人工处理（卡不在，不向来源确认）。
+	const stopReconciliationBecauseCopyIsGone = async (record: PeerTaskClaimRecord) => {
+		let cancelled: PeerTaskReleaseCancelResponse | null = null;
+		try {
+			const client = await sourceClientOf(record, COPY_RECONCILIATION_REQUEST_TIMEOUT_MS);
+			cancelled = await client.taskPeerRelease.cancel.mutate({ claimId: record.claimId });
+		} catch {
+			cancelled = null;
+		}
+		if (cancelled?.outcome === "already_released") return await upgradeCopiedClaimAfterSourceRelease(record);
+		return await settleCopyReconciliation(
+			record,
+			"stopped",
+			cancelled?.outcome === "aborted"
+				? "本机复制卡已删除，已请来源解除围栏，来源上的卡可以继续执行。"
+				: "本机复制卡已删除，停止对账；来源的租约到期后会自动解除围栏。",
+			{ writeCard: false },
+		);
+	};
+
+	// 对账开头（以及补发 commit 之前在锁内再一次）看本机卡：不是这次复制的卡了就收口；settled 为 false 时可以继续。
+	const settleUnlessCopiedTargetCardIsStillOurs = async (
+		record: PeerTaskClaimRecord,
+	): Promise<{ settled: true; nextDelayMs: number | null } | { settled: false }> => {
+		const card = await inspectCopiedTargetCard(record);
+		if (card === "ours") return { settled: false };
+		if (card === "already_upgraded")
+			return { settled: true, nextDelayMs: await upgradeCopiedClaimAfterSourceRelease(record) };
+		if (card === "missing") return { settled: true, nextDelayMs: await stopReconciliationBecauseCopyIsGone(record) };
+		return {
+			settled: true,
+			nextDelayMs: await settleCopyReconciliation(
+				record,
+				"stopped",
+				"本机这张卡已被再次迁走或被别的认领改动，停止对账；来源的租约到期后会自动解除围栏。",
+				{ writeCard: false },
+			),
+		};
+	};
+
+	const observeSourceCannotFindCopiedClaim = async (record: PeerTaskClaimRecord, sourceMessage: string | null) => {
+		const count = (record.copyReconciliation?.consecutiveNotFoundCount ?? 0) + 1;
+		if (count >= COPY_RECONCILIATION_NOT_FOUND_LIMIT) {
+			await updateCopyReconciliation(record.claimId, () => ({ consecutiveNotFoundCount: count }));
+			return await settleCopyReconciliation(
+				record,
+				"stopped",
+				`来源连续 ${count} 次找不到这次认领（来源的数据可能已丢失，或已经换了实例），停止对账；两边的卡各自独立。`,
+				{ writeCard: true },
+			);
+		}
+		return await keepWatchingSource(record, {
+			lastObservedSourcePhase: "unknown",
+			message: `来源暂时找不到这次认领${sourceMessage ? `（${sourceMessage}）` : ""}，稍后再查。`,
+			consecutiveNotFoundCount: count,
+		});
+	};
+
+	const handleCopyReconciliationRequestFailure = async (
+		record: PeerTaskClaimRecord,
+		error: unknown,
+		during: "status" | "commit",
+	): Promise<number | null> => {
+		const message = error instanceof Error ? error.message : String(error);
+		if (error instanceof PeerTaskClaimSourceAccessRevokedError)
+			return await settleCopyReconciliation(record, "stopped", `无法再对账：${message}`, { writeCard: true });
+		const classification = classifyPeerKanbanInstanceIngressRequestFailure(error);
+		if (classification.kind === "access_denied")
+			return await settleCopyReconciliation(
+				record,
+				"stopped",
+				"来源拒绝访问，无法再对账（来源撤销授权时会同时中止迁出，两边的卡多半已各自独立）。",
+				{ writeCard: true },
+			);
+		const httpCode =
+			typeof error === "object" && error !== null && "data" in error
+				? (error as { data?: { code?: unknown } | null }).data?.code
+				: undefined;
+		if (httpCode === "FORBIDDEN") {
+			if (during === "status")
+				return await settleCopyReconciliation(record, "stopped", `来源不再允许本机读取迁出状态：${message}`, {
+					writeCard: true,
+				});
+			// 降到只读：提交不了。这一段时间不再续租，来源的冻结随租约到期解除；之后再查，届时多半已中止（分叉）。
+			return await keepWatchingSource(
+				record,
+				{
+					lastObservedSourcePhase: "frozen",
+					message: `来源降低了访问档位（补发 commit 需要 operate）：${message}。等来源的租约到期后再查。`,
+				},
+				COMMIT_FORBIDDEN_RECONCILIATION_DELAY_MS,
+			);
+		}
+		if (classification.kind === "unreachable")
+			return await keepWatchingSource(record, {
+				lastObservedSourcePhase: "unreachable",
+				message: classification.message,
+			});
+		// 来源按请求报错：查询失败照样等；补发 commit 连续报错到上限就停下，不再续租，让来源的冻结随租约到期解除。
+		if (during === "commit") {
+			const failures = (copyReconciliationCommitFailuresByClaimId.get(record.claimId) ?? 0) + 1;
+			copyReconciliationCommitFailuresByClaimId.set(record.claimId, failures);
+			if (failures >= COPY_RECONCILIATION_COMMIT_FAILURE_LIMIT)
+				return await settleCopyReconciliation(
+					record,
+					"stopped",
+					`补发 commit 连续 ${failures} 次被来源报错（${message}），停止对账；来源的租约到期后会自动解除围栏。`,
+					{ writeCard: true },
+				);
+		}
+		return await keepWatchingSource(record, { lastObservedSourcePhase: "unknown", message });
+	};
+
+	// 来源仍冻结：持有本机这张卡的 closure 锁补发 commit。锁挡住结案、再次迁出与删除；锁内再确认一次卡仍是这次复制，
+	// 来源确认迁出后在锁内把卡转为认领。锁只覆盖这一次请求，其余结果（中止、被拒后的取消）放到锁外处理。
+	const commitCopiedClaimWhileSourceFrozen = async (record: PeerTaskClaimRecord): Promise<number | null> => {
+		const locked = await withTaskClosureLifecycleLocks(
+			record.target.workspaceId,
+			[record.reservedTargetTaskId],
+			async (): Promise<
+				{ settled: true; nextDelayMs: number | null } | { response: PeerTaskReleaseCommitResponse }
+			> => {
+				const card = await settleUnlessCopiedTargetCardIsStillOurs(record);
+				if (card.settled) return card;
+				let response: PeerTaskReleaseCommitResponse;
+				try {
+					response = await sendCommitToSource(record, COPY_RECONCILIATION_REQUEST_TIMEOUT_MS);
+				} catch (error) {
+					return {
+						settled: true,
+						nextDelayMs: await handleCopyReconciliationRequestFailure(record, error, "commit"),
+					};
+				}
+				if (response.outcome === "released")
+					return { settled: true, nextDelayMs: await upgradeCopiedClaimAfterSourceRelease(record) };
+				return { response };
+			},
+		);
+		if ("settled" in locked) return locked.nextDelayMs;
+		const response = locked.response;
+		if (response.outcome === "aborted")
+			return await settleCopyReconciliation(
+				record,
+				"diverged",
+				`来源中止了迁出：${response.message ?? "冻结之后来源上改过这张卡"}。两边的卡各自可能有新工作，已分叉。`,
+				{
+					sourceAbortReason: response.status.found ? response.status.abortReason : null,
+					writeCard: true,
+				},
+			);
+		if (!response.status.found) return await observeSourceCannotFindCopiedClaim(record, response.message);
+		// 被拒（例如回读证据与冻结清单不符）：这份复制转不成认领。请来源中止迁出、解除围栏，两边各自独立。
+		try {
+			const client = await sourceClientOf(record, COPY_RECONCILIATION_REQUEST_TIMEOUT_MS);
+			const cancelled = await client.taskPeerRelease.cancel.mutate({ claimId: record.claimId });
+			if (cancelled.outcome === "already_released") return await upgradeCopiedClaimAfterSourceRelease(record);
+			if (cancelled.outcome === "not_found")
+				return await observeSourceCannotFindCopiedClaim(record, response.message);
+		} catch (error) {
+			return await handleCopyReconciliationRequestFailure(record, error, "commit");
+		}
+		return await settleCopyReconciliation(
+			record,
+			"diverged",
+			`来源拒绝了补发的 commit（${response.message ?? "原因未说明"}），已请来源中止迁出；两边的卡各自独立，已分叉。`,
+			{ sourceAbortReason: "cancelled_by_claiming_instance", writeCard: true },
+		);
+	};
+
+	const reconcileCopiedClaimWithSource = async (record: PeerTaskClaimRecord): Promise<number | null> => {
+		if (!isPeerTaskClaimRecordAwaitingCopyReconciliation(record)) return null;
+		try {
+			const card = await settleUnlessCopiedTargetCardIsStillOurs(record);
+			if (card.settled) return card.nextDelayMs;
+			let status: PeerTaskReleaseStatus | undefined;
+			try {
+				const client = await sourceClientOf(record, COPY_RECONCILIATION_REQUEST_TIMEOUT_MS);
+				status = (await client.taskPeerRelease.getStatus.query({ claimIds: [record.claimId] })).releases[0];
+			} catch (error) {
+				return await handleCopyReconciliationRequestFailure(record, error, "status");
+			}
+			if (!status?.found) return await observeSourceCannotFindCopiedClaim(record, null);
+			if (status.phase === "released") return await upgradeCopiedClaimAfterSourceRelease(record);
+			if (status.phase === "aborted")
+				return await settleCopyReconciliation(
+					record,
+					"diverged",
+					`来源已中止迁出：${status.abortMessage ?? "原因未说明"}。两边的卡各自可能有新工作，已分叉。`,
+					{ sourceAbortReason: status.abortReason, writeCard: true },
+				);
+			if (status.phase === "frozen") return await commitCopiedClaimWhileSourceFrozen(record);
+			// requested：复制只在来源冻结之后才允许，不该出现；照样等下一轮。
+			return await keepWatchingSource(record, {
+				lastObservedSourcePhase: status.phase,
+				message: "来源报告还没冻结完，稍后再查。",
+			});
+		} catch (error) {
+			// 本机读写失败（看板、记录）：下一轮再来，不收口。
+			deps.warn(`[peer-task-claim] 复制之后的对账失败 claim=${record.claimId} ${String(error)}`);
+			return nextCopyReconciliationDelay(record.claimId);
+		}
+	};
 
 	type StepResult = "continue" | "wait" | "retry" | "stop";
 
@@ -1150,6 +1646,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	};
 
 	const step = async (record: PeerTaskClaimRecord): Promise<StepResult> => {
+		if (record.phase === "copied_as_independent_task") {
+			// 复制之后的对账：每次只查一轮，下一轮按退避另排定时器（不在作业循环里长时间睡眠，关闭时能立即收尾）。
+			const nextDelayMs = await reconcileCopiedClaimWithSource(record);
+			if (nextDelayMs !== null) scheduleJobResume(record.claimId, nextDelayMs);
+			return "stop";
+		}
 		if (record.copyAsIndependentTaskRequest) {
 			await completeCopyAsIndependentTask(record);
 			return "stop";
@@ -1253,18 +1755,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				return "continue";
 			}
 			case "commit_sent": {
-				if (!record.readbackEvidence || record.targetTaskIncarnationCreatedAtEpochMs === null)
-					throw new Error("认领记录缺少回读证据。");
-				const client = await sourceClientOf(record);
-				const response = await client.taskPeerRelease.commit.mutate({
-					claimId: record.claimId,
-					readbackEvidence: record.readbackEvidence,
-					claimedTaskOnPeerInstance: {
-						workspaceId: record.target.workspaceId,
-						taskId: record.reservedTargetTaskId,
-						taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
-					},
-				});
+				const response = await sendCommitToSource(record);
 				if (response.outcome === "released") {
 					await activate(record);
 					return "stop";
@@ -1276,6 +1767,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				// 来源找不到这次认领：结果未知（I3）。commit 可能已经生效、只是应答丢了，不能当成中止去删本机物化。
 				if (!response.status.found) return await holdCommitOutcomeUnknown(record, response.message);
 				// 被拒：A 仍是 frozen（回读证据不符）或还没冻结完。先请 A 取消，确认中止后再清理本机。
+				// 客户端到这里才取：上面的确定结果不能因为此刻配对被删、取不到客户端而丢掉。
+				const client = await sourceClientOf(record);
 				const cancelled = await client.taskPeerRelease.cancel.mutate({ claimId: record.claimId });
 				if (cancelled.outcome === "already_released") {
 					await activate(record);
@@ -1399,26 +1892,28 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		}
 	};
 
-	const takeCustody = async (claimId: string): Promise<boolean> => {
+	const takeCustody = async (claimId: string): Promise<"taken" | "not_needed" | "held_by_another_process"> => {
 		const live = await readLiveRuntimeProcessInstanceIds().catch(() => new Set<string>());
 		return await mutatePeerTaskClaimRecord(claimId, (current) => {
-			if (!current || isPeerTaskClaimRecordSettled(current)) return { next: null, result: false };
+			if (!current || !peerTaskClaimRecordNeedsJob(current)) return { next: null, result: "not_needed" as const };
 			const custodian = current.custodianRuntimeProcessInstanceId;
 			if (custodian && custodian !== thisRuntimeProcessInstanceId && live.has(custodian))
-				return { next: null, result: false };
+				return { next: null, result: "held_by_another_process" as const };
 			return {
 				next: {
 					...current,
 					custodianRuntimeProcessInstanceId: thisRuntimeProcessInstanceId,
 					updatedAtEpochMs: now(),
 				},
-				result: true,
+				result: "taken" as const,
 			};
 		});
 	};
 
 	const runJob = async (claimId: string) => {
-		if (!(await takeCustody(claimId))) {
+		const custody = await takeCustody(claimId);
+		if (custody === "not_needed") return;
+		if (custody === "held_by_another_process") {
 			// 托管者看起来还活着：可能是共享数据根的另一个进程在跑，也可能是刚崩溃、心跳还在宽限期内。过一会儿再试，
 			// 不能只在启动时扫一次就放弃。
 			scheduleJobResume(claimId, CUSTODY_RETRY_DELAY_MS);
@@ -1439,7 +1934,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					const record = await readPeerTaskClaimRecord(claimId);
 					if (
 						!record ||
-						isPeerTaskClaimRecordSettled(record) ||
+						!peerTaskClaimRecordNeedsJob(record) ||
 						record.custodianRuntimeProcessInstanceId !== thisRuntimeProcessInstanceId
 					)
 						return "stop" as const;
@@ -1451,12 +1946,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				});
 				if (outcome === "stop") return;
 				if (outcome === "retry") {
-					await sleep(backoffMs);
+					await sleepUnlessClosed(backoffMs);
 					backoffMs = Math.min(backoffMs * 2, MAXIMUM_BACKOFF_MS);
 					continue;
 				}
 				backoffMs = 1_000;
-				if (outcome === "wait") await sleep(pollIntervalMs);
+				if (outcome === "wait") await sleepUnlessClosed(pollIntervalMs);
 			}
 		} finally {
 			clearInterval(heartbeat);
@@ -1464,25 +1959,44 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		}
 	};
 
+	// 同一条认领只留一个定时器，更早的取代更晚的：例如 commit 被降档后排了 11 分钟的恢复，之后用户复制，复制后的
+	// 第一轮对账要按自己的间隔来，不能被那个更晚的定时器吞掉。
 	function scheduleJobResume(claimId: string, delayMs: number) {
-		if (closed || resumeTimersByClaimId.has(claimId)) return;
+		if (closed) return;
+		const dueAtEpochMs = Date.now() + delayMs;
+		const existing = resumeTimersByClaimId.get(claimId);
+		if (existing) {
+			if (existing.dueAtEpochMs <= dueAtEpochMs) return;
+			clearTimeout(existing.timer);
+		}
 		const timer = setTimeout(() => {
 			resumeTimersByClaimId.delete(claimId);
 			void readPeerTaskClaimRecord(claimId)
 				.then((record) => {
-					if (record && !isPeerTaskClaimRecordSettled(record)) startJob(claimId);
+					if (record && peerTaskClaimRecordNeedsJob(record)) startJob(claimId);
 				})
 				.catch((error: unknown) => deps.warn(`[peer-task-claim] 恢复作业失败 claim=${claimId} ${String(error)}`));
 		}, delayMs);
 		timer.unref?.();
-		resumeTimersByClaimId.set(claimId, timer);
+		resumeTimersByClaimId.set(claimId, { timer, dueAtEpochMs });
 	}
 
+	// 作业还在跑（例如正在退避睡眠）时又被要求启动：记下来，等它退出后再跑一轮。否则复制之后排的对账定时器
+	// 恰好撞上还没退出的旧作业时会被吞掉，对账就再也不会开始。
+	const rerunRequestedClaimIds = new Set<string>();
+
 	const startJob = (claimId: string) => {
-		if (closed || jobsByClaimId.has(claimId)) return;
+		if (closed) return;
+		if (jobsByClaimId.has(claimId)) {
+			rerunRequestedClaimIds.add(claimId);
+			return;
+		}
 		const job = runJob(claimId)
 			.catch((error: unknown) => deps.warn(`[peer-task-claim] 作业异常 claim=${claimId} ${String(error)}`))
-			.finally(() => jobsByClaimId.delete(claimId));
+			.finally(() => {
+				jobsByClaimId.delete(claimId);
+				if (rerunRequestedClaimIds.delete(claimId)) startJob(claimId);
+			});
 		jobsByClaimId.set(claimId, job);
 	};
 
@@ -1564,7 +2078,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			for (const task of source.tasks)
 				for (const session of task.sessions)
 					if (session.agentId === "codex" && session.expectedContinuation === "native_resume")
-						session.reason = `${session.reason} 注意：两端 Codex 版本不同（来源 ${codexCliVersions.source}，本机 ${codexCliVersions.target}），数据库结构不同时这个会话会回落全新会话；可以先把两端升到同一版本。`;
+						session.reason = `${session.reason} 注意：两端 Codex 版本不同（来源 ${codexCliVersions.source}，本机 ${codexCliVersions.target}），数据库结构不同时这个会话会 fallback 成全新会话；可以先把两端升到同一版本。`;
 		return {
 			source,
 			codexCliVersions: { ...codexCliVersions, differ: codexVersionsDiffer },
@@ -1697,6 +2211,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					claimInitiatorLedgerActorEnvelope: ledgerActorEnvelope,
 					sourceTaskCreationOrigin: null,
 					creationOriginImportEventRecordedAtEpochMs: null,
+					copyReconciliation: null,
 				};
 				// 第一次发送之前先落盘 claimId 与预留的任务号。
 				await mutatePeerTaskClaimRecord(claimId, () => ({ next: record, result: undefined }));
@@ -1767,33 +2282,41 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			taskId: record.reservedTargetTaskId,
 			taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
 			expectedClaimIdBeforeWrite: record.claimId,
-			nextTransfer: {
-				role: "copied_from_peer_instance_without_release_evidence",
-				claimId: record.claimId,
-				sourcePeerInstance: record.sourcePeerInstance,
-				sourceTask: record.sourceTask,
-				claimInitiator: record.claimInitiator,
-				copiedAtEpochMs: request.requestedAtEpochMs,
-				lastChangedAtEpochMs: now(),
-				...(withContent.sessionImport
-					? { mainSessionContinuation: withContent.sessionImport.mainSessionContinuation }
-					: {}),
-			},
+			nextTransfer: copiedTransferOf(withContent, {
+				state: "watching",
+				changedAtEpochMs: now(),
+				message: null,
+				sourceAbortReason: null,
+			}),
 			intent: intentFor("peer_instance_task_claim_copied_without_source_release_evidence"),
 		});
-		const copied = await update(record.claimId, () => ({
+		const firstCheckDelayMs = nextCopyReconciliationDelay(record.claimId);
+		const copied = await update(record.claimId, (latest) => ({
 			phase: "copied_as_independent_task",
 			outcome: {
 				code: "copied_without_source_release_evidence",
-				message: `用户授权复制为独立新任务（${request.authorization.sourceReference}）：「${request.authorization.userQuote}」。来源上的卡没有迁出证据，可能仍在。`,
+				message: `用户授权复制为独立新任务（${request.authorization.sourceReference}）：「${request.authorization.userQuote}」。来源上的卡没有迁出证据，可能仍在；本机会在后台继续与来源对账。`,
 			},
 			lastError: null,
 			custodianRuntimeProcessInstanceId: null,
+			// 中途重启后重做复制时保留已有的对账进度。
+			copyReconciliation: latest.copyReconciliation ?? {
+				state: "watching",
+				startedAtEpochMs: now(),
+				lastCheckedAtEpochMs: null,
+				nextCheckAtEpochMs: now() + firstCheckDelayMs,
+				consecutiveNotFoundCount: 0,
+				lastObservedSourcePhase: latest.sourceObservedPhase,
+				message: null,
+				settledAtEpochMs: null,
+			},
 		}));
 		broadcastTarget(record);
 		await removePeerTaskClaimMaterial(record.claimId).catch(() => undefined);
 		// 复制出来的卡的创始来源同样是来源卡的（与 10d58 约定：复制也写导入事件）。
 		if (copied) await settleCreationOriginImport(copied).catch(() => undefined);
+		if (copied && isPeerTaskClaimRecordAwaitingCopyReconciliation(copied))
+			scheduleJobResume(record.claimId, firstCheckDelayMs);
 		return copied;
 	};
 
@@ -1821,7 +2344,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					}))) ?? record);
 			try {
 				const copied = await completeCopyAsIndependentTask(requested);
-				return { copied: true, message: "已复制为本机的独立任务；来源上的卡不受影响。", record: copied };
+				return {
+					copied: true,
+					message:
+						"已复制为本机的独立任务。本机会在后台继续与来源对账：来源重连、仍冻结且冻结之后没被改过时，这张卡自动转为正常认领（来源卡变为已迁出）；来源已中止迁出时标记为与来源分叉。",
+					record: copied,
+				};
 			} catch (error) {
 				// 决定已经落盘：作业接着做完，不会回到正常认领。
 				startJob(claimId);
@@ -1835,8 +2363,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 
 	const recoverPending = async () => {
 		for (const record of await listPeerTaskClaimRecords()) {
-			if (!isPeerTaskClaimRecordSettled(record)) startJob(record.claimId);
-			else {
+			if (peerTaskClaimRecordNeedsJob(record)) startJob(record.claimId);
+			if (isPeerTaskClaimRecordSettled(record)) {
 				if (record.phase === "active" || record.phase === "copied_as_independent_task")
 					void settleCreationOriginImport(record).catch(() => undefined);
 				if (record.phase === "active" && record.sourceAcknowledgedAtEpochMs === null)
@@ -1857,7 +2385,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 
 	const close = async () => {
 		closed = true;
-		for (const timer of resumeTimersByClaimId.values()) clearTimeout(timer);
+		for (const wake of [...wakeSleepingJobs]) wake();
+		for (const { timer } of resumeTimersByClaimId.values()) clearTimeout(timer);
 		resumeTimersByClaimId.clear();
 		stopListeningForRevocations?.();
 		await Promise.allSettled([...jobsByClaimId.values()]);

@@ -68,7 +68,7 @@ export const taskReleasingToPeerInstanceStateSchema = z
 	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
 	.strip();
 
-// 认领激活后主会话怎么接上：按原生身份续接、回落全新会话，或者来源本来就没有会话。启动时追加的说明据此措辞。
+// 认领激活后主会话怎么接上：按原生身份续接、fallback 成全新会话，或者来源本来就没有会话。启动时追加的说明据此措辞。
 export const peerTaskClaimMainSessionContinuationSchema = z.enum(["native_resume", "fresh_session", "no_session"]);
 export type PeerTaskClaimMainSessionContinuation = z.infer<typeof peerTaskClaimMainSessionContinuationSchema>;
 
@@ -86,6 +86,24 @@ export const taskClaimedFromPeerInstanceStateSchema = z
 	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
 	.strip();
 
+// 复制之后与来源的对账（本机作业在后台定期查来源）：
+// - watching：还在等来源可达（来源仍冻结时会补发 commit，来源确认迁出后这张卡自动转为正常认领）；
+// - diverged：来源已经中止迁出（或冻结之后改过），两边各自可能有新工作，已分叉；
+// - stopped：无法再对账（来源找不到这次认领、拒绝访问、配对已删除，或本机这张卡已删除或再次迁走）。
+// 转为正常认领时角色直接变成 claimed_from_peer_instance，不经过这里。
+export const taskCopiedFromPeerInstanceSourceReconciliationSchema = z
+	.object({
+		state: z.enum(["watching", "diverged", "stopped"]),
+		changedAtEpochMs: z.number().int().nonnegative(),
+		message: z.string().nullable(),
+		// diverged 时来源报的中止原因码（只用于显示；新版本的原因码旧版本也能原样显示）。
+		sourceAbortReason: z.string().nullable(),
+	})
+	.strip();
+export type TaskCopiedFromPeerInstanceSourceReconciliation = z.infer<
+	typeof taskCopiedFromPeerInstanceSourceReconciliationSchema
+>;
+
 // 来源永久不可用、又没有迁出证据时，本机用户明确选择「复制为独立新任务」后的卡：可以执行，但来源上的那张卡
 // 可能还在（甚至还在跑），两边各自独立。界面据此显示醒目的提示，不当作正常认领完成。
 export const taskCopiedFromPeerInstanceWithoutReleaseEvidenceStateSchema = z
@@ -99,6 +117,8 @@ export const taskCopiedFromPeerInstanceWithoutReleaseEvidenceStateSchema = z
 		lastChangedAtEpochMs: z.number().int().nonnegative(),
 		// 复制时同样导入会话：主会话怎么接上（启动时追加的说明据此措辞）。
 		mainSessionContinuation: peerTaskClaimMainSessionContinuationSchema.optional(),
+		// 与来源的对账状态（旧卡没有：复制早于对账功能，按「未对账」显示）。
+		sourceReconciliation: taskCopiedFromPeerInstanceSourceReconciliationSchema.optional(),
 	})
 	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
 	.strip();

@@ -193,7 +193,7 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 	task
 		.command("claim-copy-as-independent")
 		.description(
-			"来源永久不可用、认领停在待接续时：把本机已物化的卡转成独立的可执行任务。没有来源的迁出证据，来源那张卡可能还在，须附用户授权。",
+			"来源永久不可用、认领停在待接续时：把本机已物化的卡转成独立的可执行任务。没有来源的迁出证据，来源那张卡可能还在，须附用户授权。之后本机在后台与来源对账：来源重连且仍冻结、冻结之后没被改过时，这张卡自动转为正常认领（来源卡变为已迁出）；来源已中止迁出时标记为与来源分叉。",
 		)
 		.requiredOption("--claim-id <id>", "认领 ID。")
 		.requiredOption("--authorization-user-quote <text>", "用户授权的原话。")

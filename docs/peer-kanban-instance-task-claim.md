@@ -2,7 +2,7 @@
 
 来访实例 B 把已配对的所属实例 A 上的任务认领到本机：卡片、工作树（含未提交改动）与执行权迁到 B，接着在 B 上做。任务 `ad16b`，方案与用户决定见任务卡；跨实例访问的基础（配对、三档权限、对端入口、来访记录）见 `docs/peer-kanban-instance-access-and-unified-board.md`。
 
-本文描述现行机制。当前完成到 M3（单卡核心、会话续接、附属存储与创始来源）；界面（M4）、批量（M5）尚未落地，见文末「边界」。
+本文描述现行机制。当前完成到 M3.5（单卡核心、会话续接、附属存储与创始来源，以及复制之后与来源的对账）；界面（M4）、批量（M5）尚未落地，见文末「边界」。
 
 ## 角色与入口
 
@@ -66,9 +66,9 @@
 
 **B 认领记录。** 文件是 `peer-kanban-instance-access/peer-task-claims/<claimId>.json`。
 
-- 阶段：preparing → awaiting_source_freeze → material_fetched → materialized → commit_sent → active；或者 discarded、failed、copied_as_independent_task。
+- 阶段：preparing → awaiting_source_freeze → material_fetched → materialized → commit_sent → active；或者 discarded、failed、copied_as_independent_task（复制之后对账确认来源已迁出时，再转为 active）。
 - **第一次发送之前**先落盘 claimId 与预留的本机任务号。任务号优先沿用 A 的；全局任务身份登记簿里已被占用时另行分配。
-- **托管者。** 作业由 runtime 进程实例托管，共享数据根的两个进程不会同时驱动同一条认领。托管者看起来还活着（含刚崩溃、心跳还在宽限期内）时，过一段时间再来接管。
+- **托管者。** 作业由 runtime 进程实例托管，共享数据根的两个进程不会同时驱动同一条认领（复制之后的对账同样由托管者驱动）。托管者看起来还活着（含刚崩溃、心跳还在宽限期内）时，过一段时间再来接管。作业还在跑（例如正在退避睡眠）时又被要求启动，就等它退出后再跑一轮，不吞掉这次启动。runtime 关闭时叫醒所有在睡眠的作业，不等满一个退避周期。
 - **发起去重。** 同一来源项目的发起在 B 上串行执行；同一来源任务已有未结束的认领时，返回那一条。
 - **失败与降档。** 确定性的失败（本机物化、bundle 校验、材料不符、来源按请求报错）计入重试上限，超限且尚未 commit 时丢弃；连不上来源不计，按退避一直重试。被降到 read（403）时用只读的 `getStatus` 对账：commit 之前丢弃本机物化并停止心跳，让 A 的租约过期自动解除围栏；commit 之后保留物化，过一个租约周期再来对账。
 
@@ -87,8 +87,27 @@
 **撤权。**
 - **A 撤销 grant：** 该 grant 名下 commit 之前的迁出自动中止。runtime 没在跑时经 CLI 撤销的，在下次启动时补上。已迁出但对方还没确认的，撤销时给出警告。
 - **B 在 commit 之前观察到 401：** 按「观察到撤权」把本机材料整个清掉，记录里从 A 读来的清单、标题、阻塞项也一并删掉；撤权之后才返回的材料读取按清理代次丢弃。作业期间任何地方（心跳、别的请求）观察到的撤权都算：进入 commit_sent 之前比对撤权代次，并当场向 A 确认一次授权。
-- **B 在 commit 之后观察到 401，或 A 找不到这次认领：** 保持待接续，不删本机物化（A 的取消对找不到的记录返回 `not_found`，不是 `aborted`）；重新配对后经对账找回完成。来源永久不可用时只能「复制为独立新任务」，须本机用户授权。复制出来的卡带上 `copied_from_peer_instance_without_release_evidence` 标记。
+- **B 在 commit 之后观察到 401，或 A 找不到这次认领：** 保持待接续，不删本机物化（A 的取消对找不到的记录返回 `not_found`，不是 `aborted`）；重新配对后经对账找回完成。来源永久不可用时只能「复制为独立新任务」，须本机用户授权。复制出来的卡带上 `copied_from_peer_instance_without_release_evidence` 标记，之后在后台与来源对账（见下节）。
 - **激活时找不到本机卡：** 不宣布激活成功，材料保留在本机，也不让 A 清理副本，记明需要人工处理。
+
+**复制之后与来源的对账。** 复制只在 B 已物化（A 已冻结：A 卡被围栏、会话已停，B 有完整材料与回读证据）之后才允许。复制之后 B 卡照常执行，认领作业在后台继续查 A，重连时按 A 的状态收口，不让两边无声地各走各的。对账进度在认领记录的 `copyReconciliation`（`watching`／`upgraded_to_claim`／`diverged`／`stopped`），复制卡上的 `sourceReconciliation` 给界面显示。
+
+| A 的状态 | B 的处理 |
+| --- | --- |
+| 仍冻结 | 持有 B 卡的 closure 锁（挡住结案、再次迁出与删除；锁只覆盖这一次请求与转认领的写卡），锁内再确认卡仍是这次复制，然后用原来的回读证据补发 commit（与认领作业同一个 `sendCommitToSource`）。A 照常在锁内核对自己的工作树与附属存储冻结之后没变。A 回 released 后 B 卡转为 `claimed_from_peer_instance`／active（保留 `mainSessionContinuation`），记录改为 active、`outcome` 为 `reconciled_after_copy`，再向 A 确认。会话与附属存储复制时已导入，B 卡的工作树与会话不动 |
+| 已 released（commit 在复制之前就生效了，只是应答丢了） | 同样转为正常认领 |
+| 已 aborted（所属用户取消、租约过期、撤销 grant、冻结之后改过），或补发的 commit 被拒 | 标记分叉（`diverged`，卡上带 A 的中止原因码）。commit 被拒时先请 A 取消、解除围栏 |
+| 找不到这次认领 | 连续 3 次才停止对账（`stopped`）；一次找不到可能只是 A 刚重启或 grant 换过。按 I3 也不当成中止 |
+| 拒绝访问（401）、配对已删除、不再允许读取状态（读也 403） | 停止对账 |
+| 降到只读（补发 commit 403） | 这一段不再续租，过一个租约周期再查（届时 A 多半已因租约过期中止，转为分叉） |
+| 不可达 | 一直等，按退避查：1 分钟起、最长 5 分钟。A 的租约是 10 分钟、A 重启后从重启时刻重新计时，最长间隔必须明显短于它：A 一恢复，B 在租约到期前就能查到它，查询本身也为它续租 |
+
+- **B 卡变了。** 在 Done 列（`trash` 列就是已结案）照样补发 commit、转为认领：在 B 上做完的任务正该让 A 卡变成已迁出，不能让 A 上的旧卡重新可执行。从看板上删除：请 A 取消迁出、解除围栏（多半是不要这份副本、回 A 上继续），停止对账；A 恰好已迁出的，记录记为转认领、注明需要人工处理。被再次迁走或被别的认领改动：停止对账、不动卡，A 的租约到期后自动解除围栏。上次已把卡写成认领、记录还没收口就退出的，恢复时只把记录收口。
+- **向 A 确认只在 B 确实有这张已激活的认领卡时才发**（`acknowledgeSource` 统一判定，激活、对账与启动恢复都经过它）：确认之后 A 会清理材料副本，B 找不到卡时那份副本是恢复的唯一依据。
+- **补发 commit 连续 5 次被 A 报错**（按请求报错，不是不可达）：停止对账、不再续租，A 的冻结随租约到期解除。
+- 每一轮只查一次，下一轮另排定时器（不在作业循环里长时间睡眠）。同一条认领只留一个定时器，更早的取代更晚的：例如 commit 被降档后排了 11 分钟的恢复，之后用户复制，第一轮对账仍按复制后的间隔进行。退避与 commit 失败次数只在内存，runtime 重启后从头计。复制决定已落盘、复制没做完就重启的，恢复后先把复制做完，再开始对账。
+- A 一直不可达时对账一直等，没有单独的停止入口；删除与 A 的配对会让它停下（配对已删除 → `stopped`）。界面上的「停止对账」随 M4 做。
+- 用户在 A 可达时也选了复制的（复制入口本是给「来源永久不可用」的），第一轮对账就会把它转为正常认领：这正是用户本来要的认领，而且只在 A 证明冻结之后没被改过时才发生。
 
 ## 材料
 
@@ -103,14 +122,15 @@
 - **会话**（`src/peer-kanban-instance-access/peer-task-native-conversation/`）。设备之间用户名、HOME 与工作树路径一般不同，所以按「路径不同」设计。
   - **探针结论（2026-11-28，Claude Code 2.1.332、codex-cli 0.172.0）。** Claude 的转录原样放进 B 工作树对应的 `<CLAUDE_CONFIG_DIR 或 ~/.claude>/projects/<编码后的 B cwd>/`，在 B 的工作树里 `--resume <id>` 能续接；Codex 的会话族在 B 的 home 里时，`-C <B 工作树> resume <id>`（exec 与 TUI 都测了）能续接，不弹目录确认框；真实二进制上「导出 → 导入 → 换目录续接」也实测通过。两家都不改写转录、不 fork。
   - **转录里的来源目录。** 转录头与迁移前的回合记的是 A 的工作目录。导入的摘要在 `agentNativeConversationTranscriptWorkingDirectoryPathsRecordedOnOtherKanbanInstances` 里列出这些目录；Kanban 自己的 Codex 转录读取器（输入接受对账、回合完成证据、当前回合工具活动、分页历史）比对 cwd 时把它们也算作本会话的。
-  - **A 冻结时逐会话导出原生对话**，写成「可移植文件集」材料（`portable-file-set-archive.ts`：相对路径、字节数与 sha256 加原始字节；B 侧逐条校验路径、只写普通文件、核对哈希，目标已有不同内容的同名文件就拒绝）。Claude 带 `<id>.jsonl` 和同名目录（子 agent、工具结果；同名目录是软链时不跟进）。Codex 先把停写的会话族复制进一个干净的暂存 home（rollout、分页读取依赖、各库里属于本族的行，复用同机迁移的原语），用原生 `thread/read` 核对暂存 home 与来源一致，再打包。原生材料与 Git 共用每任务的体量上限，超出的会话回落。某个会话导不出来只记一条带会话 ID 的提示，不拦迁出。Claude 会话被搬进 Claude 后台守护进程（`/background`）时报阻塞项 `claude_session_moved_into_background`。
+  - **A 冻结时逐会话导出原生对话**，写成「可移植文件集」材料（`portable-file-set-archive.ts`：相对路径、字节数与 sha256 加原始字节；B 侧逐条校验路径、只写普通文件、核对哈希，目标已有不同内容的同名文件就拒绝）。Claude 带 `<id>.jsonl` 和同名目录（子 agent、工具结果；同名目录是软链时不跟进）。Codex 先把停写的会话族复制进一个干净的暂存 home（rollout、分页读取依赖、各库里属于本族的行，复用同机迁移的原语），用原生 `thread/read` 核对暂存 home 与来源一致，再打包。原生材料与 Git 共用每任务的体量上限，超出的会话 fallback 成全新会话。某个会话导不出来只记一条带会话 ID 的提示，不拦迁出。Claude 会话被搬进 Claude 后台守护进程（`/background`）时报阻塞项 `claude_session_moved_into_background`。
   - **B 在激活时导入**，也就是 A 确认 `released` 之后：撤权丢弃（只发生在 commit 之前）时本机原生存储里还没有任何来自来源的对话，只需删认领材料目录。归档的会话标签、原生 ID 与清单、来源摘要交叉核对。主会话先导（侧会话多从主会话分叉）。Claude 落到 B 工作树对应的编码目录；Codex 导入看板受管的 Codex 目录（不写用户原生的 `~/.codex`），导入前严格比对结构（每个库、每张表、索引与触发器的 SQL、`_sqlx_migrations` 都要一致，不拿来源的结构在本机建任何东西；唯一的例外是 Codex 懒建的 `thread_history_1`：本机还没有它、而两端 `state_5` 迁移记录一致时，按来源结构建这一个库），用归属标记（认领的 claimId）保证要么完整导入、要么不留痕，中断后同一认领可以重放；导入后用原生 `thread/read` 核对。
   - **会话摘要改写成本机形态**，在 workspace state 写锁内与主会话绑定一起写入，再装进会话管理器（已打开的终端面板保留订阅）。主会话 ID 随卡换成本机 ID；侧会话 ID 原样沿用，撞上本机别的卡的会话（例如 A→B→A 时 A 的已迁出卡还保留着同一批侧会话）时换成由 claimId 推出的确定新 ID。creator、回报目标、上下文来源、父会话等引用按映射改写（回报目标没迁过来时改指主会话），进展与阶段目标的所属会话一并改写；facet 写完整的 idle 三元组，进程期字段清空；侧会话启动设置里的权限档位与卡片同规则收紧。续接交给现有链路：用户打开任务时前端自动续跑，adapter 按原生 ID 寻址。来源交接过主会话时，只在当前主会话原生续接时把卡绑定到它。
-  - **回落。** 其他 agent（Kimi、Cursor、OMP、Droid、Kiro），以及导出、导入或核对失败的会话：主会话不导入摘要（否则重载时会从卡片回填 agentId、被当成可续跑的旧会话），下次启动是全新会话，来源会话的阶段目标、最近进展与没迁过来的内容随启动说明交给它；侧会话只保留元数据与进展（不能恢复）。原因逐条进认领记录的 `sessionImport.notices`。预检列出两端的 Codex 版本，不同时提示 Codex 会话多半会回落。
-  - **启动时的说明**（`src/prompts/peer-instance-claimed-task-append-system-prompt.ts`）。只在两种启动时追加到系统提示：续接迁来的原生对话时，点明历史里来源机器上的路径已失效；主会话回落后第一次全新启动时，让它在已有改动上继续、给出交接要点。其余启动不加。说明不占回合，不要求 agent 核对或汇报。
+  - **fallback 成全新会话。** 其他 agent（Kimi、Cursor、OMP、Droid、Kiro），以及导出、导入或核对失败的会话：主会话不导入摘要（否则重载时会从卡片回填 agentId、被当成可续跑的旧会话），下次启动是全新会话；侧会话只保留元数据与进展（不能恢复）。原因逐条进认领记录的 `sessionImport.notices`。预检列出两端的 Codex 版本，不同时提示 Codex 会话多半会 fallback。
+  - **fallback 时交给新会话的材料**（`sessionImport.freshMainSessionHandover`）：来源会话的阶段目标、最近 5 条进展、没迁过来的内容，以及来源主会话的计划正文与最后一条 agent 回复。后两样由 A 冻结时用主会话交接现成的材料组装器取出（`peer-task-main-session-fallback-handover-material.ts`，组装器由 runtime 注入，不启动 agent；组装与读计划文件一起受 10 秒时限）。计划正文每一档都取最新的一份：已批准的计划文件（按修改时间），其次是转录里内嵌的最后一份计划，最后是未确认的计划文件——只认 Claude 计划目录或来源工作树里、不是任务需求引用的那几份，只读普通文件、不跟软链，转录里顺带提到的别处文件不读，免得把无关内容带到另一台机器。计划文件超大时只读开头与结尾各 128 KiB；交给新会话时超长保留开头与结尾（计划截到 16000 字、回复截到 8000 字）；最后一条回复已带着这份计划时只交回复。装进 `side_store_snapshot`，标签 `main_session_fallback_handover_material`（旧版认领方忽略）。只认属于来源主会话的那份；取不到只记提示，不拦迁出。原生续接时用不到，转录里本来就有。
+  - **启动时的说明**（`src/prompts/peer-instance-claimed-task-append-system-prompt.ts`）。只在两种启动时追加到系统提示：续接迁来的原生对话时，点明历史里来源机器上的路径已失效；主会话 fallback 后第一次全新启动时，让它在已有改动上继续、给出交接要点（计划正文与最后一条回复放在 `<source-session-plan>`、`<source-session-last-agent-message>` 里，标明取自来源、可能已过时）。其余启动不加。说明不占回合，不要求 agent 核对或汇报。
 - **附属存储**（`src/peer-kanban-instance-access/peer-task-side-stores/`）。A 冻结时每个存储各导出一份可移植文件集材料（blob 种类 `side_store_snapshot`，标签是存储名），与 Git、原生会话共用体量上限；B 在会话导入之后（要用会话 ID 映射，映射存在 `sessionImport.targetSessionIdBySourceSessionId`）、激活之前按下面的顺序经各自唯一写点导入，逐个存储在 `sideStoreImport` 里打完成标记，重启后从没做完的继续。每个存储的导入各自幂等，瞬时失败（文件锁超时之类）重试几次；仍导不出来或导不进去只进提示（`side_store_not_transferred`／`side_store_not_imported`，带 `sideStoreName`），不拦认领。只迁定义与内容，不迁来源机器上的过程状态。
   - **停写证据同样覆盖附属存储。** 执行围栏只拦 agent，界面与 CLI 仍能在冻结之后改这张卡的 prompt、finding、验证定义与可视化。A 在 commit 时逐个重导出、与冻结时的材料比对哈希（冻结时就没导出成功的不比），变了就按 `source_changed_after_freeze` 中止，提示重新认领，不让 B 拿走过时的版本。
-  - **没有原生续接的会话**（主会话回落、侧会话只剩元数据）：本机历史里没有来源的轮次与消息，findings 的轮次锚降为会话级，草稿的「已用」证据不带（只留「已用」标记）。交接过的主会话没能导入时，来源主会话名下的附属内容归到本机卡 ID 上的全新主会话。
+  - **没有原生续接的会话**（主会话 fallback、侧会话只剩元数据）：本机历史里没有来源的轮次与消息，findings 的轮次锚降为会话级，草稿的「已用」证据不带（只留「已用」标记）。交接过的主会话没能导入时，来源主会话名下的附属内容归到本机卡 ID 上的全新主会话。
   - **部署后验证定义**：定义连同资产目录（脚本、fixture，保留可执行位）迁到本机卡上，资产目录改成本机的规范目录（来源自定义的绝对路径不带，否则清理会删到本机同名路径），过与 `verification register` 同一道护栏（`src/deployment/authored-verification-definition-registration-guards.ts`）；带脚本、入口文件却没随资产过来的不注册。验证结论（`verifiedAt`、结案原因、待确认）属于来源的部署组，永不导入。`verificationId` 一律由 claimId 与来源 id 推出（并发的两次认领不会争同一个 id）；本机这张卡上已有这个 id 视为重放，不重新注册（重新注册会换注册号并取消正在执行的验证）。
   - **commit provenance**：提交对象随 Git 材料到了本机、SHA 不变，所以来源记下的各世代（创建锚点即来源的 base 边界、观测到的任务提交、已提交改动量的留存历史）原样换到本机卡上，替换物化时记的占位世代；来源的工作树快照（绝对路径、reflog 令牌）不带，本机下次探测自己重算。
   - **任务可视化**：全部已发布修订（修订历史与版本号）迁过来，归属（workspace、任务、会话、仓库路径）改成本机的；入口 HTML 带任务署名时按本机卡重写署名，`revisionId` 随内容重算；当前版本号与发布时间以来源登记表为准（同样内容再发布时修订目录沿用第一次的）。待处理的预览请求不带。本机的发布序号按导出时登记表里的最大序号抬高（重放也抬），免得本机的新发布被判成更旧的版本。可视化 ID 由发布时的 key（没给 key 时是来源机器上源 HTML 的绝对路径）推出，所以没给 key 的可视化在本机重新发布时会成为一个新的可视化。
@@ -121,7 +141,7 @@
   - B 上的建卡事件意图是 `PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND`，由系统组件写入、不带 `onBehalfOfInitiatingWorkUnit`，投影不为它投影 created_by，所以不会把发起认领的人记成创建者。
   - 材料下载完后，认领作业直连 A 读 `workUnit.getTaskCreationOrigin`，按本机 schema 校验后用 `buildTaskCreationOriginSnapshotForClaimImportFromDirectSourceKanbanInstanceRead` 换算到本机命名空间（只换算这一次），存进认领记录的 `sourceTaskCreationOrigin`。读取期间观察到撤权的应答丢弃；commit 之前撤权丢弃认领时这个字段与其他读来的内容一起清掉。读取失败（网络、超时、来源账本暂不可读）记为可重试，激活与启动恢复时再读，至多 5 次；来源给出本机不认识的格式时不重读。
   - 激活（以及复制为独立新任务）之后在后台写 `task_creation_origin_imported_from_source_kanban_instance_card`：主语是本机卡，行动者是发起人（发起认领时解析好的账本行动者存在 `claimInitiatorLedgerActorEnvelope`；界面发起时带 `boardMutationInitiatorOfClaimedTaskCards` 标注才算用户手势），幂等键 `<claimId>:creation-origin-import`。写进账本后在记录上记 `creationOriginImportEventRecordedAtEpochMs`，没记上的由 runtime 启动恢复再写一次。读不到来源的创始来源时不写，卡上显示「未记录」。投影规则没有改，投影版本不变。
-- **复制为独立新任务**同样导入会话与附属存储（来源永久不可用时这是唯一的出路），也写创始来源导入事件；启动时的说明对复制出来的卡同样生效。复制决定（`copyAsIndependentTaskRequest`）先落盘、再导入内容：中途重启后作业见到它就把复制做完，不会回到正常认领、也不会再发 commit。
+- **复制为独立新任务**同样导入会话与附属存储（来源永久不可用时这是唯一的出路），也写创始来源导入事件；启动时的说明对复制出来的卡同样生效。复制决定（`copyAsIndependentTaskRequest`）先落盘、再导入内容：中途重启后作业见到它就把复制做完，认领作业本身不再继续。之后与来源的对账见「状态机」一节。
 
 ## CLI
 
@@ -144,14 +164,15 @@ kanban task release-cancel --claim-id <id> [--project-path <A 上的项目>]   #
 ## 边界（尚未落地）
 
 - **会话的已知缺口。**
-  - OMP 的原生续接没有做（本机没有 omp，无法实测），按回落处理。
-  - Codex 的 A→B→A：A 的受管 Codex 目录里还留着迁出前的旧副本，导回 A 时按「本机已有这段对话的另一份副本」拒绝，该会话回落全新会话。要接上，需要在确认旧副本是新内容的前缀后安全替换，留作后续。
-  - 带 Codex 原生排队消息（`queue_1`）的会话：本机库的插入触发器会自动写修订号，与复制来的行冲突，导入失败（会被干净撤回）后回落。同机迁移的复制原语有同样的问题。
-  - 回落时交给新会话的只有阶段目标、最近进展与没迁过来的内容；来源的计划正文与最后一条 agent 回复没有带。
+  - 认领来的任务启动时追加的说明（含 fallback 交接）只接在 PTY 启动链路上；OMP 走 ACP 通道（`acp_stdio_subprocess`，非默认）时收不到。随 OMP 适配一起做。
+  - Cursor、Kimi、OMP 的跨机原生续接没有做（本机没有这三个 CLI，无法实测），按 fallback 处理；留到另一台设备上适配。
+  - Codex 的 A→B→A：A 的受管 Codex 目录里还留着迁出前的旧副本，导回 A 时按「本机已有这段对话的另一份副本」拒绝，该会话 fallback 成全新会话。要接上，需要在确认旧副本是新内容的前缀后安全替换，留作后续。
+  - 带 Codex 原生排队消息（`queue_1`）的会话：本机库的插入触发器会自动写修订号，与复制来的行冲突，导入失败（会被干净撤回）后 fallback。同机迁移的复制原语有同样的问题。
   - 侧会话已结清的 operation 记录不随迁。
   - Claude 转录里有 `session-owner`（账号与组织 UUID），B 登录的是另一个账号时 `--resume` 的行为未测；Codex 端到端只在本机实测过。两者留给部署后验证。
 - **没有工作树的卡（M5）。** 现在只迁有工作树的任务；从未启动的 Backlog 卡在预检时就报 `task_worktree_missing`。「只迁卡片、到 B 上再建工作树」随批量与整项目迁移一起做。
 - **附属存储的已知缺口。** 两端都在同一批迁移里的关系由批量认领在本机重建（M5）；单卡认领只带来源上的关系快照。命令执行历史、RVF 记录、结案历史、交接产物、通知等不迁移，留在来源上可读。
-- **界面（M4）。** 认领对话框、迁出横幅与取消、「已迁出」分组与筛选、来源徽标。
+- **界面（M4）。** 认领对话框、迁出横幅与取消、「已迁出」分组与筛选、来源徽标、复制卡的对账与分叉提示。
+- **分叉之后。** 复制卡与来源卡分叉（`diverged`）之后的差异比对与合并（工作树、会话）没有做，界面只提示。
 - **批量与整项目（M5）。** 协议已经按批量设计（入参是列表），共享 bundle 与并发下载还没做。
 - **Git 的已知缺口。** bundle 抓取时 fsck 是否生效还没有测试；两端的换行或编码配置（`core.autocrlf`、`eol`／`text`／`working-tree-encoding` 属性）不同时，树一致不保证磁盘字节一致。

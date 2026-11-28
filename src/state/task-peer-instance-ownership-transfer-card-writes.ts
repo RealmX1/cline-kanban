@@ -26,6 +26,8 @@ export interface TaskPeerInstanceOwnershipTransferCardWrite {
 	taskIncarnationCreatedAtEpochMs: number;
 	// 写入前卡片上必须是这个状态（按 claimId 与角色比较；undefined 表示必须没有）。不符时拒绝，防止覆盖别的认领。
 	expectedClaimIdBeforeWrite: string | null;
+	// 可选：写入前卡片上的角色也必须是这个（同一 claimId 在迁出与认领两侧角色不同，复制卡转认领时要确认仍是复制卡）。
+	expectedRoleBeforeWrite?: RuntimeTaskPeerInstanceOwnershipTransfer["role"];
 	nextTransfer: RuntimeTaskPeerInstanceOwnershipTransfer | undefined;
 	intent: TaskMutationIntentWithResolvedActor;
 }
@@ -61,7 +63,11 @@ export async function writeTaskCardPeerInstanceOwnershipTransfer(
 				const card = column.cards[index] as RuntimeBoardCard;
 				if (card.createdAt !== write.taskIncarnationCreatedAtEpochMs)
 					throw new TaskPeerInstanceOwnershipTransferCardWriteConflictError("任务已换代，未写入跨实例认领状态。");
-				if ((card.taskPeerInstanceOwnershipTransfer?.claimId ?? null) !== write.expectedClaimIdBeforeWrite)
+				if (
+					(card.taskPeerInstanceOwnershipTransfer?.claimId ?? null) !== write.expectedClaimIdBeforeWrite ||
+					(write.expectedRoleBeforeWrite !== undefined &&
+						card.taskPeerInstanceOwnershipTransfer?.role !== write.expectedRoleBeforeWrite)
+				)
 					throw new TaskPeerInstanceOwnershipTransferCardWriteConflictError(
 						"卡片上的跨实例认领状态已被另一次认领改动，未写入。",
 					);

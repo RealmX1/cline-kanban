@@ -66,7 +66,7 @@ export const peerTaskReleaseSessionContinuationForecastSchema = z.object({
 	taskConversationSessionId: z.string(),
 	role: z.enum(["main", "side"]),
 	agentId: z.string().nullable(),
-	// native_resume：按原生身份续接；native_fork：原生 fork 到新路径；fresh_session：回落全新会话加交接材料。
+	// native_resume：按原生身份续接；native_fork：原生 fork 到新路径；fresh_session：fallback 成全新会话加交接材料。
 	expectedContinuation: z.enum(["native_resume", "native_fork", "fresh_session"]),
 	reason: z.string(),
 });

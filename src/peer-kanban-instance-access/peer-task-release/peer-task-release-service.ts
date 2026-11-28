@@ -49,6 +49,11 @@ import { getTaskWorkspacePathInfo } from "../../workspace/task-worktree";
 import { listIssuedPeerKanbanInstanceAccessGrants } from "../issued-peer-kanban-instance-access-grant-store";
 import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
 import {
+	type CollectTaskMainSessionHandoverMaterialForPeerTaskFallback,
+	collectPeerTaskMainSessionFallbackHandoverMaterial,
+	MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
+} from "../peer-task-native-conversation/peer-task-main-session-fallback-handover-material";
+import {
 	exportPeerTaskNativeConversationArchive,
 	forecastPeerTaskSessionContinuation,
 } from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
@@ -123,6 +128,9 @@ export interface PeerTaskReleaseServiceDependencies {
 		taskId: string;
 		taskIncarnationCreatedAtEpochMs: number;
 	}) => Promise<GetRelationNeighborhoodSummaryResponse>;
+	// 主会话交接的材料组装器（runtime 注入）：冻结时用它取主会话的计划正文与最后一条回复，主会话 fallback 成
+	// 全新会话时交给新会话。缺省不带这份材料。
+	collectTaskMainSessionHandoverMaterial?: CollectTaskMainSessionHandoverMaterialForPeerTaskFallback;
 }
 
 export class PeerTaskReleaseRequestRejectedError extends Error {}
@@ -786,9 +794,9 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			Buffer.from(JSON.stringify(sessionSummaries), "utf8"),
 		);
 		blobs.push({ ...sessionsBlob, kind: "task_session_summaries" });
-		// 原生对话逐会话导出；某个会话导不出来只记提示（到 B 上该会话回落全新会话），不拦整张卡的迁出。
+		// 原生对话逐会话导出；某个会话导不出来只记提示（到 B 上该会话 fallback 成全新会话），不拦整张卡的迁出。
 		const sessionNotices: PeerTaskReleaseNotice[] = [];
-		// 原生会话材料与 Git 共用每任务的体量上限；超出的会话回落全新会话，不拦整张卡。
+		// 原生会话材料与 Git 共用每任务的体量上限；超出的会话 fallback 成全新会话，不拦整张卡。
 		const maximumTransferBytes = deps.maximumTransferBytes ?? DEFAULT_MAXIMUM_TRANSFER_BYTES;
 		let remainingTransferBytes = maximumTransferBytes - adoptedBundle.byteLength;
 		for (const summary of sessionSummaries) {
@@ -883,6 +891,36 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				sideStoreNotices.push({
 					code: "source_relation_neighborhood_not_captured",
 					message: `来源卡的关系没能随材料带上：${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+		// 主会话的计划正文与最后一条回复：认领方的主会话 fallback 成全新会话时交给新会话。取不到只记提示。
+		const mainSessionSummary = sessionSummaries.find(
+			(summary) => summary.taskId === resolveMainTaskConversationSessionId(found.card),
+		);
+		if (mainSessionSummary?.agentId && deps.collectTaskMainSessionHandoverMaterial)
+			try {
+				const fallbackMaterial = await collectPeerTaskMainSessionFallbackHandoverMaterial({
+					workspaceId: scope.workspaceId,
+					card: found.card,
+					mainSessionSummary,
+					workspacePath: pathInfo.path,
+					collectMaterial: deps.collectTaskMainSessionHandoverMaterial,
+				});
+				if (fallbackMaterial) {
+					const written = await writePeerTaskReleaseMaterialBuffer(
+						record.claimId,
+						Buffer.from(JSON.stringify(fallbackMaterial), "utf8"),
+					);
+					blobs.push({
+						...written,
+						kind: "side_store_snapshot",
+						label: MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
+					});
+				}
+			} catch (error) {
+				sideStoreNotices.push({
+					code: "main_session_fallback_handover_material_not_captured",
+					message: `主会话的计划正文与最后一条回复没能随材料带上（主会话原生续接时用不到）：${error instanceof Error ? error.message : String(error)}`,
 				});
 			}
 		const manifest = peerTaskReleaseMaterialManifestSchema.parse({

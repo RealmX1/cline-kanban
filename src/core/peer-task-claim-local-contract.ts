@@ -34,11 +34,24 @@ import { getRelationNeighborhoodSummaryResponseSchema } from "./work-unit-relati
 // - discarded：所属实例中止了迁出、用户在 commit 之前丢弃、或 commit 之前观察到撤权，本机物化已清理；
 // - failed：所属实例拒绝受理（阻塞项、开关关闭……），本机什么都没建。
 
-// 主会话回落全新会话时给新会话的交接要点：只放转录之外读不到的结构化事实，不复述卡片内容。
+// 主会话 fallback 成全新会话时给新会话的交接要点：只放新会话从卡片与 CLI 读不到的事实，不复述卡片内容。
+// 计划正文与最后一条 agent 回复取自来源主会话（冻结时由来源组装，有长度上限；旧版来源不带，为 null）。
+export const PEER_TASK_FRESH_MAIN_SESSION_HANDOVER_PLAN_TEXT_MAXIMUM_CHARACTERS = 16_000;
+export const PEER_TASK_FRESH_MAIN_SESSION_HANDOVER_LAST_AGENT_MESSAGE_MAXIMUM_CHARACTERS = 8_000;
 export const peerTaskFreshMainSessionHandoverSchema = z.object({
 	phaseGoalText: z.string().max(200).nullable(),
 	recentProgressTexts: z.array(z.string().max(240)).max(5),
 	untransferredItemTexts: z.array(z.string().max(400)).max(5),
+	planText: z
+		.string()
+		.max(PEER_TASK_FRESH_MAIN_SESSION_HANDOVER_PLAN_TEXT_MAXIMUM_CHARACTERS)
+		.nullable()
+		.default(null),
+	lastAgentMessageText: z
+		.string()
+		.max(PEER_TASK_FRESH_MAIN_SESSION_HANDOVER_LAST_AGENT_MESSAGE_MAXIMUM_CHARACTERS)
+		.nullable()
+		.default(null),
 });
 export type PeerTaskFreshMainSessionHandover = z.infer<typeof peerTaskFreshMainSessionHandoverSchema>;
 
@@ -110,7 +123,24 @@ export const peerTaskClaimOutcomeCodeSchema = z.enum([
 	"source_access_revoked_before_commit",
 	"materialization_failed",
 	"copied_without_source_release_evidence",
+	// 复制为独立新任务之后，与来源重连时对账确认来源已迁出：复制卡转为正常认领。
+	"reconciled_after_copy",
 ]);
+
+// 复制为独立新任务之后与来源的对账（见卡片上的 sourceReconciliation）。upgraded_to_claim 时记录的阶段同时改为 active。
+export const peerTaskClaimCopyReconciliationSchema = z.object({
+	state: z.enum(["watching", "upgraded_to_claim", "diverged", "stopped"]),
+	startedAtEpochMs: z.number().int().nonnegative(),
+	lastCheckedAtEpochMs: z.number().int().nonnegative().nullable(),
+	// 下一次计划对账的时刻（只给人看；runtime 重启后按退避重新排）。
+	nextCheckAtEpochMs: z.number().int().nonnegative().nullable(),
+	// 来源连续几次报告找不到这次认领：到上限才停止对账（一次找不到可能只是来源刚重启、grant 换过）。
+	consecutiveNotFoundCount: z.number().int().nonnegative(),
+	lastObservedSourcePhase: peerTaskReleaseRecordPhaseSchema.or(z.enum(["unknown", "unreachable"])),
+	message: z.string().nullable(),
+	settledAtEpochMs: z.number().int().nonnegative().nullable(),
+});
+export type PeerTaskClaimCopyReconciliation = z.infer<typeof peerTaskClaimCopyReconciliationSchema>;
 
 export const peerTaskClaimRecordSchema = z.object({
 	schemaVersion: z.literal(1),
@@ -156,7 +186,7 @@ export const peerTaskClaimRecordSchema = z.object({
 			completedAtEpochMs: z.number().int().nonnegative(),
 			mainSessionContinuation: peerTaskClaimMainSessionContinuationSchema,
 			notices: z.array(peerTaskReleaseNoticeSchema),
-			// 主会话回落全新会话时交给新会话的要点（随启动说明注入）；原生续接或没有会话时为 null。
+			// 主会话 fallback 成全新会话时交给新会话的要点（随启动说明注入）；原生续接或没有会话时为 null。
 			freshMainSessionHandover: peerTaskFreshMainSessionHandoverSchema.nullable().default(null),
 			// 来源会话 ID → 本机会话 ID：附属存储导入按它改写会话引用（旧记录没有时按「主会话随卡、其余不变」）。
 			targetSessionIdBySourceSessionId: z.record(z.string(), z.string()).default({}),
@@ -190,6 +220,8 @@ export const peerTaskClaimRecordSchema = z.object({
 	sourceTaskCreationOrigin: peerTaskClaimSourceTaskCreationOriginSchema.nullable().default(null),
 	// 创始来源导入事件确认写进本机账本的时刻；为 null 时 runtime 启动恢复会再写一次（按幂等键去重）。
 	creationOriginImportEventRecordedAtEpochMs: z.number().int().nonnegative().nullable().default(null),
+	// 复制为独立新任务之后与来源的对账；没复制过的认领为 null。
+	copyReconciliation: peerTaskClaimCopyReconciliationSchema.nullable().default(null),
 });
 export type PeerTaskClaimRecord = z.infer<typeof peerTaskClaimRecordSchema>;
 
@@ -200,6 +232,13 @@ export function isPeerTaskClaimRecordSettled(record: Pick<PeerTaskClaimRecord, "
 		record.phase === "failed" ||
 		record.phase === "copied_as_independent_task"
 	);
+}
+
+// 复制已经完成、还在等与来源对账的记录：认领本身已结束（来源同一张卡不能再认领一次），但后台作业还要继续查来源。
+export function isPeerTaskClaimRecordAwaitingCopyReconciliation(
+	record: Pick<PeerTaskClaimRecord, "phase" | "copyReconciliation">,
+): boolean {
+	return record.phase === "copied_as_independent_task" && record.copyReconciliation?.state === "watching";
 }
 
 // ── 本机接口（peerTaskClaim.*）────────────────────────────────────────────────
@@ -230,7 +269,7 @@ export const peerTaskClaimPreviewResponseSchema = z.object({
 	targetDefaultTaskAgentPermissionMode: z.string(),
 	// 同一来源任务已经有未结束的认领时直接给出，不另开一条。
 	existingOpenClaims: z.array(z.object({ taskId: z.string(), claimId: z.string(), phase: peerTaskClaimPhaseSchema })),
-	// 两端 Codex CLI 版本对照：不同时 Codex 会话多半回落全新会话（数据库结构不同）。
+	// 两端 Codex CLI 版本对照：不同时 Codex 会话多半 fallback 成全新会话（数据库结构不同）。
 	codexCliVersions: z.object({
 		source: z.string().nullable(),
 		target: z.string().nullable(),

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
+import type * as NodeOs from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeBoardCard } from "../../../src/core/api-contract";
@@ -18,6 +19,12 @@ import {
 import { getWorkspaceTaskExecutionFenceRegistry } from "../../../src/state/workspace-task-execution-fence-registries";
 import { ensureTaskWorktreeIfDoesntExist } from "../../../src/workspace/task-worktree";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+
+// 文件内核锁的目录按操作系统账号定位（不跟 HOME）：测试里定向到隔离 HOME，不在真实账号的锁目录留下数据库。
+vi.mock("node:os", async (importOriginal) => {
+	const original = await importOriginal<typeof NodeOs>();
+	return { ...original, userInfo: () => ({ ...original.userInfo(), homedir: original.homedir() }) };
+});
 
 afterEach(() => {
 	vi.unstubAllEnvs();

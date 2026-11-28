@@ -33,6 +33,7 @@ import {
 	runtimeTaskSessionSummarySchema,
 } from "../../core/api-contract";
 import type { PeerTaskFreshMainSessionHandover } from "../../core/peer-task-claim-local-contract";
+import type { PeerTaskMainSessionFallbackHandoverMaterial } from "./peer-task-main-session-fallback-handover-material";
 import {
 	extractPortableFileSetArchive,
 	listRegularFilesUnderDirectory,
@@ -137,7 +138,7 @@ async function resolveClaudeSourceProjectDirectory(input: {
 	throw new Error("没找到这个 Claude 会话的原生转录。");
 }
 
-// A 侧：把一个会话的原生对话写成文件集材料。抛错由调用方记成「该会话回落全新会话」的提示，不拦认领。
+// A 侧：把一个会话的原生对话写成文件集材料。抛错由调用方记成「该会话 fallback 成全新会话」的提示，不拦认领。
 export async function exportPeerTaskNativeConversationArchive(input: {
 	summary: RuntimeTaskSessionSummary;
 	worktreePath: string;
@@ -213,7 +214,7 @@ export interface ImportedPeerTaskNativeConversation {
 	codexConversationStorageHomeDirectoryPath?: string;
 }
 
-// B 侧：把文件集材料落到本机原生存储。目标已有内容不同的同 ID 对话时拒绝，调用方把该会话回落。
+// B 侧：把文件集材料落到本机原生存储。目标已有内容不同的同 ID 对话时拒绝，调用方让该会话 fallback 成全新会话。
 export async function importPeerTaskNativeConversationArchive(input: {
 	archivePath: string;
 	targetWorktreePath: string;
@@ -326,8 +327,13 @@ const PROGRESS_OUTCOME_LABEL = {
 	outcome_unknown: "结果未知",
 } as const;
 
-function buildFreshMainSessionHandover(source: RuntimeTaskSessionSummary): PeerTaskFreshMainSessionHandover {
+function buildFreshMainSessionHandover(
+	source: RuntimeTaskSessionSummary,
+	fallbackMaterial: PeerTaskMainSessionFallbackHandoverMaterial | null,
+): PeerTaskFreshMainSessionHandover {
 	const goal = source.agentCurrentWorkPhaseGoal ?? source.agentNativeCurrentWorkPhaseGoal ?? null;
+	// 来源冻结时取的计划正文与最后一条回复：只认属于这个主会话的那份。
+	const material = fallbackMaterial?.sourceTaskConversationSessionId === source.taskId ? fallbackMaterial : null;
 	return {
 		phaseGoalText: goal?.goalText ?? null,
 		recentProgressTexts: [...(source.agentWorkProgressEntries ?? [])]
@@ -335,6 +341,8 @@ function buildFreshMainSessionHandover(source: RuntimeTaskSessionSummary): PeerT
 			.slice(-5)
 			.map((entry) => `${entry.progressText}（${PROGRESS_OUTCOME_LABEL[entry.outcome]}）`),
 		untransferredItemTexts: [],
+		planText: material?.planText ?? null,
+		lastAgentMessageText: material?.lastAgentMessageText ?? null,
 	};
 }
 
@@ -354,6 +362,8 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 	nativeConversationFailureReasonBySessionId: ReadonlyMap<string, string>;
 	isSessionIdOccupiedByAnotherTask: (sessionId: string) => boolean;
 	tightenTaskAgentPermissionMode: (mode: RuntimeTaskAgentPermissionMode) => RuntimeTaskAgentPermissionMode;
+	// 来源冻结时取的主会话计划正文与最后一条回复（旧版来源不带）。
+	mainSessionFallbackHandoverMaterial?: PeerTaskMainSessionFallbackHandoverMaterial | null;
 	now: number;
 }): PeerTaskImportedSessionSummariesResult {
 	const importedBySessionId = new Map(
@@ -401,10 +411,13 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 		if (isMain && !imported) {
 			if (source.agentId) {
 				mainSessionContinuation = "fresh_session";
-				freshMainSessionHandover = buildFreshMainSessionHandover(source);
+				freshMainSessionHandover = buildFreshMainSessionHandover(
+					source,
+					input.mainSessionFallbackHandoverMaterial ?? null,
+				);
 				notices.push({
 					code: "main_session_starts_fresh",
-					message: `主会话的原生对话没有迁过来，下次启动是全新会话（阶段目标与最近进展随启动说明交给新会话）：${failureReason}`,
+					message: `主会话的原生对话没有迁过来，下次启动是全新会话（阶段目标、最近进展、计划正文与最后一条回复随启动说明交给新会话）：${failureReason}`,
 					taskConversationSessionId: source.taskId,
 				});
 			}

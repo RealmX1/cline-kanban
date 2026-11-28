@@ -1,4 +1,4 @@
-// 预检报出两端的 agent CLI 版本：Codex 跨实例续接要求两端数据库结构一致，版本不同时多半回落全新会话，
+// 预检报出两端的 agent CLI 版本：Codex 跨实例续接要求两端数据库结构一致，版本不同时多半 fallback 成全新会话，
 // 提前说清楚，用户可以先把两端升到同一版本。读不到（没装、超时）就是 null，不影响预检。
 
 import { execFile } from "node:child_process";
