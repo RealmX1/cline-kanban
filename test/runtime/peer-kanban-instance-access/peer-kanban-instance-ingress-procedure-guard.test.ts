@@ -12,6 +12,10 @@ import {
 	PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS,
 } from "../../../src/core/peer-kanban-instance-ingress-procedure-classification";
 import { issuePeerKanbanInstanceAccessGrant } from "../../../src/peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import {
+	flushPeerKanbanInstanceIngressAccessLog,
+	readRecentPeerKanbanInstanceIngressAccessLogEntries,
+} from "../../../src/peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import { authenticatePeerKanbanInstanceIngressRequest } from "../../../src/server/peer-kanban-instance-ingress-server";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../../../src/trpc/app-router";
 import { createTempDir } from "../../utilities/temp-dir";
@@ -121,6 +125,33 @@ describe("对端入口的 procedure 守卫", () => {
 		expect(await rejectionCodeOf(callProcedure(context, "taskCardAction.readTaskCardWithBoardColumn", {}))).toBe(
 			"BAD_REQUEST",
 		);
+	});
+
+	it("来访的写操作（含被拒的尝试）记进所属实例的来访记录；读请求不记", async () => {
+		const home = createTempDir("kanban-peer-ingress-access-log-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const context = contextFor(principal("read"));
+		// 只读档发消息：被守卫拒绝，也要记下这次尝试。
+		expect(
+			await rejectionCodeOf(callProcedure(context, "runtime.sendTaskChatMessage", { taskId: "abc12", text: "x" })),
+		).toBe("FORBIDDEN");
+		// 读请求越过守卫后停在输入校验：不记。
+		await rejectionCodeOf(callProcedure(context, "runtime.getTaskConversationHistoryPage", {}));
+		await flushPeerKanbanInstanceIngressAccessLog();
+		const entries = await readRecentPeerKanbanInstanceIngressAccessLogEntries({ limit: 10 });
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toMatchObject({
+			event: "procedure_call",
+			procedurePath: "runtime.sendTaskChatMessage",
+			taskId: "abc12",
+			grantId: "grant-under-test",
+			accessorDisplayName: "来访实例",
+			grantedPermissionLevel: "read",
+			outcome: "failed",
+			failureCode: "FORBIDDEN",
+		});
+		home.cleanup();
 	});
 
 	it("握手完成前只放行握手本身", async () => {

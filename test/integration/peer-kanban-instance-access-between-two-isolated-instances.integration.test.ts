@@ -397,14 +397,12 @@ describe(
 			);
 			expect((seenByOwner.json.task as { title: string }).title).toBe("来访实例改的标题");
 
-			// ── 建卡：同键重试只建一张，本机看板不受影响 ─────────────────────────────────────
+			// ── 建卡：不给幂等键时 CLI 按内容自己算，原样重跑只建一张；本机看板不受影响 ─────────────────
 			const createRemote = () =>
 				accessor.cli(
 					"task",
 					"create",
 					...remoteTarget,
-					"--idempotency-key",
-					"integration-create-key-1",
 					"--title",
 					"来访实例在所属实例建的卡",
 					"--prompt",
@@ -414,8 +412,10 @@ describe(
 				);
 			const firstCreate = await createRemote();
 			expect(firstCreate.json.taskCreated, JSON.stringify(firstCreate.json)).toBe(true);
+			expect(firstCreate.json.idempotencyKeyDerivedByCli).toBe(true);
 			const retriedCreate = await createRemote();
 			expect(retriedCreate.json.taskCreated).toBe(false);
+			expect(retriedCreate.json.idempotencyKey).toBe(firstCreate.json.idempotencyKey);
 			expect((retriedCreate.json.task as { id: string }).id).toBe((firstCreate.json.task as { id: string }).id);
 			const owningListAfterCreate = await owning.cli("task", "list", "--project-path", owning.repositoryPath);
 			expect((owningListAfterCreate.json as TaskListing).tasks.map((task) => task.title).sort()).toEqual(
@@ -423,6 +423,19 @@ describe(
 			);
 			const accessorListAfterCreate = await accessor.cli("task", "list", "--project-path", accessor.repositoryPath);
 			expect((accessorListAfterCreate.json as TaskListing).tasks).toHaveLength(1);
+			// 所属实例把来访的写操作记进来访记录：来源设备、procedure 与结果都在。
+			const owningAccessLog = (await owning.cli("instance", "access-log", "--limit", "200")).json as unknown as {
+				entries: Array<{ procedurePath: string | null; accessorDisplayName: string; outcome: string | null }>;
+			};
+			expect(owningAccessLog.entries).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						procedurePath: "workspace.createBacklogTaskCardForPeerInstance",
+						accessorDisplayName: "来访实例",
+						outcome: "succeeded",
+					}),
+				]),
+			);
 
 			// ── 界面建卡：浏览器经本机转发调用与 CLI 同一个入口（页面 nonce + 限定项目 ID）；目录带着所属实例的开关 ──────
 			type AdvertisedCatalog = {
@@ -438,6 +451,7 @@ describe(
 			expect(advertisedBeforeWebCreate.instances[0]?.owningInstanceAdvertisedAccess).toEqual({
 				grantedPermissionLevel: "operate",
 				acceptsNewTasksFromPeerInstances: true,
+				peerProtocolVersionCompatible: true,
 			});
 			const createFromWebUi = async (idempotencyKey: string) =>
 				(
@@ -501,8 +515,7 @@ describe(
 			expect(catalogWhileReachable.instances[0]?.projects).toHaveLength(1);
 
 			await owning.cli("instance", "grant", "revoke", "--grant-id", grantId);
-			const afterRevoke = await accessor.cli("task", "list", ...remoteTarget);
-			expect(afterRevoke.json.ok).toBe(false);
+			// 撤权之后本机第一次碰到所属实例走的是目录读取（不经 tRPC 转发）：同样要删掉看板缓存。
 			const catalogAfterRevoke = (await accessor.cli("instance", "projects")).json as unknown as Catalog;
 			expect(catalogAfterRevoke.instances[0]?.reachability.status).toBe("access_denied");
 			// 读不到时仍给出上次成功读取的项目，并标明它们是旧数据。
@@ -516,7 +529,7 @@ describe(
 			// 撤权时本机已删掉它的看板缓存：离线后 CLI 也回落不到旧数据。
 			const remoteListAfterRevokeWhileOffline = await accessor.cli("task", "list", ...remoteTarget);
 			expect(remoteListAfterRevokeWhileOffline.json.ok).toBe(false);
-			expect(JSON.stringify(remoteListAfterRevokeWhileOffline.json)).toContain("本机没有缓存过这个项目的看板");
+			expect(JSON.stringify(remoteListAfterRevokeWhileOffline.json)).toContain("本机没有这个项目的看板缓存");
 			const localListWhileOwnerOffline = await accessor.cli(
 				"task",
 				"list",
@@ -725,6 +738,16 @@ describe(
 			expect(remoteGetWhileOffline.json.ok).toBe(true);
 			expect(remoteGetWhileOffline.json.lastReadBoardFallback).toBeTruthy();
 			expect(remoteGetWhileOffline.json.taskWorkspace).toBeNull();
+			// 旧看板里没有的卡：不能说成「不存在」，只能说无法确认。
+			const remoteGetOfCardMissingFromLastReadBoard = await accessor.cli(
+				"task",
+				"get",
+				...remoteTarget,
+				"--task-id",
+				"fffff",
+			);
+			expect(remoteGetOfCardMissingFromLastReadBoard.json.ok).toBe(false);
+			expect(JSON.stringify(remoteGetOfCardMissingFromLastReadBoard.json)).toContain("无法确认这张卡是否存在");
 			const remoteUpdateWhileOffline = await accessor.cli(
 				"task",
 				"update",

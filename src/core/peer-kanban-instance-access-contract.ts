@@ -7,6 +7,7 @@ import { PERSISTENT_KANBAN_INSTANCE_ID_PATTERN } from "./peer-kanban-instance-qu
 // - grant 是单向的：A 能访问 B 不代表 B 能访问 A；撤销只影响这一个方向。
 
 // 握手双方协议号不同即视为不兼容（只显示目录、不转发操作）。可转发 procedure 的契约发生不兼容变化时递增。
+// v1 的内容以首次部署为准：首次部署之前的改动（例如最高档改名为 act_as_user）直接改 v1，不递增。
 export const PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION = 1;
 // 来访实例发往对端入口的每个请求都带自己的协议号；所属实例对协议号不一致的请求只放行握手与项目目录。
 export const PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME =
@@ -14,10 +15,12 @@ export const PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME =
 
 export const persistentKanbanInstanceIdSchema = z.string().regex(PERSISTENT_KANBAN_INSTANCE_ID_PATTERN);
 
-// 三档权限，逐级包含。operate 与 act_as_user 的分界是「所属机器的 agent 能不能认出操作来自别的设备」：
-// - operate 经看板自己的渠道下指令，所属实例标出来源（消息正文前的来源行、Queue 来源、关系账本行动者）；
+// 三档权限，逐级包含。档位只管「能做什么」；「标记来源」与档位无关，所属实例对每一次来访写操作都记下来源
+//（来访记录，见 peer-kanban-instance-ingress-access-log.ts）。operate 与 act_as_user 的分界是「所属机器的 agent
+// 能不能看到操作来自别的设备」：
+// - operate 经看板自己的渠道下指令，agent 能看到来源（消息正文前的来源行、Queue 来源）；
 // - act_as_user 在 agent 自己的交互里替所属用户出手（直接键入任务终端、答复 agent 的提问与工具权限请求），
-//   这些操作不带来源，agent 视同用户本人；批准一次工具调用或向 TUI 键入都等于在所属机器上执行命令。
+//   agent 看不到来源，视同用户本人；批准一次工具调用或向 TUI 键入都等于在所属机器上执行命令。
 export const PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS = ["read", "operate", "act_as_user"] as const;
 export const peerKanbanInstanceAccessPermissionLevelSchema = z.enum(PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS);
 export type PeerKanbanInstanceAccessPermissionLevel = z.infer<typeof peerKanbanInstanceAccessPermissionLevelSchema>;
@@ -29,7 +32,7 @@ export const PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVEL_SUMMARIES: Readonly<
 	read: "只读：查卡、读历史、看看板与 diff",
 	operate: "操作：经看板下指令（发消息、建卡、编辑、状态操作），所属实例标出来自哪台设备",
 	act_as_user:
-		"视同本人：另加直接操作任务终端、答复 agent 的提问与工具权限请求；这些操作不带来源，所属机器的 agent 视同用户本人",
+		"视同本人：另加直接操作任务终端、答复 agent 的提问与工具权限请求；agent 看不到这些操作的来源，视同用户本人（所属实例仍记下是哪台设备做的）",
 };
 
 export function doesPeerKanbanInstanceAccessPermissionLevelSatisfy(

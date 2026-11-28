@@ -15,8 +15,9 @@ import {
 // git 同步 / 切分支 / 丢弃改动、把任务转移到别的项目。
 //
 // act_as_user（视同本人）在 agent 自己的交互里替所属用户出手：直接键入任务终端、答复 agent 的提问与工具权限请求。
-// 这些操作不带来源，agent 分不出是不是用户本人。给免确认 agent 发消息（operate）本身也能间接执行命令，
-// 所以 operate 与 act_as_user 的差别是「agent 能否认出操作来自别的设备」，不是硬安全边界。
+// agent 看不到这些操作的来源，分不出是不是用户本人（所属实例仍把它们记进来访记录）。给免确认 agent 发消息
+//（operate）本身也能间接执行命令，所以 operate 与 act_as_user 的差别是「agent 能否看到操作来自别的设备」，
+// 不是硬安全边界。
 
 export type PeerKanbanInstanceIngressProcedureScope = "workspace" | "instance";
 

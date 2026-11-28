@@ -60,12 +60,50 @@ describe("在另一台设备的项目里建卡（浏览器侧）", () => {
 		expect(client.workspace.createBacklogTaskCardForPeerInstance.mutate).toHaveBeenNthCalledWith(2, request);
 	});
 
-	it("确定性的失败（权限、参数）直接抛出，不对账也不重发", async () => {
+	it("参数类的确定性失败直接抛出，不对账也不重发", async () => {
 		client.workspace.createBacklogTaskCardForPeerInstance.mutate.mockRejectedValueOnce(
-			trpcErrorWithCode("FORBIDDEN"),
+			trpcErrorWithCode("BAD_REQUEST"),
 		);
 		await expect(createBacklogTaskCardOnOwningPeerKanbanInstance("bbbbbbbbbbbb~p", request)).rejects.toThrow();
 		expect(client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus.query).not.toHaveBeenCalled();
+		expect(client.workspace.createBacklogTaskCardForPeerInstance.mutate).toHaveBeenCalledTimes(1);
+	});
+
+	it("被拒（例如回执丢失后降成只读）时先按原键查：查到就是上次那张卡；查不到照原样报错，绝不重发", async () => {
+		client.workspace.createBacklogTaskCardForPeerInstance.mutate.mockRejectedValueOnce(
+			trpcErrorWithCode("FORBIDDEN"),
+		);
+		client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus.query.mockResolvedValueOnce({
+			found: true,
+			taskId: "rem03",
+			taskIncarnationCreatedAtEpochMs: 7,
+			createdBacklogTaskCard: null,
+		});
+		await expect(createBacklogTaskCardOnOwningPeerKanbanInstance("bbbbbbbbbbbb~p", request)).resolves.toMatchObject({
+			taskId: "rem03",
+			createdByEarlierRequestWithSameIdempotencyKey: true,
+		});
+
+		client.workspace.createBacklogTaskCardForPeerInstance.mutate.mockRejectedValueOnce(
+			trpcErrorWithCode("FORBIDDEN"),
+		);
+		client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus.query.mockResolvedValueOnce({ found: false });
+		await expect(createBacklogTaskCardOnOwningPeerKanbanInstance("bbbbbbbbbbbb~p", request)).rejects.toThrow(
+			"FORBIDDEN",
+		);
+		expect(client.workspace.createBacklogTaskCardForPeerInstance.mutate).toHaveBeenCalledTimes(2);
+	});
+
+	it("结果未确认、按原键也查不到时：报错里保留「可能已经建好」，不让人以为请求没到", async () => {
+		client.workspace.createBacklogTaskCardForPeerInstance.mutate.mockRejectedValueOnce(
+			trpcErrorWithCode("BAD_GATEWAY"),
+		);
+		client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus.query.mockRejectedValueOnce(
+			trpcErrorWithCode("SERVICE_UNAVAILABLE"),
+		);
+		await expect(createBacklogTaskCardOnOwningPeerKanbanInstance("bbbbbbbbbbbb~p", request)).rejects.toThrow(
+			"可能已经建好",
+		);
 		expect(client.workspace.createBacklogTaskCardForPeerInstance.mutate).toHaveBeenCalledTimes(1);
 	});
 });

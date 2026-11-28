@@ -241,6 +241,8 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 			loadRuntimeConfig(scope.workspacePath),
 			loadWorkspaceBoardById(scope.workspaceId),
 		]);
+		// 解析有效设置时的失败（例如所选 agent 不支持单次模型覆盖）是确定的拒绝，什么也没建：明确答复，
+		// 而不是抛成内部错误——来访方会把内部错误当成「结果未确认」，多查一次、多发一次。
 		const effectiveSettings = await resolveTaskCreateEffectiveSettings({
 			workspaceRepoPath: scope.workspacePath,
 			workspaceId: scope.workspaceId,
@@ -261,7 +263,15 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 				agentId: requested.agentId,
 				worktreeMode: requested.worktreeMode,
 			},
-		});
+		}).catch((error: unknown) => ({
+			resolutionFailureMessage: error instanceof Error ? error.message : String(error),
+		}));
+		if ("resolutionFailureMessage" in effectiveSettings) {
+			return {
+				document: null,
+				result: { ok: false, error: `所属实例没有建卡：${effectiveSettings.resolutionFailureMessage}` },
+			};
+		}
 		const resolvedBaseRef = effectiveSettings.resolvedSettings.baseRef.value;
 		if (!resolvedBaseRef) {
 			return {

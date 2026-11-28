@@ -1,8 +1,11 @@
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runtimeWorkspaceStateResponseSchema } from "../../../src/core/api-contract";
-import { createPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+import {
+	createPeerKanbanInstanceLastReadWorkspaceBoardStore,
+	PeerKanbanInstanceLastReadWorkspaceBoardUnreadableError,
+} from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import { createTempDir } from "../../utilities/temp-dir";
 
 // 聚合方「上次读到的远端看板」缓存：落盘、节流、跨重启读回、撤权删除、坏文件按没有处理。
@@ -49,7 +52,7 @@ describe("上次读到的远端看板缓存", () => {
 		const root = storageRoot();
 		const qualified = `${PEER}~proj`;
 		const store = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
-		store.record(qualified, boardWithPrompt(qualified, "第一版"));
+		store.record(qualified, boardWithPrompt(qualified, "第一版"), 0);
 		await store.flush();
 		const files = await readdir(join(root, "peer-workspace-board-snapshots", PEER));
 		expect(files).toHaveLength(1);
@@ -71,9 +74,9 @@ describe("上次读到的远端看板缓存", () => {
 			storageDirectoryPath: () => root,
 			persistIntervalMs: 60_000,
 		});
-		store.record(qualified, boardWithPrompt(qualified, "第一版"));
+		store.record(qualified, boardWithPrompt(qualified, "第一版"), 0);
 		await new Promise((resolve) => setTimeout(resolve, 50));
-		store.record(qualified, boardWithPrompt(qualified, "第二版"));
+		store.record(qualified, boardWithPrompt(qualified, "第二版"), 0);
 		expect((await store.read(qualified))?.workspaceState.board.columns[0]?.cards[0]?.prompt).toBe("第二版");
 		const onDisk = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
 		expect((await onDisk.read(qualified))?.workspaceState.board.columns[0]?.cards[0]?.prompt).toBe("第一版");
@@ -89,10 +92,10 @@ describe("上次读到的远端看板缓存", () => {
 		});
 		const mine = `${PEER}~proj`;
 		const other = `${OTHER_PEER}~proj`;
-		store.record(mine, boardWithPrompt(mine, "已落盘"));
-		store.record(other, boardWithPrompt(other, "别的实例"));
+		store.record(mine, boardWithPrompt(mine, "已落盘"), 0);
+		store.record(other, boardWithPrompt(other, "别的实例"), 0);
 		await store.flush();
-		store.record(mine, boardWithPrompt(mine, "还在节流"));
+		store.record(mine, boardWithPrompt(mine, "还在节流"), 0);
 		await store.removeAllOfPeer(PEER);
 		expect(await store.read(mine)).toBeNull();
 		await store.flush();
@@ -104,7 +107,7 @@ describe("上次读到的远端看板缓存", () => {
 		const root = storageRoot();
 		const qualified = `${PEER}~proj`;
 		const store = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
-		store.record(qualified, boardWithPrompt(qualified, "x"));
+		store.record(qualified, boardWithPrompt(qualified, "x"), 0);
 		await store.flush();
 		const directory = join(root, "peer-workspace-board-snapshots", PEER);
 		const [fileName] = await readdir(directory);
@@ -115,8 +118,52 @@ describe("上次读到的远端看板缓存", () => {
 		const afterRestart = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
 		expect(await afterRestart.read(qualified)).toBeNull();
 
-		store.record("proj-without-instance", boardWithPrompt("x", "x"));
+		store.record("proj-without-instance", boardWithPrompt("x", "x"), 0);
 		await store.flush();
 		expect(await store.read("proj-without-instance")).toBeNull();
+	});
+
+	it("清理之前发出、清理之后才返回的读取不写回；清理之后发出的照常记录", async () => {
+		const root = storageRoot();
+		const qualified = `${PEER}~proj`;
+		const store = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
+		const generationBeforeRevocation = store.currentPurgeGenerationOfPeer(PEER);
+		await store.removeAllOfPeer(PEER);
+		store.record(qualified, boardWithPrompt(qualified, "撤权前就在路上"), generationBeforeRevocation);
+		await store.flush();
+		expect(await store.read(qualified)).toBeNull();
+		await expect(readdir(join(root, "peer-workspace-board-snapshots", PEER))).rejects.toThrow();
+
+		store.record(qualified, boardWithPrompt(qualified, "恢复之后"), store.currentPurgeGenerationOfPeer(PEER));
+		await store.flush();
+		expect((await store.read(qualified))?.workspaceState.board.columns[0]?.cards[0]?.prompt).toBe("恢复之后");
+	});
+
+	it("写盘失败时这一份留在内存里，读取仍然拿得到", async () => {
+		const root = storageRoot();
+		const qualified = `${PEER}~proj`;
+		// 让快照目录无法创建：同名位置放一个普通文件。
+		await writeFile(join(root, "peer-workspace-board-snapshots"), "挡路");
+		const store = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
+		store.record(qualified, boardWithPrompt(qualified, "只在内存"), 0);
+		await store.flush();
+		expect((await store.read(qualified))?.workspaceState.board.columns[0]?.cards[0]?.prompt).toBe("只在内存");
+	});
+
+	it("缓存文件在却读不出来：报读取失败，不说成没有缓存", async () => {
+		const root = storageRoot();
+		const qualified = `${PEER}~proj`;
+		const store = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
+		store.record(qualified, boardWithPrompt(qualified, "x"), 0);
+		await store.flush();
+		const directory = join(root, "peer-workspace-board-snapshots", PEER);
+		const [fileName] = await readdir(directory);
+		const filePath = join(directory, fileName ?? "");
+		await rm(filePath);
+		await mkdir(filePath);
+		const afterRestart = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
+		await expect(afterRestart.read(qualified)).rejects.toBeInstanceOf(
+			PeerKanbanInstanceLastReadWorkspaceBoardUnreadableError,
+		);
 	});
 });

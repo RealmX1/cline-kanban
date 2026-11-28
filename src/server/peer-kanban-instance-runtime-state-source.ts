@@ -18,7 +18,10 @@ import {
 	type PeerKanbanInstanceIngressRequestFailureKind,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
 import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
-import { readPeerKanbanInstanceProjectCatalog } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
+import {
+	keepOnlyProjectLevelFieldsOfPeerProjectSummary,
+	readPeerKanbanInstanceProjectCatalog,
+} from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
 
 // 聚合方的状态流数据源：让本机的状态流 hub 能把其他已配对实例的项目与看板下发给浏览器。
 //
@@ -32,7 +35,8 @@ import { readPeerKanbanInstanceProjectCatalog } from "../peer-kanban-instance-ac
 // - 看板读取按项目单飞，超时远短于转发写操作的预算。
 //
 // 给了 lastReadWorkspaceBoardStore 时，每次读到的看板都记进缓存，供所属实例离线时只读展示；
-// 所属实例拒绝访问令牌（撤权）时删掉这个实例的缓存。
+// 所属实例拒绝访问令牌（撤权）时删掉这个实例的缓存（runtime 另有统一的撤权观察，这里直接删，不依赖它是否已登记）。
+// 读不到所属实例时，目录里只留项目本身，不留任务级明细。
 
 export const PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND = {
 	unreachable: "owning_peer_kanban_instance_unreachable",
@@ -69,6 +73,7 @@ function toProjectSummaries(catalog: PeerKanbanInstanceProjectCatalog): RuntimeP
 		grantedPermissionLevel: catalog.owningInstanceAdvertisedAccess?.grantedPermissionLevel ?? null,
 		acceptsNewTasksFromPeerInstances:
 			catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
+		peerProtocolVersionCompatible: catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
 	};
 	return catalog.projects.map((project) => ({
 		...project,
@@ -183,6 +188,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 			reachability: { status: failure.kind, message: failure.message },
 			projectsAreFromLastSuccessfulRead: true,
 			owningInstanceAdvertisedAccess: null,
+			projects: known.projects.map(keepOnlyProjectLevelFieldsOfPeerProjectSummary),
 		});
 		scheduleCatalogRetry(peerId);
 		recomputeAndNotifyIfChanged();
@@ -226,6 +232,8 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 						"这个项目所属的实例尚未与本实例配对，或配对已被移除。",
 					);
 				}
+				const purgeGenerationAtRequestStart =
+					lastReadWorkspaceBoardStore?.currentPurgeGenerationOfPeer(target.persistentKanbanInstanceId) ?? 0;
 				try {
 					const state = await createPeerKanbanInstanceIngressTrpcClient(peer, {
 						workspaceId: target.workspaceId,
@@ -235,7 +243,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 						state,
 						target.persistentKanbanInstanceId,
 					);
-					lastReadWorkspaceBoardStore?.record(qualifiedWorkspaceId, qualifiedState);
+					lastReadWorkspaceBoardStore?.record(qualifiedWorkspaceId, qualifiedState, purgeGenerationAtRequestStart);
 					return qualifiedState;
 				} catch (error) {
 					const failure = classifyPeerKanbanInstanceIngressRequestFailure(error);

@@ -1159,6 +1159,109 @@ describe("TaskEditorDialog interactions", () => {
 			expect(props.onOpenChange).not.toHaveBeenCalledWith(false);
 		});
 
+		function startResult(agentSessionStartOutcome: string, extra: Record<string, unknown> = {}) {
+			return {
+				taskCardActionCommandExecutionOutcome: "command_completed_by_runtime",
+				response: {
+					agentSessionStartOutcome,
+					taskCardSnapshotAfterAction: { taskCard: { createdAt: 80 } },
+					...extra,
+				},
+			} as unknown as Awaited<
+				ReturnType<typeof taskCardActionCommands.startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime>
+			>;
+		}
+		function remotePropsWithPerCardPrompts() {
+			const props = remoteProps();
+			props.onCreate = vi.fn((options) => {
+				if (!options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation) return null;
+				options.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation(
+					remoteFields({ prompt: options.promptOverride ?? "?" }),
+				);
+				return TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE;
+			});
+			return props;
+		}
+
+		it("创建并启动：卡建好但启动失败时编辑器照常收尾，不留可再次提交的表单；启动带上刚建好的卡的创建时间", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const createOnOwner = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockResolvedValue({ ok: true, taskId: "rem04", taskIncarnationCreatedAtEpochMs: 80 });
+			const start = vi
+				.spyOn(taskCardActionCommands, "startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime")
+				.mockResolvedValue(
+					startResult("agent_session_start_failed", {
+						agentSessionStartFailureMessage: "claude: command not found",
+					}),
+				);
+			const props = remoteProps();
+			await render(props);
+			await act(async () => resolveDraftRead(null));
+			await act(async () => findButtonByText("创建并启动")?.click());
+			expect(createOnOwner).toHaveBeenCalledTimes(1);
+			expect(start).toHaveBeenCalledWith(
+				expect.objectContaining({ taskId: "rem04", expectedTaskIncarnationCreatedAtEpochMs: 80 }),
+			);
+			expect(props.onOpenChange).toHaveBeenCalledWith(false);
+		});
+
+		it("批量：前一张建好、后一张结果未确认，重试时后一张沿用原来的幂等键", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const createOnOwner = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockResolvedValueOnce({ ok: true, taskId: "remA", taskIncarnationCreatedAtEpochMs: 1 })
+				.mockRejectedValueOnce(new Error("这次写操作的结果未确认"))
+				.mockResolvedValue({ ok: true, taskId: "remB", taskIncarnationCreatedAtEpochMs: 2 });
+			const props = remotePropsWithPerCardPrompts();
+			props.prompt = "- 第一张\n- 第二张\n- 第三张";
+			await render(props);
+			await act(async () => resolveDraftRead(null));
+			await act(async () => findButtonByText("Split into 3 tasks")?.click());
+			await act(async () => findButtonByText("Create 3 tasks")?.click());
+			await act(async () => findButtonByText("Create 2 tasks")?.click());
+			const keysOfSecondCard = createOnOwner.mock.calls
+				.filter(([, request]) => request.requested.prompt === "第二张")
+				.map(([, request]) => request.idempotencyKey);
+			expect(keysOfSecondCard).toHaveLength(2);
+			expect(keysOfSecondCard[1]).toBe(keysOfSecondCard[0]);
+		});
+
+		it("批量启动：某张卡建好但启动失败，它不再留在待提交列表里，不会被再建一次", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			let sequence = 0;
+			const createOnOwner = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockImplementation(async () => {
+					sequence += 1;
+					return { ok: true, taskId: `rem${sequence}`, taskIncarnationCreatedAtEpochMs: sequence };
+				});
+			vi.spyOn(taskCardActionCommands, "startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime")
+				.mockResolvedValueOnce(startResult("agent_session_started"))
+				.mockResolvedValueOnce(
+					startResult("agent_session_start_failed", {
+						agentSessionStartFailureMessage: "claude: command not found",
+					}),
+				)
+				.mockResolvedValue(startResult("agent_session_started"));
+			const props = remotePropsWithPerCardPrompts();
+			props.prompt = "- 第一张\n- 第二张";
+			props.onCreateAndStartMultiple = vi.fn(() => []);
+			await render(props);
+			await act(async () => resolveDraftRead(null));
+			await act(async () => findButtonByText("Split into 2 tasks")?.click());
+			await act(async () => findButtonByText("Start 2 tasks")?.click());
+			// 失败的那张不再留在剩余列表里：界面上没有「再提交 1 张」的入口。
+			expect(
+				Array.from(document.body.querySelectorAll("button")).some((button) =>
+					/^(Start|Create) 1 /u.test(button.textContent?.trim() ?? ""),
+				),
+			).toBe(false);
+			expect(createOnOwner.mock.calls.filter(([, request]) => request.requested.prompt === "第二张")).toHaveLength(
+				1,
+			);
+		});
+
 		it("所属实例关着「接收新任务」时说明去哪里打开", async () => {
 			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
 			vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance").mockResolvedValue({

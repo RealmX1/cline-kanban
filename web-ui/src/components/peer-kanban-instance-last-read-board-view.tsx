@@ -1,3 +1,4 @@
+import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { ChevronDown, ChevronRight, Clock } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -41,7 +42,8 @@ function LastReadBoardCard({
 	sessions: RuntimeWorkspaceStateResponse["sessions"];
 }): React.ReactElement {
 	const [isExpanded, setIsExpanded] = useState(false);
-	const activity = deriveCardSessionActivity(sessions[card.id]);
+	// 主会话交接之后，当前主会话不一定是以卡片 ID 为键的那一条：与在线看板一样按主会话绑定解析。
+	const activity = deriveCardSessionActivity(resolveMainTaskConversationSessionSummary(card, sessions) ?? undefined);
 	return (
 		<li className="rounded-md border border-border bg-surface-2">
 			<button

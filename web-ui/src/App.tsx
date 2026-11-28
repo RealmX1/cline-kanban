@@ -970,18 +970,19 @@ export default function App(): ReactElement {
 	const taskCreationTargetProjectFieldOfTaskEditorDialog = useMemo((): TaskCreationTargetProjectField | undefined => {
 		return {
 			taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
-			// 建卡：本机项目，加上此刻能受理新任务的其他设备的项目。编辑：只列与任务同一实例的项目——
-			// 把任务挪到另一个实例永远不经对端通道。
+			// 建卡：本机项目，加上此刻能受理新任务的其他设备的项目。编辑本机任务：只列本机项目——把任务挪到另一个实例
+			// 永远不经对端通道。编辑另一台设备上的任务：只列它自己所在的项目——跨项目迁移不对来访实例开放。
 			selectableProjects: projects
 				.filter((project) => project.availability.status === "available")
-				.filter((project) =>
-					editingTaskId
-						? areProjectsOnTheSameKanbanInstance(
-								project,
-								projects.find((candidate) => candidate.id === editTaskWorkspaceId),
-							)
-						: describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(project) === null,
-				)
+				.filter((project) => {
+					if (!editingTaskId) {
+						return describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(project) === null;
+					}
+					const projectOfEditedTask = projects.find((candidate) => candidate.id === editTaskWorkspaceId);
+					return projectOfEditedTask?.owningPeerKanbanInstance
+						? project.id === projectOfEditedTask.id
+						: areProjectsOnTheSameKanbanInstance(project, projectOfEditedTask);
+				})
 				.sort((left, right) => left.name.localeCompare(right.name))
 				.map((project) => ({
 					workspaceId: project.id,

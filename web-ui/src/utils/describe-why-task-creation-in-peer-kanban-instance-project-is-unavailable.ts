@@ -10,6 +10,9 @@ export function describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavail
 	if (project.availability.status !== "available" || owner.reachabilityStatus !== "reachable") {
 		return `「${owner.displayName}」当前读不到，暂时不能在它的项目里建卡。`;
 	}
+	if (owner.peerProtocolVersionCompatible === false) {
+		return `「${owner.displayName}」与本机的跨实例协议版本不一致，只能查看它的项目目录；请把两台设备升级到相同版本后再建卡。`;
+	}
 	if (owner.grantedPermissionLevel === "read") {
 		return `「${owner.displayName}」给本机的是只读权限（read），不能在它的项目里建卡；需要在那台设备上把授权调到 operate 或以上。`;
 	}

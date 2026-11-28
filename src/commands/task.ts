@@ -92,6 +92,7 @@ import {
 	loadWorkspaceContext,
 	resolveWorkspacePath,
 } from "../state/workspace-state";
+import { KANBAN_HOOK_TASK_ID_ENV, KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
 import { MAX_WAIT_FOR_AGENT_IDLE_UPPER_BOUND_MS } from "../trpc/agent-idle-gated-programmatic-task-chat-message-enqueue";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 import { retryCliRuntimeRequestWhileKanbanRuntimeRestarts } from "./cli-runtime-request-retry-while-kanban-runtime-restarts";
@@ -525,11 +526,20 @@ async function readWorkspaceStateForTaskReadCommand(workspace: {
 		};
 	} catch (error) {
 		if (!workspace.peerInstanceTarget || !isOwningPeerInstanceTemporarilyUnreadable(error)) throw error;
-		const { lastReadBoard } = await createRuntimeTrpcClient(null)
+		const lastReadBoard = await createRuntimeTrpcClient(null)
 			.peerInstanceAccess.readLastReadPeerWorkspaceBoard.query({ qualifiedWorkspaceId: workspace.workspaceId })
-			.catch(() => ({ lastReadBoard: null }));
+			.then(
+				(response) => response.lastReadBoard,
+				(cacheReadError: unknown) => {
+					throw new Error(
+						`${toErrorMessage(error)} 本机缓存的旧看板也读不出来，无法回落：${toErrorMessage(cacheReadError)}`,
+					);
+				},
+			);
 		if (!lastReadBoard) {
-			throw new Error(`${toErrorMessage(error)} 本机没有缓存过这个项目的看板，无法回落到旧数据。`);
+			throw new Error(
+				`${toErrorMessage(error)} 本机没有这个项目的看板缓存（没有读到过，或因撤权、移除配对已删除），无法回落到旧数据。`,
+			);
 		}
 		return {
 			state: lastReadBoard.workspaceState,
@@ -585,12 +595,16 @@ async function listTasks(input: {
 			)
 			.map((task) => ({ task, columnId: boardColumn.id }));
 	});
-	// 旧数据没有工作树状态：那要问所属实例。
+	// 旧数据没有工作树状态：那要问所属实例。看板已经读到、只是工作树状态没读到时照常列出任务，状态标成未知并说明原因。
+	let taskWorkspaceGitStatusesUnavailableReason: string | null = null;
 	const taskWorkspaceGitStatusesResponse = lastReadBoardFallback
 		? { taskWorkspaceGitStatuses: {} as Record<string, never> }
-		: await runtimeClient.workspace.getTaskWorkspaceGitStatuses.query({
-				taskIds: selectedTasks.map(({ task }) => task.id),
-			});
+		: await runtimeClient.workspace.getTaskWorkspaceGitStatuses
+				.query({ taskIds: selectedTasks.map(({ task }) => task.id) })
+				.catch((error: unknown) => {
+					taskWorkspaceGitStatusesUnavailableReason = toErrorMessage(error);
+					return { taskWorkspaceGitStatuses: {} as Record<string, never> };
+				});
 	const tasks = selectedTasks.map(({ task, columnId }) =>
 		formatTaskRecord(
 			state,
@@ -605,6 +619,7 @@ async function listTasks(input: {
 		workspacePath: workspace.repoPath,
 		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget),
 		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
+		...(taskWorkspaceGitStatusesUnavailableReason ? { taskWorkspaceGitStatusesUnavailableReason } : {}),
 		column: input.column ?? null,
 		tasks,
 		count: tasks.length,
@@ -722,6 +737,12 @@ async function getTaskFromRuntimeWorkspace(
 
 	const found = findTaskRecord(state, taskId);
 	if (!found) {
+		// 旧看板里没有不等于不存在：它可能是上次读取之后才建的。
+		if (lastReadBoardFallback) {
+			throw new Error(
+				`Task "${taskId}" 不在本机 ${lastReadBoardFallback.capturedAt} 读到的旧看板里；所属实例当前读不到（${lastReadBoardFallback.owningInstanceUnreadableReason}），无法确认这张卡是否存在。`,
+			);
+		}
 		return null;
 	}
 	if (
@@ -808,10 +829,6 @@ async function createTaskOnPeerInstance(
 ): Promise<JsonRecord> {
 	assertCreationPlanModeWasExplicitlySelected(input.startInPlanMode);
 	if (input.startInPlanMode === undefined) throw new Error("--start-in-plan-mode 必须显式选择 true 或 false。");
-	const idempotencyKey = options.idempotencyKey?.trim();
-	if (!idempotencyKey) {
-		throw new Error("在其他实例建卡必须提供 --idempotency-key：回执丢失后用同一个键重试，才不会建出两张卡。");
-	}
 	const optionsOnlyMeaningfulOnThisMachine = [
 		[options.preview, "--preview"],
 		[input.expectResolvedSettingsFingerprint, "--expect-resolved-settings-fingerprint"],
@@ -828,28 +845,44 @@ async function createTaskOnPeerInstance(
 		);
 	}
 	const client = createRuntimeTrpcClient(peerInstanceTarget.qualifiedWorkspaceId);
-	const request = {
-		idempotencyKey,
-		requested: {
-			title: input.title,
-			taskDescription: input.taskDescription,
-			backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
-			prompt: input.prompt,
-			baseRef: input.baseRef,
-			startInPlanMode: input.startInPlanMode,
-			taskAgentPermissionMode: input.taskAgentPermissionMode,
-			autoReviewEnabled: input.autoReviewEnabled,
-			autoReviewMode: input.autoReviewMode,
-			agentId: input.agentId,
-			worktreeMode: input.worktreeMode,
-			modelId: input.modelId,
-		},
+	const requested = {
+		title: input.title,
+		taskDescription: input.taskDescription,
+		backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
+		prompt: input.prompt,
+		baseRef: input.baseRef,
+		startInPlanMode: input.startInPlanMode,
+		taskAgentPermissionMode: input.taskAgentPermissionMode,
+		autoReviewEnabled: input.autoReviewEnabled,
+		autoReviewMode: input.autoReviewMode,
+		agentId: input.agentId,
+		worktreeMode: input.worktreeMode,
+		modelId: input.modelId,
 	};
+	// 没给 --idempotency-key 时由 CLI 按「发起会话 + 目标项目 + 建卡内容」算一个：原样重跑同一条命令得到同一个键，
+	// 回执丢失后重试不会建出两张卡，调用方不必自己保管键。要刻意建两张内容相同的卡时显式给不同的键。
+	const explicitIdempotencyKey = options.idempotencyKey?.trim() || null;
+	const idempotencyKey =
+		explicitIdempotencyKey ??
+		`cli-derived-${createHash("sha256")
+			.update(
+				JSON.stringify({
+					callingKanbanTaskConversationSessionId: process.env[KANBAN_HOOK_TASK_ID_ENV] ?? null,
+					callingWorkspaceId: process.env[KANBAN_HOOK_WORKSPACE_ID_ENV] ?? null,
+					qualifiedWorkspaceId: peerInstanceTarget.qualifiedWorkspaceId,
+					requested,
+				}),
+			)
+			.digest("hex")
+			.slice(0, 40)}`;
+	const request = { idempotencyKey, requested };
 	const deadline = createPeerInstanceCommandDeadline();
 	const resultUnconfirmed = (detail: string) =>
 		new Error(
 			`这次建卡的结果未确认（${detail}）：所属实例「${peerInstanceTarget.owningInstance.displayName}」可能已经建好。` +
-				`用同一个 --idempotency-key ${idempotencyKey} 重试只会得到同一张卡。`,
+				(explicitIdempotencyKey
+					? `用同一个 --idempotency-key ${idempotencyKey} 重试只会得到同一张卡。`
+					: "原样重跑这条命令只会得到同一张卡。"),
 		);
 	const create = async (signal: AbortSignal | null) => {
 		if (!signal) throw resultUnconfirmed("CLI 剩余时间不够再发一次请求");
@@ -857,28 +890,43 @@ async function createTaskOnPeerInstance(
 	};
 	// 所属实例按「grant + 幂等键」去重。结果不明时先按原键查（只读档即可：建卡后被降档也能对账），
 	// 查到就是那张卡；确认没有才用同一个请求再发一次。确定性的失败（参数、权限、开关）直接报出，不重发。
-	let response: Awaited<ReturnType<typeof create>>;
-	try {
-		response = await create(deadline.signal());
-	} catch (creationError) {
-		if (!isPeerInstanceWriteOutcomeUnconfirmed(creationError)) throw creationError;
+	const findEarlierCreationWithSameKey = async () => {
 		const statusSignal = deadline.signal();
 		const status = statusSignal
 			? await client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus
 					.query({ idempotencyKey }, { signal: statusSignal })
 					.catch(() => null)
 			: null;
-		if (status === null) throw resultUnconfirmed(toErrorMessage(creationError));
-		if (status.found) {
-			response = {
-				ok: true,
-				createdByEarlierRequestWithSameIdempotencyKey: true,
-				createdBacklogTaskCard: status.createdBacklogTaskCard,
-				taskId: status.taskId,
-				...(status.taskIncarnationCreatedAtEpochMs === null
-					? {}
-					: { taskIncarnationCreatedAtEpochMs: status.taskIncarnationCreatedAtEpochMs }),
-			};
+		if (!status) return null;
+		return status.found
+			? {
+					found: true as const,
+					response: {
+						ok: true,
+						createdByEarlierRequestWithSameIdempotencyKey: true,
+						createdBacklogTaskCard: status.createdBacklogTaskCard,
+						taskId: status.taskId,
+						...(status.taskIncarnationCreatedAtEpochMs === null
+							? {}
+							: { taskIncarnationCreatedAtEpochMs: status.taskIncarnationCreatedAtEpochMs }),
+					},
+				}
+			: { found: false as const };
+	};
+	let response: Awaited<ReturnType<typeof create>>;
+	try {
+		response = await create(deadline.signal());
+	} catch (creationError) {
+		// 被拒（例如上次回执丢失之后授权降成了只读）：只读档仍能按原键查，查到就是上次建好的那张卡。
+		const refused = (creationError as { data?: { code?: unknown } | null } | null)?.data?.code === "FORBIDDEN";
+		if (!refused && !isPeerInstanceWriteOutcomeUnconfirmed(creationError)) throw creationError;
+		const earlier = await findEarlierCreationWithSameKey();
+		if (earlier?.found) {
+			response = earlier.response;
+		} else if (refused) {
+			throw creationError;
+		} else if (earlier === null) {
+			throw resultUnconfirmed(toErrorMessage(creationError));
 		} else {
 			try {
 				response = await create(deadline.signal());
@@ -906,6 +954,7 @@ async function createTaskOnPeerInstance(
 		taskCreated: response.createdByEarlierRequestWithSameIdempotencyKey !== true,
 		createdByEarlierRequestWithSameIdempotencyKey: response.createdByEarlierRequestWithSameIdempotencyKey === true,
 		idempotencyKey,
+		idempotencyKeyDerivedByCli: explicitIdempotencyKey === null,
 		...describePeerInstanceTargetForOutput(peerInstanceTarget),
 		...(response.resolvedSettings === undefined ? {} : { resolvedSettings: response.resolvedSettings }),
 		...(response.resolvedSettingsFingerprint
@@ -2841,7 +2890,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		)
 		.option(
 			"--idempotency-key <key>",
-			"仅与 --instance 一起使用（且必填）：这一次建卡意图的稳定键。回执丢失后用同一个键重试只会得到同一张卡。",
+			"仅与 --instance 一起使用：这一次建卡意图的稳定键。省略时 CLI 按发起会话、目标项目与建卡内容自动生成，原样重跑同一条命令只会得到同一张卡；要刻意建两张内容相同的卡时给不同的键。",
 		)
 		.action(
 			async (options: {

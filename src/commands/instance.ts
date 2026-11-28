@@ -6,6 +6,7 @@
 //           kanban instance grant issue --accessor-name A --permission read   → 输出一次性配对码
 //   在 A 上：kanban instance peer add --url http://<B>:<端口> --pairing-code <配对码>
 // 撤权在 B 上执行 grant revoke，下一次请求即生效；B 的 runtime 停着时也能撤、能降档、能关入口。
+// B 上 access-log 列出 A 做过的写操作与终端连接（标记一律记下，与 agent 能否看到来源无关）。
 
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
@@ -19,6 +20,7 @@ import {
 	revokeIssuedPeerKanbanInstanceAccessGrant,
 	setIssuedPeerKanbanInstanceAccessGrantPermissionLevel,
 } from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import { readRecentPeerKanbanInstanceIngressAccessLogEntries } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import { updatePeerKanbanInstanceAccessLocalSettings } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { isRuntimeConnectionRefusedTransportError } from "./cli-runtime-request-retry-while-kanban-runtime-restarts";
 import { createRuntimeTrpcClient } from "./task";
@@ -235,6 +237,21 @@ export function registerInstanceCommand(program: Command) {
 						revokedWhileKanbanRuntimeWasNotRunning: true,
 					};
 				}
+			}),
+		);
+
+	instance
+		.command("access-log")
+		.description(
+			"本实例作为所属实例，其他实例经对端入口做过的写操作与终端连接（新的在前）。直接读本机文件，runtime 未运行时也能查。",
+		)
+		.option("--limit <count>", "最多列出多少条。", "50")
+		.action(async (options: { limit: string }) =>
+			runInstanceCommand(async () => {
+				const limit = Number.parseInt(options.limit, 10);
+				if (!Number.isInteger(limit) || limit < 1 || limit > 10_000)
+					throw new Error("--limit 只接受 1 到 10000 的整数。");
+				return { entries: await readRecentPeerKanbanInstanceIngressAccessLogEntries({ limit }) };
 			}),
 		);
 

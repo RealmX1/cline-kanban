@@ -75,7 +75,13 @@ const WORKSPACE_STATE_READ_PROCEDURE_PATH = "workspace.getState";
 
 function recordForwardedWorkspaceStateReads(
 	store: PeerKanbanInstanceLastReadWorkspaceBoardStore,
-	input: { qualifiedWorkspaceId: string; procedurePaths: string[]; isBatch: boolean; qualifiedResponse: unknown },
+	input: {
+		qualifiedWorkspaceId: string;
+		procedurePaths: string[];
+		isBatch: boolean;
+		qualifiedResponse: unknown;
+		purgeGenerationAtRequestStart: number;
+	},
 ): void {
 	input.procedurePaths.forEach((path, index) => {
 		if (path !== WORKSPACE_STATE_READ_PROCEDURE_PATH) return;
@@ -89,7 +95,9 @@ function recordForwardedWorkspaceStateReads(
 			typeof envelope === "object" && envelope !== null
 				? (envelope as { result?: { data?: unknown } }).result?.data
 				: undefined;
-		if (typeof data === "object" && data !== null) store.record(input.qualifiedWorkspaceId, data);
+		if (typeof data === "object" && data !== null) {
+			store.record(input.qualifiedWorkspaceId, data, input.purgeGenerationAtRequestStart);
+		}
 	});
 }
 
@@ -248,6 +256,9 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 
 		const requestTimeoutMs =
 			method === "GET" ? FORWARDED_READ_REQUEST_TIMEOUT_MS : FORWARDED_WRITE_REQUEST_TIMEOUT_MS;
+		// 发请求之前取清理代次：请求在路上时发生撤权或移除配对，读到的看板不写进缓存。
+		const purgeGenerationAtRequestStart =
+			dependencies.lastReadWorkspaceBoardStore?.currentPurgeGenerationOfPeer(target.persistentKanbanInstanceId) ?? 0;
 		const sendToOwningInstance = async () =>
 			await (dependencies.fetchFromOwningInstance ?? fetch)(upstreamUrl, {
 				method,
@@ -337,6 +348,28 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		} catch {
 			return reject("BAD_GATEWAY", `所属实例「${peer.displayName}」返回了无法解析的响应。`);
 		}
+		// 入口在进 tRPC 之前自己拒绝的请求，正文是 `{ error: "<说明>" }` 而不是 tRPC 的错误信封：换成本机调用方认得的错误，
+		// 否则 tRPC 客户端只会报「响应无法解析」。入口兜底的 500 可能发生在执行之后，写请求按结果未确认报。
+		const ingressLevelRejectionMessage =
+			!upstreamResponse.ok &&
+			typeof upstreamJson === "object" &&
+			upstreamJson !== null &&
+			typeof (upstreamJson as { error?: unknown }).error === "string"
+				? (upstreamJson as { error: string }).error
+				: null;
+		if (ingressLevelRejectionMessage !== null) {
+			if (upstreamResponse.status >= 500 && method !== "GET") {
+				return rejectUnconfirmedWrite(`所属实例的对端入口处理请求时出错（${ingressLevelRejectionMessage}）`);
+			}
+			return reject(
+				upstreamResponse.status === 403
+					? "FORBIDDEN"
+					: upstreamResponse.status === 404
+						? "NOT_FOUND"
+						: "BAD_GATEWAY",
+				`所属实例「${peer.displayName}」的对端入口拒绝了这次请求（HTTP ${upstreamResponse.status}）：${ingressLevelRejectionMessage}`,
+			);
+		}
 		const qualifiedResponse = qualifyBareWorkspaceIdsFromOwningKanbanInstance(
 			upstreamJson,
 			target.persistentKanbanInstanceId,
@@ -347,6 +380,7 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				procedurePaths,
 				isBatch,
 				qualifiedResponse,
+				purgeGenerationAtRequestStart,
 			});
 		}
 		response.writeHead(upstreamResponse.status, {

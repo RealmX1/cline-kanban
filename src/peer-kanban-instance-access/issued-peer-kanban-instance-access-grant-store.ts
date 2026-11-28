@@ -18,7 +18,11 @@ const grantRecordSchema = z.object({
 	boundAccessorPersistentKanbanInstanceId: persistentKanbanInstanceIdSchema.nullable(),
 	boundAccessorDisplayName: z.string().nullable(),
 	accessTokenSha256: z.string().regex(/^[0-9a-f]{64}$/u),
-	permissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
+	// 最高档首版开发期间叫 operate_and_terminal，后改名 act_as_user：读到旧名时按新名理解，不让一条旧记录拖垮整个 grant 文件。
+	permissionLevel: z.preprocess(
+		(value) => (value === "operate_and_terminal" ? "act_as_user" : value),
+		peerKanbanInstanceAccessPermissionLevelSchema,
+	),
 	issuedAtEpochMs: z.number(),
 	revokedAtEpochMs: z.number().nullable(),
 });

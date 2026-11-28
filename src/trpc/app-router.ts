@@ -565,6 +565,7 @@ import {
 	peerKanbanInstanceOriginatedTaskMessageStatusResponseSchema,
 } from "../core/peer-kanban-instance-originated-task-message-contract";
 import { peerKanbanInstanceProjectCatalogsResponseSchema } from "../core/peer-kanban-instance-project-catalog-contract";
+import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import {
 	type ListPermanentlyDeletedTaskCardsRequest,
 	type ListPermanentlyDeletedTaskCardsResponse,
@@ -745,6 +746,7 @@ import {
 	PeerKanbanInstanceHandshakeRejectedError,
 	pairWithOwningKanbanInstanceUsingPairingCode,
 } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import { recordPeerKanbanInstanceIngressAccess } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import {
 	enforceCurrentGrantsOnLivePeerKanbanInstanceConnections,
 	getActivePeerKanbanInstanceIngressListener,
@@ -1546,36 +1548,69 @@ const t = initTRPC.context<RuntimeTrpcContext>().create({
 // 所有 procedure 的共同基座：来访实例（对端入口鉴权通过的请求）只能调用分类表里登记、且档位足够的 procedure，
 // 其余一律拒绝；本机请求不带来访身份，直接放行。每个 procedure 都必须从这里（或其派生基座）构造，
 // 不能绕开它直接取 tRPC 的裸 procedure——那会跳过这道默认拒绝的闸（有测试逐个 procedure 验证）。
-const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(async ({ ctx, next, path, getRawInput }) => {
-	const principal = ctx.peerKanbanInstanceAccessorPrincipal;
-	if (!principal) return next();
-	const decision = decidePeerKanbanInstanceIngressProcedureAccess(principal.permissionLevel, path);
-	if (!decision.allowed) {
-		throw new TRPCError({
-			code: "FORBIDDEN",
-			message:
-				decision.reason === "granted_permission_level_insufficient"
-					? `所属实例授予的权限档位（${principal.permissionLevel}）不足以执行这个操作，需要 ${decision.requiredPermissionLevel}。`
-					: "这个操作不对其他实例开放，请在所属实例上执行。",
-		});
-	}
-	// 握手完成前 grant 还没绑定来访实例身份：此时只放行握手本身，其余请求没有可记录的来源实例。
-	if (
-		principal.accessorPersistentKanbanInstanceId === null &&
-		path !== PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH
-	) {
-		throw new TRPCError({ code: "FORBIDDEN", message: "这个 grant 尚未完成握手配对。" });
-	}
-	// 用户自己的 shell 终端和侧边栏 agent 不是任务会话：不论 procedure、不论档位，来访请求都不能指向它们。
-	if (doesRequestInputReferenceSessionOutsideTaskAgentSessions(await getRawInput())) {
-		throw new TRPCError({
-			code: "FORBIDDEN",
-			message: "其他实例只能访问任务的 agent 会话，不能访问所属设备上用户自己的终端或侧边栏会话。",
-		});
-	}
-	const result = await next();
-	return result.ok ? { ...result, data: sanitizeResponseDataForPeerKanbanInstance(result.data) } : result;
-});
+const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
+	async ({ ctx, next, path, type, getRawInput }) => {
+		const principal = ctx.peerKanbanInstanceAccessorPrincipal;
+		if (!principal) return next();
+		// 来访的写操作一律记进所属实例的来访记录（被拒的尝试也记）：档位管能不能做，标记对所有写操作都生效。
+		const recordWriteAttempt = (rawInput: unknown, outcome: "succeeded" | "failed", failureCode: string | null) => {
+			if (type !== "mutation" || path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH) return;
+			const taskId =
+				typeof rawInput === "object" &&
+				rawInput !== null &&
+				typeof (rawInput as { taskId?: unknown }).taskId === "string"
+					? (rawInput as { taskId: string }).taskId
+					: null;
+			recordPeerKanbanInstanceIngressAccess({
+				grantId: principal.grantId,
+				accessorPersistentKanbanInstanceId: principal.accessorPersistentKanbanInstanceId,
+				accessorDisplayName: principal.accessorDisplayName,
+				grantedPermissionLevel: principal.permissionLevel,
+				event: "procedure_call",
+				procedurePath: path,
+				workspaceId: ctx.requestedWorkspaceId ?? null,
+				taskId,
+				forwardedActorAsDeclaredByAccessor:
+					ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin
+						?.actorAsResolvedByOriginKanbanInstance ?? null,
+				outcome,
+				failureCode,
+				terminalChannel: null,
+				terminalInboundByteCount: null,
+			});
+		};
+		const decision = decidePeerKanbanInstanceIngressProcedureAccess(principal.permissionLevel, path);
+		if (!decision.allowed) {
+			recordWriteAttempt(await getRawInput().catch(() => null), "failed", "FORBIDDEN");
+			throw new TRPCError({
+				code: "FORBIDDEN",
+				message:
+					decision.reason === "granted_permission_level_insufficient"
+						? `所属实例授予的权限档位（${principal.permissionLevel}）不足以执行这个操作，需要 ${decision.requiredPermissionLevel}。`
+						: "这个操作不对其他实例开放，请在所属实例上执行。",
+			});
+		}
+		// 握手完成前 grant 还没绑定来访实例身份：此时只放行握手本身，其余请求没有可记录的来源实例。
+		if (
+			principal.accessorPersistentKanbanInstanceId === null &&
+			path !== PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH
+		) {
+			throw new TRPCError({ code: "FORBIDDEN", message: "这个 grant 尚未完成握手配对。" });
+		}
+		const rawInput = await getRawInput();
+		// 用户自己的 shell 终端和侧边栏 agent 不是任务会话：不论 procedure、不论档位，来访请求都不能指向它们。
+		if (doesRequestInputReferenceSessionOutsideTaskAgentSessions(rawInput)) {
+			recordWriteAttempt(rawInput, "failed", "FORBIDDEN");
+			throw new TRPCError({
+				code: "FORBIDDEN",
+				message: "其他实例只能访问任务的 agent 会话，不能访问所属设备上用户自己的终端或侧边栏会话。",
+			});
+		}
+		const result = await next();
+		recordWriteAttempt(rawInput, result.ok ? "succeeded" : "failed", result.ok ? null : result.error.code);
+		return result.ok ? { ...result, data: sanitizeResponseDataForPeerKanbanInstance(result.data) } : result;
+	},
+);
 
 // 带了 runtime 不认识的页面加载 nonce 的请求一律拒绝（可重试，Y-EVENT-9）：继续执行就会把一个页面请求记成
 // 裸 tRPC 调用方，而 live 事件写入后不能改写。签发 nonce 的 procedure 本身不过这道闸（它就是重取的入口）。
@@ -3244,9 +3279,20 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 					.nullable(),
 			}),
 		)
-		.query(async ({ input }) => ({
-			lastReadBoard: await getPeerKanbanInstanceLastReadWorkspaceBoardStore().read(input.qualifiedWorkspaceId),
-		})),
+		.query(async ({ input }) => {
+			// 只给仍在配对中的实例：移除配对之后残留的（或迟到写回的）缓存一律不展示。
+			const target = parsePeerKanbanInstanceQualifiedWorkspaceId(input.qualifiedWorkspaceId);
+			const stillPaired =
+				target !== null &&
+				(await listPairedPeerKanbanInstances()).some(
+					(peer) => peer.persistentKanbanInstanceId === target.persistentKanbanInstanceId,
+				);
+			return {
+				lastReadBoard: stillPaired
+					? await getPeerKanbanInstanceLastReadWorkspaceBoardStore().read(input.qualifiedWorkspaceId)
+					: null,
+			};
+		}),
 	// 各已配对实例的项目目录（项目 ID 带实例限定）。对端离线时返回上次成功读取的快照并标明时间。
 	listPeerProjectCatalogs: localInstanceAdministrationProcedure
 		.input(z.object({ instance: z.string().min(1).optional() }).optional())

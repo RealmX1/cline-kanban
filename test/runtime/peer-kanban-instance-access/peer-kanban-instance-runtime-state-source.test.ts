@@ -1,8 +1,25 @@
+import { readdir } from "node:fs/promises";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { upsertPairedPeerKanbanInstance } from "../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
-import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+import {
+	findPairedPeerKanbanInstanceRecordWithAccessToken,
+	upsertPairedPeerKanbanInstance,
+} from "../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-access-json-document-store";
+import {
+	checkPairedPeerKanbanInstanceRecord,
+	performPeerKanbanInstanceIngressHandshakeAsAccessor,
+} from "../../../src/peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import {
+	getPeerKanbanInstanceLastReadWorkspaceBoardStore,
+	type PeerKanbanInstanceLastReadWorkspaceBoardStore,
+} from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+import {
+	readPeerKanbanInstanceProjectCatalog,
+	removePeerKanbanInstanceProjectCatalogSnapshot,
+} from "../../../src/peer-kanban-instance-access/peer-kanban-instance-project-catalog";
 import {
 	createPeerKanbanInstanceRuntimeStateSource,
 	PeerKanbanInstanceWorkspaceStateUnavailableError,
@@ -34,6 +51,8 @@ async function startFakeOwningInstance(behavior: {
 	hang: boolean;
 	projectName: string;
 	revoked?: boolean;
+	// 看板读取被拒：tRPC 层按档位拒绝（带 tRPC 错误信封的 403），或入口自己拒绝（正文 `{ error: "<说明>" }`）。
+	getStateRejection?: "trpc_forbidden" | "ingress_level_forbidden";
 	advertised?: { grantedPermissionLevel: string; acceptsNewTasksFromPeerInstances: boolean };
 }) {
 	const requestCountsByPath = new Map<string, number>();
@@ -71,6 +90,17 @@ async function startFakeOwningInstance(behavior: {
 				grantId: "grant-aaaaaaaaaaaa",
 				...behavior.advertised,
 			});
+			return;
+		}
+		if (path === "workspace.getState" && behavior.getStateRejection) {
+			response.writeHead(403, { "content-type": "application/json" });
+			response.end(
+				JSON.stringify(
+					behavior.getStateRejection === "trpc_forbidden"
+						? { error: { message: "档位不够", code: -32003, data: { code: "FORBIDDEN", httpStatus: 403 } } }
+						: { error: "带 Origin 的请求一律拒绝。" },
+				),
+			);
 			return;
 		}
 		if (path === "workspace.getState") {
@@ -168,6 +198,7 @@ describe("聚合方状态源", () => {
 		const recorded: string[] = [];
 		const removedPeers: string[] = [];
 		const lastReadWorkspaceBoardStore: PeerKanbanInstanceLastReadWorkspaceBoardStore = {
+			currentPurgeGenerationOfPeer: () => 0,
 			record: (qualifiedWorkspaceId) => recorded.push(qualifiedWorkspaceId),
 			read: async () => null,
 			removeAllOfPeer: async (peerId) => {
@@ -214,5 +245,114 @@ describe("聚合方状态源", () => {
 			grantedPermissionLevel: null,
 			acceptsNewTasksFromPeerInstances: null,
 		});
+	}, 30_000);
+
+	it("只用 CLI 的路径（目录读取、peer check）观察到撤权也删看板缓存；配对时新令牌被拒不删", async () => {
+		const home = createTempDir("kanban-peer-revocation-observed-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const behavior = { hang: false, projectName: "owner", revoked: false };
+		const owner = await startFakeOwningInstance(behavior);
+		await pair("aaaaaaaaaaaa", "owner", owner.url);
+		const record = await findPairedPeerKanbanInstanceRecordWithAccessToken("aaaaaaaaaaaa");
+		if (!record) throw new Error("配对夹具缺失");
+		const store = getPeerKanbanInstanceLastReadWorkspaceBoardStore();
+		const board = {
+			repoPath: "/owner/x",
+			statePath: "/owner/state",
+			git: { currentBranch: "main", defaultBranch: "main", branches: [] },
+			revision: 1,
+			board: { columns: [] },
+			sessions: {},
+		};
+		const recordBoard = async () => {
+			store.record("aaaaaaaaaaaa~proj", board, store.currentPurgeGenerationOfPeer("aaaaaaaaaaaa"));
+			await store.flush();
+			expect(await store.read("aaaaaaaaaaaa~proj")).not.toBeNull();
+		};
+		// 删除是异步的（等在途写盘结束再删目录）：等到盘上的目录也没了再往下走。
+		const boardSnapshotDirectory = join(
+			getPeerKanbanInstanceAccessStorageDirectoryPath(),
+			"peer-workspace-board-snapshots",
+			"aaaaaaaaaaaa",
+		);
+		const waitUntilCacheIsGone = async () => {
+			const directoryExists = () =>
+				readdir(boardSnapshotDirectory).then(
+					() => true,
+					() => false,
+				);
+			for (let attempt = 0; attempt < 100 && (await directoryExists()); attempt += 1) {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			expect(await directoryExists()).toBe(false);
+			expect(await store.read("aaaaaaaaaaaa~proj")).toBeNull();
+		};
+		behavior.revoked = true;
+
+		// 配对用的是新配对码里的令牌：被拒说明不了已有配对被撤，不删。
+		await recordBoard();
+		await expect(
+			performPeerKanbanInstanceIngressHandshakeAsAccessor({
+				ingressBaseUrl: owner.url,
+				accessToken: "x".repeat(43),
+			}),
+		).rejects.toThrow();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		expect(await store.read("aaaaaaaaaaaa~proj")).not.toBeNull();
+
+		const catalog = await readPeerKanbanInstanceProjectCatalog(record);
+		expect(catalog.reachability.status).toBe("access_denied");
+		await waitUntilCacheIsGone();
+
+		await recordBoard();
+		const check = await checkPairedPeerKanbanInstanceRecord(record);
+		expect(check).toMatchObject({ reachable: false, failureKind: "access_denied" });
+		await waitUntilCacheIsGone();
+	}, 30_000);
+
+	it("tRPC 层的 403 与入口自己拒绝的请求都不算撤权：归为对端报错，不删缓存", async () => {
+		const home = createTempDir("kanban-peer-forbidden-is-not-revocation-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		for (const getStateRejection of ["trpc_forbidden", "ingress_level_forbidden"] as const) {
+			const owner = await startFakeOwningInstance({ hang: false, projectName: "owner", getStateRejection });
+			await pair("aaaaaaaaaaaa", "owner", owner.url);
+			const removedPeers: string[] = [];
+			const source = createPeerKanbanInstanceRuntimeStateSource({
+				lastReadWorkspaceBoardStore: {
+					currentPurgeGenerationOfPeer: () => 0,
+					record: () => undefined,
+					read: async () => null,
+					removeAllOfPeer: async (peerId) => {
+						removedPeers.push(peerId);
+					},
+					flush: async () => undefined,
+				},
+			});
+			await source.refreshProjectCatalogs();
+			await expect(source.readWorkspaceState("aaaaaaaaaaaa~proj")).rejects.toMatchObject({
+				unavailableReason: "owning_peer_kanban_instance_reported_error",
+			});
+			expect(removedPeers).toEqual([]);
+		}
+	}, 30_000);
+
+	it("移除配对时目录快照确实删掉", async () => {
+		const home = createTempDir("kanban-peer-catalog-snapshot-removal-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const owner = await startFakeOwningInstance({ hang: false, projectName: "owner" });
+		await pair("aaaaaaaaaaaa", "owner", owner.url);
+		const record = await findPairedPeerKanbanInstanceRecordWithAccessToken("aaaaaaaaaaaa");
+		if (!record) throw new Error("配对夹具缺失");
+		await readPeerKanbanInstanceProjectCatalog(record);
+		const snapshotDirectory = join(
+			getPeerKanbanInstanceAccessStorageDirectoryPath(),
+			"peer-project-catalog-snapshots",
+		);
+		expect(await readdir(snapshotDirectory)).toEqual(["aaaaaaaaaaaa.json"]);
+		await removePeerKanbanInstanceProjectCatalogSnapshot("aaaaaaaaaaaa");
+		expect(await readdir(snapshotDirectory)).toEqual([]);
 	}, 30_000);
 });

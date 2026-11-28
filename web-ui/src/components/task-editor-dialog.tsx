@@ -626,6 +626,9 @@ export function TaskEditorDialogForm({
 	}, [workspaceId, editingTaskId, open, selectableTargetProjectField]);
 	const targetWorkspaceId =
 		selectableTargetProjectField?.selectedTargetWorkspaceId ?? localSelectedTargetWorkspaceId ?? workspaceId;
+	// 目标是另一台已配对设备上的项目：任务关系与项目归属分析都只在本机有意义（关系记在所属设备的账本里），这里不提供。
+	const targetIsProjectOfAnotherKanbanInstance =
+		targetWorkspaceId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(targetWorkspaceId);
 	const [codexReasoningEffortValidationError, setCodexReasoningEffortValidationError] = useState<string | null>(null);
 
 	const setSelectedTargetWorkspaceId = (nextWorkspaceId: string) => {
@@ -812,12 +815,18 @@ export function TaskEditorDialogForm({
 		string | null
 	>(null);
 	// 建卡后立即启动：本机项目与另一台设备上的项目走同一个卡片动作（后者由本机 runtime 转发给所属实例执行）。
+	// 知道刚建好的卡的创建时间时一并交给所属实例核对，同号卡被删除重建后不会启动到新卡上。
 	// 返回卡片的创建时间，供随后打开任务详情。
-	const startCreatedTaskAgentSession = async (workspaceIdOfCreatedTask: string, taskId: string): Promise<number> => {
+	const startCreatedTaskAgentSession = async (
+		workspaceIdOfCreatedTask: string,
+		taskId: string,
+		expectedTaskIncarnationCreatedAtEpochMs?: number,
+	): Promise<number> => {
 		setTaskEditorOperationStatusText("正在启动任务…");
 		const started = await startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime({
 			workspaceId: workspaceIdOfCreatedTask,
 			taskId,
+			...(expectedTaskIncarnationCreatedAtEpochMs === undefined ? {} : { expectedTaskIncarnationCreatedAtEpochMs }),
 			skipTaskProjectAssignmentPreflight: true,
 			agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
 		});
@@ -827,6 +836,10 @@ export function TaskEditorDialogForm({
 			throw new Error("任务仍有其他操作在执行，请稍后重试启动。");
 		if (started.response.ensuredTaskWorktreeWarningMessage)
 			showAppToast({ intent: "warning", message: started.response.ensuredTaskWorktreeWarningMessage });
+		if (started.response.agentSessionStartOutcome === "backlog_task_start_readiness_review_pending")
+			throw new Error(
+				`任务已保存，启动前复核尚未通过，卡片留在 Backlog：${started.response.agentSessionStartFailureMessage ?? "等待复核结果。"}`,
+			);
 		if (
 			started.response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
 			started.response.agentSessionStartOutcome === "agent_session_start_failed"
@@ -874,27 +887,29 @@ export function TaskEditorDialogForm({
 		}
 		setTaskEditorOperationStatusText("正在交给所属设备建卡…");
 		setIsTaskEditorPersisting(true);
-		// 批量建卡时各张卡共用同一份对话框输入，指纹要带上这张卡自己的 prompt。
+		const requested = {
+			title: collected.title,
+			taskDescription: collected.taskDescription,
+			backlogTaskStartReadinessConditionsText: collected.backlogTaskStartReadinessConditionsText,
+			prompt: collected.prompt,
+			baseRef: collected.baseRef,
+			startInPlanMode: collected.startInPlanMode,
+			taskAgentPermissionMode: collected.taskAgentPermissionMode,
+			autoReviewEnabled: collected.autoReviewEnabled,
+			autoReviewMode: collected.autoReviewMode,
+			agentId: collected.agentId,
+			modelId: collected.modelId,
+			worktreeMode: collected.worktreeMode,
+		};
+		// 指纹按真正发给所属实例的内容算（与所属实例按键核对的内容一致）：批量里前面的卡建好、列表缩短，
+		// 或刷新后从剩余列表恢复，都不会让同一张待确认的卡换键。
 		const idempotencyKey = reuseOrIssuePeerKanbanInstanceCreationIdempotencyKey(
 			qualifiedWorkspaceId,
-			`${input.inputSnapshot}\n${input.submittingPrompt}`,
+			JSON.stringify(requested),
 		);
 		const response = await createBacklogTaskCardOnOwningPeerKanbanInstance(qualifiedWorkspaceId, {
 			idempotencyKey,
-			requested: {
-				title: collected.title,
-				taskDescription: collected.taskDescription,
-				backlogTaskStartReadinessConditionsText: collected.backlogTaskStartReadinessConditionsText,
-				prompt: collected.prompt,
-				baseRef: collected.baseRef,
-				startInPlanMode: collected.startInPlanMode,
-				taskAgentPermissionMode: collected.taskAgentPermissionMode,
-				autoReviewEnabled: collected.autoReviewEnabled,
-				autoReviewMode: collected.autoReviewMode,
-				agentId: collected.agentId,
-				modelId: collected.modelId,
-				worktreeMode: collected.worktreeMode,
-			},
+			requested,
 		});
 		// 所属实例给出了明确答复（建成或拒绝）：这个键用完了。
 		forgetPeerKanbanInstanceCreationIdempotencyKey(qualifiedWorkspaceId, idempotencyKey);
@@ -905,11 +920,33 @@ export function TaskEditorDialogForm({
 					: (response.error ?? "所属设备没有建卡，也没有说明原因。"),
 			);
 		}
-		if (submissionOperationTokenRef.current !== input.operationToken) return true;
 		const createdTaskId = response.taskId;
+		// 所属实例受理时给出的提醒（例如那台设备上没有所选的 agent、已有相似任务）原样告诉用户。
+		for (const warning of response.warnings ?? []) {
+			const message =
+				typeof warning === "object" &&
+				warning !== null &&
+				typeof (warning as { message?: unknown }).message === "string"
+					? (warning as { message: string }).message
+					: null;
+			if (message) showAppToast({ intent: "warning", message: `所属设备提醒（任务 ${createdTaskId}）：${message}` });
+		}
+		// 卡已经建好，编辑器这一步的职责到此完成：之后启动失败或结果未确认，只提示去看板上处理这张卡，
+		// 不让表单停在可再次提交的状态（再提交就是另一张卡）。编辑器中途被关掉也照常启动——用户点的是「创建并启动」。
 		let createdAt = response.taskIncarnationCreatedAtEpochMs ?? response.createdBacklogTaskCard?.createdAt ?? null;
-		if (input.action !== "create")
-			createdAt = await startCreatedTaskAgentSession(qualifiedWorkspaceId, createdTaskId);
+		let started = false;
+		if (input.action !== "create") {
+			try {
+				createdAt = await startCreatedTaskAgentSession(qualifiedWorkspaceId, createdTaskId, createdAt ?? undefined);
+				started = true;
+			} catch (startFailure) {
+				showAppToast({
+					intent: "danger",
+					message: `任务 ${createdTaskId} 已在所属设备上建好，但没有启动：${startFailure instanceof Error ? startFailure.message : String(startFailure)} 可以在看板上直接启动这张卡，不要再提交一次。`,
+				});
+			}
+		}
+		if (submissionOperationTokenRef.current !== input.operationToken) return true;
 		if (latestSubmissionInputRef.current !== input.inputSnapshot) {
 			setRelationAwareCreationError("任务已在所属设备上建好，后来填写的内容已保留；再次提交将创建另一张任务。");
 			return false;
@@ -917,7 +954,7 @@ export function TaskEditorDialogForm({
 		const keepOpen = input.keepOpenOverride ?? createMore;
 		if (!input.promptOverride) resetForCreateMore();
 		if (!keepOpen) onOpenChange(false);
-		if (input.action === "start_and_open" && createdAt !== null)
+		if (input.action === "start_and_open" && started && createdAt !== null)
 			onOpenCreatedTaskWithRelations?.(qualifiedWorkspaceId, createdTaskId, createdAt);
 		return true;
 	};
@@ -990,11 +1027,17 @@ export function TaskEditorDialogForm({
 		submissionInFlightRef.current = true;
 		setIsRelationAwareCreationInFlight(true);
 		setRelationAwareCreationError(null);
+		const isCreationInProjectOfAnotherKanbanInstance =
+			taskEditorMode === "create" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(targetWorkspaceId);
 		setTaskEditorOperationStatusText(
-			automaticProjectAssignmentAnalysisEnabledForThisSubmission ? "正在分析项目归属…" : "正在保存任务…",
+			isCreationInProjectOfAnotherKanbanInstance
+				? "正在交给所属设备建卡…"
+				: automaticProjectAssignmentAnalysisEnabledForThisSubmission
+					? "正在分析项目归属…"
+					: "正在保存任务…",
 		);
 		try {
-			if (taskEditorMode === "create" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(targetWorkspaceId)) {
+			if (isCreationInProjectOfAnotherKanbanInstance) {
 				return await submitNewTaskToOwningPeerKanbanInstance({
 					action,
 					submittingPrompt,
@@ -1870,11 +1913,16 @@ export function TaskEditorDialogForm({
 					</div>
 					<Button
 						size="sm"
-						disabled={!promptDraft.trim() || isRelationAwareCreationInFlight}
+						disabled={
+							!promptDraft.trim() || isRelationAwareCreationInFlight || targetIsProjectOfAnotherKanbanInstance
+						}
 						onClick={() => void handleAnalyzeProject()}
 					>
 						分析项目归属
 					</Button>
+					{targetIsProjectOfAnotherKanbanInstance ? (
+						<p className="mt-2 text-xs text-text-secondary">目标是另一台设备上的项目：不做项目归属分析。</p>
+					) : null}
 					{selectedTargetGit && targetWorkspaceId !== workspaceId ? (
 						<p className="mt-2 text-xs text-text-secondary">已按目标项目校验基础分支：{branchRef}</p>
 					) : null}
@@ -2154,7 +2202,11 @@ export function TaskEditorDialogForm({
 										{codexReasoningEffortValidationError}
 									</p>
 								)}
-								{mode === "single" && workspaceId ? (
+								{mode === "single" && workspaceId && targetIsProjectOfAnotherKanbanInstance ? (
+									<p className="mt-5 text-xs text-text-secondary">
+										任务关系记在所属设备的账本里：在另一台设备的项目里建卡或编辑时这里不记录，请在那台设备上补记。
+									</p>
+								) : mode === "single" && workspaceId ? (
 									<TaskEditorSettingGroup
 										className="mt-5"
 										title="任务关系"

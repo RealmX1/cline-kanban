@@ -24,11 +24,13 @@ export const peerKanbanInstanceProjectCatalogSchema = z.object({
 	lastSuccessfulReadAtEpochMs: z.number().nullable(),
 	// true：projects 来自上次成功读取的落盘快照，不是这次读到的。
 	projectsAreFromLastSuccessfulRead: z.boolean(),
-	// 这次读取时所属实例在握手里报的档位与「接收新任务」开关；握手没成功（或对端读不到）时为 null。
+	// 这次读取时所属实例在握手里报的档位、「接收新任务」开关与协议号是否一致；握手没成功（或对端读不到）时为 null。
+	// 协议号不一致时只能读目录：界面据此不让在它的项目里建卡，而不是等提交时才报错。
 	owningInstanceAdvertisedAccess: z
 		.object({
 			grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 			acceptsNewTasksFromPeerInstances: z.boolean(),
+			peerProtocolVersionCompatible: z.boolean().default(true),
 		})
 		.nullable()
 		.default(null),

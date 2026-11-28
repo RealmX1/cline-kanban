@@ -83,7 +83,7 @@ export function ensureRuntimeAllocatedTaskIdPrefetchPoolFilled(
 	workspaceId: string,
 	minimumReadyTaskIdCount: number = RUNTIME_ALLOCATED_TASK_ID_PREFETCH_POOL_TARGET_READY_COUNT_PER_WORKSPACE,
 ): void {
-	// 其他已配对设备上的项目不在这个界面建卡（任务 ID 由所属实例分配，目前经 CLI 建卡），不替它预取。
+	// 其他已配对设备上的项目不经这条路建卡（交给所属实例受理，任务 ID 由它分配），不替它预取。
 	if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)) return;
 	const pool = getOrCreateRuntimeAllocatedTaskIdPrefetchPool(workspaceId);
 	const missingTaskIdCount =

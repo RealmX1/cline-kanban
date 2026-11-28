@@ -7,6 +7,7 @@ import {
 } from "../core/peer-kanban-instance-access-contract";
 import type { PeerKanbanInstanceQualifiedWorkspaceIdParts } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { findPairedPeerKanbanInstanceRecordWithAccessToken } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import { notePeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access/peer-kanban-instance-access-token-rejection-observation";
 import { buildPeerKanbanInstanceIngressAuthorizationHeaderValue } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
 
 // 聚合方的终端转发：浏览器打开远端项目里的任务终端时，本机把这条 WebSocket 升级原样接到所属实例的对端入口。
@@ -86,6 +87,12 @@ export async function forwardTerminalWebSocketUpgradeToOwningPeerKanbanInstance(
 		upstream.setTimeout(0);
 		upstream.write(`${requestLines.join("\r\n")}\r\n\r\n`);
 		if (head.length > 0) upstream.write(head);
+		// 所属实例拒绝了已存令牌：与其他路径一样报告「观察到撤权」，由 runtime 统一删掉从它那里读来的缓存。
+		upstream.once("data", (firstChunk: Buffer) => {
+			if (/^HTTP\/1\.[01] 401 /u.test(firstChunk.subarray(0, 16).toString("latin1"))) {
+				notePeerKanbanInstanceAccessTokenRejected(target.persistentKanbanInstanceId);
+			}
+		});
 		upstream.pipe(socket);
 		socket.pipe(upstream);
 	});

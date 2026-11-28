@@ -17,6 +17,7 @@ import {
 	authenticatePeerKanbanInstanceAccessGrantByAccessToken,
 	findIssuedPeerKanbanInstanceAccessGrantById,
 } from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import { recordPeerKanbanInstanceIngressAccess } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import { recordActivePeerKanbanInstanceIngressListener } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
 import { readPeerKanbanInstanceAccessLocalSettings } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { extractBearerToken } from "../security/passcode-manager";
@@ -301,6 +302,32 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 					return rejectUpgrade("403 Forbidden");
 				}
 				trackLiveTerminalSocket(principal.grantId, socket as Socket);
+				// 终端键入不带来源、agent 视同用户本人：所属实例这里按连接记下是谁、对哪张卡开的终端。
+				const terminalAccess = {
+					grantId: principal.grantId,
+					accessorPersistentKanbanInstanceId: principal.accessorPersistentKanbanInstanceId,
+					accessorDisplayName: principal.accessorDisplayName,
+					grantedPermissionLevel: principal.permissionLevel,
+					procedurePath: null,
+					workspaceId: upgradeUrl.searchParams.get("workspaceId"),
+					taskId: upgradeUrl.searchParams.get("taskId"),
+					forwardedActorAsDeclaredByAccessor: null,
+					outcome: null,
+					failureCode: null,
+					terminalChannel: upgradeUrl.pathname === "/api/terminal/io" ? ("io" as const) : ("control" as const),
+				};
+				recordPeerKanbanInstanceIngressAccess({
+					...terminalAccess,
+					event: "terminal_connected",
+					terminalInboundByteCount: null,
+				});
+				socket.once("close", () => {
+					recordPeerKanbanInstanceIngressAccess({
+						...terminalAccess,
+						event: "terminal_disconnected",
+						terminalInboundByteCount: (socket as Socket).bytesRead,
+					});
+				});
 				deps.acceptAuthenticatedTerminalWebSocketUpgrade(request, socket as Socket, head, {
 					clientIdPrefix: `peer-${principal.accessorPersistentKanbanInstanceId}-`,
 				});

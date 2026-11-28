@@ -1763,10 +1763,12 @@ export function useTaskEditor({
 			const explicitTaskName = (options?.taskNameOverride ?? newTaskName).trim();
 			const title = explicitTaskName || deriveTaskTitleFromPrompt(prompt);
 			if (options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation) {
-				const effectiveAgentId = newTaskAgentId ?? taskCreationDefaultAgentId ?? undefined;
-				// 模型覆盖只在它属于实际会跑的 agent 时随请求带过去；所属实例再按自己的 agent 解析。
+				// agent 选「默认」时，会跑哪个 agent 由所属设备按它自己的默认决定，本机看到的默认 agent 不算数：
+				// 这时带模型覆盖可能把本机默认 agent 的模型套到所属设备的另一个 agent 上，所以不带，并明确告诉用户。
+				// 显式选了 agent 时，模型覆盖只在属于这个 agent 时随请求带过去。
+				const modelOverrideChosen = newTaskTerminalAgentModelOverrideSettings?.modelId !== undefined;
 				const modelId =
-					newTaskTerminalAgentModelOverrideSettings?.agentId === effectiveAgentId
+					newTaskAgentId !== undefined && newTaskTerminalAgentModelOverrideSettings?.agentId === newTaskAgentId
 						? newTaskTerminalAgentModelOverrideSettings?.modelId
 						: undefined;
 				options.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation({
@@ -1789,6 +1791,9 @@ export function useTaskEditor({
 						newTaskAgentSessionInitialization ? "复用本机的 agent 会话" : null,
 						newTaskCodexReasoningEffortOverride !== undefined ? "Codex 推理强度" : null,
 						newTaskConversationMode !== "operational" ? "对话模式" : null,
+						modelOverrideChosen && newTaskAgentId === undefined
+							? "模型覆盖（agent 跟随默认时；请显式选择 agent，或改回默认模型）"
+							: null,
 					].filter((label): label is string => label !== null),
 				});
 				return TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE;

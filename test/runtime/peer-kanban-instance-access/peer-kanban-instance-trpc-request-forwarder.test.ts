@@ -268,6 +268,7 @@ describe("聚合方的 tRPC 转发", () => {
 			const recorded: Array<{ qualifiedWorkspaceId: string; workspaceState: unknown }> = [];
 			const removedPeers: string[] = [];
 			const store: PeerKanbanInstanceLastReadWorkspaceBoardStore = {
+				currentPurgeGenerationOfPeer: () => 0,
 				record: (qualifiedWorkspaceId, workspaceState) => recorded.push({ qualifiedWorkspaceId, workspaceState }),
 				read: async () => null,
 				removeAllOfPeer: async (peerId) => {
