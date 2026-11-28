@@ -150,7 +150,8 @@ Kanban 有一批组件状态、warning 和报错只短期保存，或者被覆�
 | | worktree 改动恢复失败、挪列放弃、注入账本结果写入失败 | 只有 toast，或被吞掉 | L2 显式记录点 |
 | 封顶 / 过期 | 回收期限（16h 113 条，上限 200） | 可能裁掉 live 期限 | 已修 |
 | | 暂存 prompt | 裁掉未投递的正文 | 已修 |
-| | Queue（24h）、待答决策 200、PDV 全局 20 组、心跳 20 分钟 | 到期或超额即丢 | P2（见下） |
+| | Queue（24h） | 到期或超额即丢 | 已由 7d52d 改为热工作集 + 按任务只追加的历史（`24c262d`） |
+| | 待答决策 200、PDV 全局 20 组、心跳 20 分钟 | 到期或超额即丢 | P2（见下） |
 | 无界增长 | 可恢复 hook 投递（16h 78 条 158 KB，每 15s 全量重读）、今日统计（每 2s）、结案扫描（每 15s）、PDV attempts | 周期性全量重读 | P2（见下） |
 | | 5 个 fail-open store | 解析失败后被覆盖写 | 已修（复制另存原文） |
 
@@ -165,7 +166,9 @@ Kanban 有一批组件状态、warning 和报错只短期保存，或者被覆�
 
 ## 后续（P2，另建任务）
 
-1. 封顶 store 的冷归档：Queue（7d52d 正在做，作为第一个实例）、待答决策、回收期限历史、PDV 分组、心跳实例档案。统一形态是「热工作集 + 按任务只追加的冷归档」：先追加归档、再移出热文件，崩溃最多造成重复，读取时按 recordKey 去重。
+以下四项合并为一个后续任务（0324f），统一调研、出一份方案、分里程碑实施；用户认为拆成多个任务会让任务之间沟通困难、造成缺漏。
+
+1. 封顶 store 的冷归档：以 7d52d 已落地的 Queue 历史（`src/state/queued-task-prompt-delivery-history-archive.ts`）为第一个实例，推广到待答决策、回收期限历史、PDV 分组、心跳实例档案。统一形态是「热工作集 + 按任务只追加的冷归档」：先追加归档、再移出热文件，崩溃最多造成重复，读取时按 recordKey 去重。
 2. 无界存储的热冷分离与未结索引：hook 投递加去重墓碑优先，其次是今日统计、结案扫描、PDV attempts、注入账本。
 3. 通知档案的预算与老化（16h 已 12 MB）；Electron 崩溃时持久化 `stderrTail`。
 4. `warningMessageCode` 旁挂字段（让一个槽里的多类原因可分类）；写锁 inode 文件（16h 已 5.1 万个）的增长调查。
@@ -173,4 +176,5 @@ Kanban 有一批组件状态、warning 和报错只短期保存，或者被覆�
 ## 已知未修
 
 - 重复项目合并只迁移白名单里的文件（`src/server/duplicate-project-consolidation.ts` 的 `supportedSourceFiles`），遇到其他文件就拒绝合并。白名单不含 `restoration-deferred-harness-generated-prompts.json`，而这个文件在暂存消息放行后写回 `[]`、不删除，所以暂存过消息的项目再也合并不了。本任务之前就存在；用户决定暂不修复，有需要时再处理。
+- 7d52d 的 Queue 历史放在 workspace 目录下（`<workspace>/queued-task-prompt-delivery-history/`），重复项目合并同样会因不认识的条目拒绝，与本文「旁路文件不得放进 workspace 目录」的约定相抵触。本任务只记录、没有修改；P2 设计冷归档位置与合并迁移时一并处置。
 - 告警档案的 SQLite worker 在真实打包产物（`npm run build`）里能否加载，没有单独验证：`scripts/build.mjs` 已复制 worker，用户决定不补跑打包态验证，部署后由 PDV 观察。
