@@ -449,6 +449,10 @@ describe(
 			const catalogWhileOffline = (await accessor.cli("instance", "projects")).json as unknown as Catalog;
 			expect(catalogWhileOffline.instances[0]?.reachability.status).toBe("unreachable");
 			expect(catalogWhileOffline.instances[0]?.projectsAreFromLastSuccessfulRead).toBe(true);
+			// 撤权时本机已删掉它的看板缓存：离线后 CLI 也回落不到旧数据。
+			const remoteListAfterRevokeWhileOffline = await accessor.cli("task", "list", ...remoteTarget);
+			expect(remoteListAfterRevokeWhileOffline.json.ok).toBe(false);
+			expect(JSON.stringify(remoteListAfterRevokeWhileOffline.json)).toContain("本机没有缓存过这个项目的看板");
 			const localListWhileOwnerOffline = await accessor.cli(
 				"task",
 				"list",
@@ -645,6 +649,28 @@ describe(
 
 			// ── 所属实例离线时打开它的项目；恢复后浏览器连接拿到带看板的完整快照 ───────────────────
 			await owning.stopRuntimeTerminatingHostedSessions();
+			// CLI 的只读命令回落到本机上次读到的看板，并标明是旧数据；写命令照常失败。
+			const remoteListWhileOffline = await accessor.cli("task", "list", ...remoteTarget);
+			expect(remoteListWhileOffline.json.ok).toBe(true);
+			expect(remoteListWhileOffline.json.lastReadBoardFallback).toMatchObject({
+				capturedAtEpochMs: expect.any(Number),
+				notice: expect.stringContaining("只读旧数据"),
+			});
+			expect((remoteListWhileOffline.json as TaskListing).tasks.map((task) => task.id)).toContain(owningTaskId);
+			const remoteGetWhileOffline = await accessor.cli("task", "get", ...remoteTarget, "--task-id", owningTaskId);
+			expect(remoteGetWhileOffline.json.ok).toBe(true);
+			expect(remoteGetWhileOffline.json.lastReadBoardFallback).toBeTruthy();
+			expect(remoteGetWhileOffline.json.taskWorkspace).toBeNull();
+			const remoteUpdateWhileOffline = await accessor.cli(
+				"task",
+				"update",
+				...remoteTarget,
+				"--task-id",
+				owningTaskId,
+				"--title",
+				"离线时不该写进去",
+			);
+			expect(remoteUpdateWhileOffline.json.ok).toBe(false);
 			const streamFrames: Array<{ type?: string; snapshot?: { workspaceState?: unknown } }> = [];
 			const stream = new WebSocket(
 				`ws://127.0.0.1:${accessor.runtimePort}/api/runtime/ws?stateProtocolVersion=2&workspaceId=${encodeURIComponent(

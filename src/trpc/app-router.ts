@@ -750,6 +750,7 @@ import {
 	getActivePeerKanbanInstanceIngressListener,
 	reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import {
 	createBacklogTaskCardForPeerKanbanInstance,
 	readPeerKanbanInstanceOriginatedBacklogTaskCreationStatus,
@@ -3228,6 +3229,24 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
 		.output(pairedPeerKanbanInstanceCheckResponseSchema)
 		.query(async ({ input }) => await checkPairedPeerKanbanInstanceByNameOrId(input.instance)),
+	// 本机缓存的「上次读到的远端看板」：所属实例离线时浏览器与 CLI 只读展示它的任务。只读本机缓存，不联系所属实例；
+	// 从没读到过（或已因撤权、移除配对删除）时为 null。
+	readLastReadPeerWorkspaceBoard: localInstanceAdministrationProcedure
+		.input(z.object({ qualifiedWorkspaceId: z.string().min(1) }))
+		.output(
+			z.object({
+				lastReadBoard: z
+					.object({
+						qualifiedWorkspaceId: z.string(),
+						capturedAtEpochMs: z.number(),
+						workspaceState: runtimeWorkspaceStateResponseSchema,
+					})
+					.nullable(),
+			}),
+		)
+		.query(async ({ input }) => ({
+			lastReadBoard: await getPeerKanbanInstanceLastReadWorkspaceBoardStore().read(input.qualifiedWorkspaceId),
+		})),
 	// 各已配对实例的项目目录（项目 ID 带实例限定）。对端离线时返回上次成功读取的快照并标明时间。
 	listPeerProjectCatalogs: localInstanceAdministrationProcedure
 		.input(z.object({ instance: z.string().min(1).optional() }).optional())
@@ -3249,6 +3268,9 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			const { accessToken: _accessToken, ...peer } = await resolvePairedPeerKanbanInstanceByNameOrId(input.instance);
 			const removed = await removePairedPeerKanbanInstance(peer.persistentKanbanInstanceId);
 			await removePeerKanbanInstanceProjectCatalogSnapshot(peer.persistentKanbanInstanceId).catch(() => undefined);
+			await getPeerKanbanInstanceLastReadWorkspaceBoardStore()
+				.removeAllOfPeer(peer.persistentKanbanInstanceId)
+				.catch(() => undefined);
 			return { removed, peer };
 		}),
 });

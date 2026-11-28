@@ -1,5 +1,6 @@
 import { AlertTriangle, RefreshCw } from "lucide-react";
 
+import { PeerKanbanInstanceLastReadBoardView } from "@/components/peer-kanban-instance-last-read-board-view";
 import { Button } from "@/components/ui/button";
 import type { RuntimeProjectSummary, RuntimeProjectUnavailableReason } from "@/runtime/types";
 
@@ -23,6 +24,45 @@ interface UnavailableProjectRuntimeStateProps {
 	onRecheck: () => void;
 }
 
+// 另一个实例上的项目读不到：上方说明原因，下方只读展示本机上次读到的看板。撤权时不展示旧数据（本机已删除缓存）。
+function UnavailablePeerKanbanInstanceProject({
+	project,
+	owningPeerKanbanInstance,
+	reason,
+	onRecheck,
+}: {
+	project: RuntimeProjectSummary;
+	owningPeerKanbanInstance: NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]>;
+	reason: RuntimeProjectUnavailableReason;
+	onRecheck: () => void;
+}): React.ReactElement {
+	const accessWasRevoked = reason === "owning_peer_kanban_instance_access_denied";
+	return (
+		<div className="flex min-h-0 flex-1 flex-col gap-4 bg-surface-0 p-4">
+			<section className="flex flex-wrap items-start gap-3 rounded-xl border border-status-orange/50 bg-surface-1 p-4">
+				<AlertTriangle size={20} className="mt-0.5 shrink-0 text-status-orange" />
+				<div className="min-w-0 flex-1">
+					<h2 className="text-sm font-semibold text-text-primary">
+						{`「${owningPeerKanbanInstance.displayName}」上的项目「${project.name}」暂时读不到`}
+					</h2>
+					<p className="mt-1 text-sm text-text-secondary">{UNAVAILABLE_PROJECT_REASON_LABELS[reason]}</p>
+					<p className="mt-1 text-xs text-status-green">
+						{`任务和会话都在所属实例上，不受影响。${formatLastSuccessfulReadTime(owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs)}`}
+					</p>
+				</div>
+				<Button variant="primary" icon={<RefreshCw size={16} />} onClick={onRecheck}>
+					Recheck
+				</Button>
+			</section>
+			{accessWasRevoked ? (
+				<p className="text-sm text-text-secondary">授权已被撤销，本机不再展示这台设备的旧数据。</p>
+			) : (
+				<PeerKanbanInstanceLastReadBoardView qualifiedWorkspaceId={project.id} />
+			)}
+		</div>
+	);
+}
+
 export function UnavailableProjectRuntimeState({
 	project,
 	onRecheck,
@@ -31,6 +71,16 @@ export function UnavailableProjectRuntimeState({
 		return <></>;
 	}
 	const owningPeerKanbanInstance = project.owningPeerKanbanInstance ?? null;
+	if (owningPeerKanbanInstance) {
+		return (
+			<UnavailablePeerKanbanInstanceProject
+				project={project}
+				owningPeerKanbanInstance={owningPeerKanbanInstance}
+				reason={project.availability.reason}
+				onRecheck={onRecheck}
+			/>
+		);
+	}
 	const taskCountItems = [
 		["Backlog", project.taskCounts.backlog],
 		["In Progress", project.taskCounts.in_progress],
@@ -45,11 +95,7 @@ export function UnavailableProjectRuntimeState({
 				<div className="flex items-start gap-3">
 					<AlertTriangle size={22} className="mt-0.5 shrink-0 text-status-orange" />
 					<div className="min-w-0">
-						<h2 className="text-base font-semibold text-text-primary">
-							{owningPeerKanbanInstance
-								? `「${owningPeerKanbanInstance.displayName}」上的项目暂时读不到`
-								: "Project unavailable"}
-						</h2>
+						<h2 className="text-base font-semibold text-text-primary">Project unavailable</h2>
 						<p className="mt-1 font-mono text-xs text-text-secondary break-all">{project.path}</p>
 					</div>
 				</div>
@@ -58,16 +104,12 @@ export function UnavailableProjectRuntimeState({
 					<p className="text-sm text-text-primary">
 						{UNAVAILABLE_PROJECT_REASON_LABELS[project.availability.reason]}
 					</p>
-					<p className="mt-2 text-sm font-medium text-status-green">
-						{owningPeerKanbanInstance
-							? `任务和会话都在所属实例上，不受影响。${formatLastSuccessfulReadTime(owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs)}`
-							: "Kanban data retained; no cleanup performed"}
-					</p>
+					<p className="mt-2 text-sm font-medium text-status-green">Kanban data retained; no cleanup performed</p>
 				</div>
 
 				<div>
 					<h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-text-secondary">
-						{owningPeerKanbanInstance ? "上次读取到的任务数" : "Retained tasks"}
+						Retained tasks
 					</h3>
 					<div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
 						{taskCountItems.map(([label, count]) => (
@@ -82,9 +124,7 @@ export function UnavailableProjectRuntimeState({
 
 				<div className="flex items-center justify-between gap-4 border-t border-border pt-4">
 					<p className="text-xs text-text-secondary">
-						{owningPeerKanbanInstance
-							? "其他实例和本机项目不受影响。所属实例恢复后点重新检查。"
-							: "Repair the path or Git work tree, then recheck. Kanban will not modify the project automatically."}
+						Repair the path or Git work tree, then recheck. Kanban will not modify the project automatically.
 					</p>
 					<Button variant="primary" icon={<RefreshCw size={16} />} onClick={onRecheck}>
 						Recheck

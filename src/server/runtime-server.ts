@@ -105,6 +105,7 @@ import {
 	registerPeerKanbanInstanceIngressListenerReconciliation,
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import {
 	checkRateLimit,
 	clearRateLimit,
@@ -2395,6 +2396,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 										},
 									})
 								).resolvedKanbanActor,
+							lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
 						},
 						{
 							request: req,

@@ -489,6 +489,61 @@ function formatTaskRecordWithSessionSummary(
 	};
 }
 
+// 所属实例读不到时，只读命令（task list / task get）回落到本机缓存的「上次读到的看板」，输出里标明读取时间与原因。
+// 只认「对端读不到」这一类失败：所属实例不可达、没有按时应答、应答坏了、协议版本不一致。撤权（UNAUTHORIZED）不回落——
+// 本机在看到撤权时已经删掉这个实例的缓存。写命令一律不回落。
+const PEER_INSTANCE_UNREADABLE_TRPC_ERROR_CODES: ReadonlySet<string> = new Set([
+	"SERVICE_UNAVAILABLE",
+	"GATEWAY_TIMEOUT",
+	"BAD_GATEWAY",
+	"PRECONDITION_FAILED",
+]);
+
+function isOwningPeerInstanceTemporarilyUnreadable(error: unknown): boolean {
+	const code =
+		typeof error === "object" && error !== null
+			? (error as { data?: { code?: unknown } | null }).data?.code
+			: undefined;
+	return typeof code === "string" && PEER_INSTANCE_UNREADABLE_TRPC_ERROR_CODES.has(code);
+}
+
+interface LastReadBoardFallbackDescription extends JsonRecord {
+	capturedAtEpochMs: number;
+	capturedAt: string;
+	owningInstanceUnreadableReason: string;
+	notice: string;
+}
+
+async function readWorkspaceStateForTaskReadCommand(workspace: {
+	workspaceId: string;
+	peerInstanceTarget?: ActivePeerInstanceTaskTarget | null;
+}): Promise<{ state: RuntimeWorkspaceStateResponse; lastReadBoardFallback: LastReadBoardFallbackDescription | null }> {
+	try {
+		return {
+			state: await createRuntimeTrpcClient(workspace.workspaceId).workspace.getState.query(),
+			lastReadBoardFallback: null,
+		};
+	} catch (error) {
+		if (!workspace.peerInstanceTarget || !isOwningPeerInstanceTemporarilyUnreadable(error)) throw error;
+		const { lastReadBoard } = await createRuntimeTrpcClient(null)
+			.peerInstanceAccess.readLastReadPeerWorkspaceBoard.query({ qualifiedWorkspaceId: workspace.workspaceId })
+			.catch(() => ({ lastReadBoard: null }));
+		if (!lastReadBoard) {
+			throw new Error(`${toErrorMessage(error)} 本机没有缓存过这个项目的看板，无法回落到旧数据。`);
+		}
+		return {
+			state: lastReadBoard.workspaceState,
+			lastReadBoardFallback: {
+				capturedAtEpochMs: lastReadBoard.capturedAtEpochMs,
+				capturedAt: new Date(lastReadBoard.capturedAtEpochMs).toISOString(),
+				owningInstanceUnreadableReason: toErrorMessage(error),
+				notice:
+					"所属实例当前读不到；以下是本机上次读到的看板（只读旧数据）。会话状态停在读取那一刻，任何写操作仍须所属实例在线。",
+			},
+		};
+	}
+}
+
 function findTasksInColumn(
 	state: RuntimeWorkspaceStateResponse,
 	columnId: ListTaskColumn,
@@ -511,7 +566,7 @@ async function listTasks(input: {
 }): Promise<JsonRecord> {
 	const workspace = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
-	const state = await runtimeClient.workspace.getState.query();
+	const { state, lastReadBoardFallback } = await readWorkspaceStateForTaskReadCommand(workspace);
 
 	const selectedTasks = state.board.columns.flatMap((boardColumn) => {
 		if (!input.column && !input.closureOutcome && boardColumn.id === "trash") {
@@ -530,9 +585,12 @@ async function listTasks(input: {
 			)
 			.map((task) => ({ task, columnId: boardColumn.id }));
 	});
-	const taskWorkspaceGitStatusesResponse = await runtimeClient.workspace.getTaskWorkspaceGitStatuses.query({
-		taskIds: selectedTasks.map(({ task }) => task.id),
-	});
+	// 旧数据没有工作树状态：那要问所属实例。
+	const taskWorkspaceGitStatusesResponse = lastReadBoardFallback
+		? { taskWorkspaceGitStatuses: {} as Record<string, never> }
+		: await runtimeClient.workspace.getTaskWorkspaceGitStatuses.query({
+				taskIds: selectedTasks.map(({ task }) => task.id),
+			});
 	const tasks = selectedTasks.map(({ task, columnId }) =>
 		formatTaskRecord(
 			state,
@@ -546,6 +604,7 @@ async function listTasks(input: {
 		ok: true,
 		workspacePath: workspace.repoPath,
 		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget),
+		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
 		column: input.column ?? null,
 		tasks,
 		count: tasks.length,
@@ -659,7 +718,7 @@ async function getTaskFromRuntimeWorkspace(
 	currentTaskConversationSessionId?: string,
 ): Promise<JsonRecord | null> {
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
-	const state = await runtimeClient.workspace.getState.query();
+	const { state, lastReadBoardFallback } = await readWorkspaceStateForTaskReadCommand(workspace);
 
 	const found = findTaskRecord(state, taskId);
 	if (!found) {
@@ -680,13 +739,15 @@ async function getTaskFromRuntimeWorkspace(
 
 	// worktree 路径与 HEAD 状态由运行时给出而非本地拼接：调用方通常正是为了「进到那个目录去」才来查的，
 	// 顺带还能知道 worktree 是否仍然存在。取不到时不让整条命令失败——任务本身的信息仍然有用。
-	const taskWorkspaceInfo = await runtimeClient.workspace.getTaskContext
-		.query({
-			taskId: found.task.id,
-			baseRef: found.task.baseRef,
-			...(found.task.worktreeMode ? { worktreeMode: found.task.worktreeMode } : {}),
-		})
-		.catch(() => null);
+	const taskWorkspaceInfo = lastReadBoardFallback
+		? null
+		: await runtimeClient.workspace.getTaskContext
+				.query({
+					taskId: found.task.id,
+					baseRef: found.task.baseRef,
+					...(found.task.worktreeMode ? { worktreeMode: found.task.worktreeMode } : {}),
+				})
+				.catch(() => null);
 
 	// C5（dd2db 1b 起）：只输出记录型邻域；门段落在阶段 3 加入。关系读不到不让整条命令失败，如实给出原因。
 	const workUnitRelationNeighborhood = workspace.peerInstanceTarget
@@ -709,6 +770,7 @@ async function getTaskFromRuntimeWorkspace(
 		ok: true,
 		workspacePath: workspace.repoPath,
 		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget ?? null),
+		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
 		task: formatTaskRecord(state, found.task, found.columnId),
 		taskWorkspace: taskWorkspaceInfo,
 		workUnitRelationNeighborhood,

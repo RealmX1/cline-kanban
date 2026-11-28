@@ -2,6 +2,7 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { upsertPairedPeerKanbanInstance } from "../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import {
 	createPeerKanbanInstanceRuntimeStateSource,
 	PeerKanbanInstanceWorkspaceStateUnavailableError,
@@ -29,13 +30,18 @@ function trpcResult(response: ServerResponse, data: unknown) {
 	response.end(JSON.stringify({ result: { data } }));
 }
 
-async function startFakeOwningInstance(behavior: { hang: boolean; projectName: string }) {
+async function startFakeOwningInstance(behavior: { hang: boolean; projectName: string; revoked?: boolean }) {
 	const requestCountsByPath = new Map<string, number>();
 	const server = createServer((request, response) => {
 		const path = new URL(request.url ?? "/", "http://localhost").pathname.replace("/api/trpc/", "");
 		requestCountsByPath.set(path, (requestCountsByPath.get(path) ?? 0) + 1);
 		// 挂起：收下请求，永远不回。
 		if (behavior.hang) return;
+		// 撤权：入口在进 tRPC 之前拒绝令牌。
+		if (behavior.revoked) {
+			response.writeHead(401).end();
+			return;
+		}
 		if (path === "projects.list") {
 			trpcResult(response, {
 				currentProjectId: null,
@@ -134,5 +140,36 @@ describe("聚合方状态源", () => {
 		await source.refreshProjectCatalogs();
 		expect(Date.now() - catalogStartedAt).toBeLessThan(2_000);
 		expect(suspended.requestCountsByPath.get("projects.list") ?? 0).toBe(listRequestsBefore);
+	}, 30_000);
+
+	it("读到的看板记进缓存；所属实例拒绝令牌（撤权）后删掉这个实例的缓存", async () => {
+		const home = createTempDir("kanban-peer-state-source-cache-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const behavior = { hang: false, projectName: "owner", revoked: false };
+		const owner = await startFakeOwningInstance(behavior);
+		await pair("aaaaaaaaaaaa", "owner", owner.url);
+		const recorded: string[] = [];
+		const removedPeers: string[] = [];
+		const lastReadWorkspaceBoardStore: PeerKanbanInstanceLastReadWorkspaceBoardStore = {
+			record: (qualifiedWorkspaceId) => recorded.push(qualifiedWorkspaceId),
+			read: async () => null,
+			removeAllOfPeer: async (peerId) => {
+				removedPeers.push(peerId);
+			},
+			flush: async () => undefined,
+		};
+		const source = createPeerKanbanInstanceRuntimeStateSource({ lastReadWorkspaceBoardStore });
+		await source.refreshProjectCatalogs();
+		await source.readWorkspaceState("aaaaaaaaaaaa~proj");
+		expect(recorded).toEqual(["aaaaaaaaaaaa~proj"]);
+		expect(removedPeers).toEqual([]);
+
+		behavior.revoked = true;
+		await expect(source.readWorkspaceState("aaaaaaaaaaaa~proj")).rejects.toMatchObject({
+			unavailableReason: "owning_peer_kanban_instance_access_denied",
+		});
+		expect(removedPeers).toContain("aaaaaaaaaaaa");
+		expect(recorded).toEqual(["aaaaaaaaaaaa~proj"]);
 	}, 30_000);
 });

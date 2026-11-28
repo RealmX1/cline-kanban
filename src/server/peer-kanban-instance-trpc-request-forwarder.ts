@@ -24,6 +24,7 @@ import {
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { buildPeerKanbanInstanceIngressAuthorizationHeaderValue } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 
 // 聚合方的 tRPC 转发：浏览器与 CLI 带着限定项目 ID（<实例>~<workspaceId>）发来的请求，由本机 runtime 代为
 // 发往所属实例的对端入口，再把响应交还。所属实例保存权威状态并执行写操作，本机不解释业务内容。
@@ -36,6 +37,8 @@ import { buildPeerKanbanInstanceIngressAuthorizationHeaderValue } from "../peer-
 // - 请求里的项目 ID 限定 → 裸；属于别的实例或本机的 ID 直接拒绝。响应里的项目 ID 裸 → 限定。
 // 只有读请求（GET）、且只在连接没能建立时，自动重试一次；超时不重试。写请求结果不明时不重发，
 // 明确报「结果未确认」，由调用方按原幂等键向所属实例对账。
+// 读到的整板（workspace.getState）记进「上次读到的看板」缓存，所属实例离线时 CLI 据此回落；
+// 所属实例拒绝访问令牌时删掉这个实例的缓存。
 
 const MAXIMUM_FORWARDED_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 // 两个超时都短于本机 CLI 自己的 tRPC 预算（28 秒）：让调用方先拿到这里给出的明确结论，
@@ -68,6 +71,27 @@ function isRequestTimeoutError(error: unknown): boolean {
 	return name === "TimeoutError" || name === "AbortError";
 }
 const TRPC_PATH_PREFIX = "/api/trpc/";
+const WORKSPACE_STATE_READ_PROCEDURE_PATH = "workspace.getState";
+
+function recordForwardedWorkspaceStateReads(
+	store: PeerKanbanInstanceLastReadWorkspaceBoardStore,
+	input: { qualifiedWorkspaceId: string; procedurePaths: string[]; isBatch: boolean; qualifiedResponse: unknown },
+): void {
+	input.procedurePaths.forEach((path, index) => {
+		if (path !== WORKSPACE_STATE_READ_PROCEDURE_PATH) return;
+		const envelope = input.isBatch
+			? Array.isArray(input.qualifiedResponse)
+				? input.qualifiedResponse[index]
+				: undefined
+			: input.qualifiedResponse;
+		// 只认成功的结果；错误信封没有 result。
+		const data =
+			typeof envelope === "object" && envelope !== null
+				? (envelope as { result?: { data?: unknown } }).result?.data
+				: undefined;
+		if (typeof data === "object" && data !== null) store.record(input.qualifiedWorkspaceId, data);
+	});
+}
 
 type ForwardingRejectionCode = keyof typeof TRPC_ERROR_CODES_BY_KEY;
 
@@ -137,6 +161,8 @@ export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
 	findPairedPeer?: (
 		persistentKanbanInstanceId: string,
 	) => Promise<PairedPeerKanbanInstanceRecordWithAccessToken | null>;
+	// 不给就不缓存（测试默认如此）。
+	lastReadWorkspaceBoardStore?: PeerKanbanInstanceLastReadWorkspaceBoardStore | null;
 }
 
 // 返回 true 表示请求已由转发器处理完（含拒绝）；false 表示这不是带限定项目 ID 的请求，交回本机 tRPC 处理。
@@ -281,6 +307,9 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 
 		if (upstreamResponse.status === 401) {
 			await upstreamResponse.body?.cancel();
+			await dependencies.lastReadWorkspaceBoardStore
+				?.removeAllOfPeer(target.persistentKanbanInstanceId)
+				.catch(() => undefined);
 			return reject(
 				"UNAUTHORIZED",
 				`所属实例「${peer.displayName}」拒绝了本实例的访问令牌：授权可能已被撤销，需要在所属实例重新签发并重新配对。`,
@@ -308,15 +337,23 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		} catch {
 			return reject("BAD_GATEWAY", `所属实例「${peer.displayName}」返回了无法解析的响应。`);
 		}
+		const qualifiedResponse = qualifyBareWorkspaceIdsFromOwningKanbanInstance(
+			upstreamJson,
+			target.persistentKanbanInstanceId,
+		);
+		if (dependencies.lastReadWorkspaceBoardStore) {
+			recordForwardedWorkspaceStateReads(dependencies.lastReadWorkspaceBoardStore, {
+				qualifiedWorkspaceId: requestedWorkspaceId,
+				procedurePaths,
+				isBatch,
+				qualifiedResponse,
+			});
+		}
 		response.writeHead(upstreamResponse.status, {
 			"Content-Type": "application/json; charset=utf-8",
 			"Cache-Control": "no-store",
 		});
-		response.end(
-			JSON.stringify(
-				qualifyBareWorkspaceIdsFromOwningKanbanInstance(upstreamJson, target.persistentKanbanInstanceId),
-			),
-		);
+		response.end(JSON.stringify(qualifiedResponse));
 		return true;
 	} catch (error) {
 		if (error instanceof ForwardingRejection) return reject(error.code, error.message);

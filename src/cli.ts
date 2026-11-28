@@ -426,7 +426,11 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		{ resolveProjectInputPath },
 		{ pickDirectoryPathFromSystemDialog },
 		{ createRuntimeServer },
-		{ createRuntimeStateHub, createPeerKanbanInstanceRuntimeStateSource },
+		{
+			createRuntimeStateHub,
+			createPeerKanbanInstanceRuntimeStateSource,
+			getPeerKanbanInstanceLastReadWorkspaceBoardStore,
+		},
 		{ resolveInteractiveShellCommand },
 		{ runKanbanRuntimeExitSequence, removeKanbanRuntimeHandoverRestartInProgressMarkerAfterRuntimeListens },
 		{ recordHostedSessionsReclaimedByAgentSessionPtyHostWhileRuntimeWasAbsent },
@@ -504,7 +508,9 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 	);
 	runtimeStateHub = createRuntimeStateHub({
 		workspaceRegistry,
-		peerKanbanInstanceRuntimeStateSource: createPeerKanbanInstanceRuntimeStateSource(),
+		peerKanbanInstanceRuntimeStateSource: createPeerKanbanInstanceRuntimeStateSource({
+			lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
+		}),
 	});
 	const runtimeHub = runtimeStateHub;
 	// 热重启接管必须在 listen（createRuntimeServer 内部）之前完成：浏览器若先连上，会看到「无活进程」的卡片并

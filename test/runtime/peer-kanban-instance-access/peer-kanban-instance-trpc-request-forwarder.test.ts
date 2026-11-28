@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../../../src/core/kanban-web-ui-page-load-request-origin-nonce";
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../../../src/inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import type { PairedPeerKanbanInstanceRecordWithAccessToken } from "../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import { forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified } from "../../../src/server/peer-kanban-instance-trpc-request-forwarder";
 
 const OWNER = "bbbbbbbbbbbb";
@@ -42,6 +43,7 @@ async function scenario(
 		nonceStatus?: KanbanWebUiPageLoadRequestOriginNonceVerificationStatus;
 		paired?: boolean;
 		ownerReachable?: boolean;
+		lastReadWorkspaceBoardStore?: PeerKanbanInstanceLastReadWorkspaceBoardStore;
 	} = {},
 ) {
 	const ownerRequests: CapturedOwnerRequest[] = [];
@@ -80,6 +82,7 @@ async function scenario(
 				{
 					verifyWebUiPageLoadRequestOriginNonce: () => options.nonceStatus ?? "absent",
 					findPairedPeer: async (id) => (options.paired !== false && id === OWNER ? peer : null),
+					lastReadWorkspaceBoardStore: options.lastReadWorkspaceBoardStore,
 				},
 				{
 					request,
@@ -259,5 +262,66 @@ describe("聚合方的 tRPC 转发", () => {
 		const result = await call("/api/trpc/workspace.getState", { workspaceId: qualified });
 		expect(result.status).toBe(503);
 		expect(result.body).toMatchObject({ error: { data: { code: "SERVICE_UNAVAILABLE" } } });
+	});
+	describe("上次读到的看板缓存", () => {
+		function recordingStore() {
+			const recorded: Array<{ qualifiedWorkspaceId: string; workspaceState: unknown }> = [];
+			const removedPeers: string[] = [];
+			const store: PeerKanbanInstanceLastReadWorkspaceBoardStore = {
+				record: (qualifiedWorkspaceId, workspaceState) => recorded.push({ qualifiedWorkspaceId, workspaceState }),
+				read: async () => null,
+				removeAllOfPeer: async (peerId) => {
+					removedPeers.push(peerId);
+				},
+				flush: async () => undefined,
+			};
+			return { store, recorded, removedPeers };
+		}
+
+		it("读到的整板（单发与 batch 里的那一项）记进缓存，项目 ID 已带限定；错误信封与别的 procedure 不记", async () => {
+			const single = recordingStore();
+			const { call } = await scenario({
+				lastReadWorkspaceBoardStore: single.store,
+				ownerResponse: {
+					status: 200,
+					body: { result: { data: { repoPath: "/owner", workspaceId: "cline-kanban" } } },
+				},
+			});
+			await call("/api/trpc/workspace.getState", { workspaceId: qualified });
+			expect(single.recorded).toEqual([
+				{ qualifiedWorkspaceId: qualified, workspaceState: { repoPath: "/owner", workspaceId: qualified } },
+			]);
+
+			const batch = recordingStore();
+			const batched = await scenario({
+				lastReadWorkspaceBoardStore: batch.store,
+				ownerResponse: {
+					status: 207,
+					body: [
+						{ result: { data: { taskWorkspaceGitStatuses: {} } } },
+						{ result: { data: { repoPath: "/owner/batch" } } },
+						{ error: { message: "x", code: -32603, data: { code: "INTERNAL_SERVER_ERROR" } } },
+					],
+				},
+			});
+			await batched.call(
+				"/api/trpc/workspace.getTaskWorkspaceGitStatuses,workspace.getState,workspace.getState?batch=1",
+				{ workspaceId: qualified },
+			);
+			expect(batch.recorded).toEqual([
+				{ qualifiedWorkspaceId: qualified, workspaceState: { repoPath: "/owner/batch" } },
+			]);
+		});
+
+		it("所属实例拒绝令牌时删掉这个实例的缓存", async () => {
+			const tracked = recordingStore();
+			const { call } = await scenario({
+				lastReadWorkspaceBoardStore: tracked.store,
+				ownerResponse: { status: 401, body: { error: "revoked" } },
+			});
+			await call("/api/trpc/workspace.getState", { workspaceId: qualified });
+			expect(tracked.removedPeers).toEqual([OWNER]);
+			expect(tracked.recorded).toEqual([]);
+		});
 	});
 });

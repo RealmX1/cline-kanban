@@ -17,6 +17,7 @@ import {
 	createPeerKanbanInstanceIngressTrpcClient,
 	type PeerKanbanInstanceIngressRequestFailureKind,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import { readPeerKanbanInstanceProjectCatalog } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
 
 // 聚合方的状态流数据源：让本机的状态流 hub 能把其他已配对实例的项目与看板下发给浏览器。
@@ -29,6 +30,9 @@ import { readPeerKanbanInstanceProjectCatalog } from "../peer-kanban-instance-ac
 // - 项目目录按对端各自单飞、各自完成即各自生效，不等最慢的那一台；
 // - 读不到的对端按退避重试目录；在它恢复之前，它的看板读取直接短路，不再每轮等一次超时；
 // - 看板读取按项目单飞，超时远短于转发写操作的预算。
+//
+// 给了 lastReadWorkspaceBoardStore 时，每次读到的看板都记进缓存，供所属实例离线时只读展示；
+// 所属实例拒绝访问令牌（撤权）时删掉这个实例的缓存。
 
 export const PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND = {
 	unreachable: "owning_peer_kanban_instance_unreachable",
@@ -103,7 +107,13 @@ function fingerprintIgnoringReadTimes(summaries: readonly RuntimeProjectSummary[
 		.digest("hex");
 }
 
-export function createPeerKanbanInstanceRuntimeStateSource(): PeerKanbanInstanceRuntimeStateSource {
+export function createPeerKanbanInstanceRuntimeStateSource(
+	options: { lastReadWorkspaceBoardStore?: PeerKanbanInstanceLastReadWorkspaceBoardStore | null } = {},
+): PeerKanbanInstanceRuntimeStateSource {
+	const lastReadWorkspaceBoardStore = options.lastReadWorkspaceBoardStore ?? null;
+	const forgetLastReadBoardsAfterAccessDenied = (peerId: string) => {
+		void lastReadWorkspaceBoardStore?.removeAllOfPeer(peerId).catch(() => undefined);
+	};
 	const catalogByPeerId = new Map<string, PeerKanbanInstanceProjectCatalog>();
 	let pairedPeerIdsInOrder: string[] = [];
 	const catalogReadInFlightByPeerId = new Map<string, Promise<boolean>>();
@@ -144,6 +154,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(): PeerKanbanInstance
 				const catalog = await readPeerKanbanInstanceProjectCatalog(record);
 				// 读的过程中配对被移除：结果作废。
 				if (!pairedPeerIdsInOrder.includes(peerId)) return false;
+				if (catalog.reachability.status === "access_denied") forgetLastReadBoardsAfterAccessDenied(peerId);
 				catalogByPeerId.set(peerId, catalog);
 				if (catalog.reachability.status === "reachable") catalogRetryByPeerId.delete(peerId);
 				else scheduleCatalogRetry(peerId);
@@ -161,6 +172,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(): PeerKanbanInstance
 		peerId: string,
 		failure: { kind: "unreachable" | "access_denied"; message: string },
 	) => {
+		if (failure.kind === "access_denied") forgetLastReadBoardsAfterAccessDenied(peerId);
 		const known = catalogByPeerId.get(peerId);
 		if (!known || known.reachability.status !== "reachable") return;
 		catalogByPeerId.set(peerId, {
@@ -215,7 +227,12 @@ export function createPeerKanbanInstanceRuntimeStateSource(): PeerKanbanInstance
 						workspaceId: target.workspaceId,
 						requestTimeoutMs: PEER_KANBAN_INSTANCE_WORKSPACE_STATE_READ_TIMEOUT_MS,
 					}).workspace.getState.query();
-					return qualifyBareWorkspaceIdsFromOwningKanbanInstance(state, target.persistentKanbanInstanceId);
+					const qualifiedState = qualifyBareWorkspaceIdsFromOwningKanbanInstance(
+						state,
+						target.persistentKanbanInstanceId,
+					);
+					lastReadWorkspaceBoardStore?.record(qualifiedWorkspaceId, qualifiedState);
+					return qualifiedState;
 				} catch (error) {
 					const failure = classifyPeerKanbanInstanceIngressRequestFailure(error);
 					if (failure.kind === "unreachable" || failure.kind === "access_denied") {
