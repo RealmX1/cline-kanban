@@ -16,7 +16,10 @@ import {
 	type OpenTargetOption,
 	resolveOpenTargetPlatform,
 } from "@/utils/open-targets";
-import { resolveProjectFilesystemAccessRouteForBrowser } from "@/utils/resolve-project-filesystem-access-route-for-browser";
+import {
+	isProjectFilesystemAccessUnavailableBecauseCurrentProjectBelongsToAnotherKanbanInstance,
+	resolveProjectFilesystemAccessRouteForBrowser,
+} from "@/utils/resolve-project-filesystem-access-route-for-browser";
 
 interface UseOpenWorkspaceParams {
 	currentProjectId: string | null;
@@ -77,7 +80,11 @@ export function useOpenWorkspace({
 		[opensThroughRemoteSshDeepLink, openTargetPlatform, preferredOpenTargetId],
 	);
 	const canOpenWorkspace = Boolean(
-		currentProjectId && workspacePath && (!opensThroughRemoteSshDeepLink || runtimeHostRemoteEditorAccessIdentity),
+		currentProjectId &&
+			workspacePath &&
+			// 项目在另一个 Kanban 实例上：本机既不能替它启动编辑器，Remote-SSH 深链也会指向错误的机器。
+			!isProjectFilesystemAccessUnavailableBecauseCurrentProjectBelongsToAnotherKanbanInstance() &&
+			(!opensThroughRemoteSshDeepLink || runtimeHostRemoteEditorAccessIdentity),
 	);
 
 	const onSelectOpenTarget = useCallback(

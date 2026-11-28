@@ -1,0 +1,29 @@
+import type { PeerKanbanInstanceIngressListenerSettings } from "../core/peer-kanban-instance-access-contract";
+
+// 本 runtime 进程实际在监听的对端入口。监听可能失败（端口被占、地址未就绪），所以「设置」与「实际」分开报告。
+let activeIngressListener: PeerKanbanInstanceIngressListenerSettings | null = null;
+
+export function recordActivePeerKanbanInstanceIngressListener(
+	listener: PeerKanbanInstanceIngressListenerSettings | null,
+): void {
+	activeIngressListener = listener;
+}
+
+export function getActivePeerKanbanInstanceIngressListener(): PeerKanbanInstanceIngressListenerSettings | null {
+	return activeIngressListener;
+}
+
+// 本进程的入口监听由 runtime server 持有；这里只登记「让实际监听追上落盘设置」的回调，
+// 供路由器在设置更新后调用（放在这里而不是 server 模块，避免路由器反向依赖 server）。
+// 没有 runtime server 的进程（CLI、单测）里没有登记，调用是 no-op。
+let reconcileIngressListenerWithPersistedSettings: (() => Promise<unknown>) | null = null;
+
+export function registerPeerKanbanInstanceIngressListenerReconciliation(
+	reconcile: (() => Promise<unknown>) | null,
+): void {
+	reconcileIngressListenerWithPersistedSettings = reconcile;
+}
+
+export async function reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings(): Promise<void> {
+	await reconcileIngressListenerWithPersistedSettings?.();
+}

@@ -117,6 +117,14 @@ export default defineConfig({
 				"../src/core/task-create-base-ref-resolution.ts",
 			),
 			"@runtime-task-id": resolve(__dirname, "../src/core/task-id.ts"),
+			"@runtime-peer-kanban-instance-qualified-workspace-id": resolve(
+				__dirname,
+				"../src/core/peer-kanban-instance-qualified-workspace-id.ts",
+			),
+			"@runtime-peer-kanban-instance-ingress-procedure-classification": resolve(
+				__dirname,
+				"../src/core/peer-kanban-instance-ingress-procedure-classification.ts",
+			),
 			"@runtime-task-pinboard-pinning": resolve(__dirname, "../src/core/task-pinboard-pinning.ts"),
 			"@runtime-task-title": resolve(__dirname, "../src/core/task-title.ts"),
 			"@runtime-task-worktree-path": resolve(__dirname, "../src/workspace/task-worktree-path.ts"),

@@ -1,0 +1,111 @@
+import {
+	buildPeerKanbanInstanceQualifiedWorkspaceId,
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+	parsePeerKanbanInstanceQualifiedWorkspaceId,
+} from "./peer-kanban-instance-qualified-workspace-id";
+
+// 聚合方在转发时对 JSON 里的项目 ID 做双向改写：
+// - 发往所属实例的请求：限定 ID → 裸 ID。遇到属于别的实例或本机的 ID 直接失败——把它原样发过去，
+//   所属实例会把它当成自己同名的项目，这正是「写到同名项目」事故的入口。
+// - 所属实例的响应：裸 ID → 限定 ID。所属实例返回的每个项目 ID 都是它自己命名空间里的，进到聚合方的命名空间必须带限定，
+//   否则浏览器会把它与本机同名项目混为一谈（有调用点直接用响应里的 workspaceId 构造下一个请求）。
+//
+// 按键名识别，不按路径：契约里承载项目 ID 的键名是有限集合，下面逐个列出而不用后缀匹配
+// （后缀匹配会误伤 alibabaWorkspaceId 这类与看板项目无关的字段）。新增承载项目 ID 的键名时在这里登记。
+
+const KEY_NAMES_CARRYING_ONE_WORKSPACE_ID = new Set([
+	"workspaceId",
+	"projectId",
+	"currentProjectId",
+	"newCurrentProjectId",
+	"currentWorkspaceId",
+	"targetWorkspaceId",
+	"sourceWorkspaceId",
+	"subjectWorkspaceId",
+	"contextWorkspaceId",
+	"suggestedWorkspaceId",
+	"registeredWorkspaceId",
+	"owningWorkspaceId",
+	"createdTaskWorkspaceId",
+]);
+
+const KEY_NAMES_CARRYING_WORKSPACE_ID_ARRAY = new Set([
+	"projectIds",
+	"selectedRecentProjectWorkspaceIds",
+	"sameRepositoryWorkspaceIds",
+]);
+
+// 值是「以项目 ID 为键的映射」。
+const KEY_NAMES_CARRYING_RECORD_KEYED_BY_WORKSPACE_ID = new Set(["mostRecentlyUsedTaskCreateBaseRefByProjectId"]);
+
+export class PeerKanbanInstanceWorkspaceIdRewriteRejectedError extends Error {}
+
+type RewriteWorkspaceId = (workspaceId: string, keyName: string) => string;
+
+function rewriteValue(value: unknown, rewriteWorkspaceId: RewriteWorkspaceId): unknown {
+	if (Array.isArray(value)) return value.map((entry) => rewriteValue(entry, rewriteWorkspaceId));
+	if (value === null || typeof value !== "object") return value;
+	const rewritten: Record<string, unknown> = {};
+	for (const [key, entry] of Object.entries(value)) {
+		if (KEY_NAMES_CARRYING_ONE_WORKSPACE_ID.has(key) && typeof entry === "string") {
+			rewritten[key] = rewriteWorkspaceId(entry, key);
+		} else if (KEY_NAMES_CARRYING_WORKSPACE_ID_ARRAY.has(key) && Array.isArray(entry)) {
+			rewritten[key] = entry.map((element) =>
+				typeof element === "string" ? rewriteWorkspaceId(element, key) : rewriteValue(element, rewriteWorkspaceId),
+			);
+		} else if (
+			KEY_NAMES_CARRYING_RECORD_KEYED_BY_WORKSPACE_ID.has(key) &&
+			entry !== null &&
+			typeof entry === "object" &&
+			!Array.isArray(entry)
+		) {
+			rewritten[key] = Object.fromEntries(
+				Object.entries(entry).map(([workspaceId, mapped]) => [
+					rewriteWorkspaceId(workspaceId, key),
+					rewriteValue(mapped, rewriteWorkspaceId),
+				]),
+			);
+		} else {
+			rewritten[key] = rewriteValue(entry, rewriteWorkspaceId);
+		}
+	}
+	return rewritten;
+}
+
+// 请求方向：把属于 owningPersistentKanbanInstanceId 的限定 ID 换成裸 ID；其余任何项目 ID 都拒绝。
+export function rewriteQualifiedWorkspaceIdsToBareForOwningKanbanInstance<T>(
+	value: T,
+	owningPersistentKanbanInstanceId: string,
+): T {
+	return rewriteValue(value, (workspaceId, keyName) => {
+		const parts = parsePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
+		if (!parts) {
+			throw new PeerKanbanInstanceWorkspaceIdRewriteRejectedError(
+				looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)
+					? `请求里的 ${keyName} 不是合法的限定项目 ID。`
+					: `请求里的 ${keyName} 指向本机项目，不能随发往其他实例的请求一起发送。`,
+			);
+		}
+		if (parts.persistentKanbanInstanceId !== owningPersistentKanbanInstanceId) {
+			throw new PeerKanbanInstanceWorkspaceIdRewriteRejectedError(
+				`请求里的 ${keyName} 属于另一个实例，不能发往这个实例。`,
+			);
+		}
+		return parts.workspaceId;
+	}) as T;
+}
+
+// 响应方向：所属实例返回的裸 ID 一律加上它的限定。已带限定的值说明对端行为异常，原样保留不二次包装。
+export function qualifyBareWorkspaceIdsFromOwningKanbanInstance<T>(
+	value: T,
+	owningPersistentKanbanInstanceId: string,
+): T {
+	return rewriteValue(value, (workspaceId) =>
+		!workspaceId || looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)
+			? workspaceId
+			: buildPeerKanbanInstanceQualifiedWorkspaceId({
+					persistentKanbanInstanceId: owningPersistentKanbanInstanceId,
+					workspaceId,
+				}),
+	) as T;
+}

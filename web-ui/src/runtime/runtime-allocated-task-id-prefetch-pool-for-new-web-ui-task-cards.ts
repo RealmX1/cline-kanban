@@ -11,6 +11,7 @@
 // 分配给本 workspace 但还没用过的 id 在 runtime 侧持久保留（登记簿落在关系账本里），所以池子跨重连 / runtime 重启
 // 都不用作废。
 
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { allocateRuntimeTaskIdForNewWebUiTaskCard } from "@/runtime/task-id-allocation-for-new-web-ui-task-card-query";
 
 // EXPERIMENT_NODE: 每个 project 常备几个预分配 id——越大越不容易在连续 / 批量建卡时池空，越小越少在 runtime 侧留下未用的预留 id。
@@ -82,6 +83,8 @@ export function ensureRuntimeAllocatedTaskIdPrefetchPoolFilled(
 	workspaceId: string,
 	minimumReadyTaskIdCount: number = RUNTIME_ALLOCATED_TASK_ID_PREFETCH_POOL_TARGET_READY_COUNT_PER_WORKSPACE,
 ): void {
+	// 其他已配对设备上的项目不在这个界面建卡（任务 ID 由所属实例分配，目前经 CLI 建卡），不替它预取。
+	if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)) return;
 	const pool = getOrCreateRuntimeAllocatedTaskIdPrefetchPool(workspaceId);
 	const missingTaskIdCount =
 		minimumReadyTaskIdCount -

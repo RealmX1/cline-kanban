@@ -64,6 +64,12 @@
       "@runtime-task-card-action-board-column-transitions": ["../src/core/task-card-action-board-column-transitions.ts"],
       "@runtime-task-create-base-ref-resolution": ["../src/core/task-create-base-ref-resolution.ts"],
       "@runtime-task-id": ["../src/core/task-id.ts"],
+      "@runtime-peer-kanban-instance-qualified-workspace-id": [
+        "../src/core/peer-kanban-instance-qualified-workspace-id.ts"
+      ],
+      "@runtime-peer-kanban-instance-ingress-procedure-classification": [
+        "../src/core/peer-kanban-instance-ingress-procedure-classification.ts"
+      ],
       "@runtime-task-pinboard-pinning": ["../src/core/task-pinboard-pinning.ts"],
       "@runtime-task-title": ["../src/core/task-title.ts"],
       "@runtime-task-worktree-path": ["../src/workspace/task-worktree-path.ts"],

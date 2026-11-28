@@ -493,7 +493,10 @@ import {
 	backlogTaskStartReadinessAssessmentRequestSchema,
 	backlogTaskStartReadinessAssessmentResponseSchema,
 } from "../core/backlog-task-start-readiness-contract";
-import { projectWorkspaceStateForBrowser } from "../core/browser-task-session-summary-projection";
+import {
+	projectWorkspaceStateForBrowser,
+	stripRuntimeOnlyTaskSessionSummaryFieldsDeeply,
+} from "../core/browser-task-session-summary-projection";
 import {
 	type RuntimeCodexConversationStorageOperationRequest,
 	type RuntimeCodexConversationStorageOperationResponse,
@@ -528,6 +531,36 @@ import {
 	notificationArchiveListResponseSchema,
 	notificationCandidateLifecycleSchema,
 } from "../core/notification-lifecycle-contract";
+import {
+	issuedPeerKanbanInstanceAccessGrantSummarySchema,
+	localKanbanInstancePeerAccessOverviewSchema,
+	type PeerKanbanInstanceAccessorPrincipal,
+	pairedPeerKanbanInstanceCheckResponseSchema,
+	pairedPeerKanbanInstanceSummarySchema,
+	peerKanbanInstanceAccessGrantIssueRequestSchema,
+	peerKanbanInstanceAccessGrantIssueResponseSchema,
+	peerKanbanInstanceAccessLocalSettingsUpdateRequestSchema,
+	peerKanbanInstanceAccessPermissionLevelSchema,
+	peerKanbanInstanceIngressHandshakeRequestSchema,
+	peerKanbanInstanceIngressHandshakeResponseSchema,
+	peerKanbanInstancePairingRequestSchema,
+	peerKanbanInstancePairingResponseSchema,
+} from "../core/peer-kanban-instance-access-contract";
+import {
+	decidePeerKanbanInstanceIngressProcedureAccess,
+	PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH,
+} from "../core/peer-kanban-instance-ingress-procedure-classification";
+import {
+	peerKanbanInstanceOriginatedBacklogTaskCreationRequestSchema,
+	peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema,
+} from "../core/peer-kanban-instance-originated-backlog-task-creation-contract";
+import {
+	peerKanbanInstanceOriginatedTaskMessageDeliveryRequestSchema,
+	peerKanbanInstanceOriginatedTaskMessageDeliveryResponseSchema,
+	peerKanbanInstanceOriginatedTaskMessageStatusRequestSchema,
+	peerKanbanInstanceOriginatedTaskMessageStatusResponseSchema,
+} from "../core/peer-kanban-instance-originated-task-message-contract";
+import { peerKanbanInstanceProjectCatalogsResponseSchema } from "../core/peer-kanban-instance-project-catalog-contract";
 import {
 	type ListPermanentlyDeletedTaskCardsRequest,
 	type ListPermanentlyDeletedTaskCardsResponse,
@@ -690,6 +723,39 @@ import {
 	readArchivedNotificationAudio,
 	synthesizeNotificationSpeech,
 } from "../notifications/notification-speech-synthesis";
+import {
+	listIssuedPeerKanbanInstanceAccessGrants,
+	revokeIssuedPeerKanbanInstanceAccessGrant,
+	setIssuedPeerKanbanInstanceAccessGrantPermissionLevel,
+} from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import {
+	listPairedPeerKanbanInstances,
+	removePairedPeerKanbanInstance,
+	resolvePairedPeerKanbanInstanceByNameOrId,
+} from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import {
+	answerPeerKanbanInstanceIngressHandshakeAsOwningInstance,
+	checkPairedPeerKanbanInstanceByNameOrId,
+	describeLocalKanbanInstanceForPeerAccess,
+	issuePeerKanbanInstanceAccessGrantWithPairingCode,
+	PeerKanbanInstanceHandshakeRejectedError,
+	pairWithOwningKanbanInstanceUsingPairingCode,
+} from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import {
+	getActivePeerKanbanInstanceIngressListener,
+	reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import { createBacklogTaskCardForPeerKanbanInstance } from "../peer-kanban-instance-access/peer-kanban-instance-originated-backlog-task-creation";
+import {
+	buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation,
+	deliverPeerKanbanInstanceOriginatedTaskMessage,
+	readPeerKanbanInstanceOriginatedTaskMessageStatus,
+} from "../peer-kanban-instance-access/peer-kanban-instance-originated-task-message-delivery";
+import { readPeerKanbanInstanceProjectCatalogs } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
+import {
+	setPersistentKanbanInstanceDisplayName,
+	updatePeerKanbanInstanceAccessLocalSettings,
+} from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { getTaskRvfHistory } from "../rvf-task-review-history/task-rvf-history-query-service";
 import { buildConditionalWorkspaceChangesResponse } from "../server/conditional-workspace-changes";
 import { assertWorkspaceHasNotBeenConsolidated } from "../state/duplicate-project-consolidation-status";
@@ -755,6 +821,8 @@ export interface RuntimeTrpcContext {
 	};
 	requestedWorkspaceId: string | null;
 	workspaceScope: RuntimeTrpcWorkspaceScope | null;
+	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
+	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
 	// 请求发起方的行动者证据（dd2db 1a）：CLI 调用环境声明头；1a.3 起再加页面加载 nonce。
 	kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence;
 	runtimeApi: {
@@ -1441,12 +1509,14 @@ function readConflictRevision(cause: unknown): number | null {
 }
 
 const t = initTRPC.context<RuntimeTrpcContext>().create({
-	errorFormatter({ shape, error }) {
+	errorFormatter({ shape, error, ctx }) {
 		const conflictRevision = error.code === "CONFLICT" ? readConflictRevision(error.cause) : null;
+		// 非生产构建的错误响应带调用栈（含本机源码路径）：对来访实例一律去掉。
+		const { stack: _stack, ...shapeDataWithoutStack } = shape.data;
 		return {
 			...shape,
 			data: {
-				...shape.data,
+				...(ctx?.peerKanbanInstanceAccessorPrincipal ? shapeDataWithoutStack : shape.data),
 				conflictRevision,
 				...(error.cause instanceof IncomingWorkItemTriageOperationError
 					? { incomingWorkItemTriageOperationFailure: error.cause.operationFailure }
@@ -1456,23 +1526,63 @@ const t = initTRPC.context<RuntimeTrpcContext>().create({
 	},
 });
 
-// 带了 runtime 不认识的页面加载 nonce 的请求一律拒绝（可重试，Y-EVENT-9）：继续执行就会把一个页面请求记成
-// 裸 tRPC 调用方，而 live 事件写入后不能改写。签发 nonce 的 procedure 本身不过这道闸（它就是重取的入口）。
-const procedureRejectingUnknownWebUiPageLoadRequestOriginNonce = t.procedure.use(async ({ ctx, next, type }) => {
-	if (ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "unknown") {
+// 所有 procedure 的共同基座：来访实例（对端入口鉴权通过的请求）只能调用分类表里登记、且档位足够的 procedure，
+// 其余一律拒绝；本机请求不带来访身份，直接放行。每个 procedure 都必须从这里（或其派生基座）构造，
+// 不能绕开它直接取 tRPC 的裸 procedure——那会跳过这道默认拒绝的闸（有测试逐个 procedure 验证）。
+const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(async ({ ctx, next, path }) => {
+	const principal = ctx.peerKanbanInstanceAccessorPrincipal;
+	if (!principal) return next();
+	const decision = decidePeerKanbanInstanceIngressProcedureAccess(principal.permissionLevel, path);
+	if (!decision.allowed) {
 		throw new TRPCError({
-			code: "PRECONDITION_FAILED",
-			message: KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
+			code: "FORBIDDEN",
+			message:
+				decision.reason === "granted_permission_level_insufficient"
+					? `所属实例授予的权限档位（${principal.permissionLevel}）不足以执行这个操作，需要 ${decision.requiredPermissionLevel}。`
+					: "这个操作不对其他实例开放，请在所属实例上执行。",
 		});
 	}
-	if (ctx.requestedWorkspaceId) {
-		if (ctx.workspaceScope && ctx.workspaceScope.workspaceId !== ctx.requestedWorkspaceId && type === "mutation")
-			throw new TRPCError({ code: "PRECONDITION_FAILED", message: "项目归属已变化，请刷新后在目标项目执行。" });
-		if (ctx.workspaceScope?.workspaceId === ctx.requestedWorkspaceId)
-			await assertWorkspaceHasNotBeenConsolidated(ctx.requestedWorkspaceId);
+	// 握手完成前 grant 还没绑定来访实例身份：此时只放行握手本身，其余请求没有可记录的来源实例。
+	if (
+		principal.accessorPersistentKanbanInstanceId === null &&
+		path !== PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH
+	) {
+		throw new TRPCError({ code: "FORBIDDEN", message: "这个 grant 尚未完成握手配对。" });
 	}
-	return next();
+	const result = await next();
+	return result.ok ? { ...result, data: stripRuntimeOnlyTaskSessionSummaryFieldsDeeply(result.data) } : result;
 });
+
+// 带了 runtime 不认识的页面加载 nonce 的请求一律拒绝（可重试，Y-EVENT-9）：继续执行就会把一个页面请求记成
+// 裸 tRPC 调用方，而 live 事件写入后不能改写。签发 nonce 的 procedure 本身不过这道闸（它就是重取的入口）。
+const procedureRejectingUnknownWebUiPageLoadRequestOriginNonce = peerKanbanInstanceIngressGuardedBaseProcedure.use(
+	async ({ ctx, next, type }) => {
+		if (ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "unknown") {
+			throw new TRPCError({
+				code: "PRECONDITION_FAILED",
+				message: KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
+			});
+		}
+		if (ctx.requestedWorkspaceId) {
+			if (ctx.workspaceScope && ctx.workspaceScope.workspaceId !== ctx.requestedWorkspaceId && type === "mutation")
+				throw new TRPCError({ code: "PRECONDITION_FAILED", message: "项目归属已变化，请刷新后在目标项目执行。" });
+			if (ctx.workspaceScope?.workspaceId === ctx.requestedWorkspaceId)
+				await assertWorkspaceHasNotBeenConsolidated(ctx.requestedWorkspaceId);
+		}
+		return next();
+	},
+);
+
+// 实例级管理（身份、设置、grant、对端）：只在本机主端口可用。对端入口上有分类表兜底，这里再显式拒一次，
+// 让意图在代码里可见。
+const localInstanceAdministrationProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(
+	({ ctx, next }) => {
+		if (ctx.peerKanbanInstanceAccessorPrincipal) {
+			throw new TRPCError({ code: "FORBIDDEN", message: "实例级管理不对其他实例开放。" });
+		}
+		return next();
+	},
+);
 
 const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(({ ctx, next }) => {
 	if (!ctx.requestedWorkspaceId) {
@@ -1612,7 +1722,7 @@ const runtimeApplicationTaskCommandExecutionProcedureRouter = t.router({
 });
 
 const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
-	getSummary: t.procedure
+	getSummary: peerKanbanInstanceIngressGuardedBaseProcedure
 		.input(runtimeDailyWorkProgressRequestSchema)
 		.output(runtimeDailyWorkProgressSummarySchema)
 		.query(({ ctx, input }) => {
@@ -1620,7 +1730,7 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.getSummary(input);
 		}),
-	claimCelebrations: t.procedure
+	claimCelebrations: peerKanbanInstanceIngressGuardedBaseProcedure
 		.input(runtimeClaimDailyWorkProgressCelebrationsRequestSchema)
 		.output(runtimeClaimDailyWorkProgressCelebrationsResponseSchema)
 		.mutation(({ ctx, input }) => {
@@ -1967,7 +2077,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(taskRvfHistoryResponseSchema)
 		.query(({ ctx, input }) => getTaskRvfHistory(ctx.workspaceScope, input)),
 	// Web UI 在 runtime-state-stream 每次连上 / 重连时调用；带着失效 nonce 也能调（它就是重取入口）。
-	issueKanbanWebUiPageLoadRequestOriginNonce: t.procedure
+	issueKanbanWebUiPageLoadRequestOriginNonce: peerKanbanInstanceIngressGuardedBaseProcedure
 		.output(kanbanWebUiPageLoadRequestOriginNonceIssueResponseSchema)
 		.mutation(() => ({
 			kanbanWebUiPageLoadIssuedRequestOriginNonce: issueKanbanWebUiPageLoadRequestOriginNonce(),
@@ -2218,11 +2328,52 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskChatSendRequestSchema)
 		.output(runtimeTaskChatSendResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			let request = input;
+			if (peerOrigin) {
+				// 来访实例经这个入口发的是界面输入框里的消息。带幂等键的程序化消息需要所属实例建投递记录，
+				// 必须走 deliverPeerInstanceOriginatedTaskMessage；这里放过去会留下一条没人落定的投递。
+				if (input.idempotencyKey !== undefined || input.promptSha256 !== undefined || input.source !== undefined) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: "其他实例发来的程序化消息请使用跨实例消息入口。",
+					});
+				}
+				const presentation = buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(peerOrigin);
+				request = {
+					...input,
+					text: `${presentation.originLine}\n\n${input.text}`,
+					deliveryOrigin: { messageType: "human_message", sourceLabel: presentation.queueSourceLabel },
+				};
+			}
 			return await ctx.runtimeApi.sendTaskChatMessage(
 				ctx.workspaceScope,
-				input,
+				request,
 				ctx.kanbanRequestOriginActorEvidence,
 			);
+		}),
+	// 跨实例发消息（只在对端入口上有意义）：投递记录由所属实例建并落定，正文前加来源行。
+	deliverPeerInstanceOriginatedTaskMessage: workspaceProcedure
+		.input(peerKanbanInstanceOriginatedTaskMessageDeliveryRequestSchema)
+		.output(peerKanbanInstanceOriginatedTaskMessageDeliveryResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例转来的消息。" });
+			return await deliverPeerKanbanInstanceOriginatedTaskMessage(
+				ctx.runtimeApi,
+				ctx.workspaceScope,
+				origin,
+				ctx.kanbanRequestOriginActorEvidence,
+				input,
+			);
+		}),
+	getPeerInstanceOriginatedTaskMessageStatus: workspaceProcedure
+		.input(peerKanbanInstanceOriginatedTaskMessageStatusRequestSchema)
+		.output(peerKanbanInstanceOriginatedTaskMessageStatusResponseSchema)
+		.query(async ({ ctx, input }) => {
+			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例的查询。" });
+			return await readPeerKanbanInstanceOriginatedTaskMessageStatus(ctx.workspaceScope, origin, input);
 		}),
 	getDeferredRestorationHarnessNotifications: workspaceProcedure
 		.input(runtimeDeferredRestorationHarnessNotificationsRequestSchema)
@@ -2528,7 +2679,9 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		}),
 	getState: workspaceProcedure.output(runtimeWorkspaceStateResponseSchema).query(async ({ ctx }) => {
 		const state = await ctx.workspaceApi.loadState(ctx.workspaceScope);
-		return ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified"
+		// 来访实例永远只拿浏览器投影：未投影的会话摘要含本机控制端点与启动参数快照，不出本机。
+		return ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified" ||
+			ctx.peerKanbanInstanceAccessorPrincipal
 			? projectWorkspaceStateForBrowser(state)
 			: state;
 	}),
@@ -2569,6 +2722,21 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		}),
 	// `kanban task create` 只经这里落盘：runtime 按请求头的 CLI 行动者声明解析行动者后进入持久化漏斗。
 	// runtime 离线时 CLI 直接报错，不回退直接写盘（dd2db 1a.2b）。其余 CLI 写动词走 taskCardAction.*。
+	// 跨实例建卡（只在对端入口上有意义）：有效设置由本实例解析，按「来源实例 + 幂等键」只建一次。
+	createBacklogTaskCardForPeerInstance: workspaceProcedure
+		.input(peerKanbanInstanceOriginatedBacklogTaskCreationRequestSchema)
+		.output(peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例转来的建卡请求。" });
+			return await createBacklogTaskCardForPeerKanbanInstance(
+				ctx.workspaceApi,
+				ctx.workspaceScope,
+				origin,
+				ctx.kanbanRequestOriginActorEvidence,
+				input,
+			);
+		}),
 	applyKanbanCliTaskBoardMutation: workspaceProcedure
 		.input(runtimeKanbanCliTaskBoardMutationRequestSchema)
 		.output(runtimeKanbanCliTaskBoardMutationResponseSchema)
@@ -2893,6 +3061,107 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 			.query(async ({ ctx, input }) => {
 				return await ctx.projectsApi.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries(input);
 			}),
+});
+
+// 跨实例访问：握手（对端入口上由来访实例调用）与本机管理（只在本机主端口，CLI `kanban instance …`）。
+const describeLocalKanbanInstancePeerAccessOverview = async () => ({
+	...(await describeLocalKanbanInstanceForPeerAccess()),
+	activeIngressListenerInThisRuntimeProcess: getActivePeerKanbanInstanceIngressListener(),
+});
+const peerKanbanInstanceGrantIdInputSchema = z.object({ grantId: z.string().min(1) });
+const pairedPeerKanbanInstanceNameOrIdInputSchema = z.object({ instance: z.string().min(1) });
+const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
+	handshakeWithOwningInstance: peerKanbanInstanceIngressGuardedBaseProcedure
+		.input(peerKanbanInstanceIngressHandshakeRequestSchema)
+		.output(peerKanbanInstanceIngressHandshakeResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.peerKanbanInstanceAccessorPrincipal) {
+				throw new TRPCError({ code: "BAD_REQUEST", message: "握手只能经所属实例的对端入口发起。" });
+			}
+			try {
+				return await answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
+					ctx.peerKanbanInstanceAccessorPrincipal,
+					input,
+				);
+			} catch (error) {
+				if (error instanceof PeerKanbanInstanceHandshakeRejectedError) {
+					throw new TRPCError({ code: "FORBIDDEN", message: error.message });
+				}
+				throw error;
+			}
+		}),
+	getLocalInstanceOverview: localInstanceAdministrationProcedure
+		.output(localKanbanInstancePeerAccessOverviewSchema)
+		.query(describeLocalKanbanInstancePeerAccessOverview),
+	setLocalInstanceDisplayName: localInstanceAdministrationProcedure
+		.input(z.object({ displayName: z.string().min(1).max(80) }))
+		.output(localKanbanInstancePeerAccessOverviewSchema)
+		.mutation(async ({ input }) => {
+			await setPersistentKanbanInstanceDisplayName(input.displayName);
+			return await describeLocalKanbanInstancePeerAccessOverview();
+		}),
+	updateLocalInstanceSettings: localInstanceAdministrationProcedure
+		.input(peerKanbanInstanceAccessLocalSettingsUpdateRequestSchema)
+		.output(localKanbanInstancePeerAccessOverviewSchema)
+		.mutation(async ({ input }) => {
+			await updatePeerKanbanInstanceAccessLocalSettings(input);
+			// 入口监听立即追上新设置，不需要重启 runtime。
+			await reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings();
+			return await describeLocalKanbanInstancePeerAccessOverview();
+		}),
+	issueGrant: localInstanceAdministrationProcedure
+		.input(peerKanbanInstanceAccessGrantIssueRequestSchema)
+		.output(peerKanbanInstanceAccessGrantIssueResponseSchema)
+		.mutation(async ({ input }) => await issuePeerKanbanInstanceAccessGrantWithPairingCode(input)),
+	listGrants: localInstanceAdministrationProcedure
+		.output(z.object({ grants: z.array(issuedPeerKanbanInstanceAccessGrantSummarySchema) }))
+		.query(async () => ({ grants: await listIssuedPeerKanbanInstanceAccessGrants() })),
+	setGrantPermissionLevel: localInstanceAdministrationProcedure
+		.input(
+			peerKanbanInstanceGrantIdInputSchema.extend({
+				permissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
+			}),
+		)
+		.output(z.object({ grant: issuedPeerKanbanInstanceAccessGrantSummarySchema }))
+		.mutation(async ({ input }) => ({
+			grant: await setIssuedPeerKanbanInstanceAccessGrantPermissionLevel(input.grantId, input.permissionLevel),
+		})),
+	revokeGrant: localInstanceAdministrationProcedure
+		.input(peerKanbanInstanceGrantIdInputSchema)
+		.output(z.object({ grant: issuedPeerKanbanInstanceAccessGrantSummarySchema }))
+		.mutation(async ({ input }) => ({ grant: await revokeIssuedPeerKanbanInstanceAccessGrant(input.grantId) })),
+	pairWithOwningInstance: localInstanceAdministrationProcedure
+		.input(peerKanbanInstancePairingRequestSchema)
+		.output(peerKanbanInstancePairingResponseSchema)
+		.mutation(async ({ input }) => await pairWithOwningKanbanInstanceUsingPairingCode(input)),
+	listPairedPeers: localInstanceAdministrationProcedure
+		.output(z.object({ peers: z.array(pairedPeerKanbanInstanceSummarySchema) }))
+		.query(async () => ({ peers: await listPairedPeerKanbanInstances() })),
+	checkPairedPeer: localInstanceAdministrationProcedure
+		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
+		.output(pairedPeerKanbanInstanceCheckResponseSchema)
+		.query(async ({ input }) => await checkPairedPeerKanbanInstanceByNameOrId(input.instance)),
+	// 各已配对实例的项目目录（项目 ID 带实例限定）。对端离线时返回上次成功读取的快照并标明时间。
+	listPeerProjectCatalogs: localInstanceAdministrationProcedure
+		.input(z.object({ instance: z.string().min(1).optional() }).optional())
+		.output(peerKanbanInstanceProjectCatalogsResponseSchema)
+		.query(async ({ input }) => ({
+			catalogs: await readPeerKanbanInstanceProjectCatalogs(
+				input?.instance
+					? {
+							onlyPersistentKanbanInstanceId: (await resolvePairedPeerKanbanInstanceByNameOrId(input.instance))
+								.persistentKanbanInstanceId,
+						}
+					: {},
+			),
+		})),
+	removePairedPeer: localInstanceAdministrationProcedure
+		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
+		.output(z.object({ removed: z.boolean(), peer: pairedPeerKanbanInstanceSummarySchema }))
+		.mutation(async ({ input }) => {
+			const { accessToken: _accessToken, ...peer } = await resolvePairedPeerKanbanInstanceByNameOrId(input.instance);
+			return { removed: await removePairedPeerKanbanInstance(peer.persistentKanbanInstanceId), peer };
+		}),
 });
 
 const runtimeApplicationHooksProcedureRouter = t.router({
@@ -3228,6 +3497,7 @@ type RuntimeAppRouterProcedureRecord = {
 	taskCardAction: typeof runtimeApplicationTaskCardActionProcedureRouter;
 	projects: typeof runtimeApplicationProjectsProcedureRouter;
 	hooks: typeof runtimeApplicationHooksProcedureRouter;
+	peerInstanceAccess: typeof runtimeApplicationPeerInstanceAccessProcedureRouter;
 	deployment: typeof runtimeApplicationDeploymentProcedureRouter;
 	workUnit: typeof runtimeApplicationWorkUnitProcedureRouter;
 	conversationTree: typeof runtimeApplicationConversationTreeProcedureRouter;
@@ -3249,6 +3519,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	taskCardAction: runtimeApplicationTaskCardActionProcedureRouter,
 	projects: runtimeApplicationProjectsProcedureRouter,
 	hooks: runtimeApplicationHooksProcedureRouter,
+	peerInstanceAccess: runtimeApplicationPeerInstanceAccessProcedureRouter,
 	deployment: runtimeApplicationDeploymentProcedureRouter,
 	// dd2db 1b：工作单元间关系的读侧（记录型邻域、跨 project 身份解析、会话归属、上下文端口）。全是只读 query。
 	workUnit: runtimeApplicationWorkUnitProcedureRouter,

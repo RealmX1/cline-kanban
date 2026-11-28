@@ -11,7 +11,23 @@ import type { RemoteSshDestinationForEditorDeepLink } from "@/utils/open-targets
  * （见 `.plan/docs/multi-machine-kanban-runtime-federation-evaluation-deferred-until-route-decision.md`）。
  */
 export function isBrowserOnTheSameMachineAsAgentRuntimeHost(): boolean {
-	return isLocalhostAccess();
+	// 当前项目在另一个 Kanban 实例上时，它的 agent 与文件都不在页面所连的这台 runtime 主机上，
+	// 无论浏览器是否就坐在这台主机前。
+	return !currentProjectBelongsToAnotherKanbanInstance && isLocalhostAccess();
+}
+
+// 跨实例统一看板：当前项目是否属于另一个已配对的 Kanban 实例。由组合根在当前项目变化时声明一次，
+// 这样上面这些「问项目在哪台机器」的判断不用逐个调用点传参。
+let currentProjectBelongsToAnotherKanbanInstance = false;
+
+export function declareWhetherCurrentProjectBelongsToAnotherKanbanInstance(belongsToAnotherInstance: boolean): void {
+	currentProjectBelongsToAnotherKanbanInstance = belongsToAnotherInstance;
+}
+
+// 在项目所属机器上打开编辑器 / 文件管理器、Remote-SSH 深链都以「页面所连的 runtime 主机」为目标。
+// 项目在另一个实例上时这两条路都会指向错误的机器，所以直接不提供，而不是打开一个不相干的目录。
+export function isProjectFilesystemAccessUnavailableBecauseCurrentProjectBelongsToAnotherKanbanInstance(): boolean {
+	return currentProjectBelongsToAnotherKanbanInstance;
 }
 
 export type ProjectFilesystemAccessRouteForBrowser =

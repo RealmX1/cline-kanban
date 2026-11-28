@@ -1,3 +1,4 @@
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { FolderOpen } from "lucide-react";
 import type { ReactElement } from "react";
@@ -146,6 +147,7 @@ import {
 } from "@/stores/workspace-metadata-store";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
 import type { BoardCard, BoardData } from "@/types";
+import { declareWhetherCurrentProjectBelongsToAnotherKanbanInstance } from "@/utils/resolve-project-filesystem-access-route-for-browser";
 
 function BindTaskNavigationToFloatingFormWindowHost({
 	onHostChanged,
@@ -270,6 +272,10 @@ export default function App(): ReactElement {
 				}
 			: null;
 	const isCurrentProjectRuntimeUnavailable = currentUnavailableProject !== null;
+	// 跨实例统一看板：当前项目在另一个已配对实例上。它的看板由所属实例保存，本页不做整板保存；
+	// 只在本机有意义的功能（在本机打开编辑器等）据此关闭。在渲染期同步声明，子组件这一轮就能读到。
+	const currentProjectBelongsToAnotherKanbanInstance = Boolean(currentProjectSummary?.owningPeerKanbanInstance);
+	declareWhetherCurrentProjectBelongsToAnotherKanbanInstance(currentProjectBelongsToAnotherKanbanInstance);
 	const projectRuntimeWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : currentProjectId;
 	const activeNotificationWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : navigationCurrentProjectId;
 	const isDocumentVisible = useDocumentVisibility();
@@ -817,7 +823,7 @@ export default function App(): ReactElement {
 		setEditTaskAgentSessionInitialization,
 		suspendedTaskEditorTitle,
 		handleResumeSuspendedTaskEditor,
-		handleOpenCreateTask,
+		handleOpenCreateTask: openCreateTaskEditorWithoutPeerKanbanInstanceGate,
 		handleCancelCreateTask,
 		handleOpenEditTask,
 		handleOpenEditTaskCardInOtherProject,
@@ -827,8 +833,8 @@ export default function App(): ReactElement {
 		editTaskBranchOptionsForEditTarget,
 		taskCreationTargetWorkspaceId,
 		taskCreationTargetOtherProjectWorkspaceId,
-		handleOpenCreateTaskInBoardScope,
-		handleSelectTaskCreationTargetProject,
+		handleOpenCreateTaskInBoardScope: openCreateTaskEditorInBoardScopeWithoutPeerKanbanInstanceGate,
+		handleSelectTaskCreationTargetProject: selectTaskCreationTargetProjectWithoutPeerKanbanInstanceGate,
 		createTaskBranchOptionsForCreationTarget,
 		resolvedDefaultCreateTaskBranchRefForCreationTarget,
 		rememberedTaskCreateBaseRefForCreationTargetOtherProject,
@@ -882,6 +888,52 @@ export default function App(): ReactElement {
 	}, [isProjectSwitching, resetWorkspaceSyncState]);
 
 	// 活跃编辑会话已经固定来源与卡片快照；背景导航只切换看板，不关闭或重铺编辑器。
+
+	// 跨实例统一看板：在其他已配对设备的项目里建卡，目前由所属实例经 CLI 受理（它解析自己的仓库与默认设置，
+	// 并按幂等键只建一次）。界面的建卡流程绑定本机的页面授权与关系写入，这里对远端项目明确拦下并说明去处，
+	// 而不是让提交在半途失败。
+	const refuseTaskCreationInProjectOfAnotherKanbanInstance = useCallback((workspaceId: string | null): boolean => {
+		if (!workspaceId || !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)) return false;
+		showAppToast(
+			{
+				intent: "warning",
+				icon: "warning-sign",
+				message:
+					"这个项目在另一台设备上，界面暂不支持在其中建卡。请用 CLI：kanban task create --instance <设备> --project <项目> --idempotency-key <键> …",
+				timeout: 9000,
+			},
+			"task-creation-in-peer-kanban-instance-project-unsupported",
+		);
+		return true;
+	}, []);
+	const handleOpenCreateTask = useCallback(() => {
+		if (refuseTaskCreationInProjectOfAnotherKanbanInstance(currentProjectId)) return;
+		openCreateTaskEditorWithoutPeerKanbanInstanceGate();
+	}, [
+		currentProjectId,
+		openCreateTaskEditorWithoutPeerKanbanInstanceGate,
+		refuseTaskCreationInProjectOfAnotherKanbanInstance,
+	]);
+	const handleOpenCreateTaskInBoardScope = useCallback(
+		(targetWorkspaceId: string) => {
+			if (refuseTaskCreationInProjectOfAnotherKanbanInstance(targetWorkspaceId)) return;
+			openCreateTaskEditorInBoardScopeWithoutPeerKanbanInstanceGate(targetWorkspaceId);
+		},
+		[
+			openCreateTaskEditorInBoardScopeWithoutPeerKanbanInstanceGate,
+			refuseTaskCreationInProjectOfAnotherKanbanInstance,
+		],
+	);
+	const handleSelectTaskCreationTargetProject = useCallback(
+		(targetWorkspaceId: string) => {
+			if (refuseTaskCreationInProjectOfAnotherKanbanInstance(targetWorkspaceId)) return;
+			selectTaskCreationTargetProjectWithoutPeerKanbanInstanceGate(targetWorkspaceId);
+		},
+		[
+			refuseTaskCreationInProjectOfAnotherKanbanInstance,
+			selectTaskCreationTargetProjectWithoutPeerKanbanInstanceGate,
+		],
+	);
 
 	// Board Scope 建卡入口（热键 c、跨项目面板与 All projects 首页的 Create task）：默认目标取上下文项目——
 	// 跨项目打开在途时是目标项目，否则是当前项目（Focus View 的焦点任务总在当前项目里）。
@@ -1068,7 +1120,11 @@ export default function App(): ReactElement {
 		workspaceRevision,
 		hydrationNonce: workspaceHydrationNonce,
 		latestWorkspaceBoardHydrationFromRuntime,
-		canPersistWorkspaceState: canPersistWorkspaceState && !isCurrentProjectRuntimeUnavailable,
+		canPersistWorkspaceState:
+			canPersistWorkspaceState &&
+			!isCurrentProjectRuntimeUnavailable &&
+			// 整板保存只对本机项目开放：远端项目的每个卡片动作都经所属实例的 per-card 动作执行。
+			!currentProjectBelongsToAnotherKanbanInstance,
 		isDocumentVisible,
 		isWorkspaceStateRefreshing,
 		persistWorkspaceState: persistWorkspaceStateAsync,

@@ -87,6 +87,7 @@ export const KANBAN_ACTOR_KINDS = [
 	"kanban_runtime_system_component",
 	"kanban_cli_invocation_without_task_or_session_environment",
 	"direct_runtime_trpc_caller_without_cli_actor_header_or_web_ui_page_load_nonce",
+	"kanban_peer_instance_forwarded_actor",
 	"unresolved_actor",
 ] as const;
 export type KanbanActorKind = (typeof KANBAN_ACTOR_KINDS)[number];
@@ -121,14 +122,27 @@ export type KanbanActor =
 			missingEnvironmentVariableNames: string[];
 	  }
 	| { kanbanActorKind: "direct_runtime_trpc_caller_without_cli_actor_header_or_web_ui_page_load_nonce" }
+	| {
+			// 跨实例统一看板：请求由另一个已配对的 Kanban 实例经对端入口转发而来。
+			kanbanActorKind: "kanban_peer_instance_forwarded_actor";
+			// 来源实例取自对端入口鉴权通过的 grant 绑定，不取请求自述。
+			originPersistentKanbanInstanceId: string;
+			originKanbanInstanceDisplayName: string;
+			peerKanbanInstanceAccessGrantId: string;
+			// 来源实例对「谁发起」的自述：它在自己的状态里解析出的行动者，其中的项目 ID / 任务 ID 属于来源实例的命名空间。
+			// 所属实例无法核验，只原样留档；绝不能把它映射成本机的卡或会话（两边的 ID 会撞号）。
+			actorAsResolvedByOriginKanbanInstance: Record<string, unknown> | null;
+	  }
 	| { kanbanActorKind: "unresolved_actor"; unresolvedActorReason: string };
 
-// Y-EVENT-17：这 4 个值在确认、门、义务规则里一律按「未解析」处理。
+// Y-EVENT-17：这几个值在确认、门、义务规则里一律按「未解析」处理。
+// 来自其他实例的转发请求也在其中：授权与义务只认本机能核验的行动者，另一个实例的自述不能充当确认。
 export function isKanbanActorTreatedAsUnresolvedForConfirmationGateAndObligationRules(actor: KanbanActor): boolean {
 	return (
 		actor.kanbanActorKind === "unresolved_actor" ||
 		actor.kanbanActorKind === "kanban_cli_invocation_without_task_or_session_environment" ||
 		actor.kanbanActorKind === "direct_runtime_trpc_caller_without_cli_actor_header_or_web_ui_page_load_nonce" ||
+		actor.kanbanActorKind === "kanban_peer_instance_forwarded_actor" ||
 		actor.kanbanActorKind ===
 			"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation"
 	);

@@ -62,12 +62,14 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskSessionUserTurnKind,
 	RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient,
+	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
 import { runtimeStateStreamClientMessageSchema } from "../core/api-contract";
 import {
 	WEBSOCKET_CLOSE_CODE_SERVICE_RESTART,
 	WEBSOCKET_CLOSE_REASON_KANBAN_RUNTIME_HANDOVER_RESTART,
 } from "../core/kanban-runtime-handover-restart-websocket-close";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { ALL_TRACKED_TASK_WORKTREES_OF_WORKSPACE_METADATA_PROBE_SCOPE } from "../core/runtime-state-stream-workspace-metadata-probe-scope-declaration";
 import {
 	isNotifiableUserTurn,
@@ -96,6 +98,10 @@ import {
 import { createAgentSessionResponseGenerationStopObserver } from "./agent-session-response-generation-stop-observer";
 import { readCodexReplacedQuestionSelectorEvidence } from "./codex-user-question-transcript-reconciliation";
 import { createNativeAgentConversationActivityObserver } from "./native-agent-conversation-activity-observer";
+import {
+	type PeerKanbanInstanceRuntimeStateSource,
+	PeerKanbanInstanceWorkspaceStateUnavailableError,
+} from "./peer-kanban-instance-runtime-state-source";
 import { createPersistedAgentTranscriptConversationProgressObserver } from "./persisted-agent-transcript-conversation-progress-observer";
 import { RUNTIME_WEBSOCKET_COMPRESSION_OPTIONS } from "./runtime-websocket-compression-options";
 import { createWorkspaceMetadataMonitor } from "./workspace-metadata-monitor";
@@ -110,6 +116,9 @@ const TASK_SESSION_STREAM_BATCH_MS = 150;
 // EXPERIMENT_NODE: summary flush 触发的 projects_updated 合并窗口（1 秒）
 const PROJECTS_BROADCAST_COALESCING_WINDOW_AFTER_TASK_SESSION_SUMMARY_FLUSH_MS = 1_000;
 
+// 启动入口只懒加载本模块，顺带从这里取远端状态源的构造函数。
+export { createPeerKanbanInstanceRuntimeStateSource } from "./peer-kanban-instance-runtime-state-source";
+
 export interface CreateRuntimeStateHubDependencies {
 	// undefined 使用常驻刻度；null 仅用于隔离的开销对照，不新增运行时设置或推流字段。
 	runtimeStateBroadcastCostRecorder?: RuntimeStateBroadcastCostRecorder | null;
@@ -119,6 +128,8 @@ export interface CreateRuntimeStateHubDependencies {
 		| "buildProjectsPayloadUsingCachedRuntimeProjectAvailability"
 		| "buildWorkspaceStateSnapshot"
 	>;
+	// 跨实例统一看板：其他已配对实例的项目与看板来源。不注入则没有远端项目（单测与不需要它的调用方）。
+	peerKanbanInstanceRuntimeStateSource?: PeerKanbanInstanceRuntimeStateSource;
 }
 
 export interface RuntimeStateHub {
@@ -219,12 +230,37 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		deps.runtimeStateBroadcastCostRecorder === undefined
 			? createRuntimeStateBroadcastCostRecorder()
 			: deps.runtimeStateBroadcastCostRecorder;
+	const peerKanbanInstanceRuntimeStateSource = deps.peerKanbanInstanceRuntimeStateSource ?? null;
+	const isPeerKanbanInstanceWorkspaceId = (workspaceId: string | null | undefined): workspaceId is string =>
+		typeof workspaceId === "string" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
+	const requirePeerKanbanInstanceRuntimeStateSource = (): PeerKanbanInstanceRuntimeStateSource => {
+		if (!peerKanbanInstanceRuntimeStateSource) {
+			throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+				"owning_peer_kanban_instance_unreachable",
+				"这个 runtime 没有启用跨实例访问。",
+			);
+		}
+		return peerKanbanInstanceRuntimeStateSource;
+	};
 	const buildProjectsPayloadForStream = (
 		operation: RuntimeStateBroadcastCostOperation | undefined,
 		preferredCurrentProjectId: string | null,
 	) => {
-		const build = () =>
-			deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(preferredCurrentProjectId);
+		const build = async () => {
+			const local =
+				await deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(
+					preferredCurrentProjectId,
+				);
+			const peerProjects = peerKanbanInstanceRuntimeStateSource?.listPeerProjectSummaries() ?? [];
+			if (peerProjects.length === 0 && !isPeerKanbanInstanceWorkspaceId(preferredCurrentProjectId)) return local;
+			return {
+				// 本机登记簿不认识远端项目 ID，会回落成某个本机项目；连接要的是远端项目时如实保留它。
+				currentProjectId: isPeerKanbanInstanceWorkspaceId(preferredCurrentProjectId)
+					? preferredCurrentProjectId
+					: local.currentProjectId,
+				projects: [...local.projects, ...peerProjects],
+			};
+		};
 		return operation ? operation.measureAsynchronousStage("projects_payload_build", build) : build();
 	};
 	const buildWorkspacePayloadForStream = (
@@ -233,9 +269,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		workspacePath: string,
 	) => {
 		const build = async () =>
-			projectWorkspaceStateForBrowser(
-				await deps.workspaceRegistry.buildWorkspaceStateSnapshot(workspaceId, workspacePath),
-			);
+			// 远端项目的看板由所属实例给出（已是浏览器投影、项目 ID 已带限定）；绝不拿它的 ID 去读本机状态。
+			isPeerKanbanInstanceWorkspaceId(workspaceId)
+				? await requirePeerKanbanInstanceRuntimeStateSource().readWorkspaceState(workspaceId)
+				: projectWorkspaceStateForBrowser(
+						await deps.workspaceRegistry.buildWorkspaceStateSnapshot(workspaceId, workspacePath),
+					);
 		return operation ? operation.measureAsynchronousStage("workspace_payload_build", build) : build();
 	};
 	let taskVisualizationArtifactService: TaskVisualizationArtifactService | null = null;
@@ -568,7 +607,11 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						},
 					};
 				}
-				if (message.type === "workspace_metadata_updated" && versioned.snapshot?.workspaceState) {
+				if (
+					message.type === "workspace_metadata_updated" &&
+					versioned.snapshot?.workspaceState &&
+					!isPeerKanbanInstanceWorkspaceId(message.workspaceId)
+				) {
 					message = {
 						...message,
 						workspaceMetadata: workspaceMetadataMonitor.readCachedWorkspaceMetadataSnapshot({
@@ -1308,6 +1351,80 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		);
 	};
 
+	// ── 跨实例统一看板：远端项目的看板与各实例的项目目录靠轮询保持更新 ───────────────────────────
+	// 只在有浏览器连接时轮询；没有已配对实例时目录读取立刻返回空，开销可以忽略。
+	// 远端看板：只为「此刻有连接正在看」的远端项目读取，内容没变就不下发。
+	// 所属实例暂时读不到时保留浏览器上已有的看板，由项目目录的可达性标出离线与上次读取时间。
+	const PEER_KANBAN_INSTANCE_WORKSPACE_STATE_POLL_INTERVAL_MS = 2_500;
+	const PEER_KANBAN_INSTANCE_PROJECT_CATALOG_REFRESH_EVERY_NTH_POLL = 4;
+	let peerKanbanInstanceStatePollTimer: NodeJS.Timeout | null = null;
+	let peerKanbanInstanceStatePollCount = 0;
+	let peerKanbanInstanceStatePollInFlight = false;
+	const lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId = new Map<string, string>();
+	const pollPeerKanbanInstanceStateOnce = async (): Promise<void> => {
+		if (!peerKanbanInstanceRuntimeStateSource || peerKanbanInstanceStatePollInFlight) return;
+		peerKanbanInstanceStatePollInFlight = true;
+		try {
+			peerKanbanInstanceStatePollCount += 1;
+			if (peerKanbanInstanceStatePollCount % PEER_KANBAN_INSTANCE_PROJECT_CATALOG_REFRESH_EVERY_NTH_POLL === 1) {
+				if (await peerKanbanInstanceRuntimeStateSource.refreshProjectCatalogs().catch(() => false)) {
+					await broadcastRuntimeProjectsUpdated(null);
+				}
+			}
+			const watchedPeerWorkspaceIds = [...runtimeStateClientsByWorkspaceId.keys()].filter((workspaceId) =>
+				isPeerKanbanInstanceWorkspaceId(workspaceId),
+			);
+			for (const workspaceId of lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.keys()) {
+				if (!watchedPeerWorkspaceIds.includes(workspaceId))
+					lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.delete(workspaceId);
+			}
+			await Promise.all(
+				watchedPeerWorkspaceIds.map(async (workspaceId) => {
+					let workspaceState: RuntimeWorkspaceStateResponse;
+					try {
+						workspaceState = await peerKanbanInstanceRuntimeStateSource.readWorkspaceState(workspaceId);
+					} catch {
+						return;
+					}
+					const serializedPayload = JSON.stringify({
+						type: "workspace_state_updated",
+						workspaceId,
+						workspaceState,
+					} satisfies RuntimeStateStreamWorkspaceStateMessage);
+					if (
+						lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.get(workspaceId) ===
+						serializedPayload
+					)
+						return;
+					lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.set(workspaceId, serializedPayload);
+					for (const client of runtimeStateClientsByWorkspaceId.get(workspaceId) ?? [])
+						sendSerializedRuntimeStateMessage(client, serializedPayload);
+				}),
+			);
+		} finally {
+			peerKanbanInstanceStatePollInFlight = false;
+		}
+	};
+	const ensurePeerKanbanInstanceStatePollingMatchesConnectedClients = (): void => {
+		if (!peerKanbanInstanceRuntimeStateSource) return;
+		if (runtimeStateClients.size === 0) {
+			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
+			peerKanbanInstanceStatePollTimer = null;
+			return;
+		}
+		if (peerKanbanInstanceStatePollTimer) return;
+		peerKanbanInstanceStatePollTimer = setInterval(() => {
+			if (runtimeStateClients.size === 0) {
+				ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+				return;
+			}
+			void pollPeerKanbanInstanceStateOnce().catch(() => undefined);
+		}, PEER_KANBAN_INSTANCE_WORKSPACE_STATE_POLL_INTERVAL_MS);
+		peerKanbanInstanceStatePollTimer.unref();
+		// 第一个连接到来时立刻读一次目录，不让其他实例的项目晚一个轮询周期才出现在项目列表里。
+		void pollPeerKanbanInstanceStateOnce().catch(() => undefined);
+	};
+
 	const reconcileRuntimeStateClientWorkspaceBroadcastSubscription = (
 		client: WebSocket,
 		workspaceId: string | null,
@@ -1482,8 +1599,34 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				if (initialWorkspaceMetadataProbeScope && !latestWorkspaceMetadataProbeScopeDeclaredByClient.has(client)) {
 					latestWorkspaceMetadataProbeScopeDeclaredByClient.set(client, initialWorkspaceMetadataProbeScope);
 				}
-				const workspace: ResolvedWorkspaceStreamTarget =
-					await deps.workspaceRegistry.resolveWorkspaceForStream(requestedWorkspaceId);
+				// 远端项目不经本机登记簿解析：登记簿不认识它的 ID，会悄悄回落成另一个本机项目并把它设为当前项目。
+				// 这里先读一次所属实例的看板：读得到就是可用，读不到按原因标成不可用（界面显示离线而不是报错断流）。
+				let peerWorkspaceStateReadForInitialSnapshot: RuntimeStateStreamSnapshotMessage["workspaceState"] = null;
+				let workspace: ResolvedWorkspaceStreamTarget;
+				if (isPeerKanbanInstanceWorkspaceId(requestedWorkspaceId)) {
+					await peerKanbanInstanceRuntimeStateSource?.refreshProjectCatalogs().catch(() => false);
+					try {
+						peerWorkspaceStateReadForInitialSnapshot =
+							await requirePeerKanbanInstanceRuntimeStateSource().readWorkspaceState(requestedWorkspaceId);
+						workspace = {
+							status: "available",
+							projectId: requestedWorkspaceId,
+							workspacePath: peerWorkspaceStateReadForInitialSnapshot.repoPath,
+						};
+					} catch (error) {
+						workspace = {
+							status: "unavailable",
+							projectId: requestedWorkspaceId,
+							workspacePath: "",
+							reason:
+								error instanceof PeerKanbanInstanceWorkspaceStateUnavailableError
+									? error.unavailableReason
+									: "owning_peer_kanban_instance_reported_error",
+						};
+					}
+				} else {
+					workspace = await deps.workspaceRegistry.resolveWorkspaceForStream(requestedWorkspaceId);
+				}
 				if (client.readyState !== WebSocket.OPEN) {
 					cleanupRuntimeStateClient(client);
 					return;
@@ -1492,6 +1635,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				// 首帧不等 git：先用缓存或空元数据发送 snapshot，再注册广播，最后登记监视器并启动探测。
 				// 新连接尚未进入 workspace 广播名单时，既有连接的后台探测不会抢在它的 snapshot 前送增量。
 				runtimeStateClients.add(client);
+				ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
 				// 不变式：snapshot 永远是该连接收到的第一条带 currentProjectId 的状态。组 snapshot 要几百毫秒（负载高时上秒），
 				// 期间别的项目有 agent 在跑就会每 150ms 广播一次 projects_updated；它若先到，浏览器会把 currentProjectId 换成
 				// 本连接的项目、board 却还是上一个项目的，切项目途中点任务就会在旧 board 里找卡、误报任务不在看板。
@@ -1515,7 +1659,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						monitorWorkspaceId = workspace.projectId;
 						[projectsPayload, workspaceState] = await Promise.all([
 							buildProjectsPayloadForStream(operation, workspace.projectId),
-							buildWorkspacePayloadForStream(operation, workspace.projectId, workspace.workspacePath),
+							peerWorkspaceStateReadForInitialSnapshot ??
+								buildWorkspacePayloadForStream(operation, workspace.projectId, workspace.workspacePath),
 						]);
 					} else {
 						projectsPayload = await buildProjectsPayloadForStream(operation, workspace.projectId);
@@ -1530,7 +1675,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						return;
 					}
 					// 通知读取也可能让出事件循环：直到发帧前才读缓存，避免漏掉这段等待期间的 git 更新。
-					if (workspace.status === "available" && workspaceState) {
+					// 远端项目的 git 元数据在所属机器上，本机监视器没有也不该去探（它会在本机路径上跑 git）。
+					if (
+						workspace.status === "available" &&
+						workspaceState &&
+						!isPeerKanbanInstanceWorkspaceId(workspace.projectId)
+					) {
 						workspaceMetadata = workspaceMetadataMonitor.readCachedWorkspaceMetadataSnapshot({
 							workspaceId: workspace.projectId,
 							board: workspaceState.board,
@@ -1572,7 +1722,9 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					}
 					reconcileRuntimeStateClientWorkspaceBroadcastSubscription(client, monitorWorkspaceId);
 					if (monitorWorkspaceId) {
-						if (workspace.status === "available" && workspaceState) {
+						if (isPeerKanbanInstanceWorkspaceId(monitorWorkspaceId)) {
+							ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+						} else if (workspace.status === "available" && workspaceState) {
 							workspaceMetadataSubscriberSequenceNumber += 1;
 							const subscriberId = `runtime-state-stream-client-${workspaceMetadataSubscriberSequenceNumber}`;
 							workspaceMetadataSubscriptionByClient.set(client, {
@@ -1842,6 +1994,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 		},
 		close: async () => {
+			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
+			peerKanbanInstanceStatePollTimer = null;
 			unsubscribePtyHostDiagnostics();
 			if (diagnosticsBroadcastTimer) clearTimeout(diagnosticsBroadcastTimer);
 			diagnosticsSubscribers.clear();

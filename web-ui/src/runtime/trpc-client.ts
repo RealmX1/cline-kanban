@@ -2,6 +2,8 @@ import {
 	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME,
 	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
+import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-ingress-procedure-classification";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type { RuntimeAppRouter } from "@runtime-trpc";
 import {
 	createTRPCProxyClient,
@@ -136,22 +138,34 @@ export function getRuntimeTrpcClient(workspaceId: string | null): RuntimeTrpcCli
 	if (existing) {
 		return existing;
 	}
+	const createTransportLinkScopedTo = (scopedWorkspaceId: string | null) =>
+		splitLink({
+			condition: (operation) => operation.context.sendAsIndependentHttpRequest === true,
+			true: httpLink({
+				url: "/api/trpc",
+				fetch: fetchRuntimeTrpcResponsePreservingHttpFailure,
+				headers: () => buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(scopedWorkspaceId),
+			}),
+			false: httpBatchLink({
+				url: "/api/trpc",
+				fetch: fetchRuntimeTrpcResponsePreservingHttpFailure,
+				headers: () => buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(scopedWorkspaceId),
+			}),
+		});
 	const created = createTRPCProxyClient<RuntimeAppRouter>({
 		links: [
 			createKanbanWebUiPageLoadRequestOriginNonceReacquireAndRetryOnceLink(),
-			splitLink({
-				condition: (operation) => operation.context.sendAsIndependentHttpRequest === true,
-				true: httpLink({
-					url: "/api/trpc",
-					fetch: fetchRuntimeTrpcResponsePreservingHttpFailure,
-					headers: () => buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(workspaceId),
-				}),
-				false: httpBatchLink({
-					url: "/api/trpc",
-					fetch: fetchRuntimeTrpcResponsePreservingHttpFailure,
-					headers: () => buildRuntimeTrpcRequestHeadersWithWorkspaceScopeAndWebUiPageLoadNonce(workspaceId),
-				}),
-			}),
+			// 另一个实例上的项目：能由本机 runtime 转发的 procedure 带着限定项目 ID 发出；其余一律不带项目 scope，
+			// 落在本机（本机设置、本机项目列表等）或被本机按「缺少项目」明确拒绝。两类请求分开成批，
+			// 否则一个不可转发的 procedure 会让同批的可转发请求一起被拒。
+			workspaceId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)
+				? splitLink({
+						condition: (operation) =>
+							isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(operation.path),
+						true: createTransportLinkScopedTo(workspaceId),
+						false: createTransportLinkScopedTo(null),
+					})
+				: createTransportLinkScopedTo(workspaceId),
 		],
 	});
 	clientByWorkspaceId.set(key, created);

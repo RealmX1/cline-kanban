@@ -2,6 +2,7 @@ import * as Collapsible from "@radix-ui/react-collapsible";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { AlertTriangle, ChevronDown, ChevronUp, Ellipsis, ExternalLink, Info, Lightbulb, Plus, X } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { OwningPeerKanbanInstanceBadge } from "@/components/owning-peer-kanban-instance-badge";
 import { PermanentProjectDataDeletionDialog } from "@/components/permanent-project-data-deletion-dialog";
 import { ProjectIcon } from "@/components/project-visual-identity";
 import { ProjectVisualIdentityEditorDialog } from "@/components/project-visual-identity-editor-dialog";
@@ -234,9 +235,9 @@ export function ProjectNavigationPanel({
 						<button
 							key={project.id}
 							type="button"
-							title={
-								project.availability.status === "unavailable" ? `${project.name} — unavailable` : project.name
-							}
+							title={`${project.name}${project.owningPeerKanbanInstance ? ` · ${project.owningPeerKanbanInstance.displayName}` : ""}${
+								project.availability.status === "unavailable" ? " — unavailable" : ""
+							}`}
 							onClick={() => {
 								if (isMobile) {
 									setCollapsed(false);
@@ -743,7 +744,9 @@ function ProjectRow({
 					>
 						{project.name}
 					</div>
-					{isProjectUnavailable ? (
+					{/* 其他已配对设备上的项目：设备徽标同时承担离线提示，不再叠一个通用的 Unavailable。 */}
+					<OwningPeerKanbanInstanceBadge project={project} />
+					{isProjectUnavailable && !project.owningPeerKanbanInstance ? (
 						<span
 							role="status"
 							aria-label="Project unavailable"
@@ -784,7 +787,11 @@ function ProjectRow({
 					</div>
 				) : null}
 			</div>
-			<div className="kb-project-row-actions flex items-center" style={isMenuOpen ? { opacity: 1 } : undefined}>
+			{/* 项目管理动作（图标、删除项目数据）只针对本机登记的项目；其他设备上的项目要到所属实例上管理。 */}
+			<div
+				className="kb-project-row-actions flex items-center"
+				style={project.owningPeerKanbanInstance ? { display: "none" } : isMenuOpen ? { opacity: 1 } : undefined}
+			>
 				<DropdownMenu.Root open={isMenuOpen} onOpenChange={setIsMenuOpen}>
 					<DropdownMenu.Trigger asChild>
 						<Button

@@ -19,18 +19,26 @@ const KANBAN_RUNTIME_CODE_VERSION = typeof packageJson.version === "string" ? pa
 // 撰写者只能从「谁发的」间接推断：工作单元或侧边栏 agent 经 CLI 投递的正文一律不是用户陈述；
 // Web UI 在 1a.3 接上页面 nonce 与发起方标注之前，聊天框直输与排队投递分不开，如实记「判不出」。
 // EXPERIMENT_NODE: 无环境 CLI（人在终端敲 `kanban task message`）的正文是否应视为用户撰写；当前保守记为判不出。
-function inferMessageBodyAuthorshipIntentExtractionTreatmentFromActor(
+const KANBAN_ACTOR_KINDS_WHOSE_MESSAGE_BODY_IS_NEVER_A_USER_STATEMENT: ReadonlySet<string> = new Set([
+	"kanban_board_card_work_unit",
+	"kanban_unmanaged_standalone_agent_conversation_session_work_unit",
+	"kanban_home_sidebar_agent_session_not_a_work_unit",
+	"kanban_runtime_system_component",
+]);
+
+export function inferMessageBodyAuthorshipIntentExtractionTreatmentFromActor(
 	actor: KanbanActor,
 ): MessageBodyAuthorshipIntentExtractionTreatment {
-	switch (actor.kanbanActorKind) {
-		case "kanban_board_card_work_unit":
-		case "kanban_unmanaged_standalone_agent_conversation_session_work_unit":
-		case "kanban_home_sidebar_agent_session_not_a_work_unit":
-		case "kanban_runtime_system_component":
-			return "context_only_never_quote_as_user_statement";
-		default:
-			return "message_body_authorship_not_determinable_from_request_origin";
-	}
+	// 跨实例转发沿用同机语义：按来源实例转述的发起方种类判断。agent 发的正文在另一台机器上同样只是协作上下文；
+	// 转述缺失或种类不认识时保守记为判不出，不因为换了一台机器就当成用户陈述。
+	const actorKindDeterminingAuthorship =
+		actor.kanbanActorKind === "kanban_peer_instance_forwarded_actor"
+			? actor.actorAsResolvedByOriginKanbanInstance?.kanbanActorKind
+			: actor.kanbanActorKind;
+	return typeof actorKindDeterminingAuthorship === "string" &&
+		KANBAN_ACTOR_KINDS_WHOSE_MESSAGE_BODY_IS_NEVER_A_USER_STATEMENT.has(actorKindDeterminingAuthorship)
+		? "context_only_never_quote_as_user_statement"
+		: "message_body_authorship_not_determinable_from_request_origin";
 }
 
 // 三条投递入口共用一个 eventKind；payload 的 taskMessageDeliveryChannel 区分走的是哪条路。

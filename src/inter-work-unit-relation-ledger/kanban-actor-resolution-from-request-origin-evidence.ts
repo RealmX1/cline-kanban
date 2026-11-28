@@ -18,6 +18,16 @@ export interface KanbanRequestOriginActorEvidence {
 	decodedCliActorClaimsRequestHeader: DecodedKanbanCliInvocationEnvironmentActorClaimsRequestHeader;
 	// 1a.3：Web UI 页面加载 nonce 的校验结果。缺省等同 absent（进程内调用、测试）；unknown 在 tRPC 中间件就被拒绝。
 	webUiPageLoadRequestOriginNonceVerificationStatus?: KanbanWebUiPageLoadRequestOriginNonceVerificationStatus;
+	// 仅对端入口上的请求带：来访实例的身份（取自 grant 绑定）与它转述的发起方。带了它就不再看前两项——
+	// 那两项指向来访实例的本地状态，在本机解析会误归到撞号的卡。
+	peerKanbanInstanceRequestOrigin?: PeerKanbanInstanceRequestOrigin;
+}
+
+export interface PeerKanbanInstanceRequestOrigin {
+	originPersistentKanbanInstanceId: string;
+	originKanbanInstanceDisplayName: string;
+	peerKanbanInstanceAccessGrantId: string;
+	actorAsResolvedByOriginKanbanInstance: Record<string, unknown> | null;
 }
 
 export interface KanbanActorResolutionLookups {
@@ -70,6 +80,15 @@ export async function resolveKanbanActorFromRequestOriginEvidence(
 		actorRepositoryIdentityAtEventTime: null,
 		invokingKanbanCliCodeVersion: null,
 	};
+	if (evidence.peerKanbanInstanceRequestOrigin) {
+		return {
+			...emptyContext,
+			resolvedKanbanActor: {
+				kanbanActorKind: "kanban_peer_instance_forwarded_actor",
+				...evidence.peerKanbanInstanceRequestOrigin,
+			},
+		};
+	}
 	if (decoded.cliActorClaimsRequestHeaderStatus === "absent") {
 		// CLI 声明头优先于 nonce，且永远不记为用户（Y-EVENT-7）。没有声明头时才看 nonce：nonce 只证明请求来自页面，
 		// 所以这里只给「来自页面、未标注发起方」；saveState 的逐卡标注在漏斗里按 occurrence 细化为手势或自动流转。

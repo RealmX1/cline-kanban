@@ -2430,6 +2430,10 @@ export const runtimeProjectUnavailableReasonSchema = z.enum([
 	"project_path_not_directory",
 	"project_path_access_could_not_be_verified",
 	"git_work_tree_unavailable",
+	// 以下三项只出现在其他已配对实例的项目上：项目本身没有问题，是所属实例此刻读不到。
+	"owning_peer_kanban_instance_unreachable",
+	"owning_peer_kanban_instance_access_denied",
+	"owning_peer_kanban_instance_reported_error",
 ]);
 export type RuntimeProjectUnavailableReason = z.infer<typeof runtimeProjectUnavailableReasonSchema>;
 
@@ -2592,6 +2596,17 @@ export const runtimeProjectSummarySchema = z.object({
 	// has no origin remote / the read failed. Consumed by the bug-report FAB to detect
 	// the cline-kanban developer project by matching its GitHub owner/repo slug.
 	gitRemoteOriginUrl: z.string().nullable().optional(),
+	// 仅其他已配对实例上的项目才有（此时 id 是带实例限定的 ID，path 是所属机器上的路径）。
+	// 本机项目没有这个字段。界面据此显示设备徽标、离线与上次读取时间，并关闭只在本机有意义的功能。
+	owningPeerKanbanInstance: z
+		.object({
+			persistentKanbanInstanceId: z.string(),
+			displayName: z.string(),
+			reachabilityStatus: z.enum(["reachable", "unreachable", "access_denied", "peer_reported_error"]),
+			// 最近一次从该实例成功读到项目目录的时间；不可达时列出的项目就是那一次读到的。
+			lastSuccessfulReadAtEpochMs: z.number().nullable(),
+		})
+		.optional(),
 });
 export type RuntimeProjectSummary = z.infer<typeof runtimeProjectSummarySchema>;
 

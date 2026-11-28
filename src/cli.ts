@@ -11,6 +11,7 @@ import { registerDeploymentCommand } from "./commands/deployment";
 import { registerDiagnosticsCommand } from "./commands/diagnostics";
 import { registerExploratoryCommand } from "./commands/exploratory";
 import { registerHooksCommand } from "./commands/hooks";
+import { registerInstanceCommand } from "./commands/instance";
 import { registerProjectCommand } from "./commands/project";
 import { registerRuntimeCommand } from "./commands/runtime";
 import { registerSupportCommand } from "./commands/support";
@@ -425,7 +426,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 		{ resolveProjectInputPath },
 		{ pickDirectoryPathFromSystemDialog },
 		{ createRuntimeServer },
-		{ createRuntimeStateHub },
+		{ createRuntimeStateHub, createPeerKanbanInstanceRuntimeStateSource },
 		{ resolveInteractiveShellCommand },
 		{ runKanbanRuntimeExitSequence, removeKanbanRuntimeHandoverRestartInProgressMarkerAfterRuntimeListens },
 		{ recordHostedSessionsReclaimedByAgentSessionPtyHostWhileRuntimeWasAbsent },
@@ -503,6 +504,7 @@ async function startServer(startServerOptions: { runtimePortWasAutoSelected: boo
 	);
 	runtimeStateHub = createRuntimeStateHub({
 		workspaceRegistry,
+		peerKanbanInstanceRuntimeStateSource: createPeerKanbanInstanceRuntimeStateSource(),
 	});
 	const runtimeHub = runtimeStateHub;
 	// 热重启接管必须在 listen（createRuntimeServer 内部）之前完成：浏览器若先连上，会看到「无活进程」的卡片并
@@ -936,6 +938,7 @@ function createProgram(invocationArgs: string[]): Command {
 
 	registerTaskCommand(program);
 	registerProjectCommand(program);
+	registerInstanceCommand(program);
 	registerSupportCommand(program);
 	registerWorkUnitCommand(program);
 	registerHooksCommand(program);
