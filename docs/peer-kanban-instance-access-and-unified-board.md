@@ -24,9 +24,11 @@ grant 有三档，逐级包含。档位按设备给，不分来访设备上是�
 
 几点必须知道：
 
-- **`operate` 与 `act_as_user` 的分界是「所属机器的 agent 能不能认出操作来自别的设备」。** `operate` 经看板自己的渠道下指令，所属实例标出来源：消息正文前加来源行，Queue 显示来源设备，关系账本记来访行动者。`act_as_user` 在 agent 自己的交互里替所属用户出手：在终端里键入、回答 agent 的提问、批准它的工具权限请求。这些操作不带来源，agent 视同用户本人。
+- **档位管「能做什么」，标记对所有写操作一律生效。** 来访方的每一次写操作（含被拒的尝试）和每一条终端连接，所属实例都记进来访记录（见下文「来访记录」），与档位无关，也不进任何 agent 的上下文。
+- **`operate` 与 `act_as_user` 的分界是「所属机器的 agent 能不能看到操作来自别的设备」。** `operate` 经看板自己的渠道下指令，agent 能看到来源：消息正文前加来源行，Queue 显示来源设备。`act_as_user` 在 agent 自己的交互里替所属用户出手：在终端里键入、回答 agent 的提问、批准它的工具权限请求。agent 看不到这些操作的来源，视同用户本人；所属实例仍记下是哪台设备做的。
 - **`act_as_user` 等同 shell 级信任。** 能向 agent 的 TUI 直接键入，就能在所属机器上执行任意命令；批准一次工具调用同理。给免确认的 agent 发消息（`operate`）本身也能间接做到这一点，所以后两档不是硬安全边界。真正的边界在 `read` 与 `operate` 之间。
-- 目前只有看板任务详情里的按钮能答复待答问题，CLI 没有作答命令（本机与跨机都没有）。以后加上，来访设备上的 agent 也落在同一档。
+- 目前只有看板任务详情里的按钮能答复待答问题，CLI 没有作答命令（本机与跨机都没有）。以后要让别处的 agent 作答，做成结构化命令（列出问题、选项与说明，按选项 ID 作答），落在同一档。
+- **终端只面向人。** 任务终端的中继给坐在来访设备前的人用（进入原 TUI 续接）；不给 agent 提供读写终端的工具——agent 之间的操作一律走 CLI 与结构化 procedure。
 - **grant 的范围是整台实例**，不分项目：持有 grant 的来访方能看到所属实例登记的全部项目。
 - **用户自己的终端在任何档位都不可达。** 首页 shell、详情页 shell 与侧边栏 agent 会话（会话 ID 以 `__` 开头）对来访方一律拒绝，包括终端升级与所有 procedure 的入参。
 - **撤权与降档立即断开已建立的终端连接**（改权时立即清扫，另有 2 秒一次的复核兜住 runtime 之外的改写）。
@@ -71,6 +73,7 @@ kanban instance grant list
 kanban instance grant set-permission --grant-id <id> --permission operate
 kanban instance grant revoke --grant-id <id>           # 不可恢复
 kanban instance settings --accepts-new-tasks true
+kanban instance access-log --limit 50                  # 其他实例在本实例做过的写操作与终端连接
 ```
 
 入口每次鉴权都重新读授权文件，降档与撤销在下一个请求生效。撤销后要恢复访问必须重新签发并重新配对。B 的 runtime 没在跑时，`revoke`、`set-permission` 与 `settings` 直接改写对应文件（与 runtime 同一份 schema 与文件锁）。
@@ -88,14 +91,15 @@ kanban instance settings --accepts-new-tasks true
 - 写命令（`message`、`update`、`start`、`shelve`、`unshelve`）可以再带 `--expect-task-incarnation <createdAt>`，由所属实例核对创建代次：同号任务被删除重建后不会写到新卡上。
 - `--project-path` 指本机项目，不能与 `--instance` 同给；`conversation-session` 必须显式给 `--task-id`（缺省值是本机当前任务）。
 - `update --instance` 拒绝指向本机文件或会话的值（`--prep-file-path`、`--parent-session-id`、`--agent-session-initialization-id`），清除（`inherit`）仍可以。
-- 每次跨机往返都按 CLI 剩余时间设上限，硬超时之前一定输出 JSON。结果不明时 `message` 与 `create` 先按原键查，确认没有才用同一个键重发；确定性的失败（权限、参数、开关）直接报出，不重发。
+- 每次跨机往返都按 CLI 剩余时间设上限，硬超时之前一定输出 JSON。结果不明时 `message` 与 `create` 先按原键查，确认没有才用同一个键重发；确定性的失败（参数、开关）直接报出，不重发。`create` 被权限拒绝时也先按原键查一次（回执丢失后被降成 `read` 仍能查到上次建好的卡）。
+- `create --instance` 的 `--idempotency-key` 可以省略：CLI 按发起会话、目标项目与建卡内容自己算一个，原样重跑同一条命令只会得到同一张卡（输出里 `idempotencyKeyDerivedByCli: true`）。要刻意建两张内容相同的卡时给不同的键。
 
 ```bash
 kanban task list   --instance ws-b --project cline-kanban
 kanban task get    --instance ws-b --project cline-kanban --task-id 0030c
 kanban task message --instance ws-b --project cline-kanban --task-id 0030c \
   --source my-agent --idempotency-key <键> --prompt "…" --wait-for-terminal-status
-kanban task create --instance ws-b --project cline-kanban --idempotency-key <键> \
+kanban task create --instance ws-b --project cline-kanban \
   --start-in-plan-mode true --title "…" --prompt "…"
 ```
 
@@ -107,11 +111,11 @@ kanban task create --instance ws-b --project cline-kanban --idempotency-key <键
 
 在远端项目里点新建，或在 All projects 的建卡编辑器里选一个远端项目（项目名后带设备名），提交时编辑器把字段交给所属实例受理：入口与 CLI 的 `task create --instance` 相同（`workspace.createBacklogTaskCardForPeerInstance`，operate 档，另受「接收新任务」开关约束）。
 
-- **任务号与有效设置由所属实例决定**：base ref、默认 agent、权限档等按它自己的仓库与配置解析；模型覆盖只在属于实际会跑的 agent 时随请求带过去。
-- **能选哪些项目**：编辑器只列本机项目，以及此刻能受理新任务的远端项目。依据是目录读取时顺带的握手（`owningInstanceAdvertisedAccess`：所属实例给本实例的档位、是否接收新任务）。所属实例读不到、只给了 `read`、或关着开关时，打开编辑器前就说明原因。状态未知时放行，由所属实例在受理时判定。编辑已有任务时只列同一实例的项目：把任务挪到另一个实例永远不经对端通道。
-- **幂等**：浏览器为每次提交选一个键（`web-ui-<uuid>`），连同输入指纹记在 localStorage。结果未确认时先按原键查，查到就是那张卡；用户再点提交，只要内容没变就沿用同一个键，刷新页面后也一样。收到所属实例的明确答复（建成或拒绝）后忘掉这个键。
-- **创建并启动**：建好后用同一个卡片动作启动所属实例上的那张卡。
-- **不做的**：本机的项目归属分析、任务关系的同时记录（关系记在所属实例的账本里）、AI 起名回填。所属实例收不下的设置（图片、复用本机的 agent 会话、Codex 推理强度、非默认对话模式）明确拒绝并列出，不悄悄丢掉。
+- **任务号由所属实例分配**；编辑器显式发出的设置（base ref、权限档、计划模式等取编辑器里的值）照发，agent 选「默认」时由所属实例按它自己的默认 agent 解析。这时不能同时带模型覆盖（本机看到的默认 agent 不一定是所属设备的默认），编辑器会要求显式选 agent 或改回默认模型。
+- **能选哪些项目**：编辑器只列本机项目，以及此刻能受理新任务的远端项目。依据是目录读取时顺带的握手（`owningInstanceAdvertisedAccess`：所属实例给本实例的档位、是否接收新任务）。所属实例读不到、只给了 `read`、关着开关、或协议版本不一致时，打开编辑器前就说明原因。状态未知时放行，由所属实例在受理时判定。编辑本机任务时只列本机项目；编辑远端任务时只列它自己所在的项目（跨项目迁移不对来访实例开放）。
+- **幂等**：浏览器按「项目 + 实际发出的内容」为每张卡选一个键（`web-ui-<uuid>`），记在 localStorage。结果未确认时先按原键查，查到就是那张卡；用户再点提交，只要发出的内容没变就沿用同一个键（批量建卡时前面的卡建好、列表缩短，后面待确认的卡也不换键）。新建表单刷新后不会自动恢复，要逐字填出同样的内容才会命中原键。按原键查也失败时，报错保留「所属设备可能已经建好」。收到所属实例的明确答复（建成或拒绝）后忘掉这个键。
+- **创建并启动**：建好后用同一个卡片动作启动所属实例上的那张卡，并带上刚建好的卡的创建时间核对。卡一旦建好，编辑器这一步就完成了：启动失败、启动前复核未通过或结果未确认时只提示去看板上处理这张卡（带任务号），不留可再次提交的表单；所属实例受理时的提醒（例如那台设备上没有所选的 agent）原样显示。
+- **不做的**：本机的项目归属分析（按钮禁用）、任务关系的同时记录（关系区不显示，关系记在所属实例的账本里）、AI 起名回填。所属实例收不下的设置（图片、复用本机的 agent 会话、Codex 推理强度、非默认对话模式）明确拒绝并列出，不悄悄丢掉。
 
 ### 所属实例离线时的旧数据
 
@@ -120,14 +124,16 @@ kanban task create --instance ws-b --project cline-kanban --idempotency-key <键
 - **缓存什么**：只缓存真的读到过的看板，即浏览器打开远端项目时的轮询，与 CLI 经转发读到的 `workspace.getState`。没人看过的项目没有缓存，离线时如实说没有；不为攒缓存去定期拉所有项目的整板。
 - **界面**：离线说明页下方列出各列卡片（标题、任务号、读取那一刻的会话状态，展开可看任务说明与 prompt），顶部标明读取时间。这一页刻意不复用可交互的看板组件，没有任何发往所属实例的操作入口。
 - **CLI**：`task list --instance` 与 `task get --instance` 在所属实例不可达、没有按时应答、应答坏了或协议版本不一致时回落到缓存，输出带 `lastReadBoardFallback`（读取时间、读不到的原因、旧数据提示）；工作树状态与 `taskWorkspace` 不提供。写命令一律不回落，照常失败。
-- **撤权即删**：所属实例拒绝访问令牌（撤权）时，本机删掉这个实例的全部看板缓存，此后离线也不再展示；移除配对时同样删除。撤权表达的是「不再给你看」。
-- 落盘按项目节流，两次写盘至少隔 30 秒，期间最新一份在内存里。runtime 在节流窗口内退出时，盘上那份最多旧 30 秒，读取时间按实际写下的那份标注。
+- **观察到撤权即删**：本机凭已存令牌被所属实例拒绝（HTTP 401）时，不论是哪条路径发现的（状态流轮询、CLI 转发、项目目录、`peer check`、终端连接），都删掉这个实例的全部看板缓存，此后离线也不再展示；移除配对时同样删除。撤权之前已经发出、之后才返回的读取不会写回（按对端的清理代次判定）。撤权后若本机一次请求都没发到所属实例它就离线了，本机无从得知，缓存保留到下次观察到拒绝或移除配对。tRPC 层的 403（档位不够做某个操作）与入口自己拒绝的请求不算撤权。
+- **目录只留项目本身**：项目目录的快照与读不到时的回落只保留名称、路径与计数，进行中任务的明细与跨项目切换条目不落盘，读不到时也不下发。
+- 落盘按项目节流，两次写盘至少隔 30 秒；最新一份在写盘成功前留在内存里，写盘失败就留着、稍后再写。runtime 在节流窗口内退出时，盘上那份最多旧 30 秒，读取时间按实际写下的那份标注。
+- CLI 回落时，旧看板里没有的卡报「无法确认是否存在」，不报「不存在」；缓存文件在却读不出来时如实报读取失败；整板读到了、只是工作树状态没读到时照常列出任务（`taskWorkspaceGitStatusesUnavailableReason`）。
 
 远端项目在界面上有这些限制：
 
 - 看板不做整板保存（每个卡片动作都经所属实例执行）；「在本机打开编辑器」与项目管理动作不提供。
 - 新建任务见下文「界面建卡」。
-- 文件附件不可用（文件会存在本机，所属设备上的 agent 读不到）；卡片编辑器里的内联图片可以用，侧会话首条消息与待答问题答复里的图片不可用。
+- 文件附件不可用（文件会存在本机，所属设备上的 agent 读不到）；编辑已有卡时卡片编辑器里的内联图片可以用，新建（见「界面建卡」）、侧会话首条消息与待答问题答复里的图片不可用。
 - 发送失败后重发同一条消息会沿用原投递请求标识，所属实例按它去重，不会变成两条。
 - 通知只显示本机的；关系、PDV、可视化面板、findings、文件浏览与下载、跨项目搜索、拆出独立任务、撤销或更正结案、删除工作树、自动续跑与连接重试、终端暂存（Ctrl+S）都只在所属实例上可用。在远端项目里触发它们会得到「这个功能暂不支持其他设备上的项目」的明确拒绝。
 - 远端 ACP 会话的聊天面板不实时更新（PTY 终端不受影响）；Queue 随远端看板的每次变化重拉。
@@ -155,7 +161,7 @@ kanban task create --instance ws-b --project cline-kanban --idempotency-key <键
 跨实例消息沿用同机语义（队列、会话门禁、回执状态机、作者归因），差别两处：
 
 - 投递记录由所属实例的 runtime 建并落定（`runtime.deliverPeerInstanceOriginatedTaskMessage`）。账本键是 `peer:<grantId>:<原始键>`：命名空间是所属实例签发的 grant，来访方无法自选，不同来访方用了同一个键互不干扰。
-- 所属实例在正文前加一行来源，例如 `【跨实例消息｜来自 M2 · cline-kanban/cc1b8 的 agent】`。单行斜杠命令（`/compact` 等）原样送达，不加来源行，归因只记在投递来源与账本里。启动会话的 prompt 与侧会话的首条消息同样加来源行。Queue 的来源标签同样写明设备与发起方（含空闲门控排队的消息）。
+- 所属实例在正文前加一行来源，例如 `【跨实例消息｜来自 M2 · cline-kanban/cc1b8 的 agent】`。单行斜杠命令（`/compact` 等）原样送达，不加来源行，归因只记在投递来源与账本里。带 prompt 的 `runtime.startTaskSession` 与侧会话的首条消息同样加来源行。按卡片启动（看板上的「开始」、`task start --instance`、界面的「创建并启动」）用卡上已有的 prompt，不加来源行：谁建的卡、谁改过 prompt 记在所属实例的来访记录与关系账本里。Queue 的来源标签同样写明设备与发起方（含空闲门控排队的消息）。
 - 已经受理过的请求先按原键返回当时的记录，不再看卡现在还在不在：消息送达后卡被删除或重建，回执丢失的那次重试仍能得到原记录。
 
 agent 发的正文在另一台机器上同样只是协作上下文（`context_only_never_quote_as_user_statement`），不能当作用户批准。
@@ -186,6 +192,12 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 
 设置文件不合法时入口保持关闭并告警，本机看板照常启动；监听失败（端口被占、地址未就绪）后按 5 秒起、最长 60 秒退避重试；换监听地址或关闭入口时主动断开全部已建立的连接；runtime 退出排空阶段与主端口同时停止受理。
 
+### 来访记录
+
+所属实例把其他实例经对端入口做过的每一次写操作（mutation，握手除外；被档位拒绝的尝试也记）和每一条终端连接记下来（`src/peer-kanban-instance-access/peer-kanban-instance-ingress-access-log.ts`）：时间、grant、来访实例与显示名、档位、procedure、项目与任务、来访方转述的发起方（照录，无法核实）、结果；终端按连接记开合与来访方发来的字节数，不逐个按键记。读请求量大且不改变什么，不记。
+
+记录只留在所属实例本地（按月一个文件、只追加、0600、保留 12 个月），不进任何 agent 的上下文；写入不阻塞请求，写不进去只是少一条。`kanban instance access-log` 直接读这些文件，runtime 停着也能查。
+
 ## 存储
 
 `~/.cline/kanban/peer-kanban-instance-access/`：
@@ -197,7 +209,8 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 | `issued-peer-kanban-instance-access-grants.json`（0600） | 本实例签发的 grant，只存令牌的 SHA-256 |
 | `paired-peer-kanban-instances.json`（0600） | 本实例已配对的所属实例，含令牌明文 |
 | `peer-project-catalog-snapshots/<实例>.json` | 各实例项目目录的上次成功读取；移除配对时一并删除 |
-| `peer-workspace-board-snapshots/<实例>/<项目摘要>.json`（0600） | 上次读到的远端看板；撤权或移除配对时删除整个实例目录 |
+| `peer-workspace-board-snapshots/<实例>/<项目摘要>.json`（0600） | 上次读到的远端看板；观察到撤权或移除配对时删除整个实例目录 |
+| `ingress-access-log/<年-月>.jsonl`（0600） | 本实例作为所属实例的来访记录，保留 12 个月 |
 | `peer-originated-backlog-task-creations/<workspaceId>.json`（0600） | 跨实例建卡的受理记录，保留最近 2000 条已完成的 |
 
 共用数据根的 dev、dogfood 进程与常驻实例是同一个持久身份；配对码拿回签发它的实例使用会被拒绝。
