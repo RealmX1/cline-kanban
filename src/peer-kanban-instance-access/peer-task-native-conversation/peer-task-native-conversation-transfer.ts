@@ -301,6 +301,10 @@ export interface PeerTaskImportedSessionSummariesResult {
 	// 来源交接过主会话（主会话绑在侧会话上）、且那个会话原生续接时，本机卡要写的 mainTaskConversationSessionId。
 	mainTaskConversationSessionIdBinding: string | null;
 	freshMainSessionHandover: PeerTaskFreshMainSessionHandover | null;
+	// 来源会话 ID → 本机会话 ID（主会话随卡换号、撞号的侧会话换确定 ID）。附属存储（prompts、findings……）按它改写。
+	targetSessionIdBySourceSessionId: Record<string, string>;
+	// 原生对话迁过来了的本机会话 ID。
+	nativelyContinuedTargetSessionIds: string[];
 }
 
 function describeSession(summary: RuntimeTaskSessionSummary) {
@@ -557,5 +561,15 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 		mainSessionContinuation,
 		mainTaskConversationSessionIdBinding: mainIsSideSession && sessions[targetMainId] ? targetMainId : null,
 		freshMainSessionHandover,
+		// 交接过的主会话没能导入时，本机的主会话是卡 ID 上的全新会话：属于来源主会话的附属内容跟着它走。
+		targetSessionIdBySourceSessionId: Object.fromEntries(
+			[...targetIdBySourceId].map(([sourceId, targetId]) => [
+				sourceId,
+				sourceId === sourceMainId && !mainImported ? input.targetCardId : targetId,
+			]),
+		),
+		nativelyContinuedTargetSessionIds: [...importedBySessionId.keys()]
+			.filter((sourceId) => importedSourceIds.has(sourceId))
+			.map((sourceId) => mapSessionId(sourceId)),
 	};
 }

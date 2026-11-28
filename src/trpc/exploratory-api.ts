@@ -5,6 +5,7 @@
 // 旧 session map 读写通道（getSessionMap / ingestSessionMapUpdate）已退役：会话结构改由独立包
 // agent-conversation-exploration-thread-graph 建模，宿主胶水见 docs/exploratory-mode-host-integration.md。
 
+import { createHash } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { loadConversationSessionTurnProjection } from "../conversation-tree/load-conversation-session-turn-projection";
 import type {
@@ -68,6 +69,16 @@ function assertFindingSurvivedCap(nextState: WorkspaceExploratoryFindingsState, 
 			message: `Finding "${findingId}" could not be persisted within the per-workspace findings cap: pending suggestions are never trimmed silently and they currently fill the cap. Confirm or reject some pending findings first.`,
 		});
 	}
+}
+
+export interface PeerInstanceClaimExploratoryFindingsImport {
+	claimId: string;
+	sourcePersistentKanbanInstanceId: string;
+	findings: RuntimeExploratoryFindingEntry[];
+}
+
+function derivePeerInstanceClaimImportedFindingId(claimId: string, sourceFindingId: string): string {
+	return `peer-claim-${createHash("sha256").update(`${claimId}:${sourceFindingId}`).digest("hex").slice(0, 32)}`;
 }
 
 export function createExploratoryApi(deps: CreateExploratoryApiDependencies): RuntimeTrpcContext["exploratoryApi"] {
@@ -348,6 +359,60 @@ export function createExploratoryApi(deps: CreateExploratoryApiDependencies): Ru
 				deps.onExploratoryFindingsUpdated(scope.workspaceId, Object.values(nextState.findingsById));
 			}
 			return { ingested: true, rejectionReason: null, finding };
+		},
+
+		// ---- 第七个写点：跨实例认领导入（ad16b，runtime 内部调用，不对外开 procedure）----
+		// 条目已由认领作业改写成本机形态（会话 ID 映射、checkpoint 置空、只留指向这张卡会话的链接），状态与时间原样保留。
+		// 幂等：带同一 claimId + 来源 findingId 的条目已在就跳过；同 id 被本机另一条 finding 占着
+		//（A→B→A 时来源的已迁出卡还留着同一批 findings）就换成由 claimId 与来源 id 推出的确定新 id，
+		// 取代关系随之改写。导入的条目在容量裁剪后必须全部存活，否则整体放弃（不落盘），由调用方记提示。
+		importFindingsFromPeerInstanceClaim: async (
+			workspaceId: string,
+			input: PeerInstanceClaimExploratoryFindingsImport,
+		): Promise<{ importedFindingCount: number }> => {
+			const importedFindingIds: string[] = [];
+			const nextState = await mutateExploratoryFindingsState(
+				workspaceId,
+				(state) => {
+					const isSameImport = (entry: RuntimeExploratoryFindingEntry | undefined, sourceFindingId: string) =>
+						entry?.importedFromPeerInstanceClaim?.claimId === input.claimId &&
+						entry.importedFromPeerInstanceClaim.sourceFindingId === sourceFindingId;
+					const targetIdBySourceId = new Map<string, string>();
+					for (const finding of input.findings) {
+						const existing = state.findingsById[finding.findingId];
+						targetIdBySourceId.set(
+							finding.findingId,
+							existing === undefined || isSameImport(existing, finding.findingId)
+								? finding.findingId
+								: derivePeerInstanceClaimImportedFindingId(input.claimId, finding.findingId),
+						);
+					}
+					const findingsById = { ...state.findingsById };
+					for (const finding of input.findings) {
+						const findingId = targetIdBySourceId.get(finding.findingId) ?? finding.findingId;
+						if (findingsById[findingId] !== undefined) continue;
+						findingsById[findingId] = {
+							...finding,
+							findingId,
+							supersededByFindingId: finding.supersededByFindingId
+								? (targetIdBySourceId.get(finding.supersededByFindingId) ?? null)
+								: null,
+							importedFromPeerInstanceClaim: {
+								claimId: input.claimId,
+								sourcePersistentKanbanInstanceId: input.sourcePersistentKanbanInstanceId,
+								sourceFindingId: finding.findingId,
+							},
+						};
+						importedFindingIds.push(findingId);
+					}
+					return importedFindingIds.length ? { ...state, findingsById } : null;
+				},
+				(next) => {
+					for (const findingId of importedFindingIds) assertFindingSurvivedCap(next, findingId);
+				},
+			);
+			if (nextState !== null) deps.onExploratoryFindingsUpdated(workspaceId, Object.values(nextState.findingsById));
+			return { importedFindingCount: importedFindingIds.length };
 		},
 
 		// ---- exploration thread graph（B.2，纯委托）----

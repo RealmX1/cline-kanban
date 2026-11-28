@@ -1674,6 +1674,21 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
 			deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath),
 		warn: deps.warn,
+		// 冻结时随材料带上来源卡的一度关系邻域（只读快照）。
+		readSourceTaskRelationNeighborhood: async (task) =>
+			await createWorkUnitRelationReadApi({
+				readRecordedInterWorkUnitRelationProjection:
+					readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
+				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+				readLatestNotificationSummaryTextOfTaskCard:
+					readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
+				readKanbanInstanceIdentitiesForRelationPresentation,
+			}).getRelationNeighborhoodSummary({
+				workUnit: {
+					workUnitSelectorKind: "kanban_board_card_by_qualified_reference",
+					kanbanBoardCard: { workUnitType: "kanban_board_card", ...task },
+				},
+			}),
 	});
 	const peerTaskClaimApi = createPeerTaskClaimService({
 		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
@@ -1692,6 +1707,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				),
 			);
 		},
+		// findings 只能经 exploratory-api 的写点写入（第七个写点：跨实例认领导入）。
+		importExploratoryFindingsFromPeerInstanceClaim: (workspaceId, input) =>
+			exploratoryApi.importFindingsFromPeerInstanceClaim(workspaceId, input),
 	});
 	const taskMainSessionHandoverApi = createTaskMainSessionHandoverCoordinator({
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,

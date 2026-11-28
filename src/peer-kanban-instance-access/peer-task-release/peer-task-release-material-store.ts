@@ -25,7 +25,7 @@ export async function ensurePeerTaskReleaseMaterialDirectory(claimId: string): P
 	return directory;
 }
 
-async function hashFile(path: string): Promise<string> {
+export async function hashPeerTaskReleaseMaterialFile(path: string): Promise<string> {
 	const hash = createHash("sha256");
 	await new Promise<void>((resolve, reject) => {
 		createReadStream(path)
@@ -42,7 +42,7 @@ export async function adoptPeerTaskReleaseMaterialFile(
 	temporaryPath: string,
 ): Promise<{ sha256: string; byteLength: number }> {
 	const directory = await ensurePeerTaskReleaseMaterialDirectory(claimId);
-	const sha256 = await hashFile(temporaryPath);
+	const sha256 = await hashPeerTaskReleaseMaterialFile(temporaryPath);
 	const byteLength = (await stat(temporaryPath)).size;
 	await rename(temporaryPath, join(directory, sha256));
 	return { sha256, byteLength };

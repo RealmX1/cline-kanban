@@ -34,6 +34,8 @@ export const portableFileSetArchiveEntrySchema = z
 		relativePath: portableRelativePathSchema,
 		byteLength: z.number().int().nonnegative().safe(),
 		sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+		// 来源文件带可执行位（例如部署后验证里被脚本直接调用的辅助脚本）；落位时给属主加上执行权限。
+		executable: z.boolean().optional(),
 	})
 	.strict();
 export type PortableFileSetArchiveEntry = z.infer<typeof portableFileSetArchiveEntrySchema>;
@@ -100,7 +102,11 @@ export async function writePortableFileSetArchive(input: {
 		seen.add(relativePath);
 		const info = await lstat(file.sourcePath);
 		if (!info.isFile()) throw new Error(`文件集只收普通文件：${relativePath}`);
-		const entry = { relativePath, ...(await hashFile(file.sourcePath)) };
+		const entry = {
+			relativePath,
+			...(await hashFile(file.sourcePath)),
+			...((info.mode & 0o111) !== 0 ? { executable: true } : {}),
+		};
 		entries.push(entry);
 		planned.push({ sourcePath: file.sourcePath, entry });
 	}
@@ -216,7 +222,7 @@ export async function extractPortableFileSetArchive(input: {
 			continue;
 		}
 		const pendingPath = `${targetPath}.${randomUUID()}.pending-write`;
-		const output = await open(pendingPath, "wx", 0o600);
+		const output = await open(pendingPath, "wx", file.executable ? 0o700 : 0o600);
 		const hash = createHash("sha256");
 		try {
 			if (file.byteLength > 0)

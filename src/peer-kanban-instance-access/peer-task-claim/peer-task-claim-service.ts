@@ -18,10 +18,13 @@ import type {
 } from "../../core/peer-task-claim-contract";
 import {
 	isPeerTaskClaimRecordSettled,
+	type PeerTaskClaimInitiatorLedgerActorEnvelope,
 	type PeerTaskClaimPreviewResponse,
 	type PeerTaskClaimRecord,
+	type PeerTaskClaimSourceTaskCreationOrigin,
 	type PeerTaskClaimStartRequest,
 	type PeerTaskClaimStartResponse,
+	peerTaskClaimSourceRelationNeighborhoodSnapshotSchema,
 } from "../../core/peer-task-claim-local-contract";
 import {
 	MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES,
@@ -29,8 +32,15 @@ import {
 	type PeerTaskReleaseStatus,
 } from "../../core/peer-task-claim-protocol-contract";
 import { resolveTaskAgentPermissionModeFromLegacyAutonomousFlag } from "../../core/task-agent-permission-mode";
+import {
+	buildTaskCreationOriginSnapshotForClaimImportFromDirectSourceKanbanInstanceRead,
+	PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND,
+	type TaskCreationOrigin,
+	taskCreationOriginSchema,
+} from "../../core/task-creation-origin-contract";
 import { createUniqueTaskId } from "../../core/task-id";
 import { resolveMainTaskConversationSessionId } from "../../core/task-main-conversation-session-binding";
+import { recordTaskCreationOriginImportedAtPeerInstanceClaimWithoutBlocking } from "../../inter-work-unit-relation-ledger/task-creation-origin-imported-at-peer-instance-claim-event-recording";
 import {
 	getThisRuntimeProcessInstanceId,
 	readLiveRuntimeProcessInstanceIds,
@@ -72,6 +82,14 @@ import {
 	importPeerTaskNativeConversationArchive,
 } from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
 import { computePeerTaskReleaseManifestSha256 } from "../peer-task-release/peer-task-release-journal";
+import type { PeerInstanceClaimExploratoryFindingsImporter } from "../peer-task-side-stores/peer-task-exploratory-findings-transfer";
+import {
+	importPeerTaskSideStoreArchive,
+	type PeerTaskSideStoreTransfer,
+	SOURCE_RELATION_NEIGHBORHOOD_SNAPSHOT_LABEL,
+} from "../peer-task-side-stores/peer-task-side-store-transfer";
+import { createPeerTaskSideStoreTransfers } from "../peer-task-side-stores/peer-task-side-store-transfers";
+import { readOrCreatePersistentKanbanInstanceIdentity } from "../persistent-kanban-instance-identity-store";
 import {
 	appendPeerTaskClaimMaterialChunk,
 	finalizePeerTaskClaimMaterialBlob,
@@ -84,6 +102,7 @@ import {
 	readPeerTaskClaimMaterialPartialLength,
 	readPeerTaskClaimRecord,
 	removePeerTaskClaimMaterial,
+	writePeerTaskClaimSourceRelationNeighborhoodSnapshot,
 } from "./peer-task-claim-record-store";
 
 // 来访实例 B 的认领作业：驱动所属实例 A 的迁出（request → 等冻结 → 下载材料 → 本机物化与回读 → commit → 激活）。
@@ -104,6 +123,8 @@ const CUSTODY_RETRY_DELAY_MS = 150_000;
 // commit 被降档拒绝后，等来源的租约（10 分钟）过期再来对账。
 const COMMIT_FORBIDDEN_RECONCILIATION_DELAY_MS = 11 * 60 * 1000;
 const BLOB_READ_TIMEOUT_MS = 60_000;
+const SIDE_STORE_IMPORT_ATTEMPT_LIMIT = 3;
+const SIDE_STORE_IMPORT_RETRY_DELAY_MS = 1_000;
 
 const PERMISSION_MODE_RANK: Record<RuntimeTaskAgentPermissionMode, number> = {
 	ask_for_every_tool_use: 0,
@@ -157,9 +178,22 @@ export interface PeerTaskClaimServiceDependencies {
 	) => void | Promise<void>;
 	// 测试注入：缺省落到本机 Claude / Codex 的原生存储。
 	importNativeConversationArchive?: typeof importPeerTaskNativeConversationArchive;
+	// 测试注入：缺省写进本机激活的关系账本（不阻塞，没有激活的 live 捕获时静默跳过）。
+	recordTaskCreationOriginImport?: typeof recordTaskCreationOriginImportedAtPeerInstanceClaimWithoutBlocking;
+	// 测试注入：缺省读本机持久实例身份。
+	readLocalPersistentKanbanInstanceId?: () => Promise<string>;
+	// findings 导入须经 exploratory-api 的第七个写点，由 runtime 注入；缺省时 findings 记一条没导入的提示。
+	importExploratoryFindingsFromPeerInstanceClaim?: PeerInstanceClaimExploratoryFindingsImporter;
+	// 测试注入：缺省导入全部附属存储。
+	sideStoreTransfers?: PeerTaskSideStoreTransfer[];
 }
 
 export class PeerTaskClaimRequestError extends Error {}
+
+export interface PeerTaskClaimStartInitiator {
+	claimInitiator: PeerTaskClaimInitiator;
+	ledgerActorEnvelope: PeerTaskClaimInitiatorLedgerActorEnvelope | null;
+}
 
 // 来源冻结时的卡片快照：哈希只证明没被改动，内容仍按不可信输入过 schema。
 const peerTaskClaimCardSnapshotSchema = z.object({
@@ -266,6 +300,114 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 
 	// ── 本机物化的清理（丢弃）────────────────────────────────────────────────────────
 
+	// 来源卡的创始来源：直连来源读一次并换算到本机命名空间（只换算这一次；经本机转发层读到的应答已换算过，不能用）。
+	// 任何失败都只记原因：创始来源是元数据，不拦认领（10d58）。读取期间观察到撤权的，应答丢弃（返回 null，不写回）。
+	const readSourceTaskCreationOrigin = async (
+		record: PeerTaskClaimRecord,
+	): Promise<PeerTaskClaimSourceTaskCreationOrigin | null> => {
+		const readAtEpochMs = now();
+		const previous = record.sourceTaskCreationOrigin;
+		const readAttemptCount = (previous?.readState === "unavailable" ? previous.readAttemptCount : 0) + 1;
+		const unavailable = (unavailableReason: string, retryable: boolean): PeerTaskClaimSourceTaskCreationOrigin => ({
+			readState: "unavailable",
+			readAtEpochMs,
+			unavailableReason,
+			retryable,
+			readAttemptCount,
+		});
+		const peerId = record.sourcePeerInstance.persistentKanbanInstanceId;
+		const generation = revocationGenerationByPeerInstanceId.get(peerId) ?? 0;
+		let origin: TaskCreationOrigin;
+		try {
+			const client = await sourceClientOf(record, 20_000);
+			const response = await client.workUnit.getTaskCreationOrigin.query({
+				taskId: record.sourceTask.taskId,
+				taskIncarnationCreatedAtEpochMs: record.sourceTask.taskIncarnationCreatedAtEpochMs,
+			});
+			if ((revocationGenerationByPeerInstanceId.get(peerId) ?? 0) !== generation) return null;
+			// 应答按本机的 schema 校验（客户端不校验输出）：较新的来源可能带本机不认识的取值。
+			const parsed = taskCreationOriginSchema.safeParse(response.taskCreationOrigin);
+			if (!parsed.success) return unavailable("来源的创始来源格式本机不认识（两端版本可能不同）。", false);
+			origin = parsed.data;
+		} catch (error) {
+			if ((revocationGenerationByPeerInstanceId.get(peerId) ?? 0) !== generation) return null;
+			return unavailable(`读取来源的创始来源失败：${error instanceof Error ? error.message : String(error)}`, true);
+		}
+		if (origin.recordState === "unavailable")
+			return unavailable(origin.unavailableReason ?? "来源暂时读不到这张卡的创始来源。", true);
+		try {
+			const localPersistentKanbanInstanceId = deps.readLocalPersistentKanbanInstanceId
+				? await deps.readLocalPersistentKanbanInstanceId()
+				: (await readOrCreatePersistentKanbanInstanceIdentity()).persistentKanbanInstanceId;
+			const snapshot = taskCreationOriginSchema.parse(
+				buildTaskCreationOriginSnapshotForClaimImportFromDirectSourceKanbanInstanceRead(origin, {
+					sourcePersistentKanbanInstanceId: peerId,
+					localPersistentKanbanInstanceId,
+				}),
+			);
+			return { readState: "read", readAtEpochMs, importedTaskCreationOriginSnapshot: snapshot };
+		} catch (error) {
+			return unavailable(`换算来源的创始来源失败：${error instanceof Error ? error.message : String(error)}`, false);
+		}
+	};
+
+	// 激活（或复制）之后：此前没读到、或读取失败可重试（有上限）的，再读一次，然后写导入事件。
+	const MAXIMUM_CREATION_ORIGIN_READ_ATTEMPTS = 5;
+	const settleCreationOriginImport = async (record: PeerTaskClaimRecord) => {
+		let current = record;
+		const origin = current.sourceTaskCreationOrigin;
+		const shouldRead =
+			current.creationOriginImportEventRecordedAtEpochMs === null &&
+			(origin === null ||
+				(origin.readState === "unavailable" &&
+					origin.retryable &&
+					origin.readAttemptCount < MAXIMUM_CREATION_ORIGIN_READ_ATTEMPTS));
+		if (shouldRead) {
+			const reread = await readSourceTaskCreationOrigin(current);
+			if (reread) current = (await update(current.claimId, () => ({ sourceTaskCreationOrigin: reread }))) ?? current;
+		}
+		await recordCreationOriginImport(current);
+	};
+
+	// 激活或复制为独立新任务之后写创始来源导入事件（后台、不阻塞）；写进账本后在记录上打标记，
+	// 没打上的由 runtime 启动恢复再写一次（幂等键去重）。来源读不到创始来源时不写：投影显示「未记录」。
+	const recordCreationOriginImport = async (record: PeerTaskClaimRecord) => {
+		const origin = record.sourceTaskCreationOrigin;
+		if (
+			origin?.readState !== "read" ||
+			record.creationOriginImportEventRecordedAtEpochMs !== null ||
+			record.targetTaskIncarnationCreatedAtEpochMs === null
+		)
+			return;
+		// 只给本机看板上确实是这次认领落下的那一代卡写（激活时找不到卡的记录不写）。
+		const board = await loadWorkspaceBoardById(record.target.workspaceId).catch(() => null);
+		const card = board?.columns
+			.flatMap((column) => column.cards)
+			.find((candidate) => candidate.id === record.reservedTargetTaskId);
+		if (card?.createdAt !== record.targetTaskIncarnationCreatedAtEpochMs) return;
+		(deps.recordTaskCreationOriginImport ?? recordTaskCreationOriginImportedAtPeerInstanceClaimWithoutBlocking)(
+			{
+				claimId: record.claimId,
+				subjectKanbanBoardCard: {
+					workUnitType: "kanban_board_card",
+					workspaceId: record.target.workspaceId,
+					taskId: record.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+				},
+				sourcePersistentKanbanInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+				sourceKanbanInstanceDisplayName: record.sourcePeerInstance.displayName,
+				sourceWorkspaceId: record.sourceTask.workspaceId,
+				sourceTaskId: record.sourceTask.taskId,
+				sourceTaskIncarnationCreatedAtEpochMs: record.sourceTask.taskIncarnationCreatedAtEpochMs,
+				importedTaskCreationOriginSnapshot: origin.importedTaskCreationOriginSnapshot,
+				claimInitiatorLedgerActorEnvelope: record.claimInitiatorLedgerActorEnvelope,
+			},
+			async () => {
+				await update(record.claimId, () => ({ creationOriginImportEventRecordedAtEpochMs: now() }));
+			},
+		);
+	};
+
 	const removeLocalMaterialization = async (record: PeerTaskClaimRecord) => {
 		const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(record.target.workspaceId);
 		const workspacePath = scope?.repoPath ?? record.target.workspacePath;
@@ -363,7 +505,14 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			lastError: null,
 			custodianRuntimeProcessInstanceId: null,
 			...(scrubSourceContent
-				? { manifest: null, sourceTaskTitle: null, rejectionBlockers: [], notices: [], sourceWaitingFor: null }
+				? {
+						manifest: null,
+						sourceTaskTitle: null,
+						rejectionBlockers: [],
+						notices: [],
+						sourceWaitingFor: null,
+						sourceTaskCreationOrigin: null,
+					}
 				: {}),
 		}));
 	};
@@ -445,29 +594,35 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		// 收紧先改登记再写卡。
 		registry.setTaskPeerInstanceOwnershipTransfer(card.id, card.taskPeerInstanceOwnershipTransfer);
 		try {
-			await mutateWorkspaceState(record.target.workspacePath, intentFor("peer_instance_task_claimed"), (state) => {
-				const existing = state.board.columns
-					.flatMap((column) => column.cards)
-					.find((candidate) => candidate.id === card.id);
-				if (existing) {
-					if (
-						existing.createdAt !== card.createdAt ||
-						existing.taskPeerInstanceOwnershipTransfer?.claimId !== record.claimId
-					)
-						throw new PeerTaskClaimMaterializationError("本机看板上已经有同号的另一张卡。");
-					return { board: state.board, value: undefined, save: false };
-				}
-				const targetColumnId = state.board.columns.some((column) => column.id === columnId) ? columnId : "backlog";
-				return {
-					board: {
-						...state.board,
-						columns: state.board.columns.map((column) =>
-							column.id === targetColumnId ? { ...column, cards: [card, ...column.cards] } : column,
-						),
-					},
-					value: undefined,
-				};
-			});
+			await mutateWorkspaceState(
+				record.target.workspacePath,
+				intentFor(PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND),
+				(state) => {
+					const existing = state.board.columns
+						.flatMap((column) => column.cards)
+						.find((candidate) => candidate.id === card.id);
+					if (existing) {
+						if (
+							existing.createdAt !== card.createdAt ||
+							existing.taskPeerInstanceOwnershipTransfer?.claimId !== record.claimId
+						)
+							throw new PeerTaskClaimMaterializationError("本机看板上已经有同号的另一张卡。");
+						return { board: state.board, value: undefined, save: false };
+					}
+					const targetColumnId = state.board.columns.some((column) => column.id === columnId)
+						? columnId
+						: "backlog";
+					return {
+						board: {
+							...state.board,
+							columns: state.board.columns.map((column) =>
+								column.id === targetColumnId ? { ...column, cards: [card, ...column.cards] } : column,
+							),
+						},
+						value: undefined,
+					};
+				},
+			);
 		} catch (error) {
 			const board = await loadWorkspaceBoardById(record.target.workspaceId);
 			const actual = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === card.id);
@@ -695,7 +850,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			const written = prepared
 				? await mutateWorkspaceState(
 						record.target.workspacePath,
-						intentFor("peer_instance_task_claimed"),
+						intentFor(PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND),
 						(state) => {
 							const card = state.board.columns
 								.flatMap((column) => column.cards)
@@ -761,6 +916,10 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				mainSessionContinuation: result?.mainSessionContinuation ?? "no_session",
 				notices: [...(prepared?.notices ?? []), ...(result?.notices ?? [])],
 				freshMainSessionHandover: result?.freshMainSessionHandover ?? null,
+				targetSessionIdBySourceSessionId: result?.targetSessionIdBySourceSessionId ?? {
+					[record.sourceTask.taskId]: record.reservedTargetTaskId,
+				},
+				nativelyContinuedTargetSessionIds: result?.nativelyContinuedTargetSessionIds ?? [],
 			};
 		} catch (error) {
 			// 会话导入失败不拦激活：执行归属已经在本机，卡片与工作树都是好的；主会话下次启动按全新会话开始。
@@ -775,9 +934,137 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					},
 				],
 				freshMainSessionHandover: null,
+				targetSessionIdBySourceSessionId: { [record.sourceTask.taskId]: record.reservedTargetTaskId },
+				nativelyContinuedTargetSessionIds: [],
 			};
 		}
 		return (await update(record.claimId, () => ({ sessionImport }))) ?? record;
+	};
+
+	// 附属存储在会话导入之后（要用会话 ID 映射）、激活之前导入。逐个存储打完成标记，任何失败只进提示。
+	const importSideStoresBeforeActivation = async (record: PeerTaskClaimRecord): Promise<PeerTaskClaimRecord> => {
+		if (record.sideStoreImport?.completedAtEpochMs || !record.manifest) return record;
+		if (record.targetTaskIncarnationCreatedAtEpochMs === null) return record;
+		const transfers =
+			deps.sideStoreTransfers ??
+			createPeerTaskSideStoreTransfers({
+				importExploratoryFindings: deps.importExploratoryFindingsFromPeerInstanceClaim ?? null,
+			});
+		const mapping = record.sessionImport?.targetSessionIdBySourceSessionId ?? {};
+		const targetSessionIdBySourceSessionId: Record<string, string> = {
+			[record.sourceTask.taskId]: record.reservedTargetTaskId,
+			...mapping,
+		};
+		const nativelyContinuedTargetSessionIds = new Set(record.sessionImport?.nativelyContinuedTargetSessionIds ?? []);
+		let current = record;
+		// 来源卡的关系邻域快照（只读，给界面显示）：另存一个文件，材料随后会删。读不出来只提示一次。
+		const neighborhoodBlob = record.manifest.blobs.find(
+			(candidate) =>
+				candidate.kind === "side_store_snapshot" && candidate.label === SOURCE_RELATION_NEIGHBORHOOD_SNAPSHOT_LABEL,
+		);
+		if (neighborhoodBlob && record.sourceRelationNeighborhoodSnapshotState === null) {
+			const stored = await readPeerTaskClaimMaterialBlob(record.claimId, neighborhoodBlob.sha256)
+				.then(async (bytes) => {
+					const parsed = peerTaskClaimSourceRelationNeighborhoodSnapshotSchema.safeParse(
+						JSON.parse(bytes.toString("utf8")),
+					);
+					if (!parsed.success) return false;
+					await writePeerTaskClaimSourceRelationNeighborhoodSnapshot(record.claimId, parsed.data);
+					return true;
+				})
+				.catch(() => false);
+			current =
+				(await update(record.claimId, (latest) => ({
+					sourceRelationNeighborhoodSnapshotState: stored ? "stored" : "unreadable",
+					...(stored
+						? {}
+						: {
+								notices: [
+									...latest.notices,
+									{
+										code: "source_relation_neighborhood_unreadable",
+										message: "来源卡的关系快照读不出来，本机卡上不显示来源实例上的关系。",
+									},
+								],
+							}),
+				}))) ?? current;
+		}
+		for (const transfer of transfers) {
+			const progress = current.sideStoreImport ?? { completedStoreNames: [], notices: [], completedAtEpochMs: null };
+			if (progress.completedStoreNames.includes(transfer.storeName)) continue;
+			const blob = record.manifest.blobs.find(
+				(candidate) => candidate.kind === "side_store_snapshot" && candidate.label === transfer.storeName,
+			);
+			const notices: PeerTaskReleaseNotice[] = [];
+			// 文件锁超时之类的瞬时失败重试几次；仍不行才记提示放弃这一项（材料随后会删，不再有重试资格）。
+			for (let attempt = 1; blob && attempt <= SIDE_STORE_IMPORT_ATTEMPT_LIMIT; attempt += 1)
+				try {
+					const result = await importPeerTaskSideStoreArchive({
+						transfer,
+						context: {
+							claimId: record.claimId,
+							sourcePersistentKanbanInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+							sourceKanbanInstanceDisplayName: record.sourcePeerInstance.displayName,
+							sourceTask: record.sourceTask,
+							targetWorkspaceId: record.target.workspaceId,
+							targetRepositoryPath: record.target.workspacePath,
+							targetTaskId: record.reservedTargetTaskId,
+							targetTaskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+							mapTaskConversationSessionId: (sourceSessionId) =>
+								targetSessionIdBySourceSessionId[sourceSessionId] ?? null,
+							isTargetTaskConversationSessionNativelyContinued: (targetSessionId) =>
+								nativelyContinuedTargetSessionIds.has(targetSessionId),
+							now: now(),
+						},
+						archivePath: peerTaskClaimMaterialBlobPath(record.claimId, blob.sha256),
+						scratchDirectoryPath: join(
+							peerTaskClaimMaterialDirectoryPath(record.claimId),
+							`side-store-${transfer.storeName}`,
+						),
+					});
+					notices.push(
+						...result.notices.map((message) => ({
+							code: "side_store_partially_imported",
+							message,
+							sideStoreName: transfer.storeName,
+						})),
+					);
+					break;
+				} catch (error) {
+					if (attempt < SIDE_STORE_IMPORT_ATTEMPT_LIMIT) {
+						await sleep(SIDE_STORE_IMPORT_RETRY_DELAY_MS * attempt);
+						continue;
+					}
+					deps.warn(
+						`[peer-task-claim] 导入${transfer.storeDisplayName}失败 claim=${record.claimId} ${String(error)}`,
+					);
+					notices.push({
+						code: "side_store_not_imported",
+						message: `${transfer.storeDisplayName}没能导入：${error instanceof Error ? error.message : String(error)}`,
+						sideStoreName: transfer.storeName,
+					});
+				}
+			current =
+				(await update(record.claimId, (latest) => {
+					const previous = latest.sideStoreImport ?? progress;
+					return {
+						sideStoreImport: {
+							completedStoreNames: [...previous.completedStoreNames, transfer.storeName],
+							notices: [...previous.notices, ...notices],
+							completedAtEpochMs: null,
+						},
+					};
+				})) ?? current;
+		}
+		return (
+			(await update(record.claimId, (latest) => ({
+				sideStoreImport: {
+					completedStoreNames: latest.sideStoreImport?.completedStoreNames ?? [],
+					notices: latest.sideStoreImport?.notices ?? [],
+					completedAtEpochMs: now(),
+				},
+			}))) ?? current
+		);
 	};
 
 	const activate = async (record: PeerTaskClaimRecord) => {
@@ -809,7 +1096,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			broadcastTarget(record);
 			return;
 		}
-		const withSessions = await importSessionsBeforeActivation(record);
+		const withSessions = await importSideStoresBeforeActivation(await importSessionsBeforeActivation(record));
 		if (transfer.phase !== "active")
 			await writeTaskCardPeerInstanceOwnershipTransfer({
 				workspaceId: record.target.workspaceId,
@@ -829,6 +1116,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		}));
 		broadcastTarget(record);
 		await removePeerTaskClaimMaterial(record.claimId).catch(() => undefined);
+		if (activated) await settleCreationOriginImport(activated).catch(() => undefined);
 		if (activated) await acknowledgeSource(activated);
 	};
 
@@ -862,6 +1150,10 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	};
 
 	const step = async (record: PeerTaskClaimRecord): Promise<StepResult> => {
+		if (record.copyAsIndependentTaskRequest) {
+			await completeCopyAsIndependentTask(record);
+			return "stop";
+		}
 		switch (record.phase) {
 			case "preparing": {
 				const client = await sourceClientOf(record);
@@ -923,9 +1215,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 						notices: status.manifest?.notices ?? [],
 					}))) ?? record;
 				const verified = await downloadMaterial(withManifest);
+				const sourceTaskCreationOrigin =
+					withManifest.sourceTaskCreationOrigin ?? (await readSourceTaskCreationOrigin(withManifest));
 				await update(record.claimId, () => ({
 					phase: "material_fetched",
 					verifiedBlobSha256s: verified,
+					sourceTaskCreationOrigin,
 					lastError: null,
 				}));
 				return "continue";
@@ -1290,11 +1585,11 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 
 	const start = async (
 		input: PeerTaskClaimStartRequest,
-		claimInitiator: PeerTaskClaimInitiator,
+		initiator: PeerTaskClaimStartInitiator,
 	): Promise<PeerTaskClaimStartResponse> => {
 		const key = `${input.sourcePeerInstanceId}\u0000${input.sourceWorkspaceId}`;
 		const previous = startChainBySourceWorkspace.get(key) ?? Promise.resolve();
-		const run = previous.catch(() => undefined).then(() => startSerially(input, claimInitiator));
+		const run = previous.catch(() => undefined).then(() => startSerially(input, initiator));
 		startChainBySourceWorkspace.set(key, run);
 		try {
 			return await run;
@@ -1305,7 +1600,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 
 	const startSerially = async (
 		input: PeerTaskClaimStartRequest,
-		claimInitiator: PeerTaskClaimInitiator,
+		{ claimInitiator, ledgerActorEnvelope }: PeerTaskClaimStartInitiator,
 	): Promise<PeerTaskClaimStartResponse> => {
 		const peer = await resolveSourcePeer(input.sourcePeerInstanceId);
 		const target = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(input.targetWorkspaceId);
@@ -1396,6 +1691,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					custodianRuntimeProcessInstanceId: null,
 					createdLocalBranchName: null,
 					sessionImport: null,
+					sideStoreImport: null,
+					sourceRelationNeighborhoodSnapshotState: null,
+					copyAsIndependentTaskRequest: null,
+					claimInitiatorLedgerActorEnvelope: ledgerActorEnvelope,
+					sourceTaskCreationOrigin: null,
+					creationOriginImportEventRecordedAtEpochMs: null,
 				};
 				// 第一次发送之前先落盘 claimId 与预留的任务号。
 				await mutatePeerTaskClaimRecord(claimId, () => ({ next: record, result: undefined }));
@@ -1452,6 +1753,50 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 
 	// 来源永久不可用、又已经向它提交过（或物化之后再也联系不上）时，本机用户唯一的出路：把已物化、被围栏的卡转成
 	// 独立的可执行卡。没有来源的迁出证据，来源那张卡可能还在甚至还在跑，所以须明确授权，卡上留醒目标记，认领不算激活。
+	// 复制的实际执行。复制决定先落盘（copyAsIndependentTaskRequest），这里可以从任何中断处重做：会话与附属存储的导入
+	// 各自幂等，写卡与记阶段都是覆盖写。作业见到复制决定就只做这一件事，不再继续认领（不会再发 commit）。
+	const completeCopyAsIndependentTask = async (record: PeerTaskClaimRecord): Promise<PeerTaskClaimRecord | null> => {
+		const request = record.copyAsIndependentTaskRequest;
+		if (!request) return record;
+		if (record.targetTaskIncarnationCreatedAtEpochMs === null) throw new Error("认领记录缺少本机卡的代次。");
+		// 来源永久不可用时这是唯一的出路，所以复制同样带上会话与附属存储（与激活同一套导入）。
+		const withContent = await importSideStoresBeforeActivation(await importSessionsBeforeActivation(record));
+		await writeTaskCardPeerInstanceOwnershipTransfer({
+			workspaceId: record.target.workspaceId,
+			workspacePath: record.target.workspacePath,
+			taskId: record.reservedTargetTaskId,
+			taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+			expectedClaimIdBeforeWrite: record.claimId,
+			nextTransfer: {
+				role: "copied_from_peer_instance_without_release_evidence",
+				claimId: record.claimId,
+				sourcePeerInstance: record.sourcePeerInstance,
+				sourceTask: record.sourceTask,
+				claimInitiator: record.claimInitiator,
+				copiedAtEpochMs: request.requestedAtEpochMs,
+				lastChangedAtEpochMs: now(),
+				...(withContent.sessionImport
+					? { mainSessionContinuation: withContent.sessionImport.mainSessionContinuation }
+					: {}),
+			},
+			intent: intentFor("peer_instance_task_claim_copied_without_source_release_evidence"),
+		});
+		const copied = await update(record.claimId, () => ({
+			phase: "copied_as_independent_task",
+			outcome: {
+				code: "copied_without_source_release_evidence",
+				message: `用户授权复制为独立新任务（${request.authorization.sourceReference}）：「${request.authorization.userQuote}」。来源上的卡没有迁出证据，可能仍在。`,
+			},
+			lastError: null,
+			custodianRuntimeProcessInstanceId: null,
+		}));
+		broadcastTarget(record);
+		await removePeerTaskClaimMaterial(record.claimId).catch(() => undefined);
+		// 复制出来的卡的创始来源同样是来源卡的（与 10d58 约定：复制也写导入事件）。
+		if (copied) await settleCreationOriginImport(copied).catch(() => undefined);
+		return copied;
+	};
+
 	const copyAsIndependentTask = async (
 		claimId: string,
 		authorization: { userQuote: string; sourceReference: string },
@@ -1459,6 +1804,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		await withClaimMutex(claimId, async () => {
 			const record = await readPeerTaskClaimRecord(claimId);
 			if (!record) return { copied: false, message: "没有这条认领。", record: null };
+			if (record.phase === "copied_as_independent_task")
+				return { copied: true, message: "已经复制为本机的独立任务。", record };
 			if (record.phase !== "materialized" && record.phase !== "commit_sent")
 				return {
 					copied: false,
@@ -1467,42 +1814,34 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				};
 			if (record.targetTaskIncarnationCreatedAtEpochMs === null)
 				return { copied: false, message: "认领记录缺少本机卡的代次。", record };
-			await writeTaskCardPeerInstanceOwnershipTransfer({
-				workspaceId: record.target.workspaceId,
-				workspacePath: record.target.workspacePath,
-				taskId: record.reservedTargetTaskId,
-				taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
-				expectedClaimIdBeforeWrite: record.claimId,
-				nextTransfer: {
-					role: "copied_from_peer_instance_without_release_evidence",
-					claimId: record.claimId,
-					sourcePeerInstance: record.sourcePeerInstance,
-					sourceTask: record.sourceTask,
-					claimInitiator: record.claimInitiator,
-					copiedAtEpochMs: now(),
-					lastChangedAtEpochMs: now(),
-				},
-				intent: intentFor("peer_instance_task_claim_copied_without_source_release_evidence"),
-			});
-			const copied = await update(claimId, () => ({
-				phase: "copied_as_independent_task",
-				outcome: {
-					code: "copied_without_source_release_evidence",
-					message: `用户授权复制为独立新任务（${authorization.sourceReference}）：「${authorization.userQuote}」。来源上的卡没有迁出证据，可能仍在。`,
-				},
-				lastError: null,
-				custodianRuntimeProcessInstanceId: null,
-			}));
-			broadcastTarget(record);
-			await removePeerTaskClaimMaterial(claimId).catch(() => undefined);
-			return { copied: true, message: "已复制为本机的独立任务；来源上的卡不受影响。", record: copied };
+			const requested = record.copyAsIndependentTaskRequest
+				? record
+				: ((await update(claimId, () => ({
+						copyAsIndependentTaskRequest: { requestedAtEpochMs: now(), authorization },
+					}))) ?? record);
+			try {
+				const copied = await completeCopyAsIndependentTask(requested);
+				return { copied: true, message: "已复制为本机的独立任务；来源上的卡不受影响。", record: copied };
+			} catch (error) {
+				// 决定已经落盘：作业接着做完，不会回到正常认领。
+				startJob(claimId);
+				return {
+					copied: false,
+					message: `已记下复制决定，复制途中出错，后台会接着做完：${error instanceof Error ? error.message : String(error)}`,
+					record: await readPeerTaskClaimRecord(claimId),
+				};
+			}
 		});
 
 	const recoverPending = async () => {
 		for (const record of await listPeerTaskClaimRecords()) {
 			if (!isPeerTaskClaimRecordSettled(record)) startJob(record.claimId);
-			else if (record.phase === "active" && record.sourceAcknowledgedAtEpochMs === null)
-				void acknowledgeSource(record);
+			else {
+				if (record.phase === "active" || record.phase === "copied_as_independent_task")
+					void settleCreationOriginImport(record).catch(() => undefined);
+				if (record.phase === "active" && record.sourceAcknowledgedAtEpochMs === null)
+					void acknowledgeSource(record);
+			}
 		}
 	};
 

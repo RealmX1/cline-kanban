@@ -269,6 +269,62 @@ describe(
 			owning.repository.runGit(["add", "staged.txt"], { workingDirectoryPath: sourceWorktree });
 			await writeFile(join(sourceWorktree, "untracked.txt"), "未跟踪的新文件\n");
 
+			// 附属存储：任务作用域的 prompt、部署后验证定义、可视化，认领后都应在本机卡上。
+			await owning.trpcMutation(
+				"runtime.mutateWorkspacePromptLibrary",
+				{
+					mutation: {
+						kind: "upsert_prompt",
+						promptId: "8f9a0b1c-2d3e-4f50-8a61-728394a5b6c7",
+						text: "迁移带过来的草稿",
+						scope: "task",
+						taskId,
+					},
+				},
+				SHARED_PROJECT_DIRECTORY_NAME,
+			);
+			const sideStoreFixtureDirectory = join(owning.isolatedHomeDirectoryPath, "side-store-fixture");
+			await mkdir(sideStoreFixtureDirectory, { recursive: true });
+			const definitionFile = join(sideStoreFixtureDirectory, "verification.json");
+			await writeFile(
+				definitionFile,
+				JSON.stringify({
+					kind: "guided_manual",
+					label: "迁移后看一眼",
+					cleanup: { mode: "retain", assetsDir: null, manualSteps: [] },
+				}),
+			);
+			const registered = await owning.cli(
+				"verification",
+				"register",
+				"--task-id",
+				taskId,
+				"--definition-file",
+				definitionFile,
+				"--project-path",
+				owning.repository.repositoryPath,
+			);
+			expect(registered.exitCode, JSON.stringify(registered.json)).toBe(0);
+			const htmlFile = join(sideStoreFixtureDirectory, "chart.html");
+			await writeFile(htmlFile, "<!doctype html><html><head></head><body>迁移图正文</body></html>");
+			const published = await owning.cli(
+				"task",
+				"visualization",
+				"publish",
+				"--task-id",
+				taskId,
+				"--project-path",
+				owning.repository.repositoryPath,
+				"--source-html-file",
+				htmlFile,
+				"--title",
+				"迁移图",
+				"--visualization-artifact-key",
+				"claim-chart",
+				"--no-preview",
+			);
+			expect(published.json.ok, JSON.stringify(published.json)).toBe(true);
+
 			const { owningInstanceId } = await pairWithOperateGrant(owning, accessor);
 			const claimArgs = [
 				"task",
@@ -311,6 +367,76 @@ describe(
 			expect(targetStatus).toContain("A  staged.txt");
 			expect(targetStatus).toContain(" M initial.txt");
 			expect(targetStatus).toContain("?? untracked.txt");
+
+			// 附属存储都到了本机卡上（按本机卡改写了归属）。
+			const library = (await accessor.trpcQuery(
+				"runtime.getWorkspacePromptLibrary",
+				{},
+				SHARED_PROJECT_DIRECTORY_NAME,
+			)) as { library: { taskScopedPromptsByTaskId: Record<string, Array<{ text: string }>> } };
+			expect(library.library.taskScopedPromptsByTaskId[targetTaskId]?.map((entry) => entry.text)).toEqual([
+				"迁移带过来的草稿",
+			]);
+			const verifications = await accessor.cli(
+				"verification",
+				"list",
+				"--task-id",
+				targetTaskId,
+				"--project-path",
+				accessor.repository.repositoryPath,
+			);
+			expect(JSON.stringify(verifications.json)).toContain("迁移后看一眼");
+			const visualizations = await accessor.cli(
+				"task",
+				"visualization",
+				"list",
+				"--task-id",
+				targetTaskId,
+				"--project-path",
+				accessor.repository.repositoryPath,
+			);
+			expect(visualizations.json.ok, JSON.stringify(visualizations.json)).toBe(true);
+			expect(JSON.stringify(visualizations.json)).toContain("迁移图");
+			const claimStatus = await accessor.cli("task", "claim-status");
+			expect(JSON.stringify(claimStatus.json)).not.toContain("side_store_not_imported");
+			// 来源卡在冻结那一刻的关系邻域作为只读快照另存了一份（记录里只记状态，不随 claim-status 输出）。
+			const statusRecord = (
+				claimStatus.json.claims as Array<{
+					claimId: string;
+					sourceRelationNeighborhoodSnapshotState: string | null;
+				}>
+			).find((candidate) => candidate.claimId === claim?.claimId);
+			expect(statusRecord?.sourceRelationNeighborhoodSnapshotState).toBe("stored");
+
+			// 创始来源随认领导入（后台写账本，不阻塞激活）：取自来源卡，迁移来历记一条「自来源实例认领」。
+			let importedCreationOrigin: Record<string, unknown> | null = null;
+			for (let attempt = 0; attempt < 40 && !importedCreationOrigin; attempt += 1) {
+				const got = await accessor.cli(
+					"task",
+					"get",
+					"--project-path",
+					accessor.repository.repositoryPath,
+					"--task-id",
+					targetTaskId,
+				);
+				const origin = (got.json.taskCreationOrigin ?? null) as Record<string, unknown> | null;
+				if (origin?.creationOriginSource === "imported_from_source_kanban_instance_at_claim")
+					importedCreationOrigin = origin;
+				else await new Promise((resolve) => setTimeout(resolve, 500));
+			}
+			expect(importedCreationOrigin, "认领来的卡应导入来源卡的创始来源").not.toBeNull();
+			expect(importedCreationOrigin?.recordState).toBe("recorded");
+			expect(importedCreationOrigin?.migrationHistory).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						migrationKind: "claimed_from_other_kanban_instance",
+						sourceKanbanBoardCard: expect.objectContaining({
+							owningPersistentKanbanInstanceId: owningInstanceId,
+							workUnitInOwningKanbanInstanceNamespace: expect.objectContaining({ taskId }),
+						}),
+					}),
+				]),
+			);
 
 			// 来源卡变为已迁出，拒绝再启动。
 			const sourceCard = await readBoardCard(owning, taskId);

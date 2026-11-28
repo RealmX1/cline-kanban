@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -393,6 +393,149 @@ export class TaskVisualizationArtifactStore {
 				lock: null,
 			});
 			return { artifact, isNewRevision: true, wasSupersededByNewerPublication: false };
+		});
+	}
+
+	// 跨实例认领（ad16b）：把来源卡名下全部已发布修订导入本机卡。修订内容原样保留，只改归属：
+	// workspace、任务、会话与仓库路径换成本机的；入口 HTML 带任务署名时按本机卡重写署名，revisionId 随内容重算。
+	// 待处理的预览请求不带（那是来源浏览器页的投递状态）。本机卡已有同一个可视化（重放）时整条跳过。
+	async importPublishedRevisionsFromPeerInstanceClaim(input: {
+		workspaceId: string;
+		workspaceRepositoryPath: string;
+		taskId: string;
+		// 解包后的来源任务目录：<可视化 id>/published-revisions/<修订 id>/{files/…, publication.json, artifact.json}。
+		sourceTaskStorageDirectoryPath: string;
+		latestSourceArtifacts: readonly TaskVisualizationArtifact[];
+		mapSessionId: (sourceSessionId: string) => string | null;
+	}): Promise<{ importedArtifactCount: number }> {
+		const registryPath = this.registryPath(input.workspaceId, input.taskId);
+		await mkdir(dirname(registryPath), { recursive: true, mode: 0o700 });
+		return await lockedFileSystem.withLock({ path: registryPath }, async () => {
+			const registry = await this.readRegistry(input.workspaceId, input.taskId);
+			const presentArtifactIds = new Set(registry.artifacts.map((artifact) => artifact.visualizationArtifactId));
+			const importedLatest: TaskVisualizationArtifact[] = [];
+			for (const latest of input.latestSourceArtifacts) {
+				const artifactId = taskVisualizationArtifactSchema.parse(latest).visualizationArtifactId;
+				if (presentArtifactIds.has(artifactId)) continue;
+				const revisionsDirectory = join(input.sourceTaskStorageDirectoryPath, artifactId, "published-revisions");
+				const revisionIds = await readdir(revisionsDirectory).catch(() => [] as string[]);
+				let latestTargetArtifact: TaskVisualizationArtifact | null = null;
+				for (const sourceRevisionId of revisionIds) {
+					const sourceRevisionDirectory = join(revisionsDirectory, sourceRevisionId);
+					const sourcePublication = stagedTaskVisualizationPublicationSchema.parse(
+						JSON.parse(await readFile(join(sourceRevisionDirectory, "publication.json"), "utf8")),
+					);
+					const sourceArtifact = taskVisualizationArtifactSchema.parse(
+						JSON.parse(await readFile(join(sourceRevisionDirectory, "artifact.json"), "utf8")),
+					);
+					if (
+						sourcePublication.visualizationArtifactId !== artifactId ||
+						sourceArtifact.visualizationArtifactId !== artifactId ||
+						sourceArtifact.revisionId !== sourceRevisionId
+					)
+						throw new Error("可视化修订的归属与目录不符。");
+					const contents = new Map<string, Buffer>();
+					for (const file of sourcePublication.files) {
+						const content = await readFile(
+							join(sourceRevisionDirectory, "files", ...file.bundleRelativePath.split("/")),
+						);
+						if (content.length !== file.sizeBytes || hashTaskVisualizationIdentity(content) !== file.sha256)
+							throw new Error(`可视化资源校验失败：${file.bundleRelativePath}`);
+						contents.set(file.bundleRelativePath, content);
+					}
+					const entryContent = contents.get(sourcePublication.entryHtmlRelativePath);
+					if (!entryContent) throw new Error("可视化修订缺少入口 HTML。");
+					// 来源发布时加过署名才重写；没加过的保持原样（不凭空加署名）。
+					if (sourcePublication.taskTitleAtPublication !== undefined)
+						contents.set(
+							sourcePublication.entryHtmlRelativePath,
+							Buffer.from(
+								renderHtmlWithTaskAttribution(entryContent.toString("utf8"), {
+									workspaceId: input.workspaceId,
+									taskId: input.taskId,
+									taskTitle: sourcePublication.taskTitleAtPublication,
+								}),
+							),
+						);
+					const files = sourcePublication.files.map((file) => {
+						const content = contents.get(file.bundleRelativePath) ?? Buffer.alloc(0);
+						return { ...file, sha256: hashTaskVisualizationIdentity(content), sizeBytes: content.length };
+					});
+					const revisionId = hashTaskVisualizationIdentity(
+						JSON.stringify({ entryHtmlRelativePath: sourcePublication.entryHtmlRelativePath, files }),
+					);
+					const sourceConversationSessionId = sourcePublication.sourceConversationSessionId
+						? input.mapSessionId(sourcePublication.sourceConversationSessionId)
+						: null;
+					const publication: StagedTaskVisualizationPublication = {
+						...sourcePublication,
+						workspaceId: input.workspaceId,
+						workspaceRepositoryPath: resolve(input.workspaceRepositoryPath),
+						taskId: input.taskId,
+						revisionId,
+						sourceConversationSessionId,
+						files,
+					};
+					const artifact: TaskVisualizationArtifact = {
+						...sourceArtifact,
+						workspaceId: input.workspaceId,
+						taskId: input.taskId,
+						revisionId,
+						sourceConversationSessionId,
+					};
+					const revisionDirectory = this.revisionDirectory(artifact);
+					const acceptingDirectory = `${revisionDirectory}.being-imported`;
+					await rm(acceptingDirectory, { recursive: true, force: true });
+					await mkdir(join(acceptingDirectory, "files"), { recursive: true, mode: 0o700 });
+					try {
+						for (const file of files) {
+							const destination = join(acceptingDirectory, "files", ...file.bundleRelativePath.split("/"));
+							await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+							await writeFile(destination, contents.get(file.bundleRelativePath) ?? Buffer.alloc(0), {
+								mode: 0o600,
+							});
+						}
+						await lockedFileSystem.writeJsonFileAtomic(
+							join(acceptingDirectory, "publication.json"),
+							publication,
+							{
+								lock: null,
+							},
+						);
+						await lockedFileSystem.writeJsonFileAtomic(join(acceptingDirectory, "artifact.json"), artifact, {
+							lock: null,
+						});
+						try {
+							await rename(acceptingDirectory, revisionDirectory);
+						} catch (error) {
+							if (!["ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+						}
+					} finally {
+						await rm(acceptingDirectory, { recursive: true, force: true });
+					}
+					if (sourceRevisionId === latest.revisionId) latestTargetArtifact = artifact;
+				}
+				if (!latestTargetArtifact) continue;
+				// 登记表里的最新条目才是当前版本：同样内容再发布时修订目录沿用第一次的（版本号与发布时间也是那次的），
+				// 版本号、发布时间与标题以登记表为准，只把归属与修订号换成本机的。
+				importedLatest.push({
+					...latest,
+					workspaceId: input.workspaceId,
+					taskId: input.taskId,
+					revisionId: latestTargetArtifact.revisionId,
+					sourceConversationSessionId: latestTargetArtifact.sourceConversationSessionId,
+				});
+			}
+			if (importedLatest.length)
+				await lockedFileSystem.writeJsonFileAtomic(
+					registryPath,
+					taskVisualizationRegistrySchema.parse({
+						...registry,
+						artifacts: [...importedLatest, ...registry.artifacts],
+					}),
+					{ lock: null },
+				);
+			return { importedArtifactCount: importedLatest.length };
 		});
 	}
 
