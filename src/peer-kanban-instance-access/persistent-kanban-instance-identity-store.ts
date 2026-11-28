@@ -75,6 +75,7 @@ const settingsDocumentSchema = z.object({
 
 const DEFAULT_LOCAL_SETTINGS: PeerKanbanInstanceAccessLocalSettings = {
 	acceptsNewTasksFromPeerInstances: false,
+	releasesTasksToPeerInstances: false,
 	ingressListener: null,
 };
 

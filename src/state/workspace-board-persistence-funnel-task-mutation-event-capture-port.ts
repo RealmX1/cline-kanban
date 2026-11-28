@@ -91,6 +91,8 @@ export interface WorkspaceBoardPersistenceFunnelTaskMutationEventCapture {
 	// 分配即占位；漏斗在锁内只接受「分配给本 workspace 且未用过」的 id。
 	allocateTaskIdUniqueAgainstGlobalTaskIdentityRegistry(input: {
 		requestingWorkspaceId: string | null;
+		// 优先尝试的候选（例如跨实例认领时沿用来源的任务号）；都被占用时照常随机分配。
+		preferredTaskIds?: readonly string[];
 	}): Promise<string>;
 	// 只写 sessions 的身份落盘路径（不经两阶段批次）：落盘之后，仅当原生身份真的变了才追加一条族 2 观测，不阻塞调用方。
 	// 同一身份的新确认也会落盘（推进时间水位），所以必须带上落盘前的身份由实现判定，不能落盘一次就记一条。
@@ -120,6 +122,7 @@ export function getRegisteredWorkspaceBoardPersistenceFunnelTaskMutationEventCap
 // 会在 runtime 下一次漏斗通过时被检出并登记。
 export async function allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable(input: {
 	requestingWorkspaceId: string;
+	preferredTaskIds?: readonly string[];
 }): Promise<string | null> {
 	const capture = registeredWorkspaceBoardPersistenceFunnelTaskMutationEventCapture;
 	if (!capture) {
@@ -127,6 +130,7 @@ export async function allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAv
 	}
 	return await capture.allocateTaskIdUniqueAgainstGlobalTaskIdentityRegistry({
 		requestingWorkspaceId: input.requestingWorkspaceId,
+		...(input.preferredTaskIds?.length ? { preferredTaskIds: input.preferredTaskIds } : {}),
 	});
 }
 

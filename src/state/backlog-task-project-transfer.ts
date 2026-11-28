@@ -11,6 +11,7 @@ import {
 	type KanbanActor,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { readTaskIndexingSupportJsonFile } from "../task-indexing-support/task-indexing-support-storage";
 import { hasRemovedTaskFromDuplicateProjectConsolidation } from "./duplicate-project-consolidation-status";
@@ -309,6 +310,8 @@ export async function transferNeverStartedBacklogTaskToProject(
 					(entry) => entry.id === request.taskId && entry.createdAt === request.taskIncarnationCreatedAtEpochMs,
 				);
 			if (!card) throw new Error("只能迁移身份一致且从未启动的 Backlog 任务。");
+			const peerInstanceOwnershipTransferBlock = resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card);
+			if (peerInstanceOwnershipTransferBlock) throw new Error(peerInstanceOwnershipTransferBlock.message);
 			if (await pathExists(join(getTaskWorktreesHomePath(), request.taskId)))
 				throw new Error("任务已有工作树资源，保留原卡；请先核对其启动历史。");
 			const target = await loadWorkspaceContextById(request.targetWorkspaceId);

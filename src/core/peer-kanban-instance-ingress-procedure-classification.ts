@@ -6,9 +6,11 @@ import {
 // 对端入口允许来访实例调用的 tRPC procedure 清单。**默认拒绝**：不在表里的 procedure 对来访实例一律不可用，
 // 聚合方也不会转发它——所以新增 procedure 时忘了登记只会让它在远端项目上不可用，不会漏权限。
 //
-// 两种作用域：
+// 三种作用域：
 // - workspace：带着限定项目 ID 的请求由聚合方转发到所属实例（浏览器与 CLI 的常规路径）。
 // - instance：只由聚合方自己发起（握手、目录扇出），不接受浏览器带限定 ID 转发。
+// - peer_runtime_direct：项目级，但只由来访实例的 runtime 作业直接调用（跨实例认领），聚合方永不转发。
+//   这样来访实例上的本地客户端（浏览器、CLI）无法绕过本机的持久认领作业直接调所属实例的认领写接口。
 //
 // 永远不进这张表的类别（实例级管理，继续走既有管理渠道）：全局配置写入、部署、runtime 重启/停止、项目登记与删除、
 // 永久删卡、runCommand / shell 终端 / openFile、hook ingest、grant 与对端管理、整板 saveState、
@@ -19,7 +21,7 @@ import {
 //（operate）本身也能间接执行命令，所以 operate 与 act_as_user 的差别是「agent 能否看到操作来自别的设备」，
 // 不是硬安全边界。
 
-export type PeerKanbanInstanceIngressProcedureScope = "workspace" | "instance";
+export type PeerKanbanInstanceIngressProcedureScope = "workspace" | "instance" | "peer_runtime_direct";
 
 export interface PeerKanbanInstanceIngressProcedureClassification {
 	minimumPermissionLevel: PeerKanbanInstanceAccessPermissionLevel;
@@ -30,6 +32,8 @@ const read = (scope: PeerKanbanInstanceIngressProcedureScope = "workspace") =>
 	({ minimumPermissionLevel: "read", scope }) as const;
 const operate = () => ({ minimumPermissionLevel: "operate", scope: "workspace" }) as const;
 const actAsUser = () => ({ minimumPermissionLevel: "act_as_user", scope: "workspace" }) as const;
+const peerRuntimeDirect = (minimumPermissionLevel: PeerKanbanInstanceAccessPermissionLevel) =>
+	({ minimumPermissionLevel, scope: "peer_runtime_direct" }) as const;
 
 export const PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH = "peerInstanceAccess.handshakeWithOwningInstance";
 
@@ -141,6 +145,16 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.reconcileAgentRaisedPendingUserDecisionAnswerDelivery": actAsUser(),
 	"runtime.confirmAgentRaisedPendingUserDecisionAnswerHandled": actAsUser(),
 	"runtime.resolveTaskAgentUserDecision": actAsUser(),
+
+	// ── 跨实例认领（所属实例侧迁出）：只由来访实例的 runtime 认领作业直接调用，聚合方不转发 ──────────
+	// 写接口另受所属实例「允许认领」开关约束（只管新请求，判断在查过已有记录之后）。读材料只给发起认领的 grant。
+	"taskPeerRelease.preview": peerRuntimeDirect("read"),
+	"taskPeerRelease.getStatus": peerRuntimeDirect("read"),
+	"taskPeerRelease.request": peerRuntimeDirect("operate"),
+	"taskPeerRelease.readMaterialBlob": peerRuntimeDirect("operate"),
+	"taskPeerRelease.commit": peerRuntimeDirect("operate"),
+	"taskPeerRelease.acknowledge": peerRuntimeDirect("operate"),
+	"taskPeerRelease.cancel": peerRuntimeDirect("operate"),
 };
 
 export function resolvePeerKanbanInstanceIngressProcedureClassification(
@@ -179,7 +193,7 @@ export function decidePeerKanbanInstanceIngressProcedureAccess(
 	return { allowed: true, classification };
 }
 
-// 聚合方：带限定项目 ID 的请求里，这个 procedure 能否转发到所属实例。
+// 聚合方：带限定项目 ID 的请求里，这个 procedure 能否转发到所属实例。instance 与 peer_runtime_direct 都不转发。
 export function isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(procedurePath: string): boolean {
 	return resolvePeerKanbanInstanceIngressProcedureClassification(procedurePath)?.scope === "workspace";
 }

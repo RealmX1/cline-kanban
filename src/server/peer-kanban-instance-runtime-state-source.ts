@@ -73,6 +73,7 @@ function toProjectSummaries(catalog: PeerKanbanInstanceProjectCatalog): RuntimeP
 		grantedPermissionLevel: catalog.owningInstanceAdvertisedAccess?.grantedPermissionLevel ?? null,
 		acceptsNewTasksFromPeerInstances:
 			catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
+		releasesTasksToPeerInstances: catalog.owningInstanceAdvertisedAccess?.releasesTasksToPeerInstances ?? null,
 		peerProtocolVersionCompatible: catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
 	};
 	return catalog.projects.map((project) => ({

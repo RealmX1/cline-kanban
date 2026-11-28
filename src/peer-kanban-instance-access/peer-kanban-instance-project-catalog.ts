@@ -146,6 +146,7 @@ export async function readPeerKanbanInstanceProjectCatalog(
 				? {
 						grantedPermissionLevel: handshakeResponse.grantedPermissionLevel,
 						acceptsNewTasksFromPeerInstances: handshakeResponse.acceptsNewTasksFromPeerInstances,
+						releasesTasksToPeerInstances: handshakeResponse.releasesTasksToPeerInstances,
 						peerProtocolVersionCompatible:
 							resolvePeerKanbanInstanceCompatibility(handshakeResponse) === "compatible",
 					}

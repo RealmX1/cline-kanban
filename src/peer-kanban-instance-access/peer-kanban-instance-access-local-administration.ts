@@ -104,6 +104,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		grantId: bound.grant.grantId,
 		grantedPermissionLevel: bound.grant.permissionLevel,
 		acceptsNewTasksFromPeerInstances: local.settings.acceptsNewTasksFromPeerInstances,
+		releasesTasksToPeerInstances: local.settings.releasesTasksToPeerInstances,
 	};
 }
 

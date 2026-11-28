@@ -43,6 +43,7 @@ import {
 	saveWorkspaceState,
 	WorkspaceStateConflictError,
 } from "../state/workspace-state";
+import { readTaskExecutionFenceOfSession } from "../state/workspace-task-execution-fence-registries";
 import {
 	beginTaskClosureAutomaticSideEffect,
 	completeTaskClosureAutomaticSideEffect,
@@ -367,6 +368,9 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				const taskScope = normalizeOptionalTaskWorkspaceScopeInput(input);
 				let discardCwd = workspaceScope.workspacePath;
 				if (taskScope) {
+					// 迁出冻结后的工作树就是交给认领方的材料；认领方在激活前由认领作业独占工作树。
+					const fence = readTaskExecutionFenceOfSession(workspaceScope.workspaceId, taskScope.taskId);
+					if (fence) throw new Error(fence.message);
 					discardCwd = await resolveTaskCwd({
 						cwd: workspaceScope.workspacePath,
 						taskId: taskScope.taskId,
@@ -444,6 +448,9 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 		},
 		ensureWorktree: async (workspaceScope, input) => {
 			const body = parseWorktreeEnsureRequest(input);
+			// 认领方的工作树由认领作业直接物化（不经这个接口）；迁出方与已迁出的卡不再准备工作树。
+			const fence = readTaskExecutionFenceOfSession(workspaceScope.workspaceId, body.taskId);
+			if (fence) return { ok: false, path: null, baseRef: body.baseRef, baseCommit: null, error: fence.message };
 			const ensureRequestReceivedAt = Date.now();
 			const ensured = await measureTaskSessionStartupPhase(
 				{
@@ -481,6 +488,10 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 		},
 		deleteWorktree: async (workspaceScope, input) => {
 			const body = parseWorktreeDeleteRequest(input);
+			// 被围栏的卡一律不单独删工作树：迁出中与等待来源确认的卡还在迁移；已迁出的墓碑卡的工作树与 refs
+			// 随卡保留（I4），永久删除那张卡时一并清理。
+			const fence = readTaskExecutionFenceOfSession(workspaceScope.workspaceId, body.taskId);
+			if (fence) return { ok: false, removed: false, error: fence.message };
 			return await withTaskClosureLifecycleLocks(workspaceScope.workspaceId, [body.taskId], async () => {
 				// 删除目录前尽力落最后一份 Git 状态快照。Done-stage guard 属独立任务；这里的
 				// provenance 采集失败不得把既有 worktree cleanup 变成破坏性行为变化。

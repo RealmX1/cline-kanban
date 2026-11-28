@@ -66,6 +66,8 @@ export interface QueuedTaskPromptDispatchEligibilityInput {
 	// 做这次判定的 runtime 进程实例。给了就启用托管门：条目由**别的**实例托管时，本实例不发它。
 	// 不给（纯投影 / 旧调用方）时不启用——托管判定只有持有进程身份的一方做得了。
 	thisRuntimeProcessInstanceId?: string | null;
+	// 任务此刻是否在跨实例认领的执行围栏里（同步登记读出，见 task-peer-instance-ownership-transfer-execution-gate.ts）。
+	isTaskExecutionFencedByPeerInstanceOwnershipTransfer?: boolean;
 }
 
 // 返回 null = 此刻可以出队。返回枚举值 = 被这条挡住了。
@@ -88,6 +90,12 @@ export function resolveQueuedPromptDispatchBlockReason(
 		custodianRuntimeProcessInstanceId !== input.thisRuntimeProcessInstanceId
 	) {
 		return "queued_under_another_live_kanban_runtime_instance";
+	}
+
+	// 跨实例认领围栏：执行归属正在（或已经）转到别的实例，任何消息都不该再进这里的会话。排在会话状态类原因之前，
+	// 因为它不会随会话状态解除，只有迁出被取消或认领激活才会解除。
+	if (input.isTaskExecutionFencedByPeerInstanceOwnershipTransfer) {
+		return "task_execution_fenced_by_peer_instance_ownership_transfer";
 	}
 
 	// 0. kanban 重启跨过来、人还没在重启后看见过。

@@ -34,6 +34,7 @@ import {
 	projectTaskConversationSessionsForMainSessionBinding,
 } from "../core/task-main-conversation-session-binding";
 import { preserveTaskNameVersionsAgainstIncomingBoardSnapshot } from "../core/task-name-version";
+import { preservePersistedTaskPeerInstanceOwnershipTransferAgainstIncomingBoardSnapshot } from "../core/task-peer-instance-ownership-transfer-board-snapshot-guard";
 import { preservePersistedTaskShelvingAgainstIncomingBoardSnapshot } from "../core/task-shelving-state";
 import { preservePersistedTaskStickerEntriesAgainstIncomingBoardSnapshot } from "../core/task-sticker-entry-mutation";
 import {
@@ -1347,9 +1348,13 @@ export async function saveWorkspaceState(
 			true,
 		);
 		// 先恢复 runtime 拥有的搁置事实，避免客户端伪造 isShelved 阻挡后续 Stage 回滚。
+		// 跨实例认领状态同理：被围栏的卡整张冻结，字段只由专用卡片动作写入。
 		const incomingBoardWithPersistedTaskShelvingState = preservePersistedTaskShelvingAgainstIncomingBoardSnapshot(
 			persistedBoard,
-			parsedPayload.board,
+			preservePersistedTaskPeerInstanceOwnershipTransferAgainstIncomingBoardSnapshot(
+				persistedBoard,
+				parsedPayload.board,
+			),
 		);
 		const boardWithoutStartedTasksReenteringBacklog =
 			reconcileIncomingBoardToPreventStartedTasksFromReenteringBacklog(

@@ -39,6 +39,7 @@ import {
 	runtimeTaskAgentPermissionModeSchema,
 	runtimeTaskAgentSessionInitializationSchema,
 	runtimeTaskConversationModeSchema,
+	runtimeTaskPeerInstanceOwnershipTransferSchema,
 	runtimeTaskStickerEntrySchema,
 	taskClosureOperationProgressSchema,
 	taskClosureRecordSchema,
@@ -286,6 +287,7 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	taskStickerDeletedEntryIds: true,
 	pinnedToTaskPinboardAt: true,
 	taskShelvingState: true,
+	taskPeerInstanceOwnershipTransfer: true,
 	taskClosureSummary: true,
 	taskClosureOperationProgress: true,
 	taskPinboardPinReason: true,
@@ -498,6 +500,13 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 						isShelved: card.taskShelvingState.isShelved,
 						lastChangedAt: card.taskShelvingState.lastChangedAt,
 					},
+				}
+			: {}),
+		...(runtimeTaskPeerInstanceOwnershipTransferSchema.safeParse(card.taskPeerInstanceOwnershipTransfer).success
+			? {
+					taskPeerInstanceOwnershipTransfer: runtimeTaskPeerInstanceOwnershipTransferSchema.parse(
+						card.taskPeerInstanceOwnershipTransfer,
+					),
 				}
 			: {}),
 		...(taskPinboardPinReason !== undefined ? { taskPinboardPinReason } : {}),

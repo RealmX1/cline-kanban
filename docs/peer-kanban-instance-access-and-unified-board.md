@@ -225,7 +225,7 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 - 跨实例的关系投影与徽标；远端任务的关系、PDV、可视化面板。进 Done 仍走所属实例的门禁。
 - `task message-cancel`、`trash`、`delete` 等其余 CLI 子命令的 `--instance`。
 - 把对端的状态流直接接过来（现在是轮询）。
-- 任务执行权移交。
+- 任务执行权移交：由后续的「跨实例认领」承担，见 `docs/peer-kanban-instance-task-claim.md`（统一看板本身仍不移交执行权）。
 - 版本不一致时的细粒度降级：协议号不同时只放行握手与项目目录，不按 procedure 逐个兼容。
 
 ## 验证

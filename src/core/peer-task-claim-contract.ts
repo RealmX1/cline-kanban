@@ -1,0 +1,108 @@
+import { z } from "zod";
+import { interWorkUnitRelationWorkUnitReferenceSchema } from "./inter-work-unit-relation-ledger-event-contract";
+import { persistentKanbanInstanceIdSchema } from "./peer-kanban-instance-access-contract";
+
+// 跨实例认领（peer task claim）：来访实例 B 把所属实例 A 上的任务连同卡片、工作树、会话与执行权迁到 B 继续。
+// 调用只有 B→A 一个方向：B 的 runtime 作业驱动全程，A 只被动应答。全文见 docs/peer-kanban-instance-task-claim.md。
+//
+// 两侧各有一张卡带 `taskPeerInstanceOwnershipTransfer`：
+// - A（迁出方）：role = releasing_to_peer_instance。从 requested 起卡就被围栏，released 之后是已迁出的墓碑卡，
+//   永不再执行；commit 之前中止（所属用户取消、租约过期、撤销 grant）时字段被移除，围栏随之解除。
+// - B（认领方）：role = claimed_from_peer_instance。观察到 A 的 released 之前处于 awaiting_source_release，
+//   同样被围栏；激活后变为 active，此后与普通卡一样执行。
+// 任一时刻至多一张卡有执行资格（I1）。字段只由专用卡片动作写入，整板保存不能改动（见整板保存保护）。
+
+export const PEER_TASK_CLAIM_PROTOCOL_VERSION = 1;
+
+export const peerTaskClaimIdSchema = z.string().uuid();
+
+// 一张卡的一个代次：任务号可能被复用到新代次，所以引用必须带创建时间。
+export const peerInstanceTaskIncarnationReferenceSchema = z
+	.object({
+		workspaceId: z.string().min(1),
+		taskId: z.string().min(1),
+		taskIncarnationCreatedAtEpochMs: z.number().int().nonnegative(),
+	})
+	.strict();
+export type PeerInstanceTaskIncarnationReference = z.infer<typeof peerInstanceTaskIncarnationReferenceSchema>;
+
+// 显示名取本机掌握的名字：A 侧是签发 grant 时绑定的名字，B 侧是配对时给对端起的名字。不用对方自报的名字。
+export const peerInstanceDisplayReferenceSchema = z
+	.object({
+		persistentKanbanInstanceId: persistentKanbanInstanceIdSchema,
+		displayName: z.string().min(1).max(80),
+	})
+	.strict();
+export type PeerInstanceDisplayReference = z.infer<typeof peerInstanceDisplayReferenceSchema>;
+
+export const peerTaskReleasePhaseSchema = z.enum(["requested", "frozen", "released"]);
+export type PeerTaskReleasePhase = z.infer<typeof peerTaskReleasePhaseSchema>;
+
+export const peerTaskClaimArrivalPhaseSchema = z.enum(["awaiting_source_release", "active"]);
+export type PeerTaskClaimArrivalPhase = z.infer<typeof peerTaskClaimArrivalPhaseSchema>;
+
+// 来源上有会话正在跑时怎么办：等它自然回到等待用户输入，或直接打断。
+export const peerTaskReleaseBusyStrategySchema = z.enum(["wait_until_ready", "interrupt"]);
+export type PeerTaskReleaseBusyStrategy = z.infer<typeof peerTaskReleaseBusyStrategySchema>;
+
+// 在 B 上发起认领的是谁：只作迁移来历，不顶替卡片的创始来源。
+export const peerTaskClaimInitiatorSchema = z.discriminatedUnion("initiatorKind", [
+	z.object({ initiatorKind: z.literal("kanban_work_unit"), workUnit: interWorkUnitRelationWorkUnitReferenceSchema }),
+	z.object({ initiatorKind: z.literal("web_ui_user") }),
+	z.object({ initiatorKind: z.literal("unidentified_local_client") }),
+]);
+export type PeerTaskClaimInitiator = z.infer<typeof peerTaskClaimInitiatorSchema>;
+
+export const taskReleasingToPeerInstanceStateSchema = z
+	.object({
+		role: z.literal("releasing_to_peer_instance"),
+		claimId: peerTaskClaimIdSchema,
+		claimingPeerInstance: peerInstanceDisplayReferenceSchema.extend({ grantId: z.string().min(1) }).strict(),
+		phase: peerTaskReleasePhaseSchema,
+		busyStrategy: peerTaskReleaseBusyStrategySchema,
+		requestedAtEpochMs: z.number().int().nonnegative(),
+		lastChangedAtEpochMs: z.number().int().nonnegative(),
+		// released 时由 B 的 commit 报来：迁移后的卡在 B 上的身份，供墓碑卡跳转。
+		claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema.optional(),
+	})
+	.strict();
+
+export const taskClaimedFromPeerInstanceStateSchema = z
+	.object({
+		role: z.literal("claimed_from_peer_instance"),
+		claimId: peerTaskClaimIdSchema,
+		sourcePeerInstance: peerInstanceDisplayReferenceSchema,
+		sourceTask: peerInstanceTaskIncarnationReferenceSchema,
+		phase: peerTaskClaimArrivalPhaseSchema,
+		claimInitiator: peerTaskClaimInitiatorSchema,
+		lastChangedAtEpochMs: z.number().int().nonnegative(),
+	})
+	.strict();
+
+// 来源永久不可用、又没有迁出证据时，本机用户明确选择「复制为独立新任务」后的卡：可以执行，但来源上的那张卡
+// 可能还在（甚至还在跑），两边各自独立。界面据此显示醒目的提示，不当作正常认领完成。
+export const taskCopiedFromPeerInstanceWithoutReleaseEvidenceStateSchema = z
+	.object({
+		role: z.literal("copied_from_peer_instance_without_release_evidence"),
+		claimId: peerTaskClaimIdSchema,
+		sourcePeerInstance: peerInstanceDisplayReferenceSchema,
+		sourceTask: peerInstanceTaskIncarnationReferenceSchema,
+		claimInitiator: peerTaskClaimInitiatorSchema,
+		copiedAtEpochMs: z.number().int().nonnegative(),
+		lastChangedAtEpochMs: z.number().int().nonnegative(),
+	})
+	.strict();
+
+export const runtimeTaskPeerInstanceOwnershipTransferSchema = z.discriminatedUnion("role", [
+	taskReleasingToPeerInstanceStateSchema,
+	taskClaimedFromPeerInstanceStateSchema,
+	taskCopiedFromPeerInstanceWithoutReleaseEvidenceStateSchema,
+]);
+export type RuntimeTaskPeerInstanceOwnershipTransfer = z.infer<typeof runtimeTaskPeerInstanceOwnershipTransferSchema>;
+
+export function isTaskCardMovedOutToPeerInstance(card: {
+	taskPeerInstanceOwnershipTransfer?: RuntimeTaskPeerInstanceOwnershipTransfer;
+}): boolean {
+	const transfer = card.taskPeerInstanceOwnershipTransfer;
+	return transfer?.role === "releasing_to_peer_instance" && transfer.phase === "released";
+}

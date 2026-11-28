@@ -21,6 +21,7 @@ import {
 } from "./backlog-task-description-last-updated-ordering";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "./task-agent-permission-mode";
 import { createUniqueTaskId } from "./task-id";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "./task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "./task-shelving-state";
 import { resolveTaskTitle } from "./task-title";
 
@@ -396,7 +397,12 @@ export function moveTaskToColumn(
 			fromColumnId: null,
 		};
 	}
-	if (found.columnId === targetColumnId || isTaskCardShelved(found.task)) {
+	// 搁置卡与跨实例认领围栏中的卡都不自动移列（迁出中、已迁出、等待来源确认）。
+	if (
+		found.columnId === targetColumnId ||
+		isTaskCardShelved(found.task) ||
+		resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(found.task) !== null
+	) {
 		return {
 			moved: false,
 			board,

@@ -1,4 +1,4 @@
-import { readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	decodePeerKanbanInstancePairingCode,
@@ -60,17 +60,38 @@ describe("持久实例身份与本机设置", () => {
 		expect(new Set(identities.map((identity) => identity.persistentKanbanInstanceId)).size).toBe(1);
 	});
 
-	it("默认不接收新任务、不开对端入口；两项独立更新", async () => {
+	it("默认不接收新任务、不放任务被认领、不开对端入口；各项独立更新", async () => {
 		useIsolatedRuntimeHome();
 		expect(await readPeerKanbanInstanceAccessLocalSettings()).toEqual({
 			acceptsNewTasksFromPeerInstances: false,
+			releasesTasksToPeerInstances: false,
 			ingressListener: null,
 		});
 		await updatePeerKanbanInstanceAccessLocalSettings({ ingressListener: { host: "127.0.0.1", port: 3611 } });
 		expect(await updatePeerKanbanInstanceAccessLocalSettings({ acceptsNewTasksFromPeerInstances: true })).toEqual({
 			acceptsNewTasksFromPeerInstances: true,
+			releasesTasksToPeerInstances: false,
 			ingressListener: { host: "127.0.0.1", port: 3611 },
 		});
+		expect(await updatePeerKanbanInstanceAccessLocalSettings({ releasesTasksToPeerInstances: true })).toEqual({
+			acceptsNewTasksFromPeerInstances: true,
+			releasesTasksToPeerInstances: true,
+			ingressListener: { host: "127.0.0.1", port: 3611 },
+		});
+	});
+
+	it("没有认领开关的旧设置文件按关读取", async () => {
+		useIsolatedRuntimeHome();
+		const path = `${getPeerKanbanInstanceAccessStorageDirectoryPath()}/peer-kanban-instance-access-local-settings.json`;
+		await mkdir(getPeerKanbanInstanceAccessStorageDirectoryPath(), { recursive: true });
+		await writeFile(
+			path,
+			JSON.stringify({
+				schemaVersion: 1,
+				settings: { acceptsNewTasksFromPeerInstances: true, ingressListener: null },
+			}),
+		);
+		expect((await readPeerKanbanInstanceAccessLocalSettings()).releasesTasksToPeerInstances).toBe(false);
 	});
 });
 

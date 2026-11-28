@@ -1,0 +1,364 @@
+import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { RuntimeBoardCard } from "../../../src/core/api-contract";
+import type { PeerTaskReleaseStatus } from "../../../src/core/peer-task-claim-protocol-contract";
+import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { createPeerTaskReleaseService } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-service";
+import { updatePeerKanbanInstanceAccessLocalSettings } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
+import {
+	loadWorkspaceBoardById,
+	loadWorkspaceContext,
+	loadWorkspaceState,
+	mutateWorkspaceState,
+} from "../../../src/state/workspace-state";
+import { getWorkspaceTaskExecutionFenceRegistry } from "../../../src/state/workspace-task-execution-fence-registries";
+import { ensureTaskWorktreeIfDoesntExist } from "../../../src/workspace/task-worktree";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
+function originOf(grantId: string, originPersistentKanbanInstanceId = "bbbbbbbbbbbb"): PeerKanbanInstanceRequestOrigin {
+	return {
+		originPersistentKanbanInstanceId,
+		originKanbanInstanceDisplayName: "M2",
+		peerKanbanInstanceAccessGrantId: grantId,
+		actorAsResolvedByOriginKanbanInstance: null,
+	};
+}
+
+async function scenario(
+	options: {
+		leaseDurationMs?: number;
+		seedTransfer?: RuntimeBoardCard["taskPeerInstanceOwnershipTransfer"];
+		withoutWorktree?: boolean;
+	} = {},
+) {
+	const fixture = createIsolatedGitTestWorkspaceFixture();
+	vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+	vi.stubEnv("USERPROFILE", fixture.isolatedHomeDirectoryPath);
+	const repository = fixture.createNonBareRepository({
+		repositoryDirectoryName: "release-fixture-project",
+		initialBranchName: "main",
+	});
+	await writeFile(join(repository.repositoryPath, "initial.txt"), "迁出服务回归\n");
+	repository.commitAllRepositoryFilesAtDate({
+		message: "建立隔离仓库",
+		authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
+	});
+	await loadWorkspaceState(repository.repositoryPath);
+	const context = await loadWorkspaceContext(repository.repositoryPath);
+	const scope = { workspaceId: context.workspaceId, workspacePath: repository.repositoryPath };
+	await updatePeerKanbanInstanceAccessLocalSettings({ releasesTasksToPeerInstances: true });
+	const taskId = "rel01";
+	const createdAt = 1_000;
+	const card: RuntimeBoardCard = {
+		id: taskId,
+		title: "要迁出的任务",
+		prompt: "正文",
+		startInPlanMode: false,
+		baseRef: "main",
+		createdAt,
+		updatedAt: createdAt,
+		...(options.seedTransfer ? { taskPeerInstanceOwnershipTransfer: options.seedTransfer } : {}),
+	};
+	await mutateWorkspaceState(
+		repository.repositoryPath,
+		buildTaskMutationIntentForKanbanRuntimeSystemComponent("test_seed", "test"),
+		(state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) =>
+					column.id === "in_progress" ? { ...column, cards: [card, ...column.cards] } : column,
+				),
+			},
+			value: undefined,
+		}),
+	);
+	let worktreePath = "";
+	if (!options.withoutWorktree) {
+		const ensured = await ensureTaskWorktreeIfDoesntExist({
+			cwd: repository.repositoryPath,
+			taskId,
+			baseRef: "main",
+		});
+		if (!ensured.ok) throw new Error(ensured.error);
+		worktreePath = ensured.path;
+		await writeFile(join(worktreePath, "initial.txt"), "冻结前改过\n");
+		await writeFile(join(worktreePath, "untracked.txt"), "未跟踪\n");
+	}
+	let nowEpochMs = 10_000;
+	const service = createPeerTaskReleaseService({
+		listTaskSessionSummariesLiveInRuntimeProcessMemory: () => [],
+		stopTaskConversationSession: async () => ({ error: null }),
+		resolveWorkspacePathById: async () => repository.repositoryPath,
+		broadcastRuntimeWorkspaceStateUpdated: () => undefined,
+		warn: () => undefined,
+		freezePollIntervalMs: 10,
+		now: () => nowEpochMs,
+		...(options.leaseDurationMs ? { leaseDurationMs: options.leaseDurationMs } : {}),
+	});
+	const sourceTask = { workspaceId: scope.workspaceId, taskId, taskIncarnationCreatedAtEpochMs: createdAt };
+	const readCard = async () =>
+		(await loadWorkspaceBoardById(scope.workspaceId)).columns
+			.flatMap((column) => column.cards)
+			.find((candidate) => candidate.id === taskId);
+	const waitForPhase = async (grantId: string, claimId: string, phase: string) => {
+		for (let attempt = 0; attempt < 500; attempt += 1) {
+			const status = (await service.getStatus(scope, originOf(grantId), [claimId])).releases[0];
+			if (status?.found && status.phase === phase) return status;
+			await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+		}
+		throw new Error(`等不到阶段 ${phase}`);
+	};
+	const evidenceOf = (status: PeerTaskReleaseStatus) => {
+		if (!status.found || !status.manifest || !status.manifestSha256) throw new Error("没有清单");
+		return {
+			manifestSha256: status.manifestSha256,
+			headCommit: status.manifest.git.headCommit,
+			indexTree: status.manifest.git.indexTree,
+			worktreeTree: status.manifest.git.worktreeTree,
+			verifiedBlobSha256s: status.manifest.blobs.map((blob) => blob.sha256),
+		};
+	};
+	return {
+		scope,
+		service,
+		sourceTask,
+		worktreePath,
+		readCard,
+		waitForPhase,
+		evidenceOf,
+		advanceClock: (ms: number) => {
+			nowEpochMs += ms;
+		},
+	};
+}
+
+describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
+	it("受理即设围栏、冻结出材料；按 claimId 幂等；同一张卡跨 grant 只允许一条进行中的迁出", async () => {
+		const { scope, service, sourceTask, readCard, waitForPhase } = await scenario();
+		const claimId = randomUUID();
+		const item = { claimId, sourceTask, busyStrategy: "interrupt" as const };
+		const accepted = await service.request(scope, originOf("grant-1"), {
+			items: [item],
+			prerequisiteHaveCommits: [],
+		});
+		expect(accepted.results[0]?.outcome).toBe("accepted");
+		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toMatchObject({
+			role: "releasing_to_peer_instance",
+			claimId,
+		});
+		expect(
+			getWorkspaceTaskExecutionFenceRegistry(scope.workspaceId).readTaskExecutionFence(sourceTask.taskId),
+		).not.toBeNull();
+		const frozen = await waitForPhase("grant-1", claimId, "frozen");
+		expect(frozen.found && frozen.manifest?.blobs.map((blob) => blob.kind)).toEqual([
+			"git_bundle",
+			"task_card_snapshot",
+			"task_session_summaries",
+		]);
+		// 应答丢失后原样重发：拿到同一条记录。
+		const replayed = await service.request(scope, originOf("grant-1"), {
+			items: [item],
+			prerequisiteHaveCommits: [],
+		});
+		expect(replayed.results[0]).toMatchObject({ outcome: "accepted", status: { phase: "frozen" } });
+		// 同一 claimId 换一张卡：冲突。
+		const reused = await service.request(scope, originOf("grant-1"), {
+			items: [{ ...item, sourceTask: { ...sourceTask, taskId: "other" } }],
+			prerequisiteHaveCommits: [],
+		});
+		expect(reused.results[0]).toMatchObject({
+			outcome: "rejected",
+			rejectionCode: "claim_id_reused_with_different_request",
+		});
+		// 另一个 grant 来抢同一张卡：拒绝。
+		const competing = await service.request(scope, originOf("grant-2"), {
+			items: [{ claimId: randomUUID(), sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		expect(competing.results[0]).toMatchObject({
+			outcome: "rejected",
+			rejectionCode: "task_already_releasing_under_another_claim",
+		});
+		// 别的实例（另一个 grant）读不到这条记录的状态，也取消不了它（返回 not_found，不是 aborted）。
+		expect((await service.getStatus(scope, originOf("grant-3", "cccccccccccc"), [claimId])).releases[0]).toEqual({
+			found: false,
+			claimId,
+		});
+		expect(await service.cancelFromClaimingInstance(scope, originOf("grant-3", "cccccccccccc"), claimId)).toEqual({
+			outcome: "not_found",
+			status: { found: false, claimId },
+		});
+		// 同一台来访实例重新配对后拿到新 grant：对账类调用按持久实例 ID 找回旧 grant 名下的记录。
+		expect((await service.getStatus(scope, originOf("grant-2"), [claimId])).releases[0]).toMatchObject({
+			found: true,
+			phase: "frozen",
+		});
+		// claimId 在本实例上全局唯一：换一个 grant 复用它来认领别的卡，拒绝。
+		const reusedAcrossGrants = await service.request(scope, originOf("grant-3", "cccccccccccc"), {
+			items: [{ claimId, sourceTask: { ...sourceTask, taskId: "other" }, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		expect(reusedAcrossGrants.results[0]).toMatchObject({
+			outcome: "rejected",
+			rejectionCode: "claim_id_reused_with_different_request",
+		});
+		await service.close();
+	});
+
+	it("开关只管新请求：关掉之后已受理的认领重放仍拿得到原结果，新认领被拒", async () => {
+		const { scope, service, sourceTask } = await scenario();
+		const item = { claimId: randomUUID(), sourceTask, busyStrategy: "interrupt" as const };
+		await service.request(scope, originOf("grant-1"), { items: [item], prerequisiteHaveCommits: [] });
+		await updatePeerKanbanInstanceAccessLocalSettings({ releasesTasksToPeerInstances: false });
+		const replayed = await service.request(scope, originOf("grant-1"), {
+			items: [item],
+			prerequisiteHaveCommits: [],
+		});
+		expect(replayed.results[0]?.outcome).toBe("accepted");
+		const fresh = await service.request(scope, originOf("grant-1"), {
+			items: [{ ...item, claimId: randomUUID() }],
+			prerequisiteHaveCommits: [],
+		});
+		expect(fresh.results[0]).toMatchObject({
+			outcome: "rejected",
+			rejectionCode: "releasing_disabled_on_owning_instance",
+		});
+		await service.close();
+	});
+
+	it("提交：回读证据不符被拒；相符则写 released、卡变为已迁出；重发结果相同；released 之后不可取消", async () => {
+		const { scope, service, sourceTask, readCard, waitForPhase, evidenceOf } = await scenario();
+		const claimId = randomUUID();
+		await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId, sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		const frozen = await waitForPhase("grant-1", claimId, "frozen");
+		const evidence = evidenceOf(frozen);
+		const claimedTaskOnPeerInstance = { workspaceId: "target", taskId: "tgt01", taskIncarnationCreatedAtEpochMs: 5 };
+		const wrong = await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: { ...evidence, worktreeTree: evidence.indexTree },
+			claimedTaskOnPeerInstance,
+		});
+		expect(wrong.outcome).toBe("rejected");
+		const released = await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidence,
+			claimedTaskOnPeerInstance,
+		});
+		expect(released.outcome, released.message ?? "").toBe("released");
+		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toMatchObject({
+			phase: "released",
+			claimedTaskOnPeerInstance,
+		});
+		const again = await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidence,
+			claimedTaskOnPeerInstance,
+		});
+		expect(again.outcome).toBe("released");
+		expect((await service.cancelAsOwningUser(scope, claimId)).outcome).toBe("already_released");
+		await service.close();
+	});
+
+	it("冻结之后来源工作树被改动：提交时中止并解除围栏", async () => {
+		const { scope, service, sourceTask, worktreePath, readCard, waitForPhase, evidenceOf } = await scenario();
+		const claimId = randomUUID();
+		await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId, sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		const frozen = await waitForPhase("grant-1", claimId, "frozen");
+		await writeFile(join(worktreePath, "untracked.txt"), "冻结后又改了\n");
+		const response = await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidenceOf(frozen),
+			claimedTaskOnPeerInstance: { workspaceId: "target", taskId: "tgt01", taskIncarnationCreatedAtEpochMs: 5 },
+		});
+		expect(response.outcome).toBe("aborted");
+		expect(response.status).toMatchObject({ phase: "aborted", abortReason: "source_changed_after_freeze" });
+		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+		expect(
+			getWorkspaceTaskExecutionFenceRegistry(scope.workspaceId).readTaskExecutionFence(sourceTask.taskId),
+		).toBeNull();
+		await service.close();
+	});
+
+	it("所属用户在提交之前取消，或认领方超过租约没来：中止并解除围栏", async () => {
+		const first = await scenario({ leaseDurationMs: 1_000 });
+		const cancelledClaimId = randomUUID();
+		await first.service.request(first.scope, originOf("grant-1"), {
+			items: [{ claimId: cancelledClaimId, sourceTask: first.sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		await first.waitForPhase("grant-1", cancelledClaimId, "frozen");
+		const cancelled = await first.service.cancelAsOwningUser(first.scope, cancelledClaimId);
+		expect(cancelled).toMatchObject({ outcome: "aborted", status: { abortReason: "cancelled_by_owning_user" } });
+		expect((await first.readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+
+		const leasedClaimId = randomUUID();
+		await first.service.request(first.scope, originOf("grant-1"), {
+			items: [{ claimId: leasedClaimId, sourceTask: first.sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		await first.waitForPhase("grant-1", leasedClaimId, "frozen");
+		first.advanceClock(5_000);
+		await first.service.sweepExpiredLeases();
+		const expired = (await first.service.getStatus(first.scope, originOf("grant-1"), [leasedClaimId])).releases[0];
+		expect(expired).toMatchObject({ phase: "aborted", abortReason: "lease_expired" });
+		expect((await first.readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+		await first.service.close();
+	});
+
+	it("认领进来并已激活的卡可以再次迁出（A→B→A、B→C）", async () => {
+		const previousClaimId = randomUUID();
+		const { scope, service, sourceTask, readCard, waitForPhase } = await scenario({
+			seedTransfer: {
+				role: "claimed_from_peer_instance",
+				claimId: previousClaimId,
+				sourcePeerInstance: { persistentKanbanInstanceId: "dddddddddddd", displayName: "M3" },
+				sourceTask: { workspaceId: "elsewhere", taskId: "src01", taskIncarnationCreatedAtEpochMs: 1 },
+				phase: "active",
+				claimInitiator: { initiatorKind: "web_ui_user" },
+				lastChangedAtEpochMs: 1,
+			},
+		});
+		const claimId = randomUUID();
+		const response = await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId, sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		expect(response.results[0]).toMatchObject({ outcome: "accepted" });
+		await waitForPhase("grant-1", claimId, "frozen");
+		// 记录先写 frozen、随后写卡：等卡跟上。
+		await vi.waitFor(async () =>
+			expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toMatchObject({
+				role: "releasing_to_peer_instance",
+				claimId,
+				phase: "frozen",
+			}),
+		);
+		await service.close();
+	});
+
+	it("还没有工作树的卡在预检与受理时就报阻塞项，不先设围栏再中止", async () => {
+		const { scope, service, sourceTask, readCard } = await scenario({ withoutWorktree: true });
+		const preview = await service.preview(scope, { taskIds: [sourceTask.taskId], prerequisiteHaveCommits: [] });
+		expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).toContain("task_worktree_missing");
+		const response = await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId: randomUUID(), sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		expect(response.results[0]).toMatchObject({ outcome: "rejected", rejectionCode: "blocked" });
+		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+		await service.close();
+	});
+});

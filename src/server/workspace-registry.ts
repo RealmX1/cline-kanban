@@ -23,6 +23,7 @@ import { CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_
 import { getDefaultProjectVisualIdentity, type ProjectVisualIdentity } from "../core/project-visual-identity";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
 import type { TaskCommandExecutionRecord } from "../core/task-command-execution-contract";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { recordUserTerminalInputSubmissionObservedForSessionWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { deriveProjectDisplayNameFromRepoPath } from "../projects/project-display-name";
 import {
@@ -42,6 +43,10 @@ import {
 	persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId,
 	type RuntimeWorkspaceIndexEntry,
 } from "../state/workspace-state";
+import {
+	ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard,
+	getWorkspaceTaskExecutionFenceRegistry,
+} from "../state/workspace-task-execution-fence-registries";
 import { applyOwnedCommandExecutionPoliciesBeforeOwnerSessionTerminalInterrupt } from "../task-command-execution/task-command-execution-owner-session-interrupt-port";
 import { readTaskCommandExecutionsForObservation } from "../task-command-execution/task-command-execution-store";
 import { readTaskEditorCreationAgentStartupProgressByTaskId } from "../task-editor-creation/task-editor-creation-submission-store";
@@ -452,6 +457,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 							!!card &&
 							column?.id !== "trash" &&
 							!card.taskShelvingState?.isShelved &&
+							!resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card) &&
 							!summary?.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover,
 						taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
 						connectionEnabled: config.autoContinueOnConnectionDropEnabled,
@@ -481,11 +487,18 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					);
 				},
 				claudeCodeBackgroundSessionDaemonClient: createClaudeCodeBackgroundSessionDaemonCliClient(),
+				readTaskExecutionFence: (workspaceTaskId) =>
+					getWorkspaceTaskExecutionFenceRegistry(workspaceId).readTaskExecutionFence(workspaceTaskId),
 			});
 			const hostedTerminalPtySessionAdoptionCandidates =
 				deps.takeHostedTerminalPtySessionAdoptionCandidatesForWorkspace?.(workspaceId) ?? [];
 			try {
 				const existingWorkspace = await loadWorkspaceState(repoPath, { autoCreateIfMissing: false });
+				// 接回托管会话、恢复自动续跑之前先让执行围栏就位。
+				await ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard(
+					workspaceId,
+					async () => existingWorkspace.board,
+				);
 				await backfillSessionAgentIdsBeforeHydrate(workspaceId, existingWorkspace.sessions);
 				// 排在 agentId 回填之后：它只处理 agentId 已是 cursor 的会话，agentId 被修好的存量会话也该被覆盖到。
 				await backfillCursorAgentChatIdentityBeforeHydrate(workspaceId, existingWorkspace.sessions);

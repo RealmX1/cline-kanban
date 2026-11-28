@@ -27,6 +27,9 @@ export const peerKanbanInstanceIngressAccessLogEntrySchema = z.object({
 	procedurePath: z.string().nullable(),
 	workspaceId: z.string().nullable(),
 	taskId: z.string().nullable(),
+	// 批量写操作（跨实例认领）入参里没有单个 taskId：这里列出涉及的卡与认领，来访记录本身就看得出迁走了哪些卡。
+	taskIds: z.array(z.string()).max(200).optional(),
+	claimIds: z.array(z.string()).max(200).optional(),
 	// 来访实例转述的发起方（它那边的某张卡、看板用户等）。所属实例无法核实，只照录。
 	forwardedActorAsDeclaredByAccessor: z.record(z.string(), z.unknown()).nullable(),
 	outcome: z.enum(["succeeded", "failed"]).nullable(),

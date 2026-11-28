@@ -1,0 +1,233 @@
+import type { TRPCClient } from "@trpc/client";
+import type { Command } from "commander";
+import {
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+	parsePeerKanbanInstanceQualifiedWorkspaceId,
+} from "../core/peer-kanban-instance-qualified-workspace-id";
+import { isPeerTaskClaimRecordSettled, type PeerTaskClaimRecord } from "../core/peer-task-claim-local-contract";
+import type { RuntimeAppRouter } from "../trpc/app-router";
+
+// `kanban task claim*`：把另一台已配对实例上的任务认领到本机（连同工作树与执行权）。
+// CLI 只连本机 runtime：长任务由 runtime 的认领作业承担，CLI 只负责发起与查询，输出一份结构化 JSON。
+// 不需要幂等键：本机 runtime 按来源任务身份去重，原样重跑同一条命令拿到的就是那条进行中的认领。
+// 注意来源用 --from-instance / --from-project：任务命令的全局 --instance 表示「把命令转给那台实例执行」，含义相反。
+
+interface TaskPeerClaimCommandDependencies {
+	resolveWorkspace(projectPath: string | undefined): Promise<string>;
+	createClient(workspaceId: string | null): TRPCClient<RuntimeAppRouter>;
+	run(handler: () => Promise<Record<string, unknown>>): Promise<void>;
+}
+
+const collect = (value: string, previous: string[] = []) => [...previous, value];
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function resolvePairedPeerInstanceId(deps: TaskPeerClaimCommandDependencies, nameOrId: string): Promise<string> {
+	const wanted = nameOrId.trim();
+	const peers = (await deps.createClient(null).peerInstanceAccess.listPairedPeers.query()).peers;
+	const byId = peers.find((peer) => peer.persistentKanbanInstanceId === wanted);
+	if (byId) return byId.persistentKanbanInstanceId;
+	const byName = peers.filter((peer) => peer.displayName.toLowerCase() === wanted.toLowerCase());
+	if (byName.length === 1 && byName[0]) return byName[0].persistentKanbanInstanceId;
+	if (byName.length > 1) throw new Error(`有 ${byName.length} 个已配对实例都叫「${wanted}」，请改用实例 ID。`);
+	throw new Error(`没有名为或 ID 为「${wanted}」的已配对实例；用 kanban instance peer list 查看。`);
+}
+
+// --from-project 也接受统一看板上显示的限定形式 `<实例>~<workspaceId>`；限定里的实例必须就是 --from-instance 那台。
+function resolveSourceWorkspaceId(fromProject: string, sourcePeerInstanceId: string): string {
+	const value = fromProject.trim();
+	if (!looksLikePeerKanbanInstanceQualifiedWorkspaceId(value)) return value;
+	const parts = parsePeerKanbanInstanceQualifiedWorkspaceId(value);
+	if (!parts) throw new Error(`--from-project「${value}」不是合法的限定项目 ID（<实例>~<workspaceId>）。`);
+	if (parts.persistentKanbanInstanceId !== sourcePeerInstanceId)
+		throw new Error(`--from-project 指向的实例 ${parts.persistentKanbanInstanceId} 与 --from-instance 不一致。`);
+	return parts.workspaceId;
+}
+
+// 认领以失败结束（被拒、中止、丢弃）的也算失败：自动化只看 ok 也不会把它当成成功。
+function isPeerTaskClaimRecordSettledUnsuccessfully(claim: Pick<PeerTaskClaimRecord, "phase">): boolean {
+	return claim.phase === "failed" || claim.phase === "discarded";
+}
+
+export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaimCommandDependencies): void {
+	task
+		.command("claim")
+		.description(
+			"把另一台已配对实例上的任务认领到本机：来源停写并交出执行权，本机回读核对后接着做。来源须开启「允许认领」，并给本机 operate 档。",
+		)
+		.requiredOption("--from-instance <name|id>", "任务所在的已配对实例（显示名或持久实例 ID）。")
+		.requiredOption(
+			"--from-project <workspaceId>",
+			"任务在来源实例上的项目 ID（也可以用统一看板上的 <实例>~<workspaceId>）。",
+		)
+		.requiredOption("--task-id <id>", "来源上的任务 ID；可重复给出以一次认领多张卡。", collect)
+		.option("--target-project-path <path>", "认领到本机哪个已登记项目；省略时按来源仓库自动匹配唯一候选。")
+		.option(
+			"--busy-strategy <strategy>",
+			"来源上有会话正在跑时：wait_until_ready（等它回到等待输入，默认）或 interrupt（直接打断）。",
+			"wait_until_ready",
+		)
+		.option("--keep-source-agent-permission-mode", "来源卡的权限档位比本机默认更宽时保留它；须附用户授权原话与来源。")
+		.option("--authorization-user-quote <text>", "用户授权保留更宽权限档位的原话。")
+		.option("--authorization-source-reference <text>", "授权原话的出处（会话、时间）。")
+		.option("--wait-seconds <seconds>", "发起后最多等这么久，直到每条认领都结束（激活、中止或被拒）；默认不等。", "0")
+		.action(
+			async (options: {
+				fromInstance: string;
+				fromProject: string;
+				taskId: string[];
+				targetProjectPath?: string;
+				busyStrategy: string;
+				keepSourceAgentPermissionMode?: boolean;
+				authorizationUserQuote?: string;
+				authorizationSourceReference?: string;
+				waitSeconds: string;
+			}) =>
+				await deps.run(async () => {
+					if (options.busyStrategy !== "wait_until_ready" && options.busyStrategy !== "interrupt")
+						throw new Error("--busy-strategy 只能是 wait_until_ready 或 interrupt。");
+					const waitSeconds = Number.parseInt(options.waitSeconds, 10);
+					if (!(waitSeconds >= 0 && waitSeconds <= 3600)) throw new Error("--wait-seconds 必须是 0-3600 的整数。");
+					const sourcePeerInstanceId = await resolvePairedPeerInstanceId(deps, options.fromInstance);
+					const sourceWorkspaceId = resolveSourceWorkspaceId(options.fromProject, sourcePeerInstanceId);
+					const client = deps.createClient(null);
+					let targetWorkspaceId = options.targetProjectPath
+						? await deps.resolveWorkspace(options.targetProjectPath)
+						: null;
+					if (!targetWorkspaceId) {
+						const preview = await client.peerTaskClaim.preview.query({
+							sourcePeerInstanceId,
+							sourceWorkspaceId,
+							taskIds: options.taskId,
+							targetWorkspaceId: null,
+						});
+						if (!preview.selectedTargetWorkspaceId)
+							return {
+								ok: false,
+								error:
+									preview.targetProjectCandidates.length === 0
+										? "本机没有与来源仓库匹配的已登记项目。先显式登记（或克隆后登记）目标项目，再用 --target-project-path 指定。"
+										: preview.targetProjectCandidates.length === 1
+											? "本机只按目录名匹配到一个项目，它的 origin 与来源不同或缺失，可能是无关仓库；确认无误后用 --target-project-path 指定。"
+											: "本机有多个候选项目，请用 --target-project-path 指定一个。",
+								targetProjectCandidates: preview.targetProjectCandidates,
+							};
+						targetWorkspaceId = preview.selectedTargetWorkspaceId;
+					}
+					const started = await client.peerTaskClaim.start.mutate({
+						sourcePeerInstanceId,
+						sourceWorkspaceId,
+						taskIds: options.taskId,
+						targetWorkspaceId,
+						busyStrategy: options.busyStrategy,
+						keepSourceAgentPermissionMode: options.keepSourceAgentPermissionMode === true,
+						...(options.authorizationUserQuote && options.authorizationSourceReference
+							? {
+									agentPermissionModeAuthorization: {
+										userQuote: options.authorizationUserQuote,
+										sourceReference: options.authorizationSourceReference,
+									},
+								}
+							: {}),
+					});
+					let claims = started.claims.map((claim) => claim.record);
+					const deadline = Date.now() + waitSeconds * 1000;
+					while (Date.now() < deadline && claims.some((claim) => !isPeerTaskClaimRecordSettled(claim))) {
+						await sleep(2_000);
+						claims = (
+							await client.peerTaskClaim.getStatus.query({ claimIds: claims.map((claim) => claim.claimId) })
+						).claims;
+					}
+					return {
+						ok: started.notStarted.length === 0 && !claims.some(isPeerTaskClaimRecordSettledUnsuccessfully),
+						targetWorkspaceId,
+						claims: claims.map((claim) => ({
+							claimId: claim.claimId,
+							sourceTaskId: claim.sourceTask.taskId,
+							targetTaskId: claim.reservedTargetTaskId,
+							phase: claim.phase,
+							sourceObservedPhase: claim.sourceObservedPhase,
+							sourceWaitingFor: claim.sourceWaitingFor,
+							outcome: claim.outcome,
+							lastError: claim.lastError,
+							rejectionBlockers: claim.rejectionBlockers,
+							notices: claim.notices,
+						})),
+						notStarted: started.notStarted,
+						reusedExistingOpenClaims: started.claims
+							.filter((claim) => claim.reusedExistingOpenClaim)
+							.map((claim) => claim.claimId),
+					};
+				}),
+		);
+
+	task
+		.command("claim-status")
+		.description("查看本机发起的跨实例认领（不给 --claim-id 时列出全部）。")
+		.option("--claim-id <id>", "认领 ID；可重复。", collect)
+		.action(
+			async (options: { claimId?: string[] }) =>
+				await deps.run(async () => ({
+					ok: true,
+					claims: (
+						await deps.createClient(null).peerTaskClaim.getStatus.query({ claimIds: options.claimId ?? [] })
+					).claims,
+				})),
+		);
+
+	task
+		.command("claim-discard")
+		.description(
+			"在提交之前丢弃一条认领：请来源取消迁出并清理本机的卡与工作树。已向来源提交过、结果未确认的认领不能丢弃。",
+		)
+		.requiredOption("--claim-id <id>", "认领 ID。")
+		.action(
+			async (options: { claimId: string }) =>
+				await deps.run(async () => {
+					const response = await deps
+						.createClient(null)
+						.peerTaskClaim.discard.mutate({ claimId: options.claimId });
+					return { ok: response.discarded, ...response };
+				}),
+		);
+
+	task
+		.command("claim-copy-as-independent")
+		.description(
+			"来源永久不可用、认领停在待接续时：把本机已物化的卡转成独立的可执行任务。没有来源的迁出证据，来源那张卡可能还在，须附用户授权。",
+		)
+		.requiredOption("--claim-id <id>", "认领 ID。")
+		.requiredOption("--authorization-user-quote <text>", "用户授权的原话。")
+		.requiredOption("--authorization-source-reference <text>", "授权原话的出处（会话、时间）。")
+		.action(
+			async (options: { claimId: string; authorizationUserQuote: string; authorizationSourceReference: string }) =>
+				await deps.run(async () => {
+					const response = await deps.createClient(null).peerTaskClaim.copyAsIndependentTask.mutate({
+						claimId: options.claimId,
+						authorization: {
+							userQuote: options.authorizationUserQuote,
+							sourceReference: options.authorizationSourceReference,
+						},
+					});
+					return { ok: response.copied, ...response };
+				}),
+		);
+
+	// 所属实例一侧：本机用户在提交之前取消一次迁出（解除围栏，卡回到可执行）。已迁出的不能取消。
+	task
+		.command("release-cancel")
+		.description(
+			"在本机（任务的所属实例）取消一次正在进行的迁出：解除围栏，任务留在本机继续做。对方提交之后（已迁出）不能取消。",
+		)
+		.requiredOption("--claim-id <id>", "认领 ID（迁出卡的横幅与对方的 claim-status 里都有）。")
+		.option("--project-path <path>", "任务所在的本机项目；省略时按当前目录解析。")
+		.action(
+			async (options: { claimId: string; projectPath?: string }) =>
+				await deps.run(async () => {
+					const workspaceId = await deps.resolveWorkspace(options.projectPath);
+					const response = await deps
+						.createClient(workspaceId)
+						.taskPeerRelease.cancelAsOwningUser.mutate({ claimId: options.claimId });
+					return { ok: response.outcome === "aborted", ...response };
+				}),
+		);
+}

@@ -61,6 +61,9 @@ export type PeerKanbanInstanceIngressListenerSettings = z.infer<typeof peerKanba
 export const peerKanbanInstanceAccessLocalSettingsSchema = z.object({
 	// 「能否接收新任务」与访问权限是两个独立维度：关着时即使来访方有 operate 也拒绝建卡。
 	acceptsNewTasksFromPeerInstances: z.boolean(),
+	// 「是否允许别的实例把这里的任务认领走」，同样与权限档位独立：关着时即使来访方有 operate 也拒绝新的认领请求
+	//（已受理的迁出照常完成或由所属用户取消）。旧设置文件没有这个字段，按关处理。
+	releasesTasksToPeerInstances: z.boolean().default(false),
 	// null = 不开对端入口。经本机管理接口修改时立即生效；runtime 没在跑时直接改文件，下次启动生效。
 	ingressListener: peerKanbanInstanceIngressListenerSettingsSchema.nullable(),
 });
@@ -146,6 +149,8 @@ export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	grantId: z.string(),
 	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 	acceptsNewTasksFromPeerInstances: z.boolean(),
+	// 不认识跨实例认领的所属实例不会报这个字段，也不会受理认领。
+	releasesTasksToPeerInstances: z.boolean().default(false),
 });
 export type PeerKanbanInstanceIngressHandshakeResponse = z.infer<
 	typeof peerKanbanInstanceIngressHandshakeResponseSchema
@@ -197,6 +202,7 @@ export type LocalKanbanInstancePeerAccessOverviewResponse = z.infer<typeof local
 
 export const peerKanbanInstanceAccessLocalSettingsUpdateRequestSchema = z.object({
 	acceptsNewTasksFromPeerInstances: z.boolean().optional(),
+	releasesTasksToPeerInstances: z.boolean().optional(),
 	ingressListener: peerKanbanInstanceIngressListenerSettingsSchema.nullable().optional(),
 });
 

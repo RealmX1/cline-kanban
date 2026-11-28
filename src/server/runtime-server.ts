@@ -106,6 +106,8 @@ import {
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
 import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+import { createPeerTaskClaimService } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
+import { createPeerTaskReleaseService } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import {
 	checkRateLimit,
 	clearRateLimit,
@@ -147,6 +149,7 @@ import {
 	probeHookReviewLifecycleWorkspaceSnapshotCommitReadiness,
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
+import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
 import {
 	readTaskClosureOperation,
@@ -529,10 +532,20 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const getScopedAcpTaskSessionService = async (scope: RuntimeTrpcWorkspaceScope): Promise<AcpTaskSessionService> => {
 		let service = acpTaskSessionServiceByWorkspaceId.get(scope.workspaceId);
 		if (!service) {
+			const taskExecutionFenceRegistry = await ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard(
+				scope.workspaceId,
+				() => loadWorkspaceBoardById(scope.workspaceId),
+			);
+			// 跨 await 之后再查一次：并发请求可能已经建好了。
+			service = acpTaskSessionServiceByWorkspaceId.get(scope.workspaceId);
+			if (service) return service;
 			service = createAcpTaskSessionService({
 				workspaceId: scope.workspaceId,
 				workspaceRepositoryPath: scope.workspacePath,
 			});
+			service.setTaskExecutionFenceReader((workspaceTaskId) =>
+				taskExecutionFenceRegistry.readTaskExecutionFence(workspaceTaskId),
+			);
 			service.setUserPromptSubmittedListener((taskId, text) => {
 				const summary = service?.getSummary(taskId);
 				if (summary)
@@ -1626,6 +1639,39 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskCommandExecutionApi.handleOwnerSessionInterrupt,
 		);
 
+	// 跨实例认领：所属实例侧的迁出服务与来访实例侧的认领作业。两者都在 runtime 启动监听后恢复未结束的记录。
+	const peerTaskReleaseApi = createPeerTaskReleaseService({
+		listTaskSessionSummariesLiveInRuntimeProcessMemory: listProjectRuntimeSessionSummaries,
+		stopTaskConversationSession: async (scope, taskConversationSessionId) => {
+			// 等进程确实退出（托管会话同样经这条路径），再由迁出服务按进程代次复核。
+			const hadLiveProcessInThisRuntime = listProjectRuntimeSessionSummaries(scope.workspaceId).some(
+				(summary) => summary.taskId === taskConversationSessionId && summary.pid !== null,
+			);
+			const stopped = await runtimeApi.stopTaskSession(scope, {
+				taskId: taskConversationSessionId,
+				confirmProcessExit: true,
+			});
+			if (stopped.ok) return { error: null };
+			if (stopped.error) return { error: stopped.error };
+			// ok:false 不一定带 error：本 runtime 里有这条会话的进程、却没拿到退出证据，按失败处理，冻结不能继续。
+			// 本 runtime 里根本没有它的进程（从没启动过、早已退出）时没有可停的东西；别处（另一个 runtime、
+			// 还没接回的托管会话）的进程由迁出服务按持久化摘要里的 pid 逐个复核退出。
+			if (hadLiveProcessInThisRuntime) return { error: "没能确认会话进程已经退出。" };
+			return { error: null };
+		},
+		resolveWorkspacePathById: async (workspaceId) =>
+			(await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId))?.repoPath ?? null,
+		readQueuedTaskPromptDeliveryStatesBySessionId: async (workspaceId) =>
+			(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId,
+		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
+			deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath),
+		warn: deps.warn,
+	});
+	const peerTaskClaimApi = createPeerTaskClaimService({
+		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
+			deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath),
+		warn: deps.warn,
+	});
 	const taskMainSessionHandoverApi = createTaskMainSessionHandoverCoordinator({
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,
 		getTerminalManager: getScopedTerminalManager,
@@ -2085,6 +2131,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			conversationTreeApi: createConversationTreeApi(),
 			exploratoryApi,
 			taskVisualizationArtifactApi,
+			peerTaskReleaseApi,
+			peerTaskClaimApi,
 		};
 	};
 
@@ -2588,6 +2636,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskIndexingSupportApi.close(),
 			taskMainSessionHandoverApi.close(),
 			promptDraftUsageService.close(),
+			peerTaskReleaseApi.close(),
+			peerTaskClaimApi.close(),
 		]).then(() => undefined);
 		return runtimeOwnedBackgroundServicesShutdown;
 	};
@@ -2628,6 +2678,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			server.listen(getKanbanRuntimePort(), getKanbanRuntimeHost(), () => {
 				server.off("error", rejectListen);
 				taskVisualizationArtifactApi.startRecovery();
+				peerTaskReleaseApi.startRecovery();
+				peerTaskClaimApi.startRecovery();
 				resolveListen();
 			});
 		});

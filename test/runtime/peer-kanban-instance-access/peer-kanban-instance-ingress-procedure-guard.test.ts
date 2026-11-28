@@ -10,6 +10,7 @@ import {
 	isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId,
 	PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH,
 	PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS,
+	resolvePeerKanbanInstanceIngressProcedureClassification,
 } from "../../../src/core/peer-kanban-instance-ingress-procedure-classification";
 import { issuePeerKanbanInstanceAccessGrant } from "../../../src/peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
 import {
@@ -187,6 +188,33 @@ describe("对端入口的 procedure 守卫", () => {
 		expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId("workspace.getState")).toBe(true);
 		expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId("runtime.saveConfig")).toBe(false);
 		expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId("toString")).toBe(false);
+	});
+
+	it("跨实例认领的迁出接口只给来访实例的 runtime 作业直接调用，聚合方永不转发；本机的认领接口不对来访实例开放", () => {
+		for (const procedurePath of [
+			"taskPeerRelease.preview",
+			"taskPeerRelease.getStatus",
+			"taskPeerRelease.request",
+			"taskPeerRelease.readMaterialBlob",
+			"taskPeerRelease.commit",
+			"taskPeerRelease.acknowledge",
+			"taskPeerRelease.cancel",
+		]) {
+			expect(resolvePeerKanbanInstanceIngressProcedureClassification(procedurePath)?.scope).toBe(
+				"peer_runtime_direct",
+			);
+			expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(procedurePath)).toBe(false);
+		}
+		expect(
+			resolvePeerKanbanInstanceIngressProcedureClassification("taskPeerRelease.request")?.minimumPermissionLevel,
+		).toBe("operate");
+		for (const procedurePath of [
+			"taskPeerRelease.cancelAsOwningUser",
+			"peerTaskClaim.start",
+			"peerTaskClaim.preview",
+			"peerTaskClaim.discard",
+		])
+			expect(resolvePeerKanbanInstanceIngressProcedureClassification(procedurePath)).toBeNull();
 	});
 });
 

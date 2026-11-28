@@ -45,6 +45,7 @@ import {
 	doesConversationSessionBelongToTask,
 	resolveMainTaskConversationSessionId,
 } from "../core/task-main-conversation-session-binding";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import {
@@ -217,6 +218,9 @@ function assertTaskAllowsExecution(board: RuntimeBoardData, taskId: string, inca
 		throw new TaskConversationSessionExecutionProhibitedError("任务不存在或已换代。");
 	if (column?.id === "trash" || isTaskCardShelved(card))
 		throw new TaskConversationSessionExecutionProhibitedError("任务已停止执行、已结案或已搁置。");
+	const peerInstanceOwnershipTransferBlock = resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card);
+	if (peerInstanceOwnershipTransferBlock)
+		throw new TaskConversationSessionExecutionProhibitedError(peerInstanceOwnershipTransferBlock.message);
 	return card;
 }
 

@@ -29,6 +29,10 @@ import type {
 	RuntimeTaskTurnCheckpoint,
 } from "../core/api-contract";
 import {
+	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
+	type TaskPeerInstanceOwnershipTransferExecutionBlock,
+} from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import {
 	renderTaskCollaborationSessionResponsibilityGuidance,
 	resolveHomeAgentAppendSystemPrompt,
 	resolveTaskSessionAppendSystemPrompt,
@@ -156,6 +160,22 @@ export class AcpTaskSessionService {
 	private userPromptSubmittedListener: ((taskId: string, text: string) => void) | null = null;
 	setUserPromptSubmittedListener(listener: (taskId: string, text: string) => void): void {
 		this.userPromptSubmittedListener = listener;
+	}
+	// 跨实例认领的执行围栏（同步读）：与终端会话 manager 同一份登记，由 runtime server 注入；缺省不围栏。
+	private readTaskExecutionFence: (workspaceTaskId: string) => TaskPeerInstanceOwnershipTransferExecutionBlock | null =
+		() => null;
+	setTaskExecutionFenceReader(
+		reader: (workspaceTaskId: string) => TaskPeerInstanceOwnershipTransferExecutionBlock | null,
+	): void {
+		this.readTaskExecutionFence = reader;
+	}
+	private assertTaskSessionAdmittedUnderExecutionFence(taskId: string, workspaceTaskId?: string | null): void {
+		const fence = this.readTaskExecutionFence(
+			workspaceTaskId ??
+				this.registry.getEntry(taskId)?.summary.taskConversationSessionMetadata?.workspaceTaskId ??
+				taskId,
+		);
+		if (fence) throw new TaskExecutionBlockedByPeerInstanceOwnershipTransferError(fence);
 	}
 	private readonly registry = new AcpTaskSessionRegistry();
 	private readonly connectionRuntime: StructuredAgentConversationConnectionRuntime;
@@ -341,6 +361,11 @@ export class AcpTaskSessionService {
 	}
 
 	async startTaskSession(request: StartAcpTaskSessionRequest): Promise<RuntimeTaskSessionSummary> {
+		// 进程启动的最底层闸，与终端侧 admitTaskProcessLaunch 对位：回收后重新拉起、待答问题答复前的恢复都经过这里。
+		this.assertTaskSessionAdmittedUnderExecutionFence(
+			request.taskId,
+			request.workspaceTaskId ?? request.taskConversationSessionMetadata?.workspaceTaskId,
+		);
 		const entry = this.registry.ensureEntry(request.taskId, request.agentId);
 		if (this.connectionRuntime.getConnection(request.taskId)) return cloneAcpSummary(entry.summary);
 		this.latestStartRequestByTaskId.set(request.taskId, {
@@ -591,6 +616,8 @@ export class AcpTaskSessionService {
 		onPromptSubmissionNotStarted?: (reason: "connection_unavailable" | "request_busy") => void,
 		owningCommandExecutionId?: string,
 	): Promise<RuntimeTaskSessionSummary | null> {
+		// 输入侧的最底层闸：在登记任何提交之前拒绝，入口层会先给出更易懂的说明。
+		this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
 		const entry = this.registry.getEntry(taskId);
 		const connection = this.connectionRuntime.getConnection(taskId);
 		if (!entry || !connection) {

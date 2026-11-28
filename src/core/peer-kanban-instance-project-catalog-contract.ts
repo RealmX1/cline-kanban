@@ -30,6 +30,7 @@ export const peerKanbanInstanceProjectCatalogSchema = z.object({
 		.object({
 			grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
 			acceptsNewTasksFromPeerInstances: z.boolean(),
+			releasesTasksToPeerInstances: z.boolean().default(false),
 			peerProtocolVersionCompatible: z.boolean().default(true),
 		})
 		.nullable()

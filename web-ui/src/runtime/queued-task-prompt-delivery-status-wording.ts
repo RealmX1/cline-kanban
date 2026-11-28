@@ -100,6 +100,8 @@ const DISPATCH_BLOCK_REASON_WORDING: Record<QueuedTaskPromptDispatchBlockReason,
 	another_programmatic_delivery_in_flight: "另一条自动消息正在投递，请稍候。",
 	queued_under_another_live_kanban_runtime_instance: "此消息由另一个仍在运行的 Kanban 实例负责投递。",
 	awaiting_first_agent_turn_end_after_restart_reconfirmation: "已在重启后确认，等待 agent 再结束一轮后投递。",
+	task_execution_fenced_by_peer_instance_ownership_transfer:
+		"任务正在跨实例迁移（或已迁出、在等来源确认），期间不投递。",
 };
 
 /** 只对仍在排队的条目有意义；null = 下一个停止边沿就发（或此刻就在发）。 */

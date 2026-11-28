@@ -15,6 +15,7 @@ import type {
 	RuntimeTaskCommitIntegrationTrackingStatus,
 	RuntimeTaskConversationMode,
 	RuntimeTaskImage,
+	RuntimeTaskPeerInstanceOwnershipTransfer,
 	RuntimeTaskRetainedCommittedLineChangeSummary,
 	RuntimeTaskStickerEntry,
 	RuntimeTaskTerminalAgentModelOverrideSettings,
@@ -151,6 +152,8 @@ export interface BoardCard {
 	taskClosureSummary?: TaskClosureRecord;
 	taskClosureOperationProgress?: TaskClosureOperationProgress;
 	taskShelvingState?: { isShelved: boolean; lastChangedAt: number };
+	// 跨实例认领的执行归属转移状态（runtime 拥有，整板保存改不动）。同样受 normalizeCard 白名单约束。
+	taskPeerInstanceOwnershipTransfer?: RuntimeTaskPeerInstanceOwnershipTransfer;
 	// 置顶时填的一句原因，可留空（留空时不写字段）。
 	taskPinboardPinReason?: string;
 	agentId?: RuntimeAgentId;

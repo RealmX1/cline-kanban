@@ -112,6 +112,7 @@ import {
 	type TaskCreateRequestedSettings,
 } from "./task-create-effective-settings-resolution";
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
+import { registerTaskPeerClaimCommands } from "./task-peer-claim";
 import { registerTaskRvfHistoryCommand } from "./task-rvf-history";
 import { registerTaskVisualizationCommand } from "./task-visualization";
 
@@ -2564,6 +2565,12 @@ export function registerTaskCommand(program: Command): void {
 	});
 	registerTaskConversationSessionCommands(task, {
 		resolveWorkspace: resolveWorkspaceIdForInjectedTaskSubcommands,
+		createClient: createRuntimeTrpcClient,
+		run: runTaskCommand,
+	});
+	registerTaskPeerClaimCommands(task, {
+		resolveWorkspace: async (projectPath) =>
+			resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd())),
 		createClient: createRuntimeTrpcClient,
 		run: runTaskCommand,
 	});

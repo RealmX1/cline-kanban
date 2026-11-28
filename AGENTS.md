@@ -128,6 +128,7 @@ web-ui：
 | `src/codex-native-session-control-host/` | 每代 Codex TUI 的独享控制宿主；端点随 summary/adoption record 接管，退出资源由 PTY 内监督进程持有 |
 | `docs/task-collaboration-sessions.md` | Sessions 角色、跨 agent 协作会话、独立启动快照与恢复边界 |
 | `docs/peer-kanban-instance-access-and-unified-board.md` | 跨实例统一看板：配对与三档权限、对端入口、转发与 ID 改写、跨实例消息与建卡的幂等、来访记录、首版边界 |
+| `docs/peer-kanban-instance-task-claim.md` | 跨实例认领：执行围栏与写入漏斗、迁出/认领状态机与不变式、租约与撤权、Git 材料与回读、CLI、未落地边界 |
 | `docs/codex-session-restart-additional-startup-arguments.md` | Codex 单次重启参数、覆盖规则、原生旁路与实际 argv/身份/目录证据 |
 | `docs/task-initial-prompt-structured-markup.md` | 任务起草的来源与阶段标签、实际默认设置选择、共享指导注入及历史兼容边界 |
 | `DEVELOPMENT.md` | dev/dogfood 工作流、tmux 长驻约定、hook 事件→状态迁移映射 |

@@ -1,6 +1,7 @@
 // Defines the typed TRPC boundary between the browser and the local runtime.
 // Keep request and response contracts plus workspace-scoped procedures here,
 // and delegate domain behavior to runtime-api.ts and lower-level services.
+
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -566,6 +567,34 @@ import {
 } from "../core/peer-kanban-instance-originated-task-message-contract";
 import { peerKanbanInstanceProjectCatalogsResponseSchema } from "../core/peer-kanban-instance-project-catalog-contract";
 import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import type { PeerTaskClaimInitiator } from "../core/peer-task-claim-contract";
+import {
+	peerTaskClaimCopyAsIndependentTaskRequestSchema,
+	peerTaskClaimCopyAsIndependentTaskResponseSchema,
+	peerTaskClaimDiscardResponseSchema,
+	peerTaskClaimIdOnlyRequestSchema,
+	peerTaskClaimPreviewRequestSchema,
+	peerTaskClaimPreviewResponseSchema,
+	peerTaskClaimStartRequestSchema,
+	peerTaskClaimStartResponseSchema,
+	peerTaskClaimStatusRequestSchema,
+	peerTaskClaimStatusResponseSchema,
+} from "../core/peer-task-claim-local-contract";
+import {
+	peerTaskReleaseAcknowledgeResponseSchema,
+	peerTaskReleaseCancelResponseSchema,
+	peerTaskReleaseClaimIdRequestSchema,
+	peerTaskReleaseCommitRequestSchema,
+	peerTaskReleaseCommitResponseSchema,
+	peerTaskReleaseMaterialBlobReadRequestSchema,
+	peerTaskReleaseMaterialBlobReadResponseSchema,
+	peerTaskReleasePreviewRequestSchema,
+	peerTaskReleasePreviewResponseSchema,
+	peerTaskReleaseRequestResponseSchema,
+	peerTaskReleaseRequestSchema,
+	peerTaskReleaseStatusRequestSchema,
+	peerTaskReleaseStatusResponseSchema,
+} from "../core/peer-task-claim-protocol-contract";
 import {
 	type ListPermanentlyDeletedTaskCardsRequest,
 	type ListPermanentlyDeletedTaskCardsResponse,
@@ -714,6 +743,8 @@ import {
 import type { DailyWorkProgressStatisticsService } from "../daily-work-progress-statistics/daily-work-progress-statistics-service";
 import type { IndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { resolveKanbanActorFromRequestOriginEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { issueKanbanWebUiPageLoadRequestOriginNonce } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import {
 	getNotificationIntelligenceSettings,
@@ -768,6 +799,14 @@ import {
 	removePeerKanbanInstanceProjectCatalogSnapshot,
 } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
 import {
+	PeerTaskClaimRequestError,
+	type PeerTaskClaimService,
+} from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
+import {
+	PeerTaskReleaseRequestRejectedError,
+	type PeerTaskReleaseService,
+} from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
+import {
 	setPersistentKanbanInstanceDisplayName,
 	updatePeerKanbanInstanceAccessLocalSettings,
 } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
@@ -798,6 +837,10 @@ export interface RuntimeTrpcContext {
 	taskCommandExecutionApi?: TaskCommandExecutionService;
 	dailyWorkProgressStatisticsApi?: Pick<DailyWorkProgressStatisticsService, "getSummary" | "claimCelebrations">;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
+	// 跨实例认领：所属实例侧的迁出服务（受理来访实例的认领请求）。
+	peerTaskReleaseApi?: PeerTaskReleaseService;
+	// 跨实例认领：来访实例侧的认领作业（本机 CLI 与界面只调它，由它去调所属实例）。
+	peerTaskClaimApi?: PeerTaskClaimService;
 	taskLookupConversationApi?: TaskLookupConversationService;
 	taskIndexingSupportApi?: TaskIndexingSupportRuntimeService;
 	independentTaskCreationApi?: IndependentTaskCreationService;
@@ -1516,6 +1559,25 @@ interface RuntimeTrpcContextWithWorkspaceScope extends RuntimeTrpcContext {
 	workspaceScope: RuntimeTrpcWorkspaceScope;
 }
 
+// 跨实例认领的批量写操作：从入参里取出涉及的卡与 claimId，记进来访记录（最多各 200 个）。
+function extractPeerTaskClaimSubjectsFromRawInput(rawInput: unknown): { taskIds: string[]; claimIds: string[] } {
+	const taskIds = new Set<string>();
+	const claimIds = new Set<string>();
+	if (typeof rawInput !== "object" || rawInput === null) return { taskIds: [], claimIds: [] };
+	const record = rawInput as { claimId?: unknown; claimIds?: unknown; items?: unknown };
+	if (typeof record.claimId === "string") claimIds.add(record.claimId);
+	if (Array.isArray(record.claimIds))
+		for (const claimId of record.claimIds) if (typeof claimId === "string") claimIds.add(claimId);
+	if (Array.isArray(record.items))
+		for (const item of record.items) {
+			if (typeof item !== "object" || item === null) continue;
+			const candidate = item as { claimId?: unknown; sourceTask?: { taskId?: unknown } };
+			if (typeof candidate.claimId === "string") claimIds.add(candidate.claimId);
+			if (typeof candidate.sourceTask?.taskId === "string") taskIds.add(candidate.sourceTask.taskId);
+		}
+	return { taskIds: [...taskIds].slice(0, 200), claimIds: [...claimIds].slice(0, 200) };
+}
+
 function readConflictRevision(cause: unknown): number | null {
 	if (!cause || typeof cause !== "object" || !("currentRevision" in cause)) {
 		return null;
@@ -1561,7 +1623,10 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 				typeof (rawInput as { taskId?: unknown }).taskId === "string"
 					? (rawInput as { taskId: string }).taskId
 					: null;
+			const { taskIds, claimIds } = extractPeerTaskClaimSubjectsFromRawInput(rawInput);
 			recordPeerKanbanInstanceIngressAccess({
+				...(taskIds.length ? { taskIds } : {}),
+				...(claimIds.length ? { claimIds } : {}),
 				grantId: principal.grantId,
 				accessorPersistentKanbanInstanceId: principal.accessorPersistentKanbanInstanceId,
 				accessorDisplayName: principal.accessorDisplayName,
@@ -3246,12 +3311,29 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 		}),
 	revokeGrant: localInstanceAdministrationProcedure
 		.input(peerKanbanInstanceGrantIdInputSchema)
-		.output(z.object({ grant: issuedPeerKanbanInstanceAccessGrantSummarySchema }))
-		.mutation(async ({ input }) => {
+		.output(
+			z.object({
+				grant: issuedPeerKanbanInstanceAccessGrantSummarySchema,
+				warnings: z.array(z.string()).optional(),
+			}),
+		)
+		.mutation(async ({ ctx, input }) => {
 			const grant = await revokeIssuedPeerKanbanInstanceAccessGrant(input.grantId);
 			// 撤销立即断开这个 grant 名下已建立的终端连接。
 			await enforceCurrentGrantsOnLivePeerKanbanInstanceConnections();
-			return { grant };
+			// 该 grant 名下 commit 之前的迁出自动中止（解除围栏）；已迁出但对方还没确认的，对方从此无法确认结果。
+			const releases = await ctx.peerTaskReleaseApi?.abortOpenReleasesOfRevokedGrant(input.grantId);
+			const unacknowledged = releases?.releasedButUnacknowledged ?? [];
+			return {
+				grant,
+				...(unacknowledged.length
+					? {
+							warnings: [
+								`有 ${unacknowledged.length} 个任务已迁到对方、但对方还没确认激活。对方会停在待接续；重新给同一台实例签发授权并配对之后，对方可以完成确认。对方永久不再接入时，它只能「复制为独立新任务」。`,
+							],
+						}
+					: {}),
+			};
 		}),
 	pairWithOwningInstance: localInstanceAdministrationProcedure
 		.input(peerKanbanInstancePairingRequestSchema)
@@ -3641,6 +3723,141 @@ const runtimeApplicationGlobalMarkdownDraftProcedureRouter = t.router({
 });
 
 // 保留具名子路由类型，避免新契约使声明输出超过 TypeScript 的序列化长度上限。
+// 跨实例认领的所属实例侧（迁出）。对端接口只由来访实例的 runtime 认领作业直接调用：分类表里是 peer_runtime_direct，
+// 聚合方永不转发，所以来访实例上的浏览器与 CLI 都打不到这里。处理函数一律要求来访身份；所属用户的取消另走本机接口。
+function requirePeerTaskReleaseContext(ctx: RuntimeTrpcContext) {
+	const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+	if (!origin || !ctx.peerKanbanInstanceAccessorPrincipal)
+		throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例的认领作业。" });
+	if (!ctx.peerTaskReleaseApi) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "迁出服务未启动。" });
+	return { origin, service: ctx.peerTaskReleaseApi };
+}
+function rethrowPeerTaskReleaseRejection(error: unknown): never {
+	if (error instanceof PeerTaskReleaseRequestRejectedError)
+		throw new TRPCError({ code: "PRECONDITION_FAILED", message: error.message });
+	throw error;
+}
+const runtimeApplicationTaskPeerReleaseProcedureRouter = t.router({
+	preview: workspaceProcedure
+		.input(peerTaskReleasePreviewRequestSchema)
+		.output(peerTaskReleasePreviewResponseSchema)
+		.query(
+			async ({ ctx, input }) => await requirePeerTaskReleaseContext(ctx).service.preview(ctx.workspaceScope, input),
+		),
+	request: workspaceProcedure
+		.input(peerTaskReleaseRequestSchema)
+		.output(peerTaskReleaseRequestResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.request(ctx.workspaceScope, origin, input);
+		}),
+	getStatus: workspaceProcedure
+		.input(peerTaskReleaseStatusRequestSchema)
+		.output(peerTaskReleaseStatusResponseSchema)
+		.query(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.getStatus(ctx.workspaceScope, origin, input.claimIds);
+		}),
+	readMaterialBlob: workspaceProcedure
+		.input(peerTaskReleaseMaterialBlobReadRequestSchema)
+		.output(peerTaskReleaseMaterialBlobReadResponseSchema)
+		.query(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service
+				.readMaterialBlob(ctx.workspaceScope, origin, input)
+				.catch(rethrowPeerTaskReleaseRejection);
+		}),
+	commit: workspaceProcedure
+		.input(peerTaskReleaseCommitRequestSchema)
+		.output(peerTaskReleaseCommitResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.commit(ctx.workspaceScope, origin, input);
+		}),
+	acknowledge: workspaceProcedure
+		.input(peerTaskReleaseClaimIdRequestSchema)
+		.output(peerTaskReleaseAcknowledgeResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.acknowledge(ctx.workspaceScope, origin, input.claimId);
+		}),
+	cancel: workspaceProcedure
+		.input(peerTaskReleaseClaimIdRequestSchema)
+		.output(peerTaskReleaseCancelResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.cancelFromClaimingInstance(ctx.workspaceScope, origin, input.claimId);
+		}),
+	// 所属用户在本机取消进行中的迁出（commit 之前）。不在对端分类表里，来访实例调用一律被拒。
+	cancelAsOwningUser: workspaceProcedure
+		.input(peerTaskReleaseClaimIdRequestSchema)
+		.output(peerTaskReleaseCancelResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (ctx.peerKanbanInstanceAccessorPrincipal)
+				throw new TRPCError({ code: "FORBIDDEN", message: "取消迁出只能在所属实例上操作。" });
+			if (!ctx.peerTaskReleaseApi) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "迁出服务未启动。" });
+			return await ctx.peerTaskReleaseApi.cancelAsOwningUser(ctx.workspaceScope, input.claimId);
+		}),
+});
+
+// 跨实例认领的来访实例侧（认领到本机）。只给本机用：不在对端分类表里，来访实例调用一律被拒。
+async function resolvePeerTaskClaimInitiator(ctx: RuntimeTrpcContext): Promise<PeerTaskClaimInitiator> {
+	if (ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified")
+		return { initiatorKind: "web_ui_user" };
+	const resolved = await resolveKanbanActorFromRequestOriginEvidence(
+		ctx.kanbanRequestOriginActorEvidence,
+		createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles(),
+	).catch(() => null);
+	const actor = resolved?.resolvedKanbanActor;
+	if (actor?.kanbanActorKind === "kanban_board_card_work_unit")
+		return { initiatorKind: "kanban_work_unit", workUnit: actor.actingKanbanBoardCardWorkUnit };
+	if (actor?.kanbanActorKind === "kanban_unmanaged_standalone_agent_conversation_session_work_unit")
+		return { initiatorKind: "kanban_work_unit", workUnit: actor.actingStandaloneAgentConversationSession };
+	return { initiatorKind: "unidentified_local_client" };
+}
+const localPeerTaskClaimProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(({ ctx, next }) => {
+	if (ctx.peerKanbanInstanceAccessorPrincipal)
+		throw new TRPCError({ code: "FORBIDDEN", message: "认领只能在要认领到的这台实例上发起。" });
+	if (!ctx.peerTaskClaimApi) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "认领服务未启动。" });
+	return next({ ctx: { ...ctx, peerTaskClaimApi: ctx.peerTaskClaimApi } });
+});
+function rethrowPeerTaskClaimRequestError(error: unknown): never {
+	if (error instanceof PeerTaskClaimRequestError)
+		throw new TRPCError({ code: "PRECONDITION_FAILED", message: error.message });
+	throw error;
+}
+const runtimeApplicationPeerTaskClaimProcedureRouter = t.router({
+	preview: localPeerTaskClaimProcedure
+		.input(peerTaskClaimPreviewRequestSchema)
+		.output(peerTaskClaimPreviewResponseSchema)
+		.query(
+			async ({ ctx, input }) => await ctx.peerTaskClaimApi.preview(input).catch(rethrowPeerTaskClaimRequestError),
+		),
+	start: localPeerTaskClaimProcedure
+		.input(peerTaskClaimStartRequestSchema)
+		.output(peerTaskClaimStartResponseSchema)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi
+					.start(input, await resolvePeerTaskClaimInitiator(ctx))
+					.catch(rethrowPeerTaskClaimRequestError),
+		),
+	getStatus: localPeerTaskClaimProcedure
+		.input(peerTaskClaimStatusRequestSchema)
+		.output(peerTaskClaimStatusResponseSchema)
+		.query(async ({ ctx, input }) => await ctx.peerTaskClaimApi.listStatus(input.claimIds)),
+	discard: localPeerTaskClaimProcedure
+		.input(peerTaskClaimIdOnlyRequestSchema)
+		.output(peerTaskClaimDiscardResponseSchema)
+		.mutation(async ({ ctx, input }) => await ctx.peerTaskClaimApi.discard(input.claimId)),
+	copyAsIndependentTask: localPeerTaskClaimProcedure
+		.input(peerTaskClaimCopyAsIndependentTaskRequestSchema)
+		.output(peerTaskClaimCopyAsIndependentTaskResponseSchema)
+		.mutation(
+			async ({ ctx, input }) => await ctx.peerTaskClaimApi.copyAsIndependentTask(input.claimId, input.authorization),
+		),
+});
+
 type RuntimeAppRouterProcedureRecord = {
 	globalMarkdownDraft: typeof runtimeApplicationGlobalMarkdownDraftProcedureRouter;
 	taskCommandExecution: typeof runtimeApplicationTaskCommandExecutionProcedureRouter;
@@ -3660,6 +3877,8 @@ type RuntimeAppRouterProcedureRecord = {
 	conversationTree: typeof runtimeApplicationConversationTreeProcedureRouter;
 	taskVisualizationArtifacts: typeof runtimeApplicationTaskVisualizationArtifactsProcedureRouter;
 	exploratory: typeof runtimeApplicationExploratoryProcedureRouter;
+	taskPeerRelease: typeof runtimeApplicationTaskPeerReleaseProcedureRouter;
+	peerTaskClaim: typeof runtimeApplicationPeerTaskClaimProcedureRouter;
 };
 const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	globalMarkdownDraft: runtimeApplicationGlobalMarkdownDraftProcedureRouter,
@@ -3683,6 +3902,8 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	conversationTree: runtimeApplicationConversationTreeProcedureRouter,
 	taskVisualizationArtifacts: runtimeApplicationTaskVisualizationArtifactsProcedureRouter,
 	exploratory: runtimeApplicationExploratoryProcedureRouter,
+	taskPeerRelease: runtimeApplicationTaskPeerReleaseProcedureRouter,
+	peerTaskClaim: runtimeApplicationPeerTaskClaimProcedureRouter,
 };
 
 export const runtimeAppRouter: ReturnType<typeof t.router<RuntimeAppRouterProcedureRecord>> = t.router(

@@ -73,6 +73,7 @@ import {
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummaryForTaskId,
 } from "../core/task-main-conversation-session-binding";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { pinTaskToTaskPinboard, unpinTaskFromTaskPinboard } from "../core/task-pinboard-pinning";
 import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
 import { isTaskCardShelved, setTaskCardShelvingState } from "../core/task-shelving-state";
@@ -194,6 +195,27 @@ export interface TaskCardActionPostDeployVerificationDoneEntryGate {
 function assertTaskCardUnshelvedBeforeStageAction(card: RuntimeBoardCard): void {
 	if (isTaskCardShelved(card))
 		throw new TRPCError({ code: "PRECONDITION_FAILED", message: "请先取消搁置，再移动任务 Stage。" });
+	assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(card);
+}
+
+// 跨实例认领围栏中的卡（迁出中、已迁出、等待来源确认）不移 Stage、不改字段、不搁置：迁出方 B 拿到的是冻结那一刻的
+// 卡片快照，之后在这里的改动不会被带走；认领方的卡在激活前由认领作业独占。
+function assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(card: RuntimeBoardCard): void {
+	const block = resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card);
+	if (block) throw new TRPCError({ code: "PRECONDITION_FAILED", message: block.message });
+}
+
+// 永久删除：迁出中与等待来源确认的卡不能删（迁移还没结束，删掉会让两边都没有可执行的卡）；已迁出的墓碑卡可以删，
+// 它的工作树、refs 随之清理（I4）。
+function isTaskCardDeletableUnderPeerInstanceOwnershipTransfer(card: RuntimeBoardCard): boolean {
+	const block = resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card);
+	return block === null || block.reasonCode === "task_moved_out_to_peer_instance";
+}
+
+function assertTaskCardDeletableUnderPeerInstanceOwnershipTransfer(card: RuntimeBoardCard): void {
+	const block = resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card);
+	if (block && block.reasonCode !== "task_moved_out_to_peer_instance")
+		throw new TRPCError({ code: "PRECONDITION_FAILED", message: `${block.message}迁移结束之前不能删除。` });
 }
 
 interface TaskCardFoundWithBoardColumn {
@@ -2719,7 +2741,11 @@ export function createTaskCardActionApi(
 					? [...new Set(selection.selectedTaskIds)]
 					: ((await loadWorkspaceBoardById(workspaceScope.workspaceId)).columns
 							.find((column) => column.id === selection.selectedBoardColumnId)
-							?.cards.filter((taskCard) => !isTaskCardShelved(taskCard))
+							?.cards.filter(
+								(taskCard) =>
+									!isTaskCardShelved(taskCard) &&
+									isTaskCardDeletableUnderPeerInstanceOwnershipTransfer(taskCard),
+							)
 							.map((taskCard) => taskCard.id) ?? []);
 			const subjectTaskIdSetHoldingPerTaskCommandSerialization = new Set(subjectTaskIdsOfTaskCardAction);
 			return await runSeriallyForTaskCards(
@@ -2727,12 +2753,14 @@ export function createTaskCardActionApi(
 				subjectTaskIdsOfTaskCardAction,
 				async (): Promise<RuntimeTaskCardActionPermanentlyDeleteResponse> => {
 					const preservationByTaskId = new Map<string, TaskClosureOperation>();
-					for (const taskId of subjectTaskIdsOfTaskCardAction)
-						await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
+					for (const taskId of subjectTaskIdsOfTaskCardAction) {
+						const found = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
 							workspaceScope,
 							taskId,
 							input.expectedTaskIncarnationCreatedAtEpochMsByTaskId?.[taskId],
 						);
+						assertTaskCardDeletableUnderPeerInstanceOwnershipTransfer(found.taskCard);
+					}
 					for (const taskId of subjectTaskIdsOfTaskCardAction) {
 						const found = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
 							workspaceScope,
@@ -2952,6 +2980,7 @@ export function createTaskCardActionApi(
 					if (found.taskCard.createdAt !== identity.taskIncarnationCreatedAtEpochMs) {
 						throw new TRPCError({ code: "FORBIDDEN", message: "当前 Task 身份已失效。" });
 					}
+					assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
 					const snapshot = () =>
 						buildTaskCardSnapshot(
 							workspaceScope,
@@ -3015,6 +3044,7 @@ export function createTaskCardActionApi(
 						found.taskCard.createdAt !== input.expectedTaskIncarnationCreatedAtEpochMs
 					)
 						throw new TRPCError({ code: "CONFLICT", message: "任务身份已变化，未写入编辑内容。" });
+					assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
 					if (
 						input.taskCardFieldUpdate.taskCardFieldUpdateInputKind === "three_state_task_card_field_value_patch"
 					) {
@@ -3086,6 +3116,7 @@ export function createTaskCardActionApi(
 							workspaceScope.workspacePath,
 							input.expectedTaskIncarnationCreatedAtEpochMs,
 						);
+						assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
 						const taskCard = applyTaskStickerEntryMutationToTaskCard(found.taskCard, input.mutation, Date.now());
 						const updated = taskCard !== found.taskCard;
 						return {
@@ -3132,6 +3163,7 @@ export function createTaskCardActionApi(
 							workspaceScope.workspacePath,
 							input.expectedTaskIncarnationCreatedAtEpochMs,
 						);
+						assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
 						const mutation = setTaskCardShelvingState(state.board, input.taskId, input.isShelved);
 						const updatedFound = findTaskCardWithBoardColumn(mutation.board, input.taskId) ?? found;
 						return {

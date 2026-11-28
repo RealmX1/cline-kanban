@@ -39,8 +39,14 @@ import { codexNativeSessionControlEndpointSchema } from "./codex-native-session-
 import { independentTaskCreationProvenanceSchema } from "./independent-task-creation-contract.js";
 import { legacyCodexConfigurationWriterBindingSchema } from "./legacy-codex-configuration-writer-binding-schema";
 import { peerKanbanInstanceAccessPermissionLevelSchema } from "./peer-kanban-instance-access-contract";
+import { runtimeTaskPeerInstanceOwnershipTransferSchema } from "./peer-task-claim-contract";
 
 export * from "./independent-task-creation-contract.js";
+export {
+	isTaskCardMovedOutToPeerInstance,
+	type RuntimeTaskPeerInstanceOwnershipTransfer,
+	runtimeTaskPeerInstanceOwnershipTransferSchema,
+} from "./peer-task-claim-contract";
 
 import { projectVisualIdentitySchema } from "./project-visual-identity.js";
 
@@ -497,6 +503,8 @@ export const runtimeBoardCardSchema = z
 			.optional(),
 		id: z.string(),
 		taskShelvingState: runtimeTaskShelvingStateSchema.optional(),
+		// 跨实例认领的执行归属转移状态；只由专用卡片动作写入，见 peer-task-claim-contract.ts。
+		taskPeerInstanceOwnershipTransfer: runtimeTaskPeerInstanceOwnershipTransferSchema.optional(),
 		taskClosureSummary: taskClosureRecordSchema.optional(),
 		taskClosureOperationProgress: taskClosureOperationProgressSchema.optional(),
 		// 运行时维护的当前主会话绑定；缺省兼容旧卡片（会话 ID 等于卡片 ID）。
@@ -2610,6 +2618,8 @@ export const runtimeProjectSummarySchema = z.object({
 			// 不可达或握手没成功时为 null（未知，由所属实例在受理时判定）。
 			grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema.nullable().optional(),
 			acceptsNewTasksFromPeerInstances: z.boolean().nullable().optional(),
+			// 是否允许本实例把它的任务认领过来（跨实例认领），与档位独立。
+			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
 		})
 		.optional(),
@@ -3284,6 +3294,8 @@ export const queuedTaskPromptDispatchBlockReasonSchema = z.enum([
 	// 跨过重启、人也确认过了，但 agent 在确认之后还没停下过一次。用户要的是「确认后在**下一次** stop hook
 	// 注入」——确认那一刻 agent 已经闲着，不等于「下一次 stop」已经到了。
 	"awaiting_first_agent_turn_end_after_restart_reconfirmation",
+	// 任务在跨实例认领的执行围栏里（迁出中、已迁出、等待来源确认），不投递。
+	"task_execution_fenced_by_peer_instance_ownership_transfer",
 ]);
 export type QueuedTaskPromptDispatchBlockReason = z.infer<typeof queuedTaskPromptDispatchBlockReasonSchema>;
 

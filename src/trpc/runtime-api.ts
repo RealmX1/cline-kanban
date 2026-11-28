@@ -24,10 +24,15 @@ import {
 	recordTaskMessageTerminalDeliveryOutcome,
 	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
+import {
+	assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer,
+	resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock,
+} from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { reconcileCodexUserQuestionTranscriptForTask } from "../server/codex-user-question-transcript-reconciliation";
 import { assertTaskMainSessionHandoverExistingTargetBinding } from "../server/task-main-session-handover-existing-target";
 import { assertTaskSessionIsNotPendingProjectConsolidation } from "../state/duplicate-project-consolidation-status";
 import { requestSessionOwnedBackgroundAgentExecutionCancellation } from "../state/session-owned-background-agent-executions";
+import { readTaskExecutionFenceOfSession } from "../state/workspace-task-execution-fence-registries";
 import { computeAssistantMessageProvenanceSha256 } from "../task-conversation-sessions/explicit-session-report";
 import { createTaskConversationSessionService } from "../task-conversation-sessions/task-conversation-session-service";
 import {
@@ -633,6 +638,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				const board = await loadWorkspaceBoardById(workspaceScope.workspaceId);
 				if (getTaskColumnId(board, taskCardId) === "trash")
 					throw new Error("任务已结案，请先重新打开并恢复成果，再启动所属会话。");
+				// 跨实例迁出设围栏时同样先取 closure 锁，所以「检查围栏后启动」不会与「设围栏」交错。
+				const card = findWorkspaceBoardCard(board, taskCardId);
+				if (card) assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer(card);
 				return await startSession();
 			});
 		} catch (error) {
@@ -3405,6 +3413,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					const card = findWorkspaceBoardCard(persistedState.board, body.taskId);
 					assertRuntimeAgentIsNotRetired(persistedState.sessions[body.taskId]?.agentId ?? card?.agentId);
 				}
+				const taskExecutionFence = readTaskExecutionFenceOfSession(
+					workspaceScope.workspaceId,
+					body.taskId,
+					currentSummary?.taskConversationSessionMetadata?.workspaceTaskId,
+				);
+				if (taskExecutionFence) return { ok: false, summary: null, error: taskExecutionFence.message };
 				const summary = terminalManager.writeInput(body.taskId, Buffer.from(payloadText, "utf8"));
 				if (!summary) {
 					return {
@@ -3603,6 +3617,24 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			const board = await loadWorkspaceBoardById(workspaceScope.workspaceId);
 			const addressedCard = findWorkspaceBoardCard(board, input.taskId);
 			const addressedTaskId = input.taskId;
+			// 入口层的说明：按卡片字段判定（含直接寻址会话时的宿主卡），底层写入漏斗另有同步兜底。
+			const addressedTaskExecutionFence = addressedCard
+				? resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(addressedCard)
+				: readTaskExecutionFenceOfSession(
+						workspaceScope.workspaceId,
+						input.taskId,
+						(await deps.getScopedTerminalManager(workspaceScope)).getSummary?.(input.taskId)
+							?.taskConversationSessionMetadata?.workspaceTaskId ??
+							(await deps.getScopedAcpTaskSessionService(workspaceScope)).getSummary?.(input.taskId)
+								?.taskConversationSessionMetadata?.workspaceTaskId,
+					);
+			if (addressedTaskExecutionFence)
+				return {
+					ok: false,
+					summary: null,
+					error: addressedTaskExecutionFence.message,
+					terminalDelivery: { status: "delivery_failed", reason: "cancelled_before_delivery" },
+				};
 			const resolvedSessionId =
 				input.targetTaskConversationSessionId ??
 				(addressedCard ? resolveMainTaskConversationSessionId(addressedCard) : input.taskId);

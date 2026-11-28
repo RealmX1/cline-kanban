@@ -1,0 +1,1309 @@
+import { randomUUID } from "node:crypto";
+import { basename } from "node:path";
+import { type TRPCClient, TRPCClientError } from "@trpc/client";
+import { z } from "zod";
+import { loadRuntimeConfig } from "../../config/runtime-config";
+import {
+	type RuntimeBoardCard,
+	type RuntimeBoardColumnId,
+	type RuntimeTaskAgentPermissionMode,
+	runtimeBoardCardSchema,
+	runtimeBoardColumnIdSchema,
+} from "../../core/api-contract";
+import type {
+	PeerTaskClaimInitiator,
+	RuntimeTaskPeerInstanceOwnershipTransfer,
+} from "../../core/peer-task-claim-contract";
+import {
+	isPeerTaskClaimRecordSettled,
+	type PeerTaskClaimPreviewResponse,
+	type PeerTaskClaimRecord,
+	type PeerTaskClaimStartRequest,
+	type PeerTaskClaimStartResponse,
+} from "../../core/peer-task-claim-local-contract";
+import {
+	MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES,
+	type PeerTaskReleaseStatus,
+} from "../../core/peer-task-claim-protocol-contract";
+import { resolveTaskAgentPermissionModeFromLegacyAutonomousFlag } from "../../core/task-agent-permission-mode";
+import { createUniqueTaskId } from "../../core/task-id";
+import {
+	getThisRuntimeProcessInstanceId,
+	readLiveRuntimeProcessInstanceIds,
+} from "../../state/runtime-process-instance-heartbeat-registry";
+import { writeTaskCardPeerInstanceOwnershipTransfer } from "../../state/task-peer-instance-ownership-transfer-card-writes";
+import {
+	allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable,
+	buildTaskMutationIntentForKanbanRuntimeSystemComponent,
+} from "../../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
+import {
+	listWorkspaceIndexEntries,
+	loadWorkspaceBoardById,
+	mutateWorkspaceState,
+	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
+} from "../../state/workspace-state";
+import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../../state/workspace-task-execution-fence-registries";
+import type { RuntimeAppRouter } from "../../trpc/app-router";
+import { runGit } from "../../workspace/git-utils";
+import {
+	fetchVerifiedGitBundleIntoRefNamespace,
+	verifyGitWorkingStateMatchesTrees,
+} from "../../workspace/git-working-state-transfer";
+import {
+	deleteTaskWorktree,
+	ensureTaskWorktreeIfDoesntExist,
+	getTaskWorkspacePathInfo,
+} from "../../workspace/task-worktree";
+import { findPairedPeerKanbanInstanceRecordWithAccessToken } from "../paired-peer-kanban-instance-store";
+import { onPeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access-token-rejection-observation";
+import {
+	classifyPeerKanbanInstanceIngressRequestFailure,
+	createPeerKanbanInstanceIngressTrpcClient,
+	type PeerKanbanInstanceIngressEndpoint,
+} from "../peer-kanban-instance-ingress-outbound-client";
+import { computePeerTaskReleaseManifestSha256 } from "../peer-task-release/peer-task-release-journal";
+import {
+	appendPeerTaskClaimMaterialChunk,
+	finalizePeerTaskClaimMaterialBlob,
+	isPeerTaskClaimMaterialBlobComplete,
+	listPeerTaskClaimRecords,
+	mutatePeerTaskClaimRecord,
+	peerTaskClaimMaterialBlobPath,
+	readPeerTaskClaimMaterialBlob,
+	readPeerTaskClaimMaterialPartialLength,
+	readPeerTaskClaimRecord,
+	removePeerTaskClaimMaterial,
+} from "./peer-task-claim-record-store";
+
+// 来访实例 B 的认领作业：驱动所属实例 A 的迁出（request → 等冻结 → 下载材料 → 本机物化与回读 → commit → 激活）。
+// 每一步先写记录再做下一步，全部幂等；runtime 每次启动都恢复未结束的认领。
+//
+// 安全性只靠两条：A 从受理起围栏住它那张卡；B 的卡在观察到 A 的 released 之前保持 awaiting_source_release（同样被围栏）。
+// - 不可达、找不到、结果未知（I3）一律保持待接续，绝不当作中止；
+// - commit 发出之前观察到撤权（401）：A 不可能已经迁出，本机材料只是读来的缓存，按「观察到撤权」整个清掉；
+// - commit 发出之后观察到撤权：执行归属可能已经转过来，本机物化不删，保持待接续并说明原因。
+
+const KANBAN_RUNTIME_SYSTEM_COMPONENT_NAME = "peer_task_claim_service";
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
+const MAXIMUM_BACKOFF_MS = 60_000;
+const MATERIALIZATION_ATTEMPT_LIMIT = 5;
+// 托管者还在心跳宽限期内（例如旧进程刚崩溃）时，过一段时间再来接管。
+const CUSTODY_RETRY_DELAY_MS = 150_000;
+// commit 被降档拒绝后，等来源的租约（10 分钟）过期再来对账。
+const COMMIT_FORBIDDEN_RECONCILIATION_DELAY_MS = 11 * 60 * 1000;
+const BLOB_READ_TIMEOUT_MS = 60_000;
+
+const PERMISSION_MODE_RANK: Record<RuntimeTaskAgentPermissionMode, number> = {
+	ask_for_every_tool_use: 0,
+	auto_approve_file_edits_only: 1,
+	bypass_all_permission_prompts: 2,
+};
+
+// 跨机器可以原样带走的卡片字段（白名单）。路径、会话绑定、结案与交接记录、外部工作流、种子会话等本机专属字段不带。
+const PORTABLE_TASK_CARD_FIELD_NAMES = [
+	"title",
+	"taskNameVersion",
+	"taskDescription",
+	"taskDescriptionLastUpdatedAt",
+	"backlogTaskStartReadinessConditionsText",
+	"prompt",
+	"startInPlanMode",
+	"taskAgentPermissionMode",
+	"codexReasoningEffortOverride",
+	"codexReasoningEffortFollowsNativeConfiguration",
+	"codexConfigurationPermissionSelectionSource",
+	"autoReviewEnabled",
+	"autoReviewMode",
+	"images",
+	"taskCommentEntries",
+	"taskStickerEntries",
+	"taskStickerDeletedEntryIds",
+	"agentId",
+	"ompAgentSessionTransport",
+	"taskConversationMode",
+	"mostRecentlyLaunchedAgentSessionAgentId",
+	"terminalAgentModelOverrideSettings",
+	"baseRef",
+] as const satisfies ReadonlyArray<keyof RuntimeBoardCard>;
+
+export interface PeerTaskClaimServiceDependencies {
+	broadcastRuntimeWorkspaceStateUpdated: (workspaceId: string, workspacePath: string) => void | Promise<void>;
+	warn: (message: string) => void;
+	now?: () => number;
+	pollIntervalMs?: number;
+	heartbeatIntervalMs?: number;
+	// 测试注入：缺省按已配对实例的地址与令牌建出站客户端。
+	createPeerClient?: (
+		endpoint: PeerKanbanInstanceIngressEndpoint,
+		options: { workspaceId: string; requestTimeoutMs?: number },
+	) => TRPCClient<RuntimeAppRouter>;
+}
+
+export class PeerTaskClaimRequestError extends Error {}
+
+// 来源冻结时的卡片快照：哈希只证明没被改动，内容仍按不可信输入过 schema。
+const peerTaskClaimCardSnapshotSchema = z.object({
+	boardColumnId: runtimeBoardColumnIdSchema,
+	card: runtimeBoardCardSchema,
+});
+
+class PeerTaskClaimMaterializationError extends Error {}
+class PeerTaskClaimSourceAccessRevokedError extends Error {}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref?.());
+
+function normalizeRemoteUrlForMatching(url: string): string {
+	return url
+		.trim()
+		.replace(/^git@([^:]+):/u, "ssh://$1/")
+		.replace(/^[a-z+]+:\/\/(?:[^@/]+@)?/u, "")
+		.replace(/\.git$/u, "")
+		.replace(/\/+$/u, "")
+		.toLowerCase();
+}
+
+export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencies) {
+	const now = deps.now ?? Date.now;
+	const pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+	const heartbeatIntervalMs = deps.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+	const thisRuntimeProcessInstanceId = getThisRuntimeProcessInstanceId();
+	const jobsByClaimId = new Map<string, Promise<void>>();
+	const mutexByClaimId = new Map<string, Promise<unknown>>();
+	const materializationAttemptsByClaimId = new Map<string, number>();
+	// 「观察到撤权」的清理代次：撤权前发出、之后才返回的材料读取按代次丢弃，不写回盘上。
+	const revocationGenerationByPeerInstanceId = new Map<string, number>();
+	// 每条作业开始时看到的撤权代次：进入 commit_sent 之前与当前代次比较，作业期间任何地方观察到的撤权都算数。
+	const revocationGenerationAtJobStartByClaimId = new Map<string, number>();
+	const resumeTimersByClaimId = new Map<string, NodeJS.Timeout>();
+	let closed = false;
+	let stopListeningForRevocations: (() => void) | null = null;
+
+	const intentFor = (kind: string) =>
+		buildTaskMutationIntentForKanbanRuntimeSystemComponent(kind, KANBAN_RUNTIME_SYSTEM_COMPONENT_NAME);
+
+	const withClaimMutex = async <T>(claimId: string, action: () => Promise<T>): Promise<T> => {
+		const previous = mutexByClaimId.get(claimId) ?? Promise.resolve();
+		const next = previous.catch(() => undefined).then(action);
+		mutexByClaimId.set(claimId, next);
+		try {
+			return await next;
+		} finally {
+			if (mutexByClaimId.get(claimId) === next) mutexByClaimId.delete(claimId);
+		}
+	};
+
+	const update = async (claimId: string, patch: (record: PeerTaskClaimRecord) => Partial<PeerTaskClaimRecord>) =>
+		await mutatePeerTaskClaimRecord(claimId, (current) => {
+			if (!current) return { next: null, result: null };
+			const next = { ...current, ...patch(current), updatedAtEpochMs: now() };
+			return { next, result: next };
+		});
+
+	const broadcastTarget = (record: PeerTaskClaimRecord) => {
+		void Promise.resolve(
+			deps.broadcastRuntimeWorkspaceStateUpdated(record.target.workspaceId, record.target.workspacePath),
+		).catch(() => undefined);
+	};
+
+	const clientFor = async (
+		peerInstanceId: string,
+		sourceWorkspaceId: string,
+		requestTimeoutMs?: number,
+	): Promise<TRPCClient<RuntimeAppRouter>> => {
+		const peer = await findPairedPeerKanbanInstanceRecordWithAccessToken(peerInstanceId);
+		if (!peer) throw new PeerTaskClaimSourceAccessRevokedError("来源实例已不在本机的配对列表里。");
+		const endpoint = {
+			ingressBaseUrl: peer.ingressBaseUrl,
+			accessToken: peer.accessToken,
+			persistentKanbanInstanceId: peer.persistentKanbanInstanceId,
+		};
+		const options = { workspaceId: sourceWorkspaceId, ...(requestTimeoutMs ? { requestTimeoutMs } : {}) };
+		return deps.createPeerClient
+			? deps.createPeerClient(endpoint, options)
+			: createPeerKanbanInstanceIngressTrpcClient(endpoint, options);
+	};
+
+	const sourceClientOf = async (record: PeerTaskClaimRecord, requestTimeoutMs?: number) =>
+		await clientFor(
+			record.sourcePeerInstance.persistentKanbanInstanceId,
+			record.sourceTask.workspaceId,
+			requestTimeoutMs,
+		);
+
+	const transferOf = (
+		record: PeerTaskClaimRecord,
+		phase: "awaiting_source_release" | "active",
+	): RuntimeTaskPeerInstanceOwnershipTransfer => ({
+		role: "claimed_from_peer_instance",
+		claimId: record.claimId,
+		sourcePeerInstance: record.sourcePeerInstance,
+		sourceTask: record.sourceTask,
+		phase,
+		claimInitiator: record.claimInitiator,
+		lastChangedAtEpochMs: now(),
+	});
+
+	// ── 本机物化的清理（丢弃）────────────────────────────────────────────────────────
+
+	const removeLocalMaterialization = async (record: PeerTaskClaimRecord) => {
+		const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(record.target.workspaceId);
+		const workspacePath = scope?.repoPath ?? record.target.workspacePath;
+		const registry = await ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard(
+			record.target.workspaceId,
+			() => loadWorkspaceBoardById(record.target.workspaceId),
+		);
+		const discardMutation = await mutateWorkspaceState(
+			workspacePath,
+			intentFor("peer_instance_task_claim_discarded"),
+			(state) => {
+				let removed = false;
+				const columns = state.board.columns.map((column) => {
+					const cards = column.cards.filter((card) => {
+						const isOurs =
+							card.id === record.reservedTargetTaskId &&
+							card.taskPeerInstanceOwnershipTransfer?.role === "claimed_from_peer_instance" &&
+							card.taskPeerInstanceOwnershipTransfer.claimId === record.claimId &&
+							card.taskPeerInstanceOwnershipTransfer.phase === "awaiting_source_release";
+						if (isOurs) removed = true;
+						return !isOurs;
+					});
+					return cards.length === column.cards.length ? column : { ...column, cards };
+				});
+				return { board: removed ? { ...state.board, columns } : state.board, value: removed, save: removed };
+			},
+		);
+		if (discardMutation.value) registry.setTaskPeerInstanceOwnershipTransfer(record.reservedTargetTaskId, undefined);
+		await removeWorktreeMaterializedByThisClaim(record, workspacePath);
+		if (record.createdLocalBranchName && record.manifest) {
+			// 只删本次认领新建、仍指向来源 HEAD、也没有被别的工作树检出的分支。
+			const branchRef = `refs/heads/${record.createdLocalBranchName}`;
+			const tip = await runGit(workspacePath, ["rev-parse", "--verify", "--quiet", `${branchRef}^{commit}`]);
+			const checkedOut = await runGit(workspacePath, ["worktree", "list", "--porcelain"]);
+			if (
+				tip.ok &&
+				tip.stdout === record.manifest.git.headCommit &&
+				!(checkedOut.ok && checkedOut.stdout.split("\n").includes(`branch ${branchRef}`))
+			)
+				await runGit(workspacePath, ["update-ref", "-d", branchRef, record.manifest.git.headCommit]);
+		}
+		const listed = await runGit(workspacePath, [
+			"for-each-ref",
+			"--format=%(refname)",
+			`refs/kanban/task-peer-claims/${record.claimId}/`,
+		]);
+		for (const refName of listed.ok ? listed.stdout.split("\n").filter(Boolean) : [])
+			await runGit(workspacePath, ["update-ref", "-d", refName]);
+		await removePeerTaskClaimMaterial(record.claimId);
+		broadcastTarget(record);
+	};
+
+	// 工作树只在确认是本次认领物化出来的时候才删：本机卡就是本次认领的那张，或者（卡已不在、物化中断时）工作树的 HEAD
+	// 正是来源 HEAD。不认识的工作树保留不动、如实报错。删除失败也报错，让作业重试，不把记录写成已丢弃。
+	const removeWorktreeMaterializedByThisClaim = async (record: PeerTaskClaimRecord, workspacePath: string) => {
+		const board = await loadWorkspaceBoardById(record.target.workspaceId);
+		const cardWithReservedId = board.columns
+			.flatMap((column) => column.cards)
+			.find((card) => card.id === record.reservedTargetTaskId);
+		if (cardWithReservedId) return;
+		const pathInfo = await getTaskWorkspacePathInfo({
+			cwd: workspacePath,
+			taskId: record.reservedTargetTaskId,
+			baseRef: record.manifest?.git.headCommit ?? "HEAD",
+			worktreeMode: "branch",
+		});
+		if (!pathInfo.exists) return;
+		const head = await runGit(pathInfo.path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+		if (!record.manifest || !head.ok || head.stdout !== record.manifest.git.headCommit) {
+			deps.warn(
+				`[peer-task-claim] 预留任务号 ${record.reservedTargetTaskId} 下有一份不属于本次认领的工作树，保留不动 claim=${record.claimId}`,
+			);
+			return;
+		}
+		const deleted = await deleteTaskWorktree({
+			repoPath: workspacePath,
+			taskId: record.reservedTargetTaskId,
+			worktreeMode: "branch",
+			skipTaskPatchCaptureBeforeRemoval: true,
+		});
+		if (!deleted.ok) throw new Error(`清理本次认领物化的工作树失败：${deleted.error ?? "未知原因"}`);
+	};
+
+	const settleAsDiscarded = async (
+		record: PeerTaskClaimRecord,
+		code: NonNullable<PeerTaskClaimRecord["outcome"]>["code"],
+		message: string,
+	) => {
+		await removeLocalMaterialization(record);
+		// 撤权之后丢弃的，连记录里从来源读来的内容（清单、标题、阻塞项、提示）也一并清掉：凡是从该实例读来的缓存都要删。
+		const scrubSourceContent = code === "source_access_revoked_before_commit";
+		await update(record.claimId, () => ({
+			phase: "discarded",
+			outcome: { code, message },
+			lastError: null,
+			custodianRuntimeProcessInstanceId: null,
+			...(scrubSourceContent
+				? { manifest: null, sourceTaskTitle: null, rejectionBlockers: [], notices: [], sourceWaitingFor: null }
+				: {}),
+		}));
+	};
+
+	// ── 各阶段 ──────────────────────────────────────────────────────────────────────
+
+	const downloadMaterial = async (record: PeerTaskClaimRecord) => {
+		const manifest = record.manifest;
+		if (!manifest) throw new Error("还没有材料清单。");
+		const peerId = record.sourcePeerInstance.persistentKanbanInstanceId;
+		const generation = revocationGenerationByPeerInstanceId.get(peerId) ?? 0;
+		const client = await sourceClientOf(record, BLOB_READ_TIMEOUT_MS);
+		for (const blob of manifest.blobs) {
+			if (await isPeerTaskClaimMaterialBlobComplete(record.claimId, blob.sha256)) continue;
+			let offset = await readPeerTaskClaimMaterialPartialLength(record.claimId, blob.sha256);
+			while (offset < blob.byteLength) {
+				const chunk = await client.taskPeerRelease.readMaterialBlob.query({
+					claimId: record.claimId,
+					blobSha256: blob.sha256,
+					offset,
+					length: MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES,
+				});
+				if ((revocationGenerationByPeerInstanceId.get(peerId) ?? 0) !== generation)
+					throw new PeerTaskClaimSourceAccessRevokedError("下载期间观察到来源撤销了访问授权。");
+				const data = Buffer.from(chunk.dataBase64, "base64");
+				if (data.length === 0) throw new Error("来源返回了空的材料分块。");
+				await appendPeerTaskClaimMaterialChunk(record.claimId, blob.sha256, data);
+				offset += data.length;
+			}
+			await finalizePeerTaskClaimMaterialBlob(record.claimId, blob.sha256);
+		}
+		return manifest.blobs.map((blob) => blob.sha256);
+	};
+
+	const buildTargetCard = async (
+		record: PeerTaskClaimRecord,
+		snapshot: { boardColumnId: RuntimeBoardColumnId; card: RuntimeBoardCard },
+		createdAt: number,
+	): Promise<RuntimeBoardCard> => {
+		const source = snapshot.card;
+		const portable: Partial<RuntimeBoardCard> = {};
+		for (const fieldName of PORTABLE_TASK_CARD_FIELD_NAMES)
+			if (source[fieldName] !== undefined) Object.assign(portable, { [fieldName]: source[fieldName] });
+		// 权限档位只收紧、不放宽：比本机默认档宽时收紧到默认档，除非本机用户明确授权保留。
+		const targetDefault = resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
+			(await loadRuntimeConfig(record.target.workspacePath)).agentAutonomousModeEnabled,
+		);
+		const sourceMode = source.taskAgentPermissionMode;
+		if (
+			sourceMode &&
+			PERMISSION_MODE_RANK[sourceMode] > PERMISSION_MODE_RANK[targetDefault] &&
+			!record.keepSourceAgentPermissionMode
+		)
+			portable.taskAgentPermissionMode = targetDefault;
+		return {
+			...portable,
+			id: record.reservedTargetTaskId,
+			title: source.title,
+			prompt: source.prompt,
+			startInPlanMode: source.startInPlanMode,
+			baseRef: source.baseRef,
+			worktreeMode: "branch",
+			createdAt,
+			updatedAt: createdAt,
+			taskPeerInstanceOwnershipTransfer: transferOf(record, "awaiting_source_release"),
+		};
+	};
+
+	const insertTargetCardIfMissing = async (
+		record: PeerTaskClaimRecord,
+		card: RuntimeBoardCard,
+		columnId: RuntimeBoardColumnId,
+	) => {
+		const registry = await ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard(
+			record.target.workspaceId,
+			() => loadWorkspaceBoardById(record.target.workspaceId),
+		);
+		// 收紧先改登记再写卡。
+		registry.setTaskPeerInstanceOwnershipTransfer(card.id, card.taskPeerInstanceOwnershipTransfer);
+		try {
+			await mutateWorkspaceState(record.target.workspacePath, intentFor("peer_instance_task_claimed"), (state) => {
+				const existing = state.board.columns
+					.flatMap((column) => column.cards)
+					.find((candidate) => candidate.id === card.id);
+				if (existing) {
+					if (
+						existing.createdAt !== card.createdAt ||
+						existing.taskPeerInstanceOwnershipTransfer?.claimId !== record.claimId
+					)
+						throw new PeerTaskClaimMaterializationError("本机看板上已经有同号的另一张卡。");
+					return { board: state.board, value: undefined, save: false };
+				}
+				const targetColumnId = state.board.columns.some((column) => column.id === columnId) ? columnId : "backlog";
+				return {
+					board: {
+						...state.board,
+						columns: state.board.columns.map((column) =>
+							column.id === targetColumnId ? { ...column, cards: [card, ...column.cards] } : column,
+						),
+					},
+					value: undefined,
+				};
+			});
+		} catch (error) {
+			const board = await loadWorkspaceBoardById(record.target.workspaceId);
+			const actual = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === card.id);
+			registry.setTaskPeerInstanceOwnershipTransfer(card.id, actual?.taskPeerInstanceOwnershipTransfer);
+			throw error;
+		}
+		broadcastTarget(record);
+	};
+
+	const materialize = async (record: PeerTaskClaimRecord): Promise<PeerTaskClaimRecord> => {
+		const manifest = record.manifest;
+		if (!manifest || !record.manifestSha256) throw new PeerTaskClaimMaterializationError("缺少材料清单。");
+		const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(record.target.workspaceId);
+		if (!scope || scope.repoPath !== record.target.workspacePath)
+			throw new PeerTaskClaimMaterializationError("目标项目已不在本机登记，或路径已变化。");
+		const repoPath = scope.repoPath;
+		const objectFormat = await runGit(repoPath, ["rev-parse", "--show-object-format"]);
+		if ((objectFormat.ok && objectFormat.stdout === "sha256" ? "sha256" : "sha1") !== manifest.git.objectFormat)
+			throw new PeerTaskClaimMaterializationError("本机仓库与来源仓库的对象格式不同（sha1 / sha256）。");
+		const fetched = await fetchVerifiedGitBundleIntoRefNamespace({
+			repoPath,
+			bundlePath: peerTaskClaimMaterialBlobPath(record.claimId, manifest.git.bundleBlobSha256),
+			sourceRefNames: manifest.git.sourceRefNames,
+			targetRefNamespace: ["task-peer-claims", record.claimId, record.reservedTargetTaskId],
+		});
+		if (
+			fetched.head !== manifest.git.headCommit ||
+			fetched.index !== manifest.git.indexCommit ||
+			fetched.worktree !== manifest.git.worktreeCommit
+		)
+			throw new PeerTaskClaimMaterializationError("bundle 里的提交与材料清单不一致。");
+		const cardBlob = manifest.blobs.find((blob) => blob.kind === "task_card_snapshot");
+		if (!cardBlob) throw new PeerTaskClaimMaterializationError("材料里没有卡片快照。");
+		const parsedSnapshot = peerTaskClaimCardSnapshotSchema.safeParse(
+			JSON.parse((await readPeerTaskClaimMaterialBlob(record.claimId, cardBlob.sha256)).toString("utf8")),
+		);
+		if (!parsedSnapshot.success) throw new PeerTaskClaimMaterializationError("材料里的卡片快照格式不对。");
+		const snapshot: { boardColumnId: RuntimeBoardColumnId; card: RuntimeBoardCard } = parsedSnapshot.data;
+		// 新代次：目标端永远新建卡（I5）。创建时间先落进记录，重试时按它找卡。
+		const createdAt = record.targetTaskIncarnationCreatedAtEpochMs ?? now();
+		const withIncarnation =
+			record.targetTaskIncarnationCreatedAtEpochMs === null
+				? ((await update(record.claimId, () => ({ targetTaskIncarnationCreatedAtEpochMs: createdAt }))) ?? record)
+				: record;
+		const card = await buildTargetCard(withIncarnation, snapshot, createdAt);
+		await insertTargetCardIfMissing(withIncarnation, card, snapshot.boardColumnId);
+		const ensured = await ensureTaskWorktreeIfDoesntExist({
+			cwd: repoPath,
+			taskId: record.reservedTargetTaskId,
+			baseRef: card.baseRef,
+			worktreeMode: "branch",
+		});
+		if (!ensured.ok) throw new PeerTaskClaimMaterializationError(`物化工作树失败：${ensured.error ?? "未知原因"}`);
+		const worktreePath = ensured.path;
+		// HEAD 在命名分支上、本机又没有同名分支时才建分支，否则保持 detached。
+		// 分支名来自来源的清单，按不可信输入处理：必须是合法分支名、不以 - 开头，参数放在 --end-of-options 之后。
+		const branchName = manifest.git.headBranchName;
+		const branchNameIsSafe =
+			branchName !== null &&
+			!branchName.startsWith("-") &&
+			(await runGit(repoPath, ["check-ref-format", "--branch", branchName])).ok;
+		if (branchName && branchNameIsSafe) {
+			const current = await runGit(worktreePath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+			if (!(current.ok && current.stdout === branchName)) {
+				const exists = await runGit(repoPath, ["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`]);
+				if (!exists.ok) {
+					// 先记下再建：中断后丢弃时也能把它删掉。
+					await update(record.claimId, () => ({ createdLocalBranchName: branchName }));
+					const created = await runGit(repoPath, [
+						"branch",
+						"--end-of-options",
+						branchName,
+						manifest.git.headCommit,
+					]);
+					if (created.ok) await runGit(worktreePath, ["symbolic-ref", "HEAD", `refs/heads/${branchName}`]);
+				}
+			}
+		}
+		const verification = await verifyGitWorkingStateMatchesTrees({
+			worktreePath,
+			expected: {
+				headCommit: manifest.git.headCommit,
+				indexTree: manifest.git.indexTree,
+				worktreeTree: manifest.git.worktreeTree,
+			},
+		});
+		if (!verification.matches) {
+			// 物化半途中断留下的工作树（HEAD 已是来源 HEAD）：删掉重来，作业下一轮会重新物化。HEAD 都对不上的，
+			// 是预留任务号下原有的一份工作树，不属于本次认领，保留不动。
+			const head = await runGit(worktreePath, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+			if (head.ok && head.stdout === manifest.git.headCommit) {
+				const deleted = await deleteTaskWorktree({
+					repoPath,
+					taskId: record.reservedTargetTaskId,
+					worktreeMode: "branch",
+					skipTaskPatchCaptureBeforeRemoval: true,
+				});
+				if (!deleted.ok) throw new Error(`清理核对不一致的工作树失败：${deleted.error ?? "未知原因"}`);
+			}
+			throw new PeerTaskClaimMaterializationError(`回读核对不一致：${verification.mismatches.join("；")}`);
+		}
+		const next = await update(record.claimId, () => ({
+			phase: "materialized",
+			readbackEvidence: {
+				manifestSha256: record.manifestSha256 as string,
+				headCommit: manifest.git.headCommit,
+				indexTree: manifest.git.indexTree,
+				worktreeTree: manifest.git.worktreeTree,
+				verifiedBlobSha256s: record.verifiedBlobSha256s,
+			},
+			lastError: null,
+		}));
+		return next ?? record;
+	};
+
+	const activate = async (record: PeerTaskClaimRecord) => {
+		if (record.targetTaskIncarnationCreatedAtEpochMs === null) throw new Error("认领记录缺少本机卡的代次。");
+		const board = await loadWorkspaceBoardById(record.target.workspaceId);
+		const card = board.columns
+			.flatMap((column) => column.cards)
+			.find((candidate) => candidate.id === record.reservedTargetTaskId);
+		const transfer = card?.taskPeerInstanceOwnershipTransfer;
+		const cardIsOurs =
+			card?.createdAt === record.targetTaskIncarnationCreatedAtEpochMs &&
+			transfer?.role === "claimed_from_peer_instance" &&
+			transfer.claimId === record.claimId;
+		if (!cardIsOurs) {
+			// 来源已经迁出（执行归属已在本机），本机却找不到这张卡：不宣布激活成功，材料保留在本机，也不让来源清理它的副本。
+			await update(record.claimId, () => ({
+				phase: "active",
+				sourceObservedPhase: "released",
+				activatedAtEpochMs: now(),
+				outcome: {
+					code: "activated",
+					message:
+						"来源已确认迁出，但本机看板上找不到认领来的这张卡；材料保留在本机，来源上的副本也不清理，需要人工处理。",
+				},
+				lastError: null,
+				custodianRuntimeProcessInstanceId: null,
+			}));
+			deps.warn(`[peer-task-claim] 来源已迁出，本机却找不到认领来的卡 claim=${record.claimId}`);
+			broadcastTarget(record);
+			return;
+		}
+		if (transfer.phase !== "active")
+			await writeTaskCardPeerInstanceOwnershipTransfer({
+				workspaceId: record.target.workspaceId,
+				workspacePath: record.target.workspacePath,
+				taskId: record.reservedTargetTaskId,
+				taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+				expectedClaimIdBeforeWrite: record.claimId,
+				nextTransfer: transferOf(record, "active"),
+				intent: intentFor("peer_instance_task_claim_activated"),
+			});
+		const activated = await update(record.claimId, () => ({
+			phase: "active",
+			sourceObservedPhase: "released",
+			activatedAtEpochMs: now(),
+			outcome: { code: "activated", message: "来源已确认迁出，任务已在本机激活。" },
+			lastError: null,
+		}));
+		broadcastTarget(record);
+		await removePeerTaskClaimMaterial(record.claimId).catch(() => undefined);
+		if (activated) await acknowledgeSource(activated);
+	};
+
+	const acknowledgeSource = async (record: PeerTaskClaimRecord) => {
+		try {
+			const client = await sourceClientOf(record);
+			await client.taskPeerRelease.acknowledge.mutate({ claimId: record.claimId });
+			await update(record.claimId, () => ({ sourceAcknowledgedAtEpochMs: now() }));
+		} catch (error) {
+			// 只是让来源可以清理材料副本；下次启动恢复时再试。
+			deps.warn(`[peer-task-claim] 向来源确认激活失败 claim=${record.claimId} ${String(error)}`);
+		}
+	};
+
+	const observeSourceStatus = (status: PeerTaskReleaseStatus | undefined) => status ?? null;
+
+	type StepResult = "continue" | "wait" | "retry" | "stop";
+
+	// commit 已发出、来源却找不到这次认领（例如应答丢失后重新配对、来源记录丢失）：保持待接续，按退避继续对账。
+	// 来源在新 grant 下能按同一来访实例找回旧记录（见迁出服务的对账定位），重新配对后这里会自然走到 released。
+	const holdCommitOutcomeUnknown = async (record: PeerTaskClaimRecord, sourceMessage: string | null) => {
+		await update(record.claimId, () => ({
+			sourceObservedPhase: "unknown",
+			lastError: {
+				message: `来源找不到这次认领，无法确认是否已迁出；本机的物化保留不动、继续对账${sourceMessage ? `（来源：${sourceMessage}）` : ""}。来源永久不可用时可以「复制为独立新任务」。`,
+				atEpochMs: now(),
+				retrying: true,
+			},
+		}));
+		return "retry" as const;
+	};
+
+	const step = async (record: PeerTaskClaimRecord): Promise<StepResult> => {
+		switch (record.phase) {
+			case "preparing": {
+				const client = await sourceClientOf(record);
+				const haves = await listTargetRepositoryHaveCommits(record.target.workspacePath);
+				const response = await client.taskPeerRelease.request.mutate({
+					items: [{ claimId: record.claimId, sourceTask: record.sourceTask, busyStrategy: record.busyStrategy }],
+					prerequisiteHaveCommits: haves,
+				});
+				const outcome = response.results[0];
+				if (!outcome) throw new Error("来源没有返回受理结果。");
+				if (outcome.outcome === "rejected") {
+					await update(record.claimId, () => ({
+						phase: "failed",
+						outcome: { code: "rejected_by_source", message: outcome.message },
+						rejectionBlockers: outcome.blockers,
+						custodianRuntimeProcessInstanceId: null,
+					}));
+					return "stop";
+				}
+				await update(record.claimId, () => ({
+					phase: "awaiting_source_freeze",
+					sourceObservedPhase: outcome.status.found ? outcome.status.phase : "unknown",
+				}));
+				return "continue";
+			}
+			case "awaiting_source_freeze": {
+				const client = await sourceClientOf(record);
+				const status = observeSourceStatus(
+					(await client.taskPeerRelease.getStatus.query({ claimIds: [record.claimId] })).releases[0],
+				);
+				if (!status?.found) {
+					await update(record.claimId, () => ({
+						sourceObservedPhase: "unknown",
+						lastError: { message: "来源暂时找不到这次认领，保持待接续。", atEpochMs: now(), retrying: true },
+					}));
+					return "wait";
+				}
+				if (status.phase === "aborted") {
+					await settleAsDiscarded(record, "source_aborted", status.abortMessage ?? "来源中止了迁出。");
+					return "stop";
+				}
+				if (status.phase === "requested") {
+					await update(record.claimId, () => ({
+						sourceObservedPhase: "requested",
+						sourceWaitingFor: status.waitingFor,
+					}));
+					return "wait";
+				}
+				if (status.phase === "released" || !status.manifest || !status.manifestSha256)
+					throw new Error("来源报告的状态与认领进度不符。");
+				if (computePeerTaskReleaseManifestSha256(status.manifest) !== status.manifestSha256)
+					throw new PeerTaskClaimMaterializationError("来源给出的材料清单与摘要不符。");
+				const withManifest =
+					(await update(record.claimId, () => ({
+						sourceObservedPhase: "frozen",
+						sourceWaitingFor: null,
+						manifest: status.manifest,
+						manifestSha256: status.manifestSha256,
+						notices: status.manifest?.notices ?? [],
+					}))) ?? record;
+				const verified = await downloadMaterial(withManifest);
+				await update(record.claimId, () => ({
+					phase: "material_fetched",
+					verifiedBlobSha256s: verified,
+					lastError: null,
+				}));
+				return "continue";
+			}
+			case "material_fetched": {
+				await materialize(record);
+				materializationAttemptsByClaimId.delete(record.claimId);
+				return "continue";
+			}
+			case "materialized": {
+				// commit 之前最后一次确认来源仍授权：作业期间（心跳、别的请求）观察到过撤权，或此刻来源拒绝访问，都按
+				// 「commit 之前观察到撤权」丢弃本机物化，不进入 commit_sent（之后再遇撤权就只能保留待接续了）。
+				const peerId = record.sourcePeerInstance.persistentKanbanInstanceId;
+				if (
+					(revocationGenerationByPeerInstanceId.get(peerId) ?? 0) !==
+					(revocationGenerationAtJobStartByClaimId.get(record.claimId) ?? 0)
+				)
+					throw new PeerTaskClaimSourceAccessRevokedError("作业期间观察到来源撤销了访问授权。");
+				const client = await sourceClientOf(record);
+				const status = (await client.taskPeerRelease.getStatus.query({ claimIds: [record.claimId] })).releases[0];
+				if (status?.found && status.phase === "aborted") {
+					await settleAsDiscarded(record, "source_aborted", status.abortMessage ?? "来源中止了迁出。");
+					return "stop";
+				}
+				// 先落 commit_sent 再发送：之后不管应答丢没丢，都只能对账，不能当作没发生。
+				await update(record.claimId, (current) => ({
+					phase: "commit_sent",
+					commitFirstSentAtEpochMs: current.commitFirstSentAtEpochMs ?? now(),
+				}));
+				return "continue";
+			}
+			case "commit_sent": {
+				if (!record.readbackEvidence || record.targetTaskIncarnationCreatedAtEpochMs === null)
+					throw new Error("认领记录缺少回读证据。");
+				const client = await sourceClientOf(record);
+				const response = await client.taskPeerRelease.commit.mutate({
+					claimId: record.claimId,
+					readbackEvidence: record.readbackEvidence,
+					claimedTaskOnPeerInstance: {
+						workspaceId: record.target.workspaceId,
+						taskId: record.reservedTargetTaskId,
+						taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+					},
+				});
+				if (response.outcome === "released") {
+					await activate(record);
+					return "stop";
+				}
+				if (response.outcome === "aborted") {
+					await settleAsDiscarded(record, "source_aborted", response.message ?? "来源中止了迁出。");
+					return "stop";
+				}
+				// 来源找不到这次认领：结果未知（I3）。commit 可能已经生效、只是应答丢了，不能当成中止去删本机物化。
+				if (!response.status.found) return await holdCommitOutcomeUnknown(record, response.message);
+				// 被拒：A 仍是 frozen（回读证据不符）或还没冻结完。先请 A 取消，确认中止后再清理本机。
+				const cancelled = await client.taskPeerRelease.cancel.mutate({ claimId: record.claimId });
+				if (cancelled.outcome === "already_released") {
+					await activate(record);
+					return "stop";
+				}
+				if (cancelled.outcome === "not_found") return await holdCommitOutcomeUnknown(record, response.message);
+				await settleAsDiscarded(record, "materialization_failed", response.message ?? "来源拒绝了回读证据。");
+				return "stop";
+			}
+			default:
+				return "stop";
+		}
+	};
+
+	// 被降档（403，授权还在但档位不够）：用只读的 getStatus 按原 claimId 对账后再决定。
+	const reconcileAfterForbidden = async (record: PeerTaskClaimRecord, message: string): Promise<"retry" | "stop"> => {
+		let status: PeerTaskReleaseStatus | undefined;
+		try {
+			const client = await sourceClientOf(record);
+			status = (await client.taskPeerRelease.getStatus.query({ claimIds: [record.claimId] })).releases[0];
+		} catch {
+			return "retry";
+		}
+		if (status?.found && status.phase === "released") {
+			await activate(record);
+			return "stop";
+		}
+		if (status?.found && status.phase === "aborted") {
+			await settleAsDiscarded(record, "source_aborted", status.abortMessage ?? "来源中止了迁出。");
+			return "stop";
+		}
+		if (record.phase === "preparing") {
+			if (status?.found) {
+				await update(record.claimId, () => ({
+					phase: "awaiting_source_freeze",
+					sourceObservedPhase: status.phase,
+				}));
+				return "retry";
+			}
+			await update(record.claimId, () => ({
+				phase: "failed",
+				outcome: { code: "rejected_by_source", message },
+				custodianRuntimeProcessInstanceId: null,
+			}));
+			return "stop";
+		}
+		if (record.phase === "commit_sent") {
+			// 结果未知，不删本机物化。停下作业（心跳随之停止），来源的租约过期后会自动中止；过一个租约周期再来对账。
+			await update(record.claimId, () => ({
+				lastError: {
+					message: `来源降低了访问档位，提交不了：${message}。本机的物化保留不动，稍后对账。`,
+					atEpochMs: now(),
+					retrying: true,
+				},
+				custodianRuntimeProcessInstanceId: null,
+			}));
+			scheduleJobResume(record.claimId, COMMIT_FORBIDDEN_RECONCILIATION_DELAY_MS);
+			return "stop";
+		}
+		// commit 之前：A 不可能已迁出。丢弃本机物化、停止心跳，A 的租约过期后自动解除围栏。
+		await settleAsDiscarded(record, "rejected_by_source", `来源降低了访问档位（认领需要 operate）：${message}`);
+		return "stop";
+	};
+
+	const handleStepError = async (record: PeerTaskClaimRecord, error: unknown): Promise<"retry" | "stop"> => {
+		const message = error instanceof Error ? error.message : String(error);
+		const classification = classifyPeerKanbanInstanceIngressRequestFailure(error);
+		const revoked = error instanceof PeerTaskClaimSourceAccessRevokedError || classification.kind === "access_denied";
+		if (revoked) {
+			if (record.phase === "commit_sent") {
+				await update(record.claimId, () => ({
+					lastError: {
+						message:
+							"来源已拒绝访问，无法确认是否已迁出；本机的物化保留不动。来源永久不可用时可以「复制为独立新任务」。",
+						atEpochMs: now(),
+						retrying: false,
+					},
+					custodianRuntimeProcessInstanceId: null,
+				}));
+				return "stop";
+			}
+			await settleAsDiscarded(record, "source_access_revoked_before_commit", `来源拒绝访问：${message}`);
+			return "stop";
+		}
+		const httpCode =
+			typeof error === "object" && error !== null && "data" in error
+				? (error as { data?: { code?: unknown } | null }).data?.code
+				: undefined;
+		if (httpCode === "FORBIDDEN") return await reconcileAfterForbidden(record, message);
+		// 确定性的失败（本机物化、bundle 校验、材料不符、来源按请求报错）计入上限；连不上来源不计，按退避一直重试。
+		const deterministic =
+			error instanceof PeerTaskClaimMaterializationError ||
+			!(error instanceof TRPCClientError) ||
+			classification.kind === "peer_reported_error";
+		if (deterministic) {
+			const attempts = (materializationAttemptsByClaimId.get(record.claimId) ?? 0) + 1;
+			materializationAttemptsByClaimId.set(record.claimId, attempts);
+			if (attempts >= MATERIALIZATION_ATTEMPT_LIMIT && record.phase !== "commit_sent") {
+				try {
+					const client = await sourceClientOf(record);
+					await client.taskPeerRelease.cancel.mutate({ claimId: record.claimId });
+				} catch {
+					// 取消不到也无妨：来源的租约过期后会自动中止并解除围栏。
+				}
+				await settleAsDiscarded(record, "materialization_failed", message);
+				return "stop";
+			}
+		}
+		await update(record.claimId, () => ({ lastError: { message, atEpochMs: now(), retrying: true } }));
+		return "retry";
+	};
+
+	const heartbeatOnce = async (claimId: string) => {
+		const record = await readPeerTaskClaimRecord(claimId);
+		if (!record || isPeerTaskClaimRecordSettled(record) || record.phase === "preparing") return;
+		try {
+			const client = await sourceClientOf(record);
+			await client.taskPeerRelease.getStatus.query({ claimIds: [claimId] });
+		} catch {
+			// 心跳失败不影响作业本身；主循环自己会遇到同样的错误并处理。
+		}
+	};
+
+	const takeCustody = async (claimId: string): Promise<boolean> => {
+		const live = await readLiveRuntimeProcessInstanceIds().catch(() => new Set<string>());
+		return await mutatePeerTaskClaimRecord(claimId, (current) => {
+			if (!current || isPeerTaskClaimRecordSettled(current)) return { next: null, result: false };
+			const custodian = current.custodianRuntimeProcessInstanceId;
+			if (custodian && custodian !== thisRuntimeProcessInstanceId && live.has(custodian))
+				return { next: null, result: false };
+			return {
+				next: {
+					...current,
+					custodianRuntimeProcessInstanceId: thisRuntimeProcessInstanceId,
+					updatedAtEpochMs: now(),
+				},
+				result: true,
+			};
+		});
+	};
+
+	const runJob = async (claimId: string) => {
+		if (!(await takeCustody(claimId))) {
+			// 托管者看起来还活着：可能是共享数据根的另一个进程在跑，也可能是刚崩溃、心跳还在宽限期内。过一会儿再试，
+			// 不能只在启动时扫一次就放弃。
+			scheduleJobResume(claimId, CUSTODY_RETRY_DELAY_MS);
+			return;
+		}
+		const record = await readPeerTaskClaimRecord(claimId);
+		if (record)
+			revocationGenerationAtJobStartByClaimId.set(
+				claimId,
+				revocationGenerationByPeerInstanceId.get(record.sourcePeerInstance.persistentKanbanInstanceId) ?? 0,
+			);
+		const heartbeat = setInterval(() => void heartbeatOnce(claimId), heartbeatIntervalMs);
+		heartbeat.unref?.();
+		let backoffMs = 1_000;
+		try {
+			while (!closed) {
+				const outcome = await withClaimMutex(claimId, async () => {
+					const record = await readPeerTaskClaimRecord(claimId);
+					if (
+						!record ||
+						isPeerTaskClaimRecordSettled(record) ||
+						record.custodianRuntimeProcessInstanceId !== thisRuntimeProcessInstanceId
+					)
+						return "stop" as const;
+					try {
+						return await step(record);
+					} catch (error) {
+						return (await handleStepError(record, error)) === "stop" ? ("stop" as const) : ("retry" as const);
+					}
+				});
+				if (outcome === "stop") return;
+				if (outcome === "retry") {
+					await sleep(backoffMs);
+					backoffMs = Math.min(backoffMs * 2, MAXIMUM_BACKOFF_MS);
+					continue;
+				}
+				backoffMs = 1_000;
+				if (outcome === "wait") await sleep(pollIntervalMs);
+			}
+		} finally {
+			clearInterval(heartbeat);
+			revocationGenerationAtJobStartByClaimId.delete(claimId);
+		}
+	};
+
+	function scheduleJobResume(claimId: string, delayMs: number) {
+		if (closed || resumeTimersByClaimId.has(claimId)) return;
+		const timer = setTimeout(() => {
+			resumeTimersByClaimId.delete(claimId);
+			void readPeerTaskClaimRecord(claimId)
+				.then((record) => {
+					if (record && !isPeerTaskClaimRecordSettled(record)) startJob(claimId);
+				})
+				.catch((error: unknown) => deps.warn(`[peer-task-claim] 恢复作业失败 claim=${claimId} ${String(error)}`));
+		}, delayMs);
+		timer.unref?.();
+		resumeTimersByClaimId.set(claimId, timer);
+	}
+
+	const startJob = (claimId: string) => {
+		if (closed || jobsByClaimId.has(claimId)) return;
+		const job = runJob(claimId)
+			.catch((error: unknown) => deps.warn(`[peer-task-claim] 作业异常 claim=${claimId} ${String(error)}`))
+			.finally(() => jobsByClaimId.delete(claimId));
+		jobsByClaimId.set(claimId, job);
+	};
+
+	// ── 本机接口 ────────────────────────────────────────────────────────────────────
+
+	const listTargetRepositoryHaveCommits = async (repoPath: string): Promise<string[]> => {
+		const refs = await runGit(repoPath, [
+			"for-each-ref",
+			"--count=200",
+			"--sort=-committerdate",
+			"--format=%(objectname)",
+			"refs/heads",
+			"refs/remotes",
+		]);
+		return refs.ok ? [...new Set(refs.stdout.split("\n").filter((line) => /^[0-9a-f]{40,64}$/u.test(line)))] : [];
+	};
+
+	const resolveSourcePeer = async (peerInstanceId: string) => {
+		const peer = await findPairedPeerKanbanInstanceRecordWithAccessToken(peerInstanceId);
+		if (!peer) throw new PeerTaskClaimRequestError("没有这个已配对实例；用 kanban instance peer list 查看。");
+		return peer;
+	};
+
+	const findOpenClaimForSourceTask = async (peerInstanceId: string, sourceWorkspaceId: string, taskId: string) =>
+		(await listPeerTaskClaimRecords()).find(
+			(record) =>
+				!isPeerTaskClaimRecordSettled(record) &&
+				record.sourcePeerInstance.persistentKanbanInstanceId === peerInstanceId &&
+				record.sourceTask.workspaceId === sourceWorkspaceId &&
+				record.sourceTask.taskId === taskId,
+		) ?? null;
+
+	const preview = async (input: {
+		sourcePeerInstanceId: string;
+		sourceWorkspaceId: string;
+		taskIds: string[];
+		targetWorkspaceId: string | null;
+	}): Promise<PeerTaskClaimPreviewResponse> => {
+		await resolveSourcePeer(input.sourcePeerInstanceId);
+		const target = input.targetWorkspaceId
+			? await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(input.targetWorkspaceId)
+			: null;
+		if (input.targetWorkspaceId && !target) throw new PeerTaskClaimRequestError("目标项目没有在本机登记。");
+		const haves = target ? await listTargetRepositoryHaveCommits(target.repoPath) : [];
+		const client = await clientFor(input.sourcePeerInstanceId, input.sourceWorkspaceId);
+		const source = await client.taskPeerRelease.preview.query({
+			taskIds: input.taskIds,
+			prerequisiteHaveCommits: haves,
+		});
+		const candidates: PeerTaskClaimPreviewResponse["targetProjectCandidates"] = [];
+		const sourceOrigin = source.repository.originUrlWithoutCredentials
+			? normalizeRemoteUrlForMatching(source.repository.originUrlWithoutCredentials)
+			: null;
+		for (const entry of await listWorkspaceIndexEntries()) {
+			const origin = await runGit(entry.repoPath, ["remote", "get-url", "origin"]);
+			if (sourceOrigin && origin.ok && normalizeRemoteUrlForMatching(origin.stdout) === sourceOrigin)
+				candidates.push({ workspaceId: entry.workspaceId, workspacePath: entry.repoPath, matchedBy: "origin_url" });
+			else if (basename(entry.repoPath) === source.repository.repositoryDirectoryName)
+				candidates.push({
+					workspaceId: entry.workspaceId,
+					workspacePath: entry.repoPath,
+					matchedBy: "directory_name",
+				});
+		}
+		const runtimeConfig = await loadRuntimeConfig(target?.repoPath ?? candidates[0]?.workspacePath ?? process.cwd());
+		const existingOpenClaims: PeerTaskClaimPreviewResponse["existingOpenClaims"] = [];
+		for (const taskId of input.taskIds) {
+			const open = await findOpenClaimForSourceTask(input.sourcePeerInstanceId, input.sourceWorkspaceId, taskId);
+			if (open) existingOpenClaims.push({ taskId, claimId: open.claimId, phase: open.phase });
+		}
+		return {
+			source,
+			targetProjectCandidates: candidates,
+			// 只在唯一一个按 origin URL 匹配到的候选时自动选中；只按目录名匹配到的可能是无关仓库，必须显式指定。
+			selectedTargetWorkspaceId:
+				target?.workspaceId ??
+				(candidates.length === 1 && candidates[0]?.matchedBy === "origin_url" ? candidates[0].workspaceId : null),
+			targetDefaultTaskAgentPermissionMode: resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
+				runtimeConfig.agentAutonomousModeEnabled,
+			),
+			existingOpenClaims,
+		};
+	};
+
+	// 同一来源项目的发起串行执行：查已有认领、预检、落盘新记录之间不能交错，否则并发发起会给同一张卡建出两条认领。
+	const startChainBySourceWorkspace = new Map<string, Promise<unknown>>();
+
+	const start = async (
+		input: PeerTaskClaimStartRequest,
+		claimInitiator: PeerTaskClaimInitiator,
+	): Promise<PeerTaskClaimStartResponse> => {
+		const key = `${input.sourcePeerInstanceId}\u0000${input.sourceWorkspaceId}`;
+		const previous = startChainBySourceWorkspace.get(key) ?? Promise.resolve();
+		const run = previous.catch(() => undefined).then(() => startSerially(input, claimInitiator));
+		startChainBySourceWorkspace.set(key, run);
+		try {
+			return await run;
+		} finally {
+			if (startChainBySourceWorkspace.get(key) === run) startChainBySourceWorkspace.delete(key);
+		}
+	};
+
+	const startSerially = async (
+		input: PeerTaskClaimStartRequest,
+		claimInitiator: PeerTaskClaimInitiator,
+	): Promise<PeerTaskClaimStartResponse> => {
+		const peer = await resolveSourcePeer(input.sourcePeerInstanceId);
+		const target = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(input.targetWorkspaceId);
+		if (!target)
+			throw new PeerTaskClaimRequestError(
+				"目标项目没有在本机登记。先按显式登记流程登记（或克隆后登记）目标项目，再认领。",
+			);
+		if (input.keepSourceAgentPermissionMode && !input.agentPermissionModeAuthorization)
+			throw new PeerTaskClaimRequestError(
+				"保留来源卡更宽的权限档位需要本机用户明确授权：请附上授权原话与来源（--authorization-user-quote / --authorization-source-reference）。",
+			);
+		const claims: PeerTaskClaimStartResponse["claims"] = [];
+		const notStarted: PeerTaskClaimStartResponse["notStarted"] = [];
+		const pending: string[] = [];
+		for (const taskId of input.taskIds) {
+			const open = await findOpenClaimForSourceTask(input.sourcePeerInstanceId, input.sourceWorkspaceId, taskId);
+			if (open) {
+				claims.push({ taskId, claimId: open.claimId, reusedExistingOpenClaim: true, record: open });
+				startJob(open.claimId);
+			} else pending.push(taskId);
+		}
+		if (pending.length) {
+			// 代次与标题在预检时自动绑定：认领的是此刻看到的这一代卡。
+			const client = await clientFor(input.sourcePeerInstanceId, input.sourceWorkspaceId);
+			const sourcePreview = await client.taskPeerRelease.preview.query({
+				taskIds: pending,
+				// 带上目标仓库已有的提交：体量按增量估算，大仓库不会因为完整历史被误判超限。
+				prerequisiteHaveCommits: await listTargetRepositoryHaveCommits(target.repoPath),
+			});
+			for (const task of sourcePreview.tasks) {
+				if (!task.found || task.taskIncarnationCreatedAtEpochMs === null || task.blockers.length) {
+					notStarted.push({
+						taskId: task.taskId,
+						message: task.found ? "来源上的这张卡当前不能迁出。" : "来源上找不到这张卡。",
+						blockers: task.blockers,
+					});
+					continue;
+				}
+				const board = await loadWorkspaceBoardById(target.workspaceId);
+				const reservedTargetTaskId =
+					(await allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable({
+						requestingWorkspaceId: target.workspaceId,
+						preferredTaskIds: [task.taskId],
+					})) ??
+					(board.columns.some((column) => column.cards.some((card) => card.id === task.taskId))
+						? createUniqueTaskId(
+								new Set(board.columns.flatMap((column) => column.cards.map((card) => card.id))),
+								() => randomUUID(),
+							)
+						: task.taskId);
+				const claimId = randomUUID();
+				const record: PeerTaskClaimRecord = {
+					schemaVersion: 1,
+					claimId,
+					createdAtEpochMs: now(),
+					updatedAtEpochMs: now(),
+					sourcePeerInstance: {
+						persistentKanbanInstanceId: peer.persistentKanbanInstanceId,
+						displayName: peer.displayName,
+					},
+					sourceTask: {
+						workspaceId: input.sourceWorkspaceId,
+						taskId: task.taskId,
+						taskIncarnationCreatedAtEpochMs: task.taskIncarnationCreatedAtEpochMs,
+					},
+					sourceTaskTitle: task.title,
+					target: { workspaceId: target.workspaceId, workspacePath: target.repoPath },
+					reservedTargetTaskId,
+					busyStrategy: input.busyStrategy,
+					claimInitiator,
+					keepSourceAgentPermissionMode: input.keepSourceAgentPermissionMode,
+					agentPermissionModeAuthorization: input.agentPermissionModeAuthorization ?? null,
+					phase: "preparing",
+					sourceObservedPhase: "unknown",
+					sourceWaitingFor: null,
+					manifest: null,
+					manifestSha256: null,
+					verifiedBlobSha256s: [],
+					targetTaskIncarnationCreatedAtEpochMs: null,
+					readbackEvidence: null,
+					commitFirstSentAtEpochMs: null,
+					activatedAtEpochMs: null,
+					sourceAcknowledgedAtEpochMs: null,
+					rejectionBlockers: [],
+					notices: task.notices,
+					lastError: null,
+					outcome: null,
+					custodianRuntimeProcessInstanceId: null,
+					createdLocalBranchName: null,
+				};
+				// 第一次发送之前先落盘 claimId 与预留的任务号。
+				await mutatePeerTaskClaimRecord(claimId, () => ({ next: record, result: undefined }));
+				claims.push({ taskId: task.taskId, claimId, reusedExistingOpenClaim: false, record });
+				startJob(claimId);
+			}
+		}
+		return { claims, notStarted };
+	};
+
+	const listStatus = async (claimIds?: string[]) => {
+		const records = await listPeerTaskClaimRecords();
+		return { claims: claimIds?.length ? records.filter((record) => claimIds.includes(record.claimId)) : records };
+	};
+
+	// 用户在 commit 之前丢弃：先请来源取消（取消不到也无妨，来源的租约过期后自动中止），再清理本机。
+	// commit 发出之后不能丢弃：执行归属可能已经转过来，只能对账（或在来源永久不可用时复制为独立新任务）。
+	const discard = async (claimId: string) =>
+		await withClaimMutex(claimId, async () => {
+			const record = await readPeerTaskClaimRecord(claimId);
+			if (!record) return { discarded: false, message: "没有这条认领。", record: null };
+			if (isPeerTaskClaimRecordSettled(record)) return { discarded: false, message: "这条认领已经结束。", record };
+			let sourceStatus: PeerTaskReleaseStatus | null = null;
+			try {
+				const client = await sourceClientOf(record);
+				if (record.phase !== "preparing") {
+					const cancelled = await client.taskPeerRelease.cancel.mutate({ claimId });
+					sourceStatus = cancelled.status;
+					if (cancelled.outcome === "already_released") {
+						await activate(record);
+						return {
+							discarded: false,
+							message: "来源已经确认迁出，任务已在本机激活，不能再丢弃。",
+							record: await readPeerTaskClaimRecord(claimId),
+						};
+					}
+				}
+			} catch {
+				sourceStatus = null;
+			}
+			if (record.phase === "commit_sent" && !(sourceStatus?.found && sourceStatus.phase === "aborted"))
+				return {
+					discarded: false,
+					message: "已经向来源提交过认领，结果未确认，不能丢弃；等来源可达后会自动对账。",
+					record,
+				};
+			await settleAsDiscarded(record, "discarded_by_user", "用户在提交之前丢弃了认领。");
+			return {
+				discarded: true,
+				message: "已丢弃认领，本机的卡与工作树已清理。",
+				record: await readPeerTaskClaimRecord(claimId),
+			};
+		});
+
+	// 来源永久不可用、又已经向它提交过（或物化之后再也联系不上）时，本机用户唯一的出路：把已物化、被围栏的卡转成
+	// 独立的可执行卡。没有来源的迁出证据，来源那张卡可能还在甚至还在跑，所以须明确授权，卡上留醒目标记，认领不算激活。
+	const copyAsIndependentTask = async (
+		claimId: string,
+		authorization: { userQuote: string; sourceReference: string },
+	) =>
+		await withClaimMutex(claimId, async () => {
+			const record = await readPeerTaskClaimRecord(claimId);
+			if (!record) return { copied: false, message: "没有这条认领。", record: null };
+			if (record.phase !== "materialized" && record.phase !== "commit_sent")
+				return {
+					copied: false,
+					message: "只有本机已经物化、正在等来源确认的认领才能复制为独立新任务。",
+					record,
+				};
+			if (record.targetTaskIncarnationCreatedAtEpochMs === null)
+				return { copied: false, message: "认领记录缺少本机卡的代次。", record };
+			await writeTaskCardPeerInstanceOwnershipTransfer({
+				workspaceId: record.target.workspaceId,
+				workspacePath: record.target.workspacePath,
+				taskId: record.reservedTargetTaskId,
+				taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+				expectedClaimIdBeforeWrite: record.claimId,
+				nextTransfer: {
+					role: "copied_from_peer_instance_without_release_evidence",
+					claimId: record.claimId,
+					sourcePeerInstance: record.sourcePeerInstance,
+					sourceTask: record.sourceTask,
+					claimInitiator: record.claimInitiator,
+					copiedAtEpochMs: now(),
+					lastChangedAtEpochMs: now(),
+				},
+				intent: intentFor("peer_instance_task_claim_copied_without_source_release_evidence"),
+			});
+			const copied = await update(claimId, () => ({
+				phase: "copied_as_independent_task",
+				outcome: {
+					code: "copied_without_source_release_evidence",
+					message: `用户授权复制为独立新任务（${authorization.sourceReference}）：「${authorization.userQuote}」。来源上的卡没有迁出证据，可能仍在。`,
+				},
+				lastError: null,
+				custodianRuntimeProcessInstanceId: null,
+			}));
+			broadcastTarget(record);
+			await removePeerTaskClaimMaterial(claimId).catch(() => undefined);
+			return { copied: true, message: "已复制为本机的独立任务；来源上的卡不受影响。", record: copied };
+		});
+
+	const recoverPending = async () => {
+		for (const record of await listPeerTaskClaimRecords()) {
+			if (!isPeerTaskClaimRecordSettled(record)) startJob(record.claimId);
+			else if (record.phase === "active" && record.sourceAcknowledgedAtEpochMs === null)
+				void acknowledgeSource(record);
+		}
+	};
+
+	const startRecovery = () => {
+		stopListeningForRevocations = onPeerKanbanInstanceAccessTokenRejected((persistentKanbanInstanceId) => {
+			revocationGenerationByPeerInstanceId.set(
+				persistentKanbanInstanceId,
+				(revocationGenerationByPeerInstanceId.get(persistentKanbanInstanceId) ?? 0) + 1,
+			);
+		});
+		void recoverPending().catch((error: unknown) => deps.warn(`[peer-task-claim] 启动恢复失败：${String(error)}`));
+	};
+
+	const close = async () => {
+		closed = true;
+		for (const timer of resumeTimersByClaimId.values()) clearTimeout(timer);
+		resumeTimersByClaimId.clear();
+		stopListeningForRevocations?.();
+		await Promise.allSettled([...jobsByClaimId.values()]);
+	};
+
+	return {
+		preview,
+		start,
+		listStatus,
+		discard,
+		copyAsIndependentTask,
+		startRecovery,
+		recoverPending,
+		close,
+		// 测试用：等某条认领的作业跑完当前这一轮。
+		waitForJob: async (claimId: string) => await jobsByClaimId.get(claimId),
+		resumeJob: startJob,
+	};
+}
+
+export type PeerTaskClaimService = ReturnType<typeof createPeerTaskClaimService>;

@@ -4,6 +4,7 @@ import {
 } from "../core/queued-task-prompt-native-independent-user-turn-query-recovery";
 import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
+import { getWorkspaceTaskExecutionFenceRegistry } from "../state/workspace-task-execution-fence-registries";
 // 排队 prompt 的出队引擎：agent 这一轮停下来 → 从该任务的 durable 队列里认领队首（及被合并开关链住的
 // 那一串）→ 经既有三 transport 统一发送出口发出去 → 按回执结算。
 //
@@ -433,6 +434,10 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			),
 			nowEpochMs: now(),
 			thisRuntimeProcessInstanceId: custody?.thisRuntimeProcessInstanceId ?? null,
+			isTaskExecutionFencedByPeerInstanceOwnershipTransfer:
+				getWorkspaceTaskExecutionFenceRegistry(workspaceId).readTaskExecutionFence(
+					summary?.taskConversationSessionMetadata?.workspaceTaskId ?? entry.workspaceTaskId ?? entry.taskId,
+				) !== null,
 		});
 
 	const resolveBlockReasonForEntry = (

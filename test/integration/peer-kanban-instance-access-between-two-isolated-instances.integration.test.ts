@@ -451,6 +451,7 @@ describe(
 			expect(advertisedBeforeWebCreate.instances[0]?.owningInstanceAdvertisedAccess).toEqual({
 				grantedPermissionLevel: "operate",
 				acceptsNewTasksFromPeerInstances: true,
+				releasesTasksToPeerInstances: false,
 				peerProtocolVersionCompatible: true,
 			});
 			const createFromWebUi = async (idempotencyKey: string) =>

@@ -161,6 +161,11 @@ import {
 } from "../core/session-activity";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
 import {
+	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
+	type TaskPeerInstanceOwnershipTransferExecutionBlock,
+} from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
+import {
 	recordTaskSessionAutoRestartDecision,
 	recordTaskSessionStartRequestFoldedIntoRunningSession,
 	type TaskSessionStartOrigin,
@@ -1430,7 +1435,17 @@ export interface TerminalSessionManagerOptions {
 	// 按 id 续跑 Claude 前，核对对话是不是正被 Claude Code 自己的后台会话守护进程占着（`/background` 之后），
 	// 空闲就 `claude stop` 收回，回合中就拒绝。由 workspace registry 注入 CLI 实现；缺省不核对（行为与修复前相同）。
 	claudeCodeBackgroundSessionDaemonClient?: ClaudeCodeBackgroundSessionDaemonClient;
+	// 跨实例认领的执行围栏（同步读，见 task-peer-instance-ownership-transfer-execution-gate.ts）。由 workspace registry
+	// 注入；缺省不围栏。进程启动闸与 PTY 写入漏斗都读它：围栏中的任务不启动进程、不接受新输入。
+	readTaskExecutionFence?: (workspaceTaskId: string) => TaskPeerInstanceOwnershipTransferExecutionBlock | null;
 }
+
+// 写进任务 PTY 的字节分三类，只有第三类受执行围栏约束：
+// - terminal_protocol_reply：替 TUI 应答终端查询（OSC 前景 / 背景色、xterm 报告），不是输入；
+// - admitted_operation_continuation：已受理操作的后续字节（受理时已过围栏判定的投递的提交回车、启动时的信任确认、
+//   已预留令牌的草稿导出键）。中途截断只会把一条已受理的投递卡在输入框里；
+// - new_task_input：人手敲、新的程序化投递、清框与关选择器等会改变 agent 输入的字节。
+export type TaskTerminalWriteKind = "terminal_protocol_reply" | "admitted_operation_continuation" | "new_task_input";
 
 export type CodexReviewMisclassificationPersistenceHandler = (
 	summaryBeforeRead: RuntimeTaskSessionSummary,
@@ -1476,6 +1491,69 @@ export class TerminalSessionManager implements TerminalSessionService {
 		this.codexCapturedDraftPromptRecoveryCoordinator = workspaceId
 			? createCodexCapturedDraftPromptRecoveryCoordinator(workspaceId)
 			: null;
+	}
+
+	private readonly activeProcessesToldAboutTaskExecutionFence = new WeakSet<ActiveProcessState>();
+
+	// 会话所属的看板任务：协作会话取元数据里的宿主卡，卡片详情 shell 取前缀后的卡片 ID，其余就是会话 ID 本身。
+	private resolveTaskExecutionFenceOfSession(
+		sessionTaskId: string,
+		workspaceTaskId?: string | null,
+	): TaskPeerInstanceOwnershipTransferExecutionBlock | null {
+		const read = this.terminalSessionManagerOptions.readTaskExecutionFence;
+		if (!read) return null;
+		return read(
+			workspaceTaskId ??
+				parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId(sessionTaskId) ??
+				this.entries.get(sessionTaskId)?.summary.taskConversationSessionMetadata?.workspaceTaskId ??
+				sessionTaskId,
+		);
+	}
+
+	// 启动进程的最底层闸：任务会话与 shell 的每一次启动（含自动续跑、崩溃自动重启、待答问题的内存恢复）都经过这里。
+	// 托管会话在 runtime 重启后的接回不经过这里：进程本来就活着，接回后的输入照样受写入漏斗约束。
+	private admitTaskProcessLaunch(sessionTaskId: string, workspaceTaskId?: string | null): void {
+		const fence = this.resolveTaskExecutionFenceOfSession(sessionTaskId, workspaceTaskId);
+		if (fence) throw new TaskExecutionBlockedByPeerInstanceOwnershipTransferError(fence);
+	}
+
+	// 程序化投递在围栏中一律结算为「投递前取消」：不写 PTY，也不走 Codex 原生 turn/start（那条路不经过写入漏斗）。
+	// 设围栏之前已受理、还在等就绪或重试的投递，靠这里在下一次尝试时收口。
+	private settleProgrammaticDeliveryRefusedByTaskExecutionFence(taskId: string, active: ActiveProcessState): boolean {
+		const fence = this.resolveTaskExecutionFenceOfSession(taskId);
+		if (!fence) return false;
+		settleActiveProgrammaticDelivery(
+			active,
+			"delivery_failed",
+			"cancelled_before_delivery",
+			undefined,
+			fence.message,
+		);
+		return true;
+	}
+
+	// 写进任务 PTY 的唯一出口（策略测试守着：本文件其余位置不得直接调用 PTY 句柄的 write）。
+	private writeAdmittedTaskTerminalBytes(
+		sessionTaskId: string,
+		active: ActiveProcessState,
+		kind: TaskTerminalWriteKind,
+		data: string | Buffer,
+	): boolean {
+		if (kind === "new_task_input" && this.resolveTaskExecutionFenceOfSession(sessionTaskId)) return false;
+		active.session.write(data);
+		return true;
+	}
+
+	// 围栏中人手敲进终端的字节不写进 PTY；每代进程只在终端里说明一次，免得每次击键都刷一行。
+	private explainTerminalInputRefusedByTaskExecutionFence(
+		entry: SessionEntry,
+		fence: TaskPeerInstanceOwnershipTransferExecutionBlock,
+	): void {
+		if (!entry.active || this.activeProcessesToldAboutTaskExecutionFence.has(entry.active)) return;
+		this.activeProcessesToldAboutTaskExecutionFence.add(entry.active);
+		const explanation = Buffer.from(`\r\n[kanban] ${fence.message}\r\n`, "utf8");
+		entry.terminalStateMirror?.applyOutput(explanation);
+		for (const listener of entry.listeners.values()) listener.onOutput?.(explanation);
 	}
 
 	private readonly entries = new Map<string, SessionEntry>();
@@ -2264,6 +2342,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					return (
 						isCurrent() &&
 						!this.isCodexDraftStashBlockingProgrammaticDelivery(taskId) &&
+						!this.resolveTaskExecutionFenceOfSession(taskId) &&
 						(!currentEligibility ||
 							(currentEligibility.eligible &&
 								currentEligibility.taskIncarnationCreatedAtEpochMs === record.taskIncarnationCreatedAtEpochMs &&
@@ -3224,6 +3303,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return;
 		}
 		active.taskChatInputDeliveryTimer = null;
+		if (this.settleProgrammaticDeliveryRefusedByTaskExecutionFence(taskId, active)) return;
 		if (automaticPasteSubmissionReceiptByActiveProcess.has(active)) {
 			this.scheduleTaskChatInputDeliveryRecheck(plan, active);
 			return;
@@ -3285,6 +3365,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.scheduleTaskChatInputDeliveryRecheck(plan, currentActive);
 			return;
 		}
+		if (this.settleProgrammaticDeliveryRefusedByTaskExecutionFence(taskId, currentActive)) return;
 		if (
 			currentEntry.summary.agentId === "codex" &&
 			!plan.requiresCodexStartupPromptReady &&
@@ -3529,7 +3610,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const ownedResultWriteValidator = plan.owningCommandExecutionId ? plan.validateBeforeTerminalWrite : null;
 		const composerStillAllowsSubmission = () =>
 			active.lastUserInputAt === capturedHumanInputAt &&
-			!this.isCodexDraftStashBlockingProgrammaticDelivery(plan.taskId);
+			!this.isCodexDraftStashBlockingProgrammaticDelivery(plan.taskId) &&
+			!this.resolveTaskExecutionFenceOfSession(plan.taskId);
 		let ownedResultWriteRejection: string | undefined;
 		const sender =
 			this.terminalSessionManagerOptions.deliverCodexNativePromptWithoutChangingComposer ??
@@ -3990,6 +4072,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		},
 	): Promise<boolean> {
 		if (this.isCodexDraftStashBlockingProgrammaticDelivery(taskId)) return false;
+		if (this.resolveTaskExecutionFenceOfSession(taskId)) return false;
 		const entry = this.entries.get(taskId);
 		const workspaceId = entry?.restartRequest?.kind === "task" ? entry.restartRequest.request.workspaceId : undefined;
 		let automaticPasteSubmissionReceipt: PendingProgrammaticDeliveryReceipt | null = null;
@@ -4064,7 +4147,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 					return false;
 				}
 			}
-			if (!stillOwnsInputBeforePaste()) {
+			// 登记与写前校验都跨 await：期间任务可能进了跨实例认领围栏，最后一次同步判定之后到写入之间不再让出。
+			if (!stillOwnsInputBeforePaste() || this.resolveTaskExecutionFenceOfSession(taskId)) {
 				await handle.settle({ status: "delivery_failed", reason: "cancelled_before_delivery" });
 				return false;
 			}
@@ -4097,12 +4181,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 分开粘贴命令前缀与参数，保留原生斜杠解析，仍只在摄入后写一次提交 CR。
 		const shouldKeepCodexPlanCommandOutsideFoldedPaste =
 			this.entries.get(taskId)?.summary.agentId === "codex" && text.startsWith("/plan ");
-		active.session.write(
-			shouldKeepCodexPlanCommandOutsideFoldedPaste
-				? toBracketedPasteFramingWithoutTrailingSubmit("/plan ") +
-						toBracketedPasteFramingWithoutTrailingSubmit(text.slice(6))
-				: toBracketedPasteFramingWithoutTrailingSubmit(text),
-		);
+		if (
+			!this.writeAdmittedTaskTerminalBytes(
+				taskId,
+				active,
+				"new_task_input",
+				shouldKeepCodexPlanCommandOutsideFoldedPaste
+					? toBracketedPasteFramingWithoutTrailingSubmit("/plan ") +
+							toBracketedPasteFramingWithoutTrailingSubmit(text.slice(6))
+					: toBracketedPasteFramingWithoutTrailingSubmit(text),
+			)
+		)
+			return false;
 		// last-write-wins：清掉上一条 paste 提交的待决确认链（含它可能还停在「等摄入证据」那一步的定时器），
 		// 自增代际令本次成为唯一有效确认。
 		clearSubmitConfirmTimer(active);
@@ -4188,7 +4278,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 					active.programmaticDeliveryReceipt.phase !== "awaiting_readiness")
 			)
 				return;
-			active.session.write(BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN);
+			this.writeAdmittedTaskTerminalBytes(
+				taskId,
+				active,
+				"admitted_operation_continuation",
+				BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN,
+			);
 			active.deferredStartupPromptText = null;
 			return;
 		}
@@ -4278,7 +4373,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			rejectObsoleteSubmitTarget();
 			return;
 		}
-		active.session.write(BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN);
+		this.writeAdmittedTaskTerminalBytes(
+			taskId,
+			active,
+			"admitted_operation_continuation",
+			BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN,
+		);
 		ingestionWatch.onFirstSubmitCarriageReturnWritten?.();
 		// awaitingCodexPromptAfterEnter 必须在**这里**置位，与 writeInput 只在 data 含 CR/LF 时置位同形：
 		// 该标志的语义是「回车刚发出去、下一个 agent.prompt-ready 才该被消费」，flushPendingOutputAnalysis
@@ -4515,7 +4615,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			rejectObsoleteConfirmationTarget();
 			return;
 		}
-		active.session.write("\r");
+		this.writeAdmittedTaskTerminalBytes(taskId, active, "admitted_operation_continuation", "\r");
 		logTuiFreezeWarning(
 			`[tui-freeze] submit-resend-cr taskId=${taskId} agentId=${entry.summary.agentId} remaining=${resendsLeft - 1}`,
 		);
@@ -5025,7 +5125,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					if (!terminalStateMirrorMayAnswerTerminalQueries || !entry.active || this.hasLiveOutputListener(entry)) {
 						return;
 					}
-					entry.active.session.write(data);
+					this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "terminal_protocol_reply", data);
 				},
 			});
 		let terminalStateMirror = createAdoptedTerminalStateMirror(
@@ -6261,6 +6361,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		isTaskSessionStartStillRequested?: () => boolean,
 	): Promise<RuntimeTaskSessionSummary> {
 		const { taskSessionStartRequestId, taskSessionStartRequestStartedAtIso } = arrival;
+		this.admitTaskProcessLaunch(
+			request.taskId,
+			request.workspaceTaskId ?? request.taskConversationSessionMetadata?.workspaceTaskId,
+		);
 		// 拿到闸门的时刻。与「请求到达时刻」分开记是有意的，见 PtySessionSpawnAttribution 上的注释：
 		// 到达时刻在闸门**之外**取，才看得见排队并发；闸门时刻在闸门**之内**取，才判得出互斥是否失效。
 		const taskSessionStartExclusivityAcquiredAtIso = new Date().toISOString();
@@ -6394,7 +6498,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				if (!entry.active || this.hasLiveOutputListener(entry)) {
 					return;
 				}
-				entry.active.session.write(data);
+				this.writeAdmittedTaskTerminalBytes(request.taskId, entry.active, "terminal_protocol_reply", data);
 			},
 		});
 
@@ -7117,7 +7221,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (!activeEntry || !activeEntry.autoConfirmedWorkspaceTrust) {
 				return;
 			}
-			activeEntry.session.write("\r");
+			this.writeAdmittedTaskTerminalBytes(taskId, activeEntry, "admitted_operation_continuation", "\r");
 			// Trust text can remain in the rolling buffer after we auto-confirm.
 			// Clear it so later startup/prompt checks do not match stale trust output.
 			if (activeEntry.workspaceTrustBuffer !== null) {
@@ -7180,8 +7284,24 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 
 		const filteredChunk = filterTerminalProtocolOutput(entry.active.terminalProtocolFilter, chunk, {
-			onOsc10ForegroundQuery: () => entry.active?.session.write(OSC_FOREGROUND_QUERY_REPLY),
-			onOsc11BackgroundQuery: () => entry.active?.session.write(OSC_BACKGROUND_QUERY_REPLY),
+			onOsc10ForegroundQuery: () => {
+				if (entry.active)
+					this.writeAdmittedTaskTerminalBytes(
+						entry.summary.taskId,
+						entry.active,
+						"terminal_protocol_reply",
+						OSC_FOREGROUND_QUERY_REPLY,
+					);
+			},
+			onOsc11BackgroundQuery: () => {
+				if (entry.active)
+					this.writeAdmittedTaskTerminalBytes(
+						entry.summary.taskId,
+						entry.active,
+						"terminal_protocol_reply",
+						OSC_BACKGROUND_QUERY_REPLY,
+					);
+			},
 		});
 		if (filteredChunk.byteLength === 0) {
 			return;
@@ -7385,8 +7505,24 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 
 		const filteredChunk = filterTerminalProtocolOutput(entry.active.terminalProtocolFilter, chunk, {
-			onOsc10ForegroundQuery: () => entry.active?.session.write(OSC_FOREGROUND_QUERY_REPLY),
-			onOsc11BackgroundQuery: () => entry.active?.session.write(OSC_BACKGROUND_QUERY_REPLY),
+			onOsc10ForegroundQuery: () => {
+				if (entry.active)
+					this.writeAdmittedTaskTerminalBytes(
+						entry.summary.taskId,
+						entry.active,
+						"terminal_protocol_reply",
+						OSC_FOREGROUND_QUERY_REPLY,
+					);
+			},
+			onOsc11BackgroundQuery: () => {
+				if (entry.active)
+					this.writeAdmittedTaskTerminalBytes(
+						entry.summary.taskId,
+						entry.active,
+						"terminal_protocol_reply",
+						OSC_BACKGROUND_QUERY_REPLY,
+					);
+			},
 		});
 		if (filteredChunk.byteLength === 0) {
 			return;
@@ -7459,6 +7595,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): Promise<RuntimeTaskSessionSummary> {
 		// 与 startTaskSession 同源的到达 / 闸门两段时刻，理由见那边的注释。
 		const { taskSessionStartRequestId, taskSessionStartRequestStartedAtIso } = arrival;
+		this.admitTaskProcessLaunch(request.taskId);
 		const taskSessionStartExclusivityAcquiredAtIso = new Date().toISOString();
 		const entry = this.ensureEntry(request.taskId);
 		// shell 启动同样意味着有人接管了这个槽位，在途的自动重启必须作废。
@@ -7508,7 +7645,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				if (!entry.active || this.hasLiveOutputListener(entry)) {
 					return;
 				}
-				entry.active.session.write(data);
+				this.writeAdmittedTaskTerminalBytes(request.taskId, entry.active, "terminal_protocol_reply", data);
 			},
 		});
 		const env = buildTerminalEnvironment({ forceColor: false }, request.env);
@@ -7779,7 +7916,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// ponytail: 按当前 xterm 协议识别；若增加新的报告类型，在这里补协议及回归，不泛化豁免所有 ESC。
 
 		if (data.length === 0 || isTerminalProtocolResponseOnly) {
-			entry.active.session.write(data);
+			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "terminal_protocol_reply", data);
 			return cloneSummary(entry.summary);
 		}
 		const editorBridge = this.readCodexDraftStashBridgeForTask(taskId);
@@ -7792,7 +7929,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 				data[0] !== 0x07
 			)
 				throw new Error("草稿自动导出缺少匹配的输入漏斗令牌。");
-			entry.active.session.write(data);
+			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "admitted_operation_continuation", data);
+			return cloneSummary(entry.summary);
+		}
+		const taskExecutionFence = this.resolveTaskExecutionFenceOfSession(taskId);
+		if (taskExecutionFence) {
+			this.explainTerminalInputRefusedByTaskExecutionFence(entry, taskExecutionFence);
 			return cloneSummary(entry.summary);
 		}
 		if (this.isCodexDraftStashBlockingTerminalInput(taskId)) {
@@ -7809,7 +7951,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		) {
 			// 信任确认不是替代正文，也不是一条用户消息。等原生横幅和 composer 真正就绪后续发待发正文。
 			entry.active.lastUserInputAt = now();
-			entry.active.session.write(data);
+			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
 			return cloneSummary(entry.summary);
 		}
 		this.automaticFailureContinuationCoordinators.get(taskId)?.cancel("human_terminal_input");
@@ -7871,7 +8013,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 						.catch((error: unknown) => {
 							logTuiFreezeWarning(`用户停止的所属执行撤销待补证 taskId=${taskId} reason=${String(error)}`);
 						});
-				if (entry.active === activeAtWrite) activeAtWrite.session.write(data);
+				if (entry.active === activeAtWrite)
+					this.writeAdmittedTaskTerminalBytes(taskId, activeAtWrite, "new_task_input", data);
 			});
 			this.pendingUserTerminalWritesAfterStopByActiveProcess.set(activeAtWrite, barrier);
 			void barrier
@@ -7880,7 +8023,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 						this.pendingUserTerminalWritesAfterStopByActiveProcess.delete(activeAtWrite);
 				})
 				.catch((error) => logTuiFreezeWarning(String(error)));
-		} else entry.active.session.write(data);
+		} else this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
 		// 信任确认、菜单选择与换行都不是接受证据；侧会话预览只随原生接受的正文推进。
 		return cloneSummary(entry.summary);
 	}
@@ -8585,7 +8728,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 取代它的那条投递必须自己重新过一遍那两道判定。
 			return false;
 		}
-		entry.active.session.write(TERMINAL_STASH_KEY_SEQUENCE);
+		if (!this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", TERMINAL_STASH_KEY_SEQUENCE))
+			return false;
 		resetTerminalInputBoxOccupancyTrackerComposition(entry.active.inputBoxOccupancyTracker);
 		return true;
 	}
@@ -10575,8 +10719,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				if (!isStillSameActiveSession()) {
 					return false;
 				}
-				active.session.write("\u001b");
-				return true;
+				return this.writeAdmittedTaskTerminalBytes(taskId, active, "new_task_input", "\u001b");
 			},
 			waitMilliseconds: (milliseconds) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)),
 			now,

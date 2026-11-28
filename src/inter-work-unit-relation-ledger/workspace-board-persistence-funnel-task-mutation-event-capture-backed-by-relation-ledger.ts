@@ -605,6 +605,16 @@ export function createWorkspaceBoardPersistenceFunnelTaskMutationEventCaptureBac
 		},
 
 		async allocateTaskIdUniqueAgainstGlobalTaskIdentityRegistry(allocationInput) {
+			const preferredTaskIds = (allocationInput.preferredTaskIds ?? []).filter((taskId) =>
+				/^[A-Za-z0-9_-]{1,64}$/u.test(taskId),
+			);
+			if (preferredTaskIds.length) {
+				const allocatedPreferredTaskId = await ledgerClient.allocateTaskIdUniqueAgainstGlobalTaskIdentityRegistry({
+					candidateTaskIds: preferredTaskIds,
+					requestingWorkspaceId: allocationInput.requestingWorkspaceId,
+				});
+				if (allocatedPreferredTaskId !== null) return allocatedPreferredTaskId;
+			}
 			for (let attempt = 0; attempt < TASK_ID_ALLOCATION_MAXIMUM_CANDIDATE_BATCHES; attempt += 1) {
 				const candidateTaskIds = Array.from({ length: TASK_ID_ALLOCATION_CANDIDATES_PER_BATCH }, () =>
 					createShortTaskId(randomUUID),
