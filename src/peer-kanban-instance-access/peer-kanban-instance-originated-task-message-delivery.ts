@@ -36,8 +36,8 @@ import { getWorkspaceDirectoryPath, loadPersistedWorkspaceStateById } from "../s
 // sendTaskMessageCommand）是同一套规则，那里由 CLI 进程执行，这里由 runtime 执行——来访方的 CLI 在另一台机器上，
 // 读写不到这份账本。改动其中一处的幂等或落定规则时两处一起看。
 //
-// 幂等键：账本里用 `peer:<来源实例>:<原始键>`。同一来源实例重发同一个键只返回已有记录、不重复投递；
-// 不同来源实例（或本机）恰好用了同一个键互不干扰。
+// 幂等键：账本里用 `peer:<grantId>:<原始键>`。同一来访方重发同一个键只返回已有记录、不重复投递；
+// 不同来访方（或本机）恰好用了同一个键互不干扰。
 
 interface PeerKanbanInstanceWorkspaceScope {
 	workspaceId: string;
