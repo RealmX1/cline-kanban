@@ -15,6 +15,7 @@ import {
 	startBackgroundLedgerEventRecordingBoundToActiveKanbanRuntimeLiveCaptureWithoutBlocking,
 } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { assembleRecordedRelationNeighborhoodSummaryOfWorkUnit } from "../inter-work-unit-relation-ledger/work-unit-relation-neighborhood-summary-assembly";
+import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import { resolveAppendSystemPromptCommandPrefix } from "./append-system-prompt";
 
 // dd2db 1b「会话启动时注入邻域摘要」：卡片会话启动时，若它与别的工作单元之间有默认可见的关系
@@ -35,7 +36,7 @@ export function renderInterWorkUnitRelationNeighborhoodAppendSystemPrompt(
 ): string {
 	return `# Kanban Relations Of This Task
 
-Kanban records how this task relates to other Kanban work units (task cards and standalone agent sessions): who created it, whose conversation session it forked or resumed, who amended its requirements, which work units it acted on, and which reference relations were asserted about it. Use it to find the context this task came from. This is a snapshot taken when the session started; refresh it with \`${kanbanCommandPrefix} work-unit get-relation-neighborhood-summary\`, and resolve any task id it mentions with \`${kanbanCommandPrefix} task get --task-id <id>\` (works across projects).
+Kanban records how this task relates to other Kanban work units (task cards and standalone agent sessions): who created it, whose conversation session it forked or resumed, who amended its requirements, which work units it acted on, and which reference relations were asserted about it. Use it to find the context this task came from. This is a snapshot taken when the session started; refresh it with \`${kanbanCommandPrefix} work-unit get-relation-neighborhood-summary\`, and resolve any task id it mentions with \`${kanbanCommandPrefix} task get --task-id <id>\` (works across projects). A work unit "on Kanban instance <name>" lives on another Kanban instance; a relation marked "declared by …, unverified" is that instance's own statement. If this instance is paired with it, \`${kanbanCommandPrefix} task --instance <name> --project <project> get --task-id <id>\` reads it; otherwise ask the user.
 
 ${renderedNeighborhoodSummaryText}`;
 }
@@ -163,8 +164,13 @@ export async function resolveInterWorkUnitRelationNeighborhoodSessionStartInject
 	if (!workspaceId || isHomeAgentSessionId(input.taskId)) {
 		return null;
 	}
+	// 10d58：跨设备建的卡照本机一样列出来源；另一实例的显示名读不到时回落到事件当时的快照。
+	const kanbanInstanceDisplayNamesRead = readKanbanInstanceIdentitiesForRelationPresentation()
+		.then((identities) => identities.displayNameByPersistentKanbanInstanceId)
+		.catch(() => new Map<string, string>());
 	const neighborhoodRead: Promise<InterWorkUnitRelationNeighborhoodReadForSessionStartInjection | null> =
 		readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture(async (reader) => {
+			const kanbanInstanceDisplayNames = await kanbanInstanceDisplayNamesRead;
 			// by-the-way 会话的 taskId 是会话 id 而不是卡 id，认不出卡就不注入。
 			const cardProjection = findLiveKanbanBoardCardIdentityProjectionByWorkspaceAndTaskId(
 				reader.projectionState.kanbanBoardCardIdentityProjectionState,
@@ -178,6 +184,11 @@ export async function resolveInterWorkUnitRelationNeighborhoodSessionStartInject
 				reader,
 				cardProjection.kanbanBoardCard,
 				() => null,
+				1,
+				{
+					lookupKanbanInstanceDisplayName: (persistentKanbanInstanceId) =>
+						kanbanInstanceDisplayNames.get(persistentKanbanInstanceId) ?? null,
+				},
 			);
 			return neighborhood.hasAnyRelationVisibleByDefault
 				? {

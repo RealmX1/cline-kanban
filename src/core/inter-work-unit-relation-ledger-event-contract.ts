@@ -67,11 +67,83 @@ export type KanbanUnmanagedStandaloneAgentConversationSessionWorkUnitReference =
 	typeof kanbanUnmanagedStandaloneAgentConversationSessionWorkUnitReferenceSchema
 >;
 
+// 本机工作单元引用：写入面（断言、建模编辑器、CLI 引用参数）、行动者、onBehalfOf 只接受这两型。
 export const interWorkUnitRelationWorkUnitReferenceSchema = z.discriminatedUnion("workUnitType", [
 	kanbanBoardCardWorkUnitQualifiedReferenceSchema,
 	kanbanUnmanagedStandaloneAgentConversationSessionWorkUnitReferenceSchema,
 ]);
 export type InterWorkUnitRelationWorkUnitReference = z.infer<typeof interWorkUnitRelationWorkUnitReferenceSchema>;
+
+// 10d58：另一个 Kanban 实例上的工作单元（跨实例建卡、认领的来源）。ad16b 及之后的跨实例功能一律沿用这个形状。
+// - 身份 = 所属实例的持久 ID + 所属实例命名空间里的本机形状引用（其中 workspaceId 是所属实例的**裸** ID）。
+// - 显示名不进身份：读时由 grant / 配对记录解析，取不到时用关系专有属性里的快照。
+// - 内层实例就是读取方自己时，必须先经 normalizeWorkUnitReferenceRelativeToLocalKanbanInstance 还原成本机引用。
+// - 只出现在记录型关系的端点上；写入面在类型层就不接受它。
+export const kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema = z.object({
+	workUnitType: z.literal("kanban_work_unit_on_other_kanban_instance"),
+	owningPersistentKanbanInstanceId: z.string().regex(/^[a-z0-9]{12}$/u),
+	workUnitInOwningKanbanInstanceNamespace: interWorkUnitRelationWorkUnitReferenceSchema,
+});
+export type KanbanWorkUnitOnOtherKanbanInstanceReference = z.infer<
+	typeof kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema
+>;
+
+// 记录型关系的端点：本机两型 + 另一实例上的工作单元。消费方必须穷尽分派（assertNever），
+// 不能把「不是卡」当成「是独立会话」。
+export const recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema = z.discriminatedUnion("workUnitType", [
+	kanbanBoardCardWorkUnitQualifiedReferenceSchema,
+	kanbanUnmanagedStandaloneAgentConversationSessionWorkUnitReferenceSchema,
+	kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema,
+]);
+export type RecordedInterWorkUnitRelationEndpointWorkUnitReference = z.infer<
+	typeof recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema
+>;
+
+export function assertNeverWorkUnitReference(value: never): never {
+	throw new Error(`未知的工作单元引用类型：${JSON.stringify(value)}`);
+}
+
+export function buildLocalInterWorkUnitRelationWorkUnitKey(workUnit: InterWorkUnitRelationWorkUnitReference): string {
+	switch (workUnit.workUnitType) {
+		case "kanban_board_card":
+			return `kanban_board_card:${workUnit.workspaceId}:${workUnit.taskId}:${workUnit.taskIncarnationCreatedAtEpochMs}`;
+		case "kanban_unmanaged_standalone_agent_conversation_session":
+			return `kanban_unmanaged_standalone_agent_conversation_session:${workUnit.conversationSessionHostKanbanAgentId}:${workUnit.nativeConversationSessionId}`;
+		default:
+			return assertNeverWorkUnitReference(workUnit);
+	}
+}
+
+export function buildRecordedInterWorkUnitRelationEndpointWorkUnitKey(
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+): string {
+	if (workUnit.workUnitType === "kanban_work_unit_on_other_kanban_instance") {
+		return `other_kanban_instance:${workUnit.owningPersistentKanbanInstanceId}:${buildLocalInterWorkUnitRelationWorkUnitKey(workUnit.workUnitInOwningKanbanInstanceNamespace)}`;
+	}
+	return buildLocalInterWorkUnitRelationWorkUnitKey(workUnit);
+}
+
+// 内层实例就是本机时还原成本机引用：A→B→A 的认领链、B 读 A 的应答里指向 B 自己的引用都会走到这里。
+// 本机持久身份未知（null）时原样返回。
+export function normalizeWorkUnitReferenceRelativeToLocalKanbanInstance(
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+	localPersistentKanbanInstanceId: string | null,
+): RecordedInterWorkUnitRelationEndpointWorkUnitReference {
+	if (
+		workUnit.workUnitType === "kanban_work_unit_on_other_kanban_instance" &&
+		localPersistentKanbanInstanceId !== null &&
+		workUnit.owningPersistentKanbanInstanceId === localPersistentKanbanInstanceId
+	) {
+		return workUnit.workUnitInOwningKanbanInstanceNamespace;
+	}
+	return workUnit;
+}
+
+export function isLocalInterWorkUnitRelationWorkUnitReference(
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+): workUnit is InterWorkUnitRelationWorkUnitReference {
+	return workUnit.workUnitType !== "kanban_work_unit_on_other_kanban_instance";
+}
 
 // ---------------------------------------------------------------------------------------------
 // 行动者（Y-EVENT-7）。解析顺序见 kanban-actor-resolution；这里只定义形状。
@@ -260,6 +332,11 @@ export type TaskMutationEventKindDerivedFromBoardDiff =
 export const TASK_MUTATION_EVENT_KINDS_PRODUCED_BY_DEDICATED_RUNTIME_PROCEDURES = [
 	"task_card_project_transfer_completed",
 	"task_message_delivery_requested_into_task_conversation_session",
+	// 10d58：发起方记下「本机的谁在另一实例上建了哪张卡」。主语是另一实例上的卡，payload 键名用
+	// subjectKanbanBoardCardOnOtherKanbanInstance，身份投影不会把它当本机卡；subjectWorkspaceId / subjectTaskId 为 null。
+	"task_card_creation_on_other_kanban_instance_confirmed",
+	// 10d58 定义、ad16b 写入：认领后在新所属实例上导入来源卡的创始来源快照。
+	"task_creation_origin_imported_from_source_kanban_instance_card",
 ] as const;
 export type TaskMutationEventKindProducedByDedicatedRuntimeProcedure =
 	(typeof TASK_MUTATION_EVENT_KINDS_PRODUCED_BY_DEDICATED_RUNTIME_PROCEDURES)[number];

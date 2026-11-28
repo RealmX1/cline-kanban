@@ -44,6 +44,7 @@ import { PromptLibraryPanel } from "@/components/detail-panels/prompt-library-pa
 import { QueuedTaskPromptDeliveryQueuePanel } from "@/components/detail-panels/queued-task-prompt-delivery-queue-panel";
 import { ReadOnlyTaskConversationHistoryPanel } from "@/components/detail-panels/read-only-task-conversation-history-panel";
 import { TaskConversationSessionsPanel } from "@/components/detail-panels/task-conversation-sessions-panel";
+import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
@@ -2035,6 +2036,13 @@ export function CardDetailView({
 								}
 								currentWorkPhaseGoalContent={
 									<AgentWorkProgress summary={activeTaskConversationSessionSummary} isProgressHistoryVisible />
+								}
+								taskCreationOriginContent={
+									<TaskCreationOriginSection
+										projectId={currentProjectId}
+										taskId={selection.card.id}
+										taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
+									/>
 								}
 								onBackToBoard={onBackToBoard}
 								navigationAndToolsControls={mobileControls}

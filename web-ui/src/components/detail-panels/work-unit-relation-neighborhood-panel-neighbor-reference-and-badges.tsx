@@ -7,6 +7,7 @@ import { cn } from "@/components/ui/cn";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
 import { buildRelationTaskCardPreviewTargetFromNeighbor } from "@/hooks/relation-task-card-preview-target";
 import { useRelationTaskCardPreviewContext } from "@/hooks/use-relation-task-card-preview";
+import { WORK_UNIT_ON_OTHER_KANBAN_INSTANCE_PREVIEW_UNAVAILABLE_REASON } from "@/hooks/work-unit-on-other-kanban-instance-display";
 import type { WorkUnitRelationNeighborPresentation } from "@/hooks/work-unit-relation-neighborhood-panel-presentation-model";
 
 export function formatEpochMsAsUtcMinuteForRelationTooltip(epochMs: number): string {
@@ -54,6 +55,47 @@ export function RelationNeighborWorkUnitReference({
 	) : null;
 	if (neighbor.neighborWorkUnitType === "kanban_unmanaged_standalone_agent_conversation_session") {
 		return previewButton ?? <span className="text-text-primary">{neighbor.neighborWorkUnitDisplayLabel}</span>;
+	}
+	if (neighbor.neighborWorkUnitType === "kanban_work_unit_on_other_kanban_instance") {
+		// 10d58：另一台设备上的工作单元。不做原地预览（本机没有它的卡片内容）；统一看板里能寻址时才给「打开」。
+		const card = neighbor.neighborKanbanBoardCardOnOtherKanbanInstance;
+		const openAvailability = neighbor.neighborOnOtherKanbanInstanceOpenAvailability;
+		const openOnOtherInstance =
+			card && openAvailability.isNeighborKanbanBoardCardOpenable ? openNeighborKanbanBoardCardInItsProject : null;
+		return (
+			<span className="inline-flex max-w-full flex-wrap items-center gap-1 align-middle">
+				<span
+					className="min-w-0 break-words text-text-primary"
+					title={
+						openAvailability.isNeighborKanbanBoardCardOpenable
+							? WORK_UNIT_ON_OTHER_KANBAN_INSTANCE_PREVIEW_UNAVAILABLE_REASON
+							: openAvailability.neighborKanbanBoardCardNotOpenableReason
+					}
+				>
+					{neighbor.neighborWorkUnitDisplayLabel}
+				</span>
+				{openOnOtherInstance && card ? (
+					<button
+						type="button"
+						className="inline-flex items-center gap-0.5 text-text-secondary underline-offset-2 hover:text-accent hover:underline"
+						title={`打开 ${neighbor.neighborWorkUnitDisplayLabel}`}
+						aria-label={`打开 ${neighbor.neighborWorkUnitDisplayLabel}`}
+						onClick={() => {
+							navigation?.dismissForTaskNavigation();
+							preview?.closePreview();
+							openOnOtherInstance(card.workspaceId, card.taskId, card.taskIncarnationCreatedAtEpochMs);
+						}}
+					>
+						<ArrowUpRight size={11} className="shrink-0" />
+					</button>
+				) : null}
+				<RelationStatusBadge className="bg-status-purple/15 text-status-purple">
+					<span title={neighbor.owningPersistentKanbanInstanceId}>
+						另一台设备 · {neighbor.owningKanbanInstanceDisplayName}
+					</span>
+				</RelationStatusBadge>
+			</span>
+		);
 	}
 	const neighborTitle =
 		neighbor.neighborKanbanBoardCardCurrentTitle ?? `task ${neighbor.neighborKanbanBoardCardTaskId}`;

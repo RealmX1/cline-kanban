@@ -17,10 +17,13 @@ export function MobileFocusedTaskCardHeader({
 	terminalToolbarHostRef,
 	sessionInformationContent,
 	currentWorkPhaseGoalContent,
+	taskCreationOriginContent,
 }: {
 	terminalToolbarHostRef?: Ref<HTMLDivElement>;
 	sessionInformationContent?: ReactNode;
 	currentWorkPhaseGoalContent?: ReactNode;
+	// 10d58：「创始来源」一组。展开卡头才挂载（随之读一次），与桌面详情浮层是同一个组件。
+	taskCreationOriginContent?: ReactNode;
 	cardBusinessProps: TaskCardBusinessProps;
 	stageDisplayName: string;
 	idleCollapseController: MobileFocusViewIdleCollapseController;
@@ -118,6 +121,7 @@ export function MobileFocusedTaskCardHeader({
 						</time>
 					</p>
 					{currentWorkPhaseGoalContent}
+					{taskCreationOriginContent ? <div className="pb-2 text-xs">{taskCreationOriginContent}</div> : null}
 					<TaskCardBody {...cardBusinessProps} renderRole="focused_task_card_copy_in_mobile_detail_header" />
 				</div>
 			) : null}

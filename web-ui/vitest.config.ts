@@ -121,6 +121,7 @@ export default defineConfig({
 				__dirname,
 				"../src/core/peer-kanban-instance-qualified-workspace-id.ts",
 			),
+			"@runtime-task-creation-origin-contract": resolve(__dirname, "../src/core/task-creation-origin-contract.ts"),
 			"@runtime-peer-kanban-instance-ingress-procedure-classification": resolve(
 				__dirname,
 				"../src/core/peer-kanban-instance-ingress-procedure-classification.ts",

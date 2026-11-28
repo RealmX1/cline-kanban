@@ -92,6 +92,8 @@ function BugReportDialogForm({
 					prompt: body,
 					title: resolvedTitle,
 					images: images.length > 0 ? images : undefined,
+					// 10d58：用户在 Bug 报告框里点提交，创始来源据此记为「人工」。
+					boardMutationInitiatorOfNewBacklogTaskCard: "web_ui_user_gesture",
 				});
 				showAppToast({
 					intent: "success",

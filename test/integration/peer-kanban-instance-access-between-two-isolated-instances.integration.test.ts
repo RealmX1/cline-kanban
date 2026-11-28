@@ -61,6 +61,8 @@ interface IsolatedInstance {
 	repositoryPath: string;
 	runtime: ChildProcess;
 	cli: (...args: string[]) => Promise<CliResult>;
+	// 10d58：带额外环境变量跑 CLI（例如模拟「某张卡的 agent 在自己的任务终端里调用」）。
+	cliWithEnvironment: (extraEnvironment: Record<string, string>, ...args: string[]) => Promise<CliResult>;
 	// 停 runtime 并终止它托管的 agent 会话（直接杀进程会把 PTY host 里的会话留下）。
 	stopRuntimeTerminatingHostedSessions: () => Promise<void>;
 	restartRuntime: () => Promise<void>;
@@ -99,10 +101,10 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 		KANBAN_RUNTIME_PORT: String(runtimePort),
 		DO_NOT_TRACK: "1",
 	});
-	const spawnCli = (args: string[]) =>
+	const spawnCli = (args: string[], extraEnvironment: Record<string, string> = {}) =>
 		spawn(process.execPath, ["--import", tsxLoaderImportSpecifier, cliEntrypoint, ...args], {
 			cwd: fixture.isolatedHomeDirectoryPath,
-			env: environment,
+			env: { ...environment, ...extraEnvironment },
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 	const startRuntime = async () => {
@@ -112,8 +114,8 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 	};
 	const runtime = await startRuntime();
 
-	const runCli = async (args: string[]) => {
-		const child = children.register(spawnCli(args));
+	const runCli = async (args: string[], extraEnvironment: Record<string, string> = {}) => {
+		const child = children.register(spawnCli(args, extraEnvironment));
 		let stdout = "";
 		let stderr = "";
 		child.stdout?.on("data", (chunk) => {
@@ -125,14 +127,18 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 		const exitCode = await new Promise<number | null>((resolveExit) => child.once("close", resolveExit));
 		return { exitCode, stdout, stderr };
 	};
-	const cli = async (...args: string[]): Promise<CliResult> => {
-		const { exitCode, stdout, stderr } = await runCli(args);
+	const cliWithEnvironment = async (
+		extraEnvironment: Record<string, string>,
+		...args: string[]
+	): Promise<CliResult> => {
+		const { exitCode, stdout, stderr } = await runCli(args, extraEnvironment);
 		try {
 			return { exitCode, json: JSON.parse(stdout) as Record<string, unknown> };
 		} catch {
 			throw new Error(`CLI 输出不是 JSON：kanban ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
 		}
 	};
+	const cli = async (...args: string[]): Promise<CliResult> => await cliWithEnvironment({}, ...args);
 
 	// 以界面路径（已验证的页面 nonce）登记夹具项目，与用户在界面里添加项目走同一条入口。
 	const base = `http://127.0.0.1:${runtimePort}/api/trpc`;
@@ -157,6 +163,7 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 		repositoryPath: repository.repositoryPath,
 		runtime,
 		cli,
+		cliWithEnvironment,
 		stopRuntimeTerminatingHostedSessions: async () => {
 			const stopped = await runCli(["runtime", "stop", "--terminate-hosted-agent-sessions"]);
 			expect(stopped.exitCode, `${stopped.stdout}\n${stopped.stderr}`).toBe(0);
@@ -843,6 +850,196 @@ describe(
 			expect((reverseListAfter.json as TaskListing).tasks.map((task) => task.id).sort()).toEqual(
 				[accessorOwnTaskId, owningTaskId].sort(),
 			);
+
+			await Promise.all([
+				owning.stopRuntimeTerminatingHostedSessions(),
+				accessor.stopRuntimeTerminatingHostedSessions(),
+			]);
+		});
+
+		// 10d58：跨设备建卡的创始来源。来访实例上一张卡的 agent（任务环境里的 CLI）在所属实例建卡：
+		// 所属实例记下「来自哪台设备（grant 核实）、那台设备上的哪张卡与会话（对方自述、未核实）」；
+		// 来访实例在本机补记反向事件，来源卡的关系邻域里看得到它在另一实例上建的卡，重复同一条命令只有一条。
+		it("跨实例建卡的创始来源：所属实例记来访实例自述的来源卡与会话，来访实例的来源卡反向可见", async (testContext) => {
+			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
+			const createdSource = await accessor.cli(
+				"task",
+				"create",
+				"--project-path",
+				accessor.repositoryPath,
+				"--title",
+				"来访实例上的来源卡",
+				"--prompt",
+				"来源卡正文",
+				"--start-in-plan-mode",
+				"true",
+			);
+			expect(createdSource.json.ok, JSON.stringify(createdSource.json)).toBe(true);
+			const sourceTaskId = (createdSource.json.task as { id: string }).id;
+			const sourceTaskCreatedAt = (
+				(await accessor.cli("task", "get", "--project-path", accessor.repositoryPath, "--task-id", sourceTaskId))
+					.json.task as { createdAt: number }
+			).createdAt;
+
+			const owningIngressPort = await findFreeLoopbackPort();
+			await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(owningIngressPort),
+				"--accepts-new-tasks",
+				"true",
+			);
+			const grant = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"来访实例",
+				"--permission",
+				"operate",
+			);
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
+				`http://127.0.0.1:${owningIngressPort}`,
+				"--pairing-code",
+				String(grant.json.pairingCode),
+			);
+			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
+			const owningInstanceId = (paired.json.peer as { persistentKanbanInstanceId: string })
+				.persistentKanbanInstanceId;
+			const accessorInstanceId = (
+				(await accessor.cli("instance", "show")).json.identity as { persistentKanbanInstanceId: string }
+			).persistentKanbanInstanceId;
+			const remoteTarget = ["--instance", owningInstanceId, "--project", SHARED_PROJECT_DIRECTORY_NAME];
+
+			// 来源卡的 agent 在自己的任务终端里调用 CLI：主会话的 kanban 会话 id 就是卡 id。
+			const sourceCardAgentEnvironment = {
+				KANBAN_TASK_ID: sourceTaskId,
+				KANBAN_PROJECT_PATH: accessor.repositoryPath,
+				KANBAN_TASK_CONVERSATION_SESSION_ID: sourceTaskId,
+			};
+			const createRemote = () =>
+				accessor.cliWithEnvironment(
+					sourceCardAgentEnvironment,
+					"task",
+					"create",
+					...remoteTarget,
+					"--title",
+					"跨实例派生出的卡",
+					"--prompt",
+					"跨实例创始来源回归",
+					"--start-in-plan-mode",
+					"true",
+				);
+			const createdRemote = await createRemote();
+			expect(createdRemote.json.ok, JSON.stringify(createdRemote.json)).toBe(true);
+			const remoteTaskId = String(createdRemote.json.taskId ?? (createdRemote.json.task as { id?: string })?.id);
+			// 同一条命令再跑一次：CLI 自动生成的幂等键相同，所属实例返回同一张卡。
+			const createdAgain = await createRemote();
+			expect(createdAgain.json.ok, JSON.stringify(createdAgain.json)).toBe(true);
+			expect(createdAgain.json.createdByEarlierRequestWithSameIdempotencyKey).toBe(true);
+
+			// ── 所属实例：创始来源 ──────────────────────────────────────────────────────────
+			const owningView = await owning.cli(
+				"task",
+				"get",
+				"--project-path",
+				owning.repositoryPath,
+				"--task-id",
+				remoteTaskId,
+			);
+			expect(owningView.json.taskCreationOrigin, JSON.stringify(owningView.json.taskCreationOrigin)).toMatchObject({
+				recordState: "recorded",
+				creator: { creatorCategory: "agent", declaredByOtherKanbanInstanceUnverified: true },
+				creationKanbanInstance: {
+					persistentKanbanInstanceId: accessorInstanceId,
+					isOwningKanbanInstanceOfThisRecord: false,
+					verification: "verified_by_peer_kanban_instance_access_grant_binding",
+				},
+				derivationSource: {
+					derivedFromWorkUnit: {
+						workUnitType: "kanban_work_unit_on_other_kanban_instance",
+						owningPersistentKanbanInstanceId: accessorInstanceId,
+						workUnitInOwningKanbanInstanceNamespace: {
+							workUnitType: "kanban_board_card",
+							workspaceId: SHARED_PROJECT_DIRECTORY_NAME,
+							taskId: sourceTaskId,
+							taskIncarnationCreatedAtEpochMs: sourceTaskCreatedAt,
+						},
+					},
+					derivationKind: "created_by_acting_work_unit",
+					declaredByOtherKanbanInstanceUnverified: true,
+				},
+				derivationSourceConversationSession: {
+					kanbanTaskConversationSessionId: sourceTaskId,
+					conversationSessionRole: "main",
+					verification: "declared_by_other_kanban_instance_unverified",
+				},
+				readerPersistentKanbanInstanceId: owningInstanceId,
+			});
+			// 所属实例的关系邻域里同样有这条来源，标注为对方自述。
+			expect(
+				(owningView.json.workUnitRelationNeighborhood as { renderedNeighborhoodSummaryText: string })
+					.renderedNeighborhoodSummaryText,
+			).toContain(`was created by task ${sourceTaskId} [${SHARED_PROJECT_DIRECTORY_NAME}] on Kanban instance`);
+			// 来访记录指认得出建出的那张卡。
+			const owningAccessLog = (await owning.cli("instance", "access-log", "--limit", "50")).json as unknown as {
+				entries: Array<{ procedurePath: string | null; taskId: string | null; outcome: string | null }>;
+			};
+			expect(owningAccessLog.entries).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						procedurePath: "workspace.createBacklogTaskCardForPeerInstance",
+						taskId: remoteTaskId,
+						outcome: "succeeded",
+					}),
+				]),
+			);
+
+			// ── 来访实例：经转发读所属实例上的那张卡，指向本机的来源还原成本机引用 ───────────────
+			const accessorRemoteView = await accessor.cli("task", "get", ...remoteTarget, "--task-id", remoteTaskId);
+			expect(accessorRemoteView.json.taskCreationOrigin).toMatchObject({
+				readerPersistentKanbanInstanceId: accessorInstanceId,
+				creationKanbanInstance: { persistentKanbanInstanceId: accessorInstanceId },
+				derivationSource: {
+					derivedFromWorkUnit: {
+						workUnitType: "kanban_board_card",
+						workspaceId: SHARED_PROJECT_DIRECTORY_NAME,
+						taskId: sourceTaskId,
+					},
+				},
+			});
+
+			// ── 来访实例：来源卡的关系邻域反向可见，且只有一条（反向事件在后台记，轮询等它落账）──────
+			const readSourceNeighborhoodText = async () =>
+				(
+					(await accessor.cli("task", "get", "--project-path", accessor.repositoryPath, "--task-id", sourceTaskId))
+						.json.workUnitRelationNeighborhood as { renderedNeighborhoodSummaryText?: string }
+				).renderedNeighborhoodSummaryText ?? "";
+			let lastSourceNeighborhoodText = "";
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "来访实例的来源卡看到它在另一实例上建的卡",
+					softDeadlineMsExpectedOnUncontendedHost: 10_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 60_000,
+				},
+				async () => {
+					lastSourceNeighborhoodText = await readSourceNeighborhoodText();
+					return lastSourceNeighborhoodText.includes(`created task ${remoteTaskId}`);
+				},
+				{ pollIntervalMs: 500, describeLastObservedStateForFailureMessage: () => lastSourceNeighborhoodText },
+			);
+			expect(lastSourceNeighborhoodText).toContain(
+				`This task created task ${remoteTaskId} [${SHARED_PROJECT_DIRECTORY_NAME}] on Kanban instance`,
+			);
+			expect(lastSourceNeighborhoodText.split(`created task ${remoteTaskId}`)).toHaveLength(2);
 
 			await Promise.all([
 				owning.stopRuntimeTerminatingHostedSessions(),

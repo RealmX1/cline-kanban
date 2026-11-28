@@ -145,6 +145,23 @@ describe("给来访实例的响应", () => {
 			}),
 		).toEqual({ projects: [{ id: "p", gitRemoteOriginUrl: "https://github.com/o/r.git", session: { pid: 1 } }] });
 	});
+
+	it("本机签发的 grant ID 不发给来访实例（10d58）", () => {
+		expect(
+			sanitizeResponseDataForPeerKanbanInstance({
+				actor: {
+					kanbanActorKind: "kanban_peer_instance_forwarded_actor",
+					originPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+					peerKanbanInstanceAccessGrantId: "grant-secret",
+				},
+			}),
+		).toEqual({
+			actor: {
+				kanbanActorKind: "kanban_peer_instance_forwarded_actor",
+				originPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+			},
+		});
+	});
 });
 
 describe("协议版本", () => {

@@ -64,6 +64,7 @@ import {
 	taskCommandExecutionRecoveryObservationRegistrationRequestSchema,
 	taskCommandExecutionSpecificationSchema,
 } from "../core/task-command-execution-contract";
+import { buildUnavailableTaskCreationOrigin } from "../core/task-creation-origin-contract";
 import {
 	resolveMainTaskConversationSessionSummary,
 	resolveTaskChatMessageTargetConversationSessionSummary,
@@ -772,9 +773,9 @@ async function getTaskFromRuntimeWorkspace(
 				.catch(() => null);
 
 	// C5（dd2db 1b 起）：只输出记录型邻域；门段落在阶段 3 加入。关系读不到不让整条命令失败，如实给出原因。
-	const workUnitRelationNeighborhood = workspace.peerInstanceTarget
-		? { neighborhoodUnavailableReason: "关系邻域记在所属实例的账本里，请在所属实例上查询。" }
-		: await runtimeClient.workUnit.getRelationNeighborhoodSummary
+	const workUnitRelationNeighborhoodRead = workspace.peerInstanceTarget
+		? Promise.resolve({ neighborhoodUnavailableReason: "关系邻域记在所属实例的账本里，请在所属实例上查询。" })
+		: runtimeClient.workUnit.getRelationNeighborhoodSummary
 				.query({
 					workUnit: {
 						workUnitSelectorKind: "kanban_board_card_by_bare_task_id",
@@ -787,6 +788,32 @@ async function getTaskFromRuntimeWorkspace(
 					renderedNeighborhoodSummaryText: response.renderedNeighborhoodSummaryText,
 				}))
 				.catch((error: unknown) => ({ neighborhoodUnavailableReason: toErrorMessage(error) }));
+	// 10d58：任务创始来源（创建者、所在实例、派生来源、来源会话、迁移来历）。跨实例目标经本机 runtime 转发给所属实例读，
+	// 指向本机的引用由转发层还原成本机引用。读不到不让整条命令失败（旧 runtime 没有这个 procedure 时同样如此）。
+	// 所属实例当前读不到（回落到本机上次读到的旧看板）时不再去碰它，免得这条只读命令再多等一次转发超时。
+	const taskCreationOriginRead = lastReadBoardFallback
+		? Promise.resolve({
+				taskCreationOrigin: buildUnavailableTaskCreationOrigin(
+					`owning Kanban instance unreadable: ${lastReadBoardFallback.owningInstanceUnreadableReason}`,
+				),
+				owningKanbanInstance: null,
+				readerPersistentKanbanInstanceId: null,
+			})
+		: (async () =>
+				await runtimeClient.workUnit.getTaskCreationOrigin.query({
+					taskId: found.task.id,
+					...(typeof found.task.createdAt === "number"
+						? { taskIncarnationCreatedAtEpochMs: found.task.createdAt }
+						: {}),
+				}))().catch((error: unknown) => ({
+				taskCreationOrigin: buildUnavailableTaskCreationOrigin(toErrorMessage(error)),
+				owningKanbanInstance: null,
+				readerPersistentKanbanInstanceId: null,
+			}));
+	const [workUnitRelationNeighborhood, taskCreationOriginResponse] = await Promise.all([
+		workUnitRelationNeighborhoodRead,
+		taskCreationOriginRead,
+	]);
 
 	return {
 		ok: true,
@@ -795,6 +822,11 @@ async function getTaskFromRuntimeWorkspace(
 		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
 		task: formatTaskRecord(state, found.task, found.columnId),
 		taskWorkspace: taskWorkspaceInfo,
+		taskCreationOrigin: {
+			...taskCreationOriginResponse.taskCreationOrigin,
+			owningKanbanInstance: taskCreationOriginResponse.owningKanbanInstance,
+			readerPersistentKanbanInstanceId: taskCreationOriginResponse.readerPersistentKanbanInstanceId,
+		},
 		workUnitRelationNeighborhood,
 	};
 }

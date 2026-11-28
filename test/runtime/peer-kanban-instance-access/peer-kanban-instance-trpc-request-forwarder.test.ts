@@ -2,10 +2,17 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../../../src/core/kanban-web-ui-page-load-request-origin-nonce";
+import { decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue } from "../../../src/core/peer-kanban-instance-forwarded-request-origin-actor";
+import { taskCreationOriginSchema } from "../../../src/core/task-creation-origin-contract";
+import type { ResolvedKanbanActorWithEventEnvelopeContext } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../../../src/inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
+import type { TaskCardCreationOnOtherKanbanInstanceConfirmation } from "../../../src/inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import type { PairedPeerKanbanInstanceRecordWithAccessToken } from "../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
-import { forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified } from "../../../src/server/peer-kanban-instance-trpc-request-forwarder";
+import {
+	forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified,
+	type PeerKanbanInstanceTrpcRequestForwardingDependencies,
+} from "../../../src/server/peer-kanban-instance-trpc-request-forwarder";
 
 const OWNER = "bbbbbbbbbbbb";
 const ACCESS_TOKEN = "t".repeat(43);
@@ -44,6 +51,7 @@ async function scenario(
 		paired?: boolean;
 		ownerReachable?: boolean;
 		lastReadWorkspaceBoardStore?: PeerKanbanInstanceLastReadWorkspaceBoardStore;
+		extraDependencies?: Partial<PeerKanbanInstanceTrpcRequestForwardingDependencies>;
 	} = {},
 ) {
 	const ownerRequests: CapturedOwnerRequest[] = [];
@@ -83,6 +91,7 @@ async function scenario(
 					verifyWebUiPageLoadRequestOriginNonce: () => options.nonceStatus ?? "absent",
 					findPairedPeer: async (id) => (options.paired !== false && id === OWNER ? peer : null),
 					lastReadWorkspaceBoardStore: options.lastReadWorkspaceBoardStore,
+					...options.extraDependencies,
 				},
 				{
 					request,
@@ -323,6 +332,376 @@ describe("聚合方的 tRPC 转发", () => {
 			await call("/api/trpc/workspace.getState", { workspaceId: qualified });
 			expect(tracked.removedPeers).toEqual([OWNER]);
 			expect(tracked.recorded).toEqual([]);
+		});
+	});
+
+	describe("任务创始来源（10d58）", () => {
+		const LOCAL = "aaaaaaaaaaaa";
+		const sourceCard = {
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: "local-ws",
+			taskId: "s0001",
+			taskIncarnationCreatedAtEpochMs: 10,
+		};
+		function cliCardActor(): ResolvedKanbanActorWithEventEnvelopeContext {
+			return {
+				resolvedKanbanActor: {
+					kanbanActorKind: "kanban_board_card_work_unit",
+					actingKanbanBoardCardWorkUnit: sourceCard,
+				},
+				actorNativeConversationSessionIdentity: {
+					conversationSessionHostKanbanAgentId: "claude",
+					nativeConversationSessionId: "native-1",
+				},
+				actorKanbanTaskConversationSessionId: "s0001",
+				actorRepositoryIdentityAtEventTime: null,
+				invokingKanbanCliCodeVersion: "1.0.0",
+			};
+		}
+		const createBody = (extra: Record<string, unknown> = {}) =>
+			JSON.stringify({
+				"0": {
+					idempotencyKey: "creation-key-1",
+					requested: { prompt: "p", startInPlanMode: true },
+					...extra,
+				},
+			});
+
+		it("转述发起方时追加会话上下文；建卡成功后补记反向事件（不改变交还的应答）", async () => {
+			const confirmations: TaskCardCreationOnOtherKanbanInstanceConfirmation[] = [];
+			const ownerBody = [{ result: { data: { ok: true, taskId: "dd123", taskIncarnationCreatedAtEpochMs: 40 } } }];
+			const { call, ownerRequests } = await scenario({
+				ownerResponse: { status: 200, body: ownerBody },
+				extraDependencies: {
+					resolveLocalRequestOriginActor: async () => cliCardActor(),
+					recordTaskCardCreationOnOtherKanbanInstanceConfirmed: (confirmation) => confirmations.push(confirmation),
+				},
+			});
+			const result = await call("/api/trpc/workspace.createBacklogTaskCardForPeerInstance?batch=1", {
+				workspaceId: qualified,
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: createBody(),
+			});
+			expect(result.status).toBe(200);
+			expect(result.body).toEqual(ownerBody);
+			const declared = decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue(
+				ownerRequests[0]?.headers["x-kanban-peer-instance-forwarded-request-origin-actor"],
+			);
+			expect(declared).toMatchObject({
+				kanbanActorKind: "kanban_board_card_work_unit",
+				originActorConversationSessionContext: {
+					kanbanTaskConversationSessionId: "s0001",
+					nativeConversationSessionIdentity: { nativeConversationSessionId: "native-1" },
+				},
+			});
+			expect(confirmations).toEqual([
+				expect.objectContaining({
+					owningPersistentKanbanInstanceId: OWNER,
+					owningKanbanInstanceDisplayName: "所属实例",
+					workspaceIdOnOwningKanbanInstance: "cline-kanban",
+					taskId: "dd123",
+					taskIncarnationCreatedAtEpochMs: 40,
+					peerInstanceOriginatedBacklogTaskCreationIdempotencyKey: "creation-key-1",
+					confirmedByProcedurePath: "workspace.createBacklogTaskCardForPeerInstance",
+				}),
+			]);
+		});
+
+		it("建卡被拒、或反向记录抛错时，应答照常交还", async () => {
+			const rejectedBody = [{ result: { data: { ok: false, error: "closed" } } }];
+			const rejected = await scenario({
+				ownerResponse: { status: 200, body: rejectedBody },
+				extraDependencies: {
+					resolveLocalRequestOriginActor: async () => cliCardActor(),
+					recordTaskCardCreationOnOtherKanbanInstanceConfirmed: () => {
+						throw new Error("should not be called");
+					},
+				},
+			});
+			const rejectedResult = await rejected.call(
+				"/api/trpc/workspace.createBacklogTaskCardForPeerInstance?batch=1",
+				{
+					workspaceId: qualified,
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: createBody(),
+				},
+			);
+			expect(rejectedResult.body).toEqual(rejectedBody);
+			const okBody = [{ result: { data: { ok: true, taskId: "dd123", taskIncarnationCreatedAtEpochMs: 40 } } }];
+			const throwing = await scenario({
+				ownerResponse: { status: 200, body: okBody },
+				extraDependencies: {
+					resolveLocalRequestOriginActor: async () => cliCardActor(),
+					recordTaskCardCreationOnOtherKanbanInstanceConfirmed: () => {
+						throw new Error("ledger down");
+					},
+				},
+			});
+			const throwingResult = await throwing.call(
+				"/api/trpc/workspace.createBacklogTaskCardForPeerInstance?batch=1",
+				{
+					workspaceId: qualified,
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: createBody(),
+				},
+			);
+			expect(throwingResult.status).toBe(200);
+			expect(throwingResult.body).toEqual(okBody);
+		});
+
+		it("按原键查到建卡结果时同样补记（幂等由账本的幂等键保证）", async () => {
+			const confirmations: TaskCardCreationOnOtherKanbanInstanceConfirmation[] = [];
+			const { call } = await scenario({
+				ownerResponse: {
+					status: 200,
+					body: [
+						{
+							result: {
+								data: {
+									found: true,
+									taskId: "dd123",
+									taskIncarnationCreatedAtEpochMs: 40,
+									createdBacklogTaskCard: null,
+								},
+							},
+						},
+					],
+				},
+				extraDependencies: {
+					resolveLocalRequestOriginActor: async () => cliCardActor(),
+					recordTaskCardCreationOnOtherKanbanInstanceConfirmed: (confirmation) => confirmations.push(confirmation),
+				},
+			});
+			// 先有一次带这个键的建卡请求（回执没拿到确认），转发层记下原发起方。
+			await call("/api/trpc/workspace.createBacklogTaskCardForPeerInstance?batch=1", {
+				workspaceId: qualified,
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: createBody({ idempotencyKey: "status-confirmation-key" }),
+			});
+			const input = encodeURIComponent(JSON.stringify({ "0": { idempotencyKey: "status-confirmation-key" } }));
+			await call(`/api/trpc/workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus?batch=1&input=${input}`, {
+				workspaceId: qualified,
+			});
+			expect(confirmations).toEqual([
+				expect.objectContaining({
+					taskId: "dd123",
+					peerInstanceOriginatedBacklogTaskCreationIdempotencyKey: "status-confirmation-key",
+					confirmedByProcedurePath: "workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus",
+				}),
+			]);
+		});
+
+		it("页面 nonce 已校验、带用户手势标注时，转述的发起方细化成用户手势", async () => {
+			const { call, ownerRequests } = await scenario({
+				nonceStatus: "verified",
+				ownerResponse: { status: 200, body: [{ result: { data: { ok: false } } }] },
+				extraDependencies: {
+					resolveLocalRequestOriginActor: async () => ({
+						resolvedKanbanActor: {
+							kanbanActorKind:
+								"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+						},
+						actorNativeConversationSessionIdentity: null,
+						actorKanbanTaskConversationSessionId: null,
+						actorRepositoryIdentityAtEventTime: null,
+						invokingKanbanCliCodeVersion: null,
+					}),
+				},
+			});
+			await call("/api/trpc/workspace.createBacklogTaskCardForPeerInstance?batch=1", {
+				workspaceId: qualified,
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: createBody({ boardMutationInitiatorOfNewBacklogTaskCard: "web_ui_user_gesture" }),
+			});
+			expect(
+				decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue(
+					ownerRequests[0]?.headers["x-kanban-peer-instance-forwarded-request-origin-actor"],
+				),
+			).toEqual({ kanbanActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce" });
+		});
+
+		function originWithDerivation(derivedFromWorkUnit: unknown, migrationHistory: unknown[] = []) {
+			return {
+				recordState: "recorded",
+				notRecordedReason: null,
+				unavailableReason: null,
+				subjectKanbanBoardCard: { ...sourceCard, workspaceId: "cline-kanban", taskId: "dd123" },
+				createdAt: 1,
+				creator: null,
+				creationKanbanInstance: null,
+				derivationSource: {
+					derivedFromWorkUnit,
+					derivedFromWorkUnitDisplayLabel: "label built by the owning instance",
+					derivationKind: "created_by_acting_work_unit",
+					provenanceRelationId: "recorded-relation-x",
+					declaredByOtherKanbanInstanceUnverified: true,
+				},
+				derivationSourceConversationSession: null,
+				creationOriginSource: "owning_kanban_instance_ledger",
+				migrationHistory,
+				creationLedgerEventId: "event-x",
+			};
+		}
+
+		async function readForwardedTaskCreationOrigin(ownerOrigin: unknown) {
+			const { call } = await scenario({
+				ownerResponse: {
+					status: 200,
+					body: [
+						{ result: { data: { readerPersistentKanbanInstanceId: OWNER, taskCreationOrigin: ownerOrigin } } },
+					],
+				},
+				extraDependencies: { readLocalPersistentKanbanInstanceId: async () => LOCAL },
+			});
+			const input = encodeURIComponent(JSON.stringify({ "0": { taskId: "dd123" } }));
+			const result = await call(`/api/trpc/workUnit.getTaskCreationOrigin?batch=1&input=${input}`, {
+				workspaceId: qualified,
+			});
+			return (result.body as Array<{ result: { data: Record<string, unknown> } }>)[0]?.result.data;
+		}
+
+		it("读创始来源：指向本机的另一实例引用还原成本机引用，读取方改成本机，对方拼的标签清空", async () => {
+			const data = await readForwardedTaskCreationOrigin(
+				originWithDerivation({
+					workUnitType: "kanban_work_unit_on_other_kanban_instance",
+					owningPersistentKanbanInstanceId: LOCAL,
+					workUnitInOwningKanbanInstanceNamespace: sourceCard,
+				}),
+			);
+			expect(data?.readerPersistentKanbanInstanceId).toBe(LOCAL);
+			expect(data?.taskCreationOrigin).toMatchObject({
+				// 所属实例的本机卡：项目 ID 照常带上所属实例的限定。
+				subjectKanbanBoardCard: { ...sourceCard, workspaceId: `${OWNER}~cline-kanban`, taskId: "dd123" },
+				derivationSource: { derivedFromWorkUnit: sourceCard, derivedFromWorkUnitDisplayLabel: null },
+			});
+		});
+
+		it("读创始来源：所属实例自己的卡换成另一实例上的工作单元，迁移来历原样保留且仍合契约", async () => {
+			const ownerCard = { ...sourceCard, workspaceId: "cline-kanban", taskId: "p0001" };
+			const claimedFromLocal = {
+				migrationKind: "claimed_from_other_kanban_instance",
+				sourceKanbanBoardCard: {
+					workUnitType: "kanban_work_unit_on_other_kanban_instance",
+					owningPersistentKanbanInstanceId: LOCAL,
+					workUnitInOwningKanbanInstanceNamespace: sourceCard,
+				},
+				sourceKanbanInstanceDisplayName: "本机",
+				migratedAt: 2,
+				claimInitiator: null,
+				ledgerEventId: "event-claim",
+			};
+			const data = await readForwardedTaskCreationOrigin(originWithDerivation(ownerCard, [claimedFromLocal]));
+			const origin = taskCreationOriginSchema.parse(data?.taskCreationOrigin);
+			expect(origin.derivationSource?.derivedFromWorkUnit).toEqual({
+				workUnitType: "kanban_work_unit_on_other_kanban_instance",
+				owningPersistentKanbanInstanceId: OWNER,
+				workUnitInOwningKanbanInstanceNamespace: ownerCard,
+			});
+			expect(origin.derivationSource?.derivedFromWorkUnitDisplayLabel).toBe("label built by the owning instance");
+			expect(origin.migrationHistory).toEqual([claimedFromLocal]);
+		});
+
+		it("同键建卡的回执丢失后，按原键查到的结果记在原发起方名下；没见过原请求的查询不补记", async () => {
+			const confirmations: TaskCardCreationOnOtherKanbanInstanceConfirmation[] = [];
+			const queryingActor = (): ResolvedKanbanActorWithEventEnvelopeContext => ({
+				...cliCardActor(),
+				resolvedKanbanActor: {
+					kanbanActorKind: "kanban_board_card_work_unit",
+					actingKanbanBoardCardWorkUnit: { ...sourceCard, taskId: "q0001" },
+				},
+			});
+			const failedCreation = await scenario({
+				ownerResponse: { status: 500, body: { error: "lost" } },
+				extraDependencies: {
+					resolveLocalRequestOriginActor: async () => cliCardActor(),
+					recordTaskCardCreationOnOtherKanbanInstanceConfirmed: (confirmation) => confirmations.push(confirmation),
+				},
+			});
+			await failedCreation.call("/api/trpc/workspace.createBacklogTaskCardForPeerInstance?batch=1", {
+				workspaceId: qualified,
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: createBody({ idempotencyKey: "original-actor-key" }),
+			});
+			const statusBody = [
+				{
+					result: {
+						data: {
+							found: true,
+							taskId: "dd777",
+							taskIncarnationCreatedAtEpochMs: 70,
+							createdBacklogTaskCard: null,
+						},
+					},
+				},
+			];
+			const statusQuery = await scenario({
+				ownerResponse: { status: 200, body: statusBody },
+				extraDependencies: {
+					resolveLocalRequestOriginActor: async () => queryingActor(),
+					recordTaskCardCreationOnOtherKanbanInstanceConfirmed: (confirmation) => confirmations.push(confirmation),
+				},
+			});
+			for (const idempotencyKey of ["original-actor-key", "never-seen-key"]) {
+				const input = encodeURIComponent(JSON.stringify({ "0": { idempotencyKey } }));
+				await statusQuery.call(
+					`/api/trpc/workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus?batch=1&input=${input}`,
+					{ workspaceId: qualified },
+				);
+			}
+			expect(confirmations).toHaveLength(1);
+			expect(confirmations[0]).toMatchObject({
+				taskId: "dd777",
+				peerInstanceOriginatedBacklogTaskCreationIdempotencyKey: "original-actor-key",
+				localRequestOriginActor: { resolvedKanbanActor: { actingKanbanBoardCardWorkUnit: sourceCard } },
+			});
+		});
+
+		it("批次里混进别的写操作、或建卡标注不一致时，不把发起方细化成用户手势", async () => {
+			const webActor = async (): Promise<ResolvedKanbanActorWithEventEnvelopeContext> => ({
+				resolvedKanbanActor: {
+					kanbanActorKind:
+						"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+				},
+				actorNativeConversationSessionIdentity: null,
+				actorKanbanTaskConversationSessionId: null,
+				actorRepositoryIdentityAtEventTime: null,
+				invokingKanbanCliCodeVersion: null,
+			});
+			const { call, ownerRequests } = await scenario({
+				nonceStatus: "verified",
+				ownerResponse: { status: 200, body: [{ result: { data: { ok: false } } }, { result: { data: {} } }] },
+				extraDependencies: { resolveLocalRequestOriginActor: webActor },
+			});
+			await call(
+				"/api/trpc/workspace.createBacklogTaskCardForPeerInstance,taskCardAction.updateTaskCardFieldValues?batch=1",
+				{
+					workspaceId: qualified,
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						"0": {
+							idempotencyKey: "batch-key-1",
+							requested: { prompt: "p", startInPlanMode: true },
+							boardMutationInitiatorOfNewBacklogTaskCard: "web_ui_user_gesture",
+						},
+						"1": { taskId: "6fb5e" },
+					}),
+				},
+			);
+			expect(
+				decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue(
+					ownerRequests[0]?.headers["x-kanban-peer-instance-forwarded-request-origin-actor"],
+				),
+			).toEqual({
+				kanbanActorKind:
+					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+			});
 		});
 	});
 });

@@ -4,6 +4,10 @@
 import type { AssertedInterWorkUnitRelation } from "@runtime-inter-work-unit-asserted-relation-kind-registry-contract";
 import type { RecordedInterWorkUnitRelation } from "@runtime-inter-work-unit-recorded-relation-projection-contract";
 import type {
+	KanbanWorkUnitOnOtherKanbanInstanceReference,
+	InterWorkUnitRelationWorkUnitReference as LocalInterWorkUnitRelationWorkUnitReference,
+} from "@runtime-inter-work-unit-relation-ledger-event-contract";
+import type {
 	GetRelationNeighborhoodSummaryResponse,
 	WorkUnitDisplayEntry,
 } from "@runtime-work-unit-relation-read-api-contract";
@@ -76,6 +80,48 @@ export function buildRecordedRelationForTest(input: {
 	};
 }
 
+// 10d58：另一台设备上的卡（记录型关系的端点）与它的展示条目。
+export function buildOtherKanbanInstanceKanbanBoardCardForTest(input: {
+	owningPersistentKanbanInstanceId: string;
+	workspaceId: string;
+	taskId: string;
+}): KanbanWorkUnitOnOtherKanbanInstanceReference {
+	return {
+		workUnitType: "kanban_work_unit_on_other_kanban_instance",
+		owningPersistentKanbanInstanceId: input.owningPersistentKanbanInstanceId,
+		workUnitInOwningKanbanInstanceNamespace: {
+			workUnitType: "kanban_board_card",
+			workspaceId: input.workspaceId,
+			taskId: input.taskId,
+			taskIncarnationCreatedAtEpochMs: 4_000,
+		},
+	};
+}
+
+export function buildOtherKanbanInstanceDisplayEntryForTest(
+	workUnit: KanbanWorkUnitOnOtherKanbanInstanceReference,
+	owningKanbanInstanceDisplayName: string | null,
+): WorkUnitDisplayEntry {
+	const inner = workUnit.workUnitInOwningKanbanInstanceNamespace;
+	return {
+		workUnitKey: `other_kanban_instance:${workUnit.owningPersistentKanbanInstanceId}:${inner.workUnitType === "kanban_board_card" ? `kanban_board_card:${inner.workspaceId}:${inner.taskId}:${inner.taskIncarnationCreatedAtEpochMs}` : inner.nativeConversationSessionId}`,
+		workUnit,
+		workUnitDisplayLabel: "runtime label",
+		kanbanBoardCardIdentity: null,
+		owningKanbanInstanceDisplayName,
+	};
+}
+
+// 断言型关系只有本机端点：测试里传进来的展示条目端点（类型上是记录型端点联合）在这里收窄。
+function requireLocalWorkUnitReferenceForTest(
+	workUnit: InterWorkUnitRelationWorkUnitReference,
+): LocalInterWorkUnitRelationWorkUnitReference {
+	if (workUnit.workUnitType === "kanban_work_unit_on_other_kanban_instance") {
+		throw new Error("断言型关系的端点不能是另一实例上的工作单元。");
+	}
+	return workUnit;
+}
+
 // dd2db 2.1：生效中的断言型关系。缺省是「agent 断言、用户没审过」，由主语那张卡的 agent 断言。
 export function buildAssertedRelationForTest(input: {
 	relationId: string;
@@ -92,18 +138,26 @@ export function buildAssertedRelationForTest(input: {
 	assertedRelationKindSpecificAttributes?: Record<string, unknown>;
 	relationLastUpdatedAt?: number;
 }): AssertedInterWorkUnitRelation {
+	const relationStatementSubjectWorkUnitRef = requireLocalWorkUnitReferenceForTest(
+		input.relationStatementSubjectWorkUnitRef,
+	);
+	const relationStatementAnchorWorkUnitRef = requireLocalWorkUnitReferenceForTest(
+		input.relationStatementAnchorWorkUnitRef,
+	);
 	const relationAsserterWorkUnitRef =
 		input.relationAsserterWorkUnitRef === undefined
-			? input.relationStatementSubjectWorkUnitRef
-			: input.relationAsserterWorkUnitRef;
+			? relationStatementSubjectWorkUnitRef
+			: input.relationAsserterWorkUnitRef === null
+				? null
+				: requireLocalWorkUnitReferenceForTest(input.relationAsserterWorkUnitRef);
 	const decisionSourcesOfEffectiveAssertion = input.decisionSourcesOfEffectiveAssertion ?? [
 		"strategy_requires_no_user_review",
 	];
 	return {
 		relationId: input.relationId,
 		relationKind: input.relationKind,
-		relationStatementSubjectWorkUnitRef: input.relationStatementSubjectWorkUnitRef,
-		relationStatementAnchorWorkUnitRef: input.relationStatementAnchorWorkUnitRef,
+		relationStatementSubjectWorkUnitRef,
+		relationStatementAnchorWorkUnitRef,
 		relationAssertionNaturalKey: `natural-key:${input.relationId}`,
 		assertionEffectivenessState: "applied_and_effective",
 		assertedRelationStateVersion: 1,
@@ -117,7 +171,7 @@ export function buildAssertedRelationForTest(input: {
 		relationAsserterWorkUnitRef,
 		relationAsserterPolicyIdentityKey: null,
 		relationContributingAgentWorkUnitRefs:
-			input.relationContributingAgentWorkUnitRefs ??
+			input.relationContributingAgentWorkUnitRefs?.map(requireLocalWorkUnitReferenceForTest) ??
 			(relationAsserterWorkUnitRef === null ? [] : [relationAsserterWorkUnitRef]),
 		relationAssertionRationaleOneSentence:
 			input.relationAssertionRationaleOneSentence ?? `Rationale of ${input.relationId}.`,

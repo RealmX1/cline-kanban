@@ -3,7 +3,10 @@ import type {
 	AssertedReferenceRelationKindSpecificAttributes,
 } from "@runtime-inter-work-unit-asserted-relation-kind-registry-contract";
 import { ASSERTED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY } from "@runtime-inter-work-unit-asserted-relation-kind-registry-contract";
-import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-work-unit-relation-ledger-event-contract";
+import type {
+	KanbanBoardCardWorkUnitQualifiedReference,
+	RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+} from "@runtime-inter-work-unit-relation-ledger-event-contract";
 import type {
 	ReferenceRelationModelingDraft,
 	ReferenceRelationModelingInvalidDetailsForm,
@@ -31,6 +34,10 @@ import {
 import type { ReferenceRelationModelingEditorController } from "@/hooks/use-reference-relation-modeling-editor";
 import { useRelationTaskCardPreview } from "@/hooks/use-relation-task-card-preview";
 import type { TaskEditorClipboardTaskSelectionRequest } from "@/hooks/use-task-editor-clipboard-task-reference";
+import {
+	assertNeverRecordedRelationEndpointWorkUnitType,
+	describeWorkUnitOnOtherKanbanInstance,
+} from "@/hooks/work-unit-on-other-kanban-instance-display";
 import {
 	type AddReferenceRelationDialogDraft,
 	EMPTY_ADD_REFERENCE_RELATION_DIALOG_DRAFT,
@@ -152,20 +159,31 @@ export function ReferenceRelationModelingEditor({
 	const taskCardPreview = useRelationTaskCardPreview();
 	const effectiveTargetWorkspaceId = targetWorkspaceId === undefined ? workspaceId : targetWorkspaceId;
 	const preview = controller.preview;
-	function counterpartPresentation(ref: ReferenceRelationModelingDraft["counterpartWorkUnit"]) {
+	// 草稿对端只会是本机两型；预览图里已有的记录型关系还可能指向另一台设备上的工作单元（10d58），只读展示。
+	function counterpartPresentation(ref: RecordedInterWorkUnitRelationEndpointWorkUnitReference) {
 		const entry = preview?.workUnits.find(
 			(entry) =>
 				isDeepEqual(entry.workUnit, ref) || isDeepEqual(entry.kanbanBoardCardIdentity?.kanbanBoardCard, ref),
 		);
 		const identity = entry?.kanbanBoardCardIdentity;
-		return {
-			currentWorkspaceId:
-				identity?.permanentlyRemovedFromBoardAt === null ? identity.kanbanBoardCard.workspaceId : null,
-			label:
-				ref.workUnitType === "kanban_board_card"
-					? `${identity?.kanbanBoardCard.workspaceId ?? ref.workspaceId} / ${ref.taskId} / ${identity?.currentTitle ?? entry?.workUnitDisplayLabel ?? ref.taskId}`
-					: ref.nativeConversationSessionId,
-		};
+		const currentWorkspaceId =
+			identity?.permanentlyRemovedFromBoardAt === null ? identity.kanbanBoardCard.workspaceId : null;
+		switch (ref.workUnitType) {
+			case "kanban_board_card":
+				return {
+					currentWorkspaceId,
+					label: `${identity?.kanbanBoardCard.workspaceId ?? ref.workspaceId} / ${ref.taskId} / ${identity?.currentTitle ?? entry?.workUnitDisplayLabel ?? ref.taskId}`,
+				};
+			case "kanban_unmanaged_standalone_agent_conversation_session":
+				return { currentWorkspaceId, label: ref.nativeConversationSessionId };
+			case "kanban_work_unit_on_other_kanban_instance":
+				return {
+					currentWorkspaceId: null,
+					label: describeWorkUnitOnOtherKanbanInstance(ref, entry?.owningKanbanInstanceDisplayName),
+				};
+			default:
+				return assertNeverRecordedRelationEndpointWorkUnitType(ref);
+		}
 	}
 	const pendingProjectProblems = controller.draft.referenceRelationDrafts.flatMap((draft) => {
 		const problem = getCrossProjectCounterpartSelectionProblem(

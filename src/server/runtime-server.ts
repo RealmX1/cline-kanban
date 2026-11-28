@@ -92,7 +92,7 @@ import { loadExplorationThreadGraphProjection } from "../exploration-thread-grap
 import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread-graph/exploration-thread-graph-session-refs";
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
-import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
+import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import {
 	activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture,
 	appendCommittedEventsIntoLedgerOfActiveKanbanRuntimeLiveCaptureAndWaitForCommit,
@@ -100,7 +100,9 @@ import {
 	runInterWorkUnitRelationLedgerClientOperationOfActiveKanbanRuntimeLiveCapture,
 } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
+import { recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
+import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import {
 	registerPeerKanbanInstanceIngressListenerReconciliation,
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
@@ -2120,6 +2122,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 				readLatestNotificationSummaryTextOfTaskCard:
 					readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
+				readKanbanInstanceIdentitiesForRelationPresentation,
 			}),
 			workUnitRelationPresentationPreferenceApi: createWorkUnitRelationPresentationPreferenceApi({
 				readRecordedInterWorkUnitRelationProjection:
@@ -2424,26 +2427,23 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 								verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
 									request.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
 								),
+							// 10d58：带信封里的会话上下文一起转述（所属实例的创始来源据此给出「来源会话」）。
 							resolveLocalRequestOriginActor: async (request) =>
-								(
-									await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
-										taskMutationIntentKind: "request_forwarded_to_owning_peer_kanban_instance",
-										kanbanRequestOriginActorEvidence: {
-											decodedCliActorClaimsRequestHeader:
-												decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
-													request.headers[
-														KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME
-													],
-												),
-											webUiPageLoadRequestOriginNonceVerificationStatus:
-												verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
-													request.headers[
-														KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME
-													],
-												),
-										},
-									})
-								).resolvedKanbanActor,
+								await resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance({
+									decodedCliActorClaimsRequestHeader:
+										decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
+											request.headers[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME],
+										),
+									webUiPageLoadRequestOriginNonceVerificationStatus:
+										verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
+											request.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
+										),
+								}),
+							recordTaskCardCreationOnOtherKanbanInstanceConfirmed:
+								recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking,
+							readLocalPersistentKanbanInstanceId: async () =>
+								(await readKanbanInstanceIdentitiesForRelationPresentation()).localKanbanInstance
+									?.persistentKanbanInstanceId ?? null,
 							lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
 						},
 						{

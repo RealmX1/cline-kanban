@@ -1,4 +1,9 @@
-import type { InterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
+import type { RecordedInterWorkUnitRelation } from "../core/inter-work-unit-recorded-relation-projection-contract";
+import {
+	assertNeverWorkUnitReference,
+	type InterWorkUnitRelationWorkUnitReference,
+	type RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+} from "../core/inter-work-unit-relation-ledger-event-contract";
 import type {
 	GetRelationNeighborhoodSummaryResponse,
 	KanbanBoardCardIdentityResolutionCandidate,
@@ -24,6 +29,58 @@ const DISPLAY_LABEL_TITLE_MAX_LENGTH = 80;
 const PROMPT_FIRST_PARAGRAPH_MAX_LENGTH = 600;
 
 export type WorkspaceRepositoryPathLookupByWorkspaceId = (workspaceId: string) => string | null;
+
+// 10d58：另一实例的显示名（读时由 grant / 配对记录解析）。取不到时回落到关系专有属性里事件当时的快照。
+export type KanbanInstanceDisplayNameLookupByPersistentKanbanInstanceId = (
+	persistentKanbanInstanceId: string,
+) => string | null;
+
+const KANBAN_INSTANCE_DISPLAY_NAME_SNAPSHOT_ATTRIBUTE_NAMES = [
+	"originKanbanInstanceDisplayNameAtEvent",
+	"owningKanbanInstanceDisplayNameAtEvent",
+] as const;
+
+// 关系专有属性里的显示名快照属于这条关系上「另一实例」的那个端点。
+export function collectKanbanInstanceDisplayNameSnapshotsFromRecordedRelations(
+	relations: readonly RecordedInterWorkUnitRelation[],
+): Map<string, string> {
+	const snapshotDisplayNameByPersistentKanbanInstanceId = new Map<string, string>();
+	for (const relation of relations) {
+		for (const endpoint of [
+			relation.relationStatementSubjectWorkUnitRef,
+			relation.relationStatementAnchorWorkUnitRef,
+		]) {
+			if (endpoint.workUnitType !== "kanban_work_unit_on_other_kanban_instance") continue;
+			for (const attributeName of KANBAN_INSTANCE_DISPLAY_NAME_SNAPSHOT_ATTRIBUTE_NAMES) {
+				const snapshot = relation.recordedRelationKindSpecificAttributes[attributeName];
+				if (typeof snapshot === "string" && snapshot.trim()) {
+					snapshotDisplayNameByPersistentKanbanInstanceId.set(endpoint.owningPersistentKanbanInstanceId, snapshot);
+				}
+			}
+		}
+	}
+	return snapshotDisplayNameByPersistentKanbanInstanceId;
+}
+
+export interface WorkUnitDisplayEntryBuildingOptions {
+	lookupKanbanInstanceDisplayName?: KanbanInstanceDisplayNameLookupByPersistentKanbanInstanceId;
+	kanbanInstanceDisplayNameSnapshotsByPersistentKanbanInstanceId?: Map<string, string>;
+}
+
+function resolveOtherKanbanInstanceDisplayName(
+	persistentKanbanInstanceId: string,
+	options: WorkUnitDisplayEntryBuildingOptions,
+): string | null {
+	try {
+		const resolved = options.lookupKanbanInstanceDisplayName?.(persistentKanbanInstanceId);
+		if (resolved) return resolved;
+	} catch {
+		// 显示名只影响展示：解析失败回落到快照。
+	}
+	return (
+		options.kanbanInstanceDisplayNameSnapshotsByPersistentKanbanInstanceId?.get(persistentKanbanInstanceId) ?? null
+	);
+}
 
 function truncateWithEllipsis(text: string, maxLength: number): string {
 	return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
@@ -91,11 +148,24 @@ export async function buildKanbanBoardCardIdentityResolutionCandidates(
 }
 
 function buildWorkUnitDisplayLabel(
-	workUnit: InterWorkUnitRelationWorkUnitReference,
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 	kanbanBoardCardIdentity: KanbanBoardCardIdentityResolutionCandidate | null,
+	owningKanbanInstanceDisplayName: string | null,
 ): string {
-	if (workUnit.workUnitType === "kanban_unmanaged_standalone_agent_conversation_session") {
-		return `standalone ${workUnit.conversationSessionHostKanbanAgentId} session ${workUnit.nativeConversationSessionId}`;
+	switch (workUnit.workUnitType) {
+		case "kanban_unmanaged_standalone_agent_conversation_session":
+			return `standalone ${workUnit.conversationSessionHostKanbanAgentId} session ${workUnit.nativeConversationSessionId}`;
+		case "kanban_work_unit_on_other_kanban_instance": {
+			const inner = workUnit.workUnitInOwningKanbanInstanceNamespace;
+			const instanceLabel = `on Kanban instance ${owningKanbanInstanceDisplayName ?? workUnit.owningPersistentKanbanInstanceId}`;
+			return inner.workUnitType === "kanban_board_card"
+				? `task ${inner.taskId} [${inner.workspaceId}] ${instanceLabel}`
+				: `standalone ${inner.conversationSessionHostKanbanAgentId} session ${inner.nativeConversationSessionId} ${instanceLabel}`;
+		}
+		case "kanban_board_card":
+			break;
+		default:
+			return assertNeverWorkUnitReference(workUnit);
 	}
 	const title = kanbanBoardCardIdentity?.currentTitle
 		? ` "${truncateWithEllipsis(kanbanBoardCardIdentity.currentTitle.replace(/\s+/gu, " "), DISPLAY_LABEL_TITLE_MAX_LENGTH)}"`
@@ -111,8 +181,9 @@ function buildWorkUnitDisplayLabel(
 
 export async function buildWorkUnitDisplayEntries(
 	reader: RecordedInterWorkUnitRelationProjectionReader,
-	workUnits: InterWorkUnitRelationWorkUnitReference[],
+	workUnits: RecordedInterWorkUnitRelationEndpointWorkUnitReference[],
 	getWorkspacePathById: WorkspaceRepositoryPathLookupByWorkspaceId,
+	options: WorkUnitDisplayEntryBuildingOptions = {},
 ): Promise<WorkUnitDisplayEntry[]> {
 	const cardProjections = workUnits
 		.filter((workUnit) => workUnit.workUnitType === "kanban_board_card")
@@ -133,11 +204,22 @@ export async function buildWorkUnitDisplayEntries(
 	return workUnits.map((workUnit) => {
 		const workUnitKey = buildInterWorkUnitRelationWorkUnitKey(workUnit);
 		const kanbanBoardCardIdentity = identityByWorkUnitKey.get(workUnitKey) ?? null;
+		const owningKanbanInstanceDisplayName =
+			workUnit.workUnitType === "kanban_work_unit_on_other_kanban_instance"
+				? resolveOtherKanbanInstanceDisplayName(workUnit.owningPersistentKanbanInstanceId, options)
+				: null;
 		return {
 			workUnitKey,
 			workUnit,
-			workUnitDisplayLabel: buildWorkUnitDisplayLabel(workUnit, kanbanBoardCardIdentity),
+			workUnitDisplayLabel: buildWorkUnitDisplayLabel(
+				workUnit,
+				kanbanBoardCardIdentity,
+				owningKanbanInstanceDisplayName,
+			),
 			kanbanBoardCardIdentity,
+			...(workUnit.workUnitType === "kanban_work_unit_on_other_kanban_instance"
+				? { owningKanbanInstanceDisplayName }
+				: {}),
 		};
 	});
 }
@@ -147,6 +229,7 @@ export async function assembleRecordedRelationNeighborhoodSummaryOfWorkUnit(
 	subjectWorkUnit: InterWorkUnitRelationWorkUnitReference,
 	getWorkspacePathById: WorkspaceRepositoryPathLookupByWorkspaceId,
 	relationNeighborhoodDepth: 1 | 2 = 1,
+	options: Pick<WorkUnitDisplayEntryBuildingOptions, "lookupKanbanInstanceDisplayName"> = {},
 ): Promise<GetRelationNeighborhoodSummaryResponse> {
 	const projectionState = reader.projectionState;
 	const subjectWorkUnitKey = buildInterWorkUnitRelationWorkUnitKey(subjectWorkUnit);
@@ -157,12 +240,12 @@ export async function assembleRecordedRelationNeighborhoodSummaryOfWorkUnit(
 	);
 	const collectCounterpartWorkUnits = (
 		relations: readonly {
-			relationStatementSubjectWorkUnitRef: InterWorkUnitRelationWorkUnitReference;
-			relationStatementAnchorWorkUnitRef: InterWorkUnitRelationWorkUnitReference;
+			relationStatementSubjectWorkUnitRef: RecordedInterWorkUnitRelationEndpointWorkUnitReference;
+			relationStatementAnchorWorkUnitRef: RecordedInterWorkUnitRelationEndpointWorkUnitReference;
 		}[],
 		excludedWorkUnitKeys: Set<string>,
-	): Map<string, InterWorkUnitRelationWorkUnitReference> => {
-		const counterpartWorkUnitsByKey = new Map<string, InterWorkUnitRelationWorkUnitReference>();
+	): Map<string, RecordedInterWorkUnitRelationEndpointWorkUnitReference> => {
+		const counterpartWorkUnitsByKey = new Map<string, RecordedInterWorkUnitRelationEndpointWorkUnitReference>();
 		for (const relation of relations) {
 			for (const endpoint of [
 				relation.relationStatementSubjectWorkUnitRef,
@@ -206,6 +289,14 @@ export async function assembleRecordedRelationNeighborhoodSummaryOfWorkUnit(
 		reader,
 		[subjectWorkUnit, ...neighborWorkUnitsByKey.values(), ...secondHopNeighborWorkUnitsByKey.values()],
 		getWorkspacePathById,
+		{
+			lookupKanbanInstanceDisplayName: options.lookupKanbanInstanceDisplayName,
+			kanbanInstanceDisplayNameSnapshotsByPersistentKanbanInstanceId:
+				collectKanbanInstanceDisplayNameSnapshotsFromRecordedRelations([
+					...recordedRelations,
+					...secondHopRecordedRelations,
+				]),
+		},
 	);
 	if (!subjectDisplayEntry) {
 		throw new Error("Subject work unit display entry is missing.");

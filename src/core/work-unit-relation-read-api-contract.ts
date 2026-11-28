@@ -6,6 +6,8 @@ import {
 	agentConversationSessionIdentityKeySchema,
 	interWorkUnitRelationWorkUnitReferenceSchema,
 	kanbanBoardCardWorkUnitQualifiedReferenceSchema,
+	kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema,
+	recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
 } from "./inter-work-unit-relation-ledger-event-contract";
 
 // dd2db 1b 读侧的 tRPC 契约（`workUnit.*`）：CLI 读动词、Web UI Relations 面板、会话启动注入共用。
@@ -66,10 +68,13 @@ export type ResolveKanbanBoardCardIdentityByBareTaskIdResponse = z.infer<
 
 export const workUnitDisplayEntrySchema = z.object({
 	workUnitKey: z.string(),
-	workUnit: interWorkUnitRelationWorkUnitReferenceSchema,
+	// 10d58 起邻居可以是另一实例上的工作单元（只来自记录型关系）。
+	workUnit: recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
 	workUnitDisplayLabel: z.string(),
-	// 卡片才有；独立会话为 null。
+	// 本机卡片才有；独立会话与另一实例上的工作单元为 null。
 	kanbanBoardCardIdentity: kanbanBoardCardIdentityResolutionCandidateSchema.nullable(),
+	// 另一实例上的工作单元才有：所属实例的显示名（读时由 grant / 配对记录解析，取不到时用事件当时的快照）。
+	owningKanbanInstanceDisplayName: z.string().nullable().optional(),
 });
 export type WorkUnitDisplayEntry = z.infer<typeof workUnitDisplayEntrySchema>;
 
@@ -83,6 +88,9 @@ export const directlyRelatedTaskRelationSummarySchema = z.object({
 	assertionActorKind: z.string().nullable(),
 	assertionAsserterWorkUnitRef: interWorkUnitRelationWorkUnitReferenceSchema.nullable().optional(),
 	assertionDecisionSources: z.array(z.string()),
+	// 10d58（记录型）：锚点身份是另一台设备的自述、未核实；认领时从来源设备导入的创始来源。
+	anchorIdentityDeclaredByOtherKanbanInstanceUnverified: z.boolean().optional(),
+	importedFromSourceKanbanInstanceAtClaim: z.boolean().optional(),
 });
 export type DirectlyRelatedTaskRelationSummary = z.infer<typeof directlyRelatedTaskRelationSummarySchema>;
 
@@ -107,6 +115,16 @@ export type GetDirectlyRelatedTaskPreviewPageRequest = z.infer<typeof getDirectl
 export const getDirectlyRelatedTaskPreviewPageResponseSchema = z.object({
 	subjectTask: kanbanBoardCardWorkUnitQualifiedReferenceSchema,
 	entries: z.array(directlyRelatedTaskPreviewEntrySchema),
+	// 10d58：另一实例上的工作单元（跨实例建卡、认领的来源）。不分页、不做卡片预览；旧 runtime 不给这个字段。
+	otherKanbanInstanceWorkUnits: z
+		.array(
+			z.object({
+				workUnit: kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema,
+				owningKanbanInstanceDisplayName: z.string().nullable(),
+				relations: z.array(directlyRelatedTaskRelationSummarySchema),
+			}),
+		)
+		.optional(),
 	totalTaskCount: z.number().int().nonnegative(),
 	mutedOnlyTaskCount: z.number().int().nonnegative(),
 	standaloneSessionCount: z.number().int().nonnegative(),

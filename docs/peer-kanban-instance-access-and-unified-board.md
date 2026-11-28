@@ -156,6 +156,16 @@ kanban task create --instance ws-b --project cline-kanban \
 
 写请求转发前，本机把发起方（哪张卡的 agent、哪个页面）解析出来，随请求转述给所属实例。所属实例把它记成 `kanban_peer_instance_forwarded_actor`：来源实例取自 grant 的绑定（不取请求自述），显示名用签发 grant 时所属实例起的名字，转述的发起方原样留档。这个行动者在确认、门、义务规则里按「未解析」处理，也绝不映射成所属实例上同号的卡。
 
+10d58 起，跨实例建卡的创始来源双向可见（全文见 `docs/task-creation-origin-metadata.md`）：
+
+- 转述的发起方追加可选键 `originActorConversationSessionContext`（kanban 会话 ID、原生会话身份，以及按本机卡片当时主会话绑定判出的 `kanbanTaskConversationSessionRole`）；旧所属实例原样留档、不读它，协议号不变，转述头超过 4 KB 时照旧整个省略。
+- 浏览器在远端项目里点提交时带 `boardMutationInitiatorOfNewBacklogTaskCard: "web_ui_user_gesture"`；本机转发层只在页面 nonce 已校验、本机只解析到「来自页面、缺标注」，且这一批全部是建卡、每项都带同一个标注时，才把发起方细化成用户手势再转述（转述头是整批共用的）。
+- 所属实例对转述的卡或独立会话做形状校验（ID 字符集、卡必带代次、不接受限定项目 ID），通过才投影出以「另一实例上的工作单元」为锚点的 `provenance_created_by`，关系专有属性标明「对方设备自述，未核实」；形状不合法时创建者降为「无法判定」，不投影关系。
+- 来访实例拿到建卡成功应答、或按原键查到建卡结果后，在本机账本后台补记 `task_card_creation_on_other_kanban_instance_confirmed`（不等待；按「所属实例 + 项目 + 任务号 + 代次」幂等），记在转发原建卡请求时的发起方名下；本机来源卡的关系邻域因此列出「在另一实例上建了 X」。
+- `workUnit.getTaskCreationOrigin` 在 read 档开放；本机转发层把应答换算到本机命名空间一次（所属实例自己的引用 → 另一实例上的工作单元，指向本机的 → 本机引用），「读取方」改成本机。
+- 对端出口按键名剔除 `peerKanbanInstanceAccessGrantId`。
+- 来访记录在入参没有 `taskId` 时从结果里取，跨实例建卡的记录能指认建出的那张卡。
+
 ### 消息
 
 跨实例消息沿用同机语义（队列、会话门禁、回执状态机、作者归因），差别两处：
@@ -222,7 +232,8 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 - 改了显示名或换了发起方后用同一个键重发消息，会因来源行不同被判为幂等冲突（安全拒绝，不会重复投递）。
 - 跨实例通知：通知只显示本机的。
 - 远端看板的拖拽落盘与整板保存。
-- 跨实例的关系投影与徽标；远端任务的关系、PDV、可视化面板。进 Done 仍走所属实例的门禁。
+- 跨实例的交互轴关系（来访实例给所属实例的卡发消息、移列、改需求）不投影：仍只在所属实例的来访记录与账本里。跨实例建卡的来源关系（10d58）已投影。
+- 远端任务的关系面板、徽标、PDV、可视化面板。进 Done 仍走所属实例的门禁。
 - `task message-cancel`、`trash`、`delete` 等其余 CLI 子命令的 `--instance`。
 - 把对端的状态流直接接过来（现在是轮询）。
 - 任务执行权移交：由后续的「跨实例认领」承担，见 `docs/peer-kanban-instance-task-claim.md`（统一看板本身仍不移交执行权）。

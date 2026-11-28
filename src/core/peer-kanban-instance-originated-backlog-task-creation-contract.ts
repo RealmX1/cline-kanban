@@ -6,6 +6,7 @@ import {
 	runtimeTaskAutoReviewModeSchema,
 	runtimeTaskWorktreeModeSchema,
 } from "./api-contract";
+import { webUiBoardMutationInitiatorSchema } from "./kanban-web-ui-page-load-request-origin-nonce";
 
 // 跨实例建卡：来访实例请求所属实例在它的某个项目的 Backlog 里新建任务。
 // 有效设置（base ref、默认 agent、权限档等）由所属实例按它自己的仓库与配置解析——这些只在所属机器上解析得出来。
@@ -14,6 +15,9 @@ import {
 export const peerKanbanInstanceOriginatedBacklogTaskCreationRequestSchema = z.object({
 	// 来访方为这一次建卡意图选定的稳定键。所属实例按「来源实例 + 键」去重：回执丢失后用同一个键重试只会得到同一张卡。
 	idempotencyKey: z.string().min(8).max(200),
+	// 10d58：浏览器的发起方标注（界面里点提交是用户手势）。只由来访实例的转发层在页面 nonce 校验通过后读取，
+	// 细化成用户手势再转述；所属实例不采信它（nonce 不在所属实例解析）。
+	boardMutationInitiatorOfNewBacklogTaskCard: webUiBoardMutationInitiatorSchema.optional(),
 	requested: z.object({
 		title: z.string().optional(),
 		taskDescription: z.string().optional(),

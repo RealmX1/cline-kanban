@@ -47,6 +47,11 @@ vi.mock("@trpc/client", () => ({
 				getRelationNeighborhoodSummary: {
 					query: async () => ({ recordedRelations: [], renderedNeighborhoodSummaryText: "" }),
 				},
+				getTaskCreationOrigin: {
+					query: async () => {
+						throw new Error("relation ledger unavailable in this test");
+					},
+				},
 			},
 		};
 	},

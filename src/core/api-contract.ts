@@ -1885,6 +1885,8 @@ export const runtimeAddBacklogTaskRequestSchema = z.object({
 	taskDescription: z.string().trim().max(4000).optional(),
 	backlogTaskStartReadinessConditionsText: z.string().trim().max(4000).optional(),
 	images: z.array(runtimeTaskImageSchema).optional(),
+	// 10d58：Web UI 的发起方标注（例如 Bug 报告浮钮是用户手势）。只在页面 nonce 已校验时生效，CLI 声明头仍然优先。
+	boardMutationInitiatorOfNewBacklogTaskCard: webUiBoardMutationInitiatorSchema.optional(),
 });
 export type RuntimeAddBacklogTaskRequest = z.infer<typeof runtimeAddBacklogTaskRequestSchema>;
 

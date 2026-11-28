@@ -44,6 +44,8 @@ export interface ResolvedKanbanActorWithEventEnvelopeContext {
 	actorKanbanTaskConversationSessionId: string | null;
 	actorRepositoryIdentityAtEventTime: { workspaceId: string; repositoryPath: string } | null;
 	invokingKanbanCliCodeVersion: string | null;
+	// 10d58：跨实例转述时补的「发起会话在发起卡里是主会话还是侧会话」（按那一刻卡片的主会话绑定判）。只用于转述，不进账本信封。
+	actorKanbanTaskConversationSessionRoleInActingCard?: "main" | "side" | null;
 }
 
 function resolveClaimedNativeConversationSessionIdentity(

@@ -6,6 +6,7 @@ import {
 import { Ellipsis, Info } from "lucide-react";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { AgentRaisedUserDecisionHistoryPanel } from "@/components/detail-panels/agent-raised-user-decision-history-panel";
+import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-resource-usage-detail-panel";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
@@ -99,6 +100,12 @@ export function TaskSessionInformationActions({
 								</time>
 							</p>
 							<AgentWorkProgress summary={summary} isProgressHistoryVisible />
+							{/* 浮层打开才挂载，创始来源随之读一次。 */}
+							<TaskCreationOriginSection
+								projectId={workspaceId}
+								taskId={taskId}
+								taskIncarnationCreatedAtEpochMs={taskCreatedAtEpochMs}
+							/>
 						</Popover.Content>
 					</Popover.Portal>
 				</Popover.Root>

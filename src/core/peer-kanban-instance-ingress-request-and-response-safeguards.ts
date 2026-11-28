@@ -57,22 +57,27 @@ export function redactCredentialsInGitRemoteUrl(remoteUrl: string): string {
 	}
 }
 
+// 只对所属实例本机有意义的跨实例授权标识：本实例签发的 grant ID（例如转发行动者里留档的那个）不发给任何来访实例。
+const LOCAL_ONLY_PEER_ACCESS_FIELD_NAMES = new Set(["peerKanbanInstanceAccessGrantId"]);
+
 function redactGitRemoteCredentialsDeeply<T>(value: T): T {
 	if (Array.isArray(value)) return value.map((entry) => redactGitRemoteCredentialsDeeply(entry)) as T;
 	if (value === null || typeof value !== "object") return value;
 	const prototype = Object.getPrototypeOf(value);
 	if (prototype !== Object.prototype && prototype !== null) return value;
 	return Object.fromEntries(
-		Object.entries(value).map(([key, entry]) => [
-			key,
-			key === "gitRemoteOriginUrl" && typeof entry === "string"
-				? redactCredentialsInGitRemoteUrl(entry)
-				: redactGitRemoteCredentialsDeeply(entry),
-		]),
+		Object.entries(value)
+			.filter(([key]) => !LOCAL_ONLY_PEER_ACCESS_FIELD_NAMES.has(key))
+			.map(([key, entry]) => [
+				key,
+				key === "gitRemoteOriginUrl" && typeof entry === "string"
+					? redactCredentialsInGitRemoteUrl(entry)
+					: redactGitRemoteCredentialsDeeply(entry),
+			]),
 	) as T;
 }
 
-// 给来访实例的任何响应都过这一遍：剔除仅限本机 runtime 的会话字段，抹掉 git 远端 URL 里内嵌的凭据
+// 给来访实例的任何响应都过这一遍：剔除仅限本机 runtime 的会话字段与本机签发的 grant ID，抹掉 git 远端 URL 里内嵌的凭据
 // （它会被来访方写进离线快照，撤权后仍留在对方磁盘上）。
 export function sanitizeResponseDataForPeerKanbanInstance<T>(data: T): T {
 	return redactGitRemoteCredentialsDeeply(stripRuntimeOnlyTaskSessionSummaryFieldsDeeply(data));

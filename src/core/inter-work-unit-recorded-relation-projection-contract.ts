@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { interWorkUnitRelationWorkUnitReferenceSchema } from "./inter-work-unit-relation-ledger-event-contract";
+import { recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema } from "./inter-work-unit-relation-ledger-event-contract";
 
 // dd2db 阶段 1b：记录型关系（来源轴 3 个 kind + 交互轴 4 个 kind）的投影契约。
 // 权威设计：d-vocab §2.3（关系信封）、§3.1（来源轴）、§3.2 与 §5（交互轴与逐字段白名单）、§10（注册表展示字段），
@@ -138,8 +138,9 @@ export const recordedInterWorkUnitRelationSchema = z
 	.object({
 		relationId: z.string(),
 		relationKind: z.string(),
-		relationStatementSubjectWorkUnitRef: interWorkUnitRelationWorkUnitReferenceSchema,
-		relationStatementAnchorWorkUnitRef: interWorkUnitRelationWorkUnitReferenceSchema,
+		// 10d58 起端点可以是另一实例上的工作单元（跨实例建卡、认领的来源），见 recordedInterWorkUnitRelationEndpoint…。
+		relationStatementSubjectWorkUnitRef: recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
+		relationStatementAnchorWorkUnitRef: recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
 		relationFirstEstablishedAt: z.number(),
 		relationLastUpdatedAt: z.number(),
 		// 只保留最近 N 条；完整列表由事件日志按端点索引给出。

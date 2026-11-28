@@ -42,6 +42,11 @@ const identityStore = createPeerKanbanInstanceAccessJsonDocumentStore({
 	fileMode: 0o644,
 });
 
+// 只读：还没生成过身份时返回 null，不顺带创建（给展示用的读路径，例如任务创始来源里的「本机」）。
+export async function readPersistentKanbanInstanceIdentityIfAlreadyCreated(): Promise<PersistentKanbanInstanceIdentity | null> {
+	return (await identityStore.read()).identity;
+}
+
 export async function readOrCreatePersistentKanbanInstanceIdentity(): Promise<PersistentKanbanInstanceIdentity> {
 	const existing = (await identityStore.read()).identity;
 	if (existing) return existing;

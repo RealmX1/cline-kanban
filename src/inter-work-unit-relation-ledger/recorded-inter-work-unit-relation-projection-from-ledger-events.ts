@@ -10,7 +10,15 @@ import type {
 	CommittedInterWorkUnitRelationLedgerEvent,
 	InterWorkUnitRelationWorkUnitReference,
 	KanbanBoardCardWorkUnitQualifiedReference,
+	RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import {
+	liftPeerQualifiedKanbanBoardCardReferenceIntoOtherKanbanInstanceReference,
+	PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND,
+	taskCardCreationOnOtherKanbanInstanceConfirmedEventPayloadSchema,
+	taskCreationOriginImportedFromSourceKanbanInstanceCardEventPayloadSchema,
+} from "../core/task-creation-origin-contract";
 import {
 	type AssertedInterWorkUnitRelationProjectionState,
 	applyInterWorkUnitRelationAssertionLifecycleEvent,
@@ -42,12 +50,14 @@ import {
 	readKanbanBoardCardReferenceFromLedgerPayloadValue,
 	resolveCanonicalWorkUnitReferenceAfterProjectTransfer,
 } from "./kanban-board-card-identity-projection-from-ledger-events";
+import { readDeclaredActingWorkUnitOnOtherKanbanInstanceOfLedgerEvent } from "./other-kanban-instance-declared-work-unit-reading";
 
 // dd2db 1b：记录型关系投影器（来源 3 个 kind + 交互 4 个 kind）。
 // 关系 = 事件日志 × 投影表版本的纯函数（d-vocab §2.2）：本模块按全局提交序号顺序消费已提交事件，
 // 不写账本、不落盘；runtime 在内存里持有状态并按游标增量追上（见 ...-catch-up-against-ledger-worker.ts）。
 // 投影规则改了就升版本号，持有方据此从头重放——账本只追加，所以重放的结果与「当初就按新规则投影」完全一致。
-export const RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION = 6;
+// 7（10d58）：跨实例建卡的来源关系（所属实例按来访实例自述、发起方按反向确认事件）与认领导入的创始来源。
+export const RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION = 7;
 
 const MOST_RECENT_PROJECTED_FROM_EVENT_IDS_RETAINED_PER_RECORDED_RELATION = 10;
 
@@ -151,8 +161,8 @@ function applyRelationPresentationPreferenceEvent(
 // 记录型 relationId 由去重键哈希确定性生成（d-vocab §2.4），重放多少次都是同一个 id。
 export function buildRecordedInterWorkUnitRelationId(
 	relationKind: RecordedInterWorkUnitRelationKind,
-	subjectWorkUnit: InterWorkUnitRelationWorkUnitReference,
-	anchorWorkUnit: InterWorkUnitRelationWorkUnitReference,
+	subjectWorkUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+	anchorWorkUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 ): string {
 	const dedupKey = [
 		relationKind,
@@ -164,8 +174,8 @@ export function buildRecordedInterWorkUnitRelationId(
 
 interface RecordedRelationOccurrence {
 	relationKind: RecordedInterWorkUnitRelationKind;
-	subjectWorkUnit: InterWorkUnitRelationWorkUnitReference;
-	anchorWorkUnit: InterWorkUnitRelationWorkUnitReference;
+	subjectWorkUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference;
+	anchorWorkUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference;
 	occurredAt: number;
 	derivingEventId: string;
 	derivingEventCaptureChannel: string;
@@ -176,7 +186,7 @@ interface RecordedRelationOccurrence {
 
 function addRelationIdToWorkUnitIndex(
 	state: RecordedInterWorkUnitRelationProjectionState,
-	workUnit: InterWorkUnitRelationWorkUnitReference,
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 	relationId: string,
 ): void {
 	const workUnitKey = buildInterWorkUnitRelationWorkUnitKey(workUnit);
@@ -433,13 +443,52 @@ export function collectTaskAgentSessionInitializationFieldValueSha256sReferenced
 	return [...fieldValueSha256s];
 }
 
+// 10d58：来源卡在派生那一刻的主会话绑定（卡片字段 mainTaskConversationSessionId 的指纹；null = 字段不存在，主会话就是
+// 卡 id）。主会话可以交接给协作会话，所以「来源会话是主会话还是侧会话」要按派生那一刻判，不能事后按会话 id 猜。
+const SOURCE_CARD_MAIN_TASK_CONVERSATION_SESSION_ID_FIELD_SHA256_ATTRIBUTE_NAME =
+	"sourceCardMainTaskConversationSessionIdFieldSha256AtEvent";
+
+function readMainTaskConversationSessionIdFieldSha256OfCard(
+	state: RecordedInterWorkUnitRelationProjectionState,
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+): string | null | undefined {
+	if (workUnit.workUnitType !== "kanban_board_card") return undefined;
+	const identity = state.kanbanBoardCardIdentityProjectionState.projectionsByKanbanBoardCardWorkUnitKey.get(
+		buildInterWorkUnitRelationWorkUnitKey(workUnit),
+	);
+	if (!identity) return undefined;
+	return identity.currentFieldValueSha256ByFieldName.mainTaskConversationSessionId ?? null;
+}
+
+function withSourceCardMainTaskConversationSessionIdFieldSha256(
+	attributes: Record<string, unknown>,
+	sourceCardMainTaskConversationSessionIdFieldSha256: string | null | undefined,
+): Record<string, unknown> {
+	return sourceCardMainTaskConversationSessionIdFieldSha256 === undefined ||
+		SOURCE_CARD_MAIN_TASK_CONVERSATION_SESSION_ID_FIELD_SHA256_ATTRIBUTE_NAME in attributes
+		? attributes
+		: {
+				...attributes,
+				[SOURCE_CARD_MAIN_TASK_CONVERSATION_SESSION_ID_FIELD_SHA256_ATTRIBUTE_NAME]:
+					sourceCardMainTaskConversationSessionIdFieldSha256,
+			};
+}
+
 function applyTaskMutationEvent(
 	state: RecordedInterWorkUnitRelationProjectionState,
 	event: CommittedInterWorkUnitRelationLedgerEvent,
 	lookupRetainedFieldValueCanonicalJson: RetainedTaskCardFieldValueCanonicalJsonLookupBySha256,
 ): void {
+	if (event.eventKind === "task_card_creation_on_other_kanban_instance_confirmed") {
+		applyTaskCardCreationOnOtherKanbanInstanceConfirmedEvent(state, event);
+		return;
+	}
 	const subjectCard = readKanbanBoardCardReferenceFromLedgerPayloadValue(event.eventPayload.subjectKanbanBoardCard);
 	if (!subjectCard) {
+		return;
+	}
+	if (event.eventKind === "task_creation_origin_imported_from_source_kanban_instance_card") {
+		applyTaskCreationOriginImportedFromSourceKanbanInstanceCardEvent(state, event, subjectCard);
 		return;
 	}
 	const actingWorkUnit = resolveActingWorkUnitOfLedgerEvent(event);
@@ -491,6 +540,8 @@ function applyTaskMutationEvent(
 					derivingEventCaptureChannel: event.recordCaptureChannel,
 					countedTaskMutationEventKind: null,
 					mergeKindSpecificAttributes: () => ({
+						[SOURCE_CARD_MAIN_TASK_CONVERSATION_SESSION_ID_FIELD_SHA256_ATTRIBUTE_NAME]:
+							readMainTaskConversationSessionIdFieldSha256OfCard(state, sourceCard) ?? null,
 						sourceTaskConversationSessionId: parsedOrigin.data.sourceTaskConversationSessionId,
 						contextInheritance: parsedOrigin.data.contextInheritance,
 						worktreeSource: parsedOrigin.data.worktreeSource,
@@ -501,12 +552,18 @@ function applyTaskMutationEvent(
 				});
 		}
 		// 建卡只投影成来源（d-vocab §6）。系统组件代行时按 onBehalfOf 投影（Y-EVENT-10）。
-		const creatingWorkUnit =
-			actingWorkUnit ??
-			(event.actor.kanbanActorKind === "kanban_runtime_system_component"
-				? readInterWorkUnitRelationWorkUnitReferenceFromLedgerValue(event.onBehalfOfInitiatingWorkUnit)
-				: null);
+		// 10d58：跨实例认领建卡（ad16b）的行动者是认领发起人，只进迁移来历，不投影 created_by；创始来源由导入事件给出。
+		const isPeerInstanceTaskClaimCreation =
+			event.eventPayload.taskMutationIntentKind === PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND;
+		const creatingWorkUnit = isPeerInstanceTaskClaimCreation
+			? null
+			: (actingWorkUnit ??
+				(event.actor.kanbanActorKind === "kanban_runtime_system_component"
+					? readInterWorkUnitRelationWorkUnitReferenceFromLedgerValue(event.onBehalfOfInitiatingWorkUnit)
+					: null));
 		if (creatingWorkUnit) {
+			const creatingCardMainTaskConversationSessionIdFieldSha256 =
+				readMainTaskConversationSessionIdFieldSha256OfCard(state, creatingWorkUnit);
 			upsertRecordedRelationOccurrence(state, {
 				relationKind: "provenance_created_by",
 				subjectWorkUnit: subjectCard,
@@ -515,8 +572,32 @@ function applyTaskMutationEvent(
 				derivingEventId: event.eventId,
 				derivingEventCaptureChannel: event.recordCaptureChannel,
 				countedTaskMutationEventKind: null,
-				mergeKindSpecificAttributes: keepExistingKindSpecificAttributes,
+				mergeKindSpecificAttributes: (existingAttributes) =>
+					withSourceCardMainTaskConversationSessionIdFieldSha256(
+						existingAttributes,
+						creatingCardMainTaskConversationSessionIdFieldSha256,
+					),
 			});
+		} else if (!isPeerInstanceTaskClaimCreation) {
+			// 10d58：来访实例经对端入口建的卡，按它自述的发起方（形状严格校验过的卡或独立会话）投影来源。
+			// 自述无法核验，关系专有属性如实标注；这个行动者在确认、门、义务规则里仍按「未解析」处理。
+			const declaredCreatingWorkUnit = readDeclaredActingWorkUnitOnOtherKanbanInstanceOfLedgerEvent(event);
+			if (declaredCreatingWorkUnit) {
+				upsertRecordedRelationOccurrence(state, {
+					relationKind: "provenance_created_by",
+					subjectWorkUnit: subjectCard,
+					anchorWorkUnit: declaredCreatingWorkUnit.workUnit,
+					occurredAt: event.occurredAt,
+					derivingEventId: event.eventId,
+					derivingEventCaptureChannel: event.recordCaptureChannel,
+					countedTaskMutationEventKind: null,
+					mergeKindSpecificAttributes: (existingAttributes) => ({
+						...existingAttributes,
+						anchorIdentityDeclaredByOriginKanbanInstanceUnverified: true,
+						originKanbanInstanceDisplayNameAtEvent: declaredCreatingWorkUnit.originKanbanInstanceDisplayName,
+					}),
+				});
+			}
 		}
 		const initializationFieldValueSha256 =
 			typeof event.eventPayload.fieldValueSha256ByFieldNameAtCreation === "object" &&
@@ -569,6 +650,95 @@ function applyTaskMutationEvent(
 	if (interactionOccurrence) {
 		upsertRecordedRelationOccurrence(state, interactionOccurrence);
 	}
+}
+
+// 10d58：发起方的反向确认——本机的谁在另一实例上建了哪张卡。主语是另一实例上的卡，锚点是本机的行动者工作单元。
+// 行动者不是工作单元（人工、无环境 CLI……）时不投影：与本机建卡的规则一致。
+function applyTaskCardCreationOnOtherKanbanInstanceConfirmedEvent(
+	state: RecordedInterWorkUnitRelationProjectionState,
+	event: CommittedInterWorkUnitRelationLedgerEvent,
+): void {
+	const payload = taskCardCreationOnOtherKanbanInstanceConfirmedEventPayloadSchema.safeParse(event.eventPayload);
+	if (!payload.success) return;
+	const actingWorkUnit = resolveActingWorkUnitOfLedgerEvent(event);
+	if (actingWorkUnit?.workUnitType === "kanban_unmanaged_standalone_agent_conversation_session") {
+		applyKanbanUnmanagedStandaloneSessionActedAsActor(state.conversationSessionOwnershipProjectionState, {
+			identityKey: {
+				conversationSessionHostKanbanAgentId: actingWorkUnit.conversationSessionHostKanbanAgentId,
+				nativeConversationSessionId: actingWorkUnit.nativeConversationSessionId,
+			},
+			actedAt: event.occurredAt,
+		});
+	}
+	const creatingWorkUnit =
+		actingWorkUnit ??
+		(event.actor.kanbanActorKind === "kanban_runtime_system_component"
+			? readInterWorkUnitRelationWorkUnitReferenceFromLedgerValue(event.onBehalfOfInitiatingWorkUnit)
+			: null);
+	if (!creatingWorkUnit) return;
+	upsertRecordedRelationOccurrence(state, {
+		relationKind: "provenance_created_by",
+		subjectWorkUnit: payload.data.subjectKanbanBoardCardOnOtherKanbanInstance,
+		anchorWorkUnit: creatingWorkUnit,
+		occurredAt: event.occurredAt,
+		derivingEventId: event.eventId,
+		derivingEventCaptureChannel: event.recordCaptureChannel,
+		countedTaskMutationEventKind: null,
+		mergeKindSpecificAttributes: (existingAttributes) => ({
+			...existingAttributes,
+			subjectCreatedOnOtherKanbanInstance: true,
+			owningKanbanInstanceDisplayNameAtEvent: payload.data.owningKanbanInstanceDisplayNameAtConfirmation,
+		}),
+	});
+}
+
+// 10d58 定义、ad16b 写入：认领后导入来源卡的创始来源。派生来源按快照的锚点投影成 created_by（标注为导入），
+// 认领建卡本身（系统组件、不填 onBehalfOf）不产生来源关系，所以导入的这条成为创时主来源。
+function applyTaskCreationOriginImportedFromSourceKanbanInstanceCardEvent(
+	state: RecordedInterWorkUnitRelationProjectionState,
+	event: CommittedInterWorkUnitRelationLedgerEvent,
+	subjectCard: KanbanBoardCardWorkUnitQualifiedReference,
+): void {
+	const payload = taskCreationOriginImportedFromSourceKanbanInstanceCardEventPayloadSchema.safeParse(
+		event.eventPayload,
+	);
+	const derivationSource = payload.success ? payload.data.importedTaskCreationOriginSnapshot.derivationSource : null;
+	if (!payload.success || !derivationSource) return;
+	// 写入方本应已换算到本机命名空间；投影入口再兜一次底：带限定项目 ID 的卡片引用换成另一实例上的工作单元，
+	// 换不了（限定 ID 形状不合法）就不投影，限定 ID 绝不作为本机卡片引用进关系。
+	const liftedDerivedFromWorkUnit = liftPeerQualifiedKanbanBoardCardReferenceIntoOtherKanbanInstanceReference(
+		derivationSource.derivedFromWorkUnit,
+	);
+	if (
+		liftedDerivedFromWorkUnit.workUnitType === "kanban_board_card" &&
+		looksLikePeerKanbanInstanceQualifiedWorkspaceId(liftedDerivedFromWorkUnit.workspaceId)
+	) {
+		return;
+	}
+	const anchorWorkUnit =
+		liftedDerivedFromWorkUnit.workUnitType === "kanban_board_card"
+			? resolveCanonicalWorkUnitReferenceAfterProjectTransfer(
+					state.kanbanBoardCardIdentityProjectionState,
+					liftedDerivedFromWorkUnit,
+				)
+			: liftedDerivedFromWorkUnit;
+	upsertRecordedRelationOccurrence(state, {
+		relationKind: "provenance_created_by",
+		subjectWorkUnit: subjectCard,
+		anchorWorkUnit,
+		occurredAt: payload.data.importedTaskCreationOriginSnapshot.createdAt ?? event.occurredAt,
+		derivingEventId: event.eventId,
+		derivingEventCaptureChannel: event.recordCaptureChannel,
+		countedTaskMutationEventKind: null,
+		mergeKindSpecificAttributes: (existingAttributes) => ({
+			...existingAttributes,
+			importedFromSourceKanbanInstanceAtClaim: true,
+			importedDerivationKind: derivationSource.derivationKind,
+			sourceKanbanBoardCardOnOtherKanbanInstance: payload.data.sourceKanbanBoardCardOnOtherKanbanInstance,
+			anchorIdentityDeclaredByOriginKanbanInstanceUnverified:
+				derivationSource.declaredByOtherKanbanInstanceUnverified,
+		}),
+	});
 }
 
 function applyAgentConversationSessionIdentityEvent(
@@ -790,7 +960,7 @@ export function applyCommittedLedgerEventsToRecordedInterWorkUnitRelationProject
 		}
 		applyCommittedLedgerEventToKanbanBoardCardIdentityProjection(state.kanbanBoardCardIdentityProjectionState, event);
 		const subject = readKanbanBoardCardReferenceFromLedgerPayloadValue(event.eventPayload.subjectKanbanBoardCard);
-		const canonical = (reference: InterWorkUnitRelationWorkUnitReference) =>
+		const canonical = <Reference extends InterWorkUnitRelationWorkUnitReference>(reference: Reference) =>
 			resolveCanonicalWorkUnitReferenceAfterProjectTransfer(state.kanbanBoardCardIdentityProjectionState, reference);
 		const initiatingWorkUnit = readInterWorkUnitRelationWorkUnitReferenceFromLedgerValue(
 			event.onBehalfOfInitiatingWorkUnit,
@@ -821,14 +991,16 @@ export function applyCommittedLedgerEventsToRecordedInterWorkUnitRelationProject
 	}
 }
 
-// Y-PHASE-12：created_by 优先，没有时取最早的 fork；采纳永远不当主来源。
-function findCreationTimePrimaryProvenanceRelationIdOfCard(
+// Y-PHASE-12：split 优先，其次 created_by，没有时取最早的 fork；采纳永远不当主来源。只用于主语是本机卡的关系。
+// 10d58 起任务创始来源的「派生来源」也取这一条，保证元数据与关系树的父节点一致。
+export function findCreationTimePrimaryProvenanceRelationIdOfCard(
 	state: RecordedInterWorkUnitRelationProjectionState,
-	card: InterWorkUnitRelationWorkUnitReference,
+	card: KanbanBoardCardWorkUnitQualifiedReference,
 ): string | null {
 	const cardKey = buildInterWorkUnitRelationWorkUnitKey(card);
 	let earliestForkRelation: RecordedInterWorkUnitRelation | null = null;
 	let createdByRelationId: string | null = null;
+	let importedCreatedByRelationId: string | null = null;
 	for (const relationId of state.recordedRelationIdsByWorkUnitKey.get(cardKey) ?? []) {
 		const relation = state.recordedRelationsByRelationId.get(relationId);
 		if (
@@ -839,6 +1011,10 @@ function findCreationTimePrimaryProvenanceRelationIdOfCard(
 		}
 		if (relation.relationKind === "provenance_split_from_side_conversation_of") return relation.relationId;
 		if (relation.relationKind === "provenance_created_by") {
+			// 10d58：认领导入的那条才是真正的创始来源；认领建卡若由某张卡的 agent 发起，它只是迁移来历。
+			if (relation.recordedRelationKindSpecificAttributes.importedFromSourceKanbanInstanceAtClaim === true) {
+				importedCreatedByRelationId = relation.relationId;
+			}
 			createdByRelationId = relation.relationId;
 		}
 		if (
@@ -849,13 +1025,13 @@ function findCreationTimePrimaryProvenanceRelationIdOfCard(
 			earliestForkRelation = relation;
 		}
 	}
-	return createdByRelationId ?? earliestForkRelation?.relationId ?? null;
+	return importedCreatedByRelationId ?? createdByRelationId ?? earliestForkRelation?.relationId ?? null;
 }
 
 // 一个工作单元的一度邻域（入边 + 出边），按建立时间排序；返回的是带主来源标记的副本，不暴露内部可变状态。
 export function listRecordedInterWorkUnitRelationsTouchingWorkUnit(
 	state: RecordedInterWorkUnitRelationProjectionState,
-	workUnit: InterWorkUnitRelationWorkUnitReference,
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 ): RecordedInterWorkUnitRelation[] {
 	const relations: RecordedInterWorkUnitRelation[] = [];
 	for (const relationId of state.recordedRelationIdsByWorkUnitKey.get(
