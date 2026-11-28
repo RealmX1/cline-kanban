@@ -13,7 +13,7 @@ import { buildPeerKanbanInstanceIngressAuthorizationHeaderValue } from "../peer-
 //
 // 做法是在升级握手这一层换头再接管道：向所属实例重发升级请求（带访问令牌、裸项目 ID，不带浏览器的 Origin 与 Cookie），
 // 之后两条 TCP 连接互相对接。握手应答、帧、ping/pong、压缩协商、背压都在浏览器与所属实例之间端到端进行，
-// 本机不解析终端内容。能不能进终端由所属实例按 grant 的档位（operate_and_terminal）判定。
+// 本机不解析终端内容。能不能进终端由所属实例按 grant 的档位（act_as_user，视同本人）判定。
 
 const UPSTREAM_CONNECT_TIMEOUT_MS = 8_000;
 

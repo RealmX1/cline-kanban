@@ -10,6 +10,8 @@
 import { readFile } from "node:fs/promises";
 import type { Command } from "commander";
 import {
+	PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVEL_SUMMARIES,
+	PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS,
 	type PeerKanbanInstanceAccessPermissionLevel,
 	peerKanbanInstanceAccessPermissionLevelSchema,
 } from "../core/peer-kanban-instance-access-contract";
@@ -35,9 +37,14 @@ async function runInstanceCommand(run: () => Promise<unknown>) {
 
 function parsePermissionLevel(value: string): PeerKanbanInstanceAccessPermissionLevel {
 	const parsed = peerKanbanInstanceAccessPermissionLevelSchema.safeParse(value);
-	if (!parsed.success) throw new Error("--permission 只接受 read、operate 或 operate_and_terminal。");
+	if (!parsed.success)
+		throw new Error(`--permission 只接受 ${PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS.join("、")}。`);
 	return parsed.data;
 }
+
+const PERMISSION_OPTION_HELP = PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS.map(
+	(level) => `${level}（${PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVEL_SUMMARIES[level]}）`,
+).join("；");
 
 function parseBooleanOption(optionName: string, value: string): boolean {
 	if (value === "true") return true;
@@ -163,7 +170,7 @@ export function registerInstanceCommand(program: Command) {
 		.command("issue")
 		.description("签发一个 grant，输出一次性配对码（含令牌明文，只显示这一次）。")
 		.requiredOption("--accessor-name <name>", "来访实例的名称，便于日后辨认和撤销。")
-		.requiredOption("--permission <level>", "read | operate | operate_and_terminal。")
+		.requiredOption("--permission <level>", `逐级包含：${PERMISSION_OPTION_HELP}。`)
 		.action(async (options: { accessorName: string; permission: string }) =>
 			runInstanceCommand(() =>
 				client().peerInstanceAccess.issueGrant.mutate({
@@ -175,12 +182,23 @@ export function registerInstanceCommand(program: Command) {
 	grant
 		.command("list")
 		.description("列出本实例签发过的 grant（不含令牌）。")
-		.action(async () => runInstanceCommand(() => client().peerInstanceAccess.listGrants.query()));
+		.action(async () =>
+			runInstanceCommand(async () => {
+				const { grants } = await client().peerInstanceAccess.listGrants.query();
+				return {
+					grants: grants.map((issuedGrant) => ({
+						...issuedGrant,
+						permissionLevelSummary:
+							PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVEL_SUMMARIES[issuedGrant.permissionLevel],
+					})),
+				};
+			}),
+		);
 	grant
 		.command("set-permission")
 		.description("调整一个 grant 的权限档位，下一次请求即生效。")
 		.requiredOption("--grant-id <id>", "grant 身份。")
-		.requiredOption("--permission <level>", "read | operate | operate_and_terminal。")
+		.requiredOption("--permission <level>", `逐级包含：${PERMISSION_OPTION_HELP}。`)
 		.action(async (options: { grantId: string; permission: string }) =>
 			runInstanceCommand(async () => {
 				const permissionLevel = parsePermissionLevel(options.permission);

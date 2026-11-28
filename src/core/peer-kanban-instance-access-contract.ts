@@ -14,10 +14,23 @@ export const PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME =
 
 export const persistentKanbanInstanceIdSchema = z.string().regex(PERSISTENT_KANBAN_INSTANCE_ID_PATTERN);
 
-// 三档权限，逐级包含。operate_and_terminal 等同 shell 级信任：能向 agent 的 TUI 直接键入。
-export const PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS = ["read", "operate", "operate_and_terminal"] as const;
+// 三档权限，逐级包含。operate 与 act_as_user 的分界是「所属机器的 agent 能不能认出操作来自别的设备」：
+// - operate 经看板自己的渠道下指令，所属实例标出来源（消息正文前的来源行、Queue 来源、关系账本行动者）；
+// - act_as_user 在 agent 自己的交互里替所属用户出手（直接键入任务终端、答复 agent 的提问与工具权限请求），
+//   这些操作不带来源，agent 视同用户本人；批准一次工具调用或向 TUI 键入都等于在所属机器上执行命令。
+export const PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS = ["read", "operate", "act_as_user"] as const;
 export const peerKanbanInstanceAccessPermissionLevelSchema = z.enum(PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVELS);
 export type PeerKanbanInstanceAccessPermissionLevel = z.infer<typeof peerKanbanInstanceAccessPermissionLevelSchema>;
+
+// 给人看的一句话含义：CLI 帮助与 grant 列表都用它，文档的权限表与此一致。
+export const PEER_KANBAN_INSTANCE_ACCESS_PERMISSION_LEVEL_SUMMARIES: Readonly<
+	Record<PeerKanbanInstanceAccessPermissionLevel, string>
+> = {
+	read: "只读：查卡、读历史、看看板与 diff",
+	operate: "操作：经看板下指令（发消息、建卡、编辑、状态操作），所属实例标出来自哪台设备",
+	act_as_user:
+		"视同本人：另加直接操作任务终端、答复 agent 的提问与工具权限请求；这些操作不带来源，所属机器的 agent 视同用户本人",
+};
 
 export function doesPeerKanbanInstanceAccessPermissionLevelSatisfy(
 	granted: PeerKanbanInstanceAccessPermissionLevel,

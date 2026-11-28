@@ -191,7 +191,7 @@ describe("对端入口监听的生命周期", () => {
 		await bindGrantToAccessor(operateOnly.grant.grantId);
 		const withTerminal = await issuePeerKanbanInstanceAccessGrant({
 			accessorDisplayName: "M2",
-			permissionLevel: "operate_and_terminal",
+			permissionLevel: "act_as_user",
 		});
 		await bindGrantToAccessor(withTerminal.grant.grantId);
 
@@ -229,17 +229,17 @@ describe("对端入口监听的生命周期", () => {
 		await manager.reconcileWithPersistedSettings();
 		const revokedLater = await issuePeerKanbanInstanceAccessGrant({
 			accessorDisplayName: "M2",
-			permissionLevel: "operate_and_terminal",
+			permissionLevel: "act_as_user",
 		});
 		await bindGrantToAccessor(revokedLater.grant.grantId);
 		const downgradedLater = await issuePeerKanbanInstanceAccessGrant({
 			accessorDisplayName: "Mac mini",
-			permissionLevel: "operate_and_terminal",
+			permissionLevel: "act_as_user",
 		});
 		await bindGrantToAccessor(downgradedLater.grant.grantId);
 		const untouched = await issuePeerKanbanInstanceAccessGrant({
 			accessorDisplayName: "ws-a",
-			permissionLevel: "operate_and_terminal",
+			permissionLevel: "act_as_user",
 		});
 		await bindGrantToAccessor(untouched.grant.grantId);
 
@@ -269,7 +269,7 @@ describe("对端入口监听的生命周期", () => {
 		await manager.reconcileWithPersistedSettings();
 		const grant = await issuePeerKanbanInstanceAccessGrant({
 			accessorDisplayName: "M2",
-			permissionLevel: "operate_and_terminal",
+			permissionLevel: "act_as_user",
 		});
 		await bindGrantToAccessor(grant.grant.grantId);
 		const open = await requestTerminalUpgrade(firstPort, grant.accessToken, "abc12");

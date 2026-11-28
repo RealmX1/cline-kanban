@@ -202,7 +202,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				stillPermitted =
 					grant !== null &&
 					grant.revokedAtEpochMs === null &&
-					doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, "operate_and_terminal");
+					doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, "act_as_user");
 			} catch {
 				// 授权文件读不出来时无法证明连接仍被允许：断开。
 				stillPermitted = false;
@@ -273,7 +273,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			connectedSockets.add(socket);
 			socket.once("close", () => connectedSockets.delete(socket));
 		});
-		// 入口上唯一接受的升级是任务终端（io / control），且要求 grant 达到 operate_and_terminal：
+		// 入口上唯一接受的升级是任务终端（io / control），且要求 grant 达到 act_as_user（视同本人）：
 		// 终端能向 agent 的 TUI 直接键入，等同在所属机器上有一个 shell。状态流不经入口（聚合方用轮询读看板）。
 		server.on("upgrade", (request, socket, head) => {
 			const rejectUpgrade = (statusLine: string) => {
@@ -295,7 +295,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				if (
 					!deps.acceptAuthenticatedTerminalWebSocketUpgrade ||
 					principal.accessorPersistentKanbanInstanceId === null ||
-					!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "operate_and_terminal") ||
+					!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "act_as_user") ||
 					isUserShellTerminalSessionTaskId(upgradeUrl.searchParams.get("taskId")?.trim() ?? "")
 				) {
 					return rejectUpgrade("403 Forbidden");

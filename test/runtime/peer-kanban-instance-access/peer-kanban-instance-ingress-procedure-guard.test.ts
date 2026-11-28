@@ -73,7 +73,7 @@ describe("对端入口的 procedure 守卫", () => {
 	});
 
 	it("持最高档 grant 的来访实例调用任何未登记的 procedure 都被守卫拒绝，包括不走 nonce 基座的那几个", async () => {
-		const context = contextFor(principal("operate_and_terminal"));
+		const context = contextFor(principal("act_as_user"));
 		const unclassified = procedurePaths.filter(
 			(path) => !Object.hasOwn(PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS, path),
 		);
@@ -106,7 +106,7 @@ describe("对端入口的 procedure 守卫", () => {
 		"peerInstanceAccess.updateLocalInstanceSettings",
 	])("实例级管理与高危操作 %s 永不对来访实例开放", (path) => {
 		expect(procedurePaths).toContain(path);
-		expect(decidePeerKanbanInstanceIngressProcedureAccess("operate_and_terminal", path)).toMatchObject({
+		expect(decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", path)).toMatchObject({
 			allowed: false,
 			reason: "procedure_not_available_to_peer_instances",
 		});
@@ -124,7 +124,7 @@ describe("对端入口的 procedure 守卫", () => {
 	});
 
 	it("握手完成前只放行握手本身", async () => {
-		const unbound = contextFor(principal("operate_and_terminal", { accessorPersistentKanbanInstanceId: null }));
+		const unbound = contextFor(principal("act_as_user", { accessorPersistentKanbanInstanceId: null }));
 		expect(await rejectionCodeOf(callProcedure(unbound, "runtime.getTaskConversationHistoryPage", {}))).toBe(
 			"FORBIDDEN",
 		);

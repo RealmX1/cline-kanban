@@ -96,12 +96,12 @@ describe("来访请求不能指向任务 agent 会话之外的会话", () => {
 			["runtime.refreshTaskTerminal", { taskId: "__detail_terminal__:abc12" }],
 			["runtime.getTaskConversationHistoryPage", { taskId: "__home_agent__:project:claude" }],
 		] as const) {
-			const rejection = await rejectionOf("operate_and_terminal", path, input);
+			const rejection = await rejectionOf("act_as_user", path, input);
 			expect(rejection.code, path).toBe("FORBIDDEN");
 			expect(rejection.message, path).toContain("用户自己的终端");
 		}
 		// 任务会话越过这道检查，停在后面的「缺少项目」。
-		expect((await rejectionOf("operate_and_terminal", "runtime.stopTaskSession", { taskId: "abc12" })).code).toBe(
+		expect((await rejectionOf("act_as_user", "runtime.stopTaskSession", { taskId: "abc12" })).code).toBe(
 			"BAD_REQUEST",
 		);
 	});
@@ -119,7 +119,7 @@ describe("权限表的档位", () => {
 			"runtime.dismissAgentRaisedPendingUserDecision",
 		]) {
 			expect(decidePeerKanbanInstanceIngressProcedureAccess("operate", path).allowed, path).toBe(false);
-			expect(decidePeerKanbanInstanceIngressProcedureAccess("operate_and_terminal", path).allowed, path).toBe(true);
+			expect(decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", path).allowed, path).toBe(true);
 		}
 	});
 });

@@ -14,8 +14,9 @@ import {
 // 永久删卡、runCommand / shell 终端 / openFile、hook ingest、grant 与对端管理、整板 saveState、
 // git 同步 / 切分支 / 丢弃改动、把任务转移到别的项目。
 //
-// operate_and_terminal 等同 shell 级信任：能向 agent 的 TUI 直接键入。给免确认 agent 发消息（operate）本身也能
-// 间接执行命令，所以 operate 与 operate_and_terminal 的差别是「能否直接操作终端」，不是硬安全边界。
+// act_as_user（视同本人）在 agent 自己的交互里替所属用户出手：直接键入任务终端、答复 agent 的提问与工具权限请求。
+// 这些操作不带来源，agent 分不出是不是用户本人。给免确认 agent 发消息（operate）本身也能间接执行命令，
+// 所以 operate 与 act_as_user 的差别是「agent 能否认出操作来自别的设备」，不是硬安全边界。
 
 export type PeerKanbanInstanceIngressProcedureScope = "workspace" | "instance";
 
@@ -27,7 +28,7 @@ export interface PeerKanbanInstanceIngressProcedureClassification {
 const read = (scope: PeerKanbanInstanceIngressProcedureScope = "workspace") =>
 	({ minimumPermissionLevel: "read", scope }) as const;
 const operate = () => ({ minimumPermissionLevel: "operate", scope: "workspace" }) as const;
-const terminal = () => ({ minimumPermissionLevel: "operate_and_terminal", scope: "workspace" }) as const;
+const actAsUser = () => ({ minimumPermissionLevel: "act_as_user", scope: "workspace" }) as const;
 
 export const PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH = "peerInstanceAccess.handshakeWithOwningInstance";
 
@@ -128,17 +129,17 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.sendTaskChatMessage": operate(),
 	"runtime.cancelTaskChatDelivery": operate(),
 
-	// ── 任务操作 + 终端：直接向 agent 的 PTY 写字节 ─────────────────────────────────
-	"runtime.sendTaskSessionInput": terminal(),
-	"runtime.refreshTaskTerminal": terminal(),
-	// 答复 agent 的待答问题（提问、计划审阅、工具权限）等于替所属用户做决定——批准一次工具调用就是在
-	// 所属机器上放行一条命令，与直接操作终端同级。agent 会把答复当作用户的决定，所以不放在 operate 档。
-	"runtime.answerAgentRaisedPendingUserDecision": terminal(),
-	"runtime.saveAgentRaisedPendingUserDecisionAnswerDraft": terminal(),
-	"runtime.dismissAgentRaisedPendingUserDecision": terminal(),
-	"runtime.reconcileAgentRaisedPendingUserDecisionAnswerDelivery": terminal(),
-	"runtime.confirmAgentRaisedPendingUserDecisionAnswerHandled": terminal(),
-	"runtime.resolveTaskAgentUserDecision": terminal(),
+	// ── 视同本人：直接向 agent 的 PTY 写字节，或替用户答复 agent 的待答问题 ─────────────────
+	"runtime.sendTaskSessionInput": actAsUser(),
+	"runtime.refreshTaskTerminal": actAsUser(),
+	// 答复 agent 的待答问题（提问、工具权限请求）等于替所属用户做决定：答复不带来源，agent 当作用户本人的决定；
+	// 批准一次工具调用就是在所属机器上放行一条命令，与直接操作终端同级，所以不放在 operate 档。
+	"runtime.answerAgentRaisedPendingUserDecision": actAsUser(),
+	"runtime.saveAgentRaisedPendingUserDecisionAnswerDraft": actAsUser(),
+	"runtime.dismissAgentRaisedPendingUserDecision": actAsUser(),
+	"runtime.reconcileAgentRaisedPendingUserDecisionAnswerDelivery": actAsUser(),
+	"runtime.confirmAgentRaisedPendingUserDecisionAnswerHandled": actAsUser(),
+	"runtime.resolveTaskAgentUserDecision": actAsUser(),
 };
 
 export function resolvePeerKanbanInstanceIngressProcedureClassification(

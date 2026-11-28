@@ -95,7 +95,7 @@ describe("所属实例签发的 grant", () => {
 		useIsolatedRuntimeHome();
 		const { grant, accessToken } = await issuePeerKanbanInstanceAccessGrant({
 			accessorDisplayName: "Mac mini",
-			permissionLevel: "operate_and_terminal",
+			permissionLevel: "act_as_user",
 		});
 		await setIssuedPeerKanbanInstanceAccessGrantPermissionLevel(grant.grantId, "read");
 		expect((await authenticatePeerKanbanInstanceAccessGrantByAccessToken(accessToken))?.permissionLevel).toBe("read");
@@ -154,7 +154,7 @@ describe("所属实例签发的 grant", () => {
 	it("三档逐级包含", () => {
 		expect(doesPeerKanbanInstanceAccessPermissionLevelSatisfy("operate", "read")).toBe(true);
 		expect(doesPeerKanbanInstanceAccessPermissionLevelSatisfy("operate", "operate")).toBe(true);
-		expect(doesPeerKanbanInstanceAccessPermissionLevelSatisfy("operate", "operate_and_terminal")).toBe(false);
+		expect(doesPeerKanbanInstanceAccessPermissionLevelSatisfy("operate", "act_as_user")).toBe(false);
 		expect(doesPeerKanbanInstanceAccessPermissionLevelSatisfy("read", "operate")).toBe(false);
 	});
 });
