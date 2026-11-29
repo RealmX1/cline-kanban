@@ -7,6 +7,8 @@ import { probeClaudeConversationPlanModeStateBeforeResume } from "../agent-sessi
 import { resolveManagedCodexNativeConfigurationArguments } from "../codex-conversation-storage/codex-conversation-storage-home";
 import { formatCodexConfigurationOverrideTomlValue } from "../codex-conversation-storage/codex-native-configuration-override-toml-value";
 import { CLINE_AGENT_RETIRED_EXECUTION_ERROR, isKanbanCursorAgentModelId } from "../core/agent-catalog";
+import type { SessionSystemPromptSnapshot } from "../core/agent-system-prompt-contract";
+import { systemPromptHarnessSchema } from "../core/agent-system-prompt-contract";
 import type {
 	RuntimeAgentId,
 	RuntimeHookEvent,
@@ -19,6 +21,7 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 } from "../core/api-contract";
+import { isHomeAgentSessionId } from "../core/home-agent-session";
 import { buildKanbanAgentHookCommandParts } from "../core/kanban-command";
 import { resolveOmpApprovalModeFlagValue } from "../core/omp-approval-mode-flag";
 import { isAwaitingUserReviewTurn, resolveSessionFacets } from "../core/session-activity";
@@ -27,21 +30,27 @@ import { resolveTaskAgentPermissionModeForAgent } from "../core/task-agent-permi
 import { logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
-	combineAppendSystemPrompts,
-	renderByTheWaySessionOptionalReportGuidance,
-	renderTaskCollaborationSessionResponsibilityGuidance,
-	resolveHomeAgentAppendSystemPrompt,
-	resolveTaskSessionAppendSystemPrompt,
-} from "../prompts/append-system-prompt";
-import { resolveExploratoryModeAppendSystemPrompt } from "../prompts/exploratory-mode-append-system-prompt";
-import { resolveInterWorkUnitRelationNeighborhoodSessionStartInjection } from "../prompts/inter-work-unit-relation-neighborhood-append-system-prompt";
-import { resolvePeerInstanceClaimedTaskAppendSystemPrompt } from "../prompts/peer-instance-claimed-task-append-system-prompt";
+	findInheritedSessionSystemPrompt,
+	type PreparedSessionSystemPrompt,
+	prepareSessionSystemPrompt,
+	recordSystemPromptAppend,
+} from "../prompts/agent-system-prompt-assembly";
+import {
+	applyClaudeOrOmpSystemPromptOptions,
+	applyCodexSystemPromptOptions,
+	applyGeminiSystemPromptBase,
+	getKimiSystemPromptArguments,
+	getSystemPromptCliOption,
+} from "../prompts/agent-system-prompt-launch";
+import { combineAppendSystemPrompts } from "../prompts/append-system-prompt";
+import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
 import { getRuntimeHomePath } from "../state/workspace-state";
 import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
 import {
 	hasExplicitCodexConversationSelectionForRestart,
 	mergeCodexAdditionalStartupArgumentsForRestart,
+	readExplicitCodexConversationSelection,
 } from "./codex-additional-startup-arguments-for-restart";
 import {
 	CODEX_CLI_OPTIONS_WITH_VALUES,
@@ -64,12 +73,15 @@ import {
 	getOpenCodeConfigPathCandidates,
 	getOpenCodeModelStatePathCandidates,
 } from "./opencode-paths";
+import { parseOpenCodeConfigObject, resolveOpenCodeSystemPromptOverlay } from "./opencode-system-prompt";
 import { stripAnsi } from "./output-utils";
 import type { SessionTransitionEvent } from "./session-state-machine";
 import { prepareTaskPromptWithImages } from "./task-image-prompt";
 import { resolveCursorLaunchDefaultModelId } from "./terminal-agent-model-selection";
 
 export interface AgentAdapterLaunchInput {
+	priorTaskSessionSummary?: RuntimeTaskSessionSummary;
+	systemPromptPlan?: PreparedSessionSystemPrompt;
 	codexRetiredWriterPermissionArguments?: string[];
 	codexRetiredWriterSqliteHomeDirectoryPath?: string;
 	codexReasoningEffortOverride?: string;
@@ -140,6 +152,7 @@ export type AgentOutputTransitionDetector = (
 export type AgentOutputTransitionInspectionPredicate = (summary: RuntimeTaskSessionSummary) => boolean;
 
 export interface PreparedAgentLaunch {
+	sessionSystemPromptSnapshot?: SessionSystemPromptSnapshot | null;
 	codexAutomaticCompactionPhaseHooksConfigured?: boolean;
 	binary?: string;
 	args: string[];
@@ -158,11 +171,10 @@ export interface PreparedAgentLaunch {
 	resumesPriorAgentConversation?: boolean;
 	detectOutputTransition?: AgentOutputTransitionDetector;
 	shouldInspectOutputForTransition?: AgentOutputTransitionInspectionPredicate;
-	// 只给把工作单元间关系邻域注入段写在 argv 之外（agent 配置文件）的 adapter 用（目前只有 kiro）：如实声明本次启动
-	// 带上了这段文本。写进 argv / deferredStartupPromptText 的不用设，prepareAgentLaunch 在合流点直接查验。
+	// 写入启动文件的 adapter 在此声明本次文件含关系邻域。argv 和延迟首发由 prepareAgentLaunch 查验。
 	carriesInterWorkUnitRelationNeighborhoodAppendSystemPromptOutsideLaunchArgv?: boolean;
 	// 本次启动确实带上了关系邻域注入段、且段里列出了断言型关系时才有（由 prepareAgentLaunch 在合流点填写，adapter 不设）。
-	// session-manager 在 PTY spawn 成功、新会话装载之后调用一次，提交注入回执；准备或 spawn 失败绝不调用。
+	// session-manager 在 PTY 装载后提交启动文件与 argv 回执，延迟首发在原生接受后提交。
 	// 后台记账、按幂等键去重、绝不抛错，不影响启动。
 	commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded?: () => void;
 	// 首条 prompt 实际交给 agent 的正文（带图时含图片路径前缀；由 prepareAgentLaunch 在合流点填写，adapter 不设）。
@@ -1056,57 +1068,19 @@ export function toBracketedPasteFramingWithoutTrailingSubmit(command: string): s
 export const BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN = "\u000d";
 
 function resolveAgentAppendSystemPrompt(input: AgentAdapterLaunchInput): string | null {
-	return combineAppendSystemPrompts(
-		resolveHomeAgentAppendSystemPrompt(input.taskId),
-		resolveTaskSessionAppendSystemPrompt(
-			input.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId,
-			input.cwd,
-		),
-		input.taskConversationSessionMetadata?.taskConversationSessionRole === "task_collaborator"
-			? renderTaskCollaborationSessionResponsibilityGuidance(
-					input.taskConversationSessionMetadata.workspaceTaskId,
-					input.taskId,
-				)
-			: null,
-		input.taskConversationSessionMetadata?.taskConversationSessionRole === "by_the_way"
-			? renderByTheWaySessionOptionalReportGuidance(
-					input.taskConversationSessionMetadata.workspaceTaskId,
-					input.taskId,
-				)
-			: null,
-		input.exploratoryModeAppendSystemPrompt,
-		input.interWorkUnitRelationNeighborhoodAppendSystemPrompt,
-		input.peerInstanceClaimedTaskAppendSystemPrompt,
-	);
+	return input.systemPromptPlan?.guidance ?? null;
 }
 
 function prependTaskSessionGuidanceToPrompt(input: AgentAdapterLaunchInput): string {
-	const prompt = input.prompt.trim();
-	const taskSessionPrompt = combineAppendSystemPrompts(
-		resolveTaskSessionAppendSystemPrompt(
-			input.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId,
-			input.cwd,
-		),
-		input.taskConversationSessionMetadata?.taskConversationSessionRole === "task_collaborator"
-			? renderTaskCollaborationSessionResponsibilityGuidance(
-					input.taskConversationSessionMetadata.workspaceTaskId,
-					input.taskId,
-				)
-			: null,
-		input.taskConversationSessionMetadata?.taskConversationSessionRole === "by_the_way"
-			? renderByTheWaySessionOptionalReportGuidance(
-					input.taskConversationSessionMetadata.workspaceTaskId,
-					input.taskId,
-				)
-			: null,
-		input.exploratoryModeAppendSystemPrompt,
-		input.interWorkUnitRelationNeighborhoodAppendSystemPrompt,
-		input.peerInstanceClaimedTaskAppendSystemPrompt,
-	);
-	if (!prompt || !taskSessionPrompt) {
+	const guidance = input.systemPromptPlan?.guidance;
+	if (
+		!input.prompt.trim() ||
+		!guidance ||
+		(isHomeAgentSessionId(input.taskId) && !input.systemPromptPlan?.usesCustomGuidance)
+	) {
 		return input.prompt;
 	}
-	return `${taskSessionPrompt}\n\n# Task\n${input.prompt}`;
+	return `${guidance}\n\n# Task\n${input.prompt}`;
 }
 
 // 解析本次启动实际生效的放权档位：不能原生表达中间档的 harness 在此保守降级到「每次询问」。
@@ -1229,7 +1203,6 @@ const claudeAdapter: AgentSessionAdapter = {
 			...resolveClaudeCodeTerminalRenderingModeEnv(),
 			FORCE_HYPERLINK: "1",
 		};
-		const appendedSystemPrompt = resolveAgentAppendSystemPrompt(input);
 		const observedNativeSessionResumeAddressing =
 			resolveObservedAgentNativeConversationSessionResumeAddressing(input);
 		const continuesWithoutNewPrompt = Boolean(
@@ -1437,13 +1410,7 @@ const claudeAdapter: AgentSessionAdapter = {
 			);
 		}
 
-		if (
-			appendedSystemPrompt &&
-			!hasCliOption(args, "--append-system-prompt") &&
-			!hasCliOption(args, "--system-prompt")
-		) {
-			args.push("--append-system-prompt", appendedSystemPrompt);
-		}
+		await applyClaudeOrOmpSystemPromptOptions("claude", args, input.systemPromptPlan);
 
 		const trimmed = input.prompt.trim();
 		if (!continuesWithoutNewPrompt && trimmed) {
@@ -1455,6 +1422,13 @@ const claudeAdapter: AgentSessionAdapter = {
 				...env,
 			},
 			resumesPriorAgentConversation,
+			carriesInterWorkUnitRelationNeighborhoodAppendSystemPromptOutsideLaunchArgv: Boolean(
+				input.systemPromptPlan?.snapshot?.append.source === "--append-system-prompt-file" &&
+					input.interWorkUnitRelationNeighborhoodAppendSystemPrompt &&
+					input.systemPromptPlan.snapshot.append.text?.includes(
+						input.interWorkUnitRelationNeighborhoodAppendSystemPrompt.trim(),
+					),
+			),
 			...resolveAgentOutputTransitionDetectionForAgentId("claude"),
 		};
 	},
@@ -1551,7 +1525,6 @@ const codexAdapter: AgentSessionAdapter = {
 		const env: Record<string, string | undefined> = {};
 		const binary = input.binary;
 		let deferredStartupPromptText: string | undefined;
-		const appendedSystemPrompt = resolveAgentAppendSystemPrompt(input);
 
 		if (!hasCodexConfigOverride(codexArgs, "check_for_update_on_startup")) {
 			codexArgs.push("-c", "check_for_update_on_startup=false");
@@ -1666,10 +1639,6 @@ const codexAdapter: AgentSessionAdapter = {
 			await constrainCodexLatestSessionToTaskWorkingDirectory(codexArgs, input.cwd);
 		}
 
-		if (appendedSystemPrompt && !hasCodexConfigOverride(codexArgs, "developer_instructions")) {
-			codexArgs.push("-c", `developer_instructions=${JSON.stringify(appendedSystemPrompt)}`);
-		}
-
 		codexArgs.splice(
 			0,
 			codexArgs.length,
@@ -1677,6 +1646,18 @@ const codexAdapter: AgentSessionAdapter = {
 				codexArgs,
 				input.additionalAgentStartupArgumentsForThisRestart ?? [],
 			),
+		);
+		await applyCodexSystemPromptOptions(
+			codexArgs,
+			input.systemPromptPlan,
+			{
+				...process.env,
+				...input.env,
+				...(input.codexConversationStorageHomeDirectoryPath
+					? { CODEX_HOME: input.codexConversationStorageHomeDirectoryPath }
+					: {}),
+			},
+			input.cwd,
 		);
 		const hooks = resolveHookContext(input);
 		let codexAutomaticCompactionPhaseHooksConfigured = false;
@@ -1914,6 +1895,12 @@ const geminiAdapter: AgentSessionAdapter = {
 		const args = [...input.args];
 		const env: Record<string, string | undefined> = {};
 
+		const systemPromptPath = await applyGeminiSystemPromptBase(input.systemPromptPlan, {
+			...process.env,
+			...input.env,
+		});
+		if (systemPromptPath) env.GEMINI_SYSTEM_MD = systemPromptPath;
+
 		const geminiPermissionMode = resolveLaunchPermissionMode(input);
 		if (geminiPermissionMode === "bypass_all_permission_prompts" && !hasCliOption(args, "--yolo")) {
 			args.push("--yolo");
@@ -2041,75 +2028,9 @@ function normalizeOpenCodeModel(providerId: string, modelId: string): string {
 	return `${providerId}/${modelId}`;
 }
 
-function stripJsonComments(input: string): string {
-	let output = "";
-	let inString = false;
-	let escaped = false;
-	let inLineComment = false;
-	let inBlockComment = false;
-
-	for (let i = 0; i < input.length; i += 1) {
-		const current = input[i];
-		const next = i + 1 < input.length ? input[i + 1] : "";
-
-		if (inLineComment) {
-			if (current === "\n") {
-				inLineComment = false;
-				output += current;
-			}
-			continue;
-		}
-		if (inBlockComment) {
-			if (current === "*" && next === "/") {
-				inBlockComment = false;
-				i += 1;
-			}
-			continue;
-		}
-		if (!inString && current === "/" && next === "/") {
-			inLineComment = true;
-			i += 1;
-			continue;
-		}
-		if (!inString && current === "/" && next === "*") {
-			inBlockComment = true;
-			i += 1;
-			continue;
-		}
-
-		output += current;
-		if (inString) {
-			if (escaped) {
-				escaped = false;
-			} else if (current === "\\") {
-				escaped = true;
-			} else if (current === '"') {
-				inString = false;
-			}
-			continue;
-		}
-		if (current === '"') {
-			inString = true;
-		}
-	}
-	return output;
-}
-
 function tryExtractOpenCodeModelFromConfig(rawConfig: string): string | null {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(rawConfig);
-	} catch {
-		try {
-			parsed = JSON.parse(stripJsonComments(rawConfig));
-		} catch {
-			return null;
-		}
-	}
-	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-		return null;
-	}
-	const root = parsed as Record<string, unknown>;
+	const root = parseOpenCodeConfigObject(rawConfig);
+	if (!root) return null;
 
 	const directModel = root.model;
 	if (typeof directModel === "string" && directModel.trim()) {
@@ -2228,7 +2149,9 @@ const opencodeAdapter: AgentSessionAdapter = {
 	async prepare(input) {
 		const args = [...input.args];
 		const env: Record<string, string | undefined> = {};
-		const baseConfigPath = await resolveOpenCodeBaseConfigPath(input.env?.OPENCODE_CONFIG);
+		const processEnv = { ...process.env, ...input.env };
+		const baseConfigPath = await resolveOpenCodeBaseConfigPath(processEnv.OPENCODE_CONFIG);
+		let kanbanHookPlugin: string | undefined;
 		if (input.resumeFromTrash && !hasCliOption(args, "--continue")) {
 			args.push("--continue");
 		}
@@ -2254,6 +2177,7 @@ const opencodeAdapter: AgentSessionAdapter = {
 				content: pluginContent,
 			});
 			const pluginFileUrl = pathToFileURL(pluginPath).href;
+			kanbanHookPlugin = pluginFileUrl;
 			const config = {
 				plugin: [pluginFileUrl],
 			};
@@ -2270,8 +2194,18 @@ const opencodeAdapter: AgentSessionAdapter = {
 					workspaceId: hooks.workspaceId,
 				}),
 			);
-			env.OPENCODE_CONFIG = configPath;
+			if (!processEnv.OPENCODE_CONFIG?.trim()) env.OPENCODE_CONFIG = configPath;
 		}
+		const systemPromptOverlay = await resolveOpenCodeSystemPromptOverlay({
+			binary: input.binary,
+			args,
+			cwd: input.cwd,
+			environment: processEnv,
+			plan: input.systemPromptPlan,
+			// When an explicit config path already exists, keep it in place and merge the plugin inline.
+			hookPlugin: processEnv.OPENCODE_CONFIG?.trim() ? kanbanHookPlugin : undefined,
+		});
+		if (systemPromptOverlay !== undefined) env.OPENCODE_CONFIG_CONTENT = systemPromptOverlay;
 
 		// Workaround: with --prompt, OpenCode can pick an unexpected provider/model.
 		// Explicitly pass the user's preferred model so prompt runs stay on their usual provider.
@@ -2641,11 +2575,17 @@ const kimiAdapter: AgentSessionAdapter = {
 			(!resumesPriorAgentConversation && !hasExplicitModelArgument
 				? await resolveKimiLaunchDefaultModelId({ binary: input.binary, env: processEnv })
 				: null);
-		const args = launchModelId
-			? parsedArgumentGroups.flatMap(({ optionName, argumentTokens }) =>
-					optionName === "--model" || optionName === "-m" ? [] : argumentTokens,
-				)
-			: [...input.args];
+		const removesFreshOnlyAgentSelection =
+			resumesPriorAgentConversation && hasKimiCommandLineOption("--agent", "--agent-file");
+		const args =
+			launchModelId || removesFreshOnlyAgentSelection
+				? parsedArgumentGroups.flatMap(({ optionName, argumentTokens }) => {
+						if (launchModelId && (optionName === "--model" || optionName === "-m")) return [];
+						if (removesFreshOnlyAgentSelection && (optionName === "--agent" || optionName === "--agent-file"))
+							return [];
+						return argumentTokens;
+					})
+				: [...input.args];
 		const injectedKimiOptionArguments = launchModelId ? ["--model", launchModelId] : [];
 		const env: Record<string, string | undefined> = {
 			// 会话中途自升级会打断托管会话（tui.toml [upgrade] auto_install 默认开）；关掉它。
@@ -2685,11 +2625,20 @@ const kimiAdapter: AgentSessionAdapter = {
 		const injectedOptionInsertionIndex = argumentTerminatorGroup
 			? args.length - argumentTerminatorGroup.argumentTokens.length
 			: args.length;
+		const hooks = resolveHookContext(input);
+		injectedKimiOptionArguments.push(
+			...(await getKimiSystemPromptArguments(
+				input.args,
+				input.systemPromptPlan,
+				resumesPriorAgentConversation,
+				processEnv,
+				Boolean(hooks),
+			)),
+		);
 		args.splice(injectedOptionInsertionIndex, 0, ...injectedKimiOptionArguments);
 
 		// hook 只能声明在 kimi 已解析 home 的 config.toml；派生一个 Kanban 托管的 seeded
 		// KIMI_CODE_HOME（软链登录态 + 注入 Kanban hooks），不改动用户全局 ~/.kimi-code。
-		const hooks = resolveHookContext(input);
 		if (hooks) {
 			env.KIMI_CODE_HOME = await seedKanbanManagedKimiCodeHome(processEnv);
 			Object.assign(
@@ -2805,7 +2754,11 @@ const ompAdapter: AgentSessionAdapter = {
 		}
 
 		// 位置 prompt：omp 在 TUI 初始化完成后自动提交它。续跑时不重投——那会凭空多出一轮。
-		const trimmed = prependTaskSessionGuidanceToPrompt(input).trim();
+		const usesNativeAppend = await applyClaudeOrOmpSystemPromptOptions("omp", args, input.systemPromptPlan, {
+			cwd: input.cwd,
+			environment: { ...process.env, ...input.env },
+		});
+		const trimmed = (usesNativeAppend ? input.prompt : prependTaskSessionGuidanceToPrompt(input)).trim();
 		if (!shouldContinuePriorConversation && trimmed) {
 			args.push(trimmed);
 		}
@@ -2814,6 +2767,13 @@ const ompAdapter: AgentSessionAdapter = {
 			args,
 			env,
 			resumesPriorAgentConversation,
+			carriesInterWorkUnitRelationNeighborhoodAppendSystemPromptOutsideLaunchArgv: Boolean(
+				usesNativeAppend &&
+					input.interWorkUnitRelationNeighborhoodAppendSystemPrompt &&
+					input.systemPromptPlan?.snapshot?.append.text?.includes(
+						input.interWorkUnitRelationNeighborhoodAppendSystemPrompt,
+					),
+			),
 			...resolveAgentOutputTransitionDetectionForAgentId("omp"),
 		};
 	},
@@ -2896,54 +2856,124 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 		prompt: input.prompt,
 		images: input.images,
 	});
-	// Exploratory Mode 注入（§A.2）：仅 exploratory 启动物化指令文件；非 exploratory / 物化失败恒为 null。
-	const exploratoryModeAppendSystemPrompt = await resolveExploratoryModeAppendSystemPrompt(input.taskConversationMode);
-	// dd2db 1b：会话启动时注入工作单元间关系邻域摘要；读不到或超时即不注入，绝不阻断启动。
-	// 解析只给文本与「待提交的注入回执」，此刻绝不记账（见下方合流点与 session-manager 的提交点）。
-	const interWorkUnitRelationNeighborhoodSessionStartInjection =
-		await resolveInterWorkUnitRelationNeighborhoodSessionStartInjection({
-			workspaceId: input.workspaceId,
-			taskId: input.taskId,
-		});
-	const interWorkUnitRelationNeighborhoodAppendSystemPrompt =
-		interWorkUnitRelationNeighborhoodSessionStartInjection?.interWorkUnitRelationNeighborhoodAppendSystemPromptText ??
-		null;
-	const peerInstanceClaimedTaskAppendSystemPrompt = await resolvePeerInstanceClaimedTaskAppendSystemPrompt({
-		workspaceId: input.workspaceId,
-		workspaceTaskId: input.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId,
-		taskConversationSessionId: input.taskId,
-		workingDirectoryPath: input.cwd,
-		launchResumesRecordedNativeConversation: Boolean(input.observedAgentNativeConversationSessionResumeAddressing),
-		launchStartsFreshConversation:
-			!input.observedAgentNativeConversationSessionResumeAddressing &&
-			!input.resumeFromTrash &&
-			!input.resumePriorAgentConversationWithoutResendingPrompt &&
-			!input.taskAgentSessionInitialization &&
-			!input.taskConversationSessionContextForkSourceNativeSessionId &&
-			!input.forkLatestWorkingDirectorySession &&
-			!input.parentSessionId,
-	});
-	if (input.agentId !== "codex") {
-		warnUnsupportedParentSessionId(input.agentId, input.parentSessionId);
-	}
-	const preparedAgentLaunch = await ADAPTERS[input.agentId].prepare({
+	const usesRuntimeResumeAddressing = Boolean(
+		input.resumeFromTrash || input.resumePriorAgentConversationWithoutResendingPrompt,
+	);
+	const supportsContextFork = input.agentId === "claude" || input.agentId === "codex" || input.agentId === "omp";
+	const supportsTaskSeed = input.agentId === "claude" || input.agentId === "codex" || input.agentId === "cursor";
+	// 与 adapter 的寻址顺序一致：重启恢复本会话，建卡种子只参与开局。
+	const knownSourceNativeSessionId =
+		input.observedAgentNativeConversationSessionResumeAddressing?.sourceSessionId ??
+		(usesRuntimeResumeAddressing
+			? undefined
+			: ((supportsContextFork ? input.taskConversationSessionContextForkSourceNativeSessionId : undefined) ??
+				(supportsTaskSeed ? resolveTaskAgentSessionInitialization(input)?.sourceSessionId : undefined)));
+	const explicitPromptSelectionArguments =
+		input.agentId === "kimi"
+			? parseKimiCommandLineArgumentGroups(input.args)
+					.filter(
+						({ optionName }) =>
+							optionName === "--continue" ||
+							optionName === "-c" ||
+							KIMI_CLI_SESSION_ID_OPTIONS.includes(optionName ?? ""),
+					)
+					.flatMap(({ argumentTokens }) => argumentTokens)
+			: input.args;
+	const explicitSelection = getSystemPromptCliOption(
+		explicitPromptSelectionArguments,
+		"--continue",
+		"--resume",
+		"-r",
+		"--session",
+		"--fork-session",
+		"--fork",
+		...(input.agentId === "kimi" ? ["-S", "-c"] : []),
+		...(input.agentId === "opencode" ? ["-c", "-s"] : []),
+		...(input.agentId === "omp" ? ["-c", "--restore"] : []),
+		...(input.agentId === "claude" ? ["-c", "--from-pr", "--teleport", "--cloud"] : []),
+	);
+	const explicitCodexRestart =
+		input.agentId === "codex"
+			? readExplicitCodexConversationSelection(input.additionalAgentStartupArgumentsForThisRestart ?? [])
+			: null;
+	const explicitCodexLaunch = input.agentId === "codex" ? readExplicitCodexConversationSelection(input.args) : null;
+	const explicitNativeSessionId = explicitSelection?.value?.replace(/^=/u, "");
+	const explicitSelectionHasNativeSessionId = Boolean(
+		explicitNativeSessionId &&
+			(UUID_PATTERN.test(explicitNativeSessionId) ||
+				(input.agentId === "opencode" && /^ses_[a-z\d]+$/i.test(explicitNativeSessionId)) ||
+				(input.agentId === "kimi" &&
+					explicitNativeSessionId.startsWith("session_") &&
+					UUID_PATTERN.test(explicitNativeSessionId.slice("session_".length)))),
+	);
+	const sourceNativeSessionId = explicitCodexRestart
+		? explicitCodexRestart.nativeSessionId
+		: (knownSourceNativeSessionId ??
+			(explicitCodexLaunch
+				? explicitCodexLaunch.nativeSessionId
+				: explicitSelectionHasNativeSessionId
+					? explicitNativeSessionId
+					: undefined));
+	const inheritsHistory = Boolean(
+		knownSourceNativeSessionId ||
+			usesRuntimeResumeAddressing ||
+			((input.agentId === "claude" || input.agentId === "codex") && input.forkLatestWorkingDirectorySession) ||
+			explicitCodexRestart ||
+			explicitCodexLaunch ||
+			(input.agentId !== "codex" && explicitSelection),
+	);
+	const canUsePriorSummary =
+		sourceNativeSessionId ||
+		(usesRuntimeResumeAddressing && !explicitCodexRestart && !explicitCodexLaunch && !explicitSelection);
+
+	if (input.agentId !== "codex") warnUnsupportedParentSessionId(input.agentId, input.parentSessionId);
+	const { context, commitRelations } = await resolveSessionSystemPromptContext({
 		...input,
-		prompt: preparedPrompt,
-		exploratoryModeAppendSystemPrompt,
-		interWorkUnitRelationNeighborhoodAppendSystemPrompt,
-		peerInstanceClaimedTaskAppendSystemPrompt,
+		launchResumesRecordedNativeConversation: Boolean(input.observedAgentNativeConversationSessionResumeAddressing),
+		launchStartsFreshConversation: !inheritsHistory,
 	});
-	const commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded =
-		interWorkUnitRelationNeighborhoodSessionStartInjection?.commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded;
+	const interWorkUnitRelationNeighborhoodAppendSystemPrompt =
+		context.interWorkUnitRelationNeighborhoodAppendSystemPrompt;
+	const harness = systemPromptHarnessSchema.safeParse(input.agentId);
+	const inheritedSnapshot =
+		inheritsHistory && harness.success
+			? await findInheritedSessionSystemPrompt({
+					harness: harness.data,
+					workspaceId: input.workspaceId,
+					sourceNativeSessionId,
+					workspaceTaskId: input.taskConversationSessionMetadata?.workspaceTaskId ?? input.taskId,
+					ownSummary: canUsePriorSummary ? input.priorTaskSessionSummary : undefined,
+				})
+			: null;
+	const systemPromptPlan = await prepareSessionSystemPrompt(context, { inheritsHistory, inheritedSnapshot });
+	const preparedAgentLaunch = await ADAPTERS[input.agentId].prepare({
+		...context,
+		prompt: preparedPrompt,
+		systemPromptPlan,
+	});
+	const guidance = systemPromptPlan.guidance;
+	const startupPrefix = guidance ? `${guidance}\n\n# Task\n` : "";
+	if (guidance && preparedAgentLaunch.args.some((text) => text.startsWith(startupPrefix))) {
+		recordSystemPromptAppend(systemPromptPlan, "启动用户消息", guidance);
+	}
+	const awaitsDeferredPrompt = Boolean(
+		guidance && preparedAgentLaunch.deferredStartupPromptText?.startsWith(startupPrefix),
+	);
+	if (awaitsDeferredPrompt && systemPromptPlan.snapshot) {
+		systemPromptPlan.snapshot.append = { status: "awaiting_user_prompt", source: "启动用户消息", text: guidance };
+	}
+	const commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded = commitRelations;
+
 	const preparedAgentLaunchWithStartupPromptText: PreparedAgentLaunch = {
 		...preparedAgentLaunch,
 		startupPromptTextAsHandedToAgent: preparedAgentLaunch.startupPromptTextAsHandedToAgent ?? preparedPrompt,
+		sessionSystemPromptSnapshot: systemPromptPlan.snapshot,
 	};
 	if (
 		!interWorkUnitRelationNeighborhoodAppendSystemPrompt ||
 		!commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded ||
 		!doesPreparedAgentLaunchCarryInterWorkUnitRelationNeighborhoodAppendSystemPrompt(
-			preparedAgentLaunch,
+			preparedAgentLaunchWithStartupPromptText,
 			interWorkUnitRelationNeighborhoodAppendSystemPrompt,
 		)
 	) {

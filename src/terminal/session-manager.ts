@@ -186,6 +186,7 @@ import {
 	settleManagedTaskPromptDeliveryWithoutBlocking,
 } from "../state/managed-task-prompt-delivery-coordinator";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../state/queued-task-prompt-delivery-store";
+import { persistHandedToHarnessSystemPromptSnapshot } from "../state/workspace-state";
 import { buildRedactedAbnormalExitTerminalTailText } from "./abnormal-exit-terminal-tail-text";
 import {
 	createAgentOutputSubstanceMemory,
@@ -1592,6 +1593,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		{ workspaceId: string; runtimeSessionIncarnationId: string }
 	>();
 	private readonly nativeInputReadyStartupDiagnosticInspectionsInFlight = new WeakSet<ActiveProcessState>();
+	private readonly deferredSystemPromptByActiveProcess = new WeakMap<
+		ActiveProcessState,
+		{ promptText: string; firstSubmitAtMs: number | null; commitRelationReceipt?: () => void }
+	>();
 	private readonly startupDeliveryRegistrationFailureCountByActiveProcess = new WeakMap<ActiveProcessState, number>();
 	private readonly managedArgumentStartupDeliveryByTaskId = new Map<
 		string,
@@ -1969,6 +1974,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 		clearStartupReadinessTimer(active);
 		const written = await this.writePasteSubmissionWithConfirm(taskId, active, deferredStartupPromptText, {
 			waitsForStartupCompletion: true,
+			onFirstSubmitCarriageReturnWritten: (submittedAtMs) => {
+				const deferred = this.deferredSystemPromptByActiveProcess.get(active);
+				if (entry.active === active && deferred?.promptText === deferredStartupPromptText) {
+					deferred.firstSubmitAtMs ??= submittedAtMs;
+				}
+			},
 		});
 		if (!written) return false;
 		this.startupDeliveryRegistrationFailureCountByActiveProcess.delete(active);
@@ -4120,7 +4131,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			waitsForStartupCompletion?: boolean;
 			isNativeModeInitializationOnly?: boolean;
 			validateBeforeTerminalWrite?: TaskChatDeliveryWriteValidator | null;
-			onFirstSubmitCarriageReturnWritten?: () => void;
+			onFirstSubmitCarriageReturnWritten?: (submittedAtMs: number) => void;
 			automaticFailureContinuationDeliveryId?: string;
 			onAutomaticFailureContinuationReceipt?: (outcome: TaskChatInputDeliveryOutcome) => void;
 		},
@@ -4292,7 +4303,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			nativeModeInitialization?: { lastHumanInputAt: number | null };
 			promptText: string;
 			validateBeforeTerminalWrite: TaskChatDeliveryWriteValidator | null;
-			onFirstSubmitCarriageReturnWritten: (() => void) | null;
+			onFirstSubmitCarriageReturnWritten: ((submittedAtMs: number) => void) | null;
 			confirmationBudgetMs: number;
 			outputChunkArrivalSequenceNumberAtPasteWrite: number;
 			earliestSubmitAt: number;
@@ -4314,7 +4325,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			nativeModeInitialization?: { lastHumanInputAt: number | null };
 			promptText: string;
 			validateBeforeTerminalWrite: TaskChatDeliveryWriteValidator | null;
-			onFirstSubmitCarriageReturnWritten: (() => void) | null;
+			onFirstSubmitCarriageReturnWritten: ((submittedAtMs: number) => void) | null;
 			confirmationBudgetMs: number;
 			outputChunkArrivalSequenceNumberAtPasteWrite: number;
 			earliestSubmitAt: number;
@@ -4446,13 +4457,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 			rejectObsoleteSubmitTarget();
 			return;
 		}
+		const submittedAtMs = now();
 		this.writeAdmittedTaskTerminalBytes(
 			taskId,
 			active,
 			"admitted_operation_continuation",
 			BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN,
 		);
-		ingestionWatch.onFirstSubmitCarriageReturnWritten?.();
+		ingestionWatch.onFirstSubmitCarriageReturnWritten?.(submittedAtMs);
 		// awaitingCodexPromptAfterEnter 必须在**这里**置位，与 writeInput 只在 data 含 CR/LF 时置位同形：
 		// 该标志的语义是「回车刚发出去、下一个 agent.prompt-ready 才该被消费」，flushPendingOutputAnalysis
 		// 用它当 enter 守卫（未置位则丢弃 prompt-ready、维持 awaiting_review）。分离写把框架与 CR 拆成两次写后，
@@ -6705,6 +6717,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				await this.establishKanbanAssignedAgentNativeConversationSessionIdentityBeforeLaunch(entry, request);
 			throwIfTaskSessionStartWasCancelled();
 			launch = await prepareAgentLaunch({
+				priorTaskSessionSummary: entry.summary,
 				taskId: request.taskId,
 				runtimeSessionIncarnationId,
 				taskConversationSessionMetadata: taskConversationSessionMetadataForLaunch,
@@ -7200,10 +7213,17 @@ export class TerminalSessionManager implements TerminalSessionService {
 		entry.terminalStateMirror = terminalStateMirror;
 		entry.lastStallLoggedAt = null;
 		this.ensureStallScanRunning();
-		// 注入回执的唯一提交点：PTY 已 spawn 成功、新会话已装进槽位，关系邻域注入段这才算真的进了会话。
-		// 准备失败、spawn 失败、槽位被别人占了而丢掉自己这条（上面三处提前返回 / 抛出）都走不到这里。
-		// 后台记账、按幂等键去重、绝不抛错，不影响启动。
-		launch.commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded?.();
+		// argv / 文件随 PTY 启动交付；延迟首发要等到原生用户记录确认同一份正文。
+		if (
+			launch.sessionSystemPromptSnapshot?.append.status === "awaiting_user_prompt" &&
+			launch.deferredStartupPromptText
+		)
+			this.deferredSystemPromptByActiveProcess.set(active, {
+				promptText: launch.deferredStartupPromptText,
+				firstSubmitAtMs: null,
+				commitRelationReceipt: launch.commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded,
+			});
+		else launch.commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded?.();
 
 		// 独立的 wall-clock 兜底：claude / kimi 可能在一个 chunk 里渲染完启动 UI，而 readiness
 		// predicate 漏识别（例如 TUI 文案改写、边框 / 输入框被切分到两块 chunk 里），此后不会
@@ -7296,6 +7316,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 本次启动 argv 的 fork 重放快照：与新活体 id 同一批写入，因此天然「每个活体一份、换 agent
 			// 或换模型后整体替换」。未接入的 agent 返回 null——必须显式写 null 而不是省略，否则同一任务
 			// 从 claude 换成别的 agent 后，旧快照会留在 summary 里被误当成当前会话的启动参数。
+			sessionSystemPromptSnapshot: launch.sessionSystemPromptSnapshot ?? null,
 			agentSessionForkReplayLaunchArguments: captureAgentSessionForkReplayLaunchArguments({
 				agentId: request.agentId,
 				launchArguments: launch.args,
@@ -10271,6 +10292,34 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return cloneSummary(summary);
 	}
 
+	private recordDeferredSystemPromptAcceptance(
+		entry: SessionEntry,
+		accepted: { observedAtMs: number; submittedPromptText?: string },
+	): boolean {
+		const active = entry.active;
+		if (!active) return false;
+		const deferred = this.deferredSystemPromptByActiveProcess.get(active);
+		const snapshot = entry.summary.sessionSystemPromptSnapshot;
+		if (
+			deferred?.firstSubmitAtMs == null ||
+			accepted.observedAtMs < deferred.firstSubmitAtMs ||
+			snapshot?.append.status !== "awaiting_user_prompt" ||
+			!areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, deferred.promptText)
+		)
+			return false;
+		this.deferredSystemPromptByActiveProcess.delete(active);
+		const summary = updateSummary(entry, {
+			sessionSystemPromptSnapshot: { ...snapshot, append: { ...snapshot.append, status: "handed_to_harness" } },
+		});
+		const workspaceId = entry.restartRequest?.kind === "task" ? entry.restartRequest.request.workspaceId : undefined;
+		if (workspaceId)
+			void persistHandedToHarnessSystemPromptSnapshot(workspaceId, summary).catch((error: unknown) =>
+				reportSuppressedFailure("session-manager.persist-system-prompt-acceptance", error),
+			);
+		deferred.commitRelationReceipt?.();
+		return true;
+	}
+
 	// 观察器首次建立转录基线时，argv 首发（或刚登记的卡片候选）往往已经写进转录——基线只记位置不发事件，
 	// 这些接受事实于是永远等不到实时边沿（实测 Claude 启动首发全部记为 5 分钟后过期）。这里只做事实补证：
 	// 结算本代启动首发回执、按唯一正文补证当前卡片候选；不发布接受边沿、不改回合、不动 Queue 调度。
@@ -10296,6 +10345,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			(accepted): accepted is { eventId: string; observedAtMs: number; submittedPromptText?: string } =>
 				typeof accepted.eventId === "string" && accepted.observedAtMs >= incarnationStartedAtMs,
 		);
+		if (acceptedUserInputs.some((accepted) => this.recordDeferredSystemPromptAcceptance(entry, accepted)))
+			this.emitSummary(entry.summary);
 		const managedStartup = this.managedArgumentStartupDeliveryByTaskId.get(taskId);
 		if (
 			managedStartup &&
@@ -10540,6 +10591,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				previous.runtimeSessionIncarnationId === input.runtimeSessionIncarnationId)
 		)
 			return cloneSummary(entry.summary);
+		this.recordDeferredSystemPromptAcceptance(entry, input);
 		this.cancelRequestedTaskSessionResumeWaitingForNativeConversationIdentity(entry);
 		const receipt = resolveTerminalSubmissionProgrammaticDeliveryReceipt(entry.active);
 		const capturedNativeCursor = receipt?.nativeConversationActivityCursorImmediatelyBeforeSubmit;

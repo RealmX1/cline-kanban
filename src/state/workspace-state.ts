@@ -1115,6 +1115,33 @@ export type AgentNativeConversationSessionIdentityPersistenceOutcome =
 	| "persisted_reconfirmed_identity_observation_time_without_revision_change"
 	| "already_persisted_without_write";
 
+export async function persistHandedToHarnessSystemPromptSnapshot(
+	workspaceId: string,
+	summary: RuntimeTaskSessionSummary,
+): Promise<void> {
+	const { runtimeSessionIncarnationId, sessionSystemPromptSnapshot: snapshot } = summary;
+	if (!runtimeSessionIncarnationId || snapshot?.append.status !== "handed_to_harness") return;
+	await lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(workspaceId), async () => {
+		const { board, sessions, meta } = await prepareWorkspaceStateSnapshotForWriteWithinLock(workspaceId);
+		const saved = sessions[summary.taskId];
+		if (
+			!saved ||
+			saved.runtimeSessionIncarnationId !== runtimeSessionIncarnationId ||
+			saved.sessionSystemPromptSnapshot?.harness !== snapshot.harness ||
+			saved.sessionSystemPromptSnapshot.append.status !== "awaiting_user_prompt"
+		)
+			return;
+		// 只推进本代启动证据。迟到的协议确认不能覆盖新活体或已写盘的回合状态。
+		await commitWorkspaceStateSnapshotWithinLock(
+			workspaceId,
+			board,
+			{ ...sessions, [summary.taskId]: { ...saved, sessionSystemPromptSnapshot: snapshot } },
+			{ ...meta, updatedAt: Date.now() },
+			{ boardJsonText: await readWorkspaceBoardFileRawText(workspaceId) },
+		);
+	});
+}
+
 export async function persistHookReviewLifecycleApplicationInWorkspaceSnapshot(input: {
 	workspaceId: string;
 	taskId: string;

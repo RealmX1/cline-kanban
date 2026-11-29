@@ -31,13 +31,18 @@ export interface AgentSessionForkReplayLaunchArguments {
 	modelArgumentLiteral: string | null;
 	// `--append-system-prompt` 的全文，逐字保留（含换行与内部空白）。
 	appendSystemPromptText: string | null;
+	hasUnreplayableSystemPromptOption?: true;
 	// `--settings` 指向的 settings.json 路径（决定分身继承同一份 hooks 配置）。
 	settingsFilePath: string | null;
 	capturedAt: number;
 }
 
 // 快照要摘的三个选项各自的落点字段。
-type ForkReplayCapturedLaunchArgumentField = "modelArgumentLiteral" | "appendSystemPromptText" | "settingsFilePath";
+type ForkReplayCapturedLaunchArgumentField =
+	| "modelArgumentLiteral"
+	| "appendSystemPromptText"
+	| "settingsFilePath"
+	| "unreplayableSystemPromptOption";
 
 type ForkReplayCapturedLaunchArgumentValues = Record<ForkReplayCapturedLaunchArgumentField, string | null>;
 
@@ -52,6 +57,15 @@ const FORK_REPLAY_CLI_OPTIONS_WITH_REQUIRED_VALUE: readonly ForkReplayCliOptionW
 	{ capturedField: "modelArgumentLiteral", optionNames: ["--model", "-m"] },
 	{ capturedField: "appendSystemPromptText", optionNames: ["--append-system-prompt"] },
 	{ capturedField: "settingsFilePath", optionNames: ["--settings"] },
+	{
+		capturedField: "unreplayableSystemPromptOption",
+		optionNames: [
+			"--system-prompt",
+			"--system-prompt-file",
+			"--append-system-prompt-file",
+			"--system-prompt-snapshot",
+		],
+	},
 ];
 
 interface ForkReplayCliOptionTokenMatch {
@@ -92,12 +106,11 @@ function readForkReplayCliOptionValues(launchArguments: readonly string[]): Fork
 		modelArgumentLiteral: null,
 		appendSystemPromptText: null,
 		settingsFilePath: null,
+		unreplayableSystemPromptOption: null,
 	};
 	for (let index = 0; index < launchArguments.length; index += 1) {
 		const argument = launchArguments[index];
-		if (argument === undefined) {
-			continue;
-		}
+		if (argument === undefined || argument === "--") break;
 		const optionMatch = matchForkReplayCliOptionToken(argument);
 		if (optionMatch === null) {
 			continue;
@@ -126,10 +139,14 @@ export function captureAgentSessionForkReplayLaunchArguments(input: {
 	if (!AGENT_IDS_WITH_FORK_REPLAY_LAUNCH_ARGUMENT_CAPTURE.has(input.agentId)) {
 		return null;
 	}
-	const { modelArgumentLiteral, appendSystemPromptText, settingsFilePath } = readForkReplayCliOptionValues(
-		input.launchArguments,
-	);
-	if (modelArgumentLiteral === null && appendSystemPromptText === null && settingsFilePath === null) {
+	const { modelArgumentLiteral, appendSystemPromptText, settingsFilePath, unreplayableSystemPromptOption } =
+		readForkReplayCliOptionValues(input.launchArguments);
+	if (
+		modelArgumentLiteral === null &&
+		appendSystemPromptText === null &&
+		settingsFilePath === null &&
+		unreplayableSystemPromptOption === null
+	) {
 		return null;
 	}
 	return {
@@ -137,6 +154,7 @@ export function captureAgentSessionForkReplayLaunchArguments(input: {
 		modelArgumentLiteral,
 		appendSystemPromptText,
 		settingsFilePath,
+		...(unreplayableSystemPromptOption === null ? {} : { hasUnreplayableSystemPromptOption: true }),
 		capturedAt: input.capturedAt,
 	};
 }
@@ -153,6 +171,7 @@ export function isSameAgentSessionForkReplayLaunchArguments(
 		left.sourceAgentId === right.sourceAgentId &&
 		left.modelArgumentLiteral === right.modelArgumentLiteral &&
 		left.appendSystemPromptText === right.appendSystemPromptText &&
-		left.settingsFilePath === right.settingsFilePath
+		left.settingsFilePath === right.settingsFilePath &&
+		left.hasUnreplayableSystemPromptOption === right.hasUnreplayableSystemPromptOption
 	);
 }

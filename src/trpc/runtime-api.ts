@@ -382,18 +382,31 @@ async function resolveExistingTaskCwdOrEnsure(options: {
 
 const byTheWaySessionSupportedAgentIds: ReadonlySet<RuntimeAgentId> = new Set(["claude", "codex"]);
 
-async function persistTaskCollaborationSessionBeforeReturningLaunchResponse(
+async function persistTaskSessionBeforeReturningLaunchResponse(
 	workspacePath: string,
 	summary: RuntimeTaskSessionSummary,
+	readCurrentSummary: () => RuntimeTaskSessionSummary | null,
 ): Promise<void> {
-	if (!summary.taskConversationSessionMetadata) return;
+	if (!summary.taskConversationSessionMetadata && !summary.sessionSystemPromptSnapshot) return;
 	await mutateWorkspaceState(
 		workspacePath,
 		buildTaskMutationIntentForKanbanRuntimeSystemComponent(
 			"runtime_persist_task_collaboration_session",
 			"task_collaboration_session_creation",
 		),
-		(state) => ({ board: state.board, sessions: { ...state.sessions, [summary.taskId]: summary }, value: true }),
+		(state) => {
+			const current = summary.runtimeSessionIncarnationId ? readCurrentSummary() : summary;
+			const saved = state.sessions[summary.taskId];
+			const workspaceTaskId = summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId;
+			if (
+				!current ||
+				current.runtimeSessionIncarnationId !== summary.runtimeSessionIncarnationId ||
+				(saved?.startedAt != null && current.startedAt != null && saved.startedAt > current.startedAt) ||
+				(!isHomeAgentSessionId(summary.taskId) && !findWorkspaceBoardCard(state.board, workspaceTaskId))
+			)
+				return { board: state.board, value: false, save: false };
+			return { board: state.board, sessions: { ...state.sessions, [summary.taskId]: current }, value: true };
+		},
 	);
 }
 
@@ -2165,11 +2178,20 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							"runtime_persist_acp_protocol_native_session_identity_into_sessions",
 							"acp_task_session_start_native_identity_persistence",
 						),
-						(state) => ({
-							board: state.board,
-							sessions: { ...state.sessions, [body.taskId]: nextAcpSummary },
-							value: true,
-						}),
+						(state) => {
+							// 首条协议请求可能在启动落盘前已确认，沿用同一代当前摘要。
+							const currentAcpSummary = acpTaskSessionService.getSummary(body.taskId);
+							if (
+								currentAcpSummary?.runtimeSessionIncarnationId &&
+								currentAcpSummary.runtimeSessionIncarnationId === nextAcpSummary.runtimeSessionIncarnationId
+							)
+								nextAcpSummary = currentAcpSummary;
+							return {
+								board: state.board,
+								sessions: { ...state.sessions, [body.taskId]: nextAcpSummary },
+								value: true,
+							};
+						},
 					);
 					latestStartedSummaryForDiagnostics = nextAcpSummary;
 					enterStartPhase("response_ready");
@@ -2312,9 +2334,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						// Best effort checkpointing only.
 					}
 				}
-				await persistTaskCollaborationSessionBeforeReturningLaunchResponse(
-					workspaceScope.workspacePath,
-					nextSummary,
+				await persistTaskSessionBeforeReturningLaunchResponse(workspaceScope.workspacePath, nextSummary, () =>
+					terminalManager.getSummary(body.taskId),
 				);
 				latestStartedSummaryForDiagnostics = nextSummary;
 				enterStartPhase("response_ready");
@@ -2607,6 +2628,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					agentId: resolved.agentId,
 					broadcastRuntimeWorkspaceStateUpdated: deps.broadcastRuntimeWorkspaceStateUpdated,
 				});
+				if (summary.sessionSystemPromptSnapshot)
+					await persistTaskSessionBeforeReturningLaunchResponse(workspaceScope.workspacePath, summary, () =>
+						terminalManager.getSummary(body.taskId),
+					).catch((error: unknown) =>
+						reportSuppressedFailure("runtime-api.persist-refreshed-system-prompt", error),
+					);
 				return {
 					ok: true,
 					summary,

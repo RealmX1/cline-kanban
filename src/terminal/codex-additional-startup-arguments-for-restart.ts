@@ -137,6 +137,19 @@ export function hasExplicitCodexConversationSelectionForRestart(arguments_: read
 	return segmentCodexStartupArguments(arguments_).some((segment) => segment.selectsConversation);
 }
 
+export function readExplicitCodexConversationSelection(arguments_: readonly string[]) {
+	const segments = segmentCodexStartupArguments(arguments_);
+	const subcommand = segments.findIndex(
+		({ selectsConversation, arguments: tokens }) =>
+			selectsConversation && (tokens[0] === "resume" || tokens[0] === "fork"),
+	);
+	if (subcommand < 0) return null;
+	const tail = segments.slice(subcommand + 1);
+	if (tail.some(({ arguments: tokens }) => tokens[0] === "--last")) return { nativeSessionId: null };
+	const token = tail.find(({ isPositional }) => isPositional)?.arguments[0];
+	return { nativeSessionId: token && /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(token) ? token : null };
+}
+
 // 自动恢复只使用当前观测身份，不能重放旧 resume/fork 目标或启动正文；未知后缀仍交给原生 CLI。
 export function removeCodexConversationSelectionAndPromptFromStartupArguments(arguments_: readonly string[]): string[] {
 	return segmentCodexStartupArguments(arguments_)

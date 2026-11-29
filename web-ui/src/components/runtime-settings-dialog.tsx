@@ -26,6 +26,7 @@ import {
 	X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AgentSystemPromptButton } from "@/components/agent-system-prompt-editor";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowSession } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationIntelligenceSettingsSection } from "@/components/notification-intelligence-settings";
@@ -971,6 +972,7 @@ function RuntimeSettingsDialogForm({
 								disabled={controlsDisabled}
 							/>
 						))}
+						<AgentSystemPromptButton workspaceId={null} agentId={selectedAgentId} />
 						{config === null ? (
 							<p className="text-text-secondary py-2">Checking which CLIs are installed for this project...</p>
 						) : null}

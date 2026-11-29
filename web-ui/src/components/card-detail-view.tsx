@@ -1,6 +1,7 @@
 import type { DropResult } from "@hello-pangea/dnd";
 import { isRuntimeAgentSessionSummaryRenderedAsConversationPanel } from "@runtime-agent-catalog";
 import { resolveAgentSessionTransportForLaunch } from "@runtime-agent-session-transport-selection";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummary,
@@ -24,6 +25,7 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "re
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useHotkeys } from "react-hotkeys-hook";
+import { AgentSystemPromptButton } from "@/components/agent-system-prompt-editor";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { showAppToast } from "@/components/app-toaster";
 import { DesktopSidebarVisibilityButton } from "@/components/desktop-sidebar-visibility-button";
@@ -1720,6 +1722,31 @@ export function CardDetailView({
 	};
 	const sessionInformationActions = (
 		<>
+			{currentProjectId &&
+				!looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId) &&
+				isMainTaskConversationSessionSelected && (
+					<AgentSystemPromptButton
+						key={JSON.stringify([
+							currentProjectId,
+							selection.card.id,
+							selection.card.createdAt,
+							selectedTaskConversationSessionId,
+						])}
+						workspaceId={currentProjectId}
+						agentId={
+							activeTaskConversationSessionSummary?.agentId ??
+							selection.card.mostRecentlyLaunchedAgentSessionAgentId ??
+							selection.card.agentId ??
+							null
+						}
+						task={{
+							taskId: selection.card.id,
+							createdAt: selection.card.createdAt,
+							conversationSessionId: selectedTaskConversationSessionId,
+						}}
+						compact={isMobile}
+					/>
+				)}
 			{!isMobile ? (
 				<TaskMainSessionPlanDownloadButton
 					workspaceId={currentProjectId}
