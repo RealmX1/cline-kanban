@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RUNTIME_AGENT_CATALOG } from "../../../src/core/agent-catalog";
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
@@ -13,6 +14,7 @@ import {
 	KANBAN_CLAUDE_CODE_TERMINAL_RENDERING_MODE_ENV_VAR,
 	prepareAgentLaunch,
 } from "../../../src/terminal/agent-session-adapters";
+import { readAntigravityStartupPromptEvidence } from "../../../src/terminal/antigravity-startup-prompt-evidence";
 import { resolveKimiLaunchDefaultModelId } from "../../../src/terminal/kimi-latest-managed-stable-model-selection";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import type {
@@ -53,6 +55,188 @@ function setupTempHome(): string {
 	process.env.HOME = tempHome;
 	return tempHome;
 }
+
+it.each([
+	{ permission: "ask_for_every_tool_use", plan: false, mode: "default", toolPermission: "strict", bypass: false },
+	{ permission: "ask_for_every_tool_use", plan: true, mode: "plan", toolPermission: "strict", bypass: false },
+	{
+		permission: "auto_approve_file_edits_only",
+		plan: false,
+		mode: "default",
+		toolPermission: "strict",
+		bypass: false,
+	},
+	{
+		permission: "auto_approve_file_edits_only",
+		plan: true,
+		mode: "plan",
+		toolPermission: "strict",
+		bypass: false,
+	},
+	{
+		permission: "bypass_all_permission_prompts",
+		plan: true,
+		mode: "plan",
+		toolPermission: "request-review",
+		bypass: true,
+	},
+] as const)(
+	"maps Antigravity $permission with Plan=$plan to native startup settings",
+	async ({ permission, plan, mode, toolPermission, bypass }) => {
+		const launch = await prepareAgentLaunch({
+			taskId: "agy-task",
+			agentId: "antigravity",
+			args: [],
+			cwd: setupTempHome(),
+			prompt: "Read the repository.",
+			startInPlanMode: plan,
+			taskAgentPermissionMode: permission,
+		});
+		expect(launch.args.includes("--mode=plan")).toBe(mode === "plan");
+		expect(JSON.parse(launch.args[launch.args.indexOf("--settings") + 1])).toEqual({
+			agentMode: mode === "plan" ? "plan" : "",
+			toolPermission,
+		});
+		expect(launch.args.includes("--dangerously-skip-permissions")).toBe(bypass);
+		expect(launch.args.filter((arg) => arg.startsWith("--prompt-interactive="))).toEqual([
+			`--prompt-interactive=${launch.startupPromptTextAsHandedToAgent}`,
+		]);
+		expect(launch.startupPromptTextAsHandedToAgent).toContain("Read the repository.");
+	},
+);
+
+it("keeps oversized Antigravity startup text out of argv for deferred PTY submission", async () => {
+	const prompt = "多行任务正文\n".repeat(10_000);
+	const launch = await prepareAgentLaunch({
+		taskId: "agy-task",
+		agentId: "antigravity",
+		args: [],
+		cwd: setupTempHome(),
+		prompt,
+	});
+	expect(launch.args.every((argument) => Buffer.byteLength(argument, "utf8") < 12 * 1024)).toBe(true);
+	expect(launch.args.some((argument) => argument.startsWith("--prompt-interactive="))).toBe(false);
+	expect(launch.deferredStartupPromptText).toContain(prompt.trim());
+});
+
+it("recognizes only an exact first native Antigravity input from the current process's conversation", () => {
+	const homeDirectory = setupTempHome();
+	const conversationId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+	const conversations = join(homeDirectory, ".gemini", "antigravity-cli", "conversations");
+	mkdirSync(conversations, { recursive: true });
+	const path = join(conversations, `${conversationId}.db`);
+	const database = new Database(path);
+	try {
+		database.exec("CREATE TABLE steps(idx, step_type, status, step_format, step_payload)");
+		const prompt = Buffer.from("/plan Read the repository.");
+		const inputField = Buffer.concat([Buffer.from([0x12, prompt.length]), prompt]);
+		const payload = Buffer.concat([Buffer.from([0x9a, 0x01, inputField.length]), inputField]);
+		database.prepare("INSERT INTO steps VALUES (0, 14, 3, 0, ?)").run(payload);
+		const evidence = { homeDirectory, conversationId, processSpawnedAtMs: 0, expectedPrompt: "Read the repository." };
+		expect(readAntigravityStartupPromptEvidence(evidence)).toBe(true);
+		expect(readAntigravityStartupPromptEvidence({ ...evidence, expectedPrompt: "Read" })).toBe(false);
+		expect(readAntigravityStartupPromptEvidence({ ...evidence, processSpawnedAtMs: Date.now() + 60_000 })).toBe(
+			false,
+		);
+		database.prepare("UPDATE steps SET step_type = 15").run();
+		expect(readAntigravityStartupPromptEvidence(evidence)).toBe(false);
+	} finally {
+		database.close();
+	}
+});
+
+it("takes Antigravity status and identity from the current PTY and restarts each task by its own ID", async () => {
+	const cwd = setupTempHome();
+	const spawns: HostedTerminalPtyProcessSpawnRequest[] = [];
+	const manager = new TerminalSessionManager({
+		hostedTerminalPtyProcessSpawner: {
+			spawnHostedTerminalPtyProcess: async (request) => {
+				spawns.push(request);
+				let exited = false;
+				return {
+					pid: 100 + spawns.length,
+					write: vi.fn(),
+					resize: vi.fn(),
+					pause: vi.fn(),
+					resume: vi.fn(),
+					stop: () => {
+						exited = true;
+						request.onExit({ exitCode: 0 });
+					},
+					hasExited: () => exited,
+					wasInterrupted: () => false,
+				};
+			},
+		},
+	});
+	const request = {
+		taskId: "agy-first",
+		agentId: "antigravity",
+		binary: "agy",
+		cwd,
+		args: [],
+		prompt: "First",
+		startInPlanMode: true,
+		taskAgentPermissionMode: "ask_for_every_tool_use",
+	} as const;
+	const second = { ...request, taskId: "agy-second", prompt: "Second" };
+	const initialId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+	const secondId = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+	const forkId = "cccccccc-3333-4333-8333-cccccccccccc";
+	const frame = (incarnation: string | null | undefined, state: string, id = "-") =>
+		Buffer.from(`\u001b]0;kanban-agy ${incarnation} ${state} ${id}\u0007`);
+	const resume = { ...request, args: [], resumePriorAgentConversationWithoutResendingPrompt: true };
+	try {
+		const first = await manager.startTaskSession({ ...request, args: [] });
+		const other = await manager.startTaskSession({ ...second, args: [] });
+		const originalPty = spawns[0];
+		expect(originalPty).toMatchObject({ binary: "agy", cwd });
+		await expect(manager.refreshTaskTerminal(resume)).rejects.toThrow("原生会话 ID");
+		expect(manager.getSummary(request.taskId)?.pid).toBe(first.pid);
+		expect(spawns).toHaveLength(2);
+
+		const incarnation = first.runtimeSessionIncarnationId;
+		originalPty.onData(frame(incarnation, "authenticating"));
+		expect(manager.getSummary(request.taskId)?.userTurnKind).toBe("needs_input");
+		const workingFrame = frame(incarnation, "working", initialId);
+		originalPty.onData(workingFrame.subarray(0, 18));
+		expect(manager.getSummary(request.taskId)?.agentNativeConversationSessionIdentity).toBeNull();
+		originalPty.onData(workingFrame.subarray(18));
+		expect(manager.getSummary(request.taskId)?.turnOwner).toBe("agent");
+		expect(manager.getSummary(request.taskId)?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(
+			initialId,
+		);
+		originalPty.onData(frame(incarnation, "permission", initialId));
+		expect(manager.getSummary(request.taskId)?.userTurnKind).toBe("permission");
+		originalPty.onData(frame(incarnation, "idle", initialId));
+		expect(manager.getSummary(request.taskId)?.userTurnKind).toBe("review");
+		originalPty.onData(frame(incarnation, "idle", forkId));
+		originalPty.onData(frame(incarnation, "idle", "malformed"));
+		spawns[1].onData(frame(other.runtimeSessionIncarnationId, "idle", secondId));
+
+		const reopened = await manager.refreshTaskTerminal(resume);
+		expect(spawns[2].args.slice(-2)).toEqual(["--conversation", forkId]);
+		expect(JSON.parse(spawns[2].args[1])).toMatchObject({ agentMode: "", toolPermission: "strict" });
+		expect(spawns[2].args.some((arg) => arg === "--mode=plan" || arg.startsWith("--prompt-interactive="))).toBe(
+			false,
+		);
+		expect(manager.getSummary(second.taskId)?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(secondId);
+		originalPty.onData(frame(incarnation, "idle", initialId));
+		spawns[2].onData(frame(incarnation, "idle", initialId));
+		expect(manager.getSummary(request.taskId)?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(forkId);
+		spawns[2].onData(frame(reopened.runtimeSessionIncarnationId, "authenticating"));
+		expect(manager.getSummary(request.taskId)?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(forkId);
+		spawns[2].onData(frame(reopened.runtimeSessionIncarnationId, "idle"));
+		expect(manager.getSummary(request.taskId)?.agentNativeConversationSessionIdentity).toBeNull();
+		await expect(manager.refreshTaskTerminal(resume)).rejects.toThrow("原生会话 ID");
+		expect(manager.getSummary(request.taskId)?.pid).toBe(reopened.pid);
+		expect(spawns).toHaveLength(3);
+	} finally {
+		await manager.forceStopTaskSession(request.taskId);
+		await manager.forceStopTaskSession(second.taskId);
+		manager.dispose();
+	}
+});
 
 function setKanbanProcessContext(): void {
 	process.argv = ["node", "/Users/example/repo/dist/cli.js"];

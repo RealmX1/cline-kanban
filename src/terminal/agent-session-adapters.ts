@@ -25,7 +25,7 @@ import { isHomeAgentSessionId } from "../core/home-agent-session";
 import { buildKanbanAgentHookCommandParts } from "../core/kanban-command";
 import { resolveOmpApprovalModeFlagValue } from "../core/omp-approval-mode-flag";
 import { isAwaitingUserReviewTurn, resolveSessionFacets } from "../core/session-activity";
-import { quoteShellArg } from "../core/shell";
+import { buildShellCommandLine, quoteShellArg } from "../core/shell";
 import { resolveTaskAgentPermissionModeForAgent } from "../core/task-agent-permission-mode";
 import { logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
 import { lockedFileSystem } from "../fs/locked-file-system";
@@ -45,6 +45,7 @@ import {
 import { combineAppendSystemPrompts } from "../prompts/append-system-prompt";
 import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
 import { getRuntimeHomePath } from "../state/workspace-state";
+import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
 import {
 	hasExplicitCodexConversationSelectionForRestart,
@@ -85,6 +86,7 @@ export interface AgentAdapterLaunchInput {
 	codexRetiredWriterSqliteHomeDirectoryPath?: string;
 	codexReasoningEffortOverride?: string;
 	taskId: string;
+	runtimeSessionIncarnationId?: string;
 	taskConversationSessionMetadata?: RuntimeTaskConversationSessionMetadata;
 	agentId: RuntimeAgentId;
 	binary?: string;
@@ -1829,6 +1831,65 @@ const cursorAdapter: AgentSessionAdapter = {
 	},
 };
 
+const antigravityAdapter: AgentSessionAdapter = {
+	async prepare(input) {
+		const resumeId = resolveObservedAgentNativeConversationSessionResumeAddressing(input)?.sourceSessionId;
+		if (
+			(resumeId && !isAntigravityConversationId(resumeId)) ||
+			(!resumeId && (input.resumeFromTrash || input.resumePriorAgentConversationWithoutResendingPrompt))
+		) {
+			throw new Error("Antigravity resume requires this task's recorded conversation ID.");
+		}
+		if (
+			input.readOnlyQuestionSession ||
+			input.forkLatestWorkingDirectorySession ||
+			input.taskConversationSessionContextForkSourceNativeSessionId ||
+			input.taskAgentSessionInitialization
+		) {
+			throw new Error("Antigravity does not support this Kanban session launch mode.");
+		}
+		if (input.args.length > 0 || input.additionalAgentStartupArgumentsForThisRestart?.length) {
+			throw new Error("Additional startup arguments are unavailable for managed Antigravity sessions.");
+		}
+		const permissionMode = resolveLaunchPermissionMode(input);
+		// Native accept-edits lets global command allow rules bypass prompting.
+		const mode = !resumeId && input.startInPlanMode ? "plan" : "default";
+		const settings: {
+			agentMode: string;
+			toolPermission: string;
+			title?: { type: "command"; enabled: true; command: string };
+		} = {
+			agentMode: mode === "plan" ? "plan" : "",
+			toolPermission: permissionMode === "bypass_all_permission_prompts" ? "request-review" : "strict",
+		};
+		if (input.runtimeSessionIncarnationId) {
+			const callbackPath = await ensureContentAddressedTextFile({
+				directoryPath: getHookAgentDirectory("antigravity"),
+				fileNameStem: "terminal-title",
+				fileNameExtension: ".cjs",
+				content: ANTIGRAVITY_TITLE_CALLBACK_SCRIPT,
+			});
+			settings.title = {
+				type: "command",
+				enabled: true,
+				command: buildShellCommandLine(process.execPath, [callbackPath, input.runtimeSessionIncarnationId]),
+			};
+		}
+		const args = ["--settings", JSON.stringify(settings)];
+		if (mode === "plan") args.push("--mode=plan");
+		if (permissionMode === "bypass_all_permission_prompts") args.push("--dangerously-skip-permissions");
+		if (resumeId)
+			return { args: [...args, "--conversation", resumeId], env: {}, resumesPriorAgentConversation: true };
+		const prompt = prependTaskSessionGuidanceToPrompt(input).trim();
+		// Keep argv under OS command-line limits, including quoting overhead on Windows.
+		if (Buffer.byteLength(prompt, "utf8") > 12 * 1024) {
+			return { args, env: {}, deferredStartupPromptText: prompt, startupPromptTextAsHandedToAgent: prompt };
+		}
+		if (prompt) args.push(`--prompt-interactive=${prompt}`);
+		return { args, env: {}, startupPromptTextAsHandedToAgent: prompt };
+	},
+};
+
 const geminiAdapter: AgentSessionAdapter = {
 	async prepare(input) {
 		const args = [...input.args];
@@ -2756,6 +2817,7 @@ const ADAPTERS: Record<Exclude<RuntimeAgentId, "cline">, AgentSessionAdapter> = 
 	claude: claudeAdapter,
 	codex: codexAdapter,
 	cursor: cursorAdapter,
+	antigravity: antigravityAdapter,
 	gemini: geminiAdapter,
 	opencode: opencodeAdapter,
 	droid: droidAdapter,
@@ -2904,7 +2966,7 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 
 	const preparedAgentLaunchWithStartupPromptText: PreparedAgentLaunch = {
 		...preparedAgentLaunch,
-		startupPromptTextAsHandedToAgent: preparedPrompt,
+		startupPromptTextAsHandedToAgent: preparedAgentLaunch.startupPromptTextAsHandedToAgent ?? preparedPrompt,
 		sessionSystemPromptSnapshot: systemPromptPlan.snapshot,
 	};
 	if (

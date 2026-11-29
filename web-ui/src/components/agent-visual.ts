@@ -31,6 +31,7 @@ const AGENT_VISUAL_BY_ID: Partial<Record<RuntimeAgentId, AgentVisual>> = {
 	kiro: { Icon: Wind, className: "text-status-gold" },
 	kimi: { Icon: Sparkles, className: "text-status-purple" },
 	omp: { Icon: CircleDot, className: "text-status-green" },
+	antigravity: { Icon: Sparkles, className: "text-status-blue" },
 };
 
 const FALLBACK_AGENT_VISUAL: AgentVisual = { Icon: Bot, className: "text-text-secondary" };

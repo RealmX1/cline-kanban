@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	type HostedSessionTerminalModeReplayState,
@@ -12,7 +15,9 @@ vi.mock("../../../src/terminal/agent-session-adapters.js", async (importOriginal
 }));
 
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../../../src/state/queued-task-prompt-delivery-store";
 import { resolveAgentOutputTransitionDetectionForAgentId } from "../../../src/terminal/agent-session-adapters";
+import * as antigravityStartupPromptEvidence from "../../../src/terminal/antigravity-startup-prompt-evidence";
 import type { ClaudeCodeBackgroundSessionDaemonClient } from "../../../src/terminal/claude-code-background-session-ownership-preflight-before-resume";
 import {
 	chooseTaskSessionSummaryForHostedSessionAdoption,
@@ -69,8 +74,14 @@ function createFakeHostedTerminalPtyProcessHandle(pid: number): FakeHostedTermin
 	};
 }
 
-// 上一个 runtime：经 hosted spawner 起一个 Claude 任务会话，拿到它推给 host 的接管记录。
-async function startHostedClaudeTaskSessionInPreviousRuntime(input: { taskId: string; pid: number; prompt: string }) {
+// 上一个 runtime 经 hosted spawner 起任务会话，拿到它推给 host 的接管记录。
+async function startHostedTaskSessionInPreviousRuntime(input: {
+	taskId: string;
+	pid: number;
+	prompt: string;
+	agentId?: "claude" | "antigravity";
+	workspaceId?: string;
+}) {
 	const handle = createFakeHostedTerminalPtyProcessHandle(input.pid);
 	let spawnRequest: HostedTerminalPtyProcessSpawnRequest | null = null;
 	const hostedTerminalPtyProcessSpawner: HostedTerminalPtyProcessSpawner = {
@@ -82,8 +93,9 @@ async function startHostedClaudeTaskSessionInPreviousRuntime(input: { taskId: st
 	const previousRuntimeManager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner });
 	await previousRuntimeManager.startTaskSession({
 		taskId: input.taskId,
-		agentId: "claude",
-		binary: "claude",
+		workspaceId: input.workspaceId,
+		agentId: input.agentId ?? "claude",
+		binary: input.agentId === "antigravity" ? "agy" : "claude",
 		args: [],
 		cwd: `/tmp/${input.taskId}`,
 		prompt: input.prompt,
@@ -194,7 +206,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 
 	it("截断输出先恢复 host 模式再重放，不响应历史查询，也不把滚轮降成文本输入", async () => {
 		const taskId = "mode-checkpoint-adoption";
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({ taskId, pid: 4545, prompt: "" });
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ taskId, pid: 4545, prompt: "" });
 		const { candidate, handle } = createFakeAdoptionCandidate({
 			taskId,
 			pid: 4545,
@@ -241,7 +253,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 		"追赶到实时输出续接同一个 CSI/OSC 解析状态：%j + %j，安装前到达=%j",
 		async (catchUpPrefix, liveSuffix, arrivesBeforeInstallation) => {
 			const taskId = "catch-up-live-protocol-continuation";
-			const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({ taskId, pid: 4546, prompt: "" });
+			const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ taskId, pid: 4546, prompt: "" });
 			const terminalModeReplayState: HostedSessionTerminalModeReplayState = {
 				terminalModes: {
 					alternateScreenActive: true,
@@ -288,7 +300,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 
 	it("旧 host 的截断输出保持模式未知，原生初始化后自动恢复并更新持久接管记录", async () => {
 		const taskId = "legacy-host-unknown-modes";
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({ taskId, pid: 4646, prompt: "" });
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ taskId, pid: 4646, prompt: "" });
 		const { candidate, handle, emitLiveOutput } = createFakeAdoptionCandidate({
 			taskId,
 			pid: 4646,
@@ -321,7 +333,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 
 	it("模式未知标记跨连续接管保留，未知屏幕检查点不会被当成模式已恢复", async () => {
 		const taskId = "unknown-mode-repeated-adoption";
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({ taskId, pid: 4747, prompt: "" });
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ taskId, pid: 4747, prompt: "" });
 		let adoptionRecord = previousRuntime.readLatestPublishedAdoptionRecord();
 		try {
 			for (let generation = 0; generation < 2; generation++) {
@@ -364,7 +376,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 	});
 
 	it("Kimi 接管覆盖旧 suppress=true，追赶与 live 重绘均不叠加历史", async () => {
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
 			taskId: "kimi-adopt",
 			pid: 4343,
 			prompt: "",
@@ -408,7 +420,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 
 	it("重启接管保留 Stop 误判证据，当前原生回合复核后恢复执行且不制造新回合", async () => {
 		const taskId = "codex-stop-adopt";
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({ taskId, pid: 4545, prompt: "" });
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ taskId, pid: 4545, prompt: "" });
 		const parsed = parseTerminalSessionAdoptionRecord(previousRuntime.readLatestPublishedAdoptionRecord());
 		if (parsed.kind !== "usable_adoption_record") throw new Error("缺少原生接管记录");
 		const stoppedAt = Date.now() + 10;
@@ -502,7 +514,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 	});
 
 	it("adopts from the adoption record without answering stale terminal queries or advancing lastSubstantiveOutputAt", async () => {
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
 			taskId: "task-adopt",
 			pid: 4242,
 			prompt: "",
@@ -564,7 +576,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 	});
 
 	it("submits a deferred startup prompt once the caught-up screen shows the Claude prompt is ready", async () => {
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
 			taskId: "task-deferred",
 			pid: 5151,
 			prompt: "Implement the adoption feature",
@@ -592,7 +604,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 	});
 
 	it("carries applied hook delivery keys across the restart so a spooled replay of an applied event is recognized", async () => {
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
 			taskId: "task-hook-delivery-keys",
 			pid: 5252,
 			prompt: "",
@@ -626,7 +638,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 	});
 
 	it("refuses adoption and terminates the hosted process when the record pid differs from the host reported pid", async () => {
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
 			taskId: "task-mismatch",
 			pid: 6161,
 			prompt: "",
@@ -648,7 +660,7 @@ describe("TerminalSessionManager hosted PTY session adoption after runtime resta
 	});
 
 	it("installs the adopted session before delivering an exit that happened while the runtime was absent", async () => {
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
 			taskId: "task-exited",
 			pid: 8181,
 			prompt: "",
@@ -693,7 +705,7 @@ describe("TerminalSessionManager planned handover restart", () => {
 		["by_the_way", "interrupt"],
 	] as const)("接管 %s 后保留真实身份与启动快照，%s 按会话去向处理 Codex cleanup", async (role, disposition) => {
 		const taskId = `task-codex-${role}-${disposition}`;
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({ taskId, pid: 9595, prompt: "" });
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ taskId, pid: 9595, prompt: "" });
 		const parsedRecord = parseTerminalSessionAdoptionRecord(previousRuntime.readLatestPublishedAdoptionRecord());
 		if (parsedRecord.kind !== "usable_adoption_record") throw new Error("测试接管记录不可用");
 		const runtimeSessionIncarnationId = parsedRecord.adoptionRecord.summary.runtimeSessionIncarnationId;
@@ -774,7 +786,7 @@ describe("TerminalSessionManager planned handover restart", () => {
 
 	it("handover 取消没有活 PTY 的后台会话回收盯梢，阻止旧 runtime 再续跑", async () => {
 		const taskId = "task-watching-background-conversation-during-handover";
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({ taskId, pid: 9696, prompt: "" });
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ taskId, pid: 9696, prompt: "" });
 		const persistedSummary = previousRuntime.previousRuntimeManager.getSummary(taskId);
 		if (!persistedSummary) throw new Error("测试会话 summary 不存在");
 		previousRuntime.previousRuntimeManager.dispose();
@@ -846,7 +858,7 @@ describe("TerminalSessionManager planned handover restart", () => {
 	it.each(["defer_reclamation", "allow_reclamation", "failed"] as const)(
 		"离线孤儿期限复用原生执行门禁：%s",
 		async (eligibility) => {
-			const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({
+			const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
 				taskId: "native-deadline",
 				pid: 9595,
 				prompt: "",
@@ -868,7 +880,7 @@ describe("TerminalSessionManager planned handover restart", () => {
 	);
 
 	async function detachAfterOutput(input: { taskId: string; pid: number }) {
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({ ...input, prompt: "" });
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({ ...input, prompt: "" });
 		previousRuntime.emitOutput("Claude Code\r\n⏺ Line before handover.\r\n");
 		previousRuntime.emitOutput(UNTERMINATED_OSC_SEQUENCE_HELD_BACK_BY_PROTOCOL_FILTER);
 		const outputByteOffsetDeliveredBeforeDetach = previousRuntime.handle.outputByteOffsetAfterLastDeliveredChunk;
@@ -911,6 +923,124 @@ describe("TerminalSessionManager planned handover restart", () => {
 			"interrupted",
 		);
 	});
+
+	it.each([false, true])(
+		"clears an active Antigravity conversation across a checkpointed handover, in catch-up=%s",
+		async (inCatchUp) => {
+			const taskId = "agy-handover";
+			const pid = 4545;
+			const previous = await startHostedTaskSessionInPreviousRuntime({
+				taskId,
+				pid,
+				prompt: "",
+				agentId: "antigravity",
+			});
+			const manager = new TerminalSessionManager();
+			try {
+				const incarnation = previous.previousRuntimeManager.getSummary(taskId)?.runtimeSessionIncarnationId;
+				const frame = (id: string) => `\u001b]0;kanban-agy ${incarnation} idle ${id}\u0007`;
+				const originalId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+				previous.emitOutput(frame(originalId));
+				await previous.previousRuntimeManager.detachHostedPtySessionsForRuntimeHandover({
+					readHostedSessionOrphanReclamationEligibleAtEpochMs: () => null,
+				});
+				const { candidate, emitLiveOutput } = createFakeAdoptionCandidate({
+					taskId,
+					pid,
+					terminalSessionAdoptionRecord: previous.readLatestPublishedAdoptionRecord(),
+					catchUpOutputTexts: inCatchUp
+						? [frame("-"), `\u001b]0;kanban-agy ${incarnation} authenticating -\u0007`]
+						: [],
+				});
+				manager.hydrateFromRecord({}, new Set([taskId]));
+				const [outcome] = await manager.adoptHostedTerminalPtySessionsAfterRuntimeRestart([candidate]);
+				expect(outcome?.adoptionOutcome).toBe("adopted_running_session");
+				if (!inCatchUp) {
+					expect(manager.getSummary(taskId)?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(
+						originalId,
+					);
+					emitLiveOutput(frame("-"));
+				} else {
+					expect(manager.getSummary(taskId)?.userTurnKind).toBe("needs_input");
+				}
+				expect(manager.getSummary(taskId)?.agentNativeConversationSessionIdentity).toBeNull();
+			} finally {
+				previous.previousRuntimeManager.dispose();
+				manager.dispose();
+			}
+		},
+	);
+
+	it.each(["checkpoint", "catch-up", "catch-up with initialization"])(
+		"submits a pending Antigravity startup prompt after handover from %s",
+		async (readinessSource) => {
+			const taskId = `agy-startup-${readinessSource.split(" ").join("-")}`;
+			const workspaceId = taskId;
+			const pid = 4547;
+			const prompt = "待发送的启动提示词".repeat(2048);
+			const homeDirectory = mkdtempSync(join(tmpdir(), "kanban-agy-handover-test-"));
+			vi.stubEnv("HOME", homeDirectory);
+			prepareAgentLaunchMock.mockResolvedValueOnce({ args: [], env: {}, deferredStartupPromptText: prompt });
+			const previous = await startHostedTaskSessionInPreviousRuntime({
+				taskId,
+				workspaceId,
+				pid,
+				prompt,
+				agentId: "antigravity",
+			});
+			const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+			const readEvidence = vi
+				.spyOn(antigravityStartupPromptEvidence, "readAntigravityStartupPromptEvidence")
+				.mockReturnValue(false);
+			try {
+				const incarnation = previous.previousRuntimeManager.getSummary(taskId)?.runtimeSessionIncarnationId;
+				const frame = (state: string) => `\u001b]0;kanban-agy ${incarnation} ${state} -\u0007`;
+				previous.emitOutput(frame(readinessSource === "checkpoint" ? "idle" : "authenticating"));
+				expect(previous.previousRuntimeManager.getSummary(taskId)?.userTurnKind).not.toBe("review");
+				await previous.previousRuntimeManager.detachHostedPtySessionsForRuntimeHandover({
+					readHostedSessionOrphanReclamationEligibleAtEpochMs: () => null,
+				});
+				expect(previous.handle.write).not.toHaveBeenCalled();
+				const catchUpOutputTexts = readinessSource === "checkpoint" ? [] : [frame("idle")];
+				if (readinessSource === "catch-up with initialization") catchUpOutputTexts.push(frame("initializing"));
+				const { candidate, handle, emitLiveOutput } = createFakeAdoptionCandidate({
+					taskId,
+					pid,
+					terminalSessionAdoptionRecord: previous.readLatestPublishedAdoptionRecord(),
+					retainedOutputStartByteOffset: previous.handle.outputByteOffsetAfterLastDeliveredChunk,
+					catchUpOutputTexts,
+				});
+				manager.hydrateFromRecord({}, new Set([taskId]));
+				const [outcome] = await manager.adoptHostedTerminalPtySessionsAfterRuntimeRestart([candidate]);
+				expect(outcome?.adoptionOutcome).toBe("adopted_running_session");
+				expect(manager.getSummary(taskId)?.userTurnKind).not.toBe("review");
+				await vi.waitFor(() => expect(writtenTextOf(handle)).toContain(prompt), { timeout: 3000 });
+				emitLiveOutput("Composer redrawn after receiving the paste.");
+				await vi.waitFor(() => expect(writtenTextOf(handle)).toMatch(/\r$/), { timeout: 3000 });
+				const nativeSessionId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+				emitLiveOutput(`\u001b]0;kanban-agy ${incarnation} permission ${nativeSessionId}\u0007`);
+				expect(manager.getSummary(taskId)?.userTurnKind).toBe("permission");
+				await vi.waitFor(() =>
+					expect(readEvidence).toHaveBeenCalledWith(
+						expect.objectContaining({ conversationId: nativeSessionId, expectedPrompt: prompt }),
+					),
+				);
+				const readQueue = async () =>
+					(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId[taskId];
+				expect(await readQueue()).toHaveLength(1);
+				expect((await readQueue())?.[0]?.deliveryState).not.toBe("settled_delivered");
+				readEvidence.mockReturnValue(true);
+				await vi.waitFor(async () => expect((await readQueue())?.[0]?.deliveryState).toBe("settled_delivered"));
+				expect(handle.write.mock.calls.filter(([data]) => data.toString() === "\r")).toHaveLength(1);
+			} finally {
+				readEvidence.mockRestore();
+				previous.previousRuntimeManager.dispose();
+				manager.dispose();
+				vi.unstubAllEnvs();
+				rmSync(homeDirectory, { recursive: true, force: true });
+			}
+		},
+	);
 
 	it("adopts from the checkpoint: restores the screen, resumes output from the checkpoint offset and does not nudge a redraw", async () => {
 		const { previousRuntime, checkpoint } = await detachAfterOutput({ taskId: "task-handover-adopt", pid: 9292 });
@@ -1017,7 +1147,7 @@ describe("TerminalSessionManager planned handover restart", () => {
 describe("chooseTaskSessionSummaryForHostedSessionAdoption", () => {
 	async function captureRunningClaudeSummary(pid: number): Promise<RuntimeTaskSessionSummary> {
 		prepareAgentLaunchMock.mockImplementation(async () => ({ args: [], env: {} }));
-		const previousRuntime = await startHostedClaudeTaskSessionInPreviousRuntime({
+		const previousRuntime = await startHostedTaskSessionInPreviousRuntime({
 			taskId: "task-choose",
 			pid,
 			prompt: "",

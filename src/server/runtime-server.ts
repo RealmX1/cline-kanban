@@ -1721,7 +1721,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,
 		getTerminalManager: getScopedTerminalManager,
 		loadScopedRuntimeConfig: deps.workspaceRegistry.loadScopedRuntimeConfig,
-		startTaskSession: (scope, input) => runtimeApi.startTaskSession(scope, input),
+		startTaskSession: (scope, input, context) =>
+			runtimeApi.startTaskSession(scope, input, undefined, undefined, context),
 		sendTaskChatMessage: (scope, input, evidence) => runtimeApi.sendTaskChatMessage(scope, input, evidence),
 		serializer: taskCardActionPerTaskCommandSerializer,
 		runCommand: deps.runCommand,

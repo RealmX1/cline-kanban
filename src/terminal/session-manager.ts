@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { prepareCodexPersistentDirectoryIdentity } from "../codex-conversation-storage/codex-persistent-directory-identity";
 import { readLegacyCodexWriterResumeSettings } from "../codex-conversation-storage/legacy-codex-configuration-writer-binding";
 import { preserveRetiredCodexWriterInputForSession } from "../codex-conversation-storage/legacy-codex-retained-terminal-input";
@@ -205,6 +206,12 @@ import {
 	type AgentUserQuestionSelectorDismissalOutcome,
 	dismissAgentUserQuestionSelectorUntilTerminalInputBoxVisible,
 } from "./agent-user-question-selector-dismissal-before-programmatic-answer-delivery";
+import { readAntigravityStartupPromptEvidence } from "./antigravity-startup-prompt-evidence";
+import {
+	type AntigravityTerminalStatus,
+	isAntigravityConversationId,
+	readAntigravityTerminalStatus,
+} from "./antigravity-terminal-status";
 import {
 	type ClaudeCodeBackgroundSessionDaemonClient,
 	describeClaudeCodeResumeTargetHeldByBackgroundSessionRefusal,
@@ -474,6 +481,10 @@ const SUBMIT_CONFIRM_CHAIN_MAX_CONVERGENCE_MS = 15_000;
 // 摄入证据取「PTY 有新输出到达」（TUI 收下 paste 必然回显或重绘），**不做文本匹配**：≥4 行的粘贴会被
 // 折叠成 `[Pasted text #N +M lines]`，屏上根本没有原文可比对。
 const PASTE_INGESTION_EVIDENCE_POLL_BEFORE_SUBMIT_MS = 60;
+// agy redraws while the paste is still being ingested. Its first redraw does
+// not mean it can accept Enter yet, especially when a prompt spans PTY chunks.
+const ANTIGRAVITY_PASTE_SETTLE_MS = 750;
+const ANTIGRAVITY_STARTUP_EVIDENCE_RETRY_DELAYS_MS = [0, 100, 250, 500, 1000, 2000];
 // 等摄入证据的预算。到点仍无证据也照发 CR：那时的行为不劣于旧实现（旧实现连等都不等），且确认链仍在
 // 后面兜底。故本门只消掉「同 chunk 到达即被吞」这一确定条件，不引入新的挂起点。
 const PASTE_INGESTION_EVIDENCE_MAX_WAIT_BEFORE_SUBMIT_MS = 1_500;
@@ -1648,6 +1659,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 	private readonly pendingTerminalSessionAdoptionRecordPublicationTimersByTaskId = new Map<string, NodeJS.Timeout>();
 	private readonly kimiStartupWaitingReasonByActiveProcess = new WeakMap<ActiveProcessState, string>();
 	private readonly agentOutputUtf8StreamDecoderByActiveProcess = new WeakMap<ActiveProcessState, StringDecoder>();
+	private readonly antigravityStartupPasteReceipts = new WeakMap<
+		ActiveProcessState,
+		PendingProgrammaticDeliveryReceipt
+	>();
+	private readonly antigravityStartupEvidenceScheduled = new WeakSet<ActiveProcessState>();
 	private readonly codexModelCapacityErrorDetectorByActiveProcess = new WeakMap<
 		ActiveProcessState,
 		ReturnType<typeof createCodexModelCapacityErrorDetector>
@@ -1869,6 +1885,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (active.deferredStartupPromptText === null) {
 			return false;
 		}
+		if (entry.summary.agentId === "antigravity" && !active.antigravityStartupContext?.composerReady) return false;
 		const isCodexPlanModeInitialization =
 			entry.summary.agentId === "codex" && active.deferredStartupPromptText === "/plan";
 		if (isCodexPlanModeInitialization && active.submitConfirmTimer !== null) return false;
@@ -4122,7 +4139,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (this.isCodexDraftStashBlockingProgrammaticDelivery(taskId)) return false;
 		if (this.resolveTaskExecutionFenceOfSession(taskId)) return false;
 		const entry = this.entries.get(taskId);
-		const workspaceId = entry?.restartRequest?.kind === "task" ? entry.restartRequest.request.workspaceId : undefined;
+		const workspaceId =
+			entry?.restartRequest?.kind === "task"
+				? entry.restartRequest.request.workspaceId
+				: options?.waitsForStartupCompletion
+					? active.antigravityStartupContext?.workspaceId
+					: undefined;
 		let automaticPasteSubmissionReceipt: PendingProgrammaticDeliveryReceipt | null = null;
 		if (
 			!options?.isNativeModeInitializationOnly &&
@@ -4180,6 +4202,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 				const current = this.entries.get(taskId);
 				return (
 					current?.active === active &&
+					(!options?.waitsForStartupCompletion ||
+						current.summary.agentId !== "antigravity" ||
+						active.antigravityStartupContext?.composerReady) &&
 					active.submitConfirmGeneration === expectedGeneration &&
 					active.lastUserInputAt === expectedHumanInputAt &&
 					active.taskChatInputDeliveryGeneration === expectedDeliveryGeneration &&
@@ -4220,8 +4245,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 				"submit_confirmation_budget_exhausted",
 			);
 		}
-		if (automaticPasteSubmissionReceipt)
+		if (automaticPasteSubmissionReceipt) {
 			automaticPasteSubmissionReceiptByActiveProcess.set(active, automaticPasteSubmissionReceipt);
+			if (entry?.summary.agentId === "antigravity" && options?.waitsForStartupCompletion)
+				this.antigravityStartupPasteReceipts.set(active, automaticPasteSubmissionReceipt);
+		}
 		// 分离写第一步：只写 bracketed paste 框架，**不带**提交用的 CR。
 		// 刻意**不**在这里置 awaitingCodexPromptAfterEnter：那个标志的语义是「回车刚发出去」，
 		// 必须跟着 CR（见 runSubmitCarriageReturnAfterPasteIngestionAttempt），不能跟着框架。
@@ -4245,6 +4273,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 自增代际令本次成为唯一有效确认。
 		clearSubmitConfirmTimer(active);
 		const generation = ++active.submitConfirmGeneration;
+		const waitsForAntigravityPaste = entry?.summary.agentId === "antigravity";
 		this.scheduleSubmitCarriageReturnAfterPasteIngestionPoll(taskId, active, generation, {
 			nativeModeInitialization: options?.isNativeModeInitializationOnly
 				? {
@@ -4258,6 +4287,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				? TASK_CHAT_INPUT_DELIVERY_DEADLINE_MS
 				: SUBMIT_CONFIRM_CHAIN_MAX_CONVERGENCE_MS,
 			outputChunkArrivalSequenceNumberAtPasteWrite: active.ptyOutputChunkArrivalSequenceNumber,
+			earliestSubmitAt: waitsForAntigravityPaste ? now() + ANTIGRAVITY_PASTE_SETTLE_MS : 0,
 			ingestionEvidenceDeadlineAt: now() + PASTE_INGESTION_EVIDENCE_MAX_WAIT_BEFORE_SUBMIT_MS,
 		});
 		return true;
@@ -4276,6 +4306,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			onFirstSubmitCarriageReturnWritten: ((submittedAtMs: number) => void) | null;
 			confirmationBudgetMs: number;
 			outputChunkArrivalSequenceNumberAtPasteWrite: number;
+			earliestSubmitAt: number;
 			ingestionEvidenceDeadlineAt: number;
 		},
 	): void {
@@ -4297,6 +4328,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			onFirstSubmitCarriageReturnWritten: ((submittedAtMs: number) => void) | null;
 			confirmationBudgetMs: number;
 			outputChunkArrivalSequenceNumberAtPasteWrite: number;
+			earliestSubmitAt: number;
 			ingestionEvidenceDeadlineAt: number;
 		},
 	): Promise<void> {
@@ -4313,7 +4345,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 		active.submitConfirmTimer = null;
 		const pasteIngestionWitnessed =
 			active.ptyOutputChunkArrivalSequenceNumber !== ingestionWatch.outputChunkArrivalSequenceNumberAtPasteWrite;
-		if (!pasteIngestionWitnessed && now() < ingestionWatch.ingestionEvidenceDeadlineAt) {
+		const checkedAt = now();
+		if (
+			checkedAt < ingestionWatch.earliestSubmitAt ||
+			(!pasteIngestionWitnessed && checkedAt < ingestionWatch.ingestionEvidenceDeadlineAt)
+		) {
 			this.scheduleSubmitCarriageReturnAfterPasteIngestionPoll(taskId, active, generation, ingestionWatch);
 			return;
 		}
@@ -5183,6 +5219,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const carriedFields = adoptionRecord?.carriedActiveProcessStateFields ?? null;
 		const agentId = summaryChoice.summary.agentId;
 		const adoptsTaskAgentSession = adoptionCandidate.hostedSessionKind === "task_agent_session" && agentId !== null;
+		const antigravityIncarnation =
+			adoptsTaskAgentSession && agentId === "antigravity" ? summaryChoice.summary.runtimeSessionIncarnationId : null;
+		const antigravityCatchUp: { latestStatus?: AntigravityTerminalStatus; sawConversation: boolean } = {
+			sawConversation: false,
+		};
 		const terminalProtocolFilterOptions = {
 			interceptOscColorQueries: true,
 			suppressScrollbackErasure:
@@ -5281,6 +5322,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 					: {}),
 				onCatchUpOutputGap: async () => {
 					// listing 只用于预判；attach 的真实偏移才决定能否续流。缺段时清空旧屏幕并启用既有重绘路径。
+					antigravityCatchUp.latestStatus = undefined;
+					antigravityCatchUp.sawConversation = false;
 					await terminalStateMirror.getScreenSnapshot();
 					terminalStateMirror.dispose();
 					terminalStateMirror = createAdoptedTerminalStateMirror(adoptionCandidate.cols, adoptionCandidate.rows);
@@ -5307,7 +5350,24 @@ export class TerminalSessionManager implements TerminalSessionService {
 					}
 				},
 				onCatchUpOutput: (bytes) => {
-					const filteredCatchUpBytes = filterTerminalProtocolOutput(catchUpTerminalProtocolFilter, bytes, {});
+					const filteredCatchUpBytes = filterTerminalProtocolOutput(catchUpTerminalProtocolFilter, bytes, {
+						consumeTerminalTitle: antigravityIncarnation
+							? (title) => {
+									const status = readAntigravityTerminalStatus(title, antigravityIncarnation);
+									if (!status) return false;
+									const previousStatus = antigravityCatchUp.latestStatus;
+									antigravityCatchUp.latestStatus = {
+										event: status.event ?? previousStatus?.event ?? null,
+										nativeSessionId:
+											status.nativeSessionId === undefined
+												? previousStatus?.nativeSessionId
+												: status.nativeSessionId,
+									};
+									antigravityCatchUp.sawConversation ||= typeof status.nativeSessionId === "string";
+									return true;
+								}
+							: undefined,
+					});
 					if (filteredCatchUpBytes.byteLength > 0) {
 						terminalStateMirror.applyOutput(filteredCatchUpBytes);
 						if (agentId === "kimi") {
@@ -5415,6 +5475,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 			hasEverLocatedTerminalInputBoxOnScreen: carriedFields?.hasEverLocatedTerminalInputBoxOnScreen ?? false,
 			terminalSessionIncarnationToken: randomUUID(),
 			terminalSessionIncarnationSpawnedAtEpochMs: adoptionCandidate.spawnedAtEpochMs,
+			...(antigravityIncarnation
+				? {
+						antigravityNativeConversationObserved:
+							carriedFields?.antigravityNativeConversationObserved === true ||
+							antigravityCatchUp.sawConversation,
+						antigravityStartupContext: carriedFields?.antigravityStartupContext && {
+							...carriedFields.antigravityStartupContext,
+						},
+					}
+				: {}),
 			kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch:
 				carriedFields?.kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch ?? null,
 			recentlyAppliedHookEventDeliveryIdempotencyKeys:
@@ -5427,9 +5497,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			this.agentOutputUtf8StreamDecoderByActiveProcess.set(active, kimiCatchUpOutputUtf8StreamDecoder);
 		}
 		entry.terminalStateMirror = terminalStateMirror;
+		entry.restartRequest = null;
+		if (antigravityCatchUp.latestStatus) {
+			this.applyAntigravityTerminalStatus(entry, antigravityCatchUp.latestStatus, true);
+		}
 		void this.resumeCodexDraftStashRetainedInput(taskId);
 		// EXPERIMENT_NODE: 接管后的会话暂不恢复自动重启（restartRequest 跨重启持久化之后再恢复，计划 P5）。
-		entry.restartRequest = null;
 		entry.suppressAutoRestartOnExit = false;
 		entry.lastStallLoggedAt = null;
 		adoptedSessionInstalled = true;
@@ -5520,6 +5593,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return;
 		}
 		const agentId = entry.summary.agentId;
+		if (agentId === "antigravity") {
+			this.scheduleAntigravityDeferredStartupPrompt(entry, active);
+			return;
+		}
 		const readyBySignal =
 			agentId === "codex" ||
 			(agentId === "claude" &&
@@ -6261,6 +6338,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 			hasExplicitCodexConversationSelectionForRestart(request.additionalAgentStartupArgumentsForThisRestart ?? [])
 		)
 			return { kind: "addressed_by_explicit_restart_arguments" };
+		if (
+			request.agentId === "antigravity" &&
+			(request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt)
+		) {
+			const identity = entry.summary.agentNativeConversationSessionIdentity;
+			if (identity?.sourceAgentId !== "antigravity" || !isAntigravityConversationId(identity.nativeSessionId)) {
+				this.refuseResumeBeforeSpawnWithExplanationInTerminalStateMirror(
+					entry,
+					request,
+					"无法续接 Antigravity：此任务尚无可用的原生会话 ID。可从看板为此任务启动新会话。",
+				);
+			}
+		}
 		return resolveAgentConversationSessionResumeAddressing({
 			resumesPriorAgentConversation: Boolean(
 				request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt,
@@ -6629,6 +6719,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			launch = await prepareAgentLaunch({
 				priorTaskSessionSummary: entry.summary,
 				taskId: request.taskId,
+				runtimeSessionIncarnationId,
 				taskConversationSessionMetadata: taskConversationSessionMetadataForLaunch,
 				agentId: request.agentId,
 				binary: request.binary,
@@ -7066,6 +7157,17 @@ export class TerminalSessionManager implements TerminalSessionService {
 			hasEverLocatedTerminalInputBoxOnScreen: false,
 			terminalSessionIncarnationToken: randomUUID(),
 			terminalSessionIncarnationSpawnedAtEpochMs: session.hostedTerminalPtySessionSpawnedAtEpochMs ?? now(),
+			antigravityStartupContext:
+				request.agentId === "antigravity"
+					? {
+							workspaceId: request.workspaceId,
+							homeDirectory: (process.platform === "win32" ? env.USERPROFILE : env.HOME) ?? homedir(),
+							composerReady: false,
+							awaitingInitialConversation: Boolean(
+								launch.startupPromptTextAsHandedToAgent || launch.deferredStartupPromptText,
+							),
+						}
+					: undefined,
 			kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch:
 				kanbanAssignedAgentNativeConversationSessionIdForFreshStart === undefined
 					? null
@@ -7172,6 +7274,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				: undefined;
 		const clearsRecordedNativeConversationIdentityForLaunch =
 			resumeAddressing.kind === "addressed_by_explicit_restart_arguments" ||
+			(request.agentId === "antigravity" && !launch.resumesPriorAgentConversation) ||
 			(request.agentId === "codex" &&
 				hasExplicitCodexRemoteConnectionForRestart(request.additionalAgentStartupArgumentsForThisRestart ?? []));
 		updateSummary(entry, {
@@ -7387,7 +7490,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return;
 		}
 
+		const antigravityIncarnation =
+			entry.summary.agentId === "antigravity" ? entry.summary.runtimeSessionIncarnationId : null;
+		const terminalStatuses: AntigravityTerminalStatus[] = [];
 		const filteredChunk = filterTerminalProtocolOutput(entry.active.terminalProtocolFilter, chunk, {
+			consumeTerminalTitle: antigravityIncarnation
+				? (title) => {
+						const status = readAntigravityTerminalStatus(title, antigravityIncarnation);
+						if (!status) return false;
+						terminalStatuses.push(status);
+						return true;
+					}
+				: undefined,
 			onOsc10ForegroundQuery: () => {
 				if (entry.active)
 					this.writeAdmittedTaskTerminalBytes(
@@ -7408,6 +7522,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			},
 		});
 		if (filteredChunk.byteLength === 0) {
+			this.applyAntigravityTerminalStatusesAfterOutput(taskId, entry, terminalStatuses);
 			return;
 		}
 		entry.terminalStateMirror?.applyOutput(filteredChunk);
@@ -7423,7 +7538,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 
 		this.recordNativeInputReadyStartupDiagnosticAfterOutput(entry);
 		const inAgentTurnAtChunkTime =
-			entry.summary.agentId !== null && resolveSessionFacets(entry.summary).turnOwner === "agent";
+			entry.summary.agentId !== null &&
+			(resolveSessionFacets(entry.summary).turnOwner === "agent" ||
+				terminalStatuses.some((status) => status.event?.type === "hook.to_in_progress"));
 		// 攒批重分析的消费者（实质输出检测 / 输出转移检测 / output-reaction 扫描）——命中任一
 		// 即把本 chunk 的 decoded 文本并入攒批；shouldInspectOutputForTransition 与既有语义一致，
 		// 是解码成本门，不是检测语义门。
@@ -7497,6 +7614,180 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (hasBatchedOutputAnalysisConsumer && data.length > 0) {
 			this.appendPendingOutputAnalysisText(taskId, entry, data);
 		}
+		this.applyAntigravityTerminalStatusesAfterOutput(taskId, entry, terminalStatuses);
+	}
+
+	private applyAntigravityTerminalStatusesAfterOutput(
+		taskId: string,
+		entry: SessionEntry,
+		statuses: AntigravityTerminalStatus[],
+	): void {
+		if (statuses.length === 0) return;
+		this.flushPendingOutputAnalysis(taskId);
+		for (const status of statuses) this.applyAntigravityTerminalStatus(entry, status);
+	}
+
+	private applyAntigravityTerminalStatus(
+		entry: SessionEntry,
+		status: AntigravityTerminalStatus,
+		fromCatchUp = false,
+	): void {
+		const active = entry.active;
+		if (!active) return;
+		const before = entry.summary;
+		const identity = before.agentNativeConversationSessionIdentity;
+		if (status.nativeSessionId) {
+			if (!active.antigravityNativeConversationObserved) {
+				active.antigravityNativeConversationObserved = true;
+				this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
+			}
+			if (identity?.nativeSessionId !== status.nativeSessionId || identity.sourceAgentId !== "antigravity") {
+				updateSummary(entry, {
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "antigravity",
+						nativeSessionId: status.nativeSessionId,
+						transcriptPath: null,
+						observedAt: now(),
+					},
+				});
+			}
+		} else if (status.nativeSessionId === null && identity?.sourceAgentId === "antigravity") {
+			// /new and a failed native resume can both return to an empty composer.
+			updateSummary(entry, { agentNativeConversationSessionIdentity: null });
+		}
+		const startup = active.antigravityStartupContext;
+		const emptyComposerReady =
+			status.nativeSessionId === null &&
+			status.event?.type === "agent.terminal-status-user-turn" &&
+			status.event.reviewReason === "hook";
+		if (startup && status.event) {
+			const composerReady = emptyComposerReady && !active.antigravityNativeConversationObserved;
+			if (composerReady !== startup.composerReady) {
+				startup.composerReady = composerReady;
+				this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
+			}
+		}
+		if (status.event && !isParkedAwaitingDispatchedBackgroundWork(entry.summary)) {
+			if (status.nativeSessionId)
+				this.scheduleAntigravityStartupPromptConfirmation(entry, active, status.nativeSessionId);
+			const startupPromptWaitingForAuthentication =
+				status.nativeSessionId === undefined &&
+				!active.antigravityNativeConversationObserved &&
+				status.event.type === "agent.terminal-status-user-turn" &&
+				status.event.reviewReason === "attention"
+					? active.deferredStartupPromptText
+					: null;
+			if (startup?.composerReady && startup.awaitingInitialConversation) {
+				// A fresh empty composer is a launch signal while the initial prompt is on its way.
+				this.applySessionEvent(entry, { type: "hook.to_in_progress" });
+			} else {
+				this.applySessionEvent(entry, status.event, undefined, fromCatchUp);
+			}
+			if (startupPromptWaitingForAuthentication !== null)
+				active.deferredStartupPromptText = startupPromptWaitingForAuthentication;
+			this.scheduleAntigravityDeferredStartupPrompt(entry, active);
+		}
+		if (!fromCatchUp && entry.summary !== before) {
+			for (const listener of entry.listeners.values()) listener.onState?.(cloneSummary(entry.summary));
+			this.emitSummary(entry.summary);
+		}
+	}
+
+	private scheduleAntigravityDeferredStartupPrompt(entry: SessionEntry, active: ActiveProcessState): void {
+		if (
+			!active.antigravityStartupContext?.composerReady ||
+			active.antigravityNativeConversationObserved ||
+			active.deferredStartupPromptText === null ||
+			active.startupReadinessTimer !== null
+		)
+			return;
+		const { taskId } = entry.summary;
+		// The title can precede the first composer render. The normal startup path still validates input ownership.
+		active.startupReadinessTimer = setTimeout(() => {
+			active.startupReadinessTimer = null;
+			if (
+				entry.active !== active ||
+				!active.antigravityStartupContext?.composerReady ||
+				isParkedAwaitingDispatchedBackgroundWork(entry.summary)
+			)
+				return;
+			void this.trySubmitDeferredStartupPrompt(taskId).catch((error: unknown) => {
+				logTuiFreezeError(`[tui-freeze] antigravity-startup-prompt-failed taskId=${taskId} error=${String(error)}`);
+			});
+		}, 500);
+		active.startupReadinessTimer.unref?.();
+	}
+
+	private scheduleAntigravityStartupPromptConfirmation(
+		entry: SessionEntry,
+		active: ActiveProcessState,
+		nativeSessionId: string,
+	): void {
+		const { taskId, runtimeSessionIncarnationId } = entry.summary;
+		const startup = active.antigravityStartupContext;
+		if (!runtimeSessionIncarnationId || !startup || this.antigravityStartupEvidenceScheduled.has(active)) return;
+		const argumentStartup = this.managedArgumentStartupDeliveryByTaskId.get(taskId);
+		const pasteStartup = this.antigravityStartupPasteReceipts.get(active);
+		const awaitingStartupPasteConfirmation =
+			pasteStartup?.firstSubmitCarriageReturnAtEpochMs != null &&
+			resolveTerminalSubmissionProgrammaticDeliveryReceipt(active) === pasteStartup;
+		const expectedPrompt =
+			argumentStartup?.runtimeSessionIncarnationId === runtimeSessionIncarnationId
+				? argumentStartup.text
+				: awaitingStartupPasteConfirmation
+					? pasteStartup.promptText
+					: null;
+		if (!expectedPrompt) return;
+		this.antigravityStartupEvidenceScheduled.add(active);
+		if (awaitingStartupPasteConfirmation) {
+			// The first paste starts without an ID. Keep its confirmation chain
+			// attached to the same PTY as agy allocates the conversation.
+			pasteStartup.nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn =
+				buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(entry.summary);
+		}
+		// The native store can lag behind the final title. Keep the bounded read off the PTY output path.
+		const scheduleProbe = (attempt: number): void => {
+			const delay = ANTIGRAVITY_STARTUP_EVIDENCE_RETRY_DELAYS_MS[attempt];
+			if (delay === undefined) return;
+			setTimeout(() => {
+				const stillOwnsReceipt = awaitingStartupPasteConfirmation
+					? resolveTerminalSubmissionProgrammaticDeliveryReceipt(active) === pasteStartup
+					: this.managedArgumentStartupDeliveryByTaskId.get(taskId) === argumentStartup;
+				if (
+					!stillOwnsReceipt ||
+					entry.active !== active ||
+					entry.summary.runtimeSessionIncarnationId !== runtimeSessionIncarnationId ||
+					entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId !== nativeSessionId ||
+					isParkedAwaitingDispatchedBackgroundWork(entry.summary)
+				)
+					return;
+				if (
+					!readAntigravityStartupPromptEvidence({
+						homeDirectory: startup.homeDirectory,
+						conversationId: nativeSessionId,
+						processSpawnedAtMs: active.terminalSessionIncarnationSpawnedAtEpochMs,
+						expectedPrompt,
+					})
+				) {
+					scheduleProbe(attempt + 1);
+					return;
+				}
+				const eventId = `antigravity:${nativeSessionId}:steps:0`;
+				this.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(taskId, {
+					runtimeSessionIncarnationId,
+					nativeSessionId,
+					acceptedUserInputs: [{ eventId, observedAtMs: now(), submittedPromptText: expectedPrompt }],
+					baselineCoversWholeIncarnation: awaitingStartupPasteConfirmation,
+				});
+				if (awaitingStartupPasteConfirmation) {
+					this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, eventId);
+					clearSubmitConfirmTimer(active);
+					active.submitConfirmGeneration++;
+					settleOwnedProgrammaticDeliveryReceipt(active, pasteStartup, "delivered_and_submit_confirmed", null);
+				}
+			}, delay).unref?.();
+		};
+		scheduleProbe(0);
 	}
 
 	// 任务 agent PTY 退出后的完整收尾：停定时器、结算在途投递、迁移状态、通知监听者、判定自动重启、
@@ -7985,12 +8276,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 	// 人类接管和模态出现都永久停止 PTY 自动回车，其未确认回执诚实失败；原生请求继续独立只读核对。
 	private stopAutomaticSubmissionAndSettleInterruptedDelivery(
 		entry: SessionEntry,
-		_modalDecisionObserved: boolean,
+		modalDecisionObserved: boolean,
 	): void {
 		// argv 启动首发不在此结算：正文在进程启动时已交给 agent、不在输入框里，人工按键碰不到它；
 		// 模态出现反而说明 prompt 已被处理。它只由原生接受证据（含基线补证）确认，或在进程退出时落定。
 		const active = entry.active;
 		if (!active) return;
+		const antigravityStartup = this.antigravityStartupPasteReceipts.get(active);
+		const userTurnKind = resolveSessionFacets(entry.summary).userTurnKind;
+		if (
+			antigravityStartup?.firstSubmitCarriageReturnAtEpochMs != null &&
+			resolveTerminalSubmissionProgrammaticDeliveryReceipt(active) === antigravityStartup &&
+			(modalDecisionObserved || (userTurnKind && MODAL_USER_DECISION_TURN_KINDS.has(userTurnKind)))
+		)
+			return;
+		if (!modalDecisionObserved && active.antigravityStartupContext && active.deferredStartupPromptText !== null)
+			active.antigravityStartupContext.awaitingInitialConversation = false;
 		clearSubmitConfirmTimer(active);
 		active.submitConfirmGeneration += 1;
 		active.deferredStartupPromptText = null;
@@ -8045,6 +8346,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return cloneSummary(entry.summary);
 		}
 		this.cancelRequestedTaskSessionResumeWaitingForNativeConversationIdentity(entry);
+		if (
+			entry.summary.agentId === "antigravity" &&
+			entry.active.deferredStartupPromptText !== null &&
+			!entry.active.antigravityNativeConversationObserved &&
+			!entry.active.antigravityStartupContext?.composerReady
+		) {
+			// Login and first-run workspace trust run before agy reports an idle composer.
+			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
+			return cloneSummary(entry.summary);
+		}
 		if (
 			entry.summary.agentId === "kimi" &&
 			entry.active.deferredStartupPromptText !== null &&
@@ -11290,6 +11601,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		entry: SessionEntry,
 		event: SessionTransitionEvent,
 		domainEventTiming?: SummaryWriteDomainEventTiming,
+		preserveHistoricalUserHandoff = false,
 	): RuntimeTaskSessionSummary {
 		const transition = reduceSessionTransition(entry.summary, event);
 		if (!transition.changed) {
@@ -11325,6 +11637,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry,
 			{
 				...transition.patch,
+				...(preserveHistoricalUserHandoff && transition.patch.turnOwner === "user"
+					? {
+							lastAgentConversationUserHandoffObservation:
+								entry.summary.lastAgentConversationUserHandoffObservation ?? null,
+						}
+					: {}),
 				...(event.type === "hook.to_review" &&
 				domainEventTiming?.hookEventDeliveryIdempotencyKey &&
 				entry.summary.runtimeSessionIncarnationId
@@ -11709,6 +12027,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 						return;
 					}
 					const requestForRestart = cloneStartTaskSessionRequest(request);
+					if (requestForRestart.agentId === "antigravity") {
+						requestForRestart.prompt = "";
+						requestForRestart.images = undefined;
+						requestForRestart.startInPlanMode = undefined;
+						requestForRestart.resumePriorAgentConversationWithoutResendingPrompt = true;
+					}
 					if (requestForRestart.agentId === "codex") {
 						// 异常恢复接回当前原生对话；原始需求与 Plan 起步只属于首次启动。
 						requestForRestart.prompt = "";

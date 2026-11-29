@@ -540,6 +540,7 @@ export function createTaskCardActionApi(
 		failureMessageFallback: string,
 		beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>,
 		backlogTaskStartReadinessOperationId?: string,
+		startAuthorization?: Parameters<RuntimeTrpcContext["runtimeApi"]["startTaskSession"]>[4],
 	): Promise<
 		| { ok: true; startedSummary: RuntimeTaskSessionSummary }
 		| { ok: false; failureMessage: string; agentProcessConfirmedNotSpawned?: boolean }
@@ -552,6 +553,7 @@ export function createTaskCardActionApi(
 						request,
 						beforeAgentProcessLaunch,
 						backlogTaskStartReadinessOperationId,
+						startAuthorization,
 					)
 				: await deps.runtimeApi.startTaskSession(workspaceScope, request);
 			if (!started.ok || !started.summary) {
@@ -1445,7 +1447,7 @@ export function createTaskCardActionApi(
 				)
 					return await respondWithoutStarting();
 				if (readinessOperation?.agentProcessLaunchMayHaveBegunAtEpochMs) {
-					const launchSessionId = resolveMainTaskConversationSessionId(initialFound.taskCard);
+					const launchSessionId = readinessOperation.launchingSessionSnapshot?.taskId ?? input.taskId;
 					const session = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
 						workspaceScope.workspaceId,
 						launchSessionId,
@@ -2667,6 +2669,8 @@ export function createTaskCardActionApi(
 						},
 						"Could not resume task session.",
 						assertReopeningSessionLaunchAllowed,
+						undefined,
+						{ kind: "reopen_from_done", closureOperationId: reopeningOperation.progress.closureRequestId },
 					);
 					if (!resumed.ok) {
 						return await respondWithRestoreFailureAfterMovingBackIntoDone(

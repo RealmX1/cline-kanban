@@ -5,6 +5,10 @@ import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AcpTaskSessionService } from "../../src/acp-client-session/acp-task-session-service";
+import {
+	readBacklogTaskStartReadinessOperation,
+	writeBacklogTaskStartReadinessOperation,
+} from "../../src/backlog-task-start-readiness/backlog-task-start-readiness-operation-store";
 import { loadRuntimeConfig } from "../../src/config/runtime-config";
 import {
 	type RuntimeBoardData,
@@ -20,11 +24,14 @@ import {
 	mergeSummaryWithFacets,
 	resolveSessionFacets,
 } from "../../src/core/session-activity";
+import { moveTaskToColumn } from "../../src/core/task-board-mutations";
+import { taskClosureRecordSchema } from "../../src/core/task-closure-contract";
 import { taskMainSessionHandoverRequestSchema } from "../../src/core/task-main-session-handover-contract";
 import {
 	getTaskMessageInjectionLedgerPath,
 	readTaskMessageInjectionLedger,
 } from "../../src/core/task-message-injection-ledger";
+import { setTaskCardShelvingState } from "../../src/core/task-shelving-state";
 import type {
 	prepareCodexMainSessionHandoverNativeFork,
 	prepareCodexMainSessionHandoverRecoveryNativeFork,
@@ -35,6 +42,7 @@ import {
 } from "../../src/server/task-main-session-handover-coordinator";
 import type { prepareTaskMainSessionHandoverTranscriptNativeFork } from "../../src/server/task-main-session-handover-native-fork";
 import type { queryCodexMainSessionHandoverReportAcceptance } from "../../src/server/task-main-session-handover-report-acceptance";
+import type { TaskMainSessionHandoverStartContext } from "../../src/server/task-main-session-handover-start-eligibility";
 import { captureTaskMainSessionHandoverReportNativeIdentity } from "../../src/state/capture-task-main-session-handover-report-native-identity";
 import { completeTaskMainSessionHandoverAfterUserMessage } from "../../src/state/complete-task-main-session-handover-after-user-message";
 import { confirmTaskMainSessionHandoverInputAfterCorrelatedProcessingHooks } from "../../src/state/confirm-task-main-session-handover-input-after-correlated-processing-hooks";
@@ -46,6 +54,8 @@ import {
 	savePersistedWorkspaceSessionsById,
 	saveWorkspaceState,
 } from "../../src/state/workspace-state";
+import { writeTaskClosureOperation } from "../../src/task-closure/task-closure-operation-store";
+import { createTaskConversationSessionOperationStore } from "../../src/task-conversation-sessions/task-conversation-session-operation-store";
 import * as commandDiscovery from "../../src/terminal/command-discovery";
 import type { TerminalSessionManager } from "../../src/terminal/session-manager";
 import type { RuntimeTrpcWorkspaceScope } from "../../src/trpc/app-router";
@@ -167,6 +177,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			async (
 				_scope: RuntimeTrpcWorkspaceScope,
 				input: RuntimeTaskSessionStartRequest,
+				_context?: TaskMainSessionHandoverStartContext,
 			): Promise<RuntimeTaskSessionStartResponse> => {
 				const reserved = (await loadWorkspaceState(repositoryPath)).sessions[input.taskId];
 				const summary = runtimeTaskSessionSummarySchema.parse({
@@ -307,6 +318,468 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 		userContextNotes: "先检查真实实现",
 		additionalPlanReferencePaths: [],
 	};
+
+	async function persistPendingBacklogStart(f: Awaited<ReturnType<typeof setup>>, launchMayHaveBegun: boolean) {
+		const source = { ...f.live[f.source.taskId], runtimeSessionIncarnationId: globalThis.crypto.randomUUID() };
+		f.live[source.taskId] = source;
+		await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: state.board,
+			sessions: { ...state.sessions, [source.taskId]: source },
+			value: null,
+		}));
+		await writeBacklogTaskStartReadinessOperation({
+			schemaVersion: 1,
+			workspaceId: f.scope.workspaceId,
+			workspacePath: f.scope.workspacePath,
+			taskId: source.taskId,
+			taskIncarnationCreatedAtEpochMs: 1,
+			acceptedAtEpochMs: 1,
+			startRequested: true,
+			acceptedStartRequest: { taskId: source.taskId },
+			acceptedRequestOriginEvidence: {
+				decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+			},
+			review: {
+				operationId: globalThis.crypto.randomUUID(),
+				phase: "waiting_for_evidence",
+				summary: "等待原启动回执",
+				updatedAtEpochMs: 1,
+			},
+			reports: [],
+			completedReadOnlyRoundCount: 0,
+			readOnlyEvidence: [],
+			lastDependencyFingerprint: null,
+			sameDependencyAttemptCount: 0,
+			nextAttemptAtEpochMs: 1,
+			agentProcessLaunchMayHaveBegunAtEpochMs: launchMayHaveBegun ? 1 : null,
+			launchingSessionSnapshot: launchMayHaveBegun ? { ...source, startedAt: null } : null,
+			initialPromptSha256: "a".repeat(64),
+			appliedRevisionTaskFingerprint: null,
+			failureHistory: [],
+			previousWorkspaceIds: [],
+			conditionOverrides: [],
+		});
+	}
+
+	it.each(["backlog", "in_progress", "acp_spawn_failed", "acp_spawn_failed_with_inherited_identity"] as const)(
+		"尚不能启动的 %s 任务在切主前拒绝",
+		async (scenario) =>
+			fixture(async (f) => {
+				const columnId = scenario === "backlog" ? "backlog" : "in_progress";
+				const acpSpawnFailed =
+					scenario === "acp_spawn_failed" || scenario === "acp_spawn_failed_with_inherited_identity";
+				if (acpSpawnFailed) {
+					f.live[f.source.taskId] = mergeSummaryWithFacets(
+						{
+							...f.live[f.source.taskId],
+							agentId: "omp",
+							sessionTransport: "acp_stdio_subprocess",
+							agentNativeConversationSessionIdentity:
+								scenario === "acp_spawn_failed_with_inherited_identity"
+									? {
+											sourceAgentId: "omp",
+											nativeSessionId: "inherited-id",
+											observedAt: 1,
+											transcriptPath: null,
+										}
+									: null,
+						},
+						{ turnOwner: "user", liveness: "failed", userTurnKind: "error" },
+					);
+				}
+				await persistPendingBacklogStart(f, acpSpawnFailed);
+				await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+					board: {
+						...state.board,
+						columns: state.board.columns.map((column) => ({
+							...column,
+							cards: column.id === columnId ? f.board.columns[0].cards : [],
+						})),
+					},
+					sessions: { ...state.sessions, ...f.live },
+					value: null,
+				}));
+				const coordinator = f.create();
+				await expect(coordinator.request(f.scope, request)).rejects.toThrow(/请先.*Backlog 启动/);
+				const status = await coordinator.getStatus(f.scope, request);
+				expect(status.record).toBeNull();
+				expect(f.startTaskSession).not.toHaveBeenCalled();
+			}),
+	);
+
+	it.each(["existing_live_peer", "shelved_new_target"] as const)(
+		"旧交接恢复先核验资格，再复用或停止接任会话（%s）",
+		async (scenario) =>
+			fixture(async (f) => {
+				const peer = scenario === "existing_live_peer" ? installExistingPeer(f, "claude") : undefined;
+				const coordinator = f.create();
+				f.startTaskSession.mockResolvedValueOnce({ ok: false, summary: null, error: "模拟旧运行时中断" });
+				await coordinator.request(
+					f.scope,
+					peer
+						? {
+								...request,
+								destination: {
+									kind: "existing_agent_session",
+									agentId: "claude",
+									taskConversationSessionId: peer.taskId,
+								},
+							}
+						: request,
+				);
+				await coordinator.sweep();
+				const failed = (await coordinator.getStatus(f.scope, request)).record;
+				expect(failed).toMatchObject({ status: "failed", reportDeliveryStartedAt: null });
+				assert(failed);
+				const targetId = failed.targetTaskConversationSessionId;
+				const reserved = (await loadWorkspaceState(f.scope.workspacePath)).sessions[targetId];
+				f.live[targetId] = mergeSummaryWithFacets(
+					{ ...reserved, pid: 123, startedAt: 2 },
+					{
+						turnOwner: "user",
+						liveness: "live",
+						userTurnKind: "review",
+					},
+				);
+				f.liveProcessSessionIds.add(targetId);
+				if (peer) await persistPendingBacklogStart(f, false);
+				else
+					await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+						board: setTaskCardShelvingState(state.board, f.source.taskId, true).board,
+						value: null,
+					}));
+				await coordinator.retry(f.scope, request);
+				await coordinator.sweep();
+				expect((await coordinator.getStatus(f.scope, request)).record).toMatchObject({
+					status: "failed",
+					errorMessage: expect.stringContaining(peer ? "请先完成 Backlog 启动" : "请先取消搁置"),
+				});
+				expect(f.startTaskSession).toHaveBeenCalledOnce();
+				expect(f.manager.stopTaskSession).not.toHaveBeenCalled();
+				expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
+				if (!peer) {
+					expect((await coordinator.getStatus(f.scope, request)).record?.automaticRecovery?.classification).toBe(
+						"human_decision_required",
+					);
+					await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+						board: setTaskCardShelvingState(state.board, f.source.taskId, false).board,
+						value: null,
+					}));
+					await coordinator.retry(f.scope, request);
+					await coordinator.sweep();
+					expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
+				}
+			}),
+	);
+
+	it.each([
+		"fresh",
+		"existing_acp",
+		"retry",
+		"original_cold",
+		"original_acp_exited",
+		"report_unknown",
+		"former_main_resumes",
+		"former_main_reopens",
+		"explicit_stop_resume",
+		"stop_at_spawn",
+		"binding_changed_at_spawn",
+	] as const)("真实启动入口在 Backlog 原回执待核验时处理交接（%s）", async (scenario) =>
+		fixture(async (f) => {
+			if (scenario === "original_acp_exited")
+				f.live[f.source.taskId] = {
+					...f.source,
+					agentId: "omp",
+					sessionTransport: "acp_stdio_subprocess",
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "omp",
+						nativeSessionId: "same-session-id",
+						observedAt: 1,
+						transcriptPath: null,
+					},
+				};
+			await persistPendingBacklogStart(f, true);
+			if (scenario === "original_cold") f.live[f.source.taskId] = { ...f.live[f.source.taskId], startedAt: null };
+			if (scenario === "original_acp_exited") {
+				const original = f.live[f.source.taskId];
+				assert(original.agentNativeConversationSessionIdentity);
+				f.live[f.source.taskId] = {
+					...original,
+					agentNativeConversationSessionIdentity: {
+						...original.agentNativeConversationSessionIdentity,
+						observedAt: 2,
+					},
+				};
+			}
+			const binaryAvailability = vi.spyOn(commandDiscovery, "isBinaryAvailableOnPath").mockReturnValue(true);
+			onTestFinished(() => binaryAvailability.mockRestore());
+			const peer = scenario === "existing_acp" ? installExistingPeer(f, "omp", "acp_stdio_subprocess") : undefined;
+			const handoverRequest = peer
+				? {
+						...request,
+						destination: {
+							kind: "existing_agent_session" as const,
+							agentId: "omp" as const,
+							taskConversationSessionId: peer.taskId,
+						},
+					}
+				: request;
+			const coordinator = f.create();
+			const fakeLaunch = f.startTaskSession.getMockImplementation();
+			assert(fakeLaunch);
+			const spawn =
+				(transport: "pty_terminal" | "acp_stdio_subprocess") =>
+				async (
+					input: RuntimeTaskSessionStartRequest & {
+						beforeAgentProcessLaunch?: (summary: RuntimeTaskSessionSummary) => Promise<void>;
+						revalidateExistingMainSessionHandoverTargetBeforeLaunch?: () => Promise<void>;
+					},
+				) => {
+					if (scenario === "stop_at_spawn")
+						await coordinator.pauseForExplicitStop(f.scope.workspaceId, input.taskId);
+					if (scenario === "binding_changed_at_spawn") {
+						await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+							board: {
+								...state.board,
+								columns: state.board.columns.map((column) => ({
+									...column,
+									cards: column.cards.map((card) => ({
+										...card,
+										mainTaskConversationSessionId: f.source.taskId,
+									})),
+								})),
+							},
+							value: null,
+						}));
+					}
+					await input.revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
+					assert(input.beforeAgentProcessLaunch);
+					await input.beforeAgentProcessLaunch(f.live[input.taskId] ?? f.source);
+					return (await fakeLaunch(f.scope, { ...input, requestedAgentSessionTransport: transport })).summary;
+				};
+			const terminalStart = vi.fn(spawn("pty_terminal"));
+			const acpStart = vi.fn(spawn("acp_stdio_subprocess"));
+			const api = createRuntimeApi({
+				getActiveWorkspaceId: () => f.scope.workspaceId,
+				loadScopedRuntimeConfig: () => loadRuntimeConfig(f.scope.workspacePath),
+				setActiveRuntimeConfig: vi.fn(),
+				getScopedTerminalManager: async () =>
+					({ ...f.manager, startTaskSession: terminalStart }) as unknown as TerminalSessionManager,
+				getScopedAcpTaskSessionService: async () =>
+					({ ...f.acp, startTaskSession: acpStart }) as unknown as AcpTaskSessionService,
+				resolveInteractiveShellCommand: vi.fn(),
+				runCommand: vi.fn(),
+				getUpdateStatus: vi.fn(),
+				runUpdateNow: vi.fn(),
+			});
+			if (scenario === "retry") {
+				f.startTaskSession.mockResolvedValueOnce({
+					ok: false,
+					summary: null,
+					error: "Backlog 必须通过 taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress。",
+				});
+			}
+			f.startTaskSession.mockImplementation(async (scope, input, context) => {
+				expect(await api.startTaskSession(scope, input)).toMatchObject({
+					ok: false,
+					error: expect.stringContaining("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress"),
+				});
+				return await api.startTaskSession(scope, input, undefined, undefined, context);
+			});
+			await coordinator.request(f.scope, handoverRequest);
+			await coordinator.sweep();
+			if (scenario === "retry") {
+				const failed = (await coordinator.getStatus(f.scope, request)).record;
+				expect(failed?.status).toBe("failed");
+				await coordinator.retry(f.scope, request);
+				await coordinator.sweep();
+				expect((await coordinator.getStatus(f.scope, request)).record?.targetTaskConversationSessionId).toBe(
+					failed?.targetTaskConversationSessionId,
+				);
+			}
+			await coordinator.sweep();
+			const status = (await coordinator.getStatus(f.scope, request)).record;
+			if (scenario === "stop_at_spawn" || scenario === "binding_changed_at_spawn") {
+				expect(status).toMatchObject({
+					status: "failed",
+					errorMessage: expect.stringMatching(/已停止|已 Stop|已改变/),
+				});
+				expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
+				return;
+			}
+			expect(status?.status, status?.errorMessage ?? undefined).toBe("awaiting_user_message");
+			expect(terminalStart).toHaveBeenCalledTimes(peer ? 0 : 1);
+			expect(acpStart).toHaveBeenCalledTimes(peer ? 1 : 0);
+			expect(peer ? acpStart : terminalStart).toHaveBeenCalledWith(
+				expect.objectContaining({
+					prompt: "",
+					resumePriorAgentConversationWithoutResendingPrompt: Boolean(peer),
+				}),
+				...(peer ? [] : [expect.anything()]),
+			);
+			expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
+			assert(status);
+			const reopening = scenario === "former_main_reopens";
+			const resumeTargetId =
+				scenario === "former_main_resumes" || reopening ? f.source.taskId : status.targetTaskConversationSessionId;
+			f.liveProcessSessionIds.delete(resumeTargetId);
+			if (scenario === "report_unknown" || scenario === "former_main_resumes" || reopening) {
+				await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => {
+					const board = reopening ? moveTaskToColumn(state.board, f.source.taskId, "review").board : state.board;
+					return {
+						board: {
+							...board,
+							columns: board.columns.map((column) => ({
+								...column,
+								cards: column.cards.map((card) => ({
+									...card,
+									taskClosureSummary: reopening
+										? taskClosureRecordSchema.parse({
+												closureRequestId: globalThis.crypto.randomUUID(),
+												taskIdentity: {
+													workspaceId: f.scope.workspaceId,
+													taskId: card.id,
+													taskIncarnationCreatedAtEpochMs: card.createdAt,
+												},
+												details: { outcome: "closure_outcome_unspecified" },
+												recordedAtEpochMs: Date.now(),
+												actor: {},
+												eventKind: "closed",
+												previousClosureRequestId: null,
+												isCurrentlyClosed: true,
+												archiveManifest: {
+													archiveDirectory: "",
+													headCommit: null,
+													persistentHeadReference: null,
+													verifiedAtEpochMs: null,
+													availability: "historical_artifacts_unavailable",
+													preservedFileCount: 0,
+													selectedArtifactRelativePaths: [],
+												},
+											})
+										: undefined,
+									mainTaskConversationSessionId: resumeTargetId,
+									taskMainSessionHandover: {
+										...status,
+										status:
+											scenario === "report_unknown"
+												? ("failed" as const)
+												: reopening
+													? ("awaiting_user_message" as const)
+													: ("completed" as const),
+										targetTaskConversationSessionId: resumeTargetId,
+									},
+								})),
+							})),
+						},
+						value: null,
+					};
+				});
+			}
+			const beforeResume = vi.fn(async () => {});
+			const resumeRequest = {
+				taskId: f.source.taskId,
+				prompt: "原始需求",
+				baseRef: "main",
+				resumeFromTrash: reopening,
+			};
+			const explicitlyStopped = scenario === "explicit_stop_resume" || reopening;
+			const stopStore = createTaskConversationSessionOperationStore();
+			if (explicitlyStopped) {
+				await coordinator.pauseForExplicitStop(f.scope.workspaceId, resumeTargetId);
+				await stopStore.recordExplicitStopMarkers(f.scope, [f.source.taskId, resumeTargetId]);
+				expect((await coordinator.getStatus(f.scope, request)).record?.automaticRecovery?.classification).toBe(
+					"execution_prohibited",
+				);
+				expect(await api.startTaskSession(f.scope, resumeRequest, beforeResume)).toMatchObject({
+					ok: false,
+					error: expect.stringContaining("Backlog"),
+				});
+			}
+			let closureOperationId: string | undefined;
+			if (reopening) {
+				const reopened = (await loadWorkspaceState(f.scope.workspacePath)).board.columns
+					.flatMap((column) => column.cards)
+					.find((entry) => entry.id === f.source.taskId);
+				assert(reopened?.taskClosureSummary);
+				const closure = reopened.taskClosureSummary;
+				closureOperationId = globalThis.crypto.randomUUID();
+				const intent = TASK_MUTATION_INTENT_FOR_TEST_FIXTURE;
+				const operationRequest = { taskId: f.source.taskId, reopeningRequestId: closureOperationId };
+				await writeTaskClosureOperation({
+					schemaVersion: 1,
+					taskIdentity: closure.taskIdentity,
+					workspacePath: f.scope.workspacePath,
+					sourceWorktreePath: null,
+					sourceBoardColumnId: "trash",
+					sourceTaskUpdatedAtEpochMs: reopened.updatedAt,
+					request: { taskId: f.source.taskId },
+					intent,
+					progress: {
+						closureRequestId: closureOperationId,
+						phase: "cancelled",
+						lastError: null,
+						attemptCount: 0,
+						nextRetryAtEpochMs: null,
+						recoveryCondition: null,
+					},
+					archiveManifest: closure.archiveManifest,
+					closureRecord: closure,
+					lastAttemptRuntimeInstanceId: null,
+					lastRecoveryProbeFingerprint: null,
+					reopening: {
+						request: operationRequest,
+						reopeningRequestId: closureOperationId,
+						intent,
+						phase: "resuming_session",
+						sourceTaskUpdatedAtEpochMs: reopened.updatedAt,
+						startedAtEpochMs: reopened.updatedAt,
+						lastError: null,
+					},
+				});
+				expect(
+					await api.startTaskSession(f.scope, resumeRequest, beforeResume, undefined, {
+						kind: "reopen_from_done",
+						closureOperationId,
+					}),
+				).toMatchObject({ ok: false });
+				expect(
+					await stopStore.clearExplicitStopMarkersIfObservationUnchanged(
+						f.scope,
+						[f.source.taskId, resumeTargetId],
+						await stopStore.observeExplicitStopMarkerVersion(f.scope),
+					),
+				).toBe(true);
+			}
+			const resume = await api.startTaskSession(
+				f.scope,
+				resumeRequest,
+				beforeResume,
+				undefined,
+				closureOperationId
+					? { kind: "reopen_from_done", closureOperationId }
+					: explicitlyStopped
+						? { kind: "explicit_resume" }
+						: undefined,
+			);
+			expect(resume).toMatchObject({ ok: true, summary: { taskId: resumeTargetId } });
+			expect(beforeResume).toHaveBeenCalledOnce();
+			expect(peer ? acpStart : terminalStart).toHaveBeenCalledTimes(2);
+			if (reopening)
+				expect(terminalStart.mock.lastCall?.[0]).toMatchObject({
+					taskId: f.source.taskId,
+					resumeFromTrash: true,
+					prompt: "",
+				});
+			expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
+			if (explicitlyStopped)
+				expect((await stopStore.read(f.scope)).explicitlyStoppedSessionIds).not.toContain(resumeTargetId);
+			expect(await readBacklogTaskStartReadinessOperation(f.scope.workspaceId, f.source.taskId, 1)).toMatchObject({
+				review: { phase: "waiting_for_evidence" },
+				startRequested: true,
+			});
+		}),
+	);
 
 	const maintainedHandoverAgentIds = ["claude", "codex", "cursor", "droid", "kiro", "kimi", "omp"] as const;
 	it("状态补证与校正在浏览器关闭时仍落盘，历史活动与回合不变，所有输入门禁读取同一分类", async () =>

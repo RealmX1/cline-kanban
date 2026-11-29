@@ -217,6 +217,7 @@ export const runtimeAgentIdSchema = z.enum([
 	// JSON-RPC over stdio）与 `omp acp` 通话，会话状态由结构化 SessionUpdate 驱动而非刮 TUI。
 	// 见 src/acp-client-session/。
 	"omp",
+	"antigravity",
 ]);
 export type RuntimeAgentId = z.infer<typeof runtimeAgentIdSchema>;
 // 哪些 terminal agent 有「模型选择器」这条通道：Kanban 能探测出它的模型目录、并在启动时把选中的
@@ -238,7 +239,7 @@ export type RuntimeTaskAgentSessionInitializationReuseMode = z.infer<
 >;
 // 本任务重启寻址与历史播种分开：Kimi / OMP 支持前者，不因此开放历史选择器。
 export const runtimeObservedAgentNativeConversationSessionResumeAddressingSchema = z.object({
-	sourceAgentId: z.enum(["claude", "codex", "cursor", "kimi", "omp"]),
+	sourceAgentId: z.enum(["claude", "codex", "cursor", "kimi", "omp", "antigravity"]),
 	sourceSessionId: z
 		.string()
 		.trim()
