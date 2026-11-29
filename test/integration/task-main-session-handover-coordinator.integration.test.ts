@@ -42,11 +42,15 @@ import {
 } from "../../src/server/task-main-session-handover-coordinator";
 import type { prepareTaskMainSessionHandoverTranscriptNativeFork } from "../../src/server/task-main-session-handover-native-fork";
 import type { queryCodexMainSessionHandoverReportAcceptance } from "../../src/server/task-main-session-handover-report-acceptance";
-import type { TaskMainSessionHandoverStartContext } from "../../src/server/task-main-session-handover-start-eligibility";
+import {
+	MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED,
+	type TaskMainSessionHandoverStartContext,
+} from "../../src/server/task-main-session-handover-start-eligibility";
 import { captureTaskMainSessionHandoverReportNativeIdentity } from "../../src/state/capture-task-main-session-handover-report-native-identity";
 import { completeTaskMainSessionHandoverAfterUserMessage } from "../../src/state/complete-task-main-session-handover-after-user-message";
 import { confirmTaskMainSessionHandoverInputAfterCorrelatedProcessingHooks } from "../../src/state/confirm-task-main-session-handover-input-after-correlated-processing-hooks";
 import { persistCodexNativeDirectInputReadinessReconciliation } from "../../src/state/persist-codex-native-direct-input-readiness-reconciliation";
+import type { RecoverableHookReviewLifecycleEventDeliveries } from "../../src/state/recoverable-hook-review-lifecycle-event-deliveries";
 import {
 	loadWorkspaceContext,
 	loadWorkspaceState,
@@ -219,6 +223,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 		const serializer = createTaskCardActionPerTaskCommandSerializer();
 		const beforeLoadingScopedRuntimeConfig = vi.fn(async () => {});
 		const broadcastState = vi.fn(async () => {});
+		const hasConfirmedTurnCompletion = vi.fn<
+			RecoverableHookReviewLifecycleEventDeliveries["hasConfirmedTurnCompletion"]
+		>(async () => false);
 		let recoveryClock = Date.now();
 		const queryReportAcceptance = vi.fn(
 			async (input: Parameters<typeof queryCodexMainSessionHandoverReportAcceptance>[0]) => input.probe,
@@ -270,6 +277,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 					await beforeLoadingScopedRuntimeConfig();
 					return { agentAutonomousModeEnabled };
 				},
+				hasConfirmedTurnCompletion,
 				startTaskSession,
 				sendTaskChatMessage,
 				serializer,
@@ -300,6 +308,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			coordinators,
 			beforeLoadingScopedRuntimeConfig,
 			broadcastState,
+			hasConfirmedTurnCompletion,
 			queryReportAcceptance,
 			prepareNativeFork,
 			prepareRecoveryNativeFork,
@@ -469,6 +478,80 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 					await coordinator.sweep();
 					expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
 				}
+			}),
+	);
+
+	it.each(["retry", "stop_during_probe"] as const)(
+		"原 Backlog 执行代次已更换时核验旧交接重试（%s）",
+		async (scenario) =>
+			fixture(async (f) => {
+				const coordinator = f.create();
+				f.startTaskSession.mockResolvedValueOnce({ ok: false, summary: null, error: "模拟旧运行时中断" });
+				await coordinator.request(f.scope, request);
+				await coordinator.sweep();
+				await persistPendingBacklogStart(f, true);
+				const operation = await readBacklogTaskStartReadinessOperation(f.scope.workspaceId, f.source.taskId, 1);
+				assert(operation?.launchingSessionSnapshot);
+				const source = {
+					...f.live[f.source.taskId],
+					runtimeSessionIncarnationId: globalThis.crypto.randomUUID(),
+				};
+				f.live[source.taskId] = source;
+				await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+					board: state.board,
+					sessions: { ...state.sessions, [source.taskId]: source },
+					value: null,
+				}));
+				await coordinator.retry(f.scope, request);
+				await coordinator.sweep();
+				expect((await coordinator.getStatus(f.scope, request)).record).toMatchObject({
+					status: "failed",
+					automaticRecovery: {
+						classification: "execution_prohibited",
+						reason: MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED,
+					},
+				});
+				await expect(coordinator.retry(f.scope, request)).rejects.toThrow(
+					MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED,
+				);
+				f.hasConfirmedTurnCompletion.mockResolvedValue(true);
+				expect((await coordinator.getStatus(f.scope, request)).recoveryAvailability).toMatchObject({
+					canRetryUndeliveredReport: true,
+					canRecreateAgentSession: false,
+					blockReason: "已核对原启动，可重试原交接。",
+				});
+				if (scenario === "stop_during_probe")
+					f.hasConfirmedTurnCompletion.mockImplementationOnce(async () => {
+						await coordinator.pauseForExplicitStop(f.scope.workspaceId, source.taskId);
+						return true;
+					});
+				await coordinator.retry(f.scope, request);
+				await coordinator.sweep();
+				if (scenario === "stop_during_probe") {
+					expect((await coordinator.getStatus(f.scope, request)).record).toMatchObject({
+						status: "failed",
+						automaticRecovery: { evidenceFingerprint: "explicit-user-stop" },
+					});
+					expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
+					return;
+				}
+				await coordinator.sweep();
+				expect((await coordinator.getStatus(f.scope, request)).record).toMatchObject({
+					status: "awaiting_user_message",
+					verifiedBacklogLaunchOperationId: operation.review.operationId,
+				});
+				expect(f.hasConfirmedTurnCompletion).toHaveBeenLastCalledWith({
+					workspaceId: f.scope.workspaceId,
+					taskIncarnationCreatedAtEpochMs: 1,
+					taskConversationSessionId: source.taskId,
+					runtimeSessionIncarnationId: operation.launchingSessionSnapshot.runtimeSessionIncarnationId,
+					agentId: "claude",
+					capturedAtOrAfterEpochMs: 1,
+				});
+				expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
+				expect(await readBacklogTaskStartReadinessOperation(f.scope.workspaceId, source.taskId, 1)).toEqual(
+					operation,
+				);
 			}),
 	);
 

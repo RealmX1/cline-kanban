@@ -103,6 +103,42 @@ describe("生命周期事件的持久受理与恢复对账", () => {
 		});
 	});
 	afterEach(async () => rm(directory, { recursive: true, force: true }));
+	it.each([false, true])("只认原执行代次已应用的回合完成回执（请求带原生身份=%s）", async (withNativeIdentity) => {
+		const service = createService();
+		const evidence = {
+			workspaceId: "project",
+			taskIncarnationCreatedAtEpochMs: 100,
+			taskConversationSessionId: "task",
+			runtimeSessionIncarnationId: runtimeIncarnation,
+			agentId: "claude" as const,
+			capturedAtOrAfterEpochMs: 1_000,
+		};
+		const captured = {
+			...request(),
+			agentNativeConversationSessionIdentity: withNativeIdentity
+				? (target.summary?.agentNativeConversationSessionIdentity ?? undefined)
+				: undefined,
+		};
+		await service.ingest(captured, async () => {
+			throw new Error("暂不能应用原回合");
+		});
+		expect(await service.hasConfirmedTurnCompletion(evidence)).toBe(false);
+		now += 15_000;
+		target.recoveryEvidenceFingerprint = "dependencies-ready";
+		await service.reconcileWorkspace("project", application);
+		const restarted = createService();
+		expect(await restarted.hasConfirmedTurnCompletion(evidence)).toBe(true);
+		for (const unrelated of [
+			{ taskConversationSessionId: "peer" },
+			{ taskIncarnationCreatedAtEpochMs: 101 },
+			{ runtimeSessionIncarnationId: randomUUID() },
+			{ capturedAtOrAfterEpochMs: 2_001 },
+		]) {
+			expect(await restarted.hasConfirmedTurnCompletion({ ...evidence, ...unrelated })).toBe(false);
+		}
+		if (withNativeIdentity)
+			expect(await restarted.hasConfirmedTurnCompletion({ ...evidence, agentId: "codex" })).toBe(false);
+	});
 	it("三次 EIO 后条目仍在，重启不重置预算，证据变化后自动恢复", async () => {
 		application.mockRejectedValue(Object.assign(new Error("EIO"), { code: "EIO" }));
 		const first = createService();

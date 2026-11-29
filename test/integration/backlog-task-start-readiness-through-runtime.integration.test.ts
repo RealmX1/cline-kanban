@@ -408,9 +408,11 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		expect((await launch()).agentSessionStartOutcome).toBe("agent_session_started");
 		expect((await launch()).agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
 		expect(h.launches).toHaveLength(1);
-		expect(
-			(await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt))?.review.phase,
-		).toBe("waiting_for_evidence");
+		const operation = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		expect(operation).toMatchObject({
+			review: { phase: "waiting_for_evidence" },
+			agentProcessLaunchConfirmedAtEpochMs: expect.any(Number),
+		});
 	});
 
 	it("Codex 摘要缺少启动正文摘要时，仅沿原启动代次核对原生回执", async () => {
