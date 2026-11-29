@@ -8,6 +8,7 @@ import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "../../../src/cor
 import { resolveCreationStartupSettings } from "../../../src/core/creation-startup-settings";
 import { renderTaskInitialPromptAuthoringAndStartupSettingsGuidance } from "../../../src/core/task-initial-prompt-authoring-and-startup-settings-guidance";
 import type * as TaskSessionStartDiagnosticsModule from "../../../src/diagnostics/task-session-start-diagnostics-logger";
+import { readSystemPromptSettings, saveSystemPromptSetting } from "../../../src/prompts/agent-system-prompt-settings";
 import {
 	KANBAN_CLAUDE_CODE_TERMINAL_RENDERING_MODE_ENV_VAR,
 	prepareAgentLaunch,
@@ -3665,4 +3666,463 @@ it("Cline CLI adapter 在任何文件写入前明确拒绝退役身份", async (
 			prompt: "不会执行",
 		}),
 	).rejects.toThrow("Cline agent 已退役");
+});
+
+describe("session system prompt settings", () => {
+	it("updates independent layers under the same file lock and detects an overlapping edit", async () => {
+		setupTempHome();
+		await Promise.all([
+			saveSystemPromptSetting({ harness: "claude", layer: "extraAppend", expectedValue: null, value: "Extra" }),
+			saveSystemPromptSetting({ harness: "claude", layer: "taskGuidance", expectedValue: null, value: "Guidance" }),
+		]);
+		await expect(
+			saveSystemPromptSetting({
+				harness: "claude",
+				layer: "extraAppend",
+				expectedValue: null,
+				value: "Stale",
+			}),
+		).rejects.toThrow("其他窗口");
+		expect(await readSystemPromptSettings("claude")).toMatchObject({
+			revision: 2,
+			extraAppend: "Extra",
+			taskGuidance: "Guidance",
+		});
+		expect(await readSystemPromptSettings("codex")).toMatchObject({
+			revision: 0,
+			extraAppend: null,
+			taskGuidance: null,
+		});
+	});
+
+	it("combines the three Claude layers, replays the source settings and leaves snapshot mode to Claude", async () => {
+		const cwd = setupTempHome();
+		const input = { agentId: "claude" as const, cwd, taskId: "task", args: [], prompt: "" };
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "Original base",
+		});
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "Original append",
+		});
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "taskGuidance",
+			expectedValue: null,
+			value: "Workspace {{taskId}}",
+		});
+		const first = await prepareAgentLaunch(input);
+		expect(first.args).toEqual(
+			expect.arrayContaining([
+				"--system-prompt",
+				"Original base",
+				"--append-system-prompt",
+				"Workspace task\n\nOriginal append",
+			]),
+		);
+		expect(first.args).not.toContain("--system-prompt-snapshot");
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "nativeBase",
+			expectedValue: "Original base",
+			value: "New base",
+		});
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "extraAppend",
+			expectedValue: "Original append",
+			value: "New append",
+		});
+		const resumed = await prepareAgentLaunch({
+			...input,
+			resumeFromTrash: true,
+			priorTaskSessionSummary: {
+				agentId: "claude",
+				sessionSystemPromptSnapshot: first.sessionSystemPromptSnapshot,
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(resumed.args).toContain("Original base");
+		expect(resumed.args).toContain("Workspace task\n\nOriginal append");
+		expect(resumed.args).not.toContain("New base");
+		const legacy = await prepareAgentLaunch({ ...input, resumeFromTrash: true });
+		expect(legacy.args).not.toContain("--system-prompt");
+		expect(legacy.args.join(" ")).not.toContain("New append");
+		const fresh = await prepareAgentLaunch(input);
+		expect(fresh.args).toContain("New base");
+		expect(fresh.args).toContain("Workspace task\n\nNew append");
+	});
+
+	it("preserves explicit Claude options independently of their configured counterparts", async () => {
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "Settings base",
+		});
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "Settings append",
+		});
+		const launch = await prepareAgentLaunch({
+			agentId: "claude",
+			cwd,
+			taskId: "task",
+			prompt: "",
+			args: ["--system-prompt-file", "native.md", "--append-system-prompt=Explicit append"],
+		});
+		expect(launch.args).not.toContain("Settings base");
+		expect(launch.args.join(" ")).not.toContain("Settings append");
+		expect(launch.sessionSystemPromptSnapshot).toMatchObject({
+			base: { status: "handed_to_harness", source: "显式参数 --system-prompt-file", text: null },
+			append: { status: "handed_to_harness", text: "Explicit append" },
+		});
+	});
+
+	it("uses Codex native configuration and gives command-line overrides precedence", async () => {
+		const home = setupTempHome();
+		const codeHome = join(home, ".codex");
+		mkdirSync(codeHome);
+		writeFileSync(join(codeHome, "config.toml"), 'developer_instructions = "Native developer"');
+		await saveSystemPromptSetting({
+			harness: "codex",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "Settings base",
+		});
+		await saveSystemPromptSetting({
+			harness: "codex",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "Settings append",
+		});
+		const input = {
+			agentId: "codex" as const,
+			cwd: home,
+			env: { CODEX_HOME: codeHome },
+			taskId: "task",
+			prompt: "",
+			args: [],
+		};
+		const launch = await prepareAgentLaunch(input);
+		expect(
+			readFileSync(JSON.parse(getCodexConfigOverrideValues(launch.args, "model_instructions_file")[0]), "utf8"),
+		).toBe("Settings base");
+		expect(getCodexConfigOverrideValues(launch.args, "developer_instructions")).toEqual([]);
+		expect(launch.sessionSystemPromptSnapshot?.append.text).toBe("Native developer");
+		const explicit = await prepareAgentLaunch({ ...input, args: ["-c", 'model_instructions_file="explicit.md"'] });
+		expect(getCodexConfigOverrideValues(explicit.args, "model_instructions_file")).toEqual(['"explicit.md"']);
+	});
+
+	it("keeps Gemini's fallback tied to a real startup prompt and respects an explicit environment override", async () => {
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({
+			harness: "gemini",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "Add this",
+		});
+		await saveSystemPromptSetting({
+			harness: "gemini",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "Base prompt",
+		});
+		const input = { agentId: "gemini" as const, cwd, taskId: "task", args: [], prompt: "" };
+		const empty = await prepareAgentLaunch(input);
+		expect(empty.args).not.toContain("-i");
+		expect(readFileSync(empty.env.GEMINI_SYSTEM_MD ?? "", "utf8")).toBe("Base prompt");
+		expect(empty.sessionSystemPromptSnapshot?.append.status).toBe("unrecorded");
+		const explicit = await prepareAgentLaunch({
+			...input,
+			env: { GEMINI_SYSTEM_MD: "native.md" },
+			prompt: "User prompt",
+		});
+		expect(explicit.env.GEMINI_SYSTEM_MD).toBeUndefined();
+		expect(explicit.sessionSystemPromptSnapshot?.append).toMatchObject({
+			source: "启动用户消息",
+			status: "handed_to_harness",
+		});
+		expect(explicit.args.join(" ")).toContain("Add this\n\n# Task\nUser prompt");
+	});
+
+	it("hands Kimi a managed agent only on a fresh start and preserves an explicit selection", async () => {
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({
+			harness: "kimi",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "Base prompt",
+		});
+		const input = { agentId: "kimi" as const, cwd, taskId: "task", args: [], prompt: "" };
+		const initial = await prepareAgentLaunch(input);
+		const fileIndex = initial.args.indexOf("--agent-file");
+		expect(fileIndex).toBeGreaterThan(-1);
+		expect(readFileSync(initial.args[fileIndex + 1], "utf8")).toMatch(/---\n\nBase prompt$/);
+		expect((await prepareAgentLaunch({ ...input, resumeFromTrash: true })).args).not.toContain("--agent-file");
+		const explicit = await prepareAgentLaunch({ ...input, args: ["--agent", "reviewer"] });
+		expect(explicit.args).not.toContain("--agent-file");
+		expect(explicit.sessionSystemPromptSnapshot?.base.source).toBe("显式参数 --agent");
+	});
+
+	it("hands OMP both options, leaves the first user message unmodified, and preserves explicit files", async () => {
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({ harness: "omp", layer: "nativeBase", expectedValue: null, value: "OMP base" });
+		await saveSystemPromptSetting({ harness: "omp", layer: "extraAppend", expectedValue: null, value: "OMP append" });
+		const input = { agentId: "omp" as const, cwd, taskId: "task", args: [], prompt: "User prompt" };
+		const launch = await prepareAgentLaunch(input);
+		expect(readFileSync(launch.args[launch.args.indexOf("--system-prompt") + 1], "utf8")).toBe("OMP base");
+		expect(readFileSync(launch.args[launch.args.indexOf("--append-system-prompt") + 1], "utf8")).toContain(
+			"OMP append",
+		);
+		expect(launch.args.at(-1)).toBe("User prompt");
+		mkdirSync(join(cwd, ".omp"));
+		writeFileSync(join(cwd, ".omp", "SYSTEM.md"), "Local base");
+		const explicit = await prepareAgentLaunch(input);
+		expect(explicit.args).not.toContain("--system-prompt");
+		expect(explicit.sessionSystemPromptSnapshot?.base.source).toContain("SYSTEM.md");
+	});
+
+	it("applies OpenCode's selected-agent setting while preserving explicit configuration", async () => {
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({
+			harness: "opencode",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "OpenCode base",
+		});
+		const input = {
+			agentId: "opencode" as const,
+			binary: process.execPath,
+			cwd,
+			taskId: "task",
+			args: ["--agent=plan"],
+			prompt: "",
+		};
+		const launch = await prepareAgentLaunch(input);
+		expect(JSON.parse(launch.env.OPENCODE_CONFIG_CONTENT ?? "{}")).toMatchObject({
+			agents: { plan: { system: "OpenCode base" } },
+		});
+		writeFileSync(join(cwd, "opencode.jsonc"), '{ "agents": { "plan": { "system": "Explicit", }, }, }');
+		const explicit = await prepareAgentLaunch(input);
+		expect(explicit.env.OPENCODE_CONFIG_CONTENT).toBeUndefined();
+		expect(explicit.sessionSystemPromptSnapshot?.base.source).toContain("opencode.jsonc");
+	});
+});
+
+describe("system prompt conflict and delivery evidence regressions", () => {
+	it("uses the resumed task's prompt before its original creation seed", async () => {
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({ harness: "claude", layer: "nativeBase", expectedValue: null, value: "Own base" });
+		const input = { agentId: "claude" as const, taskId: "child", cwd, args: [], prompt: "" };
+		const original = await prepareAgentLaunch(input);
+		const resumed = await prepareAgentLaunch({
+			...input,
+			resumeFromTrash: true,
+			taskAgentSessionInitialization: {
+				sourceAgentId: "claude",
+				sourceSessionId: "11111111-2222-4333-8444-555555555555",
+				sourceSessionReuseMode: "fork_existing_session",
+			},
+			priorTaskSessionSummary: {
+				agentId: "claude",
+				sessionSystemPromptSnapshot: original.sessionSystemPromptSnapshot,
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(resumed.args).toEqual(expect.arrayContaining(["--continue", "--system-prompt", "Own base"]));
+		expect(resumed.args).not.toContain("--resume");
+	});
+
+	it("reads new Gemini settings when launch ignores a seed and a legacy Codex parent ID", async () => {
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({
+			harness: "gemini",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "New Gemini base",
+		});
+		const launch = await prepareAgentLaunch({
+			agentId: "gemini",
+			taskId: "fresh",
+			cwd,
+			args: [],
+			prompt: "",
+			parentSessionId: "ignored-parent",
+			taskAgentSessionInitialization: {
+				sourceAgentId: "codex",
+				sourceSessionId: "11111111-2222-4333-8444-555555555555",
+				sourceSessionReuseMode: "fork_existing_session",
+			},
+		});
+		expect(launch.sessionSystemPromptSnapshot?.base.text).toBe("New Gemini base");
+	});
+
+	it("takes the Claude fork's source snapshot when a boolean selector precedes the native ID", async () => {
+		const cwd = setupTempHome();
+		const nativeSessionId = "11111111-2222-4333-8444-555555555555";
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "Source base",
+		});
+		const input = { agentId: "claude" as const, taskId: "forked", cwd, args: [], prompt: "" };
+		const original = await prepareAgentLaunch(input);
+		const launch = await prepareAgentLaunch({
+			...input,
+			args: ["--fork-session", "--resume", nativeSessionId],
+			priorTaskSessionSummary: {
+				agentId: "claude",
+				agentNativeConversationSessionIdentity: { sourceAgentId: "claude", nativeSessionId },
+				sessionSystemPromptSnapshot: original.sessionSystemPromptSnapshot,
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(launch.args).toEqual(expect.arrayContaining(["--system-prompt", "Source base"]));
+	});
+
+	it.each([["-c"], ["-s", "ses_4f2a1c"]])("retains OpenCode history with %s", async (...args) => {
+		// The code has no live OpenCode dependency. Node is enough for the version/configuration probe.
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({
+			harness: "opencode",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "New guidance",
+		});
+		const launch = await prepareAgentLaunch({
+			agentId: "opencode",
+			binary: process.execPath,
+			taskId: "resumed",
+			cwd,
+			args,
+			prompt: "",
+		});
+		expect(launch.sessionSystemPromptSnapshot?.extraAppend).toBeNull();
+	});
+
+	it("keeps trusted Codex project configuration and honors native spacing in -c overrides", async () => {
+		const cwd = setupTempHome();
+		const codeHome = join(cwd, "user-codex");
+		mkdirSync(codeHome);
+		mkdirSync(join(cwd, ".codex"));
+		writeFileSync(join(cwd, "marker"), "");
+		writeFileSync(
+			join(codeHome, "config.toml"),
+			`project_root_markers = ["marker"]\n[projects.${JSON.stringify(realpathSync(cwd))}]\ntrust_level = "trusted"\n`,
+		);
+		writeFileSync(
+			join(cwd, ".codex", "config.toml"),
+			'developer_instructions = "Project append"\nmodel_instructions_file = "project.md"',
+		);
+		await saveSystemPromptSetting({
+			harness: "codex",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "Kanban base",
+		});
+		await saveSystemPromptSetting({
+			harness: "codex",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "Kanban append",
+		});
+		const input = {
+			agentId: "codex" as const,
+			taskId: "task",
+			cwd,
+			args: [],
+			prompt: "",
+			env: { CODEX_HOME: codeHome },
+		};
+		const parts = await prepareAgentLaunch(input);
+		expect(parts.sessionSystemPromptSnapshot?.base.source).toContain(".codex/config.toml");
+		expect(parts.sessionSystemPromptSnapshot?.append.text).toBe("Project append");
+		expect(parts.args.join(" ")).not.toContain("Kanban append");
+		expect(parts.args.join(" ")).not.toContain("model_instructions_file");
+		const explicit = await prepareAgentLaunch({ ...input, args: ["-c", 'developer_instructions = "CLI append"'] });
+		expect(explicit.args.filter((argument) => argument.startsWith("developer_instructions"))).toEqual([
+			'developer_instructions = "CLI append"',
+		]);
+		expect(explicit.sessionSystemPromptSnapshot?.append).toMatchObject({
+			source: "-c developer_instructions",
+			text: "CLI append",
+		});
+	});
+
+	it("uses only original OMP history options and respects an environment-selected append file", async () => {
+		const cwd = setupTempHome();
+		await saveSystemPromptSetting({
+			harness: "omp",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "New appendix",
+		});
+		const input = { agentId: "omp" as const, taskId: "task", cwd, prompt: "", args: [] };
+		for (const option of ["-c", "--restore"]) {
+			const launch = await prepareAgentLaunch({ ...input, args: [option] });
+			expect(launch.args).not.toContain("--append-system-prompt");
+			expect(launch.sessionSystemPromptSnapshot?.extraAppend).toBeNull();
+		}
+		const directory = join(cwd, ".omp", "profiles", "work", "agent");
+		mkdirSync(directory, { recursive: true });
+		writeFileSync(join(directory, "APPEND_SYSTEM.md"), "Native text");
+		const explicit = await prepareAgentLaunch({ ...input, env: { OMP_PROFILE: "work" } });
+		expect(explicit.args).not.toContain("--append-system-prompt");
+		expect(explicit.sessionSystemPromptSnapshot?.append.source).toContain("profiles/work/agent/APPEND_SYSTEM.md");
+	});
+
+	it("resets stale startup evidence and labels deferred guidance as pending", async () => {
+		const cwd = setupTempHome();
+		const issued = await prepareAgentLaunch({
+			agentId: "gemini",
+			taskId: "task",
+			cwd,
+			args: [],
+			prompt: "First message",
+		});
+		const resumed = await prepareAgentLaunch({
+			agentId: "gemini",
+			taskId: "task",
+			cwd,
+			args: [],
+			prompt: "",
+			resumeFromTrash: true,
+			priorTaskSessionSummary: {
+				agentId: "gemini",
+				sessionSystemPromptSnapshot: issued.sessionSystemPromptSnapshot,
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(resumed.sessionSystemPromptSnapshot?.append.status).toBe("unrecorded");
+		const deferred = await prepareAgentLaunch({
+			agentId: "kimi",
+			taskId: "task",
+			cwd,
+			args: [],
+			prompt: "First message",
+		});
+		expect(deferred.sessionSystemPromptSnapshot?.append).toMatchObject({
+			status: "awaiting_user_prompt",
+			source: "启动用户消息",
+		});
+	});
+
+	it("rejects templates that could exhaust the launch argument budget after expansion", async () => {
+		setupTempHome();
+		await expect(
+			saveSystemPromptSetting({
+				harness: "claude",
+				layer: "taskGuidance",
+				expectedValue: null,
+				value: "{{workspacePath}}".repeat(20),
+			}),
+		).rejects.toThrow("变量展开后可能超出指导大小限制");
+		expect((await readSystemPromptSettings("claude")).taskGuidance).toBeNull();
+	});
 });

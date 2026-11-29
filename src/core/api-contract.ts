@@ -1,6 +1,7 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
 
 import { z } from "zod";
+import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";
 
 import {
 	backlogTaskCreationRepositoryBaselineSchema,
@@ -1013,6 +1014,7 @@ export const runtimeAgentSessionForkReplayLaunchArgumentsSchema = z.object({
 	sourceAgentId: z.string(),
 	modelArgumentLiteral: z.string().nullable(),
 	appendSystemPromptText: z.string().nullable(),
+	hasUnreplayableSystemPromptOption: z.literal(true).optional(),
 	settingsFilePath: z.string().nullable(),
 	capturedAt: z.number(),
 });
@@ -1716,6 +1718,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// 加性可选：只有已接入的终端 agent（v1 = claude）在建会话时盖章，其余会话与旧盘数据缺它 ⇒ undefined。
 	// 每次新起活体整体替换（同一任务换 agent / 换模型后，旧快照对新会话无意义）。
 	agentSessionForkReplayLaunchArguments: runtimeAgentSessionForkReplayLaunchArgumentsSchema.nullable().optional(),
+	sessionSystemPromptSnapshot: sessionSystemPromptSnapshotSchema.nullable().optional(),
 	// 本代 Codex TUI 独享的原生活动分支控制面；随 summary/adoption record 持久化，换代整体替换。
 	codexNativeSessionControlEndpoint: codexNativeSessionControlEndpointSchema.nullable().optional(),
 	// 仅保存当前状态补证的预算与恢复条件，不代表接受输入或产生对话活动。

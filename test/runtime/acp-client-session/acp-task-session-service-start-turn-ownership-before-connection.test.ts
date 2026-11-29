@@ -155,13 +155,15 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 			buildStartRequest({ workspaceTaskId: "owner-task", taskConversationSessionMetadata: metadata }),
 		);
 		expect(emittedSummaries[0]?.taskConversationSessionMetadata).toEqual(metadata);
-		expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledWith(
-			expect.objectContaining({
-				env: expect.objectContaining({
-					KANBAN_TASK_ID: "owner-task",
-					KANBAN_TASK_CONVERSATION_SESSION_ID: TASK_ID,
+		await vi.waitFor(() =>
+			expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledWith(
+				expect.objectContaining({
+					env: expect.objectContaining({
+						KANBAN_TASK_ID: "owner-task",
+						KANBAN_TASK_CONVERSATION_SESSION_ID: TASK_ID,
+					}),
 				}),
-			}),
+			),
 		);
 		const connection = createIdentityTestConnection("collaboration-native-id");
 		acpClientConnectionRuntimeTestDouble.getConnection.mockReturnValue(connection as never);
@@ -239,6 +241,7 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 		const startedSession = service.startTaskSession(
 			buildStartRequest({ resumePriorAgentConversationWithoutResendingPrompt: true }),
 		);
+		await vi.waitFor(() => expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledOnce());
 		settleAsFailed(new Error("omp was not found on PATH"));
 		await startedSession;
 
@@ -387,10 +390,20 @@ describe("ACP 原生身份恢复", () => {
 		expect(after.runtimeSessionIncarnationId).toBe(before.runtimeSessionIncarnationId);
 		expect(isCurrent()).toBe(true);
 	});
+	it("提示词准备期间停止会话时取消连接启动", async () => {
+		const { service } = startServiceWithSummaryRecorder();
+		const start = service.startTaskSession(buildStartRequest({ prompt: "" }));
+		await service.stopTaskSession(TASK_ID);
+		await start;
+		expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).not.toHaveBeenCalled();
+		expect(service.getSummary(TASK_ID)?.agentNativeConversationSessionIdentity).toBeUndefined();
+	});
+
 	it("停止后才完成的旧连接不能覆盖会话身份", async () => {
 		const { service } = startServiceWithSummaryRecorder();
 		const pending = createPendingTaskConnection();
 		const start = service.startTaskSession(buildStartRequest({ prompt: "" }));
+		await vi.waitFor(() => expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledOnce());
 		const isCurrent =
 			acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0].isRuntimeSessionIncarnationCurrent;
 		expect(isCurrent()).toBe(true);
@@ -418,6 +431,7 @@ describe("ACP 原生身份恢复", () => {
 		const pending = createPendingTaskConnection();
 		const beforeAgentProcessLaunch = vi.fn(async (_summary: RuntimeTaskSessionSummary) => undefined);
 		const originalStart = service.startTaskSession(buildStartRequest({ prompt: "", beforeAgentProcessLaunch }));
+		await vi.waitFor(() => expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledOnce());
 		const launchBoundary =
 			acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0].beforeAgentProcessLaunch;
 		await launchBoundary();

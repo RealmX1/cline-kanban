@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,6 +17,7 @@ vi.mock("../../../src/terminal/kimi-latest-managed-stable-model-selection", () =
 }));
 
 import type { RuntimeAgentId } from "../../../src/core/api-contract";
+import { saveSystemPromptSetting } from "../../../src/prompts/agent-system-prompt-settings";
 import { prepareAgentLaunch } from "../../../src/terminal/agent-session-adapters";
 
 // 带引号与换行：codex 以 JSON 字符串字面量放进 `-c developer_instructions=…`，查验必须认得转义后的形式。
@@ -72,6 +73,25 @@ describe("prepareAgentLaunch hands out the injection receipt commit only when th
 		expect(launch.commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded).toBe(
 			commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded,
 		);
+	});
+
+	it("hands it out when Claude receives the relation text through an append prompt file", async () => {
+		await saveSystemPromptSetting({
+			harness: "claude",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "更多背景".repeat(2000),
+		});
+		const launch = await prepareAgentLaunch(launchInputFor("claude"));
+		const fileOptionIndex = launch.args.indexOf("--append-system-prompt-file");
+		expect(fileOptionIndex).toBeGreaterThanOrEqual(0);
+		expect(readFileSync(launch.args[fileOptionIndex + 1], "utf8")).toContain(
+			RELATION_NEIGHBORHOOD_APPEND_SYSTEM_PROMPT_TEXT,
+		);
+		expect(launch.commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded).toBe(
+			commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded,
+		);
+		expect(commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded).not.toHaveBeenCalled();
 	});
 
 	it("hands it out when codex carries the relation text JSON-escaped in developer_instructions", async () => {

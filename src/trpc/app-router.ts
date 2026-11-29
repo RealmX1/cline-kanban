@@ -7,6 +7,12 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
 import { agentSessionPtyHostDiagnosticsSchema } from "../core/agent-session-pty-host-diagnostics-contract";
+import {
+	systemPromptEditorRequestSchema,
+	systemPromptEditorResponseSchema,
+	systemPromptSaveRequestSchema,
+	systemPromptSettingsSchema,
+} from "../core/agent-system-prompt-contract";
 import type {
 	QueuedTaskPromptDeliveryEntry,
 	RuntimeAddBacklogTaskRequest,
@@ -507,7 +513,12 @@ import {
 	backlogTaskStartReadinessAssessmentRequestSchema,
 	backlogTaskStartReadinessAssessmentResponseSchema,
 } from "../core/backlog-task-start-readiness-contract";
-import { projectWorkspaceStateForBrowser } from "../core/browser-task-session-summary-projection";
+import {
+	projectTaskSessionLaunchDetailsForLocalBrowserAction,
+	projectTaskSessionSummaryForBrowser,
+	projectTaskSessionSummaryForLocalBrowserAction,
+	projectWorkspaceStateForBrowser,
+} from "../core/browser-task-session-summary-projection";
 import {
 	type RuntimeCodexConversationStorageOperationRequest,
 	type RuntimeCodexConversationStorageOperationResponse,
@@ -839,6 +850,11 @@ import {
 	setPersistentKanbanInstanceDisplayName,
 	updatePeerKanbanInstanceAccessLocalSettings,
 } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import {
+	readSystemPromptEditor,
+	SystemPromptEditorTargetUnavailableError,
+} from "../prompts/agent-system-prompt-editor-query";
+import { SystemPromptSettingsConflictError, saveSystemPromptSetting } from "../prompts/agent-system-prompt-settings";
 import { getTaskRvfHistory } from "../rvf-task-review-history/task-rvf-history-query-service";
 import { buildConditionalWorkspaceChangesResponse } from "../server/conditional-workspace-changes";
 import { assertWorkspaceHasNotBeenConsolidated } from "../state/duplicate-project-consolidation-status";
@@ -2230,6 +2246,14 @@ const runtimeApplicationIndependentTaskCreationProcedureRouter = t.router({
 		}),
 });
 
+function projectRuntimeTaskSessionActionResponse<Response extends { summary: RuntimeTaskSessionSummary | null }>(
+	response: Response,
+): Response {
+	return response.summary
+		? { ...response, summary: projectTaskSessionSummaryForLocalBrowserAction(response.summary) }
+		: response;
+}
+
 const runtimeApplicationRuntimeProcedureRouter = t.router({
 	prepareTaskMainSessionHandover: workspaceProcedure
 		.input(taskMainSessionHandoverPrepareRequestSchema)
@@ -2316,7 +2340,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 	// 就实现不了「再按一次再给三个」。
 	setCurrentWorkPhaseGoal: workspaceProcedure
 		.input(runtimeSetCurrentWorkPhaseGoalRequestSchema)
-		.output(runtimeTaskSessionInputResponseSchema)
+		.output(runtimeTaskSessionInputResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(
 			async ({ ctx, input }) =>
 				await ctx.runtimeApi.setCurrentWorkPhaseGoal(
@@ -2328,7 +2352,11 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 
 	recordCurrentTaskProgress: workspaceProcedure
 		.input(runtimeRecordCurrentTaskProgressRequestSchema)
-		.output(runtimeTaskSessionInputResponseSchema.extend({ taskMetadataReviewReminder: z.string() }))
+		.output(
+			runtimeTaskSessionInputResponseSchema
+				.extend({ taskMetadataReviewReminder: z.string() })
+				.transform(projectRuntimeTaskSessionActionResponse),
+		)
 		.mutation(({ ctx, input }) =>
 			ctx.runtimeApi.recordCurrentTaskProgress(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence),
 		),
@@ -2344,7 +2372,11 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		}),
 	lookupTaskConversationSessionCreation: workspaceProcedure
 		.input(runtimeTaskConversationSessionCreateRequestSchema)
-		.output(runtimeTaskConversationSessionCreateResponseSchema.nullable())
+		.output(
+			runtimeTaskConversationSessionCreateResponseSchema
+				.transform(projectRuntimeTaskSessionActionResponse)
+				.nullable(),
+		)
 		.query(({ ctx, input }) => ctx.runtimeApi.lookupTaskConversationSessionCreation(ctx.workspaceScope, input)),
 	previewTaskConversationSession: workspaceProcedure
 		.input(runtimeTaskConversationSessionCreateRequestSchema)
@@ -2354,11 +2386,11 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		),
 	renameTaskConversationSession: workspaceProcedure
 		.input(runtimeTaskConversationSessionRenameRequestSchema)
-		.output(runtimeTaskSessionInputResponseSchema)
+		.output(runtimeTaskSessionInputResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(({ ctx, input }) => ctx.runtimeApi.renameTaskConversationSession(ctx.workspaceScope, input)),
 	createTaskConversationSession: workspaceProcedure
 		.input(runtimeTaskConversationSessionCreateRequestSchema)
-		.output(runtimeTaskConversationSessionCreateResponseSchema)
+		.output(runtimeTaskConversationSessionCreateResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(({ ctx, input }) => {
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			return ctx.runtimeApi.createTaskConversationSession(
@@ -2376,14 +2408,20 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 	listTaskConversationSessions: workspaceProcedure
 		.input(runtimeTaskConversationSessionListRequestSchema)
 		.output(runtimeTaskConversationSessionListResponseSchema)
-		.query(({ ctx, input }) => ctx.runtimeApi.listTaskConversationSessions(ctx.workspaceScope, input)),
+		.query(async ({ ctx, input }) => {
+			const result = await ctx.runtimeApi.listTaskConversationSessions(ctx.workspaceScope, input);
+			return { ...result, sessions: result.sessions.map(projectTaskSessionSummaryForBrowser) };
+		}),
 	getTaskConversationSession: workspaceProcedure
 		.input(runtimeTaskConversationSessionGetRequestSchema)
 		.output(runtimeTaskConversationSessionGetResponseSchema)
-		.query(({ ctx, input }) => ctx.runtimeApi.getTaskConversationSession(ctx.workspaceScope, input)),
+		.query(async ({ ctx, input }) => {
+			const result = await ctx.runtimeApi.getTaskConversationSession(ctx.workspaceScope, input);
+			return { ...result, summary: result.summary && projectTaskSessionSummaryForBrowser(result.summary) };
+		}),
 	resumeTaskConversationSession: workspaceProcedure
 		.input(runtimeTaskConversationSessionResumeRequestSchema)
-		.output(runtimeTaskConversationSessionResumeResponseSchema)
+		.output(runtimeTaskConversationSessionResumeResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(({ ctx, input }) =>
 			ctx.runtimeApi.resumeTaskConversationSession(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence),
 		),
@@ -2395,7 +2433,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		),
 	startTaskSession: workspaceProcedure
 		.input(runtimeTaskSessionStartRequestSchema)
-		.output(runtimeTaskSessionStartResponseSchema)
+		.output(runtimeTaskSessionStartResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			if (
 				!input.taskSessionStartOriginDeclaredByClient ||
@@ -2413,7 +2451,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		}),
 	stopTaskSession: workspaceProcedure
 		.input(runtimeTaskSessionStopRequestSchema)
-		.output(runtimeTaskSessionStopResponseSchema)
+		.output(runtimeTaskSessionStopResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.stopTaskSession(ctx.workspaceScope, input);
 		}),
@@ -2421,7 +2459,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 	// 失败时会话停在已停止、如实报错，不回滚也不降级——见响应 schema 的注释。
 	switchAgentSessionTransport: workspaceProcedure
 		.input(runtimeAgentSessionTransportSwitchRequestSchema)
-		.output(runtimeAgentSessionTransportSwitchResponseSchema)
+		.output(runtimeAgentSessionTransportSwitchResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.switchAgentSessionTransport(
 				ctx.workspaceScope,
@@ -2431,7 +2469,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		}),
 	transitionTaskToReview: workspaceProcedure
 		.input(runtimeTaskSessionTransitionToReviewRequestSchema)
-		.output(runtimeTaskSessionTransitionToReviewResponseSchema)
+		.output(runtimeTaskSessionTransitionToReviewResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.transitionTaskToReview(ctx.workspaceScope, input);
 		}),
@@ -2499,13 +2537,21 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		}),
 	parkTaskAwaitingDispatchedBackgroundWork: workspaceProcedure
 		.input(runtimeTaskParkAwaitingDispatchedBackgroundWorkRequestSchema)
-		.output(runtimeTaskParkAwaitingDispatchedBackgroundWorkResponseSchema)
+		.output(
+			runtimeTaskParkAwaitingDispatchedBackgroundWorkResponseSchema.transform(
+				projectRuntimeTaskSessionActionResponse,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.parkTaskAwaitingDispatchedBackgroundWork(ctx.workspaceScope, input);
 		}),
 	unparkTaskAwaitingDispatchedBackgroundWork: workspaceProcedure
 		.input(runtimeTaskUnparkAwaitingDispatchedBackgroundWorkRequestSchema)
-		.output(runtimeTaskUnparkAwaitingDispatchedBackgroundWorkResponseSchema)
+		.output(
+			runtimeTaskUnparkAwaitingDispatchedBackgroundWorkResponseSchema.transform(
+				projectRuntimeTaskSessionActionResponse,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.unparkTaskAwaitingDispatchedBackgroundWork(ctx.workspaceScope, input);
 		}),
@@ -2517,7 +2563,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		}),
 	refreshTaskTerminal: workspaceProcedure
 		.input(runtimeTaskTerminalRefreshRequestSchema)
-		.output(runtimeTaskTerminalRefreshResponseSchema)
+		.output(runtimeTaskTerminalRefreshResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			if (
 				!input.taskSessionStartOriginDeclaredByClient ||
@@ -2528,7 +2574,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		}),
 	sendTaskSessionInput: workspaceProcedure
 		.input(runtimeTaskSessionInputRequestSchema)
-		.output(runtimeTaskSessionInputResponseSchema)
+		.output(runtimeTaskSessionInputResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.sendTaskSessionInput(ctx.workspaceScope, input);
 		}),
@@ -2560,7 +2606,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.query(({ ctx, input }) => ctx.runtimeApi.getTaskMainSessionPlan(ctx.workspaceScope, input)),
 	sendTaskChatMessage: workspaceProcedure
 		.input(runtimeTaskChatSendRequestSchema)
-		.output(runtimeTaskChatSendResponseSchema)
+		.output(runtimeTaskChatSendResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			let request = input;
@@ -2723,13 +2769,13 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		),
 	abortTaskChatTurn: workspaceProcedure
 		.input(runtimeTaskChatAbortRequestSchema)
-		.output(runtimeTaskChatAbortResponseSchema)
+		.output(runtimeTaskChatAbortResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.abortTaskChatTurn(ctx.workspaceScope, input);
 		}),
 	cancelTaskChatTurn: workspaceProcedure
 		.input(runtimeTaskChatCancelRequestSchema)
-		.output(runtimeTaskChatCancelResponseSchema)
+		.output(runtimeTaskChatCancelResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.runtimeApi.cancelTaskChatTurn(ctx.workspaceScope, input);
 		}),
@@ -3086,7 +3132,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 
 	applyTaskStickerEntryMutation: workspaceProcedure
 		.input(runtimeTaskCardActionApplyTaskStickerEntryMutationRequestSchema)
-		.output(runtimeTaskCardActionApplyTaskStickerEntryMutationResponseSchema)
+		.output(
+			runtimeTaskCardActionApplyTaskStickerEntryMutationResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(({ ctx, input }) =>
 			ctx.taskCardActionApi.applyTaskStickerEntryMutation(
 				ctx.workspaceScope,
@@ -3119,13 +3169,21 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		}),
 	readTaskCardWithBoardColumn: workspaceProcedure
 		.input(runtimeTaskCardActionReadTaskCardWithBoardColumnRequestSchema)
-		.output(runtimeTaskCardActionReadTaskCardWithBoardColumnResponseSchema)
+		.output(
+			runtimeTaskCardActionReadTaskCardWithBoardColumnResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.query(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.readTaskCardWithBoardColumn(ctx.workspaceScope, input);
 		}),
 	startTaskCardAgentSessionMovingItIntoInProgress: workspaceProcedure
 		.input(runtimeTaskCardActionStartAgentSessionRequestSchema)
-		.output(runtimeTaskCardActionStartAgentSessionResponseSchema)
+		.output(
+			runtimeTaskCardActionStartAgentSessionResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.startTaskCardAgentSessionMovingItIntoInProgress(
 				ctx.workspaceScope,
@@ -3149,7 +3207,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		.query(({ ctx, input }) => ctx.taskCardActionApi.readBacklogTaskStartReadinessReport(ctx.workspaceScope, input)),
 	moveTaskCardIntoReviewByHandingTurnToUser: workspaceProcedure
 		.input(runtimeTaskCardActionMoveIntoReviewRequestSchema)
-		.output(runtimeTaskCardActionMoveIntoReviewResponseSchema)
+		.output(
+			runtimeTaskCardActionMoveIntoReviewResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.moveTaskCardIntoReviewByHandingTurnToUser(
 				ctx.workspaceScope,
@@ -3159,7 +3221,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		}),
 	moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffects: workspaceProcedure
 		.input(runtimeTaskCardActionMoveBetweenNonTrashColumnsRequestSchema)
-		.output(runtimeTaskCardActionMoveBetweenNonTrashColumnsResponseSchema)
+		.output(
+			runtimeTaskCardActionMoveBetweenNonTrashColumnsResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffects(
 				ctx.workspaceScope,
@@ -3169,7 +3235,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		}),
 	moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree: workspaceProcedure
 		.input(runtimeTaskCardActionMoveIntoDoneRequestSchema)
-		.output(runtimeTaskCardActionMoveIntoDoneResponseSchema)
+		.output(
+			runtimeTaskCardActionMoveIntoDoneResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree(
 				ctx.workspaceScope,
@@ -3179,7 +3249,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		}),
 	restoreTaskCardFromDoneIntoReviewResumingAgentSession: workspaceProcedure
 		.input(runtimeTaskCardActionRestoreFromDoneRequestSchema)
-		.output(runtimeTaskCardActionRestoreFromDoneResponseSchema)
+		.output(
+			runtimeTaskCardActionRestoreFromDoneResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.restoreTaskCardFromDoneIntoReviewResumingAgentSession(
 				ctx.workspaceScope,
@@ -3189,7 +3263,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		}),
 	permanentlyDeleteTaskCardsWithFullResourceCleanup: workspaceProcedure
 		.input(runtimeTaskCardActionPermanentlyDeleteRequestSchema)
-		.output(runtimeTaskCardActionPermanentlyDeleteResponseSchema)
+		.output(
+			runtimeTaskCardActionPermanentlyDeleteResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.permanentlyDeleteTaskCardsWithFullResourceCleanup(
 				ctx.workspaceScope,
@@ -3199,7 +3277,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		}),
 	renameCurrentTask: workspaceProcedure
 		.input(runtimeRenameCurrentTaskRequestSchema)
-		.output(runtimeTaskCardActionUpdateFieldValuesResponseSchema)
+		.output(
+			runtimeTaskCardActionUpdateFieldValuesResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(
 			async ({ ctx, input }) =>
 				await ctx.taskCardActionApi.renameCurrentTask(
@@ -3211,7 +3293,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 
 	updateTaskCardFieldValues: workspaceProcedure
 		.input(runtimeTaskCardActionUpdateFieldValuesRequestSchema)
-		.output(runtimeTaskCardActionUpdateFieldValuesResponseSchema)
+		.output(
+			runtimeTaskCardActionUpdateFieldValuesResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.updateTaskCardFieldValues(
 				ctx.workspaceScope,
@@ -3221,7 +3307,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		}),
 	setTaskCardShelvingStateWithoutSessionSideEffects: workspaceProcedure
 		.input(runtimeTaskCardActionSetShelvingStateRequestSchema)
-		.output(runtimeTaskCardActionSetShelvingStateResponseSchema)
+		.output(
+			runtimeTaskCardActionSetShelvingStateResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(({ ctx, input }) =>
 			ctx.taskCardActionApi.setTaskCardShelvingStateWithoutSessionSideEffects(
 				ctx.workspaceScope,
@@ -3231,7 +3321,11 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 		),
 	setTaskPinboardPinStateOfTaskCard: workspaceProcedure
 		.input(runtimeTaskCardActionSetTaskPinboardPinStateRequestSchema)
-		.output(runtimeTaskCardActionSetTaskPinboardPinStateResponseSchema)
+		.output(
+			runtimeTaskCardActionSetTaskPinboardPinStateResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.taskCardActionApi.setTaskPinboardPinStateOfTaskCard(
 				ctx.workspaceScope,
@@ -4018,7 +4112,47 @@ const runtimeApplicationPeerTaskClaimProcedureRouter = t.router({
 		),
 });
 
+async function readAgentSystemPromptEditorInWorkspace(
+	ctx: RuntimeTrpcContext,
+	input: z.infer<typeof systemPromptEditorRequestSchema>,
+) {
+	try {
+		return await readSystemPromptEditor(input, ctx.requestedWorkspaceId ? ctx.workspaceScope : null);
+	} catch (error) {
+		if (error instanceof SystemPromptEditorTargetUnavailableError)
+			throw new TRPCError({ code: "NOT_FOUND", message: error.message });
+		throw error;
+	}
+}
+
+const runtimeApplicationAgentSystemPromptRouter = t.router({
+	read: localInstanceAdministrationProcedure
+		.input(systemPromptEditorRequestSchema.omit({ draft: true }))
+		.output(systemPromptEditorResponseSchema)
+		.query(({ ctx, input }) => readAgentSystemPromptEditorInWorkspace(ctx, input)),
+	// 预览只读取上下文。长草稿通过 POST body 传输，避免出现在 URL 中或超出 URL 长度限制。
+	preview: localInstanceAdministrationProcedure
+		.input(systemPromptEditorRequestSchema)
+		.output(systemPromptEditorResponseSchema)
+		.mutation(({ ctx, input }) => readAgentSystemPromptEditorInWorkspace(ctx, input)),
+	save: localInstanceAdministrationProcedure
+		.input(systemPromptSaveRequestSchema)
+		.output(systemPromptSettingsSchema)
+		.mutation(async ({ input }) => {
+			if (input.harness === "cursor" && input.layer === "nativeBase" && input.value !== null)
+				throw new TRPCError({ code: "BAD_REQUEST", message: "Cursor CLI 未提供基础系统提示词替换入口。" });
+			try {
+				return await saveSystemPromptSetting(input);
+			} catch (error) {
+				if (error instanceof SystemPromptSettingsConflictError)
+					throw new TRPCError({ code: "CONFLICT", message: error.message });
+				throw error;
+			}
+		}),
+});
+
 type RuntimeAppRouterProcedureRecord = {
+	agentSystemPrompt: typeof runtimeApplicationAgentSystemPromptRouter;
 	globalMarkdownDraft: typeof runtimeApplicationGlobalMarkdownDraftProcedureRouter;
 	taskCommandExecution: typeof runtimeApplicationTaskCommandExecutionProcedureRouter;
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
@@ -4041,6 +4175,7 @@ type RuntimeAppRouterProcedureRecord = {
 	peerTaskClaim: typeof runtimeApplicationPeerTaskClaimProcedureRouter;
 };
 const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
+	agentSystemPrompt: runtimeApplicationAgentSystemPromptRouter,
 	globalMarkdownDraft: runtimeApplicationGlobalMarkdownDraftProcedureRouter,
 	taskCommandExecution: runtimeApplicationTaskCommandExecutionProcedureRouter,
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,

@@ -46,6 +46,7 @@ function readAgentSessionUpdatedAtMs(session: { updatedAt?: unknown }): number {
 }
 
 export interface AcpTaskConnectionStartInput {
+	systemPromptArguments?: readonly string[];
 	modelId?: string;
 	taskId: string;
 	runtimeSessionIncarnationId?: string;
@@ -189,7 +190,7 @@ export class AcpClientConnectionRuntime {
 		const establishedDuringLaunchChecks = this.connectionsByTaskId.get(input.taskId);
 		if (establishedDuringLaunchChecks) return establishedDuringLaunchChecks;
 		this.disposeStartingTaskConnection(input.taskId);
-		const child = spawn(spawnCommand.binary, spawnCommand.args, {
+		const child = spawn(spawnCommand.binary, [...spawnCommand.args, ...(input.systemPromptArguments ?? [])], {
 			cwd: input.cwd,
 			env: { ...process.env, ...input.env, ...spawnCommand.env },
 			stdio: ["pipe", "pipe", "pipe"],
