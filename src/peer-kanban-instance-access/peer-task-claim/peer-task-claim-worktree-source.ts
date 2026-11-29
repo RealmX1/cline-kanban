@@ -19,6 +19,8 @@ export async function resolvePeerTaskClaimWorktreeSource(input: {
 	const transfer = input.card.taskPeerInstanceOwnershipTransfer;
 	if (transfer?.role !== "claimed_from_peer_instance" || transfer.phase !== "awaiting_source_release") return null;
 	const record = await readPeerTaskClaimRecord(transfer.claimId);
+	// 只迁卡片的认领没有 Git 材料：不从认领材料物化（激活前被围栏，激活后按 baseRef 照常新建）。
+	if (record?.manifest && record.manifest.git === null) return null;
 	if (
 		!record?.manifest ||
 		record.target.workspaceId !== input.workspaceId ||
@@ -28,9 +30,9 @@ export async function resolvePeerTaskClaimWorktreeSource(input: {
 		throw new Error("认领记录与卡片不一致，不能从认领材料物化工作树。");
 	return {
 		claimId: record.claimId,
-		headCommit: record.manifest.git.headCommit,
-		indexCommit: record.manifest.git.indexCommit,
-		worktreeCommit: record.manifest.git.worktreeCommit,
-		headBranchName: record.manifest.git.headBranchName,
+		headCommit: record.manifest.git?.headCommit ?? "",
+		indexCommit: record.manifest.git?.indexCommit ?? "",
+		worktreeCommit: record.manifest.git?.worktreeCommit ?? "",
+		headBranchName: record.manifest.git?.headBranchName ?? null,
 	};
 }

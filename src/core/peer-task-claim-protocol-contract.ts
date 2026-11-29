@@ -38,6 +38,8 @@ export const peerTaskReleaseBlockerCodeSchema = z.enum([
 	"live_task_command_executions",
 	// Claude 会话被搬进了 Claude 的后台守护进程，对话在另一份转录里继续。
 	"claude_session_moved_into_background",
+	// 认领方本机加的（不来自所属实例）：只迁卡片的卡，本机仓库解析不了它的 base ref。
+	"card_only_base_ref_missing_on_claiming_instance",
 ]);
 export type PeerTaskReleaseBlockerCode = z.infer<typeof peerTaskReleaseBlockerCodeSchema>;
 
@@ -80,6 +82,12 @@ export const peerTaskReleasePreviewRequestSchema = z
 	.strict();
 export type PeerTaskReleasePreviewRequest = z.infer<typeof peerTaskReleasePreviewRequestSchema>;
 
+// 迁出方式：带工作树的完整迁移，或没有工作树的卡只迁卡片（从未启动、也没有会话的卡；到认领方再建工作树）。
+// 新增于协议之后的取值：认领方只在所属实例的预检声明支持时才在请求里带 card_only（请求是 strict 的，旧版所属实例
+// 不认识这个字段）；不带时所属实例按 git_worktree 处理，没有工作树的卡照旧报阻塞项。
+export const peerTaskReleaseTransferModeSchema = z.enum(["git_worktree", "card_only"]);
+export type PeerTaskReleaseTransferMode = z.infer<typeof peerTaskReleaseTransferModeSchema>;
+
 export const peerTaskReleasePreviewTaskSchema = z.object({
 	taskId: z.string(),
 	found: z.boolean(),
@@ -94,6 +102,10 @@ export const peerTaskReleasePreviewTaskSchema = z.object({
 	headBranchName: z.string().nullable(),
 	// 带权限含义的卡片设置：B 据此决定是否收紧（只收紧、不放宽）。
 	taskAgentPermissionMode: z.string().nullable(),
+	// 旧版所属实例不带：按 git_worktree。
+	transferMode: peerTaskReleaseTransferModeSchema.optional(),
+	// 卡片的 base ref（旧版不带）：只迁卡片时认领方据此确认本机仓库能从它建工作树。
+	baseRef: z.string().optional(),
 });
 export type PeerTaskReleasePreviewTask = z.infer<typeof peerTaskReleasePreviewTaskSchema>;
 
@@ -108,6 +120,10 @@ export const peerTaskReleasePreviewResponseSchema = z.object({
 		recognizedPrerequisiteHaveCommits: z.array(gitObjectIdSchema),
 	}),
 	tasks: z.array(peerTaskReleasePreviewTaskSchema),
+	// 所属实例支持「只迁卡片」（旧版不带）：认领方据此决定请求条目里能不能带 transferMode。
+	cardOnlyTransferSupported: z.boolean().optional(),
+	// 所属实例支持按批共享 bundle（旧版不带）：认领方据此决定请求条目里能不能带 batchId。
+	batchedReleaseSupported: z.boolean().optional(),
 	// 来源上的 agent CLI 版本（读不到为 null；旧版本不带）。
 	sourceNativeAgentCliVersions: z.object({ codex: z.string().nullable() }).optional(),
 });
@@ -170,7 +186,8 @@ export const peerTaskReleaseMaterialManifestSchema = z.object({
 	sourceTask: peerInstanceTaskIncarnationReferenceSchema,
 	frozenAtEpochMs: z.number().int().nonnegative(),
 	boardColumnId: runtimeBoardColumnIdSchema,
-	git: peerTaskReleaseGitMaterialSchema,
+	// 只迁卡片时为 null（只发给声明了支持的认领方）。
+	git: peerTaskReleaseGitMaterialSchema.nullable(),
 	blobs: z.array(peerTaskReleaseMaterialBlobSchema),
 	notices: z.array(peerTaskReleaseNoticeSchema),
 });
@@ -205,6 +222,10 @@ export const peerTaskReleaseRequestItemSchema = z
 		claimId: peerTaskClaimIdSchema,
 		sourceTask: peerInstanceTaskIncarnationReferenceSchema,
 		busyStrategy: peerTaskReleaseBusyStrategySchema,
+		transferMode: peerTaskReleaseTransferModeSchema.optional(),
+		// 同一批认领（一次发起的多张卡）：所属实例冻结时为整批打一个共享的 bundle，共享历史只传一次。
+		// 只在所属实例预检声明 batchedReleaseSupported 时才带（请求是 strict 的）。
+		batchId: z.string().uuid().optional(),
 	})
 	.strict();
 export type PeerTaskReleaseRequestItem = z.infer<typeof peerTaskReleaseRequestItemSchema>;
@@ -256,12 +277,13 @@ export const peerTaskReleaseMaterialBlobReadResponseSchema = z.object({
 });
 
 // B 物化之后的回读证据：A 核对它与冻结清单一致，并在记录锁内重算自己的工作树，确认冻结之后没被改动。
+// 只迁卡片时 Git 三项为 null（只发给声明了支持的所属实例）。
 export const peerTaskClaimReadbackEvidenceSchema = z
 	.object({
 		manifestSha256: sha256Schema,
-		headCommit: gitObjectIdSchema,
-		indexTree: gitObjectIdSchema,
-		worktreeTree: gitObjectIdSchema,
+		headCommit: gitObjectIdSchema.nullable(),
+		indexTree: gitObjectIdSchema.nullable(),
+		worktreeTree: gitObjectIdSchema.nullable(),
 		verifiedBlobSha256s: z.array(sha256Schema),
 	})
 	.strict();

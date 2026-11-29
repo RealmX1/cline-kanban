@@ -192,6 +192,11 @@ export function ClaimTaskToThisInstanceDialog({
 								</ul>
 							</div>
 						) : null}
+						{task?.transferMode === "card_only" ? (
+							<p className="text-[12px] text-text-secondary">
+								这张卡还没有工作树（也没有会话）：只迁卡片与附属内容，到本机启动时再按它的 base ref 建工作树。
+							</p>
+						) : null}
 						{task?.sessions.length ? (
 							<div className="space-y-1">
 								<p className="text-text-primary">会话怎么接上</p>

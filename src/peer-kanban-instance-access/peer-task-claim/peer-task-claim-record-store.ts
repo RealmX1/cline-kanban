@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { appendFile, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { appendFile, copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
 	type PeerTaskClaimRecord,
@@ -129,6 +129,24 @@ export async function finalizePeerTaskClaimMaterialBlob(claimId: string, sha256:
 		throw new Error("下载的材料与清单里的 sha256 不一致，已丢弃这份下载。");
 	}
 	await rename(partialPath, peerTaskClaimMaterialBlobPath(claimId, sha256));
+}
+
+// 同一批的兄弟认领已经下载完同一份材料（例如共享的 bundle）：本机链接（链接不了时复制）过来，照样按 sha 核对，
+// 不再向来源下载。
+export async function adoptPeerTaskClaimMaterialBlobFromAnotherClaim(
+	fromClaimId: string,
+	toClaimId: string,
+	sha256: string,
+): Promise<void> {
+	await mkdir(peerTaskClaimMaterialDirectoryPath(toClaimId), { recursive: true, mode: 0o700 });
+	const partialPath = `${peerTaskClaimMaterialBlobPath(toClaimId, sha256)}.partial`;
+	await rm(partialPath, { force: true });
+	try {
+		await link(peerTaskClaimMaterialBlobPath(fromClaimId, sha256), partialPath);
+	} catch {
+		await copyFile(peerTaskClaimMaterialBlobPath(fromClaimId, sha256), partialPath);
+	}
+	await finalizePeerTaskClaimMaterialBlob(toClaimId, sha256);
 }
 
 export async function readPeerTaskClaimMaterialBlob(claimId: string, sha256: string): Promise<Buffer> {

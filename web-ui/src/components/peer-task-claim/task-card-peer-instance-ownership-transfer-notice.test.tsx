@@ -5,6 +5,7 @@ import {
 	CrossProjectRecentlyActiveTaskSwitcherHostContextProvider,
 	type CrossProjectRecentlyActiveTaskSwitcherHostContextValue,
 } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import { ClaimProjectToThisInstanceDialog } from "@/components/peer-task-claim/claim-project-to-this-instance-dialog";
 import { ClaimTaskToThisInstanceDialog } from "@/components/peer-task-claim/claim-task-to-this-instance-dialog";
 import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
 import {
@@ -25,6 +26,8 @@ const claimQuery = vi.hoisted(() => ({
 	discardPeerTaskClaimFromExplicitUserGesture: vi.fn(),
 	copyPeerTaskClaimAsIndependentTaskFromExplicitUserGesture: vi.fn(),
 	readLocalPersistentKanbanInstanceId: vi.fn(async () => "cccccccccccc"),
+	listClaimableSourceTasksOfPeerProject: vi.fn(),
+	readPeerTaskClaimRecords: vi.fn(),
 }));
 vi.mock("@/runtime/peer-task-claim-query", () => claimQuery);
 
@@ -423,5 +426,64 @@ describe("卡片上的跨实例认领状态", () => {
 		await act(async () => button?.click());
 		expect(claimQuery.readPeerTaskClaimRecord).toHaveBeenCalledWith(CLAIM_ID);
 		expect(document.body.textContent).toContain("本机没有这条认领的记录");
+	});
+
+	it("整项目认领：列出可认领的卡、一次预检，只发起没被挡下的卡并带上各自的代次，受理后按卡列出进度", async () => {
+		claimQuery.listClaimableSourceTasksOfPeerProject.mockResolvedValue({
+			tasks: [
+				{ taskId: "t1", title: "一", boardColumnId: "in_progress" },
+				{ taskId: "t2", title: "二", boardColumnId: "backlog" },
+			],
+			truncated: false,
+		});
+		const response = previewResponse();
+		claimQuery.previewPeerTaskClaim.mockResolvedValue({
+			...response,
+			source: {
+				...response.source,
+				tasks: [
+					response.source.tasks[0],
+					{
+						...response.source.tasks[0],
+						taskId: "t2",
+						taskIncarnationCreatedAtEpochMs: 5,
+						blockers: [{ code: "task_shelved", message: "任务已搁置" }],
+					},
+				],
+			},
+		});
+		claimQuery.startPeerTaskClaimFromExplicitUserGesture.mockResolvedValue({
+			claims: [{ taskId: "t1", claimId: CLAIM_ID, reusedExistingOpenClaim: false }],
+			notStarted: [],
+		});
+		claimQuery.readPeerTaskClaimRecords.mockResolvedValue([
+			{
+				claimId: CLAIM_ID,
+				phase: "awaiting_source_freeze",
+				sourceTask: { workspaceId: "ws-a", taskId: "t1", taskIncarnationCreatedAtEpochMs: 3 },
+				sourceTaskTitle: "一",
+				lastError: null,
+				copyReconciliation: null,
+			},
+		]);
+		await act(async () =>
+			render(
+				<ClaimProjectToThisInstanceDialog
+					remoteProjectId={`${SOURCE_INSTANCE_ID}~ws-a`}
+					onClose={() => undefined}
+				/>,
+			),
+		);
+		expect(document.body.textContent).toContain("1 张卡现在不能迁出");
+		await act(async () => buttonWithText("认领 1 张卡到本机")?.click());
+		expect(claimQuery.startPeerTaskClaimFromExplicitUserGesture).toHaveBeenCalledWith(
+			expect.objectContaining({
+				taskIds: ["t1"],
+				targetWorkspaceId: "ws-local",
+				expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId: { t1: 3 },
+			}),
+		);
+		expect(document.body.textContent).toContain("整项目认领进度");
+		expect(document.body.textContent).toContain("等来源停下会话、冻结材料");
 	});
 });

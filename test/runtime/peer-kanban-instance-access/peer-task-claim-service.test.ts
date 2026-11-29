@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import type * as NodeOs from "node:os";
 import { join } from "node:path";
@@ -103,6 +103,14 @@ async function harness(
 		// 来源卡带一条主会话摘要（Claude，没有原生身份：认领后主会话 fallback 成全新会话）。
 		seedSourceMainSession?: boolean;
 		collectTaskMainSessionHandoverMaterial?: () => Promise<TaskMainSessionHandoverMaterial>;
+		// 来源卡没有工作树（从未启动的 Backlog 卡）：只迁卡片。
+		withoutSourceWorktree?: boolean;
+		// 另外几张带工作树的来源卡（批量认领用）。
+		additionalSourceTaskIds?: string[];
+		// 来源仓库里加一段本机仓库没有的共享历史（字节数）：每张卡的 bundle 都要带上它，批量时只带一次。
+		sharedSourceHistoryBytes?: number;
+		// 来源卡的 base ref（缺省 main）。
+		sourceCardBaseRef?: string;
 	} = {},
 ) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
@@ -113,6 +121,12 @@ async function harness(
 		initialBranchName: "main",
 	});
 	await writeFile(join(source.repositoryPath, "initial.txt"), "来源\n");
+	if (options.sharedSourceHistoryBytes)
+		await writeFile(
+			join(source.repositoryPath, "shared-history.bin"),
+			// 随机字节：压不下去，体量就是共享历史本身。
+			randomBytes(options.sharedSourceHistoryBytes),
+		);
 	source.commitAllRepositoryFilesAtDate({ message: "来源仓库", authorAndCommitterIsoDate: "2026-01-01T00:00:00Z" });
 	const target = fixture.createNonBareRepository({
 		repositoryDirectoryName: "claim-target-project",
@@ -139,15 +153,16 @@ async function harness(
 		accessToken: "t".repeat(43),
 		addedAtEpochMs: 1,
 	});
-	const card: RuntimeBoardCard = {
-		id: SOURCE_TASK_ID,
-		title: "要认领的任务",
+	const sourceTaskIds = [SOURCE_TASK_ID, ...(options.additionalSourceTaskIds ?? [])];
+	const sourceCards: RuntimeBoardCard[] = sourceTaskIds.map((taskId, index) => ({
+		id: taskId,
+		title: `要认领的任务 ${taskId}`,
 		prompt: "正文",
 		startInPlanMode: false,
-		baseRef: "main",
-		createdAt: SOURCE_TASK_CREATED_AT,
-		updatedAt: SOURCE_TASK_CREATED_AT,
-	};
+		baseRef: options.sourceCardBaseRef ?? "main",
+		createdAt: SOURCE_TASK_CREATED_AT + index,
+		updatedAt: SOURCE_TASK_CREATED_AT + index,
+	}));
 	await mutateWorkspaceState(
 		source.repositoryPath,
 		buildTaskMutationIntentForKanbanRuntimeSystemComponent("test_seed", "test"),
@@ -155,21 +170,29 @@ async function harness(
 			board: {
 				...state.board,
 				columns: state.board.columns.map((column) =>
-					column.id === "in_progress" ? { ...column, cards: [card, ...column.cards] } : column,
+					column.id === "in_progress" ? { ...column, cards: [...sourceCards, ...column.cards] } : column,
 				),
 			},
 			value: undefined,
 		}),
 	);
-	const ensured = await ensureTaskWorktreeIfDoesntExist({
-		cwd: source.repositoryPath,
-		taskId: SOURCE_TASK_ID,
-		baseRef: "main",
-	});
-	if (!ensured.ok) throw new Error(ensured.error);
-	const sourceWorktreePath = ensured.path;
-	await writeFile(join(sourceWorktreePath, "initial.txt"), "冻结前改过\n");
-	await writeFile(join(sourceWorktreePath, "untracked.txt"), "未跟踪\n");
+	for (const taskId of options.additionalSourceTaskIds ?? []) {
+		const ensured = await ensureTaskWorktreeIfDoesntExist({ cwd: source.repositoryPath, taskId, baseRef: "main" });
+		if (!ensured.ok) throw new Error(ensured.error);
+		await writeFile(join(ensured.path, `${taskId}.txt`), `${taskId} 的改动\n`);
+	}
+	let sourceWorktreePath = "";
+	if (!options.withoutSourceWorktree) {
+		const ensured = await ensureTaskWorktreeIfDoesntExist({
+			cwd: source.repositoryPath,
+			taskId: SOURCE_TASK_ID,
+			baseRef: "main",
+		});
+		if (!ensured.ok) throw new Error(ensured.error);
+		sourceWorktreePath = ensured.path;
+		await writeFile(join(sourceWorktreePath, "initial.txt"), "冻结前改过\n");
+		await writeFile(join(sourceWorktreePath, "untracked.txt"), "未跟踪\n");
+	}
 	if (options.seedSourceMainSession)
 		await mutateWorkspaceState(
 			source.repositoryPath,
@@ -208,6 +231,7 @@ async function harness(
 		broadcastRuntimeWorkspaceStateUpdated: () => undefined,
 		warn: () => undefined,
 		freezePollIntervalMs: 10,
+		releaseBatchBarrierTimeoutMs: 10_000,
 		...(options.collectTaskMainSessionHandoverMaterial
 			? { collectTaskMainSessionHandoverMaterial: options.collectTaskMainSessionHandoverMaterial }
 			: {}),
@@ -216,6 +240,8 @@ async function harness(
 
 	const faults: Partial<Record<PeerOperation, PeerFault>> = {};
 	const calls: PeerOperation[] = [];
+	// 从来源读到的材料字节数（批量与逐张的效率对照）。
+	const transfer = { materialBytes: 0, materialBytesBySha: new Map<string, number>() };
 	// 每次调用前执行的钩子（例如在材料读取途中观察到撤权）。
 	const beforeCall: Partial<Record<PeerOperation, () => void>> = {};
 	const handle = async <T>(operation: PeerOperation, run: () => Promise<T>, notFound?: () => T): Promise<T> => {
@@ -251,7 +277,16 @@ async function harness(
 			},
 			readMaterialBlob: {
 				query: (input: Parameters<PeerTaskReleaseService["readMaterialBlob"]>[2]) =>
-					handle("readMaterialBlob", () => release.readMaterialBlob(sourceScope, origin, input)),
+					handle("readMaterialBlob", async () => {
+						const chunk = await release.readMaterialBlob(sourceScope, origin, input);
+						const bytes = Buffer.from(chunk.dataBase64, "base64").length;
+						transfer.materialBytes += bytes;
+						transfer.materialBytesBySha.set(
+							input.blobSha256,
+							(transfer.materialBytesBySha.get(input.blobSha256) ?? 0) + bytes,
+						);
+						return chunk;
+					}),
 			},
 			commit: {
 				mutate: (input: Parameters<PeerTaskReleaseService["commit"]>[2]) =>
@@ -279,6 +314,11 @@ async function harness(
 			acknowledge: {
 				mutate: (input: { claimId: string }) =>
 					handle("acknowledge", () => release.acknowledge(sourceScope, origin, input.claimId)),
+			},
+		},
+		workspace: {
+			getState: {
+				query: () => handle("getState" as PeerOperation, () => loadWorkspaceState(source.repositoryPath)),
 			},
 		},
 		workUnit: {
@@ -314,6 +354,20 @@ async function harness(
 	};
 	const claim = createClaimService();
 
+	const startClaims = async (taskIds: string[]) => {
+		const response = await claim.start(
+			{
+				sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+				sourceWorkspaceId: sourceScope.workspaceId,
+				taskIds,
+				targetWorkspaceId: targetScope.workspaceId,
+				busyStrategy: "wait_until_ready",
+				keepSourceAgentPermissionMode: false,
+			},
+			{ claimInitiator: { initiatorKind: "web_ui_user" }, ledgerActorEnvelope: null },
+		);
+		return response.claims.map((entry) => entry.claimId);
+	};
 	const startClaim = async (service: PeerTaskClaimService = claim) => {
 		const response = await service.start(
 			{
@@ -409,6 +463,9 @@ async function harness(
 		calls,
 		beforeCall,
 		recordedCreationOriginImports,
+		transfer,
+		sourceTaskIds,
+		startClaims,
 		startClaim,
 		readRecord,
 		waitForRecord,
@@ -888,6 +945,94 @@ describe("认领服务：发起时的绑定与权限上限", () => {
 			),
 		).toBe("auto_approve_file_edits_only");
 	});
+});
+
+describe("认领服务：没有工作树的卡只迁卡片", () => {
+	it("本机仓库解析不了来源卡的 base ref 时不发起只迁卡片的认领", { timeout: 60_000 }, async () => {
+		const h = await harness({ withoutSourceWorktree: true, sourceCardBaseRef: "feature/only-on-source" });
+		const response = await h.claim.start(
+			{
+				sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+				sourceWorkspaceId: h.sourceScope.workspaceId,
+				taskIds: [SOURCE_TASK_ID],
+				targetWorkspaceId: h.targetScope.workspaceId,
+				busyStrategy: "wait_until_ready",
+				keepSourceAgentPermissionMode: false,
+			},
+			{ claimInitiator: { initiatorKind: "web_ui_user" }, ledgerActorEnvelope: null },
+		);
+		expect(response.claims).toEqual([]);
+		expect(response.notStarted[0]?.blockers.map((blocker) => blocker.code)).toContain(
+			"card_only_base_ref_missing_on_claiming_instance",
+		);
+	});
+
+	it("来源卡没有工作树也没有会话：只迁卡片，本机建卡不建工作树，激活后是普通卡", { timeout: 60_000 }, async () => {
+		const h = await harness({ withoutSourceWorktree: true });
+		const claimId = await h.startClaim();
+		const activated = await h.waitForRecord(claimId, (record) => record.phase === "active", "激活");
+		expect(activated.transferMode).toBe("card_only");
+		expect(activated.manifest?.git).toBeNull();
+		expect(activated.manifest?.blobs.map((blob) => blob.kind)).not.toContain("git_bundle");
+		expect(activated.readbackEvidence).toMatchObject({ headCommit: null, indexTree: null, worktreeTree: null });
+		expect(activated.sessionImport?.mainSessionContinuation).toBe("no_session");
+		const target = await h.targetCard(activated);
+		expect(target?.card.taskPeerInstanceOwnershipTransfer).toMatchObject({
+			role: "claimed_from_peer_instance",
+			phase: "active",
+		});
+		expect((await h.sourceCard())?.taskPeerInstanceOwnershipTransfer).toMatchObject({ phase: "released" });
+	});
+});
+
+describe("认领服务：批量认领", () => {
+	const additionalSourceTaskIds = ["clm02", "clm03", "clm04", "clm05"];
+	const sharedSourceHistoryBytes = 400_000;
+	const countRequests = (calls: string[]) => calls.filter((call) => call !== "getTaskCreationOrigin").length;
+
+	it(
+		"一次发起多张卡：受理一次往返，共享历史只传一次；与逐张认领相比传输字节与请求次数都显著更少",
+		{ timeout: 120_000 },
+		async () => {
+			const oneByOne = await harness({ additionalSourceTaskIds, sharedSourceHistoryBytes });
+			for (const taskId of oneByOne.sourceTaskIds) {
+				const [claimId] = await oneByOne.startClaims([taskId]);
+				if (!claimId) throw new Error("没有发起");
+				await oneByOne.waitForRecord(claimId, (record) => record.phase === "active", `逐张激活 ${taskId}`);
+			}
+			const batched = await harness({ additionalSourceTaskIds, sharedSourceHistoryBytes });
+			// 整项目：来源项目里可认领的卡就是这三张。
+			const claimable = await batched.claim.listClaimableSourceTasks({
+				sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+				sourceWorkspaceId: batched.sourceScope.workspaceId,
+			});
+			expect(claimable.tasks.map((entry) => entry.taskId).sort()).toEqual([...batched.sourceTaskIds].sort());
+			const claimIds = await batched.startClaims(claimable.tasks.map((entry) => entry.taskId));
+			expect(claimIds).toHaveLength(5);
+			const records = await Promise.all(
+				claimIds.map((claimId) =>
+					batched.waitForRecord(claimId, (record) => record.phase === "active", "批量激活"),
+				),
+			);
+			const batchIds = new Set(records.map((record) => record.batchId));
+			expect(batchIds.size).toBe(1);
+			expect([...batchIds][0]).not.toBeNull();
+			// 同一个共享 bundle。
+			expect(new Set(records.map((record) => record.manifest?.git?.bundleBlobSha256)).size).toBe(1);
+			// 共享 bundle 只从来源下载一次（兄弟认领本机链接过来）。
+			const sharedBundle = records[0]?.manifest?.blobs.find((blob) => blob.kind === "git_bundle");
+			if (!sharedBundle) throw new Error("没有共享 bundle");
+			expect(batched.transfer.materialBytesBySha.get(sharedBundle.sha256)).toBe(sharedBundle.byteLength);
+			expect(batched.calls.filter((call) => call === "request")).toHaveLength(1);
+			expect(batched.transfer.materialBytes).toBeLessThan(oneByOne.transfer.materialBytes * 0.4);
+			expect(countRequests(batched.calls)).toBeLessThan(countRequests(oneByOne.calls) * 0.8);
+			for (const record of records)
+				expect((await batched.targetCard(record))?.card.taskPeerInstanceOwnershipTransfer).toMatchObject({
+					role: "claimed_from_peer_instance",
+					phase: "active",
+				});
+		},
+	);
 });
 
 describe("认领服务：主会话 fallback 时的交接材料", () => {

@@ -1,5 +1,6 @@
 import { createContext, type ReactNode, useContext, useMemo, useState } from "react";
 import { showAppToast } from "@/components/app-toaster";
+import { ClaimProjectToThisInstanceDialog } from "@/components/peer-task-claim/claim-project-to-this-instance-dialog";
 import { ClaimTaskToThisInstanceDialog } from "@/components/peer-task-claim/claim-task-to-this-instance-dialog";
 import { PeerTaskClaimConfirmDialog } from "@/components/peer-task-claim/peer-task-claim-confirm-dialog";
 import { PeerTaskClaimProgressView } from "@/components/peer-task-claim/peer-task-claim-progress-view";
@@ -14,6 +15,7 @@ import type { ClaimedOrCopiedTaskPeerInstanceOwnershipTransfer } from "@/utils/p
 
 export type PeerTaskClaimDialogRequest =
 	| { kind: "claim_to_this_instance"; remoteProjectId: string; taskId: string }
+	| { kind: "claim_project_to_this_instance"; remoteProjectId: string }
 	| { kind: "claim_progress"; claimId: string }
 	| {
 			kind: "task_source_details";
@@ -48,6 +50,9 @@ export function PeerTaskClaimDialogHostProvider({ children }: { children: ReactN
 					remoteProjectId={request.remoteProjectId}
 					taskId={request.taskId}
 				/>
+			) : null}
+			{request?.kind === "claim_project_to_this_instance" ? (
+				<ClaimProjectToThisInstanceDialog remoteProjectId={request.remoteProjectId} onClose={close} />
 			) : null}
 			{request?.kind === "claim_progress" ? (
 				<Dialog open onOpenChange={(open) => !open && close()}>

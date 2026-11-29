@@ -17,6 +17,7 @@ import {
 	peerTaskReleaseNoticeSchema,
 	peerTaskReleasePreviewResponseSchema,
 	peerTaskReleaseRecordPhaseSchema,
+	peerTaskReleaseTransferModeSchema,
 } from "./peer-task-claim-protocol-contract";
 import { taskCreationOriginSchema } from "./task-creation-origin-contract";
 import { getRelationNeighborhoodSummaryResponseSchema } from "./work-unit-relation-read-api-contract";
@@ -162,6 +163,10 @@ export const peerTaskClaimRecordSchema = z.object({
 	target: z.object({ workspaceId: z.string().min(1), workspacePath: z.string().min(1) }),
 	reservedTargetTaskId: z.string().min(1),
 	busyStrategy: peerTaskReleaseBusyStrategySchema,
+	// 只迁卡片（来源卡没有工作树也没有会话）或完整迁移；旧记录都是完整迁移。
+	transferMode: peerTaskReleaseTransferModeSchema.default("git_worktree"),
+	// 一次发起的多张卡（同一来源项目）共用的批 ID：来源为整批打一个共享 bundle，本机按 sha 去重下载。旧记录没有。
+	batchId: z.string().nullable().default(null),
 	claimInitiator: peerTaskClaimInitiatorSchema,
 	// 来源卡的权限档位比本机默认宽时，是否保留（须本机用户明确授权）；否则收紧到本机默认档。
 	keepSourceAgentPermissionMode: z.boolean(),
@@ -338,6 +343,16 @@ export const peerTaskClaimCopyAsIndependentTaskResponseSchema = z.object({
 	message: z.string(),
 	record: peerTaskClaimRecordSchema.nullable(),
 });
+// 整项目认领：列出来源项目里可以认领的卡（Backlog、In Progress、Review、Validation；Done、搁置、迁移中与已迁出的不算）。
+// 能不能迁出还要看预检的阻塞项，这里只按列与卡片状态初筛。
+export const peerTaskClaimListClaimableSourceTasksRequestSchema = z
+	.object({ sourcePeerInstanceId: persistentKanbanInstanceIdSchema, sourceWorkspaceId: z.string().min(1) })
+	.strict();
+export const peerTaskClaimListClaimableSourceTasksResponseSchema = z.object({
+	tasks: z.array(z.object({ taskId: z.string(), title: z.string().nullable(), boardColumnId: z.string() })),
+	truncated: z.boolean(),
+});
+
 // 来源卡在冻结那一刻的关系邻域（只读，给界面显示「来源实例上的关系」）。stored 才有快照。
 export const peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema = z.object({
 	state: z.enum(["stored", "unreadable", "not_captured"]),

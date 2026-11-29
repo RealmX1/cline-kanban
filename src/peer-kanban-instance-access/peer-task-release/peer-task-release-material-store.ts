@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../peer-kanban-instance-access-json-document-store";
 
@@ -46,6 +46,52 @@ export async function adoptPeerTaskReleaseMaterialFile(
 	const byteLength = (await stat(temporaryPath)).size;
 	await rename(temporaryPath, join(directory, sha256));
 	return { sha256, byteLength };
+}
+
+// 同一批迁出共用的 bundle：收进每张卡自己的材料目录（硬链接，跨文件系统等链接不了时复制），各卡照常按 sha 读取、
+// 各自清理。原文件保留给同批其他卡，由调用方在全部收完后删。
+export async function linkPeerTaskReleaseMaterialFileIntoClaim(
+	claimId: string,
+	sharedPath: string,
+	sha256: string,
+): Promise<void> {
+	if (!SHA256_PATTERN.test(sha256)) throw new Error("sha256 格式不合法。");
+	const directory = await ensurePeerTaskReleaseMaterialDirectory(claimId);
+	const targetPath = join(directory, sha256);
+	if (
+		await stat(targetPath).then(
+			() => true,
+			() => false,
+		)
+	)
+		return;
+	const temporaryPath = join(directory, `scratch-${randomUUID()}`);
+	try {
+		await link(sharedPath, temporaryPath);
+	} catch {
+		await copyFile(sharedPath, temporaryPath);
+	}
+	await rename(temporaryPath, targetPath);
+}
+
+// 批的共享 bundle 先写在独立的批工作目录里（不与按 claimId 的材料目录同根：批 ID 由认领方给出，可能与某个 claimId
+// 相同，同根时清理批目录会删掉那次迁出的材料），收进各卡材料目录之后只删这一个文件。
+function batchScratchRootDirectory(): string {
+	return join(getPeerKanbanInstanceAccessStorageDirectoryPath(), "peer-task-release-batch-scratch");
+}
+
+export async function createPeerTaskReleaseBatchScratchFilePath(name: string): Promise<string> {
+	await mkdir(batchScratchRootDirectory(), { recursive: true, mode: 0o700 });
+	return join(batchScratchRootDirectory(), `${name}-${randomUUID()}`);
+}
+
+export async function removePeerTaskReleaseBatchScratchFile(path: string): Promise<void> {
+	await rm(path, { force: true });
+}
+
+// 批屏障只在内存里：runtime 启动时没有进行中的屏障，上次退出留下的批工作文件都可以删。
+export async function clearPeerTaskReleaseBatchScratchDirectoryAtStartup(): Promise<void> {
+	await rm(batchScratchRootDirectory(), { recursive: true, force: true });
 }
 
 export async function writePeerTaskReleaseMaterialBuffer(

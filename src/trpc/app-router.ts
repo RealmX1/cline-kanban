@@ -589,6 +589,8 @@ import {
 	peerTaskClaimCopyAsIndependentTaskResponseSchema,
 	peerTaskClaimDiscardResponseSchema,
 	peerTaskClaimIdOnlyRequestSchema,
+	peerTaskClaimListClaimableSourceTasksRequestSchema,
+	peerTaskClaimListClaimableSourceTasksResponseSchema,
 	peerTaskClaimPreviewRequestSchema,
 	peerTaskClaimPreviewResponseSchema,
 	peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema,
@@ -3998,6 +4000,14 @@ const runtimeApplicationPeerTaskClaimProcedureRouter = t.router({
 					authorization: input.authorization,
 					initiator: (await resolvePeerTaskClaimInitiator(ctx, input.boardMutationInitiator)).claimInitiator,
 				}),
+		),
+	// 整项目认领的候选（来源项目里按列与状态初筛出的卡）。
+	listClaimableSourceTasks: localPeerTaskClaimProcedure
+		.input(peerTaskClaimListClaimableSourceTasksRequestSchema)
+		.output(peerTaskClaimListClaimableSourceTasksResponseSchema)
+		.query(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi.listClaimableSourceTasks(input).catch(rethrowPeerTaskClaimRequestError),
 		),
 	// 来源卡冻结时的关系邻域快照（只读）：界面显示「来源实例上的关系」。
 	getSourceRelationNeighborhoodSnapshot: localPeerTaskClaimProcedure

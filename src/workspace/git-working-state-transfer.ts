@@ -1116,6 +1116,9 @@ export async function fetchVerifiedGitBundleIntoRefNamespace(input: {
 	bundlePath: string;
 	sourceRefNames: { head: string; index: string; worktree: string };
 	targetRefNamespace: readonly string[];
+	// 同一批迁出共用的 bundle 里还有兄弟卡的 refs：只允许同样是迁出命名空间下 head／index／worktree 形状的 ref，
+	// 而且只 fetch 自己的三个。
+	allowSiblingTransferRefsOfSameBatch?: boolean;
 }): Promise<{ head: string; index: string; worktree: string }> {
 	assertAbsolutePath(input.repoPath, "repoPath");
 	assertAbsolutePath(input.bundlePath, "bundlePath");
@@ -1141,8 +1144,16 @@ export async function fetchVerifiedGitBundleIntoRefNamespace(input: {
 		}
 		advertisedObjectIdByLeaf.set(leaf, advertised.objectId);
 	}
-	if (header.references.length !== GIT_WORKING_STATE_TRANSFER_REF_LEAVES.length) {
+	const ownRefNames = new Set(GIT_WORKING_STATE_TRANSFER_REF_LEAVES.map((leaf) => input.sourceRefNames[leaf]));
+	const extraReferences = header.references.filter((reference) => !ownRefNames.has(reference.refName));
+	if (!input.allowSiblingTransferRefsOfSameBatch && extraReferences.length > 0) {
 		throw new Error("bundle 的 ref 必须恰好是 head、index、worktree 三个");
+	}
+	const siblingTransferRefPattern =
+		/^refs\/kanban\/task-peer-releases\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[^/\s]+\/(?:head|index|worktree)$/u;
+	const unexpectedReference = extraReferences.find((reference) => !siblingTransferRefPattern.test(reference.refName));
+	if (unexpectedReference) {
+		throw new Error(`共享 bundle 里有不属于同批迁出的 ref：${unexpectedReference.refName}`);
 	}
 
 	await requireGitStdout(

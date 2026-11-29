@@ -13,7 +13,7 @@ import {
 // 认领一旦受理（本机已持久化认领记录），界面只显示绑定这条记录的进度：不留可再次提交的表单。
 // 进度由本机 runtime 的作业推进，这里只轮询记录；关掉对话框不影响作业。
 
-const PHASE_LABEL: Record<PeerTaskClaimRecord["phase"], string> = {
+export const PEER_TASK_CLAIM_PHASE_LABEL: Record<PeerTaskClaimRecord["phase"], string> = {
 	preparing: "正在向来源发起认领",
 	awaiting_source_freeze: "等来源停下会话、冻结材料",
 	material_fetched: "材料已下载，正在本机物化",
@@ -27,7 +27,7 @@ const PHASE_LABEL: Record<PeerTaskClaimRecord["phase"], string> = {
 
 const POLL_INTERVAL_MS = 2_000;
 
-function isRecordStillMoving(record: PeerTaskClaimRecord): boolean {
+export function isPeerTaskClaimRecordStillMoving(record: PeerTaskClaimRecord): boolean {
 	if (record.phase === "copied_as_independent_task") return record.copyReconciliation?.state === "watching";
 	return record.phase !== "active" && record.phase !== "discarded" && record.phase !== "failed";
 }
@@ -60,7 +60,7 @@ export function usePeerTaskClaimRecord(claimId: string | null): {
 			if (cancelled) return;
 			setRecord(next);
 			setLoaded(true);
-			if (next && isRecordStillMoving(next)) timer = setTimeout(poll, POLL_INTERVAL_MS);
+			if (next && isPeerTaskClaimRecordStillMoving(next)) timer = setTimeout(poll, POLL_INTERVAL_MS);
 		};
 		void poll();
 		return () => {
@@ -91,12 +91,12 @@ export function PeerTaskClaimProgressView({ claimId }: { claimId: string }): Rea
 		record.phase === "material_fetched" ||
 		record.phase === "materialized";
 	const canCopy = record.phase === "materialized" || record.phase === "commit_sent";
-	const moving = isRecordStillMoving(record);
+	const moving = isPeerTaskClaimRecordStillMoving(record);
 	return (
 		<div className="space-y-3 text-[13px]">
 			<div className="flex items-center gap-2 text-text-primary">
 				{moving ? <Spinner size={14} /> : null}
-				<span>{PHASE_LABEL[record.phase]}</span>
+				<span>{PEER_TASK_CLAIM_PHASE_LABEL[record.phase]}</span>
 			</div>
 			<dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[12px] text-text-secondary">
 				<dt>来源</dt>

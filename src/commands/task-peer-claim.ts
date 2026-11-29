@@ -59,7 +59,11 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 			"--from-project <workspaceId>",
 			"任务在来源实例上的项目 ID（也可以用统一看板上的 <实例>~<workspaceId>）。",
 		)
-		.requiredOption("--task-id <id>", "来源上的任务 ID；可重复给出以一次认领多张卡。", collect)
+		.option("--task-id <id>", "来源上的任务 ID；可重复给出以一次认领多张卡（编成一批，共享历史只传一次）。", collect)
+		.option(
+			"--all-claimable",
+			"认领来源项目里全部可认领的卡（Backlog、In Progress、Review、Validation；Done、搁置与迁移中的不算），一次发起。",
+		)
 		.option("--target-project-path <path>", "认领到本机哪个已登记项目；省略时按来源仓库自动匹配唯一候选。")
 		.option(
 			"--busy-strategy <strategy>",
@@ -74,7 +78,8 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 			async (options: {
 				fromInstance: string;
 				fromProject: string;
-				taskId: string[];
+				taskId?: string[];
+				allClaimable?: boolean;
 				targetProjectPath?: string;
 				busyStrategy: string;
 				keepSourceAgentPermissionMode?: boolean;
@@ -87,9 +92,27 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 						throw new Error("--busy-strategy 只能是 wait_until_ready 或 interrupt。");
 					const waitSeconds = Number.parseInt(options.waitSeconds, 10);
 					if (!(waitSeconds >= 0 && waitSeconds <= 3600)) throw new Error("--wait-seconds 必须是 0-3600 的整数。");
+					if (Boolean(options.allClaimable) === Boolean(options.taskId?.length))
+						throw new Error("--task-id 与 --all-claimable 二选一（至少给一个，不能同时给）。");
+					// 整项目时权限档位一律按本机默认档收紧：逐卡的授权不能笼统地给一整批。
+					if (options.allClaimable && options.keepSourceAgentPermissionMode)
+						throw new Error(
+							"--all-claimable 不能与 --keep-source-agent-permission-mode 同用；需要保留更宽档位时逐张认领。",
+						);
 					const sourcePeerInstanceId = await resolvePairedPeerInstanceId(deps, options.fromInstance);
 					const sourceWorkspaceId = resolveSourceWorkspaceId(options.fromProject, sourcePeerInstanceId);
 					const client = deps.createClient(null);
+					let taskIds = options.taskId ?? [];
+					let claimableTaskListTruncated = false;
+					if (options.allClaimable) {
+						const listed = await client.peerTaskClaim.listClaimableSourceTasks.query({
+							sourcePeerInstanceId,
+							sourceWorkspaceId,
+						});
+						if (!listed.tasks.length) return { ok: false, error: "来源项目里没有可认领的卡。" };
+						taskIds = listed.tasks.map((entry) => entry.taskId);
+						claimableTaskListTruncated = listed.truncated;
+					}
 					let targetWorkspaceId = options.targetProjectPath
 						? await deps.resolveWorkspace(options.targetProjectPath)
 						: null;
@@ -97,7 +120,7 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 						const preview = await client.peerTaskClaim.preview.query({
 							sourcePeerInstanceId,
 							sourceWorkspaceId,
-							taskIds: options.taskId,
+							taskIds,
 							targetWorkspaceId: null,
 						});
 						if (!preview.selectedTargetWorkspaceId)
@@ -116,7 +139,7 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 					const started = await client.peerTaskClaim.start.mutate({
 						sourcePeerInstanceId,
 						sourceWorkspaceId,
-						taskIds: options.taskId,
+						taskIds,
 						targetWorkspaceId,
 						busyStrategy: options.busyStrategy,
 						keepSourceAgentPermissionMode: options.keepSourceAgentPermissionMode === true,
@@ -138,7 +161,17 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 						).claims;
 					}
 					return {
-						ok: started.notStarted.length === 0 && !claims.some(isPeerTaskClaimRecordSettledUnsuccessfully),
+						// 整项目超过一次能认领的上限时只发起了前一部分：不算全部完成（再跑一次接着认领剩下的）。
+						ok:
+							started.notStarted.length === 0 &&
+							!claims.some(isPeerTaskClaimRecordSettledUnsuccessfully) &&
+							!claimableTaskListTruncated,
+						...(claimableTaskListTruncated
+							? {
+									warning:
+										"来源项目里可认领的卡超过一次能认领的上限（200），这次只发起了前 200 张；完成后再运行一次同样的命令认领剩下的。",
+								}
+							: {}),
 						targetWorkspaceId,
 						claims: claims.map((claim) => ({
 							claimId: claim.claimId,

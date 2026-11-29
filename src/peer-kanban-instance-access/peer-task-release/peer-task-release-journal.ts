@@ -13,6 +13,7 @@ import {
 	peerTaskReleaseAbortReasonSchema,
 	peerTaskReleaseMaterialManifestSchema,
 	peerTaskReleaseRecordPhaseSchema,
+	peerTaskReleaseTransferModeSchema,
 } from "../../core/peer-task-claim-protocol-contract";
 import {
 	createPeerKanbanInstanceAccessJsonDocumentStore,
@@ -35,6 +36,10 @@ export const peerTaskReleaseRecordSchema = z.object({
 	requestFingerprint: z.string(),
 	sourceTask: peerInstanceTaskIncarnationReferenceSchema,
 	busyStrategy: peerTaskReleaseBusyStrategySchema,
+	// 旧记录没有：都是带工作树的迁移。
+	transferMode: peerTaskReleaseTransferModeSchema.default("git_worktree"),
+	// 同一批认领（旧记录没有）：冻结时整批共用一个 bundle。
+	batchId: z.string().nullable().default(null),
 	prerequisiteHaveCommits: z.array(z.string()).default([]),
 	phase: peerTaskReleaseRecordPhaseSchema,
 	abortReason: peerTaskReleaseAbortReasonSchema.nullable(),

@@ -1,8 +1,20 @@
 import * as Collapsible from "@radix-ui/react-collapsible";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { AlertTriangle, ChevronDown, ChevronUp, Ellipsis, ExternalLink, Info, Lightbulb, Plus, X } from "lucide-react";
+import {
+	AlertTriangle,
+	ArrowDownLeft,
+	ChevronDown,
+	ChevronUp,
+	Ellipsis,
+	ExternalLink,
+	Info,
+	Lightbulb,
+	Plus,
+	X,
+} from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { OwningPeerKanbanInstanceBadge } from "@/components/owning-peer-kanban-instance-badge";
+import { usePeerTaskClaimDialogHost } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
 import { PermanentProjectDataDeletionDialog } from "@/components/permanent-project-data-deletion-dialog";
 import { ProjectIcon } from "@/components/project-visual-identity";
 import { ProjectVisualIdentityEditorDialog } from "@/components/project-visual-identity-editor-dialog";
@@ -11,6 +23,7 @@ import { ClineIcon } from "@/components/ui/cline-icon";
 import { cn } from "@/components/ui/cn";
 import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
+import { Tooltip } from "@/components/ui/tooltip";
 import { KANBAN_FORK_GITHUB_ISSUES_URL } from "@/config/issue-reporting-urls";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import type {
@@ -787,6 +800,8 @@ function ProjectRow({
 					</div>
 				) : null}
 			</div>
+			{/* 其他设备上的项目：唯一的行动作是「认领整个项目到本机」（所属实例没开放认领或档位不够时不显示）。 */}
+			{project.owningPeerKanbanInstance ? <ClaimProjectToThisInstanceRowAction project={project} /> : null}
 			{/* 项目管理动作（图标、删除项目数据）只针对本机登记的项目；其他设备上的项目要到所属实例上管理。 */}
 			<div
 				className={cn("kb-project-row-actions flex items-center", project.owningPeerKanbanInstance && "hidden")}
@@ -833,6 +848,41 @@ function ProjectRow({
 					</DropdownMenu.Portal>
 				</DropdownMenu.Root>
 			</div>
+		</div>
+	);
+}
+
+function ClaimProjectToThisInstanceRowAction({
+	project,
+}: {
+	project: RuntimeProjectSummary;
+}): React.ReactElement | null {
+	const dialogs = usePeerTaskClaimDialogHost();
+	const owner = project.owningPeerKanbanInstance;
+	if (
+		!dialogs ||
+		!owner ||
+		owner.releasesTasksToPeerInstances === false ||
+		owner.grantedPermissionLevel === "read" ||
+		owner.peerProtocolVersionCompatible === false
+	)
+		return null;
+	return (
+		<div className="kb-project-row-actions flex items-center">
+			<Tooltip side="right" content={`认领「${owner.displayName}」上这个项目里全部可认领的卡到本机…`}>
+				<Button
+					variant="ghost"
+					size="sm"
+					icon={<ArrowDownLeft size={14} />}
+					aria-label="认领整个项目到本机"
+					disabled={owner.reachabilityStatus !== "reachable"}
+					onClick={(event) => {
+						event.stopPropagation();
+						dialogs.open({ kind: "claim_project_to_this_instance", remoteProjectId: project.id });
+					}}
+					onKeyDown={(event) => event.stopPropagation()}
+				/>
+			</Tooltip>
 		</div>
 	);
 }

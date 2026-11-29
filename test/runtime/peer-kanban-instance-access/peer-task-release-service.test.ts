@@ -44,6 +44,7 @@ async function scenario(
 		leaseDurationMs?: number;
 		seedTransfer?: RuntimeBoardCard["taskPeerInstanceOwnershipTransfer"];
 		withoutWorktree?: boolean;
+		cardOverrides?: Partial<RuntimeBoardCard>;
 	} = {},
 ) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
@@ -73,6 +74,7 @@ async function scenario(
 		createdAt,
 		updatedAt: createdAt,
 		...(options.seedTransfer ? { taskPeerInstanceOwnershipTransfer: options.seedTransfer } : {}),
+		...options.cardOverrides,
 	};
 	await mutateWorkspaceState(
 		repository.repositoryPath,
@@ -127,9 +129,9 @@ async function scenario(
 		if (!status.found || !status.manifest || !status.manifestSha256) throw new Error("没有清单");
 		return {
 			manifestSha256: status.manifestSha256,
-			headCommit: status.manifest.git.headCommit,
-			indexTree: status.manifest.git.indexTree,
-			worktreeTree: status.manifest.git.worktreeTree,
+			headCommit: status.manifest.git?.headCommit ?? null,
+			indexTree: status.manifest.git?.indexTree ?? null,
+			worktreeTree: status.manifest.git?.worktreeTree ?? null,
 			verifiedBlobSha256s: status.manifest.blobs.map((blob) => blob.sha256),
 		};
 	};
@@ -138,6 +140,7 @@ async function scenario(
 		service,
 		sourceTask,
 		worktreePath,
+		repositoryPath: repository.repositoryPath,
 		readCard,
 		waitForPhase,
 		evidenceOf,
@@ -386,16 +389,94 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 		await service.close();
 	});
 
-	it("还没有工作树的卡在预检与受理时就报阻塞项，不先设围栏再中止", async () => {
+	it("还没有工作树的卡：预检报可以只迁卡片；认领方不声明只迁卡片时照旧拒绝、不设围栏", async () => {
 		const { scope, service, sourceTask, readCard } = await scenario({ withoutWorktree: true });
 		const preview = await service.preview(scope, { taskIds: [sourceTask.taskId], prerequisiteHaveCommits: [] });
-		expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).toContain("task_worktree_missing");
+		expect(preview.cardOnlyTransferSupported).toBe(true);
+		expect(preview.tasks[0]).toMatchObject({ transferMode: "card_only", blockers: [] });
 		const response = await service.request(scope, originOf("grant-1"), {
 			items: [{ claimId: randomUUID(), sourceTask, busyStrategy: "interrupt" }],
 			prerequisiteHaveCommits: [],
 		});
 		expect(response.results[0]).toMatchObject({ outcome: "rejected", rejectionCode: "blocked" });
 		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+		await service.close();
+	});
+
+	it("只迁卡片：冻结的清单没有 Git，证据 Git 三项为 null 才能提交；冻结之后有了工作树就中止", async () => {
+		const { scope, service, sourceTask, readCard, waitForPhase, evidenceOf } = await scenario({
+			withoutWorktree: true,
+		});
+		const claimId = randomUUID();
+		const response = await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId, sourceTask, busyStrategy: "interrupt", transferMode: "card_only" }],
+			prerequisiteHaveCommits: [],
+		});
+		expect(response.results[0]).toMatchObject({ outcome: "accepted" });
+		const frozen = await waitForPhase("grant-1", claimId, "frozen");
+		if (!frozen.found || !frozen.manifest) throw new Error("没有清单");
+		expect(frozen.manifest.git).toBeNull();
+		expect(frozen.manifest.blobs.map((blob) => blob.kind)).toContain("task_card_snapshot");
+		expect(frozen.manifest.blobs.map((blob) => blob.kind)).not.toContain("git_bundle");
+		const evidence = evidenceOf(frozen);
+		expect(evidence).toMatchObject({ headCommit: null, indexTree: null, worktreeTree: null });
+		const committed = await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidence,
+			claimedTaskOnPeerInstance: {
+				workspaceId: "ws-b",
+				taskId: sourceTask.taskId,
+				taskIncarnationCreatedAtEpochMs: 9,
+			},
+		});
+		expect(committed.outcome).toBe("released");
+		expect((await readCard())?.taskPeerInstanceOwnershipTransfer).toMatchObject({ phase: "released" });
+		await service.close();
+	});
+
+	it("没有工作树、但带预置会话种子的卡不能只迁卡片（种子绑在本机，迁过去会丢）", async () => {
+		const { scope, service, sourceTask } = await scenario({
+			withoutWorktree: true,
+			cardOverrides: {
+				taskAgentSessionInitialization: {
+					sourceAgentId: "claude",
+					sourceSessionId: "11111111-2222-4333-8444-555555555555",
+					sourceSessionReuseMode: "resume_existing_session",
+				},
+			},
+		});
+		const preview = await service.preview(scope, { taskIds: [sourceTask.taskId], prerequisiteHaveCommits: [] });
+		expect(preview.tasks[0]?.transferMode).toBeUndefined();
+		expect(preview.tasks[0]?.blockers.map((blocker) => blocker.code)).toContain("task_worktree_missing");
+		await service.close();
+	});
+
+	it("只迁卡片：冻结之后卡被启动、有了工作树，提交时按来源被改动中止", async () => {
+		const { scope, service, sourceTask, waitForPhase, evidenceOf, repositoryPath } = await scenario({
+			withoutWorktree: true,
+		});
+		const claimId = randomUUID();
+		await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId, sourceTask, busyStrategy: "interrupt", transferMode: "card_only" }],
+			prerequisiteHaveCommits: [],
+		});
+		const frozen = await waitForPhase("grant-1", claimId, "frozen");
+		const ensured = await ensureTaskWorktreeIfDoesntExist({
+			cwd: repositoryPath,
+			taskId: sourceTask.taskId,
+			baseRef: "main",
+		});
+		if (!ensured.ok) throw new Error(ensured.error);
+		const committed = await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidenceOf(frozen),
+			claimedTaskOnPeerInstance: {
+				workspaceId: "ws-b",
+				taskId: sourceTask.taskId,
+				taskIncarnationCreatedAtEpochMs: 9,
+			},
+		});
+		expect(committed.outcome).toBe("aborted");
 		await service.close();
 	});
 });

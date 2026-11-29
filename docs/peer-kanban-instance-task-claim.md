@@ -2,7 +2,7 @@
 
 来访实例 B 把已配对的所属实例 A 上的任务认领到本机：卡片、工作树（含未提交改动）与执行权迁到 B，接着在 B 上做。任务 `ad16b`，方案与用户决定见任务卡；跨实例访问的基础（配对、三档权限、对端入口、来访记录）见 `docs/peer-kanban-instance-access-and-unified-board.md`。
 
-本文描述现行机制。当前完成到 M4（单卡核心、会话续接、附属存储与创始来源、复制之后与来源的对账，以及界面）；批量（M5）尚未落地，见文末「边界」。
+本文描述现行机制。当前完成到 M5（单卡核心、会话续接、附属存储与创始来源、复制之后与来源的对账、界面，以及只迁卡片、批量与整项目）；收尾文档与部署后验证（M6）见文末「边界」。
 
 ## 角色与入口
 
@@ -143,6 +143,15 @@
   - 激活（以及复制为独立新任务）之后在后台写 `task_creation_origin_imported_from_source_kanban_instance_card`：主语是本机卡，行动者是发起人（发起认领时解析好的账本行动者存在 `claimInitiatorLedgerActorEnvelope`；界面发起时带 `boardMutationInitiatorOfClaimedTaskCards` 标注才算用户手势），幂等键 `<claimId>:creation-origin-import`。写进账本后在记录上记 `creationOriginImportEventRecordedAtEpochMs`，没记上的由 runtime 启动恢复再写一次。读不到来源的创始来源时不写，卡上显示「未记录」。投影规则没有改，投影版本不变。
 - **复制为独立新任务**同样导入会话与附属存储（来源永久不可用时这是唯一的出路），也写创始来源导入事件；启动时的说明对复制出来的卡同样生效。复制决定（`copyAsIndependentTaskRequest`）先落盘、再导入内容：中途重启后作业见到它就把复制做完，认领作业本身不再继续。之后与来源的对账见「状态机」一节。
 
+## 只迁卡片、批量与整项目
+
+- **只迁卡片。** 卡不是 inplace、确定没有工作树（路径查询报 ENOENT；权限或 I/O 错误时按「不确定」处理，不当作没有）、也没有任何会话（例如从未启动的 Backlog 卡）时，可以只迁卡片与附属内容，到本机启动时再按 baseRef 建工作树。有会话却没有工作树的卡、派生任务（首次启动要等来源任务合入）与带预置会话种子的卡仍是阻塞项：这些条件绑在来源本机的记录上，只迁卡片会丢掉。B 在预检与发起时确认本机仓库能解析这张卡的 baseRef（`card_only_base_ref_missing_on_claiming_instance`），解析不了就不认领。版本兼容：请求与 commit 的 schema 是 strict 的，A 在预检里声明 `cardOnlyTransferSupported`，每张卡带 `transferMode`；B 只在 A 声明支持时才在请求条目里带 `transferMode: "card_only"`，不带时 A 照旧报 `task_worktree_missing`。A 冻结时不采集 Git，清单的 `git` 为 null；commit 时的停写证据是「卡还在、工作树仍不存在」，冻结之后被启动过就中止。B 物化只建被围栏的卡，回读证据的 Git 三项为 null，激活时会话为空。
+- **一次往返受理。** 一次发起多张卡（同一来源项目），而且 A 在预检里声明 `batchedReleaseSupported` 时编成一批（`batchId`）：B 先把全部认领记录落盘，再用一次 `request` 发全部条目，应答逐条写回；失败时记录留在 preparing，各作业逐条重试（按 claimId 幂等）。
+- **共享 bundle。** A 先把一次请求里的条目全部写进日志，再启动这一批的冻结作业（冻结早于后面条目的受理，屏障会提前闭合）。冻结时先各自停会话、采集 H／I／W，再在内存里的批屏障等兄弟：仍在 requested 的兄弟全部采集完、或等满 60 秒后，用已采集兄弟的全部 refs 打一个 bundle（共享历史只出现一次），硬链接（失败则复制）进每张卡的材料目录，各卡清单引用同一个 sha 与各自的 refs；之后才采集完的卡、以及共享 bundle 打不成的卡都改为单独打包，不让整批中止。共享 bundle 先写在独立的批工作目录（`peer-task-release-batch-scratch/`，不与按 claimId 的材料目录同根：批 ID 由认领方给出），收进各卡之后只删这一个文件，runtime 启动时清掉上次留下的。屏障期间这张卡的 closure 锁保持占用，同卡上的取消迁出最多等一个屏障时限。A 重启后屏障随冻结作业重建（采集按固定时间戳，提交不变）。B 下载时按 sha 去重：同批兄弟正在下或已下完同一份，就等它、然后本机链接过来（「有没有人在下、没有就登记」在同一段同步代码里完成）；下载与物化同时进行的不超过 4 条；各卡照常只 fetch 自己的三个 ref（共享 bundle 里兄弟的 ref 只允许是迁出命名空间下 head／index／worktree 形状）。
+- **合并查询。** 同一来源实例、同一来源项目、作业正在本进程里跑的认领共用一次 `getStatus`（最多 200 条，查询本身为它们全部续租；作业被刻意停下等租约到期的不带），结果在一个轮询间隔内复用；commit 之前的最后确认不用缓存。结果带撤权代次：观察到撤权就清掉，撤权前发出、之后才返回的查询不写回。批量受理的应答只认这次发出去的 claimId；预检与受理的请求时限按卡数放宽（每张 1.5 秒，最多 5 分钟）。
+- **整项目。** `peerTaskClaim.listClaimableSourceTasks` 读来源项目的看板（read 档），按列与状态初筛出可认领的卡（Backlog、In Progress、Review、Validation；Done、搁置、迁移中与已迁出的不算），能不能迁出仍由预检判。CLI `--all-claimable`（超过 200 张时只发起前 200 张、`ok` 为 false 并提示再跑一次；不能与保留权限档位同用）；界面上远端项目行的「认领整个项目到本机…」：一次预检，列出被挡下的卡与原因，只发起其余的（带各自的卡代次），受理后按卡列出进度。批量时权限档位一律按本机默认档收紧，需要保留更宽档位时逐张认领。
+- **效率。** 服务层夹具里 5 张共享一段 400 KB 本机没有的历史的卡：批量只发 1 次 `request`、共用一个 bundle 且只下载一次，从来源读的材料字节不到逐张认领的 40%，总请求数不到 80%（`peer-task-claim-service.test.ts`「批量认领」）。
+
 ## 界面
 
 - **认领入口。** 统一看板里另一台实例的项目，卡片工具栏上有「认领到本机」（`web-ui/src/components/peer-task-claim/`）。按本机最近读到的所属实例状态说明不可用的原因（读不到、协议不一致、只读档、对方没开放认领、卡本身正在迁移），未知时放行，由所属实例判定。
@@ -158,7 +167,7 @@
 
 ```bash
 kanban instance settings --releases-tasks true            # 在 A 上开启
-kanban task claim --from-instance <A> --from-project <A 上的 workspaceId> --task-id <id> \
+kanban task claim --from-instance <A> --from-project <A 上的 workspaceId> (--task-id <id>… | --all-claimable) \
   [--target-project-path <B 上已登记的项目>] [--busy-strategy wait_until_ready|interrupt] [--wait-seconds N] \
   [--keep-source-agent-permission-mode --authorization-user-quote … --authorization-source-reference …]
 kanban task claim-status [--claim-id <id>]
@@ -182,9 +191,8 @@ kanban task release-cancel --claim-id <id> [--project-path <A 上的项目>]   #
   - 带 Codex 原生排队消息（`queue_1`）的会话：本机库的插入触发器会自动写修订号，与复制来的行冲突，导入失败（会被干净撤回）后 fallback。同机迁移的复制原语有同样的问题。
   - 侧会话已结清的 operation 记录不随迁。
   - Claude 转录里有 `session-owner`（账号与组织 UUID），B 登录的是另一个账号时 `--resume` 的行为未测；Codex 端到端只在本机实测过。两者留给部署后验证。
-- **没有工作树的卡（M5）。** 现在只迁有工作树的任务；从未启动的 Backlog 卡在预检时就报 `task_worktree_missing`。「只迁卡片、到 B 上再建工作树」随批量与整项目迁移一起做。
-- **附属存储的已知缺口。** 两端都在同一批迁移里的关系由批量认领在本机重建（M5）；单卡认领只带来源上的关系快照。命令执行历史、RVF 记录、结案历史、交接产物、通知等不迁移，留在来源上可读。
+- **附属存储的已知缺口。** 两端都在同一批迁移里的关系没有在本机重建（每张卡只带来源上的关系快照）；同批卡之间的关系要等本机账本支持跨卡导入关系后再做。命令执行历史、RVF 记录、结案历史、交接产物、通知等不迁移，留在来源上可读。
 - **界面的已知缺口。** 目标项目没登记时对话框只提示去添加项目，不在对话框里登记或克隆（方案原有「目标项目的选择／登记／克隆」，待用户决定是否补）。「已迁出」是默认折叠、有卡才出现的分组，不是方案原写的工具栏筛选按钮（看板没有工具栏筛选体系）。
 - **分叉之后。** 复制卡与来源卡分叉（`diverged`）之后的差异比对与合并（工作树、会话）没有做，界面只提示。
-- **批量与整项目（M5）。** 协议已经按批量设计（入参是列表），共享 bundle 与并发下载还没做。
+- **批量的已知缺口。** commit 与 acknowledge 仍是逐卡各一次（方案原有「一次提交」，待用户决定是否补）；turn checkpoint 的 refs 不随材料迁移，B 上不能 rewind 到迁移之前的轮次；批屏障只在内存里，A 重启后同批里已冻结的卡不再参与共享（各自已有 bundle）；整项目一次最多 200 张。
 - **Git 的已知缺口。** bundle 抓取时 fsck 是否生效还没有测试；两端的换行或编码配置（`core.autocrlf`、`eol`／`text`／`working-tree-encoding` 属性）不同时，树一致不保证磁盘字节一致。

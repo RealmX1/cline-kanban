@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { lstat, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { followClaudeCodeConversationContinuedInChainFromTranscript } from "../../agent-session-history/claude-code-transcript-continued-in-chain";
 import type { RuntimeBoardCard, RuntimeBoardColumnId, RuntimeTaskSessionSummary } from "../../core/api-contract";
@@ -12,6 +12,7 @@ import {
 	type PeerTaskReleaseBlocker,
 	type PeerTaskReleaseCancelResponse,
 	type PeerTaskReleaseCommitResponse,
+	type PeerTaskReleaseGitMaterial,
 	type PeerTaskReleaseMaterialBlob,
 	type PeerTaskReleaseMaterialManifest,
 	type PeerTaskReleaseNotice,
@@ -21,6 +22,7 @@ import {
 	type PeerTaskReleaseRequestItem,
 	type PeerTaskReleaseRequestOutcome,
 	type PeerTaskReleaseStatus,
+	type PeerTaskReleaseTransferMode,
 	peerTaskReleaseMaterialManifestSchema,
 } from "../../core/peer-task-claim-protocol-contract";
 import { isAgentSessionCurrentlyGeneratingResponse, resolveSessionFacets } from "../../core/session-activity";
@@ -77,10 +79,14 @@ import {
 } from "./peer-task-release-journal";
 import {
 	adoptPeerTaskReleaseMaterialFile,
+	clearPeerTaskReleaseBatchScratchDirectoryAtStartup,
+	createPeerTaskReleaseBatchScratchFilePath,
 	ensurePeerTaskReleaseMaterialDirectory,
 	hashPeerTaskReleaseMaterialFile,
+	linkPeerTaskReleaseMaterialFileIntoClaim,
 	peerTaskReleaseMaterialScratchPathFor,
 	readPeerTaskReleaseMaterialChunk,
+	removePeerTaskReleaseBatchScratchFile,
 	removePeerTaskReleaseMaterial,
 	writePeerTaskReleaseMaterialBuffer,
 } from "./peer-task-release-material-store";
@@ -131,11 +137,15 @@ export interface PeerTaskReleaseServiceDependencies {
 	// 主会话交接的材料组装器（runtime 注入）：冻结时用它取主会话的计划正文与最后一条回复，主会话 fallback 成
 	// 全新会话时交给新会话。缺省不带这份材料。
 	collectTaskMainSessionHandoverMaterial?: CollectTaskMainSessionHandoverMaterialForPeerTaskFallback;
+	// 测试注入：同一批的卡等兄弟采集完、共用一个 bundle 的最长等待（缺省 60 秒）。
+	releaseBatchBarrierTimeoutMs?: number;
 }
 
 export class PeerTaskReleaseRequestRejectedError extends Error {}
 
 const MAXIMUM_SOURCE_RELATION_NEIGHBORHOOD_SNAPSHOT_BYTES = 512 * 1024;
+const DEFAULT_RELEASE_BATCH_BARRIER_TIMEOUT_MS = 60_000;
+const RELEASE_BATCH_BARRIER_POLL_MS = 200;
 
 function findCardWithColumn(
 	board: { columns: Array<{ id: RuntimeBoardColumnId; cards: RuntimeBoardCard[] }> },
@@ -278,11 +288,29 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 
 	// ── 阻塞项 ────────────────────────────────────────────────────────────────────
 
+	// 只迁卡片的条件：不是 inplace、没有工作树、也没有会话（会话没有工作树接不上）。
+	const resolveTransferMode = async (
+		scope: PeerTaskReleaseWorkspaceScope,
+		card: RuntimeBoardCard,
+		sessionSummaries: RuntimeTaskSessionSummary[],
+	): Promise<PeerTaskReleaseTransferMode | null> => {
+		if (card.worktreeMode === "inplace") return null;
+		if ((await resolveTaskWorktreePath(scope, card)).exists) return "git_worktree";
+		if (!(await isTaskWorktreeDefinitelyAbsent(scope, card))) return null;
+		const sessionIds = collectTaskConversationSessionIds(card, sessionSummaries);
+		const hasSessions = sessionSummaries.some((summary) => sessionIds.has(summary.taskId));
+		// 派生任务的首次启动条件（等来源任务合入）与预置的会话种子都绑在本机的记录上，只迁卡片会把它们丢掉：
+		// 先在来源上启动它（有了工作树）再认领。
+		if (card.independentTaskCreationProvenance || card.taskAgentSessionInitialization) return null;
+		return hasSessions ? null : "card_only";
+	};
+
 	const collectCardLevelBlockers = async (
 		scope: PeerTaskReleaseWorkspaceScope,
 		found: { card: RuntimeBoardCard; columnId: RuntimeBoardColumnId } | null,
 		expectedIncarnation: number | null,
 		sessionSummaries: RuntimeTaskSessionSummary[],
+		options: { cardOnlyTransferAllowed: boolean },
 	): Promise<PeerTaskReleaseBlocker[]> => {
 		if (!found || (expectedIncarnation !== null && found.card.createdAt !== expectedIncarnation))
 			return [{ code: "task_not_found_or_incarnation_changed", message: "任务不存在或已换代。" }];
@@ -297,11 +325,23 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				code: "task_uses_inplace_worktree",
 				message: "任务直接在项目目录里执行（inplace），没有独立工作树，无法迁出。",
 			});
-		if (card.worktreeMode !== "inplace" && !(await resolveTaskWorktreePath(scope, card)).exists)
-			blockers.push({
-				code: "task_worktree_missing",
-				message: "任务还没有工作树（例如从未启动的 Backlog 卡）；首版只迁有工作树的任务。",
-			});
+		if (card.worktreeMode !== "inplace" && !(await resolveTaskWorktreePath(scope, card)).exists) {
+			const transferMode = await resolveTransferMode(scope, card, sessionSummaries);
+			// 没有工作树、也没有会话的卡可以只迁卡片——但只在认领方声明支持时（旧版认领方处理不了没有 Git 的清单）。
+			if (transferMode !== "card_only")
+				blockers.push({
+					code: "task_worktree_missing",
+					message:
+						card.independentTaskCreationProvenance || card.taskAgentSessionInitialization
+							? "任务还没有工作树，而它的首次启动条件或预置会话绑在本机，只迁卡片会丢掉；先在本机启动它再认领。"
+							: "任务没有可确认的工作树（有会话记录、或工作树路径读不了），不能迁出。",
+				});
+			else if (!options.cardOnlyTransferAllowed)
+				blockers.push({
+					code: "task_worktree_missing",
+					message: "任务还没有工作树（例如从未启动的 Backlog 卡）；认领方的版本不支持只迁卡片，升级后再认领。",
+				});
+		}
 		if (card.externalWorkflowRunBinding)
 			blockers.push({
 				code: "task_has_external_workflow_binding",
@@ -396,6 +436,20 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			worktreeMode: card.worktreeMode,
 		});
 
+	// 只迁卡片要的是「确定没有工作树」：路径查询把任何访问错误都当作不存在，这里只认 ENOENT（权限或 I/O 错误时
+	// 工作树可能就在那里、带着未提交改动），其余一律当作「不确定」。
+	const isTaskWorktreeDefinitelyAbsent = async (
+		scope: PeerTaskReleaseWorkspaceScope,
+		card: RuntimeBoardCard,
+	): Promise<boolean> => {
+		const pathInfo = await resolveTaskWorktreePath(scope, card);
+		if (pathInfo.exists) return false;
+		return await lstat(pathInfo.path).then(
+			() => false,
+			(error: NodeJS.ErrnoException) => error.code === "ENOENT",
+		);
+	};
+
 	// ── 预检（read 档）────────────────────────────────────────────────────────────
 	// 不写记录、看板与 refs；估算体量时要算工作树的树对象，会像 `git add` 一样往对象库写松散对象（之后由 gc 回收）。
 	// read 档的来访方可以反复调用，所以同一项目的预检串行执行，避免并发预检压垮所属实例。
@@ -435,7 +489,11 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const tasks: PeerTaskReleasePreviewTask[] = [];
 		for (const taskId of input.taskIds) {
 			const found = findCardWithColumn(persisted.board, taskId);
-			const blockers = await collectCardLevelBlockers(scope, found, null, sessionSummaries);
+			// 预检按「认领方支持只迁卡片」报（新版认领方据 transferMode 决定请求里带什么；旧版认领方发起时由 request 再判）。
+			const blockers = await collectCardLevelBlockers(scope, found, null, sessionSummaries, {
+				cardOnlyTransferAllowed: true,
+			});
+			const transferMode = found ? await resolveTransferMode(scope, found.card, sessionSummaries) : null;
 			const notices: PeerTaskReleaseNotice[] = [];
 			let estimatedTransferBytes: number | null = null;
 			let largestSources: Array<{ path: string; bytes: number }> = [];
@@ -491,6 +549,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				sessions,
 				headBranchName,
 				taskAgentPermissionMode: found?.card.taskAgentPermissionMode ?? null,
+				...(transferMode ? { transferMode } : {}),
+				...(found ? { baseRef: found.card.baseRef } : {}),
 			});
 		}
 		return {
@@ -503,6 +563,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				recognizedPrerequisiteHaveCommits: recognizedHaves,
 			},
 			tasks,
+			cardOnlyTransferSupported: true,
+			batchedReleaseSupported: true,
 			sourceNativeAgentCliVersions: { codex: await readCodexCliVersionForPeerTaskClaimPreview() },
 		};
 	};
@@ -746,6 +808,104 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		return changed;
 	};
 
+	// ── 按批共享 bundle ────────────────────────────────────────────────────────────────
+	// 同一批（同一 grant、同一 batchId）的卡各自停会话、采集 H／I／W 之后，在这里等兄弟：仍在 requested 的兄弟全部采集完、
+	// 或等满批屏障时限，就用已采集兄弟的全部 refs 打一个 bundle，收进每张卡的材料目录。屏障在内存里：A 重启后冻结作业
+	// 重跑，采集按固定时间戳得到同样的提交，屏障随之重建。超时之后才采集完的卡单独打 bundle（返回 null）。
+	type ReleaseBatchSharedBundle = { path: string; sha256: string; byteLength: number; prerequisiteCommits: string[] };
+	type ReleaseBatchBarrier = {
+		batchId: string;
+		capturedRefNamesByReleaseKey: Map<string, { head: string; index: string; worktree: string }>;
+		bundledReleaseKeys: Set<string> | null;
+		bundle: Promise<ReleaseBatchSharedBundle> | null;
+		membersStillToLink: number;
+	};
+	const releaseBatchBarriers = new Map<string, ReleaseBatchBarrier>();
+	const releaseBatchBarrierTimeoutMs = deps.releaseBatchBarrierTimeoutMs ?? DEFAULT_RELEASE_BATCH_BARRIER_TIMEOUT_MS;
+
+	const joinReleaseBatchSharedBundle = async (
+		scope: PeerTaskReleaseWorkspaceScope,
+		record: PeerTaskReleaseRecord,
+		refNames: { head: string; index: string; worktree: string },
+	): Promise<ReleaseBatchSharedBundle | null> => {
+		const batchId = record.batchId;
+		if (!batchId) return null;
+		const key = `${scope.workspaceId}\u0000${record.grantId}\u0000${batchId}`;
+		let barrier = releaseBatchBarriers.get(key);
+		if (!barrier) {
+			barrier = {
+				batchId,
+				capturedRefNamesByReleaseKey: new Map(),
+				bundledReleaseKeys: null,
+				bundle: null,
+				membersStillToLink: 0,
+			};
+			releaseBatchBarriers.set(key, barrier);
+		}
+		const current = barrier;
+		if (current.bundledReleaseKeys && !current.bundledReleaseKeys.has(record.releaseKey)) return null;
+		current.capturedRefNamesByReleaseKey.set(record.releaseKey, refNames);
+		const deadline = Date.now() + releaseBatchBarrierTimeoutMs;
+		while (!current.bundle && !closed) {
+			const pending = (await peerTaskReleaseJournalStoreFor(scope.workspaceId).read()).releases.filter(
+				(candidate) =>
+					candidate.batchId === batchId &&
+					candidate.grantId === record.grantId &&
+					candidate.phase === "requested" &&
+					candidate.transferMode === "git_worktree" &&
+					!current.capturedRefNamesByReleaseKey.has(candidate.releaseKey),
+			);
+			if (!pending.length || Date.now() >= deadline) break;
+			await new Promise((resolveWait) => setTimeout(resolveWait, RELEASE_BATCH_BARRIER_POLL_MS));
+		}
+		if (!current.bundle) {
+			current.bundledReleaseKeys = new Set(current.capturedRefNamesByReleaseKey.keys());
+			current.membersStillToLink = current.bundledReleaseKeys.size;
+			const refs = [...current.capturedRefNamesByReleaseKey.values()].flatMap((names) => [
+				names.head,
+				names.index,
+				names.worktree,
+			]);
+			current.bundle = (async () => {
+				const path = await createPeerTaskReleaseBatchScratchFilePath(`shared-bundle-${batchId}`);
+				const created = await createGitBundleForWorkingStateTransfer({
+					repoPath: scope.workspacePath,
+					refNames: refs,
+					prerequisiteHaveCommits: record.prerequisiteHaveCommits,
+					bundlePath: path,
+				});
+				return {
+					path,
+					sha256: await hashPeerTaskReleaseMaterialFile(path),
+					byteLength: (await stat(path)).size,
+					prerequisiteCommits: created.prerequisiteCommits,
+				};
+			})();
+		}
+		if (!current.bundledReleaseKeys?.has(record.releaseKey)) return null;
+		let sharedPath: string | null = null;
+		try {
+			const bundle = await current.bundle;
+			sharedPath = bundle.path;
+			await linkPeerTaskReleaseMaterialFileIntoClaim(record.claimId, bundle.path, bundle.sha256);
+			return bundle;
+		} catch (error) {
+			// 共享 bundle 打不成或收不进来：这张卡改为单独打包，不让整批跟着中止。
+			deps.warn(`[peer-task-release] 共享 bundle 不可用，改为单独打包 claim=${record.claimId} ${String(error)}`);
+			return null;
+		} finally {
+			current.membersStillToLink -= 1;
+			if (current.membersStillToLink <= 0) {
+				if (releaseBatchBarriers.get(key) === current) releaseBatchBarriers.delete(key);
+				if (sharedPath) await removePeerTaskReleaseBatchScratchFile(sharedPath).catch(() => undefined);
+				else
+					await current.bundle
+						?.then((bundle) => removePeerTaskReleaseBatchScratchFile(bundle.path))
+						.catch(() => undefined);
+			}
+		}
+	};
+
 	const buildMaterial = async (
 		scope: PeerTaskReleaseWorkspaceScope,
 		record: PeerTaskReleaseRecord,
@@ -756,32 +916,73 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const found = findCardWithColumn(persisted.board, record.sourceTask.taskId);
 		if (!found) return { blockers: [{ code: "task_not_found", detail: "任务已不在看板上。" }] };
 		const pathInfo = await resolveTaskWorktreePath(scope, found.card);
-		if (!pathInfo.exists) return { blockers: [{ code: "task_worktree_missing", detail: "任务工作树不存在。" }] };
-		const readiness = await inspectGitWorkingStateTransferReadiness({
-			worktreePath: pathInfo.path,
-			maximumTransferBytes: deps.maximumTransferBytes ?? DEFAULT_MAXIMUM_TRANSFER_BYTES,
-			// 与预检、打包同口径：B 已有的提交不计入体量，否则大仓库会在冻结时被误判超限。
-			prerequisiteHaveCommits: record.prerequisiteHaveCommits,
-		});
-		if (readiness.blockers.length) return { blockers: readiness.blockers };
 		const frozenAtEpochMs = now();
-		await ensurePeerTaskReleaseMaterialDirectory(record.claimId);
-		const capture = await captureGitWorkingStateForTransfer({
-			worktreePath: pathInfo.path,
-			refNamespace: ["task-peer-releases", record.claimId, record.sourceTask.taskId],
-			commitTimestampEpochSeconds: Math.floor(record.requestedAtEpochMs / 1000),
-		});
-		const bundlePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "bundle");
-		const bundle = await createGitBundleForWorkingStateTransfer({
-			repoPath: scope.workspacePath,
-			refNames: [capture.refNames.head, capture.refNames.index, capture.refNames.worktree],
-			prerequisiteHaveCommits: record.prerequisiteHaveCommits,
-			bundlePath,
-		});
-		const adoptedBundle = await adoptPeerTaskReleaseMaterialFile(record.claimId, bundlePath);
-		const blobs: PeerTaskReleaseMaterialBlob[] = [
-			{ sha256: adoptedBundle.sha256, byteLength: adoptedBundle.byteLength, kind: "git_bundle" },
-		];
+		const blobs: PeerTaskReleaseMaterialBlob[] = [];
+		const gitNotices: PeerTaskReleaseNotice[] = [];
+		let git: PeerTaskReleaseGitMaterial | null = null;
+		let bundleByteLength = 0;
+		if (record.transferMode === "card_only") {
+			// 只迁卡片：受理之后卡被启动、有了工作树（或工作树路径读不了），就不能再只迁卡片（工作树里可能已经有改动）。
+			if (pathInfo.exists || !(await isTaskWorktreeDefinitelyAbsent(scope, found.card)))
+				return {
+					blockers: [
+						{
+							code: "task_worktree_appeared_after_card_only_request",
+							detail: "任务在受理之后有了工作树，不能只迁卡片；请重新认领。",
+						},
+					],
+				};
+			await ensurePeerTaskReleaseMaterialDirectory(record.claimId);
+		} else {
+			if (!pathInfo.exists) return { blockers: [{ code: "task_worktree_missing", detail: "任务工作树不存在。" }] };
+			const readiness = await inspectGitWorkingStateTransferReadiness({
+				worktreePath: pathInfo.path,
+				maximumTransferBytes: deps.maximumTransferBytes ?? DEFAULT_MAXIMUM_TRANSFER_BYTES,
+				// 与预检、打包同口径：B 已有的提交不计入体量，否则大仓库会在冻结时被误判超限。
+				prerequisiteHaveCommits: record.prerequisiteHaveCommits,
+			});
+			if (readiness.blockers.length) return { blockers: readiness.blockers };
+			gitNotices.push(...readiness.notices.map((notice) => ({ code: notice.code, message: notice.detail })));
+			await ensurePeerTaskReleaseMaterialDirectory(record.claimId);
+			const capture = await captureGitWorkingStateForTransfer({
+				worktreePath: pathInfo.path,
+				refNamespace: ["task-peer-releases", record.claimId, record.sourceTask.taskId],
+				commitTimestampEpochSeconds: Math.floor(record.requestedAtEpochMs / 1000),
+			});
+			// 同一批的卡共用一个 bundle（共享历史只传一次）；批屏障超时之后才采集完的卡、或不在批里的卡各自打一个。
+			const shared = record.batchId ? await joinReleaseBatchSharedBundle(scope, record, capture.refNames) : null;
+			let bundle: { sha256: string; byteLength: number; prerequisiteCommits: string[] };
+			if (shared) {
+				bundle = shared;
+				// 体量上限按这张卡自己的增量算：共享 bundle 里有兄弟卡的提交。
+				bundleByteLength = Math.min(shared.byteLength, readiness.estimatedTransferBytes ?? shared.byteLength);
+			} else {
+				const bundlePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "bundle");
+				const created = await createGitBundleForWorkingStateTransfer({
+					repoPath: scope.workspacePath,
+					refNames: [capture.refNames.head, capture.refNames.index, capture.refNames.worktree],
+					prerequisiteHaveCommits: record.prerequisiteHaveCommits,
+					bundlePath,
+				});
+				const adopted = await adoptPeerTaskReleaseMaterialFile(record.claimId, bundlePath);
+				bundle = { ...adopted, prerequisiteCommits: created.prerequisiteCommits };
+				bundleByteLength = adopted.byteLength;
+			}
+			blobs.push({ sha256: bundle.sha256, byteLength: bundle.byteLength, kind: "git_bundle" });
+			git = {
+				objectFormat: capture.objectFormat,
+				headCommit: capture.headCommit,
+				indexTree: capture.indexTree,
+				worktreeTree: capture.worktreeTree,
+				indexCommit: capture.indexCommit,
+				worktreeCommit: capture.worktreeCommit,
+				headBranchName: capture.headBranchName,
+				baseRef: found.card.baseRef,
+				sourceRefNames: capture.refNames,
+				bundleBlobSha256: bundle.sha256,
+				bundlePrerequisiteCommits: bundle.prerequisiteCommits,
+			};
+		}
 		const cardSnapshot = await writePeerTaskReleaseMaterialBuffer(
 			record.claimId,
 			Buffer.from(JSON.stringify({ boardColumnId: found.columnId, card: found.card }), "utf8"),
@@ -798,7 +999,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const sessionNotices: PeerTaskReleaseNotice[] = [];
 		// 原生会话材料与 Git 共用每任务的体量上限；超出的会话 fallback 成全新会话，不拦整张卡。
 		const maximumTransferBytes = deps.maximumTransferBytes ?? DEFAULT_MAXIMUM_TRANSFER_BYTES;
-		let remainingTransferBytes = maximumTransferBytes - adoptedBundle.byteLength;
+		let remainingTransferBytes = maximumTransferBytes - bundleByteLength;
 		for (const summary of sessionSummaries) {
 			if (forecastPeerTaskSessionContinuation(summary).expectedContinuation !== "native_resume") continue;
 			const archivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "native-conversation");
@@ -929,25 +1130,9 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			sourceTask: record.sourceTask,
 			frozenAtEpochMs,
 			boardColumnId: found.columnId,
-			git: {
-				objectFormat: capture.objectFormat,
-				headCommit: capture.headCommit,
-				indexTree: capture.indexTree,
-				worktreeTree: capture.worktreeTree,
-				indexCommit: capture.indexCommit,
-				worktreeCommit: capture.worktreeCommit,
-				headBranchName: capture.headBranchName,
-				baseRef: found.card.baseRef,
-				sourceRefNames: capture.refNames,
-				bundleBlobSha256: adoptedBundle.sha256,
-				bundlePrerequisiteCommits: bundle.prerequisiteCommits,
-			},
+			git,
 			blobs,
-			notices: [
-				...readiness.notices.map((notice) => ({ code: notice.code, message: notice.detail })),
-				...sessionNotices,
-				...sideStoreNotices,
-			],
+			notices: [...gitNotices, ...sessionNotices, ...sideStoreNotices],
 		});
 		return { manifest };
 	};
@@ -971,6 +1156,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		origin: PeerKanbanInstanceRequestOrigin,
 		item: PeerTaskReleaseRequestItem,
 		prerequisiteHaveCommits: readonly string[],
+		options: { deferFreezeStart?: string[] } = {},
 	): Promise<PeerTaskReleaseRequestOutcome> => {
 		const releaseKey = buildPeerTaskReleaseKey(origin.peerKanbanInstanceAccessGrantId, item.claimId);
 		const rejected = (
@@ -1062,16 +1248,23 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					};
 				const persisted = await loadPersistedWorkspaceStateById(scope.workspaceId);
 				const found = findCardWithColumn(persisted.board, item.sourceTask.taskId);
+				const sessionSummariesNow = [
+					...Object.values(persisted.sessions),
+					...deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId),
+				];
 				const blockers = await collectCardLevelBlockers(
 					scope,
 					found,
 					item.sourceTask.taskIncarnationCreatedAtEpochMs,
-					[
-						...Object.values(persisted.sessions),
-						...deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId),
-					],
+					sessionSummariesNow,
+					{ cardOnlyTransferAllowed: item.transferMode === "card_only" },
 				);
 				if (blockers.length) return { document: null, result: rejected("blocked", "任务当前不能迁出。", blockers) };
+				// 认领方请求只迁卡片、卡却已经有了工作树（预检之后启动过）：按完整迁移做，认领方按清单里有没有 Git 处理。
+				const transferMode: PeerTaskReleaseTransferMode =
+					item.transferMode === "card_only" && found
+						? ((await resolveTransferMode(scope, found.card, sessionSummariesNow)) ?? "git_worktree")
+						: "git_worktree";
 				const record: PeerTaskReleaseRecord = {
 					releaseKey,
 					claimId: item.claimId,
@@ -1083,6 +1276,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					requestFingerprint,
 					sourceTask: item.sourceTask,
 					busyStrategy: item.busyStrategy,
+					transferMode,
+					batchId: item.batchId ?? null,
 					prerequisiteHaveCommits: [...prerequisiteHaveCommits],
 					phase: "requested",
 					abortReason: null,
@@ -1130,7 +1325,10 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				};
 			}),
 		);
-		if (startedFreeze || outcome.outcome === "accepted") startFreezeJob(scope, releaseKey);
+		if (startedFreeze || outcome.outcome === "accepted") {
+			if (options.deferFreezeStart) options.deferFreezeStart.push(releaseKey);
+			else startFreezeJob(scope, releaseKey);
+		}
 		return outcome;
 	};
 
@@ -1143,7 +1341,17 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		for (const have of input.prerequisiteHaveCommits)
 			if ((await runGit(scope.workspacePath, ["cat-file", "-e", `${have}^{commit}`])).ok) recognizedHaves.push(have);
 		const results: PeerTaskReleaseRequestOutcome[] = [];
-		for (const item of input.items) results.push(await requestOne(scope, origin, item, recognizedHaves));
+		// 整批的条目都写进日志之后才开始冻结：批屏障按日志判定兄弟，冻结早于后面条目的受理时，屏障会提前闭合、
+		// 共享 bundle 被拆散。
+		const releaseKeysToFreeze: string[] = [];
+		try {
+			for (const item of input.items)
+				results.push(
+					await requestOne(scope, origin, item, recognizedHaves, { deferFreezeStart: releaseKeysToFreeze }),
+				);
+		} finally {
+			for (const releaseKey of releaseKeysToFreeze) startFreezeJob(scope, releaseKey);
+		}
 		return { results };
 	};
 
@@ -1213,10 +1421,11 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			const manifest = candidate.manifest;
 			if (!manifest || candidate.manifestSha256 !== input.readbackEvidence.manifestSha256) return false;
 			const verified = new Set(input.readbackEvidence.verifiedBlobSha256s);
+			// 只迁卡片时清单没有 Git，证据的 Git 三项也必须是 null。
 			return (
-				manifest.git.headCommit === input.readbackEvidence.headCommit &&
-				manifest.git.indexTree === input.readbackEvidence.indexTree &&
-				manifest.git.worktreeTree === input.readbackEvidence.worktreeTree &&
+				(manifest.git?.headCommit ?? null) === input.readbackEvidence.headCommit &&
+				(manifest.git?.indexTree ?? null) === input.readbackEvidence.indexTree &&
+				(manifest.git?.worktreeTree ?? null) === input.readbackEvidence.worktreeTree &&
 				manifest.blobs.every((blob) => verified.has(blob.sha256))
 			);
 		};
@@ -1275,14 +1484,19 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				const board = await loadWorkspaceBoardById(scope.workspaceId);
 				const found = findCardWithColumn(board, latest.sourceTask.taskId);
 				const pathInfo = found ? await resolveTaskWorktreePath(scope, found.card) : null;
-				const verification =
-					pathInfo?.exists === true
+				const frozenGit = latest.manifest.git;
+				// 只迁卡片：停写证据是「卡还在、工作树仍不存在」（冻结之后没人启动过它）。
+				const verification = !frozenGit
+					? found && pathInfo?.exists === false && (await isTaskWorktreeDefinitelyAbsent(scope, found.card))
+						? { matches: true as const, mismatches: [] }
+						: { matches: false as const, mismatches: [found ? "冻结之后任务有了工作树" : "任务已不在看板上"] }
+					: pathInfo?.exists === true
 						? await verifyGitWorkingStateMatchesTrees({
 								worktreePath: pathInfo.path,
 								expected: {
-									headCommit: latest.manifest.git.headCommit,
-									indexTree: latest.manifest.git.indexTree,
-									worktreeTree: latest.manifest.git.worktreeTree,
+									headCommit: frozenGit.headCommit,
+									indexTree: frozenGit.indexTree,
+									worktreeTree: frozenGit.worktreeTree,
 								},
 							})
 						: { matches: false as const, mismatches: ["任务工作树不存在"] };
@@ -1526,6 +1740,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 	};
 
 	const startRecovery = () => {
+		void clearPeerTaskReleaseBatchScratchDirectoryAtStartup().catch(() => undefined);
 		void recoverPending().catch((error: unknown) => deps.warn(`[peer-task-release] 启动恢复失败：${String(error)}`));
 		leaseSweeper = setInterval(() => {
 			void sweepExpiredLeases();

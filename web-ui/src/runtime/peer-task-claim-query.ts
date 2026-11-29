@@ -22,6 +22,14 @@ export const previewPeerTaskClaim = (input: PeerTaskClaimPreviewRequest) => peer
 export const readPeerTaskClaimRecord = async (claimId: string): Promise<PeerTaskClaimRecord | null> =>
 	(await peerTaskClaimClient().getStatus.query({ claimIds: [claimId] })).claims[0] ?? null;
 
+export const readPeerTaskClaimRecords = async (claimIds: string[]): Promise<PeerTaskClaimRecord[]> =>
+	claimIds.length ? (await peerTaskClaimClient().getStatus.query({ claimIds })).claims : [];
+
+export const listClaimableSourceTasksOfPeerProject = (input: {
+	sourcePeerInstanceId: string;
+	sourceWorkspaceId: string;
+}) => peerTaskClaimClient().listClaimableSourceTasks.query(input);
+
 export const readPeerTaskClaimSourceRelationNeighborhoodSnapshot = (claimId: string) =>
 	peerTaskClaimClient().getSourceRelationNeighborhoodSnapshot.query({ claimId });
 
