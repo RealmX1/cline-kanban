@@ -61,10 +61,12 @@ import {
 	type TaskMessageInjectionRecord,
 	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
+import { TaskExecutionBlockedByPeerInstanceOwnershipTransferError } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { completeTaskMainSessionHandoverAfterUserMessage } from "../state/complete-task-main-session-handover-after-user-message";
+import type { RecoverableHookReviewLifecycleEventDeliveries } from "../state/recoverable-hook-review-lifecycle-event-deliveries";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import {
@@ -104,6 +106,7 @@ import {
 	assertOriginalBacklogTaskLaunchOccurred,
 	assertTaskMainSessionHandoverCardCanExecute,
 	assertTaskMainSessionHandoverStartIsCurrent,
+	MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED,
 	TaskMainSessionHandoverShelvedError,
 	type TaskMainSessionHandoverStartContext,
 } from "./task-main-session-handover-start-eligibility";
@@ -120,6 +123,7 @@ interface HandoverCoordinatorDependencies {
 	prepareRecoveryNativeFork?: typeof prepareCodexMainSessionHandoverRecoveryNativeFork;
 	prepareTranscriptNativeFork?: typeof prepareTaskMainSessionHandoverTranscriptNativeFork;
 	queryReportAcceptance?: typeof queryTaskMainSessionHandoverReportAcceptance;
+	hasConfirmedTurnCompletion: RecoverableHookReviewLifecycleEventDeliveries["hasConfirmedTurnCompletion"];
 	now?: () => number;
 	getTerminalManager: (scope: RuntimeTrpcWorkspaceScope) => Promise<TerminalSessionManager>;
 	loadScopedRuntimeConfig: (
@@ -144,23 +148,6 @@ function findCard(board: RuntimeBoardData, taskId: string): RuntimeBoardCard {
 	const card = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === taskId);
 	if (!card) throw new TRPCError({ code: "NOT_FOUND", message: "任务已不存在。" });
 	return card;
-}
-
-async function assertTaskCanProceedWithMainSessionHandover(
-	scope: RuntimeTrpcWorkspaceScope,
-	state: {
-		board: RuntimeBoardData;
-		sessions: Record<string, RuntimeTaskSessionSummary>;
-		persistedSessions: Record<string, RuntimeTaskSessionSummary>;
-	},
-	card: RuntimeBoardCard,
-) {
-	assertTaskMainSessionHandoverCardCanExecute(card, getTaskColumnId(state.board, card.id));
-	const operation = await readBacklogTaskStartReadinessOperation(scope.workspaceId, card.id, card.createdAt);
-	const operationId = operation?.review.operationId;
-	if (operationId !== card.taskMainSessionHandover?.verifiedBacklogLaunchOperationId)
-		assertOriginalBacklogTaskLaunchOccurred(operation, state.persistedSessions, state.sessions);
-	return operationId;
 }
 
 function replaceCard(board: RuntimeBoardData, taskId: string, change: (card: RuntimeBoardCard) => RuntimeBoardCard) {
@@ -506,6 +493,46 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			manager,
 		};
 	}
+	async function assertTaskCanProceedWithMainSessionHandover(
+		scope: RuntimeTrpcWorkspaceScope,
+		state: Awaited<ReturnType<typeof loadState>>,
+		card: RuntimeBoardCard,
+	) {
+		assertTaskMainSessionHandoverCardCanExecute(card, getTaskColumnId(state.board, card.id));
+		const operation = await readBacklogTaskStartReadinessOperation(scope.workspaceId, card.id, card.createdAt);
+		const operationId = operation?.review.operationId;
+		if (operationId !== card.taskMainSessionHandover?.verifiedBacklogLaunchOperationId)
+			await assertOriginalBacklogTaskLaunchOccurred(
+				operation,
+				deps.hasConfirmedTurnCompletion,
+				state.persistedSessions,
+				state.sessions,
+			);
+		return operationId;
+	}
+
+	async function getExecutionProhibitionForRetry(
+		scope: RuntimeTrpcWorkspaceScope,
+		state: Awaited<ReturnType<typeof loadState>>,
+		card: RuntimeBoardCard,
+	) {
+		const recovery = card.taskMainSessionHandover?.automaticRecovery;
+		if (recovery?.classification !== "execution_prohibited") return null;
+		// 已部署版本把缺少原启动证据也标成 execution_prohibited。仅重新核验这一种失败。
+		if (recovery.reason !== MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED) return recovery.reason;
+		try {
+			await assertTaskCanProceedWithMainSessionHandover(scope, state, card);
+			return null;
+		} catch (error) {
+			if (
+				!(error instanceof TaskMainSessionHandoverExecutionProhibitedError) &&
+				!(error instanceof TaskExecutionBlockedByPeerInstanceOwnershipTransferError)
+			)
+				throw error;
+			return error.message;
+		}
+	}
+
 	async function syncManager(scope: RuntimeTrpcWorkspaceScope) {
 		const state = await loadState(scope);
 		for (const summary of Object.values(state.sessions)) {
@@ -522,6 +549,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 		change: (record: TaskMainSessionHandoverRecord) => TaskMainSessionHandoverRecord,
 		expectedReportDeliveryAttempt?: number,
 		readConfirmedStoppedSessionForPersistence?: () => RuntimeTaskSessionSummary | null,
+		retryAfterVerifiedBacklogLaunch = false,
 	) {
 		await mutateWorkspaceState(scope.workspacePath, systemIntent(), (state) => {
 			const card = state.board.columns
@@ -544,11 +572,18 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			const stoppedSession = readConfirmedStoppedSessionForPersistence?.();
 			if (readConfirmedStoppedSessionForPersistence && !stoppedSession)
 				return { board: state.board, value: null, save: false };
+			const recovery = card.taskMainSessionHandover.automaticRecovery;
 			if (
-				card.taskMainSessionHandover.automaticRecovery?.classification === "execution_prohibited" &&
+				recovery?.classification === "execution_prohibited" &&
 				!["failed", "cancelled"].includes(nextRecord.status)
-			)
-				return { board: state.board, value: null, save: false };
+			) {
+				if (
+					!retryAfterVerifiedBacklogLaunch ||
+					recovery.reason !== MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED
+				)
+					return { board: state.board, value: null, save: false };
+				assertTaskMainSessionHandoverCardCanExecute(card, getTaskColumnId(state.board, taskId));
+			}
 			return {
 				board: replaceCard(state.board, taskId, (current) => ({
 					...current,
@@ -1782,29 +1817,36 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				)
 			: undefined;
 		const target = record ? state.sessions[record.targetTaskConversationSessionId] : undefined;
+		const executionProhibition =
+			record?.status === "failed" ? await getExecutionProhibitionForRetry(scope, state, card) : null;
+		const canRetryUndeliveredReport =
+			record?.status === "failed" &&
+			executionProhibition === null &&
+			isReportDefinitelyUndelivered(record, delivery);
 		const blockReason =
 			!record || record.status !== "failed"
 				? "当前没有失败的交接。"
-				: record.automaticRecovery?.classification === "execution_prohibited"
-					? record.automaticRecovery.reason
-					: resolveMainTaskConversationSessionId(card) !== record.targetTaskConversationSessionId
-						? "主会话绑定已经改变。"
-						: isConversationSessionStillGenerating(target)
-							? "原接任会话仍在生成，请等它停下后重试。"
-							: state.manager.hasPendingProgrammaticTaskChatInputDelivery?.(
-										record.targetTaskConversationSessionId,
-									)
-								? "原交接投递仍在处理中，请等待回执。"
-								: !record.materialDirectoryPath
-									? "原交接材料缺失，无法重新交接。"
-									: null;
+				: executionProhibition !== null
+					? executionProhibition
+					: record.automaticRecovery?.classification === "execution_prohibited"
+						? canRetryUndeliveredReport
+							? "已核对原启动，可重试原交接。"
+							: "上次投递可能已经发生，请打开接任会话检查。"
+						: resolveMainTaskConversationSessionId(card) !== record.targetTaskConversationSessionId
+							? "主会话绑定已经改变。"
+							: isConversationSessionStillGenerating(target)
+								? "原接任会话仍在生成，请等它停下后重试。"
+								: state.manager.hasPendingProgrammaticTaskChatInputDelivery?.(
+											record.targetTaskConversationSessionId,
+										)
+									? "原交接投递仍在处理中，请等待回执。"
+									: !record.materialDirectoryPath
+										? "原交接材料缺失，无法重新交接。"
+										: null;
 		return {
 			record,
 			recoveryAvailability: {
-				canRetryUndeliveredReport:
-					record?.status === "failed" &&
-					record.automaticRecovery?.classification !== "execution_prohibited" &&
-					isReportDefinitelyUndelivered(record, delivery),
+				canRetryUndeliveredReport,
 				canRecreateCodexSession:
 					blockReason === null &&
 					(!record || resolveTaskMainSessionHandoverTargetAgentId(record.destination) === "codex"),
@@ -2285,13 +2327,14 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				scope.workspaceId,
 				[input.taskId],
 				async () => {
-					const state = await loadPersistedWorkspaceStateById(scope.workspaceId);
+					const state = await loadState(scope);
 					const card = findCard(state.board, input.taskId);
 					const record = card.taskMainSessionHandover;
 					if (!record || record.status !== "failed")
 						throw new TRPCError({ code: "CONFLICT", message: "当前没有可重试的失败交接。" });
-					if (record.automaticRecovery?.classification === "execution_prohibited")
-						throw new TRPCError({ code: "CONFLICT", message: record.automaticRecovery.reason });
+					const executionProhibition = await getExecutionProhibitionForRetry(scope, state, card);
+					if (executionProhibition !== null)
+						throw new TRPCError({ code: "CONFLICT", message: executionProhibition });
 					const previous = findTaskMessageInjectionRecord(
 						await readTaskMessageInjectionLedger(getTaskMessageInjectionLedgerPath(state.statePath)),
 						record.targetTaskConversationSessionId,
@@ -2303,22 +2346,30 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							message: "上次投递可能已经发生，未重复发送。请打开接任会话检查并直接发消息继续。",
 						});
 					}
-					await setRecord(scope, input.taskId, record.handoverId, (current) => ({
-						...current,
-						status:
-							resolveMainTaskConversationSessionId(card) === record.sourceTaskConversationSessionId
-								? "waiting_for_sessions_to_stop"
-								: "report_delivery_pending",
-						errorMessage: null,
-						automaticRecovery: undefined,
-						reportNativeIdentityCaptureBinding: undefined,
-						reportAcceptanceProbe: undefined,
-						inputAwaitingCorrelatedProcessingHook: undefined,
-						reportCorrelatedProcessingAcceptanceEvidence: undefined,
-						reportDeliveryStartedAt: null,
-						reportDeliveryAttempt: current.reportDeliveryAttempt + 1,
-						updatedAt: Date.now(),
-					}));
+					await setRecord(
+						scope,
+						input.taskId,
+						record.handoverId,
+						(current) => ({
+							...current,
+							status:
+								resolveMainTaskConversationSessionId(card) === record.sourceTaskConversationSessionId
+									? "waiting_for_sessions_to_stop"
+									: "report_delivery_pending",
+							errorMessage: null,
+							automaticRecovery: undefined,
+							reportNativeIdentityCaptureBinding: undefined,
+							reportAcceptanceProbe: undefined,
+							inputAwaitingCorrelatedProcessingHook: undefined,
+							reportCorrelatedProcessingAcceptanceEvidence: undefined,
+							reportDeliveryStartedAt: null,
+							reportDeliveryAttempt: current.reportDeliveryAttempt + 1,
+							updatedAt: Date.now(),
+						}),
+						record.reportDeliveryAttempt,
+						undefined,
+						record.automaticRecovery?.classification === "execution_prohibited",
+					);
 				},
 			);
 			pendingScopes.set(scope.workspaceId, scope);
