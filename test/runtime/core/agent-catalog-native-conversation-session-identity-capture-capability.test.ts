@@ -23,7 +23,7 @@ describe("agent catalog native conversation session identity capability", () => 
 		const resumableByRecordedId = RUNTIME_AGENT_CATALOG.map((entry) => entry.id)
 			.filter(canAgentResumeByRecordedNativeConversationSessionId)
 			.sort();
-		expect(resumableByRecordedId).toEqual(["claude", "codex", "cursor", "kimi", "omp"]);
+		expect(resumableByRecordedId).toEqual(["antigravity", "claude", "codex", "cursor", "kimi", "omp"]);
 		expect(canAgentResumeByRecordedNativeConversationSessionId("not-a-catalog-agent")).toBe(false);
 	});
 
@@ -39,7 +39,7 @@ describe("agent catalog native conversation session identity capability", () => 
 			)
 				.map((entry) => entry.id)
 				.sort(),
-		).toEqual(["codex", "cursor"]);
+		).toEqual(["antigravity", "codex", "cursor"]);
 		expect(isRestorationContinuationGuardDisarmedOnTerminalSubmissionEdge(null)).toBe(false);
 	});
 });

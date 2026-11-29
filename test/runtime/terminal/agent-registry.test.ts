@@ -85,6 +85,19 @@ describe("agent-registry", () => {
 
 		expect(resolved).toBeNull();
 	});
+
+	it("discovers Google Antigravity through the native agy binary", () => {
+		commandDiscoveryMocks.isBinaryAvailableOnPath.mockImplementation((binary: string) => binary === "agy");
+		const response = buildRuntimeConfigResponse(createRuntimeConfigState({ selectedAgentId: "antigravity" }));
+
+		expect(response.detectedCommands).toContain("agy");
+		expect(response.effectiveCommand).toBe("agy");
+		expect(response.agents.find((agent) => agent.id === "antigravity")).toMatchObject({
+			label: "Google Antigravity",
+			installed: true,
+			defaultArgs: [],
+		});
+	});
 });
 
 describe("buildRuntimeConfigResponse", () => {
@@ -105,6 +118,7 @@ describe("buildRuntimeConfigResponse", () => {
 			"kiro",
 			"kimi",
 			"omp",
+			"antigravity",
 		]);
 		expect(response.agents.find((agent) => agent.id === "claude")?.defaultArgs).toEqual([]);
 		expect(response.agents.find((agent) => agent.id === "codex")?.defaultArgs).toEqual([]);
@@ -130,6 +144,7 @@ describe("buildRuntimeConfigResponse", () => {
 			"kiro",
 			"kimi",
 			"omp",
+			"antigravity",
 		]);
 		expect(response.agents.find((agent) => agent.id === "claude")?.defaultArgs).toEqual([]);
 		expect(response.agents.find((agent) => agent.id === "codex")?.defaultArgs).toEqual([]);

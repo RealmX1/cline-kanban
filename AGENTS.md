@@ -13,7 +13,7 @@
 
 ## 部署后验证与工作流边界
 
-- 任务实现完成后、宣告完成或进入 review 前，先按 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md` 跑简化 RVF：并行派 Opus 5.5 与 Codex GPT-6.2-Astra（effort 均为 high）独立审核，主 agent 整合后自行或派 subagent 核实并修复。纯调查、只出方案与 trivial 改动跳过；用户当次另有指定时从其说法。
+- 任务实现完成后、宣告完成或进入 review 前，按 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md` 跑简化 RVF。默认并行派三位独立审核者，可行时至少两位来自与主 agent 不同的 harness。等本轮审核全部返回或确认无法完成再汇总。纯调查、只出方案、trivial 改动和用户指定范围按 skill 处理。
 - 任务实现收尾 / 宣告完成 / 进入 review 前，必须调用 `cline-kanban-post-deploy-verification-authoring`，只注册真实实例才能验证的断言；行为变化时幂等 reconcile。
 - 本地部署的持久阶段与复盘由独立 producer 配合通用 `task command-execution` 承接，不另建调度器；授权、候选绑定、幂等登记和独立发现合同见 `docs/local-deployment-execution-and-retrospective.md`。
 - Kanban 仅提供通用任务、会话、等待与重启恢复；不编排 RVF 分界、自动 rewind、Land 再投递或阶段资格。人工 rewind、checkpoint、原生 fork 与前缀核验继续保留。

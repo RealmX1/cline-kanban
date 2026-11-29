@@ -21,6 +21,8 @@ export type RuntimeAgentNativeConversationSessionIdentityCaptureMethod =
 	| "agent_hook_stdin_session_id"
 	// kanban 安装的托管扩展上报（omp TUI）；omp 的 ACP 通道另由会话握手给出。
 	| "managed_agent_extension_ingest"
+	// agy 向单次启动配置的 title 命令提供实际打开的 conversation_id。
+	| "agent_terminal_title_callback"
 	// kanban 在 spawn 前自己分配 id，再让 agent 以该 id 开局（Cursor：`--resume <新 UUID>`）。
 	| "kanban_assigned_before_agent_launch"
 	// 没有任何采集路径：续跑只能落到 agent 自己的「最近一段」。
@@ -176,6 +178,18 @@ export const RUNTIME_AGENT_CATALOG: RuntimeAgentCatalogEntry[] = [
 		restorationContinuationGuardDisarmSignal: "agent_user_prompt_submit_hook",
 		nativeConversationHarnessBackgroundSessionDaemonOwnershipInspectionMethod: "not_applicable",
 	},
+	{
+		id: "antigravity",
+		label: "Google Antigravity",
+		binary: "agy",
+		baseArgs: [],
+		autonomousArgs: ["--dangerously-skip-permissions"],
+		installUrl: "https://antigravity.google/docs/getting-started?tab=cli",
+		sessionTransport: "pty_terminal",
+		nativeConversationSessionIdentityCaptureMethod: "agent_terminal_title_callback",
+		restorationContinuationGuardDisarmSignal: "terminal_submission_edge_without_reliable_user_prompt_submit_hook",
+		nativeConversationHarnessBackgroundSessionDaemonOwnershipInspectionMethod: "not_applicable",
+	},
 ];
 
 // 下列 agent 允许启动；适配维护范围以 AGENTS.md 为准。
@@ -188,6 +202,7 @@ export const RUNTIME_LAUNCH_SUPPORTED_AGENT_IDS: readonly RuntimeAgentId[] = [
 	"kiro",
 	"kimi",
 	"omp",
+	"antigravity",
 	// "opencode",
 	// "gemini",
 ];
@@ -293,6 +308,7 @@ export function canAgentResumeByRecordedNativeConversationSessionId(agentId: str
 	return (
 		captureMethod === "agent_hook_stdin_session_id" ||
 		captureMethod === "managed_agent_extension_ingest" ||
+		captureMethod === "agent_terminal_title_callback" ||
 		captureMethod === "kanban_assigned_before_agent_launch"
 	);
 }

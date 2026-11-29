@@ -22,6 +22,7 @@ export interface CreateTerminalProtocolFilterStateOptions {
 export interface FilterTerminalProtocolOutputOptions {
 	onOsc10ForegroundQuery?: () => void;
 	onOsc11BackgroundQuery?: () => void;
+	consumeTerminalTitle?: (title: string) => boolean;
 }
 
 export function createTerminalProtocolFilterState(
@@ -132,6 +133,8 @@ export function filterTerminalProtocolOutput(
 				options.onOsc10ForegroundQuery?.();
 			} else if (state.interceptOscColorQueries && content === "11;?") {
 				options.onOsc11BackgroundQuery?.();
+			} else if (/^[012];/.test(content) && options.consumeTerminalTitle?.(content.slice(2))) {
+				// A task agent can reserve a title format for its structured status.
 			} else {
 				segments.push(source.subarray(sequenceStart, sequenceEnd));
 			}
