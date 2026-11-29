@@ -841,6 +841,7 @@ import {
 } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { getTaskRvfHistory } from "../rvf-task-review-history/task-rvf-history-query-service";
 import { buildConditionalWorkspaceChangesResponse } from "../server/conditional-workspace-changes";
+import type { TaskSessionStartAuthorization } from "../server/task-main-session-handover-start-eligibility";
 import { assertWorkspaceHasNotBeenConsolidated } from "../state/duplicate-project-consolidation-status";
 import { globalMarkdownDraftStore } from "../state/global-markdown-draft-store";
 import { savePersistentAgentPromptFileAttachment } from "../state/persistent-agent-prompt-file-attachments";
@@ -1010,6 +1011,7 @@ export interface RuntimeTrpcContext {
 			input: RuntimeTaskSessionStartRequest,
 			beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>,
 			backlogTaskStartReadinessOperationId?: string,
+			startAuthorization?: TaskSessionStartAuthorization,
 		) => Promise<RuntimeTaskSessionStartResponse>;
 		stopTaskSession: (
 			scope: RuntimeTrpcWorkspaceScope,
@@ -2397,10 +2399,10 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskSessionStartRequestSchema)
 		.output(runtimeTaskSessionStartResponseSchema)
 		.mutation(async ({ ctx, input }) => {
-			if (
+			const isExplicitStart =
 				!input.taskSessionStartOriginDeclaredByClient ||
-				input.taskSessionStartOriginDeclaredByClient === "external_entry_point"
-			)
+				input.taskSessionStartOriginDeclaredByClient === "external_entry_point";
+			if (isExplicitStart)
 				await ctx.runtimeApi.recordExplicitTaskConversationSessionStart(ctx.workspaceScope, input.taskId);
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			return await ctx.runtimeApi.startTaskSession(
@@ -2409,6 +2411,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 				peerOrigin
 					? { ...input, prompt: prefixTextWithPeerKanbanInstanceOriginLine(input.prompt, peerOrigin) }
 					: input,
+				undefined,
+				undefined,
+				isExplicitStart ? { kind: "explicit_resume" } : undefined,
 			);
 		}),
 	stopTaskSession: workspaceProcedure

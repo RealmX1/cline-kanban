@@ -139,6 +139,8 @@ Sessions 提供「交接主会话」，支持 Claude、Codex、Cursor、Droid、
 
 双方的原生身份、存储归属及独立启动设置与主绑定一起保存。`startTaskSession` 省略 `workspaceTaskId` 时按 Task 默认入口跟随当前主绑定；显式传入时按 session 寻址。已有 peer 和已准备的 fork 按精确原生 ID 冷恢复，不使用 cwd-latest，也不通过「fork 当前主会话」再次分支。全新目标尚未建立原生对话时安全地全新启动；fork 保留原生模型，不被卡片旧 override 覆盖。
 
+Backlog 卡先经任务开启入口启动。原启动有实际进程证据时，交接记录固定已核验的开启操作 ID，供切主后冷恢复复用。接任启动按服务端持有的任务版本、交接 ID 和目标会话核验，即使 Initial Prompt 接受回执仍待补查也可交接。首发补查始终使用原启动会话和代次；交接汇报按自己的投递身份独立核验。
+
 全新目标在首条输入前可能尚无原生 ID。运行时先持久固定目标 Agent、进程代际、工作目录及适用的存储归属；可信原生 hook 带回同代际身份后固定只读接受查询的目标。迟到的旧代际 hook 不得覆盖绑定。Droid/Kiro 没有可靠原生 ID 读取器时，必须同时具备完整正文输入 hook 和同代际后续处理 hook；前置输入、Enter 或活进程均不证明接受。新输入会使旧候选失效，避免跨回合串证。
 
 材料契约在 `src/core/task-main-session-handover-contract.ts`。Claude 采集器保留 ExitPlanMode 成功回执与计划逐字匹配的批准判据。通用采集器复用各 harness 可信历史分页、分段祖先及消息去重，保留内嵌 `<proposed_plan>`、明确计划路径、最后连续非工具正文、需求、阶段目标、git 状态和用户补充；普通历史文本不推断为批准。读取、fork 和补证均跟随 `codexConversationStorageHomeDirectoryPath` 及迁移记录，不能按默认目录猜选。

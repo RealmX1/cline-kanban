@@ -30,10 +30,17 @@ import {
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { reconcileCodexUserQuestionTranscriptForTask } from "../server/codex-user-question-transcript-reconciliation";
 import { assertTaskMainSessionHandoverExistingTargetBinding } from "../server/task-main-session-handover-existing-target";
+import {
+	assertTaskMainSessionHandoverCardCanExecute,
+	assertTaskMainSessionHandoverStartIsCurrent,
+	isTaskMainSessionHandoverPausedByExplicitStop,
+	resolveTaskMainSessionHandoverForDurableTargetResume,
+} from "../server/task-main-session-handover-start-eligibility";
 import { assertTaskSessionIsNotPendingProjectConsolidation } from "../state/duplicate-project-consolidation-status";
 import { requestSessionOwnedBackgroundAgentExecutionCancellation } from "../state/session-owned-background-agent-executions";
 import { readTaskExecutionFenceOfSession } from "../state/workspace-task-execution-fence-registries";
 import { computeAssistantMessageProvenanceSha256 } from "../task-conversation-sessions/explicit-session-report";
+import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
 import { createTaskConversationSessionService } from "../task-conversation-sessions/task-conversation-session-service";
 import {
 	reconcileAutomaticTaskNameBackfills,
@@ -91,6 +98,7 @@ import type {
 	RuntimeAgentId,
 	RuntimeAgentNativeConversationSessionIdentity,
 	RuntimeBoardCard,
+	RuntimeBoardColumnId,
 	RuntimeBoardData,
 	RuntimeCommandRunResponse,
 	RuntimePlannedHandoverRestartRequest,
@@ -225,7 +233,9 @@ import {
 	mutateWorkspaceState,
 } from "../state/workspace-state";
 import {
+	isTaskClosureLifecycleCancellationRequested,
 	listTaskClosureOperations,
+	readTaskClosureOperation,
 	requestTaskClosureLifecycleCancellation,
 	withTaskClosureLifecycleLocks,
 } from "../task-closure/task-closure-operation-store";
@@ -635,6 +645,7 @@ async function persistMostRecentlyLaunchedAgentSessionAgentIdOntoCard(options: {
 }
 
 export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrpcContext["runtimeApi"] {
+	const sessionOperations = createTaskConversationSessionOperationStore();
 	const debugResetTargetPaths = [join(homedir(), ".cline", "kanban"), join(homedir(), ".cline", "worktrees")] as const;
 
 	const buildConfigResponse = (runtimeConfig: RuntimeConfigState) => buildRuntimeConfigResponse(runtimeConfig);
@@ -1327,7 +1338,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			input,
 			beforeAgentProcessLaunch,
 			backlogTaskStartReadinessOperationId,
+			startAuthorization,
 		) => {
+			const mainSessionHandoverStart =
+				startAuthorization?.kind === "main_session_handover" ? startAuthorization : undefined;
 			const startRequestReceivedAt = Date.now();
 			let diagnosticTaskId = "(unparsed)";
 			let requestedAgentIdForDiagnostics: RuntimeAgentId | null = null;
@@ -1385,24 +1399,35 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				requestedTerminalRowsForDiagnostics = body.rows ?? null;
 				const startBoard = await loadWorkspaceBoardById(workspaceScope.workspaceId);
 				const directCard = findWorkspaceBoardCard(startBoard, body.taskId);
-				if (
-					!body.workspaceTaskId &&
-					directCard?.mainTaskConversationSessionId &&
-					directCard.mainTaskConversationSessionId !== body.taskId
-				) {
+				if (!mainSessionHandoverStart && !body.workspaceTaskId && directCard?.mainTaskConversationSessionId) {
+					const targetId = directCard.mainTaskConversationSessionId;
+					const acp = await deps.getScopedAcpTaskSessionService(workspaceScope);
 					const manager = await deps.getScopedTerminalManager(workspaceScope);
-					const primary = manager.getSummary(directCard.mainTaskConversationSessionId);
-					if (!primary) return { ok: false, summary: null, error: "当前主会话记录缺失，未退回原 Claude 会话。" };
+					const primary =
+						acp.getSummary(targetId) ??
+						manager.getSummary(targetId) ??
+						(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[targetId];
+					if (!primary) return { ok: false, summary: null, error: "当前主会话记录缺失，无法恢复。" };
 					const resumed = await buildTaskConversationSessionDurableResumeRequest(workspaceScope, primary);
 					if (!resumed) return { ok: false, summary: null, error: "当前主会话无法恢复。" };
-					return await runtimeApi.startTaskSession(workspaceScope, resumed, beforeAgentProcessLaunch);
-				}
-				const owningCard = findWorkspaceBoardCard(startBoard, body.workspaceTaskId ?? body.taskId);
-				const owningCardIsInBacklog =
-					owningCard &&
-					startBoard.columns.some(
-						(column) => column.id === "backlog" && column.cards.some((card) => card.id === owningCard.id),
+					return await runtimeApi.startTaskSession(
+						workspaceScope,
+						{
+							...resumed,
+							cols: body.cols,
+							rows: body.rows,
+							resumeFromTrash: body.resumeFromTrash,
+							taskSessionStartOriginDeclaredByClient: body.taskSessionStartOriginDeclaredByClient,
+						},
+						beforeAgentProcessLaunch,
+						undefined,
+						startAuthorization,
 					);
+				}
+				const hostTaskId = body.workspaceTaskId ?? body.taskId;
+				const owningCard = findWorkspaceBoardCard(startBoard, hostTaskId);
+				const owningCardColumn = getTaskColumnId(startBoard, hostTaskId);
+				const owningCardIsInBacklog = owningCardColumn === "backlog";
 				const pendingBacklogStart =
 					owningCard && !owningCardIsInBacklog
 						? await readBacklogTaskStartReadinessOperation(
@@ -1411,9 +1436,152 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								owningCard.createdAt,
 							)
 						: null;
+				if (mainSessionHandoverStart) {
+					assertTaskMainSessionHandoverStartIsCurrent(
+						owningCard,
+						owningCardColumn,
+						mainSessionHandoverStart,
+						body.taskId,
+						body.agentId,
+					);
+					if (
+						pendingBacklogStart &&
+						pendingBacklogStart.review.phase !== "started" &&
+						owningCard?.taskMainSessionHandover?.verifiedBacklogLaunchOperationId !==
+							pendingBacklogStart.review.operationId
+					)
+						throw new Error("原 Backlog 启动证据已变化，未启动接任会话。");
+				}
+				const reopening = startAuthorization?.kind === "reopen_from_done" ? startAuthorization : undefined;
+				const checkDoneReopen = async (card: RuntimeBoardCard | null, column: RuntimeBoardColumnId | null) => {
+					if (!reopening) return;
+					const operation =
+						card &&
+						(await readTaskClosureOperation(
+							{
+								workspaceId: workspaceScope.workspaceId,
+								taskId: card.id,
+								taskIncarnationCreatedAtEpochMs: card.createdAt,
+							},
+							reopening.closureOperationId,
+						));
+					if (
+						!body.resumeFromTrash ||
+						column !== "review" ||
+						operation?.reopening?.phase !== "resuming_session" ||
+						(card?.taskClosureSummary?.isCurrentlyClosed &&
+							operation.closureRecord?.closureRequestId !== card.taskClosureSummary.closureRequestId) ||
+						(await isTaskClosureLifecycleCancellationRequested(operation))
+					)
+						throw new Error("Done 重开的持久授权已变化，未恢复会话。");
+					await conversationSessions.assertAutomaticSessionResumeNotExplicitlyStopped(workspaceScope, hostTaskId);
+					if (hostTaskId !== body.taskId)
+						await conversationSessions.assertAutomaticSessionResumeNotExplicitlyStopped(
+							workspaceScope,
+							body.taskId,
+						);
+				};
+				if (reopening) await checkDoneReopen(owningCard, owningCardColumn);
+				const allowsStoppedResume = Boolean(reopening || startAuthorization?.kind === "explicit_resume");
+				const resumableHandover = resolveTaskMainSessionHandoverForDurableTargetResume(
+					owningCard,
+					body.taskId,
+					allowsStoppedResume,
+				);
+				let revalidateHandoverResumeBeforeLaunch: (() => Promise<void>) | undefined;
+				if (
+					!mainSessionHandoverStart &&
+					!owningCardIsInBacklog &&
+					pendingBacklogStart &&
+					pendingBacklogStart.review.phase !== "started" &&
+					owningCard &&
+					resumableHandover &&
+					body.resumePriorAgentConversationWithoutResendingPrompt === true &&
+					!body.prompt?.trim()
+				) {
+					const targetSessionId = body.taskId;
+					const persisted = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+					const target = resolveTaskChatMessageTargetConversationSessionSummary(
+						owningCard,
+						persisted.sessions,
+						targetSessionId,
+					);
+					const identity = target?.agentNativeConversationSessionIdentity;
+					if (target && identity && identity.sourceAgentId === target.agentId) {
+						const resumed = await buildTaskConversationSessionDurableResumeRequest(workspaceScope, target);
+						if (resumed) {
+							assertTaskMainSessionHandoverCardCanExecute(owningCard, owningCardColumn, Boolean(reopening));
+							const clearsPreviousStop =
+								startAuthorization?.kind === "explicit_resume" &&
+								isTaskMainSessionHandoverPausedByExplicitStop(resumableHandover);
+							const stopObservation = clearsPreviousStop
+								? await sessionOperations.observeExplicitStopMarkerVersion(workspaceScope)
+								: null;
+							body = {
+								...resumed,
+								cols: body.cols,
+								rows: body.rows,
+								resumeFromTrash: body.resumeFromTrash,
+								taskSessionStartOriginDeclaredByClient: body.taskSessionStartOriginDeclaredByClient,
+							};
+							revalidateHandoverResumeBeforeLaunch = async () => {
+								const latest = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+								const card = findWorkspaceBoardCard(latest.board, hostTaskId);
+								const current = resolveTaskMainSessionHandoverForDurableTargetResume(
+									card,
+									targetSessionId,
+									allowsStoppedResume,
+								);
+								const session =
+									card &&
+									resolveTaskChatMessageTargetConversationSessionSummary(
+										card,
+										latest.sessions,
+										targetSessionId,
+									);
+								const managerSummary =
+									resolveRuntimeAgentSessionTransportFromSummary(target) === "acp_stdio_subprocess"
+										? (await deps.getScopedAcpTaskSessionService(workspaceScope)).getSummary(targetSessionId)
+										: (await deps.getScopedTerminalManager(workspaceScope)).getSummary(targetSessionId);
+								if (
+									!card ||
+									card.createdAt !== owningCard.createdAt ||
+									current?.handoverId !== resumableHandover.handoverId ||
+									(isTaskMainSessionHandoverPausedByExplicitStop(current) &&
+										(!isTaskMainSessionHandoverPausedByExplicitStop(resumableHandover) ||
+											current.updatedAt !== resumableHandover.updatedAt)) ||
+									session?.agentNativeConversationSessionIdentity?.nativeSessionId !==
+										identity.nativeSessionId ||
+									session?.agentNativeConversationSessionIdentity?.sourceAgentId !== identity.sourceAgentId ||
+									managerSummary?.agentNativeConversationSessionIdentity?.nativeSessionId !==
+										identity.nativeSessionId ||
+									managerSummary?.agentNativeConversationSessionIdentity?.sourceAgentId !==
+										identity.sourceAgentId
+								)
+									throw new Error("接任会话的持久身份或执行资格已改变，未恢复。");
+								assertTaskMainSessionHandoverCardCanExecute(
+									card,
+									getTaskColumnId(latest.board, hostTaskId),
+									Boolean(reopening),
+								);
+								if (
+									stopObservation !== null &&
+									!(await sessionOperations.clearExplicitStopMarkersIfObservationUnchanged(
+										workspaceScope,
+										[hostTaskId, targetSessionId],
+										stopObservation,
+									))
+								)
+									throw new Error("已收到新的 Stop，未恢复接任会话。");
+							};
+						}
+					}
+				}
 				if (
 					owningCardIsInBacklog ||
-					(pendingBacklogStart &&
+					(!mainSessionHandoverStart &&
+						!revalidateHandoverResumeBeforeLaunch &&
+						pendingBacklogStart &&
 						pendingBacklogStart.review.phase !== "started" &&
 						(!beforeAgentProcessLaunch ||
 							pendingBacklogStart.review.operationId !== backlogTaskStartReadinessOperationId))
@@ -1423,6 +1591,32 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						summary: null,
 						error: "Backlog 必须通过 taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress 核对启动资格并保留启动记录。",
 					};
+				const revalidateHandoverBeforeLaunch = mainSessionHandoverStart
+					? async () => {
+							const latest = await loadWorkspaceBoardById(workspaceScope.workspaceId);
+							assertTaskMainSessionHandoverStartIsCurrent(
+								findWorkspaceBoardCard(latest, hostTaskId),
+								getTaskColumnId(latest, hostTaskId),
+								mainSessionHandoverStart,
+								body.taskId,
+								body.agentId,
+							);
+						}
+					: revalidateHandoverResumeBeforeLaunch;
+				const validateBeforeAgentProcessLaunch =
+					revalidateHandoverBeforeLaunch || reopening
+						? async (launchingSummary: RuntimeTaskSessionSummary) => {
+								if (reopening) {
+									const latest = await loadWorkspaceBoardById(workspaceScope.workspaceId);
+									await checkDoneReopen(
+										findWorkspaceBoardCard(latest, hostTaskId),
+										getTaskColumnId(latest, hostTaskId),
+									);
+								}
+								await revalidateHandoverBeforeLaunch?.();
+								await beforeAgentProcessLaunch?.(launchingSummary);
+							}
+						: beforeAgentProcessLaunch;
 				if (owningCard?.independentTaskCreationProvenance) {
 					await assertIndependentTaskSourceLandedBeforeInitialStart({
 						workspaceId: workspaceScope.workspaceId,
@@ -1880,7 +2074,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					await revalidateMainContextForkSourceBeforeLaunch?.();
 					const acpSummary = await acpTaskSessionService.startTaskSession({
 						taskId: body.taskId,
-						beforeAgentProcessLaunch,
+						beforeAgentProcessLaunch: validateBeforeAgentProcessLaunch,
 						workspaceTaskId,
 						taskConversationSessionMetadata,
 						agentId: effectiveAgentId,
@@ -2025,7 +2219,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							? { codexReasoningEffortFollowsNativeConfiguration: true }
 							: {}),
 						taskId: body.taskId,
-						beforeAgentProcessLaunch,
+						beforeAgentProcessLaunch: validateBeforeAgentProcessLaunch,
 						workspaceTaskId,
 						taskConversationSessionMetadata: body.taskConversationSessionMetadata,
 						taskConversationMode: body.taskConversationMode,
@@ -2069,7 +2263,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					body.taskSessionStartOriginDeclaredByClient ?? "external_entry_point",
 				);
 				latestStartedSummaryForDiagnostics = summary;
-				if (backlogTaskStartReadinessOperationId && summary.pid === null && summary.startedAt === null)
+				if (
+					(backlogTaskStartReadinessOperationId ||
+						mainSessionHandoverStart ||
+						revalidateHandoverResumeBeforeLaunch) &&
+					summary.pid === null &&
+					summary.startedAt === null
+				)
 					return { ok: false, summary, error: "用户已停止待启动的会话。" };
 				recordStartDiagnostic("runtime_started", startFailurePhase);
 				const terminalStartRejectedBecauseHostTaskCardRemovedDuringStart =
@@ -3724,13 +3924,16 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			) {
 				return { ok: false, summary: null, error: "主会话正在交接或等待用户消息，暂不接受自动继续。" };
 			}
-			const humanMessageHandoverId =
+			const humanMessageHandover =
 				input.source == null
-					? (board.columns
+					? board.columns
 							.flatMap((column) => column.cards)
 							.find((card) => card.mainTaskConversationSessionId === resolvedSessionId)?.taskMainSessionHandover
-							?.handoverId ?? null)
 					: null;
+			const humanMessageHandoverId = humanMessageHandover?.handoverId;
+			const explicitlyResumesStoppedHandover = isTaskMainSessionHandoverPausedByExplicitStop(
+				humanMessageHandover ?? undefined,
+			);
 			const completeHandoverAfterConfirmedHumanMessage = async () => {
 				if (!humanMessageHandoverId) return;
 				try {
@@ -3774,23 +3977,30 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						metadata &&
 						(metadata.taskConversationSessionRole === "task_collaborator" ||
 							(metadata.taskConversationSessionRole === "main" &&
-								metadata.workspaceTaskId !== previousSummary?.taskId)) &&
+								(metadata.workspaceTaskId !== previousSummary?.taskId || explicitlyResumesStoppedHandover))) &&
 						settings &&
 						previousSummary
 					) {
 						const resumedFromMemory =
-							settings.sessionTransport === "acp_stdio_subprocess"
+							!explicitlyResumesStoppedHandover &&
+							(settings.sessionTransport === "acp_stdio_subprocess"
 								? await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(input.taskId)
 								: await terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
 										input.taskId,
-									);
+									));
 						if (!resumedFromMemory) {
 							const resumeRequest = await buildTaskConversationSessionDurableResumeRequest(
 								workspaceScope,
 								previousSummary,
 							);
 							if (!resumeRequest) return { ok: false, summary: null, error: "协作会话的宿主任务不存在。" };
-							const resumed = await runtimeApi.startTaskSession(workspaceScope, resumeRequest);
+							const resumed = await runtimeApi.startTaskSession(
+								workspaceScope,
+								resumeRequest,
+								undefined,
+								undefined,
+								explicitlyResumesStoppedHandover ? { kind: "explicit_resume" } : undefined,
+							);
 							if (!resumed.ok) return { ok: false, summary: resumed.summary, error: resumed.error };
 						}
 					}
@@ -4633,7 +4843,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		},
 	};
 	const startTaskSessionWithoutClosureLock = runtimeApi.startTaskSession;
-	runtimeApi.startTaskSession = async (scope, input, beforeAgentProcessLaunch, backlogTaskStartReadinessOperationId) =>
+	runtimeApi.startTaskSession = async (
+		scope,
+		input,
+		beforeAgentProcessLaunch,
+		backlogTaskStartReadinessOperationId,
+		startAuthorization,
+	) =>
 		await serializeSessionStartupAgainstTaskClosure(
 			scope,
 			() => input.workspaceTaskId ?? resolveSessionCategoryAndAttributedTaskCardId(input).attributedTaskCardId,
@@ -4643,6 +4859,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					input,
 					beforeAgentProcessLaunch,
 					backlogTaskStartReadinessOperationId,
+					startAuthorization,
 				),
 			(error) => ({ ok: false, summary: null, error }),
 		);
