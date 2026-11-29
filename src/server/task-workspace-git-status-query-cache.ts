@@ -7,7 +7,7 @@ import type {
 import { readTaskCommitIntegrationProvenanceVersionsByTaskId } from "../workspace/task-commit-integration-provenance";
 import {
 	type CachedTaskWorkspaceMetadata,
-	createBaseRefTipResolver,
+	createEffectiveTaskBaseRefResolver,
 	loadTaskWorkspaceMetadata,
 } from "../workspace/task-worktree-git-metadata-probe";
 
@@ -192,7 +192,7 @@ export function createTaskWorkspaceGitStatusQueryCache(deps: {
 			)
 				cacheEntriesByTaskWorkspaceGitStatusQueryKey.delete(key);
 		}
-		const resolveBaseRefTip = createBaseRefTipResolver(scope.workspacePath);
+		const resolveEffectiveBaseRef = createEffectiveTaskBaseRefResolver(scope.workspacePath);
 		const results = await Promise.all(
 			tasks.map(async ({ card, columnId }) => {
 				const identity = taskWorkspaceGitStatusQueryIdentity(card);
@@ -225,7 +225,7 @@ export function createTaskWorkspaceGitStatusQueryCache(deps: {
 									taskCardAutoReviewEnabled: card.autoReviewEnabled === true,
 								},
 								cachedBeforeProbe,
-								resolveBaseRefTip,
+								resolveEffectiveBaseRef,
 							),
 						)
 						.then(

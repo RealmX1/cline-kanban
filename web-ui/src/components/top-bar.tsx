@@ -227,7 +227,7 @@ function TopBarGitStatusSection({
 						<TaskRetainedCommittedLineChangeIndicator
 							workspaceId={workspaceId}
 							taskId={selectedTaskId}
-							baseRef={selectedTaskBaseRef ?? "main"}
+							baseRef={taskWorkspaceSnapshot?.effectiveBaseRef ?? selectedTaskBaseRef ?? "main"}
 							summary={taskWorkspaceSnapshot?.taskRetainedCommittedLineChangeSummary}
 						/>
 					}
