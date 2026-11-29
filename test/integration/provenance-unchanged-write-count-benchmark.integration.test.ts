@@ -41,14 +41,16 @@ import {statSync,writeFileSync,readFileSync} from "node:fs";
 import {join} from "node:path";
 import {loadWorkspaceContext,getWorkspaceDirectoryPath} from ${JSON.stringify(join(source, "src/state/workspace-state.ts"))};
 import {recordTaskWorktreeCreationCommitProvenance} from ${JSON.stringify(join(source, "src/workspace/task-commit-integration-provenance.ts"))};
-import {loadTaskWorkspaceMetadata,createBaseRefTipResolver} from ${JSON.stringify(join(source, "src/workspace/task-worktree-git-metadata-probe.ts"))};
+import * as probeModule from ${JSON.stringify(join(source, "src/workspace/task-worktree-git-metadata-probe.ts"))};
+const {loadTaskWorkspaceMetadata}=probeModule;
+const createBaseRefResolver=(probeModule as Record<string,unknown>).createEffectiveTaskBaseRefResolver ?? (probeModule as Record<string,unknown>).createBaseRefTipResolver;
 const repoPath=${JSON.stringify(repository.repositoryPath)};
 const worktreePath=${JSON.stringify(worktreePath)};
 const workspaceId=(await loadWorkspaceContext(repoPath)).workspaceId;
 await recordTaskWorktreeCreationCommitProvenance({workspaceId,taskId:"provenance-target",baseRef:"main",initialBaseCommit:${JSON.stringify(head)}});
 const path=join(getWorkspaceDirectoryPath(workspaceId),"task-commit-integration-provenance.json");
 const task={taskId:"provenance-target",baseRef:"main"};
-let current=await loadTaskWorkspaceMetadata(workspaceId,repoPath,task,null,createBaseRefTipResolver(repoPath));
+let current=await loadTaskWorkspaceMetadata(workspaceId,repoPath,task,null,(createBaseRefResolver as (p:string)=>unknown)(repoPath) as never);
 if(!current?.data.exists || current.data.workspaceGitStatus.taskCommitIntegrationTrackingStatus!=="complete")throw new Error("无有效初始元数据: "+JSON.stringify(current));
 const originalSnapshot=JSON.parse(readFileSync(path,"utf8")).tasks[task.taskId].lastWorkspaceGitSnapshot;
 const results=[];
@@ -58,7 +60,7 @@ for(const scenario of ["stable-cache","dirty-working-tree"]){
   if(scenario==="dirty-working-tree") { writeFileSync(join(worktreePath,"tracked.txt"),"changed\\n".repeat(index+1)); current={...current,lastFullRefreshAtMs:0}; }
   const before=statSync(path,{bigint:true}).mtimeNs;
   const started=performance.now();
-  current=await loadTaskWorkspaceMetadata(workspaceId,repoPath,task,current,createBaseRefTipResolver(repoPath));
+  current=await loadTaskWorkspaceMetadata(workspaceId,repoPath,task,current,(createBaseRefResolver as (p:string)=>unknown)(repoPath) as never);
   durations.push(performance.now()-started);
   if(statSync(path,{bigint:true}).mtimeNs!==before)writes++;
  }

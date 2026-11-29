@@ -88,6 +88,7 @@ export async function assertIndependentTaskSourceLandedBeforeInitialStart(input:
 		repoPath: input.repoPath,
 		worktreePath: path,
 		baseRef: "main",
+		disableEffectiveBaseRefPromotion: true,
 		worktreeExists: exists,
 	});
 	if (

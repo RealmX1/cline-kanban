@@ -1,11 +1,27 @@
-import type { RuntimeBoardColumnId, RuntimeTaskWorkspaceMetadata, RuntimeTaskWorktreeMode } from "../core/api-contract";
+import type {
+	RuntimeBoardColumnId,
+	RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind,
+	RuntimeTaskWorkspaceMetadata,
+	RuntimeTaskWorktreeMode,
+} from "../core/api-contract";
+import {
+	createEffectiveTaskBaseRefResolver,
+	type EffectiveTaskBaseRefResolution,
+	type EffectiveTaskBaseRefResolver,
+	readBaseRefTipCommit,
+} from "./effective-task-base-ref-resolution";
 import { computeWorktreeGitChangeToken } from "./git-change-token";
 import { workspaceMetadataGitSpawnConcurrencyLimiter } from "./git-concurrency";
 import { getGitSyncSummary, probeGitWorkspaceState } from "./git-sync";
 import { runGit } from "./git-utils";
-import { refreshTaskCommitIntegrationProvenance } from "./task-commit-integration-provenance";
+import {
+	readTaskCommitIntegrationProvenanceFallbackAnchorCommits,
+	refreshTaskCommitIntegrationProvenance,
+} from "./task-commit-integration-provenance";
 import { createUnavailableTaskRetainedCommittedLineChangeHistory } from "./task-retained-committed-line-change-statistics";
 import { getTaskWorkspacePathInfo } from "./task-worktree";
+
+export { createEffectiveTaskBaseRefResolver, type EffectiveTaskBaseRefResolver };
 
 // 单个任务 worktree 的 git 元数据探针（ahead/behind、未提交改动统计、fork-point、集成溯源）。
 // 两个调用方共用这一份，不各写一遍：
@@ -69,9 +85,14 @@ export interface CachedTaskWorkspaceMetadata {
 	stateToken: string | null;
 	cheapChangeToken: string | null;
 	headReflogChangeToken?: string;
-	// 上次算出这份数据时 base 分支的 tip commit。**门控必读**：廉价 fs-stat token 与 probe 的 stateToken
-	// 都只反映 worktree 自身，捕获不到 base 分支单方面推进；不比对这一项，commitsBehindBaseRef 会被永久冻结。
+	// 上次算出这份数据时有效对比基准及其 tip commit。**门控必读**：廉价 fs-stat token 与 probe 的 stateToken
+	// 都只反映 worktree 自身，捕获不到 base 分支单方面推进或原 baseRef 合入默认分支后升格；不比对这些项，
+	// commitsBehindBaseRef 与有效基准会被永久冻结。
 	baseRefTipCommit: string | null;
+	effectiveBaseRef?: string;
+	repositoryDefaultBranch?: string | null;
+	baseRefComparisonTargetKind?: RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind;
+	isEffectiveBaseRefRepositoryDefaultBranch?: boolean;
 	lastFullRefreshAtMs: number;
 	// 最近一次观察到 worktree 有 git 层面变化的时刻（与上次缓存相比廉价 token 或 stateToken 变了）；首轮探测没有
 	// 比较基准，不算变化，记 null。决定兜底刷新是否仍在热档。
@@ -123,10 +144,23 @@ export function resolveGitMetadataFullRefreshIntervalForTaskWorktreeMs(input: {
 	);
 }
 
+function isResolvedEffectiveBaseRefUnchanged(
+	current: CachedTaskWorkspaceMetadata,
+	resolvedBase: EffectiveTaskBaseRefResolution,
+): boolean {
+	return (
+		current.baseRefTipCommit === resolvedBase.effectiveBaseRefTipCommit &&
+		current.effectiveBaseRef === resolvedBase.effectiveBaseRef &&
+		current.repositoryDefaultBranch === resolvedBase.repositoryDefaultBranch &&
+		current.baseRefComparisonTargetKind === resolvedBase.baseRefComparisonTargetKind &&
+		current.isEffectiveBaseRefRepositoryDefaultBranch === resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch
+	);
+}
+
 /**
- * stateToken 变了，但 HEAD、分支与 base tip 都没变（只是工作树里的文件变了）时，fork-point、ahead/behind 与提交集成
- * 溯源的全部输入都不变：`merge-base HEAD <baseRef>` 与 `rev-list <baseRef>...HEAD` 只取决于 HEAD 和 base tip，
- * 溯源与落地观测的输入也只是这几项（落地观测的幂等键只含 workspace / task / incarnation / 已集成提交集合）。
+ * stateToken 变了，但 HEAD、分支与有效 base 基准/tip 都没变（只是工作树里的文件变了）时，fork-point、ahead/behind
+ * 与提交集成溯源的全部输入都不变：`merge-base HEAD <baseRef>` 与 `rev-list <baseRef>...HEAD` 只取决于 HEAD 和
+ * base tip，溯源与落地观测的输入也只是这几项（落地观测的幂等键只含 workspace / task / incarnation / 已集成提交集合）。
  * 这时沿用缓存里这几项，只重算未提交改动统计，省掉 merge-base、rev-list 与溯源的 3–5 个 git spawn。
  * 上次结果不完整（git 探测失败、分叉点或分歧没算出来）时不复用，让下一次变化重试完整链路。
  */
@@ -136,7 +170,7 @@ function isCommitDerivedTaskWorktreeGitMetadataInCacheStillValid(input: {
 	baseRef: string;
 	headCommit: string | null;
 	currentBranch: string | null;
-	baseRefTipCommit: string | null;
+	resolvedBase: EffectiveTaskBaseRefResolution;
 }): boolean {
 	const cached = input.current.data;
 	return (
@@ -146,8 +180,8 @@ function isCommitDerivedTaskWorktreeGitMetadataInCacheStillValid(input: {
 		input.headCommit !== null &&
 		cached.headCommit === input.headCommit &&
 		cached.branch === input.currentBranch &&
-		input.baseRefTipCommit !== null &&
-		input.current.baseRefTipCommit === input.baseRefTipCommit &&
+		input.resolvedBase.effectiveBaseRefTipCommit !== null &&
+		isResolvedEffectiveBaseRefUnchanged(input.current, input.resolvedBase) &&
 		cached.baseCommit !== null &&
 		cached.commitsAheadOfBaseRef !== null &&
 		cached.commitsBehindBaseRef !== null &&
@@ -184,7 +218,7 @@ const UNKNOWN_TASK_BASE_REF_DIVERGENCE: TaskBaseRefDivergence = {
 };
 
 /**
- * 任务 worktree 与 base 分支的双向分歧，一条命令同出：
+ * 任务 worktree 与有效 base 分支的双向分歧，一条命令同出：
  * `git rev-list --left-right --count <baseRef>...HEAD`（三个点 = 对称差）输出 `<behind>\t<ahead>`，
  * 左侧为 baseRef 独有、右侧为 HEAD 独有。ahead 与旧的 `merge-base..HEAD` 计数是同一个集合，
  * 所以这条命令**顶替**了原先的 rev-list，per-task git spawn 数不增加。
@@ -213,30 +247,6 @@ async function loadTaskBaseRefDivergence(
 	return { commitsAheadOfBaseRef: ahead, commitsBehindBaseRef: behind };
 }
 
-/**
- * 解析 base 分支当前 tip。**按 workspace 去重、每个刷新周期每个 distinct baseRef 只解析一次**，
- * 而不是每个任务各跑一遍——实际几乎总是只有一个 baseRef（如 `main`），于是每 poll tick 每仓库 ≈1 次
- * `rev-parse`，与任务数无关。`rev-parse` 不读 index、不扫工作树，是最廉价的 git 命令之一。
- * 该 tip 只用于门控失效判定（见 CachedTaskWorkspaceMetadata.baseRefTipCommit），不直接下发前端。
- */
-async function readBaseRefTipCommit(workspacePath: string, baseRef: string): Promise<string | null> {
-	const result = await runGit(workspacePath, ["rev-parse", "--verify", `${baseRef}^{commit}`]);
-	return result.ok && result.stdout ? result.stdout : null;
-}
-
-export function createBaseRefTipResolver(workspacePath: string): (baseRef: string) => Promise<string | null> {
-	const tipByBaseRef = new Map<string, Promise<string | null>>();
-	return (baseRef: string) => {
-		const cached = tipByBaseRef.get(baseRef);
-		if (cached) {
-			return cached;
-		}
-		const pending = workspaceMetadataGitSpawnConcurrencyLimiter(() => readBaseRefTipCommit(workspacePath, baseRef));
-		tipByBaseRef.set(baseRef, pending);
-		return pending;
-	};
-}
-
 function attachBoundTaskCommitIntegrationProvenanceVersion(
 	metadata: CachedTaskWorkspaceMetadata,
 	version: string | null | undefined,
@@ -245,12 +255,40 @@ function attachBoundTaskCommitIntegrationProvenanceVersion(
 	return { ...metadata, boundTaskCommitIntegrationProvenanceVersion: version };
 }
 
+async function resolveEffectiveBaseRefForTask(input: {
+	workspaceId: string;
+	taskId: string;
+	declaredBaseRef: string;
+	worktreeMode?: RuntimeTaskWorktreeMode;
+	resolveEffectiveBaseRef: EffectiveTaskBaseRefResolver;
+}): Promise<EffectiveTaskBaseRefResolution> {
+	let resolved = await input.resolveEffectiveBaseRef(input.declaredBaseRef);
+	if (
+		input.worktreeMode !== "inplace" &&
+		resolved.declaredBaseRefTipCommit === null &&
+		resolved.baseRefComparisonTargetKind === "declared_base_ref" &&
+		resolved.repositoryDefaultBranchTipCommit !== null
+	) {
+		const fallbackAnchorCommits = await readTaskCommitIntegrationProvenanceFallbackAnchorCommits(
+			input.workspaceId,
+			input.taskId,
+			input.declaredBaseRef,
+		);
+		if (fallbackAnchorCommits.length > 0) {
+			resolved = await input.resolveEffectiveBaseRef(input.declaredBaseRef, {
+				fallbackAnchorCommitsForDeletedDeclaredBaseRef: fallbackAnchorCommits,
+			});
+		}
+	}
+	return resolved;
+}
+
 export async function loadTaskWorkspaceMetadata(
 	workspaceId: string,
 	workspacePath: string,
 	task: TaskWorktreeGitMetadataProbeTarget,
 	current: CachedTaskWorkspaceMetadata | null,
-	resolveBaseRefTip: (baseRef: string) => Promise<string | null>,
+	resolveEffectiveBaseRef: EffectiveTaskBaseRefResolver,
 ): Promise<CachedTaskWorkspaceMetadata | null> {
 	const pathInfo = await getTaskWorkspacePathInfo({
 		cwd: workspacePath,
@@ -268,14 +306,20 @@ export async function loadTaskWorkspaceMetadata(
 
 	if (!pathInfo.exists) {
 		const now = Date.now();
-		const baseRefTipCommit = await resolveBaseRefTip(pathInfo.baseRef);
+		const resolvedBase = await resolveEffectiveBaseRefForTask({
+			workspaceId,
+			taskId: task.taskId,
+			declaredBaseRef: pathInfo.baseRef,
+			worktreeMode: task.worktreeMode,
+			resolveEffectiveBaseRef,
+		});
 		if (
 			current &&
 			current.data.exists === false &&
 			current.data.workspaceGitStatus.taskCommitIntegrationTrackingStatus !== "git_probe_unavailable" &&
 			current.data.path === pathInfo.path &&
 			current.data.baseRef === pathInfo.baseRef &&
-			current.baseRefTipCommit === baseRefTipCommit &&
+			isResolvedEffectiveBaseRefUnchanged(current, resolvedBase) &&
 			(!current.data.taskRetainedCommittedLineChangeSummary?.unavailableReason?.startsWith("commit_statistics_") ||
 				now - current.lastFullRefreshAtMs <
 					resolveGitMetadataFullRefreshIntervalForTaskWorktreeMs({
@@ -291,11 +335,14 @@ export async function loadTaskWorkspaceMetadata(
 			taskId: task.taskId,
 			repoPath: workspacePath,
 			worktreePath: pathInfo.path,
-			baseRef: pathInfo.baseRef,
+			baseRef: resolvedBase.effectiveBaseRef,
+			declaredBaseRef: pathInfo.baseRef,
+			baseRefComparisonTargetKind: resolvedBase.baseRefComparisonTargetKind,
+			isEffectiveBaseRefRepositoryDefaultBranch: resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch,
 			...(task.worktreeMode ? { worktreeMode: task.worktreeMode } : {}),
 			worktreeExists: false,
 			headCommit: null,
-			baseRefTipCommit,
+			baseRefTipCommit: resolvedBase.effectiveBaseRefTipCommit,
 			commitsAheadOfBaseRef: null,
 			commitsBehindBaseRef: null,
 			isDetached: false,
@@ -326,7 +373,11 @@ export async function loadTaskWorkspaceMetadata(
 				},
 				stateToken: null,
 				cheapChangeToken: null,
-				baseRefTipCommit,
+				baseRefTipCommit: resolvedBase.effectiveBaseRefTipCommit,
+				effectiveBaseRef: resolvedBase.effectiveBaseRef,
+				repositoryDefaultBranch: resolvedBase.repositoryDefaultBranch,
+				baseRefComparisonTargetKind: resolvedBase.baseRefComparisonTargetKind,
+				isEffectiveBaseRefRepositoryDefaultBranch: resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch,
 				lastFullRefreshAtMs: now,
 				lastObservedTaskWorktreeGitChangeAtMs: null,
 			},
@@ -336,10 +387,16 @@ export async function loadTaskWorkspaceMetadata(
 
 	try {
 		const now = Date.now();
-		// base 分支 tip 必须在两层门控**之前**拿到：worktree 自身的 token 反映不出 base 单方面推进，
-		// 不比对 tip 就会把 commitsBehindBaseRef 永久冻结在首次算出的值。按 baseRef 去重后每周期仅 1 次 spawn。
-		const baseRefTipCommit = await resolveBaseRefTip(pathInfo.baseRef);
-		// 第一层门控（不 spawn git）：廉价 token 与 base tip 均未变、路径/baseRef 一致且未超兜底窗口 → 复用缓存。
+		// 有效 base 基准及其 tip 必须在两层门控**之前**拿到：worktree 自身的 token 反映不出 base 单方面推进
+		// 或原 baseRef 合入默认分支，不比对这些项就会把 commitsBehindBaseRef 与对比基准永久冻结。
+		const resolvedBase = await resolveEffectiveBaseRefForTask({
+			workspaceId,
+			taskId: task.taskId,
+			declaredBaseRef: pathInfo.baseRef,
+			worktreeMode: task.worktreeMode,
+			resolveEffectiveBaseRef,
+		});
+		// 第一层门控（不 spawn git）：廉价 token 与有效 base 基准/tip 均未变、路径/baseRef 一致且未超兜底窗口 → 复用缓存。
 		let headReflogTokenBeforeProbe: string | undefined;
 		const cheapTokenBeforeProbe = await computeWorktreeGitChangeToken(pathInfo.path, (token) => {
 			headReflogTokenBeforeProbe = token;
@@ -354,7 +411,7 @@ export async function loadTaskWorkspaceMetadata(
 			current.data.workspaceGitStatus.taskCommitIntegrationTrackingStatus !== "git_probe_unavailable" &&
 			current.cheapChangeToken !== null &&
 			current.cheapChangeToken === cheapTokenBeforeProbe &&
-			current.baseRefTipCommit === baseRefTipCommit &&
+			isResolvedEffectiveBaseRefUnchanged(current, resolvedBase) &&
 			current.data.path === pathInfo.path &&
 			current.data.baseRef === pathInfo.baseRef &&
 			now - current.lastFullRefreshAtMs < fullRefreshIntervalMs
@@ -390,7 +447,7 @@ export async function loadTaskWorkspaceMetadata(
 				current.data.workspaceGitStatus.taskCommitIntegrationTrackingStatus !==
 					"task_commit_ownership_history_incomplete" &&
 				current.stateToken === probe.stateToken &&
-				current.baseRefTipCommit === baseRefTipCommit &&
+				isResolvedEffectiveBaseRefUnchanged(current, resolvedBase) &&
 				current.data.path === pathInfo.path &&
 				current.data.baseRef === pathInfo.baseRef &&
 				!current.data.taskRetainedCommittedLineChangeSummary?.unavailableReason?.startsWith("commit_statistics_")
@@ -412,7 +469,7 @@ export async function loadTaskWorkspaceMetadata(
 					baseRef: pathInfo.baseRef,
 					headCommit: probe.headCommit,
 					currentBranch: probe.currentBranch,
-					baseRefTipCommit,
+					resolvedBase,
 				})
 			) {
 				return {
@@ -425,19 +482,24 @@ export async function loadTaskWorkspaceMetadata(
 					},
 					stateToken: probe.stateToken,
 					cheapChangeToken: cheapTokenAfterProbe,
-					baseRefTipCommit,
+					headReflogChangeToken,
+					baseRefTipCommit: resolvedBase.effectiveBaseRefTipCommit,
+					effectiveBaseRef: resolvedBase.effectiveBaseRef,
+					repositoryDefaultBranch: resolvedBase.repositoryDefaultBranch,
+					baseRefComparisonTargetKind: resolvedBase.baseRefComparisonTargetKind,
+					isEffectiveBaseRefRepositoryDefaultBranch: resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch,
 					lastFullRefreshAtMs: now,
 					lastObservedTaskWorktreeGitChangeAtMs,
 				};
 			}
-			// 门控用的 tip 可能早于 HEAD。需要重算归属时，在读 HEAD 后重新取 tip，再用固定 SHA 求拓扑。
+			// 门控用的 tip 可能早于 HEAD。需要重算归属时，在读 HEAD 后重新取有效 baseRef 的 tip，再用固定 SHA 求拓扑。
 			const sampledBaseTip =
 				task.worktreeMode === "inplace"
-					? baseRefTipCommit
-					: await readBaseRefTipCommit(workspacePath, pathInfo.baseRef);
+					? resolvedBase.effectiveBaseRefTipCommit
+					: await readBaseRefTipCommit(workspacePath, resolvedBase.effectiveBaseRef);
 			const revisionPair =
 				task.worktreeMode === "inplace"
-					? { base: pathInfo.baseRef, head: "HEAD" }
+					? { base: resolvedBase.effectiveBaseRef, head: "HEAD" }
 					: { base: sampledBaseTip, head: probe.headCommit };
 			const baseCommit =
 				revisionPair.base && revisionPair.head
@@ -452,7 +514,10 @@ export async function loadTaskWorkspaceMetadata(
 				taskId: task.taskId,
 				repoPath: workspacePath,
 				worktreePath: pathInfo.path,
-				baseRef: pathInfo.baseRef,
+				baseRef: resolvedBase.effectiveBaseRef,
+				declaredBaseRef: pathInfo.baseRef,
+				baseRefComparisonTargetKind: resolvedBase.baseRefComparisonTargetKind,
+				isEffectiveBaseRefRepositoryDefaultBranch: resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch,
 				...(task.worktreeMode ? { worktreeMode: task.worktreeMode } : {}),
 				worktreeExists: true,
 				headCommit: probe.headCommit,
@@ -497,6 +562,10 @@ export async function loadTaskWorkspaceMetadata(
 					cheapChangeToken: headReflogStayedStableDuringProbe ? cheapTokenAfterProbe : null,
 					headReflogChangeToken,
 					baseRefTipCommit: sampledBaseTip,
+					effectiveBaseRef: resolvedBase.effectiveBaseRef,
+					repositoryDefaultBranch: resolvedBase.repositoryDefaultBranch,
+					baseRefComparisonTargetKind: resolvedBase.baseRefComparisonTargetKind,
+					isEffectiveBaseRefRepositoryDefaultBranch: resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch,
 					lastFullRefreshAtMs: now,
 					lastObservedTaskWorktreeGitChangeAtMs,
 				},
@@ -515,6 +584,8 @@ export async function loadTaskWorkspaceMetadata(
 				commitsBehindBaseRef: null,
 				workspaceGitStatus: {
 					baseRef: pathInfo.baseRef,
+					declaredBaseRef: pathInfo.baseRef,
+					baseRefComparisonTargetKind: "declared_base_ref",
 					commitsAheadOfBaseRef: null,
 					commitsBehindBaseRef: null,
 					taskCommitsIntegratedIntoBaseRef: null,

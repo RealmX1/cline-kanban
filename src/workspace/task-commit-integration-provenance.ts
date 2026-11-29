@@ -8,16 +8,23 @@ import type {
 	RuntimeTaskRetainedCommittedLineChangeHistory,
 	RuntimeTaskRetainedCommittedLineChangeSummary,
 	RuntimeTaskWorkspaceGitStatus,
+	RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind,
 	RuntimeTaskWorktreeMode,
 } from "../core/api-contract";
 import { runtimeTaskRetainedCommittedLineChangeHistorySchema } from "../core/api-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { assertWorkspaceBackgroundStateWritesAreAllowed } from "../state/duplicate-project-consolidation-status";
+import { createParsedPersistedJsonFileReadCache } from "../state/parsed-persisted-json-file-read-cache";
 import {
 	describeUnreadablePersistedJsonFailure,
 	preserveUnreadablePersistedJsonFileBeforeFailOpenFallback,
 } from "../state/unreadable-persisted-json-file-preservation";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath } from "../state/workspace-state";
+import {
+	checkGitCommitAncestry,
+	readBaseRefTipCommit,
+	resolveEffectiveTaskBaseRef,
+} from "./effective-task-base-ref-resolution";
 import { computeStablePatchId, readGitHeadInfo, runGit } from "./git-utils";
 import {
 	evaluateSharedTaskCommitLandingCriterionAgainstLocalBaseCommits,
@@ -131,6 +138,7 @@ type PersistedTaskWorkspaceGitSnapshot = z.infer<typeof persistedTaskWorkspaceGi
 const taskCommitIntegrationProvenanceEntrySchema = z.object({
 	taskId: z.string(),
 	baseRef: z.string(),
+	declaredBaseRef: z.string().optional(),
 	incarnations: z.array(taskCommitProvenanceIncarnationSchema),
 	lastWorkspaceGitSnapshot: persistedTaskWorkspaceGitSnapshotSchema.nullable(),
 	retainedCommittedLineChangeHistory: runtimeTaskRetainedCommittedLineChangeHistorySchema.optional(),
@@ -271,20 +279,35 @@ export async function recordTaskWorktreeCreationCommitProvenance(input: {
 	workspaceId: string;
 	taskId: string;
 	baseRef: string;
+	declaredBaseRef?: string;
 	initialBaseCommit: string;
 	baseRefCommitHistoryProbeFloorCommit?: string;
 	recordedAt?: number;
 }): Promise<void> {
 	const recordedAt = input.recordedAt ?? Date.now();
+	const effectiveDeclaredBaseRef = input.declaredBaseRef ?? input.baseRef;
 	await mutateProvenanceFile(input.workspaceId, (file) => {
 		const existing = file.tasks[input.taskId];
+		// 升格写入 entry.baseRef = defaultBranch 后，重建 worktree 仍会从卡片声明的 declaredBaseRef 传入；
+		// 只要现有条目的 baseRef 或 declaredBaseRef 与本次基准/声明基准一致，就延续旧世代而不是清空历史。
+		const preservesExistingHistory =
+			existing !== undefined &&
+			(existing.baseRef === input.baseRef ||
+				existing.baseRef === effectiveDeclaredBaseRef ||
+				(existing.declaredBaseRef !== undefined && existing.declaredBaseRef === effectiveDeclaredBaseRef));
+		const nextEntryBaseRef =
+			preservesExistingHistory && existing.baseRef !== effectiveDeclaredBaseRef ? existing.baseRef : input.baseRef;
 		const previousIncarnation = existing?.incarnations.at(-1);
 		if (
+			preservesExistingHistory &&
 			previousIncarnation?.initialBaseCommit === input.initialBaseCommit &&
 			previousIncarnation.baseRefCommitHistoryProbeFloorCommit === input.baseRefCommitHistoryProbeFloorCommit &&
 			previousIncarnation.observedTaskCommits.length === 0 &&
-			existing?.baseRef === input.baseRef
+			existing.baseRef === nextEntryBaseRef
 		) {
+			if (input.declaredBaseRef !== undefined && existing.declaredBaseRef !== input.declaredBaseRef) {
+				existing.declaredBaseRef = input.declaredBaseRef;
+			}
 			return;
 		}
 		const incarnation: TaskCommitProvenanceIncarnation = {
@@ -297,15 +320,20 @@ export async function recordTaskWorktreeCreationCommitProvenance(input: {
 		};
 		file.tasks[input.taskId] = {
 			taskId: input.taskId,
-			baseRef: input.baseRef,
-			incarnations:
-				existing && existing.baseRef === input.baseRef ? [...existing.incarnations, incarnation] : [incarnation],
-			lastWorkspaceGitSnapshot:
-				existing && existing.baseRef === input.baseRef ? existing.lastWorkspaceGitSnapshot : null,
-			retainedCommittedLineChangeHistory:
-				existing?.baseRef === input.baseRef ? existing.retainedCommittedLineChangeHistory : undefined,
-			committedLineChangeStatisticsByCommitSha:
-				existing?.baseRef === input.baseRef ? existing.committedLineChangeStatisticsByCommitSha : undefined,
+			baseRef: nextEntryBaseRef,
+			...(input.declaredBaseRef !== undefined
+				? { declaredBaseRef: input.declaredBaseRef }
+				: existing?.declaredBaseRef !== undefined && preservesExistingHistory
+					? { declaredBaseRef: existing.declaredBaseRef }
+					: {}),
+			incarnations: preservesExistingHistory ? [...existing.incarnations, incarnation] : [incarnation],
+			lastWorkspaceGitSnapshot: preservesExistingHistory ? existing.lastWorkspaceGitSnapshot : null,
+			retainedCommittedLineChangeHistory: preservesExistingHistory
+				? existing.retainedCommittedLineChangeHistory
+				: undefined,
+			committedLineChangeStatisticsByCommitSha: preservesExistingHistory
+				? existing.committedLineChangeStatisticsByCommitSha
+				: undefined,
 		};
 	});
 }
@@ -543,6 +571,29 @@ async function loadBaseRefCommitIdentities(input: {
 	return await pending;
 }
 
+interface WorkspaceGitStatusBaseRefComparisonMetadata {
+	declaredBaseRef?: string;
+	baseRefComparisonTargetKind?: RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind;
+	isEffectiveBaseRefRepositoryDefaultBranch?: boolean;
+}
+
+function buildBaseRefComparisonMetadataFields(
+	metadata?: WorkspaceGitStatusBaseRefComparisonMetadata,
+): WorkspaceGitStatusBaseRefComparisonMetadata {
+	if (!metadata) {
+		return {};
+	}
+	return {
+		...(metadata.declaredBaseRef !== undefined ? { declaredBaseRef: metadata.declaredBaseRef } : {}),
+		...(metadata.baseRefComparisonTargetKind !== undefined
+			? { baseRefComparisonTargetKind: metadata.baseRefComparisonTargetKind }
+			: {}),
+		...(metadata.isEffectiveBaseRefRepositoryDefaultBranch !== undefined
+			? { isEffectiveBaseRefRepositoryDefaultBranch: metadata.isEffectiveBaseRefRepositoryDefaultBranch }
+			: {}),
+	};
+}
+
 function createUnavailableWorkspaceGitStatus(
 	baseRef: string,
 	trackingStatus: RuntimeTaskCommitIntegrationTrackingStatus,
@@ -550,9 +601,11 @@ function createUnavailableWorkspaceGitStatus(
 		commitsAheadOfBaseRef: number;
 		commitsBehindBaseRef: number;
 	},
+	comparisonMetadata?: WorkspaceGitStatusBaseRefComparisonMetadata,
 ): RuntimeTaskWorkspaceGitStatus {
 	return {
 		baseRef,
+		...buildBaseRefComparisonMetadataFields(comparisonMetadata),
 		commitsAheadOfBaseRef: knownDivergence?.commitsAheadOfBaseRef ?? null,
 		commitsBehindBaseRef: knownDivergence?.commitsBehindBaseRef ?? null,
 		taskCommitsIntegratedIntoBaseRef: null,
@@ -560,6 +613,85 @@ function createUnavailableWorkspaceGitStatus(
 		observationSource: knownDivergence ? "live_worktree" : "unavailable",
 		observedAt: knownDivergence ? Date.now() : null,
 	};
+}
+
+const provenanceFallbackAnchorFileReadCache =
+	createParsedPersistedJsonFileReadCache<TaskCommitIntegrationProvenanceFile>();
+
+/**
+ * 读取已删 declaredBaseRef 回落到默认分支时需要核验的全部已知基准锚点（创建锚点 + 若快照仍属该旧基准则含其最后已知 tip）。
+ * 通过 mtime/size 缓存读取 provenance 文件，避免 3 秒轮询热路径上逐任务重复 JSON/Zod 全表解析。
+ */
+export async function readTaskCommitIntegrationProvenanceFallbackAnchorCommits(
+	workspaceId: string,
+	taskId: string,
+	declaredBaseRef: string,
+): Promise<string[]> {
+	let file: TaskCommitIntegrationProvenanceFile;
+	try {
+		const provenancePath = getTaskCommitIntegrationProvenancePath(workspaceId);
+		file = await provenanceFallbackAnchorFileReadCache.read(provenancePath, () => readProvenanceFile(workspaceId));
+	} catch {
+		return [];
+	}
+	const entry = file.tasks[taskId];
+	if (!entry) {
+		return [];
+	}
+	const firstIncarnation = entry.incarnations[0];
+	const floorCommit = firstIncarnation?.baseRefCommitHistoryProbeFloorCommit ?? firstIncarnation?.initialBaseCommit;
+	const anchors: string[] = [];
+	if (floorCommit) {
+		anchors.push(floorCommit);
+	}
+	// 若最后快照记录的正是已删旧 baseRef 的 tip，则该 tip 也必须位于默认分支内，防止未合入推进后的旧分支被删后误回落。
+	if (
+		entry.baseRef === declaredBaseRef &&
+		entry.lastWorkspaceGitSnapshot?.baseRefTipCommit &&
+		!anchors.includes(entry.lastWorkspaceGitSnapshot.baseRefTipCommit)
+	) {
+		anchors.push(entry.lastWorkspaceGitSnapshot.baseRefTipCommit);
+	}
+	return anchors;
+}
+
+function hasUnverifiedObservedCommitsOverlappingBaseRef(
+	incarnations: readonly TaskCommitProvenanceIncarnation[],
+	baseRefCommits: readonly TaskCommitIdentity[],
+	extraCommitsToCheck?: {
+		commits: readonly ObservedTaskCommit[] | undefined;
+		verifiedCommitShas: ReadonlySet<string>;
+		captureSource: TaskCommitProvenanceIncarnation["captureSource"];
+	},
+): boolean {
+	const baseShaSet = new Set(baseRefCommits.map((commit) => commit.commitSha));
+	const basePatchIdSet = new Set(
+		baseRefCommits.map((commit) => commit.stablePatchId).filter((patchId): patchId is string => patchId !== null),
+	);
+	const overlapsBase = (commit: ObservedTaskCommit): boolean =>
+		baseShaSet.has(commit.commitSha) || (commit.stablePatchId !== null && basePatchIdSet.has(commit.stablePatchId));
+
+	for (const incarnation of incarnations) {
+		const verifiedShas = new Set(incarnation.taskCommitShasRecoveredFromHeadReflog ?? []);
+		for (const commit of incarnation.observedTaskCommits) {
+			if (!overlapsBase(commit)) continue;
+			if (incarnation.captureSource !== "worktree_creation" || !verifiedShas.has(commit.commitSha)) {
+				return true;
+			}
+		}
+	}
+	if (extraCommitsToCheck?.commits) {
+		for (const commit of extraCommitsToCheck.commits) {
+			if (!overlapsBase(commit)) continue;
+			if (
+				extraCommitsToCheck.captureSource !== "worktree_creation" ||
+				!extraCommitsToCheck.verifiedCommitShas.has(commit.commitSha)
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 function snapshotFactsEqual(
@@ -592,6 +724,9 @@ export interface RefreshTaskCommitIntegrationProvenanceInput {
 	repoPath: string;
 	worktreePath: string;
 	baseRef: string;
+	declaredBaseRef?: string;
+	baseRefComparisonTargetKind?: RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind;
+	isEffectiveBaseRefRepositoryDefaultBranch?: boolean;
 	worktreeMode?: RuntimeTaskWorktreeMode;
 	worktreeExists: boolean;
 	headCommit: string | null;
@@ -632,9 +767,15 @@ export async function refreshTaskCommitIntegrationProvenance(
 			establishTaskCommitIntegrationProvenanceVersion(entryForVersion);
 		}
 	};
+	const comparisonMetadata: WorkspaceGitStatusBaseRefComparisonMetadata = {
+		declaredBaseRef: input.declaredBaseRef,
+		baseRefComparisonTargetKind: input.baseRefComparisonTargetKind,
+		isEffectiveBaseRefRepositoryDefaultBranch: input.isEffectiveBaseRefRepositoryDefaultBranch,
+	};
 	if (input.worktreeMode === "inplace") {
 		return {
 			baseRef: input.baseRef,
+			...buildBaseRefComparisonMetadataFields(comparisonMetadata),
 			commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
 			commitsBehindBaseRef: input.commitsBehindBaseRef,
 			taskCommitsIntegratedIntoBaseRef: null,
@@ -652,21 +793,82 @@ export async function refreshTaskCommitIntegrationProvenance(
 
 	const file = await readProvenanceFile(input.workspaceId);
 	let entry: TaskCommitIntegrationProvenanceEntry | null = file.tasks[input.taskId] ?? null;
+	const persistedEntryBaseRefBeforeRefresh = entry?.baseRef ?? null;
+	let isMigratingProvenanceBaseRef = false;
+	let migratedBaseRefCommitHistoryProbeFloorCommit: string | undefined;
 	if (entry !== null && entry.baseRef !== input.baseRef) {
-		await removeTaskCommitIntegrationProvenance(input.workspaceId, input.taskId);
-		entry = null;
-		establishTaskCommitIntegrationProvenanceVersion(null);
+		const firstIncarnation = entry.incarnations[0];
+		const provenanceFloorCommit =
+			firstIncarnation?.baseRefCommitHistoryProbeFloorCommit ?? firstIncarnation?.initialBaseCommit ?? null;
+		if (input.baseRefTipCommit === null) {
+			return createUnavailableWorkspaceGitStatus(
+				input.baseRef,
+				"git_probe_unavailable",
+				undefined,
+				comparisonMetadata,
+			);
+		}
+		if (provenanceFloorCommit === null) {
+			await removeTaskCommitIntegrationProvenance(input.workspaceId, input.taskId);
+			entry = null;
+			establishTaskCommitIntegrationProvenanceVersion(null);
+		} else {
+			const ancestry = await checkGitCommitAncestry(input.repoPath, provenanceFloorCommit, input.baseRefTipCommit);
+			if (ancestry === "git_error") {
+				// Git 瞬时故障或对象不可读时绝不删除既有 provenance。
+				return createUnavailableWorkspaceGitStatus(
+					input.baseRef,
+					"git_probe_unavailable",
+					undefined,
+					comparisonMetadata,
+				);
+			}
+			if (ancestry === "ancestor") {
+				isMigratingProvenanceBaseRef = true;
+			} else {
+				// 手动切换 baseRef 到尚未包含旧前置分支锚点的同源分支（例如从尚未合入的 task/prereq 切到 main）：
+				// 若与新 baseRef 存在公共祖先，保留旧 incarnations（含 initialBaseCommit，避免把前置分支提交错算给本任务），
+				// 仅把 base 历史探测下界调整为公共祖先；只有在彻底无共同祖先（orphan 无关历史线）时才清理旧 provenance。
+				const commonAncestorResult = await runGit(input.repoPath, [
+					"merge-base",
+					provenanceFloorCommit,
+					input.baseRefTipCommit,
+				]);
+				if (commonAncestorResult.ok && commonAncestorResult.stdout) {
+					isMigratingProvenanceBaseRef = true;
+					migratedBaseRefCommitHistoryProbeFloorCommit = commonAncestorResult.stdout;
+				} else if (commonAncestorResult.exitCode === 1) {
+					await removeTaskCommitIntegrationProvenance(input.workspaceId, input.taskId);
+					entry = null;
+					establishTaskCommitIntegrationProvenanceVersion(null);
+				} else {
+					return createUnavailableWorkspaceGitStatus(
+						input.baseRef,
+						"git_probe_unavailable",
+						undefined,
+						comparisonMetadata,
+					);
+				}
+			}
+		}
 	}
 	if (!input.worktreeExists) {
 		if (entry?.lastWorkspaceGitSnapshot === null || entry === null) {
 			establishTaskCommitIntegrationProvenanceVersionIfUnset(entry);
-			return createUnavailableWorkspaceGitStatus(input.baseRef, "legacy_history_unavailable");
+			return createUnavailableWorkspaceGitStatus(
+				input.baseRef,
+				"legacy_history_unavailable",
+				undefined,
+				comparisonMetadata,
+			);
 		}
 		let snapshot = entry.lastWorkspaceGitSnapshot;
 		let retainedCommittedLineChangeHistory = entry.retainedCommittedLineChangeHistory;
 		const firstIncarnation = entry.incarnations[0];
 		const provenanceFloorCommit =
-			firstIncarnation?.baseRefCommitHistoryProbeFloorCommit ?? firstIncarnation?.initialBaseCommit;
+			migratedBaseRefCommitHistoryProbeFloorCommit ??
+			firstIncarnation?.baseRefCommitHistoryProbeFloorCommit ??
+			firstIncarnation?.initialBaseCommit;
 		if (input.baseRefTipCommit !== null && provenanceFloorCommit) {
 			const baseRefCommits = await loadBaseRefCommitIdentities({
 				repoPath: input.repoPath,
@@ -674,13 +876,81 @@ export async function refreshTaskCommitIntegrationProvenance(
 				baseRefTipCommit: input.baseRefTipCommit,
 				provenanceFloorCommit,
 			});
+			if (baseRefCommits === null && isMigratingProvenanceBaseRef) {
+				return createUnavailableWorkspaceGitStatus(
+					input.baseRef,
+					"git_probe_unavailable",
+					undefined,
+					comparisonMetadata,
+				);
+			}
 			if (baseRefCommits !== null) {
+				let migratedAheadCount = snapshot.commitsAheadOfBaseRef;
+				let migratedBehindCount = snapshot.commitsBehindBaseRef;
+				if (isMigratingProvenanceBaseRef) {
+					const divergenceResult = await runGit(input.repoPath, [
+						"rev-list",
+						"--left-right",
+						"--count",
+						`${input.baseRefTipCommit}...${snapshot.headCommit}`,
+					]);
+					if (!divergenceResult.ok || !divergenceResult.stdout) {
+						// 无法相对新基准重算分歧（例如 headCommit 已被 GC 或瞬时 Git 故障）时，
+						// 绝不能把旧基准的 ahead/behind 静默写入新基准。
+						return createUnavailableWorkspaceGitStatus(
+							input.baseRef,
+							"git_probe_unavailable",
+							undefined,
+							comparisonMetadata,
+						);
+					}
+					const [behindText, aheadText] = divergenceResult.stdout.split(/\s+/);
+					const parsedBehind = Number.parseInt(behindText ?? "", 10);
+					const parsedAhead = Number.parseInt(aheadText ?? "", 10);
+					if (!Number.isFinite(parsedBehind) || !Number.isFinite(parsedAhead)) {
+						return createUnavailableWorkspaceGitStatus(
+							input.baseRef,
+							"git_probe_unavailable",
+							undefined,
+							comparisonMetadata,
+						);
+					}
+					migratedBehindCount = parsedBehind;
+					migratedAheadCount = parsedAhead;
+				}
+				const latestIncarnation = entry.incarnations.at(-1);
+				if (
+					isMigratingProvenanceBaseRef &&
+					hasUnverifiedObservedCommitsOverlappingBaseRef(
+						entry.incarnations,
+						baseRefCommits,
+						latestIncarnation
+							? {
+									commits: snapshot.taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead,
+									verifiedCommitShas: new Set(latestIncarnation.taskCommitShasRecoveredFromHeadReflog ?? []),
+									captureSource: latestIncarnation.captureSource,
+								}
+							: undefined,
+					)
+				) {
+					// worktree 已删除且旧记录中存在未经 reflog 核验、又与新 baseRef 重叠的提交（可能含他人 main 提交污染）：
+					// 诚实降级为归属不完整，不虚增已集成计数也不误报共享落地，但准确返回相对新基准的分歧。
+					establishTaskCommitIntegrationProvenanceVersionIfUnset(entry);
+					return createUnavailableWorkspaceGitStatus(
+						input.baseRef,
+						"task_commit_ownership_history_incomplete",
+						{
+							commitsAheadOfBaseRef: migratedAheadCount,
+							commitsBehindBaseRef: migratedBehindCount,
+						},
+						comparisonMetadata,
+					);
+				}
 				const taskOwnedCommitsObservedAcrossIncarnations = deduplicateObservedTaskCommits(entry.incarnations);
 				const integration = countTaskCommitsIntegratedIntoBaseRef({
 					observedTaskCommits: taskOwnedCommitsObservedAcrossIncarnations,
 					baseRefCommits,
 				});
-				const latestIncarnation = entry.incarnations.at(-1);
 				const lastTaskWorktreeGitSnapshotObservedAtBeforeThisRefresh = snapshot.observedAt;
 				let taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead =
 					snapshot.taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead;
@@ -721,19 +991,25 @@ export async function refreshTaskCommitIntegrationProvenance(
 				const nextSnapshotFacts: Omit<PersistedTaskWorkspaceGitSnapshot, "observedAt"> = {
 					...snapshot,
 					baseRefTipCommit: input.baseRefTipCommit,
-					taskCommitsIntegratedIntoBaseRef: Math.max(
-						snapshot.taskCommitsIntegratedIntoBaseRef,
-						integration.integratedTaskCommitCount,
-					),
+					commitsAheadOfBaseRef: migratedAheadCount,
+					commitsBehindBaseRef: migratedBehindCount,
+					taskCommitsIntegratedIntoBaseRef: isMigratingProvenanceBaseRef
+						? integration.integratedTaskCommitCount
+						: Math.max(snapshot.taskCommitsIntegratedIntoBaseRef, integration.integratedTaskCommitCount),
 					taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead,
 				};
-				const observedAt = snapshotFactsEqual(snapshot, nextSnapshotFacts)
-					? snapshot.observedAt
-					: (input.observedAt ?? Date.now());
+				const observedAt =
+					!isMigratingProvenanceBaseRef && snapshotFactsEqual(snapshot, nextSnapshotFacts)
+						? snapshot.observedAt
+						: (input.observedAt ?? Date.now());
 				snapshot = { ...nextSnapshotFacts, observedAt };
 				await mutateProvenanceFile(input.workspaceId, (nextFile) => {
 					const nextEntry = nextFile.tasks[input.taskId];
-					if (nextEntry) {
+					if (
+						nextEntry &&
+						(nextEntry.baseRef === persistedEntryBaseRefBeforeRefresh || nextEntry.baseRef === input.baseRef)
+					) {
+						const entryWasOnPreviousBaseRef = nextEntry.baseRef !== input.baseRef;
 						nextEntry.retainedCommittedLineChangeHistory = resolvePersistedRetainedCommittedLineChangeHistory(
 							nextEntry.retainedCommittedLineChangeHistory,
 							retainedLineStatistics.history,
@@ -741,12 +1017,21 @@ export async function refreshTaskCommitIntegrationProvenance(
 						nextEntry.committedLineChangeStatisticsByCommitSha =
 							retainedLineStatistics.cachedStatisticsByCommitSha;
 						nextEntry.baseRef = input.baseRef;
+						if (input.declaredBaseRef !== undefined) {
+							nextEntry.declaredBaseRef = input.declaredBaseRef;
+						}
+						if (migratedBaseRefCommitHistoryProbeFloorCommit && nextEntry.incarnations[0]) {
+							nextEntry.incarnations[0].baseRefCommitHistoryProbeFloorCommit =
+								migratedBaseRefCommitHistoryProbeFloorCommit;
+						}
 						nextEntry.lastWorkspaceGitSnapshot = {
 							...snapshot,
-							taskCommitsIntegratedIntoBaseRef: Math.max(
-								snapshot.taskCommitsIntegratedIntoBaseRef,
-								nextEntry.lastWorkspaceGitSnapshot?.taskCommitsIntegratedIntoBaseRef ?? 0,
-							),
+							taskCommitsIntegratedIntoBaseRef: entryWasOnPreviousBaseRef
+								? snapshot.taskCommitsIntegratedIntoBaseRef
+								: Math.max(
+										snapshot.taskCommitsIntegratedIntoBaseRef,
+										nextEntry.lastWorkspaceGitSnapshot?.taskCommitsIntegratedIntoBaseRef ?? 0,
+									),
 						};
 						establishTaskCommitIntegrationProvenanceVersion(nextEntry);
 					} else {
@@ -774,6 +1059,13 @@ export async function refreshTaskCommitIntegrationProvenance(
 					});
 				}
 			}
+		} else if (isMigratingProvenanceBaseRef) {
+			return createUnavailableWorkspaceGitStatus(
+				input.baseRef,
+				"git_probe_unavailable",
+				undefined,
+				comparisonMetadata,
+			);
 		}
 		input.onTaskRetainedCommittedLineChangeSummary?.(
 			(
@@ -784,6 +1076,7 @@ export async function refreshTaskCommitIntegrationProvenance(
 		establishTaskCommitIntegrationProvenanceVersionIfUnset(entry);
 		return {
 			baseRef: input.baseRef,
+			...buildBaseRefComparisonMetadataFields(comparisonMetadata),
 			commitsAheadOfBaseRef: snapshot.commitsAheadOfBaseRef,
 			commitsBehindBaseRef: snapshot.commitsBehindBaseRef,
 			taskCommitsIntegratedIntoBaseRef: snapshot.taskCommitsIntegratedIntoBaseRef,
@@ -799,16 +1092,21 @@ export async function refreshTaskCommitIntegrationProvenance(
 		input.commitsAheadOfBaseRef === null ||
 		input.commitsBehindBaseRef === null
 	) {
-		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable");
+		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable", undefined, comparisonMetadata);
 	}
 
 	if (entry === null) {
 		if (input.commitsAheadOfBaseRef === 0) {
 			establishTaskCommitIntegrationProvenanceVersionIfUnset(null);
-			return createUnavailableWorkspaceGitStatus(input.baseRef, "legacy_history_unavailable", {
-				commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
-				commitsBehindBaseRef: input.commitsBehindBaseRef,
-			});
+			return createUnavailableWorkspaceGitStatus(
+				input.baseRef,
+				"legacy_history_unavailable",
+				{
+					commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
+					commitsBehindBaseRef: input.commitsBehindBaseRef,
+				},
+				comparisonMetadata,
+			);
 		}
 		const mergeBaseResult = await runGit(input.worktreePath, [
 			"merge-base",
@@ -816,14 +1114,24 @@ export async function refreshTaskCommitIntegrationProvenance(
 			input.baseRefTipCommit,
 		]);
 		if (!mergeBaseResult.ok || !mergeBaseResult.stdout) {
-			return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable");
+			return createUnavailableWorkspaceGitStatus(
+				input.baseRef,
+				"git_probe_unavailable",
+				undefined,
+				comparisonMetadata,
+			);
 		}
 		const observedCommitShas = await listCommitShas(
 			input.worktreePath,
 			`${input.baseRefTipCommit}..${input.headCommit}`,
 		);
 		if (observedCommitShas === null) {
-			return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable");
+			return createUnavailableWorkspaceGitStatus(
+				input.baseRef,
+				"git_probe_unavailable",
+				undefined,
+				comparisonMetadata,
+			);
 		}
 		const observedTaskCommits = await resolveCommitIdentities(input.worktreePath, observedCommitShas);
 		const observedAt = input.observedAt ?? Date.now();
@@ -850,16 +1158,27 @@ export async function refreshTaskCommitIntegrationProvenance(
 	const activeIncarnation = entry.incarnations.at(-1);
 	if (!activeIncarnation) {
 		establishTaskCommitIntegrationProvenanceVersionIfUnset(entry);
-		return createUnavailableWorkspaceGitStatus(input.baseRef, "task_commit_ownership_history_incomplete");
+		return createUnavailableWorkspaceGitStatus(
+			input.baseRef,
+			"task_commit_ownership_history_incomplete",
+			undefined,
+			comparisonMetadata,
+		);
 	}
 
 	const observedTaskCommitsBySha = new Map(
 		deduplicateObservedTaskCommits(entry.incarnations).map((commit) => [commit.commitSha, commit]),
 	);
 	const creationAnchor = activeIncarnation.initialBaseCommit;
-	const verifiedHead = activeIncarnation.taskHeadCommitWithVerifiedBaseOverlapOwnership;
+	// 迁移到新 baseRef 时，旧 baseRef 下验证过的 verifiedHead 不能直接背书新基准，须重新经 reflog/拓扑核验。
+	const verifiedHead = isMigratingProvenanceBaseRef
+		? undefined
+		: activeIncarnation.taskHeadCommitWithVerifiedBaseOverlapOwnership;
 	const previouslyObservedActiveTaskCommitShas = new Set(
 		activeIncarnation.observedTaskCommits.map(({ commitSha }) => commitSha),
+	);
+	const previouslyVerifiedActiveReflogCommitShas = new Set(
+		activeIncarnation.taskCommitShasRecoveredFromHeadReflog ?? [],
 	);
 	const candidateCommitsWithMergeFlag = await listCommitShasWithMergeCommitFlag(
 		input.worktreePath,
@@ -868,7 +1187,7 @@ export async function refreshTaskCommitIntegrationProvenance(
 		...(verifiedHead ? [verifiedHead] : []),
 	);
 	if (candidateCommitsWithMergeFlag === null) {
-		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable");
+		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable", undefined, comparisonMetadata);
 	}
 	const candidateCommitShas = new Set(candidateCommitsWithMergeFlag.map(({ commitSha }) => commitSha));
 	let recoveredTaskCommitShas: Set<string> | null = null;
@@ -877,7 +1196,8 @@ export async function refreshTaskCommitIntegrationProvenance(
 		input.baseRefTipCommit !== (activeIncarnation.baseRefCommitHistoryProbeFloorCommit ?? creationAnchor);
 	if (
 		activeIncarnation.captureSource === "worktree_creation" &&
-		((input.headCommit !== creationAnchor && input.headCommit !== verifiedHead) ||
+		(isMigratingProvenanceBaseRef ||
+			(input.headCommit !== creationAnchor && input.headCommit !== verifiedHead) ||
 			(baseCanContainNewlyLandedTaskCommits &&
 				(verifiedHead !== input.headCommit ||
 					liveSnapshot?.baseRefTipCommit !== input.baseRefTipCommit ||
@@ -898,22 +1218,35 @@ export async function refreshTaskCommitIntegrationProvenance(
 				...(verifiedHead ? [verifiedHead] : []),
 			);
 			if (unverifiedCommits === null)
-				return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable");
+				return createUnavailableWorkspaceGitStatus(
+					input.baseRef,
+					"git_probe_unavailable",
+					undefined,
+					comparisonMetadata,
+				);
+			const trustedObservedCommitShasForOverlap = isMigratingProvenanceBaseRef
+				? previouslyVerifiedActiveReflogCommitShas
+				: previouslyObservedActiveTaskCommitShas;
 			const hasUnverifiedOverlap = unverifiedCommits.some(
 				({ commitSha, isMergeCommit }) =>
 					!isMergeCommit &&
 					!candidateCommitShas.has(commitSha) &&
-					!previouslyObservedActiveTaskCommitShas.has(commitSha),
+					!trustedObservedCommitShasForOverlap.has(commitSha),
 			);
 			if (
 				hasUnverifiedOverlap ||
-				(!verifiedHead && candidateCommitShas.size === 0 && previouslyObservedActiveTaskCommitShas.size === 0)
+				(!verifiedHead && candidateCommitShas.size === 0 && trustedObservedCommitShasForOverlap.size === 0)
 			) {
 				establishTaskCommitIntegrationProvenanceVersionIfUnset(entry);
-				return createUnavailableWorkspaceGitStatus(input.baseRef, "task_commit_ownership_history_incomplete", {
-					commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
-					commitsBehindBaseRef: input.commitsBehindBaseRef,
-				});
+				return createUnavailableWorkspaceGitStatus(
+					input.baseRef,
+					"task_commit_ownership_history_incomplete",
+					{
+						commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
+						commitsBehindBaseRef: input.commitsBehindBaseRef,
+					},
+					comparisonMetadata,
+				);
 			}
 		} else if (recoveredTaskCommitShas !== null) {
 			for (const { commitSha, isMergeCommit } of candidateCommitsWithMergeFlag) {
@@ -926,10 +1259,18 @@ export async function refreshTaskCommitIntegrationProvenance(
 			}
 		}
 	}
+	// 迁移到新 baseRef 且连续 reflog 完整还原出本世全部自有提交时，用 reflog 精确结果净化旧记录，
+	// 清除此前追踪已冻结旧 baseRef 期间吸收 main 而混入的他人提交。
+	const isPurifyingActiveIncarnationObservedTaskCommits =
+		isMigratingProvenanceBaseRef && recoveredTaskCommitShas !== null;
 	// reflog 的先后顺序也覆盖已离开 HEAD 的提交，保留相同提交时间的父子顺序。
 	const orderedTaskCommitShas = [
 		...new Set([
-			...[...previouslyObservedActiveTaskCommitShas].filter((commitSha) => !recoveredTaskCommitShas?.has(commitSha)),
+			...(isPurifyingActiveIncarnationObservedTaskCommits
+				? []
+				: [...previouslyObservedActiveTaskCommitShas].filter(
+						(commitSha) => !recoveredTaskCommitShas?.has(commitSha),
+					)),
 			...(recoveredTaskCommitShas ?? []),
 			...candidateCommitShas,
 		]),
@@ -945,10 +1286,17 @@ export async function refreshTaskCommitIntegrationProvenance(
 
 	const firstIncarnation = entry.incarnations[0];
 	const provenanceFloorCommit =
-		firstIncarnation?.baseRefCommitHistoryProbeFloorCommit ?? firstIncarnation?.initialBaseCommit;
+		migratedBaseRefCommitHistoryProbeFloorCommit ??
+		firstIncarnation?.baseRefCommitHistoryProbeFloorCommit ??
+		firstIncarnation?.initialBaseCommit;
 	if (!provenanceFloorCommit) {
 		establishTaskCommitIntegrationProvenanceVersionIfUnset(entry);
-		return createUnavailableWorkspaceGitStatus(input.baseRef, "task_commit_ownership_history_incomplete");
+		return createUnavailableWorkspaceGitStatus(
+			input.baseRef,
+			"task_commit_ownership_history_incomplete",
+			undefined,
+			comparisonMetadata,
+		);
 	}
 	const baseRefCommits = await loadBaseRefCommitIdentities({
 		repoPath: input.repoPath,
@@ -957,10 +1305,48 @@ export async function refreshTaskCommitIntegrationProvenance(
 		provenanceFloorCommit,
 	});
 	if (baseRefCommits === null) {
-		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable", {
-			commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
-			commitsBehindBaseRef: input.commitsBehindBaseRef,
-		});
+		return createUnavailableWorkspaceGitStatus(
+			input.baseRef,
+			"git_probe_unavailable",
+			{
+				commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
+				commitsBehindBaseRef: input.commitsBehindBaseRef,
+			},
+			comparisonMetadata,
+		);
+	}
+	if (isMigratingProvenanceBaseRef) {
+		// 迁移到新 baseRef 时，检查前序世代、回填世代、或 reflog 缺失的当前世代中是否残留未经 reflog 核验且与新 baseRef 重叠的提交：
+		// 若存在无法排除的他人提交污染风险，诚实降级为归属不完整（仍返回准确实时 ahead/behind）。
+		const priorIncarnationsHaveUnverifiedOverlap = hasUnverifiedObservedCommitsOverlappingBaseRef(
+			entry.incarnations.slice(0, -1),
+			baseRefCommits,
+		);
+		const activeIncarnationHasUnverifiedOverlap =
+			!isPurifyingActiveIncarnationObservedTaskCommits &&
+			hasUnverifiedObservedCommitsOverlappingBaseRef(
+				[
+					{
+						...activeIncarnation,
+						observedTaskCommits: activeIncarnation.observedTaskCommits.filter(
+							({ commitSha }) => !candidateCommitShas.has(commitSha),
+						),
+					},
+				],
+				baseRefCommits,
+			);
+		if (priorIncarnationsHaveUnverifiedOverlap || activeIncarnationHasUnverifiedOverlap) {
+			establishTaskCommitIntegrationProvenanceVersionIfUnset(entry);
+			return createUnavailableWorkspaceGitStatus(
+				input.baseRef,
+				"task_commit_ownership_history_incomplete",
+				{
+					commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
+					commitsBehindBaseRef: input.commitsBehindBaseRef,
+				},
+				comparisonMetadata,
+			);
+		}
 	}
 	const taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead =
 		await resolveTaskOwnedNonMergeCommitsReachableFromTaskHead({
@@ -971,10 +1357,15 @@ export async function refreshTaskCommitIntegrationProvenance(
 			commitsAlreadyKnownReachableFromTaskHeadWithMergeCommitFlag: candidateCommitsWithMergeFlag,
 		});
 	if (taskOwnedNonMergeCommitsReachableFromLastKnownTaskHead === null) {
-		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable", {
-			commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
-			commitsBehindBaseRef: input.commitsBehindBaseRef,
-		});
+		return createUnavailableWorkspaceGitStatus(
+			input.baseRef,
+			"git_probe_unavailable",
+			{
+				commitsAheadOfBaseRef: input.commitsAheadOfBaseRef,
+				commitsBehindBaseRef: input.commitsBehindBaseRef,
+			},
+			comparisonMetadata,
+		);
 	}
 	const orderedObservedTaskCommits = deduplicateObservedTaskCommits([
 		...entry.incarnations.slice(0, -1),
@@ -991,7 +1382,7 @@ export async function refreshTaskCommitIntegrationProvenance(
 		({ commitSha }) =>
 			candidateCommitShas.has(commitSha) ||
 			retainedCommitShaSet.has(commitSha) ||
-			previouslyObservedActiveTaskCommitShas.has(commitSha),
+			(!isPurifyingActiveIncarnationObservedTaskCommits && previouslyObservedActiveTaskCommitShas.has(commitSha)),
 	);
 	const integration = countTaskCommitsIntegratedIntoBaseRef({
 		observedTaskCommits: deduplicateObservedTaskCommits([
@@ -1000,10 +1391,12 @@ export async function refreshTaskCommitIntegrationProvenance(
 		]),
 		baseRefCommits,
 	});
-	const candidateTaskCommitsIntegratedIntoBaseRef = Math.max(
-		entry.lastWorkspaceGitSnapshot?.taskCommitsIntegratedIntoBaseRef ?? 0,
-		integration.integratedTaskCommitCount,
-	);
+	const candidateTaskCommitsIntegratedIntoBaseRef = isMigratingProvenanceBaseRef
+		? integration.integratedTaskCommitCount
+		: Math.max(
+				entry.lastWorkspaceGitSnapshot?.taskCommitsIntegratedIntoBaseRef ?? 0,
+				integration.integratedTaskCommitCount,
+			);
 	const retainedLineStatistics = await refreshTaskRetainedCommittedLineChangeStatistics({
 		repoPath: input.repoPath,
 		retainedCommitShas,
@@ -1021,41 +1414,69 @@ export async function refreshTaskCommitIntegrationProvenance(
 		taskCommitsIntegratedIntoBaseRef: candidateTaskCommitsIntegratedIntoBaseRef,
 		isDetached: input.isDetached,
 	};
-	const candidateObservedAt = snapshotFactsEqual(entry.lastWorkspaceGitSnapshot, candidateSnapshotFacts)
-		? (entry.lastWorkspaceGitSnapshot?.observedAt ?? liveObservationTimestamp)
-		: liveObservationTimestamp;
+	const candidateObservedAt =
+		!isMigratingProvenanceBaseRef && snapshotFactsEqual(entry.lastWorkspaceGitSnapshot, candidateSnapshotFacts)
+			? (entry.lastWorkspaceGitSnapshot?.observedAt ?? liveObservationTimestamp)
+			: liveObservationTimestamp;
 
 	const persistedSnapshot = await mutateProvenanceFile(input.workspaceId, (nextFile) => {
 		const nextEntry = nextFile.tasks[input.taskId];
 		const nextActiveIncarnation = nextEntry?.incarnations.at(-1);
+		const expectedBaseRefBeforeMutation = persistedEntryBaseRefBeforeRefresh ?? input.baseRef;
 		if (
-			nextEntry?.baseRef !== input.baseRef ||
+			(nextEntry?.baseRef !== expectedBaseRefBeforeMutation && nextEntry?.baseRef !== input.baseRef) ||
 			nextActiveIncarnation?.incarnationId !== activeIncarnation.incarnationId
 		) {
 			return null;
 		}
+		const entryWasOnPreviousBaseRef = nextEntry.baseRef !== input.baseRef;
 		const existingSnapshot = nextEntry.lastWorkspaceGitSnapshot;
 		const candidateIsOlderThanPersistedSnapshot =
-			existingSnapshot !== null && candidateObservedAt < existingSnapshot.observedAt;
-		const concurrentObservedTaskCommits = new Map(
-			nextActiveIncarnation.observedTaskCommits.map((commit) => [commit.commitSha, commit]),
-		);
-		for (const commit of confirmedActiveTaskCommits) {
-			if (!candidateIsOlderThanPersistedSnapshot) concurrentObservedTaskCommits.delete(commit.commitSha);
-			concurrentObservedTaskCommits.set(commit.commitSha, commit);
-		}
-		nextActiveIncarnation.observedTaskCommits = [...concurrentObservedTaskCommits.values()];
-		if (recoveredTaskCommitShas !== null) {
-			nextActiveIncarnation.taskCommitShasRecoveredFromHeadReflog = [
-				...new Set([
-					...(nextActiveIncarnation.taskCommitShasRecoveredFromHeadReflog ?? []),
-					...confirmedActiveTaskCommits
-						.filter(({ commitSha }) => recoveredTaskCommitShas?.has(commitSha))
-						.map(({ commitSha }) => commitSha),
-				]),
-			];
+			!entryWasOnPreviousBaseRef && existingSnapshot !== null && candidateObservedAt < existingSnapshot.observedAt;
+		if (isPurifyingActiveIncarnationObservedTaskCommits && entryWasOnPreviousBaseRef) {
+			// 只有抢先完成基准迁移的写入者才执行全量净化替换；若并发的更新探针已先行迁移，不得用较旧净化结果覆写新提交。
+			nextActiveIncarnation.observedTaskCommits = [...confirmedActiveTaskCommits];
+			nextActiveIncarnation.taskCommitShasRecoveredFromHeadReflog = confirmedActiveTaskCommits
+				.filter(({ commitSha }) => recoveredTaskCommitShas?.has(commitSha))
+				.map(({ commitSha }) => commitSha);
+		} else if (!candidateIsOlderThanPersistedSnapshot) {
+			const concurrentObservedTaskCommits = new Map(
+				nextActiveIncarnation.observedTaskCommits.map((commit) => [commit.commitSha, commit]),
+			);
+			for (const commit of confirmedActiveTaskCommits) {
+				concurrentObservedTaskCommits.delete(commit.commitSha);
+				concurrentObservedTaskCommits.set(commit.commitSha, commit);
+			}
+			nextActiveIncarnation.observedTaskCommits = [...concurrentObservedTaskCommits.values()];
+			if (recoveredTaskCommitShas !== null) {
+				nextActiveIncarnation.taskCommitShasRecoveredFromHeadReflog = [
+					...new Set([
+						...(nextActiveIncarnation.taskCommitShasRecoveredFromHeadReflog ?? []),
+						...confirmedActiveTaskCommits
+							.filter(({ commitSha }) => recoveredTaskCommitShas?.has(commitSha))
+							.map(({ commitSha }) => commitSha),
+					]),
+				];
+			}
+		} else if (!isMigratingProvenanceBaseRef) {
+			// 非迁移的常规乱序旧探针：仍只做幂等增量并集，不覆写新提交也不倒退快照。
+			const concurrentObservedTaskCommits = new Map(
+				nextActiveIncarnation.observedTaskCommits.map((commit) => [commit.commitSha, commit]),
+			);
+			for (const commit of confirmedActiveTaskCommits) {
+				if (!concurrentObservedTaskCommits.has(commit.commitSha)) {
+					concurrentObservedTaskCommits.set(commit.commitSha, commit);
+				}
+			}
+			nextActiveIncarnation.observedTaskCommits = [...concurrentObservedTaskCommits.values()];
 		}
 		nextEntry.baseRef = input.baseRef;
+		if (input.declaredBaseRef !== undefined) {
+			nextEntry.declaredBaseRef = input.declaredBaseRef;
+		}
+		if (migratedBaseRefCommitHistoryProbeFloorCommit && nextEntry.incarnations[0] && entryWasOnPreviousBaseRef) {
+			nextEntry.incarnations[0].baseRefCommitHistoryProbeFloorCommit = migratedBaseRefCommitHistoryProbeFloorCommit;
+		}
 		if (!candidateIsOlderThanPersistedSnapshot) {
 			if (activeIncarnation.captureSource === "worktree_creation") {
 				nextActiveIncarnation.taskHeadCommitWithVerifiedBaseOverlapOwnership = candidateSnapshotFacts.headCommit;
@@ -1074,14 +1495,17 @@ export async function refreshTaskCommitIntegrationProvenance(
 			: candidateSnapshotFacts;
 		const mergedSnapshotFacts: Omit<PersistedTaskWorkspaceGitSnapshot, "observedAt"> = {
 			...chronologicallyPreferredSnapshotFacts,
-			taskCommitsIntegratedIntoBaseRef: Math.max(
-				candidateTaskCommitsIntegratedIntoBaseRef,
-				existingSnapshot?.taskCommitsIntegratedIntoBaseRef ?? 0,
-			),
+			taskCommitsIntegratedIntoBaseRef: entryWasOnPreviousBaseRef
+				? candidateTaskCommitsIntegratedIntoBaseRef
+				: Math.max(
+						candidateTaskCommitsIntegratedIntoBaseRef,
+						existingSnapshot?.taskCommitsIntegratedIntoBaseRef ?? 0,
+					),
 		};
-		const mergedObservedAt = snapshotFactsEqual(existingSnapshot, mergedSnapshotFacts)
-			? (existingSnapshot?.observedAt ?? candidateObservedAt)
-			: Math.max(candidateObservedAt, existingSnapshot?.observedAt ?? candidateObservedAt);
+		const mergedObservedAt =
+			!entryWasOnPreviousBaseRef && snapshotFactsEqual(existingSnapshot, mergedSnapshotFacts)
+				? (existingSnapshot?.observedAt ?? candidateObservedAt)
+				: Math.max(candidateObservedAt, existingSnapshot?.observedAt ?? candidateObservedAt);
 		nextEntry.lastWorkspaceGitSnapshot = { ...mergedSnapshotFacts, observedAt: mergedObservedAt };
 		nextFile.tasks[input.taskId] = nextEntry;
 		establishTaskCommitIntegrationProvenanceVersion(nextEntry);
@@ -1093,7 +1517,8 @@ export async function refreshTaskCommitIntegrationProvenance(
 		);
 		return nextEntry.lastWorkspaceGitSnapshot;
 	});
-	if (persistedSnapshot === null) return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable");
+	if (persistedSnapshot === null)
+		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable", undefined, comparisonMetadata);
 	// 按本次探测读到的事实求值（不按合并后的持久快照）：观测就是「此刻在 worktree 上看到的」，与快照的时序取舍无关。
 	reportSharedTaskCommitLandingCriterionSatisfiedObservationWhenSatisfied({
 		workspaceId: input.workspaceId,
@@ -1115,6 +1540,7 @@ export async function refreshTaskCommitIntegrationProvenance(
 
 	return {
 		baseRef: input.baseRef,
+		...buildBaseRefComparisonMetadataFields(comparisonMetadata),
 		commitsAheadOfBaseRef: persistedSnapshot.commitsAheadOfBaseRef,
 		commitsBehindBaseRef: persistedSnapshot.commitsBehindBaseRef,
 		taskCommitsIntegratedIntoBaseRef: persistedSnapshot.taskCommitsIntegratedIntoBaseRef,
@@ -1130,44 +1556,98 @@ export async function probeAndRefreshTaskCommitIntegrationProvenance(input: {
 	repoPath: string;
 	worktreePath: string;
 	baseRef: string;
+	disableEffectiveBaseRefPromotion?: boolean;
 	worktreeMode?: RuntimeTaskWorktreeMode;
 	worktreeExists: boolean;
 	knownBaseRefTipCommit?: string | null;
 	observedAt?: number;
 }): Promise<RuntimeTaskWorkspaceGitStatus> {
-	if (!input.worktreeExists) {
-		const baseRefTipCommit =
-			input.knownBaseRefTipCommit !== undefined
+	const declaredBaseRef = input.baseRef.trim();
+	// 严格保持「先读 HEAD、后采 baseTip」的防竞态取样顺序，避免采样窗口内 base 推进并被吸收进 worktree 时错报 ahead。
+	const headInfo = input.worktreeExists ? await readGitHeadInfo(input.worktreePath) : null;
+
+	let effectiveBaseRef = declaredBaseRef;
+	let effectiveBaseRefTipCommit: string | null = null;
+	let comparisonMetadata: WorkspaceGitStatusBaseRefComparisonMetadata;
+
+	if (input.disableEffectiveBaseRefPromotion) {
+		effectiveBaseRefTipCommit =
+			!input.worktreeExists && input.knownBaseRefTipCommit !== undefined
 				? input.knownBaseRefTipCommit
-				: await resolveBaseRefTipCommit(input.repoPath, input.baseRef);
+				: await readBaseRefTipCommit(input.repoPath, declaredBaseRef);
+		comparisonMetadata = {
+			declaredBaseRef,
+			baseRefComparisonTargetKind: "declared_base_ref",
+		};
+	} else {
+		let resolvedBase = await resolveEffectiveTaskBaseRef(input.repoPath, declaredBaseRef);
+		if (
+			input.worktreeMode !== "inplace" &&
+			resolvedBase.declaredBaseRefTipCommit === null &&
+			resolvedBase.baseRefComparisonTargetKind === "declared_base_ref" &&
+			resolvedBase.repositoryDefaultBranchTipCommit !== null
+		) {
+			const fallbackAnchorCommits = await readTaskCommitIntegrationProvenanceFallbackAnchorCommits(
+				input.workspaceId,
+				input.taskId,
+				declaredBaseRef,
+			);
+			if (fallbackAnchorCommits.length > 0) {
+				resolvedBase = await resolveEffectiveTaskBaseRef(input.repoPath, declaredBaseRef, {
+					fallbackAnchorCommitsForDeletedDeclaredBaseRef: fallbackAnchorCommits,
+				});
+			}
+		}
+		effectiveBaseRef = resolvedBase.effectiveBaseRef;
+		effectiveBaseRefTipCommit =
+			!input.worktreeExists &&
+			input.knownBaseRefTipCommit !== undefined &&
+			resolvedBase.baseRefComparisonTargetKind === "declared_base_ref"
+				? input.knownBaseRefTipCommit
+				: resolvedBase.effectiveBaseRefTipCommit;
+		comparisonMetadata = {
+			declaredBaseRef,
+			baseRefComparisonTargetKind: resolvedBase.baseRefComparisonTargetKind,
+			isEffectiveBaseRefRepositoryDefaultBranch: resolvedBase.isEffectiveBaseRefRepositoryDefaultBranch,
+		};
+	}
+
+	if (!input.worktreeExists) {
 		return await refreshTaskCommitIntegrationProvenance({
 			...input,
+			baseRef: effectiveBaseRef,
+			...comparisonMetadata,
 			headCommit: null,
-			baseRefTipCommit,
+			baseRefTipCommit: effectiveBaseRefTipCommit,
 			commitsAheadOfBaseRef: null,
 			commitsBehindBaseRef: null,
 			isDetached: false,
 		});
 	}
 
-	const headInfo = await readGitHeadInfo(input.worktreePath);
-	const baseRefTipCommit = await resolveBaseRefTipCommit(input.repoPath, input.baseRef);
-	if (!headInfo.headCommit || !baseRefTipCommit) {
-		return createUnavailableWorkspaceGitStatus(input.baseRef, "git_probe_unavailable");
+	if (!headInfo?.headCommit || !effectiveBaseRefTipCommit) {
+		return createUnavailableWorkspaceGitStatus(
+			effectiveBaseRef,
+			"git_probe_unavailable",
+			undefined,
+			comparisonMetadata,
+		);
 	}
 	const divergenceResult = await runGit(input.worktreePath, [
 		"rev-list",
 		"--left-right",
 		"--count",
-		`${baseRefTipCommit}...${headInfo.headCommit}`,
+		`${effectiveBaseRefTipCommit}...${headInfo.headCommit}`,
 	]);
 	const [behindText, aheadText] = divergenceResult.stdout.split(/\s+/);
 	const commitsBehindBaseRef = Number.parseInt(behindText ?? "", 10);
 	const commitsAheadOfBaseRef = Number.parseInt(aheadText ?? "", 10);
 	return await refreshTaskCommitIntegrationProvenance({
 		...input,
+		baseRef: effectiveBaseRef,
+		...comparisonMetadata,
 		headCommit: headInfo.headCommit,
-		baseRefTipCommit,
+		baseRefTipCommit: effectiveBaseRefTipCommit,
 		commitsAheadOfBaseRef:
 			divergenceResult.ok && Number.isFinite(commitsAheadOfBaseRef) ? commitsAheadOfBaseRef : null,
 		commitsBehindBaseRef: divergenceResult.ok && Number.isFinite(commitsBehindBaseRef) ? commitsBehindBaseRef : null,
