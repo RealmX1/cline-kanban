@@ -18,8 +18,8 @@ import {
 } from "../core/backlog-task-start-readiness-contract";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import {
-	readTaskAssistanceModelProviderRoutingSettings,
-	resolveKanbanProviderAccess,
+	readAuxiliaryAiPurposeConfiguration,
+	resolveAuxiliaryAiBinding,
 } from "../model-provider-access/kanban-model-provider-settings";
 import { readTaskAssistancePreferredProviderRecovery } from "../model-provider-access/task-assistance-model-provider-routing";
 import {
@@ -82,22 +82,30 @@ function observeReadinessModelAvailabilityFingerprint() {
 
 async function readReadinessModelAvailability() {
 	try {
-		const routing = await readTaskAssistanceModelProviderRoutingSettings();
+		const { route, systemPrompt } = await readAuxiliaryAiPurposeConfiguration(
+			"backlog_task_start_readiness_assessment",
+		);
 		const providers = await Promise.all(
-			[
-				...new Set(
-					[routing.preferredModelProviderId, routing.fallbackModelProviderId].filter((id): id is string =>
-						Boolean(id),
-					),
-				),
-			].map(async (id) => {
-				const access = await resolveKanbanProviderAccess(id);
-				if (!access?.profile.baseUrl || !access.apiKey) return [id, "not_configured"];
+			[route.preferred, route.fallback].map(async (binding) => {
+				if (!binding) return null;
+				const access = await resolveAuxiliaryAiBinding(binding);
+				if (!access) return [binding.modelProviderId, "not_configured"];
+				const { adapterId, apiKey, baseUrl } = access.credential;
+				const headers = new Headers();
+				if (adapterId === "anthropic") {
+					headers.set("x-api-key", apiKey);
+					headers.set("anthropic-version", "2023-06-01");
+				} else if (adapterId === "google") {
+					headers.set("x-goog-api-key", apiKey);
+				} else {
+					headers.set("Authorization", `Bearer ${apiKey}`);
+				}
 				let availability: string;
 				try {
-					const response = await fetch(`${access.profile.baseUrl.replace(/\/+$/u, "")}/models`, {
-						method: "HEAD",
-						headers: { Authorization: `Bearer ${access.apiKey}` },
+					const response = await fetch(`${baseUrl}/models`, {
+						method: adapterId === "anthropic" || adapterId === "google" ? "GET" : "HEAD",
+						headers,
+						redirect: "error",
 						signal: AbortSignal.timeout(2000),
 					});
 					availability = `http_${response.status}`;
@@ -106,13 +114,14 @@ async function readReadinessModelAvailability() {
 					availability = "unreachable";
 				}
 				// 只保存指纹，凭据、配置和网络探测正文都不进入报告。
-				return [id, backlogTaskStartReadinessFingerprint([access.profile, access.apiKey]), availability];
+				return [binding.modelProviderId, backlogTaskStartReadinessFingerprint(access), availability];
 			}),
 		);
-		const recovery = await readTaskAssistancePreferredProviderRecovery(routing);
+		const recovery = await readTaskAssistancePreferredProviderRecovery(route);
 		return {
 			fingerprint: backlogTaskStartReadinessFingerprint([
-				routing,
+				route,
+				systemPrompt,
 				providers,
 				recovery?.cooldownUntilEpochMs === 0 ? recovery.lastFailure?.occurredAtEpochMs : null,
 			]),

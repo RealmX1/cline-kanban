@@ -3,6 +3,7 @@ import type { z } from "zod";
 import type { RuntimeTaskImage } from "../core/api-contract";
 import type { TaskAssistanceModelProviderAttempt } from "../core/task-assistance-model-provider-routing-contract";
 import type { SharedTaskIndexingContext, TaskAnalysisContextSettings } from "../core/task-indexing-support-contract";
+import type { readAuxiliaryAiPurposeConfiguration } from "../model-provider-access/kanban-model-provider-settings";
 import type { ModelUsagePurpose } from "../model-provider-access/model-provider-usage-record";
 import { requestTaskAssistanceJsonObject } from "../model-provider-access/task-assistance-model-provider-routing";
 import { taskIndexingTextFingerprint } from "./shared-task-indexing-context";
@@ -30,6 +31,7 @@ export interface TaskAnalysisApiRequest<T> {
 	timeoutMs?: number;
 	abortSignal?: AbortSignal;
 	modelUsagePurpose?: ModelUsagePurpose;
+	purposeConfiguration?: Awaited<ReturnType<typeof readAuxiliaryAiPurposeConfiguration>>;
 	questionImages?: RuntimeTaskImage[];
 	onExecutionActivity?: (activity: TaskAnalysisApiExecutionActivity) => void;
 }
@@ -51,11 +53,16 @@ export interface TaskAnalysisApiResult<T> {
 	attempts?: TaskAssistanceModelProviderAttempt[];
 }
 export function assembleTaskAnalysisApiPrompt(
-	request: Pick<TaskAnalysisApiRequest<unknown>, "instructionText" | "context" | "stableContextText" | "queryText">,
+	request: Pick<
+		TaskAnalysisApiRequest<unknown>,
+		"instructionText" | "context" | "stableContextText" | "queryText" | "purposeConfiguration"
+	>,
 ) {
 	const context = request.context;
+	const systemPromptContext = `\n\n${request.stableContextText ?? (context ? `L1 看板任务目录（仅供查找候选）：\n${context.levelOneBoardTaskIndexText}\n\nL2 本项目任务 recap（不是完成证明）：\n${context.levelTwoProjectTaskRecapsText}` : "")}`;
 	return {
-		stablePrefix: `${TASK_ANALYSIS_SHARED_INSTRUCTIONS}\n\n${request.stableContextText ?? (context ? `L1 看板任务目录（仅供查找候选）：\n${context.levelOneBoardTaskIndexText}\n\nL2 本项目任务 recap（不是完成证明）：\n${context.levelTwoProjectTaskRecapsText}` : "")}`,
+		stablePrefix: `${request.purposeConfiguration?.systemPrompt ?? TASK_ANALYSIS_SHARED_INSTRUCTIONS}${systemPromptContext}`,
+		systemPromptContext,
 		query: `${context ? `L3 快照后追加变化（覆盖旧快照对应字段）：\n${context.levelThreeAppendedChangesText}\n\n` : ""}本次分析指令：\n${request.instructionText}\n\nL4 本次查询：\n${request.queryText}`,
 	};
 }
@@ -86,6 +93,7 @@ export async function executeTaskAnalysisApi<T>(request: TaskAnalysisApiRequest<
 			operationId: request.operationId ?? randomUUID(),
 			stage: request.stage ?? "relation_analysis",
 			systemPrompt: prompt.stablePrefix,
+			systemPromptContext: prompt.systemPromptContext,
 			userPrompt: prompt.query,
 			stablePromptPrefixSha256: prefixHash,
 			requestTimeoutMs: timeout,
@@ -94,6 +102,7 @@ export async function executeTaskAnalysisApi<T>(request: TaskAnalysisApiRequest<
 		},
 		request.outputSchema,
 		{
+			purposeConfiguration: request.purposeConfiguration,
 			validateParsedJsonObject: request.validateOutput,
 			onAttempt: (attempt) =>
 				emit(
@@ -114,7 +123,7 @@ export async function executeTaskAnalysisApi<T>(request: TaskAnalysisApiRequest<
 	emit("agent_execution_completed", "API 已返回完整结构化结果");
 	return {
 		value: result.parsedJsonObject,
-		stablePromptPrefixSha256: prefixHash,
+		stablePromptPrefixSha256: successful?.stablePromptPrefixSha256 ?? prefixHash,
 		elapsedMs: Date.now() - startedAt,
 		attempts: result.attempts,
 		usage: {

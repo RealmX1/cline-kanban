@@ -306,7 +306,7 @@ export function IndependentTaskCreationAction({
 												creation.edit({ modelProviderId: event.target.value || undefined })
 											}
 										>
-											<option value="">默认绑定（未指定时 DeepSeek Flash）</option>
+											<option value="">继承独立任务草稿的用途配置</option>
 											{providers.map((provider) => (
 												<option key={provider.modelProviderId} value={provider.modelProviderId}>
 													{provider.displayName}

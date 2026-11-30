@@ -124,7 +124,7 @@ export function TaskLookupTurnExecutionDetails({
 					) : null}
 					<p>
 						{turn.providerRoutingSettings
-							? `API 首选：${turn.providerRoutingSettings.preferredModelProviderId} · 备用：${turn.providerRoutingSettings.fallbackModelProviderId ?? "无"}`
+							? `API 首选：${turn.providerRoutingSettings.preferredModelProviderId ?? "无"} · 备用：${turn.providerRoutingSettings.fallbackModelProviderId ?? "无"}`
 							: `历史执行 Agent：${turn.executorSettings?.agentId ?? "未记录"} · 请求模型：${turn.executorSettings?.modelId ?? "Agent 默认模型"}`}
 					</p>
 					<p>

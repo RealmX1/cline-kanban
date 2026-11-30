@@ -28,7 +28,7 @@ import {
 	hasWorkspaceTaskEditDraftServerSnapshotSupersededBrowserLocalStorageMirror,
 	subscribeToTaskEditDraftStore,
 } from "@/runtime/task-edit-draft-store";
-import { requestAutomaticTaskNameBackfill } from "@/runtime/task-name-suggestion-query";
+import { getTaskNamingAvailability, requestAutomaticTaskNameBackfill } from "@/runtime/task-name-suggestion-query";
 import type {
 	RuntimeAgentId,
 	RuntimeAgentSessionTransport,
@@ -203,6 +203,18 @@ interface EditTaskFormSeed {
  */
 const TASK_EDIT_DRAFT_PERSIST_DEBOUNCE_MS = 400;
 
+async function showUnconfiguredTaskNamingNotice() {
+	try {
+		if ((await getTaskNamingAvailability()) === "unconfigured")
+			showAppToast(
+				{ intent: "warning", message: "自动起名尚未配置，已使用提示词开头作为任务名。" },
+				"task-naming-provider-unconfigured",
+			);
+	} catch {
+		// 暂时无法读取配置时保持建卡成功回执。
+	}
+}
+
 async function backfillSuggestedTaskTitleWithRuntimeCompareAndSet(
 	workspaceId: string,
 	taskId: string,
@@ -216,7 +228,10 @@ async function backfillSuggestedTaskTitleWithRuntimeCompareAndSet(
 			workspaceId,
 			taskId,
 		});
-		if (outcome.ok) await requestAutomaticTaskNameBackfill(workspaceId, createdCard);
+		if (outcome.ok) {
+			void showUnconfiguredTaskNamingNotice();
+			await requestAutomaticTaskNameBackfill(workspaceId, createdCard);
+		}
 	} catch {
 		/* 保留推导名称，运行时持久创建记录继续接续。 */
 	}
@@ -1550,7 +1565,7 @@ export function useTaskEditor({
 	 *
 	 * 三条刻意的选择：
 	 *   - fire-and-forget：起名要往外发一次网络请求，让建卡等它回来会把「点一下就出卡」变成「转两秒」；
-	 *   - 失败全静默：标题保持正则推导值，用户什么都不会丢，弹提示只会打断建卡节奏；
+	 *   - 配置缺失只在建卡确认后显示轻提示，其余失败保留推导标题；
 	 *   - 服务端同时比对标题与描述：用户手改过、或 agent 已经改过名的卡不该被顶掉。
 	 * 命名调用与回填由运行时持久记录负责，关闭页面不会取消已受理的命名。
 	 */
@@ -2006,14 +2021,12 @@ export function useTaskEditor({
 		(workspaceId: string, card: BoardCard, suggestTitle: boolean) => {
 			writeMostRecentlyUsedTaskCreateBaseRefForProject(workspaceId, card.baseRef);
 			if (workspaceId !== currentProjectId) onTaskCardsCreatedInOtherProject?.(workspaceId, 1);
-			if (suggestTitle)
-				void backfillSuggestedTaskTitleWithRuntimeCompareAndSet(
-					workspaceId,
-					card.id,
-					card.prompt,
-					card.title,
-					card,
-				);
+			if (suggestTitle) {
+				void showUnconfiguredTaskNamingNotice();
+				void requestAutomaticTaskNameBackfill(workspaceId, card).catch(() => {
+					/* 落盘已确认，原名称继续有效。 */
+				});
+			}
 			trackTaskCreated({
 				selected_agent_id: toTelemetrySelectedAgentId(card.agentId ?? taskCreationDefaultAgentId),
 				start_in_plan_mode: card.startInPlanMode,
