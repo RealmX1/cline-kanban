@@ -9,6 +9,7 @@ import type {
 	RuntimeTaskSessionStartRequest,
 	RuntimeTaskSessionSummary,
 } from "../../src/core/api-contract";
+import { resolveCreationStartupSettings } from "../../src/core/creation-startup-settings";
 import type { CommittedInterWorkUnitRelationLedgerEvent } from "../../src/core/inter-work-unit-relation-ledger-event-contract";
 import {
 	collectKanbanCliInvocationEnvironmentActorClaims,
@@ -201,11 +202,18 @@ describe("kanban CLI task board mutations through the runtime procedure", () => 
 			});
 
 			// 1) create：runtime 分配 task id。
+			const initialPrompt = "$cline-kanban-local-deploy";
+			const resolvedStartupSettings = resolveCreationStartupSettings({
+				agentId: "claude",
+				startInPlanMode: false,
+				taskAgentPermissionMode: "ask_for_every_tool_use",
+			});
 			const created = await callerFromActingCardSession.workspace.applyKanbanCliTaskBoardMutation({
 				kanbanCliTaskBoardMutationKind: "create_backlog_task_card",
 				backlogTaskCardFieldValuesResolvedByKanbanCli: {
-					prompt: "follow-up spawned by the acting card",
-					startInPlanMode: true,
+					prompt: initialPrompt,
+					startInPlanMode: false,
+					resolvedStartupSettings,
 					taskAgentPermissionMode: "ask_for_every_tool_use",
 					baseRef: "main",
 					ompAgentSessionTransportForNewTasks: "pty_terminal",
@@ -216,7 +224,7 @@ describe("kanban CLI task board mutations through the runtime procedure", () => 
 				throw new Error("expected a create response");
 			}
 			const createdTaskId = created.createdBacklogTaskCard.id;
-			expect(created.createdBacklogTaskCard.startInPlanMode).toBe(true);
+			expect(created.createdBacklogTaskCard.startInPlanMode).toBe(false);
 			expect(broadcastRuntimeWorkspaceStateUpdated).toHaveBeenCalledWith(workspaceId, workspaceContext.repoPath);
 
 			// 2) update：只改标题；合并在 runtime 锁内对最新卡片进行，未传字段保留现值。
@@ -228,7 +236,7 @@ describe("kanban CLI task board mutations through the runtime procedure", () => 
 				},
 			});
 			expect(updated.taskCardSnapshotAfterAction.taskCard.title).toBe("renamed follow-up");
-			expect(updated.taskCardSnapshotAfterAction.taskCard.prompt).toBe("follow-up spawned by the acting card");
+			expect(updated.taskCardSnapshotAfterAction.taskCard.prompt).toBe(initialPrompt);
 			expect(updated.taskCardSnapshotAfterAction.taskCard.taskAgentPermissionMode).toBe("ask_for_every_tool_use");
 			expect(updated.taskCardSnapshotAfterAction.boardColumnIdContainingTaskCard).toBe("backlog");
 			expect(updated.taskCardSnapshotAfterAction.taskSessionSummaryPersistedInWorkspaceSessionsFile).toBeNull();
@@ -249,7 +257,18 @@ describe("kanban CLI task board mutations through the runtime procedure", () => 
 				agentSessionStartOutcome: "agent_session_started",
 			});
 			expect(movedIntoInProgressAgain).toMatchObject({ taskCardWasMovedIntoInProgressColumnByThisAction: false });
-			expect(startedTaskSessionRequests[0]).toMatchObject({ taskId: createdTaskId, startInPlanMode: true });
+			expect(startedTaskSessionRequests[0]).toMatchObject({
+				taskId: createdTaskId,
+				startInPlanMode: false,
+				prompt: initialPrompt,
+			});
+			await callerFromActingCardSession.taskCardAction.updateTaskCardFieldValues({
+				taskId: createdTaskId,
+				taskCardFieldUpdate: {
+					taskCardFieldUpdateInputKind: "kanban_cli_task_update_command_raw_arguments",
+					kanbanCliTaskCardFieldUpdateRawInput: { startInPlanMode: true },
+				},
+			});
 
 			// 4) done：review 卡移入 Done 并停会话（含详情终端）；再移一次是「已在 Done」，不再停。
 			const trashed =
@@ -335,6 +354,7 @@ describe("kanban CLI task board mutations through the runtime procedure", () => 
 				});
 			}
 			const createdEvent = capturedWithinFunnel.find((event) => event.eventKind === "task_card_created_on_board");
+			expect(createdEvent?.eventPayload.taskCreationRecord).toEqual({ resolvedStartupSettings });
 			expect(createdEvent?.eventPayload.subjectKanbanBoardCard).toEqual({
 				workUnitType: "kanban_board_card",
 				workspaceId,

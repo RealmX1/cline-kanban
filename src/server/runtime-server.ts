@@ -28,7 +28,6 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeUpdateStatusResponse,
 } from "../core/api-contract";
-import { resolveCreationStartupSettings } from "../core/creation-startup-settings";
 import {
 	decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
@@ -166,6 +165,7 @@ import { createTaskClosureRecoveryMonitor } from "../task-closure/task-closure-r
 import { observeOwnerSessionInterruptBeforeOwnedCommandExecutionTerminalInterrupt } from "../task-command-execution/task-command-execution-owner-session-interrupt-port";
 import { createTaskCommandExecutionService } from "../task-command-execution/task-command-execution-service";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { resolveWebTaskCreationSettings } from "../task-editor-creation/resolve-web-task-creation-settings";
 import { createTaskEditorCreationSubmissionService } from "../task-editor-creation/task-editor-creation-submission-service";
 import { recordTaskEditorCreationExplicitStop } from "../task-editor-creation/task-editor-creation-submission-store";
 import { handleTaskFileDownloadHttpRequest } from "../task-file-downloads/task-file-download-http-handler";
@@ -178,10 +178,6 @@ import { createTaskLookupConversationService } from "../task-indexing-support/ta
 import { buildTaskLookupCurrentContextMetadata } from "../task-indexing-support/task-lookup-progressive-context";
 import { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import { handleTaskVisualizationContentHttpRequest } from "../task-visualization-artifacts/task-visualization-content-http-handler";
-import {
-	readCreationAgentDefaultModel,
-	readCreationAgentDefaultModelWithoutBlockingBacklogCard,
-} from "../terminal/creation-agent-default-model";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import { createTerminalWebSocketBridge } from "../terminal/ws-server";
 import { type RuntimeTrpcContext, type RuntimeTrpcWorkspaceScope, runtimeAppRouter } from "../trpc/app-router";
@@ -1858,36 +1854,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		onStatusChanged: () => {
 			void deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
 		},
-		resolveCreationSettings: async (scope, card) => {
-			const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(scope);
-			const agentId = card.agentId ?? config.selectedAgentId;
-			const defaults = await readCreationAgentDefaultModelWithoutBlockingBacklogCard(
-				() =>
-					readCreationAgentDefaultModel(
-						agentId,
-						scope.workspacePath,
-						card.terminalAgentModelOverrideSettings?.agentId === agentId
-							? card.terminalAgentModelOverrideSettings.modelId
-							: undefined,
-					),
-				{
-					taskAgentSessionInitialization: card.taskAgentSessionInitialization,
-				},
-			);
-			return resolveCreationStartupSettings({
-				agentId,
-				agentSelectionSource: card.agentId ? "explicit_request" : "workspace_config_default",
-				startInPlanMode: card.startInPlanMode ?? config.newTaskStartInPlanModeByDefault,
-				taskAgentPermissionMode: card.taskAgentPermissionMode,
-				modelId:
-					card.terminalAgentModelOverrideSettings?.agentId === agentId
-						? card.terminalAgentModelOverrideSettings.modelId
-						: undefined,
-				defaultModelId: defaults.modelId,
-				requestedAgentSessionTransport: card.ompAgentSessionTransport,
-				defaultSessionTransport: agentId === "omp" ? config.ompAgentSessionTransportForNewTasks : undefined,
-			});
-		},
+		resolveCreationSettings: async (scope, card) =>
+			resolveWebTaskCreationSettings(
+				scope.workspacePath,
+				card,
+				await deps.workspaceRegistry.loadScopedRuntimeConfig(scope),
+			),
 		findSession: findRuntimeSessionSummary,
 		resolveIdentity: async (workspaceId, card) => {
 			const { kanbanBoardCardIdentityCandidates } =
@@ -1914,7 +1886,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					}
 				: null;
 		},
-		persistCard: (scope, card, evidence) =>
+		persistCard: (scope, card, evidence, resolvedStartupSettings) =>
 			createWorkspaceControlApi().persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart(
 				scope,
 				{
@@ -1922,6 +1894,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					boardMutationInitiatorOfNewBacklogTaskCards: "web_ui_user_gesture",
 				},
 				evidence,
+				resolvedStartupSettings,
 			),
 		applyAcceptedRelations: (input, acceptedAuthorization) =>
 			applyReferenceRelationModelingChanges(

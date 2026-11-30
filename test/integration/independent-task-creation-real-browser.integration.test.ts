@@ -321,6 +321,15 @@ else {
 			expect(derived.tasks).toHaveLength(1);
 			const firstTaskId = derived.tasks[0]?.taskId;
 			if (!firstTaskId) throw new Error("新任务缺失");
+			const firstBoard = await scoped.workspace.getState.query();
+			const firstCard = firstBoard.board.columns.flatMap(({ cards }) => cards).find(({ id }) => id === firstTaskId);
+			expect(firstCard?.prompt).toBe("用户手改的完整需求");
+			expect(firstCard?.independentTaskCreationProvenance?.contextArtifactDirectory).toBeTruthy();
+			await expect(
+				scoped.workUnit.getTaskCreationOrigin.query({ taskId: firstTaskId, includeSourceRequest: true }),
+			).resolves.toMatchObject({
+				sourceRequest: { kind: "independent_task_form_input", text: "仅分出解析器" },
+			});
 			await expect.poll(() => existsSync(join(launchDirectory, `${firstTaskId}.json`))).toBe(true);
 			const firstLaunch = JSON.parse(readFileSync(join(launchDirectory, `${firstTaskId}.json`), "utf8")) as {
 				cwd: string;

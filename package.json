@@ -124,6 +124,7 @@
     "commander": "^14.0.3",
     "compression": "^1.8.2",
     "fzf": "^0.5.2",
+    "mdast-util-from-markdown": "2.0.2",
     "node-pty": "^1.2.0-beta.15",
     "open": "^11.0.0",
     "ora": "^9.3.0",

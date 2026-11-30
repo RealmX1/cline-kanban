@@ -62,7 +62,7 @@ describe("持久任务草稿生成", () => {
 			const generatedDefinition = {
 				suggestedTaskDescription: "实现新任务",
 				title: "[FEAT]实现新任务",
-				initialPrompt: "## TLDR\n\n实现新任务。\n\n按当前约定验证。\n\n<task-initial-prompt />",
+				initialPrompt: "## 目标\n\n实现新任务。\n\n## 验收\n\n按当前约定验证。",
 			};
 			const result = { status: "completed" as const, parsedJsonObject: generatedDefinition };
 			const provider = vi
@@ -86,7 +86,8 @@ describe("持久任务草稿生成", () => {
 			expect(sourceAgent).toHaveBeenCalledTimes(generationSource === "source_agent_fork" ? 1 : 0);
 			const guidance = renderTaskInitialPromptAuthoringAndStartupSettingsGuidance();
 			expect(prompt?.split(guidance)).toHaveLength(2);
-			expect(prompt).toContain("Initial Prompt 以 ## TLDR 开头");
+			expect(prompt).toContain("复杂任务按需使用 Markdown 二级标题");
+			expect(prompt).not.toContain("task-startup-setting-decision");
 			expect(prompt).toContain("旧阶段限制不自动延续");
 			expect(prompt).toContain("## 本次分出说明\n\n实现新任务，按本任务约定审查");
 			expect(prompt).toContain("[assistant; side:2]\n不要开启新 RVF，直接提交并继续 base-branch-sync。");
