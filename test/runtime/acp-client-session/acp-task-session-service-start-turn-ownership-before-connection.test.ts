@@ -127,13 +127,18 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 	it.each(["task-1", "__home_agent__:workspace-1:omp"])("%s 的 ACP 初始请求包含共享起草指导", async (taskId) => {
 		const { service } = startServiceWithSummaryRecorder();
 		const { settleAsEstablished } = createPendingTaskConnection();
-		const started = service.startTaskSession(buildStartRequest({ taskId }));
+		const prompt = "$cline-kanban-local-deploy";
+		const started = service.startTaskSession(buildStartRequest({ taskId, prompt }));
 		const connection = createIdentityTestConnection("guidance-test-native-id");
 		settleAsEstablished(connection);
 		await started;
 		expect(connection.prompt).toHaveBeenCalledExactlyOnceWith([
 			{ type: "text", text: expect.stringContaining(renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()) },
 		]);
+		expect(connection.prompt).toHaveBeenCalledExactlyOnceWith([
+			{ type: "text", text: expect.stringMatching(/\n\n\$cline-kanban-local-deploy$/u) },
+		]);
+		expect(JSON.stringify(connection.prompt.mock.calls)).not.toContain("<task-initial-prompt");
 	});
 
 	it("协作 ACP 会话在连接前后均保留宿主归属", async () => {

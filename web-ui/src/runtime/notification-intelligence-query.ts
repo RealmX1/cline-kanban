@@ -11,3 +11,16 @@ export type NotificationProviderProfile = Awaited<
 export type ArchivedNotificationCandidate = Awaited<
 	ReturnType<ReturnType<typeof notificationIntelligenceClient>["listArchive"]["query"]>
 >["entries"][number];
+
+type NotificationIntelligenceSettingsResponse = Awaited<
+	ReturnType<ReturnType<typeof notificationIntelligenceClient>["getSettings"]["query"]>
+>;
+export type AuxiliaryAiSettings = NonNullable<NotificationIntelligenceSettingsResponse["auxiliaryAi"]>;
+export type AuxiliaryAiProviderPreset = NonNullable<
+	NotificationIntelligenceSettingsResponse["providerPresets"]
+>[number];
+export type AuxiliaryAiSystemPrompts = NonNullable<NotificationIntelligenceSettingsResponse["defaultSystemPrompts"]>;
+
+export type AuxiliaryAiLegacyDefaultRoutes = NonNullable<
+	NotificationIntelligenceSettingsResponse["legacyDefaultAiRoutes"]
+>;

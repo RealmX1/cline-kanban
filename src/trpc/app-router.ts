@@ -46,6 +46,7 @@ import type {
 	RuntimeContinueConnectionRetrySessionsResponse,
 	RuntimeConversationSessionTurnProjectionRequest,
 	RuntimeConversationSessionTurnProjectionResponse,
+	RuntimeCreationResolvedSettings,
 	RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse,
 	RuntimeDebugResetAllStateResponse,
 	RuntimeDeferredRestorationHarnessNotificationsRequest,
@@ -548,8 +549,8 @@ import {
 } from "../core/kanban-web-ui-page-load-request-origin-nonce";
 import {
 	notificationIntelligenceSettingsResponseSchema,
-	notificationIntelligenceSettingsSchema,
 	saveKanbanModelProviderProfileRequestSchema,
+	saveNotificationIntelligenceSettingsRequestSchema,
 } from "../core/notification-intelligence-settings-contract";
 import {
 	notificationArchiveListRequestSchema,
@@ -792,6 +793,7 @@ import {
 	saveKanbanModelProviderProfile,
 	saveNotificationIntelligenceSettings,
 } from "../model-provider-access/kanban-model-provider-settings";
+import { readAuxiliaryAiPurposeAvailability } from "../model-provider-access/task-assistance-model-provider-routing";
 import { getNotificationLifecycleArchive } from "../notifications/notification-lifecycle-archive";
 import { redactNotificationEvidence } from "../notifications/notification-signal-capture";
 import { NOTIFICATION_SPEECH_MODEL_CATALOG } from "../notifications/notification-speech-provider-catalog";
@@ -1291,6 +1293,7 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStartRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+			resolvedStartupSettings?: RuntimeCreationResolvedSettings,
 		) => Promise<RuntimeWorkspaceStateResponse>;
 		// dd2db 1a.2b：`kanban task create` 的落盘入口（见 api-contract 的 runtimeKanbanCliTaskBoardMutationRequestSchema）。
 		// 其余 CLI 写动词已收编进 taskCardActionApi。
@@ -1974,7 +1977,7 @@ const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
 		.output(notificationIntelligenceSettingsResponseSchema)
 		.query(() => getNotificationIntelligenceSettings()),
 	saveSettings: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
-		.input(notificationIntelligenceSettingsSchema)
+		.input(saveNotificationIntelligenceSettingsRequestSchema)
 		.mutation(async ({ input }) => {
 			await saveNotificationIntelligenceSettings(input);
 			return { ok: true };
@@ -1985,6 +1988,9 @@ const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
 			await saveKanbanModelProviderProfile(input);
 			return { ok: true };
 		}),
+	taskNamingAvailability: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.output(z.enum(["available", "unconfigured", "unknown"]))
+		.query(async () => (await readAuxiliaryAiPurposeAvailability("task_name_suggestion")).status),
 	speechModels: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.query(
 		() => NOTIFICATION_SPEECH_MODEL_CATALOG,
 	),
@@ -2213,7 +2219,11 @@ const runtimeApplicationIndependentTaskCreationProcedureRouter = t.router({
 		.output(independentTaskCreationDraftSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.independentTaskCreationApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.independentTaskCreationApi.saveDraft(ctx.workspaceScope, input);
+			return ctx.independentTaskCreationApi.saveDraft(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
 		}),
 	generate: workspaceProcedure
 		.input(z.object({ requestId: z.string().uuid(), allowIncompleteContext: z.boolean().optional() }))
@@ -3726,7 +3736,11 @@ const runtimeApplicationWorkUnitProcedureRouter = t.router({
 		.input(getTaskCreationOriginRequestSchema)
 		.output(getTaskCreationOriginResponseSchema)
 		.query(async ({ ctx, input }) => {
-			return await ctx.workUnitRelationReadApi.getTaskCreationOrigin(ctx.workspaceScope, input);
+			return await ctx.workUnitRelationReadApi.getTaskCreationOrigin(ctx.workspaceScope, {
+				...input,
+				includeSourceRequest:
+					!ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin && input.includeSourceRequest,
+			});
 		}),
 	setRecordedRelationPresentationMutePreference: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(setRecordedRelationPresentationMutePreferenceRequestSchema)
