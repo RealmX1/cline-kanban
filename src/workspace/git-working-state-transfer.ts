@@ -20,9 +20,9 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, lstat, mkdtemp, open, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { copyFile, lstat, mkdtemp, open, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 
 import { createGitProcessEnv } from "../core/git-process-env";
 import { type RunGitOptions, runGit } from "./git-utils";
@@ -52,7 +52,10 @@ export type GitWorkingStateTransferBlockerCode =
 	| "skip_worktree_or_assume_unchanged_entries"
 	| "sparse_checkout_enabled"
 	| "shallow_repository"
-	| "transfer_size_exceeds_limit";
+	// 相对 HEAD 有变化的文件原始大小超限：与接收方有没有历史无关。
+	| "transfer_size_exceeds_limit"
+	// 按接收方已有的提交估算的传输体量超限：接收方还没有仓库（要克隆）时按完整历史算，克隆后会变小。
+	| "estimated_transfer_size_exceeds_limit";
 
 export interface GitWorkingStateTransferBlocker {
 	code: GitWorkingStateTransferBlockerCode;
@@ -93,7 +96,21 @@ const TRANSFER_COMMIT_IDENTITY_NAME = "kanban-working-state-transfer";
 const TRANSFER_COMMIT_IDENTITY_EMAIL = "kanban-working-state-transfer@local";
 const GITLINK_MODE = "160000";
 // 临时 index 不参与 split index：否则写临时 index 时会在 gitdir 下产生新的 sharedindex 文件。
-const TEMPORARY_INDEX_CONFIG_ARGUMENTS = ["-c", "core.splitIndex=false"];
+// 临时 index 只信自己的 stat 信息：关掉 split index、fsmonitor 与 untracked cache（副本里带来的这些扩展会让 git 跳过
+// 实际检查），并强制比较 ctime 与完整 stat（仓库里设了 core.trustctime=false / core.checkStat=minimal 时，
+// 改完内容再把 mtime 拨回去的文件会被当成没变）。
+const TEMPORARY_INDEX_CONFIG_ARGUMENTS = [
+	"-c",
+	"core.splitIndex=false",
+	"-c",
+	"core.fsmonitor=false",
+	"-c",
+	"core.untrackedCache=false",
+	"-c",
+	"core.trustctime=true",
+	"-c",
+	"core.checkStat=default",
+];
 const OPERATION_IN_PROGRESS_MARKERS: ReadonlyArray<{ gitPath: string; operation: string }> = [
 	{ gitPath: "MERGE_HEAD", operation: "merge" },
 	{ gitPath: "CHERRY_PICK_HEAD", operation: "cherry-pick" },
@@ -317,6 +334,15 @@ async function withTemporaryDirectory<T>(callback: (directoryPath: string) => Pr
 	}
 }
 
+// 复制 index 文件并让副本带上原件的 mtime。git 判断 racy-clean 以 index 文件自身的 mtime 为基准：副本若带「现在」的
+// mtime，与原 index 同一时刻被改过、stat 又恰好没变的文件会被当成干净而漏掉。mtime 取复制之前的 stat（原件之后若又被
+// 改写，副本只会显得更旧）；Date 只有毫秒精度，截断同样只会让副本显得更旧。两者都让更多条目被当成 racy 重新哈希，偏保守。
+async function copyIndexFileKeepingRacyCleanReference(sourcePath: string, destinationPath: string): Promise<void> {
+	const sourceStat = await stat(sourcePath);
+	await copyFile(sourcePath, destinationPath);
+	await utimes(destinationPath, sourceStat.atime, sourceStat.mtime);
+}
+
 async function resolveGitWorktreeLocation(worktreePath: string): Promise<GitWorktreeLocation> {
 	assertAbsolutePath(worktreePath, "worktreePath");
 	const output = await requireGitStdout(
@@ -373,15 +399,23 @@ async function readCommitParents(cwd: string, commit: string): Promise<string[]>
 // ---------------------------------------------------------------------------------------------------------------------
 
 // 真实 index 的树。`write-tree` 会把 cache-tree 回写进它读的 index，所以在真实 index 的副本上做，真实 index 原样不动。
-async function writeIndexTreeFromRealIndexCopy(location: GitWorktreeLocation, temporaryDirectoryPath: string) {
+// 给了 worktreeSeedIndexPath 时，在写树之前把同一份副本再复制一份到那里（都带原件 mtime），作工作区树的种子：
+// 两者出自同一快照，不会因为真实 index 在两次复制之间变化而对不上。返回真实 index 是否存在。
+async function writeIndexTreeFromRealIndexCopy(
+	location: GitWorktreeLocation,
+	temporaryDirectoryPath: string,
+	worktreeSeedIndexPath?: string,
+): Promise<{ indexTree: string; realIndexExisted: boolean }> {
 	const copiedIndexPath = join(temporaryDirectoryPath, "real-index-copy");
 	const env = createTemporaryIndexGitEnvironment(copiedIndexPath);
+	let realIndexExisted = true;
 	try {
-		await copyFile(location.realIndexPath, copiedIndexPath);
+		await copyIndexFileKeepingRacyCleanReference(location.realIndexPath, copiedIndexPath);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
 			throw error;
 		}
+		realIndexExisted = false;
 		// 从未写过 index 的工作树：等价于空暂存区。
 		await requireGitStdout(
 			location.topLevelPath,
@@ -390,29 +424,55 @@ async function writeIndexTreeFromRealIndexCopy(location: GitWorktreeLocation, te
 			{ env },
 		);
 	}
-	return await requireGitStdout(
+	if (worktreeSeedIndexPath && realIndexExisted) {
+		await copyIndexFileKeepingRacyCleanReference(copiedIndexPath, worktreeSeedIndexPath);
+	}
+	const indexTree = await requireGitStdout(
 		location.topLevelPath,
 		[...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "write-tree"],
 		"计算暂存区树",
 		{ env },
 	);
+	return { indexTree, realIndexExisted };
 }
 
-// 工作区的树：临时 index 以暂存区树为种子，`add -A` 收录工作区全部变化（删除、模式位、符号链接、未被忽略的未跟踪文件），
-// 再写出树。返回临时 index 路径，调用方可在同一目录生命周期内继续用它查询 W 的路径集合。
+// 临时 index 里有没有 assume-unchanged（`ls-files -v` 标签为小写）或 skip-worktree（`S`/`s`）条目：带这些标记的条目
+// `add -A` 不会去看工作区文件。它们本是阻断项，这里只防冻结前一刻才被设上。只列条目，不读文件。
+async function temporaryIndexHasEntriesThatAddSkips(location: GitWorktreeLocation, indexPath: string) {
+	const records = splitNulTerminatedRecords(
+		await requireStreamedGitStdout(
+			location.topLevelPath,
+			[...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "ls-files", "-v", "-z"],
+			"检查临时 index 的条目标记",
+			{ env: createTemporaryIndexGitEnvironment(indexPath) },
+		),
+	);
+	return records.some((record) => {
+		const tag = record.charAt(0);
+		return tag === "S" || /^[a-z]$/u.test(tag);
+	});
+}
+
+// 工作区的树：`add -A` 收录工作区全部变化（删除、模式位、符号链接、未被忽略的未跟踪文件），再写出树。
+// 种子优先用真实 index 的副本（seededFromRealIndex）：条目与暂存区树一致，又带着 stat 信息，`add -A` 只重新哈希 stat
+// 变了的文件，不必通读整个工作区。没有真实 index、或副本里有 `add -A` 会跳过的条目时，退回以暂存区树为种子（全量哈希）。
+// 返回临时 index 路径，调用方可在同一目录生命周期内继续用它（例如留作停写核验的基准）。
 async function writeWorktreeTreeIntoTemporaryIndex(
 	location: GitWorktreeLocation,
-	temporaryDirectoryPath: string,
+	worktreeIndexPath: string,
 	indexTree: string,
+	seededFromRealIndex: boolean,
 ): Promise<{ worktreeTree: string; worktreeIndexPath: string }> {
-	const worktreeIndexPath = join(temporaryDirectoryPath, "worktree-index");
 	const env = createTemporaryIndexGitEnvironment(worktreeIndexPath);
-	await requireGitStdout(
-		location.topLevelPath,
-		[...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "read-tree", "--end-of-options", indexTree],
-		"以暂存区树初始化临时 index",
-		{ env },
-	);
+	if (!seededFromRealIndex || (await temporaryIndexHasEntriesThatAddSkips(location, worktreeIndexPath))) {
+		await rm(worktreeIndexPath, { force: true });
+		await requireGitStdout(
+			location.topLevelPath,
+			[...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "read-tree", "--end-of-options", indexTree],
+			"以暂存区树初始化临时 index",
+			{ env },
+		);
+	}
 	await requireGitStdout(
 		location.topLevelPath,
 		[...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "add", "-A", "--no-ignore-errors"],
@@ -433,11 +493,17 @@ async function computeTreesAtLocation(
 	temporaryDirectoryPath: string,
 ): Promise<GitWorkingStateTrees & { worktreeIndexPath: string }> {
 	const headCommit = await readHeadCommit(location.topLevelPath);
-	const indexTree = await writeIndexTreeFromRealIndexCopy(location, temporaryDirectoryPath);
-	const { worktreeTree, worktreeIndexPath } = await writeWorktreeTreeIntoTemporaryIndex(
+	const seedIndexPath = join(temporaryDirectoryPath, "worktree-index");
+	const { indexTree, realIndexExisted } = await writeIndexTreeFromRealIndexCopy(
 		location,
 		temporaryDirectoryPath,
+		seedIndexPath,
+	);
+	const { worktreeTree, worktreeIndexPath } = await writeWorktreeTreeIntoTemporaryIndex(
+		location,
+		seedIndexPath,
 		indexTree,
+		realIndexExisted,
 	);
 	return { headCommit, indexTree, worktreeTree, worktreeIndexPath };
 }
@@ -807,7 +873,7 @@ export async function inspectGitWorkingStateTransferReadiness(input: {
 			largestSources = pickLargestSources(candidateSizes.filter((entry) => changedPaths.has(entry.path)));
 			if (estimatedTransferBytes > input.maximumTransferBytes) {
 				blockers.push({
-					code: "transfer_size_exceeds_limit",
+					code: "estimated_transfer_size_exceeds_limit",
 					detail: `预计传输 ${estimatedTransferBytes} 字节，超过上限 ${input.maximumTransferBytes} 字节。`,
 					paths: largestSources.map((source) => source.path),
 				});
@@ -859,11 +925,14 @@ async function createDeterministicTransferCommit(
  * 冻结当前工作状态：创建 I / W 两个确定性提交（固定作者、提交者与传入的时间戳，同一状态重试得到同样的提交号），
  * 并在共享 common dir 里原子写入 `refs/kanban/<namespace>/{head,index,worktree}`（已存在则覆盖）。
  * 不再检查阻断项：调用方应先经 inspectGitWorkingStateTransferReadiness 确认没有阻断项。
+ * 给了 retainedFrozenWorktreeIndexPath 时，把算出 W 的临时 index（带它自己的 mtime）原子地留到那里，作之后
+ * verifyGitWorkingStateMatchesTrees 的 stat 基准；留存失败不影响冻结本身（核验会退回全量哈希）。
  */
 export async function captureGitWorkingStateForTransfer(input: {
 	worktreePath: string;
 	refNamespace: readonly string[];
 	commitTimestampEpochSeconds: number;
+	retainedFrozenWorktreeIndexPath?: string;
 }): Promise<GitWorkingStateTransferCapture> {
 	const refNames = resolveGitWorkingStateTransferRefNames(input.refNamespace);
 	if (!Number.isSafeInteger(input.commitTimestampEpochSeconds) || input.commitTimestampEpochSeconds < 0) {
@@ -871,7 +940,13 @@ export async function captureGitWorkingStateForTransfer(input: {
 	}
 	const location = await resolveGitWorktreeLocation(input.worktreePath);
 	const trees = await withTemporaryDirectory(async (temporaryDirectoryPath) => {
-		const { headCommit, indexTree, worktreeTree } = await computeTreesAtLocation(location, temporaryDirectoryPath);
+		const { headCommit, indexTree, worktreeTree, worktreeIndexPath } = await computeTreesAtLocation(
+			location,
+			temporaryDirectoryPath,
+		);
+		if (input.retainedFrozenWorktreeIndexPath) {
+			await retainFrozenWorktreeIndex(location, worktreeIndexPath, input.retainedFrozenWorktreeIndexPath);
+		}
 		return { headCommit, indexTree, worktreeTree };
 	});
 	const headBranchName = await readHeadBranchName(location.topLevelPath);
@@ -909,6 +984,59 @@ export async function captureGitWorkingStateForTransfer(input: {
 		worktreeCommit,
 		refNames,
 	};
+}
+
+// 冻结 index 旁边记一份「影响 Git 怎样把工作区字节换算成 blob」的设置指纹。stat 判断只看文件本身变没变：冻结后只改了
+// `.git/info/attributes`、全局 attributes 文件或 core.autocrlf／eol 这类设置时，文件 stat 不变，按 stat 判一致，
+// 而全量哈希会按新设置算出不同的 blob。指纹对不上就退回全量哈希，两条路径的结论保持一致。
+// 工作区里的 .gitattributes 本身是文件，改了 stat 就变，不必放进来。
+function frozenWorktreeIndexContentConversionSettingsPath(retainedPath: string): string {
+	return `${retainedPath}.content-conversion-settings`;
+}
+
+async function computeContentConversionSettingsFingerprint(location: GitWorktreeLocation): Promise<string> {
+	const hash = createHash("sha256");
+	const settings = await runGit(location.topLevelPath, [
+		"config",
+		"--get-regexp",
+		"^(core\\.(autocrlf|eol|checkroundtripencoding|attributesfile)|filter\\..*)$",
+	]);
+	hash.update(`config\0${settings.ok ? settings.stdout : ""}\0`);
+	const attributeFilePaths: string[] = [];
+	const infoAttributes = await runGit(location.topLevelPath, ["rev-parse", "--git-path", "info/attributes"]);
+	if (infoAttributes.ok && infoAttributes.stdout)
+		attributeFilePaths.push(resolve(location.topLevelPath, infoAttributes.stdout));
+	const globalAttributes = await runGit(location.topLevelPath, ["config", "--path", "--get", "core.attributesFile"]);
+	attributeFilePaths.push(
+		globalAttributes.ok && globalAttributes.stdout
+			? resolve(location.topLevelPath, globalAttributes.stdout)
+			: join(process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"), "git", "attributes"),
+	);
+	for (const path of attributeFilePaths) {
+		const content = await readFile(path).catch(() => null);
+		hash.update(
+			`file\0${path}\0${content === null ? "absent" : createHash("sha256").update(content).digest("hex")}\0`,
+		);
+	}
+	return hash.digest("hex");
+}
+
+async function retainFrozenWorktreeIndex(
+	location: GitWorktreeLocation,
+	worktreeIndexPath: string,
+	retainedPath: string,
+): Promise<void> {
+	assertAbsolutePath(retainedPath, "retainedFrozenWorktreeIndexPath");
+	const partialPath = `${retainedPath}.partial`;
+	const settingsPath = frozenWorktreeIndexContentConversionSettingsPath(retainedPath);
+	try {
+		// 先写指纹再落 index：只有 index 没有指纹时核验会退回全量哈希，不会拿到不配套的一对。
+		await writeFile(settingsPath, await computeContentConversionSettingsFingerprint(location));
+		await copyIndexFileKeepingRacyCleanReference(worktreeIndexPath, partialPath);
+		await rename(partialPath, retainedPath);
+	} catch {
+		await rm(partialPath, { force: true }).catch(() => undefined);
+	}
 }
 
 async function isAncestorOrSameCommit(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
@@ -1209,6 +1337,208 @@ export async function fetchVerifiedGitBundleIntoRefNamespace(input: {
 	}
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 辅助 ref 的 bundle（例如 turn checkpoint）：与主 bundle 分开打、分开抓，不影响主 bundle「恰好三个 ref」的核对。
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * A 侧：把一组 ref 单独打一个 bundle。excludedCommits 是接收方抓主 bundle 后必然已有的提交（通常是 H）：
+ * 直接作为 `^<提交>` 排除——与要发送的提交没有共同历史的排除项对 git 不起作用（既不排除对象，也不成为前置提交），
+ * 所以不需要像主 bundle 那样先换成 merge-base。全部 ref 都已被排除覆盖（git 拒绝打空 bundle）时返回 null；
+ * 被排除覆盖而被 git 丢掉的单个 ref 不在返回的 bundledRefs 里。
+ */
+export async function createGitBundleOfAuxiliaryRefs(input: {
+	repoPath: string;
+	refNames: readonly string[];
+	excludedCommits: readonly string[];
+	bundlePath: string;
+}): Promise<{ bundledRefs: Array<{ refName: string; objectId: string }>; byteLength: number } | null> {
+	assertAbsolutePath(input.repoPath, "repoPath");
+	assertAbsolutePath(input.bundlePath, "bundlePath");
+	if (input.refNames.length === 0 || new Set(input.refNames).size !== input.refNames.length) {
+		throw new Error("refNames 必须非空且不能重复");
+	}
+	for (const refName of input.refNames) assertSafeFullRefName(refName);
+	for (const commit of input.excludedCommits) assertGitObjectId(commit, "排除的提交");
+	const result = await runGitWithStreamedOutput(input.repoPath, [
+		"bundle",
+		"create",
+		"--quiet",
+		input.bundlePath,
+		"--end-of-options",
+		...input.refNames,
+		...[...new Set(input.excludedCommits)].map((commit) => `^${commit}`),
+	]);
+	if (result.exitCode !== 0) {
+		await rm(input.bundlePath, { force: true });
+		if (/empty bundle/iu.test(result.stderr)) return null;
+		throw new Error(`创建辅助 bundle 失败（git 退出码 ${result.exitCode}）：${result.stderr}`);
+	}
+	const header = await readGitBundleHeader(input.bundlePath);
+	const requested = new Set(input.refNames);
+	const bundledRefs = header.references
+		.filter((reference) => requested.has(reference.refName))
+		.map((reference) => ({ refName: reference.refName, objectId: reference.objectId }));
+	if (bundledRefs.length !== header.references.length) {
+		throw new Error("生成的辅助 bundle 含有未请求的 ref");
+	}
+	return { bundledRefs, byteLength: (await stat(input.bundlePath)).size };
+}
+
+/**
+ * B 侧：校验不可信的辅助 bundle 后抓取。bundle 里的每个 ref 都必须被 mapAdvertisedRefName 接受（返回本机目标 ref 名，
+ * 且落在 targetRefPrefix 下），有一个不接受就整份拒绝；只接受对象格式这一个 capability；先 `bundle verify`
+ *（前置提交本机必须已有），再以 `transfer.fsckObjects=true` 抓取，最后核对每个目标 ref 都是 bundle 声明的那个提交。
+ * 任一核对失败都删除本次写入的目标 ref。
+ */
+export async function fetchVerifiedAuxiliaryRefBundle(input: {
+	repoPath: string;
+	bundlePath: string;
+	targetRefPrefix: string;
+	mapAdvertisedRefName: (refName: string) => string | null;
+	maximumRefCount: number;
+}): Promise<Array<{ advertisedRefName: string; targetRefName: string; commit: string }>> {
+	assertAbsolutePath(input.repoPath, "repoPath");
+	assertAbsolutePath(input.bundlePath, "bundlePath");
+	if (!input.targetRefPrefix.startsWith(KANBAN_TRANSFER_REF_PREFIX) || !input.targetRefPrefix.endsWith("/")) {
+		throw new Error(`目标 ref 前缀不合法：${JSON.stringify(input.targetRefPrefix)}`);
+	}
+	const repositoryObjectFormat = await readRepositoryObjectFormat(input.repoPath);
+	const header = await readGitBundleHeader(input.bundlePath);
+	const unexpectedCapabilities = [...header.capabilities.keys()].filter((name) => name !== "object-format");
+	if (unexpectedCapabilities.length > 0) {
+		throw new Error(`bundle 带有不接受的 capability：${unexpectedCapabilities.join(", ")}`);
+	}
+	const bundleObjectFormat = header.capabilities.get("object-format") ?? "sha1";
+	if (bundleObjectFormat !== repositoryObjectFormat) {
+		throw new Error(`bundle 对象格式 ${bundleObjectFormat} 与接收仓库 ${repositoryObjectFormat} 不一致`);
+	}
+	if (header.references.length === 0 || header.references.length > input.maximumRefCount) {
+		throw new Error(`辅助 bundle 的 ref 数量（${header.references.length}）不在允许范围内`);
+	}
+	const planned: Array<{ advertisedRefName: string; targetRefName: string; commit: string }> = [];
+	const seenAdvertised = new Set<string>();
+	const seenTargets = new Set<string>();
+	for (const reference of header.references) {
+		const targetRefName = input.mapAdvertisedRefName(reference.refName);
+		if (!targetRefName) throw new Error(`辅助 bundle 里有不接受的 ref：${reference.refName}`);
+		assertSafeFullRefName(targetRefName);
+		if (!targetRefName.startsWith(input.targetRefPrefix))
+			throw new Error(`目标 ref 不在预期前缀下：${targetRefName}`);
+		if (seenAdvertised.has(reference.refName) || seenTargets.has(targetRefName)) {
+			throw new Error(`辅助 bundle 里有重复的 ref：${reference.refName}`);
+		}
+		seenAdvertised.add(reference.refName);
+		seenTargets.add(targetRefName);
+		planned.push({ advertisedRefName: reference.refName, targetRefName, commit: reference.objectId });
+	}
+	await requireGitStdout(
+		input.repoPath,
+		["bundle", "verify", "--quiet", "--end-of-options", input.bundlePath],
+		"校验辅助 bundle",
+	);
+	try {
+		await requireStreamedGitStdout(
+			input.repoPath,
+			[
+				"-c",
+				"transfer.fsckObjects=true",
+				"fetch",
+				"--quiet",
+				"--no-tags",
+				"--no-write-fetch-head",
+				"--no-recurse-submodules",
+				"--end-of-options",
+				input.bundlePath,
+				...planned.map((entry) => `+${entry.advertisedRefName}:${entry.targetRefName}`),
+			],
+			"从辅助 bundle 抓取 ref",
+		);
+		const listed = await requireStreamedGitStdout(
+			input.repoPath,
+			["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)", input.targetRefPrefix],
+			"读取抓取后的 ref",
+		);
+		const fetchedByTarget = new Map<string, { objectId: string; objectType: string }>();
+		for (const line of listed.split("\n")) {
+			const [refName, objectId, objectType] = line.split("\0");
+			if (refName && objectId && objectType) fetchedByTarget.set(refName, { objectId, objectType });
+		}
+		for (const entry of planned) {
+			const fetched = fetchedByTarget.get(entry.targetRefName);
+			if (!fetched || fetched.objectType !== "commit" || fetched.objectId !== entry.commit) {
+				throw new Error(`抓取后的 ${entry.targetRefName} 与 bundle 声明不一致或不是提交`);
+			}
+		}
+		return planned;
+	} catch (error) {
+		await deleteRefsBestEffort(
+			input.repoPath,
+			planned.map((entry) => entry.targetRefName),
+		);
+		throw error;
+	}
+}
+
+/**
+ * 把一批 ref 指向给定提交，只建本机还没有的：已有且指向同一提交的算已存在（重放），已有但指向别的提交的不动、算冲突。
+ * 要建的那些在一个 `update-ref --stdin` 事务里一起建（`create` 要求 ref 不存在，并发写入者先建了就整批失败，绝不覆盖）。
+ */
+export async function createGitRefsThatDoNotExistYet(input: {
+	repoPath: string;
+	refs: ReadonlyArray<{ refName: string; commit: string }>;
+	// 这批 ref 共同的前缀：一次 for-each-ref 读出现状。
+	commonRefPrefix: string;
+}): Promise<{ createdRefNames: string[]; alreadyPresentRefNames: string[]; conflictingRefNames: string[] }> {
+	assertAbsolutePath(input.repoPath, "repoPath");
+	if (!input.commonRefPrefix.startsWith(KANBAN_TRANSFER_REF_PREFIX) || !input.commonRefPrefix.endsWith("/")) {
+		throw new Error(`ref 前缀不合法：${JSON.stringify(input.commonRefPrefix)}`);
+	}
+	for (const ref of input.refs) {
+		assertSafeFullRefName(ref.refName);
+		assertGitObjectId(ref.commit, "ref 指向的提交");
+		if (!ref.refName.startsWith(input.commonRefPrefix)) throw new Error(`ref 不在给定前缀下：${ref.refName}`);
+	}
+	const listed = await requireStreamedGitStdout(
+		input.repoPath,
+		["for-each-ref", "--format=%(refname)%00%(objectname)", input.commonRefPrefix],
+		"读取现有 ref",
+	);
+	const existing = new Map<string, string>();
+	for (const line of listed.split("\n")) {
+		const [refName, objectId] = line.split("\0");
+		if (refName && objectId) existing.set(refName, objectId);
+	}
+	const toCreate: Array<{ refName: string; commit: string }> = [];
+	const alreadyPresentRefNames: string[] = [];
+	const conflictingRefNames: string[] = [];
+	for (const ref of input.refs) {
+		const current = existing.get(ref.refName);
+		if (current === undefined) toCreate.push(ref);
+		else if (current === ref.commit) alreadyPresentRefNames.push(ref.refName);
+		else conflictingRefNames.push(ref.refName);
+	}
+	if (toCreate.length > 0) {
+		await requireStreamedGitStdout(input.repoPath, ["update-ref", "--stdin"], "建立 ref", {
+			standardInput: toCreate.map((ref) => `create ${ref.refName} ${ref.commit}\n`).join(""),
+		});
+	}
+	return { createdRefNames: toCreate.map((ref) => ref.refName), alreadyPresentRefNames, conflictingRefNames };
+}
+
+/** 删除某个 `refs/kanban/` 前缀下的全部 ref（尽力而为，一个事务）。 */
+export async function deleteGitRefsUnderKanbanPrefixBestEffort(repoPath: string, refPrefix: string): Promise<void> {
+	if (!refPrefix.startsWith(KANBAN_TRANSFER_REF_PREFIX) || !refPrefix.endsWith("/")) {
+		throw new Error(`ref 前缀不合法：${JSON.stringify(refPrefix)}`);
+	}
+	const listed = await runGitWithStreamedOutput(repoPath, ["for-each-ref", "--format=%(refname)", refPrefix]);
+	const refNames = listed.exitCode === 0 ? listed.stdout.split("\n").filter(Boolean) : [];
+	if (refNames.length === 0) return;
+	await runGitWithStreamedOutput(repoPath, ["update-ref", "--stdin"], {
+		standardInput: refNames.map((refName) => `delete ${refName}\n`).join(""),
+	});
+}
+
 /**
  * 接收方：调用方已执行 `git worktree add --detach <worktreePath> <headCommit>` 之后调用。
  * `read-tree -u --reset W` 把工作区检出为 W，`read-tree I` 只把暂存区设为 I（不碰文件），再 `update-index -q --refresh`。
@@ -1251,14 +1581,66 @@ function appendPathMismatches(mismatches: string[], description: string, paths: 
 	}
 }
 
+// 冻结时留下的 index 能不能当停写核验的种子：影响内容换算的设置与冻结时相同；复制（带它自己的 mtime）后写树必须
+// 正好是 W，且没有 `add -A`／`update-index --refresh` 会跳过的条目。任何一步不成立都返回 false，由调用方退回全量哈希。
+async function seedTemporaryIndexFromFrozenWorktreeIndex(
+	location: GitWorktreeLocation,
+	frozenWorktreeIndexPath: string,
+	temporaryIndexPath: string,
+	expectedWorktreeTree: string,
+): Promise<boolean> {
+	try {
+		const recordedSettings = await readFile(
+			frozenWorktreeIndexContentConversionSettingsPath(frozenWorktreeIndexPath),
+			"utf8",
+		).catch(() => null);
+		if (
+			recordedSettings === null ||
+			recordedSettings !== (await computeContentConversionSettingsFingerprint(location))
+		)
+			return false;
+		await copyIndexFileKeepingRacyCleanReference(frozenWorktreeIndexPath, temporaryIndexPath);
+		const tree = await runGit(location.topLevelPath, [...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "write-tree"], {
+			env: createTemporaryIndexGitEnvironment(temporaryIndexPath),
+		});
+		if (!tree.ok || tree.stdout !== expectedWorktreeTree) return false;
+		return !(await temporaryIndexHasEntriesThatAddSkips(location, temporaryIndexPath));
+	} catch {
+		return false;
+	}
+}
+
+/** 冻结时留下的 index 能否作这次停写核验的 stat 基准（verifyGitWorkingStateMatchesTrees 用同一判定）。只读。 */
+export async function canVerifyAgainstFrozenWorktreeIndex(input: {
+	worktreePath: string;
+	frozenWorktreeIndexPath: string;
+	expectedWorktreeTree: string;
+}): Promise<boolean> {
+	assertGitObjectId(input.expectedWorktreeTree, "expectedWorktreeTree");
+	const location = await resolveGitWorktreeLocation(input.worktreePath);
+	return await withTemporaryDirectory(
+		async (temporaryDirectoryPath) =>
+			await seedTemporaryIndexFromFrozenWorktreeIndex(
+				location,
+				input.frozenWorktreeIndexPath,
+				join(temporaryDirectoryPath, "frozen-worktree-index-copy"),
+				input.expectedWorktreeTree,
+			),
+	);
+}
+
 /**
  * 两侧共用：B 物化后、A 落定时核验工作树与 H / I / W 逐字节一致。
  * 工作区核验用以 W 为种子的临时 index：W 里的文件在临时 index 中都是 tracked，接收方独有的 exclude 规则藏不住它们；
  * 再要求相对该临时 index 没有未被忽略的未跟踪文件。只读：不改真实 index、不写 ref。
+ * A 落定时可传冻结时留下的 index（frozenWorktreeIndexPath）：它的树就是 W，又带着冻结那一刻的 stat 信息，
+ * 于是 `update-index --refresh` 只重新哈希 stat 变了的文件（与 `git status` 同一机制，含 racy-git 处理与 ctime 比较），
+ * 不必通读整个工作区。读不到、树对不上或带了 `add -A` 会跳过的条目时，退回以 W 为种子的全量哈希。
  */
 export async function verifyGitWorkingStateMatchesTrees(input: {
 	worktreePath: string;
 	expected: GitWorkingStateTrees;
+	frozenWorktreeIndexPath?: string | null;
 }): Promise<{ matches: true } | { matches: false; mismatches: string[] }> {
 	assertGitObjectId(input.expected.headCommit, "expected.headCommit");
 	assertGitObjectId(input.expected.indexTree, "expected.indexTree");
@@ -1275,7 +1657,7 @@ export async function verifyGitWorkingStateMatchesTrees(input: {
 
 	await withTemporaryDirectory(async (temporaryDirectoryPath) => {
 		try {
-			const actualIndexTree = await writeIndexTreeFromRealIndexCopy(location, temporaryDirectoryPath);
+			const { indexTree: actualIndexTree } = await writeIndexTreeFromRealIndexCopy(location, temporaryDirectoryPath);
 			if (actualIndexTree !== input.expected.indexTree) {
 				mismatches.push(`暂存区树应为 ${input.expected.indexTree}，实际为 ${actualIndexTree}`);
 			}
@@ -1285,14 +1667,25 @@ export async function verifyGitWorkingStateMatchesTrees(input: {
 
 		const worktreeIndexPath = join(temporaryDirectoryPath, "expected-worktree-index");
 		const env = createTemporaryIndexGitEnvironment(worktreeIndexPath);
-		const seeded = await runGit(
-			topLevelPath,
-			[...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "read-tree", "--end-of-options", input.expected.worktreeTree],
-			{ env },
-		);
-		if (!seeded.ok) {
-			mismatches.push(`无法读取预期工作区树 ${input.expected.worktreeTree}：${seeded.error ?? seeded.output}`);
-			return;
+		const seededFromFrozenIndex = input.frozenWorktreeIndexPath
+			? await seedTemporaryIndexFromFrozenWorktreeIndex(
+					location,
+					input.frozenWorktreeIndexPath,
+					worktreeIndexPath,
+					input.expected.worktreeTree,
+				)
+			: false;
+		if (!seededFromFrozenIndex) {
+			await rm(worktreeIndexPath, { force: true });
+			const seeded = await runGit(
+				topLevelPath,
+				[...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "read-tree", "--end-of-options", input.expected.worktreeTree],
+				{ env },
+			);
+			if (!seeded.ok) {
+				mismatches.push(`无法读取预期工作区树 ${input.expected.worktreeTree}：${seeded.error ?? seeded.output}`);
+				return;
+			}
 		}
 		await runGit(topLevelPath, [...TEMPORARY_INDEX_CONFIG_ARGUMENTS, "update-index", "-q", "--refresh"], { env });
 		const differingPaths = splitNulTerminatedRecords(

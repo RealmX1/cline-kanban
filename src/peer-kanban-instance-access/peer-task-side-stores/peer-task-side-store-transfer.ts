@@ -60,6 +60,9 @@ export interface PeerTaskSideStoreImportContext {
 	// 本机会话的历史里有没有来源的轮次与消息（原生对话迁过来了）。没有的：turn 锚、草稿的已用证据都不能沿用，
 	// 否则会指到本机全新对话里同号的不相干轮次。
 	isTargetTaskConversationSessionNativelyContinued: (targetSessionId: string) => boolean;
+	// 本机这个会话的 turn checkpoint 里有没有这个提交（随认领迁过来并发布了）。没有的 turnCheckpointCommit 不沿用。
+	// 缺省按「没有」处理。
+	isTurnCheckpointCommitRetainedForTargetSession?: (targetSessionId: string, commit: string) => boolean;
 	now: number;
 }
 

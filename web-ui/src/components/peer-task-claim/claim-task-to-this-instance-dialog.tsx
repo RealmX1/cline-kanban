@@ -1,9 +1,20 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { PeerTaskClaimProgressView } from "@/components/peer-task-claim/peer-task-claim-progress-view";
+import {
+	buildPeerTaskClaimTargetPreviewFields,
+	buildPeerTaskClaimTargetStartFields,
+	describePeerTaskClaimNotStartedEntry,
+	describePeerTaskClaimStartAction,
+	isPeerTaskClaimTargetSelectionComplete,
+	PeerTaskClaimTargetProjectField,
+	type PeerTaskClaimTargetSelection,
+	peerTaskClaimTargetPreviewKey,
+	refreshPeerTaskClaimTargetSelectionFromPreview,
+	resolveAutomaticPeerTaskClaimTargetSelection,
+} from "@/components/peer-task-claim/peer-task-claim-target-project-field";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
-import { NativeSelect } from "@/components/ui/native-select";
 import { Spinner } from "@/components/ui/spinner";
 import {
 	type PeerTaskClaimPreviewResponse,
@@ -14,7 +25,8 @@ import { parseRemoteProjectId } from "@/utils/peer-task-claim-card-presentation"
 
 // 「认领到本机」：在统一看板里另一台实例的卡上发起，把它连同工作树、会话与执行权迁到本机（docs/peer-kanban-instance-task-claim.md）。
 // 预检 → 选目标项目与选项 → 发起。认领一旦受理，对话框就收尾为绑定这条认领的进度视图，不留可再次提交的表单；
-// 同一张卡已有进行中的认领时，直接打开那一条。目标项目必须已在本机登记：这里不隐式登记、不克隆。
+// 同一张卡已有进行中的认领时，直接打开那一条。目标项目可以是已登记的项目、本机常用目录里找到的同一仓库
+//（随认领显式登记），或从来源 origin 克隆再登记；要登记或克隆的路径完整列出、按钮文案说明，用户点认领即授权。
 
 const PERMISSION_MODE_RANK: Record<string, number> = {
 	ask_for_every_tool_use: 0,
@@ -55,8 +67,11 @@ export function ClaimTaskToThisInstanceDialog({
 	const remote = parseRemoteProjectId(remoteProjectId);
 	const sourcePeerInstanceId = remote?.persistentKanbanInstanceId ?? null;
 	const sourceWorkspaceId = remote?.workspaceId ?? null;
-	const targetProjectSelectId = useId();
-	const [targetWorkspaceId, setTargetWorkspaceId] = useState<string | null>(null);
+	const [targetSelection, setTargetSelection] = useState<PeerTaskClaimTargetSelection | null>(null);
+	// 预检按哪个目标算：改克隆路径不重新预检。
+	const targetPreviewKey = peerTaskClaimTargetPreviewKey(targetSelection);
+	const targetSelectionRef = useRef(targetSelection);
+	targetSelectionRef.current = targetSelection;
 	const [preview, setPreview] = useState<PeerTaskClaimPreviewResponse | null>(null);
 	const [previewError, setPreviewError] = useState<string | null>(null);
 	const [busyStrategy, setBusyStrategy] = useState<"wait_until_ready" | "interrupt">("wait_until_ready");
@@ -78,21 +93,33 @@ export function ClaimTaskToThisInstanceDialog({
 			sourcePeerInstanceId,
 			sourceWorkspaceId,
 			taskIds: [taskId],
-			targetWorkspaceId,
+			...buildPeerTaskClaimTargetPreviewFields(targetSelectionRef.current),
 		})
 			.then((response) => {
 				if (cancelled) return;
-				setPreview(response);
 				const existing = response.existingOpenClaims.find((entry) => entry.taskId === taskId);
-				if (existing) setClaimId(existing.claimId);
-				else if (
-					targetWorkspaceId === null &&
-					response.selectedTargetWorkspaceId &&
-					!hasAutoSelectedTargetRef.current
-				) {
-					hasAutoSelectedTargetRef.current = true;
-					setTargetWorkspaceId(response.selectedTargetWorkspaceId);
+				if (existing) {
+					setPreview(response);
+					setClaimId(existing.claimId);
+					return;
 				}
+				const current = targetSelectionRef.current;
+				if (current === null && !hasAutoSelectedTargetRef.current) {
+					hasAutoSelectedTargetRef.current = true;
+					const automatic = resolveAutomaticPeerTaskClaimTargetSelection(response);
+					setTargetSelection(automatic);
+					// 预选了要按它预检的目标时会重新预检（体量、阻塞项与权限档位按目标算），这一份按「没有目标」算的不展示，
+					// 免得先闪一帧、甚至在那一帧里就能点发起；克隆的目标按「没有目标」预检，这一份就是。
+					if (peerTaskClaimTargetPreviewKey(automatic) !== peerTaskClaimTargetPreviewKey(null)) return;
+				} else {
+					const refreshed = refreshPeerTaskClaimTargetSelectionFromPreview(current, response);
+					if (refreshed !== current) {
+						setTargetSelection(refreshed);
+						// 选择被清空（候选已不在）：会按「没有目标」重新预检，这一份不展示。
+						if (refreshed === null) return;
+					}
+				}
+				setPreview(response);
 			})
 			.catch((error: unknown) => {
 				if (!cancelled) setPreviewError(error instanceof Error ? error.message : String(error));
@@ -100,7 +127,8 @@ export function ClaimTaskToThisInstanceDialog({
 		return () => {
 			cancelled = true;
 		};
-	}, [open, sourcePeerInstanceId, sourceWorkspaceId, taskId, targetWorkspaceId, claimId]);
+		// targetPreviewKey 代表预检要用的目标（effect 里经 ref 读完整的选择）。
+	}, [open, sourcePeerInstanceId, sourceWorkspaceId, taskId, targetPreviewKey, claimId]);
 
 	const task = preview?.source.tasks.find((entry) => entry.taskId === taskId) ?? null;
 	const sourcePermissionMode = task?.taskAgentPermissionMode ?? null;
@@ -114,7 +142,7 @@ export function ClaimTaskToThisInstanceDialog({
 		!!task?.found &&
 		task.taskIncarnationCreatedAtEpochMs !== null &&
 		task.blockers.length === 0 &&
-		targetWorkspaceId !== null &&
+		isPeerTaskClaimTargetSelectionComplete(targetSelection) &&
 		!isStarting;
 	// 按仓库匹配不到的本机已登记项目（目录名不同、又没有可比的 origin）：允许显式选，但提示确认是同一个仓库。
 	const candidateWorkspaceIds = new Set(preview?.targetProjectCandidates.map((candidate) => candidate.workspaceId));
@@ -123,7 +151,7 @@ export function ClaimTaskToThisInstanceDialog({
 	);
 
 	const start = async () => {
-		if (!remote || !targetWorkspaceId) return;
+		if (!remote || !targetSelection || !isPeerTaskClaimTargetSelectionComplete(targetSelection)) return;
 		setIsStarting(true);
 		setStartMessage(null);
 		try {
@@ -131,7 +159,7 @@ export function ClaimTaskToThisInstanceDialog({
 				sourcePeerInstanceId: remote.persistentKanbanInstanceId,
 				sourceWorkspaceId: remote.workspaceId,
 				taskIds: [taskId],
-				targetWorkspaceId,
+				...buildPeerTaskClaimTargetStartFields(targetSelection),
 				busyStrategy,
 				keepSourceAgentPermissionMode: keepSourceAgentPermissionMode && permissionWiderThanTarget,
 				// 认领的是预检时看到的这一代卡：发起时来源上的卡已换代就不认领。
@@ -152,8 +180,12 @@ export function ClaimTaskToThisInstanceDialog({
 					: {}),
 			});
 			const claim = response.claims[0];
+			const notStarted = response.notStarted[0];
 			if (claim) setClaimId(claim.claimId);
-			else setStartMessage(response.notStarted[0]?.message ?? "来源上的这张卡当前不能迁出。");
+			else
+				setStartMessage(
+					notStarted ? describePeerTaskClaimNotStartedEntry(notStarted) : "来源上的这张卡当前不能迁出。",
+				);
 		} catch (error) {
 			setStartMessage(error instanceof Error ? error.message : String(error));
 		} finally {
@@ -237,45 +269,12 @@ export function ClaimTaskToThisInstanceDialog({
 								</ul>
 							</div>
 						) : null}
-						<div className="space-y-1">
-							<label htmlFor={targetProjectSelectId} className="block text-text-primary">
-								本机目标项目
-							</label>
-							{preview.targetProjectCandidates.length || otherLocalProjects.length ? (
-								<NativeSelect
-									id={targetProjectSelectId}
-									fill
-									value={targetWorkspaceId ?? ""}
-									onChange={(event) => setTargetWorkspaceId(event.target.value || null)}
-								>
-									<option value="">选择本机已登记的项目…</option>
-									{preview.targetProjectCandidates.map((candidate) => (
-										<option key={candidate.workspaceId} value={candidate.workspaceId}>
-											{candidate.workspacePath}
-											{candidate.matchedBy === "origin_url" ? "（origin 相同）" : "（目录名相同）"}
-										</option>
-									))}
-									{otherLocalProjects.length ? (
-										<optgroup label="其他已登记项目（与来源仓库不匹配，确认是同一个仓库再选）">
-											{otherLocalProjects.map((project) => (
-												<option key={project.id} value={project.id}>
-													{project.path}
-												</option>
-											))}
-										</optgroup>
-									) : null}
-								</NativeSelect>
-							) : null}
-							{preview.targetProjectCandidates.length === 0 ? (
-								<p className="text-[12px] text-status-orange">
-									本机已登记的项目里没有匹配这个仓库的（{preview.source.repository.repositoryDirectoryName}
-									{preview.source.repository.originUrlWithoutCredentials
-										? `，origin ${preview.source.repository.originUrlWithoutCredentials}`
-										: ""}
-									）。可以先在本机添加项目（选已有目录或克隆），再回来认领。
-								</p>
-							) : null}
-						</div>
+						<PeerTaskClaimTargetProjectField
+							preview={preview}
+							selection={targetSelection}
+							onSelectionChange={setTargetSelection}
+							otherLocalProjects={otherLocalProjects}
+						/>
 						<fieldset className="space-y-1">
 							<legend className="text-text-primary">来源上的会话正在跑时</legend>
 							<label className="flex items-center gap-2 text-text-secondary">
@@ -331,7 +330,11 @@ export function ClaimTaskToThisInstanceDialog({
 					<>
 						<Button onClick={() => onOpenChange(false)}>取消</Button>
 						<Button variant="primary" disabled={!canStart} onClick={() => void start()}>
-							{isStarting ? "正在发起…" : "认领到本机"}
+							{isStarting
+								? targetSelection?.kind === "clone_repository"
+									? "正在克隆并发起…"
+									: "正在发起…"
+								: describePeerTaskClaimStartAction(targetSelection, "认领到本机")}
 						</Button>
 					</>
 				)}

@@ -1,12 +1,23 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import {
 	isPeerTaskClaimRecordStillMoving,
 	PEER_TASK_CLAIM_PHASE_LABEL,
 } from "@/components/peer-task-claim/peer-task-claim-progress-view";
+import {
+	buildPeerTaskClaimTargetPreviewFields,
+	buildPeerTaskClaimTargetStartFields,
+	describePeerTaskClaimNotStartedEntry,
+	describePeerTaskClaimStartAction,
+	isPeerTaskClaimTargetSelectionComplete,
+	PeerTaskClaimTargetProjectField,
+	type PeerTaskClaimTargetSelection,
+	peerTaskClaimTargetPreviewKey,
+	refreshPeerTaskClaimTargetSelectionFromPreview,
+	resolveAutomaticPeerTaskClaimTargetSelection,
+} from "@/components/peer-task-claim/peer-task-claim-target-project-field";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
-import { NativeSelect } from "@/components/ui/native-select";
 import { Spinner } from "@/components/ui/spinner";
 import {
 	listClaimableSourceTasksOfPeerProject,
@@ -35,8 +46,11 @@ export function ClaimProjectToThisInstanceDialog({
 	const sourcePeerInstanceId = remote?.persistentKanbanInstanceId ?? null;
 	const sourceWorkspaceId = remote?.workspaceId ?? null;
 	const host = useCrossProjectRecentlyActiveTaskSwitcherHostContext();
-	const targetProjectSelectId = useId();
-	const [targetWorkspaceId, setTargetWorkspaceId] = useState<string | null>(null);
+	const [targetSelection, setTargetSelection] = useState<PeerTaskClaimTargetSelection | null>(null);
+	// 预检按哪个目标算：改克隆路径不重新预检。
+	const targetPreviewKey = peerTaskClaimTargetPreviewKey(targetSelection);
+	const targetSelectionRef = useRef(targetSelection);
+	targetSelectionRef.current = targetSelection;
 	// 只自动预选一次（用 ref，不进 effect 依赖：预选本身不该让列出与预检再跑一遍）；列出的结果也只取一次。
 	const hasAutoSelectedTargetRef = useRef(false);
 	const listedTaskIdsRef = useRef<{ taskIds: string[]; truncated: boolean } | null>(null);
@@ -48,6 +62,8 @@ export function ClaimProjectToThisInstanceDialog({
 	const [claimIds, setClaimIds] = useState<string[] | null>(null);
 	const [records, setRecords] = useState<PeerTaskClaimRecord[]>([]);
 	const [notStartedMessages, setNotStartedMessages] = useState<string[]>([]);
+	// 发起失败（例如登记或克隆目标项目失败）留在表单里说明，不像预检失败那样替换整个表单：用户要能改目标再试。
+	const [startError, setStartError] = useState<string | null>(null);
 
 	useEffect(() => {
 		if (!sourcePeerInstanceId || !sourceWorkspaceId || claimIds) return;
@@ -73,14 +89,23 @@ export function ClaimProjectToThisInstanceDialog({
 				sourcePeerInstanceId,
 				sourceWorkspaceId,
 				taskIds: listed.taskIds,
-				targetWorkspaceId,
+				...buildPeerTaskClaimTargetPreviewFields(targetSelectionRef.current),
 			});
 			if (cancelled) return;
-			if (targetWorkspaceId === null && response.selectedTargetWorkspaceId && !hasAutoSelectedTargetRef.current) {
-				// 预选之后会按这个目标重新预检（体量按目标仓库算），这一份不展示。
+			const current = targetSelectionRef.current;
+			if (current === null && !hasAutoSelectedTargetRef.current) {
 				hasAutoSelectedTargetRef.current = true;
-				setTargetWorkspaceId(response.selectedTargetWorkspaceId);
-				return;
+				const automatic = resolveAutomaticPeerTaskClaimTargetSelection(response);
+				setTargetSelection(automatic);
+				// 预选了要按它预检的目标时会重新预检（体量按目标仓库算），这一份不展示；克隆的目标按「没有目标」预检，这一份就是。
+				if (peerTaskClaimTargetPreviewKey(automatic) !== peerTaskClaimTargetPreviewKey(null)) return;
+			} else {
+				// 随认领登记的仓库带最新一份预检的指纹；候选已不在时清空选择，按「没有目标」重新预检。
+				const refreshed = refreshPeerTaskClaimTargetSelectionFromPreview(current, response);
+				if (refreshed !== current) {
+					setTargetSelection(refreshed);
+					if (refreshed === null) return;
+				}
 			}
 			setPreview(response);
 		})().catch((caught: unknown) => {
@@ -89,7 +114,8 @@ export function ClaimProjectToThisInstanceDialog({
 		return () => {
 			cancelled = true;
 		};
-	}, [sourcePeerInstanceId, sourceWorkspaceId, targetWorkspaceId, claimIds]);
+		// targetPreviewKey 代表预检要用的目标（effect 里经 ref 读完整的选择）。
+	}, [sourcePeerInstanceId, sourceWorkspaceId, targetPreviewKey, claimIds]);
 
 	useEffect(() => {
 		if (!claimIds?.length) return;
@@ -119,24 +145,36 @@ export function ClaimProjectToThisInstanceDialog({
 	);
 
 	const start = async () => {
-		if (!sourcePeerInstanceId || !sourceWorkspaceId || !targetWorkspaceId || !startable.length) return;
+		if (
+			!sourcePeerInstanceId ||
+			!sourceWorkspaceId ||
+			!targetSelection ||
+			!isPeerTaskClaimTargetSelectionComplete(targetSelection) ||
+			!startable.length
+		)
+			return;
 		setIsStarting(true);
+		setStartError(null);
+		setNotStartedMessages([]);
 		try {
 			const response = await startPeerTaskClaimFromExplicitUserGesture({
 				sourcePeerInstanceId,
 				sourceWorkspaceId,
 				taskIds: startable.map((task) => task.taskId),
-				targetWorkspaceId,
+				...buildPeerTaskClaimTargetStartFields(targetSelection),
 				busyStrategy,
 				keepSourceAgentPermissionMode: false,
 				expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId: Object.fromEntries(
 					startable.map((task) => [task.taskId, task.taskIncarnationCreatedAtEpochMs as number]),
 				),
 			});
-			setNotStartedMessages(response.notStarted.map((entry) => `${entry.taskId}：${entry.message}`));
-			setClaimIds(response.claims.map((claim) => claim.claimId));
+			setNotStartedMessages(
+				response.notStarted.map((entry) => `${entry.taskId}：${describePeerTaskClaimNotStartedEntry(entry)}`),
+			);
+			// 一张都没受理时留在表单、说明原因：切进进度视图只会是一个空列表，也回不到表单。
+			if (response.claims.length) setClaimIds(response.claims.map((claim) => claim.claimId));
 		} catch (caught) {
-			setError(caught instanceof Error ? caught.message : String(caught));
+			setStartError(caught instanceof Error ? caught.message : String(caught));
 		} finally {
 			setIsStarting(false);
 		}
@@ -202,34 +240,12 @@ export function ClaimProjectToThisInstanceDialog({
 								</ul>
 							</details>
 						) : null}
-						<div className="space-y-1">
-							<label htmlFor={targetProjectSelectId} className="block text-text-primary">
-								本机目标项目
-							</label>
-							<NativeSelect
-								id={targetProjectSelectId}
-								fill
-								value={targetWorkspaceId ?? ""}
-								onChange={(event) => setTargetWorkspaceId(event.target.value || null)}
-							>
-								<option value="">选择本机已登记的项目…</option>
-								{preview.targetProjectCandidates.map((candidate) => (
-									<option key={candidate.workspaceId} value={candidate.workspaceId}>
-										{candidate.workspacePath}
-										{candidate.matchedBy === "origin_url" ? "（origin 相同）" : "（目录名相同）"}
-									</option>
-								))}
-								{otherLocalProjects.length ? (
-									<optgroup label="其他已登记项目（与来源仓库不匹配，确认是同一个仓库再选）">
-										{otherLocalProjects.map((project) => (
-											<option key={project.id} value={project.id}>
-												{project.path}
-											</option>
-										))}
-									</optgroup>
-								) : null}
-							</NativeSelect>
-						</div>
+						<PeerTaskClaimTargetProjectField
+							preview={preview}
+							selection={targetSelection}
+							onSelectionChange={setTargetSelection}
+							otherLocalProjects={otherLocalProjects}
+						/>
 						<fieldset className="space-y-1">
 							<legend className="text-text-primary">来源上的会话正在跑时</legend>
 							<label className="flex items-center gap-2 text-text-secondary">
@@ -249,6 +265,17 @@ export function ClaimProjectToThisInstanceDialog({
 								直接打断
 							</label>
 						</fieldset>
+						{startError ? <p className="text-status-orange">{startError}</p> : null}
+						{notStartedMessages.length ? (
+							<div className="space-y-1" data-peer-task-claim-project-not-started="">
+								<p className="text-status-orange">没有发起认领：</p>
+								<ul className="list-disc space-y-0.5 pl-5 text-[12px] text-status-orange">
+									{notStartedMessages.map((message) => (
+										<li key={message}>{message}</li>
+									))}
+								</ul>
+							</div>
+						) : null}
 					</div>
 				)}
 			</DialogBody>
@@ -260,10 +287,19 @@ export function ClaimProjectToThisInstanceDialog({
 						<Button onClick={onClose}>取消</Button>
 						<Button
 							variant="primary"
-							disabled={!preview || !targetWorkspaceId || startable.length === 0 || isStarting}
+							disabled={
+								!preview ||
+								!isPeerTaskClaimTargetSelectionComplete(targetSelection) ||
+								startable.length === 0 ||
+								isStarting
+							}
 							onClick={() => void start()}
 						>
-							{isStarting ? "正在发起…" : `认领 ${startable.length} 张卡到本机`}
+							{isStarting
+								? targetSelection?.kind === "clone_repository"
+									? "正在克隆并发起…"
+									: "正在发起…"
+								: describePeerTaskClaimStartAction(targetSelection, `认领 ${startable.length} 张卡到本机`)}
 						</Button>
 					</>
 				)}

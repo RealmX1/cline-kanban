@@ -142,6 +142,41 @@ describe("所属实例的响应：裸 ID → 限定 ID", () => {
 		).toEqual({ workspaceId: "cline-kanban", evidence: { projectId: "kept" }, targetWorkspaceId: "" });
 	});
 
+	it("跨实例认领字段里属于对端实例的卡引用不加限定，发起者照常改写", () => {
+		const response = {
+			card: {
+				workspaceId: "cline-kanban",
+				taskPeerInstanceOwnershipTransfer: {
+					role: "releasing_to_peer_instance",
+					claimedTaskOnPeerInstance: {
+						workspaceId: "repo-on-claimant",
+						taskId: "t1",
+						taskIncarnationCreatedAtEpochMs: 1,
+					},
+				},
+			},
+			claimed: {
+				taskPeerInstanceOwnershipTransfer: {
+					role: "claimed_from_peer_instance",
+					sourceTask: { workspaceId: "repo-on-source", taskId: "t2", taskIncarnationCreatedAtEpochMs: 2 },
+					claimInitiator: {
+						initiatorKind: "kanban_work_unit",
+						workUnit: { kind: "task", workspaceId: "cline-kanban", taskId: "t3" },
+					},
+				},
+			},
+		};
+		const rewritten = qualifyBareWorkspaceIdsFromOwningKanbanInstance(response, OWNER);
+		expect(rewritten.card.workspaceId).toBe(`${OWNER}~cline-kanban`);
+		expect(rewritten.card.taskPeerInstanceOwnershipTransfer.claimedTaskOnPeerInstance.workspaceId).toBe(
+			"repo-on-claimant",
+		);
+		expect(rewritten.claimed.taskPeerInstanceOwnershipTransfer.sourceTask.workspaceId).toBe("repo-on-source");
+		expect(rewritten.claimed.taskPeerInstanceOwnershipTransfer.claimInitiator.workUnit.workspaceId).toBe(
+			`${OWNER}~cline-kanban`,
+		);
+	});
+
 	it("空字符串和已带限定的值原样保留，不二次包装", () => {
 		const response = { workspaceId: "", projectId: `${OTHER}~x` };
 		expect(qualifyBareWorkspaceIdsFromOwningKanbanInstance(response, OWNER)).toEqual(response);

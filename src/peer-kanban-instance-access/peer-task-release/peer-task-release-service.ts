@@ -51,6 +51,11 @@ import { getTaskWorkspacePathInfo } from "../../workspace/task-worktree";
 import { listIssuedPeerKanbanInstanceAccessGrants } from "../issued-peer-kanban-instance-access-grant-store";
 import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
 import {
+	exportPeerTaskClaudeFileHistoryArchive,
+	MAXIMUM_PEER_TASK_CLAUDE_FILE_HISTORY_BYTES,
+	PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
+} from "../peer-task-native-conversation/peer-task-claude-file-history-transfer";
+import {
 	type CollectTaskMainSessionHandoverMaterialForPeerTaskFallback,
 	collectPeerTaskMainSessionFallbackHandoverMaterial,
 	MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
@@ -58,7 +63,12 @@ import {
 import {
 	exportPeerTaskNativeConversationArchive,
 	forecastPeerTaskSessionContinuation,
+	listClaudeSourceConversationTranscriptFilePaths,
 } from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
+import {
+	exportPeerTaskTurnCheckpointBundle,
+	PEER_TASK_TURN_CHECKPOINTS_MATERIAL_LABEL,
+} from "../peer-task-native-conversation/peer-task-turn-checkpoint-transfer";
 import {
 	exportPeerTaskSideStoreArchive,
 	type PeerTaskSideStoreTransfer,
@@ -84,6 +94,7 @@ import {
 	ensurePeerTaskReleaseMaterialDirectory,
 	hashPeerTaskReleaseMaterialFile,
 	linkPeerTaskReleaseMaterialFileIntoClaim,
+	peerTaskReleaseFrozenWorktreeIndexPathFor,
 	peerTaskReleaseMaterialScratchPathFor,
 	readPeerTaskReleaseMaterialChunk,
 	removePeerTaskReleaseBatchScratchFile,
@@ -158,10 +169,12 @@ function findCardWithColumn(
 	return null;
 }
 
-function stripCredentialsFromRemoteUrl(url: string): string {
+// http(s) 的用户名常是令牌（https://<token>@host），连同口令一起去掉；ssh 等协议的用户名是登录账号（ssh://git@host），
+// 不是凭据，去掉它认领方克隆时会以本机默认用户名登录而认证失败——只去口令。
+export function stripCredentialsFromRemoteUrl(url: string): string {
 	try {
 		const parsed = new URL(url);
-		parsed.username = "";
+		if (parsed.protocol === "http:" || parsed.protocol === "https:") parsed.username = "";
 		parsed.password = "";
 		return parsed.toString();
 	} catch {
@@ -948,6 +961,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				worktreePath: pathInfo.path,
 				refNamespace: ["task-peer-releases", record.claimId, record.sourceTask.taskId],
 				commitTimestampEpochSeconds: Math.floor(record.requestedAtEpochMs / 1000),
+				retainedFrozenWorktreeIndexPath: peerTaskReleaseFrozenWorktreeIndexPathFor(record.claimId),
 			});
 			// 同一批的卡共用一个 bundle（共享历史只传一次）；批屏障超时之后才采集完的卡、或不在批里的卡各自打一个。
 			const shared = record.batchId ? await joinReleaseBatchSharedBundle(scope, record, capture.refNames) : null;
@@ -1067,6 +1081,87 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				});
 			} finally {
 				await rm(scratchDirectoryPath, { recursive: true, force: true }).catch(() => undefined);
+			}
+		}
+		// 会话的辅助历史：Claude 的文件备份（/rewind 恢复文件用）与 turn checkpoint（上一轮的改动、findings 的轮次锚）。
+		// 都装在 side_store_snapshot 里、用新标签：旧版认领方不认这两个标签，直接忽略。排在原生对话与附属存储之后，
+		// 共用体量上限：超出时只是这一项不带，不挤掉续接必需的材料。
+		const claudeSessionsWithTranscript = sessionSummaries.flatMap((summary) =>
+			summary.agentId === "claude" &&
+			summary.agentNativeConversationSessionIdentity &&
+			blobs.some((blob) => blob.kind === "native_conversation_archive" && blob.label === summary.taskId)
+				? [summary.agentNativeConversationSessionIdentity]
+				: [],
+		);
+		if (claudeSessionsWithTranscript.length) {
+			const archivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "claude-file-history");
+			try {
+				const sessions = [];
+				for (const identity of claudeSessionsWithTranscript)
+					sessions.push({
+						nativeSessionId: identity.nativeSessionId,
+						// 只带工作树内文件的备份：按转录里的条目筛。
+						transcriptFilePaths: await listClaudeSourceConversationTranscriptFilePaths({
+							nativeSessionId: identity.nativeSessionId,
+							transcriptPath: identity.transcriptPath,
+							worktreePath: pathInfo.path,
+						}),
+					});
+				const exported = await exportPeerTaskClaudeFileHistoryArchive({
+					sessions,
+					outputPath: archivePath,
+					// 剩余体量不够时在导出途中就停，不先写出整份再判超限。
+					maximumBytes: Math.max(0, Math.min(MAXIMUM_PEER_TASK_CLAUDE_FILE_HISTORY_BYTES, remainingTransferBytes)),
+				});
+				if (exported) {
+					if (exported.byteLength > remainingTransferBytes)
+						throw new Error(
+							`${Math.ceil(exported.byteLength / 1024 / 1024)} MiB，加上已打包的内容超出每任务 ${Math.floor(maximumTransferBytes / 1024 / 1024)} MiB 的上限。`,
+						);
+					remainingTransferBytes -= exported.byteLength;
+					const adopted = await adoptPeerTaskReleaseMaterialFile(record.claimId, archivePath);
+					blobs.push({
+						...adopted,
+						kind: "side_store_snapshot",
+						label: PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
+					});
+				}
+			} catch (error) {
+				await rm(archivePath, { force: true }).catch(() => undefined);
+				sideStoreNotices.push({
+					code: "claude_file_history_not_transferred",
+					message: `Claude 的文件备份没能随材料带上（本机 /rewind 只能回退对话、恢复不了迁移之前的文件）：${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+		}
+		if (git) {
+			const bundlePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "turn-checkpoints-bundle");
+			try {
+				const exported = await exportPeerTaskTurnCheckpointBundle({
+					repoPath: scope.workspacePath,
+					taskConversationSessionIds: [...sessionIds],
+					headCommit: git.headCommit,
+					bundlePath,
+				});
+				if (exported) {
+					if (exported.byteLength > remainingTransferBytes)
+						throw new Error(
+							`${Math.ceil(exported.byteLength / 1024 / 1024)} MiB，加上已打包的内容超出每任务 ${Math.floor(maximumTransferBytes / 1024 / 1024)} MiB 的上限。`,
+						);
+					remainingTransferBytes -= exported.byteLength;
+					const adopted = await adoptPeerTaskReleaseMaterialFile(record.claimId, bundlePath);
+					blobs.push({
+						...adopted,
+						kind: "side_store_snapshot",
+						label: PEER_TASK_TURN_CHECKPOINTS_MATERIAL_LABEL,
+					});
+				}
+			} catch (error) {
+				await rm(bundlePath, { force: true }).catch(() => undefined);
+				sideStoreNotices.push({
+					code: "turn_checkpoints_not_transferred",
+					message: `各轮的工作区快照（turn checkpoint）没能随材料带上（本机看不到迁移之前那一轮的改动，findings 的轮次锚不带提交）：${error instanceof Error ? error.message : String(error)}`,
+				});
 			}
 		}
 		// 关系邻域快照：读不到或太大只记提示。
@@ -1498,6 +1593,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 									indexTree: frozenGit.indexTree,
 									worktreeTree: frozenGit.worktreeTree,
 								},
+								// 冻结时留下的 index：只重新哈希 stat 变了的文件；没有或对不上时自动退回全量哈希。
+								frozenWorktreeIndexPath: peerTaskReleaseFrozenWorktreeIndexPathFor(latest.claimId),
 							})
 						: { matches: false as const, mismatches: ["任务工作树不存在"] };
 				// 附属存储同样要停写：冻结之后在本机改过的（界面里改 prompt、确认 finding、注册验证、发布可视化），

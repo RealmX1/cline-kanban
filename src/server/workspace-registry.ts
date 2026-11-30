@@ -677,6 +677,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					executionsById,
 					nowMs: now(),
 					activityHorizonMs: CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
+					includesCardsMovedOutToPeerInstance: true,
 				}),
 			};
 		} catch {
@@ -717,6 +718,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 							executionsById,
 							nowMs,
 							activityHorizonMs,
+							includesCardsMovedOutToPeerInstance: true,
 						}),
 					};
 				} catch {

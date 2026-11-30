@@ -295,6 +295,33 @@ describe("Exploratory findings", () => {
 		]);
 	});
 
+	it("轮次锚的 checkpoint 提交随认领迁过来、本机这个会话的 checkpoint 里有它时沿用，否则置空", () => {
+		const map = (sessionId: string) => (sessionId === SOURCE.taskId ? "task-b" : null);
+		const retained = (targetSessionId: string, commit: string) => targetSessionId === "task-b" && commit === "abc";
+		const [kept] = rewriteExploratoryFindingsForPeerInstanceClaimTarget([finding({})], map, () => true, retained);
+		expect(kept?.provenanceLinks).toEqual([
+			{ linkKind: "turn_anchor", conversationSessionTaskId: "task-b", turnNumber: 3, turnCheckpointCommit: "abc" },
+		]);
+		const [dropped] = rewriteExploratoryFindingsForPeerInstanceClaimTarget(
+			[
+				finding({
+					provenanceLinks: [
+						{
+							linkKind: "turn_anchor",
+							conversationSessionTaskId: SOURCE.taskId,
+							turnNumber: 3,
+							turnCheckpointCommit: "not-moved",
+						},
+					],
+				}),
+			],
+			map,
+			() => true,
+			retained,
+		);
+		expect(dropped?.provenanceLinks[0]?.turnCheckpointCommit).toBeNull();
+	});
+
 	it("第七个写点：保留状态与时间，重放跳过，同 id 被别的条目占着时换确定 id 并改写取代关系", async () => {
 		onMachine(homeB);
 		const broadcasts: number[] = [];
