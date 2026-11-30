@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import type {
-	AssertedInterWorkUnitReferenceRelationKind,
-	AssertedInterWorkUnitRelation,
-	AssertedReferenceRelationKindSpecificAttributes,
+import {
+	type AssertedInterWorkUnitReferenceRelationKind,
+	type AssertedInterWorkUnitRelation,
+	type AssertedReferenceRelationKindSpecificAttributes,
+	type AssertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaim,
+	listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance,
 } from "../core/inter-work-unit-asserted-relation-kind-registry-contract";
 import {
 	isUserExplicitConsentDecisionSource,
@@ -64,6 +66,7 @@ import { buildInterWorkUnitRelationWorkUnitKey } from "../inter-work-unit-relati
 import type { RecordedInterWorkUnitRelationProjectionReader } from "../inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-kept-caught-up-with-ledger";
 import {
 	buildRoutingDecisionForChangeAssertedDirectlyByWebUiUser,
+	classifyPeerInstanceClaimImportOfSourceEffectiveAssertionIntoConfirmationMatrixRows,
 	classifyReferenceRelationAssertionIntoConfirmationMatrixRows,
 	classifyReferenceRelationAssertionRevocationIntoRevocationAuthorityRows,
 	type RelationAffectingConfirmableChangeRoutingDecisionRecordedInLedger,
@@ -273,6 +276,8 @@ function proposerWorkUnitOrNull(
 	proposer: InterWorkUnitRelationAssertionProposer,
 	mappedActingWorkUnit: InterWorkUnitRelationWorkUnitReference | null,
 ): InterWorkUnitRelationWorkUnitReference | null {
+	if (proposer.proposerKind === "peer_instance_claim_import")
+		return proposer.sourceAsserterWorkUnitClaimedToThisInstance;
 	return proposer.proposerKind === "acting_work_unit_via_kanban_cli" ? mappedActingWorkUnit : null;
 }
 
@@ -333,9 +338,63 @@ export interface RuntimeTaskIndexingSupportReferenceAssertionWritePort {
 	}) => Promise<void>;
 }
 
+// ad16b M9：认领服务把来源实例上已生效的参照断言导入本机（矩阵 M29）。两端都已认领到本机时才调用；
+// 只返回结果种类，可重试的失败（账本不可用、端点还没被账本认出）照常抛出。
+export type PeerInstanceClaimImportOfSourceEffectiveReferenceRelationOutcome =
+	| { importOutcome: "imported"; relationId: string }
+	| { importOutcome: "already_imported" }
+	| { importOutcome: "already_effective_on_this_instance"; relationId: string }
+	| { importOutcome: "suppressed_by_user_rejection_tombstone" }
+	| { importOutcome: "not_importable"; reason: string };
+
+export interface PeerInstanceClaimImportOfSourceEffectiveReferenceRelationWritePort {
+	importSourceEffectiveReferenceRelationAtPeerTaskClaim: (input: {
+		subject: KanbanBoardCardWorkUnitQualifiedReference;
+		anchor: KanbanBoardCardWorkUnitQualifiedReference;
+		relationKind: AssertedInterWorkUnitReferenceRelationKind;
+		relationAssertionRationaleOneSentence: string;
+		relationAssertionEvidencePointers: string[];
+		assertedRelationKindSpecificAttributes: AssertedReferenceRelationKindSpecificAttributes;
+		importedFromSourceKanbanInstanceAtPeerTaskClaim: AssertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaim;
+		sourceAsserterWorkUnitClaimedToThisInstance: InterWorkUnitRelationWorkUnitReference | null;
+	}) => Promise<PeerInstanceClaimImportOfSourceEffectiveReferenceRelationOutcome>;
+}
+
+// 同一条来源关系、同一对认领只导入一次（两端的认领激活各自都会触发）。撤销之后也不再导入。
+export function buildIdempotencyKeyOfPeerInstanceClaimImportOfSourceEffectiveReferenceRelation(
+	importedFrom: Pick<
+		AssertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaim,
+		"sourcePersistentKanbanInstanceId" | "sourceRelationId" | "peerTaskClaimIdsOfRelationEndpoints"
+	>,
+): string {
+	return [
+		"peer-task-claim-import",
+		importedFrom.sourcePersistentKanbanInstanceId,
+		importedFrom.sourceRelationId,
+		...[...importedFrom.peerTaskClaimIdsOfRelationEndpoints].sort(),
+	].join(":");
+}
+
+const PEER_INSTANCE_CLAIM_IMPORT_ALREADY_RECORDED_ERROR_CODE = "peer_instance_claim_import_already_recorded";
+// 端点或属性在本机就是不成立：重试也不会变，导入方据此停止重试。
+const RELATION_WRITE_ERROR_CODES_THAT_MAKE_PEER_INSTANCE_CLAIM_IMPORT_NOT_IMPORTABLE = new Set([
+	"asserted_relation_kind_specific_attributes_invalid",
+	"asserted_relation_endpoints_invalid",
+	"relation_endpoint_task_card_permanently_removed",
+	"relation_endpoint_incarnation_changed_before_write",
+]);
+
+function readRelationAssertionWriteErrorCode(error: unknown): string | null {
+	if (!(error instanceof TRPCError)) return null;
+	const separatorIndex = error.message.indexOf(":");
+	return separatorIndex > 0 ? error.message.slice(0, separatorIndex) : null;
+}
+
 export function createWorkUnitRelationAssertionWriteApi(
 	deps: CreateWorkUnitRelationAssertionWriteApiDependencies,
-): RuntimeTrpcContext["workUnitRelationAssertionWriteApi"] & RuntimeTaskIndexingSupportReferenceAssertionWritePort {
+): RuntimeTrpcContext["workUnitRelationAssertionWriteApi"] &
+	RuntimeTaskIndexingSupportReferenceAssertionWritePort &
+	PeerInstanceClaimImportOfSourceEffectiveReferenceRelationWritePort {
 	const kanbanActorResolutionLookups =
 		deps.kanbanActorResolutionLookups ?? createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles();
 
@@ -359,8 +418,11 @@ export function createWorkUnitRelationAssertionWriteApi(
 				decisionSource: "asserted_directly_by_user_in_web_ui_with_verified_user_decision_nonce",
 			};
 		}
+		const isPeerInstanceClaimImport = proposer.proposerKind === "peer_instance_claim_import";
 		const routing = routeRelationAffectingConfirmableChangeThroughConfirmationAuthorityRows({
-			matchedConfirmationAuthorityRowIds: classifyRows(),
+			matchedConfirmationAuthorityRowIds: isPeerInstanceClaimImport
+				? classifyPeerInstanceClaimImportOfSourceEffectiveAssertionIntoConfirmationMatrixRows()
+				: classifyRows(),
 			agentSelectedConfirmationStrategy,
 			strategySelectionRationale,
 		});
@@ -371,7 +433,12 @@ export function createWorkUnitRelationAssertionWriteApi(
 				routing.routingRefusalMessage,
 			);
 		}
-		return { routingDecision: routing.routingDecision, decisionSource: "strategy_requires_no_user_review" };
+		return {
+			routingDecision: routing.routingDecision,
+			decisionSource: isPeerInstanceClaimImport
+				? "already_effective_on_source_kanban_instance_imported_at_peer_task_claim"
+				: "strategy_requires_no_user_review",
+		};
 	}
 
 	async function buildWriteResponse(input: {
@@ -473,7 +540,11 @@ export function createWorkUnitRelationAssertionWriteApi(
 					(JSON.stringify(subject) !== JSON.stringify(input.expectedSupportEndpoints.subject) ||
 						JSON.stringify(anchor) !== JSON.stringify(input.expectedSupportEndpoints.anchor))
 				)
-					throw new Error("support 关系端点 incarnation 已变化，拒绝写入。");
+					throwRelationAssertionWriteError(
+						"PRECONDITION_FAILED",
+						"relation_endpoint_incarnation_changed_before_write",
+						"关系端点 incarnation 已变化，拒绝写入。",
+					);
 				const endpointValidation = validateAssertedReferenceRelationEndpoints({
 					relationKind: input.relationKind,
 					relationStatementSubjectWorkUnitRef: subject,
@@ -566,7 +637,11 @@ export function createWorkUnitRelationAssertionWriteApi(
 							return { writeAttemptOutcome: "retry_after_projection_catches_up" } as const;
 						}
 						// 已有确认属于原声称。新 support 发现只在自己的备注/处置事件保存，绝不合入后继承其用户确认。
-						if (input.proposer.proposerKind === "runtime_task_indexing_support_unverified_reference")
+						// 认领导入同理：本机已经有这条关系（本机断言过，或之前导入过），不再并入来源上的内容。
+						if (
+							input.proposer.proposerKind === "runtime_task_indexing_support_unverified_reference" ||
+							input.proposer.proposerKind === "peer_instance_claim_import"
+						)
 							return {
 								writeAttemptOutcome: "reassertion_merged_into_already_effective_assertion",
 								relationId: effectiveOfNaturalKey.relationId,
@@ -658,6 +733,12 @@ export function createWorkUnitRelationAssertionWriteApi(
 									anchorEndpointPlanFingerprint:
 										plan.endpointPlanFingerprintsWithEndpointWorkUnitKeys.anchorEndpointPlanFingerprint,
 								},
+								...(input.proposer.proposerKind === "peer_instance_claim_import"
+									? {
+											importedFromSourceKanbanInstanceAtPeerTaskClaim:
+												input.proposer.importedFromSourceKanbanInstanceAtPeerTaskClaim,
+										}
+									: {}),
 							},
 							confirmationRoutingDecision: routingDecision,
 							evaluatedAsOfGlobalCommittedEventSequence: plan.evaluatedAsOfGlobalCommittedEventSequence,
@@ -689,6 +770,9 @@ export function createWorkUnitRelationAssertionWriteApi(
 							userRejectionSuppressionTombstoneInsert: null,
 							eventDrafts,
 						});
+					// 只有带幂等键的认领导入会拿到空数组：这条来源关系已经导入过（可能之后又被撤销），什么都没写。
+					if (committedEvents?.length === 0)
+						return { writeAttemptOutcome: "peer_instance_claim_import_already_recorded" } as const;
 					return committedEvents
 						? ({
 								writeAttemptOutcome: "asserted_relation_applied_and_effective",
@@ -703,6 +787,12 @@ export function createWorkUnitRelationAssertionWriteApi(
 				case "retry_after_projection_catches_up":
 				case "retry_after_compare_and_set_conflict":
 					continue;
+				case "peer_instance_claim_import_already_recorded":
+					return throwRelationAssertionWriteError(
+						"CONFLICT",
+						PEER_INSTANCE_CLAIM_IMPORT_ALREADY_RECORDED_ERROR_CODE,
+						"This relation of the source Kanban instance was already imported for these claims.",
+					);
 				case "dry_run_would_merge_into_already_effective_assertion":
 				case "dry_run_would_apply_asserted_relation":
 					if (!outcome.previewRelation) {
@@ -778,9 +868,11 @@ export function createWorkUnitRelationAssertionWriteApi(
 				input.proposer,
 				() =>
 					classifyReferenceRelationAssertionRevocationIntoRevocationAuthorityRows({
-						revokedAssertionIncludesUserExplicitConsent: relation.decisionSourcesOfEffectiveAssertion.some(
-							isUserExplicitConsentDecisionSource,
-						),
+						// 认领导入的关系：来源上含用户显式同意的也算（只收紧，不因导入放宽撤销权）。
+						revokedAssertionIncludesUserExplicitConsent:
+							listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance(relation).some(
+								isUserExplicitConsentDecisionSource,
+							),
 						revokerIsOriginalAsserter:
 							plan.mappedActingWorkUnit !== null &&
 							relation.relationAsserterWorkUnitRef !== null &&
@@ -822,8 +914,12 @@ export function createWorkUnitRelationAssertionWriteApi(
 								: {
 										suppressionScope:
 											"extraction_or_suggestion_origin_proposers_and_same_proposer_policy_identity_only",
+										// 认领导入的关系，账本里的断言方身份是导入路径本身（重新导入已由幂等键与这里的作用域挡住）；
+										// 撤销它的是来源上的原断言方在本机的卡，抑制的应当是它自己，免得它马上无新证据再断言。
 										suppressedRelationProposerPolicyIdentityKey:
-											relation.relationAsserterPolicyIdentityKey ?? proposerPolicyIdentityKey,
+											relation.importedFromSourceKanbanInstanceAtPeerTaskClaim
+												? proposerPolicyIdentityKey
+												: (relation.relationAsserterPolicyIdentityKey ?? proposerPolicyIdentityKey),
 									}),
 						}
 					: null;
@@ -1015,6 +1111,57 @@ export function createWorkUnitRelationAssertionWriteApi(
 					}),
 				);
 			});
+		},
+		importSourceEffectiveReferenceRelationAtPeerTaskClaim: async (input) => {
+			const selector = (reference: KanbanBoardCardWorkUnitQualifiedReference): WorkUnitSelectorForRelationRead => ({
+				workUnitSelectorKind: "kanban_board_card_by_bare_task_id",
+				bareTaskId: reference.taskId,
+				workspaceId: reference.workspaceId,
+			});
+			try {
+				const response = await translateLedgerUnavailability(() =>
+					writeReferenceRelationAssertion({
+						proposer: {
+							proposerKind: "peer_instance_claim_import",
+							importedFromSourceKanbanInstanceAtPeerTaskClaim:
+								input.importedFromSourceKanbanInstanceAtPeerTaskClaim,
+							sourceAsserterWorkUnitClaimedToThisInstance: input.sourceAsserterWorkUnitClaimedToThisInstance,
+							importIdempotencyKey:
+								buildIdempotencyKeyOfPeerInstanceClaimImportOfSourceEffectiveReferenceRelation(
+									input.importedFromSourceKanbanInstanceAtPeerTaskClaim,
+								),
+						},
+						subjectWorkUnitSelectorOfWebUiUser: selector(input.subject),
+						counterpartWorkUnit: selector(input.anchor),
+						expectedSupportEndpoints: { subject: input.subject, anchor: input.anchor },
+						relationKind: input.relationKind,
+						relationAssertionRationaleOneSentence: input.relationAssertionRationaleOneSentence,
+						relationAssertionEvidencePointers: input.relationAssertionEvidencePointers,
+						assertedRelationKindSpecificAttributes: input.assertedRelationKindSpecificAttributes,
+						agentSelectedConfirmationStrategy: null,
+						strategySelectionRationale: null,
+						dryRunWithoutWritingIntoLedger: false,
+					}),
+				);
+				return response.relationAssertionWriteOutcome === "asserted_relation_applied_and_effective"
+					? { importOutcome: "imported", relationId: response.assertedRelation.relationId }
+					: {
+							importOutcome: "already_effective_on_this_instance",
+							relationId: response.assertedRelation.relationId,
+						};
+			} catch (error) {
+				const errorCode = readRelationAssertionWriteErrorCode(error);
+				if (errorCode === PEER_INSTANCE_CLAIM_IMPORT_ALREADY_RECORDED_ERROR_CODE)
+					return { importOutcome: "already_imported" };
+				if (errorCode === RELATION_ASSERTION_SUPPRESSED_BY_USER_REJECTION_TOMBSTONE_ERROR_CODE)
+					return { importOutcome: "suppressed_by_user_rejection_tombstone" };
+				if (
+					errorCode &&
+					RELATION_WRITE_ERROR_CODES_THAT_MAKE_PEER_INSTANCE_CLAIM_IMPORT_NOT_IMPORTABLE.has(errorCode)
+				)
+					return { importOutcome: "not_importable", reason: (error as Error).message };
+				throw error;
+			}
 		},
 		applyReferenceRelationModelingChangesDirectlyAsWebUiUser: async (input, evidence) => {
 			assertWebUiUserDecisionRequestOrigin(evidence, input.webUiUserDecisionClientCharacteristics);

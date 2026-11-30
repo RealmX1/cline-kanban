@@ -15,6 +15,7 @@ import {
 	type AssertedInterWorkUnitRelation,
 	isAssertedInterWorkUnitReferenceRelationKind,
 	isAssertedRelationPresentedAsAssertedByReaderOrConfirmed,
+	listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance,
 	listRelationContributingAgentWorkUnitRefsOfAssertedRelation,
 } from "@runtime-inter-work-unit-asserted-relation-kind-registry-contract";
 import type {
@@ -85,6 +86,8 @@ export interface AssertedRelationRowFromPanelSubjectPerspective {
 	assertedRelationKindSpecificAttributeSummaryEntries: AssertedRelationKindSpecificAttributeSummaryEntry[];
 	relationFirstEstablishedAt: number;
 	relationLastUpdatedAt: number;
+	// ad16b M9：跨实例认领时从来源实例导入的关系：来源实例的显示名（决策来源标签按来源上的决定显示）。
+	importedFromSourceKanbanInstanceDisplayName: string | null;
 }
 
 export interface WorkUnitAssertedRelationNeighborhoodPresentation {
@@ -237,6 +240,23 @@ function compareAssertedRelationRowsByMostRecentlyUpdatedFirst(
 	return right.relationLastUpdatedAt - left.relationLastUpdatedAt;
 }
 
+// 认领导入的关系在来源设备上是谁断言的（只有类别，来源上的工作单元没有认领到本机时本机不认识它）。
+export function describeSourceKanbanInstanceAsserterOfImportedRelation(
+	importedFrom: NonNullable<AssertedInterWorkUnitRelation["importedFromSourceKanbanInstanceAtPeerTaskClaim"]>,
+): string {
+	const sourceKanbanInstance =
+		importedFrom.sourceKanbanInstanceDisplayNameAtImport ?? importedFrom.sourcePersistentKanbanInstanceId;
+	switch (importedFrom.sourceRelationAsserterActorKind) {
+		case WEB_UI_USER_GESTURE_KANBAN_ACTOR_KIND:
+			return `the user on ${sourceKanbanInstance}`;
+		case "kanban_board_card_work_unit":
+		case "kanban_unmanaged_standalone_agent_conversation_session_work_unit":
+			return `an agent on ${sourceKanbanInstance}`;
+		default:
+			return `Kanban on ${sourceKanbanInstance}`;
+	}
+}
+
 export function buildWorkUnitAssertedRelationNeighborhoodPresentation(input: {
 	relationNeighborhoodSummary: GetRelationNeighborhoodSummaryResponse;
 	currentKanbanProjectWorkspaceId: string | null;
@@ -283,7 +303,18 @@ export function buildWorkUnitAssertedRelationNeighborhoodPresentation(input: {
 
 		const relationAsserterWorkUnit = relation.relationAsserterWorkUnitRef;
 		let relationAsserter: AssertedRelationAsserterPresentation;
-		if (relationAsserterWorkUnit === null) {
+		const importedFromSourceKanbanInstanceOfAssertedRelation =
+			relation.importedFromSourceKanbanInstanceAtPeerTaskClaim;
+		if (relationAsserterWorkUnit === null && importedFromSourceKanbanInstanceOfAssertedRelation) {
+			// ad16b M9：认领导入、来源上的断言方没有认领到本机（或本来就是来源上的用户）：说明是来源设备上的谁，
+			// 不显示本机的导入组件。
+			relationAsserter = {
+				relationAsserterKind: "other_kanban_actor",
+				relationAsserterDisplayLabel: describeSourceKanbanInstanceAsserterOfImportedRelation(
+					importedFromSourceKanbanInstanceOfAssertedRelation,
+				),
+			};
+		} else if (relationAsserterWorkUnit === null) {
 			relationAsserter =
 				relation.relationAsserterActorKind === WEB_UI_USER_GESTURE_KANBAN_ACTOR_KIND
 					? { relationAsserterKind: "web_ui_user", relationAsserterDisplayLabel: "you" }
@@ -323,7 +354,10 @@ export function buildWorkUnitAssertedRelationNeighborhoodPresentation(input: {
 						),
 				)
 				.map(buildNeighborPresentationOfWorkUnit);
-		const decisionSourcesOfEffectiveAssertion = relation.decisionSourcesOfEffectiveAssertion ?? [];
+		// 认领导入的关系按来源上的决定显示（与 runtime 文本渲染同一判据，见契约文件）。
+		const decisionSourcesOfEffectiveAssertion =
+			listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance(relation);
+		const importedFromSourceKanbanInstance = relation.importedFromSourceKanbanInstanceAtPeerTaskClaim;
 		const assertedRelationDecisionSourceCategory = resolveAssertedRelationDecisionSourceCategory(
 			decisionSourcesOfEffectiveAssertion,
 		);
@@ -355,6 +389,10 @@ export function buildWorkUnitAssertedRelationNeighborhoodPresentation(input: {
 			}),
 			relationFirstEstablishedAt: relation.relationFirstEstablishedAt,
 			relationLastUpdatedAt: relation.relationLastUpdatedAt,
+			importedFromSourceKanbanInstanceDisplayName: importedFromSourceKanbanInstance
+				? (importedFromSourceKanbanInstance.sourceKanbanInstanceDisplayNameAtImport ??
+					importedFromSourceKanbanInstance.sourcePersistentKanbanInstanceId)
+				: null,
 		};
 
 		if (relationKindRegistryEntry && !relationKindRegistryEntry.defaultVisibleInNeighborhoodSummary) {

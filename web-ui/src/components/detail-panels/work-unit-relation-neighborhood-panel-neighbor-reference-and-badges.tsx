@@ -143,6 +143,16 @@ export function RelationNeighborWorkUnitReference({
 					{neighbor.isNeighborKanbanBoardCardInCurrentKanbanProject ? "（本项目）" : ""}
 				</span>
 			</RelationStatusBadge>
+			{neighbor.neighborKanbanBoardCardContinuedOnOtherKanbanInstance ? (
+				// ad16b M9：已迁到另一台实例；点开本机的已迁出卡能看到去向与跳转。
+				<RelationStatusBadge className="bg-status-purple/15 text-status-purple">
+					已迁到{" "}
+					{neighbor.neighborKanbanBoardCardContinuedOnOtherKanbanInstance.continuingKanbanInstanceDisplayName}
+					{neighbor.neighborKanbanBoardCardContinuedOnOtherKanbanInstance.continuingTaskId
+						? ` · ${neighbor.neighborKanbanBoardCardContinuedOnOtherKanbanInstance.continuingTaskId}`
+						: ""}
+				</RelationStatusBadge>
+			) : null}
 			{neighbor.neighborKanbanBoardCardPresenceOnBoardStatus === "moved_to_done_trash_column" ? (
 				<RelationStatusBadge className="bg-status-orange/15 text-status-orange">
 					在 Done（trash）

@@ -47,6 +47,16 @@ export const kanbanBoardCardIdentityResolutionCandidateSchema = z.object({
 	permanentlyRemovedFromBoardAt: z.number().nullable(),
 	creationActorKind: z.string().nullable(),
 	kanbanBoardCardFirstObservationRoute: z.string(),
+	// ad16b M9：这张卡已迁出，在另一实例上由哪张卡接续。显示名在邻域摘要里先取本机配对记录、取不到用迁出时的快照；
+	// 不带显示名查询的读取（例如按任务号解析卡片身份）只有快照。
+	continuedOnOtherKanbanInstanceAfterPeerTaskRelease: z
+		.object({
+			continuedAsKanbanBoardCardOnOtherKanbanInstance: kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema,
+			continuingKanbanInstanceDisplayName: z.string().nullable(),
+			releasedAt: z.number(),
+		})
+		.nullable()
+		.optional(),
 });
 export type KanbanBoardCardIdentityResolutionCandidate = z.infer<
 	typeof kanbanBoardCardIdentityResolutionCandidateSchema
@@ -89,6 +99,7 @@ export const directlyRelatedTaskRelationSummarySchema = z.object({
 	assertionAsserterWorkUnitRef: interWorkUnitRelationWorkUnitReferenceSchema.nullable().optional(),
 	assertionDecisionSources: z.array(z.string()),
 	// 10d58（记录型）：锚点身份是另一台设备的自述、未核实；认领时从来源设备导入的创始来源。
+	// ad16b M9（断言型）：importedFromSourceKanbanInstanceAtClaim 表示这条断言是认领时从来源设备导入的。
 	anchorIdentityDeclaredByOtherKanbanInstanceUnverified: z.boolean().optional(),
 	importedFromSourceKanbanInstanceAtClaim: z.boolean().optional(),
 });

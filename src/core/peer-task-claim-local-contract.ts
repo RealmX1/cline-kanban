@@ -87,8 +87,8 @@ export const peerTaskClaimSourceTaskCreationOriginSchema = z.discriminatedUnion(
 ]);
 export type PeerTaskClaimSourceTaskCreationOrigin = z.infer<typeof peerTaskClaimSourceTaskCreationOriginSchema>;
 
-// 来源卡在冻结那一刻的一度关系邻域（只读）。引用都在来源实例的命名空间里，本机不据此建关系；
-// 两端都在同一批迁移里的关系由批量认领在本机重建（M5）。
+// 来源卡在冻结那一刻的一度关系邻域（只读）。引用都在来源实例的命名空间里；记录型关系不据此在本机重建，
+// 两端都认领到本机的已生效断言型关系由 M9 的导入器经写入方路径 peer_instance_claim_import 重建。
 export const peerTaskClaimSourceRelationNeighborhoodSnapshotSchema = getRelationNeighborhoodSummaryResponseSchema
 	.pick({
 		subjectWorkUnit: true,
@@ -236,6 +236,9 @@ export const peerTaskClaimRecordSchema = z.object({
 	creationOriginImportEventRecordedAtEpochMs: z.number().int().nonnegative().nullable().default(null),
 	// 复制为独立新任务之后与来源的对账；没复制过的认领为 null。
 	copyReconciliation: peerTaskClaimCopyReconciliationSchema.nullable().default(null),
+	// M9：来源关系快照里另一端也认领到本机的断言型关系已经处理完（导入、本机已有、或确定导不了）的时刻。
+	// 为 null 的由后续激活与 runtime 启动恢复再处理（按幂等键去重）。
+	sourceAssertedRelationImportSettledAtEpochMs: z.number().int().nonnegative().nullable().default(null),
 });
 export type PeerTaskClaimRecord = z.infer<typeof peerTaskClaimRecordSchema>;
 

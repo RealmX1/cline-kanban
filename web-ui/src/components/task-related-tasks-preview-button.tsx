@@ -67,7 +67,9 @@ function relationDescription(relation: DirectlyRelatedTaskRelationSummary): stri
 			? RELATION_GRAPH_LABELS.anchor_identity_declared_by_other_kanban_instance_unverified
 			: null,
 		relation.importedFromSourceKanbanInstanceAtClaim === true
-			? RELATION_GRAPH_LABELS.creation_origin_imported_from_source_kanban_instance_at_claim
+			? relation.relationClass === "asserted"
+				? RELATION_GRAPH_LABELS.asserted_relation_imported_from_source_kanban_instance_at_claim
+				: RELATION_GRAPH_LABELS.creation_origin_imported_from_source_kanban_instance_at_claim
 			: null,
 	]
 		.filter((annotation): annotation is string => annotation !== null)

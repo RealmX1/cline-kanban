@@ -32,11 +32,13 @@ import {
 	createPeerTaskClaimService,
 	downgradeEstimatedTransferSizeBlockersWithoutTargetRepository,
 	type PeerTaskClaimService,
+	type PeerTaskClaimServiceDependencies,
 	resolveClaimedTaskAgentPermissionModeCeiling,
 } from "../../../src/peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import {
 	createPeerTaskReleaseService,
 	type PeerTaskReleaseService,
+	type PeerTaskReleaseServiceDependencies,
 } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import type { PeerInstanceClaimExploratoryFindingsImporter } from "../../../src/peer-kanban-instance-access/peer-task-side-stores/peer-task-exploratory-findings-transfer";
 import { updatePeerKanbanInstanceAccessLocalSettings } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
@@ -265,6 +267,9 @@ async function harness(
 		seedSourceClaudeMainSessionWithTurnHistory?: boolean;
 		// 本机的 findings 导入写点（缺省不接入）。
 		importExploratoryFindings?: PeerInstanceClaimExploratoryFindingsImporter;
+		// M9：来源冻结时读的关系邻域，与本机导入来源断言的写入端口（缺省都不接入）。
+		readSourceTaskRelationNeighborhood?: PeerTaskReleaseServiceDependencies["readSourceTaskRelationNeighborhood"];
+		importSourceAssertedRelation?: PeerTaskClaimServiceDependencies["importSourceEffectiveReferenceRelationAtPeerTaskClaim"];
 	} = {},
 ) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
@@ -396,6 +401,9 @@ async function harness(
 		warn: () => undefined,
 		freezePollIntervalMs: 10,
 		releaseBatchBarrierTimeoutMs: 10_000,
+		...(options.readSourceTaskRelationNeighborhood
+			? { readSourceTaskRelationNeighborhood: options.readSourceTaskRelationNeighborhood }
+			: {}),
 		...(options.collectTaskMainSessionHandoverMaterial
 			? { collectTaskMainSessionHandoverMaterial: options.collectTaskMainSessionHandoverMaterial }
 			: {}),
@@ -512,6 +520,9 @@ async function harness(
 			readLocalPersistentKanbanInstanceId: async () => LOCAL_PEER_INSTANCE_ID,
 			...(options.importExploratoryFindings
 				? { importExploratoryFindingsFromPeerInstanceClaim: options.importExploratoryFindings }
+				: {}),
+			...(options.importSourceAssertedRelation
+				? { importSourceEffectiveReferenceRelationAtPeerTaskClaim: options.importSourceAssertedRelation }
 				: {}),
 			...(options.withLocalRepositoryDiscoveryHome
 				? {
@@ -1653,5 +1664,120 @@ describe("认领服务：撤权与创始来源", () => {
 		);
 		expect(activated.sourceTaskCreationOrigin?.readState).toBe("read");
 		expect(h.recordedCreationOriginImports).toEqual([claimId]);
+	});
+});
+
+describe("认领服务：跨实例关系接续（M9）", () => {
+	it("两张卡都认领到本机：来源上已生效的断言在本机重建一次，两条认领都收口", { timeout: 90_000 }, async () => {
+		const importCalls: Parameters<
+			NonNullable<PeerTaskClaimServiceDependencies["importSourceEffectiveReferenceRelationAtPeerTaskClaim"]>
+		>[0][] = [];
+		let sourceWorkspaceIdOfRelation = "";
+		const sourceCardRef = (taskId: string, incarnation: number) => ({
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: sourceWorkspaceIdOfRelation,
+			taskId,
+			taskIncarnationCreatedAtEpochMs: incarnation,
+		});
+		const h = await harness({
+			additionalSourceTaskIds: ["clm02"],
+			readSourceTaskRelationNeighborhood: async (task) => {
+				sourceWorkspaceIdOfRelation = task.workspaceId;
+				const subject = sourceCardRef(SOURCE_TASK_ID, SOURCE_TASK_CREATED_AT);
+				const anchor = sourceCardRef("clm02", SOURCE_TASK_CREATED_AT + 1);
+				const self = sourceCardRef(task.taskId, task.taskIncarnationCreatedAtEpochMs);
+				return {
+					subjectWorkUnit: {
+						workUnitKey: `card:${task.taskId}`,
+						workUnit: self,
+						workUnitDisplayLabel: `task ${task.taskId}`,
+						kanbanBoardCardIdentity: null,
+					},
+					recordedRelations: [],
+					assertedRelations: [
+						{
+							relationId: "asserted-relation-on-source",
+							relationKind: "reference_reuses_produced_outputs_of",
+							relationStatementSubjectWorkUnitRef: subject,
+							relationStatementAnchorWorkUnitRef: anchor,
+							relationAssertionNaturalKey: "source-natural-key",
+							assertionEffectivenessState: "applied_and_effective",
+							assertedRelationStateVersion: 1,
+							relationFirstEstablishedAt: 50,
+							relationLastUpdatedAt: 50,
+							relationAsserterActorKind: "kanban_board_card_work_unit",
+							relationAsserterWorkUnitRef: subject,
+							relationAsserterPolicyIdentityKey: null,
+							relationContributingAgentWorkUnitRefs: [subject],
+							relationAssertionRationaleOneSentence: "复用 clm02 的产物",
+							relationAssertionEvidencePointers: [],
+							assertedRelationKindSpecificAttributes: { reusedOutputSummary: "解析器" },
+							effectiveConfirmableChangeIdForCurrentAssertionState: "change-on-source",
+							effectiveConfirmableChangeDecisionSource: "strategy_requires_no_user_review",
+							effectiveConfirmableChangeAppliedAt: 50,
+							decisionSourcesOfEffectiveAssertion: ["strategy_requires_no_user_review"],
+							reassertingActorKinds: [],
+							revokedAt: null,
+							relationAssertionRevocationReason: null,
+							revokedByActorKind: null,
+						},
+					],
+					neighborWorkUnits: [],
+					secondHopRecordedRelations: [],
+					secondHopNeighborWorkUnits: [],
+					conversationSessionOwnershipConflictDiagnostics: [],
+					renderedNeighborhoodSummaryText: "",
+					hasAnyRelationVisibleByDefault: true,
+					recordedInterWorkUnitRelationProjectionTableVersion: 9,
+					projectedThroughGlobalCommittedEventSequence: 1,
+				};
+			},
+			importSourceAssertedRelation: async (input) => {
+				importCalls.push(input);
+				return importCalls.length === 1
+					? { importOutcome: "imported", relationId: "imported-relation" }
+					: { importOutcome: "already_effective_on_this_instance", relationId: "imported-relation" };
+			},
+		});
+		const claimIds = await h.startClaims([SOURCE_TASK_ID, "clm02"]);
+		expect(claimIds).toHaveLength(2);
+		const settled = await Promise.all(
+			claimIds.map((claimId) =>
+				h.waitForRecord(
+					claimId,
+					(record) => record.phase === "active" && record.sourceAssertedRelationImportSettledAtEpochMs !== null,
+					"激活并处理完来源关系",
+				),
+			),
+		);
+		const [subjectRecord, anchorRecord] = settled;
+		if (!subjectRecord || !anchorRecord) throw new Error("缺认领记录");
+		expect(importCalls.length).toBeGreaterThanOrEqual(1);
+		for (const call of importCalls)
+			expect(call).toMatchObject({
+				subject: {
+					workspaceId: h.targetScope.workspaceId,
+					taskId: subjectRecord.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: subjectRecord.targetTaskIncarnationCreatedAtEpochMs,
+				},
+				anchor: {
+					workspaceId: h.targetScope.workspaceId,
+					taskId: anchorRecord.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: anchorRecord.targetTaskIncarnationCreatedAtEpochMs,
+				},
+				relationKind: "reference_reuses_produced_outputs_of",
+				assertedRelationKindSpecificAttributes: { reusedOutputSummary: "解析器" },
+				importedFromSourceKanbanInstanceAtPeerTaskClaim: {
+					sourcePersistentKanbanInstanceId: SOURCE_PEER_INSTANCE_ID,
+					sourceRelationId: "asserted-relation-on-source",
+					peerTaskClaimIdsOfRelationEndpoints: [subjectRecord.claimId, anchorRecord.claimId],
+				},
+				sourceAsserterWorkUnitClaimedToThisInstance: {
+					taskId: subjectRecord.reservedTargetTaskId,
+				},
+			});
+		expect(settled.flatMap((record) => record.notices).map((notice) => notice.code)).not.toContain(
+			"source_asserted_relations_not_imported",
+		);
 	});
 });

@@ -116,6 +116,7 @@ export async function buildKanbanBoardCardIdentityResolutionCandidates(
 			workspaceId: projection.currentWorkspaceId ?? projection.kanbanBoardCard.workspaceId,
 		};
 		const prompt = readTextField(projection.currentFieldValueSha256ByFieldName.prompt);
+		const continuation = projection.continuedOnOtherKanbanInstanceAfterPeerTaskRelease;
 		return {
 			kanbanBoardCard: card,
 			canonicalKanbanBoardCard: projection.kanbanBoardCard,
@@ -143,14 +144,41 @@ export async function buildKanbanBoardCardIdentityResolutionCandidates(
 			permanentlyRemovedFromBoardAt: projection.permanentlyRemovedFromBoardAt,
 			creationActorKind: projection.creationActor?.kanbanActorKind ?? null,
 			kanbanBoardCardFirstObservationRoute: projection.kanbanBoardCardFirstObservationRoute,
+			continuedOnOtherKanbanInstanceAfterPeerTaskRelease: continuation
+				? {
+						continuedAsKanbanBoardCardOnOtherKanbanInstance:
+							continuation.continuedAsKanbanBoardCardOnOtherKanbanInstance,
+						continuingKanbanInstanceDisplayName: continuation.continuingKanbanInstanceDisplayNameAtRelease,
+						releasedAt: continuation.releasedAt,
+					}
+				: null,
 		};
 	});
+}
+
+// 已迁出的卡在邻居标签里带上接续去向：A 上指向它的关系一眼能看出「已经搬到哪里继续做」。
+function describeContinuationOnOtherKanbanInstance(
+	continuation: NonNullable<
+		KanbanBoardCardIdentityResolutionCandidate["continuedOnOtherKanbanInstanceAfterPeerTaskRelease"]
+	>,
+	options: WorkUnitDisplayEntryBuildingOptions,
+): string {
+	const continuingCard = continuation.continuedAsKanbanBoardCardOnOtherKanbanInstance;
+	const inner = continuingCard.workUnitInOwningKanbanInstanceNamespace;
+	const instanceLabel =
+		resolveOtherKanbanInstanceDisplayName(continuingCard.owningPersistentKanbanInstanceId, options) ??
+		continuation.continuingKanbanInstanceDisplayName ??
+		continuingCard.owningPersistentKanbanInstanceId;
+	const continuingTaskLabel =
+		inner.workUnitType === "kanban_board_card" ? `task ${inner.taskId} [${inner.workspaceId}]` : "a work unit";
+	return ` (moved out; claimed across Kanban instances as ${continuingTaskLabel} on Kanban instance ${instanceLabel})`;
 }
 
 function buildWorkUnitDisplayLabel(
 	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 	kanbanBoardCardIdentity: KanbanBoardCardIdentityResolutionCandidate | null,
 	owningKanbanInstanceDisplayName: string | null,
+	options: WorkUnitDisplayEntryBuildingOptions,
 ): string {
 	switch (workUnit.workUnitType) {
 		case "kanban_unmanaged_standalone_agent_conversation_session":
@@ -170,12 +198,17 @@ function buildWorkUnitDisplayLabel(
 	const title = kanbanBoardCardIdentity?.currentTitle
 		? ` "${truncateWithEllipsis(kanbanBoardCardIdentity.currentTitle.replace(/\s+/gu, " "), DISPLAY_LABEL_TITLE_MAX_LENGTH)}"`
 		: "";
+	const continuation = kanbanBoardCardIdentity?.continuedOnOtherKanbanInstanceAfterPeerTaskRelease;
+	// 接续去向优先于 Done 后缀；已迁出的卡之后在本机被永久删除时，两者都写（墓碑删掉了，接续去向仍有意义）。
+	const continuationSuffix = continuation ? describeContinuationOnOtherKanbanInstance(continuation, options) : "";
 	const statusSuffix =
 		kanbanBoardCardIdentity?.permanentlyRemovedFromBoardAt != null
-			? " (permanently removed)"
-			: kanbanBoardCardIdentity?.lastKnownBoardColumnId === "trash"
-				? " (in Done/trash)"
-				: "";
+			? `${continuationSuffix} (permanently removed)`
+			: continuation
+				? continuationSuffix
+				: kanbanBoardCardIdentity?.lastKnownBoardColumnId === "trash"
+					? " (in Done/trash)"
+					: "";
 	return `task ${workUnit.taskId}${title} [${kanbanBoardCardIdentity?.kanbanBoardCard.workspaceId ?? workUnit.workspaceId}]${statusSuffix}`;
 }
 
@@ -203,7 +236,24 @@ export async function buildWorkUnitDisplayEntries(
 	);
 	return workUnits.map((workUnit) => {
 		const workUnitKey = buildInterWorkUnitRelationWorkUnitKey(workUnit);
-		const kanbanBoardCardIdentity = identityByWorkUnitKey.get(workUnitKey) ?? null;
+		const resolvedKanbanBoardCardIdentity = identityByWorkUnitKey.get(workUnitKey) ?? null;
+		// 接续实例的显示名与标签同口径：先取本机配对记录，取不到用迁出时的快照。
+		const continuation = resolvedKanbanBoardCardIdentity?.continuedOnOtherKanbanInstanceAfterPeerTaskRelease;
+		const kanbanBoardCardIdentity =
+			resolvedKanbanBoardCardIdentity && continuation
+				? {
+						...resolvedKanbanBoardCardIdentity,
+						continuedOnOtherKanbanInstanceAfterPeerTaskRelease: {
+							...continuation,
+							continuingKanbanInstanceDisplayName:
+								resolveOtherKanbanInstanceDisplayName(
+									continuation.continuedAsKanbanBoardCardOnOtherKanbanInstance
+										.owningPersistentKanbanInstanceId,
+									options,
+								) ?? continuation.continuingKanbanInstanceDisplayName,
+						},
+					}
+				: resolvedKanbanBoardCardIdentity;
 		const owningKanbanInstanceDisplayName =
 			workUnit.workUnitType === "kanban_work_unit_on_other_kanban_instance"
 				? resolveOtherKanbanInstanceDisplayName(workUnit.owningPersistentKanbanInstanceId, options)
@@ -215,6 +265,7 @@ export async function buildWorkUnitDisplayEntries(
 				workUnit,
 				kanbanBoardCardIdentity,
 				owningKanbanInstanceDisplayName,
+				options,
 			),
 			kanbanBoardCardIdentity,
 			...(workUnit.workUnitType === "kanban_work_unit_on_other_kanban_instance"

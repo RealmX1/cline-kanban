@@ -114,6 +114,21 @@ function buildPendingRelationDetailsForm(
 	};
 }
 
+// ad16b M9：认领导入的关系，断言方没有认领到本机时按来源上的断言方类别标注。
+function describeAsserterKindOfModelingPreviewRelation(
+	assertedRelation: Pick<
+		AssertedInterWorkUnitRelation,
+		"relationAsserterWorkUnitRef" | "importedFromSourceKanbanInstanceAtPeerTaskClaim"
+	>,
+): string {
+	if (assertedRelation.relationAsserterWorkUnitRef) return " · agent 声明";
+	const importedFrom = assertedRelation.importedFromSourceKanbanInstanceAtPeerTaskClaim;
+	if (!importedFrom) return " · 人工声明";
+	return importedFrom.sourceRelationAsserterActorKind === "kanban_web_ui_user_gesture_with_verified_page_load_nonce"
+		? " · 人工声明（来源设备）"
+		: " · agent 声明（来源设备）";
+}
+
 export function ReferenceRelationModelingEditor({
 	controller,
 	workspaceId,
@@ -948,9 +963,7 @@ export function ReferenceRelationModelingEditor({
 											<p className="mt-1 text-text-secondary">
 												{RELATION_PREVIEW_STATE_LABELS[relation.relationPresentationState]}
 												{relation.assertedRelation
-													? relation.assertedRelation.relationAsserterWorkUnitRef
-														? " · agent 声明"
-														: " · 人工声明"
+													? describeAsserterKindOfModelingPreviewRelation(relation.assertedRelation)
 													: relation.relationPresentationState === "saved"
 														? " · 系统记录，只读"
 														: ""}

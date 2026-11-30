@@ -63,6 +63,11 @@ export type WorkUnitRelationNeighborPresentation =
 			isNeighborKanbanBoardCardInCurrentKanbanProject: boolean;
 			neighborKanbanBoardCardPresenceOnBoardStatus: NeighborKanbanBoardCardPresenceOnBoardStatus;
 			neighborKanbanBoardCardOpenInProjectAvailability: NeighborKanbanBoardCardOpenInProjectAvailability;
+			// ad16b M9：这张卡已迁到另一台实例，由那边的这张卡接续（旧 runtime 不给）。
+			neighborKanbanBoardCardContinuedOnOtherKanbanInstance?: {
+				continuingKanbanInstanceDisplayName: string;
+				continuingTaskId: string | null;
+			} | null;
 	  }
 	| {
 			neighborWorkUnitType: "kanban_unmanaged_standalone_agent_conversation_session";
@@ -157,6 +162,26 @@ function readLastPathSegmentOfRepositoryPath(workspaceRepositoryPath: string | n
 	}
 	const pathSegments = workspaceRepositoryPath.split(/[\\/]+/u).filter((segment) => segment.length > 0);
 	return pathSegments[pathSegments.length - 1] ?? null;
+}
+
+function describeNeighborContinuationOnOtherKanbanInstance(
+	continuation: NonNullable<
+		WorkUnitDisplayEntry["kanbanBoardCardIdentity"]
+	>["continuedOnOtherKanbanInstanceAfterPeerTaskRelease"],
+): NonNullable<
+	Extract<
+		WorkUnitRelationNeighborPresentation,
+		{ neighborWorkUnitType: "kanban_board_card" }
+	>["neighborKanbanBoardCardContinuedOnOtherKanbanInstance"]
+> | null {
+	if (!continuation) return null;
+	const continuingCard = continuation.continuedAsKanbanBoardCardOnOtherKanbanInstance;
+	const inner = continuingCard.workUnitInOwningKanbanInstanceNamespace;
+	return {
+		continuingKanbanInstanceDisplayName:
+			continuation.continuingKanbanInstanceDisplayName ?? continuingCard.owningPersistentKanbanInstanceId,
+		continuingTaskId: inner.workUnitType === "kanban_board_card" ? inner.taskId : null,
+	};
 }
 
 function resolveNeighborKanbanBoardCardPresenceOnBoardStatus(
@@ -299,6 +324,9 @@ export function buildWorkUnitRelationNeighborPresentation(input: {
 			neighborKanbanBoardCardPresenceOnBoardStatus,
 			knownKanbanProjectByWorkspaceId: input.knownKanbanProjectByWorkspaceId,
 		}),
+		neighborKanbanBoardCardContinuedOnOtherKanbanInstance: describeNeighborContinuationOnOtherKanbanInstance(
+			kanbanBoardCardIdentity?.continuedOnOtherKanbanInstanceAfterPeerTaskRelease ?? null,
+		),
 	};
 }
 

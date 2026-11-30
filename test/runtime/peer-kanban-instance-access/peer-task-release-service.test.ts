@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeBoardCard } from "../../../src/core/api-contract";
 import type { PeerTaskReleaseStatus } from "../../../src/core/peer-task-claim-protocol-contract";
 import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import type { TaskContinuationOnOtherKanbanInstanceAfterPeerTaskRelease } from "../../../src/inter-work-unit-relation-ledger/task-continued-on-other-kanban-instance-after-peer-task-release-event-recording";
 import { peerTaskReleaseFrozenWorktreeIndexPathFor } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-material-store";
 import {
 	createPeerTaskReleaseService,
@@ -107,16 +108,26 @@ async function scenario(
 		await writeFile(join(worktreePath, "untracked.txt"), "未跟踪\n");
 	}
 	let nowEpochMs = 10_000;
-	const service = createPeerTaskReleaseService({
-		listTaskSessionSummariesLiveInRuntimeProcessMemory: () => [],
-		stopTaskConversationSession: async () => ({ error: null }),
-		resolveWorkspacePathById: async () => repository.repositoryPath,
-		broadcastRuntimeWorkspaceStateUpdated: () => undefined,
-		warn: () => undefined,
-		freezePollIntervalMs: 10,
-		now: () => nowEpochMs,
-		...(options.leaseDurationMs ? { leaseDurationMs: options.leaseDurationMs } : {}),
-	});
+	// M9：「由另一实例接续」的账本事件不进真实账本，记在这里，由用例决定何时报「已写进账本」。
+	const continuationRecordings: Array<{
+		input: TaskContinuationOnOtherKanbanInstanceAfterPeerTaskRelease;
+		onRecorded: () => Promise<void>;
+	}> = [];
+	const createService = () =>
+		createPeerTaskReleaseService({
+			listTaskSessionSummariesLiveInRuntimeProcessMemory: () => [],
+			stopTaskConversationSession: async () => ({ error: null }),
+			resolveWorkspacePathById: async () => repository.repositoryPath,
+			broadcastRuntimeWorkspaceStateUpdated: () => undefined,
+			warn: () => undefined,
+			freezePollIntervalMs: 10,
+			now: () => nowEpochMs,
+			recordTaskContinuationOnOtherKanbanInstance: (input, onRecorded) => {
+				continuationRecordings.push({ input, onRecorded });
+			},
+			...(options.leaseDurationMs ? { leaseDurationMs: options.leaseDurationMs } : {}),
+		});
+	const service = createService();
 	const sourceTask = { workspaceId: scope.workspaceId, taskId, taskIncarnationCreatedAtEpochMs: createdAt };
 	const readCard = async () =>
 		(await loadWorkspaceBoardById(scope.workspaceId)).columns
@@ -143,6 +154,8 @@ async function scenario(
 	return {
 		scope,
 		service,
+		createService,
+		continuationRecordings,
 		sourceTask,
 		worktreePath,
 		repositoryPath: repository.repositoryPath,
@@ -307,6 +320,66 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 		expect(again.outcome).toBe("released");
 		expect((await service.cancelAsOwningUser(scope, claimId)).outcome).toBe("already_released");
 		await service.close();
+	});
+
+	it("released 之后记「由另一实例接续」：指向认领方的卡，写进账本后打标记；没写上的由重发 commit、认领方确认与启动恢复补记", async () => {
+		const { scope, service, createService, continuationRecordings, sourceTask, waitForPhase, evidenceOf } =
+			await scenario();
+		const claimId = randomUUID();
+		await service.request(scope, originOf("grant-1"), {
+			items: [{ claimId, sourceTask, busyStrategy: "interrupt" }],
+			prerequisiteHaveCommits: [],
+		});
+		const evidence = evidenceOf(await waitForPhase("grant-1", claimId, "frozen"));
+		expect(continuationRecordings).toHaveLength(0);
+		const claimedTaskOnPeerInstance = { workspaceId: "target", taskId: "tgt01", taskIncarnationCreatedAtEpochMs: 5 };
+		expect(
+			(
+				await service.commit(scope, originOf("grant-1"), {
+					claimId,
+					readbackEvidence: evidence,
+					claimedTaskOnPeerInstance,
+				})
+			).outcome,
+		).toBe("released");
+		expect(continuationRecordings.map((recording) => recording.input)).toEqual([
+			{
+				grantId: "grant-1",
+				peerTaskClaimId: claimId,
+				subjectKanbanBoardCard: { workUnitType: "kanban_board_card", ...sourceTask },
+				continuingPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+				continuingKanbanInstanceDisplayName: "M2",
+				continuedAsTaskOnContinuingKanbanInstance: claimedTaskOnPeerInstance,
+				releasedAtEpochMs: 10_000,
+			},
+		]);
+		// 账本还没确认写上：重发 commit 拿到同样的 released，也补记一次（账本按幂等键去重）。
+		await service.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidence,
+			claimedTaskOnPeerInstance,
+		});
+		expect(continuationRecordings).toHaveLength(2);
+		// 认领方确认时同样补记。
+		await service.acknowledge(scope, originOf("grant-1"), claimId);
+		expect(continuationRecordings).toHaveLength(3);
+		await service.close();
+		// 启动恢复再写一次；打上标记之后，重发 commit、再次确认、启动恢复都不再写。
+		const restarted = createService();
+		await restarted.recoverPending();
+		expect(continuationRecordings).toHaveLength(4);
+		await continuationRecordings[3]?.onRecorded();
+		await restarted.commit(scope, originOf("grant-1"), {
+			claimId,
+			readbackEvidence: evidence,
+			claimedTaskOnPeerInstance,
+		});
+		await restarted.acknowledge(scope, originOf("grant-1"), claimId);
+		await restarted.close();
+		const restartedAgain = createService();
+		await restartedAgain.recoverPending();
+		expect(continuationRecordings).toHaveLength(4);
+		await restartedAgain.close();
 	});
 
 	it("冻结之后来源工作树被改动：提交时中止并解除围栏", async () => {

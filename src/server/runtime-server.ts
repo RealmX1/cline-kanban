@@ -1692,6 +1692,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				},
 			}),
 	});
+	const workUnitRelationAssertionWriteApi = createWorkUnitRelationAssertionWriteApi({
+		readRecordedInterWorkUnitRelationProjection:
+			readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
+		runInterWorkUnitRelationLedgerClientOperation:
+			runInterWorkUnitRelationLedgerClientOperationOfActiveKanbanRuntimeLiveCapture,
+		getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+	});
 	const peerTaskClaimApi = createPeerTaskClaimService({
 		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
 			deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath),
@@ -1712,6 +1719,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		// findings 只能经 exploratory-api 的写点写入（第七个写点：跨实例认领导入）。
 		importExploratoryFindingsFromPeerInstanceClaim: (workspaceId, input) =>
 			exploratoryApi.importFindingsFromPeerInstanceClaim(workspaceId, input),
+		// 来源上已生效、两端都认领到本机的断言型关系经认领导入写入方路径（确认矩阵 M29）重建。
+		importSourceEffectiveReferenceRelationAtPeerTaskClaim: (input) =>
+			workUnitRelationAssertionWriteApi.importSourceEffectiveReferenceRelationAtPeerTaskClaim(input),
 	});
 	const taskMainSessionHandoverApi = createTaskMainSessionHandoverCoordinator({
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,
@@ -1733,13 +1743,6 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		findSession: findRuntimeSessionSummary,
 		listSessions: listProjectRuntimeSessionSummaries,
 		broadcastState: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
-	});
-	const workUnitRelationAssertionWriteApi = createWorkUnitRelationAssertionWriteApi({
-		readRecordedInterWorkUnitRelationProjection:
-			readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
-		runInterWorkUnitRelationLedgerClientOperation:
-			runInterWorkUnitRelationLedgerClientOperationOfActiveKanbanRuntimeLiveCapture,
-		getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 	});
 	const taskIndexingSupportApi = createTaskIndexingSupportRuntimeService({
 		listLiveSessionSummaries: listProjectRuntimeSessionSummaries,

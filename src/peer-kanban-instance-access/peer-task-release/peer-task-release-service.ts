@@ -30,6 +30,7 @@ import { resolveMainTaskConversationSessionId } from "../../core/task-main-conve
 import { buildTaskCardDetailUserShellTerminalSessionTaskId } from "../../core/user-shell-terminal-session-task-id";
 import type { GetRelationNeighborhoodSummaryResponse } from "../../core/work-unit-relation-read-api-contract";
 import type { PeerKanbanInstanceRequestOrigin } from "../../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { recordTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseWithoutBlocking } from "../../inter-work-unit-relation-ledger/task-continued-on-other-kanban-instance-after-peer-task-release-event-recording";
 import { readAgentRaisedPendingUserDecisions } from "../../state/agent-raised-pending-user-decision-store";
 import { writeTaskCardPeerInstanceOwnershipTransfer } from "../../state/task-peer-instance-ownership-transfer-card-writes";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
@@ -150,6 +151,8 @@ export interface PeerTaskReleaseServiceDependencies {
 	collectTaskMainSessionHandoverMaterial?: CollectTaskMainSessionHandoverMaterialForPeerTaskFallback;
 	// 测试注入：同一批的卡等兄弟采集完、共用一个 bundle 的最长等待（缺省 60 秒）。
 	releaseBatchBarrierTimeoutMs?: number;
+	// 测试注入：写「由另一实例接续」账本事件（缺省写进本 runtime 激活的 live 捕获）。
+	recordTaskContinuationOnOtherKanbanInstance?: typeof recordTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseWithoutBlocking;
 }
 
 export class PeerTaskReleaseRequestRejectedError extends Error {}
@@ -1386,6 +1389,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					manifest: null,
 					manifestSha256: null,
 					claimedTaskOnPeerInstance: null,
+					continuationLedgerEventRecordedAtEpochMs: null,
 				};
 				// 记录先落盘、再设围栏：两步之间中断时，启动恢复按记录补上围栏（B 的重试拿到的也是这条记录）。
 				const withRecord = withReplacedPeerTaskReleaseRecord(current, record);
@@ -1525,6 +1529,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			);
 		};
 		let abortAfterLock: { message: string } | null = null;
+		let releasedRecordForContinuationEvent: PeerTaskReleaseRecord | null = null;
 		const response = await withTaskClosureLifecycleLocks(scope.workspaceId, [record.sourceTask.taskId], async () =>
 			peerTaskReleaseJournalStoreFor(scope.workspaceId).mutate<PeerTaskReleaseCommitResponse>(async (current) => {
 				const latest = current.releases.find((candidate) => candidate.releaseKey === releaseKey);
@@ -1537,7 +1542,9 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 							status: { found: false, claimId: input.claimId },
 						},
 					};
-				if (latest.phase === "released")
+				if (latest.phase === "released") {
+					// 重发的 commit：上次锁外补记「由另一实例接续」可能失败了，这里再补一次（已记过的直接跳过）。
+					if (evidenceMatches(latest)) releasedRecordForContinuationEvent = latest;
 					return {
 						document: null,
 						result: evidenceMatches(latest)
@@ -1548,6 +1555,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 									status: projectPeerTaskReleaseStatus(latest),
 								},
 					};
+				}
 				if (latest.phase === "aborted")
 					return {
 						document: null,
@@ -1648,12 +1656,15 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 						`[peer-task-release] 已迁出但写卡失败，启动恢复会补上 key=${releaseKey} ${error instanceof Error ? error.message : String(error)}`,
 					),
 				);
+				releasedRecordForContinuationEvent = released;
 				return {
 					document: null,
 					result: { outcome: "released", message: null, status: projectPeerTaskReleaseStatus(released) },
 				};
 			}),
 		);
+		if (releasedRecordForContinuationEvent)
+			recordContinuationOnOtherKanbanInstance(scope, releasedRecordForContinuationEvent);
 		if (abortAfterLock) {
 			const aborted = await abortOpenRelease(
 				scope,
@@ -1684,6 +1695,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		);
 		// 认领方确认之后材料副本（bundle、快照）不再需要；工作树、refs 与原生转录随墓碑卡保留。
 		if (record?.acknowledgedAtEpochMs) await removePeerTaskReleaseMaterial(claimId).catch(() => undefined);
+		// 「由另一实例接续」还没记上时（账本当时不可用）趁确认再补一次。
+		if (record?.phase === "released") recordContinuationOnOtherKanbanInstance(scope, record);
 		return { status: record ? projectPeerTaskReleaseStatus(record) : ({ found: false, claimId } as const) };
 	};
 
@@ -1753,6 +1766,51 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		return { releasedButUnacknowledged: unacknowledged };
 	};
 
+	// ── 关系账本：由另一实例接续（M9）──────────────────────────────────────────────────
+
+	// released 之后（后台、不阻塞）写进本机账本，写上后在记录上打标记；没打上的由启动恢复再写一次。
+	const recordContinuationOnOtherKanbanInstance = (
+		scope: PeerTaskReleaseWorkspaceScope,
+		record: PeerTaskReleaseRecord,
+	) => {
+		const claimedTask = record.claimedTaskOnPeerInstance;
+		if (record.phase !== "released" || !claimedTask || record.continuationLedgerEventRecordedAtEpochMs !== null)
+			return;
+		(
+			deps.recordTaskContinuationOnOtherKanbanInstance ??
+			recordTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseWithoutBlocking
+		)(
+			{
+				grantId: record.grantId,
+				peerTaskClaimId: record.claimId,
+				subjectKanbanBoardCard: {
+					workUnitType: "kanban_board_card",
+					workspaceId: scope.workspaceId,
+					taskId: record.sourceTask.taskId,
+					taskIncarnationCreatedAtEpochMs: record.sourceTask.taskIncarnationCreatedAtEpochMs,
+				},
+				continuingPersistentKanbanInstanceId: record.claimingPeerInstance.persistentKanbanInstanceId,
+				continuingKanbanInstanceDisplayName: record.claimingPeerInstance.displayName,
+				continuedAsTaskOnContinuingKanbanInstance: claimedTask,
+				releasedAtEpochMs: record.releasedAtEpochMs ?? record.updatedAtEpochMs,
+			},
+			async () => {
+				await peerTaskReleaseJournalStoreFor(scope.workspaceId).mutate(async (current) => {
+					const latest = current.releases.find((candidate) => candidate.releaseKey === record.releaseKey);
+					if (!latest || latest.continuationLedgerEventRecordedAtEpochMs !== null)
+						return { document: null, result: undefined };
+					return {
+						document: withReplacedPeerTaskReleaseRecord(current, {
+							...latest,
+							continuationLedgerEventRecordedAtEpochMs: now(),
+						}),
+						result: undefined,
+					};
+				});
+			},
+		);
+	};
+
 	// ── 启动恢复与租约 ──────────────────────────────────────────────────────────────
 
 	const reconcileCardWithRecord = async (scope: PeerTaskReleaseWorkspaceScope, record: PeerTaskReleaseRecord) => {
@@ -1809,6 +1867,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 						continue;
 					}
 					await reconcileCardWithRecord(scope, record);
+					recordContinuationOnOtherKanbanInstance(scope, record);
 					touchLease(workspaceId, record);
 					if (record.phase === "requested") startFreezeJob(scope, record.releaseKey);
 				} catch (error) {

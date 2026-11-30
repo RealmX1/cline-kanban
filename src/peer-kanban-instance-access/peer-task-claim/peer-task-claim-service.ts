@@ -73,6 +73,7 @@ import {
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../../state/workspace-task-execution-fence-registries";
 import { withTaskClosureLifecycleLocks } from "../../task-closure/task-closure-operation-store";
 import type { RuntimeAppRouter } from "../../trpc/app-router";
+import type { PeerInstanceClaimImportOfSourceEffectiveReferenceRelationWritePort } from "../../trpc/work-unit-relation-assertion-write-api";
 import { runGit } from "../../workspace/git-utils";
 import {
 	fetchVerifiedGitBundleIntoRefNamespace,
@@ -139,6 +140,7 @@ import {
 	removePeerTaskClaimMaterial,
 	writePeerTaskClaimSourceRelationNeighborhoodSnapshot,
 } from "./peer-task-claim-record-store";
+import { createPeerTaskClaimSourceAssertedRelationImporter } from "./peer-task-claim-source-asserted-relation-import";
 import {
 	matchDiscoveredRepositoriesAgainstSourceRepository,
 	type PeerTaskClaimLocalRepositoryScanResult,
@@ -245,6 +247,11 @@ export interface PeerTaskClaimServiceDependencies {
 	// 在本机找来源仓库的副本（目标项目候选）：搜索根按这个 home 与平台推（测试注入隔离目录）。
 	localRepositoryDiscoveryHomeDirectoryPath?: () => string;
 	localRepositoryDiscoveryPlatform?: NodeJS.Platform;
+	// M9：来源上已生效、两端都认领到本机的断言型关系经关系账本的认领导入写入方路径（M29）重建，由 runtime 注入；
+	// 缺省不导入（来源关系只在快照里显示）。
+	importSourceEffectiveReferenceRelationAtPeerTaskClaim?: PeerInstanceClaimImportOfSourceEffectiveReferenceRelationWritePort["importSourceEffectiveReferenceRelationAtPeerTaskClaim"];
+	// 测试注入：导入暂时失败后的重试间隔（缺省 60 秒）。
+	sourceAssertedRelationImportRetryDelayMs?: number;
 }
 
 export class PeerTaskClaimRequestError extends Error {}
@@ -407,6 +414,45 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			const next = { ...current, ...patch(current), updatedAtEpochMs: now() };
 			return { next, result: next };
 		});
+
+	const sourceAssertedRelationImporter = createPeerTaskClaimSourceAssertedRelationImporter({
+		importRelation: deps.importSourceEffectiveReferenceRelationAtPeerTaskClaim,
+		listClaimRecords: listPeerTaskClaimRecords,
+		// 内容读不懂（截断、旧版本写的形状）当作没有快照；其余 I/O 失败抛出，由导入器稍后重试。
+		readSourceRelationNeighborhoodSnapshot: async (claimId) => {
+			try {
+				return await readPeerTaskClaimSourceRelationNeighborhoodSnapshot(claimId);
+			} catch (error) {
+				if (error instanceof SyntaxError || (error instanceof Error && error.name === "ZodError")) {
+					deps.warn(`[peer-task-claim] 来源关系快照读不懂，按没有快照处理 claim=${claimId} ${error.message}`);
+					return null;
+				}
+				throw error;
+			}
+		},
+		listLocalWorkspaceIds: async () =>
+			(await listWorkspaceIndexEntries({ requireCompleteRead: true })).map((entry) => entry.workspaceId),
+		loadBoardCards: async (workspaceId) =>
+			(await loadWorkspaceBoardById(workspaceId)).columns.flatMap((column) => column.cards),
+		markClaimRecordSettled: async (claimId, notImportedRelationDescriptions) => {
+			await update(claimId, (latest) => ({
+				sourceAssertedRelationImportSettledAtEpochMs: now(),
+				...(notImportedRelationDescriptions.length > 0
+					? {
+							notices: [
+								...latest.notices,
+								{
+									code: "source_asserted_relations_not_imported",
+									message: `来源实例上的 ${notImportedRelationDescriptions.length} 条关系没能在本机重建：${notImportedRelationDescriptions.join("；")}`,
+								},
+							],
+						}
+					: {}),
+			}));
+		},
+		warn: deps.warn,
+		retryDelayAfterTransientFailureMs: deps.sourceAssertedRelationImportRetryDelayMs,
+	});
 
 	const broadcastTarget = (record: PeerTaskClaimRecord) => {
 		void Promise.resolve(
@@ -1582,6 +1628,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		broadcastTarget(record);
 		await removePeerTaskClaimMaterial(record.claimId).catch(() => undefined);
 		if (activated) await settleCreationOriginImport(activated).catch(() => undefined);
+		// 来源上两端都已认领到本机的断言型关系：后台重建，不阻塞激活与确认。
+		if (activated)
+			void sourceAssertedRelationImporter.schedule(activated.sourcePeerInstance.persistentKanbanInstanceId);
 		if (activated) await acknowledgeSource(activated);
 	};
 
@@ -1782,6 +1831,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		broadcastTarget(record);
 		// 确认只是让来源可以清理材料副本：不等它，没确认上的由启动恢复再发（卡不在时不发，见 acknowledgeSource）。
 		if (upgraded) void acknowledgeSource(upgraded);
+		if (upgraded)
+			void sourceAssertedRelationImporter.schedule(upgraded.sourcePeerInstance.persistentKanbanInstanceId);
 		return null;
 	};
 
@@ -2989,6 +3040,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 						sourceTaskCreationOrigin: null,
 						creationOriginImportEventRecordedAtEpochMs: null,
 						copyReconciliation: null,
+						sourceAssertedRelationImportSettledAtEpochMs: null,
 					};
 					// 第一次发送之前先落盘 claimId 与预留的任务号。
 					await mutatePeerTaskClaimRecord(claimId, () => ({ next: record, result: undefined }));
@@ -3286,7 +3338,10 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	};
 
 	const recoverPending = async () => {
+		const sourceInstanceIdsWithUnsettledRelationImport = new Set<string>();
 		for (const record of await listPeerTaskClaimRecords()) {
+			if (record.phase === "active" && record.sourceAssertedRelationImportSettledAtEpochMs === null)
+				sourceInstanceIdsWithUnsettledRelationImport.add(record.sourcePeerInstance.persistentKanbanInstanceId);
 			if (peerTaskClaimRecordNeedsJob(record)) startJob(record.claimId);
 			if (isPeerTaskClaimRecordSettled(record)) {
 				if (record.phase === "active" || record.phase === "copied_as_independent_task")
@@ -3295,6 +3350,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					void acknowledgeSource(record);
 			}
 		}
+		for (const sourcePersistentKanbanInstanceId of sourceInstanceIdsWithUnsettledRelationImport)
+			void sourceAssertedRelationImporter.schedule(sourcePersistentKanbanInstanceId);
 	};
 
 	const startRecovery = () => {
@@ -3316,6 +3373,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		resumeTimersByClaimId.clear();
 		stopListeningForRevocations?.();
 		await Promise.allSettled([...jobsByClaimId.values()]);
+		await sourceAssertedRelationImporter.close();
 	};
 
 	return {

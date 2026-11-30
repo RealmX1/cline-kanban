@@ -53,6 +53,8 @@ export const peerTaskReleaseRecordSchema = z.object({
 	manifest: peerTaskReleaseMaterialManifestSchema.nullable(),
 	manifestSha256: z.string().nullable(),
 	claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema.nullable(),
+	// M9：「由另一实例接续」已写进本机关系账本的时间；没写上的由启动恢复再写（幂等键去重）。旧记录没有。
+	continuationLedgerEventRecordedAtEpochMs: z.number().int().nonnegative().nullable().default(null),
 });
 export type PeerTaskReleaseRecord = z.infer<typeof peerTaskReleaseRecordSchema>;
 
@@ -117,9 +119,13 @@ export function withReplacedPeerTaskReleaseRecord(
 	record: PeerTaskReleaseRecord,
 ): PeerTaskReleaseJournal {
 	const others = current.releases.filter((existing) => existing.releaseKey !== record.releaseKey);
+	// 已迁出的记录还要等「由另一实例接续」记进账本才能裁剪：启动恢复靠这条记录补记。
 	const prunable = others.filter(
 		(existing) =>
-			existing.phase === "aborted" || (existing.phase === "released" && existing.acknowledgedAtEpochMs !== null),
+			existing.phase === "aborted" ||
+			(existing.phase === "released" &&
+				existing.acknowledgedAtEpochMs !== null &&
+				(existing.continuationLedgerEventRecordedAtEpochMs !== null || !existing.claimedTaskOnPeerInstance)),
 	);
 	const overflow = prunable.length - MAXIMUM_RETAINED_SETTLED_RELEASE_RECORDS;
 	const dropped =
