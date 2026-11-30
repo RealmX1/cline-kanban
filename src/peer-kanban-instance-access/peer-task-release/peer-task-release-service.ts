@@ -30,6 +30,7 @@ import { resolveMainTaskConversationSessionId } from "../../core/task-main-conve
 import { buildTaskCardDetailUserShellTerminalSessionTaskId } from "../../core/user-shell-terminal-session-task-id";
 import type { GetRelationNeighborhoodSummaryResponse } from "../../core/work-unit-relation-read-api-contract";
 import type { PeerKanbanInstanceRequestOrigin } from "../../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import { recordTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseWithoutBlocking } from "../../inter-work-unit-relation-ledger/task-continued-on-other-kanban-instance-after-peer-task-release-event-recording";
 import { readAgentRaisedPendingUserDecisions } from "../../state/agent-raised-pending-user-decision-store";
 import { writeTaskCardPeerInstanceOwnershipTransfer } from "../../state/task-peer-instance-ownership-transfer-card-writes";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
@@ -51,6 +52,11 @@ import { getTaskWorkspacePathInfo } from "../../workspace/task-worktree";
 import { listIssuedPeerKanbanInstanceAccessGrants } from "../issued-peer-kanban-instance-access-grant-store";
 import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
 import {
+	exportPeerTaskClaudeFileHistoryArchive,
+	MAXIMUM_PEER_TASK_CLAUDE_FILE_HISTORY_BYTES,
+	PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
+} from "../peer-task-native-conversation/peer-task-claude-file-history-transfer";
+import {
 	type CollectTaskMainSessionHandoverMaterialForPeerTaskFallback,
 	collectPeerTaskMainSessionFallbackHandoverMaterial,
 	MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
@@ -58,7 +64,12 @@ import {
 import {
 	exportPeerTaskNativeConversationArchive,
 	forecastPeerTaskSessionContinuation,
+	listClaudeSourceConversationTranscriptFilePaths,
 } from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
+import {
+	exportPeerTaskTurnCheckpointBundle,
+	PEER_TASK_TURN_CHECKPOINTS_MATERIAL_LABEL,
+} from "../peer-task-native-conversation/peer-task-turn-checkpoint-transfer";
 import {
 	exportPeerTaskSideStoreArchive,
 	type PeerTaskSideStoreTransfer,
@@ -84,6 +95,7 @@ import {
 	ensurePeerTaskReleaseMaterialDirectory,
 	hashPeerTaskReleaseMaterialFile,
 	linkPeerTaskReleaseMaterialFileIntoClaim,
+	peerTaskReleaseFrozenWorktreeIndexPathFor,
 	peerTaskReleaseMaterialScratchPathFor,
 	readPeerTaskReleaseMaterialChunk,
 	removePeerTaskReleaseBatchScratchFile,
@@ -139,6 +151,8 @@ export interface PeerTaskReleaseServiceDependencies {
 	collectTaskMainSessionHandoverMaterial?: CollectTaskMainSessionHandoverMaterialForPeerTaskFallback;
 	// 测试注入：同一批的卡等兄弟采集完、共用一个 bundle 的最长等待（缺省 60 秒）。
 	releaseBatchBarrierTimeoutMs?: number;
+	// 测试注入：写「由另一实例接续」账本事件（缺省写进本 runtime 激活的 live 捕获）。
+	recordTaskContinuationOnOtherKanbanInstance?: typeof recordTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseWithoutBlocking;
 }
 
 export class PeerTaskReleaseRequestRejectedError extends Error {}
@@ -158,10 +172,12 @@ function findCardWithColumn(
 	return null;
 }
 
-function stripCredentialsFromRemoteUrl(url: string): string {
+// http(s) 的用户名常是令牌（https://<token>@host），连同口令一起去掉；ssh 等协议的用户名是登录账号（ssh://git@host），
+// 不是凭据，去掉它认领方克隆时会以本机默认用户名登录而认证失败——只去口令。
+export function stripCredentialsFromRemoteUrl(url: string): string {
 	try {
 		const parsed = new URL(url);
-		parsed.username = "";
+		if (parsed.protocol === "http:" || parsed.protocol === "https:") parsed.username = "";
 		parsed.password = "";
 		return parsed.toString();
 	} catch {
@@ -948,6 +964,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				worktreePath: pathInfo.path,
 				refNamespace: ["task-peer-releases", record.claimId, record.sourceTask.taskId],
 				commitTimestampEpochSeconds: Math.floor(record.requestedAtEpochMs / 1000),
+				retainedFrozenWorktreeIndexPath: peerTaskReleaseFrozenWorktreeIndexPathFor(record.claimId),
 			});
 			// 同一批的卡共用一个 bundle（共享历史只传一次）；批屏障超时之后才采集完的卡、或不在批里的卡各自打一个。
 			const shared = record.batchId ? await joinReleaseBatchSharedBundle(scope, record, capture.refNames) : null;
@@ -1067,6 +1084,87 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				});
 			} finally {
 				await rm(scratchDirectoryPath, { recursive: true, force: true }).catch(() => undefined);
+			}
+		}
+		// 会话的辅助历史：Claude 的文件备份（/rewind 恢复文件用）与 turn checkpoint（上一轮的改动、findings 的轮次锚）。
+		// 都装在 side_store_snapshot 里、用新标签：旧版认领方不认这两个标签，直接忽略。排在原生对话与附属存储之后，
+		// 共用体量上限：超出时只是这一项不带，不挤掉续接必需的材料。
+		const claudeSessionsWithTranscript = sessionSummaries.flatMap((summary) =>
+			summary.agentId === "claude" &&
+			summary.agentNativeConversationSessionIdentity &&
+			blobs.some((blob) => blob.kind === "native_conversation_archive" && blob.label === summary.taskId)
+				? [summary.agentNativeConversationSessionIdentity]
+				: [],
+		);
+		if (claudeSessionsWithTranscript.length) {
+			const archivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "claude-file-history");
+			try {
+				const sessions = [];
+				for (const identity of claudeSessionsWithTranscript)
+					sessions.push({
+						nativeSessionId: identity.nativeSessionId,
+						// 只带工作树内文件的备份：按转录里的条目筛。
+						transcriptFilePaths: await listClaudeSourceConversationTranscriptFilePaths({
+							nativeSessionId: identity.nativeSessionId,
+							transcriptPath: identity.transcriptPath,
+							worktreePath: pathInfo.path,
+						}),
+					});
+				const exported = await exportPeerTaskClaudeFileHistoryArchive({
+					sessions,
+					outputPath: archivePath,
+					// 剩余体量不够时在导出途中就停，不先写出整份再判超限。
+					maximumBytes: Math.max(0, Math.min(MAXIMUM_PEER_TASK_CLAUDE_FILE_HISTORY_BYTES, remainingTransferBytes)),
+				});
+				if (exported) {
+					if (exported.byteLength > remainingTransferBytes)
+						throw new Error(
+							`${Math.ceil(exported.byteLength / 1024 / 1024)} MiB，加上已打包的内容超出每任务 ${Math.floor(maximumTransferBytes / 1024 / 1024)} MiB 的上限。`,
+						);
+					remainingTransferBytes -= exported.byteLength;
+					const adopted = await adoptPeerTaskReleaseMaterialFile(record.claimId, archivePath);
+					blobs.push({
+						...adopted,
+						kind: "side_store_snapshot",
+						label: PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
+					});
+				}
+			} catch (error) {
+				await rm(archivePath, { force: true }).catch(() => undefined);
+				sideStoreNotices.push({
+					code: "claude_file_history_not_transferred",
+					message: `Claude 的文件备份没能随材料带上（本机 /rewind 只能回退对话、恢复不了迁移之前的文件）：${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+		}
+		if (git) {
+			const bundlePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "turn-checkpoints-bundle");
+			try {
+				const exported = await exportPeerTaskTurnCheckpointBundle({
+					repoPath: scope.workspacePath,
+					taskConversationSessionIds: [...sessionIds],
+					headCommit: git.headCommit,
+					bundlePath,
+				});
+				if (exported) {
+					if (exported.byteLength > remainingTransferBytes)
+						throw new Error(
+							`${Math.ceil(exported.byteLength / 1024 / 1024)} MiB，加上已打包的内容超出每任务 ${Math.floor(maximumTransferBytes / 1024 / 1024)} MiB 的上限。`,
+						);
+					remainingTransferBytes -= exported.byteLength;
+					const adopted = await adoptPeerTaskReleaseMaterialFile(record.claimId, bundlePath);
+					blobs.push({
+						...adopted,
+						kind: "side_store_snapshot",
+						label: PEER_TASK_TURN_CHECKPOINTS_MATERIAL_LABEL,
+					});
+				}
+			} catch (error) {
+				await rm(bundlePath, { force: true }).catch(() => undefined);
+				sideStoreNotices.push({
+					code: "turn_checkpoints_not_transferred",
+					message: `各轮的工作区快照（turn checkpoint）没能随材料带上（本机看不到迁移之前那一轮的改动，findings 的轮次锚不带提交）：${error instanceof Error ? error.message : String(error)}`,
+				});
 			}
 		}
 		// 关系邻域快照：读不到或太大只记提示。
@@ -1291,6 +1389,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					manifest: null,
 					manifestSha256: null,
 					claimedTaskOnPeerInstance: null,
+					continuationLedgerEventRecordedAtEpochMs: null,
 				};
 				// 记录先落盘、再设围栏：两步之间中断时，启动恢复按记录补上围栏（B 的重试拿到的也是这条记录）。
 				const withRecord = withReplacedPeerTaskReleaseRecord(current, record);
@@ -1430,6 +1529,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			);
 		};
 		let abortAfterLock: { message: string } | null = null;
+		let releasedRecordForContinuationEvent: PeerTaskReleaseRecord | null = null;
 		const response = await withTaskClosureLifecycleLocks(scope.workspaceId, [record.sourceTask.taskId], async () =>
 			peerTaskReleaseJournalStoreFor(scope.workspaceId).mutate<PeerTaskReleaseCommitResponse>(async (current) => {
 				const latest = current.releases.find((candidate) => candidate.releaseKey === releaseKey);
@@ -1442,7 +1542,9 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 							status: { found: false, claimId: input.claimId },
 						},
 					};
-				if (latest.phase === "released")
+				if (latest.phase === "released") {
+					// 重发的 commit：上次锁外补记「由另一实例接续」可能失败了，这里再补一次（已记过的直接跳过）。
+					if (evidenceMatches(latest)) releasedRecordForContinuationEvent = latest;
 					return {
 						document: null,
 						result: evidenceMatches(latest)
@@ -1453,6 +1555,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 									status: projectPeerTaskReleaseStatus(latest),
 								},
 					};
+				}
 				if (latest.phase === "aborted")
 					return {
 						document: null,
@@ -1498,6 +1601,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 									indexTree: frozenGit.indexTree,
 									worktreeTree: frozenGit.worktreeTree,
 								},
+								// 冻结时留下的 index：只重新哈希 stat 变了的文件；没有或对不上时自动退回全量哈希。
+								frozenWorktreeIndexPath: peerTaskReleaseFrozenWorktreeIndexPathFor(latest.claimId),
 							})
 						: { matches: false as const, mismatches: ["任务工作树不存在"] };
 				// 附属存储同样要停写：冻结之后在本机改过的（界面里改 prompt、确认 finding、注册验证、发布可视化），
@@ -1551,12 +1656,15 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 						`[peer-task-release] 已迁出但写卡失败，启动恢复会补上 key=${releaseKey} ${error instanceof Error ? error.message : String(error)}`,
 					),
 				);
+				releasedRecordForContinuationEvent = released;
 				return {
 					document: null,
 					result: { outcome: "released", message: null, status: projectPeerTaskReleaseStatus(released) },
 				};
 			}),
 		);
+		if (releasedRecordForContinuationEvent)
+			recordContinuationOnOtherKanbanInstance(scope, releasedRecordForContinuationEvent);
 		if (abortAfterLock) {
 			const aborted = await abortOpenRelease(
 				scope,
@@ -1587,6 +1695,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		);
 		// 认领方确认之后材料副本（bundle、快照）不再需要；工作树、refs 与原生转录随墓碑卡保留。
 		if (record?.acknowledgedAtEpochMs) await removePeerTaskReleaseMaterial(claimId).catch(() => undefined);
+		// 「由另一实例接续」还没记上时（账本当时不可用）趁确认再补一次。
+		if (record?.phase === "released") recordContinuationOnOtherKanbanInstance(scope, record);
 		return { status: record ? projectPeerTaskReleaseStatus(record) : ({ found: false, claimId } as const) };
 	};
 
@@ -1656,6 +1766,51 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		return { releasedButUnacknowledged: unacknowledged };
 	};
 
+	// ── 关系账本：由另一实例接续（M9）──────────────────────────────────────────────────
+
+	// released 之后（后台、不阻塞）写进本机账本，写上后在记录上打标记；没打上的由启动恢复再写一次。
+	const recordContinuationOnOtherKanbanInstance = (
+		scope: PeerTaskReleaseWorkspaceScope,
+		record: PeerTaskReleaseRecord,
+	) => {
+		const claimedTask = record.claimedTaskOnPeerInstance;
+		if (record.phase !== "released" || !claimedTask || record.continuationLedgerEventRecordedAtEpochMs !== null)
+			return;
+		(
+			deps.recordTaskContinuationOnOtherKanbanInstance ??
+			recordTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseWithoutBlocking
+		)(
+			{
+				grantId: record.grantId,
+				peerTaskClaimId: record.claimId,
+				subjectKanbanBoardCard: {
+					workUnitType: "kanban_board_card",
+					workspaceId: scope.workspaceId,
+					taskId: record.sourceTask.taskId,
+					taskIncarnationCreatedAtEpochMs: record.sourceTask.taskIncarnationCreatedAtEpochMs,
+				},
+				continuingPersistentKanbanInstanceId: record.claimingPeerInstance.persistentKanbanInstanceId,
+				continuingKanbanInstanceDisplayName: record.claimingPeerInstance.displayName,
+				continuedAsTaskOnContinuingKanbanInstance: claimedTask,
+				releasedAtEpochMs: record.releasedAtEpochMs ?? record.updatedAtEpochMs,
+			},
+			async () => {
+				await peerTaskReleaseJournalStoreFor(scope.workspaceId).mutate(async (current) => {
+					const latest = current.releases.find((candidate) => candidate.releaseKey === record.releaseKey);
+					if (!latest || latest.continuationLedgerEventRecordedAtEpochMs !== null)
+						return { document: null, result: undefined };
+					return {
+						document: withReplacedPeerTaskReleaseRecord(current, {
+							...latest,
+							continuationLedgerEventRecordedAtEpochMs: now(),
+						}),
+						result: undefined,
+					};
+				});
+			},
+		);
+	};
+
 	// ── 启动恢复与租约 ──────────────────────────────────────────────────────────────
 
 	const reconcileCardWithRecord = async (scope: PeerTaskReleaseWorkspaceScope, record: PeerTaskReleaseRecord) => {
@@ -1712,6 +1867,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 						continue;
 					}
 					await reconcileCardWithRecord(scope, record);
+					recordContinuationOnOtherKanbanInstance(scope, record);
 					touchLease(workspaceId, record);
 					if (record.phase === "requested") startFreezeJob(scope, record.releaseKey);
 				} catch (error) {

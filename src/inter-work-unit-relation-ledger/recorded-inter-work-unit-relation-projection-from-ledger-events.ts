@@ -13,6 +13,7 @@ import type {
 	RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import { taskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEventPayloadSchema } from "../core/peer-task-claim-contract";
 import {
 	liftPeerQualifiedKanbanBoardCardReferenceIntoOtherKanbanInstanceReference,
 	PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND,
@@ -57,7 +58,8 @@ import { readDeclaredActingWorkUnitOnOtherKanbanInstanceOfLedgerEvent } from "./
 // 不写账本、不落盘；runtime 在内存里持有状态并按游标增量追上（见 ...-catch-up-against-ledger-worker.ts）。
 // 投影规则改了就升版本号，持有方据此从头重放——账本只追加，所以重放的结果与「当初就按新规则投影」完全一致。
 // 7（10d58）：跨实例建卡的来源关系（所属实例按来访实例自述、发起方按反向确认事件）与认领导入的创始来源。
-export const RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION = 8;
+// 9（ad16b M9）：跨实例认领之后的接续（迁出方的 released 事件投影成 provenance_claimed_across_kanban_instances_from）。
+export const RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION = 9;
 
 const MOST_RECENT_PROJECTED_FROM_EVENT_IDS_RETAINED_PER_RECORDED_RELATION = 10;
 
@@ -491,6 +493,10 @@ function applyTaskMutationEvent(
 		applyTaskCreationOriginImportedFromSourceKanbanInstanceCardEvent(state, event, subjectCard);
 		return;
 	}
+	if (event.eventKind === "task_continued_on_other_kanban_instance_after_peer_task_release") {
+		applyTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEvent(state, event, subjectCard);
+		return;
+	}
 	const actingWorkUnit = resolveActingWorkUnitOfLedgerEvent(event);
 	if (actingWorkUnit?.workUnitType === "kanban_unmanaged_standalone_agent_conversation_session") {
 		applyKanbanUnmanagedStandaloneSessionActedAsActor(state.conversationSessionOwnershipProjectionState, {
@@ -737,6 +743,38 @@ function applyTaskCreationOriginImportedFromSourceKanbanInstanceCardEvent(
 			sourceKanbanBoardCardOnOtherKanbanInstance: payload.data.sourceKanbanBoardCardOnOtherKanbanInstance,
 			anchorIdentityDeclaredByOriginKanbanInstanceUnverified:
 				derivationSource.declaredByOtherKanbanInstanceUnverified,
+		}),
+	});
+}
+
+// ad16b M9：迁出方写 released 时记下的接续去向。主语是另一实例上的接续卡，锚点是本机已迁出的来源卡。
+// 迁出服务系统组件不填 onBehalfOf，所以这个事件不产生交互轴关系。
+function applyTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEvent(
+	state: RecordedInterWorkUnitRelationProjectionState,
+	event: CommittedInterWorkUnitRelationLedgerEvent,
+	subjectCard: KanbanBoardCardWorkUnitQualifiedReference,
+): void {
+	const payload = taskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEventPayloadSchema.safeParse(
+		event.eventPayload,
+	);
+	if (!payload.success) return;
+	upsertRecordedRelationOccurrence(state, {
+		relationKind: "provenance_claimed_across_kanban_instances_from",
+		subjectWorkUnit: payload.data.continuedAsKanbanBoardCardOnOtherKanbanInstance,
+		anchorWorkUnit: resolveCanonicalWorkUnitReferenceAfterProjectTransfer(
+			state.kanbanBoardCardIdentityProjectionState,
+			subjectCard,
+		),
+		occurredAt: payload.data.releasedAtEpochMs,
+		derivingEventId: event.eventId,
+		derivingEventCaptureChannel: event.recordCaptureChannel,
+		countedTaskMutationEventKind: null,
+		mergeKindSpecificAttributes: (existingAttributes) => ({
+			...existingAttributes,
+			peerTaskClaimId: payload.data.peerTaskClaimId,
+			...(payload.data.continuingKanbanInstanceDisplayNameAtRelease
+				? { owningKanbanInstanceDisplayNameAtEvent: payload.data.continuingKanbanInstanceDisplayNameAtRelease }
+				: {}),
 		}),
 	});
 }

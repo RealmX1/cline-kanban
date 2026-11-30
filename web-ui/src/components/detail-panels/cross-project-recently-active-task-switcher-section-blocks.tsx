@@ -565,12 +565,20 @@ export function CrossProjectTaskSwitcherPromptCacheWarmAwaitingUserSectionBlock(
 	);
 }
 
-const RECENT_TASK_STAGE_FILTER_LABELS: Record<CrossProjectTaskSwitcherRecentTaskStageFilter, string> = {
+const RECENT_TASK_STAGE_FILTER_LABELS: Record<
+	Exclude<CrossProjectTaskSwitcherRecentTaskStageFilter, "moved_out_to_peer_instance">,
+	string
+> = {
 	in_progress_and_review: "In progress / Review",
 	backlog: "Backlog",
 	validation: "Validation",
 	done: "已结案",
 };
+
+// 「已迁出」不是 Stage（见 section-assignment）：放在阶段项之后，只在时间窗与项目筛选内确有已迁出的卡、
+// 或它已被选中时出现——从不迁移的人看不到它，已选中的也总能点掉。
+const RECENT_MOVED_OUT_TO_PEER_INSTANCE_FILTER: CrossProjectTaskSwitcherRecentTaskStageFilter =
+	"moved_out_to_peer_instance";
 
 /** Recent：阶段筛选取并集，排序不改变候选集合，可按需扩展到 30 天。 */
 export function CrossProjectTaskSwitcherRemainingRecentSectionBlock({
@@ -600,6 +608,10 @@ export function CrossProjectTaskSwitcherRemainingRecentSectionBlock({
 		requestEntriesWithinExtendedActivityHorizon,
 	} = sectionsModel;
 	const entries = sections.remainingSection.entries;
+	const movedOutToPeerInstanceCandidateCount = sections.remainingSection.movedOutToPeerInstanceCandidateCount;
+	const isRecentMovedOutFilterSelected = selectedRecentTaskStageFilters.includes(
+		RECENT_MOVED_OUT_TO_PEER_INSTANCE_FILTER,
+	);
 	const isSectionColumnCollapsed =
 		sectionBlockPresentation === "section_column_on_board_scope_all_projects_home_page" && !isRecentSectionExpanded;
 	const filterButtonClassName = (isSelected: boolean) =>
@@ -672,6 +684,25 @@ export function CrossProjectTaskSwitcherRemainingRecentSectionBlock({
 						</button>
 					);
 				})}
+				{isRecentMovedOutFilterSelected || movedOutToPeerInstanceCandidateCount > 0 ? (
+					<button
+						type="button"
+						aria-pressed={isRecentMovedOutFilterSelected}
+						title="已迁到另一台实例的卡（只读；迁移后的卡在对方实例上）。默认不显示，与其他阶段项取并集。"
+						onClick={() =>
+							setSelectedRecentTaskStageFilters(
+								isRecentMovedOutFilterSelected
+									? selectedRecentTaskStageFilters.filter(
+											(selectedFilter) => selectedFilter !== RECENT_MOVED_OUT_TO_PEER_INSTANCE_FILTER,
+										)
+									: [...selectedRecentTaskStageFilters, RECENT_MOVED_OUT_TO_PEER_INSTANCE_FILTER],
+							)
+						}
+						className={filterButtonClassName(isRecentMovedOutFilterSelected)}
+					>
+						已迁出 <span className="tabular-nums">{movedOutToPeerInstanceCandidateCount}</span>
+					</button>
+				) : null}
 			</div>
 			<div className="flex flex-wrap items-center gap-2">
 				<button

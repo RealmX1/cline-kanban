@@ -137,6 +137,7 @@ export function buildAssertedRelationForTest(input: {
 	relationAssertionEvidencePointers?: string[];
 	assertedRelationKindSpecificAttributes?: Record<string, unknown>;
 	relationLastUpdatedAt?: number;
+	importedFromSourceKanbanInstanceAtPeerTaskClaim?: AssertedInterWorkUnitRelation["importedFromSourceKanbanInstanceAtPeerTaskClaim"];
 }): AssertedInterWorkUnitRelation {
 	const relationStatementSubjectWorkUnitRef = requireLocalWorkUnitReferenceForTest(
 		input.relationStatementSubjectWorkUnitRef,
@@ -185,6 +186,9 @@ export function buildAssertedRelationForTest(input: {
 		revokedAt: null,
 		relationAssertionRevocationReason: null,
 		revokedByActorKind: null,
+		...(input.importedFromSourceKanbanInstanceAtPeerTaskClaim
+			? { importedFromSourceKanbanInstanceAtPeerTaskClaim: input.importedFromSourceKanbanInstanceAtPeerTaskClaim }
+			: {}),
 	};
 }
 

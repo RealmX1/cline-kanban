@@ -618,6 +618,16 @@ function readInterWorkUnitRelationAssertionWriteGuardState({ relationAssertionNa
 // 变了就整体不写，返回 compareAndSetSucceeded=false，由 TS 侧重读重判。多个 runtime 共用同一个库时也串行正确。
 const commitInterWorkUnitRelationAssertionStateTransitionWithCompareAndSet = database.transaction(
 	({ compareAndSetExpectations, assertedRelationStateWrite, userRejectionSuppressionTombstoneInsert, eventDrafts }) => {
+		// 带幂等键的草稿（ad16b 认领导入）已记过：整次状态转移都不做，告诉调用方「已经记过」，不当成 CAS 冲突重试。
+		if (
+			eventDrafts.some(
+				(eventDraft) =>
+					(eventDraft.idempotencyKey ?? null) !== null &&
+					readEventWithIdempotencyKeyNotAbandonedStatement.get(eventDraft.idempotencyKey),
+			)
+		) {
+			return { compareAndSetSucceeded: true, committedEvents: [], skippedBecauseIdempotencyKeyAlreadyRecorded: true };
+		}
 		const now = Date.now();
 		const expectations = compareAndSetExpectations;
 		const currentEffectiveRow = readEffectiveAssertedRelationOfNaturalKeyStatement.get(

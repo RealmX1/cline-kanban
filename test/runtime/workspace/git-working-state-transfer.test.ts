@@ -1,17 +1,22 @@
 import {
 	chmodSync,
+	copyFileSync,
 	existsSync,
 	lstatSync,
 	mkdirSync,
 	readFileSync,
 	readlinkSync,
+	rmSync,
+	statSync,
 	symlinkSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+	canVerifyAgainstFrozenWorktreeIndex,
 	captureGitWorkingStateForTransfer,
 	computeGitWorkingStateTrees,
 	createGitBundleForWorkingStateTransfer,
@@ -287,6 +292,118 @@ describe("git working state transfer", { timeout: 60_000 }, () => {
 		expect(mismatchText).toContain("keep.txt");
 		expect(mismatchText).toContain("late-untracked.txt");
 		expect(mismatchText).toContain("暂存区树应为");
+	});
+
+	it("冻结时留下的 index 作停写核验基准：只碰 mtime 仍通过，改内容后拨回 mtime 也查得出；基准缺失或对不上时退回全量哈希", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const { source, worktreePath } = createSourceTaskWorktreeWithMixedWorkingState(fixture);
+		const realIndexPath = gitStdout(
+			source,
+			["rev-parse", "--path-format=absolute", "--git-path", "index"],
+			worktreePath,
+		);
+		const realIndexBytesBefore = readFileSync(realIndexPath);
+		const frozenWorktreeIndexPath = join(fixture.fixtureRootDirectoryPath, "frozen-worktree-index");
+		const capture = await captureGitWorkingStateForTransfer({
+			worktreePath,
+			refNamespace: SOURCE_REF_NAMESPACE,
+			commitTimestampEpochSeconds: FIXED_TRANSFER_TIMESTAMP_SECONDS,
+			retainedFrozenWorktreeIndexPath: frozenWorktreeIndexPath,
+		});
+		expect(existsSync(frozenWorktreeIndexPath)).toBe(true);
+		// 种子换成真实 index 的副本不改变结果：与另算一遍的 H / I / W 相同，真实 index 原样不动。
+		expect(await computeGitWorkingStateTrees(worktreePath)).toEqual({
+			headCommit: capture.headCommit,
+			indexTree: capture.indexTree,
+			worktreeTree: capture.worktreeTree,
+		});
+		expect(readFileSync(realIndexPath).equals(realIndexBytesBefore)).toBe(true);
+		const verifyAgainstFrozenIndex = (indexPath: string) =>
+			verifyGitWorkingStateMatchesTrees({ worktreePath, expected: capture, frozenWorktreeIndexPath: indexPath });
+		const frozenIndexUsable = (indexPath: string) =>
+			canVerifyAgainstFrozenWorktreeIndex({
+				worktreePath,
+				frozenWorktreeIndexPath: indexPath,
+				expectedWorktreeTree: capture.worktreeTree,
+			});
+		// 下面「只碰 mtime」「改内容拨回 mtime」两步走的是 stat 快速路径，不是全量哈希。
+		expect(await frozenIndexUsable(frozenWorktreeIndexPath)).toBe(true);
+		expect(await verifyAgainstFrozenIndex(frozenWorktreeIndexPath)).toEqual({ matches: true });
+
+		// 只碰 mtime：stat 变了会重新哈希，内容没变仍通过。
+		const keepPath = join(worktreePath, "keep.txt");
+		const keepStatAtFreeze = statSync(keepPath);
+		const later = new Date(Date.now() + 60_000);
+		utimesSync(keepPath, later, later);
+		expect(await verifyAgainstFrozenIndex(frozenWorktreeIndexPath)).toEqual({ matches: true });
+
+		// 同样大小改内容，再把 mtime 拨回冻结时的值：ctime 仍然变了（或该条目在冻结时就被当成 racy），照样查得出。
+		expect(readFileSync(keepPath, "utf8")).toBe("keep\n");
+		writeFileSync(keepPath, "KEEP\n");
+		utimesSync(keepPath, keepStatAtFreeze.atime, keepStatAtFreeze.mtime);
+		const tampered = await verifyAgainstFrozenIndex(frozenWorktreeIndexPath);
+		expect(tampered.matches).toBe(false);
+		expect(tampered.matches ? "" : tampered.mismatches.join("\n")).toContain("keep.txt");
+
+		// 基准缺失：退回全量哈希，同样查得出。
+		expect(await frozenIndexUsable(join(fixture.fixtureRootDirectoryPath, "no-such-index"))).toBe(false);
+		const withoutBaseline = await verifyAgainstFrozenIndex(join(fixture.fixtureRootDirectoryPath, "no-such-index"));
+		expect(withoutBaseline.matches).toBe(false);
+
+		// 基准对不上（换成树为 I 的真实 index）：退回全量哈希；工作区恢复原样后照常通过。
+		writeFileSync(keepPath, "keep\n");
+		copyFileSync(realIndexPath, frozenWorktreeIndexPath);
+		expect(await frozenIndexUsable(frozenWorktreeIndexPath)).toBe(false);
+		expect(await verifyAgainstFrozenIndex(frozenWorktreeIndexPath)).toEqual({ matches: true });
+		writeFileSync(join(worktreePath, "late-untracked.txt"), "late\n");
+		const lateUntracked = await verifyAgainstFrozenIndex(frozenWorktreeIndexPath);
+		expect(lateUntracked.matches ? "" : lateUntracked.mismatches.join("\n")).toContain("late-untracked.txt");
+	});
+
+	it("冻结后只改了影响内容换算的设置（info/attributes 的换行归一化）：文件 stat 没变也不走 stat 路径，与全量哈希结论一致", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const { source, worktreePath } = createSourceTaskWorktreeWithMixedWorkingState(fixture);
+		writeFileSync(join(worktreePath, "crlf.txt"), "first\r\nsecond\r\n");
+		const frozenWorktreeIndexPath = join(fixture.fixtureRootDirectoryPath, "frozen-worktree-index");
+		const capture = await captureGitWorkingStateForTransfer({
+			worktreePath,
+			refNamespace: SOURCE_REF_NAMESPACE,
+			commitTimestampEpochSeconds: FIXED_TRANSFER_TIMESTAMP_SECONDS,
+			retainedFrozenWorktreeIndexPath: frozenWorktreeIndexPath,
+		});
+		const usable = () =>
+			canVerifyAgainstFrozenWorktreeIndex({
+				worktreePath,
+				frozenWorktreeIndexPath,
+				expectedWorktreeTree: capture.worktreeTree,
+			});
+		expect(await usable()).toBe(true);
+		const infoAttributesPath = gitStdout(
+			source,
+			["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"],
+			worktreePath,
+		);
+		mkdirSync(dirname(infoAttributesPath), { recursive: true });
+		writeFileSync(infoAttributesPath, "*.txt text eol=lf\n");
+		expect(await usable()).toBe(false);
+		const withChangedAttributes = await verifyGitWorkingStateMatchesTrees({
+			worktreePath,
+			expected: capture,
+			frozenWorktreeIndexPath,
+		});
+		expect(withChangedAttributes.matches).toBe(false);
+		expect(withChangedAttributes).toEqual(
+			await verifyGitWorkingStateMatchesTrees({ worktreePath, expected: capture }),
+		);
+		// 设置改回去：指纹又对得上，按 stat 判断通过。
+		rmSync(infoAttributesPath);
+		expect(await usable()).toBe(true);
+		expect(
+			await verifyGitWorkingStateMatchesTrees({ worktreePath, expected: capture, frozenWorktreeIndexPath }),
+		).toEqual({ matches: true });
+		// 同理 core.autocrlf 这类配置。
+		source.runGit(["config", "core.autocrlf", "input"]);
+		expect(await usable()).toBe(false);
 	});
 
 	it("接收方额外的 exclude 规则藏不住已交接的文件：物化后核验通过，之后改动仍被查出", async () => {
@@ -589,7 +706,7 @@ describe("git working state transfer", { timeout: 60_000 }, () => {
 		const root = repository.repositoryPath;
 
 		const clean = await inspectBlockerCodes(root, 1);
-		expect(clean.codes).toEqual(["transfer_size_exceeds_limit"]);
+		expect(clean.codes).toEqual(["estimated_transfer_size_exceeds_limit"]);
 		expect(clean.readiness.blockers[0]?.detail).toContain("预计传输");
 		expect(clean.readiness.estimatedTransferBytes).toBeGreaterThan(1);
 

@@ -337,6 +337,8 @@ export const TASK_MUTATION_EVENT_KINDS_PRODUCED_BY_DEDICATED_RUNTIME_PROCEDURES 
 	"task_card_creation_on_other_kanban_instance_confirmed",
 	// 10d58 定义、ad16b 写入：认领后在新所属实例上导入来源卡的创始来源快照。
 	"task_creation_origin_imported_from_source_kanban_instance_card",
+	// ad16b M9：迁出方写 released 时记下「这张卡在另一实例上由哪张卡接续」。主语是本机的来源卡（已迁出）。
+	"task_continued_on_other_kanban_instance_after_peer_task_release",
 ] as const;
 export type TaskMutationEventKindProducedByDedicatedRuntimeProcedure =
 	(typeof TASK_MUTATION_EVENT_KINDS_PRODUCED_BY_DEDICATED_RUNTIME_PROCEDURES)[number];

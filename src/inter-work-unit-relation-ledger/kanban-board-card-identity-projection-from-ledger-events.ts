@@ -9,10 +9,12 @@ import {
 	interWorkUnitRelationWorkUnitReferenceSchema,
 	type KanbanActor,
 	type KanbanBoardCardWorkUnitQualifiedReference,
+	type KanbanWorkUnitOnOtherKanbanInstanceReference,
 	kanbanBoardCardWorkUnitQualifiedReferenceSchema,
 	type RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 	recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
+import { taskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEventPayloadSchema } from "../core/peer-task-claim-contract";
 import { type TaskCreationRecord, taskCreationRecordSchema } from "../core/task-creation-record-contract";
 
 // dd2db 1b：全局 task 身份登记簿的读侧投影（Y-EVENT-12「身份内容是 1b 从事件日志重建的投影」）。
@@ -38,6 +40,8 @@ export interface KanbanBoardCardIdentityProjection {
 	creationEventEnvelope?: KanbanBoardCardCreationEventEnvelopeForTaskCreationOrigin;
 	// 10d58：同机项目迁移与跨实例认领导入，按发生顺序。
 	taskCreationOriginMigrationEvents?: KanbanBoardCardMigrationEventForTaskCreationOrigin[];
+	// ad16b M9：这张卡已迁出、在另一实例上由哪张卡接续（迁出方写 released 时记下）。
+	continuedOnOtherKanbanInstanceAfterPeerTaskRelease?: KanbanBoardCardContinuationOnOtherKanbanInstance;
 	currentFieldValueSha256ByFieldName: Record<string, string>;
 	// 与 current 分开保留来源，基线和字段变更绝不冒充创建/删除时快照。
 	fieldValueSha256ByFieldNameAtCreation?: Record<string, string>;
@@ -45,6 +49,13 @@ export interface KanbanBoardCardIdentityProjection {
 	lastKnownBoardColumnId: string | null;
 	movedToTrashColumnAt: number | null;
 	permanentlyRemovedFromBoardAt: number | null;
+}
+
+export interface KanbanBoardCardContinuationOnOtherKanbanInstance {
+	continuedAsKanbanBoardCardOnOtherKanbanInstance: KanbanWorkUnitOnOtherKanbanInstanceReference;
+	continuingKanbanInstanceDisplayNameAtRelease: string | null;
+	releasedAt: number;
+	ledgerEventId: string;
 }
 
 export interface KanbanBoardCardCreationEventEnvelopeForTaskCreationOrigin {
@@ -344,6 +355,20 @@ export function applyCommittedLedgerEventToKanbanBoardCardIdentityProjection(
 	}
 	const projection = getOrRegisterKanbanBoardCardIdentityProjection(state, card, event.occurredAt);
 	switch (event.eventKind) {
+		case "task_continued_on_other_kanban_instance_after_peer_task_release": {
+			const payload = taskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEventPayloadSchema.safeParse(
+				event.eventPayload,
+			);
+			if (!payload.success) return;
+			projection.continuedOnOtherKanbanInstanceAfterPeerTaskRelease = {
+				continuedAsKanbanBoardCardOnOtherKanbanInstance:
+					payload.data.continuedAsKanbanBoardCardOnOtherKanbanInstance,
+				continuingKanbanInstanceDisplayNameAtRelease: payload.data.continuingKanbanInstanceDisplayNameAtRelease,
+				releasedAt: payload.data.releasedAtEpochMs,
+				ledgerEventId: event.eventId,
+			};
+			return;
+		}
 		case "task_creation_origin_imported_from_source_kanban_instance_card":
 			appendTaskCreationOriginMigrationEvent(projection, {
 				migrationEventKind: "task_creation_origin_imported_from_source_kanban_instance_card",

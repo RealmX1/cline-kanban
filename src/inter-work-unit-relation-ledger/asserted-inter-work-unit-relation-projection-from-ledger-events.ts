@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
 	type AssertedInterWorkUnitRelation,
 	assertedInterWorkUnitRelationSchema,
+	assertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaimSchema,
 } from "../core/inter-work-unit-asserted-relation-kind-registry-contract";
 import {
 	type CommittedInterWorkUnitRelationLedgerEvent,
@@ -268,6 +269,29 @@ function applyRelationAffectingConfirmableChangeAppliedAndEffectiveEvent(
 		relationAssertionRevocationReason: null,
 		revokedByActorKind: null,
 	};
+	// ad16b M9：认领导入的关系带着它在来源实例上的样子（读不懂就当普通断言，不丢关系）。
+	const importedFromSourceKanbanInstance =
+		assertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaimSchema.safeParse(
+			(proposed as Record<string, unknown>).importedFromSourceKanbanInstanceAtPeerTaskClaim,
+		);
+	if (importedFromSourceKanbanInstance.success) {
+		relation.importedFromSourceKanbanInstanceAtPeerTaskClaim = structuredClone(importedFromSourceKanbanInstance.data);
+		// 来源上并入过内容、也认领到了本机的 agent 一并算作贡献方（首个断言方已在列表里时不重复）。
+		for (const contributingWorkUnit of importedFromSourceKanbanInstance.data
+			.sourceContributingAgentWorkUnitRefsClaimedToThisInstance) {
+			if (
+				!relation.relationContributingAgentWorkUnitRefs.some(
+					(existing) =>
+						buildInterWorkUnitRelationWorkUnitKey(existing) ===
+						buildInterWorkUnitRelationWorkUnitKey(contributingWorkUnit),
+				)
+			)
+				relation.relationContributingAgentWorkUnitRefs = [
+					...relation.relationContributingAgentWorkUnitRefs,
+					structuredClone(contributingWorkUnit),
+				];
+		}
+	}
 	state.assertedRelationsByRelationId.set(relation.relationId, relation);
 	addAssertedRelationIdToWorkUnitIndex(state, relation.relationStatementSubjectWorkUnitRef, relation.relationId);
 	addAssertedRelationIdToWorkUnitIndex(state, relation.relationStatementAnchorWorkUnitRef, relation.relationId);

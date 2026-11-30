@@ -291,6 +291,7 @@ export class InterWorkUnitRelationLedgerDatabaseWorkerClient {
 	}
 
 	// CAS 失败（守卫状态在读与写之间变了）返回 null，调用方重读重判；成功返回已提交事件的 id 与全局序号。
+	// 草稿带的幂等键已经记过时返回空数组：什么都没写（只有带幂等键的认领导入会遇到）。
 	async commitInterWorkUnitRelationAssertionStateTransitionWithCompareAndSet(input: {
 		compareAndSetExpectations: InterWorkUnitRelationAssertionWriteCompareAndSetExpectations;
 		assertedRelationStateWrite: InterWorkUnitAssertedRelationCurrentStateWrite;

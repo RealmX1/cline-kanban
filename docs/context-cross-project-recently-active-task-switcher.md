@@ -98,6 +98,7 @@ Board Scope 下没有聚焦任务时，首页把本面板的分区横排成列�
 - `Recently touched`（默认，`most_recently_touched_by_conversation_progress_or_user_open_or_description_edit`）：max(对话推进, 我最后打开, Description 编辑)。刻意不用 `card.updatedAt`，列流转不会把旧卡顶上来。
 - `Conversation progress`（`most_recent_conversation_progress_only`）：按对话推进倒序，没有推进记录的任务仍保留并排末尾，并在这些任务之间按 Description 最后更新时间倒序（包括 Backlog 单选、阶段混选和 All，最近打开或创建时间不参与兜底）；对话推进时间相同或无记录且 Description 更新时间相同时，按 `(workspaceId, taskId)` 稳定排序。
 - 阶段筛选为可组合的 `In progress / Review`、`Backlog`、`Validation`、`Done`，选项间取并集；默认启用 `In progress / Review`；全部未选时即 `All`，点击 `All` 清空选择。`Done` 对应内部列 ID `trash`。
+- 「已迁出」（`moved_out_to_peer_instance`）跟在阶段项之后，只收已迁到另一台实例的墓碑卡（[跨实例认领](peer-kanban-instance-task-claim.md)），与其他阶段项取并集；它不是 Stage：墓碑卡留在原列，但不匹配任何阶段项，也不算进 `All`，所以默认看不到。按钮带时间窗与项目筛选内的已迁出数量，没有这样的卡且未选中时不出现。墓碑卡按迁出时刻计入最近触达（刚迁走的排在前面、落在近期窗口里），不进 Pinned、Shelved、Running 与 Cache warm；迁出前置顶、搁置过或回合还记在 agent 上的，也只按时间窗决定是否产出（不走这些「无条件保留」的捷径，迁出很久的不会一直留在广播里）。精简行写明「已迁到 X」，不给置顶、不显示置顶图标与运行、未读角标，Backlog 里的也打开详情、不开编辑器。服务端只在界面的广播与「显示更早」里产出这些条目，CLI 的全项目分组查询不产出，输出不变。
 - Project 筛选支持按 workspaceId 多选项目，默认所有项目；可搜索项目名或路径。项目间取并集，与阶段筛选取交集，只影响 Recent。
 - 候选统一按最近触达时间截取默认 7 天；排序切换不改变候选范围。「Show older」按需扩展至 30 天（`projects.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon`，不扩大广播窗口）。
 - 工作树筛选为单一组合开关「未提交改动 / 独有提交」，默认关闭；`changedFiles > 0` 或相对任务本地 `baseRef` 的 `commitsAheadOfBaseRef > 0` 即命中，与项目、阶段和时间窗取交集。内容等价地合入 base 不抵消仍在 ahead 中的原提交；不使用历史保留提交统计替代当前 ahead。缺失工作树不命中，未知状态显示检查或暂不可用提示，不冒充零值。

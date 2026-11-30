@@ -2578,6 +2578,9 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	// 以及 worktree / inplace 图标。几乎不变，不会让广播指纹抖动。加性 optional。
 	baseRef: z.string().optional(),
 	worktreeMode: runtimeTaskWorktreeModeSchema.optional(),
+	// 跨实例认领的归属转移状态（同 board 卡片，见 peer-task-claim-contract）。已迁到另一台实例的墓碑卡只在
+	// Recent 选了「已迁出」筛选时显示，其余分组一律不收（区归属见 section-assignment）。加性 optional。
+	taskPeerInstanceOwnershipTransfer: runtimeTaskPeerInstanceOwnershipTransferSchema.optional(),
 });
 export type RuntimeCrossProjectTaskSwitcherEntry = z.infer<typeof runtimeCrossProjectTaskSwitcherEntrySchema>;
 

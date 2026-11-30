@@ -15,6 +15,7 @@ import { isAutomaticAgentFailureContinuationWaiting } from "./session-activity";
 // Shelved 优先且独占归属；其余任务的 Pinned 允许与主分组重复，主分组互斥。
 // Running 展示可信 Agent 回合与已保存且请求启动的准备状态，不读 PTY 输出新鲜度；准备态不改 session facet。
 // Recent 包含所有阶段，统一按最近触达截取 7 / 30 天，再应用阶段多选与排序。
+// 已迁到另一台实例的墓碑卡不进任何其他分组（含 Pinned 与 Shelved），只在 Recent 选了「已迁出」时显示。
 // Cache warm 继续只收 In progress / Review，避免提醒用户接续已交付验证或完成的对话。
 //
 // 纯函数，前后端共用（web-ui 经 @runtime-cross-project-recently-active-task-switcher-section-assignment 引用）。
@@ -68,15 +69,20 @@ export interface CrossProjectTaskSwitcherRemainingEntryInProject extends CrossPr
 	remainingSectionOrderingKeyAt: number;
 }
 
+// moved_out_to_peer_instance 不是 Stage：已迁出的墓碑卡留在原列，但只匹配这一项（同单项目看板的「已迁出」分组，
+// 不按原 Stage 显示）；其余阶段项与 All（空选择）都不含它们，所以默认看不到。
 export type CrossProjectTaskSwitcherRecentTaskStageFilter =
 	| "in_progress_and_review"
 	| "backlog"
 	| "validation"
-	| "done";
+	| "done"
+	| "moved_out_to_peer_instance";
 
 export interface CrossProjectTaskSwitcherRemainingSection {
 	orderingMode: CrossProjectTaskSwitcherRemainingSectionOrderingMode;
 	entries: CrossProjectTaskSwitcherRemainingEntryInProject[];
+	// 时间窗与项目筛选之内、阶段筛选之前的已迁出条目数：「已迁出」筛选项据此显示数量，没有时不出现。
+	movedOutToPeerInstanceCandidateCount: number;
 }
 
 export interface CrossProjectTaskSwitcherSections {
@@ -102,6 +108,15 @@ export interface AssignCrossProjectTaskSwitcherSectionsInput {
 	promptCacheRetentionMeasuredLowerBoundByAgentId?: Readonly<
 		Partial<Record<RuntimeAgentId, CodingAgentPromptCacheRetentionMeasuredLowerBound>>
 	>;
+}
+
+// 已迁到另一台实例的墓碑卡（与 peer-task-claim-contract 的 isTaskCardMovedOutToPeerInstance 同判据；这里内联，
+// 免得前端经本模块把整份 zod 契约带进来）。
+export function isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(
+	entry: Pick<RuntimeCrossProjectTaskSwitcherEntry, "taskPeerInstanceOwnershipTransfer">,
+): boolean {
+	const transfer = entry.taskPeerInstanceOwnershipTransfer;
+	return transfer?.role === "releasing_to_peer_instance" && transfer.phase === "released";
 }
 
 // taskId 跨项目会撞号，任何跨项目集合一律以 (workspaceId, taskId) 作键。格式与通知中心的组键一致。
@@ -323,6 +338,7 @@ function resolveMainAgentConversationPromptCacheWarmthAnchor(
 
 // 模式 ① 的排序键：三个「人或对话真正碰过它」的时刻取最大。刻意**不**用 card.updatedAt——
 // 列自动流转移列也会推进它，打开一个列滞后的项目时会一次性把一批卡顶上来。
+// 已迁出的墓碑卡另算迁出时刻：迁走是用户发起的一次处置，刚迁走的卡应当落在近期窗口里、排在前面。
 export function resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(
 	entry: Pick<
 		RuntimeCrossProjectTaskSwitcherEntry,
@@ -330,12 +346,16 @@ export function resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(
 		| "lastEffectiveAgentConversationActivityObservation"
 		| "lastOpenedByUserAt"
 		| "taskDescriptionLastUpdatedAt"
+		| "taskPeerInstanceOwnershipTransfer"
 	>,
 ): number {
 	return Math.max(
 		resolveLastEffectiveAgentConversationActivityObservation(entry)?.observedAtMs ?? 0,
 		entry.lastOpenedByUserAt ?? 0,
 		entry.taskDescriptionLastUpdatedAt,
+		isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)
+			? (entry.taskPeerInstanceOwnershipTransfer?.lastChangedAtEpochMs ?? 0)
+			: 0,
 	);
 }
 
@@ -356,9 +376,15 @@ export function isTaskCardWithinCrossProjectTaskSwitcherActivityScope(
 		| "lastOpenedByUserAt"
 		| "taskDescriptionLastUpdatedAt"
 		| "taskEditorCreationAgentStartupProgress"
+		| "taskPeerInstanceOwnershipTransfer"
 	>,
 	activityHorizonStartAt: number,
 ): boolean {
+	// 已迁出卡不进 Pinned／Shelved／Running（见 assignCrossProjectTaskSwitcherSections），只按 Recent 的时间窗：
+	// 迁出前留下的置顶、搁置或 agent 回合不能让它永远留在广播里（7 天窗口外界面本来就看不到它）。
+	if (isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
+		return resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry) >= activityHorizonStartAt;
+	}
 	if (entry.taskShelvingState?.isShelved || entry.pinnedToTaskPinboardAt !== null) {
 		return true;
 	}
@@ -396,20 +422,27 @@ function assignRemainingSection(
 ): CrossProjectTaskSwitcherRemainingSection {
 	const activityHorizonStartAt = input.nowMs - input.remainingSectionActivityHorizonMs;
 	const selectedStageFilters = input.selectedRecentTaskStageFilters ?? [];
-	const entries = remainingCandidates
-		.filter(({ workspaceId, entry }) => {
-			if (
-				input.selectedRecentProjectWorkspaceIds?.length &&
-				!input.selectedRecentProjectWorkspaceIds.includes(workspaceId)
-			) {
-				return false;
-			}
-			if (resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry) < activityHorizonStartAt) {
-				return false;
+	const candidatesWithinHorizonAndProjects = remainingCandidates.filter(({ workspaceId, entry }) => {
+		if (
+			input.selectedRecentProjectWorkspaceIds?.length &&
+			!input.selectedRecentProjectWorkspaceIds.includes(workspaceId)
+		) {
+			return false;
+		}
+		return resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry) >= activityHorizonStartAt;
+	});
+	const entries = candidatesWithinHorizonAndProjects
+		.filter(({ entry }) => {
+			// 已迁出的墓碑卡只匹配「已迁出」；All（空选择）与各阶段项都不含它们。
+			if (isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
+				return selectedStageFilters.includes("moved_out_to_peer_instance");
 			}
 			return (
 				selectedStageFilters.length === 0 ||
 				selectedStageFilters.some((stageFilter) => {
+					if (stageFilter === "moved_out_to_peer_instance") {
+						return false;
+					}
 					if (stageFilter === "in_progress_and_review") {
 						return entry.columnId === "in_progress" || entry.columnId === "review";
 					}
@@ -426,7 +459,13 @@ function assignRemainingSection(
 					: resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entryInProject.entry),
 		}))
 		.sort(compareRecentEntriesByOrderingTimestampDescendingWithDescriptionFallbackThenStableKey);
-	return { orderingMode: input.remainingSectionOrderingMode, entries };
+	return {
+		orderingMode: input.remainingSectionOrderingMode,
+		entries,
+		movedOutToPeerInstanceCandidateCount: candidatesWithinHorizonAndProjects.filter(({ entry }) =>
+			isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry),
+		).length,
+	};
 }
 
 export function assignCrossProjectTaskSwitcherSections(
@@ -441,6 +480,11 @@ export function assignCrossProjectTaskSwitcherSections(
 	const remainingCandidates: CrossProjectTaskSwitcherEntryInProject[] = [];
 	for (const entryInProject of input.entriesInProjects) {
 		const { entry } = entryInProject;
+		// 已迁出的墓碑卡优先于搁置、也不进 Pinned（同单项目看板与 Pinboard），只交给 Recent 的「已迁出」筛选。
+		if (isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
+			remainingCandidates.push(entryInProject);
+			continue;
+		}
 		if (entry.taskShelvingState?.isShelved) {
 			shelvedEntries.push(entryInProject);
 			continue;

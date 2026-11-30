@@ -33,48 +33,82 @@ const delta: RuntimeStateStreamMessage = {
 afterEach(() => vi.useRealTimers());
 
 describe("状态流 v2 有界恢复", () => {
-	it("首帧失败最多补证三次，范围或来源变化恢复预算，成功快照取消后续重试", async () => {
+	it("缺看板的首帧须明确标记项目不可用", () => {
+		const send = vi.fn();
+		const receiver = new RuntimeStateStreamVersionedReceiver(send, vi.fn());
+		const project = {
+			id: "project-a",
+			path: "/tmp/project-a",
+			name: "project-a",
+			taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+			availability: { status: "available" as const },
+			inProgressTaskDetails: [],
+			crossProjectTaskSwitcherEntries: [],
+		};
+		const incompleteSnapshot = {
+			...snapshot,
+			workspaceId: project.id,
+			snapshot: { ...snapshot.snapshot, currentProjectId: project.id, projects: [project] },
+		};
+		expect(receiver.receive(incompleteSnapshot)).toBeNull();
+		expect(
+			receiver.receive({ ...incompleteSnapshot, snapshot: { ...incompleteSnapshot.snapshot, projects: [] } }),
+		).toBeNull();
+		expect(send).toHaveBeenCalledWith({ type: "request_state_snapshot_v2" });
+		const unavailableSnapshot: RuntimeStateStreamMessage = {
+			...incompleteSnapshot,
+			snapshot: {
+				...incompleteSnapshot.snapshot,
+				projects: [{ ...project, availability: { status: "unavailable", reason: "project_path_missing" } }],
+			},
+		};
+		expect(receiver.receive(unavailableSnapshot)?.type).toBe("snapshot");
+		receiver.dispose();
+	});
+
+	it("首帧失败的同一连接最多补证三次，成功快照清理补证状态", async () => {
 		vi.useFakeTimers();
 		const send = vi.fn();
 		const reportError = vi.fn();
-		const receiver = new RuntimeStateStreamVersionedReceiver(send, reportError);
-		receiver.recoverMissingInitialSnapshot();
-		receiver.recoverMissingInitialSnapshot();
-		await vi.advanceTimersByTimeAsync(20_000);
-		expect(send).toHaveBeenCalledTimes(3);
-		expect(reportError).toHaveBeenLastCalledWith(expect.stringContaining("已保留现有内容"));
-		receiver.recoverMissingInitialSnapshot();
-		expect(send).toHaveBeenCalledTimes(3);
-		receiver.resumeRecoveryAfterScopeChange();
-		expect(send).toHaveBeenCalledTimes(4);
-		await vi.advanceTimersByTimeAsync(15_000);
-		expect(send).toHaveBeenCalledTimes(6);
-		receiver.receive({
+		const reportExhausted = vi.fn();
+		const receiver = new RuntimeStateStreamVersionedReceiver(send, reportError, reportExhausted);
+		const sourceVersion = {
 			type: "state_version_v2",
 			runtimeGenerationId: generation,
 			workspaceId: null,
 			sequenceNumber: 1,
-		});
-		expect(send).toHaveBeenCalledTimes(7);
-		expect(receiver.receive(snapshot)?.type).toBe("snapshot");
+		} as const;
+		receiver.recoverMissingInitialSnapshot();
+		receiver.recoverMissingInitialSnapshot();
+		receiver.receive(sourceVersion);
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(send).toHaveBeenCalledTimes(3);
+		expect(reportExhausted).toHaveBeenCalledOnce();
+		receiver.resumeRecoveryAfterScopeChange();
+		receiver.receive(sourceVersion);
+		expect(send).toHaveBeenCalledTimes(3);
+		receiver.receive({ ...sourceVersion, sequenceNumber: 2 });
+		expect(send).toHaveBeenCalledTimes(4);
+		expect(receiver.receive({ ...snapshot, sequenceNumber: 3 })?.type).toBe("snapshot");
 		await vi.advanceTimersByTimeAsync(20_000);
 		receiver.recoverMissingInitialSnapshot();
-		expect(send).toHaveBeenCalledTimes(7);
+		expect(send).toHaveBeenCalledTimes(4);
 		receiver.dispose();
 	});
 
-	it("第三次补证尚在等待时记录新来源，超时后自动接续", async () => {
+	it("已加载后第三次补证尚在等待时记录新来源，超时后自动接续", async () => {
 		vi.useFakeTimers();
 		const send = vi.fn();
 		const receiver = new RuntimeStateStreamVersionedReceiver(send, vi.fn());
-		receiver.recoverMissingInitialSnapshot();
+		receiver.receive(snapshot);
+		receiver.receive({ ...delta, previousSequenceNumber: 3, sequenceNumber: 4 });
 		await vi.advanceTimersByTimeAsync(10_000);
 		expect(send).toHaveBeenCalledTimes(3);
 		receiver.receive({
 			type: "state_version_v2",
 			runtimeGenerationId: generation,
 			workspaceId: null,
-			sequenceNumber: 1,
+			sequenceNumber: 5,
 		});
 		await vi.advanceTimersByTimeAsync(5_000);
 		expect(send).toHaveBeenCalledTimes(4);

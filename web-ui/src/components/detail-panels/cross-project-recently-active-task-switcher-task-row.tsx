@@ -1,6 +1,7 @@
 import {
 	type CrossProjectTaskSwitcherEntryInProject,
 	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
+	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
 	isCrossProjectTaskSwitcherEntryRunning,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
@@ -27,7 +28,24 @@ import { cn } from "@/components/ui/cn";
 import { useCrossProjectTaskSwitcherHoverFloatingCardViewportPosition } from "@/hooks/use-cross-project-task-switcher-hover-floating-card-viewport-position";
 import type { CrossProjectTaskSwitcherRowHoverExpansionTriggerProps } from "@/hooks/use-cross-project-task-switcher-row-hover-expansion-in-place";
 import { useCallbackRefHandingOffInListExpansionToggleKeyboardFocusWhenElementIsRemoved } from "@/hooks/use-cross-project-task-switcher-row-in-list-expansion-toggle-keyboard-focus-handoff";
+import { useLocalPersistentKanbanInstanceId } from "@/hooks/use-local-persistent-kanban-instance-id";
 import { useSharedFineClockTimestampMs } from "@/hooks/use-shared-fine-clock";
+import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
+import { describePeerInstanceReleaseDestination } from "@/utils/peer-task-claim-card-presentation";
+
+// 已迁出的墓碑卡只在 Recent 选了「已迁出」时出现：精简行上写明去向，免得和本机还在做的卡混在一起。
+function CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice({
+	transfer,
+}: {
+	transfer: Extract<RuntimeTaskPeerInstanceOwnershipTransfer, { role: "releasing_to_peer_instance" }>;
+}): ReactElement {
+	const localInstanceId = useLocalPersistentKanbanInstanceId();
+	return (
+		<span className="shrink-0 text-text-secondary" title="只读的已迁出卡，迁移后的卡在对方实例上继续。">
+			已迁到{describePeerInstanceReleaseDestination(transfer, localInstanceId)}
+		</span>
+	);
+}
 
 export type CrossProjectTaskSwitcherTaskRowSection =
 	| "pinned"
@@ -106,6 +124,11 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 		isAutomaticAgentFailureContinuationWaiting(entry.automaticAgentFailureContinuation),
 	);
 	const isPinned = entry.pinnedToTaskPinboardAt !== null;
+	const movedOutTransfer =
+		isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) &&
+		entry.taskPeerInstanceOwnershipTransfer?.role === "releasing_to_peer_instance"
+			? entry.taskPeerInstanceOwnershipTransfer
+			: null;
 	const rowContainerAttributes = {
 		"data-cross-project-task-switcher-section": section,
 		"data-cross-project-task-switcher-workspace-id": workspaceId,
@@ -177,8 +200,8 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			{...rowContainerAttributes}
 			{...rowHoverExpansionTriggerProps}
 		>
-			{/* 普通形态角标跟随行，悬浮形态跟随浮层卡体。 */}
-			{!isHoverFloatingCardVisible ? (
+			{/* 普通形态角标跟随行，悬浮形态跟随浮层卡体。已迁出卡（只读墓碑）不显示运行与未读角标：执行已在另一台实例上。 */}
+			{!isHoverFloatingCardVisible && !movedOutTransfer ? (
 				<TaskCardCornerStatusIndicators
 					isAgentRunning={entry.columnId !== "trash" && isCrossProjectTaskSwitcherEntryRunning(entry, nowMs)}
 					hasUnreadHandoffNotification={isUnreadHandoff}
@@ -226,6 +249,9 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							data-task-card-status-notices=""
 							className="pointer-events-none relative flex flex-wrap gap-1 text-[10px] leading-snug text-text-secondary empty:hidden"
 						>
+							{movedOutTransfer ? (
+								<CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice transfer={movedOutTransfer} />
+							) : null}
 							<CrossProjectTaskSwitcherAgentStartupProgressStatusNotice
 								entryInProject={entryInProject}
 								isHiddenByHoverFloatingCard={isHoverFloatingCardVisible}
@@ -295,15 +321,18 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								Edit
 							</Button>
 						) : null}
-						<Button
-							icon={isPinned && section === "pinned" ? <PinOff size={12} /> : <Pin size={12} />}
-							variant="ghost"
-							size="xs"
-							className={isPinned ? "text-accent" : undefined}
-							onClick={onTogglePinnedToTaskPinboard}
-							aria-label={isPinned ? "Unpin from Pinboard" : "Pin to Pinboard"}
-							title={isPinned ? "Unpin from Pinboard" : "Pin to Pinboard"}
-						/>
+						{/* 已迁出的卡不给置顶（Pinboard 也不收它们，同单项目看板）。 */}
+						{movedOutTransfer ? null : (
+							<Button
+								icon={isPinned && section === "pinned" ? <PinOff size={12} /> : <Pin size={12} />}
+								variant="ghost"
+								size="xs"
+								className={isPinned ? "text-accent" : undefined}
+								onClick={onTogglePinnedToTaskPinboard}
+								aria-label={isPinned ? "Unpin from Pinboard" : "Pin to Pinboard"}
+								title={isPinned ? "Unpin from Pinboard" : "Pin to Pinboard"}
+							/>
+						)}
 						{onKeepExpandedInListAsFullTaskCard ? (
 							<CrossProjectTaskSwitcherFullTaskCardInListExpansionToggleButton
 								expansionState="collapsed_to_compact_row"
@@ -335,7 +364,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								(isFocused ? "bg-surface-3 ring-border-focus" : "bg-surface-2 ring-border"),
 						)}
 					>
-						{isHoverFloatingCardVisible ? (
+						{isHoverFloatingCardVisible && !movedOutTransfer ? (
 							<TaskCardCornerStatusIndicators
 								isAgentRunning={
 									entry.columnId !== "trash" && isCrossProjectTaskSwitcherEntryRunning(entry, nowMs)

@@ -1030,3 +1030,78 @@ describe("Shelved 的跨项目唯一归属", () => {
 		expect(sections.remainingSection.entries).toEqual([]);
 	});
 });
+
+describe("已迁到另一台实例的墓碑卡只在 Recent 选了「已迁出」时出现", () => {
+	const movedOut = (releasedAtEpochMs: number) => ({
+		taskPeerInstanceOwnershipTransfer: {
+			role: "releasing_to_peer_instance" as const,
+			claimId: "22222222-2222-4222-8222-222222222222",
+			claimingPeerInstance: {
+				persistentKanbanInstanceId: "m2instance01",
+				displayName: "M2",
+				grantId: "grant-1",
+			},
+			phase: "released" as const,
+			busyStrategy: "wait_until_ready" as const,
+			requestedAtEpochMs: releasedAtEpochMs,
+			lastChangedAtEpochMs: releasedAtEpochMs,
+		},
+	});
+	const entries = () => [
+		// 留在原列、带着置顶与搁置、甚至还像在跑：都不进 Pinned / Shelved / Running / Cache warm。
+		inProject(
+			"alpha",
+			makeEntry("moved-out-pinned-shelved", {
+				...AGENT_RUNNING,
+				columnId: "in_progress",
+				pinnedToTaskPinboardAt: 100,
+				taskShelvingState: { isShelved: true, lastChangedAt: 10 },
+				...movedOut(NOW_MS - 2 * MINUTE_MS),
+			}),
+		),
+		// 最后一次触达在时间窗外，迁出时刻在窗内：按迁出时刻取景与排序。
+		inProject("beta", makeEntry("moved-out-backlog", { columnId: "backlog", ...movedOut(NOW_MS - MINUTE_MS) })),
+		inProject("beta", makeEntry("moved-out-long-ago", { ...movedOut(NOW_MS - 30 * DAY_MS) })),
+		inProject("alpha", makeEntry("live-review", { taskDescriptionLastUpdatedAt: NOW_MS - 3 * MINUTE_MS })),
+	];
+
+	it("默认、All 与各阶段项都不含它们，只有其他分组照常", () => {
+		for (const selectedRecentTaskStageFilters of [
+			undefined,
+			[],
+			["in_progress_and_review"],
+			["backlog", "validation", "done", "in_progress_and_review"],
+		] as const) {
+			const sections = assign(entries(), { selectedRecentTaskStageFilters });
+			expect(remainingTaskIds(sections)).toEqual(["live-review"]);
+			expect(sections.remainingSection.movedOutToPeerInstanceCandidateCount).toBe(2);
+			expect(sections.pinnedEntries).toEqual([]);
+			expect(sections.shelvedEntries).toEqual([]);
+			expect(sections.runningEntries).toEqual([]);
+			expect(sections.promptCacheWarmAwaitingUserEntries).toEqual([]);
+		}
+	});
+
+	it("选了「已迁出」：时间窗内的按迁出时刻倒序出现，与其他阶段项取并集", () => {
+		expect(
+			remainingTaskIds(assign(entries(), { selectedRecentTaskStageFilters: ["moved_out_to_peer_instance"] })),
+		).toEqual(["moved-out-backlog", "moved-out-pinned-shelved"]);
+		expect(
+			remainingTaskIds(
+				assign(entries(), {
+					selectedRecentTaskStageFilters: ["in_progress_and_review", "moved_out_to_peer_instance"],
+				}),
+			),
+		).toEqual(["moved-out-backlog", "moved-out-pinned-shelved", "live-review"]);
+	});
+
+	it("数量随项目筛选与时间窗变化（显示更早后算上更早迁出的）", () => {
+		expect(
+			assign(entries(), { selectedRecentProjectWorkspaceIds: ["alpha"] }).remainingSection
+				.movedOutToPeerInstanceCandidateCount,
+		).toBe(1);
+		expect(
+			assign(entries(), { activityHorizonMs: 31 * DAY_MS }).remainingSection.movedOutToPeerInstanceCandidateCount,
+		).toBe(3);
+	});
+});

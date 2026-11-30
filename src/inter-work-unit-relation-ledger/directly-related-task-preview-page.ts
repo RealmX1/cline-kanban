@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
 	ASSERTED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY,
 	type AssertedInterWorkUnitReferenceRelationKind,
+	listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance,
 } from "../core/inter-work-unit-asserted-relation-kind-registry-contract";
 import {
 	assertNeverWorkUnitReference,
@@ -131,7 +132,10 @@ export async function assembleDirectlyRelatedTaskPreviewPage(
 			mutedInPresentation: false,
 			assertionActorKind: relation.relationAsserterActorKind,
 			assertionAsserterWorkUnitRef: relation.relationAsserterWorkUnitRef,
-			assertionDecisionSources: [...relation.decisionSourcesOfEffectiveAssertion],
+			// ad16b M9：认领导入的关系按来源上的决定呈现（与 Relations 面板、邻域文本同一判据），并标出是导入的。
+			assertionDecisionSources: listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance(relation),
+			importedFromSourceKanbanInstanceAtClaim:
+				relation.importedFromSourceKanbanInstanceAtPeerTaskClaim !== undefined,
 		});
 	}
 	const entries = [...neighbors.entries()]

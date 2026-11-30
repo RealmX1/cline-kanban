@@ -48,6 +48,31 @@ describe.sequential("turn checkpoints 保留策略（姊妹蓝图 §1.4）", () 
 		}
 	});
 
+	it("进程重启后调用方从 1 重新算轮次时接着现存最大轮次编号，已有的 ref 不被覆盖", async () => {
+		const gitFixture = createIsolatedGitTestWorkspaceFixture();
+		try {
+			const repository = gitFixture.createNonBareRepository({ repositoryDirectoryName: "monotonic-turn-refs" });
+			repository.runGit(["commit", "--quiet", "--allow-empty", "-m", "init"]);
+			const first = await captureAfterWorkspaceChange(repository.repositoryPath, "task-alpha", 1);
+			const second = await captureAfterWorkspaceChange(repository.repositoryPath, "task-alpha", 2);
+			// 启动进程清空了摘要上的 latestTurnCheckpoint：调用方又按第 1 轮捕获。
+			const afterRestart = await captureAfterWorkspaceChange(repository.repositoryPath, "task-alpha", 1);
+			expect(afterRestart.turn).toBe(3);
+			expect(afterRestart.ref.endsWith("/turn/3")).toBe(true);
+
+			const entries = await listTaskTurnCheckpointRefs({ cwd: repository.repositoryPath, taskId: "task-alpha" });
+			expect(entries.map((entry) => [entry.turn, entry.commit])).toEqual([
+				[1, first.commit],
+				[2, second.commit],
+				[3, afterRestart.commit],
+			]);
+			// 别的会话的编号互不影响。
+			expect((await captureAfterWorkspaceChange(repository.repositoryPath, "task-beta", 1)).turn).toBe(1);
+		} finally {
+			gitFixture.cleanup();
+		}
+	});
+
 	it("deleteAllTaskTurnCheckpointRefs 按前缀批删该任务全部 ref，且不碰其他任务", async () => {
 		const gitFixture = createIsolatedGitTestWorkspaceFixture();
 		try {

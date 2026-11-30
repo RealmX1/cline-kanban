@@ -87,8 +87,8 @@ export const peerTaskClaimSourceTaskCreationOriginSchema = z.discriminatedUnion(
 ]);
 export type PeerTaskClaimSourceTaskCreationOrigin = z.infer<typeof peerTaskClaimSourceTaskCreationOriginSchema>;
 
-// 来源卡在冻结那一刻的一度关系邻域（只读）。引用都在来源实例的命名空间里，本机不据此建关系；
-// 两端都在同一批迁移里的关系由批量认领在本机重建（M5）。
+// 来源卡在冻结那一刻的一度关系邻域（只读）。引用都在来源实例的命名空间里；记录型关系不据此在本机重建，
+// 两端都认领到本机的已生效断言型关系由 M9 的导入器经写入方路径 peer_instance_claim_import 重建。
 export const peerTaskClaimSourceRelationNeighborhoodSnapshotSchema = getRelationNeighborhoodSummaryResponseSchema
 	.pick({
 		subjectWorkUnit: true,
@@ -236,6 +236,9 @@ export const peerTaskClaimRecordSchema = z.object({
 	creationOriginImportEventRecordedAtEpochMs: z.number().int().nonnegative().nullable().default(null),
 	// 复制为独立新任务之后与来源的对账；没复制过的认领为 null。
 	copyReconciliation: peerTaskClaimCopyReconciliationSchema.nullable().default(null),
+	// M9：来源关系快照里另一端也认领到本机的断言型关系已经处理完（导入、本机已有、或确定导不了）的时刻。
+	// 为 null 的由后续激活与 runtime 启动恢复再处理（按幂等键去重）。
+	sourceAssertedRelationImportSettledAtEpochMs: z.number().int().nonnegative().nullable().default(null),
 });
 export type PeerTaskClaimRecord = z.infer<typeof peerTaskClaimRecordSchema>;
 
@@ -265,9 +268,19 @@ export const peerTaskClaimSourceSelectionSchema = z
 	})
 	.strict();
 
-export const peerTaskClaimPreviewRequestSchema = peerTaskClaimSourceSelectionSchema.extend({
-	targetWorkspaceId: z.string().min(1).nullable(),
-});
+export const peerTaskClaimPreviewRequestSchema = peerTaskClaimSourceSelectionSchema
+	.extend({
+		targetWorkspaceId: z.string().min(1).nullable(),
+		// 用户选了一个本机找到、还没登记的仓库作目标：按它算 have 提交与只迁卡片的 base ref 阻塞项（只读 Git，不登记）。
+		targetUnregisteredRepositoryPath: z.string().min(1).nullable().optional(),
+	})
+	.refine((input) => !(input.targetWorkspaceId && input.targetUnregisteredRepositoryPath), {
+		message: "targetWorkspaceId 与 targetUnregisteredRepositoryPath 只能给一个。",
+	});
+export type PeerTaskClaimPreviewRequest = z.infer<typeof peerTaskClaimPreviewRequestSchema>;
+
+const peerTaskClaimTargetRepositoryMatchSchema = z.enum(["origin_url", "directory_name"]);
+
 export const peerTaskClaimPreviewResponseSchema = z.object({
 	source: peerTaskReleasePreviewResponseSchema,
 	// 按来源的仓库目录名与 origin URL 在本机已登记项目里找到的候选；用户或 CLI 显式选定。
@@ -275,10 +288,34 @@ export const peerTaskClaimPreviewResponseSchema = z.object({
 		z.object({
 			workspaceId: z.string(),
 			workspacePath: z.string(),
-			matchedBy: z.enum(["origin_url", "directory_name"]),
+			matchedBy: peerTaskClaimTargetRepositoryMatchSchema,
 		}),
 	),
 	selectedTargetWorkspaceId: z.string().nullable(),
+	// 在本机常用的项目目录（macOS 为 ~/Documents/GitHub，再加已登记项目最常见的父目录；仓库本身在其下 1–3 层）里
+	// 找到、还没登记的同一仓库。选它作目标时随认领显式登记（界面以用户手势为授权，CLI 须附授权原话与来源）。
+	unregisteredLocalRepositoryCandidates: z
+		.array(
+			z.object({
+				repositoryPath: z.string(),
+				matchedBy: peerTaskClaimTargetRepositoryMatchSchema,
+				// 显式登记的路径预览指纹（projects.previewAdd 同一套）：登记时核对，预检之后变了就要重新预检。
+				previewFingerprint: z.string(),
+			}),
+		)
+		.default([]),
+	// 没有已登记候选、又恰好只有一个按 origin 匹配到的未登记仓库时自动预选它；只按目录名匹配到的不预选。
+	selectedUnregisteredLocalRepositoryPath: z.string().nullable().default(null),
+	// 本机已登记与未登记都没有按 origin 匹配到的、来源又有 origin 时：建议从 origin 克隆（用本机自己的凭据）。
+	// defaultTargetPath 为 null：默认位置已被占用或推不出来，要用户自己填。
+	cloneSuggestion: z.object({ gitUrl: z.string(), defaultTargetPath: z.string().nullable() }).nullable().default(null),
+	localRepositoryDiscovery: z
+		.object({
+			searchedRootDirectoryPaths: z.array(z.string()),
+			// 目录太多或超时、没搜完：没找到不代表本机没有，可以手动选目录。
+			truncated: z.boolean(),
+		})
+		.default({ searchedRootDirectoryPaths: [], truncated: false }),
 	// 本机默认放权档（由全局 agentAutonomousModeEnabled 推出）：来源卡更宽时默认收紧到它。
 	targetDefaultTaskAgentPermissionMode: z.string(),
 	// 同一来源任务已经有未结束的认领时直接给出，不另开一条。
@@ -292,8 +329,28 @@ export const peerTaskClaimPreviewResponseSchema = z.object({
 });
 export type PeerTaskClaimPreviewResponse = z.infer<typeof peerTaskClaimPreviewResponseSchema>;
 
+// 目标项目还没在本机登记时，随认领显式登记：登记一个本机已有的仓库，或从 origin 克隆再登记。
+// 登记走「添加项目」的同一条路径（projects.add）：界面请求以页面 nonce 校验通过的用户手势为授权；
+// CLI 与 agent 必须附授权原话与来源（只能登记已有仓库，克隆只在界面里做）。
+export const peerTaskClaimTargetProjectRegistrationSchema = z.discriminatedUnion("kind", [
+	z
+		.object({
+			kind: z.literal("register_local_repository"),
+			repositoryPath: z.string().min(1),
+			previewFingerprint: z.string().min(1),
+		})
+		.strict(),
+	z.object({ kind: z.literal("clone_repository"), gitUrl: z.string().min(1), targetPath: z.string().min(1) }).strict(),
+]);
+export type PeerTaskClaimTargetProjectRegistration = z.infer<typeof peerTaskClaimTargetProjectRegistrationSchema>;
+
 export const peerTaskClaimStartRequestSchema = peerTaskClaimSourceSelectionSchema.extend({
-	targetWorkspaceId: z.string().min(1),
+	// 与 targetProjectRegistration 二选一。
+	targetWorkspaceId: z.string().min(1).optional(),
+	targetProjectRegistration: peerTaskClaimTargetProjectRegistrationSchema.optional(),
+	targetProjectRegistrationAuthorization: z
+		.object({ userQuote: z.string().trim().min(1), sourceReference: z.string().trim().min(1) })
+		.optional(),
 	busyStrategy: peerTaskReleaseBusyStrategySchema,
 	keepSourceAgentPermissionMode: z.boolean().default(false),
 	agentPermissionModeAuthorization: z
@@ -308,8 +365,21 @@ export const peerTaskClaimStartRequestSchema = peerTaskClaimSourceSelectionSchem
 		.optional(),
 });
 export type PeerTaskClaimStartRequest = z.infer<typeof peerTaskClaimStartRequestSchema>;
+export const peerTaskClaimStartRequestWithExactlyOneTargetSchema = peerTaskClaimStartRequestSchema.refine(
+	(input) => Boolean(input.targetWorkspaceId) !== Boolean(input.targetProjectRegistration),
+	{ message: "targetWorkspaceId 与 targetProjectRegistration 必须恰好给一个。" },
+);
 
 export const peerTaskClaimStartResponseSchema = z.object({
+	// 认领到的本机项目；这次随认领登记（或克隆后登记）了它时 registration 说明怎么来的，原本就已登记为 null。
+	target: z
+		.object({
+			workspaceId: z.string(),
+			workspacePath: z.string(),
+			registration: z.enum(["registered_local_repository", "cloned_and_registered"]).nullable(),
+		})
+		.nullable()
+		.default(null),
 	// 预检就被挡下、没有启动认领的卡：带阻塞项原因码，CLI 与界面据此给出处理方式。
 	notStarted: z.array(
 		z.object({ taskId: z.string(), message: z.string(), blockers: z.array(peerTaskReleaseBlockerSchema) }),

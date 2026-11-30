@@ -1,40 +1,67 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import type * as NodeOs from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { type TRPCClient, TRPCClientError } from "@trpc/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
-import type { PeerTaskClaimRecord } from "../../../src/core/peer-task-claim-local-contract";
+import { encodeClaudeProjectDirectoryName } from "../../../src/agent-session-history/bounded-agent-transcript-reader";
+import type {
+	RuntimeBoardCard,
+	RuntimeProjectAddRequest,
+	RuntimeProjectSummary,
+	RuntimeTaskSessionSummary,
+	RuntimeTaskTurnCheckpoint,
+} from "../../../src/core/api-contract";
+import type { PeerTaskClaimRecord, PeerTaskClaimStartRequest } from "../../../src/core/peer-task-claim-local-contract";
 import type { TaskCreationOrigin } from "../../../src/core/task-creation-origin-contract";
 import type { TaskMainSessionHandoverMaterial } from "../../../src/core/task-main-session-handover-contract";
-import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
+import type {
+	KanbanRequestOriginActorEvidence,
+	PeerKanbanInstanceRequestOrigin,
+} from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { upsertPairedPeerKanbanInstance } from "../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { notePeerKanbanInstanceAccessTokenRejected } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-access-token-rejection-observation";
 import {
+	listPeerTaskClaimRecords,
 	mutatePeerTaskClaimRecord,
 	readPeerTaskClaimRecord,
 } from "../../../src/peer-kanban-instance-access/peer-task-claim/peer-task-claim-record-store";
 import {
 	createPeerTaskClaimService,
+	downgradeEstimatedTransferSizeBlockersWithoutTargetRepository,
 	type PeerTaskClaimService,
+	type PeerTaskClaimServiceDependencies,
 	resolveClaimedTaskAgentPermissionModeCeiling,
 } from "../../../src/peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import {
 	createPeerTaskReleaseService,
 	type PeerTaskReleaseService,
+	type PeerTaskReleaseServiceDependencies,
 } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-service";
+import type { PeerInstanceClaimExploratoryFindingsImporter } from "../../../src/peer-kanban-instance-access/peer-task-side-stores/peer-task-exploratory-findings-transfer";
 import { updatePeerKanbanInstanceAccessLocalSettings } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { previewExplicitProjectRegistration } from "../../../src/projects/explicit-project-registration";
+import { resolveProjectInputPath } from "../../../src/projects/project-path";
 import { writeTaskCardPeerInstanceOwnershipTransfer } from "../../../src/state/task-peer-instance-ownership-transfer-card-writes";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import {
+	listWorkspaceIndexEntries,
 	loadWorkspaceBoardById,
 	loadWorkspaceContext,
 	loadWorkspaceState,
 	mutateWorkspaceState,
 } from "../../../src/state/workspace-state";
 import type { RuntimeAppRouter } from "../../../src/trpc/app-router";
+import { createExploratoryApi } from "../../../src/trpc/exploratory-api";
+import { type CreateProjectsApiDependencies, createProjectsApi } from "../../../src/trpc/projects-api";
 import { ensureTaskWorktreeIfDoesntExist } from "../../../src/workspace/task-worktree";
+import {
+	buildTaskTurnCheckpointRefName,
+	captureTaskTurnCheckpoint,
+	listTaskTurnCheckpointRefs,
+} from "../../../src/workspace/turn-checkpoints";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 // 认领服务层测试夹具：同一进程里起来源 A 的迁出服务与本机 B 的认领服务，用一个可注入故障的假对端客户端把两者接起来
@@ -97,6 +124,125 @@ async function waitFor<T>(read: () => Promise<T>, accept: (value: T) => boolean,
 	throw new Error(`等不到：${label}；最后一次读到 ${JSON.stringify(last)}`);
 }
 
+// 来源 A 上一条可原生续接的 Claude 主会话（会话 ID 即卡 ID）：转录与文件备份放在隔离的 Claude 配置目录，
+// 工作树里逐轮改动并捕获三轮 turn checkpoint，摘要记着最近两轮；另有一条锚在第 3 轮 checkpoint 上的 finding。
+async function seedSourceClaudeMainSessionWithTurnHistory(input: {
+	claudeConfigDirectoryPath: string;
+	sourceRepositoryPath: string;
+	sourceWorkspaceId: string;
+	sourceWorktreePath: string;
+}) {
+	vi.stubEnv("CLAUDE_CONFIG_DIR", input.claudeConfigDirectoryPath);
+	const nativeSessionId = randomUUID();
+	const projectDirectory = join(
+		input.claudeConfigDirectoryPath,
+		"projects",
+		encodeClaudeProjectDirectoryName(await realpath(input.sourceWorktreePath)),
+	);
+	await mkdir(projectDirectory, { recursive: true });
+	const transcriptPath = join(projectDirectory, `${nativeSessionId}.jsonl`);
+	// 转录里的 file-history-snapshot 引用备份：工作树内的文件记相对路径（只有这些备份随认领带走）。
+	await writeFile(
+		transcriptPath,
+		[
+			JSON.stringify({ type: "user", sessionId: nativeSessionId, message: { role: "user", content: "开始" } }),
+			JSON.stringify({
+				type: "file-history-snapshot",
+				messageId: "m1",
+				snapshot: {
+					messageId: "m1",
+					trackedFileBackups: { "turn-1.txt": { backupFileName: "0123abcd@v1", version: 1 } },
+					timestamp: "2026-11-29T00:00:00.000Z",
+				},
+				isSnapshotUpdate: false,
+			}),
+			"",
+		].join("\n"),
+	);
+	const fileHistoryDirectory = join(input.claudeConfigDirectoryPath, "file-history", nativeSessionId);
+	await mkdir(fileHistoryDirectory, { recursive: true });
+	await writeFile(join(fileHistoryDirectory, "0123abcd@v1"), "编辑前的原文\n");
+	const checkpoints: RuntimeTaskTurnCheckpoint[] = [];
+	for (const turn of [1, 2, 3]) {
+		await writeFile(join(input.sourceWorktreePath, `turn-${turn}.txt`), `第 ${turn} 轮\n`);
+		checkpoints.push(
+			await captureTaskTurnCheckpoint({ cwd: input.sourceWorktreePath, taskId: SOURCE_TASK_ID, turn }),
+		);
+	}
+	await mutateWorkspaceState(
+		input.sourceRepositoryPath,
+		buildTaskMutationIntentForKanbanRuntimeSystemComponent("test_seed", "test"),
+		(state) => ({
+			board: state.board,
+			sessions: {
+				...state.sessions,
+				[SOURCE_TASK_ID]: {
+					taskId: SOURCE_TASK_ID,
+					state: "awaiting_review",
+					mode: null,
+					agentId: "claude",
+					workspacePath: input.sourceWorktreePath,
+					pid: null,
+					startedAt: 1,
+					updatedAt: 2,
+					lastOutputAt: 3,
+					reviewReason: "exit",
+					exitCode: 0,
+					lastHookAt: 4,
+					latestHookActivity: null,
+					turnOwner: "user",
+					liveness: "exited",
+					userTurnKind: "review",
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "claude",
+						nativeSessionId,
+						transcriptPath,
+						observedAt: 5,
+					},
+					latestTurnCheckpoint: checkpoints[2],
+					previousTurnCheckpoint: checkpoints[1],
+				} as RuntimeTaskSessionSummary,
+			},
+			value: undefined,
+		}),
+	);
+	const anchoredCommit = checkpoints[2]?.commit ?? null;
+	await createExploratoryApi({
+		onExploratoryFindingsUpdated: () => undefined,
+		loadExplorationThreadGraphProjection: async () => {
+			throw new Error("unused");
+		},
+		requestExplorationThreadGraphMaintenance: async () => {
+			throw new Error("unused");
+		},
+	}).importFindingsFromPeerInstanceClaim(input.sourceWorkspaceId, {
+		claimId: randomUUID(),
+		sourcePersistentKanbanInstanceId: "cccccccccccc",
+		findings: [
+			{
+				findingId: "finding-anchored",
+				findingTitle: "第 3 轮的结论",
+				findingBodyMarkdown: "正文",
+				findingStatus: "active",
+				supersededByFindingId: null,
+				findingGenerationSource: "user_saved",
+				provenanceLinks: [
+					{
+						linkKind: "turn_anchor",
+						conversationSessionTaskId: SOURCE_TASK_ID,
+						turnNumber: 3,
+						turnCheckpointCommit: anchoredCommit,
+					},
+				],
+				originConversationSessionTaskId: SOURCE_TASK_ID,
+				createdAt: 10,
+				updatedAt: 20,
+			},
+		],
+	});
+	return { nativeSessionId, checkpoints, fileHistoryDirectory };
+}
+
 async function harness(
 	options: {
 		creationOrigin?: () => TaskCreationOrigin;
@@ -111,9 +257,24 @@ async function harness(
 		sharedSourceHistoryBytes?: number;
 		// 来源卡的 base ref（缺省 main）。
 		sourceCardBaseRef?: string;
+		// 来源预检里报告的仓库身份（origin 与目录名）：A、B 在测试里共用一个登记簿，来源项目本身也在本机登记着，
+		// 测本机发现同一仓库时把来源说成另一个仓库，免得登记着的来源项目抢先被当成目标候选。
+		sourceRepositoryIdentity?: { originUrlWithoutCredentials: string | null; repositoryDirectoryName: string };
+		// 在本机找目标仓库时用夹具自有目录里的一个 home（平台按 macOS 推搜索根 ~/Documents/GitHub）。
+		withLocalRepositoryDiscoveryHome?: boolean;
+		// 来源卡带一条可原生续接的 Claude 主会话：转录、文件备份（file-history）、三轮 turn checkpoint，
+		// 以及一条锚在第 3 轮 checkpoint 上的 finding。
+		seedSourceClaudeMainSessionWithTurnHistory?: boolean;
+		// 本机的 findings 导入写点（缺省不接入）。
+		importExploratoryFindings?: PeerInstanceClaimExploratoryFindingsImporter;
+		// M9：来源冻结时读的关系邻域，与本机导入来源断言的写入端口（缺省都不接入）。
+		readSourceTaskRelationNeighborhood?: PeerTaskReleaseServiceDependencies["readSourceTaskRelationNeighborhood"];
+		importSourceAssertedRelation?: PeerTaskClaimServiceDependencies["importSourceEffectiveReferenceRelationAtPeerTaskClaim"];
 	} = {},
 ) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
+	// 只读的发现用 home（不是 runtime 的 HOME）：要在里面建仓库，必须位于夹具自有的项目目录下。
+	const discoveryHomeDirectoryPath = join(fixture.ownedIntegrationProjectsDirectoryPath, "discovery-home");
 	vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
 	vi.stubEnv("USERPROFILE", fixture.isolatedHomeDirectoryPath);
 	const source = fixture.createNonBareRepository({
@@ -193,6 +354,14 @@ async function harness(
 		await writeFile(join(sourceWorktreePath, "initial.txt"), "冻结前改过\n");
 		await writeFile(join(sourceWorktreePath, "untracked.txt"), "未跟踪\n");
 	}
+	const sourceTurnHistory = options.seedSourceClaudeMainSessionWithTurnHistory
+		? await seedSourceClaudeMainSessionWithTurnHistory({
+				claudeConfigDirectoryPath: join(fixture.isolatedHomeDirectoryPath, "claude-config"),
+				sourceRepositoryPath: source.repositoryPath,
+				sourceWorkspaceId: sourceScope.workspaceId,
+				sourceWorktreePath,
+			})
+		: null;
 	if (options.seedSourceMainSession)
 		await mutateWorkspaceState(
 			source.repositoryPath,
@@ -232,6 +401,9 @@ async function harness(
 		warn: () => undefined,
 		freezePollIntervalMs: 10,
 		releaseBatchBarrierTimeoutMs: 10_000,
+		...(options.readSourceTaskRelationNeighborhood
+			? { readSourceTaskRelationNeighborhood: options.readSourceTaskRelationNeighborhood }
+			: {}),
 		...(options.collectTaskMainSessionHandoverMaterial
 			? { collectTaskMainSessionHandoverMaterial: options.collectTaskMainSessionHandoverMaterial }
 			: {}),
@@ -261,7 +433,12 @@ async function harness(
 		taskPeerRelease: {
 			preview: {
 				query: (input: Parameters<PeerTaskReleaseService["preview"]>[1]) =>
-					handle("preview", () => release.preview(sourceScope, input)),
+					handle("preview", async () => {
+						const response = await release.preview(sourceScope, input);
+						return options.sourceRepositoryIdentity
+							? { ...response, repository: { ...response.repository, ...options.sourceRepositoryIdentity } }
+							: response;
+					}),
 			},
 			request: {
 				mutate: (input: Parameters<PeerTaskReleaseService["request"]>[2]) =>
@@ -341,6 +518,18 @@ async function harness(
 			copyReconciliationInitialDelayMs: 40,
 			copyReconciliationMaximumDelayMs: 80,
 			readLocalPersistentKanbanInstanceId: async () => LOCAL_PEER_INSTANCE_ID,
+			...(options.importExploratoryFindings
+				? { importExploratoryFindingsFromPeerInstanceClaim: options.importExploratoryFindings }
+				: {}),
+			...(options.importSourceAssertedRelation
+				? { importSourceEffectiveReferenceRelationAtPeerTaskClaim: options.importSourceAssertedRelation }
+				: {}),
+			...(options.withLocalRepositoryDiscoveryHome
+				? {
+						localRepositoryDiscoveryHomeDirectoryPath: () => discoveryHomeDirectoryPath,
+						localRepositoryDiscoveryPlatform: "darwin" as const,
+					}
+				: {}),
 			recordTaskCreationOriginImport: (input, onRecorded) => {
 				recordedCreationOriginImports.push(input.claimId);
 				void onRecorded();
@@ -451,6 +640,9 @@ async function harness(
 	};
 
 	return {
+		fixture,
+		sourceTurnHistory,
+		discoveryHomeDirectoryPath,
 		source,
 		target,
 		sourceScope,
@@ -901,6 +1093,272 @@ describe("认领服务：复制为独立新任务之后与来源的对账", () =
 	});
 });
 
+describe("认领服务：在本机找目标仓库并随认领登记", () => {
+	// 夹具不许配置指向夹具外的 remote：origin 用夹具里的裸仓库（file:// URL），只读它的 URL，不会去 fetch。
+	const harnessWithWidgetSource = async () => {
+		const identity = { originUrlWithoutCredentials: null as string | null, repositoryDirectoryName: "widget" };
+		const h = await harness({ sourceRepositoryIdentity: identity, withLocalRepositoryDiscoveryHome: true });
+		const bareOrigin = (name: string) =>
+			pathToFileURL(h.fixture.createBareRepository({ repositoryDirectoryName: name }).repositoryPath).href;
+		const sourceOrigin = bareOrigin("widget-origin.git");
+		identity.originUrlWithoutCredentials = sourceOrigin;
+		return { h, sourceOrigin, bareOrigin };
+	};
+
+	// 在发现用 home 的 Documents/GitHub 下按相对路径建一个仓库（带 origin 与一次提交）。
+	const createLocalRepository = async (
+		h: Awaited<ReturnType<typeof harness>>,
+		relativePath: string,
+		originUrl: string | null,
+	) => {
+		const repositoryPath = join(h.discoveryHomeDirectoryPath, "Documents", "GitHub", relativePath);
+		await mkdir(repositoryPath, { recursive: true });
+		const repository = h.fixture.createNonBareRepositoryAtOwnedPath({ repositoryPath, initialBranchName: "main" });
+		if (originUrl) repository.runGit(["remote", "add", "origin", originUrl]);
+		await writeFile(join(repositoryPath, "local.txt"), "本机副本\n");
+		repository.commitAllRepositoryFilesAtDate({
+			message: "本机副本",
+			authorAndCommitterIsoDate: "2026-01-03T00:00:00Z",
+		});
+		return realpath(repositoryPath);
+	};
+	const previewWithoutTarget = (h: Awaited<ReturnType<typeof harness>>) =>
+		h.claim.preview({
+			sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+			sourceWorkspaceId: h.sourceScope.workspaceId,
+			taskIds: [SOURCE_TASK_ID],
+			targetWorkspaceId: null,
+		});
+	const projectsApiWithStubbedRuntime = () =>
+		createProjectsApi({
+			getActiveWorkspacePath: () => null,
+			getActiveWorkspaceId: () => null,
+			rememberWorkspace: () => undefined,
+			setActiveWorkspace: async () => undefined,
+			resolveProjectInputPath,
+			assertPathIsDirectory: async () => undefined,
+			hasGitRepository: (path: string) => existsSync(join(path, ".git")),
+			summarizeProjectTaskCounts: async () => ({ backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 }),
+			createProjectSummary: (project: { workspaceId: string; repoPath: string }) =>
+				({ id: project.workspaceId, path: project.repoPath }) as unknown as RuntimeProjectSummary,
+			broadcastRuntimeProjectsUpdated: () => undefined,
+			warn: () => undefined,
+			serverCwd: process.cwd(),
+			// 只用到 addProject；合并服务在构造时就被取用，给个空壳。
+			duplicateProjectConsolidationService: {},
+		} as unknown as CreateProjectsApiDependencies);
+	const CLI_EVIDENCE: KanbanRequestOriginActorEvidence = {
+		decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+	};
+	const WEB_UI_EVIDENCE: KanbanRequestOriginActorEvidence = {
+		decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+		webUiPageLoadRequestOriginNonceVerificationStatus: "verified",
+	};
+	const startWithRegistration = (
+		h: Awaited<ReturnType<typeof harness>>,
+		registration: { repositoryPath: string; previewFingerprint: string },
+		evidence: KanbanRequestOriginActorEvidence,
+		authorization?: { userQuote: string; sourceReference: string },
+	) =>
+		h.claim.start(
+			{
+				sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+				sourceWorkspaceId: h.sourceScope.workspaceId,
+				taskIds: [SOURCE_TASK_ID],
+				targetProjectRegistration: { kind: "register_local_repository", ...registration },
+				...(authorization ? { targetProjectRegistrationAuthorization: authorization } : {}),
+				busyStrategy: "wait_until_ready",
+				keepSourceAgentPermissionMode: false,
+			},
+			{ claimInitiator: { initiatorKind: "web_ui_user" }, ledgerActorEnvelope: null },
+			{ registerTargetProject: (request) => projectsApiWithStubbedRuntime().addProject(null, request, evidence) },
+		);
+
+	it(
+		"~/Documents/GitHub 下第 2 层的同源仓库：预检列为未登记候选并预选；第 4 层的找不到",
+		{ timeout: 60_000 },
+		async () => {
+			const { h, sourceOrigin } = await harnessWithWidgetSource();
+			const found = await createLocalRepository(h, "acme/widget", sourceOrigin);
+			const tooDeep = await createLocalRepository(h, "a/b/c/widget", sourceOrigin);
+			const preview = await previewWithoutTarget(h);
+			expect(preview.targetProjectCandidates).toEqual([]);
+			expect(preview.selectedTargetWorkspaceId).toBeNull();
+			expect(preview.unregisteredLocalRepositoryCandidates.map((candidate) => candidate.repositoryPath)).toEqual([
+				found,
+			]);
+			expect(preview.unregisteredLocalRepositoryCandidates[0]?.matchedBy).toBe("origin_url");
+			expect(preview.selectedUnregisteredLocalRepositoryPath).toBe(found);
+			expect(
+				preview.unregisteredLocalRepositoryCandidates.some((candidate) => candidate.repositoryPath === tooDeep),
+			).toBe(false);
+			expect(preview.cloneSuggestion).toBeNull();
+			expect(preview.localRepositoryDiscovery.searchedRootDirectoryPaths[0]).toBe(
+				join(h.discoveryHomeDirectoryPath, "Documents", "GitHub"),
+			);
+			// 选它作目标再预检：have 按它算（只读），它照样不算已登记。
+			const targeted = await h.claim.preview({
+				sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+				sourceWorkspaceId: h.sourceScope.workspaceId,
+				taskIds: [SOURCE_TASK_ID],
+				targetWorkspaceId: null,
+				targetUnregisteredRepositoryPath: found,
+			});
+			expect(targeted.selectedUnregisteredLocalRepositoryPath).toBe(found);
+			expect((await listWorkspaceIndexEntries()).some((entry) => entry.repoPath === found)).toBe(false);
+		},
+	);
+
+	it(
+		"只按目录名对上的仓库不预选；什么都没找到时给克隆建议（默认 ~/Documents/GitHub/<仓库名>）",
+		{ timeout: 60_000 },
+		async () => {
+			const { h, sourceOrigin, bareOrigin } = await harnessWithWidgetSource();
+			await mkdir(join(h.discoveryHomeDirectoryPath, "Documents", "GitHub"), { recursive: true });
+			const empty = await previewWithoutTarget(h);
+			expect(empty.unregisteredLocalRepositoryCandidates).toEqual([]);
+			expect(empty.cloneSuggestion).toEqual({
+				gitUrl: sourceOrigin,
+				defaultTargetPath: join(h.discoveryHomeDirectoryPath, "Documents", "GitHub", "widget"),
+			});
+			const sameNameOnly = await createLocalRepository(h, "forks/widget", bareOrigin("someone-else-widget.git"));
+			const preview = await h.createClaimService().preview({
+				sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+				sourceWorkspaceId: h.sourceScope.workspaceId,
+				taskIds: [SOURCE_TASK_ID],
+				targetWorkspaceId: null,
+			});
+			expect(preview.unregisteredLocalRepositoryCandidates).toMatchObject([
+				{ repositoryPath: sameNameOnly, matchedBy: "directory_name" },
+			]);
+			expect(preview.selectedUnregisteredLocalRepositoryPath).toBeNull();
+			// 只按目录名对上的不算找到了同一个仓库：照样给克隆建议。
+			expect(preview.cloneSuggestion?.gitUrl).toBe(sourceOrigin);
+		},
+	);
+
+	it("只按目录名对上的已登记项目不挡唯一同源的未登记仓库的预选", { timeout: 60_000 }, async () => {
+		const { h, sourceOrigin, bareOrigin } = await harnessWithWidgetSource();
+		const sameNameOnly = await createLocalRepository(h, "forks/widget", bareOrigin("someone-else-widget.git"));
+		const registered = await projectsApiWithStubbedRuntime().addProject(
+			null,
+			{
+				path: sameNameOnly,
+				previewFingerprint: (await previewExplicitProjectRegistration(sameNameOnly)).previewFingerprint,
+			},
+			WEB_UI_EVIDENCE,
+		);
+		expect(registered.ok).toBe(true);
+		const found = await createLocalRepository(h, "acme/widget", sourceOrigin);
+		const preview = await h.createClaimService().preview({
+			sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+			sourceWorkspaceId: h.sourceScope.workspaceId,
+			taskIds: [SOURCE_TASK_ID],
+			targetWorkspaceId: null,
+		});
+		expect(preview.targetProjectCandidates).toMatchObject([
+			{ workspacePath: sameNameOnly, matchedBy: "directory_name" },
+		]);
+		expect(preview.selectedTargetWorkspaceId).toBeNull();
+		expect(preview.selectedUnregisteredLocalRepositoryPath).toBe(found);
+	});
+
+	it(
+		"随认领克隆：地址不是来源仓库、或目标路径已是另一个已登记项目时拒绝；来源没有可发起的卡时不登记也不克隆",
+		{ timeout: 90_000 },
+		async () => {
+			const { h, sourceOrigin, bareOrigin } = await harnessWithWidgetSource();
+			const registerTargetProject = vi.fn(async (request: RuntimeProjectAddRequest) =>
+				projectsApiWithStubbedRuntime().addProject(null, request, WEB_UI_EVIDENCE),
+			);
+			const startClone = (gitUrl: string, targetPath: string, extra: Partial<PeerTaskClaimStartRequest> = {}) =>
+				h.claim.start(
+					{
+						sourcePeerInstanceId: SOURCE_PEER_INSTANCE_ID,
+						sourceWorkspaceId: h.sourceScope.workspaceId,
+						taskIds: [SOURCE_TASK_ID],
+						targetProjectRegistration: { kind: "clone_repository", gitUrl, targetPath },
+						busyStrategy: "wait_until_ready",
+						keepSourceAgentPermissionMode: false,
+						...extra,
+					},
+					{ claimInitiator: { initiatorKind: "web_ui_user" }, ledgerActorEnvelope: null },
+					{ registerTargetProject },
+				);
+			const cloneTargetPath = join(h.discoveryHomeDirectoryPath, "Documents", "GitHub", "widget");
+			await expect(startClone(bareOrigin("not-the-source.git"), cloneTargetPath)).rejects.toThrow(/origin 不一致/u);
+			// 路径上已是另一个已登记项目（与来源不同源）：绝不认领进去。
+			const unrelated = await createLocalRepository(h, "unrelated", bareOrigin("unrelated-origin.git"));
+			const registered = await projectsApiWithStubbedRuntime().addProject(
+				null,
+				{
+					path: unrelated,
+					previewFingerprint: (await previewExplicitProjectRegistration(unrelated)).previewFingerprint,
+				},
+				WEB_UI_EVIDENCE,
+			);
+			expect(registered.ok).toBe(true);
+			await expect(startClone(sourceOrigin, unrelated)).rejects.toThrow(/不是来源仓库/u);
+			// 来源上的卡已换代：一张都发起不了，不克隆、不登记。
+			const notStartable = await startClone(sourceOrigin, cloneTargetPath, {
+				expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId: { [SOURCE_TASK_ID]: SOURCE_TASK_CREATED_AT + 1 },
+			});
+			expect(notStartable).toMatchObject({ target: null, claims: [] });
+			expect(notStartable.notStarted[0]?.message).toContain("已经换代");
+			expect(registerTargetProject).not.toHaveBeenCalled();
+			expect(existsSync(cloneTargetPath)).toBe(false);
+			expect(await listPeerTaskClaimRecords()).toEqual([]);
+		},
+	);
+
+	it("没有目标仓库时按完整历史估算的体量超限降为提示，按改动文件原始大小判的超限照旧挡住", () => {
+		const blocker = (detailCode: string) => ({
+			code: "git_working_state_not_transferable" as const,
+			detailCode,
+			message: `${detailCode}。`,
+		});
+		const source = {
+			tasks: [
+				{ blockers: [blocker("estimated_transfer_size_exceeds_limit")], notices: [] },
+				{ blockers: [blocker("transfer_size_exceeds_limit")], notices: [] },
+			],
+		} as unknown as Parameters<typeof downgradeEstimatedTransferSizeBlockersWithoutTargetRepository>[0];
+		downgradeEstimatedTransferSizeBlockersWithoutTargetRepository(source);
+		expect(source.tasks[0]?.blockers).toEqual([]);
+		expect(source.tasks[0]?.notices[0]?.message).toContain("克隆之后");
+		expect(source.tasks[1]?.blockers.map((entry) => entry.detailCode)).toEqual(["transfer_size_exceeds_limit"]);
+	});
+
+	it("CLI 形态不附授权不登记；附授权（或界面手势）才登记并认领到这个仓库", { timeout: 90_000 }, async () => {
+		const { h, sourceOrigin } = await harnessWithWidgetSource();
+		const found = await createLocalRepository(h, "acme/widget", sourceOrigin);
+		const preview = await previewWithoutTarget(h);
+		const candidate = preview.unregisteredLocalRepositoryCandidates[0];
+		if (!candidate) throw new Error("没找到本机仓库");
+		await expect(startWithRegistration(h, candidate, CLI_EVIDENCE)).rejects.toThrow(/用户授权原话/u);
+		expect((await listWorkspaceIndexEntries()).some((entry) => entry.repoPath === found)).toBe(false);
+		expect((await listPeerTaskClaimRecords()).length).toBe(0);
+		// 指纹对不上（预检之后登记状态变了）：不登记。
+		await expect(
+			startWithRegistration(h, { ...candidate, previewFingerprint: "0".repeat(64) }, WEB_UI_EVIDENCE),
+		).rejects.toThrow(/重新预检/u);
+		const started = await startWithRegistration(h, candidate, CLI_EVIDENCE, {
+			userQuote: "认领到本机，顺便登记这个仓库",
+			sourceReference: "测试",
+		});
+		expect(started.target).toMatchObject({ workspacePath: found, registration: "registered_local_repository" });
+		const registered = (await listWorkspaceIndexEntries()).find((entry) => entry.repoPath === found);
+		expect(registered?.workspaceId).toBe(started.target?.workspaceId);
+		const claimId = started.claims[0]?.claimId;
+		if (!claimId) throw new Error(`认领没有启动：${JSON.stringify(started.notStarted)}`);
+		const active = await h.waitForRecord(claimId, (record) => record.phase === "active", "激活");
+		expect(active.target.workspacePath).toBe(found);
+		// 重放同一请求（例如上次应答丢了）：仓库已登记，直接用，不再登记第二次。
+		const replayed = await startWithRegistration(h, candidate, WEB_UI_EVIDENCE);
+		expect(replayed.target).toMatchObject({ workspaceId: started.target?.workspaceId, registration: null });
+	});
+});
+
 describe("认领服务：发起时的绑定与权限上限", () => {
 	it("发起时来源卡已换代（与预检时看到的不是同一张）就不认领", { timeout: 60_000 }, async () => {
 		const h = await harness();
@@ -1070,6 +1528,87 @@ describe("认领服务：主会话 fallback 时的交接材料", () => {
 	});
 });
 
+describe("认领服务：各轮的工作区快照与 Claude 文件备份", () => {
+	it(
+		"主会话原生续接：checkpoint 发布到本机会话、摘要接着来源的轮次，上一轮的 diff 读得出来；finding 的轮次锚保留提交；文件备份随材料到本机",
+		{ timeout: 90_000 },
+		async () => {
+			const importedFindings: Parameters<PeerInstanceClaimExploratoryFindingsImporter>[1]["findings"] = [];
+			const h = await harness({
+				seedSourceClaudeMainSessionWithTurnHistory: true,
+				importExploratoryFindings: async (_workspaceId, input) => {
+					importedFindings.push(...input.findings);
+					return { importedFindingCount: input.findings.length };
+				},
+			});
+			const history = h.sourceTurnHistory;
+			if (!history) throw new Error("没有来源会话历史");
+			const claimId = await h.startClaim();
+			const activated = await h.waitForRecord(claimId, (record) => record.phase === "active", "激活");
+			expect(activated.sessionImport?.mainSessionContinuation).toBe("native_resume");
+			expect(activated.manifest?.blobs.map((blob) => blob.label)).toEqual(
+				expect.arrayContaining(["turn_checkpoints", "claude_file_history"]),
+			);
+			expect(
+				[...(activated.sessionImport?.notices ?? []), ...activated.notices].filter((notice) =>
+					/turn_checkpoints|claude_file_history/u.test(notice.code),
+				),
+			).toEqual([]);
+			const targetSessionId = activated.reservedTargetTaskId;
+			const targetSummary = (await loadWorkspaceState(h.target.repositoryPath)).sessions[targetSessionId];
+			const [turn1, turn2, turn3] = history.checkpoints;
+			if (!turn1 || !turn2 || !turn3) throw new Error("缺少来源 checkpoint");
+			// 下一轮接着来源的轮次号（latest.turn + 1 = 4）。
+			expect(targetSummary?.latestTurnCheckpoint).toEqual({
+				...turn3,
+				ref: buildTaskTurnCheckpointRefName(targetSessionId, 3),
+			});
+			expect(targetSummary?.previousTurnCheckpoint).toEqual({
+				...turn2,
+				ref: buildTaskTurnCheckpointRefName(targetSessionId, 2),
+			});
+			expect(await listTaskTurnCheckpointRefs({ cwd: h.target.repositoryPath, taskId: targetSessionId })).toEqual(
+				[turn1, turn2, turn3].map((checkpoint) => ({
+					turn: checkpoint.turn,
+					ref: buildTaskTurnCheckpointRefName(targetSessionId, checkpoint.turn),
+					commit: checkpoint.commit,
+				})),
+			);
+			expect(h.target.runGit(["diff", "--name-only", turn2.commit, turn3.commit]).stdout.trim().split("\n")).toEqual(
+				["turn-3.txt"],
+			);
+			// 认领方第一次启动会话会清空摘要上的 checkpoint，调用方又按第 1 轮捕获：实际编号接着迁来的轮次，不覆盖它们。
+			const firstTurnOnTarget = await captureTaskTurnCheckpoint({
+				cwd: h.target.repositoryPath,
+				taskId: targetSessionId,
+				turn: 1,
+			});
+			expect(firstTurnOnTarget.turn).toBe(4);
+			expect(
+				(await listTaskTurnCheckpointRefs({ cwd: h.target.repositoryPath, taskId: targetSessionId })).map(
+					(entry) => [entry.turn, entry.commit],
+				),
+			).toEqual([
+				[1, turn1.commit],
+				[2, turn2.commit],
+				[3, turn3.commit],
+				[4, firstTurnOnTarget.commit],
+			]);
+			expect(importedFindings).toHaveLength(1);
+			expect(importedFindings[0]?.provenanceLinks).toEqual([
+				{
+					linkKind: "turn_anchor",
+					conversationSessionTaskId: targetSessionId,
+					turnNumber: 3,
+					turnCheckpointCommit: turn3.commit,
+				},
+			]);
+			// 测试里 A、B 共用一个 Claude 配置目录：备份已在原处，按重放处理（落位到别的配置目录见会话历史迁移的单测）。
+			expect(existsSync(join(history.fileHistoryDirectory, "0123abcd@v1"))).toBe(true);
+		},
+	);
+});
+
 describe("认领服务：撤权与创始来源", () => {
 	it(
 		"撤权前发出、撤权后才返回的材料读取按清理代次丢弃：认领以来源拒绝访问结束，读来的内容一并清掉",
@@ -1125,5 +1664,120 @@ describe("认领服务：撤权与创始来源", () => {
 		);
 		expect(activated.sourceTaskCreationOrigin?.readState).toBe("read");
 		expect(h.recordedCreationOriginImports).toEqual([claimId]);
+	});
+});
+
+describe("认领服务：跨实例关系接续（M9）", () => {
+	it("两张卡都认领到本机：来源上已生效的断言在本机重建一次，两条认领都收口", { timeout: 90_000 }, async () => {
+		const importCalls: Parameters<
+			NonNullable<PeerTaskClaimServiceDependencies["importSourceEffectiveReferenceRelationAtPeerTaskClaim"]>
+		>[0][] = [];
+		let sourceWorkspaceIdOfRelation = "";
+		const sourceCardRef = (taskId: string, incarnation: number) => ({
+			workUnitType: "kanban_board_card" as const,
+			workspaceId: sourceWorkspaceIdOfRelation,
+			taskId,
+			taskIncarnationCreatedAtEpochMs: incarnation,
+		});
+		const h = await harness({
+			additionalSourceTaskIds: ["clm02"],
+			readSourceTaskRelationNeighborhood: async (task) => {
+				sourceWorkspaceIdOfRelation = task.workspaceId;
+				const subject = sourceCardRef(SOURCE_TASK_ID, SOURCE_TASK_CREATED_AT);
+				const anchor = sourceCardRef("clm02", SOURCE_TASK_CREATED_AT + 1);
+				const self = sourceCardRef(task.taskId, task.taskIncarnationCreatedAtEpochMs);
+				return {
+					subjectWorkUnit: {
+						workUnitKey: `card:${task.taskId}`,
+						workUnit: self,
+						workUnitDisplayLabel: `task ${task.taskId}`,
+						kanbanBoardCardIdentity: null,
+					},
+					recordedRelations: [],
+					assertedRelations: [
+						{
+							relationId: "asserted-relation-on-source",
+							relationKind: "reference_reuses_produced_outputs_of",
+							relationStatementSubjectWorkUnitRef: subject,
+							relationStatementAnchorWorkUnitRef: anchor,
+							relationAssertionNaturalKey: "source-natural-key",
+							assertionEffectivenessState: "applied_and_effective",
+							assertedRelationStateVersion: 1,
+							relationFirstEstablishedAt: 50,
+							relationLastUpdatedAt: 50,
+							relationAsserterActorKind: "kanban_board_card_work_unit",
+							relationAsserterWorkUnitRef: subject,
+							relationAsserterPolicyIdentityKey: null,
+							relationContributingAgentWorkUnitRefs: [subject],
+							relationAssertionRationaleOneSentence: "复用 clm02 的产物",
+							relationAssertionEvidencePointers: [],
+							assertedRelationKindSpecificAttributes: { reusedOutputSummary: "解析器" },
+							effectiveConfirmableChangeIdForCurrentAssertionState: "change-on-source",
+							effectiveConfirmableChangeDecisionSource: "strategy_requires_no_user_review",
+							effectiveConfirmableChangeAppliedAt: 50,
+							decisionSourcesOfEffectiveAssertion: ["strategy_requires_no_user_review"],
+							reassertingActorKinds: [],
+							revokedAt: null,
+							relationAssertionRevocationReason: null,
+							revokedByActorKind: null,
+						},
+					],
+					neighborWorkUnits: [],
+					secondHopRecordedRelations: [],
+					secondHopNeighborWorkUnits: [],
+					conversationSessionOwnershipConflictDiagnostics: [],
+					renderedNeighborhoodSummaryText: "",
+					hasAnyRelationVisibleByDefault: true,
+					recordedInterWorkUnitRelationProjectionTableVersion: 9,
+					projectedThroughGlobalCommittedEventSequence: 1,
+				};
+			},
+			importSourceAssertedRelation: async (input) => {
+				importCalls.push(input);
+				return importCalls.length === 1
+					? { importOutcome: "imported", relationId: "imported-relation" }
+					: { importOutcome: "already_effective_on_this_instance", relationId: "imported-relation" };
+			},
+		});
+		const claimIds = await h.startClaims([SOURCE_TASK_ID, "clm02"]);
+		expect(claimIds).toHaveLength(2);
+		const settled = await Promise.all(
+			claimIds.map((claimId) =>
+				h.waitForRecord(
+					claimId,
+					(record) => record.phase === "active" && record.sourceAssertedRelationImportSettledAtEpochMs !== null,
+					"激活并处理完来源关系",
+				),
+			),
+		);
+		const [subjectRecord, anchorRecord] = settled;
+		if (!subjectRecord || !anchorRecord) throw new Error("缺认领记录");
+		expect(importCalls.length).toBeGreaterThanOrEqual(1);
+		for (const call of importCalls)
+			expect(call).toMatchObject({
+				subject: {
+					workspaceId: h.targetScope.workspaceId,
+					taskId: subjectRecord.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: subjectRecord.targetTaskIncarnationCreatedAtEpochMs,
+				},
+				anchor: {
+					workspaceId: h.targetScope.workspaceId,
+					taskId: anchorRecord.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: anchorRecord.targetTaskIncarnationCreatedAtEpochMs,
+				},
+				relationKind: "reference_reuses_produced_outputs_of",
+				assertedRelationKindSpecificAttributes: { reusedOutputSummary: "解析器" },
+				importedFromSourceKanbanInstanceAtPeerTaskClaim: {
+					sourcePersistentKanbanInstanceId: SOURCE_PEER_INSTANCE_ID,
+					sourceRelationId: "asserted-relation-on-source",
+					peerTaskClaimIdsOfRelationEndpoints: [subjectRecord.claimId, anchorRecord.claimId],
+				},
+				sourceAsserterWorkUnitClaimedToThisInstance: {
+					taskId: subjectRecord.reservedTargetTaskId,
+				},
+			});
+		expect(settled.flatMap((record) => record.notices).map((notice) => notice.code)).not.toContain(
+			"source_asserted_relations_not_imported",
+		);
 	});
 });

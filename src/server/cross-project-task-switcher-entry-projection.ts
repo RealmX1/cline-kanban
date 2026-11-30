@@ -52,6 +52,9 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 		agentSessionHasNoEstablishedAcpConnection: sessionFacts?.agentSessionHasNoEstablishedAcpConnection ?? false,
 		baseRef: card.baseRef,
 		...(card.worktreeMode ? { worktreeMode: card.worktreeMode } : {}),
+		...(card.taskPeerInstanceOwnershipTransfer
+			? { taskPeerInstanceOwnershipTransfer: card.taskPeerInstanceOwnershipTransfer }
+			: {}),
 	};
 }
 
@@ -109,6 +112,10 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 	activityHorizonMs: number;
 	executionsById?: ReadonlyMap<string, OwnedBackgroundWorkWaitingProjectionExecution>;
 	taskEditorCreationAgentStartupProgressByTaskId?: ReadonlyMap<string, TaskEditorCreationSubmissionStatus>;
+	// 已迁到另一台实例的墓碑卡（只读，迁移后的卡在对方实例上）是否产出条目。界面的广播与「显示更早」要带上：
+	// Recent 选了「已迁出」筛选时才显示，其余分组一律不收（section-assignment）。CLI 的全项目分组查询不带，
+	// 输出与以前一致。
+	includesCardsMovedOutToPeerInstance?: boolean;
 }): RuntimeCrossProjectTaskSwitcherEntry[] {
 	const activityHorizonStartAt = input.nowMs - input.activityHorizonMs;
 	const entries: RuntimeCrossProjectTaskSwitcherEntry[] = [];
@@ -125,8 +132,7 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 	}
 	for (const column of input.board.columns) {
 		for (const card of column.cards) {
-			// 已迁到另一台实例的墓碑卡（只读，迁移后的卡在对方实例上）不进跨项目切换器：看板上它们在默认折叠的「已迁出」组里。
-			if (isTaskCardMovedOutToPeerInstance(card)) continue;
+			if (!input.includesCardsMovedOutToPeerInstance && isTaskCardMovedOutToPeerInstance(card)) continue;
 			const mainSessionId = resolveMainTaskConversationSessionId(card);
 			const mainSessionFacts = resolveCurrentMainConversationTaskSessionFactsWithVerifiedCardOwnership(
 				card,
