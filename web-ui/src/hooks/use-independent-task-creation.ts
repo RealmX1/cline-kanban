@@ -33,6 +33,7 @@ export function useIndependentTaskCreation(
 	const current = useRef(draft);
 	const edits = useRef(0);
 	const savedEdits = useRef(0);
+	const descriptionEdit = useRef(0);
 	const epoch = useRef(0);
 	const saveChain = useRef(Promise.resolve());
 	const autoGenerate = useRef(false);
@@ -43,13 +44,25 @@ export function useIndependentTaskCreation(
 	}
 	function accept(value: IndependentTaskCreationDraft, startedAtEdit: number) {
 		if (value.requestId !== current.current?.requestId || value.revision < current.current.revision) return;
-		replace(edits.current === startedAtEdit ? value : { ...value, ...editableFields(current.current) });
+		if (edits.current === startedAtEdit) {
+			replace(value);
+			return;
+		}
+		replace({
+			...value,
+			...editableFields(current.current),
+			userTaskDescription:
+				descriptionEdit.current > Math.max(startedAtEdit, savedEdits.current)
+					? current.current.userTaskDescription
+					: value.userTaskDescription,
+		});
 	}
 	async function persistEdits() {
 		const run = async () => {
 			const value = current.current;
 			if (!value || savedEdits.current === edits.current || value.status === "created") return;
 			const version = edits.current;
+			const userTaskDescriptionWasEditedByUser = descriptionEdit.current > savedEdits.current;
 			let revision = value.revision;
 			try {
 				// 生成开始会推进服务端版本；冲突时只刷新版本，不丢本地编辑。
@@ -59,6 +72,10 @@ export function useIndependentTaskCreation(
 					requestId: value.requestId,
 					expectedRevision: revision,
 					...editableFields(value),
+					userTaskDescriptionWasEditedByUser,
+					userTaskDescription: userTaskDescriptionWasEditedByUser
+						? value.userTaskDescription
+						: remote.userTaskDescription,
 				});
 				accept(updated, version);
 				savedEdits.current = version;
@@ -74,6 +91,7 @@ export function useIndependentTaskCreation(
 	function edit(fields: Partial<EditableDraftFields>) {
 		if (!current.current) return;
 		edits.current++;
+		if (fields.userTaskDescription !== undefined) descriptionEdit.current = edits.current;
 		replace({ ...current.current, ...fields });
 	}
 	useEffect(() => {
@@ -136,6 +154,7 @@ export function useIndependentTaskCreation(
 			if (epoch.current !== requestEpoch) return;
 			edits.current = 0;
 			savedEdits.current = 0;
+			descriptionEdit.current = 0;
 			replace(result);
 			autoGenerate.current = !existing;
 		} catch (cause) {
@@ -149,10 +168,11 @@ export function useIndependentTaskCreation(
 		if (draft.status === "waiting_for_source_turn") {
 			const requestEpoch = epoch.current;
 			const timer = window.setTimeout(() => {
+				const startedAtEdit = edits.current;
 				void client.prepare
 					.mutate({ requestId: draft.requestId, sourceTaskId, sourceTaskConversationSessionId })
 					.then((value) => {
-						if (epoch.current === requestEpoch) accept(value, edits.current);
+						if (epoch.current === requestEpoch) accept(value, startedAtEdit);
 					})
 					.catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)));
 			}, 2000);

@@ -19,6 +19,11 @@ export function sourceAgentDraftGenerationUnavailableReason(
 		return "当前仅 Claude 来源支持无工具的建议生成分身；可使用 Kanban 模型或手动填写。";
 	if (record.sourceSummary?.agentSessionForkReplayLaunchArguments?.sourceAgentId !== "claude")
 		return "缺少来源实际启动参数快照，无法可靠复用来源 Agent。";
+	if (
+		record.sourceSummary.agentSessionForkReplayLaunchArguments.hasUnreplayableSystemPromptOption ||
+		record.sourceSummary.sessionSystemPromptSnapshot?.base.status === "handed_to_harness"
+	)
+		return "来源使用了原生系统提示词覆盖，请用 Kanban 模型或手动填写。";
 	return null;
 }
 

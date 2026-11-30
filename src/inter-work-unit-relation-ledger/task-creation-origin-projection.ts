@@ -18,6 +18,7 @@ import {
 	type TaskMigrationHistoryEntry,
 	taskCreationOriginImportedFromSourceKanbanInstanceCardEventPayloadSchema,
 } from "../core/task-creation-origin-contract";
+import { taskCreationSourceRequestReferenceSchema } from "../core/task-creation-record-contract";
 import { listConversationSessionOwnershipPeriodsOfWorkUnit } from "./conversation-session-ownership-period-projection-from-ledger-events";
 import {
 	buildInterWorkUnitRelationWorkUnitKey,
@@ -512,6 +513,7 @@ export function assembleTaskCreationOriginOfKanbanBoardCardIdentity(
 				}
 			: null;
 	const creator = resolveTaskCreatorOfCreationActor(identity);
+	const creationRecord = identity.creationEventEnvelope?.taskCreationRecord;
 	return {
 		recordState: "recorded",
 		notRecordedReason: null,
@@ -529,6 +531,24 @@ export function assembleTaskCreationOriginOfKanbanBoardCardIdentity(
 		creationOriginSource: "owning_kanban_instance_ledger",
 		migrationHistory,
 		creationLedgerEventId: identity.creationEventEnvelope?.creationLedgerEventId ?? null,
+		...(creationRecord?.resolvedStartupSettings
+			? { resolvedStartupSettings: creationRecord.resolvedStartupSettings }
+			: {}),
+		...(creationRecord?.sourceRequest
+			? { sourceRequestReference: taskCreationSourceRequestReferenceSchema.parse(creationRecord.sourceRequest) }
+			: creationRecord?.codexSource
+				? {
+						sourceRequestReference: {
+							kind: "codex_native_tool_call",
+							sourceReference: `codex-tool:${computeSha256HexOfUtf8Text(
+								JSON.stringify([
+									creationRecord.codexSource.nativeSessionId,
+									creationRecord.codexSource.toolCallId,
+								]),
+							)}`,
+						},
+					}
+				: {}),
 	};
 }
 

@@ -2502,6 +2502,63 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		);
 	});
 
+	it("persists the current generation's system prompt evidence after PTY refresh", async () => {
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		const snapshot = {
+			harness: "claude",
+			kanbanGuidance: null,
+			guidanceTemplate: null,
+			usesCustomGuidance: true,
+			extraAppend: "Recorded guidance",
+			generatedGuidance: [],
+			base: { status: "unrecorded", source: null, text: null },
+			append: { status: "awaiting_user_prompt", source: "启动用户消息", text: "Recorded guidance" },
+			replayNativeBase: null,
+		} satisfies NonNullable<RuntimeTaskSessionSummary["sessionSystemPromptSnapshot"]>;
+		const refreshed = createSummary({
+			runtimeSessionIncarnationId: "refreshed-generation",
+			sessionSystemPromptSnapshot: snapshot,
+		});
+		let live = createSummary({ runtimeSessionIncarnationId: "original-generation" });
+		const persistedSessions: Record<string, RuntimeTaskSessionSummary> = { [live.taskId]: live };
+		workspaceStateMocks.mutateWorkspaceState.mockImplementation(async (_path, _intent, mutate) => {
+			const board = await workspaceStateMocks.loadWorkspaceBoardById("workspace-1");
+			const result = mutate({ board, sessions: persistedSessions });
+			if (result.sessions) Object.assign(persistedSessions, result.sessions);
+			return { saved: result.save !== false, value: result.value };
+		});
+		const terminalManager = {
+			getSummary: vi.fn(() => live),
+			refreshTaskTerminal: vi.fn(async () => {
+				live = {
+					...refreshed,
+					sessionSystemPromptSnapshot: {
+						...snapshot,
+						append: { ...snapshot.append, status: "handed_to_harness" },
+					},
+				};
+				return refreshed;
+			}),
+		};
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const response = await api.refreshTaskTerminal(
+			{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+			{ taskId: refreshed.taskId },
+		);
+		expect(response.ok).toBe(true);
+		expect(persistedSessions[refreshed.taskId]).toMatchObject({
+			runtimeSessionIncarnationId: "refreshed-generation",
+			sessionSystemPromptSnapshot: { append: { status: "handed_to_harness", text: "Recorded guidance" } },
+		});
+	});
+
 	it("摘要缺少 agentId 时使用卡片最近实际启动的 agent 恢复", async () => {
 		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
 		// 卡片没有 agentId（用户从未显式选过 agent，走项目默认档）——正是 2026-07 那次修复漏掉的那类卡片。
@@ -4093,6 +4150,7 @@ describe("createRuntimeApi switchAgentSessionTransport", () => {
 			async (_path: string, _taskMutationIntent: unknown, mutate: never) => {
 				const mutation = (mutate as unknown as (state: unknown) => { board: unknown; value: unknown })({
 					board: { columns: [] },
+					sessions: {},
 				});
 				return { saved: true, value: mutation.value };
 			},

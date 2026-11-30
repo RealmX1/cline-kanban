@@ -12,7 +12,7 @@ import {
 	readIndependentTaskCreationDraft,
 	writeIndependentTaskCreationDraft,
 } from "../../../src/independent-task-creation/persisted-creation-draft";
-import * as modelProviderChatCompletion from "../../../src/model-provider-access/request-model-provider-chat-completion";
+import * as taskAssistance from "../../../src/model-provider-access/task-assistance-model-provider-routing";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 afterEach(() => {
@@ -62,12 +62,12 @@ describe("持久任务草稿生成", () => {
 			const generatedDefinition = {
 				suggestedTaskDescription: "实现新任务",
 				title: "[FEAT]实现新任务",
-				initialPrompt: "## TLDR\n\n实现新任务。\n\n按当前约定验证。\n\n<task-initial-prompt />",
+				initialPrompt: "## 目标\n\n实现新任务。\n\n## 验收\n\n按当前约定验证。",
 			};
 			const result = { status: "completed" as const, parsedJsonObject: generatedDefinition };
 			const provider = vi
-				.spyOn(modelProviderChatCompletion, "requestModelProviderJsonObject")
-				.mockResolvedValue(result);
+				.spyOn(taskAssistance, "requestTaskAssistanceJsonObject")
+				.mockResolvedValue({ ...result, attempts: [] });
 			const sourceAgent = vi
 				.spyOn(sourceAgentDraftGeneration, "generateIndependentTaskDraftWithSourceAgentFork")
 				.mockResolvedValue(result);
@@ -81,10 +81,13 @@ describe("持久任务草稿生成", () => {
 					? `${provider.mock.calls[0]?.[0].systemPrompt}\n\n${provider.mock.calls[0]?.[0].userPrompt}`
 					: sourceAgent.mock.calls[0]?.[0].prompt;
 			expect(provider).toHaveBeenCalledTimes(generationSource === "kanban_model_provider" ? 1 : 0);
+			if (generationSource === "kanban_model_provider")
+				expect(provider.mock.calls[0]?.[0].modelUsagePurpose).toBe("independent_task_creation_draft_generation");
 			expect(sourceAgent).toHaveBeenCalledTimes(generationSource === "source_agent_fork" ? 1 : 0);
 			const guidance = renderTaskInitialPromptAuthoringAndStartupSettingsGuidance();
 			expect(prompt?.split(guidance)).toHaveLength(2);
-			expect(prompt).toContain("Initial Prompt 以 ## TLDR 开头");
+			expect(prompt).toContain("复杂任务按需使用 Markdown 二级标题");
+			expect(prompt).not.toContain("task-startup-setting-decision");
 			expect(prompt).toContain("旧阶段限制不自动延续");
 			expect(prompt).toContain("## 本次分出说明\n\n实现新任务，按本任务约定审查");
 			expect(prompt).toContain("[assistant; side:2]\n不要开启新 RVF，直接提交并继续 base-branch-sync。");

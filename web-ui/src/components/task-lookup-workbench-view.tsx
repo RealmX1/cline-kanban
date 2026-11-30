@@ -47,11 +47,13 @@ const STAGE_LABELS: Record<string, string> = {
 const conversationScrollPositions = new Map<string, number>();
 
 function TaskLookupExecutorSettings({ controller }: { controller: TaskLookupWorkbenchController }) {
+	const settings = controller.executorSettings;
 	return (
 		<div className="space-y-3 border-t border-border pt-3">
 			<p className="text-xs text-text-secondary">
-				API 首选：{controller.executorSettings?.preferredModelProviderId ?? "minimax"} · 备用：{" "}
-				{controller.executorSettings?.fallbackModelProviderId ?? "不使用备用"}
+				{settings
+					? `共享 API 首选：${settings.preferredModelProviderId ?? "无"} · 备用：${settings.fallbackModelProviderId ?? "无"}`
+					: "正在读取 API 路由"}
 			</p>
 			<Button onClick={() => window.dispatchEvent(new Event("kanban-open-task-analysis-settings"))}>
 				打开全局分析设置

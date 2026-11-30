@@ -26,6 +26,7 @@ export interface ResolveAppendSystemPromptCommandPrefixOptions {
 
 export interface RenderAppendSystemPromptOptions {
 	agentId?: RuntimeAgentId | null;
+	commandReferencePath?: string;
 }
 
 const APPEND_PROMPT_AGENT_IDS: readonly RuntimeAgentId[] = [
@@ -121,7 +122,7 @@ export function renderAppendSystemPrompt(commandPrefix: string, options: RenderA
 ${renderTaskAgentOverviewAndWorkProgressMaintenanceGuidance()}
 ${renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()}
 
-按需参考：\`${resolveAgentGuidanceDocumentPath("kanban-command-reference.md")}\`；具体参数用上述前缀的 --help 查询。GitHub 优先 gh，Linear 优先当前 Agent 可用的 MCP；仅在需要时配置。
+按需参考：\`${options.commandReferencePath ?? resolveAgentGuidanceDocumentPath("kanban-command-reference.md")}\`；具体参数用上述前缀的 --help 查询。GitHub 优先 gh，Linear 优先当前 Agent 可用的 MCP；仅在需要时配置。
 结果说明任务 ID、目标工作区、实际动作与待恢复事项。运行时不可用时保留已取得的信息，修复连接后重试，不把受理当作送达。`;
 }
 
@@ -141,6 +142,7 @@ export function renderTaskSessionWorktreeGuardPrompt(
 	taskId: string,
 	cwd: string,
 	commandPrefix: string = DEFAULT_COMMAND_PREFIX,
+	commandReferencePath = resolveAgentGuidanceDocumentPath("kanban-command-reference.md"),
 ): string {
 	const kanbanCommand = commandPrefix.trim() || DEFAULT_COMMAND_PREFIX;
 	const trimmedTaskId = taskId.trim();
@@ -156,7 +158,7 @@ ${renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()}
 
 ${renderAgentWorkDelegationSelectionGuidance()}
 
-按需操作：\`${resolveAgentGuidanceDocumentPath("kanban-command-reference.md")}\`。引用或复用别的任务时，用 work-unit assert-reference-relation 记录关系；work-unit get-relation-neighborhood-summary 查来源。
+按需操作：\`${commandReferencePath}\`。引用或复用别的任务时，用 work-unit assert-reference-relation 记录关系；work-unit get-relation-neighborhood-summary 查来源。
 简单查询、JSON 筛选和日志截取优先复用原生命令及参考中的简洁示例；复杂且反复使用的脚本写到持久位置后复用。准备文件、转义与额外调用也算成本，不为缩短命令省略身份、授权和错误检查。
 HTML 用 task visualization publish 发布到本任务，附属资源显式映射；status=published 才表示发布成功，awaiting_runtime_acceptance 表示待接收。预览用 task visualization request-preview，不调用宿主机 open。
 同 Task 侧会话使用 task conversation-session create。先 list/get 复用已有会话，说明创建原因并使用稳定幂等键；默认继承创建者已持久化历史，也可选 current_main 或 fresh。跨 Agent 选择 fresh，不支持的复刻会明确拒绝。创建后继续主线，不必等待，未回报不催收、不自动回灌。

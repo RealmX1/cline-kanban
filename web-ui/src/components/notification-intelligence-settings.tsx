@@ -3,6 +3,7 @@ import {
 	type NotificationIntelligencePurposeBindingProblem,
 } from "@runtime-notification-intelligence-purpose-binding-problems";
 import { useEffect, useId, useState } from "react";
+import { AuxiliaryAiPurposeSettings } from "@/components/auxiliary-ai-purpose-settings";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
 import type { useNotificationIntelligenceSettingsDraft } from "@/hooks/use-notification-intelligence-settings-draft";
@@ -20,13 +21,17 @@ function NotificationProviderCredentialsEditor({
 	draft,
 	category,
 	disabled,
+	selectedProviderIndex,
+	setSelectedProviderIndex,
 }: {
 	draft: NotificationSettingsDraft;
 	category: "language_model" | "speech";
 	disabled: boolean;
+	selectedProviderIndex?: number;
+	setSelectedProviderIndex: (index: number) => void;
 }) {
 	const providerEditorId = useId();
-	const [selectedProviderIndex, setSelectedProviderIndex] = useState<number | null>(null);
+	const [presetId, setPresetId] = useState("openai_compatible");
 	const providerCategoryLabel = category === "language_model" ? "语言模型" : "TTS";
 	const matchingProviders = draft.providers
 		.map((profile, index) => ({ profile, index }))
@@ -43,12 +48,13 @@ function NotificationProviderCredentialsEditor({
 	const editor = providerIndex === undefined ? null : draft.getProviderEditor(providerIndex);
 	const profile = editor?.profile;
 	const savedProfile = editor?.savedProfile;
+	const preset = draft.providerPresets.find((entry) => entry.id === profile?.adapterId);
 	const apiKey = editor?.apiKey ?? "";
 	const setProfile = (profile: NotificationProviderProfile) => editor?.setProfile(profile);
 	const setApiKey = (value: string) => editor?.setApiKey(value);
 	return (
 		<fieldset disabled={disabled} className="space-y-3">
-			<legend className="mb-2 font-medium">{providerCategoryLabel} Provider 凭据</legend>
+			<legend className="sr-only">{providerCategoryLabel} Provider 凭据</legend>
 			<NativeSelect
 				aria-label={`编辑${providerCategoryLabel} provider`}
 				value={providerIndex ?? ""}
@@ -61,19 +67,43 @@ function NotificationProviderCredentialsEditor({
 					</option>
 				))}
 			</NativeSelect>
-			<Button
-				onClick={() =>
-					setSelectedProviderIndex(
-						draft.addProvider(category === "language_model" ? "openai_compatible" : "deepinfra"),
-					)
-				}
-			>
-				添加{providerCategoryLabel} Provider
-			</Button>
+			<div className="flex flex-wrap items-end gap-2">
+				{category === "language_model" && (
+					<label className="block" htmlFor={`${providerEditorId}-preset`}>
+						Provider 预设
+						<NativeSelect
+							id={`${providerEditorId}-preset`}
+							value={presetId}
+							onChange={(event) => setPresetId(event.target.value)}
+						>
+							<option value="openai_compatible">自定义 OpenAI 兼容端点</option>
+							{draft.providerPresets.map((entry) => (
+								<option key={entry.id} value={entry.id}>
+									{entry.name}
+								</option>
+							))}
+						</NativeSelect>
+					</label>
+				)}
+				<Button
+					onClick={() =>
+						setSelectedProviderIndex(
+							draft.addProvider(
+								category === "language_model" ? "openai_compatible" : "deepinfra",
+								category === "language_model"
+									? draft.providerPresets.find((entry) => entry.id === presetId)
+									: undefined,
+							),
+						)
+					}
+				>
+					添加{providerCategoryLabel} Provider
+				</Button>
+			</div>
 			{!editor || !profile ? (
 				<p className="text-text-secondary">
 					{category === "language_model"
-						? "可添加 OpenAI 兼容服务，用于任务起名、通知判断与摘要。"
+						? "选择预设可带入端点和模型候选。"
 						: "浏览器系统语音无需凭据；使用 DeepInfra 或阿里百炼时，在这里添加 TTS 凭据。"}
 				</p>
 			) : (
@@ -86,23 +116,27 @@ function NotificationProviderCredentialsEditor({
 					</p>
 					{apiKey && <p className="text-text-secondary">新密钥待保存</p>}
 					{editor.deleteSavedCredential && <p className="text-text-secondary">密钥将在点击 Save 后删除</p>}
-					<label className="block">
-						Provider ID
-						<input
-							className={inputClassName}
-							value={profile.modelProviderId}
-							disabled={Boolean(savedProfile)}
-							onChange={(event) => setProfile({ ...profile, modelProviderId: event.target.value })}
-						/>
-					</label>
-					<label className="block">
-						显示名称
-						<input
-							className={inputClassName}
-							value={profile.displayName}
-							onChange={(event) => setProfile({ ...profile, displayName: event.target.value })}
-						/>
-					</label>
+					{!preset && (
+						<>
+							<label className="block">
+								Provider ID
+								<input
+									className={inputClassName}
+									value={profile.modelProviderId}
+									disabled={Boolean(savedProfile)}
+									onChange={(event) => setProfile({ ...profile, modelProviderId: event.target.value })}
+								/>
+							</label>
+							<label className="block">
+								显示名称
+								<input
+									className={inputClassName}
+									value={profile.displayName}
+									onChange={(event) => setProfile({ ...profile, displayName: event.target.value })}
+								/>
+							</label>
+						</>
+					)}
 					{category === "speech" ? (
 						<label className="block" htmlFor={`${providerEditorId}-protocol`}>
 							服务类型
@@ -120,9 +154,7 @@ function NotificationProviderCredentialsEditor({
 								<option value="alibaba">阿里百炼 TTS</option>
 							</NativeSelect>
 						</label>
-					) : (
-						<p className="text-text-secondary">接口类型：OpenAI 兼容文本模型</p>
-					)}
+					) : null}
 					<PurposeBindingProblemAlerts
 						problems={draft.purposeBindingProblems.filter(
 							(problem) => problem.modelProviderId === profile.modelProviderId,
@@ -165,31 +197,76 @@ function NotificationProviderCredentialsEditor({
 					{profile.providerProtocol === "openai_compatible" && (
 						<>
 							<label className="block">
-								Base URL
-								<input
-									className={inputClassName}
-									value={profile.baseUrl ?? ""}
-									onChange={(event) => setProfile({ ...profile, baseUrl: event.target.value })}
-								/>
-							</label>
-							<label className="block">
 								默认文本模型
 								<input
 									className={inputClassName}
 									value={profile.defaultModelId ?? ""}
+									list={preset ? `${providerEditorId}-default-models` : undefined}
 									onChange={(event) => setProfile({ ...profile, defaultModelId: event.target.value })}
 								/>
 							</label>
-							<label className="flex items-center gap-2">
-								<input
-									type="checkbox"
-									checked={
-										profile.supportsImageInput ?? /^MiniMax-M3(?:\.|$)/iu.test(profile.defaultModelId ?? "")
-									}
-									onChange={(event) => setProfile({ ...profile, supportsImageInput: event.target.checked })}
-								/>
-								支持查卡图片输入
-							</label>
+							{preset && (
+								<datalist id={`${providerEditorId}-default-models`}>
+									{preset.models.map((model) => (
+										<option key={model.id} value={model.id}>
+											{model.name}
+										</option>
+									))}
+								</datalist>
+							)}
+							<details open={!preset}>
+								<summary className="cursor-pointer text-text-secondary">高级连接设置</summary>
+								{preset && (
+									<>
+										<label className="mt-2 block">
+											Provider ID
+											<input
+												className={inputClassName}
+												value={profile.modelProviderId}
+												disabled={Boolean(savedProfile)}
+												onChange={(event) =>
+													setProfile({ ...profile, modelProviderId: event.target.value })
+												}
+											/>
+										</label>
+										<label className="mt-2 block">
+											显示名称
+											<input
+												className={inputClassName}
+												value={profile.displayName}
+												onChange={(event) => setProfile({ ...profile, displayName: event.target.value })}
+											/>
+										</label>
+									</>
+								)}
+								<label className="mt-2 block">
+									Base URL
+									<input
+										className={inputClassName}
+										value={profile.baseUrl ?? ""}
+										onChange={(event) => setProfile({ ...profile, baseUrl: event.target.value })}
+									/>
+								</label>
+								<label className="mt-2 block" htmlFor={`${providerEditorId}-image-input`}>
+									图片输入
+									<NativeSelect
+										value={
+											profile.supportsImageInput === undefined ? "auto" : String(profile.supportsImageInput)
+										}
+										onChange={(event) =>
+											setProfile({
+												...profile,
+												supportsImageInput:
+													event.target.value === "auto" ? undefined : event.target.value === "true",
+											})
+										}
+									>
+										<option value="auto">根据所用模型判断</option>
+										<option value="true">支持图片</option>
+										<option value="false">仅支持文本</option>
+									</NativeSelect>
+								</label>
+							</details>
 						</>
 					)}
 					{profile.providerProtocol === "alibaba" && (
@@ -249,6 +326,11 @@ export function NotificationIntelligenceSettingsSection({
 	disabled: boolean;
 }) {
 	const { settings, setSettings, providers, browserVoiceUri, setBrowserVoiceUri, purposeBindingProblems } = draft;
+	const providerCategoryId = useId();
+	const [providerCategory, setProviderCategory] = useState<"language_model" | "speech">("language_model");
+	const [selectedProviderByCategory, setSelectedProviderByCategory] = useState<
+		Partial<Record<typeof providerCategory, number>>
+	>({});
 	const [notice, setNotice] = useState("");
 	const [busy, setBusy] = useState(false);
 	const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -288,101 +370,61 @@ export function NotificationIntelligenceSettingsSection({
 	function patch(value: Partial<NotificationIntelligenceSettings>) {
 		setSettings((current) => (current ? { ...current, ...value } : current));
 	}
-	const chatProviders = providers.filter((candidate) => candidate.providerProtocol === "openai_compatible");
 	return (
-		<section aria-label="AI 与语音设置" className="mb-4 space-y-5 text-sm">
-			<h3 className="font-semibold">智能通知与语音</h3>
+		<section
+			aria-label="AI 与播报"
+			data-verification-anchor="auxiliary-ai-settings"
+			className="mb-4 space-y-5 text-sm"
+		>
+			<h3 className="font-semibold">AI 与播报</h3>
 			<p className="text-text-secondary">
 				所有修改统一由底部 Save 保存；Cancel 放弃本次修改。密钥不回显，凭据来源不会自动切换。
 			</p>
 
-			<label className="block" htmlFor="notification-intelligence-selection-5">
-				摘要与播报语言
-				<NativeSelect
-					id="notification-intelligence-selection-5"
-					disabled={busy || disabled}
-					value={settings.summaryLanguage}
-					onChange={(event) =>
-						patch({ summaryLanguage: event.target.value as "zh-CN" | "en-US", speechVoice: "" })
-					}
-				>
-					<option value="zh-CN">中文</option>
-					<option value="en-US">English</option>
-				</NativeSelect>
-			</label>
 			<fieldset disabled={busy || disabled} className="space-y-4 rounded-lg border border-border bg-surface-0 p-4">
-				<legend className="px-1 text-base font-semibold">语言模型</legend>
-				<p className="text-text-secondary">生成文本：任务起名、通知完成判断与摘要。</p>
+				<legend className="px-1 text-base font-semibold">Provider 与凭据</legend>
+				<label className="block" htmlFor={providerCategoryId}>
+					Provider 类型
+					<NativeSelect
+						id={providerCategoryId}
+						aria-label="Provider 类型"
+						value={providerCategory}
+						onChange={(event) =>
+							setProviderCategory(event.target.value === "speech" ? "speech" : "language_model")
+						}
+					>
+						<option value="language_model">语言模型</option>
+						<option value="speech">语音合成</option>
+					</NativeSelect>
+				</label>
 				<NotificationProviderCredentialsEditor
+					key={providerCategory}
 					draft={draft}
-					category="language_model"
+					category={providerCategory}
 					disabled={busy || disabled}
+					selectedProviderIndex={selectedProviderByCategory[providerCategory]}
+					setSelectedProviderIndex={(index) =>
+						setSelectedProviderByCategory((current) => ({ ...current, [providerCategory]: index }))
+					}
 				/>
-				<h4 className="border-t border-border pt-4 font-medium">语言模型用途</h4>
-				{(["notificationAssessmentBinding", "independentTaskCreationDraftGenerationBinding"] as const).map(
-					(bindingKey) => (
-						<div key={bindingKey} className="space-y-1">
-							<label className="block" htmlFor={`notification-intelligence-selection-4-${bindingKey}`}>
-								{bindingKey === "independentTaskCreationDraftGenerationBinding"
-									? "分出独立任务 provider"
-									: "通知判断与摘要 provider"}
-								<NativeSelect
-									id={`notification-intelligence-selection-4-${bindingKey}`}
-									value={settings[bindingKey]?.modelProviderId ?? ""}
-									onChange={(event) =>
-										patch({
-											[bindingKey]: event.target.value
-												? {
-														modelProviderId: event.target.value,
-														modelId:
-															chatProviders.find(
-																(candidate) => candidate.modelProviderId === event.target.value,
-															)?.defaultModelId ?? "",
-													}
-												: null,
-										})
-									}
-								>
-									<option value="">沿用环境变量默认配置</option>
-									{chatProviders.map((candidate) => (
-										<option key={candidate.modelProviderId} value={candidate.modelProviderId}>
-											{candidate.displayName}
-										</option>
-									))}
-									{/* 失效的当前绑定必须照实显示，不能落到空值选项上伪装成「沿用环境变量默认配置」。 */}
-									{settings[bindingKey] &&
-										!chatProviders.some(
-											(candidate) => candidate.modelProviderId === settings[bindingKey]?.modelProviderId,
-										) && (
-											<option value={settings[bindingKey].modelProviderId}>
-												{settings[bindingKey].modelProviderId}（已失效）
-											</option>
-										)}
-								</NativeSelect>
-							</label>
-							<PurposeBindingProblemAlerts
-								problems={purposeBindingProblems.filter((problem) => problem.purposeBindingKey === bindingKey)}
-							/>
-							{settings[bindingKey] && (
-								<label className="block">
-									模型 ID
-									<input
-										className={inputClassName}
-										value={settings[bindingKey]?.modelId ?? ""}
-										onChange={(event) =>
-											patch({
-												[bindingKey]: {
-													modelProviderId: settings[bindingKey]?.modelProviderId ?? "",
-													modelId: event.target.value,
-												},
-											})
-										}
-									/>
-								</label>
-							)}
-						</div>
-					),
-				)}
+			</fieldset>
+			<AuxiliaryAiPurposeSettings draft={draft} disabled={busy || disabled} />
+			<fieldset disabled={busy || disabled} className="space-y-4 rounded-lg border border-border bg-surface-0 p-4">
+				<legend className="px-1 text-base font-semibold">通知摘要</legend>
+				<label className="block" htmlFor="notification-intelligence-selection-5">
+					摘要与播报语言
+					<NativeSelect
+						id="notification-intelligence-selection-5"
+						disabled={busy || disabled}
+						value={settings.summaryLanguage}
+						onChange={(event) =>
+							patch({ summaryLanguage: event.target.value as "zh-CN" | "en-US", speechVoice: "" })
+						}
+					>
+						<option value="zh-CN">中文</option>
+						<option value="en-US">English</option>
+					</NativeSelect>
+				</label>
 				<label className="flex items-center gap-2">
 					<input
 						type="checkbox"
@@ -409,7 +451,7 @@ export function NotificationIntelligenceSettingsSection({
 				<p className="text-text-secondary">
 					将通知摘要朗读为音频。浏览器系统语音无需 API Key；第三方语音使用独立的 TTS Provider 配置。
 				</p>
-				<NotificationProviderCredentialsEditor draft={draft} category="speech" disabled={busy || disabled} />
+
 				{settings.speechMode === "summary" && (
 					<>
 						<h4 className="border-t border-border pt-4 font-medium">播报设置</h4>

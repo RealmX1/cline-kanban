@@ -11,6 +11,7 @@ import type {
 	SystemExecutedCauseOfRuntimeSystemComponentAction,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { WebUiBoardMutationInitiatorAnnotationForTaskMutationEventCapture } from "../core/kanban-web-ui-page-load-request-origin-nonce";
+import type { TaskCreationRecord } from "../core/task-creation-record-contract";
 
 // board 持久化漏斗（workspace-state.ts）与工作单元间关系账本之间的端口。
 // 为什么是注册制而不是直接 import 账本：workspace-state 同时被 CLI 进程加载，而账本只允许在 runtime 进程的
@@ -36,6 +37,8 @@ export interface TaskMutationIntentWithResolvedActor {
 	onBehalfOfInitiatingWorkUnit?: InterWorkUnitRelationWorkUnitReference | null;
 	causedBySystemExecutedCause?: SystemExecutedCauseOfRuntimeSystemComponentAction | null;
 	invokingKanbanCliCodeVersion?: string | null;
+	taskCreationRecord?: TaskCreationRecord;
+	taskCreationRecordsByTaskId?: ReadonlyMap<string, TaskCreationRecord>;
 	occurredAtConversationTurnReference?: OccurredAtConversationTurnReference | null;
 	idempotencyKey?: string | null;
 	// Y-EVENT-8：saveState 的逐卡逐变更发起方标注；漏斗按 board diff 的 occurrence 逐条配对，细化 Web UI 行动者。

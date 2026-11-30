@@ -38,9 +38,16 @@ export function TaskCardSummaryMetadata({
 	className?: string;
 }) {
 	const projectName = useProjectNameFromVisualIdentityContext(workspaceId) ?? fallbackProjectName;
+	const effectiveBaseRef = snapshot?.effectiveBaseRef ?? task.baseRef ?? "base branch";
+	const declaredBaseRef = snapshot?.declaredBaseRef ?? task.baseRef ?? null;
+	const showNonDefaultBaseRefLabel =
+		snapshot?.isEffectiveBaseRefRepositoryDefaultBranch === false && effectiveBaseRef !== "base branch";
 	const description = snapshot
 		? describeTaskWorkspaceGitStatusAgainstBaseRef({
-				baseRef: task.baseRef ?? "base branch",
+				baseRef: effectiveBaseRef,
+				declaredBaseRef,
+				baseRefComparisonTargetKind: snapshot.baseRefComparisonTargetKind,
+				isEffectiveBaseRefRepositoryDefaultBranch: snapshot.isEffectiveBaseRefRepositoryDefaultBranch,
 				commitsAheadOfBaseRef: snapshot.commitsAheadOfBaseRef,
 				commitsBehindBaseRef: snapshot.commitsBehindBaseRef,
 				taskCommitsIntegratedIntoBaseRef: snapshot.taskCommitsIntegratedIntoBaseRef ?? null,
@@ -112,6 +119,14 @@ export function TaskCardSummaryMetadata({
 									tabIndex={0}
 									aria-label={description}
 								>
+									{showNonDefaultBaseRefLabel ? (
+										<span
+											data-task-card-non-default-base-ref=""
+											className="inline-flex min-w-0 max-w-[7.5rem] items-center rounded bg-surface-3 px-1 text-[10px] leading-[1.3] text-text-secondary"
+										>
+											<span className="truncate">{effectiveBaseRef}</span>
+										</span>
+									) : null}
 									<AheadBehindIndicator
 										ahead={snapshot?.commitsAheadOfBaseRef}
 										behind={snapshot?.commitsBehindBaseRef}
@@ -172,7 +187,7 @@ export function TaskCardSummaryMetadata({
 						allowLineWrapping
 						workspaceId={workspaceId}
 						taskId={task.id}
-						baseRef={task.baseRef ?? "main"}
+						baseRef={snapshot?.effectiveBaseRef ?? task.baseRef ?? "main"}
 						summary={snapshot?.taskRetainedCommittedLineChangeSummary}
 					/>
 				) : null}

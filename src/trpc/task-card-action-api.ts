@@ -540,6 +540,7 @@ export function createTaskCardActionApi(
 		failureMessageFallback: string,
 		beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>,
 		backlogTaskStartReadinessOperationId?: string,
+		startAuthorization?: Parameters<RuntimeTrpcContext["runtimeApi"]["startTaskSession"]>[4],
 	): Promise<
 		| { ok: true; startedSummary: RuntimeTaskSessionSummary }
 		| { ok: false; failureMessage: string; agentProcessConfirmedNotSpawned?: boolean }
@@ -552,6 +553,7 @@ export function createTaskCardActionApi(
 						request,
 						beforeAgentProcessLaunch,
 						backlogTaskStartReadinessOperationId,
+						startAuthorization,
 					)
 				: await deps.runtimeApi.startTaskSession(workspaceScope, request);
 			if (!started.ok || !started.summary) {
@@ -1445,7 +1447,7 @@ export function createTaskCardActionApi(
 				)
 					return await respondWithoutStarting();
 				if (readinessOperation?.agentProcessLaunchMayHaveBegunAtEpochMs) {
-					const launchSessionId = resolveMainTaskConversationSessionId(initialFound.taskCard);
+					const launchSessionId = readinessOperation.launchingSessionSnapshot?.taskId ?? input.taskId;
 					const session = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
 						workspaceScope.workspaceId,
 						launchSessionId,
@@ -1648,6 +1650,19 @@ export function createTaskCardActionApi(
 							"agent_session_started",
 							"agent_session_already_in_agent_turn_so_start_was_skipped",
 						].includes(outcome.agentSessionStartOutcome);
+						const launched = outcome.startedAgentSessionSummary;
+						const prepared = readinessOperation.launchingSessionSnapshot;
+						if (
+							outcome.agentSessionStartOutcome === "agent_session_started" &&
+							readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs !== null &&
+							launched?.startedAt != null &&
+							launched.pid !== null &&
+							prepared?.runtimeSessionIncarnationId &&
+							launched.taskId === prepared.taskId &&
+							launched.agentId === prepared.agentId &&
+							launched.runtimeSessionIncarnationId === prepared.runtimeSessionIncarnationId
+						)
+							readinessOperation.agentProcessLaunchConfirmedAtEpochMs = Date.now();
 						const acceptedInitialPrompt =
 							agentProcessLaunched &&
 							(await observeBacklogTaskInitialLaunchReceipt(
@@ -1744,6 +1759,7 @@ export function createTaskCardActionApi(
 									buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? "",
 								);
 								readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs = Date.now();
+								readinessOperation.agentProcessLaunchConfirmedAtEpochMs = undefined;
 								try {
 									await writeBacklogTaskStartReadinessOperation(readinessOperation);
 									await beforeAgentProcessLaunch?.();
@@ -2667,6 +2683,8 @@ export function createTaskCardActionApi(
 						},
 						"Could not resume task session.",
 						assertReopeningSessionLaunchAllowed,
+						undefined,
+						{ kind: "reopen_from_done", closureOperationId: reopeningOperation.progress.closureRequestId },
 					);
 					if (!resumed.ok) {
 						return await respondWithRestoreFailureAfterMovingBackIntoDone(

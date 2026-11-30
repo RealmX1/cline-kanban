@@ -65,6 +65,7 @@ import {
 	taskCommandExecutionSpecificationSchema,
 } from "../core/task-command-execution-contract";
 import { buildUnavailableTaskCreationOrigin } from "../core/task-creation-origin-contract";
+import { readTaskInitialPromptStructure } from "../core/task-initial-prompt-structure";
 import {
 	resolveMainTaskConversationSessionSummary,
 	resolveTaskChatMessageTargetConversationSessionSummary,
@@ -736,6 +737,7 @@ async function getTaskFromRuntimeWorkspace(
 	workspace: { workspaceId: string; repoPath: string; peerInstanceTarget?: ActivePeerInstanceTaskTarget | null },
 	taskId: string,
 	currentTaskConversationSessionId?: string,
+	includeSourceRequest = false,
 ): Promise<JsonRecord | null> {
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
 	const { state, lastReadBoardFallback } = await readWorkspaceStateForTaskReadCommand(workspace);
@@ -805,6 +807,7 @@ async function getTaskFromRuntimeWorkspace(
 		: (async () =>
 				await runtimeClient.workUnit.getTaskCreationOrigin.query({
 					taskId: found.task.id,
+					...(includeSourceRequest ? { includeSourceRequest: true } : {}),
 					...(typeof found.task.createdAt === "number"
 						? { taskIncarnationCreatedAtEpochMs: found.task.createdAt }
 						: {}),
@@ -825,6 +828,18 @@ async function getTaskFromRuntimeWorkspace(
 		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
 		task: formatTaskRecord(state, found.task, found.columnId),
 		taskWorkspace: taskWorkspaceInfo,
+		initialPromptStructure: readTaskInitialPromptStructure(found.task.prompt),
+		...(found.task.independentTaskCreationProvenance
+			? { independentTaskCreationProvenance: found.task.independentTaskCreationProvenance }
+			: {}),
+		...(includeSourceRequest
+			? {
+					sourceRequest:
+						"sourceRequest" in taskCreationOriginResponse
+							? (taskCreationOriginResponse.sourceRequest ?? null)
+							: null,
+				}
+			: {}),
 		taskCreationOrigin: {
 			...taskCreationOriginResponse.taskCreationOrigin,
 			owningKanbanInstance: taskCreationOriginResponse.owningKanbanInstance,
@@ -1148,6 +1163,7 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 	const createMutation = await applyKanbanCliTaskBoardMutationThroughRuntime(runtimeClient, {
 		kanbanCliTaskBoardMutationKind: "create_backlog_task_card",
 		backlogTaskCardFieldValuesResolvedByKanbanCli: {
+			resolvedStartupSettings: effectiveSettings.resolvedSettings,
 			title: input.title,
 			taskDescription: input.taskDescription,
 			backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
@@ -2796,7 +2812,8 @@ export function registerTaskCommand(program: Command): void {
 	task
 		.command("get-current-task")
 		.description("按当前会话绑定查询宿主任务；不从 cwd 推测身份，返回结构与 task get 相同。")
-		.action(async () => {
+		.option("--include-source-request", "显式读取建卡时记录的来源原文。无可核实记录时返回 null。")
+		.action(async (options: { includeSourceRequest?: boolean }) => {
 			await runTaskCommand(async () => {
 				const taskId = process.env.KANBAN_TASK_ID?.trim();
 				const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
@@ -2807,7 +2824,12 @@ export function registerTaskCommand(program: Command): void {
 					);
 				}
 				const workspace = await resolveRuntimeWorkspace(projectPath, process.cwd(), { autoCreateIfMissing: false });
-				const result = await getTaskFromRuntimeWorkspace(workspace, taskId, conversationSessionId);
+				const result = await getTaskFromRuntimeWorkspace(
+					workspace,
+					taskId,
+					conversationSessionId,
+					options.includeSourceRequest,
+				);
 				if (!result)
 					throw new Error(`当前会话绑定的 Task "${taskId}" 不在 ${workspace.repoPath}，请显式查询任务。`);
 				return result;
@@ -2945,7 +2967,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		)
 		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
 		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
-		.option("--agent-id <id>", "Agent override: claude | codex | droid | gemini | opencode | default.")
+		.option("--agent-id <id>", "Agent override, for example claude, codex, antigravity, or default.")
 		.option("--agent-session-initialization-id <uuid>", "Existing Claude, Codex, or Cursor session UUID.")
 		.option(
 			"--agent-session-initialization-mode <mode>",
@@ -3053,7 +3075,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		)
 		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
 		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
-		.option("--agent-id <id>", 'Agent override: claude | codex | droid | gemini | opencode. Use "default" to clear.')
+		.option("--agent-id <id>", 'Agent override, for example claude, codex, or antigravity. Use "default" to clear.')
 		.option(
 			"--agent-session-initialization-id <uuid>",
 			'Existing Claude, Codex, or Cursor session UUID. Use "inherit" to clear.',

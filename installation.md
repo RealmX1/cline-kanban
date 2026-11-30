@@ -16,6 +16,10 @@ kanban
 
 在任意 git 仓库根目录执行。Kanban 会检测已安装的 CLI agent 并在浏览器中拉起一个本地服务器，无需账号或额外配置。
 
+使用 Google Antigravity 时，先安装 Antigravity CLI 并确认 `agy --version` 可运行，再在看板的 Agent 选择器选择 **Google Antigravity**。首次登录及工作区信任可按原生终端提示完成。已验证版本为 `agy 1.5.20`。 [Antigravity CLI 安装与登录](https://antigravity.google/docs/getting-started?tab=cli)
+
+Plan 开关用于新会话起步。按 ID 续接后可在终端用 `Shift+Tab` 切换模式；后续消息可直接从终端输入，程序化投递的原生送达确认目前覆盖首条提示词。 [Antigravity CLI 执行模式](https://antigravity.google/docs/cli/modes/)
+
 ## 从源码做开发安装
 
 ### 前置要求

@@ -16,10 +16,10 @@ const settingsRead = vi.hoisted(() => vi.fn());
 const resolveAssessmentCredential = vi.hoisted(() => vi.fn());
 vi.mock("../../src/model-provider-access/kanban-model-provider-settings", () => ({
 	readNotificationIntelligenceSettings: settingsRead,
-	resolveKanbanChatCredential: resolveAssessmentCredential,
 }));
-vi.mock("../../src/model-provider-access/request-model-provider-chat-completion", () => ({
-	requestModelProviderJsonObject: modelRequest,
+vi.mock("../../src/model-provider-access/task-assistance-model-provider-routing", () => ({
+	readAuxiliaryAiPurposeAvailability: resolveAssessmentCredential,
+	requestTaskAssistanceJsonObject: modelRequest,
 }));
 vi.mock("../../src/state/notification-feed-builder", () => ({
 	buildNotificationFeedEntries: async () => [{ taskTitle: "修复通知", repoName: "test" }],
@@ -49,10 +49,8 @@ beforeEach(() => {
 	settingsRead.mockResolvedValue(notificationIntelligenceSettingsSchema.parse({ assessmentEnabled: true }));
 	modelRequest.mockReset();
 	resolveAssessmentCredential.mockReset().mockResolvedValue({
-		modelProviderId: "test",
-		apiKey: "never-send",
-		baseUrl: "https://example.invalid",
-		modelId: "test",
+		status: "available",
+		configuration: { route: { preferred: null, fallback: null }, systemPrompt: undefined },
 	});
 });
 describe("智能通知状态机", () => {

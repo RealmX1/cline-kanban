@@ -1131,7 +1131,11 @@ export function TaskEditorDialogForm({
 				pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef.current.add(pending.request.submissionId);
 				const confirmedTaskCreationSubmissionStatus = await confirmTaskEditorCreationCardPersistence(pending);
 				clearConfirmedPendingTaskEditorCreationSubmission(pendingStorageKey, pending.request.submissionId);
-				onTaskCreationCardPersisted?.(pending.workspaceId, pending.request.newTaskCard, !submittingTitle.trim());
+				onTaskCreationCardPersisted?.(
+					pending.workspaceId,
+					pending.request.newTaskCard,
+					pending.request.suggestNameAfterCreation === true,
+				);
 				if (automaticProjectAssignmentAnalysisEnabledForThisSubmission && !priorPending)
 					rememberTaskProjectAssignmentAnalysisAccepted(
 						pending.workspaceId,

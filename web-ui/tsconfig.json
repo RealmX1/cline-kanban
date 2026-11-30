@@ -24,6 +24,7 @@
       "@runtime-task-editor-creation-submission-contract": ["../src/core/task-editor-creation-submission-contract.ts"],
       "@runtime-agent-session-pty-host-diagnostics-contract": ["../src/core/agent-session-pty-host-diagnostics-contract.ts"],
       "@runtime-contract": ["../src/core/api-contract.ts"],
+      "@runtime-agent-system-prompt-contract": ["../src/core/agent-system-prompt-contract.ts"],
       "@runtime-home-agent-session": ["../src/core/home-agent-session.ts"],
       "@runtime-inter-work-unit-recorded-relation-projection-contract": [
         "../src/core/inter-work-unit-recorded-relation-projection-contract.ts"

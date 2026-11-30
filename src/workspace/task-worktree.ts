@@ -24,6 +24,7 @@ import {
 	loadWorkspaceContext,
 } from "../state/workspace-state";
 import { withTaskClosureLifecycleLocks } from "../task-closure/task-closure-operation-store";
+import { resolveEffectiveTaskBaseRef } from "./effective-task-base-ref-resolution";
 import { getGitCommandErrorMessage, getGitStdout, readGitHeadInfo, runGit } from "./git-utils";
 import { materializeGitWorkingStateIntoDetachedWorktree } from "./git-working-state-transfer";
 import { recordTaskWorktreeCreationCommitProvenance } from "./task-commit-integration-provenance";
@@ -178,7 +179,7 @@ function getTrashedTaskPatchesRootPath(): string {
 	return join(getRuntimeHomePath(), KANBAN_TRASHED_TASK_PATCHES_DIR_NAME);
 }
 
-function getTaskWorktreePath(repoPath: string, taskId: string): string {
+export function getTaskWorktreePath(repoPath: string, taskId: string): string {
 	const workspaceLabel = getWorkspaceFolderLabelForWorktreePath(repoPath);
 	return join(getWorktreesRootPath(taskId), workspaceLabel);
 }
@@ -712,10 +713,15 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 						}
 					}
 
+					const resolvedEffectiveBaseForProvenance = await resolveEffectiveTaskBaseRef(
+						context.repoPath,
+						requestedBaseRef,
+					);
 					await recordTaskWorktreeCreationCommitProvenance({
 						workspaceId: context.workspaceId,
 						taskId,
-						baseRef: requestedBaseRef,
+						baseRef: resolvedEffectiveBaseForProvenance.effectiveBaseRef,
+						declaredBaseRef: requestedBaseRef,
 						// restored patch 可能以旧 task HEAD 为物理 checkout 起点；所有权边界仍必须是
 						// task 所声明的 baseRef tip，否则会把旧 task commits 静默当成 base 历史。
 						initialBaseCommit: inheritedSnapshot?.headCommit ?? requestedBaseCommit,

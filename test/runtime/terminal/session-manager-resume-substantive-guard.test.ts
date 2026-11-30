@@ -5,6 +5,17 @@ const ptySessionSpawnMock = vi.hoisted(() => vi.fn());
 
 // 部分 mock：只替换 prepareAgentLaunch，其余导出（toBracketedPasteFramingWithoutTrailingSubmit 等，程序化投递路径要用）
 // 保留真身——否则投递写入时会抛 "No export is defined on the mock" 的 unhandled rejection。
+// 这些用例用假时钟约束重启和活动边沿。实例配置读取在提示词适配器测试中用真实文件覆盖。
+vi.mock("../../../src/prompts/agent-system-prompt-settings", () => ({
+	readSystemPromptSettings: async () => ({
+		revision: 0,
+		extraAppend: null,
+		taskGuidance: null,
+		sidebarGuidance: null,
+		nativeBase: null,
+	}),
+}));
+
 vi.mock("../../../src/terminal/agent-session-adapters.js", async (importOriginal) => ({
 	...(await importOriginal<typeof import("../../../src/terminal/agent-session-adapters.js")>()),
 	prepareAgentLaunch: prepareAgentLaunchMock,

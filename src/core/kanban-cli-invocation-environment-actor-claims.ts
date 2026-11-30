@@ -18,6 +18,7 @@ export const KANBAN_CLI_INVOCATION_ENVIRONMENT_VARIABLE_NAMES_CLAIMED_FOR_ACTOR_
 	"KANBAN_PROJECT_PATH",
 	"CLAUDE_CODE_SESSION_ID",
 	"CODEX_THREAD_ID",
+	"CODEX_TOOL_CALL_ID",
 	"CURSOR_CONVERSATION_ID",
 ] as const;
 export type KanbanCliInvocationEnvironmentVariableNameClaimedForActorResolution =

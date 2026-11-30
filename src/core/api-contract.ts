@@ -1,6 +1,7 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
 
 import { z } from "zod";
+import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";
 
 import {
 	backlogTaskCreationRepositoryBaselineSchema,
@@ -216,6 +217,7 @@ export const runtimeAgentIdSchema = z.enum([
 	// JSON-RPC over stdio）与 `omp acp` 通话，会话状态由结构化 SessionUpdate 驱动而非刮 TUI。
 	// 见 src/acp-client-session/。
 	"omp",
+	"antigravity",
 ]);
 export type RuntimeAgentId = z.infer<typeof runtimeAgentIdSchema>;
 // 哪些 terminal agent 有「模型选择器」这条通道：Kanban 能探测出它的模型目录、并在启动时把选中的
@@ -237,7 +239,7 @@ export type RuntimeTaskAgentSessionInitializationReuseMode = z.infer<
 >;
 // 本任务重启寻址与历史播种分开：Kimi / OMP 支持前者，不因此开放历史选择器。
 export const runtimeObservedAgentNativeConversationSessionResumeAddressingSchema = z.object({
-	sourceAgentId: z.enum(["claude", "codex", "cursor", "kimi", "omp"]),
+	sourceAgentId: z.enum(["claude", "codex", "cursor", "kimi", "omp", "antigravity"]),
 	sourceSessionId: z
 		.string()
 		.trim()
@@ -794,9 +796,21 @@ export const runtimeCreationSettingSourceSchema = z.enum([
 	"codex_profile",
 	"session_role_constraint",
 	"creator_session_agent",
+	"creator_session_model",
+	"unknown",
 ]);
 const creationResolvedSetting = <TValue extends z.ZodType>(value: TValue) =>
 	z.object({ value, source: runtimeCreationSettingSourceSchema });
+const creationRepositorySettingSourceSchema = z.union([
+	runtimeCreationSettingSourceSchema,
+	z.enum([
+		"explicit_flag",
+		"remembered_project_selection",
+		"derived_from_repository_git_state",
+		"derived_from_prompt",
+		"derived_from_invocation_context",
+	]),
+]);
 export const runtimeCreationResolvedSettingsSchema = z.object({
 	effectiveAgentId: creationResolvedSetting(runtimeAgentIdSchema),
 	startInPlanMode: creationResolvedSetting(z.boolean()),
@@ -807,6 +821,10 @@ export const runtimeCreationResolvedSettingsSchema = z.object({
 	roleReadOnlyConstraint: creationResolvedSetting(z.boolean()),
 	modelId: creationResolvedSetting(z.string().nullable()),
 	sessionTransport: creationResolvedSetting(runtimeAgentSessionTransportSchema),
+	baseRef: z.object({ value: z.string(), source: creationRepositorySettingSourceSchema }).optional(),
+	worktreeMode: z
+		.object({ value: runtimeTaskWorktreeModeSchema, source: creationRepositorySettingSourceSchema })
+		.optional(),
 });
 export type RuntimeCreationResolvedSettings = z.infer<typeof runtimeCreationResolvedSettingsSchema>;
 
@@ -1013,6 +1031,7 @@ export const runtimeAgentSessionForkReplayLaunchArgumentsSchema = z.object({
 	sourceAgentId: z.string(),
 	modelArgumentLiteral: z.string().nullable(),
 	appendSystemPromptText: z.string().nullable(),
+	hasUnreplayableSystemPromptOption: z.literal(true).optional(),
 	settingsFilePath: z.string().nullable(),
 	capturedAt: z.number(),
 });
@@ -1716,6 +1735,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// 加性可选：只有已接入的终端 agent（v1 = claude）在建会话时盖章，其余会话与旧盘数据缺它 ⇒ undefined。
 	// 每次新起活体整体替换（同一任务换 agent / 换模型后，旧快照对新会话无意义）。
 	agentSessionForkReplayLaunchArguments: runtimeAgentSessionForkReplayLaunchArgumentsSchema.nullable().optional(),
+	sessionSystemPromptSnapshot: sessionSystemPromptSnapshotSchema.nullable().optional(),
 	// 本代 Codex TUI 独享的原生活动分支控制面；随 summary/adoption record 持久化，换代整体替换。
 	codexNativeSessionControlEndpoint: codexNativeSessionControlEndpointSchema.nullable().optional(),
 	// 仅保存当前状态补证的预算与恢复条件，不代表接受输入或产生对话活动。
@@ -1966,6 +1986,7 @@ export type RuntimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionS
 // CLI 已在本进程解析完 effective settings（含 --expect-resolved-settings-fingerprint 校验）之后的建卡字段。
 // task id 由 runtime 在 board 锁内分配。
 export const runtimeKanbanCliBacklogTaskCardFieldValuesResolvedByKanbanCliSchema = z.object({
+	resolvedStartupSettings: runtimeCreationResolvedSettingsSchema.optional(),
 	terminalAgentModelOverrideSettings: runtimeTaskTerminalAgentModelOverrideSettingsSchema.optional(),
 	title: z.string().optional(),
 	taskDescription: z.string().trim().max(4000).optional(),
@@ -2659,14 +2680,28 @@ export type RuntimeTaskWorkspaceGitStatusObservationSource = z.infer<
 	typeof runtimeTaskWorkspaceGitStatusObservationSourceSchema
 >;
 
+export const runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema = z.enum([
+	"declared_base_ref",
+	"promoted_to_repository_default_branch",
+	"fallback_to_repository_default_branch_after_declared_base_ref_missing",
+]);
+export type RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind = z.infer<
+	typeof runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema
+>;
+
 /**
- * 一个 task 与其本地 baseRef 的统一 Git 状态投影。
+ * 一个 task 与其本地有效对比基准（effective baseRef）的统一 Git 状态投影。
  *
  * ahead / behind 是此刻的拓扑分歧；taskCommitsIntegratedIntoBaseRef 则来自持久 task commit
  * provenance，不能用当前 merge-base 反推。null 一律表示没有足够证据，绝不等价于 0。
+ * 当卡片声明的 declaredBaseRef 已合入仓库默认分支并落后于它时，baseRef 自动升格为仓库默认分支，
+ * 并通过 declaredBaseRef / baseRefComparisonTargetKind / isEffectiveBaseRefRepositoryDefaultBranch 标明来源。
  */
 export const runtimeTaskWorkspaceGitStatusSchema = z.object({
 	baseRef: z.string(),
+	declaredBaseRef: z.string().optional(),
+	baseRefComparisonTargetKind: runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema.optional(),
+	isEffectiveBaseRefRepositoryDefaultBranch: z.boolean().optional(),
 	commitsAheadOfBaseRef: z.number().int().nonnegative().nullable(),
 	commitsBehindBaseRef: z.number().int().nonnegative().nullable(),
 	taskCommitsIntegratedIntoBaseRef: z.number().int().nonnegative().nullable(),

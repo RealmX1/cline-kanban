@@ -114,14 +114,20 @@ export async function recoverTaskCreatedCommitShasFromHeadReflog(input: {
 			]);
 			if (!ancestry.ok) return null;
 		} else if (/^rebase \(start\): checkout /.test(reflogMessage) && !isRebasing) {
-			// rebase 的起点只能是可证明属于 base 的提交。
-			const ancestry = await runGit(input.worktreePath, [
+			// rebase 的起点必须既可证明属于 base，又包含本世创建锚点（initialBaseCommit）；
+			// 否则 git rebase 会把尚未合入 base 的前置分支提交一并 rebase (pick) 重放，不能仅凭 reflog 判为任务自有。
+			const ancestryInBase = await runGit(input.worktreePath, [
 				"merge-base",
 				"--is-ancestor",
 				nextHeadCommit,
 				input.baseTipCommit,
 			]);
-			if (!ancestry.ok) return null;
+			if (!ancestryInBase.ok) return null;
+			const containsCreationAnchor =
+				nextHeadCommit === input.initialBaseCommit ||
+				(await runGit(input.worktreePath, ["merge-base", "--is-ancestor", input.initialBaseCommit, nextHeadCommit]))
+					.ok;
+			if (!containsCreationAnchor) return null;
 			headBeforeRebase = previousHeadCommit;
 		} else if (
 			/^rebase \(finish\): returning to /.test(reflogMessage) &&

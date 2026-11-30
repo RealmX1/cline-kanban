@@ -1,21 +1,33 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
 	AcpConnectionRuntimeHandlers,
 	AcpTaskConnection,
+	AcpTaskConnectionStartInput,
 } from "../../../src/acp-client-session/acp-client-connection-runtime";
 import type { AcpPromptResponse, AcpSessionNotification } from "../../../src/acp-client-session/acp-protocol-boundary";
+import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { saveSystemPromptSetting } from "../../../src/prompts/agent-system-prompt-settings";
 import * as managedTaskPromptDeliveryCoordinator from "../../../src/state/managed-task-prompt-delivery-coordinator";
 import { readWorkspaceQueuedTaskPromptDeliverySnapshot } from "../../../src/state/queued-task-prompt-delivery-store";
+import { persistHandedToHarnessSystemPromptSnapshot } from "../../../src/state/workspace-state";
 
-const isolatedManagedDeliveryRuntimeHome = vi.hoisted(() => ({ path: "" }));
+const isolatedManagedDeliveryRuntimeHome = vi.hoisted(() => ({
+	path: "",
+	sessions: {} as Record<string, RuntimeTaskSessionSummary>,
+}));
 vi.mock("../../../src/state/workspace-state", () => ({
 	getRuntimeHomePath: () => isolatedManagedDeliveryRuntimeHome.path,
 	getWorkspaceDirectoryPath: (workspaceId: string) =>
 		join(isolatedManagedDeliveryRuntimeHome.path, "workspaces", workspaceId),
 	getWorkspacesRootPath: () => join(isolatedManagedDeliveryRuntimeHome.path, "workspaces"),
+	loadPersistedWorkspaceStateById: async () => ({
+		sessions: isolatedManagedDeliveryRuntimeHome.sessions,
+		board: { columns: [] },
+	}),
+	persistHandedToHarnessSystemPromptSnapshot: vi.fn(async () => {}),
 }));
 
 const runtime = vi.hoisted(() => {
@@ -23,7 +35,9 @@ const runtime = vi.hoisted(() => {
 		handlers: null as AcpConnectionRuntimeHandlers | null,
 		connection: null as AcpTaskConnection | null,
 		connectionForStart: null as AcpTaskConnection | null,
+		startError: null as Error | null,
 		replaying: false,
+		startInput: null as AcpTaskConnectionStartInput | null,
 	};
 	class FakeRuntime {
 		constructor(handlers: AcpConnectionRuntimeHandlers) {
@@ -35,7 +49,9 @@ const runtime = vi.hoisted(() => {
 		isReplayingPersistedConversationHistory() {
 			return state.replaying;
 		}
-		async startTaskConnection() {
+		async startTaskConnection(input: AcpTaskConnectionStartInput) {
+			state.startInput = input;
+			if (state.startError) throw state.startError;
 			state.connection = state.connectionForStart;
 			return state.connection;
 		}
@@ -129,10 +145,13 @@ async function readManagedInitialPromptEntry() {
 
 beforeEach(async () => {
 	isolatedManagedDeliveryRuntimeHome.path = await mkdtemp(join(tmpdir(), "acp-prompt-acceptance-runtime-home-"));
+	isolatedManagedDeliveryRuntimeHome.sessions = {};
+	vi.mocked(persistHandedToHarnessSystemPromptSnapshot).mockClear();
 });
 
 afterEach(async () => {
 	runtime.state.connection = null;
+	runtime.state.startError = null;
 	runtime.state.replaying = false;
 	vi.restoreAllMocks();
 	vi.useRealTimers();
@@ -140,6 +159,104 @@ afterEach(async () => {
 });
 
 describe("ACP 提交只在可靠协议活动后确认接受", () => {
+	it("只在首条真实输入已被接受后持久化本代启动提示词证据", async () => {
+		const workspaceId = MANAGED_DELIVERY_WORKSPACE_ID;
+		const { service, connection, turn } = await startAwaitingUserSession({
+			managedDeliveryWorkspaceId: workspaceId,
+			initialPromptText: "",
+		});
+		const startSummary = service.getSummary(TASK_ID);
+		expect(startSummary?.sessionSystemPromptSnapshot?.append.status).toBe("awaiting_user_prompt");
+		try {
+			await service.sendTaskSessionInput(TASK_ID, "首条用户输入", undefined, undefined, "first-user-input");
+			expect(connection.prompt).toHaveBeenCalledOnce();
+			notify({ sessionUpdate: "available_commands_update", availableCommands: [] });
+			expect(persistHandedToHarnessSystemPromptSnapshot).not.toHaveBeenCalled();
+			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "实际处理" } });
+			expect(persistHandedToHarnessSystemPromptSnapshot).toHaveBeenCalledExactlyOnceWith(
+				workspaceId,
+				expect.objectContaining({
+					runtimeSessionIncarnationId: startSummary?.runtimeSessionIncarnationId,
+					sessionSystemPromptSnapshot: expect.objectContaining({
+						append: expect.objectContaining({ status: "handed_to_harness", source: "ACP 首条用户请求" }),
+					}),
+				}),
+			);
+		} finally {
+			turn.resolve({ stopReason: "end_turn" });
+			service.disposeAllTaskSessions();
+		}
+	});
+
+	it("启动失败新代无旧快照，后续续接用实际选中的原生会话找回持久配置", async () => {
+		await saveSystemPromptSetting({
+			harness: "omp",
+			layer: "nativeBase",
+			expectedValue: null,
+			value: "原生历史基础",
+		});
+		const workspaceId = MANAGED_DELIVERY_WORKSPACE_ID;
+		const { service, connection } = await startAwaitingUserSession({
+			managedDeliveryWorkspaceId: workspaceId,
+			initialPromptText: "",
+		});
+		try {
+			const original = service.getSummary(TASK_ID);
+			if (!original) throw new Error("没有启动摘要。");
+			isolatedManagedDeliveryRuntimeHome.sessions = { [TASK_ID]: original };
+			service.disposeAllTaskSessions();
+			const request = {
+				taskId: TASK_ID,
+				workspaceTaskId: "host-task",
+				agentId: "omp",
+				cwd: "/workspace/task",
+				prompt: "",
+				permissionMode: "ask_for_every_tool_use",
+			} as const;
+			runtime.state.startError = new Error("模拟握手失败");
+			const failed = await service.startTaskSession(request);
+			expect(failed.runtimeSessionIncarnationId).not.toBe(original.runtimeSessionIncarnationId);
+			expect(failed.sessionSystemPromptSnapshot).toBeNull();
+			expect(failed.warningMessage).toContain("模拟握手失败");
+			runtime.state.startError = null;
+			runtime.state.connectionForStart = connection;
+			const resumed = await service.startTaskSession({
+				...request,
+				resumePriorAgentConversationWithoutResendingPrompt: true,
+			});
+			expect(runtime.state.startInput?.observedAgentNativeSessionId).toBe("native-session");
+			expect(resumed.sessionSystemPromptSnapshot?.replayNativeBase).toBe("原生历史基础");
+		} finally {
+			service.disposeAllTaskSessions();
+		}
+	});
+	it("在首发登记期间收到协议更新仍等待请求写出后才确认接受", async () => {
+		const registration = pauseManagedInitialPromptRegistration();
+		const { service, connection, turn } = await startAwaitingUserSession({
+			managedDeliveryWorkspaceId: MANAGED_DELIVERY_WORKSPACE_ID,
+			initialPromptText: "等待登记的首发",
+		});
+		try {
+			await registration.registrationPaused;
+			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "首发前的协议输出" } });
+			expect(connection.prompt).not.toHaveBeenCalled();
+			expect(service.getSummary(TASK_ID)?.agentConversationPromptSubmissionAcceptance?.status).toBe("pending");
+			expect(persistHandedToHarnessSystemPromptSnapshot).not.toHaveBeenCalled();
+			registration.releaseRegistration();
+			await vi.waitFor(() => expect(connection.prompt).toHaveBeenCalledOnce());
+			notify({ sessionUpdate: "tool_call", toolCallId: "first-prompt", title: "处理当前首发" });
+			expect(service.getSummary(TASK_ID)?.agentConversationPromptSubmissionAcceptance?.status).toBe("accepted");
+			expect(persistHandedToHarnessSystemPromptSnapshot).toHaveBeenCalledOnce();
+			await vi.waitFor(async () =>
+				expect(await readManagedInitialPromptEntry()).toMatchObject({ deliveryState: "settled_delivered" }),
+			);
+		} finally {
+			registration.releaseRegistration();
+			registration.stopObserving();
+			turn.resolve({ stopReason: "end_turn" });
+			service.disposeAllTaskSessions();
+		}
+	});
 	it("park 保持相同 facet 时，协议请求完成仍提供真实可写状态变化", async () => {
 		const { service, turn } = await startAwaitingUserSession();
 		expect(service.getTaskSessionInputSubmissionReadiness(TASK_ID).isBusy).toBe(false);
@@ -753,6 +870,40 @@ it("ACP 实际发送正文只带一份任务角色与一份需求", async () => 
 		expect(sent.split("ACP需求唯一哨兵")).toHaveLength(2);
 		expect(sent.split("# Kanban Task Workspace")).toHaveLength(2);
 		expect(sent).not.toContain("rvf-land");
+	} finally {
+		turn.resolve({ stopReason: "end_turn" });
+		service.disposeAllTaskSessions();
+	}
+});
+
+it("passes both OMP system prompt flags before ACP starts and sends the user's startup text independently", async () => {
+	await saveSystemPromptSetting({
+		harness: "omp",
+		layer: "nativeBase",
+		expectedValue: null,
+		value: "Native base override",
+	});
+	await saveSystemPromptSetting({
+		harness: "omp",
+		layer: "extraAppend",
+		expectedValue: null,
+		value: "Extra instructions",
+	});
+	const { connection, service, turn } = await startAwaitingUserSession({ initialPromptText: "User startup prompt" });
+	try {
+		const args = runtime.state.startInput?.systemPromptArguments ?? [];
+		expect(args[0]).toBe("--system-prompt");
+		expect(await readFile(args[1] ?? "", "utf8")).toBe("Native base override");
+		expect(args[2]).toBe("--append-system-prompt");
+		expect(await readFile(args[3] ?? "", "utf8")).toContain("Extra instructions");
+		await vi.waitFor(() =>
+			expect(connection.prompt).toHaveBeenCalledWith([{ type: "text", text: "User startup prompt" }]),
+		);
+		expect(service.getSummary(TASK_ID)?.sessionSystemPromptSnapshot?.base).toMatchObject({
+			status: "handed_to_harness",
+			source: "--system-prompt",
+			text: "Native base override",
+		});
 	} finally {
 		turn.resolve({ stopReason: "end_turn" });
 		service.disposeAllTaskSessions();

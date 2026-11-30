@@ -5,8 +5,18 @@ import { join } from "node:path";
 import { AsyncEntry } from "@napi-rs/keyring";
 import { z } from "zod";
 import {
+	type AuxiliaryAiBinding,
+	type AuxiliaryAiPurpose,
+	type AuxiliaryAiRoute,
+	type AuxiliaryAiSettings,
+	auxiliaryAiBindingSchema,
+	auxiliaryAiSettingsSchema,
+} from "../core/auxiliary-ai-settings-contract";
+import {
+	describeAuxiliaryAiProviderProblem,
 	describeNotificationIntelligencePurposeBindingProblem,
 	findNotificationIntelligencePurposeBindingProblems,
+	listAuxiliaryAiBoundProviderIds,
 	listNewlyIntroducedNotificationIntelligencePurposeBindingProblems,
 } from "../core/notification-intelligence-purpose-binding-problems";
 import {
@@ -24,6 +34,13 @@ import { lockedFileSystem } from "../fs/locked-file-system";
 import { validateNotificationSpeechConfiguration } from "../notifications/notification-speech-provider-catalog";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import {
+	auxiliaryAiProviderPresets,
+	findAuxiliaryAiCatalogModel,
+	resolveAuxiliaryAiProfileAdapter,
+} from "./auxiliary-ai-provider-catalog";
+import { auxiliaryAiSystemPromptDefaults } from "./auxiliary-ai-system-prompts";
+import {
+	DEFAULT_MODEL_PROVIDER_ID_ENVIRONMENT_VARIABLE_NAME,
 	getModelProviderApiKeyEnvironmentVariableName,
 	KNOWN_MODEL_PROVIDER_DEFAULTS,
 	type ModelProviderCredential,
@@ -35,6 +52,8 @@ import {
 import type { ModelUsagePurpose } from "./model-provider-usage-record";
 
 const persistedSchema = z.object({
+	auxiliaryAi: auxiliaryAiSettingsSchema.optional(),
+	sharedAiRouteChosen: z.boolean().optional(),
 	taskAssistanceRoutingSettings: taskAssistanceModelProviderRoutingSettingsSchema.default(() =>
 		taskAssistanceModelProviderRoutingSettingsSchema.parse({}),
 	),
@@ -53,7 +72,12 @@ async function readPersistedSettings() {
 	try {
 		return persistedSchema.parse(JSON.parse(await readFile(settingsPath(), "utf8")));
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return persistedSchema.parse({});
+		if ((error as NodeJS.ErrnoException).code === "ENOENT")
+			return persistedSchema.parse({
+				sharedAiRouteChosen:
+					!process.env[DEFAULT_MODEL_PROVIDER_ID_ENVIRONMENT_VARIABLE_NAME]?.trim() &&
+					readConfiguredModelProviderIds().length === 0,
+			});
 		throw error;
 	}
 }
@@ -109,15 +133,26 @@ export async function saveTaskAssistanceModelProviderRoutingSettings(
 	const taskAssistanceRoutingSettings = taskAssistanceModelProviderRoutingSettingsSchema.parse(input);
 	await lockedFileSystem.withLock({ path: settingsPath() }, async () => {
 		const persisted = await readPersistedSettings();
+		const auxiliaryAi = persisted.auxiliaryAi;
+		const sharedRoute = auxiliaryAi
+			? routeFromLegacy(taskAssistanceRoutingSettings, auxiliaryAi.sharedRoute)
+			: undefined;
 		await lockedFileSystem.writeJsonFileAtomic(
 			settingsPath(),
-			{ ...persisted, taskAssistanceRoutingSettings },
+			{
+				...persisted,
+				taskAssistanceRoutingSettings,
+				auxiliaryAi: auxiliaryAi && { ...auxiliaryAi, sharedRoute },
+				sharedAiRouteChosen: true,
+			},
 			{ lock: null },
 		);
 	});
 	return taskAssistanceRoutingSettings;
 }
-export async function saveNotificationIntelligenceSettings(input: NotificationIntelligenceSettings): Promise<void> {
+export async function saveNotificationIntelligenceSettings(
+	input: NotificationIntelligenceSettings & { auxiliaryAi?: AuxiliaryAiSettings },
+): Promise<void> {
 	const settings = notificationIntelligenceSettingsSchema.parse(input);
 	await lockedFileSystem.withLock({ path: settingsPath() }, async () => {
 		const persisted = await readPersistedSettings();
@@ -127,8 +162,14 @@ export async function saveNotificationIntelligenceSettings(input: NotificationIn
 		];
 		// 只拒绝本次新引入的绑定问题；已落盘的坏绑定若也拦，会让声音模式等无关字段永远存不上。
 		const newlyIntroducedProblems = listNewlyIntroducedNotificationIntelligencePurposeBindingProblems(
-			findNotificationIntelligencePurposeBindingProblems(persisted.settings, selectableProfiles),
-			findNotificationIntelligencePurposeBindingProblems(settings, selectableProfiles),
+			findNotificationIntelligencePurposeBindingProblems(
+				input.auxiliaryAi ? withoutLegacyTextBindings(persisted.settings) : persisted.settings,
+				selectableProfiles,
+			),
+			findNotificationIntelligencePurposeBindingProblems(
+				input.auxiliaryAi ? withoutLegacyTextBindings(settings) : settings,
+				selectableProfiles,
+			),
 		);
 		if (newlyIntroducedProblems.length > 0)
 			throw new Error(newlyIntroducedProblems.map(describeNotificationIntelligencePurposeBindingProblem).join("；"));
@@ -142,13 +183,39 @@ export async function saveNotificationIntelligenceSettings(input: NotificationIn
 					(profile) => profile.modelProviderId === settings.notificationSpeechBinding?.modelProviderId,
 				),
 			);
-		await lockedFileSystem.writeJsonFileAtomic(settingsPath(), { ...persisted, settings }, { lock: null });
+		const previousAi = effectiveAuxiliaryAiSettings(persisted);
+		const auxiliaryAi = input.auxiliaryAi ?? updateAuxiliaryAiForLegacyBindings(persisted, settings);
+		const sharedAiRouteChosen =
+			persisted.sharedAiRouteChosen ||
+			(input.auxiliaryAi &&
+				JSON.stringify(input.auxiliaryAi.sharedRoute) !== JSON.stringify(previousAi.sharedRoute));
+		if (input.auxiliaryAi)
+			validateAuxiliaryAiRouteChanges(
+				effectiveAuxiliaryAiSettings(persisted),
+				input.auxiliaryAi,
+				selectableProfiles,
+			);
+		const taskAssistanceRoutingSettings = auxiliaryAi
+			? {
+					preferredModelProviderId: auxiliaryAi.sharedRoute.preferred?.modelProviderId ?? null,
+					fallbackModelProviderId: auxiliaryAi.sharedRoute.fallback?.modelProviderId ?? null,
+				}
+			: persisted.taskAssistanceRoutingSettings;
+		await lockedFileSystem.writeJsonFileAtomic(
+			settingsPath(),
+			{ ...persisted, settings, auxiliaryAi, sharedAiRouteChosen, taskAssistanceRoutingSettings },
+			{ lock: null },
+		);
 	});
 }
 export async function saveKanbanModelProviderProfile(
 	input: z.input<typeof saveKanbanModelProviderProfileRequestSchema>,
 ): Promise<void> {
 	const parsed = saveKanbanModelProviderProfileRequestSchema.parse(input);
+	if (parsed.profile.adapterId && parsed.profile.providerProtocol !== "openai_compatible")
+		throw new Error("语言模型适配器需绑定文本 Provider 档案");
+	const preset = auxiliaryAiProviderPresets.find((entry) => entry.id === parsed.profile.adapterId);
+	if (preset && !parsed.profile.baseUrl) parsed.profile.baseUrl = preset.baseUrl;
 	if (parsed.profile.baseUrl) {
 		const url = new URL(parsed.profile.baseUrl);
 		if (
@@ -164,9 +231,24 @@ export async function saveKanbanModelProviderProfile(
 	await lockedFileSystem.withLock({ path: settingsPath() }, async () => {
 		const persisted = await readPersistedSettings();
 		const previous = persisted.profiles.find((profile) => profile.modelProviderId === parsed.profile.modelProviderId);
+		const previousProfile =
+			previous ||
+			listEnvironmentConfiguredProviderProfilesMissingFromPersisted(persisted.profiles).find(
+				(profile) => profile.modelProviderId === parsed.profile.modelProviderId,
+			);
+		if (
+			previousProfile?.providerProtocol === "openai_compatible" &&
+			previousProfile.baseUrl &&
+			parsed.profile.providerProtocol === "openai_compatible" &&
+			!parsed.profile.baseUrl &&
+			listAuxiliaryAiBoundProviderIds(
+				effectiveAuxiliaryAiSettings(persisted),
+				legacyImplicitPurposeRoutes(persisted),
+			).has(parsed.profile.modelProviderId)
+		)
+			throw new Error(`语言模型 Provider ${parsed.profile.modelProviderId} 缺少 Base URL，请先解除用途绑定`);
 		let reference = previous?.credentialReference;
 		if (parsed.deleteSavedCredential && reference) {
-			await credentialEntry(reference).deletePassword();
 			reference = undefined;
 		}
 		const newReference = parsed.apiKey ? randomUUID() : undefined;
@@ -190,18 +272,19 @@ export async function saveKanbanModelProviderProfile(
 			if (newReference) await credentialEntry(newReference).deletePassword();
 			throw error;
 		}
-		if (newReference && previous?.credentialReference)
+		if ((newReference || parsed.deleteSavedCredential) && previous?.credentialReference)
 			await credentialEntry(previous.credentialReference).deletePassword();
 	});
 }
 export async function resolveKanbanProviderAccess(
 	modelProviderId: string,
 	environment = process.env,
+	explicitModelId?: string,
 ): Promise<{ profile: KanbanModelProviderProfile; apiKey: string } | null> {
 	const persisted = await readPersistedSettings();
 	const profile = persisted.profiles.find((candidate) => candidate.modelProviderId === modelProviderId);
 	if (!profile) {
-		const legacy = resolveModelProviderCredential(modelProviderId, environment);
+		const legacy = resolveModelProviderCredential(modelProviderId, environment, explicitModelId);
 		return legacy
 			? {
 					profile: {
@@ -264,17 +347,169 @@ export async function getNotificationIntelligenceSettings() {
 				const access = await resolveKanbanProviderAccess(profile.modelProviderId);
 				return {
 					...kanbanModelProviderProfileSchema.parse(profile),
+					adapterId:
+						profile.providerProtocol === "openai_compatible"
+							? resolveAuxiliaryAiProfileAdapter(profile)
+							: undefined,
 					credentialConfigured: Boolean(access),
 					credentialStatusMessage: access ? null : "当前来源未配置可用凭据",
 				};
 			} catch {
 				return {
 					...kanbanModelProviderProfileSchema.parse(profile),
+					adapterId:
+						profile.providerProtocol === "openai_compatible"
+							? resolveAuxiliaryAiProfileAdapter(profile)
+							: undefined,
 					credentialConfigured: false,
 					credentialStatusMessage: "系统凭据库不可用或已锁定；可切换到环境变量",
 				};
 			}
 		}),
 	);
-	return { settings: persisted.settings, providers };
+	return {
+		settings: persisted.settings,
+		providers,
+		auxiliaryAi: effectiveAuxiliaryAiSettings(persisted),
+		legacyDefaultAiRoutes: legacyImplicitPurposeRoutes(persisted),
+		providerPresets: auxiliaryAiProviderPresets,
+		defaultSystemPrompts: auxiliaryAiSystemPromptDefaults,
+	};
+}
+
+function providerBinding(modelProviderId: string, modelId: string | null = null): AuxiliaryAiBinding {
+	return { modelProviderId, modelId, reasoning: "kanban_default" };
+}
+
+function routeFromLegacy(
+	legacy: TaskAssistanceModelProviderRoutingSettings,
+	previous?: AuxiliaryAiRoute,
+): AuxiliaryAiRoute {
+	function choose(id: string) {
+		return (
+			[previous?.preferred, previous?.fallback].find((binding) => binding?.modelProviderId === id) ??
+			providerBinding(id)
+		);
+	}
+	return {
+		preferred: legacy.preferredModelProviderId ? choose(legacy.preferredModelProviderId) : null,
+		fallback:
+			legacy.fallbackModelProviderId && legacy.fallbackModelProviderId !== legacy.preferredModelProviderId
+				? choose(legacy.fallbackModelProviderId)
+				: null,
+	};
+}
+
+function effectiveAuxiliaryAiSettings(persisted: z.infer<typeof persistedSchema>): AuxiliaryAiSettings {
+	if (persisted.auxiliaryAi) return persisted.auxiliaryAi;
+	const sharedRoute = routeFromLegacy(persisted.taskAssistanceRoutingSettings);
+	const purposeRoutes: AuxiliaryAiSettings["purposeRoutes"] = {};
+	for (const key of Object.keys(legacyPurposeBindings) as (keyof typeof legacyPurposeBindings)[]) {
+		const binding = persisted.settings[key];
+		const parsed = auxiliaryAiBindingSchema.safeParse(binding);
+		if (parsed.success) purposeRoutes[legacyPurposeBindings[key]] = { preferred: parsed.data, fallback: null };
+	}
+	return { sharedRoute, purposeRoutes, systemPrompts: {} };
+}
+
+function withoutLegacyTextBindings(settings: NotificationIntelligenceSettings): NotificationIntelligenceSettings {
+	return { ...settings, notificationAssessmentBinding: null, independentTaskCreationDraftGenerationBinding: null };
+}
+
+function legacyImplicitPurposeRoutes(
+	persisted: z.infer<typeof persistedSchema>,
+): Partial<Record<AuxiliaryAiPurpose, AuxiliaryAiRoute>> {
+	if (persisted.sharedAiRouteChosen) return {};
+	const notificationProvider = auxiliaryAiBindingSchema.safeParse({
+		modelProviderId: resolveDefaultModelProviderId(),
+		modelId: null,
+	});
+	return {
+		notification_assessment: {
+			preferred: notificationProvider.success ? notificationProvider.data : null,
+			fallback: null,
+		},
+		...(persisted.profiles.some((profile) => profile.modelProviderId === "deepseek") ||
+		readConfiguredModelProviderIds().includes("deepseek")
+			? { independent_task_creation_draft_generation: { preferred: providerBinding("deepseek"), fallback: null } }
+			: {}),
+	};
+}
+
+export async function readAuxiliaryAiPurposeConfiguration(purpose: AuxiliaryAiPurpose) {
+	const persisted = await readPersistedSettings();
+	const settings = effectiveAuxiliaryAiSettings(persisted);
+	const purposeRoute = settings.purposeRoutes[purpose];
+	return {
+		route:
+			(purposeRoute === undefined ? legacyImplicitPurposeRoutes(persisted)[purpose] : purposeRoute) ??
+			settings.sharedRoute,
+		systemPrompt: settings.systemPrompts[purpose],
+	};
+}
+
+export async function resolveAuxiliaryAiBinding(
+	binding: AuxiliaryAiBinding,
+): Promise<{ credential: ModelProviderCredential; supportsImages: boolean } | null> {
+	const access = await resolveKanbanProviderAccess(binding.modelProviderId, process.env, binding.modelId ?? undefined);
+	if (!access || access.profile.providerProtocol !== "openai_compatible") return null;
+	const { profile, apiKey } = access;
+	const modelId = binding.modelId ?? profile.defaultModelId;
+	if (!profile.baseUrl || !modelId) return null;
+	const adapterId = resolveAuxiliaryAiProfileAdapter(profile);
+	const model = findAuxiliaryAiCatalogModel(adapterId, modelId);
+	return {
+		credential: {
+			modelProviderId: binding.modelProviderId,
+			apiKey,
+			adapterId,
+			reasoning: binding.reasoning,
+			baseUrl: profile.baseUrl.replace(/\/+$/u, ""),
+			modelId,
+		},
+		supportsImages: profile.supportsImageInput ?? model?.imageInput ?? /^MiniMax-M3(?:\.|$)/iu.test(modelId),
+	};
+}
+
+const legacyPurposeBindings = {
+	notificationAssessmentBinding: "notification_assessment",
+	independentTaskCreationDraftGenerationBinding: "independent_task_creation_draft_generation",
+} as const;
+
+function updateAuxiliaryAiForLegacyBindings(
+	persisted: z.infer<typeof persistedSchema>,
+	settings: NotificationIntelligenceSettings,
+): AuxiliaryAiSettings | undefined {
+	const auxiliaryAi = persisted.auxiliaryAi;
+	if (!auxiliaryAi) return undefined;
+	const purposeRoutes = { ...auxiliaryAi.purposeRoutes };
+	for (const [key, purpose] of Object.entries(legacyPurposeBindings) as [
+		keyof typeof legacyPurposeBindings,
+		(typeof legacyPurposeBindings)[keyof typeof legacyPurposeBindings],
+	][]) {
+		const binding = settings[key];
+		if (JSON.stringify(binding) === JSON.stringify(persisted.settings[key])) continue;
+		if (binding)
+			purposeRoutes[purpose] = {
+				preferred: providerBinding(binding.modelProviderId, binding.modelId),
+				fallback: null,
+			};
+		else purposeRoutes[purpose] = null;
+	}
+	return { ...auxiliaryAi, purposeRoutes };
+}
+function validateAuxiliaryAiRouteChanges(
+	previous: AuxiliaryAiSettings,
+	next: AuxiliaryAiSettings,
+	profiles: KanbanModelProviderProfile[],
+) {
+	const priorProviderIds = listAuxiliaryAiBoundProviderIds(previous);
+	for (const providerId of listAuxiliaryAiBoundProviderIds(next)) {
+		if (priorProviderIds.has(providerId)) continue;
+		const problem = describeAuxiliaryAiProviderProblem(
+			providerId,
+			profiles.find((profile) => profile.modelProviderId === providerId),
+		);
+		if (problem) throw new Error(problem);
+	}
 }

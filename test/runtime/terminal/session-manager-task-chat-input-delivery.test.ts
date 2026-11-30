@@ -1189,6 +1189,66 @@ describe("session-manager · submitTaskChatInputWhenReady（RVF followup 就绪�
 		vi.useRealTimers();
 	});
 
+	it("records deferred Kimi guidance only after the matching native input is accepted", async () => {
+		const getSession = spawnManagerWithSession(2030);
+		const manager = new TerminalSessionManager();
+		const taskId = "kimi-deferred-guidance";
+		const nativeSessionId = "session_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+		const guidance = "Kanban guidance with asserted relations";
+		const deferredPrompt = `${guidance}\n\n# Task\nDo the task`;
+		const commitRelationReceipt = vi.fn();
+		prepareAgentLaunchMock.mockResolvedValueOnce({
+			args: [],
+			env: {},
+			deferredStartupPromptText: deferredPrompt,
+			commitAssertedRelationInjectionReceiptAfterSessionLaunchSucceeded: commitRelationReceipt,
+			sessionSystemPromptSnapshot: {
+				harness: "kimi",
+				kanbanGuidance: guidance,
+				guidanceTemplate: guidance,
+				usesCustomGuidance: false,
+				extraAppend: null,
+				generatedGuidance: [],
+				base: { status: "unrecorded", source: null, text: null },
+				append: { status: "awaiting_user_prompt", source: "启动用户消息", text: guidance },
+				replayNativeBase: null,
+			},
+		});
+		const summary = await manager.startTaskSession({
+			taskId,
+			agentId: "kimi",
+			binary: "kimi",
+			args: [],
+			cwd: "/tmp",
+			prompt: "Do the task",
+		});
+		manager.applyAgentNativeConversationSessionIdentity(taskId, {
+			sourceAgentId: "kimi",
+			nativeSessionId,
+			transcriptPath: null,
+			observedAt: Date.now(),
+		});
+		const session = getSession();
+		if (!session || !summary.runtimeSessionIncarnationId) throw new Error("Missing started Kimi session");
+		try {
+			session.triggerData("Welcome to Kimi Code\r\n│ > ");
+			await vi.advanceTimersByTimeAsync(SETTLE_MS + PASTE_INGESTION_MAX_WAIT_MS);
+			expect(session.write).toHaveBeenCalledWith(`SUBMIT[${deferredPrompt}]`);
+			expect(session.write).toHaveBeenCalledWith("\r");
+			expect(manager.getSummary(taskId)?.sessionSystemPromptSnapshot?.append.status).toBe("awaiting_user_prompt");
+			expect(commitRelationReceipt).not.toHaveBeenCalled();
+			confirmCorrespondingNativeInput(manager, taskId, "Another input", "different-input");
+			expect(commitRelationReceipt).not.toHaveBeenCalled();
+			confirmCorrespondingNativeInput(manager, taskId, deferredPrompt, "startup-input");
+			expect(manager.getSummary(taskId)?.sessionSystemPromptSnapshot?.append.status).toBe("handed_to_harness");
+			confirmCorrespondingNativeInput(manager, taskId, deferredPrompt, "startup-input");
+			expect(commitRelationReceipt).toHaveBeenCalledTimes(1);
+		} finally {
+			manager.stopTaskSession(taskId);
+			manager.dispose();
+		}
+	});
+
 	it.each(["OpenAI Codex\nmodel: loading\n› ", "Do you trust the contents of this directory?\n› 1. Yes"])(
 		"交接首发只读当前启动视口，历史提示符不能越过加载门控：%s",
 		async (loadingViewport) => {

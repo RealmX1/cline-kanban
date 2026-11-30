@@ -13,6 +13,7 @@ import {
 	type RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 	recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
+import { type TaskCreationRecord, taskCreationRecordSchema } from "../core/task-creation-record-contract";
 
 // dd2db 1b：全局 task 身份登记簿的读侧投影（Y-EVENT-12「身份内容是 1b 从事件日志重建的投影」）。
 // 每一世卡片（workspace + taskId + incarnation）一条：创建者、当前字段指纹、所在列、trash / 永久删除墓碑。
@@ -54,6 +55,7 @@ export interface KanbanBoardCardCreationEventEnvelopeForTaskCreationOrigin {
 	taskMutationIntentKind: string | null;
 	taskMutationOccurrenceCaptureMode: string | null;
 	recordCaptureChannel: string;
+	taskCreationRecord?: TaskCreationRecord;
 }
 
 export type KanbanBoardCardMigrationEventForTaskCreationOrigin =
@@ -150,6 +152,7 @@ function readCreationEventEnvelopeForTaskCreationOrigin(
 	const nativeIdentity = agentConversationSessionIdentityKeySchema.safeParse(
 		event.actorNativeConversationSessionIdentity,
 	);
+	const creationRecord = taskCreationRecordSchema.safeParse(event.eventPayload.taskCreationRecord);
 	return {
 		creationLedgerEventId: event.eventId,
 		createdAt: event.occurredAt,
@@ -158,6 +161,7 @@ function readCreationEventEnvelopeForTaskCreationOrigin(
 		taskMutationIntentKind: readOptionalString(event.eventPayload.taskMutationIntentKind),
 		taskMutationOccurrenceCaptureMode: readOptionalString(event.eventPayload.taskMutationOccurrenceCaptureMode),
 		recordCaptureChannel: event.recordCaptureChannel,
+		...(creationRecord.success ? { taskCreationRecord: creationRecord.data } : {}),
 	};
 }
 

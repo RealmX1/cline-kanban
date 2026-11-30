@@ -1,10 +1,12 @@
 import { TRPCError } from "@trpc/server";
+import { readCodexTaskCreationSourceRequest } from "../agent-session-history/observe-codex-task-creation-source-request";
 import type { InterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import {
 	buildUnavailableTaskCreationOrigin,
 	type GetTaskCreationOriginRequest,
 	type GetTaskCreationOriginResponse,
 } from "../core/task-creation-origin-contract";
+import { taskCreationSourceRequestReferenceSchema } from "../core/task-creation-record-contract";
 import type {
 	GetRelationNeighborhoodSummaryRequest,
 	GetRelationNeighborhoodSummaryResponse,
@@ -17,6 +19,7 @@ import type {
 	WorkUnitDisplayEntry,
 	WorkUnitSelectorForRelationRead,
 } from "../core/work-unit-relation-read-api-contract";
+import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import { listConversationSessionOwnershipPeriodsOfWorkUnit } from "../inter-work-unit-relation-ledger/conversation-session-ownership-period-projection-from-ledger-events";
 import { assembleDirectlyRelatedTaskPreviewPage } from "../inter-work-unit-relation-ledger/directly-related-task-preview-page";
 import { InterWorkUnitRelationLedgerUnavailableError } from "../inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker-client";
@@ -104,7 +107,7 @@ async function readTaskCreationOriginWithoutFailing(
 		readerPersistentKanbanInstanceId: identities.localKanbanInstance?.persistentKanbanInstanceId ?? null,
 	};
 	try {
-		const taskCreationOrigin = await deps.readRecordedInterWorkUnitRelationProjection(async (reader) => {
+		const result = await deps.readRecordedInterWorkUnitRelationProjection(async (reader) => {
 			const identityState = reader.projectionState.kanbanBoardCardIdentityProjectionState;
 			const identity =
 				input.taskIncarnationCreatedAtEpochMs === undefined
@@ -125,8 +128,12 @@ async function readTaskCreationOriginWithoutFailing(
 				localKanbanInstance: identities.localKanbanInstance,
 				lookupKanbanInstanceDisplayName,
 			});
+			const creationRecord =
+				input.includeSourceRequest && origin.creationOriginSource === "owning_kanban_instance_ledger"
+					? identity?.creationEventEnvelope?.taskCreationRecord
+					: undefined;
 			const derivedFromWorkUnit = origin.derivationSource?.derivedFromWorkUnit;
-			if (!origin.derivationSource || !derivedFromWorkUnit) return origin;
+			if (!origin.derivationSource || !derivedFromWorkUnit) return { taskCreationOrigin: origin, creationRecord };
 			// 派生来源的展示名与关系面板同一套（标题、所在项目、是否已删除）；读不出来就留空，不影响其余字段。
 			const [displayEntry] = await buildWorkUnitDisplayEntries(
 				reader,
@@ -135,23 +142,46 @@ async function readTaskCreationOriginWithoutFailing(
 				{ lookupKanbanInstanceDisplayName },
 			).catch(() => []);
 			return {
-				...origin,
-				derivationSource: {
-					...origin.derivationSource,
-					derivedFromWorkUnitDisplayLabel:
-						displayEntry?.workUnitDisplayLabel ?? origin.derivationSource.derivedFromWorkUnitDisplayLabel,
-					// 关系锚点是来源卡不可变的初始身份；它迁到别的项目后，打开要去它当前所在的项目。
-					derivedFromKanbanBoardCardCurrentWorkspaceId:
-						derivedFromWorkUnit.workUnitType === "kanban_board_card"
-							? (displayEntry?.kanbanBoardCardIdentity?.kanbanBoardCard.workspaceId ?? null)
-							: null,
+				creationRecord,
+				taskCreationOrigin: {
+					...origin,
+					derivationSource: {
+						...origin.derivationSource,
+						derivedFromWorkUnitDisplayLabel:
+							displayEntry?.workUnitDisplayLabel ?? origin.derivationSource.derivedFromWorkUnitDisplayLabel,
+						// 关系锚点是来源卡不可变的初始身份；它迁到别的项目后，打开要去它当前所在的项目。
+						derivedFromKanbanBoardCardCurrentWorkspaceId:
+							derivedFromWorkUnit.workUnitType === "kanban_board_card"
+								? (displayEntry?.kanbanBoardCardIdentity?.kanbanBoardCard.workspaceId ?? null)
+								: null,
+					},
 				},
 			};
 		});
-		return { ...responseEnvelope, taskCreationOrigin };
+		if (!input.includeSourceRequest) return { ...responseEnvelope, taskCreationOrigin: result.taskCreationOrigin };
+		const { creationRecord, taskCreationOrigin } = result;
+		const sourceRequest =
+			creationRecord?.sourceRequest ??
+			(creationRecord?.codexSource
+				? await readCodexTaskCreationSourceRequest(creationRecord.codexSource).catch((error: unknown) => {
+						reportSuppressedFailure("task-creation-origin.read-codex-source", error);
+						return undefined;
+					})
+				: undefined);
+		return {
+			...responseEnvelope,
+			taskCreationOrigin: sourceRequest
+				? {
+						...taskCreationOrigin,
+						sourceRequestReference: taskCreationSourceRequestReferenceSchema.parse(sourceRequest),
+					}
+				: taskCreationOrigin,
+			sourceRequest: sourceRequest ?? null,
+		};
 	} catch (error) {
 		return {
 			...responseEnvelope,
+			...(input.includeSourceRequest ? { sourceRequest: null } : {}),
 			taskCreationOrigin: buildUnavailableTaskCreationOrigin(
 				error instanceof InterWorkUnitRelationLedgerUnavailableError
 					? `relation_ledger_unavailable: ${error.message}`

@@ -1,0 +1,136 @@
+import { describe, expect, it, vi } from "vitest";
+import { createDefaultAcpSummary } from "../../../src/acp-client-session/acp-session-state";
+import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { type RuntimeTrpcContext, runtimeAppRouter } from "../../../src/trpc/app-router";
+
+vi.mock("../../../src/state/duplicate-project-consolidation-status", () => ({
+	assertWorkspaceHasNotBeenConsolidated: async () => {},
+}));
+
+const taskId = "task";
+const workspaceScope = { workspaceId: "isolated-workspace", workspacePath: "/isolated/project" };
+const summary: RuntimeTaskSessionSummary = {
+	...createDefaultAcpSummary(taskId, "codex"),
+	codexNativeSessionControlEndpoint: {
+		workspaceId: workspaceScope.workspaceId,
+		conversationSessionId: taskId,
+		runtimeSessionIncarnationId: "339f4c80-26bb-4aa3-8b51-f54a0a82b2a4",
+		socketPath: "/isolated/codex-control.sock",
+	},
+	agentSessionForkReplayLaunchArguments: {
+		sourceAgentId: "codex",
+		modelArgumentLiteral: null,
+		appendSystemPromptText: "Internal fork arguments",
+		settingsFilePath: null,
+		capturedAt: 1,
+	},
+	sessionSystemPromptSnapshot: {
+		harness: "codex",
+		kanbanGuidance: "Internal launch guidance",
+		guidanceTemplate: "Internal template",
+		usesCustomGuidance: true,
+		extraAppend: null,
+		generatedGuidance: [],
+		base: { status: "unrecorded", source: null, text: null },
+		append: { status: "handed_to_harness", source: "-c", text: "Internal launch guidance" },
+		replayNativeBase: null,
+	},
+};
+
+function createTestCaller() {
+	const response = { ok: true, summary };
+	const cardSnapshot = {
+		workspaceId: workspaceScope.workspaceId,
+		taskCard: {
+			id: taskId,
+			title: "Task",
+			prompt: "Task",
+			baseRef: "main",
+			startInPlanMode: false,
+			createdAt: 1,
+			updatedAt: 1,
+		},
+		boardColumnIdContainingTaskCard: "in_progress",
+		taskSessionSummaryLiveInRuntimeProcessMemory: summary,
+		taskSessionSummaryPersistedInWorkspaceSessionsFile: summary,
+	} as const;
+	const runtimeApi = {
+		recordExplicitTaskConversationSessionStart: async () => {},
+		startTaskSession: async () => response,
+		refreshTaskTerminal: async () => response,
+		listTaskConversationSessions: async () => ({ sessions: [summary], creations: [] }),
+		getTaskConversationSession: async () => ({
+			summary,
+			reports: [],
+			creation: null,
+			history: { availability: "available", messages: [], nextCursor: null, notice: null },
+		}),
+	} satisfies Partial<RuntimeTrpcContext["runtimeApi"]>;
+	const taskCardActionApi = {
+		readTaskCardWithBoardColumn: async () => ({
+			taskCardLookupOutcome: "task_card_found_on_workspace_board",
+			taskCardSnapshot: cardSnapshot,
+		}),
+		startTaskCardAgentSessionMovingItIntoInProgress: async () => ({
+			boardColumnIdOfTaskCardBeforeAction: "backlog",
+			taskCardWasMovedIntoInProgressColumnByThisAction: true,
+			agentSessionStartOutcome: "agent_session_started",
+			agentSessionStartFailureMessage: null,
+			ensuredTaskWorktreeWarningMessage: null,
+			startedAgentSessionSummary: summary,
+			taskCardSnapshotAfterAction: cardSnapshot,
+		}),
+	} satisfies Partial<RuntimeTrpcContext["taskCardActionApi"]>;
+	return runtimeAppRouter.createCaller({
+		requestedWorkspaceId: workspaceScope.workspaceId,
+		workspaceScope,
+		kanbanRequestOriginActorEvidence: {
+			decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+			webUiPageLoadRequestOriginNonceVerificationStatus: "verified",
+		},
+		runtimeApi,
+		taskCardActionApi,
+	} as unknown as RuntimeTrpcContext);
+}
+
+describe("system prompt evidence is scoped to the editor", () => {
+	it("projects list and detail responses", async () => {
+		const caller = createTestCaller();
+		const list = await caller.runtime.listTaskConversationSessions({ taskId });
+		const detail = await caller.runtime.getTaskConversationSession({ taskId, taskConversationSessionId: taskId });
+		for (const item of [list.sessions[0], detail.summary]) {
+			expect(item?.taskId).toBe(taskId);
+			expect(item).not.toHaveProperty("sessionSystemPromptSnapshot");
+			expect(item).not.toHaveProperty("agentSessionForkReplayLaunchArguments");
+		}
+	});
+
+	it("projects successful start and refresh responses while retaining the local plan control endpoint", async () => {
+		const caller = createTestCaller();
+		const started = await caller.runtime.startTaskSession({ taskId, prompt: "", baseRef: "main" });
+		const refreshed = await caller.runtime.refreshTaskTerminal({ taskId });
+		for (const result of [started, refreshed]) {
+			expect(result.ok).toBe(true);
+			expect(result.summary?.taskId).toBe(taskId);
+			expect(result.summary).not.toHaveProperty("sessionSystemPromptSnapshot");
+			expect(result.summary).not.toHaveProperty("agentSessionForkReplayLaunchArguments");
+			expect(result.summary?.codexNativeSessionControlEndpoint).toEqual(summary.codexNativeSessionControlEndpoint);
+		}
+	});
+	it("projects the live and persisted summaries nested inside card start and detail responses", async () => {
+		const caller = createTestCaller();
+		const card = await caller.taskCardAction.readTaskCardWithBoardColumn({ taskId });
+		const started = await caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({ taskId });
+		if (card.taskCardLookupOutcome !== "task_card_found_on_workspace_board") throw new Error("未返回测试任务。");
+		for (const item of [
+			started.startedAgentSessionSummary,
+			started.taskCardSnapshotAfterAction.taskSessionSummaryLiveInRuntimeProcessMemory,
+			card.taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+		]) {
+			expect(item?.taskId).toBe(taskId);
+			expect(item).not.toHaveProperty("sessionSystemPromptSnapshot");
+			expect(item).not.toHaveProperty("agentSessionForkReplayLaunchArguments");
+			expect(item?.codexNativeSessionControlEndpoint).toEqual(summary.codexNativeSessionControlEndpoint);
+		}
+	});
+});

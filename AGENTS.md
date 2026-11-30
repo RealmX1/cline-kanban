@@ -13,7 +13,7 @@
 
 ## 部署后验证与工作流边界
 
-- 任务实现完成后、宣告完成或进入 review 前，先按 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md` 跑简化 RVF：并行派 Opus 5.5 与 Codex GPT-6.2-Astra（effort 均为 high）独立审核，主 agent 整合后自行或派 subagent 核实并修复。纯调查、只出方案与 trivial 改动跳过；用户当次另有指定时从其说法。
+- 任务实现完成后、宣告完成或进入 review 前，按 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md` 跑简化 RVF。默认并行派三位独立审核者，可行时至少两位来自与主 agent 不同的 harness。等本轮审核全部返回或确认无法完成再汇总。纯调查、只出方案、trivial 改动和用户指定范围按 skill 处理。
 - 任务实现收尾 / 宣告完成 / 进入 review 前，必须调用 `cline-kanban-post-deploy-verification-authoring`，只注册真实实例才能验证的断言；行为变化时幂等 reconcile。
 - 本地部署的持久阶段与复盘由独立 producer 配合通用 `task command-execution` 承接，不另建调度器；授权、候选绑定、幂等登记和独立发现合同见 `docs/local-deployment-execution-and-retrospective.md`。
 - Kanban 仅提供通用任务、会话、等待与重启恢复；不编排 RVF 分界、自动 rewind、Land 再投递或阶段资格。人工 rewind、checkpoint、原生 fork 与前缀核验继续保留。
@@ -134,7 +134,7 @@ web-ui：
 | `docs/peer-kanban-instance-task-claim.md` | 跨实例认领：执行围栏与写入漏斗、迁出/认领状态机与不变式、租约与撤权、Git 与会话材料、附属存储、复制之后的对账、只迁卡片、批量与共享 bundle、界面、CLI、未落地边界 |
 | `docs/task-creation-origin-metadata.md` | 任务创始来源：创建者类别、所在实例、派生来源与来源会话的读时推导，另一实例上的工作单元引用，跨设备建卡的双向来源与认领导入 |
 | `docs/codex-session-restart-additional-startup-arguments.md` | Codex 单次重启参数、覆盖规则、原生旁路与实际 argv/身份/目录证据 |
-| `docs/task-initial-prompt-structured-markup.md` | 任务起草的来源与阶段标签、实际默认设置选择、共享指导注入及历史兼容边界 |
+| `docs/task-initial-prompt-structured-markup.md` | 可解析的 Markdown 执行正文、自动创建记录、按需查证和历史兼容边界 |
 | `DEVELOPMENT.md` | dev/dogfood 工作流、tmux 长驻约定、hook 事件→状态迁移映射 |
 | `test/README.md` | 测试执行形态与 git 安全契约 |
 | `docs/cli-environment.md` | CLI/hook 环境变量 |

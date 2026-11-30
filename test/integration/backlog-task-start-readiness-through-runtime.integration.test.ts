@@ -408,9 +408,11 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		expect((await launch()).agentSessionStartOutcome).toBe("agent_session_started");
 		expect((await launch()).agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
 		expect(h.launches).toHaveLength(1);
-		expect(
-			(await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt))?.review.phase,
-		).toBe("waiting_for_evidence");
+		const operation = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		expect(operation).toMatchObject({
+			review: { phase: "waiting_for_evidence" },
+			agentProcessLaunchConfirmedAtEpochMs: expect.any(Number),
+		});
 	});
 
 	it("Codex 摘要缺少启动正文摘要时，仅沿原启动代次核对原生回执", async () => {
@@ -566,6 +568,54 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 				},
 			},
 		});
+	});
+
+	it("切主后仍在原会话补查首发回执，接任会话的接受证据不计入首发", async () => {
+		const h = await createHarness();
+		const card = await h.add("只首发一次");
+		h.delayInitialPromptAcceptance();
+		const launch = () => h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({ taskId: card.id });
+		await launch();
+		const original = h.sessions.get(card.id);
+		const operation = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		const timestamp = operation?.agentProcessLaunchMayHaveBegunAtEpochMs;
+		if (!original?.runtimeSessionIncarnationId || timestamp == null) throw new Error("缺少原启动代次");
+		const accepted = {
+			status: "accepted" as const,
+			attemptedAtMs: timestamp,
+			confirmedAtMs: timestamp + 1,
+			runtimeSessionIncarnationId: original.runtimeSessionIncarnationId,
+			submittedPromptSha256: submittedPromptSha256(h.launches[0]),
+		};
+		const successorId = `task-conversation-session-${globalThis.crypto.randomUUID()}`;
+		await h.persistCurrentSessionSummary({
+			...original,
+			taskId: successorId,
+			agentConversationPromptSubmissionAcceptance: accepted,
+		});
+		await mutateWorkspaceState(h.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) => ({
+					...column,
+					cards: column.cards.map((candidate) =>
+						candidate.id === card.id ? { ...candidate, mainTaskConversationSessionId: successorId } : candidate,
+					),
+				})),
+			},
+			value: null,
+		}));
+		expect((await launch()).agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
+		await h.persistCurrentSessionSummary({ ...original, agentConversationPromptSubmissionAcceptance: accepted });
+		expect((await launch()).agentSessionStartOutcome).toBe(
+			"agent_session_already_in_agent_turn_so_start_was_skipped",
+		);
+		expect(await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt)).toMatchObject({
+			review: { phase: "started" },
+			startRequested: false,
+			launchingSessionSnapshot: { taskId: card.id },
+		});
+		expect(h.launches).toEqual(["只首发一次"]);
 	});
 
 	it.each([false, true])("同代摘要变更后沿用原事件编号（后续带散列：%s）", async (hasPromptSha256) => {

@@ -85,6 +85,7 @@ export default defineConfig({
 	resolve: {
 		alias: {
 			"@runtime-contract": resolve(__dirname, "../src/core/api-contract.ts"),
+			"@runtime-agent-system-prompt-contract": resolve(__dirname, "../src/core/agent-system-prompt-contract.ts"),
 			"@runtime-state-stream-entity-synchronization": resolve(
 				__dirname,
 				"../src/core/runtime-state-stream-entity-synchronization.ts",

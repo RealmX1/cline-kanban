@@ -312,6 +312,7 @@ export async function createBacklogTaskCardForPeerKanbanInstance(
 				{
 					kanbanCliTaskBoardMutationKind: "create_backlog_task_card",
 					backlogTaskCardFieldValuesResolvedByKanbanCli: {
+						resolvedStartupSettings: effectiveSettings.resolvedSettings,
 						title: requested.title,
 						taskDescription: requested.taskDescription,
 						backlogTaskStartReadinessConditionsText: requested.backlogTaskStartReadinessConditionsText,
