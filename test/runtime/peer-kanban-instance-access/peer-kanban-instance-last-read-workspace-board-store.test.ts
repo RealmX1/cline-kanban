@@ -1,7 +1,8 @@
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runtimeWorkspaceStateResponseSchema } from "../../../src/core/api-contract";
+import { lockedFileSystem } from "../../../src/fs/locked-file-system";
 import {
 	createPeerKanbanInstanceLastReadWorkspaceBoardStore,
 	PeerKanbanInstanceLastReadWorkspaceBoardUnreadableError,
@@ -34,6 +35,7 @@ function boardWithPrompt(qualifiedWorkspaceId: string, prompt: string) {
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
@@ -165,5 +167,101 @@ describe("上次读到的远端看板缓存", () => {
 		await expect(afterRestart.read(qualified)).rejects.toBeInstanceOf(
 			PeerKanbanInstanceLastReadWorkspaceBoardUnreadableError,
 		);
+	});
+
+	it("并发删目录尚未收尾时新代次写盘会等删完再落盘，不被尾随的旧删除抹掉", async () => {
+		const root = storageRoot();
+		const qualified = `${PEER}~proj`;
+		const store = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
+		store.record(qualified, boardWithPrompt(qualified, "旧版"), store.currentPurgeGenerationOfPeer(PEER));
+		await store.flush();
+
+		const originalRemovePath = lockedFileSystem.removePath.bind(lockedFileSystem);
+		let removeCallCount = 0;
+		let releaseSecondRemove!: () => void;
+		const secondRemoveStarted = new Promise<void>((resolve) => {
+			vi.spyOn(lockedFileSystem, "removePath").mockImplementation(async (targetPath, options) => {
+				removeCallCount += 1;
+				if (removeCallCount === 2) {
+					resolve();
+					await new Promise<void>((release) => {
+						releaseSecondRemove = release;
+					});
+				}
+				return await originalRemovePath(targetPath, options);
+			});
+		});
+
+		// 模拟目录读取与握手并发观察到 401，连续触发两次 removeAllOfPeer。
+		const firstPurge = store.removeAllOfPeer(PEER);
+		const secondPurge = store.removeAllOfPeer(PEER);
+		await firstPurge;
+		await secondRemoveStarted;
+
+		// 第一次删目录已经完成、第二次删目录仍在收尾时，盘上旧缓存不可见，新代次写盘必须排在第二次删目录之后。
+		expect(await store.read(qualified)).toBeNull();
+		store.record(qualified, boardWithPrompt(qualified, "新版"), store.currentPurgeGenerationOfPeer(PEER));
+		let flushResolved = false;
+		const flushPromise = store.flush().then(() => {
+			flushResolved = true;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		expect(flushResolved).toBe(false);
+		expect((await store.read(qualified))?.workspaceState.board.columns[0]?.cards[0]?.prompt).toBe("新版");
+
+		releaseSecondRemove();
+		await Promise.all([secondPurge, flushPromise]);
+
+		expect((await store.read(qualified))?.workspaceState.board.columns[0]?.cards[0]?.prompt).toBe("新版");
+		const afterRestart = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
+		expect((await afterRestart.read(qualified))?.workspaceState.board.columns[0]?.cards[0]?.prompt).toBe("新版");
+	});
+
+	it("删目录还在收尾时不会读回盘上旧快照；等待写盘期间再来一次清理会放弃该次写入，重复 flush 复用同一写盘", async () => {
+		const root = storageRoot();
+		const qualified = `${PEER}~proj`;
+		const store = createPeerKanbanInstanceLastReadWorkspaceBoardStore({ storageDirectoryPath: () => root });
+		store.record(qualified, boardWithPrompt(qualified, "旧版"), store.currentPurgeGenerationOfPeer(PEER));
+		await store.flush();
+
+		const originalRemovePath = lockedFileSystem.removePath.bind(lockedFileSystem);
+		let releaseFirstRemove!: () => void;
+		let removeCalls = 0;
+		const firstRemoveStarted = new Promise<void>((resolve) => {
+			vi.spyOn(lockedFileSystem, "removePath").mockImplementation(async (targetPath, options) => {
+				removeCalls += 1;
+				if (removeCalls === 1) {
+					resolve();
+					await new Promise<void>((release) => {
+						releaseFirstRemove = release;
+					});
+				}
+				return await originalRemovePath(targetPath, options);
+			});
+		});
+
+		const writeSpy = vi.spyOn(lockedFileSystem, "writeJsonFileAtomic");
+
+		const firstPurge = store.removeAllOfPeer(PEER);
+		await firstRemoveStarted;
+		// 删目录尚未真正移除磁盘文件，read 也必须立即返回 null。
+		expect(await store.read(qualified)).toBeNull();
+
+		// 等待删目录期间记录一份新快照并连续调用两次 flush，随后再来一次清理应作废该份写入。
+		store.record(qualified, boardWithPrompt(qualified, "中间版"), store.currentPurgeGenerationOfPeer(PEER));
+		const flushA = store.flush();
+		const flushB = store.flush();
+		const secondPurge = store.removeAllOfPeer(PEER);
+
+		releaseFirstRemove();
+		await Promise.all([firstPurge, secondPurge, flushA, flushB]);
+		expect(writeSpy).not.toHaveBeenCalled();
+		expect(await store.read(qualified)).toBeNull();
+
+		// 清理全部结束后，对同一份待写记录并发调用两次 flush 只触发一次落盘。
+		store.record(qualified, boardWithPrompt(qualified, "最终版"), store.currentPurgeGenerationOfPeer(PEER));
+		await Promise.all([store.flush(), store.flush()]);
+		expect(writeSpy).toHaveBeenCalledTimes(1);
+		expect((await store.read(qualified))?.workspaceState.board.columns[0]?.cards[0]?.prompt).toBe("最终版");
 	});
 });

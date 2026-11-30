@@ -94,6 +94,9 @@ export function createPeerKanbanInstanceLastReadWorkspaceBoardStore(
 	const timerByQualifiedWorkspaceId = new Map<string, NodeJS.Timeout>();
 	const lastPersistedAtByQualifiedWorkspaceId = new Map<string, number>();
 	const writesInFlightByPeerId = new Map<string, Set<Promise<void>>>();
+	const purgesInFlightByPeerId = new Map<string, Set<Promise<void>>>();
+	const purgeTailByPeerId = new Map<string, Promise<void>>();
+	const persistInFlightByEntry = new WeakMap<PendingEntry, Promise<void>>();
 	const purgeGenerationByPeerId = new Map<string, number>();
 	const currentPurgeGenerationOfPeer = (peerId: string) => purgeGenerationByPeerId.get(peerId) ?? 0;
 
@@ -110,41 +113,73 @@ export function createPeerKanbanInstanceLastReadWorkspaceBoardStore(
 		timerByQualifiedWorkspaceId.delete(qualifiedWorkspaceId);
 		const entry = pendingByQualifiedWorkspaceId.get(qualifiedWorkspaceId);
 		if (!entry) return Promise.resolve();
-		if (entry.purgeGeneration !== currentPurgeGenerationOfPeer(entry.peerId)) {
-			pendingByQualifiedWorkspaceId.delete(qualifiedWorkspaceId);
-			return Promise.resolve();
-		}
-		lastPersistedAtByQualifiedWorkspaceId.set(qualifiedWorkspaceId, Date.now());
-		const write = lockedFileSystem
-			.writeJsonFileAtomic(
-				entry.path,
-				{
-					schemaVersion: 1,
-					qualifiedWorkspaceId,
-					capturedAtEpochMs: entry.capturedAtEpochMs,
-					workspaceState: entry.workspaceState,
-				} satisfies z.infer<typeof persistedSnapshotSchema>,
-				{ fileMode: 0o600 },
-			)
-			.then(
-				() => {
-					// 写盘期间又记下了更新的一份：留着它，等下一次写盘。
-					if (pendingByQualifiedWorkspaceId.get(qualifiedWorkspaceId) === entry) {
-						pendingByQualifiedWorkspaceId.delete(qualifiedWorkspaceId);
-					}
-				},
-				() => {
-					// 写不进去：留在内存里，隔一个节流间隔再写；离线回落此时仍读得到这一份。
-					if (pendingByQualifiedWorkspaceId.get(qualifiedWorkspaceId) === entry) {
-						schedulePersist(qualifiedWorkspaceId, persistIntervalMs);
-					}
-				},
-			)
-			.finally(() => writesInFlightByPeerId.get(entry.peerId)?.delete(write));
-		const writes = writesInFlightByPeerId.get(entry.peerId) ?? new Set<Promise<void>>();
-		writes.add(write);
-		writesInFlightByPeerId.set(entry.peerId, writes);
-		return write;
+		const existingPersist = persistInFlightByEntry.get(entry);
+		if (existingPersist) return existingPersist;
+
+		const startWriteIfStillCurrent = (): Promise<void> => {
+			if (pendingByQualifiedWorkspaceId.get(qualifiedWorkspaceId) !== entry) {
+				return Promise.resolve();
+			}
+			if (entry.purgeGeneration !== currentPurgeGenerationOfPeer(entry.peerId)) {
+				pendingByQualifiedWorkspaceId.delete(qualifiedWorkspaceId);
+				return Promise.resolve();
+			}
+			lastPersistedAtByQualifiedWorkspaceId.set(qualifiedWorkspaceId, Date.now());
+			const write = lockedFileSystem
+				.writeJsonFileAtomic(
+					entry.path,
+					{
+						schemaVersion: 1,
+						qualifiedWorkspaceId,
+						capturedAtEpochMs: entry.capturedAtEpochMs,
+						workspaceState: entry.workspaceState,
+					} satisfies z.infer<typeof persistedSnapshotSchema>,
+					{ fileMode: 0o600 },
+				)
+				.then(
+					() => {
+						// 写盘期间又记下了更新的一份：留着它，等下一次写盘。
+						if (pendingByQualifiedWorkspaceId.get(qualifiedWorkspaceId) === entry) {
+							pendingByQualifiedWorkspaceId.delete(qualifiedWorkspaceId);
+						}
+					},
+					() => {
+						// 写不进去：留在内存里，隔一个节流间隔再写；离线回落此时仍读得到这一份。
+						if (pendingByQualifiedWorkspaceId.get(qualifiedWorkspaceId) === entry) {
+							schedulePersist(qualifiedWorkspaceId, persistIntervalMs);
+						}
+					},
+				)
+				.finally(() => writesInFlightByPeerId.get(entry.peerId)?.delete(write));
+			const writes = writesInFlightByPeerId.get(entry.peerId) ?? new Set<Promise<void>>();
+			writes.add(write);
+			writesInFlightByPeerId.set(entry.peerId, writes);
+			return write;
+		};
+
+		const run = async (): Promise<void> => {
+			// 等该对端仍在收尾的删目录操作全部结束再写盘，避免新代次写出的快照被并发/尾随的旧删目录抹掉。
+			// 注意：此时尚未把本次写盘记入 writesInFlightByPeerId，不会与 removeAllOfPeer 等写盘形成死锁。
+			while (true) {
+				const purgesInFlight = purgesInFlightByPeerId.get(entry.peerId);
+				if (!purgesInFlight || purgesInFlight.size === 0) break;
+				await Promise.allSettled([...purgesInFlight]);
+				if (pendingByQualifiedWorkspaceId.get(qualifiedWorkspaceId) !== entry) return;
+				if (entry.purgeGeneration !== currentPurgeGenerationOfPeer(entry.peerId)) {
+					pendingByQualifiedWorkspaceId.delete(qualifiedWorkspaceId);
+					return;
+				}
+			}
+			await startWriteIfStillCurrent();
+		};
+
+		const persistPromise = run().finally(() => {
+			if (persistInFlightByEntry.get(entry) === persistPromise) {
+				persistInFlightByEntry.delete(entry);
+			}
+		});
+		persistInFlightByEntry.set(entry, persistPromise);
+		return persistPromise;
 	};
 
 	return {
@@ -174,6 +209,10 @@ export function createPeerKanbanInstanceLastReadWorkspaceBoardStore(
 			const pending = pendingByQualifiedWorkspaceId.get(qualifiedWorkspaceId);
 			if (pending)
 				return parseLastReadBoard(qualifiedWorkspaceId, pending.capturedAtEpochMs, pending.workspaceState);
+			const target = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
+			if (!target) return null;
+			// 撤权或移除配对触发的删目录还在收尾时，盘上残留的是待删旧快照，不再对外返回。
+			if ((purgesInFlightByPeerId.get(target.persistentKanbanInstanceId)?.size ?? 0) > 0) return null;
 			const path = snapshotPathFor(storageDirectoryPath(), qualifiedWorkspaceId);
 			if (!path) return null;
 			let text: string;
@@ -213,13 +252,32 @@ export function createPeerKanbanInstanceLastReadWorkspaceBoardStore(
 				if (timer) clearTimeout(timer);
 				timerByQualifiedWorkspaceId.delete(qualifiedWorkspaceId);
 			}
-			await Promise.all([...(writesInFlightByPeerId.get(persistentKanbanInstanceId) ?? [])]);
+			const previousPurge = purgeTailByPeerId.get(persistentKanbanInstanceId) ?? Promise.resolve();
 			const directory = snapshotDirectoryOfPeer(storageDirectoryPath(), persistentKanbanInstanceId);
-			await lockedFileSystem.removePath(directory, {
-				lock: { type: "file", path: directory },
-				recursive: true,
-				force: true,
+			const purges = purgesInFlightByPeerId.get(persistentKanbanInstanceId) ?? new Set<Promise<void>>();
+			purgesInFlightByPeerId.set(persistentKanbanInstanceId, purges);
+			let tail: Promise<void> | null = null;
+			const purge = (async () => {
+				await previousPurge;
+				await Promise.all([...(writesInFlightByPeerId.get(persistentKanbanInstanceId) ?? [])]);
+				await lockedFileSystem.removePath(directory, {
+					lock: { type: "file", path: directory },
+					recursive: true,
+					force: true,
+				});
+			})().finally(() => {
+				purges.delete(purge);
+				if (purges.size === 0) {
+					purgesInFlightByPeerId.delete(persistentKanbanInstanceId);
+				}
+				if (tail && purgeTailByPeerId.get(persistentKanbanInstanceId) === tail) {
+					purgeTailByPeerId.delete(persistentKanbanInstanceId);
+				}
 			});
+			purges.add(purge);
+			tail = purge.catch(() => undefined);
+			purgeTailByPeerId.set(persistentKanbanInstanceId, tail);
+			await purge;
 		},
 		flush: async () => {
 			await Promise.all([...pendingByQualifiedWorkspaceId.keys()].map((id) => persistNow(id)));
