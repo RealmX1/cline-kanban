@@ -21,7 +21,7 @@ function readTextBlocks(value: unknown, includeTextBlock: (text: string) => bool
 		.join("\n");
 }
 
-function isCodexTextBlockEligibleForUserPromptEvidence(text: string): boolean {
+export function isCodexTextBlockEligibleForUserPromptEvidence(text: string): boolean {
 	const trimmedStartText = text.trimStart();
 	return !(
 		/^# AGENTS\.md instructions for [^\r\n]+\r?\n\s*<INSTRUCTIONS>/u.test(trimmedStartText) ||

@@ -1,15 +1,23 @@
+import { observeCodexTaskCreationSource } from "../agent-session-history/observe-codex-task-creation-source-request";
 import type {
 	RuntimeKanbanCliTaskBoardMutationKind,
 	RuntimeKanbanCliTaskBoardMutationRequest,
 	RuntimeKanbanCliTaskBoardMutationResponse,
+	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
+import { createHomeAgentSessionId } from "../core/home-agent-session";
 import { addTaskToColumn } from "../core/task-board-mutations";
+import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
+import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import type {
 	KanbanActorResolutionLookups,
 	KanbanRequestOriginActorEvidence,
 } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
-import { allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
+import {
+	allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable,
+	type TaskMutationIntentWithResolvedActor,
+} from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { mutateWorkspaceState } from "../state/workspace-state";
 import { requestAutomaticTaskNameBackfill } from "../task-name-suggestion/automatic-task-name-backfill";
 import type { RuntimeTrpcWorkspaceScope } from "./app-router";
@@ -25,6 +33,54 @@ export interface KanbanCliTaskBoardMutationApiDependencies {
 	broadcastRuntimeProjectsUpdated: (preferredCurrentProjectId: string | null) => Promise<void> | void;
 	// 测试注入用；缺省为读 workspace 索引与 board.json 的生产实现。
 	kanbanActorResolutionLookups?: KanbanActorResolutionLookups;
+	findSession?: (workspaceId: string, sessionId: string) => RuntimeTaskSessionSummary | null;
+}
+
+async function captureCodexSource(
+	intent: TaskMutationIntentWithResolvedActor,
+	evidence: KanbanRequestOriginActorEvidence,
+	targetWorkspaceId: string,
+	findSession: NonNullable<KanbanCliTaskBoardMutationApiDependencies["findSession"]>,
+) {
+	const actor = intent.resolvedKanbanActor;
+	const sessionId = intent.actorKanbanTaskConversationSessionId;
+	const claimedIdentity = intent.actorNativeConversationSessionIdentity;
+	const decoded = evidence.decodedCliActorClaimsRequestHeader;
+	if (
+		!sessionId ||
+		claimedIdentity?.conversationSessionHostKanbanAgentId !== "codex" ||
+		decoded.cliActorClaimsRequestHeaderStatus !== "present" ||
+		evidence.peerKanbanInstanceRequestOrigin
+	)
+		return undefined;
+	const claims = decoded.claims.claimedEnvironmentVariableValuesByName;
+	const toolCallId = claims.CODEX_TOOL_CALL_ID;
+	if (!toolCallId) return undefined;
+
+	let workspaceId: string;
+	if (actor.kanbanActorKind === "kanban_board_card_work_unit") {
+		workspaceId = actor.actingKanbanBoardCardWorkUnit.workspaceId;
+	} else if (actor.kanbanActorKind === "kanban_home_sidebar_agent_session_not_a_work_unit") {
+		workspaceId = claims.KANBAN_HOOK_WORKSPACE_ID ?? targetWorkspaceId;
+		if (sessionId !== actor.homeSidebarAgentSessionId || sessionId !== createHomeAgentSessionId(workspaceId, "codex"))
+			return undefined;
+	} else {
+		return undefined;
+	}
+
+	const summary = findSession(workspaceId, sessionId);
+	if (
+		!summary ||
+		summary.taskId !== sessionId ||
+		summary.agentNativeConversationSessionIdentity?.nativeSessionId !== claimedIdentity.nativeConversationSessionId ||
+		(actor.kanbanActorKind === "kanban_board_card_work_unit" &&
+			!doesConversationSessionBelongToTask(summary, actor.actingKanbanBoardCardWorkUnit.taskId))
+	)
+		return undefined;
+	return await observeCodexTaskCreationSource(summary, toolCallId).catch((error: unknown) => {
+		reportSuppressedFailure("task-creation-origin.observe-codex-source", error, { workspaceId, sessionId });
+		return undefined;
+	});
 }
 
 // 意图种类沿用迁移前 CLI 直接写盘时的命名，账本读侧据此把迁移前后的同一动词对齐。
@@ -49,6 +105,19 @@ export async function applyKanbanCliTaskBoardMutation(
 	});
 
 	const fieldValues = request.backlogTaskCardFieldValuesResolvedByKanbanCli;
+	const codexSource = deps.findSession
+		? await captureCodexSource(
+				taskMutationIntentWithResolvedActor,
+				kanbanRequestOriginActorEvidence,
+				workspaceScope.workspaceId,
+				deps.findSession,
+			)
+		: undefined;
+	if (codexSource || fieldValues.resolvedStartupSettings)
+		taskMutationIntentWithResolvedActor.taskCreationRecord = {
+			codexSource,
+			resolvedStartupSettings: fieldValues.resolvedStartupSettings,
+		};
 	// Y-EVENT-12：id 由 runtime 对全局 task 身份登记簿分配；漏斗在锁内再校验一次。
 	const allocatedTaskIdForNewBacklogTaskCard =
 		serverInternalOptions.taskIdAlreadyAllocatedFromGlobalTaskIdentityRegistry ??

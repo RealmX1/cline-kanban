@@ -3,6 +3,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { loadRuntimeConfig } from "../../src/config/runtime-config";
 import type { RuntimeBoardCard, RuntimeBoardData } from "../../src/core/api-contract";
 import { decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue } from "../../src/core/kanban-cli-invocation-environment-actor-claims";
 import { InterWorkUnitRelationLedgerDatabaseWorkerClient } from "../../src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker-client";
@@ -77,9 +78,10 @@ describe("web ui new backlog task cards persisted before agent session start", (
 				}),
 			);
 			const broadcastRuntimeWorkspaceStateUpdated = vi.fn();
+			const runtimeConfig = await loadRuntimeConfig(repositoryPath);
 			const workspaceApi = createWorkspaceApi({
 				ensureTerminalManagerForWorkspace: vi.fn(),
-				loadScopedRuntimeConfig: vi.fn(),
+				loadScopedRuntimeConfig: vi.fn(async () => ({ ...runtimeConfig, agentAutonomousModeEnabled: false })),
 				broadcastRuntimeWorkspaceStateUpdated,
 				broadcastRuntimeProjectsUpdated: vi.fn(),
 				buildWorkspaceStateSnapshot: vi.fn(),
@@ -153,12 +155,61 @@ describe("web ui new backlog task cards persisted before agent session start", (
 				expect(String(otherClientSaveOutcome.reason)).toContain("revision mismatch");
 			}
 
+			// 让整板保存先行，确认后续专用请求的幂等跳过仍保留首份快照。
+			const savedFirstId = await allocateTaskId();
+			const savedFirst = { ...createCard(savedFirstId, "saved first on the board", 7_000), agentId: "omp" as const };
+			const latest = await loadWorkspaceState(repositoryPath);
+			await callerFromWebUiPage.workspace.saveState({
+				board: createBoard([savedFirst, ...(latest.board.columns[0]?.cards ?? [])]),
+				sessions: {},
+				expectedRevision: latest.revision,
+			});
+			const retriedSavedFirst =
+				await callerFromWebUiPage.workspace.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart({
+					newBacklogTaskCardsCreatedFromWebUi: [{ ...savedFirst, baseRef: "stale-base" }],
+					boardMutationInitiatorOfNewBacklogTaskCards: "web_ui_user_gesture",
+				});
+			expect(retriedSavedFirst.revision).toBe(latest.revision + 1);
+
+			const duplicateId = await allocateTaskId();
+			const duplicate = {
+				...createCard(duplicateId, "pinned OMP channel", 8_000),
+				agentId: "omp" as const,
+				ompAgentSessionTransport: "acp_stdio_subprocess" as const,
+			};
+			await callerFromWebUiPage.workspace.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart({
+				newBacklogTaskCardsCreatedFromWebUi: [duplicate, { ...duplicate, baseRef: "duplicate-base" }],
+				boardMutationInitiatorOfNewBacklogTaskCards: "web_ui_user_gesture",
+			});
+
 			// 4) 账本：建卡事件记在用户手势名下，意图种类标明是启动前落盘这条路径。
 			const createdEvents = (await ledgerClient.listCommittedEvents({})).filter(
 				(event) =>
 					event.eventKind === "task_card_created_on_board" &&
 					event.eventPayload.taskMutationOccurrenceCaptureMode === "captured_within_runtime_persistence_funnel",
 			);
+			expect(createdEvents.find((event) => event.subjectTaskId === savedFirstId)?.eventPayload).toMatchObject({
+				taskCreationRecord: {
+					resolvedStartupSettings: {
+						baseRef: { value: "main" },
+						modelId: { source: "unknown", value: null },
+						requestedTaskAgentPermissionMode: {
+							source: "workspace_config_default",
+							value: "ask_for_every_tool_use",
+						},
+						sessionTransport: { source: "workspace_config_default" },
+					},
+				},
+			});
+			expect(createdEvents.find((event) => event.subjectTaskId === duplicateId)?.eventPayload).toMatchObject({
+				taskCreationRecord: {
+					resolvedStartupSettings: {
+						baseRef: { value: "main" },
+						modelId: { source: "unknown", value: null },
+						sessionTransport: { source: "unknown", value: "acp_stdio_subprocess" },
+					},
+				},
+			});
 			expect(
 				createdEvents.map((event) => [
 					event.subjectTaskId,

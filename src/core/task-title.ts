@@ -1,3 +1,5 @@
+import { isTaskInitialPromptLeadingHeading } from "./task-initial-prompt-headings";
+
 export const DEFAULT_TASK_TITLE_MAX_CHARS = 80;
 
 function normalizeTaskTitleWhitespace(value: string): string {
@@ -46,9 +48,10 @@ export function deriveTaskTitleFromPrompt(prompt: string, maxChars = DEFAULT_TAS
 		if (trimmedLine.length === 0) {
 			continue;
 		}
-		const isLeadingTldrHeading = !hasEncounteredNonEmptyPromptLine && trimmedLine === "## TLDR";
+		const isLeadingSectionHeading =
+			!hasEncounteredNonEmptyPromptLine && isTaskInitialPromptLeadingHeading(trimmedLine);
 		hasEncounteredNonEmptyPromptLine = true;
-		if (isLeadingTldrHeading) {
+		if (isLeadingSectionHeading) {
 			continue;
 		}
 		const strippedLine = stripOuterMarkupTagsFromLine(trimmedLine);

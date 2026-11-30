@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { runtimeCreationResolvedSettingsSchema } from "./api-contract";
 import {
 	agentConversationSessionIdentityKeySchema,
 	assertNeverWorkUnitReference,
@@ -11,6 +12,10 @@ import {
 	recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
 } from "./inter-work-unit-relation-ledger-event-contract";
 import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "./peer-kanban-instance-qualified-workspace-id";
+import {
+	taskCreationSourceRequestReferenceSchema,
+	taskCreationSourceRequestSchema,
+} from "./task-creation-record-contract";
 
 // 10d58：任务的创始来源（读模型）。单一真相源是关系账本：runtime 读时从建卡事件、来源关系与迁移事件推出，
 // 不落盘、不加卡片字段、不要求任何人补填。推不出来就如实说「未记录」或「暂不可读」，绝不猜，也绝不阻塞任何操作。
@@ -175,6 +180,8 @@ export const taskCreationOriginSchema = z.object({
 	creationOriginSource: z.enum(TASK_CREATION_ORIGIN_SOURCES).nullable(),
 	migrationHistory: z.array(taskMigrationHistoryEntrySchema),
 	creationLedgerEventId: z.string().nullable(),
+	resolvedStartupSettings: runtimeCreationResolvedSettingsSchema.optional(),
+	sourceRequestReference: taskCreationSourceRequestReferenceSchema.optional(),
 });
 export type TaskCreationOrigin = z.infer<typeof taskCreationOriginSchema>;
 
@@ -199,6 +206,7 @@ export function buildUnavailableTaskCreationOrigin(unavailableReason: string): T
 export const getTaskCreationOriginRequestSchema = z.object({
 	taskId: z.string().trim().min(1),
 	taskIncarnationCreatedAtEpochMs: z.number().optional(),
+	includeSourceRequest: z.boolean().optional(),
 });
 export type GetTaskCreationOriginRequest = z.infer<typeof getTaskCreationOriginRequestSchema>;
 
@@ -209,6 +217,7 @@ export const kanbanInstanceIdentityForTaskCreationOriginSchema = z.object({
 
 export const getTaskCreationOriginResponseSchema = z.object({
 	taskCreationOrigin: taskCreationOriginSchema,
+	sourceRequest: taskCreationSourceRequestSchema.nullable().optional(),
 	// 这条记录的所属实例（读时取本机持久身份；读不到为 null）。
 	owningKanbanInstance: kanbanInstanceIdentityForTaskCreationOriginSchema.nullable(),
 	// 读取方自己的持久实例 ID：所属实例先填自己；经转发时由来访实例改成它自己的，界面据此判断「本机」。

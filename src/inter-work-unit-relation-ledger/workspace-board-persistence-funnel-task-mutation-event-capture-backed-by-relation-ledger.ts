@@ -179,6 +179,11 @@ export function createWorkspaceBoardPersistenceFunnelTaskMutationEventCaptureBac
 		const requestLevelResolvedKanbanActor =
 			options.intent?.resolvedKanbanActor ?? ACTOR_FOR_BOARD_CHANGE_DETECTED_OUTSIDE_RUNTIME_PERSISTENCE_FUNNEL;
 		return options.occurrences.map((occurrence, occurrenceIndex) => {
+			const taskCreationRecord =
+				occurrence.eventKind === "task_card_created_on_board"
+					? (options.intent?.taskCreationRecordsByTaskId?.get(occurrence.taskId) ??
+						options.intent?.taskCreationRecord)
+					: undefined;
 			const { actor, pairedWebUiBoardMutationInitiator } =
 				resolveKanbanActorForBoardDerivedOccurrenceUsingWebUiBoardMutationInitiatorAnnotations({
 					requestLevelResolvedKanbanActor,
@@ -215,6 +220,7 @@ export function createWorkspaceBoardPersistenceFunnelTaskMutationEventCaptureBac
 						"detected_by_board_diff_outside_runtime_persistence_funnel",
 					pairedWebUiBoardMutationInitiator,
 					...occurrence.eventPayloadSpecificToEventKind,
+					...(taskCreationRecord ? { taskCreationRecord } : {}),
 				},
 			});
 		});
