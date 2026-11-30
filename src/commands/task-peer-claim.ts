@@ -5,6 +5,7 @@ import {
 	parsePeerKanbanInstanceQualifiedWorkspaceId,
 } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { isPeerTaskClaimRecordSettled, type PeerTaskClaimRecord } from "../core/peer-task-claim-local-contract";
+import { resolveProjectInputPath } from "../projects/project-path";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 
 // `kanban task claim*`：把另一台已配对实例上的任务认领到本机（连同工作树与执行权）。
@@ -12,7 +13,7 @@ import type { RuntimeAppRouter } from "../trpc/app-router";
 // 不需要幂等键：本机 runtime 按来源任务身份去重，原样重跑同一条命令拿到的就是那条进行中的认领。
 // 注意来源用 --from-instance / --from-project：任务命令的全局 --instance 表示「把命令转给那台实例执行」，含义相反。
 
-interface TaskPeerClaimCommandDependencies {
+export interface TaskPeerClaimCommandDependencies {
 	resolveWorkspace(projectPath: string | undefined): Promise<string>;
 	createClient(workspaceId: string | null): TRPCClient<RuntimeAppRouter>;
 	run(handler: () => Promise<Record<string, unknown>>): Promise<void>;
@@ -43,6 +44,129 @@ function resolveSourceWorkspaceId(fromProject: string, sourcePeerInstanceId: str
 	return parts.workspaceId;
 }
 
+type PeerTaskClaimStartTargetFields =
+	| { targetWorkspaceId: string }
+	| {
+			targetProjectRegistration: {
+				kind: "register_local_repository";
+				repositoryPath: string;
+				previewFingerprint: string;
+			};
+			targetProjectRegistrationAuthorization: { userQuote: string; sourceReference: string };
+	  };
+
+const PROJECT_REGISTRATION_AUTHORIZATION_OPTIONS = [
+	"--project-registration-user-quote",
+	"--project-registration-source-reference",
+] as const;
+
+// 目标项目：已登记的直接用；本机找到（或 --target-project-path 指向）的未登记仓库，带齐登记授权才随认领登记，
+// 否则给结构化提示（原因码 + 要补的参数），不隐式登记。CLI 不做克隆（只有界面可以随认领克隆）：给出克隆建议让人先克隆。
+export async function resolveTargetProjectOfClaim(
+	deps: TaskPeerClaimCommandDependencies,
+	client: TRPCClient<RuntimeAppRouter>,
+	input: {
+		sourcePeerInstanceId: string;
+		sourceWorkspaceId: string;
+		taskIds: string[];
+		targetProjectPath: string | undefined;
+		projectRegistrationAuthorization: { userQuote: string; sourceReference: string } | null;
+	},
+): Promise<{ ok: true; target: PeerTaskClaimStartTargetFields } | { ok: false; failure: Record<string, unknown> }> {
+	const registerOrExplain = (repositoryPath: string, previewFingerprint: string, extra: Record<string, unknown>) =>
+		input.projectRegistrationAuthorization
+			? ({
+					ok: true,
+					target: {
+						targetProjectRegistration: { kind: "register_local_repository", repositoryPath, previewFingerprint },
+						targetProjectRegistrationAuthorization: input.projectRegistrationAuthorization,
+					},
+				} as const)
+			: ({
+					ok: false,
+					failure: {
+						ok: false,
+						code: "target_project_registration_requires_authorization",
+						error: `目标仓库 ${repositoryPath} 还没在本机登记。认领时一并登记它需要用户授权：附上 ${PROJECT_REGISTRATION_AUTHORIZATION_OPTIONS.join(" 与 ")} 再运行同一条命令（不会隐式登记项目）。`,
+						repositoryPath,
+						requiredOptions: PROJECT_REGISTRATION_AUTHORIZATION_OPTIONS,
+						...extra,
+					},
+				} as const);
+	if (input.targetProjectPath) {
+		try {
+			return { ok: true, target: { targetWorkspaceId: await deps.resolveWorkspace(input.targetProjectPath) } };
+		} catch (resolveError) {
+			// 相对路径按这条命令的工作目录解析：原样发给 runtime 会按 runtime 自己的工作目录解析，预览、登记到别处。
+			const registration = await client.projects.previewAdd
+				.query({ path: resolveProjectInputPath(input.targetProjectPath, process.cwd()) })
+				.catch(() => null);
+			if (!registration) throw resolveError;
+			if (registration.registeredWorkspaceId)
+				return { ok: true, target: { targetWorkspaceId: registration.registeredWorkspaceId } };
+			if (registration.sameRepositoryWorkspaceIds.length)
+				return {
+					ok: false,
+					failure: {
+						ok: false,
+						code: "target_repository_registered_under_another_path",
+						error: "这个仓库已经以另一个路径在本机登记过了（同一个 git 仓库）；请用那个已登记项目的路径。",
+						registeredWorkspaceIds: registration.sameRepositoryWorkspaceIds,
+					},
+				};
+			return registerOrExplain(registration.path, registration.previewFingerprint, {});
+		}
+	}
+	const preview = await client.peerTaskClaim.preview.query({
+		sourcePeerInstanceId: input.sourcePeerInstanceId,
+		sourceWorkspaceId: input.sourceWorkspaceId,
+		taskIds: input.taskIds,
+		targetWorkspaceId: null,
+	});
+	if (preview.selectedTargetWorkspaceId)
+		return { ok: true, target: { targetWorkspaceId: preview.selectedTargetWorkspaceId } };
+	const discovered = {
+		targetProjectCandidates: preview.targetProjectCandidates,
+		unregisteredLocalRepositoryCandidates: preview.unregisteredLocalRepositoryCandidates,
+		searchedRootDirectoryPaths: preview.localRepositoryDiscovery.searchedRootDirectoryPaths,
+		localRepositoryDiscoveryTruncated: preview.localRepositoryDiscovery.truncated,
+	};
+	const selectedUnregistered = preview.unregisteredLocalRepositoryCandidates.find(
+		(candidate) => candidate.repositoryPath === preview.selectedUnregisteredLocalRepositoryPath,
+	);
+	if (selectedUnregistered)
+		return registerOrExplain(
+			selectedUnregistered.repositoryPath,
+			selectedUnregistered.previewFingerprint,
+			discovered,
+		);
+	if (preview.targetProjectCandidates.length || preview.unregisteredLocalRepositoryCandidates.length)
+		return {
+			ok: false,
+			failure: {
+				ok: false,
+				code: "target_project_ambiguous",
+				error:
+					preview.targetProjectCandidates.length + preview.unregisteredLocalRepositoryCandidates.length === 1
+						? "本机只按目录名匹配到一个仓库，它的 origin 与来源不同或缺失，可能是无关仓库；确认无误后用 --target-project-path 指定。"
+						: "本机有多个候选仓库，请用 --target-project-path 指定一个。",
+				...discovered,
+			},
+		};
+	return {
+		ok: false,
+		failure: {
+			ok: false,
+			code: "target_repository_not_found_locally",
+			error: preview.cloneSuggestion
+				? `本机没找到来源仓库（已登记项目与 ${discovered.searchedRootDirectoryPaths.join("、") || "常用项目目录"} 下都没有）。先克隆到本机（例如 git clone ${preview.cloneSuggestion.gitUrl}${preview.cloneSuggestion.defaultTargetPath ? ` ${preview.cloneSuggestion.defaultTargetPath}` : ""}），再用 --target-project-path 指定并附登记授权；也可以在界面的认领对话框里一并克隆。`
+				: "本机没找到来源仓库，来源也没有 origin 可供克隆：先把仓库放到本机，再用 --target-project-path 指定并附登记授权。",
+			cloneSuggestion: preview.cloneSuggestion,
+			...discovered,
+		},
+	};
+}
+
 // 认领以失败结束（被拒、中止、丢弃）的也算失败：自动化只看 ok 也不会把它当成成功。
 function isPeerTaskClaimRecordSettledUnsuccessfully(claim: Pick<PeerTaskClaimRecord, "phase">): boolean {
 	return claim.phase === "failed" || claim.phase === "discarded";
@@ -64,7 +188,15 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 			"--all-claimable",
 			"认领来源项目里全部可认领的卡（Backlog、In Progress、Review、Validation；Done、搁置与迁移中的不算），一次发起。",
 		)
-		.option("--target-project-path <path>", "认领到本机哪个已登记项目；省略时按来源仓库自动匹配唯一候选。")
+		.option(
+			"--target-project-path <path>",
+			"认领到本机哪个项目；省略时按来源仓库自动匹配（已登记项目，或 ~/Documents/GitHub 等常用目录下 1–3 层里找到的同一仓库）。指向未登记的仓库时须附登记授权。",
+		)
+		.option(
+			"--project-registration-user-quote <text>",
+			"目标仓库还没在本机登记时：用户授权登记它的原话（不得隐式登记项目）。",
+		)
+		.option("--project-registration-source-reference <text>", "登记授权原话的出处（会话、时间）。")
 		.option(
 			"--busy-strategy <strategy>",
 			"来源上有会话正在跑时：wait_until_ready（等它回到等待输入，默认）或 interrupt（直接打断）。",
@@ -81,6 +213,8 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 				taskId?: string[];
 				allClaimable?: boolean;
 				targetProjectPath?: string;
+				projectRegistrationUserQuote?: string;
+				projectRegistrationSourceReference?: string;
 				busyStrategy: string;
 				keepSourceAgentPermissionMode?: boolean;
 				authorizationUserQuote?: string;
@@ -113,34 +247,33 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 						taskIds = listed.tasks.map((entry) => entry.taskId);
 						claimableTaskListTruncated = listed.truncated;
 					}
-					let targetWorkspaceId = options.targetProjectPath
-						? await deps.resolveWorkspace(options.targetProjectPath)
-						: null;
-					if (!targetWorkspaceId) {
-						const preview = await client.peerTaskClaim.preview.query({
-							sourcePeerInstanceId,
-							sourceWorkspaceId,
-							taskIds,
-							targetWorkspaceId: null,
-						});
-						if (!preview.selectedTargetWorkspaceId)
-							return {
-								ok: false,
-								error:
-									preview.targetProjectCandidates.length === 0
-										? "本机没有与来源仓库匹配的已登记项目。先显式登记（或克隆后登记）目标项目，再用 --target-project-path 指定。"
-										: preview.targetProjectCandidates.length === 1
-											? "本机只按目录名匹配到一个项目，它的 origin 与来源不同或缺失，可能是无关仓库；确认无误后用 --target-project-path 指定。"
-											: "本机有多个候选项目，请用 --target-project-path 指定一个。",
-								targetProjectCandidates: preview.targetProjectCandidates,
-							};
-						targetWorkspaceId = preview.selectedTargetWorkspaceId;
-					}
+					const projectRegistrationAuthorization =
+						options.projectRegistrationUserQuote?.trim() && options.projectRegistrationSourceReference?.trim()
+							? {
+									userQuote: options.projectRegistrationUserQuote,
+									sourceReference: options.projectRegistrationSourceReference,
+								}
+							: null;
+					if (
+						Boolean(options.projectRegistrationUserQuote?.trim()) !==
+						Boolean(options.projectRegistrationSourceReference?.trim())
+					)
+						throw new Error(
+							"--project-registration-user-quote 与 --project-registration-source-reference 要一起给。",
+						);
+					const resolved = await resolveTargetProjectOfClaim(deps, client, {
+						sourcePeerInstanceId,
+						sourceWorkspaceId,
+						taskIds,
+						targetProjectPath: options.targetProjectPath,
+						projectRegistrationAuthorization,
+					});
+					if (!resolved.ok) return resolved.failure;
 					const started = await client.peerTaskClaim.start.mutate({
 						sourcePeerInstanceId,
 						sourceWorkspaceId,
 						taskIds,
-						targetWorkspaceId,
+						...resolved.target,
 						busyStrategy: options.busyStrategy,
 						keepSourceAgentPermissionMode: options.keepSourceAgentPermissionMode === true,
 						...(options.authorizationUserQuote && options.authorizationSourceReference
@@ -172,7 +305,10 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 										"来源项目里可认领的卡超过一次能认领的上限（200），这次只发起了前 200 张；完成后再运行一次同样的命令认领剩下的。",
 								}
 							: {}),
-						targetWorkspaceId,
+						targetWorkspaceId: started.target?.workspaceId ?? null,
+						targetProjectPath: started.target?.workspacePath ?? null,
+						// 这次随认领登记（显式授权）了目标项目时说明怎么来的；原本就已登记为 null。
+						targetProjectRegistration: started.target?.registration ?? null,
 						claims: claims.map((claim) => ({
 							claimId: claim.claimId,
 							sourceTaskId: claim.sourceTask.taskId,

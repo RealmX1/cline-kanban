@@ -45,6 +45,9 @@ const KEY_NAMES_CARRYING_RECORD_KEYED_BY_WORKSPACE_ID = new Set(["mostRecentlyUs
 //   给它加上所属实例的限定会把来源任务标到错误的机器上。
 // - `workUnitInOwningKanbanInstanceNamespace`（10d58）：「另一实例上的工作单元」的内层引用，项目 ID 属于它写明的
 //   所属实例，不是这次应答的所属实例。
+// - 跨实例认领卡片字段 `taskPeerInstanceOwnershipTransfer` 里的 `claimedTaskOnPeerInstance`（迁移后在认领方的卡）与
+//   `sourceTask`（迁来之前在来源实例的卡）：项目 ID 属于字段里写明的对端实例。同一字段里的 `claimInitiator` 属于应答
+//   实例自己的命名空间，照常改写，所以不能整棵跳过 `taskPeerInstanceOwnershipTransfer`。
 // 这是一张排除表而不是允许表：漏登记一个不透明子树的后果是其中的同名字段被多改写（原文保真问题），
 // 不会让所属实例的裸项目 ID 混进本机命名空间。
 const KEY_NAMES_OF_OPAQUE_SUBTREES_NOT_REWRITTEN = new Set([
@@ -55,6 +58,8 @@ const KEY_NAMES_OF_OPAQUE_SUBTREES_NOT_REWRITTEN = new Set([
 	"evidence",
 	"actorAsResolvedByOriginKanbanInstance",
 	"workUnitInOwningKanbanInstanceNamespace",
+	"claimedTaskOnPeerInstance",
+	"sourceTask",
 	"launchSettingsSnapshot",
 	"supplementalLandCompletionEvidence",
 	"supplementalLandCompletionVerification",

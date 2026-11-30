@@ -39,6 +39,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - `npm test` 是 `test:guarded`（`test:policy` AST 静态策略 + invoking-repository mutation canary），**不要直接 `npx vitest`**——那会绕过策略与 canary。两个 project：`precommit-safe`（`test/**/*.test.ts`）与 `runtime-integration`（`*.integration.test.ts`，串行单 worker）。单文件：`npm run test:guarded -- --project precommit-safe <file>`。web-ui 是另一套 vitest（jsdom、测试与源码同目录）：`npm run web:test`；e2e 用 Playwright：`npm --prefix web-ui run e2e`。桌面壳：`npm --prefix packages/desktop run typecheck|test`。
 - **验证构建前先检查 `dist` 与 `web-ui/dist` 的 realpath**：任务 worktree 可能把它们软链到主仓库共享产物。必须先隔离两处输出，并显式设置 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`；不能把更新共享产物当成普通验证构建。
 - 安装依赖前同样检查 `node_modules`：`npm ci` 可能沿软链清空共享目标。先显式移除软链并确认目标路径，再在任务目录安装独立依赖。
+- **主仓库的 `node_modules` 不随快进更新**，却同时服务运行实例与各任务软链。把改动 `package.json`／lockfile（根、`web-ui`、`packages/desktop` 各自）的提交带进本机 main 的一方，随即在主仓库跑增量 `npm install`（不用 `npm ci`），核对 lockfile 未被改写。同步 main 时发现共享依赖落后：有授权就去主仓库增量补装，否则只在任务目录独立安装并在汇报里说明。
 - 真实 git 测试只能经 `test/git-repository-mutation-safety/isolated-git-test-workspace-fixture.ts` 操作仓库（细则见 `test/README.md`）。
 - tmux 测试只经 `test/utilities/isolated-test-owned-tmux-server.ts` 绑定自有 socket，校验归属后按 session 清理；禁止 `kill-server`。仅改 `TMUX_TMPDIR` 不能覆盖继承的 `TMUX`，派生环境也须清除 `TMUX/TMUX_PANE`。见 `test/README.md`。
 - runtime 测试的 `createSpawnedChildProcessRegistrySigkilledAfterEachTest` 只登记句柄，必须显式在 `afterEach` 调用其回收方法；不能让仍在写盘的 runtime 与 fixture 清理并发。

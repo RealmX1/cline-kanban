@@ -23,8 +23,8 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 ## 2. 并行派独立审核者
 
 - 默认启动三个独立审核会话。可行时至少两位审核者来自两个不同于主 agent 的 harness。同 harness 的第三位使用独立执行、新上下文和同一份审核材料，主 agent 自审不计入三位。
-- 候选 harness 为 Claude Code、Kimi Code、Antigravity CLI 和 Codex。当前 Claude Code 额度已耗尽，跳过该候选，确认额度恢复后再纳入。已知缺额度、登录或模型访问权限的候选直接记为不可用。
-- 同样满足 harness 多样性时，优先派 Gemini 4 Neon 和 GPT-6.2 Sol 做深度审查，用 Kimi K3.1 Pro 补充独立视角。所有发现都按证据核实。当前默认组合为 Antigravity、Codex 和 Kimi。
+- 候选 harness 为 Claude Code、Kimi Code、Antigravity CLI 和 Codex。已知缺额度、登录或模型访问权限的候选直接记为不可用。
+- 同样满足 harness 多样性时，优先派 Gemini 4 Neon、GPT-6.2 Sol 与 Opus 5.5 做深度审查，可用 Kimi K3.1 Pro 补充独立视角。所有发现都按证据核实。
 
 审核 prompt 的原则，用户原话：「不应过度复杂，不应过度限定，不应带有预设引导」。
 
@@ -38,8 +38,8 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 | --- | --- |
 | Antigravity · Gemini 4 Neon · Extra High | `agy --model gemini-4-neon-xhigh --effort xhigh --mode plan -p "$(cat "$prompt_file")" < /dev/null > "$report_file"` |
 | Codex · GPT-6.2 Sol · Extra High | `codex exec -m gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' -s workspace-write -o "$report_file" "$(cat "$prompt_file")" < /dev/null`。可使用能显式设置 `gpt-6.2-sol` 与 `xhigh` 的新上下文 Codex subagent。 |
-| Kimi Code · Kimi K3.1 Pro | `kimi --agent-file "$kimi_reviewer_profile" -p "$(cat "$prompt_file")" < /dev/null > "$report_file"`。沿用启动环境 `config.toml` 的 `default_model`，当前 `kimi-code/k3.1-pro` 指向 `k3.1-pro`。 |
-| Claude Code · Opus 5.5 · High | `claude -p --model claude-opus-5-5 --effort high --permission-mode "$permission_mode" "$(cat "$prompt_file")" < /dev/null > "$report_file"`。仅在额度可用时启动，权限档沿用本任务设置。 |
+| Kimi Code · Kimi K3.1 Pro | `kimi --agent-file "$kimi_reviewer_profile" -p "$(cat "$prompt_file")" < /dev/null > "$report_file"`（非交互 shell 未加载 `~/.zshrc` 时检查 `~/.kimi-code/bin/kimi`）。沿用启动环境 `config.toml` 的 `default_model`，当前 `kimi-code/k3.1-pro` 指向 `k3.1-pro`。 |
+| Claude Code · Opus 5.5 · High | `claude -p --model claude-opus-5-5 --effort high --permission-mode "$permission_mode" "$(cat "$prompt_file")" < /dev/null > "$report_file"`。权限档沿用本任务设置。 |
 
 - Kimi 的无头模式使用自动权限。使用 [Kimi 审核者配置](references/kimi-reviewer.md) 作为 `$kimi_reviewer_profile`，将工具限制在源码读取和搜索。由主 agent 先保存工作树外的 Git 状态、提交和完整 diff，未跟踪源码一同提供，并把文件路径放进 Kimi 的审核提示。
 - CLI 报告、stderr 和退出结果分别保存，并记录审核者的原生会话 ID、实际模型、从启动到返回的耗时及续接或重派次数。使用 JSON 输出时核对报告完成状态。CLI 退出为零但没有有效报告时，按交付中断处理。

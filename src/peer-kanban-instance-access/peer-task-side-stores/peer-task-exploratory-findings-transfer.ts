@@ -5,7 +5,8 @@ import type { PeerTaskSideStoreTransfer } from "./peer-task-side-store-transfer"
 
 // Exploratory findings：条目本身没有卡 ID，归属看 provenance 链接指向哪些会话。只迁链接到这张卡会话的条目，
 // 链接只保留指向这张卡会话的那几条（其余会话不在本机）。写入走 exploratory-api 的第七个写点（AGENTS.md 铁律）。
-// turnCheckpointCommit 一律置空：来源的 turn checkpoint 不随 Git 材料过来（与 ingest 时不可解析的降级一致）。
+// turnCheckpointCommit 只在本机这个会话的 turn checkpoint 里有这个提交时沿用（来源的 checkpoint 随认领迁过来并发布了），
+// 否则置空（与 ingest 时不可解析的降级一致）。
 
 const findingsSnapshotSchema = z.object({ findings: z.array(runtimeExploratoryFindingEntrySchema) });
 
@@ -18,6 +19,7 @@ export function rewriteExploratoryFindingsForPeerInstanceClaimTarget(
 	findings: readonly RuntimeExploratoryFindingEntry[],
 	mapSessionId: (sourceSessionId: string) => string | null,
 	isTargetSessionNativelyContinued: (targetSessionId: string) => boolean,
+	isTurnCheckpointCommitRetainedForTargetSession: (targetSessionId: string, commit: string) => boolean = () => false,
 ): RuntimeExploratoryFindingEntry[] {
 	const rewritten: RuntimeExploratoryFindingEntry[] = [];
 	for (const finding of findings) {
@@ -34,7 +36,12 @@ export function rewriteExploratoryFindingsForPeerInstanceClaimTarget(
 						turnCheckpointCommit: null,
 					},
 				];
-			return [{ ...link, conversationSessionTaskId, turnCheckpointCommit: null }];
+			const turnCheckpointCommit =
+				link.turnCheckpointCommit !== null &&
+				isTurnCheckpointCommitRetainedForTargetSession(conversationSessionTaskId, link.turnCheckpointCommit)
+					? link.turnCheckpointCommit
+					: null;
+			return [{ ...link, conversationSessionTaskId, turnCheckpointCommit }];
 		});
 		if (!provenanceLinks.length) continue;
 		const { importedFromPeerInstanceClaim: _previousImport, ...rest } = finding;
@@ -80,6 +87,7 @@ export function createPeerTaskExploratoryFindingsTransfer(
 				findings,
 				context.mapTaskConversationSessionId,
 				context.isTargetTaskConversationSessionNativelyContinued,
+				context.isTurnCheckpointCommitRetainedForTargetSession,
 			);
 			if (rewritten.length)
 				await importFindings(context.targetWorkspaceId, {

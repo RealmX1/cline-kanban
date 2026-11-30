@@ -435,3 +435,72 @@ it("全量取景包含五个 Stage 的过期搁置任务", () => {
 	expect(entries).toHaveLength(5);
 	expect(entries.every((entry) => entry.taskShelvingState?.isShelved)).toBe(true);
 });
+
+describe("已迁到另一台实例的墓碑卡", () => {
+	const claimingPeerInstance = {
+		persistentKanbanInstanceId: "m2instance01",
+		displayName: "M2",
+		grantId: "grant-1",
+	};
+	const releasingTransfer = (phase: "requested" | "frozen" | "released", lastChangedAtEpochMs: number) => ({
+		role: "releasing_to_peer_instance" as const,
+		claimId: "22222222-2222-4222-8222-222222222222",
+		claimingPeerInstance,
+		phase,
+		busyStrategy: "wait_until_ready" as const,
+		requestedAtEpochMs: lastChangedAtEpochMs,
+		lastChangedAtEpochMs,
+	});
+	const releasePhaseOf = (entry: {
+		taskPeerInstanceOwnershipTransfer?: RuntimeBoardCard["taskPeerInstanceOwnershipTransfer"];
+	}) =>
+		entry.taskPeerInstanceOwnershipTransfer?.role === "releasing_to_peer_instance"
+			? entry.taskPeerInstanceOwnershipTransfer.phase
+			: undefined;
+	const board = () =>
+		makeBoard({
+			in_progress: [
+				// 最后一次触达在时间窗外，但刚迁出：迁出时刻算触达，进近期窗口。
+				makeCard("moved-out-recently", {
+					taskPeerInstanceOwnershipTransfer: releasingTransfer("released", NOW_MS - DAY_MS),
+				}),
+				makeCard("moved-out-long-ago", {
+					taskPeerInstanceOwnershipTransfer: releasingTransfer("released", NOW_MS - 30 * DAY_MS),
+				}),
+				// 迁出前置顶、搁置过的墓碑卡：已迁出卡不进 Pinned／Shelved，也只按时间窗取景，不能永远留在广播里。
+				makeCard("moved-out-long-ago-pinned", {
+					pinnedToTaskPinboardAt: 1,
+					taskPeerInstanceOwnershipTransfer: releasingTransfer("released", NOW_MS - 30 * DAY_MS),
+				}),
+				makeCard("moved-out-long-ago-shelved", {
+					taskShelvingState: { isShelved: true, lastChangedAt: 1 },
+					taskPeerInstanceOwnershipTransfer: releasingTransfer("released", NOW_MS - 30 * DAY_MS),
+				}),
+				makeCard("releasing", {
+					taskDescriptionLastUpdatedAt: NOW_MS,
+					taskPeerInstanceOwnershipTransfer: releasingTransfer("frozen", NOW_MS),
+				}),
+			],
+		});
+
+	it("默认（CLI 的全项目分组查询）不产出已迁出条目，迁出进行中的卡照常产出并带上归属转移状态", () => {
+		const entries = collect(board());
+		expect(entries.map((entry) => [entry.taskId, releasePhaseOf(entry)])).toEqual([["releasing", "frozen"]]);
+	});
+
+	it("界面的广播带上近期迁出的墓碑卡（按迁出时刻取景），并带上归属转移状态", () => {
+		const entries = collectCrossProjectTaskSwitcherEntriesFromBoard({
+			board: board(),
+			sessionFactsByTaskId: new Map(),
+			lastOpenedByUserAtByTaskId: new Map(),
+			nowMs: NOW_MS,
+			activityHorizonMs: HORIZON_MS,
+			includesCardsMovedOutToPeerInstance: true,
+		});
+		expect(entries.map((entry) => [entry.taskId, releasePhaseOf(entry)])).toEqual([
+			["moved-out-recently", "released"],
+			["releasing", "frozen"],
+		]);
+		for (const entry of entries) expect(runtimeCrossProjectTaskSwitcherEntrySchema.parse(entry)).toEqual(entry);
+	});
+});

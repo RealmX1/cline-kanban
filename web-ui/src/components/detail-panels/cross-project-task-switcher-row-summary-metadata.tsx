@@ -1,6 +1,7 @@
-import type {
-	CrossProjectTaskSwitcherEntryInProject,
-	CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
+import {
+	type CrossProjectTaskSwitcherEntryInProject,
+	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
+	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { Pin } from "lucide-react";
 import { BacklogTaskDescriptionLastUpdatedPill } from "@/components/backlog-task-description-last-updated-pill";
@@ -64,7 +65,10 @@ export function CrossProjectTaskSwitcherRowSummaryMetadata({
 							revealHoverActionTooltip={(label) => label ?? undefined}
 						/>
 					) : null}
-					{entry.pinnedToTaskPinboardAt !== null && section !== "pinned" ? (
+					{/* 已迁出卡不进 Pinboard（也不给置顶按钮）：迁出前留下的置顶不再显示。 */}
+					{entry.pinnedToTaskPinboardAt !== null &&
+					section !== "pinned" &&
+					!isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) ? (
 						<span
 							data-cross-project-task-switcher-row-pinned-marker=""
 							className="inline-flex shrink-0 text-accent"

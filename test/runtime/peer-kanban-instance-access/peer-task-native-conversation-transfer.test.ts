@@ -432,6 +432,68 @@ describe("会话摘要改写成本机形态", () => {
 		expect(bound.targetSessionIdBySourceSessionId[sideSessionId]).toBe(sideSessionId);
 		expect(bound.nativelyContinuedTargetSessionIds).toContain(sideSessionId);
 	});
+
+	it("原生对话导入了、摘要却无法导入的侧会话不算原生续接（迁来的 checkpoint 不发布给它）", () => {
+		const brokenSide = { ...side, agentId: 42 as unknown as RuntimeTaskSessionSummary["agentId"] };
+		const result = build({ sourceSummaries: [main, brokenSide, failedSide] });
+		expect(result.sessions[sideSessionId]).toBeUndefined();
+		expect(result.notices.map((notice) => notice.code)).toContain("side_session_not_transferred");
+		expect(result.nativelyContinuedTargetSessionIds).toEqual(["task-b"]);
+	});
+
+	it("原生续接的会话接上迁过来的 turn checkpoint（ref 换成本机会话的）；提交没迁过来、或会话是全新对话时不接", () => {
+		const checkpoint = (turn: number, commit: string) => ({
+			turn,
+			ref: `refs/kanban/checkpoints/${Buffer.from("task-a").toString("base64url")}/turn/${turn}`,
+			commit,
+			createdAt: turn,
+		});
+		const sourceWithCheckpoints = {
+			...main,
+			latestTurnCheckpoint: checkpoint(3, "c".repeat(40)),
+			previousTurnCheckpoint: checkpoint(2, "b".repeat(40)),
+		};
+		const sideWithCheckpoints = { ...failedSide, latestTurnCheckpoint: checkpoint(1, "d".repeat(40)) };
+		const result = build({
+			sourceSummaries: [sourceWithCheckpoints, side, sideWithCheckpoints],
+			importedTurnCheckpointCommitsBySourceSessionId: new Map([
+				[
+					"task-a",
+					new Map([
+						[2, "b".repeat(40)],
+						[3, "c".repeat(40)],
+					]),
+				],
+				[failedSideSessionId, new Map([[1, "d".repeat(40)]])],
+			]),
+		});
+		const targetRef = (turn: number) =>
+			`refs/kanban/checkpoints/${Buffer.from("task-b").toString("base64url")}/turn/${turn}`;
+		// 下一轮的轮次号接着来源（latest.turn + 1），「上一轮的改动」按迁过来的两个提交算。
+		expect(result.sessions["task-b"]?.latestTurnCheckpoint).toEqual({
+			...checkpoint(3, "c".repeat(40)),
+			ref: targetRef(3),
+		});
+		expect(result.sessions["task-b"]?.previousTurnCheckpoint).toEqual({
+			...checkpoint(2, "b".repeat(40)),
+			ref: targetRef(2),
+		});
+		// 原生对话没迁过来的侧会话（只留元数据）不接。
+		expect(result.sessions[failedSideSessionId]?.latestTurnCheckpoint ?? null).toBeNull();
+
+		const latestMissing = build({
+			sourceSummaries: [sourceWithCheckpoints, side, failedSide],
+			importedTurnCheckpointCommitsBySourceSessionId: new Map([["task-a", new Map([[2, "b".repeat(40)]])]]),
+		});
+		expect(latestMissing.sessions["task-b"]?.latestTurnCheckpoint ?? null).toBeNull();
+		expect(latestMissing.sessions["task-b"]?.previousTurnCheckpoint ?? null).toBeNull();
+		const previousMissing = build({
+			sourceSummaries: [sourceWithCheckpoints, side, failedSide],
+			importedTurnCheckpointCommitsBySourceSessionId: new Map([["task-a", new Map([[3, "c".repeat(40)]])]]),
+		});
+		expect(previousMissing.sessions["task-b"]?.latestTurnCheckpoint?.ref).toBe(targetRef(3));
+		expect(previousMissing.sessions["task-b"]?.previousTurnCheckpoint ?? null).toBeNull();
+	});
 });
 
 describe("认领来的任务启动时追加的说明", () => {
