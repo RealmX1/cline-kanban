@@ -19,6 +19,12 @@ export function peerTaskReleaseMaterialScratchPathFor(claimId: string, name: str
 	return join(materialDirectoryOf(claimId), `scratch-${name}-${randomUUID()}`);
 }
 
+// 冻结时算出 W 的临时 index，留作 commit 时停写核验的 stat 基准（只在 A 本机用，不进清单、不给认领方读）。
+// 随 claim 的材料目录一起删除。
+export function peerTaskReleaseFrozenWorktreeIndexPathFor(claimId: string): string {
+	return join(materialDirectoryOf(claimId), "frozen-worktree-index");
+}
+
 export async function ensurePeerTaskReleaseMaterialDirectory(claimId: string): Promise<string> {
 	const directory = materialDirectoryOf(claimId);
 	await mkdir(directory, { recursive: true, mode: 0o700 });

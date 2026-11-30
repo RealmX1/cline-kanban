@@ -184,20 +184,27 @@ async function assertDirectoryStaysInsideRoot(rootRealPath: string, directoryPat
 		throw new Error("文件集的落位目录经软链指向了目标目录之外，拒绝写入。");
 }
 
-// 逐文件落位。目标已有同名文件：内容相同视为重放（跳过），不同则拒绝——绝不覆盖本机已有的会话内容。
-// 写入走 pending 文件 + rename，中断时只会留下 pending 文件，不会留下半截转录。
+// 逐文件落位。目标已有同名文件：内容相同视为重放（跳过），不同则拒绝（或按 existingFileWithDifferentContent 跳过并记下）——
+// 绝不覆盖本机已有的内容。写入走 pending 文件 + rename，中断时只会留下 pending 文件，不会留下半截转录。
 export async function extractPortableFileSetArchive(input: {
 	archivePath: string;
 	targetRootDirectoryPath: string;
 	// 只落位这些路径（缺省全部）；调用方据此把不同子树放到不同目录。
 	selectRelativePath?: (relativePath: string) => boolean;
 	mapRelativePath?: (relativePath: string) => string;
-}): Promise<{ writtenRelativePaths: string[]; alreadyPresentRelativePaths: string[] }> {
+	// 缺省 reject：整份落位失败。skip：这个文件不落位，记进 skippedDifferentRelativePaths（例如 Claude 的 file-history 备份）。
+	existingFileWithDifferentContent?: "reject" | "skip";
+}): Promise<{
+	writtenRelativePaths: string[];
+	alreadyPresentRelativePaths: string[];
+	skippedDifferentRelativePaths: string[];
+}> {
 	const { header, dataOffset } = await readPortableFileSetArchiveHeader(input.archivePath);
 	await mkdir(input.targetRootDirectoryPath, { recursive: true, mode: 0o700 });
 	const rootRealPath = await realpath(input.targetRootDirectoryPath);
 	const writtenRelativePaths: string[] = [];
 	const alreadyPresentRelativePaths: string[] = [];
+	const skippedDifferentRelativePaths: string[] = [];
 	let offset = dataOffset;
 	for (const file of header.files) {
 		const start = offset;
@@ -216,8 +223,12 @@ export async function extractPortableFileSetArchive(input: {
 		if (existing) {
 			if (!existing.isFile()) throw new Error(`目标位置已有非普通文件：${mappedRelativePath}`);
 			const current = await hashFile(targetPath);
-			if (current.sha256 !== file.sha256 || current.byteLength !== file.byteLength)
-				throw new Error(`目标位置已有内容不同的同名文件，拒绝覆盖：${mappedRelativePath}`);
+			if (current.sha256 !== file.sha256 || current.byteLength !== file.byteLength) {
+				if (input.existingFileWithDifferentContent !== "skip")
+					throw new Error(`目标位置已有内容不同的同名文件，拒绝覆盖：${mappedRelativePath}`);
+				skippedDifferentRelativePaths.push(mappedRelativePath);
+				continue;
+			}
 			alreadyPresentRelativePaths.push(mappedRelativePath);
 			continue;
 		}
@@ -258,5 +269,5 @@ export async function extractPortableFileSetArchive(input: {
 		await rename(pendingPath, targetPath);
 		writtenRelativePaths.push(mappedRelativePath);
 	}
-	return { writtenRelativePaths, alreadyPresentRelativePaths };
+	return { writtenRelativePaths, alreadyPresentRelativePaths, skippedDifferentRelativePaths };
 }

@@ -35,6 +35,10 @@ import {
 import type { PeerTaskFreshMainSessionHandover } from "../../core/peer-task-claim-local-contract";
 import type { PeerTaskMainSessionFallbackHandoverMaterial } from "./peer-task-main-session-fallback-handover-material";
 import {
+	carryImportedTurnCheckpointsForTargetSession,
+	type PeerTaskImportedTurnCheckpointCommits,
+} from "./peer-task-turn-checkpoint-transfer";
+import {
 	extractPortableFileSetArchive,
 	listRegularFilesUnderDirectory,
 	readPortableFileSetArchiveHeader,
@@ -136,6 +140,23 @@ async function resolveClaudeSourceProjectDirectory(input: {
 	);
 	if (await isRegularFile(join(candidate, fileName))) return candidate;
 	throw new Error("没找到这个 Claude 会话的原生转录。");
+}
+
+// 一个 Claude 会话的转录文件：主转录加同名目录里的子 agent 转录（与随认领导出的范围一致）。找不到时返回空数组。
+export async function listClaudeSourceConversationTranscriptFilePaths(input: {
+	nativeSessionId: string;
+	transcriptPath: string | null;
+	worktreePath: string;
+}): Promise<string[]> {
+	const projectDirectory = await resolveClaudeSourceProjectDirectory(input).catch(() => null);
+	if (!projectDirectory) return [];
+	const companions = await listClaudeCompanionFiles(projectDirectory, input.nativeSessionId).catch(() => []);
+	return [
+		join(projectDirectory, `${input.nativeSessionId}.jsonl`),
+		...companions
+			.filter((relativePath) => relativePath.endsWith(".jsonl"))
+			.map((relativePath) => join(projectDirectory, ...relativePath.split("/"))),
+	];
 }
 
 // A 侧：把一个会话的原生对话写成文件集材料。抛错由调用方记成「该会话 fallback 成全新会话」的提示，不拦认领。
@@ -364,6 +385,8 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 	tightenTaskAgentPermissionMode: (mode: RuntimeTaskAgentPermissionMode) => RuntimeTaskAgentPermissionMode;
 	// 来源冻结时取的主会话计划正文与最后一条回复（旧版来源不带）。
 	mainSessionFallbackHandoverMaterial?: PeerTaskMainSessionFallbackHandoverMaterial | null;
+	// 已抓进本机仓库的来源 turn checkpoint（旧版来源不带、抓取失败时为空）：原生续接的会话据此接上 latest／previous。
+	importedTurnCheckpointCommitsBySourceSessionId?: PeerTaskImportedTurnCheckpointCommits;
 	now: number;
 }): PeerTaskImportedSessionSummariesResult {
 	const importedBySessionId = new Map(
@@ -496,6 +519,15 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 			value.owningKanbanTaskConversationSessionId === source.taskId
 				? { ...value, owningKanbanTaskConversationSessionId: targetSessionId }
 				: value;
+		// 原生续接的会话：提交迁过来了才接上 checkpoint（ref 换成本机会话的），「上一轮的改动」与下一轮的轮次号接着来源。
+		// 全新对话不接：本机对话里同号的轮次是不相干的内容。
+		const carriedTurnCheckpoints = imported
+			? carryImportedTurnCheckpointsForTargetSession({
+					source,
+					importedCommitsByTurn: input.importedTurnCheckpointCommitsBySourceSessionId?.get(source.taskId),
+					targetSessionId,
+				})
+			: null;
 		const recordedWorkingDirectories = imported
 			? [
 					...new Set([
@@ -539,6 +571,7 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 				: {}),
 			...(mappedMetadata ? { taskConversationSessionMetadata: mappedMetadata } : {}),
 			...(imported ? { agentNativeConversationSessionIdentity: imported.identity } : {}),
+			...(carriedTurnCheckpoints ?? {}),
 			...(imported?.codexConversationStorageHomeDirectoryPath
 				? { codexConversationStorageHomeDirectoryPath: imported.codexConversationStorageHomeDirectoryPath }
 				: {}),
@@ -581,8 +614,10 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 				sourceId === sourceMainId && !mainImported ? input.targetCardId : targetId,
 			]),
 		),
+		// 摘要没写成的会话（格式无法导入）在本机是全新会话，不算原生续接：迁来的 checkpoint 不能发布给它。
 		nativelyContinuedTargetSessionIds: [...importedBySessionId.keys()]
 			.filter((sourceId) => importedSourceIds.has(sourceId))
-			.map((sourceId) => mapSessionId(sourceId)),
+			.map((sourceId) => mapSessionId(sourceId))
+			.filter((targetSessionId) => sessions[targetSessionId] !== undefined),
 	};
 }

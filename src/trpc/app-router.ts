@@ -594,7 +594,7 @@ import {
 	peerTaskClaimPreviewRequestSchema,
 	peerTaskClaimPreviewResponseSchema,
 	peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema,
-	peerTaskClaimStartRequestSchema,
+	peerTaskClaimStartRequestWithExactlyOneTargetSchema,
 	peerTaskClaimStartResponseSchema,
 	peerTaskClaimStatusRequestSchema,
 	peerTaskClaimStatusResponseSchema,
@@ -3969,12 +3969,16 @@ const runtimeApplicationPeerTaskClaimProcedureRouter = t.router({
 			async ({ ctx, input }) => await ctx.peerTaskClaimApi.preview(input).catch(rethrowPeerTaskClaimRequestError),
 		),
 	start: localPeerTaskClaimProcedure
-		.input(peerTaskClaimStartRequestSchema)
+		.input(peerTaskClaimStartRequestWithExactlyOneTargetSchema)
 		.output(peerTaskClaimStartResponseSchema)
 		.mutation(
 			async ({ ctx, input }) =>
 				await ctx.peerTaskClaimApi
-					.start(input, await resolvePeerTaskClaimInitiator(ctx, input.boardMutationInitiatorOfClaimedTaskCards))
+					.start(input, await resolvePeerTaskClaimInitiator(ctx, input.boardMutationInitiatorOfClaimedTaskCards), {
+						// 目标项目要随认领登记时走「添加项目」的同一条实现与授权规则（本次请求的来源证据：界面手势或 CLI 授权原话）。
+						registerTargetProject: (request) =>
+							ctx.projectsApi.addProject(null, request, ctx.kanbanRequestOriginActorEvidence),
+					})
 					.catch(rethrowPeerTaskClaimRequestError),
 		),
 	getStatus: localPeerTaskClaimProcedure

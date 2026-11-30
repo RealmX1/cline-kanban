@@ -6,7 +6,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeBoardCard } from "../../../src/core/api-contract";
 import type { PeerTaskReleaseStatus } from "../../../src/core/peer-task-claim-protocol-contract";
 import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
-import { createPeerTaskReleaseService } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-service";
+import { peerTaskReleaseFrozenWorktreeIndexPathFor } from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-material-store";
+import {
+	createPeerTaskReleaseService,
+	stripCredentialsFromRemoteUrl,
+} from "../../../src/peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import { updatePeerKanbanInstanceAccessLocalSettings } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { mutateWorkspacePromptLibrary } from "../../../src/state/prompt-library-store";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
@@ -17,6 +21,7 @@ import {
 	mutateWorkspaceState,
 } from "../../../src/state/workspace-state";
 import { getWorkspaceTaskExecutionFenceRegistry } from "../../../src/state/workspace-task-execution-fence-registries";
+import { canVerifyAgainstFrozenWorktreeIndex } from "../../../src/workspace/git-working-state-transfer";
 import { ensureTaskWorktreeIfDoesntExist } from "../../../src/workspace/task-worktree";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
@@ -150,6 +155,20 @@ async function scenario(
 	};
 }
 
+describe("去掉 origin URL 里的凭据", () => {
+	it("http(s) 去掉用户名与口令，ssh 只去口令、保留登录账号，scp 形式原样", () => {
+		expect(stripCredentialsFromRemoteUrl("https://token@github.com/org/repo.git")).toBe(
+			"https://github.com/org/repo.git",
+		);
+		expect(stripCredentialsFromRemoteUrl("https://user:secret@example.com/repo")).toBe("https://example.com/repo");
+		expect(stripCredentialsFromRemoteUrl("ssh://git@github.com/org/repo.git")).toBe(
+			"ssh://git@github.com/org/repo.git",
+		);
+		expect(stripCredentialsFromRemoteUrl("ssh://git:secret@host:2222/repo.git")).toBe("ssh://git@host:2222/repo.git");
+		expect(stripCredentialsFromRemoteUrl("git@github.com:org/repo.git")).toBe("git@github.com:org/repo.git");
+	});
+});
+
 describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 	it("受理即设围栏、冻结出材料；按 claimId 幂等；同一张卡跨 grant 只允许一条进行中的迁出", async () => {
 		const { scope, service, sourceTask, readCard, waitForPhase } = await scenario();
@@ -247,7 +266,7 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 	});
 
 	it("提交：回读证据不符被拒；相符则写 released、卡变为已迁出；重发结果相同；released 之后不可取消", async () => {
-		const { scope, service, sourceTask, readCard, waitForPhase, evidenceOf } = await scenario();
+		const { scope, service, sourceTask, worktreePath, readCard, waitForPhase, evidenceOf } = await scenario();
 		const claimId = randomUUID();
 		await service.request(scope, originOf("grant-1"), {
 			items: [{ claimId, sourceTask, busyStrategy: "interrupt" }],
@@ -255,6 +274,14 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 		});
 		const frozen = await waitForPhase("grant-1", claimId, "frozen");
 		const evidence = evidenceOf(frozen);
+		// 冻结时留下了 W 的 index，提交时的停写核验按 stat 走快速路径（不通读整个工作树）。
+		expect(
+			await canVerifyAgainstFrozenWorktreeIndex({
+				worktreePath,
+				frozenWorktreeIndexPath: peerTaskReleaseFrozenWorktreeIndexPathFor(claimId),
+				expectedWorktreeTree: evidence.worktreeTree ?? "",
+			}),
+		).toBe(true);
 		const claimedTaskOnPeerInstance = { workspaceId: "target", taskId: "tgt01", taskIncarnationCreatedAtEpochMs: 5 };
 		const wrong = await service.commit(scope, originOf("grant-1"), {
 			claimId,

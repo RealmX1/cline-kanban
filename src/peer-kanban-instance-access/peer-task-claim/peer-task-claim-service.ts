@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { basename, join } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, isAbsolute, join } from "node:path";
 import { type TRPCClient, TRPCClientError } from "@trpc/client";
 import { z } from "zod";
 import { loadRuntimeConfig } from "../../config/runtime-config";
 import {
 	type RuntimeBoardCard,
 	type RuntimeBoardColumnId,
+	type RuntimeProjectAddRequest,
+	type RuntimeProjectAddResponse,
 	type RuntimeTaskAgentPermissionMode,
 	type RuntimeTaskSessionSummary,
 	runtimeBoardCardSchema,
@@ -22,6 +26,7 @@ import {
 	isPeerTaskClaimRecordSettled,
 	type PeerTaskClaimCopyReconciliation,
 	type PeerTaskClaimInitiatorLedgerActorEnvelope,
+	type PeerTaskClaimPreviewRequest,
 	type PeerTaskClaimPreviewResponse,
 	type PeerTaskClaimRecord,
 	type PeerTaskClaimSourceTaskCreationOrigin,
@@ -35,6 +40,7 @@ import {
 	type PeerTaskReleaseCancelResponse,
 	type PeerTaskReleaseCommitResponse,
 	type PeerTaskReleaseNotice,
+	type PeerTaskReleasePreviewResponse,
 	type PeerTaskReleaseStatus,
 } from "../../core/peer-task-claim-protocol-contract";
 import { resolveTaskAgentPermissionModeFromLegacyAutonomousFlag } from "../../core/task-agent-permission-mode";
@@ -47,6 +53,8 @@ import {
 import { createUniqueTaskId } from "../../core/task-id";
 import { resolveMainTaskConversationSessionId } from "../../core/task-main-conversation-session-binding";
 import { recordTaskCreationOriginImportedAtPeerInstanceClaimWithoutBlocking } from "../../inter-work-unit-relation-ledger/task-creation-origin-imported-at-peer-instance-claim-event-recording";
+import { previewExplicitProjectRegistration } from "../../projects/explicit-project-registration";
+import { resolveProjectInputPath } from "../../projects/project-path";
 import {
 	getThisRuntimeProcessInstanceId,
 	readLiveRuntimeProcessInstanceIds,
@@ -84,6 +92,10 @@ import {
 } from "../peer-kanban-instance-ingress-outbound-client";
 import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
 import {
+	importPeerTaskClaudeFileHistoryArchive,
+	PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
+} from "../peer-task-native-conversation/peer-task-claude-file-history-transfer";
+import {
 	MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
 	type PeerTaskMainSessionFallbackHandoverMaterial,
 	peerTaskMainSessionFallbackHandoverMaterialSchema,
@@ -93,6 +105,15 @@ import {
 	type ImportedPeerTaskNativeConversation,
 	importPeerTaskNativeConversationArchive,
 } from "../peer-task-native-conversation/peer-task-native-conversation-transfer";
+import {
+	deletePeerTaskClaimTurnCheckpointStagingRefs,
+	excludeImportedTurnCheckpointsConflictingWithLocalRefs,
+	fetchPeerTaskTurnCheckpointBundleIntoClaimStaging,
+	PEER_TASK_TURN_CHECKPOINTS_MATERIAL_LABEL,
+	type PeerTaskImportedTurnCheckpointCommits,
+	publishPeerTaskTurnCheckpointsFromClaimStaging,
+	readTurnCheckpointCommitsOfTargetSessions,
+} from "../peer-task-native-conversation/peer-task-turn-checkpoint-transfer";
 import { computePeerTaskReleaseManifestSha256 } from "../peer-task-release/peer-task-release-journal";
 import type { PeerInstanceClaimExploratoryFindingsImporter } from "../peer-task-side-stores/peer-task-exploratory-findings-transfer";
 import {
@@ -118,6 +139,13 @@ import {
 	removePeerTaskClaimMaterial,
 	writePeerTaskClaimSourceRelationNeighborhoodSnapshot,
 } from "./peer-task-claim-record-store";
+import {
+	matchDiscoveredRepositoriesAgainstSourceRepository,
+	type PeerTaskClaimLocalRepositoryScanResult,
+	resolvePeerTaskClaimLocalRepositoryDiscoveryRoots,
+	scanLocalGitRepositoriesUnderDiscoveryRoots,
+	selectUniqueOriginMatchedRepository,
+} from "./peer-task-claim-target-repository-discovery";
 
 // 来访实例 B 的认领作业：驱动所属实例 A 的迁出（request → 等冻结 → 下载材料 → 本机物化与回读 → commit → 激活）。
 // 每一步先写记录再做下一步，全部幂等；runtime 每次启动都恢复未结束的认领。
@@ -214,9 +242,24 @@ export interface PeerTaskClaimServiceDependencies {
 	// 测试注入：复制之后与来源对账的退避（缺省 1 分钟起、最长 5 分钟）。
 	copyReconciliationInitialDelayMs?: number;
 	copyReconciliationMaximumDelayMs?: number;
+	// 在本机找来源仓库的副本（目标项目候选）：搜索根按这个 home 与平台推（测试注入隔离目录）。
+	localRepositoryDiscoveryHomeDirectoryPath?: () => string;
+	localRepositoryDiscoveryPlatform?: NodeJS.Platform;
 }
 
 export class PeerTaskClaimRequestError extends Error {}
+
+// 随认领登记目标项目：由路由器绑定本次请求的来源证据，调用「添加项目」（projects.add）的同一条实现，
+// 授权规则也一样（界面手势或 CLI 的授权原话与路径预览指纹）。
+export type PeerTaskClaimTargetProjectRegistrar = (
+	request: RuntimeProjectAddRequest,
+) => Promise<RuntimeProjectAddResponse>;
+
+export interface PeerTaskClaimStartOptions {
+	registerTargetProject?: PeerTaskClaimTargetProjectRegistrar;
+}
+
+const LOCAL_REPOSITORY_SCAN_CACHE_TTL_MS = 30_000;
 
 export interface PeerTaskClaimStartInitiator {
 	claimInitiator: PeerTaskClaimInitiator;
@@ -269,6 +312,39 @@ function normalizeRemoteUrlForMatching(url: string): string {
 		.replace(/\.git$/u, "")
 		.replace(/\/+$/u, "")
 		.toLowerCase();
+}
+
+// 仓库的某个 remote 与给定地址同源（按匹配口径规范化后相同）。
+async function repositoryHasRemoteMatchingUrl(repositoryPath: string, url: string): Promise<boolean> {
+	const listed = await runGit(repositoryPath, ["config", "--get-regexp", "^remote\\..*\\.url$"]);
+	if (!listed.ok) return false;
+	const wanted = normalizeRemoteUrlForMatching(url);
+	return listed.stdout
+		.split("\n")
+		.map((line) => line.slice(line.indexOf(" ") + 1).trim())
+		.some((remoteUrl) => remoteUrl && normalizeRemoteUrlForMatching(remoteUrl) === wanted);
+}
+
+// 来源按「接收方没有任何提交」估算的体量超限（细分码 estimated_transfer_size_exceeds_limit）：本机还没有目标仓库时
+// 只可能是克隆，克隆之后按本机已有的提交重新预检，增量通常远小于完整历史，这时不能据此挡住。改成提示；按改动文件
+// 原始大小判的超限（transfer_size_exceeds_limit）与历史无关，照旧挡住。
+export function downgradeEstimatedTransferSizeBlockersWithoutTargetRepository(
+	source: Pick<PeerTaskReleasePreviewResponse, "tasks">,
+): void {
+	for (const task of source.tasks) {
+		const estimated = task.blockers.filter(
+			(blocker) =>
+				blocker.code === "git_working_state_not_transferable" &&
+				blocker.detailCode === "estimated_transfer_size_exceeds_limit",
+		);
+		if (!estimated.length) continue;
+		task.blockers = task.blockers.filter((blocker) => !estimated.includes(blocker));
+		for (const blocker of estimated)
+			task.notices.push({
+				code: "estimated_transfer_size_exceeds_limit_without_target_repository",
+				message: `${blocker.message}这是按本机没有任何历史估算的；克隆之后会按本机已有的提交重新估算，超限才挡住。`,
+			});
+	}
 }
 
 export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencies) {
@@ -999,6 +1075,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		importedNativeConversations: ImportedPeerTaskNativeConversation[];
 		failureReasonBySessionId: Map<string, string>;
 		mainSessionFallbackHandoverMaterial: PeerTaskMainSessionFallbackHandoverMaterial | null;
+		importedTurnCheckpointCommitsBySourceSessionId: PeerTaskImportedTurnCheckpointCommits;
 		agentPermissionModeCeiling: RuntimeTaskAgentPermissionMode;
 		notices: PeerTaskReleaseNotice[];
 	};
@@ -1022,7 +1099,10 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			(await readPeerTaskClaimMaterialBlob(record.claimId, sessionsBlob.sha256)).toString("utf8"),
 		);
 		const sourceSummaries: RuntimeTaskSessionSummary[] = [];
+		const rawSummaryTaskIds: string[] = [];
 		for (const raw of Array.isArray(rawSummaries) ? rawSummaries : []) {
+			const rawTaskId = (raw as { taskId?: unknown } | null)?.taskId;
+			if (typeof rawTaskId === "string" && rawTaskId) rawSummaryTaskIds.push(rawTaskId);
 			const parsed = runtimeTaskSessionSummarySchema.safeParse(raw);
 			if (parsed.success) sourceSummaries.push(parsed.data);
 			else
@@ -1095,6 +1175,70 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				);
 			}
 		}
+		// Claude 的文件备份：只给原生对话导进来了的 Claude 会话落位；本机已有内容不同的同名备份不覆盖。失败只记提示。
+		const fileHistoryBlob = manifest.blobs.find(
+			(blob) => blob.kind === "side_store_snapshot" && blob.label === PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
+		);
+		const importedClaudeNativeSessionIds = new Set(
+			importedNativeConversations
+				.filter((conversation) => conversation.agentId === "claude")
+				.map((conversation) => conversation.identity.nativeSessionId),
+		);
+		if (fileHistoryBlob && importedClaudeNativeSessionIds.size)
+			try {
+				const imported = await importPeerTaskClaudeFileHistoryArchive({
+					archivePath: peerTaskClaimMaterialBlobPath(record.claimId, fileHistoryBlob.sha256),
+					allowedNativeSessionIds: importedClaudeNativeSessionIds,
+				});
+				if (imported.skippedDifferentFileCount)
+					notices.push({
+						code: "claude_file_history_partially_imported",
+						message: `Claude 的文件备份有 ${imported.skippedDifferentFileCount} 个与本机已有的同名备份内容不同，保留本机的、没有覆盖。`,
+					});
+			} catch (error) {
+				notices.push({
+					code: "claude_file_history_not_imported",
+					message: `Claude 的文件备份没能导入本机（/rewind 只能回退对话、恢复不了迁移之前的文件）：${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+		// turn checkpoint：先抓进本次认领的暂存命名空间，会话摘要按抓到的提交接上；摘要写完再发布到本机会话的命名空间。
+		const checkpointBlob = manifest.blobs.find(
+			(blob) => blob.kind === "side_store_snapshot" && blob.label === PEER_TASK_TURN_CHECKPOINTS_MATERIAL_LABEL,
+		);
+		let importedTurnCheckpointCommitsBySourceSessionId: PeerTaskImportedTurnCheckpointCommits = new Map();
+		if (checkpointBlob)
+			try {
+				const fetchedTurnCheckpointCommits = await fetchPeerTaskTurnCheckpointBundleIntoClaimStaging({
+					repoPath: record.target.workspacePath,
+					bundlePath: peerTaskClaimMaterialBlobPath(record.claimId, checkpointBlob.sha256),
+					claimId: record.claimId,
+					// 与来源打包的会话集合同口径：卡 ID、主会话 ID，以及摘要里的全部会话（含本机解析不了的那几条），
+					// 否则一条不兼容的摘要会让整份 checkpoint 被拒。只有原生续接的会话才会发布。
+					sourceTaskConversationSessionIds: new Set([
+						snapshot.card.id,
+						...(snapshot.card.mainTaskConversationSessionId ? [snapshot.card.mainTaskConversationSessionId] : []),
+						...sourceSummaries.map((summary) => summary.taskId),
+						...rawSummaryTaskIds,
+					]),
+				});
+				const filtered = await excludeImportedTurnCheckpointsConflictingWithLocalRefs({
+					repoPath: record.target.workspacePath,
+					importedCommitsBySourceSessionId: fetchedTurnCheckpointCommits,
+					expectedTargetSessionIdOf: (sourceSessionId) =>
+						sourceSessionId === snapshot.card.id ? record.reservedTargetTaskId : sourceSessionId,
+				});
+				importedTurnCheckpointCommitsBySourceSessionId = filtered.importedCommitsBySourceSessionId;
+				if (filtered.excludedTurnCount)
+					notices.push({
+						code: "turn_checkpoints_partially_imported",
+						message: `有 ${filtered.excludedTurnCount} 个轮次的工作区快照与本机同一会话已有的快照冲突，保留本机的、没有导入迁来的。`,
+					});
+			} catch (error) {
+				notices.push({
+					code: "turn_checkpoints_not_imported",
+					message: `各轮的工作区快照（turn checkpoint）没能导入本机（看不到迁移之前那一轮的改动）：${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
 		return {
 			sourceSummaries,
 			sourceCardId: snapshot.card.id,
@@ -1103,6 +1247,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			importedNativeConversations,
 			failureReasonBySessionId,
 			mainSessionFallbackHandoverMaterial,
+			importedTurnCheckpointCommitsBySourceSessionId,
 			agentPermissionModeCeiling: resolveClaimedTaskAgentPermissionModeCeiling(
 				record,
 				resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
@@ -1117,6 +1262,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	const importSessionsBeforeActivation = async (record: PeerTaskClaimRecord): Promise<PeerTaskClaimRecord> => {
 		if (record.sessionImport) return record;
 		let sessionImport: NonNullable<PeerTaskClaimRecord["sessionImport"]>;
+		// 摘要写成之后，暂存的 checkpoint ref 可能是摘要所指提交唯一的引用：之后出错也不能删。
+		let sessionSummariesWritten = false;
 		try {
 			const prepared = await prepareClaimedTaskSessionImport(record);
 			const written = prepared
@@ -1143,6 +1290,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 								importedNativeConversations: prepared.importedNativeConversations,
 								nativeConversationFailureReasonBySessionId: prepared.failureReasonBySessionId,
 								mainSessionFallbackHandoverMaterial: prepared.mainSessionFallbackHandoverMaterial,
+								importedTurnCheckpointCommitsBySourceSessionId:
+									prepared.importedTurnCheckpointCommitsBySourceSessionId,
 								isSessionIdOccupiedByAnotherTask: (sessionId) => {
 									const existing = state.sessions[sessionId];
 									return Boolean(
@@ -1177,6 +1326,34 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					)
 				: null;
 			const result = written?.value ?? null;
+			sessionSummariesWritten = result !== null;
+			const checkpointNotices: PeerTaskReleaseNotice[] = [];
+			if (prepared?.importedTurnCheckpointCommitsBySourceSessionId.size)
+				try {
+					// 摘要已写成指向本机会话的 ref：在激活之前发布。重放时（摘要写完、发布之前中断）重抓重写，结果相同。
+					const published = result
+						? await publishPeerTaskTurnCheckpointsFromClaimStaging({
+								repoPath: record.target.workspacePath,
+								claimId: record.claimId,
+								importedCommitsBySourceSessionId: prepared.importedTurnCheckpointCommitsBySourceSessionId,
+								targetSessionIdBySourceSessionId: result.targetSessionIdBySourceSessionId,
+								nativelyContinuedTargetSessionIds: new Set(result.nativelyContinuedTargetSessionIds),
+							})
+						: null;
+					if (!result)
+						await deletePeerTaskClaimTurnCheckpointStagingRefs(record.target.workspacePath, record.claimId);
+					if (published?.conflictingRefCount)
+						checkpointNotices.push({
+							code: "turn_checkpoints_partially_imported",
+							message: `有 ${published.conflictingRefCount} 个轮次的工作区快照与本机同一会话同时写入的快照冲突，保留本机的、没有覆盖（迁来的提交仍由认领的暂存 ref 保留）。`,
+						});
+				} catch (error) {
+					// 发布失败时保留暂存 ref：摘要指向的提交因此不会被回收，「上一轮的改动」仍按提交读得出来。
+					checkpointNotices.push({
+						code: "turn_checkpoints_not_imported",
+						message: `各轮的工作区快照（turn checkpoint）没能发布到本机会话：${error instanceof Error ? error.message : String(error)}`,
+					});
+				}
 			if (result && Object.keys(result.sessions).length)
 				await deps.hydrateImportedTaskSessionSummaries?.(
 					record.target.workspaceId,
@@ -1186,7 +1363,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			sessionImport = {
 				completedAtEpochMs: now(),
 				mainSessionContinuation: result?.mainSessionContinuation ?? "no_session",
-				notices: [...(prepared?.notices ?? []), ...(result?.notices ?? [])],
+				notices: [...(prepared?.notices ?? []), ...(result?.notices ?? []), ...checkpointNotices],
 				freshMainSessionHandover: result?.freshMainSessionHandover ?? null,
 				targetSessionIdBySourceSessionId: result?.targetSessionIdBySourceSessionId ?? {
 					[record.sourceTask.taskId]: record.reservedTargetTaskId,
@@ -1196,6 +1373,11 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		} catch (error) {
 			// 会话导入失败不拦激活：执行归属已经在本机，卡片与工作树都是好的；主会话下次启动按全新会话开始。
 			deps.warn(`[peer-task-claim] 导入会话失败 claim=${record.claimId} ${String(error)}`);
+			// 摘要没写成，暂存的 checkpoint 用不上了；写成了就保留（摘要可能正指着只由暂存 ref 引用的提交）。
+			if (!sessionSummariesWritten)
+				await deletePeerTaskClaimTurnCheckpointStagingRefs(record.target.workspacePath, record.claimId).catch(
+					() => undefined,
+				);
 			sessionImport = {
 				completedAtEpochMs: now(),
 				mainSessionContinuation: "fresh_session",
@@ -1228,6 +1410,15 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			...mapping,
 		};
 		const nativelyContinuedTargetSessionIds = new Set(record.sessionImport?.nativelyContinuedTargetSessionIds ?? []);
+		// findings 轮次锚的 turnCheckpointCommit：本机这个会话的 checkpoint 里有这个提交（随认领迁过来并发布了）才沿用。
+		const turnCheckpointCommitsByTargetSessionId = record.manifest.blobs.some(
+			(blob) => blob.kind === "side_store_snapshot" && blob.label === PEER_TASK_TURN_CHECKPOINTS_MATERIAL_LABEL,
+		)
+			? await readTurnCheckpointCommitsOfTargetSessions(
+					record.target.workspacePath,
+					nativelyContinuedTargetSessionIds,
+				)
+			: new Map<string, Set<string>>();
 		let current = record;
 		// 来源卡的关系邻域快照（只读，给界面显示）：另存一个文件，材料随后会删。读不出来只提示一次。
 		const neighborhoodBlob = record.manifest.blobs.find(
@@ -1286,6 +1477,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 								targetSessionIdBySourceSessionId[sourceSessionId] ?? null,
 							isTargetTaskConversationSessionNativelyContinued: (targetSessionId) =>
 								nativelyContinuedTargetSessionIds.has(targetSessionId),
+							isTurnCheckpointCommitRetainedForTargetSession: (targetSessionId, commit) =>
+								turnCheckpointCommitsByTargetSessionId.get(targetSessionId)?.has(commit) ?? false,
 							now: now(),
 						},
 						archivePath: peerTaskClaimMaterialBlobPath(record.claimId, blob.sha256),
@@ -2265,18 +2458,267 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				record.sourceTask.taskId === taskId,
 		) ?? null;
 
-	const preview = async (input: {
-		sourcePeerInstanceId: string;
-		sourceWorkspaceId: string;
-		taskIds: string[];
-		targetWorkspaceId: string | null;
-	}): Promise<PeerTaskClaimPreviewResponse> => {
+	// 本机仓库扫描结果短暂缓存：同一个对话框里换目标会再预检几次，不必每次都把搜索根走一遍。
+	// 只缓存「哪里有哪些仓库、remote 是什么」；是否已登记、预览指纹每次重新算。
+	const localRepositoryScanCache = new Map<
+		string,
+		{ scannedAtEpochMs: number; result: Promise<PeerTaskClaimLocalRepositoryScanResult> }
+	>();
+	const scanLocalRepositoriesWithCache = (searchRootDirectoryPaths: string[]) => {
+		const key = searchRootDirectoryPaths.join("\u0000");
+		const cached = localRepositoryScanCache.get(key);
+		if (cached && now() - cached.scannedAtEpochMs < LOCAL_REPOSITORY_SCAN_CACHE_TTL_MS) return cached.result;
+		const result = scanLocalGitRepositoriesUnderDiscoveryRoots({ searchRootDirectoryPaths });
+		localRepositoryScanCache.set(key, { scannedAtEpochMs: now(), result });
+		result.catch(() => localRepositoryScanCache.delete(key));
+		return result;
+	};
+
+	const discoverUnregisteredLocalTargetRepositories = async (input: {
+		normalizedSourceOriginUrl: string | null;
+		sourceRepositoryDirectoryName: string;
+		registeredRepositoryPaths: string[];
+	}) => {
+		const roots = await resolvePeerTaskClaimLocalRepositoryDiscoveryRoots({
+			platform: deps.localRepositoryDiscoveryPlatform ?? process.platform,
+			homeDirectoryPath: deps.localRepositoryDiscoveryHomeDirectoryPath?.() ?? homedir(),
+			registeredProjectPaths: input.registeredRepositoryPaths,
+		});
+		const scan = await scanLocalRepositoriesWithCache(roots.searchRootDirectoryPaths);
+		const registeredRealPaths = new Set(
+			await Promise.all(input.registeredRepositoryPaths.map((path) => realpath(path).catch(() => path))),
+		);
+		const matches = matchDiscoveredRepositoriesAgainstSourceRepository({
+			repositories: scan.repositories.filter((repository) => !registeredRealPaths.has(repository.repositoryPath)),
+			normalizedSourceOriginUrl: input.normalizedSourceOriginUrl,
+			sourceRepositoryDirectoryName: input.sourceRepositoryDirectoryName,
+			normalizeRemoteUrl: normalizeRemoteUrlForMatching,
+		});
+		const candidates: PeerTaskClaimPreviewResponse["unregisteredLocalRepositoryCandidates"] = [];
+		const keptMatches: typeof matches = [];
+		// 每个候选要做一次显式登记预览（会逐个比对已登记项目的 git common dir）：只看排在前面的一小批。
+		for (const match of matches.slice(0, 20)) {
+			const registration = await previewExplicitProjectRegistration(match.repositoryPath).catch(() => null);
+			// 同一个仓库已经以别的路径登记（git common dir 相同）：再登记就是重复项目，已登记的那个已在候选里。
+			if (!registration || registration.registeredWorkspaceId || registration.sameRepositoryWorkspaceIds.length)
+				continue;
+			candidates.push({
+				repositoryPath: registration.path,
+				matchedBy: match.matchedBy,
+				previewFingerprint: registration.previewFingerprint,
+			});
+			keptMatches.push({ ...match, repositoryPath: registration.path });
+		}
+		return {
+			candidates,
+			selectedRepositoryPath: selectUniqueOriginMatchedRepository(keptMatches)?.repositoryPath ?? null,
+			searchedRootDirectoryPaths: roots.searchRootDirectoryPaths,
+			truncated: scan.truncated,
+			defaultCloneParentDirectoryPath: roots.defaultCloneParentDirectoryPath,
+		};
+	};
+
+	const resolveDefaultCloneTargetPath = async (
+		parentDirectoryPath: string | null,
+		repositoryDirectoryName: string,
+	): Promise<string | null> => {
+		if (!parentDirectoryPath || !repositoryDirectoryName) return null;
+		const candidate = join(parentDirectoryPath, repositoryDirectoryName);
+		return (await lstat(candidate).catch(() => null)) ? null : candidate;
+	};
+
+	// 发起时的目标项目：已登记的直接用；要登记的按「添加项目」同一条路径显式登记（或克隆后登记），失败就整体不发起。
+	// 重试安全：上次已经登记成功（应答丢了）时，这次预览会看到它已登记，直接用，不再登记第二次。
+	const resolveOrRegisterTargetWorkspaceForStart = async (
+		input: PeerTaskClaimStartRequest,
+		options: PeerTaskClaimStartOptions,
+	): Promise<{
+		workspaceId: string;
+		registration: NonNullable<PeerTaskClaimStartResponse["target"]>["registration"];
+	}> => {
+		if (input.targetWorkspaceId) return { workspaceId: input.targetWorkspaceId, registration: null };
+		const registration = input.targetProjectRegistration;
+		if (!registration) throw new PeerTaskClaimRequestError("没有指定目标项目。");
+		const register = options.registerTargetProject;
+		if (!register) throw new PeerTaskClaimRequestError("这个入口不能随认领登记项目；先在本机添加目标项目再认领。");
+		const callRegistrar = async (request: RuntimeProjectAddRequest) => {
+			const response = await register(request).catch((error: unknown) => {
+				throw new PeerTaskClaimRequestError(
+					`没能登记目标项目：${error instanceof Error ? error.message : String(error)}`,
+				);
+			});
+			if (!response.ok || !response.project)
+				throw new PeerTaskClaimRequestError(`没能登记目标项目：${response.error ?? "原因未知"}`);
+			return response.project.id;
+		};
+		if (registration.kind === "register_local_repository") {
+			const preview = await previewExplicitProjectRegistration(registration.repositoryPath).catch(
+				(error: unknown) => {
+					throw new PeerTaskClaimRequestError(
+						`读不了这个仓库：${error instanceof Error ? error.message : String(error)}`,
+					);
+				},
+			);
+			if (preview.registeredWorkspaceId) return { workspaceId: preview.registeredWorkspaceId, registration: null };
+			if (preview.sameRepositoryWorkspaceIds.length)
+				throw new PeerTaskClaimRequestError(
+					"这个仓库已经以另一个路径在本机登记过了（同一个 git 仓库）；请改选那个已登记的项目，避免重复登记。",
+				);
+			if (preview.previewFingerprint !== registration.previewFingerprint)
+				throw new PeerTaskClaimRequestError("这个仓库或本机的项目登记在预检之后变了，请重新预检后再认领。");
+			return {
+				workspaceId: await callRegistrar({
+					path: preview.path,
+					previewFingerprint: preview.previewFingerprint,
+					...(input.targetProjectRegistrationAuthorization
+						? { authorization: input.targetProjectRegistrationAuthorization }
+						: {}),
+				}),
+				registration: "registered_local_repository",
+			};
+		}
+		if (!isAbsolute(registration.targetPath) && !registration.targetPath.startsWith("~/"))
+			throw new PeerTaskClaimRequestError("克隆目标路径必须是绝对路径（或以 ~/ 开头）。");
+		const targetPath = resolveProjectInputPath(registration.targetPath, homedir());
+		if (await lstat(targetPath).catch(() => null)) {
+			const existing = await previewExplicitProjectRegistration(targetPath).catch(() => null);
+			// 上次克隆并登记成功、应答丢失后的重试：只有已登记的仓库确实就是要克隆的那个仓库才沿用。路径上碰巧是另一个
+			// 已登记项目（或它的子目录）时，绝不能把来源任务认领进去。
+			if (existing?.registeredWorkspaceId) {
+				if (await repositoryHasRemoteMatchingUrl(existing.path, registration.gitUrl))
+					return { workspaceId: existing.registeredWorkspaceId, registration: null };
+				throw new PeerTaskClaimRequestError(
+					`克隆目标路径 ${targetPath} 已经是本机另一个已登记项目（${existing.path}），它不是来源仓库；请换一个路径。`,
+				);
+			}
+			throw new PeerTaskClaimRequestError(
+				`克隆目标路径已存在：${targetPath}。如果它就是这个仓库，改选「登记这个仓库」；否则换一个路径。`,
+			);
+		}
+		return {
+			workspaceId: await callRegistrar({ gitUrl: registration.gitUrl, path: targetPath }),
+			registration: "cloned_and_registered",
+		};
+	};
+
+	// 发起前预检的一张卡为什么不能发起认领；能发起时返回 null。
+	const describeSourceTaskThatCannotStartClaim = (
+		task: PeerTaskReleasePreviewResponse["tasks"][number],
+		input: Pick<PeerTaskClaimStartRequest, "expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId">,
+	): PeerTaskClaimStartResponse["notStarted"][number] | null => {
+		if (!task.found || task.taskIncarnationCreatedAtEpochMs === null || task.blockers.length)
+			return {
+				taskId: task.taskId,
+				message: task.found ? "来源上的这张卡当前不能迁出。" : "来源上找不到这张卡。",
+				blockers: task.blockers,
+			};
+		const expectedIncarnation = input.expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId?.[task.taskId];
+		if (expectedIncarnation !== undefined && expectedIncarnation !== task.taskIncarnationCreatedAtEpochMs)
+			return {
+				taskId: task.taskId,
+				message: "来源上的这张卡已经换代（删除后任务号被复用），与预检时看到的不是同一张；请重新预检。",
+				blockers: [],
+			};
+		return null;
+	};
+
+	// 随认领登记或克隆目标项目之前的来源预检：克隆地址必须就是来源仓库的 origin（地址由界面提供，服务端不能照单全收）；
+	// 返回不能发起的卡。全部不能发起时调用方不登记、不克隆。登记成功后照常再按目标仓库预检一次（体量按增量算）。
+	const preflightSourceBeforeTargetProjectRegistration = async (
+		input: PeerTaskClaimStartRequest,
+		pending: string[],
+	): Promise<PeerTaskClaimStartResponse["notStarted"]> => {
+		const registration = input.targetProjectRegistration;
+		// 没指定目标：resolveOrRegisterTargetWorkspaceForStart 会给出原因。
+		if (!registration) return [];
+		const localRepositoryPath =
+			registration.kind === "register_local_repository" ? registration.repositoryPath : null;
+		const haves = localRepositoryPath ? await listTargetRepositoryHaveCommits(localRepositoryPath) : [];
+		const client = await clientFor(
+			input.sourcePeerInstanceId,
+			input.sourceWorkspaceId,
+			batchedSourceRequestTimeoutMs(pending.length),
+		);
+		const source = await client.taskPeerRelease.preview.query({
+			taskIds: pending,
+			prerequisiteHaveCommits: haves,
+		});
+		if (registration.kind === "clone_repository") {
+			const sourceOrigin = source.repository.originUrlWithoutCredentials;
+			if (
+				!sourceOrigin ||
+				normalizeRemoteUrlForMatching(sourceOrigin) !== normalizeRemoteUrlForMatching(registration.gitUrl)
+			)
+				throw new PeerTaskClaimRequestError(
+					"克隆地址与来源仓库的 origin 不一致：随认领只能克隆来源这张卡所在的仓库。",
+				);
+			downgradeEstimatedTransferSizeBlockersWithoutTargetRepository(source);
+		} else if (localRepositoryPath)
+			await appendCardOnlyBaseRefBlockersOfTargetRepository(source, localRepositoryPath);
+		return source.tasks.flatMap((task) => {
+			const entry = describeSourceTaskThatCannotStartClaim(task, input);
+			return entry ? [entry] : [];
+		});
+	};
+
+	// 只读：要随认领登记（或克隆到）的目标此刻是否已经是本机登记的项目（克隆目标还要确实是同一个仓库）。
+	const findAlreadyRegisteredTargetOfRegistration = async (
+		input: PeerTaskClaimStartRequest,
+	): Promise<PeerTaskClaimStartResponse["target"]> => {
+		const registration = input.targetProjectRegistration;
+		if (!registration) return null;
+		let registeredWorkspaceId: string | null = null;
+		if (registration.kind === "register_local_repository")
+			registeredWorkspaceId =
+				(await previewExplicitProjectRegistration(registration.repositoryPath).catch(() => null))
+					?.registeredWorkspaceId ?? null;
+		else if (isAbsolute(registration.targetPath) || registration.targetPath.startsWith("~/")) {
+			const existing = await previewExplicitProjectRegistration(
+				resolveProjectInputPath(registration.targetPath, homedir()),
+			).catch(() => null);
+			if (
+				existing?.registeredWorkspaceId &&
+				(await repositoryHasRemoteMatchingUrl(existing.path, registration.gitUrl))
+			)
+				registeredWorkspaceId = existing.registeredWorkspaceId;
+		}
+		const scope = registeredWorkspaceId
+			? await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(registeredWorkspaceId)
+			: null;
+		return scope ? { workspaceId: scope.workspaceId, workspacePath: scope.repoPath, registration: null } : null;
+	};
+
+	// 用户选的未登记仓库：确认它确实是一个 git 仓库、还没登记（登记了就该用已登记项目），只读。
+	const resolveUnregisteredTargetRepositoryPath = async (
+		repositoryPath: string,
+	): Promise<{ path: string; previewFingerprint: string }> => {
+		const registration = await previewExplicitProjectRegistration(repositoryPath).catch((error: unknown) => {
+			throw new PeerTaskClaimRequestError(
+				`读不了这个仓库：${error instanceof Error ? error.message : String(error)}`,
+			);
+		});
+		if (registration.registeredWorkspaceId)
+			throw new PeerTaskClaimRequestError("这个仓库已经在本机登记过了，请改选已登记的项目。");
+		if (registration.sameRepositoryWorkspaceIds.length)
+			throw new PeerTaskClaimRequestError(
+				"这个仓库已经以另一个路径在本机登记过了（同一个 git 仓库）；请改选那个已登记的项目，避免重复登记。",
+			);
+		return { path: registration.path, previewFingerprint: registration.previewFingerprint };
+	};
+
+	const preview = async (input: PeerTaskClaimPreviewRequest): Promise<PeerTaskClaimPreviewResponse> => {
 		await resolveSourcePeer(input.sourcePeerInstanceId);
 		const target = input.targetWorkspaceId
 			? await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(input.targetWorkspaceId)
 			: null;
 		if (input.targetWorkspaceId && !target) throw new PeerTaskClaimRequestError("目标项目没有在本机登记。");
-		const haves = target ? await listTargetRepositoryHaveCommits(target.repoPath) : [];
+		const unregisteredTargetRepository =
+			!target && input.targetUnregisteredRepositoryPath
+				? await resolveUnregisteredTargetRepositoryPath(input.targetUnregisteredRepositoryPath)
+				: null;
+		const unregisteredTargetRepositoryPath = unregisteredTargetRepository?.path ?? null;
+		const targetRepositoryPath = target?.repoPath ?? unregisteredTargetRepositoryPath;
+		const haves = targetRepositoryPath ? await listTargetRepositoryHaveCommits(targetRepositoryPath) : [];
 		const client = await clientFor(
 			input.sourcePeerInstanceId,
 			input.sourceWorkspaceId,
@@ -2286,12 +2728,15 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			taskIds: input.taskIds,
 			prerequisiteHaveCommits: haves,
 		});
-		if (target) await appendCardOnlyBaseRefBlockersOfTargetRepository(source, target.repoPath);
+		if (targetRepositoryPath) await appendCardOnlyBaseRefBlockersOfTargetRepository(source, targetRepositoryPath);
+		// 没有目标仓库时体量按完整历史估算：只可能是克隆，克隆后按本机已有的提交重新估算，这里不能据此挡住。
+		else downgradeEstimatedTransferSizeBlockersWithoutTargetRepository(source);
 		const candidates: PeerTaskClaimPreviewResponse["targetProjectCandidates"] = [];
 		const sourceOrigin = source.repository.originUrlWithoutCredentials
 			? normalizeRemoteUrlForMatching(source.repository.originUrlWithoutCredentials)
 			: null;
-		for (const entry of await listWorkspaceIndexEntries()) {
+		const registeredEntries = await listWorkspaceIndexEntries();
+		for (const entry of registeredEntries) {
 			const origin = await runGit(entry.repoPath, ["remote", "get-url", "origin"]);
 			if (sourceOrigin && origin.ok && normalizeRemoteUrlForMatching(origin.stdout) === sourceOrigin)
 				candidates.push({ workspaceId: entry.workspaceId, workspacePath: entry.repoPath, matchedBy: "origin_url" });
@@ -2302,7 +2747,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					matchedBy: "directory_name",
 				});
 		}
-		const runtimeConfig = await loadRuntimeConfig(target?.repoPath ?? candidates[0]?.workspacePath ?? process.cwd());
+		const runtimeConfig = await loadRuntimeConfig(
+			targetRepositoryPath ?? candidates[0]?.workspacePath ?? process.cwd(),
+		);
 		const existingOpenClaims: PeerTaskClaimPreviewResponse["existingOpenClaims"] = [];
 		for (const taskId of input.taskIds) {
 			const open = await findOpenClaimForSourceTask(input.sourcePeerInstanceId, input.sourceWorkspaceId, taskId);
@@ -2320,14 +2767,62 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				for (const session of task.sessions)
 					if (session.agentId === "codex" && session.expectedContinuation === "native_resume")
 						session.reason = `${session.reason} 注意：两端 Codex 版本不同（来源 ${codexCliVersions.source}，本机 ${codexCliVersions.target}），数据库结构不同时这个会话会 fallback 成全新会话；可以先把两端升到同一版本。`;
+		const discovery = await discoverUnregisteredLocalTargetRepositories({
+			normalizedSourceOriginUrl: sourceOrigin,
+			sourceRepositoryDirectoryName: source.repository.repositoryDirectoryName,
+			registeredRepositoryPaths: registeredEntries.map((entry) => entry.repoPath),
+		});
+		// 显式指定的未登记仓库总在候选里（带这次算的预览指纹）：扫描截断或缓存过期没扫到它时，界面的选择不该被清掉。
+		if (
+			unregisteredTargetRepository &&
+			!discovery.candidates.some((candidate) => candidate.repositoryPath === unregisteredTargetRepository.path)
+		)
+			discovery.candidates.push({
+				repositoryPath: unregisteredTargetRepository.path,
+				matchedBy:
+					source.repository.originUrlWithoutCredentials &&
+					(await repositoryHasRemoteMatchingUrl(
+						unregisteredTargetRepository.path,
+						source.repository.originUrlWithoutCredentials,
+					))
+						? "origin_url"
+						: "directory_name",
+				previewFingerprint: unregisteredTargetRepository.previewFingerprint,
+			});
+		const hasRegisteredOriginMatch = candidates.some((candidate) => candidate.matchedBy === "origin_url");
+		const hasUnregisteredOriginMatch = discovery.candidates.some((candidate) => candidate.matchedBy === "origin_url");
+		const cloneSuggestion =
+			source.repository.originUrlWithoutCredentials && !hasRegisteredOriginMatch && !hasUnregisteredOriginMatch
+				? {
+						gitUrl: source.repository.originUrlWithoutCredentials,
+						defaultTargetPath: await resolveDefaultCloneTargetPath(
+							discovery.defaultCloneParentDirectoryPath,
+							source.repository.repositoryDirectoryName,
+						),
+					}
+				: null;
+		// 只在唯一一个按 origin URL 匹配到的已登记候选时自动选中；只按目录名匹配到的可能是无关仓库，从不自动选，
+		// 也不妨碍唯一的同源候选被选中。
+		const registeredOriginMatches = candidates.filter((candidate) => candidate.matchedBy === "origin_url");
+		const selectedTargetWorkspaceId =
+			target?.workspaceId ??
+			(registeredOriginMatches.length === 1 ? (registeredOriginMatches[0]?.workspaceId ?? null) : null);
 		return {
 			source,
 			codexCliVersions: { ...codexCliVersions, differ: codexVersionsDiffer },
 			targetProjectCandidates: candidates,
-			// 只在唯一一个按 origin URL 匹配到的候选时自动选中；只按目录名匹配到的可能是无关仓库，必须显式指定。
-			selectedTargetWorkspaceId:
-				target?.workspaceId ??
-				(candidates.length === 1 && candidates[0]?.matchedBy === "origin_url" ? candidates[0].workspaceId : null),
+			selectedTargetWorkspaceId,
+			unregisteredLocalRepositoryCandidates: discovery.candidates,
+			// 已登记的同源候选优先：有就不替用户去登记一个新的。只按目录名对上的已登记项目不算数——本机找到的唯一同源
+			// 仓库比它可信。
+			selectedUnregisteredLocalRepositoryPath:
+				unregisteredTargetRepositoryPath ??
+				(!target && registeredOriginMatches.length === 0 ? discovery.selectedRepositoryPath : null),
+			cloneSuggestion,
+			localRepositoryDiscovery: {
+				searchedRootDirectoryPaths: discovery.searchedRootDirectoryPaths,
+				truncated: discovery.truncated,
+			},
 			targetDefaultTaskAgentPermissionMode: resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
 				runtimeConfig.agentAutonomousModeEnabled,
 			),
@@ -2341,10 +2836,11 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	const start = async (
 		input: PeerTaskClaimStartRequest,
 		initiator: PeerTaskClaimStartInitiator,
+		options: PeerTaskClaimStartOptions = {},
 	): Promise<PeerTaskClaimStartResponse> => {
 		const key = `${input.sourcePeerInstanceId}\u0000${input.sourceWorkspaceId}`;
 		const previous = startChainBySourceWorkspace.get(key) ?? Promise.resolve();
-		const run = previous.catch(() => undefined).then(() => startSerially(input, initiator));
+		const run = previous.catch(() => undefined).then(() => startSerially(input, initiator, options));
 		startChainBySourceWorkspace.set(key, run);
 		try {
 			return await run;
@@ -2356,13 +2852,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	const startSerially = async (
 		input: PeerTaskClaimStartRequest,
 		{ claimInitiator, ledgerActorEnvelope }: PeerTaskClaimStartInitiator,
+		options: PeerTaskClaimStartOptions,
 	): Promise<PeerTaskClaimStartResponse> => {
 		const peer = await resolveSourcePeer(input.sourcePeerInstanceId);
-		const target = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(input.targetWorkspaceId);
-		if (!target)
-			throw new PeerTaskClaimRequestError(
-				"目标项目没有在本机登记。先按显式登记流程登记（或克隆后登记）目标项目，再认领。",
-			);
 		if (input.keepSourceAgentPermissionMode && !input.agentPermissionModeAuthorization)
 			throw new PeerTaskClaimRequestError(
 				"保留来源卡更宽的权限档位需要本机用户明确授权：请附上授权原话与来源（--authorization-user-quote / --authorization-source-reference）。",
@@ -2377,6 +2869,33 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				startJob(open.claimId);
 			} else pending.push(taskId);
 		}
+		// 要随认领登记（或克隆）目标项目时，先确认有可发起的卡、克隆的就是来源仓库，再登记：认领发起不了，
+		// 项目也不该已经登记或克隆好了。
+		if (!input.targetWorkspaceId) {
+			if (!pending.length) {
+				const reusedTarget = claims[0]?.record.target;
+				return { target: reusedTarget ? { ...reusedTarget, registration: null } : null, claims, notStarted };
+			}
+			const preflightNotStarted = await preflightSourceBeforeTargetProjectRegistration(input, pending);
+			if (preflightNotStarted.length === pending.length)
+				return {
+					// 不登记、不克隆；目标本来就已登记（例如重放上次成功的请求）时照样报出来。
+					target: await findAlreadyRegisteredTargetOfRegistration(input),
+					claims,
+					notStarted: [...notStarted, ...preflightNotStarted],
+				};
+		}
+		const resolvedTarget = await resolveOrRegisterTargetWorkspaceForStart(input, options);
+		const target = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(resolvedTarget.workspaceId);
+		if (!target)
+			throw new PeerTaskClaimRequestError(
+				"目标项目没有在本机登记。先按显式登记流程登记（或克隆后登记）目标项目，再认领。",
+			);
+		const targetSummary: PeerTaskClaimStartResponse["target"] = {
+			workspaceId: target.workspaceId,
+			workspacePath: target.repoPath,
+			registration: resolvedTarget.registration,
+		};
 		if (pending.length) {
 			// 代次与标题在预检时自动绑定：认领的是此刻看到的这一代卡。来源逐张检查 Git 工作状态，批越大越慢：时限按卡数放宽。
 			const client = await clientFor(
@@ -2401,21 +2920,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			// 中途写盘或分配任务号失败时，已经落盘的认领照样交给作业（否则要等下次发起或 runtime 重启才会推进）。
 			try {
 				for (const task of sourcePreview.tasks) {
-					if (!task.found || task.taskIncarnationCreatedAtEpochMs === null || task.blockers.length) {
-						notStarted.push({
-							taskId: task.taskId,
-							message: task.found ? "来源上的这张卡当前不能迁出。" : "来源上找不到这张卡。",
-							blockers: task.blockers,
-						});
-						continue;
-					}
-					const expectedIncarnation = input.expectedSourceTaskIncarnationCreatedAtEpochMsByTaskId?.[task.taskId];
-					if (expectedIncarnation !== undefined && expectedIncarnation !== task.taskIncarnationCreatedAtEpochMs) {
-						notStarted.push({
-							taskId: task.taskId,
-							message: "来源上的这张卡已经换代（删除后任务号被复用），与预检时看到的不是同一张；请重新预检。",
-							blockers: [],
-						});
+					const notStartedEntry = describeSourceTaskThatCannotStartClaim(task, input);
+					if (notStartedEntry || task.taskIncarnationCreatedAtEpochMs === null) {
+						if (notStartedEntry) notStarted.push(notStartedEntry);
 						continue;
 					}
 					const board = await loadWorkspaceBoardById(target.workspaceId);
@@ -2499,7 +3006,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		}
 		// 应答给出最新的记录（批量受理可能已经把某张写成被拒）。
 		for (const claim of claims) claim.record = (await readPeerTaskClaimRecord(claim.claimId)) ?? claim.record;
-		return { claims, notStarted };
+		return { target: targetSummary, claims, notStarted };
 	};
 
 	// 一批认领的受理一次发完：应答逐条写回各自记录，作业从 awaiting_source_freeze 接着做（被拒的直接结束）。
