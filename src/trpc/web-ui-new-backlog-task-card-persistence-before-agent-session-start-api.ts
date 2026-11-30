@@ -4,6 +4,7 @@ import type {
 	RuntimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStartRequest,
 	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
+import type { TaskCreationRecord } from "../core/task-creation-record-contract";
 import type {
 	KanbanActorResolutionLookups,
 	KanbanRequestOriginActorEvidence,
@@ -41,6 +42,7 @@ export async function persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessi
 	workspaceScope: RuntimeTrpcWorkspaceScope,
 	request: RuntimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStartRequest,
 	kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+	taskCreationRecordsByTaskId?: ReadonlyMap<string, TaskCreationRecord>,
 ): Promise<RuntimeWorkspaceStateResponse> {
 	// 行动者解析与整板保存一致：页面 nonce 先解析为「来自页面」，再由逐卡标注细化成用户手势 / 浏览器自动流转。
 	const taskMutationIntentWithResolvedActor = {
@@ -49,6 +51,7 @@ export async function persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessi
 			kanbanRequestOriginActorEvidence,
 			kanbanActorResolutionLookups: deps.kanbanActorResolutionLookups,
 		})),
+		taskCreationRecordsByTaskId,
 		webUiBoardMutationInitiatorAnnotationsForTaskMutationEventCapture:
 			request.newBacklogTaskCardsCreatedFromWebUi.map((card) => ({
 				taskId: card.id,

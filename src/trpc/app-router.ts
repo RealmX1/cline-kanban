@@ -45,6 +45,7 @@ import type {
 	RuntimeContinueConnectionRetrySessionsResponse,
 	RuntimeConversationSessionTurnProjectionRequest,
 	RuntimeConversationSessionTurnProjectionResponse,
+	RuntimeCreationResolvedSettings,
 	RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse,
 	RuntimeDebugResetAllStateResponse,
 	RuntimeDeferredRestorationHarnessNotificationsRequest,
@@ -1290,6 +1291,7 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStartRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+			resolvedStartupSettings?: RuntimeCreationResolvedSettings,
 		) => Promise<RuntimeWorkspaceStateResponse>;
 		// dd2db 1a.2b：`kanban task create` 的落盘入口（见 api-contract 的 runtimeKanbanCliTaskBoardMutationRequestSchema）。
 		// 其余 CLI 写动词已收编进 taskCardActionApi。
@@ -2212,7 +2214,11 @@ const runtimeApplicationIndependentTaskCreationProcedureRouter = t.router({
 		.output(independentTaskCreationDraftSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.independentTaskCreationApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.independentTaskCreationApi.saveDraft(ctx.workspaceScope, input);
+			return ctx.independentTaskCreationApi.saveDraft(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
 		}),
 	generate: workspaceProcedure
 		.input(z.object({ requestId: z.string().uuid(), allowIncompleteContext: z.boolean().optional() }))
@@ -3725,7 +3731,11 @@ const runtimeApplicationWorkUnitProcedureRouter = t.router({
 		.input(getTaskCreationOriginRequestSchema)
 		.output(getTaskCreationOriginResponseSchema)
 		.query(async ({ ctx, input }) => {
-			return await ctx.workUnitRelationReadApi.getTaskCreationOrigin(ctx.workspaceScope, input);
+			return await ctx.workUnitRelationReadApi.getTaskCreationOrigin(ctx.workspaceScope, {
+				...input,
+				includeSourceRequest:
+					!ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin && input.includeSourceRequest,
+			});
 		}),
 	setRecordedRelationPresentationMutePreference: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(setRecordedRelationPresentationMutePreferenceRequestSchema)

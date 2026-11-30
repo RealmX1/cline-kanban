@@ -57,7 +57,7 @@ import { readDeclaredActingWorkUnitOnOtherKanbanInstanceOfLedgerEvent } from "./
 // 不写账本、不落盘；runtime 在内存里持有状态并按游标增量追上（见 ...-catch-up-against-ledger-worker.ts）。
 // 投影规则改了就升版本号，持有方据此从头重放——账本只追加，所以重放的结果与「当初就按新规则投影」完全一致。
 // 7（10d58）：跨实例建卡的来源关系（所属实例按来访实例自述、发起方按反向确认事件）与认领导入的创始来源。
-export const RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION = 7;
+export const RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION = 8;
 
 const MOST_RECENT_PROJECTED_FROM_EVENT_IDS_RETAINED_PER_RECORDED_RELATION = 10;
 

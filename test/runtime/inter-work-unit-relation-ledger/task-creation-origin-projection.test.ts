@@ -975,6 +975,6 @@ describe("另一实例上的工作单元引用", () => {
 	});
 
 	it("投影表版本为 7（10d58）", () => {
-		expect(RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION).toBe(7);
+		expect(RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION).toBe(8);
 	});
 });

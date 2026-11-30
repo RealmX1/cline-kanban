@@ -796,9 +796,21 @@ export const runtimeCreationSettingSourceSchema = z.enum([
 	"codex_profile",
 	"session_role_constraint",
 	"creator_session_agent",
+	"creator_session_model",
+	"unknown",
 ]);
 const creationResolvedSetting = <TValue extends z.ZodType>(value: TValue) =>
 	z.object({ value, source: runtimeCreationSettingSourceSchema });
+const creationRepositorySettingSourceSchema = z.union([
+	runtimeCreationSettingSourceSchema,
+	z.enum([
+		"explicit_flag",
+		"remembered_project_selection",
+		"derived_from_repository_git_state",
+		"derived_from_prompt",
+		"derived_from_invocation_context",
+	]),
+]);
 export const runtimeCreationResolvedSettingsSchema = z.object({
 	effectiveAgentId: creationResolvedSetting(runtimeAgentIdSchema),
 	startInPlanMode: creationResolvedSetting(z.boolean()),
@@ -809,6 +821,10 @@ export const runtimeCreationResolvedSettingsSchema = z.object({
 	roleReadOnlyConstraint: creationResolvedSetting(z.boolean()),
 	modelId: creationResolvedSetting(z.string().nullable()),
 	sessionTransport: creationResolvedSetting(runtimeAgentSessionTransportSchema),
+	baseRef: z.object({ value: z.string(), source: creationRepositorySettingSourceSchema }).optional(),
+	worktreeMode: z
+		.object({ value: runtimeTaskWorktreeModeSchema, source: creationRepositorySettingSourceSchema })
+		.optional(),
 });
 export type RuntimeCreationResolvedSettings = z.infer<typeof runtimeCreationResolvedSettingsSchema>;
 
@@ -1970,6 +1986,7 @@ export type RuntimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionS
 // CLI 已在本进程解析完 effective settings（含 --expect-resolved-settings-fingerprint 校验）之后的建卡字段。
 // task id 由 runtime 在 board 锁内分配。
 export const runtimeKanbanCliBacklogTaskCardFieldValuesResolvedByKanbanCliSchema = z.object({
+	resolvedStartupSettings: runtimeCreationResolvedSettingsSchema.optional(),
 	terminalAgentModelOverrideSettings: runtimeTaskTerminalAgentModelOverrideSettingsSchema.optional(),
 	title: z.string().optional(),
 	taskDescription: z.string().trim().max(4000).optional(),

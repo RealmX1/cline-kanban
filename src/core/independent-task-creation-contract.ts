@@ -32,6 +32,7 @@ export const independentTaskCreationDraftRequestSchema = z.object({
 export const independentTaskCreationDraftEditSchema = z.object({
 	requestId: z.string().uuid(),
 	userTaskDescription: z.string(),
+	userTaskDescriptionWasEditedByUser: z.boolean().optional(),
 	title: z.string().max(80),
 	initialPrompt: z.string(),
 	titleWasEditedByUser: z.boolean(),

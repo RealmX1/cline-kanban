@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { RuntimeConfigState } from "../config/runtime-config";
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "../core/api-contract";
 import { runtimeAgentIdSchema } from "../core/api-contract";
+import { resolveCreationStartupSettings } from "../core/creation-startup-settings";
 import type { KanbanBoardCardWorkUnitQualifiedReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { TaskAssistanceModelProviderRoutingSettings } from "../core/task-assistance-model-provider-routing-contract";
 import { addTaskToColumn } from "../core/task-board-mutations";
@@ -28,6 +29,7 @@ import {
 	buildTaskMutationIntentForKanbanRuntimeSystemComponent,
 } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { mutateWorkspaceState } from "../state/workspace-state";
+import { readStaticallyKnownCreationAgentDefaultModelId } from "../terminal/creation-agent-default-model";
 import type { RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
 import type { RuntimeTaskIndexingSupportReferenceAssertionWritePort } from "../trpc/work-unit-relation-assertion-write-api";
 import { appendTaskCommentThroughRuntimeBoardMutation } from "./append-task-comment-to-latest-task-card";
@@ -132,12 +134,13 @@ export function createTaskIndexingSupportRuntimeService(deps: TaskIndexingSuppor
 				},
 				createBacklogTask: async ({ taskReference }) => {
 					const config = await deps.loadScopedRuntimeConfig(scope);
+					const intent = systemIntent("task_indexing_support_incoming_work_item_backlog_task_created", {
+						onBehalfOfInitiatingWorkUnit: item.source_task ?? null,
+					});
 					const result = await mutateWorkspaceState(
 						scope.workspacePath,
 						// 按来源任务的请求代建：创始来源的派生来源就是它。
-						systemIntent("task_indexing_support_incoming_work_item_backlog_task_created", {
-							onBehalfOfInitiatingWorkUnit: item.source_task ?? null,
-						}),
+						intent,
 						(state) => {
 							const existing = state.board.columns
 								.flatMap((column) => column.cards)
@@ -153,10 +156,41 @@ export function createTaskIndexingSupportRuntimeService(deps: TaskIndexingSuppor
 									config.userInterfacePreferencesSharedAcrossBrowserOrigins
 										.mostRecentlyUsedTaskCreateBaseRefByProjectId[scope.workspaceId],
 								repository: state.git,
-							}).baseRef;
+							});
 							const agentId: RuntimeAgentId | undefined = item.creation_settings.agent_id
 								? runtimeAgentIdSchema.parse(item.creation_settings.agent_id)
 								: undefined;
+							const effectiveAgentId = agentId ?? config.selectedAgentId;
+							const defaultModelId = readStaticallyKnownCreationAgentDefaultModelId(effectiveAgentId);
+							const startInPlanMode =
+								item.creation_settings.start_in_plan_mode ?? config.newTaskStartInPlanModeByDefault;
+							intent.taskCreationRecord = {
+								resolvedStartupSettings: {
+									...resolveCreationStartupSettings({
+										agentId: effectiveAgentId,
+										agentSelectionSource: agentId ? "explicit_request" : "workspace_config_default",
+										startInPlanMode,
+										startInPlanModeSelectionSource:
+											item.creation_settings.start_in_plan_mode === undefined
+												? "workspace_config_default"
+												: "explicit_request",
+										defaultModelId,
+										modelSelectionSource: defaultModelId === null ? "unknown" : undefined,
+										defaultSessionTransport:
+											effectiveAgentId === "omp" ? config.ompAgentSessionTransportForNewTasks : undefined,
+									}),
+									baseRef: {
+										value: baseRef.baseRef,
+										source:
+											baseRef.provenance === "explicitly_requested"
+												? "explicit_request"
+												: baseRef.provenance === "remembered_project_selection"
+													? "remembered_project_selection"
+													: "derived_from_repository_git_state",
+									},
+									worktreeMode: { value: "branch", source: "built_in_default" },
+								},
+							};
 							const created = addTaskToColumn(
 								state.board,
 								"backlog",
@@ -164,9 +198,8 @@ export function createTaskIndexingSupportRuntimeService(deps: TaskIndexingSuppor
 									taskId: taskReference.taskId,
 									title: item.title,
 									prompt: item.prompt,
-									baseRef,
-									startInPlanMode:
-										item.creation_settings.start_in_plan_mode ?? config.newTaskStartInPlanModeByDefault,
+									baseRef: baseRef.baseRef,
+									startInPlanMode,
 									autoReviewEnabled: false,
 									agentId,
 									workspaceDefaultAgentIdForNewTasks: config.selectedAgentId,

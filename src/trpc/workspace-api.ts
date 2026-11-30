@@ -1,6 +1,7 @@
 import { TRPCError } from "@trpc/server";
 import type { RuntimeConfigState } from "../config/runtime-config";
 import type {
+	RuntimeBoardCard,
 	RuntimeBoardData,
 	RuntimeGitCheckoutResponse,
 	RuntimeGitDiscardResponse,
@@ -19,10 +20,13 @@ import {
 	parseWorktreeDeleteRequest,
 	parseWorktreeEnsureRequest,
 } from "../core/api-validation";
+import { resolveCreationStartupSettings } from "../core/creation-startup-settings";
 import { resolveSessionFacets } from "../core/session-activity";
 import { addTaskToColumn } from "../core/task-board-mutations";
 import { resolveTaskCreateBaseRef } from "../core/task-create-base-ref-resolution";
+import type { TaskCreationRecord } from "../core/task-creation-record-contract";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import {
 	measureTaskSessionStartupPhase,
 	recordTaskSessionStartDiagnostic,
@@ -55,7 +59,9 @@ import {
 	writeTaskClosureOperation,
 } from "../task-closure/task-closure-operation-store";
 import { assertTaskWorktreeCleanupHasCurrentVerifiedArchive } from "../task-closure/task-worktree-verified-archive-cleanup-guard";
+import { describeWebTaskCreationSettings } from "../task-editor-creation/resolve-web-task-creation-settings";
 import { recordTaskIncidentEvents } from "../task-incident-event-archive/task-incident-event-recording";
+import { readStaticallyKnownCreationAgentDefaultModelId } from "../terminal/creation-agent-default-model";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import {
 	createEmptyWorkspaceChangesResponse,
@@ -86,7 +92,7 @@ import {
 	TASK_WORKTREE_SETUP_IN_PROGRESS_ERROR_MESSAGE_PREFIX,
 } from "../workspace/task-worktree";
 import { deleteAllTaskTurnCheckpointRefs } from "../workspace/turn-checkpoints";
-import type { RuntimeTrpcContext } from "./app-router";
+import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router";
 import { applyKanbanCliTaskBoardMutation } from "./kanban-cli-task-board-mutation-api";
 import { persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart } from "./web-ui-new-backlog-task-card-persistence-before-agent-session-start-api";
 
@@ -313,6 +319,28 @@ function isTaskWorktreeMissingOrStillSettingUpError(error: unknown): boolean {
 }
 
 export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): RuntimeTrpcContext["workspaceApi"] {
+	async function readWebTaskCreationRecords(
+		scope: RuntimeTrpcWorkspaceScope,
+		cards: RuntimeBoardCard[],
+	): Promise<Map<string, TaskCreationRecord> | undefined> {
+		if (cards.length === 0) return undefined;
+		try {
+			const config = await deps.loadScopedRuntimeConfig(scope);
+			if (!config) return undefined;
+			const records = new Map<string, TaskCreationRecord>();
+			for (const card of cards) {
+				if (!records.has(card.id)) {
+					records.set(card.id, { resolvedStartupSettings: describeWebTaskCreationSettings(card, config) });
+				}
+			}
+			return records;
+		} catch (error) {
+			reportSuppressedFailure("workspace-api.read-web-task-creation-settings", error, {
+				workspaceId: scope.workspaceId,
+			});
+			return undefined;
+		}
+	}
 	return {
 		loadGitSummary: async (workspaceScope, input) => {
 			try {
@@ -698,9 +726,18 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				// 偶发漏清一条孤儿草稿——不丢任何用户内容，而浏览器侧的删除 handler 本来也会各自清一次，
 				// 这里是给「不经那个 handler 的写入」兜底。
 				const boardBeforeSave = await readBoardBeforeSaveForOrphanedDraftCleanup(workspaceScope.workspaceId);
+				const persistedIncarnations = new Map(
+					boardBeforeSave?.columns.flatMap(({ cards }) =>
+						cards.map(({ id, createdAt }) => [id, createdAt] as const),
+					),
+				);
+				const newCards = input.board.columns.flatMap(({ cards }) =>
+					cards.filter((card) => persistedIncarnations.get(card.id) !== card.createdAt),
+				);
+				const taskCreationRecordsByTaskId = await readWebTaskCreationRecords(workspaceScope, newCards);
 				const response = await saveWorkspaceState(
 					workspaceScope.workspacePath,
-					taskMutationIntentWithResolvedActor,
+					{ ...taskMutationIntentWithResolvedActor, taskCreationRecordsByTaskId },
 					input,
 				);
 				await discardTaskEditDraftsForTasksRemovedFromSavedBoard(
@@ -746,6 +783,24 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				kanbanRequestOriginActorEvidence,
 				kanbanActorResolutionLookups: deps.kanbanActorResolutionLookups,
 			});
+			const defaultModelId = readStaticallyKnownCreationAgentDefaultModelId(runtimeConfig.selectedAgentId);
+			resolvedTaskMutationIntent.taskCreationRecord = {
+				resolvedStartupSettings: {
+					...resolveCreationStartupSettings({
+						agentId: runtimeConfig.selectedAgentId,
+						agentSelectionSource: "workspace_config_default",
+						startInPlanMode: runtimeConfig.newTaskStartInPlanModeByDefault,
+						startInPlanModeSelectionSource: "workspace_config_default",
+						defaultModelId,
+						modelSelectionSource: defaultModelId === null ? "unknown" : undefined,
+						defaultSessionTransport:
+							runtimeConfig.selectedAgentId === "omp"
+								? runtimeConfig.ompAgentSessionTransportForNewTasks
+								: undefined,
+					}),
+					worktreeMode: { value: "branch", source: "built_in_default" },
+				},
+			};
 			// Reuses the exact `kanban task create` core pipeline: atomic locked
 			// load→mutate→save via mutateWorkspaceState + the pure addTaskToColumn. baseRef is
 			// resolved server-side from the workspace's git state (same rule as the CLI).
@@ -779,16 +834,26 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				workspaceScope.workspacePath,
 				taskMutationIntentWithResolvedActor,
 				(state) => {
-					const resolvedBaseRef = resolveTaskCreateBaseRef({
+					const baseRefResolution = resolveTaskCreateBaseRef({
 						rememberedBaseRefForProject,
 						repository: state.git,
-					}).baseRef;
+					});
+					const resolvedBaseRef = baseRefResolution.baseRef;
 					if (!resolvedBaseRef) {
 						throw new TRPCError({
 							code: "BAD_REQUEST",
 							message: "Could not determine task base branch for this workspace.",
 						});
 					}
+					const recordedSettings = taskMutationIntentWithResolvedActor.taskCreationRecord?.resolvedStartupSettings;
+					if (recordedSettings)
+						recordedSettings.baseRef = {
+							value: resolvedBaseRef,
+							source:
+								baseRefResolution.provenance === "remembered_project_selection"
+									? "remembered_project_selection"
+									: "derived_from_repository_git_state",
+						};
 					const result = addTaskToColumn(
 						state.board,
 						"backlog",
@@ -826,7 +891,13 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 			workspaceScope,
 			input,
 			kanbanRequestOriginActorEvidence,
+			resolvedStartupSettings,
 		) => {
+			const cards = input.newBacklogTaskCardsCreatedFromWebUi;
+			const recordsByTaskId =
+				resolvedStartupSettings && cards.length === 1
+					? new Map([[cards[0].id, { resolvedStartupSettings }]])
+					: await readWebTaskCreationRecords(workspaceScope, cards);
 			return await persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart(
 				{
 					broadcastRuntimeWorkspaceStateUpdated: deps.broadcastRuntimeWorkspaceStateUpdated,
@@ -836,6 +907,7 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				workspaceScope,
 				input,
 				kanbanRequestOriginActorEvidence,
+				recordsByTaskId,
 			);
 		},
 		applyKanbanCliTaskBoardMutation: async (
@@ -849,6 +921,9 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 					broadcastRuntimeWorkspaceStateUpdated: deps.broadcastRuntimeWorkspaceStateUpdated,
 					broadcastRuntimeProjectsUpdated: deps.broadcastRuntimeProjectsUpdated,
 					kanbanActorResolutionLookups: deps.kanbanActorResolutionLookups,
+					findSession: (workspaceId, sessionId) =>
+						deps.listProjectRuntimeSessionSummaries(workspaceId).find(({ taskId }) => taskId === sessionId) ??
+						null,
 				},
 				workspaceScope,
 				input,

@@ -2,7 +2,7 @@
 
 每张卡都能回答「从哪来」：谁建的、在哪台 Kanban 实例上建的、派生自哪个工作单元的哪条会话，以及后来从哪里迁过来。本机建卡与跨设备建卡都能在任务元数据和任务关系里关联回原来的来源（10d58）。
 
-唯一的真相源是工作单元间关系账本（`docs/context-inter-work-unit-relation-modeling-overhaul.md`）。创始来源是读时推出的读模型，不落盘、不加卡片字段、不可编辑，也不要求任何人补填。推不出来就如实说「未记录」或「暂不可读」，绝不猜。
+唯一的真相源是工作单元间关系账本（`docs/context-inter-work-unit-relation-modeling-overhaul.md`）。创始来源从建卡事件和关系读时推导，按可取得的证据显示。服务端随建卡事件自动留存已解析的启动设置和已定位的输入引用，原文仅在所属实例显式查询时返回。缺少记录时显示「未记录」或「暂不可读」。详见[正文结构与创建记录](task-initial-prompt-structured-markup.md)。
 
 ## 维度
 
@@ -96,7 +96,7 @@ B 在本次改动之前发起的跨实例建卡，B 侧没有反向记录。
 
 ## 投影版本
 
-`RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION` 由 6 升到 7。版本号只决定从头重放（3484 实测冷启动约 0.6s），没有持久缓存要迁移。之后再改投影规则继续递增；与 ad16b 的约定是谁后合入谁取下一个号。
+`RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION` 原创始来源实现由 6 升到 7，增加建卡快照后升到 8。版本号只决定从头重放（3484 实测冷启动约 0.6s），没有持久缓存要迁移。之后再改投影规则继续递增；与 ad16b 的约定是谁后合入谁取下一个号。
 
 ## 展示面
 

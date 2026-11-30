@@ -56,13 +56,19 @@ async function readOmpDefaultModelWithoutStartingModelTurn(workingDirectory: str
 	}
 }
 
+// 仅为建卡留档时使用已知静态值，避免为查模型阻塞写盘或启动额外进程。
+export function readStaticallyKnownCreationAgentDefaultModelId(agentId: RuntimeAgentId): string | null {
+	return agentId === "claude" ? "default" : null;
+}
+
 // 读取创建时的 Agent 默认配置，不探测或继承来源会话的临时模型。
 export async function readCreationAgentDefaultModel(
 	agentId: RuntimeAgentId,
 	workingDirectory: string,
 	explicitModelId?: string,
 ): Promise<{ modelId: string | null }> {
-	if (agentId === "claude") return { modelId: explicitModelId ?? "default" };
+	if (agentId === "claude")
+		return { modelId: explicitModelId ?? readStaticallyKnownCreationAgentDefaultModelId(agentId) };
 	// Codex 的原生 profile、项目层和启动参数共同决定模型，建卡时只物化明确的模型选择。
 	if (agentId === "codex") return { modelId: explicitModelId ?? null };
 

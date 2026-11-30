@@ -1,10 +1,11 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { TRPCError } from "@trpc/server";
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { RuntimeBoardCard, RuntimeBoardData } from "../../src/core/api-contract";
+import { resolveCreationStartupSettings } from "../../src/core/creation-startup-settings";
 import { decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue } from "../../src/core/kanban-cli-invocation-environment-actor-claims";
 import {
 	activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture,
@@ -93,13 +94,86 @@ describe("recorded inter-work-unit relation neighborhood read through the runtim
 			});
 			try {
 				await activatedLiveCapture.eagerBoardStateBaselineEstablishmentForEveryIndexedWorkspaceCompletion;
-				await mutateWorkspaceState(repositoryPath, intentActedByParentCard(workspaceId), (state) => ({
+				const sourceRequest = {
+					kind: "codex_native_turn_input" as const,
+					sourceReference: "codex:source-session:turn-1:input-1",
+					text: "Use the deployment skill by itself.",
+				};
+				const transcriptPath = join(gitFixture.isolatedHomeDirectoryPath, "source-session.jsonl");
+				const event = (timestamp: number, item: Record<string, unknown>) => ({
+					type: "event_msg",
+					timestamp: new Date(timestamp).toISOString(),
+					payload: { type: "item_completed", thread_id: "source-session", turn_id: "turn-1", item },
+				});
+				const prefix = `${[
+					{ type: "session_meta", payload: { id: "source-session", source: "cli" } },
+					event(1_000, {
+						type: "UserMessage",
+						id: "input-1",
+						content: [{ type: "input_text", text: sourceRequest.text }],
+					}),
+				]
+					.map((entry) => JSON.stringify(entry))
+					.join("\n")}\n`;
+				const codexSource = {
+					nativeSessionId: "source-session",
+					transcriptPath,
+					toolCallId: "create-tool-call",
+					byteOffset: Buffer.byteLength(prefix),
+					observedAtMs: 2_000,
+				};
+				const resolvedStartupSettings = resolveCreationStartupSettings({
+					agentId: "codex",
+					startInPlanMode: false,
+				});
+				const intent = {
+					...intentActedByParentCard(workspaceId),
+					taskCreationRecord: { codexSource, resolvedStartupSettings },
+				};
+				await mutateWorkspaceState(repositoryPath, intent, (state) => ({
 					board: boardWithBacklogCards([
 						createCard("c0001", "Implement the child slice", 2_000),
 						...(state.board.columns[0]?.cards ?? []),
 					]),
 					value: null,
 				}));
+				const scope = { workspaceId, workspacePath: repoPath };
+				const ordinaryOrigin = await workUnitRelationReadApi.getTaskCreationOrigin(scope, { taskId: "c0001" });
+				expect(ordinaryOrigin.taskCreationOrigin).toMatchObject({
+					resolvedStartupSettings,
+					sourceRequestReference: {
+						kind: "codex_native_tool_call",
+						sourceReference: expect.stringMatching(/^codex-tool:/u),
+					},
+				});
+				expect(JSON.stringify(ordinaryOrigin)).not.toContain(sourceRequest.text);
+				expect(JSON.stringify(ordinaryOrigin)).not.toContain(transcriptPath);
+				writeFileSync(
+					transcriptPath,
+					prefix +
+						JSON.stringify(
+							event(2_100, {
+								type: "CommandExecution",
+								id: codexSource.toolCallId,
+								duration: { secs: 0, nanos: 200_000_000 },
+							}),
+						) +
+						"\n",
+				);
+				await expect(
+					workUnitRelationReadApi.getTaskCreationOrigin(scope, {
+						taskId: "c0001",
+						taskIncarnationCreatedAtEpochMs: 2_000,
+						includeSourceRequest: true,
+					}),
+				).resolves.toMatchObject({ sourceRequest });
+				await expect(
+					workUnitRelationReadApi.getTaskCreationOrigin(scope, {
+						taskId: "c0001",
+						taskIncarnationCreatedAtEpochMs: 2_001,
+						includeSourceRequest: true,
+					}),
+				).resolves.toMatchObject({ sourceRequest: null });
 
 				const childNeighborhood = await workUnitRelationReadApi.getRelationNeighborhoodSummary({
 					workUnit: { workUnitSelectorKind: "kanban_board_card_by_bare_task_id", bareTaskId: "c0001" },

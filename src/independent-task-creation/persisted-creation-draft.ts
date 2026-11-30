@@ -9,6 +9,7 @@ import { getRuntimeHomePath } from "../state/runtime-home-path";
 
 export const persistedIndependentTaskCreationDraftSchema = z.object({
 	draft: independentTaskCreationDraftSchema,
+	userTaskDescriptionFromForm: z.string().optional(),
 	sourceSummary: runtimeTaskSessionSummarySchema.nullable(),
 	sourceTaskIncarnationCreatedAtEpochMs: z.number().nullable().default(null),
 	contextBeforeSideSession: z.string(),
