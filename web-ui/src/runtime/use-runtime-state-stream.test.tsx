@@ -80,17 +80,49 @@ class MockRuntimeStateWebSocket {
 function RuntimeStateStreamHarness({
 	onSnapshot,
 	onTaskSessionSummaries,
+	requestedWorkspaceId = null,
 }: {
 	onSnapshot: (snapshot: UseRuntimeStateStreamResult) => void;
 	onTaskSessionSummaries?: StreamedTaskSessionSummariesApplier;
+	requestedWorkspaceId?: string | null;
 }): null {
-	const snapshot = useRuntimeStateStream(null, onTaskSessionSummaries);
+	const snapshot = useRuntimeStateStream(requestedWorkspaceId, onTaskSessionSummaries);
 
 	useEffect(() => {
 		onSnapshot(snapshot);
 	}, [onSnapshot, snapshot]);
 
 	return null;
+}
+
+const emptyRuntimeSnapshot = {
+	type: "state_snapshot_v2",
+	runtimeGenerationId: "00000000-0000-4000-8000-000000000001",
+	workspaceId: null,
+	sequenceNumber: 1,
+	snapshot: {
+		type: "snapshot",
+		currentProjectId: null,
+		projects: [],
+		workspaceState: null,
+		workspaceMetadata: null,
+		notificationLog: [],
+	},
+};
+
+function emptyWorkspaceState(workspaceId: string) {
+	return {
+		repoPath: `/tmp/${workspaceId}`,
+		statePath: `/tmp/${workspaceId}/state.json`,
+		git: { currentBranch: null, defaultBranch: null, branches: [] },
+		board: { columns: [] },
+		sessions: {},
+		revision: 1,
+	};
+}
+
+function countSnapshotRequests(socket: MockRuntimeStateWebSocket): number {
+	return socket.sentMessages.filter((message) => message.type === "request_state_snapshot_v2").length;
 }
 
 // 模拟卡体上的资源药丸：按卡片 id 订阅资源快照 store，把每次渲染看到的值交给测试。
@@ -221,65 +253,125 @@ describe("useRuntimeStateStream", () => {
 		expect(latestStatus?.snapshot?.cpuUsagePercent).toBe(25);
 	});
 
-	it("首帧错误自动有界补证，范围变化和重连后接续，恢复快照清除错误", async () => {
+	it.each([false, true])("有无首帧延迟均可加载并清理补证计时器（延迟=%s）", async (delaySnapshot) => {
+		const onSnapshot = vi.fn();
+		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		const socket = MockRuntimeStateWebSocket.instances[0];
+		if (!socket) throw new Error("未创建初始状态流连接");
+		await act(async () => {
+			socket.triggerOpen();
+			await vi.advanceTimersByTimeAsync(4999);
+		});
+		expect(countSnapshotRequests(socket)).toBe(0);
+		expect(onSnapshot.mock.lastCall?.[0].hasReceivedSnapshot).toBe(false);
+		if (delaySnapshot) {
+			await act(async () => vi.advanceTimersByTimeAsync(1));
+			expect(countSnapshotRequests(socket)).toBe(1);
+		}
+		await act(async () => {
+			socket.triggerMessage(emptyRuntimeSnapshot);
+			await vi.advanceTimersByTimeAsync(20_000);
+		});
+		expect(countSnapshotRequests(socket)).toBe(delaySnapshot ? 1 : 0);
+		expect(onSnapshot.mock.lastCall?.[0].hasReceivedSnapshot).toBe(true);
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(false);
+	});
+
+	it("首帧错误立即补证，三次耗尽后手动重连可重新加载", async () => {
 		const snapshots: UseRuntimeStateStreamResult[] = [];
 		await act(async () => {
 			root.render(<RuntimeStateStreamHarness onSnapshot={(snapshot) => snapshots.push(snapshot)} />);
 		});
 		const socket = MockRuntimeStateWebSocket.instances[0];
 		if (!socket) throw new Error("未创建初始状态流连接");
-		const countRecoveryRequests = () =>
-			socket.sentMessages.filter((message) => message.type === "request_state_snapshot_v2").length;
 		await act(async () => {
 			socket.triggerOpen();
 			socket.triggerMessage({ type: "error", message: "首帧读取暂时失败" });
 			socket.triggerMessage({ type: "error", message: "首帧读取仍然失败" });
-			await vi.advanceTimersByTimeAsync(20_000);
 		});
-		expect(countRecoveryRequests()).toBe(3);
+		expect(countSnapshotRequests(socket)).toBe(1);
+		await act(async () => vi.advanceTimersByTimeAsync(10_000));
+		expect(countSnapshotRequests(socket)).toBe(3);
+		expect(snapshots.at(-1)?.initialSnapshotRecoveryFailed).toBe(false);
+		await act(async () => vi.advanceTimersByTimeAsync(5000));
 		expect(snapshots.at(-1)?.hasReceivedSnapshot).toBe(false);
-		expect(snapshots.at(-1)?.streamError).toContain("已保留现有内容");
+		expect(snapshots.at(-1)?.initialSnapshotRecoveryFailed).toBe(true);
 		await act(async () => {
 			writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab({
 				isBoardScopeAllProjectsSelected: true,
 				focusedTaskInProject: { workspaceId: "project-b", taskId: "task-1" },
 			});
 		});
-		expect(socket.sentMessages.slice(-2).map((message) => message.type)).toEqual([
-			"declare_workspace_metadata_probe_scope",
-			"request_state_snapshot_v2",
-		]);
+		expect(countSnapshotRequests(socket)).toBe(3);
+		await act(async () => snapshots.at(-1)?.recheckProjectAvailability());
+		const newSocket = MockRuntimeStateWebSocket.instances[1];
+		if (!newSocket) throw new Error("未创建手动重试连接");
+		expect(socket.readyState).toBe(MockRuntimeStateWebSocket.CLOSED);
+		expect(snapshots.at(-1)?.initialSnapshotRecoveryFailed).toBe(false);
 		await act(async () => {
-			socket.triggerMessage({
-				type: "state_snapshot_v2",
-				runtimeGenerationId: "00000000-0000-4000-8000-000000000001",
-				workspaceId: null,
-				sequenceNumber: 1,
-				snapshot: {
-					type: "snapshot",
-					currentProjectId: null,
-					projects: [],
-					workspaceState: null,
-					workspaceMetadata: null,
-					notificationLog: [],
-				},
-			});
+			newSocket.triggerOpen();
+			newSocket.triggerMessage(emptyRuntimeSnapshot);
 			await vi.advanceTimersByTimeAsync(20_000);
 		});
-		expect(countRecoveryRequests()).toBe(4);
+		expect(countSnapshotRequests(newSocket)).toBe(0);
 		expect(snapshots.at(-1)?.hasReceivedSnapshot).toBe(true);
 		expect(snapshots.at(-1)?.streamError).toBeNull();
+	});
+
+	it("首帧报错后立即断开时，重连沿用三次补证预算", async () => {
+		const onSnapshot = vi.fn();
+		await act(async () => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		for (const attempt of [1, 2, 3]) {
+			const socket = MockRuntimeStateWebSocket.instances[attempt - 1];
+			if (!socket) throw new Error("未创建补证连接");
+			await act(async () => {
+				socket.triggerOpen();
+				socket.triggerMessage({ type: "error", message: "项目目录读取失败" });
+				socket.triggerClose();
+				await vi.advanceTimersByTimeAsync(4999);
+			});
+			expect(countSnapshotRequests(socket)).toBe(1);
+			expect(MockRuntimeStateWebSocket.instances).toHaveLength(attempt);
+			if (attempt < 3) await act(async () => vi.advanceTimersByTimeAsync(1));
+		}
+		await act(async () => vi.advanceTimersByTimeAsync(20_000));
+		expect(MockRuntimeStateWebSocket.instances).toHaveLength(3);
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(true);
+
+		await act(async () => onSnapshot.mock.lastCall?.[0].recheckProjectAvailability());
+		const socket = MockRuntimeStateWebSocket.instances[3];
+		if (!socket) throw new Error("未创建手动重试连接");
+		act(() => {
+			socket.triggerOpen();
+			socket.triggerMessage(emptyRuntimeSnapshot);
+		});
+		expect(onSnapshot.mock.lastCall?.[0].hasReceivedSnapshot).toBe(true);
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(false);
+	});
+
+	it.each(["switch", "disconnect"])("离开状态流后旧补证计时器失效（%s）", async (leave) => {
+		const onSnapshot = vi.fn();
+		const render = (requestedWorkspaceId: string) =>
+			act(async () => root.render(<RuntimeStateStreamHarness {...{ onSnapshot, requestedWorkspaceId }} />));
+		await render("project-a");
+		const oldSocket = MockRuntimeStateWebSocket.instances[0];
+		if (!oldSocket) throw new Error("未创建初始状态流连接");
 		await act(async () => {
-			socket.triggerClose();
-			await vi.advanceTimersByTimeAsync(500);
-			const reconnectedSocket = MockRuntimeStateWebSocket.instances[1];
-			if (!reconnectedSocket) throw new Error("未创建重连状态流连接");
-			reconnectedSocket.triggerOpen();
-			reconnectedSocket.triggerMessage({ type: "error", message: "重连首帧读取失败" });
+			oldSocket.triggerOpen();
+			await vi.advanceTimersByTimeAsync(5000);
 		});
-		expect(MockRuntimeStateWebSocket.instances[1]?.sentMessages).toContainEqual({
-			type: "request_state_snapshot_v2",
-		});
+		expect(countSnapshotRequests(oldSocket)).toBe(1);
+		if (leave === "switch") await render("project-b");
+		else await act(async () => oldSocket.triggerClose());
+		await act(async () => vi.advanceTimersByTimeAsync(20_000));
+		const newSocket = MockRuntimeStateWebSocket.instances[1];
+		if (!newSocket) throw new Error("未创建新状态流连接");
+		expect(countSnapshotRequests(oldSocket)).toBe(1);
+		expect(countSnapshotRequests(newSocket)).toBe(0);
+		expect(onSnapshot.mock.lastCall?.[0].initialSnapshotRecoveryFailed).toBe(false);
+		expect(new URL(newSocket.url).searchParams.get("workspaceId")).toBe(
+			leave === "switch" ? "project-b" : "project-a",
+		);
 	});
 
 	it("declares the git metadata probe scope in the connect URL, then sends a message when the focused task changes", async () => {
@@ -486,7 +578,7 @@ describe("useRuntimeStateStream", () => {
 				type: "snapshot",
 				currentProjectId: "ws-a",
 				projects: [],
-				workspaceState: null,
+				workspaceState: emptyWorkspaceState("ws-a"),
 				workspaceMetadata: null,
 				notificationLog: [feedEntry("ws-a", "t1", 1), feedEntry("ws-b", "t2", 2)],
 			});
@@ -571,7 +663,7 @@ describe("useRuntimeStateStream", () => {
 				type: "snapshot",
 				currentProjectId: "ws-a",
 				projects: [],
-				workspaceState: null,
+				workspaceState: emptyWorkspaceState("ws-a"),
 				workspaceMetadata: null,
 				notificationLog: [],
 			});
@@ -659,7 +751,7 @@ describe("useRuntimeStateStream", () => {
 				type: "snapshot",
 				currentProjectId: "ws-a",
 				projects: [],
-				workspaceState: null,
+				workspaceState: emptyWorkspaceState("ws-a"),
 				workspaceMetadata: null,
 				notificationLog: [],
 			});
@@ -798,7 +890,7 @@ describe("useRuntimeStateStream", () => {
 			type: "snapshot",
 			currentProjectId,
 			projects: projectIds.map(buildProjectSummary),
-			workspaceState: null,
+			workspaceState: emptyWorkspaceState(currentProjectId),
 			workspaceMetadata: null,
 			notificationLog: [],
 		});
