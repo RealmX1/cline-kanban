@@ -1716,6 +1716,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const taskMainSessionHandoverApi = createTaskMainSessionHandoverCoordinator({
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,
 		getTerminalManager: getScopedTerminalManager,
+		hasConfirmedTurnCompletion: (input) =>
+			recoverableHookReviewLifecycleEventDeliveries.hasConfirmedTurnCompletion(input),
 		loadScopedRuntimeConfig: deps.workspaceRegistry.loadScopedRuntimeConfig,
 		startTaskSession: (scope, input, context) =>
 			runtimeApi.startTaskSession(scope, input, undefined, undefined, context),

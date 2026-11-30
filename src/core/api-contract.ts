@@ -2677,14 +2677,28 @@ export type RuntimeTaskWorkspaceGitStatusObservationSource = z.infer<
 	typeof runtimeTaskWorkspaceGitStatusObservationSourceSchema
 >;
 
+export const runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema = z.enum([
+	"declared_base_ref",
+	"promoted_to_repository_default_branch",
+	"fallback_to_repository_default_branch_after_declared_base_ref_missing",
+]);
+export type RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind = z.infer<
+	typeof runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema
+>;
+
 /**
- * 一个 task 与其本地 baseRef 的统一 Git 状态投影。
+ * 一个 task 与其本地有效对比基准（effective baseRef）的统一 Git 状态投影。
  *
  * ahead / behind 是此刻的拓扑分歧；taskCommitsIntegratedIntoBaseRef 则来自持久 task commit
  * provenance，不能用当前 merge-base 反推。null 一律表示没有足够证据，绝不等价于 0。
+ * 当卡片声明的 declaredBaseRef 已合入仓库默认分支并落后于它时，baseRef 自动升格为仓库默认分支，
+ * 并通过 declaredBaseRef / baseRefComparisonTargetKind / isEffectiveBaseRefRepositoryDefaultBranch 标明来源。
  */
 export const runtimeTaskWorkspaceGitStatusSchema = z.object({
 	baseRef: z.string(),
+	declaredBaseRef: z.string().optional(),
+	baseRefComparisonTargetKind: runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema.optional(),
+	isEffectiveBaseRefRepositoryDefaultBranch: z.boolean().optional(),
 	commitsAheadOfBaseRef: z.number().int().nonnegative().nullable(),
 	commitsBehindBaseRef: z.number().int().nonnegative().nullable(),
 	taskCommitsIntegratedIntoBaseRef: z.number().int().nonnegative().nullable(),

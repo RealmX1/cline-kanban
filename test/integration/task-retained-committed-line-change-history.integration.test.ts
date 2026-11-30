@@ -11,7 +11,7 @@ import {
 import { deleteTaskWorktree, ensureTaskWorktreeIfDoesntExist } from "../../src/workspace/task-worktree";
 import {
 	type CachedTaskWorkspaceMetadata,
-	createBaseRefTipResolver,
+	createEffectiveTaskBaseRefResolver,
 	loadTaskWorkspaceMetadata,
 } from "../../src/workspace/task-worktree-git-metadata-probe";
 import {
@@ -79,14 +79,14 @@ async function history() {
 
 async function metadata(
 	current: CachedTaskWorkspaceMetadata | null = null,
-	resolveBaseRefTip = createBaseRefTipResolver(repository.repositoryPath),
+	resolveEffectiveBaseRef = createEffectiveTaskBaseRefResolver(repository.repositoryPath),
 ) {
 	return await loadTaskWorkspaceMetadata(
 		workspaceId,
 		repository.repositoryPath,
 		{ taskId, baseRef: "main", taskCardBoardColumnId: "review", taskCardAutoReviewEnabled: false },
 		current,
-		resolveBaseRefTip,
+		resolveEffectiveBaseRef,
 	);
 }
 
@@ -102,12 +102,21 @@ function failCommitLineStatisticsWhile(shouldFail: () => boolean) {
 
 describe.sequential("任务保留提交的累计增删行", () => {
 	it("门控取样后 base 推进且任务吸收时，两次探针均不登记继承提交", async () => {
-		const concurrentRefresh = await metadata(null, async () => {
+		const concurrentRefresh = await metadata(null, async (declaredBaseRef) => {
 			writeFileSync(join(repository.repositoryPath, "base.txt"), "其他任务\n".repeat(19));
 			repository.runGit(["add", "base.txt"]);
 			repository.runGit(["commit", "-m", "门控取样后推进 base"]);
 			taskGit(["merge", "--ff-only", "main"]);
-			return initialCommit;
+			return {
+				declaredBaseRef,
+				declaredBaseRefTipCommit: initialCommit,
+				effectiveBaseRef: declaredBaseRef,
+				effectiveBaseRefTipCommit: initialCommit,
+				repositoryDefaultBranch: "main",
+				repositoryDefaultBranchTipCommit: initialCommit,
+				baseRefComparisonTargetKind: "declared_base_ref",
+				isEffectiveBaseRefRepositoryDefaultBranch: declaredBaseRef === "main",
+			};
 		});
 		expect(concurrentRefresh?.data.workspaceGitStatus).toMatchObject({
 			commitsAheadOfBaseRef: 0,

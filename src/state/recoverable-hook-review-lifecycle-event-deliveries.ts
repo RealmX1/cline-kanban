@@ -196,6 +196,31 @@ export class RecoverableHookReviewLifecycleEventDeliveries {
 		return (await this.readFile(workspaceId)).deliveries;
 	}
 
+	async hasConfirmedTurnCompletion(input: {
+		workspaceId: string;
+		taskIncarnationCreatedAtEpochMs: number;
+		taskConversationSessionId: string;
+		runtimeSessionIncarnationId: string;
+		agentId: RuntimeTaskSessionSummary["agentId"];
+		capturedAtOrAfterEpochMs: number;
+	}): Promise<boolean> {
+		return (await this.list(input.workspaceId)).some(
+			({ status, taskIncarnationCreatedAtEpochMs, request, nativeSessionId }) => {
+				const identity = request.agentNativeConversationSessionIdentity;
+				return (
+					status === "application_confirmed" &&
+					taskIncarnationCreatedAtEpochMs === input.taskIncarnationCreatedAtEpochMs &&
+					request.taskId === input.taskConversationSessionId &&
+					request.hookRuntimeSessionIncarnationId === input.runtimeSessionIncarnationId &&
+					request.hookEventCapturedAtEpochMs >= input.capturedAtOrAfterEpochMs &&
+					nativeSessionId != null &&
+					(identity == null ||
+						(identity.nativeSessionId === nativeSessionId && identity.sourceAgentId === input.agentId))
+				);
+			},
+		);
+	}
+
 	async probeWorkspaceHookReviewLifecycleEventDeliveryAdmissionLockReadiness(workspaceId: string): Promise<string> {
 		try {
 			// 只探测受理所用的同一把内核锁；无写入释放锁也必须产生恢复证据。
