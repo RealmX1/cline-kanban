@@ -41,21 +41,20 @@ interface HookSnapshot {
 function HookHarness({
 	board,
 	currentProjectId,
+	isCurrentProjectBoardSettled = true,
 	onDetailClosed,
 	onSnapshot,
 }: {
 	board: BoardData;
 	currentProjectId: string | null;
+	isCurrentProjectBoardSettled?: boolean;
 	onDetailClosed?: () => void;
 	onSnapshot: (snapshot: HookSnapshot) => void;
 }): null {
 	const navigation = useDetailTaskNavigation({
 		board,
 		currentProjectId,
-		isAwaitingWorkspaceSnapshot: false,
-		isInitialRuntimeLoad: false,
-		isProjectSwitching: false,
-		isWorkspaceMetadataPending: false,
+		isCurrentProjectBoardSettled,
 		onDetailClosed,
 	});
 
@@ -174,5 +173,60 @@ describe("useDetailTaskNavigation", () => {
 
 		expect(requireSnapshot(latestSnapshot).selectedTaskId).toBeNull();
 		expect(onDetailClosed).toHaveBeenCalled();
+	});
+
+	it("保留恢复标签中的任务链接，等其所属项目水合后打开详情", () => {
+		window.history.replaceState({}, "", "/project-1?task=task-1&source=restored#anchor");
+		const board = createBoard();
+		const onSnapshot = vi.fn();
+		const render = (currentProjectId: string | null, isCurrentProjectBoardSettled: boolean) =>
+			act(() =>
+				root.render(
+					<HookHarness
+						board={board}
+						currentProjectId={currentProjectId}
+						isCurrentProjectBoardSettled={isCurrentProjectBoardSettled}
+						onSnapshot={onSnapshot}
+					/>,
+				),
+			);
+
+		render(null, false);
+		render("project-1", false);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
+		expect(location.search).toBe("?task=task-1&source=restored");
+
+		render("project-1", true);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		expect(location.search).toBe("?task=task-1&source=restored");
+		expect(location.hash).toBe("#anchor");
+	});
+
+	it("同一任务的浏览器历史导航不会清除当前详情", () => {
+		window.history.replaceState({}, "", "/project-1?task=task-1");
+		const onSnapshot = vi.fn();
+		act(() =>
+			root.render(<HookHarness board={createBoard()} currentProjectId="project-1" onSnapshot={onSnapshot} />),
+		);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBe("task-1");
+		onSnapshot.mockClear();
+
+		act(() => {
+			window.history.replaceState({}, "", "/project-1?task=task-1#anchor");
+			window.dispatchEvent(new PopStateEvent("popstate"));
+		});
+
+		expect(onSnapshot.mock.calls.some(([state]) => state.selectedTaskId === null)).toBe(false);
+		expect(location.search).toBe("?task=task-1");
+	});
+
+	it("用成功加载的目标项目解析链接，不打开回退项目的同 ID 卡片", () => {
+		window.history.replaceState({}, "", "/project-1?task=task-1&source=restored");
+		const onSnapshot = vi.fn();
+		act(() =>
+			root.render(<HookHarness board={createBoard()} currentProjectId="project-2" onSnapshot={onSnapshot} />),
+		);
+		expect(onSnapshot.mock.lastCall?.[0].selectedTaskId).toBeNull();
+		expect(location.search).toBe("?source=restored");
 	});
 });

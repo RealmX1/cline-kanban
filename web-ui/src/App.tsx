@@ -118,6 +118,7 @@ import { LayoutCustomizationsProvider } from "@/resize/layout-customizations";
 import { ResizableBottomPane } from "@/resize/resizable-bottom-pane";
 import { useProjectNavigationLayout } from "@/resize/use-project-navigation-layout";
 import { useSidebarVisibilityLayout } from "@/resize/use-sidebar-visibility-layout";
+import { KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE } from "@/runtime/kanban-runtime-hot-restart-websocket-close";
 import {
 	getTaskAgentNavbarHint,
 	isTaskAgentSetupSatisfied,
@@ -240,6 +241,7 @@ export default function App(): ReactElement {
 		streamError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
+		initialSnapshotRecoveryFailed,
 		recheckProjectAvailability,
 		navigationCurrentProjectId,
 		permanentlyDeletingProjectId,
@@ -282,8 +284,7 @@ export default function App(): ReactElement {
 	const projectRuntimeWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : currentProjectId;
 	const activeNotificationWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : navigationCurrentProjectId;
 	const isDocumentVisible = useDocumentVisibility();
-	const isInitialRuntimeLoad =
-		!hasReceivedSnapshot && currentProjectId === null && projects.length === 0 && !streamError;
+	const isInitialRuntimeLoad = !hasReceivedSnapshot;
 	const isAwaitingWorkspaceSnapshot = projectRuntimeWorkspaceId !== null && streamedWorkspaceState === null;
 	const {
 		config: runtimeProjectConfig,
@@ -483,13 +484,12 @@ export default function App(): ReactElement {
 		[board],
 	);
 
+	const isCurrentProjectBoardSettled =
+		!isInitialRuntimeLoad && !isProjectSwitching && !isAwaitingWorkspaceSnapshot && !isWorkspaceMetadataPending;
 	const { selectedTaskId, selectedCard, setSelectedTaskId, handleBack } = useDetailTaskNavigation({
 		board: displayedBoard,
 		currentProjectId: projectRuntimeWorkspaceId,
-		isAwaitingWorkspaceSnapshot,
-		isInitialRuntimeLoad,
-		isProjectSwitching,
-		isWorkspaceMetadataPending,
+		isCurrentProjectBoardSettled: isCurrentProjectBoardSettled && !isCurrentProjectRuntimeUnavailable,
 		onDetailClosed: () => {
 			setIsGitHistoryOpen(false);
 		},
@@ -542,8 +542,6 @@ export default function App(): ReactElement {
 	);
 	const cancelVisitedTaskHistoryNavigationRef = useRef<() => void>(() => {});
 	const closeTaskLookupWorkbenchForHistoryNavigationRef = useRef<() => void>(() => {});
-	const isCurrentProjectBoardSettled =
-		!isInitialRuntimeLoad && !isProjectSwitching && !isAwaitingWorkspaceSnapshot && !isWorkspaceMetadataPending;
 	const {
 		pendingCrossProjectTaskOpen,
 		handleOpenTaskInProject,
@@ -707,14 +705,23 @@ export default function App(): ReactElement {
 		currentProjectId,
 		projects,
 		navigationCurrentProjectId,
-		selectedTaskId,
-		streamError,
+		initialSnapshotRecoveryFailed,
 		isProjectSwitching,
 		isInitialRuntimeLoad,
 		isAwaitingWorkspaceSnapshot,
 		isWorkspaceMetadataPending,
 		hasReceivedSnapshot,
 	});
+	const isTaskLoadFailureShown = shouldShowProjectLoadingState && initialSnapshotRecoveryFailed;
+	const showBoardConnectionStatus =
+		streamedWorkspaceState !== null &&
+		!shouldShowProjectLoadingState &&
+		(isRuntimeDisconnected || initialSnapshotRecoveryFailed);
+	const boardConnectionStatus = initialSnapshotRecoveryFailed
+		? "任务加载失败，正在显示上次加载的看板"
+		: streamError === KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE
+			? "Kanban 正在热重启，会话继续运行。正在重连。"
+			: "Kanban 连接已断开，正在自动重连";
 
 	useReviewReadyNotifications({
 		activeWorkspaceId: activeNotificationWorkspaceId,
@@ -1143,6 +1150,7 @@ export default function App(): ReactElement {
 		latestWorkspaceBoardHydrationFromRuntime,
 		canPersistWorkspaceState:
 			canPersistWorkspaceState &&
+			!isRuntimeDisconnected &&
 			!isCurrentProjectRuntimeUnavailable &&
 			// 整板保存只对本机项目开放：远端项目的每个卡片动作都经所属实例的 per-card 动作执行。
 			!currentProjectBelongsToAnotherKanbanInstance,
@@ -1159,7 +1167,7 @@ export default function App(): ReactElement {
 			lastStreamErrorRef.current = null;
 			return;
 		}
-		if (isRuntimeDisconnected) {
+		if (isRuntimeDisconnected || initialSnapshotRecoveryFailed || shouldShowProjectLoadingState) {
 			lastStreamErrorRef.current = streamError;
 			return;
 		}
@@ -1167,25 +1175,25 @@ export default function App(): ReactElement {
 			notifyError(streamError, { key: `error:${streamError}` });
 		}
 		lastStreamErrorRef.current = streamError;
-	}, [isRuntimeDisconnected, streamError]);
+	}, [initialSnapshotRecoveryFailed, isRuntimeDisconnected, shouldShowProjectLoadingState, streamError]);
 
 	useEffect(() => {
-		if (!isCurrentProjectRuntimeUnavailable) {
+		if (!hasReceivedSnapshot || isProjectSwitching || !isCurrentProjectRuntimeUnavailable) {
 			return;
 		}
 		setCanPersistWorkspaceState(false);
 		setIsGitHistoryOpen(false);
 		setIsFindingsOpen(false);
-		setSelectedTaskId(null);
 		if (taskEditorSessionWorkspaceId === currentProjectId) resetTaskEditorState();
 		resetTerminalPanelsState();
 	}, [
 		currentProjectId,
+		hasReceivedSnapshot,
+		isProjectSwitching,
 		taskEditorSessionWorkspaceId,
 		isCurrentProjectRuntimeUnavailable,
 		resetTaskEditorState,
 		resetTerminalPanelsState,
-		setSelectedTaskId,
 	]);
 
 	useEffect(() => {
@@ -1724,7 +1732,8 @@ export default function App(): ReactElement {
 	// Focus View 的外观（顶栏详情模式、隐藏首页布局与左侧项目栏、看板不挂载）在跨项目打开在途期间保持不变——
 	// 否则一次跨项目打开会画出「旧详情 → 首页 / 看板 → 外壳 → 新详情」四个全屏状态。
 	const isFocusViewChromeShown =
-		selectedCard !== null || isFocusViewCrossProjectTaskOpenInTransit || taskLookupWorkbench.isOpen;
+		!isTaskLoadFailureShown &&
+		(selectedCard !== null || isFocusViewCrossProjectTaskOpenInTransit || taskLookupWorkbench.isOpen);
 	const canToggleFocusViewTaskSidebars = selectedCard !== null || isFocusViewCrossProjectTaskOpenInTransit;
 	const handleToggleCurrentPageLeftSidebar = useCallback(() => {
 		if (isMobile) {
@@ -2040,6 +2049,16 @@ export default function App(): ReactElement {
 							}
 						/>
 					</div>
+					{showBoardConnectionStatus ? (
+						<div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-2 text-sm text-text-primary">
+							<span role="status">{boardConnectionStatus}</span>
+							{initialSnapshotRecoveryFailed ? (
+								<Button size="sm" onClick={recheckProjectAvailability}>
+									重试
+								</Button>
+							) : null}
+						</div>
+					) : null}
 					<div className="relative flex flex-1 min-h-0 min-w-0 overflow-hidden">
 						{!isMobile && !isFocusViewChromeShown && sidebarVisibility.isHomeProjectSidebarHidden ? (
 							<DesktopSidebarVisibilityButton
@@ -2059,8 +2078,23 @@ export default function App(): ReactElement {
 							style={isFocusViewChromeShown ? { visibility: "hidden" } : undefined}
 						>
 							{shouldShowProjectLoadingState ? (
-								<div className="flex flex-1 min-h-0 items-center justify-center bg-surface-0">
-									<Spinner size={30} />
+								<div className="flex flex-1 min-h-0 flex-col items-center justify-center gap-3 bg-surface-0 p-6">
+									{isTaskLoadFailureShown ? (
+										<>
+											<p className="text-sm font-semibold text-text-primary" role="alert">
+												任务加载失败
+											</p>
+											<Button onClick={recheckProjectAvailability}>重试</Button>
+										</>
+									) : (
+										<div
+											className="flex flex-col items-center gap-3 text-sm text-text-secondary"
+											role="status"
+										>
+											<Spinner size={30} />
+											正在加载任务
+										</div>
+									)}
 								</div>
 							) : hasNoProjects ? (
 								<div className="flex flex-1 min-h-0 items-center justify-center bg-surface-0 p-6">
@@ -2199,7 +2233,7 @@ export default function App(): ReactElement {
 								</div>
 							)}
 						</div>
-						{isFocusViewCrossProjectTaskOpenInTransit ? (
+						{isTaskLoadFailureShown ? null : isFocusViewCrossProjectTaskOpenInTransit ? (
 							<div className="absolute inset-0 flex min-h-0 min-w-0">
 								<FocusViewCrossProjectTaskOpenInTransitShell
 									isFocusViewTaskListSidebarHidden={sidebarVisibility.isFocusViewTaskListSidebarHidden}
@@ -2698,7 +2732,11 @@ export default function App(): ReactElement {
 								<BindTaskNavigationToFloatingFormWindowHost onHostChanged={setFloatingFormWindowHost} />
 								<PostDeployVerificationTaskClosureFormHost />
 								<SideSessionCreationWorkbench />
-								{isRuntimeDisconnected ? <RuntimeDisconnectedFallback /> : renderedApplicationView}
+								{isRuntimeDisconnected && !showBoardConnectionStatus && !initialSnapshotRecoveryFailed ? (
+									<RuntimeDisconnectedFallback />
+								) : (
+									renderedApplicationView
+								)}
 							</PeerTaskClaimDialogHostProvider>
 						</TaskCommentsDialogProvider>
 					</LayoutCustomizationsProvider>

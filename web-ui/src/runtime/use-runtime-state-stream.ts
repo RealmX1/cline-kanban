@@ -16,7 +16,11 @@ import {
 } from "@/runtime/kanban-runtime-hot-restart-websocket-close";
 import { reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
 import { notifyPromptLibraryInvalidated } from "@/runtime/prompt-library-invalidation-events";
-import { RuntimeStateStreamVersionedReceiver } from "@/runtime/runtime-state-stream-versioned-receiver";
+import {
+	MAX_SNAPSHOT_RECOVERY_ATTEMPTS,
+	RuntimeStateStreamVersionedReceiver,
+	SNAPSHOT_RECOVERY_INTERVAL_MS,
+} from "@/runtime/runtime-state-stream-versioned-receiver";
 import type {
 	RuntimeExploratoryFindingEntry,
 	RuntimeNotificationFeedEntry,
@@ -203,10 +207,12 @@ export interface UseRuntimeStateStreamResult {
 	streamError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
+	initialSnapshotRecoveryFailed: boolean;
 	recheckProjectAvailability: () => void;
 }
 
 interface RuntimeStateStreamStore {
+	requestedWorkspaceId: string | null;
 	currentProjectId: string | null;
 	projects: RuntimeProjectSummary[];
 	workspaceState: RuntimeWorkspaceStateResponse | null;
@@ -223,11 +229,13 @@ interface RuntimeStateStreamStore {
 	streamError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
+	initialSnapshotRecoveryFailed: boolean;
 }
 
 type RuntimeStateStreamAction =
-	| { type: "requested_workspace_changed" }
+	| { type: "connection_requested"; workspaceId: string | null; forceReset?: boolean }
 	| { type: "stream_connected" }
+	| { type: "initial_snapshot_recovery_exhausted" }
 	| { type: "snapshot"; payload: RuntimeStateStreamSnapshotMessage; authoritativeSessions?: boolean }
 	| {
 			type: "projects_updated";
@@ -249,11 +257,12 @@ type RuntimeStateStreamAction =
 			payload: RuntimeStateStreamExplorationThreadGraphUpdatedMessage;
 	  }
 	| { type: "workspace_state_updated"; workspaceState: RuntimeWorkspaceStateResponse; authoritativeSessions?: boolean }
-	| { type: "stream_error"; message: string }
+	| { type: "stream_error"; message: string; isRecoveringInitialSnapshot?: boolean }
 	| { type: "stream_disconnected"; message: string };
 
 function createInitialRuntimeStateStreamStore(requestedWorkspaceId: string | null): RuntimeStateStreamStore {
 	return {
+		requestedWorkspaceId,
 		currentProjectId: requestedWorkspaceId,
 		projects: [],
 		workspaceState: null,
@@ -270,6 +279,7 @@ function createInitialRuntimeStateStreamStore(requestedWorkspaceId: string | nul
 		streamError: null,
 		isRuntimeDisconnected: false,
 		hasReceivedSnapshot: false,
+		initialSnapshotRecoveryFailed: false,
 	};
 }
 
@@ -310,21 +320,27 @@ function runtimeStateStreamReducer(
 	state: RuntimeStateStreamStore,
 	action: RuntimeStateStreamAction,
 ): RuntimeStateStreamStore {
-	if (action.type === "requested_workspace_changed") {
+	if (action.type === "connection_requested") {
+		const preserveWorkspace =
+			!action.forceReset &&
+			state.workspaceState !== null &&
+			(action.workspaceId === state.requestedWorkspaceId || action.workspaceId === state.currentProjectId);
 		return {
 			...state,
-			workspaceState: null,
-			workspaceMetadata: null,
-			latestTaskChatMessage: null,
-			taskChatMessagesByTaskId: {},
-			// findings 是 workspace 级集合：切 workspace 即清空，等 getFindings 重拉。
-			exploratoryFindings: null,
-			// 队列投影同为 workspace 级：taskId 是 board-local 短 id，跨 workspace 沿用会撞号。
-			queuedTaskPromptDeliveryProjectionsByTaskId: null,
-			streamSnapshotGeneration: 0,
+			...(!preserveWorkspace && {
+				workspaceState: null,
+				workspaceMetadata: null,
+				latestTaskChatMessage: null,
+				taskChatMessagesByTaskId: {},
+				exploratoryFindings: null,
+				queuedTaskPromptDeliveryProjectionsByTaskId: null,
+				streamSnapshotGeneration: 0,
+				hasReceivedSnapshot: false,
+			}),
+			requestedWorkspaceId: action.workspaceId,
 			streamError: null,
 			isRuntimeDisconnected: false,
-			hasReceivedSnapshot: false,
+			initialSnapshotRecoveryFailed: false,
 		};
 	}
 	if (action.type === "stream_connected") {
@@ -332,6 +348,7 @@ function runtimeStateStreamReducer(
 			...state,
 			streamError: null,
 			isRuntimeDisconnected: false,
+			initialSnapshotRecoveryFailed: false,
 		};
 	}
 	if (action.type === "snapshot") {
@@ -347,6 +364,7 @@ function runtimeStateStreamReducer(
 				}
 			: null;
 		return {
+			requestedWorkspaceId: state.requestedWorkspaceId,
 			currentProjectId: action.payload.currentProjectId,
 			projects: action.payload.projects,
 			workspaceState: nextWorkspaceState,
@@ -371,6 +389,7 @@ function runtimeStateStreamReducer(
 			streamError: null,
 			isRuntimeDisconnected: false,
 			hasReceivedSnapshot: true,
+			initialSnapshotRecoveryFailed: false,
 		};
 	}
 	if (action.type === "projects_updated") {
@@ -399,7 +418,6 @@ function runtimeStateStreamReducer(
 				state.notificationLogByWorkspaceId,
 				liveWorkspaceIds,
 			),
-			hasReceivedSnapshot: true,
 		};
 	}
 	if (action.type === "task_chat_message") {
@@ -491,6 +509,14 @@ function runtimeStateStreamReducer(
 			...state,
 			streamError: action.message,
 			isRuntimeDisconnected: false,
+			initialSnapshotRecoveryFailed: state.initialSnapshotRecoveryFailed && !action.isRecoveringInitialSnapshot,
+		};
+	}
+	if (action.type === "initial_snapshot_recovery_exhausted") {
+		return {
+			...state,
+			streamError: "状态同步恢复暂未成功",
+			initialSnapshotRecoveryFailed: true,
 		};
 	}
 	if (action.type === "stream_disconnected") {
@@ -525,12 +551,13 @@ export function useRuntimeStateStream(
 		let socket: WebSocket | null = null;
 		let reconnectTimer: number | null = null;
 		let reconnectAttempt = 0;
+		let interruptedInitialSnapshotAttempts = 0;
 		let activeWorkspaceId = requestedWorkspaceId;
 		let requestedWorkspaceForConnection = requestedWorkspaceId;
 		let hasOpenedRuntimeStream = false;
 		let shouldCheckServedBuildAssetsOnOpen = false;
 
-		dispatch({ type: "requested_workspace_changed" });
+		dispatch({ type: "connection_requested", workspaceId: requestedWorkspaceId });
 		// 卡片 id 只在一个看板内唯一：换 workspace（重建连接）先清掉上一个 workspace 的资源快照，
 		// 新 workspace 的最新一份由 hub 在连接建立后立即补发（hub 尚无缓存时要等下一个采样 tick）。
 		resetTaskResourceUsageSnapshotStore();
@@ -608,14 +635,17 @@ export function useRuntimeStateStream(
 			}
 		};
 
-		const scheduleReconnect = () => {
+		const scheduleReconnect = (minimumDelay = 0) => {
 			if (cancelled) {
 				return;
 			}
 			if (reconnectTimer !== null) {
 				return;
 			}
-			const delay = Math.min(STREAM_RECONNECT_MAX_DELAY_MS, STREAM_RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempt);
+			const delay = Math.max(
+				minimumDelay,
+				Math.min(STREAM_RECONNECT_MAX_DELAY_MS, STREAM_RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempt),
+			);
 			reconnectAttempt += 1;
 			reconnectTimer = window.setTimeout(() => {
 				connect();
@@ -652,7 +682,10 @@ export function useRuntimeStateStream(
 				(message) => {
 					if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 				},
-				(message) => dispatch({ type: "stream_error", message }),
+				(message, isRecoveringInitialSnapshot) =>
+					dispatch({ type: "stream_error", message, isRecoveringInitialSnapshot }),
+				() => dispatch({ type: "initial_snapshot_recovery_exhausted" }),
+				interruptedInitialSnapshotAttempts,
 			);
 			socket.onopen = () => {
 				updateRuntimeSystemStatusStreamConnectionState("connected");
@@ -681,6 +714,7 @@ export function useRuntimeStateStream(
 				shouldCheckServedBuildAssetsOnOpen = false;
 				reconnectAttempt = 0;
 				dispatch({ type: "stream_connected" });
+				versionedReceiver?.waitForInitialSnapshot();
 				// 建连到 open 之间焦点任务 / 范围变过：补发一次。
 				declareWorkspaceMetadataProbeScopeOnOpenSocketIfChanged();
 			};
@@ -714,6 +748,7 @@ export function useRuntimeStateStream(
 						return;
 					}
 					if (payload.type === "snapshot") {
+						interruptedInitialSnapshotAttempts = 0;
 						observeDailyWorkProgressStatisticsUpdated(true);
 						detachTaskVisualizationStreamSender?.();
 						detachTaskVisualizationStreamSender = attachTaskVisualizationRuntimeStreamSender(
@@ -753,7 +788,8 @@ export function useRuntimeStateStream(
 						});
 						if (nextProjectId && nextProjectId !== previousWorkspaceId) {
 							requestedWorkspaceForConnection = nextProjectId;
-							dispatch({ type: "requested_workspace_changed" });
+							interruptedInitialSnapshotAttempts = 0;
+							dispatch({ type: "connection_requested", workspaceId: requestedWorkspaceId, forceReset: true });
 							connect();
 						}
 						return;
@@ -889,6 +925,9 @@ export function useRuntimeStateStream(
 				if (cancelled) {
 					return;
 				}
+				// 服务端可能在发出首帧错误后随即关闭。沿用这轮已用预算，避免反复建立新连接。
+				interruptedInitialSnapshotAttempts = versionedReceiver?.initialSnapshotRecoveryAttempts ?? 0;
+				versionedReceiver?.dispose();
 				notifyTaskVisualizationStreamDisconnected(activeWorkspaceId);
 				updateRuntimeSystemStatusStreamConnectionState(hasOpenedRuntimeStream ? "reconnecting" : "connecting");
 				// 热重启：agent 还在跑，新 runtime 几秒内就回来——如实说明，并从最短退避开始重连。
@@ -905,7 +944,12 @@ export function useRuntimeStateStream(
 				if (hasOpenedRuntimeStream) {
 					shouldCheckServedBuildAssetsOnOpen = true;
 				}
-				scheduleReconnect();
+				if (!runtimeIsHotRestarting && interruptedInitialSnapshotAttempts >= MAX_SNAPSHOT_RECOVERY_ATTEMPTS) {
+					dispatch({ type: "initial_snapshot_recovery_exhausted" });
+					return;
+				}
+				if (runtimeIsHotRestarting) interruptedInitialSnapshotAttempts = 0;
+				scheduleReconnect(interruptedInitialSnapshotAttempts > 0 ? SNAPSHOT_RECOVERY_INTERVAL_MS : 0);
 			};
 			socket.onerror = () => {
 				if (cancelled) {
@@ -933,6 +977,7 @@ export function useRuntimeStateStream(
 		};
 	}, [requestedWorkspaceId, runtimeStreamConnectionGeneration]);
 
+	const isCurrentConnectionRequest = state.requestedWorkspaceId === requestedWorkspaceId;
 	return {
 		currentProjectId: state.currentProjectId,
 		projects: state.projects,
@@ -949,7 +994,8 @@ export function useRuntimeStateStream(
 		notificationLogByWorkspaceId: state.notificationLogByWorkspaceId,
 		streamError: state.streamError,
 		isRuntimeDisconnected: state.isRuntimeDisconnected,
-		hasReceivedSnapshot: state.hasReceivedSnapshot,
+		hasReceivedSnapshot: isCurrentConnectionRequest && state.hasReceivedSnapshot,
+		initialSnapshotRecoveryFailed: isCurrentConnectionRequest && state.initialSnapshotRecoveryFailed,
 		recheckProjectAvailability,
 	};
 }
