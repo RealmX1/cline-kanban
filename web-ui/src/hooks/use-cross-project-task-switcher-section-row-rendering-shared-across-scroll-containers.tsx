@@ -1,6 +1,7 @@
 import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
+	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
 	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { CornerUpLeft } from "lucide-react";
@@ -354,6 +355,8 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 		} else if (
 			entry.columnId === "backlog" &&
 			!entry.taskShelvingState?.isShelved &&
+			// 已迁出的墓碑卡只读：同卡体（task-card-business-props），Backlog 里的也打开详情、不开编辑器。
+			!isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) &&
 			onOpenBacklogTaskEditorInProject
 		) {
 			onOpenBacklogTaskEditorInProject(workspaceId, entry.taskId);

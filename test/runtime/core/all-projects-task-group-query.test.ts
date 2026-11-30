@@ -137,3 +137,25 @@ describe("全项目分组查询", () => {
 		expect(result.count).toBe(1);
 	});
 });
+
+it("快照里即使混进已迁到另一台实例的墓碑卡，任何分组都不收（服务端本来也不为 CLI 产出它们）", () => {
+	const result = buildAllProjectsTaskGroupQueryResult(
+		snapshot([
+			entry("moved-out", {
+				pinnedToTaskPinboardAt: 1,
+				taskPeerInstanceOwnershipTransfer: {
+					role: "releasing_to_peer_instance",
+					claimId: "22222222-2222-4222-8222-222222222222",
+					claimingPeerInstance: { persistentKanbanInstanceId: "m2instance01", displayName: "M2", grantId: "g" },
+					phase: "released",
+					busyStrategy: "wait_until_ready",
+					requestedAtEpochMs: observedAtMs,
+					lastChangedAtEpochMs: observedAtMs,
+				},
+			}),
+			entry("live"),
+		]),
+		{},
+	);
+	expect(result.groups.flatMap((group) => group.tasks.map((row) => row.taskId))).toEqual(["live"]);
+});

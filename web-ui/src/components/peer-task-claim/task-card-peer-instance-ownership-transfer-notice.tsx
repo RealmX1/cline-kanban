@@ -11,6 +11,7 @@ import type { BoardCard } from "@/types";
 import {
 	describeCopiedTaskSourceReconciliation,
 	describeMainSessionContinuation,
+	describePeerInstanceReleaseDestination,
 	describeWhyClaimingTaskFromPeerInstanceProjectIsUnavailable,
 	findProjectOfKanbanInstance,
 	findProjectSummary,
@@ -236,7 +237,7 @@ function MovedOutNotice({
 				localInstanceId,
 			)
 		: null;
-	const destination = movedToThisInstance ? "本机" : `「${peerName}」`;
+	const destination = describePeerInstanceReleaseDestination(transfer, localInstanceId);
 	return (
 		<NoticeChip
 			tone="neutral"

@@ -35,6 +35,17 @@ export function isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card:
 	);
 }
 
+// 迁出去向在文案里的写法：迁到的就是本机时写「本机」，否则写本机给那台实例起的名字。本机实例 ID 还没读到时按名字写。
+export function describePeerInstanceReleaseDestination(
+	transfer: Extract<RuntimeTaskPeerInstanceOwnershipTransfer, { role: "releasing_to_peer_instance" }>,
+	localPersistentKanbanInstanceId: string | null,
+): string {
+	return localPersistentKanbanInstanceId !== null &&
+		transfer.claimingPeerInstance.persistentKanbanInstanceId === localPersistentKanbanInstanceId
+		? "本机"
+		: `「${transfer.claimingPeerInstance.displayName}」`;
+}
+
 export function findProjectSummary(
 	projects: readonly RuntimeProjectSummary[],
 	workspaceId: string | null,

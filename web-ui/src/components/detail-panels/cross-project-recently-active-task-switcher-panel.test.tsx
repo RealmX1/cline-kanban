@@ -611,6 +611,82 @@ describe("CrossProjectRecentlyActiveTaskSwitcherPanel", () => {
 		expect(rowTaskIds(section("pinned"))).toEqual(["pinned-backlog"]);
 	});
 
+	it("已迁到另一台实例的墓碑卡默认不显示；Recent 的「已迁出」筛选项带数量，选中后才出现、写明去向且不给置顶", () => {
+		const movedOutTransfer = {
+			role: "releasing_to_peer_instance" as const,
+			claimId: "22222222-2222-4222-8222-222222222222",
+			claimingPeerInstance: { persistentKanbanInstanceId: "m2instance01", displayName: "M2", grantId: "g" },
+			phase: "released" as const,
+			busyStrategy: "wait_until_ready" as const,
+			requestedAtEpochMs: NOW_MS - 60_000,
+			lastChangedAtEpochMs: NOW_MS - 60_000,
+		};
+		const renderWith = (entries: RuntimeCrossProjectTaskSwitcherEntry[]) =>
+			act(() =>
+				root.render(
+					<CrossProjectRecentlyActiveTaskSwitcherPanel
+						host={makeHost({ projects: [makeProject("project-a", entries)], focusedTaskInProject: null })}
+					/>,
+				),
+			);
+		const movedOutFilterButton = () =>
+			[
+				...(queryTaskCardElementIncludingPortalledActionToolbars(
+					recentFilterPanel(),
+					'[aria-label="Filter recent tasks by stage"]',
+				)?.querySelectorAll("button") ?? []),
+			].find((button) => button.textContent?.startsWith("已迁出"));
+
+		renderWith([makeEntry("review", { columnId: "review" })]);
+		expect(movedOutFilterButton()).toBeUndefined();
+
+		renderWith([
+			makeEntry("review", { columnId: "review" }),
+			makeEntry("moved-out", {
+				columnId: "in_progress",
+				pinnedToTaskPinboardAt: 1,
+				// 迁出前留下的 agent 回合（摘要可能没来得及更新）：墓碑行也不显示运行角标。
+				turnOwner: "agent",
+				liveness: "live",
+				taskPeerInstanceOwnershipTransfer: movedOutTransfer,
+			}),
+		]);
+		expect(rowTaskIds(section("remaining"))).toEqual(["review"]);
+		// 带着置顶也不进 Pinned（Pinboard 不收已迁出的卡）：没有别的置顶卡时 Pinned 整组不出现。
+		expect(container.querySelector('[data-testid="cross-project-task-switcher-section-pinned"]')).toBeNull();
+		expect(movedOutFilterButton()?.textContent).toBe("已迁出 1");
+		expect(movedOutFilterButton()?.getAttribute("aria-pressed")).toBe("false");
+
+		act(() => movedOutFilterButton()?.click());
+		expect(movedOutFilterButton()?.getAttribute("aria-pressed")).toBe("true");
+		expect(rowTaskIds(section("remaining"))).toEqual(["moved-out", "review"]);
+		const row = (taskId: string) =>
+			section("remaining").querySelector<HTMLElement>(`[data-cross-project-task-switcher-task-id="${taskId}"]`);
+		expect(row("moved-out")?.textContent).toContain("已迁到「M2」");
+		expect(row("review")?.textContent).not.toContain("已迁到");
+		// 已迁出卡不进 Pinboard：迁出前的置顶图标不显示；执行已在另一台实例上，角上的运行角标也不显示。
+		expect(row("moved-out")?.querySelector("[data-cross-project-task-switcher-row-pinned-marker]")).toBeNull();
+		expect(row("moved-out")?.querySelector("[data-task-card-corner-status-indicator]")).toBeNull();
+		expect(
+			queryTaskCardElementIncludingPortalledActionToolbars(
+				row("moved-out") ?? document,
+				'[aria-label="Pin to Pinboard"]',
+			),
+		).toBeNull();
+		expect(
+			queryTaskCardElementIncludingPortalledActionToolbars(
+				row("review") ?? document,
+				'[aria-label="Pin to Pinboard"]',
+			),
+		).not.toBeNull();
+
+		// 已选中时即使数量归零也照样显示，能点掉。
+		renderWith([makeEntry("review", { columnId: "review" })]);
+		expect(movedOutFilterButton()?.getAttribute("aria-pressed")).toBe("true");
+		act(() => movedOutFilterButton()?.click());
+		expect(movedOutFilterButton()).toBeUndefined();
+	});
+
 	it.each([
 		["remaining", "Recent"],
 		["prompt-cache-warm", "Cache warm · your turn"],
@@ -1472,6 +1548,48 @@ describe("CrossProjectRecentlyActiveTaskSwitcherPanel", () => {
 
 		expect(host.onOpenBacklogTaskEditorInProject).toHaveBeenCalledWith("project-b", "backlog-task");
 		expect(host.onOpenTaskInProject).not.toHaveBeenCalled();
+	});
+
+	it("已迁出的 Backlog 卡只读：点行打开详情，不开编辑器", () => {
+		const host = makeHost({
+			projects: [
+				makeProject("project-b", [
+					makeEntry("moved-out-backlog", {
+						columnId: "backlog",
+						taskPeerInstanceOwnershipTransfer: {
+							role: "releasing_to_peer_instance",
+							claimId: "22222222-2222-4222-8222-222222222222",
+							claimingPeerInstance: {
+								persistentKanbanInstanceId: "m2instance01",
+								displayName: "M2",
+								grantId: "g",
+							},
+							phase: "released",
+							busyStrategy: "wait_until_ready",
+							requestedAtEpochMs: NOW_MS - 60_000,
+							lastChangedAtEpochMs: NOW_MS - 60_000,
+						},
+					}),
+				]),
+			],
+			onOpenBacklogTaskEditorInProject: vi.fn(),
+		});
+		act(() => root.render(<CrossProjectRecentlyActiveTaskSwitcherPanel host={host} />));
+		const recentFilters = recentFilterPanel();
+		act(() =>
+			[...recentFilters.querySelectorAll<HTMLButtonElement>('[aria-label="Filter recent tasks by stage"] button')]
+				.find((button) => button.textContent?.startsWith("已迁出"))
+				?.click(),
+		);
+		act(() =>
+			section("remaining")
+				.querySelector<HTMLButtonElement>(
+					'[data-cross-project-task-switcher-task-id="moved-out-backlog"] button:not([aria-expanded])',
+				)
+				?.click(),
+		);
+		expect(host.onOpenTaskInProject).toHaveBeenCalledWith("project-b", "moved-out-backlog");
+		expect(host.onOpenBacklogTaskEditorInProject).not.toHaveBeenCalled();
 	});
 
 	it("其他项目的行 hover：复用预取卡体作为悬浮层，精简行隐藏且不可交互但保留占位；固定展开与卡片动作沿用原链路", async () => {
