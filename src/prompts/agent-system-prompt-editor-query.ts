@@ -2,6 +2,7 @@ import type { z } from "zod";
 import { readCodexTranscriptCompleteLines } from "../agent-session-history/codex-transcript-read-source";
 import {
 	formatCodexDeveloperInstructionsLaunchArgument,
+	getNativeBaseSystemPromptUnsupportedReason,
 	type SystemPromptEvidence,
 	type SystemPromptHarness,
 	type systemPromptEditorRequestSchema,
@@ -187,7 +188,10 @@ export async function readSystemPromptEditor(
 		nextLaunch: {
 			kanbanGuidance,
 			extraAppend,
-			nativeBase: explicitSources.base ? null : previewSettings.nativeBase,
+			nativeBase:
+				explicitSources.base || getNativeBaseSystemPromptUnsupportedReason(request.harness)
+					? null
+					: previewSettings.nativeBase,
 			explicitBaseSource: explicitSources.base ?? null,
 			explicitAppendSource: explicitSources.append ?? null,
 			generatedGuidance,

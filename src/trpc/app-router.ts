@@ -8,6 +8,7 @@ import { z } from "zod";
 import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
 import { agentSessionPtyHostDiagnosticsSchema } from "../core/agent-session-pty-host-diagnostics-contract";
 import {
+	getNativeBaseSystemPromptUnsupportedReason,
 	systemPromptEditorRequestSchema,
 	systemPromptEditorResponseSchema,
 	systemPromptSaveRequestSchema,
@@ -4162,8 +4163,12 @@ const runtimeApplicationAgentSystemPromptRouter = t.router({
 		.input(systemPromptSaveRequestSchema)
 		.output(systemPromptSettingsSchema)
 		.mutation(async ({ input }) => {
-			if (input.harness === "cursor" && input.layer === "nativeBase" && input.value !== null)
-				throw new TRPCError({ code: "BAD_REQUEST", message: "Cursor CLI 未提供基础系统提示词替换入口。" });
+			const nativeBaseUnsupportedReason =
+				input.layer === "nativeBase" && input.value !== null
+					? getNativeBaseSystemPromptUnsupportedReason(input.harness)
+					: null;
+			if (nativeBaseUnsupportedReason)
+				throw new TRPCError({ code: "BAD_REQUEST", message: nativeBaseUnsupportedReason });
 			try {
 				return await saveSystemPromptSetting(input);
 			} catch (error) {

@@ -1720,39 +1720,41 @@ export function CardDetailView({
 			showAppToast({ intent: "danger", message: error instanceof Error ? error.message : "文件下载失败，请重试。" });
 		}
 	};
+	const systemPromptDisabledReason = !currentProjectId
+		? "当前任务工作区不可用"
+		: looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId)
+			? "跨实例任务暂不支持配置系统提示词"
+			: !isMainTaskConversationSessionSelected
+				? "仅主会话支持查看与配置系统提示词"
+				: null;
+	const sessionIdentityKeySuffix = JSON.stringify([
+		currentProjectId,
+		selection.card.id,
+		selection.card.createdAt,
+		selectedTaskConversationSessionId,
+	]);
 	const sessionInformationActions = (
 		<>
-			{currentProjectId &&
-				!looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId) &&
-				isMainTaskConversationSessionSelected && (
+			{!isMobile ? (
+				<>
 					<AgentSystemPromptButton
-						key={JSON.stringify([
-							currentProjectId,
-							selection.card.id,
-							selection.card.createdAt,
-							selectedTaskConversationSessionId,
-						])}
+						key={`system-prompt:${sessionIdentityKeySuffix}`}
 						workspaceId={currentProjectId}
-						agentId={
-							activeTaskConversationSessionSummary?.agentId ??
-							selection.card.mostRecentlyLaunchedAgentSessionAgentId ??
-							selection.card.agentId ??
-							null
-						}
+						agentId={effectiveTaskConversationSessionAgentId ?? null}
 						task={{
 							taskId: selection.card.id,
 							createdAt: selection.card.createdAt,
 							conversationSessionId: selectedTaskConversationSessionId,
 						}}
-						compact={isMobile}
+						compact
+						disabledReason={systemPromptDisabledReason}
 					/>
-				)}
-			{!isMobile ? (
-				<TaskMainSessionPlanDownloadButton
-					workspaceId={currentProjectId}
-					taskId={selection.card.id}
-					taskCreatedAtEpochMs={selection.card.createdAt}
-				/>
+					<TaskMainSessionPlanDownloadButton
+						workspaceId={currentProjectId}
+						taskId={selection.card.id}
+						taskCreatedAtEpochMs={selection.card.createdAt}
+					/>
+				</>
 			) : null}
 			{boardScopeFocusedTaskProject && onNarrowToFocusedTaskProject ? (
 				<AgentSessionToolbarFocusedTaskProjectNarrowingButton
@@ -1762,12 +1764,7 @@ export function CardDetailView({
 				/>
 			) : null}
 			<TaskSessionInformationActions
-				key={JSON.stringify([
-					currentProjectId,
-					selection.card.id,
-					selection.card.createdAt,
-					selectedTaskConversationSessionId,
-				])}
+				key={`session-info:${sessionIdentityKeySuffix}`}
 				workspaceId={currentProjectId}
 				taskId={selection.card.id}
 				taskConversationSessionId={selectedTaskConversationSessionId}
@@ -1952,7 +1949,7 @@ export function CardDetailView({
 	const agentChatPanel = (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 			{(isDoneTaskReadOnly || showAgentConversationChatPanel) && !isMobile ? (
-				<div className="flex h-8 shrink-0 items-center border-b border-border px-2">
+				<div className="flex h-8 min-w-0 shrink-0 items-center gap-1 border-b border-border px-2">
 					{sessionInformationActions}
 				</div>
 			) : null}
@@ -2062,6 +2059,29 @@ export function CardDetailView({
 								}
 								sessionInformationContent={
 									showAgentConversationChatPanel || isDoneTaskReadOnly ? sessionInformationActions : undefined
+								}
+								expandedSessionActionsContent={
+									<>
+										<AgentSystemPromptButton
+											key={`mobile-system-prompt:${sessionIdentityKeySuffix}`}
+											workspaceId={currentProjectId}
+											agentId={effectiveTaskConversationSessionAgentId ?? null}
+											task={{
+												taskId: selection.card.id,
+												createdAt: selection.card.createdAt,
+												conversationSessionId: selectedTaskConversationSessionId,
+											}}
+											compact
+											buttonClassName="h-11 w-11 shrink-0"
+											disabledReason={systemPromptDisabledReason}
+										/>
+										<TaskMainSessionPlanDownloadButton
+											workspaceId={currentProjectId}
+											taskId={selection.card.id}
+											taskCreatedAtEpochMs={selection.card.createdAt}
+											buttonClassName="h-11 w-11 shrink-0"
+										/>
+									</>
 								}
 								currentWorkPhaseGoalContent={
 									<AgentWorkProgress summary={activeTaskConversationSessionSummary} isProgressHistoryVisible />

@@ -16,11 +16,13 @@ export function MobileFocusedTaskCardHeader({
 	navigationAndToolsControls,
 	terminalToolbarHostRef,
 	sessionInformationContent,
+	expandedSessionActionsContent,
 	currentWorkPhaseGoalContent,
 	taskCreationOriginContent,
 }: {
 	terminalToolbarHostRef?: Ref<HTMLDivElement>;
 	sessionInformationContent?: ReactNode;
+	expandedSessionActionsContent?: ReactNode;
 	currentWorkPhaseGoalContent?: ReactNode;
 	// 10d58：「创始来源」一组。展开卡头才挂载（随之读一次），与桌面详情浮层是同一个组件。
 	taskCreationOriginContent?: ReactNode;
@@ -120,6 +122,9 @@ export function MobileFocusedTaskCardHeader({
 							{new Date(cardBusinessProps.card.createdAt).toLocaleString()}
 						</time>
 					</p>
+					{expandedSessionActionsContent ? (
+						<div className="flex flex-wrap items-center gap-1 pb-2">{expandedSessionActionsContent}</div>
+					) : null}
 					{currentWorkPhaseGoalContent}
 					{taskCreationOriginContent ? <div className="pb-2 text-xs">{taskCreationOriginContent}</div> : null}
 					<TaskCardBody {...cardBusinessProps} renderRole="focused_task_card_copy_in_mobile_detail_header" />

@@ -210,4 +210,40 @@ describe("系统提示词的新会话预览", () => {
 		});
 		expect(shortened.nextLaunch.configurationError).toBeUndefined();
 	});
+
+	it("previews Antigravity templates and custom append while keeping nativeBase null", async () => {
+		persistCardFixture({ worktreeMode: "inplace" });
+		await saveSystemPromptSetting({
+			harness: "antigravity",
+			layer: "taskGuidance",
+			expectedValue: null,
+			value: "AG {{taskId}} @ {{workspacePath}}",
+		});
+		await saveSystemPromptSetting({
+			harness: "antigravity",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "附加要求",
+		});
+		const preview = await readSystemPromptEditor(
+			{
+				harness: "antigravity",
+				task,
+				draft: { layer: "nativeBase", value: "不应生效的基础提示词" },
+			},
+			scope,
+		);
+		expect(preview.settings).toMatchObject({
+			taskGuidance: "AG {{taskId}} @ {{workspacePath}}",
+			extraAppend: "附加要求",
+			nativeBase: null,
+		});
+		expect(preview.nextLaunch).toMatchObject({
+			kanbanGuidance: `AG ${task.taskId} @ ${scope.workspacePath}`,
+			extraAppend: "附加要求",
+			nativeBase: null,
+			explicitBaseSource: null,
+			explicitAppendSource: null,
+		});
+	});
 });

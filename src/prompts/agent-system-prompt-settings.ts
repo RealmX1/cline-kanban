@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	formatCodexDeveloperInstructionsLaunchArgument,
+	getNativeBaseSystemPromptUnsupportedReason,
 	type SystemPromptHarness,
 	type SystemPromptSettings,
 	systemPromptSaveRequestSchema,
@@ -36,8 +37,10 @@ export class SystemPromptSettingsConflictError extends Error {}
 
 export async function saveSystemPromptSetting(request: unknown): Promise<SystemPromptSettings> {
 	const { harness, layer, expectedValue, value } = systemPromptSaveRequestSchema.parse(request);
-	if (harness === "cursor" && layer === "nativeBase" && value !== null) {
-		throw new Error("Cursor CLI 未提供基础系统提示词替换入口");
+	const nativeBaseUnsupportedReason =
+		layer === "nativeBase" && value !== null ? getNativeBaseSystemPromptUnsupportedReason(harness) : null;
+	if (nativeBaseUnsupportedReason) {
+		throw new Error(nativeBaseUnsupportedReason);
 	}
 	const path = settingsPath(harness);
 	return lockedFileSystem.withLock({ path, type: "file" }, async () => {

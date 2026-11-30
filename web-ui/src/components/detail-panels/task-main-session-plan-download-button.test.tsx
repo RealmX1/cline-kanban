@@ -1,6 +1,7 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { TaskMainSessionPlanDownloadButton } from "./task-main-session-plan-download-button";
 
 const { readPlan, download } = vi.hoisted(() => ({ readPlan: vi.fn(), download: vi.fn() }));
@@ -11,9 +12,15 @@ vi.mock("@/runtime/task-file-download-query", () => ({
 const container = document.createElement("div");
 document.body.append(container);
 let root = createRoot(container);
+let previousActEnvironment: boolean | undefined;
+beforeEach(() => {
+	previousActEnvironment = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+	(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+});
 afterEach(async () => {
 	await act(async () => root.unmount());
 	root = createRoot(container);
+	(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
 	vi.resetAllMocks();
 });
 const candidate = {
@@ -25,7 +32,9 @@ const candidate = {
 const mount = async (taskId = "task") =>
 	act(async () =>
 		root.render(
-			<TaskMainSessionPlanDownloadButton workspaceId="workspace" taskId={taskId} taskCreatedAtEpochMs={1} />,
+			<TooltipProvider>
+				<TaskMainSessionPlanDownloadButton workspaceId="workspace" taskId={taskId} taskCreatedAtEpochMs={1} />
+			</TooltipProvider>,
 		),
 	);
 const click = async (name: string) =>
@@ -86,4 +95,23 @@ it("切换任务后丢弃旧 Plan 查询的迟到响应", async () => {
 	await mount("new-task");
 	await act(async () => finish?.({ availability: "available", candidates: [candidate], notice: null }));
 	expect(download).not.toHaveBeenCalled();
+});
+it("仅以纯图标按钮展示，加载时保持图标形态并禁用点击", async () => {
+	let finish: ((value: unknown) => void) | undefined;
+	readPlan.mockReturnValue(
+		new Promise((resolve) => {
+			finish = resolve;
+		}),
+	);
+	await mount();
+	const button = container.querySelector<HTMLButtonElement>('button[aria-label="下载主会话 Plan"]');
+	expect(button).not.toBeNull();
+	expect(button?.textContent).toBe("");
+	expect(button?.disabled).toBe(false);
+
+	await act(async () => button?.click());
+	expect(button?.textContent).toBe("");
+	expect(button?.disabled).toBe(true);
+	await act(async () => finish?.({ availability: "available", candidates: [], notice: "暂无计划" }));
+	expect(button?.disabled).toBe(false);
 });
