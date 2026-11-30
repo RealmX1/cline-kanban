@@ -1,12 +1,19 @@
-import { systemPromptSaveRequestSchema } from "@runtime-agent-system-prompt-contract";
+import {
+	getNativeBaseSystemPromptUnsupportedReason,
+	systemPromptSaveRequestSchema,
+	usesStartupUserPromptForSystemPromptAppend,
+} from "@runtime-agent-system-prompt-contract";
 import { FileSliders } from "lucide-react";
-import { useEffect, useId, useState } from "react";
-import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
-import { useNonModalFloatingFormWindowSession } from "@/components/non-modal-floating-form-window-host-provider";
+import { type MouseEvent, useEffect, useId, useState } from "react";
+import {
+	useNonModalFloatingFormWindowHost,
+	useNonModalFloatingFormWindowSession,
+} from "@/components/non-modal-floating-form-window-host-provider";
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
 import { NonModalFormDialog } from "@/components/ui/non-modal-form-dialog";
+import { Tooltip } from "@/components/ui/tooltip";
 import {
 	readAgentSystemPromptEditor,
 	type SystemPromptEditorData,
@@ -25,6 +32,7 @@ const harnesses = [
 	["opencode", "OpenCode"],
 	["kimi", "Kimi Code"],
 	["omp", "Oh My Pi"],
+	["antigravity", "Antigravity"],
 ] as const satisfies ReadonlyArray<readonly [SystemPromptHarness, string]>;
 
 const layerLabels: Record<SystemPromptLayer, string> = {
@@ -34,11 +42,25 @@ const layerLabels: Record<SystemPromptLayer, string> = {
 	nativeBase: "Harness 原生基础提示词",
 };
 
+const layerDescriptions: Record<SystemPromptLayer, string> = {
+	taskGuidance: "替换 Kanban 为任务会话自动注入的工作流指导模板（支持模板变量）。",
+	sidebarGuidance: "替换首页侧边栏会话使用的工作流指导模板（支持模板变量）。",
+	extraAppend: "在内置或自定义指导之外，额外追加给该 Harness 的系统提示词。",
+	nativeBase: "替换 Harness 自身的基础系统提示词（显式原生配置优先；Cursor 与 Antigravity 暂不支持）。",
+};
+
 const statuses: Record<SystemPromptEditorData["nativeBaseEvidence"]["status"], string> = {
 	unrecorded: "未记录",
 	handed_to_harness: "已交给 Harness",
 	native_record: "原生记录",
 	awaiting_user_prompt: "等待首条用户请求",
+};
+
+const statusBadgeStyles: Record<SystemPromptEditorData["nativeBaseEvidence"]["status"], string> = {
+	unrecorded: "bg-surface-3 text-text-secondary",
+	handed_to_harness: "bg-accent/15 text-accent",
+	native_record: "bg-status-green/15 text-status-green",
+	awaiting_user_prompt: "bg-status-gold/15 text-status-gold",
 };
 
 function PromptText({ label, text }: { label: string; text: string | null }) {
@@ -58,16 +80,28 @@ function PromptEvidence({
 	label: string;
 	evidence: SystemPromptEditorData["nativeBaseEvidence"] | undefined;
 }) {
-	const statusText = statuses[evidence?.status ?? "unrecorded"];
-	const source = evidence?.source ? ` · ${evidence.source}` : "";
+	const status = evidence?.status ?? "unrecorded";
+	const statusText = statuses[status];
+	const badgeClassName = statusBadgeStyles[status];
+	const header = (
+		<span className="inline-flex flex-wrap items-center gap-1.5">
+			<span className="font-medium text-text-primary">{label}</span>
+			<span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${badgeClassName}`}>{statusText}</span>
+			{evidence?.source && <span className="text-xs text-text-secondary">· {evidence.source}</span>}
+		</span>
+	);
 	if (evidence?.text == null)
 		return (
-			<p className="text-xs text-text-secondary">
-				{label} · {statusText}
-				{source}
-			</p>
+			<div className="flex flex-wrap items-center gap-2 rounded border border-border/70 bg-surface-0/70 px-3 py-2 text-xs">
+				{header}
+			</div>
 		);
-	return <PromptText label={`${label} · ${statusText}${source}`} text={evidence.text} />;
+	return (
+		<details className="rounded border border-border bg-surface-0">
+			<summary className="cursor-pointer px-3 py-2 text-sm text-text-primary">{header}</summary>
+			<pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words px-3 pb-3 text-xs">{evidence.text}</pre>
+		</details>
+	);
 }
 
 function PromptLayerEditor({
@@ -102,7 +136,16 @@ function PromptLayerEditor({
 	const [error, setError] = useState<string | null>(null);
 	const [notice, setNotice] = useState<"saved" | "saved_preview_unavailable" | null>(null);
 	const [working, setWorking] = useState(false);
-	const supportsEditing = layer !== "nativeBase" || harness !== "cursor";
+	const nativeBaseUnsupportedReason =
+		layer === "nativeBase" ? getNativeBaseSystemPromptUnsupportedReason(harness) : null;
+	const supportsEditing = nativeBaseUnsupportedReason === null;
+	const isCustomized = data.settings[layer] !== null;
+	const startupPromptAppendNote =
+		layer !== "nativeBase" && usesStartupUserPromptForSystemPromptAppend(harness)
+			? layer === "sidebarGuidance"
+				? "注意：当前 Harness 仅通过非空启动用户消息注入指导；首页侧边栏以空提示词自动启动时不会自动注入。"
+				: "注意：当前 Harness 通过启动用户消息前拼注入，仅在启动时携带非空初始 Prompt 时生效。"
+			: null;
 	function update(value: string | null) {
 		setDraft(value);
 		setPreview(null);
@@ -163,11 +206,41 @@ function PromptLayerEditor({
 	return (
 		<div className="space-y-4">
 			<div className="space-y-2">
-				<label htmlFor={editorId} className="text-sm font-medium text-text-primary">
-					{layerLabels[layer]}
-				</label>
+				<div className="space-y-1">
+					<div className="flex flex-wrap items-center gap-2">
+						{supportsEditing ? (
+							<label htmlFor={editorId} className="text-sm font-medium text-text-primary">
+								{layerLabels[layer]}
+							</label>
+						) : (
+							<span className="text-sm font-medium text-text-primary">{layerLabels[layer]}</span>
+						)}
+						<span
+							className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+								!supportsEditing
+									? "bg-surface-3 text-text-tertiary"
+									: isCustomized
+										? "bg-accent/15 text-accent"
+										: "bg-surface-3 text-text-secondary"
+							}`}
+						>
+							{!supportsEditing ? "不支持" : isCustomized ? "已自定义" : "默认"}
+						</span>
+					</div>
+					<p className="text-xs text-text-secondary">{layerDescriptions[layer]}</p>
+					{startupPromptAppendNote && (
+						<p role="note" className="text-xs text-status-gold">
+							{startupPromptAppendNote}
+						</p>
+					)}
+				</div>
 				{!supportsEditing && (
-					<p className="text-sm text-text-secondary">Cursor CLI 未提供基础系统提示词替换入口。</p>
+					<p
+						role="note"
+						className="rounded border border-border bg-surface-2/50 px-3 py-2.5 text-sm text-text-secondary"
+					>
+						{nativeBaseUnsupportedReason}
+					</p>
 				)}
 				{supportsEditing && (
 					<>
@@ -273,8 +346,16 @@ function PromptLayerEditor({
 				)}
 			</div>
 			{displayedPreview && (
-				<section aria-label="下次新会话预览" className="space-y-2 border-t border-border pt-3">
-					<h3 className="text-sm font-semibold">下次新会话预览</h3>
+				<section
+					aria-label="下次新会话预览"
+					className="space-y-2 rounded-md border border-border bg-surface-2/30 p-3"
+				>
+					<div className="flex items-center justify-between gap-2">
+						<h3 className="text-xs font-semibold tracking-wide text-text-primary">下次新会话预览</h3>
+						<span className="rounded bg-surface-3 px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
+							预览
+						</span>
+					</div>
 					{displayedPreview.configurationError && (
 						<p role="alert" className="text-sm text-status-red">
 							{displayedPreview.configurationError}
@@ -374,12 +455,17 @@ function SystemPromptHarnessEditor({
 		);
 	return (
 		<div className="space-y-4">
-			<p className="text-xs text-text-secondary">
-				保存后仅应用于此实例上该 Harness 的新独立会话。显式原生配置优先。
-			</p>
 			{task && (
-				<section aria-label="本次启动记录" className="space-y-2">
-					<h3 className="text-sm font-semibold">本次启动记录</h3>
+				<section
+					aria-label="本次启动记录"
+					className="space-y-2 rounded-md border border-border bg-surface-2/40 p-3"
+				>
+					<div className="flex items-center justify-between gap-2">
+						<h3 className="text-xs font-semibold tracking-wide text-text-primary">本次启动记录</h3>
+						<span className="rounded bg-surface-3 px-1.5 py-0.5 text-[11px] font-medium text-text-secondary">
+							只读
+						</span>
+					</div>
 					<PromptEvidence label="基础提示词" evidence={data.nativeBaseEvidence} />
 					<PromptEvidence label="追加渠道" evidence={data.recordedLaunch?.append} />
 					{data.recordedLaunch?.nativeAppend && (
@@ -391,45 +477,74 @@ function SystemPromptHarnessEditor({
 					))}
 				</section>
 			)}
-			<div className="flex flex-wrap gap-1" role="group" aria-label="提示词配置项">
-				{layers.map((value) => (
-					<Button
-						key={value}
-						size="sm"
-						variant={layer === value ? "primary" : "ghost"}
-						aria-pressed={layer === value}
-						onClick={() => setLayer(value)}
-					>
-						{layerLabels[value]}
-					</Button>
-				))}
-			</div>
-			{layers.map((value) => (
-				<div key={value} hidden={layer !== value}>
-					<PromptLayerEditor
-						data={data}
-						workspaceId={workspaceId}
-						harness={harness}
-						task={task}
-						layer={value}
-						minimumPreviewRevision={Math.max(lastSavedRevision, data.settings.revision)}
-						onSaveRevision={(revision) => setLastSavedRevision((current) => Math.max(current, revision))}
-						onSaved={(next) =>
-							setData((current) =>
-								!current || next.settings.revision >= current.settings.revision ? next : current,
-							)
-						}
-						onReload={() => setRefresh((current) => current + 1)}
-					/>
+			<section aria-label="提示词配置" className="space-y-3 rounded-md border border-border bg-surface-1 p-3">
+				<div className="flex flex-wrap items-center justify-between gap-2">
+					<h3 className="text-xs font-semibold tracking-wide text-text-primary">提示词配置</h3>
+					<span className="text-[11px] text-text-secondary">
+						保存后仅应用于此实例上该 Harness 的新独立会话，显式原生配置优先
+					</span>
 				</div>
-			))}
+				<div className="flex flex-wrap gap-1.5" role="group" aria-label="提示词配置项">
+					{layers.map((value) => {
+						const isActive = layer === value;
+						const isUnsupported =
+							value === "nativeBase" && getNativeBaseSystemPromptUnsupportedReason(harness) !== null;
+						const isCustomized = data.settings[value] !== null;
+						const badgeText = isUnsupported ? "不支持" : isCustomized ? "已自定义" : "默认";
+						const badgeClassName = isUnsupported
+							? isActive
+								? "bg-accent-fg/15 text-accent-fg/80"
+								: "bg-surface-3 text-text-tertiary"
+							: isCustomized
+								? isActive
+									? "bg-accent-fg/20 text-accent-fg"
+									: "bg-accent/15 text-accent"
+								: isActive
+									? "bg-accent-fg/15 text-accent-fg/90"
+									: "bg-surface-3 text-text-secondary";
+						return (
+							<Button
+								key={value}
+								size="sm"
+								variant={isActive ? "primary" : "ghost"}
+								aria-label={layerLabels[value]}
+								aria-pressed={isActive}
+								onClick={() => setLayer(value)}
+							>
+								<span>{layerLabels[value]}</span>
+								<span className={`rounded px-1 py-0.5 text-[10px] leading-none font-medium ${badgeClassName}`}>
+									{badgeText}
+								</span>
+							</Button>
+						);
+					})}
+				</div>
+				{layers.map((value) => (
+					<div key={value} hidden={layer !== value}>
+						<PromptLayerEditor
+							data={data}
+							workspaceId={workspaceId}
+							harness={harness}
+							task={task}
+							layer={value}
+							minimumPreviewRevision={Math.max(lastSavedRevision, data.settings.revision)}
+							onSaveRevision={(revision) => setLastSavedRevision((current) => Math.max(current, revision))}
+							onSaved={(next) =>
+								setData((current) =>
+									!current || next.settings.revision >= current.settings.revision ? next : current,
+								)
+							}
+							onReload={() => setRefresh((current) => current + 1)}
+						/>
+					</div>
+				))}
+			</section>
 		</div>
 	);
 }
 
 interface SystemPromptDialogProps {
 	open: boolean;
-	openingRequestSequence: number;
 	onOpenChange: (open: boolean) => void;
 	workspaceId: string | null;
 	initialHarness: SystemPromptHarness;
@@ -473,74 +588,102 @@ function SystemPromptDialogForm({ open, onOpenChange, workspaceId, initialHarnes
 		</NonModalFormDialog>
 	);
 }
-const SystemPromptDialog = hostNonModalFloatingForm(SystemPromptDialogForm, {
-	formKind: "AgentSystemPromptDialog",
-	isOpen: (props) => props.open,
-	openingRequestIdentity: (props) => props.openingRequestSequence,
-	revealDetail: (props) => props.initialHarness,
-	instanceIdentity: (props) =>
-		JSON.stringify([
-			props.workspaceId,
-			props.task?.taskId,
-			props.task?.createdAt,
-			props.task?.conversationSessionId,
-			props.task ? props.initialHarness : null,
-		]),
-	ownership: (props) =>
-		props.task
-			? {
-					workspaceId: props.workspaceId,
-					taskId: props.task.taskId,
-					taskIncarnationCreatedAtEpochMs: props.task.createdAt,
-				}
-			: { workspaceId: props.workspaceId },
-	withClose: (props, close) => ({
-		...props,
-		open: true,
-		onOpenChange: (open) => {
-			if (!open) close();
-		},
-	}),
-	onClosed: (props) => props.onOpenChange(false),
-});
 
 export function AgentSystemPromptButton({
 	workspaceId,
 	agentId,
 	task,
 	compact = false,
+	disabledReason = null,
+	buttonClassName,
 }: {
 	workspaceId: string | null;
 	agentId: RuntimeAgentId | null;
 	task?: SystemPromptTaskTarget;
 	compact?: boolean;
+	disabledReason?: string | null;
+	buttonClassName?: string;
 }) {
-	const [open, setOpen] = useState(false);
-	const [openingRequestSequence, setOpeningRequestSequence] = useState(0);
+	const host = useNonModalFloatingFormWindowHost();
+	const [localOpen, setLocalOpen] = useState(false);
 	const harness = harnesses.find(([id]) => id === agentId)?.[0];
-	if (task && !harness) return null;
+	const unsupportedAgentReason =
+		task && !harness
+			? agentId
+				? `当前 Agent（${agentId}）暂不支持系统提示词配置`
+				: "当前会话尚未确定 Agent，暂不支持系统提示词配置"
+			: null;
+	const resolvedDisabledReason = disabledReason ?? unsupportedAgentReason;
+	const isDisabled = resolvedDisabledReason !== null;
+	const targetHarness: SystemPromptHarness = harness ?? "claude";
+	const instanceIdentity = JSON.stringify([
+		workspaceId,
+		task?.taskId,
+		task?.createdAt,
+		task?.conversationSessionId,
+		task ? targetHarness : null,
+	]);
+	const handleOpen = (event: MouseEvent<HTMLButtonElement>) => {
+		if (isDisabled) return;
+		if (host) {
+			host.openWindow({
+				formKind: "AgentSystemPromptDialog",
+				focusReturnElementCapturedAtOpeningRequest: event.currentTarget,
+				instanceIdentity,
+				ownership: task
+					? {
+							workspaceId,
+							taskId: task.taskId,
+							taskIncarnationCreatedAtEpochMs: task.createdAt,
+						}
+					: { workspaceId },
+				revealDetail: targetHarness,
+				render: (session) => (
+					<SystemPromptDialogForm
+						open
+						onOpenChange={(nextOpen) => {
+							if (!nextOpen) session.close();
+						}}
+						workspaceId={workspaceId}
+						initialHarness={targetHarness}
+						task={task}
+					/>
+				),
+			});
+			return;
+		}
+		setLocalOpen(true);
+	};
+	const tooltipContent = resolvedDisabledReason
+		? `系统提示词 · ${resolvedDisabledReason}`
+		: compact
+			? "系统提示词"
+			: null;
+	const button = (
+		<Button
+			size="sm"
+			variant="ghost"
+			className={buttonClassName ?? (compact ? "shrink-0" : undefined)}
+			aria-label="系统提示词"
+			disabled={isDisabled}
+			icon={<FileSliders size={14} />}
+			onClick={handleOpen}
+		>
+			{compact ? null : "系统提示词"}
+		</Button>
+	);
 	return (
 		<>
-			<Button
-				size="sm"
-				variant="ghost"
-				aria-label="系统提示词"
-				title="系统提示词"
-				icon={<FileSliders size={14} />}
-				onClick={() => {
-					setOpeningRequestSequence((current) => current + 1);
-					setOpen(true);
-				}}
-			>
-				{compact ? null : "系统提示词"}
-			</Button>
-			{open && (
-				<SystemPromptDialog
-					open={open}
-					openingRequestSequence={openingRequestSequence}
-					onOpenChange={setOpen}
+			<Tooltip side="bottom" content={tooltipContent}>
+				{button}
+			</Tooltip>
+			{!host && localOpen && !isDisabled && (
+				<SystemPromptDialogForm
+					key={instanceIdentity}
+					open={localOpen}
+					onOpenChange={setLocalOpen}
 					workspaceId={workspaceId}
-					initialHarness={harness ?? "claude"}
+					initialHarness={targetHarness}
 					task={task}
 				/>
 			)}

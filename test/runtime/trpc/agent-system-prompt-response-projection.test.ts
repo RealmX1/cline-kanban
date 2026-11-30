@@ -133,4 +133,19 @@ describe("system prompt evidence is scoped to the editor", () => {
 			expect(item?.codexNativeSessionControlEndpoint).toEqual(summary.codexNativeSessionControlEndpoint);
 		}
 	});
+
+	it("rejects saving nativeBase for antigravity with BAD_REQUEST", async () => {
+		const caller = createTestCaller();
+		await expect(
+			caller.agentSystemPrompt.save({
+				harness: "antigravity",
+				layer: "nativeBase",
+				expectedValue: null,
+				value: "Unsupported base",
+			}),
+		).rejects.toMatchObject({
+			code: "BAD_REQUEST",
+			message: "Antigravity CLI 未提供基础系统提示词替换入口。",
+		});
+	});
 });

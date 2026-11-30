@@ -4,9 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CardDetailView } from "@/components/card-detail-view";
 import type { AgentTerminalPanelProps } from "@/components/detail-panels/agent-terminal-panel";
+import { NonModalFloatingFormWindowHostProvider } from "@/components/non-modal-floating-form-window-host-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { DEFAULT_DETAIL_TERMINAL_PANEL_WIDTH_PX } from "@/resize/use-card-detail-layout";
 import { useSidebarVisibilityLayout } from "@/resize/use-sidebar-visibility-layout";
+import * as agentSystemPromptQueries from "@/runtime/agent-system-prompt-query";
 import * as taskVisualizationQueries from "@/runtime/task-visualization-query";
 import type {
 	RuntimeAgentSessionTransport,
@@ -2464,5 +2466,192 @@ describe("CardDetailView", () => {
 			}),
 		);
 		expect(lastRefreshKey()).toBe("1:commit-1:user:live:0");
+	});
+
+	it("Focus View 连续切卡不产生重复的系统提示词僵尸按钮，纯图标入口在不支持场景保持渲染且置灰不可用", async () => {
+		const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const readSystemPromptSpy = vi.spyOn(agentSystemPromptQueries, "readAgentSystemPromptEditor").mockResolvedValue({
+			settings: { revision: 0, taskGuidance: null, sidebarGuidance: null, extraAppend: null, nativeBase: null },
+			templates: { taskGuidance: "默认任务指导", sidebarGuidance: "默认 Sidebar 指导" },
+			nextLaunch: {
+				kanbanGuidance: "默认任务指导",
+				generatedGuidance: [],
+				extraAppend: null,
+				nativeBase: null,
+				explicitBaseSource: null,
+				explicitAppendSource: null,
+			},
+			recordedLaunch: null,
+			nativeBaseEvidence: { status: "unrecorded", source: null, text: null },
+		});
+		mockAgentTerminalPanel.mockImplementation(({ headerInformationContent }) => (
+			<div data-testid="agent-terminal-header">{headerInformationContent}</div>
+		));
+		try {
+			const makeSelection = (taskId: string, createdAt: number, agentId: BoardCard["agentId"]): CardSelection => {
+				const card = { ...createCard(taskId), createdAt, agentId };
+				const columns: BoardColumn[] = [
+					{ id: "backlog", title: "Backlog", cards: [] },
+					{ id: "in_progress", title: "In Progress", cards: [card] },
+					{ id: "review", title: "Review", cards: [] },
+					{ id: "validation", title: "Validation", cards: [] },
+					{ id: "trash", title: "Done", cards: [] },
+				];
+				return { card, column: columns[1]!, allColumns: columns };
+			};
+			const renderTask = async (
+				taskId: string,
+				createdAt: number,
+				agentId: NonNullable<BoardCard["agentId"]>,
+				workspaceId = "workspace-1",
+				extraSessions: Record<string, RuntimeTaskSessionSummary> = {},
+			) => {
+				const mainSummary = createSessionSummary(taskId, { agentId });
+				await act(async () =>
+					root.render(
+						<NonModalFloatingFormWindowHostProvider>
+							<CardDetailView
+								selection={makeSelection(taskId, createdAt, agentId)}
+								currentProjectId={workspaceId}
+								selectedAgentId={agentId}
+								sessionSummary={mainSummary}
+								taskSessions={{ [taskId]: mainSummary, ...extraSessions }}
+								onSessionSummary={() => {}}
+								onCardSelect={() => {}}
+								onTaskDragEnd={() => {}}
+								onMoveToTrash={() => {}}
+								bottomTerminalOpen={false}
+								bottomTerminalTaskId={null}
+								bottomTerminalSummary={null}
+								onBottomTerminalClose={() => {}}
+							/>
+						</NonModalFloatingFormWindowHostProvider>,
+					),
+				);
+			};
+
+			const steps: Array<{
+				taskId: string;
+				createdAt: number;
+				agentId: NonNullable<BoardCard["agentId"]>;
+				enabled: boolean;
+			}> = [
+				{ taskId: "f2b42", createdAt: 1001, agentId: "codex", enabled: true },
+				{ taskId: "bda61", createdAt: 1002, agentId: "codex", enabled: true },
+				{ taskId: "f2b42", createdAt: 1001, agentId: "codex", enabled: true },
+				{ taskId: "ad16b", createdAt: 1003, agentId: "claude", enabled: true },
+				{ taskId: "ad0eb", createdAt: 1004, agentId: "antigravity", enabled: true },
+				{ taskId: "dr01d", createdAt: 1005, agentId: "droid", enabled: false },
+				{ taskId: "ad16b", createdAt: 1003, agentId: "claude", enabled: true },
+			];
+
+			for (const step of steps) {
+				await renderTask(step.taskId, step.createdAt, step.agentId);
+				const header = container.querySelector('[data-testid="agent-terminal-header"]');
+				expect(header).not.toBeNull();
+				const promptButtons = header?.querySelectorAll<HTMLButtonElement>('button[aria-label="系统提示词"]') ?? [];
+				expect(promptButtons).toHaveLength(1);
+				expect(promptButtons[0]?.textContent).toBe("");
+				expect(promptButtons[0]?.disabled).toBe(!step.enabled);
+
+				const planButtons =
+					header?.querySelectorAll<HTMLButtonElement>('button[aria-label="下载主会话 Plan"]') ?? [];
+				expect(planButtons).toHaveLength(1);
+				expect(planButtons[0]?.textContent).toBe("");
+			}
+
+			// 切回 Antigravity 主会话并点击唯一按钮，应可正常打开系统提示词浮窗
+			await renderTask("ad0eb", 1004, "antigravity");
+			const agButton = container.querySelector<HTMLButtonElement>(
+				'[data-testid="agent-terminal-header"] button[aria-label="系统提示词"]',
+			);
+			expect(agButton?.disabled).toBe(false);
+			await act(async () => agButton?.click());
+			const floatingDialog = document.querySelector("[data-non-modal-floating-form-window]");
+			expect(floatingDialog).not.toBeNull();
+			expect(
+				floatingDialog?.querySelector('[data-verification-anchor="task-system-prompt:ad0eb"] h2')?.textContent,
+			).toBe("Antigravity");
+
+			// 切到另一张卡后关闭旧浮窗，焦点不能错误落到新卡的「系统提示词」按钮上
+			await renderTask("ad16b", 1003, "claude");
+			const claudeButton = container.querySelector<HTMLButtonElement>(
+				'[data-testid="agent-terminal-header"] button[aria-label="系统提示词"]',
+			);
+			const closeFloatingButton = floatingDialog?.querySelector<HTMLButtonElement>('button[aria-label^="关闭"]');
+			expect(closeFloatingButton).not.toBeNull();
+			await act(async () => closeFloatingButton?.click());
+			expect(document.activeElement).not.toBe(claudeButton);
+
+			// 卡片和会话都未指定 Agent 时，应回退到项目默认 selectedAgentId，避免误置灰
+			const inheritedCard = { ...createCard("fresh1"), createdAt: 1006, agentId: undefined };
+			const inheritedColumns: BoardColumn[] = [
+				{ id: "backlog", title: "Backlog", cards: [] },
+				{ id: "in_progress", title: "In Progress", cards: [inheritedCard] },
+				{ id: "review", title: "Review", cards: [] },
+				{ id: "validation", title: "Validation", cards: [] },
+				{ id: "trash", title: "Done", cards: [] },
+			];
+			const idleSummary = createSessionSummary("fresh1", { agentId: null });
+			await act(async () =>
+				root.render(
+					<NonModalFloatingFormWindowHostProvider>
+						<CardDetailView
+							selection={{ card: inheritedCard, column: inheritedColumns[1]!, allColumns: inheritedColumns }}
+							currentProjectId="workspace-1"
+							selectedAgentId="antigravity"
+							sessionSummary={idleSummary}
+							taskSessions={{ fresh1: idleSummary }}
+							onSessionSummary={() => {}}
+							onCardSelect={() => {}}
+							onTaskDragEnd={() => {}}
+							onMoveToTrash={() => {}}
+							bottomTerminalOpen={false}
+							bottomTerminalTaskId={null}
+							bottomTerminalSummary={null}
+							onBottomTerminalClose={() => {}}
+						/>
+					</NonModalFloatingFormWindowHostProvider>,
+				),
+			);
+			const inheritedButton = container.querySelector<HTMLButtonElement>(
+				'[data-testid="agent-terminal-header"] button[aria-label="系统提示词"]',
+			);
+			expect(inheritedButton?.disabled).toBe(false);
+
+			// 跨实例任务：保持渲染纯 icon 按钮，但呈不可用态
+			await renderTask("ad0eb", 1004, "antigravity", "peer-a~workspace-1");
+			const peerButtons = container.querySelectorAll<HTMLButtonElement>(
+				'[data-testid="agent-terminal-header"] button[aria-label="系统提示词"]',
+			);
+			expect(peerButtons).toHaveLength(1);
+			expect(peerButtons[0]?.disabled).toBe(true);
+
+			// 手机端：收起态顶栏不占用单行宽度，展开任务卡头后提供系统提示词与 Plan 下载入口
+			mockUseIsMobile.mockReturnValue(true);
+			await renderTask("ad0eb", 1004, "antigravity");
+			const mobileHeader = container.querySelector("[data-mobile-focused-task-card-header]");
+			expect(mobileHeader?.querySelector('button[aria-label="系统提示词"]')).toBeNull();
+			expect(mobileHeader?.querySelector('button[aria-label="下载主会话 Plan"]')).toBeNull();
+			const expandMobileCardButton = mobileHeader?.querySelector<HTMLButtonElement>(
+				'button[aria-label="展开任务卡"]',
+			);
+			expect(expandMobileCardButton).not.toBeNull();
+			await act(async () => expandMobileCardButton?.click());
+			expect(mobileHeader?.querySelector<HTMLButtonElement>('button[aria-label="系统提示词"]')?.disabled).toBe(
+				false,
+			);
+			expect(mobileHeader?.querySelector<HTMLButtonElement>('button[aria-label="下载主会话 Plan"]')?.disabled).toBe(
+				false,
+			);
+
+			const duplicateKeyWarnings = consoleErrorSpy.mock.calls.filter((call) =>
+				call.some((arg) => typeof arg === "string" && arg.includes("two children with the same key")),
+			);
+			expect(duplicateKeyWarnings).toHaveLength(0);
+		} finally {
+			readSystemPromptSpy.mockRestore();
+			consoleErrorSpy.mockRestore();
+		}
 	});
 });

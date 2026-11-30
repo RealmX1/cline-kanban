@@ -4309,4 +4309,97 @@ describe("system prompt conflict and delivery evidence regressions", () => {
 		).rejects.toThrow("变量展开后可能超出指导大小限制");
 		expect((await readSystemPromptSettings("claude")).taskGuidance).toBeNull();
 	});
+
+	it("supports Antigravity system prompt settings, inline/deferred append evidence, resume inheritance, and nativeBase rejection", async () => {
+		const cwd = setupTempHome();
+		await expect(
+			saveSystemPromptSetting({
+				harness: "antigravity",
+				layer: "nativeBase",
+				expectedValue: null,
+				value: "Unsupported base",
+			}),
+		).rejects.toThrow("Antigravity CLI 未提供基础系统提示词替换入口。");
+
+		await saveSystemPromptSetting({
+			harness: "antigravity",
+			layer: "taskGuidance",
+			expectedValue: null,
+			value: "Antigravity 指导 {{taskId}}",
+		});
+		await saveSystemPromptSetting({
+			harness: "antigravity",
+			layer: "extraAppend",
+			expectedValue: null,
+			value: "Antigravity 追加",
+		});
+
+		const shortLaunch = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "ag123",
+			cwd,
+			args: [],
+			prompt: "修复顶栏按钮",
+		});
+		expect(
+			shortLaunch.args.some((arg) =>
+				arg.startsWith("--prompt-interactive=Antigravity 指导 ag123\n\nAntigravity 追加\n\n# Task\n修复顶栏按钮"),
+			),
+		).toBe(true);
+		expect(shortLaunch.sessionSystemPromptSnapshot).toMatchObject({
+			harness: "antigravity",
+			kanbanGuidance: "Antigravity 指导 ag123",
+			extraAppend: "Antigravity 追加",
+			append: {
+				status: "handed_to_harness",
+				source: "启动用户消息",
+				text: "Antigravity 指导 ag123\n\nAntigravity 追加",
+			},
+			base: { status: "unrecorded", source: null, text: null },
+		});
+
+		const deferredLaunch = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "ag123",
+			cwd,
+			args: [],
+			prompt: "x".repeat(13 * 1024),
+		});
+		expect(deferredLaunch.deferredStartupPromptText).toContain("Antigravity 指导 ag123");
+		expect(deferredLaunch.sessionSystemPromptSnapshot?.append).toMatchObject({
+			status: "awaiting_user_prompt",
+			source: "启动用户消息",
+			text: "Antigravity 指导 ag123\n\nAntigravity 追加",
+		});
+
+		const resumedLaunch = await prepareAgentLaunch({
+			agentId: "antigravity",
+			taskId: "ag123",
+			cwd,
+			args: [],
+			prompt: "",
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: "11111111-1111-4111-8111-111111111111",
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			priorTaskSessionSummary: {
+				agentId: "antigravity",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: "11111111-1111-4111-8111-111111111111",
+					transcriptPath: null,
+					observedAt: 100,
+				},
+				sessionSystemPromptSnapshot: shortLaunch.sessionSystemPromptSnapshot,
+			} as RuntimeTaskSessionSummary,
+		});
+		expect(resumedLaunch.args).toContain("--conversation");
+		expect(resumedLaunch.sessionSystemPromptSnapshot).toMatchObject({
+			harness: "antigravity",
+			kanbanGuidance: "Antigravity 指导 ag123",
+			extraAppend: "Antigravity 追加",
+			append: { status: "unrecorded", source: null, text: null },
+		});
+	});
 });

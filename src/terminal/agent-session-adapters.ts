@@ -2953,7 +2953,12 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 	});
 	const guidance = systemPromptPlan.guidance;
 	const startupPrefix = guidance ? `${guidance}\n\n# Task\n` : "";
-	if (guidance && preparedAgentLaunch.args.some((text) => text.startsWith(startupPrefix))) {
+	if (
+		guidance &&
+		preparedAgentLaunch.args.some(
+			(text) => text.startsWith(startupPrefix) || text.startsWith(`--prompt-interactive=${startupPrefix}`),
+		)
+	) {
 		recordSystemPromptAppend(systemPromptPlan, "启动用户消息", guidance);
 	}
 	const awaitsDeferredPrompt = Boolean(

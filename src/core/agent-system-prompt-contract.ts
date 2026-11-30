@@ -1,8 +1,33 @@
 import { z } from "zod";
 import { formatCodexConfigurationOverrideTomlValue } from "../codex-conversation-storage/codex-native-configuration-override-toml-value";
 
-export const systemPromptHarnessSchema = z.enum(["claude", "codex", "cursor", "gemini", "opencode", "kimi", "omp"]);
+export const systemPromptHarnessSchema = z.enum([
+	"claude",
+	"codex",
+	"cursor",
+	"gemini",
+	"opencode",
+	"kimi",
+	"omp",
+	"antigravity",
+]);
 export type SystemPromptHarness = z.infer<typeof systemPromptHarnessSchema>;
+
+export function getNativeBaseSystemPromptUnsupportedReason(harness: SystemPromptHarness): string | null {
+	if (harness === "cursor") return "Cursor CLI 未提供基础系统提示词替换入口。";
+	if (harness === "antigravity") return "Antigravity CLI 未提供基础系统提示词替换入口。";
+	return null;
+}
+
+export function usesStartupUserPromptForSystemPromptAppend(harness: SystemPromptHarness): boolean {
+	return (
+		harness === "cursor" ||
+		harness === "gemini" ||
+		harness === "opencode" ||
+		harness === "kimi" ||
+		harness === "antigravity"
+	);
+}
 
 export const systemPromptTemplateVariablePattern =
 	/\{\{(taskId|workspacePath|agentId|commandPrefix|commandReferencePath)\}\}/g;

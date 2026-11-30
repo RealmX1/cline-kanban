@@ -2,6 +2,8 @@ import { Download } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
+import { Spinner } from "@/components/ui/spinner";
+import { Tooltip } from "@/components/ui/tooltip";
 import { fetchTaskMainSessionPlan, startTaskFileDownload } from "@/runtime/task-file-download-query";
 import type { RuntimeTaskMainSessionPlanResponse } from "@/runtime/types";
 
@@ -9,10 +11,12 @@ export function TaskMainSessionPlanDownloadButton({
 	workspaceId,
 	taskId,
 	taskCreatedAtEpochMs,
+	buttonClassName,
 }: {
 	workspaceId: string | null;
 	taskId: string;
 	taskCreatedAtEpochMs: number;
+	buttonClassName?: string;
 }) {
 	const [busy, setBusy] = useState(false);
 	const [open, setOpen] = useState(false);
@@ -82,16 +86,17 @@ export function TaskMainSessionPlanDownloadButton({
 	};
 	return (
 		<>
-			<Button
-				size="sm"
-				variant="ghost"
-				aria-label="下载主会话 Plan"
-				disabled={!workspaceId || busy}
-				icon={<Download size={13} />}
-				onClick={() => void load()}
-			>
-				{busy ? "读取 Plan…" : "下载主会话 Plan"}
-			</Button>
+			<Tooltip side="bottom" content={busy ? "读取 Plan…" : "下载主会话 Plan"}>
+				<Button
+					size="sm"
+					variant="ghost"
+					className={buttonClassName ?? "shrink-0"}
+					aria-label="下载主会话 Plan"
+					disabled={!workspaceId || busy}
+					icon={busy ? <Spinner size={14} /> : <Download size={14} />}
+					onClick={() => void load()}
+				/>
+			</Tooltip>
 			<Dialog open={open} onOpenChange={setOpen} contentAriaDescribedBy="task-main-session-plan-download-notice">
 				<DialogHeader title="下载主会话 Plan" />
 				<DialogBody>
