@@ -11,7 +11,11 @@ import {
 } from "../core/task-main-session-handover-contract";
 import { assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "../core/task-shelving-state";
+import type { RecoverableHookReviewLifecycleEventDeliveries } from "../state/recoverable-hook-review-lifecycle-event-deliveries";
 import { TaskMainSessionHandoverExecutionProhibitedError } from "./codex-main-session-handover-native-fork";
+
+export const MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED =
+	"尚未确认原会话已启动，请先完成 Backlog 启动，再交接主会话。";
 
 export interface TaskMainSessionHandoverStartContext {
 	kind: "main_session_handover";
@@ -51,13 +55,21 @@ export function assertTaskMainSessionHandoverCardCanExecute(
 	assertTaskCardAllowsExecutionUnderPeerInstanceOwnershipTransfer(card);
 }
 
-export function assertOriginalBacklogTaskLaunchOccurred(
+export async function assertOriginalBacklogTaskLaunchOccurred(
 	operation: BacklogTaskStartReadinessOperation | null,
+	hasConfirmedTurnCompletion: RecoverableHookReviewLifecycleEventDeliveries["hasConfirmedTurnCompletion"],
 	...sessionRecords: Readonly<Record<string, RuntimeTaskSessionSummary>>[]
-): void {
+): Promise<void> {
 	if (!operation || operation.review.phase === "started") return;
 	const launch = operation.launchingSessionSnapshot;
 	const launchBoundary = operation.agentProcessLaunchMayHaveBegunAtEpochMs;
+	if (
+		launchBoundary != null &&
+		launch?.runtimeSessionIncarnationId &&
+		doesConversationSessionBelongToTask(launch, operation.taskId) &&
+		(operation.agentProcessLaunchConfirmedAtEpochMs ?? -Infinity) >= launchBoundary
+	)
+		return;
 	// ACP 在实际创建子进程之前就填 startedAt，还需要进程或原生会话证据。
 	if (
 		launchBoundary != null &&
@@ -82,9 +94,23 @@ export function assertOriginalBacklogTaskLaunchOccurred(
 		})
 	)
 		return;
-	throw new TaskMainSessionHandoverExecutionProhibitedError(
-		"尚未确认原会话已启动，请先完成 Backlog 启动，再交接主会话。",
-	);
+	// 重启会覆盖原进程摘要，已应用的原代回合仍能证明实际启动。
+	if (
+		launchBoundary != null &&
+		launch?.runtimeSessionIncarnationId &&
+		launch.agentId != null &&
+		doesConversationSessionBelongToTask(launch, operation.taskId) &&
+		(await hasConfirmedTurnCompletion({
+			workspaceId: operation.workspaceId,
+			taskIncarnationCreatedAtEpochMs: operation.taskIncarnationCreatedAtEpochMs,
+			taskConversationSessionId: launch.taskId,
+			runtimeSessionIncarnationId: launch.runtimeSessionIncarnationId,
+			agentId: launch.agentId,
+			capturedAtOrAfterEpochMs: launchBoundary,
+		}))
+	)
+		return;
+	throw new TaskMainSessionHandoverExecutionProhibitedError(MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED);
 }
 
 export function resolveTaskMainSessionHandoverForDurableTargetResume(

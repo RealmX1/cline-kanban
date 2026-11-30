@@ -5,7 +5,7 @@ import { createCrossProjectTaskWorktreeGitMetadataCache } from "../../../src/ser
 const loadTaskWorkspaceMetadata = vi.hoisted(() => vi.fn());
 vi.mock("../../../src/workspace/task-worktree-git-metadata-probe", () => ({
 	loadTaskWorkspaceMetadata,
-	createBaseRefTipResolver: () => vi.fn(),
+	createEffectiveTaskBaseRefResolver: () => vi.fn(),
 }));
 vi.mock("../../../src/deployment/task-commit-coverage-in-current-deployment", () => ({
 	attachTaskCommitCoverageInCurrentDeploymentToMetadata: async ({

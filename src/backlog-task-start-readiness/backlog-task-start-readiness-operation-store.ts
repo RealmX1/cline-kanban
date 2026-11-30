@@ -46,6 +46,7 @@ const operationSchema = z.object({
 	sameDependencyAttemptCount: z.number().int().nonnegative(),
 	nextAttemptAtEpochMs: z.number(),
 	agentProcessLaunchMayHaveBegunAtEpochMs: z.number().nullable(),
+	agentProcessLaunchConfirmedAtEpochMs: z.number().optional(),
 	launchingSessionSnapshot: runtimeTaskSessionSummarySchema.nullable().default(null),
 	initialPromptSha256: z.string().nullable().default(null),
 	appliedRevisionTaskFingerprint: z.string().nullable(),
