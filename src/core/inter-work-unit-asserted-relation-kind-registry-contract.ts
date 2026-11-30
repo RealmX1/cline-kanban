@@ -252,6 +252,33 @@ export const ASSERTED_INTER_WORK_UNIT_RELATION_EFFECTIVENESS_STATES = ["applied_
 export type AssertedInterWorkUnitRelationEffectivenessState =
 	(typeof ASSERTED_INTER_WORK_UNIT_RELATION_EFFECTIVENESS_STATES)[number];
 
+// ad16b M9：跨实例认领时从来源实例导入的断言（写入方路径 peer_instance_claim_import）。两端都已认领到本机时，
+// 来源上已生效的关系在本机重建；这里记下它在来源上的样子。来源上的决策来源只用于呈现与「只收紧」的撤销权判定，
+// 不当作本机用户的同意（见 listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance）。
+export const assertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaimSchema = z
+	.object({
+		sourcePersistentKanbanInstanceId: z.string(),
+		sourceKanbanInstanceDisplayNameAtImport: z.string().nullable(),
+		sourceRelationId: z.string(),
+		sourceAssertedRelationStateVersion: z.number().int(),
+		sourceRelationFirstEstablishedAt: z.number(),
+		sourceRelationAsserterActorKind: z.string(),
+		sourceDecisionSourcesOfEffectiveAssertion: z.array(z.string()),
+		// 两端各自的认领（主语、锚点顺序）。
+		peerTaskClaimIdsOfRelationEndpoints: z.array(z.string()),
+		// 来源上并入过内容的全部 agent 贡献方（含首个断言方）：已认领到本机的换成本机卡；其余（还在来源上的卡、独立会话、
+		// 更早一跳导入时就没映射上的）只记个数。投影把前者并进本机的贡献方列表；后者大于 0 时，任何读者都不能把这条关系
+		// 当成「本方断言」——他方写的属性 / 证据不能借导入进读者会话（d-confirm §3.5）。
+		sourceContributingAgentWorkUnitRefsClaimedToThisInstance: z
+			.array(interWorkUnitRelationWorkUnitReferenceSchema)
+			.default([]),
+		sourceContributingAgentCountNotClaimedToThisInstance: z.number().int().nonnegative().default(0),
+	})
+	.passthrough();
+export type AssertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaim = z.infer<
+	typeof assertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaimSchema
+>;
+
 export const assertedInterWorkUnitRelationSchema = z
 	.object({
 		relationId: z.string(),
@@ -286,9 +313,25 @@ export const assertedInterWorkUnitRelationSchema = z
 		revokedAt: z.number().nullable(),
 		relationAssertionRevocationReason: z.string().nullable(),
 		revokedByActorKind: z.string().nullable(),
+		importedFromSourceKanbanInstanceAtPeerTaskClaim:
+			assertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaimSchema.optional(),
 	})
 	.passthrough();
 export type AssertedInterWorkUnitRelation = z.infer<typeof assertedInterWorkUnitRelationSchema>;
+
+// 本机的决策来源 + 认领导入时来源上的决策来源。用于呈现（来源上经用户确认的，本机也按已确认呈现）与撤销权
+// （来源上含用户显式同意的，本机的 agent 撤销同样要过用户）——两处都只会更严，不会因为导入而放宽。
+export function listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance(
+	relation: Pick<
+		AssertedInterWorkUnitRelation,
+		"decisionSourcesOfEffectiveAssertion" | "importedFromSourceKanbanInstanceAtPeerTaskClaim"
+	>,
+): string[] {
+	return [
+		...(relation.decisionSourcesOfEffectiveAssertion ?? []),
+		...(relation.importedFromSourceKanbanInstanceAtPeerTaskClaim?.sourceDecisionSourcesOfEffectiveAssertion ?? []),
+	];
+}
 
 // 旧 runtime 的响应没有贡献方字段时退用首个断言方（那时只有首个断言方的内容可以确定归属）。
 export function listRelationContributingAgentWorkUnitRefsOfAssertedRelation(
@@ -310,13 +353,25 @@ export function listRelationContributingAgentWorkUnitRefsOfAssertedRelation(
 export function isAssertedRelationPresentedAsAssertedByReaderOrConfirmed(input: {
 	relation: Pick<
 		AssertedInterWorkUnitRelation,
-		"relationContributingAgentWorkUnitRefs" | "relationAsserterWorkUnitRef" | "decisionSourcesOfEffectiveAssertion"
+		| "relationContributingAgentWorkUnitRefs"
+		| "relationAsserterWorkUnitRef"
+		| "decisionSourcesOfEffectiveAssertion"
+		| "importedFromSourceKanbanInstanceAtPeerTaskClaim"
 	>;
 	isReaderWorkUnit: (workUnit: InterWorkUnitRelationWorkUnitReference) => boolean;
 }): boolean {
-	const decisionSourcesOfEffectiveAssertion = input.relation.decisionSourcesOfEffectiveAssertion ?? [];
+	const decisionSourcesOfEffectiveAssertion = listDecisionSourcesOfAssertedRelationIncludingSourceKanbanInstance(
+		input.relation,
+	);
 	if (decisionSourcesOfEffectiveAssertion.some(isUserOrIndependentVerifierConfirmationDecisionSource)) {
 		return true;
+	}
+	// 认领导入的关系：来源上有本机映射不到的贡献方时，内容不全是读者写的。
+	if (
+		(input.relation.importedFromSourceKanbanInstanceAtPeerTaskClaim
+			?.sourceContributingAgentCountNotClaimedToThisInstance ?? 0) > 0
+	) {
+		return false;
 	}
 	const contributingAgentWorkUnitRefs = listRelationContributingAgentWorkUnitRefsOfAssertedRelation(input.relation);
 	return contributingAgentWorkUnitRefs.length > 0 && contributingAgentWorkUnitRefs.every(input.isReaderWorkUnit);

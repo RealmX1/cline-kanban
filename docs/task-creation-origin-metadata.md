@@ -96,7 +96,7 @@ B 在本次改动之前发起的跨实例建卡，B 侧没有反向记录。
 
 ## 投影版本
 
-`RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION` 原创始来源实现由 6 升到 7，增加建卡快照后升到 8。版本号只决定从头重放（3484 实测冷启动约 0.6s），没有持久缓存要迁移。之后再改投影规则继续递增；与 ad16b 的约定是谁后合入谁取下一个号。
+`RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION` 原创始来源实现由 6 升到 7，增加建卡快照后升到 8，ad16b M9 增加跨实例接续关系后升到 9。版本号只决定从头重放（3484 实测冷启动约 0.6s），没有持久缓存要迁移。之后再改投影规则继续递增；与 ad16b 的约定是谁后合入谁取下一个号。
 
 ## 展示面
 

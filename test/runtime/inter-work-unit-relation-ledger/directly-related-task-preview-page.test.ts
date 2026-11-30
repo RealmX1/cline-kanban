@@ -72,7 +72,12 @@ function createPreviewHarness() {
 				mutedInPresentationByActorKind: "web_ui_user",
 			});
 	};
-	const addAsserted = (id: string, neighbor: KanbanBoardCardWorkUnitQualifiedReference, effective = true) => {
+	const addAsserted = (
+		id: string,
+		neighbor: KanbanBoardCardWorkUnitQualifiedReference,
+		effective = true,
+		overrides: Partial<AssertedInterWorkUnitRelation> = {},
+	) => {
 		const relation: AssertedInterWorkUnitRelation = {
 			relationId: id,
 			relationKind: "reference_is_generally_related_with",
@@ -98,6 +103,7 @@ function createPreviewHarness() {
 			revokedAt: null,
 			relationAssertionRevocationReason: null,
 			revokedByActorKind: null,
+			...overrides,
 		};
 		const state = projectionState.assertedInterWorkUnitRelationProjectionState;
 		state.assertedRelationsByRelationId.set(id, relation);
@@ -151,6 +157,45 @@ describe("直接关联任务的轻量分页预览", () => {
 				expect.objectContaining({ relationId: "asserted", directionFromPreviewSubject: "symmetric" }),
 			]),
 		);
+	});
+
+	it("认领时从来源设备导入的断言：按来源上的决定给决策来源，并标出是导入的", async () => {
+		const h = createPreviewHarness();
+		const neighbor = task("neighbor");
+		h.addTask(neighbor);
+		h.addAsserted("imported", neighbor, true, {
+			relationAsserterActorKind: "kanban_runtime_system_component",
+			relationAsserterPolicyIdentityKey: "peer_instance_claim_import",
+			decisionSourcesOfEffectiveAssertion: [
+				"already_effective_on_source_kanban_instance_imported_at_peer_task_claim",
+			],
+			importedFromSourceKanbanInstanceAtPeerTaskClaim: {
+				sourcePersistentKanbanInstanceId: "aaaaaaaaaaaa",
+				sourceKanbanInstanceDisplayNameAtImport: "ws-a",
+				sourceRelationId: "source-relation",
+				sourceAssertedRelationStateVersion: 1,
+				sourceRelationFirstEstablishedAt: 1,
+				sourceRelationAsserterActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce",
+				sourceDecisionSourcesOfEffectiveAssertion: [
+					"asserted_directly_by_user_in_web_ui_with_verified_user_decision_nonce",
+				],
+				peerTaskClaimIdsOfRelationEndpoints: ["claim-1", "claim-2"],
+				sourceContributingAgentWorkUnitRefsClaimedToThisInstance: [],
+				sourceContributingAgentCountNotClaimedToThisInstance: 0,
+			},
+		});
+		h.addAsserted("local", task("local-neighbor"));
+		h.addTask(task("local-neighbor"));
+		const relations = (await h.read()).entries.flatMap((entry) => entry.relations);
+		expect(relations.find((relation) => relation.relationId === "imported")).toMatchObject({
+			assertionDecisionSources: expect.arrayContaining([
+				"asserted_directly_by_user_in_web_ui_with_verified_user_decision_nonce",
+			]),
+			importedFromSourceKanbanInstanceAtClaim: true,
+		});
+		expect(relations.find((relation) => relation.relationId === "local")).toMatchObject({
+			importedFromSourceKanbanInstanceAtClaim: false,
+		});
 	});
 
 	it("迁移邻居的预览和导航返回当前位置，同时保留唯一身份与全部关系", async () => {

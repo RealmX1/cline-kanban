@@ -77,7 +77,7 @@ _Avoid_：assertionOriginChannel、eventCaptureChannel 等旧的多套来源枚�
 _Avoid_：推断、inferred（全局禁用；改说「间接证据」「待确认」「抽取或建议类来源」）
 
 **工作单元间关系（Inter-Work-Unit Relation）**：
-两个工作单元之间一条有类型、有方向的联系，端点一律是卡片限定引用或会话身份键。分「记录型」和「断言型」两个品种；类型名一律带轴前缀，以免与 thread graph 的 turn 级边（`TurnRelationEdge` 的 `continues` / `forks_from` 等）同名。词表共 21 个 kind，见「关系轴」。
+两个工作单元之间一条有类型、有方向的联系，端点一律是卡片限定引用或会话身份键。分「记录型」和「断言型」两个品种；类型名一律带轴前缀，以免与 thread graph 的 turn 级边（`TurnRelationEdge` 的 `continues` / `forks_from` 等）同名。词表共 23 个 kind，见「关系轴」。
 _Avoid_：dependency、edge、link（`link` 只是已退役的旧 CLI 动词）、裸词 relation、Task Relation（节点已不只是卡片）
 
 **主体与锚点（Relation Statement Subject / Anchor）**：
@@ -86,7 +86,7 @@ _Avoid_：source / target、from / to（写入动词的 flag 按对端角色命�
 
 **关系轴（Relation Axis）**：
 关系按五条轴组织，约束跟轴走。品种由前缀唯一决定：
-- 来源 `provenance_`（记录型，3 个）：`provenance_created_by`、`provenance_resumed_and_adopted_conversation_session_of`、`provenance_forked_conversation_session_of`；
+- 来源 `provenance_`（记录型，5 个）：`provenance_created_by`、`provenance_resumed_and_adopted_conversation_session_of`、`provenance_forked_conversation_session_of`、`provenance_split_from_side_conversation_of`、`provenance_claimed_across_kanban_instances_from`（ad16b M9：A 上已迁出的卡由另一实例上的卡接续，主语是另一实例上的接续卡，只在迁出方投影，见 `docs/peer-kanban-instance-task-claim.md`「跨实例关系接续」）；
 - 交互 `interaction_`（记录型，4 个，按效果分类）：`interaction_agent_session_dispatched_or_controlled_by`、`interaction_requirements_amended_by`、`interaction_execution_configuration_changed_by`、`interaction_board_lifecycle_transitioned_by`；
 - 义务 `obligation_`（断言型，7 个）：`obligation_is_decomposed_subtask_of`、`obligation_fully_covers_requirements_of`、`obligation_partially_covers_requirements_of`、`obligation_takes_over_all_remaining_obligations_of`、`obligation_renders_obsolete_requirements_of`、`obligation_scope_boundary_excludes_work_owned_by`、`obligation_is_forbidden_to_mutate_resources_of`；
 - 门 `gate_`（1 个，只是门实体的投影，不能直接断言）：`gate_waits_for_condition_on`；
@@ -122,7 +122,7 @@ _Avoid_：TurnRef 判别联合（两种身份都已知时会丢失对应关系�
 _Avoid_：审批单、approval request、pending relation
 
 **确认策略（Confirmation Strategy）**：
-只指 S1–S6 六种生效方式：S1 立即生效不经审阅；S2 立即生效、限时可否决；S3 独立自动核验通过后生效，否则按行回退；S4 等用户决定、截止后按提议生效（不算显式同意）；S5 等用户决定、截止后作废并交还提议方；S6 无期限等用户明确决定。每种变更允许哪些策略由授权矩阵（M1–M28）按行明文列出，这是唯一授权源。
+只指 S1–S6 六种生效方式：S1 立即生效不经审阅；S2 立即生效、限时可否决；S3 独立自动核验通过后生效，否则按行回退；S4 等用户决定、截止后按提议生效（不算显式同意）；S5 等用户决定、截止后作废并交还提议方；S6 无期限等用户明确决定。每种变更允许哪些策略由授权矩阵（M1–M29）按行明文列出，这是唯一授权源。M29（ad16b M9）是「已在来源实例生效的断言随认领导入」：写入方路径 `peer_instance_claim_import`，决策来源 `already_effective_on_source_kanban_instance_imported_at_peer_task_claim`，确认策略版本随之升到 3。
 _Avoid_：autonomy、confirmation policy、risk tier、「底线 + 只能收紧」（已废止的模型）
 
 **决策来源（Decision Provenance）**：

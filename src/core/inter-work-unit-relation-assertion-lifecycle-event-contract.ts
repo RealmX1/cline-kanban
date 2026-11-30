@@ -3,7 +3,8 @@
 // §4.2（决策来源）、§8（创建事件必填字段）。读盘一律容忍未知取值（同 inter-work-unit-relation-ledger-event-contract.ts 的纪律）。
 
 // 每条族 4 事件都记这个版本：将来改矩阵或规则时，重放据此知道当初按哪套规则路由（d-confirm §4.8：已发生的迁移不重判）。
-export const RELATION_AFFECTING_CONFIRMABLE_CHANGE_CONFIRMATION_POLICY_VERSION = 2;
+// 3（ad16b M9）：矩阵加 M29「已在来源实例生效的断言随认领导入」。
+export const RELATION_AFFECTING_CONFIRMABLE_CHANGE_CONFIRMATION_POLICY_VERSION = 3;
 
 // 自然键的推导规则版本（kind + 有序限定端点 + 影响语义的关键属性，d-confirm §4.7）。改推导规则必须升版本，
 // 否则新旧事件的自然键对不上，去重与墓碑抑制会悄悄失效。
@@ -75,6 +76,9 @@ export const RELATION_AFFECTING_CONFIRMABLE_CHANGE_DECISION_SOURCES = [
 	"proposer_withdrew_before_decision",
 	"policy_floor_tightened_while_pending",
 	"displaced_by_higher_priority_pending_change",
+	// ad16b M9（M29）：来源实例上已经生效，两端都认领到本机后随认领导入。不是本机用户的同意；来源上的决策来源另记在
+	// 关系的 importedFromSourceKanbanInstanceAtPeerTaskClaim 里。
+	"already_effective_on_source_kanban_instance_imported_at_peer_task_claim",
 ] as const;
 export type RelationAffectingConfirmableChangeDecisionSource =
 	(typeof RELATION_AFFECTING_CONFIRMABLE_CHANGE_DECISION_SOURCES)[number];

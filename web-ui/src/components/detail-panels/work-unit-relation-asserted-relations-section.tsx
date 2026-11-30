@@ -23,6 +23,7 @@ import type {
 	AssertedRelationRowFromPanelSubjectPerspective,
 	WorkUnitAssertedRelationNeighborhoodPresentation,
 } from "@/hooks/work-unit-asserted-relation-neighborhood-presentation-model";
+import { RELATION_GRAPH_LABELS } from "@/hooks/work-unit-relation-kind-display-labels";
 
 export const ASSERTED_RELATIONS_GROUP_TITLE_FOR_ASSERTED_OR_CONFIRMED = "Asserted";
 export const ASSERTED_RELATIONS_GROUP_TITLE_FOR_UNILATERAL_DECLARATIONS = "Declared by another task · not confirmed";
@@ -155,6 +156,13 @@ function AssertedRelationRow({
 						>
 							{assertedRelationRow.assertedRelationDecisionSourceLabel}
 						</RelationStatusBadge>
+						{assertedRelationRow.importedFromSourceKanbanInstanceDisplayName ? (
+							// 两张卡都认领到了本机：关系照来源上的决定重建，决策来源标签显示的是来源上的决定。
+							<RelationStatusBadge className="bg-status-purple/15 text-status-purple">
+								{RELATION_GRAPH_LABELS.asserted_relation_imported_from_source_kanban_instance_at_claim}：
+								{assertedRelationRow.importedFromSourceKanbanInstanceDisplayName}
+							</RelationStatusBadge>
+						) : null}
 						<AssertedRelationAsserterLabel assertedRelationRow={assertedRelationRow} controller={controller} />
 						{assertedRelationRow.otherAgentWorkUnitNeighborsThatMergedContentByReassertion.length > 0 ? (
 							// 对称关系被对端 agent 重断言并入过内容：如实列出，免得整条关系看起来只归首个断言方。

@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { interWorkUnitRelationWorkUnitReferenceSchema } from "./inter-work-unit-relation-ledger-event-contract";
+import {
+	interWorkUnitRelationWorkUnitReferenceSchema,
+	kanbanBoardCardWorkUnitQualifiedReferenceSchema,
+	kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema,
+} from "./inter-work-unit-relation-ledger-event-contract";
 import { persistentKanbanInstanceIdSchema } from "./peer-kanban-instance-access-contract";
 
 // 跨实例认领（peer task claim）：来访实例 B 把所属实例 A 上的任务连同卡片、工作树、会话与执行权迁到 B 继续。
@@ -135,4 +139,34 @@ export function isTaskCardMovedOutToPeerInstance(card: {
 }): boolean {
 	const transfer = card.taskPeerInstanceOwnershipTransfer;
 	return transfer?.role === "releasing_to_peer_instance" && transfer.phase === "released";
+}
+
+// ---------------------------------------------------------------------------------------------
+// 关系账本事件（M9 跨实例关系接续）
+// ---------------------------------------------------------------------------------------------
+
+// 迁出方（A）写 released 时追加：本机的来源卡（已迁出）在另一实例上由哪张卡接续。投影成记录型关系
+// provenance_claimed_across_kanban_instances_from（主语是另一实例上的接续卡，锚点是本机来源卡），并在来源卡的身份投影上
+// 记下接续去向，A 上其他卡的关系、邻域摘要据此显示「已迁到哪里」。行动者是迁出服务系统组件，不填 onBehalfOf：
+// 认领的发起方在另一实例上，本机只有它的来访记录。
+export const taskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEventPayloadSchema = z.object({
+	subjectKanbanBoardCard: kanbanBoardCardWorkUnitQualifiedReferenceSchema,
+	continuedAsKanbanBoardCardOnOtherKanbanInstance: kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema.refine(
+		(reference) => reference.workUnitInOwningKanbanInstanceNamespace.workUnitType === "kanban_board_card",
+		{ message: "the continuing work unit must be a Kanban board card on the other instance" },
+	),
+	continuingKanbanInstanceDisplayNameAtRelease: z.string().nullable(),
+	peerTaskClaimId: peerTaskClaimIdSchema,
+	releasedAtEpochMs: z.number(),
+});
+export type TaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEventPayload = z.infer<
+	typeof taskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEventPayloadSchema
+>;
+
+// 幂等键按迁出记录键（grant + claimId）：claimId 由认领方生成，只按它做键时别的 grant 可以撞上。
+export function buildIdempotencyKeyOfTaskContinuedOnOtherKanbanInstanceAfterPeerTaskReleaseEvent(input: {
+	grantId: string;
+	peerTaskClaimId: string;
+}): string {
+	return ["peer-task-release", input.grantId, input.peerTaskClaimId, "continued-on-other-kanban-instance"].join(":");
 }

@@ -14,6 +14,7 @@ export const RECORDED_INTER_WORK_UNIT_RELATION_KINDS = [
 	"provenance_resumed_and_adopted_conversation_session_of",
 	"provenance_forked_conversation_session_of",
 	"provenance_split_from_side_conversation_of",
+	"provenance_claimed_across_kanban_instances_from",
 	"interaction_agent_session_dispatched_or_controlled_by",
 	"interaction_requirements_amended_by",
 	"interaction_execution_configuration_changed_by",
@@ -42,6 +43,15 @@ export const RECORDED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY: Record<
 		relationAxis: "provenance",
 		forwardReadingPhraseFromSubject: "分出自侧会话所属的任务",
 		inverseReadingPhraseFromAnchor: "侧会话分出了独立任务",
+		neighborhoodSummarySectionPriority: 6,
+		defaultVisibleInNeighborhoodSummary: true,
+	},
+	// ad16b M9：跨实例认领之后的接续。主语是接续的卡（在认领方实例上），锚点是已迁出的来源卡。
+	// 迁出方在 released 时记下；两端总有一端在另一实例上。
+	provenance_claimed_across_kanban_instances_from: {
+		relationAxis: "provenance",
+		forwardReadingPhraseFromSubject: "was claimed across Kanban instances from",
+		inverseReadingPhraseFromAnchor: "was claimed across Kanban instances as",
 		neighborhoodSummarySectionPriority: 6,
 		defaultVisibleInNeighborhoodSummary: true,
 	},
