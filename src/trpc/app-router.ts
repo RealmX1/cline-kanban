@@ -548,8 +548,8 @@ import {
 } from "../core/kanban-web-ui-page-load-request-origin-nonce";
 import {
 	notificationIntelligenceSettingsResponseSchema,
-	notificationIntelligenceSettingsSchema,
 	saveKanbanModelProviderProfileRequestSchema,
+	saveNotificationIntelligenceSettingsRequestSchema,
 } from "../core/notification-intelligence-settings-contract";
 import {
 	notificationArchiveListRequestSchema,
@@ -792,6 +792,7 @@ import {
 	saveKanbanModelProviderProfile,
 	saveNotificationIntelligenceSettings,
 } from "../model-provider-access/kanban-model-provider-settings";
+import { readAuxiliaryAiPurposeAvailability } from "../model-provider-access/task-assistance-model-provider-routing";
 import { getNotificationLifecycleArchive } from "../notifications/notification-lifecycle-archive";
 import { redactNotificationEvidence } from "../notifications/notification-signal-capture";
 import { NOTIFICATION_SPEECH_MODEL_CATALOG } from "../notifications/notification-speech-provider-catalog";
@@ -1975,7 +1976,7 @@ const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
 		.output(notificationIntelligenceSettingsResponseSchema)
 		.query(() => getNotificationIntelligenceSettings()),
 	saveSettings: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
-		.input(notificationIntelligenceSettingsSchema)
+		.input(saveNotificationIntelligenceSettingsRequestSchema)
 		.mutation(async ({ input }) => {
 			await saveNotificationIntelligenceSettings(input);
 			return { ok: true };
@@ -1986,6 +1987,9 @@ const runtimeApplicationNotificationIntelligenceProcedureRouter = t.router({
 			await saveKanbanModelProviderProfile(input);
 			return { ok: true };
 		}),
+	taskNamingAvailability: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.output(z.enum(["available", "unconfigured", "unknown"]))
+		.query(async () => (await readAuxiliaryAiPurposeAvailability("task_name_suggestion")).status),
 	speechModels: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.query(
 		() => NOTIFICATION_SPEECH_MODEL_CATALOG,
 	),

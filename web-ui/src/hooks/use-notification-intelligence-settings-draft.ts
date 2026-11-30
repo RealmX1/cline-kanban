@@ -1,10 +1,16 @@
 import {
+	describeAuxiliaryAiProviderProblem,
 	describeNotificationIntelligencePurposeBindingProblem,
 	findNotificationIntelligencePurposeBindingProblems,
+	listAuxiliaryAiBoundProviderIds,
 	listNewlyIntroducedNotificationIntelligencePurposeBindingProblems,
 } from "@runtime-notification-intelligence-purpose-binding-problems";
 import { useEffect, useState } from "react";
 import {
+	type AuxiliaryAiLegacyDefaultRoutes,
+	type AuxiliaryAiProviderPreset,
+	type AuxiliaryAiSettings,
+	type AuxiliaryAiSystemPrompts,
 	type NotificationIntelligenceSettings,
 	type NotificationProviderProfile,
 	notificationIntelligenceClient,
@@ -37,6 +43,11 @@ const providerDraft = (profile: NotificationProviderProfile, saved = true): Prov
 
 export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 	const [settings, setSettings] = useState<NotificationIntelligenceSettings | null>(null);
+	const [auxiliaryAi, setAuxiliaryAi] = useState<AuxiliaryAiSettings | null>(null);
+	const [savedAuxiliaryAi, setSavedAuxiliaryAi] = useState<AuxiliaryAiSettings | null>(null);
+	const [legacyDefaultAiRoutes, setLegacyDefaultAiRoutes] = useState<AuxiliaryAiLegacyDefaultRoutes>({});
+	const [providerPresets, setProviderPresets] = useState<AuxiliaryAiProviderPreset[]>([]);
+	const [defaultSystemPrompts, setDefaultSystemPrompts] = useState<AuxiliaryAiSystemPrompts | null>(null);
 	const [savedSettings, setSavedSettings] = useState<NotificationIntelligenceSettings | null>(null);
 	const [providerDrafts, setProviderDrafts] = useState<ProviderDraft[]>([]);
 	const [browserVoiceUri, setBrowserVoiceUri] = useState("");
@@ -45,6 +56,11 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 	useEffect(() => {
 		setSettings(null);
 		setSavedSettings(null);
+		setAuxiliaryAi(null);
+		setSavedAuxiliaryAi(null);
+		setLegacyDefaultAiRoutes({});
+		setProviderPresets([]);
+		setDefaultSystemPrompts(null);
 		setProviderDrafts([]);
 		setLoadError("");
 		if (!open) return;
@@ -58,6 +74,11 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				if (cancelled) return;
 				setSettings(result.settings);
 				setSavedSettings(result.settings);
+				setAuxiliaryAi(result.auxiliaryAi ?? null);
+				setSavedAuxiliaryAi(result.auxiliaryAi ?? null);
+				setLegacyDefaultAiRoutes(result.legacyDefaultAiRoutes ?? {});
+				setProviderPresets(result.providerPresets ?? []);
+				setDefaultSystemPrompts(result.defaultSystemPrompts ?? null);
 				setProviderDrafts(result.providers.map((profile) => providerDraft(profile)));
 			})
 			.catch(() => {
@@ -75,10 +96,16 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 	const hasUnsavedChanges =
 		providerDrafts.some((draft) => draft.changed) ||
 		JSON.stringify(settings) !== JSON.stringify(savedSettings) ||
+		JSON.stringify(auxiliaryAi) !== JSON.stringify(savedAuxiliaryAi) ||
 		browserVoiceUri !== savedBrowserVoiceUri;
+	function activeBindings(settings: NotificationIntelligenceSettings) {
+		return auxiliaryAi
+			? { ...settings, notificationAssessmentBinding: null, independentTaskCreationDraftGenerationBinding: null }
+			: settings;
+	}
 	const purposeBindingProblems = settings
 		? findNotificationIntelligencePurposeBindingProblems(
-				settings,
+				activeBindings(settings),
 				providerDrafts.map((draft) => draft.profile),
 			)
 		: [];
@@ -89,7 +116,7 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 		const newlyIntroducedPurposeBindingProblems = listNewlyIntroducedNotificationIntelligencePurposeBindingProblems(
 			savedSettings
 				? findNotificationIntelligencePurposeBindingProblems(
-						savedSettings,
+						activeBindings(savedSettings),
 						providerDrafts.flatMap((draft) => (draft.savedProfile ? [draft.savedProfile] : [])),
 					)
 				: [],
@@ -99,6 +126,27 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			throw new Error(
 				newlyIntroducedPurposeBindingProblems.map(describeNotificationIntelligencePurposeBindingProblem).join("；"),
 			);
+		const savedAiProviderIds = savedAuxiliaryAi
+			? listAuxiliaryAiBoundProviderIds(savedAuxiliaryAi)
+			: new Set<string>();
+		const savedActiveAiProviderIds = savedAuxiliaryAi
+			? listAuxiliaryAiBoundProviderIds(savedAuxiliaryAi, legacyDefaultAiRoutes)
+			: savedAiProviderIds;
+		const aiProviderIds = auxiliaryAi ? listAuxiliaryAiBoundProviderIds(auxiliaryAi) : new Set<string>();
+		for (const { profile, savedProfile } of providerDrafts) {
+			if (!savedActiveAiProviderIds.has(profile.modelProviderId) || !savedProfile) continue;
+			const problem = describeAuxiliaryAiProviderProblem(profile.modelProviderId, profile);
+			if (problem && !describeAuxiliaryAiProviderProblem(profile.modelProviderId, savedProfile))
+				throw new Error(`${problem}，请先解除用途绑定`);
+		}
+		for (const providerId of aiProviderIds) {
+			if (savedAiProviderIds.has(providerId)) continue;
+			const problem = describeAuxiliaryAiProviderProblem(
+				providerId,
+				providerDrafts.find(({ profile }) => profile.modelProviderId === providerId)?.profile,
+			);
+			if (problem) throw new Error(problem);
+		}
 		const boundProviderIds = [
 			settings.taskNameSuggestionBinding,
 			settings.independentTaskCreationDraftGenerationBinding,
@@ -106,7 +154,11 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 			settings.notificationSpeechBinding,
 		].map((binding) => binding?.modelProviderId);
 		const changedProviders = providerDrafts.filter(
-			(draft) => draft.changed || (!draft.savedProfile && boundProviderIds.includes(draft.profile.modelProviderId)),
+			(draft) =>
+				draft.changed ||
+				(!draft.savedProfile &&
+					(aiProviderIds.has(draft.profile.modelProviderId) ||
+						boundProviderIds.includes(draft.profile.modelProviderId))),
 		);
 		const providerIds = providerDrafts
 			.filter((draft) => draft.changed || draft.savedProfile)
@@ -120,8 +172,18 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				deleteSavedCredential: draft.deleteSavedCredential || undefined,
 			});
 		}
-		if (JSON.stringify(settings) !== JSON.stringify(savedSettings))
-			await notificationIntelligenceClient().saveSettings.mutate(settings);
+		if (
+			JSON.stringify(settings) !== JSON.stringify(savedSettings) ||
+			JSON.stringify(auxiliaryAi) !== JSON.stringify(savedAuxiliaryAi)
+		) {
+			const systemPrompts = auxiliaryAi
+				? Object.fromEntries(Object.entries(auxiliaryAi.systemPrompts).filter(([, prompt]) => prompt.trim()))
+				: {};
+			await notificationIntelligenceClient().saveSettings.mutate({
+				...settings,
+				auxiliaryAi: auxiliaryAi ? { ...auxiliaryAi, systemPrompts } : undefined,
+			});
+		}
 		if (browserVoiceUri !== savedBrowserVoiceUri) localStorage.setItem(browserVoiceStorageKey, browserVoiceUri);
 		const refreshed = await notificationIntelligenceClient().getSettings.query();
 		setProviderDrafts((current) =>
@@ -132,12 +194,21 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				return saved ? providerDraft(saved) : draft;
 			}),
 		);
-		setSavedSettings(settings);
+		setSavedSettings(refreshed.settings);
+		setSettings(refreshed.settings);
+		setAuxiliaryAi(refreshed.auxiliaryAi ?? null);
+		setSavedAuxiliaryAi(refreshed.auxiliaryAi ?? null);
+		setLegacyDefaultAiRoutes(refreshed.legacyDefaultAiRoutes ?? {});
 		setSavedBrowserVoiceUri(browserVoiceUri);
 	}
 	return {
 		settings,
 		setSettings,
+		auxiliaryAi,
+		setAuxiliaryAi,
+		legacyDefaultAiRoutes,
+		providerPresets,
+		defaultSystemPrompts,
 		savedSettings,
 		loadError,
 		hasUnsavedChanges,
@@ -154,7 +225,33 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 				deleteSavedCredential: selectedProviderDraft.deleteSavedCredential,
 				setProfile: (profile: NotificationProviderProfile) => {
 					const previousId = selectedProviderDraft.profile.modelProviderId;
-					if (previousId !== profile.modelProviderId)
+					if (previousId !== profile.modelProviderId) {
+						setAuxiliaryAi((current) => {
+							if (!current) return current;
+							type Route = AuxiliaryAiSettings["sharedRoute"];
+							const changeBinding = (binding: Route["preferred"], saved: Route["preferred"] | undefined) =>
+								binding?.modelProviderId === previousId && saved?.modelProviderId !== previousId
+									? { ...binding, modelProviderId: profile.modelProviderId }
+									: binding;
+							const changeRoute = (route: Route, saved: Route | null | undefined) => ({
+								preferred: changeBinding(route.preferred, saved?.preferred),
+								fallback: changeBinding(route.fallback, saved?.fallback),
+							});
+							return {
+								...current,
+								sharedRoute: changeRoute(current.sharedRoute, savedAuxiliaryAi?.sharedRoute),
+								purposeRoutes: Object.fromEntries(
+									Object.entries(current.purposeRoutes).map(([purpose, route]) => [
+										purpose,
+										route &&
+											changeRoute(
+												route,
+												savedAuxiliaryAi?.purposeRoutes[purpose as keyof typeof current.purposeRoutes],
+											),
+									]),
+								),
+							};
+						});
 						setSettings((current) => {
 							if (!current) return current;
 							const next = { ...current };
@@ -165,11 +262,15 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 								"notificationSpeechBinding",
 							] as const) {
 								const binding = current[key];
-								if (binding && binding.modelProviderId === previousId)
+								if (
+									binding?.modelProviderId === previousId &&
+									savedSettings?.[key]?.modelProviderId !== previousId
+								)
 									next[key] = { ...binding, modelProviderId: profile.modelProviderId };
 							}
 							return next;
 						});
+					}
 					updateProvider(providerIndex, { profile });
 				},
 				setApiKey: (apiKey: string) => updateProvider(providerIndex, { apiKey, deleteSavedCredential: false }),
@@ -180,7 +281,16 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 					}),
 			};
 		},
-		addProvider: (providerProtocol: NotificationProviderProfile["providerProtocol"]) => {
+		addProvider: (
+			providerProtocol: NotificationProviderProfile["providerProtocol"],
+			preset?: AuxiliaryAiProviderPreset,
+		) => {
+			const existing = preset
+				? providerDrafts.findIndex(
+						(draft) => !draft.savedProfile && draft.profile.adapterId === preset.id && !draft.changed,
+					)
+				: -1;
+			if (existing >= 0) return existing;
 			// 自动 id 也要避开用途绑定引用的 id：撞上悬空绑定会把历史 not_found 问题变成「新引入」而锁死保存。
 			const occupiedProviderIds = new Set([
 				...providerDrafts.map((draft) => draft.profile.modelProviderId),
@@ -195,19 +305,27 @@ export function useNotificationIntelligenceSettingsDraft(open: boolean) {
 						: [],
 				),
 			]);
-			let suffix = providerDrafts.length + 1;
-			while (occupiedProviderIds.has(`provider-${suffix}`)) suffix++;
+			let suffix = preset ? 2 : providerDrafts.length + 1;
+			const idPrefix = preset?.id ?? "provider";
+			while (occupiedProviderIds.has(`${idPrefix}-${suffix}`)) suffix++;
+			const modelProviderId = preset && !occupiedProviderIds.has(preset.id) ? preset.id : `${idPrefix}-${suffix}`;
 			setProviderDrafts((current) => [
 				...current,
-				providerDraft(
-					{
-						...emptyProvider,
-						providerProtocol,
-						modelProviderId: `provider-${suffix}`,
-						displayName: providerProtocol === "openai_compatible" ? "新语言模型服务" : "新语音服务",
-					},
-					false,
-				),
+				{
+					...providerDraft(
+						{
+							...emptyProvider,
+							providerProtocol,
+							modelProviderId,
+							displayName:
+								preset?.name ?? (providerProtocol === "openai_compatible" ? "新语言模型服务" : "新语音服务"),
+							adapterId:
+								preset?.id ?? (providerProtocol === "openai_compatible" ? "openai_compatible" : undefined),
+							baseUrl: preset?.baseUrl,
+						},
+						false,
+					),
+				},
 			]);
 			return providerDrafts.length;
 		},

@@ -11,19 +11,19 @@
 
 ## 配置和协议
 
-`kanban-model-provider-settings.json` 的 `taskAssistanceRoutingSettings` 保存 `TaskAssistanceModelProviderRoutingSettings`：`preferredModelProviderId` 默认 `minimax`，`fallbackModelProviderId` 默认 `deepseek`，后者可为 `null`。端点、模型 ID 与安全凭据只由既有 provider 档案持有。Settings 修改在保存后用于新请求；新 API 是 `support.getTaskAssistanceModelProviderRoutingSettings` 与 `support.setTaskAssistanceModelProviderRoutingSettings`。
+设置页「AI 与播报」先添加 Provider 档案，再选择共享首选和备用；每个用途可继承或独立选择 Provider、模型与推理强度。档案提供端点和凭据来源，模型绑定可沿用档案默认值。支持 DeepSeek、MiniMax、OpenAI、Anthropic、Google Gemini、OpenRouter 的 SDK 预设和自定义 OpenAI 兼容端点。模型候选来自随代码发布的 Models.dev 快照，更新命令为 `node scripts/update-auxiliary-ai-provider-catalog.mjs`。语音继续使用浏览器、DeepInfra 或阿里百炼。
 
-MiniMax 需配置端点与模型 ID，例如使用 `KANBAN_MODEL_PROVIDER_MINIMAX_BASE_URL`、`KANBAN_MODEL_PROVIDER_MINIMAX_MODEL_ID` 与凭据来源；不写死选用的 MiniMax 型号。MiniMax 缺失不阻止 DeepSeek 独立工作。旧 `task-analysis/executor-settings.json` 和查卡历史继续可读，当前执行不再读取 CLI 设置或启动 CLI。任务起名的旧单用途绑定保留在历史设置中，当前执行统一遵从主备路由。
+`kanban-model-provider-settings.json` 的 `auxiliaryAi` 保存共享路由、用途覆盖和编辑后的 System Prompt。已有主备与显式用途绑定在读取旧设置时映射，凭据记录继续由原 Provider 档案持有。升级时保留通知和独立任务草稿已有的隐式路由。用户可以为单个用途选择「使用共享配置」，也可以通过更新共享路由一次接管全部未覆盖用途。默认主备仍为 MiniMax 和 DeepSeek。环境变量和系统钥匙串继续可用。自定义端点被路由引用时，须解除绑定再清除端点。
 
-DeepSeek 使用 JSON 模式与非思考模式。MiniMax 使用 schema 指令和最终正文校验：M2 系列不发送关闭思考参数；M3 可关闭思考；M3.1 使用 `reasoning_effort=low`，不发送不受支持的关闭参数。推理正文与工具调用不能冒充最终 JSON。协议依据：[DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/)、[MiniMax](https://platform.minimax.io/docs/api-reference/text-openai-api)。
+用途提示词可查看、编辑和恢复内置内容。API 调用只使用该用途的提示词，由调用点继续提供上下文、输入和输出约束。Coding Agent 的 Harness 提示词配置独立。默认推理规则保留 DeepSeek 的非思考模式、MiniMax M3 的关闭思考和 M3.1 的 `low` 档位。模型档位和最终回包由适配器映射，Kanban 继续校验最终 JSON 与业务身份。图片能力由所选模型和档案覆盖决定，图片随兼容的候选完整传递。
 
-图片通过原有归属编号及 `image_url` 内容块完整传递。已知 MiniMax M3 系列可处理图片；其他模型可在 provider 档案声明 `supportsImageInput`。不兼容的首选跳过并尝试兼容备用；全部不兼容时明确失败，保留历史附件。
+留空标题建卡时，先持久化从输入派生的标题，再异步检查起名路由。首选与备用均未配置时浏览器显示轻提示，正常保存与启动流程独立完成。检查不产生模型请求。配置生效后，已有任务仍可用名称旁的 AI 按钮重新生成。
 
 ## 有界恢复与审计
 
 起名和项目归属每家默认 15 秒，查卡各阶段和关系分析每家默认 60 秒。网络、超时、服务商错误、JSON/schema、业务身份校验失败可切换备用，每家每阶段最多一次；主备相同只调用一次。取消直接结束，不触发备用或新冷却。
 
-首选失败后冷却 60 秒，恢复条件保存在 `task-assistance-model-routing/provider-recovery-state.json`。新请求每次从磁盘读取；冷却期间尝试备用，届满后的下一次请求重验首选。路由、端点、模型或凭据变化会改变配置指纹，立即绕过旧冷却；只持久保存指纹，不保存凭据。成功清除冷却但保留最近失败，历史尝试另存轮转诊断 journal。恢复文件损坏或暂不可写时记录诊断，继续有界请求，下次读写自动重建。
+备用具备凭据、端点和模型且支持本轮输入时，首选失败后按实际配置冷却 60 秒，恢复条件保存在 `task-assistance-model-routing/provider-recovery-state.json`。有可用备用的新请求会读取冷却状态，冷却期间尝试备用，届满后的下一次请求重验首选。路由、端点、模型或凭据变化会改变配置指纹，立即绕过旧冷却。恢复记录只存配置指纹与近期失败，历史尝试另存轮转诊断 journal。恢复文件损坏或暂不可写时记录诊断，继续有界请求，下次读写自动重建。
 
 `task-assistance-routing` journal 记录尝试和跳过，`model-provider-usage` 记录实际模型请求。包括用途、阶段、操作 ID、provider、请求和实际模型、耗时、输入/输出 token、缓存读写、稳定前缀哈希、失败和降级原因。缓存字段遵从 [MiniMax 返回字段](https://platform.minimax.io/docs/api-reference/text-prompt-caching)，缺失显示“未知”，不会补零。查卡同时把逐次尝试持久保存到轮次，旧历史无需迁移。
 

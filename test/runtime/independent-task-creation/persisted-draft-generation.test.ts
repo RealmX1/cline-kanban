@@ -12,7 +12,7 @@ import {
 	readIndependentTaskCreationDraft,
 	writeIndependentTaskCreationDraft,
 } from "../../../src/independent-task-creation/persisted-creation-draft";
-import * as modelProviderChatCompletion from "../../../src/model-provider-access/request-model-provider-chat-completion";
+import * as taskAssistance from "../../../src/model-provider-access/task-assistance-model-provider-routing";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 afterEach(() => {
@@ -66,8 +66,8 @@ describe("持久任务草稿生成", () => {
 			};
 			const result = { status: "completed" as const, parsedJsonObject: generatedDefinition };
 			const provider = vi
-				.spyOn(modelProviderChatCompletion, "requestModelProviderJsonObject")
-				.mockResolvedValue(result);
+				.spyOn(taskAssistance, "requestTaskAssistanceJsonObject")
+				.mockResolvedValue({ ...result, attempts: [] });
 			const sourceAgent = vi
 				.spyOn(sourceAgentDraftGeneration, "generateIndependentTaskDraftWithSourceAgentFork")
 				.mockResolvedValue(result);
@@ -81,6 +81,8 @@ describe("持久任务草稿生成", () => {
 					? `${provider.mock.calls[0]?.[0].systemPrompt}\n\n${provider.mock.calls[0]?.[0].userPrompt}`
 					: sourceAgent.mock.calls[0]?.[0].prompt;
 			expect(provider).toHaveBeenCalledTimes(generationSource === "kanban_model_provider" ? 1 : 0);
+			if (generationSource === "kanban_model_provider")
+				expect(provider.mock.calls[0]?.[0].modelUsagePurpose).toBe("independent_task_creation_draft_generation");
 			expect(sourceAgent).toHaveBeenCalledTimes(generationSource === "source_agent_fork" ? 1 : 0);
 			const guidance = renderTaskInitialPromptAuthoringAndStartupSettingsGuidance();
 			expect(prompt?.split(guidance)).toHaveLength(2);
