@@ -2286,7 +2286,7 @@ export const runtimeTaskCardActionMoveIntoDoneResponseSchema = z.object({
 export type RuntimeTaskCardActionMoveIntoDoneResponse = z.infer<typeof runtimeTaskCardActionMoveIntoDoneResponseSchema>;
 
 // --- restoreTaskCardFromDoneIntoReviewResumingAgentSession ---
-// 只允许 Done 里的卡。移回 review → ensure worktree → 以 resumeFromTrash 续跑会话；任一步失败都把卡移回 Done
+// 只允许 Done 里的卡。移回 review → ensure worktree → 以 reopen_task_from_done 成因续跑会话；任一步失败都把卡移回 Done
 // 并如实回传失败。成功后关掉卡片的自动 review 动作（与浏览器一致：恢复出来的卡不该被自动提交再次带走）。
 export const runtimeTaskCardActionRestoreFromDoneRequestSchema = z.object({
 	taskId: z.string().min(1),
@@ -3337,6 +3337,8 @@ export const queuedTaskPromptDispatchBlockReasonSchema = z.enum([
 	// 会话不在跑（含 runtime 重启后水合出来的历史会话）。保持 queued 不判失败：用户要的是「下一轮」，
 	// 死会话没有下一轮，但它随时可能被续跑起来。
 	"session_not_live",
+	// 队首是程序化条目、会话被看板空闲回收且记录干净：正在唤醒它以便投递。唤醒预算用尽后回到 session_not_live。
+	"waking_inactivity_reclaimed_agent_session",
 	// PTY 恢复守卫武装中（`--continue` 恢复对话本身不等于开始新一轮）。
 	"session_restoring_conversation",
 	"task_main_session_handover_awaiting_user",
@@ -3499,6 +3501,19 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 	// expiresAt 对它而言就是调用方给的「最多等 agent 空闲多久」的截止时刻。
 	requiredNativeIndependentUserTurnSessionId: z.string().min(1).optional(),
 	requiredNativeIndependentUserTurnSessionIncarnationId: z.string().min(1).optional(),
+	// 仅程序化条目：为投递它而唤醒「被看板空闲回收、记录干净」的会话的尝试。唤醒前先落盘一条 outcome=null 的
+	// 记录，结束后补写结果。同一个被回收的活体至多唤醒一次、每条至多两次，防止「唤醒 → 投不出 → 再被回收
+	// → 再唤醒」循环。optional（加字段规约）：旧条目缺省即没有尝试过。
+	reclaimedAgentSessionWakeAttempts: z
+		.array(
+			z.object({
+				reclaimedRuntimeSessionIncarnationId: z.string().min(1),
+				attemptedAt: z.number(),
+				// null = 已开始、尚无结果（进行中，或进程在唤醒途中退出）。
+				outcome: z.enum(["woken", "already_live", "ineligible", "failed"]).nullable(),
+			}),
+		)
+		.optional(),
 	programmaticInjectionLedgerReceiptLink: z
 		.object({
 			// 账本记录的 idempotency key（= 调用方传的 --idempotency-key）。交给终端投递时也用它，
@@ -4717,6 +4732,56 @@ export type RuntimeTaskSessionStartOriginDeclaredByClient = z.infer<
 	typeof runtimeTaskSessionStartOriginDeclaredByClientSchema
 >;
 
+// 「续跑既有 agent 对话、不重投 prompt」的成因。字段存在即续跑（机制），成因只决定少数附带效果
+// （恢复守卫、清聊天镜像、按转录取模型等，策略表见 core/prior-agent-conversation-resumption.ts）。
+// 与 TaskSessionStartOrigin 分工：那边只做归因、不参与判定；这里由服务端各入口按实际成因填写。
+// 两个 legacy_* 只由旧字段归一化产生，用于兼容旧客户端与已持久化的启动请求。
+export const runtimePriorAgentConversationResumptionCauseSchema = z.enum([
+	"reopen_task_from_done",
+	"user_requested_agent_session_restart",
+	"stale_reclaimed_session_auto_resume_on_user_visit",
+	"pending_user_decision_answer_delivery_wake",
+	"programmatic_task_message_delivery_wake",
+	"agent_session_transport_channel_switch",
+	"durable_task_conversation_session_resume",
+	"main_session_handover_existing_target_resume",
+	"task_owned_command_result_delivery_wake",
+	"automatic_agent_failure_continuation",
+	"automatic_restart_after_agent_process_exit",
+	"deferred_native_conversation_identity_recovery_resume",
+	"codex_conversation_protocol_comparison_resume",
+	"legacy_resume_from_trash",
+	"legacy_resume_without_resending_prompt",
+]);
+export type RuntimePriorAgentConversationResumptionCause = z.infer<
+	typeof runtimePriorAgentConversationResumptionCauseSchema
+>;
+export const runtimePriorAgentConversationResumptionSchema = z.object({
+	resumptionCause: runtimePriorAgentConversationResumptionCauseSchema,
+});
+export type RuntimePriorAgentConversationResumption = z.infer<typeof runtimePriorAgentConversationResumptionSchema>;
+
+// 旧字段 → 新字段。新字段在场时以新字段为准；两个旧字段同时为真时按 resumeFromTrash（其附带效果是超集，
+// 与旧代码「凡读 resumeFromTrash 处都生效」一致）。归一化后的对象不再带旧字段，内部代码只读新字段。
+export function normalizeLegacyPriorAgentConversationResumptionFields<
+	Request extends {
+		priorAgentConversationResumption?: RuntimePriorAgentConversationResumption;
+		resumeFromTrash?: boolean;
+		resumePriorAgentConversationWithoutResendingPrompt?: boolean;
+	},
+>(request: Request): Omit<Request, "resumeFromTrash" | "resumePriorAgentConversationWithoutResendingPrompt"> {
+	const { resumeFromTrash, resumePriorAgentConversationWithoutResendingPrompt, ...rest } = request;
+	if (rest.priorAgentConversationResumption) return rest;
+	if (resumeFromTrash === true)
+		return { ...rest, priorAgentConversationResumption: { resumptionCause: "legacy_resume_from_trash" } };
+	if (resumePriorAgentConversationWithoutResendingPrompt === true)
+		return {
+			...rest,
+			priorAgentConversationResumption: { resumptionCause: "legacy_resume_without_resending_prompt" },
+		};
+	return rest;
+}
+
 export const runtimeTaskSessionStartRequestSchema = z
 	.object({
 		codexReasoningEffortOverride: z.string().trim().min(1).optional(),
@@ -4733,6 +4798,9 @@ export const runtimeTaskSessionStartRequestSchema = z
 		// 省略时由服务端按全局 agentAutonomousModeEnabled 推导（老卡片兼容路径）。
 		taskAgentPermissionMode: runtimeTaskAgentPermissionModeSchema.optional(),
 		mode: runtimeTaskSessionModeSchema.optional(),
+		// 续跑既有对话而不重投 prompt；缺省 = 全新开局。见 runtimePriorAgentConversationResumptionSchema。
+		priorAgentConversationResumption: runtimePriorAgentConversationResumptionSchema.optional(),
+		/** @deprecated 仅兼容旧客户端与已持久化的请求；解析时归一化为 priorAgentConversationResumption。 */
 		resumeFromTrash: z.boolean().optional(),
 		baseRef: z.string(),
 		cols: z.number().int().positive().optional(),
@@ -4745,8 +4813,7 @@ export const runtimeTaskSessionStartRequestSchema = z
 		// 语义，服务端在建会话时盖章进 summary.taskConversationMode。省略 = operational（老客户端/
 		// 老卡片零迁移）。
 		taskConversationMode: runtimeTaskConversationModeSchema.optional(),
-		// 「续跑既有对话、不重投 prompt」。切换通道后重开会话走它：用户已在对话中途，
-		// 重投一次原始 prompt 等于凭空多一轮。与 resumeFromTrash 的区别是后者还带回收/垃圾桶语义。
+		/** @deprecated 仅兼容旧客户端与已持久化的请求；解析时归一化为 priorAgentConversationResumption。 */
 		resumePriorAgentConversationWithoutResendingPrompt: z.boolean().optional(),
 		expectedExistingMainSessionHandoverTargetBinding: taskMainSessionHandoverExistingTargetBindingSchema.optional(),
 		terminalAgentModelOverrideSettings: runtimeTaskTerminalAgentModelOverrideSettingsSchema.optional(),
@@ -4769,8 +4836,11 @@ export const runtimeTaskSessionStartRequestSchema = z
 				message: "Task session initialization agent must match the selected task agent.",
 			});
 		}
-	});
+	})
+	.transform(normalizeLegacyPriorAgentConversationResumptionFields);
+// 归一化之后的形状：不含两个旧续跑字段。线上入参形状（含旧字段）用 RuntimeTaskSessionStartRequestInput。
 export type RuntimeTaskSessionStartRequest = z.infer<typeof runtimeTaskSessionStartRequestSchema>;
+export type RuntimeTaskSessionStartRequestInput = z.input<typeof runtimeTaskSessionStartRequestSchema>;
 
 export const runtimeTerminalAgentModelSelectionOptionsRequestSchema = z.object({
 	agentId: runtimeTerminalAgentModelSelectionAgentIdSchema,

@@ -105,17 +105,25 @@ describe("续接预检在任何销毁动作之前", () => {
 			transcriptPath: savedPath,
 			observedAt: 2,
 		});
-		if (operation === "refresh") await instance.refreshTaskTerminal({ ...resumeRequest, resumeFromTrash: true });
+		if (operation === "refresh")
+			await instance.refreshTaskTerminal({
+				...resumeRequest,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+			});
 		else
 			await instance.startTaskSession({
 				...resumeRequest,
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			});
 		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(operation === "refresh" ? 2 : 1);
 		expect(prepareAgentLaunchMock.mock.calls.at(-1)?.[0]).toMatchObject({
 			...(operation === "refresh"
-				? { resumeFromTrash: true }
-				: { resumePriorAgentConversationWithoutResendingPrompt: true }),
+				? { priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const } }
+				: {
+						priorAgentConversationResumption: {
+							resumptionCause: "agent_session_transport_channel_switch" as const,
+						},
+					}),
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceSessionId: nativeSessionId,
 				sourceSessionReuseMode: "resume_existing_session",
@@ -141,7 +149,10 @@ describe("续接预检在任何销毁动作之前", () => {
 			const identity = { sourceAgentId: "codex" as const, nativeSessionId, transcriptPath, observedAt: 2 };
 			instance.applyAgentNativeConversationSessionIdentity(request().taskId, identity);
 			const oldProcess = ptySessionSpawnMock.mock.results[0]?.value;
-			const waitingSummary = await instance.refreshTaskTerminal({ ...request(), resumeFromTrash: true });
+			const waitingSummary = await instance.refreshTaskTerminal({
+				...request(),
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+			});
 			expect(waitingSummary.taskConversationSessionNativeIdentityRecovery?.resumeRequestedAtMs).toEqual(
 				expect.any(Number),
 			);
@@ -161,7 +172,7 @@ describe("续接预检在任何销毁动作之前", () => {
 			hydrate(instance);
 			await instance.refreshTaskTerminal({
 				...request(),
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 				additionalAgentStartupArgumentsForThisRestart,
 			});
 			expect(ptySessionSpawnMock).toHaveBeenCalledOnce();
@@ -177,7 +188,7 @@ describe("续接预检在任何销毁动作之前", () => {
 		hydrate(instance);
 		await instance.refreshTaskTerminal({
 			...request(),
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			additionalAgentStartupArgumentsForThisRestart: ["--remote", "unix:///explicit.sock"],
 		});
 		expect(
@@ -194,7 +205,7 @@ describe("续接预检在任何销毁动作之前", () => {
 		await expect(
 			instance.refreshTaskTerminal({
 				...request(),
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 				additionalAgentStartupArgumentsForThisRestart: additional,
 			}),
 		).rejects.toThrow(nativeSessionId);
@@ -242,7 +253,10 @@ describe("续接预检在任何销毁动作之前", () => {
 				},
 			},
 		});
-		const resumeRequest = { ...request(), resumePriorAgentConversationWithoutResendingPrompt: true };
+		const resumeRequest = {
+			...request(),
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
+		};
 		await expect(
 			operation === "start" ? instance.startTaskSession(resumeRequest) : instance.refreshTaskTerminal(resumeRequest),
 		).rejects.toThrow("新建 Codex 并重新交接");
@@ -271,8 +285,16 @@ describe("续接预检在任何销毁动作之前", () => {
 			transcriptPath,
 			observedAt: 2,
 		});
-		if (operation === "refresh") await instance.refreshTaskTerminal({ ...resumeRequest, resumeFromTrash: true });
-		else await instance.startTaskSession({ ...resumeRequest, resumeFromTrash: true });
+		if (operation === "refresh")
+			await instance.refreshTaskTerminal({
+				...resumeRequest,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+			});
+		else
+			await instance.startTaskSession({
+				...resumeRequest,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+			});
 		expect(ptySessionSpawnMock).toHaveBeenCalledTimes(operation === "refresh" ? 2 : 1);
 		const finalLaunchRequest = prepareAgentLaunchMock.mock.calls.at(-1)?.[0];
 		expect(finalLaunchRequest.cwd).toBe(resumeRequest.cwd);
@@ -288,7 +310,10 @@ describe("续接预检在任何销毁动作之前", () => {
 		hydrate(instance);
 		const before = instance.getSummary(request().taskId);
 		await expect(
-			instance.startTaskSession({ ...request(), resumePriorAgentConversationWithoutResendingPrompt: true }),
+			instance.startTaskSession({
+				...request(),
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
+			}),
 		).rejects.toThrow(nativeSessionId);
 		expect(ptySessionSpawnMock).not.toHaveBeenCalled();
 		expect(prepareAgentLaunchMock).not.toHaveBeenCalled();
@@ -310,7 +335,10 @@ describe("续接预检在任何销毁动作之前", () => {
 			observedAt: 1,
 		});
 		const process = ptySessionSpawnMock.mock.results[0]?.value;
-		const waitingSummary = await instance.refreshTaskTerminal({ ...request(), resumeFromTrash: true });
+		const waitingSummary = await instance.refreshTaskTerminal({
+			...request(),
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		expect(waitingSummary.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(nativeSessionId);
 		expect(waitingSummary.taskConversationSessionNativeIdentityRecovery?.resumeRequestedAtMs).toEqual(
 			expect.any(Number),
@@ -328,7 +356,10 @@ describe("续接预检在任何销毁动作之前", () => {
 			join(directory.path, "sessions", `rollout-${nativeSessionId}_resumed.jsonl`),
 			`${JSON.stringify({ type: "session_meta", payload: { id: nativeSessionId, source: "cli" } })}\n`,
 		);
-		await instance.startTaskSession({ ...request(), resumeFromTrash: true });
+		await instance.startTaskSession({
+			...request(),
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		expect(ptySessionSpawnMock).toHaveBeenCalledOnce();
 		expect(
 			prepareAgentLaunchMock.mock.calls[0]?.[0].observedAgentNativeConversationSessionResumeAddressing,

@@ -654,6 +654,7 @@ import {
 	type SetProjectVisualIdentityRequest,
 	setProjectVisualIdentityRequestSchema,
 } from "../core/project-visual-identity";
+import type { InactivityReclaimedTaskSessionProgrammaticWakeOutcome } from "../core/session-activity";
 import { taskAssistanceModelProviderRoutingSettingsSchema } from "../core/task-assistance-model-provider-routing-contract";
 import {
 	taskClosureHistoryRequestSchema,
@@ -1036,6 +1037,11 @@ export interface RuntimeTrpcContext {
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskSessionStopRequest,
 		) => Promise<RuntimeTaskSessionStopResponse>;
+		// 不是 procedure：供空闲投递队列 dispatcher 唤醒被看板空闲回收的会话（见 runtime-api 同名实现）。
+		wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery: (
+			scope: RuntimeTrpcWorkspaceScope,
+			taskId: string,
+		) => Promise<InactivityReclaimedTaskSessionProgrammaticWakeOutcome>;
 		switchAgentSessionTransport: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeAgentSessionTransportSwitchRequest,

@@ -877,6 +877,90 @@ export function isAgentSessionRuntimeReclamationDue(eligibleAt: number | null | 
 	return eligibleAt !== null && eligibleAt !== undefined && nowMs >= eligibleAt;
 }
 
+// ── 「被看板空闲回收、记录干净」：程序化消息可以把它唤醒来投递 ─────────────────────────────────
+// 空闲回收只是为了省资源，不代表对话结束；agent 停在回合结束处，本来随时可以收消息。所以发给它的
+// 程序化消息（task message、跨实例消息、侧会话 report 等）应当唤醒它并投递，而不是一直等到真人点开卡片。
+//
+// 只认「完全可证明无害」的那一种：本代被宽限期到期回收、回收确认完成、根进程与后代全部退出、没有失败。
+// 刻意排除：
+//   - park_abandoned：parked 会话在等自己派出的后台工作，被兜底期回收说明那件事已经异常；
+//   - 回收未完成 / 失败 / 有存活后代：此时重新拉起可能与残留进程争抢同一段对话；
+//   - 崩溃、用户 Stop、Kanban 重启导致的退出：都没有本代的回收记录，不在此列；
+//   - 模态待答（MODAL_USER_DECISION_TURN_KINDS，含 needs_input）：程序化消息不能替人作答，投递侧也会让位，
+//     唤醒只会白起一个进程。口径与出队门控 3 一致。
+// 显式 Stop、Done、搁置、项目合并冻结、跨实例围栏与接任暂停属于任务级执行资格，由唤醒入口在 closure 锁内
+// 与进程启动前各核对一次。
+export type InactivityReclaimedAgentSessionWakeIneligibilityReason =
+	| "agent_session_still_live"
+	| "no_reclamation_record_for_current_incarnation"
+	| "reclaimed_for_reason_other_than_response_generation_grace_period"
+	| "reclamation_not_confirmed_clean"
+	| "awaiting_modal_user_decision";
+
+export type InactivityReclaimedAgentSessionWakeEligibility =
+	| { eligible: true }
+	| { eligible: false; reason: InactivityReclaimedAgentSessionWakeIneligibilityReason };
+
+// 唤醒入口的会话层判据有两档：
+//   - clean_inactivity_reclamation：普通主会话与空闲投递队列。只唤醒上面那一种干净回收。
+//   - any_non_live_session：即时消息发往协作会话或交接后的主会话。沿用这条路径一直以来的范围——不在跑、
+//     没停在模态待答就唤醒（崩溃、Kanban 重启后的会话也在内）；任务级执行资格与另一档相同。
+export type ProgrammaticMessageDeliveryWakeSessionEligibilityMode =
+	| "clean_inactivity_reclamation"
+	| "any_non_live_session";
+
+// 唤醒入口（runtime-api）的结果。ineligible 在会话层原因之外，还有任务层执行资格的几种原因。
+export type InactivityReclaimedTaskSessionProgrammaticWakeOutcome =
+	| { outcome: "woken" }
+	| { outcome: "already_live" }
+	| {
+			outcome: "ineligible";
+			reason:
+				| InactivityReclaimedAgentSessionWakeIneligibilityReason
+				| "session_not_found"
+				| "task_execution_prohibited"
+				| "explicitly_stopped"
+				| "project_consolidation_pending"
+				| "main_session_handover_suspending_automatic_actions";
+	  }
+	| { outcome: "failed"; error: string };
+
+export function resolveInactivityReclaimedAgentSessionWakeEligibility(
+	summary: RuntimeTaskSessionSummary,
+	mode: ProgrammaticMessageDeliveryWakeSessionEligibilityMode = "clean_inactivity_reclamation",
+): InactivityReclaimedAgentSessionWakeEligibility {
+	const facets = resolveSessionFacets(summary);
+	if (summary.pid !== null || facets.liveness === "live") {
+		return { eligible: false, reason: "agent_session_still_live" };
+	}
+	if (mode === "clean_inactivity_reclamation") {
+		const outcome = summary.agentSessionRuntimeReclamationOutcome;
+		if (
+			!outcome ||
+			!summary.runtimeSessionIncarnationId ||
+			outcome.runtimeSessionIncarnationId !== summary.runtimeSessionIncarnationId
+		) {
+			return { eligible: false, reason: "no_reclamation_record_for_current_incarnation" };
+		}
+		if (outcome.reclamationTrigger !== "response_generation_grace_period_expired") {
+			return { eligible: false, reason: "reclaimed_for_reason_other_than_response_generation_grace_period" };
+		}
+		if (
+			outcome.completedAt === null ||
+			!outcome.rootProcessExitConfirmed ||
+			!outcome.descendantProcessesExitConfirmed ||
+			outcome.survivingDescendantPids.length > 0 ||
+			outcome.failureReason !== null
+		) {
+			return { eligible: false, reason: "reclamation_not_confirmed_clean" };
+		}
+	}
+	if (facets.userTurnKind !== null && MODAL_USER_DECISION_TURN_KINDS.has(facets.userTurnKind)) {
+		return { eligible: false, reason: "awaiting_modal_user_decision" };
+	}
+	return { eligible: true };
+}
+
 // 保守判据：这个会话此刻是否仍被认为「在生成响应」（⇒ 绝不起算宽限期、任何既有期限立即作废）。
 // agent 回合 = 球在 agent 那边，即便它其实卡死了也一律按仍在生成处理——宁可漏回收，不可杀掉正在
 // 干活的会话。park 是例外：parked 的主 agent 真相是普通 agent 三元组，但它已经结束了自己这一轮，

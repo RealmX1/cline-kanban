@@ -185,7 +185,11 @@ it("takes Antigravity status and identity from the current PTY and restarts each
 	const forkId = "cccccccc-3333-4333-8333-cccccccccccc";
 	const frame = (incarnation: string | null | undefined, state: string, id = "-") =>
 		Buffer.from(`\u001b]0;kanban-agy ${incarnation} ${state} ${id}\u0007`);
-	const resume = { ...request, args: [], resumePriorAgentConversationWithoutResendingPrompt: true };
+	const resume = {
+		...request,
+		args: [],
+		priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
+	};
 	try {
 		const first = await manager.startTaskSession({ ...request, args: [] });
 		const other = await manager.startTaskSession({ ...second, args: [] });
@@ -426,7 +430,7 @@ describe("cursorAdapter", () => {
 			cwd: "/tmp/repo",
 			prompt: "",
 			startInPlanMode: true,
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceAgentId: "cursor",
 				sourceSessionId: RECORDED_CURSOR_CHAT_ID,
@@ -451,7 +455,7 @@ describe("cursorAdapter", () => {
 			args: [],
 			cwd: "/tmp/repo",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			// 即便会话上还挂着一个分配好的 id，续跑也不该拿它开新对话。
 			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
 		});
@@ -710,7 +714,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 			args: [],
 			cwd: "/tmp",
 			prompt: "Original task prompt",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		expect(launch.args).toContain("--continue");
@@ -1159,7 +1163,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 				cwd: "/tmp/worktree",
 				prompt: "不能重投的首条消息",
 				startInPlanMode: true,
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				taskConversationSessionContextForkSourceNativeSessionId: "11111111-2222-4333-8444-555555555555",
 				observedAgentNativeConversationSessionResumeAddressing: {
 					sourceAgentId: agentId,
@@ -1416,7 +1420,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 		expect(launch.args).toContain("fork");
 	});
 
-	it("prefers resume over parent fork when both parentSessionId and resumeFromTrash are set", async () => {
+	it("prefers resume over parent fork when both parentSessionId and priorAgentConversationResumption are set", async () => {
 		setupTempHome();
 		const launch = await prepareAgentLaunch({
 			taskId: "task-codex-fork-vs-resume",
@@ -1426,7 +1430,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 			cwd: "/tmp",
 			prompt: "",
 			parentSessionId: "11111111-2222-3333-4444-555555555555",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		expect(launch.args).not.toContain("fork");
@@ -1938,7 +1942,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 		expect(launch.deferredStartupPromptText).not.toContain("/plan ");
 	});
 
-	it.each(["resumeFromTrash", "resumePriorAgentConversationWithoutResendingPrompt"] as const)(
+	it.each(["user_requested_agent_session_restart", "agent_session_transport_channel_switch"] as const)(
 		"Codex 恢复标记 %s 不重发原任务或残留 Plan 命令",
 		async (resumeFlag) => {
 			setupTempHome();
@@ -1949,7 +1953,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 				cwd: "/tmp",
 				prompt: "不应重发的原始任务",
 				startInPlanMode: true,
-				[resumeFlag]: true,
+				priorAgentConversationResumption: { resumptionCause: resumeFlag },
 				workspaceId: "workspace-1",
 				observedAgentNativeConversationSessionResumeAddressing: {
 					sourceAgentId: "codex",
@@ -1998,7 +2002,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 			args: [],
 			cwd: "/tmp",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 		expect(codexLaunch.args).toEqual(expect.arrayContaining(["resume", "--last"]));
 
@@ -2009,7 +2013,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 			args: [],
 			cwd: "/tmp",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 		expect(claudeLaunch.args).toContain("--continue");
 
@@ -2020,7 +2024,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 			args: [],
 			cwd: "/tmp",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 		expect(geminiLaunch.args).toEqual(expect.arrayContaining(["--resume", "latest"]));
 
@@ -2031,7 +2035,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 			args: [],
 			cwd: "/tmp",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 		expect(opencodeLaunch.args).toContain("--continue");
 
@@ -2042,7 +2046,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 			args: [],
 			cwd: "/tmp",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 		expect(droidLaunch.args).toContain("--resume");
 
@@ -2053,9 +2057,69 @@ describe("prepareAgentLaunch hook strategies", () => {
 			args: ["chat"],
 			cwd: "/tmp",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 		expect(kiroLaunch.args).toContain("--resume");
+	});
+
+	// 合并前这四个 adapter 只认 resumeFromTrash：收到「不带恢复效果」的续跑（通道切换、durable 恢复、
+	// 自动续跑等）会以空 prompt 全新开局，静默丢掉整段对话。现在 adapter 只看字段是否存在。
+	it.each([
+		{ agentId: "gemini" as const, binary: "gemini", args: [] as string[], expected: ["--resume", "latest"] },
+		{ agentId: "opencode" as const, binary: "opencode", args: [] as string[], expected: ["--continue"] },
+		{ agentId: "droid" as const, binary: "droid", args: [] as string[], expected: ["--resume"] },
+		{ agentId: "kiro" as const, binary: "kiro-cli", args: ["chat"], expected: ["--resume"] },
+	])("$agentId 对不带恢复效果的续跑成因同样续跑", async ({ agentId, binary, args, expected }) => {
+		setupTempHome();
+		const launch = await prepareAgentLaunch({
+			taskId: `task-${agentId}-durable-resume`,
+			agentId,
+			binary,
+			args,
+			cwd: "/tmp",
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause: "durable_task_conversation_session_resume" },
+		});
+		expect(launch.args).toEqual(expect.arrayContaining(expected));
+	});
+
+	// Plan 起步只属于首次启动：已退出 plan 的会话被回收后唤醒，原启动请求里的 startInPlanMode 不能把它按回 plan。
+	it("gemini / opencode 续跑既有对话时不重放 Plan 起步", async () => {
+		setupTempHome();
+		const resumption = { resumptionCause: "programmatic_task_message_delivery_wake" as const };
+		const gemini = await prepareAgentLaunch({
+			taskId: "task-gemini-plan-resume",
+			agentId: "gemini",
+			binary: "gemini",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			startInPlanMode: true,
+			priorAgentConversationResumption: resumption,
+		});
+		expect(gemini.args).not.toContain("--approval-mode=plan");
+		const opencode = await prepareAgentLaunch({
+			taskId: "task-opencode-plan-resume",
+			agentId: "opencode",
+			binary: "opencode",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			startInPlanMode: true,
+			priorAgentConversationResumption: resumption,
+		});
+		expect(opencode.args).not.toContain("plan");
+		expect(opencode.env.OPENCODE_EXPERIMENTAL_PLAN_MODE).toBeUndefined();
+		const freshGemini = await prepareAgentLaunch({
+			taskId: "task-gemini-plan-fresh",
+			agentId: "gemini",
+			binary: "gemini",
+			args: [],
+			cwd: "/tmp",
+			prompt: "",
+			startInPlanMode: true,
+		});
+		expect(freshGemini.args).toContain("--approval-mode=plan");
 	});
 
 	it("places Codex hook config before the resume subcommand", async () => {
@@ -2067,7 +2131,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 			args: [],
 			cwd: "/tmp",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			workspaceId: "workspace-1",
 		});
 
@@ -2330,7 +2394,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 				taskAgentPermissionMode: "bypass_all_permission_prompts",
 				cwd: workspacePath,
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 				observedAgentNativeConversationSessionResumeAddressing: {
 					sourceAgentId: "claude",
 					sourceSessionId: RESUMED_CLAUDE_SESSION_ID,
@@ -2747,7 +2811,7 @@ describe("kimiAdapter model selection", () => {
 		expect(vi.mocked(resolveKimiLaunchDefaultModelId).mock.calls).toHaveLength(previousCallCount);
 	});
 
-	it.each(["resumeFromTrash", "resumePriorAgentConversationWithoutResendingPrompt"] as const)(
+	it.each(["user_requested_agent_session_restart", "agent_session_transport_channel_switch"] as const)(
 		"%s 恢复保留原模型并跳过刷新",
 		async (resumeFlag) => {
 			setupTempHome();
@@ -2758,7 +2822,7 @@ describe("kimiAdapter model selection", () => {
 				args: [],
 				cwd: "/tmp/repo",
 				prompt: "继续任务",
-				[resumeFlag]: true,
+				priorAgentConversationResumption: { resumptionCause: resumeFlag },
 			});
 			expect(launch.args).not.toContain("--model");
 			expect(launch.args).toContain("--continue");
@@ -2843,7 +2907,7 @@ describe("kimiAdapter model selection", () => {
 			},
 		);
 
-		it.each(["resumeFromTrash", "resumePriorAgentConversationWithoutResendingPrompt"] as const)(
+		it.each(["user_requested_agent_session_restart", "agent_session_transport_channel_switch"] as const)(
 			"%s 的 continue 与权限选项也位于真正终止符之前",
 			async (resumeFlag) => {
 				setupTempHome();
@@ -2856,7 +2920,7 @@ describe("kimiAdapter model selection", () => {
 					prompt: "不得重发任务文本",
 					startInPlanMode: true,
 					taskAgentPermissionMode: "bypass_all_permission_prompts",
-					[resumeFlag]: true,
+					priorAgentConversationResumption: { resumptionCause: resumeFlag },
 				});
 				expect(launch.args).toEqual(["--auto", "--continue", "--"]);
 				expect(launch.resumesPriorAgentConversation).toBe(true);
@@ -3173,8 +3237,14 @@ describe("ompAdapter", () => {
 	// 续跑：垃圾桶恢复与通道切换重开是同一条分支——加 --continue、不重投 prompt、武装重播守卫。
 	// 而且**绝不**发裸 --resume：无值时 omp 会弹全屏 session picker 等人上下键选，托管会话就此卡死。
 	for (const [caseName, resumeOverrides] of [
-		["restored from trash", { resumeFromTrash: true }],
-		["reopened after a transport switch", { resumePriorAgentConversationWithoutResendingPrompt: true }],
+		[
+			"restored from trash",
+			{ priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const } },
+		],
+		[
+			"reopened after a transport switch",
+			{ priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const } },
+		],
 	] as const) {
 		it(`continues the prior conversation without resending the prompt when ${caseName}`, async () => {
 			const launch = await prepareOmpLaunch({
@@ -3194,7 +3264,7 @@ describe("ompAdapter", () => {
 		const launch = await prepareOmpLaunch({
 			taskId: "task-omp-resume-no-plan-replay",
 			startInPlanMode: true,
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 		});
 		expect(readOmpLaunchConfigOverlay(launch.args).plan).toBeUndefined();
 	});
@@ -3247,7 +3317,7 @@ describe("observed agent native conversation session resume addressing", () => {
 
 	// 本次修复的核心断言：重启路径恒发 resumeFromTrash，寻址轴必须压过它，否则 By the way 的重启
 	// 会用 `--continue` 抢到主会话的对话。
-	it("lets the addressing axis win over resumeFromTrash for Claude", async () => {
+	it("lets the addressing axis win over cwd-latest resumption for Claude", async () => {
 		setupTempHome();
 		const launch = await prepareAgentLaunch({
 			taskId: "task-conversation-session-claude-refresh",
@@ -3256,7 +3326,7 @@ describe("observed agent native conversation session resume addressing", () => {
 			args: [],
 			cwd: "/tmp/task-worktree",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceAgentId: "claude",
 				sourceSessionId: OBSERVED_NATIVE_SESSION_ID,
@@ -3270,7 +3340,7 @@ describe("observed agent native conversation session resume addressing", () => {
 
 	// 回归护栏：前端从垃圾桶恢复时会**同时**发 resumeFromTrash 与卡片上的播种 id，此时续的必须是
 	// 本任务自己的对话（`--continue`），不是播种源。寻址轴不得让这条既有行为改变。
-	it("keeps resumeFromTrash winning over the card's seeding initialization when no addressing is given", async () => {
+	it("keeps cwd-latest resumption winning over the card's seeding initialization when no addressing is given", async () => {
 		setupTempHome();
 		const launch = await prepareAgentLaunch({
 			taskId: "task-claude-trash-restore-with-seeding",
@@ -3279,7 +3349,7 @@ describe("observed agent native conversation session resume addressing", () => {
 			args: [],
 			cwd: "/tmp/task-worktree",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			taskAgentSessionInitialization: {
 				sourceAgentId: "claude",
 				sourceSessionId: SEEDED_SOURCE_SESSION_ID,
@@ -3301,7 +3371,7 @@ describe("observed agent native conversation session resume addressing", () => {
 			args: [],
 			cwd: "/tmp/task-worktree",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			readOnlyQuestionSession: true,
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceAgentId: "claude",
@@ -3325,7 +3395,7 @@ describe("observed agent native conversation session resume addressing", () => {
 			args: [],
 			cwd: "/tmp/task-worktree",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceAgentId: "codex",
 				sourceSessionId: OBSERVED_NATIVE_SESSION_ID,
@@ -3351,7 +3421,7 @@ describe("observed agent native conversation session resume addressing", () => {
 			args: [],
 			cwd: "/tmp/task-worktree",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceAgentId: "cursor",
 				sourceSessionId: OBSERVED_NATIVE_SESSION_ID,
@@ -3386,7 +3456,7 @@ describe("observed agent native conversation session resume addressing", () => {
 });
 
 describe("Kimi 延迟首发文本", () => {
-	it.each([false, true])("恢复标记 %s：仅新会话保留原始多行文本", async (resumeFromTrash) => {
+	it.each([false, true])("恢复标记 %s：仅新会话保留原始多行文本", async (resumesPriorConversation) => {
 		const launch = await prepareAgentLaunch({
 			taskId: "kimi-startup-text",
 			agentId: "kimi",
@@ -3394,9 +3464,11 @@ describe("Kimi 延迟首发文本", () => {
 			args: [],
 			cwd: "/tmp",
 			prompt: "第一行\n第二行",
-			resumeFromTrash,
+			...(resumesPriorConversation
+				? { priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const } }
+				: {}),
 		});
-		if (resumeFromTrash) {
+		if (resumesPriorConversation) {
 			expect(launch.deferredStartupPromptText).toBeUndefined();
 		} else {
 			expect(launch.deferredStartupPromptText).toContain("rename-current-task");
@@ -3444,7 +3516,7 @@ describe("原生会话身份恢复回归", () => {
 			cwd: "/tmp",
 			prompt: "must not replay",
 			startInPlanMode: true,
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceAgentId: agentId,
 				sourceSessionId: sessionId,
@@ -3469,7 +3541,7 @@ it("Codex 已绑定身份压过配置的旧 resume ID，并保留同名字面模
 		args: ["--model", "fork", "resume", "old-native-id", "--last"],
 		cwd: "/tmp",
 		prompt: "",
-		resumeFromTrash: true,
+		priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		observedAgentNativeConversationSessionResumeAddressing: {
 			sourceAgentId: "codex",
 			sourceSessionId: id,
@@ -3491,7 +3563,7 @@ it.each(["claude", "codex", "kimi", "omp"] as const)("%s 已绑定身份拒绝�
 			args: ["--", "literal"],
 			cwd: "/tmp",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceAgentId: agentId,
 				sourceSessionId: "6f1a0c9e-4f8b-4a2f-9b3c-2f4d5e6a7b8c",
@@ -3637,8 +3709,19 @@ describe("Codex 当前任务目录最近会话隔离", () => {
 				args: [],
 				cwd: "/tmp/task-a",
 				prompt: "--all --enable worktrees",
-				resumeFromTrash: operation === "resume",
-				resumePriorAgentConversationWithoutResendingPrompt: operation === "resume-without-prompt",
+				...(operation === "resume"
+					? {
+							priorAgentConversationResumption: {
+								resumptionCause: "user_requested_agent_session_restart" as const,
+							},
+						}
+					: operation === "resume-without-prompt"
+						? {
+								priorAgentConversationResumption: {
+									resumptionCause: "agent_session_transport_channel_switch" as const,
+								},
+							}
+						: {}),
 				forkLatestWorkingDirectorySession: operation === "fork",
 			});
 			expect(launch.args[launch.args.indexOf("-C") + 1]).toBe("/tmp/task-a");
@@ -3678,7 +3761,7 @@ describe("Codex 当前任务目录最近会话隔离", () => {
 				args,
 				cwd: "/tmp/task-a",
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			}),
 		).rejects.toThrow("latest conversation in this task directory");
 	});
@@ -3728,7 +3811,7 @@ describe("可写协作会话启动", () => {
 				args: ["--model", "stale-default"],
 				cwd: "/tmp/collaboration-worktree",
 				prompt: "",
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				observedAgentNativeConversationSessionResumeAddressing: {
 					sourceAgentId: agentId,
 					sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
@@ -3803,7 +3886,7 @@ describe("交接报告的空白准备与原生只读起步", () => {
 			cwd,
 			prompt: "",
 			startInPlanMode: true,
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			taskConversationSessionMetadata: metadata,
 		});
 		expect(launch.args).toContain("plan");
@@ -3924,7 +4007,7 @@ describe("session system prompt settings", () => {
 		});
 		const resumed = await prepareAgentLaunch({
 			...input,
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			priorTaskSessionSummary: {
 				agentId: "claude",
 				sessionSystemPromptSnapshot: first.sessionSystemPromptSnapshot,
@@ -3933,7 +4016,10 @@ describe("session system prompt settings", () => {
 		expect(resumed.args).toContain("Original base");
 		expect(resumed.args).toContain("Workspace task\n\nOriginal append");
 		expect(resumed.args).not.toContain("New base");
-		const legacy = await prepareAgentLaunch({ ...input, resumeFromTrash: true });
+		const legacy = await prepareAgentLaunch({
+			...input,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		expect(legacy.args).not.toContain("--system-prompt");
 		expect(legacy.args.join(" ")).not.toContain("New append");
 		const fresh = await prepareAgentLaunch(input);
@@ -4050,7 +4136,14 @@ describe("session system prompt settings", () => {
 		const fileIndex = initial.args.indexOf("--agent-file");
 		expect(fileIndex).toBeGreaterThan(-1);
 		expect(readFileSync(initial.args[fileIndex + 1], "utf8")).toMatch(/---\n\nBase prompt$/);
-		expect((await prepareAgentLaunch({ ...input, resumeFromTrash: true })).args).not.toContain("--agent-file");
+		expect(
+			(
+				await prepareAgentLaunch({
+					...input,
+					priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+				})
+			).args,
+		).not.toContain("--agent-file");
 		const explicit = await prepareAgentLaunch({ ...input, args: ["--agent", "reviewer"] });
 		expect(explicit.args).not.toContain("--agent-file");
 		expect(explicit.sessionSystemPromptSnapshot?.base.source).toBe("显式参数 --agent");
@@ -4109,7 +4202,7 @@ describe("system prompt conflict and delivery evidence regressions", () => {
 		const original = await prepareAgentLaunch(input);
 		const resumed = await prepareAgentLaunch({
 			...input,
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			taskAgentSessionInitialization: {
 				sourceAgentId: "claude",
 				sourceSessionId: "11111111-2222-4333-8444-555555555555",
@@ -4277,7 +4370,7 @@ describe("system prompt conflict and delivery evidence regressions", () => {
 			cwd,
 			args: [],
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			priorTaskSessionSummary: {
 				agentId: "gemini",
 				sessionSystemPromptSnapshot: issued.sessionSystemPromptSnapshot,

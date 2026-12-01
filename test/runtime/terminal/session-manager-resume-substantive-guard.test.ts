@@ -129,7 +129,10 @@ describe("TerminalSessionManager resume substantive guard", () => {
 			await manager.startTaskSession(request);
 			manager.transitionToReview(request.taskId, "hook", userTurnKind);
 			wireStopToExit(sessions);
-			await manager.refreshTaskTerminal({ ...request, resumeFromTrash: true });
+			await manager.refreshTaskTerminal({
+				...request,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+			});
 			expect(manager.getSummary(request.taskId)?.userTurnKind).toBe(userTurnKind);
 		},
 	);
@@ -202,7 +205,7 @@ describe("TerminalSessionManager resume substantive guard", () => {
 			args: [],
 			cwd: "/tmp/task-guard",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		const secondSession = spawnedSessions[1];
@@ -256,7 +259,7 @@ describe("TerminalSessionManager resume substantive guard", () => {
 			args: [],
 			cwd: "/tmp/task-guard-2",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		spawnedSessions[1]?.triggerData(CLAUDE_RESUME_MENU);
@@ -290,7 +293,7 @@ describe("TerminalSessionManager resume substantive guard", () => {
 			args: [],
 			cwd: "/tmp/task-guard-3",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		spawnedSessions[0]?.triggerData(CLAUDE_RESUME_MENU);
@@ -327,7 +330,7 @@ describe("TerminalSessionManager resume substantive guard", () => {
 			args: [],
 			cwd: "/tmp/task-codex-resume",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		// 翻 running 但非 UserPromptSubmit → guard 保持武装；codex 重播旧输出不应推进时间戳。
@@ -497,7 +500,7 @@ describe("TerminalSessionManager resume substantive guard", () => {
 			args: [],
 			cwd: "/tmp/task-chat-clears-guard",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		manager.transitionToRunning("task-chat-clears-guard");
@@ -530,7 +533,7 @@ describe("TerminalSessionManager resume substantive guard", () => {
 			args: [],
 			cwd: "/tmp/task-guard-posttool",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		spawnedSessions[0]?.triggerData("⏺ Old transcript reprinted on resume.\n");
@@ -545,14 +548,20 @@ describe("TerminalSessionManager resume substantive guard", () => {
 		expect(readEffectiveActivityTime(manager, "task-guard-posttool")).toBe(beforeAutoContinue);
 	});
 
-	// 通道切换重开与「从垃圾桶拖回」都不投新 prompt，但**成因**不同，而成因决定 userTurnKind：
-	//   resumeFromTrash → attention / needs_input（确实需要人来看一眼）
-	//   通道切换      → hook / review（agent 只是把回合交回来，没有任何东西在等你拍板）
+	// 不投新 prompt 的续跑，无论成因，开局一律停在 review（hook）：agent 只是把回合交回来，没有任何东西在等你拍板。
 	// 这条不是风格问题：needs_input 落在 MODAL_USER_DECISION_TURN_KINDS 里，后台程序化投递
-	// （RVF followup / `kanban task message`）会一直让位到预算耗尽、报
-	// agent_awaiting_user_decision_timeout —— 而这条会话其实空闲着、随时可以收消息。
-	// 实测踩到过：omp 从 ACP 切回 TUI 后，第一条 task message 就这样被判失败。
-	it("通道切换重开停在 review（可收投递），垃圾桶恢复才停在 needs_input", async () => {
+	// （`kanban task message` 等）会一直让位到预算耗尽、报 agent_awaiting_user_decision_timeout——
+	// 而这条会话其实空闲着、随时可以收消息。实测踩到过两次：omp 从 ACP 切回 TUI 后的第一条 task message；
+	// 被看板空闲回收、经陈旧会话自动续跑接回的会话，排队的程序化消息一直等不到投递（2026-12-01 e4ed7）。
+	it.each([
+		"agent_session_transport_channel_switch",
+		"user_requested_agent_session_restart",
+		"stale_reclaimed_session_auto_resume_on_user_visit",
+		"reopen_task_from_done",
+		"pending_user_decision_answer_delivery_wake",
+		"programmatic_task_message_delivery_wake",
+		"durable_task_conversation_session_resume",
+	] as const)("续跑成因 %s 开局停在 review（可收投递）", async (resumptionCause) => {
 		prepareAgentLaunchMock.mockResolvedValue({ args: [], env: {} });
 		const spawnedSessions: MockPtySession[] = [];
 		ptySessionSpawnMock.mockImplementation((request: MockSpawnRequest) => {
@@ -563,30 +572,17 @@ describe("TerminalSessionManager resume substantive guard", () => {
 		const manager = new TerminalSessionManager();
 
 		await manager.startTaskSession({
-			taskId: "task-transport-switch-resume",
+			taskId: `task-resume-${resumptionCause}`,
 			agentId: "omp",
 			binary: "omp",
 			args: [],
-			cwd: "/tmp/task-transport-switch-resume",
+			cwd: `/tmp/task-resume-${resumptionCause}`,
 			prompt: "Implement the task",
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: { resumptionCause },
 		});
-		const switchResumed = manager.getSummary("task-transport-switch-resume");
-		expect(switchResumed?.reviewReason).toBe("hook");
-		expect(switchResumed?.userTurnKind).toBe("review");
-		expect(switchResumed?.turnOwner).toBe("user");
-
-		await manager.startTaskSession({
-			taskId: "task-trash-restore-resume",
-			agentId: "omp",
-			binary: "omp",
-			args: [],
-			cwd: "/tmp/task-trash-restore-resume",
-			prompt: "Implement the task",
-			resumeFromTrash: true,
-		});
-		const trashRestored = manager.getSummary("task-trash-restore-resume");
-		expect(trashRestored?.reviewReason).toBe("attention");
-		expect(trashRestored?.userTurnKind).toBe("needs_input");
+		const resumed = manager.getSummary(`task-resume-${resumptionCause}`);
+		expect(resumed?.reviewReason).toBe("hook");
+		expect(resumed?.userTurnKind).toBe("review");
+		expect(resumed?.turnOwner).toBe("user");
 	});
 });

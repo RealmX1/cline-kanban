@@ -1,6 +1,6 @@
 // 恢复期被暂存的 harness 通知：列出与一键放行的浏览器侧传输助手。把 tRPC 细节挡在这里。
 //
-// 背景：会话经 resumeFromTrash 重启（点「刷新终端」/ 陈旧会话自动续跑 / Kanban 进程重启）后，恢复守卫
+// 背景：会话经带恢复效果的续跑（点「刷新终端」/ 陈旧会话自动续跑 / 回收后唤醒）重启后，恢复守卫
 // 会拦下上一活体遗留的孤儿 task-notification 并暂存。放行入口让用户不必干等守卫自然解除。
 
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";

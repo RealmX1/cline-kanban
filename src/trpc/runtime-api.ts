@@ -36,12 +36,19 @@ import {
 	isTaskMainSessionHandoverPausedByExplicitStop,
 	resolveTaskMainSessionHandoverForDurableTargetResume,
 } from "../server/task-main-session-handover-start-eligibility";
-import { assertTaskSessionIsNotPendingProjectConsolidation } from "../state/duplicate-project-consolidation-status";
+import {
+	assertTaskSessionIsNotPendingProjectConsolidation,
+	isTaskSessionPendingProjectConsolidation,
+} from "../state/duplicate-project-consolidation-status";
 import { requestSessionOwnedBackgroundAgentExecutionCancellation } from "../state/session-owned-background-agent-executions";
 import { readTaskExecutionFenceOfSession } from "../state/workspace-task-execution-fence-registries";
 import { computeAssistantMessageProvenanceSha256 } from "../task-conversation-sessions/explicit-session-report";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
-import { createTaskConversationSessionService } from "../task-conversation-sessions/task-conversation-session-service";
+import {
+	assertTaskAllowsExecution,
+	createTaskConversationSessionService,
+	isTaskConversationSessionExecutionProhibitedError,
+} from "../task-conversation-sessions/task-conversation-session-service";
 import {
 	reconcileAutomaticTaskNameBackfills,
 	requestAutomaticTaskNameBackfill,
@@ -141,12 +148,21 @@ import {
 } from "../core/api-validation";
 import { formatDeferredHarnessGeneratedPromptsAsExplicitUserReleasedPrompt } from "../core/harness-generated-restoration-prompt";
 import { isHomeAgentSessionId, isHomeAgentSessionIdForWorkspace } from "../core/home-agent-session";
+import {
+	createPriorAgentConversationResumption,
+	isPriorAgentConversationResumptionRequested,
+	type ReclaimedTaskSessionDeliveryWakeCause,
+	resolvePriorAgentConversationResumptionPolicy,
+} from "../core/prior-agent-conversation-resumption";
 import { buildQueuedProgrammaticInjectionQueueEntryId } from "../core/queued-programmatic-injection-ledger-receipt-mirroring";
 import { buildRuntimeQueuedTaskPromptDeliveryProjection } from "../core/queued-task-prompt-delivery-projection";
 import {
+	type InactivityReclaimedTaskSessionProgrammaticWakeOutcome,
 	isSessionInActiveTurn,
 	isTaskConversationSessionWithoutTaskLifecycleAuthority,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
+	type ProgrammaticMessageDeliveryWakeSessionEligibilityMode,
+	resolveInactivityReclaimedAgentSessionWakeEligibility,
 	resolveSessionFacets,
 	resolveTaskConversationSessionMainContextForkSelection,
 } from "../core/session-activity";
@@ -165,6 +181,7 @@ import {
 import { getTaskMessageInjectionLedgerPath } from "../core/task-message-injection-ledger";
 import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
 import { logAgentSessionRetentionWarning } from "../diagnostics/agent-session-retention-logger";
+import type { TaskSessionStartOrigin } from "../diagnostics/pty-session-spawn-attribution-probe";
 import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import {
 	measureTaskSessionStartupPhase,
@@ -731,8 +748,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			requestedAgentSessionTransport:
 				settings?.sessionTransport ?? resolveRuntimeAgentSessionTransportFromSummary(summary),
 			// 原子切主时已预留、但从未启动的新 Codex 必须全新开局，不能误续同目录的其他 Codex。
-			resumePriorAgentConversationWithoutResendingPrompt:
-				summary.startedAt != null || summary.agentNativeConversationSessionIdentity != null,
+			...(summary.startedAt != null || summary.agentNativeConversationSessionIdentity != null
+				? {
+						priorAgentConversationResumption: createPriorAgentConversationResumption(
+							"durable_task_conversation_session_resume",
+						),
+					}
+				: {}),
 			terminalAgentModelOverrideSettings: settings
 				? settings.terminalAgentModelOverrideSettings
 				: card.terminalAgentModelOverrideSettings,
@@ -740,14 +762,45 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		};
 	};
 
+	// 服务端内部的两种回收唤醒经 startTaskSession 启动时（durable 回退）按成因归因，与内存续跑路径的来源一致。
+	const resolveReclaimedTaskSessionDeliveryWakeStartOrigin = (
+		resumption: RuntimeTaskSessionStartRequest["priorAgentConversationResumption"],
+	): TaskSessionStartOrigin | undefined =>
+		resumption?.resumptionCause === "programmatic_task_message_delivery_wake"
+			? "resume_reclaimed_task_session_for_programmatic_message_delivery"
+			: resumption?.resumptionCause === "pending_user_decision_answer_delivery_wake"
+				? "resume_reclaimed_task_session_for_pending_user_decision_answer_delivery"
+				: undefined;
+
+	// durable 续跑请求本身带 durable 成因；回收唤醒要换成调用方的成因，恢复守卫等附带效果与启动来源才对。
+	// 从未启动过的会话（durable 请求不带续跑字段）保持全新开局，不在这里补成续跑。
+	const withReclaimedTaskSessionDeliveryWakeCause = (
+		request: RuntimeTaskSessionStartRequest,
+		wakeCause: ReclaimedTaskSessionDeliveryWakeCause,
+	): RuntimeTaskSessionStartRequest =>
+		request.priorAgentConversationResumption
+			? { ...request, priorAgentConversationResumption: createPriorAgentConversationResumption(wakeCause) }
+			: request;
+
+	// 答案投递与程序化消息投递共用的回收唤醒链路，成因由调用方给出：
+	//   1. 内存 restartRequest 仍在 → 原样续跑；
+	//   2. 协作 / 主会话有 durable 元数据 → 经 durable 续跑请求走完整的 startTaskSession；
+	//   3. 否则从 durable board + runtime config 重建（Kanban 整进程重启后内存态已丢失）。
+	// beforeAgentProcessLaunch 在三条路径上都于进程真正启动前调用；抛错即取消本次启动。
 	const resumeTerminalTaskSessionForPendingUserDecisionAnswerDeliveryWithoutClosureLock = async (
 		workspaceScope: RuntimeTrpcWorkspaceScope,
 		taskId: string,
+		wakeCause: ReclaimedTaskSessionDeliveryWakeCause = "pending_user_decision_answer_delivery_wake",
+		beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>,
 	): Promise<boolean> => {
 		const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 		const resumedFromInMemoryRestartRequest =
 			typeof terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery === "function"
-				? await terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(taskId)
+				? await terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+						taskId,
+						wakeCause,
+						beforeAgentProcessLaunch,
+					)
 				: false;
 		if (resumedFromInMemoryRestartRequest) {
 			return true;
@@ -756,7 +809,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		if (persistedSummary?.taskConversationSessionMetadata) {
 			const resumeRequest = await buildTaskConversationSessionDurableResumeRequest(workspaceScope, persistedSummary);
 			if (!resumeRequest || resumeRequest.requestedAgentSessionTransport !== "pty_terminal") return false;
-			const response = await runtimeApi.startTaskSession(workspaceScope, resumeRequest);
+			const response = await runtimeApi.startTaskSession(
+				workspaceScope,
+				withReclaimedTaskSessionDeliveryWakeCause(resumeRequest, wakeCause),
+				beforeAgentProcessLaunch,
+			);
 			return response.ok && response.summary?.pid != null;
 		}
 		// Kanban 完整重启后 entry.restartRequest 是纯内存态、必然丢失；从 durable board + runtime config
@@ -808,7 +865,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				prompt: "",
 				images: undefined,
 				startInPlanMode: undefined,
-				resumeFromTrash: true,
+				priorAgentConversationResumption: createPriorAgentConversationResumption(wakeCause),
+				beforeAgentProcessLaunch,
 				// 会话模式的语义是「下次启动生效」——本条路径就是一次启动，从卡片原值显式回填，
 				// 与通道切换后重建 startResponse 的范式一致（漏传 = 静默掉回 operational 缺省）。
 				taskConversationMode: card.taskConversationMode,
@@ -982,7 +1040,13 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				return { ok: false, summary: null, error: "缺少原生身份或原启动设置。" };
 			return await runtimeApi.startTaskSession(
 				scope,
-				{ ...request, startInPlanMode: undefined, resumePriorAgentConversationWithoutResendingPrompt: true },
+				{
+					...request,
+					startInPlanMode: undefined,
+					priorAgentConversationResumption: createPriorAgentConversationResumption(
+						"durable_task_conversation_session_resume",
+					),
+				},
 				beforeLaunch,
 			);
 		},
@@ -1110,7 +1174,178 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 	const taskFileDownloads = createTaskFileDownloadService((scope, input) =>
 		runtimeApi.getTaskConversationHistoryPage(scope, input),
 	);
+	// 程序化消息（空闲投递队列与即时 task message 共用）唤醒不在跑的会话。判据分两层：
+	//   - 会话层：纯谓词 resolveInactivityReclaimedAgentSessionWakeEligibility。默认只认「被看板空闲回收、
+	//     记录干净」；协作会话与交接后主会话的即时消息沿用该路径既有的宽口径（见 mode 的说明）。
+	//   - 任务层：项目合并冻结、Done / 搁置 / 换代 / 跨实例围栏、接任暂停、显式 Stop。closure 锁内核一次
+	//     （与结案、迁出互斥），进程真正启动前再核一次——准备期间到达的 Stop 或结案会取消这次启动。
+	// 只有确定性的拒绝才记 ineligible；读盘等其他异常记 failed 并保留原文，便于排查。
+	// 唤醒本身复用答案投递的回收唤醒链路，成因为 programmatic_task_message_delivery_wake。
+	const wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery = async (
+		workspaceScope: RuntimeTrpcWorkspaceScope,
+		taskId: string,
+		sessionEligibilityMode: ProgrammaticMessageDeliveryWakeSessionEligibilityMode = "clean_inactivity_reclamation",
+	): Promise<InactivityReclaimedTaskSessionProgrammaticWakeOutcome> => {
+		const wakeCause = "programmatic_task_message_delivery_wake" as const;
+		const readSummary = async () => {
+			const acp = await deps.getScopedAcpTaskSessionService(workspaceScope);
+			const terminal = await deps.getScopedTerminalManager(workspaceScope);
+			return (
+				acp.getSummary(taskId) ??
+				terminal.getSummary(taskId) ??
+				(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[taskId] ??
+				null
+			);
+		};
+		const resolveTaskLevelIneligibility = async (
+			hostTaskId: string,
+		): Promise<
+			| "project_consolidation_pending"
+			| "task_execution_prohibited"
+			| "main_session_handover_suspending_automatic_actions"
+			| "explicitly_stopped"
+			| null
+		> => {
+			if (
+				(await isTaskSessionPendingProjectConsolidation(workspaceScope.workspaceId, hostTaskId)) ||
+				(hostTaskId !== taskId &&
+					(await isTaskSessionPendingProjectConsolidation(workspaceScope.workspaceId, taskId)))
+			)
+				return "project_consolidation_pending";
+			let card: ReturnType<typeof assertTaskAllowsExecution>;
+			try {
+				card = assertTaskAllowsExecution(await loadWorkspaceBoardById(workspaceScope.workspaceId), hostTaskId);
+			} catch (error) {
+				if (isTaskConversationSessionExecutionProhibitedError(error)) return "task_execution_prohibited";
+				throw error;
+			}
+			if (isTaskMainSessionHandoverSuspendingAutomaticActions(card))
+				return "main_session_handover_suspending_automatic_actions";
+			for (const sessionId of new Set([hostTaskId, taskId])) {
+				try {
+					await conversationSessions.assertAutomaticSessionResumeNotExplicitlyStopped(workspaceScope, sessionId);
+				} catch (error) {
+					if (isTaskConversationSessionExecutionProhibitedError(error)) return "explicitly_stopped";
+					throw error;
+				}
+			}
+			return null;
+		};
+		let outcome: InactivityReclaimedTaskSessionProgrammaticWakeOutcome = {
+			outcome: "ineligible",
+			reason: "session_not_found",
+		};
+		const rejection = await serializeSessionStartupAgainstTaskClosure(
+			workspaceScope,
+			async () => {
+				const summary = await readSummary();
+				return summary ? (summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId) : null;
+			},
+			async () => {
+				try {
+					const summary = await readSummary();
+					if (!summary) return null;
+					if (resolveSessionFacets(summary).liveness === "live") {
+						outcome = { outcome: "already_live" };
+						return null;
+					}
+					const eligibility = resolveInactivityReclaimedAgentSessionWakeEligibility(
+						summary,
+						sessionEligibilityMode,
+					);
+					if (!eligibility.eligible) {
+						outcome = { outcome: "ineligible", reason: eligibility.reason };
+						return null;
+					}
+					const hostTaskId = summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId;
+					const taskLevelIneligibility = await resolveTaskLevelIneligibility(hostTaskId);
+					if (taskLevelIneligibility) {
+						outcome = { outcome: "ineligible", reason: taskLevelIneligibility };
+						return null;
+					}
+					const assertWakeStillAllowedBeforeAgentProcessLaunch = async () => {
+						const reason = await resolveTaskLevelIneligibility(hostTaskId);
+						if (reason) throw new Error(`程序化消息唤醒在进程启动前取消：${reason}`);
+					};
+					let woken = false;
+					let wakeError: unknown = null;
+					try {
+						if (resolveRuntimeAgentSessionTransportFromSummary(summary) === "acp_stdio_subprocess") {
+							const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
+							woken = await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+								taskId,
+								wakeCause,
+								assertWakeStillAllowedBeforeAgentProcessLaunch,
+							);
+							if (!woken) {
+								// Kanban 完整重启后 ACP 的内存启动请求已丢失：与答案投递相同，经 durable 续跑请求重建。
+								const resumeRequest = await buildTaskConversationSessionDurableResumeRequest(
+									workspaceScope,
+									summary,
+								);
+								woken =
+									resumeRequest?.requestedAgentSessionTransport === "acp_stdio_subprocess" &&
+									(
+										await runtimeApi.startTaskSession(
+											workspaceScope,
+											withReclaimedTaskSessionDeliveryWakeCause(resumeRequest, wakeCause),
+											assertWakeStillAllowedBeforeAgentProcessLaunch,
+										)
+									).ok;
+							}
+						} else {
+							woken = await resumeTerminalTaskSessionForPendingUserDecisionAnswerDeliveryWithoutClosureLock(
+								workspaceScope,
+								taskId,
+								wakeCause,
+								assertWakeStillAllowedBeforeAgentProcessLaunch,
+							);
+						}
+					} catch (error) {
+						wakeError = error;
+					}
+					if (woken) {
+						outcome = { outcome: "woken" };
+						return null;
+					}
+					// 启动被取消（准备期间到达的 Stop、结案等）时如实归为不合格，而不是笼统的失败。
+					const reasonAfterFailedWake = await resolveTaskLevelIneligibility(hostTaskId).catch(() => null);
+					outcome = reasonAfterFailedWake
+						? { outcome: "ineligible", reason: reasonAfterFailedWake }
+						: {
+								outcome: "failed",
+								error:
+									wakeError === null
+										? "续跑请求无法重建，或启动后未进入运行。"
+										: wakeError instanceof Error
+											? wakeError.message
+											: String(wakeError),
+							};
+				} catch (error) {
+					outcome = { outcome: "failed", error: error instanceof Error ? error.message : String(error) };
+				}
+				return null;
+			},
+			(error) => error,
+		);
+		if (rejection !== null) {
+			// closure 锁内拒绝：任务已结案或被跨实例迁出围栏时属于执行资格问题；取锁或读盘失败如实记 failed。
+			const summary = await readSummary().catch(() => null);
+			const hostTaskId = summary?.taskConversationSessionMetadata?.workspaceTaskId ?? summary?.taskId ?? taskId;
+			const prohibited = await loadWorkspaceBoardById(workspaceScope.workspaceId)
+				.then((board) => {
+					assertTaskAllowsExecution(board, hostTaskId);
+					return false;
+				})
+				.catch((error) => isTaskConversationSessionExecutionProhibitedError(error));
+			return prohibited
+				? { outcome: "ineligible", reason: "task_execution_prohibited" }
+				: { outcome: "failed", error: rejection };
+		}
+		return outcome;
+	};
 	const runtimeApi: RuntimeTrpcContext["runtimeApi"] = {
+		wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery,
 		listTaskDirectory: taskFileDownloads.listDirectory,
 		getTaskMainSessionPlan: taskFileDownloads.getMainSessionPlan,
 		openTaskFileDownload: taskFileDownloads.openDownload,
@@ -1429,7 +1664,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							...resumed,
 							cols: body.cols,
 							rows: body.rows,
-							resumeFromTrash: body.resumeFromTrash,
+							// 调用方给的续跑成因优先（例如 Done 重开），其附带效果与授权核对都依赖它。
+							priorAgentConversationResumption:
+								body.priorAgentConversationResumption ?? resumed.priorAgentConversationResumption,
 							taskSessionStartOriginDeclaredByClient: body.taskSessionStartOriginDeclaredByClient,
 						},
 						beforeAgentProcessLaunch,
@@ -1479,7 +1716,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							reopening.closureOperationId,
 						));
 					if (
-						!body.resumeFromTrash ||
+						body.priorAgentConversationResumption?.resumptionCause !== "reopen_task_from_done" ||
 						column !== "review" ||
 						operation?.reopening?.phase !== "resuming_session" ||
 						(card?.taskClosureSummary?.isCurrentlyClosed &&
@@ -1509,7 +1746,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					pendingBacklogStart.review.phase !== "started" &&
 					owningCard &&
 					resumableHandover &&
-					body.resumePriorAgentConversationWithoutResendingPrompt === true &&
+					isPriorAgentConversationResumptionRequested(body) &&
 					!body.prompt?.trim()
 				) {
 					const targetSessionId = body.taskId;
@@ -1534,7 +1771,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								...resumed,
 								cols: body.cols,
 								rows: body.rows,
-								resumeFromTrash: body.resumeFromTrash,
+								priorAgentConversationResumption:
+									body.priorAgentConversationResumption ?? resumed.priorAgentConversationResumption,
 								taskSessionStartOriginDeclaredByClient: body.taskSessionStartOriginDeclaredByClient,
 							};
 							revalidateHandoverResumeBeforeLaunch = async () => {
@@ -1654,6 +1892,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						...resumed,
 						cols: body.cols,
 						rows: body.rows,
+						// 调用方给的续跑成因优先，与上方当前主会话重定向一致。
+						priorAgentConversationResumption:
+							body.priorAgentConversationResumption ?? resumed.priorAgentConversationResumption,
 						taskSessionStartOriginDeclaredByClient: body.taskSessionStartOriginDeclaredByClient,
 					};
 				}
@@ -1712,14 +1953,15 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						taskSessionStartRejectionReason: "task_card_not_yet_persisted_on_workspace_board",
 					};
 				};
-				if (body.resumeFromTrash) {
+				const priorAgentConversationResumptionPolicy = resolvePriorAgentConversationResumptionPolicy(
+					body.priorAgentConversationResumption,
+				);
+				if (priorAgentConversationResumptionPolicy.clearsTaskChatHistoryMirror) {
 					deps.broadcastTaskChatCleared?.(workspaceScope.workspaceId, body.taskId);
 				}
 				const workspaceTaskId = body.workspaceTaskId ?? body.taskId;
 				let taskConversationSessionMetadata = body.taskConversationSessionMetadata;
-				const isResumingExistingConversation = Boolean(
-					body.resumeFromTrash || body.resumePriorAgentConversationWithoutResendingPrompt,
-				);
+				const isResumingExistingConversation = isPriorAgentConversationResumptionRequested(body);
 				const creationRole =
 					taskConversationSessionMetadata?.taskConversationSessionRoleAtCreation ??
 					taskConversationSessionMetadata?.taskConversationSessionRole;
@@ -1755,7 +1997,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				enterStartPhase("load_scoped_runtime_config");
 				const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
 				assertRuntimeAgentIsNotRetired(body.agentId);
-				if (body.resumeFromTrash)
+				if (priorAgentConversationResumptionPolicy.prefersPreviouslyLaunchedTerminalAgent)
 					assertRuntimeAgentIsNotRetired(
 						terminalManager.getSummary(body.taskId)?.agentId ??
 							owningCard?.mostRecentlyLaunchedAgentSessionAgentId ??
@@ -1770,8 +2012,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							baseRef: body.baseRef,
 							worktreeMode: body.worktreeMode,
 						});
+				// 续跑不开新回合（没有新 prompt），不为它记回合检查点；所有续跑成因一致。
 				const shouldCaptureTurnCheckpoint =
-					!body.resumeFromTrash &&
+					!isResumingExistingConversation &&
 					!isHomeAgentSessionId(body.taskId) &&
 					!isTaskConversationSessionWithoutTaskLifecycleAuthority(body) &&
 					!body.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover;
@@ -1784,9 +2027,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				//   2. body.agentId — the card's current per-task agent override.
 				//   3. scopedRuntimeConfig.selectedAgentId — the workspace-level default.
 				//
-				const previousTerminalAgentId = body.resumeFromTrash
-					? (terminalManager.getSummary(body.taskId)?.agentId ?? null)
-					: null;
+				const previousTerminalAgentId =
+					priorAgentConversationResumptionPolicy.prefersPreviouslyLaunchedTerminalAgent
+						? (terminalManager.getSummary(body.taskId)?.agentId ?? null)
+						: null;
 				const effectiveAgentId = previousTerminalAgentId ?? body.agentId ?? scopedRuntimeConfig.selectedAgentId;
 				effectiveAgentIdForDiagnostics = effectiveAgentId;
 				assertRuntimeAgentIsNotRetired(effectiveAgentId);
@@ -2101,9 +2345,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							scopedRuntimeConfig.agentAutonomousModeEnabled,
 						),
 						startInPlanMode: body.startInPlanMode,
-						resumePriorAgentConversationWithoutResendingPrompt: Boolean(
-							body.resumeFromTrash || body.resumePriorAgentConversationWithoutResendingPrompt,
-						),
+						priorAgentConversationResumption: body.priorAgentConversationResumption,
 						taskConversationSessionContextForkSourceNativeSessionId,
 						revalidateTaskConversationSessionMainContextForkSource: revalidateMainContextForkSourceBeforeLaunch,
 						revalidateExistingMainSessionHandoverTargetBeforeLaunch,
@@ -2215,23 +2457,24 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				// 从 trash 拖回同样走 `--continue`（见 claudeAdapter），故与「Restart terminal session」同规则：
 				// 恢复既有对话时听会话自己的模型。全新启动不经这里，卡片 override 在那里仍是唯一意图来源。
 				enterStartPhase("resolve_resumed_terminal_agent_session_model");
-				const startTerminalAgentModelOverrideSettings = body.resumeFromTrash
-					? await resolveResumedTerminalAgentSessionModelOverrideSettings({
-							agentId: resolved.agentId,
-							taskId: body.taskId,
-							taskCwd,
-							// 与 refreshTaskTerminal 同源：这条路同样可能因寻址轴而按 `--resume <本会话 id>` 续跑，
-							// 模型就必须也按同一个 id 取。少了它，主会话从垃圾桶恢复时会读到「工作目录里最近那段
-							// 对话」——共用 worktree 下那多半是侧问会话——并经回写把侧问的模型固化进主卡。
-							agentNativeConversationSessionIdentity: terminalManager.getSummary(body.taskId)
-								?.agentNativeConversationSessionIdentity,
-							workspaceScope,
-							cardTerminalAgentModelOverrideSettings: body.terminalAgentModelOverrideSettings,
-							broadcastRuntimeWorkspaceStateUpdated: deps.broadcastRuntimeWorkspaceStateUpdated,
-						})
-					: body.terminalAgentModelOverrideSettings?.agentId === resolved.agentId
-						? body.terminalAgentModelOverrideSettings
-						: undefined;
+				const startTerminalAgentModelOverrideSettings =
+					priorAgentConversationResumptionPolicy.resolvesTerminalAgentModelFromResumedConversation
+						? await resolveResumedTerminalAgentSessionModelOverrideSettings({
+								agentId: resolved.agentId,
+								taskId: body.taskId,
+								taskCwd,
+								// 与 refreshTaskTerminal 同源：这条路同样可能因寻址轴而按 `--resume <本会话 id>` 续跑，
+								// 模型就必须也按同一个 id 取。少了它，主会话从垃圾桶恢复时会读到「工作目录里最近那段
+								// 对话」——共用 worktree 下那多半是侧问会话——并经回写把侧问的模型固化进主卡。
+								agentNativeConversationSessionIdentity: terminalManager.getSummary(body.taskId)
+									?.agentNativeConversationSessionIdentity,
+								workspaceScope,
+								cardTerminalAgentModelOverrideSettings: body.terminalAgentModelOverrideSettings,
+								broadcastRuntimeWorkspaceStateUpdated: deps.broadcastRuntimeWorkspaceStateUpdated,
+							})
+						: body.terminalAgentModelOverrideSettings?.agentId === resolved.agentId
+							? body.terminalAgentModelOverrideSettings
+							: undefined;
 				enterStartPhase("start_pty_terminal_runtime_session");
 				await revalidateMainContextForkSourceBeforeLaunch?.();
 				const summary = await terminalManager.startTaskSession(
@@ -2260,9 +2503,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						prompt: body.prompt,
 						images: body.images,
 						startInPlanMode: body.startInPlanMode,
-						resumeFromTrash: body.resumeFromTrash,
-						resumePriorAgentConversationWithoutResendingPrompt:
-							body.resumePriorAgentConversationWithoutResendingPrompt,
+						priorAgentConversationResumption: body.priorAgentConversationResumption,
 						cols: body.cols,
 						rows: body.rows,
 						workspaceId: workspaceScope.workspaceId,
@@ -2281,8 +2522,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						revalidateExistingMainSessionHandoverTargetBeforeLaunch,
 						terminalAgentModelOverrideSettings: startTerminalAgentModelOverrideSettings,
 					},
-					// 客户端未声明即按「外部入口」记账，与本字段引入前的行为一致。
-					body.taskSessionStartOriginDeclaredByClient ?? "external_entry_point",
+					// 客户端未声明时：服务端内部的回收唤醒按成因归因（程序化唤醒不得清自动重启熔断计数），
+					// 其余按「外部入口」记账，与本字段引入前的行为一致。
+					body.taskSessionStartOriginDeclaredByClient ??
+						resolveReclaimedTaskSessionDeliveryWakeStartOrigin(body.priorAgentConversationResumption) ??
+						"external_entry_point",
 				);
 				latestStartedSummaryForDiagnostics = summary;
 				if (
@@ -2414,7 +2658,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				// 严格同序：**运行时观测事实优先于卡片上的用户意图**。两处解析的是同一个问题——「这条**既存**
 				// 会话当时到底由谁跑起来」——同问题必须同答案，否则回填与重启会在同一张卡上给出两个身份。
 				//
-				// 为什么这里同样是「既存会话」的问题：本 procedure 下游是 `resumeFromTrash: true` → `--continue`，
+				// 为什么这里同样是「既存会话」的问题：本 procedure 下游是续跑（priorAgentConversationResumption）→ `--continue`，
 				// 续的就是那条已经存在的会话，不是新开一条。
 				//
 				// `card.agentId` 表达的是「下次想用谁启动」的意图，可能还没有任何会话兑现过它（用户改了卡片 agent
@@ -2557,7 +2801,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					prompt: "",
 					images: undefined,
 					startInPlanMode: undefined,
-					resumeFromTrash: true,
+					// 同一入口承接人点的「重启终端会话」与前端陈旧会话自动续跑，二者只靠客户端声明区分。
+					priorAgentConversationResumption: createPriorAgentConversationResumption(
+						body.taskSessionStartOriginDeclaredByClient === "stale_session_client_auto_resume"
+							? "stale_reclaimed_session_auto_resume_on_user_visit"
+							: "user_requested_agent_session_restart",
+					),
 					cols: body.cols,
 					rows: body.rows,
 					workspaceId: workspaceScope.workspaceId,
@@ -3988,6 +4237,22 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}
 			};
 			let taskChatSendResponse: RuntimeTaskChatSendResponse | null = null;
+			// 程序化消息的唤醒统一经受控入口：任务层执行资格（Done、搁置、合并冻结、显式 Stop、接任暂停）在 closure
+			// 锁内与进程启动前各核一次。不合格时不唤醒，照旧走下方投递并如实失败。
+			const wakeTaskSessionForProgrammaticMessage = async (
+				sessionEligibilityMode: ProgrammaticMessageDeliveryWakeSessionEligibilityMode,
+			) => {
+				const wake = await wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery(
+					workspaceScope,
+					input.taskId,
+					sessionEligibilityMode,
+				);
+				if (wake.outcome === "failed")
+					logAgentSessionRetentionWarning(
+						`programmatic-task-message-session-wake-failed workspaceId=${workspaceScope.workspaceId} taskId=${input.taskId} reason=${wake.error}`,
+					);
+			};
+			let programmaticMessageSessionWakeHandled = false;
 			try {
 				if (
 					input.source == null ||
@@ -4008,29 +4273,50 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						settings &&
 						previousSummary
 					) {
-						const resumedFromMemory =
-							!explicitlyResumesStoppedHandover &&
-							(settings.sessionTransport === "acp_stdio_subprocess"
-								? await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(input.taskId)
-								: await terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
-										input.taskId,
-									));
-						if (!resumedFromMemory) {
-							const resumeRequest = await buildTaskConversationSessionDurableResumeRequest(
-								workspaceScope,
-								previousSummary,
-							);
-							if (!resumeRequest) return { ok: false, summary: null, error: "协作会话的宿主任务不存在。" };
-							const resumed = await runtimeApi.startTaskSession(
-								workspaceScope,
-								resumeRequest,
-								undefined,
-								undefined,
-								explicitlyResumesStoppedHandover ? { kind: "explicit_resume" } : undefined,
-							);
-							if (!resumed.ok) return { ok: false, summary: resumed.summary, error: resumed.error };
+						if (input.source != null) {
+							// 协作会话与交接后主会话沿用这条路径一直以来的唤醒范围（不要求干净回收）。
+							programmaticMessageSessionWakeHandled = true;
+							await wakeTaskSessionForProgrammaticMessage("any_non_live_session");
+						} else {
+							// 真人消息：人刚做出动作，沿用答案投递的成因（可清熔断计数）；显式 Stop 的接任由这条消息恢复。
+							const resumedFromMemory =
+								!explicitlyResumesStoppedHandover &&
+								(settings.sessionTransport === "acp_stdio_subprocess"
+									? await acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+											input.taskId,
+										)
+									: await terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+											input.taskId,
+										));
+							if (!resumedFromMemory) {
+								const resumeRequest = await buildTaskConversationSessionDurableResumeRequest(
+									workspaceScope,
+									previousSummary,
+								);
+								if (!resumeRequest) return { ok: false, summary: null, error: "协作会话的宿主任务不存在。" };
+								const resumed = await runtimeApi.startTaskSession(
+									workspaceScope,
+									resumeRequest,
+									undefined,
+									undefined,
+									explicitlyResumesStoppedHandover ? { kind: "explicit_resume" } : undefined,
+								);
+								if (!resumed.ok) return { ok: false, summary: resumed.summary, error: resumed.error };
+							}
 						}
 					}
+				}
+				// 即时程序化消息发往被看板空闲回收的会话（典型是普通主会话）：先唤醒再投递，而不是因为
+				// 没有活会话直接失败。资格判定与队列唤醒同一入口。
+				if (input.source != null && !programmaticMessageSessionWakeHandled) {
+					const [acpService, terminalManager] = await Promise.all([
+						deps.getScopedAcpTaskSessionService(workspaceScope),
+						deps.getScopedTerminalManager(workspaceScope),
+					]);
+					const currentSummary =
+						acpService.getSummary(input.taskId) ?? terminalManager.getSummary?.(input.taskId) ?? null;
+					if (currentSummary && resolveSessionFacets(currentSummary).liveness !== "live")
+						await wakeTaskSessionForProgrammaticMessage("clean_inactivity_reclamation");
 				}
 				taskChatSendResponse = await sendTaskChatMessageAcrossSessionTransports(
 					{
@@ -4843,7 +5129,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					terminalAgentModelOverrideSettings: sideSessionLaunchSettings?.terminalAgentModelOverrideSettings,
 					worktreeMode: card.worktreeMode,
 					requestedAgentSessionTransport: body.targetSessionTransport,
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: createPriorAgentConversationResumption(
+						"agent_session_transport_channel_switch",
+					),
 					// 会话模式同样是「下次启动生效」的卡字段（与上方「不重放 startInPlanMode」无关——
 					// 那条说的是会话内 plan/act 模式），本次重开就是下次启动，从卡片原值显式回填。
 					taskConversationMode: card.taskConversationMode,

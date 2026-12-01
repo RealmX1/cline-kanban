@@ -138,7 +138,7 @@ function resumeRequest(summary: RuntimeTaskSessionSummary): StartTaskSessionRequ
 		taskAgentPermissionMode: "ask_for_every_tool_use",
 		taskConversationSessionMetadata: summary.taskConversationSessionMetadata,
 		taskConversationSessionContextForkSourceNativeSessionId: parentId,
-		resumePriorAgentConversationWithoutResendingPrompt: true,
+		priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 	};
 }
 
@@ -266,7 +266,7 @@ describe("任务会话的原生身份补证恢复", () => {
 			expect(prepareLaunch.mock.calls.at(-1)?.[0]).toMatchObject({
 				prompt: "",
 				startInPlanMode: undefined,
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "automatic_restart_after_agent_process_exit" },
 				observedAgentNativeConversationSessionResumeAddressing: { sourceSessionId: childId },
 			});
 			expect(prepareLaunch.mock.calls.at(-1)?.[0].additionalAgentStartupArgumentsForThisRestart).toEqual(
@@ -277,7 +277,14 @@ describe("任务会话的原生身份补证恢复", () => {
 				getDiagnosticEventJournalActiveFilePath("task-session-abnormal-exit"),
 				"utf8",
 			);
-			expect(JSON.parse(diagnosticLines.trim().split("\n").at(-1) ?? "null")).toMatchObject({
+			// journal 根目录为全部测试文件共用，按本测试的 taskId 取最后一条，不能取整个文件的最后一行。
+			const ownRecords = diagnosticLines
+				.trim()
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => JSON.parse(line) as Record<string, unknown>)
+				.filter((candidate) => candidate.taskId === summary.taskId);
+			expect(ownRecords.at(-1)).toMatchObject({
 				taskId: summary.taskId,
 				exitCode: 101,
 				agentNativeConversationSessionIdentity: { nativeSessionId: childId },
@@ -380,7 +387,7 @@ describe("任务会话的原生身份补证恢复", () => {
 			prompt: "",
 			startInPlanMode: undefined,
 			additionalAgentStartupArgumentsForThisRestart: ["--model", "retained-restart-model"],
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			observedAgentNativeConversationSessionResumeAddressing: { sourceSessionId: childId },
 		});
 	});
@@ -507,7 +514,7 @@ describe("任务会话的原生身份补证恢复", () => {
 			const release = deferredCompletion();
 			const cleanup = vi.fn(async () => {});
 			prepareLaunch.mockImplementation(async (input: AgentAdapters.AgentAdapterLaunchInput) => {
-				if (input.resumePriorAgentConversationWithoutResendingPrompt) {
+				if (input.priorAgentConversationResumption) {
 					entered.complete();
 					await release.promise;
 				}
@@ -515,7 +522,7 @@ describe("任务会话的原生身份补证恢复", () => {
 					args: input.args,
 					env: {},
 					resumesPriorAgentConversation: true,
-					cleanup: input.resumePriorAgentConversationWithoutResendingPrompt ? cleanup : undefined,
+					cleanup: input.priorAgentConversationResumption ? cleanup : undefined,
 				};
 			});
 			const summary: RuntimeTaskSessionSummary = {
@@ -621,14 +628,14 @@ describe("任务会话的原生身份补证恢复", () => {
 		const release = deferredCompletion();
 		const cleanup = vi.fn(async () => {});
 		prepareLaunch.mockImplementation(async (input: AgentAdapters.AgentAdapterLaunchInput) => {
-			if (phase === "prepare" && input.resumePriorAgentConversationWithoutResendingPrompt) {
+			if (phase === "prepare" && input.priorAgentConversationResumption) {
 				entered.complete();
 				await release.promise;
 			}
 			return {
 				args: input.args,
 				env: {},
-				cleanup: input.resumePriorAgentConversationWithoutResendingPrompt ? cleanup : undefined,
+				cleanup: input.priorAgentConversationResumption ? cleanup : undefined,
 			};
 		});
 		const summary: RuntimeTaskSessionSummary = {
@@ -812,7 +819,7 @@ describe("任务会话的原生身份补证恢复", () => {
 			...resumeRequest(summary),
 			prompt: "",
 			startInPlanMode: undefined,
-			resumePriorAgentConversationWithoutResendingPrompt: false,
+			priorAgentConversationResumption: undefined,
 		});
 		manager.writeInput(summary.taskId, Buffer.from(rawInput));
 		expect(manager.getSummary(summary.taskId)?.taskConversationSessionMetadata?.latestUserMessagePreview).toBeNull();
@@ -847,7 +854,7 @@ describe("任务会话的原生身份补证恢复", () => {
 			...resumeRequest(summary),
 			prompt: "",
 			startInPlanMode: undefined,
-			resumePriorAgentConversationWithoutResendingPrompt: false,
+			priorAgentConversationResumption: undefined,
 		});
 		await manager.refreshTaskTerminal(resumeRequest(liveSummary));
 		await advanceRecovery(manager);
@@ -893,7 +900,7 @@ describe("任务会话的原生身份补证恢复", () => {
 		await manager.startTaskSession({
 			...request,
 			prompt: "",
-			resumePriorAgentConversationWithoutResendingPrompt: undefined,
+			priorAgentConversationResumption: undefined,
 		});
 		await manager.refreshTaskTerminal(request);
 		await advanceRecovery(manager);
@@ -1225,7 +1232,7 @@ describe("任务会话的原生身份补证恢复", () => {
 				workspaceTaskId: "host-task",
 				taskConversationSessionMetadata: renamedMetadata,
 				prompt: "",
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			}),
 		);
 		expect(

@@ -72,6 +72,7 @@ vi.mock("../../../src/state/workspace-state", () => ({
 const {
 	getWorkspaceQueuedTaskPromptDeliveriesPath,
 	mutateWorkspaceQueuedTaskPromptDeliveries,
+	recordQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt,
 	readWorkspaceQueuedTaskPromptDeliverySnapshot,
 	settleQueuedTaskPromptDeliveriesStrandedByRuntimeRestart,
 	stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart,
@@ -231,6 +232,7 @@ function createHarness(
 		onProjectedQueueChanged?: Parameters<
 			typeof createQueuedTaskPromptDeliveryDispatcher
 		>[0]["onProjectedQueueChanged"];
+		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery?: QueuedTaskPromptDeliveryDispatcherDependencies["wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery"];
 	} = {},
 ) {
 	testRuntimeHome.runtimeProcessInstanceId =
@@ -252,6 +254,8 @@ function createHarness(
 		runtimeProcessInstanceCustody: options.runtimeProcessInstanceCustody,
 		hasPendingProgrammaticTaskChatInputDelivery: () => false,
 		resolveWorkspaceScope: (workspaceId) => ({ workspaceId, workspacePath: "/repo" }),
+		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery:
+			options.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery,
 		sendThroughTaskChatTransports: async (
 			_scope,
 			request,
@@ -2116,4 +2120,193 @@ it("文件尾换行与首尾空白的投递，用实际发送正文识别已摄�
 	sent.settlePtyDelivery({ status: "delivered_and_submit_confirmed", reason: null });
 	await harness.dispatcher.whenIdle();
 	harness.dispatcher.stop();
+});
+
+// 被看板空闲回收的会话收到空闲投递的程序化消息：唤醒并投递（2026-12-01 e4ed7：M2 发来的两条交接消息
+// 一直卡在「等待投递」，因为会话被回收后门控 4 只等不唤醒）。
+describe("被看板空闲回收的会话：程序化队首唤醒后投递", () => {
+	function cleanlyReclaimedSummary(): RuntimeTaskSessionSummary {
+		return stoppedSummary(1, {
+			pid: null,
+			liveness: "exited",
+			agentSessionRuntimeReclamationOutcome: {
+				runtimeSessionIncarnationId: "incarnation-1",
+				sessionTransport: "pty_terminal",
+				reclamationTrigger: "response_generation_grace_period_expired",
+				attemptedAt: NOW - 60_000,
+				completedAt: NOW - 59_000,
+				rootProcessExitConfirmed: true,
+				descendantProcessesExitConfirmed: true,
+				survivingDescendantPids: [],
+				usedForcefulEscalation: false,
+				releasedResources: ["pty"],
+				failureReason: null,
+				nextRetryAt: null,
+			},
+		});
+	}
+
+	// 回收唤醒走带恢复效果的续跑：新活体开局 review，恢复守卫停在 restored_…_waiting。
+	function restoredAfterWakeSummary(): RuntimeTaskSessionSummary {
+		return stoppedSummary(1, {
+			runtimeSessionIncarnationId: "incarnation-2",
+			restorationContinuationGuardState: "restored_agent_conversation_waiting_for_explicit_user_input",
+		});
+	}
+
+	async function readWakeAttempts() {
+		return (await readWorkspaceQueuedTaskPromptDeliverySnapshot(WORKSPACE_ID)).entriesByTaskId[TASK_ID]?.[0]
+			?.reclaimedAgentSessionWakeAttempts;
+	}
+
+	it("唤醒一次，新活体恢复后不等真人开口即投递，用的是调用方的 key", async () => {
+		let subject: ReturnType<typeof harness> | null = null;
+		const wake = vi.fn(async () => {
+			subject?.observe(restoredAfterWakeSummary());
+			return { outcome: "woken" as const };
+		});
+		subject = harness({ wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: wake });
+		subject.observe(cleanlyReclaimedSummary());
+
+		await subject.enqueueProgrammatic();
+		await subject.dispatcher.whenIdle();
+
+		expect(wake).toHaveBeenCalledOnce();
+		expect(wake).toHaveBeenCalledWith({ workspaceId: WORKSPACE_ID, workspacePath: "/repo" }, TASK_ID);
+		expect(subject.sends).toHaveLength(1);
+		expect(subject.sends[0]?.request).toMatchObject({ taskId: TASK_ID, idempotencyKey: KEY });
+		expect(await readWakeAttempts()).toEqual([
+			expect.objectContaining({ reclaimedRuntimeSessionIncarnationId: "incarnation-1", outcome: "woken" }),
+		]);
+	});
+
+	it("唤醒被拒（例如显式 Stop、Done）时不投递，同一个被回收的活体不再重试", async () => {
+		const wake = vi.fn(async () => ({ outcome: "ineligible" as const, reason: "explicitly_stopped" as const }));
+		const subject = harness({ wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: wake });
+		subject.observe(cleanlyReclaimedSummary());
+
+		await subject.enqueueProgrammatic();
+		// 后续的重复触发（同一份 summary 再次广播、兜底巡检）不得再唤醒同一个活体。
+		subject.observe({ ...cleanlyReclaimedSummary(), updatedAt: NOW + 50 });
+		await subject.dispatcher.runFallbackSweep();
+		await subject.dispatcher.whenIdle();
+
+		expect(wake).toHaveBeenCalledOnce();
+		expect(subject.sends).toHaveLength(0);
+		expect(await readStates()).toEqual(["queued"]);
+		expect(await readWakeAttempts()).toEqual([
+			expect.objectContaining({ reclaimedRuntimeSessionIncarnationId: "incarnation-1", outcome: "ineligible" }),
+		]);
+	});
+
+	it("崩溃退出（没有本代回收记录）不唤醒", async () => {
+		const wake = vi.fn(async () => ({ outcome: "woken" as const }));
+		const subject = harness({ wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: wake });
+		subject.observe({ ...cleanlyReclaimedSummary(), agentSessionRuntimeReclamationOutcome: null, exitCode: 1 });
+
+		await subject.enqueueProgrammatic();
+
+		expect(wake).not.toHaveBeenCalled();
+		expect(subject.sends).toHaveLength(0);
+		expect(await readStates()).toEqual(["queued"]);
+	});
+
+	// 2026-12-01 RVF：dispatcher 在锁外选出候选，持锁登记时条目可能已过期，或被人排的条目插到前面。
+	it("持锁登记唤醒时复核：已过期或已不是队首的条目不登记、不唤醒", async () => {
+		const subject = harness();
+		subject.observe(cleanlyReclaimedSummary());
+		await subject.enqueueProgrammatic(60_000, false);
+		const programmatic = (await readWorkspaceQueuedTaskPromptDeliverySnapshot(WORKSPACE_ID)).entriesByTaskId[
+			TASK_ID
+		]?.[0];
+		if (!programmatic) throw new Error("缺少程序化条目");
+		const attempt = {
+			workspaceId: WORKSPACE_ID,
+			taskId: TASK_ID,
+			queueEntryId: programmatic.queueEntryId,
+			reclaimedRuntimeSessionIncarnationId: "incarnation-1",
+		};
+		expect(
+			(
+				await recordQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt({
+					...attempt,
+					nowEpochMs: programmatic.expiresAt + 1,
+				})
+			).recorded,
+		).toBe(false);
+		// 人排的条目插到队首（重排后程序化条目落到第二位）。
+		await mutateWorkspaceQueuedTaskPromptDeliveries(WORKSPACE_ID, {
+			kind: "enqueue_prompt_for_delivery_after_current_turn",
+			taskId: TASK_ID,
+			queueEntryId: "human-jumped-ahead",
+			text: "人插到前面",
+		});
+		await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
+			WORKSPACE_ID,
+			(current) => ({
+				next: {
+					entriesByTaskId: {
+						[TASK_ID]: [...(current.entriesByTaskId[TASK_ID] ?? [])].reverse(),
+					},
+				},
+				result: null,
+			}),
+			Date.now(),
+			"isolated-human-entry-moved-ahead",
+		);
+		expect((await recordQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt(attempt)).recorded).toBe(false);
+		expect(
+			(await readWorkspaceQueuedTaskPromptDeliverySnapshot(WORKSPACE_ID)).entriesByTaskId[TASK_ID]?.find(
+				(entry) => entry.queueEntryId === programmatic.queueEntryId,
+			)?.reclaimedAgentSessionWakeAttempts,
+		).toBeUndefined();
+	});
+
+	it("侧会话回报在回报资格不成立时不唤醒", async () => {
+		const wake = vi.fn(async () => ({ outcome: "woken" as const }));
+		const subject = harness({ wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: wake });
+		subject.observe({ ...generatingSummary(1) });
+		await subject.enqueueProgrammatic(10 * 60 * 1000, false);
+		const { snapshot } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
+			WORKSPACE_ID,
+			(current) => ({
+				next: {
+					entriesByTaskId: {
+						[TASK_ID]: (current.entriesByTaskId[TASK_ID] ?? []).map((entry) => ({
+							...entry,
+							taskConversationSessionReportOrigin: {
+								workspaceTaskId: TASK_ID,
+								taskIncarnationCreatedAt: 1,
+								sourceTaskConversationSessionId: "peer",
+								targetTaskConversationSessionId: TASK_ID,
+							},
+						})),
+					},
+				},
+				result: null,
+			}),
+			Date.now(),
+			"isolated-report-origin-fixture",
+		);
+		await subject.dispatcher.notifyQueueMutated(WORKSPACE_ID, TASK_ID, snapshot);
+		// 依赖里没有回报资格判定 → 一律视为不合格（任务换代、回报被撤销等）。
+		subject.observe(cleanlyReclaimedSummary());
+		await subject.dispatcher.runFallbackSweep();
+		await subject.dispatcher.whenIdle();
+
+		expect(wake).not.toHaveBeenCalled();
+		expect(subject.sends).toHaveLength(0);
+	});
+
+	it("人排的条目在队首时不唤醒，后面的程序化条目照旧等待（FIFO 不变）", async () => {
+		const wake = vi.fn(async () => ({ outcome: "woken" as const }));
+		const subject = harness({ wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: wake });
+		subject.observe(cleanlyReclaimedSummary());
+
+		await subject.enqueueHuman("human-first", "人先排的一句");
+		await subject.enqueueProgrammatic();
+
+		expect(wake).not.toHaveBeenCalled();
+		expect(subject.sends).toHaveLength(0);
+	});
 });

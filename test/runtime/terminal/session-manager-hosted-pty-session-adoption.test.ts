@@ -832,7 +832,7 @@ describe("TerminalSessionManager planned handover restart", () => {
 				args: [],
 				cwd: `/tmp/${taskId}`,
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			}),
 		).rejects.toThrow();
 		expect(

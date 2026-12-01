@@ -100,8 +100,8 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
 | 1 | `agent_still_generating` | |
 | 2 | `session_parked_awaiting_dispatched_background_work` | 必须单列：`submitTaskChatInputWhenReady` 一进门就 unpark |
 | 3 | `agent_awaiting_modal_user_decision` | 集合在 `session-activity.ts` 的 `MODAL_USER_DECISION_TURN_KINDS`。**绝不含 `review`**——review 是目标态 |
-| 4 | `session_not_live` | 保持 queued 不判失败 |
-| 5 | `session_restoring_conversation` | 两态恢复守卫的**声明态**，**不看** 30 分钟兜底过期。`--continue` 恢复重放自己打出的 Stop hook 落在第二个状态上——只比第一个值 = 用户点开一张卡片就引爆队列。兜底过期是为「别永久吞掉 harness 唤醒通知」设的，对排队投递放行 = 用户没继续过对话、旧 prompt 半小时后自动发出。「人一继续就放行」要成立，解除侧也必须只看声明态：解除只走 `disarmRestorationContinuationGuard` 一个漏斗（真人 UserPromptSubmit / BeforeAgent、一键放行、Codex / Cursor 提交边沿），harness `<task-notification>` 不解除。该漏斗一度读带兜底的谓词，首个真人提交晚于启动 30 分钟的会话声明态永久残留、条目挡到过期（2026-10-11 a768a，task f011d 修复） |
+| 4 | `session_not_live` / `waking_inactivity_reclaimed_agent_session` | 保持 queued 不判失败。队首是**程序化**条目、会话被看板**空闲回收且记录干净**时，dispatcher 唤醒一次再投递（见 §11「回收会话的唤醒」）；唤醒进行中或已唤醒待新活体时投影为 `waking_…` |
+| 5 | `session_restoring_conversation` | 两态恢复守卫的**声明态**，**不看** 30 分钟兜底过期。`--continue` 恢复重放自己打出的 Stop hook 落在第二个状态上——只比第一个值 = 用户点开一张卡片就引爆队列。兜底过期是为「别永久吞掉 harness 唤醒通知」设的，对排队投递放行 = 用户没继续过对话、旧 prompt 半小时后自动发出。「人一继续就放行」要成立，解除侧也必须只看声明态：解除只走 `disarmRestorationContinuationGuard` 一个漏斗（真人 UserPromptSubmit / BeforeAgent、一键放行、Codex / Cursor 提交边沿），harness `<task-notification>` 不解除。该漏斗一度读带兜底的谓词，首个真人提交晚于启动 30 分钟的会话声明态永久残留、条目挡到过期（2026-10-11 a768a，task f011d 修复）。**程序化队首例外**：守卫处于 `restored_…_waiting_for_explicit_user_input` 时放行（`restoring_…` 仍挡）——程序化消息被 agent 接受即视为对话已继续，走同一解除漏斗；人排条目不变。依据：Claude Code 2.1.333 隔离实测，`--resume` / `--continue` 只发 SessionStart、不重放 Stop，上一活体遗留通知只写转录（`queueTranscriptOnly`）、不经 UserPromptSubmit（2026-12-01，task 3b762）。FIFO 不变：人排条目在队首被挡时，后面的程序化条目照旧等 |
 | 6 | `another_programmatic_delivery_in_flight` | PTY 单飞槽被 RVF 占着。TOCTOU 残余由失败路由兜住 |
 | 7 | `awaiting_first_agent_turn_end_after_restart_reconfirmation` | 跨过重启、人已确认，但确认之后 agent 还没停下过一次（停止事件的 `stoppedAt` 不晚于确认时刻）。用户要的是「确认后在**下一次** stop hook 注入」；排最后，让更具体的原因先显示 |
 
@@ -231,6 +231,36 @@ session manager 把 agent 回合或 question / plan_review / permission 模态�
 
 **不保证**：门控放行到真正粘贴之间（TUI 就绪等待，通常毫秒到 1–3s）agent 被唤醒时，回执如实报
 `delivered_queued_behind_active_agent_turn`；终端就绪判定属于 task 33612，这里不改。RVF 侧的复工撤回仍须保留。
+
+### 回收会话的唤醒（2026-12-01，task 3b762）
+
+现场（e4ed7）：会话空闲 1h 被看板回收；之后到达的两条空闲投递消息卡在门控 4，用户点开卡片触发的自动续跑又把新活体
+开局标成 needs_input（门控 3）并武装恢复守卫（门控 5），三道叠加，消息一直不出队。现在：
+
+- **谁会被唤醒**：纯谓词 `resolveInactivityReclaimedAgentSessionWakeEligibility`（`session-activity.ts`）——回收记录属于
+  当前活体、触发为 `response_generation_grace_period_expired`、根进程与后代确证退出且无残留、无失败原因、未停在
+  模态待答（`MODAL_USER_DECISION_TURN_KINDS`，含 needs_input，与门控 3 同口径）。崩溃退出、park 兜底回收、回收失败一律不唤醒。
+  绑定独立原生回合的条目（`requiredNativeIndependentUserTurnSessionId`）不唤醒：投递门要求原活体，唤醒注定白起一个进程。
+- **谁去唤醒**：dispatcher 在门控 4 处判 `shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead`（只对程序化
+  队首），先在条目上持久记一笔 `reclaimedAgentSessionWakeAttempts`（被回收活体 ID、时间、结果），再调 runtime 的共享入口
+  `wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery`。同一被回收活体只唤醒一次，每条至多两次，防止
+  「唤醒 → 投不出 → 再被回收 → 再唤醒」循环；预算用完回到 `session_not_live`。持锁登记时复核条目仍在等发、未过期、
+  仍是队首（锁外选出的候选可能已过期或被人排条目插队）。侧会话回报先核回报资格，不合格不唤醒。
+- **任务层资格**：项目合并冻结、Done、搁置、换代、跨实例迁出围栏、显式 Stop（宿主与会话各查一次）、主会话接任暂停。
+  closure 锁内核一次，进程真正启动前（`beforeAgentProcessLaunch`）再核一次——准备期间到达的 Stop 或结案会取消启动。
+  不合格返回 `ineligible`，不投递，条目留在队列等截止；之后由用户打开卡片的自动续跑或接任启动拉起会话。
+  只有确定性的拒绝记 `ineligible`，读盘等异常记 `failed` 并保留原文。
+- **唤醒方式**复用回收后答案投递的续跑链路（内存启动请求 → durable 续跑 → 看板重建；ACP 在 Kanban 完整重启后同样走
+  durable 续跑），成因一律为 `programmatic_task_message_delivery_wake`（带恢复效果：武装恢复守卫、Claude 孤儿通知拦截），
+  启动来源记 `resume_reclaimed_task_session_for_programmatic_message_delivery`，不清自动重启熔断计数。新活体开局 review，
+  门控 5 的程序化例外让它不等真人开口即可出队。
+- **即时模式**（不带 `--deliver-when-agent-idle`）发往不在跑的会话时，`sendTaskChatMessage` 先调同一入口再照常投递；
+  不合格时照旧如实失败。卡片已交接主会话（`mainTaskConversationSessionId`）且交接不处于暂停态时，发往协作会话或交接后
+  主会话的消息沿用该分支一直以来的宽口径（不要求干净回收，只要不在跑、没停在模态待答）；其余情况要求干净回收。
+  任务层资格两种口径相同。
+- **暂存的孤儿通知**：恢复期间被拦下的上一活体 `<task-notification>` 随首个被接受的非通知输入（含程序化消息）作为
+  「仅供参考」附带，不会因唤醒而丢失。局限：回收时 Claude 进程内已完成但未落盘的子 agent 结果随进程丢失（9256f），
+  附带通知找不回这部分内容。
 
 
 ## 12. Kanban 主动投递统一登记与 Queue 观察面

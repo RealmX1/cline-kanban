@@ -44,6 +44,9 @@ export type TaskSessionStartOrigin =
 	| "external_entry_point"
 	| "refresh_task_terminal"
 	| "resume_reclaimed_task_session_for_pending_user_decision_answer_delivery"
+	// 服务端为投递程序化消息（task message、跨实例消息、侧会话 report 等）唤醒被看板空闲回收的会话。
+	// 属于自动路径：与答案投递唤醒不同，它不是人刚刚做出的动作，不得清熔断计数。
+	| "resume_reclaimed_task_session_for_programmatic_message_delivery"
 	| "auto_restart_after_pty_exit"
 	// 前端 persistent-terminal-manager 的 maybeAutoResumeStaleSession：聚焦到一张 pid 为空且快照为空的
 	// 卡片时自动续跑。它是前端唯一由「会话已退出」驱动的自动创建路径，也是成环嫌疑最大的一条。
