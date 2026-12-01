@@ -1,10 +1,16 @@
+import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
+import {
+	collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey,
+	formatTaskIncarnationKeyInUnifiedBoard,
+	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
+} from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
 	buildPeerKanbanInstanceQualifiedWorkspaceId,
 	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
 	parsePeerKanbanInstanceQualifiedWorkspaceId,
 } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type { RuntimeProjectSummary, RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
-import type { BoardCard } from "@/types";
+import type { BoardCard, BoardData } from "@/types";
 
 // 卡片上跨实例认领相关的判定与文案（纯函数，便于测试）。卡片字段 `taskPeerInstanceOwnershipTransfer` 的语义见
 // src/core/peer-task-claim-contract.ts：A 上 releasing（requested／frozen 时被围栏，released 是已迁出的墓碑卡），
@@ -146,4 +152,103 @@ export function describeCopiedTaskSourceReconciliation(
 	if (reconciliation.state === "diverged")
 		return { label: "与来源分叉", tone: "warning", detail: reconciliation.message, canStop: false };
 	return { label: "已停止与来源对账", tone: "neutral", detail: reconciliation.message, canStop: false };
+}
+
+// 本机给各配对设备起的显示名（按持久实例 ID），取自项目目录里远端项目的所属实例。
+export function buildDisplayNameByPeerKanbanInstanceId(
+	projects: readonly RuntimeProjectSummary[],
+): ReadonlyMap<string, string> {
+	const displayNameById = new Map<string, string>();
+	for (const project of projects) {
+		const owner = project.owningPeerKanbanInstance;
+		if (owner && !displayNameById.has(owner.persistentKanbanInstanceId)) {
+			displayNameById.set(owner.persistentKanbanInstanceId, owner.displayName);
+		}
+	}
+	return displayNameById;
+}
+
+/**
+ * 普通搜索不收的来源卡（按 formatTaskIncarnationKeyInUnifiedBoard 的「workspace + 任务号 + 代次」键）：项目目录里已
+ * 显示为已迁出的条目，以及已被认领接续卡取代、却还没显示成已迁出（例如当前打开的是另一台设备上的项目、读到的是它离线前的旧快照；或跨项目搜索索引是在迁出
+ * 之前读到的）。接续卡从项目目录里各项目的跨项目条目与当前项目自己的卡里找，判据同 All projects 分区
+ * （collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey）。
+ */
+export function collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog(input: {
+	currentProjectId: string | null;
+	currentProjectBoard: BoardData;
+	projects: readonly RuntimeProjectSummary[];
+	localPersistentKanbanInstanceId: string | null;
+}): ReadonlySet<string> {
+	const { currentProjectId, currentProjectBoard, projects, localPersistentKanbanInstanceId } = input;
+	const successors = collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey(
+		[
+			...projects.flatMap((project) =>
+				project.crossProjectTaskSwitcherEntries.map((entry) => ({
+					workspaceId: project.id,
+					taskId: entry.taskId,
+					createdAt: entry.createdAt,
+					taskPeerInstanceOwnershipTransfer: entry.taskPeerInstanceOwnershipTransfer,
+				})),
+			),
+			...(currentProjectId
+				? currentProjectBoard.columns.flatMap((column) =>
+						column.cards.map((card) => ({
+							workspaceId: currentProjectId,
+							taskId: card.id,
+							createdAt: card.createdAt,
+							taskPeerInstanceOwnershipTransfer: card.taskPeerInstanceOwnershipTransfer,
+						})),
+					)
+				: []),
+		],
+		localPersistentKanbanInstanceId,
+	);
+	const keys = new Set(successors.keys());
+	// 目录已显示为已迁出的条目也算：迁出前读到的跨项目索引（弹层开着时不刷新）里那张卡同样不再出现。
+	for (const project of projects) {
+		for (const entry of project.crossProjectTaskSwitcherEntries) {
+			if (isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
+				keys.add(formatTaskIncarnationKeyInUnifiedBoard(project.id, entry.taskId, entry.createdAt));
+			}
+		}
+	}
+	return keys;
+}
+
+type TaskCardWithPeerInstanceOwnershipTransfer = {
+	createdAt: number;
+	taskPeerInstanceOwnershipTransfer?: RuntimeTaskPeerInstanceOwnershipTransfer;
+};
+const taskCardWithPeerTaskReleaseFromEntryByOriginal = new WeakMap<
+	object,
+	{ transfer: RuntimeTaskPeerInstanceOwnershipTransfer; card: TaskCardWithPeerInstanceOwnershipTransfer }
+>();
+
+/**
+ * All projects「已迁出」条目展开成卡时，卡是重新从看板或远端快照读的。条目在分区时已按「接续卡已激活 ⇒ 来源已迁出」
+ * 补成已迁出（见 projectPeerTaskReleaseImpliedByActiveClaimSuccessor），读回来的卡若还不是已迁出、且是同一代次，
+ * 就带上条目里的迁出状态显示，展开卡上的「已迁到 X」与跳转与精简行一致。按原卡缓存，引用稳定。
+ */
+export function presentTaskCardWithPeerTaskReleaseKnownFromCrossProjectEntry<
+	TaskCard extends TaskCardWithPeerInstanceOwnershipTransfer,
+>(
+	card: TaskCard,
+	entry: { createdAt: number; taskPeerInstanceOwnershipTransfer?: RuntimeTaskPeerInstanceOwnershipTransfer },
+): TaskCard {
+	const entryTransfer = entry.taskPeerInstanceOwnershipTransfer;
+	if (
+		!entryTransfer ||
+		entryTransfer.role !== "releasing_to_peer_instance" ||
+		entryTransfer.phase !== "released" ||
+		entry.createdAt !== card.createdAt ||
+		isTaskCardMovedOutToPeerInstance(card)
+	) {
+		return card;
+	}
+	const cached = taskCardWithPeerTaskReleaseFromEntryByOriginal.get(card);
+	if (cached?.transfer === entryTransfer) return cached.card as TaskCard;
+	const presented: TaskCard = { ...card, taskPeerInstanceOwnershipTransfer: entryTransfer };
+	taskCardWithPeerTaskReleaseFromEntryByOriginal.set(card, { transfer: entryTransfer, card: presented });
+	return presented;
 }

@@ -45,6 +45,17 @@ export function crossProjectTaskSwitcherFocusedTaskVisibilityPanelAnchorKey(): s
 	return "cross-project-task-switcher-focused-task-visibility-panel";
 }
 
+// 同源项目合成看板的视图控件（排序切换、设备筛选；9256f）。主看板置顶板上方与 Focus View 左栏固定区各一份，
+// 同时只渲染其一；全局单例、不带 id。合成看板（混排、虚线外框、兄弟卡动作）的部署后引导验证从这里起步。
+export function sameRepositoryMergedBoardViewControlsAnchorKey(): string {
+	return "same-repository-merged-board-view-controls";
+}
+
+// 多选发起的底部操作条（9256f）。有选中的卡时才出现，全局单例、不带 id。
+export function backlogTaskCardBatchStartSelectionBarAnchorKey(): string {
+	return "backlog-task-card-batch-start-selection-bar";
+}
+
 // 看板某一列容器。
 // 主看板的列容器（board-column.tsx）已挂本锚点；Focus View 的列面板（column-context-panel.tsx）仍未挂——
 // 创作指向 Focus View 列的引导验证时，须在同一变更内给那边补上，否则 spotlightAnchor 只能走降级路径。

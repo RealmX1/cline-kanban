@@ -9,8 +9,11 @@ import {
 	type SnapDragActions,
 } from "@hello-pangea/dnd";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { BacklogTaskCardBatchStartSelectionBar } from "@/components/backlog-task-card-batch-start-selection";
 import { BoardColumn } from "@/components/board-column";
 import { BoardColumnCollapsedSection } from "@/components/board-column-collapsed-section";
+import { useSameRepositoryMergedBoardSiblingTaskCards } from "@/components/same-repository-merged-board-sibling-task-cards";
+import { SameRepositoryMergedBoardViewControls } from "@/components/same-repository-merged-board-view-controls";
 import { TaskPinboardStripOnKanbanBoard } from "@/components/task-pinboard-strip-on-kanban-board";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useKanbanBoardColumnCollapseAndWidthPreferences } from "@/hooks/use-kanban-board-column-collapse-and-width-preferences";
@@ -138,8 +141,23 @@ export const KanbanBoard = memo(function KanbanBoard({
 		[onCardSelect],
 	);
 	// 每次 board 变化都要重扫全盘卡片，memo 掉避免拖拽期间逐帧重排（拖拽会高频重渲 KanbanBoard）。
-	const displayGroups = useMemo(() => projectTaskBoardDisplayGroups(data.columns), [data.columns]);
-	const pinnedTasks = useMemo(() => collectTasksPinnedToTaskPinboard(data), [data]);
+	// 同源合成看板：已有接续卡的来源卡只在「已迁出」组里（见 same-repository-merged-board.ts）。
+	const cardIdsDisplayedAsMovedOutToPeerInstance =
+		useSameRepositoryMergedBoardSiblingTaskCards()?.cardIdsDisplayedAsMovedOutToPeerInstance;
+	const displayGroupOptions = useMemo(
+		() => ({ cardIdsDisplayedAsMovedOutToPeerInstance }),
+		[cardIdsDisplayedAsMovedOutToPeerInstance],
+	);
+	const latestDisplayGroupOptionsRef = useRef(displayGroupOptions);
+	latestDisplayGroupOptionsRef.current = displayGroupOptions;
+	const displayGroups = useMemo(
+		() => projectTaskBoardDisplayGroups(data.columns, displayGroupOptions),
+		[data.columns, displayGroupOptions],
+	);
+	const pinnedTasks = useMemo(
+		() => collectTasksPinnedToTaskPinboard(data, displayGroupOptions),
+		[data, displayGroupOptions],
+	);
 	const columnCollapseAndWidthPreferences = useKanbanBoardColumnCollapseAndWidthPreferences({
 		orderedColumnIds: BOARD_COLUMN_ORDER,
 		boardRef,
@@ -152,7 +170,11 @@ export const KanbanBoard = memo(function KanbanBoard({
 	// 本体卡所在列若被折叠（卡片不在 DOM 里），先展开它。
 	const { taskIdRequestedToReveal, requestRevealCanonicalTaskCard } = useRevealCanonicalTaskCard({
 		prepareRevealTarget: (taskId) => {
-			const columnIdOfTaskToReveal = findTaskDisplayGroupId(latestDataRef.current.columns, taskId);
+			const columnIdOfTaskToReveal = findTaskDisplayGroupId(
+				latestDataRef.current.columns,
+				taskId,
+				latestDisplayGroupOptionsRef.current,
+			);
 			if (columnIdOfTaskToReveal) {
 				expandColumn(columnIdOfTaskToReveal);
 			}
@@ -177,7 +199,11 @@ export const KanbanBoard = memo(function KanbanBoard({
 			return false;
 		}
 		const sourceCardElement = boardElement.querySelector<HTMLElement>(`[data-task-id="${taskId}"]`);
-		const sourceColumnId = findTaskDisplayGroupId(latestDataRef.current.columns, taskId);
+		const sourceColumnId = findTaskDisplayGroupId(
+			latestDataRef.current.columns,
+			taskId,
+			latestDisplayGroupOptionsRef.current,
+		);
 		const sourceColumnElement = sourceColumnId
 			? boardElement.querySelector<HTMLElement>(`section[data-column-id="${sourceColumnId}"]`)
 			: null;
@@ -404,9 +430,9 @@ export const KanbanBoard = memo(function KanbanBoard({
 	const handleBeforeCapture = useCallback(
 		(start: BeforeCapture) => {
 			setActiveDragTaskId(start.draggableId);
-			setActiveDragSourceColumnId(findTaskDisplayGroupId(data.columns, start.draggableId));
+			setActiveDragSourceColumnId(findTaskDisplayGroupId(data.columns, start.draggableId, displayGroupOptions));
 		},
-		[data],
+		[data, displayGroupOptions],
 	);
 
 	const handleDragStart = useCallback((_start: DragStart) => {
@@ -439,6 +465,7 @@ export const KanbanBoard = memo(function KanbanBoard({
 				data-mobile-single-project-home-scroll-container={isMobile ? "" : undefined}
 				className="kb-single-project-home-board-scroll-container flex min-h-0 min-w-0 flex-1 flex-col"
 			>
+				<SameRepositoryMergedBoardViewControls className="mx-0.5 mt-2 shrink-0" />
 				<TaskPinboardStripOnKanbanBoard
 					compactRowWithExpandableDetails={isMobile}
 					pinnedTasks={pinnedTasks}
@@ -560,6 +587,7 @@ export const KanbanBoard = memo(function KanbanBoard({
 						),
 					)}
 				</section>
+				<BacklogTaskCardBatchStartSelectionBar className="mx-2 mb-2" />
 			</div>
 		</DragDropContext>
 	);

@@ -241,6 +241,151 @@ describe("ProjectNavigationPanel width persistence", () => {
 		expect(onSelectProject).not.toHaveBeenCalled();
 	});
 
+	it("同一仓库在本机与 M2 上合成一行并逐台标出设备；同名异源的项目仍单独成行；设备标识打开那台设备上的项目", () => {
+		const onSelectProject = vi.fn();
+		const m2 = {
+			persistentKanbanInstanceId: "m2m2m2m2m2m2",
+			displayName: "M2",
+			reachabilityStatus: "reachable" as const,
+			lastSuccessfulReadAtEpochMs: 1,
+		};
+		const localKanban: RuntimeProjectSummary = {
+			...PROJECTS[0]!,
+			id: "cline-kanban",
+			name: "cline-kanban",
+			path: "/repos/cline-kanban",
+			gitRemoteOriginUrl: "git@github.com:example/cline-kanban.git",
+			taskCounts: { backlog: 1, in_progress: 0, review: 0, validation: 0, trash: 0 },
+		};
+		const m2Kanban: RuntimeProjectSummary = {
+			...localKanban,
+			id: "m2m2m2m2m2m2~cline-kanban",
+			gitRemoteOriginUrl: "https://github.com/example/cline-kanban",
+			taskCounts: { backlog: 0, in_progress: 0, review: 16, validation: 0, trash: 0 },
+			owningPeerKanbanInstance: m2,
+		};
+		const m2SameNameOtherRepository: RuntimeProjectSummary = {
+			...m2Kanban,
+			id: "m2m2m2m2m2m2~cline-kanban-fork",
+			path: "/repos/zz/cline-kanban",
+			gitRemoteOriginUrl: "https://github.com/someone-else/cline-kanban",
+		};
+		renderPanel({
+			projects: [m2Kanban, localKanban, m2SameNameOtherRepository],
+			currentProjectId: null,
+			onSelectProject,
+		});
+		const rows = container.querySelectorAll(".kb-project-row[role='button']");
+		expect(rows).toHaveLength(2);
+		const groupRow = container.querySelector<HTMLElement>('[data-testid="same-repository-project-group-row"]');
+		const deviceLines = Array.from(
+			groupRow?.querySelectorAll<HTMLElement>('[data-testid="same-repository-project-device-line"]') ?? [],
+		);
+		expect(deviceLines.map((line) => line.dataset.projectId)).toEqual(["cline-kanban", "m2m2m2m2m2m2~cline-kanban"]);
+		const localChip = deviceLines[0]?.querySelector<HTMLButtonElement>(
+			'[data-owning-kanban-instance-device="local"]',
+		);
+		const peerChip = deviceLines[1]?.querySelector<HTMLButtonElement>('[data-owning-kanban-instance-device="peer"]');
+		expect(localChip?.textContent).toContain("本机");
+		expect(peerChip?.textContent).toContain("M2");
+		expect(localChip?.className).not.toBe(peerChip?.className);
+		act(() => peerChip?.click());
+		expect(onSelectProject).toHaveBeenLastCalledWith("m2m2m2m2m2m2~cline-kanban");
+		act(() => groupRow?.click());
+		expect(onSelectProject).toHaveBeenLastCalledWith("cline-kanban");
+		const otherRow = Array.from(rows).find((row) => row !== groupRow);
+		expect(otherRow?.querySelector('[data-owning-kanban-instance-device="peer"]')?.textContent).toContain("M2");
+		expect(otherRow?.querySelector('[data-testid="same-repository-project-device-line"]')).toBeNull();
+		// 点 M2 那一行的计数（不是设备标识）也打开 M2 上的项目，不冒泡成打开整行的本机项目。
+		act(() => groupRow?.click());
+		expect(onSelectProject).toHaveBeenLastCalledWith("cline-kanban");
+		const m2ReviewCount = deviceLines[1]?.querySelector<HTMLElement>('[title="Review"]');
+		expect(m2ReviewCount?.textContent).toContain("16");
+		act(() => m2ReviewCount?.click());
+		expect(onSelectProject).toHaveBeenLastCalledWith("m2m2m2m2m2m2~cline-kanban");
+	});
+
+	it("合成行的项目菜单写明只作用于本机那一个", async () => {
+		const localKanban: RuntimeProjectSummary = {
+			...PROJECTS[0]!,
+			id: "cline-kanban",
+			name: "cline-kanban",
+			path: "/repos/cline-kanban",
+			gitRemoteOriginUrl: "git@github.com:example/cline-kanban.git",
+		};
+		const m2Kanban: RuntimeProjectSummary = {
+			...localKanban,
+			id: "m2m2m2m2m2m2~cline-kanban",
+			path: "/Users/m2/cline-kanban",
+			gitRemoteOriginUrl: "https://github.com/example/cline-kanban",
+			owningPeerKanbanInstance: {
+				persistentKanbanInstanceId: "m2m2m2m2m2m2",
+				displayName: "M2",
+				reachabilityStatus: "reachable",
+				lastSuccessfulReadAtEpochMs: 1,
+			},
+		};
+		// 当前在 M2 上：行头显示的是 M2 的路径，菜单仍只作用于本机那一个，必须写明。
+		renderPanel({ projects: [localKanban, m2Kanban], currentProjectId: m2Kanban.id });
+		const trigger = container.querySelector<HTMLButtonElement>('[aria-label="本机项目的操作"]');
+		expect(trigger).not.toBeNull();
+		await act(async () => {
+			trigger?.focus();
+			trigger?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+		});
+		expect(document.querySelector('[role="menu"]')?.textContent).toContain("只作用于本机");
+		expect(document.querySelector('[role="menu"]')?.textContent).toContain("/repos/cline-kanban");
+	});
+
+	it("合成行逐台标出不可用的成员：本机目录失效、远端在线但项目读不到；远端离线时由设备标识说明，不再叠标", () => {
+		const peerOf = (reachabilityStatus: "reachable" | "unreachable") => ({
+			persistentKanbanInstanceId: "m2m2m2m2m2m2",
+			displayName: "M2",
+			reachabilityStatus,
+			lastSuccessfulReadAtEpochMs: 1,
+		});
+		const localKanban: RuntimeProjectSummary = {
+			...PROJECTS[0]!,
+			id: "cline-kanban",
+			name: "cline-kanban",
+			path: "/repos/cline-kanban",
+			gitRemoteOriginUrl: "git@github.com:example/cline-kanban.git",
+			availability: { status: "unavailable", reason: "project_path_missing" },
+		};
+		const m2Kanban: RuntimeProjectSummary = {
+			...localKanban,
+			id: "m2m2m2m2m2m2~cline-kanban",
+			gitRemoteOriginUrl: "https://github.com/example/cline-kanban",
+			availability: { status: "unavailable", reason: "owning_peer_kanban_instance_reported_error" },
+			owningPeerKanbanInstance: peerOf("reachable"),
+		};
+		const markedProjectIds = () =>
+			Array.from(
+				container.querySelectorAll<HTMLElement>('[data-testid="same-repository-project-member-unavailable-mark"]'),
+			).map(
+				(mark) =>
+					mark.closest<HTMLElement>('[data-testid="same-repository-project-device-line"]')?.dataset.projectId,
+			);
+		renderPanel({ projects: [localKanban, m2Kanban], currentProjectId: null });
+		expect(markedProjectIds()).toEqual([localKanban.id, m2Kanban.id]);
+		// 行头不再标一个说不清是哪台的 Unavailable。
+		expect(container.querySelector('[aria-label="Project unavailable"]')).toBeNull();
+
+		renderPanel({
+			projects: [
+				{ ...localKanban, availability: { status: "available" } },
+				{
+					...m2Kanban,
+					availability: { status: "unavailable", reason: "owning_peer_kanban_instance_unreachable" },
+					owningPeerKanbanInstance: peerOf("unreachable"),
+				},
+			],
+			currentProjectId: null,
+		});
+		expect(markedProjectIds()).toEqual([]);
+		expect(container.textContent).toContain("离线");
+	});
+
 	it.each(["Enter", " "])("项目行自身仍能用 %j 选择项目", (key) => {
 		const onSelectProject = vi.fn();
 		renderPanel({ currentProjectId: null, onSelectProject });

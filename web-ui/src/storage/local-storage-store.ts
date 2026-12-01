@@ -102,6 +102,10 @@ export enum LocalStorageKey {
 	CrossProjectTaskSwitcherRunningSectionExpanded = "kanban.cross-project-task-switcher-running-section-expanded.v1",
 	CrossProjectTaskSwitcherPinnedSectionCollapsed = "kanban.cross-project-task-switcher-pinned-section-collapsed.v1",
 	CrossProjectTaskSwitcherRemainingSectionOrderingMode = "kanban.cross-project-task-switcher-remaining-section-ordering-mode.v1",
+	// 同源项目合成看板（同一仓库在本机与其他设备上的卡放在同一块看板）：列内排序方式（交错 / 按设备分段），
+	// 以及按仓库记的「被隐藏的设备」。都是「看的方式」，同 ProjectSwitcherTableSortOrder 不进布局重置。
+	SameRepositoryMergedBoardCardOrdering = "kanban.same-repository-merged-board-card-ordering.v1",
+	SameRepositoryMergedBoardHiddenDevicesByRepository = "kanban.same-repository-merged-board-hidden-devices-by-repository.v1",
 }
 
 export const LAYOUT_CUSTOMIZATION_LOCAL_STORAGE_KEYS = [

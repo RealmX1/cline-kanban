@@ -70,6 +70,7 @@
       "@runtime-peer-kanban-instance-qualified-workspace-id": [
         "../src/core/peer-kanban-instance-qualified-workspace-id.ts"
       ],
+      "@runtime-git-remote-repository-identity": ["../src/core/git-remote-repository-identity.ts"],
       "@runtime-peer-kanban-instance-ingress-procedure-classification": [
         "../src/core/peer-kanban-instance-ingress-procedure-classification.ts"
       ],

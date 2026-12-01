@@ -14,18 +14,32 @@ import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/ut
 export const BoardCard = memo(function BoardCard({
 	index,
 	compactRowWithExpandableDetails,
+	draggableId,
+	isDragDisabled = false,
+	taskCardOwnedByOtherProjectWorkspaceId,
 	...businessProps
-}: TaskCardBusinessProps & { index: number; compactRowWithExpandableDetails?: boolean }): React.ReactElement {
+}: TaskCardBusinessProps & {
+	index: number;
+	compactRowWithExpandableDetails?: boolean;
+	// 同源项目合成看板里其他设备的卡：card 是原卡（真实任务号，动作按它执行），拖拽与 DOM 身份用合成后的复合 ID。
+	draggableId?: string;
+	isDragDisabled?: boolean;
+	taskCardOwnedByOtherProjectWorkspaceId?: string | null;
+}): React.ReactElement {
 	return (
 		<Draggable
-			draggableId={businessProps.card.id}
+			draggableId={draggableId ?? businessProps.card.id}
 			index={index}
 			// 迁移进行中（两侧都被围栏）与已迁出的卡不能拖：列位置由迁移流程固定，整板保存也会改回原列。
-			isDragDisabled={isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(businessProps.card)}
+			isDragDisabled={
+				isDragDisabled || isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(businessProps.card)
+			}
 		>
 			{(provided, snapshot) => (
 				<TaskCardBody
 					{...businessProps}
+					taskCardOwnedByOtherProjectWorkspaceId={taskCardOwnedByOtherProjectWorkspaceId}
+					canonicalDomIdentityTaskKey={draggableId}
 					compactRowWithExpandableDetails={compactRowWithExpandableDetails}
 					drag={{
 						innerRef: provided.innerRef,

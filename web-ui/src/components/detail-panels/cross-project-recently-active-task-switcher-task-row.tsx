@@ -15,6 +15,10 @@ import { CROSS_PROJECT_TASK_SWITCHER_FULL_TASK_CARD_FRAME_GEOMETRY_CLASS_NAME } 
 import { CrossProjectTaskSwitcherAgentStartupProgressStatusNotice } from "@/components/detail-panels/cross-project-task-switcher-agent-startup-progress-status-notice";
 import { CrossProjectTaskSwitcherRowAgentAndTitle } from "@/components/detail-panels/cross-project-task-switcher-row-agent-and-title";
 import { CrossProjectTaskSwitcherRowSummaryMetadata } from "@/components/detail-panels/cross-project-task-switcher-row-summary-metadata";
+import {
+	TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE,
+	useIsTaskOwnedByAnotherKanbanInstance,
+} from "@/components/kanban-instance-device-label";
 import { crossProjectTaskSwitcherSectionRowAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import {
 	focusTaskCardKeyboardEntryIncludingPortalledActionToolbars,
@@ -120,6 +124,8 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	onEditTaskPinboardPinReason?: () => void;
 }): ReactElement {
 	const { entry, workspaceId, projectName } = entryInProject;
+	// 其他设备的任务与卡面同口径：虚线外框、底色略暗（见设备标识模块）。
+	const isOwnedByAnotherKanbanInstance = useIsTaskOwnedByAnotherKanbanInstance(workspaceId);
 	const automaticRecoveryClockNowMs = useSharedFineClockTimestampMs(
 		isAutomaticAgentFailureContinuationWaiting(entry.automaticAgentFailureContinuation),
 	);
@@ -211,10 +217,14 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 				<div
 					ref={attachCompactRowPlaceholder}
 					data-cross-project-task-switcher-compact-row-placeholder=""
+					data-task-card-owning-kanban-instance={isOwnedByAnotherKanbanInstance ? "peer" : undefined}
 					aria-hidden={isHoverExpandedCardVisible || undefined}
 					{...{ inert: isHoverExpandedCardVisible ? "" : undefined }}
 					className={cn(
-						"group relative flex min-w-0 rounded-md bg-surface-2/35 ring-1 ring-inset ring-border-bright/65 hover:bg-surface-3",
+						"group relative flex min-w-0 rounded-md hover:bg-surface-3",
+						isOwnedByAnotherKanbanInstance
+							? TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE.compactRow
+							: "bg-surface-2/35 ring-1 ring-inset ring-border-bright/65",
 						isHoverExpandedCardVisible && "invisible pointer-events-none",
 						isFocusedTaskStickyCopy && isHoverExpandedCardVisible && "absolute inset-x-0 top-0",
 					)}

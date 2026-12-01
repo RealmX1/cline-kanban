@@ -7,8 +7,16 @@ export function describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavail
 ): string | null {
 	const owner = project?.owningPeerKanbanInstance;
 	if (!project || !owner) return null;
-	if (project.availability.status !== "available" || owner.reachabilityStatus !== "reachable") {
+	const availability = project.availability;
+	if (
+		owner.reachabilityStatus !== "reachable" ||
+		(availability.status === "unavailable" && availability.reason.startsWith("owning_peer_kanban_instance_"))
+	) {
 		return `「${owner.displayName}」当前读不到，暂时不能在它的项目里建卡。`;
+	}
+	// 所属实例读得到，但项目本身不可用（目录缺失、不是 git 工作区等）：如实说明，不说成读不到。
+	if (availability.status !== "available") {
+		return `这个项目在「${owner.displayName}」上此刻不可用（目录缺失或无法访问），暂时不能在里面建卡。`;
 	}
 	if (owner.peerProtocolVersionCompatible === false) {
 		return `「${owner.displayName}」与本机的跨实例协议版本不一致，只能查看它的项目目录；请把两台设备升级到相同版本后再建卡。`;

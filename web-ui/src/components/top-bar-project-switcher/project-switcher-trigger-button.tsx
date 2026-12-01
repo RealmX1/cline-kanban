@@ -1,5 +1,6 @@
 import { AlertTriangle, ChevronDown, Layers } from "lucide-react";
 import { type ButtonHTMLAttributes, forwardRef } from "react";
+import { TaskOwningKanbanInstanceDeviceChip } from "@/components/kanban-instance-device-label";
 import { topBarProjectSwitcherBoardOrSingleProjectScopeTriggerAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import { ProjectIcon } from "@/components/project-visual-identity";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
@@ -75,6 +76,8 @@ export const ProjectSwitcherTriggerButton = forwardRef<HTMLButtonElement, Projec
 						>
 							{projectName ?? "Select project"}
 						</span>
+						{/* 远端项目、以及与远端合成一项的本机项目：写明此刻打开的是哪台设备上的那个。 */}
+						{project ? <TaskOwningKanbanInstanceDeviceChip workspaceId={project.id} /> : null}
 					</>
 				)}
 				{liveAgentTaskCount > 0 ? (

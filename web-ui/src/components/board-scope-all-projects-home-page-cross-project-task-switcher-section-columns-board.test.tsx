@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard as ProductionBoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard } from "@/components/board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import { KanbanInstanceDeviceLabelProvider } from "@/components/kanban-instance-device-label";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "@/hooks/use-cross-project-recently-active-task-switcher-sections";
 import { resetLastLoadedOtherProjectTaskCardSnapshotCache } from "@/hooks/use-task-card-snapshot-of-other-project-for-cross-project-task-switcher-row-expansion";
@@ -38,6 +39,12 @@ function BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoar
 
 const isMobileViewportForTest = vi.hoisted(() => ({ value: false }));
 vi.mock("@/hooks/use-is-mobile", () => ({ useIsMobile: () => isMobileViewportForTest.value }));
+vi.mock("@/runtime/local-kanban-instance-identity-query", () => ({
+	readLocalKanbanInstanceIdentity: vi.fn(async () => ({
+		persistentKanbanInstanceId: "wsbwsbwsbwsb",
+		displayName: "ws-b",
+	})),
+}));
 const readTaskCardWithBoardColumnInWorkspace = vi.hoisted(() => vi.fn());
 vi.mock("@/runtime/task-card-action-query", () => ({
 	setTaskPinboardPinStateOfTaskCardInWorkspace: vi.fn(),
@@ -554,5 +561,44 @@ describe("BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoa
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it("其他设备上的任务行用虚线外框，本机的行保持常态", async () => {
+		const host = makeHost({
+			projects: [
+				makeProject("cline-kanban", [makeEntry("local1")], {
+					gitRemoteOriginUrl: "git@github.com:example/cline-kanban.git",
+				}),
+				makeProject("m2m2m2m2m2m2~cline-kanban", [makeEntry("peer1")], {
+					gitRemoteOriginUrl: "https://github.com/example/cline-kanban",
+					owningPeerKanbanInstance: {
+						persistentKanbanInstanceId: "m2m2m2m2m2m2",
+						displayName: "M2",
+						reachabilityStatus: "reachable",
+						lastSuccessfulReadAtEpochMs: 1,
+					},
+				}),
+			],
+			currentProjectId: "cline-kanban",
+		});
+		await act(async () =>
+			root.render(
+				<KanbanInstanceDeviceLabelProvider projects={host.projects}>
+					<BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard
+						host={host}
+						currentProjectTaskCards={null}
+						defaultAgentId={null}
+					/>
+				</KanbanInstanceDeviceLabelProvider>,
+			),
+		);
+		const compactRowOf = (taskId: string) =>
+			container
+				.querySelector(`[data-cross-project-task-switcher-task-id="${taskId}"]`)
+				?.querySelector<HTMLElement>("[data-cross-project-task-switcher-compact-row-placeholder]");
+		expect(compactRowOf("peer1")?.dataset.taskCardOwningKanbanInstance).toBe("peer");
+		expect(compactRowOf("peer1")?.className).toContain("outline-dashed");
+		expect(compactRowOf("local1")?.dataset.taskCardOwningKanbanInstance).toBeUndefined();
+		expect(compactRowOf("local1")?.className).toContain("ring-1");
 	});
 });

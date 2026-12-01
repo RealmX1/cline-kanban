@@ -123,6 +123,7 @@ export default defineConfig({
 				__dirname,
 				"../src/core/peer-kanban-instance-qualified-workspace-id.ts",
 			),
+			"@runtime-git-remote-repository-identity": resolve(__dirname, "../src/core/git-remote-repository-identity.ts"),
 			"@runtime-task-creation-origin-contract": resolve(__dirname, "../src/core/task-creation-origin-contract.ts"),
 			"@runtime-peer-kanban-instance-ingress-procedure-classification": resolve(
 				__dirname,

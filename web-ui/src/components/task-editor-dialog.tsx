@@ -31,6 +31,7 @@ import type { PostDeployVerificationFollowUpTaskCreationDraftSeed } from "@/comp
 import { taskEditorProjectAssignmentAutomaticAnalysisSwitchAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import type { TaskTerminalAgentModelOverrideSettingsChangeOptions } from "@/components/task-agent-model-picker";
 import { TaskConversationModeControl } from "@/components/task-conversation-mode-control";
+import { useTaskCreationTargetLiveAvailability } from "@/components/task-creation-target-live-availability";
 import {
 	type TaskCreationTargetProjectField,
 	TaskCreationTargetProjectFieldControl,
@@ -111,6 +112,10 @@ import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-ra
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { isMacPlatform, pasteShortcutLabel } from "@/utils/platform";
 import { useDebouncedEffect } from "@/utils/react-use";
+import {
+	overlayLiveTaskCreationTargetAvailability,
+	resolveSelectedTaskCreationTargetUnavailableReason,
+} from "@/utils/task-creation-target-selectable-projects";
 
 const AUTO_REVIEW_MODE_OPTIONS: Array<{ value: TaskAutoReviewMode; label: string }> = [
 	{ value: "commit", label: "Make commit" },
@@ -641,7 +646,8 @@ export function TaskEditorDialogForm({
 	const effectiveBranchOptions = selectedTargetGit
 		? selectedTargetGit.branches.map((branch) => ({ value: branch.name, label: branch.name }))
 		: branchOptions;
-	const effectiveProjectField: TaskCreationTargetProjectField | undefined =
+	const liveTaskCreationTargetAvailability = useTaskCreationTargetLiveAvailability();
+	const projectFieldWithSelection: TaskCreationTargetProjectField | undefined =
 		taskCreationTargetProjectField?.taskCreationTargetProjectFieldPresentation ===
 		"target_project_selectable_in_board_scope"
 			? {
@@ -650,6 +656,22 @@ export function TaskEditorDialogForm({
 					onSelectTargetWorkspaceId: setSelectedTargetWorkspaceId,
 				}
 			: taskCreationTargetProjectField;
+	// 建卡时选项的「能不能受理」按此刻的项目目录叠加（浮窗打开时捕获的选项会过时）；编辑已有卡不按目标可用性拦。
+	const effectiveProjectField =
+		taskEditorMode === "create"
+			? overlayLiveTaskCreationTargetAvailability(projectFieldWithSelection, liveTaskCreationTargetAvailability)
+			: projectFieldWithSelection;
+	// 所选建卡目标在另一台设备上、而那台设备此刻不能受理（读不到、只读、关着「接收新任务」）：只拦这个目标，
+	// 原因显示在目标字段下与提交按钮旁，改选别的项目即解除。编辑已有卡不走这条判断。
+	const selectedTaskCreationTargetUnavailableReason =
+		taskEditorMode === "create" ? resolveSelectedTaskCreationTargetUnavailableReason(effectiveProjectField) : null;
+	// 所选目标不能受理时把「所属项目」临时展开，原因与一键改到本机的按钮不会因为用户收起或隐藏了这一项而看不见。
+	useEffect(() => {
+		if (!selectedTaskCreationTargetUnavailableReason) return;
+		setTemporarilyRevealedSettingKeys((previous) =>
+			previous.has("project") ? previous : new Set([...previous, "project"]),
+		);
+	}, [selectedTaskCreationTargetUnavailableReason]);
 	useEffect(() => {
 		if (
 			!selectableTargetProjectField &&
@@ -974,7 +996,8 @@ export function TaskEditorDialogForm({
 			(batchSubmissionInFlightRef.current && !promptOverride) ||
 			isTaskCreationWaitingForRelationDraftHydration ||
 			!targetWorkspaceId ||
-			!branchRef
+			!branchRef ||
+			selectedTaskCreationTargetUnavailableReason
 		)
 			return false;
 		if (
@@ -1448,6 +1471,7 @@ export function TaskEditorDialogForm({
 
 	const submitMultipleTasks = async (action: "create" | "start") => {
 		if (
+			selectedTaskCreationTargetUnavailableReason ||
 			attachmentPreparationPendingRef.current ||
 			batchSubmissionInFlightRef.current ||
 			submissionInFlightRef.current
@@ -1561,6 +1585,7 @@ export function TaskEditorDialogForm({
 	}, []);
 
 	const primaryActionDisabled =
+		Boolean(selectedTaskCreationTargetUnavailableReason) ||
 		isPreparingAttachments ||
 		!branchRef ||
 		(mode === "multi" ? validTaskCount === 0 : !hasPromptDraftContent) ||
@@ -2270,6 +2295,14 @@ export function TaskEditorDialogForm({
 								{taskEditorOperationStatusText}
 							</p>
 						) : null}
+						{selectedTaskCreationTargetUnavailableReason ? (
+							<p
+								data-testid="task-creation-target-unavailable-footer-reason"
+								className="px-4 py-2 text-xs text-status-orange"
+							>
+								不能提交：{selectedTaskCreationTargetUnavailableReason}改选「所属项目」即可。
+							</p>
+						) : null}
 						<DialogFooter className="flex-wrap gap-y-2 [&>label]:max-sm:basis-full">
 							{taskEditorMode === "create" ? (
 								<label
@@ -2385,7 +2418,10 @@ export function TaskEditorDialogForm({
 											size="sm"
 											onClick={handleCreateAndStartAll}
 											disabled={
-												validTaskCount === 0 || !branchRef || Boolean(codexReasoningEffortValidationError)
+												validTaskCount === 0 ||
+												!branchRef ||
+												Boolean(codexReasoningEffortValidationError) ||
+												Boolean(selectedTaskCreationTargetUnavailableReason)
 											}
 										>
 											<span className="inline-flex items-center">

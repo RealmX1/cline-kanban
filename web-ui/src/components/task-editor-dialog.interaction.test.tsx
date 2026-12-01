@@ -3,6 +3,7 @@ import type { ComponentProps } from "react";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import * as relationModelingHooks from "@/hooks/use-reference-relation-modeling-editor";
@@ -15,7 +16,11 @@ import * as peerCreationQueries from "@/runtime/peer-kanban-instance-backlog-tas
 import * as taskIdPrefetch from "@/runtime/runtime-allocated-task-id-prefetch-pool-for-new-web-ui-task-cards";
 import * as taskCardActionQueries from "@/runtime/task-card-action-query";
 import * as creationQueries from "@/runtime/task-editor-creation-submission-query";
-import type { TaskEditorCreationSubmissionRequest, TaskEditorCreationSubmissionStatus } from "@/runtime/types";
+import type {
+	RuntimeProjectSummary,
+	TaskEditorCreationSubmissionRequest,
+	TaskEditorCreationSubmissionStatus,
+} from "@/runtime/types";
 import {
 	resetUserInterfacePreferencesSharedAcrossBrowserOriginsStoreForTests,
 	saveUserInterfacePreferencesSharedAcrossBrowserOrigins,
@@ -1260,6 +1265,184 @@ describe("TaskEditorDialog interactions", () => {
 			expect(createOnOwner.mock.calls.filter(([, request]) => request.requested.prompt === "第二张")).toHaveLength(
 				1,
 			);
+		});
+
+		it("所选远端目标不能受理时只拦它：说明原因、禁止提交；一键改到本机同仓库项目后照常建卡", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const createOnOwner = vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance");
+			const reason =
+				"「M2」当前不接收其他设备的新任务；需要在那台设备上运行 kanban instance settings --accepts-new-tasks true。";
+			const props = makeProps({ prompt: "本机也要能建卡", onCreate: vi.fn(() => "loc01") });
+			function TargetSelectableEditor() {
+				const [selected, setSelected] = useState(REMOTE_PROJECT);
+				return (
+					<TooltipProvider>
+						<TaskEditorDialog
+							{...props}
+							taskCreationTargetProjectField={{
+								taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
+								selectableProjects: [
+									{ workspaceId: "project-1", projectName: "cline-kanban" },
+									{
+										workspaceId: REMOTE_PROJECT,
+										projectName: "cline-kanban · M2",
+										taskCreationUnavailableReason: reason,
+										sameRepositoryLocalWorkspaceId: "project-1",
+									},
+								],
+								selectedTargetWorkspaceId: selected,
+								onSelectTargetWorkspaceId: setSelected,
+							}}
+						/>
+					</TooltipProvider>
+				);
+			}
+			await act(async () => root.render(<TargetSelectableEditor />));
+			await act(async () => resolveDraftRead(null));
+			const notice = document.querySelector('[data-testid="task-creation-target-unavailable-notice"]');
+			expect(notice?.textContent).toContain(reason);
+			expect(findButtonByText("创建任务")?.disabled).toBe(true);
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(createOnOwner).not.toHaveBeenCalled();
+			expect(props.onCreate).not.toHaveBeenCalled();
+
+			await act(async () => findButtonByText("改在本机的「cline-kanban」建卡")?.click());
+			expect(document.querySelector('[data-testid="task-creation-target-unavailable-notice"]')).toBeNull();
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(createOnOwner).not.toHaveBeenCalled();
+			expect(creationQueries.submitTaskEditorCreation).toHaveBeenCalledWith("project-1", expect.anything());
+		});
+
+		function projectSummariesWithM2(owner: {
+			acceptsNewTasksFromPeerInstances: boolean;
+			reachabilityStatus?: "reachable" | "unreachable";
+		}): RuntimeProjectSummary[] {
+			const base = {
+				taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+				availability: { status: "available" as const },
+				inProgressTaskDetails: [],
+				crossProjectTaskSwitcherEntries: [],
+			};
+			return [
+				{
+					...base,
+					id: "project-1",
+					name: "cline-kanban",
+					path: "/repos/cline-kanban",
+					gitRemoteOriginUrl: "https://github.com/example/cline-kanban",
+				},
+				{
+					...base,
+					id: REMOTE_PROJECT,
+					name: "cline-kanban",
+					path: "/m2/cline-kanban",
+					gitRemoteOriginUrl: "git@github.com:example/cline-kanban.git",
+					owningPeerKanbanInstance: {
+						persistentKanbanInstanceId: "bbbbbbbbbbbb",
+						displayName: "M2",
+						reachabilityStatus: owner.reachabilityStatus ?? "reachable",
+						lastSuccessfulReadAtEpochMs: 1,
+						grantedPermissionLevel: "operate",
+						acceptsNewTasksFromPeerInstances: owner.acceptsNewTasksFromPeerInstances,
+						peerProtocolVersionCompatible: true,
+					},
+				},
+			];
+		}
+
+		it("已打开的编辑器按此刻的项目目录判定：远端打开后才关掉接收就拦下，并临时展开已收起的「所属项目」、页脚写明原因", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const props = makeProps({ prompt: "打开时 M2 还在接收", onCreate: vi.fn(() => "loc01") });
+			function LiveEditor({ projects }: { projects: RuntimeProjectSummary[] }) {
+				const [selected, setSelected] = useState(REMOTE_PROJECT);
+				return (
+					<TooltipProvider>
+						<TaskCreationTargetLiveAvailabilityProvider projects={projects}>
+							<TaskEditorDialog
+								{...props}
+								taskCreationTargetProjectField={{
+									taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
+									// 浮窗打开时捕获的选项：那时 M2 还在接收，选项里没有原因。
+									selectableProjects: [
+										{
+											workspaceId: "project-1",
+											projectName: "cline-kanban · 本机 ws-b",
+											bareProjectName: "cline-kanban",
+										},
+										{ workspaceId: REMOTE_PROJECT, projectName: "cline-kanban · M2" },
+									],
+									selectedTargetWorkspaceId: selected,
+									onSelectTargetWorkspaceId: setSelected,
+								}}
+							/>
+						</TaskCreationTargetLiveAvailabilityProvider>
+					</TooltipProvider>
+				);
+			}
+			await act(async () =>
+				root.render(<LiveEditor projects={projectSummariesWithM2({ acceptsNewTasksFromPeerInstances: true })} />),
+			);
+			await act(async () => resolveDraftRead(null));
+			expect(document.querySelector('[data-testid="task-creation-target-unavailable-notice"]')).toBeNull();
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+			// 用户把「所属项目」收起了。
+			await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="收起所属项目"]')?.click());
+			expect(document.querySelector<HTMLElement>('[data-task-editor-setting="project"]')?.hidden).toBe(true);
+
+			await act(async () =>
+				root.render(<LiveEditor projects={projectSummariesWithM2({ acceptsNewTasksFromPeerInstances: false })} />),
+			);
+			expect(document.querySelector<HTMLElement>('[data-task-editor-setting="project"]')?.hidden).toBe(false);
+			expect(
+				document.querySelector('[data-testid="task-creation-target-unavailable-notice"]')?.textContent,
+			).toContain("--accepts-new-tasks true");
+			expect(
+				document.querySelector('[data-testid="task-creation-target-unavailable-footer-reason"]')?.textContent,
+			).toContain("--accepts-new-tasks true");
+			expect(findButtonByText("创建任务")?.disabled).toBe(true);
+
+			// 按钮用不带设备后缀的项目名。
+			await act(async () => findButtonByText("改在本机的「cline-kanban」建卡")?.click());
+			expect(document.querySelector('[data-testid="task-creation-target-unavailable-footer-reason"]')).toBeNull();
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+
+			// 远端又恢复接收：改回 M2 也能提交。
+			await act(async () =>
+				root.render(<LiveEditor projects={projectSummariesWithM2({ acceptsNewTasksFromPeerInstances: true })} />),
+			);
+			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		});
+
+		it("批量模式下所选远端目标不能受理时，Create N 与 Start N 都不可用，点了也不提交", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const createOnOwner = vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance");
+			const props = remotePropsWithPerCardPrompts();
+			props.prompt = "- 第一张\n- 第二张";
+			props.onCreateAndStartMultiple = vi.fn(() => []);
+			props.taskCreationTargetProjectField = {
+				taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
+				selectableProjects: [
+					{ workspaceId: "project-1", projectName: "cline-kanban" },
+					{
+						workspaceId: REMOTE_PROJECT,
+						projectName: "cline-kanban · M2",
+						taskCreationUnavailableReason: "「M2」当前读不到，暂时不能在它的项目里建卡。",
+					},
+				],
+				selectedTargetWorkspaceId: REMOTE_PROJECT,
+				onSelectTargetWorkspaceId: vi.fn(),
+			};
+			await render(props);
+			await act(async () => resolveDraftRead(null));
+			await act(async () => findButtonByText("Split into 2 tasks")?.click());
+			expect(findButtonByText("Create 2 tasks")?.disabled).toBe(true);
+			expect(findButtonByText("Start 2 tasks")?.disabled).toBe(true);
+			await act(async () => findButtonByText("Start 2 tasks")?.click());
+			await act(async () => findButtonByText("Create 2 tasks")?.click());
+			expect(createOnOwner).not.toHaveBeenCalled();
+			expect(props.onCreateAndStartMultiple).not.toHaveBeenCalled();
+			expect(props.onCreateMultiple).not.toHaveBeenCalled();
 		});
 
 		it("所属实例关着「接收新任务」时说明去哪里打开", async () => {

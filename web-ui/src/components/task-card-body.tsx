@@ -44,8 +44,18 @@ import { createPortal } from "react-dom";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import { AutomaticAgentFailureContinuationNotice } from "@/components/automatic-agent-failure-continuation-notice";
+import {
+	BacklogTaskCardBatchStartSelectionCheckbox,
+	isBacklogTaskCardBatchStartSelectionModifierClick,
+	useBacklogTaskCardBatchStartSelectionStateOfCard,
+	useToggleBacklogTaskCardBatchStartSelection,
+} from "@/components/backlog-task-card-batch-start-selection";
 import { BacklogTaskDescriptionLastUpdatedPill } from "@/components/backlog-task-description-last-updated-pill";
 import { BacklogTaskStartReadinessReviewNotice } from "@/components/backlog-task-start-readiness-review";
+import {
+	TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE,
+	useIsTaskOwnedByAnotherKanbanInstance,
+} from "@/components/kanban-instance-device-label";
 import {
 	ClaimTaskToThisInstanceToolbarButton,
 	TaskCardPeerInstanceOwnershipTransferNotice,
@@ -272,6 +282,11 @@ type TaskCardBodyLivePresentationProps = TaskCardBusinessProps & {
 	onEditTaskPinboardPinReason?: (taskId: string) => void;
 	/** 仅 All projects 切换面板的行副本，见 TaskCardBodyCrossProjectTaskSwitcherRowElements。其他角色下忽略。 */
 	crossProjectTaskSwitcherRowElementsMergedIntoCardCopy?: TaskCardBodyCrossProjectTaskSwitcherRowElements | null;
+	/**
+	 * 本体在 DOM 上的身份键，缺省是 card.id。同源项目合成看板里其他设备的卡（兄弟卡）任务号可能与本机的卡相同，
+	 * 用合成后的复合 ID 输出 `data-task-id`，保住全局唯一；这样的卡不输出 PDV 锚点（锚点只指向当前项目的卡）。
+	 */
+	canonicalDomIdentityTaskKey?: string;
 };
 type TaskCardBodyResolvedPresentationProps = Omit<TaskCardBodyLivePresentationProps, "columnId"> & {
 	columnId: BoardColumnId | null;
@@ -340,6 +355,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 		taskCardWorkspaceIdForCrossProjectGitMetadataPolling = null,
 		relatedTaskPreviewWorktreeGitMetadataSnapshot = null,
 		crossProjectTaskSwitcherRowElementsMergedIntoCardCopy = null,
+		canonicalDomIdentityTaskKey,
 	} = presentation;
 
 	const visualDensity = useTaskCardBodyVisualDensity();
@@ -396,6 +412,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const isTrashCard = columnId === "trash";
 	// 只有本体持有 DOM 身份（data-task-id / data-verification-anchor）与 DnD 绑定，见 TaskCardBodyRenderRole。
 	const emitsCanonicalDomIdentity = renderRole === "canonical_card_in_its_stage_list";
+	// 多选发起（只在各 Stage 列表里的本体卡上）：选择键与 DOM 身份一致（合成看板里其他设备的卡是复合 ID）。
+	const backlogBatchStartSelectionKey = canonicalDomIdentityTaskKey ?? card.id;
+	const backlogBatchStartSelectionStateOfCard =
+		useBacklogTaskCardBatchStartSelectionStateOfCard(backlogBatchStartSelectionKey);
+	const toggleBacklogTaskCardBatchStartSelection = useToggleBacklogTaskCardBatchStartSelection();
+	const isBacklogBatchStartSelectable =
+		emitsCanonicalDomIdentity && columnId === "backlog" && backlogBatchStartSelectionStateOfCard.isSelectable;
 	// sticky 卡头副本纯为「别让焦点卡跑出屏幕」而存在，是只读镜像：卡级指针交互一律关闭。
 	const isPassiveFocusedTaskCardCopy =
 		renderRole === "focused_card_copy_under_sticky_stage_header" ||
@@ -439,10 +462,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const clickActivationTimerRef = useRef<number | null>(null);
 	const cardDragBindings = isMobileDetailHeaderCopy || isRelatedTaskPreviewCopy ? null : drag;
 	const isDragging = cardDragBindings?.isDragging ?? false;
+	// 卡所属的项目：设备标注、贴纸与卡面虚线（其他设备的卡）都按它取。
+	const owningWorkspaceIdOfTaskCard =
+		historicalSnapshot?.kanbanBoardCard.workspaceId ?? taskWorkspaceId ?? taskCommentsWorkspaceId ?? null;
+	const isOwnedByAnotherKanbanInstance = useIsTaskOwnedByAnotherKanbanInstance(owningWorkspaceIdOfTaskCard);
 	const taskStickers = useTaskCardStickers({
 		card,
-		workspaceId:
-			historicalSnapshot?.kanbanBoardCard.workspaceId ?? taskWorkspaceId ?? taskCommentsWorkspaceId ?? null,
+		workspaceId: owningWorkspaceIdOfTaskCard,
 		readOnly: Boolean(historicalContext),
 		isDragging: Boolean(cardDragBindings?.isDragging),
 	});
@@ -985,9 +1011,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 				isRelatedTaskPreviewCopy && "max-md:[&_button]:min-h-11 max-md:[&_button]:min-w-11",
 			)}
 			// 副本一律不输出 data-task-id：保证全局唯一（CSS sticky/scrollIntoView/测试计数依赖此唯一性）。
-			data-task-id={emitsCanonicalDomIdentity ? card.id : undefined}
+			data-task-id={emitsCanonicalDomIdentity ? (canonicalDomIdentityTaskKey ?? card.id) : undefined}
 			// Post-Deploy Verification 引导定位锚点：guidance.anchor 可指向此看板任务卡（副本不输出，保唯一）。
-			data-verification-anchor={emitsCanonicalDomIdentity ? boardTaskCardAnchorKey(card.id) : undefined}
+			data-verification-anchor={
+				emitsCanonicalDomIdentity && canonicalDomIdentityTaskKey === undefined
+					? boardTaskCardAnchorKey(card.id)
+					: undefined
+			}
 			data-task-card-render-role={renderRole}
 			data-task-card-compact-row-details-expanded={
 				compactRowWithExpandableDetails ? isCompactTaskRowExpanded : undefined
@@ -1009,6 +1039,16 @@ export const TaskCardBody = memo(function TaskCardBody(
 							}
 							const target = event.target as HTMLElement | null;
 							if (target?.closest("button, a, input, textarea, [contenteditable='true']")) {
+								return;
+							}
+							// 多选发起：Backlog 里按住 Shift / ⌘ / Ctrl 点卡是勾选，不打开编辑器。
+							if (
+								!isDragging &&
+								isBacklogBatchStartSelectable &&
+								isBacklogTaskCardBatchStartSelectionModifierClick(event)
+							) {
+								event.preventDefault();
+								toggleBacklogTaskCardBatchStartSelection(backlogBatchStartSelectionKey);
 								return;
 							}
 							if (isDragging || !onClick) {
@@ -1084,10 +1124,16 @@ export const TaskCardBody = memo(function TaskCardBody(
 			<div
 				className={
 					isCompactRowInFocusViewLeftColumn
-						? // 紧凑密度与 All projects 精简行共用低对比边界，hover 保留现有强调。
+						? // 紧凑密度与 All projects 精简行共用低对比边界，hover 保留现有强调。其他设备的卡换成虚线（见设备标识模块）。
 							cn(
-								"kb-board-card-surface group/card relative flex flex-col rounded-md bg-surface-2/35 px-2 py-1.5 ring-1 ring-inset ring-border-bright/65",
-								isCrossProjectTaskSwitcherRowCopy && "bg-surface-2 ring-1 ring-inset ring-border-bright/65",
+								"kb-board-card-surface group/card relative flex flex-col rounded-md px-2 py-1.5",
+								isOwnedByAnotherKanbanInstance
+									? isCrossProjectTaskSwitcherRowCopy
+										? TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE.compactRowExpandedOverOtherRows
+										: TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE.compactRow
+									: isCrossProjectTaskSwitcherRowCopy
+										? "bg-surface-2 ring-1 ring-inset ring-border-bright/65"
+										: "bg-surface-2/35 ring-1 ring-inset ring-border-bright/65",
 								compactRowWithExpandableDetails &&
 									"[&_[data-task-card-primary-actions]_button]:min-h-11 [&_[data-task-card-primary-actions]_button]:min-w-11 [&_[data-task-card-primary-actions]_button_svg]:size-4",
 
@@ -1097,14 +1143,23 @@ export const TaskCardBody = memo(function TaskCardBody(
 								isHoverPresentationShown && isCardInteractive && "bg-surface-3",
 							)
 						: cn(
-								"kb-board-card-surface group/card relative flex flex-col rounded-md border border-border-bright bg-surface-2 p-2.5 pt-4",
+								"kb-board-card-surface group/card relative flex flex-col rounded-md border p-2.5 pt-4",
+								isOwnedByAnotherKanbanInstance
+									? TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE.fullCard
+									: "border-border-bright bg-surface-2",
 
 								isMobileDetailHeaderCopy && "flex flex-col",
-								isCardInteractive && "cursor-pointer hover:bg-surface-3 hover:border-border-bright",
+								isCardInteractive &&
+									(isOwnedByAnotherKanbanInstance
+										? "cursor-pointer hover:bg-surface-3"
+										: "cursor-pointer hover:bg-surface-3 hover:border-border-bright"),
 								isDragging && "shadow-lg",
-								isHovered && isCardInteractive && "bg-surface-3 border-border-bright",
+								isHovered &&
+									isCardInteractive &&
+									(isOwnedByAnotherKanbanInstance ? "bg-surface-3" : "bg-surface-3 border-border-bright"),
 							)
 				}
+				data-task-card-owning-kanban-instance={isOwnedByAnotherKanbanInstance ? "peer" : undefined}
 			>
 				{isCrossProjectTaskSwitcherRowCopy || historicalSnapshot ? null : (
 					<TaskCardCornerStatusIndicatorsFromRuntimeState
@@ -1163,6 +1218,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 					)}
 					style={isCompactRowInFocusViewLeftColumn ? undefined : { minHeight: 24 }}
 				>
+					{isBacklogBatchStartSelectable ? (
+						<BacklogTaskCardBatchStartSelectionCheckbox
+							taskCardKey={backlogBatchStartSelectionKey}
+							taskCardTitle={card.title}
+							className={isCompactRowInFocusViewLeftColumn ? "mt-[3px]" : undefined}
+						/>
+					) : null}
 					{!isCrossProjectTaskSwitcherRowCopy && statusMarker ? (
 						<div className={cn("inline-flex items-center", isCompactRowInFocusViewLeftColumn && "mt-[3px]")}>
 							{statusMarker}

@@ -53,6 +53,43 @@ function makeBoard(columnToCards: Partial<Record<RuntimeBoardColumnId, RuntimeBo
 }
 
 describe("projectAllProjectsTaskSearchIndex", () => {
+	it("已迁到另一台实例的墓碑卡不进索引；迁出进行中的卡、同号的独立卡与接续卡照常进（回归样本 d7ca0）", () => {
+		const releasing = (phase: "frozen" | "released") => ({
+			role: "releasing_to_peer_instance" as const,
+			claimId: "22222222-2222-4222-8222-222222222222",
+			claimingPeerInstance: { persistentKanbanInstanceId: "wsbinstance0", displayName: "ws-b", grantId: "g" },
+			phase,
+			busyStrategy: "wait_until_ready" as const,
+			requestedAtEpochMs: 1,
+			lastChangedAtEpochMs: 2,
+		});
+		const response = projectWithoutAgentConversationProgress([
+			{
+				projectId: "cline-kanban",
+				projectName: "cline-kanban",
+				board: makeBoard({
+					review: [
+						makeCard({
+							id: "d7ca0",
+							createdAt: 1795460386585,
+							taskPeerInstanceOwnershipTransfer: releasing("released"),
+						}),
+						makeCard({ id: "frzn1", taskPeerInstanceOwnershipTransfer: releasing("frozen") }),
+					],
+				}),
+			},
+			{
+				projectId: "other",
+				projectName: "other",
+				board: makeBoard({ backlog: [makeCard({ id: "d7ca0" })] }),
+			},
+		]);
+		expect(response.projects.map((project) => project.tasks.map((task) => task.taskId))).toEqual([
+			["frzn1"],
+			["d7ca0"],
+		]);
+	});
+
 	it.each([undefined, null, "other-card"])("损坏主绑定的owner为%s时，跨项目Direct不能采纳它的时间", (owner) => {
 		const response = projectAllProjectsTaskSearchIndex([
 			{
