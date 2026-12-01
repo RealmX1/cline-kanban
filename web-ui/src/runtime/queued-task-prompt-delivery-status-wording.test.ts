@@ -47,6 +47,7 @@ const ALL_BLOCK_REASONS: QueuedTaskPromptDispatchBlockReason[] = [
 	"session_parked_awaiting_dispatched_background_work",
 	"agent_awaiting_modal_user_decision",
 	"session_not_live",
+	"waking_inactivity_reclaimed_agent_session",
 	"session_restoring_conversation",
 	"another_programmatic_delivery_in_flight",
 ];

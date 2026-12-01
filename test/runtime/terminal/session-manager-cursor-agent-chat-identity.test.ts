@@ -94,7 +94,10 @@ function cursorStartRequest(overrides: Record<string, unknown> = {}) {
 }
 
 function cursorRefreshRequest() {
-	return cursorStartRequest({ prompt: "", resumeFromTrash: true });
+	return cursorStartRequest({
+		prompt: "",
+		priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+	});
 }
 
 async function writeCursorChat(chatId: string, meta: Record<string, unknown> | null): Promise<void> {

@@ -92,7 +92,13 @@ it.skipIf(!process.env.KANBAN_CODEX_NATIVE_DIRECTORY_SMOKE_BINARY)(
 					args: ["--no-alt-screen"],
 					cwd: taskA,
 					prompt: "",
-					resumeFromTrash: operation === "resume",
+					...(operation === "resume"
+						? {
+								priorAgentConversationResumption: {
+									resumptionCause: "user_requested_agent_session_restart" as const,
+								},
+							}
+						: {}),
 					forkLatestWorkingDirectorySession: operation === "fork",
 					parentSessionId: operation === "explicit-fork" ? sessionB : undefined,
 				});

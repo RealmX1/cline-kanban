@@ -58,6 +58,7 @@ import {
 } from "../core/managed-task-prompt-delivery";
 import {
 	isQueuedTaskPromptDeliveryAwaitingDispatch,
+	MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY,
 	QUEUED_TASK_PROMPT_DELIVERY_EXPIRY_MS,
 } from "../core/queued-task-prompt-delivery-dispatch-eligibility";
 import { collectQueuedTaskPromptDeliveryChainFromHead } from "../core/queued-task-prompt-delivery-merge";
@@ -977,6 +978,120 @@ export async function releaseQueuedTaskPromptDeliveryClaim(input: {
 		}),
 		nowEpochMs,
 		"release-claim",
+	);
+	return snapshot;
+}
+
+// 唤醒被看板空闲回收的会话之前，先在队首程序化条目上落盘一次尝试（outcome=null）。锁内复核：
+// 条目仍在等发（未落定、未过期）且仍是该任务的队首；同一个被回收的活体至多一次、每条至多
+// MAXIMUM_…_PER_QUEUED_PROGRAMMATIC_ENTRY 次。dispatcher 在锁外选的候选，等锁期间可能已过期，
+// 也可能被人排的条目插到前面——那时不该再拉起会话、消耗预算。recorded=false 表示不该唤醒。
+// 先落盘再唤醒：进程若在唤醒途中退出，记录仍在，不会在下一次触发时重复唤醒同一个活体。
+export async function recordQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt(input: {
+	workspaceId: string;
+	taskId: string;
+	queueEntryId: string;
+	reclaimedRuntimeSessionIncarnationId: string;
+	nowEpochMs?: number;
+}): Promise<{ snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot; recorded: boolean }> {
+	const nowEpochMs = input.nowEpochMs ?? Date.now();
+	const { snapshot, result } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
+		input.workspaceId,
+		(current) => {
+			const entries = getTaskEntries(current, input.taskId);
+			const target = entries.find((entry) => entry.queueEntryId === input.queueEntryId);
+			const attempts = target?.reclaimedAgentSessionWakeAttempts ?? [];
+			const currentHead = entries.find((entry) => isQueuedTaskPromptDeliveryAwaitingDispatch(entry, nowEpochMs));
+			if (
+				!target ||
+				target !== currentHead ||
+				target.deliveryState !== "queued" ||
+				!isQueuedTaskPromptDeliveryProgrammaticInjection(target) ||
+				attempts.length >= MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY ||
+				attempts.some(
+					(attempt) => attempt.reclaimedRuntimeSessionIncarnationId === input.reclaimedRuntimeSessionIncarnationId,
+				)
+			)
+				return { next: current, result: false };
+			return {
+				next: withTaskEntries(
+					current,
+					input.taskId,
+					entries.map((entry) =>
+						entry === target
+							? {
+									...entry,
+									reclaimedAgentSessionWakeAttempts: [
+										...attempts,
+										{
+											reclaimedRuntimeSessionIncarnationId: input.reclaimedRuntimeSessionIncarnationId,
+											attemptedAt: nowEpochMs,
+											outcome: null,
+										},
+									],
+								}
+							: entry,
+					),
+				),
+				result: true,
+			};
+		},
+		nowEpochMs,
+		"record-reclaimed-agent-session-wake-attempt",
+	);
+	return { snapshot, recorded: result };
+}
+
+// 补写唤醒结果。只改该活体那条仍为 null 的记录；条目此间已落定或被删时原样返回。
+export async function settleQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt(input: {
+	workspaceId: string;
+	taskId: string;
+	queueEntryId: string;
+	reclaimedRuntimeSessionIncarnationId: string;
+	outcome: NonNullable<
+		NonNullable<QueuedTaskPromptDeliveryEntry["reclaimedAgentSessionWakeAttempts"]>[number]["outcome"]
+	>;
+	nowEpochMs?: number;
+}): Promise<WorkspaceQueuedTaskPromptDeliverySnapshot> {
+	const nowEpochMs = input.nowEpochMs ?? Date.now();
+	const { snapshot } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
+		input.workspaceId,
+		(current) => {
+			const entries = getTaskEntries(current, input.taskId);
+			const target = entries.find((entry) => entry.queueEntryId === input.queueEntryId);
+			const attempts = target?.reclaimedAgentSessionWakeAttempts;
+			if (
+				!target ||
+				!attempts?.some(
+					(attempt) =>
+						attempt.reclaimedRuntimeSessionIncarnationId === input.reclaimedRuntimeSessionIncarnationId &&
+						attempt.outcome === null,
+				)
+			)
+				return { next: current, result: null };
+			return {
+				next: withTaskEntries(
+					current,
+					input.taskId,
+					entries.map((entry) =>
+						entry === target
+							? {
+									...entry,
+									reclaimedAgentSessionWakeAttempts: attempts.map((attempt) =>
+										attempt.reclaimedRuntimeSessionIncarnationId ===
+											input.reclaimedRuntimeSessionIncarnationId && attempt.outcome === null
+											? { ...attempt, outcome: input.outcome }
+											: attempt,
+									),
+								}
+							: entry,
+					),
+				),
+				result: null,
+			};
+		},
+		nowEpochMs,
+		"settle-reclaimed-agent-session-wake-attempt",
 	);
 	return snapshot;
 }

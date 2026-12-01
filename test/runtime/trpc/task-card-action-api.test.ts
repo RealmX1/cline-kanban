@@ -1605,7 +1605,7 @@ describe("结构化结案的失败恢复和追加历史", () => {
 });
 
 describe("taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession", () => {
-	it("移回 review 并在同一次写盘里关掉自动 review → ensure → 以 resumeFromTrash 续跑（不重投 prompt / 附图）", async () => {
+	it("移回 review 并在同一次写盘里关掉自动 review → ensure → 以 reopen_task_from_done 成因续跑（不重投 prompt / 附图）", async () => {
 		seedWorkspace(
 			createBoard({
 				trash: [
@@ -1631,7 +1631,11 @@ describe("taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession",
 			"startTaskSession:task-t",
 			"boardWrite:web_ui_task_card_action_restore_from_done_into_review",
 		]);
-		expect(startTaskSessionRequests[0]).toMatchObject({ taskId: "task-t", prompt: "", resumeFromTrash: true });
+		expect(startTaskSessionRequests[0]).toMatchObject({
+			taskId: "task-t",
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause: "reopen_task_from_done" },
+		});
 		expect(startTaskSessionRequests[0]?.images).toBeUndefined();
 		expect(startTaskSessionRequests[0]?.startInPlanMode).toBeUndefined();
 		expect(response).toMatchObject({

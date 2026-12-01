@@ -8,7 +8,12 @@ import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import treeKill from "tree-kill";
-import type { RuntimeAgentId, RuntimeTaskAgentPermissionMode } from "../core/api-contract";
+import type {
+	RuntimeAgentId,
+	RuntimePriorAgentConversationResumption,
+	RuntimeTaskAgentPermissionMode,
+} from "../core/api-contract";
+import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
 import { isBinaryAvailableOnPath } from "../terminal/command-discovery";
 import { type AcpAgentLaunchDefinition, requireAcpAgentLaunchDefinition } from "./acp-agent-launch-catalog";
 import {
@@ -59,7 +64,8 @@ export interface AcpTaskConnectionStartInput {
 	// 再 session/load 把它接上（omp 声明 loadSession: true 并实现了这两个方法）。
 	// 找不到或加载失败一律**抛错**，绝不静默回落到 session/new：静默开一个空会话会让用户以为
 	// 上下文接上了，而且这条新会话会顶掉「最近一条」，令之后切回 TUI 的 --continue 也接错。
-	resumePriorAgentConversationWithoutResendingPrompt?: boolean;
+	// 连接层只看字段是否存在；成因只在 session-manager / runtime-api 层决定附带效果。
+	priorAgentConversationResumption?: RuntimePriorAgentConversationResumption;
 	observedAgentNativeSessionId?: string;
 	taskConversationSessionContextForkSourceNativeSessionId?: string;
 	revalidateTaskConversationSessionMainContextForkSource?: () => Promise<void>;
@@ -237,7 +243,7 @@ export class AcpClientConnectionRuntime {
 			child,
 			connection,
 			runtimeSessionIncarnationId: input.runtimeSessionIncarnationId ?? null,
-			requestedNativeConversationSessionId: input.resumePriorAgentConversationWithoutResendingPrompt
+			requestedNativeConversationSessionId: isPriorAgentConversationResumptionRequested(input)
 				? (input.observedAgentNativeSessionId ?? null)
 				: null,
 		};
@@ -259,9 +265,7 @@ export class AcpClientConnectionRuntime {
 				revalidateExistingMainSessionHandoverTargetBeforeLaunch:
 					input.revalidateExistingMainSessionHandoverTargetBeforeLaunch,
 				agentId: input.agentId,
-				resumePriorAgentConversationWithoutResendingPrompt: Boolean(
-					input.resumePriorAgentConversationWithoutResendingPrompt,
-				),
+				resumesPriorAgentConversation: isPriorAgentConversationResumptionRequested(input),
 				taskId: input.taskId,
 			});
 
@@ -365,7 +369,7 @@ export class AcpClientConnectionRuntime {
 			initializeResponse: AcpInitializeResponse;
 			agentId: RuntimeAgentId;
 			taskId: string;
-			resumePriorAgentConversationWithoutResendingPrompt: boolean;
+			resumesPriorAgentConversation: boolean;
 			observedAgentNativeSessionId?: string;
 			taskConversationSessionContextForkSourceNativeSessionId?: string;
 			revalidateTaskConversationSessionMainContextForkSource?: () => Promise<void>;
@@ -373,7 +377,7 @@ export class AcpClientConnectionRuntime {
 		},
 	) {
 		const openSession = async () => {
-			if (input.resumePriorAgentConversationWithoutResendingPrompt) {
+			if (input.resumesPriorAgentConversation) {
 				await input.revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
 				return input.observedAgentNativeSessionId
 					? await this.loadAgentSessionById(connection, input, input.observedAgentNativeSessionId)

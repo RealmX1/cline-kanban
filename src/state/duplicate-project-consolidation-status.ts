@@ -165,14 +165,15 @@ export async function assertProjectIsNotInPendingConsolidation(workspaceId: stri
 	)
 		throw new Error("项目有尚未完成的保全合并，不能同时永久删除。");
 }
+export async function isTaskSessionPendingProjectConsolidation(workspaceId: string, taskId: string) {
+	return Object.values((await readWorkspaceControls(workspaceId)).consolidationsBySourceWorkspaceId).some(
+		(control) =>
+			control.status !== "completed" &&
+			control.targetWorkspaceId === workspaceId &&
+			control.tasks.some((task) => task.taskId === taskId),
+	);
+}
 export async function assertTaskSessionIsNotPendingProjectConsolidation(workspaceId: string, taskId: string) {
-	if (
-		Object.values((await readWorkspaceControls(workspaceId)).consolidationsBySourceWorkspaceId).some(
-			(control) =>
-				control.status !== "completed" &&
-				control.targetWorkspaceId === workspaceId &&
-				control.tasks.some((task) => task.taskId === taskId),
-		)
-	)
+	if (await isTaskSessionPendingProjectConsolidation(workspaceId, taskId))
 		throw new Error("该任务正在保全迁移，会话尚未装入目标项目，请等待迁移完成后继续。");
 }

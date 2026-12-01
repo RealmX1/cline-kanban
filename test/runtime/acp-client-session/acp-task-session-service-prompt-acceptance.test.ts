@@ -110,7 +110,9 @@ async function startAwaitingUserSession(
 		cwd: "/workspace/task",
 		prompt: options.initialPromptText ?? "",
 		permissionMode: "ask_for_every_tool_use",
-		resumePriorAgentConversationWithoutResendingPrompt: options.initialPromptText === undefined,
+		...(options.initialPromptText === undefined
+			? { priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const } }
+			: {}),
 	});
 	await start;
 	const listener = vi.fn();
@@ -222,7 +224,7 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 			runtime.state.connectionForStart = connection;
 			const resumed = await service.startTaskSession({
 				...request,
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			});
 			expect(runtime.state.startInput?.observedAgentNativeSessionId).toBe("native-session");
 			expect(resumed.sessionSystemPromptSnapshot?.replayNativeBase).toBe("原生历史基础");
@@ -744,7 +746,7 @@ describe("ACP 提交只在可靠协议活动后确认接受", () => {
 					cwd: "/workspace/task",
 					prompt: "",
 					permissionMode: "ask_for_every_tool_use",
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				});
 				await service.sendTaskSessionInput(TASK_ID, "新连接的输入");
 				expect(nextConnection.prompt).toHaveBeenCalledOnce();

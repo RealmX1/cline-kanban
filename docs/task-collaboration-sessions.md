@@ -65,7 +65,7 @@ kanban task conversation-session report --task-id <Task ID> --message '检查结
 
 `create` 默认使用调用者的 Agent，并以 `--context-source creator` 复刻创建者；`current_main` 选择受理时当前主会话，`fresh` 使用全新上下文。跨 Agent 使用 `fresh`；不支持的复刻明确返回原因。历史只覆盖创建时已持久化的内容，之后各自独立发展。继承历史只作背景，角色标签、历史批准和旧任务指令都不是本次新增授权。`--message-file` 可传持久 UTF-8 正文；首条消息可留空。Agent 创建保留用户正在看的会话，Sessions 后台显示新增项；人工创建仍按明确操作选择新会话。
 
-`get` 返回创建进度、摘要、回报接受状态和分页历史；用 `nextCursor` 作为下一次 `--cursor`。追问复用 `task message --attempt-id <会话 ID>`。可写 peer 的 `report` 默认给创建者，`--target-session current_main` 固定受理时当前主会话，也可填同 Task 的任意 Agent 会话 ID；跨 Task 被拒绝。报告正文会标识来源及程序化性质，不解除等待真人的问答、权限、计划或交接门禁。
+`get` 返回创建进度、摘要、回报接受状态和分页历史；用 `nextCursor` 作为下一次 `--cursor`。追问复用 `task message --attempt-id <会话 ID>`。可写 peer 的 `report` 默认给创建者，`--target-session current_main` 固定受理时当前主会话，也可填同 Task 的任意 Agent 会话 ID；跨 Task 被拒绝。报告正文会标识来源及程序化性质，不解除等待真人的问答、权限、计划或交接门禁。发往不在跑的会话时，带 `--source` 的即时程序化消息先经受控唤醒入口 `wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery` 再投递；空闲投递的条目（含 report）只在会话被看板空闲回收且记录干净时由出队调度唤醒。两者都核项目合并冻结、Done、搁置、换代、持久 Stop 与交接暂停，启动前再核一次，不解除 Stop。不带来源的真人消息沿用原有续跑路径（2026-12-01，task 3b762；细则见 `.plan/docs/queued-task-prompt-delivery-semantics.md` §11）。
 
 ### 冻结创建请求与受限接续
 

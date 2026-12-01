@@ -187,6 +187,12 @@ describe("task session auto-restart policy", () => {
 				"durable_record_rebuilt_resume",
 			),
 		).toBe(false);
+		// 程序化消息唤醒被回收的会话不是人点的：反复唤醒、反复崩溃时熔断必须照常生效。
+		expect(
+			doesTaskSessionStartOriginCountAsHumanInterventionClearingAutoRestartCircuitBreak(
+				"resume_reclaimed_task_session_for_programmatic_message_delivery",
+			),
+		).toBe(false);
 	});
 });
 

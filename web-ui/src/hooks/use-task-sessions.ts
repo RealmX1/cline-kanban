@@ -22,7 +22,6 @@ import type {
 	RuntimeWorktreeDeleteResponse,
 	RuntimeWorktreeEnsureResponse,
 } from "@/runtime/types";
-import { trackTaskResumedFromTrash } from "@/telemetry/events";
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
 import { getTerminalController } from "@/terminal/terminal-controller-registry";
 import type { SendTerminalInputOptions } from "@/terminal/terminal-input";
@@ -67,10 +66,6 @@ export interface CreateTaskConversationSessionInput {
 	mainSessionOriginUserMessagePreview: string | null;
 }
 
-interface StartTaskSessionOptions {
-	resumeFromTrash?: boolean;
-}
-
 function logTaskSessionStartClientFailure(input: {
 	workspaceId: string;
 	taskId: string;
@@ -96,7 +91,8 @@ export interface UseTaskSessionsResult {
 	) => Promise<boolean>;
 	upsertSession: (summary: RuntimeTaskSessionSummary) => void;
 	ensureTaskWorkspace: (task: BoardCard) => Promise<EnsureTaskWorkspaceResult>;
-	startTaskSession: (task: BoardCard, options?: StartTaskSessionOptions) => Promise<StartTaskSessionResult>;
+	// 只做全新开局。续跑既有对话（Done 重开、重启终端、陈旧会话自动续跑）各有服务端入口，由服务端判定续跑成因。
+	startTaskSession: (task: BoardCard) => Promise<StartTaskSessionResult>;
 	createTaskConversationSession: (input: CreateTaskConversationSessionInput) => Promise<StartTaskSessionResult>;
 	stopTaskSession: (taskId: string) => Promise<void>;
 	// 手动「移至 Review」：把一个停在 agent 回合的终端 agent 任务翻入「等人审查」回合（不杀进程）。
@@ -222,13 +218,13 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 	);
 
 	const startTaskSession = useCallback(
-		async (task: BoardCard, options?: StartTaskSessionOptions): Promise<StartTaskSessionResult> => {
+		async (task: BoardCard): Promise<StartTaskSessionResult> => {
 			if (!currentProjectId) {
 				return { ok: false, message: "No project selected." };
 			}
 			const startRequestSentAt = Date.now();
 			try {
-				const kickoffPrompt = options?.resumeFromTrash ? "" : task.prompt.trim();
+				const kickoffPrompt = task.prompt.trim();
 				const trpcClient = getRuntimeTrpcClient(currentProjectId);
 				// 估算口径（实测几何优先、否则按持久化面板宽度并以窗口宽度为上界）见该函数注释；经 taskCardAction
 				// 起会话的路径共用同一份。
@@ -237,14 +233,12 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 					taskId: task.id,
 					prompt: kickoffPrompt,
 					taskTitle: task.title,
-					images: options?.resumeFromTrash ? undefined : task.images,
-					startInPlanMode: options?.resumeFromTrash ? undefined : task.startInPlanMode,
-					// 权限档位在续跑时同样适用（与 startInPlanMode 不同：那是「开局」语义，续跑没有开局）。
+					images: task.images,
+					startInPlanMode: task.startInPlanMode,
 					taskAgentPermissionMode: task.taskAgentPermissionMode,
 					// 会话模式是「下次启动生效」的卡片声明（蓝图 §A.1）：本条就是一次启动，
 					// 从卡片原值显式回填；漏传 = 服务端静默掉回 operational 缺省。
 					taskConversationMode: task.taskConversationMode,
-					resumeFromTrash: options?.resumeFromTrash,
 					baseRef: task.baseRef,
 					cols: geometry.cols,
 					rows: geometry.rows,
@@ -272,9 +266,6 @@ export function useTaskSessions({ currentProjectId, setSessions }: UseTaskSessio
 					};
 				}
 				upsertSessionUnlessProjectSwitchedSinceRequest(currentProjectId, payload.summary);
-				if (options?.resumeFromTrash) {
-					trackTaskResumedFromTrash();
-				}
 				return { ok: true };
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);

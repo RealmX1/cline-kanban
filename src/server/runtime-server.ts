@@ -652,6 +652,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
 			return workspacePath === null ? null : { workspaceId, workspacePath };
 		},
+		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: async (scope, taskId) =>
+			await runtimeApi.wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery(scope, taskId),
 		sendThroughTaskChatTransports: async (
 			scope,
 			request,
@@ -1533,7 +1535,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					codexReasoningEffortOverride: originatingSessionLaunchSettings
 						? originatingSessionLaunchSettings.codexReasoningEffortOverride
 						: card.codexReasoningEffortOverride,
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
 				});
 				summary = restored.summary;
 				if (
