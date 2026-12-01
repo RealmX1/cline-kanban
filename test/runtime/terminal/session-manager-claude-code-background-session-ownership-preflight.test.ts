@@ -133,7 +133,7 @@ function buildRefreshRequest() {
 		args: [],
 		cwd: TASK_WORKING_DIRECTORY,
 		prompt: "",
-		resumeFromTrash: true,
+		priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 	};
 }
 

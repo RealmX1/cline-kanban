@@ -22,6 +22,7 @@ import type {
 	RuntimeAgentNativeConversationSessionIdentity,
 	RuntimeAgentSessionReclamationOutcome,
 	RuntimeAgentWorkProgressEntry,
+	RuntimePriorAgentConversationResumption,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskConversationMode,
 	RuntimeTaskConversationSessionMetadata,
@@ -29,6 +30,11 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskTurnCheckpoint,
 } from "../core/api-contract";
+import {
+	createPriorAgentConversationResumption,
+	isPriorAgentConversationResumptionRequested,
+	type ReclaimedTaskSessionDeliveryWakeCause,
+} from "../core/prior-agent-conversation-resumption";
 import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
 	type TaskPeerInstanceOwnershipTransferExecutionBlock,
@@ -120,7 +126,8 @@ export interface StartAcpTaskSessionRequest {
 	// 会话内容改由 session/load 的历史重播补齐。
 	// **同时不重放 startInPlanMode**：omp 的 loadSession 会返回该会话当前的 modes，
 	// 重新按 plan 起步会把用户在对话中途已经切走的模式按回去。
-	resumePriorAgentConversationWithoutResendingPrompt?: boolean;
+	// 成因只在 runtime-api 层决定附带效果；本服务只看字段是否存在。
+	priorAgentConversationResumption?: RuntimePriorAgentConversationResumption;
 	taskConversationSessionContextForkSourceNativeSessionId?: string;
 	revalidateTaskConversationSessionMainContextForkSource?: () => Promise<void>;
 	revalidateExistingMainSessionHandoverTargetBeforeLaunch?: () => Promise<void>;
@@ -403,7 +410,7 @@ export class AcpTaskSessionService {
 		const runtimeSessionIncarnationId = randomUUID();
 		const persistedProgressSummary = request.persistedTaskSessionSummaryForProgressRestoration;
 		const priorSummary = entry.summary.sessionSystemPromptSnapshot ? entry.summary : persistedProgressSummary;
-		const shouldResumeWithoutResendingPrompt = Boolean(request.resumePriorAgentConversationWithoutResendingPrompt);
+		const shouldResumeWithoutResendingPrompt = isPriorAgentConversationResumptionRequested(request);
 		const isForkingMainContext =
 			!shouldResumeWithoutResendingPrompt &&
 			Boolean(request.taskConversationSessionContextForkSourceNativeSessionId);
@@ -570,7 +577,7 @@ export class AcpTaskSessionService {
 				// 续跑重开一律不重放 plan 起步（理由见 StartAcpTaskSessionRequest 的字段注释）。
 				modelId: shouldResumeWithoutResendingPrompt ? undefined : request.modelId,
 				startInPlanMode: shouldResumeWithoutResendingPrompt ? false : request.startInPlanMode,
-				resumePriorAgentConversationWithoutResendingPrompt: shouldResumeWithoutResendingPrompt,
+				priorAgentConversationResumption: request.priorAgentConversationResumption,
 				taskConversationSessionContextForkSourceNativeSessionId: isForkingMainContext
 					? request.taskConversationSessionContextForkSourceNativeSessionId
 					: undefined,
@@ -801,7 +808,11 @@ export class AcpTaskSessionService {
 	// 新建连接并按 summary 中的原生身份 session/load；不能为一次答复凭空创建新对话。
 	// prompt / images 清空：只重建连接，答案随后由调用方经 sendTaskSessionInput 投递。
 	// 没有账本条目、或没有可复用的启动参数时如实返回 false，绝不假装就绪。
-	async resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(taskId: string): Promise<boolean> {
+	async resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+		taskId: string,
+		wakeCause: ReclaimedTaskSessionDeliveryWakeCause = "pending_user_decision_answer_delivery_wake",
+		beforeAgentProcessLaunch?: StartAcpTaskSessionRequest["beforeAgentProcessLaunch"],
+	): Promise<boolean> {
 		if (!this.registry.getEntry(taskId)) {
 			return false;
 		}
@@ -816,9 +827,10 @@ export class AcpTaskSessionService {
 			...latestStartRequest,
 			prompt: "",
 			images: undefined,
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: createPriorAgentConversationResumption(wakeCause),
 			observedAgentNativeConversationSessionIdentity:
 				this.getSummary(taskId)?.agentNativeConversationSessionIdentity,
+			beforeAgentProcessLaunch,
 		});
 		return this.connectionRuntime.getConnection(taskId) !== null;
 	}

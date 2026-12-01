@@ -13,6 +13,7 @@ import type {
 	RuntimeAgentId,
 	RuntimeHookEvent,
 	RuntimeObservedAgentNativeConversationSessionResumeAddressing,
+	RuntimePriorAgentConversationResumption,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskAgentSessionInitialization,
 	RuntimeTaskConversationMode,
@@ -24,6 +25,7 @@ import type {
 import { isHomeAgentSessionId } from "../core/home-agent-session";
 import { buildKanbanAgentHookCommandParts } from "../core/kanban-command";
 import { resolveOmpApprovalModeFlagValue } from "../core/omp-approval-mode-flag";
+import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
 import { isAwaitingUserReviewTurn, resolveSessionFacets } from "../core/session-activity";
 import { buildShellCommandLine, quoteShellArg } from "../core/shell";
 import { resolveTaskAgentPermissionModeForAgent } from "../core/task-agent-permission-mode";
@@ -100,12 +102,11 @@ export interface AgentAdapterLaunchInput {
 	prompt: string;
 	images?: RuntimeTaskImage[];
 	startInPlanMode?: boolean;
-	resumeFromTrash?: boolean;
-	// 「续跑既有对话、不重投 prompt」，但**不**带垃圾桶语义（不清聊天、不按转录反查模型）。
-	// 目前唯一的来源是通道切换后重开会话（omp 的 TUI ⇄ ACP）。语义上与 resumeFromTrash 的续跑
-	// 部分一致，故 adapter 里两者一律并为同一条分支处理；只有 omp 需要认它——别的 agent 不可切换，
-	// 到不了这条路径（可切换 agent 集合见 core/agent-session-transport-selection.ts）。
-	resumePriorAgentConversationWithoutResendingPrompt?: boolean;
+	// 「续跑既有对话、不重投 prompt」；缺省 = 全新开局。adapter 只看字段是否存在（续跑机制），
+	// 不看成因——成因只决定 session-manager / runtime-api 层的附带效果
+	// （见 core/prior-agent-conversation-resumption.ts）。每个 adapter 都必须认它：漏认的 adapter 会以
+	// 空 prompt 全新开局，静默丢掉整段对话。
+	priorAgentConversationResumption?: RuntimePriorAgentConversationResumption;
 	// 启动通道声明的会话模式快照（蓝图 §A.1）。prepareAgentLaunch 据它物化 exploratory 指令文件、
 	// 把渲染好的注入段写进下方 exploratoryModeAppendSystemPrompt——adapter 只消费渲染结果，自己不碰 IO。
 	taskConversationMode?: RuntimeTaskConversationMode;
@@ -128,9 +129,8 @@ export interface AgentAdapterLaunchInput {
 	// 与上面的 taskAgentSessionInitialization **契约分离，绝不可合并**：
 	//   taskAgentSessionInitialization = 建卡时的**播种**（这张新卡从别人的某段历史会话长出来），一次性开局参数；
 	//   本字段 = **重启寻址**（这条会话接回它自己的上一段对话），每次启动重新解析。
-	// 合并的后果是从垃圾桶拖回来的任务会去续播种源的对话而不是它自己的——`resumeFromTrash` 与播种 id
-	// 会被前端同时发出（web-ui/src/hooks/use-task-sessions.ts 的 trash 恢复），今天靠 resumeFromTrash
-	// 压过播种才是对的，故本字段必须独立于播种轴另起一档。
+	// 合并的后果是续跑的任务会去续播种源的对话而不是它自己的——续跑请求可能仍带着卡片上的播种 id，
+	// 靠 priorAgentConversationResumption 压过播种才是对的，故本字段必须独立于播种轴另起一档。
 	observedAgentNativeConversationSessionResumeAddressing?: RuntimeObservedAgentNativeConversationSessionResumeAddressing;
 	// kanban 在 spawn 前为**全新开局**分配并已落盘的原生会话 id（目前只有 Cursor，见 agent-catalog 的
 	// nativeConversationSessionIdentityCaptureMethod）。与上面的重启寻址同为「按 id」，但语义相反：这里是
@@ -165,8 +165,8 @@ export interface PreparedAgentLaunch {
 	// 不是「agent 刚刚响应」，不得推进 lastSubstantiveOutputAt（卡片左上角的「agent 上次响应」读它）。
 	// 必须由**决定是否加 resume 旗标的那段代码**如实置位——它是唯一知道真相的地方；用「该任务此前是否
 	// 产出过」等外部状态反推会误判崩溃后从原始 prompt 全新重跑的 auto-restart（那种启动毫无重播）。
-	// 只在 resumeFromTrash 时续跑的 adapter 可以不设本字段：那条触发器对全部 adapter 一致，
-	// session-manager 已在武装点统一 OR 进去。本字段专门覆盖 resumeFromTrash 之外的续跑路径
+	// 只在 priorAgentConversationResumption 时续跑的 adapter 可以不设本字段：那条触发器对全部 adapter
+	// 一致，session-manager 已在武装点统一 OR 进去。本字段专门覆盖请求字段之外的续跑路径
 	// （taskAgentSessionInitialization 的 --resume <id>、forkLatestWorkingDirectorySession 的 fork）。
 	resumesPriorAgentConversation?: boolean;
 	detectOutputTransition?: AgentOutputTransitionDetector;
@@ -1206,9 +1206,7 @@ const claudeAdapter: AgentSessionAdapter = {
 		const observedNativeSessionResumeAddressing =
 			resolveObservedAgentNativeConversationSessionResumeAddressing(input);
 		const continuesWithoutNewPrompt = Boolean(
-			observedNativeSessionResumeAddressing ||
-				input.resumeFromTrash ||
-				input.resumePriorAgentConversationWithoutResendingPrompt,
+			observedNativeSessionResumeAddressing || isPriorAgentConversationResumptionRequested(input),
 		);
 		// 续跑不重放「plan 起步」（那是开局意图，会话可能早已批准计划、退出了 plan），但也不能因此丢掉一个
 		// **还没批准**的 plan：会话死前若仍停在 plan 里，按转录如实恢复，否则卡片的放权旗标会让它直接跳出 plan
@@ -1232,13 +1230,12 @@ const claudeAdapter: AgentSessionAdapter = {
 		// 四条互斥的续跑分支任一命中 ⇒ 本次启动会重播既有对话（见 PreparedAgentLaunch 同名字段）。
 		const resumesPriorAgentConversation = Boolean(
 			observedNativeSessionResumeAddressing ||
-				input.resumeFromTrash ||
-				input.resumePriorAgentConversationWithoutResendingPrompt ||
+				isPriorAgentConversationResumptionRequested(input) ||
 				taskAgentSessionInitialization ||
 				input.forkLatestWorkingDirectorySession ||
 				input.taskConversationSessionContextForkSourceNativeSessionId,
 		);
-		// 优先级：**重启寻址（按 id）→ resumeFromTrash（cwd-latest）→ 建卡播种 → fork cwd-latest**。
+		// 优先级：**重启寻址（按 id）→ 无 id 的续跑（cwd-latest）→ 建卡播种 → fork cwd-latest**。
 		// 按-id 必须排在最前：`--continue` 挑的是「工作目录下最近一段对话」，而主会话与它的 By the way
 		// 侧问、以及同仓库下多个 inplace 任务都共用同一个 cwd，那时 cwd-latest 必然抢错对话。
 		// 分支选择只看轴本身，「args 里是否已有该旗标」只决定推不推——否则用户把 `--continue` 写进 agent
@@ -1569,9 +1566,7 @@ const codexAdapter: AgentSessionAdapter = {
 		}
 		const parentSessionId = normalizeParentSessionId(input.parentSessionId);
 		const continuesWithoutNewPrompt = Boolean(
-			observedNativeSessionResumeAddressing ||
-				input.resumeFromTrash ||
-				input.resumePriorAgentConversationWithoutResendingPrompt,
+			observedNativeSessionResumeAddressing || isPriorAgentConversationResumptionRequested(input),
 		);
 		if (input.readOnlyQuestionSession) {
 			const withoutBypass = codexArgs.filter((arg) => arg !== "--dangerously-bypass-approvals-and-sandbox");
@@ -1579,7 +1574,7 @@ const codexAdapter: AgentSessionAdapter = {
 			codexArgs.push(...removeCliOptionsWithValues(withoutBypass, ["--sandbox", "-s", "--ask-for-approval", "-a"]));
 			codexArgs.push("--sandbox", "read-only", "--ask-for-approval", "never");
 		}
-		// 优先级同 claude：**重启寻址（按 id）→ resumeFromTrash（`resume --last`）→ 建卡播种 → fork cwd-latest**。
+		// 优先级同 claude：**重启寻址（按 id）→ 无 id 的续跑（`resume --last`）→ 建卡播种 → fork cwd-latest**。
 		// `resume --last` 与 `--continue` 是同一种「工作目录下最近一段对话」寻址，共用 cwd 时同样会抢错。
 		if (observedNativeSessionResumeAddressing) {
 			if (!hasCodexWorkingDirectoryOverride(codexArgs)) {
@@ -1785,9 +1780,7 @@ const cursorAdapter: AgentSessionAdapter = {
 			resolveObservedAgentNativeConversationSessionResumeAddressing(input);
 		// 与 claude 同一口径：续跑既有对话时不再投 prompt、不重放 plan 起步（`--plan` 会把续上的 chat 的 mode 覆写回 plan）。
 		const continuesWithoutNewPrompt = Boolean(
-			observedNativeSessionResumeAddressing ||
-				input.resumeFromTrash ||
-				input.resumePriorAgentConversationWithoutResendingPrompt,
+			observedNativeSessionResumeAddressing || isPriorAgentConversationResumptionRequested(input),
 		);
 		const resumesPriorAgentConversation = Boolean(continuesWithoutNewPrompt || taskAgentSessionInitialization);
 		// chat 选择优先级：**重启寻址（按记录的 id）→ 无 id 的续跑（`--continue`）→ 建卡播种 → kanban 刚分配的新 id**。
@@ -1836,7 +1829,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 		const resumeId = resolveObservedAgentNativeConversationSessionResumeAddressing(input)?.sourceSessionId;
 		if (
 			(resumeId && !isAntigravityConversationId(resumeId)) ||
-			(!resumeId && (input.resumeFromTrash || input.resumePriorAgentConversationWithoutResendingPrompt))
+			(!resumeId && isPriorAgentConversationResumptionRequested(input))
 		) {
 			throw new Error("Antigravity resume requires this task's recorded conversation ID.");
 		}
@@ -1908,13 +1901,14 @@ const geminiAdapter: AgentSessionAdapter = {
 			args.push("--approval-mode=auto_edit");
 		}
 
-		if (input.resumeFromTrash && !hasCliOption(args, "--resume")) {
+		if (isPriorAgentConversationResumptionRequested(input) && !hasCliOption(args, "--resume")) {
 			args.push("--resume", "latest");
 		}
 
 		// plan 起步用 --approval-mode=plan 表达，会盖掉上面的 auto_edit（同一旗标）；--yolo 是独立
-		// 旗标故 bypass 档在 plan 起步下依然保留。
-		if (input.startInPlanMode) {
+		// 旗标故 bypass 档在 plan 起步下依然保留。plan 起步只属于首次启动：续跑既有对话时不重放，
+		// 否则已经退出 plan 的会话会在恢复时被按回 plan。
+		if (input.startInPlanMode && !isPriorAgentConversationResumptionRequested(input)) {
 			args.push("--approval-mode=plan");
 		}
 
@@ -2152,11 +2146,12 @@ const opencodeAdapter: AgentSessionAdapter = {
 		const processEnv = { ...process.env, ...input.env };
 		const baseConfigPath = await resolveOpenCodeBaseConfigPath(processEnv.OPENCODE_CONFIG);
 		let kanbanHookPlugin: string | undefined;
-		if (input.resumeFromTrash && !hasCliOption(args, "--continue")) {
+		if (isPriorAgentConversationResumptionRequested(input) && !hasCliOption(args, "--continue")) {
 			args.push("--continue");
 		}
 
-		if (input.startInPlanMode) {
+		// plan 起步只属于首次启动，续跑既有对话时不重放（同 gemini）。
+		if (input.startInPlanMode && !isPriorAgentConversationResumptionRequested(input)) {
 			env.OPENCODE_EXPERIMENTAL_PLAN_MODE = "true";
 			if (!hasOpenCodeAgentArg(args)) {
 				args.push("--agent", "plan");
@@ -2238,7 +2233,11 @@ const droidAdapter: AgentSessionAdapter = {
 		const args = [...input.args];
 		const env: Record<string, string | undefined> = {};
 
-		if (input.resumeFromTrash && !hasCliOption(args, "--resume") && !hasCliOption(args, "-r")) {
+		if (
+			isPriorAgentConversationResumptionRequested(input) &&
+			!hasCliOption(args, "--resume") &&
+			!hasCliOption(args, "-r")
+		) {
 			args.push("--resume");
 		}
 
@@ -2250,11 +2249,13 @@ const droidAdapter: AgentSessionAdapter = {
 				// droid 的 autonomyMode 是**单轴**（spec / normal / auto-high），无法同时表达
 				// 「plan 起步」与「放权档位」。这是已知的 harness 限制，由
 				// doesPlanModeStartOverridePermissionModeForAgent 在 UI 侧明示，此处不静默假装两者都生效。
-				autonomyMode: input.startInPlanMode
-					? "spec"
-					: resolveLaunchPermissionMode(input) === "bypass_all_permission_prompts"
-						? "auto-high"
-						: "normal",
+				// plan 起步只属于首次启动，续跑既有对话时不重放（同 gemini）。
+				autonomyMode:
+					input.startInPlanMode && !isPriorAgentConversationResumptionRequested(input)
+						? "spec"
+						: resolveLaunchPermissionMode(input) === "bypass_all_permission_prompts"
+							? "auto-high"
+							: "normal",
 			};
 
 			if (hooks) {
@@ -2338,13 +2339,15 @@ const kiroAdapter: AgentSessionAdapter = {
 		const args = [...input.args];
 		const env: Record<string, string | undefined> = {};
 		const trimmedPrompt = input.prompt.trim();
-		const initialPlanModeGuidance = input.startInPlanMode
-			? [
-					"First, inspect the codebase and produce a clear implementation plan only.",
-					"Do not modify files, do not use write tools, and do not implement anything yet.",
-					"After you present the plan, ask for approval before making changes.",
-				].join(" ")
-			: null;
+		// plan 起步只属于首次启动，续跑既有对话时不重放（同 gemini）。
+		const initialPlanModeGuidance =
+			input.startInPlanMode && !isPriorAgentConversationResumptionRequested(input)
+				? [
+						"First, inspect the codebase and produce a clear implementation plan only.",
+						"Do not modify files, do not use write tools, and do not implement anything yet.",
+						"After you present the plan, ask for approval before making changes.",
+					].join(" ")
+				: null;
 
 		// kiro 的 plan 起步是纯 prompt 注入，与 --trust-all-tools 天然正交。
 		if (
@@ -2354,7 +2357,11 @@ const kiroAdapter: AgentSessionAdapter = {
 			args.push("--trust-all-tools");
 		}
 
-		if (input.resumeFromTrash && !hasCliOption(args, "--resume") && !hasCliOption(args, "-r")) {
+		if (
+			isPriorAgentConversationResumptionRequested(input) &&
+			!hasCliOption(args, "--resume") &&
+			!hasCliOption(args, "-r")
+		) {
 			args.push("--resume");
 		}
 
@@ -2469,7 +2476,7 @@ function kimiPromptDetector(data: string, summary: RuntimeTaskSessionSummary): S
 	if (!isAwaitingUserReviewTurn(resolveSessionFacets(summary))) {
 		return null;
 	}
-	// 仅在 reviewReason === "attention"（如 resumeFromTrash 恢复会话）时根据 TUI 输出回到 running。
+	// 仅在 reviewReason === "attention" 时根据 TUI 输出回到 running（续跑开局已统一为 "hook"，不再命中此处）。
 	// reviewReason === "hook" 表示 kimi 在 Stop / StopFailure hook 后等待用户审查，而 kimi 的 TUI
 	// 输入框会随每一次重绘出现 — 若在 "hook" 下也接受 prompt-ready，hook 触发后下一帧 TUI 重绘就会
 	// 立刻把状态翻回 running，"等待审查" 的语义（含完成通知）就丢失了。codex 靠 session-manager 的
@@ -2562,8 +2569,7 @@ const kimiAdapter: AgentSessionAdapter = {
 		);
 		const resumesPriorAgentConversation = Boolean(
 			observedNativeSessionResumeAddressing ||
-				input.resumeFromTrash ||
-				input.resumePriorAgentConversationWithoutResendingPrompt ||
+				isPriorAgentConversationResumptionRequested(input) ||
 				hasNativeSessionSelectionArgument,
 		);
 		const explicitModelId = resolveTerminalAgentModelOverride(input, "kimi");
@@ -2691,12 +2697,10 @@ const ompAdapter: AgentSessionAdapter = {
 
 		// plan 起步经 Kanban 托管的设置 overlay 表达，**不动放权档**（AGENTS.md 的正交轴铁律）。
 		// 续跑时不重放 plan 起步：用户已在对话中途，omp 的会话记录里存着当前模式。
-		// 续跑（垃圾桶恢复 / 通道切换）在 adapter 里是同一条分支：都不重投 prompt、都按已观察 ID 优先恢复、
+		// 所有续跑成因在 adapter 里是同一条分支：都不重投 prompt、都按已观察 ID 优先恢复、
 		// 都武装重播守卫、都不重放 plan 起步。
 		const shouldContinuePriorConversation = Boolean(
-			observedNativeSessionResumeAddressing ||
-				input.resumeFromTrash ||
-				input.resumePriorAgentConversationWithoutResendingPrompt,
+			observedNativeSessionResumeAddressing || isPriorAgentConversationResumptionRequested(input),
 		);
 		const shouldStartInPlanMode = Boolean(input.startInPlanMode) && !shouldContinuePriorConversation;
 		const launchConfigOverlay = await writeOmpTuiLaunchConfigOverlay({
@@ -2856,9 +2860,7 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 		prompt: input.prompt,
 		images: input.images,
 	});
-	const usesRuntimeResumeAddressing = Boolean(
-		input.resumeFromTrash || input.resumePriorAgentConversationWithoutResendingPrompt,
-	);
+	const usesRuntimeResumeAddressing = isPriorAgentConversationResumptionRequested(input);
 	const supportsContextFork = input.agentId === "claude" || input.agentId === "codex" || input.agentId === "omp";
 	const supportsTaskSeed = input.agentId === "claude" || input.agentId === "codex" || input.agentId === "cursor";
 	// 与 adapter 的寻址顺序一致：重启恢复本会话，建卡种子只参与开局。

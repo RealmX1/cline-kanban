@@ -144,6 +144,12 @@ import {
 } from "../core/codex-native-prompt-delivery-journal";
 import { resolveKanbanCommandParts } from "../core/kanban-command";
 import {
+	createPriorAgentConversationResumption,
+	isPriorAgentConversationResumptionRequested,
+	type ReclaimedTaskSessionDeliveryWakeCause,
+	resolvePriorAgentConversationResumptionPolicy,
+} from "../core/prior-agent-conversation-resumption";
+import {
 	matchPromptDraftAgainstSubmittedUserPrompt,
 	normalizePromptTextForUsageMatching,
 	type PromptDraftUserPromptMatchKind,
@@ -841,10 +847,9 @@ export interface StartTaskSessionRequest {
 	prompt: string;
 	images?: RuntimeTaskImage[];
 	startInPlanMode?: boolean;
-	resumeFromTrash?: boolean;
-	// 通道切换后重开会话：续跑既有对话、不重投 prompt，但不带垃圾桶语义。
-	// 与 resumeFromTrash 一样，会话开局停在「等你说话」而不是假装 agent 在跑——没有新 prompt 被发出去。
-	resumePriorAgentConversationWithoutResendingPrompt?: boolean;
+	// 续跑既有对话、不重投 prompt；缺省 = 全新开局。成因决定的附带效果见
+	// core/prior-agent-conversation-resumption.ts。会话开局停在「回合已交还用户」，没有新 prompt 被发出去。
+	priorAgentConversationResumption?: AgentAdapterLaunchInput["priorAgentConversationResumption"];
 	// 卡片声明的会话模式快照（蓝图 §A.1）：建会话时盖章进 summary.taskConversationMode；
 	// 缺省不写字段 = operational。exploratory 时经 adapter 组合点注入 Kanban 托管指令文件（§A.2）。
 	taskConversationMode?: RuntimeTaskConversationMode;
@@ -1705,7 +1710,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const metadata = entry.summary.taskConversationSessionMetadata;
 		const isCodexSessionResume = request.agentId === "codex";
 		if (
-			!(request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt) ||
+			!isPriorAgentConversationResumptionRequested(request) ||
 			(!isCodexSessionResume &&
 				(!metadata ||
 					metadata.taskConversationSessionRole === "main" ||
@@ -2286,7 +2291,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 					...resumeRequest,
 					automaticFailureContinuationEpisodeId: record.episodeId,
 					prompt: "",
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: createPriorAgentConversationResumption(
+						"automatic_agent_failure_continuation",
+					),
 				},
 				"durable_record_rebuilt_resume",
 			);
@@ -5885,11 +5892,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		)
 			return;
 		const identity = entry.summary.agentNativeConversationSessionIdentity;
-		if (
-			request.agentId !== "codex" ||
-			!(request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt)
-		)
-			return;
+		if (request.agentId !== "codex" || !isPriorAgentConversationResumptionRequested(request)) return;
 		if (identity?.sourceAgentId !== "codex") {
 			if (entry.summary.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover) {
 				this.refuseResumeBeforeSpawnWithExplanationInTerminalStateMirror(
@@ -5927,7 +5930,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): Promise<void> {
 		if (
 			!isAgentNativeConversationSessionIdAssignedByKanbanBeforeLaunch(request.agentId) ||
-			!(request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt)
+			!isPriorAgentConversationResumptionRequested(request)
 		) {
 			return;
 		}
@@ -6014,7 +6017,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): Promise<void> {
 		if (
 			!isAgentNativeConversationHoldableByHarnessBackgroundSessionDaemon(request.agentId) ||
-			!(request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt)
+			!isPriorAgentConversationResumptionRequested(request)
 		) {
 			return;
 		}
@@ -6164,8 +6167,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): Promise<string | undefined> {
 		if (
 			!isAgentNativeConversationSessionIdAssignedByKanbanBeforeLaunch(request.agentId) ||
-			request.resumeFromTrash ||
-			request.resumePriorAgentConversationWithoutResendingPrompt
+			isPriorAgentConversationResumptionRequested(request)
 		) {
 			return undefined;
 		}
@@ -6338,10 +6340,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			hasExplicitCodexConversationSelectionForRestart(request.additionalAgentStartupArgumentsForThisRestart ?? [])
 		)
 			return { kind: "addressed_by_explicit_restart_arguments" };
-		if (
-			request.agentId === "antigravity" &&
-			(request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt)
-		) {
+		if (request.agentId === "antigravity" && isPriorAgentConversationResumptionRequested(request)) {
 			const identity = entry.summary.agentNativeConversationSessionIdentity;
 			if (identity?.sourceAgentId !== "antigravity" || !isAntigravityConversationId(identity.nativeSessionId)) {
 				this.refuseResumeBeforeSpawnWithExplanationInTerminalStateMirror(
@@ -6352,9 +6351,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 		}
 		return resolveAgentConversationSessionResumeAddressing({
-			resumesPriorAgentConversation: Boolean(
-				request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt,
-			),
+			resumesPriorAgentConversation: isPriorAgentConversationResumptionRequested(request),
 			launchAgentId: request.agentId,
 			// 上一代 summary 上由 hook 落下的原生会话身份。此刻尚未被本次启动的 facet patch 覆盖，
 			// 且该 sidecar 本来就不在启动侧的重置字段里，故跨 incarnation 稳定可读。
@@ -6369,9 +6366,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		runTaskSessionOperation: () => Promise<OperationResult>,
 	): Promise<OperationResult> {
 		const entry = this.ensureEntry(request.taskId);
-		const resumesExistingConversation = Boolean(
-			request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt,
-		);
+		const resumesExistingConversation = isPriorAgentConversationResumptionRequested(request);
 		const sourceNativeConversationSessionId = resumesExistingConversation
 			? entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId
 			: (request.taskAgentSessionInitialization?.sourceSessionId ??
@@ -6430,9 +6425,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			request.agentId === "codex" &&
 			request.workspaceId
 		) {
-			const resumesExistingConversation = Boolean(
-				request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt,
-			);
+			const resumesExistingConversation = isPriorAgentConversationResumptionRequested(request);
 			const sourceId = resumesExistingConversation
 				? entry.summary.agentNativeConversationSessionIdentity?.nativeSessionId
 				: (request.taskAgentSessionInitialization?.sourceSessionId ??
@@ -6730,9 +6723,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				prompt: request.prompt,
 				images: request.images,
 				startInPlanMode: request.startInPlanMode,
-				resumeFromTrash: request.resumeFromTrash,
-				resumePriorAgentConversationWithoutResendingPrompt:
-					request.resumePriorAgentConversationWithoutResendingPrompt,
+				priorAgentConversationResumption: request.priorAgentConversationResumption,
 				taskConversationMode: request.taskConversationMode,
 				env: request.env,
 				codexConversationStorageHomeDirectoryPath:
@@ -6770,8 +6761,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			await request.revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
 			throwIfTaskSessionStartWasCancelled();
 			if (
-				!request.resumeFromTrash &&
-				!request.resumePriorAgentConversationWithoutResendingPrompt &&
+				!isPriorAgentConversationResumptionRequested(request) &&
 				resumeAddressing.kind !== "addressed_by_observed_agent_native_session_id"
 			) {
 				await request.revalidateTaskConversationSessionMainContextForkSource?.();
@@ -6896,7 +6886,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 必须紧贴 spawn 且位于它之前武装：Claude 子进程一启动就可能恢复后台 task notification，
 		// 继而同步触发 UserPromptSubmit hook。放在 prepareAgentLaunch 之后可避免 launch 准备失败留下假守卫；
 		// 若等 spawn 返回后才写，通知又可能在守卫落定前穿过去并启动新一轮生成。
-		if (request.resumeFromTrash === true) {
+		const armsRestorationContinuationGuard = resolvePriorAgentConversationResumptionPolicy(
+			request.priorAgentConversationResumption,
+		).armsRestorationContinuationGuard;
+		if (armsRestorationContinuationGuard) {
 			const restoringSummary = updateSummary(entry, {
 				restorationContinuationGuardState: "restoring_agent_conversation_without_starting_new_turn",
 			});
@@ -6950,8 +6943,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				this.terminalSessionManagerOptions.enableManagedTaskPromptDeliveryRecording &&
 				request.workspaceId &&
 				request.prompt?.trim() &&
-				!request.resumeFromTrash &&
-				!request.resumePriorAgentConversationWithoutResendingPrompt &&
+				!isPriorAgentConversationResumptionRequested(request) &&
 				!launch.deferredStartupPromptText
 					? await beginManagedTaskPromptDelivery({
 							workspaceId: request.workspaceId,
@@ -7135,19 +7127,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 			lastSubstantiveOutputAnalysisAt: null,
 			deferredSubstantiveOutputAnalysisText: "",
 			deferredSubstantiveOutputAnalysisTimer: null,
-			// 凡是会重播既有对话的启动都武装。resumeFromTrash 是全 adapter 共同的续跑触发器，故在此兜底；
-			// launch.resumesPriorAgentConversation 覆盖 resumeFromTrash 之外的续跑路径（Claude/Cursor 的
-			// `--resume <sessionId>`、Claude/Codex 的 fork），历史上只认 resumeFromTrash，那些路径漏武装、
-			// 让重播的旧 transcript 把卡片刷成「刚刚响应」。反过来，崩溃后从原始 prompt 全新重跑的
-			// auto-restart 不带任何续跑旗标 → 不武装，其真实新产出照常推进时间戳。
+			// 凡是会重播既有对话的启动都武装。priorAgentConversationResumption 是全 adapter 共同的续跑触发器，
+			// 故在此兜底；launch.resumesPriorAgentConversation 覆盖请求字段之外的续跑路径（Claude/Cursor 的
+			// `--resume <sessionId>`、Claude/Codex 的 fork），那些路径若漏武装，重播的旧 transcript 会把卡片
+			// 刷成「刚刚响应」。反过来，崩溃后从原始 prompt 全新重跑的 auto-restart 不带续跑字段 → 不武装，
+			// 其真实新产出照常推进时间戳。
 			suppressSubstantiveOutputUntilContinues:
 				!hasInitialUserContent ||
-				request.resumeFromTrash === true ||
-				request.resumePriorAgentConversationWithoutResendingPrompt === true ||
+				isPriorAgentConversationResumptionRequested(request) ||
 				launch.resumesPriorAgentConversation === true,
 			taskChatInputDeliveryTimer: null,
 			interceptRestorationHarnessGeneratedTaskNotificationsUntilFirstExplicitUserTurnEnds:
-				request.agentId === "claude" && request.resumeFromTrash === true,
+				request.agentId === "claude" && armsRestorationContinuationGuard,
 			taskChatInputDeliveryGeneration: 0,
 			submitConfirmTimer: null,
 			submitConfirmGeneration: 0,
@@ -7245,26 +7236,32 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}, STARTUP_READINESS_TIMEOUT_MS);
 		}
 
-		// 「本次启动没有新 prompt 被投出去」⇒ 开局回合归用户。垃圾桶恢复与通道切换重开都属此列。
+		// 「本次启动没有新 prompt 被投出去」⇒ 开局回合归用户。所有续跑成因都属此列。
 		const startsWithoutSendingNewPrompt = Boolean(
 			!hasInitialUserContent ||
-				request.resumeFromTrash ||
-				request.resumePriorAgentConversationWithoutResendingPrompt ||
+				isPriorAgentConversationResumptionRequested(request) ||
 				launch.resumesPriorAgentConversation === true,
 		);
-		// 但两者的**成因**不同，而成因决定 userTurnKind，进而决定后台程序化投递会不会让位：
-		//   resumeFromTrash → "attention"（userTurnKind=needs_input）：从垃圾桶拖回来的会话确实需要人来看一眼。
-		//   通道切换重开 → "hook"（userTurnKind=review）：agent 只是把回合交回来了，**没有任何东西在等你拍板**。
-		// 用错成因的代价是实测出来的：needs_input 落在 MODAL_USER_DECISION_TURN_KINDS 里，
-		// 于是 RVF / task message 这类后台投递会一直让位到预算耗尽，报 agent_awaiting_user_decision_timeout——
-		// 而这条会话其实空闲着、随时可以收消息。ACP 侧同一场景用的也是 "hook"，两条通道必须一致。
-		const startWithoutPromptReviewReason: RuntimeTaskSessionReviewReason = request.resumeFromTrash
-			? "attention"
-			: "hook";
 		const startedAt = now();
 		// Codex 续跑会保留问题历史，但 request_user_input 选择器属于已经退出的进程。
 		const userTurnKindBeforeAgentConversationRestoration =
 			pendingUserDecisionKindBeforeProcessRestart ?? resolveSessionFacets(entry.summary).userTurnKind;
+		// 开局人轴默认 "hook"（userTurnKind=review）：agent 只是把回合交回来了，**没有任何东西在等你拍板**。
+		// 历史上 resumeFromTrash 开局一律用 "attention"（needs_input），而 needs_input 落在
+		// MODAL_USER_DECISION_TURN_KINDS 里，于是 RVF / task message 这类后台投递会对刚恢复的空闲会话一直
+		// 让位，直到预算耗尽（agent_awaiting_user_decision_timeout）；被看板回收后经陈旧会话自动续跑接回的
+		// 会话也因此永远等不到排队消息。ACP 侧续跑开局同样是 "hook"，两条通道一致。
+		// 真正在等人拍板的情形另行保留：question / plan_review / permission 由下方 carry-forward 跨恢复保留。
+		// Codex 的 question 选择器随旧进程消失、不能原样保留。带恢复效果的续跑（原 resumeFromTrash 一族：
+		// 用户重启、Done 重开、陈旧会话自动续跑、回收唤醒）沿用旧行为降为 "attention"（needs_input）——问题仍在
+		// 对话历史里等人回答，不能让一条后台消息被 agent 当成对它提问的答复；其余续跑与旧行为一致，开局 review。
+		const startsWithCodexQuestionDowngradedToNeedsInput =
+			startsWithoutSendingNewPrompt &&
+			armsRestorationContinuationGuard &&
+			request.agentId === "codex" &&
+			userTurnKindBeforeAgentConversationRestoration === "question";
+		const startWithoutPromptReviewReason: RuntimeTaskSessionReviewReason =
+			startsWithCodexQuestionDowngradedToNeedsInput ? "attention" : "hook";
 		const pendingUserDecisionKindPreservedAcrossRestoration =
 			startsWithoutSendingNewPrompt &&
 			((userTurnKindBeforeAgentConversationRestoration === "question" && request.agentId !== "codex") ||
@@ -7339,10 +7336,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			warningMessage: null,
 			latestTurnCheckpoint: null,
 			previousTurnCheckpoint: null,
-			restorationContinuationGuardState:
-				request.resumeFromTrash === true
-					? "restored_agent_conversation_waiting_for_explicit_user_input"
-					: "inactive",
+			restorationContinuationGuardState: armsRestorationContinuationGuard
+				? "restored_agent_conversation_waiting_for_explicit_user_input"
+				: "inactive",
 			...(request.taskConversationSessionMetadata
 				? { taskConversationSessionMetadata: request.taskConversationSessionMetadata }
 				: {}),
@@ -11253,7 +11249,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				reclaimedOutcome?.rootProcessExitConfirmed &&
 				reclaimedOutcome.descendantProcessesExitConfirmed &&
 				reclaimedOutcome.survivingDescendantPids.length === 0 &&
-				(request.resumeFromTrash || request.resumePriorAgentConversationWithoutResendingPrompt) &&
+				isPriorAgentConversationResumptionRequested(request) &&
 				reclaimedOutcome.failureReason === null &&
 				!forceStopHarnessBackgroundSessionHoldingResumeTargetConfirmedByUser &&
 				(request.additionalAgentStartupArgumentsForThisRestart?.length ?? 0) === 0,
@@ -11383,13 +11379,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 	// 「agent 提问 → 会话被回收 → 用户回来作答」这条 carry-forward 闭环要成立，必须先真的把 PTY 拉回来。
 	// 复用 startTaskSession 时已存下的完整启动参数（entry.restartRequest，与崩溃自动重启同一份），
 	// 并刻意覆盖两个字段：
-	//   - prompt / images 清空：这是「续跑一个已有任务好回答它」，不是把原始任务 prompt 再跑一遍；
-	//   - resumeFromTrash=true：走各 adapter 既有的续跑分支（--continue / --resume），同时让
+	//   - prompt / images 清空：这是「续跑一个已有任务好投递给它」，不是把原始任务 prompt 再跑一遍；
+	//   - priorAgentConversationResumption：走各 adapter 既有的续跑分支（--continue / --resume），同时让
 	//     session-manager 武装 suppressSubstantiveOutputUntilContinues，避免整段重播的旧 transcript
-	//     被误判成刚刚产出的实质输出。
+	//     被误判成刚刚产出的实质输出。成因由调用方给出（答案投递 / 程序化消息投递），其附带效果见策略表。
 	// 返回「现在是否真的有活体可投」。没有账本条目、或没有可复用的启动参数（例如 Kanban 进程重启后
 	// restartRequest 这份纯内存态尚未重建）时如实返回 false，绝不假装就绪。
-	async resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(taskId: string): Promise<boolean> {
+	// beforeAgentProcessLaunch：调用方在进程真正启动前的复核（例如程序化唤醒复核持久 Stop 与任务执行资格）。
+	// 带上它也会让启动期间到达的显式 Stop 取消本次启动（见 startTaskSession 的 Stop 代次比对）。
+	async resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+		taskId: string,
+		wakeCause: ReclaimedTaskSessionDeliveryWakeCause = "pending_user_decision_answer_delivery_wake",
+		beforeAgentProcessLaunch?: StartTaskSessionRequest["beforeAgentProcessLaunch"],
+	): Promise<boolean> {
 		const entry = this.entries.get(taskId);
 		if (!entry) {
 			return false;
@@ -11407,9 +11409,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 				additionalAgentStartupArgumentsForThisRestart: undefined,
 				prompt: "",
 				images: undefined,
-				resumeFromTrash: true,
+				priorAgentConversationResumption: createPriorAgentConversationResumption(wakeCause),
+				beforeAgentProcessLaunch,
 			},
-			"resume_reclaimed_task_session_for_pending_user_decision_answer_delivery",
+			wakeCause === "programmatic_task_message_delivery_wake"
+				? "resume_reclaimed_task_session_for_programmatic_message_delivery"
+				: "resume_reclaimed_task_session_for_pending_user_decision_answer_delivery",
 		);
 		return this.entries.get(taskId)?.active != null;
 	}
@@ -12031,14 +12036,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 						requestForRestart.prompt = "";
 						requestForRestart.images = undefined;
 						requestForRestart.startInPlanMode = undefined;
-						requestForRestart.resumePriorAgentConversationWithoutResendingPrompt = true;
+						requestForRestart.priorAgentConversationResumption ??= createPriorAgentConversationResumption(
+							"automatic_restart_after_agent_process_exit",
+						);
 					}
 					if (requestForRestart.agentId === "codex") {
 						// 异常恢复接回当前原生对话；原始需求与 Plan 起步只属于首次启动。
 						requestForRestart.prompt = "";
 						requestForRestart.images = undefined;
 						requestForRestart.startInPlanMode = undefined;
-						requestForRestart.resumePriorAgentConversationWithoutResendingPrompt = true;
+						requestForRestart.priorAgentConversationResumption ??= createPriorAgentConversationResumption(
+							"automatic_restart_after_agent_process_exit",
+						);
 						requestForRestart.args = removeCodexConversationSelectionAndPromptFromStartupArguments(
 							requestForRestart.args,
 						);
@@ -12061,7 +12070,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 						if (
 							await this.deferTaskSessionResumeWaitingForNativeConversationIdentity(entry, {
 								...requestForRestart,
-								resumePriorAgentConversationWithoutResendingPrompt: true,
+								priorAgentConversationResumption:
+									requestForRestart.priorAgentConversationResumption ??
+									createPriorAgentConversationResumption("automatic_restart_after_agent_process_exit"),
 							})
 						)
 							return;
@@ -12079,7 +12090,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 							);
 						}
 						// 首次 fork 请求只负责创建子会话；崩溃后必须按最新 child 身份续跑，不能再重放来源与首条消息。
-						requestForRestart.resumePriorAgentConversationWithoutResendingPrompt = true;
+						requestForRestart.priorAgentConversationResumption ??= createPriorAgentConversationResumption(
+							"automatic_restart_after_agent_process_exit",
+						);
 					}
 					await this.startTaskSessionHoldingPerTaskStartExclusivity(
 						requestForRestart,

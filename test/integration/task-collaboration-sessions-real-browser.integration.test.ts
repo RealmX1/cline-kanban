@@ -587,7 +587,7 @@ setInterval(() => {}, 1000);
 					baseRef: card.baseRef,
 					worktreeMode: "inplace",
 					requestedAgentSessionTransport: sessionTransport,
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				});
 				expect(mainStarted.ok, JSON.stringify(mainStarted)).toBe(true);
 				const resumed = await scoped.runtime.startTaskSession.mutate({
@@ -599,7 +599,7 @@ setInterval(() => {}, 1000);
 					worktreeMode: "inplace",
 					requestedAgentSessionTransport: sessionTransport,
 					taskConversationSessionMetadata: persistedBeforeFirstInput?.taskConversationSessionMetadata,
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				});
 				expect(resumed.ok, JSON.stringify(resumed)).toBe(true);
 				await expect
@@ -806,7 +806,7 @@ setInterval(() => {}, 1000);
 					requestedAgentSessionTransport: sessionTransport,
 					taskConversationSessionMetadata: summary?.taskConversationSessionMetadata,
 					taskAgentPermissionMode: "bypass_all_permission_prompts",
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				});
 			};
 			const restarted = await restartSideSession();

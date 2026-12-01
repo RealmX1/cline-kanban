@@ -135,6 +135,10 @@ export interface TaskConversationSessionServiceDependencies {
 }
 
 class TaskConversationSessionExecutionProhibitedError extends Error {}
+// 执行资格的确定性拒绝（Done、搁置、换代、围栏、显式 Stop）；读盘等其他异常不属于此类。
+export function isTaskConversationSessionExecutionProhibitedError(error: unknown): boolean {
+	return error instanceof TaskConversationSessionExecutionProhibitedError;
+}
 class TaskConversationSessionContextSourceChangedError extends Error {}
 class TaskConversationSessionBoundResumeError extends Error {
 	constructor(
@@ -211,7 +215,7 @@ function findCard(board: RuntimeBoardData, taskId: string) {
 	return board.columns.flatMap((column) => column.cards).find((card) => card.id === taskId);
 }
 
-function assertTaskAllowsExecution(board: RuntimeBoardData, taskId: string, incarnation?: number) {
+export function assertTaskAllowsExecution(board: RuntimeBoardData, taskId: string, incarnation?: number) {
 	const column = board.columns.find((column) => column.cards.some((card) => card.id === taskId));
 	const card = column?.cards.find((card) => card.id === taskId);
 	if (!card || (incarnation !== undefined && card.createdAt !== incarnation))

@@ -79,9 +79,9 @@ export interface ActiveProcessState {
 	// 续跑启动后 agent 的恢复 UI（Claude --continue 的 cache past due 三选一、启动横幅、整段旧
 	// transcript 重播）都不是「agent 上次响应」——此 guard 为 true 时 flushPendingOutputAnalysis
 	// 不推进 lastSubstantiveOutputAt，卡片因此保留续跑前的真实响应时间，而不是被重播刷成「刚刚」。
-	// 武装条件＝「本次启动会重播既有对话」：request.resumeFromTrash（全 adapter 共同的续跑触发器）
-	// 或 PreparedAgentLaunch.resumesPriorAgentConversation（--resume <sessionId> / fork 等其余续跑路径，
-	// 历史上只认前者、后者漏武装）。**不**按「该任务此前是否产出过」反推：崩溃后从原始 prompt 全新
+	// 武装条件＝「本次启动会重播既有对话」：request.priorAgentConversationResumption（全 adapter 共同的
+	// 续跑触发器）或 PreparedAgentLaunch.resumesPriorAgentConversation（--resume <sessionId> / fork 等
+	// 其余续跑路径）。**不**按「该任务此前是否产出过」反推：崩溃后从原始 prompt 全新
 	// 重跑的 auto-restart 毫无重播，武装它只会把真实新产出误冻住。
 	// 清除条件仅认「用户真·继续」：writeInput（人工手敲，全 agent）、task-chat 的程序化已提交
 	// 用户轮投递、或源自 UserPromptSubmit / BeforeAgent 的 hook.to_in_progress（Gemini 走 paste 恢复、

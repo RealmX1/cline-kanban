@@ -4,8 +4,8 @@ import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
 // 「用户打开 / 回到一个任务时，要不要静默把它的 PTY agent 会话按原对话接回来」的纯判定。
 //
-// 自动续跑与人点的「Restart agent session」打的是同一个入口（refreshTaskTerminal：空 prompt +
-// resumeFromTrash，续跑后落在 awaiting_review），所以这里回答的只是「这一刻该不该替用户按下那个按钮」。
+// 自动续跑与人点的「Restart agent session」打的是同一个入口（refreshTaskTerminal：空 prompt + 续跑
+// 成因 stale_reclaimed_session_auto_resume_on_user_visit，续跑后落在 awaiting_review），所以这里回答的只是「这一刻该不该替用户按下那个按钮」。
 //
 // 两类会话该接回来：
 //   - mirror 随旧 runtime 一起丢了（restore 快照为空）：进程死于 runtime 重启 / 硬中断，不是 agent 自己的问题；

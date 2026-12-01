@@ -696,7 +696,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			expect(peer ? acpStart : terminalStart).toHaveBeenCalledWith(
 				expect.objectContaining({
 					prompt: "",
-					resumePriorAgentConversationWithoutResendingPrompt: Boolean(peer),
+					priorAgentConversationResumption: peer
+						? expect.objectContaining({ resumptionCause: expect.any(String) })
+						: undefined,
 				}),
 				...(peer ? [] : [expect.anything()]),
 			);
@@ -764,7 +766,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				taskId: f.source.taskId,
 				prompt: "原始需求",
 				baseRef: "main",
-				resumeFromTrash: reopening,
+				...(reopening
+					? { priorAgentConversationResumption: { resumptionCause: "reopen_task_from_done" as const } }
+					: {}),
 			};
 			const explicitlyStopped = scenario === "explicit_stop_resume" || reopening;
 			const stopStore = createTaskConversationSessionOperationStore();
@@ -851,7 +855,7 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			if (reopening)
 				expect(terminalStart.mock.lastCall?.[0]).toMatchObject({
 					taskId: f.source.taskId,
-					resumeFromTrash: true,
+					priorAgentConversationResumption: { resumptionCause: "reopen_task_from_done" as const },
 					prompt: "",
 				});
 			expect(f.sendTaskChatMessage).toHaveBeenCalledOnce();
@@ -1210,7 +1214,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			expect(f.startTaskSession).toHaveBeenCalledTimes(1);
 			expect(f.startTaskSession.mock.calls[0][1]).toMatchObject({
 				taskId: peer.taskId,
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: {
+					resumptionCause: "main_session_handover_existing_target_resume" as const,
+				},
 				expectedExistingMainSessionHandoverTargetBinding: { nativeSessionId: "selected-exact-native-id" },
 			});
 			expect(
@@ -1760,7 +1766,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				state.sessions[record.targetTaskConversationSessionId]?.agentNativeConversationSessionIdentity,
 			).toMatchObject({ sourceAgentId: agentId, nativeSessionId: "88888888-8888-4888-8888-888888888888" });
 			expect(f.startTaskSession.mock.calls[0]?.[1]).toMatchObject({
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: {
+					resumptionCause: "main_session_handover_existing_target_resume" as const,
+				},
 				requestedAgentSessionTransport: transport,
 				startInPlanMode: true,
 			});
@@ -2163,7 +2171,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 					parentTaskConversationSessionId: "task-1",
 				},
 			});
-			expect(f.startTaskSession.mock.calls[0][1].resumePriorAgentConversationWithoutResendingPrompt).toBe(true);
+			expect(f.startTaskSession.mock.calls[0][1].priorAgentConversationResumption).toEqual({
+				resumptionCause: "main_session_handover_existing_target_resume",
+			});
 			expect(f.startTaskSession.mock.calls[0][1].terminalAgentModelOverrideSettings).toBeUndefined();
 			expect(f.prepareNativeFork).toHaveBeenCalledOnce();
 		}));
@@ -3097,7 +3107,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 					expect(f.startTaskSession.mock.calls[0][1]).toMatchObject({
 						taskId: peer.taskId,
 						agentId,
-						resumePriorAgentConversationWithoutResendingPrompt: true,
+						priorAgentConversationResumption: {
+							resumptionCause: "main_session_handover_existing_target_resume" as const,
+						},
 						expectedExistingMainSessionHandoverTargetBinding: record?.existingTargetSessionBinding,
 						requestedAgentSessionTransport: sessionTransport,
 						startInPlanMode: false,
@@ -3165,7 +3177,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 					taskId: peer.taskId,
 					taskConversationMode: expectedMode,
 					requestedAgentSessionTransport: sessionTransport,
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: {
+						resumptionCause: "main_session_handover_existing_target_resume" as const,
+					},
 				});
 				expect(f.live[peer.taskId]?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(
 					"selected-exact-native-id",
@@ -3627,7 +3641,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 				expect(input).toMatchObject({
 					taskId: peer.taskId,
 					agentId: "omp",
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: {
+						resumptionCause: "main_session_handover_existing_target_resume" as const,
+					},
 					expectedExistingMainSessionHandoverTargetBinding: failed.existingTargetSessionBinding,
 				});
 			expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
@@ -3732,7 +3748,9 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			await coordinator.sweep();
 			expect(f.startTaskSession.mock.calls[0][1]).toMatchObject({
 				taskId: peer.taskId,
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: {
+					resumptionCause: "main_session_handover_existing_target_resume" as const,
+				},
 				taskAgentPermissionMode: "ask_for_every_tool_use",
 				terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "own-peer-model" },
 			});

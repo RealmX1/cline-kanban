@@ -13,7 +13,7 @@
 
 ## 部署后验证与工作流边界
 
-- 任务实现完成后、宣告完成或进入 review 前，按 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md` 跑简化 RVF。默认并行派三位独立审核者，可行时至少两位来自与主 agent 不同的 harness。等本轮审核全部返回或确认无法完成再汇总。纯调查、只出方案、trivial 改动和用户指定范围按 skill 处理。
+- 任务实现完成后、宣告完成或进入 review 前跑简化 RVF，以本机 main 上的 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md` 为准（任务工作树里的副本可能是旧版）。默认三席并行，至少交付两席；跳过条件与用户指定范围按 skill 处理。
 - 任务实现收尾 / 宣告完成 / 进入 review 前，必须调用 `cline-kanban-post-deploy-verification-authoring`，只注册真实实例才能验证的断言；行为变化时幂等 reconcile。
 - 本地部署的持久阶段与复盘由独立 producer 配合通用 `task command-execution` 承接，不另建调度器；授权、候选绑定、幂等登记和独立发现合同见 `docs/local-deployment-execution-and-retrospective.md`。
 - Kanban 仅提供通用任务、会话、等待与重启恢复；不编排 RVF 分界、自动 rewind、Land 再投递或阶段资格。人工 rewind、checkpoint、原生 fork 与前缀核验继续保留。
@@ -54,6 +54,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **Cline agent 已彻底退役**：SDK、CLI adapter、专属账号/provider/MCP/telemetry/反馈界面已删除；`cline` 身份、旧 transport 和存储字段只为读取历史保留，所有执行入口必须明确拒绝。恢复依据与重新接入边界见 `docs/cline-agent-retirement.md`；不得把历史字段当成仍可启动的能力。
 - **Factory Droid 与 Kiro 保留接入、停止后续适配**：`droid` / `kiro` 的现有实现、启动入口、历史数据及回归测试保留；不再跟进其 CLI / 协议变化、补齐专属能力，也不作为新功能的适配或验收要求。共享能力改动可自然覆盖；只有用户明确要求时再恢复针对性适配。
 - **契约双点**：zod schema 主来源在 `src/core/api-contract.ts`；procedure 层契约（有哪些 procedure、input/output 绑定、就地派生的输入 schema）在 `src/trpc/app-router.ts`——新增/改 procedure 两处都要看。web-ui 直接 import 运行时源码：纯类型引用加 `web-ui/tsconfig.json` 即可；**有值引用必须三处同步**（tsconfig + vite.config + vitest.config），漏一处就是「类型过了但运行/测试解析失败」。
+- **续跑既有对话只用 `priorAgentConversationResumption` 表达**：字段在场即续跑机制（不重投 prompt、不重放 Plan 起步、开局 review）；`resumptionCause` 只经 `src/core/prior-agent-conversation-resumption.ts` 策略表决定恢复附带效果（守卫、清聊天、取模型）。新增续跑入口选成因，不另加布尔；旧 `resumeFromTrash`（trash 列即 Done）只在契约边界归一化。
 - **Queue 是任务消息的统一投递观察面**：新增 Kanban 主动消息先经 `managed-task-prompt-delivery-coordinator.ts` 登记；只有 `after_agent_turn` 进入等待调度。类型/来源显示元数据不能写入控制后台让位的 `source`，也不能把受理冒充送达。语义见 `.plan/docs/queued-task-prompt-delivery-semantics.md` §12。
 - **所属后台结果独立接续**：核验执行归属后，其他所属等待不拦当前结果；PTY 与 ACP 的接受路径都只能解除本执行的等待。恢复指纹排除自身 park 的时间戳与标签，不能因此补发预算。见 `docs/task-owned-command-execution-and-result-delivery.md`。
 - **前端**：`web-ui/src/App.tsx` 是组合根（别让它长成第二个运行时编排器）；「这个行为怎么实现的」先查 `web-ui/src/hooks/`，别从组件翻起。

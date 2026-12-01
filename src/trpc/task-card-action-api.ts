@@ -2678,7 +2678,7 @@ export function createTaskCardActionApi(
 						workspaceScope,
 						foundAfterMovement.taskCard,
 						{
-							resumeFromTrash: true,
+							priorAgentConversationResumption: { resumptionCause: "reopen_task_from_done" },
 							agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn,
 						},
 						"Could not resume task session.",

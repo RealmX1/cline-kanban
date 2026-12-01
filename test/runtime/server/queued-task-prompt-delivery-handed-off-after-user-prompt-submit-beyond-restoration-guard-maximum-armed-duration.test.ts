@@ -53,6 +53,7 @@ import { createQueuedTaskPromptDeliveryDispatcher } from "../../../src/server/qu
 import {
 	mutateWorkspaceQueuedTaskPromptDeliveries,
 	readWorkspaceQueuedTaskPromptDeliverySnapshot,
+	updateWorkspaceQueuedTaskPromptDeliveriesUnderLock,
 } from "../../../src/state/queued-task-prompt-delivery-store";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import { createHooksApi } from "../../../src/trpc/hooks-api";
@@ -113,7 +114,7 @@ async function createRestoredClaudeSessionWithQueuedPromptDispatcher() {
 		args: [],
 		cwd: WORKSPACE_PATH,
 		prompt: "",
-		resumeFromTrash: true,
+		priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 	});
 	const hooksApi = createHooksApi({
 		getWorkspacePathById: vi.fn(() => WORKSPACE_PATH),
@@ -165,6 +166,41 @@ async function createRestoredClaudeSessionWithQueuedPromptDispatcher() {
 				queueEntryId,
 				text,
 			});
+			await dispatcher.notifyQueueMutated(WORKSPACE_ID, TASK_ID, snapshot);
+			await dispatcher.whenIdle();
+		},
+		// 程序化空闲投递条目（task message --deliver-when-agent-idle）：与人排条目同一队列，只多一条注入账本回执链接。
+		async enqueueProgrammaticPromptForDeliveryWhenAgentIdle(queueEntryId: string, text: string) {
+			await mutateWorkspaceQueuedTaskPromptDeliveries(WORKSPACE_ID, {
+				kind: "enqueue_prompt_for_delivery_after_current_turn",
+				taskId: TASK_ID,
+				queueEntryId,
+				text,
+			});
+			const { snapshot } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
+				WORKSPACE_ID,
+				(current) => ({
+					next: {
+						entriesByTaskId: {
+							[TASK_ID]: (current.entriesByTaskId[TASK_ID] ?? []).map((entry) =>
+								entry.queueEntryId === queueEntryId
+									? {
+											...entry,
+											programmaticInjectionLedgerReceiptLink: {
+												injectionLedgerIdempotencyKey: `${queueEntryId}-key`,
+												injectionSource: "m2-d099a-wsb-handoff",
+												settledTerminalDeliveryReceipt: null,
+											},
+										}
+									: entry,
+							),
+						},
+					},
+					result: null,
+				}),
+				Date.now(),
+				"isolated-programmatic-entry-fixture",
+			);
 			await dispatcher.notifyQueueMutated(WORKSPACE_ID, TASK_ID, snapshot);
 			await dispatcher.whenIdle();
 		},
@@ -301,6 +337,41 @@ describe("恢复守卫的解除只走 disarmRestorationContinuationGuard 这一�
 			expect(harness.manager.getSummary(TASK_ID)?.restorationContinuationGuardState).toBe(
 				"restored_agent_conversation_waiting_for_explicit_user_input",
 			);
+		} finally {
+			harness.dispose();
+		}
+	});
+});
+
+// 2026-12-01 e4ed7：用户点开被回收的卡片 → 前端自动续跑 → 新活体开局标成 needs_input，恢复守卫停在
+// restored_…_waiting；M2 发来的两条空闲投递消息于是同时被门控 3（模态）和门控 5（等真人）挡住。
+// 现在：不带新 prompt 的续跑开局一律 review；程序化队首被接受即视为对话已继续，不必等真人先开口。
+describe("恢复启动后的程序化空闲投递（真实 manager × 真实出队引擎）", () => {
+	it("续跑开局停在 review 而非 needs_input，程序化队首不等真人开口就交出", async () => {
+		const harness = await createRestoredClaudeSessionWithQueuedPromptDispatcher();
+		try {
+			const summary = harness.manager.getSummary(TASK_ID);
+			expect(summary?.reviewReason).toBe("hook");
+			expect(summary?.restorationContinuationGuardState).toBe(
+				"restored_agent_conversation_waiting_for_explicit_user_input",
+			);
+
+			await harness.enqueueProgrammaticPromptForDeliveryWhenAgentIdle("programmatic-after-restore", "M2 交接");
+
+			expect(harness.sentRequests.map((request) => request.text)).toEqual(["M2 交接"]);
+		} finally {
+			harness.dispose();
+		}
+	});
+
+	it("人排的条目在队首时仍等真人继续，后面的程序化条目按 FIFO 一起等", async () => {
+		const harness = await createRestoredClaudeSessionWithQueuedPromptDispatcher();
+		try {
+			await harness.enqueuePromptForDeliveryAfterCurrentTurn("human-first", "人先排的一句");
+			await harness.enqueueProgrammaticPromptForDeliveryWhenAgentIdle("programmatic-second", "M2 交接");
+
+			expect(await harness.readHeadQueueEntryDispatchBlockReason()).toBe("session_restoring_conversation");
+			expect(harness.sentRequests).toHaveLength(0);
 		} finally {
 			harness.dispose();
 		}

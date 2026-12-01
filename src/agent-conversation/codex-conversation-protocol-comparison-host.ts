@@ -261,7 +261,13 @@ export async function startCodexConversationProtocolComparisonHost(options: Code
 			modelId: options.modelId,
 			permissionMode: "ask_for_every_tool_use",
 			startInPlanMode,
-			resumePriorAgentConversationWithoutResendingPrompt: Boolean(nativeSessionId),
+			...(nativeSessionId
+				? {
+						priorAgentConversationResumption: {
+							resumptionCause: "codex_conversation_protocol_comparison_resume" as const,
+						},
+					}
+				: {}),
 			observedAgentNativeConversationSessionIdentity: nativeSessionId
 				? { sourceAgentId: "codex", nativeSessionId, transcriptPath: null, observedAt: Date.now() }
 				: null,

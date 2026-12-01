@@ -78,7 +78,7 @@
 | **`permission`** | `classifyHookUserTurnKind` 门控 `source==="claude"` 且 `PermissionRequest`/`permission_prompt`**且无 ExitPlanMode/AskUserQuestion 工具名**（toolName 分支优先，见下注），经 `hooks-api→transitionToReview(override)→reducer`（`harness-user-turn-kind-collection.ts`、`hooks-api.ts`） | Claude Code 弹权限确认（通用工具如 Bash/Edit），等你授权 | **仅 Claude 终端**；自治模式 `--dangerously-skip-permissions` 下基本不触发 |
 | **`error`** | `reviewReason==="error"`：Cline 不可恢复错误/额度耗尽；终端进程非零码退出；spawn 失败（此时 liveness=failed） | agent 因运行时报错停下等你看。卡片红点 "Encountered an error" | 两路（Cline error→live；终端崩溃→exited；spawn→failed） |
 | **`interrupted`** | `state==="interrupted"` 直接产 | 被显式打断收尾。**唯一被 `isNotifiableUserTurn` 排除的人轴**，不通知 | 两路 |
-| **`needs_input`** | 兜底：`reviewReason==="attention"`（主要来自 `resumeFromTrash`）及 null/未知 | 笼统「需要你输入」但无更细归类。卡片金点 "Needs your input"。catch-all 默认 | 终端 agent 更易落此（attention/prompt-detector 体系） |
+| **`needs_input`** | 兜底：`reviewReason==="attention"`（2026-12-01 起续跑开局不再写 attention，只剩 Codex 问题降级与 prompt-detector）及 null/未知 | 笼统「需要你输入」但无更细归类。卡片金点 "Needs your input"。catch-all 默认 | 终端 agent 更易落此（attention/prompt-detector 体系） |
 | **`null`** | `turnOwner≠"user"` 时由 superRefine 强制 | 不是用户的回合（agent 在跑或无会话） | 对称 |
 
 ---

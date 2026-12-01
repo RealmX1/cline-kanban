@@ -1213,7 +1213,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 						prompt: "",
 						startInPlanMode: undefined,
 						taskAgentPermissionMode: "ask_for_every_tool_use",
-						resumePriorAgentConversationWithoutResendingPrompt: true,
+						priorAgentConversationResumption: { resumptionCause: "durable_task_conversation_session_resume" },
 						terminalAgentModelOverrideSettings: { agentId: "claude", modelId: "former-main-model" },
 						taskConversationSessionMetadata: expect.objectContaining({
 							taskConversationSessionRole: "task_collaborator",
@@ -1283,7 +1283,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 						agentId: "codex",
 						prompt: "",
 						taskAgentPermissionMode: "ask_for_every_tool_use",
-						resumePriorAgentConversationWithoutResendingPrompt: false,
+						priorAgentConversationResumption: undefined,
 					}),
 					expect.any(String),
 				);
@@ -1369,6 +1369,38 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				expect.any(String),
 			);
 			expect(startAcp).not.toHaveBeenCalled();
+		});
+
+		// 2026-12-01 RVF R5：交接后主会话的即时程序化消息曾直接唤醒，绕过显式 Stop / Done / 搁置。
+		// 现在改走受控唤醒入口，显式 Stop 的会话不被唤醒，消息如实失败。
+		it("交接后主会话已显式 Stop：带 source 的即时程序化消息不唤醒", async () => {
+			const { persisted, terminalManager, workspaceScope, api, spawnPty } = createColdRuntimeFixture(
+				"pty_terminal",
+				true,
+			);
+			const board = await workspaceStateMocks.loadWorkspaceBoardById(workspaceScope.workspaceId);
+			board.columns[0].cards[0].taskMainSessionHandover.status = "completed";
+			await api.recordExplicitTaskConversationSessionStart(workspaceScope, persisted.taskId);
+			await api.stopTaskSession(workspaceScope, { taskId: persisted.taskId });
+			const startSession = vi.spyOn(terminalManager, "startTaskSession");
+			const resumeFromMemory = vi.spyOn(
+				terminalManager,
+				"resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery",
+			);
+			try {
+				const sent = await api.sendTaskChatMessage(
+					workspaceScope,
+					{ taskId: "task-1", text: "程序化追问", source: "pdv-r5-regression" },
+					KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+				);
+				expect(sent.ok).toBe(false);
+				expect(resumeFromMemory).not.toHaveBeenCalled();
+				expect(startSession).not.toHaveBeenCalled();
+				expect(spawnPty).not.toHaveBeenCalled();
+			} finally {
+				terminalManager.markInterruptedAndStopAll();
+				rmSync(`/tmp/kanban-workspaces/${workspaceScope.workspaceId}`, { recursive: true, force: true });
+			}
 		});
 
 		it.each([
@@ -1644,7 +1676,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				taskId: persisted.taskId,
 				permissionMode: "ask_for_every_tool_use",
 				prompt: "",
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "durable_task_conversation_session_resume" },
 				observedAgentNativeConversationSessionIdentity: persisted.agentNativeConversationSessionIdentity,
 				persistedTaskSessionSummaryForProgressRestoration: expect.objectContaining({
 					agentWorkProgressEntries: persisted.agentWorkProgressEntries,
@@ -1666,6 +1698,107 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		);
 		expect(turnCheckpointMocks.captureTaskTurnCheckpoint).not.toHaveBeenCalled();
 	});
+
+	// 2026-12-01 RVF：Kanban 完整重启后 ACP 的内存启动请求已丢失，程序化唤醒要像答案投递一样经 durable 续跑重建，
+	// 且成因换成程序化唤醒（武装恢复守卫）、启动前再核一次显式 Stop。
+	it.each([
+		{ explicitlyStopped: false, expectsWake: true },
+		{ explicitlyStopped: true, expectsWake: false },
+	])(
+		"被干净回收的 ACP 协作会话在完整重启后收到程序化消息：durable 唤醒（已 Stop=$explicitlyStopped）",
+		async ({ explicitlyStopped, expectsWake }) => {
+			const persisted = createCollaborationSummary({
+				pid: null,
+				state: "awaiting_review",
+				reviewReason: "hook",
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "review",
+				startedAt: 1,
+				runtimeSessionIncarnationId: "reclaimed-collaborator-incarnation",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "omp",
+					nativeSessionId: "native-collaborator",
+					transcriptPath: null,
+					observedAt: 1,
+				},
+				agentSessionRuntimeReclamationOutcome: {
+					runtimeSessionIncarnationId: "reclaimed-collaborator-incarnation",
+					sessionTransport: "acp_stdio_subprocess",
+					reclamationTrigger: "response_generation_grace_period_expired",
+					attemptedAt: 1,
+					completedAt: 2,
+					rootProcessExitConfirmed: true,
+					descendantProcessesExitConfirmed: true,
+					survivingDescendantPids: [],
+					usedForcefulEscalation: false,
+					releasedResources: ["acp_connection"],
+					failureReason: null,
+					nextRetryAt: null,
+				},
+			});
+			let active: RuntimeTaskSessionSummary | null = null;
+			const acpService = {
+				getSummary: vi.fn(() => active),
+				listSummaries: vi.fn(() => []),
+				resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery: vi.fn(async () => false),
+				startTaskSession: vi.fn(async (request) => {
+					await request.beforeAgentProcessLaunch?.(persisted);
+					active = createCollaborationSummary({
+						taskConversationSessionMetadata: request.taskConversationSessionMetadata,
+					});
+					return active;
+				}),
+				sendTaskSessionInput: vi.fn(async () => active),
+				listMessages: vi.fn(() => []),
+				stopTaskSession: vi.fn(async () => persisted),
+			};
+			const terminalManager = {
+				getSummary: vi.fn(() => persisted),
+				listSummaries: vi.fn(() => [persisted]),
+				stopTaskSession: vi.fn(() => persisted),
+			};
+			const api = createTestRuntimeApi({
+				getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+				loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+				setActiveRuntimeConfig: vi.fn(),
+				getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+				getScopedAcpTaskSessionService: vi.fn(async () => acpService as never),
+				resolveInteractiveShellCommand: vi.fn(),
+				runCommand: vi.fn(),
+			});
+			const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+			if (explicitlyStopped) {
+				await api.recordExplicitTaskConversationSessionStart(scope, persisted.taskId);
+				await api.stopTaskSession(scope, { taskId: persisted.taskId });
+			}
+
+			const outcome = await api.wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery(
+				scope,
+				persisted.taskId,
+			);
+
+			if (expectsWake) {
+				expect(outcome).toEqual({ outcome: "woken" });
+				expect(acpService.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).toHaveBeenCalledWith(
+					persisted.taskId,
+					"programmatic_task_message_delivery_wake",
+					expect.any(Function),
+				);
+				expect(acpService.startTaskSession).toHaveBeenCalledWith(
+					expect.objectContaining({
+						taskId: persisted.taskId,
+						prompt: "",
+						priorAgentConversationResumption: { resumptionCause: "programmatic_task_message_delivery_wake" },
+						beforeAgentProcessLaunch: expect.any(Function),
+					}),
+				);
+			} else {
+				expect(outcome).toEqual({ outcome: "ineligible", reason: "explicitly_stopped" });
+				expect(acpService.startTaskSession).not.toHaveBeenCalled();
+			}
+		},
+	);
 
 	it.each([
 		{ stopWholeTask: false, corruptOperations: false },
@@ -2293,7 +2426,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				taskId: "task-1",
 				baseRef: "main",
 				prompt: "Resume task",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			},
 		);
 
@@ -2304,7 +2437,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 			expect.objectContaining({
 				taskId: "task-1",
 				agentId: "codex",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			}),
 			expect.any(String),
 		);
@@ -2457,7 +2590,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 					prompt: "",
 					images: undefined,
 					startInPlanMode: undefined,
-					resumeFromTrash: true,
+					priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 					...(additionalAgentStartupArgumentsForThisRestart !== undefined
 						? { additionalAgentStartupArgumentsForThisRestart }
 						: {}),
@@ -2497,7 +2630,10 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 
 		expect(response.ok).toBe(true);
 		expect(terminalManager.refreshTaskTerminal).toHaveBeenCalledWith(
-			expect.objectContaining({ agentId: "claude", resumeFromTrash: true }),
+			expect.objectContaining({
+				agentId: "claude",
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+			}),
 			expect.any(String),
 		);
 	});
@@ -2659,6 +2795,217 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				expect.objectContaining({ revalidateExistingMainSessionHandoverTargetBeforeLaunch: expect.any(Function) }),
 				"stale_session_client_auto_resume",
 			);
+	});
+
+	// 2026-12-01 e4ed7：即时模式 task message 发往被看板空闲回收的主会话时先唤醒再投递；
+	// 显式 Stop 与结案都必须拦住唤醒，不能把「用户叫停」悄悄翻成「自动续跑」。
+	it.each([
+		{ label: "干净回收", explicitlyStopped: false, columnId: "in_progress", rejectionReason: null },
+		{
+			label: "显式 Stop 后",
+			explicitlyStopped: true,
+			columnId: "in_progress",
+			rejectionReason: "explicitly_stopped",
+		},
+		{ label: "已结案", explicitlyStopped: false, columnId: "trash", rejectionReason: "task_execution_prohibited" },
+	])("即时程序化消息唤醒被空闲回收的主会话：$label", async ({ explicitlyStopped, columnId, rejectionReason }) => {
+		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
+			columns: [{ id: columnId, cards: [{ id: "task-1", agentId: "claude" }] }],
+		});
+		const reclaimedSummary = createSummary({
+			agentId: "claude",
+			pid: null,
+			state: "awaiting_review",
+			reviewReason: "hook",
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+			runtimeSessionIncarnationId: "reclaimed-incarnation",
+			agentSessionRuntimeReclamationOutcome: {
+				runtimeSessionIncarnationId: "reclaimed-incarnation",
+				sessionTransport: "pty_terminal",
+				reclamationTrigger: "response_generation_grace_period_expired",
+				attemptedAt: 1,
+				completedAt: 2,
+				rootProcessExitConfirmed: true,
+				descendantProcessesExitConfirmed: true,
+				survivingDescendantPids: [],
+				usedForcefulEscalation: false,
+				releasedResources: ["pty"],
+				failureReason: null,
+				nextRetryAt: null,
+			},
+		});
+		const wokenSummary = createSummary({
+			agentId: "claude",
+			state: "awaiting_review",
+			reviewReason: "hook",
+			turnOwner: "user",
+			liveness: "live",
+			userTurnKind: "review",
+			runtimeSessionIncarnationId: "woken-incarnation",
+		});
+		let currentSummary = reclaimedSummary;
+		const terminalManager = {
+			listSummaries: () => [],
+			stopTaskSession: vi.fn(() => reclaimedSummary),
+			getSummary: vi.fn(() => currentSummary),
+			resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery: vi.fn(async () => {
+				currentSummary = wokenSummary;
+				return true;
+			}),
+			submitTaskChatInputWhenReady: vi.fn(() => currentSummary),
+		};
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+		await api.recordExplicitTaskConversationSessionStart(scope, "task-1");
+		if (explicitlyStopped) await api.stopTaskSession(scope, { taskId: "task-1" });
+
+		await api.sendTaskChatMessage(
+			scope,
+			{
+				taskId: "task-1",
+				text: "M2 交接：请继续",
+				source: "m2-d099a-wsb-handoff",
+				idempotencyKey: "m2-handoff-1",
+				promptSha256: "abc123",
+			},
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+		);
+
+		if (rejectionReason === null) {
+			// 第三个参数是启动前复核回调（显式 Stop / 执行资格），见「程序化唤醒准备期间到达的显式 Stop 取消本次启动」。
+			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).toHaveBeenCalledWith(
+				"task-1",
+				"programmatic_task_message_delivery_wake",
+				expect.any(Function),
+			);
+			// 唤醒先于投递：送进去的是新活体。
+			expect(
+				terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery.mock.invocationCallOrder[0],
+			).toBeLessThan(terminalManager.submitTaskChatInputWhenReady.mock.invocationCallOrder[0] ?? 0);
+		} else {
+			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).not.toHaveBeenCalled();
+			expect(await api.wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery(scope, "task-1")).toEqual({
+				outcome: "ineligible",
+				reason: rejectionReason,
+			});
+		}
+	});
+
+	// 2026-12-01 RVF：唤醒在 closure 锁内核过 Stop 之后、进程启动之前，用户按了 Stop——启动前回调必须拦下。
+	it("程序化唤醒准备期间到达的显式 Stop 取消本次启动", async () => {
+		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
+			columns: [{ id: "in_progress", cards: [{ id: "task-1", agentId: "claude" }] }],
+		});
+		const reclaimedSummary = createSummary({
+			agentId: "claude",
+			pid: null,
+			state: "awaiting_review",
+			reviewReason: "hook",
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+			runtimeSessionIncarnationId: "reclaimed-incarnation",
+			agentSessionRuntimeReclamationOutcome: {
+				runtimeSessionIncarnationId: "reclaimed-incarnation",
+				sessionTransport: "pty_terminal",
+				reclamationTrigger: "response_generation_grace_period_expired",
+				attemptedAt: 1,
+				completedAt: 2,
+				rootProcessExitConfirmed: true,
+				descendantProcessesExitConfirmed: true,
+				survivingDescendantPids: [],
+				usedForcefulEscalation: false,
+				releasedResources: ["pty"],
+				failureReason: null,
+				nextRetryAt: null,
+			},
+		});
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+		let api: ReturnType<typeof createTestRuntimeApi> | null = null;
+		const terminalManager = {
+			listSummaries: () => [],
+			stopTaskSession: vi.fn(() => reclaimedSummary),
+			getSummary: vi.fn(() => reclaimedSummary),
+			resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery: vi.fn(
+				async (
+					_taskId: string,
+					_wakeCause: string,
+					beforeAgentProcessLaunch?: (summary: RuntimeTaskSessionSummary) => Promise<void>,
+				) => {
+					await api?.stopTaskSession(scope, { taskId: "task-1" });
+					await beforeAgentProcessLaunch?.(reclaimedSummary);
+					return true;
+				},
+			),
+		};
+		api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		await api.recordExplicitTaskConversationSessionStart(scope, "task-1");
+
+		expect(await api.wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery(scope, "task-1")).toEqual({
+			outcome: "ineligible",
+			reason: "explicitly_stopped",
+		});
+		expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).toHaveBeenCalledWith(
+			"task-1",
+			"programmatic_task_message_delivery_wake",
+			expect.any(Function),
+		);
+	});
+
+	// 服务端内部的回收唤醒经 startTaskSession 启动（durable 回退）时不声明来源：按成因归因，程序化唤醒
+	// 不得落成会清自动重启熔断计数的 external_entry_point。
+	it.each([
+		{
+			resumptionCause: "programmatic_task_message_delivery_wake" as const,
+			expectedOrigin: "resume_reclaimed_task_session_for_programmatic_message_delivery",
+		},
+		{
+			resumptionCause: "pending_user_decision_answer_delivery_wake" as const,
+			expectedOrigin: "resume_reclaimed_task_session_for_pending_user_decision_answer_delivery",
+		},
+		{ resumptionCause: "durable_task_conversation_session_resume" as const, expectedOrigin: "external_entry_point" },
+	])("未声明来源的续跑按成因 $resumptionCause 归因为 $expectedOrigin", async ({ resumptionCause, expectedOrigin }) => {
+		taskWorktreeMocks.resolveTaskCwd.mockResolvedValue("/tmp/existing-worktree");
+		const terminalManager = {
+			startTaskSession: vi.fn(async () => createSummary()),
+			getSummary: vi.fn(() => null),
+			applyTurnCheckpoint: vi.fn(),
+		};
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+
+		const response = await api.startTaskSession(
+			{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
+			{ taskId: "task-1", baseRef: "main", prompt: "", priorAgentConversationResumption: { resumptionCause } },
+		);
+
+		expect(response.ok).toBe(true);
+		expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
+			expect.objectContaining({ priorAgentConversationResumption: { resumptionCause } }),
+			expectedOrigin,
+		);
 	});
 
 	it.each([
@@ -2928,7 +3275,7 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 				cwd: "/tmp/existing-worktree",
 				// 只读约束靠这份 metadata 传下去；丢了就等于重启一次侧问会话它就能写文件了。
 				taskConversationSessionMetadata: metadata,
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			}),
 			expect.any(String),
 		);
@@ -3011,7 +3358,13 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 
 		await api.startTaskSession(
 			{ workspaceId: "workspace-1", workspacePath: "/tmp/repo" },
-			{ taskId: "task-1", baseRef: "main", agentId: "claude", prompt: "", resumeFromTrash: true },
+			{
+				taskId: "task-1",
+				baseRef: "main",
+				agentId: "claude",
+				prompt: "",
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+			},
 		);
 
 		expect(persistedAgentTranscriptModelProbeMocks.probeByAgentNativeConversationSessionId).toHaveBeenCalledWith(
@@ -3963,7 +4316,7 @@ describe("createRuntimeApi resumed claude session model", () => {
 		// 转录只记裸 id，故启动 id 必须补回 1M 变体，否则恢复会静默从 1M 掉到 200k。
 		expect(terminalManager.refreshTaskTerminal).toHaveBeenCalledWith(
 			expect.objectContaining({
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 				terminalAgentModelOverrideSettings: { agentId: "claude", modelId: "claude-opus-5[1m]" },
 			}),
 			expect.any(String),
@@ -4070,7 +4423,7 @@ describe("createRuntimeApi resumed claude session model", () => {
 				taskId: RESUMED_TASK_ID,
 				baseRef: "main",
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 				terminalAgentModelOverrideSettings: { agentId: "claude", modelId: "claude-fable-5" },
 			},
 		);
@@ -4078,7 +4431,7 @@ describe("createRuntimeApi resumed claude session model", () => {
 		expect(response.ok).toBe(true);
 		expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
 			expect.objectContaining({
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 				terminalAgentModelOverrideSettings: { agentId: "claude", modelId: "claude-opus-5[1m]" },
 			}),
 			expect.any(String),
@@ -4238,7 +4591,9 @@ describe("createRuntimeApi switchAgentSessionTransport", () => {
 		expect(response.ok).toBe(true);
 		// 新会话必须以「续跑既有对话、不重投 prompt」形态起来，否则会凭空多一轮。
 		expect(terminalManager.startTaskSession).toHaveBeenCalledWith(
-			expect.objectContaining({ resumePriorAgentConversationWithoutResendingPrompt: true }),
+			expect.objectContaining({
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
+			}),
 			expect.any(String),
 		);
 	});

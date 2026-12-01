@@ -1515,9 +1515,14 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 								: latestBeforeStart.codexReasoningEffortOverride,
 							terminalAgentModelOverrideSettings:
 								metadata.taskConversationSessionLaunchSettings?.terminalAgentModelOverrideSettings,
-							resumePriorAgentConversationWithoutResendingPrompt:
-								target?.agentNativeConversationSessionIdentity?.sourceAgentId ===
-								resolveTaskMainSessionHandoverTargetAgentId(record.destination),
+							...(target?.agentNativeConversationSessionIdentity?.sourceAgentId ===
+							resolveTaskMainSessionHandoverTargetAgentId(record.destination)
+								? {
+										priorAgentConversationResumption: {
+											resumptionCause: "main_session_handover_existing_target_resume" as const,
+										},
+									}
+								: {}),
 							startInPlanMode: isTaskMainSessionHandoverExistingTarget(record.destination)
 								? metadata.taskConversationSessionLaunchSettings?.startInPlanMode
 								: resolveTaskMainSessionHandoverTargetAgentId(record.destination) !== "codex",

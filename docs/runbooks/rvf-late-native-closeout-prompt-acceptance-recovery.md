@@ -10,7 +10,7 @@
 
 原生请求未确认这一类还必须关联原发送 client ID：优先核验 `codex_native_prompt_delivery_operation` 的 workspace、会话、目录、正文摘要和实际发送意图；operation 缺失时，使用绑定相同 task/token/run/handoff/幂等键的 `nativeCompactionAwareConfirmation`。原生 item ID 可由服务端重新分配，此时必须由同次提交响应返回的非前驱回合建立关联。压缩 hook 的回合、缓存 `native_accepted`、历史接受缓存及 `currentExecutionQualification` 均不能独立放行；矛盾返回 `native_submission_binding_mismatch`，缺发送身份返回 `native_submission_identity_not_proven`，保持 unknown 并等待证据恢复。
 
-精确正文、唯一原生消息、事件时 Skill 引用与展开、本代完整活动分支仍须全部通过。只有历史证据且进程已退出时，可在原 Stop、身份和输入门禁下有界恢复同一原生会话，使用空 prompt 和 `resumePriorAgentConversationWithoutResendingPrompt=true`；这一步不签发 receipt、不 fork、不 rewind。存活进程端点暂不可用时保持等待，端点恢复后才完整重验。
+精确正文、唯一原生消息、事件时 Skill 引用与展开、本代完整活动分支仍须全部通过。只有历史证据且进程已退出时，可在原 Stop、身份和输入门禁下有界恢复同一原生会话，使用空 prompt 和 `priorAgentConversationResumption`（旧字段 `resumePriorAgentConversationWithoutResendingPrompt=true` 仍在契约边界归一化为成因 `legacy_resume_without_resending_prompt`）；这一步不签发 receipt、不 fork、不 rewind。存活进程端点暂不可用时保持等待，端点恢复后才完整重验。
 
 `automaticRecoveryProgress` 持久保存核验、历史接受观察及同会话恢复的独立预算：同证据失败或启动尝试最多三次、间隔至少 15 秒，service 重建不刷新。严格历史接受观察成功后清空该观察的失败计数，待答或排队门禁解除后自动重新核验。接受核验指纹包含原发送身份与失败快照、转录、handoff、端点代际及历史 Skill 材料可用性；启动预算使用独立指纹，忽略自身启动产生的代际、startedAt、端点、转录增长及实际展开快照，保留原绑定、失败快照、handoff、启动配置及历史 Skill 材料等外部恢复条件。控制面失败耗尽后每 60 秒只探测原端点及失败的历史分页能力；能力从不可用恢复后建立新的能力证据代际，再重开完整核验。不会因扫描次数或机器重启重发原正文。
 
