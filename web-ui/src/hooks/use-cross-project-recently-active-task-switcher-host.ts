@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
-import type { CrossProjectRecentlyActiveTaskSwitcherSectionsModel } from "@/hooks/use-cross-project-recently-active-task-switcher-sections";
 import type { PendingCrossProjectTaskOpen } from "@/hooks/use-cross-project-task-open-in-project";
+import type { ViewingSystemModel } from "@/hooks/use-viewing-system-model";
 import type { RuntimeAgentId, RuntimeNotificationFeedEntry, RuntimeProjectSummary } from "@/runtime/types";
 
 /**
@@ -11,7 +11,8 @@ import type { RuntimeAgentId, RuntimeNotificationFeedEntry, RuntimeProjectSummar
 export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 	defaultAgentId,
 	otherProjectTaskCardActionHandlers,
-	crossProjectTaskSwitcherSectionsModel,
+	viewingSystemModel,
+	currentProjectTaskCardsForRowExpansion,
 	projects,
 	notificationLogByWorkspaceId,
 	currentProjectId,
@@ -28,7 +29,8 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 }: {
 	defaultAgentId?: RuntimeAgentId | null;
 	otherProjectTaskCardActionHandlers?: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["otherProjectTaskCardActionHandlers"];
-	crossProjectTaskSwitcherSectionsModel: CrossProjectRecentlyActiveTaskSwitcherSectionsModel;
+	viewingSystemModel: ViewingSystemModel;
+	currentProjectTaskCardsForRowExpansion: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["currentProjectTaskCardsForRowExpansion"];
 	projects: RuntimeProjectSummary[];
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
 	currentProjectId: string | null;
@@ -51,7 +53,8 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 		() => ({
 			defaultAgentId,
 			otherProjectTaskCardActionHandlers,
-			crossProjectTaskSwitcherSectionsModel,
+			viewingSystemModel,
+			currentProjectTaskCardsForRowExpansion,
 			projects,
 			notificationLogByWorkspaceId,
 			currentProjectId,
@@ -72,7 +75,8 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 		[
 			defaultAgentId,
 			otherProjectTaskCardActionHandlers,
-			crossProjectTaskSwitcherSectionsModel,
+			viewingSystemModel,
+			currentProjectTaskCardsForRowExpansion,
 			currentProjectId,
 			isBoardScopeAllProjectsSelected,
 			notificationLogByWorkspaceId,

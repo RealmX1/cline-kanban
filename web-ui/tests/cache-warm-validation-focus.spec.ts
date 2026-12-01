@@ -1,4 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
+import { taskCardActionToolbar } from "./task-card-action-toolbar-browser-locators";
 
 const panelSelector = '[data-testid="cross-project-recently-active-task-switcher-panel"]';
 const focusedCardSelector = '[data-cross-project-focused-task-scroll-anchor="project-a:warm-current"]';
@@ -26,14 +27,15 @@ test.beforeEach(async ({ page }) => {
 });
 test.afterEach(() => expect(pageErrors).toEqual([]));
 
-async function openScenario(page: Page, scenario: string) {
+// viewQuery：grouping=stage|action、scope=single|all（缺省 Action + 所有项目）。
+async function openScenario(page: Page, scenario: string, viewQuery = "") {
 	await page.route("**/isolated-cache-warm-validation-focus?*", (route) =>
 		route.fulfill({
 			contentType: "text/html",
 			body: "<!doctype html><html><head></head><body></body></html>",
 		}),
 	);
-	await page.goto(`/isolated-cache-warm-validation-focus?scenario=${scenario}`);
+	await page.goto(`/isolated-cache-warm-validation-focus?scenario=${scenario}${viewQuery ? `&${viewQuery}` : ""}`);
 	await page.addScriptTag({
 		type: "module",
 		content:
@@ -41,10 +43,19 @@ async function openScenario(page: Page, scenario: string) {
 	});
 	await page.addScriptTag({ type: "module", url: "/tests/cache-warm-validation-focus-browser-harness.tsx" });
 	await expect(page.getByLabel("当前焦点")).toHaveText("project-a:warm-current");
+	await expect(moveFocusedCardToValidationButton(page)).resolves.toBeTruthy();
+}
+
+// 卡片动作工具栏挂在 body 上的浮层里（不被列裁切），按卡片占位的 aria-owns 找回。
+async function moveFocusedCardToValidationButton(page: Page) {
 	await page.locator(focusedCardSelector).hover();
-	await expect(
-		page.locator(focusedCardSelector).getByRole("button", { name: "Move task to validation", exact: true }),
-	).toBeVisible();
+	const fullTaskCard = page.locator(focusedCardSelector).getByTestId("cross-project-task-switcher-full-task-card");
+	const button = (await taskCardActionToolbar(fullTaskCard)).getByRole("button", {
+		name: "Move task to validation",
+		exact: true,
+	});
+	await expect(button).toBeVisible();
+	return button;
 }
 
 async function interceptValidationMove(page: Page, outcome: "success" | "failure" = "success") {
@@ -115,16 +126,32 @@ for (const [scenario, expected] of [
 	test(`实际卡片按钮按 Cache warm 接续：${scenario}`, async ({ page }) => {
 		await openScenario(page, scenario);
 		const move = await interceptValidationMove(page);
-		await page
-			.locator(focusedCardSelector)
-			.getByRole("button", { name: "Move task to validation", exact: true })
-			.click();
+		await (await moveFocusedCardToValidationButton(page)).click();
 		await move.requestStarted;
 		await expect(page.getByLabel("当前焦点")).toHaveText("project-a:warm-current");
 		// 模拟真实广播先到：原任务退出 Cache warm 后仍须使用操作前捕获的邻项。
 		await page.evaluate(() => window.dispatchEvent(new Event("isolated-validation-move-broadcast")));
 		move.releaseResponse();
 		await expect(page.getByLabel("当前焦点")).toHaveText(expected);
+	});
+}
+
+// Stage 分组 + 单项目范围：同一条「同分区邻项」规则落在 Review 阶段（列内下一张），不跳到 Cache warm 的邻项，
+// 也不跳到范围外项目里的任务。
+for (const scenario of ["same-project", "cross-project"]) {
+	test(`Stage 分组 + 单项目范围按 Review 阶段接续：${scenario}`, async ({ page }) => {
+		await openScenario(page, scenario, "grouping=stage&scope=single");
+		await expect(page.locator(focusedCardSelector)).toHaveAttribute(
+			"data-cross-project-task-switcher-section",
+			"review",
+		);
+		await expect(page.locator('[data-cross-project-task-switcher-workspace-id="project-b"]')).toHaveCount(0);
+		const move = await interceptValidationMove(page);
+		await (await moveFocusedCardToValidationButton(page)).click();
+		await move.requestStarted;
+		await page.evaluate(() => window.dispatchEvent(new Event("isolated-validation-move-broadcast")));
+		move.releaseResponse();
+		await expect(page.getByLabel("当前焦点")).toHaveText("project-a:recent-0");
 	});
 }
 
@@ -137,7 +164,9 @@ test("Sticky 副本使用同一套接续逻辑", async ({ page }) => {
 	const sticky = page.locator("[data-cross-project-focused-task-sticky-edge]");
 	await expect(sticky).toHaveCount(1);
 	await sticky.hover();
-	await sticky.getByRole("button", { name: "Move task to validation", exact: true }).click();
+	await (await taskCardActionToolbar(sticky.getByTestId("cross-project-task-switcher-full-task-card")))
+		.getByRole("button", { name: "Move task to validation", exact: true })
+		.click();
 	await move.requestStarted;
 	move.releaseResponse();
 	await expect(page.getByLabel("当前焦点")).toHaveText("project-a:warm-next");
@@ -146,10 +175,7 @@ test("Sticky 副本使用同一套接续逻辑", async ({ page }) => {
 test("移列失败不跳转", async ({ page }) => {
 	await openScenario(page, "same-project");
 	const move = await interceptValidationMove(page, "failure");
-	await page
-		.locator(focusedCardSelector)
-		.getByRole("button", { name: "Move task to validation", exact: true })
-		.click();
+	await (await moveFocusedCardToValidationButton(page)).click();
 	await move.requestStarted;
 	const response = page.waitForResponse((value) => value.request().method() === "POST");
 	move.releaseResponse();
@@ -160,10 +186,7 @@ test("移列失败不跳转", async ({ page }) => {
 test("等待服务端时手动切走，成功响应不抢焦点", async ({ page }) => {
 	await openScenario(page, "same-project");
 	const move = await interceptValidationMove(page);
-	await page
-		.locator(focusedCardSelector)
-		.getByRole("button", { name: "Move task to validation", exact: true })
-		.click();
+	await (await moveFocusedCardToValidationButton(page)).click();
 	await move.requestStarted;
 	await page.getByRole("button", { name: "手动切走", exact: true }).click();
 	const response = page.waitForResponse((value) => value.request().method() === "POST");

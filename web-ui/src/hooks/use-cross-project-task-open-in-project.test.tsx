@@ -38,6 +38,7 @@ function taskReadResponse(taskId: string, columnId: BoardColumnId = "review", cr
 }
 
 interface HarnessProps {
+	isTaskCardShownOnlyAsMovedOutToPeerInstance?: (workspaceId: string, card: BoardCard) => boolean;
 	board: BoardData;
 	currentProjectId: string | null;
 	projectIdOwningHydratedBoard: string | null;
@@ -71,6 +72,7 @@ function Harness(props: HarnessProps): null {
 		},
 		openBacklogTaskEditor,
 		floatingFormWindowHost: props.floatingFormWindowHost,
+		isTaskCardShownOnlyAsMovedOutToPeerInstance: props.isTaskCardShownOnlyAsMovedOutToPeerInstance,
 	});
 	return null;
 }
@@ -131,6 +133,78 @@ describe("useCrossProjectTaskOpenInProject", () => {
 		},
 	);
 
+	it("已迁出的 Backlog 墓碑卡（只读）打开详情而不是编辑器：当前项目与跨项目预读都一样", async () => {
+		// 回归（RVF 复审）：行点击与 Alt+↑/↓ 都把墓碑卡当详情目标，但打开入口曾按普通 Backlog 卡开编辑器。
+		const movedOutTransfer = {
+			role: "releasing_to_peer_instance",
+			claimId: "22222222-2222-4222-8222-222222222222",
+			claimingPeerInstance: { persistentKanbanInstanceId: "m2instance01", displayName: "M2", grantId: "g" },
+			phase: "released",
+			busyStrategy: "wait_until_ready",
+			requestedAtEpochMs: 1,
+			lastChangedAtEpochMs: 1,
+		} as const;
+		const board = makeBoard({ review: ["a-review"] });
+		board.columns[0]?.cards.push({ ...makeCard("moved-out"), taskPeerInstanceOwnershipTransfer: movedOutTransfer });
+		render({ board });
+		await act(async () => latest?.handleOpenTaskInProject("project-a", "moved-out"));
+		expect(openBacklogTaskEditor).not.toHaveBeenCalled();
+		expect(setSelectedTaskId).toHaveBeenCalledWith("moved-out");
+
+		readTaskCardMock.mockImplementation((_workspaceId: string, taskId: string) => {
+			const response = taskReadResponse(taskId, "backlog");
+			return Promise.resolve({
+				...response,
+				taskCardSnapshot: {
+					...response.taskCardSnapshot,
+					taskCard: { ...response.taskCardSnapshot.taskCard, taskPeerInstanceOwnershipTransfer: movedOutTransfer },
+				},
+			});
+		});
+		await act(async () => latest?.handleOpenTaskInProject("project-b", "moved-out-elsewhere"));
+		expect(openBacklogTaskEditor).not.toHaveBeenCalled();
+	});
+
+	it("只读详情意图：整板上还不是 released 的 Backlog 卡（由接续卡推断已迁出）也打开详情，不开编辑器", async () => {
+		render({ board: makeBoard({ review: ["a-review"], backlog: ["inferred-source"] }) });
+		await act(async () =>
+			latest?.handleOpenTaskInProject("project-a", "inferred-source", 0, "read_only_task_detail"),
+		);
+		expect(openBacklogTaskEditor).not.toHaveBeenCalled();
+		expect(setSelectedTaskId).toHaveBeenCalledWith("inferred-source");
+		// 跨项目：在途落定后同样选中详情。
+		await act(async () => latest?.handleOpenTaskInProject("project-b", "remote-source", 0, "read_only_task_detail"));
+		render({ currentProjectId: "project-b", board: makeBoard({ backlog: ["remote-source"] }) });
+		expect(openBacklogTaskEditor).not.toHaveBeenCalled();
+		expect(setSelectedTaskId).toHaveBeenCalledWith("remote-source");
+	});
+
+	it("由接续卡推断已迁出的来源卡：不带意图的入口（访问历史、搜索）也打开只读详情并回报已打开", async () => {
+		// 回归（RVF 第二轮复审）：只有从「已迁出」分区点行才带只读意图；访问历史重新打开时整板仍是旧快照、
+		// 卡上还没写 released，曾弹出 Backlog 编辑器。
+		const isTaskCardShownOnlyAsMovedOutToPeerInstance = (workspaceId: string, card: BoardCard) =>
+			workspaceId === "project-a" && card.id === "inferred-source";
+		const board = makeBoard({ review: ["a-review"], backlog: ["inferred-source"] });
+		render({ board, selectedTaskId: null, isDetailViewOpen: false, isTaskCardShownOnlyAsMovedOutToPeerInstance });
+		let outcome: unknown;
+		act(() => {
+			void latest?.openTaskInProjectWithResult("project-a", "inferred-source", 0).then((result) => {
+				outcome = result;
+			});
+		});
+		await act(async () => {});
+		expect(openBacklogTaskEditor).not.toHaveBeenCalled();
+		expect(setSelectedTaskId).toHaveBeenCalledWith("inferred-source");
+		render({
+			board,
+			selectedTaskId: "inferred-source",
+			isDetailViewOpen: true,
+			isTaskCardShownOnlyAsMovedOutToPeerInstance,
+		});
+		await act(async () => {});
+		expect(outcome).toMatchObject({ outcome: "opened" });
+	});
+
 	it("启动详情拒绝打开删除后重建的同 ID 卡片", async () => {
 		render({ board: makeBoard({ backlog: ["new-startup"] }) });
 		await act(async () => latest?.handleOpenTaskInProject("project-a", "new-startup", 42, "agent_startup_detail"));
@@ -170,6 +244,35 @@ describe("useCrossProjectTaskOpenInProject", () => {
 		await act(async () => {});
 		expect(outcome).toMatchObject({ outcome: "cancelled" });
 	});
+	it("可等待的打开：已迁出的 Backlog 墓碑卡选中详情即回报已打开（它不开编辑器）", async () => {
+		// 回归（RVF 第二轮）：完成判据只认「不在 Backlog 或已搁置」，打开墓碑卡详情后一直等到 30 秒超时报失败。
+		const board = makeBoard({ review: ["a-review"] });
+		board.columns[0]?.cards.push({
+			...makeCard("moved-out"),
+			taskPeerInstanceOwnershipTransfer: {
+				role: "releasing_to_peer_instance",
+				claimId: "22222222-2222-4222-8222-222222222222",
+				claimingPeerInstance: { persistentKanbanInstanceId: "m2instance01", displayName: "M2", grantId: "g" },
+				phase: "released",
+				busyStrategy: "wait_until_ready",
+				requestedAtEpochMs: 1,
+				lastChangedAtEpochMs: 1,
+			},
+		});
+		render({ board, selectedTaskId: null, isDetailViewOpen: false });
+		let outcome: unknown;
+		act(() => {
+			void latest?.openTaskInProjectWithResult("project-a", "moved-out", 0).then((result) => {
+				outcome = result;
+			});
+		});
+		await act(async () => {});
+		expect(openBacklogTaskEditor).not.toHaveBeenCalled();
+		render({ board, selectedTaskId: "moved-out", isDetailViewOpen: true });
+		await act(async () => {});
+		expect(outcome).toMatchObject({ outcome: "opened" });
+	});
+
 	it("迁移别名匹配到原编辑窗时复用该窗，并以原项目的显示回报结束等待", async () => {
 		let revealListener:
 			| ((ownership: {

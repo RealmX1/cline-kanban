@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { BoardCard } from "@/components/board-card";
+import { TaskCardBody } from "@/components/task-card-body";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeTaskConversationSessionActivityObservation, RuntimeTaskSessionSummary } from "@/runtime/types";
 import type { BoardCard as BoardCardModel, BoardColumnId } from "@/types";
@@ -14,23 +14,6 @@ import type { BoardCard as BoardCardModel, BoardColumnId } from "@/types";
 //
 // 断言走 data-* 锚点而非文本包含：卡片头部同时渲染 Clock（自创建至今），三段读数混在一起做
 // textContent 断言极易互相掩盖（"2h" 也是 "12h" 的子串）。
-
-vi.mock("@hello-pangea/dnd", () => ({
-	Draggable: ({
-		children,
-	}: {
-		children: (
-			provided: {
-				innerRef: (element: HTMLDivElement | null) => void;
-				draggableProps: object;
-				dragHandleProps: object;
-			},
-			snapshot: { isDragging: boolean },
-		) => ReactNode;
-	}): React.ReactElement => (
-		<>{children({ innerRef: () => {}, draggableProps: {}, dragHandleProps: {} }, { isDragging: false })}</>
-	),
-}));
 
 vi.mock("@/stores/workspace-metadata-store", () => ({
 	useTaskWorkspaceSnapshotValue: () => undefined,
@@ -90,9 +73,9 @@ function renderCard(
 ): HTMLDivElement {
 	act(() =>
 		root.render(
-			<BoardCard
+			<TaskCardBody
+				renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
 				card={createCard()}
-				index={0}
 				columnId="review"
 				sessionSummary={sessionSummary}
 				taskConversationSessionActivityObservations={taskConversationSessionActivityObservations}
@@ -138,9 +121,9 @@ describe("卡片创建时间药丸", () => {
 	function renderCreationTimeCard(columnId: BoardColumnId, sessionSummary?: RuntimeTaskSessionSummary) {
 		act(() =>
 			root.render(
-				<BoardCard
+				<TaskCardBody
+					renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
 					card={createCard({ createdAt, updatedAt: NOW, taskDescriptionLastUpdatedAt: NOW - TWO_HOURS_MS })}
-					index={0}
 					columnId={columnId}
 					sessionSummary={sessionSummary}
 				/>,
@@ -436,7 +419,15 @@ describe("Backlog 卡片的 Description 最后更新药丸", () => {
 			taskDescriptionLastUpdatedAt?: number;
 		},
 	): HTMLDivElement {
-		act(() => root.render(<BoardCard card={{ ...createCard(), ...cardOverrides }} index={0} columnId="backlog" />));
+		act(() =>
+			root.render(
+				<TaskCardBody
+					renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
+					card={{ ...createCard(), ...cardOverrides }}
+					columnId="backlog"
+				/>,
+			),
+		);
 		return container;
 	}
 

@@ -74,7 +74,6 @@ describe("useAppHotkeys", () => {
 					handleOpenSettings={handleOpenSettings}
 					handleToggleGitHistory={handleToggleGitHistory}
 					handleCloseGitHistory={() => {}}
-					onRequestStartAllReadyBacklogTasks={() => {}}
 					handleToggleBetweenBoardScopeAndFocusedTaskProjectScope={null}
 				/>,
 			);
@@ -121,7 +120,6 @@ describe("useAppHotkeys", () => {
 					handleOpenSettings={() => {}}
 					handleToggleGitHistory={() => {}}
 					handleCloseGitHistory={handleCloseGitHistory}
-					onRequestStartAllReadyBacklogTasks={() => {}}
 					handleToggleBetweenBoardScopeAndFocusedTaskProjectScope={null}
 				/>,
 			);
@@ -140,9 +138,7 @@ describe("useAppHotkeys", () => {
 		expect(handleCloseGitHistory).toHaveBeenCalledTimes(1);
 	});
 
-	it("使用平台启动全部快捷键，原 Mod+B 不再启动任务", async () => {
-		const onRequestStartAllReadyBacklogTasks = vi.fn();
-
+	it("⌘⇧B（启动全部 Backlog）已退役：不再拦截，也不注册 mod+b", async () => {
 		await act(async () => {
 			root.render(
 				<HookHarness
@@ -161,13 +157,12 @@ describe("useAppHotkeys", () => {
 					handleOpenSettings={() => {}}
 					handleToggleGitHistory={() => {}}
 					handleCloseGitHistory={() => {}}
-					onRequestStartAllReadyBacklogTasks={onRequestStartAllReadyBacklogTasks}
 					handleToggleBetweenBoardScopeAndFocusedTaskProjectScope={null}
 				/>,
 			);
 		});
 
-		const startAllEvent = new KeyboardEvent("keydown", {
+		const retiredStartAllEvent = new KeyboardEvent("keydown", {
 			code: "KeyB",
 			metaKey: scopeToggleHotkeyTestEnvironment.isMacPlatform,
 			ctrlKey: !scopeToggleHotkeyTestEnvironment.isMacPlatform,
@@ -176,11 +171,10 @@ describe("useAppHotkeys", () => {
 			cancelable: true,
 		});
 		act(() => {
-			document.body.dispatchEvent(startAllEvent);
+			document.body.dispatchEvent(retiredStartAllEvent);
 		});
-		expect(startAllEvent.defaultPrevented).toBe(true);
+		expect(retiredStartAllEvent.defaultPrevented).toBe(false);
 		expect(mockUseHotkeys.mock.calls.some(([shortcut]) => shortcut === "mod+b")).toBe(false);
-		expect(onRequestStartAllReadyBacklogTasks).toHaveBeenCalledTimes(1);
 	});
 
 	it("does not open create task on C when create-task shortcut is disabled", async () => {
@@ -204,7 +198,6 @@ describe("useAppHotkeys", () => {
 					handleOpenSettings={() => {}}
 					handleToggleGitHistory={() => {}}
 					handleCloseGitHistory={() => {}}
-					onRequestStartAllReadyBacklogTasks={() => {}}
 					handleToggleBetweenBoardScopeAndFocusedTaskProjectScope={null}
 				/>,
 			);
@@ -244,7 +237,6 @@ describe("useAppHotkeys", () => {
 					handleOpenSettings={() => {}}
 					handleToggleGitHistory={() => {}}
 					handleCloseGitHistory={() => {}}
-					onRequestStartAllReadyBacklogTasks={() => {}}
 					handleToggleBetweenBoardScopeAndFocusedTaskProjectScope={null}
 				/>,
 			);
@@ -284,7 +276,6 @@ describe("useAppHotkeys", () => {
 					handleOpenSettings={() => {}}
 					handleToggleGitHistory={() => {}}
 					handleCloseGitHistory={() => {}}
-					onRequestStartAllReadyBacklogTasks={() => {}}
 					handleToggleBetweenBoardScopeAndFocusedTaskProjectScope={null}
 				/>,
 			);
@@ -327,7 +318,6 @@ describe("useAppHotkeys", () => {
 						handleOpenSettings={() => {}}
 						handleToggleGitHistory={() => {}}
 						handleCloseGitHistory={() => {}}
-						onRequestStartAllReadyBacklogTasks={() => {}}
 						handleToggleBetweenBoardScopeAndFocusedTaskProjectScope={handler}
 					/>,
 				);

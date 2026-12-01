@@ -4,7 +4,8 @@ const recentRowSelector =
 	'[data-cross-project-task-switcher-section="remaining"][data-cross-project-task-switcher-task-id]';
 let terminalInputBytes: string[];
 let pageErrors: string[];
-test.beforeEach(async ({ page }) => {
+// query：grouping=stage|action、scope=single|all（缺省 Action + 所有项目）。
+async function openHarness(page: Page, query = "") {
 	terminalInputBytes = [];
 	pageErrors = [];
 	page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -19,13 +20,13 @@ test.beforeEach(async ({ page }) => {
 				if (typeof message === "string") terminalInputBytes.push(message);
 			});
 	});
-	await page.route("**/isolated-all-projects-task-navigation", (route) =>
+	await page.route("**/isolated-all-projects-task-navigation*", (route) =>
 		route.fulfill({
 			contentType: "text/html",
 			body: "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body></body></html>",
 		}),
 	);
-	await page.goto("/isolated-all-projects-task-navigation");
+	await page.goto(`/isolated-all-projects-task-navigation${query ? `?${query}` : ""}`);
 	await page.addScriptTag({
 		type: "module",
 		content:
@@ -37,7 +38,7 @@ test.beforeEach(async ({ page }) => {
 	});
 	await expect(page.locator(".kb-terminal-container .xterm-screen")).toBeVisible();
 	await expect(page.getByLabel("当前焦点任务")).toHaveText("a:same");
-});
+}
 test.afterEach(async ({ page }) => {
 	await page.keyboard.up("Alt");
 	expect(pageErrors).toEqual([]);
@@ -55,12 +56,12 @@ async function readRecentOrder(page: Page) {
 }
 
 test("真实终端焦点下跨项目同号任务各切换一次，在途连续切换保持正确游标", async ({ page }) => {
+	await openHarness(page);
 	await page.locator(".kb-terminal-container .xterm-helper-textarea").focus();
 	await page.keyboard.down("Alt");
 	await page.keyboard.press("ArrowDown");
 	await expect(page.getByLabel("当前焦点任务")).toHaveText("b:same");
 	await expect(page.getByLabel("导航调用", { exact: true })).toHaveText("b:same");
-	await expect(page.getByLabel("旧导航调用次数")).toHaveText("0");
 	await page.keyboard.press("ArrowDown");
 	await expect(page.getByLabel("当前焦点任务")).toHaveText("a:third");
 	await expect(page.getByLabel("导航调用", { exact: true })).toHaveText("b:same,a:third");
@@ -68,6 +69,7 @@ test("真实终端焦点下跨项目同号任务各切换一次，在途连续�
 });
 
 test("输入框连续切换与跨项目重挂载保持显示顺序，松开 Option 后恢复打开时间排序", async ({ page }) => {
+	await openHarness(page);
 	await page.getByLabel("任务切换输入框").focus();
 	await page.keyboard.down("Alt");
 	await page.keyboard.press("ArrowDown");
@@ -93,12 +95,41 @@ test("输入框连续切换与跨项目重挂载保持显示顺序，松开 Opti
 	await page.screenshot({ path: test.info().outputPath("all-projects-task-navigation.png") });
 });
 
-test("切回单项目后仍使用原阶段列顺序与单一热键所有者", async ({ page }) => {
+test("切到单项目范围不改分组：Alt+↓ 只在当前项目所在的同源组里按显示顺序切换", async ({ page }) => {
+	await openHarness(page);
 	await page.getByRole("button", { name: "切换项目范围", exact: true }).click();
+	await expect(page.getByLabel("分组")).toHaveText("action_grouping");
+	await expect.poll(() => readRecentOrder(page)).toEqual(["a:same", "a:third"]);
 	await page.locator(".kb-terminal-container .xterm-helper-textarea").focus();
 	await page.keyboard.press("Alt+ArrowDown");
 	await expect(page.getByLabel("当前焦点任务")).toHaveText("a:third");
-	await expect(page.getByLabel("旧导航调用次数")).toHaveText("1");
-	await expect(page.getByLabel("导航调用", { exact: true })).toBeEmpty();
+	await expect(page.getByLabel("导航调用", { exact: true })).toHaveText("a:third");
+	expect(terminalInputBytes).toEqual([]);
+});
+
+test("Stage 分组 + 单项目范围：同一套导航按 Review 阶段的显示顺序走，仍是唯一热键所有者", async ({ page }) => {
+	await openHarness(page, "grouping=stage&scope=single");
+	await expect(page.getByLabel("分组")).toHaveText("task_stage_grouping");
+	const reviewRows = page.locator(
+		'[data-cross-project-task-switcher-section="review"][data-cross-project-task-switcher-task-id]',
+	);
+	await expect
+		.poll(() =>
+			reviewRows.evaluateAll((rows) =>
+				rows.map(
+					(row) =>
+						`${row.getAttribute("data-cross-project-task-switcher-workspace-id")}:${row.getAttribute("data-cross-project-task-switcher-task-id")}`,
+				),
+			),
+		)
+		.toEqual(["a:same", "a:third"]);
+	await expect(page.locator('[data-cross-project-task-switcher-workspace-id="b"]')).toHaveCount(0);
+	await page.locator(".kb-terminal-container .xterm-helper-textarea").focus();
+	await page.keyboard.press("Alt+ArrowDown");
+	await expect(page.getByLabel("当前焦点任务")).toHaveText("a:third");
+	await expect(page.getByLabel("导航调用", { exact: true })).toHaveText("a:third");
+	await page.keyboard.press("Alt+ArrowDown");
+	await expect(page.getByLabel("当前焦点任务")).toHaveText("a:same");
+	await expect(page.getByLabel("导航调用", { exact: true })).toHaveText("a:third,a:same");
 	expect(terminalInputBytes).toEqual([]);
 });

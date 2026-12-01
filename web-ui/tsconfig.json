@@ -58,6 +58,10 @@
       "@runtime-cross-project-recently-active-task-switcher-section-assignment": [
         "../src/core/cross-project-recently-active-task-switcher-section-assignment.ts"
       ],
+      "@runtime-viewing-system-task-section-grouping": ["../src/core/viewing-system-task-section-grouping.ts"],
+      "@runtime-cross-project-task-switcher-entry-projection": [
+        "../src/core/cross-project-task-switcher-entry-projection.ts"
+      ],
       "@runtime-agent-conversation-activity-observation": ["../src/core/agent-conversation-activity-observation.ts"],
       "@runtime-session-activity": ["../src/core/session-activity.ts"],
       "@runtime-state-stream-workspace-metadata-probe-scope-declaration": ["../src/core/runtime-state-stream-workspace-metadata-probe-scope-declaration.ts"],

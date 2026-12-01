@@ -1,5 +1,6 @@
 import { expect, type Page, test } from "@playwright/test";
 import type { DirectlyRelatedTaskPreviewEntry } from "../../src/core/work-unit-relation-read-api-contract";
+import { fulfillIsolatedRuntimeTrpcRequest, readIsolatedRuntimeTrpcRequest } from "./isolated-runtime-trpc-route";
 
 function entry(
 	taskId: string,
@@ -29,7 +30,9 @@ function entry(
 	};
 }
 
-async function openIsolatedPreview(page: Page, host = "board") {
+type RelatedTaskPreviewSourceHost = "home" | "focus" | "sticky" | "mobile";
+
+async function openIsolatedPreview(page: Page, host: RelatedTaskPreviewSourceHost = "sticky") {
 	const reads: string[] = [];
 	const taskCardSnapshotReadRequests: Array<Record<string, unknown>> = [];
 	const mutations: Array<{ procedure: string; input: Record<string, unknown> }> = [];
@@ -72,15 +75,9 @@ async function openIsolatedPreview(page: Page, host = "board") {
 	page.on("pageerror", (error) => pageErrors.push(error.message));
 	await page.route("**/api/**", async (route) => {
 		// 所有网络读写都在浏览器内截获，不访问真实 HOME 的关系账本或看板。
-		const request = route.request();
-		const url = new URL(request.url());
-		const procedures = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
-		const inputs = JSON.parse(
-			request.method() === "GET" ? (url.searchParams.get("input") ?? "{}") : (request.postData() ?? "{}"),
-		) as Record<string, Record<string, unknown>>;
-		const results = procedures.map((procedure, index) => {
-			const input = inputs[index] ?? {};
-			if (request.method() === "POST") mutations.push({ procedure, input });
+		const request = readIsolatedRuntimeTrpcRequest(route);
+		const results = request.calls.map(({ procedure, input }) => {
+			if (request.method === "POST") mutations.push({ procedure, input });
 			else reads.push(procedure);
 			let result: unknown = { tasks: [] };
 			if (procedure === "workUnit.getDirectlyRelatedTaskPreviewPage")
@@ -100,7 +97,7 @@ async function openIsolatedPreview(page: Page, host = "board") {
 					taskCardSnapshot: taskCardSnapshots.get(String(input.taskId)),
 				};
 			}
-			if (request.method() === "POST" && procedure.startsWith("taskCardAction.")) {
+			if (request.method === "POST" && procedure.startsWith("taskCardAction.")) {
 				const snapshot = taskCardSnapshots.get(String(input.taskId));
 				if (snapshot) {
 					if (procedure === "taskCardAction.updateTaskCardFieldValues") {
@@ -124,7 +121,7 @@ async function openIsolatedPreview(page: Page, host = "board") {
 				result = { deploymentGroups: [], activeDeploymentId: null };
 			return { result: { data: result } };
 		});
-		await route.fulfill({ json: results });
+		await fulfillIsolatedRuntimeTrpcRequest(route, request.isBatch, results);
 	});
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/isolated-related-task-preview*", (route) =>
@@ -140,18 +137,22 @@ async function openIsolatedPreview(page: Page, host = "board") {
 			"import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;",
 	});
 	await page.addScriptTag({ type: "module", url: "/tests/related-task-preview-browser-harness.tsx" });
-	const source =
-		host === "focus"
-			? page
-					.locator(
-						'[data-task-id="subject"]:visible, [data-task-card-render-role="focused_card_copy_under_sticky_stage_header"]:visible',
-					)
-					.first()
-			: host === "sticky"
-				? page.locator('[data-task-card-render-role="focused_card_copy_under_sticky_stage_header"]')
+	// 统一任务视图里的行先 hover 原地展开成完整卡片，来源卡就是展开后的卡体。
+	if (host === "home" || host === "focus") {
+		const row = page.locator('[data-cross-project-task-switcher-task-id="subject"]');
+		await expect(row).toBeVisible();
+		const rowBounds = (await row.boundingBox())!;
+		await page.mouse.move(rowBounds.x + 30, rowBounds.y + rowBounds.height / 2);
+	}
+	const source = page.locator(
+		`[data-task-card-render-role="${
+			host === "sticky"
+				? "focused_task_card_copy_in_cross_project_task_switcher"
 				: host === "mobile"
-					? page.locator('[data-task-card-render-role="focused_task_card_copy_in_mobile_detail_header"]')
-					: page.locator('[data-task-id="subject"]');
+					? "focused_task_card_copy_in_mobile_detail_header"
+					: "expanded_card_copy_in_cross_project_task_switcher_row"
+		}"]`,
+	);
 	await expect(source).toBeVisible();
 	await source.hover();
 	const trigger = page.locator(
@@ -162,7 +163,7 @@ async function openIsolatedPreview(page: Page, host = "board") {
 	return { reads, taskCardSnapshotReadRequests, mutations, pageErrors, trigger, source };
 }
 
-for (const host of ["board", "focus", "sticky"]) {
+for (const host of ["home", "focus", "sticky"] as const) {
 	test(`${host} 宿主悬停列表与右卡可达，预览不递归、不创建会话`, async ({ page }) => {
 		const fixture = await openIsolatedPreview(page, host);
 		expect(

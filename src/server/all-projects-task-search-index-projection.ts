@@ -4,11 +4,11 @@ import type {
 	RuntimeBoardData,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
+import { doesTaskConversationSessionBelongToCardByDeclaredOwnership } from "../core/in-progress-task-detail-projection";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import type { WorkspaceAgentConversationProgressAndOwnershipSnapshot } from "../state/workspace-agent-conversation-progress-observed-at-reader";
-import { doesTaskConversationSessionBelongToCardByDeclaredOwnership } from "./in-progress-task-detail-projection";
 
 /** 每个注册项目的原始输入：projectId + 展示名 + 已加载的 board（加载失败为 null，将被跳过）+ 各任务的对话推进时刻。 */
 export interface AllProjectsTaskSearchIndexProjectInput {

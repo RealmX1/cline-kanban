@@ -1,26 +1,33 @@
-import { DragDropContext } from "@hello-pangea/dnd";
-import { BoardColumn } from "../src/components/board-column";
-import { ColumnContextPanel } from "../src/components/detail-panels/column-context-panel";
-import { TaskPinboardStripOnKanbanBoard } from "../src/components/task-pinboard-strip-on-kanban-board";
-import { collectTasksPinnedToTaskPinboard } from "../src/state/task-pinboard-pinning";
+import { buildCrossProjectTaskSwitcherEntryKey } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard } from "../src/components/board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board";
-import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
-import { CrossProjectRecentlyActiveTaskSwitcherPanel } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-panel";
 import { PrimaryActionButtonWithAdditionalActionMenu } from "../src/components/primary-action-button-with-additional-action-menu";
 import { TaskCommentsDialogProvider } from "../src/components/task-comments-dialog-provider";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { createInitialBoardData } from "../src/data/board-data";
-import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "../src/hooks/use-cross-project-recently-active-task-switcher-sections";
 import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeProjectSummary } from "../src/runtime/types";
+import { writeCrossProjectTaskSwitcherPanelViewContinuity } from "../src/stores/cross-project-task-switcher-panel-view-continuity-store";
 import { setTaskWorkspaceSnapshot } from "../src/stores/workspace-metadata-store";
 import type { BoardCard } from "../src/types";
+import { IsolatedViewingSystemView, presetViewingSystemGroupingModeOfThisBrowserTab } from "./viewing-system-isolated-browser-host";
 import "../src/styles/globals.css";
 
+// 四个宿主是统一任务视图两个参数的取值：首页（横排列，手机宽度回落竖排）/ Focus View 左栏面板 ×
+// All projects（Action 分组，任务落在 Recent）/ 单项目（Stage 分组，任务落在 Review）。同一份行与展开代码。
+const query = new URLSearchParams(location.search);
+const viewHost = query.get("host") ?? "focus";
+const isSingleProjectHost = viewHost.startsWith("single-");
+presetViewingSystemGroupingModeOfThisBrowserTab(isSingleProjectHost ? "task_stage_grouping" : "action_grouping");
 const now = Date.now();
-const includesGroupSpacingFixtures = new URLSearchParams(location.search).has("groupSpacing");
-const includesCompleteReviewCardActions = new URLSearchParams(location.search).has("completeReviewCardActions");
+const includesGroupSpacingFixtures = query.has("groupSpacing");
+const includesCompleteReviewCardActions = query.has("completeReviewCardActions");
+// 用户此前点过「Keep expanded in list」的行：在列表里直接是完整卡片（跨重挂载的视图记忆，首页与左栏共用）。
+writeCrossProjectTaskSwitcherPanelViewContinuity({
+	crossProjectTaskSwitcherEntryKeysKeptExpandedInListAsFullTaskCardByUser: (query.get("keptExpanded") ?? "")
+		.split(",")
+		.filter(Boolean)
+		.map((taskId) => buildCrossProjectTaskSwitcherEntryKey("project-a", taskId)),
+});
 const taskCards: BoardCard[] = Array.from({ length: 35 }, (_, index) => ({
 	id: `hover-${index}`,
 	title: `悬浮任务 ${index}`,
@@ -52,12 +59,16 @@ function Harness() {
 	const [fullCardTitleSuffix, setFullCardTitleSuffix] = useState("");
 	const [actionResult, setActionResult] = useState("");
 	const [disabledMenuOpen, setDisabledMenuOpen] = useState(false);
-	const sectionsModel = useCrossProjectRecentlyActiveTaskSwitcherSections({ projects, notificationLogByWorkspaceId: {}, currentProjectId: "project-a" });
 	const board = useMemo(() => {
 		const nextBoard = createInitialBoardData();
 		nextBoard.columns.find((column) => column.id === "review")!.cards = taskCards.map((card) => ({ ...card, title: card.title + fullCardTitleSuffix }));
 		return nextBoard;
 	}, [fullCardTitleSuffix]);
+	const completeReviewCardActionHandlers = includesCompleteReviewCardActions ? {
+		onSetTaskShelvingState: (taskId: string) => setActionResult(`shelve:${taskId}`),
+		onRequestPinToTaskPinboard: (taskId: string) => setActionResult(`pin:${taskId}`),
+		onDeleteTask: (taskId: string) => setActionResult(`delete:${taskId}`),
+	} : {};
 	const currentProjectTaskCards = {
 		currentProjectDisplayedBoard: board,
 		currentProjectTaskSessions: {},
@@ -65,26 +76,18 @@ function Harness() {
 		currentProjectTaskCardActionHandlers: {
 			onMoveToValidationTask: (taskId: string) => setActionResult(`validation:${taskId}`),
 			onMoveToTrashTask: (taskId: string) => setActionResult(`done:${taskId}`),
+			...completeReviewCardActionHandlers,
 		},
 	};
-	const host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
-		crossProjectTaskSwitcherSectionsModel: sectionsModel,
-		projects, notificationLogByWorkspaceId: {}, currentProjectId: "project-a", isBoardScopeAllProjectsSelected: true,
+	const host = {
+		projects, notificationLogByWorkspaceId: {}, currentProjectId: "project-a",
 		focusedTaskInProject: null,
-		onOpenTaskInProject: (_workspaceId, taskId) => setActionResult(`open:${taskId}`),
+		onOpenTaskInProject: (_workspaceId: string, taskId: string) => setActionResult(`open:${taskId}`),
 		onRequestPinCurrentProjectTaskToTaskPinboard: () => {},
 		onUnpinCurrentProjectTaskFromTaskPinboard: () => {},
 		onEditCurrentProjectTaskPinboardPinReason: () => {},
 	};
-	const viewHost = new URLSearchParams(window.location.search).get("host");
 	const showsHomeColumns = viewHost === "home" || viewHost === "single-home";
-	const reviewColumn = board.columns.find((column) => column.id === "review")!;
-	const completeReviewCardActionHandlers = includesCompleteReviewCardActions ? {
-		onSetTaskShelvingState: (taskId: string) => setActionResult(`shelve:${taskId}`),
-		onRequestPinToTaskPinboard: (taskId: string) => setActionResult(`pin:${taskId}`),
-		onDeleteTask: (taskId: string) => setActionResult(`delete:${taskId}`),
-		onMoveToTrashTask: currentProjectTaskCards.currentProjectTaskCardActionHandlers.onMoveToTrashTask,
-	} : {};
 	const harness = (
 		<div className="flex h-screen flex-col gap-2 bg-surface-0 p-3 text-text-primary">
 			<div className="flex shrink-0 gap-4">
@@ -94,12 +97,12 @@ function Harness() {
 				<output aria-label="动作结果" className={includesCompleteReviewCardActions ? "sr-only" : undefined}>{actionResult}</output>
 			</div>
 			<div data-isolated-hover-host="" className={`flex min-h-0 flex-1 flex-col ${showsHomeColumns || includesCompleteReviewCardActions ? "w-full" : "w-[360px]"}`}>
-				{viewHost === "single-home" ? <DragDropContext onDragEnd={(result) => setActionResult(`drag:${result.draggableId}`)}>
-					<TaskPinboardStripOnKanbanBoard pinnedTasks={collectTasksPinnedToTaskPinboard(board)} taskSessions={{}} handlers={currentProjectTaskCards.currentProjectTaskCardActionHandlers} onActivateCard={() => {}} onRevealCanonicalCardInItsStage={() => {}} />
-					<div className="kb-board"><BoardColumn column={reviewColumn} taskSessions={{}} onMoveToValidationTask={currentProjectTaskCards.currentProjectTaskCardActionHandlers.onMoveToValidationTask} {...completeReviewCardActionHandlers} /></div>
-				</DragDropContext> : viewHost === "single-focus" ? <div className="flex min-h-0 flex-1 [&>div]:flex-1"><ColumnContextPanel selection={{ card: reviewColumn.cards[1]!, column: reviewColumn, allColumns: board.columns }} taskSessions={{}} onCardSelect={() => {}} onTaskDragEnd={(result) => setActionResult(`drag:${result.draggableId}`)} onMoveToValidationTask={currentProjectTaskCards.currentProjectTaskCardActionHandlers.onMoveToValidationTask} {...completeReviewCardActionHandlers} panelWidth={includesCompleteReviewCardActions ? "100%" : "360px"} /></div> : showsHomeColumns
-					? <BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard host={host} currentProjectTaskCards={currentProjectTaskCards} defaultAgentId="codex" />
-					: <CrossProjectRecentlyActiveTaskSwitcherPanel host={host} currentProjectTaskCards={currentProjectTaskCards} defaultAgentId="codex" />}
+				<IsolatedViewingSystemView
+					presentation={showsHomeColumns ? "home_page" : "focus_view_panel"}
+					selectedScope={isSingleProjectHost ? "single_project_scope" : "board_scope_all_projects"}
+					host={host}
+					currentProjectTaskCards={currentProjectTaskCards}
+				/>
 			</div>
 		</div>
 	);

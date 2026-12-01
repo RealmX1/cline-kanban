@@ -5,13 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeleteTaskDialog } from "@/components/delete-task-dialog";
 import { TaskCardBody, type TaskCardBodyRenderRole } from "@/components/task-card-body";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { clearCompactTaskRowExpansionSessionForTests } from "@/stores/compact-task-row-expansion-session";
 import type { BoardCard } from "@/types";
 import { queryTaskCardElementIncludingPortalledActionToolbars } from "../../tests/task-card-action-toolbar-dom-test-queries";
 
-// 三种 renderRole 的行为矩阵。这里钉死的是整套 Task Pinboard 的地基：同一张卡在界面上可能同时存在多份
-// DOM，而**只有** canonical 那份携带 data-task-id / data-verification-anchor。程序化拖动、依赖连线锚点
-// （后出现者覆盖先出现者）、居中滚动、sticky 几何测量、Post-Deploy Verification 高亮全都以该属性唯一为前提。
+// renderRole 的行为矩阵：同一张卡在界面上可能同时存在多份 DOM，卡体一律不输出 data-task-id /
+// data-verification-anchor（统一任务视图里任务的 DOM 身份与锚点在主行上，PDV 条目的在 wrapper 上）。
 
 const workspaceSnapshotMock = vi.hoisted(() => vi.fn());
 
@@ -37,18 +35,18 @@ let container: HTMLDivElement;
 let root: Root;
 let previousActEnvironment: boolean | undefined;
 
+// 缺省用 PDV 面板条目副本：它是现存角色里交互最完整的一份（单击进详情、双击改标题、全部动作按钮）。
+const FULLY_INTERACTIVE_RENDER_ROLE: TaskCardBodyRenderRole = "task_card_copy_in_post_deploy_verification_panel_entry";
+
 function renderCardBody(props: {
 	renderRole?: TaskCardBodyRenderRole;
 	card?: BoardCard;
-	stageDisplayNameForTaskPinboardCopy?: string;
-	onNavigateToCanonicalCardInItsStage?: () => void;
-	onEditTaskPinboardPinReason?: () => void;
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
 	onClick?: () => void;
 }): HTMLDivElement {
-	const { card = createCard(), ...rest } = props;
-	act(() => root.render(<TaskCardBody card={card} columnId="review" {...rest} />));
+	const { card = createCard(), renderRole = FULLY_INTERACTIVE_RENDER_ROLE, ...rest } = props;
+	act(() => root.render(<TaskCardBody card={card} columnId="review" renderRole={renderRole} {...rest} />));
 	return container;
 }
 
@@ -71,7 +69,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-	clearCompactTaskRowExpansionSessionForTests();
 	act(() => root.unmount());
 	vi.useRealTimers();
 	vi.restoreAllMocks();
@@ -81,141 +78,7 @@ afterEach(() => {
 });
 
 describe("TaskCardBody 的渲染角色", () => {
-	it("手机首页开始拖拽时保留按下的 DOM 节点及原生 touch 事件归属", () => {
-		const card = createCard({ createdAt: 1 });
-		const renderDraggable = (isDragging: boolean) =>
-			act(() =>
-				root.render(
-					<TaskCardBody
-						card={card}
-						columnId="backlog"
-						compactRowWithExpandableDetails
-						drag={{
-							innerRef: () => {},
-							draggableProps: {
-								"data-rfd-draggable-context-id": "mobile-test",
-								"data-rfd-draggable-id": card.id,
-							},
-							dragHandleProps: null,
-							isDragging,
-							draggableStyle: undefined,
-						}}
-					/>,
-				),
-			);
-		renderDraggable(false);
-		const pressedCardElement = cardShell(container);
-		renderDraggable(true);
-		expect(cardShell(container)).toBe(pressedCardElement);
-		expect(pressedCardElement?.isConnected).toBe(true);
-	});
-
-	it.each<TaskCardBodyRenderRole>(["canonical_card_in_its_stage_list", "pinned_card_copy_in_task_pinboard"])(
-		"手机首页的 %s 默认只显示紧凑摘要，展开操作不触发导航",
-		(renderRole) => {
-			const card = createCard({ createdAt: 1, taskDescription: "只在展开后显示的任务简介" });
-			const activateTask = vi.fn();
-			const deleteTask = vi.fn();
-			act(() =>
-				root.render(
-					<TaskCardBody
-						card={card}
-						columnId="review"
-						renderRole={renderRole}
-						compactRowWithExpandableDetails
-						workspacePath="/isolated/mobile-home"
-						onClick={activateTask}
-						onDeleteTask={deleteTask}
-					/>,
-				),
-			);
-			expect(container.querySelector("[data-task-card-secondary-metadata-row]")).not.toBeNull();
-			expect(container.querySelector("[data-task-card-title]")?.textContent).toBe(card.title);
-			expect(container.querySelector("[data-task-card-primary-actions]")?.hasAttribute("hidden")).toBe(true);
-			expect(container.querySelector("[data-task-card-expandable-details]")?.hasAttribute("hidden")).toBe(true);
-			const toggle = container.querySelector<HTMLButtonElement>('[aria-label="展开任务卡详情与操作"]')!;
-			expect(toggle).not.toBeNull();
-			expect(toggle.getAttribute("aria-expanded")).toBe("false");
-			act(() => toggle.click());
-			expect(toggle.getAttribute("aria-expanded")).toBe("true");
-			expect(container.textContent).toContain(card.taskDescription);
-			const deleteButton = container.querySelector<HTMLButtonElement>('[aria-label="Delete task permanently"]')!;
-			act(() => deleteButton.click());
-			expect(deleteTask).toHaveBeenCalledExactlyOnceWith(card.id);
-			expect(activateTask).not.toHaveBeenCalled();
-			act(() => toggle.click());
-			expect(container.querySelector("[data-task-card-primary-actions]")?.hasAttribute("hidden")).toBe(true);
-			expect(container.querySelector("[data-task-card-expandable-details]")?.hasAttribute("hidden")).toBe(true);
-			expect(container.querySelectorAll("[data-task-id]")).toHaveLength(
-				renderRole === "canonical_card_in_its_stage_list" ? 1 : 0,
-			);
-		},
-	);
-
-	it("手机首页展开状态不随普通重绘复位，也不串到其他项目、任务或新一世", () => {
-		const card = createCard({ createdAt: 1 });
-		const renderCompactRow = (workspacePath = "/isolated/project-a", taskCard = card) =>
-			act(() =>
-				root.render(
-					<TaskCardBody
-						card={taskCard}
-						columnId="review"
-						workspacePath={workspacePath}
-						compactRowWithExpandableDetails
-					/>,
-				),
-			);
-		const isExpanded = () =>
-			container.querySelector("[data-task-card-compact-row-toggle]")?.getAttribute("aria-expanded");
-		renderCompactRow();
-		act(() => container.querySelector<HTMLButtonElement>("[data-task-card-compact-row-toggle]")!.click());
-		renderCompactRow(undefined, { ...card, title: "推流更新后的标题", updatedAt: 2 });
-		expect(isExpanded()).toBe("true");
-		renderCompactRow("/isolated/project-b");
-		expect(isExpanded()).toBe("false");
-		act(() => container.querySelector<HTMLButtonElement>("[data-task-card-compact-row-toggle]")!.click());
-		renderCompactRow("/isolated/project-b", { ...card, id: "another-task" });
-		expect(isExpanded()).toBe("false");
-		act(() => container.querySelector<HTMLButtonElement>("[data-task-card-compact-row-toggle]")!.click());
-		renderCompactRow("/isolated/project-b", { ...card, id: "another-task", createdAt: 2 });
-		expect(isExpanded()).toBe("false");
-	});
-
-	it("离开看板再挂载时恢复同一张卡的展开，置顶副本和新一世仍收起", () => {
-		const card = createCard({ createdAt: 1, taskDescription: "只在展开后显示的任务简介" });
-		const renderCompactRow = (
-			renderRole: TaskCardBodyRenderRole = "canonical_card_in_its_stage_list",
-			taskCard: BoardCard = card,
-		) =>
-			act(() =>
-				root.render(
-					<TaskCardBody
-						card={taskCard}
-						columnId="review"
-						renderRole={renderRole}
-						workspacePath="/isolated/project-a"
-						compactRowWithExpandableDetails
-					/>,
-				),
-			);
-		const isExpanded = () =>
-			container.querySelector("[data-task-card-compact-row-toggle]")?.getAttribute("aria-expanded");
-		renderCompactRow();
-		act(() => container.querySelector<HTMLButtonElement>("[data-task-card-compact-row-toggle]")!.click());
-		expect(isExpanded()).toBe("true");
-		act(() => root.render(<></>));
-		renderCompactRow();
-		expect(isExpanded()).toBe("true");
-		expect(container.textContent).toContain(card.taskDescription);
-		renderCompactRow("pinned_card_copy_in_task_pinboard");
-		expect(isExpanded()).toBe("false");
-		renderCompactRow("canonical_card_in_its_stage_list", { ...card, createdAt: 2 });
-		expect(isExpanded()).toBe("false");
-		renderCompactRow();
-		expect(isExpanded()).toBe("true");
-	});
-
-	it.each<TaskCardBodyRenderRole>(["canonical_card_in_its_stage_list", "task_card_copy_in_related_task_preview"])(
+	it.each<TaskCardBodyRenderRole>([FULLY_INTERACTIVE_RENDER_ROLE, "task_card_copy_in_related_task_preview"])(
 		"删除确认取消延时 Tooltip，首次 Escape 关闭确认框且不触发卡片导航：%s",
 		async (renderRole) => {
 			vi.useFakeTimers();
@@ -310,11 +173,10 @@ describe("TaskCardBody 的渲染角色", () => {
 	});
 
 	it.each<TaskCardBodyRenderRole>([
-		"canonical_card_in_its_stage_list",
-		"focused_card_copy_under_sticky_stage_header",
+		FULLY_INTERACTIVE_RENDER_ROLE,
 		"focused_task_card_copy_in_cross_project_task_switcher",
 		"focused_task_card_copy_in_mobile_detail_header",
-		"pinned_card_copy_in_task_pinboard",
+		"expanded_card_copy_in_cross_project_task_switcher_row",
 	])("Review 卡片有未提交变化时也不显示 Git 操作按钮：%s", (renderRole) => {
 		workspaceSnapshotMock.mockReturnValue({ path: "/isolated/task-1", changedFiles: 2, additions: 3, deletions: 1 });
 		const host = renderCardBody({ renderRole });
@@ -323,36 +185,16 @@ describe("TaskCardBody 的渲染角色", () => {
 		expect(buttonLabels).not.toContain("Open PR");
 	});
 
-	it("只有本体卡输出 data-task-id 与 verification 锚点", () => {
-		const canonical = cardShell(renderCardBody({ renderRole: "canonical_card_in_its_stage_list" }));
-		expect(canonical?.getAttribute("data-task-id")).toBe("task-1");
-		expect(canonical?.getAttribute("data-verification-anchor")).toBe("board-task-card:task-1");
-
-		const stickyCopy = cardShell(renderCardBody({ renderRole: "focused_card_copy_under_sticky_stage_header" }));
-		expect(stickyCopy?.getAttribute("data-task-id")).toBeNull();
-		expect(stickyCopy?.getAttribute("data-verification-anchor")).toBeNull();
-
-		const mobileHeaderCopy = cardShell(
-			renderCardBody({ renderRole: "focused_task_card_copy_in_mobile_detail_header" }),
-		);
-		expect(mobileHeaderCopy?.getAttribute("data-task-id")).toBeNull();
-		expect(mobileHeaderCopy?.getAttribute("data-verification-anchor")).toBeNull();
-		const crossProjectFocusedCopy = cardShell(
-			renderCardBody({ renderRole: "focused_task_card_copy_in_cross_project_task_switcher" }),
-		);
-		expect(crossProjectFocusedCopy?.getAttribute("data-task-id")).toBeNull();
-		expect(crossProjectFocusedCopy?.getAttribute("data-verification-anchor")).toBeNull();
-
-		const pinboardCopy = cardShell(renderCardBody({ renderRole: "pinned_card_copy_in_task_pinboard" }));
-		expect(pinboardCopy?.getAttribute("data-task-id")).toBeNull();
-		expect(pinboardCopy?.getAttribute("data-verification-anchor")).toBeNull();
-
-		// PDV 面板条目：DOM 身份留在条目 wrapper 上（verification-panel-task:<taskId>），卡体副本不输出。
-		const postDeployVerificationPanelEntryCopy = cardShell(
-			renderCardBody({ renderRole: "task_card_copy_in_post_deploy_verification_panel_entry" }),
-		);
-		expect(postDeployVerificationPanelEntryCopy?.getAttribute("data-task-id")).toBeNull();
-		expect(postDeployVerificationPanelEntryCopy?.getAttribute("data-verification-anchor")).toBeNull();
+	it.each<TaskCardBodyRenderRole>([
+		"focused_task_card_copy_in_cross_project_task_switcher",
+		"focused_task_card_copy_in_mobile_detail_header",
+		"expanded_card_copy_in_cross_project_task_switcher_row",
+		"task_card_copy_in_post_deploy_verification_panel_entry",
+		"task_card_copy_in_related_task_preview",
+	])("卡体不输出 data-task-id 与 verification 锚点：%s", (renderRole) => {
+		const shell = cardShell(renderCardBody({ renderRole }));
+		expect(shell?.getAttribute("data-task-id")).toBeNull();
+		expect(shell?.getAttribute("data-verification-anchor")).toBeNull();
 	});
 
 	it("手机顶部卡片点击空白不会重新打开任务", () => {
@@ -392,7 +234,7 @@ describe("TaskCardBody 的渲染角色", () => {
 		expect(onMoveToValidation).toHaveBeenCalledWith("task-1");
 	});
 
-	it("PDV 面板条目副本与置顶板分身同一侧：可单击进详情（pointer）、双击改标题，不显示置顶板专属的 stage 标签", () => {
+	it("PDV 面板条目副本可单击进详情（pointer）、双击改标题", () => {
 		const onSaveTitle = vi.fn();
 		act(() =>
 			root.render(
@@ -400,7 +242,6 @@ describe("TaskCardBody 的渲染角色", () => {
 					card={createCard()}
 					columnId="review"
 					renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
-					stageDisplayNameForTaskPinboardCopy="Review"
 					onClick={vi.fn()}
 					onSaveTitle={onSaveTitle}
 				/>,
@@ -412,7 +253,6 @@ describe("TaskCardBody 的渲染角色", () => {
 		);
 		expect(postDeployVerificationPanelEntryCopy?.style.cursor).toBe("pointer");
 		expect(postDeployVerificationPanelEntryCopy?.onclick).not.toBeNull();
-		expect(container.querySelector("[data-task-pinboard-stage-label]")).toBeNull();
 		act(() => {
 			postDeployVerificationPanelEntryCopy?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 }));
 		});
@@ -421,106 +261,36 @@ describe("TaskCardBody 的渲染角色", () => {
 
 	it("每份卡体都标出自己的渲染角色，供 CSS 与断言区分同名的多份 DOM", () => {
 		expect(
-			cardShell(renderCardBody({ renderRole: "pinned_card_copy_in_task_pinboard" }))?.dataset.taskCardRenderRole,
-		).toBe("pinned_card_copy_in_task_pinboard");
-		// 省略时默认本体，老调用方行为不变。
-		expect(cardShell(renderCardBody({}))?.dataset.taskCardRenderRole).toBe("canonical_card_in_its_stage_list");
+			cardShell(renderCardBody({ renderRole: "expanded_card_copy_in_cross_project_task_switcher_row" }))?.dataset
+				.taskCardRenderRole,
+		).toBe("expanded_card_copy_in_cross_project_task_switcher_row");
+		expect(cardShell(renderCardBody({}))?.dataset.taskCardRenderRole).toBe(FULLY_INTERACTIVE_RENDER_ROLE);
 	});
 
-	it("置顶板分身可单击进详情，sticky 卡头副本是只读镜像", () => {
-		const onPinboardCopyClick = vi.fn();
-		const pinboardCopy = cardShell(
-			renderCardBody({ renderRole: "pinned_card_copy_in_task_pinboard", onClick: onPinboardCopyClick }),
-		);
-		act(() => {
-			pinboardCopy?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
-		});
+	it("可交互副本单击进详情（pointer），左栏当前任务副本是只读镜像（default）", () => {
+		const interactiveCopy = cardShell(renderCardBody({ onClick: vi.fn() }));
 		// review 是「会跳转的列」：单击延迟触发以留出双击窗口，这里只断言 handler 已被接上（未被 undefined 掉）。
-		expect(pinboardCopy?.onclick).not.toBeNull();
-		expect(pinboardCopy?.style.cursor).toBe("pointer");
+		expect(interactiveCopy?.onclick).not.toBeNull();
+		expect(interactiveCopy?.style.cursor).toBe("pointer");
 
-		const stickyCopy = cardShell(
-			renderCardBody({ renderRole: "focused_card_copy_under_sticky_stage_header", onClick: vi.fn() }),
+		const focusedCopy = cardShell(
+			renderCardBody({ renderRole: "focused_task_card_copy_in_cross_project_task_switcher", onClick: vi.fn() }),
 		);
-		expect(stickyCopy?.style.cursor).toBe("default");
+		expect(focusedCopy?.style.cursor).toBe("default");
 	});
 
-	it("本体卡可拖拽的光标提示保持不变", () => {
-		expect(cardShell(renderCardBody({}))?.style.cursor).toBe("grab");
-	});
-
-	it("stage 标签只在置顶板分身上出现，点击回调跳回本体卡", () => {
-		const onNavigateToCanonicalCardInItsStage = vi.fn();
-		const pinboardCopy = renderCardBody({
-			renderRole: "pinned_card_copy_in_task_pinboard",
-			stageDisplayNameForTaskPinboardCopy: "Review",
-			onNavigateToCanonicalCardInItsStage,
-		});
-		const stageLabel = pinboardCopy.querySelector<HTMLButtonElement>("[data-task-pinboard-stage-label]");
-		expect(stageLabel?.textContent).toContain("Review");
-		act(() => stageLabel?.click());
-		expect(onNavigateToCanonicalCardInItsStage).toHaveBeenCalledTimes(1);
-
-		const canonical = renderCardBody({ stageDisplayNameForTaskPinboardCopy: "Review" });
-		expect(canonical.querySelector("[data-task-pinboard-stage-label]")).toBeNull();
-	});
-
-	it("置顶原因只在分身上铺开，本体卡上改为常驻的置顶标记", () => {
+	it("卡体不铺开置顶原因，已置顶的卡改为常驻的置顶标记", () => {
 		const card = createCard({ pinnedToTaskPinboardAt: 5_000, taskPinboardPinReason: "blocked on review" });
-		const onEditTaskPinboardPinReason = vi.fn();
-
-		const pinboardCopy = renderCardBody({
-			card,
-			renderRole: "pinned_card_copy_in_task_pinboard",
-			stageDisplayNameForTaskPinboardCopy: "Review",
-			onEditTaskPinboardPinReason,
-		});
-		const pinReasonRow = pinboardCopy.querySelector<HTMLButtonElement>("[data-task-pinboard-pin-reason]");
-		expect(pinReasonRow?.textContent).toContain("blocked on review");
-		act(() => pinReasonRow?.click());
-		expect(onEditTaskPinboardPinReason).toHaveBeenCalledTimes(1);
-		// 置顶板里每张都是置顶的，那边不再重复常驻标记。
-		expect(pinboardCopy.querySelector("[data-task-pinboard-pinned-marker]")).toBeNull();
-
-		// 本体卡不铺开原因（否则每张卡凭空变高），改为一个常驻小标记——hover 动作组在静默态是透明的，
-		// 只靠按钮的话浏览原 stage 时根本看不出哪张卡被置顶了。
-		const canonical = renderCardBody({ card });
-		expect(canonical.querySelector("[data-task-pinboard-pin-reason]")).toBeNull();
-		expect(canonical.querySelector("[data-task-pinboard-pinned-marker]")).not.toBeNull();
-	});
-
-	it("置顶原因为空时分身退化成「添加原因」入口，编辑路径不因空原因而消失", () => {
-		// 空原因是受支持的正常置顶路径（对话框只给填写机会、不设门槛）。若原因行随空原因一起消失，
-		// 分身上就只剩 Unpin，用户想事后补一句原因只能 unpin 再 pin，而 re-pin 会刷新置顶时间、改变板内排序。
-		const cardPinnedWithoutPinReason = createCard({ pinnedToTaskPinboardAt: 5_000 });
-		const onEditTaskPinboardPinReason = vi.fn();
-
-		const pinboardCopy = renderCardBody({
-			card: cardPinnedWithoutPinReason,
-			renderRole: "pinned_card_copy_in_task_pinboard",
-			stageDisplayNameForTaskPinboardCopy: "Review",
-			onEditTaskPinboardPinReason,
-		});
-		const pinReasonRow = pinboardCopy.querySelector<HTMLButtonElement>("[data-task-pinboard-pin-reason]");
-		expect(pinReasonRow?.dataset.taskPinboardPinReasonState).toBe("blank_invites_adding_reason");
-		expect(pinReasonRow?.textContent).toContain("Add pin reason");
-		act(() => pinReasonRow?.click());
-		expect(onEditTaskPinboardPinReason).toHaveBeenCalledTimes(1);
-
-		// 空原因不是把「原因不上本体卡」这条设计意图放宽的理由：本体卡仍然一行都不铺开。
-		const canonicalWithoutPinReason = renderCardBody({
-			card: cardPinnedWithoutPinReason,
-			onEditTaskPinboardPinReason,
-		});
-		expect(canonicalWithoutPinReason.querySelector("[data-task-pinboard-pin-reason]")).toBeNull();
-
-		// 没接编辑回调的分身也不该多出一行点了没反应的假入口。
-		const pinboardCopyWithoutEditHandler = renderCardBody({
-			card: cardPinnedWithoutPinReason,
-			renderRole: "pinned_card_copy_in_task_pinboard",
-			stageDisplayNameForTaskPinboardCopy: "Review",
-		});
-		expect(pinboardCopyWithoutEditHandler.querySelector("[data-task-pinboard-pin-reason]")).toBeNull();
+		for (const renderRole of [
+			FULLY_INTERACTIVE_RENDER_ROLE,
+			"expanded_card_copy_in_cross_project_task_switcher_row",
+		] as const) {
+			const host = renderCardBody({ card, renderRole });
+			expect(host.querySelector("[data-task-pinboard-pin-reason]")).toBeNull();
+			expect(host.querySelector("[data-task-pinboard-stage-label]")).toBeNull();
+			expect(host.querySelector("[data-task-pinboard-pinned-marker]")).not.toBeNull();
+		}
+		expect(renderCardBody({}).querySelector("[data-task-pinboard-pinned-marker]")).toBeNull();
 	});
 
 	it("未置顶时 pin 按钮走「请求置顶」，已置顶时走「取消置顶」", () => {

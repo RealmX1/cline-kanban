@@ -5,11 +5,11 @@ import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { expect } from "vitest";
 import type { RuntimeBoardData, RuntimeProjectSummary } from "../../src/core/api-contract";
-import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "../../src/server/cross-project-task-switcher-entry-projection";
+import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "../../src/core/cross-project-task-switcher-entry-projection";
 import {
 	buildTaskActivityDetailFromBoardCardAndTaskSessionFacts,
 	extractTaskSessionFactsByTaskIdForCrossProjectTaskViews,
-} from "../../src/server/in-progress-task-detail-projection";
+} from "../../src/core/in-progress-task-detail-projection";
 import { createRuntimeStateHub } from "../../src/server/runtime-state-hub";
 import type { TerminalSessionManager } from "../../src/terminal/session-manager";
 import type { Browser, BrowserType, Page } from "../../web-ui/node_modules/playwright-core";

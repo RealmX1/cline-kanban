@@ -1,3 +1,4 @@
+import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import {
 	type FocusEvent as ReactFocusEvent,
 	type MouseEvent as ReactMouseEvent,
@@ -8,8 +9,6 @@ import {
 	useRef,
 	useState,
 } from "react";
-
-import type { CrossProjectTaskSwitcherTaskRowSection } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row";
 
 // EXPERIMENT_NODE: 指针在一行上停多久才悬浮展开（350ms）；太短会在扫过时频繁遮蔽，太长又像没反应
 const CROSS_PROJECT_TASK_SWITCHER_ROW_HOVER_INTENT_EXPANSION_DELAY_MS = 350;
@@ -23,14 +22,14 @@ const CROSS_PROJECT_TASK_SWITCHER_ROW_TOUCH_LONG_PRESS_MOVEMENT_TOLERANCE_PX = 8
 /** 面板里的一行：同一个任务在 Pinned 与下方区各有一行，hover 展开只展开指针下的那一行。 */
 export interface CrossProjectTaskSwitcherRowIdentity {
 	entryKey: string;
-	section: CrossProjectTaskSwitcherTaskRowSection;
+	sectionId: ViewingSystemSectionId;
 }
 
 export function isSameCrossProjectTaskSwitcherRow(
 	left: CrossProjectTaskSwitcherRowIdentity | null,
 	right: CrossProjectTaskSwitcherRowIdentity | null,
 ): boolean {
-	return left !== null && right !== null && left.entryKey === right.entryKey && left.section === right.section;
+	return left !== null && right !== null && left.entryKey === right.entryKey && left.sectionId === right.sectionId;
 }
 
 /** 这一行此刻在列表里的形态（固定展开由面板记、按任务；hover 展开由本 hook 记、按行）。 */
@@ -390,6 +389,9 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 			if (event.pointerType === "touch") {
 				return;
 			}
+			// 「坐标没变 = 布局把行换到静止光标下」只在指针一直留在列表里时成立；离开后再回来，哪怕落在同一像素
+			// （例如行换分区后新行恰好在原处），也是真实移动。不清掉就会把这次进入当成布局抖动，一直不展开。
+			lastObservedPointerClientPositionRef.current = null;
 			cancelPendingHoverIntent();
 			scheduleExpandedRowPointerExitCollapse();
 		},

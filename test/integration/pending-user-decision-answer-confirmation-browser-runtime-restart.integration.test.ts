@@ -16,6 +16,7 @@ import {
 	sigkillChildProcessAndWaitForExit,
 	waitForRuntimeServerStartupBannerOrSigkillChild,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
+import { openTaskFromViewingSystemRow, viewingSystemMainTaskRowByTaskId } from "./viewing-system-real-browser-locators";
 
 const childProcesses = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 afterEach(() => childProcesses.sigkillEveryStillRunningChildProcessAndWaitForExit());
@@ -125,11 +126,7 @@ describe("待确认答案的打包态浏览器恢复", { timeout: 120_000 }, () 
 				});
 				const openTask = async () => {
 					await page.goto(`${origin}/${workspaceId}`);
-					await page
-						.locator(`[data-task-id="${taskId}"]`)
-						.first()
-						.getByText("答案确认重启检查", { exact: true })
-						.click();
+					await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(page, taskId));
 				};
 				await openTask();
 				const panel = page.getByRole("region", { name: "Agent 等待你的回答" });
@@ -159,11 +156,7 @@ describe("待确认答案的打包态浏览器恢复", { timeout: 120_000 }, () 
 					(await client().runtime.listAgentRaisedPendingUserDecisions.query({ taskId })).decisions,
 				).toHaveLength(0);
 				await page.reload();
-				await page
-					.locator(`[data-task-id="${taskId}"]`)
-					.first()
-					.getByText("答案确认重启检查", { exact: true })
-					.click();
+				await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(page, taskId));
 				expect(await panel.count()).toBe(0);
 				if (runtime) await sigkillChildProcessAndWaitForExit(runtime);
 				origin = await startRuntime();

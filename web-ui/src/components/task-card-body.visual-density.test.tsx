@@ -78,6 +78,7 @@ function renderWithDensity(
 		root.render(
 			<TaskCardBodyVisualDensityProvider value={visualDensity}>
 				<TaskCardBody
+					renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
 					card={createCard()}
 					columnId={columnId}
 					sessionSummary={createSummary()}
@@ -129,6 +130,7 @@ describe("TaskCardBody 的视觉密度", () => {
 				root.render(
 					<TaskCardBodyVisualDensityProvider value={visualDensity}>
 						<TaskCardBody
+							renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
 							card={createCard()}
 							columnId="review"
 							sessionSummary={{
@@ -176,7 +178,12 @@ describe("TaskCardBody 的视觉密度", () => {
 			act(() => {
 				root.render(
 					<TaskCardBodyVisualDensityProvider value={visualDensity}>
-						<TaskCardBody card={createCard({ agentId: "kimi" })} columnId="review" sessionSummary={summary} />
+						<TaskCardBody
+							renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
+							card={createCard({ agentId: "kimi" })}
+							columnId="review"
+							sessionSummary={summary}
+						/>
 					</TaskCardBodyVisualDensityProvider>,
 				);
 			});

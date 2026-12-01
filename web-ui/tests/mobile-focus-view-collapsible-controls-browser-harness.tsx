@@ -70,7 +70,7 @@ function Harness() {
 		<button type="button" hidden data-switch-browser-test-task="" onClick={() => setTaskId((id) => id.endsWith("1") ? "mobile-scroll-task-2" : "mobile-scroll-task-1")}>切换验证任务</button>
 		<div ref={controls.focusViewRootRef} style={{ height: controls.visibleViewportHeightPx }} className="flex h-dvh min-w-0 flex-col overflow-hidden bg-surface-0 text-text-primary">
 			<div hidden={!controls.upperNavigationAndToolsExpanded} className="shrink-0" data-mobile-focus-view-global-navigation=""><header className="flex h-11 items-center px-3">Kanban · 隔离验证</header></div>
-			<CardDetailView selection={selection} currentProjectId="mobile-browser-test" workspacePath="/isolated/mobile-controls" selectedAgentId="codex" sessionSummary={summary} taskSessions={{ [taskId]: summary }} onSessionSummary={() => {}} onCardSelect={() => {}} onTaskDragEnd={() => {}} onMoveToTrash={() => {}} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} mobileFocusViewControls={controls} onBackToBoard={() => { document.body.dataset.returnedToBoard = "true"; }} />
+			<CardDetailView selection={selection} currentProjectId="mobile-browser-test" workspacePath="/isolated/mobile-controls" selectedAgentId="codex" sessionSummary={summary} taskSessions={{ [taskId]: summary }} onSessionSummary={() => {}} onMoveToTrash={() => {}} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} mobileFocusViewControls={controls} onBackToBoard={() => { document.body.dataset.returnedToBoard = "true"; }} />
 		</div>
 	</TooltipProvider>;
 }

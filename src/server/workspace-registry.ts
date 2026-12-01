@@ -19,7 +19,17 @@ import type {
 	RuntimeWorkspaceStateResponse,
 	TaskEditorCreationSubmissionStatus,
 } from "../core/api-contract";
-import { CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS } from "../core/cross-project-recently-active-task-switcher-section-assignment";
+import {
+	CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
+	isTaskCardWithinCrossProjectTaskSwitcherActivityScope,
+} from "../core/cross-project-recently-active-task-switcher-section-assignment";
+import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "../core/cross-project-task-switcher-entry-projection";
+import {
+	collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts,
+	extractTaskSessionFactsByTaskIdForCrossProjectTaskViews,
+	extractTaskSessionFactsForCrossProjectTaskViews,
+	type TaskSessionFactsForCrossProjectTaskViews,
+} from "../core/in-progress-task-detail-projection";
 import { getDefaultProjectVisualIdentity, type ProjectVisualIdentity } from "../core/project-visual-identity";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
 import type { TaskCommandExecutionRecord } from "../core/task-command-execution-contract";
@@ -59,13 +69,6 @@ import type {
 } from "../terminal/terminal-pty-process-handle";
 import { runGit } from "../workspace/git-utils";
 import { collectAllProjectsTaskGroupQuerySnapshot } from "./all-projects-task-group-query-snapshot";
-import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "./cross-project-task-switcher-entry-projection";
-import {
-	collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts,
-	extractTaskSessionFactsByTaskIdForCrossProjectTaskViews,
-	extractTaskSessionFactsForCrossProjectTaskViews,
-	type TaskSessionFactsForCrossProjectTaskViews,
-} from "./in-progress-task-detail-projection";
 import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "./persisted-task-session-facts-cache-for-unloaded-projects";
 import { applyLiveSessionStateToProjectTaskCounts } from "./project-task-counts-live-session-overlay";
 import { inspectRuntimeProjectAvailability } from "./runtime-project-availability";
@@ -285,9 +288,11 @@ export interface WorkspaceRegistry {
 		projects: RuntimeProjectSummary[];
 	}>;
 	resolveWorkspaceForStream: (requestedWorkspaceId: string | null) => Promise<ResolvedWorkspaceStreamTarget>;
-	// 跨项目切换面板「显示更早」：按给定时间窗现算全部项目的条目，不进广播。
+	// 统一任务视图的 30 天 / 全部时间窗：按给定时间窗（null 为全部）现算本机项目的条目，不进广播。
+	// workspaceIds 只与本机项目索引精确匹配（限定 ID 与未知 ID 忽略，绝不解析或拼路径）。
 	listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon: (
-		activityHorizonMs: number,
+		activityHorizonMs: number | null,
+		options?: { workspaceIds?: readonly string[]; omitsEntriesWithinBroadcastActivityScope?: boolean },
 	) => Promise<
 		Array<{ workspaceId: string; crossProjectTaskSwitcherEntries: RuntimeCrossProjectTaskSwitcherEntry[] }>
 	>;
@@ -693,12 +698,18 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 	};
 
 	const listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon = async (
-		activityHorizonMs: number,
+		activityHorizonMs: number | null,
+		options: { workspaceIds?: readonly string[]; omitsEntriesWithinBroadcastActivityScope?: boolean } = {},
 	): Promise<
 		Array<{ workspaceId: string; crossProjectTaskSwitcherEntries: RuntimeCrossProjectTaskSwitcherEntry[] }>
 	> => {
-		const projects = await listWorkspaceIndexEntries();
+		const requestedWorkspaceIds = options.workspaceIds ? new Set(options.workspaceIds) : null;
+		const projects = (await listWorkspaceIndexEntries()).filter(
+			(project) => requestedWorkspaceIds === null || requestedWorkspaceIds.has(project.workspaceId),
+		);
 		const nowMs = now();
+		const broadcastActivityHorizonStartAt =
+			nowMs - CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS;
 		return await Promise.all(
 			projects.map(async (project) => {
 				try {
@@ -720,7 +731,11 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 							nowMs,
 							activityHorizonMs,
 							includesCardsMovedOutToPeerInstance: true,
-						}),
+						}).filter(
+							(entry) =>
+								!options.omitsEntriesWithinBroadcastActivityScope ||
+								!isTaskCardWithinCrossProjectTaskSwitcherActivityScope(entry, broadcastActivityHorizonStartAt),
+						),
 					};
 				} catch {
 					return { workspaceId: project.workspaceId, crossProjectTaskSwitcherEntries: [] };

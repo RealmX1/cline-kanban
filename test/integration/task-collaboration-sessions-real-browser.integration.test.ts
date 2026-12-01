@@ -23,6 +23,7 @@ import {
 	waitForChildProcessExit,
 	waitForRuntimeServerStartupBannerOrSigkillChild,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
+import { openTaskFromViewingSystemRow, viewingSystemMainTaskRowByTaskId } from "./viewing-system-real-browser-locators";
 
 const packagedCliPath = process.env.KANBAN_COLLABORATION_SESSION_PACKAGED_CLI_PATH;
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
@@ -722,7 +723,7 @@ setInterval(() => {}, 1000);
 						exact: true,
 					})
 					.click();
-				await page.locator(`[data-task-id="${taskId}"] [data-task-card-title]`).click();
+				await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(page, taskId));
 				await openSessionsModule();
 				await expect.poll(() => createdSideSessionButton.isVisible()).toBe(true);
 				await expect.poll(() => unreadAnswerIndicator.count()).toBe(0);

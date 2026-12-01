@@ -359,7 +359,7 @@ export function deleteTasksFromBoard(board: RuntimeBoardData, taskIds: Iterable<
 
 // 卡片落进目标列的位置。缺省（不传 insertAtIndex）= 列顶，即历来的「最近移入在最上」语义。
 export interface RuntimeMoveTaskTargetColumnPlacement {
-	// 拖放落点：目标列里**插入之后**这张卡所在的下标（与 @hello-pangea/dnd 的 destination.index 同义）。
+	// 落点：目标列里**插入之后**这张卡所在的下标；缺省 = 列顶。
 	// 越界时钳到 [0, 目标列现有卡数]，不报错——落点是 UI 几何的近似值，列在请求途中被别人改过也不该让移列失败。
 	insertAtIndex?: number;
 }

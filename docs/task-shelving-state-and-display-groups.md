@@ -23,17 +23,17 @@ kanban task list --all-projects --group shelved
 
 ## 展示投影与持久化
 
-真实 `BoardColumnId` 仍只有五个 Stage。`BoardDisplayGroupId` 另外包含 `shelved`，`projectTaskBoardDisplayGroups` 仅供看板、Focus View 和导航渲染，不能保存成看板。
+真实 `BoardColumnId` 仍只有五个 Stage。Shelved 是统一任务视图里的独立分区（`docs/viewing-system-scope-grouping-and-activity-window.md`，两种分组都有），由 core 的分组纯函数产出，不能保存成看板。
 
-Shelved 优先于原 Stage、Pinned、Running、Cache warm 和 Recent，组内按最近状态变更倒序。原 Stage 交给卡片动作判定，搜索与跨项目定位搁置 Backlog 时也能进入 Shelved 的 Focus View，不解除搁置；Focus View 的行内头、固定头与导航读取同一展示分组。展开偏好分别复用单项目看板、Focus View 与跨项目切换面板的持久偏好。
+Shelved 优先于原 Stage、Pinned、Running、Cache warm 和 Recent，组内按最近状态变更倒序。原 Stage 交给卡片动作判定，搜索与跨项目定位搁置 Backlog 时也能进入 Shelved 的 Focus View，不解除搁置；Focus View 的行内头、固定头与导航读取同一展示分组。展开态与其他分区一起按分区 ID 持久化（默认收起）。
 
-拖入 Shelved 执行搁置；拖回原 Stage 仅解除搁置；搁置 Backlog 拖到 In Progress 执行单独启动。Shelved 不支持手动排序。拖放按任务 ID 和可见目标卡锚点换算完整看板位置，不使用被隐藏卡片改变含义的源索引。
+搁置与解除搁置走卡片动作按钮；搁置 Backlog 可直接 Start 单独启动。Shelved 不支持手动排序。（2026-12-01 前还可以拖入 / 拖出 Shelved，随看板拖放一起退役。）
 
 浏览器始终保存完整看板。搁置命令的乐观状态只进入展示 overlay，失败即撤回。服务端整板保存保留 runtime 的最新搁置状态，拒绝旧快照对搁置卡的移列或遗漏；解除搁置后，携带旧状态水位的快照同样不能重放原来的移列。
 
 ## 验证
 
-领域测试覆盖五个 Stage、旧卡兼容、幂等往返与旧快照；真实 tRPC 集成覆盖 incarnation、串行化、启动成功和失败、会话副作用边界、整列清理。Web UI 测试覆盖展示唯一性、置顶恢复、真实 Stage 动作门控及隐藏卡片后的拖放定位。
+领域测试覆盖五个 Stage、旧卡兼容、幂等往返与旧快照；真实 tRPC 集成覆盖 incarnation、串行化、启动成功和失败、会话副作用边界、整列清理。Web UI 测试覆盖展示唯一性、置顶恢复与真实 Stage 动作门控。
 
 隔离 HOME、runtime、CLI 和 Playwright 的端到端入口复用仓库现有宿主：
 
@@ -51,14 +51,14 @@ npm run test:guarded -- --project runtime-integration \
 | 行为 | 部署前覆盖 | 部署后观察 | 类型 |
 | --- | --- | --- | --- |
 | 字段、幂等、并发、旧快照与启动失败 | 领域测试及真实 tRPC 集成 | 无额外断言 | 不注册 |
-| 分组唯一性、拖放、聚焦、展开偏好、重启恢复 | 隔离 runtime、CLI 与 Playwright | 无额外断言 | 不注册 |
+| 分组唯一性、聚焦、展开偏好、重启恢复 | 隔离 runtime、CLI 与 Playwright | 无额外断言 | 不注册 |
 | 已安装 CLI 与在线 runtime 的版本配套 | 本 worktree 的源码及打包测试 | 部署后执行只读 Shelved 全项目分组查询 | `automated_script` |
 | 真实 agent 输出、交棒与搁置状态同时存在 | 隔离会话桩和自动移列测试 | 自然使用实际 agent 时观察，保留任务优先级由用户决定 | `guided_manual` |
 
 当前任务 `3cc9f` 已注册两项，`verification list` 返回 `count: 2`，均为 `cleanup.mode: automatic`：
 
 - `6b192ebc-3c6f-49fa-8bf9-4a18053883ea`：部署后安装的 CLI 与在线 runtime 能返回独立 Shelved 全项目分组。脚本资产位于 `~/.cline/kanban/verifications/6b192ebc-3c6f-49fa-8bf9-4a18053883ea/`，不依赖 task worktree。旧实例 dry-run 如实返回不支持 `--group shelved`，无崩溃、超时或临时任务残留。
-- `05ebfdc0-2001-41d8-adea-8ec8e43379f8`：真实 agent 任务搁置后保留原 Stage 和会话，四个视图仅在 Shelved 展示。定义资产位于 `~/.cline/kanban/verifications/05ebfdc0-2001-41d8-adea-8ec8e43379f8/`，使用稳定锚点 `board-column:shelved`。
+- `05ebfdc0-2001-41d8-adea-8ec8e43379f8`：真实 agent 任务搁置后保留原 Stage 和会话，四个视图仅在 Shelved 展示。定义资产位于 `~/.cline/kanban/verifications/05ebfdc0-2001-41d8-adea-8ec8e43379f8/`，使用稳定锚点 `board-column:shelved`（单项目看板退役后由统一任务视图的 Shelved 分区锚点承接，见 `resolveRetiredVerificationAnchorKeySuccessors`）。
 
 部署记录后预计挂载一项自动检查和一项真实使用观察；本次注册不表示部署后检查已经通过。没有 repo 临时插桩。兜底清理命令：
 

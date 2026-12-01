@@ -2,8 +2,10 @@ import { act, createElement, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getStartableBacklogTaskIds, useTaskStartActions } from "@/hooks/use-task-start-actions";
+import { useTaskStartActions } from "@/hooks/use-task-start-actions";
 import type { BoardCard, BoardData } from "@/types";
+
+const CARD_CREATED_AT = 1_000;
 
 function createCard(id: string, prompt = "Do something"): BoardCard {
 	return {
@@ -14,9 +16,13 @@ function createCard(id: string, prompt = "Do something"): BoardCard {
 		autoReviewEnabled: false,
 		autoReviewMode: "commit",
 		baseRef: "main",
-		createdAt: Date.now(),
+		createdAt: CARD_CREATED_AT,
 		updatedAt: Date.now(),
 	};
+}
+
+function incarnations(taskIds: string[]) {
+	return taskIds.map((taskId) => ({ taskId, expectedTaskIncarnationCreatedAtEpochMs: CARD_CREATED_AT }));
 }
 
 function createBoard({
@@ -36,36 +42,21 @@ function createBoard({
 	};
 }
 
-describe("getStartableBacklogTaskIds", () => {
-	it("returns all backlog task ids", () => {
-		const board = createBoard({ backlogCards: [createCard("task-1"), createCard("task-2"), createCard("task-3")] });
-		expect(getStartableBacklogTaskIds(board)).toEqual(["task-1", "task-2", "task-3"]);
-	});
-
-	it("returns empty array when backlog is empty", () => {
-		const board = createBoard({ backlogCards: [] });
-		expect(getStartableBacklogTaskIds(board)).toEqual([]);
-	});
-});
-
 type TaskStartActionsSnapshot = ReturnType<typeof useTaskStartActions>;
 
 function TaskStartActionsHarness({
 	board,
-	currentProjectId,
 	handleStartTask,
 	handleStartAllBacklogTasks,
 	onSnapshot,
 }: {
 	board: BoardData;
-	currentProjectId: string | null;
 	handleStartTask: (taskId: string) => void;
 	handleStartAllBacklogTasks: (taskIds?: string[]) => void;
 	onSnapshot: (snapshot: TaskStartActionsSnapshot) => void;
 }): null {
 	const actions = useTaskStartActions({
 		board,
-		currentProjectId,
 		handleCreateTask: () => null,
 		handleCreateTasks: () => [],
 		handleStartTask,
@@ -80,7 +71,7 @@ function TaskStartActionsHarness({
 	return null;
 }
 
-describe("useTaskStartActions start-all confirmation", () => {
+describe("useTaskStartActions 按 id 启动 Backlog 卡", () => {
 	let container: HTMLDivElement;
 	let root: Root;
 	let previousActEnvironment: boolean | undefined;
@@ -118,12 +109,10 @@ describe("useTaskStartActions start-all confirmation", () => {
 
 	async function renderHarness({
 		board,
-		currentProjectId = "project-1",
 		handleStartTask,
 		handleStartAllBacklogTasks,
 	}: {
 		board: BoardData;
-		currentProjectId?: string | null;
 		handleStartTask: (taskId: string) => void;
 		handleStartAllBacklogTasks: (taskIds?: string[]) => void;
 	}): Promise<void> {
@@ -131,7 +120,6 @@ describe("useTaskStartActions start-all confirmation", () => {
 			root.render(
 				createElement(TaskStartActionsHarness, {
 					board,
-					currentProjectId,
 					handleStartTask,
 					handleStartAllBacklogTasks,
 					onSnapshot: (snapshot) => {
@@ -154,136 +142,130 @@ describe("useTaskStartActions start-all confirmation", () => {
 		});
 		await renderHarness({ board: changedBoard, handleStartTask, handleStartAllBacklogTasks });
 		expect(requireSnapshot().handleStartTaskFromBoard).toBe(first.handleStartTaskFromBoard);
-		expect(requireSnapshot().requestStartAllReadyBacklogTasksConfirmation).toBe(
-			first.requestStartAllReadyBacklogTasksConfirmation,
+		expect(requireSnapshot().handleStartBacklogTaskCardsOfSelectedIncarnations).toBe(
+			first.handleStartBacklogTaskCardsOfSelectedIncarnations,
 		);
-		act(() => first.requestStartAllReadyBacklogTasksConfirmation());
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards?.map((card) => card.id)).toEqual(["task-2"]);
+		act(() => first.handleStartBacklogTaskCardsOfSelectedIncarnations(incarnations(["task-1", "task-2"])));
+		expect(handleStartTask).toHaveBeenCalledTimes(1);
+		expect(handleStartTask).toHaveBeenCalledWith("task-2");
+		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
 	});
 
-	it("requires confirmation before starting multiple ready backlog tasks and cancellation has no side effects", async () => {
+	it("多张 Backlog 卡（去重、跳过空 id）一同交给批量启动", async () => {
 		const handleStartTask = vi.fn();
 		const handleStartAllBacklogTasks = vi.fn();
-		const board = createBoard({
-			backlogCards: [createCard("task-1", "First task"), createCard("task-2", "Second task")],
+		await renderHarness({
+			board: createBoard({
+				backlogCards: [createCard("task-1"), createCard("task-2"), createCard("task-3")],
+				inProgressCards: [createCard("task-4")],
+			}),
+			handleStartTask,
+			handleStartAllBacklogTasks,
 		});
-		await renderHarness({ board, handleStartTask, handleStartAllBacklogTasks });
 
 		act(() => {
-			requireSnapshot().requestStartAllReadyBacklogTasksConfirmation();
-		});
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards?.map((card) => card.id)).toEqual([
-			"task-1",
-			"task-2",
-		]);
-		expect(handleStartTask).not.toHaveBeenCalled();
-		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
-
-		act(() => {
-			requireSnapshot().cancelStartAllReadyBacklogTasksConfirmation();
-		});
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards).toBeNull();
-		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
-
-		act(() => {
-			requireSnapshot().requestStartAllReadyBacklogTasksConfirmation();
-		});
-		act(() => {
-			requireSnapshot().confirmStartAllReadyBacklogTasks();
+			requireSnapshot().handleStartBacklogTaskCardsOfSelectedIncarnations(
+				incarnations(["task-1", "task-3", "task-1", " ", "task-4", "missing"]),
+			);
 		});
 		expect(handleStartAllBacklogTasks).toHaveBeenCalledTimes(1);
-		expect(handleStartAllBacklogTasks).toHaveBeenCalledWith(["task-1", "task-2"]);
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards).toBeNull();
-	});
-
-	it("does nothing when no ready backlog tasks exist", async () => {
-		const handleStartTask = vi.fn();
-		const handleStartAllBacklogTasks = vi.fn();
-		await renderHarness({
-			board: createBoard({ backlogCards: [] }),
-			handleStartTask,
-			handleStartAllBacklogTasks,
-		});
-
-		act(() => {
-			requireSnapshot().requestStartAllReadyBacklogTasksConfirmation();
-		});
-
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards).toBeNull();
+		expect(handleStartAllBacklogTasks).toHaveBeenCalledWith(["task-1", "task-3"]);
 		expect(handleStartTask).not.toHaveBeenCalled();
-		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
 	});
 
-	it("requires confirmation when only one ready backlog task exists", async () => {
+	it("按选中时的代次核对：整板里已是同号新卡的跳过", async () => {
+		// 回归（RVF）：多选确认期间整板先收到同号新卡、列表广播仍显示旧卡时，曾按任务号启动了新卡。
 		const handleStartTask = vi.fn();
 		const handleStartAllBacklogTasks = vi.fn();
 		await renderHarness({
-			board: createBoard({ backlogCards: [createCard("task-1")] }),
+			board: createBoard({ backlogCards: [{ ...createCard("task-1"), createdAt: 2 }, createCard("task-2")] }),
 			handleStartTask,
 			handleStartAllBacklogTasks,
 		});
-
 		act(() => {
-			requireSnapshot().requestStartAllReadyBacklogTasksConfirmation();
-		});
-		expect(handleStartTask).not.toHaveBeenCalled();
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards).toHaveLength(1);
-
-		act(() => {
-			requireSnapshot().confirmStartAllReadyBacklogTasks();
-		});
-		expect(handleStartTask).toHaveBeenCalledWith("task-1");
-		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
-	});
-
-	it("revalidates the requested snapshot without adding newly-created backlog tasks", async () => {
-		const handleStartTask = vi.fn();
-		const handleStartAllBacklogTasks = vi.fn();
-		const firstTask = createCard("task-1");
-		const secondTask = createCard("task-2");
-		const thirdTask = createCard("task-3");
-		await renderHarness({
-			board: createBoard({ backlogCards: [firstTask, secondTask] }),
-			handleStartTask,
-			handleStartAllBacklogTasks,
-		});
-
-		act(() => {
-			requireSnapshot().requestStartAllReadyBacklogTasksConfirmation();
-		});
-		await renderHarness({
-			board: createBoard({ backlogCards: [secondTask, thirdTask], inProgressCards: [firstTask] }),
-			handleStartTask,
-			handleStartAllBacklogTasks,
-		});
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards?.map((card) => card.id)).toEqual(["task-2"]);
-
-		act(() => {
-			requireSnapshot().confirmStartAllReadyBacklogTasks();
+			requireSnapshot().handleStartBacklogTaskCardsOfSelectedIncarnations([
+				{ taskId: "task-1", expectedTaskIncarnationCreatedAtEpochMs: 1 },
+				{ taskId: "task-2", expectedTaskIncarnationCreatedAtEpochMs: CARD_CREATED_AT },
+			]);
 		});
 		expect(handleStartTask).toHaveBeenCalledWith("task-2");
-		expect(handleStartTask).not.toHaveBeenCalledWith("task-3");
+		expect(handleStartTask).toHaveBeenCalledTimes(1);
 		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
 	});
 
-	it("clears a pending confirmation when the project changes", async () => {
+	it("整板里确认期间已被搁置、或进入跨实例迁移围栏的卡跳过：只剩一张时也不交给会解除搁置的单卡启动", async () => {
+		// 回归（RVF 第二轮）：列表广播仍显示可启动时，整板已收到搁置；单卡启动会解除 Backlog 卡的搁置再启动。
 		const handleStartTask = vi.fn();
 		const handleStartAllBacklogTasks = vi.fn();
-		const board = createBoard({ backlogCards: [createCard("task-1")] });
-		await renderHarness({ board, handleStartTask, handleStartAllBacklogTasks });
-		act(() => {
-			requireSnapshot().requestStartAllReadyBacklogTasksConfirmation();
-		});
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards).toHaveLength(1);
-
 		await renderHarness({
-			board,
-			currentProjectId: "project-2",
+			board: createBoard({
+				backlogCards: [
+					{ ...createCard("shelved"), taskShelvingState: { isShelved: true, lastChangedAt: 5 } },
+					{
+						...createCard("migrating"),
+						taskPeerInstanceOwnershipTransfer: {
+							role: "releasing_to_peer_instance",
+							claimId: "22222222-2222-4222-8222-222222222222",
+							claimingPeerInstance: {
+								persistentKanbanInstanceId: "m2instance01",
+								displayName: "M2",
+								grantId: "g",
+							},
+							phase: "frozen",
+							busyStrategy: "wait_until_ready",
+							requestedAtEpochMs: 1,
+							lastChangedAtEpochMs: 1,
+						},
+					},
+					createCard("ready"),
+				],
+			}),
 			handleStartTask,
 			handleStartAllBacklogTasks,
 		});
-		expect(requireSnapshot().pendingStartAllReadyBacklogTaskCards).toBeNull();
+		act(() =>
+			requireSnapshot().handleStartBacklogTaskCardsOfSelectedIncarnations(
+				incarnations(["shelved", "migrating", "ready"]),
+			),
+		);
+		expect(handleStartTask).toHaveBeenCalledWith("ready");
+		expect(handleStartTask).toHaveBeenCalledTimes(1);
+		act(() => requireSnapshot().handleStartBacklogTaskCardsOfSelectedIncarnations(incarnations(["shelved"])));
+		expect(handleStartTask).toHaveBeenCalledTimes(1);
+		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
+	});
+
+	it("没有仍在 Backlog 的卡时什么都不做", async () => {
+		const handleStartTask = vi.fn();
+		const handleStartAllBacklogTasks = vi.fn();
+		await renderHarness({
+			board: createBoard({ backlogCards: [], inProgressCards: [createCard("task-1")] }),
+			handleStartTask,
+			handleStartAllBacklogTasks,
+		});
+
+		act(() => {
+			requireSnapshot().handleStartBacklogTaskCardsOfSelectedIncarnations(incarnations(["task-1"]));
+			requireSnapshot().handleStartBacklogTaskCardsOfSelectedIncarnations([]);
+		});
 		expect(handleStartTask).not.toHaveBeenCalled();
+		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
+	});
+
+	it("卡面 Start：Backlog 卡与非 Backlog 卡都交给单卡启动", async () => {
+		const handleStartTask = vi.fn();
+		const handleStartAllBacklogTasks = vi.fn();
+		await renderHarness({
+			board: createBoard({ backlogCards: [createCard("task-1")], inProgressCards: [createCard("task-2")] }),
+			handleStartTask,
+			handleStartAllBacklogTasks,
+		});
+
+		act(() => {
+			requireSnapshot().handleStartTaskFromBoard("task-1");
+			requireSnapshot().handleStartTaskFromBoard("task-2");
+		});
+		expect(handleStartTask.mock.calls).toEqual([["task-1"], ["task-2"]]);
 		expect(handleStartAllBacklogTasks).not.toHaveBeenCalled();
 	});
 });

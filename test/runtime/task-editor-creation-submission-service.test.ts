@@ -8,6 +8,8 @@ import { writeBacklogTaskStartReadinessOperation } from "../../src/backlog-task-
 import type { RuntimeBoardCard, RuntimeTaskCardActionStartAgentSessionResponse } from "../../src/core/api-contract";
 import { resolveCreationStartupSettings } from "../../src/core/creation-startup-settings";
 import { assignCrossProjectTaskSwitcherSections } from "../../src/core/cross-project-recently-active-task-switcher-section-assignment";
+import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "../../src/core/cross-project-task-switcher-entry-projection";
+import { extractTaskSessionFactsForCrossProjectTaskViews } from "../../src/core/in-progress-task-detail-projection";
 import {
 	type TaskEditorCreationSubmissionRequest,
 	taskEditorCreationSubmissionRequestSchema,
@@ -16,8 +18,6 @@ import type { KanbanRequestOriginActorEvidence } from "../../src/inter-work-unit
 import { buildInterWorkUnitRelationWorkUnitKey } from "../../src/inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
 import * as liveRelationProjection from "../../src/inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { createEmptyRecordedInterWorkUnitRelationProjectionState } from "../../src/inter-work-unit-relation-ledger/recorded-inter-work-unit-relation-projection-from-ledger-events";
-import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "../../src/server/cross-project-task-switcher-entry-projection";
-import { extractTaskSessionFactsForCrossProjectTaskViews } from "../../src/server/in-progress-task-detail-projection";
 import {
 	loadPersistedWorkspaceStateById,
 	loadWorkspaceContext,

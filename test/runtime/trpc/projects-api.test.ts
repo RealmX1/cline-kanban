@@ -362,3 +362,29 @@ describe("addProject", () => {
 		expect(resolveSpy).not.toHaveBeenCalledWith("my-new-proj", activeProjectPath);
 	});
 });
+
+describe("listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon", () => {
+	it("旧 bundle 不带 input：按 30 天、全部本机项目", async () => {
+		const deps = createDefaultDeps(createTestCwd());
+		const result = await createProjectsApi(deps).listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon();
+		expect(result.activityHorizonMs).toBe(30 * 24 * 60 * 60_000);
+		expect(deps.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon).toHaveBeenCalledWith(
+			30 * 24 * 60 * 60_000,
+			{ workspaceIds: undefined, omitsEntriesWithinBroadcastActivityScope: undefined },
+		);
+	});
+
+	it("「全部」时间窗不截取，并把项目过滤与广播剔除透传给工作区注册表", async () => {
+		const deps = createDefaultDeps(createTestCwd());
+		const result = await createProjectsApi(deps).listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon({
+			activityHorizon: "all_time",
+			workspaceIds: ["cline-kanban"],
+			omitsEntriesWithinBroadcastActivityScope: true,
+		});
+		expect(result.activityHorizonMs).toBeNull();
+		expect(deps.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon).toHaveBeenCalledWith(null, {
+			workspaceIds: ["cline-kanban"],
+			omitsEntriesWithinBroadcastActivityScope: true,
+		});
+	});
+});

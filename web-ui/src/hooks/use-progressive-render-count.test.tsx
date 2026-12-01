@@ -127,4 +127,21 @@ describe("useProgressiveRenderCount", () => {
 		expect(results.at(-1)?.visibleCount).toBe(4);
 		expect(results.at(-1)?.hasMore).toBe(false);
 	});
+
+	it("mounting before the data arrives still renders up to initialCount once the list grows", async () => {
+		const { results, Probe, setOptions } = renderProgressiveRenderCountHook();
+		await act(async () => {
+			root.render(<Probe initialOptions={{ totalCount: 0, getScrollRoot: neverScrollRoot }} />);
+		});
+		expect(results.at(-1)?.visibleCount).toBe(0);
+		await act(async () => {
+			setOptions({ totalCount: 2, getScrollRoot: neverScrollRoot });
+		});
+		expect(results.at(-1)?.visibleCount).toBe(2);
+		await act(async () => {
+			setOptions({ totalCount: 15, getScrollRoot: neverScrollRoot });
+		});
+		expect(results.at(-1)?.visibleCount).toBe(10);
+		expect(results.at(-1)?.remainingCount).toBe(5);
+	});
 });

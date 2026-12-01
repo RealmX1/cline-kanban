@@ -1,4 +1,9 @@
 import { expect, type Locator, type Page, test } from "@playwright/test";
+import {
+	BOARD_TASK_GROUP_HEADER_HEIGHT_PX,
+	FOCUS_VIEW_TASK_GROUP_HEADER_HEIGHT_PX,
+} from "../src/components/task-group-header-geometry";
+import { fulfillIsolatedRuntimeTrpcRequest, readIsolatedRuntimeTrpcRequest } from "./isolated-runtime-trpc-route";
 import { taskCardActionToolbar } from "./task-card-action-toolbar-browser-locators";
 
 const expansionStateAttribute = "data-cross-project-task-switcher-row-in-place-expansion-state";
@@ -45,20 +50,18 @@ async function mountHoverExpansionHarness(
 	historyCommitCount = 0,
 	includesGroupSpacingFixtures = false,
 	includesCompleteReviewCardActions = false,
+	taskIdsKeptExpandedInList: readonly string[] = [],
 ) {
 	const pageErrors: string[] = [];
 	page.on("pageerror", (error) => pageErrors.push(error.message));
 	await page.route("**/api/**", async (route) => {
 		// 所有 API/WebSocket 都隔离，任何请求均不触达真实 runtime。
 		expect(route.request().method()).toBe("GET");
-		const requestUrl = new URL(route.request().url());
-		const procedures = requestUrl.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
-		const requestInputs = JSON.parse(requestUrl.searchParams.get("input") ?? "{}") as Record<
-			string,
-			{ taskId?: string; expectedTaskIncarnationCreatedAtEpochMs?: number }
-		>;
-		await route.fulfill({
-			json: procedures.map((procedure, procedureIndex) => ({
+		const request = readIsolatedRuntimeTrpcRequest(route);
+		await fulfillIsolatedRuntimeTrpcRequest(
+			route,
+			request.isBatch,
+			request.calls.map(({ procedure, input }) => ({
 				result: {
 					data:
 						procedure === "taskCardAction.readTaskCardWithBoardColumn"
@@ -66,9 +69,9 @@ async function mountHoverExpansionHarness(
 									taskCardLookupOutcome: "task_card_found_on_workspace_board",
 									taskCardSnapshot: {
 										taskCard: {
-											id: requestInputs[procedureIndex]?.taskId,
+											id: input.taskId,
 											title: "悬浮任务 0",
-											createdAt: requestInputs[procedureIndex]?.expectedTaskIncarnationCreatedAtEpochMs,
+											createdAt: input.expectedTaskIncarnationCreatedAtEpochMs,
 											taskCommentEntries: [],
 										},
 										boardColumnIdContainingTaskCard: "review",
@@ -107,7 +110,7 @@ async function mountHoverExpansionHarness(
 									: { tasks: [] },
 				},
 			})),
-		});
+		);
 	});
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/isolated-task-card-hover**", (route) =>
@@ -117,28 +120,32 @@ async function mountHoverExpansionHarness(
 		}),
 	);
 	await page.goto(
-		`/isolated-task-card-hover?host=${host}${includesGroupSpacingFixtures ? "&groupSpacing=1" : ""}${includesCompleteReviewCardActions ? "&completeReviewCardActions=1" : ""}`,
+		`/isolated-task-card-hover?host=${host}${includesGroupSpacingFixtures ? "&groupSpacing=1" : ""}${includesCompleteReviewCardActions ? "&completeReviewCardActions=1" : ""}${taskIdsKeptExpandedInList.length > 0 ? `&keptExpanded=${taskIdsKeptExpandedInList.join(",")}` : ""}`,
 	);
 	await page.addScriptTag({
 		type: "module",
 		content: `import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;`,
 	});
 	await page.addScriptTag({ type: "module", url: "/tests/task-card-hover-floating-expansion-browser-harness.tsx" });
+	// All projects 用 Action 分组（任务落在 Recent），单项目用 Stage 分组（任务落在 Review）；同一份行与展开代码。
+	const sectionId = taskSectionIdOfHost(host);
+	await expect(page.locator(`[data-cross-project-task-switcher-section="${sectionId}"]`).first()).toBeVisible();
+	// 首页在手机宽度回落竖排面板。
+	const isHomePageStackedOnMobile =
+		(await page.getByTestId("board-scope-all-projects-home-page-stacked-panel-on-mobile").count()) > 0;
 	const scrollContainer =
-		host === "single-home"
-			? page.locator(".kb-column-cards")
-			: host === "single-focus"
-				? page.locator(".kb-detail-task-list-scroll")
-				: host === "home"
-					? page.getByTestId("cross-project-task-switcher-section-column-scroll-container-remaining")
-					: page.getByTestId("cross-project-recently-active-task-switcher-panel");
+		host.endsWith("home") && !isHomePageStackedOnMobile
+			? page.getByTestId(`cross-project-task-switcher-section-column-scroll-container-${sectionId}`)
+			: page.getByTestId("cross-project-recently-active-task-switcher-panel");
 	const rows = scrollContainer.locator(
-		host.startsWith("single-")
-			? '[data-task-card-render-role="canonical_card_in_its_stage_list"]'
-			: '[data-cross-project-task-switcher-section="remaining"][data-cross-project-task-switcher-task-id]',
+		`[data-cross-project-task-switcher-section="${sectionId}"][data-cross-project-task-switcher-task-id]`,
 	);
 	await expect(rows.first()).toBeVisible();
 	return { scrollContainer, rows, pageErrors };
+}
+
+function taskSectionIdOfHost(host: "home" | "focus" | "single-home" | "single-focus"): "remaining" | "review" {
+	return host.startsWith("single-") ? "review" : "remaining";
 }
 
 async function measureList(scrollContainer: Locator) {
@@ -147,7 +154,7 @@ async function measureList(scrollContainer: Locator) {
 		scrollHeight: root.scrollHeight,
 		rows: [
 			...root.querySelectorAll<HTMLElement>(
-				'[data-cross-project-task-switcher-section="remaining"][data-cross-project-task-switcher-task-id], [data-task-card-render-role="canonical_card_in_its_stage_list"]',
+				'[data-cross-project-task-switcher-section="remaining"][data-cross-project-task-switcher-task-id], [data-cross-project-task-switcher-section="review"][data-cross-project-task-switcher-task-id]',
 			),
 		].map((row) => {
 			const rect = row.getBoundingClientRect();
@@ -183,18 +190,14 @@ for (const host of ["home", "focus", "single-home", "single-focus"] as const) {
 		await scrollContainer.evaluate((element) => {
 			element.scrollTop = 0;
 		});
-		const headerHeight = host.endsWith("focus") || host === "focus" ? 32 : 40;
+		const headerHeight = host.endsWith("focus")
+			? FOCUS_VIEW_TASK_GROUP_HEADER_HEIGHT_PX
+			: BOARD_TASK_GROUP_HEADER_HEIGHT_PX;
 		await expectFirstCardTouchesPrecedingHeaderOrControls(rows.first(), headerHeight);
-		const pinned = host.startsWith("single-")
-			? page
-					.locator(
-						'[data-task-pinboard-container] [data-task-card-render-role="pinned_card_copy_in_task_pinboard"]',
-					)
-					.first()
-			: page
-					.getByTestId("cross-project-task-switcher-section-pinned")
-					.locator("[data-cross-project-task-switcher-task-id]")
-					.first();
+		const pinned = page
+			.getByTestId("cross-project-task-switcher-section-pinned")
+			.locator("[data-cross-project-task-switcher-task-id]")
+			.first();
 		await expectFirstCardTouchesPrecedingHeaderOrControls(pinned, headerHeight);
 		const before = await measureList(scrollContainer);
 		const cardBounds = (await rows.first().boundingBox())!;
@@ -203,10 +206,7 @@ for (const host of ["home", "focus", "single-home", "single-focus"] as const) {
 		await expect(toolbar).toHaveAttribute("data-task-card-action-toolbar-state", "visible");
 		await expect(toolbar).toHaveCSS("visibility", "visible");
 		await expect.poll(() => measureList(scrollContainer)).toEqual(before);
-		const button = toolbar.getByRole("button", {
-			name: host.startsWith("single-") ? "Move task to validation" : "Keep expanded in list",
-			exact: true,
-		});
+		const button = toolbar.getByRole("button", { name: "Keep expanded in list", exact: true });
 		const buttonBounds = (await button.boundingBox())!;
 		const coveredHeaderPoint = { x: buttonBounds.x + buttonBounds.width / 2, y: cardBounds.y - 2 };
 		expect(
@@ -216,54 +216,44 @@ for (const host of ["home", "focus", "single-home", "single-focus"] as const) {
 			),
 		).toBe(true);
 		await page.mouse.click(coveredHeaderPoint.x, coveredHeaderPoint.y);
-		if (host.startsWith("single-")) await expect(page.getByLabel("动作结果")).toHaveText("validation:hover-0");
-		else await expect(rows.first()).toHaveAttribute(expansionStateAttribute, "kept_expanded_in_list");
+		await expect(rows.first()).toHaveAttribute(expansionStateAttribute, "kept_expanded_in_list");
 		await page.mouse.move(1200, 10);
 		await page.getByRole("button", { name: "恢复卡片内容" }).focus();
 		await expect(await taskCardActionToolbar(rows.first())).toHaveAttribute(
 			"data-task-card-action-toolbar-state",
 			"hidden",
 		);
-		if (host === "home") {
-			await page.getByRole("button", { name: "Collapse Recent", exact: true }).click();
-			await expect(page.getByRole("button", { name: "Expand Recent", exact: true })).toBeVisible();
-			await page.getByRole("button", { name: "Expand Recent", exact: true }).click();
+		if (host.endsWith("home")) {
+			const sectionTitle = host === "home" ? "Recent" : "Review";
+			await page.getByRole("button", { name: `Collapse ${sectionTitle}`, exact: true }).click();
+			await expect(page.getByRole("button", { name: `Expand ${sectionTitle}`, exact: true })).toBeVisible();
+			await page.getByRole("button", { name: `Expand ${sectionTitle}`, exact: true }).click();
 		} else if (host === "focus") {
-			await page.getByRole("button", { name: /^Recent 筛选与排序/ }).click();
-			await expect(page.getByRole("dialog", { name: "Recent 筛选与排序" })).toBeVisible();
+			await page.getByRole("button", { name: /^Recent 筛选/ }).click();
+			await expect(page.getByRole("dialog", { name: "Recent 筛选" })).toBeVisible();
 		}
 		await page.screenshot({ path: test.info().outputPath(`${host}-first-card-spacing.png`) });
 		expect(pageErrors).toEqual([]);
 	});
 }
 
-test("单项目吸顶副本紧贴 32px 标题，按钮不改变 rail 高度，键盘拖拽保持唯一卡片身份", async ({ page }) => {
-	const { scrollContainer, rows, pageErrors } = await mountHoverExpansionHarness(page, "single-focus", 0, true);
-	await scrollContainer.evaluate((element) => {
-		element.scrollTop = element.scrollHeight;
+for (const host of ["single-home", "focus"] as const) {
+	test(`${host} 指针离开列表后回到完全相同的坐标，仍按真实移动展开`, async ({ page }) => {
+		// 「坐标没变 = 布局把行换到静止光标下」只在指针留在列表里时成立。行换分区后新行恰好落在之前
+		// hover 过的位置时，回来的那次移动与上次记录的坐标相同，不能被当成布局抖动而一直不展开。
+		const { rows, pageErrors } = await mountHoverExpansionHarness(page, host);
+		const row = rows.nth(1);
+		const rect = (await row.boundingBox())!;
+		const samePoint = { x: rect.x + 35, y: rect.y + rect.height / 2 };
+		await page.mouse.move(samePoint.x, samePoint.y);
+		await expect(row).toHaveAttribute(expansionStateAttribute, "expanded_in_place_by_hover");
+		await page.mouse.move(1, 1);
+		await expect(row).toHaveAttribute(expansionStateAttribute, "compact_row");
+		await page.mouse.move(samePoint.x, samePoint.y);
+		await expect(row).toHaveAttribute(expansionStateAttribute, "expanded_in_place_by_hover");
+		expect(pageErrors).toEqual([]);
 	});
-	const copy = page.locator('[data-task-card-render-role="focused_card_copy_under_sticky_stage_header"]').first();
-	await expect(copy).toBeVisible();
-	await expectFirstCardTouchesPrecedingHeaderOrControls(copy, 32);
-	const rail = copy.locator("xpath=ancestor::*[contains(@class,'kb-stage-header-rail')]");
-	const beforeHeight = (await rail.boundingBox())!.height;
-	const copyBounds = (await copy.boundingBox())!;
-	await page.mouse.move(copyBounds.x + 20, copyBounds.y + 10);
-	const toolbar = await taskCardActionToolbar(copy);
-	await expect(toolbar).toHaveCSS("visibility", "visible");
-	expect((await rail.boundingBox())!.height).toBe(beforeHeight);
-	await scrollContainer.evaluate((element) => {
-		element.scrollTop = 0;
-	});
-	await rows.first().focus();
-	await page.keyboard.press("Space");
-	await expect(page.locator('[data-task-id="hover-0"]')).toHaveCSS("position", "fixed");
-	await page.keyboard.press("ArrowDown");
-	await page.keyboard.press("Space");
-	await expect(page.getByLabel("动作结果")).toHaveText("drag:hover-0");
-	await expect(page.locator('[data-task-id="hover-0"]')).toHaveCount(1);
-	expect(pageErrors).toEqual([]);
-});
+}
 
 test("浮动动作组通过原卡 Tab 顺序进入和离开，不抢占其他任务的焦点", async ({ page }) => {
 	const { rows } = await mountHoverExpansionHarness(page, "single-home");
@@ -278,11 +268,13 @@ test("浮动动作组通过原卡 Tab 顺序进入和离开，不抢占其他任
 });
 
 test("Shift+Tab 从后续控件反向进入最后动作，逐项遍历后回到来源前项", async ({ page }) => {
-	const { rows, pageErrors } = await mountHoverExpansionHarness(page, "single-home", 0, false, true);
+	// 固定展开在列表里的完整 Review 卡：动作组带全部动作。
+	const { rows, pageErrors } = await mountHoverExpansionHarness(page, "single-home", 0, false, true, ["hover-0"]);
+	await expect(rows.first()).toHaveAttribute(expansionStateAttribute, "kept_expanded_in_list");
 	await rows.first().locator("[data-task-card-action-toolbar-placeholder]").focus();
 	const toolbar = await taskCardActionToolbar(rows.first());
 	const actions = toolbar.locator("button:not(:disabled)");
-	await expect(actions).toHaveCount(9);
+	expect(await actions.count()).toBeGreaterThanOrEqual(9);
 	await expect(actions.first()).toBeFocused();
 	await page.keyboard.press("Shift+Tab");
 	await page.evaluate(() => document.activeElement?.setAttribute("data-reverse-tab-preceding-control", ""));
@@ -614,16 +606,20 @@ for (const host of ["home", "focus"] as const) {
 		await hoverRow(page, row);
 		const rail = page.locator(`[id="${await row.locator(".kb-board-card-shell").getAttribute("aria-owns")}"]`);
 		await expect(rail).toHaveCSS("opacity", "1");
+		// 附着区默认在卡面右侧；右边放不下（例如首页最右一列）时翻到左侧外缘。
+		const isAttachedOnLeft = (await rail.getAttribute("data-attachment-side")) === "left";
 		const surfaceBounds = await row.locator(".kb-board-card-surface").boundingBox();
 		const railBounds = await rail.boundingBox();
-		expect(railBounds!.x).toBeGreaterThanOrEqual(surfaceBounds!.x + surfaceBounds!.width);
+		if (isAttachedOnLeft) expect(railBounds!.x + railBounds!.width).toBeLessThanOrEqual(surfaceBounds!.x);
+		else expect(railBounds!.x).toBeGreaterThanOrEqual(surfaceBounds!.x + surfaceBounds!.width);
 		await expectFloatingCardWithinViewport(scrollContainer, row);
 		await rail.getByRole("button", { name: "查看关联任务" }).hover();
 		await expect(page.getByRole("dialog", { name: "关联任务预览" })).toBeVisible();
 		await expect(rail).toContainText("125");
 		const attachmentBounds = (await rail.boundingBox())!;
 		const cardBounds = (await row.locator(".kb-board-card-shell").boundingBox())!;
-		expect(attachmentBounds.x).toBeGreaterThanOrEqual(cardBounds.x + cardBounds.width - 1);
+		if (isAttachedOnLeft) expect(attachmentBounds.x + attachmentBounds.width).toBeLessThanOrEqual(cardBounds.x + 1);
+		else expect(attachmentBounds.x).toBeGreaterThanOrEqual(cardBounds.x + cardBounds.width - 1);
 		expect(attachmentBounds.y + attachmentBounds.height).toBeLessThanOrEqual(cardBounds.y + cardBounds.height + 1);
 		await page.getByRole("dialog", { name: "关联任务预览" }).hover();
 		await page.waitForTimeout(350);
@@ -653,7 +649,11 @@ for (const viewportWidth of [360, 390]) {
 						},
 					});
 				});
-				const { scrollContainer, rows, pageErrors } = await mountHoverExpansionHarness(page, host, 0, false, true);
+				// 固定展开在列表里的完整 Review 卡（首卡与后续卡）。
+				const { scrollContainer, rows, pageErrors } = await mountHoverExpansionHarness(page, host, 0, false, true, [
+					"hover-0",
+					"hover-1",
+				]);
 				await scrollContainer.evaluate((element) => {
 					element.scrollTop = 0;
 				});
@@ -732,7 +732,11 @@ for (const viewportWidth of [360, 390]) {
 						await toolbar.getByRole("button", { name: "显示任务操作", exact: true }).tap();
 					}
 					await expect(toolbar).toHaveAttribute("data-task-card-action-toolbar-disclosure-state", "expanded");
-					await expect(expandedActions.getByRole("button")).toHaveCount(actionNames.length);
+					// 固定展开的行另有「收起成精简行」开关，与九个任务动作同列。
+					await expect(expandedActions.getByRole("button")).toHaveCount(actionNames.length + 1);
+					await expect(
+						expandedActions.getByRole("button", { name: "Collapse to compact row", exact: true }),
+					).toBeVisible();
 					await expect.poll(() => measureList(scrollContainer)).toEqual(before);
 					const button = expandedActions.getByRole("button", { name: actionName, exact: true });
 					await expectTouchableAction(button, actionName);

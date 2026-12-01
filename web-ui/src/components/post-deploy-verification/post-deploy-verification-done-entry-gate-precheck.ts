@@ -134,7 +134,7 @@ const WEB_UI_BOARD_MUTATION_INITIATORS_OF_CLIENT_AUTOMATION: ReadonlySet<WebUiBo
 	"web_ui_client_automation_auto_review_pull_request_mode_completion",
 ]);
 
-export function isWebUiBoardMutationInitiatorClientAutomation(
+function isWebUiBoardMutationInitiatorClientAutomation(
 	boardMutationInitiator: WebUiBoardMutationInitiator | null | undefined,
 ): boolean {
 	return (

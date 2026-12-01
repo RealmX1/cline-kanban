@@ -5,11 +5,12 @@ import { TaskCardBodyVisualDensityProvider } from "../src/components/task-card-b
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import "../src/styles/globals.css";
 
-// 只挂真实卡体，不连接运行时、不写用户看板；覆盖无 Git 元数据的所有共享渲染角色。
+// 只挂真实卡体，不连接运行时、不写用户看板；覆盖无 Git 元数据、动作组浮动（悬停 / 聚焦才显示）的共享渲染角色：
+// 完全可交互的卡（第 0 张）、左栏当前任务的只读副本（第 1 张，单击不激活）、统一任务视图里展开的行。
+// 手机详情顶部与关联预览副本的动作组常驻文档流，由各自的浏览器测试覆盖。
 const renderRoles: TaskCardBodyRenderRole[] = [
-	"canonical_card_in_its_stage_list",
-	"focused_card_copy_under_sticky_stage_header",
-	"pinned_card_copy_in_task_pinboard",
+	"task_card_copy_in_post_deploy_verification_panel_entry",
+	"focused_task_card_copy_in_cross_project_task_switcher",
 	"expanded_card_copy_in_cross_project_task_switcher_row",
 ];
 const useKnownInplaceWorkspacePath = new URLSearchParams(location.search).has("known-inplace-path");

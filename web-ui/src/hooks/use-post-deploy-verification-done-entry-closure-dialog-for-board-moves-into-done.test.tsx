@@ -45,7 +45,6 @@ it("A 的迟到核对请求在背景已切到 B 后仍绑定 A 的看板和一�
 		await act(async () =>
 			openRequestFromA({
 				taskId: "same-task",
-				insertAtIndexWithinDoneBoardColumn: undefined,
 				runtimeRejectedMoveIntoDoneForMissingClosureReasons: false,
 			}),
 		);

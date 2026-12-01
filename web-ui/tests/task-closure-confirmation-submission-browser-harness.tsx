@@ -33,7 +33,6 @@ function CurrentProjectClosureHarness() {
 	});
 	const [sessions, setSessions] = useState<Record<string, RuntimeTaskSessionSummary>>({});
 	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-	const [, setIsClearTrashDialogOpen] = useState(false);
 	const [, setIsGitHistoryOpen] = useState(false);
 	const actions = useBoardInteractions({
 		board,
@@ -44,7 +43,6 @@ function CurrentProjectClosureHarness() {
 		selectedTaskId,
 		setSelectedTaskId,
 		currentProjectId: "isolated-current-project",
-		setIsClearTrashDialogOpen,
 		setIsGitHistoryOpen,
 		fetchTaskWorkspaceInfo,
 		sendTaskSessionInput: sendTaskInput,

@@ -4,8 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { CardDetailView } from "@/components/card-detail-view";
 import type { AgentTerminalPanelProps } from "@/components/detail-panels/agent-terminal-panel";
+import {
+	CrossProjectRecentlyActiveTaskSwitcherHostContextProvider,
+	type CrossProjectRecentlyActiveTaskSwitcherHostContextValue,
+} from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { NonModalFloatingFormWindowHostProvider } from "@/components/non-modal-floating-form-window-host-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { createViewingSystemModelForTests } from "@/hooks/viewing-system-model-test-fixtures";
 import { DEFAULT_DETAIL_TERMINAL_PANEL_WIDTH_PX } from "@/resize/use-card-detail-layout";
 import { useSidebarVisibilityLayout } from "@/resize/use-sidebar-visibility-layout";
 import * as agentSystemPromptQueries from "@/runtime/agent-system-prompt-query";
@@ -103,8 +108,8 @@ vi.mock("@/components/detail-panels/agent-conversation-chat-panel", () => ({
 	}),
 }));
 
-vi.mock("@/components/detail-panels/column-context-panel", () => ({
-	ColumnContextPanel: () => <div data-testid="column-context-panel" />,
+vi.mock("@/components/detail-panels/viewing-system-panel", () => ({
+	ViewingSystemPanel: () => <div data-testid="viewing-system-panel" />,
 }));
 
 vi.mock("@/components/detail-panels/diff-viewer-panel", () => ({
@@ -328,16 +333,6 @@ function createSelectionWithSiblingCards(): CardSelection {
 	};
 }
 
-function dispatchKeyDown(
-	target: EventTarget,
-	init: { key: string; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean },
-): void {
-	act(() => {
-		// react-hotkeys-hook 按 `event.code` 匹配键位，jsdom 不会自己补，测试里必须显式给。
-		target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, code: init.key, ...init }));
-	});
-}
-
 // 真实应用把 TooltipProvider 挂在 main.tsx 的根上（Radix 的 Tooltip 没有 Provider 会直接抛），
 // 这里照同一个形态包裹整个 root，而不是给每一处 render 各加一层——后者只会制造大片与被测行为无关的改动。
 function createRootRenderingInsideTooltipProvider(mountContainer: HTMLElement): Root {
@@ -388,8 +383,6 @@ describe("CardDetailView", () => {
 						sessionSummary={summary}
 						taskSessions={{ "task-1": summary }}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						bottomTerminalOpen={false}
 						bottomTerminalTaskId={null}
@@ -441,8 +434,6 @@ describe("CardDetailView", () => {
 						sessionSummary={null}
 						taskSessions={{}}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						bottomTerminalOpen={false}
 						bottomTerminalTaskId={null}
@@ -489,8 +480,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -557,8 +546,6 @@ describe("CardDetailView", () => {
 					exploratoryFindings={[]}
 					explorationThreadGraph={{ queryPhase: "idle", view: null, turnSourceUnavailableSessionIds: [] }}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -621,8 +608,6 @@ describe("CardDetailView", () => {
 						sessionSummary={createSessionSummary(selection.card.id)}
 						taskSessions={projectId === "old-project" ? { [sideSessionId]: sideSession } : {}}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						bottomTerminalOpen={false}
 						bottomTerminalTaskId={null}
@@ -664,8 +649,6 @@ describe("CardDetailView", () => {
 							sessionSummary={null}
 							taskSessions={{}}
 							onSessionSummary={() => {}}
-							onCardSelect={() => {}}
-							onTaskDragEnd={() => {}}
 							onMoveToTrash={() => {}}
 							bottomTerminalOpen={false}
 							bottomTerminalTaskId={null}
@@ -780,8 +763,6 @@ describe("CardDetailView", () => {
 					taskSessions={{ "task-1": sessionSummary }}
 					onCreateTaskConversationSession={async () => ({ ok: true })}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -868,8 +849,6 @@ describe("CardDetailView", () => {
 					taskSessions={{ "task-1": mainSummary, [childTaskId]: childSummary }}
 					onCreateTaskConversationSession={async () => ({ ok: true })}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -924,8 +903,6 @@ describe("CardDetailView", () => {
 						sessionSummary={sessionSummary}
 						taskSessions={{ "task-1": sessionSummary }}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveCardToReview={onMoveCardToReview}
 						moveToReviewLoadingById={moveToReviewLoadingById}
 						onMoveToTrash={() => {}}
@@ -983,8 +960,6 @@ describe("CardDetailView", () => {
 					taskSessions={{ "task-1": sessionSummary }}
 					onCreateTaskConversationSession={async () => ({ ok: true })}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1027,8 +1002,6 @@ describe("CardDetailView", () => {
 					taskSessions={{ "task-1": sessionSummary }}
 					onCreateTaskConversationSession={async () => ({ ok: true })}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1064,8 +1037,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1113,8 +1084,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1149,8 +1118,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1185,8 +1152,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1211,8 +1176,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1261,8 +1224,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1300,8 +1261,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1353,8 +1312,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1381,8 +1338,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					gitHistoryPanel={<div data-testid="git-history-panel">Git history</div>}
 					onCloseGitHistory={onCloseGitHistory}
@@ -1418,8 +1373,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1444,8 +1397,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1473,8 +1424,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1512,8 +1461,6 @@ describe("CardDetailView", () => {
 					}}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1551,8 +1498,6 @@ describe("CardDetailView", () => {
 					}}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1583,8 +1528,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1614,8 +1557,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1643,8 +1584,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1676,8 +1615,6 @@ describe("CardDetailView", () => {
 					})}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1701,8 +1638,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1729,8 +1664,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1755,8 +1688,6 @@ describe("CardDetailView", () => {
 						sessionSummary={null}
 						taskSessions={{}}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						bottomTerminalOpen={false}
 						bottomTerminalTaskId={null}
@@ -1833,8 +1764,6 @@ describe("CardDetailView", () => {
 							...(selectsSideSession ? { [targetSessionId]: sideSession } : {}),
 						}}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						onAddReviewComments={onAddReviewComments}
 						bottomTerminalOpen={false}
@@ -1885,8 +1814,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					onAddReviewComments={onAddReviewComments}
 					bottomTerminalOpen={false}
@@ -1922,8 +1849,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					onSendReviewComments={onSendReviewComments}
 					bottomTerminalOpen={false}
@@ -1959,8 +1884,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -1984,8 +1907,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -2030,8 +1951,6 @@ describe("CardDetailView", () => {
 						sessionSummary={null}
 						taskSessions={{}}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						bottomTerminalOpen={false}
 						bottomTerminalTaskId={null}
@@ -2084,8 +2003,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -2121,8 +2038,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					onMoveToValidation={() => {}}
 					bottomTerminalOpen={false}
@@ -2155,8 +2070,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={onMoveToTrash}
 					onMoveToValidation={onMoveToValidation}
 					bottomTerminalOpen={false}
@@ -2197,8 +2110,6 @@ describe("CardDetailView", () => {
 					sessionSummary={null}
 					taskSessions={{}}
 					onSessionSummary={() => {}}
-					onCardSelect={() => {}}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={onMoveToTrash}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -2223,134 +2134,9 @@ describe("CardDetailView", () => {
 		expect(onMoveToTrash).toHaveBeenCalledTimes(1);
 	});
 
-	describe("切换相邻 task card 的热键", () => {
-		async function renderDetailViewWithSiblingCards(onCardSelect: (cardId: string) => void): Promise<void> {
-			await act(async () => {
-				root.render(
-					<CardDetailView
-						selection={createSelectionWithSiblingCards()}
-						currentProjectId="workspace-1"
-						selectedAgentId="omp"
-						runtimeConfig={createRuntimeConfigWithOmpSessionTransportDefault("acp_stdio_subprocess")}
-						sessionSummary={null}
-						taskSessions={{}}
-						onSessionSummary={() => {}}
-						onCardSelect={onCardSelect}
-						onTaskDragEnd={() => {}}
-						onMoveToTrash={() => {}}
-						bottomTerminalOpen={false}
-						bottomTerminalTaskId={null}
-						bottomTerminalSummary={null}
-						onBottomTerminalClose={() => {}}
-					/>,
-				);
-			});
-		}
-
-		it("裸方向键不再切卡 —— 焦点已交给 agent 输入入口，上下键该归光标所有", async () => {
-			const onCardSelect = vi.fn();
-			await renderDetailViewWithSiblingCards(onCardSelect);
-
-			dispatchKeyDown(document, { key: "ArrowUp" });
-			dispatchKeyDown(document, { key: "ArrowDown" });
-			dispatchKeyDown(document, { key: "ArrowLeft" });
-			dispatchKeyDown(document, { key: "ArrowRight" });
-
-			expect(onCardSelect).not.toHaveBeenCalled();
-		});
-
-		it("alt+↑ / alt+↓ 在当前列内切到前 / 后一张卡", async () => {
-			const onCardSelect = vi.fn();
-			await renderDetailViewWithSiblingCards(onCardSelect);
-
-			dispatchKeyDown(document, { key: "ArrowUp", altKey: true });
-			expect(onCardSelect).toHaveBeenCalledWith("task-1");
-
-			dispatchKeyDown(document, { key: "ArrowDown", altKey: true });
-			expect(onCardSelect).toHaveBeenLastCalledWith("task-3");
-		});
-
-		// 切卡遍历的是数据模型 selection.column.cards，与同一张卡在 DOM 里出现几次无关。
-		// 置顶板给卡加了「分身」这件事不该改变 alt+↑/↓ 的序列。
-		it("卡片被置顶到置顶板后 alt+↑ / alt+↓ 的切卡序列不变", async () => {
-			const onCardSelect = vi.fn();
-			const selection = createSelectionWithSiblingCards();
-			const pinnedSelection: CardSelection = {
-				...selection,
-				allColumns: selection.allColumns.map((column) =>
-					column.id === "in_progress"
-						? {
-								...column,
-								cards: column.cards.map((card) => ({ ...card, pinnedToTaskPinboardAt: 5_000 })),
-							}
-						: column,
-				),
-			};
-			await act(async () => {
-				root.render(
-					<CardDetailView
-						selection={pinnedSelection}
-						currentProjectId="workspace-1"
-						selectedAgentId="omp"
-						runtimeConfig={createRuntimeConfigWithOmpSessionTransportDefault("acp_stdio_subprocess")}
-						sessionSummary={null}
-						taskSessions={{}}
-						onSessionSummary={() => {}}
-						onCardSelect={onCardSelect}
-						onTaskDragEnd={() => {}}
-						onMoveToTrash={() => {}}
-						bottomTerminalOpen={false}
-						bottomTerminalTaskId={null}
-						bottomTerminalSummary={null}
-						onBottomTerminalClose={() => {}}
-					/>,
-				);
-			});
-
-			dispatchKeyDown(document, { key: "ArrowUp", altKey: true });
-			expect(onCardSelect).toHaveBeenCalledWith("task-1");
-
-			dispatchKeyDown(document, { key: "ArrowDown", altKey: true });
-			expect(onCardSelect).toHaveBeenLastCalledWith("task-3");
-		});
-
-		it("焦点落在输入框里时 alt+↑ / alt+↓ 依然切卡", async () => {
-			const onCardSelect = vi.fn();
-			await renderDetailViewWithSiblingCards(onCardSelect);
-			const textarea = document.createElement("textarea");
-			document.body.appendChild(textarea);
-			textarea.focus();
-
-			dispatchKeyDown(textarea, { key: "ArrowDown", altKey: true });
-
-			expect(onCardSelect).toHaveBeenCalledWith("task-3");
-			textarea.remove();
-		});
-
-		it("对话框内不切卡 —— 对话框自己管键盘导航", async () => {
-			const onCardSelect = vi.fn();
-			await renderDetailViewWithSiblingCards(onCardSelect);
-			const dialog = document.createElement("div");
-			dialog.setAttribute("role", "dialog");
-			const dialogInput = document.createElement("input");
-			dialog.appendChild(dialogInput);
-			document.body.appendChild(dialog);
-
-			dispatchKeyDown(dialogInput, { key: "ArrowUp", altKey: true });
-
-			expect(onCardSelect).not.toHaveBeenCalled();
-			dialog.remove();
-		});
-
-		it("ctrl+alt+↑ 不切卡 —— Windows 的 AltGr 会同时置位 ctrl 与 alt", async () => {
-			const onCardSelect = vi.fn();
-			await renderDetailViewWithSiblingCards(onCardSelect);
-
-			dispatchKeyDown(document, { key: "ArrowUp", altKey: true, ctrlKey: true });
-
-			expect(onCardSelect).not.toHaveBeenCalled();
-		});
-
+	describe("相邻任务热键的终端接管声明", () => {
+		// alt+↑/↓ 的相邻任务导航由 App 层的统一任务视图处理（useViewingSystemFocusViewAdjacentTaskKeyboardNavigation），
+		// 详情视图只负责让其中的终端知道自己挂在接管这条热键的视图里。
 		it("详情视图里的每个终端面板都声明自己是切卡热键的接管者", async () => {
 			// alt+↑/↓ 能不能穿过 xterm，取决于终端知不知道「自己挂在注册了这条热键的视图里」。
 			// 这条声明只有详情视图该给：首页底部 shell 终端与首页侧栏 agent 终端没有接管者，
@@ -2365,8 +2151,6 @@ describe("CardDetailView", () => {
 						sessionSummary={null}
 						taskSessions={{}}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						bottomTerminalOpen
 						bottomTerminalTaskId="__detail_terminal__:task-2"
@@ -2381,21 +2165,51 @@ describe("CardDetailView", () => {
 				expect(panelProps.isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView).toBe(true);
 			}
 		});
+	});
 
-		it("已被别处 preventDefault 的按键不切卡", async () => {
-			const onCardSelect = vi.fn();
-			await renderDetailViewWithSiblingCards(onCardSelect);
-			const consumer = document.createElement("div");
-			document.body.appendChild(consumer);
-			consumer.addEventListener("keydown", (event) => {
-				event.preventDefault();
+	it("左栏只在宿主 context 带统一任务视图模型时渲染 ViewingSystemPanel", async () => {
+		const renderView = async (host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue | null) => {
+			await act(async () => {
+				root.render(
+					<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider value={host}>
+						<CardDetailView
+							selection={createSelectionInColumn("in_progress")}
+							currentProjectId="workspace-1"
+							sessionSummary={null}
+							taskSessions={{}}
+							onSessionSummary={() => {}}
+							onMoveToTrash={() => {}}
+							bottomTerminalOpen={false}
+							bottomTerminalTaskId={null}
+							bottomTerminalSummary={null}
+							onBottomTerminalClose={() => {}}
+						/>
+					</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>,
+				);
 			});
+		};
+		const hostWithoutViewingSystemModel: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
+			projects: [],
+			notificationLogByWorkspaceId: {},
+			currentProjectId: "workspace-1",
+			isBoardScopeAllProjectsSelected: false,
+			focusedTaskInProject: { workspaceId: "workspace-1", taskId: "task-1" },
+			onOpenTaskInProject: vi.fn(),
+			onRequestPinCurrentProjectTaskToTaskPinboard: vi.fn(),
+			onUnpinCurrentProjectTaskFromTaskPinboard: vi.fn(),
+			onEditCurrentProjectTaskPinboardPinReason: vi.fn(),
+		};
 
-			dispatchKeyDown(consumer, { key: "ArrowUp", altKey: true });
+		await renderView(null);
+		expect(container.querySelector('[data-testid="viewing-system-panel"]')).toBeNull();
 
-			expect(onCardSelect).not.toHaveBeenCalled();
-			consumer.remove();
-		});
+		await renderView(hostWithoutViewingSystemModel);
+		expect(container.querySelector('[data-testid="viewing-system-panel"]')).toBeNull();
+
+		await renderView({ ...hostWithoutViewingSystemModel, viewingSystemModel: createViewingSystemModelForTests() });
+		const panel = container.querySelector('[data-testid="viewing-system-panel"]');
+		expect(panel).not.toBeNull();
+		expect(panel?.closest("[data-focus-view-task-list-sidebar]")).not.toBeNull();
 	});
 
 	it("turn 投影 refreshKey 只随低频边沿变化：流式 updatedAt 推进不重拉，turnOwner / checkpoint 边沿才重拉", async () => {
@@ -2411,8 +2225,6 @@ describe("CardDetailView", () => {
 						taskSessions={{ "task-1": sessionSummary }}
 						onCreateTaskConversationSession={async () => ({ ok: true })}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						bottomTerminalOpen={false}
 						bottomTerminalTaskId={null}
@@ -2517,8 +2329,6 @@ describe("CardDetailView", () => {
 								sessionSummary={mainSummary}
 								taskSessions={{ [taskId]: mainSummary, ...extraSessions }}
 								onSessionSummary={() => {}}
-								onCardSelect={() => {}}
-								onTaskDragEnd={() => {}}
 								onMoveToTrash={() => {}}
 								bottomTerminalOpen={false}
 								bottomTerminalTaskId={null}
@@ -2603,8 +2413,6 @@ describe("CardDetailView", () => {
 							sessionSummary={idleSummary}
 							taskSessions={{ fresh1: idleSummary }}
 							onSessionSummary={() => {}}
-							onCardSelect={() => {}}
-							onTaskDragEnd={() => {}}
 							onMoveToTrash={() => {}}
 							bottomTerminalOpen={false}
 							bottomTerminalTaskId={null}

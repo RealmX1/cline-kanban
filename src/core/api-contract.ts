@@ -2533,7 +2533,7 @@ export type RuntimeInProgressTaskDetail = z.infer<typeof runtimeInProgressTaskDe
 // 跨项目「最近活跃任务」切换面板（Focus View 左栏的 All projects 模式，见
 // docs/context-cross-project-recently-active-task-switcher.md）的 per-task 条目。
 //
-// 是上面 in_progress 明细的超集，且由同一个 per-card 构造函数产出（src/server/in-progress-task-detail-projection.ts），
+// 是上面 in_progress 明细的超集，且由同一个 per-card 构造函数产出（src/core/in-progress-task-detail-projection.ts），
 // 不是第二份实现。与它的区别只在**取景**：不按列取，而是取「非 Done 列、且近期被碰过 / 已置顶 / agent 正持有回合」
 // 的卡（取景判据见 isTaskCardWithinCrossProjectTaskSwitcherBroadcastScope）。区归属（Running / 缓存倒计时 /
 // 剩余）在前端按 now 现算，见 src/core/cross-project-recently-active-task-switcher-section-assignment.ts。
@@ -4073,9 +4073,25 @@ export const runtimeRecordTaskOpenedByUserResponseSchema = z.object({
 });
 export type RuntimeRecordTaskOpenedByUserResponse = z.infer<typeof runtimeRecordTaskOpenedByUserResponseSchema>;
 
-// 跨项目切换面板「显示更早」：按放宽后的时间窗现算全部项目的条目（不进 projects_updated 广播）。
+// 统一任务视图的 30 天 / 全部时间窗：按放宽后的时间窗现算本机项目的条目（不进 projects_updated 广播）。
+// 输入可选（旧 bundle 不带 input，按 30 天、全部本机项目）。workspaceIds 只与本机项目索引精确匹配：
+// 限定 ID（`<实例>~<ws>`）与未知 ID 一律忽略，绝不解析或拼路径。
+export const RUNTIME_CROSS_PROJECT_TASK_SWITCHER_EXTENDED_ACTIVITY_HORIZON_REQUEST_MAXIMUM_WORKSPACE_ID_COUNT = 500;
+export const runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema = z.object({
+	activityHorizon: z.enum(["last_30_days", "all_time"]).optional(),
+	workspaceIds: z
+		.array(z.string().min(1))
+		.max(RUNTIME_CROSS_PROJECT_TASK_SWITCHER_EXTENDED_ACTIVITY_HORIZON_REQUEST_MAXIMUM_WORKSPACE_ID_COUNT)
+		.optional(),
+	// 只返回广播取景（7 天）之外的条目：客户端本来就按「广播优先、快照只补范围外」合并，省掉重复载荷。
+	omitsEntriesWithinBroadcastActivityScope: z.boolean().optional(),
+});
+export type RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest = z.infer<
+	typeof runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema
+>;
 export const runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema = z.object({
-	activityHorizonMs: z.number(),
+	// null 表示「全部」。
+	activityHorizonMs: z.number().nullable(),
 	projects: z.array(
 		z.object({
 			workspaceId: z.string(),

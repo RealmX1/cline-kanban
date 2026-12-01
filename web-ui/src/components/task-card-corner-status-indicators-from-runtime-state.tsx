@@ -25,11 +25,11 @@ export function TaskCardCornerStatusIndicatorsFromRuntimeState({
 	const nowMs = useSharedCoarseClockTimestampMs();
 	const resolvedWorkspaceId = workspaceId ?? host?.currentProjectId;
 	const entryKey = resolvedWorkspaceId ? buildCrossProjectTaskSwitcherEntryKey(resolvedWorkspaceId, taskId) : null;
-	const sectionsModel = host?.crossProjectTaskSwitcherSectionsModel;
+	const viewingSystemModel = host?.viewingSystemModel;
 	const hasUnreadHandoffNotification = Boolean(
 		entryKey &&
-			(sectionsModel
-				? sectionsModel.unreadHandoffEntryKeys.has(entryKey)
+			(viewingSystemModel
+				? viewingSystemModel.unreadHandoffEntryKeys.has(entryKey)
 				: host?.notificationLogByWorkspaceId[resolvedWorkspaceId ?? ""]?.some(
 						(entry) => entry.taskId === taskId && entry.visitedAt === null,
 					)),
@@ -50,9 +50,12 @@ export function TaskCardCornerStatusIndicatorsFromRuntimeState({
 				)
 			: Boolean(
 					entryKey &&
-						sectionsModel?.sections.runningEntries.some(
-							({ workspaceId: runningWorkspaceId, entry }) =>
-								buildCrossProjectTaskSwitcherEntryKey(runningWorkspaceId, entry.taskId) === entryKey,
+						viewingSystemModel?.sections.some((section) =>
+							section.entries.some(
+								({ workspaceId: entryWorkspaceId, entry }) =>
+									buildCrossProjectTaskSwitcherEntryKey(entryWorkspaceId, entry.taskId) === entryKey &&
+									isCrossProjectTaskSwitcherEntryRunning(entry, nowMs),
+							),
 						),
 				));
 	return (

@@ -1,13 +1,12 @@
 import type { Dispatch, SetStateAction } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { findCardSelection } from "@/state/board-state";
 import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
-import type { BoardCard, BoardData, TaskEditorSubmitOptions } from "@/types";
+import type { BoardData, TaskEditorSubmitOptions } from "@/types";
 import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 
 interface UseTaskStartActionsInput {
 	board: BoardData;
-	currentProjectId: string | null;
 	handleCreateTask: (options?: TaskEditorSubmitOptions) => string | null;
 	handleCreateTasks: (prompts: string[], options?: TaskEditorSubmitOptions) => string[];
 	handleStartTask: (taskId: string) => void;
@@ -20,36 +19,16 @@ export interface UseTaskStartActionsResult {
 	handleCreateAndStartTasks: (prompts: string[], options?: TaskEditorSubmitOptions) => string[];
 	handleCreateStartAndOpenTask: (options?: TaskEditorSubmitOptions) => string | null;
 	handleStartTaskFromBoard: (taskId: string) => void;
-	// 一同发起指定的几张 Backlog 卡（多选发起用）；不在 Backlog 的跳过。
-	handleStartBacklogTasksByIds: (taskIds: string[]) => void;
-	pendingStartAllReadyBacklogTaskCards: BoardCard[] | null;
-	requestStartAllReadyBacklogTasksConfirmation: () => void;
-	confirmStartAllReadyBacklogTasks: () => void;
-	cancelStartAllReadyBacklogTasksConfirmation: () => void;
-}
-
-interface PendingStartAllReadyBacklogTasksConfirmation {
-	projectId: string | null;
-	requestedTaskIds: string[];
-}
-
-// 过渡语义（dd2db 1a）：任务连线已退役、等待门（阶段 3）尚未落地，backlog 里的卡全部视为可启动。
-export function getStartableBacklogTaskIds(board: BoardData): string[] {
-	return (
-		board.columns
-			.find((column) => column.id === "backlog")
-			?.cards.filter(
-				(card) =>
-					!isTaskCardDisplayedOutsideItsStage(card) &&
-					!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card),
-			)
-			.map((card) => card.id) ?? []
-	);
+	// 一同发起指定的几张 Backlog 卡（多选发起用）：按选中时的代次核对，不在 Backlog 的、整板里已是同号新卡的、
+	// 已搁置或迁移围栏中的跳过。
+	// 阶段级「启动全部」已退役：人用多选发起，AI 用 `kanban task list --column backlog` + `kanban task start --task-id`。
+	handleStartBacklogTaskCardsOfSelectedIncarnations: (
+		taskCards: readonly { taskId: string; expectedTaskIncarnationCreatedAtEpochMs: number }[],
+	) => void;
 }
 
 export function useTaskStartActions({
 	board,
-	currentProjectId,
 	handleCreateTask,
 	handleCreateTasks,
 	handleStartTask,
@@ -60,8 +39,6 @@ export function useTaskStartActions({
 	const latestTaskStartBoardRef = useRef({ board });
 	latestTaskStartBoardRef.current = { board };
 	const [pendingTaskStartAfterCreateIds, setPendingTaskStartAfterCreateIds] = useState<string[] | null>(null);
-	const [pendingStartAllReadyBacklogTasksConfirmation, setPendingStartAllReadyBacklogTasksConfirmation] =
-		useState<PendingStartAllReadyBacklogTasksConfirmation | null>(null);
 
 	const startBacklogTasks = useCallback(
 		(taskIds: string[]) => {
@@ -88,6 +65,27 @@ export function useTaskStartActions({
 		[handleStartAllBacklogTasks, handleStartTask],
 	);
 
+	const handleStartBacklogTaskCardsOfSelectedIncarnations = useCallback(
+		(taskCards: readonly { taskId: string; expectedTaskIncarnationCreatedAtEpochMs: number }[]) => {
+			const { board } = latestTaskStartBoardRef.current;
+			// 按当前项目的整板复核（它比列表广播新）：只剩一张时走单卡启动，而单卡启动会解除 Backlog 卡的搁置，
+			// 所以确认期间被搁置、进入跨实例迁移围栏的卡要在这里跳过，与多张时的批量启动同一判据。
+			startBacklogTasks(
+				taskCards
+					.filter(({ taskId, expectedTaskIncarnationCreatedAtEpochMs }) => {
+						const selection = findCardSelection(board, taskId);
+						return (
+							selection?.card.createdAt === expectedTaskIncarnationCreatedAtEpochMs &&
+							!isTaskCardDisplayedOutsideItsStage(selection.card) &&
+							!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card)
+						);
+					})
+					.map(({ taskId }) => taskId),
+			);
+		},
+		[startBacklogTasks],
+	);
+
 	const handleStartTaskFromBoard = useCallback(
 		(taskId: string) => {
 			const { board } = latestTaskStartBoardRef.current;
@@ -100,59 +98,6 @@ export function useTaskStartActions({
 		},
 		[handleStartTask, startBacklogTasks],
 	);
-
-	const requestStartAllReadyBacklogTasksConfirmation = useCallback(() => {
-		const { board } = latestTaskStartBoardRef.current;
-		const backlogTaskIds = getStartableBacklogTaskIds(board);
-
-		if (backlogTaskIds.length === 0) {
-			return;
-		}
-		setPendingStartAllReadyBacklogTasksConfirmation({
-			projectId: currentProjectId,
-			requestedTaskIds: backlogTaskIds,
-		});
-	}, [currentProjectId]);
-
-	const pendingStartAllReadyBacklogTaskCards = useMemo(() => {
-		if (
-			!pendingStartAllReadyBacklogTasksConfirmation ||
-			pendingStartAllReadyBacklogTasksConfirmation.projectId !== currentProjectId
-		) {
-			return null;
-		}
-
-		const currentlyStartableTaskIds = new Set(getStartableBacklogTaskIds(board));
-		return pendingStartAllReadyBacklogTasksConfirmation.requestedTaskIds
-			.filter((taskId) => currentlyStartableTaskIds.has(taskId))
-			.map((taskId) => findCardSelection(board, taskId)?.card ?? null)
-			.filter((card): card is BoardCard => card !== null);
-	}, [board, currentProjectId, pendingStartAllReadyBacklogTasksConfirmation]);
-
-	const cancelStartAllReadyBacklogTasksConfirmation = useCallback(() => {
-		setPendingStartAllReadyBacklogTasksConfirmation(null);
-	}, []);
-
-	const confirmStartAllReadyBacklogTasks = useCallback(() => {
-		const confirmedTaskIds = pendingStartAllReadyBacklogTaskCards?.map((card) => card.id) ?? [];
-		setPendingStartAllReadyBacklogTasksConfirmation(null);
-		startBacklogTasks(confirmedTaskIds);
-	}, [pendingStartAllReadyBacklogTaskCards, startBacklogTasks]);
-
-	useEffect(() => {
-		setPendingStartAllReadyBacklogTasksConfirmation((currentConfirmation) => {
-			if (!currentConfirmation || currentConfirmation.projectId === currentProjectId) {
-				return currentConfirmation;
-			}
-			return null;
-		});
-	}, [currentProjectId]);
-
-	useEffect(() => {
-		if (pendingStartAllReadyBacklogTasksConfirmation !== null && pendingStartAllReadyBacklogTaskCards?.length === 0) {
-			setPendingStartAllReadyBacklogTasksConfirmation(null);
-		}
-	}, [pendingStartAllReadyBacklogTaskCards, pendingStartAllReadyBacklogTasksConfirmation]);
 
 	const handleCreateAndStartTask = useCallback(
 		(options?: TaskEditorSubmitOptions): string | null => {
@@ -213,10 +158,6 @@ export function useTaskStartActions({
 		handleCreateAndStartTasks,
 		handleCreateStartAndOpenTask,
 		handleStartTaskFromBoard,
-		handleStartBacklogTasksByIds: startBacklogTasks,
-		pendingStartAllReadyBacklogTaskCards,
-		requestStartAllReadyBacklogTasksConfirmation,
-		confirmStartAllReadyBacklogTasks,
-		cancelStartAllReadyBacklogTasksConfirmation,
+		handleStartBacklogTaskCardsOfSelectedIncarnations,
 	};
 }

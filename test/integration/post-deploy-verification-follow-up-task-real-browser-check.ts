@@ -8,6 +8,13 @@ import type {
 } from "../../src/core/api-contract";
 import type { GetRelationNeighborhoodSummaryResponse } from "../../src/core/work-unit-relation-read-api-contract";
 import type { Page } from "../../web-ui/node_modules/playwright-core";
+import {
+	clickTaskCardActionOnViewingSystemRow,
+	expandViewingSystemSectionIfCollapsed,
+	pressTaskCardSideAttachmentAction,
+	viewingSystemMainTaskRow,
+	viewingSystemSection,
+} from "./viewing-system-real-browser-locators";
 
 export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(input: {
 	page: Page;
@@ -54,7 +61,7 @@ export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(inpu
 	if ((await zoneToggle.getAttribute("aria-expanded")) === "false") await zoneToggle.click();
 	const entry = page.locator(`[data-post-deploy-verification-task-entry="${input.sourceTaskId}"]`);
 	await entry.waitFor({ state: "visible" });
-	await entry.getByRole("button", { name: "定位部署后验证", exact: true }).click();
+	await pressTaskCardSideAttachmentAction(page, entry, "定位部署后验证");
 	await observeUntil(
 		async () => (await entry.getAttribute("class"))?.includes("verification-spotlight-active") === true,
 		"从其他项目定位来源 Task 自身验证",
@@ -71,13 +78,14 @@ export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(inpu
 	await entry.getByRole("checkbox", { name: "选择核对项：浏览器核对项甲", exact: true }).check();
 	await entry.getByRole("checkbox", { name: "选择核对项：浏览器核对项乙", exact: true }).check();
 	await entry.getByRole("button", { name: "下一步", exact: true }).click();
-	const dialog = page.getByRole("dialog").filter({ hasText: "New task" });
-	const prompt = dialog.getByPlaceholder("Describe the task...");
+	// 建卡浮窗的现行文案（与看板迁移无关的既有漂移，一并修正才能跑通）。
+	const dialog = page.getByRole("dialog").filter({ hasText: "创建任务" });
+	const prompt = dialog.getByPlaceholder("描述要完成的任务…");
 	await observeUntil(async () => (await prompt.inputValue()).includes("浏览器核对项乙"), "两项上下文预填");
 	expect(await prompt.inputValue()).toContain("浏览器核对项甲");
 	expect(await prompt.inputValue()).toContain("尚未核对，不代表验证失败");
 	expect(await dialog.getByTestId("task-creation-target-project-field").textContent()).toContain("e2e-project-alpha");
-	await dialog.getByLabel("Task name", { exact: true }).fill("[TEST]PDV 后续任务创建验收");
+	await dialog.getByLabel("任务名称（可选）", { exact: true }).fill("[TEST]PDV 后续任务创建验收");
 	await page.screenshot({ path: join(input.evidenceOutputDirectory, "pdv-follow-up-prefilled-desktop.png") });
 	recordCheck("跨项目面板多选预填两项上下文，目标项目锁定来源项目");
 	let failNextRelationWrite = true;
@@ -90,7 +98,7 @@ export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(inpu
 			await route.abort("failed");
 		} else await route.continue();
 	});
-	await dialog.getByRole("button", { name: "Create", exact: true }).click();
+	await dialog.getByRole("button", { name: /^创建任务/ }).click();
 	await observeUntil(async () => !failNextRelationWrite, "模拟的关系写入失败已发生");
 	await dialog.getByText(/已创建，关系尚未保存/).waitFor();
 	await dialog.getByText("Failed to fetch", { exact: true }).first().waitFor();
@@ -108,12 +116,12 @@ export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(inpu
 	await entry.getByRole("checkbox", { name: "选择核对项：浏览器核对项甲", exact: true }).check();
 	await entry.getByRole("checkbox", { name: "选择核对项：浏览器核对项乙", exact: true }).check();
 	await entry.getByRole("button", { name: "下一步", exact: true }).click();
-	await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing", exact: true }).click();
+	await page.getByRole("alertdialog").getByRole("button", { name: "继续编辑", exact: true }).click();
 	await observeUntil(
 		async () => (await prompt.inputValue()).includes("浏览器核对项乙"),
 		"刷新后恢复同一张卡和关系草稿",
 	);
-	await dialog.getByRole("button", { name: "Create", exact: true }).click();
+	await dialog.getByRole("button", { name: /^创建任务/ }).click();
 	await dialog.waitFor({ state: "detached" });
 	const cardsAfterRetry = (await input.readSourceBoard()).columns.flatMap((column) => column.cards);
 	expect(cardsAfterRetry.length).toBe(initialCardCount + 1);
@@ -140,7 +148,7 @@ export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(inpu
 	await entry.getByRole("button", { name: "下一步", exact: true }).click();
 	await observeUntil(async () => (await prompt.inputValue()).includes("浏览器核对项甲"), "单项预填");
 	expect(await prompt.inputValue()).not.toContain("浏览器核对项乙");
-	await dialog.getByLabel("Task name", { exact: true }).fill("[TEST]PDV 后续任务启动验收");
+	await dialog.getByLabel("任务名称（可选）", { exact: true }).fill("[TEST]PDV 后续任务启动验收");
 	let startedAfterRelationCommit = false;
 	await page.route("**/api/trpc/taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress*", async (route) => {
 		const body = route.request().postDataJSON() as { taskId?: string; "0"?: { taskId: string } };
@@ -175,11 +183,12 @@ export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(inpu
 	await page.getByTestId("open-post-deploy-verification-button").waitFor({ state: "visible" });
 	const showCurrentProject = page.getByRole("button", { name: "Show only the current project", exact: true });
 	if (await showCurrentProject.count()) await showCurrentProject.click();
-	const createdCard = page.locator(`[data-task-id="${created.id}"]`);
+	// 单项目统一任务视图里的行；「定位部署后验证」在行 hover 展开出的完整卡上。
+	const createdCard = viewingSystemMainTaskRow(page, input.sourceWorkspaceId, created.id);
 	await createdCard.waitFor({ state: "visible" });
 	await page.getByTestId("open-post-deploy-verification-button").click();
 	await page.getByRole("button", { name: "折叠 Post-Deploy Verification 面板", exact: true }).click();
-	await createdCard.getByRole("button", { name: "定位部署后验证", exact: true }).click();
+	await clickTaskCardActionOnViewingSystemRow(page, createdCard, "定位部署后验证");
 	await exactSourceEntry.waitFor({ state: "visible" });
 	await observeUntil(
 		async () => (await exactSourceEntry.getAttribute("class"))?.includes("verification-spotlight-active") === true,
@@ -203,12 +212,15 @@ export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(inpu
 	);
 	expect(await prompt.inputValue()).toContain(sourceTarget.entry.deploymentId);
 	await page.keyboard.press("Escape");
-	await page.getByRole("alertdialog").getByRole("button", { name: "Discard", exact: true }).click();
+	await page
+		.getByRole("alertdialog")
+		.getByRole("button", { name: /^放弃(?:草稿|更改)$/ })
+		.click();
 	await dialog.waitFor({ state: "detached" });
 	recordCheck("只读历史条目可仅携带背景创建关联续接草稿，取消后不增加卡片");
 	await page.getByRole("button", { name: "折叠 Post-Deploy Verification 面板", exact: true }).click();
 	await page.setViewportSize({ width: 390, height: 844 });
-	await createdCard.getByRole("button", { name: "定位部署后验证", exact: true }).click();
+	await clickTaskCardActionOnViewingSystemRow(page, createdCard, "定位部署后验证");
 	await exactSourceEntry.waitFor({ state: "visible" });
 	await observeUntil(
 		async () => (await exactSourceEntry.getAttribute("class"))?.includes("verification-spotlight-active") === true,
@@ -226,12 +238,12 @@ export async function runPostDeployVerificationFollowUpTaskRealBrowserCheck(inpu
 	);
 	if (!ownTarget) throw new Error("原 Task 缺少当前部署定位");
 	const ownKey = JSON.stringify([ownTarget.entry.workspaceId, ownTarget.entry.deploymentId, ownTarget.entry.taskId]);
-	const expandValidation = page.getByRole("button", { name: "Expand Validation column", exact: true });
-	if (await expandValidation.count()) await expandValidation.click();
-	await page
-		.locator(`[data-task-id="${input.sourceTaskId}"]`)
-		.getByRole("button", { name: "定位部署后验证", exact: true })
-		.click();
+	await expandViewingSystemSectionIfCollapsed(viewingSystemSection(page, "validation"));
+	await clickTaskCardActionOnViewingSystemRow(
+		page,
+		viewingSystemMainTaskRow(page, input.sourceWorkspaceId, input.sourceTaskId),
+		"定位部署后验证",
+	);
 	const exactOwnEntry = page.locator(`[data-post-deploy-verification-entry-navigation-key='${ownKey}']`);
 	await observeUntil(
 		async () => (await exactOwnEntry.getAttribute("class"))?.includes("verification-spotlight-active") === true,

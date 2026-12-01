@@ -105,10 +105,9 @@ function deferredResult<T>() {
 }
 
 it.each<TaskCardBodyRenderRole>([
-	"canonical_card_in_its_stage_list",
-	"focused_card_copy_under_sticky_stage_header",
+	"task_card_copy_in_post_deploy_verification_panel_entry",
+	"focused_task_card_copy_in_cross_project_task_switcher",
 	"focused_task_card_copy_in_mobile_detail_header",
-	"pinned_card_copy_in_task_pinboard",
 	"expanded_card_copy_in_cross_project_task_switcher_row",
 	"task_card_copy_in_related_task_preview",
 ])("任务卡评论入口贯通渲染角色 %s", async (renderRole) => {

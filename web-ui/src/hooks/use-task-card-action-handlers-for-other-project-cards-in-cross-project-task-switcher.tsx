@@ -33,7 +33,7 @@ import {
 } from "@/state/task-card-action-commands-for-any-workspace";
 import type { TaskCardActionCommandKind } from "@/stores/task-card-action-commands-in-flight-store";
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
-import type { BoardCard, BoardColumnId, BoardData } from "@/types";
+import type { BoardCard, BoardColumnId } from "@/types";
 import type { TaskCommentToAppendWhenMovingIntoDone } from "@/types/task-card-move-into-done-request";
 
 /**
@@ -58,8 +58,6 @@ interface OtherProjectMoveIntoDoneFlowIdentity {
 	taskId: string;
 	flowGeneration: number;
 	expectedTaskIncarnationCreatedAtEpochMs: number;
-	// 拖进 Done 时的落点（同源合成看板上拖兄弟卡）；按钮触发时不带。
-	insertAtIndexWithinDoneBoardColumn?: number;
 }
 
 interface PendingOtherProjectTaskCardConfirmation {
@@ -75,11 +73,6 @@ export interface TaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwi
 		taskCard: BoardCard;
 		boardColumnIdContainingTaskCard: BoardColumnId;
 		taskCardActionCommandKindInFlight: TaskCardActionCommandKind | null;
-		// 那个项目的看板在浏览器里有一份快照时（同源项目合成看板的兄弟成员）：命令在途期间按它叠 overlay，卡立即移到位。
-		boardForOptimisticOverlay?: BoardData;
-		// 拖拽手势在目标列里的落点（换算到所属项目看板后的下标）：开始、进 Done、从 Done 恢复都按它插入，与当前项目的
-		// 拖放一致。按钮触发时不带，所属实例按默认位置插入。
-		insertAtIndexWithinTargetBoardColumnForDragGesture?: number;
 	}) => TaskCardActionHandlerBundle;
 	otherProjectTaskCardActionConfirmationDialogs: ReactElement;
 }
@@ -175,7 +168,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 				expectedTaskIncarnationCreatedAtEpochMs: doneEntryFlowIdentity.expectedTaskIncarnationCreatedAtEpochMs,
 				taskCommentToAppendWhenMovingIntoDone,
 				postDeployVerificationDoneEntryClosure,
-				insertAtIndexWithinDoneBoardColumn: doneEntryFlowIdentity.insertAtIndexWithinDoneBoardColumn,
 			})
 				.then(async (result) => {
 					if (activeDoneEntryFlowIdentityRef.current !== doneEntryFlowIdentity) return;
@@ -244,7 +236,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 			taskCard: BoardCard,
 			columnId: BoardColumnId,
 			comment?: TaskCommentToAppendWhenMovingIntoDone,
-			insertAtIndexWithinDoneBoardColumn?: number,
 		) => {
 			if (reviewPrecheckInFlightRef.current) return;
 			reviewPrecheckInFlightRef.current = true;
@@ -253,7 +244,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 				taskId: taskCard.id,
 				expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
 				flowGeneration: ++doneEntryFlowGenerationRef.current,
-				...(insertAtIndexWithinDoneBoardColumn === undefined ? {} : { insertAtIndexWithinDoneBoardColumn }),
 			};
 			activeDoneEntryFlowIdentityRef.current = doneEntryFlowIdentity;
 			setPendingVerificationReview(null);
@@ -294,16 +284,13 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 		({
 			workspaceId,
 			taskCard,
+			boardColumnIdContainingTaskCard,
 			taskCardActionCommandKindInFlight,
-			boardForOptimisticOverlay,
-			insertAtIndexWithinTargetBoardColumnForDragGesture,
 		}: {
 			workspaceId: string;
 			taskCard: BoardCard;
 			boardColumnIdContainingTaskCard: BoardColumnId;
 			taskCardActionCommandKindInFlight: TaskCardActionCommandKind | null;
-			boardForOptimisticOverlay?: BoardData;
-			insertAtIndexWithinTargetBoardColumnForDragGesture?: number;
 		}): TaskCardActionHandlerBundle => ({
 			resolveTaskWorkspaceAbsoluteDirectoryPath: async (card) =>
 				(
@@ -318,28 +305,33 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					workspaceId,
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					currentProjectBoardForOptimisticOverlay: boardForOptimisticOverlay,
 					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
-					insertAtIndexWithinInProgressBoardColumn: insertAtIndexWithinTargetBoardColumnForDragGesture,
 				}).then((result) => reportTaskCardActionCommandFailure("start the task", result));
 			},
-			onMoveToTrashTask: () =>
-				openTaskComment(workspaceId, taskCard, insertAtIndexWithinTargetBoardColumnForDragGesture),
+			onMoveToTrashTask: () => openTaskComment(workspaceId, taskCard),
 			onMoveToValidationTask: (taskId) => {
 				void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
 					workspaceId,
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					currentProjectBoardForOptimisticOverlay: boardForOptimisticOverlay,
 					targetBoardColumnId: "validation",
 				}).then((result) => reportTaskCardActionCommandFailure("move the task to Validation", result));
 			},
 			onMoveToReviewTask: (taskId) => {
+				// Validation → Review 是撤回验证这一步（纯看板重新归类）；In Progress → Review 是交还回合。
+				if (boardColumnIdContainingTaskCard === "validation") {
+					void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
+						workspaceId,
+						taskId,
+						expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+						targetBoardColumnId: "review",
+					}).then((result) => reportTaskCardActionCommandFailure("move the task back to Review", result));
+					return;
+				}
 				void moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime({
 					workspaceId,
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					currentProjectBoardForOptimisticOverlay: boardForOptimisticOverlay,
 				}).then((result) => reportTaskCardActionCommandFailure("move the task to Review", result));
 			},
 			onRestoreFromTrashTask: (taskId) => {
@@ -347,9 +339,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					workspaceId,
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					currentProjectBoardForOptimisticOverlay: boardForOptimisticOverlay,
 					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
-					insertAtIndexWithinReviewBoardColumn: insertAtIndexWithinTargetBoardColumnForDragGesture,
 				}).then((result) => reportTaskCardActionCommandFailure("重新打开已结案任务", result));
 			},
 			onDeleteTask: () => setPendingDeleteConfirmation({ workspaceId, taskCard }),
@@ -358,7 +348,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					workspaceId,
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					currentProjectBoardForOptimisticOverlay: boardForOptimisticOverlay,
 					taskCardFieldValuePatch: { autoReviewEnabled: false },
 				}).then((result) => reportTaskCardActionCommandFailure("cancel the automatic action", result));
 			},
@@ -367,7 +356,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					workspaceId,
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					currentProjectBoardForOptimisticOverlay: boardForOptimisticOverlay,
 					taskCardFieldValuePatch: { title: title.trim() === "" ? null : title },
 				}).then((result) => reportTaskCardActionCommandFailure("rename the task", result));
 			},
@@ -384,7 +372,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					taskId,
 					isShelved,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					currentProjectBoardForOptimisticOverlay: boardForOptimisticOverlay,
 				}).then((result) => reportTaskCardActionCommandFailure("更新搁置状态", result));
 			},
 			onUnpinFromTaskPinboard: (taskId) =>
@@ -394,7 +381,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 							workspaceId,
 							taskId,
 							expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-							currentProjectBoardForOptimisticOverlay: boardForOptimisticOverlay,
 							taskPinboardPinChange: { taskPinboardPinAction: "unpin_task_card" },
 						}).then((result) => reportTaskCardActionCommandFailure("更新置顶状态", result)),
 			moveToTrashLoadingById: {
@@ -406,8 +392,13 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					taskCardActionCommandKindInFlight ===
 					"move_task_card_between_non_trash_columns_without_session_side_effects",
 			},
+			// In Progress 卡交还回合、Validation 卡撤回验证（无会话副作用的移列）都由「移到 Review」按钮发起；
+			// 卡体按所在列只取其一，这里两种在途都算。
 			moveToReviewLoadingById: {
-				[taskCard.id]: taskCardActionCommandKindInFlight === "move_task_card_into_review_by_handing_turn_to_user",
+				[taskCard.id]:
+					taskCardActionCommandKindInFlight === "move_task_card_into_review_by_handing_turn_to_user" ||
+					taskCardActionCommandKindInFlight ===
+						"move_task_card_between_non_trash_columns_without_session_side_effects",
 			},
 		}),
 		[
@@ -462,7 +453,6 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 								snapshot.taskCardSnapshot.taskCard,
 								snapshot.taskCardSnapshot.boardColumnIdContainingTaskCard,
 								comment,
-								request.insertAtIndexWithinDoneBoardColumn,
 							);
 						})
 						.catch((error: unknown) =>

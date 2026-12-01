@@ -298,7 +298,6 @@ describe("useRuntimeStateStream", () => {
 		expect(snapshots.at(-1)?.initialSnapshotRecoveryFailed).toBe(true);
 		await act(async () => {
 			writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab({
-				isBoardScopeAllProjectsSelected: true,
 				focusedTaskInProject: { workspaceId: "project-b", taskId: "task-1" },
 			});
 		});
@@ -376,7 +375,6 @@ describe("useRuntimeStateStream", () => {
 
 	it("declares the git metadata probe scope in the connect URL, then sends a message when the focused task changes", async () => {
 		writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab({
-			isBoardScopeAllProjectsSelected: true,
 			focusedTaskInProject: { workspaceId: "project-b", taskId: "task-1" },
 		});
 		await act(async () => {
@@ -386,7 +384,7 @@ describe("useRuntimeStateStream", () => {
 		if (!socket) {
 			throw new Error("Expected the runtime stream socket.");
 		}
-		// All projects 下只声明焦点任务：服务端首轮只探它，不等整个项目。
+		// 只声明焦点任务（两种项目范围相同）：服务端首轮只探它，不等整个项目。
 		expect(JSON.parse(new URL(socket.url).searchParams.get("workspaceMetadataProbeScope") ?? "null")).toEqual({
 			workspaceMetadataProbeScopeKind: "focused_task_worktrees_plus_auto_review_tasks_in_review_column",
 			focusedTaskIds: ["task-1"],
@@ -404,7 +402,7 @@ describe("useRuntimeStateStream", () => {
 			});
 		});
 		act(() => {
-			writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab({ isBoardScopeAllProjectsSelected: false });
+			writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab({ focusedTaskInProject: null });
 		});
 		expect(socket.sentMessages).toEqual([
 			{ type: "declare_pty_host_diagnostics_subscription", subscribed: false },
@@ -417,7 +415,10 @@ describe("useRuntimeStateStream", () => {
 			},
 			{
 				type: "declare_workspace_metadata_probe_scope",
-				workspaceMetadataProbeScope: { workspaceMetadataProbeScopeKind: "all_tracked_task_worktrees_of_workspace" },
+				workspaceMetadataProbeScope: {
+					workspaceMetadataProbeScopeKind: "focused_task_worktrees_plus_auto_review_tasks_in_review_column",
+					focusedTaskIds: [],
+				},
 			},
 		]);
 	});

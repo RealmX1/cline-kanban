@@ -6,7 +6,7 @@ import {
 	type CrossProjectRecentlyActiveTaskSwitcherHostContextValue,
 } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { TaskCardCornerStatusIndicatorsFromRuntimeState } from "@/components/task-card-corner-status-indicators-from-runtime-state";
-import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "@/hooks/use-cross-project-recently-active-task-switcher-sections";
+import { useViewingSystemModel } from "@/hooks/use-viewing-system-model";
 import type { RuntimeNotificationFeedEntry, RuntimeTaskSessionSummary } from "@/runtime/types";
 
 const nowMs = Date.now();
@@ -65,14 +65,16 @@ function NotificationProjectionHost({
 	usesSectionsModel: boolean;
 	children: ReactNode;
 }) {
-	const model = useCrossProjectRecentlyActiveTaskSwitcherSections({
+	const model = useViewingSystemModel({
+		isActive: true,
+		selectedScope: "board_scope_all_projects",
 		projects: host.projects,
 		notificationLogByWorkspaceId: host.notificationLogByWorkspaceId,
 		currentProjectId: host.currentProjectId,
 	});
 	return (
 		<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
-			value={{ ...host, crossProjectTaskSwitcherSectionsModel: usesSectionsModel ? model : undefined }}
+			value={{ ...host, viewingSystemModel: usesSectionsModel ? model : undefined }}
 		>
 			{children}
 		</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>

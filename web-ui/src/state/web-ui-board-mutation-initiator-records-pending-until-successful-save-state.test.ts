@@ -9,7 +9,6 @@ import {
 	readPendingWebUiBoardMutationInitiatorForTaskCardAspect,
 	recordWebUiBoardMutationInitiatorForTaskCardAspect,
 	recordWebUiBoardMutationInitiatorForTaskCardsChangedBetweenBoards,
-	withWebUiBoardMutationInitiatorRecordedForChangedTaskCards,
 } from "@/state/web-ui-board-mutation-initiator-records-pending-until-successful-save-state";
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 
@@ -268,27 +267,6 @@ describe("pending board mutation initiator records → saveState annotations", (
 		).toBeUndefined();
 		expect(readPendingWebUiBoardMutationInitiatorForTaskCardAspect("b", "task_card_field_values")).toBe(
 			"web_ui_user_gesture",
-		);
-	});
-
-	it("records through a setBoard updater only when the updater actually changed the board", () => {
-		const board = createBoard({ review: [createTask("a")] });
-		const noOpUpdater = withWebUiBoardMutationInitiatorRecordedForChangedTaskCards(
-			"web_ui_user_gesture",
-			(currentBoard) => currentBoard,
-		);
-		expect(noOpUpdater(board)).toBe(board);
-		expect(
-			readPendingWebUiBoardMutationInitiatorForTaskCardAspect("a", "task_card_column_placement"),
-		).toBeUndefined();
-
-		const movingUpdater = withWebUiBoardMutationInitiatorRecordedForChangedTaskCards(
-			"web_ui_user_gesture_post_deploy_verification_panel_completion",
-			(currentBoard) => moveOrThrow(currentBoard, "a", "trash"),
-		);
-		movingUpdater(board);
-		expect(readPendingWebUiBoardMutationInitiatorForTaskCardAspect("a", "task_card_column_placement")).toBe(
-			"web_ui_user_gesture_post_deploy_verification_panel_completion",
 		);
 	});
 });

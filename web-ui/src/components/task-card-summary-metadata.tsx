@@ -96,7 +96,8 @@ export function TaskCardSummaryMetadata({
 				{projectName ? (
 					<>
 						<ProjectIcon workspaceId={workspaceId ?? undefined} projectName={projectName} size={14} />
-						<Tooltip content={projectName}>
+						{/* 向下弹出：卡片的悬浮动作组在卡顶之上，向上弹会盖住动作按钮（指针移向按钮时还会停在可悬停的提示上）。 */}
+						<Tooltip side="bottom" content={projectName}>
 							<span className="pointer-events-auto min-w-0 truncate" tabIndex={0}>
 								{visibleProjectName}
 							</span>

@@ -2,6 +2,7 @@ import { expect, type Page } from "@playwright/test";
 
 const scrollRootSelector = "[data-task-card-column-scroll-container]";
 
+// scope=current：单项目范围 + Stage 分组；scope=all：所有项目范围 + Action 分组（同一套统一任务视图）。
 export async function openIsolatedFocusViewCompactGroupHeadersBrowserHarness(
 	page: Page,
 	scope: "current" | "all",
@@ -12,7 +13,7 @@ export async function openIsolatedFocusViewCompactGroupHeadersBrowserHarness(
 	await page.route("**/api/**", (route) => route.abort());
 	await page.routeWebSocket("**/*", () => {});
 	await page.addInitScript(() =>
-		localStorage.setItem("kanban.cross-project-task-switcher-running-section-expanded.v1", "true"),
+		localStorage.setItem("kanban.viewing-system-section-expanded-overrides.v1", JSON.stringify({ running: true })),
 	);
 	await page.route("**/isolated-compact-focus-headers?*", (route) =>
 		route.fulfill({
@@ -30,9 +31,7 @@ export async function openIsolatedFocusViewCompactGroupHeadersBrowserHarness(
 			"import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;",
 	});
 	await page.addScriptTag({ type: "module", url: "/tests/focus-view-compact-group-headers-browser-harness.tsx" });
-	await expect(
-		page.locator(options.view === "board" && scope === "current" ? ".kb-board" : ".kb-task-group").first(),
-	).toBeVisible();
+	await expect(page.locator(".kb-task-group").first()).toBeVisible();
 	await expect.poll(() => pageErrors).toEqual([]);
 	return pageErrors;
 }
