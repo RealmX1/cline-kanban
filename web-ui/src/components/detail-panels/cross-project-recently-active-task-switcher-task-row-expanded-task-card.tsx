@@ -1,6 +1,7 @@
-import type {
-	CrossProjectTaskSwitcherEntryInProject,
-	CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
+import {
+	type CrossProjectTaskSwitcherEntryInProject,
+	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
+	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { type ReactElement, type ReactNode, useCallback, useRef } from "react";
 
@@ -12,6 +13,7 @@ import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/d
 import { CrossProjectTaskSwitcherAgentStartupProgressStatusNotice } from "@/components/detail-panels/cross-project-task-switcher-agent-startup-progress-status-notice";
 import { CrossProjectTaskSwitcherRowAgentAndTitle } from "@/components/detail-panels/cross-project-task-switcher-row-agent-and-title";
 import { CrossProjectTaskSwitcherRowSummaryMetadata } from "@/components/detail-panels/cross-project-task-switcher-row-summary-metadata";
+import { TaskCardPeerInstanceOwnershipTransferNotice } from "@/components/peer-task-claim/task-card-peer-instance-ownership-transfer-notice";
 import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
 import { TaskCardBody, type TaskCardBodyCrossProjectTaskSwitcherRowElements } from "@/components/task-card-body";
 import { TaskCardBodyVisualDensityProvider } from "@/components/task-card-body-visual-density-context";
@@ -24,6 +26,7 @@ import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types"
 import { findCardSelection } from "@/state/board-state";
 import { useTaskCardActionCommandKindInFlight } from "@/stores/task-card-action-commands-in-flight-store";
 import type { BoardData } from "@/types";
+import { presentTaskCardWithPeerTaskReleaseKnownFromCrossProjectEntry } from "@/utils/peer-task-claim-card-presentation";
 
 // hover 展开与固定展开的行共用的卡框几何：零内边距、无边框，描边用 ring（box-shadow，不占布局）。这样卡体的
 // px-2 py-1.5 正好落在精简行 pl-2 py-1.5 的位置上，三态之间标题首行不动。颜色由行按形态给。
@@ -165,6 +168,18 @@ function ExpandedTaskCardUnavailableFallback({
 			</div>
 			<div data-task-card-status-notices="" className="mt-1 flex flex-wrap gap-1 empty:hidden">
 				<CrossProjectTaskSwitcherAgentStartupProgressStatusNotice entryInProject={entryInProject} />
+				{/* 「已迁出」条目读不到卡（来源设备离线、读失败）时，仍按条目里的迁出状态给出「已迁到 X」与跳往接续卡。 */}
+				{isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entryInProject.entry) ? (
+					<TaskCardPeerInstanceOwnershipTransferNotice
+						card={{
+							id: entryInProject.entry.taskId,
+							createdAt: entryInProject.entry.createdAt,
+							taskPeerInstanceOwnershipTransfer: entryInProject.entry.taskPeerInstanceOwnershipTransfer,
+						}}
+						workspaceId={entryInProject.workspaceId}
+						readOnly
+					/>
+				) : null}
 			</div>
 			<div className="mt-1 flex items-center gap-1.5 text-xs text-text-tertiary">{children}</div>
 			<TaskCardActionToolbar
@@ -183,6 +198,15 @@ function ExpandedTaskCardUnavailableFallback({
 	);
 }
 
+// 「已迁出」条目按任务号读到的是同号的另一代次（来源上删掉墓碑卡后号被重用）：不把那张新卡当成这一条展开，
+// 走兜底，兜底里保留条目自己的「已迁到 X」与跳转。
+function isAnotherIncarnationOfMovedOutEntry(
+	entry: CrossProjectTaskSwitcherEntryInProject["entry"],
+	taskCard: { createdAt: number },
+): boolean {
+	return isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) && taskCard.createdAt !== entry.createdAt;
+}
+
 function CurrentProjectExpandedTaskCard({
 	entryInProject,
 	currentProjectTaskCards,
@@ -196,7 +220,7 @@ function CurrentProjectExpandedTaskCard({
 }): ReactElement {
 	const { workspaceId, entry } = entryInProject;
 	const selection = findCardSelection(currentProjectTaskCards.currentProjectDisplayedBoard, entry.taskId);
-	if (!selection) {
+	if (!selection || isAnotherIncarnationOfMovedOutEntry(entry, selection.card)) {
 		return (
 			<ExpandedTaskCardUnavailableFallback
 				entryInProject={entryInProject}
@@ -211,7 +235,7 @@ function CurrentProjectExpandedTaskCard({
 		<TaskCardBody
 			taskCardWorkspaceIdForCrossProjectGitMetadataPolling={workspaceId}
 			{...buildTaskCardBusinessProps({
-				card: selection.card,
+				card: presentTaskCardWithPeerTaskReleaseKnownFromCrossProjectEntry(selection.card, entry),
 				columnId: selection.column.id,
 				taskSessions: currentProjectTaskCards.currentProjectTaskSessions,
 				handlers: currentProjectTaskCards.currentProjectTaskCardActionHandlers,
@@ -289,7 +313,21 @@ function OtherProjectExpandedTaskCard({
 			);
 		case "loaded": {
 			const { taskCardSnapshot } = loadState;
-			const taskCard = taskCardSnapshot.taskCard;
+			if (isAnotherIncarnationOfMovedOutEntry(entryInProject.entry, taskCardSnapshot.taskCard)) {
+				return (
+					<ExpandedTaskCardUnavailableFallback
+						entryInProject={entryInProject}
+						currentProjectId={currentProjectId}
+						rowContext={rowContext}
+					>
+						This task is no longer on its board.
+					</ExpandedTaskCardUnavailableFallback>
+				);
+			}
+			const taskCard = presentTaskCardWithPeerTaskReleaseKnownFromCrossProjectEntry(
+				taskCardSnapshot.taskCard,
+				entryInProject.entry,
+			);
 			return (
 				<TaskCardBody
 					{...buildTaskCardBusinessProps({

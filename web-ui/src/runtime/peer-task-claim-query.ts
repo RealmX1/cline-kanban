@@ -1,4 +1,5 @@
 import type { RuntimeAppRouterInputs, RuntimeAppRouterOutputs } from "@runtime-trpc";
+import { readLocalKanbanInstanceIdentity } from "@/runtime/local-kanban-instance-identity-query";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 
 // 跨实例认领的界面传输（docs/peer-kanban-instance-task-claim.md）。
@@ -59,17 +60,6 @@ export const cancelPeerTaskReleaseAsOwningUserFromExplicitUserGesture = (workspa
 	getRuntimeTrpcClient(workspaceId).taskPeerRelease.cancelAsOwningUser.mutate({ claimId });
 
 // 本机的持久实例 ID（只读一次、缓存）：判定卡片上记的来源或认领方是不是本机，从而用裸项目 ID 而不是限定 ID 寻址。
-let localPersistentKanbanInstanceIdPromise: Promise<string | null> | null = null;
-export function readLocalPersistentKanbanInstanceId(): Promise<string | null> {
-	localPersistentKanbanInstanceIdPromise ??= (async () => {
-		try {
-			return (await getRuntimeTrpcClient(null).peerInstanceAccess.getLocalInstanceOverview.query()).identity
-				.persistentKanbanInstanceId;
-		} catch {
-			// 读不到（runtime 还没就绪、或客户端不支持）：下次再读。
-			localPersistentKanbanInstanceIdPromise = null;
-			return null;
-		}
-	})();
-	return localPersistentKanbanInstanceIdPromise;
+export async function readLocalPersistentKanbanInstanceId(): Promise<string | null> {
+	return (await readLocalKanbanInstanceIdentity())?.persistentKanbanInstanceId ?? null;
 }

@@ -1,5 +1,6 @@
 import { getRuntimeAgentCatalogEntry } from "@runtime-agent-catalog";
 import { resolveLastEffectiveAgentConversationActivityObservation } from "@runtime-agent-conversation-activity-observation";
+import { formatTaskIncarnationKeyInUnifiedBoard } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -129,6 +130,9 @@ export interface UseTaskSpotlightSearchControllerInput {
 	// 跨项目结果中需剔除的项目（当前项目——实时 board 流更新鲜；以及不可用项目）。
 	crossProjectExcludeProjectIds: ReadonlySet<string>;
 	onOpenTaskInProject: (projectId: string, taskId: string) => void;
+	// 只在「已迁出」入口出现、不进普通搜索的卡（已有认领接续卡的来源卡；当前项目与跨项目索引都按它过滤）。
+	// 键见 formatTaskIncarnationKeyInUnifiedBoard（workspace + 任务号 + 代次）。
+	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance?: ReadonlySet<string>;
 }
 
 export interface TaskSpotlightSearchController {
@@ -297,6 +301,7 @@ export function useTaskSpotlightSearchController({
 	crossProjectWorkspaceId,
 	crossProjectExcludeProjectIds,
 	onOpenTaskInProject,
+	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance,
 }: UseTaskSpotlightSearchControllerInput): TaskSpotlightSearchController {
 	const [isOpen, setIsOpen] = useState(false);
 	const [query, setQuery] = useState("");
@@ -398,6 +403,7 @@ export function useTaskSpotlightSearchController({
 		const nextDocuments = buildTaskBoardSearchDocuments(board, {
 			projectId: currentProjectId,
 			projectName: currentProjectName ?? currentProjectId,
+			taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance,
 		});
 		const nextSignature = `${currentProjectId} ${currentProjectName ?? ""} ${buildDocumentsSignature(nextDocuments)}`;
 		if (nextSignature === stableDocumentsCacheRef.current.signature) {
@@ -405,9 +411,24 @@ export function useTaskSpotlightSearchController({
 		}
 		stableDocumentsCacheRef.current = { signature: nextSignature, documents: nextDocuments };
 		return nextDocuments;
-	}, [isOpen, board, currentProjectId, currentProjectName]);
+	}, [isOpen, board, currentProjectId, currentProjectName, taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance]);
 
-	const crossProjectDocuments = crossProjectIndex.documents;
+	// 跨项目索引可能是在迁出之前读到的（弹层开着时不刷新）：同样按「已有接续卡的来源卡」过滤。
+	const crossProjectDocuments = useMemo(() => {
+		const documents = crossProjectIndex.documents;
+		if (!taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance?.size) return documents;
+		const kept = documents.filter(
+			(document) =>
+				!taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance.has(
+					formatTaskIncarnationKeyInUnifiedBoard(
+						document.projectId,
+						document.taskId,
+						document.taskCreatedAtEpochMs,
+					),
+				),
+		);
+		return kept.length === documents.length ? documents : kept;
+	}, [crossProjectIndex.documents, taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance]);
 	const documents = useMemo(() => {
 		if (!includeOtherProjects || crossProjectDocuments.length === 0) {
 			return currentProjectDocuments;

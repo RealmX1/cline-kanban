@@ -64,3 +64,21 @@ it("手机过渡外壳不应用桌面左栏隐藏偏好", () => {
 	renderShell(true);
 	expect(container.querySelector('[data-testid="mounted-transit-task-list"]')!.parentElement!.style.display).toBe("");
 });
+it("从同源项目合成看板打开另一台设备的卡：左栏换成发起时的合成列表，不显示跨项目切换面板", () => {
+	act(() =>
+		root.render(
+			<FocusViewCrossProjectTaskOpenInTransitShell
+				host={host}
+				targetProjectName="目标项目"
+				targetTaskTitle="目标任务"
+				onCancel={() => {}}
+				renderTaskListOverride={(sidebarVisibilityButton) => (
+					<div data-testid="frozen-merged-task-list">{sidebarVisibilityButton ?? "no-button"}</div>
+				)}
+			/>,
+		),
+	);
+	expect(container.querySelector('[data-testid="mounted-transit-task-list"]')).toBeNull();
+	const override = container.querySelector('[data-testid="frozen-merged-task-list"]');
+	expect(override).not.toBeNull();
+});

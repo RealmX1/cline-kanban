@@ -5,6 +5,12 @@ import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { BoardCard } from "@/components/board-card";
 import { LoadMoreTasksSentinel } from "@/components/load-more-tasks-sentinel";
 import { boardColumnAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
+import {
+	describePrimaryMemberColumnBatchActionTitle,
+	SameRepositorySiblingMemberBoardCard,
+	usePrimaryMemberColumnBatchActionScope,
+	useSameRepositoryMergedBoardSiblingTaskCards,
+} from "@/components/same-repository-merged-board-sibling-task-cards";
 import { buildTaskCardBusinessProps } from "@/components/task-card-business-props";
 import { BOARD_TASK_GROUP_HEADER_HEIGHT_PX } from "@/components/task-group-header-geometry";
 import { Button } from "@/components/ui/button";
@@ -97,6 +103,9 @@ export const BoardColumn = memo(function BoardColumn({
 	const canCreate = column.id === "backlog" && onCreateTask;
 	const canRequestStartAllReadyBacklogTasks = column.id === "backlog" && onRequestStartAllReadyBacklogTasks;
 	const canClearTrash = column.id === "trash" && onClearTrash;
+	// 同源项目合成看板：列里还有其他设备的卡（兄弟卡）。列级批量动作只作用于当前打开的这台设备上的卡。
+	const sameRepositoryMergedBoardSiblingTaskCards = useSameRepositoryMergedBoardSiblingTaskCards();
+	const primaryMemberColumnBatchActionScope = usePrimaryMemberColumnBatchActionScope(column.cards);
 	// 打开 Focus View 会真正卸载看板（不再是 visibility:hidden），因此返回时要把这一列的
 	// 滚动位置与「已展开到第几批」补回来，否则用户每次从详情页返回都被弹回列顶。
 	// 惰性 useState 保证只在挂载那一次求值（useRef(初值) 的实参每次渲染都会求值一次）：
@@ -206,9 +215,12 @@ export const BoardColumn = memo(function BoardColumn({
 								variant="ghost"
 								size="sm"
 								onClick={onRequestStartAllReadyBacklogTasks}
-								disabled={column.cards.length === 0}
+								disabled={primaryMemberColumnBatchActionScope.unavailableReason !== null}
 								aria-label="Start all ready backlog tasks"
-								title={column.cards.length > 0 ? "Start all ready backlog tasks" : "Backlog is empty"}
+								title={describePrimaryMemberColumnBatchActionTitle(primaryMemberColumnBatchActionScope, {
+									available: "Start all ready backlog tasks",
+									empty: "Backlog is empty",
+								})}
 							/>
 						) : null}
 						{canClearTrash ? (
@@ -218,9 +230,12 @@ export const BoardColumn = memo(function BoardColumn({
 								size="sm"
 								className="text-status-red hover:text-status-red"
 								onClick={onClearTrash}
-								disabled={column.cards.length === 0}
+								disabled={primaryMemberColumnBatchActionScope.unavailableReason !== null}
 								aria-label="Clear done"
-								title={column.cards.length > 0 ? "永久删除已结案任务" : "暂无已结案任务"}
+								title={describePrimaryMemberColumnBatchActionTitle(primaryMemberColumnBatchActionScope, {
+									available: "永久删除已结案任务",
+									empty: "暂无已结案任务",
+								})}
 							/>
 						) : null}
 						{onCollapseColumn ? (
@@ -266,11 +281,33 @@ export const BoardColumn = memo(function BoardColumn({
 								const items: ReactNode[] = [];
 								let draggableIndex = 0;
 								for (const card of column.cards.slice(0, visibleCount)) {
+									const sibling = sameRepositoryMergedBoardSiblingTaskCards?.siblingTaskCardsByMergedId.get(
+										card.id,
+									);
+									if (sibling) {
+										items.push(
+											<SameRepositorySiblingMemberBoardCard
+												key={`${card.id}:${card.createdAt}`}
+												sibling={sibling}
+												mergedTaskCardId={card.id}
+												columnId={resolveTaskCardOriginalStage(column, card)}
+												index={draggableIndex}
+												compactRowWithExpandableDetails={compactRowWithExpandableDetails}
+											/>,
+										);
+										draggableIndex += 1;
+										continue;
+									}
 									items.push(
 										<BoardCard
 											key={`${card.id}:${card.createdAt}`}
 											index={draggableIndex}
 											compactRowWithExpandableDetails={compactRowWithExpandableDetails}
+											isDragDisabled={
+												sameRepositoryMergedBoardSiblingTaskCards?.nonDraggableMergedTaskCardIds.has(
+													card.id,
+												) ?? false
+											}
 											{...buildTaskCardBusinessProps({
 												card,
 												columnId: resolveTaskCardOriginalStage(column, card),

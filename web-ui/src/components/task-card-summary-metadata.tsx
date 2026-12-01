@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { TaskOwningKanbanInstanceDeviceChip } from "@/components/kanban-instance-device-label";
 import { ProjectIcon, useProjectNameFromVisualIdentityContext } from "@/components/project-visual-identity";
 import { AheadBehindIndicator } from "@/components/ui/ahead-behind-indicator";
 import { cn } from "@/components/ui/cn";
@@ -90,6 +91,8 @@ export function TaskCardSummaryMetadata({
 				className="flex min-w-0 items-center gap-1"
 				aria-label={projectName ?? undefined}
 			>
+				{/* 跨实例统一看板：项目列表里有其他设备的项目时，每张卡写明所属设备（本机的卡写「本机」）。 */}
+				<TaskOwningKanbanInstanceDeviceChip workspaceId={workspaceId} />
 				{projectName ? (
 					<>
 						<ProjectIcon workspaceId={workspaceId ?? undefined} projectName={projectName} size={14} />

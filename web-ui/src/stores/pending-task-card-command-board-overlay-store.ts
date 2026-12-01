@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useRef, useSyncExternalStore } from "react";
 
 import {
 	isPendingTaskCardCommandExpectedBoardEffectSatisfiedByBoard,
@@ -160,6 +160,57 @@ export function usePendingTaskCardCommandBoardOverlayEntries(
 		() => readPendingTaskCardCommandBoardOverlayEntries(workspaceId),
 		() => EMPTY_PENDING_TASK_CARD_COMMAND_BOARD_OVERLAY_ENTRIES,
 	);
+}
+
+/**
+ * 同时订阅多个 workspace 的条目（同源项目合成看板：其他设备上的兄弟成员各有一份看板快照，卡片动作在途时同样叠
+ * overlay）。快照按各 workspace 条目数组的引用缓存：没有任何一个变化时返回同一个 Map，订阅方不会因此重渲染。
+ */
+export function usePendingTaskCardCommandBoardOverlayEntriesByWorkspaceIds(
+	workspaceIds: readonly string[],
+): ReadonlyMap<string, readonly PendingTaskCardCommandBoardOverlayEntry[]> {
+	const workspaceIdsKey = JSON.stringify(workspaceIds);
+	const cacheRef = useRef<{
+		key: string;
+		snapshot: ReadonlyMap<string, readonly PendingTaskCardCommandBoardOverlayEntry[]>;
+	} | null>(null);
+	const subscribe = useCallback(
+		(listener: () => void) => {
+			const ids = JSON.parse(workspaceIdsKey) as string[];
+			for (const workspaceId of ids) {
+				const listeners = listenersByWorkspaceId.get(workspaceId) ?? new Set<() => void>();
+				listeners.add(listener);
+				listenersByWorkspaceId.set(workspaceId, listeners);
+			}
+			return () => {
+				for (const workspaceId of ids) {
+					const listeners = listenersByWorkspaceId.get(workspaceId);
+					listeners?.delete(listener);
+					if (listeners?.size === 0) listenersByWorkspaceId.delete(workspaceId);
+				}
+			};
+		},
+		[workspaceIdsKey],
+	);
+	const getSnapshot = useCallback(() => {
+		const ids = JSON.parse(workspaceIdsKey) as string[];
+		const cached = cacheRef.current;
+		if (
+			cached?.key === workspaceIdsKey &&
+			ids.every(
+				(workspaceId) =>
+					cached.snapshot.get(workspaceId) === readPendingTaskCardCommandBoardOverlayEntries(workspaceId),
+			)
+		) {
+			return cached.snapshot;
+		}
+		const snapshot = new Map(
+			ids.map((workspaceId) => [workspaceId, readPendingTaskCardCommandBoardOverlayEntries(workspaceId)] as const),
+		);
+		cacheRef.current = { key: workspaceIdsKey, snapshot };
+		return snapshot;
+	}, [workspaceIdsKey]);
+	return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 /** 测试用：清空全部条目与定时器。 */

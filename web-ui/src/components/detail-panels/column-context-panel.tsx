@@ -2,6 +2,7 @@ import { type BeforeCapture, DragDropContext, Droppable, type DropResult } from 
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { Pin } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BacklogTaskCardBatchStartSelectionBar } from "@/components/backlog-task-card-batch-start-selection";
 import { BoardCard } from "@/components/board-card";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { CrossProjectRecentlyActiveTaskSwitcherPanel } from "@/components/detail-panels/cross-project-recently-active-task-switcher-panel";
@@ -12,6 +13,12 @@ import { computeFocusViewGroupHeaderRailHeight } from "@/components/detail-panel
 import { StageHeaderRails } from "@/components/detail-panels/stage-header-rails";
 import { TaskPinboardSectionInFocusView } from "@/components/detail-panels/task-pinboard-section-in-focus-view";
 import { LoadMoreTasksSentinel } from "@/components/load-more-tasks-sentinel";
+import {
+	SameRepositorySiblingMemberBoardCard,
+	SameRepositorySiblingMemberTaskCardPeek,
+	useSameRepositoryMergedBoardSiblingTaskCards,
+} from "@/components/same-repository-merged-board-sibling-task-cards";
+import { SameRepositoryMergedBoardViewControls } from "@/components/same-repository-merged-board-view-controls";
 import { TaskCardBody, type TaskCardBusinessProps } from "@/components/task-card-body";
 import { TaskCardBodyVisualDensityProvider } from "@/components/task-card-body-visual-density-context";
 import { buildTaskCardBusinessProps, type TaskCardActionHandlerBundle } from "@/components/task-card-business-props";
@@ -163,6 +170,11 @@ function ColumnSection({
 			defaultAgentId,
 		});
 
+	// 同源项目合成看板：其他设备的卡（兄弟卡）用按卡、按 workspace 的那一套渲染（见 same-repository-merged-board-sibling-task-cards）。
+	const sameRepositoryMergedBoardSiblingTaskCards = useSameRepositoryMergedBoardSiblingTaskCards();
+	const siblingOf = (card: BoardCardModel) =>
+		sameRepositoryMergedBoardSiblingTaskCards?.siblingTaskCardsByMergedId.get(card.id) ?? null;
+
 	return (
 		<div
 			className="kb-task-group shrink-0"
@@ -196,15 +208,48 @@ function ColumnSection({
 										// Draggable index=0；而落地 splice 用真实 source.index，焦点卡真实索引非 0 时会跨列
 										// 移错卡（数据损坏）。裸 TaskCardBody 仍输出唯一真实 data-task-id、保留 onClick 与动作
 										// 按钮、维持折叠留存 peek，且 peek 卡本身不可拖，从根上消除假 index。
-										renderedCards.map((card) => (
-											<TaskCardBody key={card.id} {...buildCardBusinessProps(card)} />
-										))
+										renderedCards.map((card) => {
+											const sibling = siblingOf(card);
+											return sibling ? (
+												<SameRepositorySiblingMemberTaskCardPeek
+													key={card.id}
+													sibling={sibling}
+													mergedTaskCardId={card.id}
+													columnId={resolveTaskCardOriginalStage(column, card)}
+													selected={card.id === selectedCardId}
+												/>
+											) : (
+												<TaskCardBody key={card.id} {...buildCardBusinessProps(card)} />
+											);
+										})
 									: // 展开：BoardCard 包 <Draggable>，index 从 0 连续（@hello-pangea/dnd 要求 Droppable 内
 										// draggable index 连续从 0），且 renderedCards 是 column.cards.slice(0, …)，故 Draggable
 										// index 与真实 column.cards 索引一致，落地 splice 用的 source.index 精确对应被拖卡。
-										renderedCards.map((card, draggableIndex) => (
-											<BoardCard key={card.id} index={draggableIndex} {...buildCardBusinessProps(card)} />
-										))}
+										renderedCards.map((card, draggableIndex) => {
+											const sibling = siblingOf(card);
+											return sibling ? (
+												<SameRepositorySiblingMemberBoardCard
+													key={card.id}
+													sibling={sibling}
+													mergedTaskCardId={card.id}
+													columnId={resolveTaskCardOriginalStage(column, card)}
+													index={draggableIndex}
+													selected={card.id === selectedCardId}
+												/>
+											) : (
+												<BoardCard
+													key={card.id}
+													index={draggableIndex}
+													{...buildCardBusinessProps(card)}
+													// 设备筛选隐藏了当前设备、仅因正聚焦而保留的卡：同设备的其他卡都不在列里，落点无从换算，不可拖。
+													isDragDisabled={
+														sameRepositoryMergedBoardSiblingTaskCards?.nonDraggableMergedTaskCardIds.has(
+															card.id,
+														) ?? false
+													}
+												/>
+											);
+										})}
 								{open && hasMore ? (
 									<LoadMoreTasksSentinel
 										ref={loadMoreSentinelRef}
@@ -291,17 +336,28 @@ export function ColumnContextPanel({
 	const showsCrossProjectRecentlyActiveTaskSwitcher =
 		crossProjectRecentlyActiveTaskSwitcherHost?.isBoardScopeAllProjectsSelected === true;
 
-	const displayGroups = useMemo(() => projectTaskBoardDisplayGroups(selection.allColumns), [selection.allColumns]);
+	// 同源合成看板：已有接续卡的来源卡只在「已迁出」组里（见 same-repository-merged-board.ts）。
+	const cardIdsDisplayedAsMovedOutToPeerInstance =
+		useSameRepositoryMergedBoardSiblingTaskCards()?.cardIdsDisplayedAsMovedOutToPeerInstance;
+	const displayGroups = useMemo(
+		() => projectTaskBoardDisplayGroups(selection.allColumns, { cardIdsDisplayedAsMovedOutToPeerInstance }),
+		[cardIdsDisplayedAsMovedOutToPeerInstance, selection.allColumns],
+	);
 	const focusedDisplayGroupId: BoardDisplayGroupId =
-		findTaskDisplayGroupId(selection.allColumns, selection.card.id) ?? selection.column.id;
+		findTaskDisplayGroupId(selection.allColumns, selection.card.id, { cardIdsDisplayedAsMovedOutToPeerInstance }) ??
+		selection.column.id;
 	const columnIds = useMemo(() => displayGroups.map((column) => column.id), [displayGroups]);
 	const [isPinnedSectionCollapsed, setIsPinnedSectionCollapsed] = useBooleanLocalStorageValue(
 		LocalStorageKey.TaskPinboardSectionCollapsedInFocusView,
 		false,
 	);
 	const pinnedTasks = useMemo(
-		() => collectTasksPinnedToTaskPinboard({ columns: selection.allColumns }),
-		[selection.allColumns],
+		() =>
+			collectTasksPinnedToTaskPinboard(
+				{ columns: selection.allColumns },
+				{ cardIdsDisplayedAsMovedOutToPeerInstance },
+			),
+		[cardIdsDisplayedAsMovedOutToPeerInstance, selection.allColumns],
 	);
 	const fixedTopGroupIds = useMemo(
 		() => (isPinnedSectionCollapsed && pinnedTasks.length > 0 ? ["pinned"] : []),
@@ -494,6 +550,7 @@ export function ColumnContextPanel({
 							) : null}
 						</div>
 					) : null}
+					<SameRepositoryMergedBoardViewControls className="shrink-0 pt-1.5" />
 					{/* 置顶板分段是 scrollport 之外的固定区：常驻列表顶端、不随 stage 列表滚走。 */}
 					<TaskPinboardSectionInFocusView
 						pinnedTasks={pinnedTasks}
@@ -628,6 +685,8 @@ export function ColumnContextPanel({
 							defaultAgentId={defaultAgentId}
 						/>
 					</div>
+					{/* 多选发起的操作条：stage 列表区之外的固定区，不随列表滚走、不被底沿 rail 盖住。 */}
+					<BacklogTaskCardBatchStartSelectionBar className="mx-0.5 mb-1 mt-1" />
 				</div>
 			</div>
 		</TaskCardBodyVisualDensityProvider>

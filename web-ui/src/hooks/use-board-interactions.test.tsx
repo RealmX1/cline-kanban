@@ -346,7 +346,9 @@ function HookHarness({
 	captureCacheWarmTaskFocusNavigationAfterValidationMove,
 	onSnapshot,
 	onSessionsControl,
+	currentProjectId = "project-1",
 }: {
+	currentProjectId?: string;
 	board: BoardData;
 	setBoard: Dispatch<SetStateAction<BoardData>>;
 	selectedCard?: { card: BoardCard; column: { id: "backlog" | "in_progress" | "review" | "trash" } } | null;
@@ -373,7 +375,7 @@ function HookHarness({
 		setSessions,
 		selectedCard,
 		selectedTaskId,
-		currentProjectId: "project-1",
+		currentProjectId,
 		setSelectedTaskId: setSelectedTaskIdOverride ?? setSelectedTaskId,
 		setIsClearTrashDialogOpen,
 		setIsGitHistoryOpen,
@@ -487,6 +489,7 @@ describe("useBoardInteractions", () => {
 		board: BoardData,
 		initialSelectedTaskId: string | null,
 		captureCacheWarmTaskFocusNavigationAfterValidationMove?: (taskId: string) => (() => void) | null,
+		currentProjectId?: string,
 	) {
 		let currentBoard = board;
 		let selectedTaskId = initialSelectedTaskId;
@@ -504,6 +507,7 @@ describe("useBoardInteractions", () => {
 		await act(async () => {
 			root.render(
 				<HookHarness
+					currentProjectId={currentProjectId}
 					board={currentBoard}
 					setBoard={setBoard}
 					selectedTaskId={initialSelectedTaskId}
@@ -1449,6 +1453,62 @@ describe("useBoardInteractions", () => {
 			"project-1",
 			expect.objectContaining({ taskId: "done-3", insertAtIndexWithinReviewBoardColumn: 1 }),
 		);
+	});
+
+	it("当前项目在其他设备上时，列内重排走那台设备的移列命令（同列 + 落点），不改浏览器里的 board", async () => {
+		const reorderWithinReview: DropResult = {
+			draggableId: "review-1",
+			type: "CARD",
+			source: { droppableId: "review", index: 0 },
+			destination: { droppableId: "review", index: 1 },
+			mode: "FLUID",
+			reason: "DROP",
+			combine: null,
+		};
+		const remote = await renderMoveToValidationHarness(
+			createBoardWithReviewTaskIds(["review-1", "review-2"]),
+			null,
+			undefined,
+			"m2m2m2m2m2m2~project-1",
+		);
+		await act(async () => {
+			remote.requireSnapshot().handleDragEnd(reorderWithinReview);
+			await Promise.resolve();
+		});
+		expect(
+			taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
+		).toHaveBeenCalledWith(
+			"m2m2m2m2m2m2~project-1",
+			expect.objectContaining({
+				taskId: "review-1",
+				targetBoardColumnId: "review",
+				insertAtIndexWithinTargetBoardColumn: 1,
+				// 与其他按卡命令一样核对卡的代次，被同号新卡取代时所属实例拒绝。
+				expectedTaskIncarnationCreatedAtEpochMs: expect.any(Number),
+			}),
+		);
+		expect(
+			remote
+				.getCurrentBoard()
+				.columns.find((column) => column.id === "review")
+				?.cards.map((card) => card.id),
+		).toEqual(["review-1", "review-2"]);
+
+		taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace.mockClear();
+		const local = await renderMoveToValidationHarness(createBoardWithReviewTaskIds(["review-1", "review-2"]), null);
+		await act(async () => {
+			local.requireSnapshot().handleDragEnd(reorderWithinReview);
+			await Promise.resolve();
+		});
+		expect(
+			taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
+		).not.toHaveBeenCalled();
+		expect(
+			local
+				.getCurrentBoard()
+				.columns.find((column) => column.id === "review")
+				?.cards.map((card) => card.id),
+		).toEqual(["review-2", "review-1"]);
 	});
 
 	it("keeps focus on an in-progress task when that task moves to validation", async () => {

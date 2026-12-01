@@ -63,6 +63,7 @@ import {
 	taskDetailAnchorKey,
 	VERIFICATION_ANCHOR_ATTR,
 } from "@/components/post-deploy-verification/verification-anchor-registry";
+import { useSameRepositoryMergedBoardSiblingTaskCards } from "@/components/same-repository-merged-board-sibling-task-cards";
 import { buildTaskCardBusinessProps } from "@/components/task-card-business-props";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -754,6 +755,7 @@ export function CardDetailView({
 	onSessionSummary,
 	onCardSelect,
 	onTaskDragEnd,
+	focusViewTaskListColumnsIncludingSameRepositoryMembers,
 	onCreateTask,
 	onStartTask,
 	onRequestStartAllReadyBacklogTasks,
@@ -843,6 +845,9 @@ export function CardDetailView({
 	onSessionSummary: (summary: RuntimeTaskSessionSummary) => void;
 	onCardSelect: (taskId: string) => void;
 	onTaskDragEnd: (result: DropResult) => void;
+	// 同源项目合成看板（9256f 第二轮）：左栏任务列表与相邻任务导航改用含其他设备卡的合成列；其余（会话、diff、
+	// 当前项目的卡片数据）仍用 selection。合成列里其他设备的卡是复合 ID，onCardSelect 与 onTaskDragEnd 由 App 路由。
+	focusViewTaskListColumnsIncludingSameRepositoryMembers?: CardSelection["allColumns"] | null;
 	onCreateTask?: () => void;
 	onStartTask?: (taskId: string) => void;
 	onRequestStartAllReadyBacklogTasks?: () => void;
@@ -1312,12 +1317,29 @@ export function CardDetailView({
 	// 裸方向键留给 agent 输入入口；Option 组合在输入框里也生效。All Projects 的所有者常驻 App。
 	const isAllProjectsAdjacentTaskNavigationOwnedByApp =
 		useCrossProjectRecentlyActiveTaskSwitcherHostContext()?.isBoardScopeAllProjectsSelected === true;
+	const taskListSelection = useMemo(
+		(): CardSelection =>
+			focusViewTaskListColumnsIncludingSameRepositoryMembers
+				? { ...selection, allColumns: focusViewTaskListColumnsIncludingSameRepositoryMembers }
+				: selection,
+		[focusViewTaskListColumnsIncludingSameRepositoryMembers, selection],
+	);
+	// 同源合成看板：已有接续卡的来源卡只在「已迁出」组里，相邻导航按同一份分组走。
+	const sameRepositoryMergedBoardSiblingTaskCardsForAdjacentNavigation =
+		useSameRepositoryMergedBoardSiblingTaskCards();
 	const handleSelectAdjacentCard = useCallback(
 		(step: number) => {
+			const taskListColumns = taskListSelection.allColumns;
+			const displayGroupOptions = {
+				cardIdsDisplayedAsMovedOutToPeerInstance:
+					sameRepositoryMergedBoardSiblingTaskCardsForAdjacentNavigation?.cardIdsDisplayedAsMovedOutToPeerInstance,
+			};
 			const cards =
-				projectTaskBoardDisplayGroups(selection.allColumns).find(
+				projectTaskBoardDisplayGroups(taskListColumns, displayGroupOptions).find(
 					(group) =>
-						group.id === (findTaskDisplayGroupId(selection.allColumns, selection.card.id) ?? selection.column.id),
+						group.id ===
+						(findTaskDisplayGroupId(taskListColumns, selection.card.id, displayGroupOptions) ??
+							selection.column.id),
 				)?.cards ?? [];
 			const currentIndex = cards.findIndex((card) => card.id === selection.card.id);
 			if (currentIndex === -1) {
@@ -1329,7 +1351,13 @@ export function CardDetailView({
 				onCardSelect(nextCard.id);
 			}
 		},
-		[onCardSelect, selection.card.id, selection.column.id, selection.allColumns],
+		[
+			onCardSelect,
+			sameRepositoryMergedBoardSiblingTaskCardsForAdjacentNavigation?.cardIdsDisplayedAsMovedOutToPeerInstance,
+			selection.card.id,
+			selection.column.id,
+			taskListSelection.allColumns,
+		],
 	);
 
 	useHotkeys(
@@ -2179,7 +2207,7 @@ export function CardDetailView({
 									<ColumnContextPanel
 										sidebarVisibilityButton={taskListSidebarHideButton}
 										onOpenPermanentlyDeletedTaskHistory={onOpenPermanentlyDeletedTaskHistory}
-										selection={selection}
+										selection={taskListSelection}
 										workspacePath={workspacePath}
 										resolveTaskWorkspaceAbsoluteDirectoryPath={resolveTaskWorkspaceAbsoluteDirectoryPath}
 										onCardSelect={onCardSelect}

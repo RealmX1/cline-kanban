@@ -4,6 +4,7 @@ import type {
 	RuntimeBoardData,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
+import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import type { WorkspaceAgentConversationProgressAndOwnershipSnapshot } from "../state/workspace-agent-conversation-progress-observed-at-reader";
@@ -96,6 +97,8 @@ export function overlayLiveRuntimeSessionSummariesOntoPersistedAgentConversation
  * 把「各项目的 board」投影为跨项目任务搜索索引响应（镜像 in-progress-task-detail-projection 的纯函数模式）。
  *
  * - board 为 null（读盘失败）的项目整体跳过；
+ * - 已迁到另一台实例的墓碑卡不进索引：普通搜索只找到接续卡，原卡留在 All projects「已迁出」筛选这个专门入口
+ *   （9256f；同号、没有迁移关系的独立卡照常进索引）；
  * - 遍历全部列（含 trash/Done），逐卡输出匹配字段（taskId / title / prompt / columnId）加结果行排序与展示
  *   所需的卡片级持久事实（createdAt / updatedAt / agentId / mostRecentlyLaunchedAgentSessionAgentId），
  *   以及按 taskId 查到的对话推进时刻（agentConversationProgressObservedAt）；
@@ -114,6 +117,7 @@ export function projectAllProjectsTaskSearchIndex(
 		const tasks: RuntimeAllProjectsTaskSearchIndexResponse["projects"][number]["tasks"] = [];
 		for (const column of project.board.columns) {
 			for (const card of column.cards) {
+				if (isTaskCardMovedOutToPeerInstance(card)) continue;
 				tasks.push({
 					taskId: card.id,
 					taskClosureSummary: card.taskClosureSummary,

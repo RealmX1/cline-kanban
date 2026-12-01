@@ -235,6 +235,75 @@ describe("TopBarProjectSwitcher", () => {
 		expect(unavailableRow?.getAttribute("data-project-id")).toBe("charlie");
 	});
 
+	it("合成行的设备标识只在当前所在的那一行亮起：不在当前项目的合成行，本机标识不显示为已打开", async () => {
+		const m2 = {
+			persistentKanbanInstanceId: "m2m2m2m2m2m2",
+			displayName: "M2",
+			reachabilityStatus: "reachable" as const,
+			lastSuccessfulReadAtEpochMs: 1,
+		};
+		const localKanban = createProject({ id: "cline-kanban", gitRemoteOriginUrl: "https://github.com/example/k" });
+		const m2Kanban = createProject({
+			id: "m2m2m2m2m2m2~cline-kanban",
+			name: "cline-kanban",
+			gitRemoteOriginUrl: "git@github.com:example/k.git",
+			owningPeerKanbanInstance: m2,
+		});
+		const localNotes = createProject({ id: "notes", gitRemoteOriginUrl: "https://github.com/example/notes" });
+		const m2Notes = createProject({
+			id: "m2m2m2m2m2m2~notes",
+			name: "notes",
+			gitRemoteOriginUrl: "https://github.com/example/notes",
+			owningPeerKanbanInstance: m2,
+		});
+		await openSwitcher(
+			createSwitcherState({
+				projects: [localKanban, m2Kanban, localNotes, m2Notes],
+				currentProjectId: m2Kanban.id,
+				navigationCurrentProjectId: m2Kanban.id,
+			}),
+		);
+		const pressedChips = Array.from(
+			document.body.querySelectorAll<HTMLElement>('[data-owning-kanban-instance-device][aria-pressed="true"]'),
+		);
+		expect(pressedChips.map((chip) => chip.closest("[data-project-id]")?.getAttribute("data-project-id"))).toEqual([
+			m2Kanban.id,
+		]);
+		expect(pressedChips[0]?.getAttribute("data-owning-kanban-instance-device")).toBe("peer");
+	});
+
+	it("合成行把不可用逐台标在设备标识后面，行头不再标一个说不清是哪台的 Unavailable", async () => {
+		const localKanban = createProject({
+			id: "cline-kanban",
+			gitRemoteOriginUrl: "https://github.com/example/k",
+			availability: { status: "unavailable", reason: "project_path_missing" },
+		});
+		const m2Kanban = createProject({
+			id: "m2m2m2m2m2m2~cline-kanban",
+			name: "cline-kanban",
+			gitRemoteOriginUrl: "git@github.com:example/k.git",
+			owningPeerKanbanInstance: {
+				persistentKanbanInstanceId: "m2m2m2m2m2m2",
+				displayName: "M2",
+				reachabilityStatus: "reachable",
+				lastSuccessfulReadAtEpochMs: 1,
+			},
+		});
+		await openSwitcher(createSwitcherState({ projects: [localKanban, m2Kanban], currentProjectId: m2Kanban.id }));
+		const groupRow = document.body.querySelector<HTMLElement>(`[data-project-id="${m2Kanban.id}"]`);
+		const marks = Array.from(
+			groupRow?.querySelectorAll<HTMLElement>('[data-testid="same-repository-project-member-unavailable-mark"]') ??
+				[],
+		);
+		expect(marks).toHaveLength(1);
+		expect(
+			marks[0]?.parentElement
+				?.querySelector("[data-owning-kanban-instance-device]")
+				?.getAttribute("data-owning-kanban-instance-device"),
+		).toBe("local");
+		expect(groupRow?.querySelector('[aria-label="Project unavailable"]')).toBeNull();
+	});
+
 	it("switches to the clicked project and ignores a click on the current project", async () => {
 		const onSelectProject = vi.fn();
 		await openSwitcher(createSwitcherState({ onSelectProject }));

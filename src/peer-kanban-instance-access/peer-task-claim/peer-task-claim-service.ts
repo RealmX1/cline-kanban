@@ -16,6 +16,7 @@ import {
 	runtimeBoardColumnIdSchema,
 	runtimeTaskSessionSummarySchema,
 } from "../../core/api-contract";
+import { normalizeGitRemoteUrlForRepositoryMatching } from "../../core/git-remote-repository-identity";
 import type {
 	PeerTaskClaimInitiator,
 	RuntimeTaskPeerInstanceOwnershipTransfer,
@@ -311,25 +312,15 @@ function batchedSourceRequestTimeoutMs(taskCount: number): number {
 	return Math.min(15_000 + taskCount * 1_500, 300_000);
 }
 
-function normalizeRemoteUrlForMatching(url: string): string {
-	return url
-		.trim()
-		.replace(/^git@([^:]+):/u, "ssh://$1/")
-		.replace(/^[a-z+]+:\/\/(?:[^@/]+@)?/u, "")
-		.replace(/\.git$/u, "")
-		.replace(/\/+$/u, "")
-		.toLowerCase();
-}
-
 // 仓库的某个 remote 与给定地址同源（按匹配口径规范化后相同）。
 async function repositoryHasRemoteMatchingUrl(repositoryPath: string, url: string): Promise<boolean> {
 	const listed = await runGit(repositoryPath, ["config", "--get-regexp", "^remote\\..*\\.url$"]);
 	if (!listed.ok) return false;
-	const wanted = normalizeRemoteUrlForMatching(url);
+	const wanted = normalizeGitRemoteUrlForRepositoryMatching(url);
 	return listed.stdout
 		.split("\n")
 		.map((line) => line.slice(line.indexOf(" ") + 1).trim())
-		.some((remoteUrl) => remoteUrl && normalizeRemoteUrlForMatching(remoteUrl) === wanted);
+		.some((remoteUrl) => remoteUrl && normalizeGitRemoteUrlForRepositoryMatching(remoteUrl) === wanted);
 }
 
 // 来源按「接收方没有任何提交」估算的体量超限（细分码 estimated_transfer_size_exceeds_limit）：本机还没有目标仓库时
@@ -2543,7 +2534,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			repositories: scan.repositories.filter((repository) => !registeredRealPaths.has(repository.repositoryPath)),
 			normalizedSourceOriginUrl: input.normalizedSourceOriginUrl,
 			sourceRepositoryDirectoryName: input.sourceRepositoryDirectoryName,
-			normalizeRemoteUrl: normalizeRemoteUrlForMatching,
+			normalizeRemoteUrl: normalizeGitRemoteUrlForRepositoryMatching,
 		});
 		const candidates: PeerTaskClaimPreviewResponse["unregisteredLocalRepositoryCandidates"] = [];
 		const keptMatches: typeof matches = [];
@@ -2698,7 +2689,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			const sourceOrigin = source.repository.originUrlWithoutCredentials;
 			if (
 				!sourceOrigin ||
-				normalizeRemoteUrlForMatching(sourceOrigin) !== normalizeRemoteUrlForMatching(registration.gitUrl)
+				normalizeGitRemoteUrlForRepositoryMatching(sourceOrigin) !==
+					normalizeGitRemoteUrlForRepositoryMatching(registration.gitUrl)
 			)
 				throw new PeerTaskClaimRequestError(
 					"克隆地址与来源仓库的 origin 不一致：随认领只能克隆来源这张卡所在的仓库。",
@@ -2784,12 +2776,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		else downgradeEstimatedTransferSizeBlockersWithoutTargetRepository(source);
 		const candidates: PeerTaskClaimPreviewResponse["targetProjectCandidates"] = [];
 		const sourceOrigin = source.repository.originUrlWithoutCredentials
-			? normalizeRemoteUrlForMatching(source.repository.originUrlWithoutCredentials)
+			? normalizeGitRemoteUrlForRepositoryMatching(source.repository.originUrlWithoutCredentials)
 			: null;
 		const registeredEntries = await listWorkspaceIndexEntries();
 		for (const entry of registeredEntries) {
 			const origin = await runGit(entry.repoPath, ["remote", "get-url", "origin"]);
-			if (sourceOrigin && origin.ok && normalizeRemoteUrlForMatching(origin.stdout) === sourceOrigin)
+			if (sourceOrigin && origin.ok && normalizeGitRemoteUrlForRepositoryMatching(origin.stdout) === sourceOrigin)
 				candidates.push({ workspaceId: entry.workspaceId, workspacePath: entry.repoPath, matchedBy: "origin_url" });
 			else if (basename(entry.repoPath) === source.repository.repositoryDirectoryName)
 				candidates.push({

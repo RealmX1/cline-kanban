@@ -70,6 +70,9 @@ import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "./persi
 import { applyLiveSessionStateToProjectTaskCounts } from "./project-task-counts-live-session-overlay";
 import { inspectRuntimeProjectAvailability } from "./runtime-project-availability";
 
+// 项目 git origin 的缓存时效：改指或补设 origin 后，项目列表（含跨设备同源合并）最迟这么久后跟上。
+const GIT_REMOTE_ORIGIN_URL_CACHE_TTL_MS = 5 * 60_000;
+
 export interface WorkspaceRegistryScope {
 	workspaceId: string;
 	workspacePath: string;
@@ -386,11 +389,9 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		activeWorkspaceId && activeWorkspacePath ? [[activeWorkspaceId, activeWorkspacePath]] : [],
 	);
 	const projectTaskCountsByWorkspaceId = new Map<string, RuntimeProjectTaskCounts>();
-	// ponytail: cache git origin per workspace — origin rarely changes and this runs on
-	// every projects_updated broadcast, so we avoid spawning a git process each time.
-	// Ceiling: a user re-pointing origin won't reflect until restart; add invalidation if
-	// that ever matters.
-	const gitRemoteOriginUrlByWorkspaceId = new Map<string, string | null>();
+	// 按项目缓存 git origin：每次 projects_updated 广播都会用到，不为它每次起 git 进程。origin 如今也是跨设备
+	// 合并同源项目的依据（9256f），改指或补设 origin 后要能跟上，所以缓存只保留一段时间（含「没有 origin」的结果）。
+	const gitRemoteOriginUrlByWorkspaceId = new Map<string, { originUrl: string | null; resolvedAtMs: number }>();
 	const runtimeProjectAvailabilityByWorkspaceId = new Map<
 		string,
 		{ repoPath: string; availability: RuntimeProjectAvailability }
@@ -764,12 +765,12 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 
 	const resolveGitRemoteOriginUrl = async (workspaceId: string, repoPath: string): Promise<string | null> => {
 		const cached = gitRemoteOriginUrlByWorkspaceId.get(workspaceId);
-		if (cached !== undefined) {
-			return cached;
+		if (cached !== undefined && now() - cached.resolvedAtMs < GIT_REMOTE_ORIGIN_URL_CACHE_TTL_MS) {
+			return cached.originUrl;
 		}
 		const result = await runGit(repoPath, ["config", "--get", "remote.origin.url"]);
 		const originUrl = result.ok && result.stdout ? result.stdout : null;
-		gitRemoteOriginUrlByWorkspaceId.set(workspaceId, originUrl);
+		gitRemoteOriginUrlByWorkspaceId.set(workspaceId, { originUrl, resolvedAtMs: now() });
 		return originUrl;
 	};
 

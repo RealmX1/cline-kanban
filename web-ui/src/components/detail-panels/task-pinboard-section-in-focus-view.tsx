@@ -4,6 +4,10 @@ import { type ReactElement, useState } from "react";
 import { FocusViewGroupHeader } from "@/components/detail-panels/focus-view-group-header";
 import { useFocusViewPinnedSectionOwnScrollbarSlot } from "@/components/detail-panels/focus-view-group-header-rails";
 
+import {
+	SameRepositorySiblingMemberPinnedTaskCardCopy,
+	useSameRepositoryMergedBoardSiblingTaskCards,
+} from "@/components/same-repository-merged-board-sibling-task-cards";
 import { TaskCardBody } from "@/components/task-card-body";
 import { buildTaskCardBusinessProps, type TaskCardActionHandlerBundle } from "@/components/task-card-business-props";
 import { getTaskGroupSemanticColorStyle } from "@/data/task-group-semantic-color-style";
@@ -49,6 +53,7 @@ export function TaskPinboardSectionInFocusView({
 	workspacePath?: string | null;
 	defaultAgentId?: RuntimeAgentId | null;
 }): ReactElement | null {
+	const sameRepositoryMergedBoardSiblingTaskCards = useSameRepositoryMergedBoardSiblingTaskCards();
 	// 只存内存：每次重新挂载都回到「默认 5 张」。
 	const [showsAllPinnedTasksBeyondDefaultVisibleCount, setShowsAllPinnedTasksBeyondDefaultVisibleCount] =
 		useState(false);
@@ -85,27 +90,42 @@ export function TaskPinboardSectionInFocusView({
 				style={pinnedScrollbarSlot.style}
 				className="flex min-h-0 flex-col overflow-y-auto overscroll-contain px-0.5 pb-2"
 			>
-				{visiblePinnedTasks.map(({ card, columnId, columnTitle }) => (
-					<div key={card.id} className="mb-1.5 last:mb-0">
-						<TaskCardBody
-							renderRole="pinned_card_copy_in_task_pinboard"
-							stageDisplayNameForTaskPinboardCopy={columnTitle}
-							onNavigateToCanonicalCardInItsStage={onRevealCanonicalCardInItsStage}
-							onEditTaskPinboardPinReason={onEditTaskPinboardPinReason}
-							{...buildTaskCardBusinessProps({
-								card,
-								columnId,
-								sessionSummary: resolveMainTaskConversationSessionSummary(card, taskSessions) ?? undefined,
-								taskSessions,
-								selected: card.id === selectedCardId,
-								handlers,
-								onActivateCard,
-								workspacePath,
-								defaultAgentId,
-							})}
-						/>
-					</div>
-				))}
+				{visiblePinnedTasks.map(({ card, columnId, columnTitle }) => {
+					const sibling = sameRepositoryMergedBoardSiblingTaskCards?.siblingTaskCardsByMergedId.get(card.id);
+					return (
+						<div key={card.id} className="mb-1.5 last:mb-0">
+							{sibling ? (
+								<SameRepositorySiblingMemberPinnedTaskCardCopy
+									sibling={sibling}
+									mergedTaskCardId={card.id}
+									columnId={columnId}
+									columnTitle={columnTitle}
+									selected={card.id === selectedCardId}
+									onRevealCanonicalCardInItsStage={onRevealCanonicalCardInItsStage}
+								/>
+							) : (
+								<TaskCardBody
+									renderRole="pinned_card_copy_in_task_pinboard"
+									stageDisplayNameForTaskPinboardCopy={columnTitle}
+									onNavigateToCanonicalCardInItsStage={onRevealCanonicalCardInItsStage}
+									onEditTaskPinboardPinReason={onEditTaskPinboardPinReason}
+									{...buildTaskCardBusinessProps({
+										card,
+										columnId,
+										sessionSummary:
+											resolveMainTaskConversationSessionSummary(card, taskSessions) ?? undefined,
+										taskSessions,
+										selected: card.id === selectedCardId,
+										handlers,
+										onActivateCard,
+										workspacePath,
+										defaultAgentId,
+									})}
+								/>
+							)}
+						</div>
+					);
+				})}
 				{hiddenPinnedTaskCountBeyondDefaultVisibleCount > 0 ? (
 					<div className="flex shrink-0 justify-center pt-1">
 						<button

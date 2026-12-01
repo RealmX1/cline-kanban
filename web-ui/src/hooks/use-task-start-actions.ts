@@ -20,6 +20,8 @@ export interface UseTaskStartActionsResult {
 	handleCreateAndStartTasks: (prompts: string[], options?: TaskEditorSubmitOptions) => string[];
 	handleCreateStartAndOpenTask: (options?: TaskEditorSubmitOptions) => string | null;
 	handleStartTaskFromBoard: (taskId: string) => void;
+	// 一同发起指定的几张 Backlog 卡（多选发起用）；不在 Backlog 的跳过。
+	handleStartBacklogTasksByIds: (taskIds: string[]) => void;
 	pendingStartAllReadyBacklogTaskCards: BoardCard[] | null;
 	requestStartAllReadyBacklogTasksConfirmation: () => void;
 	confirmStartAllReadyBacklogTasks: () => void;
@@ -211,6 +213,7 @@ export function useTaskStartActions({
 		handleCreateAndStartTasks,
 		handleCreateStartAndOpenTask,
 		handleStartTaskFromBoard,
+		handleStartBacklogTasksByIds: startBacklogTasks,
 		pendingStartAllReadyBacklogTaskCards,
 		requestStartAllReadyBacklogTasksConfirmation,
 		confirmStartAllReadyBacklogTasks,

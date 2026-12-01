@@ -23,7 +23,9 @@ import {
 	readCrossProjectTaskSwitcherPanelViewContinuity,
 	writeCrossProjectTaskSwitcherPanelViewContinuity,
 } from "@/stores/cross-project-task-switcher-panel-view-continuity-store";
+import { buildDisplayNameByPeerKanbanInstanceId } from "@/utils/peer-task-claim-card-presentation";
 import { useBooleanLocalStorageValue, useInterval, useRawLocalStorageValue } from "@/utils/react-use";
+import { groupProjectsBySameRepositoryAcrossKanbanInstances } from "@/utils/same-repository-projects-across-kanban-instances";
 
 // 区归属随时间漂移（Running 的 5 分钟窗、缓存倒计时到期），广播不会为此专门推送，故本地 tick 重算。
 // 30 秒与卡片头部的 tick 同口径；倒计时显示到分钟，30 秒足够。
@@ -64,7 +66,16 @@ export interface CrossProjectRecentlyActiveTaskSwitcherSectionsModel
 	setShowsOnlyRecentTasksWithWorktreeChanges: (showsOnly: boolean) => void;
 	recentTaskWorktreeChangesFilterPendingCount: number;
 	recentTaskWorktreeChangesFilterUnavailableCount: number;
-	recentProjectFilterOptions: readonly { workspaceId: string; projectName: string; projectPath: string }[];
+	// 同一仓库在多台设备上的项目合成一个选项（memberWorkspaceIds 是组内全部项目，选它即同时筛这几台设备上的任务）；
+	// memberProjects 是组内各设备上的项目；showsOwningDevices 为真（跨设备合成，或在其他设备上）时选项写明各设备。
+	recentProjectFilterOptions: readonly {
+		workspaceId: string;
+		memberWorkspaceIds: readonly string[];
+		memberProjects: readonly RuntimeProjectSummary[];
+		showsOwningDevices: boolean;
+		projectName: string;
+		projectPath: string;
+	}[];
 	extendedActivityHorizonLoadState: CrossProjectTaskSwitcherExtendedActivityHorizonLoadState;
 	requestEntriesWithinExtendedActivityHorizon: () => void;
 }
@@ -145,12 +156,15 @@ export function useCrossProjectRecentlyActiveTaskSwitcherSections({
 	projects,
 	notificationLogByWorkspaceId,
 	currentProjectId,
+	localPersistentKanbanInstanceId = null,
 }: {
 	isTaskSwitcherSectionModelActive?: boolean;
 	allProjectsTaskSwitcherView?: "kanban_board" | "task_focus" | "outside_all_projects";
 	projects: readonly RuntimeProjectSummary[];
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
 	currentProjectId: string | null;
+	// 本机的持久实例 ID（还没读到时为 null）：认出来源就是本机项目的跨实例认领接续关系。
+	localPersistentKanbanInstanceId?: string | null;
 }): CrossProjectRecentlyActiveTaskSwitcherSectionsModel {
 	const [isShelvedSectionExpanded, setIsShelvedSectionExpanded] = useBooleanLocalStorageValue(
 		LocalStorageKey.CrossProjectTaskSwitcherShelvedSectionExpanded,
@@ -180,14 +194,23 @@ export function useCrossProjectRecentlyActiveTaskSwitcherSections({
 	const [showsOnlyRecentTasksWithWorktreeChanges, setShowsOnlyRecentTasksWithWorktreeChanges] = useState(false);
 	const recentProjectFilterOptions = useMemo(
 		() =>
-			projects
-				.filter((project) => project.availability.status !== "unavailable")
-				.map((project) => ({ workspaceId: project.id, projectName: project.name, projectPath: project.path }))
-				.sort(
-					(left, right) =>
-						left.projectName.localeCompare(right.projectName) ||
-						left.workspaceId.localeCompare(right.workspaceId),
-				),
+			groupProjectsBySameRepositoryAcrossKanbanInstances(
+				projects
+					.filter((project) => project.availability.status !== "unavailable")
+					.sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id)),
+			)
+				.map((group) => ({
+					workspaceId: group.primaryMember.id,
+					memberWorkspaceIds: group.members.map((member) => member.id),
+					// 组内各设备上的项目：跨设备合成的选项与其他设备上的单个项目据此标出设备，搜索也覆盖它们的名字与路径。
+					memberProjects: group.members,
+					showsOwningDevices:
+						group.spansMultipleKanbanInstances || group.members.some((member) => member.owningPeerKanbanInstance),
+					projectName: group.primaryMember.name,
+					projectPath: group.primaryMember.path,
+				}))
+				// 分组后按显示名重排：同一仓库在各设备上的目录名可能不同，选项位置跟着显示出来的名字走。
+				.sort((left, right) => left.projectName.localeCompare(right.projectName)),
 		[projects],
 	);
 
@@ -302,6 +325,10 @@ export function useCrossProjectRecentlyActiveTaskSwitcherSections({
 			collectCrossProjectTaskSwitcherEntriesInProjects(projects, entriesWithinExtendedActivityHorizon, Date.now()),
 		[projects, entriesWithinExtendedActivityHorizon],
 	);
+	const displayNameByPeerKanbanInstanceId = useMemo(
+		() => buildDisplayNameByPeerKanbanInstanceId(projects),
+		[projects],
+	);
 	const sectionsBeforeRecentWorktreeChangesFilter = useMemo(
 		() =>
 			assignCrossProjectTaskSwitcherSections({
@@ -313,10 +340,14 @@ export function useCrossProjectRecentlyActiveTaskSwitcherSections({
 					CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
 				selectedRecentTaskStageFilters,
 				selectedRecentProjectWorkspaceIds,
+				localPersistentKanbanInstanceId,
+				displayNameByPeerKanbanInstanceId,
 			}),
 		[
+			displayNameByPeerKanbanInstanceId,
 			entriesInProjects,
 			entriesWithinExtendedActivityHorizon,
+			localPersistentKanbanInstanceId,
 			nowMs,
 			remainingSectionOrderingMode,
 			selectedRecentTaskStageFilters,

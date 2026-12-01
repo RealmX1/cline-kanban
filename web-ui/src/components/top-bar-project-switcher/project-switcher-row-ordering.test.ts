@@ -123,3 +123,94 @@ describe("resolveInitialActiveProjectSwitcherRowIndex", () => {
 		expect(resolveInitialActiveProjectSwitcherRowIndex(singleRow, "project-alpha")).toBe(0);
 	});
 });
+
+describe("同一仓库在多台设备上的项目", () => {
+	const local = {
+		...createProject("cline-kanban", "cline-kanban", "/repos/cline-kanban"),
+		gitRemoteOriginUrl: "git@github.com:example/cline-kanban.git",
+	};
+	const remote: RuntimeProjectSummary = {
+		...createProject("m2m2m2m2m2m2~cline-kanban", "cline-kanban", "/repos/cline-kanban"),
+		gitRemoteOriginUrl: "https://github.com/example/cline-kanban",
+		owningPeerKanbanInstance: {
+			persistentKanbanInstanceId: "m2m2m2m2m2m2",
+			displayName: "M2",
+			reachabilityStatus: "reachable",
+			lastSuccessfulReadAtEpochMs: 1,
+		},
+	};
+	const sameNameOtherRepository: RuntimeProjectSummary = {
+		...createProject("m2m2m2m2m2m2~other", "cline-kanban", "/elsewhere/cline-kanban"),
+		gitRemoteOriginUrl: "https://github.com/someone-else/cline-kanban",
+		owningPeerKanbanInstance: remote.owningPeerKanbanInstance,
+	};
+
+	it("合成一行：打开当前所在的那个，否则本机；最近访问取组内最近；同名异源仍单独成行", () => {
+		const rows = buildProjectSwitcherRows({
+			projects: [remote, local, sameNameOtherRepository],
+			lastVisitedEpochMsByProjectId: { "cline-kanban": 1_000, "m2m2m2m2m2m2~cline-kanban": 3_000 },
+			numericSlotGroupNumberByProjectId: new Map(),
+			sortOrder: "name_asc",
+		});
+		expect(
+			rows.map((row) => [row.project.id, row.sameRepositoryProjectGroupMembers?.map((member) => member.id) ?? null]),
+		).toEqual([
+			["m2m2m2m2m2m2~other", null],
+			["cline-kanban", ["cline-kanban", "m2m2m2m2m2m2~cline-kanban"]],
+		]);
+		expect(rows[1]?.lastVisitedEpochMs).toBe(3_000);
+		const rowsWhileOnRemote = buildProjectSwitcherRows({
+			projects: [remote, local],
+			lastVisitedEpochMsByProjectId: {},
+			numericSlotGroupNumberByProjectId: new Map(),
+			sortOrder: "name_asc",
+			currentProjectId: remote.id,
+		});
+		expect(rowsWhileOnRemote.map((row) => row.project.id)).toEqual([remote.id]);
+		expect(resolveInitialActiveProjectSwitcherRowIndex(rowsWhileOnRemote, remote.id)).toBe(0);
+	});
+
+	it("搜索覆盖合成行里其他设备上的目录名、路径与设备名；数字槽位只取打开的那个项目自己的", () => {
+		const remoteWithOtherDirectory: RuntimeProjectSummary = {
+			...remote,
+			name: "kanban-on-m2",
+			path: "/Users/m2/kanban-on-m2",
+		};
+		const rows = buildProjectSwitcherRows({
+			projects: [local, remoteWithOtherDirectory, PROJECT_ALPHA],
+			lastVisitedEpochMsByProjectId: {},
+			numericSlotGroupNumberByProjectId: new Map([[remote.id, 2]]),
+			sortOrder: "name_asc",
+		});
+		const groupRow = rows.find((row) => row.project.id === local.id);
+		// 槽位 2 绑在远端项目上；这一行打开、指派与清除的都是本机项目，不能显示成它的槽位。
+		expect(groupRow?.numericSlotGroupNumber).toBeNull();
+		const rowsWhileOnRemote = buildProjectSwitcherRows({
+			projects: [local, remoteWithOtherDirectory],
+			lastVisitedEpochMsByProjectId: {},
+			numericSlotGroupNumberByProjectId: new Map([[remote.id, 2]]),
+			sortOrder: "name_asc",
+			currentProjectId: remote.id,
+		});
+		expect(rowsWhileOnRemote[0]?.numericSlotGroupNumber).toBe(2);
+		for (const query of ["kanban-on-m2", "/Users/m2", "M2"]) {
+			expect(filterProjectSwitcherRowsByQuery(rows, query).map((row) => row.project.id)).toContain(local.id);
+		}
+		expect(filterProjectSwitcherRowsByQuery(rows, "kanban-on-m2").map((row) => row.project.id)).not.toContain(
+			PROJECT_ALPHA.id,
+		);
+	});
+
+	it("设备标识上的「本机」与本机显示名也能搜到合成行；单独成行的本机项目不按「本机」命中", () => {
+		const rows = buildProjectSwitcherRows({
+			projects: [local, remote, PROJECT_ALPHA],
+			lastVisitedEpochMsByProjectId: {},
+			numericSlotGroupNumberByProjectId: new Map(),
+			sortOrder: "name_asc",
+		});
+		expect(filterProjectSwitcherRowsByQuery(rows, "本机").map((row) => row.project.id)).toEqual([local.id]);
+		expect(filterProjectSwitcherRowsByQuery(rows, "ws-b", "ws-b").map((row) => row.project.id)).toEqual([local.id]);
+		// 没读到本机显示名时只写「本机」，也就不按显示名命中。
+		expect(filterProjectSwitcherRowsByQuery(rows, "ws-b")).toHaveLength(0);
+	});
+});

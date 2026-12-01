@@ -1,3 +1,5 @@
+import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
+import { formatTaskIncarnationKeyInUnifiedBoard } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { resolveTaskClosureOutcomeForBoardColumn, type TaskClosureOutcome } from "@runtime-task-closure-contract";
 import { Fzf, type FzfResultItem } from "fzf";
 
@@ -41,6 +43,9 @@ export const EMPTY_MATCH_CHARACTER_POSITIONS: ReadonlySet<number> = new Set<numb
 export interface TaskBoardSearchProjectContext {
 	projectId: string;
 	projectName: string;
+	// 字段还不是已迁出、但同样只在「已迁出」入口出现的卡（已有认领接续卡的来源卡），不进普通搜索。
+	// 键见 formatTaskIncarnationKeyInUnifiedBoard（workspace + 任务号 + 代次）。
+	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance?: ReadonlySet<string>;
 }
 
 export interface TaskBoardSearchDocument {
@@ -190,6 +195,14 @@ export function buildTaskBoardSearchDocuments(
 	const documents: TaskBoardSearchDocument[] = [];
 	for (const column of board.columns) {
 		for (const card of column.cards) {
+			// 已迁到另一台实例的墓碑卡不进普通搜索（与跨项目索引同口径）：原卡只在「已迁出」入口里看。
+			if (
+				isTaskCardMovedOutToPeerInstance(card) ||
+				projectContext.taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance?.has(
+					formatTaskIncarnationKeyInUnifiedBoard(projectContext.projectId, card.id, card.createdAt),
+				)
+			)
+				continue;
 			documents.push(
 				buildTaskBoardSearchDocument({
 					projectId: projectContext.projectId,

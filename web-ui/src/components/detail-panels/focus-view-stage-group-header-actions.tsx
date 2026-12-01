@@ -1,6 +1,11 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { MoreHorizontal, Play, RotateCcw, Trash2 } from "lucide-react";
 import type { FocusViewGroupHeaderPresentation } from "@/components/detail-panels/stage-header-rail-geometry";
+import {
+	describePrimaryMemberColumnBatchActionTitle,
+	usePrimaryMemberColumnBatchActionScope,
+	useSameRepositoryMergedBoardSiblingTaskCards,
+} from "@/components/same-repository-merged-board-sibling-task-cards";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import type { BoardCard as BoardCardModel, BoardDisplayGroup } from "@/types";
@@ -20,15 +25,46 @@ export function FocusViewStageGroupHeaderActions({
 }) {
 	const canRequestStartAllReadyBacklogTasks = column.id === "backlog" && onRequestStartAllReadyBacklogTasks;
 	const canClearTrash = column.id === "trash" && onClearTrash;
+	// 同源项目合成看板：Start all 与永久删除只作用于当前打开的这台设备上的卡（永久删卡从不经对端通道）；
+	// 「重新打开最近结案」在看得见的卡里取，其他设备上的卡交给那台设备执行（只读的设备除外）。
+	const sameRepositoryMergedBoardSiblingTaskCards = useSameRepositoryMergedBoardSiblingTaskCards();
+	const primaryMemberColumnBatchActionScope = usePrimaryMemberColumnBatchActionScope(column.cards);
+	const isPrimaryMemberColumnBatchActionUnavailable = primaryMemberColumnBatchActionScope.unavailableReason !== null;
+	const startAllReadyBacklogTasksTitle = describePrimaryMemberColumnBatchActionTitle(
+		primaryMemberColumnBatchActionScope,
+		{ available: "Start all ready backlog tasks", empty: "Backlog is empty" },
+	);
+	const clearTrashTitle = describePrimaryMemberColumnBatchActionTitle(primaryMemberColumnBatchActionScope, {
+		available: "永久删除已结案任务",
+		empty: "暂无已结案任务",
+	});
 	const latestTrashCard =
 		column.id === "trash"
 			? column.cards.reduce<BoardCardModel | null>((latestCard, card) => {
+					if (sameRepositoryMergedBoardSiblingTaskCards?.siblingTaskCardsByMergedId.get(card.id)?.isReadOnly) {
+						return latestCard;
+					}
 					if (!latestCard || card.updatedAt > latestCard.updatedAt) {
 						return card;
 					}
 					return latestCard;
 				}, null)
 			: null;
+	const restoreTaskCardFromTrash = (card: BoardCardModel) => {
+		const sibling = sameRepositoryMergedBoardSiblingTaskCards?.siblingTaskCardsByMergedId.get(card.id);
+		if (!sibling) {
+			onRestoreFromTrashTask?.(card.id);
+			return;
+		}
+		sameRepositoryMergedBoardSiblingTaskCards
+			?.buildTaskCardActionHandlerBundleForOtherProjectTaskCard({
+				workspaceId: sibling.workspaceId,
+				taskCard: sibling.taskCard,
+				boardColumnIdContainingTaskCard: sibling.boardColumnId,
+				taskCardActionCommandKindInFlight: null,
+			})
+			.onRestoreFromTrashTask?.(sibling.taskCard.id);
+	};
 	if (presentation === "compact") {
 		if (!canRequestStartAllReadyBacklogTasks && !canClearTrash && !(column.id === "trash" && onRestoreFromTrashTask))
 			return null;
@@ -57,7 +93,8 @@ export function FocusViewStageGroupHeaderActions({
 						{canRequestStartAllReadyBacklogTasks ? (
 							<DropdownMenu.Item
 								className={itemClassName}
-								disabled={column.cards.length === 0}
+								disabled={isPrimaryMemberColumnBatchActionUnavailable}
+								title={startAllReadyBacklogTasksTitle}
 								onSelect={onRequestStartAllReadyBacklogTasks}
 							>
 								<Play size={14} />
@@ -69,7 +106,7 @@ export function FocusViewStageGroupHeaderActions({
 								className={itemClassName}
 								disabled={!latestTrashCard}
 								onSelect={() => {
-									if (latestTrashCard) onRestoreFromTrashTask(latestTrashCard.id);
+									if (latestTrashCard) restoreTaskCardFromTrash(latestTrashCard);
 								}}
 							>
 								<RotateCcw size={14} />
@@ -79,7 +116,8 @@ export function FocusViewStageGroupHeaderActions({
 						{canClearTrash ? (
 							<DropdownMenu.Item
 								className={`${itemClassName} text-status-red`}
-								disabled={column.cards.length === 0}
+								disabled={isPrimaryMemberColumnBatchActionUnavailable}
+								title={clearTrashTitle}
 								onSelect={onClearTrash}
 							>
 								<Trash2 size={14} />
@@ -99,9 +137,9 @@ export function FocusViewStageGroupHeaderActions({
 					variant="ghost"
 					size="xs"
 					onClick={onRequestStartAllReadyBacklogTasks}
-					disabled={column.cards.length === 0}
+					disabled={isPrimaryMemberColumnBatchActionUnavailable}
 					aria-label="Start all ready backlog tasks"
-					title={column.cards.length > 0 ? "Start all ready backlog tasks" : "Backlog is empty"}
+					title={startAllReadyBacklogTasksTitle}
 					style={{ marginRight: 4 }}
 				/>
 			) : null}
@@ -112,7 +150,7 @@ export function FocusViewStageGroupHeaderActions({
 					size="xs"
 					onClick={() => {
 						if (latestTrashCard) {
-							onRestoreFromTrashTask(latestTrashCard.id);
+							restoreTaskCardFromTrash(latestTrashCard);
 						}
 					}}
 					disabled={!latestTrashCard}
@@ -128,9 +166,9 @@ export function FocusViewStageGroupHeaderActions({
 					size="xs"
 					className="text-status-red hover:text-status-red"
 					onClick={onClearTrash}
-					disabled={column.cards.length === 0}
+					disabled={isPrimaryMemberColumnBatchActionUnavailable}
 					aria-label="Clear done"
-					title={column.cards.length > 0 ? "永久删除已结案任务" : "暂无已结案任务"}
+					title={clearTrashTitle}
 					style={{ marginRight: 4 }}
 				/>
 			) : null}

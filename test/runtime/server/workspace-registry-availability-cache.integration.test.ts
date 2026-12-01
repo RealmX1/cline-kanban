@@ -66,6 +66,43 @@ describe("workspace registry runtime project availability cache", () => {
 			else process.env.HOME = previousHome;
 		}
 	});
+	it("项目 git origin 的缓存有时效：补设 origin 后过了时效，项目摘要跟上（跨设备同源合并的依据）", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "origin-cache-project" });
+		const origin = fixture.createBareRepository({ repositoryDirectoryName: "origin-cache-project-origin.git" });
+		const previousHome = process.env.HOME;
+		process.env.HOME = fixture.isolatedHomeDirectoryPath;
+		let nowMs = 1_000_000;
+		try {
+			await loadWorkspaceState(repository.repositoryPath);
+			const context = await loadWorkspaceContext(repository.repositoryPath);
+			const registry = await createWorkspaceRegistry({
+				cwd: fixture.isolatedHomeDirectoryPath,
+				loadGlobalRuntimeConfig: async () => ({}) as never,
+				loadRuntimeConfig: async () => ({}) as never,
+				hasGitRepository: () => false,
+				inspectRuntimeProjectAvailability: async () => ({ status: "available" }),
+				now: () => nowMs,
+			});
+			try {
+				const originOf = async () =>
+					(
+						await registry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(context.workspaceId)
+					).projects.find((project) => project.id === context.workspaceId)?.gitRemoteOriginUrl;
+				expect(await originOf()).toBeNull();
+				repository.runGit(["remote", "add", "origin", origin.repositoryPath]);
+				nowMs += 60_000;
+				expect(await originOf()).toBeNull();
+				nowMs += 5 * 60_000;
+				expect(await originOf()).toBe(origin.repositoryPath);
+			} finally {
+				registry.disposeWorkspace(context.workspaceId);
+			}
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+		}
+	});
 	it("冷恢复的 ACP 主会话与空侧会话在首帧覆盖已中断的终端水合快照", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const projectPath = fixture.createNonBareRepository({

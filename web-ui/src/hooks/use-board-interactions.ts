@@ -1,5 +1,6 @@
 import type { DropResult } from "@hello-pangea/dnd";
 import type { WebUiBoardMutationInitiator } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
 	isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow,
 	isAwaitingUserReviewTurn,
@@ -910,6 +911,34 @@ export function useBoardInteractions({
 			};
 
 			if (drop.taskCardDropKind === "task_card_reordered_within_board_column") {
+				// 当前项目在其他设备上时，看板不做整板保存：浏览器里改了顺序，下一次读远端看板就会改回去。用户手势的
+				// 列内重排改走那台设备的卡片动作命令（同列 + 落点即重排，命令在途期间 overlay 先把卡放到新位置）。
+				if (
+					currentProjectId &&
+					looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId) &&
+					!isWebUiBoardMutationInitiatorClientAutomation(boardMutationInitiatorForThisDrop ?? undefined)
+				) {
+					resolvePendingProgrammaticStartMove(drop.taskId, false);
+					// Done 列里的先后不经卡片动作命令调整（移列命令只接受非 Done 列），远端项目上不提供。
+					if (drop.boardColumnId === "trash") return;
+					const reorderedCard = findCardSelection(board, drop.taskId)?.card;
+					void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
+						workspaceId: currentProjectId,
+						taskId: drop.taskId,
+						...(reorderedCard ? { expectedTaskIncarnationCreatedAtEpochMs: reorderedCard.createdAt } : {}),
+						targetBoardColumnId: drop.boardColumnId,
+						insertAtIndexWithinTargetBoardColumn: drop.destinationIndex,
+						currentProjectBoardForOptimisticOverlay: board,
+						...(boardMutationInitiatorForThisDrop
+							? { boardMutationInitiator: boardMutationInitiatorForThisDrop }
+							: {}),
+					}).then((commandResult) => {
+						if (commandResult.taskCardActionCommandExecutionOutcome === "command_failed") {
+							notifyError(`Could not reorder the task: ${commandResult.commandFailureMessage}`);
+						}
+					});
+					return;
+				}
 				placeTaskCardInBrowserBoard(drop.boardColumnId);
 				resolvePendingProgrammaticStartMove(drop.taskId, false);
 				return;

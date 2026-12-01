@@ -173,6 +173,38 @@ describe("卡片上的跨实例认领状态", () => {
 		expect(onOpenTaskInProject).toHaveBeenCalledWith(`${CLAIMING_INSTANCE_ID}~ws-b`, "t1b", 7);
 	});
 
+	it("从另一台设备的项目里看已迁到本机的原卡（回归样本 d7ca0）：「已迁到本机」打开本机的接续卡", async () => {
+		const localProject = {
+			...remoteProject(),
+			id: "cline-kanban",
+			owningPeerKanbanInstance: undefined,
+		} as unknown as RuntimeProjectSummary;
+		render(
+			<TaskCardPeerInstanceOwnershipTransferNotice
+				card={card({
+					role: "releasing_to_peer_instance",
+					claimId: CLAIM_ID,
+					claimingPeerInstance: { persistentKanbanInstanceId: "cccccccccccc", displayName: "ws-b", grantId: "g" },
+					phase: "released",
+					busyStrategy: "wait_until_ready",
+					requestedAtEpochMs: 1,
+					lastChangedAtEpochMs: 1,
+					claimedTaskOnPeerInstance: {
+						workspaceId: "cline-kanban",
+						taskId: "d7ca0",
+						taskIncarnationCreatedAtEpochMs: 1796128746499,
+					},
+				})}
+				workspaceId={`${SOURCE_INSTANCE_ID}~cline-kanban`}
+				readOnly
+			/>,
+			[localProject, { ...remoteProject(), id: `${SOURCE_INSTANCE_ID}~cline-kanban` } as RuntimeProjectSummary],
+		);
+		await act(async () => {});
+		act(() => buttonWithText("已迁到本机")?.click());
+		expect(onOpenTaskInProject).toHaveBeenCalledWith("cline-kanban", "d7ca0", 1796128746499);
+	});
+
 	it("复制出来的卡：显示来源与对账状态；来源详情里有来源实例上的关系与停止对账，能打开来源上的卡", async () => {
 		claimQuery.stopPeerTaskClaimCopyReconciliationFromExplicitUserGesture.mockResolvedValue({
 			stopped: true,

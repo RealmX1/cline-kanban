@@ -13,11 +13,20 @@ import {
 	X,
 } from "lucide-react";
 import { type MouseEvent as ReactMouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import {
+	describeOwningKanbanInstanceDevice,
+	KanbanInstanceDeviceChip,
+	useKanbanInstanceDeviceLabels,
+} from "@/components/kanban-instance-device-label";
 import { OwningPeerKanbanInstanceBadge } from "@/components/owning-peer-kanban-instance-badge";
 import { usePeerTaskClaimDialogHost } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
 import { PermanentProjectDataDeletionDialog } from "@/components/permanent-project-data-deletion-dialog";
 import { ProjectIcon } from "@/components/project-visual-identity";
 import { ProjectVisualIdentityEditorDialog } from "@/components/project-visual-identity-editor-dialog";
+import {
+	isProjectUnavailabilityNotShownByItsDeviceChip,
+	SameRepositoryProjectMemberUnavailableMark,
+} from "@/components/same-repository-project-member-unavailable-mark";
 import { Button } from "@/components/ui/button";
 import { ClineIcon } from "@/components/ui/cline-icon";
 import { cn } from "@/components/ui/cn";
@@ -42,6 +51,11 @@ import {
 import { formatPathForDisplay } from "@/utils/path-display";
 import { isMacPlatform, modifierKeyLabel } from "@/utils/platform";
 import { useUnmount, useWindowEvent } from "@/utils/react-use";
+import {
+	groupProjectsBySameRepositoryAcrossKanbanInstances,
+	resolveOwningKanbanInstanceDeviceOfProject,
+	type SameRepositoryProjectGroup,
+} from "@/utils/same-repository-projects-across-kanban-instances";
 
 const COLLAPSED_WIDTH = 48;
 const SIDEBAR_COLLAPSE_THRESHOLD = 120;
@@ -100,6 +114,12 @@ export function ProjectNavigationPanel({
 	setSidebarCollapsed: (collapsed: boolean, persist?: boolean) => void;
 }): React.ReactElement {
 	const sortedProjects = [...projects].sort((a, b) => a.path.localeCompare(b.path));
+	// 同一仓库在多台设备上的项目合成一项（9256f）：点这一项打开当前所在的那个（不在组内时优先本机），
+	// 行内按设备列出，点设备标识打开那台设备上的项目。任务仍按各自的实例与项目归属读写。
+	const { localKanbanInstanceDisplayName } = useKanbanInstanceDeviceLabels();
+	const projectGroups = groupProjectsBySameRepositoryAcrossKanbanInstances(sortedProjects, {
+		preferredPrimaryProjectId: currentProjectId,
+	});
 
 	const [pendingPermanentProjectDataDeletion, setPendingPermanentProjectDataDeletion] =
 		useState<RuntimeProjectSummary | null>(null);
@@ -242,15 +262,33 @@ export function ProjectNavigationPanel({
 						className="absolute top-0 right-0 bottom-0 w-1.5 cursor-ew-resize z-10"
 					/>
 				)}
-				{sortedProjects.map((project) => {
-					const isCurrent = currentProjectId === project.id;
+				{projectGroups.map((group) => {
+					const project = group.primaryMember;
+					const isCurrent = group.members.some((member) => member.id === currentProjectId);
+					// 收起态没有逐台的设备行：合成一项时任一台设备上的项目不可用都亮警示，悬停说明写明是哪台。
+					const hasUnavailableMember = group.members.some(
+						(member) => member.availability.status === "unavailable",
+					);
 					return (
 						<button
-							key={project.id}
+							key={group.groupKey}
 							type="button"
-							title={`${project.name}${project.owningPeerKanbanInstance ? ` · ${project.owningPeerKanbanInstance.displayName}` : ""}${
-								project.availability.status === "unavailable" ? " — unavailable" : ""
-							}`}
+							title={`${project.name}${
+								group.spansMultipleKanbanInstances
+									? ` · ${group.members
+											.map(
+												(member) =>
+													`${describeOwningKanbanInstanceDevice(
+														resolveOwningKanbanInstanceDeviceOfProject(member),
+														localKanbanInstanceDisplayName,
+													)}${member.availability.status === "unavailable" ? "（不可用）" : ""}`,
+											)
+											.join("、")}`
+									: project.owningPeerKanbanInstance
+										? ` · ${project.owningPeerKanbanInstance.displayName}`
+										: ""
+							}${!group.spansMultipleKanbanInstances && hasUnavailableMember ? " — unavailable" : ""}`}
+							data-same-repository-project-device-count={group.members.length}
 							onClick={() => {
 								if (isMobile) {
 									setCollapsed(false);
@@ -266,12 +304,21 @@ export function ProjectNavigationPanel({
 							)}
 						>
 							<ProjectIcon project={project} />
-							{project.availability.status === "unavailable" ? (
+							{hasUnavailableMember ? (
 								<AlertTriangle
 									size={10}
 									aria-label="Project unavailable"
 									className="absolute right-0 top-0 text-status-orange"
 								/>
+							) : null}
+							{group.spansMultipleKanbanInstances ? (
+								<span
+									aria-hidden
+									title={`在 ${group.members.length} 台设备上`}
+									className="absolute -bottom-0.5 -right-0.5 rounded-full bg-status-blue px-[3px] text-[8px] leading-[1.3] font-bold text-white"
+								>
+									{group.members.length}
+								</span>
 							) : null}
 						</button>
 					);
@@ -396,11 +443,13 @@ export function ProjectNavigationPanel({
 							</div>
 						) : null}
 
-						{sortedProjects.map((project) => (
+						{projectGroups.map((group) => (
 							<ProjectRow
-								key={project.id}
-								project={project}
-								isCurrent={currentProjectId === project.id}
+								key={group.groupKey}
+								project={group.primaryMember}
+								sameRepositoryProjectGroup={group.spansMultipleKanbanInstances ? group : null}
+								localKanbanInstanceDisplayName={localKanbanInstanceDisplayName}
+								currentProjectId={currentProjectId}
 								permanentlyDeletingProjectId={permanentlyDeletingProjectId}
 								onSelect={(projectId) => {
 									onSelectProject(projectId);
@@ -669,27 +718,8 @@ function ProjectRowSkeleton(): React.ReactElement {
 	);
 }
 
-function ProjectRow({
-	project,
-	isCurrent,
-	permanentlyDeletingProjectId,
-	onSelect,
-	onRequestPermanentDataDeletion,
-	onEditVisualIdentity,
-}: {
-	project: RuntimeProjectSummary;
-	isCurrent: boolean;
-	permanentlyDeletingProjectId: string | null;
-	onSelect: (id: string) => void;
-	onRequestPermanentDataDeletion: (id: string) => void;
-	onEditVisualIdentity: (projectId: string) => void;
-}): React.ReactElement {
-	const displayPath = formatPathForDisplay(project.path);
-	const isPermanentlyDeletingProjectData = permanentlyDeletingProjectId === project.id;
-	const hasAnyPermanentProjectDataDeletion = permanentlyDeletingProjectId !== null;
-	const isProjectUnavailable = project.availability.status === "unavailable";
-	const [isMenuOpen, setIsMenuOpen] = useState(false);
-	const taskCountBadges: TaskCountBadge[] = [
+function buildProjectTaskCountBadges(project: RuntimeProjectSummary): TaskCountBadge[] {
+	return [
 		{
 			id: "backlog",
 			title: "Backlog",
@@ -726,6 +756,56 @@ function ProjectRow({
 			count: project.taskCounts.trash,
 		},
 	].filter((item) => item.count > 0);
+}
+
+function ProjectTaskCountBadges({ project }: { project: RuntimeProjectSummary }): React.ReactElement | null {
+	const taskCountBadges = buildProjectTaskCountBadges(project);
+	if (taskCountBadges.length === 0) return null;
+	return (
+		<div className="flex flex-wrap gap-1">
+			{taskCountBadges.map((badge) => (
+				<span
+					key={badge.id}
+					className={cn(
+						"inline-flex items-center gap-1 rounded-full text-[10px] px-1.5 py-px font-medium",
+						badge.toneClassName,
+					)}
+					title={badge.title}
+				>
+					<span>{badge.shortLabel}</span>
+					<span style={{ opacity: 0.4 }}>|</span>
+					<span>{badge.count}</span>
+				</span>
+			))}
+		</div>
+	);
+}
+
+function ProjectRow({
+	project,
+	sameRepositoryProjectGroup,
+	localKanbanInstanceDisplayName,
+	currentProjectId,
+	permanentlyDeletingProjectId,
+	onSelect,
+	onRequestPermanentDataDeletion,
+	onEditVisualIdentity,
+}: {
+	project: RuntimeProjectSummary;
+	// 同一仓库在多台设备上合成的一项；null 表示普通的单个项目。
+	sameRepositoryProjectGroup: SameRepositoryProjectGroup<RuntimeProjectSummary> | null;
+	localKanbanInstanceDisplayName: string | null;
+	currentProjectId: string | null;
+	permanentlyDeletingProjectId: string | null;
+	onSelect: (id: string) => void;
+	onRequestPermanentDataDeletion: (id: string) => void;
+	onEditVisualIdentity: (projectId: string) => void;
+}): React.ReactElement {
+	const members = sameRepositoryProjectGroup?.members ?? [project];
+	const isCurrent = members.some((member) => member.id === currentProjectId);
+	// 项目管理动作（图标、删除项目数据）只针对本机登记的项目；合成一项时作用于其中本机的那个。
+	const localMember = members.find((member) => !member.owningPeerKanbanInstance) ?? null;
+	const displayPath = formatPathForDisplay(project.path);
 
 	return (
 		<div
@@ -738,6 +818,7 @@ function ProjectRow({
 					onSelect(project.id);
 				}
 			}}
+			data-testid={sameRepositoryProjectGroup ? "same-repository-project-group-row" : undefined}
 			className={cn("kb-project-row cursor-pointer rounded-md", isCurrent && "kb-project-row-selected")}
 			style={{
 				display: "flex",
@@ -757,9 +838,10 @@ function ProjectRow({
 					>
 						{project.name}
 					</div>
-					{/* 其他已配对设备上的项目：设备徽标同时承担离线提示，不再叠一个通用的 Unavailable。 */}
-					<OwningPeerKanbanInstanceBadge project={project} />
-					{isProjectUnavailable && !project.owningPeerKanbanInstance ? (
+					{/* 其他已配对设备上的项目：设备徽标同时承担离线提示，不再叠一个通用的 Unavailable；设备在线、项目本身
+					    读不到时徽标不会说，仍标 Unavailable。合成一项时设备徽标与不可用标记在下面逐台列出。 */}
+					{sameRepositoryProjectGroup ? null : <OwningPeerKanbanInstanceBadge project={project} />}
+					{!sameRepositoryProjectGroup && isProjectUnavailabilityNotShownByItsDeviceChip(project) ? (
 						<span
 							role="status"
 							aria-label="Project unavailable"
@@ -781,73 +863,130 @@ function ProjectRow({
 				>
 					{displayPath}
 				</div>
-				{taskCountBadges.length > 0 ? (
-					<div className="flex gap-1 mt-1">
-						{taskCountBadges.map((badge) => (
-							<span
-								key={badge.id}
-								className={cn(
-									"inline-flex items-center gap-1 rounded-full text-[10px] px-1.5 py-px font-medium",
-									badge.toneClassName,
-								)}
-								title={badge.title}
+				{sameRepositoryProjectGroup ? (
+					<div className="mt-1 flex flex-col gap-1" role="list" aria-label={`${project.name} 所在的设备`}>
+						{sameRepositoryProjectGroup.members.map((member) => (
+							// 点这一行（设备标识或计数）打开的是这台设备上的项目，不是整行打开的那个。
+							<div
+								key={member.id}
+								role="listitem"
+								data-testid="same-repository-project-device-line"
+								data-project-id={member.id}
+								className="flex min-w-0 flex-wrap items-center gap-1"
+								onClick={(event) => {
+									event.stopPropagation();
+									onSelect(member.id);
+								}}
 							>
-								<span>{badge.shortLabel}</span>
-								<span style={{ opacity: 0.4 }}>|</span>
-								<span>{badge.count}</span>
-							</span>
+								<KanbanInstanceDeviceChip
+									device={resolveOwningKanbanInstanceDeviceOfProject(member)}
+									localKanbanInstanceDisplayName={localKanbanInstanceDisplayName}
+									isActive={member.id === currentProjectId}
+									onSelect={() => onSelect(member.id)}
+								/>
+								<SameRepositoryProjectMemberUnavailableMark project={member} />
+								<ProjectTaskCountBadges project={member} />
+								{member.owningPeerKanbanInstance ? (
+									<ClaimProjectToThisInstanceRowAction project={member} />
+								) : null}
+							</div>
 						))}
+					</div>
+				) : buildProjectTaskCountBadges(project).length > 0 ? (
+					<div className="mt-1">
+						<ProjectTaskCountBadges project={project} />
 					</div>
 				) : null}
 			</div>
-			{/* 其他设备上的项目：唯一的行动作是「认领整个项目到本机」（所属实例没开放认领或档位不够时不显示）。 */}
-			{project.owningPeerKanbanInstance ? <ClaimProjectToThisInstanceRowAction project={project} /> : null}
-			{/* 项目管理动作（图标、删除项目数据）只针对本机登记的项目；其他设备上的项目要到所属实例上管理。 */}
-			<div
-				className={cn("kb-project-row-actions flex items-center", project.owningPeerKanbanInstance && "hidden")}
-				style={isMenuOpen ? { opacity: 1 } : undefined}
-			>
-				<DropdownMenu.Root open={isMenuOpen} onOpenChange={setIsMenuOpen}>
-					<DropdownMenu.Trigger asChild>
-						<Button
-							variant="ghost"
-							size="sm"
-							icon={isPermanentlyDeletingProjectData ? <Spinner size={12} /> : <Ellipsis size={14} />}
-							disabled={hasAnyPermanentProjectDataDeletion && !isPermanentlyDeletingProjectData}
-							className={isCurrent ? "text-text-primary hover:bg-surface-4" : undefined}
-							onClick={(e) => {
-								e.stopPropagation();
-							}}
-							onKeyDown={(event) => event.stopPropagation()}
-							aria-label="Project actions"
-						/>
-					</DropdownMenu.Trigger>
-					<DropdownMenu.Portal>
-						<DropdownMenu.Content
-							side="bottom"
-							align="end"
-							sideOffset={4}
-							className="z-50 min-w-[140px] rounded-md border border-border-bright bg-surface-1 p-1 shadow-lg"
-							onClick={(event) => event.stopPropagation()}
-							onKeyDown={(event) => event.stopPropagation()}
-							onCloseAutoFocus={(event) => event.preventDefault()}
+			{/* 其他设备上的单个项目：唯一的行动作是「认领整个项目到本机」（所属实例没开放认领或档位不够时不显示）。 */}
+			{!sameRepositoryProjectGroup && project.owningPeerKanbanInstance ? (
+				<ClaimProjectToThisInstanceRowAction project={project} />
+			) : null}
+			{localMember ? (
+				<LocalProjectRowActionsMenu
+					project={localMember}
+					isLocalMemberOfSameRepositoryGroup={Boolean(sameRepositoryProjectGroup)}
+					localKanbanInstanceDisplayName={localKanbanInstanceDisplayName}
+					isCurrent={isCurrent}
+					permanentlyDeletingProjectId={permanentlyDeletingProjectId}
+					onRequestPermanentDataDeletion={onRequestPermanentDataDeletion}
+					onEditVisualIdentity={onEditVisualIdentity}
+				/>
+			) : null}
+		</div>
+	);
+}
+
+// 本机项目的行操作。合成一行的同源项目里，这些操作只作用于本机那一个（其他设备上的项目由各自的设备管理），
+// 菜单里写明，免得行头显示的是远端路径时被当成对远端或整组的操作。
+function LocalProjectRowActionsMenu({
+	project,
+	isLocalMemberOfSameRepositoryGroup,
+	localKanbanInstanceDisplayName,
+	isCurrent,
+	permanentlyDeletingProjectId,
+	onRequestPermanentDataDeletion,
+	onEditVisualIdentity,
+}: {
+	project: RuntimeProjectSummary;
+	isLocalMemberOfSameRepositoryGroup: boolean;
+	localKanbanInstanceDisplayName: string | null;
+	isCurrent: boolean;
+	permanentlyDeletingProjectId: string | null;
+	onRequestPermanentDataDeletion: (id: string) => void;
+	onEditVisualIdentity: (projectId: string) => void;
+}): React.ReactElement {
+	const isPermanentlyDeletingProjectData = permanentlyDeletingProjectId === project.id;
+	const hasAnyPermanentProjectDataDeletion = permanentlyDeletingProjectId !== null;
+	const [isMenuOpen, setIsMenuOpen] = useState(false);
+	return (
+		<div className="kb-project-row-actions flex items-center" style={isMenuOpen ? { opacity: 1 } : undefined}>
+			<DropdownMenu.Root open={isMenuOpen} onOpenChange={setIsMenuOpen}>
+				<DropdownMenu.Trigger asChild>
+					<Button
+						variant="ghost"
+						size="sm"
+						icon={isPermanentlyDeletingProjectData ? <Spinner size={12} /> : <Ellipsis size={14} />}
+						disabled={hasAnyPermanentProjectDataDeletion && !isPermanentlyDeletingProjectData}
+						className={isCurrent ? "text-text-primary hover:bg-surface-4" : undefined}
+						onClick={(e) => {
+							e.stopPropagation();
+						}}
+						onKeyDown={(event) => event.stopPropagation()}
+						aria-label={isLocalMemberOfSameRepositoryGroup ? "本机项目的操作" : "Project actions"}
+					/>
+				</DropdownMenu.Trigger>
+				<DropdownMenu.Portal>
+					<DropdownMenu.Content
+						side="bottom"
+						align="end"
+						sideOffset={4}
+						className="z-50 min-w-[140px] rounded-md border border-border-bright bg-surface-1 p-1 shadow-lg"
+						onClick={(event) => event.stopPropagation()}
+						onKeyDown={(event) => event.stopPropagation()}
+						onCloseAutoFocus={(event) => event.preventDefault()}
+					>
+						{isLocalMemberOfSameRepositoryGroup ? (
+							<DropdownMenu.Label className="px-2 py-1.5 text-xs text-text-secondary">
+								只作用于本机{localKanbanInstanceDisplayName ? ` ${localKanbanInstanceDisplayName}` : ""}
+								上的「{project.name}」（{project.path}）
+							</DropdownMenu.Label>
+						) : null}
+						<DropdownMenu.Item
+							className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-[13px] text-text-primary outline-none data-[highlighted]:bg-surface-3"
+							onSelect={() => onEditVisualIdentity(project.id)}
 						>
-							<DropdownMenu.Item
-								className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-[13px] text-text-primary outline-none data-[highlighted]:bg-surface-3"
-								onSelect={() => onEditVisualIdentity(project.id)}
-							>
-								编辑项目图标与颜色
-							</DropdownMenu.Item>
-							<DropdownMenu.Item
-								className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-[13px] text-status-red cursor-pointer outline-none data-[highlighted]:bg-surface-3"
-								onSelect={() => onRequestPermanentDataDeletion(project.id)}
-							>
-								Permanently Delete Project Data
-							</DropdownMenu.Item>
-						</DropdownMenu.Content>
-					</DropdownMenu.Portal>
-				</DropdownMenu.Root>
-			</div>
+							编辑项目图标与颜色
+						</DropdownMenu.Item>
+						<DropdownMenu.Item
+							className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-[13px] text-status-red cursor-pointer outline-none data-[highlighted]:bg-surface-3"
+							onSelect={() => onRequestPermanentDataDeletion(project.id)}
+						>
+							Permanently Delete Project Data
+						</DropdownMenu.Item>
+					</DropdownMenu.Content>
+				</DropdownMenu.Portal>
+			</DropdownMenu.Root>
 		</div>
 	);
 }

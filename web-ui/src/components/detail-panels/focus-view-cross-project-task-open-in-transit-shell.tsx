@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { type ReactElement, useState } from "react";
+import { type ReactElement, type ReactNode, useState } from "react";
 import { DesktopSidebarVisibilityButton } from "@/components/desktop-sidebar-visibility-button";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { CrossProjectRecentlyActiveTaskSwitcherPanel } from "@/components/detail-panels/cross-project-recently-active-task-switcher-panel";
@@ -24,6 +24,7 @@ export function FocusViewCrossProjectTaskOpenInTransitShell({
 	onCancel,
 	isFocusViewTaskListSidebarHidden = false,
 	onToggleFocusViewTaskListSidebar,
+	renderTaskListOverride,
 }: {
 	host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue;
 	targetProjectName: string | null;
@@ -31,9 +32,21 @@ export function FocusViewCrossProjectTaskOpenInTransitShell({
 	onCancel: () => void;
 	isFocusViewTaskListSidebarHidden?: boolean;
 	onToggleFocusViewTaskListSidebar?: () => void;
+	// 从同源项目合成看板打开组里另一台设备的卡时：左栏继续显示发起时的合成任务列表（冻结、只读），不翻成跨项目
+	// 切换面板——落定后左栏还是同一组卡，中间不该换成另一种列表。
+	renderTaskListOverride?: (sidebarVisibilityButton: ReactNode) => ReactNode;
 }): ReactElement {
 	const [taskCardsPanelRatio] = useState(loadDetailTaskCardsPanelRatioPreference);
 	const isMobile = useIsMobile();
+	const sidebarVisibilityButton =
+		!isMobile && onToggleFocusViewTaskListSidebar ? (
+			<DesktopSidebarVisibilityButton
+				side="left"
+				label="任务列表"
+				isHidden={false}
+				onToggle={onToggleFocusViewTaskListSidebar}
+			/>
+		) : undefined;
 	return (
 		<div
 			className="relative flex min-h-0 flex-1 overflow-hidden bg-surface-0"
@@ -54,19 +67,14 @@ export function FocusViewCrossProjectTaskOpenInTransitShell({
 					display: !isMobile && isFocusViewTaskListSidebarHidden ? "none" : undefined,
 				}}
 			>
-				<CrossProjectRecentlyActiveTaskSwitcherPanel
-					host={host}
-					sidebarVisibilityButton={
-						!isMobile && onToggleFocusViewTaskListSidebar ? (
-							<DesktopSidebarVisibilityButton
-								side="left"
-								label="任务列表"
-								isHidden={false}
-								onToggle={onToggleFocusViewTaskListSidebar}
-							/>
-						) : undefined
-					}
-				/>
+				{renderTaskListOverride ? (
+					renderTaskListOverride(sidebarVisibilityButton)
+				) : (
+					<CrossProjectRecentlyActiveTaskSwitcherPanel
+						host={host}
+						sidebarVisibilityButton={sidebarVisibilityButton}
+					/>
+				)}
 			</div>
 			<div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 text-text-secondary">
 				<div className="flex items-center gap-2 text-sm">

@@ -44,6 +44,17 @@ describe("能否在另一台设备的项目里建卡", () => {
 		);
 		expect(
 			describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(
+				remoteProject({ reachabilityStatus: "unreachable" }),
+			),
+		).toContain("读不到");
+		// 所属实例在线、项目本身不可用：说项目不可用，不说读不到，同样拦下。
+		const pathMissing = {
+			...remoteProject(),
+			availability: { status: "unavailable", reason: "project_path_missing" } as const,
+		};
+		expect(describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(pathMissing)).toContain("此刻不可用");
+		expect(
+			describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable(
 				remoteProject({ grantedPermissionLevel: "read" }),
 			),
 		).toContain("只读权限");
