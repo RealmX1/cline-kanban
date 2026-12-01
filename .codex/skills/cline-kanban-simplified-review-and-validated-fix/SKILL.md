@@ -1,73 +1,66 @@
 ---
 name: cline-kanban-simplified-review-and-validated-fix
-description: 任务实现收尾时运行简化 RVF。默认并行派三位独立审核者，待本轮结果齐全后再汇总，由主 agent 核实、修复并归档。用于宣告完成或进入 review 之前，跳过纯调查、只出方案和 trivial 改动。
+description: 任务实现收尾时运行简化 RVF。默认并行派三位独立审核者（Codex Sol、Antigravity Neon、Claude Opus），至少交付两席；主 agent 逐条核实并修复，修复 diff 再由一席定向复审。用于宣告完成或进入 review 之前，跳过纯调查、只出方案和 trivial 改动。
 ---
 
-# 简化 RVF：独立审核 → 整合 → 核实并修复
+# 简化 RVF：独立审核 → 核实并修复 → 修复复审
 
-简化 RVF 包含独立审核、核实、修复三个步骤。主 agent 负责核实与修复，可派 subagent 协助。Kanban 提供会话与记录，审核编排由 agent 完成。
+以本机 main 上的版本为准：本 skill 和脚本都读主仓库（`git rev-parse --path-format=absolute --git-common-dir` 的父目录）里的，任务工作树里的副本可能是旧版。下文 `$L` 指主仓库的 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/scripts/launch-rvf-reviewer.mjs`，`$R` 指本轮目录（会话临时目录下新建，结束时归档）。
 
 ## 何时用
 
 - 任务的实现完成后，在宣告完成、进入 review、注册部署后验证之前。修复改变了可观察行为、而部署后验证已注册时，按 `cline-kanban-post-deploy-verification-authoring` 的 reconcile 模式更新。
 - 已在进行的任务：下一次实现收尾时用。已经收尾但还没交给用户验收的工作，补跑一轮。
 - 跳过：纯调查、只出方案、纯文档或 trivial 改动（一两行且无行为变化）。跳过时在汇报里用一句话说明原因。
-- 用户当次另有指定（审核者、模型、effort、范围、是否跑）时，以用户的说法为准。
+- 用户当次另有指定（审核者、模型、effort、范围、时限、是否跑）时，以用户的说法为准。
 
-## 1. 准备材料
+## 1. 快照与材料
 
-- **审核对象**：本任务相对 base 的全部改动，已提交加未提交。之前已审过一轮的，只审那一轮之后的新改动，旧改动可供参照。
-- **需求材料**：本任务 Initial Prompt 原文（`task get-current-task` 读出后存成文件）；上一轮之后用户的答复与要求，摘原文存成文件（没有就不放）。
-- 材料先放会话临时目录，结束时一起归档。
+- 定向测试通过就打快照、派审核者，全套检查与审核并行。快照之后到审核结束前不改工作树。
+- 快照：`node "$L" snapshot --worktree <工作树> --round-dir "$R" --label review --from <起点>`。它把当前工作状态（含未提交、未跟踪的改动）写成一个不挂 ref 的提交，记入 `$R/material/review-snapshot.json`。
+- 起点：首轮用 `git merge-base <baseRef> HEAD`；之后每轮用上一轮 review 快照的 `snapshotCommit`，上一轮的修复就在本轮审核范围内。两轮之间同步过 base 时改用 merge-base；上一轮快照提交已被回收时改用那份快照 JSON 里的 `head`。这两种起点看不到对上一轮未提交改动的回退，prompt 里要附上一轮的快照提交或 `review.patch` 供参照。
+- 需求材料只给原文：本任务 Initial Prompt（`task get-current-task` 读出后存成文件）、上一轮之后用户的答复与要求（摘原文）、用户批准的方案（只给路径，不重写）。没有的就不放。
+- 不给实现摘要、改动清单、主 agent 的结论或担心之处、上一轮的结论、时间压力，也不写「重点看 X」之类的引导。
 
-## 2. 并行派独立审核者
+## 2. 派审核者
 
-- 默认启动三个独立审核会话。可行时至少两位审核者来自两个不同于主 agent 的 harness。同 harness 的第三位使用独立执行、新上下文和同一份审核材料，主 agent 自审不计入三位。
-- 候选 harness 为 Claude Code、Kimi Code、Antigravity CLI 和 Codex。已知缺额度、登录或模型访问权限的候选直接记为不可用。
-- 同样满足 harness 多样性时，优先派 Gemini 4 Neon、GPT-6.2 Sol 与 Opus 5.5 做深度审查，可用 Kimi K3.1 Pro 补充独立视角。所有发现都按证据核实。
-
-审核 prompt 的原则，用户原话：「不应过度复杂，不应过度限定，不应带有预设引导」。
-
-- **只给**：工作区路径、审核范围（git 命令）、需求材料路径、边界、报告格式。直接用文末模板。
-- **不给**：主 agent 自己的结论、猜测、担心的地方，或「重点看 X」之类的引导。
-- **边界**：用户原话「不要求完全只读，但是修改工作确实不是他们负责的」。审核者只报告：不改源码、不暂存、不提交；可以跑命令与测试，临时文件放仓库外；不对正在运行的 Kanban 实例做写操作；遵守 AGENTS.md（例如关系账本隔离）。
-
-在同一轮并行启动并确认实际模型。以下命令在任务工作树执行，提示和报告文件位于工作树外。
-
-| 审核者 | 启动方式 |
-| --- | --- |
-| Antigravity · Gemini 4 Neon · Extra High | `agy --model gemini-4-neon-xhigh --effort xhigh --mode plan -p "$(cat "$prompt_file")" < /dev/null > "$report_file"` |
-| Codex · GPT-6.2 Sol · Extra High | `codex exec -m gpt-6.2-sol -c 'model_reasoning_effort="xhigh"' -s workspace-write -o "$report_file" "$(cat "$prompt_file")" < /dev/null`。可使用能显式设置 `gpt-6.2-sol` 与 `xhigh` 的新上下文 Codex subagent。 |
-| Kimi Code · Kimi K3.1 Pro | `kimi --agent-file "$kimi_reviewer_profile" -p "$(cat "$prompt_file")" < /dev/null > "$report_file"`（非交互 shell 未加载 `~/.zshrc` 时检查 `~/.kimi-code/bin/kimi`）。沿用启动环境 `config.toml` 的 `default_model`，当前 `kimi-code/k3.1-pro` 指向 `k3.1-pro`。 |
-| Claude Code · Opus 5.5 · High | `claude -p --model claude-opus-5-5 --effort high --permission-mode "$permission_mode" "$(cat "$prompt_file")" < /dev/null > "$report_file"`。权限档沿用本任务设置。 |
-
-- Kimi 的无头模式使用自动权限。使用 [Kimi 审核者配置](references/kimi-reviewer.md) 作为 `$kimi_reviewer_profile`，将工具限制在源码读取和搜索。由主 agent 先保存工作树外的 Git 状态、提交和完整 diff，未跟踪源码一同提供，并把文件路径放进 Kimi 的审核提示。
-- CLI 报告、stderr 和退出结果分别保存，并记录审核者的原生会话 ID、实际模型、从启动到返回的耗时及续接或重派次数。使用 JSON 输出时核对报告完成状态。CLI 退出为零但没有有效报告时，按交付中断处理。
-- 如果 Antigravity 的无头权限阻止读取，保留权限档，优先续接原会话，用 `--input-format stream-json --output-format stream-json` 将审核材料直接作为输入，也可使用经授权的只读会话。确认模型看到了完整改动，报告里标记任何未覆盖内容。
-- 启动命令、外层监督和等待逻辑均默认不设审核执行时限。活会话继续运行，主 agent 等待并检查进度。用户当次明确指定时限或要求停止时按其指示执行。
-- 进程退出、连接中断或报告未交付时，先核验会话和退出事实，再用原 harness 的原生会话 ID 续接，保留既有上下文、审核材料、模型及权限。状态未知时先查询进程和会话。确证原生会话无法续接后，才重派一次或换一个可用候选。额度、登录或模型权限不可用的席位记为不可用，并在汇报里说明。
-- 保留各 reviewer 现有速度设置。若多轮同类审核显示 Codex 或 Kimi 持续拖慢整轮，再评估 Sol 的 Ultrafast 或 `kimi-code/k3.1-pro-highspeed`，对比耗时与额外额度。
+- 默认三席：`codex`（GPT-6.2 Sol · xhigh）、`agy`（Gemini 4 Neon · xhigh）、`claude`（Opus 5.5 · high）。主 agent 自审不计席。
+- 三席用同一份 prompt（文末模板），在同一轮各自作为后台任务启动：
+  `node "$L" launch --seat <codex|agy|claude> --worktree <工作树> --round-dir "$R" --prompt-file "$R/material/prompt.md"`，`claude` 席另加 `--claude-permission-mode <本任务权限档>`（可直接用 `task get-current-task` 的 `taskAgentPermissionMode`）。
+- 脚本固定模型、effort 和各 harness 的参数，只清理会话身份变量，记录原生会话 ID、实测模型、耗时、token、费用和运行前后的工作树指纹，报告写到 `$R/seats/<席位>/report.md`。harness 细节与手工兜底见 [审核者 harness 说明](references/reviewer-harnesses.md)。
+- 审核者只报告，不改源码、不暂存、不提交（用户原话「不要求完全只读，但是修改工作确实不是他们负责的」）；可以跑命令与测试，临时文件放仓库外；不对正在运行的 Kanban 实例做写操作；遵守 AGENTS.md。
+- 不设执行时限。靠后台任务的完成通知等待，不 sleep 轮询；只能轮询时，间隔不短于 5 分钟。
+- 某席 `interrupted`：先用 `node "$L" resume --seat-dir "$R/seats/<席位>"` 续接原会话。确认无法续接后，再用 `--seat-name <席位>-2` 另派一席。
+- 某席 `unavailable`（额度、登录或模型权限）：同一额度窗口内不再派该席，换一个新上下文席位顶替（可以是同 harness 的另一席）。
+- 交付不足两席是降级轮次，补足至少两席才能收尾。
+- 席位表：`node "$L" summary --round-dir "$R"`。「工作树变化」一栏有标记时，查明改动来源并在汇报里说明。
 
 ## 3. 整合
 
-- 等本轮每一席都已返回完整报告，或已有证据确认该席不可用、无法交付或按用户要求停止，再开始读取和汇总报告。等待期间检查进度、收集完成回执和接续中断的会话。各席独立工作，主 agent 汇总时保留各自报告。
-- 主 agent 去重合并：每条编号，标明来自哪位审核者（附原文位置）、严重程度和初步判断。
-- 整合时不丢弃任何发现。认为不成立的也列出来，到核实阶段再给理由。
+- 等每一席都交付，或已确认不可用、按用户要求停止，再读报告汇总。各席报告原样保留。
+- 发现表每条一行，列为：编号｜来源及原文位置｜严重度｜判定｜依据｜修复｜测试。审核者的附注、「沿用既有设计」提示和未覆盖说明也要入表并给出判定，不因为是附注就略过。认为不成立的也列出来，在核实阶段写明理由。
 
 ## 4. 核实并修复
 
-- **先核实再修**：逐条复现、读代码或先写一个会失败的测试，判定成立、部分成立或不成立。不成立的写明依据。
+- **先核实再修**：逐条复现、读代码，或先写一个会失败的测试，判定成立、部分成立或不成立。不成立的写明依据。
+- Codex 沙箱里出现的 EPERM、SQLite 锁等失败，先在沙箱外复现再下判定。
 - **谁来做**：主 agent 自己做，或按组派 subagent。核实用的 subagent 要同时拿到审核原文和整合稿。并行修改时先划清文件归属，不让两个 subagent 改同一个文件。
+- 每条成立项要么有修复，要么写明不修的理由。核实中发现的新问题一并处理，在汇报里单列。
 - **测试**：修复附测试；先跑与改动相关的测试，收尾跑全套（`npm run check`、`npm run web:typecheck`、`npm run web:test`）。guarded 测试运行期间不改工作区。
-- 核实中发现的新问题一并处理，并在汇报里单列。
-- **上报**：涉及范围、取舍、偏离原需求的问题不自己拍板，带回给用户（用户原话「在有必要性的情况下，Elevate 给我」）。
-- 默认不再跑第二轮审核。修复大到改变了设计时，问用户要不要再审一轮。
+- **上报**：只把涉及范围、取舍、偏离原需求的问题带回给用户（用户原话「在有必要性的情况下，Elevate 给我」），其余自行决定。
 
-## 5. 收尾与归档
+## 5. 修复复审
+
+- 修复与测试完成后、提交之前，打修复快照：`node "$L" snapshot --worktree <工作树> --round-dir "$R" --label fix --from <review 快照的 snapshotCommit>`。`changedPaths` 为空就跳过本步。
+- 派一席只审修复 diff：默认 `codex`，不可用时用 `claude`，`--round-dir "$R/fix-review"`（与主审分开计数，席位表用 `--min-delivered 1`）。材料同第 1 步，审核对象换成修复快照的 diff；不给整合稿和核实结论。
+- 复审的发现照第 3、4 步处理。只复审这一层，复审之后的改动由下一轮审核覆盖。这一步不询问用户。
+
+## 6. 收尾、汇报与归档
 
 - 提交与同步本机 `main` 按本任务的实际授权执行。
-- **归档**：审核 prompt、各位审核者的原文及执行结果、整合稿、核实结论与修复清单、给用户的汇报，放本机持久目录 `~/.local/share/cline-kanban/task-archives/<taskId>-<简述>/rvf-<日期>/`。原文里有本机绝对路径，不入仓库；仓库里需要留记录时，写去掉本机路径的摘要。
-- **汇报**：发现几条、成立几条、修了什么、哪些没修及原因、待用户决定的事项、归档位置。
+- 派出审核时、本轮结束时各记一条 Kanban progress。
+- **汇报**首段固定写：派出几席、交付几席及实测模型；发现几条、成立几条、修了几条；审核区间（review 快照的 `fromCommit..snapshotCommit`）；修复复审的席位与结果，以及复审之后是否还有未经独立审核的改动。之后写修了什么、哪些没修及原因、待用户决定的事项、归档位置。
+- **归档**到本机持久目录 `~/.local/share/cline-kanban/task-archives/<taskId>-<简述>/rvf-<日期>/`：整个 `$R`（各席 `invocation-*.stdout` 先 gzip）、整合稿与发现表，以及必有的 `report-to-user.md`。不存整仓拷贝、全量测试日志（只留汇总行和失败段）、commit/sync/deploy 材料和构建缓存。原文含本机绝对路径，不入仓库；仓库里需要记录时，写去掉本机路径的摘要。
 
 ## 审核 prompt 模板
 
@@ -75,14 +68,15 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 请独立审核一项工作，并报告你发现的问题。
 
 - 仓库：<工作区绝对路径>（一个 git worktree）。
-- 审核对象：<base> 之后的全部改动，包括已提交的（`git log <base>..HEAD`、`git diff <base> HEAD`）和工作区里尚未提交的（`git status`、`git diff HEAD`）。
+- 审核对象：`git diff <fromCommit> <snapshotCommit>`。<snapshotCommit> 是审核开始时工作区的快照提交，包含当时尚未提交的改动；提交说明见 `git log <fromCommit>..HEAD`。
 - 这项工作的原始需求：
   - <路径>：Kanban 任务 <taskId>（项目 <主仓库路径>）的 Initial Prompt 原文。
   - <路径>：之后用户的答复与要求（原文摘录）。
+  - <路径>：用户批准的方案。
 
 你负责审核并把发现反馈回来；修复不由你负责，请不要修改这个 worktree 里的源码，也不要暂存或提交。需要时可以运行命令和测试来核实你的判断，临时文件请放在仓库之外。不要对本机正在运行的 Kanban 实例做写操作。仓库约定见根目录的 AGENTS.md。
 
-报告请按严重程度排序；每条写明位置（文件与行号）、问题是什么、在什么情况下会出错或造成什么后果。最后说明你实际检查了哪些部分、哪些没有检查。
+报告请用中文，按严重程度排序；每条写明位置（文件与行号）、问题是什么、在什么情况下会出错或造成什么后果。最后说明你实际检查了哪些部分、哪些没有检查。
 ```
 
-没有后续答复时删掉需求材料的第二行；只审新改动时，在审核对象一行后补一句「`<base>` 之前的改动已另行审核过，需要时可以参照」。
+没有的需求材料就删掉对应行。修复复审时，在审核对象一行后补一句「这是对上一次审核之后修复改动的复审；`<fromCommit>` 之前的改动已另行审核过，需要时可以参照」。
