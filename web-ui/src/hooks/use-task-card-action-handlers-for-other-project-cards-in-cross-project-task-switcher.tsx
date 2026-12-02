@@ -308,7 +308,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
 				}).then((result) => {
 					reportTaskCardActionCommandFailure("start the task", result);
-					// 与主看板同口径：runtime 受理了但没起成会话（含「已有对话，拒绝全新开局」）时把原因报出来。
+					// 与当前项目的启动同口径：runtime 受理了但没起成会话（含「已有对话，拒绝全新开局」）时把原因报出来。
 					if (
 						result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime" &&
 						(result.response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||

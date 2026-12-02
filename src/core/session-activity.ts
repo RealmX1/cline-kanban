@@ -715,7 +715,7 @@ export function hasAgentSessionSummaryPriorConversationEvidence(
 }
 
 // 「这张卡的主会话从没成功启动过」：只有这种卡才可以用 Initial Prompt 全新开局。
-// 浏览器 handleStartTask 与服务端 start procedure（CLI `task start`、拖进 In Progress）共用这一条判据，
+// 浏览器 handleStartTask 与服务端 start procedure（CLI `task start`、浏览器各启动入口）共用这一条判据，
 // 两边不能各写一份：此前 CLI 沿用上游「in_progress 卡没在跑就用原 prompt 重开」的旧规则，
 // 把记录着原生身份的会话（认领导入、崩溃退出、runtime 重启后）静默换成新对话（任务 731ea）。
 //
