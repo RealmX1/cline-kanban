@@ -61,6 +61,7 @@ import { applyOwnedCommandExecutionPoliciesBeforeOwnerSessionTerminalInterrupt }
 import { readTaskCommandExecutionsForObservation } from "../task-command-execution/task-command-execution-store";
 import { readTaskEditorCreationAgentStartupProgressByTaskId } from "../task-editor-creation/task-editor-creation-submission-store";
 import { createClaudeCodeBackgroundSessionDaemonCliClient } from "../terminal/claude-code-background-session-ownership-preflight-before-resume";
+import { inspectClaudeCodeResumeTargetTranscriptPresence } from "../terminal/claude-code-resume-target-transcript-presence-preflight";
 import { backfillCursorAgentChatIdentityAndNeverEstablishedStateBeforeHydrate } from "../terminal/cursor-agent-chat-identity-backfill-before-hydrate";
 import { TerminalSessionManager } from "../terminal/session-manager";
 import type {
@@ -493,6 +494,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					);
 				},
 				claudeCodeBackgroundSessionDaemonClient: createClaudeCodeBackgroundSessionDaemonCliClient(),
+				inspectClaudeCodeResumeTargetTranscriptPresence,
 				readTaskExecutionFence: (workspaceTaskId) =>
 					getWorkspaceTaskExecutionFenceRegistry(workspaceId).readTaskExecutionFence(workspaceTaskId),
 			});

@@ -306,7 +306,18 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
 					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
-				}).then((result) => reportTaskCardActionCommandFailure("start the task", result));
+				}).then((result) => {
+					reportTaskCardActionCommandFailure("start the task", result);
+					// 与当前项目的启动同口径：runtime 受理了但没起成会话（含「已有对话，拒绝全新开局」）时把原因报出来。
+					if (
+						result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime" &&
+						(result.response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
+							result.response.agentSessionStartOutcome === "agent_session_start_failed" ||
+							result.response.agentSessionStartOutcome ===
+								"agent_session_has_prior_conversation_so_fresh_start_was_refused")
+					)
+						notifyError(result.response.agentSessionStartFailureMessage ?? "Could not start task session.");
+				});
 			},
 			onMoveToTrashTask: () => openTaskComment(workspaceId, taskCard),
 			onMoveToValidationTask: (taskId) => {

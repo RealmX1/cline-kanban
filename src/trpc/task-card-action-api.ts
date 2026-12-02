@@ -27,7 +27,9 @@ import type {
 	RuntimeTaskCardActionMoveIntoDoneResponse,
 	RuntimeTaskCardActionPermanentlyDeleteResponse,
 	RuntimeTaskCardActionRestoreFromDoneResponse,
+	RuntimeTaskCardActionResumeMainAgentSessionResponse,
 	RuntimeTaskCardActionStartAgentSessionResponse,
+	RuntimeTaskCardMainAgentSessionResumeOutcome,
 	RuntimeTaskCardRestoreFromDoneOutcome,
 	RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries,
 	RuntimeTaskSessionSummary,
@@ -47,7 +49,8 @@ import {
 } from "../core/codex-native-agent-turn-execution-observation";
 import type { WebUiBoardMutationInitiator } from "../core/kanban-web-ui-page-load-request-origin-nonce";
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "../core/post-deploy-verification-done-entry-closure-contract";
-import { resolveSessionFacets } from "../core/session-activity";
+import { createPriorAgentConversationResumption } from "../core/prior-agent-conversation-resumption";
+import { isTaskCardMainSessionNeverSuccessfullyLaunched, resolveSessionFacets } from "../core/session-activity";
 import { projectTaskBoardAfterAcceptedMainConversationInput } from "../core/task-board-accepted-agent-conversation-input";
 import {
 	deleteTasksFromBoard,
@@ -73,6 +76,7 @@ import {
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummaryForTaskId,
 } from "../core/task-main-conversation-session-binding";
+import { isTaskMainSessionHandoverSuspendingAutomaticActions } from "../core/task-main-session-handover-contract";
 import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { pinTaskToTaskPinboard, unpinTaskFromTaskPinboard } from "../core/task-pinboard-pinning";
 import { buildTaskSessionStartRequestFromBoardCard } from "../core/task-session-start-request-from-board-card";
@@ -390,6 +394,13 @@ export function runPureTaskBoardMutationRejectingInvalidInputAsBadRequest<T>(pur
 			message: error instanceof Error ? error.message : String(error),
 			cause: error,
 		});
+	}
+}
+
+// task resume 的显式 Stop 判定：启动前与拉起进程前各核一次，后一次以抛错中止启动漏斗。
+class TaskMainAgentSessionExplicitlyStoppedError extends Error {
+	constructor() {
+		super("主会话已被用户显式 Stop；程序化续接不越过 Stop，请由用户在界面重新启动该会话。");
 	}
 }
 
@@ -1446,6 +1457,29 @@ export function createTaskCardActionApi(
 						readinessOperation.review.operationId !== input.resumeBacklogTaskStartReadinessOperationId)
 				)
 					return await respondWithoutStarting();
+				const mainSessionIdAtStart = resolveMainTaskConversationSessionId(initialFound.taskCard);
+				const respondRefusingFreshStartOverPriorConversation = async (
+					mainSessionSummary: RuntimeTaskSessionSummary | null | undefined,
+				): Promise<RuntimeTaskCardActionStartAgentSessionResponse> => {
+					const nativeSessionId =
+						mainSessionSummary?.agentNativeConversationSessionIdentity?.nativeSessionId ?? null;
+					return {
+						...(await respondWithoutStarting()),
+						agentSessionStartOutcome: "agent_session_has_prior_conversation_so_fresh_start_was_refused",
+						agentSessionStartFailureMessage: `任务 ${input.taskId} 的主会话已有既往对话${
+							nativeSessionId ? `（原生会话 ${nativeSessionId}）` : ""
+						}；start 只启动从没成功启动过的任务，不会用 Initial Prompt 全新开局覆盖它。续接请用 \`kanban task resume --task-id ${input.taskId}\`，或在界面点 Restart this agent session。`,
+					};
+				};
+				// 原启动已核对完成（phase started）后，显式放弃旧对话的 start 是一次新的显式开局，不再受原复核记录约束：
+				// 原记录的受理时间早于用户为放弃旧对话而做的 Stop，沿用它会被判成「原启动意图已撤销」。
+				// 原启动还在核验中时照旧等证据，免得与那次启动并发地再投一遍 Initial Prompt。
+				if (
+					input.discardPriorAgentConversationAndStartFresh &&
+					readinessOperation?.agentProcessLaunchMayHaveBegunAtEpochMs &&
+					readinessOperation.review.phase === "started"
+				)
+					readinessOperation = null;
 				if (readinessOperation?.agentProcessLaunchMayHaveBegunAtEpochMs) {
 					const launchSessionId = readinessOperation.launchingSessionSnapshot?.taskId ?? input.taskId;
 					const session = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
@@ -1463,6 +1497,8 @@ export function createTaskCardActionApi(
 						readinessOperation.review.summary = "已核对原启动事实，未重复发送 Initial Prompt。";
 						await writeBacklogTaskStartReadinessOperation(readinessOperation);
 						await publishStartOperationReview(initialFound.taskCard, readinessOperation);
+						// 结果码沿用「已跳过」：新建并启动的恢复流程靠它判定「原启动已完成」。会话此刻是否还在跑，
+						// 由调用方按快照里的内存摘要另说（CLI 不在跑时指向 task resume）。
 						return {
 							...(await respondWithoutStarting()),
 							agentSessionStartOutcome: "agent_session_already_in_agent_turn_so_start_was_skipped",
@@ -1474,6 +1510,46 @@ export function createTaskCardActionApi(
 					await writeBacklogTaskStartReadinessOperation(readinessOperation);
 					await publishStartOperationReview(initialFound.taskCard, readinessOperation);
 					return await respondWithoutStarting();
+				}
+				// start 只启动从没成功启动过的任务（判据与浏览器 handleStartTask 共用）。in_progress 卡的主会话已有既往
+				// 对话（认领导入、崩溃 / 退出、runtime 重启后）时拒绝，绝不以 Initial Prompt 全新开局：新进程的 SessionStart
+				// hook 会覆盖记录的原生身份，此后连 Restart 续接的都是新对话（731ea / e3357 事故）。续接走 task resume。
+				// 正在 agent 回合的会话仍按下面的「已在 agent 回合」跳过，保持双击 / 重复 start 的幂等结果不变。
+				if (initialFound.boardColumnId === "in_progress" && !input.discardPriorAgentConversationAndStartFresh) {
+					const liveMainSessionSummary = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
+						workspaceScope.workspaceId,
+						mainSessionIdAtStart,
+					);
+					const mainSessionSummary = liveMainSessionSummary ?? initialState.sessions[mainSessionIdAtStart] ?? null;
+					if (
+						!(liveMainSessionSummary && resolveSessionFacets(liveMainSessionSummary).turnOwner === "agent") &&
+						!isTaskCardMainSessionNeverSuccessfullyLaunched(initialFound.taskCard, mainSessionSummary)
+					)
+						return await respondRefusingFreshStartOverPriorConversation(mainSessionSummary);
+				}
+				// 显式放弃旧对话：只在主会话确实不在跑、且卡没交接过主会话时才全新开局。
+				// - 还活着（等审查等非 agent 回合）：session-manager 对活会话不会重启，只会把这次带 Initial Prompt 的请求记成
+				//   它的重启请求，日后崩溃自动重启时才悄悄全新开局。先停掉它再来。
+				// - 交接过主会话：启动会被改道去续接当前主会话（runtime-api 的交接重定向），放弃不了。
+				if (initialFound.boardColumnId === "in_progress" && input.discardPriorAgentConversationAndStartFresh) {
+					if (initialFound.taskCard.mainTaskConversationSessionId)
+						throw new TRPCError({
+							code: "PRECONDITION_FAILED",
+							message: `任务 ${input.taskId} 交接过主会话（当前主会话 ${initialFound.taskCard.mainTaskConversationSessionId}），--discard-prior-conversation 不能用 Initial Prompt 替换它；请在界面处理该会话。`,
+						});
+					const liveMainSessionSummary = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
+						workspaceScope.workspaceId,
+						mainSessionIdAtStart,
+					);
+					if (
+						liveMainSessionSummary &&
+						resolveSessionFacets(liveMainSessionSummary).liveness === "live" &&
+						resolveSessionFacets(liveMainSessionSummary).turnOwner !== "agent"
+					)
+						throw new TRPCError({
+							code: "PRECONDITION_FAILED",
+							message: `任务 ${input.taskId} 的主会话还在运行；要放弃它的对话，先在界面停止该会话，再用 --discard-prior-conversation 全新开局。`,
+						});
 				}
 				if (
 					initialFound.boardColumnId === "backlog" ||
@@ -1698,8 +1774,7 @@ export function createTaskCardActionApi(
 
 				// 已在 agent 回合（旧 state==="running" ⟺ facet turnOwner==="agent"）就不重复启动：双击「开始」、
 				// 或 CLI 对一张正在跑的卡再 start 一次，都不该以原 prompt 再起一段新对话。
-				// EXPERIMENT_NODE: in_progress 卡已有「非 agent 回合」的真实会话（中断 / 等审查）时，是沿用 CLI 旧规则以原 prompt
-				// 新起会话，还是像浏览器 handleStartTask 那样只放行「从没启动过」的卡、其余交给续跑路径。
+				// 有既往对话、但不在 agent 回合的 in_progress 卡已在前面拒绝（731ea），走到这里的只剩从没启动过的卡与显式放弃旧对话。
 				//
 				// 判据只采信 runtime 内存里的摘要，**绝不**退回 sessions.json 的持久化摘要：盘上那条是写入那一刻的快照，
 				// runtime 重启后仍可能声称 agent 回合 / live，而进程早已随旧 runtime 消失。加载过的项目，内存摘要已经过
@@ -1826,6 +1901,124 @@ export function createTaskCardActionApi(
 					agentSessionStartFailureMessage: null,
 					ensuredTaskWorktreeWarningMessage: ensured.warningMessage,
 					startedAgentSessionSummary: started.startedSummary,
+				});
+			}),
+
+		// CLI `task resume`：与界面 Restart 同义，按记录的原生身份续接主会话（不重投 Initial Prompt、不带 Plan 起步、
+		// 不移列）。续跑请求走与 Done 重开相同的「卡片 → 启动请求」路径，agent / 模型按策略表取上一次实际运行的值。
+		// 程序化入口：不清除显式 Stop，Stop 仍有效时拒绝并说明。
+		resumeTaskCardMainAgentSessionWithoutResendingPrompt: async (workspaceScope, input) =>
+			await runSeriallyForTaskCards(workspaceScope, [input.taskId], async () => {
+				const found = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
+					workspaceScope,
+					input.taskId,
+					input.expectedTaskIncarnationCreatedAtEpochMs,
+				);
+				if (found.boardColumnId === "trash") {
+					throw createTaskCardInBoardColumnNotAllowingActionError(
+						`Task "${input.taskId}" is in Done; reopen it from Done instead of resuming its agent session.`,
+					);
+				}
+				// Backlog 卡不在执行阶段（runtime 也拒绝在 Backlog 起会话）；开局用 start。
+				if (found.boardColumnId === "backlog") {
+					throw createTaskCardInBoardColumnNotAllowingActionError(
+						`Task "${input.taskId}" is in Backlog; start it with \`kanban task start --task-id ${input.taskId}\`.`,
+					);
+				}
+				assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
+				// 与 start、程序化唤醒同口径：搁置中的卡不起 agent；主会话交接暂停期间等人处理，不续接。
+				if (isTaskCardShelved(found.taskCard))
+					throw new TRPCError({ code: "PRECONDITION_FAILED", message: "任务已搁置；先取消搁置，再续接会话。" });
+				if (isTaskMainSessionHandoverSuspendingAutomaticActions(found.taskCard))
+					throw new TRPCError({
+						code: "PRECONDITION_FAILED",
+						message: "任务正在交接主会话，暂停自动动作；请在界面处理交接后再续接。",
+					});
+				const mainSessionId = resolveMainTaskConversationSessionId(found.taskCard);
+				const liveMainSessionSummary = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
+					workspaceScope.workspaceId,
+					mainSessionId,
+				);
+				const mainSessionSummary =
+					liveMainSessionSummary ?? found.taskSessionSummaryPersistedInWorkspaceSessionsFile ?? null;
+				const respond = async (
+					outcome: RuntimeTaskCardMainAgentSessionResumeOutcome,
+					failureMessage: string | null,
+					extra: { ensuredTaskWorktreeWarningMessage?: string | null; resumed?: RuntimeTaskSessionSummary } = {},
+				): Promise<RuntimeTaskCardActionResumeMainAgentSessionResponse> => {
+					const snapshot = await rereadTaskCardSnapshotAfterSessionSideEffects(
+						workspaceScope,
+						found,
+						found.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+					);
+					return {
+						boardColumnIdContainingTaskCard: snapshot.boardColumnIdContainingTaskCard,
+						mainAgentSessionResumeOutcome: outcome,
+						mainAgentSessionResumeFailureMessage: failureMessage,
+						// 取续接后的摘要：Claude 预检可能沿 continued-in 链改钉身份。没续接成的结果不报 id。
+						resumedNativeConversationSessionId:
+							extra.resumed?.agentNativeConversationSessionIdentity?.nativeSessionId ?? null,
+						ensuredTaskWorktreeWarningMessage: extra.ensuredTaskWorktreeWarningMessage ?? null,
+						resumedAgentSessionSummary: extra.resumed ?? null,
+						taskCardSnapshotAfterAction: snapshot,
+					};
+				};
+				if (liveMainSessionSummary && resolveSessionFacets(liveMainSessionSummary).liveness === "live")
+					return await respond("agent_session_already_running", null, { resumed: liveMainSessionSummary });
+				if (isTaskCardMainSessionNeverSuccessfullyLaunched(found.taskCard, mainSessionSummary))
+					return await respond(
+						"no_prior_agent_conversation_to_resume",
+						`任务 ${input.taskId} 的主会话从没成功启动过，没有可续接的对话；开局请用 \`kanban task start --task-id ${input.taskId}\`。`,
+					);
+				const assertMainSessionNotExplicitlyStopped = async () => {
+					const stopped = (await lifecycleSessionOperations.read(workspaceScope)).explicitlyStoppedSessionIds;
+					if ([input.taskId, mainSessionId].some((id) => stopped.includes(id)))
+						throw new TaskMainAgentSessionExplicitlyStoppedError();
+				};
+				try {
+					await assertMainSessionNotExplicitlyStopped();
+				} catch (error) {
+					if (!(error instanceof TaskMainAgentSessionExplicitlyStoppedError)) throw error;
+					return await respond("agent_session_explicitly_stopped_by_user", error.message);
+				}
+				const ensured = await ensureTaskWorktreeReportingFailure(workspaceScope, found.taskCard);
+				if (!ensured.ok) return await respond("task_worktree_ensure_failed", ensured.failureMessage);
+				// agent 与界面 Restart（refreshTaskTerminal）同一兜底链：上一次实际运行的 agent 优先，卡片上的 agent 只是
+				// 「下次想用谁」的意图。runtime 只读会话管理器里的摘要，摘要退化成占位时会落到项目默认 agent。
+				const resumingAgentId =
+					mainSessionSummary?.agentId ??
+					(mainSessionSummary?.agentNativeConversationSessionIdentity?.sourceAgentId as
+						| RuntimeBoardCard["agentId"]
+						| undefined) ??
+					found.taskCard.mostRecentlyLaunchedAgentSessionAgentId ??
+					found.taskCard.agentId;
+				const resumed = await startTaskSessionReportingFailure(
+					workspaceScope,
+					resumingAgentId ? { ...found.taskCard, agentId: resumingAgentId } : found.taskCard,
+					{
+						priorAgentConversationResumption: createPriorAgentConversationResumption(
+							"explicit_task_main_agent_session_resume",
+						),
+						agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn,
+					},
+					"Could not resume task session.",
+					// 启动前（锁外、进程拉起之前）再核一次：等待期间用户可能刚点了 Stop。
+					assertMainSessionNotExplicitlyStopped,
+				);
+				if (!resumed.ok) {
+					const stoppedWhileLaunching = await assertMainSessionNotExplicitlyStopped().then(
+						() => false,
+						(error: unknown) => error instanceof TaskMainAgentSessionExplicitlyStoppedError,
+					);
+					return await respond(
+						stoppedWhileLaunching ? "agent_session_explicitly_stopped_by_user" : "agent_session_resume_failed",
+						resumed.failureMessage,
+						{ ensuredTaskWorktreeWarningMessage: ensured.warningMessage },
+					);
+				}
+				return await respond("agent_session_resumed", null, {
+					ensuredTaskWorktreeWarningMessage: ensured.warningMessage,
+					resumed: resumed.startedSummary,
 				});
 			}),
 

@@ -157,6 +157,8 @@ import type {
 	RuntimeTaskCardActionReadTaskCardWithBoardColumnResponse,
 	RuntimeTaskCardActionRestoreFromDoneRequest,
 	RuntimeTaskCardActionRestoreFromDoneResponse,
+	RuntimeTaskCardActionResumeMainAgentSessionRequest,
+	RuntimeTaskCardActionResumeMainAgentSessionResponse,
 	RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 	RuntimeTaskCardActionSetTaskPinboardPinStateResponse,
 	RuntimeTaskCardActionStartAgentSessionRequest,
@@ -421,6 +423,8 @@ import {
 	runtimeTaskCardActionReadTaskCardWithBoardColumnResponseSchema,
 	runtimeTaskCardActionRestoreFromDoneRequestSchema,
 	runtimeTaskCardActionRestoreFromDoneResponseSchema,
+	runtimeTaskCardActionResumeMainAgentSessionRequestSchema,
+	runtimeTaskCardActionResumeMainAgentSessionResponseSchema,
 	runtimeTaskCardActionSetShelvingStateRequestSchema,
 	runtimeTaskCardActionSetShelvingStateResponseSchema,
 	runtimeTaskCardActionSetTaskPinboardPinStateRequestSchema,
@@ -1398,6 +1402,10 @@ export interface RuntimeTrpcContext {
 			input: RuntimeTaskCardActionRestoreFromDoneRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
 		) => Promise<RuntimeTaskCardActionRestoreFromDoneResponse>;
+		resumeTaskCardMainAgentSessionWithoutResendingPrompt: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskCardActionResumeMainAgentSessionRequest,
+		) => Promise<RuntimeTaskCardActionResumeMainAgentSessionResponse>;
 		permanentlyDeleteTaskCardsWithFullResourceCleanup: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskCardActionPermanentlyDeleteRequest,
@@ -3287,6 +3295,17 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 				ctx.kanbanRequestOriginActorEvidence,
 			);
 		}),
+	resumeTaskCardMainAgentSessionWithoutResendingPrompt: workspaceProcedure
+		.input(runtimeTaskCardActionResumeMainAgentSessionRequestSchema)
+		.output(
+			runtimeTaskCardActionResumeMainAgentSessionResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.taskCardActionApi.resumeTaskCardMainAgentSessionWithoutResendingPrompt(ctx.workspaceScope, input),
+		),
 	permanentlyDeleteTaskCardsWithFullResourceCleanup: workspaceProcedure
 		.input(runtimeTaskCardActionPermanentlyDeleteRequestSchema)
 		.output(

@@ -5,6 +5,7 @@ import {
 	resolveLastEffectiveAgentConversationActivityObservation,
 } from "./agent-conversation-activity-observation";
 import { mergeWorkPhaseGoalConversationOwnership } from "./agent-current-work-phase-goal";
+import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
 export { resolveAgentCurrentWorkPhaseGoalForDisplay } from "./agent-current-work-phase-goal";
 export { resolveAgentWorkProgressEntriesForDisplay } from "./agent-work-progress";
@@ -21,6 +22,7 @@ export { isTaskMainSessionHandoverSuspendingAutomaticActions } from "./task-main
 import type {
 	RuntimeAgentId,
 	RuntimeAgentResponseGenerationStopSignalConfidence,
+	RuntimeBoardCard,
 	RuntimeTaskSessionLiveness,
 	RuntimeTaskSessionReviewReason,
 	RuntimeTaskSessionState,
@@ -704,6 +706,54 @@ export function isNeverStartedPlaceholderTaskSessionSummary(summary: RuntimeTask
 	);
 }
 
+// 会话摘要本身能证明「这段会话有过对话」：有原生会话身份、启动时间或进程。没有卡片可读的续跑请求
+// （侧会话、交接后的主会话的 durable 续跑）只看这一条；主会话另有卡片证据，见下一条判据。
+export function hasAgentSessionSummaryPriorConversationEvidence(
+	summary: Pick<RuntimeTaskSessionSummary, "agentNativeConversationSessionIdentity" | "startedAt" | "pid">,
+): boolean {
+	return summary.agentNativeConversationSessionIdentity != null || summary.startedAt != null || summary.pid != null;
+}
+
+// 「这张卡的主会话从没成功启动过」：只有这种卡才可以用 Initial Prompt 全新开局。
+// 浏览器 handleStartTask 与服务端 start procedure（CLI `task start`、浏览器各启动入口）共用这一条判据，
+// 两边不能各写一份：此前 CLI 沿用上游「in_progress 卡没在跑就用原 prompt 重开」的旧规则，
+// 把记录着原生身份的会话（认领导入、崩溃退出、runtime 重启后）静默换成新对话（任务 731ea）。
+//
+// 判据只看「有既往对话」的正面证据，不看摘要形状：
+// - 摘要上的原生会话身份、启动时间或进程：确有一段对话（认领导入的主会话带着原生身份）。
+// - 卡片上启动成功的记录（mostRecentlyLaunchedAgentSessionAgentId）：硬中断、runtime 重启后摘要会退化成占位甚至
+//   缺失，启动时间也会被对账清掉，这时只剩它能证明启动过。
+// 摘要形状不算证据：首次 spawn 就失败的摘要（state failed，带 agent 与工作目录，但没有启动时间与原生身份）
+// 仍是从没启动过，start 要能在修好环境后重试；把它当成有对话，task resume 只会起一个没有 Initial Prompt 的
+// 空续跑（无原生身份时按工作目录取最近一段对话，可能接到无关对话）。
+//
+// 认领例外：卡片字段按白名单随卡迁移，记的是来源机器上的启动。主会话按 fallback 全新开局（`fresh_session`
+// / `no_session`）、本机还没成功拉起过进程（摘要上没有运行代际）的认领卡，这个字段不证明本机有对话；否则界面
+// 挂一次终端（attach 造出占位摘要）之后，这张卡就再也 start 不了。运行代际只在 spawn 成功后写入，runtime 重启的
+// 对账也不清它，所以本机启动过之后（哪怕重启清掉了启动时间、agent 又不记原生身份）卡片字段照常算数。
+export function isTaskCardMainSessionNeverSuccessfullyLaunched(
+	card: Pick<RuntimeBoardCard, "mostRecentlyLaunchedAgentSessionAgentId" | "taskPeerInstanceOwnershipTransfer">,
+	mainSessionSummary: RuntimeTaskSessionSummary | null | undefined,
+): boolean {
+	if (mainSessionSummary && hasAgentSessionSummaryPriorConversationEvidence(mainSessionSummary)) return false;
+	return (
+		card.mostRecentlyLaunchedAgentSessionAgentId == null ||
+		(isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(card) &&
+			!mainSessionSummary?.runtimeSessionIncarnationId)
+	);
+}
+
+function isTaskCardLaunchRecordCarriedFromPeerInstanceWithoutMainSessionConversation(
+	card: Pick<RuntimeBoardCard, "taskPeerInstanceOwnershipTransfer">,
+): boolean {
+	const transfer = card.taskPeerInstanceOwnershipTransfer;
+	return (
+		((transfer?.role === "claimed_from_peer_instance" && transfer.phase === "active") ||
+			transfer?.role === "copied_from_peer_instance_without_release_evidence") &&
+		(transfer.mainSessionContinuation === "fresh_session" || transfer.mainSessionContinuation === "no_session")
+	);
+}
+
 // 决策型「会话是否处于活跃回合」判据（facet 权威，绕开有损 legacy 投影）。
 // 严格等价于 legacy `state ∈ {running, awaiting_review}`：有回合主（turnOwner 非 null）且未落入
 // 终止态（failed=spawn 失败 / interrupted=被中断）。
@@ -886,6 +936,7 @@ export function isAgentSessionRuntimeReclamationDue(eligibleAt: number | null | 
 //   - park_abandoned：parked 会话在等自己派出的后台工作，被兜底期回收说明那件事已经异常；
 //   - 回收未完成 / 失败 / 有存活后代：此时重新拉起可能与残留进程争抢同一段对话；
 //   - 崩溃、用户 Stop、Kanban 重启导致的退出：都没有本代的回收记录，不在此列；
+// 唯一的补充：跨实例认领导入、本机尚未首次启动的主会话（由调用方读卡后经 context 声明），理由见下方判据。
 //   - 模态待答（MODAL_USER_DECISION_TURN_KINDS，含 needs_input）：程序化消息不能替人作答，投递侧也会让位，
 //     唤醒只会白起一个进程。口径与出队门控 3 一致。
 // 显式 Stop、Done、搁置、项目合并冻结、跨实例围栏与接任暂停属于任务级执行资格，由唤醒入口在 closure 锁内
@@ -925,15 +976,45 @@ export type InactivityReclaimedTaskSessionProgrammaticWakeOutcome =
 	  }
 	| { outcome: "failed"; error: string };
 
+// 「跨实例认领导入、本机尚未首次启动」的主会话：与干净回收同样可证明无害——来源在放行前已确认进程退出、
+// 工作树冻结，本机从没拉起过它，没有残留进程可争抢同一段对话；记录的原生身份就是续接目标。
+// 摘要形状本身不够（重启对账也会清掉 startedAt / pid），必须有卡片上的认领记录作证：认领已激活（或已复制为
+// 独立任务）且主会话按原生身份续接（mainSessionContinuation === "native_resume"）。
+// 本机启动过一次之后 startedAt / 运行代际随之落盘，不再命中，唤醒失败也不会反复重试。
+export function isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(
+	card: Pick<RuntimeBoardCard, "id" | "mainTaskConversationSessionId" | "taskPeerInstanceOwnershipTransfer">,
+	summary: RuntimeTaskSessionSummary,
+): boolean {
+	const transfer = card.taskPeerInstanceOwnershipTransfer;
+	const claimedWithNativeResume =
+		((transfer?.role === "claimed_from_peer_instance" && transfer.phase === "active") ||
+			transfer?.role === "copied_from_peer_instance_without_release_evidence") &&
+		transfer.mainSessionContinuation === "native_resume";
+	return (
+		claimedWithNativeResume &&
+		summary.taskId === resolveMainTaskConversationSessionId(card) &&
+		summary.pid === null &&
+		summary.startedAt == null &&
+		!summary.runtimeSessionIncarnationId &&
+		summary.agentId != null &&
+		summary.agentNativeConversationSessionIdentity?.sourceAgentId === summary.agentId
+	);
+}
+
 export function resolveInactivityReclaimedAgentSessionWakeEligibility(
 	summary: RuntimeTaskSessionSummary,
 	mode: ProgrammaticMessageDeliveryWakeSessionEligibilityMode = "clean_inactivity_reclamation",
+	// 调用方读卡后给出的会话层事实（见 isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch）。
+	context: { peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch?: boolean } = {},
 ): InactivityReclaimedAgentSessionWakeEligibility {
 	const facets = resolveSessionFacets(summary);
 	if (summary.pid !== null || facets.liveness === "live") {
 		return { eligible: false, reason: "agent_session_still_live" };
 	}
-	if (mode === "clean_inactivity_reclamation") {
+	if (
+		mode === "clean_inactivity_reclamation" &&
+		!context.peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch
+	) {
 		const outcome = summary.agentSessionRuntimeReclamationOutcome;
 		if (
 			!outcome ||

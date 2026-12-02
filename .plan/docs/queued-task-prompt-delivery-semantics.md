@@ -258,6 +258,15 @@ session manager 把 agent 回合或 question / plan_review / permission 模态�
   不合格时照旧如实失败。卡片已交接主会话（`mainTaskConversationSessionId`）且交接不处于暂停态时，发往协作会话或交接后
   主会话的消息沿用该分支一直以来的宽口径（不要求干净回收，只要不在跑、没停在模态待答）；其余情况要求干净回收。
   任务层资格两种口径相同。
+- **跨实例认领导入、本机尚未首次启动的主会话**（2026-12-01，task 731ea）：它没有本代回收记录，按上面的判据永远不合格，
+  认领后经 `task message` 发来的消息因此只能 `no_active_terminal_session`。现在调用方读卡后可经 `context` 声明这一情形
+  （`isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch`：已激活认领或复制卡、`mainSessionContinuation` 为
+  `native_resume`、主会话、无本机启动时间与运行代际、有同 agent 的原生身份），会话层判据随之放行；模态待答与任务层资格照旧。
+  即时入口在 runtime-api 里读卡，dispatcher 经依赖 `isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch` 读卡：
+  这类会话没有运行代际，也就没有「轮」（`buildAgentResponseGenerationStopEdgeDedupeKey` 为 null），所以在轮次检查之前单独
+  判断；唤醒尝试的去重键改用 `peer-instance-claim-imported-native-session:<原生 ID>`（`resolveReclaimedAgentSessionWakeAttemptKey`）。
+  首次启动后摘要换上运行代际，判据不再命中，之后按普通回收唤醒处理。即时模式的唤醒结果随响应的
+  `programmaticMessageSessionWake` 回传，CLI 在投递失败时输出 `session_wake_outcome` 与 `next_action`。
 - **暂存的孤儿通知**：恢复期间被拦下的上一活体 `<task-notification>` 随首个被接受的非通知输入（含程序化消息）作为
   「仅供参考」附带，不会因唤醒而丢失。局限：回收时 Claude 进程内已完成但未落盘的子 agent 结果随进程丢失（9256f），
   附带通知找不回这部分内容。

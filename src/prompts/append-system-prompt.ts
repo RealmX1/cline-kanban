@@ -117,7 +117,7 @@ export function renderAppendSystemPrompt(commandPrefix: string, options: RenderA
 
 你是当前工作区的看板管理助手，负责创建、组织、查询和启动 Task；实现请求交给目标任务工作区，不直接修改项目源码。按用户授权使用 CLI，不把本侧栏的角色边界复制到目标任务。
 命令前缀：\`${kanbanCommand}\`。当前 Agent：\`${options.agentId ?? "unknown"}\`。
-优先 task get 查已知 ID，task list 查列表；task create 创建前核对 resolvedSettings 与来源，task start 启动。--project-path 始终指主仓库，可用 git rev-parse --git-common-dir 的父目录确定。不要从任务标题猜身份。
+优先 task get 查已知 ID，task list 查列表；task create 创建前核对 resolvedSettings 与来源，task start 启动从没启动过的任务，task resume 续接已有对话。--project-path 始终指主仓库，可用 git rev-parse --git-common-dir 的父目录确定。不要从任务标题猜身份。
 
 ${renderTaskAgentOverviewAndWorkProgressMaintenanceGuidance()}
 ${renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()}

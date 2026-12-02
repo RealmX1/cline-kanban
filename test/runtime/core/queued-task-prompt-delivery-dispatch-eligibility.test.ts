@@ -17,6 +17,7 @@ import {
 	MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY,
 	QUEUED_TASK_PROMPT_DELIVERY_EXPIRY_MS,
 	resolveQueuedPromptDispatchBlockReason,
+	resolveReclaimedAgentSessionWakeAttemptKey,
 	shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead,
 } from "../../../src/core/queued-task-prompt-delivery-dispatch-eligibility";
 
@@ -735,6 +736,98 @@ describe("门控 4 — 回收会话唤醒", () => {
 				headEntry,
 				sessionSummary: summary,
 				dispatchBlockReason: resolveFor(summary, headEntry),
+			}),
+		).toBe(false);
+	});
+});
+
+describe("门控 4 — 跨实例认领导入、本机尚未首次启动的主会话（731ea）", () => {
+	// 认领导入的摘要：有 agent 与原生身份，没有本机进程、启动时间与运行代际。
+	const makeClaimImportedSummary = (overrides: Partial<RuntimeTaskSessionSummary> = {}) =>
+		makeSummary({
+			state: "idle",
+			pid: null,
+			startedAt: null,
+			turnOwner: null,
+			liveness: "none",
+			userTurnKind: null,
+			runtimeSessionIncarnationId: null,
+			agentResponseGenerationTurnSequence: undefined,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "claude",
+				nativeSessionId: "imported-native",
+				transcriptPath: "/isolated/imported-native.jsonl",
+				observedAt: NOW - 100_000,
+			},
+			...overrides,
+		});
+	const programmaticHead = (overrides: Partial<QueuedTaskPromptDeliveryEntry> = {}) =>
+		makeEntry({ programmaticInjectionLedgerReceiptLink: PROGRAMMATIC_LINK, ...overrides });
+
+	it("调用方按卡上认领记录声明后该唤醒；没有声明（缺卡证）则不唤醒", () => {
+		const summary = makeClaimImportedSummary();
+		const headEntry = programmaticHead();
+		const dispatchBlockReason = resolveQueuedPromptDispatchBlockReason({
+			headEntry,
+			sessionSummary: summary,
+			hasPendingProgrammaticTaskChatInputDelivery: false,
+			nowEpochMs: NOW,
+		});
+		expect(dispatchBlockReason).toBe("session_not_live");
+		expect(
+			shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
+				headEntry,
+				sessionSummary: summary,
+				dispatchBlockReason,
+				peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
+			}),
+		).toBe(true);
+		expect(
+			shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
+				headEntry,
+				sessionSummary: summary,
+				dispatchBlockReason,
+			}),
+		).toBe(false);
+	});
+
+	it("唤醒尝试以导入的原生身份去重：同一会话只试一次，进行中显示 waking", () => {
+		const summary = makeClaimImportedSummary();
+		const key = resolveReclaimedAgentSessionWakeAttemptKey(summary, true);
+		expect(key).toBe("peer-instance-claim-imported-native-session:imported-native");
+		expect(resolveReclaimedAgentSessionWakeAttemptKey(summary, false)).toBeNull();
+		expect(resolveReclaimedAgentSessionWakeAttemptKey(makeCleanlyReclaimedSummary(), true)).toBe("incarnation-1");
+		const inFlight = programmaticHead({
+			reclaimedAgentSessionWakeAttempts: [
+				{ reclaimedRuntimeSessionIncarnationId: key ?? "", attemptedAt: NOW - 10, outcome: null },
+			],
+		});
+		expect(
+			resolveQueuedPromptDispatchBlockReason({
+				headEntry: inFlight,
+				sessionSummary: summary,
+				hasPendingProgrammaticTaskChatInputDelivery: false,
+				nowEpochMs: NOW,
+			}),
+		).toBe("waking_inactivity_reclaimed_agent_session");
+		expect(
+			shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
+				headEntry: inFlight,
+				sessionSummary: summary,
+				dispatchBlockReason: "session_not_live",
+				peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
+			}),
+		).toBe(false);
+	});
+
+	it("停在模态待答时同样不唤醒", () => {
+		const summary = makeClaimImportedSummary({ turnOwner: "user", userTurnKind: "needs_input" });
+		expect(
+			shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
+				headEntry: programmaticHead(),
+				sessionSummary: summary,
+				dispatchBlockReason: "session_not_live",
+				peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
 			}),
 		).toBe(false);
 	});

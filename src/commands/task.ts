@@ -21,6 +21,7 @@ import type {
 	RuntimeTaskAgentSessionInitialization,
 	RuntimeTaskAgentSessionInitializationReuseMode,
 	RuntimeTaskCardActionMoveIntoDoneResponse,
+	RuntimeTaskChatSendResponse,
 	RuntimeTaskSessionSummary,
 	RuntimeTaskWorkspaceGitStatus,
 	RuntimeTaskWorktreeMode,
@@ -47,6 +48,7 @@ import {
 } from "../core/kanban-cli-invocation-environment-actor-claims";
 import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "../core/peer-kanban-instance-ingress-procedure-classification";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-message-session-wake-failure-description";
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
 import { resolveSessionFacets } from "../core/session-activity";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "../core/task-agent-permission-mode";
@@ -67,6 +69,7 @@ import {
 import { buildUnavailableTaskCreationOrigin } from "../core/task-creation-origin-contract";
 import { readTaskInitialPromptStructure } from "../core/task-initial-prompt-structure";
 import {
+	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummary,
 	resolveTaskChatMessageTargetConversationSessionSummary,
 } from "../core/task-main-conversation-session-binding";
@@ -1339,6 +1342,7 @@ async function startTask(input: {
 	projectPath?: string;
 	overrideUnmetBacklogStartConditionsOperationId?: string;
 	overrideUnmetBacklogStartConditionsReason?: string;
+	discardPriorConversation?: boolean;
 }): Promise<JsonRecord> {
 	const { workspaceId, repoPath: workspaceRepoPath } = await resolveRuntimeWorkspaceRequestTarget(
 		input.projectPath,
@@ -1355,6 +1359,8 @@ async function startTask(input: {
 	const started = await runtimeClient.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress.mutate({
 		taskId: input.taskId,
 		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
+		// 只在显式要求时才发：较旧的所属实例不认识这个字段。
+		...(input.discardPriorConversation ? { discardPriorAgentConversationAndStartFresh: true as const } : {}),
 		overrideUnmetBacklogTaskStartConditions: input.overrideUnmetBacklogStartConditionsOperationId
 			? {
 					operationId: input.overrideUnmetBacklogStartConditionsOperationId,
@@ -1373,6 +1379,20 @@ async function startTask(input: {
 				started.taskCardSnapshotAfterAction.taskSessionSummaryPersistedInWorkspaceSessionsFile,
 			),
 			readinessReview: started.taskCardSnapshotAfterAction.taskCard.backlogTaskStartReadinessReview,
+		};
+	// in_progress 卡已有既往对话：runtime 拒绝以 Initial Prompt 全新开局。以失败退出，带上续接命令。
+	if (started.agentSessionStartOutcome === "agent_session_has_prior_conversation_so_fresh_start_was_refused")
+		return {
+			ok: false,
+			started: false,
+			reason: "agent_session_has_prior_conversation",
+			error: started.agentSessionStartFailureMessage,
+			next_action: describeTaskCliCommandForSameTarget("resume", input.taskId, input.projectPath),
+			task: formatTaskRecordWithSessionSummary(
+				started.taskCardSnapshotAfterAction.taskCard,
+				started.taskCardSnapshotAfterAction.boardColumnIdContainingTaskCard,
+				started.taskCardSnapshotAfterAction.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+			),
 		};
 	// 执行期失败时卡已留在 in_progress（backlog 单向）；命令照旧以失败退出，带回 runtime 给的原因。
 	if (
@@ -1395,9 +1415,27 @@ async function startTask(input: {
 	};
 
 	if (!started.taskCardWasMovedIntoInProgressColumnByThisAction) {
+		// 「已跳过」也用于开启复核核对到原启动已发生、而会话此刻不在跑的情形（例如 runtime 重启后）：
+		// 按快照里的内存摘要如实说，并指向续接，不说「正在工作」。
+		const liveMainSession = started.taskCardSnapshotAfterAction.taskSessionSummaryLiveInRuntimeProcessMemory;
+		const skippedWhileAgentNotWorking =
+			started.agentSessionStartOutcome === "agent_session_already_in_agent_turn_so_start_was_skipped" &&
+			!(liveMainSession && resolveSessionFacets(liveMainSession).turnOwner === "agent");
+		if (skippedWhileAgentNotWorking)
+			return {
+				ok: true,
+				message: `Task "${input.taskId}" was already started (its original start is confirmed) and its agent is not working now; nothing was started.`,
+				next_action: describeTaskCliCommandForSameTarget("resume", input.taskId, input.projectPath),
+				task: startedTaskRecord,
+			};
 		return {
 			ok: true,
-			message: `Task "${input.taskId}" is already in progress.`,
+			message:
+				started.agentSessionStartOutcome === "agent_session_already_in_agent_turn_so_start_was_skipped"
+					? `Task "${input.taskId}" is already in progress and its agent is working; nothing was started.`
+					: input.discardPriorConversation
+						? `Task "${input.taskId}" was already in progress; a fresh session was started with its Initial Prompt (any prior conversation was not resumed).`
+						: `Task "${input.taskId}" was already in progress; its never-launched session was started.`,
 			task: startedTaskRecord,
 		};
 	}
@@ -1406,6 +1444,93 @@ async function startTask(input: {
 		ok: true,
 		task: startedTaskRecord,
 	};
+}
+
+// next_action 里给出的同目标命令：保留调用方给的项目路径；跨实例目标改用全局 --instance / --project（实例用 ID，
+// 名称可能重名），照抄不会落到本机的同号卡上。
+export function describeTaskCliCommandForSameTarget(
+	subcommand: "start" | "resume",
+	taskId: string,
+	projectPath: string | undefined,
+): string {
+	const peerTarget = getActivePeerInstanceTaskTarget();
+	if (peerTarget)
+		return `kanban task --instance ${peerTarget.owningInstance.persistentKanbanInstanceId} --project ${JSON.stringify(peerTarget.workspaceIdOnOwningInstance)}${
+			peerTarget.expectedTaskIncarnationCreatedAtEpochMs != null
+				? ` --expect-task-incarnation ${peerTarget.expectedTaskIncarnationCreatedAtEpochMs}`
+				: ""
+		} ${subcommand} --task-id ${taskId}`;
+	return `kanban task ${subcommand} --task-id ${taskId}${projectPath ? ` --project-path ${JSON.stringify(projectPath)}` : ""}`;
+}
+
+// 与界面 Restart this agent session 相同：按记录的原生会话续接主会话，不重投 Initial Prompt、不移列。
+async function resumeTask(input: { cwd: string; taskId: string; projectPath?: string }): Promise<JsonRecord> {
+	const { workspaceId } = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
+	const resumed = await createRuntimeTrpcClient(
+		workspaceId,
+	).taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt.mutate({
+		taskId: input.taskId,
+		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
+	});
+	const snapshot = resumed.taskCardSnapshotAfterAction;
+	const task = formatTaskRecordWithSessionSummary(
+		snapshot.taskCard,
+		snapshot.boardColumnIdContainingTaskCard,
+		resumed.resumedAgentSessionSummary ??
+			snapshot.taskSessionSummaryLiveInRuntimeProcessMemory ??
+			snapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+	);
+	const common = {
+		outcome: resumed.mainAgentSessionResumeOutcome,
+		resumed_native_session_id: resumed.resumedNativeConversationSessionId,
+		...(resumed.ensuredTaskWorktreeWarningMessage
+			? { worktree_warning: resumed.ensuredTaskWorktreeWarningMessage }
+			: {}),
+		task,
+	};
+	switch (resumed.mainAgentSessionResumeOutcome) {
+		case "agent_session_resumed":
+			return { ok: true, resumed: true, ...common };
+		case "agent_session_already_running":
+			return {
+				ok: true,
+				resumed: false,
+				message: `Task "${input.taskId}" main agent session is already running; nothing was restarted.`,
+				...common,
+			};
+		case "no_prior_agent_conversation_to_resume":
+			return {
+				ok: false,
+				resumed: false,
+				error: resumed.mainAgentSessionResumeFailureMessage,
+				next_action: describeTaskCliCommandForSameTarget("start", input.taskId, input.projectPath),
+				...common,
+			};
+		case "agent_session_explicitly_stopped_by_user":
+			return {
+				ok: false,
+				resumed: false,
+				error: resumed.mainAgentSessionResumeFailureMessage,
+				next_action: "请用户在界面打开该任务并重新启动会话；程序化续接不越过显式 Stop。",
+				...common,
+			};
+		case "task_worktree_ensure_failed":
+			return { ok: false, resumed: false, error: resumed.mainAgentSessionResumeFailureMessage, ...common };
+		case "agent_session_resume_failed":
+			return {
+				ok: false,
+				resumed: false,
+				error: resumed.mainAgentSessionResumeFailureMessage,
+				next_action: snapshot.taskCard.mainTaskConversationSessionId
+					? `先按 error 排查（例如转录是否还在、终端里的报错）。这张卡交接过主会话（当前主会话 ${snapshot.taskCard.mainTaskConversationSessionId}），--discard-prior-conversation 不能替换它；确认旧对话无法续接时，请用户在界面处理该会话。`
+					: `先按 error 排查（例如转录是否还在、终端里的报错）。确认旧对话无法续接、且用户同意放弃它时，才用 \`${describeTaskCliCommandForSameTarget("start", input.taskId, input.projectPath)} --discard-prior-conversation\` 以 Initial Prompt 全新开局（旧对话的上下文不会带过去）${
+							snapshot.boardColumnIdContainingTaskCard === "in_progress"
+								? ""
+								: "；start 只在 In Progress 列执行，卡现在不在那里，需要用户先在界面把它移回 In Progress"
+						}。`,
+				...common,
+			};
+	}
 }
 
 // 「park」：标记一个已 dispatch 后台工作、正等其完成的 in-progress 终端 agent 任务，使它结束本轮发出的裸 Stop
@@ -1836,6 +1961,35 @@ function describeTaskMessagePossiblyDeliveredNextAction(record: TaskMessageInjec
 		: "可能已送达：不要换新 key 重发。先在目标会话里查看是否已出现，再决定是否需要补发。";
 }
 
+// 程序化消息因目标会话不在运行而投递失败时的下一步。只写当前产品里走得通的动作；原 key 已落定为失败，
+// 重发要换新 key。
+export function describeTaskMessageSessionWakeFailureNextAction(input: {
+	sessionWake: RuntimeTaskChatSendResponse["programmaticMessageSessionWake"];
+	taskId: string;
+	projectPath: string | undefined;
+	// 目标不是主会话时给出侧会话的精确续接命令所需的字段。
+	sideSession: { sessionId: string; taskIncarnationCreatedAtEpochMs: number } | null;
+}): string | undefined {
+	const { sessionWake } = input;
+	if (!sessionWake || sessionWake.outcome === "woken" || sessionWake.outcome === "already_live") return undefined;
+	const resendHint = "会话恢复运行后，用新的 idempotency key 重发。";
+	switch (sessionWake.reason) {
+		case "explicitly_stopped":
+			return "用户显式 Stop 了目标会话，程序化消息不会唤醒它；请用户在界面重新启动该会话。";
+		case "awaiting_modal_user_decision":
+			return "目标会话停在等待用户作答（提问 / 计划审阅 / 权限 / 输入）处，程序化消息不能替人作答；请用户先处理。";
+		case "task_execution_prohibited":
+			return "任务当前不可执行（已结案、跨实例迁移围栏等），消息不会送达。";
+		case "project_consolidation_pending":
+		case "main_session_handover_suspending_automatic_actions":
+			return `任务正在合并项目或交接主会话，暂停自动动作；完成后${resendHint}`;
+		default:
+			return input.sideSession
+				? `先用 \`kanban task conversation-session resume --task-id ${input.taskId} --task-incarnation ${input.sideSession.taskIncarnationCreatedAtEpochMs} --session-id ${input.sideSession.sessionId}${input.projectPath ? ` --project-path ${JSON.stringify(input.projectPath)}` : ""}\` 恢复目标会话，${resendHint}`
+				: `先用 \`${describeTaskCliCommandForSameTarget("resume", input.taskId, input.projectPath)}\` 按记录的原生会话续接主会话（它会说明接不上的原因），${resendHint}`;
+	}
+}
+
 function hashPrompt(prompt: string): string {
 	return createHash("sha256").update(prompt, "utf8").digest("hex");
 }
@@ -2112,12 +2266,32 @@ async function sendTaskMessageCommand(input: {
 	const messageId = chatResponse.message?.id ?? null;
 	const summary = chatResponse.summary ?? null;
 	if (!chatResponse.ok || !messageId || !summary) {
+		const sessionWake = chatResponse.programmaticMessageSessionWake;
 		await settleFailure(
 			chatResponse.terminalDelivery?.reason ?? "no_active_terminal_session",
-			chatResponse.terminalDelivery?.failureNote ?? chatResponse.error,
+			joinTaskMessageDeliveryFailureDetail(
+				chatResponse.terminalDelivery?.failureNote ?? chatResponse.error,
+				sessionWake,
+			),
 		);
 		const failureResult = await readTaskMessageRecordOrThrow(ledgerPath, taskId, idempotencyKey);
-		return toTaskMessageCommandResult(failureResult);
+		const nextAction = describeTaskMessageSessionWakeFailureNextAction({
+			sessionWake,
+			taskId,
+			projectPath: input.projectPath,
+			sideSession:
+				preflight.targetTaskConversationSessionId === resolveMainTaskConversationSessionId(taskRecord.task)
+					? null
+					: {
+							sessionId: preflight.targetTaskConversationSessionId,
+							taskIncarnationCreatedAtEpochMs: taskRecord.task.createdAt,
+						},
+		});
+		return {
+			...toTaskMessageCommandResult(failureResult),
+			...(sessionWake ? { session_wake_outcome: sessionWake } : {}),
+			...(nextAction ? { next_action: nextAction } : {}),
+		};
 	}
 
 	// runtime 给了即时终态（Cline SDK 通道摄入即确认）就当场落定；给的是 pending 则原样保留，
@@ -3355,7 +3529,9 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 
 	task
 		.command("start")
-		.description("Start a task session and move task to in_progress.")
+		.description(
+			"Start a never-launched task session and move the task to in_progress. Tasks with a prior conversation are refused; use `task resume`.",
+		)
 		.requiredOption("--task-id <id>", "Task ID.")
 		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
 		.option(
@@ -3366,12 +3542,17 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			"--override-unmet-backlog-start-conditions-reason <text>",
 			"覆盖开启条件的原因；不覆盖权限、Stop 或缺证门禁。",
 		)
+		.option(
+			"--discard-prior-conversation",
+			"放弃主会话的既往对话，以 Initial Prompt 全新开局。只在 `task resume` 确认接不上、且用户同意放弃旧对话时使用。",
+		)
 		.action(
 			async (options: {
 				taskId: string;
 				projectPath?: string;
 				overrideUnmetBacklogStartConditionsOperationId?: string;
 				overrideUnmetBacklogStartConditionsReason?: string;
+				discardPriorConversation?: boolean;
 			}) => {
 				await runTaskCommand(
 					async () =>
@@ -3382,10 +3563,25 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 							overrideUnmetBacklogStartConditionsOperationId:
 								options.overrideUnmetBacklogStartConditionsOperationId,
 							overrideUnmetBacklogStartConditionsReason: options.overrideUnmetBacklogStartConditionsReason,
+							discardPriorConversation: options.discardPriorConversation === true,
 						}),
 				);
 			},
 		);
+
+	task
+		.command("resume")
+		.description(
+			"按记录的原生会话续接任务的主 agent 会话（同界面 Restart this agent session）：不重投 Initial Prompt、不移列；Done 之外的列可用，显式 Stop 仍有效。",
+		)
+		.requiredOption("--task-id <id>", "任务 ID。")
+		.option("--project-path <path>", "项目主仓库路径，默认取当前目录所属项目。")
+		.action(async (options: { taskId: string; projectPath?: string }) => {
+			await runTaskCommand(
+				async () =>
+					await resumeTask({ cwd: process.cwd(), taskId: options.taskId, projectPath: options.projectPath }),
+			);
+		});
 
 	for (const commandName of ["assess-backlog-start-readiness", "get-backlog-start-readiness-report"] as const) {
 		task

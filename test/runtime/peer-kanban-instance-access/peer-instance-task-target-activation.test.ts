@@ -5,6 +5,7 @@ import {
 	getActivePeerInstanceTaskTarget,
 	resetActivePeerInstanceTaskTargetForTest,
 } from "../../../src/commands/peer-instance-task-target";
+import { describeTaskCliCommandForSameTarget } from "../../../src/commands/task";
 import type { PairedPeerKanbanInstanceSummary } from "../../../src/core/peer-kanban-instance-access-contract";
 
 const peers = [
@@ -76,6 +77,19 @@ describe("kanban task --instance 的目标解析", () => {
 	it("不支持 --instance 的子命令被拒绝", async () => {
 		await expect(activate("message-cancel", { instance: "ws-b", project: "p" })).rejects.toThrow(
 			"暂不支持 --instance",
+		);
+	});
+});
+
+describe("跨实例目标下 start / resume 的 next_action（731ea）", () => {
+	it("resume 接受 --instance 与 --expect-task-incarnation；同目标命令带上所属实例、项目与代次", async () => {
+		await activate("resume", { instance: "ws-b", project: "p", expectTaskIncarnation: "1764201600000" });
+		expect(describeTaskCliCommandForSameTarget("resume", "abc12", undefined)).toBe(
+			'kanban task --instance bbbbbbbbbbbb --project "p" --expect-task-incarnation 1764201600000 resume --task-id abc12',
+		);
+		resetActivePeerInstanceTaskTargetForTest();
+		expect(describeTaskCliCommandForSameTarget("start", "abc12", "/isolated/repo")).toBe(
+			'kanban task start --task-id abc12 --project-path "/isolated/repo"',
 		);
 	});
 });

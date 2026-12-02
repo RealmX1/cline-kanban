@@ -58,7 +58,10 @@ import type {
 	HostedAgentSessionDispositionForRuntimeShutdown,
 	RuntimeShutdownTrigger,
 } from "../core/runtime-shutdown-trigger";
-import { resolveSessionFacets } from "../core/session-activity";
+import {
+	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
+	resolveSessionFacets,
+} from "../core/session-activity";
 import {
 	projectConversationSessionMetadataForMainSessionBinding,
 	resolveMainTaskConversationSessionId,
@@ -654,6 +657,13 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		},
 		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: async (scope, taskId) =>
 			await runtimeApi.wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery(scope, taskId),
+		isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: async (workspaceId, summary) => {
+			const hostTaskId = summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId;
+			const card = (await loadWorkspaceBoardById(workspaceId)).columns
+				.flatMap((column) => column.cards)
+				.find((candidate) => candidate.id === hostTaskId);
+			return card !== undefined && isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(card, summary);
+		},
 		sendThroughTaskChatTransports: async (
 			scope,
 			request,

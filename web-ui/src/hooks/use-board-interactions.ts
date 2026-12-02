@@ -2,8 +2,8 @@ import type { WebUiBoardMutationInitiator } from "@runtime-kanban-web-ui-page-lo
 import {
 	isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow,
 	isAwaitingUserReviewTurn,
-	isNeverStartedPlaceholderTaskSessionSummary,
 	isParkedAwaitingDispatchedBackgroundWork,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
@@ -402,7 +402,8 @@ export function useBoardInteractions({
 				if (
 					response.agentSessionStartOutcome === "backlog_task_start_readiness_review_pending" ||
 					response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
-					response.agentSessionStartOutcome === "agent_session_start_failed"
+					response.agentSessionStartOutcome === "agent_session_start_failed" ||
+					response.agentSessionStartOutcome === "agent_session_has_prior_conversation_so_fresh_start_was_refused"
 				) {
 					// 卡片按服务端规则留在 In Progress，会话状态与错误保持可见。
 					notifyError(response.agentSessionStartFailureMessage ?? "Could not start task session.");
@@ -770,14 +771,13 @@ export function useBoardInteractions({
 			// 这里刻意只拦「确有启动记录」而不要求「从没启动过」的正面证据：启动史说不清时，详情面板把「启动」
 			// 与「续跑」都摆给人选，人选了启动就走到这里，再要求正面证据会让那个按钮点了没反应。看板 Retry 不是
 			// 人在知情下的选择，所以它在 task-card-body 里另要求正面证据（resolveTaskAgentSessionLaunchHistoryEvidence）。
-			const existingSessionSummary = resolveMainTaskConversationSessionSummary(selection.card, sessions);
-			const isExistingSessionSummaryPlaceholderOfNeverLaunchedTask =
-				existingSessionSummary != null &&
-				isNeverStartedPlaceholderTaskSessionSummary(existingSessionSummary) &&
-				selection.card.mostRecentlyLaunchedAgentSessionAgentId == null;
+			// 判据与服务端 start procedure 共用（isTaskCardMainSessionNeverSuccessfullyLaunched）。
 			if (
 				selection.column.id === "in_progress" &&
-				(existingSessionSummary == null || isExistingSessionSummaryPlaceholderOfNeverLaunchedTask)
+				isTaskCardMainSessionNeverSuccessfullyLaunched(
+					selection.card,
+					resolveMainTaskConversationSessionSummary(selection.card, sessions),
+				)
 			) {
 				maybeRequestNotificationPermissionForTaskStart();
 				void startTaskCardAgentSessionInCurrentProject(selection.card);
