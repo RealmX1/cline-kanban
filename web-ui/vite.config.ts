@@ -162,6 +162,14 @@ export default defineConfig({
 				__dirname,
 				"../src/core/cross-project-recently-active-task-switcher-section-assignment.ts",
 			),
+			"@runtime-viewing-system-task-section-grouping": resolve(
+				__dirname,
+				"../src/core/viewing-system-task-section-grouping.ts",
+			),
+			"@runtime-cross-project-task-switcher-entry-projection": resolve(
+				__dirname,
+				"../src/core/cross-project-task-switcher-entry-projection.ts",
+			),
 			"@runtime-agent-conversation-activity-observation": resolve(
 				__dirname,
 				"../src/core/agent-conversation-activity-observation.ts",

@@ -1,4 +1,3 @@
-import type { DropResult } from "@hello-pangea/dnd";
 import { isKanbanCursorAgentModelId } from "@runtime-agent-catalog";
 import { createShortTaskId } from "@runtime-task-id";
 import * as runtimeTaskState from "@runtime-task-state";
@@ -15,8 +14,6 @@ import type {
 	RuntimeTaskTerminalAgentModelOverrideSettings,
 	RuntimeTaskWorktreeMode,
 } from "@/runtime/types";
-import { isAllowedCrossColumnCardMove, type ProgrammaticCardMoveInFlight } from "@/state/drag-rules";
-import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import {
 	type BoardCard,
 	type BoardColumn,
@@ -76,19 +73,6 @@ export interface TaskDraft {
 	taskConversationMode?: RuntimeTaskConversationMode | null;
 	baseRef: string;
 	worktreeMode?: RuntimeTaskWorktreeMode;
-}
-
-export interface TaskMoveEvent {
-	taskId: string;
-	fromColumnId: BoardColumnId;
-	toColumnId: BoardColumnId;
-}
-
-function updateTaskTimestamp(task: BoardCard): BoardCard {
-	return {
-		...task,
-		updatedAt: Date.now(),
-	};
 }
 
 function withUpdatedColumns(board: BoardData, columns: BoardColumn[]): BoardData {
@@ -640,160 +624,6 @@ export function addTaskToColumnWithResult(
 	};
 }
 
-export function applyDragResult(
-	board: BoardData,
-	result: DropResult,
-	options?: { programmaticCardMoveInFlight?: ProgrammaticCardMoveInFlight | null },
-): { board: BoardData; moveEvent?: TaskMoveEvent } {
-	const drop = resolveTaskCardDropFromDragResultByTaskId(board, result, options);
-	if (drop.taskCardDropKind === "task_card_reordered_within_board_column") {
-		return {
-			board: placeTaskCardIntoBoardColumnAtIndexByTaskId(
-				board,
-				drop.taskId,
-				drop.boardColumnId,
-				drop.destinationIndex,
-			).board,
-		};
-	}
-	if (drop.taskCardDropKind !== "task_card_moved_between_board_columns") return { board };
-	const placed = placeTaskCardIntoBoardColumnAtIndexByTaskId(
-		board,
-		drop.taskId,
-		drop.toColumnId,
-		drop.destinationIndex,
-	);
-	return placed.placed
-		? {
-				board: placed.board,
-				moveEvent: { taskId: drop.taskId, fromColumnId: drop.fromColumnId, toColumnId: drop.toColumnId },
-			}
-		: { board };
-}
-
-// 拖放落点按 taskId 解出，不信任 `source.index`：看板显示的是叠了卡片动作 overlay 的 displayedBoard，命令在途时
-// 它的下标与内存里那份会被保存的 board 不一定一致，按下标从内存 board 里取卡可能取到另一张。判据与 applyDragResult
-// 一致（drag-rules 的跨列白名单、backlog 不重排、程序化移动的「插到列顶」）。
-export type TaskCardDropResolvedByTaskId =
-	| { taskCardDropKind: "task_card_shelving_state_changed"; taskId: string; isShelved: boolean }
-	| { taskCardDropKind: "no_effective_task_card_drop" }
-	| {
-			taskCardDropKind: "task_card_reordered_within_board_column";
-			taskId: string;
-			boardColumnId: BoardColumnId;
-			destinationIndex: number;
-	  }
-	| {
-			taskCardDropKind: "task_card_moved_between_board_columns";
-			taskId: string;
-			fromColumnId: BoardColumnId;
-			toColumnId: BoardColumnId;
-			destinationIndex: number;
-	  };
-
-export function resolveTaskCardDropFromDragResultByTaskId(
-	board: BoardData,
-	result: DropResult,
-	options?: { programmaticCardMoveInFlight?: ProgrammaticCardMoveInFlight | null },
-): TaskCardDropResolvedByTaskId {
-	const { source, destination, type } = result;
-	if (!destination || type === "COLUMN") {
-		return { taskCardDropKind: "no_effective_task_card_drop" };
-	}
-	const selection = findCardSelection(board, result.draggableId);
-	if (selection && destination.droppableId === "shelved") {
-		return selection.card.taskShelvingState?.isShelved
-			? { taskCardDropKind: "no_effective_task_card_drop" }
-			: { taskCardDropKind: "task_card_shelving_state_changed", taskId: selection.card.id, isShelved: true };
-	}
-	if (selection?.card.taskShelvingState?.isShelved) {
-		if (destination.droppableId === selection.column.id)
-			return { taskCardDropKind: "task_card_shelving_state_changed", taskId: selection.card.id, isShelved: false };
-		if (selection.column.id !== "backlog" || destination.droppableId !== "in_progress")
-			return { taskCardDropKind: "no_effective_task_card_drop" };
-	}
-	const toColumnId = board.columns.find((column) => column.id === destination.droppableId)?.id;
-	if (!selection || !toColumnId) {
-		return { taskCardDropKind: "no_effective_task_card_drop" };
-	}
-	const fromColumnId = selection.column.id;
-	const destinationCards =
-		board.columns.find((column) => column.id === toColumnId)?.cards.filter((card) => card.id !== selection.card.id) ??
-		[];
-	const visibleDestinationCards = destinationCards.filter((card) => !isTaskCardDisplayedOutsideItsStage(card));
-	const destinationAnchor = visibleDestinationCards[destination.index];
-	const destinationIndexWithinFullBoard = destinationAnchor
-		? destinationCards.findIndex((card) => card.id === destinationAnchor.id)
-		: destinationCards.length;
-	if (fromColumnId === toColumnId) {
-		const isDroppedOntoOwnPosition =
-			source.droppableId === destination.droppableId &&
-			selection.column.cards
-				.filter((card) => !isTaskCardDisplayedOutsideItsStage(card))
-				.findIndex((card) => card.id === selection.card.id) === destination.index;
-		// Backlog 按 Description 最后更新时间排序，手动重排会被下一次排序立刻覆盖（同 applyDragResult）。
-		if (isDroppedOntoOwnPosition || fromColumnId === "backlog") {
-			return { taskCardDropKind: "no_effective_task_card_drop" };
-		}
-		return {
-			taskCardDropKind: "task_card_reordered_within_board_column",
-			taskId: result.draggableId,
-			boardColumnId: fromColumnId,
-			destinationIndex: destinationIndexWithinFullBoard,
-		};
-	}
-	if (
-		!isAllowedCrossColumnCardMove(fromColumnId, toColumnId, {
-			taskId: result.draggableId,
-			programmaticCardMoveInFlight: options?.programmaticCardMoveInFlight,
-		})
-	) {
-		return { taskCardDropKind: "no_effective_task_card_drop" };
-	}
-	return {
-		taskCardDropKind: "task_card_moved_between_board_columns",
-		taskId: result.draggableId,
-		fromColumnId,
-		toColumnId,
-		destinationIndex: options?.programmaticCardMoveInFlight?.insertAtTop ? 0 : destinationIndexWithinFullBoard,
-	};
-}
-
-// 按 taskId 把卡放到目标列的指定下标（夹取到列长）。同列即重排（不推 updatedAt，同 applyDragResult 的列内分支），
-// 跨列推 updatedAt（同 applyDragResult 的跨列分支）。只给仍留在浏览器的移动用：列内重排、浏览器端列自动流转。
-export function placeTaskCardIntoBoardColumnAtIndexByTaskId(
-	board: BoardData,
-	taskId: string,
-	targetColumnId: BoardColumnId,
-	destinationIndex: number,
-): { board: BoardData; placed: boolean } {
-	const selection = findCardSelection(board, taskId);
-	const targetColumn = board.columns.find((column) => column.id === targetColumnId);
-	if (!selection || !targetColumn || isTaskCardDisplayedOutsideItsStage(selection.card)) {
-		return { board, placed: false };
-	}
-	const isReorderWithinColumn = selection.column.id === targetColumnId;
-	const cardToPlace = isReorderWithinColumn ? selection.card : updateTaskTimestamp(selection.card);
-	const columns = board.columns.map((column) => {
-		const cardsWithoutTaskCard = column.cards.filter((card) => card.id !== taskId);
-		if (column.id !== targetColumnId) {
-			return cardsWithoutTaskCard.length === column.cards.length
-				? column
-				: { ...column, cards: cardsWithoutTaskCard };
-		}
-		const insertAtIndex = Math.max(0, Math.min(destinationIndex, cardsWithoutTaskCard.length));
-		return {
-			...column,
-			cards: [
-				...cardsWithoutTaskCard.slice(0, insertAtIndex),
-				cardToPlace,
-				...cardsWithoutTaskCard.slice(insertAtIndex),
-			],
-		};
-	});
-	return { board: withUpdatedColumns(board, columns), placed: true };
-}
-
 export function moveTaskToColumn(
 	board: BoardData,
 	taskId: string,
@@ -999,23 +829,6 @@ export function removeTask(board: BoardData, taskId: string): { board: BoardData
 	return {
 		board: withUpdatedColumns(board, columns),
 		removed: true,
-	};
-}
-
-export function clearColumnTasks(
-	board: BoardData,
-	columnId: BoardColumnId,
-): { board: BoardData; clearedTaskIds: string[] } {
-	const targetColumn = board.columns.find((column) => column.id === columnId);
-	if (!targetColumn || targetColumn.cards.length === 0) {
-		return { board, clearedTaskIds: [] };
-	}
-
-	const clearedTaskIds = targetColumn.cards.map((card) => card.id);
-	const columns = board.columns.map((column) => (column.id === columnId ? { ...column, cards: [] } : column));
-	return {
-		board: withUpdatedColumns(board, columns),
-		clearedTaskIds,
 	};
 }
 

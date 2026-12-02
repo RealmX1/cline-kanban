@@ -8,7 +8,7 @@ import type { RuntimeProjectSummary } from "@/runtime/types";
  * session-manager.ts、workspace-api.ts），且 api-contract.ts 的 legal-combo `superRefine` 已保证它蕴含
  * `liveness ∈ {starting, live, retrying}`，所以这里不需要再叠时间窗口，也不需要本地 tick 重算。
  *
- * `inProgressTaskDetails` 只覆盖 in_progress 列（见 src/server/in-progress-task-detail-projection.ts），
+ * `inProgressTaskDetails` 只覆盖 in_progress 列（见 src/core/in-progress-task-detail-projection.ts），
  * 这对「live agent」正是要的取景。未被本运行时连接过的项目读 0 —— agent 子进程只能由本运行时 spawn，
  * 所以 0 是语义正确的答案，不是缺数据。
  */

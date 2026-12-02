@@ -62,7 +62,6 @@ export function RetainedTaskClosureFormSession(props: ComponentProps<typeof Task
 				taskId: request.taskId,
 				expectedTaskIncarnationCreatedAtEpochMs: request.expectedTaskIncarnationCreatedAtEpochMs,
 				taskCommentToAppendWhenMovingIntoDone: comment,
-				insertAtIndexWithinDoneBoardColumn: request.insertAtIndexWithinDoneBoardColumn,
 				postDeployVerificationDoneEntryClosure: closure,
 				verification,
 				completionDeploymentId: props.postDeployVerificationCompletionDeploymentId,

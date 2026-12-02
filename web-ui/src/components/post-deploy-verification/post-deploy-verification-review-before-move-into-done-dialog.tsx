@@ -29,7 +29,6 @@ export interface PostDeployVerificationReviewBeforeMoveIntoDoneDialogProps {
 	openingRequestIdentity?: unknown;
 	postDeployVerificationCompletionDeploymentId?: string;
 	taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
-	insertAtIndexWithinDoneBoardColumn?: number;
 	onOpenTaskInProject?: (workspaceId: string, taskId: string) => void;
 	onNavigateToProjectBoard?: (workspaceId: string) => void | Promise<void>;
 	workspaceId: string;

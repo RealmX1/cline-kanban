@@ -1,10 +1,11 @@
-import { expect, type Page, test, type WebSocketRoute } from "@playwright/test";
+import { expect, type Locator, type Page, test, type WebSocketRoute } from "@playwright/test";
 import { USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET } from "../../src/config/user-interface-preferences-shared-across-browser-origins";
 import type {
 	RuntimeConfigResponse,
 	RuntimeTerminalAgentModelSelectionOptionsResponse,
 	TaskEditorCreationSubmissionStatus,
 } from "../src/runtime/types";
+import { taskCardActionToolbar } from "./task-card-action-toolbar-browser-locators";
 
 const sourceProjectId = "editor-source-project";
 const backgroundProjectId = "editor-background-project";
@@ -152,25 +153,29 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 		availability: { status: "available" },
 		taskCounts: { backlog: id === sourceProjectId ? 1 : 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
 		inProgressTaskDetails: [],
-		crossProjectTaskSwitcherEntries: includesFocusedTask
-			? [id === sourceProjectId ? task : crossProjectBacklogTask].map((card) => ({
-					taskId: card.id,
-					title: card.title,
-					createdAt: card.createdAt,
-					agentId: "codex",
-					columnId: "backlog",
-					turnOwner: "user",
-					liveness: "none",
-					userTurnKind: null,
-					lastOutputAt: null,
-					lastSubstantiveOutputAt: null,
-					isParkedAwaitingDispatchedBackgroundWork: false,
-					taskDescriptionLastUpdatedAt: Date.now(),
-					lastOpenedByUserAt: Date.now(),
-					pinnedToTaskPinboardAt: Date.now(),
-					taskPinboardPinReason: null,
-				}))
-			: [],
+		// 统一任务视图（两种范围）的行只来自项目摘要的跨项目条目（真实 runtime 的广播会带），与整板保持一致。
+		crossProjectTaskSwitcherEntries: (includesFocusedTask
+			? [id === sourceProjectId ? task : crossProjectBacklogTask]
+			: id === sourceProjectId
+				? [task]
+				: []
+		).map((card) => ({
+			taskId: card.id,
+			title: card.title,
+			createdAt: card.createdAt,
+			agentId: "codex",
+			columnId: "backlog",
+			turnOwner: "user",
+			liveness: "none",
+			userTurnKind: null,
+			lastOutputAt: null,
+			lastSubstantiveOutputAt: null,
+			isParkedAwaitingDispatchedBackgroundWork: false,
+			taskDescriptionLastUpdatedAt: Date.now(),
+			lastOpenedByUserAt: Date.now(),
+			pinnedToTaskPinboardAt: includesFocusedTask ? Date.now() : null,
+			taskPinboardPinReason: null,
+		})),
 	}));
 	await page.routeWebSocket("**/api/runtime/ws*", (socket) => {
 		sockets.push(socket);
@@ -374,7 +379,10 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 	await page.goto(`/${sourceProjectId}${includesFocusedTask ? `?task=${focusedTask.id}` : ""}`);
 	try {
 		if (includesFocusedTask) await expect(page.locator(".xterm-screen")).toBeVisible();
-		else await expect(page.locator('[data-task-id="editor-navigation-task"]').first()).toBeVisible();
+		else
+			await expect(
+				page.locator('[data-cross-project-task-switcher-task-id="editor-navigation-task"]').first(),
+			).toBeVisible();
 	} catch (failure) {
 		throw new Error(
 			JSON.stringify({ errors, requests, body: await page.locator("body").innerText() }) + String(failure),
@@ -404,6 +412,17 @@ async function openRealApp(page: Page, includesFocusedTask = false) {
 			}
 		},
 	};
+}
+
+/**
+ * 悬停精简行取出浮动动作条（挂在 body 上，按 aria-owns 找），点「Keep expanded in list」让完整卡留在列表里。
+ * 行已是完整卡（没有精简行占位）时不用再展开。
+ */
+async function keepRowExpandedInList(row: Locator) {
+	const compactRowPlaceholder = row.locator("[data-cross-project-task-switcher-compact-row-placeholder]").first();
+	if ((await compactRowPlaceholder.count()) === 0) return;
+	await compactRowPlaceholder.dispatchEvent("pointerenter", { pointerType: "mouse" });
+	await (await taskCardActionToolbar(row)).getByRole("button", { name: "Keep expanded in list", exact: true }).click();
 }
 
 for (const width of [320, 390, 1440]) {
@@ -502,7 +521,7 @@ for (const kind of ["create", "edit"] as const) {
 		}) => {
 			const fixture = await openRealApp(page);
 			if (kind === "create") await page.getByRole("button", { name: "Create task", exact: true }).first().click();
-			else await page.locator('[data-task-id="editor-navigation-task"]').first().click();
+			else await page.locator('[data-cross-project-task-switcher-task-id="editor-navigation-task"]').first().click();
 			const dialog = page
 				.getByRole("dialog")
 				.filter({ has: page.getByRole("button", { name: "关闭任务编辑器", exact: true }) });
@@ -575,11 +594,7 @@ for (const width of [1440, 390]) {
 							.getByText(title, { exact: true })
 							.click();
 					} else if (entry === "expanded-card") {
-						const keepExpanded = row.getByRole("button", { name: "Keep expanded in list", exact: true });
-						if (await keepExpanded.count()) {
-							await keepExpanded.focus();
-							await keepExpanded.press("Enter");
-						}
+						await keepRowExpandedInList(row);
 						await row.getByText(title, { exact: true }).first().click();
 					} else {
 						// 中央活动详情有独立点击行为，打开任务要点精简行的留白。
@@ -635,11 +650,7 @@ for (const entry of ["list", "expanded-card"] as const) {
 			)
 			.first();
 		if (entry === "expanded-card") {
-			const keepExpanded = row.getByRole("button", { name: "Keep expanded in list", exact: true });
-			if (await keepExpanded.count()) {
-				await keepExpanded.focus();
-				await keepExpanded.press("Enter");
-			}
+			await keepRowExpandedInList(row);
 			await row.getByText(crossProjectBacklogTask.title, { exact: true }).first().click();
 		} else
 			await row
@@ -669,11 +680,7 @@ for (const entry of ["list", "expanded-card"] as const) {
 				)
 				.first();
 			if (entry === "expanded-card") {
-				const keepExpanded = crossProjectRow.getByRole("button", { name: "Keep expanded in list", exact: true });
-				if (await keepExpanded.count()) {
-					await keepExpanded.focus();
-					await keepExpanded.press("Enter");
-				}
+				await keepRowExpandedInList(crossProjectRow);
 				await expect(
 					crossProjectRow.getByText(crossProjectBacklogTask.title, { exact: true }).first(),
 				).toBeVisible();

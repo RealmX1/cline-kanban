@@ -42,16 +42,19 @@ export function extractConstantSource(source: string, constantName: string): str
 }
 
 /**
- * 把源码里所有 `useHotkeys("...")` 的**热键声明字符串**逐字取出（按出现顺序）。
+ * 把源码里所有 `useHotkeys("...")` / `useHotkeys(["...", "..."])` 的**热键声明字符串**逐字取出（按出现顺序）。
  *
  * 合成页要判断「这个按键到底会不会触发热键」，就必须知道生产究竟声明了哪些修饰键。把声明写死在
  * 合成页里等于又造一份副本：生产改成 `shift+alt+up` 而合成页仍按 `alt+up` 判定时，用例照绿。
  */
 export function extractUseHotkeysDeclarationStrings(source: string): string[] {
 	const declarations: string[] = [];
-	const callPattern = /useHotkeys\(\s*(["'`])((?:\\.|(?!\1)[^\\])*)\1/g;
+	const stringLiteralPattern = /(["'`])((?:\\.|(?!\1)[^\\])*)\1/g;
+	const callPattern = /useHotkeys\(\s*(\[[^\]]*\]|(["'`])(?:\\.|(?!\2)[^\\])*\2)/g;
 	for (const match of source.matchAll(callPattern)) {
-		declarations.push(match[2] as string);
+		for (const literal of (match[1] as string).matchAll(stringLiteralPattern)) {
+			declarations.push(literal[2] as string);
+		}
 	}
 	if (declarations.length === 0) {
 		throw new Error("Could not find any useHotkeys declaration string.");

@@ -25,20 +25,21 @@ import {
 	AlertDialogHeader,
 	AlertDialogTitle,
 } from "@/components/ui/dialog";
-import type { BoardCard } from "@/types";
 import type { OwningKanbanInstanceDevice } from "@/utils/same-repository-projects-across-kanban-instances";
 
-// 多选发起（9256f 第二轮，按用户反馈替代 Start all 的跨设备用途）：在 Backlog 里有意勾选几张卡，确认后一同发起；
-// 各卡由各自所属的设备启动（同源项目合成看板里可以跨设备）。
+// 多选发起（9256f 第二轮，按用户反馈替代 Start all 的跨设备用途）：在统一任务视图的 Backlog 行上有意勾选几张卡，
+// 确认后一同发起；各卡由各自所属的项目（设备）启动，范围内可以跨项目、跨设备。
 //
-// 选择键与卡的 DOM 身份一致：当前项目的卡是真实任务号，合成看板里其他设备的卡是复合 ID。选择只存在内存里，换项目或
-// 换范围即清空；只读、离线、迁移中与搁置的卡不能选。确认框沿用 Start all 的护栏：列出每台设备各几张、每张的标题。
+// 选择键 = (workspaceId, taskId) 复合键（buildCrossProjectTaskSwitcherEntryKey）。选择只存在内存里，换范围即清空；
+// 只读、离线、迁移中、已迁出、搁置与已在启动的卡不能选。确认框按设备分组，列出各设备几张、每张的标题（跨项目时带项目名）。
 
 export interface BacklogTaskCardBatchStartSelectionGroup {
-	// 没有其他设备时（普通看板）为 null，只显示张数。
+	// 选中的卡都在本机时为 null，不标设备。
 	device: OwningKanbanInstanceDevice | null;
+	// 分组键（设备：本机为 "local"，其他设备为持久实例 ID）。
 	deviceKey: string;
-	taskCards: readonly BoardCard[];
+	// key 是选择键（workspaceId + taskId）；选中的卡跨多个项目时 projectName 写项目名。
+	taskCards: readonly { key: string; id: string; title: string; projectName: string | null }[];
 }
 
 export interface BacklogTaskCardBatchStartSelectionContextValue {
@@ -196,7 +197,7 @@ function SelectionGroupSummary({
 	);
 }
 
-// 有选中的卡时出现在看板 / Focus View 左栏底部：张数（按设备）、「启动所选」、清除。
+// 有选中的卡时出现在统一任务视图底部（首页、Focus View 左栏）：张数（涉及其他设备时按设备）、「启动所选」、清除。
 export function BacklogTaskCardBatchStartSelectionBar({ className }: { className?: string }): ReactElement | null {
 	const selection = useBacklogTaskCardBatchStartSelection();
 	const { localKanbanInstanceDisplayName } = useKanbanInstanceDeviceLabels();
@@ -246,7 +247,7 @@ export function BacklogTaskCardBatchStartSelectionBar({ className }: { className
 	);
 }
 
-// 确认框：沿用 Start all 的护栏，逐台设备列出要发起的卡。
+// 确认框：按设备列出要发起的卡。
 export function BacklogTaskCardBatchStartConfirmDialog({
 	groups,
 	onCancel,
@@ -283,7 +284,7 @@ export function BacklogTaskCardBatchStartConfirmDialog({
 			<AlertDialogBody>
 				<AlertDialogDescription>
 					{spansMultipleDevices
-						? "每张卡会移到 In Progress，并在它所属的设备上启动 agent。"
+						? "每张卡会移到 In Progress，并在它所属的项目（设备）上启动 agent。"
 						: "每张卡会移到 In Progress 并启动 agent。"}
 				</AlertDialogDescription>
 				<div className="max-h-60 space-y-2 overflow-y-auto rounded-md border border-border bg-surface-0 p-2 text-text-primary">
@@ -301,11 +302,18 @@ export function BacklogTaskCardBatchStartConfirmDialog({
 							<ul className="space-y-1">
 								{group.taskCards.map((taskCard) => (
 									<li
-										key={taskCard.id}
-										className="truncate rounded-sm px-2 py-1.5 text-sm"
-										title={taskCard.title}
+										key={taskCard.key}
+										className="flex min-w-0 items-baseline gap-2 rounded-sm px-2 py-1.5 text-sm"
+										title={
+											taskCard.projectName ? `${taskCard.projectName} · ${taskCard.title}` : taskCard.title
+										}
 									>
-										{taskCard.title}
+										{taskCard.projectName ? (
+											<span className="max-w-[10rem] shrink-0 truncate text-xs text-text-secondary">
+												{taskCard.projectName}
+											</span>
+										) : null}
+										<span className="min-w-0 truncate">{taskCard.title}</span>
 									</li>
 								))}
 							</ul>

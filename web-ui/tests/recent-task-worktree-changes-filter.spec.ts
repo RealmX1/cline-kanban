@@ -1,4 +1,4 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import {
 	createRecentTaskWorktreeMetadataTestFixture,
 	createRecentTaskWorktreeUnavailableGitProbeMetadataTestFixture,
@@ -70,12 +70,23 @@ async function openIsolatedWorktreeFilterHarness(page: Page, view: "board" | "fo
 	});
 	await page.addScriptTag({ type: "module", url: "/tests/recent-task-worktree-changes-filter-browser-harness.tsx" });
 	const recent = page.getByTestId("cross-project-task-switcher-section-remaining");
-	const filter = recent.getByRole("button", { name: "未提交改动 / 独有提交", exact: true });
-	await expect(filter).toBeVisible();
+	const filterPopover = page.getByRole("dialog", { name: "Recent 筛选", exact: true });
+	// 首页列头下常驻筛选条；Focus View 竖排收在列头的「Recent 筛选」浮层里，先打开浮层。
+	const revealFilterControls = async (): Promise<Locator> => {
+		await expect(recent).toBeVisible();
+		if ((await recent.getByRole("button", { name: "未提交改动 / 独有提交", exact: true }).count()) > 0) return recent;
+		if (!(await filterPopover.isVisible())) await recent.getByRole("button", { name: /^Recent 筛选，/ }).click();
+		await expect(filterPopover).toBeVisible();
+		return filterPopover;
+	};
+	const revealFilter = async (): Promise<Locator> =>
+		(await revealFilterControls()).getByRole("button", { name: "未提交改动 / 独有提交", exact: true });
+	await expect(await revealFilter()).toBeVisible();
 	await expect.poll(() => metadataRequests.length).toBeGreaterThan(0);
 	return {
 		recent,
-		filter,
+		revealFilter,
+		revealFilterControls,
 		dirtyEntryKeys,
 		aheadEntryKeys,
 		unavailableProbeEntryKeys,
@@ -97,12 +108,15 @@ for (const scenario of [
 		const harness = await openIsolatedWorktreeFilterHarness(page, scenario.view);
 		const rows = harness.recent.locator("[data-cross-project-task-switcher-task-id]");
 		await expect(rows).toHaveCount(6);
-		await expect(harness.filter).toHaveAttribute("aria-pressed", "false");
-		await harness.filter.focus();
+		let filter = await harness.revealFilter();
+		await expect(filter).toHaveAttribute("aria-pressed", "false");
+		await filter.focus();
 		await page.keyboard.press("Space");
-		await expect(harness.filter).toHaveAttribute("aria-pressed", "true");
+		await expect(filter).toHaveAttribute("aria-pressed", "true");
 		await expect(rows).toHaveCount(2);
-		await expect(harness.recent.getByRole("status")).toContainText("1 个任务的工作树状态暂不可用");
+		await expect((await harness.revealFilterControls()).getByRole("status")).toContainText(
+			"1 个任务的工作树状态暂不可用",
+		);
 		await expect(page.getByTestId("cross-project-task-switcher-section-pinned")).toContainText("测试任务 clean");
 		await page.screenshot({ path: test.info().outputPath(`${scenario.view}-${scenario.width}-filter-active.png`) });
 		harness.dirtyEntryKeys.add("project-b:dirty");
@@ -112,15 +126,18 @@ for (const scenario of [
 		harness.dirtyEntryKeys.delete("project-a:dirty");
 		await page.clock.fastForward(5_000);
 		await expect(rows).toHaveCount(2);
+		await page.keyboard.press("Escape");
 		await page.getByRole("button", { name: "重新挂载呈现面", exact: true }).click();
-		await expect(harness.filter).toHaveAttribute("aria-pressed", "true");
+		await expect(await harness.revealFilter()).toHaveAttribute("aria-pressed", "true");
+		await page.keyboard.press("Escape");
 		await page.getByRole("button", { name: "切换看板与 Focus View", exact: true }).click();
-		await expect(harness.filter).toHaveAttribute("aria-pressed", "true");
+		filter = await harness.revealFilter();
+		await expect(filter).toHaveAttribute("aria-pressed", "true");
 		await expect(rows).toHaveCount(2);
-		await harness.filter.click();
+		await filter.click();
 		await expect(rows).toHaveCount(6);
 		expect(harness.pageErrors).toEqual([]);
-		const filterGeometry = await harness.filter.boundingBox();
+		const filterGeometry = await filter.boundingBox();
 		expect(filterGeometry!.width).toBeGreaterThan(100);
 		if (scenario.width < 500)
 			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(scenario.width);
@@ -129,11 +146,11 @@ for (const scenario of [
 
 test("轮询失败保留已知命中并提示，恢复后自动采用最新结果", async ({ page }) => {
 	const harness = await openIsolatedWorktreeFilterHarness(page, "focus");
-	await harness.filter.click();
+	await (await harness.revealFilter()).click();
 	await expect(harness.recent.locator("[data-cross-project-task-switcher-task-id]")).toHaveCount(2);
 	harness.setFailsMetadataRequest(true);
 	await page.clock.fastForward(5_000);
-	await expect(harness.recent.getByRole("status")).toContainText("将自动重试");
+	await expect((await harness.revealFilterControls()).getByRole("status")).toContainText("将自动重试");
 	await expect(harness.recent.locator("[data-cross-project-task-switcher-task-id]")).toHaveCount(2);
 	harness.setFailsMetadataRequest(false);
 	harness.dirtyEntryKeys.add("project-b:dirty");
@@ -145,17 +162,18 @@ test("轮询失败保留已知命中并提示，恢复后自动采用最新结�
 test("外层 available 的全未知探针失败保留 dirty 与 ahead 命中，后续成功轮询自动恢复并移除", async ({ page }) => {
 	const harness = await openIsolatedWorktreeFilterHarness(page, "focus");
 	const rows = harness.recent.locator("[data-cross-project-task-switcher-task-id]");
-	await harness.filter.click();
+	await (await harness.revealFilter()).click();
 	await expect(rows).toHaveCount(2);
 	harness.unavailableProbeEntryKeys.add("project-a:dirty");
 	harness.unavailableProbeEntryKeys.add("project-a:ahead");
 	await page.clock.fastForward(5_000);
-	await expect(harness.recent.getByRole("status")).toContainText("3 个任务的工作树状态暂不可用");
-	await expect(harness.recent.getByRole("status")).toContainText("将自动重试");
+	const filterStatus = (await harness.revealFilterControls()).getByRole("status");
+	await expect(filterStatus).toContainText("3 个任务的工作树状态暂不可用");
+	await expect(filterStatus).toContainText("将自动重试");
 	await expect(rows).toHaveCount(2);
 	harness.unavailableProbeEntryKeys.clear();
 	await page.clock.fastForward(5_000);
-	await expect(harness.recent.getByRole("status")).toContainText("1 个任务的工作树状态暂不可用");
+	await expect(filterStatus).toContainText("1 个任务的工作树状态暂不可用");
 	await expect(rows).toHaveCount(2);
 	harness.dirtyEntryKeys.delete("project-a:dirty");
 	harness.aheadEntryKeys.delete("project-a:ahead");

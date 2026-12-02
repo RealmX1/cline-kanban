@@ -1,50 +1,70 @@
+import {
+	buildCrossProjectTaskSwitcherEntryKey,
+	type CrossProjectTaskSwitcherEntryInProject,
+	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
+	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
+} from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import type { ViewingSystemSection } from "@runtime-viewing-system-task-section-grouping";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type {
 	BacklogTaskCardBatchStartSelectionContextValue,
 	BacklogTaskCardBatchStartSelectionGroup,
 } from "@/components/backlog-task-card-batch-start-selection";
-import type { SameRepositoryMergedBoardSiblingTaskCardsContextValue } from "@/components/same-repository-merged-board-sibling-task-cards";
-import type { SameRepositoryMergedBoard, SameRepositorySiblingTaskCard } from "@/state/same-repository-merged-board";
-import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
-import type { BoardCard, BoardData } from "@/types";
+import { describeSameRepositoryMemberProjectAccess } from "@/hooks/use-viewing-system-entry-source";
+import type { RuntimeProjectSummary } from "@/runtime/types";
 import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
+import { resolveOwningKanbanInstanceDeviceOfProject } from "@/utils/same-repository-projects-across-kanban-instances";
 
-// 多选发起的选择状态（见 components/backlog-task-card-batch-start-selection.tsx）。由 App 唯一持有，主看板与
-// Focus View 共用。可选的卡 = 当前显示的 Backlog 里能启动的卡（合成看板时含其他设备上可操作的卡；当前打开的是只读的
-// 远端项目时，它的卡不可选）。
+// 多选发起的选择状态（见 components/backlog-task-card-batch-start-selection.tsx）。由 App 唯一持有，统一任务视图的
+// 所有呈现面共用。可选的卡 = 视图里可启动的 Backlog 条目：范围内可以跨项目、跨设备；所属项目只读（只读的远端项目、
+// 所属设备离线或协议不一致）、已迁出、迁移中、搁置的不可选。选择键 = (workspaceId, taskId) 复合键。
 //
 // 每个选择记下选中那一刻卡的代次（createdAt）：原卡被删、同号的新卡进了 Backlog 时，新卡不继承选择，确认时也不会被
 // 发起。卡离开可选集合（被启动、移走、搁置、所在设备被筛掉或变只读、被另一台设备上的认领接续卡取代）即从选择里移除，
 // 之后回来也不会自动恢复勾选。
 
-type SelectableBacklogTaskCard =
-	| { kind: "current_project"; taskCard: BoardCard }
-	| { kind: "same_repository_sibling"; sibling: SameRepositorySiblingTaskCard };
-
-const SINGLE_DEVICE_GROUP_KEY = "current_project";
-
-function taskCardOfSelectable(selectable: SelectableBacklogTaskCard): BoardCard {
-	return selectable.kind === "same_repository_sibling" ? selectable.sibling.taskCard : selectable.taskCard;
+export interface CurrentProjectBacklogTaskCardToStart {
+	taskId: string;
+	expectedTaskIncarnationCreatedAtEpochMs: number;
 }
 
-function isStartableBacklogTaskCard(taskCard: BoardCard): boolean {
+interface SelectableBacklogTaskEntry {
+	entryInProject: CrossProjectTaskSwitcherEntryInProject;
+	project: RuntimeProjectSummary;
+}
+
+function isStartableBacklogTaskEntry({ workspaceId, entry }: CrossProjectTaskSwitcherEntryInProject): boolean {
 	return (
-		!isTaskCardDisplayedOutsideItsStage(taskCard) &&
-		!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(taskCard)
+		entry.columnId === "backlog" &&
+		!entry.taskShelvingState?.isShelved &&
+		!isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) &&
+		!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(entry) &&
+		// 已经在启动的卡（建卡时勾了启动、还在保存或等依赖）不能再被发起一次。
+		!isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry, workspaceId)
 	);
+}
+
+// 多选确认框按设备分组：同一台设备上不同项目的卡归一组，卡上再写项目名。
+function resolveBatchStartDeviceKey(project: RuntimeProjectSummary): string {
+	return project.owningPeerKanbanInstance?.persistentKanbanInstanceId ?? "local";
 }
 
 export function useBacklogTaskCardBatchStartSelectionState(input: {
 	isEnabled: boolean;
-	// 换项目或换范围即清空选择。
+	// 换范围即清空选择（范围身份：成员可用性变化不算换范围）。
 	selectionScopeKey: string;
-	currentProjectBoard: BoardData;
-	sameRepositoryMergedBoard: SameRepositoryMergedBoard | null;
-	sameRepositorySiblingTaskCards: SameRepositoryMergedBoardSiblingTaskCardsContextValue | null;
-	// 当前打开的项目此刻只能看不能操作（只读的远端项目、所属设备离线或协议不一致）。
-	isCurrentProjectReadOnly: boolean;
-	startCurrentProjectBacklogTasks: (taskIds: string[]) => void;
+	sections: readonly ViewingSystemSection[];
+	projects: readonly RuntimeProjectSummary[];
+	currentProjectId: string | null;
+	// 当前项目的卡按选中时的代次交给启动入口（入口跳过整板里已不是这一代的卡）。
+	startCurrentProjectBacklogTasks: (taskCards: readonly CurrentProjectBacklogTaskCardToStart[]) => void;
+	// 其他项目（含其他设备）的卡：交给那个项目执行（与卡上的 Start 按钮同一条按卡命令）。
+	startOtherProjectBacklogTask: (
+		workspaceId: string,
+		taskId: string,
+		expectedTaskIncarnationCreatedAtEpochMs: number,
+	) => void;
 }): {
 	contextValue: BacklogTaskCardBatchStartSelectionContextValue | null;
 	pendingConfirmationGroups: readonly BacklogTaskCardBatchStartSelectionGroup[] | null;
@@ -54,11 +74,11 @@ export function useBacklogTaskCardBatchStartSelectionState(input: {
 	const {
 		isEnabled,
 		selectionScopeKey,
-		currentProjectBoard,
-		sameRepositoryMergedBoard,
-		sameRepositorySiblingTaskCards,
-		isCurrentProjectReadOnly,
+		sections,
+		projects,
+		currentProjectId,
 		startCurrentProjectBacklogTasks,
+		startOtherProjectBacklogTask,
 	} = input;
 	// 选择键 → 选中时卡的代次（createdAt）。
 	const [selectedIncarnationByKey, setSelectedIncarnationByKey] = useState<ReadonlyMap<string, number>>(
@@ -71,34 +91,31 @@ export function useBacklogTaskCardBatchStartSelectionState(input: {
 		setPendingConfirmation(null);
 	}, [selectionScopeKey]);
 
+	const projectById = useMemo(() => new Map(projects.map((project) => [project.id, project])), [projects]);
 	const selectableByKey = useMemo(() => {
-		const map = new Map<string, SelectableBacklogTaskCard>();
+		const map = new Map<string, SelectableBacklogTaskEntry>();
 		if (!isEnabled) return map;
-		const board = sameRepositoryMergedBoard?.board ?? currentProjectBoard;
-		for (const taskCard of board.columns.find((column) => column.id === "backlog")?.cards ?? []) {
-			// 已有接续卡的来源卡只在「已迁出」组里显示，不可选。
-			if (sameRepositoryMergedBoard?.cardIdsDisplayedAsMovedOutToPeerInstance.has(taskCard.id)) continue;
-			const sibling = sameRepositoryMergedBoard?.siblingTaskCardsByMergedId.get(taskCard.id);
-			if (sibling) {
-				if (!sibling.isReadOnly && isStartableBacklogTaskCard(sibling.taskCard)) {
-					map.set(taskCard.id, { kind: "same_repository_sibling", sibling });
-				}
-				continue;
-			}
-			if (!isCurrentProjectReadOnly && isStartableBacklogTaskCard(taskCard)) {
-				map.set(taskCard.id, { kind: "current_project", taskCard });
+		for (const section of sections) {
+			// 已迁出分区里的卡（含由接续卡推断、说不出去向而保持原样的来源卡）不可选。Pinned 是副本分区，但它的卡
+			// 不一定也在主分区里显示（Action 分组的 Recent 默认不列 Backlog、时间窗外的置顶卡只在 Pinned），也收进来。
+			if (section.id === "peer_moved_out") continue;
+			for (const entryInProject of section.entries) {
+				if (!isStartableBacklogTaskEntry(entryInProject)) continue;
+				const project = projectById.get(entryInProject.workspaceId);
+				if (!project || describeSameRepositoryMemberProjectAccess(project).isReadOnly) continue;
+				map.set(buildCrossProjectTaskSwitcherEntryKey(entryInProject.workspaceId, entryInProject.entry.taskId), {
+					entryInProject,
+					project,
+				});
 			}
 		}
 		return map;
-	}, [currentProjectBoard, isCurrentProjectReadOnly, isEnabled, sameRepositoryMergedBoard]);
+	}, [isEnabled, projectById, sections]);
 
 	const selectableTaskCardKeys = useMemo(() => new Set(selectableByKey.keys()), [selectableByKey]);
 	// 仍可选、且代次与选中时一致的键。
 	const isStillSelectable = useCallback(
-		(key: string, incarnation: number) => {
-			const selectable = selectableByKey.get(key);
-			return selectable !== undefined && taskCardOfSelectable(selectable).createdAt === incarnation;
-		},
+		(key: string, incarnation: number) => selectableByKey.get(key)?.entryInProject.entry.createdAt === incarnation,
 		[selectableByKey],
 	);
 	const effectiveSelectedKeys = useMemo(() => {
@@ -116,37 +133,45 @@ export function useBacklogTaskCardBatchStartSelectionState(input: {
 		});
 	}, [isStillSelectable]);
 
-	// 按设备分组，设备顺序与合成看板一致（本机在前）；普通看板只有一组、不标设备。
+	// 按设备分组（本机在前，其余按设备名）；涉及其他设备时各组标出设备，跨多个项目时每张卡写项目名。
 	const groupKeys = useCallback(
 		(keys: Iterable<readonly [string, number]>): BacklogTaskCardBatchStartSelectionGroup[] => {
 			const groups = new Map<
 				string,
-				{ device: BacklogTaskCardBatchStartSelectionGroup["device"]; taskCards: BoardCard[] }
+				{ project: RuntimeProjectSummary; tasks: { key: string; id: string; title: string; projectName: string }[] }
 			>();
-			const primaryDevice = sameRepositoryMergedBoard?.devices.find((device) => device.isPrimary);
+			const projectIds = new Set<string>();
 			for (const [key, incarnation] of keys) {
 				const selectable = selectableByKey.get(key);
-				if (!selectable || taskCardOfSelectable(selectable).createdAt !== incarnation) continue;
-				const deviceKey =
-					selectable.kind === "same_repository_sibling"
-						? selectable.sibling.workspaceId
-						: (primaryDevice?.workspaceId ?? SINGLE_DEVICE_GROUP_KEY);
-				const device =
-					selectable.kind === "same_repository_sibling"
-						? selectable.sibling.device
-						: (primaryDevice?.device ?? null);
-				const taskCard =
-					selectable.kind === "same_repository_sibling" ? selectable.sibling.taskCard : selectable.taskCard;
-				const group = groups.get(deviceKey) ?? { device, taskCards: [] };
-				group.taskCards.push(taskCard);
+				if (!selectable || selectable.entryInProject.entry.createdAt !== incarnation) continue;
+				const deviceKey = resolveBatchStartDeviceKey(selectable.project);
+				const group = groups.get(deviceKey) ?? { project: selectable.project, tasks: [] };
+				group.tasks.push({
+					key,
+					id: selectable.entryInProject.entry.taskId,
+					title: selectable.entryInProject.entry.title,
+					projectName: selectable.project.name,
+				});
 				groups.set(deviceKey, group);
+				projectIds.add(selectable.project.id);
 			}
-			const deviceOrder = sameRepositoryMergedBoard?.devices.map((device) => device.workspaceId) ?? [];
-			return [...groups.entries()]
-				.sort(([left], [right]) => deviceOrder.indexOf(left) - deviceOrder.indexOf(right))
-				.map(([deviceKey, group]) => ({ deviceKey, device: group.device, taskCards: group.taskCards }));
+			const orderedGroups = [...groups.entries()].sort(
+				([, left], [, right]) =>
+					Number(left.project.owningPeerKanbanInstance !== undefined) -
+						Number(right.project.owningPeerKanbanInstance !== undefined) ||
+					(left.project.owningPeerKanbanInstance?.displayName ?? "").localeCompare(
+						right.project.owningPeerKanbanInstance?.displayName ?? "",
+					),
+			);
+			const labelsDevices = orderedGroups.some(([, group]) => group.project.owningPeerKanbanInstance !== undefined);
+			const labelsProjects = projectIds.size > 1;
+			return orderedGroups.map(([deviceKey, group]) => ({
+				deviceKey,
+				device: labelsDevices ? resolveOwningKanbanInstanceDeviceOfProject(group.project) : null,
+				taskCards: group.tasks.map((task) => ({ ...task, projectName: labelsProjects ? task.projectName : null })),
+			}));
 		},
-		[sameRepositoryMergedBoard, selectableByKey],
+		[selectableByKey],
 	);
 
 	const selectedTaskCardGroups = useMemo(
@@ -154,7 +179,7 @@ export function useBacklogTaskCardBatchStartSelectionState(input: {
 		[effectiveSelectedKeys, groupKeys, selectedIncarnationByKey],
 	);
 
-	// 切换选择读最新的可选集合（引用不变，卡片的复选框不必随可选集合变化重渲染）。
+	// 切换选择读最新的可选集合（引用不变，行的复选框不必随可选集合变化重渲染）。
 	const selectableByKeyRef = useRef(selectableByKey);
 	selectableByKeyRef.current = selectableByKey;
 	const toggleTaskCardSelection = useCallback((taskCardKey: string) => {
@@ -162,7 +187,7 @@ export function useBacklogTaskCardBatchStartSelectionState(input: {
 		setSelectedIncarnationByKey((current) => {
 			const next = new Map(current);
 			if (next.has(taskCardKey)) next.delete(taskCardKey);
-			else if (selectable) next.set(taskCardKey, taskCardOfSelectable(selectable).createdAt);
+			else if (selectable) next.set(taskCardKey, selectable.entryInProject.entry.createdAt);
 			return next;
 		});
 	}, []);
@@ -185,32 +210,34 @@ export function useBacklogTaskCardBatchStartSelectionState(input: {
 	const confirmStartSelectedTaskCards = useCallback(() => {
 		const keys = [...(pendingConfirmation ?? [])];
 		setPendingConfirmation(null);
-		const currentProjectTaskIds: string[] = [];
+		const currentProjectTaskCards: { taskId: string; expectedTaskIncarnationCreatedAtEpochMs: number }[] = [];
 		for (const [key, incarnation] of keys) {
 			const selectable = selectableByKey.get(key);
-			if (!selectable || taskCardOfSelectable(selectable).createdAt !== incarnation) continue;
-			if (selectable.kind === "current_project") {
-				currentProjectTaskIds.push(selectable.taskCard.id);
+			if (!selectable || selectable.entryInProject.entry.createdAt !== incarnation) continue;
+			const { workspaceId, entry } = selectable.entryInProject;
+			if (workspaceId === currentProjectId) {
+				// 带上选中时的代次：列表广播可能比当前项目整板慢，整板里已是同号新卡时启动入口要跳过它。
+				currentProjectTaskCards.push({
+					taskId: entry.taskId,
+					expectedTaskIncarnationCreatedAtEpochMs: incarnation,
+				});
 				continue;
 			}
-			// 其他设备上的卡：交给那台设备执行（与卡上的 Start 按钮同一条按卡命令）。
-			const { sibling } = selectable;
-			sameRepositorySiblingTaskCards
-				?.buildTaskCardActionHandlerBundleForOtherProjectTaskCard({
-					workspaceId: sibling.workspaceId,
-					taskCard: sibling.taskCard,
-					boardColumnIdContainingTaskCard: sibling.boardColumnId,
-					taskCardActionCommandKindInFlight: null,
-				})
-				.onStartTask?.(sibling.taskCard.id);
+			startOtherProjectBacklogTask(workspaceId, entry.taskId, entry.createdAt);
 		}
-		if (currentProjectTaskIds.length > 0) startCurrentProjectBacklogTasks(currentProjectTaskIds);
+		if (currentProjectTaskCards.length > 0) startCurrentProjectBacklogTasks(currentProjectTaskCards);
 		setSelectedIncarnationByKey((current) => {
 			const next = new Map(current);
 			for (const [key] of keys) next.delete(key);
 			return next;
 		});
-	}, [pendingConfirmation, sameRepositorySiblingTaskCards, selectableByKey, startCurrentProjectBacklogTasks]);
+	}, [
+		currentProjectId,
+		pendingConfirmation,
+		selectableByKey,
+		startCurrentProjectBacklogTasks,
+		startOtherProjectBacklogTask,
+	]);
 
 	const contextValue = useMemo(
 		(): BacklogTaskCardBatchStartSelectionContextValue | null =>

@@ -1,13 +1,11 @@
-import {
-	buildCrossProjectTaskSwitcherEntryKey,
-	type CrossProjectTaskSwitcherSections,
-} from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import { buildCrossProjectTaskSwitcherEntryKey } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import type { ViewingSystemSection } from "@runtime-viewing-system-task-section-grouping";
 import { type RefObject, useLayoutEffect, useRef } from "react";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import type { CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import { useSelectedCardPinState } from "@/hooks/use-selected-card-pin-state";
 import { findCardSelection } from "@/state/board-state";
-import { findCrossProjectTaskSwitcherFocusedTaskSourceSection } from "@/state/cross-project-task-switcher-focus-view-visible-task-rows";
+import { findViewingSystemFocusedTaskSourceSectionId } from "@/state/viewing-system-visible-section-rows";
 import {
 	readCrossProjectTaskSwitcherPanelViewContinuity,
 	writeCrossProjectTaskSwitcherPanelViewContinuity,
@@ -24,11 +22,11 @@ export function useCrossProjectTaskSwitcherFocusedTaskVisibility({
 }: {
 	host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue;
 	currentProjectTaskCards: CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion | null;
-	sections: CrossProjectTaskSwitcherSections;
+	sections: readonly ViewingSystemSection[];
 	scrollRootRef: RefObject<HTMLDivElement | null>;
 	pinnedScrollRootRef?: RefObject<HTMLDivElement | null>;
 }) {
-	const focusedTaskInProject = host.isBoardScopeAllProjectsSelected ? host.focusedTaskInProject : null;
+	const focusedTaskInProject = host.focusedTaskInProject;
 	const focusedTaskEntryKey = focusedTaskInProject
 		? buildCrossProjectTaskSwitcherEntryKey(focusedTaskInProject.workspaceId, focusedTaskInProject.taskId)
 		: null;
@@ -37,7 +35,7 @@ export function useCrossProjectTaskSwitcherFocusedTaskVisibility({
 		focusedTaskInProject?.workspaceId === host.currentProjectId && currentProjectTaskCards
 			? findCardSelection(currentProjectTaskCards.currentProjectDisplayedBoard, focusedTaskInProject.taskId)
 			: null;
-	const focusedTaskSourceSection = findCrossProjectTaskSwitcherFocusedTaskSourceSection(sections, focusedTaskEntryKey);
+	const focusedTaskSourceSection = findViewingSystemFocusedTaskSourceSectionId(sections, focusedTaskEntryKey);
 	const focusedTaskScrollAnchorSelector = `[data-cross-project-focused-task-scroll-anchor="${escapeCssAttributeSelectorValue(focusedTaskEntryKey ?? "")}"]`;
 	const focusedTaskSourceScrollRootRef =
 		focusedTaskSourceSection === "pinned" && pinnedScrollRootRef ? pinnedScrollRootRef : scrollRootRef;

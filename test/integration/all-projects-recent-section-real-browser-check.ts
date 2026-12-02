@@ -1,7 +1,12 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "vitest";
-import type { Page } from "../../web-ui/node_modules/playwright-core";
+import type { Locator, Page } from "../../web-ui/node_modules/playwright-core";
+import {
+	openTaskFromViewingSystemRow,
+	presetViewingSystemPreferencesForThisBrowserTab,
+	viewingSystemSectionToggleButton,
+} from "./viewing-system-real-browser-locators";
 
 export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 	page: Page;
@@ -25,8 +30,47 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 	const section = (suffix: string) => page.getByTestId(`cross-project-task-switcher-section-${suffix}`);
 	const recent = section("remaining");
 	const recentRow = (taskId: string) => recent.locator(`[data-cross-project-task-switcher-task-id="${taskId}"]`);
-	const stageFilters = recent.getByRole("group", { name: "Filter recent tasks by stage" });
-	const filter = (name: string) => stageFilters.getByRole("button", { name, exact: true });
+	// 首页列里阶段筛选内联在 Recent 列；Focus View 与手机竖排面板里收进「Recent 筛选」弹层，用前先打开。
+	const stageFiltersOf = (targetPage: Page) => targetPage.getByRole("group", { name: "Filter recent tasks by stage" });
+	const showStageFilters = async (targetPage: Page, recentSection: Locator, tap = false) => {
+		if (await stageFiltersOf(targetPage).isVisible()) return;
+		const trigger = recentSection.getByRole("button", { name: /^Recent 筛选，/ });
+		if (tap) await trigger.tap();
+		else await trigger.click();
+		await stageFiltersOf(targetPage).waitFor();
+	};
+	const hideStageFiltersPopover = async (targetPage: Page) => {
+		if (await targetPage.getByRole("dialog", { name: "Recent 筛选" }).isVisible())
+			await targetPage.keyboard.press("Escape");
+	};
+	const filter = (name: string) => stageFiltersOf(page).getByRole("button", { name, exact: true });
+	// 排序与时间窗是视图级控件（View 菜单），不再在 Recent 列里。等弹层真正收起再做下一步，免得下一次点击落在收起动画上。
+	const viewOptions = page.getByRole("dialog", { name: "View options" });
+	const withViewOptions = async <T>(read: () => Promise<T>) => {
+		if (!(await viewOptions.isVisible())) await page.getByTestId("viewing-system-view-controls").click();
+		await viewOptions.waitFor();
+		const result = await read();
+		await page.keyboard.press("Escape");
+		// Focus View 里焦点可能落在终端上、吞掉 Escape：收不起来就再点一次触发按钮。
+		await viewOptions.waitFor({ state: "hidden", timeout: 1_000 }).catch(async () => {
+			await page.getByTestId("viewing-system-view-controls").click();
+			await viewOptions.waitFor({ state: "hidden" });
+		});
+		return result;
+	};
+	const viewOptionRadio = (groupLabel: string, optionName: string) =>
+		viewOptions.getByRole("radiogroup", { name: groupLabel }).getByRole("radio", { name: optionName, exact: true });
+	const chooseViewOption = (groupLabel: string, optionName: string) =>
+		withViewOptions(async () => {
+			await viewOptionRadio(groupLabel, optionName).click();
+			return viewOptionRadio(groupLabel, optionName).getAttribute("title");
+		});
+	const orderingGroupLabel = "排序（阶段与 Recent）";
+	const activityWindowGroupLabel = "时间窗（置顶、搁置、运行中与正在启动的任务不受限）";
+	const isViewOptionChecked = (groupLabel: string, optionName: string) =>
+		withViewOptions(
+			async () => (await viewOptionRadio(groupLabel, optionName).getAttribute("aria-checked")) === "true",
+		);
 	const recentTaskIds = () =>
 		recent
 			.locator("[data-cross-project-task-switcher-task-id]")
@@ -50,17 +94,18 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 				.locator('section[data-testid^="cross-project-task-switcher-section-"]')
 				.evaluateAll((elements) => elements.map((element) => element.getAttribute("data-testid"))),
 		).toEqual(
-			["pinned", "running", "prompt-cache-warm", "remaining"].map(
+			["pinned", "running", "prompt-cache-warm", "remaining", "shelved"].map(
 				(suffix) => `cross-project-task-switcher-section-${suffix}`,
 			),
 		);
 	};
-	await page.evaluate(() => {
-		localStorage.setItem("kanban.selected-board-or-single-project-scope.v1", "board_scope_all_projects");
-		sessionStorage.setItem("kanban.selected-board-or-single-project-scope.v1", "board_scope_all_projects");
+	// 分组与范围平行：首次加载按单项目推出了 Stage，这里连分组一起切到 Action。
+	await presetViewingSystemPreferencesForThisBrowserTab(page, {
+		scope: "board_scope_all_projects",
+		groupingMode: "action_grouping",
 	});
 	await page.goto(`${webUiOrigin}/${alphaWorkspaceId}`);
-	await recent.getByRole("button", { name: "Collapse Recent", exact: true }).waitFor();
+	await viewingSystemSectionToggleButton(recent, "Recent", "collapse").waitFor();
 	await assertOrder(page);
 	expect(await filter("In progress / Review").getAttribute("aria-pressed")).toBe("true");
 	expect(await filter("All").getAttribute("aria-pressed")).toBe("false");
@@ -72,27 +117,24 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 	expect(await recentRow(input.olderBacklogTaskId).count()).toBe(0);
 	expect(await recentRow(input.expiredBacklogTaskId).count()).toBe(0);
 	const initialTaskIds = await recentTaskIds();
-	await recent.getByLabel("Order recent tasks by").selectOption("most_recent_conversation_progress_only");
+	expect(await isViewOptionChecked(orderingGroupLabel, "Conversation progress")).toBe(true);
+	await chooseViewOption(orderingGroupLabel, "Recently touched");
 	expect(await recentTaskIds()).toEqual(initialTaskIds);
-	await recent
-		.getByLabel("Order recent tasks by")
-		.selectOption("most_recently_touched_by_conversation_progress_or_user_open_or_description_edit");
-	checks.push("四组同序；All 包含近期各阶段；排序切换保留没有对话进展的任务");
+	checks.push("分区同序（含常驻 Shelved）；All 包含近期各阶段；视图级排序切换保留没有对话进展的任务");
 
 	await filter("Backlog").click();
 	await recentRow(input.betaBacklogTaskId).waitFor();
 	expect(await recentRow(input.validationTaskId).count()).toBe(0);
 	expect(await recentRow(input.doneTaskId).count()).toBe(0);
-	await recent.getByLabel("Order recent tasks by").selectOption("most_recent_conversation_progress_only");
+	expect(await chooseViewOption(orderingGroupLabel, "Conversation progress")).toContain("Description 更新时间倒序");
 	expect(await backlogOrderingFixtureTaskIdsInDisplayOrder()).toEqual([
 		input.alphaBacklogTaskId,
 		input.betaBacklogTaskId,
 	]);
-	expect(await recent.getByLabel("Order recent tasks by").getAttribute("title")).toContain("Description 更新时间倒序");
-	await filter("Done").click();
+	await filter("已结案").click();
 	await recentRow(input.doneTaskId).waitFor();
 	expect(await filter("Backlog").getAttribute("aria-pressed")).toBe("true");
-	expect(await filter("Done").getAttribute("aria-pressed")).toBe("true");
+	expect(await filter("已结案").getAttribute("aria-pressed")).toBe("true");
 	await filter("In progress / Review").click();
 	await recentRow(input.alphaFocusTaskId).waitFor();
 	await filter("All").click();
@@ -104,19 +146,20 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 	expect(await filter("All").getAttribute("aria-pressed")).toBe("true");
 	checks.push("阶段多选取并集，In progress / Review 可组合，All 和取消最后一项均重置为全部");
 
-	const projectFilterTrigger = recent.getByRole("button", { name: "Filter recent tasks by project", exact: true });
+	// 项目筛选是视图级的（作用于所有分区），存的是排除集：默认全部可见，取消勾选即隐藏该项目。
+	const projectFilterTrigger = page.getByRole("button", { name: "Filter tasks by project and device", exact: true });
 	await projectFilterTrigger.click();
-	const projectChoices = page.getByRole("dialog", { name: "Choose projects for recent tasks" });
-	const alphaProjectCheckbox = projectChoices.getByRole("checkbox", { name: /^e2e-project-alpha/ });
-	const betaProjectCheckbox = projectChoices.getByRole("checkbox", { name: /^e2e-project-beta/ });
+	const projectChoices = page.getByRole("dialog", { name: "Choose projects and devices" });
+	const alphaProjectCheckbox = projectChoices.getByRole("checkbox", { name: "e2e-project-alpha", exact: true });
+	const betaProjectCheckbox = projectChoices.getByRole("checkbox", { name: "e2e-project-beta", exact: true });
 	expect(await projectChoices.getByRole("checkbox", { name: "All projects", exact: true }).isChecked()).toBe(true);
-	await alphaProjectCheckbox.check();
-	expect(await recentRow(input.betaBacklogTaskId).count()).toBe(0);
+	await betaProjectCheckbox.uncheck();
+	await observeUntil(async () => (await recentRow(input.betaBacklogTaskId).count()) === 0, "排除另一个项目");
 	await betaProjectCheckbox.check();
 	await recentRow(input.betaBacklogTaskId).waitFor();
 	await alphaProjectCheckbox.uncheck();
-	expect(await recentRow(input.alphaBacklogTaskId).count()).toBe(0);
-	await projectChoices.getByRole("searchbox", { name: "Search projects for recent tasks" }).fill("e2e-project-beta");
+	await observeUntil(async () => (await recentRow(input.alphaBacklogTaskId).count()) === 0, "排除当前项目");
+	await projectChoices.getByRole("searchbox", { name: "Search projects", exact: true }).fill("e2e-project-beta");
 	expect(await projectChoices.getByRole("checkbox").count()).toBe(2);
 	await page.keyboard.press("Escape");
 	await filter("Validation").click();
@@ -126,9 +169,10 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 	await page.keyboard.press("Escape");
 	await recentRow(input.validationTaskId).waitFor();
 	await filter("All").click();
-	checks.push("项目默认全选，可搜索并多选；项目并集与阶段并集取交集，清空项目选择恢复所有项目");
+	checks.push("项目默认全部可见，可搜索并按项目排除；项目筛选与阶段并集取交集，All projects 恢复全部项目");
 
-	await recent.getByRole("button", { name: "Show older (last 30 days)", exact: true }).click();
+	// 视图级时间窗取代 Recent 的「Show older」：30 天档按需读扩展快照。
+	await chooseViewOption(activityWindowGroupLabel, "30 天");
 	await recentRow(input.olderBacklogTaskId).waitFor();
 	expect(await recentRow(input.expiredBacklogTaskId).count()).toBe(0);
 	expect(await backlogOrderingFixtureTaskIdsInDisplayOrder()).toEqual([
@@ -156,21 +200,21 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 
 	const initialUrl = page.url();
 	await filter("Backlog").click();
-	await recentRow(input.betaBacklogTaskId).locator("button").first().click();
-	const editor = page.getByRole("dialog").filter({ hasText: "Edit backlog task" });
+	await openTaskFromViewingSystemRow(recentRow(input.betaBacklogTaskId));
+	const editor = page.getByRole("dialog").filter({ hasText: "编辑 Backlog 任务" });
 	await editor.waitFor();
 	expect(page.url()).toBe(initialUrl);
-	await editor.getByRole("button", { name: "Close", exact: true }).click();
+	await editor.getByRole("button", { name: "关闭任务编辑器", exact: true }).click();
 	await editor.waitFor({ state: "detached" });
 	expect(await backlogOrderingFixtureTaskIdsInDisplayOrder()).toEqual([
 		input.alphaBacklogTaskId,
 		input.betaBacklogTaskId,
 		input.olderBacklogTaskId,
 	]);
-	await recentRow(input.betaBacklogTaskId).locator("button").first().click();
+	await openTaskFromViewingSystemRow(recentRow(input.betaBacklogTaskId));
 	await editor.waitFor();
-	await editor.getByPlaceholder("Describe the task...").fill("跨项目 Backlog 原地编辑已保存");
-	await editor.getByRole("button", { name: "Save changes", exact: true }).click();
+	await editor.getByPlaceholder("描述要完成的任务…").fill("跨项目 Backlog 原地编辑已保存");
+	await editor.getByRole("button", { name: /^保存更改/ }).click();
 	await editor.waitFor({ state: "detached" });
 	await observeUntil(
 		async () => (await input.readBetaBacklogTask()).prompt === "跨项目 Backlog 原地编辑已保存",
@@ -190,59 +234,63 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 	);
 	await page.screenshot({ path: join(evidenceOutputDirectory, "recent-board-backlog-description-order.png") });
 	checks.push(
-		"Backlog 的 Conversation progress 按 Description 兜底；只打开不重排，编辑保存后实时重排，Show older 沿用顺序",
+		"Backlog 的 Conversation progress 按 Description 兜底；只打开不重排，编辑保存后实时重排，30 天时间窗沿用顺序",
 	);
 
 	await filter("All").click();
-	// 点首行标题区域，避开元数据行中独立可交互的工具提示。
-	await recentRow(input.alphaFocusTaskId)
-		.locator("button")
-		.first()
-		.click({ position: { x: 12, y: 12 } });
+	await openTaskFromViewingSystemRow(recentRow(input.alphaFocusTaskId));
 	await page.getByRole("button", { name: "Back to board", exact: true }).waitFor();
 	await assertOrder(page);
+	await showStageFilters(page, recent);
 	await filter("Backlog").click();
 	expect(await backlogOrderingFixtureTaskIdsInDisplayOrder()).toEqual(backlogTaskIdsAfterDescriptionEdit);
 	await page.screenshot({ path: join(evidenceOutputDirectory, "recent-focus-backlog-description-order.png") });
 	await filter("All").click();
-	await filter("Done").click();
+	await filter("已结案").click();
 	await recentRow(input.doneTaskId).waitFor();
 	await page.locator("[data-cross-project-focused-task-outside-sections]").waitFor();
-	await recent.getByRole("button", { name: "Collapse Recent", exact: true }).click();
-	await section("prompt-cache-warm")
-		.getByRole("button", { name: "Collapse Cache warm · your turn", exact: true })
-		.click();
+	await hideStageFiltersPopover(page);
+	await viewingSystemSectionToggleButton(recent, "Recent", "collapse").click();
+	await viewingSystemSectionToggleButton(section("prompt-cache-warm"), "Cache warm · your turn", "collapse").click();
 	await page.screenshot({ path: join(evidenceOutputDirectory, "recent-focus-collapsed-with-focused-task.png") });
 	await page.getByRole("button", { name: "Back to board", exact: true }).click();
-	await recent.getByRole("button", { name: "Expand Recent", exact: true }).click();
-	expect(await filter("Done").getAttribute("aria-pressed")).toBe("true");
+	await viewingSystemSectionToggleButton(recent, "Recent", "expand").click();
+	expect(await filter("已结案").getAttribute("aria-pressed")).toBe("true");
 	await filter("All").click();
-	await recentRow(input.betaFocusTaskId)
-		.locator("button")
-		.first()
-		.click({ position: { x: 12, y: 12 } });
+	await openTaskFromViewingSystemRow(recentRow(input.betaFocusTaskId));
 	await observeUntil(
 		async () => page.url().includes(`/${betaWorkspaceId}?task=${input.betaFocusTaskId}`),
 		"跨项目 Focus 导航",
 	);
-	await section("prompt-cache-warm")
-		.getByRole("button", { name: "Expand Cache warm · your turn", exact: true })
-		.waitFor();
+	await viewingSystemSectionToggleButton(section("prompt-cache-warm"), "Cache warm · your turn", "expand").waitFor();
 	await page.reload();
-	await recent.getByRole("button", { name: "Collapse Recent", exact: true }).waitFor();
+	await viewingSystemSectionToggleButton(recent, "Recent", "collapse").waitFor();
+	await showStageFilters(page, recent);
 	expect(await filter("In progress / Review").getAttribute("aria-pressed")).toBe("true");
-	await section("prompt-cache-warm")
-		.getByRole("button", { name: "Collapse Cache warm · your turn", exact: true })
-		.waitFor();
-	expect(await recent.getByLabel("Order recent tasks by").inputValue()).toBe("most_recent_conversation_progress_only");
+	await hideStageFiltersPopover(page);
+	// 分区展开态按分区 ID 持久化，刷新后保留；阶段筛选刷新回默认。
+	await viewingSystemSectionToggleButton(section("prompt-cache-warm"), "Cache warm · your turn", "expand").waitFor();
+	expect(await isViewOptionChecked(orderingGroupLabel, "Conversation progress")).toBe(true);
+	// 时间窗是持久的视图偏好（不同于旧 Recent 的临时「Show older」），刷新后仍是 30 天，二十天前的任务保留。
+	expect(await isViewOptionChecked(activityWindowGroupLabel, "30 天")).toBe(true);
+	await showStageFilters(page, recent);
 	await filter("All").click();
 	await filter("Backlog").click();
 	await recentRow(input.betaBacklogTaskId).waitFor();
 	await recentRow(input.alphaBacklogTaskId).waitFor();
-	expect(await backlogOrderingFixtureTaskIdsInDisplayOrder()).toEqual(backlogTaskIdsAfterDescriptionEdit.slice(0, 2));
+	expect(await backlogOrderingFixtureTaskIdsInDisplayOrder()).toEqual(backlogTaskIdsAfterDescriptionEdit);
+	await chooseViewOption(activityWindowGroupLabel, "7 天");
+	await observeUntil(
+		async () =>
+			JSON.stringify(await backlogOrderingFixtureTaskIdsInDisplayOrder()) ===
+			JSON.stringify(backlogTaskIdsAfterDescriptionEdit.slice(0, 2)),
+		"切回 7 天后二十天前的任务退出",
+	);
+	await showStageFilters(page, recent);
 	await filter("All").click();
 	await filter("In progress / Review").click();
-	checks.push("Focus 筛选外任务保留独立焦点卡；跨视图与跨项目保留筛选和折叠，刷新恢复默认");
+	await hideStageFiltersPopover(page);
+	checks.push("Focus 筛选外任务保留独立焦点卡；跨视图与跨项目保留筛选和折叠，刷新后阶段筛选回默认、折叠与时间窗保留");
 
 	const browser = page.context().browser();
 	if (!browser) throw new Error("缺少隔离浏览器");
@@ -258,7 +306,8 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 		await mobilePage.getByTestId("board-scope-all-projects-home-page-stacked-panel-on-mobile").waitFor();
 		await assertOrder(mobilePage);
 		const mobileRecent = mobilePage.getByTestId("cross-project-task-switcher-section-remaining");
-		const mobileFilters = mobileRecent.getByRole("group", { name: "Filter recent tasks by stage" });
+		const mobileFilters = stageFiltersOf(mobilePage);
+		await showStageFilters(mobilePage, mobileRecent, true);
 		expect(
 			await mobileFilters
 				.getByRole("button", { name: "In progress / Review", exact: true })
@@ -266,15 +315,17 @@ export async function runAllProjectsRecentSectionRealBrowserCheck(input: {
 		).toBe("true");
 		await mobileFilters.getByRole("button", { name: "All", exact: true }).tap();
 		await mobileFilters.getByRole("button", { name: "Backlog", exact: true }).tap();
-		await mobileFilters.getByRole("button", { name: "Done", exact: true }).tap();
+		await mobileFilters.getByRole("button", { name: "已结案", exact: true }).tap();
 		await mobileRecent.locator(`[data-cross-project-task-switcher-task-id="${input.doneTaskId}"]`).waitFor();
 		const bounds = await mobileRecent.boundingBox();
 		expect(bounds?.x).toBeGreaterThanOrEqual(0);
 		expect((bounds?.x ?? 0) + (bounds?.width ?? 0)).toBeLessThanOrEqual(391);
 		await mobilePage.screenshot({ path: join(evidenceOutputDirectory, "recent-mobile-stage-combination.png") });
-		await mobileRecent.getByRole("button", { name: "Collapse Recent", exact: true }).tap();
-		await mobileRecent.getByRole("button", { name: "Expand Recent", exact: true }).tap();
+		await hideStageFiltersPopover(mobilePage);
+		await viewingSystemSectionToggleButton(mobileRecent, "Recent", "collapse").tap();
+		await viewingSystemSectionToggleButton(mobileRecent, "Recent", "expand").tap();
 		await mobilePage.reload();
+		await showStageFilters(mobilePage, mobileRecent, true);
 		expect(
 			await mobileFilters
 				.getByRole("button", { name: "In progress / Review", exact: true })

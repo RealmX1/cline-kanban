@@ -63,7 +63,11 @@ async function renderStickerTaskCard(taskCard = stickerTaskCard) {
 	await act(async () =>
 		root.render(
 			<TooltipProvider>
-				<TaskCardBody card={taskCard} columnId="review" />
+				<TaskCardBody
+					renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
+					card={taskCard}
+					columnId="review"
+				/>
 			</TooltipProvider>,
 		),
 	);

@@ -3,7 +3,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-	boardTaskCardAnchorKey,
 	VERIFICATION_ANCHOR_ATTR,
 	VERIFICATION_SPOTLIGHT_CLASS,
 } from "@/components/post-deploy-verification/verification-anchor-registry";
@@ -69,9 +68,11 @@ function observeClassAttributeMutationCount(element: Element): () => number {
 	};
 }
 
+const revealTargetAnchorKey = (taskId: string): string => `reveal-target:${taskId}`;
+
 function attachCanonicalTaskCardAnchorToDocument(taskId: string): HTMLDivElement {
 	const anchorElement = document.createElement("div");
-	anchorElement.setAttribute(VERIFICATION_ANCHOR_ATTR, boardTaskCardAnchorKey(taskId));
+	anchorElement.setAttribute(VERIFICATION_ANCHOR_ATTR, revealTargetAnchorKey(taskId));
 	anchorElement.scrollIntoView = vi.fn();
 	document.body.appendChild(anchorElement);
 	return anchorElement;
@@ -90,6 +91,7 @@ describe("useRevealCanonicalTaskCard", () => {
 			prepareRevealTarget: (taskId) => {
 				taskIdsHandedToPrepareRevealTarget.push(taskId);
 			},
+			resolveRevealTargetAnchorKey: revealTargetAnchorKey,
 		});
 		return null;
 	}

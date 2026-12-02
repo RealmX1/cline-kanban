@@ -59,7 +59,6 @@ function Harness() {
 				currentProjectWorkspacePath: null,
 				onActivateTaskCardOpeningTaskDetail: () => {},
 				defaultAgentId: null,
-				defaultClineModelId: null,
 			}}
 			postDeployVerificationWorkspaceProjectNameShownInPanelHeader={null}
 			stayInFront
@@ -77,8 +76,8 @@ function Harness() {
 			onRequestComplete={() => moveToDone(card.id)}
 			onSelectTask={() => {}}
 			onNavigateToBoard={() => {}}
-		/> : <TaskCardBody card={card} columnId="validation" renderRole={mobile ? "focused_task_card_copy_in_mobile_detail_header" : "canonical_card_in_its_stage_list"}
-			onMoveToTrash={moveToDone} />}
+		/> : <div data-task-id={card.id}><TaskCardBody card={card} columnId="validation" renderRole={mobile ? "focused_task_card_copy_in_mobile_detail_header" : "task_card_copy_in_post_deploy_verification_panel_entry"}
+			onMoveToTrash={moveToDone} /></div>}
 		<output aria-label="直接移动次数">{directMoveCount}</output>
 		<output aria-label="已提交评论">{submittedComment}</output>
 		<TaskCommentBeforeMoveIntoDoneDialog controller={controller} onSubmit={(text) => {

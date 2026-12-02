@@ -5,7 +5,6 @@ import { KanbanInstanceDeviceLabelProvider } from "@/components/kanban-instance-
 import { TaskCardBody, type TaskCardBodyRenderRole } from "@/components/task-card-body";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeProjectSummary } from "@/runtime/types";
-import { clearCompactTaskRowExpansionSessionForTests } from "@/stores/compact-task-row-expansion-session";
 import type { BoardCard } from "@/types";
 
 vi.mock("@/runtime/local-kanban-instance-identity-query", () => ({
@@ -69,7 +68,6 @@ describe("其他设备的卡：整张卡用虚线外框、底色略暗", () => {
 	});
 
 	afterEach(() => {
-		clearCompactTaskRowExpansionSessionForTests();
 		act(() => root.unmount());
 		container.remove();
 		vi.unstubAllGlobals();
@@ -87,7 +85,7 @@ describe("其他设备的卡：整张卡用虚线外框、底色略暗", () => {
 						<TaskCardBody
 							card={card()}
 							columnId="in_progress"
-							renderRole={input.renderRole}
+							renderRole={input.renderRole ?? "task_card_copy_in_post_deploy_verification_panel_entry"}
 							taskCardOwnedByOtherProjectWorkspaceId={input.workspaceId}
 						/>
 					</KanbanInstanceDeviceLabelProvider>
@@ -98,9 +96,8 @@ describe("其他设备的卡：整张卡用虚线外框、底色略暗", () => {
 	}
 
 	const renderRoles: TaskCardBodyRenderRole[] = [
-		"canonical_card_in_its_stage_list",
-		"pinned_card_copy_in_task_pinboard",
-		"focused_card_copy_under_sticky_stage_header",
+		"task_card_copy_in_post_deploy_verification_panel_entry",
+		"focused_task_card_copy_in_cross_project_task_switcher",
 		"expanded_card_copy_in_cross_project_task_switcher_row",
 	];
 

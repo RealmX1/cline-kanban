@@ -4,7 +4,9 @@ const projectId = "snapshot-recovery-project";
 const taskId = "t1234";
 const taskTitle = "Task from the first usable snapshot";
 const scopePreferenceKey = "kanban.selected-board-or-single-project-scope.v1";
-const taskCard = `[data-verification-anchor="board-task-card:${taskId}"]`;
+// 统一任务视图里任务的主行（Pinned 副本不带行锚点），两种范围、两种分组同一个锚点。
+const taskCard = `[data-verification-anchor="cross-project-task-switcher-section-row:${projectId}:${taskId}"]`;
+const viewingSystemSection = "[data-viewing-system-section-id]";
 const taskDetail = `[data-verification-anchor="task-detail:${taskId}"]`;
 
 function initialSnapshot(view: "task" | "empty-board" | "no-projects" | "unavailable" = "task") {
@@ -119,20 +121,23 @@ test("静默缺首帧时，项目看板和 All projects 都能自动出卡", asy
 			socket.send(initialSnapshot());
 		});
 	});
+	// 夹具任务的活动时间在 7 天窗外、但已置顶：Action 分组只在 Pinned 里露副本，Stage 分组另有主行。
+	// 这里只关心首帧恢复后两种范围都出卡，所以认任务的任意一行。
+	const taskRow = page.locator(`[data-cross-project-task-switcher-task-id="${taskId}"]`).first();
 	await page.goto(`/${projectId}`);
 	await expect(page.getByText("正在加载任务", { exact: true })).toBeVisible();
 	await expect(page.getByText("No projects yet")).toHaveCount(0);
-	await expect(page.locator("[data-column-id]")).toHaveCount(0);
+	await expect(page.locator(viewingSystemSection)).toHaveCount(0);
 	await page.clock.fastForward(5000);
-	await expect(page.locator(`[data-cross-project-task-switcher-task-id="${taskId}"]`)).toBeVisible();
+	await expect(taskRow).toBeVisible();
 	expect(snapshotRequests).toBe(1);
 
 	await page.getByRole("button", { name: "Show only the current project" }).click();
-	await expect(page.locator(taskCard)).toBeVisible();
+	await expect(taskRow).toBeVisible();
 	await page.reload();
 	await expect(page.getByText("正在加载任务", { exact: true })).toBeVisible();
 	await page.clock.fastForward(5000);
-	await expect(page.locator(taskCard)).toBeVisible();
+	await expect(taskRow).toBeVisible();
 	expect(snapshotRequests).toBe(2);
 });
 
@@ -192,9 +197,9 @@ test("真实的空看板和无项目状态在成功收到快照后显示", async
 	});
 	await page.goto(`/${projectId}`);
 	await expect(page.getByText("正在加载任务", { exact: true })).toBeVisible();
-	await expect(page.locator("[data-column-id]")).toHaveCount(0);
+	await expect(page.locator(viewingSystemSection)).toHaveCount(0);
 	await page.clock.fastForward(5000);
-	await expect(page.locator('[data-column-id="review"]')).toBeVisible();
+	await expect(page.locator('[data-viewing-system-section-id="review"]')).toBeVisible();
 	await expect(page.locator(taskCard)).toHaveCount(0);
 
 	await page.goto("/");

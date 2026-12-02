@@ -1,26 +1,30 @@
 import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-work-unit-relation-ledger-event-contract";
 import { createContext, useContext } from "react";
-import type { CrossProjectRecentlyActiveTaskSwitcherSectionsModel } from "@/hooks/use-cross-project-recently-active-task-switcher-sections";
+import type { CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import type { OpenTaskInProject } from "@/hooks/use-cross-project-task-open-in-project";
 import type { TaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher } from "@/hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher";
+import type { ViewingSystemModel } from "@/hooks/use-viewing-system-model";
 import type { RuntimeAgentId, RuntimeNotificationFeedEntry, RuntimeProjectSummary } from "@/runtime/types";
 
 /**
- * 跨项目「最近活跃任务」切换面板（docs/context-cross-project-recently-active-task-switcher.md）从 App 组合根拿的东西。
+ * 统一任务视图（docs/viewing-system-scope-grouping-and-activity-window.md）的呈现面从 App 组合根拿的东西。
  *
- * 用 context 而不是沿 `CardDetailView → ColumnContextPanel` 逐层透传：面板只依赖全局数据（projects 广播、
+ * 用 context 而不是沿 `CardDetailView → ViewingSystemPanel` 逐层透传：面板只依赖全局数据（projects 广播、
  * 通知日志）与几个跨项目动作，和详情页本身的几十个 props 无关；而且跨项目跳转在途时它还要在详情页之外
  * 渲染（见 FocusViewCrossProjectTaskOpenInTransitShell），两处宿主读同一份。
  */
 export interface CrossProjectRecentlyActiveTaskSwitcherHostContextValue {
-	// 只消费跨项目打开能力的宿主可省略；渲染切换面板时必须提供，与动作导航共享同一份模型。
-	crossProjectTaskSwitcherSectionsModel?: CrossProjectRecentlyActiveTaskSwitcherSectionsModel;
+	// 只消费跨项目打开能力的宿主可省略；渲染视图时必须提供，与动作导航共享同一份模型。
+	viewingSystemModel?: ViewingSystemModel;
+	// 当前项目的行展开成完整卡片时用的数据与动作（带 overlay 的 board、推流 session、当前项目的卡片动作），
+	// 由 App 单点组装，首页与 Focus View 共用。board 还没对上当前项目时为 null，展开行改读服务端。
+	currentProjectTaskCardsForRowExpansion?: CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion | null;
 	otherProjectTaskCardActionHandlers?: TaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher;
 	defaultAgentId?: RuntimeAgentId | null;
 	projects: RuntimeProjectSummary[];
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
 	currentProjectId: string | null;
-	// 顶栏项目切换器选中了 Board Scope（All projects）：Focus View 左栏显示本面板而不是当前项目的 stage 列表。
+	// 顶栏项目切换器选中了 Board Scope（All projects）。只表达范围语义（例如建卡目标、标题）；视图怎么分组与此无关。
 	// 范围只有一份状态，由 App 持有（use-selected-board-or-single-project-scope）。
 	isBoardScopeAllProjectsSelected: boolean;
 	// Focus View 此刻对准的任务：当前项目里选中的卡，或跨项目跳转在途的目标。行高亮据此判断。
@@ -47,7 +51,7 @@ const CrossProjectRecentlyActiveTaskSwitcherHostContext =
 export const CrossProjectRecentlyActiveTaskSwitcherHostContextProvider =
 	CrossProjectRecentlyActiveTaskSwitcherHostContext.Provider;
 
-// null = 没有宿主（单测 / 独立挂载的 ColumnContextPanel）：左栏只有当前项目的 stage 列表。
+// null = 没有宿主（单测 / 独立挂载的详情页）：左栏不渲染统一任务视图。
 export function useCrossProjectRecentlyActiveTaskSwitcherHostContext(): CrossProjectRecentlyActiveTaskSwitcherHostContextValue | null {
 	return useContext(CrossProjectRecentlyActiveTaskSwitcherHostContext);
 }

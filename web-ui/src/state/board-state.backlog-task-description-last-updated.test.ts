@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { applyDragResult, normalizeBoardData, updateTask } from "@/state/board-state";
+import { normalizeBoardData, updateTask } from "@/state/board-state";
 import type { BoardData } from "@/types";
 
 function createRawCard(
@@ -109,25 +109,5 @@ describe("updateTask taskDescriptionLastUpdatedAt", () => {
 		expect(olderCard?.updatedAt).toBe(300);
 		expect(olderCard?.taskDescriptionLastUpdatedAt).toBe(100);
 		expect(backlogCards(result.board).map((card) => card.id)).toEqual(["newer", "older"]);
-	});
-});
-
-describe("applyDragResult backlog reorder", () => {
-	it("ignores same-column drops inside the backlog", () => {
-		const board = normalizeBacklog([
-			createRawCard("newer", { createdAt: 200, updatedAt: 200, taskDescriptionLastUpdatedAt: 200 }),
-			createRawCard("older", { createdAt: 100, updatedAt: 100, taskDescriptionLastUpdatedAt: 100 }),
-		]);
-		const result = applyDragResult(board, {
-			draggableId: "older",
-			type: "CARD",
-			source: { droppableId: "backlog", index: 1 },
-			destination: { droppableId: "backlog", index: 0 },
-			mode: "FLUID",
-			reason: "DROP",
-			combine: null,
-		});
-		expect(result.board).toBe(board);
-		expect(result.moveEvent).toBeUndefined();
 	});
 });

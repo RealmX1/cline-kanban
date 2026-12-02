@@ -5,6 +5,7 @@ import type {
 	RuntimeAllProjectsTaskGroupQueryRequest,
 	RuntimeAllProjectsTaskGroupQuerySnapshot,
 	RuntimeAllProjectsTaskSearchIndexResponse,
+	RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest,
 	RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse,
 	RuntimeCrossProjectTaskSwitcherEntry,
 	RuntimeCrossProjectTaskWorktreeGitMetadata,
@@ -93,7 +94,8 @@ export interface CreateProjectsApiDependencies {
 	pickDirectoryPathFromSystemDialog: () => string | null;
 	serverCwd: string;
 	listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon: (
-		activityHorizonMs: number,
+		activityHorizonMs: number | null,
+		options?: { workspaceIds?: readonly string[]; omitsEntriesWithinBroadcastActivityScope?: boolean },
 	) => Promise<
 		Array<{ workspaceId: string; crossProjectTaskSwitcherEntries: RuntimeCrossProjectTaskSwitcherEntry[] }>
 	>;
@@ -501,15 +503,24 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 			}
 			return { recorded };
 		},
-		listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon:
-			async (): Promise<RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse> => {
-				const activityHorizonMs = CROSS_PROJECT_TASK_SWITCHER_EXTENDED_REMAINING_SECTION_ACTIVITY_HORIZON_MS;
-				return {
+		listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon: async (
+			input?: RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest,
+		): Promise<RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse> => {
+			const activityHorizonMs =
+				input?.activityHorizon === "all_time"
+					? null
+					: CROSS_PROJECT_TASK_SWITCHER_EXTENDED_REMAINING_SECTION_ACTIVITY_HORIZON_MS;
+			return {
+				activityHorizonMs,
+				projects: await deps.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon(
 					activityHorizonMs,
-					projects:
-						await deps.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon(activityHorizonMs),
-				};
-			},
+					{
+						workspaceIds: input?.workspaceIds,
+						omitsEntriesWithinBroadcastActivityScope: input?.omitsEntriesWithinBroadcastActivityScope,
+					},
+				),
+			};
+		},
 		readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries: async (
 			input: RuntimeReadTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntriesRequest,
 		): Promise<RuntimeReadTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntriesResponse> => {

@@ -123,8 +123,9 @@ export function buildTaskCardBusinessProps({
 			!isWithheldByPeerTransfer && (isBacklog || (isInProgress && !isShelved)) ? handlers.onStartTask : undefined,
 		onMoveToTrash: !isShelved && isArchivableIntoDone ? handlers.onMoveToTrashTask : undefined,
 		onMoveToValidation: !isShelved && isReview ? handlers.onMoveToValidationTask : undefined,
-		// 手动把 In Progress 卡翻入 Review：卡死/空闲会话拖不进 Review 时的兜底入口。
-		onMoveToReview: !isShelved && isInProgress ? handlers.onMoveToReviewTask : undefined,
+		// 把卡放进 Review：In Progress 卡是交还回合（卡死/空闲会话的兜底入口），Validation 卡是撤回验证这一步。
+		// 由 handler 按来源列分派到对应的服务端动作；拖放退役后 Validation → Review 只剩这个入口。
+		onMoveToReview: !isShelved && (isInProgress || isValidation) ? handlers.onMoveToReviewTask : undefined,
 		onRestoreFromTrash: !isShelved && isTrash ? handlers.onRestoreFromTrashTask : undefined,
 		// 迁移进行中的卡不能删（删了迁移就没有了来源或落点）；已迁出的墓碑卡可以删。
 		onDeleteTask: isTaskCardFencedByPeerInstanceOwnershipTransfer(card) ? undefined : handlers.onDeleteTask,
@@ -137,7 +138,8 @@ export function buildTaskCardBusinessProps({
 		onSetTaskShelvingState: isWithheldByPeerTransfer ? undefined : handlers.onSetTaskShelvingState,
 		isMoveToTrashLoading: isArchivableIntoDone ? (handlers.moveToTrashLoadingById?.[card.id] ?? false) : false,
 		isMoveToValidationLoading: isReview ? (handlers.moveToValidationLoadingById?.[card.id] ?? false) : false,
-		isMoveToReviewLoading: isInProgress ? (handlers.moveToReviewLoadingById?.[card.id] ?? false) : false,
+		isMoveToReviewLoading:
+			isInProgress || isValidation ? (handlers.moveToReviewLoadingById?.[card.id] ?? false) : false,
 		workspacePath,
 		resolveTaskWorkspaceAbsoluteDirectoryPath: handlers.resolveTaskWorkspaceAbsoluteDirectoryPath,
 		defaultAgentId,

@@ -4,6 +4,7 @@ import type { AssertedInterWorkUnitRelation } from "../../src/core/inter-work-un
 import type { RecordedInterWorkUnitRelation } from "../../src/core/inter-work-unit-recorded-relation-projection-contract";
 import type { RelationModelingPreviewResponse } from "../../src/core/work-unit-relation-modeling-api-contract";
 import type { WorkUnitDisplayEntry } from "../../src/core/work-unit-relation-read-api-contract";
+import { fulfillIsolatedRuntimeTrpcRequest, readIsolatedRuntimeTrpcRequest } from "./isolated-runtime-trpc-route";
 
 function displayEntry(
 	taskId: string,
@@ -141,15 +142,9 @@ async function openRelations(page: Page, host = "panel") {
 	);
 	page.on("pageerror", (error) => pageErrors.push(error.message));
 	await page.route("**/api/**", async (route) => {
-		const request = route.request();
-		const url = new URL(request.url());
-		const procedures = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
-		const inputs = JSON.parse(
-			request.method() === "GET" ? (url.searchParams.get("input") ?? "{}") : (request.postData() ?? "{}"),
-		) as Record<string, Record<string, unknown>>;
-		const results = procedures.map((procedure, index) => {
-			const input = inputs[index] ?? {};
-			(request.method() === "POST" ? mutations : reads).push({ procedure, input });
+		const request = readIsolatedRuntimeTrpcRequest(route);
+		const results = request.calls.map(({ procedure, input }) => {
+			(request.method === "POST" ? mutations : reads).push({ procedure, input });
 			let result: unknown = { tasks: [] };
 			if (procedure === "workUnit.getRelationNeighborhoodSummary")
 				result = {
@@ -220,7 +215,7 @@ async function openRelations(page: Page, host = "panel") {
 					taskCardSnapshot: snapshots.get(String(input.taskId)),
 				};
 			}
-			if (request.method() === "POST" && procedure.startsWith("taskCardAction.")) {
+			if (request.method === "POST" && procedure.startsWith("taskCardAction.")) {
 				const snapshot = snapshots.get(String(input.taskId));
 				if (snapshot) {
 					if (procedure === "taskCardAction.updateTaskCardFieldValues")
@@ -245,7 +240,7 @@ async function openRelations(page: Page, host = "panel") {
 				result = { deploymentGroups: [], activeDeploymentId: null };
 			return { result: { data: result } };
 		});
-		await route.fulfill({ json: results });
+		await fulfillIsolatedRuntimeTrpcRequest(route, request.isBatch, results);
 	});
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/isolated-relations-task-preview*", (route) =>

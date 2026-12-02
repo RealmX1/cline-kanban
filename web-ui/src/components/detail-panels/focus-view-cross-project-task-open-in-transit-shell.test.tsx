@@ -6,8 +6,8 @@ import { FocusViewCrossProjectTaskOpenInTransitShell } from "@/components/detail
 
 const viewport = vi.hoisted(() => ({ isMobile: false }));
 vi.mock("@/hooks/use-is-mobile", () => ({ useIsMobile: () => viewport.isMobile }));
-vi.mock("@/components/detail-panels/cross-project-recently-active-task-switcher-panel", () => ({
-	CrossProjectRecentlyActiveTaskSwitcherPanel: () => <div data-testid="mounted-transit-task-list" />,
+vi.mock("@/components/detail-panels/viewing-system-panel", () => ({
+	ViewingSystemPanel: () => <div data-testid="mounted-transit-task-list" />,
 }));
 const host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
 	projects: [],
@@ -64,21 +64,7 @@ it("手机过渡外壳不应用桌面左栏隐藏偏好", () => {
 	renderShell(true);
 	expect(container.querySelector('[data-testid="mounted-transit-task-list"]')!.parentElement!.style.display).toBe("");
 });
-it("从同源项目合成看板打开另一台设备的卡：左栏换成发起时的合成列表，不显示跨项目切换面板", () => {
-	act(() =>
-		root.render(
-			<FocusViewCrossProjectTaskOpenInTransitShell
-				host={host}
-				targetProjectName="目标项目"
-				targetTaskTitle="目标任务"
-				onCancel={() => {}}
-				renderTaskListOverride={(sidebarVisibilityButton) => (
-					<div data-testid="frozen-merged-task-list">{sidebarVisibilityButton ?? "no-button"}</div>
-				)}
-			/>,
-		),
-	);
-	expect(container.querySelector('[data-testid="mounted-transit-task-list"]')).toBeNull();
-	const override = container.querySelector('[data-testid="frozen-merged-task-list"]');
-	expect(override).not.toBeNull();
+it("打开同源组里另一台设备的卡：左栏仍是同一个统一任务视图面板（范围不变，不换成冻结列表）", () => {
+	renderShell(false);
+	expect(container.querySelectorAll('[data-testid="mounted-transit-task-list"]')).toHaveLength(1);
 });

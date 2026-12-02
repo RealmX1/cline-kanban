@@ -1,4 +1,3 @@
-import type { DropResult } from "@hello-pangea/dnd";
 import { act, type Dispatch, type ReactElement, type SetStateAction, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +7,6 @@ import type { UseTaskSessionsResult } from "@/hooks/use-task-sessions";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import type * as BoardStateModule from "@/state/board-state";
 import { moveTaskToColumn } from "@/state/board-state";
-import type { ProgrammaticCardMoveInFlight } from "@/state/drag-rules";
 import {
 	discardAllPendingWebUiBoardMutationInitiatorRecords,
 	readPendingWebUiBoardMutationInitiatorForTaskCardAspect,
@@ -23,7 +21,6 @@ import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 
 const notifyErrorMock = vi.hoisted(() => vi.fn());
 const showAppToastMock = vi.hoisted(() => vi.fn());
-const useProgrammaticCardMovesMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/components/app-toaster", () => ({
 	notifyError: notifyErrorMock,
@@ -128,10 +125,6 @@ function resetTaskCardActionQueryMocksToSucceed(): void {
 		lookedUpTaskId: "task-1",
 	});
 }
-
-vi.mock("@/hooks/use-programmatic-card-moves", () => ({
-	useProgrammaticCardMoves: useProgrammaticCardMovesMock,
-}));
 
 // cf427：启动前等「本页面新建的卡已被 runtime 确认落盘」。缺省放行；个别用例改成落盘失败。
 const waitForNewTaskCardPersistedByRuntimeMock = vi.hoisted(() =>
@@ -266,23 +259,6 @@ const NOOP_FETCH_WORKSPACE_INFO = async (): Promise<null> => null;
 const NOOP_SEND_TASK_INPUT = async (): Promise<{ ok: boolean }> => ({ ok: true });
 const NOOP_RUN_AUTO_REVIEW = async (): Promise<boolean> => false;
 
-// The level-triggered column-mapping effect only needs "unavailable" programmatic moves (so it falls
-// through to the direct moveTaskToColumn path) plus no-op move-to-done actions. Shared by the
-// facet-driven mapping tests below to avoid repeating the full mock objects.
-function mockUnavailableProgrammaticCardMoves(): void {
-	useProgrammaticCardMovesMock.mockReturnValue({
-		handleProgrammaticCardMoveReady: () => {},
-		setRequestMoveTaskToTrashHandler: () => {},
-		tryProgrammaticCardMove: () => "unavailable",
-		consumeProgrammaticCardMove: () => ({}),
-		resolvePendingProgrammaticTrashMove: () => {},
-		waitForProgrammaticCardMoveAvailability: async () => {},
-		resetProgrammaticCardMoves: () => {},
-		requestMoveTaskToTrashWithAnimation: async () => {},
-		programmaticCardMoveCycle: 0,
-	});
-}
-
 interface HookSnapshot {
 	handleAddReviewComments: (taskId: string, text: string) => Promise<void>;
 	handleSendReviewComments: (taskId: string, text: string) => Promise<void>;
@@ -294,7 +270,6 @@ interface HookSnapshot {
 	handleCardSelect: (taskId: string) => void;
 	handleMoveReviewCardToTrash: (taskId: string) => void;
 	handleMoveCardToValidation: (taskId: string) => void;
-	handleDragEnd: (result: DropResult) => void;
 	isMoveToDoneConfirmOpen: boolean;
 	confirmMoveToDone: () => void;
 	taskCommentBeforeMoveIntoDone: ReturnType<typeof useBoardInteractions>["taskCommentBeforeMoveIntoDone"];
@@ -343,7 +318,7 @@ function HookHarness({
 	sendTaskSessionInput = NOOP_SEND_TASK_INPUT,
 	sendTaskChatMessage = NOOP_SEND_TASK_INPUT,
 	initialSessions,
-	captureCacheWarmTaskFocusNavigationAfterValidationMove,
+	captureSameSectionNeighborFocusNavigationAfterValidationMove,
 	onSnapshot,
 	onSessionsControl,
 	currentProjectId = "project-1",
@@ -357,7 +332,7 @@ function HookHarness({
 	sendTaskSessionInput?: UseTaskSessionsResult["sendTaskSessionInput"];
 	sendTaskChatMessage?: UseTaskSessionsResult["sendTaskChatMessage"];
 	initialSessions?: Record<string, RuntimeTaskSessionSummary>;
-	captureCacheWarmTaskFocusNavigationAfterValidationMove?: (taskId: string) => (() => void) | null;
+	captureSameSectionNeighborFocusNavigationAfterValidationMove?: (taskId: string) => (() => void) | null;
 	onSnapshot?: (snapshot: HookSnapshot) => void;
 	onSessionsControl?: (control: {
 		setSessions: Dispatch<SetStateAction<Record<string, RuntimeTaskSessionSummary>>>;
@@ -365,7 +340,6 @@ function HookHarness({
 }): null {
 	const [sessions, setSessions] = useState<Record<string, RuntimeTaskSessionSummary>>(initialSessions ?? {});
 	const [, setSelectedTaskId] = useState<string | null>(selectedTaskId);
-	const [, setIsClearTrashDialogOpen] = useState(false);
 	const [, setIsGitHistoryOpen] = useState(false);
 
 	const actions = useBoardInteractions({
@@ -377,7 +351,6 @@ function HookHarness({
 		selectedTaskId,
 		currentProjectId,
 		setSelectedTaskId: setSelectedTaskIdOverride ?? setSelectedTaskId,
-		setIsClearTrashDialogOpen,
 		setIsGitHistoryOpen,
 		fetchTaskWorkspaceInfo: NOOP_FETCH_WORKSPACE_INFO,
 		sendTaskSessionInput,
@@ -385,7 +358,7 @@ function HookHarness({
 		readyForReviewNotificationsEnabled: false,
 		taskGitActionLoadingByTaskId: {},
 		runAutoReviewGitAction: NOOP_RUN_AUTO_REVIEW,
-		captureCacheWarmTaskFocusNavigationAfterValidationMove,
+		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 	});
 
 	useEffect(() => {
@@ -400,7 +373,6 @@ function HookHarness({
 			handleCardSelect: actions.handleCardSelect,
 			handleMoveReviewCardToTrash: actions.handleMoveReviewCardToTrash,
 			handleMoveCardToValidation: actions.handleMoveCardToValidation,
-			handleDragEnd: actions.handleDragEnd,
 			isMoveToDoneConfirmOpen: actions.isMoveToDoneConfirmOpen,
 			confirmMoveToDone: actions.confirmMoveToDone,
 			taskCommentBeforeMoveIntoDone: actions.taskCommentBeforeMoveIntoDone,
@@ -422,7 +394,6 @@ function HookHarness({
 		actions.handleStartTask,
 		actions.handleMoveReviewCardToTrash,
 		actions.handleMoveCardToValidation,
-		actions.handleDragEnd,
 		actions.isMoveToDoneConfirmOpen,
 		actions.confirmMoveToDone,
 		actions.taskCommentBeforeMoveIntoDone,
@@ -461,7 +432,6 @@ describe("useBoardInteractions", () => {
 		resetTaskCardActionQueryMocksToSucceed();
 		clearAllTaskCardActionCommandsInFlight();
 		resetPendingTaskCardCommandBoardOverlayStore();
-		useProgrammaticCardMovesMock.mockReset();
 		previousActEnvironment = (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean })
 			.IS_REACT_ACT_ENVIRONMENT;
 		(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -488,7 +458,7 @@ describe("useBoardInteractions", () => {
 	async function renderMoveToValidationHarness(
 		board: BoardData,
 		initialSelectedTaskId: string | null,
-		captureCacheWarmTaskFocusNavigationAfterValidationMove?: (taskId: string) => (() => void) | null,
+		captureSameSectionNeighborFocusNavigationAfterValidationMove?: (taskId: string) => (() => void) | null,
 		currentProjectId?: string,
 	) {
 		let currentBoard = board;
@@ -502,8 +472,6 @@ describe("useBoardInteractions", () => {
 				typeof nextSelectedTaskId === "function" ? nextSelectedTaskId(selectedTaskId) : nextSelectedTaskId;
 		});
 
-		mockUnavailableProgrammaticCardMoves();
-
 		await act(async () => {
 			root.render(
 				<HookHarness
@@ -512,8 +480,8 @@ describe("useBoardInteractions", () => {
 					setBoard={setBoard}
 					selectedTaskId={initialSelectedTaskId}
 					setSelectedTaskIdOverride={setSelectedTaskId}
-					captureCacheWarmTaskFocusNavigationAfterValidationMove={
-						captureCacheWarmTaskFocusNavigationAfterValidationMove
+					captureSameSectionNeighborFocusNavigationAfterValidationMove={
+						captureSameSectionNeighborFocusNavigationAfterValidationMove
 					}
 					onSnapshot={(snapshot) => {
 						latestSnapshot = snapshot;
@@ -539,7 +507,6 @@ describe("useBoardInteractions", () => {
 	}
 
 	it("仅填入保持草稿，显式发送经过统一消息出口", async () => {
-		mockUnavailableProgrammaticCardMoves();
 		const sendTaskSessionInput = vi
 			.fn<UseTaskSessionsResult["sendTaskSessionInput"]>()
 			.mockResolvedValue({ ok: true });
@@ -579,7 +546,6 @@ describe("useBoardInteractions", () => {
 	});
 
 	it("回调身份跨 board/session 更新稳定，旧回调仍读取最新卡片及会话", async () => {
-		mockUnavailableProgrammaticCardMoves();
 		const setBoard = vi.fn();
 		let snapshot: HookSnapshot | null = null;
 		let updateSessions: Dispatch<SetStateAction<Record<string, RuntimeTaskSessionSummary>>> | undefined;
@@ -606,7 +572,6 @@ describe("useBoardInteractions", () => {
 		act(() => updateSessions?.({ unrelated: createRunningSession("unrelated") }));
 		for (const key of [
 			"handleStartTask",
-			"handleDragEnd",
 			"handleCardSelect",
 			"handleOpenDeleteTask",
 			"handleMoveReviewCardToTrash",
@@ -621,7 +586,6 @@ describe("useBoardInteractions", () => {
 
 	it("does not send the start command when the new card could not be saved by the runtime (cf427)", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
-		mockUnavailableProgrammaticCardMoves();
 		waitForNewTaskCardPersistedByRuntimeMock.mockResolvedValueOnce({ ok: false, message: "runtime unreachable" });
 		const board = createBoardWithTaskInColumn("task-1", "in_progress");
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>();
@@ -654,7 +618,6 @@ describe("useBoardInteractions", () => {
 
 	it("retries an In Progress task in place through the start command when no session was created", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
-		mockUnavailableProgrammaticCardMoves();
 		const board = createBoardWithTaskInColumn("task-1", "in_progress");
 		let currentBoard = board;
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
@@ -689,7 +652,6 @@ describe("useBoardInteractions", () => {
 		// 终端面板一挂上，运行时就会回一份占位 summary（idle、agent/pid/startedAt 全空）。启动前段失败
 		// （例如建 worktree 时锁等待超时）后 sessions 里留下的就是它——此前它被当成「已有会话」，卡片再也点不起来。
 		let latestSnapshot: HookSnapshot | null = null;
-		mockUnavailableProgrammaticCardMoves();
 		const board = createBoardWithTaskInColumn("task-1", "in_progress");
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>();
 		const neverStartedPlaceholderSummary = {
@@ -733,7 +695,6 @@ describe("useBoardInteractions", () => {
 		// 硬中断 / 运行时重启后 summary 也会退化成占位形状。卡片记着启动成功过的，就不能以原 prompt 再起一段
 		// 新对话（会丢掉本可续跑的旧对话）——那属于续跑路径。
 		let latestSnapshot: HookSnapshot | null = null;
-		mockUnavailableProgrammaticCardMoves();
 		const board = createBoardWithTaskInColumn("task-1", "in_progress");
 		const launchedCard = board.columns.find((column) => column.id === "in_progress")?.cards[0];
 		if (launchedCard) {
@@ -779,7 +740,6 @@ describe("useBoardInteractions", () => {
 
 	it("marks the start request in flight while the start command runs and clears it when the start fails", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
-		mockUnavailableProgrammaticCardMoves();
 		const board = createBoardWithTaskInColumn("task-1", "in_progress");
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>();
 		const observedPhases: Array<string | null> = [];
@@ -830,18 +790,6 @@ describe("useBoardInteractions", () => {
 	it("permanently deletes one task from any column without clearing the rest of the board", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
 		let latestBoard: BoardData | null = null;
-
-		useProgrammaticCardMovesMock.mockReturnValue({
-			handleProgrammaticCardMoveReady: () => {},
-			setRequestMoveTaskToTrashHandler: () => {},
-			tryProgrammaticCardMove: () => "unavailable",
-			consumeProgrammaticCardMove: () => ({}),
-			resolvePendingProgrammaticTrashMove: () => {},
-			waitForProgrammaticCardMoveAvailability: async () => {},
-			resetProgrammaticCardMoves: () => {},
-			requestMoveTaskToTrashWithAnimation: async () => {},
-			programmaticCardMoveCycle: 0,
-		});
 
 		const initialBoard = createBoard();
 		initialBoard.columns[3] = {
@@ -915,18 +863,6 @@ describe("useBoardInteractions", () => {
 
 	it("启动前复核走运行时，等待响应期间不乐观移出 Backlog", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
-		const tryProgrammaticCardMove = vi.fn(() => "unavailable" as const);
-		useProgrammaticCardMovesMock.mockReturnValue({
-			handleProgrammaticCardMoveReady: () => {},
-			setRequestMoveTaskToTrashHandler: () => {},
-			tryProgrammaticCardMove,
-			consumeProgrammaticCardMove: () => ({}),
-			resolvePendingProgrammaticTrashMove: () => {},
-			waitForProgrammaticCardMoveAvailability: async () => {},
-			resetProgrammaticCardMoves: () => {},
-			requestMoveTaskToTrashWithAnimation: async () => {},
-			programmaticCardMoveCycle: 0,
-		});
 		let releaseReview: (() => void) | undefined;
 		taskCardActionQueryMocks.startTaskCardAgentSessionMovingItIntoInProgressInWorkspace.mockImplementation(
 			async () => {
@@ -965,7 +901,6 @@ describe("useBoardInteractions", () => {
 			"project-1",
 			expect.objectContaining({ taskId: "task-1" }),
 		);
-		expect(tryProgrammaticCardMove).not.toHaveBeenCalled();
 		expect(
 			readPendingTaskCardCommandBoardOverlayEntries("project-1").some(
 				(entry) =>
@@ -977,13 +912,11 @@ describe("useBoardInteractions", () => {
 			releaseReview?.();
 			await Promise.resolve();
 		});
-		expect(tryProgrammaticCardMove).not.toHaveBeenCalled();
 		expect(board.columns.find((column) => column.id === "backlog")?.cards.map((card) => card.id)).toContain("task-1");
 	});
 
 	it("starts backlog tasks immediately from detail view without waiting for card height to settle", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
-		const tryProgrammaticCardMove = vi.fn(() => "unavailable" as const);
 		let measurementCount = 0;
 		const boardElement = document.createElement("section");
 		boardElement.className = "kb-board";
@@ -998,18 +931,6 @@ describe("useBoardInteractions", () => {
 		});
 		boardElement.appendChild(taskElement);
 		document.body.appendChild(boardElement);
-
-		useProgrammaticCardMovesMock.mockReturnValue({
-			handleProgrammaticCardMoveReady: () => {},
-			setRequestMoveTaskToTrashHandler: () => {},
-			tryProgrammaticCardMove,
-			consumeProgrammaticCardMove: () => ({}),
-			resolvePendingProgrammaticTrashMove: () => {},
-			waitForProgrammaticCardMoveAvailability: async () => {},
-			resetProgrammaticCardMoves: () => {},
-			requestMoveTaskToTrashWithAnimation: async () => {},
-			programmaticCardMoveCycle: 0,
-		});
 
 		const board = createBoard();
 		let currentBoard = board;
@@ -1038,7 +959,6 @@ describe("useBoardInteractions", () => {
 			latestSnapshot!.handleStartTask("task-1");
 		});
 
-		expect(tryProgrammaticCardMove).not.toHaveBeenCalled();
 		expect(measurementCount).toBe(0);
 		// 移列在服务端，浏览器只叠 overlay（卡插到 In Progress 列顶），不改会被保存的 board。
 		expect(currentBoard).toBe(board);
@@ -1051,18 +971,6 @@ describe("useBoardInteractions", () => {
 
 	it("shows a warning toast when restoring a trashed task with a saved patch warning", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
-
-		useProgrammaticCardMovesMock.mockReturnValue({
-			handleProgrammaticCardMoveReady: () => {},
-			setRequestMoveTaskToTrashHandler: () => {},
-			tryProgrammaticCardMove: () => "unavailable",
-			consumeProgrammaticCardMove: () => ({}),
-			resolvePendingProgrammaticTrashMove: () => {},
-			waitForProgrammaticCardMoveAvailability: async () => {},
-			resetProgrammaticCardMoves: () => {},
-			requestMoveTaskToTrashWithAnimation: async () => {},
-			programmaticCardMoveCycle: 0,
-		});
 
 		const trashTask = createTask("task-trash", "Trash task", 2);
 		const board: BoardData = {
@@ -1124,7 +1032,6 @@ describe("useBoardInteractions", () => {
 	// 恢复失败时服务端把卡移回 Done：动作后快照与 overlay 的期望（在 Review）不符，overlay 立即撤掉，不盖住真相。
 	it("drops the restore overlay right away when the runtime moved the card back into Done", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
-		mockUnavailableProgrammaticCardMoves();
 		const board: BoardData = {
 			columns: [
 				{ id: "backlog", title: "Backlog", cards: [] },
@@ -1167,18 +1074,6 @@ describe("useBoardInteractions", () => {
 	it("选中 Done 任务时打开详情，不恢复会话或移列", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
 
-		useProgrammaticCardMovesMock.mockReturnValue({
-			handleProgrammaticCardMoveReady: () => {},
-			setRequestMoveTaskToTrashHandler: () => {},
-			tryProgrammaticCardMove: () => "unavailable",
-			consumeProgrammaticCardMove: () => ({}),
-			resolvePendingProgrammaticTrashMove: () => {},
-			waitForProgrammaticCardMoveAvailability: async () => {},
-			resetProgrammaticCardMoves: () => {},
-			requestMoveTaskToTrashWithAnimation: async () => {},
-			programmaticCardMoveCycle: 0,
-		});
-
 		const trashTask = createTask("task-trash", "Trash task", 2);
 		const board: BoardData = {
 			columns: [
@@ -1217,9 +1112,9 @@ describe("useBoardInteractions", () => {
 		).not.toHaveBeenCalled();
 	});
 
-	it("按 Cache warm 导航上下文接续，不选 Review 列中属于 Recent 的邻项", async () => {
-		const openNextCacheWarmTask = vi.fn();
-		const captureNavigation = vi.fn(() => openNextCacheWarmTask);
+	it("按同分区邻项导航上下文接续，不另选 Review 列里的邻卡", async () => {
+		const openSameSectionNeighborTask = vi.fn();
+		const captureNavigation = vi.fn(() => openSameSectionNeighborTask);
 		const harness = await renderMoveToValidationHarness(
 			createBoardWithReviewTaskIds(["warm-current", "recent-first"]),
 			"warm-current",
@@ -1227,27 +1122,27 @@ describe("useBoardInteractions", () => {
 		);
 		await act(async () => harness.requireSnapshot().handleMoveCardToValidation("warm-current"));
 		expect(captureNavigation).toHaveBeenCalledWith("warm-current");
-		expect(openNextCacheWarmTask).toHaveBeenCalledOnce();
+		expect(openSameSectionNeighborTask).toHaveBeenCalledOnce();
 		expect(harness.getSelectedTaskId()).toBe("warm-current");
 	});
 
-	it("Cache warm 移列失败时不切换焦点", async () => {
-		const openNextCacheWarmTask = vi.fn();
+	it("同分区接续：移列失败时不切换焦点", async () => {
+		const openSameSectionNeighborTask = vi.fn();
 		taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace.mockRejectedValueOnce(
 			new Error("移列失败"),
 		);
 		const harness = await renderMoveToValidationHarness(
 			createBoardWithReviewTaskIds(["warm-current", "recent-first"]),
 			"warm-current",
-			() => openNextCacheWarmTask,
+			() => openSameSectionNeighborTask,
 		);
 		await act(async () => harness.requireSnapshot().handleMoveCardToValidation("warm-current"));
-		expect(openNextCacheWarmTask).not.toHaveBeenCalled();
+		expect(openSameSectionNeighborTask).not.toHaveBeenCalled();
 		expect(harness.getSelectedTaskId()).toBe("warm-current");
 	});
 
-	it("Cache warm 等移列成功才接续，重复点击被在途闸拒绝时不提前导航", async () => {
-		const openNextCacheWarmTask = vi.fn();
+	it("同分区接续等移列成功才执行，重复点击被在途闸拒绝时不提前导航", async () => {
+		const openSameSectionNeighborTask = vi.fn();
 		let completeMove = () => {};
 		taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace.mockImplementationOnce(
 			() =>
@@ -1261,59 +1156,37 @@ describe("useBoardInteractions", () => {
 		const harness = await renderMoveToValidationHarness(
 			createBoardWithReviewTaskIds(["warm-current", "recent-first"]),
 			"warm-current",
-			() => openNextCacheWarmTask,
+			() => openSameSectionNeighborTask,
 		);
 		await act(async () => {
 			harness.requireSnapshot().handleMoveCardToValidation("warm-current");
 			harness.requireSnapshot().handleMoveCardToValidation("warm-current");
 		});
-		expect(openNextCacheWarmTask).not.toHaveBeenCalled();
+		expect(openSameSectionNeighborTask).not.toHaveBeenCalled();
 		expect(harness.getSelectedTaskId()).toBe("warm-current");
 		expect(
 			taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
 		).toHaveBeenCalledOnce();
 		await act(async () => completeMove());
-		expect(openNextCacheWarmTask).toHaveBeenCalledOnce();
+		expect(openSameSectionNeighborTask).toHaveBeenCalledOnce();
 	});
 
-	it("服务端未实际移入 Validation 时不执行 Cache warm 接续", async () => {
-		const openNextCacheWarmTask = vi.fn();
+	it("服务端未实际移入 Validation 时不执行同分区接续", async () => {
+		const openSameSectionNeighborTask = vi.fn();
 		taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace.mockResolvedValueOnce(
 			{ taskCardSnapshotAfterAction: makeTaskCardSnapshotAfterAction("warm-current", "review") },
 		);
 		const harness = await renderMoveToValidationHarness(
 			createBoardWithReviewTaskIds(["warm-current", "recent-first"]),
 			"warm-current",
-			() => openNextCacheWarmTask,
+			() => openSameSectionNeighborTask,
 		);
 		await act(async () => harness.requireSnapshot().handleMoveCardToValidation("warm-current"));
-		expect(openNextCacheWarmTask).not.toHaveBeenCalled();
+		expect(openSameSectionNeighborTask).not.toHaveBeenCalled();
 		expect(harness.getSelectedTaskId()).toBe("warm-current");
 	});
 
-	it("Review 拖入 Validation 复用 Cache warm 接续，不选择 Recent 邻项", async () => {
-		const openNextCacheWarmTask = vi.fn();
-		const harness = await renderMoveToValidationHarness(
-			createBoardWithReviewTaskIds(["warm-current", "recent-first"]),
-			"warm-current",
-			() => openNextCacheWarmTask,
-		);
-		await act(async () =>
-			harness.requireSnapshot().handleDragEnd({
-				draggableId: "warm-current",
-				source: { droppableId: "review", index: 0 },
-				destination: { droppableId: "validation", index: 0 },
-				reason: "DROP",
-				mode: "FLUID",
-				type: "DEFAULT",
-				combine: null,
-			}),
-		);
-		expect(openNextCacheWarmTask).toHaveBeenCalledOnce();
-		expect(harness.getSelectedTaskId()).toBe("warm-current");
-	});
-
-	it("moves focus to the following review task when the selected review task moves to validation", async () => {
+	it("没有同分区接续时焦点留在被移动的卡上，不再回退到 Review 列的邻卡", async () => {
 		const harness = await renderMoveToValidationHarness(
 			createBoardWithReviewTaskIds(["review-1", "review-2", "review-3"]),
 			"review-2",
@@ -1323,7 +1196,7 @@ describe("useBoardInteractions", () => {
 			harness.requireSnapshot().handleMoveCardToValidation("review-2");
 		});
 
-		// 移列走服务端命令（overlay 立刻显示），焦点照旧挪到下一张 review 卡。
+		// 移列走服务端命令（overlay 立刻显示）。
 		expect(
 			taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
 		).toHaveBeenCalledWith("project-1", {
@@ -1331,30 +1204,22 @@ describe("useBoardInteractions", () => {
 			targetBoardColumnId: "validation",
 			boardMutationInitiator: "web_ui_user_gesture",
 		});
-		expect(harness.getSelectedTaskId()).toBe("review-3");
+		expect(harness.getSelectedTaskId()).toBe("review-2");
 	});
 
-	it("moves focus to the previous review task when the selected last review task moves to validation", async () => {
+	it("In Progress 移入 Validation 同样按同分区邻项接续（不限 Review 来源）", async () => {
+		const openSameSectionNeighborTask = vi.fn();
+		const captureNavigation = vi.fn(() => openSameSectionNeighborTask);
 		const harness = await renderMoveToValidationHarness(
-			createBoardWithReviewTaskIds(["review-1", "review-2"]),
-			"review-2",
+			createBoardWithReviewTaskIds([], { in_progress: [createTask("in-progress-1", "In-progress task", 1)] }),
+			"in-progress-1",
+			captureNavigation,
 		);
 
-		await act(async () => {
-			harness.requireSnapshot().handleMoveCardToValidation("review-2");
-		});
+		await act(async () => harness.requireSnapshot().handleMoveCardToValidation("in-progress-1"));
 
-		expect(harness.getSelectedTaskId()).toBe("review-1");
-	});
-
-	it("keeps focus on the moved validation task when review has no remaining tasks", async () => {
-		const harness = await renderMoveToValidationHarness(createBoardWithReviewTaskIds(["review-1"]), "review-1");
-
-		await act(async () => {
-			harness.requireSnapshot().handleMoveCardToValidation("review-1");
-		});
-
-		expect(harness.getSelectedTaskId()).toBe("review-1");
+		expect(captureNavigation).toHaveBeenCalledWith("in-progress-1");
+		expect(openSameSectionNeighborTask).toHaveBeenCalledOnce();
 	});
 
 	it("does not steal focus when a non-selected review task moves to validation", async () => {
@@ -1370,145 +1235,28 @@ describe("useBoardInteractions", () => {
 		expect(harness.getSelectedTaskId()).toBe("review-1");
 	});
 
-	it("moves focus to the following review task when the selected review task is dragged to validation", async () => {
-		const harness = await renderMoveToValidationHarness(
-			createBoardWithReviewTaskIds(["review-1", "review-2"]),
-			"review-1",
-		);
-		const reviewToValidationDropResult: DropResult = {
-			draggableId: "review-1",
-			type: "CARD",
-			source: { droppableId: "review", index: 0 },
-			destination: { droppableId: "validation", index: 0 },
-			mode: "SNAP",
-			reason: "DROP",
-			combine: null,
-		};
-
-		await act(async () => {
-			harness.requireSnapshot().handleDragEnd(reviewToValidationDropResult);
-		});
-
-		expect(
-			taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
-		).toHaveBeenCalledWith("project-1", {
-			taskId: "review-1",
-			targetBoardColumnId: "validation",
-			insertAtIndexWithinTargetBoardColumn: 0,
-			boardMutationInitiator: "web_ui_user_gesture",
-		});
-		expect(harness.getSelectedTaskId()).toBe("review-2");
-	});
-
-	// 拖进 Done / 从 Done 拖回 Review 的落点必须随命令发给服务端，否则广播回灌后卡片跳回列顶。
-	it("sends the drop index to the runtime when a card is dragged into Done or dragged from Done back to Review", async () => {
+	// Done 里的「恢复」按钮让卡回到 Review 列顶：落点随命令发给服务端，否则广播回灌后卡片位置跳动。
+	it("restoring a task from Done sends the Review top index to the runtime", async () => {
 		const harness = await renderMoveToValidationHarness(
 			createBoardWithReviewTaskIds(["review-1", "review-2"], {
-				trash: [
-					createTask("done-1", "Done task 1", 3),
-					createTask("done-2", "Done task 2", 4),
-					createTask("done-3", "Done task 3", 5),
-				],
+				trash: [createTask("done-1", "Done task 1", 3)],
 			}),
 			null,
 		);
-		const reviewIntoDoneDropResult: DropResult = {
-			draggableId: "review-2",
-			type: "CARD",
-			source: { droppableId: "review", index: 1 },
-			destination: { droppableId: "trash", index: 1 },
-			mode: "FLUID",
-			reason: "DROP",
-			combine: null,
-		};
-		const doneBackIntoReviewDropResult: DropResult = {
-			draggableId: "done-3",
-			type: "CARD",
-			source: { droppableId: "trash", index: 2 },
-			destination: { droppableId: "review", index: 1 },
-			mode: "FLUID",
-			reason: "DROP",
-			combine: null,
-		};
 
 		await act(async () => {
-			harness.requireSnapshot().handleDragEnd(reviewIntoDoneDropResult);
-			harness.requireSnapshot().handleDragEnd(doneBackIntoReviewDropResult);
+			harness.requireSnapshot().handleRestoreTaskFromTrash("done-1");
 			for (let i = 0; i < 10; i++) {
 				await Promise.resolve();
 			}
 		});
-		await submitExplicitClosureResult(harness.requireSnapshot());
-		await act(async () => harness.requireSnapshot().confirmMoveToDone());
 
-		expect(
-			taskCardActionQueryMocks.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeInWorkspace,
-		).toHaveBeenCalledWith(
-			"project-1",
-			expect.objectContaining({ taskId: "review-2", insertAtIndexWithinDoneBoardColumn: 1 }),
-		);
 		expect(
 			taskCardActionQueryMocks.restoreTaskCardFromDoneIntoReviewResumingAgentSessionInWorkspace,
 		).toHaveBeenCalledWith(
 			"project-1",
-			expect.objectContaining({ taskId: "done-3", insertAtIndexWithinReviewBoardColumn: 1 }),
+			expect.objectContaining({ taskId: "done-1", insertAtIndexWithinReviewBoardColumn: 0 }),
 		);
-	});
-
-	it("当前项目在其他设备上时，列内重排走那台设备的移列命令（同列 + 落点），不改浏览器里的 board", async () => {
-		const reorderWithinReview: DropResult = {
-			draggableId: "review-1",
-			type: "CARD",
-			source: { droppableId: "review", index: 0 },
-			destination: { droppableId: "review", index: 1 },
-			mode: "FLUID",
-			reason: "DROP",
-			combine: null,
-		};
-		const remote = await renderMoveToValidationHarness(
-			createBoardWithReviewTaskIds(["review-1", "review-2"]),
-			null,
-			undefined,
-			"m2m2m2m2m2m2~project-1",
-		);
-		await act(async () => {
-			remote.requireSnapshot().handleDragEnd(reorderWithinReview);
-			await Promise.resolve();
-		});
-		expect(
-			taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
-		).toHaveBeenCalledWith(
-			"m2m2m2m2m2m2~project-1",
-			expect.objectContaining({
-				taskId: "review-1",
-				targetBoardColumnId: "review",
-				insertAtIndexWithinTargetBoardColumn: 1,
-				// 与其他按卡命令一样核对卡的代次，被同号新卡取代时所属实例拒绝。
-				expectedTaskIncarnationCreatedAtEpochMs: expect.any(Number),
-			}),
-		);
-		expect(
-			remote
-				.getCurrentBoard()
-				.columns.find((column) => column.id === "review")
-				?.cards.map((card) => card.id),
-		).toEqual(["review-1", "review-2"]);
-
-		taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace.mockClear();
-		const local = await renderMoveToValidationHarness(createBoardWithReviewTaskIds(["review-1", "review-2"]), null);
-		await act(async () => {
-			local.requireSnapshot().handleDragEnd(reorderWithinReview);
-			await Promise.resolve();
-		});
-		expect(
-			taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
-		).not.toHaveBeenCalled();
-		expect(
-			local
-				.getCurrentBoard()
-				.columns.find((column) => column.id === "review")
-				?.cards.map((card) => card.id),
-		).toEqual(["review-2", "review-1"]);
 	});
 
 	it("keeps focus on an in-progress task when that task moves to validation", async () => {
@@ -1527,18 +1275,6 @@ describe("useBoardInteractions", () => {
 
 	it("keeps an idle (output-quiet) running task in Validation instead of bouncing it", async () => {
 		let currentBoard = createBoardWithValidationTask("task-idle");
-
-		useProgrammaticCardMovesMock.mockReturnValue({
-			handleProgrammaticCardMoveReady: () => {},
-			setRequestMoveTaskToTrashHandler: () => {},
-			tryProgrammaticCardMove: () => "unavailable",
-			consumeProgrammaticCardMove: () => ({}),
-			resolvePendingProgrammaticTrashMove: () => {},
-			waitForProgrammaticCardMoveAvailability: async () => {},
-			resetProgrammaticCardMoves: () => {},
-			requestMoveTaskToTrashWithAnimation: async () => {},
-			programmaticCardMoveCycle: 0,
-		});
 
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
 			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
@@ -1564,7 +1300,6 @@ describe("useBoardInteractions", () => {
 	it.each(["accepted_user_input", "agent_output"] as const)(
 		"用户手动移入Validation后，旧%s活动不重复弹回",
 		async (activityKind) => {
-			mockUnavailableProgrammaticCardMoves();
 			const nowMs = Date.now();
 			let currentBoard = createBoardWithValidationTask("manually-validated");
 			currentBoard.columns.find((column) => column.id === "validation")!.cards[0]!.updatedAt = nowMs;
@@ -1597,18 +1332,6 @@ describe("useBoardInteractions", () => {
 	it("bounces an actively-producing running task out of Validation back to In Progress", async () => {
 		let currentBoard = createBoardWithValidationTask("task-active");
 
-		useProgrammaticCardMovesMock.mockReturnValue({
-			handleProgrammaticCardMoveReady: () => {},
-			setRequestMoveTaskToTrashHandler: () => {},
-			tryProgrammaticCardMove: () => "unavailable",
-			consumeProgrammaticCardMove: () => ({}),
-			resolvePendingProgrammaticTrashMove: () => {},
-			waitForProgrammaticCardMoveAvailability: async () => {},
-			resetProgrammaticCardMoves: () => {},
-			requestMoveTaskToTrashWithAnimation: async () => {},
-			programmaticCardMoveCycle: 0,
-		});
-
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
 			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
 		});
@@ -1640,18 +1363,6 @@ describe("useBoardInteractions", () => {
 	it("keeps a spinner-only running task (fresh lastOutputAt, stale lastSubstantiveOutputAt) in Validation", async () => {
 		let currentBoard = createBoardWithValidationTask("task-spinner");
 
-		useProgrammaticCardMovesMock.mockReturnValue({
-			handleProgrammaticCardMoveReady: () => {},
-			setRequestMoveTaskToTrashHandler: () => {},
-			tryProgrammaticCardMove: () => "unavailable",
-			consumeProgrammaticCardMove: () => ({}),
-			resolvePendingProgrammaticTrashMove: () => {},
-			waitForProgrammaticCardMoveAvailability: async () => {},
-			resetProgrammaticCardMoves: () => {},
-			requestMoveTaskToTrashWithAnimation: async () => {},
-			programmaticCardMoveCycle: 0,
-		});
-
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
 			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
 		});
@@ -1678,7 +1389,6 @@ describe("useBoardInteractions", () => {
 	// 永久锁的动因；补 offset 后它们留在 Review，仅真在产出时才打回。镜像上方两个 Validation 用例。
 	it("keeps an idle (output-quiet) agent-turn task in Review instead of bouncing it", async () => {
 		let currentBoard = createBoardWithTaskInColumn("task-idle-review", "review");
-		mockUnavailableProgrammaticCardMoves();
 
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
 			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
@@ -1703,7 +1413,6 @@ describe("useBoardInteractions", () => {
 
 	it("bounces an actively-producing agent-turn task out of Review back to In Progress", async () => {
 		let currentBoard = createBoardWithTaskInColumn("task-active-review", "review");
-		mockUnavailableProgrammaticCardMoves();
 
 		const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
 			currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
@@ -1734,20 +1443,6 @@ describe("useBoardInteractions", () => {
 	it.each(["review", "validation"] as const)(
 		"%s 结案均先选择结果，Review 再确认跳过 Validation",
 		async (sourceColumnId) => {
-			const requestMoveTaskToTrashWithAnimation = vi.fn(async () => {});
-
-			useProgrammaticCardMovesMock.mockReturnValue({
-				handleProgrammaticCardMoveReady: () => {},
-				setRequestMoveTaskToTrashHandler: () => {},
-				tryProgrammaticCardMove: () => "unavailable",
-				consumeProgrammaticCardMove: () => ({}),
-				resolvePendingProgrammaticTrashMove: () => {},
-				waitForProgrammaticCardMoveAvailability: async () => {},
-				resetProgrammaticCardMoves: () => {},
-				requestMoveTaskToTrashWithAnimation,
-				programmaticCardMoveCycle: 0,
-			});
-
 			const board: BoardData = {
 				columns: [
 					{ id: "backlog", title: "Backlog", cards: [] },
@@ -1781,7 +1476,9 @@ describe("useBoardInteractions", () => {
 			const taskId = sourceColumnId === "review" ? "task-review" : "task-val";
 			await act(async () => requireSnapshot().handleMoveReviewCardToTrash(taskId));
 			expect(requireSnapshot().taskCommentBeforeMoveIntoDone.request?.taskId).toBe(taskId);
-			expect(requestMoveTaskToTrashWithAnimation).not.toHaveBeenCalled();
+			expect(
+				taskCardActionQueryMocks.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeInWorkspace,
+			).not.toHaveBeenCalled();
 			await submitExplicitClosureResult(requireSnapshot());
 			if (sourceColumnId === "review") {
 				expect(requireSnapshot().isMoveToDoneConfirmOpen).toBe(true);
@@ -1799,7 +1496,6 @@ describe("useBoardInteractions", () => {
 					}),
 				}),
 			);
-			expect(requestMoveTaskToTrashWithAnimation).not.toHaveBeenCalled();
 		},
 	);
 
@@ -1812,7 +1508,6 @@ describe("useBoardInteractions", () => {
 			setBoard: Dispatch<SetStateAction<BoardData>>,
 			sessions: Record<string, RuntimeTaskSessionSummary>,
 		): Promise<void> => {
-			mockUnavailableProgrammaticCardMoves();
 			await act(async () => {
 				root.render(<HookHarness board={board} setBoard={setBoard} initialSessions={sessions} />);
 			});
@@ -1903,7 +1598,7 @@ describe("useBoardInteractions", () => {
 	// B5：Rule A 自动流转的 summary 引用短路。summary 引用跨 tick 稳定（runtime-state-hub merge
 	// 只替换改动 key），未变引用且 board 未变的 summary 必须整体跳过——连 getTaskColumnId 全板
 	// 扫描都不发生；被阻塞 / 动画接管的程序性移列不得被记录为已见，保留下一 tick 的重试；
-	// board 发生外部写入（用户拖拽）时必须放开全量重估，保短路前的 level-triggered 语义。
+	// board 发生外部写入（如广播回灌、其他入口改列）时必须放开全量重估，保短路前的 level-triggered 语义。
 	// 注意：mount 后 resetBoardInteractionsState（currentProjectId effect）会清空前帧记录，
 	// 所以每个用例先跑一帧「暖帧」重建 previous 帧，再在下一帧断言短路行为。
 	describe("Rule A 引用短路（B5）", () => {
@@ -1933,7 +1628,6 @@ describe("useBoardInteractions", () => {
 		};
 
 		it("未变引用的 summary 不触发任何移列/状态写入（连 getTaskColumnId 扫描都跳过）", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			let currentBoard = createBoardWithReviewTaskIds([], {
 				in_progress: [createTask("task-stay", "Stay task", 1), createTask("task-mover", "Mover task", 2)],
 			});
@@ -2000,63 +1694,7 @@ describe("useBoardInteractions", () => {
 			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-mover"]);
 		});
 
-		it("程序性移列被 blocked 的 task 不记录为已见，下一 tick 用同一引用照常重试", async () => {
-			const tryProgrammaticCardMoveMock = vi.fn(() => "blocked" as const);
-			useProgrammaticCardMovesMock.mockReturnValue({
-				handleProgrammaticCardMoveReady: () => {},
-				setRequestMoveTaskToTrashHandler: () => {},
-				tryProgrammaticCardMove: tryProgrammaticCardMoveMock,
-				consumeProgrammaticCardMove: () => ({}),
-				resolvePendingProgrammaticTrashMove: () => {},
-				waitForProgrammaticCardMoveAvailability: async () => {},
-				resetProgrammaticCardMoves: () => {},
-				requestMoveTaskToTrashWithAnimation: async () => {},
-				programmaticCardMoveCycle: 0,
-			});
-			let currentBoard = createBoardWithTaskInColumn("task-blocked", "review");
-			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
-				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
-			});
-			let sessionsControl: SessionsControl | null = null;
-			// Review 列 + 活跃产出的 agent 回合：每帧处理都会尝试打回 In Progress。
-			const blockedSummary = createRunningSession("task-blocked", {
-				lastOutputAt: Date.now(),
-				lastSubstantiveOutputAt: Date.now(),
-				lastEffectiveAgentConversationActivityObservation: {
-					observedAtMs: Date.now(),
-					evidenceKind: "persisted_agent_transcript",
-					activityKind: "agent_output",
-				},
-			});
-			await renderHarness(currentBoard, setBoard, { "task-blocked": blockedSummary }, (control) => {
-				sessionsControl = control;
-			});
-
-			// 暖帧：尝试打回被 blocked，板面不动；该 task 不得被记录为已见。
-			await act(async () => {
-				sessionsControl?.setSessions((current) => ({ ...current }));
-			});
-			expect(tryProgrammaticCardMoveMock).toHaveBeenCalledWith("task-blocked", "review", "in_progress", {
-				skipKickoff: true,
-				boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
-			});
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-blocked"]);
-
-			// 被断言帧：同一 summary 引用、board 未变。若 blocked 时被错误记录为已见，
-			// 引用短路会把这帧的重试吃掉（tryProgrammaticCardMove 不再被调用）。
-			tryProgrammaticCardMoveMock.mockClear();
-			await act(async () => {
-				sessionsControl?.setSessions((current) => ({ ...current }));
-			});
-			expect(tryProgrammaticCardMoveMock).toHaveBeenCalledWith("task-blocked", "review", "in_progress", {
-				skipKickoff: true,
-				boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
-			});
-			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-blocked"]);
-		});
-
-		it("board 被外部写入（用户拖拽）后，未变引用的 summary 仍被全量重估", async () => {
-			mockUnavailableProgrammaticCardMoves();
+		it("board 被外部写入后，未变引用的 summary 仍被全量重估", async () => {
 			let currentBoard = createBoardWithTaskInColumn("task-drag", "review");
 			const setBoard = vi.fn<Dispatch<SetStateAction<BoardData>>>((nextBoard) => {
 				currentBoard = typeof nextBoard === "function" ? nextBoard(currentBoard) : nextBoard;
@@ -2079,7 +1717,7 @@ describe("useBoardInteractions", () => {
 			});
 			expect(cardIdsIn(currentBoard, "review")).toEqual(["task-drag"]);
 
-			// 模拟用户拖拽：不经 sessions 变化，直接把卡从 Review 拖回 In Progress。
+			// 模拟外部写入：不经 sessions 变化，直接把卡从 Review 移回 In Progress。
 			await act(async () => {
 				setBoard((current) => moveTaskToColumn(current, "task-drag", "in_progress", { insertAtTop: true }).board);
 			});
@@ -2105,7 +1743,6 @@ describe("useBoardInteractions", () => {
 			(board?.columns.find((column) => column.id === columnId)?.cards ?? []).map((card) => card.id);
 
 		it("in_progress 终端 agent 卡点击 → 发「交还回合并移到 Review」命令，浏览器只叠 overlay", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			let latestSnapshot: HookSnapshot | null = null;
 			let latestBoard: BoardData | null = null;
 
@@ -2158,8 +1795,34 @@ describe("useBoardInteractions", () => {
 			]);
 		});
 
+		it("validation 卡点击 → 发无会话副作用的移列命令撤回 Review，不交还回合", async () => {
+			let latestSnapshot: HookSnapshot | null = null;
+			await act(async () => {
+				root.render(
+					<HookHarness
+						board={createBoardWithTaskInColumn("task-back", "validation")}
+						setBoard={() => {}}
+						onSnapshot={(snapshot) => {
+							latestSnapshot = snapshot;
+						}}
+					/>,
+				);
+			});
+			await act(async () => {
+				latestSnapshot?.handleMoveCardToReview("task-back");
+				await Promise.resolve();
+				await Promise.resolve();
+			});
+			expect(
+				taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
+			).toHaveBeenCalledWith(
+				"project-1",
+				expect.objectContaining({ taskId: "task-back", targetBoardColumnId: "review" }),
+			);
+			expect(taskCardActionQueryMocks.moveTaskCardIntoReviewByHandingTurnToUserInWorkspace).not.toHaveBeenCalled();
+		});
+
 		it("翻回合失败 → 弹 warning toast，overlay 撤掉、卡片留在 In Progress", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			let latestSnapshot: HookSnapshot | null = null;
 			taskCardActionQueryMocks.moveTaskCardIntoReviewByHandingTurnToUserInWorkspace.mockResolvedValueOnce({
 				agentTurnHandoffToUserOutcome: "agent_turn_handoff_to_user_failed",
@@ -2193,7 +1856,6 @@ describe("useBoardInteractions", () => {
 		});
 
 		it("非 in_progress 卡 → 守卫拦截，不发命令", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			let latestSnapshot: HookSnapshot | null = null;
 			const transition = taskCardActionQueryMocks.moveTaskCardIntoReviewByHandingTurnToUserInWorkspace;
 
@@ -2279,106 +1941,7 @@ describe("useBoardInteractions", () => {
 			};
 		}
 
-		function createCrossColumnDrop(
-			taskId: string,
-			fromColumnId: BoardColumnId,
-			toColumnId: BoardColumnId,
-		): DropResult {
-			return {
-				draggableId: taskId,
-				type: "CARD",
-				source: { droppableId: fromColumnId, index: 0 },
-				destination: { droppableId: toColumnId, index: 0 },
-				reason: "DROP",
-				mode: "FLUID",
-				combine: null,
-			};
-		}
-
-		// 跨列的用户手势走 taskCardAction：发起方随命令交给服务端（账本在服务端记），不再进 saveState 的待配登记。
-		it("sends a real drag (no programmatic move in flight) to the runtime as a user gesture", async () => {
-			mockUnavailableProgrammaticCardMoves();
-			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-drag", "in_progress"));
-
-			await act(async () => {
-				harness.readSnapshot().handleDragEnd(createCrossColumnDrop("task-drag", "in_progress", "validation"));
-			});
-
-			expect(
-				taskCardActionQueryMocks.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffectsInWorkspace,
-			).toHaveBeenCalledWith(
-				"project-1",
-				expect.objectContaining({ taskId: "task-drag", boardMutationInitiator: "web_ui_user_gesture" }),
-			);
-			expect(cardIdsIn(harness.readBoard(), "in_progress")).toEqual(["task-drag"]);
-			expect(readColumnPlacementInitiator("task-drag")).toBeUndefined();
-		});
-
-		it("records a programmatic (animated) move with the initiator carried by its behavior when it lands", async () => {
-			const programmaticCardMoveInFlight: ProgrammaticCardMoveInFlight = {
-				taskId: "task-anim",
-				fromColumnId: "in_progress",
-				toColumnId: "review",
-				insertAtTop: true,
-			};
-			useProgrammaticCardMovesMock.mockReturnValue({
-				handleProgrammaticCardMoveReady: () => {},
-				setRequestMoveTaskToTrashHandler: () => {},
-				tryProgrammaticCardMove: () => "unavailable",
-				consumeProgrammaticCardMove: () => ({
-					behavior: {
-						boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
-					},
-					programmaticCardMoveInFlight,
-				}),
-				resolvePendingProgrammaticTrashMove: () => {},
-				waitForProgrammaticCardMoveAvailability: async () => {},
-				resetProgrammaticCardMoves: () => {},
-				requestMoveTaskToTrashWithAnimation: async () => {},
-				programmaticCardMoveCycle: 0,
-			});
-			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-anim", "in_progress"));
-
-			await act(async () => {
-				harness.readSnapshot().handleDragEnd(createCrossColumnDrop("task-anim", "in_progress", "review"));
-			});
-
-			expect(cardIdsIn(harness.readBoard(), "review")).toEqual(["task-anim"]);
-			expect(readColumnPlacementInitiator("task-anim")).toBe(
-				"web_ui_client_automation_session_facet_driven_column_autoflow",
-			);
-		});
-
-		it("records a programmatic move whose entry point carried no initiator as explicitly unknown (null)", async () => {
-			useProgrammaticCardMovesMock.mockReturnValue({
-				handleProgrammaticCardMoveReady: () => {},
-				setRequestMoveTaskToTrashHandler: () => {},
-				tryProgrammaticCardMove: () => "unavailable",
-				consumeProgrammaticCardMove: () => ({
-					programmaticCardMoveInFlight: {
-						taskId: "task-anon",
-						fromColumnId: "in_progress",
-						toColumnId: "review",
-						insertAtTop: true,
-					},
-				}),
-				resolvePendingProgrammaticTrashMove: () => {},
-				waitForProgrammaticCardMoveAvailability: async () => {},
-				resetProgrammaticCardMoves: () => {},
-				requestMoveTaskToTrashWithAnimation: async () => {},
-				programmaticCardMoveCycle: 0,
-			});
-			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-anon", "in_progress"));
-
-			await act(async () => {
-				harness.readSnapshot().handleDragEnd(createCrossColumnDrop("task-anon", "in_progress", "review"));
-			});
-
-			expect(readColumnPlacementInitiator("task-anon")).toBeNull();
-		});
-
 		it("tags facet-driven autoflow moves (direct path) as session-facet-driven column autoflow", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-ar", "in_progress"), {
 				initialSessions: {
 					"task-ar": createRunningSession("task-ar", { state: "awaiting_review", reviewReason: "exit" }),
@@ -2392,7 +1955,6 @@ describe("useBoardInteractions", () => {
 		});
 
 		it.each([true, false])("搁置或解除搁置不会重放旧的等待审查活动，当前搁置=%s", async (isShelved) => {
-			mockUnavailableProgrammaticCardMoves();
 			const initialBoard = createBoardWithTaskInColumn("task-shelving-autoflow", "in_progress");
 			const card = initialBoard.columns.flatMap((column) => column.cards)[0];
 			if (!card) throw new Error("缺少自动移列夹具");
@@ -2411,7 +1973,6 @@ describe("useBoardInteractions", () => {
 		});
 
 		it("解除搁置之后的新交棒继续按既有规则自动移入 Review", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			const initialBoard = createBoardWithTaskInColumn("task-shelving-new-handoff", "in_progress");
 			const card = initialBoard.columns.flatMap((column) => column.cards)[0];
 			if (!card) throw new Error("缺少交棒夹具");
@@ -2435,7 +1996,6 @@ describe("useBoardInteractions", () => {
 		});
 
 		it("tags the session-started backlog → in progress autoflow as session-facet-driven column autoflow", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-live", "backlog"), {
 				initialSessions: { "task-live": createRunningSession("task-live") },
 			});
@@ -2447,7 +2007,6 @@ describe("useBoardInteractions", () => {
 		});
 
 		it("中断会话不登记自动结案发起方", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-int", "in_progress"), {
 				initialSessions: {
 					"task-int": createRunningSession("task-int", {
@@ -2463,20 +2022,8 @@ describe("useBoardInteractions", () => {
 			expect(readColumnPlacementInitiator("task-int")).toBeUndefined();
 		});
 
-		it("passes the matching initiator into every animated autoflow attempt", async () => {
-			const tryProgrammaticCardMove = vi.fn(() => "started" as const);
-			useProgrammaticCardMovesMock.mockReturnValue({
-				handleProgrammaticCardMoveReady: () => {},
-				setRequestMoveTaskToTrashHandler: () => {},
-				tryProgrammaticCardMove,
-				consumeProgrammaticCardMove: () => ({}),
-				resolvePendingProgrammaticTrashMove: () => {},
-				waitForProgrammaticCardMoveAvailability: async () => {},
-				resetProgrammaticCardMoves: () => {},
-				requestMoveTaskToTrashWithAnimation: async () => {},
-				programmaticCardMoveCycle: 0,
-			});
-			await renderTrackingBoard(
+		it("autoflow moves only the awaiting-review task and tags it, leaving the interrupted task in place", async () => {
+			const harness = await renderTrackingBoard(
 				createBoardWithReviewTaskIds([], {
 					in_progress: [createTask("task-to-review", "To review", 1), createTask("task-interrupted", "Gone", 2)],
 				}),
@@ -2495,25 +2042,15 @@ describe("useBoardInteractions", () => {
 				},
 			);
 
-			expect(tryProgrammaticCardMove).toHaveBeenCalledWith("task-to-review", "in_progress", "review", {
-				boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
-			});
-			expect(tryProgrammaticCardMove).toHaveBeenCalledTimes(1);
+			expect(cardIdsIn(harness.readBoard(), "review")).toEqual(["task-to-review"]);
+			expect(cardIdsIn(harness.readBoard(), "in_progress")).toEqual(["task-interrupted"]);
+			expect(readColumnPlacementInitiator("task-to-review")).toBe(
+				"web_ui_client_automation_session_facet_driven_column_autoflow",
+			);
+			expect(readColumnPlacementInitiator("task-interrupted")).toBeUndefined();
 		});
 
 		it("tags the Post-Deploy Verification completion move into Done with the panel-completion initiator", async () => {
-			const requestMoveTaskToTrashWithAnimation = vi.fn(async () => {});
-			useProgrammaticCardMovesMock.mockReturnValue({
-				handleProgrammaticCardMoveReady: () => {},
-				setRequestMoveTaskToTrashHandler: () => {},
-				tryProgrammaticCardMove: () => "unavailable",
-				consumeProgrammaticCardMove: () => ({}),
-				resolvePendingProgrammaticTrashMove: () => {},
-				waitForProgrammaticCardMoveAvailability: async () => {},
-				resetProgrammaticCardMoves: () => {},
-				requestMoveTaskToTrashWithAnimation,
-				programmaticCardMoveCycle: 0,
-			});
 			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-pdv", "validation"));
 
 			let completion: { ok: boolean } | null = null;
@@ -2524,13 +2061,18 @@ describe("useBoardInteractions", () => {
 			});
 
 			expect(completion).toEqual({ ok: true });
-			expect(requestMoveTaskToTrashWithAnimation).toHaveBeenCalledWith("task-pdv", "validation", {
-				boardMutationInitiator: "web_ui_user_gesture_post_deploy_verification_panel_completion",
-			});
+			expect(
+				taskCardActionQueryMocks.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeInWorkspace,
+			).toHaveBeenCalledWith(
+				"project-1",
+				expect.objectContaining({
+					taskId: "task-pdv",
+					boardMutationInitiator: "web_ui_user_gesture_post_deploy_verification_panel_completion",
+				}),
+			);
 		});
 
 		it("sends restore-from-Done and move-to-Validation buttons to the runtime as user gestures", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			const harness = await renderTrackingBoard(
 				createBoardWithReviewTaskIds(["task-review"], { trash: [createTask("task-done", "Done task", 5)] }),
 			);
@@ -2557,7 +2099,6 @@ describe("useBoardInteractions", () => {
 		});
 
 		it("sends deleting a card to the runtime as a user gesture", async () => {
-			mockUnavailableProgrammaticCardMoves();
 			const harness = await renderTrackingBoard(createBoardWithTaskInColumn("task-delete", "backlog"));
 
 			await act(async () => {

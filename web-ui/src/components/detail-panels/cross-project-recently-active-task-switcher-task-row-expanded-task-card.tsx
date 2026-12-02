@@ -3,6 +3,7 @@ import {
 	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
 	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { type ReactElement, type ReactNode, useCallback, useRef } from "react";
 
 import {
@@ -50,7 +51,7 @@ export interface CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion 
 export interface CrossProjectTaskSwitcherFullTaskCardRowContext {
 	// 未显式传入项目名时，共享摘要从现有项目上下文补齐。
 	projectName: string | null;
-	section?: string;
+	sectionId?: ViewingSystemSectionId;
 	promptCacheWarmthEstimate?: CrossProjectTaskSwitcherPromptCacheWarmthEstimate;
 	nowMs: number;
 	inListExpansionState: CrossProjectTaskSwitcherFullTaskCardInListExpansionState;
@@ -79,7 +80,7 @@ function buildTaskCardBodyCrossProjectTaskSwitcherRowElements(
 				currentProjectId={currentProjectId}
 				projectName={rowContext.projectName}
 				nowMs={rowContext.nowMs}
-				section={rowContext.section}
+				sectionId={rowContext.sectionId}
 				promptCacheWarmthEstimate={rowContext.promptCacheWarmthEstimate}
 			/>
 		),
@@ -145,7 +146,7 @@ function ExpandedTaskCardUnavailableFallback({
 				currentProjectId={currentProjectId}
 				projectName={rowContext.projectName}
 				nowMs={rowContext.nowMs}
-				section={rowContext.section}
+				sectionId={rowContext.sectionId}
 				promptCacheWarmthEstimate={rowContext.promptCacheWarmthEstimate}
 			/>
 			{/* 块级包一层不改首行几何；单击仍由外层统一处理（这一层不是 <button>，closest("button") 不拦）。 */}

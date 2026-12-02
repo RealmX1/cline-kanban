@@ -1,3 +1,7 @@
+import {
+	extractTaskSessionFactsForCrossProjectTaskViews,
+	type TaskSessionFactsForCrossProjectTaskViews,
+} from "../core/in-progress-task-detail-projection";
 import { createParsedPersistedJsonFileReadCache } from "../state/parsed-persisted-json-file-read-cache";
 import {
 	getPersistedWorkspaceSessionsFilePathById,
@@ -5,10 +9,6 @@ import {
 	loadPersistedWorkspaceSessionsById,
 } from "../state/workspace-state";
 import { reconstructTaskSessionSummaryFromPersistedRecordWithoutLiveAgentProcess } from "../terminal/session-manager";
-import {
-	extractTaskSessionFactsForCrossProjectTaskViews,
-	type TaskSessionFactsForCrossProjectTaskViews,
-} from "./in-progress-task-detail-projection";
 
 // 本次 runtime 启动后还没被打开过的项目（没有 TerminalSessionManager）的会话事实，读自 sessions.json。
 //

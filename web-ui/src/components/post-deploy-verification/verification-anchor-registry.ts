@@ -17,11 +17,6 @@ const pendingSpotlightRemovalTimerByElement = new WeakMap<Element, number>();
 
 // ── 稳定 key 构造器：目标组件与 authoring skill 共用同一套命名，避免手写魔法字符串 ──
 
-// 看板列上的任务卡（BoardCard）。
-export function boardTaskCardAnchorKey(taskId: string): string {
-	return `board-task-card:${taskId}`;
-}
-
 // 顶栏项目切换器的触发按钮（范围控件：首行 All projects = Board Scope，其余为单个项目）。全局单例、不带 id。
 // 跨项目切换面板的部署后引导验证（真实 Claude 回合结束进倒计时区、跨项目原地跳转不闪退）从这里起步。
 export function topBarProjectSwitcherBoardOrSingleProjectScopeTriggerAnchorKey(): string {
@@ -45,22 +40,55 @@ export function crossProjectTaskSwitcherFocusedTaskVisibilityPanelAnchorKey(): s
 	return "cross-project-task-switcher-focused-task-visibility-panel";
 }
 
-// 同源项目合成看板的视图控件（排序切换、设备筛选；9256f）。主看板置顶板上方与 Focus View 左栏固定区各一份，
-// 同时只渲染其一；全局单例、不带 id。合成看板（混排、虚线外框、兄弟卡动作）的部署后引导验证从这里起步。
-export function sameRepositoryMergedBoardViewControlsAnchorKey(): string {
-	return "same-repository-merged-board-view-controls";
+// 统一任务视图（docs/viewing-system-scope-grouping-and-activity-window.md）的 View 控件（分组 / 时间窗 / 排序）
+// 与视图级项目 / 设备筛选。首页页头与 Focus View 左栏头部各一份，同时只渲染其一；全局单例、不带 id。
+export function viewingSystemViewControlsAnchorKey(): string {
+	return "viewing-system-view-controls";
+}
+
+export function viewingSystemProjectDeviceFilterAnchorKey(): string {
+	return "viewing-system-project-device-filter";
+}
+
+// 统一任务视图的一个分区（首页列 / Focus View 竖排分组）。分区 ID 的下划线换连字符。
+export function viewingSystemSectionAnchorKey(sectionId: string): string {
+	return `cross-project-task-switcher-section:${sectionId.replaceAll("_", "-")}`;
+}
+
+// 已退役的锚点 → 统一任务视图里承接它的锚点（按顺序试，第一个命中的生效）。已注册的验证里还写着旧 key：
+// 单项目看板列 `board-column:<id>` 由同名 Stage 分区承接；当前是 Action 分组（没有阶段分区）时落到 View 控件，
+// 用户在那里切到 Stage 分组即可找到；同源合成看板的视图控件由项目 / 设备筛选承接；
+// 看板卡 `board-task-card:<taskId>` 由任一项目里同号任务的行承接（行锚点带 workspaceId，旧 key 不带，只能按尾段匹配）。
+export function resolveRetiredVerificationAnchorKeySuccessors(anchorKey: string): {
+	exactAnchorKeys: string[];
+	anchorKeySuffix?: { prefix: string; suffix: string };
+} {
+	if (anchorKey.startsWith("board-column:")) {
+		return {
+			exactAnchorKeys: [
+				viewingSystemSectionAnchorKey(anchorKey.slice("board-column:".length)),
+				viewingSystemViewControlsAnchorKey(),
+			],
+		};
+	}
+	if (anchorKey === "same-repository-merged-board-view-controls") {
+		return { exactAnchorKeys: [viewingSystemProjectDeviceFilterAnchorKey(), viewingSystemViewControlsAnchorKey()] };
+	}
+	if (anchorKey.startsWith("board-task-card:")) {
+		return {
+			exactAnchorKeys: [],
+			anchorKeySuffix: {
+				prefix: "cross-project-task-switcher-section-row:",
+				suffix: `:${anchorKey.slice("board-task-card:".length)}`,
+			},
+		};
+	}
+	return { exactAnchorKeys: [] };
 }
 
 // 多选发起的底部操作条（9256f）。有选中的卡时才出现，全局单例、不带 id。
 export function backlogTaskCardBatchStartSelectionBarAnchorKey(): string {
 	return "backlog-task-card-batch-start-selection-bar";
-}
-
-// 看板某一列容器。
-// 主看板的列容器（board-column.tsx）已挂本锚点；Focus View 的列面板（column-context-panel.tsx）仍未挂——
-// 创作指向 Focus View 列的引导验证时，须在同一变更内给那边补上，否则 spotlightAnchor 只能走降级路径。
-export function boardColumnAnchorKey(columnId: string): string {
-	return `board-column:${columnId}`;
 }
 
 // Focus / Detail 视图的任务详情容器。
@@ -155,11 +183,24 @@ export function spotlightAnchor(anchorKey: string, options?: SpotlightAnchorOpti
 	if (typeof document === "undefined") {
 		return false;
 	}
-	let matchedTarget: Element | null = null;
-	for (const candidate of document.querySelectorAll(`[${VERIFICATION_ANCHOR_ATTR}]`)) {
-		if (candidate.getAttribute(VERIFICATION_ANCHOR_ATTR) === anchorKey) {
-			matchedTarget = candidate;
-			break;
+	const anchoredElements = [...document.querySelectorAll(`[${VERIFICATION_ANCHOR_ATTR}]`)];
+	const findByAnchorKey = (key: string) =>
+		anchoredElements.find((candidate) => candidate.getAttribute(VERIFICATION_ANCHOR_ATTR) === key) ?? null;
+	let matchedTarget = findByAnchorKey(anchorKey);
+	if (!matchedTarget) {
+		// 旧 key（退役的单项目看板等）由统一任务视图里对应的锚点承接。
+		const successors = resolveRetiredVerificationAnchorKeySuccessors(anchorKey);
+		for (const successorKey of successors.exactAnchorKeys) {
+			matchedTarget = findByAnchorKey(successorKey);
+			if (matchedTarget) break;
+		}
+		const { anchorKeySuffix } = successors;
+		if (!matchedTarget && anchorKeySuffix) {
+			matchedTarget =
+				anchoredElements.find((candidate) => {
+					const key = candidate.getAttribute(VERIFICATION_ANCHOR_ATTR) ?? "";
+					return key.startsWith(anchorKeySuffix.prefix) && key.endsWith(anchorKeySuffix.suffix);
+				}) ?? null;
 		}
 	}
 	if (!matchedTarget) {

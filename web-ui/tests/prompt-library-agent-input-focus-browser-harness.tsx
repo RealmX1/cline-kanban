@@ -67,17 +67,15 @@ createRoot(document.body.appendChild(document.createElement("div"))).render(
 						sessionSummary={summary}
 						taskSessions={{ [card.id]: summary }}
 						onSessionSummary={() => {}}
-						onCardSelect={() => {}}
-						onTaskDragEnd={() => {}}
 						onMoveToTrash={() => {}}
 						onAddReviewComments={(taskId, text) => {
 							getTerminalController(taskId)?.paste(text);
 						}}
-						onSendClineChatMessage={async (_taskId, text) => {
+						onSendAgentConversationChatMessage={async (_taskId, text) => {
 							sentConversationMessages.push(text);
 							return { ok: true };
 						}}
-						onLoadClineChatMessages={async () => []}
+						onLoadAgentConversationChatMessages={async () => []}
 						bottomTerminalOpen={false}
 						bottomTerminalTaskId={null}
 						bottomTerminalSummary={null}

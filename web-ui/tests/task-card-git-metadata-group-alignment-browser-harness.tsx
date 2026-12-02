@@ -113,7 +113,7 @@ function Harness() {
 									{host === "cross-project" ? (
 										<CrossProjectRecentlyActiveTaskSwitcherTaskRow
 											entryInProject={{ workspaceId: "project-a", projectName: fixture.projectName, entry }}
-											section="remaining"
+											sectionId="remaining"
 											isFocused={false}
 											isUnreadHandoff={false}
 											nowMs={nowMs}

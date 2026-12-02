@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { taskCardActionToolbar } from "./task-card-action-toolbar-browser-locators";
 
 for (const width of [1280, 390]) {
 	test(`结案表单在 ${width}px 的双宿主保留部分成果并展示归档`, async ({ page }) => {
@@ -20,10 +21,11 @@ for (const width of [1280, 390]) {
 			await route.fulfill({ contentType: "application/json", body: JSON.stringify(responses) });
 		});
 		await page.goto("/tests/task-closure-form-and-history.html");
-		for (const host of ["主看板宿主", "Focus View 宿主"]) {
-			await page.getByRole("region", { name: host }).hover();
-			await page
-				.getByRole("region", { name: host })
+		for (const host of ["统一任务视图展开行", "Focus View 当前任务副本"]) {
+			const region = page.getByRole("region", { name: host });
+			await region.hover();
+			// 浮动操作工具栏挂在 body 上，按卡体的占位关联找到它。
+			await (await taskCardActionToolbar(region))
 				.getByRole("button", { name: "结案任务", exact: true })
 				.first()
 				.click();

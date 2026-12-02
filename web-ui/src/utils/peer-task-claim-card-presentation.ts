@@ -1,5 +1,6 @@
 import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
 import {
+	type CrossProjectTaskSwitcherEntryInProject,
 	collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey,
 	formatTaskIncarnationKeyInUnifiedBoard,
 	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
@@ -179,10 +180,20 @@ export function collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsI
 	currentProjectBoard: BoardData;
 	projects: readonly RuntimeProjectSummary[];
 	localPersistentKanbanInstanceId: string | null;
+	// 统一任务视图数据源层里比目录更全的条目（浏览器读到的远端成员整板投影、扩展快照）：接续卡在这些条目里、
+	// 却超出目录 7 天取景时也要认出来源卡。
+	additionalEntriesInProjects?: readonly CrossProjectTaskSwitcherEntryInProject[];
 }): ReadonlySet<string> {
 	const { currentProjectId, currentProjectBoard, projects, localPersistentKanbanInstanceId } = input;
+	const additionalEntriesInProjects = input.additionalEntriesInProjects ?? [];
 	const successors = collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey(
 		[
+			...additionalEntriesInProjects.map(({ workspaceId, entry }) => ({
+				workspaceId,
+				taskId: entry.taskId,
+				createdAt: entry.createdAt,
+				taskPeerInstanceOwnershipTransfer: entry.taskPeerInstanceOwnershipTransfer,
+			})),
 			...projects.flatMap((project) =>
 				project.crossProjectTaskSwitcherEntries.map((entry) => ({
 					workspaceId: project.id,
@@ -211,6 +222,11 @@ export function collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsI
 			if (isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
 				keys.add(formatTaskIncarnationKeyInUnifiedBoard(project.id, entry.taskId, entry.createdAt));
 			}
+		}
+	}
+	for (const { workspaceId, entry } of additionalEntriesInProjects) {
+		if (isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
+			keys.add(formatTaskIncarnationKeyInUnifiedBoard(workspaceId, entry.taskId, entry.createdAt));
 		}
 	}
 	return keys;

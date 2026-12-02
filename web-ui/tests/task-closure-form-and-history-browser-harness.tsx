@@ -17,13 +17,14 @@ function Harness() {
 	const [result, setResult] = useState("");
 	const [record, setRecord] = useState<TaskClosureRecord | undefined>();
 	const card: BoardCard = { id: "abc12", title: "结案成果保全测试", prompt: "保留已接受部分", startInPlanMode: false, baseRef: "main", createdAt: 1, updatedAt: 1, taskClosureSummary: record };
-	const props = buildTaskCardBusinessProps({ card, columnId: "validation", handlers: { onMoveToTrashTask: () => controller.open("isolated-closure-workspace", card) }, sessionSummary: undefined, workspacePath: null, defaultAgentId: null, defaultClineModelId: null, onActivateCard: () => {} });
+	const props = buildTaskCardBusinessProps({ card, columnId: "validation", handlers: { onMoveToTrashTask: () => controller.open("isolated-closure-workspace", card) }, sessionSummary: undefined, workspacePath: null, defaultAgentId: null, onActivateCard: () => {} });
 	return <TooltipProvider><main className="min-h-dvh bg-surface-0 p-4 text-text-primary">
 		<PostDeployVerificationTaskClosureFormHost />
 		<button type="button" onClick={() => { void requestPostDeployVerificationTaskClosureForm("other-project", "abc12", 1).then((comment) => setResult(JSON.stringify(comment?.closure ?? null))); }}>PDV 面板结案其他项目</button>
 		<div className="flex max-w-3xl flex-col gap-6 sm:flex-row">
-			<section aria-label="主看板宿主" className="min-w-0 flex-1"><TaskCardBody {...props} /></section>
-			<section aria-label="Focus View 宿主" className="min-w-0 flex-1"><TaskCardBody {...props} renderRole="focused_card_copy_under_sticky_stage_header" /></section>
+			{/* 两种宿主：统一任务视图里原地展开的行，与 Focus View 左栏的当前任务副本。 */}
+			<section aria-label="统一任务视图展开行" className="min-w-0 flex-1"><TaskCardBody {...props} renderRole="expanded_card_copy_in_cross_project_task_switcher_row" /></section>
+			<section aria-label="Focus View 当前任务副本" className="min-w-0 flex-1"><TaskCardBody {...props} renderRole="focused_task_card_copy_in_cross_project_task_switcher" /></section>
 		</div>
 		{record ? <TaskClosureSummaryAndHistory card={card} workspaceId="isolated-closure-workspace" isClosed /> : null}
 		<output aria-label="提交的结案结果" className="block break-all">{result}</output>

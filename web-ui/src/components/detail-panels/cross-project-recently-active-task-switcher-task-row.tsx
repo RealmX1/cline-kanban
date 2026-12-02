@@ -1,4 +1,5 @@
 import {
+	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
 	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
 	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
@@ -8,8 +9,15 @@ import {
 	describeAutomaticAgentFailureContinuation,
 	isAutomaticAgentFailureContinuationWaiting,
 } from "@runtime-session-activity";
+import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { Pin, PinOff } from "lucide-react";
 import { type ReactElement, type ReactNode, type RefObject, useCallback, useLayoutEffect, useRef } from "react";
+import {
+	BacklogTaskCardBatchStartSelectionCheckbox,
+	isBacklogTaskCardBatchStartSelectionModifierClick,
+	useBacklogTaskCardBatchStartSelectionStateOfCard,
+	useToggleBacklogTaskCardBatchStartSelection,
+} from "@/components/backlog-task-card-batch-start-selection";
 import { CrossProjectTaskSwitcherFullTaskCardInListExpansionToggleButton } from "@/components/detail-panels/cross-project-recently-active-task-switcher-full-task-card-in-list-expansion-toggle-button";
 import { CROSS_PROJECT_TASK_SWITCHER_FULL_TASK_CARD_FRAME_GEOMETRY_CLASS_NAME } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import { CrossProjectTaskSwitcherAgentStartupProgressStatusNotice } from "@/components/detail-panels/cross-project-task-switcher-agent-startup-progress-status-notice";
@@ -29,6 +37,7 @@ import { TaskCardCornerStatusIndicators } from "@/components/task-card-corner-st
 import { TaskPromptSubmissionAcceptanceNotice } from "@/components/task-prompt-submission-acceptance-notice";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
+import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
 import { useCrossProjectTaskSwitcherHoverFloatingCardViewportPosition } from "@/hooks/use-cross-project-task-switcher-hover-floating-card-viewport-position";
 import type { CrossProjectTaskSwitcherRowHoverExpansionTriggerProps } from "@/hooks/use-cross-project-task-switcher-row-hover-expansion-in-place";
 import { useCallbackRefHandingOffInListExpansionToggleKeyboardFocusWhenElementIsRemoved } from "@/hooks/use-cross-project-task-switcher-row-in-list-expansion-toggle-keyboard-focus-handoff";
@@ -37,7 +46,7 @@ import { useSharedFineClockTimestampMs } from "@/hooks/use-shared-fine-clock";
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
 import { describePeerInstanceReleaseDestination } from "@/utils/peer-task-claim-card-presentation";
 
-// 已迁出的墓碑卡只在 Recent 选了「已迁出」时出现：精简行上写明去向，免得和本机还在做的卡混在一起。
+// 已迁出的墓碑卡在「已迁出」分区里：精简行上写明去向，免得和本机还在做的卡混在一起。
 function CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice({
 	transfer,
 }: {
@@ -50,15 +59,6 @@ function CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice({
 		</span>
 	);
 }
-
-export type CrossProjectTaskSwitcherTaskRowSection =
-	| "pinned"
-	| "running"
-	| "waiting_automatic_recovery"
-	| "waiting_owned_background_work"
-	| "prompt_cache_warm"
-	| "remaining"
-	| "shelved";
 
 /**
  * 一行在列表里的形态。hover 展开是临时的（离开卡片延时收回，焦点与弹窗可保留，见
@@ -82,7 +82,7 @@ export type CrossProjectTaskSwitcherRowInPlaceExpansionState =
  */
 export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	entryInProject,
-	section,
+	sectionId,
 	isFocused,
 	isUnreadHandoff,
 	nowMs,
@@ -102,7 +102,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	onEditTaskPinboardPinReason,
 }: {
 	entryInProject: CrossProjectTaskSwitcherEntryInProject;
-	section: CrossProjectTaskSwitcherTaskRowSection;
+	sectionId: ViewingSystemSectionId;
 	isFocused: boolean;
 	isUnreadHandoff: boolean;
 	nowMs: number;
@@ -130,20 +130,29 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 		isAutomaticAgentFailureContinuationWaiting(entry.automaticAgentFailureContinuation),
 	);
 	const isPinned = entry.pinnedToTaskPinboardAt !== null;
+	// 副本行（Pinned）：不挂验证锚点（锚点在主行）、显示置顶理由与编辑入口。
+	const isCopyOfMainRow = VIEWING_SYSTEM_SECTION_PRESENTATION[sectionId].rowsAreCopiesOfMainRows;
+	// 多选发起：可启动的 Backlog 行左侧有复选框，按住 Shift / ⌘ / Ctrl 点行也是勾选（不打开编辑器）。
+	const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId);
+	const batchStartSelectionStateOfRow = useBacklogTaskCardBatchStartSelectionStateOfCard(entryKey);
+	const toggleBacklogTaskCardBatchStartSelection = useToggleBacklogTaskCardBatchStartSelection();
+	const isBatchStartSelectable = !isFocusedTaskStickyCopy && batchStartSelectionStateOfRow.isSelectable;
 	const movedOutTransfer =
 		isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) &&
 		entry.taskPeerInstanceOwnershipTransfer?.role === "releasing_to_peer_instance"
 			? entry.taskPeerInstanceOwnershipTransfer
 			: null;
+	// 「已迁出」分区里的行都按只读墓碑显示：包括由接续卡推断、说不出去向而保持原样的来源卡。
+	const isShownAsMovedOutToPeerInstance = movedOutTransfer !== null || sectionId === "peer_moved_out";
 	const rowContainerAttributes = {
-		"data-cross-project-task-switcher-section": section,
+		"data-cross-project-task-switcher-section": sectionId,
 		"data-cross-project-task-switcher-workspace-id": workspaceId,
 		"data-cross-project-task-switcher-task-id": entry.taskId,
 		"data-cross-project-focused-task-scroll-anchor": isFocusedTaskStickyCopy ? undefined : focusedTaskScrollAnchorKey,
 		"data-cross-project-task-switcher-row-in-place-expansion-state": inPlaceExpansionState,
 		// Pinned 行不挂锚点：Pinned 点击后要跳到的正是下方区里的这一行。
 		"data-verification-anchor":
-			section === "pinned" || isFocusedTaskStickyCopy
+			isCopyOfMainRow || isFocusedTaskStickyCopy
 				? undefined
 				: crossProjectTaskSwitcherSectionRowAnchorKey(workspaceId, entry.taskId),
 	};
@@ -207,7 +216,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			{...rowHoverExpansionTriggerProps}
 		>
 			{/* 普通形态角标跟随行，悬浮形态跟随浮层卡体。已迁出卡（只读墓碑）不显示运行与未读角标：执行已在另一台实例上。 */}
-			{!isHoverFloatingCardVisible && !movedOutTransfer ? (
+			{!isHoverFloatingCardVisible && !isShownAsMovedOutToPeerInstance ? (
 				<TaskCardCornerStatusIndicators
 					isAgentRunning={entry.columnId !== "trash" && isCrossProjectTaskSwitcherEntryRunning(entry, nowMs)}
 					hasUnreadHandoffNotification={isUnreadHandoff}
@@ -221,7 +230,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 					aria-hidden={isHoverExpandedCardVisible || undefined}
 					{...{ inert: isHoverExpandedCardVisible ? "" : undefined }}
 					className={cn(
-						"group relative flex min-w-0 rounded-md hover:bg-surface-3",
+						"group group/card relative flex min-w-0 rounded-md hover:bg-surface-3",
 						isOwnedByAnotherKanbanInstance
 							? TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE.compactRow
 							: "bg-surface-2/35 ring-1 ring-inset ring-border-bright/65",
@@ -230,9 +239,18 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 					)}
 				>
 					<div
-						className="relative flex min-w-0 flex-1 flex-col px-2 py-1.5 text-left"
+						className={cn(
+							"relative flex min-w-0 flex-1 flex-col py-1.5 pr-2 text-left",
+							isBatchStartSelectable ? "pl-6" : "pl-2",
+						)}
 						onClick={(event) => {
-							if (event.currentTarget.contains(event.target as Node)) onOpen();
+							if (!event.currentTarget.contains(event.target as Node)) return;
+							if (isBatchStartSelectable && isBacklogTaskCardBatchStartSelectionModifierClick(event)) {
+								event.preventDefault();
+								toggleBacklogTaskCardBatchStartSelection(entryKey);
+								return;
+							}
+							onOpen();
 						}}
 					>
 						<button
@@ -242,13 +260,20 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							className="absolute inset-0 cursor-pointer rounded-md focus-visible:outline-2 focus-visible:outline-accent"
 							aria-label={`${isFocusedTaskStickyCopy ? "返回当前任务所在位置" : "打开任务"}：${entry.title}`}
 						/>
+						{isBatchStartSelectable ? (
+							<BacklogTaskCardBatchStartSelectionCheckbox
+								taskCardKey={entryKey}
+								taskCardTitle={entry.title}
+								className="absolute left-1.5 top-1 z-[1] mt-0"
+							/>
+						) : null}
 						<div className="pointer-events-none relative">
 							<CrossProjectTaskSwitcherRowSummaryMetadata
 								entryInProject={entryInProject}
 								currentProjectId={currentProjectId}
 								projectName={showsProjectName ? projectName : null}
 								nowMs={nowMs}
-								section={section}
+								sectionId={sectionId}
 								promptCacheWarmthEstimate={promptCacheWarmthEstimate}
 							/>
 						</div>
@@ -280,16 +305,19 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								</span>
 							) : null}
 
-							{section === "running" && entry.codexNativeTurnVerificationPending && (
-								<span className="text-status-orange">
-									{entry.codexNativeTurnVerificationPending.reason === "native_execution_unavailable"
-										? "待核验原生回合"
-										: "待核验原生失败原因"}
-									{" · "}
-									预计 {new Date(entry.codexNativeTurnVerificationPending.nextCheckAtMs).toLocaleTimeString()}{" "}
-									重查
-								</span>
-							)}
+							{/* 条目事实：任务处于 Running（agent 持有回合）时才有意义，与它落在哪个分区无关。 */}
+							{isCrossProjectTaskSwitcherEntryRunning(entry, nowMs) &&
+								entry.codexNativeTurnVerificationPending && (
+									<span className="text-status-orange">
+										{entry.codexNativeTurnVerificationPending.reason === "native_execution_unavailable"
+											? "待核验原生回合"
+											: "待核验原生失败原因"}
+										{" · "}
+										预计{" "}
+										{new Date(entry.codexNativeTurnVerificationPending.nextCheckAtMs).toLocaleTimeString()}{" "}
+										重查
+									</span>
+								)}
 							{entry.ownedBackgroundWorkWaitingStatus && (
 								<span className="text-status-orange">
 									{
@@ -305,7 +333,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								acceptance={entry.agentConversationPromptSubmissionAcceptance}
 							/>
 						</div>
-						{section === "pinned" && entry.taskPinboardPinReason ? (
+						{isCopyOfMainRow && entry.taskPinboardPinReason ? (
 							<span
 								className="pointer-events-none relative truncate text-[11px] text-text-secondary"
 								title={entry.taskPinboardPinReason}
@@ -320,7 +348,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 						actionToolbarRightInsetPx={4}
 					>
 						{focusedTaskSourcePositionReturnAction}
-						{section === "pinned" && onEditTaskPinboardPinReason ? (
+						{isCopyOfMainRow && onEditTaskPinboardPinReason ? (
 							<Button
 								variant="ghost"
 								size="xs"
@@ -332,9 +360,9 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							</Button>
 						) : null}
 						{/* 已迁出的卡不给置顶（Pinboard 也不收它们，同单项目看板）。 */}
-						{movedOutTransfer ? null : (
+						{isShownAsMovedOutToPeerInstance ? null : (
 							<Button
-								icon={isPinned && section === "pinned" ? <PinOff size={12} /> : <Pin size={12} />}
+								icon={isPinned && isCopyOfMainRow ? <PinOff size={12} /> : <Pin size={12} />}
 								variant="ghost"
 								size="xs"
 								className={isPinned ? "text-accent" : undefined}
@@ -374,7 +402,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								(isFocused ? "bg-surface-3 ring-border-focus" : "bg-surface-2 ring-border"),
 						)}
 					>
-						{isHoverFloatingCardVisible && !movedOutTransfer ? (
+						{isHoverFloatingCardVisible && !isShownAsMovedOutToPeerInstance ? (
 							<TaskCardCornerStatusIndicators
 								isAgentRunning={
 									entry.columnId !== "trash" && isCrossProjectTaskSwitcherEntryRunning(entry, nowMs)

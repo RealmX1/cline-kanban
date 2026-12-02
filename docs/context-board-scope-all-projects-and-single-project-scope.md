@@ -1,32 +1,30 @@
 # Board Scope（All projects）与单项目范围 — Domain Language
 
-本 context 收录「整个看板 vs 单个项目」这一对范围及其首页的领域术语。整个 Kanban 看板（所有 project/repository）可以当成一个作用域来看，与「一次看一个 project」的主看板相对。
+本 context 收录「整个看板 vs 单个项目」这一对范围的领域术语。整个 Kanban 看板（所有 project/repository）可以当成一个作用域来看，与「一次看一个 project」相对。
+
+2026-12-01 起范围**只决定取哪些项目的任务**：首页与 Focus View 左栏在两种范围下都是同一套统一任务视图，分组方式（Stage / Action）是与范围平行的另一维，见 `docs/viewing-system-scope-grouping-and-activity-window.md`。
 
 ## Language
 
 **Board Scope（看板作用域）**：
 整个 Kanban 看板这一层级，即跨所有 project/repository 的汇总视角。
 用户在顶栏项目切换器的首行「All projects」选中它，与选具体项目互斥（见 `web-ui/src/hooks/use-selected-board-or-single-project-scope.ts`）。此外还有三个入口：顶栏 Layers 按钮、⌘⇧E（非 mac 为 Ctrl+Shift+E），以及重载 / 新开标签页时恢复。
-选中后：
-- 看板页显示 **Board Scope Home Page Section Columns Board**（见下）；
-- Focus View 左栏显示跨项目「最近活跃任务」切换面板（`docs/context-cross-project-recently-active-task-switcher.md`）。
+选中后统一任务视图取全部已登记项目（含配对设备上的远端项目）的任务；首页与 Focus View 左栏的呈现不因范围改变。
 
 范围每个标签页各存一份（sessionStorage，重载与 Chrome 丢弃后恢复都保留）。localStorage 只记「最后一次选的」，用作新开标签页的默认值。
 _Avoid_: global scope, workspace scope（workspace 已专指单个 project）
 
 **Project Scope（项目作用域）**：
-单个 project，即单个 git repository 的层级（一个 `workspaceId`）。主看板一次只呈现一个 Project Scope。
+单个 project，即单个 git repository 的层级（一个 `workspaceId`）。
 _Avoid_: repo view, workspace（歧义）
 
-**Board Scope Home Page Section Columns Board（All projects 首页分区列看板）**：
-Board Scope 下没有聚焦任务时的首页（`web-ui/src/components/board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board.tsx`）。
-它把 Focus View 左栏切换面板的分区横排成列：Pinned（没有置顶时隐藏）| Running | Cache warm · your turn | Recent | Shelved（默认收起）。列序与 Focus View 左栏的 All projects 分区一致。
-- 各列独立滚动；
-- 行与 hover 原地展开的完整卡片和左栏同款，渲染代码也是同一份；
-- 页头写「All projects」和「N projects · X live · Y awaiting you」，右侧是「Create task (c)」。
+**Single Project Scope（单项目范围）**：
+当前项目**所在的同源组**：同一 git 仓库在本机与其他设备上的全部成员（9256f 的同源项目，`web-ui/src/utils/same-repository-projects-across-kanban-instances.ts`）。打开同源组里另一台设备的卡只换当前项目，范围不变。
+_Avoid_: project board（单项目的阶段列看板已退役）
 
-它与单项目对称：单项目的首页是阶段列看板，Focus View 左栏是阶段竖列表；All projects 的首页是分区列看板，Focus View 左栏是同一组分区的竖列表。移动端放不下多列，直接渲染竖排面板。
-_Avoid_: Board Overview、Stage-First Overview（已退役的旧首页，见下）
+**Viewing System Home Page（统一任务视图首页）**：
+没有聚焦任务时的首页（`web-ui/src/components/viewing-system-home-page.tsx`），两种范围同一个组件：把当前分组的分区横排成列，每列独立滚动；行与 hover 原地展开的完整卡片和 Focus View 左栏同款。页头是范围名与「N projects · X live · Y awaiting you」，右侧是 View 控件与「Create task (c)」。移动端放不下多列，直接渲染竖排面板。
+_Avoid_: Board Scope Home Page Section Columns Board（2026-10-12 → 2026-12-01 只服务 All projects 的旧名）、Board Overview、Stage-First Overview（更早的旧首页，见下）
 
 **Task Creation Target Project（建卡目标项目）**：
 新卡要落到哪个 Project Scope。
@@ -40,6 +38,10 @@ _Avoid_: destination repo, target workspace（workspace 已专指单个 project 
 **Stage（阶段）**：
 任务在看板流程中的列位置：`in_progress` / `review` / `validation` / `done`（`done` 是内部 `trash` 列的展示名）。
 _Avoid_: column, status
+
+## 已退役：单项目阶段列看板（→ 2026-12-01）
+
+单项目范围的首页曾是 `KanbanBoard` 阶段列看板（拖放、列宽与折叠、Pinned 横条），Focus View 左栏是阶段竖列表；9256f 又在上面叠了同源合成看板。它们与 All projects 的分区视图是两套管线，由统一任务视图取代，Stage 分组即原阶段列的等价物。退役清单与 PDV 旧锚点的承接见 `docs/viewing-system-scope-grouping-and-activity-window.md`。
 
 ## 已退役：Stage-First Overview（2026-07-05 → 2026-10-12）
 

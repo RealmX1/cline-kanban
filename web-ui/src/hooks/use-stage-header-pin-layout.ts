@@ -19,7 +19,7 @@ import { useMedia } from "@/utils/react-use";
 export type StageHeaderPinLayout = StageHeaderPinLayoutGeometry;
 
 export interface UseStageHeaderPinLayoutOptions {
-	/** 滚动容器（`.kb-detail-task-list-scroll`）的 ref，作为几何判定的视口基准。 */
+	/** Focus View 左栏任务列表滚动容器的 ref，作为几何判定的视口基准。 */
 	scrollRootRef: RefObject<HTMLElement | null>;
 	/** 全部 stage 的 columnId，按列表文档序。 */
 	columnIds: readonly string[];

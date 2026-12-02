@@ -1,5 +1,5 @@
 import { Terminal } from "@xterm/xterm";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { CardDetailView } from "../src/components/card-detail-view";
 import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
@@ -12,12 +12,17 @@ import { TopBar } from "../src/components/top-bar";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { ExpandedForegroundViewProvider } from "../src/expanded-foreground-view/expanded-foreground-view-provider";
 import { useAppHotkeys } from "../src/hooks/use-app-hotkeys";
-import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "../src/hooks/use-cross-project-recently-active-task-switcher-sections";
 import { useIsMobile } from "../src/hooks/use-is-mobile";
+import { useViewingSystemModel } from "../src/hooks/use-viewing-system-model";
 import { LayoutCustomizationsProvider, useLayoutCustomizations } from "../src/resize/layout-customizations";
 import { useProjectNavigationLayout } from "../src/resize/use-project-navigation-layout";
 import { useSidebarVisibilityLayout } from "../src/resize/use-sidebar-visibility-layout";
-import type { RuntimeTaskSessionSummary, TaskVisualizationPreviewRequestedMessage } from "../src/runtime/types";
+import type {
+	RuntimeCrossProjectTaskSwitcherEntry,
+	RuntimeProjectSummary,
+	RuntimeTaskSessionSummary,
+	TaskVisualizationPreviewRequestedMessage,
+} from "../src/runtime/types";
 import {
 	attachTaskVisualizationRuntimeStreamSender,
 	deliverTaskVisualizationStreamMessage,
@@ -51,6 +56,38 @@ const column = {
 	],
 };
 const selection: CardSelection = { card, column, allColumns: [column] };
+// 左栏是统一任务视图：当前项目的条目（与 column 同一批卡）都在 In Progress，足够长以验证滚动位置保留。
+const harnessStartedAtMs = Date.now();
+const project: RuntimeProjectSummary = {
+	id: workspaceId,
+	path: "/isolated/sidebar-visibility",
+	name: "isolated-sidebar-project",
+	taskCounts: { backlog: 0, in_progress: column.cards.length, review: 0, validation: 0, trash: 0 },
+	availability: { status: "available" },
+	inProgressTaskDetails: [],
+	crossProjectTaskSwitcherEntries: column.cards.map(
+		(columnCard, index): RuntimeCrossProjectTaskSwitcherEntry => ({
+			taskId: columnCard.id,
+			title: columnCard.title,
+			agentId: "codex",
+			createdAt: columnCard.createdAt,
+			lastOutputAt: null,
+			lastSubstantiveOutputAt: null,
+			agentResponseGenerationStopped: null,
+			lastConversationProgressObservation: null,
+			turnOwner: null,
+			liveness: "none",
+			columnId: "in_progress",
+			userTurnKind: null,
+			isParkedAwaitingDispatchedBackgroundWork: false,
+			taskDescriptionLastUpdatedAt: harnessStartedAtMs - index * 1_000,
+			lastOpenedByUserAt: null,
+			pinnedToTaskPinboardAt: null,
+			taskPinboardPinReason: null,
+		}),
+	),
+};
+const projects = [project];
 const summary: RuntimeTaskSessionSummary = {
 	taskId: card.id,
 	agentId: "codex",
@@ -130,12 +167,27 @@ function Harness() {
 	const [isDiffExpanded, setIsDiffExpanded] = useState(false);
 	const [changesOpen, setChangesOpen] = useState(false);
 	const [isBoardScopeAllProjectsSelected, setIsBoardScopeAllProjectsSelected] = useState(false);
-	const [startAllRequests, setStartAllRequests] = useState(0);
-	const crossProjectTaskSwitcherSectionsModel = useCrossProjectRecentlyActiveTaskSwitcherSections({
-		projects: [],
+	const [startAllRequestKeydowns, setStartAllRequestKeydowns] = useState(0);
+	const viewingSystemModel = useViewingSystemModel({
+		isActive: true,
+		selectedScope: isBoardScopeAllProjectsSelected ? "board_scope_all_projects" : "single_project_scope",
+		projects,
 		notificationLogByWorkspaceId: {},
 		currentProjectId: workspaceId,
 	});
+	// ⌘⇧B（旧「启动全部」）已退役：只记录这次按键是否被应用拦截（defaultPrevented），供 spec 断言不再拦截。
+	useEffect(() => {
+		const observeRetiredStartAllHotkey = (event: KeyboardEvent) => {
+			if (event.key.toLowerCase() === "b" && event.shiftKey && (event.metaKey || event.ctrlKey) && !event.altKey) {
+				// 等整轮派发结束再读：微任务会在本监听器返回后立即执行，早于应用自己的监听器。
+				window.setTimeout(() => {
+					if (event.defaultPrevented) setStartAllRequestKeydowns((count) => count + 1);
+				}, 0);
+			}
+		};
+		window.addEventListener("keydown", observeRetiredStartAllHotkey, true);
+		return () => window.removeEventListener("keydown", observeRetiredStartAllHotkey, true);
+	}, []);
 	const toggleLeftSidebar = () => {
 		if (isHomePage) {
 			if (isMobile) projectNavigationLayout.setSidebarCollapsed(!projectNavigationLayout.isCollapsed, false);
@@ -152,12 +204,12 @@ function Harness() {
 		setIsDiffExpanded(false);
 	};
 	const crossProjectTaskSwitcherHost = {
-		crossProjectTaskSwitcherSectionsModel,
-		projects: [],
+		viewingSystemModel,
+		projects,
 		notificationLogByWorkspaceId: {},
 		currentProjectId: workspaceId,
 		isBoardScopeAllProjectsSelected,
-		focusedTaskInProject: null,
+		focusedTaskInProject: { workspaceId, taskId: card.id },
 		onOpenTaskInProject() {},
 		onRequestCreateTaskInBoardScope() {},
 		onRequestPinCurrentProjectTaskToTaskPinboard() {},
@@ -183,7 +235,6 @@ function Harness() {
 		handleToggleBetweenBoardScopeAndFocusedTaskProjectScope: null,
 		handleToggleCurrentPageLeftSidebar: !isMobile || isHomePage ? toggleLeftSidebar : null,
 		handleToggleFocusViewWorkbenchSidebar: !isMobile && !isHomePage ? toggleWorkbenchSidebar : null,
-		onRequestStartAllReadyBacklogTasks: () => setStartAllRequests((count) => count + 1),
 	});
 	return (
 		<LayoutCustomizationsProvider
@@ -242,7 +293,7 @@ function Harness() {
 								切换项目范围
 							</button>
 							<ResetLayoutButton />
-							<output aria-label="启动全部请求次数">{startAllRequests}</output>
+							<output aria-label="被拦截的 ⌘⇧B 次数">{startAllRequestKeydowns}</output>
 						</header>
 						{isHomePage ? (
 							<main className="relative flex-1">
@@ -269,9 +320,6 @@ function Harness() {
 								sessionSummary={summary}
 								taskSessions={{ [card.id]: summary }}
 								onSessionSummary={() => {}}
-								onCardSelect={() => {}}
-								onCreateTask={() => {}}
-								onTaskDragEnd={() => {}}
 								onMoveToTrash={() => {}}
 								bottomTerminalOpen={false}
 								bottomTerminalTaskId={null}

@@ -534,6 +534,13 @@ describe("computeScrollTopForJumpingToStageBelowTopRail", () => {
 		expect(computeScrollTopForJumpingToStageBelowTopRail(baseInput)).toBe(300 + 600 - 68);
 	});
 
+	it("向下取整：分段上沿在小数像素上时，目标只会停在 rail 下沿或略低，不会越过钉顶阈值", () => {
+		// 精确落点 300 + 600.625 − 68 = 832.625；浏览器若吸附到 833，目标上沿会进入 rail 0.375px。
+		expect(computeScrollTopForJumpingToStageBelowTopRail({ ...baseInput, targetSectionViewportTop: 700.625 })).toBe(
+			832,
+		);
+	});
+
 	it("clamps to zero instead of producing a negative scrollTop", () => {
 		expect(
 			computeScrollTopForJumpingToStageBelowTopRail({

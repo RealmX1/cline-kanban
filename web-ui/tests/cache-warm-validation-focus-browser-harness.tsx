@@ -1,17 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { CrossProjectRecentlyActiveTaskSwitcherPanel } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-panel";
+import { ViewingSystemPanel } from "../src/components/detail-panels/viewing-system-panel";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { createInitialBoardData } from "../src/data/board-data";
 import { useBoardInteractions } from "../src/hooks/use-board-interactions";
-import { useCacheWarmTaskFocusNavigationAfterValidationMove } from "../src/hooks/use-cache-warm-task-focus-navigation-after-validation-move";
 import { useCrossProjectRecentlyActiveTaskSwitcherHost } from "../src/hooks/use-cross-project-recently-active-task-switcher-host";
-import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "../src/hooks/use-cross-project-recently-active-task-switcher-sections";
 import { useCrossProjectTaskOpenInProject } from "../src/hooks/use-cross-project-task-open-in-project";
+import { useViewingSystemModel } from "../src/hooks/use-viewing-system-model";
+import { useViewingSystemSameSectionNeighborFocusNavigationAfterValidationMove } from "../src/hooks/use-viewing-system-same-section-neighbor-focus-navigation-after-validation-move";
 import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeProjectSummary } from "../src/runtime/types";
 import { moveTaskToColumn } from "../src/state/board-state";
 import type { BoardCard, BoardData } from "../src/types";
 import "../src/styles/globals.css";
+import { presetViewingSystemViewPreferencesOfIsolatedBrowserHarness } from "./viewing-system-browser-harness-view-preferences";
+
+// 缺省 Action 分组 + 所有项目（焦点接到 Cache warm 的邻项）；grouping=stage&scope=single 验证同一条规则落在 Review 阶段。
+const initialViewPreferences = presetViewingSystemViewPreferencesOfIsolatedBrowserHarness({
+	groupingMode: "action_grouping",
+	selectedScope: "board_scope_all_projects",
+});
 
 const now = Date.now();
 const scenario = new URLSearchParams(location.search).get("scenario") ?? "same-project";
@@ -36,7 +43,8 @@ function project(id: string, board: BoardData): RuntimeProjectSummary {
 	return {
 		id, name: id, path: `/isolated/${id}`, availability: { status: "available" },
 		taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 }, inProgressTaskDetails: [],
-		crossProjectTaskSwitcherEntries: board.columns.flatMap((column) => column.cards.map((task): RuntimeCrossProjectTaskSwitcherEntry => {
+		// Description 更新时间按看板列内顺序递减：按时间排序的分区（Stage 的各阶段）里显示顺序即列内顺序。
+		crossProjectTaskSwitcherEntries: board.columns.flatMap((column) => column.cards.map((task, index): RuntimeCrossProjectTaskSwitcherEntry => {
 			const isWarm = task.id.startsWith("warm-");
 			return {
 				taskId: task.id, title: task.title, agentId: "codex", columnId: column.id, createdAt: now,
@@ -44,7 +52,7 @@ function project(id: string, board: BoardData): RuntimeProjectSummary {
 				lastOutputAt: null, lastSubstantiveOutputAt: null, agentResponseGenerationStopped: null,
 				lastConversationProgressObservation: null, turnOwner: isWarm ? "user" : null,
 				liveness: isWarm ? "live" : "none", userTurnKind: isWarm ? "review" : null,
-				isParkedAwaitingDispatchedBackgroundWork: false, taskDescriptionLastUpdatedAt: now,
+				isParkedAwaitingDispatchedBackgroundWork: false, taskDescriptionLastUpdatedAt: now - index * 1_000,
 				lastOpenedByUserAt: null, pinnedToTaskPinboardAt: null, taskPinboardPinReason: null,
 				...(isWarm ? { lastMainAgentConversationModelRequestDispatchObservation: {
 					observedAtMs: now - (task.id === "warm-previous" ? 180_000 : task.id === "warm-current" && id === "project-a" ? 120_000 : 60_000),
@@ -59,9 +67,10 @@ function Harness() {
 	const [boardA, setBoardA] = useState(initialBoardA);
 	const [currentProjectId, setCurrentProjectId] = useState("project-a");
 	const [selectedTaskId, setSelectedTaskId] = useState<string | null>("warm-current");
-	const [boardScopeSelected, setBoardScopeSelected] = useState(true);
+	const [boardScopeSelected, setBoardScopeSelected] = useState(
+		initialViewPreferences.selectedScope === "board_scope_all_projects",
+	);
 	const [sessions, setSessions] = useState({});
-	const [, setClearTrashOpen] = useState(false);
 	const [, setGitHistoryOpen] = useState(false);
 	const board = currentProjectId === "project-a" ? boardA : boardB;
 	const opening = useCrossProjectTaskOpenInProject({
@@ -70,22 +79,27 @@ function Harness() {
 		setSelectedTaskId, handleSelectProject: setCurrentProjectId, openBacklogTaskEditor: () => {},
 	});
 	const projects = useMemo(() => [project("project-a", boardA), ...(scenario === "cross-project" ? [project("project-b", boardB)] : [])], [boardA]);
-	const sectionsModel = useCrossProjectRecentlyActiveTaskSwitcherSections({ projects, notificationLogByWorkspaceId: {}, currentProjectId });
-	const captureCacheWarmTaskFocusNavigationAfterValidationMove = useCacheWarmTaskFocusNavigationAfterValidationMove({
-		isBoardScopeAllProjectsSelected: boardScopeSelected, currentProjectId, selectedTaskId,
-		isCrossProjectTaskOpenPending: opening.pendingCrossProjectTaskOpen !== null,
-		promptCacheWarmAwaitingUserEntries: sectionsModel.sections.promptCacheWarmAwaitingUserEntries,
-		onOpenTaskInProject: opening.handleOpenTaskInProject,
+	const viewingSystemModel = useViewingSystemModel({
+		isActive: true, selectedScope: boardScopeSelected ? "board_scope_all_projects" : "single_project_scope",
+		projects, notificationLogByWorkspaceId: {}, currentProjectId,
 	});
+	const captureSameSectionNeighborFocusNavigationAfterValidationMove =
+		useViewingSystemSameSectionNeighborFocusNavigationAfterValidationMove({
+			currentProjectId, selectedTaskId,
+			isCrossProjectTaskOpenPending: opening.pendingCrossProjectTaskOpen !== null,
+			sections: viewingSystemModel.sections,
+			onOpenTaskInProject: opening.handleOpenTaskInProject,
+		});
 	const interactions = useBoardInteractions({
 		board, setBoard: setBoardA, sessions, setSessions, selectedCard: null, selectedTaskId, currentProjectId,
-		setSelectedTaskId, setIsClearTrashDialogOpen: setClearTrashOpen, setIsGitHistoryOpen: setGitHistoryOpen,
+		setSelectedTaskId, setIsGitHistoryOpen: setGitHistoryOpen,
 		fetchTaskWorkspaceInfo: async () => null, sendTaskSessionInput: async () => ({ ok: true }),
 		readyForReviewNotificationsEnabled: false, taskGitActionLoadingByTaskId: {}, runAutoReviewGitAction: async () => false,
-		captureCacheWarmTaskFocusNavigationAfterValidationMove,
+		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 	});
 	const { crossProjectRecentlyActiveTaskSwitcherHost: host } = useCrossProjectRecentlyActiveTaskSwitcherHost({
-		crossProjectTaskSwitcherSectionsModel: sectionsModel, projects, notificationLogByWorkspaceId: {}, currentProjectId, isBoardScopeAllProjectsSelected: boardScopeSelected,
+		viewingSystemModel, currentProjectTaskCardsForRowExpansion: null,
+		projects, notificationLogByWorkspaceId: {}, currentProjectId, isBoardScopeAllProjectsSelected: boardScopeSelected,
 		selectedCardTaskId: selectedTaskId, pendingCrossProjectTaskOpen: opening.pendingCrossProjectTaskOpen,
 		onOpenTaskInProject: opening.handleOpenTaskInProject, onOpenBacklogTaskEditorInProject: () => {},
 		onRequestCreateTaskInBoardScope: () => {}, onRequestPinCurrentProjectTaskToTaskPinboard: () => {},
@@ -99,7 +113,7 @@ function Harness() {
 	return <TooltipProvider>
 		<div className="flex h-screen gap-4 bg-surface-0 p-4 text-text-primary">
 			<div className="flex h-[460px] w-[360px] min-h-0 flex-col">
-				<CrossProjectRecentlyActiveTaskSwitcherPanel host={host} currentProjectTaskCards={{
+				<ViewingSystemPanel host={host} currentProjectTaskCards={{
 					currentProjectDisplayedBoard: board, currentProjectTaskSessions: sessions, currentProjectWorkspacePath: "/isolated/project-a",
 					currentProjectTaskCardActionHandlers: { onMoveToValidationTask: interactions.handleMoveCardToValidation },
 				}} />

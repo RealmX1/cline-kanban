@@ -73,8 +73,10 @@ description: 在 Cline Kanban 任务实现收尾时分析并注册部署后验�
 - `guidance.steps` 现场指导式：打开 X → 点 Y → 应看到 Z；**首步是定位**（去哪个视图找目标）。
 - `guidance.expectedObservation`（判定通过的观察）与 `guidance.failureSignature`（失败长什么样）**分述**。
 - `guidance.anchor` 用**稳定的 `data-verification-anchor` 键**，指向被引导的真实 UI 元素。可用键构造见 `web-ui/src/components/post-deploy-verification/verification-anchor-registry.ts`：
-  - `board-task-card:<taskId>`（看板任务卡）
-  - `board-column:<columnId>`（主看板某列，`board-column.tsx` 的列容器已挂；Focus View 的列面板**未挂**，指向那边时须在同一变更内补上，否则 spotlight 只能降级）
+  - `cross-project-task-switcher-section-row:<workspaceId>:<taskId>`（统一任务视图里任务的主行，`crossProjectTaskSwitcherSectionRowAnchorKey`；Pinned 副本行不带）
+  - `cross-project-task-switcher-section:<分区 ID 下划线换连字符>`（统一任务视图的一个分区，`viewingSystemSectionAnchorKey`；Stage 分组的分区 ID 就是列 ID）
+  - `viewing-system-view-controls` / `viewing-system-project-device-filter`（View 控件 / 项目与设备筛选）
+  - 单项目看板已退役（`docs/viewing-system-scope-grouping-and-activity-window.md`）：旧 `board-column:<id>`、`board-task-card:<taskId>`、`same-repository-merged-board-view-controls` 只为已注册的验证保留承接（`resolveRetiredVerificationAnchorKeySuccessors`），新验证不要再写
   - `task-detail:<taskId>`（Focus/Detail 视图任务详情容器）
   - `verification-panel-task:<taskId>`（面板内任务卡，也是无 anchor 时的降级目标）
   - `anchor.view` 为 `board`（导航回看板）或 `task_detail`（打开该任务详情）。指向新 UI 元素时，同一 PR 内给目标元素挂上对应的 `data-verification-anchor`。

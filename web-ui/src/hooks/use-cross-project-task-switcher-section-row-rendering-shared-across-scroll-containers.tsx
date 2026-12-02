@@ -1,19 +1,14 @@
 import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
-	isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance,
-	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import type { ViewingSystemSectionEntry, ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { CornerUpLeft } from "lucide-react";
 import { type ReactElement, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { notifyError } from "@/components/app-toaster";
 import type { CrossProjectTaskSwitcherFullTaskCardInListExpansionState } from "@/components/detail-panels/cross-project-recently-active-task-switcher-full-task-card-in-list-expansion-toggle-button";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
-import type { CrossProjectTaskSwitcherSectionBlockPresentation } from "@/components/detail-panels/cross-project-recently-active-task-switcher-section-blocks";
-import {
-	CrossProjectRecentlyActiveTaskSwitcherTaskRow,
-	type CrossProjectTaskSwitcherTaskRowSection,
-} from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row";
+import { CrossProjectRecentlyActiveTaskSwitcherTaskRow } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row";
 import {
 	CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard,
 	type CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion,
@@ -25,19 +20,25 @@ import {
 } from "@/components/task-pinboard-pin-reason-dialog";
 import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
-import type { CrossProjectRecentlyActiveTaskSwitcherSectionsModel } from "@/hooks/use-cross-project-recently-active-task-switcher-sections";
+import { VIEWING_SYSTEM_SECTION_PRESENTATION } from "@/data/viewing-system-section-presentation";
 import {
 	isSameCrossProjectTaskSwitcherRow,
 	type useCrossProjectTaskSwitcherRowHoverExpansionInPlace,
 } from "@/hooks/use-cross-project-task-switcher-row-hover-expansion-in-place";
-import {
-	collectEntriesShownInCrossProjectTaskSwitcherSections,
-	useCrossProjectTaskWorktreeGitMetadataPolling,
-} from "@/hooks/use-cross-project-task-worktree-git-metadata-polling";
+import { useCrossProjectTaskWorktreeGitMetadataPolling } from "@/hooks/use-cross-project-task-worktree-git-metadata-polling";
 import { useRevealCanonicalTaskCard } from "@/hooks/use-reveal-canonical-task-card";
 import { useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher } from "@/hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher";
+import type { ViewingSystemModel } from "@/hooks/use-viewing-system-model";
 import type { RuntimeAgentId } from "@/runtime/types";
 import { setTaskPinboardPinStateOfTaskCardThroughRuntime } from "@/state/task-card-action-commands-for-any-workspace";
+import {
+	collectViewingSystemEntriesNeedingWorktreeGitMetadata,
+	doesViewingSystemRowOpenBacklogTaskEditor,
+	findViewingSystemFocusedTaskSourceSectionId,
+	isViewingSystemSectionListingRows,
+	openViewingSystemRowAsFocusedTask,
+	type ViewingSystemSectionBlockPresentation,
+} from "@/state/viewing-system-visible-section-rows";
 import {
 	readCrossProjectTaskSwitcherPanelViewContinuity,
 	writeCrossProjectTaskSwitcherPanelViewContinuity,
@@ -53,14 +54,17 @@ export type CrossProjectTaskSwitcherRowHoverExpansionOfHostingScrollContainer = 
 >;
 
 export interface CrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScrollContainers {
-	sectionsModel: CrossProjectRecentlyActiveTaskSwitcherSectionsModel;
+	model: ViewingSystemModel;
 	renderCrossProjectTaskSwitcherSectionRow: (
-		entryInProject: CrossProjectTaskSwitcherEntryInProject,
-		section: CrossProjectTaskSwitcherTaskRowSection,
+		entryInProject: ViewingSystemSectionEntry,
+		sectionId: ViewingSystemSectionId,
 		rowHoverExpansionOfHostingScrollContainer: CrossProjectTaskSwitcherRowHoverExpansionOfHostingScrollContainer,
 		focusedTaskScrollAnchorKey?: string,
 		onRevealFocusedTaskScrollAnchor?: () => void,
 	) => ReactElement;
+	// 分区块报告此刻渲染了几行：git 元数据轮询只查已渲染的行。
+	// 分区卸载时报 null 撤回。
+	reportRenderedRowCountOfSection: (sectionId: ViewingSystemSectionId, renderedRowCount: number | null) => void;
 	pinReasonDialogAndOtherProjectConfirmationDialogs: ReactNode;
 }
 
@@ -237,15 +241,15 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 	sectionBlockPresentation,
 }: {
 	host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue;
-	// Focus View 左栏挂载时由 ColumnContextPanel 给出、首页由 App 给出（当前项目的展开行与 This project 同数据、
+	// 由 App 单点组装，经宿主 context 传给首页与 Focus View 左栏（当前项目的展开行与浏览器持有的 board 同数据、
 	// 同动作）；过渡外壳里没有，当前项目的展开行改读服务端。
 	currentProjectTaskCards: CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion | null;
 	defaultAgentId: RuntimeAgentId | null;
-	sectionBlockPresentation: CrossProjectTaskSwitcherSectionBlockPresentation;
+	sectionBlockPresentation: ViewingSystemSectionBlockPresentation;
 }): CrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScrollContainers {
-	const sectionsModel = host.crossProjectTaskSwitcherSectionsModel;
-	if (!sectionsModel) throw new Error("跨项目任务切换面板缺少共享分区模型");
-	const { sections, nowMs, unreadHandoffEntryKeys, setIsRunningSectionExpanded } = sectionsModel;
+	const model = host.viewingSystemModel;
+	if (!model) throw new Error("统一任务视图缺少共享模型");
+	const { sections, nowMs, unreadHandoffEntryKeys } = model;
 	const {
 		togglePinnedToTaskPinboard,
 		editTaskPinboardPinReason,
@@ -297,30 +301,75 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 		[host.projects],
 	);
 	// 其他项目行的 git 元数据（ahead/behind、未提交改动）只在呈现面挂载且页面可见时轮询；当前项目的行读推流 store。
+	// 只轮询此刻列出行的分区里已经渲染的行（各分区块报告渐进渲染的行数，收起的分区不轮询）；Recent 的「只看有改动」
+	// 筛选开着时，它的全部候选另外并入（分区收起也一样），否则筛选一直停在「正在检查」。
+	const {
+		sections: sectionsAfterRecentWorktreeChangesFilter,
+		sectionsBeforeRecentWorktreeChangesFilter,
+		isSectionExpanded,
+		showsAllPinnedEntries,
+		showsOnlyRecentTasksWithWorktreeChanges,
+	} = model;
+	const [renderedRowCountBySectionId, setRenderedRowCountBySectionId] = useState<
+		ReadonlyMap<ViewingSystemSectionId, number>
+	>(() => new Map());
+	const reportRenderedRowCountOfSection = useCallback(
+		(sectionId: ViewingSystemSectionId, renderedRowCount: number | null) => {
+			setRenderedRowCountBySectionId((current) => {
+				if (renderedRowCount === null) {
+					if (!current.has(sectionId)) return current;
+					const next = new Map(current);
+					next.delete(sectionId);
+					return next;
+				}
+				return current.get(sectionId) === renderedRowCount
+					? current
+					: new Map(current).set(sectionId, renderedRowCount);
+			});
+		},
+		[],
+	);
 	const entriesNeedingWorktreeGitMetadataPolling = useMemo(
 		() =>
-			collectEntriesShownInCrossProjectTaskSwitcherSections(sectionsModel.sectionsBeforeRecentWorktreeChangesFilter),
-		[sectionsModel.sectionsBeforeRecentWorktreeChangesFilter],
+			collectViewingSystemEntriesNeedingWorktreeGitMetadata(
+				sectionsAfterRecentWorktreeChangesFilter,
+				{ isSectionExpanded, showsAllPinnedEntries },
+				sectionBlockPresentation,
+				{
+					renderedRowCountBySectionId,
+					additionalCandidateEntries: showsOnlyRecentTasksWithWorktreeChanges
+						? (sectionsBeforeRecentWorktreeChangesFilter.find((section) => section.id === "remaining")?.entries ??
+							[])
+						: [],
+				},
+			),
+		[
+			sectionsAfterRecentWorktreeChangesFilter,
+			sectionsBeforeRecentWorktreeChangesFilter,
+			isSectionExpanded,
+			showsAllPinnedEntries,
+			showsOnlyRecentTasksWithWorktreeChanges,
+			sectionBlockPresentation,
+			renderedRowCountBySectionId,
+		],
 	);
 	useCrossProjectTaskWorktreeGitMetadataPolling({
 		entriesInProjects: entriesNeedingWorktreeGitMetadataPolling,
 		currentProjectId: host.currentProjectId,
 	});
 
-	// Pinned 点击：打开任务，并把它在下方区里的那一行滚进视野、脉冲高亮（同 Focus View 置顶板「跳回本体卡」）。
-	// 目标在折叠的 Running 区里时先展开。只在 Focus View 左栏面板里做：首页点行就进了 Focus View，首页随即卸载，
-	// 而且首页的 Running 列不折叠——在那里展开会顺手改掉左栏 Running 区的收起偏好。
+	// 副本行（Pinned）点击：打开任务，并把它在主分区里的那一行滚进视野、脉冲高亮（同 Focus View 置顶板「跳回本体卡」）。
+	// 主行所在分区收起时先展开。只在 Focus View 竖排里做：首页点行就进了 Focus View，首页随即卸载。
 	const revealsSectionRowWhenPinnedRowActivated =
 		sectionBlockPresentation === "stacked_section_in_focus_view_left_column_panel";
-	const runningEntryKeys = new Set(
-		sections.runningEntries.map(({ workspaceId, entry }) =>
-			buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId),
-		),
-	);
 	const { requestRevealCanonicalTaskCard: requestRevealSectionRow } = useRevealCanonicalTaskCard({
 		prepareRevealTarget: (entryKey) => {
-			if (runningEntryKeys.has(entryKey)) {
-				setIsRunningSectionExpanded(true);
+			const mainSectionId = findViewingSystemFocusedTaskSourceSectionId(
+				sections.filter((section) => section.membership === "main_exclusive"),
+				entryKey,
+			);
+			if (mainSectionId && !isViewingSystemSectionListingRows(mainSectionId, model, sectionBlockPresentation)) {
+				model.setSectionExpanded(mainSectionId, true);
 			}
 		},
 		resolveRevealTargetAnchorKey: (entryKey) => {
@@ -329,42 +378,25 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 		},
 	});
 
-	const showsProjectName = new Set(host.projects.map((project) => project.id)).size > 1;
-	// Cache warm 药丸只画在 Cache warm 区的行上（同一个任务在 Pinned / Running 的行不画），完整卡片跟着行走。
-	const findPromptCacheWarmthEstimateShownOnRow = (
-		entryKey: string,
-		section: CrossProjectTaskSwitcherTaskRowSection,
-	) =>
-		section === "prompt_cache_warm"
-			? sections.promptCacheWarmAwaitingUserEntries.find(
-					({ workspaceId, entry }) =>
-						buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId) === entryKey,
-				)?.promptCacheWarmthEstimate
-			: undefined;
+	const { showsProjectName } = model;
 	// 点一行 = 打开任务。精简行、hover 展开的完整卡片、固定展开的完整卡片三处都调它，结果必须一致。
 	const activateRow = (
-		entryInProject: CrossProjectTaskSwitcherEntryInProject,
-		section: CrossProjectTaskSwitcherTaskRowSection,
+		entryInProject: ViewingSystemSectionEntry,
+		sectionId: ViewingSystemSectionId,
 		rowHoverExpansionOfHostingScrollContainer: CrossProjectTaskSwitcherRowHoverExpansionOfHostingScrollContainer,
 	) => {
 		const { workspaceId, entry } = entryInProject;
 		// 已经点了：待发的 hover 意图作废。已经 hover 展开的行保留，让卡体及其打开的弹窗继续交互。
 		rowHoverExpansionOfHostingScrollContainer.cancelPendingHoverIntent();
-		if (isCrossProjectTaskSwitcherEntryPreparingAgentStartup(entry, workspaceId)) {
-			host.onOpenTaskInProject(workspaceId, entry.taskId, entry.createdAt, "agent_startup_detail");
-		} else if (
-			entry.columnId === "backlog" &&
-			!entry.taskShelvingState?.isShelved &&
-			// 已迁出的墓碑卡只读：同卡体（task-card-business-props），Backlog 里的也打开详情、不开编辑器。
-			!isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) &&
-			onOpenBacklogTaskEditorInProject
-		) {
+		if (doesViewingSystemRowOpenBacklogTaskEditor(entryInProject, sectionId) && onOpenBacklogTaskEditorInProject) {
 			onOpenBacklogTaskEditorInProject(workspaceId, entry.taskId);
 			return;
-		} else {
-			host.onOpenTaskInProject(workspaceId, entry.taskId);
 		}
-		if (section === "pinned" && revealsSectionRowWhenPinnedRowActivated) {
+		openViewingSystemRowAsFocusedTask(host.onOpenTaskInProject, entryInProject, sectionId);
+		if (
+			VIEWING_SYSTEM_SECTION_PRESENTATION[sectionId].rowsAreCopiesOfMainRows &&
+			revealsSectionRowWhenPinnedRowActivated
+		) {
 			requestRevealSectionRow(buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId));
 		}
 	};
@@ -390,8 +422,8 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 	};
 	// hover 展开与固定展开同一张完整卡片，带上这一行的行级信息、激活与展开开关。
 	const renderFullTaskCard = (
-		entryInProject: CrossProjectTaskSwitcherEntryInProject,
-		section: CrossProjectTaskSwitcherTaskRowSection,
+		entryInProject: ViewingSystemSectionEntry,
+		sectionId: ViewingSystemSectionId,
 		inListExpansionState: CrossProjectTaskSwitcherFullTaskCardInListExpansionState,
 		isPresentedAsHoveredFromFirstFrame: boolean,
 		rowHoverExpansionOfHostingScrollContainer: CrossProjectTaskSwitcherRowHoverExpansionOfHostingScrollContainer,
@@ -410,9 +442,9 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 					buildTaskCardActionHandlerBundleForOtherProjectTaskCard
 				}
 				rowContext={{
-					section,
+					sectionId,
 					projectName: showsProjectName ? entryInProject.projectName : null,
-					promptCacheWarmthEstimate: findPromptCacheWarmthEstimateShownOnRow(entryKey, section),
+					promptCacheWarmthEstimate: entryInProject.promptCacheWarmthEstimate,
 					nowMs,
 					inListExpansionState,
 					onToggleInListExpansion: () =>
@@ -421,7 +453,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 							: keepEntryExpandedInListAsFullTaskCard(entryKey, rowHoverExpansionOfHostingScrollContainer),
 					onActivateRow:
 						onRevealFocusedTaskScrollAnchor ??
-						(() => activateRow(entryInProject, section, rowHoverExpansionOfHostingScrollContainer)),
+						(() => activateRow(entryInProject, sectionId, rowHoverExpansionOfHostingScrollContainer)),
 					focusedTaskSourcePositionReturnAction,
 					isPresentedAsHoveredFromFirstFrame,
 				}}
@@ -429,8 +461,8 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 		);
 	};
 	const renderCrossProjectTaskSwitcherSectionRow = (
-		entryInProject: CrossProjectTaskSwitcherEntryInProject,
-		section: CrossProjectTaskSwitcherTaskRowSection,
+		entryInProject: ViewingSystemSectionEntry,
+		sectionId: ViewingSystemSectionId,
 		rowHoverExpansionOfHostingScrollContainer: CrossProjectTaskSwitcherRowHoverExpansionOfHostingScrollContainer,
 		focusedTaskScrollAnchorKey?: string,
 		onRevealFocusedTaskScrollAnchor?: () => void,
@@ -439,7 +471,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 			rowHoverExpansionOfHostingScrollContainer;
 		const { workspaceId, entry } = entryInProject;
 		const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId);
-		const rowIdentity = { entryKey, section };
+		const rowIdentity = { entryKey, sectionId };
 		const isKeptExpandedInListAsFullTaskCardByUser = entryKeysKeptExpandedInListAsFullTaskCardByUser.has(entryKey);
 		const isExpandedInPlaceByHover =
 			!isKeptExpandedInListAsFullTaskCardByUser &&
@@ -463,9 +495,9 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 		) : undefined;
 		return (
 			<CrossProjectRecentlyActiveTaskSwitcherTaskRow
-				key={`${section}:${entryKey}`}
+				key={`${sectionId}:${entryKey}`}
 				entryInProject={entryInProject}
-				section={section}
+				sectionId={sectionId}
 				focusedTaskScrollAnchorKey={focusedTaskScrollAnchorKey}
 				isFocusedTaskStickyCopy={onRevealFocusedTaskScrollAnchor !== undefined}
 				focusedTaskSourcePositionReturnAction={focusedTaskSourcePositionReturnAction}
@@ -475,7 +507,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 				}
 				isUnreadHandoff={unreadHandoffEntryKeys.has(entryKey)}
 				nowMs={nowMs}
-				promptCacheWarmthEstimate={findPromptCacheWarmthEstimateShownOnRow(entryKey, section)}
+				promptCacheWarmthEstimate={entryInProject.promptCacheWarmthEstimate}
 				showsProjectName={showsProjectName}
 				currentProjectId={host.currentProjectId}
 				inPlaceExpansionState={
@@ -489,7 +521,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 					isKeptExpandedInListAsFullTaskCardByUser || isExpandedInPlaceByHover || hasPendingHoverIntent
 						? renderFullTaskCard(
 								entryInProject,
-								section,
+								sectionId,
 								isKeptExpandedInListAsFullTaskCardByUser ? "kept_expanded_in_list" : "collapsed_to_compact_row",
 								isExpandedInPlaceByHover && rowExpandedInPlaceByHover?.isPointerOverRow === true,
 								rowHoverExpansionOfHostingScrollContainer,
@@ -508,19 +540,22 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 				hoverExpansionScrollContainerRef={rowHoverExpansionOfHostingScrollContainer.panelScrollContainerRef}
 				onOpen={
 					onRevealFocusedTaskScrollAnchor ??
-					(() => activateRow(entryInProject, section, rowHoverExpansionOfHostingScrollContainer))
+					(() => activateRow(entryInProject, sectionId, rowHoverExpansionOfHostingScrollContainer))
 				}
 				onTogglePinnedToTaskPinboard={() => togglePinnedToTaskPinboard(entryInProject)}
 				onEditTaskPinboardPinReason={
-					section === "pinned" ? () => editTaskPinboardPinReason(entryInProject) : undefined
+					VIEWING_SYSTEM_SECTION_PRESENTATION[sectionId].rowsAreCopiesOfMainRows
+						? () => editTaskPinboardPinReason(entryInProject)
+						: undefined
 				}
 			/>
 		);
 	};
 
 	return {
-		sectionsModel,
+		model,
 		renderCrossProjectTaskSwitcherSectionRow,
+		reportRenderedRowCountOfSection,
 		pinReasonDialogAndOtherProjectConfirmationDialogs: (
 			<>
 				{otherProjectPinReasonDialog}

@@ -14,6 +14,7 @@ import {
 	sigkillChildProcessAndWaitForExit,
 	waitForRuntimeServerStartupBannerOrSigkillChild,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
+import { openTaskFromViewingSystemRow, viewingSystemMainTaskRowByTaskId } from "./viewing-system-real-browser-locators";
 
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit());
@@ -152,7 +153,7 @@ describe("Codex 问答的打包态浏览器与运行时重启", { timeout: 120_0
 				await context.addInitScript(() => localStorage.setItem("kanban.onboarding.dialog.shown", "true"));
 				const page = await context.newPage();
 				await page.goto(`${origin}/${workspaceId}`);
-				await page.locator(`[data-task-id="${taskId}"]`).first().click();
+				await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(page, taskId));
 				const panel = page.getByRole("region", { name: "Agent 等待你的回答" });
 				await panel.waitFor({ state: "visible" });
 				expect(await panel.getByRole("radio", { name: "保留打开和聚焦" }).isVisible()).toBe(true);
@@ -185,7 +186,7 @@ describe("Codex 问答的打包态浏览器与运行时重启", { timeout: 120_0
 				await historyContext.addInitScript(() => localStorage.setItem("kanban.onboarding.dialog.shown", "true"));
 				const historyPage = await historyContext.newPage();
 				await historyPage.goto(`${restartedOrigin}/${workspaceId}`);
-				await historyPage.locator(`[data-task-id="${taskId}"]`).first().click();
+				await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(historyPage, taskId));
 				await historyPage.getByRole("button", { name: "展开问答记录" }).click();
 				await historyPage.getByText("在终端作答", { exact: true }).waitFor();
 				expect(await historyPage.getByText("未作答，被新问题取代", { exact: true }).isVisible()).toBe(true);

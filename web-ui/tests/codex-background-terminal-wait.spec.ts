@@ -22,7 +22,7 @@ for (const width of [1280, 390]) {
 		});
 		await page.addScriptTag({ type: "module", url: "/tests/codex-background-terminal-wait-browser-harness.tsx" });
 		await page.getByRole("button", { name: "展开任务卡", exact: true }).click();
-		for (const hostName of ["board", "focus", "all-projects"]) {
+		for (const hostName of ["expanded-row", "focus", "all-projects"]) {
 			const host = page.locator(`[data-background-wait-host="${hostName}"]`);
 			await expect(host.locator("[data-last-conversation-progress-pill]")).toHaveText("10m");
 			await expect(host.locator("[data-agent-response-generation-stopped-pill]")).toHaveCount(0);
@@ -30,12 +30,12 @@ for (const width of [1280, 390]) {
 		await expect(page.locator('[data-cross-project-task-switcher-section="running"]')).toHaveCount(1);
 		await page.clock.fastForward(10 * 60_000);
 		await page.getByRole("button", { name: "仅推进等待时间", exact: true }).click();
-		for (const hostName of ["board", "focus", "all-projects"])
+		for (const hostName of ["expanded-row", "focus", "all-projects"])
 			await expect(
 				page.locator(`[data-background-wait-host="${hostName}"] [data-last-conversation-progress-pill]`),
 			).toHaveText("20m");
 		await page.getByRole("button", { name: "收到真实工具结果", exact: true }).click();
-		for (const hostName of ["board", "focus", "all-projects"]) {
+		for (const hostName of ["expanded-row", "focus", "all-projects"]) {
 			const host = page.locator(`[data-background-wait-host="${hostName}"]`);
 			await expect(host.locator("[data-last-conversation-progress-pill]")).toHaveText("now");
 			await expect(host.locator("[data-agent-response-generation-stopped-pill]")).toHaveCount(0);

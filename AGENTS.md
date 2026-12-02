@@ -81,8 +81,9 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **工作区 JSON 是已提交快照的投影**：读取和缓存必须识别快照日志与 `workspaceStateSnapshotCommitId`；后续写入先恢复投影再比较 revision，不重做业务变更。新旧写锁协议切换须核验旧写入者退出，回退先投影日志；见 `docs/filesystem-kernel-write-locks-and-workspace-state-snapshot-commits.md`。
 - **普通主会话完成事件的持久受理不等于应用**：投递回执与 facet 同一次权威快照提交；恢复保留原代、原回合与原捕获时间，不重开 agent 或付费维护。通知对账不冒充送达，见 `docs/high-load-workspace-read-and-hook-lifecycle-event-recovery.md`。
 - **plan 起步与权限档位是两条正交轴**：`startInPlanMode` 不得翻译成降权；harness 表达不了中间档时**只收紧不放宽**（回落「每次询问」，绝不回落全放行）。rationale：`docs/adr/0002-plan-mode-permission-mode-orthogonal.md`。
-- **Shelved 独立于 Stage**：`taskShelvingState` 由服务端卡片动作维护；展示用 `BoardDisplayGroupId`，持久看板仍只有五个真实 Stage。搁置卡禁止自动移列，解除后不重放旧活动；边界与验收见 `docs/task-shelving-state-and-display-groups.md`。
-- **BoardCard 有两条平行宿主链**（主看板 `board-column.tsx` + Focus View `column-context-panel.tsx`）：新增/改 per-card action 必须两边 gating 同步，否则按钮渲染了却什么都不做（已发 bug）。卡片上的关系**徽标与横幅**（dd2db 阶段 2 起）同此规则。细节：`docs/architecture.md` 的 BoardCard 小节。
+- **Viewing System：范围只做过滤、分组只做分区、时间窗只作用于取景**：首页与 Focus View 左栏只有一套视图，唯一数据源是跨项目条目；分组纯函数在 core（`viewing-system-task-section-grouping.ts`，CLI 共用），分区怎么画只按分区 ID 查表。**禁止按「范围 × 分组」组合分支**，行上信息按条目事实判定。见 `docs/viewing-system-scope-grouping-and-activity-window.md`。
+- **Shelved 独立于 Stage**：`taskShelvingState` 由服务端卡片动作维护；Shelved 是视图里的独立分区，持久看板仍只有五个真实 Stage。搁置卡禁止自动移列，解除后不重放旧活动；边界与验收见 `docs/task-shelving-state-and-display-groups.md`。
+- **卡片动作有两条 handler 链**（当前项目：App 单点组装的 `currentProjectTaskCardsForRowExpansion` / Focus View 焦点卡；其他项目：`use-task-card-action-handlers-for-other-project-cards-…`），门控统一走 `buildTaskCardBusinessProps`：新增/改 per-card action 必须两条链同步，否则按钮渲染了却什么都不做（旧 BoardCard 双宿主时代已发 bug）。卡片上的关系**徽标与横幅**同此规则。细节：`docs/architecture.md` 的 Task card handler chains 小节。
 - **Done 卡复用完整工作台但禁止执行**：会话中断保留原列，浏览器与项目计数都不得将其推断为结案；历史 query 不启动 agent 或创建工作树；Findings 与 Prompts 的会话归属不能依赖实时聊天投影或仅按卡片 ID 判断。执行入口及历史来源见 `docs/done-task-read-only-workbench.md`。
 - **工作单元间关系账本只追加、不可撤销**（dd2db，`src/inter-work-unit-relation-ledger/`，库在 `~/.cline/kanban/inter-work-unit-relation-ledger/`）：验证关系相关的 UI / CLI 须同时隔离 HOME 与 `KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT`（后者优先于 HOME；`dev:full` 默认已隔离账本），绝不对真实 HOME 的 runtime 造数据——写进去的事件删不掉，只能追加补偿。记录型关系是读时从事件推出的投影，改投影规则要升 `RECORDED_INTER_WORK_UNIT_RELATION_PROJECTION_TABLE_VERSION`。
 - **对其他实例开放的 procedure 默认拒绝**：来访实例只能调用 `src/core/peer-kanban-instance-ingress-procedure-classification.ts` 登记的 procedure，每个 procedure 必须从路由器的共同基座构造（穷尽性测试会拦）。限定项目 ID（`<实例>~<workspaceId>`）绝不进本机 scope 解析或路径拼接；来访方的页面 nonce 与 CLI 声明头不在所属实例解析。见 `docs/peer-kanban-instance-access-and-unified-board.md`。
@@ -90,7 +91,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **查卡恢复必须按执行归属判断**：其他实例启动不等于本轮查询经历重启；只收口归属已退出的轮次，心跳不可读时保留未知态。持久图片与文本协议适配见 `docs/architecture/task-lookup-query-execution-ownership-and-persistent-prompt-images.md`。
 - **手机 Focus View 的三处展开必须独立**：上方导航与工具、Task Card 详情、下方按键栏只共享单一闲置收起通知，手动展开互不联动；滚轮按钮经 xterm 滚轮入口驱动当前会话，阅读模式滚当前文档。所有权、Chrome 合成事件兼容与验证见 `docs/mobile-focus-view-collapsible-controls-and-mouse-wheel-scrolling.md`。
 - **后台启动终端的估算尺寸须匹配响应式布局**：手机终端使用整页宽度，不能扣掉桌面并排 diff 的宽度；否则 Codex 可能以 1–3 列启动，首条提示词一直等到打开详情后才投递。证据与验收见 `docs/post-mortems/codex-mobile-background-startup-terminal-width-2026-10-19.md`。
-- **Focus View 的 stage 卡头也有两份渲染**：行内卡头 + `StageHeaderRails` 钉住的孪生卡头（不透明 overlay，钉住时盖住行内卡头）。卡头上的状态与交互必须两边都接（孪生卡头曾写死「已展开」、折不动，两次被报）；跳到某 stage 不能用 `scrollIntoView({block:"start"})`（落点正在 rail 之下），rail 条目几何与滚动落点的单一真源是 `stage-header-rail-geometry.ts`。
+- **Focus View 的分区卡头也有两份渲染**：行内卡头 + `FocusViewGroupHeaderRails` 钉住的孪生卡头（不透明 overlay，钉住时盖住行内卡头）。卡头上的状态与交互必须两边都接（旧 `StageHeaderRails` 的孪生卡头曾写死「已展开」、折不动，两次被报）；跳到某分区不能用 `scrollIntoView({block:"start"})`（落点正在 rail 之下），rail 条目几何与滚动落点的单一真源是 `stage-header-rail-geometry.ts`。
 - **隐式续跑的 cwd-latest 必须保持任务目录范围**：Codex `resume/fork --last` 的隔离配置放在子命令后；显式 ID 的跨目录复用保留。不能用「切换执行 cwd」代替「重新选会话」。原生回归、OMP 例外与后备方案见 `docs/runbooks/agent-conversation-resume-working-directory-isolation.md`。
 - **Claude `/background`，或在空输入框按 ←（agent view 手势，改不了键但可在 `/config` 关掉「← opens agents」，kanban 里多为误触），会把对话搬进 Claude 自己的守护进程**，之后按 id 续跑会被拒绝并秒退。续跑前预检 `claude-code-background-session-ownership-preflight-before-resume.ts` 负责处理：后台会话 idle 且输入框为空时才自动收回，否则拒绝，并盯梢等待或交给终端面板一键接管。注意 Claude 报的 `idle` 不排除外部编辑器 / 未提交草稿；`claude agents --json` 还会列出退役后台任务的残留（无 `pid`），不算占用。守护进程的 env 继承自第一个拉起它的进程（已实测），所以 `/bg` 出去的会话，hook 可能报到别的任务上（未修）。全文：`docs/post-mortems/claude-code-background-session-resume-refusal-2026-10-07.md`。
 - **诊断与告警要留得住、但不参与决策**：运行时 stderr 由镜像带时间戳落盘，journal 按日分段只追加；任务告警档案（`src/task-incident-event-archive/`）只用于观察取证，任何运行时决策不得读它。吞错与 fail-open 降级须计数留痕或另存原文；留存旁路文件不得放进 workspace 目录（重复项目合并会拒绝不认识的文件）；测试须隔离档案、镜像与另存根目录。见 `docs/durable-retention-of-diagnostics-and-task-incidents.md`。
@@ -125,7 +126,8 @@ web-ui：
 | 文档 | 内容 |
 | --- | --- |
 | `installation.md` | 安装单一出处（前置要求 / 三项目依赖 / 全局 link / 卸载） |
-| `docs/architecture.md` | 系统图、运行时模式、所有权表、BoardCard 双宿主小节 |
+| `docs/architecture.md` | 系统图、运行时模式、所有权表、卡片动作 handler 链小节 |
+| `docs/viewing-system-scope-grouping-and-activity-window.md` | 统一任务视图：项目范围 × 分组模式、时间窗与排序、项目 / 设备筛选、顺序锁、多选发起、已退役的看板与 PDV 旧锚点承接 |
 | `docs/task-assistance-api-provider-routing.md` | 辅助 AI API 主备路由、持久冷却、图片兼容及轻量项目归属 Context |
 | `docs/task-editor-floating-window-and-project-assignment.md` | 创建与 Backlog 共用浮窗、设置显示偏好、项目迁移恢复及单轮 AI 分析 |
 | `docs/non-modal-floating-form-windows-and-retained-sessions.md` | 通用填写浮窗、常驻宿主、实例归属、焦点层级及跨页面保存 |

@@ -618,7 +618,6 @@ const ALT = isMacPlatform ? "⌥" : "Alt";
 const ESSENTIAL_SHORTCUTS = [
 	{ keys: [MOD, "K"], label: "Search tasks" },
 	{ keys: ["C"], label: "New task" },
-	{ keys: [MOD, "B"], label: "Start ready backlog tasks" },
 	{ keys: [MOD, "Shift", "S"], label: "Settings" },
 	{ keys: [MOD, "G"], label: "Toggle git view" },
 	{ keys: [MOD, "J"], label: "Toggle terminal" },

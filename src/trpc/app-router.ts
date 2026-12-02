@@ -47,6 +47,7 @@ import type {
 	RuntimeConversationSessionTurnProjectionRequest,
 	RuntimeConversationSessionTurnProjectionResponse,
 	RuntimeCreationResolvedSettings,
+	RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest,
 	RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse,
 	RuntimeDebugResetAllStateResponse,
 	RuntimeDeferredRestorationHarnessNotificationsRequest,
@@ -297,6 +298,7 @@ import {
 	runtimeContinueConnectionRetrySessionsResponseSchema,
 	runtimeConversationSessionTurnProjectionRequestSchema,
 	runtimeConversationSessionTurnProjectionResponseSchema,
+	runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema,
 	runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema,
 	runtimeDailyWorkProgressRequestSchema,
 	runtimeDailyWorkProgressSummarySchema,
@@ -1472,7 +1474,9 @@ export interface RuntimeTrpcContext {
 		recordTaskOpenedByUser: (
 			input: RuntimeRecordTaskOpenedByUserRequest,
 		) => Promise<RuntimeRecordTaskOpenedByUserResponse>;
-		listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon: () => Promise<RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse>;
+		listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon: (
+			input?: RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest,
+		) => Promise<RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse>;
 		readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries: (
 			input: RuntimeReadTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntriesRequest,
 		) => Promise<RuntimeReadTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntriesResponse>;
@@ -3456,12 +3460,13 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 		.mutation(async ({ ctx, input }) => {
 			return await ctx.projectsApi.recordTaskOpenedByUser(input);
 		}),
-	// 跨项目切换面板「显示更早」：按放宽后的时间窗现算全部项目的条目（不进广播）。
+	// 统一任务视图的 30 天 / 全部时间窗：按放宽后的时间窗现算本机项目的条目（不进广播）。输入可选，兼容旧 bundle。
 	listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon:
 		procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+			.input(runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema.optional())
 			.output(runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema)
-			.query(async ({ ctx }) => {
-				return await ctx.projectsApi.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon();
+			.query(async ({ ctx, input }) => {
+				return await ctx.projectsApi.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon(input);
 			}),
 	// 跨项目切换面板：其他项目任务 worktree 的 git 元数据（ahead/behind、未提交改动），面板可见时按需轮询。
 	// 非 workspace-scoped：按 input 里每条的 workspaceId 读；服务端按键缓存并用 fs-stat 门控。

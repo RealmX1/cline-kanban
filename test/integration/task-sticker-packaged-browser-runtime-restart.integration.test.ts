@@ -15,6 +15,11 @@ import {
 	sigkillChildProcessAndWaitForExit,
 	waitForRuntimeServerStartupBannerOrSigkillChild,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
+import {
+	buildViewingSystemPreferencesInitScript,
+	hoverViewingSystemRowUntilFullTaskCard,
+	viewingSystemMainTaskRowByTaskId,
+} from "./viewing-system-real-browser-locators";
 
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit());
@@ -86,9 +91,13 @@ describe(
 					const secondContext = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
 					await Promise.all(
 						[firstContext, secondContext].map((context) =>
-							context.addInitScript(() => {
-								localStorage.setItem("kanban.onboarding.dialog.shown", "true");
-							}),
+							Promise.all([
+								context.addInitScript(() => {
+									localStorage.setItem("kanban.onboarding.dialog.shown", "true");
+								}),
+								// 夹具卡的时间戳是 1 / 2（远早于默认 7 天时间窗），统一任务视图要切到「全部」才列出。
+								context.addInitScript(buildViewingSystemPreferencesInitScript({ activityWindow: "all_time" })),
+							]),
 						),
 					);
 					const firstPage = await firstContext.newPage();
@@ -110,9 +119,10 @@ describe(
 							}),
 						),
 					);
-					const firstCard = firstPage.locator(`[data-task-id="${card.id}"]`);
+					// 便签只画在行 hover 展开的完整卡上。
+					const firstCard = viewingSystemMainTaskRowByTaskId(firstPage, card.id);
+					await hoverViewingSystemRowUntilFullTaskCard(firstPage, firstCard);
 					await firstCard.getByRole("button", { name: "便签 2", exact: true }).waitFor();
-					await firstCard.hover();
 					await firstPage
 						.locator("[data-task-sticker-overlay]")
 						.getByRole("button", { name: "收起便签", exact: true })
@@ -125,7 +135,10 @@ describe(
 								result.taskCardSnapshot.taskCard.taskStickerEntries?.[0]?.isCollapsed,
 						).toBe(true);
 					});
-					await secondPage.locator(`[data-task-id="${card.id}"]`).hover();
+					await hoverViewingSystemRowUntilFullTaskCard(
+						secondPage,
+						viewingSystemMainTaskRowByTaskId(secondPage, card.id),
+					);
 					await secondPage
 						.locator("[data-task-sticker-overlay]")
 						.getByRole("button", { name: "展开便签", exact: true })
@@ -146,9 +159,15 @@ describe(
 					await restartedContext.addInitScript(() =>
 						localStorage.setItem("kanban.onboarding.dialog.shown", "true"),
 					);
+					await restartedContext.addInitScript(
+						buildViewingSystemPreferencesInitScript({ activityWindow: "all_time" }),
+					);
 					const restartedPage = await restartedContext.newPage();
 					await restartedPage.goto(`${restarted.origin}/${workspaceId}`);
-					await restartedPage.locator(`[data-task-id="${card.id}"]`).hover();
+					await hoverViewingSystemRowUntilFullTaskCard(
+						restartedPage,
+						viewingSystemMainTaskRowByTaskId(restartedPage, card.id),
+					);
 					await restartedPage
 						.locator("[data-task-sticker-overlay]")
 						.getByRole("button", { name: "展开便签", exact: true })

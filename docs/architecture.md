@@ -195,44 +195,44 @@ Components in `web-ui/src/components/` are mostly rendering and composition. Goo
 
 `web-ui/src/runtime/` holds client-side query helpers and persistence glue. One of the guardrails we now enforce is that raw workspace TRPC client creation should stay concentrated in the runtime query helpers rather than spread through arbitrary components.
 
-### BoardCard dual host chains
+### Task card handler chains（当前项目 / 其他项目）
 
 `TaskCardBody` 按「项目／Git／时间摘要 → Agent 与标题 → 独立状态提示 → 阶段目标 → 当前行动与详情」呈现。摘要固定为两行三列：项目／base 关系／Dirty，时间／部署覆盖／已提交 Diff。有行数统计时，中间列优先从卡宽的相同比例起点对齐；窄卡和长统计可让项目列收窄，空统计释放宽度。Dirty 文件数使用 `Files` 图标并保留读屏文字；同一行的格子等高，格内内容垂直居中。窄宽只允许单元格内部换行，项目名优先读取现有项目上下文的正式显示名，按最多 20 个可见字符截断并保留完整 Tooltip 和无障碍名称。摘要由 `task-card-summary-metadata.tsx` 和 `task-activity-elapsed-time-pills.tsx` 统一实现；跨项目缩略行、悬浮展开与固定展开复用 `cross-project-task-switcher-row-summary-metadata.tsx` 的同一条目数据，完整卡片仍按需加载并复用实例。接受待确认、排队和恢复提示不得回流到摘要。
 
 卡壳不预留附着区，PDV 与关联导航在桌面经 Portal 脱离列裁切，贴着卡面右侧排列，接近浏览器右沿时翻到左侧；React 归属与 `aria-owns` 保留在原卡。桌面按悬停、键盘聚焦或附加面板打开显示，触屏操作移入卡底并保持至少 44px 命中区。Prompt 与结案主按钮用 `long_press_primary_button` 显式启用附加菜单（500ms、移动超过 8px 取消），终端重启保留独立菜单入口；新触摸手势在捕获阶段清除缩略行上一轮释放点击的抑制状态。
 
-两种 Focus View 的分组标题共用 `FocusViewGroupHeader`：普通标题为 28px / 13px；具备鼠标 hover 的桌面上，视口外分组使用 24px 无名称项，名称与数量通过 Tooltip 和无障碍描述保留。连续紧凑项按至少 96px 宽、4px 间距多列排列，焦点副本独占整行，上下轨道中只有一个标题的行铺满宽度。Pinned 展开时固定展示并独立滚动；收起且不保留焦点行时，经 `fixedTopGroupIds` 并入共享顶轨及遮挡、跳转预算。触屏仍使用带名称的普通单列标题。其他标题是否压缩按分组范围判定，与选择哪张任务无关。
+Focus View 左栏（`ViewingSystemPanel`）的分组标题用 `FocusViewGroupHeader`：普通标题为 28px / 13px；具备鼠标 hover 的桌面上，视口外分组使用 24px 无名称项，名称与数量通过 Tooltip 和无障碍描述保留。连续紧凑项按至少 96px 宽、4px 间距多列排列，焦点副本独占整行，上下轨道中只有一个标题的行铺满宽度。Pinned 展开时固定展示并独立滚动；收起且不保留焦点行时，经 `fixedTopGroupIds` 并入共享顶轨及遮挡、跳转预算。触屏仍使用带名称的普通单列标题。其他标题是否压缩按分组范围判定，与选择哪张任务无关。
 
-排列、吸顶分类、焦点副本限高和跳转统一使用 `stage-header-rail-geometry.ts` 的行模型。跳转按目标落点预测排列；All projects 首次挂载完整焦点副本后只补齐同一次跳转，用户已自行滚动时取消补偿。修改标题几何时同步验证 `focus-view-compact-group-headers.spec.ts` 的真实组件场景，不能重新引入“分组数 × 单行高度”的假设。
+排列、吸顶分类、焦点副本限高和跳转统一使用 `stage-header-rail-geometry.ts` 的行模型。跳转按目标落点预测排列；首次挂载完整焦点副本后只补齐同一次跳转，用户已自行滚动时取消补偿。修改标题几何时同步验证 `focus-view-compact-group-headers.spec.ts` 的真实组件场景，不能重新引入“分组数 × 单行高度”的假设。
 
-两种 Focus View 的 Pinned 固定区与普通分组共用 `FocusViewGroupHeaderRails` 测得的滚动条避让宽度；Pinned 自身出现占宽滚动条时，把该滚动条伸进这条预留槽，分组外框和其中的卡片都与普通分组对齐。面板的 `data-focus-view-column-scroll-boundary` 同时界定固定区与吸顶区的滚轮归属。内部内容可滚时保留原生滚动，到边界后接续同列主列表；外层 rail 仅在主列表到边界后自行滚动，避免标题的少量溢出吞掉整次滚轮。缩放与横向手势保持原生行为，Portal 弹层不属于此 DOM 边界。
+Focus View 的 Pinned 固定区与普通分组共用 `FocusViewGroupHeaderRails` 测得的滚动条避让宽度；Pinned 自身出现占宽滚动条时，把该滚动条伸进这条预留槽，分组外框和其中的卡片都与普通分组对齐。面板的 `data-focus-view-column-scroll-boundary` 同时界定固定区与吸顶区的滚轮归属。内部内容可滚时保留原生滚动，到边界后接续同列主列表；外层 rail 仅在主列表到边界后自行滚动，避免标题的少量溢出吞掉整次滚轮。缩放与横向手势保持原生行为，Portal 弹层不属于此 DOM 边界。
 
 卡片的 Tooltip、快捷菜单、侧边按钮及统计／便签／关联预览通过 `use-task-card-portal-wheel-scroll-forwarding.ts` 在挂载时关联触发控件，嵌套 Portal 沿原入口找到所属卡片和列。浮层自身能滚时保留原生滚动，到边界后复用吸顶栏的滚轮接续；所属列到边界后停住，不滚动页面或相邻列。普通卡片之外的 Tooltip 不转交滚轮。紧凑卡片和跨项目精简行使用同一低对比灰色内描边与浅底色，让摘要和标题归属于同一卡面，内描边不改变测量尺寸。
 
-单项目手机首页（≤768px）按阶段竖排，置顶区与阶段共用 `data-mobile-single-project-home-scroll-container` 滚动边界，渐进加载也以此为 root。仅该宿主传入 `compactRowWithExpandableDetails`：卡片默认只显示摘要、Agent、标题与状态提示，44px 展开按钮显示完整详情和原动作；触屏样式不得覆盖动作区的 `hidden`。展开状态按项目、任务及创建时间隔离，不随推流复位；主列表滚动位置和已加载数量在进入任务后返回时恢复。真实触屏拖拽继续使用原 DnD；旧横向程序化动画在手机上返回未启动，由既有直接移卡路径处理。桌面列宽与折叠偏好保持原有合同。
+手机首页（≤768px）在两种范围下都渲染统一任务视图的竖排面板（`docs/viewing-system-scope-grouping-and-activity-window.md`）：行是精简行，长按展开完整卡片。2026-12-01 前单项目手机首页是按阶段竖排的看板卡列表（`compactRowWithExpandableDetails` 展开按钮、触屏拖拽），随单项目看板一起退役。
 
-同一个 `BoardCard` 组件通过两条平行宿主链渲染；卡片阶段动作（移入 validation、移入 done、restore）必须贯通两条链。commit / open PR 已从所有卡片入口移除，仅保留 Focus View 的 agent 面板入口（`card-detail-view.tsx` 中的 `AgentTerminalPanel` / `AgentConversationChatPanel`）：
+2026-12-01 起没有 `BoardCard` / `BoardColumn` / `KanbanBoard` / `ColumnContextPanel` 了：首页与 Focus View 左栏都是统一任务视图的行（`docs/viewing-system-scope-grouping-and-activity-window.md`），完整卡片只在行展开（hover 浮层 / 固定展开）、Focus View 焦点卡与 Sticky 副本、手机详情顶部卡里出现，卡体统一是 `TaskCardBody`，不再有拖放与 `data-task-id`。commit / open PR 已从所有卡片入口移除，仅保留 Focus View 的 agent 面板入口（`card-detail-view.tsx` 中的 `AgentTerminalPanel` / `AgentConversationChatPanel`）。
 
-- the main board: `kanban-board.tsx` → `board-column.tsx`
-- the Focus View left sidebar: `card-detail-view.tsx` → `detail-panels/column-context-panel.tsx`
+卡片动作的 handler 集合按**卡属于哪个项目**分两条链，新增或修改卡片动作时两条都要接：
 
-宿主链按列筛选下传的 handler（例如 `onMoveToValidationTask={column.id === "review" ? ... : undefined}`），共用卡片业务 props 的路径还经过 `task-card-business-props.ts` 的 `buildTaskCardBusinessProps` 门控。卡片按钮可能满足自身 `columnId` 渲染条件，却因宿主未传入 handler 而点击无效；此类问题已多次发生。新增或修改卡片动作时，应同步 `task-card-body.tsx` 中的渲染条件、业务 props 门控及两条宿主链的 handler 传递；`board-card.tsx` 仅负责拖拽适配。卡体的其余副本——两个置顶板分身、Focus View rail 钉住的焦点卡克隆（`stage-header-rails.tsx`，曾手抄门控漏掉「移到 Review / 取消自动动作」）、All projects 面板的展开行——一律经 `buildTaskCardBusinessProps` 拿同一个 handler 集合，不要再手抄 stage 门控。All projects 面板的当前项目展开行有两处组装 handler 集合的地方，新增卡片动作时两处都要传：Focus View 左栏是 `column-context-panel.tsx`；All projects 首页分区列看板是 App 里的 `use-current-project-task-cards-for-cross-project-task-switcher-row-expansion-on-board-scope-home-page.ts`，与前者同构，也是 KanbanBoard 用的同一组 handler。
+- 当前项目的卡：App 单点组装 `currentProjectTaskCardsForRowExpansion`（`use-current-project-task-cards-for-cross-project-task-switcher-row-expansion-on-board-scope-home-page.ts`），经宿主 context 交给首页与 Focus View 左栏的行展开；Focus View 焦点卡在 `card-detail-view.tsx` 组装。卡片按钮的渲染条件与 handler 门控都走 `task-card-business-props.ts` 的 `buildTaskCardBusinessProps`，不要在宿主里手抄 stage 门控。
+- 其他项目（含同源组里其他设备）的卡：`use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher.tsx` 按卡、按 workspace 构造 handler，不带 overlay（那个项目的 board 不在浏览器里，结果随广播回来）。
 
-**同源项目合成看板的兄弟卡（9256f）**：单项目视图合成同仓库各设备的卡时，两条宿主链与两个置顶板都会收到不属于当前项目的卡，它们的 `card.id` 是复合 ID `same-repository-sibling:<workspaceId>:<taskId>`（`state/same-repository-merged-board.ts`）。复合 ID 只用于分组、`draggableId` 与 `data-task-id`，必须在宿主处还原：`board-column.tsx`、`column-context-panel.tsx`（含折叠分段的焦点 peek）、两个置顶板遇到 `siblingTaskCardsByMergedId` 里有的卡时，改用 `same-repository-merged-board-sibling-task-cards.tsx` 的组件渲染。卡体拿原卡，动作用按卡、按 workspace 的 handler 集合；卡头批量动作只计主成员的卡（`usePrimaryMemberColumnBatchActionScope`，当前设备被筛选隐藏时禁用）。主成员的卡同样要读 `nonDraggableMergedTaskCardIds`（筛选豁免的焦点卡不可拖）。新增卡片动作或卡体副本时，两种卡都要过一遍；不要把复合 ID 交给当前项目的 handler，也不要把兄弟卡写进 `board`。
+卡片按钮可能满足自身 `columnId` 渲染条件，却因宿主未传入 handler 而点击无效；此类问题曾多次发生（旧 `BoardCard` 双宿主链时代），新动作要在两条 handler 链与 `buildTaskCardBusinessProps` 里一起核对。
 
-**per-card 动作的唯一实现在服务端 `taskCardAction.*`**（`src/trpc/task-card-action-api.ts`，契约与错误语义在 `src/core/api-contract.ts` 的 taskCardAction 一节）：启动（`startTaskCardAgentSessionMovingItIntoInProgress`）、移到 review（`moveTaskCardIntoReviewByHandingTurnToUser`）、进出 validation / in_progress 列内重排（`moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffects`）、移入 Done（`moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree`）、从 Done 恢复（`restoreTaskCardFromDoneIntoReviewResumingAgentSession`）、永久删除（`permanentlyDeleteTaskCardsWithFullResourceCleanup`）、改字段（`updateTaskCardFieldValues`）、置顶（`setTaskPinboardPinStateOfTaskCard`），外加只读的 `readTaskCardWithBoardColumn`。主看板、Focus View、跨项目切换面板（All projects）与 kanban CLI 都只调它们，不在浏览器里「改内存 board → 整板 saveState」、也不在 CLI 进程里编排停会话 / 删 worktree。新增卡片动作时直接加在 `taskCardAction.*`，不要再往浏览器 setBoard 路径上加。仍留在浏览器整板保存路径上的只有：建卡（cf427 的「乐观插入 + 先落盘」，见下）、列自动流转（facet 驱动与 auto-review；会话中断保留原列）与 in_progress 列内重排。要点：
+**per-card 动作的唯一实现在服务端 `taskCardAction.*`**（`src/trpc/task-card-action-api.ts`，契约与错误语义在 `src/core/api-contract.ts` 的 taskCardAction 一节）：启动（`startTaskCardAgentSessionMovingItIntoInProgress`）、移到 review（`moveTaskCardIntoReviewByHandingTurnToUser`）、进出 validation / in_progress 列内重排（`moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffects`）、移入 Done（`moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree`）、从 Done 恢复（`restoreTaskCardFromDoneIntoReviewResumingAgentSession`）、永久删除（`permanentlyDeleteTaskCardsWithFullResourceCleanup`）、改字段（`updateTaskCardFieldValues`）、置顶（`setTaskPinboardPinStateOfTaskCard`），外加只读的 `readTaskCardWithBoardColumn`。统一任务视图（首页与 Focus View 左栏）、Focus View 焦点卡与 kanban CLI 都只调它们，不在浏览器里「改内存 board → 整板 saveState」、也不在 CLI 进程里编排停会话 / 删 worktree。新增卡片动作时直接加在 `taskCardAction.*`，不要再往浏览器 setBoard 路径上加。仍留在浏览器整板保存路径上的只有：建卡（cf427 的「乐观插入 + 先落盘」，见下）、列自动流转（facet 驱动与 auto-review；会话中断保留原列）与 in_progress 列内重排。要点：
 
 - 全部 workspace-scoped：作用于 `x-kanban-workspace-id` 指向的**任意**已注册项目，跨项目执行动作不切换浏览器当前项目。
 - 形状统一：board 锁内对最新 board 做纯变更（`mutateWorkspaceState`，写成后广播 `workspace_state_updated` + `projects_updated`）→ 锁外复用 `runtimeApi` / `workspaceApi` 的起停会话与 ensure / 删 worktree。会话 / worktree 的执行期失败回传在响应的 outcome 字段里，不抛错。
 - 同一张卡的生命周期命令经 `task-card-action-per-task-command-serializer.ts` 在进程内串行（防双击、防 done 与 start 交错）；改字段与置顶不排队。
-- 哪种移列走哪个 procedure 由 `src/core/task-card-action-board-column-transitions.ts` 判定（语义源自 `drag-rules.ts`）；启动请求由 `src/core/task-session-start-request-from-board-card.ts` 从卡片构造；字段合并规则在 `src/core/task-card-field-patch-resolution.ts`。
+- 哪种移列走哪个 procedure 由 `src/core/task-card-action-board-column-transitions.ts` 判定；启动请求由 `src/core/task-session-start-request-from-board-card.ts` 从卡片构造；字段合并规则在 `src/core/task-card-field-patch-resolution.ts`。
 - 账本记账：带 CLI 声明头的请求沿用 `kanban_cli_task_*` 旧意图名、记成 CLI 行动者；页面请求用 `web_ui_task_card_action_*`，并把输入里浏览器声明的 `boardMutationInitiator` 合成为该卡的发起方标注（见 `task-card-action-task-mutation-intent-resolution.ts`）。浏览器侧的接线细节见下文 / web-ui 各 hook。
 - 置顶动作统一直调 `taskCardAction.setTaskPinboardPinStateOfTaskCard`；部署版浏览器已迁移，旧 workspace 转发入口及其专用契约已移除。
 
 **浏览器侧接线（2026-10-05）**：
 - 唯一入口 `web-ui/src/state/task-card-action-commands-for-any-workspace.ts`（每个动作一个 `*ThroughRuntime`），编排在 `task-card-action-command-execution.ts`：同一张卡在三处只有一个在途命令（`stores/task-card-action-commands-in-flight-store.ts`，键带 workspace）→ 当前项目写 overlay → 发命令 → 按服务端的动作后快照核对期望（不符立即撤、字段 patch 换成服务端实际写下的值）→ 等广播回灌把 overlay 换成真相（5 秒兜底）；失败立即撤 overlay。
-- **overlay 是硬约束**：浏览器执行命令时绝不改那份会被整板保存的 `board`，只写不持久化的 overlay（`stores/pending-task-card-command-board-overlay-store.ts` + 纯函数 `state/pending-task-card-command-board-overlay.ts`），App 渲染 `displayedBoard = apply(board, overlay)`。若浏览器先把乐观结果写进 board 并抢先保存，服务端命令会看到「卡已经在 Done」而跳过停会话 / 删 worktree。拖放落点因此按 taskId 解出（`resolveTaskCardDropFromDragResultByTaskId`），不信任 `displayedBoard` 的下标。
-- 其他项目（All projects 面板的行动作、展开行、原地编辑 backlog 卡、Board Scope 往别的项目建卡）调同一组命令，只是不带 overlay（那个项目的 board 不在浏览器里，结果随 `projects_updated` 回来），见 `hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher.tsx`。例外是同源项目合成看板的兄弟卡：浏览器里有那个项目的快照，动作带 `boardForOptimisticOverlay`，并按 workspace 叠 overlay（`usePendingTaskCardCommandBoardOverlayEntriesByWorkspaceIds`），快照体现效果后清除。
+- **overlay 是硬约束**：浏览器执行命令时绝不改那份会被整板保存的 `board`，只写不持久化的 overlay（`stores/pending-task-card-command-board-overlay-store.ts` + 纯函数 `state/pending-task-card-command-board-overlay.ts`），App 渲染 `displayedBoard = apply(board, overlay)`。若浏览器先把乐观结果写进 board 并抢先保存，服务端命令会看到「卡已经在 Done」而跳过停会话 / 删 worktree。
+- 其他项目（统一任务视图里其他项目的行动作、展开行、原地编辑 backlog 卡、Board Scope 往别的项目建卡）调同一组命令，只是不带 overlay（那个项目的 board 不在浏览器里，结果随 `projects_updated` 回来），见 `hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher.tsx`。
 - 编辑器保存只发「表单值 ≠ 铺表单时的卡片」的字段（`hooks/task-editor-changed-task-card-field-value-patch.ts`），编辑期间别人改的、用户没动的字段不会被旧值顶掉；Save & Start 等保存命令结算后才启动。
 - 建卡（含 Board Scope 往其他项目建卡）不走 taskCardAction：卡片由浏览器用 core 同一个纯函数算出、id 取 runtime 预分配池，经 `workspace.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart` 落盘（cf427）；目标是其他项目时本页 board 不动。
 - 浏览器 vs 服务端的回灌对账由 `use-workspace-sync` 的三方合并（cf427）负责：本地防抖保存与服务端命令的写入交错时，保存撞 CONFLICT → 取回 → 按基线 / 本地 / 远端三方合并后重放，命令写下的列与字段以远端为准。

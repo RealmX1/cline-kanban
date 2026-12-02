@@ -1,13 +1,9 @@
-import type {
-	DraggableProvidedDraggableProps,
-	DraggableProvidedDragHandleProps,
-	DraggableStyle,
-} from "@hello-pangea/dnd";
 import {
 	getRuntimeAgentCatalogEntry,
 	isRuntimeAgentSessionSummaryRenderedAsConversationPanel,
 } from "@runtime-agent-catalog";
 import { collectTaskConversationSessionActivityObservations } from "@runtime-agent-conversation-activity-observation";
+import { buildCrossProjectTaskSwitcherEntryKey } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
 	deriveSessionRecentEffectiveActivityDisplayLiveness,
 	isNeverStartedPlaceholderTaskSessionSummary,
@@ -21,8 +17,6 @@ import {
 	Archive,
 	ArchiveRestore,
 	Check,
-	ChevronDown,
-	ChevronUp,
 	ClipboardCheck,
 	Copy,
 	Eye,
@@ -37,10 +31,10 @@ import {
 	RotateCcw,
 	StickyNote,
 	Trash2,
+	Undo2,
 } from "lucide-react";
 import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
-import { memo, useEffect, useId, useMemo, useReducer, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import { AutomaticAgentFailureContinuationNotice } from "@/components/automatic-agent-failure-continuation-notice";
@@ -61,7 +55,6 @@ import {
 	TaskCardPeerInstanceOwnershipTransferNotice,
 } from "@/components/peer-task-claim/task-card-peer-instance-ownership-transfer-notice";
 import { PostDeployVerificationEntryNavigationButton } from "@/components/post-deploy-verification/post-deploy-verification-entry-navigation-button";
-import { boardTaskCardAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import { PrimaryActionButtonWithAdditionalActionMenu } from "@/components/primary-action-button-with-additional-action-menu";
 import { TaskActivityElapsedTimePills } from "@/components/task-activity-elapsed-time-pills";
 import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
@@ -79,7 +72,6 @@ import { TaskPromptSubmissionAcceptanceNotice } from "@/components/task-prompt-s
 import { TaskRelatedTasksPreviewButton } from "@/components/task-related-tasks-preview-button";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
-import { ColumnIndicator } from "@/components/ui/column-indicator";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip } from "@/components/ui/tooltip";
 import { resolveBoardColumnTitle } from "@/data/board-data";
@@ -94,10 +86,6 @@ import type {
 	RuntimeTaskConversationSessionActivityObservation,
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
-import {
-	isCompactTaskRowExpandedInSession,
-	setCompactTaskRowExpandedInSession,
-} from "@/stores/compact-task-row-expansion-session";
 import { useCrossProjectTaskWorktreeGitMetadataSnapshotValue } from "@/stores/cross-project-task-worktree-git-metadata-store";
 import { useQueuedTaskPromptDeliveryProjectionsForTask } from "@/stores/queued-task-prompt-delivery-projection-store";
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceSnapshotValue } from "@/stores/workspace-metadata-store";
@@ -186,48 +174,26 @@ export interface TaskCardBusinessProps {
 }
 
 /**
- * 注入式 DnD 绑定。由 `BoardCard` 从 `@hello-pangea/dnd` 的 `provided`/`snapshot`
- * 装配后下传；`TaskCardBody` 自身不引用 `<Draggable>`，因此可被各种无 DnD 的副本渲染角色复用。
- */
-export interface TaskCardBodyDragBindings {
-	innerRef: (element?: HTMLElement | null) => void;
-	draggableProps: DraggableProvidedDraggableProps;
-	dragHandleProps: DraggableProvidedDragHandleProps | null;
-	isDragging: boolean;
-	draggableStyle?: DraggableStyle;
-}
-
-/**
  * 同一张任务卡在界面上可能同时存在多份 DOM，本枚举声明「这一份是哪一份」。
  *
- * 只有 `canonical_card_in_its_stage_list` 那一份携带 `data-task-id` / `data-verification-anchor`
- * 并绑定 DnD。这不是风格偏好而是硬约束：程序化拖动、Focus View 居中滚动、sticky 几何测量、
- * Post-Deploy Verification 高亮全都以「`data-task-id` 全局唯一」为前提。
+ * 卡体一律不输出 `data-task-id` / 任务卡验证锚点：统一任务视图里任务的 DOM 身份与锚点在它的主行上
+ * （`cross-project-task-switcher-section-row:*`），单项目看板与它的可拖本体卡已随统一任务视图退役。
  */
 export type TaskCardBodyRenderRole =
-	// 本体：卡片在它自己所属 stage 列表里的那一份，唯一可拖、唯一持有 DOM 身份。
-	| "canonical_card_in_its_stage_list"
-	// Focus View：焦点卡滚出视野时，跟着 sticky stage 卡头一起留在视野里的那份只读副本。
-	// 纯为「别让我正在看的任务跑出屏幕」而存在，因此关掉全部卡级指针交互，只留 hover 动作组。
-	| "focused_card_copy_under_sticky_stage_header"
-	// All projects 左栏的当前任务副本：分组外保底展示或上下沿 Sticky，无本体 DOM 身份与卡级导航。
+	// 统一任务视图左栏的当前任务副本：分组外保底展示或上下沿 Sticky，无本体 DOM 身份与卡级导航。
 	| "focused_task_card_copy_in_cross_project_task_switcher"
-	// 手机详情顶部的当前任务副本：完整元数据、常驻触控动作，不拖拽、不持有本体 DOM 身份、不点击跳转。
+	// 手机详情顶部的当前任务副本：完整元数据、常驻触控动作，不点击跳转。
 	| "focused_task_card_copy_in_mobile_detail_header"
-	// Task Pinboard：被置顶的卡片在置顶板里的分身。除不可拖、不持有 DOM 身份外，
-	// 交互与本体一致（单击进详情、双击改标题、全部动作按钮）。
-	| "pinned_card_copy_in_task_pinboard"
-	// All projects 切换面板里原地展开的一行（hover 展开 / 固定展开，可以是任何项目的卡）。同置顶板分身：不可拖、
-	// 不持有 DOM 身份，动作按钮与本体一致；不显示置顶板专属的 stage 标签与原因行。单击与点那一行的精简行
-	// 同一结果（面板的主动作是切换任务）：不延迟、不接双击改标题（铅笔照旧可改），Done 也能点开。
+	// 统一任务视图里原地展开的一行（hover 展开 / 固定展开，可以是任何项目的卡）。不持有 DOM 身份，带全部动作按钮。
+	// 单击与点那一行的精简行同一结果（面板的主动作是切换任务）：不延迟、不接双击改标题（铅笔照旧可改），Done 也能点开。
+	// Backlog 行与精简行共用多选发起的选择（键 = (workspaceId, taskId)）。
 	| "expanded_card_copy_in_cross_project_task_switcher_row"
 	// Post-Deploy Verification 面板里一个任务条目的上半部分（下半部分的核对清单由条目 wrapper 自己渲染）。
-	// 不可拖；`data-task-id` 与 verification 锚点留在 wrapper 上（wrapper 挂 `verification-panel-task:<taskId>`），
-	// 卡体副本一律不输出。其余交互与置顶板分身一致、即与本体一致：单击进详情（会跳转的列延迟单击留出双击窗口）、
-	// 双击改标题、全部动作按钮（结案 等动作照样经看板同一组 handler，因而同样过 PDV 门禁）；Done 卡也可点开。
-	// 不显示置顶板专属的 stage 标签与原因行——所在列由 wrapper 的徽标表达。
+	// `data-task-id` 与 verification 锚点留在 wrapper 上（wrapper 挂 `verification-panel-task:<taskId>`）。单击进详情
+	// （会跳转的列延迟单击留出双击窗口）、双击改标题、全部动作按钮（结案 等动作照样经同一组 handler，因而同样过 PDV
+	// 门禁）；Done 卡也可点开。所在列由 wrapper 的徽标表达。
 	| "task_card_copy_in_post_deploy_verification_panel_entry"
-	// 关联列表旁的完整可操作副本：无本体身份、无拖拽，也不递归打开关联预览。
+	// 关联列表旁的完整可操作副本：不递归打开关联预览。
 	| "task_card_copy_in_related_task_preview"
 	| "permanently_deleted_task_history_card";
 
@@ -261,9 +227,7 @@ export interface TaskCardBodyCrossProjectTaskSwitcherRowElements {
  * 各处 JSX 只读布尔、不再重复判角色。
  */
 type TaskCardBodyLivePresentationProps = TaskCardBusinessProps & {
-	drag?: TaskCardBodyDragBindings | null;
-	renderRole?: TaskCardBodyRenderRole;
-	compactRowWithExpandableDetails?: boolean;
+	renderRole: TaskCardBodyRenderRole;
 	/**
 	 * 非 null = 这张卡属于**另一个**项目（All projects 面板的展开行）。卡体里几个推流 store 只按 taskId 分键、只装
 	 * 当前项目的数据，跨项目同号会读到别人的值，所以此时一律不读它们：git 元数据改读跨项目轮询 store，资源占用与
@@ -274,19 +238,8 @@ type TaskCardBodyLivePresentationProps = TaskCardBusinessProps & {
 	taskCardWorkspaceIdForCrossProjectGitMetadataPolling?: string | null;
 	/** 完整关联预览只消费已核对创建时间的局部快照；null 或缺省均表示未知，不回退到共享 store。 */
 	relatedTaskPreviewWorktreeGitMetadataSnapshot?: ReviewTaskWorkspaceSnapshot | null;
-	/** 仅置顶板分身：分身上 stage 标签的展示名，取自该卡真正所在 board 列的 `title`（trash 即 "已结案"）。 */
-	stageDisplayNameForTaskPinboardCopy?: string;
-	/** 仅置顶板分身：点 stage 标签跳回原 stage 里的本体卡并高亮。 */
-	onNavigateToCanonicalCardInItsStage?: (taskId: string) => void;
-	/** 仅置顶板分身：点置顶原因行编辑原因。 */
-	onEditTaskPinboardPinReason?: (taskId: string) => void;
 	/** 仅 All projects 切换面板的行副本，见 TaskCardBodyCrossProjectTaskSwitcherRowElements。其他角色下忽略。 */
 	crossProjectTaskSwitcherRowElementsMergedIntoCardCopy?: TaskCardBodyCrossProjectTaskSwitcherRowElements | null;
-	/**
-	 * 本体在 DOM 上的身份键，缺省是 card.id。同源项目合成看板里其他设备的卡（兄弟卡）任务号可能与本机的卡相同，
-	 * 用合成后的复合 ID 输出 `data-task-id`，保住全局唯一；这样的卡不输出 PDV 锚点（锚点只指向当前项目的卡）。
-	 */
-	canonicalDomIdentityTaskKey?: string;
 };
 type TaskCardBodyResolvedPresentationProps = Omit<TaskCardBodyLivePresentationProps, "columnId"> & {
 	columnId: BoardColumnId | null;
@@ -345,22 +298,15 @@ export const TaskCardBody = memo(function TaskCardBody(
 		workspacePath,
 		resolveTaskWorkspaceAbsoluteDirectoryPath,
 		defaultAgentId = null,
-		drag = null,
-		renderRole = "canonical_card_in_its_stage_list",
-		compactRowWithExpandableDetails = false,
-		stageDisplayNameForTaskPinboardCopy,
-		onNavigateToCanonicalCardInItsStage,
-		onEditTaskPinboardPinReason,
+		renderRole,
 		taskCardOwnedByOtherProjectWorkspaceId = null,
 		taskCardWorkspaceIdForCrossProjectGitMetadataPolling = null,
 		relatedTaskPreviewWorktreeGitMetadataSnapshot = null,
 		crossProjectTaskSwitcherRowElementsMergedIntoCardCopy = null,
-		canonicalDomIdentityTaskKey,
 	} = presentation;
 
 	const visualDensity = useTaskCardBodyVisualDensity();
-	const isCompactRowInFocusViewLeftColumn =
-		compactRowWithExpandableDetails || visualDensity === "compact_row_in_focus_view_left_column";
+	const isCompactRowInFocusViewLeftColumn = visualDensity === "compact_row_in_focus_view_left_column";
 	const isRelatedTaskPreviewCopy = renderRole === "task_card_copy_in_related_task_preview";
 	const sideAttachmentsId = useId();
 	const [isHovered, setIsHovered] = useState(false);
@@ -377,16 +323,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 		taskCommentsDialog?.currentWorkspaceId;
 	const taskWorkspaceId =
 		taskCardOwnedByOtherProjectWorkspaceId ?? taskCardWorkspaceIdForCrossProjectGitMetadataPolling;
-	const compactTaskRowIdentity = JSON.stringify([
-		renderRole,
-		taskCommentsWorkspaceId ?? workspacePath ?? null,
-		card.id,
-		card.createdAt,
-		compactRowWithExpandableDetails,
-	]);
-	const [, refreshCompactTaskRowExpansion] = useReducer((revision: number) => revision + 1, 0);
-	const isCompactTaskRowExpanded = isCompactTaskRowExpandedInSession(compactTaskRowIdentity);
-	const isCompactTaskRowCollapsed = compactRowWithExpandableDetails && !isCompactTaskRowExpanded;
 	const usesIdentityBoundRelatedTaskPreviewGitMetadata = renderRole === "task_card_copy_in_related_task_preview";
 	const currentProjectReviewWorkspaceSnapshot = useTaskWorkspaceSnapshotValue(
 		isTaskCardOwnedByOtherProject || usesIdentityBoundRelatedTaskPreviewGitMetadata ? null : card.id,
@@ -410,27 +346,25 @@ export const TaskCardBody = memo(function TaskCardBody(
 	});
 	const [openedQuickActionMenu, setOpenedQuickActionMenu] = useState<"done" | "prompt" | null>(null);
 	const isTrashCard = columnId === "trash";
-	// 只有本体持有 DOM 身份（data-task-id / data-verification-anchor）与 DnD 绑定，见 TaskCardBodyRenderRole。
-	const emitsCanonicalDomIdentity = renderRole === "canonical_card_in_its_stage_list";
-	// 多选发起（只在各 Stage 列表里的本体卡上）：选择键与 DOM 身份一致（合成看板里其他设备的卡是复合 ID）。
-	const backlogBatchStartSelectionKey = canonicalDomIdentityTaskKey ?? card.id;
-	const backlogBatchStartSelectionStateOfCard =
-		useBacklogTaskCardBatchStartSelectionStateOfCard(backlogBatchStartSelectionKey);
+	// 左栏当前任务副本（分组外保底展示或上下沿 Sticky）是只读镜像：卡级指针交互一律关闭。
+	const isPassiveFocusedTaskCardCopy = renderRole === "focused_task_card_copy_in_cross_project_task_switcher";
+	const isMobileDetailHeaderCopy = renderRole === "focused_task_card_copy_in_mobile_detail_header";
+	// All projects 切换面板的行副本：单击必须与点精简行同一结果（见 TaskCardBodyRenderRole），Done 卡也能点开。
+	const usesInFlowActionToolbar = isMobileDetailHeaderCopy || isRelatedTaskPreviewCopy;
+	const isCrossProjectTaskSwitcherRowCopy = renderRole === "expanded_card_copy_in_cross_project_task_switcher_row";
+	// 多选发起：统一任务视图里展开成整卡的 Backlog 行与它的精简行共用同一选择，键 = (workspaceId, taskId)。
+	const backlogBatchStartSelectionKey =
+		isCrossProjectTaskSwitcherRowCopy && taskWorkspaceId
+			? buildCrossProjectTaskSwitcherEntryKey(taskWorkspaceId, card.id)
+			: null;
+	const backlogBatchStartSelectionStateOfCard = useBacklogTaskCardBatchStartSelectionStateOfCard(
+		backlogBatchStartSelectionKey ?? "",
+	);
 	const toggleBacklogTaskCardBatchStartSelection = useToggleBacklogTaskCardBatchStartSelection();
 	const isBacklogBatchStartSelectable =
-		emitsCanonicalDomIdentity && columnId === "backlog" && backlogBatchStartSelectionStateOfCard.isSelectable;
-	// sticky 卡头副本纯为「别让焦点卡跑出屏幕」而存在，是只读镜像：卡级指针交互一律关闭。
-	const isPassiveFocusedTaskCardCopy =
-		renderRole === "focused_card_copy_under_sticky_stage_header" ||
-		renderRole === "focused_task_card_copy_in_cross_project_task_switcher";
-	const isMobileDetailHeaderCopy = renderRole === "focused_task_card_copy_in_mobile_detail_header";
-	// 置顶板分身专属的 stage 标签 / 原因行只认这一个角色；PDV 面板条目副本（task_card_copy_in_post_deploy_verification_panel_entry）
-	// 在下面每个派生布尔里都落在与置顶板分身相同的一侧：不可拖、无 DOM 身份、可单击 / 双击。
-	const isTaskPinboardCopy = renderRole === "pinned_card_copy_in_task_pinboard";
-	// All projects 切换面板的行副本：单击必须与点精简行同一结果（见 TaskCardBodyRenderRole），Done 卡也能点开。
-	const usesInFlowActionToolbar =
-		compactRowWithExpandableDetails || isMobileDetailHeaderCopy || isRelatedTaskPreviewCopy;
-	const isCrossProjectTaskSwitcherRowCopy = renderRole === "expanded_card_copy_in_cross_project_task_switcher_row";
+		backlogBatchStartSelectionKey !== null &&
+		columnId === "backlog" &&
+		backlogBatchStartSelectionStateOfCard.isSelectable;
 	const crossProjectTaskSwitcherRowElements = isCrossProjectTaskSwitcherRowCopy
 		? crossProjectTaskSwitcherRowElementsMergedIntoCardCopy
 		: null;
@@ -460,8 +394,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 	const delaysSingleClickActivationForDoubleClickTitleEdit =
 		isNavigatingColumn && !isCrossProjectTaskSwitcherRowCopy && !isRelatedTaskPreviewCopy;
 	const clickActivationTimerRef = useRef<number | null>(null);
-	const cardDragBindings = isMobileDetailHeaderCopy || isRelatedTaskPreviewCopy ? null : drag;
-	const isDragging = cardDragBindings?.isDragging ?? false;
 	// 卡所属的项目：设备标注、贴纸与卡面虚线（其他设备的卡）都按它取。
 	const owningWorkspaceIdOfTaskCard =
 		historicalSnapshot?.kanbanBoardCard.workspaceId ?? taskWorkspaceId ?? taskCommentsWorkspaceId ?? null;
@@ -470,7 +402,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 		card,
 		workspaceId: owningWorkspaceIdOfTaskCard,
 		readOnly: Boolean(historicalContext),
-		isDragging: Boolean(cardDragBindings?.isDragging),
 	});
 
 	const rawSessionActivity = useMemo(() => deriveCardSessionActivity(sessionSummary), [sessionSummary]);
@@ -662,14 +593,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 			activate: () => onRequestPinToTaskPinboard(card.id),
 		};
 	}, [card.id, isPinnedToTaskPinboard, onRequestPinToTaskPinboard, onUnpinFromTaskPinboard]);
-	// 置顶原因行同时是「编辑置顶原因」的唯一入口，所以原因为空时这一行不能整行消失：空原因是受支持的正常置顶
-	// 路径（对话框只给一次填写机会、不设门槛）。整行消失后已置顶的分身上就只剩 Unpin，想事后补一句原因只能
-	// unpin 再 pin —— 而 re-pin 会刷新 pinnedToTaskPinboardAt，把卡顶到置顶板最前、白白丢掉原有的排序位置。
-	// 因此原因为空且接了编辑回调时，该行退化成一个弱化的「Add pin reason」入口；本体卡照旧完全不铺开原因。
-	const taskPinboardPinReasonTextOrEmpty = card.taskPinboardPinReason?.trim() ?? "";
-	const hasTaskPinboardPinReasonText = taskPinboardPinReasonTextOrEmpty !== "";
-	const showsTaskPinboardPinReasonRowOnThisCopy =
-		isTaskPinboardCopy && !isEditingTitle && (hasTaskPinboardPinReasonText || onEditTaskPinboardPinReason != null);
 	const cancelAutomaticActionLabel =
 		!isTrashCard && card.autoReviewEnabled ? getTaskAutoReviewCancelButtonLabel(card.autoReviewMode) : null;
 	// 始终显示任务的 effective agent，按运行期同一套优先级解析：
@@ -845,8 +768,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 			{card.taskShelvingState?.isShelved ? (
 				<span className="text-xs text-text-secondary">{columnId ? resolveBoardColumnTitle(columnId) : ""}</span>
 			) : null}
-			{!isTaskPinboardCopy && isPinnedToTaskPinboard ? (
-				// 置顶板里每张都是置顶的，那边不重复这个标记，改为显示 stage 标签（见下）。
+			{isPinnedToTaskPinboard ? (
 				<>
 					<span className="text-text-tertiary">·</span>
 					<Tooltip
@@ -865,30 +787,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 						>
 							<Pin size={8} className="shrink-0" />
 						</span>
-					</Tooltip>
-				</>
-			) : null}
-			{isTaskPinboardCopy && stageDisplayNameForTaskPinboardCopy ? (
-				<>
-					<span className="text-text-tertiary">·</span>
-					<Tooltip content={`In ${stageDisplayNameForTaskPinboardCopy} · click to reveal the card in its stage`}>
-						<button
-							type="button"
-							data-task-pinboard-stage-label=""
-							aria-label={`Reveal this task in ${stageDisplayNameForTaskPinboardCopy}`}
-							onMouseDown={stopEvent}
-							onClick={(event) => {
-								stopEvent(event);
-								onNavigateToCanonicalCardInItsStage?.(card.id);
-							}}
-							className={cn(
-								"inline-flex min-w-0 items-center gap-0.5 rounded-full text-[10px] leading-none hover:underline",
-								isTrashCard ? "text-text-tertiary" : "text-text-secondary",
-							)}
-						>
-							{columnId ? <ColumnIndicator columnId={columnId} size={8} /> : null}
-							<span className="truncate">{stageDisplayNameForTaskPinboardCopy}</span>
-						</button>
 					</Tooltip>
 				</>
 			) : null}
@@ -1000,28 +898,14 @@ export const TaskCardBody = memo(function TaskCardBody(
 		<div
 			ref={(element) => {
 				taskStickers.cardElementRef.current = element;
-				cardDragBindings?.innerRef(element);
 			}}
 			aria-owns={!historicalContext ? sideAttachmentsId : undefined}
-			{...(cardDragBindings?.draggableProps ?? {})}
-			{...(cardDragBindings?.dragHandleProps ?? {})}
 			className={cn(
 				"kb-board-card-shell group/task-card-shell relative min-w-0",
 				isMobileDetailHeaderCopy && "[&_button]:min-h-[44px] [&_button]:min-w-[44px] [&_button_svg]:size-4",
 				isRelatedTaskPreviewCopy && "max-md:[&_button]:min-h-11 max-md:[&_button]:min-w-11",
 			)}
-			// 副本一律不输出 data-task-id：保证全局唯一（CSS sticky/scrollIntoView/测试计数依赖此唯一性）。
-			data-task-id={emitsCanonicalDomIdentity ? (canonicalDomIdentityTaskKey ?? card.id) : undefined}
-			// Post-Deploy Verification 引导定位锚点：guidance.anchor 可指向此看板任务卡（副本不输出，保唯一）。
-			data-verification-anchor={
-				emitsCanonicalDomIdentity && canonicalDomIdentityTaskKey === undefined
-					? boardTaskCardAnchorKey(card.id)
-					: undefined
-			}
 			data-task-card-render-role={renderRole}
-			data-task-card-compact-row-details-expanded={
-				compactRowWithExpandableDetails ? isCompactTaskRowExpanded : undefined
-			}
 			data-column-id={columnId ?? undefined}
 			data-selected={selected}
 			onClick={
@@ -1042,16 +926,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 								return;
 							}
 							// 多选发起：Backlog 里按住 Shift / ⌘ / Ctrl 点卡是勾选，不打开编辑器。
-							if (
-								!isDragging &&
-								isBacklogBatchStartSelectable &&
-								isBacklogTaskCardBatchStartSelectionModifierClick(event)
-							) {
+							if (isBacklogBatchStartSelectable && isBacklogTaskCardBatchStartSelectionModifierClick(event)) {
 								event.preventDefault();
-								toggleBacklogTaskCardBatchStartSelection(backlogBatchStartSelectionKey);
+								if (backlogBatchStartSelectionKey !== null)
+									toggleBacklogTaskCardBatchStartSelection(backlogBatchStartSelectionKey);
 								return;
 							}
-							if (isDragging || !onClick) {
+							if (!onClick) {
 								return;
 							}
 							// 双击的第二击：交给 onDoubleClick 处理，单击逻辑直接放行。
@@ -1099,15 +980,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 						}
 			}
 			style={{
-				...(cardDragBindings?.draggableStyle ?? {}),
-				// 紧凑卡片用内描边区分边界，保留现有行间距与测量几何。
-				marginBottom: emitsCanonicalDomIdentity ? (isCompactRowInFocusViewLeftColumn ? 2 : 6) : 0,
-				// 本体可拖 → grab；置顶板分身 / 跨项目展开行 / PDV 面板条目单击进详情 → pointer；sticky 只读镜像什么都不做 → default。
-				cursor: emitsCanonicalDomIdentity
-					? "grab"
-					: isPassiveFocusedTaskCardCopy || isMobileDetailHeaderCopy
-						? "default"
-						: "pointer",
+				// 展开行 / PDV 面板条目等单击进详情 → pointer；左栏当前任务只读镜像与手机详情头什么都不做 → default。
+				cursor: isPassiveFocusedTaskCardCopy || isMobileDetailHeaderCopy ? "default" : "pointer",
 			}}
 			onPointerEnter={(event) => {
 				if (event.pointerType !== "mouse" || !event.currentTarget.contains(event.target as Node)) return;
@@ -1134,12 +1008,9 @@ export const TaskCardBody = memo(function TaskCardBody(
 									: isCrossProjectTaskSwitcherRowCopy
 										? "bg-surface-2 ring-1 ring-inset ring-border-bright/65"
 										: "bg-surface-2/35 ring-1 ring-inset ring-border-bright/65",
-								compactRowWithExpandableDetails &&
-									"[&_[data-task-card-primary-actions]_button]:min-h-11 [&_[data-task-card-primary-actions]_button]:min-w-11 [&_[data-task-card-primary-actions]_button_svg]:size-4",
 
 								historicalSnapshot && "pr-14 sm:pr-10",
 								isCardInteractive && "cursor-pointer hover:bg-surface-3",
-								isDragging && "bg-surface-3 shadow-lg",
 								isHoverPresentationShown && isCardInteractive && "bg-surface-3",
 							)
 						: cn(
@@ -1153,7 +1024,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 									(isOwnedByAnotherKanbanInstance
 										? "cursor-pointer hover:bg-surface-3"
 										: "cursor-pointer hover:bg-surface-3 hover:border-border-bright"),
-								isDragging && "shadow-lg",
 								isHovered &&
 									isCardInteractive &&
 									(isOwnedByAnotherKanbanInstance ? "bg-surface-3" : "bg-surface-3 border-border-bright"),
@@ -1169,29 +1039,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 						sessionSummary={sessionSummary}
 					/>
 				)}
-				{compactRowWithExpandableDetails ? (
-					<button
-						type="button"
-						data-task-card-compact-row-toggle=""
-						aria-label={isCompactTaskRowExpanded ? "收起任务卡详情与操作" : "展开任务卡详情与操作"}
-						aria-expanded={isCompactTaskRowExpanded}
-						className="absolute right-0 top-0 z-10 inline-flex h-11 w-11 items-center justify-center rounded-md text-text-secondary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent"
-						onMouseDown={stopEvent}
-						onClick={(event) => {
-							stopEvent(event);
-							const nextExpanded = !isCompactTaskRowExpanded;
-							setCompactTaskRowExpandedInSession(compactTaskRowIdentity, nextExpanded);
-							refreshCompactTaskRowExpansion();
-							setOpenedQuickActionMenu(null);
-							setIsPromptViewerOpen(false);
-						}}
-					>
-						{isCompactTaskRowExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-					</button>
-				) : null}
 				{crossProjectTaskSwitcherRowElements?.summaryMetadata ?? (
 					<TaskCardSummaryMetadata
-						className={compactRowWithExpandableDetails ? "pr-11" : undefined}
 						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
 						projectName={
 							isCrossProjectTaskSwitcherRowCopy
@@ -1214,13 +1063,12 @@ export const TaskCardBody = memo(function TaskCardBody(
 				<div
 					className={cn(
 						isCompactRowInFocusViewLeftColumn ? "flex items-start gap-1.5" : "flex items-start gap-2 pt-0.5",
-						compactRowWithExpandableDetails && "pr-11",
 					)}
 					style={isCompactRowInFocusViewLeftColumn ? undefined : { minHeight: 24 }}
 				>
 					{isBacklogBatchStartSelectable ? (
 						<BacklogTaskCardBatchStartSelectionCheckbox
-							taskCardKey={backlogBatchStartSelectionKey}
+							taskCardKey={backlogBatchStartSelectionKey ?? ""}
 							taskCardTitle={card.title}
 							className={isCompactRowInFocusViewLeftColumn ? "mt-[3px]" : undefined}
 						/>
@@ -1304,7 +1152,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 					</div>
 				</div>
 				<TaskCardActionToolbar
-					hidden={isCompactTaskRowCollapsed}
 					sourceCardAnchorElementRef={taskStickers.cardElementRef}
 					isSourceCardInteractionActive={isHoverPresentationShown || taskStickers.open}
 					isCompactTaskRow={isCrossProjectTaskSwitcherRowCopy || isCompactRowInFocusViewLeftColumn}
@@ -1507,6 +1354,23 @@ export const TaskCardBody = memo(function TaskCardBody(
 							/>
 						</Tooltip>
 					) : null}
+					{/* Validation 卡撤回到 Review（撤销「移入 Validation」这一步，不动会话）。 */}
+					{columnId === "validation" && !card.taskShelvingState?.isShelved && onMoveToReview ? (
+						<Tooltip side="bottom" content={"Move back to review"}>
+							<Button
+								icon={isMoveToReviewLoading ? <Spinner size={12} /> : <Undo2 size={12} />}
+								variant="status-purple"
+								size="xs"
+								disabled={isMoveToReviewLoading}
+								aria-label="Move task back to review"
+								onMouseDown={stopEvent}
+								onClick={(event) => {
+									stopEvent(event);
+									onMoveToReview(card.id);
+								}}
+							/>
+						</Tooltip>
+					) : null}
 					{!card.taskShelvingState?.isShelved && (columnId === "review" || columnId === "validation") ? (
 						<PrimaryActionButtonWithAdditionalActionMenu
 							open={openedQuickActionMenu === "done"}
@@ -1598,11 +1462,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 						readOnly={Boolean(historicalContext)}
 					/>
 				</div>
-				<div
-					data-task-card-expandable-details=""
-					hidden={isCompactTaskRowCollapsed}
-					className={isCompactTaskRowCollapsed ? undefined : "contents"}
-				>
+				<div data-task-card-expandable-details="" className="contents">
 					{historicalSnapshot ? (
 						<div
 							className="mt-1 flex flex-col gap-1 text-xs text-text-secondary"
@@ -1712,31 +1572,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
 						isClosed={isTrashCard}
 					/>
-					{showsTaskPinboardPinReasonRowOnThisCopy ? (
-						// 置顶原因只在分身上铺开：本体卡上铺开会让每张卡凭空变高，那里原因走 pin 标记的 tooltip。
-						<button
-							type="button"
-							data-task-pinboard-pin-reason=""
-							data-task-pinboard-pin-reason-state={
-								hasTaskPinboardPinReasonText ? "shows_user_written_reason" : "blank_invites_adding_reason"
-							}
-							onMouseDown={stopEvent}
-							onClick={(event) => {
-								stopEvent(event);
-								onEditTaskPinboardPinReason?.(card.id);
-							}}
-							className={cn(
-								"mt-1 flex w-full items-start gap-1 rounded-sm text-left text-[11px] leading-snug hover:text-text-primary",
-								hasTaskPinboardPinReasonText ? "text-text-secondary" : "italic text-text-tertiary",
-							)}
-							title={hasTaskPinboardPinReasonText ? "Edit pin reason" : "Add pin reason"}
-						>
-							<Pin size={10} className="mt-[2px] shrink-0" />
-							<span className="line-clamp-2">
-								{hasTaskPinboardPinReasonText ? taskPinboardPinReasonTextOrEmpty : "Add pin reason"}
-							</span>
-						</button>
-					) : null}
 					{cancelAutomaticActionLabel && onCancelAutomaticAction ? (
 						<Button
 							size="sm"
@@ -1752,7 +1587,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 					) : null}
 				</div>
 			</div>
-			{!historicalContext && !isCompactTaskRowCollapsed ? (
+			{!historicalContext ? (
 				<TaskCardSideAttachments
 					id={sideAttachmentsId}
 					cardElementRef={taskStickers.cardElementRef}
@@ -1766,12 +1601,5 @@ export const TaskCardBody = memo(function TaskCardBody(
 		</div>
 	);
 
-	// 拖拽中把卡壳 portal 到 document.body，避免被祖先 overflow 裁切（@hello-pangea/dnd 惯用法）。
-	// 关键：portal 只切换无状态的卡壳 DOM，TaskCardBody 组件本身始终挂载在原位，
-	// 故 isHovered/isEditingTitle/最近活动记忆等 hooks 状态在拖拽前后不被重置（与拆分前一致）。
-	// 原生 touch 绑定按下时的 DOM；手机首页保留原节点，避免切到 Portal 后丢失移动和抬手。
-	if (cardDragBindings?.isDragging && !compactRowWithExpandableDetails && typeof document !== "undefined") {
-		return createPortal(cardShell, document.body);
-	}
 	return cardShell;
 });

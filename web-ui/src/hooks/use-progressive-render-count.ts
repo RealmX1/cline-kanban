@@ -60,24 +60,25 @@ export function useProgressiveRenderCount({
 	batchIncrement = RENDER_BATCH_INCREMENT,
 }: UseProgressiveRenderCountOptions): UseProgressiveRenderCountResult {
 	const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
+	// 已渲染窗口的上限，不随列表长度截短：挂载时列表还空（数据未到）或很短、之后才变长时，仍直接渲染到
+	// initialCount，而不是只剩当时的长度、其余都得靠哨兵逐批补出来。
 	const [rawVisibleCount, setRawVisibleCount] = useState<number>(() => {
-		const base = Math.min(totalCount, initialCount);
 		// 若挂载时就有一个排在初始 cap 之后的「必须可见」子项（如被选中的卡片），
 		// 直接在初始 state 里把它纳入，避免「先渲染 10 个 → effect 再扩展」两次渲染的竞态
 		// （那会让父层依赖卡片已挂载的 scrollIntoView 在首帧扑空）。
 		if (ensureVisibleIndex != null && ensureVisibleIndex >= 0) {
-			return Math.min(totalCount, Math.max(base, ensureVisibleIndex + 1));
+			return Math.max(initialCount, ensureVisibleIndex + 1);
 		}
-		return base;
+		return initialCount;
 	});
 
-	// 读取时再 clamp，使列表缩短时不越界；列表增长时保留用户已展开的数量（只增不重置）。
+	// 读取时再 clamp，使列表缩短时不越界；列表增长时保留已展开的窗口（只增不重置）。
 	const visibleCount = Math.min(rawVisibleCount, totalCount);
 	const hasMore = visibleCount < totalCount;
 	const remainingCount = totalCount - visibleCount;
 
 	const revealMore = useCallback(() => {
-		setRawVisibleCount((current) => Math.min(totalCount, current + batchIncrement));
+		setRawVisibleCount((current) => Math.max(current, Math.min(totalCount, current + batchIncrement)));
 	}, [totalCount, batchIncrement]);
 
 	// 保证被指定的索引（如被选中的卡片）一定在已渲染范围内。
@@ -85,11 +86,8 @@ export function useProgressiveRenderCount({
 		if (ensureVisibleIndex == null || ensureVisibleIndex < 0) {
 			return;
 		}
-		setRawVisibleCount((current) => {
-			const required = Math.min(totalCount, ensureVisibleIndex + 1);
-			return current >= required ? current : required;
-		});
-	}, [ensureVisibleIndex, totalCount]);
+		setRawVisibleCount((current) => Math.max(current, ensureVisibleIndex + 1));
+	}, [ensureVisibleIndex]);
 
 	// 触底追加：哨兵进入滚动容器视口（含 150px 预取边距）时 +batchIncrement。
 	useEffect(() => {
@@ -108,7 +106,7 @@ export function useProgressiveRenderCount({
 		const observer = new IntersectionObserver(
 			(entries) => {
 				if (entries.some((entry) => entry.isIntersecting)) {
-					setRawVisibleCount((current) => Math.min(totalCount, current + batchIncrement));
+					setRawVisibleCount((current) => Math.max(current, Math.min(totalCount, current + batchIncrement)));
 				}
 			},
 			{

@@ -7,6 +7,10 @@ import type {
 } from "../../src/core/api-contract";
 import type { Page } from "../../web-ui/node_modules/playwright-core";
 import type { IsolatedGitTestRepository } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import {
+	presetViewingSystemPreferencesForThisBrowserTab,
+	viewingSystemMainTaskRow,
+} from "./viewing-system-real-browser-locators";
 
 export async function runTaskRetainedCommittedLineChangeRealBrowserCheck(input: {
 	page: Page;
@@ -41,15 +45,16 @@ export async function runTaskRetainedCommittedLineChangeRealBrowserCheck(input: 
 	const reflog = readFileSync(reflogPath);
 	repository.runGit(["reflog", "expire", "--expire=all", "HEAD"], { workingDirectoryPath: worktreePath });
 	await page.goto(`${webUiOrigin}/${workspaceId}`);
-	const card = page.locator(`[data-task-id="${taskId}"]`).first();
-	const indicator = card.locator("[data-task-retained-committed-line-change-indicator]").getByRole("button");
+	// 单项目首页的精简行就带目录 / git 摘要与已提交累计。
+	const card = viewingSystemMainTaskRow(page, workspaceId, taskId);
+	const indicator = card.locator("[data-task-retained-committed-line-change-indicator]").getByRole("button").first();
 	await observeUntil(async () => (await indicator.textContent()) === "已提交 —", "缺少提交证据时仍显示未知");
 	writeFileSync(reflogPath, reflog);
 	await observeUntil(
 		async () => (await input.readHistory()).summary.additions === 4,
 		"真实探针恢复已合入 base 的提交",
 	);
-	await observeUntil(async () => (await indicator.textContent()) === "已提交 +4 −1", "主看板常驻累计");
+	await observeUntil(async () => (await indicator.textContent()) === "已提交 +4 −1", "首页行常驻累计");
 	await indicator.hover();
 	const details = page.getByRole("dialog", { name: "任务已提交增删行明细" });
 	await details.getByText("浏览器：删除一行", { exact: true }).waitFor();
@@ -66,7 +71,7 @@ export async function runTaskRetainedCommittedLineChangeRealBrowserCheck(input: 
 	);
 	writeFileSync(join(worktreePath, "committed-lines.txt"), "dirty\n".repeat(30));
 	repository.runGit(["add", "committed-lines.txt"], { workingDirectoryPath: worktreePath });
-	const dirtyCell = card.locator('[data-task-card-summary-cell="dirty"]');
+	const dirtyCell = card.locator('[data-task-card-summary-cell="dirty"]').first();
 	await observeUntil(async () => /1 file.*\+30.*-3/.test((await dirtyCell.textContent()) ?? ""), "dirty 编辑实时更新");
 	expect(await indicator.textContent()).toBe("已提交 +4 −1");
 	await page.goto(`${webUiOrigin}/${workspaceId}?task=${taskId}`);
@@ -82,9 +87,10 @@ export async function runTaskRetainedCommittedLineChangeRealBrowserCheck(input: 
 		async () => (await focusIndicators.allTextContents()).includes("已提交 +4 −1"),
 		"重启后 WebSocket 恢复累计",
 	);
-	await page.evaluate(() =>
-		sessionStorage.setItem("kanban.selected-board-or-single-project-scope.v1", "board_scope_all_projects"),
-	);
+	await presetViewingSystemPreferencesForThisBrowserTab(page, {
+		scope: "board_scope_all_projects",
+		groupingMode: "action_grouping",
+	});
 	await page.goto(`${webUiOrigin}/${workspaceId}`);
 	const crossProjectRow = page.locator(`[data-cross-project-task-switcher-task-id="${taskId}"]`).first();
 	await crossProjectRow.waitFor();
@@ -125,7 +131,7 @@ export async function runTaskRetainedCommittedLineChangeRealBrowserCheck(input: 
 		JSON.stringify(
 			{
 				checks: [
-					"主看板累计在补证后由未知恢复",
+					"单项目首页的行累计在补证后由未知恢复",
 					"悬浮逐提交明细",
 					"dirty 独立更新",
 					"Focus 与顶栏",

@@ -79,33 +79,29 @@ export enum LocalStorageKey {
 	PostDeployVerificationStayInFront = "kanban.post-deploy-verification-stay-in-front",
 	// Post-Deploy Verification 面板隐藏偏好，旧 key 保持兼容。
 	PostDeployVerificationCollapsed = "kanban.post-deploy-verification-collapsed",
-	// Task Pinboard（置顶板）折叠态。主看板顶部横条与 Focus View 左侧分段各自一个键：
-	// 两处的纵向空间预算完全不同（横条挤的是整个看板高度，分段挤的是左列表），用户大概率不希望联动。
-	TaskPinboardStripCollapsedOnKanbanBoard = "kanban.task-pinboard-strip-collapsed-on-kanban-board.v1",
-	TaskPinboardSectionCollapsedInFocusView = "kanban.task-pinboard-section-collapsed-in-focus-view.v1",
-	// 主看板（非 Focus View）各 stage 列的折叠显式覆盖与自定义列宽；缺省折叠集合见
-	// state/kanban-board-column-collapse-and-width-preferences.ts。
-	KanbanBoardColumnCollapsedOverrides = "kanban.kanban-board-column-collapsed-overrides.v1",
-	KanbanBoardColumnCustomWidthsPx = "kanban.kanban-board-column-custom-widths-px.v1",
-	// 顶栏项目切换器选中的范围：Board Scope（All projects，docs/context-board-scope-all-projects-and-single-project-scope.md）vs 单个项目。
-	// 看板页据此在 All projects 首页（分区列看板）与项目看板之间切换，Focus View 左栏据此在跨项目切换面板与 stage 列表之间切换。
+	// 顶栏项目切换器选中的项目范围：Board Scope（All projects）vs 单个项目（当前项目所在的同源组）。只决定统一任务视图
+	// 取哪些项目的条目，分组方式另存（ViewingSystemGroupingMode）；见 docs/viewing-system-scope-grouping-and-activity-window.md。
 	// localStorage 里这份只是新开标签页的默认值；每个标签页的实际范围存在 sessionStorage 同名键里
 	// （见 use-selected-board-or-single-project-scope）。便利项，丢了回落到单项目。
 	SelectedBoardOrSingleProjectScope = "kanban.selected-board-or-single-project-scope.v1",
 	// 已并入 SelectedBoardOrSingleProjectScope 的旧键（Focus View 左栏的 This project | All projects 两段切换）。
 	// 只为一次性迁移保留，见 use-selected-board-or-single-project-scope。
 	LegacyFocusViewLeftColumnTaskListScopeMigratedIntoSelectedBoardOrSingleProjectScope = "kanban.focus-view-left-column-task-list-scope.v1",
-	// 跨项目切换面板里 Running 区的展开态（默认收起成一行「Running N」）、Pinned 区的折叠态（默认展开，
-	// 与 This project 置顶分段各自一个键）与剩余区的排序模式。
+	// 旧跨项目切换面板的 Shelved / Running 展开态与 Pinned 折叠态：只为一次性迁移进
+	// ViewingSystemSectionExpandedOverrides 保留（见 use-viewing-system-model）。
 	CrossProjectTaskSwitcherShelvedSectionExpanded = "kanban.cross-project-task-switcher-shelved-section-expanded.v1",
-	FocusViewShelvedSectionExpanded = "kanban.focus-view-shelved-section-expanded.v1",
 	CrossProjectTaskSwitcherRunningSectionExpanded = "kanban.cross-project-task-switcher-running-section-expanded.v1",
 	CrossProjectTaskSwitcherPinnedSectionCollapsed = "kanban.cross-project-task-switcher-pinned-section-collapsed.v1",
-	CrossProjectTaskSwitcherRemainingSectionOrderingMode = "kanban.cross-project-task-switcher-remaining-section-ordering-mode.v1",
-	// 同源项目合成看板（同一仓库在本机与其他设备上的卡放在同一块看板）：列内排序方式（交错 / 按设备分段），
-	// 以及按仓库记的「被隐藏的设备」。都是「看的方式」，同 ProjectSwitcherTableSortOrder 不进布局重置。
-	SameRepositoryMergedBoardCardOrdering = "kanban.same-repository-merged-board-card-ordering.v1",
-	SameRepositoryMergedBoardHiddenDevicesByRepository = "kanban.same-repository-merged-board-hidden-devices-by-repository.v1",
+	// 统一任务视图（docs/viewing-system-scope-grouping-and-activity-window.md）的视图维度，与项目范围平行：
+	// 分组模式（Stage / Action）、时间窗（7 天 / 30 天 / 全部）、按时间排序分区的排序方式、项目 / 设备排除集。
+	// 与 SelectedBoardOrSingleProjectScope 同一持久化方式：sessionStorage 每个标签页一份，这里只是新标签页默认值
+	// （见 use-per-browser-tab-persisted-preference）。都是「看的方式」，不进布局重置。
+	ViewingSystemGroupingMode = "kanban.viewing-system-grouping-mode.v1",
+	ViewingSystemActivityWindow = "kanban.viewing-system-activity-window.v1",
+	ViewingSystemTimeOrderedSectionOrderingMode = "kanban.viewing-system-time-ordered-section-ordering-mode.v1",
+	ViewingSystemExcludedWorkspaceIds = "kanban.viewing-system-excluded-workspace-ids.v1",
+	// 各分区展开态的显式覆盖（按分区 ID，不按范围或分组分别记；缺省见 viewing-system-section-presentation）。
+	ViewingSystemSectionExpandedOverrides = "kanban.viewing-system-section-expanded-overrides.v1",
 }
 
 export const LAYOUT_CUSTOMIZATION_LOCAL_STORAGE_KEYS = [
@@ -131,10 +127,6 @@ export const LAYOUT_CUSTOMIZATION_LOCAL_STORAGE_KEYS = [
 	LocalStorageKey.GitHistoryRefsPanelWidth,
 	LocalStorageKey.GitHistoryCommitsPanelWidth,
 	LocalStorageKey.GitDiffFileTreePanelRatio,
-	LocalStorageKey.TaskPinboardStripCollapsedOnKanbanBoard,
-	LocalStorageKey.TaskPinboardSectionCollapsedInFocusView,
-	LocalStorageKey.KanbanBoardColumnCollapsedOverrides,
-	LocalStorageKey.KanbanBoardColumnCustomWidthsPx,
 ] as const;
 
 function getLocalStorage(): Storage | null {
