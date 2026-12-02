@@ -15,6 +15,8 @@ import {
 const CAUSES_WITH_RESTORATION_EFFECTS: readonly RuntimePriorAgentConversationResumptionCause[] = [
 	"reopen_task_from_done",
 	"user_requested_agent_session_restart",
+	// CLI task resume：与界面 Restart 同义（731ea）。
+	"explicit_task_main_agent_session_resume",
 	"stale_reclaimed_session_auto_resume_on_user_visit",
 	"pending_user_decision_answer_delivery_wake",
 	"programmatic_task_message_delivery_wake",

@@ -864,7 +864,8 @@ export function TaskEditorDialogForm({
 			);
 		if (
 			started.response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
-			started.response.agentSessionStartOutcome === "agent_session_start_failed"
+			started.response.agentSessionStartOutcome === "agent_session_start_failed" ||
+			started.response.agentSessionStartOutcome === "agent_session_has_prior_conversation_so_fresh_start_was_refused"
 		)
 			throw new Error(started.response.agentSessionStartFailureMessage ?? "任务已保存，但 Agent 启动失败。");
 		return started.response.taskCardSnapshotAfterAction.taskCard.createdAt;

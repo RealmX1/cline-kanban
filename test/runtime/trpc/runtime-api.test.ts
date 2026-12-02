@@ -2900,6 +2900,112 @@ describe("createRuntimeApi PTY 与 ACP 启动恢复安全", () => {
 		}
 	});
 
+	// 731ea：跨实例认领导入、本机尚未首次启动的主会话没有本代回收记录；卡上的认领记录作证时同样唤醒，
+	// 并把唤醒结果回传给 CLI（缺卡证时如实回传不合格原因）。
+	it.each([
+		{ label: "已激活认领、按原生身份续接", claimed: true, expected: { outcome: "woken" } },
+		{
+			label: "没有认领记录",
+			claimed: false,
+			expected: { outcome: "ineligible", reason: "no_reclamation_record_for_current_incarnation" },
+		},
+	])("即时程序化消息唤醒认领导入的主会话：$label", async ({ claimed, expected }) => {
+		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({
+			columns: [
+				{
+					id: "review",
+					cards: [
+						{
+							id: "task-1",
+							agentId: "claude",
+							...(claimed
+								? {
+										taskPeerInstanceOwnershipTransfer: {
+											role: "claimed_from_peer_instance",
+											claimId: "claim-1",
+											sourcePeerInstance: { persistentKanbanInstanceId: "source", displayName: "M2" },
+											sourceTask: { workspaceId: "w", taskId: "task-1", taskIncarnationCreatedAtEpochMs: 1 },
+											phase: "active",
+											claimInitiator: { initiatorKind: "unidentified_local_client" },
+											lastChangedAtEpochMs: 1,
+											mainSessionContinuation: "native_resume",
+										},
+									}
+								: {}),
+						},
+					],
+				},
+			],
+		});
+		const importedSummary = createSummary({
+			agentId: "claude",
+			pid: null,
+			startedAt: null,
+			state: "idle",
+			reviewReason: null,
+			turnOwner: null,
+			liveness: "none",
+			userTurnKind: null,
+			runtimeSessionIncarnationId: null,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "claude",
+				nativeSessionId: "imported-native",
+				transcriptPath: "/isolated/imported-native.jsonl",
+				observedAt: 1,
+			},
+		});
+		const wokenSummary = createSummary({
+			agentId: "claude",
+			state: "awaiting_review",
+			reviewReason: "hook",
+			turnOwner: "user",
+			liveness: "live",
+			userTurnKind: "review",
+			runtimeSessionIncarnationId: "woken-incarnation",
+		});
+		let currentSummary = importedSummary;
+		const terminalManager = {
+			listSummaries: () => [],
+			getSummary: vi.fn(() => currentSummary),
+			resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery: vi.fn(async () => {
+				currentSummary = wokenSummary;
+				return true;
+			}),
+			submitTaskChatInputWhenReady: vi.fn(() => currentSummary),
+		};
+		const api = createTestRuntimeApi({
+			getActiveWorkspaceId: vi.fn(() => "workspace-1"),
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState()),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: vi.fn(async () => terminalManager as never),
+			resolveInteractiveShellCommand: vi.fn(),
+			runCommand: vi.fn(),
+		});
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+
+		const response = await api.sendTaskChatMessage(
+			scope,
+			{
+				taskId: "task-1",
+				text: "编排任务：请继续",
+				source: "orchestrator",
+				idempotencyKey: "claim-wake-1",
+				promptSha256: "abc123",
+			},
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+		);
+
+		expect(response.programmaticMessageSessionWake).toEqual(expected);
+		if (claimed)
+			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).toHaveBeenCalledWith(
+				"task-1",
+				"programmatic_task_message_delivery_wake",
+				expect.any(Function),
+			);
+		else
+			expect(terminalManager.resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery).not.toHaveBeenCalled();
+	});
+
 	// 2026-12-01 RVF：唤醒在 closure 锁内核过 Stop 之后、进程启动之前，用户按了 Stop——启动前回调必须拦下。
 	it("程序化唤醒准备期间到达的显式 Stop 取消本次启动", async () => {
 		workspaceStateMocks.loadWorkspaceBoardById.mockResolvedValue({

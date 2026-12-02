@@ -57,6 +57,8 @@ const POLICY_BY_RESUMPTION_CAUSE: Record<
 	// 以下成因来自旧 resumeFromTrash 路径：会话在用户或看板显式要求下从「已不在跑」恢复。
 	reopen_task_from_done: RESUMPTION_WITH_RESTORATION_EFFECTS,
 	user_requested_agent_session_restart: RESUMPTION_WITH_RESTORATION_EFFECTS,
+	// CLI `task resume`：与界面 Restart 同义，只是由命令行（多为编排 agent）发起。
+	explicit_task_main_agent_session_resume: RESUMPTION_WITH_RESTORATION_EFFECTS,
 	stale_reclaimed_session_auto_resume_on_user_visit: RESUMPTION_WITH_RESTORATION_EFFECTS,
 	pending_user_decision_answer_delivery_wake: RESUMPTION_WITH_RESTORATION_EFFECTS,
 	// 与答案投递唤醒同属「被回收后为投递而唤醒」：武装守卫，排队投递对程序化队首的放行另见

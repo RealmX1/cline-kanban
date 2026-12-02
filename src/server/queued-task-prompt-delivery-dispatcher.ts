@@ -79,6 +79,7 @@ import {
 	isQueuedTaskPromptDeliveryAwaitingDispatch,
 	isQueuedTaskPromptDeliveryClaimStillCurrentForSession,
 	resolveQueuedPromptDispatchBlockReason,
+	resolveReclaimedAgentSessionWakeAttemptKey,
 	shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead,
 } from "../core/queued-task-prompt-delivery-dispatch-eligibility";
 import { buildMergedQueuedTaskPromptDeliveryText } from "../core/queued-task-prompt-delivery-merge";
@@ -168,6 +169,12 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 		scope: RuntimeTrpcWorkspaceScope,
 		taskId: string,
 	) => Promise<InactivityReclaimedTaskSessionProgrammaticWakeOutcome>;
+	// 跨实例认领导入、本机尚未首次启动的主会话（读卡判定，见 core 同名判据）：它还没有运行代际，也就没有「轮」，
+	// 程序化队首要先唤醒它。缺省时按 false，这类条目照旧等待 session_not_live。
+	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch?: (
+		workspaceId: string,
+		summary: RuntimeTaskSessionSummary,
+	) => Promise<boolean>;
 	// 既有三 transport 统一发送出口。observer 只在 PTY 分支返回 accepted_pending_submit_confirmation 时
 	// 才会被调用，且恰好一次。
 	sendThroughTaskChatTransports: (
@@ -655,9 +662,13 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		taskId: string,
 		headEntry: QueuedTaskPromptDeliveryEntry,
 		summary: RuntimeTaskSessionSummary,
+		peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch = false,
 	): Promise<void> => {
 		const wake = deps.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery;
-		const reclaimedRuntimeSessionIncarnationId = summary.runtimeSessionIncarnationId;
+		const reclaimedRuntimeSessionIncarnationId = resolveReclaimedAgentSessionWakeAttemptKey(
+			summary,
+			peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
+		);
 		const scope = deps.resolveWorkspaceScope(workspaceId);
 		if (!wake || !reclaimedRuntimeSessionIncarnationId || !scope) return;
 		const attemptIdentity = {
@@ -716,10 +727,43 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 		const summary = deps.getTaskSessionSummary(workspaceId, taskId);
 		const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
+		const headEntry = awaitingEntries[0];
+		// 没有运行代际（还没有「轮」）的会话里，只有认领导入、本机尚未首次启动的主会话值得为程序化队首唤醒。
+		// 先做不读盘的判断（从没启动过的卡排了空闲投递时，每次派发都会走到这里），最后才读卡核对认领记录。
+		if (summary !== null && turnKey === null && headEntry !== undefined) {
+			if (
+				deps.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery &&
+				deps.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch &&
+				shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
+					headEntry,
+					sessionSummary: summary,
+					dispatchBlockReason: resolveBlockReasonForEntry(workspaceId, headEntry, summary),
+					peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
+				}) &&
+				(await deps.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(workspaceId, summary)) &&
+				!stopped &&
+				!newDispatchAttemptsArePausedForRuntimeHandover
+			) {
+				if (
+					headEntry.taskConversationSessionReportOrigin &&
+					!(await refreshReportExecutionQualification(workspaceId, headEntry))
+				) {
+					await broadcastProjectionIfChanged(workspaceId);
+					return;
+				}
+				await wakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead(
+					workspaceId,
+					taskId,
+					headEntry,
+					summary,
+					true,
+				);
+			}
+			return;
+		}
 		if (summary === null || turnKey === null) {
 			return;
 		}
-		const headEntry = awaitingEntries[0];
 		// 被看板空闲回收的会话没有「下一轮」可等：程序化队首先唤醒它。放在「一轮至多交出一次」之前——
 		// 被回收的活体停在它最后一轮的 turnKey 上，那一轮若已交出过别的条目，后到的条目就永远等不到唤醒。
 		if (

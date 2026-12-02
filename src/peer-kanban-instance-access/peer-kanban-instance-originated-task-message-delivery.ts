@@ -10,6 +10,7 @@ import type {
 	PeerKanbanInstanceOriginatedTaskMessageDeliveryResponse,
 	PeerKanbanInstanceOriginatedTaskMessageStatusResponse,
 } from "../core/peer-kanban-instance-originated-task-message-contract";
+import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-message-session-wake-failure-description";
 import { isRetiredRvfAutomaticMessageSource } from "../core/retired-rvf-automatic-message-history";
 import { resolveTaskChatMessageTargetConversationSessionSummary } from "../core/task-main-conversation-session-binding";
 import {
@@ -352,9 +353,13 @@ export async function deliverPeerKanbanInstanceOriginatedTaskMessage(
 
 	const summary = chatResponse.summary ?? null;
 	if (!chatResponse.ok || !chatResponse.message?.id || !summary) {
+		// 跨实例响应沿用既有字段（不改协议）；唤醒没成功的原因随账本的失败说明带回发起方。
 		await settleFailure(
 			chatResponse.terminalDelivery?.reason ?? "no_active_terminal_session",
-			chatResponse.terminalDelivery?.failureNote ?? chatResponse.error,
+			joinTaskMessageDeliveryFailureDetail(
+				chatResponse.terminalDelivery?.failureNote ?? chatResponse.error,
+				chatResponse.programmaticMessageSessionWake,
+			),
 		);
 		return respond({ ok: true }, await readRecord(ledgerPath, taskId, owningInstanceLedgerIdempotencyKey));
 	}

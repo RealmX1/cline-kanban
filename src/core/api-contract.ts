@@ -2168,6 +2168,9 @@ export const runtimeTaskCardActionStartAgentSessionRequestSchema = z.object({
 	agentTerminalGeometryForTaskSessionSpawn: runtimeAgentTerminalGeometryForTaskSessionSpawnSchema.optional(),
 	// 拖放进 in_progress 的落点；缺省 = 列顶。卡片本来就在 in_progress 时忽略。
 	insertAtIndexWithinInProgressBoardColumn: z.number().int().nonnegative().optional(),
+	// 显式放弃既往对话、以 Initial Prompt 全新开局（CLI `task start --discard-prior-conversation`）。只给旧对话确实
+	// 接不上（例如转录已不在）且用户同意时用；缺省时已有对话的卡一律拒绝（agent_session_has_prior_conversation_…）。
+	discardPriorAgentConversationAndStartFresh: z.literal(true).optional(),
 });
 export type RuntimeTaskCardActionStartAgentSessionRequest = z.infer<
 	typeof runtimeTaskCardActionStartAgentSessionRequestSchema
@@ -2180,6 +2183,9 @@ export const runtimeTaskCardAgentSessionStartOutcomeSchema = z.enum([
 	// 下面两种失败时卡片**留在** in_progress（不回滚到 backlog），失败原文在 agentSessionStartFailureMessage。
 	"task_worktree_ensure_failed",
 	"agent_session_start_failed",
+	// in_progress 卡的主会话已有既往对话（isTaskCardMainSessionNeverSuccessfullyLaunched 为 false）：start 只启动
+	// 从没成功启动过的任务，绝不以 Initial Prompt 全新开局覆盖旧对话。续接走 resumeTaskCardMainAgentSession…。
+	"agent_session_has_prior_conversation_so_fresh_start_was_refused",
 ]);
 export type RuntimeTaskCardAgentSessionStartOutcome = z.infer<typeof runtimeTaskCardAgentSessionStartOutcomeSchema>;
 export const runtimeTaskCardActionStartAgentSessionResponseSchema = z.object({
@@ -2195,6 +2201,45 @@ export const runtimeTaskCardActionStartAgentSessionResponseSchema = z.object({
 });
 export type RuntimeTaskCardActionStartAgentSessionResponse = z.infer<
 	typeof runtimeTaskCardActionStartAgentSessionResponseSchema
+>;
+
+// --- resumeTaskCardMainAgentSessionWithoutResendingPrompt ---
+// CLI `task resume`：与界面「Restart this agent session」同义，按记录的原生身份续接卡片的主会话。
+// 不重投 Initial Prompt、不带 Plan 起步、不移列；Done 以外的列都可用。程序化入口，保留持久 Stop。
+export const runtimeTaskCardActionResumeMainAgentSessionRequestSchema = z.object({
+	taskId: z.string().min(1),
+	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
+	agentTerminalGeometryForTaskSessionSpawn: runtimeAgentTerminalGeometryForTaskSessionSpawnSchema.optional(),
+});
+export type RuntimeTaskCardActionResumeMainAgentSessionRequest = z.infer<
+	typeof runtimeTaskCardActionResumeMainAgentSessionRequestSchema
+>;
+export const runtimeTaskCardMainAgentSessionResumeOutcomeSchema = z.enum([
+	"agent_session_resumed",
+	// 主会话进程还在跑：不停、不重启，视为成功。
+	"agent_session_already_running",
+	// 主会话从没成功启动过（isTaskCardMainSessionNeverSuccessfullyLaunched）：没有可续接的对话，用 start 开局。
+	"no_prior_agent_conversation_to_resume",
+	// 用户显式 Stop 过主会话：程序化续接不越过它，须用户在界面重新启动。
+	"agent_session_explicitly_stopped_by_user",
+	"task_worktree_ensure_failed",
+	"agent_session_resume_failed",
+]);
+export type RuntimeTaskCardMainAgentSessionResumeOutcome = z.infer<
+	typeof runtimeTaskCardMainAgentSessionResumeOutcomeSchema
+>;
+export const runtimeTaskCardActionResumeMainAgentSessionResponseSchema = z.object({
+	boardColumnIdContainingTaskCard: runtimeBoardColumnIdSchema,
+	mainAgentSessionResumeOutcome: runtimeTaskCardMainAgentSessionResumeOutcomeSchema,
+	mainAgentSessionResumeFailureMessage: z.string().nullable(),
+	// 本次按哪个原生会话续接（续接前摘要上记录的身份）；没有记录时为 null（按工作目录寻址或被拒绝）。
+	resumedNativeConversationSessionId: z.string().nullable(),
+	ensuredTaskWorktreeWarningMessage: z.string().nullable(),
+	resumedAgentSessionSummary: runtimeTaskSessionSummarySchema.nullable(),
+	taskCardSnapshotAfterAction: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
+});
+export type RuntimeTaskCardActionResumeMainAgentSessionResponse = z.infer<
+	typeof runtimeTaskCardActionResumeMainAgentSessionResponseSchema
 >;
 
 // --- moveTaskCardIntoReviewByHandingTurnToUser ---
@@ -4739,6 +4784,8 @@ export type RuntimeTaskSessionStartOriginDeclaredByClient = z.infer<
 export const runtimePriorAgentConversationResumptionCauseSchema = z.enum([
 	"reopen_task_from_done",
 	"user_requested_agent_session_restart",
+	// CLI `task resume`（taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt）：显式续接主会话。
+	"explicit_task_main_agent_session_resume",
 	"stale_reclaimed_session_auto_resume_on_user_visit",
 	"pending_user_decision_answer_delivery_wake",
 	"programmatic_task_message_delivery_wake",
@@ -5677,6 +5724,14 @@ export const runtimeTaskChatSendResponseSchema = z.object({
 	error: z.string().optional(),
 	// 仅程序化投递（请求带 idempotencyKey）才有；人类聊天不写账本，故为 null。
 	terminalDelivery: terminalDeliveryReceiptSchema.nullable().optional(),
+	// 程序化消息发往不在跑的会话时，投递前尝试唤醒的结果（没有尝试就缺席）。CLI 据此在投递失败时说明原因与下一步。
+	programmaticMessageSessionWake: z
+		.object({
+			outcome: z.enum(["woken", "already_live", "ineligible", "failed"]),
+			reason: z.string().optional(),
+			error: z.string().optional(),
+		})
+		.optional(),
 });
 export type RuntimeTaskChatSendResponse = z.infer<typeof runtimeTaskChatSendResponseSchema>;
 

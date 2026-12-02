@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import {
 	AGENT_OUTPUT_QUIET_THRESHOLD_MS,
 	deriveDisplayLiveness,
 	isAgentActivelyProducingOutput,
 	isAgentOutputQuiet,
 	isAgentOutputWithinActiveWindow,
+	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	nonPtySessionWouldEndWhenRuntimeExits,
+	resolveInactivityReclaimedAgentSessionWakeEligibility,
 	type SessionFacets,
 	VALIDATION_KEEP_WHILE_AGENT_OUTPUT_QUIET_MS,
 } from "../../../src/core/session-activity";
@@ -245,5 +248,145 @@ describe("nonPtySessionWouldEndWhenRuntimeExits", () => {
 	it("没有连接账本时，已取消且进程号仍在的 ACP 仍计入", () => {
 		expect(nonPtySessionWouldEndWhenRuntimeExits({ ...abortedAcpSession, pid: 40 })).toBe(true);
 		expect(nonPtySessionWouldEndWhenRuntimeExits(abortedAcpSession)).toBe(false);
+	});
+});
+
+describe("isTaskCardMainSessionNeverSuccessfullyLaunched（start 与浏览器共用的开局判据）", () => {
+	const placeholder = makeSummary({ state: "idle", agentId: null });
+	it("没有主会话摘要：卡上无启动记录 → 从没启动过；有启动记录（硬中断丢了摘要）→ 有既往对话", () => {
+		expect(isTaskCardMainSessionNeverSuccessfullyLaunched({}, null)).toBe(true);
+		expect(
+			isTaskCardMainSessionNeverSuccessfullyLaunched({ mostRecentlyLaunchedAgentSessionAgentId: "claude" }, null),
+		).toBe(false);
+	});
+	it("首次 spawn 就失败的摘要（带 agent 与目录、无启动时间与原生身份）→ 仍是从没启动过，start 可重试", () => {
+		expect(
+			isTaskCardMainSessionNeverSuccessfullyLaunched(
+				{},
+				makeSummary({ state: "failed", agentId: "claude", workspacePath: "/isolated/worktree", startedAt: null }),
+			),
+		).toBe(true);
+	});
+	it("认领 fallback 卡：随卡迁来的来源启动记录不算本机对话；原生续接的认领卡仍算", () => {
+		const transfer = (mainSessionContinuation: "native_resume" | "fresh_session" | "no_session") =>
+			({
+				role: "claimed_from_peer_instance",
+				claimId: "claim-1",
+				sourcePeerInstance: { persistentKanbanInstanceId: "source", displayName: "M2" },
+				sourceTask: { workspaceId: "w", taskId: "task-1", taskIncarnationCreatedAtEpochMs: 1 },
+				phase: "active",
+				claimInitiator: { initiatorKind: "unidentified_local_client" },
+				lastChangedAtEpochMs: 1,
+				mainSessionContinuation,
+			}) as NonNullable<RuntimeBoardCard["taskPeerInstanceOwnershipTransfer"]>;
+		for (const continuation of ["fresh_session", "no_session"] as const) {
+			const card = {
+				mostRecentlyLaunchedAgentSessionAgentId: "kimi" as const,
+				taskPeerInstanceOwnershipTransfer: transfer(continuation),
+			};
+			expect(isTaskCardMainSessionNeverSuccessfullyLaunched(card, null)).toBe(true);
+			expect(isTaskCardMainSessionNeverSuccessfullyLaunched(card, placeholder)).toBe(true);
+			// 在本机启动过之后，摘要上的证据照常算数。
+			expect(
+				isTaskCardMainSessionNeverSuccessfullyLaunched(card, makeSummary({ state: "idle", startedAt: 1 })),
+			).toBe(false);
+			// runtime 重启清掉了启动时间、agent 又不记原生身份：本机成功拉起过（有运行代际），卡片字段照常算数。
+			expect(
+				isTaskCardMainSessionNeverSuccessfullyLaunched(
+					card,
+					makeSummary({ state: "idle", pid: null, startedAt: null, runtimeSessionIncarnationId: "local-run" }),
+				),
+			).toBe(false);
+		}
+		expect(
+			isTaskCardMainSessionNeverSuccessfullyLaunched(
+				{
+					mostRecentlyLaunchedAgentSessionAgentId: "claude",
+					taskPeerInstanceOwnershipTransfer: transfer("native_resume"),
+				},
+				placeholder,
+			),
+		).toBe(false);
+	});
+	it("空白占位 + 卡上无启动记录 → 从没启动过；有启动记录 → 有既往对话", () => {
+		expect(isTaskCardMainSessionNeverSuccessfullyLaunched({}, placeholder)).toBe(true);
+		expect(
+			isTaskCardMainSessionNeverSuccessfullyLaunched(
+				{ mostRecentlyLaunchedAgentSessionAgentId: "claude" },
+				placeholder,
+			),
+		).toBe(false);
+	});
+	it("认领导入的摘要（有 agent 与原生身份、无本机启动）→ 有既往对话", () => {
+		expect(
+			isTaskCardMainSessionNeverSuccessfullyLaunched(
+				{},
+				makeSummary({
+					state: "idle",
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "claude",
+						nativeSessionId: "imported",
+						transcriptPath: "/isolated/imported.jsonl",
+						observedAt: 1,
+					},
+				}),
+			),
+		).toBe(false);
+	});
+});
+
+describe("isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch（731ea）", () => {
+	const claimedCard = (
+		transfer: Partial<NonNullable<RuntimeBoardCard["taskPeerInstanceOwnershipTransfer"]>> = {},
+	): Pick<RuntimeBoardCard, "id" | "mainTaskConversationSessionId" | "taskPeerInstanceOwnershipTransfer"> => ({
+		id: "task-1",
+		taskPeerInstanceOwnershipTransfer: {
+			role: "claimed_from_peer_instance",
+			claimId: "claim-1",
+			sourcePeerInstance: { persistentKanbanInstanceId: "source", displayName: "M2" },
+			sourceTask: { workspaceId: "w", taskId: "task-1", taskIncarnationCreatedAtEpochMs: 1 },
+			phase: "active",
+			claimInitiator: { initiatorKind: "unidentified_local_client" },
+			lastChangedAtEpochMs: 1,
+			mainSessionContinuation: "native_resume",
+			...transfer,
+		} as NonNullable<RuntimeBoardCard["taskPeerInstanceOwnershipTransfer"]>,
+	});
+	const imported = (overrides: Partial<RuntimeTaskSessionSummary> = {}) =>
+		makeSummary({
+			state: "idle",
+			runtimeSessionIncarnationId: null,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "claude",
+				nativeSessionId: "imported",
+				transcriptPath: "/isolated/imported.jsonl",
+				observedAt: 1,
+			},
+			...overrides,
+		});
+
+	it("已激活认领 + native_resume + 本机从未启动的主会话 → true，并让唤醒判据放行", () => {
+		expect(isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(claimedCard(), imported())).toBe(true);
+		expect(resolveInactivityReclaimedAgentSessionWakeEligibility(imported())).toEqual({
+			eligible: false,
+			reason: "no_reclamation_record_for_current_incarnation",
+		});
+		expect(
+			resolveInactivityReclaimedAgentSessionWakeEligibility(imported(), "clean_inactivity_reclamation", {
+				peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
+			}),
+		).toEqual({ eligible: true });
+	});
+
+	it.each([
+		["认领尚未激活", claimedCard({ phase: "awaiting_source_release" }), imported()],
+		["fallback 成全新会话", claimedCard({ mainSessionContinuation: "fresh_session" }), imported()],
+		["没有认领记录", { id: "task-1" }, imported()],
+		["本机已启动过（有启动时间）", claimedCard(), imported({ startedAt: 5 })],
+		["本机已有运行代际", claimedCard(), imported({ runtimeSessionIncarnationId: "incarnation-1" })],
+		["没有原生身份", claimedCard(), imported({ agentNativeConversationSessionIdentity: null })],
+		["不是主会话", claimedCard(), imported({ taskId: "task-conversation-session-x" })],
+	])("%s → false", (_label, card, summary) => {
+		expect(isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(card, summary)).toBe(false);
 	});
 });

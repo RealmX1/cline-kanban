@@ -37,6 +37,7 @@ export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<strin
 	"create",
 	"update",
 	"start",
+	"resume",
 	"shelve",
 	"unshelve",
 ]);
@@ -46,6 +47,7 @@ const TASK_SUBCOMMANDS_WRITING_TO_ONE_PEER_INSTANCE_TASK: ReadonlySet<string> = 
 	"message",
 	"update",
 	"start",
+	"resume",
 	"shelve",
 	"unshelve",
 ]);

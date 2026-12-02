@@ -226,6 +226,10 @@ import {
 	runClaudeCodeResumeTargetBackgroundSessionOwnershipPreflight,
 } from "./claude-code-background-session-ownership-preflight-before-resume";
 import {
+	describeClaudeCodeResumeTargetTranscriptMissingRefusal,
+	type inspectClaudeCodeResumeTargetTranscriptPresence,
+} from "./claude-code-resume-target-transcript-presence-preflight";
+import {
 	hasClaudeInteractivePrompt,
 	hasClaudeStartupUiRendered,
 	// startup readiness 的 wall-clock 兜底超时值。source-of-truth 常量名在 claude-readiness.ts
@@ -1470,6 +1474,9 @@ export interface TerminalSessionManagerOptions {
 	// 按 id 续跑 Claude 前，核对对话是不是正被 Claude Code 自己的后台会话守护进程占着（`/background` 之后），
 	// 空闲就 `claude stop` 收回，回合中就拒绝。由 workspace registry 注入 CLI 实现；缺省不核对（行为与修复前相同）。
 	claudeCodeBackgroundSessionDaemonClient?: ClaudeCodeBackgroundSessionDaemonClient;
+	// 按 id 续跑 Claude 前核对要续的转录是否还在（claude-code-resume-target-transcript-presence-preflight.ts）。
+	// 由 workspace registry 注入真实实现；缺省不核对（行为与修复前相同，单测按需注入）。
+	inspectClaudeCodeResumeTargetTranscriptPresence?: typeof inspectClaudeCodeResumeTargetTranscriptPresence;
 	// 跨实例认领的执行围栏（同步读，见 task-peer-instance-ownership-transfer-execution-gate.ts）。由 workspace registry
 	// 注入；缺省不围栏。进程启动闸与 PTY 写入漏斗都读它：围栏中的任务不启动进程、不接受新输入。
 	readTaskExecutionFence?: (workspaceTaskId: string) => TaskPeerInstanceOwnershipTransferExecutionBlock | null;
@@ -6041,6 +6048,23 @@ export class TerminalSessionManager implements TerminalSessionService {
 					"followed_claude_code_transcript_continued_in_record_to_conversation_continuation",
 			});
 			resumeTargetNativeSessionId = continuation.nativeSessionId;
+		} else {
+			// 转录不在就别拉起注定秒退的进程（判据与理由见 claude-code-resume-target-transcript-presence-preflight.ts）。
+			const transcriptPresence =
+				await this.terminalSessionManagerOptions.inspectClaudeCodeResumeTargetTranscriptPresence?.({
+					nativeSessionId: recordedIdentity.nativeSessionId,
+					recordedTranscriptPath: recordedIdentity.transcriptPath,
+					workingDirectoryPath: request.cwd,
+				});
+			if (transcriptPresence && !transcriptPresence.present)
+				this.refuseResumeBeforeSpawnWithExplanationInTerminalStateMirror(
+					entry,
+					request,
+					describeClaudeCodeResumeTargetTranscriptMissingRefusal({
+						nativeSessionId: recordedIdentity.nativeSessionId,
+						searchedTranscriptPaths: transcriptPresence.searchedTranscriptPaths,
+					}),
+				);
 		}
 		const daemonClient = this.terminalSessionManagerOptions.claudeCodeBackgroundSessionDaemonClient;
 		if (!daemonClient) {

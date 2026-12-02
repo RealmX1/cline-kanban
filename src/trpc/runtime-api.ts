@@ -157,7 +157,9 @@ import {
 import { buildQueuedProgrammaticInjectionQueueEntryId } from "../core/queued-programmatic-injection-ledger-receipt-mirroring";
 import { buildRuntimeQueuedTaskPromptDeliveryProjection } from "../core/queued-task-prompt-delivery-projection";
 import {
+	hasAgentSessionSummaryPriorConversationEvidence,
 	type InactivityReclaimedTaskSessionProgrammaticWakeOutcome,
+	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	isSessionInActiveTurn,
 	isTaskConversationSessionWithoutTaskLifecycleAuthority,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
@@ -748,7 +750,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			requestedAgentSessionTransport:
 				settings?.sessionTransport ?? resolveRuntimeAgentSessionTransportFromSummary(summary),
 			// 原子切主时已预留、但从未启动的新 Codex 必须全新开局，不能误续同目录的其他 Codex。
-			...(summary.startedAt != null || summary.agentNativeConversationSessionIdentity != null
+			...(hasAgentSessionSummaryPriorConversationEvidence(summary)
 				? {
 						priorAgentConversationResumption: createPriorAgentConversationResumption(
 							"durable_task_conversation_session_resume",
@@ -792,6 +794,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		taskId: string,
 		wakeCause: ReclaimedTaskSessionDeliveryWakeCause = "pending_user_decision_answer_delivery_wake",
 		beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>,
+		// durable 续跑路径经 startTaskSession 启动，失败原因（如转录预检的拒绝说明）在响应里而不是抛出来；
+		// 需要如实上报的调用方（程序化消息唤醒）由此拿到原文。
+		reportStartFailure?: (failureMessage: string) => void,
 	): Promise<boolean> => {
 		const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
 		const resumedFromInMemoryRestartRequest =
@@ -814,6 +819,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				withReclaimedTaskSessionDeliveryWakeCause(resumeRequest, wakeCause),
 				beforeAgentProcessLaunch,
 			);
+			if (!response.ok && response.error) reportStartFailure?.(response.error);
 			return response.ok && response.summary?.pid != null;
 		}
 		// Kanban 完整重启后 entry.restartRequest 是纯内存态、必然丢失；从 durable board + runtime config
@@ -1249,15 +1255,25 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						outcome = { outcome: "already_live" };
 						return null;
 					}
+					const hostTaskId = summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId;
+					// 认领导入、本机尚未首次启动的主会话没有本代回收记录，由卡上的认领记录作证（731ea）。
+					const hostCard = findWorkspaceBoardCard(
+						await loadWorkspaceBoardById(workspaceScope.workspaceId),
+						hostTaskId,
+					);
 					const eligibility = resolveInactivityReclaimedAgentSessionWakeEligibility(
 						summary,
 						sessionEligibilityMode,
+						{
+							peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch:
+								hostCard !== null &&
+								isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(hostCard, summary),
+						},
 					);
 					if (!eligibility.eligible) {
 						outcome = { outcome: "ineligible", reason: eligibility.reason };
 						return null;
 					}
-					const hostTaskId = summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId;
 					const taskLevelIneligibility = await resolveTaskLevelIneligibility(hostTaskId);
 					if (taskLevelIneligibility) {
 						outcome = { outcome: "ineligible", reason: taskLevelIneligibility };
@@ -1269,6 +1285,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					};
 					let woken = false;
 					let wakeError: unknown = null;
+					let wakeStartFailureMessage: string | null = null;
 					try {
 						if (resolveRuntimeAgentSessionTransportFromSummary(summary) === "acp_stdio_subprocess") {
 							const acpService = await deps.getScopedAcpTaskSessionService(workspaceScope);
@@ -1283,15 +1300,15 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									workspaceScope,
 									summary,
 								);
-								woken =
-									resumeRequest?.requestedAgentSessionTransport === "acp_stdio_subprocess" &&
-									(
-										await runtimeApi.startTaskSession(
-											workspaceScope,
-											withReclaimedTaskSessionDeliveryWakeCause(resumeRequest, wakeCause),
-											assertWakeStillAllowedBeforeAgentProcessLaunch,
-										)
-									).ok;
+								if (resumeRequest?.requestedAgentSessionTransport === "acp_stdio_subprocess") {
+									const response = await runtimeApi.startTaskSession(
+										workspaceScope,
+										withReclaimedTaskSessionDeliveryWakeCause(resumeRequest, wakeCause),
+										assertWakeStillAllowedBeforeAgentProcessLaunch,
+									);
+									woken = response.ok;
+									if (!response.ok && response.error) wakeStartFailureMessage = response.error;
+								}
 							}
 						} else {
 							woken = await resumeTerminalTaskSessionForPendingUserDecisionAnswerDeliveryWithoutClosureLock(
@@ -1299,6 +1316,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								taskId,
 								wakeCause,
 								assertWakeStillAllowedBeforeAgentProcessLaunch,
+								(failureMessage) => {
+									wakeStartFailureMessage = failureMessage;
+								},
 							);
 						}
 					} catch (error) {
@@ -1315,11 +1335,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						: {
 								outcome: "failed",
 								error:
-									wakeError === null
-										? "续跑请求无法重建，或启动后未进入运行。"
-										: wakeError instanceof Error
+									wakeError !== null
+										? wakeError instanceof Error
 											? wakeError.message
-											: String(wakeError),
+											: String(wakeError)
+										: (wakeStartFailureMessage ?? "续跑请求无法重建，或启动后未进入运行。"),
 							};
 				} catch (error) {
 					outcome = { outcome: "failed", error: error instanceof Error ? error.message : String(error) };
@@ -4237,6 +4257,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}
 			};
 			let taskChatSendResponse: RuntimeTaskChatSendResponse | null = null;
+			let programmaticMessageSessionWake: RuntimeTaskChatSendResponse["programmaticMessageSessionWake"];
 			// 程序化消息的唤醒统一经受控入口：任务层执行资格（Done、搁置、合并冻结、显式 Stop、接任暂停）在 closure
 			// 锁内与进程启动前各核一次。不合格时不唤醒，照旧走下方投递并如实失败。
 			const wakeTaskSessionForProgrammaticMessage = async (
@@ -4247,6 +4268,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					input.taskId,
 					sessionEligibilityMode,
 				);
+				programmaticMessageSessionWake = {
+					outcome: wake.outcome,
+					...(wake.outcome === "ineligible" ? { reason: wake.reason } : {}),
+					...(wake.outcome === "failed" ? { error: wake.error } : {}),
+				};
 				if (wake.outcome === "failed")
 					logAgentSessionRetentionWarning(
 						`programmatic-task-message-session-wake-failed workspaceId=${workspaceScope.workspaceId} taskId=${input.taskId} reason=${wake.error}`,
@@ -4350,6 +4376,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				) {
 					await completeHandoverAfterConfirmedHumanMessage();
 				}
+				if (programmaticMessageSessionWake)
+					taskChatSendResponse = { ...taskChatSendResponse, programmaticMessageSessionWake };
 				return taskChatSendResponse;
 			} finally {
 				recordTaskMessageDeliveryRequestedIntoTaskConversationSessionWithoutBlocking({

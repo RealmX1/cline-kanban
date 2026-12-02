@@ -216,12 +216,30 @@ function findReclaimedAgentSessionWakeAttemptForIncarnation(
 	);
 }
 
+// 唤醒尝试按「被唤醒的那个不在跑的会话」去重。被回收的会话用它的运行代际；跨实例认领导入、本机尚未首次启动的
+// 主会话还没有运行代际，用导入的原生会话身份代替（前缀区分，不会与代际 UUID 相撞）。首次启动后摘要换上运行代际，
+// 这把键随之失效，不影响之后的回收唤醒。
+export function resolveReclaimedAgentSessionWakeAttemptKey(
+	summary: RuntimeTaskSessionSummary,
+	peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch = false,
+): string | null {
+	if (summary.runtimeSessionIncarnationId) return summary.runtimeSessionIncarnationId;
+	const nativeSessionId = summary.agentNativeConversationSessionIdentity?.nativeSessionId;
+	return peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch && nativeSessionId
+		? `peer-instance-claim-imported-native-session:${nativeSessionId}`
+		: null;
+}
+
 function isReclaimedAgentSessionWakeInFlightForQueuedProgrammaticHead(
 	entry: QueuedTaskPromptDeliveryEntry,
 	summary: RuntimeTaskSessionSummary,
 ): boolean {
 	if (!isQueuedProgrammaticInjectionEntry(entry)) return false;
-	const attempt = findReclaimedAgentSessionWakeAttemptForIncarnation(entry, summary.runtimeSessionIncarnationId);
+	// 只用于显示：认领导入的替代键只有 dispatcher 按卡上认领记录判定后才会写进尝试记录，这里按两种键查即可。
+	const attempt = findReclaimedAgentSessionWakeAttemptForIncarnation(
+		entry,
+		resolveReclaimedAgentSessionWakeAttemptKey(summary, true),
+	);
 	return attempt !== undefined && (attempt.outcome === null || attempt.outcome === "woken");
 }
 
@@ -231,18 +249,24 @@ export function shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHe
 	headEntry: QueuedTaskPromptDeliveryEntry;
 	sessionSummary: RuntimeTaskSessionSummary | null | undefined;
 	dispatchBlockReason: QueuedTaskPromptDispatchBlockReason | null;
+	// 调用方读卡后给出（isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch）；缺省按 false。
+	peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch?: boolean;
 }): boolean {
 	const { headEntry, sessionSummary } = input;
-	if (input.dispatchBlockReason !== "session_not_live" || !sessionSummary?.runtimeSessionIncarnationId) return false;
+	const claimImported = input.peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch === true;
+	if (input.dispatchBlockReason !== "session_not_live" || !sessionSummary) return false;
+	const wakeAttemptKey = resolveReclaimedAgentSessionWakeAttemptKey(sessionSummary, claimImported);
+	if (!wakeAttemptKey) return false;
 	if (!isQueuedProgrammaticInjectionEntry(headEntry)) return false;
 	// 绑定独立原生回合的条目钉死了原活体：投递门要求当前活体与条目记录的一致，唤醒必然换出新活体，
 	// 条目随即以 native_independent_user_turn_session_replaced 失败，白起一个进程。
 	if (headEntry.requiredNativeIndependentUserTurnSessionId) return false;
 	const attempts = headEntry.reclaimedAgentSessionWakeAttempts ?? [];
 	if (attempts.length >= MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY) return false;
-	if (findReclaimedAgentSessionWakeAttemptForIncarnation(headEntry, sessionSummary.runtimeSessionIncarnationId))
-		return false;
-	return resolveInactivityReclaimedAgentSessionWakeEligibility(sessionSummary).eligible;
+	if (findReclaimedAgentSessionWakeAttemptForIncarnation(headEntry, wakeAttemptKey)) return false;
+	return resolveInactivityReclaimedAgentSessionWakeEligibility(sessionSummary, "clean_inactivity_reclamation", {
+		peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: claimImported,
+	}).eligible;
 }
 
 // 真实交棒的事件身份跨进程恢复保持不变；当前活体的待命期限不构成新的出队边沿。

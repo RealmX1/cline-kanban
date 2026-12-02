@@ -233,6 +233,7 @@ vi.mock("../../../src/workspace/turn-checkpoints.js", () => ({
 	},
 }));
 
+import { createTaskConversationSessionOperationStore } from "../../../src/task-conversation-sessions/task-conversation-session-operation-store";
 import {
 	createTaskCardActionApi,
 	moveTaskCardIntoInProgressAfterCodexNativeReviewMisclassification,
@@ -779,12 +780,13 @@ describe("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress", () =>
 		expect(harness.callOrder.filter((entry) => entry.startsWith("boardWrite:"))).toHaveLength(1);
 	});
 
-	it("去重只采信 runtime 内存摘要：重启后未加载项目的持久化摘要仍声称 agent 回合，start 照样起会话", async () => {
+	it("去重只采信 runtime 内存摘要：重启后未加载项目的持久化摘要仍声称 agent 回合，start 不跳过，而是按既往对话拒绝全新开局", async () => {
 		// sessions.json 里是重启前的快照（agent 回合、带 pid），而本 runtime 还没加载这个项目：内存查询为 null。
+		// 盘上的 agent 回合不能当去重依据（进程已随旧 runtime 消失），但它证明这张卡有过对话：不能用 Initial Prompt 重开。
 		seedWorkspace(createBoard({ in_progress: [createCard("task-a")] }), {
 			"task-a": createSummary("task-a", { state: "running", reviewReason: null, pid: 4242 }),
 		});
-		const { api, runtimeApi } = createApiForTest();
+		const { api, runtimeApi, workspaceApi } = createApiForTest();
 
 		const response = await api.startTaskCardAgentSessionMovingItIntoInProgress(
 			WORKSPACE_SCOPE,
@@ -792,15 +794,200 @@ describe("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress", () =>
 			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
 		);
 
-		expect(runtimeApi.startTaskSession).toHaveBeenCalledTimes(1);
-		expect(harness.callOrder).toEqual(["ensureWorktree:task-a", "startTaskSession:task-a"]);
+		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
+		expect(workspaceApi.ensureWorktree).not.toHaveBeenCalled();
 		expect(response).toMatchObject({
-			agentSessionStartOutcome: "agent_session_started",
+			agentSessionStartOutcome: "agent_session_has_prior_conversation_so_fresh_start_was_refused",
+			taskCardWasMovedIntoInProgressColumnByThisAction: false,
 			taskCardSnapshotAfterAction: {
-				// 持久化摘要仍原样放进响应快照，只是不再拿它做去重决策。
 				taskSessionSummaryPersistedInWorkspaceSessionsFile: { taskId: "task-a", state: "running", pid: 4242 },
 			},
 		});
+		expect(response.agentSessionStartFailureMessage).toContain("kanban task resume --task-id task-a");
+	});
+
+	it("731ea 复现：认领导入、记录着原生身份的空闲主会话，start 不再以 Initial Prompt 全新开局", async () => {
+		// 认领导入的摘要形状：有 agent 与原生身份，没有本机进程、启动时间与运行代际（e3357 / b9b3ffe9）。
+		seedWorkspace(createBoard({ in_progress: [createCard("task-a", { startInPlanMode: true })] }), {
+			"task-a": createSummary("task-a", {
+				state: "idle",
+				pid: null,
+				startedAt: null,
+				lastOutputAt: null,
+				reviewReason: null,
+				runtimeSessionIncarnationId: null,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "claude",
+					nativeSessionId: "imported-native-session",
+					transcriptPath: "/isolated/imported-native-session.jsonl",
+					observedAt: 1,
+				},
+			}),
+		});
+		const { api, runtimeApi, workspaceApi } = createApiForTest();
+
+		const response = await api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-a" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
+		);
+
+		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
+		expect(workspaceApi.ensureWorktree).not.toHaveBeenCalled();
+		expect(response.agentSessionStartOutcome).toBe("agent_session_has_prior_conversation_so_fresh_start_was_refused");
+		expect(response.agentSessionStartFailureMessage).toContain("imported-native-session");
+	});
+
+	it("显式 discardPriorAgentConversationAndStartFresh：越过既往对话的拒绝，以 Initial Prompt 全新开局", async () => {
+		seedWorkspace(createBoard({ in_progress: [createCard("task-a", { startInPlanMode: true })] }), {
+			"task-a": createSummary("task-a", { state: "idle", pid: null, reviewReason: null }),
+		});
+		const { api, startTaskSessionRequests } = createApiForTest();
+
+		const response = await api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-a", discardPriorAgentConversationAndStartFresh: true },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
+		);
+
+		expect(response.agentSessionStartOutcome).toBe("agent_session_started");
+		expect(startTaskSessionRequests[0]).toMatchObject({ prompt: "prompt of task-a", startInPlanMode: true });
+		expect(startTaskSessionRequests[0]?.priorAgentConversationResumption).toBeUndefined();
+	});
+
+	it("in_progress 卡只有从没启动过的占位摘要时照常开局；卡上记着启动成功过就拒绝", async () => {
+		const placeholder = (taskId: string) =>
+			createSummary(taskId, {
+				state: "idle",
+				agentId: null,
+				workspacePath: null,
+				pid: null,
+				startedAt: null,
+				lastOutputAt: null,
+				reviewReason: null,
+			});
+		seedWorkspace(
+			createBoard({
+				in_progress: [
+					createCard("task-never"),
+					createCard("task-launched", { mostRecentlyLaunchedAgentSessionAgentId: "claude" }),
+				],
+			}),
+			{ "task-never": placeholder("task-never"), "task-launched": placeholder("task-launched") },
+		);
+		const { api, startTaskSessionRequests } = createApiForTest();
+
+		const never = await api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-never" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
+		);
+		const launched = await api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-launched" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
+		);
+
+		expect(never.agentSessionStartOutcome).toBe("agent_session_started");
+		expect(startTaskSessionRequests.map((request) => request.taskId)).toEqual(["task-never"]);
+		expect(startTaskSessionRequests[0]).toMatchObject({ prompt: "prompt of task-never" });
+		expect(launched.agentSessionStartOutcome).toBe("agent_session_has_prior_conversation_so_fresh_start_was_refused");
+	});
+
+	it("首次 spawn 就失败的卡（摘要带 agent 与目录、无启动时间与原生身份）：修好环境后 start 照常以 Initial Prompt 重试", async () => {
+		seedWorkspace(createBoard({ in_progress: [createCard("task-a")] }), {
+			"task-a": createSummary("task-a", {
+				state: "failed",
+				pid: null,
+				startedAt: null,
+				lastOutputAt: null,
+				reviewReason: "error",
+			}),
+		});
+		const { api, startTaskSessionRequests } = createApiForTest();
+
+		const response = await api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-a" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
+		);
+
+		expect(response.agentSessionStartOutcome).toBe("agent_session_started");
+		expect(startTaskSessionRequests[0]).toMatchObject({ prompt: "prompt of task-a" });
+		expect(startTaskSessionRequests[0]?.priorAgentConversationResumption).toBeUndefined();
+	});
+
+	it("认领 fallback 卡：随卡迁来的来源启动记录不挡开局（界面挂过终端、只有占位摘要时也一样）", async () => {
+		seedWorkspace(
+			createBoard({
+				in_progress: [
+					createCard("task-a", {
+						mostRecentlyLaunchedAgentSessionAgentId: "claude",
+						taskPeerInstanceOwnershipTransfer: {
+							role: "claimed_from_peer_instance",
+							claimId: "claim-1",
+							sourcePeerInstance: { persistentKanbanInstanceId: "source", displayName: "M2" },
+							sourceTask: { workspaceId: "w", taskId: "task-a", taskIncarnationCreatedAtEpochMs: 1 },
+							phase: "active",
+							claimInitiator: { initiatorKind: "unidentified_local_client" },
+							lastChangedAtEpochMs: 1,
+							mainSessionContinuation: "fresh_session",
+						},
+					}),
+				],
+			}),
+			{
+				"task-a": createSummary("task-a", {
+					state: "idle",
+					agentId: null,
+					workspacePath: null,
+					pid: null,
+					startedAt: null,
+					lastOutputAt: null,
+					reviewReason: null,
+				}),
+			},
+		);
+		const { api, startTaskSessionRequests } = createApiForTest();
+
+		const response = await api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-a" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
+		);
+
+		expect(response.agentSessionStartOutcome).toBe("agent_session_started");
+		expect(startTaskSessionRequests[0]).toMatchObject({ prompt: "prompt of task-a" });
+	});
+
+	it("显式放弃旧对话：主会话还活着（等审查）或卡交接过主会话时拒绝，不起会话", async () => {
+		seedWorkspace(
+			createBoard({
+				in_progress: [
+					createCard("task-live"),
+					createCard("task-handed-over", { mainTaskConversationSessionId: "task-conversation-session-x" }),
+				],
+			}),
+			{ "task-handed-over": createSummary("task-handed-over", { state: "idle", pid: null, reviewReason: null }) },
+		);
+		const { api, runtimeApi, liveTaskSessionSummaryByTaskId } = createApiForTest();
+		liveTaskSessionSummaryByTaskId.set("task-live", createSummary("task-live", { state: "awaiting_review" }));
+
+		await expect(
+			api.startTaskCardAgentSessionMovingItIntoInProgress(
+				WORKSPACE_SCOPE,
+				{ taskId: "task-live", discardPriorAgentConversationAndStartFresh: true },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
+			),
+		).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: expect.stringContaining("还在运行") });
+		await expect(
+			api.startTaskCardAgentSessionMovingItIntoInProgress(
+				WORKSPACE_SCOPE,
+				{ taskId: "task-handed-over", discardPriorAgentConversationAndStartFresh: true },
+				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI,
+			),
+		).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: expect.stringContaining("交接过主会话") });
+		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
 	});
 
 	it("内存摘要在 agent 回合时照旧跳过启动，不 ensure、不起会话", async () => {
@@ -840,6 +1027,241 @@ describe("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress", () =>
 				KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
 			),
 		).rejects.toMatchObject({ code: "NOT_FOUND", message: 'Task "nope1" was not found in workspace /tmp/repo-b.' });
+		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
+	});
+});
+
+describe("taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt", () => {
+	const importedSummary = (taskId: string) =>
+		createSummary(taskId, {
+			state: "idle",
+			pid: null,
+			startedAt: null,
+			lastOutputAt: null,
+			reviewReason: null,
+			runtimeSessionIncarnationId: null,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "claude",
+				nativeSessionId: "imported-native-session",
+				transcriptPath: "/isolated/imported-native-session.jsonl",
+				observedAt: 1,
+			},
+		});
+
+	it("按记录的原生身份续接：不重投 Initial Prompt、不带 Plan 起步、不移列、不写看板", async () => {
+		seedWorkspace(createBoard({ review: [createCard("task-a", { startInPlanMode: true })] }), {
+			"task-a": importedSummary("task-a"),
+		});
+		const { api, runtimeApi, startTaskSessionRequests } = createApiForTest();
+		// 续接后的摘要才是实际续上的那段（Claude 预检可能沿 continued-in 链改钉身份）。
+		runtimeApi.startTaskSession.mockImplementationOnce(
+			async (_scope: unknown, request: RuntimeTaskSessionStartRequest) => {
+				harness.callOrder.push(`startTaskSession:${request.taskId}`);
+				startTaskSessionRequests.push(request);
+				return {
+					ok: true,
+					summary: createSummary(request.taskId, {
+						state: "running",
+						reviewReason: null,
+						agentNativeConversationSessionIdentity: {
+							sourceAgentId: "claude",
+							nativeSessionId: "continued-in-native-session",
+							transcriptPath: "/isolated/continued-in-native-session.jsonl",
+							observedAt: 2,
+						},
+					}),
+				};
+			},
+		);
+
+		const response = await api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, {
+			taskId: "task-a",
+			agentTerminalGeometryForTaskSessionSpawn: { cols: 120, rows: 30 },
+		});
+
+		expect(harness.callOrder).toEqual(["ensureWorktree:task-a", "startTaskSession:task-a"]);
+		expect(startTaskSessionRequests[0]).toMatchObject({
+			taskId: "task-a",
+			prompt: "",
+			images: undefined,
+			startInPlanMode: undefined,
+			priorAgentConversationResumption: { resumptionCause: "explicit_task_main_agent_session_resume" },
+			cols: 120,
+			rows: 30,
+		});
+		expect(response).toMatchObject({
+			boardColumnIdContainingTaskCard: "review",
+			mainAgentSessionResumeOutcome: "agent_session_resumed",
+			mainAgentSessionResumeFailureMessage: null,
+			resumedNativeConversationSessionId: "continued-in-native-session",
+			resumedAgentSessionSummary: { taskId: "task-a", state: "running" },
+		});
+		expect(readColumnTaskIds("review")).toEqual(["task-a"]);
+	});
+
+	it("主会话进程仍在跑：不停、不重启", async () => {
+		seedWorkspace(createBoard({ in_progress: [createCard("task-a")] }));
+		const { api, runtimeApi, liveTaskSessionSummaryByTaskId } = createApiForTest();
+		liveTaskSessionSummaryByTaskId.set("task-a", createSummary("task-a", { state: "awaiting_review" }));
+
+		const response = await api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, {
+			taskId: "task-a",
+		});
+
+		expect(response.mainAgentSessionResumeOutcome).toBe("agent_session_already_running");
+		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
+		expect(runtimeApi.stopTaskSession).not.toHaveBeenCalled();
+	});
+
+	it("从没成功启动过的主会话：拒绝，不以全新执行冒充续接", async () => {
+		seedWorkspace(createBoard({ in_progress: [createCard("task-a")] }));
+		const { api, runtimeApi, workspaceApi } = createApiForTest();
+
+		const response = await api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, {
+			taskId: "task-a",
+		});
+
+		expect(response).toMatchObject({
+			mainAgentSessionResumeOutcome: "no_prior_agent_conversation_to_resume",
+			resumedNativeConversationSessionId: null,
+		});
+		expect(response.mainAgentSessionResumeFailureMessage).toContain("kanban task start --task-id task-a");
+		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
+		expect(workspaceApi.ensureWorktree).not.toHaveBeenCalled();
+	});
+
+	it("显式 Stop 仍有效：拒绝；启动前才到达的 Stop 同样中止启动", async () => {
+		seedWorkspace(createBoard({ in_progress: [createCard("task-a")] }), { "task-a": importedSummary("task-a") });
+		const store = createTaskConversationSessionOperationStore();
+		const { api, runtimeApi } = createApiForTest();
+		try {
+			await store.recordExplicitStopMarkers(WORKSPACE_SCOPE, ["task-a"]);
+			const stopped = await api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, {
+				taskId: "task-a",
+			});
+			expect(stopped.mainAgentSessionResumeOutcome).toBe("agent_session_explicitly_stopped_by_user");
+			expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
+
+			await store.clearExplicitStopMarker(WORKSPACE_SCOPE, "task-a");
+			runtimeApi.startTaskSession.mockImplementationOnce(
+				async (_scope: unknown, _request: RuntimeTaskSessionStartRequest, ...rest: unknown[]) => {
+					await store.recordExplicitStopMarkers(WORKSPACE_SCOPE, ["task-a"]);
+					await (rest[0] as () => Promise<void>)();
+					return { ok: true, summary: createSummary("task-a") };
+				},
+			);
+			const stoppedWhileLaunching = await api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, {
+				taskId: "task-a",
+			});
+			expect(stoppedWhileLaunching.mainAgentSessionResumeOutcome).toBe("agent_session_explicitly_stopped_by_user");
+		} finally {
+			await store.clearExplicitStopMarker(WORKSPACE_SCOPE, "task-a");
+		}
+	});
+
+	it("续接失败如实回传；Done 卡与不存在的卡拒绝", async () => {
+		seedWorkspace(createBoard({ in_progress: [createCard("task-a")], trash: [createCard("task-done")] }), {
+			"task-a": importedSummary("task-a"),
+			"task-done": importedSummary("task-done"),
+		});
+		const { api, runtimeApi } = createApiForTest();
+		runtimeApi.startTaskSession.mockResolvedValueOnce({ ok: false, summary: null, error: "resume exploded" });
+
+		expect(
+			await api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, { taskId: "task-a" }),
+		).toMatchObject({
+			mainAgentSessionResumeOutcome: "agent_session_resume_failed",
+			mainAgentSessionResumeFailureMessage: "resume exploded",
+			// 没续接成就不报续上的 id。
+			resumedNativeConversationSessionId: null,
+		});
+		await expect(
+			api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, { taskId: "task-done" }),
+		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+		await expect(
+			api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, { taskId: "nope1" }),
+		).rejects.toMatchObject({ code: "NOT_FOUND" });
+	});
+});
+
+describe("taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt 的门禁与 agent 兜底", () => {
+	it("Backlog、搁置中、主会话交接暂停中的卡拒绝续接，不起会话", async () => {
+		const withConversation = (taskId: string) =>
+			createSummary(taskId, { state: "idle", pid: null, reviewReason: null });
+		seedWorkspace(
+			createBoard({
+				backlog: [createCard("task-backlog")],
+				in_progress: [
+					createCard("task-shelved", { taskShelvingState: { isShelved: true, lastChangedAt: 1 } }),
+					createCard("task-handover", {
+						taskMainSessionHandover: {
+							status: "awaiting_user_message",
+						} as unknown as RuntimeBoardCard["taskMainSessionHandover"],
+					}),
+				],
+			}),
+			{
+				"task-backlog": withConversation("task-backlog"),
+				"task-shelved": withConversation("task-shelved"),
+				"task-handover": withConversation("task-handover"),
+			},
+		);
+		const { api, runtimeApi, workspaceApi } = createApiForTest();
+
+		for (const [taskId, phrase] of [
+			["task-backlog", "Backlog"],
+			["task-shelved", "搁置"],
+			["task-handover", "交接主会话"],
+		] as const)
+			await expect(
+				api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, { taskId }),
+			).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: expect.stringContaining(phrase) });
+		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
+		expect(workspaceApi.ensureWorktree).not.toHaveBeenCalled();
+	});
+
+	it("摘要退化成占位、卡上记着上一次实际运行的 agent：按它续接，不落到卡片意图或项目默认", async () => {
+		seedWorkspace(
+			createBoard({ in_progress: [createCard("task-a", { mostRecentlyLaunchedAgentSessionAgentId: "codex" })] }),
+			{
+				"task-a": createSummary("task-a", {
+					state: "idle",
+					agentId: null,
+					workspacePath: null,
+					pid: null,
+					startedAt: null,
+					lastOutputAt: null,
+					reviewReason: null,
+				}),
+			},
+		);
+		const { api, startTaskSessionRequests } = createApiForTest();
+
+		const response = await api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, {
+			taskId: "task-a",
+		});
+
+		expect(response.mainAgentSessionResumeOutcome).toBe("agent_session_resumed");
+		expect(startTaskSessionRequests[0]).toMatchObject({ agentId: "codex", prompt: "" });
+	});
+
+	it("首次 spawn 就失败的主会话没有可续接的对话：拒绝并指向 start", async () => {
+		seedWorkspace(createBoard({ in_progress: [createCard("task-a")] }), {
+			"task-a": createSummary("task-a", {
+				state: "failed",
+				pid: null,
+				startedAt: null,
+				lastOutputAt: null,
+				reviewReason: "error",
+			}),
+		});
+		const { api, runtimeApi } = createApiForTest();
+
+		const response = await api.resumeTaskCardMainAgentSessionWithoutResendingPrompt(WORKSPACE_SCOPE, {
+			taskId: "task-a",
+		});
+
+		expect(response.mainAgentSessionResumeOutcome).toBe("no_prior_agent_conversation_to_resume");
 		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
 	});
 });

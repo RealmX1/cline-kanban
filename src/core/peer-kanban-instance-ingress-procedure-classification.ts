@@ -116,6 +116,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"taskCardAction.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffects": operate(),
 	"taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree": operate(),
 	"taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession": operate(),
+	"taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt": operate(),
 
 	// ── 任务操作：会话生命周期、回合控制、答复 agent 的待答问题 ─────────────────────────
 	"runtime.startTaskSession": operate(),
