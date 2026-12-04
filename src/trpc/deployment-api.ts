@@ -24,6 +24,7 @@ import type {
 	RuntimeUpdateVerificationChecklistResponse,
 } from "../core/api-contract";
 import { parsePostDeployVerificationState } from "../core/api-validation";
+import { isLocalInterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { GetRelationNeighborhoodSummaryResponse } from "../core/work-unit-relation-read-api-contract";
 import {
 	backfillDeferredNaturalUsageObservationRecordsMissingForClosedPostDeployVerificationTasks,
@@ -197,7 +198,11 @@ export function createDeploymentApi(deps: CreateDeploymentApiDependencies): Runt
 					workspaceId: scope.workspaceId,
 					taskId: input.taskId,
 					deploymentGroups: snapshot.deploymentGroups,
-					subjectWorkUnit: neighborhood?.subjectWorkUnit.workUnit ?? null,
+					// 主体由本机选择器解析，总是本机工作单元；类型上收窄掉另一实例的端点。
+					subjectWorkUnit:
+						neighborhood && isLocalInterWorkUnitRelationWorkUnitReference(neighborhood.subjectWorkUnit.workUnit)
+							? neighborhood.subjectWorkUnit.workUnit
+							: null,
 					assertedRelations: neighborhood?.assertedRelations ?? [],
 				}),
 				originEntriesReadError,

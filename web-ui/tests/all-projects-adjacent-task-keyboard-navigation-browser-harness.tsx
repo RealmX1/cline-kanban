@@ -6,16 +6,24 @@ import { FocusViewCrossProjectTaskOpenInTransitShell } from "../src/components/d
 import { TaskCommentsDialogProvider } from "../src/components/task-comments-dialog-provider";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { createInitialBoardData } from "../src/data/board-data";
-import { useAllProjectsFocusViewAdjacentTaskKeyboardNavigation } from "../src/hooks/use-all-projects-focus-view-adjacent-task-keyboard-navigation";
 import { useCrossProjectRecentlyActiveTaskSwitcherHost } from "../src/hooks/use-cross-project-recently-active-task-switcher-host";
-import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "../src/hooks/use-cross-project-recently-active-task-switcher-sections";
 import { useCrossProjectTaskOpenInProject } from "../src/hooks/use-cross-project-task-open-in-project";
+import { useViewingSystemFocusViewAdjacentTaskKeyboardNavigation } from "../src/hooks/use-viewing-system-focus-view-adjacent-task-keyboard-navigation";
+import { useViewingSystemModel } from "../src/hooks/use-viewing-system-model";
 import { LayoutCustomizationsProvider } from "../src/resize/layout-customizations";
 import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeProjectSummary, RuntimeTaskSessionSummary } from "../src/runtime/types";
 import { findCardSelection } from "../src/state/board-state";
 import { setTaskWorkspaceSnapshot } from "../src/stores/workspace-metadata-store";
 import type { BoardCard } from "../src/types";
 import "../src/styles/globals.css";
+import { presetViewingSystemViewPreferencesOfIsolatedBrowserHarness } from "./viewing-system-browser-harness-view-preferences";
+
+// 默认 Action 分组 + 所有项目；排序取「最后被碰」，打开任务即刷新排序，才看得出 Option 导航期间的顺序锁。
+const initialViewPreferences = presetViewingSystemViewPreferencesOfIsolatedBrowserHarness({
+	groupingMode: "action_grouping",
+	selectedScope: "board_scope_all_projects",
+	timeOrderedSectionOrderingMode: "most_recently_touched_by_conversation_progress_or_user_open_or_description_edit",
+});
 
 const now = Date.now();
 function taskCard(id: string, title: string): BoardCard {
@@ -25,7 +33,7 @@ const first = taskCard("same", "项目 A 首项");
 const second = taskCard("same", "项目 B 同号次项");
 const third = taskCard("third", "项目 A 末项");
 const boards = { a: createInitialBoardData(), b: createInitialBoardData() };
-// 特意让当前项目 stage 顺序与跨项目左栏不同，旧快捷键会直接跳到 third。
+// 看板列内顺序特意与视图顺序不同：导航只能按视图的显示顺序走，不能按看板列顺序。
 boards.a.columns.find((column) => column.id === "review")!.cards = [third, first];
 boards.b.columns.find((column) => column.id === "review")!.cards = [second];
 function entry(card: BoardCard, touchedAt: number): RuntimeCrossProjectTaskSwitcherEntry {
@@ -51,8 +59,7 @@ function Harness() {
 	const [currentProjectId, setCurrentProjectId] = useState("a");
 	const [hydratedProjectId, setHydratedProjectId] = useState("a");
 	const [selectedTaskId, setSelectedTaskId] = useState<string | null>("same");
-	const [isAllProjects, setIsAllProjects] = useState(true);
-	const [legacySelectionCount, setLegacySelectionCount] = useState(0);
+	const [isAllProjects, setIsAllProjects] = useState(initialViewPreferences.selectedScope === "board_scope_all_projects");
 	const [navigationCalls, setNavigationCalls] = useState<string[]>([]);
 	const [projects, setProjects] = useState(() => [project("a", [entry(first, now - 1_000), entry(third, now - 3_000)]), project("b", [entry(second, now - 2_000)])]);
 	const board = boards[hydratedProjectId as keyof typeof boards];
@@ -65,14 +72,17 @@ function Harness() {
 		setNavigationCalls((previous) => [...previous, `${workspaceId}:${taskId}`]);
 		taskOpening.handleOpenTaskInProject(workspaceId, taskId);
 	}, [taskOpening.handleOpenTaskInProject]);
-	const sectionsModel = useCrossProjectRecentlyActiveTaskSwitcherSections({ projects, currentProjectId, notificationLogByWorkspaceId: {} });
+	const viewingSystemModel = useViewingSystemModel({
+		isActive: true, selectedScope: isAllProjects ? "board_scope_all_projects" : "single_project_scope",
+		projects, currentProjectId, notificationLogByWorkspaceId: {},
+	});
 	const { crossProjectRecentlyActiveTaskSwitcherHost: host, isFocusViewCrossProjectTaskOpenInTransit } = useCrossProjectRecentlyActiveTaskSwitcherHost({
-		crossProjectTaskSwitcherSectionsModel: sectionsModel, projects, notificationLogByWorkspaceId: {}, currentProjectId,
+		viewingSystemModel, currentProjectTaskCardsForRowExpansion: null, projects, notificationLogByWorkspaceId: {}, currentProjectId,
 		isBoardScopeAllProjectsSelected: isAllProjects, selectedCardTaskId: selectedTaskId, pendingCrossProjectTaskOpen: taskOpening.pendingCrossProjectTaskOpen,
 		onOpenTaskInProject, onOpenBacklogTaskEditorInProject: () => {}, onRequestCreateTaskInBoardScope: () => {},
 		onRequestPinCurrentProjectTaskToTaskPinboard: () => {}, onUnpinCurrentProjectTaskFromTaskPinboard: () => {}, onEditCurrentProjectTaskPinboardPinReason: () => {},
 	});
-	useAllProjectsFocusViewAdjacentTaskKeyboardNavigation({ host, isFocusViewActive: true });
+	useViewingSystemFocusViewAdjacentTaskKeyboardNavigation({ host, isFocusViewActive: true });
 	useEffect(() => {
 		if (currentProjectId !== hydratedProjectId || taskOpening.pendingCrossProjectTaskOpen || !selectedTaskId) return;
 		// 模拟真实 runtime 的打开时间广播，不复制导航或排序逻辑。
@@ -87,7 +97,8 @@ function Harness() {
 			<div className="flex h-dvh flex-col bg-surface-0 text-text-primary">
 				<header className="flex shrink-0 gap-3 p-2">
 					<output aria-label="当前焦点任务">{host.focusedTaskInProject ? `${host.focusedTaskInProject.workspaceId}:${host.focusedTaskInProject.taskId}` : "none"}</output>
-					<output aria-label="导航调用">{navigationCalls.join(",")}</output><output aria-label="旧导航调用次数">{legacySelectionCount}</output>
+					<output aria-label="导航调用">{navigationCalls.join(",")}</output>
+					<output aria-label="分组">{viewingSystemModel.groupingMode}</output>
 					<button type="button" onClick={() => setHydratedProjectId(currentProjectId)}>完成项目快照</button>
 					<button type="button" onClick={() => setIsAllProjects((value) => !value)}>切换项目范围</button>
 					<textarea aria-label="任务切换输入框" />
@@ -95,7 +106,7 @@ function Harness() {
 				<div className="relative flex min-h-0 flex-1">
 					{isFocusViewCrossProjectTaskOpenInTransit ? <FocusViewCrossProjectTaskOpenInTransitShell host={host} targetProjectName={currentProjectId} targetTaskTitle={host.focusedTaskInProject?.taskId ?? null} onCancel={taskOpening.cancelPendingCrossProjectTaskOpenReturningToOriginTask} /> : selection && selectedSummary ?
 						<CardDetailView selection={selection} currentProjectId={currentProjectId} workspacePath={`/isolated/${currentProjectId}`} selectedAgentId="codex" sessionSummary={selectedSummary} taskSessions={{ [selection.card.id]: selectedSummary }}
-							onSessionSummary={() => {}} onCardSelect={(id) => { setLegacySelectionCount((count) => count + 1); setSelectedTaskId(id); }} onTaskDragEnd={() => {}} onMoveToTrash={() => {}}
+							onSessionSummary={() => {}} onMoveToTrash={() => {}}
 							bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} explorationThreadGraph={{ queryPhase: "ready", view: null, turnSourceUnavailableSessionIds: [] }} /> : null}
 				</div>
 			</div>

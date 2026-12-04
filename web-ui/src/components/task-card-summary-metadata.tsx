@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { TaskOwningKanbanInstanceDeviceChip } from "@/components/kanban-instance-device-label";
 import { ProjectIcon, useProjectNameFromVisualIdentityContext } from "@/components/project-visual-identity";
 import { AheadBehindIndicator } from "@/components/ui/ahead-behind-indicator";
 import { cn } from "@/components/ui/cn";
@@ -38,9 +39,16 @@ export function TaskCardSummaryMetadata({
 	className?: string;
 }) {
 	const projectName = useProjectNameFromVisualIdentityContext(workspaceId) ?? fallbackProjectName;
+	const effectiveBaseRef = snapshot?.effectiveBaseRef ?? task.baseRef ?? "base branch";
+	const declaredBaseRef = snapshot?.declaredBaseRef ?? task.baseRef ?? null;
+	const showNonDefaultBaseRefLabel =
+		snapshot?.isEffectiveBaseRefRepositoryDefaultBranch === false && effectiveBaseRef !== "base branch";
 	const description = snapshot
 		? describeTaskWorkspaceGitStatusAgainstBaseRef({
-				baseRef: task.baseRef ?? "base branch",
+				baseRef: effectiveBaseRef,
+				declaredBaseRef,
+				baseRefComparisonTargetKind: snapshot.baseRefComparisonTargetKind,
+				isEffectiveBaseRefRepositoryDefaultBranch: snapshot.isEffectiveBaseRefRepositoryDefaultBranch,
 				commitsAheadOfBaseRef: snapshot.commitsAheadOfBaseRef,
 				commitsBehindBaseRef: snapshot.commitsBehindBaseRef,
 				taskCommitsIntegratedIntoBaseRef: snapshot.taskCommitsIntegratedIntoBaseRef ?? null,
@@ -83,10 +91,13 @@ export function TaskCardSummaryMetadata({
 				className="flex min-w-0 items-center gap-1"
 				aria-label={projectName ?? undefined}
 			>
+				{/* 跨实例统一看板：项目列表里有其他设备的项目时，每张卡写明所属设备（本机的卡写「本机」）。 */}
+				<TaskOwningKanbanInstanceDeviceChip workspaceId={workspaceId} />
 				{projectName ? (
 					<>
 						<ProjectIcon workspaceId={workspaceId ?? undefined} projectName={projectName} size={14} />
-						<Tooltip content={projectName}>
+						{/* 向下弹出：卡片的悬浮动作组在卡顶之上，向上弹会盖住动作按钮（指针移向按钮时还会停在可悬停的提示上）。 */}
+						<Tooltip side="bottom" content={projectName}>
 							<span className="pointer-events-auto min-w-0 truncate" tabIndex={0}>
 								{visibleProjectName}
 							</span>
@@ -112,6 +123,14 @@ export function TaskCardSummaryMetadata({
 									tabIndex={0}
 									aria-label={description}
 								>
+									{showNonDefaultBaseRefLabel ? (
+										<span
+											data-task-card-non-default-base-ref=""
+											className="inline-flex min-w-0 max-w-[7.5rem] items-center rounded bg-surface-3 px-1 text-[10px] leading-[1.3] text-text-secondary"
+										>
+											<span className="truncate">{effectiveBaseRef}</span>
+										</span>
+									) : null}
 									<AheadBehindIndicator
 										ahead={snapshot?.commitsAheadOfBaseRef}
 										behind={snapshot?.commitsBehindBaseRef}
@@ -172,7 +191,7 @@ export function TaskCardSummaryMetadata({
 						allowLineWrapping
 						workspaceId={workspaceId}
 						taskId={task.id}
-						baseRef={task.baseRef ?? "main"}
+						baseRef={snapshot?.effectiveBaseRef ?? task.baseRef ?? "main"}
 						summary={snapshot?.taskRetainedCommittedLineChangeSummary}
 					/>
 				) : null}

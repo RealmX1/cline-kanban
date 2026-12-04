@@ -34,6 +34,7 @@ import {
 	projectTaskConversationSessionsForMainSessionBinding,
 } from "../core/task-main-conversation-session-binding";
 import { preserveTaskNameVersionsAgainstIncomingBoardSnapshot } from "../core/task-name-version";
+import { preservePersistedTaskPeerInstanceOwnershipTransferAgainstIncomingBoardSnapshot } from "../core/task-peer-instance-ownership-transfer-board-snapshot-guard";
 import { preservePersistedTaskShelvingAgainstIncomingBoardSnapshot } from "../core/task-shelving-state";
 import { preservePersistedTaskStickerEntriesAgainstIncomingBoardSnapshot } from "../core/task-sticker-entry-mutation";
 import {
@@ -1114,6 +1115,33 @@ export type AgentNativeConversationSessionIdentityPersistenceOutcome =
 	| "persisted_reconfirmed_identity_observation_time_without_revision_change"
 	| "already_persisted_without_write";
 
+export async function persistHandedToHarnessSystemPromptSnapshot(
+	workspaceId: string,
+	summary: RuntimeTaskSessionSummary,
+): Promise<void> {
+	const { runtimeSessionIncarnationId, sessionSystemPromptSnapshot: snapshot } = summary;
+	if (!runtimeSessionIncarnationId || snapshot?.append.status !== "handed_to_harness") return;
+	await lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(workspaceId), async () => {
+		const { board, sessions, meta } = await prepareWorkspaceStateSnapshotForWriteWithinLock(workspaceId);
+		const saved = sessions[summary.taskId];
+		if (
+			!saved ||
+			saved.runtimeSessionIncarnationId !== runtimeSessionIncarnationId ||
+			saved.sessionSystemPromptSnapshot?.harness !== snapshot.harness ||
+			saved.sessionSystemPromptSnapshot.append.status !== "awaiting_user_prompt"
+		)
+			return;
+		// 只推进本代启动证据。迟到的协议确认不能覆盖新活体或已写盘的回合状态。
+		await commitWorkspaceStateSnapshotWithinLock(
+			workspaceId,
+			board,
+			{ ...sessions, [summary.taskId]: { ...saved, sessionSystemPromptSnapshot: snapshot } },
+			{ ...meta, updatedAt: Date.now() },
+			{ boardJsonText: await readWorkspaceBoardFileRawText(workspaceId) },
+		);
+	});
+}
+
 export async function persistHookReviewLifecycleApplicationInWorkspaceSnapshot(input: {
 	workspaceId: string;
 	taskId: string;
@@ -1347,9 +1375,13 @@ export async function saveWorkspaceState(
 			true,
 		);
 		// 先恢复 runtime 拥有的搁置事实，避免客户端伪造 isShelved 阻挡后续 Stage 回滚。
+		// 跨实例认领状态同理：被围栏的卡整张冻结，字段只由专用卡片动作写入。
 		const incomingBoardWithPersistedTaskShelvingState = preservePersistedTaskShelvingAgainstIncomingBoardSnapshot(
 			persistedBoard,
-			parsedPayload.board,
+			preservePersistedTaskPeerInstanceOwnershipTransferAgainstIncomingBoardSnapshot(
+				persistedBoard,
+				parsedPayload.board,
+			),
 		);
 		const boardWithoutStartedTasksReenteringBacklog =
 			reconcileIncomingBoardToPreventStartedTasksFromReenteringBacklog(

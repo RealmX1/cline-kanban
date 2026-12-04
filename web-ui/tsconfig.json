@@ -16,6 +16,7 @@
       "@/*": ["src/*"],
       "@runtime-agent-prompt-image-attachment-reference": ["../src/core/agent-prompt-image-attachment-reference.ts"],
       "@runtime-project-visual-identity": ["../src/core/project-visual-identity.ts"],
+      "@runtime-daily-work-progress-work-day": ["../src/core/daily-work-progress-work-day.ts"],
       "@runtime-parse-additional-agent-startup-arguments": ["../src/core/parse-additional-agent-startup-arguments.ts"],
       "@runtime-agent-catalog": ["../src/core/agent-catalog.ts"],
       "@runtime-agent-session-transport-selection": ["../src/core/agent-session-transport-selection.ts"],
@@ -23,6 +24,7 @@
       "@runtime-task-editor-creation-submission-contract": ["../src/core/task-editor-creation-submission-contract.ts"],
       "@runtime-agent-session-pty-host-diagnostics-contract": ["../src/core/agent-session-pty-host-diagnostics-contract.ts"],
       "@runtime-contract": ["../src/core/api-contract.ts"],
+      "@runtime-agent-system-prompt-contract": ["../src/core/agent-system-prompt-contract.ts"],
       "@runtime-home-agent-session": ["../src/core/home-agent-session.ts"],
       "@runtime-inter-work-unit-recorded-relation-projection-contract": [
         "../src/core/inter-work-unit-recorded-relation-projection-contract.ts"
@@ -36,6 +38,7 @@
       "@runtime-work-unit-relation-modeling-api-contract": ["../src/core/work-unit-relation-modeling-api-contract.ts"],
       "@runtime-inter-work-unit-relation-ledger-event-contract": ["../src/core/inter-work-unit-relation-ledger-event-contract.ts"],
       "@runtime-work-unit-relation-read-api-contract": ["../src/core/work-unit-relation-read-api-contract.ts"],
+      "@runtime-task-creation-origin-contract": ["../src/core/task-creation-origin-contract.ts"],
       "@runtime-work-unit-relation-assertion-write-api-contract": [
         "../src/core/work-unit-relation-assertion-write-api-contract.ts"
       ],
@@ -55,6 +58,10 @@
       "@runtime-cross-project-recently-active-task-switcher-section-assignment": [
         "../src/core/cross-project-recently-active-task-switcher-section-assignment.ts"
       ],
+      "@runtime-viewing-system-task-section-grouping": ["../src/core/viewing-system-task-section-grouping.ts"],
+      "@runtime-cross-project-task-switcher-entry-projection": [
+        "../src/core/cross-project-task-switcher-entry-projection.ts"
+      ],
       "@runtime-agent-conversation-activity-observation": ["../src/core/agent-conversation-activity-observation.ts"],
       "@runtime-session-activity": ["../src/core/session-activity.ts"],
       "@runtime-state-stream-workspace-metadata-probe-scope-declaration": ["../src/core/runtime-state-stream-workspace-metadata-probe-scope-declaration.ts"],
@@ -64,6 +71,13 @@
       "@runtime-task-card-action-board-column-transitions": ["../src/core/task-card-action-board-column-transitions.ts"],
       "@runtime-task-create-base-ref-resolution": ["../src/core/task-create-base-ref-resolution.ts"],
       "@runtime-task-id": ["../src/core/task-id.ts"],
+      "@runtime-peer-kanban-instance-qualified-workspace-id": [
+        "../src/core/peer-kanban-instance-qualified-workspace-id.ts"
+      ],
+      "@runtime-git-remote-repository-identity": ["../src/core/git-remote-repository-identity.ts"],
+      "@runtime-peer-kanban-instance-ingress-procedure-classification": [
+        "../src/core/peer-kanban-instance-ingress-procedure-classification.ts"
+      ],
       "@runtime-task-pinboard-pinning": ["../src/core/task-pinboard-pinning.ts"],
       "@runtime-task-title": ["../src/core/task-title.ts"],
       "@runtime-task-worktree-path": ["../src/workspace/task-worktree-path.ts"],

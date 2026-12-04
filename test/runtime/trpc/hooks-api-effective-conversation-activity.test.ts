@@ -107,6 +107,26 @@ describe("hook 有效会话活动的证据边界", () => {
 		expect(manager.markAgentConversationPromptSubmissionPending).toHaveBeenCalled();
 	});
 
+	it.each([
+		{ source: "claude", expected: "Kanban 投递\n正文" },
+		{ source: "codex", expected: '\n\n<pasted_content id="1b10">\nKanban 投递\n正文\n</pasted_content id="1b10">\n' },
+	] as const)("$source 的前置提交 hook 正文按来源处理 pasted_content 包装", async ({ source, expected }) => {
+		const { api, manager } = setup({ agentId: source });
+		await api.ingest({
+			workspaceId: "isolated",
+			taskId: "main-session",
+			event: "to_in_progress",
+			submittedPromptText: '\n\n<pasted_content id="1b10">\nKanban 投递\n正文\n</pasted_content id="1b10">\n',
+			submittedPromptTextNormalization: "preserve_internal_whitespace",
+			metadata: { source, hookEventName: "UserPromptSubmit" },
+		});
+		expect(manager.markAgentConversationPromptSubmissionPending).toHaveBeenCalledWith(
+			"main-session",
+			expect.any(Number),
+			expect.objectContaining({ source: "harness_submit_hook", submittedPromptText: expected }),
+		);
+	});
+
 	it("内部 subagent 的结束不推进或交回主会话", async () => {
 		const { api, manager } = setup();
 		const result = await api.ingest({

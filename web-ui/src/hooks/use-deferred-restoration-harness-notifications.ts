@@ -1,6 +1,6 @@
 // 恢复期被暂存的 harness 通知：拉取 + 一键放行的领域逻辑。
 //
-// 背景：会话经 resumeFromTrash 重启（点「刷新终端」/ 陈旧会话自动续跑 / Kanban 进程重启）后，恢复守卫
+// 背景：会话经带恢复效果的续跑（点「刷新终端」/ 陈旧会话自动续跑 / 回收后唤醒）重启后，恢复守卫
 // 会拦下**上一个活体遗留的孤儿** task-notification 并暂存到 workspace 账本，等真人回来的首个回合再随
 // additionalContext 捎给 agent。放行入口让用户不必干等那个回合——点一下即把攒下的通知作为一条 prompt
 // 注入并发送，同时解除守卫。
@@ -29,6 +29,7 @@ export function useDeferredRestorationHarnessNotifications({
 	isEnabled: boolean;
 }): {
 	deferredNotifications: RuntimeDeferredRestorationHarnessNotification[];
+	overflowedNotificationCount: number;
 	isReleaseInFlight: boolean;
 	releaseFailureMessage: string | null;
 	releaseDeferredNotifications: () => void;
@@ -36,6 +37,7 @@ export function useDeferredRestorationHarnessNotifications({
 	const [deferredNotifications, setDeferredNotifications] = useState<RuntimeDeferredRestorationHarnessNotification[]>(
 		[],
 	);
+	const [overflowedNotificationCount, setOverflowedNotificationCount] = useState(0);
 	const [isReleaseInFlight, setIsReleaseInFlight] = useState(false);
 	const [releaseFailureMessage, setReleaseFailureMessage] = useState<string | null>(null);
 	const isDocumentVisible = useDocumentVisibility();
@@ -56,6 +58,7 @@ export function useDeferredRestorationHarnessNotifications({
 		currentDeferredNotificationRequestGenerationRef.current += 1;
 		setRenderedDeferredNotificationLedgerIdentity(deferredNotificationLedgerIdentity);
 		setDeferredNotifications([]);
+		setOverflowedNotificationCount(0);
 		setIsReleaseInFlight(false);
 		setReleaseFailureMessage(null);
 	}
@@ -72,11 +75,12 @@ export function useDeferredRestorationHarnessNotifications({
 		}
 		const requestGeneration = currentDeferredNotificationRequestGenerationRef.current;
 		void fetchDeferredRestorationHarnessNotifications(workspaceId, taskId)
-			.then((notifications) => {
+			.then((snapshot) => {
 				if (hasDeferredNotificationRequestBeenSupersededByTaskSwitch(requestGeneration)) {
 					return;
 				}
-				setDeferredNotifications(notifications);
+				setDeferredNotifications(snapshot.notifications);
+				setOverflowedNotificationCount(snapshot.overflowedNotificationCount);
 			})
 			// 读失败只让入口不显示，绝不冒泡：这条信息驱动的是一个可选入口的显隐，不该让详情视图整块炸掉。
 			.catch(() => {
@@ -84,6 +88,7 @@ export function useDeferredRestorationHarnessNotifications({
 					return;
 				}
 				setDeferredNotifications([]);
+				setOverflowedNotificationCount(0);
 			});
 	}, [workspaceId, taskId, hasDeferredNotificationRequestBeenSupersededByTaskSwitch]);
 
@@ -91,6 +96,7 @@ export function useDeferredRestorationHarnessNotifications({
 	useEffect(() => {
 		if (!isPollingEnabled) {
 			setDeferredNotifications([]);
+			setOverflowedNotificationCount(0);
 			return;
 		}
 		refreshDeferredNotifications();
@@ -140,5 +146,11 @@ export function useDeferredRestorationHarnessNotifications({
 		hasDeferredNotificationRequestBeenSupersededByTaskSwitch,
 	]);
 
-	return { deferredNotifications, isReleaseInFlight, releaseFailureMessage, releaseDeferredNotifications };
+	return {
+		deferredNotifications,
+		overflowedNotificationCount,
+		isReleaseInFlight,
+		releaseFailureMessage,
+		releaseDeferredNotifications,
+	};
 }

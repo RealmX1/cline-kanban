@@ -15,30 +15,14 @@ function buildRuntimeStateStreamUrl(rawWorkspaceMetadataProbeScope: string | nul
 }
 
 describe("resolveWorkspaceMetadataProbeScopeDeclaredForWorkspace", () => {
-	it("单项目范围要整个项目；Board Scope 只声明连到的这个项目里的焦点任务", () => {
+	it("两种项目范围都只声明连到的这个项目里的焦点任务", () => {
 		const focusedTaskInProject = { workspaceId: "project-b", taskId: "4e79f" };
-		expect(
-			resolveWorkspaceMetadataProbeScopeDeclaredForWorkspace(
-				{ isBoardScopeAllProjectsSelected: false, focusedTaskInProject },
-				"project-b",
-			),
-		).toEqual({ workspaceMetadataProbeScopeKind: "all_tracked_task_worktrees_of_workspace" });
-		expect(
-			resolveWorkspaceMetadataProbeScopeDeclaredForWorkspace(
-				{ isBoardScopeAllProjectsSelected: true, focusedTaskInProject },
-				"project-b",
-			),
-		).toEqual({
+		expect(resolveWorkspaceMetadataProbeScopeDeclaredForWorkspace({ focusedTaskInProject }, "project-b")).toEqual({
 			workspaceMetadataProbeScopeKind: "focused_task_worktrees_plus_auto_review_tasks_in_review_column",
 			focusedTaskIds: ["4e79f"],
 		});
 		// 焦点任务在别的项目（例如跨项目打开前的旧连接）：这个项目里没有焦点任务。
-		expect(
-			resolveWorkspaceMetadataProbeScopeDeclaredForWorkspace(
-				{ isBoardScopeAllProjectsSelected: true, focusedTaskInProject },
-				"project-a",
-			),
-		).toEqual({
+		expect(resolveWorkspaceMetadataProbeScopeDeclaredForWorkspace({ focusedTaskInProject }, "project-a")).toEqual({
 			workspaceMetadataProbeScopeKind: "focused_task_worktrees_plus_auto_review_tasks_in_review_column",
 			focusedTaskIds: [],
 		});

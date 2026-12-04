@@ -1,0 +1,386 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Socket } from "node:net";
+import { createHTTPHandler } from "@trpc/server/adapters/standalone";
+import {
+	doesPeerKanbanInstanceAccessPermissionLevelSatisfy,
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
+	type PeerKanbanInstanceAccessorPrincipal,
+	type PeerKanbanInstanceIngressListenerSettings,
+} from "../core/peer-kanban-instance-access-contract";
+import { PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_PROTOCOL_VERSION } from "../core/peer-kanban-instance-ingress-procedure-classification";
+import {
+	isWorkspaceHomeUserShellTerminalSessionTaskId,
+	parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId,
+} from "../core/user-shell-terminal-session-task-id";
+import {
+	authenticatePeerKanbanInstanceAccessGrantByAccessToken,
+	findIssuedPeerKanbanInstanceAccessGrantById,
+} from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import { recordPeerKanbanInstanceIngressAccess } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
+import { recordActivePeerKanbanInstanceIngressListener } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import { readPeerKanbanInstanceAccessLocalSettings } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { extractBearerToken } from "../security/passcode-manager";
+import { type RuntimeTrpcContext, runtimeAppRouter } from "../trpc/app-router";
+import { withCompressedHttpResponses } from "./http-response-compression";
+import { createTrpcInternalServerErrorDiagnosticLogger } from "./trpc-internal-server-error-diagnostic-logging";
+
+// 对端入口：所属实例上只服务其他 Kanban 实例的独立监听。与浏览器主端口的差别：
+// - 每个请求都必须带本实例签发、未撤销的 grant 令牌；没有「本机免鉴权」这回事。
+// - 带 Origin 头的请求一律拒绝：实例间请求由 runtime 发出、不带 Origin，浏览器因此无法跨站冒用令牌。
+// - 只挂 tRPC（以及后续阶段的状态流与终端升级），不提供静态页面，也不接受口令会话 cookie。
+// - 鉴权结果作为来访身份进 tRPC 上下文，由基座中间件按分类表逐 procedure 默认拒绝。
+// - 请求里的页面 nonce 与 CLI 声明头不被采信（上下文里合成为 absent）：它们指向来访实例的本地状态，
+//   在本机解析会按撞号的 workspace / task ID 误归到别的卡。
+// 入口从不把请求再转给第三个实例。
+
+export type PeerKanbanInstanceIngressRequestAuthenticationResult =
+	| { authenticated: true; principal: PeerKanbanInstanceAccessorPrincipal }
+	| { authenticated: false; httpStatus: 401 | 403; message: string };
+
+export async function authenticatePeerKanbanInstanceIngressRequest(
+	request: Pick<IncomingMessage, "headers">,
+): Promise<PeerKanbanInstanceIngressRequestAuthenticationResult> {
+	if (request.headers.origin !== undefined) {
+		return { authenticated: false, httpStatus: 403, message: "对端入口不接受来自浏览器页面的请求。" };
+	}
+	const accessToken = extractBearerToken(request.headers.authorization);
+	const grant =
+		accessToken === null ? null : await authenticatePeerKanbanInstanceAccessGrantByAccessToken(accessToken);
+	if (!grant) {
+		return { authenticated: false, httpStatus: 401, message: "需要所属实例签发且未撤销的访问令牌。" };
+	}
+	return {
+		authenticated: true,
+		principal: {
+			grantId: grant.grantId,
+			permissionLevel: grant.permissionLevel,
+			accessorPersistentKanbanInstanceId: grant.boundAccessorPersistentKanbanInstanceId,
+			// 显示名用签发 grant 时本实例管理员起的名字，不用来访方握手时自报的：它会进消息来源行与 Queue 标签，
+			// 取自报值等于让来访方自己决定「我是谁」。
+			accessorDisplayName: grant.accessorDisplayNameDeclaredAtIssue,
+		},
+	};
+}
+
+export interface PeerKanbanInstanceIngressServerManager {
+	// 让实际监听与落盘设置一致：未配置则关闭，地址变了则换监听。设置改动经它立即生效，不需要重启 runtime。
+	reconcileWithPersistedSettings: () => Promise<PeerKanbanInstanceIngressListenerSettings | null>;
+	// grant 被撤销或降档后调用：立即断开那些 grant 已不再允许的长连接（终端）。不调用也会被定时复核发现。
+	disconnectLiveConnectionsNoLongerPermittedByTheirGrant: () => Promise<void>;
+	close: () => Promise<void>;
+}
+
+function writeJson(response: ServerResponse, httpStatus: number, payload: unknown): void {
+	response.writeHead(httpStatus, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+	response.end(JSON.stringify(payload));
+}
+
+function isSameListener(
+	left: PeerKanbanInstanceIngressListenerSettings | null,
+	right: PeerKanbanInstanceIngressListenerSettings | null,
+): boolean {
+	return left?.host === right?.host && left?.port === right?.port;
+}
+
+// 协议号不同的来访实例只能握手和读项目目录（界面据此显示「不兼容」而不是空白）；其余请求一律拒绝。
+// 来访方每个请求都带协议号头；没带的视为不兼容——握手之外没有任何请求可以不声明协议号。
+export function isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(
+	request: Pick<IncomingMessage, "headers">,
+	procedurePaths: readonly string[],
+): boolean {
+	const header = request.headers[PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME];
+	const declared = Number.parseInt((Array.isArray(header) ? header[0] : header) ?? "", 10);
+	if (declared === PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION) return true;
+	return (
+		procedurePaths.length > 0 &&
+		procedurePaths.every((path) =>
+			PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_PROTOCOL_VERSION.has(path),
+		)
+	);
+}
+
+// 用户自己的 shell 终端（首页终端、卡片详情终端）不是任务的 agent 会话，任何档位的来访实例都不能接入。
+export function isUserShellTerminalSessionTaskId(sessionTaskId: string): boolean {
+	return (
+		isWorkspaceHomeUserShellTerminalSessionTaskId(sessionTaskId) ||
+		parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId(sessionTaskId) !== null ||
+		sessionTaskId.startsWith("__")
+	);
+}
+
+const LIVE_CONNECTION_GRANT_RECHECK_INTERVAL_MS = 2_000;
+const LISTEN_RETRY_INITIAL_DELAY_MS = 5_000;
+const LISTEN_RETRY_MAXIMUM_DELAY_MS = 60_000;
+
+export function createPeerKanbanInstanceIngressServerManager(deps: {
+	// 鉴权与档位判定通过后的终端升级交给终端桥；不注入则入口不提供终端。
+	acceptAuthenticatedTerminalWebSocketUpgrade?: (
+		request: IncomingMessage,
+		socket: Socket,
+		head: Buffer,
+		options: { clientIdPrefix: string },
+	) => void;
+	createTrpcContextForPeerKanbanInstanceAccessor: (
+		request: IncomingMessage,
+		principal: PeerKanbanInstanceAccessorPrincipal,
+	) => Promise<RuntimeTrpcContext>;
+	warn: (message: string) => void;
+	// 测试注入：缩短定时复核与监听重试的间隔。
+	timing?: { liveConnectionGrantRecheckIntervalMs?: number; listenRetryInitialDelayMs?: number };
+}): PeerKanbanInstanceIngressServerManager {
+	const liveConnectionGrantRecheckIntervalMs =
+		deps.timing?.liveConnectionGrantRecheckIntervalMs ?? LIVE_CONNECTION_GRANT_RECHECK_INTERVAL_MS;
+	const listenRetryInitialDelayMs = deps.timing?.listenRetryInitialDelayMs ?? LISTEN_RETRY_INITIAL_DELAY_MS;
+	const principalByRequest = new WeakMap<IncomingMessage, PeerKanbanInstanceAccessorPrincipal>();
+	const trpcHttpHandler = createHTTPHandler({
+		basePath: "/api/trpc/",
+		router: runtimeAppRouter,
+		createContext: async ({ req }) => {
+			const principal = principalByRequest.get(req);
+			// 鉴权在进 tRPC 之前完成；走到这里却没有身份只可能是接线错误，必须失败关闭。
+			if (!principal) throw new Error("对端入口请求缺少已鉴权的来访身份。");
+			return await deps.createTrpcContextForPeerKanbanInstanceAccessor(req, principal);
+		},
+		onError: createTrpcInternalServerErrorDiagnosticLogger("peer_ingress"),
+	});
+	const requestListener = withCompressedHttpResponses(async (request: IncomingMessage, response: ServerResponse) => {
+		try {
+			const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (!authentication.authenticated) {
+				writeJson(response, authentication.httpStatus, { error: authentication.message });
+				return;
+			}
+			const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+			if (!pathname.startsWith("/api/trpc/")) {
+				writeJson(response, 404, { error: "Not found" });
+				return;
+			}
+			const procedurePaths = decodeURIComponent(pathname.slice("/api/trpc/".length))
+				.split(",")
+				.filter((path) => path.length > 0);
+			if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, procedurePaths)) {
+				writeJson(response, 426, {
+					error: "来访实例与本实例的跨实例协议版本不一致；请把两台设备升级到相同版本。",
+					owningPeerProtocolVersion: PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+				});
+				return;
+			}
+			principalByRequest.set(request, authentication.principal);
+			await trpcHttpHandler(request, response);
+		} catch (error) {
+			deps.warn(`对端入口请求处理失败：${error instanceof Error ? error.message : String(error)}`);
+			if (!response.headersSent) writeJson(response, 500, { error: "Internal error" });
+			else response.end();
+		}
+	});
+
+	let active: {
+		listener: PeerKanbanInstanceIngressListenerSettings;
+		server: Server;
+		connectedSockets: Set<Socket>;
+	} | null = null;
+	let closed = false;
+	// 串行化：并发的设置改动不能让两次换监听交错。
+	let pendingReconciliation: Promise<unknown> = Promise.resolve();
+	let listenRetryTimer: NodeJS.Timeout | null = null;
+	let listenRetryDelayMs = listenRetryInitialDelayMs;
+
+	// 已升级的终端连接：握手时的鉴权只代表那一刻。grant 之后被撤销或降档，这些连接必须断开，
+	// 否则来访方保有对所属机器 PTY 的键入能力，直到它自己愿意断开。
+	const liveTerminalSocketsByGrantId = new Map<string, Set<Socket>>();
+	let liveConnectionGrantRecheckTimer: NodeJS.Timeout | null = null;
+
+	const stopLiveConnectionGrantRecheckWhenIdle = (): void => {
+		if (liveTerminalSocketsByGrantId.size > 0 || !liveConnectionGrantRecheckTimer) return;
+		clearInterval(liveConnectionGrantRecheckTimer);
+		liveConnectionGrantRecheckTimer = null;
+	};
+
+	const disconnectLiveConnectionsNoLongerPermittedByTheirGrant = async (): Promise<void> => {
+		for (const [grantId, sockets] of [...liveTerminalSocketsByGrantId]) {
+			let stillPermitted = false;
+			try {
+				const grant = await findIssuedPeerKanbanInstanceAccessGrantById(grantId);
+				stillPermitted =
+					grant !== null &&
+					grant.revokedAtEpochMs === null &&
+					doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, "act_as_user");
+			} catch {
+				// 授权文件读不出来时无法证明连接仍被允许：断开。
+				stillPermitted = false;
+			}
+			if (stillPermitted) continue;
+			for (const socket of sockets) socket.destroy();
+			liveTerminalSocketsByGrantId.delete(grantId);
+		}
+		stopLiveConnectionGrantRecheckWhenIdle();
+	};
+
+	const trackLiveTerminalSocket = (grantId: string, socket: Socket): void => {
+		const sockets = liveTerminalSocketsByGrantId.get(grantId) ?? new Set<Socket>();
+		sockets.add(socket);
+		liveTerminalSocketsByGrantId.set(grantId, sockets);
+		socket.once("close", () => {
+			sockets.delete(socket);
+			if (sockets.size === 0 && liveTerminalSocketsByGrantId.get(grantId) === sockets) {
+				liveTerminalSocketsByGrantId.delete(grantId);
+			}
+			stopLiveConnectionGrantRecheckWhenIdle();
+		});
+		// 定时复核兜住所有改动授权文件的途径（包括 runtime 之外的直接改写），改权接口另外会立即触发一次。
+		if (!liveConnectionGrantRecheckTimer) {
+			liveConnectionGrantRecheckTimer = setInterval(() => {
+				void disconnectLiveConnectionsNoLongerPermittedByTheirGrant();
+			}, liveConnectionGrantRecheckIntervalMs);
+			liveConnectionGrantRecheckTimer.unref();
+		}
+	};
+
+	const cancelListenRetry = (): void => {
+		if (listenRetryTimer) clearTimeout(listenRetryTimer);
+		listenRetryTimer = null;
+	};
+
+	const stopActive = async (): Promise<void> => {
+		const stopping = active;
+		active = null;
+		recordActivePeerKanbanInstanceIngressListener(null);
+		if (!stopping) return;
+		await new Promise<void>((resolveClose) => {
+			stopping.server.close(() => resolveClose());
+			// server.close 要等所有连接结束，而已升级成 WebSocket 的连接不在 closeAllConnections 的管辖内：
+			// 逐个销毁，否则换监听会被一条开着的终端连接卡住，入口在此期间整体不可用。
+			for (const socket of stopping.connectedSockets) socket.destroy();
+			stopping.server.closeAllConnections();
+		});
+	};
+
+	const reconcile = async (): Promise<PeerKanbanInstanceIngressListenerSettings | null> => {
+		cancelListenRetry();
+		let wanted: PeerKanbanInstanceIngressListenerSettings | null = null;
+		if (!closed) {
+			try {
+				wanted = (await readPeerKanbanInstanceAccessLocalSettings()).ingressListener;
+			} catch (error) {
+				// 设置文件读不出来或内容不合法：按「不开入口」处理并告警。入口是可选能力，不能让它拖垮本机看板的启动。
+				deps.warn(`对端入口设置无法读取，入口保持关闭：${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+		if (isSameListener(active?.listener ?? null, wanted)) return active?.listener ?? null;
+		await stopActive();
+		if (!wanted) return null;
+		const connectedSockets = new Set<Socket>();
+		const server = createServer(requestListener);
+		server.on("connection", (socket: Socket) => {
+			connectedSockets.add(socket);
+			socket.once("close", () => connectedSockets.delete(socket));
+		});
+		// 入口上唯一接受的升级是任务终端（io / control），且要求 grant 达到 act_as_user（视同本人）：
+		// 终端能向 agent 的 TUI 直接键入，等同在所属机器上有一个 shell。状态流不经入口（聚合方用轮询读看板）。
+		server.on("upgrade", (request, socket, head) => {
+			const rejectUpgrade = (statusLine: string) => {
+				socket.end(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+			};
+			void (async () => {
+				const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
+				if (!authentication.authenticated) {
+					return rejectUpgrade(authentication.httpStatus === 401 ? "401 Unauthorized" : "403 Forbidden");
+				}
+				const { principal } = authentication;
+				const upgradeUrl = new URL(request.url ?? "/", "http://localhost");
+				if (upgradeUrl.pathname !== "/api/terminal/io" && upgradeUrl.pathname !== "/api/terminal/control") {
+					return rejectUpgrade("404 Not Found");
+				}
+				if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, [])) {
+					return rejectUpgrade("426 Upgrade Required");
+				}
+				if (
+					!deps.acceptAuthenticatedTerminalWebSocketUpgrade ||
+					principal.accessorPersistentKanbanInstanceId === null ||
+					!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "act_as_user") ||
+					isUserShellTerminalSessionTaskId(upgradeUrl.searchParams.get("taskId")?.trim() ?? "")
+				) {
+					return rejectUpgrade("403 Forbidden");
+				}
+				trackLiveTerminalSocket(principal.grantId, socket as Socket);
+				// 终端键入不带来源、agent 视同用户本人：所属实例这里按连接记下是谁、对哪张卡开的终端。
+				const terminalAccess = {
+					grantId: principal.grantId,
+					accessorPersistentKanbanInstanceId: principal.accessorPersistentKanbanInstanceId,
+					accessorDisplayName: principal.accessorDisplayName,
+					grantedPermissionLevel: principal.permissionLevel,
+					procedurePath: null,
+					workspaceId: upgradeUrl.searchParams.get("workspaceId"),
+					taskId: upgradeUrl.searchParams.get("taskId"),
+					forwardedActorAsDeclaredByAccessor: null,
+					outcome: null,
+					failureCode: null,
+					terminalChannel: upgradeUrl.pathname === "/api/terminal/io" ? ("io" as const) : ("control" as const),
+				};
+				recordPeerKanbanInstanceIngressAccess({
+					...terminalAccess,
+					event: "terminal_connected",
+					terminalInboundByteCount: null,
+				});
+				socket.once("close", () => {
+					recordPeerKanbanInstanceIngressAccess({
+						...terminalAccess,
+						event: "terminal_disconnected",
+						terminalInboundByteCount: (socket as Socket).bytesRead,
+					});
+				});
+				deps.acceptAuthenticatedTerminalWebSocketUpgrade(request, socket as Socket, head, {
+					clientIdPrefix: `peer-${principal.accessorPersistentKanbanInstanceId}-`,
+				});
+			})().catch(() => socket.destroy());
+		});
+		try {
+			await new Promise<void>((resolveListen, rejectListen) => {
+				server.once("error", rejectListen);
+				server.listen(wanted.port, wanted.host, () => {
+					server.off("error", rejectListen);
+					resolveListen();
+				});
+			});
+		} catch (error) {
+			// 入口起不来（端口被占、地址还没就绪）不能拖垮本机看板：告警后继续，并按退避间隔自动重试——
+			// 开机时网络地址晚于 runtime 就绪是常态，而这台机器可能没有人能上去手动重试。
+			deps.warn(
+				`对端入口未能在 ${wanted.host}:${wanted.port} 监听，其他实例暂时无法访问本实例，${Math.round(
+					listenRetryDelayMs / 1000,
+				)} 秒后重试：${error instanceof Error ? error.message : String(error)}`,
+			);
+			listenRetryTimer = setTimeout(() => {
+				listenRetryTimer = null;
+				void enqueue(reconcile).catch(() => undefined);
+			}, listenRetryDelayMs);
+			listenRetryTimer.unref();
+			listenRetryDelayMs = Math.min(listenRetryDelayMs * 2, LISTEN_RETRY_MAXIMUM_DELAY_MS);
+			return null;
+		}
+		listenRetryDelayMs = listenRetryInitialDelayMs;
+		active = { listener: wanted, server, connectedSockets };
+		recordActivePeerKanbanInstanceIngressListener(wanted);
+		return wanted;
+	};
+
+	function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+		const next = pendingReconciliation.then(operation, operation);
+		pendingReconciliation = next.catch(() => undefined);
+		return next;
+	}
+
+	return {
+		reconcileWithPersistedSettings: () => enqueue(reconcile),
+		disconnectLiveConnectionsNoLongerPermittedByTheirGrant,
+		close: () =>
+			enqueue(async () => {
+				closed = true;
+				cancelListenRetry();
+				if (liveConnectionGrantRecheckTimer) clearInterval(liveConnectionGrantRecheckTimer);
+				liveConnectionGrantRecheckTimer = null;
+				await stopActive();
+			}),
+	};
+}

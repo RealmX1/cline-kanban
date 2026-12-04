@@ -2,6 +2,12 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "vitest";
 import type { Locator, Page } from "../../web-ui/node_modules/playwright-core";
+import {
+	hoverViewingSystemRowUntilFullTaskCard,
+	presetViewingSystemPreferencesForThisBrowserTab,
+	viewingSystemMainTaskRow,
+	viewingSystemSection,
+} from "./viewing-system-real-browser-locators";
 
 export async function runTaskReviewGatewayResponseRecoveryRealBrowserCheck(input: {
 	page: Page;
@@ -17,15 +23,15 @@ export async function runTaskReviewGatewayResponseRecoveryRealBrowserCheck(input
 }) {
 	const { page, observeUntil } = input;
 	const checks: string[] = [];
+	// 三处入口都是统一任务视图的行：单项目首页（Stage）、单项目 Focus View 左栏（Stage）、All projects Focus View（Action）。
 	for (const surface of ["board", "focus", "cross_project"] as const) {
 		const workspaceId = surface === "cross_project" ? input.otherWorkspaceId : input.workspaceId;
 		const taskId = await input.createAndStartTask(workspaceId, `Review 故障恢复 ${surface}`);
-		await page.evaluate(
-			(scope) => {
-				sessionStorage.setItem("kanban.selected-board-or-single-project-scope.v1", scope);
-				localStorage.setItem("kanban.selected-board-or-single-project-scope.v1", scope);
-			},
-			surface === "cross_project" ? "board_scope_all_projects" : "single_project_scope",
+		await presetViewingSystemPreferencesForThisBrowserTab(
+			page,
+			surface === "cross_project"
+				? { scope: "board_scope_all_projects", groupingMode: "action_grouping" }
+				: { scope: "single_project_scope", groupingMode: "task_stage_grouping" },
 		);
 		await page.goto(
 			`${input.webUiOrigin}/${input.workspaceId}${surface === "board" ? "" : `?task=${input.focusTaskId}`}`,
@@ -36,19 +42,16 @@ export async function runTaskReviewGatewayResponseRecoveryRealBrowserCheck(input
 				.locator("button[aria-expanded]");
 			if ((await runningToggle.getAttribute("aria-expanded")) === "false") await runningToggle.click();
 		}
-		const source =
-			surface === "cross_project"
-				? page.locator(`[data-cross-project-task-switcher-task-id="${taskId}"]`).first()
-				: page.locator(`[data-task-id="${taskId}"]`).filter({ visible: true }).first();
-		await source.waitFor();
-		await source.hover();
-		const toolbarOwner =
-			surface === "cross_project"
-				? source.locator("[data-cross-project-task-switcher-hover-floating-card]")
-				: source;
-		await toolbarOwner.waitFor();
-		await toolbarOwner.hover();
-		const toolbar = await input.taskCardActionToolbar(toolbarOwner);
+		const source = viewingSystemMainTaskRow(page, workspaceId, taskId);
+		const hoverFloatingCardOfSource = async () => {
+			const toolbarOwner = (await hoverViewingSystemRowUntilFullTaskCard(page, source)).locator(
+				"[data-cross-project-task-switcher-hover-floating-card]",
+			);
+			await toolbarOwner.waitFor();
+			await toolbarOwner.hover();
+			return toolbarOwner;
+		};
+		const toolbar = await input.taskCardActionToolbar(await hoverFloatingCardOfSource());
 		let mutationCount = 0;
 		let queryCount = 0;
 		const onRequest = (request: { url: () => string }) => {
@@ -79,8 +82,7 @@ export async function runTaskReviewGatewayResponseRecoveryRealBrowserCheck(input
 			if (surface === "focus") {
 				await page.getByText(/移入 Review 的结果未知/u).waitFor();
 				expect(await input.readTaskColumn(workspaceId, taskId)).toBe("in_progress");
-				await source.hover();
-				const recoveredToolbar = await input.taskCardActionToolbar(source);
+				const recoveredToolbar = await input.taskCardActionToolbar(await hoverFloatingCardOfSource());
 				expect(
 					await recoveredToolbar.getByRole("button", { name: "Move task to review", exact: true }).isEnabled(),
 				).toBe(true);
@@ -91,8 +93,7 @@ export async function runTaskReviewGatewayResponseRecoveryRealBrowserCheck(input
 					"响应丢失后权威列为 Review",
 				);
 				await observeUntil(async () => queryCount > 0, "浏览器执行权威卡片回查");
-				if (surface === "board")
-					await page.locator(`[data-column-id="review"] [data-task-id="${taskId}"]`).waitFor();
+				if (surface === "board") await viewingSystemSection(page, "review").locator(source).waitFor();
 				if (surface === "cross_project")
 					await page
 						.getByTestId("cross-project-task-switcher-section-running")

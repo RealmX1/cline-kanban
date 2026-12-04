@@ -264,30 +264,6 @@ describe("useTaskSessions", () => {
 		}
 	});
 
-	it("tracks successful resume-from-trash starts", async () => {
-		let latestSnapshot: HookSnapshot | null = null;
-
-		await act(async () => {
-			root.render(
-				<HookHarness
-					onSnapshot={(snapshot) => {
-						latestSnapshot = snapshot;
-					}}
-				/>,
-			);
-		});
-
-		if (latestSnapshot === null) {
-			throw new Error("Expected a hook snapshot.");
-		}
-
-		await act(async () => {
-			await latestSnapshot?.startTaskSession(createTask(), { resumeFromTrash: true });
-		});
-
-		expect(trackTaskResumedFromTrashMock).toHaveBeenCalledTimes(1);
-	});
-
 	it("does not track regular task starts", async () => {
 		let latestSnapshot: HookSnapshot | null = null;
 
@@ -513,42 +489,6 @@ describe("useTaskSessions", () => {
 		);
 	});
 
-	it("forwards the card's conversation mode on resume-from-trash starts too", async () => {
-		let latestSnapshot: HookSnapshot | null = null;
-
-		await act(async () => {
-			root.render(
-				<HookHarness
-					onSnapshot={(snapshot) => {
-						latestSnapshot = snapshot;
-					}}
-				/>,
-			);
-		});
-
-		if (latestSnapshot === null) {
-			throw new Error("Expected a hook snapshot.");
-		}
-
-		await act(async () => {
-			await latestSnapshot?.startTaskSession(
-				{
-					...createTask(),
-					taskConversationMode: "exploratory",
-				},
-				{ resumeFromTrash: true },
-			);
-		});
-
-		expect(startTaskSessionMutateMock).toHaveBeenCalledWith(
-			expect.objectContaining({
-				taskId: "task-1",
-				resumeFromTrash: true,
-				taskConversationMode: "exploratory",
-			}),
-		);
-	});
-
 	it("by-the-way 侧会话不带卡片的会话模式声明（侧会话只读，恒按 operational 语义启动）", async () => {
 		vi.spyOn(crypto, "randomUUID").mockReturnValue("11111111-1111-4111-8111-111111111111");
 		let latestSnapshot: HookSnapshot | null = null;
@@ -624,7 +564,6 @@ describe("useTaskSessions", () => {
 			taskTitle: "Resume me",
 			images: undefined,
 			startInPlanMode: true,
-			resumeFromTrash: undefined,
 			baseRef: "main",
 			cols: expectedGeometry.cols,
 			rows: expectedGeometry.rows,

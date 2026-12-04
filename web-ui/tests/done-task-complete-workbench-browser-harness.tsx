@@ -1,7 +1,5 @@
-import { DragDropContext } from "@hello-pangea/dnd";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { BoardColumn } from "../src/components/board-column";
 import { CardDetailView } from "../src/components/card-detail-view";
 import { TaskCommentsDialogProvider } from "../src/components/task-comments-dialog-provider";
 import { TooltipProvider } from "../src/components/ui/tooltip";
@@ -53,6 +51,8 @@ Object.assign(window, { doneWorkbenchReadResponses: {
 		"second-done-task": [{ id: "other-prompt", text: "日志缺失也保留工作台资产", scope: "task", createdAt: 1, updatedAt: 1 }],
 	} } },
 	"workUnit.getRelationNeighborhoodSummary": buildStandardRelationNeighborhoodSummaryResponseForTest(),
+	// 详情会顺带读本卡的建卡提交恢复记录（与历史页同批）；没有记录。
+	"taskEditorCreation.listForTask": [],
 	"runtime.getTaskPromptDeliveryQueue": { ok: true, queue: { entriesByTaskId: { "main-after-handover": [{ ...queued, text: queued.textPreview }] } } },
 } });
 
@@ -67,9 +67,14 @@ function Harness() {
 				selectedAgentId="codex" sessionSummary={sessions[(selected.mainTaskConversationSessionId ?? selected.id) as keyof typeof sessions]}
 				exploratoryFindings={findings} explorationThreadGraph={{ queryPhase: "ready", view: null, turnSourceUnavailableSessionIds: [] }}
 				taskSessions={sessions} taskIdsOnBoard={new Set(column.cards.map((entry) => entry.id))}
-				onSessionSummary={() => {}} onCardSelect={setSelectedTaskId} onTaskDragEnd={() => {}} onMoveToTrash={() => {}}
+				onSessionSummary={() => {}} onMoveToTrash={() => {}}
 				bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}}
-			/> </> : <DragDropContext onDragEnd={() => {}}><BoardColumn column={column} taskSessions={sessions} onCardClick={(entry) => setSelectedTaskId(entry.id)} /></DragDropContext>}
+			/> </> : (
+			// 单项目看板已退役：这里只保留一个打开 Done 卡的入口，验证点在打开后的工作台。
+			<ul aria-label="Done 任务">
+				{column.cards.map((entry) => <li key={entry.id}><button type="button" data-task-id={entry.id} onClick={() => setSelectedTaskId(entry.id)}>{entry.title}</button></li>)}
+			</ul>
+		)}
 	</main>;
 }
 createRoot(document.body.appendChild(document.createElement("div"))).render(

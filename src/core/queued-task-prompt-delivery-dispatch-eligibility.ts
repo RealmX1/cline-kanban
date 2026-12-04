@@ -28,6 +28,7 @@ import {
 	isAgentSessionCurrentlyGeneratingResponse,
 	isParkedAwaitingDispatchedBackgroundWork,
 	isRestorationContinuationGuardDeclaredArmedIgnoringMaximumArmedDuration,
+	resolveInactivityReclaimedAgentSessionWakeEligibility,
 	resolveSessionFacets,
 } from "./session-activity";
 
@@ -66,6 +67,8 @@ export interface QueuedTaskPromptDispatchEligibilityInput {
 	// 做这次判定的 runtime 进程实例。给了就启用托管门：条目由**别的**实例托管时，本实例不发它。
 	// 不给（纯投影 / 旧调用方）时不启用——托管判定只有持有进程身份的一方做得了。
 	thisRuntimeProcessInstanceId?: string | null;
+	// 任务此刻是否在跨实例认领的执行围栏里（同步登记读出，见 task-peer-instance-ownership-transfer-execution-gate.ts）。
+	isTaskExecutionFencedByPeerInstanceOwnershipTransfer?: boolean;
 }
 
 // 返回 null = 此刻可以出队。返回枚举值 = 被这条挡住了。
@@ -88,6 +91,12 @@ export function resolveQueuedPromptDispatchBlockReason(
 		custodianRuntimeProcessInstanceId !== input.thisRuntimeProcessInstanceId
 	) {
 		return "queued_under_another_live_kanban_runtime_instance";
+	}
+
+	// 跨实例认领围栏：执行归属正在（或已经）转到别的实例，任何消息都不该再进这里的会话。排在会话状态类原因之前，
+	// 因为它不会随会话状态解除，只有迁出被取消或认领激活才会解除。
+	if (input.isTaskExecutionFencedByPeerInstanceOwnershipTransfer) {
+		return "task_execution_fenced_by_peer_instance_ownership_transfer";
 	}
 
 	// 0. kanban 重启跨过来、人还没在重启后看见过。
@@ -131,15 +140,33 @@ export function resolveQueuedPromptDispatchBlockReason(
 	}
 
 	// 4. 会话不在跑（liveness !== "live"）。runtime 重启后水合出来的历史会话全部落在这里。
+	// 程序化队首正在唤醒被看板空闲回收的会话时单独显示（唤醒由 dispatcher 发起，见
+	// shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead）。
 	if (!hasReclaimableAgentSessionRuntime(facets)) {
-		return "session_not_live";
+		return isReclaimedAgentSessionWakeInFlightForQueuedProgrammaticHead(headEntry, sessionSummary)
+			? "waking_inactivity_reclaimed_agent_session"
+			: "session_not_live";
 	}
 
 	// 5. 恢复守卫武装中。`--continue` 只重建上下文，不等于有人让它继续。
-	// 判据必须是完整的两态谓词——恢复重放自己那次 Stop hook 落在第二个状态上，只比第一个值等于不设防。
-	// 读**声明态**、不读带 30 分钟兜底过期的那个：兜底过期是为「别永久吞掉 harness 唤醒通知」设的，对排队
-	// 投递而言放行 = 用户从没继续过对话，几小时前排的话就发进了刚恢复的会话（理由详见 session-activity.ts）。
-	if (isRestorationContinuationGuardDeclaredArmedIgnoringMaximumArmedDuration(sessionSummary)) {
+	// 判据必须是完整的两态谓词。读**声明态**、不读带 30 分钟兜底过期的那个：兜底过期是为「别永久吞掉
+	// harness 唤醒通知」设的，对排队投递而言放行 = 用户从没继续过对话，几小时前排的话就发进了刚恢复的会话
+	// （理由详见 session-activity.ts）。
+	//
+	// 例外：程序化队首（task message、跨实例消息、侧会话 report）在 restored_…_waiting 态放行。发送方要的就是
+	// 「agent 空闲即投递」，被回收后续跑的会话正处于空闲；这条消息被 agent 接受即视为对话已继续，守卫随之经
+	// 同一个解除漏斗解除，恢复期暂存的孤儿通知随这次提交以补充上下文附带。restoring_… 态（spawn 前后、
+	// 恢复尚未完成）仍挡。人排的条目不受影响；FIFO 不变：人排条目在队首被挡时，后面的程序化条目照旧等待。
+	// 2026-12-01 实测（Claude Code 2.1.333）：`--resume` / `--continue` 接回本身只触发 SessionStart，不会自发
+	// 开回合或打出 Stop；程序化条目出队也不依赖 Stop 边沿。
+	if (
+		isRestorationContinuationGuardDeclaredArmedIgnoringMaximumArmedDuration(sessionSummary) &&
+		!(
+			isQueuedProgrammaticInjectionEntry(headEntry) &&
+			sessionSummary.restorationContinuationGuardState ===
+				"restored_agent_conversation_waiting_for_explicit_user_input"
+		)
+	) {
 		return "session_restoring_conversation";
 	}
 
@@ -168,6 +195,78 @@ export function resolveQueuedPromptDispatchBlockReason(
 	}
 
 	return null;
+}
+
+// 程序化条目（带注入账本回执）。与 store 的 isQueuedTaskPromptDeliveryProgrammaticInjection 同口径；
+// core 不依赖 state，故在此就地判定。
+function isQueuedProgrammaticInjectionEntry(entry: QueuedTaskPromptDeliveryEntry): boolean {
+	return entry.programmaticInjectionLedgerReceiptLink != null;
+}
+
+// 每条程序化条目最多为投递它唤醒几次被回收的会话。同一个被回收的活体另有「至多一次」的约束。
+export const MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY = 2;
+
+function findReclaimedAgentSessionWakeAttemptForIncarnation(
+	entry: QueuedTaskPromptDeliveryEntry,
+	runtimeSessionIncarnationId: string | null | undefined,
+) {
+	if (!runtimeSessionIncarnationId) return undefined;
+	return entry.reclaimedAgentSessionWakeAttempts?.find(
+		(attempt) => attempt.reclaimedRuntimeSessionIncarnationId === runtimeSessionIncarnationId,
+	);
+}
+
+// 唤醒尝试按「被唤醒的那个不在跑的会话」去重。被回收的会话用它的运行代际；跨实例认领导入、本机尚未首次启动的
+// 主会话还没有运行代际，用导入的原生会话身份代替（前缀区分，不会与代际 UUID 相撞）。首次启动后摘要换上运行代际，
+// 这把键随之失效，不影响之后的回收唤醒。
+export function resolveReclaimedAgentSessionWakeAttemptKey(
+	summary: RuntimeTaskSessionSummary,
+	peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch = false,
+): string | null {
+	if (summary.runtimeSessionIncarnationId) return summary.runtimeSessionIncarnationId;
+	const nativeSessionId = summary.agentNativeConversationSessionIdentity?.nativeSessionId;
+	return peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch && nativeSessionId
+		? `peer-instance-claim-imported-native-session:${nativeSessionId}`
+		: null;
+}
+
+function isReclaimedAgentSessionWakeInFlightForQueuedProgrammaticHead(
+	entry: QueuedTaskPromptDeliveryEntry,
+	summary: RuntimeTaskSessionSummary,
+): boolean {
+	if (!isQueuedProgrammaticInjectionEntry(entry)) return false;
+	// 只用于显示：认领导入的替代键只有 dispatcher 按卡上认领记录判定后才会写进尝试记录，这里按两种键查即可。
+	const attempt = findReclaimedAgentSessionWakeAttemptForIncarnation(
+		entry,
+		resolveReclaimedAgentSessionWakeAttemptKey(summary, true),
+	);
+	return attempt !== undefined && (attempt.outcome === null || attempt.outcome === "woken");
+}
+
+// dispatcher 是否该为队首程序化条目唤醒被看板空闲回收的会话。纯函数：只决定「该不该试」，
+// 任务层执行资格（Done、搁置、显式 Stop、围栏、接任暂停）由唤醒入口在 closure 锁内另行核对。
+export function shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead(input: {
+	headEntry: QueuedTaskPromptDeliveryEntry;
+	sessionSummary: RuntimeTaskSessionSummary | null | undefined;
+	dispatchBlockReason: QueuedTaskPromptDispatchBlockReason | null;
+	// 调用方读卡后给出（isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch）；缺省按 false。
+	peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch?: boolean;
+}): boolean {
+	const { headEntry, sessionSummary } = input;
+	const claimImported = input.peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch === true;
+	if (input.dispatchBlockReason !== "session_not_live" || !sessionSummary) return false;
+	const wakeAttemptKey = resolveReclaimedAgentSessionWakeAttemptKey(sessionSummary, claimImported);
+	if (!wakeAttemptKey) return false;
+	if (!isQueuedProgrammaticInjectionEntry(headEntry)) return false;
+	// 绑定独立原生回合的条目钉死了原活体：投递门要求当前活体与条目记录的一致，唤醒必然换出新活体，
+	// 条目随即以 native_independent_user_turn_session_replaced 失败，白起一个进程。
+	if (headEntry.requiredNativeIndependentUserTurnSessionId) return false;
+	const attempts = headEntry.reclaimedAgentSessionWakeAttempts ?? [];
+	if (attempts.length >= MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY) return false;
+	if (findReclaimedAgentSessionWakeAttemptForIncarnation(headEntry, wakeAttemptKey)) return false;
+	return resolveInactivityReclaimedAgentSessionWakeEligibility(sessionSummary, "clean_inactivity_reclamation", {
+		peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: claimImported,
+	}).eligible;
 }
 
 // 真实交棒的事件身份跨进程恢复保持不变；当前活体的待命期限不构成新的出队边沿。

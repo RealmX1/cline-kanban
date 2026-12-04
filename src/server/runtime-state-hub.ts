@@ -62,12 +62,14 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskSessionUserTurnKind,
 	RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient,
+	RuntimeWorkspaceStateResponse,
 } from "../core/api-contract";
 import { runtimeStateStreamClientMessageSchema } from "../core/api-contract";
 import {
 	WEBSOCKET_CLOSE_CODE_SERVICE_RESTART,
 	WEBSOCKET_CLOSE_REASON_KANBAN_RUNTIME_HANDOVER_RESTART,
 } from "../core/kanban-runtime-handover-restart-websocket-close";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { ALL_TRACKED_TASK_WORKTREES_OF_WORKSPACE_METADATA_PROBE_SCOPE } from "../core/runtime-state-stream-workspace-metadata-probe-scope-declaration";
 import {
 	isNotifiableUserTurn,
@@ -87,6 +89,11 @@ import { buildNotificationFeedEntries } from "../state/notification-feed-builder
 import { readAllNotificationLogs, readNotificationLog } from "../state/notification-log-store";
 import { subscribeToPromptLibraryChanges } from "../state/prompt-library-store";
 import { loadWorkspaceContextById } from "../state/workspace-state";
+import {
+	recordTaskIncidentEvents,
+	type TaskIncidentEventDraft,
+} from "../task-incident-event-archive/task-incident-event-recording";
+import { createTaskIncidentSummaryEdgeObserver } from "../task-incident-event-archive/task-incident-summary-edge-observer";
 import type { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import {
@@ -95,7 +102,12 @@ import {
 } from "../trpc/task-card-action-api";
 import { createAgentSessionResponseGenerationStopObserver } from "./agent-session-response-generation-stop-observer";
 import { readCodexReplacedQuestionSelectorEvidence } from "./codex-user-question-transcript-reconciliation";
+import { confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance } from "./late-native-acceptance-confirmation-of-unconfirmed-managed-prompt-deliveries";
 import { createNativeAgentConversationActivityObserver } from "./native-agent-conversation-activity-observer";
+import {
+	type PeerKanbanInstanceRuntimeStateSource,
+	PeerKanbanInstanceWorkspaceStateUnavailableError,
+} from "./peer-kanban-instance-runtime-state-source";
 import { createPersistedAgentTranscriptConversationProgressObserver } from "./persisted-agent-transcript-conversation-progress-observer";
 import { RUNTIME_WEBSOCKET_COMPRESSION_OPTIONS } from "./runtime-websocket-compression-options";
 import { createWorkspaceMetadataMonitor } from "./workspace-metadata-monitor";
@@ -110,20 +122,31 @@ const TASK_SESSION_STREAM_BATCH_MS = 150;
 // EXPERIMENT_NODE: summary flush 触发的 projects_updated 合并窗口（1 秒）
 const PROJECTS_BROADCAST_COALESCING_WINDOW_AFTER_TASK_SESSION_SUMMARY_FLUSH_MS = 1_000;
 
+export { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+// 启动入口只懒加载本模块，顺带从这里取远端状态源的构造函数。
+export { createPeerKanbanInstanceRuntimeStateSource } from "./peer-kanban-instance-runtime-state-source";
+
 export interface CreateRuntimeStateHubDependencies {
 	// undefined 使用常驻刻度；null 仅用于隔离的开销对照，不新增运行时设置或推流字段。
 	runtimeStateBroadcastCostRecorder?: RuntimeStateBroadcastCostRecorder | null;
+	// 任务告警与失败档案的写入口；缺省写默认档案。测试可注入以断言边沿或关闭写入。
+	recordTaskIncidentEvents?: (drafts: TaskIncidentEventDraft[]) => void;
 	workspaceRegistry: Pick<
 		WorkspaceRegistry,
 		| "resolveWorkspaceForStream"
 		| "buildProjectsPayloadUsingCachedRuntimeProjectAvailability"
 		| "buildWorkspaceStateSnapshot"
 	>;
+	// 跨实例统一看板：其他已配对实例的项目与看板来源。不注入则没有远端项目（单测与不需要它的调用方）。
+	peerKanbanInstanceRuntimeStateSource?: PeerKanbanInstanceRuntimeStateSource;
 }
 
 export interface RuntimeStateHub {
 	broadcastSystemLoadAndRuntimeStatusUpdated: (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot) => void;
-	broadcastDailyWorkProgressStatisticsUpdated?: (revision: number) => void;
+	broadcastDailyWorkProgressStatisticsUpdated?: (
+		revision: number,
+		changedParts?: Array<"progress" | "token_usage">,
+	) => void;
 	attachTaskVisualizationArtifactService?: (service: TaskVisualizationArtifactService) => void;
 	broadcastTaskVisualizationArtifactsUpdated?: (workspaceId: string, taskId: string) => void;
 	registerAgentConversationInputAcceptedListener?: (
@@ -214,17 +237,45 @@ export interface QueuedTaskPromptDeliveryDispatchObserver {
 	forgetWorkspace(workspaceId: string): void;
 }
 
+// 迟到改判的尝试时刻：立即一次；实时回执可能尚未把失败写盘（15 秒确认窗口边界），20 秒后再试一次。
+const LATE_NATIVE_ACCEPTANCE_CONFIRMATION_ATTEMPT_DELAYS_MS = [0, 20_000] as const;
+
 export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): RuntimeStateHub {
 	const broadcastCostRecorder =
 		deps.runtimeStateBroadcastCostRecorder === undefined
 			? createRuntimeStateBroadcastCostRecorder()
 			: deps.runtimeStateBroadcastCostRecorder;
+	const peerKanbanInstanceRuntimeStateSource = deps.peerKanbanInstanceRuntimeStateSource ?? null;
+	const isPeerKanbanInstanceWorkspaceId = (workspaceId: string | null | undefined): workspaceId is string =>
+		typeof workspaceId === "string" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
+	const requirePeerKanbanInstanceRuntimeStateSource = (): PeerKanbanInstanceRuntimeStateSource => {
+		if (!peerKanbanInstanceRuntimeStateSource) {
+			throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+				"owning_peer_kanban_instance_unreachable",
+				"这个 runtime 没有启用跨实例访问。",
+			);
+		}
+		return peerKanbanInstanceRuntimeStateSource;
+	};
 	const buildProjectsPayloadForStream = (
 		operation: RuntimeStateBroadcastCostOperation | undefined,
 		preferredCurrentProjectId: string | null,
 	) => {
-		const build = () =>
-			deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(preferredCurrentProjectId);
+		const build = async () => {
+			const local =
+				await deps.workspaceRegistry.buildProjectsPayloadUsingCachedRuntimeProjectAvailability(
+					preferredCurrentProjectId,
+				);
+			const peerProjects = peerKanbanInstanceRuntimeStateSource?.listPeerProjectSummaries() ?? [];
+			if (peerProjects.length === 0 && !isPeerKanbanInstanceWorkspaceId(preferredCurrentProjectId)) return local;
+			return {
+				// 本机登记簿不认识远端项目 ID，会回落成某个本机项目；连接要的是远端项目时如实保留它。
+				currentProjectId: isPeerKanbanInstanceWorkspaceId(preferredCurrentProjectId)
+					? preferredCurrentProjectId
+					: local.currentProjectId,
+				projects: [...local.projects, ...peerProjects],
+			};
+		};
 		return operation ? operation.measureAsynchronousStage("projects_payload_build", build) : build();
 	};
 	const buildWorkspacePayloadForStream = (
@@ -233,9 +284,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		workspacePath: string,
 	) => {
 		const build = async () =>
-			projectWorkspaceStateForBrowser(
-				await deps.workspaceRegistry.buildWorkspaceStateSnapshot(workspaceId, workspacePath),
-			);
+			// 远端项目的看板由所属实例给出（已是浏览器投影、项目 ID 已带限定）；绝不拿它的 ID 去读本机状态。
+			isPeerKanbanInstanceWorkspaceId(workspaceId)
+				? await requirePeerKanbanInstanceRuntimeStateSource().readWorkspaceState(workspaceId)
+				: projectWorkspaceStateForBrowser(
+						await deps.workspaceRegistry.buildWorkspaceStateSnapshot(workspaceId, workspacePath),
+					);
 		return operation ? operation.measureAsynchronousStage("workspace_payload_build", build) : build();
 	};
 	let taskVisualizationArtifactService: TaskVisualizationArtifactService | null = null;
@@ -326,6 +380,32 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				nativeAgentResponseAcceptedUserInputEventId: observation.nativeAgentResponseAcceptedUserInputEventId,
 			});
 		},
+		onClaudeCodeUserInterruptionObserved: (observation, marker) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.returnTurnToUserAfterClaudeCodeUserInterruption?.(observation.conversationSessionId, {
+					runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
+					nativeSessionId: observation.nativeSessionId,
+					interruptedAtMs: marker.observedAtMs,
+				});
+		},
+		onAcceptedUserInputsAlreadyPresentWhenActivityBaselineWasEstablished: (
+			observation,
+			acceptedUserInputs,
+			baselineCoversWholeIncarnation,
+		) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished?.(
+					observation.conversationSessionId,
+					{
+						runtimeSessionIncarnationId: observation.runtimeSessionIncarnationId,
+						nativeSessionId: observation.nativeSessionId,
+						acceptedUserInputs,
+						baselineCoversWholeIncarnation,
+					},
+				);
+		},
 		onPromptSubmissionAcceptanceReconciliation: (sessionId, workspaceId, result) => {
 			terminalManagersByWorkspaceId
 				.get(workspaceId)
@@ -380,6 +460,55 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					summary: confirmed,
 					submittedPromptText: observation.submittedPromptText,
 				});
+			const acceptedEventId = observation.eventId;
+			const acceptedRuntimeSessionIncarnationId = observation.runtimeSessionIncarnationId;
+			if (
+				confirmed &&
+				observation.submittedPromptText !== undefined &&
+				// manager 不提供归属判断（例如只实现部分接口的测试替身）时不做迟到改判。
+				manager.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt?.(
+					observation.conversationSessionId,
+					acceptedEventId,
+				) === false
+			)
+				// 迟到证据改判不阻塞观察器：失败只少一次改判，不影响已应用的接受边沿。接受事件可能早于实时回执把
+				// 失败写盘（15 秒确认窗口的边界），那时还选不到条目；稍后再试一次，覆盖这个窄窗口。
+				void (async () => {
+					const lateAcceptance = {
+						workspaceId: observation.workspaceId,
+						conversationSessionId: observation.conversationSessionId,
+						runtimeSessionIncarnationId: acceptedRuntimeSessionIncarnationId,
+						nativeSessionId: observation.nativeSessionId,
+						acceptedAtMs: observation.observedAtMs,
+						submittedPromptText: observation.submittedPromptText ?? "",
+						// 只有 Claude 的排队输入（queued_command）以此表示「排在当前回合之后」；其他 agent 语义不同。
+						acceptedNativeAgentTurnIsInProgress:
+							before.agentId === "claude" ? observation.acceptedNativeAgentTurnIsInProgress : undefined,
+					};
+					for (const delayMs of LATE_NATIVE_ACCEPTANCE_CONFIRMATION_ATTEMPT_DELAYS_MS) {
+						if (delayMs > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delayMs).unref?.());
+						if (
+							manager.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt?.(
+								observation.conversationSessionId,
+								acceptedEventId,
+							)
+						)
+							return;
+						const lateConfirmedEntry =
+							await confirmUnconfirmedManagedPromptDeliveryFromLateNativeAcceptance(lateAcceptance);
+						if (lateConfirmedEntry) {
+							manager.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt?.(
+								observation.conversationSessionId,
+								acceptedEventId,
+							);
+							return;
+						}
+					}
+				})().catch((error: unknown) =>
+					logAgentSessionRetentionWarning(
+						`late-native-acceptance-confirmation-failed workspaceId=${observation.workspaceId} taskId=${observation.conversationSessionId} reason=${error instanceof Error ? error.message : String(error)}`,
+					),
+				);
 			return confirmed !== null;
 		},
 		onReadFailed: (error, context) =>
@@ -424,6 +553,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const pendingTaskSessionSummariesByWorkspaceId = new Map<string, Map<string, RuntimeTaskSessionSummary>>();
 	// 三 transport 共用的「停止生成响应」边沿观察器（见 queueTaskSessionSummaryBroadcast 的挂载点注释）。
 	let queuedTaskPromptDeliveryDispatchObserver: QueuedTaskPromptDeliveryDispatchObserver | null = null;
+	// 任务告警 / 失败边沿观察器（见 queueTaskSessionSummaryBroadcast 的挂载点）：把单槽字段的每一次变化落进档案。
+	const recordTaskIncidentEventDrafts =
+		deps.recordTaskIncidentEvents ??
+		((drafts: TaskIncidentEventDraft[]) => {
+			void recordTaskIncidentEvents(drafts);
+		});
+	const taskIncidentSummaryEdgeObserver = createTaskIncidentSummaryEdgeObserver({
+		record: recordTaskIncidentEventDrafts,
+	});
 	const agentSessionResponseGenerationStopObserver = createAgentSessionResponseGenerationStopObserver({
 		onPersistError: (error, context) => {
 			logAgentSessionRetentionWarning(
@@ -568,7 +706,11 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						},
 					};
 				}
-				if (message.type === "workspace_metadata_updated" && versioned.snapshot?.workspaceState) {
+				if (
+					message.type === "workspace_metadata_updated" &&
+					versioned.snapshot?.workspaceState &&
+					!isPeerKanbanInstanceWorkspaceId(message.workspaceId)
+				) {
 					message = {
 						...message,
 						workspaceMetadata: workspaceMetadataMonitor.readCachedWorkspaceMetadataSnapshot({
@@ -841,10 +983,38 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					}
 				})
 				.catch((error: unknown) => {
+					const failureReason = error instanceof Error ? error.message : String(error);
 					logAgentSessionRetentionWarning(
-						`accepted-input-board-transition-failed workspaceId=${workspaceId} taskId=${summary.taskId} reason=${error instanceof Error ? error.message : String(error)}`,
+						`accepted-input-board-transition-failed workspaceId=${workspaceId} taskId=${summary.taskId} reason=${failureReason}`,
 					);
-					if ((acceptedTransitionAttemptCount.get(transitionKey) ?? 0) < 3) {
+					const attemptCount = acceptedTransitionAttemptCount.get(transitionKey) ?? 0;
+					if (attemptCount >= 3) {
+						// 重试用尽后此前静默放弃：卡片停在原列，原因只在一行滚走的 stderr 里。留一条终态记录。
+						logAgentSessionRetentionWarning(
+							`accepted-input-board-transition-abandoned workspaceId=${workspaceId} taskId=${summary.taskId} attempts=${attemptCount}`,
+						);
+						try {
+							recordTaskIncidentEventDrafts([
+								{
+									occurredAt: Date.now(),
+									workspaceId,
+									taskId: summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId,
+									conversationSessionId: summary.taskId,
+									runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+									agentId: summary.agentId,
+									source: "explicit",
+									kind: "board_card_automatic_move_abandoned",
+									severity: "warning",
+									code: "accepted_input_move_into_in_progress",
+									message: `输入已被 agent 接受，但把卡片移到 In Progress 连续失败 ${attemptCount} 次后放弃：${failureReason}`,
+									details: { attemptCount, failureReason },
+								},
+							]);
+						} catch {
+							// 档案是观察面，不影响挪列流程。
+						}
+					}
+					if (attemptCount < 3) {
 						const retry = setTimeout(() => {
 							acceptedTransitionRetryTimers.delete(retry);
 							const latest = latestNotificationSummaries.get(sessionKey);
@@ -871,6 +1041,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			queuedTaskPromptDeliveryDispatchObserver?.observeTaskSessionSummary(workspaceId, summary);
 		} catch {
 			// 出队是附加动作：它的任何异常都不能掀翻 summary 广播链路。
+		}
+		// 告警 / 失败边沿落档。同理挂在「0 客户端提前返回」之前，且异常不得掀翻广播链路。
+		try {
+			taskIncidentSummaryEdgeObserver.observeTaskSessionSummary(workspaceId, summary);
+		} catch {
+			// 档案是观察面：它的异常只影响取证，不影响广播。
 		}
 		const pending =
 			pendingTaskSessionSummariesByWorkspaceId.get(workspaceId) ?? new Map<string, RuntimeTaskSessionSummary>();
@@ -904,6 +1080,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		conversationPreviousSummariesBySubscriptionKey.set(subscriptionKey, previousSummariesByTaskId);
 		for (const summary of service.listSummaries()) {
 			previousSummariesByTaskId.set(summary.taskId, summary);
+			// 这些是服务里已有的会话（含从盘上恢复的）：只建告警边沿基线，与终端管理器的水合循环同理。
+			taskIncidentSummaryEdgeObserver.seedBaseline(workspaceId, summary);
 			queueTaskSessionSummaryBroadcast(workspaceId, summary);
 		}
 		const unsubscribe = service.onSummary((summary) => {
@@ -999,6 +1177,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 		}
 		runtimeStateWorkspaceIdByClient.delete(client);
+		for (const [awaitedWorkspaceId, waiting] of peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId) {
+			if (!waiting.delete(client) || waiting.size > 0) continue;
+			peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(awaitedWorkspaceId);
+		}
 		runtimeStateClients.delete(client);
 		runtimeStateClientsStillAwaitingInitialSnapshotMessage.delete(client);
 		runtimeStateClientsSkippedByProjectsBroadcastWhileAwaitingInitialSnapshot.delete(client);
@@ -1308,6 +1490,116 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		);
 	};
 
+	// ── 跨实例统一看板：远端项目的看板与各实例的项目目录靠轮询保持更新 ───────────────────────────
+	// 只在有浏览器连接时轮询；没有已配对实例时目录读取立刻返回空，开销可以忽略。
+	// 远端看板：只为「此刻有连接正在看」的远端项目读取，内容没变就不下发。
+	// 所属实例暂时读不到时保留浏览器上已有的看板，由项目目录的可达性标出离线与上次读取时间。
+	// 目录刷新与各项目的看板读取互不等待：一台对端挂起只影响它自己的项目（见 peer-kanban-instance-runtime-state-source）。
+	const PEER_KANBAN_INSTANCE_WORKSPACE_STATE_POLL_INTERVAL_MS = 2_500;
+	const PEER_KANBAN_INSTANCE_PROJECT_CATALOG_REFRESH_EVERY_NTH_POLL = 4;
+	let peerKanbanInstanceStatePollTimer: NodeJS.Timeout | null = null;
+	let peerKanbanInstanceStatePollCount = 0;
+	const peerKanbanInstanceWorkspaceIdsWithStateReadInFlight = new Set<string>();
+	const lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId = new Map<string, string>();
+	// 在所属实例读不到时打开远端项目的连接：首帧没有看板，所以不进该项目的增量广播名单
+	//（增量需要基线）。所属实例恢复后先给它们发一份带看板的完整快照，再登记进广播名单。
+	const peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId = new Map<string, Set<WebSocket>>();
+	peerKanbanInstanceRuntimeStateSource?.setProjectCatalogsChangedListener(() => {
+		void broadcastRuntimeProjectsUpdated(null).catch(() => undefined);
+	});
+	const sendBaselineSnapshotToPeerKanbanInstanceWorkspaceClientsAwaitingIt = async (
+		workspaceId: string,
+		workspaceState: RuntimeWorkspaceStateResponse,
+	): Promise<void> => {
+		const waiting = peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(workspaceId);
+		if (!waiting || waiting.size === 0) return;
+		peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(workspaceId);
+		const [projectsPayload, notificationLog] = await Promise.all([
+			buildProjectsPayloadForStream(undefined, workspaceId),
+			buildAggregatedNotificationFeed(),
+		]);
+		for (const client of waiting) {
+			if (client.readyState !== WebSocket.OPEN || !versionedStateByClient.has(client)) continue;
+			sendRuntimeStateMessage(client, {
+				type: "snapshot",
+				currentProjectId: projectsPayload.currentProjectId,
+				projects: projectsPayload.projects,
+				workspaceState,
+				workspaceMetadata: null,
+				notificationLog,
+			} satisfies RuntimeStateStreamSnapshotMessage);
+			reconcileRuntimeStateClientWorkspaceBroadcastSubscription(client, workspaceId);
+		}
+	};
+	const pollPeerKanbanInstanceStateOnce = (): void => {
+		const source = peerKanbanInstanceRuntimeStateSource;
+		if (!source) return;
+		peerKanbanInstanceStatePollCount += 1;
+		if (peerKanbanInstanceStatePollCount % PEER_KANBAN_INSTANCE_PROJECT_CATALOG_REFRESH_EVERY_NTH_POLL === 1) {
+			// 不等：目录变化由 source 的回调广播，各对端各自读完各自生效。
+			void source.refreshProjectCatalogs().catch(() => false);
+		}
+		const watchedPeerWorkspaceIds = new Set(
+			[...runtimeStateClientsByWorkspaceId.keys()].filter((workspaceId) =>
+				isPeerKanbanInstanceWorkspaceId(workspaceId),
+			),
+		);
+		for (const workspaceId of lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.keys()) {
+			if (!watchedPeerWorkspaceIds.has(workspaceId))
+				lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.delete(workspaceId);
+		}
+		for (const workspaceId of [
+			...watchedPeerWorkspaceIds,
+			...peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.keys(),
+		]) {
+			// 按项目单飞：上一次读取还没回来就跳过这一轮，慢结果也就不会覆盖更新的结果。
+			if (peerKanbanInstanceWorkspaceIdsWithStateReadInFlight.has(workspaceId)) continue;
+			peerKanbanInstanceWorkspaceIdsWithStateReadInFlight.add(workspaceId);
+			void (async () => {
+				let workspaceState: RuntimeWorkspaceStateResponse;
+				try {
+					workspaceState = await source.readWorkspaceState(workspaceId);
+				} catch {
+					return;
+				}
+				await sendBaselineSnapshotToPeerKanbanInstanceWorkspaceClientsAwaitingIt(workspaceId, workspaceState);
+				const serializedPayload = JSON.stringify({
+					type: "workspace_state_updated",
+					workspaceId,
+					workspaceState,
+				} satisfies RuntimeStateStreamWorkspaceStateMessage);
+				if (
+					lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.get(workspaceId) === serializedPayload
+				)
+					return;
+				lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.set(workspaceId, serializedPayload);
+				for (const client of runtimeStateClientsByWorkspaceId.get(workspaceId) ?? [])
+					sendSerializedRuntimeStateMessage(client, serializedPayload);
+			})()
+				.catch(() => undefined)
+				.finally(() => peerKanbanInstanceWorkspaceIdsWithStateReadInFlight.delete(workspaceId));
+		}
+	};
+	const ensurePeerKanbanInstanceStatePollingMatchesConnectedClients = (): void => {
+		if (!peerKanbanInstanceRuntimeStateSource) return;
+		if (runtimeStateClients.size === 0) {
+			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
+			peerKanbanInstanceStatePollTimer = null;
+			return;
+		}
+		if (peerKanbanInstanceStatePollTimer) return;
+		peerKanbanInstanceStatePollTimer = setInterval(() => {
+			if (runtimeStateClients.size === 0) {
+				ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+				return;
+			}
+			pollPeerKanbanInstanceStateOnce();
+		}, PEER_KANBAN_INSTANCE_WORKSPACE_STATE_POLL_INTERVAL_MS);
+		peerKanbanInstanceStatePollTimer.unref();
+		// 第一个连接到来时立刻读一次目录，不让其他实例的项目晚一个轮询周期才出现在项目列表里。
+		pollPeerKanbanInstanceStateOnce();
+	};
+
 	const reconcileRuntimeStateClientWorkspaceBroadcastSubscription = (
 		client: WebSocket,
 		workspaceId: string | null,
@@ -1387,17 +1679,29 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 							: { type: "projects_updated", ...projects },
 					);
 					if (workspaceId && versioned.snapshot?.workspaceState) {
-						const state = await buildWorkspacePayloadForStream(
-							undefined,
-							workspaceId,
-							versioned.snapshot.workspaceState.repoPath,
-						);
+						let state: RuntimeWorkspaceStateResponse | null;
+						try {
+							state = await buildWorkspacePayloadForStream(
+								undefined,
+								workspaceId,
+								versioned.snapshot.workspaceState.repoPath,
+							);
+						} catch (error) {
+							// 所属实例此刻读不到：保留浏览器上已有的看板，离线由项目目录的可达性标出，不弹一条裸错误。
+							if (
+								!isPeerKanbanInstanceWorkspaceId(workspaceId) ||
+								!(error instanceof PeerKanbanInstanceWorkspaceStateUnavailableError)
+							)
+								throw error;
+							state = null;
+						}
 						if (!versionedStateByClient.has(client)) return;
-						sendRuntimeStateMessage(client, {
-							type: "workspace_state_updated",
-							workspaceId,
-							workspaceState: state,
-						});
+						if (state)
+							sendRuntimeStateMessage(client, {
+								type: "workspace_state_updated",
+								workspaceId,
+								workspaceState: state,
+							});
 					}
 					if (!versioned.snapshot) return;
 					if (forceSnapshot) sendRuntimeStateMessage(client, versioned.snapshot);
@@ -1482,8 +1786,42 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				if (initialWorkspaceMetadataProbeScope && !latestWorkspaceMetadataProbeScopeDeclaredByClient.has(client)) {
 					latestWorkspaceMetadataProbeScopeDeclaredByClient.set(client, initialWorkspaceMetadataProbeScope);
 				}
-				const workspace: ResolvedWorkspaceStreamTarget =
-					await deps.workspaceRegistry.resolveWorkspaceForStream(requestedWorkspaceId);
+				// 远端项目不经本机登记簿解析：登记簿不认识它的 ID，会悄悄回落成另一个本机项目并把它设为当前项目。
+				// 这里先读一次所属实例的看板：读得到就是可用，读不到按原因标成不可用（界面显示离线而不是报错断流）。
+				let peerWorkspaceStateReadForInitialSnapshot: RuntimeStateStreamSnapshotMessage["workspaceState"] = null;
+				let workspace: ResolvedWorkspaceStreamTarget;
+				if (isPeerKanbanInstanceWorkspaceId(requestedWorkspaceId)) {
+					const catalogRefresh = peerKanbanInstanceRuntimeStateSource?.refreshProjectCatalogs().catch(() => false);
+					// 目录里还没有这个项目（runtime 刚起、第一轮目录还没读完）时才等目录：首帧的项目列表要包含它。
+					// 已知的项目不等——一台挂起的对端会让目录读取一直等到探测超时。
+					if (
+						!peerKanbanInstanceRuntimeStateSource
+							?.listPeerProjectSummaries()
+							.some((project) => project.id === requestedWorkspaceId)
+					)
+						await catalogRefresh;
+					try {
+						peerWorkspaceStateReadForInitialSnapshot =
+							await requirePeerKanbanInstanceRuntimeStateSource().readWorkspaceState(requestedWorkspaceId);
+						workspace = {
+							status: "available",
+							projectId: requestedWorkspaceId,
+							workspacePath: peerWorkspaceStateReadForInitialSnapshot.repoPath,
+						};
+					} catch (error) {
+						workspace = {
+							status: "unavailable",
+							projectId: requestedWorkspaceId,
+							workspacePath: "",
+							reason:
+								error instanceof PeerKanbanInstanceWorkspaceStateUnavailableError
+									? error.unavailableReason
+									: "owning_peer_kanban_instance_reported_error",
+						};
+					}
+				} else {
+					workspace = await deps.workspaceRegistry.resolveWorkspaceForStream(requestedWorkspaceId);
+				}
 				if (client.readyState !== WebSocket.OPEN) {
 					cleanupRuntimeStateClient(client);
 					return;
@@ -1492,6 +1830,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				// 首帧不等 git：先用缓存或空元数据发送 snapshot，再注册广播，最后登记监视器并启动探测。
 				// 新连接尚未进入 workspace 广播名单时，既有连接的后台探测不会抢在它的 snapshot 前送增量。
 				runtimeStateClients.add(client);
+				ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
 				// 不变式：snapshot 永远是该连接收到的第一条带 currentProjectId 的状态。组 snapshot 要几百毫秒（负载高时上秒），
 				// 期间别的项目有 agent 在跑就会每 150ms 广播一次 projects_updated；它若先到，浏览器会把 currentProjectId 换成
 				// 本连接的项目、board 却还是上一个项目的，切项目途中点任务就会在旧 board 里找卡、误报任务不在看板。
@@ -1515,7 +1854,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						monitorWorkspaceId = workspace.projectId;
 						[projectsPayload, workspaceState] = await Promise.all([
 							buildProjectsPayloadForStream(operation, workspace.projectId),
-							buildWorkspacePayloadForStream(operation, workspace.projectId, workspace.workspacePath),
+							peerWorkspaceStateReadForInitialSnapshot ??
+								buildWorkspacePayloadForStream(operation, workspace.projectId, workspace.workspacePath),
 						]);
 					} else {
 						projectsPayload = await buildProjectsPayloadForStream(operation, workspace.projectId);
@@ -1530,7 +1870,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						return;
 					}
 					// 通知读取也可能让出事件循环：直到发帧前才读缓存，避免漏掉这段等待期间的 git 更新。
-					if (workspace.status === "available" && workspaceState) {
+					// 远端项目的 git 元数据在所属机器上，本机监视器没有也不该去探（它会在本机路径上跑 git）。
+					if (
+						workspace.status === "available" &&
+						workspaceState &&
+						!isPeerKanbanInstanceWorkspaceId(workspace.projectId)
+					) {
 						workspaceMetadata = workspaceMetadataMonitor.readCachedWorkspaceMetadataSnapshot({
 							workspaceId: workspace.projectId,
 							board: workspaceState.board,
@@ -1571,8 +1916,22 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						return;
 					}
 					reconcileRuntimeStateClientWorkspaceBroadcastSubscription(client, monitorWorkspaceId);
+					if (
+						!monitorWorkspaceId &&
+						workspace.status === "unavailable" &&
+						isPeerKanbanInstanceWorkspaceId(workspace.projectId)
+					) {
+						const waiting =
+							peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(workspace.projectId) ??
+							new Set<WebSocket>();
+						waiting.add(client);
+						peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.set(workspace.projectId, waiting);
+						ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+					}
 					if (monitorWorkspaceId) {
-						if (workspace.status === "available" && workspaceState) {
+						if (isPeerKanbanInstanceWorkspaceId(monitorWorkspaceId)) {
+							ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+						} else if (workspace.status === "available" && workspaceState) {
 							workspaceMetadataSubscriberSequenceNumber += 1;
 							const subscriberId = `runtime-state-stream-client-${workspaceMetadataSubscriberSequenceNumber}`;
 							workspaceMetadataSubscriptionByClient.set(client, {
@@ -1768,6 +2127,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			// 这个循环的条数 = 该 project 下的全部历史任务（数百条量级），但它**不是**同等数量的瞬时读盘：
 			// 观察器的闸门④把整个进程的在途探测压到常数，这里只是把条目一次性喂进它的队列。
 			for (const hydratedSummary of manager.listSummaries()) {
+				// 水合的 summary 只建告警边沿基线：盘上残留的 warningMessage 等不是「此刻发生」的事件。
+				taskIncidentSummaryEdgeObserver.seedBaseline(workspaceId, hydratedSummary);
 				acceptedEdgeBySession.set(
 					`${workspaceId}:${hydratedSummary.taskId}`,
 					hydratedSummary.agentConversationPromptSubmissionAcceptance?.status === "accepted"
@@ -1783,15 +2144,28 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					manager,
 				);
 			}
-			terminalSummaryUnsubscribeByWorkspaceId.set(workspaceId, unsubscribe);
+			// Claude 中断不发 hook：按键后的读取请求走与 summary 广播相同的观察入口（判据仍是转录中断标记）。
+			const unsubscribeInterruptionProbe = manager.onClaudeCodeUserInterruptionProbeRequested?.((summary) => {
+				void nativeActivityObserver.observeTaskSessionSummary(workspaceId, summary, () =>
+					manager.getSummary(summary.taskId),
+				);
+			});
+			terminalSummaryUnsubscribeByWorkspaceId.set(workspaceId, () => {
+				unsubscribe();
+				unsubscribeInterruptionProbe?.();
+			});
 		},
 		trackAcpTaskSessionService: (workspaceId, workspacePath, service) => {
 			trackConversationTaskSessionService(workspaceId, workspacePath, service, "acp");
 		},
 		broadcastTaskChatMessage,
-		broadcastDailyWorkProgressStatisticsUpdated: (revision) => {
+		broadcastDailyWorkProgressStatisticsUpdated: (revision, changedParts) => {
 			for (const client of runtimeStateClients)
-				sendRuntimeStateMessage(client, { type: "daily_work_progress_statistics_updated", revision });
+				sendRuntimeStateMessage(client, {
+					type: "daily_work_progress_statistics_updated",
+					revision,
+					...(changedParts ? { changedParts } : {}),
+				});
 		},
 		broadcastTaskLookupConversationUpdated: (conversationId, revision) => {
 			for (const client of runtimeStateClients)
@@ -1842,6 +2216,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 		},
 		close: async () => {
+			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
+			peerKanbanInstanceStatePollTimer = null;
 			unsubscribePtyHostDiagnostics();
 			if (diagnosticsBroadcastTimer) clearTimeout(diagnosticsBroadcastTimer);
 			diagnosticsSubscribers.clear();

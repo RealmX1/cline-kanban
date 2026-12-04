@@ -47,7 +47,13 @@ Queue 现在也展示 Kanban 经其他路径主动投递的任务消息，含即
 - 任务离开看板（浏览器整份 PUT 的差集 / CLI delete）即丢弃其队列——队列是待执行的机器动作，不是资产。
   移进 trash 列不算离开。
 - 保质期 24h（绝对时刻 `expiresAt`）：过期转 `expired`，UI 明写「没发」，绝不静默发射。
-- 上限：per-task 20 条**非终态**、per-workspace 200 条**非终态**；裁剪只丢终态条目，任一上限满时入队 / 重排都
+- **长期留存**（7d52d）：热文件只放工作集——非终态条目与 24h 内的终态条目。终态条目因保留期满、超出上限、被
+  Dismiss 或随任务离开看板而离开热文件时，在同一把队列锁内**先**追加进
+  `queued-task-prompt-delivery-history/<encodeURIComponent(taskId)>.jsonl`（只追加，记 `archivedAt` 与
+  `archiveReason`），**再**写热文件；归档写失败则整次写入失败、热文件不改。读取按 `queueEntryId` 去重、新到旧分页
+  （`runtime.getTaskPromptDeliveryHistory`，不对来访实例开放）；Queue 面板「更早的投递记录」展开时才加载。
+  归档暂不自动删除，全局留存策略由任务 9f9fb 盘点决定。
+- 上限：per-task 20 条**非终态**、per-workspace 200 条**非终态**；裁剪只把终态条目移入历史，任一上限满时入队 / 重排都
   **显式拒绝**（响应带 `enqueueRefusedBecauseQueueCapacityIsExhausted`）。每次 mutation 先把过期条目收敛成
   `expired` 再判断，于是过期条目不占容量、可以 Dismiss。
 - 条目记 `workspaceTaskId`（所属看板任务；by-the-way 子会话是它的主任务），主任务离开看板时子会话的队列一并丢弃。
@@ -94,12 +100,20 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
 | 1 | `agent_still_generating` | |
 | 2 | `session_parked_awaiting_dispatched_background_work` | 必须单列：`submitTaskChatInputWhenReady` 一进门就 unpark |
 | 3 | `agent_awaiting_modal_user_decision` | 集合在 `session-activity.ts` 的 `MODAL_USER_DECISION_TURN_KINDS`。**绝不含 `review`**——review 是目标态 |
-| 4 | `session_not_live` | 保持 queued 不判失败 |
-| 5 | `session_restoring_conversation` | 两态恢复守卫的**声明态**，**不看** 30 分钟兜底过期。`--continue` 恢复重放自己打出的 Stop hook 落在第二个状态上——只比第一个值 = 用户点开一张卡片就引爆队列。兜底过期是为「别永久吞掉 harness 唤醒通知」设的，对排队投递放行 = 用户没继续过对话、旧 prompt 半小时后自动发出。「人一继续就放行」要成立，解除侧也必须只看声明态：解除只走 `disarmRestorationContinuationGuard` 一个漏斗（真人 UserPromptSubmit / BeforeAgent、一键放行、Codex / Cursor 提交边沿），harness `<task-notification>` 不解除。该漏斗一度读带兜底的谓词，首个真人提交晚于启动 30 分钟的会话声明态永久残留、条目挡到过期（2026-10-11 a768a，task f011d 修复） |
+| 4 | `session_not_live` / `waking_inactivity_reclaimed_agent_session` | 保持 queued 不判失败。队首是**程序化**条目、会话被看板**空闲回收且记录干净**时，dispatcher 唤醒一次再投递（见 §11「回收会话的唤醒」）；唤醒进行中或已唤醒待新活体时投影为 `waking_…` |
+| 5 | `session_restoring_conversation` | 两态恢复守卫的**声明态**，**不看** 30 分钟兜底过期。`--continue` 恢复重放自己打出的 Stop hook 落在第二个状态上——只比第一个值 = 用户点开一张卡片就引爆队列。兜底过期是为「别永久吞掉 harness 唤醒通知」设的，对排队投递放行 = 用户没继续过对话、旧 prompt 半小时后自动发出。「人一继续就放行」要成立，解除侧也必须只看声明态：解除只走 `disarmRestorationContinuationGuard` 一个漏斗（真人 UserPromptSubmit / BeforeAgent、一键放行、Codex / Cursor 提交边沿），harness `<task-notification>` 不解除。该漏斗一度读带兜底的谓词，首个真人提交晚于启动 30 分钟的会话声明态永久残留、条目挡到过期（2026-10-11 a768a，task f011d 修复）。**程序化队首例外**：守卫处于 `restored_…_waiting_for_explicit_user_input` 时放行（`restoring_…` 仍挡）——程序化消息被 agent 接受即视为对话已继续，走同一解除漏斗；人排条目不变。依据：Claude Code 2.1.333 隔离实测，`--resume` / `--continue` 只发 SessionStart、不重放 Stop，上一活体遗留通知只写转录（`queueTranscriptOnly`）、不经 UserPromptSubmit（2026-12-01，task 3b762）。FIFO 不变：人排条目在队首被挡时，后面的程序化条目照旧等 |
 | 6 | `another_programmatic_delivery_in_flight` | PTY 单飞槽被 RVF 占着。TOCTOU 残余由失败路由兜住 |
 | 7 | `awaiting_first_agent_turn_end_after_restart_reconfirmation` | 跨过重启、人已确认，但确认之后 agent 还没停下过一次（停止事件的 `stoppedAt` 不晚于确认时刻）。用户要的是「确认后在**下一次** stop hook 注入」；排最后，让更具体的原因先显示 |
 
 投递带 `source: "kanban_prompt_queue"`，于是 PTY 侧 `deferWhileUserTurn` 生效，是门控 3 之外的第二道保险。
+
+Claude 的 Esc 中断（含拒绝 ExitPlanMode 等模态后中断）不发任何 hook。转录里出现中断标记
+（`[Request interrupted by user]` / `[Request interrupted by user for tool use]`）且其后没有新的 hook 或有效活动时，
+session manager 把 agent 回合或 question / plan_review / permission 模态交还用户（`reviewReason=hook` +
+`userTurnKind=interrupted`，与 Kimi 的存活中断同一表示），门控 1 与 3 随之放行；人工在场防护照常生效，也不触发完成通知。
+中断既不发 hook 也不广播 summary，所以人在这两种状态下按键时，session manager 会在约 1.5s 与 6s 后各请求一次转录读取
+（只是唤醒，判据仍是标记）；观察器首次建基线时已在转录里的本代标记同样会处理。模态被交还后没有新的停止边沿，dispatcher
+在观察到队首阻塞原因变为「无」时补一次出队尝试，「一轮至多交出一次」照旧。
 
 ## 7. 失败路由（`queued-task-prompt-delivery-outcome-routing.ts`）
 
@@ -111,6 +125,22 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
   `runtime_restarted_before_confirmation`、PTY 回执超过等待预算、未知原因。
 - **取消**：`cancelled_before_delivery` → `cancelled`（不是失败）。
 - 契约新增失败原因时，单测会因「落进兜底分支」而红——必须显式分档。
+- **迟到改判**（7d52d）：`submit_confirmation_budget_exhausted` / `runtime_restarted_before_confirmation` 的条目，
+  若在最后一次尝试后 5 分钟（`MANAGED_TASK_PROMPT_DELIVERY_CONFIRMATION_OBSERVATION_BUDGET_MS`）内出现同代、同原生
+  会话、正文严格相等且未被其他回执认领的原生接受输入，就经 `settleManagedTaskPromptDelivery` 的迟到路径改判为送达，
+  保留 `previousUnconfirmed*`；有多条同样可能对应时保持未知。注入账本由镜像同步：`late_delivery_confirmation`
+  保存原失败回执，这是账本「写一次即定」唯一被放宽之处，且只允许从这两种原因升级。
+- **观察期到点的原因**：即时 / 启动消息的 5 分钟观察期到点时，托管者仍是本进程就记
+  `submit_confirmation_budget_exhausted`（观察期内未取得接收证据）；只有真实跨重启才记
+  `runtime_restarted_before_confirmation`。
+- **人工补投去重**（7d52d，用户决定）：程序化条目（`programmaticInjectionLedgerReceiptLink` 或
+  `messageType=programmatic_injection`）且规范化正文 ≥80 字符，认领后、写入前用
+  `matchPromptDraftAgainstSubmittedUserPrompt` 与入队之后同一会话里未被 Kanban 回执认领的原生输入比对（全文 /
+  子串 / 近似，阈值共享不改）；命中就记为送达、附 `managedDelivery.matchedHumanNativeInput`（账本 detail 写明「已由
+  人工输入送达、Kanban 未再次发送」），不再发送，可重新排队。人排条目、短消息、即时消息与要求独立原生回合的条目不参与。
+  证据来自 session manager 的每会话内存环（程序化条目不跨重启，见 § 11）；已被 Kanban 回执认领的输入（含 Codex 协议
+  确认的投递）以及与同会话其他 Kanban 投递全文相同的输入都不算人工补投。
+- **观察期到点由托管者落定**：托管者是另一个仍在运行的实例时，本进程不替它落定，也不记「已重启」。
 
 ## 8. 重启跨越（restart-crossing）
 
@@ -202,6 +232,45 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
 **不保证**：门控放行到真正粘贴之间（TUI 就绪等待，通常毫秒到 1–3s）agent 被唤醒时，回执如实报
 `delivered_queued_behind_active_agent_turn`；终端就绪判定属于 task 33612，这里不改。RVF 侧的复工撤回仍须保留。
 
+### 回收会话的唤醒（2026-12-01，task 3b762）
+
+现场（e4ed7）：会话空闲 1h 被看板回收；之后到达的两条空闲投递消息卡在门控 4，用户点开卡片触发的自动续跑又把新活体
+开局标成 needs_input（门控 3）并武装恢复守卫（门控 5），三道叠加，消息一直不出队。现在：
+
+- **谁会被唤醒**：纯谓词 `resolveInactivityReclaimedAgentSessionWakeEligibility`（`session-activity.ts`）——回收记录属于
+  当前活体、触发为 `response_generation_grace_period_expired`、根进程与后代确证退出且无残留、无失败原因、未停在
+  模态待答（`MODAL_USER_DECISION_TURN_KINDS`，含 needs_input，与门控 3 同口径）。崩溃退出、park 兜底回收、回收失败一律不唤醒。
+  绑定独立原生回合的条目（`requiredNativeIndependentUserTurnSessionId`）不唤醒：投递门要求原活体，唤醒注定白起一个进程。
+- **谁去唤醒**：dispatcher 在门控 4 处判 `shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead`（只对程序化
+  队首），先在条目上持久记一笔 `reclaimedAgentSessionWakeAttempts`（被回收活体 ID、时间、结果），再调 runtime 的共享入口
+  `wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery`。同一被回收活体只唤醒一次，每条至多两次，防止
+  「唤醒 → 投不出 → 再被回收 → 再唤醒」循环；预算用完回到 `session_not_live`。持锁登记时复核条目仍在等发、未过期、
+  仍是队首（锁外选出的候选可能已过期或被人排条目插队）。侧会话回报先核回报资格，不合格不唤醒。
+- **任务层资格**：项目合并冻结、Done、搁置、换代、跨实例迁出围栏、显式 Stop（宿主与会话各查一次）、主会话接任暂停。
+  closure 锁内核一次，进程真正启动前（`beforeAgentProcessLaunch`）再核一次——准备期间到达的 Stop 或结案会取消启动。
+  不合格返回 `ineligible`，不投递，条目留在队列等截止；之后由用户打开卡片的自动续跑或接任启动拉起会话。
+  只有确定性的拒绝记 `ineligible`，读盘等异常记 `failed` 并保留原文。
+- **唤醒方式**复用回收后答案投递的续跑链路（内存启动请求 → durable 续跑 → 看板重建；ACP 在 Kanban 完整重启后同样走
+  durable 续跑），成因一律为 `programmatic_task_message_delivery_wake`（带恢复效果：武装恢复守卫、Claude 孤儿通知拦截），
+  启动来源记 `resume_reclaimed_task_session_for_programmatic_message_delivery`，不清自动重启熔断计数。新活体开局 review，
+  门控 5 的程序化例外让它不等真人开口即可出队。
+- **即时模式**（不带 `--deliver-when-agent-idle`）发往不在跑的会话时，`sendTaskChatMessage` 先调同一入口再照常投递；
+  不合格时照旧如实失败。卡片已交接主会话（`mainTaskConversationSessionId`）且交接不处于暂停态时，发往协作会话或交接后
+  主会话的消息沿用该分支一直以来的宽口径（不要求干净回收，只要不在跑、没停在模态待答）；其余情况要求干净回收。
+  任务层资格两种口径相同。
+- **跨实例认领导入、本机尚未首次启动的主会话**（2026-12-01，task 731ea）：它没有本代回收记录，按上面的判据永远不合格，
+  认领后经 `task message` 发来的消息因此只能 `no_active_terminal_session`。现在调用方读卡后可经 `context` 声明这一情形
+  （`isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch`：已激活认领或复制卡、`mainSessionContinuation` 为
+  `native_resume`、主会话、无本机启动时间与运行代际、有同 agent 的原生身份），会话层判据随之放行；模态待答与任务层资格照旧。
+  即时入口在 runtime-api 里读卡，dispatcher 经依赖 `isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch` 读卡：
+  这类会话没有运行代际，也就没有「轮」（`buildAgentResponseGenerationStopEdgeDedupeKey` 为 null），所以在轮次检查之前单独
+  判断；唤醒尝试的去重键改用 `peer-instance-claim-imported-native-session:<原生 ID>`（`resolveReclaimedAgentSessionWakeAttemptKey`）。
+  首次启动后摘要换上运行代际，判据不再命中，之后按普通回收唤醒处理。即时模式的唤醒结果随响应的
+  `programmaticMessageSessionWake` 回传，CLI 在投递失败时输出 `session_wake_outcome` 与 `next_action`。
+- **暂存的孤儿通知**：恢复期间被拦下的上一活体 `<task-notification>` 随首个被接受的非通知输入（含程序化消息）作为
+  「仅供参考」附带，不会因唤醒而丢失。局限：回收时 Claude 进程内已完成但未落盘的子 agent 结果随进程丢失（9256f），
+  附带通知找不回这部分内容。
+
 
 ## 12. Kanban 主动投递统一登记与 Queue 观察面
 
@@ -212,7 +281,8 @@ queued ──认领(锁内)──▶ claimed_for_dispatch ──写盘──▶ 
 - 三 transport 出口通过真实 runtime 显式启用登记；dispatcher 已拥有等待意图，继续使用原条目和真实回执，不在出队时复制一条“即时消息”。裸 transport/manager 测试默认不触碰用户持久存储。
 - 快捷 Commit/Open PR 与显式发送评审意见都发完整消息，经服务端统一分派；“仅填入输入框”、原生键盘输入、shell 控制字节及无新消息的 resume 不构造消息记录。显示标签不写进控制后台让位的 `source`。
 - deferred 首发及网络恢复消息在 paste 前登记；登记跨 await 后复核活体、原生身份、投递代际和人工输入。若已被人工输入或较新投递取代，真实取消且不写字节。首发登记失败保留原正文，最多三次自动尝试；写后不盲目重贴。
-- argv 首发在 spawn 前登记，由本代原生接受漏斗逐字匹配正文后确认；ACP 首发在 `session/prompt` 前登记，使用协议接受证据。空 prompt 或单纯恢复不记为首发。
+- argv 首发在 spawn 前登记，由本代原生接受漏斗按实际交给 agent 的正文（带图时含图片路径）匹配后确认；观察器首次建立转录基线时，本代启动之后已在转录里的输入也作为基线补证确认首发（不发布接受边沿）。人工按键或模态出现不会让 argv 首发判失败，进程退出时仍按「可能已送达」落定。ACP 首发在 `session/prompt` 前登记，使用协议接受证据。空 prompt 或单纯恢复不记为首发。
+- Claude ≥2.1.330 的粘贴投递在转录与 UserPromptSubmit hook 里都带 `pasted_content` 包装；读取 Claude 用户正文一律经 `claude-code-pasted-content-wrapper-unwrapping.ts` 还原（转录解析器与 hook 入口同口径），否则正文比对永远失败。回合进行中提交的输入记为 `attachment.queued_command`，同样是接受证据，按「排在当前回合之后送达」结算。
 - 异步回执写盘失败最多重试三次，期间不把已发送的业务操作反报成失败。60s sweep 与首屏读取还会核对注入账本，要求宿主任务/key/目标会话/正文 hash 同时匹配。缺证据至观察预算结束则显示“未确认送达”，不重发；迟到的真实回执可补证，并保留先前未知回执与原因。
 - Queue 将等待条目和即时在途条目分开排列，终态按最近结果展示，提供类型筛选与全文读取。取消只提供给实际支持的通道；queued 计数只数等待策略，已送达但在 agent 内等待处理的终态不会冒充仍在 Kanban 排队。
 

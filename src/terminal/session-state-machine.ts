@@ -6,6 +6,7 @@ import type {
 } from "../core/api-contract";
 import {
 	deriveSessionFacetsFromLegacyState,
+	deriveUserTurnKind,
 	isAwaitingUserReviewTurn,
 	resolveSessionFacets,
 } from "../core/session-activity";
@@ -18,6 +19,11 @@ export type SessionTransitionEvent =
 			type: "hook.to_review";
 			reviewReason?: RuntimeTaskSessionReviewReason;
 			userTurnKindOverride?: RuntimeTaskSessionUserTurnKind;
+	  }
+	| {
+			type: "agent.terminal-status-user-turn";
+			reviewReason: "attention" | "error" | "hook";
+			userTurnKindOverride?: "permission";
 	  }
 	| { type: "hook.to_in_progress" }
 	| { type: "agent.prompt-ready" }
@@ -76,14 +82,22 @@ export function reduceSessionTransition(
 	event: SessionTransitionEvent,
 ): SessionTransitionResult {
 	switch (event.type) {
-		case "hook.to_review": {
+		case "hook.to_review":
+		case "agent.terminal-status-user-turn": {
+			const facets = resolveSessionFacets(summary);
+			const reviewReason = event.reviewReason ?? "hook";
+			const userTurnKind = event.userTurnKindOverride ?? deriveUserTurnKind(reviewReason);
+			const updatesCurrentLiveUserTurn =
+				event.type === "agent.terminal-status-user-turn" &&
+				facets.turnOwner === "user" &&
+				facets.liveness === "live" &&
+				facets.userTurnKind !== userTurnKind;
 			// 旧门控 `state !== "running"` → facet 真相源 `turnOwner !== "agent"`（running ⟺ agent 回合）。
-			if (resolveSessionFacets(summary).turnOwner !== "agent") {
+			if (facets.turnOwner !== "agent" && !updatesCurrentLiveUserTurn) {
 				return { changed: false, patch: {}, clearAttentionBuffer: false };
 			}
 			// 默认 "hook"（agent 自然完成）；手动「移至 Review」按钮传 "manual_review"。reviewReason 同时
 			// stamp 进 summary 并喂给 buildFacetPatch，使 userTurnKind 经 deriveUserTurnKind 与成因自洽。
-			const reviewReason: RuntimeTaskSessionReviewReason = event.reviewReason ?? "hook";
 			return {
 				changed: true,
 				patch: {

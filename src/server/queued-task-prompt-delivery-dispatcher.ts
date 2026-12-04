@@ -4,6 +4,7 @@ import {
 } from "../core/queued-task-prompt-native-independent-user-turn-query-recovery";
 import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
+import { getWorkspaceTaskExecutionFenceRegistry } from "../state/workspace-task-execution-fence-registries";
 // 排队 prompt 的出队引擎：agent 这一轮停下来 → 从该任务的 durable 队列里认领队首（及被合并开关链住的
 // 那一串）→ 经既有三 transport 统一发送出口发出去 → 按回执结算。
 //
@@ -71,12 +72,15 @@ import type {
 	RuntimeTaskSessionSummary,
 	WorkspaceQueuedTaskPromptDeliverySnapshot,
 } from "../core/api-contract";
+import { normalizePromptTextForUsageMatching } from "../core/prompt-draft-user-prompt-matching";
 import {
 	buildAgentResponseGenerationStopEdgeDedupeKey,
 	buildAgentResponseGenerationStopEventIdentity,
 	isQueuedTaskPromptDeliveryAwaitingDispatch,
 	isQueuedTaskPromptDeliveryClaimStillCurrentForSession,
 	resolveQueuedPromptDispatchBlockReason,
+	resolveReclaimedAgentSessionWakeAttemptKey,
+	shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead,
 } from "../core/queued-task-prompt-delivery-dispatch-eligibility";
 import { buildMergedQueuedTaskPromptDeliveryText } from "../core/queued-task-prompt-delivery-merge";
 import {
@@ -85,6 +89,7 @@ import {
 	routeQueuedTaskPromptDeliveryTerminalOutcome,
 } from "../core/queued-task-prompt-delivery-outcome-routing";
 import { buildRuntimeQueuedTaskPromptDeliveryProjectionsByTaskId } from "../core/queued-task-prompt-delivery-projection";
+import type { InactivityReclaimedTaskSessionProgrammaticWakeOutcome } from "../core/session-activity";
 import { reconcileManagedTaskPromptDeliveryReceipts } from "../state/managed-task-prompt-delivery-coordinator";
 import { reconcileInjectionLedgerWithSettledProgrammaticInjections } from "../state/mirror-queued-programmatic-injection-outcomes-into-injection-ledger";
 import {
@@ -93,8 +98,10 @@ import {
 	markQueuedTaskPromptDeliveryHandedToTransport,
 	mutateWorkspaceQueuedTaskPromptDeliveries,
 	readWorkspaceQueuedTaskPromptDeliverySnapshot,
+	recordQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt,
 	releaseQueuedTaskPromptDeliveryClaim,
 	settleExpiredQueuedTaskPromptDeliveries,
+	settleQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt,
 	settleQueuedTaskPromptDelivery,
 	stampQueuedTaskPromptDeliveriesThatSurvivedRuntimeRestart,
 } from "../state/queued-task-prompt-delivery-store";
@@ -143,7 +150,31 @@ export interface QueuedTaskPromptDeliveryDispatcherDependencies {
 	getTaskSessionSummary: (workspaceId: string, taskId: string) => RuntimeTaskSessionSummary | null;
 	// 仅 PTY 有意义；没有终端会话的 task 恒返回 false。
 	hasPendingProgrammaticTaskChatInputDelivery: (workspaceId: string, taskId: string) => boolean;
+	// 人工补投去重（见 isQueuedProgrammaticPromptEligibleForHumanDeliveryDedupe）：入队之后同一会话里已由人工送达的
+	// 同一内容。缺省（单测或无终端会话）时不去重。
+	findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt?: (
+		workspaceId: string,
+		taskId: string,
+		input: {
+			text: string;
+			acceptedNotBeforeMs: number;
+			runtimeSessionIncarnationId: string;
+			otherKanbanDeliveryTexts: readonly string[];
+		},
+	) => NonNullable<QueuedTaskPromptDeliverySettlement["matchedHumanNativeInput"]> | null;
 	resolveWorkspaceScope: (workspaceId: string) => RuntimeTrpcWorkspaceScope | null;
+	// 队首是程序化条目、会话被看板空闲回收且记录干净时，唤醒它以便投递（runtime-api 的同名入口，含任务层执行
+	// 资格核对）。缺省（单测或旧装配）时不唤醒，条目照旧等待 session_not_live。
+	wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery?: (
+		scope: RuntimeTrpcWorkspaceScope,
+		taskId: string,
+	) => Promise<InactivityReclaimedTaskSessionProgrammaticWakeOutcome>;
+	// 跨实例认领导入、本机尚未首次启动的主会话（读卡判定，见 core 同名判据）：它还没有运行代际，也就没有「轮」，
+	// 程序化队首要先唤醒它。缺省时按 false，这类条目照旧等待 session_not_live。
+	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch?: (
+		workspaceId: string,
+		summary: RuntimeTaskSessionSummary,
+	) => Promise<boolean>;
 	// 既有三 transport 统一发送出口。observer 只在 PTY 分支返回 accepted_pending_submit_confirmation 时
 	// 才会被调用，且恰好一次。
 	sendThroughTaskChatTransports: (
@@ -216,6 +247,20 @@ export interface QueuedTaskPromptDeliveryDispatcher {
 	stop(): void;
 	// 测试用：等所有已排上的出队尝试与投影广播落定。
 	whenIdle(): Promise<void>;
+}
+
+// 去重只针对程序化长消息（用户决定）：短消息（「继续」「好的」）重复出现是正常对话，不能据此吞掉投递。
+const MINIMUM_PROGRAMMATIC_PROMPT_NORMALIZED_CHARACTER_COUNT_FOR_HUMAN_DELIVERY_DEDUPE = 80;
+
+function isQueuedProgrammaticPromptEligibleForHumanDeliveryDedupe(entry: QueuedTaskPromptDeliveryEntry): boolean {
+	return (
+		// 要求独立原生回合的条目必须作为一次独立回合送达，人工粘贴不能替代它。
+		!entry.requiredNativeIndependentUserTurnSessionId &&
+		(entry.programmaticInjectionLedgerReceiptLink != null ||
+			entry.managedDelivery?.messageType === "programmatic_injection") &&
+		normalizePromptTextForUsageMatching(entry.text).length >=
+			MINIMUM_PROGRAMMATIC_PROMPT_NORMALIZED_CHARACTER_COUNT_FOR_HUMAN_DELIVERY_DEDUPE
+	);
 }
 
 function buildTaskKey(workspaceId: string, taskId: string): string {
@@ -433,6 +478,10 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			),
 			nowEpochMs: now(),
 			thisRuntimeProcessInstanceId: custody?.thisRuntimeProcessInstanceId ?? null,
+			isTaskExecutionFencedByPeerInstanceOwnershipTransfer:
+				getWorkspaceTaskExecutionFenceRegistry(workspaceId).readTaskExecutionFence(
+					summary?.taskConversationSessionMetadata?.workspaceTaskId ?? entry.workspaceTaskId ?? entry.taskId,
+				) !== null,
 		});
 
 	const resolveBlockReasonForEntry = (
@@ -606,6 +655,56 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		await commitSnapshotAndBroadcast(workspaceId, snapshot);
 	};
 
+	// 在单飞尝试内执行：先落盘一次尝试（锁内复核预算），再经 runtime-api 唤醒，最后补写结果。唤醒成功后新活体
+	// summary 的广播会触发下一次出队尝试；这里再请求一次，覆盖广播早于本次尝试结束的情形（单飞会合并）。
+	const wakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead = async (
+		workspaceId: string,
+		taskId: string,
+		headEntry: QueuedTaskPromptDeliveryEntry,
+		summary: RuntimeTaskSessionSummary,
+		peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch = false,
+	): Promise<void> => {
+		const wake = deps.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery;
+		const reclaimedRuntimeSessionIncarnationId = resolveReclaimedAgentSessionWakeAttemptKey(
+			summary,
+			peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
+		);
+		const scope = deps.resolveWorkspaceScope(workspaceId);
+		if (!wake || !reclaimedRuntimeSessionIncarnationId || !scope) return;
+		const attemptIdentity = {
+			workspaceId,
+			taskId,
+			queueEntryId: headEntry.queueEntryId,
+			reclaimedRuntimeSessionIncarnationId,
+		};
+		const recorded = await recordQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt({
+			...attemptIdentity,
+			nowEpochMs: now(),
+		});
+		await commitSnapshotAndBroadcast(workspaceId, recorded.snapshot);
+		if (!recorded.recorded || stopped || newDispatchAttemptsArePausedForRuntimeHandover) return;
+		let outcome: InactivityReclaimedTaskSessionProgrammaticWakeOutcome;
+		try {
+			outcome = await wake(scope, taskId);
+		} catch (error) {
+			outcome = { outcome: "failed", error: error instanceof Error ? error.message : String(error) };
+		}
+		if (outcome.outcome === "failed" || outcome.outcome === "ineligible")
+			warn(
+				`[queued-prompt] reclaimed-session-wake-${outcome.outcome} workspaceId=${workspaceId} taskId=${taskId} queueEntryId=${headEntry.queueEntryId} reason=${
+					outcome.outcome === "failed" ? outcome.error : outcome.reason
+				}`,
+			);
+		const settled = await settleQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt({
+			...attemptIdentity,
+			outcome: outcome.outcome,
+			nowEpochMs: now(),
+		});
+		await commitSnapshotAndBroadcast(workspaceId, settled);
+		if (outcome.outcome === "woken" || outcome.outcome === "already_live")
+			requestDispatchAttempt(workspaceId, taskId);
+	};
+
 	const runDispatchAttempt = async (workspaceId: string, taskId: string): Promise<void> => {
 		const taskKey = buildTaskKey(workspaceId, taskId);
 		let awaitingEntries = listAwaitingDispatchEntries(await loadSnapshot(workspaceId), taskId, now());
@@ -628,7 +727,63 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 		}
 		const summary = deps.getTaskSessionSummary(workspaceId, taskId);
 		const turnKey = buildAgentResponseGenerationStopEdgeDedupeKey(summary);
+		const headEntry = awaitingEntries[0];
+		// 没有运行代际（还没有「轮」）的会话里，只有认领导入、本机尚未首次启动的主会话值得为程序化队首唤醒。
+		// 先做不读盘的判断（从没启动过的卡排了空闲投递时，每次派发都会走到这里），最后才读卡核对认领记录。
+		if (summary !== null && turnKey === null && headEntry !== undefined) {
+			if (
+				deps.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery &&
+				deps.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch &&
+				shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
+					headEntry,
+					sessionSummary: summary,
+					dispatchBlockReason: resolveBlockReasonForEntry(workspaceId, headEntry, summary),
+					peerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: true,
+				}) &&
+				(await deps.isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(workspaceId, summary)) &&
+				!stopped &&
+				!newDispatchAttemptsArePausedForRuntimeHandover
+			) {
+				if (
+					headEntry.taskConversationSessionReportOrigin &&
+					!(await refreshReportExecutionQualification(workspaceId, headEntry))
+				) {
+					await broadcastProjectionIfChanged(workspaceId);
+					return;
+				}
+				await wakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead(
+					workspaceId,
+					taskId,
+					headEntry,
+					summary,
+					true,
+				);
+			}
+			return;
+		}
 		if (summary === null || turnKey === null) {
+			return;
+		}
+		// 被看板空闲回收的会话没有「下一轮」可等：程序化队首先唤醒它。放在「一轮至多交出一次」之前——
+		// 被回收的活体停在它最后一轮的 turnKey 上，那一轮若已交出过别的条目，后到的条目就永远等不到唤醒。
+		if (
+			headEntry !== undefined &&
+			deps.wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery &&
+			shouldWakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead({
+				headEntry,
+				sessionSummary: summary,
+				dispatchBlockReason: resolveBlockReasonForEntry(workspaceId, headEntry, summary),
+			})
+		) {
+			// 侧会话回报另有执行资格（任务换代、回报被撤销等）：资格不成立时唤醒也投不出去，先核再唤醒。
+			if (
+				headEntry.taskConversationSessionReportOrigin &&
+				!(await refreshReportExecutionQualification(workspaceId, headEntry))
+			) {
+				await broadcastProjectionIfChanged(workspaceId);
+				return;
+			}
+			await wakeInactivityReclaimedAgentSessionForQueuedProgrammaticHead(workspaceId, taskId, headEntry, summary);
 			return;
 		}
 		// 一轮至多交出一次（见文件头）。
@@ -636,7 +791,6 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 		// 锁外的廉价预判：绝大多数触发都会在这里被挡下（agent 还在干活），不值得为它抢文件锁。
-		const headEntry = awaitingEntries[0];
 		if (
 			headEntry?.taskConversationSessionReportOrigin &&
 			resolveSessionBlockReasonForEntry(workspaceId, headEntry, summary) === null
@@ -749,6 +903,43 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 		await commitSnapshotAndBroadcast(workspaceId, claimed.snapshot);
+
+		// 人工补投去重：门控卡住期间人可能已经手动粘贴过同一段话（ad16b 实测重复）。认领之后、一个字节都没写之前
+		// 比对，命中就记为「已由人工送达」，不再发送；只看程序化长消息，人排条目与即时消息不受影响。
+		const humanDelivery =
+			claimed.claimedEntries.length === 1 &&
+			claimedHead &&
+			isQueuedProgrammaticPromptEligibleForHumanDeliveryDedupe(claimedHead)
+				? deps.findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt?.(workspaceId, taskId, {
+						text: claimedHead.text,
+						acceptedNotBeforeMs: claimedHead.enqueuedAt,
+						runtimeSessionIncarnationId: sessionIncarnationId,
+						otherKanbanDeliveryTexts: (claimed.snapshot.entriesByTaskId[taskId] ?? [])
+							.filter(
+								(entry) =>
+									entry.queueEntryId !== claimedHead.queueEntryId &&
+									entry.lastAttemptedAt !== null &&
+									entry.lastAttemptedAt >= claimedHead.enqueuedAt,
+							)
+							.map((entry) => entry.text),
+					})
+				: null;
+		if (humanDelivery) {
+			await settleHandedOffRun(workspaceId, taskId, claimedQueueEntryIds, {
+				outcome: "delivered",
+				failureNote: null,
+				terminalDeliveryReceiptForInjectionLedger: {
+					status: "delivered_and_submit_confirmed",
+					reason: null,
+					// 账本没有专门的字段；说明随回执写进 detail，调用方据此分辨「人工已送达、Kanban 未再发」。
+					failureNote: `已由同会话里的人工输入送达（${humanDelivery.matchKind}），Kanban 未再次发送。`,
+				},
+				matchedHumanNativeInput: humanDelivery,
+			});
+			// 什么都没写进终端，这一轮仍可交出下一条。
+			requestDispatchAttempt(workspaceId, taskId);
+			return;
+		}
 
 		// 认领之后、send 之前的陈旧复核：重读 summary，认领说的还是不是这个活体的这一轮、门控是否仍放行。
 		const summaryAtSend = deps.getTaskSessionSummary(workspaceId, taskId);
@@ -1040,9 +1231,14 @@ export function createQueuedTaskPromptDeliveryDispatcher(
 			return;
 		}
 		const headBlockReason = resolveBlockReasonForEntry(workspaceId, head, summary);
-		if (lastObservedHeadBlockReasonByTaskKey.get(taskKey) !== headBlockReason) {
+		const previousHeadBlockReason = lastObservedHeadBlockReasonByTaskKey.get(taskKey);
+		if (previousHeadBlockReason !== headBlockReason) {
 			lastObservedHeadBlockReasonByTaskKey.set(taskKey, headBlockReason);
 			scheduleProjectionRebroadcast(workspaceId);
+			// 同一用户回合内阻塞解除（例：Claude 中断后模态待答被交还为普通用户回合）没有新的停止边沿，
+			// 这里补一次出队尝试，不必等兜底巡检；「一轮至多交出一次」仍由 runDispatchAttempt 把关。
+			// 上一次没有观察记录（例：入队时就已阻塞、阻塞原因从未在这里记下）同样算「刚解除」；重复请求会合并。
+			if (headBlockReason === null) requestDispatchAttempt(workspaceId, summary.taskId);
 		}
 	};
 

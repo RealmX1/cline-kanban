@@ -21,7 +21,10 @@ import {
 	taskLookupModelAnswerSchema,
 } from "../core/task-lookup-conversation-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
-import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
+import {
+	readAuxiliaryAiPurposeConfiguration,
+	readTaskAssistanceModelProviderRoutingSettings,
+} from "../model-provider-access/kanban-model-provider-settings";
 import { readPersistentAgentPromptImageAttachments } from "../state/persistent-agent-prompt-image-attachments";
 import {
 	getThisRuntimeProcessInstanceId,
@@ -478,6 +481,15 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 						: executionPhase === "recall"
 							? "candidate_recall"
 							: "candidate_explanation";
+				const modelUsagePurpose: TaskAnalysisApiRequest<unknown>["modelUsagePurpose"] =
+					stage === "query_history_summary"
+						? "task_lookup_conversation"
+						: executionPhase === "recall"
+							? "task_lookup_candidate_recall"
+							: "task_lookup_candidate_explanation";
+				const purposeConfiguration = await cancellable(() =>
+					readAuxiliaryAiPurposeConfiguration(modelUsagePurpose),
+				);
 				const request = {
 					settings,
 					instructionText: TASK_LOOKUP_INSTRUCTIONS,
@@ -487,10 +499,8 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					abortSignal: controller.signal,
 					operationId: `${conversationId}/${turnId}`,
 					stage: `${stage}${executionOrdinal > 1 ? `_batch_${executionOrdinal}` : ""}`,
-					modelUsagePurpose:
-						executionPhase === "recall"
-							? ("task_lookup_candidate_recall" as const)
-							: ("task_lookup_candidate_explanation" as const),
+					modelUsagePurpose,
+					purposeConfiguration,
 					validateOutput,
 					questionImages,
 					onExecutionActivity: (activity: TaskAnalysisApiExecutionActivity) => {
@@ -527,6 +537,7 @@ export function createTaskLookupConversationService(deps: TaskLookupConversation
 					instructionVersion: TASK_LOOKUP_INSTRUCTION_VERSION,
 					settings,
 					providerRoutingSettings,
+					purposeConfiguration,
 					instructionText: request.instructionText,
 					stableContextText,
 					sourceContextFingerprint: context.snapshotFingerprint,

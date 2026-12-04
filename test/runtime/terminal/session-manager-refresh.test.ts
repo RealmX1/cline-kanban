@@ -96,7 +96,7 @@ describe("TerminalSessionManager refreshTaskTerminal", () => {
 				args: [],
 				cwd: "/isolated-reclaimed",
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			};
 			try {
 				const started = await manager.startTaskSession(request);
@@ -475,7 +475,7 @@ describe("TerminalSessionManager refreshTaskTerminal", () => {
 			args: [],
 			cwd: "/tmp/task-auto-resume-live",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		};
 		await manager.startTaskSession(request);
 
@@ -501,7 +501,7 @@ describe("TerminalSessionManager refreshTaskTerminal", () => {
 			args: [],
 			cwd: "/tmp/task-auto-resume-dead",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		};
 		await manager.startTaskSession(request);
 		// 没有任何监听者 ⇒ 退出后不会自动重启，正是「回收后没人在看」的形态。

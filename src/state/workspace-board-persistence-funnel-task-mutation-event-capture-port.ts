@@ -11,6 +11,7 @@ import type {
 	SystemExecutedCauseOfRuntimeSystemComponentAction,
 } from "../core/inter-work-unit-relation-ledger-event-contract";
 import type { WebUiBoardMutationInitiatorAnnotationForTaskMutationEventCapture } from "../core/kanban-web-ui-page-load-request-origin-nonce";
+import type { TaskCreationRecord } from "../core/task-creation-record-contract";
 
 // board 持久化漏斗（workspace-state.ts）与工作单元间关系账本之间的端口。
 // 为什么是注册制而不是直接 import 账本：workspace-state 同时被 CLI 进程加载，而账本只允许在 runtime 进程的
@@ -36,6 +37,8 @@ export interface TaskMutationIntentWithResolvedActor {
 	onBehalfOfInitiatingWorkUnit?: InterWorkUnitRelationWorkUnitReference | null;
 	causedBySystemExecutedCause?: SystemExecutedCauseOfRuntimeSystemComponentAction | null;
 	invokingKanbanCliCodeVersion?: string | null;
+	taskCreationRecord?: TaskCreationRecord;
+	taskCreationRecordsByTaskId?: ReadonlyMap<string, TaskCreationRecord>;
 	occurredAtConversationTurnReference?: OccurredAtConversationTurnReference | null;
 	idempotencyKey?: string | null;
 	// Y-EVENT-8：saveState 的逐卡逐变更发起方标注；漏斗按 board diff 的 occurrence 逐条配对，细化 Web UI 行动者。
@@ -91,6 +94,8 @@ export interface WorkspaceBoardPersistenceFunnelTaskMutationEventCapture {
 	// 分配即占位；漏斗在锁内只接受「分配给本 workspace 且未用过」的 id。
 	allocateTaskIdUniqueAgainstGlobalTaskIdentityRegistry(input: {
 		requestingWorkspaceId: string | null;
+		// 优先尝试的候选（例如跨实例认领时沿用来源的任务号）；都被占用时照常随机分配。
+		preferredTaskIds?: readonly string[];
 	}): Promise<string>;
 	// 只写 sessions 的身份落盘路径（不经两阶段批次）：落盘之后，仅当原生身份真的变了才追加一条族 2 观测，不阻塞调用方。
 	// 同一身份的新确认也会落盘（推进时间水位），所以必须带上落盘前的身份由实现判定，不能落盘一次就记一条。
@@ -120,6 +125,7 @@ export function getRegisteredWorkspaceBoardPersistenceFunnelTaskMutationEventCap
 // 会在 runtime 下一次漏斗通过时被检出并登记。
 export async function allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable(input: {
 	requestingWorkspaceId: string;
+	preferredTaskIds?: readonly string[];
 }): Promise<string | null> {
 	const capture = registeredWorkspaceBoardPersistenceFunnelTaskMutationEventCapture;
 	if (!capture) {
@@ -127,17 +133,24 @@ export async function allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAv
 	}
 	return await capture.allocateTaskIdUniqueAgainstGlobalTaskIdentityRegistry({
 		requestingWorkspaceId: input.requestingWorkspaceId,
+		...(input.preferredTaskIds?.length ? { preferredTaskIds: input.preferredTaskIds } : {}),
 	});
 }
 
 // runtime 自身组件发起的 board 写入（会话启动后回写卡片观测值等）。
+// 10d58：组件按某个工作单元的请求代为执行时（例如 support triage 按来源任务建卡）传 onBehalfOf，
+// 建卡事件据此投影出来源关系，任务创始来源的「派生来源」就是它（Y-EVENT-10）。
 export function buildTaskMutationIntentForKanbanRuntimeSystemComponent(
 	taskMutationIntentKind: string,
 	kanbanRuntimeSystemComponentName: string,
+	options: { onBehalfOfInitiatingWorkUnit?: InterWorkUnitRelationWorkUnitReference | null } = {},
 ): TaskMutationIntentWithResolvedActor {
 	return {
 		taskMutationIntentKind,
 		resolvedKanbanActor: { kanbanActorKind: "kanban_runtime_system_component", kanbanRuntimeSystemComponentName },
+		...(options.onBehalfOfInitiatingWorkUnit
+			? { onBehalfOfInitiatingWorkUnit: options.onBehalfOfInitiatingWorkUnit }
+			: {}),
 	};
 }
 

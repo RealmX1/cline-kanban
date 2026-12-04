@@ -1,9 +1,37 @@
 // 用途绑定与 provider 档案之间的引用完整性判定。服务端保存校验、设置页写入前校验与失效提示共用这一处，
 // 且只把「本次新引入」的问题当作拒绝理由：已落盘的历史坏绑定只提示，不能锁死其它字段的保存。
+import type { AuxiliaryAiRoute, AuxiliaryAiSettings } from "./auxiliary-ai-settings-contract";
 import type {
 	KanbanModelProviderProfile,
 	NotificationIntelligenceSettings,
 } from "./notification-intelligence-settings-contract";
+
+export function listAuxiliaryAiBoundProviderIds(
+	settings: AuxiliaryAiSettings,
+	legacyRoutes: Partial<Record<keyof AuxiliaryAiSettings["purposeRoutes"], AuxiliaryAiRoute>> = {},
+): Set<string> {
+	const routes = [
+		settings.sharedRoute,
+		...Object.values(settings.purposeRoutes),
+		...Object.entries(legacyRoutes).flatMap(([purpose, route]) =>
+			settings.purposeRoutes[purpose as keyof typeof legacyRoutes] === undefined ? [route] : [],
+		),
+	];
+	return new Set(
+		routes.flatMap((route) =>
+			[route?.preferred, route?.fallback].flatMap((binding) => (binding ? [binding.modelProviderId] : [])),
+		),
+	);
+}
+
+export function describeAuxiliaryAiProviderProblem(
+	providerId: string,
+	profile: Pick<KanbanModelProviderProfile, "providerProtocol" | "baseUrl" | "adapterId"> | undefined,
+): string | undefined {
+	if (profile?.providerProtocol !== "openai_compatible") return `请先添加语言模型 Provider ${providerId}`;
+	if (!profile.baseUrl?.trim() && (!profile.adapterId || profile.adapterId === "openai_compatible"))
+		return `语言模型 Provider ${providerId} 缺少 Base URL`;
+}
 
 export type NotificationIntelligencePurposeBindingKey =
 	| "independentTaskCreationDraftGenerationBinding"

@@ -48,7 +48,7 @@ npm run web:typecheck
 
 定义位于 `docs/verification-definitions/task-conversation-transcript-document-reader.json`，按稳定 verificationId 幂等更新。只登记，不执行真实实例验证、不写 `verifiedAt`。兜底清理：`kanban verification cleanup --verification-id 1a175138-3d4f-4ee8-98e3-23c19e30d982`。没有临时插桩。
 
-本次注册回执与 `verification list` 均确认：workspace `cline-kanban`、task `982d3`，共 1 项 `guided_manual`，清理模式 `automatic`，资产目录 `/Users/bominzhang/.cline/kanban/verifications/1a175138-3d4f-4ee8-98e3-23c19e30d982`。没有自动脚本，dry-run 不适用。后续 deployment record 预计挂载引导项 1 项、自动项 0 项；当前没有执行或勾选该验证。
+本次注册回执与 `verification list` 均确认：workspace `cline-kanban`、task `982d3`，共 1 项 `guided_manual`，清理模式 `automatic`，资产目录 `~/.cline/kanban/verifications/1a175138-3d4f-4ee8-98e3-23c19e30d982`。没有自动脚本，dry-run 不适用。后续 deployment record 预计挂载引导项 1 项、自动项 0 项；当前没有执行或勾选该验证。
 
 ## 本次实施验证结果
 
@@ -66,7 +66,7 @@ Codex 先按精确 `cwd` 查原生 SQLite，再用会话日期范围限定后台
 
 ```sh
 kanban task audit-native-history --project-path /path/to/registered/repository \
-  --task-id 43563 --task-id eb3a2
+  --task-id "$FIRST_TASK_ID" --task-id "$SECOND_TASK_ID"
 ```
 
 省略 `--task-id` 时检查项目中的 Codex 和 Claude 会话。报告按任务和会话排序，包含正文条数、分页进度、候选、拒绝原因与扫描成本。发现扫描范围未覆盖或原件不可读时，结论只适用于已检查的范围。批量命令默认有 10 分钟核验预算，各来源扫描及各会话分页也各有预算。用尽整批预算时，JSON 保留已完成且归属复核通过的范围，并通过 `auditTimeBudget` 标出仍待核验的任务。可按 `--task-id` 分批重验。显式设置 `KANBAN_CLI_HARD_TIMEOUT_MS` 时继续启用整条命令的硬超时，核验预算会留出归属复核和报告输出的时间。

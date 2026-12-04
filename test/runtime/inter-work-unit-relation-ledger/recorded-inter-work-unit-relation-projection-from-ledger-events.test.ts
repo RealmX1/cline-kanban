@@ -3,6 +3,7 @@ import { RECORDED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY } from "../../../src/co
 import type {
 	CommittedInterWorkUnitRelationLedgerEvent,
 	KanbanBoardCardWorkUnitQualifiedReference,
+	RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 } from "../../../src/core/inter-work-unit-relation-ledger-event-contract";
 import {
 	listConversationSessionOwnershipConflictDiagnosticsTouchingWorkUnit,
@@ -287,20 +288,25 @@ function actedByCard(actingCard: KanbanBoardCardWorkUnitQualifiedReference): Rec
 	return { kanbanActorKind: "kanban_board_card_work_unit", actingKanbanBoardCardWorkUnit: actingCard };
 }
 
+function shortLabelOfEndpoint(endpoint: RecordedInterWorkUnitRelationEndpointWorkUnitReference): string {
+	switch (endpoint.workUnitType) {
+		case "kanban_board_card":
+			return endpoint.taskId;
+		case "kanban_unmanaged_standalone_agent_conversation_session":
+			return endpoint.nativeConversationSessionId;
+		case "kanban_work_unit_on_other_kanban_instance":
+			return `${endpoint.owningPersistentKanbanInstanceId}/${shortLabelOfEndpoint(endpoint.workUnitInOwningKanbanInstanceNamespace)}`;
+	}
+}
+
 function summarize(
 	state: RecordedInterWorkUnitRelationProjectionState,
-	workUnit: KanbanBoardCardWorkUnitQualifiedReference,
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference,
 ) {
 	return listRecordedInterWorkUnitRelationsTouchingWorkUnit(state, workUnit).map((relation) => ({
 		relationKind: relation.relationKind,
-		subject:
-			relation.relationStatementSubjectWorkUnitRef.workUnitType === "kanban_board_card"
-				? relation.relationStatementSubjectWorkUnitRef.taskId
-				: relation.relationStatementSubjectWorkUnitRef.nativeConversationSessionId,
-		anchor:
-			relation.relationStatementAnchorWorkUnitRef.workUnitType === "kanban_board_card"
-				? relation.relationStatementAnchorWorkUnitRef.taskId
-				: relation.relationStatementAnchorWorkUnitRef.nativeConversationSessionId,
+		subject: shortLabelOfEndpoint(relation.relationStatementSubjectWorkUnitRef),
+		anchor: shortLabelOfEndpoint(relation.relationStatementAnchorWorkUnitRef),
 		occurrenceCountByTaskMutationEventKind: relation.occurrenceCountByTaskMutationEventKind,
 		attributes: relation.recordedRelationKindSpecificAttributes,
 		primary: relation.isCreationTimePrimaryProvenanceOfSubjectCard,
@@ -325,7 +331,8 @@ describe("recorded inter-work-unit relation projection", () => {
 				subject: "c0001",
 				anchor: "p0001",
 				occurrenceCountByTaskMutationEventKind: {},
-				attributes: {},
+				// 10d58：派生那一刻来源卡的主会话绑定（字段不存在 = 主会话就是卡 id）。
+				attributes: { sourceCardMainTaskConversationSessionIdFieldSha256AtEvent: null },
 				primary: true,
 			},
 		]);

@@ -29,7 +29,6 @@ function BoardScopeToggleHotkeyBrowserHarness() {
 		handleOpenSettings: ignoreUnrelatedHotkey,
 		handleToggleGitHistory: ignoreUnrelatedHotkey,
 		handleCloseGitHistory: ignoreUnrelatedHotkey,
-		onRequestStartAllReadyBacklogTasks: ignoreUnrelatedHotkey,
 		handleToggleBetweenBoardScopeAndFocusedTaskProjectScope: () => setScopeToggleCount((previous) => previous + 1),
 	});
 

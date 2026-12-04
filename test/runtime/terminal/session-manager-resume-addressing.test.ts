@@ -121,7 +121,7 @@ function buildByTheWayRefreshRequest(options: { includeMetadata: boolean }) {
 		args: [],
 		cwd: SHARED_EXECUTION_WORKING_DIRECTORY,
 		prompt: "",
-		resumeFromTrash: true,
+		priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		...(options.includeMetadata
 			? {
 					taskConversationSessionMetadata: {
@@ -180,7 +180,7 @@ describe("TerminalSessionManager resume addressing", () => {
 			args: [],
 			cwd: SHARED_EXECUTION_WORKING_DIRECTORY,
 			prompt: "开始",
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			revalidateExistingMainSessionHandoverTargetBeforeLaunch: revalidate,
 		});
 		manager.attach(MAIN_TASK_ID, { onState: vi.fn(), onOutput: vi.fn(), onExit: vi.fn() });
@@ -295,7 +295,7 @@ describe("TerminalSessionManager resume addressing", () => {
 			args: [],
 			cwd: SHARED_EXECUTION_WORKING_DIRECTORY,
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 
 		expect(readMostRecentResumeAddressing()).toBeUndefined();
@@ -330,7 +330,7 @@ describe("TerminalSessionManager resume addressing", () => {
 				args: [],
 				cwd: SHARED_EXECUTION_WORKING_DIRECTORY,
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			}),
 		).resolves.toBeDefined();
 	});
@@ -381,7 +381,7 @@ describe("TerminalSessionManager resume addressing", () => {
 				args: [],
 				cwd: SHARED_EXECUTION_WORKING_DIRECTORY,
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			}),
 		).rejects.toThrow(/inplace-a/);
 	});

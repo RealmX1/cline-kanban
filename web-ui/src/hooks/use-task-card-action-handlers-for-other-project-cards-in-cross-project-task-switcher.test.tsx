@@ -8,6 +8,10 @@ import { createInitialBoardData } from "@/data/board-data";
 import { useCrossProjectTaskOpenInProject } from "@/hooks/use-cross-project-task-open-in-project";
 import { useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher } from "@/hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher";
 import type { RuntimePostDeployVerificationDeploymentGroup } from "@/runtime/types";
+import {
+	moveTaskCardBetweenNonTrashColumnsThroughRuntime,
+	moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime,
+} from "@/state/task-card-action-commands-for-any-workspace";
 import type { BoardCard, BoardColumnId } from "@/types";
 
 const mocks = vi.hoisted(() => ({
@@ -157,6 +161,51 @@ it.each(["成功", "失败"])("结案提交中保持任务身份，旧请求%s�
 		if (outcome === "失败") await act(async () => buttonWithText("取消").click());
 		await act(async () => requestDone?.(nextCard));
 		expect(document.body.textContent).toContain("下一任务");
+	} finally {
+		await act(async () => root.unmount());
+		host.remove();
+	}
+});
+
+it.each([
+	["validation", "撤回验证：无会话副作用的移列"],
+	["in_progress", "交还回合"],
+] as const)("其他项目的 %s 卡移到 Review 按来源列分派（%s）", async (boardColumnIdContainingTaskCard, _dispatch) => {
+	const completed = { taskCardActionCommandExecutionOutcome: "command_completed_by_runtime", response: {} } as never;
+	vi.mocked(moveTaskCardBetweenNonTrashColumnsThroughRuntime).mockReset().mockResolvedValue(completed);
+	vi.mocked(moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime).mockReset().mockResolvedValue(completed);
+	const host = document.createElement("div");
+	document.body.append(host);
+	const root = createRoot(host);
+	let bundle: TaskCardActionHandlerBundle | undefined;
+	function Harness() {
+		const controller = useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher({
+			onRequestPinTaskCardInOtherProjectToTaskPinboard: noop,
+			onUnpinTaskCardInOtherProjectFromTaskPinboard: noop,
+		});
+		bundle = controller.buildTaskCardActionHandlerBundleForOtherProjectTaskCard({
+			workspaceId: "other-project-2",
+			taskCard: card,
+			boardColumnIdContainingTaskCard,
+			taskCardActionCommandKindInFlight: null,
+		});
+		return null;
+	}
+	try {
+		await act(async () => root.render(<Harness />));
+		await act(async () => bundle?.onMoveToReviewTask?.(card.id));
+		if (boardColumnIdContainingTaskCard === "validation") {
+			expect(moveTaskCardBetweenNonTrashColumnsThroughRuntime).toHaveBeenCalledWith({
+				workspaceId: "other-project-2",
+				taskId: card.id,
+				expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+				targetBoardColumnId: "review",
+			});
+			expect(moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime).not.toHaveBeenCalled();
+		} else {
+			expect(moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime).toHaveBeenCalledOnce();
+			expect(moveTaskCardBetweenNonTrashColumnsThroughRuntime).not.toHaveBeenCalled();
+		}
 	} finally {
 		await act(async () => root.unmount());
 		host.remove();

@@ -6,7 +6,7 @@
 
 ## 侧栏显隐与快捷键
 
-桌面隐藏按钮位于各面板自身的标题行：首页项目导航放在品牌行右端，图标列模式放在列顶；单项目与 All Projects 的任务列表固定标题行统一为「隐藏按钮 → Create task → 其他操作」。工作台隐藏按钮位于首个模块标题行右端，Changes 模式放在对应工具栏右端；上下布局继续控制终端下方的整个工作台，箭头随方向调整。
+桌面隐藏按钮位于各面板自身的标题行：首页项目导航放在品牌行右端，图标列模式放在列顶；任务列表（统一任务视图，两种项目范围同一个面板）的固定标题行为「隐藏按钮 → Create task → View 控件 → 已删除 Task」，项目 / 设备筛选放在面板固定区。工作台隐藏按钮位于首个模块标题行右端，Changes 模式放在对应工具栏右端；上下布局继续控制终端下方的整个工作台，箭头随方向调整。
 
 可视化、Relations 与探索地图进入全屏前景后，不显示工作台隐藏入口；先返回嵌入面板再隐藏，避免保留不可见前景的焦点与背景交互限制。Task Lookup 显示任务列表时，隐藏按钮按列表实际显隐切换，不受后台 Diff 最大化标记影响。
 
@@ -42,11 +42,11 @@
 
 ## 紧凑标题与信息入口
 
-Focus View 的 Stage、Pinned、Running、Cache Warm、Recent 和 Shelved 复用 `FocusViewGroupHeader`，桌面标题高 32px、分组间距 4px。只有箭头切换展开态；分组标题使用共享跳转计算，落在此前吸顶标题的下方。行内与 sticky 孪生标题共享视觉和状态，滚动落点仍以 `stage-header-rail-geometry.ts` 为单一来源。Recent 的筛选与排序收入标题右侧浮层，并显示生效条件数量；首页横列暂保留原呈现。
+Focus View 左栏各分区（Stage 分组的各阶段，Action 分组的 Pinned、Running、Cache Warm、Recent，以及共用的 Shelved、已迁出）复用 `FocusViewGroupHeader`，桌面标题高 32px、分组间距 4px。只有箭头切换展开态；分组标题使用共享跳转计算，落在此前吸顶标题的下方。行内与 sticky 孪生标题共享视觉和状态，滚动落点仍以 `stage-header-rail-geometry.ts` 为单一来源。Recent 的阶段与工作树筛选收入标题右侧浮层，并显示生效条件数量；排序、分组、时间窗在视图级的 View 控件里。
 
 工作台保留无障碍区域名「任务工作台」，每区的模块下拉与内容动作共用一条标题栏。布局按钮直接打开「自动／左右／上下」单层单选菜单，沿用持久偏好与重置逻辑。可视化首行保留模块选择以及新标签、全屏、关闭入口，产物选择和刷新位于第二行；任务署名只在独立页和全屏保留。响应式 container 只加在首行工具栏，不加到全屏宿主，避免跨断点时其子元素失去布局。`TaskWorkbench.modules` 接受内容或渲染函数，后者将宿主的 `headerNavigationContent` 和 `headerEndActions` 分别放入模块原有标题行的导航区和右端；隐藏按钮仅传给首格。已有 `headerContent` 继续承载工具内部导航。没有内容或内部标题时仍提供宿主工具栏，避免空模块失去切换入口。
 
-All Projects 的 Pinned 与 Project Specific View 一样位于主滚动口之外，最多占面板高度的 50%，内容独立滚动，折叠和显示数量沿用原偏好。其余分组通过 `useStageHeaderPinLayout`、`useFocusViewGroupSectionNavigation` 和 `FocusViewGroupHeaderRails` 共享测量、上下吸顶及滚动补偿；跨项目传入分组属性与 workspace/task 复合身份的源行选择器。Pinned 副本不增加定位源，当前任务副本跟随真实分组标题，分组收起仍保留焦点源行；空 body 不渲染。两种 Focus View 的已删除 Task 入口均位于 Create task 同行右侧。
+Pinned 位于主滚动口之外，最多占面板高度的 50%，内容独立滚动，折叠与「只露 5 条」沿用分区展开偏好。其余分区通过 `useStageHeaderPinLayout`、`useFocusViewGroupSectionNavigation` 和 `FocusViewGroupHeaderRails` 共享测量、上下吸顶及滚动补偿，传入分区属性与 workspace/task 复合身份的源行选择器。Pinned 副本不增加定位源，当前任务副本跟随真实分区标题，分区收起仍保留焦点源行；空 body 不渲染。（2026-12-01 前单项目范围的左栏是另一套阶段列表与 `StageHeaderRails`，随单项目看板退役。）
 
 吸顶标题遮住源卡时也视为越界，焦点副本跟随所属标题，仅补算一次以避免副本高度反馈。悬浮展开卡直接读取同一标题 rail 的实际边界，按剩余可视区域避让及内部滚动，不改源行占位或列表滚动位置。
 

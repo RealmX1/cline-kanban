@@ -784,6 +784,184 @@ describe("有界原生活动增量读取", () => {
 			submittedPromptText: "原文\u2028仍在同一 JSON 行",
 		});
 	});
+	it("Claude 粘贴投递带 pasted_content 包装时，接受事件携带用户实际提交的原文", async () => {
+		const { path, target } = await fixture("claude");
+		const initial = await readNativeAgentConversationActivity({
+			workspaceId: "workspace",
+			summary: target,
+			cursor: null,
+			observedAtMs: baselineAtMs,
+		});
+		const deliveredText = "Kanban 投递\n第二行  保留内部空白";
+		await appendFile(
+			path,
+			`${JSON.stringify({
+				...claudeUser("pasted"),
+				origin: { kind: "human" },
+				message: {
+					role: "user",
+					content: `\n\n<pasted_content id="7abd">\n${deliveredText}\n</pasted_content id="7abd">\n`,
+				},
+			})}\n`,
+		);
+		const next = await readNativeAgentConversationActivity({
+			workspaceId: "workspace",
+			summary: target,
+			cursor: initial?.cursor ?? null,
+			observedAtMs: baselineAtMs,
+		});
+		expect(next?.events).toHaveLength(1);
+		expect(next?.events[0]).toMatchObject({
+			activityKind: "accepted_user_input",
+			submittedPromptText: deliveredText,
+		});
+	});
+	it("首次建基线时只把本代启动之后的真人输入作为补证返回，不发实时事件", async () => {
+		const { path, target } = await fixture("claude");
+		const incarnationStartedAtMs = Date.parse("2026-10-22T09:30:00Z");
+		await writeFile(
+			path,
+			[
+				{ ...claudeUser("previous-incarnation"), timestamp: "2026-10-22T09:00:00Z" },
+				{ ...claudeUser("argv-startup"), message: { role: "user", content: "启动首发正文" } },
+			]
+				.map((record) => JSON.stringify(record))
+				.join("\n")
+				.concat("\n"),
+		);
+		const baseline = await readNativeAgentConversationActivity({
+			workspaceId: "workspace",
+			summary: { ...target, startedAt: incarnationStartedAtMs },
+			cursor: null,
+			observedAtMs: Date.parse("2026-10-22T10:00:05Z"),
+		});
+		expect(baseline?.events).toEqual([]);
+		expect(baseline?.acceptedUserInputsAlreadyPresentWhenBaselineWasEstablished).toEqual([
+			expect.objectContaining({
+				eventId: "claude:native:argv-startup",
+				activityKind: "accepted_user_input",
+				submittedPromptText: "启动首发正文",
+			}),
+		]);
+		expect(baseline?.acceptedUserInputsBaselineCoversWholeIncarnation).toBe(true);
+	});
+	it("首次建基线时已在转录里的本代中断标记也报告（runtime 离线期间按的 Esc），旧代标记不报", async () => {
+		const { path, target } = await fixture("claude");
+		const marker = (uuid: string, markerTimestamp: string) => ({
+			type: "user",
+			sessionId: "native",
+			uuid,
+			timestamp: markerTimestamp,
+			message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+		});
+		await writeFile(
+			path,
+			[marker("previous-incarnation", "2026-10-22T09:00:00Z"), marker("this-incarnation", "2026-10-22T10:00:00Z")]
+				.map((record) => JSON.stringify(record))
+				.join("\n")
+				.concat("\n"),
+		);
+		const baseline = await readNativeAgentConversationActivity({
+			workspaceId: "workspace",
+			summary: { ...target, startedAt: Date.parse("2026-10-22T09:30:00Z") },
+			cursor: null,
+			observedAtMs: Date.parse("2026-10-22T10:00:05Z"),
+		});
+		expect(baseline?.events).toEqual([]);
+		expect(baseline?.claudeCodeUserInterruptionMarkers).toEqual([
+			{ eventId: "claude:native:this-incarnation", observedAtMs: Date.parse("2026-10-22T10:00:00Z") },
+		]);
+	});
+	it("Claude 回合中途的真人排队输入（queued_command）按回合进行中的接受输入报告", async () => {
+		const { path, target } = await fixture("claude");
+		const initial = await readNativeAgentConversationActivity({
+			workspaceId: "workspace",
+			summary: target,
+			cursor: null,
+			observedAtMs: baselineAtMs,
+		});
+		const queuedCommand = (uuid: string, attachment: Record<string, unknown>) => ({
+			type: "attachment",
+			isSidechain: false,
+			sessionId: "native",
+			uuid,
+			timestamp,
+			attachment: { type: "queued_command", timestamp, ...attachment },
+		});
+		await appendFile(
+			path,
+			[
+				queuedCommand("queued-human", {
+					prompt: '\n\n<pasted_content id="0c3e">\n回合中途投递\n</pasted_content id="0c3e">\n',
+					commandMode: "prompt",
+					origin: { kind: "human" },
+					humanTurn: true,
+				}),
+				queuedCommand("queued-notification", {
+					prompt: "<task-notification>后台完成</task-notification>",
+					commandMode: "task-notification",
+					origin: { kind: "task-notification" },
+				}),
+			]
+				.map((record) => JSON.stringify(record))
+				.join("\n")
+				.concat("\n"),
+		);
+		const next = await readNativeAgentConversationActivity({
+			workspaceId: "workspace",
+			summary: target,
+			cursor: initial?.cursor ?? null,
+			observedAtMs: baselineAtMs,
+		});
+		expect(next?.events).toEqual([
+			expect.objectContaining({
+				eventId: "claude:native:queued-human",
+				activityKind: "accepted_user_input",
+				submittedPromptText: "回合中途投递",
+				acceptedNativeAgentTurnIsInProgress: true,
+			}),
+		]);
+	});
+	it("Claude 中断标记单独报告，不算接受输入或有效活动；工具结果里出现同样文字不算", async () => {
+		const { path, target } = await fixture("claude");
+		const initial = await readNativeAgentConversationActivity({
+			workspaceId: "workspace",
+			summary: target,
+			cursor: null,
+			observedAtMs: baselineAtMs,
+		});
+		const record = (uuid: string, content: unknown) => ({
+			type: "user",
+			sessionId: "native",
+			uuid,
+			timestamp,
+			message: { role: "user", content },
+		});
+		await appendFile(
+			path,
+			[
+				record("interrupt-for-tool-use", [{ type: "text", text: "[Request interrupted by user for tool use]" }]),
+				record("tool-result-mentions-marker", [
+					{ type: "tool_result", tool_use_id: "tool-1", content: "[Request interrupted by user]" },
+				]),
+				record("interrupt", [{ type: "text", text: "[Request interrupted by user]" }]),
+			]
+				.map((line) => JSON.stringify(line))
+				.join("\n")
+				.concat("\n"),
+		);
+		const next = await readNativeAgentConversationActivity({
+			workspaceId: "workspace",
+			summary: target,
+			cursor: initial?.cursor ?? null,
+			observedAtMs: baselineAtMs,
+		});
+		expect(next?.claudeCodeUserInterruptionMarkers).toEqual([
+			{ eventId: "claude:native:interrupt-for-tool-use", observedAtMs: Date.parse(timestamp) },
+			{ eventId: "claude:native:interrupt", observedAtMs: Date.parse(timestamp) },
+		]);
+		expect(next?.events.map((event) => event.activityKind)).toEqual(["tool_activity"]);
+	});
 	it("转录截断、旧用户记录追加及重复 native ID 均不制造接受边沿", async () => {
 		const { path, target } = await fixture("claude");
 		await writeFile(path, `${JSON.stringify(claudeUser("initial"))}\n`);

@@ -22,7 +22,6 @@ export async function completeTaskClosureFromBoundFloatingForm(input: {
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs: number;
 	taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
-	insertAtIndexWithinDoneBoardColumn?: number;
 	postDeployVerificationDoneEntryClosure?: RuntimePostDeployVerificationDoneEntryClosureRequest;
 	verification: UsePostDeployVerificationResult;
 	completionDeploymentId?: string;

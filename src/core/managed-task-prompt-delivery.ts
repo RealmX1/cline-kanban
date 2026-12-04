@@ -12,7 +12,10 @@ export function resolveManagedTaskPromptDeliveryMetadata(
 					? "prompt_library"
 					: "human_message",
 			deliveryStrategy: "after_agent_turn",
-			sourceLabel: entry.programmaticInjectionLedgerReceiptLink?.injectionSource ?? null,
+			sourceLabel:
+				entry.programmaticInjectionLedgerReceiptLink?.injectionSourceDisplayLabel ??
+				entry.programmaticInjectionLedgerReceiptLink?.injectionSource ??
+				null,
 			imageAttachmentCount: 0,
 			terminalDeliveryReceipt: entry.programmaticInjectionLedgerReceiptLink?.settledTerminalDeliveryReceipt ?? null,
 		}

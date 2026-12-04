@@ -9,7 +9,7 @@ import { buildCrossProjectTaskSwitcherEntryKey } from "../core/cross-project-rec
 import { attachTaskCommitCoverageInCurrentDeploymentToMetadata } from "../deployment/task-commit-coverage-in-current-deployment";
 import {
 	type CachedTaskWorkspaceMetadata,
-	createBaseRefTipResolver,
+	createEffectiveTaskBaseRefResolver,
 	loadTaskWorkspaceMetadata,
 } from "../workspace/task-worktree-git-metadata-probe";
 
@@ -127,8 +127,8 @@ export function createCrossProjectTaskWorktreeGitMetadataCache(
 		} catch {
 			return taskIds.map((taskId) => unavailable(taskId, "git_metadata_probe_failed"));
 		}
-		// 每次请求、每个项目一个解析器：同一 baseRef 的所有任务共用一次 rev-parse。
-		const resolveBaseRefTip = createBaseRefTipResolver(workspacePath);
+		// 每次请求、每个项目一个解析器：同一 baseRef 的所有任务共用一次有效基准与 tip 解析。
+		const resolveEffectiveBaseRef = createEffectiveTaskBaseRefResolver(workspacePath);
 		const results = await Promise.all(
 			taskIds.map(async (taskId): Promise<RuntimeCrossProjectTaskWorktreeGitMetadata> => {
 				const located = cardsByTaskId.get(taskId);
@@ -160,7 +160,7 @@ export function createCrossProjectTaskWorktreeGitMetadataCache(
 								taskCardAutoReviewEnabled: located.card.autoReviewEnabled === true,
 							},
 							current,
-							resolveBaseRefTip,
+							resolveEffectiveBaseRef,
 						),
 					);
 					return probeResult

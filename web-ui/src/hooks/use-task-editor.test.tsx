@@ -9,6 +9,7 @@ vi.mock("@/state/task-project-assignment-preflight", () => ({
 
 import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
 import { readSavedTaskEditDraft, saveTaskEditDraft } from "@/hooks/task-edit-drafts";
@@ -295,7 +296,11 @@ vi.mock("@/runtime/workspace-state-query", () => ({
 const requestAutomaticTaskNameBackfillMock = vi.hoisted(() =>
 	vi.fn(async (_workspaceId: string, _card: BoardCard): Promise<void> => undefined),
 );
+const getTaskNamingAvailabilityMock = vi.hoisted(() =>
+	vi.fn<() => Promise<"available" | "unconfigured" | "unknown">>(),
+);
 vi.mock("@/runtime/task-name-suggestion-query", () => ({
+	getTaskNamingAvailability: getTaskNamingAvailabilityMock,
 	requestAutomaticTaskNameBackfill: requestAutomaticTaskNameBackfillMock,
 	suggestTaskNamesFromTaskDescription: vi.fn(() => {
 		fakeTaskNameSuggestionEndpoint.callCount += 1;
@@ -595,6 +600,7 @@ describe("useTaskEditor", () => {
 		beginPersistingNewBacklogTaskCardsMock.mockClear();
 		waitForAlreadyRequestedNewTaskCardRuntimePersistenceMock.mockReset().mockResolvedValue({ ok: true });
 		requestAutomaticTaskNameBackfillMock.mockReset().mockResolvedValue(undefined);
+		getTaskNamingAvailabilityMock.mockReset().mockResolvedValue("available");
 		fakeWorkspaceTaskEditDraftServer.snapshot = null;
 		fakeWorkspaceTaskEditDraftServer.releaseFetch = null;
 		fakeTaskNameSuggestionEndpoint.respond = null;
@@ -855,6 +861,36 @@ describe("useTaskEditor", () => {
 		expect(requestAutomaticTaskNameBackfillMock).toHaveBeenCalledExactlyOnceWith("project-1", card);
 		expect(fakeTaskNameSuggestionEndpoint.callCount).toBe(0);
 		expect(updateTaskCardFieldValuesInWorkspaceMock).not.toHaveBeenCalled();
+	});
+
+	it("无可用起名配置时只在留空建卡确认后显示轻提示", async () => {
+		const warning = vi.spyOn(toast, "warning");
+		try {
+			getTaskNamingAvailabilityMock.mockResolvedValue("unconfigured");
+			const captured = await renderCreateHarness();
+			await act(async () => {
+				requireSnapshot(captured.current).setNewTaskPrompt("手填标题的需求");
+			});
+			await act(async () => {
+				requireSnapshot(captured.current).handleCreateTask({ taskNameOverride: "手填标题" });
+			});
+			expect(getTaskNamingAvailabilityMock).not.toHaveBeenCalled();
+			await act(async () => {
+				requireSnapshot(captured.current).setNewTaskPrompt("需要自动起名的需求");
+			});
+			await act(async () => {
+				requireSnapshot(captured.current).handleCreateTask();
+			});
+			expect(warning).toHaveBeenCalledExactlyOnceWith(
+				"自动起名尚未配置，已使用提示词开头作为任务名。",
+				expect.objectContaining({ id: "task-naming-provider-unconfigured" }),
+			);
+			expect(requireSnapshot(captured.current).board.columns[0]?.cards.map((card) => card.title)).toContain(
+				"需要自动起名的需求",
+			);
+		} finally {
+			warning.mockRestore();
+		}
 	});
 
 	it.each(["project-1", "project-b"])("%s 的命名登记保留固定项目，启动锁不阻塞它", async (workspaceId) => {

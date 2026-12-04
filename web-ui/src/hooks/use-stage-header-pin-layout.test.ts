@@ -8,7 +8,7 @@ import {
 	STAGE_HEADER_HEIGHT_PX,
 	STAGE_SECTION_BORDER_PX,
 } from "@/components/detail-panels/stage-header-rail-geometry";
-import { useFocusViewGroupSectionNavigation } from "@/hooks/use-focus-view-stage-section-expansion";
+import { useFocusViewGroupSectionNavigation } from "@/hooks/use-focus-view-group-section-navigation";
 import type { SelectedCardPinState } from "@/hooks/use-selected-card-pin-state";
 import { useStageHeaderPinLayout } from "@/hooks/use-stage-header-pin-layout";
 

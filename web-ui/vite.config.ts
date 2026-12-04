@@ -85,6 +85,7 @@ export default defineConfig({
 	resolve: {
 		alias: {
 			"@runtime-contract": resolve(__dirname, "../src/core/api-contract.ts"),
+			"@runtime-agent-system-prompt-contract": resolve(__dirname, "../src/core/agent-system-prompt-contract.ts"),
 			"@runtime-state-stream-entity-synchronization": resolve(
 				__dirname,
 				"../src/core/runtime-state-stream-entity-synchronization.ts",
@@ -108,6 +109,7 @@ export default defineConfig({
 			),
 			"@": resolve(__dirname, "src"),
 			"@runtime-project-visual-identity": resolve(__dirname, "../src/core/project-visual-identity.ts"),
+			"@runtime-daily-work-progress-work-day": resolve(__dirname, "../src/core/daily-work-progress-work-day.ts"),
 			"@runtime-parse-additional-agent-startup-arguments": resolve(
 				__dirname,
 				"../src/core/parse-additional-agent-startup-arguments.ts",
@@ -160,6 +162,14 @@ export default defineConfig({
 				__dirname,
 				"../src/core/cross-project-recently-active-task-switcher-section-assignment.ts",
 			),
+			"@runtime-viewing-system-task-section-grouping": resolve(
+				__dirname,
+				"../src/core/viewing-system-task-section-grouping.ts",
+			),
+			"@runtime-cross-project-task-switcher-entry-projection": resolve(
+				__dirname,
+				"../src/core/cross-project-task-switcher-entry-projection.ts",
+			),
 			"@runtime-agent-conversation-activity-observation": resolve(
 				__dirname,
 				"../src/core/agent-conversation-activity-observation.ts",
@@ -180,6 +190,16 @@ export default defineConfig({
 				"../src/core/task-create-base-ref-resolution.ts",
 			),
 			"@runtime-task-id": resolve(__dirname, "../src/core/task-id.ts"),
+			"@runtime-peer-kanban-instance-qualified-workspace-id": resolve(
+				__dirname,
+				"../src/core/peer-kanban-instance-qualified-workspace-id.ts",
+			),
+			"@runtime-git-remote-repository-identity": resolve(__dirname, "../src/core/git-remote-repository-identity.ts"),
+			"@runtime-task-creation-origin-contract": resolve(__dirname, "../src/core/task-creation-origin-contract.ts"),
+			"@runtime-peer-kanban-instance-ingress-procedure-classification": resolve(
+				__dirname,
+				"../src/core/peer-kanban-instance-ingress-procedure-classification.ts",
+			),
 			"@runtime-task-pinboard-pinning": resolve(__dirname, "../src/core/task-pinboard-pinning.ts"),
 			"@runtime-task-title": resolve(__dirname, "../src/core/task-title.ts"),
 			"@runtime-task-worktree-path": resolve(__dirname, "../src/workspace/task-worktree-path.ts"),

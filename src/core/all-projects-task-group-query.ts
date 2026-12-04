@@ -1,10 +1,14 @@
 import type { RuntimeAllProjectsTaskGroupQuerySnapshot, RuntimeBoardColumnId } from "./api-contract";
 import {
-	assignCrossProjectTaskSwitcherSections,
 	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
 } from "./cross-project-recently-active-task-switcher-section-assignment";
 import { resolveTaskClosureOutcomeForBoardColumn, type TaskClosureOutcome } from "./task-closure-contract";
+import {
+	findViewingSystemSection,
+	groupViewingSystemEntries,
+	type ViewingSystemSectionId,
+} from "./viewing-system-task-section-grouping";
 
 export const ALL_PROJECTS_TASK_QUERY_GROUPS = [
 	"pinned",
@@ -16,6 +20,20 @@ export const ALL_PROJECTS_TASK_QUERY_GROUPS = [
 	"shelved",
 ] as const;
 export type AllProjectsTaskQueryGroup = (typeof ALL_PROJECTS_TASK_QUERY_GROUPS)[number];
+
+// CLI 的分组名沿用面板早期的叫法；分区本身来自统一视图的 Action 分组（同一个纯函数）。
+const VIEWING_SYSTEM_ACTION_SECTION_ID_BY_ALL_PROJECTS_TASK_QUERY_GROUP: Record<
+	AllProjectsTaskQueryGroup,
+	ViewingSystemSectionId
+> = {
+	pinned: "pinned",
+	running: "running",
+	waiting_automatic_recovery: "waiting_automatic_recovery",
+	waiting_owned_background_work: "waiting_owned_background_work",
+	cache_warm_awaiting_user: "prompt_cache_warm",
+	recent: "remaining",
+	shelved: "shelved",
+};
 
 export interface AllProjectsTaskGroupQueryFilters {
 	closureOutcome?: TaskClosureOutcome;
@@ -31,7 +49,8 @@ export function buildAllProjectsTaskGroupQueryResult(
 	const projectPathsByWorkspaceId = new Map(
 		snapshot.projects.map((project) => [project.workspaceId, project.projectPath]),
 	);
-	const sections = assignCrossProjectTaskSwitcherSections({
+	const sections = groupViewingSystemEntries({
+		groupingMode: "action_grouping",
 		entriesInProjects: snapshot.projects.flatMap((project) =>
 			project.crossProjectTaskSwitcherEntries.map((entry) => ({
 				workspaceId: project.workspaceId,
@@ -40,24 +59,18 @@ export function buildAllProjectsTaskGroupQueryResult(
 			})),
 		),
 		nowMs: snapshot.observedAtMs,
-		remainingSectionActivityHorizonMs: snapshot.recentDays * 24 * 60 * 60_000,
-		remainingSectionOrderingMode: "most_recently_touched_by_conversation_progress_or_user_open_or_description_edit",
+		activityHorizonMs: snapshot.recentDays * 24 * 60 * 60_000,
+		timeOrderedSectionOrderingMode: "most_recently_touched_by_conversation_progress_or_user_open_or_description_edit",
 	});
-	const entriesByGroup: Record<AllProjectsTaskQueryGroup, readonly CrossProjectTaskSwitcherEntryInProject[]> = {
-		shelved: sections.shelvedEntries,
-		pinned: sections.pinnedEntries,
-		running: sections.runningEntries,
-		waiting_automatic_recovery: sections.automaticRecoveryWaitingEntries,
-		waiting_owned_background_work: sections.ownedBackgroundWorkWaitingEntries,
-		cache_warm_awaiting_user: sections.promptCacheWarmAwaitingUserEntries,
-		recent: sections.remainingSection.entries,
-	};
+	const entriesOfGroup = (group: AllProjectsTaskQueryGroup): readonly CrossProjectTaskSwitcherEntryInProject[] =>
+		findViewingSystemSection(sections, VIEWING_SYSTEM_ACTION_SECTION_ID_BY_ALL_PROJECTS_TASK_QUERY_GROUP[group])
+			?.entries ?? [];
 	const normalizedQuery = filters.query?.trim().toLowerCase() ?? "";
 	const matchingTaskKeys = new Set<string>();
 	const groups = ALL_PROJECTS_TASK_QUERY_GROUPS.filter((group) => !filters.group || filters.group === group).map(
 		(group) => ({
 			group,
-			tasks: entriesByGroup[group]
+			tasks: entriesOfGroup(group)
 				.filter(
 					({ entry }) =>
 						(!filters.column || entry.columnId === filters.column) &&

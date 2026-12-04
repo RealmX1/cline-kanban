@@ -45,7 +45,7 @@ test.describe("desktop task spotlight browse, sort, filter and row fields", () =
 
 	async function openSpotlight(page: import("@playwright/test").Page) {
 		await page.goto("/");
-		await expect(page.locator('[data-column-id="backlog"]').first()).toBeAttached();
+		await expect(page.locator('[data-viewing-system-section-id="backlog"]').first()).toBeAttached();
 		await page.getByTestId(SPOTLIGHT_TRIGGER_TEST_ID).click();
 		const dialog = page.locator(SPOTLIGHT_DIALOG_SELECTOR);
 		await expect(dialog).toBeVisible();
@@ -143,7 +143,7 @@ test.describe("mobile task spotlight search entry", () => {
 		const trigger = page.getByTestId(SPOTLIGHT_TRIGGER_TEST_ID);
 		await expect(trigger).toBeVisible();
 		// 顶栏右区的项目相关按钮挂载后左区才定宽，几何断言必须量稳态：等看板列渲染出来即代表项目数据到位。
-		await expect(page.locator('[data-column-id="backlog"]').first()).toBeAttached();
+		await expect(page.locator('[data-viewing-system-section-id="backlog"]').first()).toBeAttached();
 		await expect(page.getByTestId("workspace-path")).toBeAttached();
 		const triggerBox = await trigger.boundingBox();
 		if (!triggerBox) {

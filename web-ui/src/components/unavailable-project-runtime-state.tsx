@@ -1,5 +1,6 @@
 import { AlertTriangle, RefreshCw } from "lucide-react";
 
+import { PeerKanbanInstanceLastReadBoardView } from "@/components/peer-kanban-instance-last-read-board-view";
 import { Button } from "@/components/ui/button";
 import type { RuntimeProjectSummary, RuntimeProjectUnavailableReason } from "@/runtime/types";
 
@@ -8,11 +9,58 @@ const UNAVAILABLE_PROJECT_REASON_LABELS: Record<RuntimeProjectUnavailableReason,
 	project_path_not_directory: "Project path is not a directory",
 	project_path_access_could_not_be_verified: "Project path access could not be verified",
 	git_work_tree_unavailable: "Git work tree could not be verified",
+	owning_peer_kanban_instance_unreachable: "所属实例当前不可达（离线、休眠或网络不通）",
+	owning_peer_kanban_instance_access_denied:
+		"所属实例拒绝了本实例的访问：授权可能已被撤销，需要在所属实例重新签发并重新配对",
+	owning_peer_kanban_instance_reported_error: "所属实例返回了错误，暂时读不到这个项目",
 };
+
+function formatLastSuccessfulReadTime(epochMs: number | null): string {
+	return epochMs === null ? "尚未成功读取过" : `上次成功读取：${new Date(epochMs).toLocaleString()}`;
+}
 
 interface UnavailableProjectRuntimeStateProps {
 	project: RuntimeProjectSummary;
 	onRecheck: () => void;
+}
+
+// 另一个实例上的项目读不到：上方说明原因，下方只读展示本机上次读到的看板。撤权时不展示旧数据（本机已删除缓存）。
+function UnavailablePeerKanbanInstanceProject({
+	project,
+	owningPeerKanbanInstance,
+	reason,
+	onRecheck,
+}: {
+	project: RuntimeProjectSummary;
+	owningPeerKanbanInstance: NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]>;
+	reason: RuntimeProjectUnavailableReason;
+	onRecheck: () => void;
+}): React.ReactElement {
+	const accessWasRevoked = reason === "owning_peer_kanban_instance_access_denied";
+	return (
+		<div className="flex min-h-0 flex-1 flex-col gap-4 bg-surface-0 p-4">
+			<section className="flex flex-wrap items-start gap-3 rounded-xl border border-status-orange/50 bg-surface-1 p-4">
+				<AlertTriangle size={20} className="mt-0.5 shrink-0 text-status-orange" />
+				<div className="min-w-0 flex-1">
+					<h2 className="text-sm font-semibold text-text-primary">
+						{`「${owningPeerKanbanInstance.displayName}」上的项目「${project.name}」暂时读不到`}
+					</h2>
+					<p className="mt-1 text-sm text-text-secondary">{UNAVAILABLE_PROJECT_REASON_LABELS[reason]}</p>
+					<p className="mt-1 text-xs text-status-green">
+						{`任务和会话都在所属实例上，不受影响。${formatLastSuccessfulReadTime(owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs)}`}
+					</p>
+				</div>
+				<Button variant="primary" icon={<RefreshCw size={16} />} onClick={onRecheck}>
+					Recheck
+				</Button>
+			</section>
+			{accessWasRevoked ? (
+				<p className="text-sm text-text-secondary">授权已被撤销，本机不再展示这台设备的旧数据。</p>
+			) : (
+				<PeerKanbanInstanceLastReadBoardView qualifiedWorkspaceId={project.id} />
+			)}
+		</div>
+	);
 }
 
 export function UnavailableProjectRuntimeState({
@@ -21,6 +69,17 @@ export function UnavailableProjectRuntimeState({
 }: UnavailableProjectRuntimeStateProps): React.ReactElement {
 	if (project.availability.status !== "unavailable") {
 		return <></>;
+	}
+	const owningPeerKanbanInstance = project.owningPeerKanbanInstance ?? null;
+	if (owningPeerKanbanInstance) {
+		return (
+			<UnavailablePeerKanbanInstanceProject
+				project={project}
+				owningPeerKanbanInstance={owningPeerKanbanInstance}
+				reason={project.availability.reason}
+				onRecheck={onRecheck}
+			/>
+		);
 	}
 	const taskCountItems = [
 		["Backlog", project.taskCounts.backlog],

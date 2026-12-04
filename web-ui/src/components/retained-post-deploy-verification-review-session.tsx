@@ -18,7 +18,6 @@ type BoundReviewProps = Omit<
 > & {
 	verification?: ComponentProps<typeof PostDeployVerificationReviewBeforeMoveIntoDoneDialog>["verification"];
 	taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
-	insertAtIndexWithinDoneBoardColumn?: number;
 	onOpenTaskInProject?: (workspaceId: string, taskId: string) => void;
 };
 
@@ -76,7 +75,6 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 				taskId: props.taskId,
 				expectedTaskIncarnationCreatedAtEpochMs: incarnation,
 				taskCommentToAppendWhenMovingIntoDone: comment,
-				insertAtIndexWithinDoneBoardColumn: props.insertAtIndexWithinDoneBoardColumn,
 				postDeployVerificationDoneEntryClosure: requests[props.taskId],
 				verification,
 				completionDeploymentId: props.postDeployVerificationCompletionDeploymentId,

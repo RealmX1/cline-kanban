@@ -178,6 +178,52 @@ describe("buildWorkUnitRelationNeighborhoodPanelPresentation", () => {
 		});
 	});
 
+	it("已迁到另一台实例的邻居卡带出接续去向（显示名取 runtime 已解析好的名字），没有接续的不带", () => {
+		const relationNeighborhoodSummary = buildStandardRelationNeighborhoodSummaryResponseForTest();
+		const presentation = buildWorkUnitRelationNeighborhoodPanelPresentation({
+			relationNeighborhoodSummary: {
+				...relationNeighborhoodSummary,
+				neighborWorkUnits: relationNeighborhoodSummary.neighborWorkUnits.map((entry) =>
+					entry.kanbanBoardCardIdentity?.lastKnownBoardColumnId === "trash"
+						? {
+								...entry,
+								kanbanBoardCardIdentity: {
+									...entry.kanbanBoardCardIdentity,
+									continuedOnOtherKanbanInstanceAfterPeerTaskRelease: {
+										continuedAsKanbanBoardCardOnOtherKanbanInstance: {
+											workUnitType: "kanban_work_unit_on_other_kanban_instance",
+											owningPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+											workUnitInOwningKanbanInstanceNamespace: {
+												workUnitType: "kanban_board_card",
+												workspaceId: "ws-b",
+												taskId: "tgt01",
+												taskIncarnationCreatedAtEpochMs: 9_000,
+											},
+										},
+										continuingKanbanInstanceDisplayName: "ws-b 笔记本",
+										releasedAt: 8_000,
+									},
+								},
+							}
+						: entry,
+				),
+			},
+			currentKanbanProjectWorkspaceId: CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST,
+			knownKanbanProjectByWorkspaceId: KNOWN_KANBAN_PROJECTS_WITH_BOTH_WORKSPACES,
+		});
+		const provenanceSentences = presentation.visibleSections[0]?.relationSentences ?? [];
+		expect(
+			expectKanbanBoardCardNeighbor(
+				findRelationSentenceById(provenanceSentences, "relation-subject-created-child").counterpartNeighbor,
+			).neighborKanbanBoardCardContinuedOnOtherKanbanInstance,
+		).toEqual({ continuingKanbanInstanceDisplayName: "ws-b 笔记本", continuingTaskId: "tgt01" });
+		expect(
+			expectKanbanBoardCardNeighbor(
+				findRelationSentenceById(provenanceSentences, "relation-subject-created-by-creator").counterpartNeighbor,
+			).neighborKanbanBoardCardContinuedOnOtherKanbanInstance,
+		).toBeNull();
+	});
+
 	it("没有跨项目打开宿主时邻居只展示；workspace 名回落到仓库路径末段", () => {
 		const presentation = buildStandardPresentation(null);
 		const creator = expectKanbanBoardCardNeighbor(

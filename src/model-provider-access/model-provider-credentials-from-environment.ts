@@ -1,3 +1,4 @@
+import type { AuxiliaryAiAdapter, AuxiliaryAiBinding } from "../core/auxiliary-ai-settings-contract";
 // Kanban 能用的**模型 provider 凭据注册表**：从环境变量按 provider 编址读出来。
 //
 // ## 为什么按 provider 编址，而不是按用途
@@ -47,6 +48,8 @@ export const KNOWN_MODEL_PROVIDER_DEFAULTS: Readonly<Record<string, { baseUrl: s
 
 export interface ModelProviderCredential {
 	modelProviderId: string;
+	adapterId?: AuxiliaryAiAdapter;
+	reasoning?: AuxiliaryAiBinding["reasoning"];
 	apiKey: string;
 	/** 已去掉结尾斜杠，调用方直接拼 `/chat/completions`。 */
 	baseUrl: string;
@@ -114,6 +117,7 @@ export function readConfiguredModelProviderIds(environmentVariables: NodeJS.Proc
 export function resolveModelProviderCredential(
 	modelProviderId: string,
 	environmentVariables: NodeJS.ProcessEnv = process.env,
+	explicitModelId?: string,
 ): ModelProviderCredential | null {
 	const normalizedModelProviderId = modelProviderId.trim().toLowerCase();
 	if (normalizedModelProviderId.length === 0) {
@@ -134,10 +138,12 @@ export function resolveModelProviderCredential(
 			`${MODEL_PROVIDER_ENVIRONMENT_VARIABLE_PREFIX}${environmentVariableSegment}${MODEL_PROVIDER_BASE_URL_ENVIRONMENT_VARIABLE_SUFFIX}`,
 		) ?? knownDefaults?.baseUrl;
 	const modelId =
+		explicitModelId?.trim() ||
 		readTrimmedEnvironmentVariable(
 			environmentVariables,
 			`${MODEL_PROVIDER_ENVIRONMENT_VARIABLE_PREFIX}${environmentVariableSegment}${MODEL_PROVIDER_MODEL_ID_ENVIRONMENT_VARIABLE_SUFFIX}`,
-		) ?? knownDefaults?.modelId;
+		) ||
+		knownDefaults?.modelId;
 	if (!baseUrl || !modelId) {
 		return null;
 	}

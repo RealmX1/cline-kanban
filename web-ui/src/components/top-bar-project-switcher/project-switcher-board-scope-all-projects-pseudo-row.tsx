@@ -11,8 +11,8 @@ import type { RuntimeProjectSummary } from "@/runtime/types";
 
 /**
  * 项目切换器表格首行的「All projects」伪行 = Board Scope（docs/context-board-scope-all-projects-and-single-project-scope.md）。
- * 选中后看板页显示 All projects 首页（跨项目切换面板的分区横排成列）、Focus View 左栏显示跨项目「最近活跃任务」
- * 切换面板（见 use-selected-board-or-single-project-scope）。与项目行共用同一套键盘高亮索引（它是第 0 行）。
+ * 选中后统一任务视图取全部项目的任务（docs/viewing-system-scope-grouping-and-activity-window.md）；分组方式另行选择，
+ * 所以说明文字不提分组。与项目行共用同一套键盘高亮索引（它是第 0 行）。
  */
 export function ProjectSwitcherBoardScopeAllProjectsPseudoRow({
 	projects,
@@ -63,7 +63,7 @@ export function ProjectSwitcherBoardScopeAllProjectsPseudoRow({
 					) : null}
 				</div>
 				<div className="truncate text-[10px] text-text-secondary">
-					Recent tasks across projects · {formatBoardOrFocusedTaskProjectScopeToggleHotkeyLabel()} toggles with the
+					Tasks from every project · {formatBoardOrFocusedTaskProjectScopeToggleHotkeyLabel()} toggles with the
 					focused task's project
 				</div>
 			</td>

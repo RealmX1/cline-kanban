@@ -10,7 +10,7 @@ import { computeWorktreeGitChangeToken } from "../workspace/git-change-token";
 import { getGitSyncSummary, probeGitWorkspaceState } from "../workspace/git-sync";
 import {
 	type CachedTaskWorkspaceMetadata,
-	createBaseRefTipResolver,
+	createEffectiveTaskBaseRefResolver,
 	GIT_METADATA_FULL_REFRESH_INTERVAL_FOR_HOME_REPOSITORY_AND_ACTIVE_TASK_WORKTREE_MS,
 	loadTaskWorkspaceMetadata,
 	type TaskWorktreeGitMetadataProbeTarget,
@@ -179,6 +179,10 @@ function areTaskMetadataEqual(a: RuntimeTaskWorkspaceMetadata, b: RuntimeTaskWor
 		a.additions === b.additions &&
 		a.deletions === b.deletions &&
 		a.workspaceGitStatus.baseRef === b.workspaceGitStatus.baseRef &&
+		a.workspaceGitStatus.declaredBaseRef === b.workspaceGitStatus.declaredBaseRef &&
+		a.workspaceGitStatus.baseRefComparisonTargetKind === b.workspaceGitStatus.baseRefComparisonTargetKind &&
+		a.workspaceGitStatus.isEffectiveBaseRefRepositoryDefaultBranch ===
+			b.workspaceGitStatus.isEffectiveBaseRefRepositoryDefaultBranch &&
 		a.taskRetainedCommittedLineChangeSummary?.historyVersion ===
 			b.taskRetainedCommittedLineChangeSummary?.historyVersion &&
 		a.workspaceGitStatus.commitsAheadOfBaseRef === b.workspaceGitStatus.commitsAheadOfBaseRef &&
@@ -319,8 +323,8 @@ export function createWorkspaceMetadataMonitor(
 				entry.workspaceMetadataSnapshotAsOfLastRefresh ?? buildWorkspaceMetadataSnapshot(entry);
 			entry.homeGit = await loadHomeGitMetadata(entry);
 
-			// 每个刷新周期一个新的解析器：base tip 在周期内保持一致，且同 baseRef 的所有任务共享一次 rev-parse。
-			const resolveBaseRefTip = createBaseRefTipResolver(entry.workspacePath);
+			// 每个刷新周期一个新的解析器：有效 base 基准与 tip 在周期内保持一致，且同 baseRef 的所有任务共享一次解析。
+			const resolveEffectiveBaseRef = createEffectiveTaskBaseRefResolver(entry.workspacePath);
 			const tasksInProbeScope = resolveTrackedTasksInProbeScope(entry);
 			const nextTaskEntries = await Promise.all(
 				tasksInProbeScope.map(async (task) => {
@@ -330,7 +334,7 @@ export function createWorkspaceMetadataMonitor(
 						entry.workspacePath,
 						task,
 						current,
-						resolveBaseRefTip,
+						resolveEffectiveBaseRef,
 					);
 					return [task.taskId, next] as const;
 				}),

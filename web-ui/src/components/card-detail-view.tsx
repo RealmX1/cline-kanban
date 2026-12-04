@@ -1,6 +1,6 @@
-import type { DropResult } from "@hello-pangea/dnd";
 import { isRuntimeAgentSessionSummaryRenderedAsConversationPanel } from "@runtime-agent-catalog";
 import { resolveAgentSessionTransportForLaunch } from "@runtime-agent-session-transport-selection";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummary,
@@ -23,7 +23,7 @@ import {
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { useHotkeys } from "react-hotkeys-hook";
+import { AgentSystemPromptButton } from "@/components/agent-system-prompt-editor";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { showAppToast } from "@/components/app-toaster";
 import { DesktopSidebarVisibilityButton } from "@/components/desktop-sidebar-visibility-button";
@@ -34,7 +34,6 @@ import {
 import { AgentRaisedPendingUserDecisionPanel } from "@/components/detail-panels/agent-raised-pending-user-decision-panel";
 import { AgentSessionToolbarFocusedTaskProjectNarrowingButton } from "@/components/detail-panels/agent-session-toolbar-focused-task-project-narrowing-button";
 import { AgentTerminalPanel } from "@/components/detail-panels/agent-terminal-panel";
-import { ColumnContextPanel } from "@/components/detail-panels/column-context-panel";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { DeferredRestorationHarnessNotificationReleaseBanner } from "@/components/detail-panels/deferred-restoration-harness-notification-release-banner";
 import { type DiffLineComment, DiffViewerPanel } from "@/components/detail-panels/diff-viewer-panel";
@@ -44,6 +43,7 @@ import { PromptLibraryPanel } from "@/components/detail-panels/prompt-library-pa
 import { QueuedTaskPromptDeliveryQueuePanel } from "@/components/detail-panels/queued-task-prompt-delivery-queue-panel";
 import { ReadOnlyTaskConversationHistoryPanel } from "@/components/detail-panels/read-only-task-conversation-history-panel";
 import { TaskConversationSessionsPanel } from "@/components/detail-panels/task-conversation-sessions-panel";
+import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
 import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/task-editor-creation-progress-notice";
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
@@ -51,6 +51,7 @@ import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-re
 import { TaskSessionInformationActions } from "@/components/detail-panels/task-session-information-actions";
 import { TaskVisualizationArtifactsPanel } from "@/components/detail-panels/task-visualization-artifacts-panel";
 import { TaskWorkbench } from "@/components/detail-panels/task-workbench";
+import { ViewingSystemPanel } from "@/components/detail-panels/viewing-system-panel";
 import { WorkUnitRelationNeighborhoodPanel } from "@/components/detail-panels/work-unit-relation-neighborhood-panel";
 import { ExplorationThreadGraphPanel } from "@/components/exploration-thread-graph/exploration-thread-graph-panel";
 import { SessionFindingsSection } from "@/components/findings/session-findings-section";
@@ -60,6 +61,7 @@ import {
 	taskDetailAnchorKey,
 	VERIFICATION_ANCHOR_ATTR,
 } from "@/components/post-deploy-verification/verification-anchor-registry";
+import { TaskCardBodyVisualDensityProvider } from "@/components/task-card-body-visual-density-context";
 import { buildTaskCardBusinessProps } from "@/components/task-card-business-props";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -111,18 +113,17 @@ import type {
 	RuntimeWorkspaceChangesMode,
 } from "@/runtime/types";
 import { useRuntimeWorkspaceChanges } from "@/runtime/use-runtime-workspace-changes";
-import { projectTaskBoardDisplayGroups } from "@/state/task-board-display-groups";
 import { useTaskWorkspaceInfoValue, useTaskWorkspaceStateVersionValue } from "@/stores/workspace-metadata-store";
 import { describeTerminalDeliveryContention } from "@/terminal/terminal-delivery-contention-notice";
 import { stashTerminalInputBoxToPromptLibrary } from "@/terminal/terminal-input-box-stash-shortcut";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
 import { type BoardCard, type CardSelection, getTaskAutoReviewCancelButtonLabel } from "@/types";
-import { shouldIgnoreAdjacentTaskCardNavigationHotkey } from "@/utils/adjacent-task-card-navigation-hotkey-event";
 import {
 	type AgentInputShortcutInsertionFocusHandle,
 	shouldHandOffKeyboardFocusToAgentEntryNow,
 } from "@/utils/keyboard-focus-handoff-to-agent-entry";
 import { matchesMobileViewportNow } from "@/utils/mobile-viewport-breakpoint";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 import { useUnmount, useWindowEvent } from "@/utils/react-use";
 import { resolveTaskAgentSessionLaunchHistoryEvidence } from "@/utils/task-agent-session-launch-history-evidence";
 
@@ -327,7 +328,7 @@ function BottomTerminalSection({
 					onSummary={onSummary}
 					showSessionToolbar={false}
 					autoFocus
-					// 本区块只由 CardDetailView 渲染，而切卡热键 alt+↑/↓ 正是它注册的，故放行成立。
+					// 本区块只由 CardDetailView 渲染；Focus View 打开期间组合根注册切卡热键 alt+↑/↓，故放行成立。
 					isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView
 					onClose={onClose}
 					minimalHeaderTitle="Terminal"
@@ -506,12 +507,13 @@ function QueuedTaskPromptDeliveryCountBadge({
 }: {
 	indicator: QueuedTaskPromptDeliveryCountIndicator;
 }): React.ReactElement | null {
-	if (indicator.pendingCount === 0 && !indicator.hasFailedEntries) {
+	if (indicator.pendingCount === 0 && !indicator.hasFailedEntries && !indicator.hasUnconfirmedEntries) {
 		return null;
 	}
+	// 红色只给确定没送达的失败；「未确认送达」是可能已送达，转 warning 色，避免诱导重发。
 	const toneClass = indicator.hasFailedEntries
 		? "bg-status-red/20 text-status-red"
-		: indicator.hasEntriesAwaitingReconfirmationAfterRestart
+		: indicator.hasEntriesAwaitingReconfirmationAfterRestart || indicator.hasUnconfirmedEntries
 			? "bg-status-orange/20 text-status-orange"
 			: "bg-accent/20 text-accent";
 	return (
@@ -524,8 +526,10 @@ function QueuedTaskPromptDeliveryCountBadge({
 				indicator.hasEntriesAwaitingReconfirmationAfterRestart
 					? "Queued before Kanban restarted — check whether they are still needed"
 					: indicator.hasFailedEntries
-						? "A queued prompt failed to send"
-						: `${indicator.pendingCount} queued prompt${indicator.pendingCount === 1 ? "" : "s"}`
+						? "有消息确定未送达"
+						: indicator.hasUnconfirmedEntries
+							? "有消息未确认送达：请先在会话里查看，不要直接重发"
+							: `${indicator.pendingCount} queued prompt${indicator.pendingCount === 1 ? "" : "s"}`
 			}
 		>
 			{indicator.pendingCount > 0 ? indicator.pendingCount : "!"}
@@ -745,12 +749,7 @@ export function CardDetailView({
 	sessionSummary,
 	taskSessions,
 	onSessionSummary,
-	onCardSelect,
-	onTaskDragEnd,
-	onCreateTask,
 	onStartTask,
-	onRequestStartAllReadyBacklogTasks,
-	onClearTrash,
 	onEditTask,
 	onSaveTaskTitle,
 	onAgentCommitTask,
@@ -765,7 +764,6 @@ export function CardDetailView({
 	onRequestPinToTaskPinboard,
 	onUnpinFromTaskPinboard,
 	onSetTaskShelvingState,
-	onEditTaskPinboardPinReason,
 	agentCommitTaskLoadingById,
 	agentOpenPrTaskLoadingById,
 	moveToTrashLoadingById,
@@ -834,12 +832,7 @@ export function CardDetailView({
 	sessionSummary: RuntimeTaskSessionSummary | null;
 	taskSessions: Record<string, RuntimeTaskSessionSummary>;
 	onSessionSummary: (summary: RuntimeTaskSessionSummary) => void;
-	onCardSelect: (taskId: string) => void;
-	onTaskDragEnd: (result: DropResult) => void;
-	onCreateTask?: () => void;
 	onStartTask?: (taskId: string) => void;
-	onRequestStartAllReadyBacklogTasks?: () => void;
-	onClearTrash?: () => void;
 	onEditTask?: (card: BoardCard) => void;
 	onSaveTaskTitle?: (taskId: string, title: string) => void;
 	onAgentCommitTask?: (taskId: string) => void;
@@ -853,11 +846,10 @@ export function CardDetailView({
 	onStartFreshTaskSessionWithOriginalPrompt?: (taskId: string) => Promise<void>;
 	onDeleteTask?: (taskId: string) => void;
 	onCancelAutomaticTaskAction?: (taskId: string) => void;
-	// Task Pinboard：透传给左侧任务列表（含列表顶部的置顶板分段）。
+	// Task Pinboard：Focus View 主卡上的置顶 / 取消置顶与搁置。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
 	onSetTaskShelvingState?: (taskId: string, isShelved: boolean) => void;
-	onEditTaskPinboardPinReason?: (taskId: string) => void;
 	agentCommitTaskLoadingById?: Record<string, boolean>;
 	agentOpenPrTaskLoadingById?: Record<string, boolean>;
 	moveToTrashLoadingById?: Record<string, boolean>;
@@ -922,6 +914,8 @@ export function CardDetailView({
 	runtimeStreamSnapshotGeneration?: number;
 }): React.ReactElement {
 	const isMobile = useIsMobile();
+	// 统一任务视图的宿主（App 提供；单测里独立挂载时没有，左栏留空）。
+	const viewingSystemHost = useCrossProjectRecentlyActiveTaskSwitcherHostContext();
 	const foregroundView = useExpandedForegroundViewNavigation();
 	const foregroundBelongsToThisTask =
 		foregroundView?.ownerSurfaceId !== null &&
@@ -1179,10 +1173,13 @@ export function CardDetailView({
 
 	// In Progress no longer offers Move to Validation / Move to Done from the agent TUI — those
 	// shortcuts only make sense once a task is in Review (or, for Done, already in Validation).
+	// 搁置、迁移进行中与已迁出的卡不给移列入口。
+	const isMovementWithheldForSelectedCard =
+		!!selection.card.taskShelvingState?.isShelved ||
+		isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card);
 	const showMoveToTrashActions =
-		!selection.card.taskShelvingState?.isShelved &&
-		(selection.column.id === "review" || selection.column.id === "validation");
-	const showMoveToValidationActions = !selection.card.taskShelvingState?.isShelved && selection.column.id === "review";
+		!isMovementWithheldForSelectedCard && (selection.column.id === "review" || selection.column.id === "validation");
+	const showMoveToValidationActions = !isMovementWithheldForSelectedCard && selection.column.id === "review";
 	const isTaskTerminalEnabled =
 		selection.column.id === "in_progress" || selection.column.id === "review" || selection.column.id === "validation";
 	// 详情页分流回答的是「这个**既存**会话该渲染成什么面板」，所以兜底顺序是「运行时观测事实 → 用户意图」，
@@ -1299,49 +1296,6 @@ export function CardDetailView({
 		return runtimeFiles.map((file) => file.path);
 	}, [runtimeFiles]);
 
-	// 裸方向键留给 agent 输入入口；Option 组合在输入框里也生效。All Projects 的所有者常驻 App。
-	const isAllProjectsAdjacentTaskNavigationOwnedByApp =
-		useCrossProjectRecentlyActiveTaskSwitcherHostContext()?.isBoardScopeAllProjectsSelected === true;
-	const handleSelectAdjacentCard = useCallback(
-		(step: number) => {
-			const cards =
-				projectTaskBoardDisplayGroups(selection.allColumns).find(
-					(group) => group.id === (selection.card.taskShelvingState?.isShelved ? "shelved" : selection.column.id),
-				)?.cards ?? [];
-			const currentIndex = cards.findIndex((card) => card.id === selection.card.id);
-			if (currentIndex === -1) {
-				return;
-			}
-			const nextIndex = (currentIndex + step + cards.length) % cards.length;
-			const nextCard = cards[nextIndex];
-			if (nextCard) {
-				onCardSelect(nextCard.id);
-			}
-		},
-		[
-			onCardSelect,
-			selection.card.id,
-			selection.card.taskShelvingState?.isShelved,
-			selection.column.id,
-			selection.allColumns,
-		],
-	);
-
-	useHotkeys(
-		"alt+up",
-		() => {
-			handleSelectAdjacentCard(-1);
-		},
-		{
-			enabled: !isAllProjectsAdjacentTaskNavigationOwnedByApp,
-			enableOnFormTags: true,
-			enableOnContentEditable: true,
-			ignoreEventWhen: shouldIgnoreAdjacentTaskCardNavigationHotkey,
-			preventDefault: true,
-		},
-		[handleSelectAdjacentCard],
-	);
-
 	useWindowEvent(
 		"keydown",
 		useCallback(
@@ -1366,21 +1320,6 @@ export function CardDetailView({
 		),
 	);
 
-	useHotkeys(
-		"alt+down",
-		() => {
-			handleSelectAdjacentCard(1);
-		},
-		{
-			enabled: !isAllProjectsAdjacentTaskNavigationOwnedByApp,
-			enableOnFormTags: true,
-			enableOnContentEditable: true,
-			ignoreEventWhen: shouldIgnoreAdjacentTaskCardNavigationHotkey,
-			preventDefault: true,
-		},
-		[handleSelectAdjacentCard],
-	);
-
 	useEffect(() => {
 		// 默认不自动选中任何文件（即默认不展开、不渲染任何 diff）；
 		// 仅当此前选中的文件已不在当前改动列表中时，清空选中。
@@ -1402,8 +1341,7 @@ export function CardDetailView({
 	}, [currentProjectId, selection.card.id, selection.card.mainTaskConversationSessionId]);
 
 	// 选中新卡（或切到该卡的另一个子会话）后，键盘焦点应当自动落进该卡的 agent 输入入口，
-	// 否则焦点会滞留在卡壳 div（@hello-pangea/dnd 的 dragHandleProps 会注入 tabIndex=0）上，
-	// 用户接着敲的键就全都打进了全局热键而不是 agent。
+	// 否则焦点会滞留在左栏被点的那一行上，用户接着敲的键就全都打进了全局热键而不是 agent。
 	useEffect(() => {
 		if (!shouldHandOffKeyboardFocusToAgentEntryNow()) {
 			return;
@@ -1715,14 +1653,41 @@ export function CardDetailView({
 			showAppToast({ intent: "danger", message: error instanceof Error ? error.message : "文件下载失败，请重试。" });
 		}
 	};
+	const systemPromptDisabledReason = !currentProjectId
+		? "当前任务工作区不可用"
+		: looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId)
+			? "跨实例任务暂不支持配置系统提示词"
+			: !isMainTaskConversationSessionSelected
+				? "仅主会话支持查看与配置系统提示词"
+				: null;
+	const sessionIdentityKeySuffix = JSON.stringify([
+		currentProjectId,
+		selection.card.id,
+		selection.card.createdAt,
+		selectedTaskConversationSessionId,
+	]);
 	const sessionInformationActions = (
 		<>
 			{!isMobile ? (
-				<TaskMainSessionPlanDownloadButton
-					workspaceId={currentProjectId}
-					taskId={selection.card.id}
-					taskCreatedAtEpochMs={selection.card.createdAt}
-				/>
+				<>
+					<AgentSystemPromptButton
+						key={`system-prompt:${sessionIdentityKeySuffix}`}
+						workspaceId={currentProjectId}
+						agentId={effectiveTaskConversationSessionAgentId ?? null}
+						task={{
+							taskId: selection.card.id,
+							createdAt: selection.card.createdAt,
+							conversationSessionId: selectedTaskConversationSessionId,
+						}}
+						compact
+						disabledReason={systemPromptDisabledReason}
+					/>
+					<TaskMainSessionPlanDownloadButton
+						workspaceId={currentProjectId}
+						taskId={selection.card.id}
+						taskCreatedAtEpochMs={selection.card.createdAt}
+					/>
+				</>
 			) : null}
 			{boardScopeFocusedTaskProject && onNarrowToFocusedTaskProject ? (
 				<AgentSessionToolbarFocusedTaskProjectNarrowingButton
@@ -1732,12 +1697,7 @@ export function CardDetailView({
 				/>
 			) : null}
 			<TaskSessionInformationActions
-				key={JSON.stringify([
-					currentProjectId,
-					selection.card.id,
-					selection.card.createdAt,
-					selectedTaskConversationSessionId,
-				])}
+				key={`session-info:${sessionIdentityKeySuffix}`}
 				workspaceId={currentProjectId}
 				taskId={selection.card.id}
 				taskConversationSessionId={selectedTaskConversationSessionId}
@@ -1830,7 +1790,7 @@ export function CardDetailView({
 			terminalEnabled={isTaskTerminalEnabled}
 			isMouseWheelScrollInteractionEnabled={!taskLookupWorkbenchContent && (!isMobile || mobileTab === "chat")}
 			agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
-			// 切卡热键 alt+↑/↓ 由本视图注册，所以这个终端可以把它放行给 document。
+			// Focus View 打开期间组合根注册切卡热键 alt+↑/↓，所以这个终端可以把它放行给 document。
 			isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView
 			summary={activeTaskConversationSessionSummary}
 			onSummary={onSessionSummary}
@@ -1922,7 +1882,7 @@ export function CardDetailView({
 	const agentChatPanel = (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
 			{(isDoneTaskReadOnly || showAgentConversationChatPanel) && !isMobile ? (
-				<div className="flex h-8 shrink-0 items-center border-b border-border px-2">
+				<div className="flex h-8 min-w-0 shrink-0 items-center gap-1 border-b border-border px-2">
 					{sessionInformationActions}
 				</div>
 			) : null}
@@ -2033,8 +1993,38 @@ export function CardDetailView({
 								sessionInformationContent={
 									showAgentConversationChatPanel || isDoneTaskReadOnly ? sessionInformationActions : undefined
 								}
+								expandedSessionActionsContent={
+									<>
+										<AgentSystemPromptButton
+											key={`mobile-system-prompt:${sessionIdentityKeySuffix}`}
+											workspaceId={currentProjectId}
+											agentId={effectiveTaskConversationSessionAgentId ?? null}
+											task={{
+												taskId: selection.card.id,
+												createdAt: selection.card.createdAt,
+												conversationSessionId: selectedTaskConversationSessionId,
+											}}
+											compact
+											buttonClassName="h-11 w-11 shrink-0"
+											disabledReason={systemPromptDisabledReason}
+										/>
+										<TaskMainSessionPlanDownloadButton
+											workspaceId={currentProjectId}
+											taskId={selection.card.id}
+											taskCreatedAtEpochMs={selection.card.createdAt}
+											buttonClassName="h-11 w-11 shrink-0"
+										/>
+									</>
+								}
 								currentWorkPhaseGoalContent={
 									<AgentWorkProgress summary={activeTaskConversationSessionSummary} isProgressHistoryVisible />
+								}
+								taskCreationOriginContent={
+									<TaskCreationOriginSection
+										projectId={currentProjectId}
+										taskId={selection.card.id}
+										taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
+									/>
 								}
 								onBackToBoard={onBackToBoard}
 								navigationAndToolsControls={mobileControls}
@@ -2119,35 +2109,22 @@ export function CardDetailView({
 												: undefined,
 									}}
 								>
-									<ColumnContextPanel
-										sidebarVisibilityButton={taskListSidebarHideButton}
-										onOpenPermanentlyDeletedTaskHistory={onOpenPermanentlyDeletedTaskHistory}
-										selection={selection}
-										workspacePath={workspacePath}
-										resolveTaskWorkspaceAbsoluteDirectoryPath={resolveTaskWorkspaceAbsoluteDirectoryPath}
-										onCardSelect={onCardSelect}
-										taskSessions={taskSessions}
-										onTaskDragEnd={onTaskDragEnd}
-										onCreateTask={onCreateTask}
-										onStartTask={onStartTask}
-										onRequestStartAllReadyBacklogTasks={onRequestStartAllReadyBacklogTasks}
-										onClearTrash={onClearTrash}
-										onEditTask={onEditTask}
-										onSaveTaskTitle={onSaveTaskTitle}
-										onMoveToTrashTask={onMoveReviewCardToTrash}
-										onMoveToValidationTask={onMoveReviewCardToValidation}
-										onMoveToReviewTask={onMoveCardToReview}
-										onRestoreFromTrashTask={onRestoreTaskFromTrash}
-										onDeleteTask={onDeleteTask}
-										onRequestPinToTaskPinboard={onRequestPinToTaskPinboard}
-										onUnpinFromTaskPinboard={onUnpinFromTaskPinboard}
-										onSetTaskShelvingState={onSetTaskShelvingState}
-										onEditTaskPinboardPinReason={onEditTaskPinboardPinReason}
-										onCancelAutomaticTaskAction={onCancelAutomaticTaskAction}
-										moveToTrashLoadingById={moveToTrashLoadingById}
-										panelWidth="100%"
-										defaultAgentId={selectedAgentId}
-									/>
+									{viewingSystemHost?.viewingSystemModel ? (
+										// 左栏卡片渲染角色（精简行、rail 焦点行克隆、hover 展开卡）都在这棵子树里，一处提供紧凑密度即全覆盖。
+										<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
+											<div className="flex min-h-0 w-full flex-col overflow-hidden bg-surface-0">
+												<ViewingSystemPanel
+													sidebarVisibilityButton={taskListSidebarHideButton}
+													host={viewingSystemHost}
+													currentProjectTaskCards={
+														viewingSystemHost.currentProjectTaskCardsForRowExpansion ?? null
+													}
+													defaultAgentId={selectedAgentId}
+													onOpenPermanentlyDeletedTaskHistory={onOpenPermanentlyDeletedTaskHistory}
+												/>
+											</div>
+										</TaskCardBodyVisualDensityProvider>
+									) : null}
 								</div>
 								{!isMobile &&
 								!isFocusViewTaskListSidebarHidden &&
@@ -2468,7 +2445,8 @@ export function CardDetailView({
 												}
 												queueNotice={
 													queuedPromptCountIndicator.pendingCount > 0 ||
-													queuedPromptCountIndicator.hasFailedEntries ? (
+													queuedPromptCountIndicator.hasFailedEntries ||
+													queuedPromptCountIndicator.hasUnconfirmedEntries ? (
 														<span>
 															<QueuedTaskPromptDeliveryCountBadge
 																indicator={queuedPromptCountIndicator}

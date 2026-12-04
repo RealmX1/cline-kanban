@@ -5,7 +5,6 @@ import {
 	unpinTaskFromTaskPinboard,
 } from "@runtime-task-pinboard-pinning";
 import { describe, expect, it } from "vitest";
-import { collectTasksPinnedToTaskPinboard } from "@/state/task-pinboard-pinning";
 import type { BoardCard, BoardData } from "@/types";
 
 function createCard(id: string, overrides: Partial<BoardCard> = {}): BoardCard {
@@ -100,36 +99,5 @@ describe("task pinboard pinning", () => {
 	it("returns the same board reference when nothing changed", () => {
 		const board = createBoard();
 		expect(unpinTaskFromTaskPinboard(board, "review-task").board).toBe(board);
-	});
-
-	// 置顶板扁平列出、按置顶时间倒序：stage 已由分身上的标签表达，再分组会让「最近盯上的那个」下沉。
-	it("collects pinned tasks across stages sorted by most recently pinned first", () => {
-		let board = createBoard();
-		board = pinTaskToTaskPinboard(board, "backlog-task", { pinnedAt: 1_000 }).board;
-		board = pinTaskToTaskPinboard(board, "done-task", { pinnedAt: 3_000 }).board;
-		board = pinTaskToTaskPinboard(board, "review-task", { pinnedAt: 2_000 }).board;
-
-		const pinnedTasks = collectTasksPinnedToTaskPinboard(board);
-
-		expect(pinnedTasks.map((pinnedTask) => pinnedTask.card.id)).toEqual(["done-task", "review-task", "backlog-task"]);
-		// 分身上的 stage 标签直接用列自己的 title，所以 trash 列显示为 "Done"。
-		expect(pinnedTasks[0]?.columnId).toBe("trash");
-		expect(pinnedTasks[0]?.columnTitle).toBe("Done");
-		expect(pinnedTasks[2]?.columnId).toBe("backlog");
-	});
-
-	it("breaks ties on the pin timestamp by task id so the render order stays stable", () => {
-		let board = createBoard();
-		board = pinTaskToTaskPinboard(board, "review-task", { pinnedAt: 7_000 }).board;
-		board = pinTaskToTaskPinboard(board, "backlog-task", { pinnedAt: 7_000 }).board;
-
-		expect(collectTasksPinnedToTaskPinboard(board).map((pinnedTask) => pinnedTask.card.id)).toEqual([
-			"backlog-task",
-			"review-task",
-		]);
-	});
-
-	it("collects nothing on a board with no pinned tasks", () => {
-		expect(collectTasksPinnedToTaskPinboard(createBoard())).toEqual([]);
 	});
 });

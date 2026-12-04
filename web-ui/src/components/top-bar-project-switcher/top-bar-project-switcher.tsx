@@ -2,6 +2,7 @@ import * as RadixPopover from "@radix-ui/react-popover";
 import { Plus } from "lucide-react";
 import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { useKanbanInstanceDeviceLabels } from "@/components/kanban-instance-device-label";
 import { ProjectSwitcherBoardScopeAllProjectsPseudoRow } from "@/components/top-bar-project-switcher/project-switcher-board-scope-all-projects-pseudo-row";
 import { ProjectSwitcherColumnVisibilityMenu } from "@/components/top-bar-project-switcher/project-switcher-column-visibility-menu";
 import {
@@ -104,10 +105,15 @@ export function TopBarProjectSwitcher({
 				lastVisitedEpochMsByProjectId,
 				numericSlotGroupNumberByProjectId,
 				sortOrder: storedSortOrder,
+				currentProjectId,
 			}),
-		[lastVisitedEpochMsByProjectId, numericSlotGroupNumberByProjectId, projects, storedSortOrder],
+		[currentProjectId, lastVisitedEpochMsByProjectId, numericSlotGroupNumberByProjectId, projects, storedSortOrder],
 	);
-	const visibleRows = useMemo(() => filterProjectSwitcherRowsByQuery(orderedRows, query), [orderedRows, query]);
+	const { localKanbanInstanceDisplayName } = useKanbanInstanceDeviceLabels();
+	const visibleRows = useMemo(
+		() => filterProjectSwitcherRowsByQuery(orderedRows, query, localKanbanInstanceDisplayName),
+		[localKanbanInstanceDisplayName, orderedRows, query],
+	);
 	const isBoardScopeAllProjectsSelected = selectedBoardOrSingleProjectScope === "board_scope_all_projects";
 	// 伪行占键盘高亮索引的第 0 行；过滤词与它的标签对不上时隐藏，项目行的索引随之前移。
 	const normalizedQuery = query.trim().toLowerCase();

@@ -6,8 +6,8 @@ import { FocusViewCrossProjectTaskOpenInTransitShell } from "@/components/detail
 
 const viewport = vi.hoisted(() => ({ isMobile: false }));
 vi.mock("@/hooks/use-is-mobile", () => ({ useIsMobile: () => viewport.isMobile }));
-vi.mock("@/components/detail-panels/cross-project-recently-active-task-switcher-panel", () => ({
-	CrossProjectRecentlyActiveTaskSwitcherPanel: () => <div data-testid="mounted-transit-task-list" />,
+vi.mock("@/components/detail-panels/viewing-system-panel", () => ({
+	ViewingSystemPanel: () => <div data-testid="mounted-transit-task-list" />,
 }));
 const host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
 	projects: [],
@@ -63,4 +63,8 @@ it("手机过渡外壳不应用桌面左栏隐藏偏好", () => {
 	viewport.isMobile = true;
 	renderShell(true);
 	expect(container.querySelector('[data-testid="mounted-transit-task-list"]')!.parentElement!.style.display).toBe("");
+});
+it("打开同源组里另一台设备的卡：左栏仍是同一个统一任务视图面板（范围不变，不换成冻结列表）", () => {
+	renderShell(false);
+	expect(container.querySelectorAll('[data-testid="mounted-transit-task-list"]')).toHaveLength(1);
 });

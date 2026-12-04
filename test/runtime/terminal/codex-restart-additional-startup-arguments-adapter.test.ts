@@ -22,7 +22,7 @@ describe("Codex adapter 的单次重启参数优先级", () => {
 			args: [],
 			cwd: home.path,
 			prompt: "",
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			observedAgentNativeConversationSessionResumeAddressing: {
 				sourceAgentId: "codex",
 				sourceSessionId: "bound-id",
@@ -52,7 +52,7 @@ describe("Codex adapter 的单次重启参数优先级", () => {
 			args: [],
 			cwd: home.path,
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			taskAgentPermissionMode: "bypass_all_permission_prompts",
 			terminalAgentModelOverrideSettings: { agentId: "codex", modelId: "default-model" },
 			observedAgentNativeConversationSessionResumeAddressing: {

@@ -10,7 +10,6 @@ interface TaskCommentBeforeMoveIntoDoneRequest {
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs: number;
 	taskTitle: string;
-	insertAtIndexWithinDoneBoardColumn?: number;
 	closureRequestId: string;
 	openingRequestIdentity?: symbol;
 	expectedTaskUpdatedAtEpochMs: number;
@@ -30,7 +29,7 @@ export function useTaskCommentBeforeMoveIntoDone() {
 		setRequest(next);
 	}, []);
 	const open = useCallback(
-		(workspaceId: string, card: BoardCard, insertAtIndexWithinDoneBoardColumn?: number) => {
+		(workspaceId: string, card: BoardCard) => {
 			const existing = requestRef.current;
 			if (existing?.phase === "submitting") return;
 			const openingRequestIdentity = Symbol("task-closure-opening-request");
@@ -47,7 +46,6 @@ export function useTaskCommentBeforeMoveIntoDone() {
 				taskId: card.id,
 				expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
 				taskTitle: card.title,
-				insertAtIndexWithinDoneBoardColumn,
 				closureRequestId: createRandomUuidV4WithInsecureContextFallback(),
 				openingRequestIdentity,
 				expectedTaskUpdatedAtEpochMs: card.updatedAt,
@@ -80,7 +78,6 @@ export function useTaskCommentBeforeMoveIntoDone() {
 				taskCommentEntryId,
 				commentText: trimmed,
 				closure,
-				insertAtIndexWithinDoneBoardColumn: current.insertAtIndexWithinDoneBoardColumn,
 			};
 		},
 		[replaceRequest],

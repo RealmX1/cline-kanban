@@ -6,7 +6,7 @@ import { FOCUS_VIEW_TASK_GROUP_HEADER_HEIGHT_PX } from "@/components/task-group-
  * 这些常量描述的是**渲染出来的 rail 条目盒子**，同时被三方消费，任何一方漂移都会造成遮挡类 bug：
  * - 渲染方 `stage-header-rails.tsx`（条目卡头槽高、外框、条目间距）；
  * - 分类方 `use-stage-header-pin-layout.ts`（前/后向 pass 的堆叠偏移阈值）；
- * - 滚动方 `use-focus-view-stage-section-expansion.ts`（跳到某 stage、从顶 rail 折叠某 stage 后的落点）。
+ * - 滚动方 `use-focus-view-group-section-navigation.ts`（跳到某 stage、从顶 rail 折叠某 stage 后的落点）。
  *
  * 故独立成模块而非从 hook 导出——让渲染方 import 一个 hook 模块会倒置依赖。
  */
@@ -511,7 +511,9 @@ export interface StageJumpScrollTopInput extends StageJumpTargetRailGeometryInpu
 export function computeScrollTopForJumpingToStageBelowTopRail(input: StageJumpScrollTopInput): number {
 	const topRailHeightAboveTarget = computeTopRailHeightAboveStageJumpTarget(input);
 	const scrollDelta = input.targetSectionViewportTop - input.scrollRootViewportTop - topRailHeightAboveTarget;
-	return Math.max(0, input.currentScrollTop + scrollDelta);
+	// 向下取整：分段上沿常落在小数像素上，而浏览器会把 `scrollTop` 吸附到设备像素。向上吸附会让目标上沿越过
+	// 钉顶阈值，目标自己的卡头随之进入不透明 rail、盖住首行；向下取整只会在 rail 之下多留不足 1px。
+	return Math.max(0, Math.floor(input.currentScrollTop + scrollDelta));
 }
 
 export interface ScrollTopAfterCollapsingStageFromTopRailInput {

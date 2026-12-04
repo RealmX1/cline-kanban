@@ -216,6 +216,8 @@ export const taskMainSessionHandoverRecordSchema = z.object({
 	// 在产生任何投递副作用之前持久化；崩溃后的不确定投递不自动重放。
 	reportDeliveryStartedAt: z.number().nullable(),
 	reportDeliveryAttempt: z.number().int().nonnegative().default(0),
+	// 固定已核验的首发进程事实，原始输入的接受回执仍由原启动操作补查。
+	verifiedBacklogLaunchOperationId: z.string().uuid().optional(),
 	targetSessionStartupCompletedAt: z.number().optional(),
 	recoveryReceipts: z.array(taskMainSessionHandoverRecoveryReceiptReferenceSchema).optional(),
 	nativeForkPreparationReceiptPath: z.string().optional(),

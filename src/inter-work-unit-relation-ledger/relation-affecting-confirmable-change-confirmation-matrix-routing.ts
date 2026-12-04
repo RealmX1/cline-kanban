@@ -9,9 +9,9 @@ import {
 	type RelationAffectingConfirmableChangeUserFacingPresentationChannel,
 } from "../core/inter-work-unit-relation-assertion-lifecycle-event-contract";
 
-// dd2db 阶段 2：可确认变更的路由——唯一授权源是 §R3 Y-CONF-13 矩阵（M1–M28，M14 已删）与 Y-CONF-8 的撤销权表，
+// dd2db 阶段 2：可确认变更的路由——唯一授权源是 §R3 Y-CONF-13 矩阵（M1–M28，M14 已删；ad16b 加 M29）与 Y-CONF-8 的撤销权表，
 // 加 d-confirm §5.1 的 R-multi-row-match / R-select / R-upgrade / R-weaken / R-S6-always-allowed。纯函数，不读账本。
-// 全表一次写好；本 runtime 实际开放的行与策略单独列出（2.1：M1 与撤销权表；只有 S1），其余明确拒绝，绝不悄悄降级。
+// 全表一次写好；本 runtime 实际开放的行与策略单独列出（2.1：M1 与撤销权表；ad16b：M29；只有 S1），其余明确拒绝，绝不悄悄降级。
 
 const S1: RelationAffectingConfirmableChangeConfirmationStrategy = "applied_immediately_without_user_review";
 const S2: RelationAffectingConfirmableChangeConfirmationStrategy =
@@ -291,6 +291,18 @@ export const CONFIRMATION_MATRIX_ROWS_BY_ROW_ID: Record<string, ConfirmationAuth
 			automaticallyDerivedRiskLabelsWhenWeakerThanDefault: [],
 			introducedInDd2dbPhase: "2/4a",
 		}),
+		// ad16b M9：跨实例认领。来源实例上已经生效的参照断言，两端都认领到本机后随认领重建。决策在来源上已经做过，
+		// 这里不重新确认；只由认领服务的导入路径命中（agent 的 CLI 断言只会命中 M1 / M2）。
+		defineConfirmationAuthorityRow({
+			confirmationAuthorityRowId: "M29",
+			relationAffectingConfirmableChangeKind: CREATION,
+			confirmationAuthorityRowContentSummary:
+				"reference assertion already effective on the source Kanban instance, imported when both endpoints were claimed to this instance",
+			allowedConfirmationStrategies: S1_THROUGH_S6,
+			defaultConfirmationStrategy: S1,
+			automaticallyDerivedRiskLabelsWhenWeakerThanDefault: [],
+			introducedInDd2dbPhase: "ad16b-M9",
+		}),
 	].map((row) => [row.confirmationAuthorityRowId, row]),
 );
 
@@ -335,6 +347,7 @@ export const RELATION_ASSERTION_REVOCATION_AUTHORITY_ROWS_BY_ROW_ID: Record<stri
 // 本 runtime 实际开放写入的行与策略。其余行的写入动词还不存在；其余策略选了就明确拒绝（不降级）。
 const CONFIRMATION_AUTHORITY_ROW_IDS_OPENED_FOR_WRITES_IN_THIS_RUNTIME = new Set([
 	"M1",
+	"M29",
 	...Object.keys(RELATION_ASSERTION_REVOCATION_AUTHORITY_ROWS_BY_ROW_ID),
 ]);
 const CONFIRMATION_STRATEGIES_AVAILABLE_IN_THIS_RUNTIME =
@@ -521,6 +534,11 @@ export function classifyReferenceRelationAssertionIntoConfirmationMatrixRows(inp
 	proposerIsOneOfTheRelationEndpoints: boolean;
 }): string[] {
 	return [input.proposerIsOneOfTheRelationEndpoints ? "M1" : "M2"];
+}
+
+// 跨实例认领导入（M29）：只有认领服务的导入路径调用。
+export function classifyPeerInstanceClaimImportOfSourceEffectiveAssertionIntoConfirmationMatrixRows(): string[] {
+	return ["M29"];
 }
 
 // 撤销参照断言（Y-CONF-8）：参照只是上下文，撤销它「只减少自动动作或风险」，按撤销方是否原断言方分行；

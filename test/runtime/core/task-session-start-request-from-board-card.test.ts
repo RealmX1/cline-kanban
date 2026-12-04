@@ -82,12 +82,12 @@ describe("buildTaskSessionStartRequestFromBoardCard", () => {
 
 	it("从 Done 恢复：不重投 prompt / 附图、不带开局的 startInPlanMode，但权限档位照带", () => {
 		const request = buildTaskSessionStartRequestFromBoardCard(createFullyPopulatedBoardCard(), {
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "reopen_task_from_done" as const },
 		});
 
 		expect(request).toMatchObject({
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "reopen_task_from_done" as const },
 			taskAgentPermissionMode: "ask_for_every_tool_use",
 			taskConversationMode: "exploratory",
 		});

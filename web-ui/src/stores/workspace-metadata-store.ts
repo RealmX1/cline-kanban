@@ -73,6 +73,13 @@ export function toTaskWorkspaceSnapshot(metadata: RuntimeTaskWorkspaceMetadata):
 		baseCommit: metadata.baseCommit,
 		commitsAheadOfBaseRef: metadata.commitsAheadOfBaseRef,
 		commitsBehindBaseRef: metadata.commitsBehindBaseRef,
+		effectiveBaseRef:
+			metadata.workspaceGitStatus.baseRefComparisonTargetKind !== undefined
+				? metadata.workspaceGitStatus.baseRef
+				: undefined,
+		declaredBaseRef: metadata.workspaceGitStatus.declaredBaseRef,
+		baseRefComparisonTargetKind: metadata.workspaceGitStatus.baseRefComparisonTargetKind,
+		isEffectiveBaseRefRepositoryDefaultBranch: metadata.workspaceGitStatus.isEffectiveBaseRefRepositoryDefaultBranch,
 		taskCommitsIntegratedIntoBaseRef: metadata.workspaceGitStatus.taskCommitsIntegratedIntoBaseRef,
 		taskCommitIntegrationTrackingStatus: metadata.workspaceGitStatus.taskCommitIntegrationTrackingStatus,
 		taskCommitCoverageInCurrentDeployment: metadata.taskCommitCoverageInCurrentDeployment,
@@ -161,6 +168,10 @@ export function areTaskWorkspaceSnapshotsEqual(
 			b.taskRetainedCommittedLineChangeSummary?.historyVersion &&
 		a.commitsAheadOfBaseRef === b.commitsAheadOfBaseRef &&
 		a.commitsBehindBaseRef === b.commitsBehindBaseRef &&
+		a.effectiveBaseRef === b.effectiveBaseRef &&
+		a.declaredBaseRef === b.declaredBaseRef &&
+		a.baseRefComparisonTargetKind === b.baseRefComparisonTargetKind &&
+		a.isEffectiveBaseRefRepositoryDefaultBranch === b.isEffectiveBaseRefRepositoryDefaultBranch &&
 		a.taskCommitsIntegratedIntoBaseRef === b.taskCommitsIntegratedIntoBaseRef &&
 		a.taskCommitIntegrationTrackingStatus === b.taskCommitIntegrationTrackingStatus &&
 		a.taskCommitCoverageInCurrentDeployment?.coverageVersion ===

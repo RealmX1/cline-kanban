@@ -5,7 +5,11 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { withRunningCodexAppServerControlSocketConnection } from "../codex-native-session-protocol/codex-app-server-request-connection";
-import { appendDiagnosticEventToRotatingJsonlJournal } from "../diagnostics/rotating-jsonl-diagnostic-event-journal";
+import {
+	appendDiagnosticEventToRotatingJsonlJournal,
+	waitForPendingDiagnosticEventJournalWrites,
+} from "../diagnostics/rotating-jsonl-diagnostic-event-journal";
+import { readAppServerStderrLogTail } from "./codex-app-server-stderr-log-tail";
 import {
 	codexNativeSessionControlHostLaunchSpecificationSchema,
 	removeOwnedCodexNativeSessionControlHostDirectories,
@@ -78,8 +82,11 @@ async function runOwnedCodexNativeSessionControlHost() {
 	});
 	const children: { child: ChildProcess; exited: Promise<OwnedChildExit> }[] = [];
 	let logFile: Awaited<ReturnType<typeof open>> | undefined;
+	const appServerLogPath = join(specification.ownedLaunchDirectory.path, "app-server.stderr.log");
+	let hostFailure: unknown;
+	let observedAppServerExit: OwnedChildExit | null = null;
 	try {
-		logFile = await open(join(specification.ownedLaunchDirectory.path, "app-server.stderr.log"), "wx", 0o600);
+		logFile = await open(appServerLogPath, "wx", 0o600);
 		const server = spawn(
 			specification.codexBinary,
 			[
@@ -94,6 +101,9 @@ async function runOwnedCodexNativeSessionControlHost() {
 			},
 		);
 		const serverExit = observeOwnedChildExit(server);
+		void serverExit.then((exit) => {
+			observedAppServerExit ??= exit;
+		});
 		children.push({ child: server, exited: serverExit });
 		await Promise.race([
 			waitUntilUnixSocketAcceptsConnections(specification.endpoint.socketPath, cancellation.signal),
@@ -162,10 +172,36 @@ async function runOwnedCodexNativeSessionControlHost() {
 		} else {
 			await runTui(specification.codexTuiArguments);
 		}
+	} catch (error) {
+		hostFailure = error;
+		throw error;
 	} finally {
 		cancellation.abort();
+		// 这一刻之前 app-server 已经自己退出，或 TUI 非零退出、宿主抛错（不含收到停止信号）：都算异常收场。
+		const appServerExitBeforeTeardown = observedAppServerExit as OwnedChildExit | null;
+		const abnormalOutcome =
+			terminationExitCode === null &&
+			(hostFailure !== undefined || appServerExitBeforeTeardown !== null || (process.exitCode ?? 0) !== 0);
+		// 尾部读取排在停止子进程之前：异常收场时 app-server 多半已经自己退出，读 20 KiB 只是一次小 I/O；
+		// 放到停止之后就得等慢子进程，而目录删除不能等（见下）。代价是停止过程中 app-server 新写的几行不在尾部里。
+		const appServerStderrTail = abnormalOutcome ? await readAppServerStderrLogTail(appServerLogPath) : null;
 		// 先同时停止所有子进程并撤销本代端点，不能等慢子进程耗尽外层强杀窗口后才删除目录。
 		const stoppedChildren = Promise.all(children.map(({ child, exited }) => stopOwnedChild(child, exited)));
+		if (appServerStderrTail) {
+			appendDiagnosticEventToRotatingJsonlJournal("codex-app-server-abnormal-exit-stderr-tail", {
+				...specification.endpoint,
+				hostFailureMessage:
+					hostFailure === undefined
+						? null
+						: hostFailure instanceof Error
+							? hostFailure.message
+							: String(hostFailure),
+				appServerExitCode: appServerExitBeforeTeardown?.code ?? null,
+				appServerSpawnErrorMessage: appServerExitBeforeTeardown?.error?.message ?? null,
+				hostProcessExitCode: process.exitCode ?? null,
+				...appServerStderrTail,
+			});
+		}
 		try {
 			await removeOwnedCodexNativeSessionControlHostDirectories([
 				specification.ownedSocketDirectory,
@@ -177,6 +213,7 @@ async function runOwnedCodexNativeSessionControlHost() {
 		}
 		for (const [index, signal] of signals.entries()) process.off(signal, listeners[index]);
 		if (terminationExitCode !== null) process.exitCode = terminationExitCode;
+		await waitForPendingDiagnosticEventJournalWrites();
 	}
 }
 

@@ -332,14 +332,18 @@ describe("Codex 模型容量不足后的会话交棒", () => {
 	});
 
 	it("恢复会话的历史重播不触发错误交棒", async () => {
-		const { manager, session, taskId } = await startSession({ resumeFromTrash: true });
+		const { manager, session, taskId } = await startSession({
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		session.output(`${CAPACITY_ERROR}\n`);
 		await flushOutputAnalysis();
 		expect(manager.getSummary(taskId)?.reviewReason).not.toBe("error");
 	});
 
 	it("历史批次在用户输入解除恢复守卫后才 flush 也不当成新错误", async () => {
-		const { manager, session, taskId } = await startSession({ resumeFromTrash: true });
+		const { manager, session, taskId } = await startSession({
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		session.output(`${CAPACITY_ERROR}\n`);
 		manager.writeInput(taskId, Buffer.from("编辑草稿"));
 		await flushOutputAnalysis();

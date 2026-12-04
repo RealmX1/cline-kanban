@@ -47,6 +47,21 @@ const ORPHAN_BACKGROUND_SHELL_COMMAND_NOTIFICATION_CARRYING_PREVIOUS_INCARNATION
 	"</task-notification>",
 ].join("\n");
 
+// 【该拦】Claude Code 2.1.333 的后台 shell 遗留通知（2026-12-01 隔离实测，逐字抄自探针转录）：措辞改为
+// 「didn't finish before the previous session ended」，「No completion record …」挪进了 <note>。
+// 同版本实测中这类通知只写入转录、不经 UserPromptSubmit；判据仍须认得它，以防将来改走提交路径。
+const ORPHAN_BACKGROUND_SHELL_COMMAND_NOTIFICATION_IN_CLAUDE_CODE_2_1_333_WORDING = [
+	"<task-notification>",
+	"<task-id>b4mfi2d73</task-id>",
+	"<tool-use-id>toolu_01UNc8r1A2MS1Kz4DuWsrPhH</tool-use-id>",
+	"<status>stopped</status>",
+	"<summary>Background shell command didn't finish before the previous session ended</summary>",
+	"<note>No completion record was found for it in the previous session. It may have been stopped (via the UI, Monitor",
+	"timeout, or agent teardown — these leave no transcript marker), or it may have been running when the previous Claude",
+	"Code process exited. Check the output file for partial results before assuming it completed.</note>",
+	"</task-notification>",
+].join("\n");
+
 // 【该放】本活体自己 dispatch 的子 agent 完成通知。
 const LIVE_SUBAGENT_COMPLETION_NOTIFICATION = [
 	"<task-notification>",
@@ -88,6 +103,14 @@ describe("isTaskNotificationOrphanedByPreviousAgentSessionIncarnation", () => {
 		expect(
 			isTaskNotificationOrphanedByPreviousAgentSessionIncarnation(
 				ORPHAN_BACKGROUND_SHELL_COMMAND_NOTIFICATION_CARRYING_PREVIOUS_INCARNATION_TOOL_USE_ID,
+			),
+		).toBe(true);
+	});
+
+	it("拦下 2.1.333 措辞的后台 shell 遗留通知：summary 写的是 before the previous session ended", () => {
+		expect(
+			isTaskNotificationOrphanedByPreviousAgentSessionIncarnation(
+				ORPHAN_BACKGROUND_SHELL_COMMAND_NOTIFICATION_IN_CLAUDE_CODE_2_1_333_WORDING,
 			),
 		).toBe(true);
 	});

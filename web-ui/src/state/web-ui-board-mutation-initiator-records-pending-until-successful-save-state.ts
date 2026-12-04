@@ -236,24 +236,6 @@ export function recordWebUiBoardMutationInitiatorForTaskCardsChangedBetweenBoard
 	}
 }
 
-// 包一层 setBoard updater：updater 真改了 board 才按前后差登记，no-op 不留登记。
-export function withWebUiBoardMutationInitiatorRecordedForChangedTaskCards(
-	boardMutationInitiator: WebUiBoardMutationInitiator | null,
-	boardUpdater: (currentBoard: BoardData) => BoardData,
-): (currentBoard: BoardData) => BoardData {
-	return (currentBoard) => {
-		const nextBoard = boardUpdater(currentBoard);
-		if (nextBoard !== currentBoard) {
-			recordWebUiBoardMutationInitiatorForTaskCardsChangedBetweenBoards({
-				boardBeforeMutation: currentBoard,
-				boardAfterMutation: nextBoard,
-				boardMutationInitiator,
-			});
-		}
-		return nextBoard;
-	};
-}
-
 export function readPendingWebUiBoardMutationInitiatorForTaskCardAspect(
 	taskId: string,
 	boardMutationAspectOfTaskCard: WebUiBoardMutationAspectOfTaskCard,

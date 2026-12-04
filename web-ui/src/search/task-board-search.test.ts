@@ -77,6 +77,43 @@ function createManualResult(
 }
 
 describe("task board search", () => {
+	it("已迁到另一台实例的墓碑卡不进普通搜索，迁出进行中的卡照常进（回归样本 d7ca0）", () => {
+		const releasing = (phase: "frozen" | "released") => ({
+			role: "releasing_to_peer_instance" as const,
+			claimId: "22222222-2222-4222-8222-222222222222",
+			claimingPeerInstance: { persistentKanbanInstanceId: "wsbinstance0", displayName: "ws-b", grantId: "g" },
+			phase,
+			busyStrategy: "wait_until_ready" as const,
+			requestedAtEpochMs: 1,
+			lastChangedAtEpochMs: 2,
+		});
+		const card = (id: string, phase: "frozen" | "released") => ({
+			id,
+			title: id,
+			prompt: id,
+			startInPlanMode: false,
+			baseRef: "main",
+			createdAt: 1,
+			updatedAt: 1,
+			taskPeerInstanceOwnershipTransfer: releasing(phase),
+		});
+		const documents = buildTaskBoardSearchDocuments(
+			{ columns: [{ id: "review", title: "Review", cards: [card("d7ca0", "released"), card("frzn1", "frozen")] }] },
+			PROJECT_CONTEXT,
+		);
+		expect(documents.map((document) => document.taskId)).toEqual(["frzn1"]);
+		// 同源合成看板上已有接续卡的来源卡（字段还不是已迁出）同样不进普通搜索。
+		expect(
+			buildTaskBoardSearchDocuments(
+				{ columns: [{ id: "review", title: "Review", cards: [card("frzn1", "frozen")] }] },
+				{
+					...PROJECT_CONTEXT,
+					taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance: new Set([`${PROJECT_CONTEXT.projectId}:frzn1:1`]),
+				},
+			),
+		).toEqual([]);
+	});
+
 	it("builds one combined search subject per task, carrying project identity and lowercase fields", () => {
 		const documents = buildTaskBoardSearchDocuments(createBoard(), PROJECT_CONTEXT);
 

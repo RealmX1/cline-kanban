@@ -46,6 +46,15 @@ export interface CreateTerminalWebSocketBridgeRequest {
 }
 
 export interface TerminalWebSocketBridge {
+	// 跨实例统一看板：对端入口已经完成鉴权与权限判定的终端升级请求，从这里接进同一套终端流。
+	// 调用方必须自己完成鉴权；这里不做 Host / Origin / 口令检查（那些只属于浏览器主端口）。
+	// clientIdPrefix 让来访实例的终端观看者与所属实例自己的观看者互不顶替。
+	acceptAuthenticatedUpgradeFromPeerKanbanInstanceIngress: (
+		request: IncomingMessage,
+		socket: Socket,
+		head: Buffer,
+		options: { clientIdPrefix: string },
+	) => void;
 	// 计划内 handover：以 1012（Service Restart）关闭全部终端连接，浏览器据此提示「正在热重启」并立即开始重连。
 	closeBrowserConnectionsBecauseRuntimeIsRestarting: () => void;
 	close: () => Promise<void>;
@@ -643,10 +652,48 @@ export function createTerminalWebSocketBridge({
 		};
 	};
 
+	// 鉴权之后的公共部分：按 URL 找到任务的终端并接上对应的 io / control 流。
+	const acceptAuthenticatedTerminalUpgrade = (
+		request: IncomingMessage,
+		socket: Socket,
+		head: Buffer,
+		url: URL,
+		clientIdPrefix = "",
+	): void => {
+		const isIoRequest = isTerminalIoWebSocketPath(url.pathname);
+		const isControlRequest = isTerminalControlWebSocketPath(url.pathname);
+		const taskId = url.searchParams.get("taskId")?.trim();
+		const workspaceId = url.searchParams.get("workspaceId")?.trim();
+		if ((!isIoRequest && !isControlRequest) || !taskId || !workspaceId) {
+			socket.destroy();
+			return;
+		}
+		const terminalManager = resolveTerminalManager(workspaceId);
+		if (!terminalManager) {
+			socket.destroy();
+			return;
+		}
+		const targetServer = isIoRequest ? ioServer : controlServer;
+		const clientId = `${clientIdPrefix}${getTerminalClientId(url)}`;
+		targetServer.handleUpgrade(request, socket, head, (ws: WebSocket) => {
+			targetServer.emit("connection", ws, {
+				taskId,
+				workspaceId,
+				clientId,
+				terminalManager,
+				chunkedRestoreSupported: url.searchParams.get("restoreProtocolVersion") === "2",
+			});
+		});
+	};
+
 	server.on("upgrade", (request, socket, head) => {
 		try {
 			(socket as Socket).setNoDelay(true);
 			const upgradeRequest = request as UpgradeRequest;
+			// 已被更早的监听接走（例如聚合方把远端项目的终端转给所属实例）：不再处理，更不能当成未知项目断开它。
+			if (upgradeRequest.__kanbanUpgradeHandled) {
+				return;
+			}
 			const url = new URL(request.url ?? "/", getKanbanRuntimeOrigin());
 			const pathname = url.pathname;
 			const isIoRequest = isTerminalIoWebSocketPath(pathname);
@@ -665,30 +712,7 @@ export function createTerminalWebSocketBridge({
 			}
 			// ── End passcode gate ─────────────────────────────────────────────
 			upgradeRequest.__kanbanUpgradeHandled = true;
-
-			const taskId = url.searchParams.get("taskId")?.trim();
-			const workspaceId = url.searchParams.get("workspaceId")?.trim();
-			if (!taskId || !workspaceId) {
-				socket.destroy();
-				return;
-			}
-			const terminalManager = resolveTerminalManager(workspaceId);
-			if (!terminalManager) {
-				socket.destroy();
-				return;
-			}
-
-			const targetServer = isIoRequest ? ioServer : controlServer;
-			const clientId = getTerminalClientId(url);
-			targetServer.handleUpgrade(request, socket, head, (ws: WebSocket) => {
-				targetServer.emit("connection", ws, {
-					taskId,
-					workspaceId,
-					clientId,
-					terminalManager,
-					chunkedRestoreSupported: url.searchParams.get("restoreProtocolVersion") === "2",
-				});
-			});
+			acceptAuthenticatedTerminalUpgrade(request, socket as Socket, head, url);
 		} catch {
 			socket.destroy();
 		}
@@ -1027,6 +1051,23 @@ export function createTerminalWebSocketBridge({
 	});
 
 	return {
+		acceptAuthenticatedUpgradeFromPeerKanbanInstanceIngress: (request, socket, head, options) => {
+			try {
+				socket.setNoDelay(true);
+				// 入口 server 的连接不经主 server 的 connection 事件，这里补登记，关停时一并断开。
+				activeSockets.add(socket);
+				socket.once("close", () => activeSockets.delete(socket));
+				acceptAuthenticatedTerminalUpgrade(
+					request,
+					socket,
+					head,
+					new URL(request.url ?? "/", "http://peer-kanban-instance-ingress"),
+					options.clientIdPrefix,
+				);
+			} catch {
+				socket.destroy();
+			}
+		},
 		closeBrowserConnectionsBecauseRuntimeIsRestarting: () => {
 			for (const client of [...ioServer.clients, ...controlServer.clients]) {
 				try {

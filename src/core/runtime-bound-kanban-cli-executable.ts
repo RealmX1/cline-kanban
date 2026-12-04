@@ -46,8 +46,10 @@ function bindRuntimeNodeModuleArguments(nodeExecutablePath: string, nodeArgument
 	const resolutionArguments: string[] = [];
 	for (let index = 0; index < nodeArguments.length; index++) {
 		const argument = nodeArguments[index];
+		if (argument === undefined) continue;
 		if (argument === "--conditions" || argument === "-C") {
-			resolutionArguments.push(argument, nodeArguments[++index]);
+			const value = nodeArguments[++index];
+			if (value !== undefined) resolutionArguments.push(argument, value);
 		} else if (
 			argument.startsWith("--conditions=") ||
 			argument.startsWith("-C") ||

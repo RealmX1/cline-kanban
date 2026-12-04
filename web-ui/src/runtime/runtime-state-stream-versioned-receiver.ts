@@ -1,4 +1,5 @@
 import {
+	runtimeStateStreamVersionConfirmationMessageSchema,
 	runtimeStateStreamVersionedDeltaMessageSchema,
 	runtimeStateStreamVersionedSnapshotMessageSchema,
 } from "@runtime-contract";
@@ -9,6 +10,16 @@ import type {
 	RuntimeStateStreamSnapshotMessage,
 } from "@/runtime/types";
 
+export const SNAPSHOT_RECOVERY_INTERVAL_MS = 5000;
+export const MAX_SNAPSHOT_RECOVERY_ATTEMPTS = 3;
+const INITIAL_SNAPSHOT_MISSING = "initial_snapshot_missing";
+
+function snapshotHasWorkspaceStateIfAvailable(snapshot: RuntimeStateStreamSnapshotMessage): boolean {
+	if (snapshot.currentProjectId === null || snapshot.workspaceState !== null) return true;
+	const project = snapshot.projects.find((project) => project?.id === snapshot.currentProjectId);
+	return project?.availability?.status === "unavailable";
+}
+
 export class RuntimeStateStreamVersionedReceiver {
 	private baseline: RuntimeStateStreamSnapshotMessage | null = null;
 	private hasReceivedLegacySnapshot = false;
@@ -17,12 +28,27 @@ export class RuntimeStateStreamVersionedReceiver {
 	private recoveryAttemptCount = 0;
 	private recoverySourceFingerprint: string | null = null;
 	private recoveryPending = false;
+	private initialSnapshotSourceVersion: string | null = null;
 	private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+	private initialSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(
 		private readonly send: (message: RuntimeStateStreamClientMessage) => void,
-		private readonly reportError: (message: string) => void,
-	) {}
+		private readonly reportError: (message: string, isRecoveringInitialSnapshot?: boolean) => void,
+		private readonly reportInitialSnapshotRecoveryExhausted?: () => void,
+		interruptedInitialSnapshotAttempts = 0,
+	) {
+		this.recoveryAttemptCount = interruptedInitialSnapshotAttempts;
+		if (interruptedInitialSnapshotAttempts > 0) this.recoverySourceFingerprint = INITIAL_SNAPSHOT_MISSING;
+	}
+
+	get initialSnapshotRecoveryAttempts(): number {
+		return this.hasReceivedInitialSnapshot ? 0 : this.recoveryAttemptCount;
+	}
+
+	private get hasReceivedInitialSnapshot(): boolean {
+		return this.baseline !== null || this.hasReceivedLegacySnapshot;
+	}
 
 	get hasVersionedBaseline(): boolean {
 		return this.runtimeGenerationId !== null;
@@ -38,35 +64,58 @@ export class RuntimeStateStreamVersionedReceiver {
 	}
 
 	dispose(): void {
-		if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+		this.clearInitialSnapshotTimer();
+		if (this.recoveryTimer !== null) clearTimeout(this.recoveryTimer);
 		this.recoveryTimer = null;
 	}
 
+	waitForInitialSnapshot(): void {
+		if (this.hasReceivedInitialSnapshot || this.recoveryPending || this.initialSnapshotTimer !== null) return;
+		this.initialSnapshotTimer = setTimeout(() => this.recoverMissingInitialSnapshot(), SNAPSHOT_RECOVERY_INTERVAL_MS);
+	}
+
+	private clearInitialSnapshotTimer(): void {
+		if (this.initialSnapshotTimer !== null) clearTimeout(this.initialSnapshotTimer);
+		this.initialSnapshotTimer = null;
+	}
+
 	recoverMissingInitialSnapshot(): void {
-		if (!this.baseline && !this.hasReceivedLegacySnapshot)
-			this.recover(this.recoverySourceFingerprint ?? "initial_snapshot_missing");
+		if (!this.hasReceivedInitialSnapshot) this.recover(INITIAL_SNAPSHOT_MISSING);
 	}
 
 	private recover(fingerprint: string): void {
+		if (!this.hasReceivedInitialSnapshot) {
+			this.clearInitialSnapshotTimer();
+			fingerprint = INITIAL_SNAPSHOT_MISSING;
+		}
 		if (this.recoverySourceFingerprint !== fingerprint) {
 			this.recoveryAttemptCount = 0;
 			this.recoverySourceFingerprint = fingerprint;
 		}
 		if (this.recoveryPending) return;
-		if (this.recoveryAttemptCount >= 3) return;
+		if (this.recoveryAttemptCount >= MAX_SNAPSHOT_RECOVERY_ATTEMPTS) return;
 		this.recoveryPending = true;
 		this.recoveryAttemptCount += 1;
-		this.reportError(`状态同步缺少完整基线，正在自动恢复（${this.recoveryAttemptCount}/3）`);
+		this.reportError(
+			`状态同步缺少完整基线，正在自动恢复（${this.recoveryAttemptCount}/${MAX_SNAPSHOT_RECOVERY_ATTEMPTS}）`,
+			!this.hasReceivedInitialSnapshot,
+		);
 		this.send({ type: "request_state_snapshot_v2" });
 		this.recoveryTimer = setTimeout(() => {
+			this.recoveryTimer = null;
 			this.recoveryPending = false;
-			if (this.recoveryAttemptCount < 3) this.recover(this.recoverySourceFingerprint ?? fingerprint);
-			else this.reportError("状态同步恢复暂未成功，已保留现有内容；连接、源版本或订阅范围变化后自动重试");
-		}, 5000);
+			if (this.recoveryAttemptCount < MAX_SNAPSHOT_RECOVERY_ATTEMPTS) {
+				this.recover(this.recoverySourceFingerprint ?? fingerprint);
+			} else if (!this.hasReceivedInitialSnapshot) {
+				this.reportInitialSnapshotRecoveryExhausted?.();
+			} else {
+				this.reportError("状态同步恢复暂未成功，已保留现有内容；连接、源版本或订阅范围变化后自动重试");
+			}
+		}, SNAPSHOT_RECOVERY_INTERVAL_MS);
 	}
 
 	resumeRecoveryAfterScopeChange(): void {
-		if (this.recoverySourceFingerprint) {
+		if (this.hasReceivedInitialSnapshot && this.recoverySourceFingerprint) {
 			this.dispose();
 			this.recoveryPending = false;
 			this.recoveryAttemptCount = 0;
@@ -76,9 +125,20 @@ export class RuntimeStateStreamVersionedReceiver {
 
 	receive(message: RuntimeStateStreamMessage): RuntimeStateStreamMessage | null {
 		if (message.type === "snapshot") {
+			// 旧协议允许缺少新增字段，仍须有足以呈现项目和看板的结构。
+			if (
+				(message.currentProjectId !== null && typeof message.currentProjectId !== "string") ||
+				!Array.isArray(message.projects) ||
+				(message.workspaceState !== null && !Array.isArray(message.workspaceState?.board?.columns)) ||
+				!snapshotHasWorkspaceStateIfAvailable(message)
+			) {
+				this.recoverMissingInitialSnapshot();
+				return null;
+			}
 			this.hasReceivedLegacySnapshot = true;
 			this.dispose();
 			this.recoveryPending = false;
+			this.recoveryAttemptCount = 0;
 			this.recoverySourceFingerprint = null;
 			return message;
 		}
@@ -91,7 +151,8 @@ export class RuntimeStateStreamVersionedReceiver {
 			message = parsed.data;
 			if (
 				message.workspaceId !== message.snapshot.currentProjectId ||
-				!Number.isSafeInteger(message.sequenceNumber)
+				!Number.isSafeInteger(message.sequenceNumber) ||
+				!snapshotHasWorkspaceStateIfAvailable(message.snapshot)
 			) {
 				this.recover(`${message.runtimeGenerationId}:${message.sequenceNumber}`);
 				return null;
@@ -112,14 +173,23 @@ export class RuntimeStateStreamVersionedReceiver {
 			return message.snapshot;
 		}
 		if (message.type === "state_version_v2") {
+			if (!runtimeStateStreamVersionConfirmationMessageSchema.safeParse(message).success) return null;
+			const fingerprint = `${message.runtimeGenerationId}:${message.sequenceNumber}`;
+			if (!this.hasReceivedInitialSnapshot && this.initialSnapshotSourceVersion !== fingerprint) {
+				this.initialSnapshotSourceVersion = fingerprint;
+				// 首帧等待期间保持原预算。耗尽后只凭服务端明确给出的新来源版本开启下一轮。
+				if (!this.recoveryPending && this.recoveryAttemptCount >= MAX_SNAPSHOT_RECOVERY_ATTEMPTS)
+					this.recoveryAttemptCount = 0;
+			}
 			if (
 				message.runtimeGenerationId !== this.runtimeGenerationId ||
 				message.sequenceNumber !== this.sequenceNumber ||
 				message.workspaceId !== this.baseline?.currentProjectId
 			)
-				this.recover(`${message.runtimeGenerationId}:${message.sequenceNumber}`);
+				this.recover(fingerprint);
 			return null;
 		}
+		if (!this.hasReceivedInitialSnapshot && message.type === "projects_updated") return null;
 		if (message.type !== "state_delta_v2") return message;
 		const fingerprint = `${message.runtimeGenerationId}:${message.sequenceNumber}`;
 		const parsed = runtimeStateStreamVersionedDeltaMessageSchema.safeParse(message);

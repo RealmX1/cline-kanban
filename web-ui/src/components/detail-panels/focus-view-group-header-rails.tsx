@@ -12,7 +12,7 @@ import {
 	type FocusViewGroupHeaderPresentation,
 	STAGE_RAIL_FOCUSED_CARD_PADDING_PX,
 } from "@/components/detail-panels/stage-header-rail-geometry";
-import type { StageHeaderRailEdge } from "@/hooks/use-focus-view-stage-section-expansion";
+import type { StageHeaderRailEdge } from "@/hooks/use-focus-view-group-section-navigation";
 import { forwardWheelToScrollContainer } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
 
 /**

@@ -1,4 +1,11 @@
+import {
+	DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY,
+	formatDailyWorkProgressWorkDate,
+	isDailyWorkProgressWorkDayStartMinuteOfDay,
+	readNextDailyWorkProgressWorkDayBoundaryEpochMs,
+} from "@runtime-daily-work-progress-work-day";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useDailyWorkProgressTokenUsage } from "@/hooks/use-daily-work-progress-token-usage";
 import { WORKSPACE_NOTICE_AUTOMATIC_EXPANSION_DURATION_MS } from "@/hooks/workspace-notice-automatic-expansion-duration";
 import {
 	readDailyWorkProgressStatisticsUpdateSnapshot,
@@ -7,6 +14,7 @@ import {
 import {
 	claimDailyWorkProgressCelebrations,
 	readDailyWorkProgressSummary,
+	setDailyWorkProgressWorkDayStart,
 } from "@/runtime/daily-work-progress-statistics-query";
 import type {
 	RuntimeDailyWorkProgressAchievement,
@@ -17,16 +25,16 @@ import { LocalStorageKey, readLocalStorageItem, writeLocalStorageItem } from "@/
 
 // EXPERIMENT_NODE: 60 秒合并窗口是否足以避免重复打断工作流。
 const MILESTONE_CELEBRATION_COALESCING_WINDOW_MS = 60_000;
-function readBrowserCalendarContext() {
-	const date = new Date();
-	return {
-		dateKey: [
-			date.getFullYear(),
-			String(date.getMonth() + 1).padStart(2, "0"),
-			String(date.getDate()).padStart(2, "0"),
-		].join("-"),
-		timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-	};
+function readStoredWorkDayStartMinuteOfDay(): number {
+	const stored = readLocalStorageItem(LocalStorageKey.DailyWorkProgressWorkDayStartMinuteOfDay);
+	const value = stored === null ? Number.NaN : Number(stored);
+	return isDailyWorkProgressWorkDayStartMinuteOfDay(value)
+		? value
+		: DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY;
+}
+function readBrowserCalendarContext(workDayStartMinuteOfDay: number) {
+	const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+	return { dateKey: formatDailyWorkProgressWorkDate(Date.now(), timeZone, workDayStartMinuteOfDay), timeZone };
 }
 export function useDailyWorkProgressStatistics() {
 	const updates = useSyncExternalStore(
@@ -36,7 +44,11 @@ export function useDailyWorkProgressStatistics() {
 	const [workspaceId, setWorkspaceId] = useState<string | null>(
 		() => readLocalStorageItem(LocalStorageKey.DailyWorkProgressSelectedWorkspace) || null,
 	);
-	const [calendar, setCalendar] = useState(readBrowserCalendarContext);
+	// 本地副本只决定首屏请求哪一个工作日；运行时回显的共享设置才是真相源。
+	const [workDayStartMinuteOfDay, setWorkDayStartMinuteOfDay] = useState(readStoredWorkDayStartMinuteOfDay);
+	const [isSavingWorkDayStart, setIsSavingWorkDayStart] = useState(false);
+	const [workDayStartError, setWorkDayStartError] = useState<string | null>(null);
+	const [calendar, setCalendar] = useState(() => readBrowserCalendarContext(workDayStartMinuteOfDay));
 	const [summary, setSummary] = useState<RuntimeDailyWorkProgressSummary | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [expansionMode, setExpansionMode] = useState<"collapsed" | "manual" | "celebration">("collapsed");
@@ -65,25 +77,38 @@ export function useDailyWorkProgressStatistics() {
 		},
 		[],
 	);
+	const adoptWorkDayStart = useCallback((value: number) => {
+		setWorkDayStartMinuteOfDay(value);
+		// 与日界线同批更新，避免先用旧 dateKey 按新日界线读一次。
+		setCalendar(readBrowserCalendarContext(value));
+		writeLocalStorageItem(LocalStorageKey.DailyWorkProgressWorkDayStartMinuteOfDay, String(value));
+	}, []);
 	useEffect(() => {
-		const synchronizeCalendar = () => {
-			const next = readBrowserCalendarContext();
+		const adoptCalendar = () => {
+			const next = readBrowserCalendarContext(workDayStartMinuteOfDay);
 			setCalendar((current) =>
 				current.dateKey === next.dateKey && current.timeZone === next.timeZone ? current : next,
 			);
+		};
+		const synchronizeCalendar = () => {
+			adoptCalendar();
 			if (document.visibilityState === "visible") refresh();
 		};
+		adoptCalendar();
 		window.addEventListener("focus", synchronizeCalendar);
 		document.addEventListener("visibilitychange", synchronizeCalendar);
-		const nextMidnight = new Date();
-		nextMidnight.setHours(24, 0, 0, 100);
-		const timer = window.setTimeout(synchronizeCalendar, nextMidnight.getTime() - Date.now());
+		const timer = window.setTimeout(
+			synchronizeCalendar,
+			readNextDailyWorkProgressWorkDayBoundaryEpochMs(Date.now(), calendar.timeZone, workDayStartMinuteOfDay) -
+				Date.now() +
+				100,
+		);
 		return () => {
 			window.removeEventListener("focus", synchronizeCalendar);
 			document.removeEventListener("visibilitychange", synchronizeCalendar);
 			window.clearTimeout(timer);
 		};
-	}, [refresh, calendar.dateKey, calendar.timeZone]);
+	}, [refresh, calendar.dateKey, calendar.timeZone, workDayStartMinuteOfDay]);
 	useEffect(() => {
 		if (expansionMode !== "celebration") return;
 		const timer = window.setTimeout(
@@ -94,7 +119,7 @@ export function useDailyWorkProgressStatistics() {
 	}, [expansionMode]);
 	useEffect(() => {
 		const request: RuntimeDailyWorkProgressRequest = { workspaceId, ...calendar };
-		const context = JSON.stringify([request, updates.quietGeneration]);
+		const context = JSON.stringify([request, updates.quietGeneration, workDayStartMinuteOfDay]);
 		const establishingBaseline = baselineContextRef.current !== context;
 		if (establishingBaseline) {
 			celebrationContextGenerationRef.current += 1;
@@ -112,6 +137,14 @@ export function useDailyWorkProgressStatistics() {
 		void readDailyWorkProgressSummary(request)
 			.then(async (next) => {
 				if (cancelled || generation !== requestGenerationRef.current) return;
+				if (
+					isDailyWorkProgressWorkDayStartMinuteOfDay(next.workDayStartMinuteOfDay) &&
+					next.workDayStartMinuteOfDay !== workDayStartMinuteOfDay
+				) {
+					// 另一设备或页面改了日界线：按新日界线重算 dateKey 后再读，静默重建基线。
+					adoptWorkDayStart(next.workDayStartMinuteOfDay);
+					return;
+				}
 				setSummary(next);
 				setError(null);
 				if (workspaceId !== null && !next.projects.some((project) => project.workspaceId === workspaceId)) {
@@ -189,12 +222,37 @@ export function useDailyWorkProgressStatistics() {
 		return () => {
 			cancelled = true;
 		};
-	}, [workspaceId, calendar, updates.generation, updates.quietGeneration, refreshGeneration, selectWorkspace]);
+	}, [
+		workspaceId,
+		calendar,
+		workDayStartMinuteOfDay,
+		adoptWorkDayStart,
+		updates.generation,
+		updates.quietGeneration,
+		refreshGeneration,
+		selectWorkspace,
+	]);
+	const changeWorkDayStart = useCallback(
+		(value: number) => {
+			setIsSavingWorkDayStart(true);
+			setWorkDayStartError(null);
+			void setDailyWorkProgressWorkDayStart({ workDayStartMinuteOfDay: value })
+				.then((saved) => adoptWorkDayStart(saved.workDayStartMinuteOfDay))
+				.catch(() => setWorkDayStartError("日界线未保存，仍按原设置统计。"))
+				.finally(() => setIsSavingWorkDayStart(false));
+		},
+		[adoptWorkDayStart],
+	);
 	const toggleExpanded = useCallback(() => {
 		manualExpansionChangeGenerationRef.current += 1;
 		setExpansionMode((mode) => (mode === "collapsed" ? "manual" : "collapsed"));
 		refresh();
 	}, [refresh]);
+	const tokenUsage = useDailyWorkProgressTokenUsage({
+		request: { workspaceId, ...calendar },
+		workDayStartMinuteOfDay,
+		isExpanded,
+	});
 	const collapse = useCallback(() => {
 		manualExpansionChangeGenerationRef.current += 1;
 		setExpansionMode("collapsed");
@@ -202,6 +260,12 @@ export function useDailyWorkProgressStatistics() {
 	return {
 		summary,
 		error,
+		calendar,
+		workDayStartMinuteOfDay,
+		changeWorkDayStart,
+		isSavingWorkDayStart,
+		workDayStartError,
+		tokenUsage,
 		workspaceId,
 		selectWorkspace,
 		isExpanded,

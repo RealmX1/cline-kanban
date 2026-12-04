@@ -27,6 +27,7 @@ import {
 	readWorkspaceQueuedTaskPromptDeliverySnapshot,
 	updateWorkspaceQueuedTaskPromptDeliveriesUnderLock,
 } from "../../../src/state/queued-task-prompt-delivery-store";
+import * as runtimeHeartbeat from "../../../src/state/runtime-process-instance-heartbeat-registry";
 import type { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import { sendTaskChatMessageAcrossSessionTransports } from "../../../src/trpc/task-chat-message-send-across-session-transports";
 
@@ -297,12 +298,71 @@ describe("所有主动投递使用统一记录", () => {
 				(candidate) => candidate.queueEntryId === handle.deliveryId,
 			);
 			expect(entry?.deliveryState).toBe(matches ? "settled_delivered" : "settled_failed");
+			// 观察期到点时托管者仍是本进程：期间并无重启，原未确认回执记为观察期内未取得接收证据。
 			if (matches)
 				expect(entry?.managedDelivery?.previousUnconfirmedTerminalDeliveryReceipt?.reason).toBe(
-					"runtime_restarted_before_confirmation",
+					"submit_confirmation_budget_exhausted",
 				);
 		},
 	);
+	it("观察期到点时托管者是另一个仍在运行的实例：交给它落定，本进程不记「已重启」", async () => {
+		const liveness = vi.spyOn(runtimeHeartbeat, "readRuntimeProcessInstanceLiveness").mockResolvedValue("live");
+		try {
+			await beginManagedTaskPromptDelivery({
+				workspaceId: "workspace",
+				taskId: "session-other-live-custodian",
+				text: "另一个实例托管的正文",
+				origin: { messageType: "human_message" },
+			});
+			const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot("workspace");
+			const [registered] = snapshot.entriesByTaskId["session-other-live-custodian"] ?? [];
+			if (!registered) throw new Error("测试缺少已登记条目");
+			const reconciled = await reconcileManagedTaskPromptDeliveryReceipts(
+				"workspace",
+				{
+					entriesByTaskId: {
+						"session-other-live-custodian": [
+							{ ...registered, custodianRuntimeProcessInstanceId: "1b7f0c1e-4d2a-4b8e-9f4e-2a6d5c3b1a00" },
+						],
+					},
+				},
+				Date.now() + 310_000,
+			);
+			expect(reconciled.entriesByTaskId["session-other-live-custodian"]?.[0]?.deliveryState).toBe(
+				"handed_to_transport",
+			);
+		} finally {
+			liveness.mockRestore();
+		}
+	});
+	it.each([
+		{ custodian: "this-process", reason: "submit_confirmation_budget_exhausted" },
+		{ custodian: "previous-runtime-process", reason: "runtime_restarted_before_confirmation" },
+	] as const)("观察期到点按托管者区分原因：$custodian → $reason", async ({ custodian, reason }) => {
+		await beginManagedTaskPromptDelivery({
+			workspaceId: "workspace",
+			taskId: "session-expiry",
+			text: "观察期到点的正文",
+			origin: { messageType: "human_message" },
+		});
+		const snapshot = await readWorkspaceQueuedTaskPromptDeliverySnapshot("workspace");
+		const [registered] = snapshot.entriesByTaskId["session-expiry"] ?? [];
+		if (!registered) throw new Error("测试缺少已登记条目");
+		const observed =
+			custodian === "this-process"
+				? snapshot
+				: {
+						entriesByTaskId: {
+							"session-expiry": [
+								{ ...registered, custodianRuntimeProcessInstanceId: "previous-runtime-process" },
+							],
+						},
+					};
+		const reconciled = await reconcileManagedTaskPromptDeliveryReceipts("workspace", observed, Date.now() + 310_000);
+		const [entry] = reconciled.entriesByTaskId["session-expiry"] ?? [];
+		expect(entry?.deliveryState).toBe("settled_failed");
+		expect(entry?.managedDelivery?.terminalDeliveryReceipt?.reason).toBe(reason);
+	});
 	it.each(["另一条正文", "相同正文"])("同一请求 ID 的回执只补证所属会话，另一会话正文为 %s", async (secondText) => {
 		for (const taskId of ["session-a", "session-b"])
 			await beginManagedTaskPromptDelivery({

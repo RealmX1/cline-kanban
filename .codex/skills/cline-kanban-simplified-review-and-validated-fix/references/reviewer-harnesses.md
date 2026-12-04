@@ -1,0 +1,46 @@
+# 审核者 harness 说明
+
+`scripts/launch-rvf-reviewer.mjs` 固定了下面这些参数与解析规则。外部 CLI 改了参数或输出格式时，改脚本和 `test/agent-skills/simplified-rvf-reviewer-launcher.test.ts`，不在 SKILL.md 里加绕法散文。以下事实于 2026-12-01 实测。
+
+## 环境
+
+- 清理会话身份类变量，清单与仓库两份真源对齐，测试逐项校验：`src/terminal/kanban-task-agent-session-work-unit-identity-environment.ts` 的擦除清单（含 `CLINE_KANBAN_*`、`KANBAN_PROJECT_PATH`、`KANBAN_HOOK_*`），以及 `src/core/kanban-cli-invocation-environment-actor-claims.ts` 的 CLI 行动者声明清单（含 `CODEX_TOOL_CALL_ID`、`CURSOR_CONVERSATION_ID`）。另清 `CLAUDECODE`、Claude Code 的会话、子会话与任务列表变量、Codex 沙箱标记、`TMUX`/`TMUX_PANE`、`GIT_DIR` 等仓库定位变量。
+- 保留 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH`、`KANBAN_RUNTIME_HOST`/`PORT`、`CODEX_HOME` 与各家登录、provider 配置。3b762 一并清掉 CLI 路径后，两席把「找不到 CLI」误报成了缺陷。审核者查 Kanban 时用 `--project-path` 指定项目。
+- 每次调用前后各算一次工作树指纹：HEAD、status、暂存区与工作区相对 HEAD 的完整 diff（`--full-index`，避免共享对象库增长让缩写 OID 变长而误报）、未跟踪文件内容（软链取链接目标）。前后不同就在席位表里标出，它不区分改动来自审核者还是其他进程，也不覆盖 ignored 路径（例如软链到主仓库的 `dist`）和工作树外的写入。
+
+## 交付判定与席位表
+
+- 交付要求：退出码为零、看到回合完成事件（Codex `turn.completed`，Antigravity 与 Claude 的 `result`）、没有 CLI 错误、报告非空。退出为零但没有报告，按中断处理。
+- 额度、登录、认证失败记为 `unavailable`，只对 CLI 自己报的错误与 stderr 判断；报告正文与 agy 被拒命令的文字里出现额度、401 等词都不算。
+- 席位表的耗时是各次调用运行时长之和，不含中断到续接之间的空闲。用量或费用缺了某次调用时显示「≥」，全部未知显示 unknown，不记作 0。
+- 启动器在子进程结束前退出时，`resume` 从已落盘的输出补回会话 ID，以当前工作树补算那次调用的结束指纹，并把它记为中断。
+
+## Codex · GPT-6.2 Sol · xhigh
+
+- 启动：`codex exec -m gpt-6.2-sol -c model_reasoning_effort="xhigh" -c project_doc_max_bytes=65536 --json -o <last-message> -s workspace-write -C <工作树> <prompt>`。
+- 本仓库的 AGENTS.md 超过 Codex 默认的 32 KiB 项目说明预算，不加 `project_doc_max_bytes` 会被截断（事件流里出现一条 `type: "error"` 的 item，只是警告）。
+- `--json` 事件：`thread.started.thread_id` 是会话 ID，`turn.completed.usage` 给 token（`input_tokens` 含缓存），`-o` 文件是最后一条消息。顶层 `type: "error"`（例如流式重连）只记为警告，`turn.failed` 才算失败。事件里没有模型，实测模型与 effort 读该会话 rollout（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`）的 `turn_context`。
+- 续接：`codex exec resume -m … -c … -c sandbox_mode="workspace-write" --json -o <file> <id> <消息>`。`resume` 不接受 `-s`。
+- workspace-write 沙箱无网络，写仓库外目录与 SQLite 锁可能报 EPERM。审核者据此报的缺陷，主 agent 要先在沙箱外复现。
+
+## Antigravity · Gemini 4 Neon · xhigh
+
+- 启动：`agy --model gemini-4-neon-xhigh --effort xhigh --mode plan --settings <会话设置> --output-format stream-json -p <prompt>`。模型名已含 effort，传别的 `--effort` 会直接报错。
+- 无头模式不能弹授权：未放行的读文件或命令会被自动拒绝，回合随即以空回复结束，`result.status` 仍是 `SUCCESS`，`result.denied_actions` 列出被拒的权限。过去 Neon 首发几乎必败，主要就是这个原因。脚本把被拒的具体命令写进中断原因；有被拒记录时，已有的半段回复不算交付。
+- 会话设置（`--settings`，只对本次会话生效、不落盘）：`trustedWorkspaces` 为用户设置里的列表加上本工作树；`permissions.allow` 放读文件、列目录、搜索类工具（各带 `(*)`、`(**)` 形式）和一组命令。命令规则写成 `command(<程序与子命令>)`，按词前缀匹配，不支持 `*` 通配；`&&` 与管道里每一段都放行时整条命令可以运行。
+- 这组命令只表达只读意图，**不是强制边界**：`git diff/log/show --output=<file>` 仍能写文件，`permissions.deny` 不生效，`--sandbox` 会因 `(**)` 规则报错。控制手段是 plan 模式、prompt 约束和工作树指纹。会执行任意程序或会挂起的命令（`rg --pre`、`git grep -O`、`tail -f`、`sed`、`find`）不放行；测试命令会执行候选工作树里的代码，也不放行，agy 席只做静态审核。
+- 脚本在 agy 席的 prompt 与续接消息末尾附一段运行环境说明，列出放行的命令。这是运行环境限制，不涉及审核内容。
+- stream-json 事件：`init` 带 `conversation_id` 与 `init.model`；`result` 带 `response`、`status`、`error`、`usage`、`denied_actions`。`usage.input_tokens` 不含 `cache_read_tokens`，续接后 `result.usage` 累计了同一会话的前序调用；脚本把两者相加作为输入，并只取最后一次。不报费用。
+- 续接：`agy --conversation <id> <同样的参数> -p <消息>`，保留上下文。脚本续接时按当前规则重写会话设置。`--print-timeout` 默认 0，即等到回合结束。
+
+## Claude Code · Opus 5.5 · high
+
+- 启动：`claude -p --session-id <预先分配的 UUID> --model claude-opus-5-5 --effort high --permission-mode <权限档> --output-format json <prompt>`。会话 ID 预先分配，进程中途退出也能续接。
+- 权限档可以直接传 Kanban 的 `taskAgentPermissionMode`：`bypass_all_permission_prompts` → `bypassPermissions`，`auto_approve_file_edits_only` → `acceptEdits`，`ask_for_every_tool_use` → `dontAsk`（无头模式不能逐项询问，只收紧不放宽）。bypass 档下「不改源码」只靠 prompt 约束，靠工作树指纹事后检测。
+- JSON 结果：`session_id`、`result`、`is_error`、`total_cost_usd`、`usage`、`modelUsage`（键为实测模型）。
+- 额度用尽时 `is_error` 为真，`result` 是一句「You've hit your weekly limit · resets …」，脚本记为 `unavailable`。同一额度窗口内不要再派。
+- 续接：`claude -p --resume <id> <同样的参数> <消息>`。
+
+## 脚本不可用时
+
+按上面的命令手工启动：prompt 和输出文件放工作树外，stdin 接 `/dev/null`，stdout、stderr 分开保存，并自行记录会话 ID、实测模型、耗时和续接次数。汇报里说明本轮没有用脚本，以及原因。

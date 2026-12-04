@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { createTRPCProxyClient, httpBatchLink, type TRPCClient } from "@trpc/client";
+import { createTRPCProxyClient, httpBatchLink, splitLink, type TRPCClient } from "@trpc/client";
 import type { Command } from "commander";
 import packageJson from "../../package.json" with { type: "json" };
 import { loadRuntimeConfig } from "../config/runtime-config";
@@ -21,6 +21,7 @@ import type {
 	RuntimeTaskAgentSessionInitialization,
 	RuntimeTaskAgentSessionInitializationReuseMode,
 	RuntimeTaskCardActionMoveIntoDoneResponse,
+	RuntimeTaskChatSendResponse,
 	RuntimeTaskSessionSummary,
 	RuntimeTaskWorkspaceGitStatus,
 	RuntimeTaskWorktreeMode,
@@ -45,6 +46,9 @@ import {
 	encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
 } from "../core/kanban-cli-invocation-environment-actor-claims";
+import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "../core/peer-kanban-instance-ingress-procedure-classification";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-message-session-wake-failure-description";
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
 import { resolveSessionFacets } from "../core/session-activity";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "../core/task-agent-permission-mode";
@@ -62,7 +66,10 @@ import {
 	taskCommandExecutionRecoveryObservationRegistrationRequestSchema,
 	taskCommandExecutionSpecificationSchema,
 } from "../core/task-command-execution-contract";
+import { buildUnavailableTaskCreationOrigin } from "../core/task-creation-origin-contract";
+import { readTaskInitialPromptStructure } from "../core/task-initial-prompt-structure";
 import {
+	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummary,
 	resolveTaskChatMessageTargetConversationSessionSummary,
 } from "../core/task-main-conversation-session-binding";
@@ -76,6 +83,8 @@ import {
 	doesTaskMessageInjectionRecordMatchRequestedConversationSession,
 	findTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
+	isTaskMessageInjectionRecordLateConfirmable,
+	isTaskMessageInjectionRecordPossiblyDelivered,
 	isTaskMessageTerminalDeliveryStatusSettled,
 	readTaskMessageInjectionLedger,
 	recordTaskMessageTerminalDeliveryOutcome,
@@ -90,9 +99,18 @@ import {
 	loadWorkspaceContext,
 	resolveWorkspacePath,
 } from "../state/workspace-state";
+import { KANBAN_HOOK_TASK_ID_ENV, KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
 import { MAX_WAIT_FOR_AGENT_IDLE_UPPER_BOUND_MS } from "../trpc/agent-idle-gated-programmatic-task-chat-message-enqueue";
 import type { RuntimeAppRouter } from "../trpc/app-router";
 import { retryCliRuntimeRequestWhileKanbanRuntimeRestarts } from "./cli-runtime-request-retry-while-kanban-runtime-restarts";
+import {
+	type ActivePeerInstanceTaskTarget,
+	activatePeerInstanceTaskTargetFromCommandOptions,
+	assertNoActivePeerInstanceTaskTarget,
+	expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget,
+	getActivePeerInstanceTaskTarget,
+	PeerInstanceTaskTargetRejectedAndReportedError,
+} from "./peer-instance-task-target";
 import { registerAllProjectsTaskGroupQueryCommands } from "./task-all-projects-group-query";
 import { registerTaskNativeHistoryAuditCommand } from "./task-audit-native-history";
 import { registerTaskConversationSessionCommands } from "./task-conversation-session";
@@ -101,6 +119,8 @@ import {
 	type TaskCreateRequestedSettings,
 } from "./task-create-effective-settings-resolution";
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
+import { registerTaskIncidentHistoryCommand } from "./task-incident-history";
+import { registerTaskPeerClaimCommands } from "./task-peer-claim";
 import { registerTaskRvfHistoryCommand } from "./task-rvf-history";
 import { registerTaskVisualizationCommand } from "./task-visualization";
 
@@ -260,35 +280,47 @@ export function createRuntimeTrpcClient(
 	clientOptions: { retryWhileKanbanRuntimeRestarts?: boolean; requestTimeoutMs?: number } = {},
 ): TRPCClient<RuntimeAppRouter> {
 	const trpcTimeoutMs = clientOptions.requestTimeoutMs ?? resolveCliTrpcTimeoutMs();
-	return createTRPCProxyClient<RuntimeAppRouter>({
-		links: [
-			httpBatchLink({
-				url: buildKanbanRuntimeUrl("/api/trpc"),
-				headers: () => ({
-					...(workspaceId ? { "x-kanban-workspace-id": workspaceId } : {}),
-					// dd2db 1a：每个 CLI 请求都带调用环境行动者声明，由 runtime 解析出是哪个工作单元发起的。
-					[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME]:
-						encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
-							collectKanbanCliInvocationEnvironmentActorClaims({
-								environment: process.env,
-								invokingKanbanCliCodeVersion: KANBAN_CLI_PACKAGE_VERSION_FOR_ACTOR_CLAIMS,
-								invokingProcessWorkingDirectory: process.cwd(),
-							}),
-						),
-				}),
-				// runtime 热重启的几秒里，确定没发出的请求等它回来再发（只在有重启证据时；见该函数）。
-				fetch: (url, options) => {
-					const send = async () => {
-						const runtimeFetch = await getRuntimeFetch();
-						const signal = mergeAbortSignals(options?.signal, AbortSignal.timeout(trpcTimeoutMs));
-						return runtimeFetch(url, { ...options, signal });
-					};
-					return clientOptions.retryWhileKanbanRuntimeRestarts === false
-						? send()
-						: retryCliRuntimeRequestWhileKanbanRuntimeRestarts(send);
-				},
+	const createLink = (workspaceIdHeaderValue: string | null) =>
+		httpBatchLink({
+			url: buildKanbanRuntimeUrl("/api/trpc"),
+			headers: () => ({
+				...(workspaceIdHeaderValue ? { "x-kanban-workspace-id": workspaceIdHeaderValue } : {}),
+				// dd2db 1a：每个 CLI 请求都带调用环境行动者声明，由 runtime 解析出是哪个工作单元发起的。
+				[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME]:
+					encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
+						collectKanbanCliInvocationEnvironmentActorClaims({
+							environment: process.env,
+							invokingKanbanCliCodeVersion: KANBAN_CLI_PACKAGE_VERSION_FOR_ACTOR_CLAIMS,
+							invokingProcessWorkingDirectory: process.cwd(),
+						}),
+					),
 			}),
-		],
+			// runtime 热重启的几秒里，确定没发出的请求等它回来再发（只在有重启证据时；见该函数）。
+			fetch: (url, options) => {
+				const send = async () => {
+					const runtimeFetch = await getRuntimeFetch();
+					const signal = mergeAbortSignals(options?.signal, AbortSignal.timeout(trpcTimeoutMs));
+					return runtimeFetch(url, { ...options, signal });
+				};
+				return clientOptions.retryWhileKanbanRuntimeRestarts === false
+					? send()
+					: retryCliRuntimeRequestWhileKanbanRuntimeRestarts(send);
+			},
+		});
+	return createTRPCProxyClient<RuntimeAppRouter>({
+		links:
+			workspaceId && looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)
+				? [
+						// 另一个实例上的项目：能转发的 procedure 带限定项目 ID 发给本机 runtime 代转；其余一律不带项目 scope，
+						// 由本机按「缺少项目」明确拒绝，而不是混在同一个 batch 里让整批请求被拒。
+						splitLink({
+							condition: (operation) =>
+								isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(operation.path),
+							true: createLink(workspaceId),
+							false: createLink(null),
+						}),
+					]
+				: [createLink(workspaceId)],
 	});
 }
 
@@ -298,7 +330,37 @@ async function resolveRuntimeWorkspace(
 	options: { autoCreateIfMissing?: boolean } = {},
 ) {
 	void options;
+	// 这条路径之后会在 CLI 进程里读写本机项目状态；带着跨实例目标走到这里必须失败。
+	assertNoActivePeerInstanceTaskTarget();
 	return resolveRegisteredWorkspaceInvocationContext(projectPath, cwd);
+}
+
+// 只需要「发请求用的项目 ID + 输出用的标签」的命令走这里：本机项目照旧解析，跨实例目标给出限定项目 ID。
+async function resolveRuntimeWorkspaceRequestTarget(
+	projectPath: string | undefined,
+	cwd: string,
+): Promise<{ workspaceId: string; repoPath: string; peerInstanceTarget: ActivePeerInstanceTaskTarget | null }> {
+	const peerInstanceTarget = getActivePeerInstanceTaskTarget();
+	if (peerInstanceTarget) {
+		if (projectPath?.trim()) throw new Error("--project-path 指本机项目，不能与 --instance 一起使用。");
+		return {
+			workspaceId: peerInstanceTarget.qualifiedWorkspaceId,
+			repoPath: peerInstanceTarget.workspaceLabel,
+			peerInstanceTarget,
+		};
+	}
+	const workspace = await resolveRuntimeWorkspace(projectPath, cwd, { autoCreateIfMissing: false });
+	return { workspaceId: workspace.workspaceId, repoPath: workspace.repoPath, peerInstanceTarget: null };
+}
+
+function describePeerInstanceTargetForOutput(peerInstanceTarget: ActivePeerInstanceTaskTarget | null): JsonRecord {
+	return peerInstanceTarget
+		? {
+				owningInstance: peerInstanceTarget.owningInstance,
+				workspaceIdOnOwningInstance: peerInstanceTarget.workspaceIdOnOwningInstance,
+				qualifiedWorkspaceId: peerInstanceTarget.qualifiedWorkspaceId,
+			}
+		: {};
 }
 
 async function resolveWorkspaceRepoPath(
@@ -437,6 +499,70 @@ function formatTaskRecordWithSessionSummary(
 	};
 }
 
+// 所属实例读不到时，只读命令（task list / task get）回落到本机缓存的「上次读到的看板」，输出里标明读取时间与原因。
+// 只认「对端读不到」这一类失败：所属实例不可达、没有按时应答、应答坏了、协议版本不一致。撤权（UNAUTHORIZED）不回落——
+// 本机在看到撤权时已经删掉这个实例的缓存。写命令一律不回落。
+const PEER_INSTANCE_UNREADABLE_TRPC_ERROR_CODES: ReadonlySet<string> = new Set([
+	"SERVICE_UNAVAILABLE",
+	"GATEWAY_TIMEOUT",
+	"BAD_GATEWAY",
+	"PRECONDITION_FAILED",
+]);
+
+function isOwningPeerInstanceTemporarilyUnreadable(error: unknown): boolean {
+	const code =
+		typeof error === "object" && error !== null
+			? (error as { data?: { code?: unknown } | null }).data?.code
+			: undefined;
+	return typeof code === "string" && PEER_INSTANCE_UNREADABLE_TRPC_ERROR_CODES.has(code);
+}
+
+interface LastReadBoardFallbackDescription extends JsonRecord {
+	capturedAtEpochMs: number;
+	capturedAt: string;
+	owningInstanceUnreadableReason: string;
+	notice: string;
+}
+
+async function readWorkspaceStateForTaskReadCommand(workspace: {
+	workspaceId: string;
+	peerInstanceTarget?: ActivePeerInstanceTaskTarget | null;
+}): Promise<{ state: RuntimeWorkspaceStateResponse; lastReadBoardFallback: LastReadBoardFallbackDescription | null }> {
+	try {
+		return {
+			state: await createRuntimeTrpcClient(workspace.workspaceId).workspace.getState.query(),
+			lastReadBoardFallback: null,
+		};
+	} catch (error) {
+		if (!workspace.peerInstanceTarget || !isOwningPeerInstanceTemporarilyUnreadable(error)) throw error;
+		const lastReadBoard = await createRuntimeTrpcClient(null)
+			.peerInstanceAccess.readLastReadPeerWorkspaceBoard.query({ qualifiedWorkspaceId: workspace.workspaceId })
+			.then(
+				(response) => response.lastReadBoard,
+				(cacheReadError: unknown) => {
+					throw new Error(
+						`${toErrorMessage(error)} 本机缓存的旧看板也读不出来，无法回落：${toErrorMessage(cacheReadError)}`,
+					);
+				},
+			);
+		if (!lastReadBoard) {
+			throw new Error(
+				`${toErrorMessage(error)} 本机没有这个项目的看板缓存（没有读到过，或因撤权、移除配对已删除），无法回落到旧数据。`,
+			);
+		}
+		return {
+			state: lastReadBoard.workspaceState,
+			lastReadBoardFallback: {
+				capturedAtEpochMs: lastReadBoard.capturedAtEpochMs,
+				capturedAt: new Date(lastReadBoard.capturedAtEpochMs).toISOString(),
+				owningInstanceUnreadableReason: toErrorMessage(error),
+				notice:
+					"所属实例当前读不到；以下是本机上次读到的看板（只读旧数据）。会话状态停在读取那一刻，任何写操作仍须所属实例在线。",
+			},
+		};
+	}
+}
+
 function findTasksInColumn(
 	state: RuntimeWorkspaceStateResponse,
 	columnId: ListTaskColumn,
@@ -457,11 +583,9 @@ async function listTasks(input: {
 	column?: ListTaskColumn;
 	closureOutcome?: TaskClosureOutcome;
 }): Promise<JsonRecord> {
-	const workspace = await resolveRuntimeWorkspace(input.projectPath, input.cwd, {
-		autoCreateIfMissing: false,
-	});
+	const workspace = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
-	const state = await runtimeClient.workspace.getState.query();
+	const { state, lastReadBoardFallback } = await readWorkspaceStateForTaskReadCommand(workspace);
 
 	const selectedTasks = state.board.columns.flatMap((boardColumn) => {
 		if (!input.column && !input.closureOutcome && boardColumn.id === "trash") {
@@ -480,9 +604,16 @@ async function listTasks(input: {
 			)
 			.map((task) => ({ task, columnId: boardColumn.id }));
 	});
-	const taskWorkspaceGitStatusesResponse = await runtimeClient.workspace.getTaskWorkspaceGitStatuses.query({
-		taskIds: selectedTasks.map(({ task }) => task.id),
-	});
+	// 旧数据没有工作树状态：那要问所属实例。看板已经读到、只是工作树状态没读到时照常列出任务，状态标成未知并说明原因。
+	let taskWorkspaceGitStatusesUnavailableReason: string | null = null;
+	const taskWorkspaceGitStatusesResponse = lastReadBoardFallback
+		? { taskWorkspaceGitStatuses: {} as Record<string, never> }
+		: await runtimeClient.workspace.getTaskWorkspaceGitStatuses
+				.query({ taskIds: selectedTasks.map(({ task }) => task.id) })
+				.catch((error: unknown) => {
+					taskWorkspaceGitStatusesUnavailableReason = toErrorMessage(error);
+					return { taskWorkspaceGitStatuses: {} as Record<string, never> };
+				});
 	const tasks = selectedTasks.map(({ task, columnId }) =>
 		formatTaskRecord(
 			state,
@@ -495,6 +626,9 @@ async function listTasks(input: {
 	return {
 		ok: true,
 		workspacePath: workspace.repoPath,
+		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget),
+		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
+		...(taskWorkspaceGitStatusesUnavailableReason ? { taskWorkspaceGitStatusesUnavailableReason } : {}),
 		column: input.column ?? null,
 		tasks,
 		count: tasks.length,
@@ -508,6 +642,13 @@ async function listTasks(input: {
 // 显式传了 --project-path 就不替调用方换 project，只在报错里指出它实际在哪。
 async function getTask(input: { cwd: string; taskId: string; projectPath?: string }): Promise<JsonRecord> {
 	const explicitProjectPath = input.projectPath?.trim() || undefined;
+	if (getActivePeerInstanceTaskTarget()) {
+		// 另一个实例上的任务：只在指定的实例与项目里找，不做本机的跨项目兜底——同号任务在本机另有其卡。
+		const target = await resolveRuntimeWorkspaceRequestTarget(explicitProjectPath, input.cwd);
+		const taskOnOwningInstance = await getTaskFromRuntimeWorkspace(target, input.taskId);
+		if (!taskOnOwningInstance) throw new Error(`Task "${input.taskId}" was not found in ${target.repoPath}`);
+		return taskOnOwningInstance;
+	}
 	let workspace: Awaited<ReturnType<typeof resolveRuntimeWorkspace>> | null = null;
 	let workspaceResolutionFailureMessage: string | null = null;
 	try {
@@ -596,15 +737,22 @@ async function getTask(input: { cwd: string; taskId: string; projectPath?: strin
 }
 
 async function getTaskFromRuntimeWorkspace(
-	workspace: Awaited<ReturnType<typeof resolveRuntimeWorkspace>>,
+	workspace: { workspaceId: string; repoPath: string; peerInstanceTarget?: ActivePeerInstanceTaskTarget | null },
 	taskId: string,
 	currentTaskConversationSessionId?: string,
+	includeSourceRequest = false,
 ): Promise<JsonRecord | null> {
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
-	const state = await runtimeClient.workspace.getState.query();
+	const { state, lastReadBoardFallback } = await readWorkspaceStateForTaskReadCommand(workspace);
 
 	const found = findTaskRecord(state, taskId);
 	if (!found) {
+		// 旧看板里没有不等于不存在：它可能是上次读取之后才建的。
+		if (lastReadBoardFallback) {
+			throw new Error(
+				`Task "${taskId}" 不在本机 ${lastReadBoardFallback.capturedAt} 读到的旧看板里；所属实例当前读不到（${lastReadBoardFallback.owningInstanceUnreadableReason}），无法确认这张卡是否存在。`,
+			);
+		}
 		return null;
 	}
 	if (
@@ -622,34 +770,84 @@ async function getTaskFromRuntimeWorkspace(
 
 	// worktree 路径与 HEAD 状态由运行时给出而非本地拼接：调用方通常正是为了「进到那个目录去」才来查的，
 	// 顺带还能知道 worktree 是否仍然存在。取不到时不让整条命令失败——任务本身的信息仍然有用。
-	const taskWorkspaceInfo = await runtimeClient.workspace.getTaskContext
-		.query({
-			taskId: found.task.id,
-			baseRef: found.task.baseRef,
-			...(found.task.worktreeMode ? { worktreeMode: found.task.worktreeMode } : {}),
-		})
-		.catch(() => null);
+	const taskWorkspaceInfo = lastReadBoardFallback
+		? null
+		: await runtimeClient.workspace.getTaskContext
+				.query({
+					taskId: found.task.id,
+					baseRef: found.task.baseRef,
+					...(found.task.worktreeMode ? { worktreeMode: found.task.worktreeMode } : {}),
+				})
+				.catch(() => null);
 
 	// C5（dd2db 1b 起）：只输出记录型邻域；门段落在阶段 3 加入。关系读不到不让整条命令失败，如实给出原因。
-	const workUnitRelationNeighborhood = await runtimeClient.workUnit.getRelationNeighborhoodSummary
-		.query({
-			workUnit: {
-				workUnitSelectorKind: "kanban_board_card_by_bare_task_id",
-				bareTaskId: found.task.id,
-				workspaceId: workspace.workspaceId,
-			},
-		})
-		.then((response) => ({
-			recordedRelationCount: response.recordedRelations.length,
-			renderedNeighborhoodSummaryText: response.renderedNeighborhoodSummaryText,
-		}))
-		.catch((error: unknown) => ({ neighborhoodUnavailableReason: toErrorMessage(error) }));
+	const workUnitRelationNeighborhoodRead = workspace.peerInstanceTarget
+		? Promise.resolve({ neighborhoodUnavailableReason: "关系邻域记在所属实例的账本里，请在所属实例上查询。" })
+		: runtimeClient.workUnit.getRelationNeighborhoodSummary
+				.query({
+					workUnit: {
+						workUnitSelectorKind: "kanban_board_card_by_bare_task_id",
+						bareTaskId: found.task.id,
+						workspaceId: workspace.workspaceId,
+					},
+				})
+				.then((response) => ({
+					recordedRelationCount: response.recordedRelations.length,
+					renderedNeighborhoodSummaryText: response.renderedNeighborhoodSummaryText,
+				}))
+				.catch((error: unknown) => ({ neighborhoodUnavailableReason: toErrorMessage(error) }));
+	// 10d58：任务创始来源（创建者、所在实例、派生来源、来源会话、迁移来历）。跨实例目标经本机 runtime 转发给所属实例读，
+	// 指向本机的引用由转发层还原成本机引用。读不到不让整条命令失败（旧 runtime 没有这个 procedure 时同样如此）。
+	// 所属实例当前读不到（回落到本机上次读到的旧看板）时不再去碰它，免得这条只读命令再多等一次转发超时。
+	const taskCreationOriginRead = lastReadBoardFallback
+		? Promise.resolve({
+				taskCreationOrigin: buildUnavailableTaskCreationOrigin(
+					`owning Kanban instance unreadable: ${lastReadBoardFallback.owningInstanceUnreadableReason}`,
+				),
+				owningKanbanInstance: null,
+				readerPersistentKanbanInstanceId: null,
+			})
+		: (async () =>
+				await runtimeClient.workUnit.getTaskCreationOrigin.query({
+					taskId: found.task.id,
+					...(includeSourceRequest ? { includeSourceRequest: true } : {}),
+					...(typeof found.task.createdAt === "number"
+						? { taskIncarnationCreatedAtEpochMs: found.task.createdAt }
+						: {}),
+				}))().catch((error: unknown) => ({
+				taskCreationOrigin: buildUnavailableTaskCreationOrigin(toErrorMessage(error)),
+				owningKanbanInstance: null,
+				readerPersistentKanbanInstanceId: null,
+			}));
+	const [workUnitRelationNeighborhood, taskCreationOriginResponse] = await Promise.all([
+		workUnitRelationNeighborhoodRead,
+		taskCreationOriginRead,
+	]);
 
 	return {
 		ok: true,
 		workspacePath: workspace.repoPath,
+		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget ?? null),
+		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
 		task: formatTaskRecord(state, found.task, found.columnId),
 		taskWorkspace: taskWorkspaceInfo,
+		initialPromptStructure: readTaskInitialPromptStructure(found.task.prompt),
+		...(found.task.independentTaskCreationProvenance
+			? { independentTaskCreationProvenance: found.task.independentTaskCreationProvenance }
+			: {}),
+		...(includeSourceRequest
+			? {
+					sourceRequest:
+						"sourceRequest" in taskCreationOriginResponse
+							? (taskCreationOriginResponse.sourceRequest ?? null)
+							: null,
+				}
+			: {}),
+		taskCreationOrigin: {
+			...taskCreationOriginResponse.taskCreationOrigin,
+			owningKanbanInstance: taskCreationOriginResponse.owningKanbanInstance,
+			readerPersistentKanbanInstanceId: taskCreationOriginResponse.readerPersistentKanbanInstanceId,
+		},
 		workUnitRelationNeighborhood,
 	};
 }
@@ -674,6 +872,167 @@ interface TaskCreateCommandInput {
 	prepFilePath?: string;
 	/** 见 `--expect-resolved-settings-fingerprint`：不匹配就不建卡。 */
 	expectResolvedSettingsFingerprint?: string;
+}
+
+// 在另一个实例的项目里建卡：有效设置由所属实例按它自己的仓库与配置解析，CLI 只把意图转过去。
+// 指向本机文件或本机会话的选项在那台机器上没有意义，直接拒绝而不是悄悄丢掉。
+async function createTaskOnPeerInstance(
+	peerInstanceTarget: ActivePeerInstanceTaskTarget,
+	input: TaskCreateCommandInput,
+	options: { idempotencyKey?: string; preview: boolean },
+): Promise<JsonRecord> {
+	assertCreationPlanModeWasExplicitlySelected(input.startInPlanMode);
+	if (input.startInPlanMode === undefined) throw new Error("--start-in-plan-mode 必须显式选择 true 或 false。");
+	const optionsOnlyMeaningfulOnThisMachine = [
+		[options.preview, "--preview"],
+		[input.expectResolvedSettingsFingerprint, "--expect-resolved-settings-fingerprint"],
+		[input.prepFilePath, "--prep-file-path"],
+		[input.taskAgentSessionInitialization, "--agent-session-initialization-id"],
+		[input.parentSessionId, "--parent-session-id"],
+		[input.projectPath?.trim(), "--project-path"],
+	]
+		.filter(([value]) => Boolean(value))
+		.map(([, optionName]) => optionName);
+	if (optionsOnlyMeaningfulOnThisMachine.length > 0) {
+		throw new Error(
+			`这些选项指向本机的文件、会话或项目，不能用于在其他实例建卡：${optionsOnlyMeaningfulOnThisMachine.join("、")}。`,
+		);
+	}
+	const client = createRuntimeTrpcClient(peerInstanceTarget.qualifiedWorkspaceId);
+	const requested = {
+		title: input.title,
+		taskDescription: input.taskDescription,
+		backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
+		prompt: input.prompt,
+		baseRef: input.baseRef,
+		startInPlanMode: input.startInPlanMode,
+		taskAgentPermissionMode: input.taskAgentPermissionMode,
+		autoReviewEnabled: input.autoReviewEnabled,
+		autoReviewMode: input.autoReviewMode,
+		agentId: input.agentId,
+		worktreeMode: input.worktreeMode,
+		modelId: input.modelId,
+	};
+	// 没给 --idempotency-key 时由 CLI 按「发起会话 + 目标项目 + 建卡内容」算一个：原样重跑同一条命令得到同一个键，
+	// 回执丢失后重试不会建出两张卡，调用方不必自己保管键。要刻意建两张内容相同的卡时显式给不同的键。
+	const explicitIdempotencyKey = options.idempotencyKey?.trim() || null;
+	const idempotencyKey =
+		explicitIdempotencyKey ??
+		`cli-derived-${createHash("sha256")
+			.update(
+				JSON.stringify({
+					callingKanbanTaskConversationSessionId: process.env[KANBAN_HOOK_TASK_ID_ENV] ?? null,
+					callingWorkspaceId: process.env[KANBAN_HOOK_WORKSPACE_ID_ENV] ?? null,
+					qualifiedWorkspaceId: peerInstanceTarget.qualifiedWorkspaceId,
+					requested,
+				}),
+			)
+			.digest("hex")
+			.slice(0, 40)}`;
+	const request = { idempotencyKey, requested };
+	const deadline = createPeerInstanceCommandDeadline();
+	const resultUnconfirmed = (detail: string) =>
+		new Error(
+			`这次建卡的结果未确认（${detail}）：所属实例「${peerInstanceTarget.owningInstance.displayName}」可能已经建好。` +
+				(explicitIdempotencyKey
+					? `用同一个 --idempotency-key ${idempotencyKey} 重试只会得到同一张卡。`
+					: "原样重跑这条命令只会得到同一张卡。"),
+		);
+	const create = async (signal: AbortSignal | null) => {
+		if (!signal) throw resultUnconfirmed("CLI 剩余时间不够再发一次请求");
+		return await client.workspace.createBacklogTaskCardForPeerInstance.mutate(request, { signal });
+	};
+	// 所属实例按「grant + 幂等键」去重。结果不明时先按原键查（只读档即可：建卡后被降档也能对账），
+	// 查到就是那张卡；确认没有才用同一个请求再发一次。确定性的失败（参数、权限、开关）直接报出，不重发。
+	const findEarlierCreationWithSameKey = async () => {
+		const statusSignal = deadline.signal();
+		const status = statusSignal
+			? await client.workspace.getPeerInstanceOriginatedBacklogTaskCreationStatus
+					.query({ idempotencyKey }, { signal: statusSignal })
+					.catch(() => null)
+			: null;
+		if (!status) return null;
+		return status.found
+			? {
+					found: true as const,
+					response: {
+						ok: true,
+						createdByEarlierRequestWithSameIdempotencyKey: true,
+						createdBacklogTaskCard: status.createdBacklogTaskCard,
+						taskId: status.taskId,
+						...(status.taskIncarnationCreatedAtEpochMs === null
+							? {}
+							: { taskIncarnationCreatedAtEpochMs: status.taskIncarnationCreatedAtEpochMs }),
+					},
+				}
+			: { found: false as const };
+	};
+	let response: Awaited<ReturnType<typeof create>>;
+	try {
+		response = await create(deadline.signal());
+	} catch (creationError) {
+		// 被拒（例如上次回执丢失之后授权降成了只读）：只读档仍能按原键查，查到就是上次建好的那张卡。
+		const refused = (creationError as { data?: { code?: unknown } | null } | null)?.data?.code === "FORBIDDEN";
+		if (!refused && !isPeerInstanceWriteOutcomeUnconfirmed(creationError)) throw creationError;
+		const earlier = await findEarlierCreationWithSameKey();
+		if (earlier?.found) {
+			response = earlier.response;
+		} else if (refused) {
+			throw creationError;
+		} else if (earlier === null) {
+			throw resultUnconfirmed(toErrorMessage(creationError));
+		} else {
+			try {
+				response = await create(deadline.signal());
+			} catch (resendError) {
+				if (!isPeerInstanceWriteOutcomeUnconfirmed(resendError)) throw resendError;
+				throw resultUnconfirmed(toErrorMessage(resendError));
+			}
+		}
+	}
+	if (!response.ok) {
+		process.exitCode = 1;
+		return {
+			ok: false,
+			taskCreated: false,
+			error: response.error ?? "所属实例未受理这次建卡。",
+			...(response.owningInstanceDoesNotAcceptNewTasks ? { owningInstanceDoesNotAcceptNewTasks: true } : {}),
+			...(response.idempotencyConflict ? { idempotencyConflict: true } : {}),
+			...describePeerInstanceTargetForOutput(peerInstanceTarget),
+		};
+	}
+	const created = response.createdBacklogTaskCard ?? null;
+	return {
+		ok: true,
+		// 这个键此前已建过卡时，本次没有新建：taskCreated 如实为 false，返回的是当时那张卡。
+		taskCreated: response.createdByEarlierRequestWithSameIdempotencyKey !== true,
+		createdByEarlierRequestWithSameIdempotencyKey: response.createdByEarlierRequestWithSameIdempotencyKey === true,
+		idempotencyKey,
+		idempotencyKeyDerivedByCli: explicitIdempotencyKey === null,
+		...describePeerInstanceTargetForOutput(peerInstanceTarget),
+		...(response.resolvedSettings === undefined ? {} : { resolvedSettings: response.resolvedSettings }),
+		...(response.resolvedSettingsFingerprint
+			? { resolvedSettingsFingerprint: response.resolvedSettingsFingerprint }
+			: {}),
+		...(response.warnings ? { warnings: response.warnings, needsAttention: response.needsAttention === true } : {}),
+		task: {
+			id: response.taskId ?? created?.id ?? null,
+			taskIncarnationCreatedAtEpochMs: response.taskIncarnationCreatedAtEpochMs ?? created?.createdAt ?? null,
+			column: "backlog",
+			stillExistsOnOwningInstanceBoard: created !== null,
+			...(created
+				? {
+						title: created.title,
+						prompt: created.prompt,
+						baseRef: created.baseRef,
+						startInPlanMode: created.startInPlanMode,
+						taskAgentPermissionMode: created.taskAgentPermissionMode ?? DEFAULT_TASK_AGENT_PERMISSION_MODE,
+						...(created.agentId ? { agentId: created.agentId } : {}),
+						worktreeMode: created.worktreeMode ?? "branch",
+					}
+				: {}),
+		},
+	};
 }
 
 function toTaskCreateRequestedSettings(input: TaskCreateCommandInput): TaskCreateRequestedSettings {
@@ -807,6 +1166,7 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 	const createMutation = await applyKanbanCliTaskBoardMutationThroughRuntime(runtimeClient, {
 		kanbanCliTaskBoardMutationKind: "create_backlog_task_card",
 		backlogTaskCardFieldValuesResolvedByKanbanCli: {
+			resolvedStartupSettings: effectiveSettings.resolvedSettings,
 			title: input.title,
 			taskDescription: input.taskDescription,
 			backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText,
@@ -916,13 +1276,32 @@ async function updateTaskCommand(input: {
 		throw new Error("task update requires at least one field to change.");
 	}
 
-	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
-	const workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+	const {
+		workspaceId,
+		repoPath: workspaceRepoPath,
+		peerInstanceTarget,
+	} = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
+	if (peerInstanceTarget) {
+		// 这些值指向本机的文件或本机 agent 的原生会话，在所属实例上没有意义；清除（inherit）照常允许。
+		const localOnlyValues = [
+			[input.prepFilePath, "--prep-file-path"],
+			[input.parentSessionId, "--parent-session-id"],
+			[input.taskAgentSessionInitializationId, "--agent-session-initialization-id"],
+		]
+			.filter(([value]) => typeof value === "string")
+			.map(([, optionName]) => optionName);
+		if (localOnlyValues.length > 0) {
+			throw new Error(
+				`这些选项指向本机的文件或会话，不能用于其他实例上的任务：${localOnlyValues.join("、")}（清除用 inherit 仍可以）。`,
+			);
+		}
+	}
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
 	// 只传原始输入：与卡片现值的合并在 runtime 的 board 锁内对最新卡片进行，CLI 这边不做读-改-写，
 	// 否则两次读写之间别人的更新会被这次整卡回写抹掉。
 	const updated = await runtimeClient.taskCardAction.updateTaskCardFieldValues.mutate({
 		taskId: input.taskId,
+		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
 		taskCardFieldUpdate: {
 			taskCardFieldUpdateInputKind: "kanban_cli_task_update_command_raw_arguments",
 			kanbanCliTaskCardFieldUpdateRawInput: {
@@ -963,9 +1342,12 @@ async function startTask(input: {
 	projectPath?: string;
 	overrideUnmetBacklogStartConditionsOperationId?: string;
 	overrideUnmetBacklogStartConditionsReason?: string;
+	discardPriorConversation?: boolean;
 }): Promise<JsonRecord> {
-	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
-	const workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+	const { workspaceId, repoPath: workspaceRepoPath } = await resolveRuntimeWorkspaceRequestTarget(
+		input.projectPath,
+		input.cwd,
+	);
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
 	// runtime 一次做完：只收 backlog / in_progress 的卡 → 先移列到 in_progress → ensure worktree → 起会话
 	// （会话已在 agent 回合就不重复起）。卡不存在 / 所在列不允许时 runtime 抛错，原文案与迁移前 CLI 本地报错一致。
@@ -976,6 +1358,9 @@ async function startTask(input: {
 		throw new Error("覆盖条件须同时提供当前复核操作 ID 与原因。");
 	const started = await runtimeClient.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress.mutate({
 		taskId: input.taskId,
+		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
+		// 只在显式要求时才发：较旧的所属实例不认识这个字段。
+		...(input.discardPriorConversation ? { discardPriorAgentConversationAndStartFresh: true as const } : {}),
 		overrideUnmetBacklogTaskStartConditions: input.overrideUnmetBacklogStartConditionsOperationId
 			? {
 					operationId: input.overrideUnmetBacklogStartConditionsOperationId,
@@ -994,6 +1379,20 @@ async function startTask(input: {
 				started.taskCardSnapshotAfterAction.taskSessionSummaryPersistedInWorkspaceSessionsFile,
 			),
 			readinessReview: started.taskCardSnapshotAfterAction.taskCard.backlogTaskStartReadinessReview,
+		};
+	// in_progress 卡已有既往对话：runtime 拒绝以 Initial Prompt 全新开局。以失败退出，带上续接命令。
+	if (started.agentSessionStartOutcome === "agent_session_has_prior_conversation_so_fresh_start_was_refused")
+		return {
+			ok: false,
+			started: false,
+			reason: "agent_session_has_prior_conversation",
+			error: started.agentSessionStartFailureMessage,
+			next_action: describeTaskCliCommandForSameTarget("resume", input.taskId, input.projectPath),
+			task: formatTaskRecordWithSessionSummary(
+				started.taskCardSnapshotAfterAction.taskCard,
+				started.taskCardSnapshotAfterAction.boardColumnIdContainingTaskCard,
+				started.taskCardSnapshotAfterAction.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+			),
 		};
 	// 执行期失败时卡已留在 in_progress（backlog 单向）；命令照旧以失败退出，带回 runtime 给的原因。
 	if (
@@ -1016,9 +1415,27 @@ async function startTask(input: {
 	};
 
 	if (!started.taskCardWasMovedIntoInProgressColumnByThisAction) {
+		// 「已跳过」也用于开启复核核对到原启动已发生、而会话此刻不在跑的情形（例如 runtime 重启后）：
+		// 按快照里的内存摘要如实说，并指向续接，不说「正在工作」。
+		const liveMainSession = started.taskCardSnapshotAfterAction.taskSessionSummaryLiveInRuntimeProcessMemory;
+		const skippedWhileAgentNotWorking =
+			started.agentSessionStartOutcome === "agent_session_already_in_agent_turn_so_start_was_skipped" &&
+			!(liveMainSession && resolveSessionFacets(liveMainSession).turnOwner === "agent");
+		if (skippedWhileAgentNotWorking)
+			return {
+				ok: true,
+				message: `Task "${input.taskId}" was already started (its original start is confirmed) and its agent is not working now; nothing was started.`,
+				next_action: describeTaskCliCommandForSameTarget("resume", input.taskId, input.projectPath),
+				task: startedTaskRecord,
+			};
 		return {
 			ok: true,
-			message: `Task "${input.taskId}" is already in progress.`,
+			message:
+				started.agentSessionStartOutcome === "agent_session_already_in_agent_turn_so_start_was_skipped"
+					? `Task "${input.taskId}" is already in progress and its agent is working; nothing was started.`
+					: input.discardPriorConversation
+						? `Task "${input.taskId}" was already in progress; a fresh session was started with its Initial Prompt (any prior conversation was not resumed).`
+						: `Task "${input.taskId}" was already in progress; its never-launched session was started.`,
 			task: startedTaskRecord,
 		};
 	}
@@ -1027,6 +1444,93 @@ async function startTask(input: {
 		ok: true,
 		task: startedTaskRecord,
 	};
+}
+
+// next_action 里给出的同目标命令：保留调用方给的项目路径；跨实例目标改用全局 --instance / --project（实例用 ID，
+// 名称可能重名），照抄不会落到本机的同号卡上。
+export function describeTaskCliCommandForSameTarget(
+	subcommand: "start" | "resume",
+	taskId: string,
+	projectPath: string | undefined,
+): string {
+	const peerTarget = getActivePeerInstanceTaskTarget();
+	if (peerTarget)
+		return `kanban task --instance ${peerTarget.owningInstance.persistentKanbanInstanceId} --project ${JSON.stringify(peerTarget.workspaceIdOnOwningInstance)}${
+			peerTarget.expectedTaskIncarnationCreatedAtEpochMs != null
+				? ` --expect-task-incarnation ${peerTarget.expectedTaskIncarnationCreatedAtEpochMs}`
+				: ""
+		} ${subcommand} --task-id ${taskId}`;
+	return `kanban task ${subcommand} --task-id ${taskId}${projectPath ? ` --project-path ${JSON.stringify(projectPath)}` : ""}`;
+}
+
+// 与界面 Restart this agent session 相同：按记录的原生会话续接主会话，不重投 Initial Prompt、不移列。
+async function resumeTask(input: { cwd: string; taskId: string; projectPath?: string }): Promise<JsonRecord> {
+	const { workspaceId } = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
+	const resumed = await createRuntimeTrpcClient(
+		workspaceId,
+	).taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt.mutate({
+		taskId: input.taskId,
+		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
+	});
+	const snapshot = resumed.taskCardSnapshotAfterAction;
+	const task = formatTaskRecordWithSessionSummary(
+		snapshot.taskCard,
+		snapshot.boardColumnIdContainingTaskCard,
+		resumed.resumedAgentSessionSummary ??
+			snapshot.taskSessionSummaryLiveInRuntimeProcessMemory ??
+			snapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+	);
+	const common = {
+		outcome: resumed.mainAgentSessionResumeOutcome,
+		resumed_native_session_id: resumed.resumedNativeConversationSessionId,
+		...(resumed.ensuredTaskWorktreeWarningMessage
+			? { worktree_warning: resumed.ensuredTaskWorktreeWarningMessage }
+			: {}),
+		task,
+	};
+	switch (resumed.mainAgentSessionResumeOutcome) {
+		case "agent_session_resumed":
+			return { ok: true, resumed: true, ...common };
+		case "agent_session_already_running":
+			return {
+				ok: true,
+				resumed: false,
+				message: `Task "${input.taskId}" main agent session is already running; nothing was restarted.`,
+				...common,
+			};
+		case "no_prior_agent_conversation_to_resume":
+			return {
+				ok: false,
+				resumed: false,
+				error: resumed.mainAgentSessionResumeFailureMessage,
+				next_action: describeTaskCliCommandForSameTarget("start", input.taskId, input.projectPath),
+				...common,
+			};
+		case "agent_session_explicitly_stopped_by_user":
+			return {
+				ok: false,
+				resumed: false,
+				error: resumed.mainAgentSessionResumeFailureMessage,
+				next_action: "请用户在界面打开该任务并重新启动会话；程序化续接不越过显式 Stop。",
+				...common,
+			};
+		case "task_worktree_ensure_failed":
+			return { ok: false, resumed: false, error: resumed.mainAgentSessionResumeFailureMessage, ...common };
+		case "agent_session_resume_failed":
+			return {
+				ok: false,
+				resumed: false,
+				error: resumed.mainAgentSessionResumeFailureMessage,
+				next_action: snapshot.taskCard.mainTaskConversationSessionId
+					? `先按 error 排查（例如转录是否还在、终端里的报错）。这张卡交接过主会话（当前主会话 ${snapshot.taskCard.mainTaskConversationSessionId}），--discard-prior-conversation 不能替换它；确认旧对话无法续接时，请用户在界面处理该会话。`
+					: `先按 error 排查（例如转录是否还在、终端里的报错）。确认旧对话无法续接、且用户同意放弃它时，才用 \`${describeTaskCliCommandForSameTarget("start", input.taskId, input.projectPath)} --discard-prior-conversation\` 以 Initial Prompt 全新开局（旧对话的上下文不会带过去）${
+							snapshot.boardColumnIdContainingTaskCard === "in_progress"
+								? ""
+								: "；start 只在 In Progress 列执行，卡现在不在那里，需要用户先在界面把它移回 In Progress"
+						}。`,
+				...common,
+			};
+	}
 }
 
 // 「park」：标记一个已 dispatch 后台工作、正等其完成的 in-progress 终端 agent 任务，使它结束本轮发出的裸 Stop
@@ -1444,13 +1948,53 @@ interface TaskMessageCommandResult extends JsonRecord {
 	agent_idle_gate_passed_at?: string | null;
 	required_native_independent_user_turn_session_id?: string;
 	required_native_independent_user_turn_session_incarnation_id?: string;
+	// ↓ 仅「可能已送达」的失败才有：调用方据此不换新 key 重发，按原 key 复查。
+	submission_may_have_started?: true;
+	next_action?: string;
+	late_delivery_confirmation?: TaskMessageInjectionRecord["late_delivery_confirmation"];
+}
+
+// 可能已送达时给调用方的下一步。只有可迟到改判的两种原因才承诺「复查会更新为送达」。
+function describeTaskMessagePossiblyDeliveredNextAction(record: TaskMessageInjectionRecord): string {
+	return isTaskMessageInjectionRecordLateConfirmable(record)
+		? "可能已送达：不要换新 key 重发。先在目标会话里查看是否已出现；稍后用 message-status 按原 key 复查，迟到的接收证据会把它更新为送达。"
+		: "可能已送达：不要换新 key 重发。先在目标会话里查看是否已出现，再决定是否需要补发。";
+}
+
+// 程序化消息因目标会话不在运行而投递失败时的下一步。只写当前产品里走得通的动作；原 key 已落定为失败，
+// 重发要换新 key。
+export function describeTaskMessageSessionWakeFailureNextAction(input: {
+	sessionWake: RuntimeTaskChatSendResponse["programmaticMessageSessionWake"];
+	taskId: string;
+	projectPath: string | undefined;
+	// 目标不是主会话时给出侧会话的精确续接命令所需的字段。
+	sideSession: { sessionId: string; taskIncarnationCreatedAtEpochMs: number } | null;
+}): string | undefined {
+	const { sessionWake } = input;
+	if (!sessionWake || sessionWake.outcome === "woken" || sessionWake.outcome === "already_live") return undefined;
+	const resendHint = "会话恢复运行后，用新的 idempotency key 重发。";
+	switch (sessionWake.reason) {
+		case "explicitly_stopped":
+			return "用户显式 Stop 了目标会话，程序化消息不会唤醒它；请用户在界面重新启动该会话。";
+		case "awaiting_modal_user_decision":
+			return "目标会话停在等待用户作答（提问 / 计划审阅 / 权限 / 输入）处，程序化消息不能替人作答；请用户先处理。";
+		case "task_execution_prohibited":
+			return "任务当前不可执行（已结案、跨实例迁移围栏等），消息不会送达。";
+		case "project_consolidation_pending":
+		case "main_session_handover_suspending_automatic_actions":
+			return `任务正在合并项目或交接主会话，暂停自动动作；完成后${resendHint}`;
+		default:
+			return input.sideSession
+				? `先用 \`kanban task conversation-session resume --task-id ${input.taskId} --task-incarnation ${input.sideSession.taskIncarnationCreatedAtEpochMs} --session-id ${input.sideSession.sessionId}${input.projectPath ? ` --project-path ${JSON.stringify(input.projectPath)}` : ""}\` 恢复目标会话，${resendHint}`
+				: `先用 \`${describeTaskCliCommandForSameTarget("resume", input.taskId, input.projectPath)}\` 按记录的原生会话续接主会话（它会说明接不上的原因），${resendHint}`;
+	}
 }
 
 function hashPrompt(prompt: string): string {
 	return createHash("sha256").update(prompt, "utf8").digest("hex");
 }
 
-function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
+export function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMessageCommandResult {
 	return {
 		ok: true,
 		task_id: record.task_id,
@@ -1491,6 +2035,13 @@ function toTaskMessageCommandResult(record: TaskMessageInjectionRecord): TaskMes
 					agent_idle_gate_passed_at: record.agent_idle_gate_passed_at ?? null,
 				}
 			: {}),
+		...(isTaskMessageInjectionRecordPossiblyDelivered(record)
+			? {
+					submission_may_have_started: true as const,
+					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
+				}
+			: {}),
+		...(record.late_delivery_confirmation ? { late_delivery_confirmation: record.late_delivery_confirmation } : {}),
 	};
 }
 
@@ -1573,6 +2124,25 @@ async function sendTaskMessageCommand(input: {
 		throw new Error("task message prompt cannot be empty.");
 	}
 	const promptSha256 = hashPrompt(prompt);
+	const peerInstanceTarget = getActivePeerInstanceTaskTarget();
+	if (peerInstanceTarget) {
+		if (input.requiredNativeIndependentUserTurnSessionId) {
+			throw new Error("--require-native-independent-user-turn-for-session 只能用于本机任务。");
+		}
+		return (await sendTaskMessageToPeerInstanceTask({
+			peerInstanceTarget,
+			taskId,
+			source,
+			idempotencyKey,
+			attemptId,
+			prompt,
+			promptSha256,
+			agentIdleGate: agentIdleGate ? { maxWaitForAgentIdleMs: agentIdleGate.maxWaitForAgentIdleMs } : null,
+			waitForTerminalStatus: input.waitForTerminalStatus ?? false,
+			waitTimeoutMs: input.waitTimeoutMs,
+		})) as TaskMessageCommandResult;
+	}
+	if (!input.projectPath?.trim()) throw new Error("task message requires --project-path.");
 	const workspace = await resolveRuntimeWorkspace(input.projectPath, input.cwd, {
 		autoCreateIfMissing: false,
 	});
@@ -1696,12 +2266,32 @@ async function sendTaskMessageCommand(input: {
 	const messageId = chatResponse.message?.id ?? null;
 	const summary = chatResponse.summary ?? null;
 	if (!chatResponse.ok || !messageId || !summary) {
+		const sessionWake = chatResponse.programmaticMessageSessionWake;
 		await settleFailure(
 			chatResponse.terminalDelivery?.reason ?? "no_active_terminal_session",
-			chatResponse.terminalDelivery?.failureNote ?? chatResponse.error,
+			joinTaskMessageDeliveryFailureDetail(
+				chatResponse.terminalDelivery?.failureNote ?? chatResponse.error,
+				sessionWake,
+			),
 		);
 		const failureResult = await readTaskMessageRecordOrThrow(ledgerPath, taskId, idempotencyKey);
-		return toTaskMessageCommandResult(failureResult);
+		const nextAction = describeTaskMessageSessionWakeFailureNextAction({
+			sessionWake,
+			taskId,
+			projectPath: input.projectPath,
+			sideSession:
+				preflight.targetTaskConversationSessionId === resolveMainTaskConversationSessionId(taskRecord.task)
+					? null
+					: {
+							sessionId: preflight.targetTaskConversationSessionId,
+							taskIncarnationCreatedAtEpochMs: taskRecord.task.createdAt,
+						},
+		});
+		return {
+			...toTaskMessageCommandResult(failureResult),
+			...(sessionWake ? { session_wake_outcome: sessionWake } : {}),
+			...(nextAction ? { next_action: nextAction } : {}),
+		};
 	}
 
 	// runtime 给了即时终态（Cline SDK 通道摄入即确认）就当场落定；给的是 pending 则原样保留，
@@ -1828,12 +2418,189 @@ async function resolveTaskMessageResult(input: {
 	return toTaskMessageCommandResult(latest);
 }
 
+// ── 另一个实例上的任务：投递记录在所属实例的账本里，CLI 经本机 runtime 转发去建、去查 ──────────────────
+
+function toPeerInstanceTaskMessageCommandResult(
+	peerInstanceTarget: ActivePeerInstanceTaskTarget,
+	originalIdempotencyKey: string,
+	response: { owningInstanceLedgerIdempotencyKey: string; record: Record<string, unknown> | null },
+	extra: JsonRecord = {},
+): JsonRecord {
+	if (!response.record) throw new Error("unknown_idempotency_key");
+	return {
+		...toTaskMessageCommandResult(response.record as unknown as TaskMessageInjectionRecord),
+		// 对调用方报它自己用的键；所属实例账本里带来源实例前缀的键另列，供到所属实例排查时对照。
+		idempotency_key: originalIdempotencyKey,
+		owningInstanceLedgerIdempotencyKey: response.owningInstanceLedgerIdempotencyKey,
+		...describePeerInstanceTargetForOutput(peerInstanceTarget),
+		...extra,
+	};
+}
+
+async function readPeerInstanceTaskMessageStatus(
+	peerInstanceTarget: ActivePeerInstanceTaskTarget,
+	taskId: string,
+	idempotencyKey: string,
+	signal?: AbortSignal,
+) {
+	return await createRuntimeTrpcClient(
+		peerInstanceTarget.qualifiedWorkspaceId,
+	).runtime.getPeerInstanceOriginatedTaskMessageStatus.query({ taskId, idempotencyKey }, signal ? { signal } : {});
+}
+
+// 跨实例命令的每一次网络往返都必须落在 CLI 硬超时之内：被硬超时杀掉时 stdout 一个字节都没有，
+// 调用方连「结果未确认、请按原键查询」都拿不到。这里按 CLI 剩余时间给每次请求一个中止信号。
+const PEER_INSTANCE_COMMAND_HARD_TIMEOUT_MARGIN_MS = 2_500;
+const PEER_INSTANCE_COMMAND_MINIMUM_USEFUL_REQUEST_BUDGET_MS = 1_000;
+
+function createPeerInstanceCommandDeadline() {
+	// AbortSignal.timeout 只接受整数毫秒。
+	const deadlineAtEpochMs = Math.floor(
+		Date.now() + resolveCliHardTimeoutMs() - process.uptime() * 1000 - PEER_INSTANCE_COMMAND_HARD_TIMEOUT_MARGIN_MS,
+	);
+	return {
+		remainingMs: () => deadlineAtEpochMs - Date.now(),
+		// 剩余时间不够一次有意义的往返时返回 null：调用方据此直接给出结论，而不是发一个注定超时的请求。
+		signal: (): AbortSignal | null => {
+			const remaining = deadlineAtEpochMs - Date.now();
+			return remaining < PEER_INSTANCE_COMMAND_MINIMUM_USEFUL_REQUEST_BUDGET_MS
+				? null
+				: AbortSignal.timeout(remaining);
+		},
+	};
+}
+
+// 写请求失败后，所属实例是否可能已经执行。权限、参数、对端明确拒绝、确定没发出去——这些不需要对账；
+// 转发层报「结果未确认」、本机等不到应答、连接中断，才需要先按原键查结果。
+function isPeerInstanceWriteOutcomeUnconfirmed(error: unknown): boolean {
+	const code =
+		typeof error === "object" && error !== null
+			? (error as { data?: { code?: unknown } | null }).data?.code
+			: undefined;
+	if (typeof code !== "string") return true;
+	return (
+		code === "BAD_GATEWAY" || code === "GATEWAY_TIMEOUT" || code === "TIMEOUT" || code === "INTERNAL_SERVER_ERROR"
+	);
+}
+
+async function sendTaskMessageToPeerInstanceTask(input: {
+	peerInstanceTarget: ActivePeerInstanceTaskTarget;
+	taskId: string;
+	source: string;
+	idempotencyKey: string;
+	attemptId?: string;
+	prompt: string;
+	promptSha256: string;
+	agentIdleGate: { maxWaitForAgentIdleMs: number } | null;
+	waitForTerminalStatus: boolean;
+	waitTimeoutMs?: number;
+}): Promise<JsonRecord> {
+	const deadline = createPeerInstanceCommandDeadline();
+	const client = createRuntimeTrpcClient(input.peerInstanceTarget.qualifiedWorkspaceId);
+	const request = {
+		taskId: input.taskId,
+		...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
+		...(input.attemptId ? { targetTaskConversationSessionId: input.attemptId } : {}),
+		text: input.prompt,
+		source: input.source,
+		idempotencyKey: input.idempotencyKey,
+		promptSha256: input.promptSha256,
+		...(input.agentIdleGate ? { agentIdleGate: input.agentIdleGate } : {}),
+	};
+	const resultUnconfirmed = (detail: string) =>
+		new Error(
+			`这条消息的投递结果未确认（${detail}）：所属实例「${input.peerInstanceTarget.owningInstance.displayName}」可能已经受理。` +
+				`请用 kanban task --instance … message-status --task-id ${input.taskId} --idempotency-key ${input.idempotencyKey} 按原键查询；` +
+				"用同一个键重发也只会得到同一条消息。",
+		);
+	const deliver = async (signal: AbortSignal | null) => {
+		if (!signal) throw resultUnconfirmed("CLI 剩余时间不够再发一次请求");
+		return await client.runtime.deliverPeerInstanceOriginatedTaskMessage.mutate(request, { signal });
+	};
+
+	type DeliveryResponse = Awaited<ReturnType<typeof client.runtime.deliverPeerInstanceOriginatedTaskMessage.mutate>>;
+	let response: DeliveryResponse | null = null;
+	let reconciledAfterTransportFailure: Awaited<ReturnType<typeof readPeerInstanceTaskMessageStatus>> | null = null;
+	try {
+		response = await deliver(deadline.signal());
+	} catch (deliveryError) {
+		if (!isPeerInstanceWriteOutcomeUnconfirmed(deliveryError)) throw deliveryError;
+		// 请求发出后结果不明，所属实例可能已经受理：先按原请求身份查结果，再决定是否重发。
+		// 查到记录就直接用它；确认没有记录才用同一个键重发一次（所属实例按键去重，重发不会变成第二条消息）。
+		const statusSignal = deadline.signal();
+		const afterFailure = statusSignal
+			? await readPeerInstanceTaskMessageStatus(
+					input.peerInstanceTarget,
+					input.taskId,
+					input.idempotencyKey,
+					statusSignal,
+				).catch(() => null)
+			: null;
+		if (afterFailure === null) throw resultUnconfirmed(toErrorMessage(deliveryError));
+		if (afterFailure.found) {
+			reconciledAfterTransportFailure = afterFailure;
+		} else {
+			try {
+				response = await deliver(deadline.signal());
+			} catch (resendError) {
+				if (!isPeerInstanceWriteOutcomeUnconfirmed(resendError)) throw resendError;
+				throw resultUnconfirmed(toErrorMessage(resendError));
+			}
+		}
+	}
+	if (response && !response.ok) throw new Error(response.error ?? "所属实例未受理这条消息。");
+	let latest: { owningInstanceLedgerIdempotencyKey: string; record: Record<string, unknown> | null } =
+		response ?? (reconciledAfterTransportFailure as NonNullable<typeof reconciledAfterTransportFailure>);
+	if (input.waitForTerminalStatus) {
+		const waitUntilEpochMs =
+			Date.now() +
+			Math.min(input.waitTimeoutMs ?? TASK_MESSAGE_TERMINAL_STATUS_WAIT_DEFAULT_TIMEOUT_MS, deadline.remainingMs());
+		const isSettled = (record: Record<string, unknown> | null) =>
+			record !== null &&
+			isTaskMessageTerminalDeliveryStatusSettled(
+				record.terminal_delivery_status as TaskMessageTerminalDeliveryStatus,
+			);
+		while (
+			!isSettled(latest.record) &&
+			waitUntilEpochMs - Date.now() >
+				TASK_MESSAGE_TERMINAL_STATUS_POLL_INTERVAL_MS + PEER_INSTANCE_COMMAND_MINIMUM_USEFUL_REQUEST_BUDGET_MS
+		) {
+			await new Promise((resolve) => setTimeout(resolve, TASK_MESSAGE_TERMINAL_STATUS_POLL_INTERVAL_MS));
+			// 每次轮询都是一次跨机往返，同样不能越过等待截止；读不到（对端暂时不可达）不算失败，保留上一次读到的真实状态。
+			latest =
+				(await readPeerInstanceTaskMessageStatus(
+					input.peerInstanceTarget,
+					input.taskId,
+					input.idempotencyKey,
+					AbortSignal.timeout(Math.max(1, Math.floor(waitUntilEpochMs - Date.now()))),
+				).catch(() => null)) ?? latest;
+		}
+	}
+	return toPeerInstanceTaskMessageCommandResult(
+		input.peerInstanceTarget,
+		input.idempotencyKey,
+		latest,
+		response
+			? { deliveredMessageOriginLine: response.deliveredMessageOriginLine }
+			: { reconciledByOriginalRequestIdentityAfterTransportFailure: true },
+	);
+}
+
 async function readTaskMessageStatusCommand(input: {
 	cwd: string;
 	taskId: string;
 	projectPath?: string;
 	idempotencyKey: string;
 }): Promise<JsonRecord> {
+	const peerInstanceTarget = getActivePeerInstanceTaskTarget();
+	if (peerInstanceTarget) {
+		return toPeerInstanceTaskMessageCommandResult(
+			peerInstanceTarget,
+			input.idempotencyKey.trim(),
+			await readPeerInstanceTaskMessageStatus(peerInstanceTarget, input.taskId.trim(), input.idempotencyKey.trim()),
+		);
+	}
+	if (!input.projectPath?.trim()) throw new Error("task message-status requires --project-path.");
 	const workspace = await resolveRuntimeWorkspace(input.projectPath, input.cwd, { autoCreateIfMissing: false });
 	const record = await readTaskMessageRecordOrThrow(
 		getTaskMessageInjectionLedgerPath(workspace.statePath),
@@ -1847,10 +2614,15 @@ interface TaskMessageCancelCommandResult extends JsonRecord {
 	ok: true;
 	task_id: string;
 	idempotency_key: string;
-	cancel_result: "cancelled_before_delivery" | "already_delivered";
+	cancel_result: TaskMessageCancelResultValue;
 	terminal_delivery_status: TaskMessageTerminalDeliveryStatus;
 	terminal_delivery_failure_reason?: TaskMessageTerminalDeliveryFailureReason;
+	submission_may_have_started?: true;
+	next_action?: string;
 }
+
+// delivery_outcome_unconfirmed：取消时投递已落定为「可能已送达」的失败——既没拦下、也不能说已送达。
+type TaskMessageCancelResultValue = "cancelled_before_delivery" | "already_delivered" | "delivery_outcome_unconfirmed";
 
 // runtime 侧的权威取消结论（tRPC cancelTaskChatDelivery 的 cancelResult）。比对外契约多一个取值：
 // no_pending_delivery —— runtime 内存里根本没有这条在途投递（从未到达、已落定、或已被取代）。
@@ -1924,14 +2696,17 @@ export async function resolveTaskMessageCancelResult(input: {
 // 分支，而消息其实要么根本没投出去（no_active_terminal_session 等），要么还躺在输入框里没确认提交
 // （submit_confirmation_budget_exhausted）——那正是 2026-08-08 那 49 分钟事故的形态。
 function resolveTaskMessageCancelResultValue(
-	status: TaskMessageTerminalDeliveryStatus,
+	record: Pick<TaskMessageInjectionRecord, "terminal_delivery_status" | "terminal_delivery_failure_reason">,
 	runtimeCancelResult: RuntimeTaskChatDeliveryCancelResult | null,
-): "cancelled_before_delivery" | "already_delivered" {
+): TaskMessageCancelResultValue {
+	const status = record.terminal_delivery_status;
 	// 只有「已确认提交给 agent」的两个终态才算已送达。
 	if (status === "delivered_and_submit_confirmed" || status === "delivered_queued_behind_active_agent_turn") {
 		return "already_delivered";
 	}
-	// delivery_failed：无论 reason 是什么都不是「已送达」，一律报未送达。
+	// 「可能已送达」的失败（已交给 agent、未取得接收证据）：取消没有拦下任何东西，报成拦下会诱导重发。
+	if (isTaskMessageInjectionRecordPossiblyDelivered(record)) return "delivery_outcome_unconfirmed";
+	// 其余 delivery_failed：确定没进入 agent，报未送达。
 	if (status === "delivery_failed") {
 		return "cancelled_before_delivery";
 	}
@@ -1949,10 +2724,16 @@ export function buildTaskMessageCancelResult(input: {
 		ok: true,
 		task_id: record.task_id,
 		idempotency_key: record.idempotency_key,
-		cancel_result: resolveTaskMessageCancelResultValue(record.terminal_delivery_status, input.runtimeCancelResult),
+		cancel_result: resolveTaskMessageCancelResultValue(record, input.runtimeCancelResult),
 		terminal_delivery_status: record.terminal_delivery_status,
 		...(record.terminal_delivery_failure_reason
 			? { terminal_delivery_failure_reason: record.terminal_delivery_failure_reason }
+			: {}),
+		...(isTaskMessageInjectionRecordPossiblyDelivered(record)
+			? {
+					submission_may_have_started: true as const,
+					next_action: describeTaskMessagePossiblyDeliveredNextAction(record),
+				}
 			: {}),
 	};
 }
@@ -2001,6 +2782,37 @@ async function runTaskCommand(handler: () => Promise<JsonRecord>): Promise<void>
 
 export function registerTaskCommand(program: Command): void {
 	const task = program.command("task").alias("tasks").description("Manage Kanban board tasks from the CLI.");
+	task
+		.option("--instance <name|id>", "把命令指向另一个已配对实例（显示名或持久实例 ID）；须同时给出 --project。")
+		.option("--project <workspaceId>", "所属实例上的项目 ID；只与 --instance 一起使用。")
+		.option(
+			"--expect-task-incarnation <createdAtEpochMs>",
+			"仅与 --instance 一起使用：目标卡的创建时间（task get 输出的 createdAt）。写命令交给所属实例核对，同号任务被删除重建后不会写到新卡上。",
+		)
+		.hook("preAction", async (_taskCommand, actionCommand) => {
+			const subcommandNames: string[] = [];
+			for (let command: Command | null = actionCommand; command && command !== task; command = command.parent) {
+				subcommandNames.unshift(command.name());
+			}
+			try {
+				await activatePeerInstanceTaskTargetFromCommandOptions({
+					options: task.opts<{ instance?: string; project?: string; expectTaskIncarnation?: string }>(),
+					taskSubcommandPath: subcommandNames.join(" "),
+					subcommandLocalProjectPath: actionCommand.opts<{ projectPath?: string }>().projectPath,
+					subcommandTaskIdOptionValueSource: actionCommand.getOptionValueSource("taskId"),
+					listPairedPeers: async () =>
+						(await createRuntimeTrpcClient(null).peerInstanceAccess.listPairedPeers.query()).peers,
+				});
+			} catch (error) {
+				// 任务命令约定 stdout 是一份 JSON：调用方（常是 agent）按它判断结果，不读 stderr。
+				printJson({ ok: false, error: toErrorMessage(error) });
+				throw new PeerInstanceTaskTargetRejectedAndReportedError(toErrorMessage(error));
+			}
+		});
+	const resolveWorkspaceIdForInjectedTaskSubcommands = async (projectPath: string | undefined) =>
+		getActivePeerInstanceTaskTarget()
+			? (await resolveRuntimeWorkspaceRequestTarget(projectPath, process.cwd())).workspaceId
+			: resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd()));
 	registerTaskVisualizationCommand(task);
 	registerTaskExternalWorkflowCommands(task, {
 		resolveWorkspace: async (projectPath) =>
@@ -2009,6 +2821,11 @@ export function registerTaskCommand(program: Command): void {
 		run: runTaskCommand,
 	});
 	registerTaskConversationSessionCommands(task, {
+		resolveWorkspace: resolveWorkspaceIdForInjectedTaskSubcommands,
+		createClient: createRuntimeTrpcClient,
+		run: runTaskCommand,
+	});
+	registerTaskPeerClaimCommands(task, {
 		resolveWorkspace: async (projectPath) =>
 			resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd())),
 		createClient: createRuntimeTrpcClient,
@@ -2140,12 +2957,15 @@ export function registerTaskCommand(program: Command): void {
 			.option("--project-path <path>", "项目主仓库路径。")
 			.action(async (options: { taskId: string; projectPath?: string }) => {
 				await runTaskCommand(async () => {
-					const workspaceRepoPath = await resolveWorkspaceRepoPath(options.projectPath, process.cwd());
-					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+					const { workspaceId, repoPath: workspaceRepoPath } = await resolveRuntimeWorkspaceRequestTarget(
+						options.projectPath,
+						process.cwd(),
+					);
 					const result = await createRuntimeTrpcClient(
 						workspaceId,
 					).taskCardAction.setTaskCardShelvingStateWithoutSessionSideEffects.mutate({
 						taskId: options.taskId,
+						...expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget(),
 						isShelved: commandName === "shelve",
 					});
 					const snapshot = result.taskCardSnapshotAfterAction;
@@ -2166,7 +2986,8 @@ export function registerTaskCommand(program: Command): void {
 	task
 		.command("get-current-task")
 		.description("按当前会话绑定查询宿主任务；不从 cwd 推测身份，返回结构与 task get 相同。")
-		.action(async () => {
+		.option("--include-source-request", "显式读取建卡时记录的来源原文。无可核实记录时返回 null。")
+		.action(async (options: { includeSourceRequest?: boolean }) => {
 			await runTaskCommand(async () => {
 				const taskId = process.env.KANBAN_TASK_ID?.trim();
 				const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
@@ -2177,7 +2998,12 @@ export function registerTaskCommand(program: Command): void {
 					);
 				}
 				const workspace = await resolveRuntimeWorkspace(projectPath, process.cwd(), { autoCreateIfMissing: false });
-				const result = await getTaskFromRuntimeWorkspace(workspace, taskId, conversationSessionId);
+				const result = await getTaskFromRuntimeWorkspace(
+					workspace,
+					taskId,
+					conversationSessionId,
+					options.includeSourceRequest,
+				);
 				if (!result)
 					throw new Error(`当前会话绑定的 Task "${taskId}" 不在 ${workspace.repoPath}，请显式查询任务。`);
 				return result;
@@ -2315,7 +3141,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		)
 		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
 		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
-		.option("--agent-id <id>", "Agent override: claude | codex | droid | gemini | opencode | default.")
+		.option("--agent-id <id>", "Agent override, for example claude, codex, antigravity, or default.")
 		.option("--agent-session-initialization-id <uuid>", "Existing Claude, Codex, or Cursor session UUID.")
 		.option(
 			"--agent-session-initialization-mode <mode>",
@@ -2332,8 +3158,13 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			"--expect-resolved-settings-fingerprint <hash>",
 			"Fail closed (create nothing, exit 1) unless the resolved settings still hash to this value from an earlier --preview.",
 		)
+		.option(
+			"--idempotency-key <key>",
+			"仅与 --instance 一起使用：这一次建卡意图的稳定键。省略时 CLI 按发起会话、目标项目与建卡内容自动生成，原样重跑同一条命令只会得到同一张卡；要刻意建两张内容相同的卡时给不同的键。",
+		)
 		.action(
 			async (options: {
+				idempotencyKey?: string;
 				model?: string;
 				title?: string;
 				description?: string;
@@ -2384,6 +3215,16 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						prepFilePath: options.prepFilePath?.trim() || undefined,
 						expectResolvedSettingsFingerprint: options.expectResolvedSettingsFingerprint?.trim() || undefined,
 					};
+					const peerInstanceTarget = getActivePeerInstanceTaskTarget();
+					if (peerInstanceTarget) {
+						return await createTaskOnPeerInstance(peerInstanceTarget, taskCreateCommandInput, {
+							idempotencyKey: options.idempotencyKey,
+							preview: options.preview ?? false,
+						});
+					}
+					if (options.idempotencyKey !== undefined) {
+						throw new Error("--idempotency-key 只用于 --instance 指向其他实例的建卡。");
+					}
 					return options.preview
 						? await previewTaskCreate(taskCreateCommandInput)
 						: await createTask(taskCreateCommandInput);
@@ -2408,7 +3249,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		)
 		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
 		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
-		.option("--agent-id <id>", 'Agent override: claude | codex | droid | gemini | opencode. Use "default" to clear.')
+		.option("--agent-id <id>", 'Agent override, for example claude, codex, or antigravity. Use "default" to clear.')
 		.option(
 			"--agent-session-initialization-id <uuid>",
 			'Existing Claude, Codex, or Cursor session UUID. Use "inherit" to clear.',
@@ -2558,6 +3399,14 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			);
 		});
 	registerTaskNativeHistoryAuditCommand(task, runTaskCommand);
+	registerTaskIncidentHistoryCommand(task, {
+		queryRuntime: (workspaceId, input, timeoutMs) =>
+			createRuntimeTrpcClient(workspaceId, {
+				requestTimeoutMs: timeoutMs,
+				retryWhileKanbanRuntimeRestarts: false,
+			}).runtime.getTaskIncidentHistory.query(input),
+		runTaskCommand,
+	});
 	registerTaskRvfHistoryCommand(task, {
 		queryRuntime: (workspaceId, input, timeoutMs) =>
 			createRuntimeTrpcClient(workspaceId, {
@@ -2570,7 +3419,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 	task
 		.command("message")
 		.description("Inject a follow-up user message into an active task agent session.")
-		.requiredOption("--project-path <path>", "Workspace path for the Kanban project.")
+		.option("--project-path <path>", "Workspace path for the Kanban project. Required unless --instance is used.")
 		.requiredOption("--task-id <id>", "Task ID.")
 		.option("--prompt-file <path>", "UTF-8 file containing the complete follow-up message.")
 		.option("--prompt <text>", "Follow-up message text.")
@@ -2645,7 +3494,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 	task
 		.command("message-status")
 		.description("Read the honest delivery status of a previously injected task message.")
-		.requiredOption("--project-path <path>", "Workspace path for the Kanban project.")
+		.option("--project-path <path>", "Workspace path for the Kanban project. Required unless --instance is used.")
 		.requiredOption("--task-id <id>", "Task ID.")
 		.requiredOption("--idempotency-key <key>", "Task-scoped idempotency key of the injected message.")
 		.action(async (options: { projectPath: string; taskId: string; idempotencyKey: string }) => {
@@ -2680,7 +3529,9 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 
 	task
 		.command("start")
-		.description("Start a task session and move task to in_progress.")
+		.description(
+			"Start a never-launched task session and move the task to in_progress. Tasks with a prior conversation are refused; use `task resume`.",
+		)
 		.requiredOption("--task-id <id>", "Task ID.")
 		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
 		.option(
@@ -2691,12 +3542,17 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			"--override-unmet-backlog-start-conditions-reason <text>",
 			"覆盖开启条件的原因；不覆盖权限、Stop 或缺证门禁。",
 		)
+		.option(
+			"--discard-prior-conversation",
+			"放弃主会话的既往对话，以 Initial Prompt 全新开局。只在 `task resume` 确认接不上、且用户同意放弃旧对话时使用。",
+		)
 		.action(
 			async (options: {
 				taskId: string;
 				projectPath?: string;
 				overrideUnmetBacklogStartConditionsOperationId?: string;
 				overrideUnmetBacklogStartConditionsReason?: string;
+				discardPriorConversation?: boolean;
 			}) => {
 				await runTaskCommand(
 					async () =>
@@ -2707,10 +3563,25 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 							overrideUnmetBacklogStartConditionsOperationId:
 								options.overrideUnmetBacklogStartConditionsOperationId,
 							overrideUnmetBacklogStartConditionsReason: options.overrideUnmetBacklogStartConditionsReason,
+							discardPriorConversation: options.discardPriorConversation === true,
 						}),
 				);
 			},
 		);
+
+	task
+		.command("resume")
+		.description(
+			"按记录的原生会话续接任务的主 agent 会话（同界面 Restart this agent session）：不重投 Initial Prompt、不移列；Done 之外的列可用，显式 Stop 仍有效。",
+		)
+		.requiredOption("--task-id <id>", "任务 ID。")
+		.option("--project-path <path>", "项目主仓库路径，默认取当前目录所属项目。")
+		.action(async (options: { taskId: string; projectPath?: string }) => {
+			await runTaskCommand(
+				async () =>
+					await resumeTask({ cwd: process.cwd(), taskId: options.taskId, projectPath: options.projectPath }),
+			);
+		});
 
 	for (const commandName of ["assess-backlog-start-readiness", "get-backlog-start-readiness-report"] as const) {
 		task

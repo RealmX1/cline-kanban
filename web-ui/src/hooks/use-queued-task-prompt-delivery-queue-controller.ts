@@ -15,6 +15,7 @@ import {
 } from "@/runtime/queued-task-prompt-delivery-debug-reference";
 import {
 	createQueuedTaskPromptDeliveryFullTextReader,
+	fetchTaskPromptDeliveryHistory,
 	fetchTaskPromptDeliveryQueue,
 	mutateTaskPromptDeliveryQueue,
 } from "@/runtime/queued-task-prompt-delivery-query";
@@ -26,6 +27,7 @@ import {
 import type {
 	QueuedTaskPromptDeliveryMutation,
 	RuntimeQueuedTaskPromptDeliveryProjection,
+	RuntimeTaskPromptDeliveryHistoryResponse,
 	RuntimeTaskPromptDeliveryQueueMutateResponse,
 } from "@/runtime/types";
 import {
@@ -55,6 +57,10 @@ export interface QueuedTaskPromptDeliveryQueueController {
 	fetchDebugReference: (
 		projection: RuntimeQueuedTaskPromptDeliveryProjection,
 	) => Promise<QueuedTaskPromptDeliveryDebugReference>;
+	// 更早的投递记录（已离开热文件的长期历史）。缺省 = 当前上下文不提供历史（例如测试替身）。
+	fetchHistoryPage?: (
+		cursor: RuntimeTaskPromptDeliveryHistoryResponse["nextCursor"],
+	) => Promise<RuntimeTaskPromptDeliveryHistoryResponse>;
 }
 
 function createQueueEntryId(): string {
@@ -250,6 +256,29 @@ export function useQueuedTaskPromptDeliveryQueueController(
 		[workspaceId, workspaceTaskId, taskId],
 	);
 
+	const fetchHistoryPage = useCallback(
+		async (
+			cursor: RuntimeTaskPromptDeliveryHistoryResponse["nextCursor"],
+		): Promise<RuntimeTaskPromptDeliveryHistoryResponse> => {
+			if (!workspaceId) return { ok: false, entries: [], nextCursor: null, error: "没有可读取的项目。" };
+			try {
+				return await fetchTaskPromptDeliveryHistory(
+					workspaceId,
+					{ taskId, limit: 20, cursor },
+					AbortSignal.timeout(10_000),
+				);
+			} catch (error) {
+				return {
+					ok: false,
+					entries: [],
+					nextCursor: null,
+					error: error instanceof Error ? error.message : String(error),
+				};
+			}
+		},
+		[workspaceId, taskId],
+	);
+
 	return {
 		projections,
 		enqueuePromptForDeliveryAfterCurrentTurn,
@@ -261,5 +290,6 @@ export function useQueuedTaskPromptDeliveryQueueController(
 		reconfirmQueuedPromptDeliveriesAfterRuntimeRestart,
 		fetchFullText,
 		fetchDebugReference,
+		fetchHistoryPage,
 	};
 }

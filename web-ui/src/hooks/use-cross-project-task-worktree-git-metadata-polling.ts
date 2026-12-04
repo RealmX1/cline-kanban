@@ -1,7 +1,6 @@
 import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
-	type CrossProjectTaskSwitcherSections,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { useEffect, useMemo, useRef } from "react";
 
@@ -20,21 +19,6 @@ const CROSS_PROJECT_TASK_WORKTREE_GIT_METADATA_POLL_INTERVAL_MS = 5_000;
 // 与服务端请求 schema 的上限（CROSS_PROJECT_TASK_WORKTREE_GIT_METADATA_REQUEST_MAXIMUM_TASK_COUNT）一致；
 // web-ui 只能从 api-contract 引类型，故在此另记一份。
 const CROSS_PROJECT_TASK_WORKTREE_GIT_METADATA_REQUEST_MAXIMUM_TASK_COUNT = 100;
-
-// 面板四个区里会显示的全部条目（Pinned 与下方区重复的，由下面的选择函数按键去重）。
-export function collectEntriesShownInCrossProjectTaskSwitcherSections(
-	sections: CrossProjectTaskSwitcherSections,
-): CrossProjectTaskSwitcherEntryInProject[] {
-	const remainingEntries = sections.remainingSection.entries;
-	return [
-		...sections.pinnedEntries,
-		...sections.runningEntries,
-		...sections.automaticRecoveryWaitingEntries,
-		...sections.ownedBackgroundWorkWaitingEntries,
-		...sections.promptCacheWarmAwaitingUserEntries,
-		...remainingEntries,
-	];
-}
 
 // 要轮询的条目：不在 Backlog（还没有 worktree）的全部条目，**含当前项目**。All projects 下状态流只探焦点任务
 //（与 auto-review 的 Review 列任务），当前项目其余行的 git 状态也得靠这里。

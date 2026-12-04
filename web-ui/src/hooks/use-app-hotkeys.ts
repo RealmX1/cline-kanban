@@ -31,7 +31,6 @@ interface UseAppHotkeysInput {
 	handleOpenSettings: () => void;
 	handleToggleGitHistory: () => void;
 	handleCloseGitHistory: () => void;
-	onRequestStartAllReadyBacklogTasks: () => void;
 	handleToggleCurrentPageLeftSidebar?: (() => void) | null;
 	handleToggleFocusViewWorkbenchSidebar?: (() => void) | null;
 	// null = 当前没有可切的范围（没有项目、或项目不可用）。
@@ -54,12 +53,13 @@ export function useAppHotkeys({
 	handleOpenSettings,
 	handleToggleGitHistory,
 	handleCloseGitHistory,
-	onRequestStartAllReadyBacklogTasks,
 	handleToggleCurrentPageLeftSidebar,
 	handleToggleFocusViewWorkbenchSidebar,
 	handleToggleBetweenBoardScopeAndFocusedTaskProjectScope,
 }: UseAppHotkeysInput): void {
-	const handleSidebarOrStartAllTasksKeydown = useCallback(
+	// ⌘B 收起 / 展开当前页面左栏，⌘⌥B 收起 / 展开 Focus View 工作台侧栏。⌘⇧B（启动全部 Backlog）已随阶段批量动作
+	// 退役，不再拦截（AI 用 `kanban task start`，人用 Backlog 多选发起）。
+	const handleSidebarToggleKeydown = useCallback(
 		(event: KeyboardEvent) => {
 			if (
 				event.defaultPrevented ||
@@ -67,23 +67,19 @@ export function useAppHotkeys({
 				isKeyboardEventEmittedDuringImeComposition(event) ||
 				event.code !== "KeyB" ||
 				!(isMacPlatform ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) ||
-				(event.shiftKey && event.altKey)
+				event.shiftKey
 			)
 				return;
-			const action = event.shiftKey
-				? onRequestStartAllReadyBacklogTasks
-				: event.altKey
-					? handleToggleFocusViewWorkbenchSidebar
-					: handleToggleCurrentPageLeftSidebar;
+			const action = event.altKey ? handleToggleFocusViewWorkbenchSidebar : handleToggleCurrentPageLeftSidebar;
 			if (!action) return;
 			// 捕获阶段先于终端处理；长按继续拦截，但只触发一次。
 			event.preventDefault();
 			event.stopPropagation();
 			if (!event.repeat) action();
 		},
-		[handleToggleCurrentPageLeftSidebar, handleToggleFocusViewWorkbenchSidebar, onRequestStartAllReadyBacklogTasks],
+		[handleToggleCurrentPageLeftSidebar, handleToggleFocusViewWorkbenchSidebar],
 	);
-	useDocumentEvent("keydown", handleSidebarOrStartAllTasksKeydown, true);
+	useDocumentEvent("keydown", handleSidebarToggleKeydown, true);
 	const handleBoardOrFocusedTaskProjectScopeToggleKeydown = useCallback(
 		(event: KeyboardEvent) => {
 			if (

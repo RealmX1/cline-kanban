@@ -1884,7 +1884,7 @@ describe("恢复守卫两档解除时序（hook 摄入 × 真实 TerminalSession
 				args: [],
 				cwd: RESTORATION_GUARD_REGRESSION_WORKSPACE_PATH,
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			});
 
 			const deferHarnessGeneratedPrompt = vi.fn(async () => undefined);

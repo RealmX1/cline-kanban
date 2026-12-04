@@ -29,7 +29,7 @@ function doesAnnotationDescribeOccurrence(
 	return true;
 }
 
-function describeKanbanActorForWebUiBoardMutationInitiator(initiator: WebUiBoardMutationInitiator): KanbanActor {
+export function describeKanbanActorForWebUiBoardMutationInitiator(initiator: WebUiBoardMutationInitiator): KanbanActor {
 	if (
 		initiator === "web_ui_user_gesture" ||
 		initiator === "web_ui_user_gesture_post_deploy_verification_panel_completion"

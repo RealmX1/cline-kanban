@@ -1,4 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
+import { taskCardActionToolbar } from "./task-card-action-toolbar-browser-locators";
 
 async function openIsolatedInterruptedTask(page: Page, closed = false) {
 	const historyRequests: string[] = [];
@@ -31,14 +32,13 @@ for (const width of [1440, 390]) {
 	test(`${width}px 中断任务保留原列、标题及可续接工作台`, async ({ page }) => {
 		await page.setViewportSize({ width, height: 1000 });
 		const historyRequests = await openIsolatedInterruptedTask(page);
-		for (const host of ["主看板卡片", "Focus View 卡片"]) {
+		for (const host of ["统一任务视图展开行", "Focus View 当前任务副本"]) {
 			const title = page.getByRole("region", { name: host }).locator("[data-task-card-title]");
 			await expect(title).not.toHaveClass(/line-through/);
-			await expect(
-				page.getByRole("region", { name: host }).getByRole("button", { name: "重新打开已结案任务" }),
-			).toHaveCount(0);
 		}
-		await page.getByRole("region", { name: "主看板卡片" }).locator("[data-task-card-title]").click();
+		// 浮动操作工具栏挂在 body 上，按整页断言两种宿主都没有「重新打开」。
+		await expect(page.getByRole("button", { name: "重新打开已结案任务" })).toHaveCount(0);
+		await page.getByRole("region", { name: "统一任务视图展开行" }).locator("[data-task-card-title]").click();
 		await expect(page.getByText("Done · 只读", { exact: false })).toHaveCount(0);
 		await expect(page.getByRole("button", { name: "恢复任务", exact: true })).toHaveCount(0);
 		await expect(page.getByRole("textbox", { name: "Terminal input", exact: true })).toBeAttached();
@@ -49,10 +49,11 @@ for (const width of [1440, 390]) {
 
 test("已结案任务的双宿主恢复提示说明复用原工作树", async ({ page }) => {
 	await openIsolatedInterruptedTask(page, true);
-	for (const host of ["主看板卡片", "Focus View 卡片"]) {
+	for (const host of ["统一任务视图展开行", "Focus View 当前任务副本"]) {
 		const region = page.getByRole("region", { name: host });
 		await region.hover();
-		await region.getByRole("button", { name: "重新打开已结案任务" }).hover();
+		// 浮动操作工具栏挂在 body 上，按卡体的占位关联找到它。
+		await (await taskCardActionToolbar(region)).getByRole("button", { name: "重新打开已结案任务" }).hover();
 		await expect(page.getByRole("tooltip")).toContainText("复用原工作树；已清理时从归档恢复");
 		await page.mouse.move(0, 0);
 	}

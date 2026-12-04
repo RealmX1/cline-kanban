@@ -1,0 +1,203 @@
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+	readDailyWorkProgressStatisticsUpdateSnapshot,
+	subscribeToDailyWorkProgressStatisticsUpdates,
+} from "@/runtime/daily-work-progress-statistics-invalidation-events";
+import { readDailyWorkProgressTokenUsageSummary } from "@/runtime/daily-work-progress-statistics-query";
+import type {
+	RuntimeDailyWorkProgressRequest,
+	RuntimeDailyWorkProgressTokenUsageBreakdown,
+	RuntimeDailyWorkProgressTokenUsageProviderBreakdown,
+	RuntimeDailyWorkProgressTokenUsageSummary,
+} from "@/runtime/types";
+import { LocalStorageKey, readLocalStorageItem, writeLocalStorageItem } from "@/storage/local-storage-store";
+
+export type DailyWorkProgressTokenUsageWindow = "today" | "24h" | "6h" | "1h";
+export type DailyWorkProgressTokenUsageHeatmapMeasure = "cost" | "total" | "input_output";
+const WINDOW_DURATION_MS: Record<Exclude<DailyWorkProgressTokenUsageWindow, "today">, number> = {
+	"24h": 24 * 3_600_000,
+	"6h": 6 * 3_600_000,
+	"1h": 3_600_000,
+};
+const WINDOWS: readonly DailyWorkProgressTokenUsageWindow[] = ["today", "24h", "6h", "1h"];
+const HEATMAP_MEASURES: readonly DailyWorkProgressTokenUsageHeatmapMeasure[] = ["cost", "total", "input_output"];
+
+function createEmptyBreakdown(): RuntimeDailyWorkProgressTokenUsageBreakdown {
+	return {
+		inputTokens: 0,
+		cacheWriteInputTokens: 0,
+		cacheReadInputTokens: 0,
+		outputTokens: 0,
+		reasoningOutputTokens: 0,
+		totalTokens: 0,
+		requestCount: 0,
+		estimatedCostUsd: 0,
+		unpricedTokens: 0,
+	};
+}
+function addBreakdown(
+	target: RuntimeDailyWorkProgressTokenUsageBreakdown,
+	source: RuntimeDailyWorkProgressTokenUsageBreakdown,
+): void {
+	target.inputTokens += source.inputTokens;
+	target.cacheWriteInputTokens += source.cacheWriteInputTokens;
+	target.cacheReadInputTokens += source.cacheReadInputTokens;
+	target.outputTokens += source.outputTokens;
+	target.reasoningOutputTokens += source.reasoningOutputTokens;
+	target.totalTokens += source.totalTokens;
+	target.requestCount += source.requestCount;
+	target.estimatedCostUsd += source.estimatedCostUsd;
+	target.unpricedTokens += source.unpricedTokens;
+}
+
+/** 滚动窗口在浏览器端从分钟桶求和；anchor 取运行时生成时刻加本地经过时间，不读设备时钟。 */
+export function summarizeDailyWorkProgressTokenUsageWindow(
+	summary: RuntimeDailyWorkProgressTokenUsageSummary,
+	window: DailyWorkProgressTokenUsageWindow,
+	anchorEpochMs: number,
+): {
+	total: RuntimeDailyWorkProgressTokenUsageBreakdown;
+	providers: RuntimeDailyWorkProgressTokenUsageProviderBreakdown[];
+} {
+	if (window === "today") return { total: summary.today, providers: summary.todayByProvider };
+	const windowStartEpochMs = anchorEpochMs - WINDOW_DURATION_MS[window];
+	const total = createEmptyBreakdown();
+	const providers = new Map<string, RuntimeDailyWorkProgressTokenUsageProviderBreakdown>();
+	const providerDisplayNames = new Map(
+		summary.priceSnapshot.sources.map((source) => [source.providerId, source.displayName]),
+	);
+	for (const bucket of summary.recentMinuteBuckets) {
+		// 分钟桶只要有一部分落在窗口内就整桶计入：窗口边界的误差不超过一分钟。
+		if (bucket.minuteStartEpochMs + 60_000 <= windowStartEpochMs || bucket.minuteStartEpochMs > anchorEpochMs)
+			continue;
+		addBreakdown(total, bucket);
+		const key = JSON.stringify([bucket.providerId, bucket.planLabel]);
+		let provider = providers.get(key);
+		if (!provider) {
+			provider = {
+				...createEmptyBreakdown(),
+				providerId: bucket.providerId,
+				providerDisplayName: providerDisplayNames.get(bucket.providerId) ?? bucket.providerId,
+				planLabel: bucket.planLabel,
+			};
+			providers.set(key, provider);
+		}
+		addBreakdown(provider, bucket);
+	}
+	return {
+		total,
+		providers: [...providers.values()].sort(
+			(a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens,
+		),
+	};
+}
+
+function readStoredChoice<T extends string>(key: LocalStorageKey, choices: readonly T[], fallback: T): T {
+	const stored = readLocalStorageItem(key);
+	return choices.includes(stored as T) ? (stored as T) : fallback;
+}
+
+export function useDailyWorkProgressTokenUsage(input: {
+	request: RuntimeDailyWorkProgressRequest;
+	workDayStartMinuteOfDay: number;
+	isExpanded: boolean;
+}) {
+	const updates = useSyncExternalStore(
+		subscribeToDailyWorkProgressStatisticsUpdates,
+		readDailyWorkProgressStatisticsUpdateSnapshot,
+	);
+	// 摘要带上它所属的请求：切换项目、日期或日界线后，旧摘要不再显示，失败时显示错误而不是上一范围的数字。
+	const [loaded, setLoaded] = useState<{
+		requestKey: string;
+		summary: RuntimeDailyWorkProgressTokenUsageSummary;
+		receivedAtPerformanceMs: number;
+	} | null>(null);
+	const [error, setError] = useState<{ requestKey: string; message: string } | null>(null);
+	const [nowPerformanceMs, setNowPerformanceMs] = useState(() => performance.now());
+	const [selectedWindow, setSelectedWindow] = useState<DailyWorkProgressTokenUsageWindow>(() =>
+		readStoredChoice(LocalStorageKey.DailyWorkProgressTokenUsageWindow, WINDOWS, "today"),
+	);
+	const [heatmapMeasure, setHeatmapMeasure] = useState<DailyWorkProgressTokenUsageHeatmapMeasure>(() =>
+		readStoredChoice(LocalStorageKey.DailyWorkProgressTokenUsageHeatmapMeasure, HEATMAP_MEASURES, "cost"),
+	);
+	const requestGenerationRef = useRef(0);
+	const { workspaceId, dateKey, timeZone } = input.request;
+	const requestKey = JSON.stringify([workspaceId, dateKey, timeZone, input.workDayStartMinuteOfDay]);
+	useEffect(() => {
+		const request: RuntimeDailyWorkProgressRequest = { workspaceId, dateKey, timeZone };
+		const generation = ++requestGenerationRef.current;
+		let cancelled = false;
+		void readDailyWorkProgressTokenUsageSummary(request)
+			.then((next) => {
+				if (cancelled || generation !== requestGenerationRef.current) return;
+				// 日界线未对齐时由进展 hook 采用新设置并重算 dateKey，这里等下一次请求。
+				if (next.workDayStartMinuteOfDay !== input.workDayStartMinuteOfDay) return;
+				const receivedAt = performance.now();
+				setLoaded({
+					requestKey: JSON.stringify([workspaceId, dateKey, timeZone, next.workDayStartMinuteOfDay]),
+					summary: next,
+					receivedAtPerformanceMs: receivedAt,
+				});
+				setNowPerformanceMs(receivedAt);
+				setError(null);
+			})
+			.catch(() => {
+				if (cancelled || generation !== requestGenerationRef.current) return;
+				setError({
+					requestKey: JSON.stringify([workspaceId, dateKey, timeZone, input.workDayStartMinuteOfDay]),
+					message: "token 用量暂时无法读取。",
+				});
+			});
+		return () => {
+			cancelled = true;
+		};
+	}, [
+		workspaceId,
+		dateKey,
+		timeZone,
+		input.workDayStartMinuteOfDay,
+		updates.tokenUsageGeneration,
+		updates.quietGeneration,
+	]);
+	useEffect(() => {
+		// 展开且页面可见时每分钟重算滚动窗口；新数据另由推流触发重读。
+		if (!input.isExpanded) return;
+		const tick = () => {
+			if (document.visibilityState === "visible") setNowPerformanceMs(performance.now());
+		};
+		tick();
+		const timer = window.setInterval(tick, 60_000);
+		document.addEventListener("visibilitychange", tick);
+		return () => {
+			window.clearInterval(timer);
+			document.removeEventListener("visibilitychange", tick);
+		};
+	}, [input.isExpanded]);
+	const selectWindow = useCallback((window: DailyWorkProgressTokenUsageWindow) => {
+		setSelectedWindow(window);
+		writeLocalStorageItem(LocalStorageKey.DailyWorkProgressTokenUsageWindow, window);
+	}, []);
+	const selectHeatmapMeasure = useCallback((measure: DailyWorkProgressTokenUsageHeatmapMeasure) => {
+		setHeatmapMeasure(measure);
+		writeLocalStorageItem(LocalStorageKey.DailyWorkProgressTokenUsageHeatmapMeasure, measure);
+	}, []);
+	const summary = loaded?.requestKey === requestKey ? loaded.summary : null;
+	const anchorEpochMs =
+		summary && loaded
+			? summary.generatedAtEpochMs + Math.max(0, nowPerformanceMs - loaded.receivedAtPerformanceMs)
+			: null;
+	const displayed =
+		summary && anchorEpochMs !== null
+			? summarizeDailyWorkProgressTokenUsageWindow(summary, selectedWindow, anchorEpochMs)
+			: null;
+	return {
+		summary,
+		error: error?.requestKey === requestKey ? error.message : null,
+		selectedWindow,
+		selectWindow,
+		heatmapMeasure,
+		selectHeatmapMeasure,
+		displayed,
+	};
+}
+export type DailyWorkProgressTokenUsageController = ReturnType<typeof useDailyWorkProgressTokenUsage>;

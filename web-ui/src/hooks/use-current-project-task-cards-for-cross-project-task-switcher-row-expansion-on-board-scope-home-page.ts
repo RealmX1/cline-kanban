@@ -5,8 +5,8 @@ import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import type { BoardData } from "@/types";
 
 /**
- * All projects 首页分区列看板里，当前项目的行展开成完整卡片时用的数据与动作：与主看板（KanbanBoard）同一份
- * 带 overlay 的 board、推流的 session 与同一组 handler，和 Focus View 左栏的 ColumnContextPanel 同构。
+ * 统一任务视图里当前项目的行展开成完整卡片时用的数据与动作：浏览器持有的带 overlay 的 board、推流的 session
+ * 与当前项目的那组 handler。App 单点组装一次，首页与 Focus View 左栏共用（两种范围、两种分组都一样）。
  * 这样当前项目的卡走浏览器既有链路（带 overlay），不经 runtime 命令改写本页持有的 board。
  *
  * board 还不是当前项目的数据（切项目途中）时给 null：当前项目的行改读服务端，免得拿上一个项目的 board 找卡。
@@ -30,6 +30,7 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 	onSetTaskShelvingState,
 	onCancelAutomaticTaskAction,
 	moveToTrashLoadingById,
+	moveToReviewLoadingById,
 }: {
 	isDisplayedBoardHydratedForCurrentProject: boolean;
 	currentProjectDisplayedBoard: BoardData;
@@ -51,6 +52,7 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 	| "onSetTaskShelvingState"
 	| "onCancelAutomaticTaskAction"
 	| "moveToTrashLoadingById"
+	| "moveToReviewLoadingById"
 >): CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion | null {
 	return useMemo(
 		() =>
@@ -74,6 +76,7 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 							onSetTaskShelvingState,
 							onCancelAutomaticTaskAction,
 							moveToTrashLoadingById,
+							moveToReviewLoadingById,
 						},
 					}
 				: null,
@@ -83,6 +86,7 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 			currentProjectWorkspacePath,
 			isDisplayedBoardHydratedForCurrentProject,
 			moveToTrashLoadingById,
+			moveToReviewLoadingById,
 			onCancelAutomaticTaskAction,
 			onDeleteTask,
 			onEditTask,

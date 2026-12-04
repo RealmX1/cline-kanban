@@ -71,6 +71,7 @@ export interface UseProjectNavigationResult {
 	streamError: string | null;
 	isRuntimeDisconnected: boolean;
 	hasReceivedSnapshot: boolean;
+	initialSnapshotRecoveryFailed: boolean;
 	recheckProjectAvailability: () => void;
 	hasNoProjects: boolean;
 	isProjectSwitching: boolean;
@@ -126,6 +127,7 @@ export function useProjectNavigation({
 		streamError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
+		initialSnapshotRecoveryFailed,
 		recheckProjectAvailability,
 	} = useRuntimeStateStream(requestedProjectId, onTaskSessionSummaries);
 
@@ -285,7 +287,7 @@ export function useProjectNavigation({
 		if (typeof window === "undefined") {
 			return;
 		}
-		if (!currentProjectId) {
+		if (!hasReceivedSnapshot || !currentProjectId) {
 			return;
 		}
 		const nextUrl = new URL(window.location.href);
@@ -294,7 +296,7 @@ export function useProjectNavigation({
 			return;
 		}
 		window.history.replaceState(window.history.state, "", `${nextPathname}${nextUrl.search}${nextUrl.hash}`);
-	}, [currentProjectId]);
+	}, [currentProjectId, hasReceivedSnapshot]);
 
 	useEffect(() => {
 		if (typeof window === "undefined") {
@@ -322,7 +324,7 @@ export function useProjectNavigation({
 	}, [currentProjectId, pendingAddedProjectId, projects]);
 
 	useEffect(() => {
-		if (!requestedProjectId || !currentProjectId) {
+		if (!hasReceivedSnapshot || !requestedProjectId || !currentProjectId) {
 			return;
 		}
 		if (pendingAddedProjectId && requestedProjectId === pendingAddedProjectId) {
@@ -333,7 +335,7 @@ export function useProjectNavigation({
 			return;
 		}
 		setRequestedProjectId(currentProjectId);
-	}, [currentProjectId, pendingAddedProjectId, projects, requestedProjectId]);
+	}, [currentProjectId, hasReceivedSnapshot, pendingAddedProjectId, projects, requestedProjectId]);
 
 	const resetProjectNavigationState = useCallback(() => {
 		setPermanentlyDeletingProjectId(null);
@@ -365,6 +367,7 @@ export function useProjectNavigation({
 		streamError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
+		initialSnapshotRecoveryFailed,
 		recheckProjectAvailability,
 		hasNoProjects,
 		isProjectSwitching,

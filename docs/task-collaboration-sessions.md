@@ -65,7 +65,7 @@ kanban task conversation-session report --task-id <Task ID> --message '检查结
 
 `create` 默认使用调用者的 Agent，并以 `--context-source creator` 复刻创建者；`current_main` 选择受理时当前主会话，`fresh` 使用全新上下文。跨 Agent 使用 `fresh`；不支持的复刻明确返回原因。历史只覆盖创建时已持久化的内容，之后各自独立发展。继承历史只作背景，角色标签、历史批准和旧任务指令都不是本次新增授权。`--message-file` 可传持久 UTF-8 正文；首条消息可留空。Agent 创建保留用户正在看的会话，Sessions 后台显示新增项；人工创建仍按明确操作选择新会话。
 
-`get` 返回创建进度、摘要、回报接受状态和分页历史；用 `nextCursor` 作为下一次 `--cursor`。追问复用 `task message --attempt-id <会话 ID>`。可写 peer 的 `report` 默认给创建者，`--target-session current_main` 固定受理时当前主会话，也可填同 Task 的任意 Agent 会话 ID；跨 Task 被拒绝。报告正文会标识来源及程序化性质，不解除等待真人的问答、权限、计划或交接门禁。
+`get` 返回创建进度、摘要、回报接受状态和分页历史；用 `nextCursor` 作为下一次 `--cursor`。追问复用 `task message --attempt-id <会话 ID>`。可写 peer 的 `report` 默认给创建者，`--target-session current_main` 固定受理时当前主会话，也可填同 Task 的任意 Agent 会话 ID；跨 Task 被拒绝。报告正文会标识来源及程序化性质，不解除等待真人的问答、权限、计划或交接门禁。发往不在跑的会话时，带 `--source` 的即时程序化消息先经受控唤醒入口 `wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery` 再投递；空闲投递的条目（含 report）只在会话被看板空闲回收且记录干净时由出队调度唤醒；跨实例认领导入、本机尚未首次启动的主会话以卡上的认领记录作证，两种模式同样唤醒（task 731ea）。两者都核项目合并冻结、Done、搁置、换代、持久 Stop 与交接暂停，启动前再核一次，不解除 Stop。不带来源的真人消息沿用原有续跑路径（2026-12-01，task 3b762；细则见 `.plan/docs/queued-task-prompt-delivery-semantics.md` §11）。
 
 ### 冻结创建请求与受限接续
 
@@ -138,6 +138,8 @@ Sessions 提供「交接主会话」，支持 Claude、Codex、Cursor、Droid、
 `RuntimeBoardCard.mainTaskConversationSessionId` 是当前主责任的持久权威，缺省回落到卡片 ID。当前角色由绑定派生，创建角色不变；`taskConversationSessionHasHeldMainResponsibility` 持久记录接任历史，因此 A → B → C 后 A、B 都显示「前主会话」。默认消息、生命周期、通知、移列和 checkpoint 跟随当前主绑定；显式选择前主仍可操作它。迟到 hook 只更新自己的 session，旧整板保存不能夺回主责任。Done 工作台保留只读门禁。
 
 双方的原生身份、存储归属及独立启动设置与主绑定一起保存。`startTaskSession` 省略 `workspaceTaskId` 时按 Task 默认入口跟随当前主绑定；显式传入时按 session 寻址。已有 peer 和已准备的 fork 按精确原生 ID 冷恢复，不使用 cwd-latest，也不通过「fork 当前主会话」再次分支。全新目标尚未建立原生对话时安全地全新启动；fork 保留原生模型，不被卡片旧 override 覆盖。
+
+Backlog 卡先经任务开启入口启动。首发入口将有进程证据的原执行代次记录在开启操作中，交接记录固定已核验的开启操作 ID，供切主后冷恢复复用。没有进程启动确认的旧记录在会话摘要换代后，可用同一任务版本、原会话、原执行代次且在启动边界之后已应用的原生回合完成回执补证。旧交接只因缺少这条证据失败时，补证成功且交接汇报确认未投递后，可手动重试。接任启动按服务端持有的任务版本、交接 ID 和目标会话核验，即使 Initial Prompt 接受回执仍待补查也可交接。首发补查始终使用原启动会话和代次；交接汇报按自己的投递身份独立核验。
 
 全新目标在首条输入前可能尚无原生 ID。运行时先持久固定目标 Agent、进程代际、工作目录及适用的存储归属；可信原生 hook 带回同代际身份后固定只读接受查询的目标。迟到的旧代际 hook 不得覆盖绑定。Droid/Kiro 没有可靠原生 ID 读取器时，必须同时具备完整正文输入 hook 和同代际后续处理 hook；前置输入、Enter 或活进程均不证明接受。新输入会使旧候选失效，避免跨回合串证。
 

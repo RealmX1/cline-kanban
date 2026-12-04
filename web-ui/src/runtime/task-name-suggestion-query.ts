@@ -28,3 +28,7 @@ export async function suggestTaskNamesFromTaskDescription(
 		{ signal: abortSignal },
 	);
 }
+
+export async function getTaskNamingAvailability() {
+	return getRuntimeTrpcClient(null).notificationIntelligence.taskNamingAvailability.query();
+}

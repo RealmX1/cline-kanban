@@ -18,6 +18,7 @@ import {
 	type CodexAppServerRequestPort,
 	readCodexConversationTurns,
 } from "../codex-native-session-protocol/codex-native-conversation-history";
+import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
 import { projectCodexNativeNotification, readNativeProtocolRecord } from "./codex-native-conversation-event-projection";
 import type {
 	StructuredAgentConversationConnectionRuntime,
@@ -73,7 +74,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 		const existing = this.records.get(input.taskId);
 		if (existing) return existing;
 		if (input.agentId !== "codex") throw new Error("原生比较后端只支持 Codex。");
-		if (input.resumePriorAgentConversationWithoutResendingPrompt && !input.observedAgentNativeSessionId)
+		if (isPriorAgentConversationResumptionRequested(input) && !input.observedAgentNativeSessionId)
 			throw new Error("原生恢复必须有确切会话 ID，未按目录猜测或创建空会话。");
 		await input.revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
 		await input.beforeAgentProcessLaunch?.();
@@ -138,7 +139,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 						};
 						const opened = openedThreadSchema.parse(
 							await port.request(
-								input.resumePriorAgentConversationWithoutResendingPrompt
+								isPriorAgentConversationResumptionRequested(input)
 									? "thread/resume"
 									: input.taskConversationSessionContextForkSourceNativeSessionId
 										? "thread/fork"
@@ -158,7 +159,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 							throw new Error("原生会话目录不匹配。");
 						if (input.taskConversationSessionContextForkSourceNativeSessionId === opened.thread.id)
 							throw new Error("原生 fork 未创建独立分支。");
-						let mode: "plan" | "default" | null = input.resumePriorAgentConversationWithoutResendingPrompt
+						let mode: "plan" | "default" | null = isPriorAgentConversationResumptionRequested(input)
 							? null
 							: input.startInPlanMode
 								? "plan"
@@ -243,7 +244,7 @@ export class CodexNativeConversationConnectionRuntime implements StructuredAgent
 						};
 						this.records.set(input.taskId, record);
 						if (
-							input.resumePriorAgentConversationWithoutResendingPrompt ||
+							isPriorAgentConversationResumptionRequested(input) ||
 							input.taskConversationSessionContextForkSourceNativeSessionId
 						) {
 							this.replaying.add(input.taskId);

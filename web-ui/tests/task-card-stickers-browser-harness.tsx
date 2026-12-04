@@ -1,8 +1,6 @@
-import { DragDropContext, Droppable } from "@hello-pangea/dnd";
 import * as Popover from "@radix-ui/react-popover";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { BoardCard } from "../src/components/board-card";
 import { TaskCardBody } from "../src/components/task-card-body";
 import { TaskCardBodyVisualDensityProvider } from "../src/components/task-card-body-visual-density-context";
 import { TaskCommentsDialogProvider } from "../src/components/task-comments-dialog-provider";
@@ -12,7 +10,6 @@ import "../src/styles/globals.css";
 
 function Harness() {
 	const [navigationCount, setNavigationCount] = useState(0);
-	const [dragCount, setDragCount] = useState(0);
 	const bottom = new URLSearchParams(location.search).has("bottom");
 	const startsWithoutStickers = new URLSearchParams(location.search).has("empty");
 	const [columnId, setColumnId] = useState<"review" | "validation">("review");
@@ -25,7 +22,6 @@ function Harness() {
 						<input aria-label="当前输入" className="ml-2 border border-border bg-surface-1" />
 					</label>
 					<output aria-label="卡片跳转次数">{navigationCount}</output>
-					<output aria-label="拖拽次数">{dragCount}</output>
 					<button
 						type="button"
 						className="ml-4"
@@ -34,46 +30,44 @@ function Harness() {
 						切换任务 Stage
 					</button>
 					<div className={bottom ? "fixed bottom-3 left-6 w-80" : "mt-8 flex flex-wrap items-start gap-8"}>
+						{/* 完全可交互的标准卡（单击进详情、双击改标题、全部动作按钮）。 */}
 						<section data-sticker-host="board" className="w-80 overflow-hidden">
-							<DragDropContext onDragEnd={() => setDragCount((value) => value + 1)}>
-								<Droppable droppableId="sticker-test-column">
-									{(provided) => (
-										<div ref={provided.innerRef} {...provided.droppableProps}>
-											<BoardCard
-												index={0}
-												card={{
-													...createTaskStickerBrowserFixtureCard("main-task"),
-													...(startsWithoutStickers ? { taskStickerEntries: undefined } : {}),
-												}}
-												columnId={columnId}
-												onClick={() => setNavigationCount((value) => value + 1)}
-											/>
-											{provided.placeholder}
-										</div>
-									)}
-								</Droppable>
-							</DragDropContext>
+							<div>
+								<TaskCardBody
+									card={{
+										...createTaskStickerBrowserFixtureCard("main-task"),
+										...(startsWithoutStickers ? { taskStickerEntries: undefined } : {}),
+									}}
+									columnId={columnId}
+									renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
+									onClick={() => setNavigationCount((value) => value + 1)}
+								/>
+							</div>
 							<p data-sticker-adjacent-element="" className="mt-8">
 								相邻卡片位置参照
 							</p>
 						</section>
 						{!bottom ? (
 							<>
+								{/* Focus View 左栏：统一任务视图里展开的行，与左栏当前任务的只读副本。 */}
 								<section data-sticker-host="focus" className="w-72">
 									<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
 										<TaskCardBody
 											card={createTaskStickerBrowserFixtureCard("focus-task")}
 											columnId="review"
+											renderRole="expanded_card_copy_in_cross_project_task_switcher_row"
 											onClick={() => setNavigationCount((value) => value + 1)}
 										/>
 									</TaskCardBodyVisualDensityProvider>
 								</section>
-								<section data-sticker-host="pinboard" className="w-72">
-									<TaskCardBody
-										card={createTaskStickerBrowserFixtureCard("pin-task")}
-										columnId="review"
-										renderRole="pinned_card_copy_in_task_pinboard"
-									/>
+								<section data-sticker-host="focused-copy" className="w-72">
+									<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
+										<TaskCardBody
+											card={createTaskStickerBrowserFixtureCard("focused-copy-task")}
+											columnId="review"
+											renderRole="focused_task_card_copy_in_cross_project_task_switcher"
+										/>
+									</TaskCardBodyVisualDensityProvider>
 								</section>
 								<Popover.Root>
 									<Popover.Trigger className="border border-border p-2">打开嵌套预览</Popover.Trigger>

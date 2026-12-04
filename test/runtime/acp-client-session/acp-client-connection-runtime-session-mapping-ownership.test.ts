@@ -73,7 +73,7 @@ const resumeInput = {
 	agentId: "omp" as const,
 	cwd: "/acp-test-workspace",
 	permissionMode: "ask_for_every_tool_use" as const,
-	resumePriorAgentConversationWithoutResendingPrompt: true,
+	priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 	observedAgentNativeSessionId: "shared-native-session",
 	isRuntimeSessionIncarnationCurrent: () => true,
 };
@@ -209,7 +209,7 @@ describe("ACP 协作 fork", () => {
 			runtime.startTaskConnection({
 				...resumeInput,
 				taskId: "fork-child",
-				resumePriorAgentConversationWithoutResendingPrompt: false,
+				priorAgentConversationResumption: undefined,
 				taskConversationSessionContextForkSourceNativeSessionId: "exact-main",
 			}),
 		).rejects.toThrow("独立的新会话 ID");
@@ -231,7 +231,7 @@ describe("ACP 协作 fork", () => {
 			runtime.startTaskConnection({
 				...resumeInput,
 				taskId: "fork-child",
-				resumePriorAgentConversationWithoutResendingPrompt: false,
+				priorAgentConversationResumption: undefined,
 				taskConversationSessionContextForkSourceNativeSessionId: "exact-main",
 				revalidateTaskConversationSessionMainContextForkSource: async () => {
 					throw new Error("源身份已变化");
@@ -256,7 +256,7 @@ describe("ACP 协作 fork", () => {
 		const promise = runtime.startTaskConnection({
 			...resumeInput,
 			taskId: "fork-child",
-			resumePriorAgentConversationWithoutResendingPrompt: false,
+			priorAgentConversationResumption: undefined,
 			taskConversationSessionContextForkSourceNativeSessionId: "exact-main",
 		});
 		if (!supported) {

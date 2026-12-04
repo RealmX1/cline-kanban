@@ -21,7 +21,7 @@ import {
 	readBoundedJsonLines,
 	readTranscriptRecord,
 } from "./bounded-agent-transcript-reader";
-
+import { unwrapClaudeCodePastedContentWrappers } from "./claude-code-pasted-content-wrapper-unwrapping";
 import { codexTranscriptJsonlPath } from "./codex-transcript-read-source";
 import { transcriptMetadataMatchesNativeConversationIdentity } from "./persisted-agent-transcript-last-conversation-progress-probe";
 
@@ -286,9 +286,11 @@ async function parseAvailableAgentSession(
 				generatedTitle = readString(record.aiTitle) ?? generatedTitle;
 			} else if (record.type === "user") {
 				const message = readTranscriptRecord(record.message);
-				const text = normalizePreviewText(message?.content ?? record.message);
+				// 粘贴进来的正文带 pasted_content 包装，预览与标题显示用户实际提交的文字。
+				const userText = unwrapClaudeCodePastedContentWrappers(collectText(message?.content ?? record.message));
+				const text = normalizePreviewText(userText);
 				firstUserTitle ??= text || null;
-				addPreviewTurn(previewConversationTurns, "user", message?.content ?? record.message, record.timestamp);
+				addPreviewTurn(previewConversationTurns, "user", userText, record.timestamp);
 			} else if (record.type === "assistant") {
 				const message = readTranscriptRecord(record.message);
 				modelId = readString(message?.model) ?? modelId;

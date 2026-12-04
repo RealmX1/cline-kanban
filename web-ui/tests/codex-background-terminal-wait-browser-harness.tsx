@@ -1,10 +1,10 @@
-import { DragDropContext, Droppable } from "@hello-pangea/dnd";
 import { useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { BoardCard as DraggableBoardCard } from "../src/components/board-card";
 import { CrossProjectRecentlyActiveTaskSwitcherTaskRow } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-task-row";
 import { MobileFocusedTaskCardHeader } from "../src/components/detail-panels/mobile-focused-task-card-header";
+import { TaskCardBody } from "../src/components/task-card-body";
 import { buildTaskCardBusinessProps } from "../src/components/task-card-business-props";
+import { TaskCardBodyVisualDensityProvider } from "../src/components/task-card-body-visual-density-context";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { useMobileFocusViewIdleCollapseController } from "../src/hooks/use-mobile-focus-view-idle-collapse-controller";
 import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeTaskSessionSummary } from "../src/runtime/types";
@@ -37,12 +37,12 @@ function Harness() {
 			<button type="button" onClick={() => { setActivityAtMs(Date.now()); setNowMs(Date.now()); }}>收到真实工具结果</button>
 		</div>
 		<div className="flex flex-wrap items-start gap-6">
-			<section data-background-wait-host="board" className="w-full max-w-sm"><h2>主看板</h2>
-				<DragDropContext onDragEnd={() => {}}><Droppable droppableId="isolated-column">{(provided) => <div ref={provided.innerRef} {...provided.droppableProps}><DraggableBoardCard {...businessProps} index={0} />{provided.placeholder}</div>}</Droppable></DragDropContext>
+			<section data-background-wait-host="expanded-row" className="w-full max-w-sm"><h2>统一任务视图 · 展开卡</h2>
+				<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column"><TaskCardBody {...businessProps} renderRole="expanded_card_copy_in_cross_project_task_switcher_row" /></TaskCardBodyVisualDensityProvider>
 			</section>
 			<section data-background-wait-host="focus" className="w-full max-w-sm"><h2>Focus View</h2><MobileFocusedTaskCardHeader cardBusinessProps={businessProps} stageDisplayName="In Progress" idleCollapseController={idleCollapseController} /></section>
 			<section data-background-wait-host="all-projects" className="w-full max-w-sm"><h2>All Projects · Running</h2>
-				<CrossProjectRecentlyActiveTaskSwitcherTaskRow entryInProject={{ workspaceId: "isolated", projectName: "隔离项目", entry }} section="running" isFocused={false} isUnreadHandoff={false} nowMs={nowMs} showsProjectName currentProjectId="isolated" inPlaceExpansionState="compact_row" onOpen={() => {}} onTogglePinnedToTaskPinboard={() => {}} />
+				<CrossProjectRecentlyActiveTaskSwitcherTaskRow entryInProject={{ workspaceId: "isolated", projectName: "隔离项目", entry }} sectionId="running" isFocused={false} isUnreadHandoff={false} nowMs={nowMs} showsProjectName currentProjectId="isolated" inPlaceExpansionState="compact_row" onOpen={() => {}} onTogglePinnedToTaskPinboard={() => {}} />
 			</section>
 		</div>
 	</div></TooltipProvider>;

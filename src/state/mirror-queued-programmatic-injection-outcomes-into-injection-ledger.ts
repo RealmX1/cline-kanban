@@ -19,6 +19,7 @@ import {
 	isTaskMessageTerminalDeliveryStatusSettled,
 	readTaskMessageInjectionLedger,
 	recordTaskMessageInjectionAgentIdleGatePassed,
+	recordTaskMessageLateConfirmedTerminalDeliveryOutcome,
 	recordTaskMessageTerminalDeliveryOutcome,
 } from "../core/task-message-injection-ledger";
 import { getWorkspaceDirectoryPath } from "./workspace-state";
@@ -49,6 +50,19 @@ export async function mirrorProgrammaticInjectionQueueTransitionsIntoInjectionLe
 					idempotencyKey: update.injectionLedgerIdempotencyKey,
 					nowIso: new Date(update.passedAtEpochMs).toISOString(),
 				});
+				continue;
+			}
+			if (update.kind === "record_late_confirmed_terminal_delivery_outcome") {
+				const status = update.receipt.status;
+				if (status === "delivered_and_submit_confirmed" || status === "delivered_queued_behind_active_agent_turn")
+					await recordTaskMessageLateConfirmedTerminalDeliveryOutcome({
+						ledgerPath,
+						taskId: update.taskId,
+						idempotencyKey: update.injectionLedgerIdempotencyKey,
+						status,
+						confirmedAtIso: new Date(update.confirmedAtEpochMs).toISOString(),
+						nowIso: new Date().toISOString(),
+					});
 				continue;
 			}
 			await recordTaskMessageTerminalDeliveryOutcome({
@@ -85,7 +99,17 @@ export async function reconcileInjectionLedgerWithSettledProgrammaticInjections(
 			const link = entry.programmaticInjectionLedgerReceiptLink ?? null;
 			if (link !== null && resolveInjectionLedgerReceiptForSettledProgrammaticInjection(entry) !== null) {
 				pendingReceipts.push({ taskId: entry.taskId, idempotencyKey: link.injectionLedgerIdempotencyKey, entry });
+				continue;
 			}
+			// 即时 task message 的迟到改判同样可能漏写账本（见下方迟到改判补写）。
+			const reference = entry.managedDelivery?.injectionLedgerReference;
+			if (
+				link === null &&
+				reference &&
+				entry.deliveryState === "settled_delivered" &&
+				entry.managedDelivery?.recoveredTerminalReceiptAtEpochMs !== undefined
+			)
+				pendingReceipts.push({ taskId: reference.taskId, idempotencyKey: reference.idempotencyKey, entry });
 		}
 	}
 	if (pendingReceipts.length === 0) {
@@ -96,7 +120,31 @@ export async function reconcileInjectionLedgerWithSettledProgrammaticInjections(
 	let reconciledCount = 0;
 	for (const candidate of pendingReceipts) {
 		const record = findTaskMessageInjectionRecord(records, candidate.taskId, candidate.idempotencyKey);
-		const receipt = resolveInjectionLedgerReceiptForSettledProgrammaticInjection(candidate.entry);
+		const receipt =
+			resolveInjectionLedgerReceiptForSettledProgrammaticInjection(candidate.entry) ??
+			candidate.entry.managedDelivery?.terminalDeliveryReceipt ??
+			null;
+		// 迟到改判的镜像同样可能漏写：账本仍是可改判的失败而队列已改判送达时补写（写点自带原因守卫）。
+		const lateConfirmedAtEpochMs = candidate.entry.managedDelivery?.recoveredTerminalReceiptAtEpochMs;
+		if (
+			record?.terminal_delivery_status === "delivery_failed" &&
+			record.late_delivery_confirmation === undefined &&
+			candidate.entry.deliveryState === "settled_delivered" &&
+			lateConfirmedAtEpochMs !== undefined &&
+			(receipt?.status === "delivered_and_submit_confirmed" ||
+				receipt?.status === "delivered_queued_behind_active_agent_turn")
+		) {
+			const outcome = await recordTaskMessageLateConfirmedTerminalDeliveryOutcome({
+				ledgerPath,
+				taskId: candidate.taskId,
+				idempotencyKey: candidate.idempotencyKey,
+				status: receipt.status,
+				confirmedAtIso: new Date(lateConfirmedAtEpochMs).toISOString(),
+				nowIso: new Date().toISOString(),
+			});
+			if (outcome.outcome === "late_confirmed") reconciledCount += 1;
+			continue;
+		}
 		if (
 			record === null ||
 			receipt === null ||

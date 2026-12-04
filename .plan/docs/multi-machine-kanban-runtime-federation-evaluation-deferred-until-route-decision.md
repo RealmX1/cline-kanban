@@ -1,6 +1,8 @@
 # 多机 Cline Kanban runtime 联邦 —— 评估与延期资产
 
-> 状态：**不在 Cline Kanban 立项实现，停放到「四条路线评估」**（继续 Cline Kanban / 转 OpenRig / 基于 OpenRig 复现 / 自建编排）。
+> **2026-11-27 更新**：已按下文 Ambitious 路线的服务端转发思路立项实现首版（任务 b9965），现行机制、权限与边界见 `docs/peer-kanban-instance-access-and-unified-board.md`。与本文设想的差别：状态流首版用轮询而非拼接对端推流；认证用所属实例签发的可撤销 grant 加独立对端入口，不依赖 tailnet 身份头。下文保留为当时的评估记录。
+>
+> 状态（2026-10-12）：**不在 Cline Kanban 立项实现，停放到「四条路线评估」**（继续 Cline Kanban / 转 OpenRig / 基于 OpenRig 复现 / 自建编排）。
 > 来源：任务 e6275（「远程访问改走 Tailscale HTTPS，修 Windows 剪贴板并加 Remote-SSH 打开」）的 Idea Development Decision，2026-10-12。
 > 本任务只做「联邦友好」的远程访问修复：每台机器都能按同一配方暴露 HTTPS（`--additional-trusted-browser-origin` + `tailscale serve`），
 > 本机专属功能（Open / openFile）收敛到 `web-ui/src/utils/resolve-project-filesystem-access-route-for-browser.ts` 一个判定函数里。

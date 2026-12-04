@@ -12,6 +12,7 @@ import {
 	createEmptyDailyWorkProgressStatisticsStore,
 	dailyWorkProgressStatisticsStoreSchema,
 } from "../../../src/daily-work-progress-statistics/daily-work-progress-statistics-store";
+import { createDailyWorkProgressTokenUsageTracker } from "../../../src/daily-work-progress-statistics/daily-work-progress-token-usage-tracker";
 import { createEmptyTaskUserPromptStatisticsCursor } from "../../../src/daily-work-progress-statistics/task-user-prompt-statistics-transcript-reader";
 import {
 	createDailyWorkProgressCollectionCostRecorder,
@@ -372,6 +373,210 @@ describe("人工 prompt 历史覆盖证据", () => {
 	});
 });
 describe("统计持久化与庆祝领取", () => {
+	it("进展刷新失败时 token 照常采集；庆祝领取不等待 token 采集", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "daily-work-progress-token-isolation-test-"));
+		directories.push(directory);
+		let tokenRefreshes = 0;
+		let progressCollections = 0;
+		let releaseTokenRefresh: (() => void) | undefined;
+		const service = createDailyWorkProgressStatisticsService({
+			storageFilePath: join(directory, "statistics.json"),
+			now: () => Date.parse("2026-10-23T12:00:00Z"),
+			warn: () => {},
+			collect: async () => {
+				progressCollections += 1;
+				if (progressCollections === 1) throw new Error("进展来源暂时不可读");
+				return {
+					projects: [{ workspaceId: "project", projectName: "隔离项目" }],
+					liveFactEventIds: [],
+					hasPendingHistoricalReads: false,
+				};
+			},
+			tokenUsage: {
+				refresh: async () => {
+					tokenRefreshes += 1;
+					if (tokenRefreshes > 1)
+						await new Promise<void>((resolve) => {
+							releaseTokenRefresh = resolve;
+						});
+					return false;
+				},
+				getSummary: () => {
+					throw new Error("本测试不读取 token 汇总");
+				},
+				close: () => {},
+			},
+		});
+		try {
+			await expect(service.refresh()).rejects.toThrow("进展来源暂时不可读");
+			expect(tokenRefreshes).toBe(1);
+			const pendingRefresh = service.refresh().catch(() => {});
+			await vi.waitFor(() => expect(tokenRefreshes).toBe(2));
+			// token 采集仍未结束时，串行链里的庆祝领取照常完成，不被 token 读取卡住。
+			await expect(
+				service.claimCelebrations({
+					workspaceId: null,
+					dateKey: "2026-10-23",
+					timeZone: "UTC",
+					achievementIds: [],
+				}),
+			).resolves.toEqual({ achievements: [] });
+			releaseTokenRefresh?.();
+			await pendingRefresh;
+		} finally {
+			releaseTokenRefresh?.();
+			await service.close();
+		}
+	});
+	it("token 用量在统计锁外采集：只触发 token 广播，不推进进展 revision；关闭开关后区块显示已关闭", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "daily-work-progress-token-usage-service-test-"));
+		directories.push(directory);
+		const timestamp = Date.parse("2026-10-23T12:00:00Z");
+		const transcriptPath = join(directory, "claude.jsonl");
+		const assistant = (id: string) =>
+			`${JSON.stringify({
+				type: "assistant",
+				timestamp: new Date(timestamp).toISOString(),
+				message: {
+					id,
+					model: "claude-opus-5-5",
+					usage: {
+						input_tokens: 10,
+						cache_creation_input_tokens: 0,
+						cache_read_input_tokens: 90,
+						output_tokens: 5,
+					},
+				},
+			})}\n`;
+		await writeFile(transcriptPath, assistant("msg_1"));
+		const progressUpdates: number[] = [];
+		const tokenUpdates: number[] = [];
+		const service = createDailyWorkProgressStatisticsService({
+			storageFilePath: join(directory, "statistics.json"),
+			now: () => timestamp,
+			warn: () => {},
+			onUpdated: (revision) => progressUpdates.push(revision),
+			// 默认 token 采集至少间隔 1 秒；测试里连续刷新，注入不节流的 tracker。
+			tokenUsage: createDailyWorkProgressTokenUsageTracker({
+				databasePath: join(directory, "token-usage.sqlite3"),
+				disabled: false,
+				now: () => timestamp,
+				runMeasured: (operation) => operation(),
+				minimumRefreshIntervalMs: 0,
+				onUpdated: (revision) => tokenUpdates.push(revision),
+			}),
+			collect: async (state) => {
+				state.nativeSourcesByIdentityKey.source = {
+					workspaceId: "project",
+					taskId: "task",
+					taskIncarnationCreatedAtEpochMs: timestamp - 86_400_000,
+					taskTitle: "任务",
+					sourceAgentId: "claude",
+					nativeSessionId: "native",
+					transcriptPath,
+				};
+				return {
+					projects: [{ workspaceId: "project", projectName: "隔离项目" }],
+					liveFactEventIds: [],
+					hasPendingHistoricalReads: false,
+					activeSourceIdentityKeys: ["source"],
+				};
+			},
+		});
+		const request = { workspaceId: null, dateKey: "2026-10-23", timeZone: "UTC" };
+		try {
+			const first = await service.getTokenUsageSummary(request);
+			expect(first.status).toBe("ready");
+			expect(first.today.totalTokens).toBe(105);
+			const progressBefore = progressUpdates.length;
+			const revisionBefore = (await service.getSummary(request)).revision;
+			await appendFile(transcriptPath, assistant("msg_2"));
+			await service.refresh();
+			expect((await service.getTokenUsageSummary(request)).today.totalTokens).toBe(210);
+			expect(progressUpdates.length).toBe(progressBefore);
+			expect((await service.getSummary(request)).revision).toBe(revisionBefore);
+			expect(tokenUpdates.length).toBeGreaterThan(0);
+		} finally {
+			await service.close();
+		}
+		vi.stubEnv("KANBAN_DAILY_WORK_PROGRESS_TOKEN_USAGE_DISABLED", "1");
+		const disabled = createDailyWorkProgressStatisticsService({
+			storageFilePath: join(directory, "statistics.json"),
+			now: () => timestamp,
+			warn: () => {},
+			collect: async () => ({
+				projects: [{ workspaceId: "project", projectName: "隔离项目" }],
+				liveFactEventIds: [],
+				hasPendingHistoricalReads: false,
+			}),
+		});
+		try {
+			expect((await disabled.getTokenUsageSummary(request)).status).toBe("disabled");
+		} finally {
+			await disabled.close();
+			vi.unstubAllEnvs();
+		}
+	});
+	it("改日界线静默重建基线，不重放当天已达成的里程碑；其他运行时经设置文件感知", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "daily-work-progress-work-day-test-"));
+		directories.push(directory);
+		const timestamp = Date.parse("2026-10-23T12:00:00Z");
+		const baseFact: DailyWorkProgressFact = {
+			eventId: "validation-one",
+			workspaceId: "project",
+			taskId: "one",
+			taskIncarnationCreatedAtEpochMs: 1,
+			taskTitle: "任务一",
+			metric: "entered_validation",
+			occurredAtEpochMs: timestamp,
+		};
+		let entries: DailyWorkProgressFact[] = [baseFact];
+		let live = false;
+		const updates: number[] = [];
+		const dependencies = {
+			storageFilePath: join(directory, "statistics.json"),
+			now: () => timestamp,
+			warn: () => {},
+			onUpdated: (revision: number) => updates.push(revision),
+			collect: async (state: { factsByEventId: Record<string, DailyWorkProgressFact> }) => {
+				const newFactIds: string[] = [];
+				for (const entry of entries)
+					if (!state.factsByEventId[entry.eventId]) {
+						state.factsByEventId[entry.eventId] = entry;
+						if (live) newFactIds.push(entry.eventId);
+					}
+				return {
+					projects: [{ workspaceId: "project", projectName: "隔离项目" }],
+					liveFactEventIds: newFactIds,
+					hasPendingHistoricalReads: false,
+				};
+			},
+		};
+		const service = createDailyWorkProgressStatisticsService(dependencies);
+		const otherRuntime = createDailyWorkProgressStatisticsService(dependencies);
+		const request = { workspaceId: null, dateKey: "2026-10-23", timeZone: "UTC" };
+		try {
+			expect((await service.getSummary(request)).workDayStartMinuteOfDay).toBe(240);
+			expect((await otherRuntime.getSummary(request)).workDayStartMinuteOfDay).toBe(240);
+			const updatesBefore = updates.length;
+			await expect(service.setWorkDayStart({ workDayStartMinuteOfDay: 0 })).resolves.toEqual({
+				workDayStartMinuteOfDay: 0,
+			});
+			expect(updates.length).toBeGreaterThan(updatesBefore);
+			const shifted = await service.getSummary(request);
+			expect(shifted.workDayStartMinuteOfDay).toBe(0);
+			live = true;
+			entries = [...entries, { ...baseFact, eventId: "validation-two", taskId: "two" }];
+			await service.refresh();
+			// 2 个任务进入 Validation：门槛 1 早已达成，换日界线只换了 ID，不能被当成新达成。
+			expect((await service.getSummary(request)).celebrationEligibleAchievementIds).toEqual([]);
+			await otherRuntime.refresh();
+			expect((await otherRuntime.getSummary(request)).workDayStartMinuteOfDay).toBe(0);
+		} finally {
+			await service.close();
+			await otherRuntime.close();
+		}
+	});
 	it("静默回填，实时新增触发庆祝，多个页面与重启只领取一次", async () => {
 		const directory = await mkdtemp(join(tmpdir(), "daily-work-progress-statistics-test-"));
 		directories.push(directory);

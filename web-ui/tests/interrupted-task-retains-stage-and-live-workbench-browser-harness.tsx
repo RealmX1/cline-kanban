@@ -53,7 +53,6 @@ function Harness() {
 	});
 	const [sessions, setSessions] = useState({ [card.id]: interruptedSummary });
 	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-	const [, setIsClearTrashDialogOpen] = useState(false);
 	const [, setIsGitHistoryOpen] = useState(false);
 	const column = board.columns.find((entry) => entry.cards.some((entryCard) => entryCard.id === card.id))!;
 	const selection: CardSelection | null = selectedTaskId ? { card, column, allColumns: board.columns } : null;
@@ -66,7 +65,6 @@ function Harness() {
 		selectedTaskId,
 		setSelectedTaskId,
 		currentProjectId: workspaceId,
-		setIsClearTrashDialogOpen,
 		setIsGitHistoryOpen,
 		fetchTaskWorkspaceInfo,
 		sendTaskSessionInput: sendTaskInput,
@@ -88,8 +86,6 @@ function Harness() {
 					taskSessions={sessions}
 					taskIdsOnBoard={new Set([card.id])}
 					onSessionSummary={() => {}}
-					onCardSelect={setSelectedTaskId}
-					onTaskDragEnd={() => {}}
 					onMoveToTrash={() => {}}
 					bottomTerminalOpen={false}
 					bottomTerminalTaskId={null}
@@ -98,20 +94,22 @@ function Harness() {
 				/>
 			) : (
 				<div className="mt-20 max-w-lg">
-					<section aria-label="主看板卡片">
+					{/* 两种宿主：统一任务视图里原地展开的行，与 Focus View 左栏的当前任务副本。 */}
+					<section aria-label="统一任务视图展开行">
 						<TaskCardBody
 							card={card}
 							columnId={column.id}
 							sessionSummary={sessions[card.id]}
+							renderRole="expanded_card_copy_in_cross_project_task_switcher_row"
 							onClick={() => setSelectedTaskId(card.id)}
 						/>
 					</section>
-					<section aria-label="Focus View 卡片">
+					<section aria-label="Focus View 当前任务副本">
 						<TaskCardBody
 							card={card}
 							columnId={column.id}
 							sessionSummary={sessions[card.id]}
-							renderRole="focused_card_copy_under_sticky_stage_header"
+							renderRole="focused_task_card_copy_in_cross_project_task_switcher"
 							onClick={() => setSelectedTaskId(card.id)}
 						/>
 					</section>

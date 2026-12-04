@@ -15,6 +15,7 @@ import {
 	sigkillChildProcessAndWaitForExit,
 	waitForRuntimeServerStartupBannerOrSigkillChild,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
+import { openTaskFromViewingSystemRow, viewingSystemMainTaskRowByTaskId } from "./viewing-system-real-browser-locators";
 
 // 本用例需要本机 Chrome；CI 的普通 npm test 不要求安装浏览器。
 const childProcessRegistry = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
@@ -119,7 +120,7 @@ describe("问答草稿的打包态浏览器重启验证", { timeout: 120_000 }, 
 					await browserContext.addInitScript(() => localStorage.setItem("kanban.onboarding.dialog.shown", "true"));
 					const page = await browserContext.newPage();
 					await page.goto(`${runtimeOrigin}/${workspaceId}`);
-					await page.locator(`[data-task-id="${taskId}"]`).first().click();
+					await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(page, taskId));
 					await page.getByRole("region", { name: "Agent 等待你的回答" }).waitFor({ state: "visible" });
 					return { browserContext, page };
 				};
@@ -180,7 +181,7 @@ describe("问答草稿的打包态浏览器重启验证", { timeout: 120_000 }, 
 						browserAnswerDraftBackupStorageKey,
 					);
 					await firstBrowser.page.reload();
-					await firstBrowser.page.locator(`[data-task-id="${taskId}"]`).first().click();
+					await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(firstBrowser.page, taskId));
 					await firstBrowser.page
 						.getByRole("region", { name: "Agent 等待你的回答" })
 						.waitFor({ state: "visible" });
@@ -207,7 +208,7 @@ describe("问答草稿的打包态浏览器重启验证", { timeout: 120_000 }, 
 					);
 					const restartedBrowserPage = await restartedBrowserContext.newPage();
 					await restartedBrowserPage.goto(`${firstRuntimeOrigin}/${workspaceId}`);
-					await restartedBrowserPage.locator(`[data-task-id="${taskId}"]`).first().click();
+					await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(restartedBrowserPage, taskId));
 					await restartedBrowserPage
 						.getByRole("region", { name: "Agent 等待你的回答" })
 						.waitFor({ state: "visible" });

@@ -369,40 +369,35 @@ describe("RuntimeSettingsDialog", () => {
 
 	it("语言模型与 TTS 各自选择和添加 Provider，草稿与用途不串组", async () => {
 		await renderSettings();
-		const languageSelect = document.querySelector<HTMLSelectElement>('select[aria-label="编辑语言模型 provider"]');
-		const speechSelect = document.querySelector<HTMLSelectElement>('select[aria-label="编辑TTS provider"]');
-		expect(Array.from(languageSelect?.options ?? []).map((option) => option.textContent)).toEqual([
+		const providerSelect = (category: "语言模型" | "TTS") =>
+			document.querySelector<HTMLSelectElement>(`select[aria-label="编辑${category} provider"]`);
+		expect(Array.from(providerSelect("语言模型")?.options ?? []).map((option) => option.textContent)).toEqual([
 			"文本服务 · saved-text",
 		]);
-		expect(Array.from(speechSelect?.options ?? []).map((option) => option.textContent)).toEqual([
-			"我的语音服务 · saved-tts",
-		]);
-		const languageGroup = languageSelect?.closest("fieldset")?.parentElement;
-		const speechGroup = speechSelect?.closest("fieldset")?.parentElement;
-		expect(languageGroup?.querySelector("legend")?.textContent).toBe("语言模型");
-		expect(languageGroup?.textContent).toContain("通知判断与摘要 provider");
-		expect(languageGroup?.textContent).not.toContain("TTS 模型");
-		expect(speechGroup?.querySelector("legend")?.textContent).toBe("语音合成 TTS");
-		expect(speechGroup?.textContent).toContain("TTS 模型");
-		expect(speechGroup?.textContent).not.toContain("任务起名 provider");
+		const settingsSection = providerSelect("语言模型")?.closest("section");
+		expect(settingsSection?.getAttribute("aria-label")).toBe("AI 与播报");
+		expect(settingsSection?.textContent).toContain("TTS 模型");
 		await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
 		await changeInput("显示名称", "独立的语言服务", "语言模型");
 		await changeInput("Base URL", "https://example.com/v1", "语言模型");
 		await changeInput("API Key", "test-language-only", "语言模型");
-		expect(speechSelect?.value).toBe("1");
+		await selectValue("Provider 类型", "speech");
+		expect(Array.from(providerSelect("TTS")?.options ?? []).map((option) => option.textContent)).toEqual([
+			"我的语音服务 · saved-tts",
+		]);
 		await act(async () => findButtonByText(document.body, "添加TTS Provider")?.click());
 		await changeInput("显示名称", "独立的语音服务", "TTS");
 		await changeInput("API Key", "test-speech-only", "TTS");
-		expect(languageSelect?.value).toBe("2");
-		const languageCredentials = languageSelect?.closest("fieldset");
-		expect(languageCredentials?.querySelector('input[type="password"]')).toHaveProperty(
+		const speechProtocol = Array.from(
+			providerSelect("TTS")?.closest("fieldset")?.querySelectorAll("select") ?? [],
+		).find((select) => select.value === "deepinfra");
+		expect(Array.from(speechProtocol?.options ?? []).map((option) => option.value)).toEqual(["deepinfra", "alibaba"]);
+		await selectValue("Provider 类型", "language_model");
+		expect(providerSelect("语言模型")?.value).toBe("2");
+		expect(providerSelect("语言模型")?.closest("fieldset")?.querySelector('input[type="password"]')).toHaveProperty(
 			"value",
 			"test-language-only",
 		);
-		const speechProtocol = Array.from(speechSelect?.closest("fieldset")?.querySelectorAll("select") ?? []).find(
-			(select) => select.value === "deepinfra",
-		);
-		expect(Array.from(speechProtocol?.options ?? []).map((option) => option.value)).toEqual(["deepinfra", "alibaba"]);
 		const allIds = Array.from(document.querySelectorAll("[id]")).map((element) => element.id);
 		expect(new Set(allIds).size).toBe(allIds.length);
 		await act(async () => findButtonByText(document.body, "Save")?.click());
@@ -426,6 +421,7 @@ describe("RuntimeSettingsDialog", () => {
 		});
 		await renderSettings();
 		expect(document.body.textContent).toContain("尚未配置语言模型 Provider");
+		await selectValue("Provider 类型", "speech");
 		expect(document.body.textContent).toContain("尚未配置TTS Provider");
 		expect(document.querySelectorAll('input[type="password"]')).toHaveLength(0);
 		await changeInput("延期兜底", "15");
@@ -466,6 +462,7 @@ describe("RuntimeSettingsDialog", () => {
 	it("统一保存多个 Provider 草稿和通知设置，显示已保存凭据，试听不隐式保存", async () => {
 		const onOpenChange = vi.fn();
 		await renderSettings(true, onOpenChange);
+		await selectValue("Provider 类型", "speech");
 		expect(document.querySelector<HTMLSelectElement>('select[aria-label="编辑TTS provider"]')?.value).toBe("1");
 		expect(document.body.textContent).toContain(
 			"已保存：我的语音服务（saved-tts） · 系统钥匙串 · 凭据已配置（不回显）",
@@ -476,8 +473,10 @@ describe("RuntimeSettingsDialog", () => {
 		expect(notificationSettingsMocks.previewSpeech).toHaveBeenCalledTimes(1);
 		expect(notificationSettingsMocks.saveSettings).not.toHaveBeenCalled();
 		await changeInput("API Key", "test-only-replacement");
+		await selectValue("Provider 类型", "language_model");
 		await selectValue("编辑语言模型 provider", "0");
 		await changeInput("显示名称", "新的文本服务名称");
+		await selectValue("Provider 类型", "speech");
 		await selectValue("编辑TTS provider", "1");
 		expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe("test-only-replacement");
 		const language = document.querySelector<HTMLSelectElement>("#notification-intelligence-selection-5");
@@ -504,6 +503,7 @@ describe("RuntimeSettingsDialog", () => {
 		async (draftAction) => {
 			const onOpenChange = vi.fn();
 			await renderSettings(true, onOpenChange);
+			await selectValue("Provider 类型", "speech");
 			await act(async () => findButtonByText(document.body, "添加TTS Provider")?.click());
 			expect(document.querySelector<HTMLSelectElement>('select[aria-label="编辑TTS provider"]')?.value).toBe("2");
 			if (draftAction === "修改名称") await changeInput("显示名称", "新的语音服务", "TTS");
@@ -545,6 +545,7 @@ describe("RuntimeSettingsDialog", () => {
 		body.scrollTo = vi.fn();
 		await act(async () => findButtonByText(document.body, "Notifications")?.click());
 		expect(findButtonByText(document.body, "Notifications")?.getAttribute("aria-current")).toBe("location");
+		await selectValue("Provider 类型", "speech");
 		await act(async () => findButtonByText(document.body, "删除已保存密钥（待保存）")?.click());
 		await changeInput("显示名称", "待丢弃的名称", "TTS");
 		await act(async () => findButtonByText(document.body, "Cancel")?.click());
@@ -617,22 +618,104 @@ describe("RuntimeSettingsDialog", () => {
 				notificationAssessmentBinding: { modelProviderId: "saved-tts", modelId: "text-model" },
 			},
 			providers: savedNotificationProviders,
+			auxiliaryAi: {
+				sharedRoute: { preferred: null, fallback: null },
+				purposeRoutes: {
+					notification_assessment: {
+						preferred: { modelProviderId: "saved-tts", modelId: "text-model", reasoning: "kanban_default" },
+						fallback: null,
+					},
+				},
+				systemPrompts: {},
+			},
+			defaultSystemPrompts: { notification_assessment: "内置通知摘要指令" },
 		});
 		await renderSettings(true, onOpenChange);
-		const taskNameBinding = document.querySelector<HTMLSelectElement>(
-			"#notification-intelligence-selection-4-notificationAssessmentBinding",
-		);
+		await selectValue("按用途查看", "notification_assessment");
+		const taskNameBinding = document.querySelector<HTMLSelectElement>('select[aria-label="用途首选 Provider"]');
 		expect(taskNameBinding?.value).toBe("saved-tts");
 		expect(taskNameBinding?.selectedOptions[0]?.textContent).toContain("已失效");
-		expect(document.body.textContent).toContain(
-			"「通知判断与摘要」绑定的 provider saved-tts 服务类型为DeepInfra TTS，需为 OpenAI 兼容文本模型",
-		);
 		await changeInput("延期兜底", "25");
 		await act(async () => findButtonByText(document.body, "Save")?.click());
 		expect(notificationSettingsMocks.saveSettings).toHaveBeenCalledWith(
 			expect.objectContaining({ fallbackAfterMinutes: 25 }),
 		);
 		expect(onOpenChange).toHaveBeenCalledWith(false);
+	});
+	it("旧版用途可继承当前共享路由，保存时无需改动共享路由", async () => {
+		const sharedRoute = {
+			preferred: { modelProviderId: "saved-text", modelId: null, reasoning: "kanban_default" },
+			fallback: null,
+		};
+		notificationSettingsMocks.getSettings.mockResolvedValue({
+			settings: savedNotificationSettings,
+			providers: [{ ...savedNotificationProviders[0], baseUrl: "https://example.invalid" }],
+			auxiliaryAi: { sharedRoute, purposeRoutes: {}, systemPrompts: {} },
+			legacyDefaultAiRoutes: { notification_assessment: { preferred: null, fallback: null } },
+			defaultSystemPrompts: { notification_assessment: "通知提示词" },
+		});
+		await renderSettings();
+		await selectValue("按用途查看", "notification_assessment");
+		await act(async () => findButtonByText(document.body, "使用共享配置")?.click());
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(notificationSettingsMocks.saveSettings).toHaveBeenCalledWith(
+			expect.objectContaining({
+				auxiliaryAi: expect.objectContaining({ sharedRoute, purposeRoutes: { notification_assessment: null } }),
+			}),
+		);
+	});
+	it("活动辅助路由的端点清空后在首个保存请求前报错", async () => {
+		notificationSettingsMocks.getSettings.mockResolvedValue({
+			settings: savedNotificationSettings,
+			providers: [
+				{ ...savedNotificationProviders[0], baseUrl: "https://example.invalid", adapterId: "openai_compatible" },
+			],
+			auxiliaryAi: {
+				sharedRoute: {
+					preferred: { modelProviderId: "saved-text", modelId: null, reasoning: "kanban_default" },
+					fallback: null,
+				},
+				purposeRoutes: {},
+				systemPrompts: {},
+			},
+		});
+		await renderSettings();
+		await selectValue("Provider 类型", "language_model");
+		await selectValue("编辑语言模型 provider", "0");
+		await changeInput("Base URL", "", "语言模型");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(notificationSettingsMocks.saveProvider).not.toHaveBeenCalled();
+		expect(notificationSettingsMocks.saveSettings).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain("saved-text 缺少 Base URL");
+	});
+	it("修改预设草稿的 ID 时保留既有共享首选", async () => {
+		const sharedRoute = {
+			preferred: { modelProviderId: "minimax", modelId: null, reasoning: "kanban_default" },
+			fallback: null,
+		};
+		notificationSettingsMocks.getSettings.mockResolvedValue({
+			settings: savedNotificationSettings,
+			providers: [],
+			auxiliaryAi: { sharedRoute, purposeRoutes: {}, systemPrompts: {} },
+			providerPresets: [{ id: "minimax", name: "MiniMax", baseUrl: "https://fixture.invalid/v1", models: [] }],
+		});
+		await renderSettings();
+		await selectValue("Provider 类型", "language_model");
+		const preset = Array.from(document.querySelectorAll("label"))
+			.find((label) => label.textContent?.startsWith("Provider 预设"))
+			?.querySelector("select");
+		if (!preset) throw new Error("Provider preset select missing");
+		await act(async () => {
+			preset.value = "minimax";
+			preset.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await act(async () => findButtonByText(document.body, "添加语言模型 Provider")?.click());
+		await changeInput("Provider ID", "minimax-second", "语言模型");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(notificationSettingsMocks.saveProvider).toHaveBeenCalledWith(
+			expect.objectContaining({ profile: expect.objectContaining({ modelProviderId: "minimax-second" }) }),
+		);
+		expect(notificationSettingsMocks.saveSettings).not.toHaveBeenCalled();
 	});
 	it("添加 Provider 的自动 id 避开悬空绑定引用的 id，历史 not_found 绑定不会被误判为新引入而锁死保存", async () => {
 		const onOpenChange = vi.fn();
@@ -644,6 +727,7 @@ describe("RuntimeSettingsDialog", () => {
 			providers: savedNotificationProviders,
 		});
 		await renderSettings(true, onOpenChange);
+		await selectValue("Provider 类型", "speech");
 		await act(async () => findButtonByText(document.body, "添加TTS Provider")?.click());
 		const providerEditor = document.querySelector('select[aria-label="编辑TTS provider"]')?.closest("fieldset");
 		const providerIdInput = Array.from(providerEditor?.querySelectorAll("label") ?? [])
@@ -699,6 +783,7 @@ describe("RuntimeSettingsDialog", () => {
 				],
 			});
 			await renderSettings(true, onOpenChange);
+			await selectValue("Provider 类型", "language_model");
 			await selectValue("编辑语言模型 provider", "0");
 			await changeInput("Base URL", "", "语言模型");
 			const purpose = bindingKey === "notificationAssessmentBinding" ? "通知判断与摘要" : "分出独立任务草稿";
@@ -734,6 +819,7 @@ describe("RuntimeSettingsDialog", () => {
 	it("两种提交组合键保存设置，失败保留密钥草稿，重试后才关闭", async () => {
 		const onOpenChange = vi.fn();
 		await renderSettings(true, onOpenChange);
+		await selectValue("Provider 类型", "speech");
 		await changeInput("API Key", "test-only-retry");
 		notificationSettingsMocks.saveProvider.mockRejectedValueOnce(new Error("系统钥匙串不可用"));
 		const pressSubmit = async (options: KeyboardEventInit) => {
@@ -783,6 +869,7 @@ describe("RuntimeSettingsDialog", () => {
 	it("通知部分已保存但整体保存失败时，仍允许点击 Save 重试", async () => {
 		const onOpenChange = vi.fn();
 		await renderSettings(true, onOpenChange);
+		await selectValue("Provider 类型", "speech");
 		await changeInput("API Key", "test-only-partial-save");
 		useRuntimeConfigSaveMock.mockResolvedValueOnce(false);
 		await act(async () => findButtonByText(document.body, "Save")?.click());

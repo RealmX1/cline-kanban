@@ -1,4 +1,8 @@
-import { useCallback, useState } from "react";
+import {
+	readInitialPerBrowserTabPersistedPreference,
+	readPerBrowserTabPersistedPreferenceOfThisBrowserTab,
+	usePerBrowserTabPersistedPreference,
+} from "@/hooks/use-per-browser-tab-persisted-preference";
 import {
 	LocalStorageKey,
 	readLocalStorageItem,
@@ -7,11 +11,11 @@ import {
 } from "@/storage/local-storage-store";
 
 /**
- * 顶栏项目切换器选中的范围（docs/context-board-scope-all-projects-and-single-project-scope.md 的 Board Scope / Project Scope）：
- *   board_scope_all_projects —— 切换器首行「All projects」。看板页显示 All projects 首页（分区列看板），Focus View 左栏显示跨项目
- *                               「最近活跃任务」切换面板；从面板里跨项目打开任务时范围不变，变的只是当前项目
- *                               （焦点任务所属的项目）。
- *   single_project_scope     —— 切换器里选了某个项目。看板页显示该项目看板，Focus View 左栏显示它的 stage 列表。
+ * 顶栏项目切换器选中的项目范围（docs/context-board-scope-all-projects-and-single-project-scope.md 的 Board Scope / Project Scope）。
+ * 它是统一任务视图的维度之一，只决定「看哪些项目」，不决定分组（分组模式是平行的另一份状态，见 use-viewing-system-view-preferences）：
+ *   board_scope_all_projects —— 切换器首行「All projects」：全部已登记项目。从视图里跨项目打开任务时范围不变，
+ *                               变的只是当前项目（焦点任务所属的项目）。
+ *   single_project_scope     —— 切换器里选了某个项目：当前项目所在的同源组（同一仓库在各设备上的项目）。
  *
  * 只能有一份状态：由 App 持有、经 props / 宿主 context 下发。
  *
@@ -46,58 +50,35 @@ function migrateLegacyFocusViewLeftColumnTaskListScopeIntoSelectedBoardOrSingleP
 	);
 }
 
-// sessionStorage 与 localStorage 用同一个键名，两边各存各的。
-const SELECTED_BOARD_OR_SINGLE_PROJECT_SCOPE_OF_THIS_BROWSER_TAB_SESSION_STORAGE_KEY =
-	LocalStorageKey.SelectedBoardOrSingleProjectScope;
-
-function readSelectedBoardOrSingleProjectScopeOfThisBrowserTab(): string | null {
-	try {
-		return window.sessionStorage.getItem(
-			SELECTED_BOARD_OR_SINGLE_PROJECT_SCOPE_OF_THIS_BROWSER_TAB_SESSION_STORAGE_KEY,
-		);
-	} catch {
-		return null;
-	}
-}
-
-function writeSelectedBoardOrSingleProjectScopeOfThisBrowserTab(scope: SelectedBoardOrSingleProjectScope): void {
-	try {
-		window.sessionStorage.setItem(
-			SELECTED_BOARD_OR_SINGLE_PROJECT_SCOPE_OF_THIS_BROWSER_TAB_SESSION_STORAGE_KEY,
-			scope,
-		);
-	} catch {
-		// 存不了只是重载后回落到新标签页默认值。
-	}
-}
-
-function readInitialSelectedBoardOrSingleProjectScopeOfThisBrowserTab(): SelectedBoardOrSingleProjectScope {
+export function readInitialSelectedBoardOrSingleProjectScopeOfThisBrowserTab(): SelectedBoardOrSingleProjectScope {
 	migrateLegacyFocusViewLeftColumnTaskListScopeIntoSelectedBoardOrSingleProjectScope();
-	const scopeOfThisBrowserTab = normalizeSelectedBoardOrSingleProjectScope(
-		readSelectedBoardOrSingleProjectScopeOfThisBrowserTab() ?? "",
+	return readInitialPerBrowserTabPersistedPreference({
+		key: LocalStorageKey.SelectedBoardOrSingleProjectScope,
+		normalize: normalizeSelectedBoardOrSingleProjectScope,
+		defaultValue: "single_project_scope",
+	});
+}
+
+// 本标签页此刻存着的范围（不做初始化写入）。统一视图的分组模式首次推导时读它，判断这是不是部署前就开着的标签页。
+export function readSelectedBoardOrSingleProjectScopeStoredForThisBrowserTab(): SelectedBoardOrSingleProjectScope | null {
+	return normalizeSelectedBoardOrSingleProjectScope(
+		readPerBrowserTabPersistedPreferenceOfThisBrowserTab(LocalStorageKey.SelectedBoardOrSingleProjectScope) ?? "",
 	);
-	if (scopeOfThisBrowserTab) {
-		return scopeOfThisBrowserTab;
-	}
-	const scopeDefaultForNewlyOpenedBrowserTabs =
-		normalizeSelectedBoardOrSingleProjectScope(
-			readLocalStorageItem(LocalStorageKey.SelectedBoardOrSingleProjectScope) ?? "",
-		) ?? "single_project_scope";
-	// 落一份到本标签页：之后别的标签页改了默认值，本页重载也不跟着变。
-	writeSelectedBoardOrSingleProjectScopeOfThisBrowserTab(scopeDefaultForNewlyOpenedBrowserTabs);
-	return scopeDefaultForNewlyOpenedBrowserTabs;
 }
 
 export function useSelectedBoardOrSingleProjectScope(): {
 	selectedBoardOrSingleProjectScope: SelectedBoardOrSingleProjectScope;
 	setSelectedBoardOrSingleProjectScope: (scope: SelectedBoardOrSingleProjectScope) => void;
 } {
-	const [selectedBoardOrSingleProjectScope, setSelectedBoardOrSingleProjectScopeState] =
-		useState<SelectedBoardOrSingleProjectScope>(readInitialSelectedBoardOrSingleProjectScopeOfThisBrowserTab);
-	const setSelectedBoardOrSingleProjectScope = useCallback((scope: SelectedBoardOrSingleProjectScope) => {
-		setSelectedBoardOrSingleProjectScopeState(scope);
-		writeSelectedBoardOrSingleProjectScopeOfThisBrowserTab(scope);
-		writeLocalStorageItem(LocalStorageKey.SelectedBoardOrSingleProjectScope, scope);
-	}, []);
+	const [selectedBoardOrSingleProjectScope, setSelectedBoardOrSingleProjectScope] =
+		usePerBrowserTabPersistedPreference({
+			key: LocalStorageKey.SelectedBoardOrSingleProjectScope,
+			normalize: normalizeSelectedBoardOrSingleProjectScope,
+			defaultValue: "single_project_scope",
+			resolveFallbackWhenThisBrowserTabHasNoValue: () => {
+				migrateLegacyFocusViewLeftColumnTaskListScopeIntoSelectedBoardOrSingleProjectScope();
+				return null;
+			},
+		});
 	return { selectedBoardOrSingleProjectScope, setSelectedBoardOrSingleProjectScope };
 }

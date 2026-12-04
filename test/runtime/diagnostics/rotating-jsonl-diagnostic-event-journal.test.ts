@@ -1,14 +1,19 @@
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-
+import { formatUtcDayStamp } from "../../../src/diagnostics/retained-append-only-file-segments";
 import {
+	ALL_DIAGNOSTIC_EVENT_JOURNAL_CHANNELS,
 	appendDiagnosticEventToRotatingJsonlJournal,
 	DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR,
+	enforceDiagnosticEventJournalChannelRetention,
 	getDiagnosticEventJournalActiveFilePath,
+	getDiagnosticEventJournalChannelDirectoryPath,
 	getDiagnosticEventJournalDirectoryPath,
+	getDiagnosticEventJournalWriteFailureCountsForThisProcess,
 	listExistingDiagnosticEventJournalShardFilePathsOldestFirst,
-	resolveDiagnosticEventJournalRetainedRotatedFileCount,
+	resolveDiagnosticEventJournalRetentionClass,
+	resolveDiagnosticEventJournalRetentionPolicy,
 	serializeDiagnosticEventJournalLine,
 	waitForPendingDiagnosticEventJournalWrites,
 } from "../../../src/diagnostics/rotating-jsonl-diagnostic-event-journal";
@@ -121,68 +126,125 @@ describe("rotating JSONL diagnostic event journal", () => {
 		expect(lines.map((line) => (JSON.parse(line) as { sampleIndex: number }).sampleIndex)).toEqual([0, 1, 2, 3, 4]);
 	});
 
-	it("rotates the active file once it is over the size cap and keeps the rotated generation readable", async () => {
-		const journalDirectoryPath = getDiagnosticEventJournalDirectoryPath();
-		const activeFilePath = getDiagnosticEventJournalActiveFilePath("git-command-failure");
-		// 直接把活动文件预填到超过 8 MiB 上限，避免为了触发轮转而真写几百万行。
-		writeFileSync(activeFilePath, `${"x".repeat(9 * 1024 * 1024)}\n`, "utf8");
+	it("新建的分段权限为 0600，超过 512 KiB 的单条记录也完整成行（一次 write 落盘）", async () => {
+		appendDiagnosticEventToRotatingJsonlJournal("task-session-abnormal-exit", { blob: "y".repeat(1_100_000) });
+		await waitForPendingDiagnosticEventJournalWrites();
+		const activeFilePath = getDiagnosticEventJournalActiveFilePath("task-session-abnormal-exit");
+		expect(statSync(activeFilePath).mode & 0o777).toBe(0o600);
+		const [line] = readFileSync(activeFilePath, "utf8").trimEnd().split("\n");
+		expect((JSON.parse(line ?? "{}") as { blob: string }).blob).toHaveLength(1_100_000);
+	});
+
+	it("writes into a per-channel daily segment and starts a second segment of the same day once the first is over the cap", async () => {
+		const channelDirectoryPath = getDiagnosticEventJournalChannelDirectoryPath("git-command-failure");
+		const dayStamp = formatUtcDayStamp(Date.now());
+		mkdirSync(channelDirectoryPath, { recursive: true });
+		// 直接把当天第一段预填到超过 8 MiB 上限，避免为了触发换段而真写几百万行。
+		writeFileSync(join(channelDirectoryPath, `${dayStamp}.jsonl`), `${"x".repeat(9 * 1024 * 1024)}\n`, "utf8");
 
 		appendDiagnosticEventToRotatingJsonlJournal("git-command-failure", { exitCode: -1, errorCode: "EBADF" });
 		await waitForPendingDiagnosticEventJournalWrites();
 
-		const rotatedFilePath = join(journalDirectoryPath, "git-command-failure.1.jsonl");
-		expect(readdirSync(journalDirectoryPath)).toContain("git-command-failure.1.jsonl");
-		expect(readFileSync(rotatedFilePath, "utf8").startsWith("xxx")).toBe(true);
-
-		const activeLines = readFileSync(activeFilePath, "utf8").trimEnd().split("\n");
+		// 旧段原样保留（从不 rename），新行落进当天第二段。
+		expect(readdirSync(channelDirectoryPath).sort()).toEqual([`${dayStamp}.2.jsonl`, `${dayStamp}.jsonl`]);
+		expect(readFileSync(join(channelDirectoryPath, `${dayStamp}.jsonl`), "utf8").startsWith("xxx")).toBe(true);
+		expect(getDiagnosticEventJournalActiveFilePath("git-command-failure")).toBe(
+			join(channelDirectoryPath, `${dayStamp}.2.jsonl`),
+		);
+		const activeLines = readFileSync(join(channelDirectoryPath, `${dayStamp}.2.jsonl`), "utf8")
+			.trimEnd()
+			.split("\n");
 		expect(activeLines).toHaveLength(1);
 		expect((JSON.parse(activeLines[0]) as { errorCode: string }).errorCode).toBe("EBADF");
 	});
 
-	it("keeps the default four rotated generations for ordinary trip-wire channels", () => {
-		expect(resolveDiagnosticEventJournalRetainedRotatedFileCount("git-command-failure")).toBe(4);
-	});
-
-	it("retains roughly three weeks of generations for the task resource usage channels that analysis reads back", () => {
-		// 资源占用通道是给事后按 task / 时间窗回看的，默认 5 × 8 MiB 只够两三天。
-		expect(resolveDiagnosticEventJournalRetainedRotatedFileCount("task-attributed-process-lifetime-episode")).toBe(
-			12,
+	it("keeps a minimum number of days per retention class instead of a byte-driven window", () => {
+		expect(resolveDiagnosticEventJournalRetentionClass("git-command-failure")).toBe("trip_wire");
+		expect(resolveDiagnosticEventJournalRetentionPolicy("git-command-failure").minRetainDays).toBe(30);
+		expect(resolveDiagnosticEventJournalRetentionClass("runtime-state-broadcast-cost-window-sample")).toBe(
+			"high_frequency_window_sample",
 		);
-		expect(
-			resolveDiagnosticEventJournalRetainedRotatedFileCount(
-				"task-attributed-process-tree-periodic-resource-snapshot",
-			),
-		).toBe(12);
-	});
-
-	it("rotates a long-retention channel past the default depth instead of dropping its fifth generation", async () => {
-		const journalDirectoryPath = getDiagnosticEventJournalDirectoryPath();
-		const channel = "task-attributed-process-lifetime-episode";
-		for (let rotationIndex = 1; rotationIndex <= 4; rotationIndex++) {
-			writeFileSync(
-				join(journalDirectoryPath, `${channel}.${rotationIndex}.jsonl`),
-				`generation-${rotationIndex}\n`,
-			);
+		// 自称「为事后统计而留」的通道与资源占用通道同档。
+		for (const channel of [
+			"model-provider-usage",
+			"task-assistance-routing",
+			"task-attributed-process-lifetime-episode",
+		] as const) {
+			expect(resolveDiagnosticEventJournalRetentionClass(channel)).toBe("statistics");
+			expect(resolveDiagnosticEventJournalRetentionPolicy(channel).minRetainDays).toBe(21);
 		}
-		writeFileSync(getDiagnosticEventJournalActiveFilePath(channel), `${"x".repeat(9 * 1024 * 1024)}\n`, "utf8");
-
-		appendDiagnosticEventToRotatingJsonlJournal(channel, { pid: 42 });
-		await waitForPendingDiagnosticEventJournalWrites();
-
-		expect(readFileSync(join(journalDirectoryPath, `${channel}.5.jsonl`), "utf8")).toBe("generation-4\n");
+		expect(ALL_DIAGNOSTIC_EVENT_JOURNAL_CHANNELS).toContain("codex-app-server-abnormal-exit-stderr-tail");
 	});
 
-	it("lists every shard of a channel oldest first so a reader sees the same window the rotation keeps", () => {
+	it("ages legacy rotated files out under the same policy, oldest first, but never deletes a segment within the day floor", async () => {
+		const journalDirectoryPath = getDiagnosticEventJournalDirectoryPath();
+		const channel = "git-command-failure";
+		const now = Date.now();
+		const touch = (filePath: string, byteSize: number, ageDays: number) => {
+			writeFileSync(filePath, "x".repeat(byteSize));
+			const at = (now - ageDays * 86_400_000) / 1000;
+			utimesSync(filePath, at, at);
+		};
+		mkdirSync(getDiagnosticEventJournalChannelDirectoryPath(channel), { recursive: true });
+		touch(join(journalDirectoryPath, `${channel}.2.jsonl`), 30 * 1024 * 1024, 60);
+		touch(join(journalDirectoryPath, `${channel}.1.jsonl`), 30 * 1024 * 1024, 45);
+		touch(join(getDiagnosticEventJournalChannelDirectoryPath(channel), "2026-11-20.jsonl"), 30 * 1024 * 1024, 5);
+
+		const result = await enforceDiagnosticEventJournalChannelRetention(channel, now);
+		// 90 MiB 超出 40 MiB 软预算：两个超过 30 天的早期文件被删，5 天前的日分段在下限之内保留。
+		expect(result.deletedFilePaths).toEqual([
+			join(journalDirectoryPath, `${channel}.2.jsonl`),
+			join(journalDirectoryPath, `${channel}.1.jsonl`),
+		]);
+		expect(result.retentionFloorBreached).toBe(false);
+	});
+
+	it("lists legacy shards (oldest generation first) before daily segments so readers see the whole retained window", () => {
 		const journalDirectoryPath = getDiagnosticEventJournalDirectoryPath();
 		const channel = "task-attributed-process-lifetime-episode";
+		const channelDirectoryPath = getDiagnosticEventJournalChannelDirectoryPath(channel);
+		mkdirSync(channelDirectoryPath, { recursive: true });
 		writeFileSync(join(journalDirectoryPath, `${channel}.2.jsonl`), "");
 		writeFileSync(join(journalDirectoryPath, `${channel}.1.jsonl`), "");
-		writeFileSync(getDiagnosticEventJournalActiveFilePath(channel), "");
+		writeFileSync(join(journalDirectoryPath, `${channel}.jsonl`), "");
+		writeFileSync(join(channelDirectoryPath, "2026-11-28.2.jsonl"), "");
+		writeFileSync(join(channelDirectoryPath, "2026-11-27.jsonl"), "");
+		writeFileSync(join(channelDirectoryPath, "2026-11-28.jsonl"), "");
 
 		expect(listExistingDiagnosticEventJournalShardFilePathsOldestFirst(channel)).toEqual([
 			join(journalDirectoryPath, `${channel}.2.jsonl`),
 			join(journalDirectoryPath, `${channel}.1.jsonl`),
-			getDiagnosticEventJournalActiveFilePath(channel),
+			join(journalDirectoryPath, `${channel}.jsonl`),
+			join(channelDirectoryPath, "2026-11-27.jsonl"),
+			join(channelDirectoryPath, "2026-11-28.jsonl"),
+			join(channelDirectoryPath, "2026-11-28.2.jsonl"),
 		]);
+	});
+
+	it("counts its own write failures and leaves one stderr line instead of failing silently", async () => {
+		// 根目录指向一个普通文件：mkdir 必然失败。
+		const blockedRoot = join(tempDir.path, "not-a-directory");
+		writeFileSync(blockedRoot, "occupied");
+		process.env[DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR] = blockedRoot;
+		const stderrLines: string[] = [];
+		const originalWrite = process.stderr.write;
+		process.stderr.write = ((chunk: string) => {
+			stderrLines.push(String(chunk));
+			return true;
+		}) as typeof process.stderr.write;
+		try {
+			const before = getDiagnosticEventJournalWriteFailureCountsForThisProcess().get("pty-session-exit") ?? 0;
+			appendDiagnosticEventToRotatingJsonlJournal("pty-session-exit", { exitCode: 1 });
+			appendDiagnosticEventToRotatingJsonlJournal("pty-session-exit", { exitCode: 2 });
+			await waitForPendingDiagnosticEventJournalWrites();
+			expect(getDiagnosticEventJournalWriteFailureCountsForThisProcess().get("pty-session-exit")).toBe(before + 2);
+			if (before === 0) {
+				expect(stderrLines.filter((line) => line.includes("[diagnostic-event-journal] write_failed"))).toHaveLength(
+					1,
+				);
+			}
+		} finally {
+			process.stderr.write = originalWrite;
+		}
 	});
 });

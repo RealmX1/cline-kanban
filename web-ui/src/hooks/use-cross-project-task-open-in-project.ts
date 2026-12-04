@@ -1,4 +1,5 @@
 import { isRuntimeAgentSessionSummaryRenderedAsConversationPanel } from "@runtime-agent-catalog";
+import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { showAppToast } from "@/components/app-toaster";
 import {
@@ -23,7 +24,9 @@ export type OpenTaskInProject = (
 	workspaceId: string,
 	taskId: string,
 	expectedTaskIncarnationCreatedAtEpochMs?: number,
-	taskOpenIntent?: "agent_startup_detail",
+	// agent_startup_detail：正在启动的卡进启动详情（等整板出现它）；read_only_task_detail：只读详情，Backlog 卡也
+	// 不开编辑器（统一任务视图「已迁出」分区里的墓碑卡）。
+	taskOpenIntent?: "agent_startup_detail" | "read_only_task_detail",
 ) => void;
 
 interface AwaitedTaskOpenRequest {
@@ -49,11 +52,18 @@ function awaitedTaskOpenMatchesRevealedEditor(
 	);
 }
 
+// 打开 Backlog 卡时进编辑器还是详情：搁置的卡、已迁出的只读墓碑卡都打开详情（同统一任务视图的行点击判据）。
+// 由接续卡推断出、卡上还没写 released 的来源卡由调用方以 read_only_task_detail 意图标明。
+function isBacklogTaskCardOpenedInEditor(columnId: string, card: BoardCard): boolean {
+	return columnId === "backlog" && !card.taskShelvingState?.isShelved && !isTaskCardMovedOutToPeerInstance(card);
+}
+
 export interface PendingCrossProjectTaskOpen {
 	repoId: string;
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs?: number;
 	openAgentStartupDetail?: boolean;
+	opensReadOnlyTaskDetail?: boolean;
 	// 发起时 Focus View 正开着：在途期间渲染 FocusViewCrossProjectTaskOpenInTransitShell，左栏不闪退成看板。
 	originatedFromFocusView: boolean;
 	// 发起那一刻 Focus View 里打开着的任务。过渡外壳上的 Cancel 回到这里；连点多次跨项目打开时保留最早那个。
@@ -91,6 +101,7 @@ export function useCrossProjectTaskOpenInProject({
 	openBacklogTaskEditor,
 	onOrdinaryTaskOpenRequested,
 	floatingFormWindowHost,
+	isTaskCardShownOnlyAsMovedOutToPeerInstance,
 }: {
 	board: BoardData;
 	currentProjectId: string | null;
@@ -106,6 +117,8 @@ export function useCrossProjectTaskOpenInProject({
 	openBacklogTaskEditor: (workspaceId: string, card: BoardCard) => void;
 	onOrdinaryTaskOpenRequested?: () => void;
 	floatingFormWindowHost?: NonModalFloatingFormWindowHost | null;
+	// 只以「已迁出」出现的来源卡（由接续卡推断、卡上还没写 released）：从任何入口打开都是只读详情。
+	isTaskCardShownOnlyAsMovedOutToPeerInstance?: (workspaceId: string, card: BoardCard) => boolean;
 }): {
 	pendingCrossProjectTaskOpen: PendingCrossProjectTaskOpen | null;
 	handleOpenTaskInProject: OpenTaskInProject;
@@ -127,6 +140,11 @@ export function useCrossProjectTaskOpenInProject({
 		workspaceIdsUsedByTaskIncarnation?: readonly string[],
 	) => Promise<CrossProjectTaskOpenResult>;
 } {
+	const isTaskCardShownOnlyAsMovedOutToPeerInstanceRef = useRef(isTaskCardShownOnlyAsMovedOutToPeerInstance);
+	isTaskCardShownOnlyAsMovedOutToPeerInstanceRef.current = isTaskCardShownOnlyAsMovedOutToPeerInstance;
+	const opensBacklogTaskEditorInWorkspace = (workspaceId: string, columnId: string, card: BoardCard) =>
+		isBacklogTaskCardOpenedInEditor(columnId, card) &&
+		!isTaskCardShownOnlyAsMovedOutToPeerInstanceRef.current?.(workspaceId, card);
 	const inheritedFloatingFormHost = useNonModalFloatingFormWindowHost();
 	const floatingFormHost = floatingFormWindowHost ?? inheritedFloatingFormHost;
 	const awaitedTaskOpenRef = useRef<AwaitedTaskOpenRequest | null>(null);
@@ -159,7 +177,7 @@ export function useCrossProjectTaskOpenInProject({
 		const selection = findCardSelection(board, selectedTaskId);
 		if (
 			selection?.card.createdAt === awaitedTaskOpen.createdAt &&
-			(selection.column.id !== "backlog" || selection.card.taskShelvingState?.isShelved)
+			!opensBacklogTaskEditorInWorkspace(awaitedTaskOpen.workspaceId, selection.column.id, selection.card)
 		)
 			finishAwaitedTaskOpen({ outcome: "opened" });
 	}, [
@@ -281,7 +299,7 @@ export function useCrossProjectTaskOpenInProject({
 			repoId: string,
 			taskId: string,
 			expectedTaskIncarnationCreatedAtEpochMs?: number,
-			taskOpenIntent?: "agent_startup_detail" | "backlog_editor_in_place",
+			taskOpenIntent?: "agent_startup_detail" | "read_only_task_detail" | "backlog_editor_in_place",
 			awaitedOpeningRequestIdentity?: symbol,
 		) => {
 			if (!awaitedOpeningRequestIdentity) onOrdinaryTaskOpenRequested?.();
@@ -289,6 +307,9 @@ export function useCrossProjectTaskOpenInProject({
 				finishAwaitedTaskOpen({ outcome: "cancelled" });
 			focusedTaskCardReadIdentityRef.current = null;
 			const openAgentStartupDetail = taskOpenIntent === "agent_startup_detail";
+			const opensReadOnlyTaskDetail = taskOpenIntent === "read_only_task_detail";
+			const opensBacklogTaskEditorFor = (columnId: string, card: BoardCard) =>
+				!opensReadOnlyTaskDetail && opensBacklogTaskEditorInWorkspace(repoId, columnId, card);
 			// 刻意不改范围：All projects 首页点进任务时仍留在 Board Scope，从 detail 返回（handleBack 清 selectedTaskId）
 			// 即回到首页（Focus View 打开时首页被卸载，列滚动位置由 continuity store 补回）——与 Post-Deploy Verification
 			// 面板点 task 后返回回到面板的行为一致（避免「从首页点进去、返回却落到单项目看板」的困惑）。
@@ -310,8 +331,8 @@ export function useCrossProjectTaskOpenInProject({
 				}
 				if (
 					!openAgentStartupDetail &&
-					selection?.column.id === "backlog" &&
-					!selection.card.taskShelvingState?.isShelved
+					selection &&
+					opensBacklogTaskEditorFor(selection.column.id, selection.card)
 				) {
 					openBacklogTaskEditorUnlessMigratedWindowRemains(repoId, selection.card);
 					return;
@@ -335,6 +356,7 @@ export function useCrossProjectTaskOpenInProject({
 						? { expectedTaskIncarnationCreatedAtEpochMs }
 						: {}),
 					...(openAgentStartupDetail ? { openAgentStartupDetail } : {}),
+					...(opensReadOnlyTaskDetail ? { opensReadOnlyTaskDetail } : {}),
 					// 连点两个跨项目任务时，第二次发起那一刻 detail 已因切项目被关掉，但用户仍在过渡外壳里。
 					originatedFromFocusView: isDetailViewOpenRef.current || (previous?.originatedFromFocusView ?? false),
 					originFocusedTaskInProject:
@@ -343,7 +365,7 @@ export function useCrossProjectTaskOpenInProject({
 							? { repoId: currentProjectId, taskId: selectedTaskIdRef.current }
 							: null),
 				}));
-				// 切项目（WS 重连）之前同步登记目标任务：新连接的 URL 就带上它，All projects 下首轮 git 探测只探它，
+				// 切项目（WS 重连）之前同步登记目标任务：新连接的 URL 就带上它，首轮 git 探测只探它，
 				// 不等目标项目每张卡的 git 跑完。
 				writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab({
 					focusedTaskInProject: { workspaceId: repoId, taskId },
@@ -396,7 +418,7 @@ export function useCrossProjectTaskOpenInProject({
 						finishAwaitedTaskOpen({ outcome: "unavailable" });
 						return;
 					}
-					if (boardColumnIdContainingTaskCard === "backlog" && !taskCard.taskShelvingState?.isShelved) {
+					if (opensBacklogTaskEditorFor(boardColumnIdContainingTaskCard, taskCard)) {
 						openBacklogTaskEditorUnlessMigratedWindowRemains(repoId, taskCard);
 						return;
 					}
@@ -561,8 +583,9 @@ export function useCrossProjectTaskOpenInProject({
 		}
 		if (
 			!pendingCrossProjectTaskOpen.openAgentStartupDetail &&
-			selection?.column.id === "backlog" &&
-			!selection.card.taskShelvingState?.isShelved
+			!pendingCrossProjectTaskOpen.opensReadOnlyTaskDetail &&
+			selection &&
+			opensBacklogTaskEditorInWorkspace(pendingCrossProjectTaskOpen.repoId, selection.column.id, selection.card)
 		) {
 			const origin = pendingCrossProjectTaskOpen.originFocusedTaskInProject;
 			if (origin) {

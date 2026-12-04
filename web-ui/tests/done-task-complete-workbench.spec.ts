@@ -55,11 +55,18 @@ async function openIsolatedDoneWorkbench(page: Page, mobile: boolean, deepLink =
 							.doneWorkbenchReadResponses?.[name],
 					procedure,
 				);
-				if (data === undefined) {
-					await route.abort();
-					return;
-				}
-				responses.push({ result: { data } });
+				// 未登记的只读 procedure 逐项回错误，不中止整批：同批的会话历史等仍要拿到结果。
+				responses.push(
+					data === undefined
+						? {
+								error: {
+									message: `隔离测试不提供 ${procedure}`,
+									code: -32004,
+									data: { code: "NOT_FOUND", httpStatus: 404 },
+								},
+							}
+						: { result: { data } },
+				);
 			}
 		}
 		await route.fulfill({ json: responses });

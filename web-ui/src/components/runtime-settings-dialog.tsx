@@ -26,6 +26,7 @@ import {
 	X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AgentSystemPromptButton } from "@/components/agent-system-prompt-editor";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowSession } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationIntelligenceSettingsSection } from "@/components/notification-intelligence-settings";
@@ -36,7 +37,6 @@ import {
 	type RuntimeShortcutIconOption,
 	type RuntimeShortcutPickerIconId,
 } from "@/components/shared/runtime-shortcut-icons";
-import { TaskAssistanceModelProviderRoutingSettingsSection } from "@/components/task-assistance-model-provider-routing-settings-section";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -50,7 +50,6 @@ import {
 	useFormPrimaryActionSubmitKeyboardShortcut,
 } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
 import { useNotificationIntelligenceSettingsDraft } from "@/hooks/use-notification-intelligence-settings-draft";
-import { useTaskAssistanceModelProviderRoutingSettingsDraft } from "@/hooks/use-task-assistance-model-provider-routing-settings-draft";
 import { previewThemeId, readStoredThemeId, saveThemeId, THEME_GROUPS, THEMES, type ThemeId } from "@/hooks/use-theme";
 import { useLayoutCustomizations } from "@/resize/layout-customizations";
 import type { NotificationIntelligenceSettings } from "@/runtime/notification-intelligence-query";
@@ -139,7 +138,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	{ id: "general", label: "General", icon: <SlidersHorizontal size={16} /> },
 	{ id: "git-prompts", label: "Git Prompts", icon: <GitCommit size={16} /> },
 	{ id: "notifications", label: "Notifications", icon: <Bell size={16} /> },
-	{ id: "task-analysis", label: "AI 任务分析", icon: <Bot size={16} /> },
+	{ id: "task-analysis", label: "AI 与播报", icon: <Bot size={16} /> },
 	{ id: "agent-reliability", label: "可靠性", icon: <PlugZap size={16} /> },
 	{ id: "appearance", label: "Appearance", icon: <Palette size={16} /> },
 	{ id: "project", label: "Project", icon: <FolderOpen size={16} /> },
@@ -445,7 +444,6 @@ function RuntimeSettingsDialogForm({
 	const isScrollingProgrammatically = useRef(false);
 	const [activeSection, setActiveSection] = useState<SettingsNavId>("general");
 	const notificationSettings = useNotificationIntelligenceSettingsDraft(open);
-	const taskAnalysisSettings = useTaskAssistanceModelProviderRoutingSettingsDraft(open);
 	const [isSavingAllSettings, setIsSavingAllSettings] = useState(false);
 	const controlsDisabled = isLoading || isSaving || isSavingAllSettings || config === null;
 	const commitPromptTemplateDefault = config?.commitPromptTemplateDefault ?? "";
@@ -569,7 +567,7 @@ function RuntimeSettingsDialogForm({
 		if (postDeployVerificationForceCompleteEnabled !== initialPostDeployVerificationForceCompleteEnabled) {
 			return true;
 		}
-		if (notificationSettings.hasUnsavedChanges || taskAnalysisSettings.hasUnsavedChanges) return true;
+		if (notificationSettings.hasUnsavedChanges) return true;
 		if (draftThemeId !== initialThemeId) {
 			return true;
 		}
@@ -597,7 +595,6 @@ function RuntimeSettingsDialogForm({
 		programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled,
 		postDeployVerificationForceCompleteEnabled,
 		notificationSettings.hasUnsavedChanges,
-		taskAnalysisSettings.hasUnsavedChanges,
 		commitPromptTemplate,
 		config,
 		draftThemeId,
@@ -824,7 +821,6 @@ function RuntimeSettingsDialogForm({
 			setNotificationPermission(nextPermission);
 		}
 		await notificationSettings.save();
-		await taskAnalysisSettings.save();
 		const saved = await save({
 			...(agentSessionUserTurnIdleProcessRetentionDurationMinutesDraft !==
 			initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft
@@ -971,6 +967,7 @@ function RuntimeSettingsDialogForm({
 								disabled={controlsDisabled}
 							/>
 						))}
+						<AgentSystemPromptButton workspaceId={null} agentId={selectedAgentId} />
 						{config === null ? (
 							<p className="text-text-secondary py-2">Checking which CLIs are installed for this project...</p>
 						) : null}
@@ -1189,11 +1186,6 @@ function RuntimeSettingsDialogForm({
 					</div>
 
 					<div data-settings-section="task-analysis" />
-					<TaskAssistanceModelProviderRoutingSettingsSection
-						draft={taskAnalysisSettings}
-						disabled={controlsDisabled}
-						providers={notificationSettings.providers}
-					/>
 					<NotificationIntelligenceSettingsSection draft={notificationSettings} disabled={controlsDisabled} />
 
 					{/* ---- 终端 agent 可靠性 ---- */}

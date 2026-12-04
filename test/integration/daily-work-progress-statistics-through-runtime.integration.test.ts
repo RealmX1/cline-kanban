@@ -7,6 +7,10 @@ import { createHTTPHandler } from "@trpc/server/adapters/standalone";
 import { expect, it, vi } from "vitest";
 import { type RuntimeBoardData, runtimeTaskSessionSummarySchema } from "../../src/core/api-contract";
 import {
+	DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY,
+	formatDailyWorkProgressWorkDate,
+} from "../../src/core/daily-work-progress-work-day";
+import {
 	createPendingTaskMessageInjectionRecord,
 	getTaskMessageInjectionLedgerPath,
 	withTaskMessageInjectionLedgerLock,
@@ -145,9 +149,22 @@ it("隔离 HTTP、真实移列账本与原生转录贯通，重复流转及重�
 				timestamp: new Date(timestamp).toISOString(),
 				payload: { type: "user_message", message: text },
 			});
+		const tokenCountRecord = (total: number, last: number, timestamp: number) =>
+			JSON.stringify({
+				type: "event_msg",
+				timestamp: new Date(timestamp).toISOString(),
+				payload: {
+					type: "token_count",
+					info: {
+						total_token_usage: { input_tokens: total, cached_input_tokens: total - 100, output_tokens: 10 },
+						last_token_usage: { input_tokens: last, cached_input_tokens: last - 100, output_tokens: 10 },
+					},
+					rate_limits: { plan_type: "pro" },
+				},
+			});
 		await writeFile(
 			transcriptPath,
-			`${JSON.stringify({ type: "session_meta", timestamp: new Date(start - 2_000).toISOString(), payload: { id: "statistics-native-session", source: "cli", thread_source: "user" } })}\n${promptRecord(initialPrompt, start - 1_000)}\n`,
+			`${JSON.stringify({ type: "session_meta", timestamp: new Date(start - 2_000).toISOString(), payload: { id: "statistics-native-session", source: "cli", thread_source: "user" } })}\n${promptRecord(initialPrompt, start - 1_000)}\n${JSON.stringify({ type: "turn_context", timestamp: new Date(start - 900).toISOString(), payload: { model: "gpt-6.2-sol" } })}\n${tokenCountRecord(1_000, 1_000, start - 800)}\n${tokenCountRecord(1_000, 1_000, start - 700)}\n`,
 		);
 		const card = {
 			id: "m0t11",
@@ -217,7 +234,9 @@ it("隔离 HTTP、真实移列账本与原生转录贯通，重复流转及重�
 					({
 						dailyWorkProgressStatisticsApi: {
 							getSummary: service.getSummary,
+							getTokenUsageSummary: service.getTokenUsageSummary,
 							claimCelebrations: service.claimCelebrations,
+							setWorkDayStart: service.setWorkDayStart,
 						},
 						kanbanRequestOriginActorEvidence: {
 							decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
@@ -234,12 +253,23 @@ it("隔离 HTTP、真实移列账本与原生转录贯通，重复流转及重�
 			});
 			const request = {
 				workspaceId: workspace.workspaceId,
-				dateKey: new Date(start).toISOString().slice(0, 10),
+				dateKey: formatDailyWorkProgressWorkDate(
+					start,
+					"UTC",
+					DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY,
+				),
 				timeZone: "UTC",
 			};
 			const first = await client.dailyWorkProgressStatistics.getSummary.query(request);
 			expect(first.metrics.map((metric) => metric.value)).toEqual([0, 0, 1]);
 			expect(first.celebrationEligibleAchievementIds).toEqual([]);
+			// 重复推送的 token_count 只计一次：1,000 输入（其中 900 命中缓存）加 10 输出。
+			const firstTokens = await client.dailyWorkProgressStatistics.getTokenUsageSummary.query(request);
+			expect(firstTokens.status).toBe("ready");
+			expect(firstTokens.today).toMatchObject({ totalTokens: 1_010, cacheReadInputTokens: 900, requestCount: 1 });
+			expect(firstTokens.todayByProvider.map((provider) => [provider.providerId, provider.planLabel])).toEqual([
+				["openai", "pro"],
+			]);
 			const move = async (target: string) => {
 				await mutateWorkspaceState(repository.repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
 					board: {
@@ -257,7 +287,10 @@ it("隔离 HTTP、真实移列账本与原生转录贯通，重复流转及重�
 			await move("review");
 			await move("validation");
 			await move("trash");
-			await appendFile(transcriptPath, `${promptRecord("新的人工指令", Date.now())}\n`);
+			await appendFile(
+				transcriptPath,
+				`${promptRecord("新的人工指令", Date.now())}\n${tokenCountRecord(3_000, 2_000, Date.now())}\n`,
+			);
 			await service.refresh();
 			const updated = await client.dailyWorkProgressStatistics.getSummary.query(request);
 			expect(updated.metrics.map((metric) => metric.value)).toEqual([1, 1, 2]);
@@ -277,6 +310,9 @@ it("隔离 HTTP、真实移列账本与原生转录贯通，重复流转及重�
 			service = createDailyWorkProgressStatisticsService(dependencies());
 			const restored = await client.dailyWorkProgressStatistics.getSummary.query(request);
 			expect(restored.metrics.map((metric) => metric.value)).toEqual([1, 1, 2]);
+			// 重启后从持久 cursor 继续，token 不重复计数。
+			const restoredTokens = await client.dailyWorkProgressStatistics.getTokenUsageSummary.query(request);
+			expect(restoredTokens.today).toMatchObject({ totalTokens: 3_020, requestCount: 2 });
 			expect((await client.dailyWorkProgressStatistics.claimCelebrations.mutate(claim)).achievements).toEqual([]);
 		} finally {
 			await service.close();

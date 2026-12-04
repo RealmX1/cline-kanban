@@ -187,7 +187,7 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 					});
 				attachTerminal(taskId);
 				const binary = process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY ?? "codex";
-				const buildStartRequest = (resumeFromTrash: boolean, nativeId?: string) => ({
+				const buildStartRequest = (resumesPriorConversation: boolean, nativeId?: string) => ({
 					taskId,
 					agentId: "codex" as const,
 					binary,
@@ -203,10 +203,16 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 					env: environment,
 					cols: 140,
 					rows: 42,
-					resumeFromTrash,
+					...(resumesPriorConversation
+						? {
+								priorAgentConversationResumption: {
+									resumptionCause: "user_requested_agent_session_restart" as const,
+								},
+							}
+						: {}),
 				});
-				const start = (resumeFromTrash: boolean, nativeId?: string) =>
-					manager.startTaskSession(buildStartRequest(resumeFromTrash, nativeId));
+				const start = (resumesPriorConversation: boolean, nativeId?: string) =>
+					manager.startTaskSession(buildStartRequest(resumesPriorConversation, nativeId));
 				const current = () => manager.getSummary(taskId) as RuntimeTaskSessionSummary;
 				const query = async (conversationSessionId = taskId) => {
 					const endpoint = manager.getSummary(conversationSessionId)?.codexNativeSessionControlEndpoint;
@@ -348,7 +354,9 @@ describe.skipIf(!process.env.KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY || process.
 					const beforeRewind = await query();
 					const nativeTurnBeforeRewind = beforeRewind?.turns[0]?.id;
 					const pidBeforeRewind = current().pid;
-					expect(current().userTurnKind).toBe(mode === "restored_needs_input" ? "needs_input" : "review");
+					// 2026-12-01 起不带新 prompt 的续跑开局为 review（恢复前停在普通 review，没有可保留的待答）；
+					// 本模式仍覆盖「恢复出来的会话里 rewind」，needs_input 的保护在下方真实问答选择器一段单独覆盖。
+					expect(current().userTurnKind).toBe("review");
 					const requestsBeforeRewind = mainConversationRequestCount;
 					const rewindOutputStart = output.length;
 					manager.writeInput(taskId, Buffer.from("\x1b"));

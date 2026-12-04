@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import {
-	boardTaskCardAnchorKey,
-	spotlightAnchor,
-} from "@/components/post-deploy-verification/verification-anchor-registry";
+import { spotlightAnchor } from "@/components/post-deploy-verification/verification-anchor-registry";
 
 /**
  * 「把某个任务的**本体卡**滚进视野并脉冲高亮」的共用控制器。
@@ -46,16 +43,16 @@ export interface RevealCanonicalTaskCardController {
 
 export function useRevealCanonicalTaskCard({
 	prepareRevealTarget,
-	resolveRevealTargetAnchorKey = boardTaskCardAnchorKey,
+	resolveRevealTargetAnchorKey,
 }: {
 	/** 在发起请求的同一帧同步执行，用于「先展开目标所在的折叠分段」这类前置准备。 */
 	prepareRevealTarget?: (taskId: string) => void;
 	/**
-	 * 请求键 → 目标元素的 `data-verification-anchor`。缺省是看板 / Focus View 的本体卡；跨项目切换面板
-	 * 传入自己的行锚点（请求键是 (workspaceId, taskId) 复合键，taskId 跨项目会撞号）。
+	 * 请求键 → 目标元素的 `data-verification-anchor`。统一任务视图传入自己的行锚点
+	 * （请求键是 (workspaceId, taskId) 复合键，taskId 跨项目会撞号）。
 	 */
-	resolveRevealTargetAnchorKey?: (taskId: string) => string;
-} = {}): RevealCanonicalTaskCardController {
+	resolveRevealTargetAnchorKey: (taskId: string) => string;
+}): RevealCanonicalTaskCardController {
 	const [pendingRevealRequest, setPendingRevealRequest] = useState<CanonicalTaskCardRevealRequest | null>(null);
 	const prepareRevealTargetRef = useRef(prepareRevealTarget);
 	prepareRevealTargetRef.current = prepareRevealTarget;

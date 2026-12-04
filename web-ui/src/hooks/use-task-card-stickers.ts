@@ -47,12 +47,10 @@ export function useTaskCardStickers({
 	card,
 	workspaceId,
 	readOnly,
-	isDragging,
 }: {
 	card: BoardCard;
 	workspaceId: string | null;
 	readOnly: boolean;
-	isDragging: boolean;
 }) {
 	const identityKey = JSON.stringify([workspaceId, card.id, card.createdAt, readOnly]);
 	const currentIdentity = useRef(identityKey);
@@ -122,9 +120,6 @@ export function useTaskCardStickers({
 		setSnapshot((previous) => mergeTaskStickerSnapshot(previous, card));
 	}, [card.taskStickerEntries, card.taskStickerDeletedEntryIds]);
 	useEffect(() => {
-		if (isDragging) controller.current.close();
-	}, [isDragging]);
-	useEffect(() => {
 		if (!open) return;
 		const closeTouchOverlayOnOutsidePointerDown = (event: PointerEvent) => {
 			if (!touchOpened.current || !controller.current.canYield() || !(event.target instanceof Node)) return;
@@ -160,7 +155,6 @@ export function useTaskCardStickers({
 	};
 	const activate = (activationSource: TaskStickerOverlayActivationSource = "pointer_hover", opener?: HTMLElement) => {
 		clearCloseTimer();
-		if (isDragging) return false;
 		if (activeTaskStickerOverlay && activeTaskStickerOverlay !== controller.current) {
 			if (!activeTaskStickerOverlay.canYield()) return false;
 			activeTaskStickerOverlay.close();

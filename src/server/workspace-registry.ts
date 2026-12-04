@@ -19,10 +19,21 @@ import type {
 	RuntimeWorkspaceStateResponse,
 	TaskEditorCreationSubmissionStatus,
 } from "../core/api-contract";
-import { CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS } from "../core/cross-project-recently-active-task-switcher-section-assignment";
+import {
+	CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
+	isTaskCardWithinCrossProjectTaskSwitcherActivityScope,
+} from "../core/cross-project-recently-active-task-switcher-section-assignment";
+import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "../core/cross-project-task-switcher-entry-projection";
+import {
+	collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts,
+	extractTaskSessionFactsByTaskIdForCrossProjectTaskViews,
+	extractTaskSessionFactsForCrossProjectTaskViews,
+	type TaskSessionFactsForCrossProjectTaskViews,
+} from "../core/in-progress-task-detail-projection";
 import { getDefaultProjectVisualIdentity, type ProjectVisualIdentity } from "../core/project-visual-identity";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
 import type { TaskCommandExecutionRecord } from "../core/task-command-execution-contract";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { recordUserTerminalInputSubmissionObservedForSessionWithoutBlocking } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { deriveProjectDisplayNameFromRepoPath } from "../projects/project-display-name";
 import {
@@ -42,10 +53,15 @@ import {
 	persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId,
 	type RuntimeWorkspaceIndexEntry,
 } from "../state/workspace-state";
+import {
+	ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard,
+	getWorkspaceTaskExecutionFenceRegistry,
+} from "../state/workspace-task-execution-fence-registries";
 import { applyOwnedCommandExecutionPoliciesBeforeOwnerSessionTerminalInterrupt } from "../task-command-execution/task-command-execution-owner-session-interrupt-port";
 import { readTaskCommandExecutionsForObservation } from "../task-command-execution/task-command-execution-store";
 import { readTaskEditorCreationAgentStartupProgressByTaskId } from "../task-editor-creation/task-editor-creation-submission-store";
 import { createClaudeCodeBackgroundSessionDaemonCliClient } from "../terminal/claude-code-background-session-ownership-preflight-before-resume";
+import { inspectClaudeCodeResumeTargetTranscriptPresence } from "../terminal/claude-code-resume-target-transcript-presence-preflight";
 import { backfillCursorAgentChatIdentityAndNeverEstablishedStateBeforeHydrate } from "../terminal/cursor-agent-chat-identity-backfill-before-hydrate";
 import { TerminalSessionManager } from "../terminal/session-manager";
 import type {
@@ -54,16 +70,12 @@ import type {
 } from "../terminal/terminal-pty-process-handle";
 import { runGit } from "../workspace/git-utils";
 import { collectAllProjectsTaskGroupQuerySnapshot } from "./all-projects-task-group-query-snapshot";
-import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "./cross-project-task-switcher-entry-projection";
-import {
-	collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts,
-	extractTaskSessionFactsByTaskIdForCrossProjectTaskViews,
-	extractTaskSessionFactsForCrossProjectTaskViews,
-	type TaskSessionFactsForCrossProjectTaskViews,
-} from "./in-progress-task-detail-projection";
 import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "./persisted-task-session-facts-cache-for-unloaded-projects";
 import { applyLiveSessionStateToProjectTaskCounts } from "./project-task-counts-live-session-overlay";
 import { inspectRuntimeProjectAvailability } from "./runtime-project-availability";
+
+// 项目 git origin 的缓存时效：改指或补设 origin 后，项目列表（含跨设备同源合并）最迟这么久后跟上。
+const GIT_REMOTE_ORIGIN_URL_CACHE_TTL_MS = 5 * 60_000;
 
 export interface WorkspaceRegistryScope {
 	workspaceId: string;
@@ -277,9 +289,11 @@ export interface WorkspaceRegistry {
 		projects: RuntimeProjectSummary[];
 	}>;
 	resolveWorkspaceForStream: (requestedWorkspaceId: string | null) => Promise<ResolvedWorkspaceStreamTarget>;
-	// 跨项目切换面板「显示更早」：按给定时间窗现算全部项目的条目，不进广播。
+	// 统一任务视图的 30 天 / 全部时间窗：按给定时间窗（null 为全部）现算本机项目的条目，不进广播。
+	// workspaceIds 只与本机项目索引精确匹配（限定 ID 与未知 ID 忽略，绝不解析或拼路径）。
 	listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon: (
-		activityHorizonMs: number,
+		activityHorizonMs: number | null,
+		options?: { workspaceIds?: readonly string[]; omitsEntriesWithinBroadcastActivityScope?: boolean },
 	) => Promise<
 		Array<{ workspaceId: string; crossProjectTaskSwitcherEntries: RuntimeCrossProjectTaskSwitcherEntry[] }>
 	>;
@@ -381,11 +395,9 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		activeWorkspaceId && activeWorkspacePath ? [[activeWorkspaceId, activeWorkspacePath]] : [],
 	);
 	const projectTaskCountsByWorkspaceId = new Map<string, RuntimeProjectTaskCounts>();
-	// ponytail: cache git origin per workspace — origin rarely changes and this runs on
-	// every projects_updated broadcast, so we avoid spawning a git process each time.
-	// Ceiling: a user re-pointing origin won't reflect until restart; add invalidation if
-	// that ever matters.
-	const gitRemoteOriginUrlByWorkspaceId = new Map<string, string | null>();
+	// 按项目缓存 git origin：每次 projects_updated 广播都会用到，不为它每次起 git 进程。origin 如今也是跨设备
+	// 合并同源项目的依据（9256f），改指或补设 origin 后要能跟上，所以缓存只保留一段时间（含「没有 origin」的结果）。
+	const gitRemoteOriginUrlByWorkspaceId = new Map<string, { originUrl: string | null; resolvedAtMs: number }>();
 	const runtimeProjectAvailabilityByWorkspaceId = new Map<
 		string,
 		{ repoPath: string; availability: RuntimeProjectAvailability }
@@ -452,6 +464,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 							!!card &&
 							column?.id !== "trash" &&
 							!card.taskShelvingState?.isShelved &&
+							!resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card) &&
 							!summary?.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover,
 						taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
 						connectionEnabled: config.autoContinueOnConnectionDropEnabled,
@@ -481,11 +494,19 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					);
 				},
 				claudeCodeBackgroundSessionDaemonClient: createClaudeCodeBackgroundSessionDaemonCliClient(),
+				inspectClaudeCodeResumeTargetTranscriptPresence,
+				readTaskExecutionFence: (workspaceTaskId) =>
+					getWorkspaceTaskExecutionFenceRegistry(workspaceId).readTaskExecutionFence(workspaceTaskId),
 			});
 			const hostedTerminalPtySessionAdoptionCandidates =
 				deps.takeHostedTerminalPtySessionAdoptionCandidatesForWorkspace?.(workspaceId) ?? [];
 			try {
 				const existingWorkspace = await loadWorkspaceState(repoPath, { autoCreateIfMissing: false });
+				// 接回托管会话、恢复自动续跑之前先让执行围栏就位。
+				await ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard(
+					workspaceId,
+					async () => existingWorkspace.board,
+				);
 				await backfillSessionAgentIdsBeforeHydrate(workspaceId, existingWorkspace.sessions);
 				// 排在 agentId 回填之后：它只处理 agentId 已是 cursor 的会话，agentId 被修好的存量会话也该被覆盖到。
 				await backfillCursorAgentChatIdentityBeforeHydrate(workspaceId, existingWorkspace.sessions);
@@ -664,6 +685,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					executionsById,
 					nowMs: now(),
 					activityHorizonMs: CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
+					includesCardsMovedOutToPeerInstance: true,
 				}),
 			};
 		} catch {
@@ -678,12 +700,18 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 	};
 
 	const listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon = async (
-		activityHorizonMs: number,
+		activityHorizonMs: number | null,
+		options: { workspaceIds?: readonly string[]; omitsEntriesWithinBroadcastActivityScope?: boolean } = {},
 	): Promise<
 		Array<{ workspaceId: string; crossProjectTaskSwitcherEntries: RuntimeCrossProjectTaskSwitcherEntry[] }>
 	> => {
-		const projects = await listWorkspaceIndexEntries();
+		const requestedWorkspaceIds = options.workspaceIds ? new Set(options.workspaceIds) : null;
+		const projects = (await listWorkspaceIndexEntries()).filter(
+			(project) => requestedWorkspaceIds === null || requestedWorkspaceIds.has(project.workspaceId),
+		);
 		const nowMs = now();
+		const broadcastActivityHorizonStartAt =
+			nowMs - CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS;
 		return await Promise.all(
 			projects.map(async (project) => {
 				try {
@@ -704,7 +732,12 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 							executionsById,
 							nowMs,
 							activityHorizonMs,
-						}),
+							includesCardsMovedOutToPeerInstance: true,
+						}).filter(
+							(entry) =>
+								!options.omitsEntriesWithinBroadcastActivityScope ||
+								!isTaskCardWithinCrossProjectTaskSwitcherActivityScope(entry, broadcastActivityHorizonStartAt),
+						),
 					};
 				} catch {
 					return { workspaceId: project.workspaceId, crossProjectTaskSwitcherEntries: [] };
@@ -749,12 +782,12 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 
 	const resolveGitRemoteOriginUrl = async (workspaceId: string, repoPath: string): Promise<string | null> => {
 		const cached = gitRemoteOriginUrlByWorkspaceId.get(workspaceId);
-		if (cached !== undefined) {
-			return cached;
+		if (cached !== undefined && now() - cached.resolvedAtMs < GIT_REMOTE_ORIGIN_URL_CACHE_TTL_MS) {
+			return cached.originUrl;
 		}
 		const result = await runGit(repoPath, ["config", "--get", "remote.origin.url"]);
 		const originUrl = result.ok && result.stdout ? result.stdout : null;
-		gitRemoteOriginUrlByWorkspaceId.set(workspaceId, originUrl);
+		gitRemoteOriginUrlByWorkspaceId.set(workspaceId, { originUrl, resolvedAtMs: now() });
 		return originUrl;
 	};
 

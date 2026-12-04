@@ -45,6 +45,7 @@ import {
 	type WorkUnitRelationNeighborhoodPanelController,
 } from "@/hooks/use-work-unit-relation-neighborhood-panel-of-kanban-board-card";
 import type { WorkUnitAssertedRelationNeighborhoodPresentation } from "@/hooks/work-unit-asserted-relation-neighborhood-presentation-model";
+import { RELATION_GRAPH_LABELS } from "@/hooks/work-unit-relation-kind-display-labels";
 import type {
 	WorkUnitRelationNeighborhoodPanelPresentation,
 	WorkUnitRelationSentenceFromPanelSubjectPerspective,
@@ -122,11 +123,23 @@ function RecordedRelationSentenceRow({
 				/>
 				{relationSentence.isCreationTimePrimaryProvenanceOfRelationStatementSubjectCard ||
 				relationDetailParts.length > 0 ||
+				relationSentence.isAnchorIdentityDeclaredByOtherKanbanInstanceUnverified ||
+				relationSentence.isImportedFromSourceKanbanInstanceAtClaim ||
 				isMutedInPresentation ? (
 					<div className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-text-tertiary">
 						{relationSentence.isCreationTimePrimaryProvenanceOfRelationStatementSubjectCard ? (
 							<RelationStatusBadge className="bg-status-blue/15 text-status-blue">
 								创建时主来源
+							</RelationStatusBadge>
+						) : null}
+						{relationSentence.isAnchorIdentityDeclaredByOtherKanbanInstanceUnverified ? (
+							<RelationStatusBadge className="bg-status-orange/15 text-status-orange">
+								{RELATION_GRAPH_LABELS.anchor_identity_declared_by_other_kanban_instance_unverified}
+							</RelationStatusBadge>
+						) : null}
+						{relationSentence.isImportedFromSourceKanbanInstanceAtClaim ? (
+							<RelationStatusBadge className="bg-status-purple/15 text-status-purple">
+								{RELATION_GRAPH_LABELS.creation_origin_imported_from_source_kanban_instance_at_claim}
 							</RelationStatusBadge>
 						) : null}
 						{isMutedInPresentation ? (

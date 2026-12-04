@@ -26,13 +26,14 @@ import {
  * 「xterm 不处理、document 也不接」的两不管地带，下面的用例会立刻红。
  *
  * 两种上下文都必须覆盖，因为 PersistentTerminal 有三处挂载点、只有一处带切卡热键：详情视图
- * （CardDetailView，注册了 alt+↑/↓）、首页底部 shell 终端（App.tsx）、首页侧栏 agent 终端
- * （use-home-sidebar-agent-panel.tsx）。后两处没有任何接管者，放行在那里等于把按键吞掉。
+ * （CardDetailView；Focus View 打开期间组合根注册 alt+↑/↓，见
+ * use-viewing-system-focus-view-adjacent-task-keyboard-navigation.ts）、首页底部 shell 终端（App.tsx）、
+ * 首页侧栏 agent 终端（use-home-sidebar-agent-panel.tsx）。后两处没有任何接管者，放行在那里等于把按键吞掉。
  *
  * 信号边界（别过度期待）：共享守卫 shouldIgnoreAdjacentTaskCardNavigationHotkey 的 ctrl/meta 排除**不在**本
  * 文件的信号范围内。终端侧一旦正确吞下按键，事件根本到不了 document，守卫改不改都测不出来；那一侧
- * 由 src/components/card-detail-view.test.tsx 的 jsdom 用例覆盖。因此这里的每条「不切卡」用例都必须
- * 额外断言终端的出站字节，否则就退化成两条失效路径都满足的空转。
+ * 由 src/hooks/use-viewing-system-focus-view-adjacent-task-keyboard-navigation.test.tsx 的 jsdom 用例覆盖。
+ * 因此这里的每条「不切卡」用例都必须额外断言终端的出站字节，否则就退化成两条失效路径都满足的空转。
  */
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -41,7 +42,10 @@ const terminalManagerSource = readFileSync(
 	resolve(currentDir, "../src/terminal/persistent-terminal-manager.ts"),
 	"utf-8",
 );
-const cardDetailViewSource = readFileSync(resolve(currentDir, "../src/components/card-detail-view.tsx"), "utf-8");
+const adjacentTaskKeyboardNavigationSource = readFileSync(
+	resolve(currentDir, "../src/hooks/use-viewing-system-focus-view-adjacent-task-keyboard-navigation.ts"),
+	"utf-8",
+);
 const adjacentTaskNavigationHotkeyEventSource = readFileSync(
 	resolve(currentDir, "../src/utils/adjacent-task-card-navigation-hotkey-event.ts"),
 	"utf-8",
@@ -60,8 +64,8 @@ const productionKeyboardPredicates = [
 	),
 ].join("\n\n");
 
-// 生产究竟把切卡绑在了哪两个热键上——逐字取自 card-detail-view 的两处 useHotkeys 调用。
-const adjacentCardHotkeyDeclarations = extractUseHotkeysDeclarationStrings(cardDetailViewSource);
+// 生产究竟把切卡绑在了哪两个热键上——逐字取自统一任务视图相邻导航 hook 的 useHotkeys 声明。
+const adjacentCardHotkeyDeclarations = extractUseHotkeysDeclarationStrings(adjacentTaskKeyboardNavigationSource);
 
 const xtermScript = readFileSync(resolve(currentDir, "../node_modules/@xterm/xterm/lib/xterm.js"), "utf-8");
 const xtermStyles = readFileSync(resolve(currentDir, "../node_modules/@xterm/xterm/css/xterm.css"), "utf-8");
@@ -240,8 +244,8 @@ test("ctrl+alt+↑ 仍归终端所有 —— Windows 的 AltGr 会同时置位 c
 	// 终端侧忘了排除 ctrl（把按键放行成「xterm 不处理、document 又被守卫拒绝」的两不管地带），
 	// 与守卫侧把它拦下（终端本就没放行、按键根本到不了 document），二者结果无法区分。
 	// 所以必须再断言终端确实照常发出了 CSI 序列，这条用例才对**终端侧**的 ctrl 排除有信号。
-	// 守卫侧的 ctrl 排除不归本文件管，由 src/components/card-detail-view.test.tsx 的
-	// 「ctrl+alt+↑ 不切卡」jsdom 用例覆盖——那条直接向 document 派发按键，不经 xterm。
+	// 守卫侧的 ctrl 排除不归本文件管，由 use-viewing-system-focus-view-adjacent-task-keyboard-navigation.test.tsx
+	// 里逐个修饰键（含 ctrl）不切卡的 jsdom 用例覆盖——那条直接向 document 派发按键，不经 xterm。
 	await openSyntheticTerminalPageInsideAdjacentCardHotkeyOwner(page);
 
 	await page.keyboard.press("Control+Alt+ArrowUp");

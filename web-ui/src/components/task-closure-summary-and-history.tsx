@@ -308,6 +308,7 @@ function describeTaskClosureActor(actor: Record<string, unknown>): string {
 		kanban_cli_invocation_without_task_or_session_environment: "CLI 调用（没有任务或会话身份）",
 		direct_runtime_trpc_caller_without_cli_actor_header_or_web_ui_page_load_nonce:
 			"直接 API 调用（没有操作者身份声明）",
+		kanban_peer_instance_forwarded_actor: "来自其他实例的操作",
 		unresolved_actor: "操作者来源未能确认",
 	};
 	const label =

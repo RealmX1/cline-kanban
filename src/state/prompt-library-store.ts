@@ -372,6 +372,31 @@ function withBrowserLocalStoragePromptsMerged(
 	return merged;
 }
 
+function derivePeerInstanceClaimImportedPromptId(bucketTaskId: string, sourcePromptId: string): string {
+	const hex = createHash("sha256").update(`peer-instance-claim:${bucketTaskId}:${sourcePromptId}`).digest("hex");
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function withPeerInstanceClaimTaskScopedPromptsImported(
+	snapshot: WorkspacePromptLibrarySnapshot,
+	promptsByTaskId: Readonly<Record<string, readonly StoredPromptLibraryEntry[]>>,
+): WorkspacePromptLibrarySnapshot {
+	let merged = snapshot;
+	for (const [bucketTaskId, prompts] of Object.entries(promptsByTaskId)) {
+		for (const incoming of prompts) {
+			let promptId = incoming.id;
+			let located = locateEntry(merged, promptId);
+			if (located && !(located.scope === "task" && located.taskId === bucketTaskId)) {
+				promptId = derivePeerInstanceClaimImportedPromptId(bucketTaskId, incoming.id);
+				located = locateEntry(merged, promptId);
+			}
+			if (located) continue;
+			merged = withEntryAppended(merged, { ...incoming, id: promptId, scope: "task" }, bucketTaskId);
+		}
+	}
+	return merged;
+}
+
 // 把一条意图应用到快照上。纯函数——并发合并的正确性来自调用方持锁重读，这里只负责语义。
 export function applyWorkspacePromptLibraryMutation(
 	snapshot: WorkspacePromptLibrarySnapshot,
@@ -380,6 +405,9 @@ export function applyWorkspacePromptLibraryMutation(
 ): WorkspacePromptLibrarySnapshot {
 	if (mutation.kind === "merge_prompts_migrated_from_browser_local_storage") {
 		return withBrowserLocalStoragePromptsMerged(snapshot, mutation.prompts);
+	}
+	if (mutation.kind === "import_task_scoped_prompts_from_peer_instance_claim") {
+		return withPeerInstanceClaimTaskScopedPromptsImported(snapshot, mutation.promptsByTaskId);
 	}
 	if (mutation.kind === "remove_prompt") {
 		return withEntryRemoved(snapshot, mutation.promptId);

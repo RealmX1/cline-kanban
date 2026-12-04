@@ -1,18 +1,24 @@
 import { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard } from "../src/components/board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board";
-import { ColumnContextPanel } from "../src/components/detail-panels/column-context-panel";
-import { CrossProjectRecentlyActiveTaskSwitcherPanel } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-panel";
-import { KanbanBoard } from "../src/components/kanban-board";
+import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import { ViewingSystemPanel } from "../src/components/detail-panels/viewing-system-panel";
 import { TooltipProvider } from "../src/components/ui/tooltip";
+import { ViewingSystemHomePage } from "../src/components/viewing-system-home-page";
 import { createInitialBoardData } from "../src/data/board-data";
-import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "../src/hooks/use-cross-project-recently-active-task-switcher-sections";
+import { useViewingSystemModel } from "../src/hooks/use-viewing-system-model";
 import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeProjectSummary } from "../src/runtime/types";
 import type { BoardCard } from "../src/types";
 import "../src/styles/globals.css";
+import { presetViewingSystemViewPreferencesOfIsolatedBrowserHarness } from "./viewing-system-browser-harness-view-preferences";
 
 const observedAt = Date.now();
 const browserHarnessQueryParameters = new URLSearchParams(location.search);
+// scope=current：单项目范围 + Stage 分组；scope=all：所有项目范围 + Action 分组。两者是同一套统一任务视图的两组参数。
+const isCurrentProjectScope = (browserHarnessQueryParameters.get("scope") ?? "current") !== "all";
+const { selectedScope } = presetViewingSystemViewPreferencesOfIsolatedBrowserHarness({
+	groupingMode: isCurrentProjectScope ? "task_stage_grouping" : "action_grouping",
+	selectedScope: isCurrentProjectScope ? "single_project_scope" : "board_scope_all_projects",
+});
 const usesGroupBoundaryFixtures = browserHarnessQueryParameters.has("group-boundary-fixtures");
 const board = createInitialBoardData();
 for (const column of board.columns) {
@@ -104,26 +110,27 @@ function Harness() {
 		],
 		[countIncrement],
 	);
-	const sectionsModel = useCrossProjectRecentlyActiveTaskSwitcherSections({
+	const viewingSystemModel = useViewingSystemModel({
+		isActive: true,
+		selectedScope,
 		projects,
 		notificationLogByWorkspaceId: {},
 		currentProjectId: project.id,
 	});
-	const scope = browserHarnessQueryParameters.get("scope") ?? "current";
-	const selectedColumn = board.columns.find((column) => column.id === "in_progress")!;
-	const selectedCard = selectedColumn.cards[0]!;
+	const selectedCard = board.columns.find((column) => column.id === "in_progress")!.cards[0]!;
 	const currentProjectTaskCards = {
 		currentProjectDisplayedBoard: board,
 		currentProjectTaskSessions: {},
 		currentProjectWorkspacePath: project.path,
 		currentProjectTaskCardActionHandlers: {},
 	};
-	const crossProjectHost = {
-		crossProjectTaskSwitcherSectionsModel: sectionsModel,
+	const host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
+		viewingSystemModel,
+		currentProjectTaskCardsForRowExpansion: currentProjectTaskCards,
 		projects,
 		notificationLogByWorkspaceId: {},
 		currentProjectId: project.id,
-		isBoardScopeAllProjectsSelected: true,
+		isBoardScopeAllProjectsSelected: selectedScope === "board_scope_all_projects",
 		focusedTaskInProject: { workspaceId: project.id, taskId: selectedCard.id },
 		onOpenTaskInProject: (_workspaceId: string, taskId: string) => setActionResult(`打开:${taskId}`),
 		onRequestPinCurrentProjectTaskToTaskPinboard: () => {},
@@ -150,49 +157,20 @@ function Harness() {
 					<output aria-label="动作结果">{actionResult}</output>
 				</div>
 				{browserHarnessQueryParameters.get("view") === "board" ? (
-					scope === "all" ? (
-						<BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard
-							host={crossProjectHost}
-							currentProjectTaskCards={currentProjectTaskCards}
-						/>
-					) : (
-						<KanbanBoard
-							data={board}
-							taskSessions={{}}
-							onCardSelect={(taskId) => setActionResult(`打开:${taskId}`)}
-							onCreateTask={() => setActionResult("创建任务")}
-							onDragEnd={(result) => setActionResult(`移动:${result.draggableId}:${result.destination?.droppableId}`)}
-						/>
-					)
+					<ViewingSystemHomePage host={host} currentProjectTaskCards={currentProjectTaskCards} defaultAgentId="codex" />
 				) : (
-				<div className="flex min-h-0 flex-1 gap-4">
-					<div
-						className="flex min-h-0 shrink-0 flex-col [&>div]:flex-1"
-						style={{ width: panelWidth, maxWidth: "100%" }}
-						data-isolated-compact-header-panel=""
-					>
-						{scope === "all" ? (
-							<CrossProjectRecentlyActiveTaskSwitcherPanel
-								host={crossProjectHost}
-								currentProjectTaskCards={currentProjectTaskCards}
-							/>
-						) : (
-							<ColumnContextPanel
-								selection={{ card: selectedCard, column: selectedColumn, allColumns: board.columns }}
-								taskSessions={{}}
-								onCardSelect={(taskId) => setActionResult(`打开:${taskId}`)}
-								onTaskDragEnd={() => {}}
-								onRequestStartAllReadyBacklogTasks={() => setActionResult("启动就绪任务")}
-								onClearTrash={() => setActionResult("清空已结案")}
-								onRestoreFromTrashTask={(taskId) => setActionResult(`重新打开:${taskId}`)}
-								panelWidth="100%"
-							/>
-						)}
+					<div className="flex min-h-0 flex-1 gap-4">
+						<div
+							className="flex min-h-0 shrink-0 flex-col [&>div]:flex-1"
+							style={{ width: panelWidth, maxWidth: "100%" }}
+							data-isolated-compact-header-panel=""
+						>
+							<ViewingSystemPanel host={host} currentProjectTaskCards={currentProjectTaskCards} defaultAgentId="codex" />
+						</div>
+						<div className="min-w-0 flex-1 rounded-md border border-border p-4 text-sm text-text-secondary [@media(max-width:768px)]:hidden">
+							任务工作台 · {isCurrentProjectScope ? "当前项目 · Stage" : "All projects · Action"}
+						</div>
 					</div>
-					<div className="min-w-0 flex-1 rounded-md border border-border p-4 text-sm text-text-secondary [@media(max-width:768px)]:hidden">
-						任务工作台 · {scope === "all" ? "All projects" : "当前项目"}
-					</div>
-				</div>
 				)}
 			</div>
 		</TooltipProvider>

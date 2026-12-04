@@ -31,6 +31,7 @@ import {
 	readKimiNativeConversationActivity,
 } from "./kimi-native-conversation-activity-reader";
 import {
+	isClaudeCodeUserInterruptionMarkerRecord,
 	type NativeAgentConversationTranscriptActivityObservation,
 	parseNativeAgentConversationTranscriptActivity,
 } from "./native-agent-conversation-transcript-activity";
@@ -86,6 +87,14 @@ export interface NativeAgentConversationActivityReadResult {
 	nativeActivityProjectionReadFailure?: string;
 	codexFullMessageReadContinuation?: { progressToken: string; madeProgress: boolean };
 	codexToolTranscriptCursor?: CodexCurrentNativeTurnToolActivityReadCursor;
+	// 建立转录基线时已在其中的、本代启动之后的真人输入。只作历史补证（启动首发、卡片候选），
+	// 绝不当作实时接受边沿：接管重启时这些输入早已处理过，重放会重开回合。
+	// 数量受基线窗口约束，不另截断——截断会把有歧义的输入看成唯一。
+	acceptedUserInputsAlreadyPresentWhenBaselineWasEstablished?: NativeAgentConversationTranscriptActivityObservation[];
+	// 窗口是否覆盖本代启动以来的全部记录；false 时下游不得据此判断「唯一匹配」。
+	acceptedUserInputsBaselineCoversWholeIncarnation?: boolean;
+	// 本次新读到的 Claude 用户中断标记（见 isClaudeCodeUserInterruptionMarkerRecord），按转录顺序。
+	claudeCodeUserInterruptionMarkers?: { eventId: string; observedAtMs: number }[];
 }
 export interface ReadNativeAgentConversationActivityInput {
 	workspaceId: string;
@@ -128,12 +137,47 @@ async function readExactNativeTranscriptActivity(
 			MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES,
 		);
 		const seenEventIds: string[] = [];
+		const acceptedUserInputsSinceIncarnationStarted: NativeAgentConversationTranscriptActivityObservation[] = [];
+		let latestClaudeCodeUserInterruptionMarker: { eventId: string; observedAtMs: number } | null = null;
+		const incarnationStartedAtMs = input.summary.startedAt;
+		// 窗口覆盖本代启动以来的全部记录（整份读完，或窗口里已出现本代启动之前的记录），才能据此判断唯一性。
+		let baselineCoversWholeIncarnation =
+			!baseline.transcriptWasTruncated && metadata.size <= MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES;
 		for (const line of baseline.lines) {
 			const record = parseTranscriptJsonRecord(line);
 			if (!record) continue;
 			if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
+			const recordTimestampMs = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
+			const recordIsFromThisIncarnation =
+				typeof incarnationStartedAtMs === "number" &&
+				Number.isFinite(recordTimestampMs) &&
+				recordTimestampMs >= incarnationStartedAtMs;
+			if (
+				typeof incarnationStartedAtMs === "number" &&
+				Number.isFinite(recordTimestampMs) &&
+				!recordIsFromThisIncarnation
+			)
+				baselineCoversWholeIncarnation = true;
+			// 中断标记可能早于观察器首次读取（例如 runtime 离线期间按了 Esc）；只取本代启动之后最新的一条。
+			if (identity.sourceAgentId === "claude" && isClaudeCodeUserInterruptionMarkerRecord(record)) {
+				if (typeof record.uuid === "string" && recordIsFromThisIncarnation) {
+					const markerEventId = `claude:${identity.nativeSessionId}:${record.uuid}`;
+					seenEventIds.push(markerEventId);
+					latestClaudeCodeUserInterruptionMarker = { eventId: markerEventId, observedAtMs: recordTimestampMs };
+				}
+				continue;
+			}
 			const activity = parseNativeAgentConversationTranscriptActivity({ identity, record, serializedRecord: line });
 			if (activity?.eventId) seenEventIds.push(activity.eventId);
+			// argv 首发在观察器首次读取前就已写进转录；只收本代启动之后的，旧代输入不能冒领本代回执。
+			if (
+				activity?.eventId &&
+				activity.activityKind === "accepted_user_input" &&
+				activity.evidenceKind === "native_user_prompt_acceptance" &&
+				typeof incarnationStartedAtMs === "number" &&
+				activity.observedAtMs >= incarnationStartedAtMs
+			)
+				acceptedUserInputsSinceIncarnationStarted.push(activity);
 		}
 		return {
 			events: [],
@@ -144,6 +188,15 @@ async function readExactNativeTranscriptActivity(
 				baselineAtMs: input.observedAtMs,
 				seenEventIds: rememberEventIds(seenEventIds),
 			},
+			...(acceptedUserInputsSinceIncarnationStarted.length > 0
+				? {
+						acceptedUserInputsAlreadyPresentWhenBaselineWasEstablished: acceptedUserInputsSinceIncarnationStarted,
+						acceptedUserInputsBaselineCoversWholeIncarnation: baselineCoversWholeIncarnation,
+					}
+				: {}),
+			...(latestClaudeCodeUserInterruptionMarker
+				? { claudeCodeUserInterruptionMarkers: [latestClaudeCodeUserInterruptionMarker] }
+				: {}),
 		};
 	}
 	const appended = await readAppendedCompleteJsonLines(
@@ -156,10 +209,21 @@ async function readExactNativeTranscriptActivity(
 	if (`${latestMetadata.dev}:${latestMetadata.ino}` !== fileIdentity) return null;
 	const seen = new Set(cursor.seenEventIds);
 	const events: NativeAgentConversationTranscriptActivityObservation[] = [];
+	const claudeCodeUserInterruptionMarkers: { eventId: string; observedAtMs: number }[] = [];
 	for (const line of appended.completeLines) {
 		const record = parseTranscriptJsonRecord(line);
 		if (!record) continue;
 		if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
+		if (identity.sourceAgentId === "claude" && isClaudeCodeUserInterruptionMarkerRecord(record)) {
+			const markerEventId =
+				typeof record.uuid === "string" ? `claude:${identity.nativeSessionId}:${record.uuid}` : null;
+			const markerObservedAtMs = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
+			if (markerEventId && !seen.has(markerEventId) && Number.isFinite(markerObservedAtMs)) {
+				seen.add(markerEventId);
+				claudeCodeUserInterruptionMarkers.push({ eventId: markerEventId, observedAtMs: markerObservedAtMs });
+			}
+			continue;
+		}
 		const event = parseNativeAgentConversationTranscriptActivity({ identity, record, serializedRecord: line });
 		if (!event?.eventId || seen.has(event.eventId)) continue;
 		seen.add(event.eventId);
@@ -171,6 +235,7 @@ async function readExactNativeTranscriptActivity(
 		events,
 		cursor: { ...cursor, nextByteOffset: appended.nextByteOffset, seenEventIds: rememberEventIds(seen) },
 		moreAppendedTranscriptBytesRemain: appended.appendedBytesRemainBeyondIncrementalReadBudget,
+		...(claudeCodeUserInterruptionMarkers.length > 0 ? { claudeCodeUserInterruptionMarkers } : {}),
 	};
 }
 

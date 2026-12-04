@@ -6,6 +6,7 @@ import type {
 	TaskAnalysisContextSettings,
 	TaskIndexingMaterial,
 } from "../core/task-indexing-support-contract";
+import { isTaskInitialPromptLeadingHeading } from "../core/task-initial-prompt-headings";
 
 const normalizedTaskSchema = z.object({
 	task: z.string(),
@@ -52,7 +53,7 @@ export function normalizeTaskIndexingStablePrefixText(text: string): string {
 
 export function extractTaskRequirementsFirstParagraph(prompt: string): string {
 	const text = prompt
-		.replace(/^\s*## TLDR[\t ]*(?:\r?\n|$)/u, "")
+		.replace(/^\s*## [^\r\n]+(?:\r?\n|$)/u, (line) => (isTaskInitialPromptLeadingHeading(line.trim()) ? "" : line))
 		.replace(/<[^>]+>/gu, "\n")
 		.replace(/^KANBAN_[A-Z_]+=.*$/gmu, "")
 		.trim();

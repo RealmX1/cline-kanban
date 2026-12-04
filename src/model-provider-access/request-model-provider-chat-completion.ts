@@ -17,6 +17,7 @@ import {
 	resolveModelProviderCredential,
 } from "./model-provider-credentials-from-environment";
 import { type ModelUsagePurpose, recordModelProviderUsage } from "./model-provider-usage-record";
+import { requestAuxiliaryAiSdkCompletion } from "./request-auxiliary-ai-sdk-completion";
 
 /**
  * 默认超时。
@@ -173,7 +174,9 @@ function buildChatCompletionRequestBody(
 	request: ModelProviderChatCompletionRequest,
 	responseFormat: { type: "json_object" } | undefined,
 ): string {
-	const disablesProviderSideThinking = (request.providerSideThinking ?? "disabled") === "disabled";
+	const reasoning = credential.reasoning ?? "kanban_default";
+	const disablesProviderSideThinking =
+		reasoning === "none" || (reasoning === "kanban_default" && request.providerSideThinking !== "provider_default");
 	const isMiniMax = credential.modelProviderId === "minimax" || /\bminimax\.(?:io|chat)\b/u.test(credential.baseUrl);
 	const miniMaxModel = credential.modelId.toLowerCase();
 	const sendsThinkingExtensionField =
@@ -200,8 +203,15 @@ function buildChatCompletionRequestBody(
 		...(sendsThinkingExtensionField || (isMiniMax && miniMaxModel === "minimax-m3" && disablesProviderSideThinking)
 			? { thinking: { type: "disabled" } }
 			: {}),
-		...(isMiniMax
-			? { reasoning_split: true, ...(miniMaxModel.startsWith("minimax-m3.1") ? { reasoning_effort: "low" } : {}) }
+		...(isMiniMax ? { reasoning_split: true } : {}),
+		...(isMiniMax && miniMaxModel.startsWith("minimax-m3.1") && reasoning !== "provider_default"
+			? { reasoning_effort: ["kanban_default", "none", "minimal"].includes(reasoning) ? "low" : reasoning }
+			: {}),
+		...(!isMiniMax &&
+		reasoning !== "kanban_default" &&
+		reasoning !== "provider_default" &&
+		!sendsThinkingExtensionField
+			? { reasoning_effort: reasoning }
 			: {}),
 		...(responseFormat && !isMiniMax ? { response_format: responseFormat } : {}),
 		...(request.temperature === undefined ? {} : { temperature: request.temperature }),
@@ -214,6 +224,34 @@ async function attemptChatCompletion(
 	responseFormat: { type: "json_object" } | undefined,
 	fetchImplementation: typeof globalThis.fetch,
 ): Promise<ChatCompletionAttemptOutcome> {
+	const timeoutSignal = AbortSignal.timeout(request.requestTimeoutMs ?? DEFAULT_MODEL_PROVIDER_REQUEST_TIMEOUT_MS);
+	const signal = request.abortSignal ? AbortSignal.any([timeoutSignal, request.abortSignal]) : timeoutSignal;
+	if (credential.adapterId) {
+		const { messageContent, failureDetail, error, ...metadata } = await requestAuxiliaryAiSdkCompletion(
+			credential.adapterId,
+			credential,
+			request,
+			Boolean(responseFormat),
+			fetchImplementation,
+			signal,
+		);
+		return {
+			...metadata,
+			result: request.abortSignal?.aborted
+				? unavailable("execution_cancelled", "分析已取消。")
+				: messageContent?.trim()
+					? { status: "completed", messageContent }
+					: unavailable(
+							"request_failed",
+							timeoutSignal.aborted
+								? "Request timed out."
+								: error && metadata.httpStatusCode && metadata.httpStatusCode >= 400
+									? `Model provider returned HTTP ${metadata.httpStatusCode}.`
+									: (failureDetail ??
+										(error ? toFailureDetail(error) : "Model provider returned an empty answer.")),
+						),
+		};
+	}
 	const url = `${credential.baseUrl}/chat/completions`;
 	try {
 		const response = await fetchImplementation(url, {
@@ -223,10 +261,7 @@ async function attemptChatCompletion(
 				Authorization: `Bearer ${credential.apiKey}`,
 			},
 			body: buildChatCompletionRequestBody(credential, request, responseFormat),
-			signal: AbortSignal.any([
-				AbortSignal.timeout(request.requestTimeoutMs ?? DEFAULT_MODEL_PROVIDER_REQUEST_TIMEOUT_MS),
-				...(request.abortSignal ? [request.abortSignal] : []),
-			]),
+			signal,
 		});
 		if (!response.ok) {
 			return {

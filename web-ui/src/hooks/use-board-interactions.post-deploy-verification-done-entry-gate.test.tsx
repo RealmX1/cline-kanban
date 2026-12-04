@@ -1,4 +1,3 @@
-import type { DropResult } from "@hello-pangea/dnd";
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "@runtime-post-deploy-verification-done-entry-closure-contract";
 import { act, type Dispatch, type SetStateAction, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -18,12 +17,11 @@ import {
 } from "@/stores/task-card-action-commands-in-flight-store";
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 
-// 看板入口（按钮 / 拖拽 / 服务端拒绝兜底 / 会话中断与自动 review 的自动流转）撞上 Post-Deploy Verification
+// 看板入口（卡片按钮 / 服务端拒绝兜底 / 会话中断与自动 review 的自动流转）撞上 Post-Deploy Verification
 // 「结案」门禁时的行为。门禁唯一判据在服务端；这里钉住客户端预检与拒绝分流。
 
 const notifyErrorMock = vi.hoisted(() => vi.fn());
 const showAppToastMock = vi.hoisted(() => vi.fn());
-const useProgrammaticCardMovesMock = vi.hoisted(() => vi.fn());
 const capturedReviewAutoActionsOptions = vi.hoisted(() => ({
 	latest: null as null | {
 		requestMoveTaskToTrash: (
@@ -49,9 +47,6 @@ vi.mock("@/runtime/task-card-action-query", () => ({
 	updateTaskCardFieldValuesInWorkspace: vi.fn(),
 	setTaskPinboardPinStateOfTaskCardInWorkspace: vi.fn(),
 	readTaskCardWithBoardColumnInWorkspace: vi.fn(),
-}));
-vi.mock("@/hooks/use-programmatic-card-moves", () => ({
-	useProgrammaticCardMoves: useProgrammaticCardMovesMock,
 }));
 vi.mock("@/hooks/use-review-auto-actions", () => ({
 	useReviewAutoActions: (options: NonNullable<typeof capturedReviewAutoActionsOptions.latest>) => {
@@ -101,7 +96,7 @@ const GATED_TASK_WITH_UNCHECKED_ITEM = createPostDeployVerificationTaskReadModel
 	checklist: [
 		{
 			id: "authored:guided",
-			label: "看板拖拽进 Done 弹出原因对话框",
+			label: "卡片结案弹出原因对话框",
 			checked: false,
 			source: "authored",
 			kind: "guided_manual",
@@ -112,23 +107,6 @@ const GATED_TASK_WITH_UNCHECKED_ITEM = createPostDeployVerificationTaskReadModel
 		},
 	],
 });
-
-function mockProgrammaticCardMoves(overrides: Partial<Record<string, unknown>> = {}) {
-	const mocks = {
-		handleProgrammaticCardMoveReady: () => {},
-		setRequestMoveTaskToTrashHandler: () => {},
-		tryProgrammaticCardMove: vi.fn(() => "unavailable"),
-		consumeProgrammaticCardMove: () => ({}),
-		resolvePendingProgrammaticTrashMove: vi.fn(),
-		waitForProgrammaticCardMoveAvailability: async () => {},
-		resetProgrammaticCardMoves: () => {},
-		requestMoveTaskToTrashWithAnimation: vi.fn(async () => {}),
-		programmaticCardMoveCycle: 0,
-		...overrides,
-	};
-	useProgrammaticCardMovesMock.mockReturnValue(mocks);
-	return mocks;
-}
 
 function succeedMoveIntoDone(): void {
 	moveTaskCardIntoDoneInWorkspaceMock.mockImplementation(
@@ -171,7 +149,6 @@ function HookHarness({
 	// 每次渲染换新函数会让重置 effect 每帧都跑、写 state、再渲染，死循环。
 	const [sessions, setSessions] = useState<Record<string, RuntimeTaskSessionSummary>>(initialSessions ?? {});
 	const [, setSelectedTaskId] = useState<string | null>(null);
-	const [, setIsClearTrashDialogOpen] = useState(false);
 	const [, setIsGitHistoryOpen] = useState(false);
 	const actions = useBoardInteractions({
 		board,
@@ -182,7 +159,6 @@ function HookHarness({
 		selectedTaskId: null,
 		currentProjectId: "project-1",
 		setSelectedTaskId,
-		setIsClearTrashDialogOpen,
 		setIsGitHistoryOpen,
 		fetchTaskWorkspaceInfo: NOOP_FETCH_TASK_WORKSPACE_INFO,
 		sendTaskSessionInput: NOOP_SEND_TASK_SESSION_INPUT,
@@ -212,7 +188,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 		showAppToastMock.mockReset();
 		moveTaskCardIntoDoneInWorkspaceMock.mockReset();
 		refreshPostDeployVerification.mockReset();
-		useProgrammaticCardMovesMock.mockReset();
 		capturedReviewAutoActionsOptions.latest = null;
 		clearAllTaskCardActionCommandsInFlight();
 		resetPendingTaskCardCommandBoardOverlayStore();
@@ -279,7 +254,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	}
 
 	it("评论确认后才发单次 Done 命令，空白输入无效，成功清空草稿", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({ board: createBoardWithTaskInColumn(GATED_TASK_ID, "validation"), activeGroup: null });
 		await act(async () =>
 			requireSnapshot().handleMoveReviewCardToTrash(GATED_TASK_ID, { requestTaskCommentBeforeMovingIntoDone: true }),
@@ -304,7 +278,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	});
 
 	it("Review 评论经过原有跳过 Validation 确认，取消返回草稿，再确认成功", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({ board: createBoardWithTaskInColumn(GATED_TASK_ID, "review"), activeGroup: null });
 		await act(async () =>
 			requireSnapshot().handleMoveReviewCardToTrash(GATED_TASK_ID, { requestTaskCommentBeforeMovingIntoDone: true }),
@@ -325,7 +298,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	});
 
 	it("重复普通结案入口保留正在编辑或确认的同一份结果与评论草稿", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({ board: createBoardWithTaskInColumn(GATED_TASK_ID, "review"), activeGroup: null });
 		await act(async () => requireSnapshot().handleMoveReviewCardToTrash(GATED_TASK_ID));
 		const original = requireSnapshot().taskCommentBeforeMoveIntoDone.request;
@@ -342,7 +314,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	});
 
 	it("评论与 PDV 原因一并传递；取消原因确认时返回原评论", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({
 			board: createBoardWithTaskInColumn(GATED_TASK_ID, "review"),
 			activeGroup: createActiveGroupWithTask(GATED_TASK_WITH_UNCHECKED_ITEM),
@@ -386,7 +357,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	});
 
 	it("网络失败保留评论，重试沿用同一评论 ID", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({ board: createBoardWithTaskInColumn(GATED_TASK_ID, "validation"), activeGroup: null });
 		moveTaskCardIntoDoneInWorkspaceMock.mockRejectedValueOnce(new Error("网络失败"));
 		await act(async () =>
@@ -413,7 +383,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	});
 
 	it("评论已保存但响应丢失时，Done 广播后的同文重试结算草稿且不重复执行命令", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({ board: createBoardWithTaskInColumn(GATED_TASK_ID, "validation"), activeGroup: null });
 		const persistedDoneBoard = createBoardWithTaskInColumn(GATED_TASK_ID, "trash");
 		const persistedTask = persistedDoneBoard.columns.find((column) => column.id === "trash")!.cards[0]!;
@@ -442,7 +411,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	it.each(["缺少本次评论", "同文但不同 ID", "同 ID 但不同正文", "重试时改写正文"])(
 		"其他操作已结案：%s 时保留草稿且不事后补加评论",
 		async (mismatch) => {
-			mockProgrammaticCardMoves();
 			await renderHarness({ board: createBoardWithTaskInColumn(GATED_TASK_ID, "validation"), activeGroup: null });
 			moveTaskCardIntoDoneInWorkspaceMock.mockRejectedValueOnce(new Error("网络失败"));
 			await act(async () =>
@@ -480,7 +448,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	);
 
 	it("卡片按钮结案：有未勾项先开原因对话框（不弹跳过 Validation 的确认、不发命令），确认后带原因移列", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({
 			board: createBoardWithTaskInColumn(GATED_TASK_ID, "review"),
 			activeGroup: createActiveGroupWithTask(GATED_TASK_WITH_UNCHECKED_ITEM),
@@ -499,7 +466,7 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 				uncheckedChecklistItemsRequiringClosureReason: [
 					{
 						checklistItemId: "authored:guided",
-						checklistItemLabel: "看板拖拽进 Done 弹出原因对话框",
+						checklistItemLabel: "卡片结案弹出原因对话框",
 						checklistItemKind: "guided_manual",
 					},
 				],
@@ -532,7 +499,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	});
 
 	it("原因对话框确认时同卡另有命令在途：不发命令、给出提示、对话框保持打开；在途结束后再确认即可移列", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({
 			board: createBoardWithTaskInColumn(GATED_TASK_ID, "review"),
 			activeGroup: createActiveGroupWithTask(GATED_TASK_WITH_UNCHECKED_ITEM),
@@ -580,7 +546,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	});
 
 	it("不受门禁的 Review 卡照旧弹跳过 Validation 的确认", async () => {
-		mockProgrammaticCardMoves();
 		await renderHarness({ board: createBoardWithTaskInColumn("task-free", "review"), activeGroup: null });
 		await act(async () => {
 			requireSnapshot().handleMoveReviewCardToTrash("task-free");
@@ -590,60 +555,7 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 		expect(requireSnapshot().postDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone).toBeNull();
 	});
 
-	it("用户拖拽进 Done：受门禁的卡不发命令（卡自然弹回），打开对话框并记住落点", async () => {
-		const programmaticCardMoves = mockProgrammaticCardMoves();
-		const sourceBoard = createBoardWithTaskInColumn(GATED_TASK_ID, "validation");
-		await renderHarness({
-			board: sourceBoard,
-			activeGroup: createActiveGroupWithTask(GATED_TASK_WITH_UNCHECKED_ITEM),
-		});
-		const dropIntoDone: DropResult = {
-			draggableId: GATED_TASK_ID,
-			type: "CARD",
-			source: { droppableId: "validation", index: 0 },
-			destination: { droppableId: "trash", index: 0 },
-			mode: "FLUID",
-			reason: "DROP",
-			combine: null,
-		};
-		await act(async () => {
-			requireSnapshot().handleDragEnd(dropIntoDone);
-		});
-		await submitExplicitClosureResultForTest();
-		expect(moveTaskCardIntoDoneInWorkspaceMock).not.toHaveBeenCalled();
-		expect(programmaticCardMoves.resolvePendingProgrammaticTrashMove).toHaveBeenCalledWith(GATED_TASK_ID);
-		expect(requireSnapshot().postDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone?.dialogRequest).toEqual(
-			{
-				taskId: GATED_TASK_ID,
-				insertAtIndexWithinDoneBoardColumn: 0,
-				taskCommentToAppendWhenMovingIntoDone: expect.any(Object),
-				runtimeRejectedMoveIntoDoneForMissingClosureReasons: false,
-				workspaceIdAtOpening: "project-1",
-				boardSnapshotAtOpening: sourceBoard,
-				openingRequestIdentity: expect.any(Symbol),
-			},
-		);
-	});
-
 	it("预检数据过期、服务端以 PRECONDITION_FAILED 拒绝：不弹通用错误，重拉读模型并打开对话框", async () => {
-		// 非动画列的结案 由 useProgrammaticCardMoves 直接转给 hook 注册的 requestMoveTaskToTrash。
-		let registeredRequestMoveTaskToTrash:
-			| ((taskId: string, fromColumnId: BoardColumnId, options?: object) => Promise<void>)
-			| null = null;
-		mockProgrammaticCardMoves({
-			setRequestMoveTaskToTrashHandler: (
-				handler: (taskId: string, fromColumnId: BoardColumnId, options?: object) => Promise<void>,
-			) => {
-				registeredRequestMoveTaskToTrash = handler;
-			},
-			requestMoveTaskToTrashWithAnimation: async (
-				taskId: string,
-				fromColumnId: BoardColumnId,
-				options?: object,
-			): Promise<void> => {
-				await registeredRequestMoveTaskToTrash?.(taskId, fromColumnId, options);
-			},
-		});
 		moveTaskCardIntoDoneInWorkspaceMock.mockRejectedValue(
 			new Error(
 				`${POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX} 还有 1 项未勾`,
@@ -663,7 +575,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 	});
 
 	it("会话中断保留原列，不尝试结案或弹出 PDV 门禁提示", async () => {
-		const programmaticCardMoves = mockProgrammaticCardMoves();
 		const interruptedSession: RuntimeTaskSessionSummary = {
 			taskId: GATED_TASK_ID,
 			state: "interrupted",
@@ -683,20 +594,14 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 			activeGroup: createActiveGroupWithTask(GATED_TASK_WITH_UNCHECKED_ITEM),
 			initialSessions: { [GATED_TASK_ID]: interruptedSession },
 		});
-		expect(programmaticCardMoves.tryProgrammaticCardMove).not.toHaveBeenCalledWith(
-			GATED_TASK_ID,
-			"in_progress",
-			"trash",
-			expect.anything(),
-		);
+		expect(moveTaskCardIntoDoneInWorkspaceMock).not.toHaveBeenCalled();
 		expect(currentBoard.columns.find((column) => column.id === "in_progress")?.cards.map((card) => card.id)).toEqual([
 			GATED_TASK_ID,
 		]);
 		expect(showAppToastMock).not.toHaveBeenCalled();
 	});
 
-	it("自动 review 完成后的自动结案：受门禁的卡不发起（连动画都不放）", async () => {
-		const programmaticCardMoves = mockProgrammaticCardMoves();
+	it("自动 review 完成后的自动结案：受门禁的卡不发起（不发命令）", async () => {
 		await renderHarness({
 			board: createBoardWithTaskInColumn(GATED_TASK_ID, "review"),
 			activeGroup: createActiveGroupWithTask(GATED_TASK_WITH_UNCHECKED_ITEM),
@@ -706,14 +611,13 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 				boardMutationInitiator: "web_ui_client_automation_auto_review_commit_mode_completion",
 			});
 		});
-		expect(programmaticCardMoves.requestMoveTaskToTrashWithAnimation).not.toHaveBeenCalled();
+		expect(moveTaskCardIntoDoneInWorkspaceMock).not.toHaveBeenCalled();
 		expect(showAppToastMock).toHaveBeenCalledTimes(1);
 	});
 
 	it.each([true, false])(
 		"项目水合后 PDV 完成保留评论、结构化结果及 ignored 成果，带原因=%s",
 		async (hasPdvReasons) => {
-			const programmaticCardMoves = mockProgrammaticCardMoves();
 			succeedMoveIntoDone();
 			await renderHarness({
 				board: createBoardWithTaskInColumn(GATED_TASK_ID, "validation"),
@@ -751,7 +655,6 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 					),
 				).toEqual({ ok: true });
 			});
-			expect(programmaticCardMoves.requestMoveTaskToTrashWithAnimation).not.toHaveBeenCalled();
 			expect(moveTaskCardIntoDoneInWorkspaceMock).toHaveBeenCalledWith(
 				"project-1",
 				expect.objectContaining({
@@ -765,8 +668,7 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 		},
 	);
 
-	it("PDV 面板带原因完成：直接发命令（不走动画）并把服务端说明带回调用方", async () => {
-		const programmaticCardMoves = mockProgrammaticCardMoves();
+	it("PDV 面板带原因完成：直接发命令并把服务端说明带回调用方", async () => {
 		const rejectionMessage = `${POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX} 新冒出 1 项`;
 		moveTaskCardIntoDoneInWorkspaceMock.mockRejectedValue(new Error(rejectionMessage));
 		await renderHarness({
@@ -784,7 +686,7 @@ describe("useBoardInteractions · Post-Deploy Verification 结案门禁", () => 
 				},
 			});
 		});
-		expect(programmaticCardMoves.requestMoveTaskToTrashWithAnimation).not.toHaveBeenCalled();
+		expect(moveTaskCardIntoDoneInWorkspaceMock).toHaveBeenCalledTimes(1);
 		expect(completion).toEqual({ ok: false, moveIntoDoneFailureMessage: rejectionMessage });
 		// PDV 面板自有对话框：不另弹看板级对话框，也不弹通用错误。
 		expect(requireSnapshot().postDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone).toBeNull();

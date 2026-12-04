@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
+import { DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY } from "../../src/core/daily-work-progress-work-day";
 import { buildDailyWorkProgressSummary } from "../../src/daily-work-progress-statistics/daily-work-progress-statistics-projection";
 import {
 	createEmptyDailyWorkProgressStatisticsStore,
@@ -37,6 +38,8 @@ it("多个独立进程持锁重读统计文件，同一庆祝只领取一次", {
 			coverage: [],
 			projects: [{ workspaceId: "project", projectName: "隔离项目" }],
 			request,
+			// 子进程服务没有日界线设置文件，按默认日界线投影；ID 必须与之一致才能被领取。
+			workDayStartMinuteOfDay: DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY,
 			revision: 0,
 		});
 		expect(summary.achievements.length).toBeGreaterThan(0);

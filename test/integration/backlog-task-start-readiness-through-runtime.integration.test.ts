@@ -408,9 +408,11 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		expect((await launch()).agentSessionStartOutcome).toBe("agent_session_started");
 		expect((await launch()).agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
 		expect(h.launches).toHaveLength(1);
-		expect(
-			(await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt))?.review.phase,
-		).toBe("waiting_for_evidence");
+		const operation = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		expect(operation).toMatchObject({
+			review: { phase: "waiting_for_evidence" },
+			agentProcessLaunchConfirmedAtEpochMs: expect.any(Number),
+		});
 	});
 
 	it("Codex 摘要缺少启动正文摘要时，仅沿原启动代次核对原生回执", async () => {
@@ -566,6 +568,54 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 				},
 			},
 		});
+	});
+
+	it("切主后仍在原会话补查首发回执，接任会话的接受证据不计入首发", async () => {
+		const h = await createHarness();
+		const card = await h.add("只首发一次");
+		h.delayInitialPromptAcceptance();
+		const launch = () => h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({ taskId: card.id });
+		await launch();
+		const original = h.sessions.get(card.id);
+		const operation = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		const timestamp = operation?.agentProcessLaunchMayHaveBegunAtEpochMs;
+		if (!original?.runtimeSessionIncarnationId || timestamp == null) throw new Error("缺少原启动代次");
+		const accepted = {
+			status: "accepted" as const,
+			attemptedAtMs: timestamp,
+			confirmedAtMs: timestamp + 1,
+			runtimeSessionIncarnationId: original.runtimeSessionIncarnationId,
+			submittedPromptSha256: submittedPromptSha256(h.launches[0]),
+		};
+		const successorId = `task-conversation-session-${globalThis.crypto.randomUUID()}`;
+		await h.persistCurrentSessionSummary({
+			...original,
+			taskId: successorId,
+			agentConversationPromptSubmissionAcceptance: accepted,
+		});
+		await mutateWorkspaceState(h.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) => ({
+					...column,
+					cards: column.cards.map((candidate) =>
+						candidate.id === card.id ? { ...candidate, mainTaskConversationSessionId: successorId } : candidate,
+					),
+				})),
+			},
+			value: null,
+		}));
+		expect((await launch()).agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
+		await h.persistCurrentSessionSummary({ ...original, agentConversationPromptSubmissionAcceptance: accepted });
+		expect((await launch()).agentSessionStartOutcome).toBe(
+			"agent_session_already_in_agent_turn_so_start_was_skipped",
+		);
+		expect(await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt)).toMatchObject({
+			review: { phase: "started" },
+			startRequested: false,
+			launchingSessionSnapshot: { taskId: card.id },
+		});
+		expect(h.launches).toEqual(["只首发一次"]);
 	});
 
 	it.each([false, true])("同代摘要变更后沿用原事件编号（后续带散列：%s）", async (hasPromptSha256) => {
@@ -763,6 +813,35 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 				},
 			},
 		});
+	});
+
+	it("原启动核对完成、会话已退出后：普通 start 不重投，显式放弃旧对话（含先 Stop）才以 Initial Prompt 重开（731ea）", async () => {
+		const h = await createHarness();
+		const card = await h.add("放弃旧对话后重开");
+		const launch = (discardPriorAgentConversationAndStartFresh?: true) =>
+			h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({
+				taskId: card.id,
+				...(discardPriorAgentConversationAndStartFresh ? { discardPriorAgentConversationAndStartFresh } : {}),
+			});
+		expect((await launch()).agentSessionStartOutcome).toBe("agent_session_started");
+		expect((await launch()).agentSessionStartOutcome).toBe(
+			"agent_session_already_in_agent_turn_so_start_was_skipped",
+		);
+		expect(await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt)).toMatchObject({
+			review: { phase: "started" },
+		});
+		// 会话随旧 runtime 消失：内存里没有它，盘上的摘要仍记着启动。普通 start 不重投（结果码沿用「已跳过」，
+		// 新建并启动的恢复流程靠它判定原启动已完成；CLI 按内存摘要另行指向续接）。
+		h.sessions.delete(card.id);
+		const skipped = await launch();
+		expect(skipped.agentSessionStartOutcome).toBe("agent_session_already_in_agent_turn_so_start_was_skipped");
+		expect(skipped.taskCardSnapshotAfterAction.taskSessionSummaryLiveInRuntimeProcessMemory).toBeNull();
+		expect(h.launches).toHaveLength(1);
+		// 用户按指引先 Stop 了主会话再放弃旧对话：原复核记录的受理时间早于这次 Stop，不能再拿它拦新的显式开局。
+		await recordTaskEditorCreationExplicitStop(h.scope.workspaceId, card.id, card.createdAt);
+		expect((await launch(true)).agentSessionStartOutcome).toBe("agent_session_started");
+		expect(h.launches).toHaveLength(2);
+		expect(h.launches[1]).toBe(h.launches[0]);
 	});
 
 	it("进程明确未创建时清除可能已启动标记，显式重试可启动", async () => {

@@ -23,7 +23,7 @@
 1. `src/config/runtime-config.ts`——**一个文件里 8 个环节**，全部要碰：文件形状（persisted file shape，:33）、运行时 state（:60）、update input（:79）、`normalizeBoolean` 读盘容错（:351）、写盘条件（只在非默认时落盘，:510-513）、save、update、updateGlobal（:819-820 / :954-955 等各 update 入口）。漏掉任何一个 update 入口，该入口的保存就会静默丢字段。
 2. `src/core/api-contract.ts`：config response schema 与 save schema 各加一次。
 3. `src/terminal/agent-registry.ts` 的 `buildRuntimeConfigResponse`（:101；由 `src/trpc/runtime-api.ts:443` 调用）：把字段放进发给前端的 config 响应。
-4. `src/trpc/runtime-api.ts`：parse 之外，还要把字段**传进会话启动调用**。这是**最易漏的一环**——以 `autoContinueOnConnectionDropEnabled` 实测，传参点有三处：`startTaskSession`（:932）、`refreshTaskTerminal`（:1101）、resumeFromTrash 自动续跑路径（:496）。漏了它：开关能存、能回显，但**运行时不生效**——设置对话框一切正常、agent 行为毫无变化，且不报任何错。
+4. `src/trpc/runtime-api.ts`：parse 之外，还要把字段**传进会话启动调用**。这是**最易漏的一环**——以 `autoContinueOnConnectionDropEnabled` 实测，传参点有三处：`startTaskSession`（:932）、`refreshTaskTerminal`（:1101）、续跑既有对话（`priorAgentConversationResumption`）的自动续跑路径（:496）。漏了它：开关能存、能回显，但**运行时不生效**——设置对话框一切正常、agent 行为毫无变化，且不报任何错。
 5. `web-ui/src/components/runtime-settings-dialog.tsx`：对话框的 state / initial / dirty / save 四段各加一次（漏 dirty 判定会导致「改了开关但保存按钮不亮」类问题）。
 
 ### 自检清单

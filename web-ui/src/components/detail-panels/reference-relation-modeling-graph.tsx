@@ -1,15 +1,39 @@
 import dagre from "@dagrejs/dagre";
+import type { RecordedInterWorkUnitRelationEndpointWorkUnitReference } from "@runtime-inter-work-unit-relation-ledger-event-contract";
 import type { RelationModelingPreviewResponse } from "@runtime-work-unit-relation-modeling-api-contract";
 import { Background, Controls, type Edge, MarkerType, type Node, Position, ReactFlow } from "@xyflow/react";
 import { type MouseEvent, useMemo, useRef } from "react";
 import { cn } from "@/components/ui/cn";
+import {
+	assertNeverRecordedRelationEndpointWorkUnitType,
+	describeWorkUnitOnOtherKanbanInstance,
+} from "@/hooks/work-unit-on-other-kanban-instance-display";
 import { useMeasure } from "@/utils/react-use";
 import "@xyflow/react/dist/style.css";
 
 import {
 	getReferenceRelationDisplayLabel,
 	isReferenceRelationUndirected,
+	RELATION_GRAPH_LABELS,
 } from "@/hooks/work-unit-relation-kind-display-labels";
+
+// 10d58：节点副标题按端点类型穷尽分派；另一台设备上的工作单元标出所属设备，不能被当成独立会话。
+function describeRelationGraphNodeSubtitle(
+	workUnit: RecordedInterWorkUnitRelationEndpointWorkUnitReference | undefined,
+	owningKanbanInstanceDisplayName: string | null | undefined,
+): string {
+	if (!workUnit) return "身份未知";
+	switch (workUnit.workUnitType) {
+		case "kanban_board_card":
+			return `${workUnit.workspaceId} · ${workUnit.taskId}`;
+		case "kanban_unmanaged_standalone_agent_conversation_session":
+			return "独立会话";
+		case "kanban_work_unit_on_other_kanban_instance":
+			return `${RELATION_GRAPH_LABELS.work_unit_on_other_kanban_instance} · ${describeWorkUnitOnOtherKanbanInstance(workUnit, owningKanbanInstanceDisplayName)}`;
+		default:
+			return assertNeverRecordedRelationEndpointWorkUnitType(workUnit);
+	}
+}
 
 export { REFERENCE_RELATION_LABELS, RELATION_GRAPH_LABELS } from "@/hooks/work-unit-relation-kind-display-labels";
 
@@ -88,9 +112,10 @@ export function ReferenceRelationModelingGraph({
 							<div className="mt-1 truncate text-[11px]">
 								{isRoot
 									? "当前任务"
-									: currentWorkUnitReference?.workUnitType === "kanban_board_card"
-										? `${currentWorkUnitReference.workspaceId} · ${currentWorkUnitReference.taskId}`
-										: "独立会话"}
+									: describeRelationGraphNodeSubtitle(
+											currentWorkUnitReference,
+											entry?.owningKanbanInstanceDisplayName,
+										)}
 							</div>
 						</div>
 					),

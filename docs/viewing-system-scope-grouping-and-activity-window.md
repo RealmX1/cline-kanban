@@ -1,0 +1,102 @@
+# 统一任务视图（Viewing System）：项目范围 × 分组模式 × 时间窗
+
+2026-12-01（be8dd）起，看板首页与 Focus View 左栏只有**一套**任务视图。原来的两条管线（单项目的 `KanbanBoard` 阶段列看板、All projects 的跨项目切换面板）合并进这一套，原因是：「范围」这个状态同时决定了取哪些项目和怎么分组，四种组合里有两种用不了；要在两条管线上各补一种，就得按组合分别适配。
+
+现在项目范围与分组模式是两个**平行**的维度，四种组合只是两个参数的取值，不存在某个组合的专属代码。
+
+## 铁律
+
+- **范围只做过滤，分组只做分区，时间窗只作用于取景。** 任何组件、hook、选择器都不得按「范围 × 分组」组合分支。行上显示什么由条目事实决定；分区呈现只按分区 ID 查表（`web-ui/src/data/viewing-system-section-presentation.tsx`）。
+- **唯一数据源是跨项目条目**（`RuntimeCrossProjectTaskSwitcherEntry`）。单项目范围不再读整板来画列表；浏览器里当前项目的 board 只用来展开完整卡片和执行卡片动作。
+- 分组纯函数在 core（`src/core/viewing-system-task-section-grouping.ts`），浏览器和 CLI（`kanban task list --all-projects` 的分组查询）共用，不得两边各写一份。
+
+## 管线
+
+```
+跨项目条目（广播 ∪ 扩展快照 ∪ 浏览器侧投影的远端整板）
+  → 范围过滤（一组 workspaceId）
+  → 视图级项目 / 设备排除集
+  → 时间窗取景
+  → groupViewingSystemEntries（分区 + 区内排序）
+  → 通用分区渲染器（首页横排列 / Focus View 竖排 / 手机竖排）
+```
+
+| 层 | 位置 |
+| --- | --- |
+| 数据源 | `web-ui/src/hooks/use-viewing-system-entry-source.ts`：本机项目取广播条目，非 7 天时间窗再并上扩展快照（只补广播取景之外的）；范围内、浏览器持有整板的远端项目（远端当前项目、同源组里其他设备的成员）在浏览器侧把整板投影成条目，覆盖目录里的同名条目；其他远端项目用目录条目（在线时约 10 秒一刷）。 |
+| 取景与分组 | `selectViewingSystemEntriesWithinScopeAndActivityWindow`、`groupViewingSystemEntries`（`src/core/viewing-system-task-section-grouping.ts`） |
+| 模型 | `web-ui/src/hooks/use-viewing-system-model.ts`：App 持有，经宿主 context 的 `viewingSystemModel` 下发给首页、Focus View 左栏和导航 |
+| 渲染 | `ViewingSystemSectionBlock`（`web-ui/src/components/detail-panels/viewing-system-section-block.tsx`）、`ViewingSystemPanel`（Focus View 竖排）、`ViewingSystemHomePage`（首页） |
+
+条目投影函数（`src/core/cross-project-task-switcher-entry-projection.ts`、`src/core/in-progress-task-detail-projection.ts`）在 core，服务端广播与浏览器侧投影远端整板用的是同一份。整板与会话摘要里没有的运行时事实（最后打开、正在启动、等待所属后台工作）由浏览器侧投影从目录里同一代次的条目承接。等待所属后台工作还要求整板里的会话摘要仍是 agent 持有回合且 park 着：已恢复运行的不套用旧状态。条目里没有能区分「哪一轮 park」的字段，目录刷新之前又换了一轮 park 的，最多沿用旧状态一个目录刷新周期（≤10 秒）。
+
+「已迁出」推断（接续卡已激活的来源卡）看的是**取景之前**的全部条目：接续卡被范围、项目 / 设备筛选或时间窗排除时，来源卡仍只出现在「已迁出」。缓存倒计时只附给「等人回复」的条目（搁置、已迁出、自动恢复等待、所属后台工作等待的不附），与 Action 分组的 Cache warm 归属同一判据。
+
+## 维度一：项目范围
+
+`selectedBoardOrSingleProjectScope`（`use-selected-board-or-single-project-scope.ts`）只决定取哪些项目：
+
+- `board_scope_all_projects`：全部已登记项目（含配对设备上的远端项目）。
+- `single_project_scope`：当前项目**所在的同源组**，即同一 git 仓库在本机与其他设备上的全部成员（`utils/same-repository-projects-across-kanban-instances.ts`）。打开同源组里另一台设备的卡只换当前项目，范围不变，面板不翻转。
+
+范围的入口与语义不变（顶栏切换器、`⌘⇧E`、Layers 按钮、数字槽热键、打开 git history / findings 时强制单项目），见 `docs/context-board-scope-all-projects-and-single-project-scope.md`。
+
+## 维度二：分组模式
+
+`ViewingSystemGroupingMode`：
+
+- `task_stage_grouping`：Pinned（副本）| Backlog | In Progress | Review | Validation | Done | Shelved | 已迁出。
+- `action_grouping`：Pinned（副本）| Running | 等待自动恢复 | 等待所属后台工作 | Cache warm · your turn | Recent | Shelved | 已迁出。
+
+两种分组共用的规则：
+
+- **Pinned 是副本分区**（`membership: "copy_of_main_rows"`），不独占；任务同时出现在它的主分区里。点 Pinned 行打开任务，并把主分区里那一行滚进视野、脉冲高亮。
+- **Shelved 独占**，优先于原 Stage 与 Pinned；保留真实 Stage（`docs/task-shelving-state-and-display-groups.md`）。
+- **已迁出**（`peer_moved_out`）是独立的独占分区，排在 Shelved 之后，默认收起，空时隐藏。「接续卡已激活时，来源卡按已迁出处理」的判据（`collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey`）在 core，两种分组共用。这个分区里的行都按只读墓碑显示与打开（不显示运行与未读角标、不给置顶），包括卡上还没写 released 的推断来源卡：行点击、Alt+↑/↓ 与移入 Validation 后的邻项接续都经 `openViewingSystemRowAsFocusedTask` 以 `read_only_task_detail` 意图打开详情；不带意图的入口（访问历史、搜索）由打开入口查 App 算出的「只以已迁出出现」代次集合，同样打开只读详情，不按整板上的 Backlog 卡开编辑器。
+- Action 分组包装原有的 `assignCrossProjectTaskSwitcherSections`，各分区语义不变（`docs/context-cross-project-recently-active-task-switcher.md`）。
+
+分组是一份**独立**状态：切范围不改分组，也不按范围分别记忆。持久化方式与范围相同，sessionStorage 每个标签页一份，localStorage 只作新标签页的默认值（`use-per-browser-tab-persisted-preference.ts`）。部署后首次的初值从当时的范围一次性推出（All → Action，单项目 → Stage），推导顺序：本标签页 session 的分组 → 本标签页 session 的范围 → localStorage → 新标签页默认范围（`use-viewing-system-view-preferences.ts`）。
+
+## 时间窗与排序
+
+- **时间窗**（`ViewingSystemActivityWindow`）：`last_7_days`（默认）/ `last_30_days` / `all_time`，四种组合同一规则，取代原 Recent 的「Show older」。置顶、搁置、agent 回合中、正在启动的任务无条件进入取景。非 7 天时按需拉扩展快照 `projects.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon`（不扩大广播），键为（时间窗，本机成员 workspaceIds），随 30 秒 tick 重拉；`workspaceIds` 只与本机索引做精确匹配，限定 ID（`<实例>~<ws>`）直接忽略。View 控件显示快照的加载与重试状态。
+- Action 分组里 Recent 内部那层时间窗判断保留：窗口外的置顶任务只出现在 Pinned，不落进 Recent。
+- **排序**（`timeOrderedSectionOrderingMode`）：默认 `most_recent_conversation_progress_only`（按对话推进倒序；没有推进记录的排末尾，其间按 Description 更新时间倒序；最后按 `(workspaceId, taskId)` 稳定兜底），可切到 `Recently touched`。作用于 Stage 各阶段与 Action 的 Recent；Running、Cache warm、Pinned、Shelved 保持各自的语义排序。存储键是新的 `kanban.viewing-system-time-ordered-section-ordering-mode.v1`，旧 Recent 排序键退役、不迁移。
+
+## 视图级项目 / 设备筛选
+
+合并了原 Recent 的项目多选与 9256f 合成看板的设备筛选，作用于**所有**分区（含 Running、Cache warm）。
+
+- 所有项目范围下按合成项目选，可细到某台设备；单项目范围下就是同源组各设备的 chip。范围内只有一个成员时隐藏。
+- 存的是**排除集**（`kanban.viewing-system-excluded-workspace-ids.v1`，JSON 数组），所以新项目、新设备默认可见，过时 ID 无害。排除集会把范围内成员全部隐藏时忽略筛选，UI 也不允许隐藏最后一个。
+- 远端成员的读取状态（读取中、失败显示上一份、只读）沿用 9256f 设备 chip 的展示。
+
+## 分区展开、顺序锁与导航
+
+- 展开态按分区 ID 统一持久化（`kanban.viewing-system-section-expanded-overrides.v1`），首页列与 Focus View 竖排共用；旧的 Pinned / Running / Shelved 展开键一次性迁移过来。缺省见分区呈现声明（Running、Done、Shelved、已迁出默认收起）。
+- **显示顺序锁**：按住 Option 连续切换、或指针停在列表内时，按时间排序的分区冻结显示顺序：新条目追加到末尾，失效的立即移除；松开 Option、指针离开、失焦、页面隐藏或视图参数变化后恢复实时排序。锁的配置键用范围身份（不是成员列表），成员上下线不解锁。范围身份优先取可见同源组的分组键；可见成员只剩当前项目时，再看不剔除不可用项目的分组（同源组另一台设备掉线不算换范围），两边都只有它自己时才是 `project:<id>`。
+- **相邻任务热键** `Option/Alt + ↑/↓` 按可见分区的显示顺序循环（`use-viewing-system-focus-view-adjacent-task-keyboard-navigation.ts`），两种范围、两种分组同一条规则；Backlog 行打开编辑器，不参与。
+- **移入 Validation 后**：焦点接到它在**同一分区**的邻项（下一项，没有就上一项），Stage 分组是同阶段，Action 分组是同分区（`use-viewing-system-same-section-neighbor-focus-navigation-after-validation-move.ts`）；不接管时焦点留在原任务上。
+
+## 多选发起
+
+Backlog 行可勾选，或 Shift / ⌘ / Ctrl 点击，在范围内跨项目、跨设备选择，底部操作条加按设备分组的确认框（`use-backlog-task-card-batch-start-selection-state.ts`）。选择键为 `(workspaceId, taskId)`，代次取条目的 `createdAt`。当前项目的卡走批量启动，其他项目与设备的卡逐张经 runtime 启动。只读、离线、迁移中、搁置的卡不可选。只出现在 Pinned 分区的 Backlog 卡（Action 分组的 Recent 默认不列 Backlog、时间窗外的置顶卡）也可选。确认时当前项目的卡再按整板复核，其他项目与设备的卡启动前读一次所属项目的卡复核：确认期间已被搁置、进入迁移围栏或换成同号新卡的跳过（单卡启动会解除 Backlog 卡的搁置）。
+
+## 已退役（2026-12-01）
+
+- 单项目 `KanbanBoard` 管线：拖放与列内手动排序、程序化移卡动画、列宽与列折叠偏好、看板 Pinned 横条、Focus View 阶段列表与 `StageHeaderRails`、单项目相邻热键。跨阶段移动、启动、搁置由卡片 hover 动作承担：Start（Backlog→In Progress）、Move to review（In Progress→Review 交还回合）、Move to validation（Review→Validation）、Move back to review（Validation→Review，原本只有拖放能做，与 Move to review 共用同一个按来源列分派的 handler）、结案（Review / Validation→Done）、重新打开（Done→Review）。原来只能拖放的 In Progress→Validation / Done 改为先移到 Review 再操作。
+- 9256f 的同源合成看板：复合 ID `same-repository-sibling:*`、兄弟卡组件、按成员换算拖放、两种合成排序、设备筛选控件、跨设备在途冻结列表。同源分组工具、设备标识、成员整板读取（改作数据源）保留。
+- 阶段批量动作的 UI 与热键：Start all ready backlog（按钮、⌘⇧B、确认框）、Clear done、Done 折叠头上的「重新打开最近结案」（Done 行的卡片动作仍可逐张重新打开）。AI 接口沿用 CLI：`kanban task list --column backlog` + `kanban task start --task-id`、`kanban task delete --column done`。⌘⇧B 不再拦截。
+- git 元数据探测范围不再随范围变化：两种范围都只声明焦点任务（+ 服务端并上的 auto-review 任务），行上的 git 状态走按需轮询。
+- PDV 旧锚点由新锚点承接（`resolveRetiredVerificationAnchorKeySuccessors`）：`board-column:<id>` → 同名 Stage 分区，Action 分组下没有阶段分区时落到 View 控件（在那里切到 Stage 分组）；`same-repository-merged-board-view-controls` → 项目 / 设备筛选，筛选隐藏时落到 View 控件；`board-task-card:<taskId>` → 任一项目里同号任务的主行。
+
+## 已知边界与后续
+
+- 当前项目的行要等广播回来（不到 1 秒）才换分区；在线远端非成员项目的行最多滞后约 10 秒。后续：当前项目条目叠加乐观 overlay。
+- 列自动流转仍在浏览器里跑，All 范围下未打开项目的 `columnId` 可能滞后；Stage 分组会把这个滞后显露出来。后续把自动流转搬到服务端。
+- 远端成员整板仍由浏览器轮询读取，后续改由 hub 推送「附加观看的 workspace」。
+- 多选发起的复核只能把「确认期间被别处搁置」的竞态缩到一次往返：服务端的单卡启动对 Backlog 搁置卡一律解除搁置后启动，没有「搁置则拒绝」的启动条件。后续：给启动请求加该条件（跨实例转发要先经对端预检声明支持）。
+- 范围身份在「同设备另有失效的同仓库克隆、且同源组的另一台设备也不可用」时会退成 `project:<id>`，多选与顺序锁随之重置一次。
+- 30 天 / 全部时间窗的扩展快照只查本机项目。浏览器持有整板的远端项目（远端当前项目、单项目范围里同源组的其他设备成员）不受影响；All 范围里其他在线远端项目只有目录条目，仍是对端的 7 天取景，比它更早的卡在这两档里看不到。后续：扩展快照经对端转发，或由 hub 推送附加观看的 workspace。
+- 扩展快照按拉取时刻剔除广播取景范围内的条目；一张卡恰好在两次拉取之间滑出 7 天窗时，最多约 30 秒两边都不显示，下一次 tick 自动补上。
+- 默认 7 天时间窗会把单项目里闲置的旧卡藏起来，需要时用 View 控件切到 30 天或全部。

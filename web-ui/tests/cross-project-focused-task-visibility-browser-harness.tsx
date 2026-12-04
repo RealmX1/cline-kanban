@@ -1,17 +1,23 @@
 import { useCallback, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { CrossProjectRecentlyActiveTaskSwitcherPanel } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-panel";
+import { ViewingSystemPanel } from "../src/components/detail-panels/viewing-system-panel";
 import { TaskSpotlightSearchDialog } from "../src/components/task-spotlight-search-dialog";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { createInitialBoardData } from "../src/data/board-data";
 import { useCrossProjectRecentlyActiveTaskSwitcherHost } from "../src/hooks/use-cross-project-recently-active-task-switcher-host";
-import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "../src/hooks/use-cross-project-recently-active-task-switcher-sections";
 import { useCrossProjectTaskOpenInProject } from "../src/hooks/use-cross-project-task-open-in-project";
 import { useTaskSpotlightSearchController } from "../src/hooks/use-task-spotlight-search-controller";
+import { useViewingSystemModel } from "../src/hooks/use-viewing-system-model";
 import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeProjectSummary } from "../src/runtime/types";
 import { setTaskWorkspaceSnapshot } from "../src/stores/workspace-metadata-store";
 import type { BoardCard, BoardColumnId, BoardData } from "../src/types";
 import "../src/styles/globals.css";
+import { presetViewingSystemViewPreferencesOfIsolatedBrowserHarness } from "./viewing-system-browser-harness-view-preferences";
+
+presetViewingSystemViewPreferencesOfIsolatedBrowserHarness({
+	groupingMode: "action_grouping",
+	selectedScope: "board_scope_all_projects",
+});
 
 const now = Date.now();
 const old = now - 60 * 86_400_000;
@@ -76,9 +82,11 @@ function Harness() {
 		{ ...entry(runningTask, "in_progress"), turnOwner: "agent" as const, liveness: "live" as const, lastOutputAt: now },
 		...(outsideTaskNowInRecent ? [entry(outsideTask, "review")] : []),
 	]), project("project-b", [])], [outsideTaskNowInRecent, showsPinnedTasks]);
-	const sectionsModel = useCrossProjectRecentlyActiveTaskSwitcherSections({ projects, notificationLogByWorkspaceId: {}, currentProjectId });
+	const viewingSystemModel = useViewingSystemModel({
+		isActive: true, selectedScope: "board_scope_all_projects", projects, notificationLogByWorkspaceId: {}, currentProjectId,
+	});
 	const { crossProjectRecentlyActiveTaskSwitcherHost: host } = useCrossProjectRecentlyActiveTaskSwitcherHost({
-		crossProjectTaskSwitcherSectionsModel: sectionsModel,
+		viewingSystemModel, currentProjectTaskCardsForRowExpansion: null,
 		projects, notificationLogByWorkspaceId: {}, currentProjectId, isBoardScopeAllProjectsSelected: true,
 		selectedCardTaskId: selectedTaskId, pendingCrossProjectTaskOpen: taskOpening.pendingCrossProjectTaskOpen,
 		onOpenTaskInProject: (workspaceId, taskId) => {
@@ -109,7 +117,7 @@ function Harness() {
 			</div>
 			<div className="flex min-h-0 flex-1 gap-3">
 				<div className="flex h-[540px] w-[360px] min-h-0 shrink-0 flex-col" data-isolated-focus-view-left-panel="">
-					<CrossProjectRecentlyActiveTaskSwitcherPanel key={`${panelMountSequence}:${hydratedProjectId}`}
+					<ViewingSystemPanel key={`${panelMountSequence}:${hydratedProjectId}`}
 						host={host} defaultAgentId="codex"
 						currentProjectTaskCards={taskOpening.pendingCrossProjectTaskOpen || currentProjectId !== hydratedProjectId ? null : {
 							currentProjectDisplayedBoard: board, currentProjectTaskSessions: {}, currentProjectWorkspacePath: `/isolated/${hydratedProjectId}`,

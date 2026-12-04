@@ -1,16 +1,32 @@
 // agent 会话恢复期间，Claude 可能把后台任务通知伪装成 UserPromptSubmit 自动塞回会话。恢复守卫会
 // 先阻止这条 prompt 被 agent 消费，再把正文暂存在 workspace 账本里；下一条真人/结构化回答到来时，
 // hook 将它作为 additionalContext 合并进去。这样恢复本身不会触发生成，通知也不会静默丢失。
-import { readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 
 import { lockedFileSystem } from "../fs/locked-file-system";
+import {
+	describeUnreadablePersistedJsonFailure,
+	preserveUnreadablePersistedJsonFileBeforeFailOpenFallback,
+} from "./unreadable-persisted-json-file-preservation";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath } from "./workspace-state";
 
 const RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPTS_FILENAME = "restoration-deferred-harness-generated-prompts.json";
+// 超出暂存上限、未能随放行送达的通知正文转存于此（只追加）。上限是为了限制一次放行合并进 prompt 的体量，
+// 不是为了丢数据：此前超额的部分直接被 slice 掉，丢的恰恰是还没送达的通知正文，而且不留任何痕迹。
+//
+// 转存文件与计数放在运行时数据根下的独立目录（`restoration-deferred-harness-generated-prompt-overflow/<workspaceId>/`），
+// **不放进 workspace 目录**：重复项目合并遇到 workspace 目录里不认识的文件就拒绝合并。
+const RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPT_OVERFLOW_ROOT_DIRECTORY =
+	"restoration-deferred-harness-generated-prompt-overflow";
+const RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPT_OVERFLOW_FILENAME = "overflow.jsonl";
+// 每个任务「本轮暂存」转存走的条数。放行横幅只读这个小文件，不去读只增不减的转存正文。
+const RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPT_OVERFLOW_COUNTS_FILENAME = "overflow-counts.json";
 const MAX_DEFERRED_PROMPTS_PER_TASK = 20;
 const MAX_DEFERRED_PROMPTS_PER_WORKSPACE = 200;
+
+export type RestorationDeferredHarnessGeneratedPromptOverflowReason = "per_task_cap" | "per_workspace_cap";
 
 const restorationDeferredHarnessGeneratedPromptSchema = z.object({
 	taskId: z.string(),
@@ -33,6 +49,115 @@ function getRestorationDeferredHarnessGeneratedPromptPath(workspaceId: string): 
 	return join(workspaceDirectory, RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPTS_FILENAME);
 }
 
+export function getRestorationDeferredHarnessGeneratedPromptOverflowDirectoryPath(workspaceId: string): string {
+	// 先过一遍 workspace ID 的路径校验（拒绝跳出 workspaces 根的 ID）。
+	getRestorationDeferredHarnessGeneratedPromptPath(workspaceId);
+	// 与 workspaces 根同级（即运行时数据根），随 workspace 路径一起被隔离。
+	return join(
+		dirname(resolve(getWorkspacesRootPath())),
+		RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPT_OVERFLOW_ROOT_DIRECTORY,
+		workspaceId,
+	);
+}
+
+function getRestorationDeferredHarnessGeneratedPromptOverflowPath(workspaceId: string): string {
+	return join(
+		getRestorationDeferredHarnessGeneratedPromptOverflowDirectoryPath(workspaceId),
+		RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPT_OVERFLOW_FILENAME,
+	);
+}
+
+function getRestorationDeferredHarnessGeneratedPromptOverflowCountsPath(workspaceId: string): string {
+	return join(
+		getRestorationDeferredHarnessGeneratedPromptOverflowDirectoryPath(workspaceId),
+		RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPT_OVERFLOW_COUNTS_FILENAME,
+	);
+}
+
+const restorationDeferredHarnessGeneratedPromptOverflowCountsSchema = z.object({
+	schemaVersion: z.literal(1),
+	countByTaskId: z.record(z.string(), z.number().int().nonnegative()),
+});
+type RestorationDeferredHarnessGeneratedPromptOverflowCounts = z.infer<
+	typeof restorationDeferredHarnessGeneratedPromptOverflowCountsSchema
+>;
+
+// 计数只是展示用：读不了就当 0（正文仍在转存文件里，不受影响）。
+async function readOverflowCounts(
+	workspaceId: string,
+): Promise<RestorationDeferredHarnessGeneratedPromptOverflowCounts> {
+	try {
+		const parsed = restorationDeferredHarnessGeneratedPromptOverflowCountsSchema.safeParse(
+			JSON.parse(
+				await readFile(getRestorationDeferredHarnessGeneratedPromptOverflowCountsPath(workspaceId), "utf8"),
+			),
+		);
+		if (parsed.success) return parsed.data;
+	} catch {
+		// 不存在或损坏：从 0 开始。
+	}
+	return { schemaVersion: 1, countByTaskId: {} };
+}
+
+async function writeOverflowCounts(
+	workspaceId: string,
+	counts: RestorationDeferredHarnessGeneratedPromptOverflowCounts,
+): Promise<void> {
+	await mkdir(getRestorationDeferredHarnessGeneratedPromptOverflowDirectoryPath(workspaceId), {
+		recursive: true,
+		mode: 0o700,
+	});
+	await lockedFileSystem.writeJsonFileAtomic(
+		getRestorationDeferredHarnessGeneratedPromptOverflowCountsPath(workspaceId),
+		counts,
+		{
+			lock: null,
+		},
+	);
+}
+
+// 在 workspace 写队列内调用：一个任务没有暂存记录时又来了一条，就是新一轮暂存的开始，计数归零。
+async function resetOverflowCountAtDeferralRoundStart(workspaceId: string, taskId: string): Promise<void> {
+	const counts = await readOverflowCounts(workspaceId);
+	if (!(taskId in counts.countByTaskId)) return;
+	delete counts.countByTaskId[taskId];
+	await writeOverflowCounts(workspaceId, counts);
+}
+
+// 在 workspace 写队列内调用：先转存、后改写暂存文件，两步之间崩溃最多让某条通知既在暂存里也在转存里，绝不会两边都没有。
+async function archiveOverflowedDeferredPrompts(
+	workspaceId: string,
+	overflowedRecords: readonly RestorationDeferredHarnessGeneratedPrompt[],
+	overflowReason: RestorationDeferredHarnessGeneratedPromptOverflowReason,
+): Promise<void> {
+	if (overflowedRecords.length === 0) return;
+	const overflowedAt = Date.now();
+	const lines = overflowedRecords
+		.map((record) => `${JSON.stringify({ ...record, overflowedAt, overflowReason })}\n`)
+		.join("");
+	await mkdir(getRestorationDeferredHarnessGeneratedPromptOverflowDirectoryPath(workspaceId), {
+		recursive: true,
+		mode: 0o700,
+	});
+	await appendFile(getRestorationDeferredHarnessGeneratedPromptOverflowPath(workspaceId), lines, {
+		encoding: "utf8",
+		mode: 0o600,
+	});
+	const counts = await readOverflowCounts(workspaceId);
+	for (const record of overflowedRecords) {
+		counts.countByTaskId[record.taskId] = (counts.countByTaskId[record.taskId] ?? 0) + 1;
+	}
+	await writeOverflowCounts(workspaceId, counts);
+	const taskIds = [...new Set(overflowedRecords.map((record) => record.taskId))].join(",");
+	try {
+		process.stderr.write(
+			`[warn] [restoration-deferred-harness-prompt] overflow workspaceId=${workspaceId} taskIds=${taskIds} count=${overflowedRecords.length} reason=${overflowReason} archivedTo=${RESTORATION_DEFERRED_HARNESS_GENERATED_PROMPT_OVERFLOW_FILENAME}\n`,
+		);
+	} catch {
+		// 诊断输出失败不影响转存本身。
+	}
+}
+
 async function readRawDeferredPrompts(workspaceId: string): Promise<RestorationDeferredHarnessGeneratedPrompt[]> {
 	let raw: string;
 	try {
@@ -45,8 +170,15 @@ async function readRawDeferredPrompts(workspaceId: string): Promise<RestorationD
 	}
 	try {
 		const parsed = restorationDeferredHarnessGeneratedPromptFileSchema.safeParse(JSON.parse(raw) as unknown);
-		return parsed.success ? parsed.data : [];
-	} catch {
+		if (!parsed.success) throw parsed.error;
+		return parsed.data;
+	} catch (error) {
+		// 暂存的是还没投递的通知正文：下一次写入会覆盖原文件，先另存原文，人工仍可抢救。
+		await preserveUnreadablePersistedJsonFileBeforeFailOpenFallback({
+			filePath: getRestorationDeferredHarnessGeneratedPromptPath(workspaceId),
+			storeLabel: "restoration-deferred-harness-generated-prompts",
+			reason: describeUnreadablePersistedJsonFailure(error),
+		});
 		return [];
 	}
 }
@@ -82,9 +214,12 @@ export async function deferHarnessGeneratedPromptDuringAgentSessionRestoration(i
 	await enqueueWrite(input.workspaceId, async () => {
 		const records = await readRawDeferredPrompts(input.workspaceId);
 		const taskRecords = records.filter((record) => record.taskId === input.taskId);
-		const retainedTaskRecords = taskRecords.slice(-(MAX_DEFERRED_PROMPTS_PER_TASK - 1));
+		if (taskRecords.length === 0) await resetOverflowCountAtDeferralRoundStart(input.workspaceId, input.taskId);
+		const retainedTaskRecordCount = MAX_DEFERRED_PROMPTS_PER_TASK - 1;
+		const overflowedTaskRecords = taskRecords.slice(0, Math.max(0, taskRecords.length - retainedTaskRecordCount));
+		const retainedTaskRecords = taskRecords.slice(overflowedTaskRecords.length);
 		const otherTaskRecords = records.filter((record) => record.taskId !== input.taskId);
-		const nextRecords = [
+		const combinedRecords = [
 			...otherTaskRecords,
 			...retainedTaskRecords,
 			{
@@ -93,8 +228,14 @@ export async function deferHarnessGeneratedPromptDuringAgentSessionRestoration(i
 				promptText: input.promptText,
 				receivedAt: input.receivedAt,
 			},
-		].slice(-MAX_DEFERRED_PROMPTS_PER_WORKSPACE);
-		await writeDeferredPrompts(input.workspaceId, nextRecords);
+		];
+		const overflowedWorkspaceRecords = combinedRecords.slice(
+			0,
+			Math.max(0, combinedRecords.length - MAX_DEFERRED_PROMPTS_PER_WORKSPACE),
+		);
+		await archiveOverflowedDeferredPrompts(input.workspaceId, overflowedTaskRecords, "per_task_cap");
+		await archiveOverflowedDeferredPrompts(input.workspaceId, overflowedWorkspaceRecords, "per_workspace_cap");
+		await writeDeferredPrompts(input.workspaceId, combinedRecords.slice(overflowedWorkspaceRecords.length));
 	});
 }
 
@@ -107,6 +248,21 @@ export async function listHarnessGeneratedPromptsDeferredDuringAgentSessionResto
 	return await enqueueWrite(input.workspaceId, async () => {
 		const records = await readRawDeferredPrompts(input.workspaceId);
 		return records.filter((record) => record.taskId === input.taskId);
+	});
+}
+
+// 只读：本轮暂存期间因超额转存、放行时不会带上的通知条数。没有暂存记录时为 0。
+// 「本轮」从这个任务没有暂存记录时到来的第一条通知算起；放行失败写回（回滚）不开新一轮。
+export async function countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral(input: {
+	workspaceId: string;
+	taskId: string;
+}): Promise<number> {
+	return await enqueueWrite(input.workspaceId, async () => {
+		const hasDeferredRecords = (await readRawDeferredPrompts(input.workspaceId)).some(
+			(record) => record.taskId === input.taskId,
+		);
+		if (!hasDeferredRecords) return 0;
+		return (await readOverflowCounts(input.workspaceId)).countByTaskId[input.taskId] ?? 0;
 	});
 }
 
@@ -135,16 +291,19 @@ export async function consumeHarnessGeneratedPromptsDeferredDuringAgentSessionRe
 function retainNewestDeferredPromptsByReceivedAt(
 	records: readonly RestorationDeferredHarnessGeneratedPrompt[],
 	maxRetainedRecordCount: number,
-): RestorationDeferredHarnessGeneratedPrompt[] {
+): { retained: RestorationDeferredHarnessGeneratedPrompt[]; overflowed: RestorationDeferredHarnessGeneratedPrompt[] } {
 	if (records.length <= maxRetainedRecordCount) {
-		return [...records];
+		return { retained: [...records], overflowed: [] };
 	}
 	const droppedRecords = new Set(
 		[...records]
 			.sort((left, right) => left.receivedAt - right.receivedAt)
 			.slice(0, records.length - maxRetainedRecordCount),
 	);
-	return records.filter((record) => !droppedRecords.has(record));
+	return {
+		retained: records.filter((record) => !droppedRecords.has(record)),
+		overflowed: records.filter((record) => droppedRecords.has(record)),
+	};
 }
 
 // 回滚专用入口：把一次 consume 取走的整批记录原样写回。与 defer 刻意分开，因为语义本就不同——
@@ -164,8 +323,9 @@ export async function restoreConsumedHarnessGeneratedPromptsDeferredDuringAgentS
 		const currentRecords = await readRawDeferredPrompts(input.workspaceId);
 		const restoredTaskIds = new Set(input.restoredRecords.map((record) => record.taskId));
 		const untouchedTaskRecords = currentRecords.filter((record) => !restoredTaskIds.has(record.taskId));
-		const restoredTaskRecords = [...restoredTaskIds].flatMap((taskId) =>
-			retainNewestDeferredPromptsByReceivedAt(
+		const perTaskOverflowedRecords: RestorationDeferredHarnessGeneratedPrompt[] = [];
+		const restoredTaskRecords = [...restoredTaskIds].flatMap((taskId) => {
+			const { retained, overflowed } = retainNewestDeferredPromptsByReceivedAt(
 				// Array.prototype.sort 是稳定排序：receivedAt 相同时保持「写回的旧记录在前、
 				// consume 之后新到的在后」，与真实到达顺序一致。
 				[
@@ -173,14 +333,16 @@ export async function restoreConsumedHarnessGeneratedPromptsDeferredDuringAgentS
 					...currentRecords.filter((record) => record.taskId === taskId),
 				].sort((left, right) => left.receivedAt - right.receivedAt),
 				MAX_DEFERRED_PROMPTS_PER_TASK,
-			),
+			);
+			perTaskOverflowedRecords.push(...overflowed);
+			return retained;
+		});
+		const workspaceRetention = retainNewestDeferredPromptsByReceivedAt(
+			[...untouchedTaskRecords, ...restoredTaskRecords],
+			MAX_DEFERRED_PROMPTS_PER_WORKSPACE,
 		);
-		await writeDeferredPrompts(
-			input.workspaceId,
-			retainNewestDeferredPromptsByReceivedAt(
-				[...untouchedTaskRecords, ...restoredTaskRecords],
-				MAX_DEFERRED_PROMPTS_PER_WORKSPACE,
-			),
-		);
+		await archiveOverflowedDeferredPrompts(input.workspaceId, perTaskOverflowedRecords, "per_task_cap");
+		await archiveOverflowedDeferredPrompts(input.workspaceId, workspaceRetention.overflowed, "per_workspace_cap");
+		await writeDeferredPrompts(input.workspaceId, workspaceRetention.retained);
 	});
 }

@@ -1,0 +1,235 @@
+// 今日进展的「等效 API 价格」：tokens × 内置价目快照，只用于这份统计。
+//
+// Coding Plan（Claude Code 订阅、ChatGPT 套餐下的 Codex）不按 token 计费，原生转录里也没有美元数。
+// 这里给出的是「同样用量按公开 API 标价」的参照值，不是账单，也不是 harness 自报的费用。
+// agent 资源 journal（task-agent-conversation-model-token-usage-journal-recorder.ts）仍只记 harness 自报值。
+//
+// 价目按具体模型 id 记录，不收录 `opus`、`latest` 之类会随上游漂移的别名；未收录的模型照常统计 token，费用标为未定价。
+// 价格改动时更新快照与 asOfDate：费用在读取时计算，新价目对已有用量回溯生效。
+
+export const DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE = "2026-11-28";
+
+/** 一档价格，单位 USD / 百万 token。 */
+interface TokenPriceTier {
+	input: number;
+	/** Anthropic 的 5 分钟写入；OpenAI 的 30 分钟写入。 */
+	shortCacheWrite: number;
+	/** Anthropic 的 1 小时写入；OpenAI 的 12 小时写入。 */
+	longCacheWrite: number;
+	cacheRead: number;
+	output: number;
+}
+interface ModelPrice {
+	standard: TokenPriceTier;
+	/** 超过分档阈值的 prompt 使用的价格；Anthropic 只有 Haiku 5.5（>100K），OpenAI 为 >272K。 */
+	standardLongPrompt?: TokenPriceTier;
+	fast?: TokenPriceTier;
+	fastLongPrompt?: TokenPriceTier;
+}
+interface ProviderPriceSnapshot {
+	providerId: string;
+	displayName: string;
+	sourceUrl: string;
+	/** 超出这个 prompt 长度时套用 LongPrompt 档。 */
+	longPromptThreshold: "over_100k" | "over_272k";
+	modelsById: Record<string, ModelPrice>;
+}
+
+const tier = (
+	input: number,
+	shortCacheWrite: number,
+	longCacheWrite: number,
+	cacheRead: number,
+	output: number,
+): TokenPriceTier => ({ input, shortCacheWrite, longCacheWrite, cacheRead, output });
+
+/**
+ * Anthropic 的 fast mode 页面只给出 input/output 价（均为标准价的 2 倍）；缓存类按同一倍率推算。
+ * 这是本统计的假设，页面若给出缓存的快速档价格，应改为直接录入。
+ */
+function anthropicFastTier(standard: TokenPriceTier, input: number, output: number): TokenPriceTier {
+	const ratio = input / standard.input;
+	return {
+		input,
+		shortCacheWrite: standard.shortCacheWrite * ratio,
+		longCacheWrite: standard.longCacheWrite * ratio,
+		cacheRead: standard.cacheRead * ratio,
+		output,
+	};
+}
+
+const opus55 = tier(4, 5, 8, 0.2, 20);
+const fable52 = tier(8, 10, 16, 0.2, 40);
+const fable51 = tier(10, 12.5, 20, 0.25, 50);
+const fable5 = tier(10, 12.5, 20, 1, 50);
+const opus5Family = tier(5, 6.25, 10, 0.5, 25);
+const sonnet4Family = tier(3, 3.75, 6, 0.3, 15);
+const opus41Family = tier(15, 18.75, 30, 1.5, 75);
+
+// 数值取自 https://platform.claude.com/docs/en/about-claude/pricing （2026-11-28 读取；页面未标注更新日期）。
+const ANTHROPIC_PRICES: ProviderPriceSnapshot = {
+	providerId: "anthropic",
+	displayName: "Anthropic",
+	sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
+	longPromptThreshold: "over_100k",
+	modelsById: {
+		"claude-opus-5-5": { standard: opus55, fast: anthropicFastTier(opus55, 8, 40) },
+		"claude-sonnet-5-5": { standard: tier(2, 2.5, 4, 0.1, 10) },
+		"claude-haiku-5-5": {
+			standard: tier(0.1, 0.125, 0.2, 0.01, 0.5),
+			standardLongPrompt: tier(0.5, 0.625, 1, 0.05, 2.5),
+		},
+		"claude-fable-5-2": { standard: fable52, fast: anthropicFastTier(fable52, 16, 80) },
+		"claude-mythos-5-2": { standard: fable52, fast: anthropicFastTier(fable52, 16, 80) },
+		"claude-fable-5-1": { standard: fable51 },
+		"claude-mythos-5-1": { standard: fable51 },
+		"claude-fable-5": { standard: fable5 },
+		"claude-mythos-5": { standard: fable5 },
+		"claude-opus-5": { standard: opus5Family, fast: anthropicFastTier(opus5Family, 10, 50) },
+		"claude-opus-4-8": { standard: opus5Family, fast: anthropicFastTier(opus5Family, 10, 50) },
+		"claude-opus-4-7": { standard: opus5Family },
+		"claude-opus-4-6": { standard: opus5Family },
+		"claude-opus-4-5": { standard: opus5Family },
+		"claude-sonnet-5": { standard: tier(2, 2.5, 4, 0.2, 10) },
+		"claude-sonnet-4-6": { standard: sonnet4Family },
+		"claude-sonnet-4-5": { standard: sonnet4Family },
+		"claude-sonnet-4": { standard: sonnet4Family },
+		"claude-haiku-4-5": { standard: tier(1, 1.25, 2, 0.1, 5) },
+		"claude-opus-4-1": { standard: opus41Family },
+		"claude-opus-4": { standard: opus41Family },
+	},
+};
+
+// 数值取自 https://developers.openai.com/api/docs/pricing 的 Standard 与 Fast 档（2026-11-28 读取；页面未标注更新日期）。
+// 列依次为 Input / 30m write / 12h write / Cached input / Output。
+const OPENAI_PRICES: ProviderPriceSnapshot = {
+	providerId: "openai",
+	displayName: "OpenAI",
+	sourceUrl: "https://developers.openai.com/api/docs/pricing",
+	longPromptThreshold: "over_272k",
+	modelsById: {
+		"gpt-6.2-astra": {
+			standard: tier(8, 10, 20, 0.4, 40),
+			standardLongPrompt: tier(16, 20, 40, 0.8, 60),
+			fast: tier(16, 20, 40, 0.8, 80),
+			fastLongPrompt: tier(32, 40, 80, 1.6, 120),
+		},
+		"gpt-6.2-sol": {
+			standard: tier(2, 2.5, 5, 0.1, 10),
+			standardLongPrompt: tier(4, 5, 10, 0.2, 15),
+			fast: tier(4, 5, 10, 0.2, 20),
+			fastLongPrompt: tier(8, 10, 20, 0.4, 30),
+		},
+		"gpt-6-astra": {
+			standard: tier(10, 12.5, 25, 1, 50),
+			standardLongPrompt: tier(20, 25, 50, 2, 75),
+			fast: tier(20, 25, 50, 2, 100),
+			fastLongPrompt: tier(40, 50, 100, 4, 150),
+		},
+		"gpt-6.1-sol": {
+			standard: tier(2, 2.5, 5, 0.1, 10),
+			standardLongPrompt: tier(4, 5, 10, 0.2, 15),
+			fast: tier(4, 5, 10, 0.2, 20),
+			fastLongPrompt: tier(8, 10, 20, 0.4, 30),
+		},
+		"gpt-6.1-terra": {
+			standard: tier(1, 1.25, 2.5, 0.05, 5),
+			standardLongPrompt: tier(2, 2.5, 5, 0.1, 7.5),
+			fast: tier(2, 2.5, 5, 0.1, 10),
+			fastLongPrompt: tier(4, 5, 10, 0.2, 15),
+		},
+		"gpt-6-sol": {
+			standard: tier(2, 2.5, 5, 0.2, 10),
+			standardLongPrompt: tier(4, 5, 10, 0.4, 15),
+			fast: tier(4, 5, 10, 0.4, 20),
+			fastLongPrompt: tier(8, 10, 20, 0.8, 30),
+		},
+		"gpt-6-luna": {
+			standard: tier(0.1, 0.125, 0.25, 0.01, 0.5),
+			standardLongPrompt: tier(0.2, 0.25, 0.5, 0.02, 0.75),
+			fast: tier(0.2, 0.25, 0.5, 0.02, 1),
+			fastLongPrompt: tier(0.4, 0.5, 1, 0.04, 1.5),
+		},
+		// 页面未列出缓存写入价，按普通输入价估算。
+		"gpt-5.3-codex": { standard: tier(1.75, 1.75, 1.75, 0.175, 14), fast: tier(3.5, 3.5, 3.5, 0.35, 28) },
+	},
+};
+
+const PRICE_SNAPSHOTS: ReadonlyMap<string, ProviderPriceSnapshot> = new Map(
+	[ANTHROPIC_PRICES, OPENAI_PRICES].map((snapshot) => [snapshot.providerId, snapshot]),
+);
+
+export function readDailyWorkProgressTokenUsagePriceSources(): Array<{
+	providerId: string;
+	displayName: string;
+	sourceUrl: string;
+}> {
+	return [...PRICE_SNAPSHOTS.values()].map(({ providerId, displayName, sourceUrl }) => ({
+		providerId,
+		displayName,
+		sourceUrl,
+	}));
+}
+
+export function readDailyWorkProgressTokenUsageProviderDisplayName(providerId: string): string {
+	return PRICE_SNAPSHOTS.get(providerId)?.displayName ?? providerId;
+}
+
+export interface DailyWorkProgressTokenUsagePricedQuantity {
+	providerId: string;
+	modelId: string;
+	speed: string;
+	inferenceGeo: string;
+	promptSizeClass: "up_to_100k" | "up_to_272k" | "over_272k";
+	uncachedInputTokens: number;
+	cacheWrite5mInputTokens: number;
+	cacheWrite1hInputTokens: number;
+	cacheWriteUnspecifiedInputTokens: number;
+	cacheReadInputTokens: number;
+	outputTokens: number;
+}
+
+/** 返回等效 API 费用（USD）；价目里没有这个模型或这一档时返回 null。 */
+export function estimateDailyWorkProgressTokenUsageCostUsd(
+	quantity: DailyWorkProgressTokenUsagePricedQuantity,
+): number | null {
+	const snapshot = PRICE_SNAPSHOTS.get(quantity.providerId);
+	if (!snapshot) return null;
+	let modelId = quantity.modelId;
+	let fast = quantity.speed === "fast";
+	if (modelId.endsWith("-fast")) {
+		modelId = modelId.slice(0, -5);
+		fast = true;
+	}
+	// 价目只收录标准档与快速档；ultrafast、flex 等其他档位标为未定价，不按标准档低估。
+	if (!fast && quantity.speed !== "standard") return null;
+	// 带日期后缀的快照 id（如 claude-haiku-4-5-20251001）与同一型号同价。
+	const price = snapshot.modelsById[modelId] ?? snapshot.modelsById[modelId.replace(/-\d{8}$/u, "")];
+	if (!price) return null;
+	const longPrompt =
+		snapshot.longPromptThreshold === "over_100k"
+			? quantity.promptSizeClass !== "up_to_100k"
+			: quantity.promptSizeClass === "over_272k";
+	// 有长 prompt 分档的型号，快速档也必须有对应分档，否则宁可标为未定价。
+	const selected = fast
+		? longPrompt && price.standardLongPrompt
+			? price.fastLongPrompt
+			: price.fast
+		: longPrompt
+			? (price.standardLongPrompt ?? price.standard)
+			: price.standard;
+	if (!selected) return null;
+	// Claude 4.6 及以后型号指定 US-only inference（inference_geo 非 global）时，全部 token 类别 1.1 倍。
+	const residencyMultiplier =
+		snapshot.providerId === "anthropic" && quantity.inferenceGeo !== "" && quantity.inferenceGeo !== "global"
+			? 1.1
+			: 1;
+	const dollars =
+		quantity.uncachedInputTokens * selected.input +
+		// 缺少写入时长细分的缓存写入按较短（较便宜）的一档估算。
+		(quantity.cacheWrite5mInputTokens + quantity.cacheWriteUnspecifiedInputTokens) * selected.shortCacheWrite +
+		quantity.cacheWrite1hInputTokens * selected.longCacheWrite +
+		quantity.cacheReadInputTokens * selected.cacheRead +
+		quantity.outputTokens * selected.output;
+	return (dollars / 1_000_000) * residencyMultiplier;
+}

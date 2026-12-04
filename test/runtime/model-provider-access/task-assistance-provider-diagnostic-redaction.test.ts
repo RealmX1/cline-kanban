@@ -145,7 +145,9 @@ it("真实 HTTP 非 JSON 响应不把正文或凭据写入 attempts、journal、
 			expectNoUpstreamEcho(value);
 		const safeReason = "模型服务返回了无法解析的 JSON 响应。";
 		expect(result.attempts[0]?.failureReason).toBe(safeReason);
-		expect(directRecovery.deepseek.lastFailure.reason).toBe(safeReason);
+		expect(Object.values(directRecovery)).toContainEqual(
+			expect.objectContaining({ lastFailure: expect.objectContaining({ reason: safeReason }) }),
+		);
 		expect(history.turns[0]?.executionFailureDiagnostic?.detail).toBe(safeReason);
 		await service.close();
 		service = createTaskLookupConversationService(dependencies);

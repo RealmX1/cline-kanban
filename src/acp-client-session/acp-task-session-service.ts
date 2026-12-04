@@ -11,6 +11,7 @@ import {
 	resolveAgentConversationSessionResumeAddressing,
 	type TaskConversationSessionSharingExecutionWorkingDirectory,
 } from "../core/agent-conversation-session-resume-addressing";
+import type { SessionSystemPromptSnapshot } from "../core/agent-system-prompt-contract";
 import {
 	preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot,
 	projectLegacyWorkPhaseGoalIntoExistingProgress,
@@ -21,6 +22,7 @@ import type {
 	RuntimeAgentNativeConversationSessionIdentity,
 	RuntimeAgentSessionReclamationOutcome,
 	RuntimeAgentWorkProgressEntry,
+	RuntimePriorAgentConversationResumption,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskConversationMode,
 	RuntimeTaskConversationSessionMetadata,
@@ -29,14 +31,38 @@ import type {
 	RuntimeTaskTurnCheckpoint,
 } from "../core/api-contract";
 import {
+	createPriorAgentConversationResumption,
+	isPriorAgentConversationResumptionRequested,
+	type ReclaimedTaskSessionDeliveryWakeCause,
+} from "../core/prior-agent-conversation-resumption";
+import {
+	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
+	type TaskPeerInstanceOwnershipTransferExecutionBlock,
+} from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import { redactSecretShapedSubstringsInCommandLineText } from "../diagnostics/process-command-line-text-truncation-and-secret-redaction";
+import { appendDiagnosticEventToRotatingJsonlJournal } from "../diagnostics/rotating-jsonl-diagnostic-event-journal";
+import { logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
+import {
+	findInheritedSessionSystemPrompt,
+	prepareSessionSystemPrompt,
+	renderSessionGeneratedSystemPromptGuidance,
+	renderSystemPromptTemplate,
+	type SystemPromptContext,
+	systemPromptHandedToHarness,
+} from "../prompts/agent-system-prompt-assembly";
+import { applyClaudeOrOmpSystemPromptOptions } from "../prompts/agent-system-prompt-launch";
+import {
+	combineAppendSystemPrompts,
 	renderTaskCollaborationSessionResponsibilityGuidance,
 	resolveHomeAgentAppendSystemPrompt,
 	resolveTaskSessionAppendSystemPrompt,
 } from "../prompts/append-system-prompt";
+import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
 import {
 	beginManagedTaskPromptDelivery,
 	settleManagedTaskPromptDeliveryWithoutBlocking,
 } from "../state/managed-task-prompt-delivery-coordinator";
+import { persistHandedToHarnessSystemPromptSnapshot } from "../state/workspace-state";
 import { buildKanbanTaskAgentSessionWorkUnitIdentityEnvironment } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
 import {
 	AcpClientConnectionRuntime,
@@ -93,14 +119,15 @@ export interface StartAcpTaskSessionRequest {
 	permissionMode: RuntimeTaskAgentPermissionMode;
 	startInPlanMode?: boolean;
 	// 卡片声明的会话模式快照（蓝图 §A.1）：每次建会话时盖章进 summary.taskConversationMode；
-	// 缺省不写字段 = operational。ACP 通道没有 system prompt 机制，exploratory 指令注入不经这里。
+	// 缺省不写字段 = operational。
 	taskConversationMode?: RuntimeTaskConversationMode;
 	// 「续跑既有对话、不重投 prompt」。通道切换后重开会话走它：用户已在对话中途，重投一次原始
 	// prompt 等于凭空多一轮。置位时 prompt / images 一律被忽略（不落乐观 user 消息、不发 session/prompt），
 	// 会话内容改由 session/load 的历史重播补齐。
 	// **同时不重放 startInPlanMode**：omp 的 loadSession 会返回该会话当前的 modes，
 	// 重新按 plan 起步会把用户在对话中途已经切走的模式按回去。
-	resumePriorAgentConversationWithoutResendingPrompt?: boolean;
+	// 成因只在 runtime-api 层决定附带效果；本服务只看字段是否存在。
+	priorAgentConversationResumption?: RuntimePriorAgentConversationResumption;
 	taskConversationSessionContextForkSourceNativeSessionId?: string;
 	revalidateTaskConversationSessionMainContextForkSource?: () => Promise<void>;
 	revalidateExistingMainSessionHandoverTargetBeforeLaunch?: () => Promise<void>;
@@ -139,15 +166,24 @@ interface AcpPromptTurnAwaitingProtocolEvidence {
 	attemptedAtMs: number;
 	originalSubmittedPromptText: string;
 	owningCommandExecutionId?: string;
+	protocolRequestStarted: boolean;
 	accepted: boolean;
 	cancellationRequested: boolean;
 	confirmationTimeout: ReturnType<typeof setTimeout> | null;
 	onPromptAcceptanceSettledCallbacks: ((accepted: boolean) => void)[];
+	startupGuidanceSnapshot?: SessionSystemPromptSnapshot;
 	acceptanceOutcomeReported: boolean;
 }
 
 export class AcpTaskSessionService {
 	private readonly connectionsWithStartupGuidanceAlreadyAccepted = new WeakSet<AcpTaskConnection>();
+	private readonly pendingStartupGuidanceByConnection = new WeakMap<
+		AcpTaskConnection,
+		{
+			context: SystemPromptContext;
+			commitRelations: (() => void) | null | undefined;
+		}
+	>();
 	private readonly inFlightPromptCancellationNotificationCountByConnection = new WeakMap<AcpTaskConnection, number>();
 	private readonly promptTurnAwaitingProtocolEvidenceByTaskId = new Map<
 		string,
@@ -156,6 +192,22 @@ export class AcpTaskSessionService {
 	private userPromptSubmittedListener: ((taskId: string, text: string) => void) | null = null;
 	setUserPromptSubmittedListener(listener: (taskId: string, text: string) => void): void {
 		this.userPromptSubmittedListener = listener;
+	}
+	// 跨实例认领的执行围栏（同步读）：与终端会话 manager 同一份登记，由 runtime server 注入；缺省不围栏。
+	private readTaskExecutionFence: (workspaceTaskId: string) => TaskPeerInstanceOwnershipTransferExecutionBlock | null =
+		() => null;
+	setTaskExecutionFenceReader(
+		reader: (workspaceTaskId: string) => TaskPeerInstanceOwnershipTransferExecutionBlock | null,
+	): void {
+		this.readTaskExecutionFence = reader;
+	}
+	private assertTaskSessionAdmittedUnderExecutionFence(taskId: string, workspaceTaskId?: string | null): void {
+		const fence = this.readTaskExecutionFence(
+			workspaceTaskId ??
+				this.registry.getEntry(taskId)?.summary.taskConversationSessionMetadata?.workspaceTaskId ??
+				taskId,
+		);
+		if (fence) throw new TaskExecutionBlockedByPeerInstanceOwnershipTransferError(fence);
 	}
 	private readonly registry = new AcpTaskSessionRegistry();
 	private readonly connectionRuntime: StructuredAgentConversationConnectionRuntime;
@@ -270,6 +322,7 @@ export class AcpTaskSessionService {
 				if (!context) {
 					return;
 				}
+				this.recordAbnormalSelfExitDiagnosticEvidence(taskId, context, detail);
 				this.registry.emitSummary(
 					applyAcpConnectionClosed(context, {
 						exitCode: detail.exitCode,
@@ -341,6 +394,11 @@ export class AcpTaskSessionService {
 	}
 
 	async startTaskSession(request: StartAcpTaskSessionRequest): Promise<RuntimeTaskSessionSummary> {
+		// 进程启动的最底层闸，与终端侧 admitTaskProcessLaunch 对位：回收后重新拉起、待答问题答复前的恢复都经过这里。
+		this.assertTaskSessionAdmittedUnderExecutionFence(
+			request.taskId,
+			request.workspaceTaskId ?? request.taskConversationSessionMetadata?.workspaceTaskId,
+		);
 		const entry = this.registry.ensureEntry(request.taskId, request.agentId);
 		if (this.connectionRuntime.getConnection(request.taskId)) return cloneAcpSummary(entry.summary);
 		this.latestStartRequestByTaskId.set(request.taskId, {
@@ -351,7 +409,8 @@ export class AcpTaskSessionService {
 		const startedAt = now();
 		const runtimeSessionIncarnationId = randomUUID();
 		const persistedProgressSummary = request.persistedTaskSessionSummaryForProgressRestoration;
-		const shouldResumeWithoutResendingPrompt = Boolean(request.resumePriorAgentConversationWithoutResendingPrompt);
+		const priorSummary = entry.summary.sessionSystemPromptSnapshot ? entry.summary : persistedProgressSummary;
+		const shouldResumeWithoutResendingPrompt = isPriorAgentConversationResumptionRequested(request);
 		const isForkingMainContext =
 			!shouldResumeWithoutResendingPrompt &&
 			Boolean(request.taskConversationSessionContextForkSourceNativeSessionId);
@@ -414,6 +473,7 @@ export class AcpTaskSessionService {
 				reviewReason: reviewReasonWhileConnectionIsBeingEstablished,
 				startedAt,
 				runtimeSessionIncarnationId,
+				sessionSystemPromptSnapshot: null,
 				exitCode: null,
 				warningMessage: null,
 				// 会话模式盖章：每次建会话（含续跑重开 / 回收后重建）都从启动请求快照一次；缺省不物化。
@@ -430,7 +490,8 @@ export class AcpTaskSessionService {
 				launchAgentId: request.agentId,
 				observedAgentNativeConversationSessionIdentity:
 					request.observedAgentNativeConversationSessionIdentity ??
-					entry.summary.agentNativeConversationSessionIdentity,
+					entry.summary.agentNativeConversationSessionIdentity ??
+					persistedProgressSummary?.agentNativeConversationSessionIdentity,
 				taskConversationSessionsSharingExecutionWorkingDirectory:
 					request.taskConversationSessionsSharingExecutionWorkingDirectory ?? [],
 			});
@@ -442,28 +503,81 @@ export class AcpTaskSessionService {
 					}),
 				);
 			}
+			const workspaceId = this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId;
+			const workspaceTaskId =
+				request.workspaceTaskId ?? entry.summary.taskConversationSessionMetadata?.workspaceTaskId;
+			const observedNativeSessionId =
+				resumeAddressing.kind === "addressed_by_observed_agent_native_session_id"
+					? resumeAddressing.taskAgentSessionInitialization.sourceSessionId
+					: undefined;
+			const inheritsHistory = shouldResumeWithoutResendingPrompt || isForkingMainContext;
+			// 看板 ACP 只注册了 OMP，独立的 Codex 协议对照环境沿用原启动入口。
+			const resolvedSystemPromptContext =
+				request.agentId === "omp"
+					? await resolveSessionSystemPromptContext({
+							taskId: request.taskId,
+							agentId: request.agentId,
+							cwd: request.cwd,
+							taskConversationSessionMetadata: entry.summary.taskConversationSessionMetadata,
+							workspaceId,
+							taskConversationMode: request.taskConversationMode,
+							launchResumesRecordedNativeConversation: observedNativeSessionId !== undefined,
+							launchStartsFreshConversation: !inheritsHistory,
+						})
+					: null;
+			const inheritedSnapshot =
+				inheritsHistory && resolvedSystemPromptContext
+					? await findInheritedSessionSystemPrompt({
+							harness: "omp",
+							workspaceId,
+							workspaceTaskId,
+							ownSummary: priorSummary,
+							sourceNativeSessionId: isForkingMainContext
+								? request.taskConversationSessionContextForkSourceNativeSessionId
+								: observedNativeSessionId,
+						})
+					: null;
+			const systemPrompt = resolvedSystemPromptContext
+				? await prepareSessionSystemPrompt(resolvedSystemPromptContext.context, {
+						inheritsHistory,
+						inheritedSnapshot,
+					})
+				: null;
+			const systemPromptArguments: string[] = [];
+			const usesNativeAppend =
+				systemPrompt !== null &&
+				(await applyClaudeOrOmpSystemPromptOptions("omp", systemPromptArguments, systemPrompt, {
+					cwd: request.cwd,
+					environment: process.env,
+				}));
+			if (!usesNativeAppend && systemPrompt?.guidance && systemPrompt.snapshot)
+				systemPrompt.snapshot.append = {
+					status: "awaiting_user_prompt",
+					source: "ACP 首条用户请求",
+					text: systemPrompt.guidance,
+				};
+			const isCurrentLaunch = () =>
+				this.registry.getEntry(request.taskId) === entry &&
+				entry.summary.runtimeSessionIncarnationId === runtimeSessionIncarnationId;
+			if (!isCurrentLaunch()) return this.getSummary(request.taskId) ?? cloneAcpSummary(entry.summary);
 			const connection = await this.connectionRuntime.startTaskConnection({
 				beforeAgentProcessLaunch: request.beforeAgentProcessLaunch
 					? async () => await request.beforeAgentProcessLaunch?.(processLaunchSummary)
 					: undefined,
 				revalidateExistingMainSessionHandoverTargetBeforeLaunch:
 					request.revalidateExistingMainSessionHandoverTargetBeforeLaunch,
-				isRuntimeSessionIncarnationCurrent: () =>
-					this.registry.getEntry(request.taskId) === entry &&
-					entry.summary.runtimeSessionIncarnationId === runtimeSessionIncarnationId,
+				isRuntimeSessionIncarnationCurrent: isCurrentLaunch,
 				taskId: request.taskId,
 				runtimeSessionIncarnationId,
 				agentId: request.agentId,
 				cwd: request.cwd,
 				permissionMode: request.permissionMode,
-				observedAgentNativeSessionId:
-					resumeAddressing.kind === "addressed_by_observed_agent_native_session_id"
-						? resumeAddressing.taskAgentSessionInitialization.sourceSessionId
-						: undefined,
+				systemPromptArguments,
+				observedAgentNativeSessionId: observedNativeSessionId,
 				// 续跑重开一律不重放 plan 起步（理由见 StartAcpTaskSessionRequest 的字段注释）。
 				modelId: shouldResumeWithoutResendingPrompt ? undefined : request.modelId,
 				startInPlanMode: shouldResumeWithoutResendingPrompt ? false : request.startInPlanMode,
-				resumePriorAgentConversationWithoutResendingPrompt: shouldResumeWithoutResendingPrompt,
+				priorAgentConversationResumption: request.priorAgentConversationResumption,
 				taskConversationSessionContextForkSourceNativeSessionId: isForkingMainContext
 					? request.taskConversationSessionContextForkSourceNativeSessionId
 					: undefined,
@@ -482,12 +596,15 @@ export class AcpTaskSessionService {
 						})
 					: undefined,
 			});
-			if (
-				this.registry.getEntry(request.taskId) !== entry ||
-				entry.summary.runtimeSessionIncarnationId !== runtimeSessionIncarnationId
-			) {
+			if (!isCurrentLaunch()) {
 				connection.close();
 				return this.getSummary(request.taskId) ?? cloneAcpSummary(entry.summary);
+			}
+
+			if (resolvedSystemPromptContext && systemPrompt?.snapshot) {
+				if (!usesNativeAppend) this.pendingStartupGuidanceByConnection.set(connection, resolvedSystemPromptContext);
+				else if (systemPrompt.guidance && systemPrompt.snapshot.append.text === systemPrompt.guidance)
+					resolvedSystemPromptContext.commitRelations?.();
 			}
 
 			this.emitSummary(
@@ -503,6 +620,7 @@ export class AcpTaskSessionService {
 					// 新活体：ACP 侧的活体就是这个刚 spawn 出来的子进程 + 握手完成的连接。回收调度器据此
 					// 判断「已落盘的期限说的还是不是同一个活体」，重连出来的新会话不会被陈旧期限误杀。
 					runtimeSessionIncarnationId,
+					sessionSystemPromptSnapshot: systemPrompt?.snapshot ?? null,
 					agentNativeConversationSessionIdentity: {
 						sourceAgentId: request.agentId,
 						nativeSessionId: connection.sessionId,
@@ -591,6 +709,8 @@ export class AcpTaskSessionService {
 		onPromptSubmissionNotStarted?: (reason: "connection_unavailable" | "request_busy") => void,
 		owningCommandExecutionId?: string,
 	): Promise<RuntimeTaskSessionSummary | null> {
+		// 输入侧的最底层闸：在登记任何提交之前拒绝，入口层会先给出更易懂的说明。
+		this.assertTaskSessionAdmittedUnderExecutionFence(taskId);
 		const entry = this.registry.getEntry(taskId);
 		const connection = this.connectionRuntime.getConnection(taskId);
 		if (!entry || !connection) {
@@ -688,7 +808,11 @@ export class AcpTaskSessionService {
 	// 新建连接并按 summary 中的原生身份 session/load；不能为一次答复凭空创建新对话。
 	// prompt / images 清空：只重建连接，答案随后由调用方经 sendTaskSessionInput 投递。
 	// 没有账本条目、或没有可复用的启动参数时如实返回 false，绝不假装就绪。
-	async resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(taskId: string): Promise<boolean> {
+	async resumeReclaimedTaskSessionForPendingUserDecisionAnswerDelivery(
+		taskId: string,
+		wakeCause: ReclaimedTaskSessionDeliveryWakeCause = "pending_user_decision_answer_delivery_wake",
+		beforeAgentProcessLaunch?: StartAcpTaskSessionRequest["beforeAgentProcessLaunch"],
+	): Promise<boolean> {
 		if (!this.registry.getEntry(taskId)) {
 			return false;
 		}
@@ -703,9 +827,10 @@ export class AcpTaskSessionService {
 			...latestStartRequest,
 			prompt: "",
 			images: undefined,
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: createPriorAgentConversationResumption(wakeCause),
 			observedAgentNativeConversationSessionIdentity:
 				this.getSummary(taskId)?.agentNativeConversationSessionIdentity,
+			beforeAgentProcessLaunch,
 		});
 		return this.connectionRuntime.getConnection(taskId) !== null;
 	}
@@ -1001,6 +1126,7 @@ export class AcpTaskSessionService {
 			attemptedAtMs: now(),
 			originalSubmittedPromptText,
 			owningCommandExecutionId,
+			protocolRequestStarted: false,
 			accepted: false,
 			cancellationRequested: false,
 			confirmationTimeout: null,
@@ -1070,27 +1196,55 @@ export class AcpTaskSessionService {
 					),
 				);
 			}
-			let blocksForProtocolRequest = promptBlocks;
-			if (!this.connectionsWithStartupGuidanceAlreadyAccepted.has(connection)) {
+			let startupGuidance: string | null = null;
+			const pendingStartup = this.pendingStartupGuidanceByConnection.get(connection);
+			const snapshot = entry.summary.sessionSystemPromptSnapshot;
+			if (pendingStartup && snapshot) {
+				// 角色可在连接建立后、首个真实请求前更新。模板与额外追加仍取启动时的配置。
+				const context = {
+					...pendingStartup.context,
+					taskConversationSessionMetadata: entry.summary.taskConversationSessionMetadata,
+				};
+				const kanbanGuidance =
+					snapshot.guidanceTemplate === null
+						? null
+						: renderSystemPromptTemplate(snapshot.guidanceTemplate, context);
+				const generatedGuidance = renderSessionGeneratedSystemPromptGuidance(context);
+				startupGuidance = combineAppendSystemPrompts(
+					kanbanGuidance,
+					...generatedGuidance.map(({ text }) => text),
+					snapshot.extraAppend,
+				);
+				if (startupGuidance) {
+					pending.startupGuidanceSnapshot = {
+						...snapshot,
+						kanbanGuidance,
+						generatedGuidance,
+						append: systemPromptHandedToHarness("ACP 首条用户请求", startupGuidance),
+					};
+				}
+			} else if (
+				connection.agentId !== "omp" &&
+				!this.connectionsWithStartupGuidanceAlreadyAccepted.has(connection)
+			) {
 				const workspaceTaskId = entry.summary.taskConversationSessionMetadata?.workspaceTaskId ?? taskId;
-				const startupGuidance = [
+				startupGuidance = combineAppendSystemPrompts(
 					resolveTaskSessionAppendSystemPrompt(workspaceTaskId, entry.summary.workspacePath ?? "") ??
 						resolveHomeAgentAppendSystemPrompt(taskId),
 					entry.summary.taskConversationSessionMetadata?.taskConversationSessionRole === "task_collaborator"
 						? renderTaskCollaborationSessionResponsibilityGuidance(workspaceTaskId, taskId)
 						: null,
-				]
-					.filter(Boolean)
-					.join("\n\n");
-				// ACP 没有 system prompt；每次连接的首个真实请求携带指导，显示和幂等仍用用户原文。
-				if (startupGuidance) {
-					const [firstBlock, ...remainingBlocks] = promptBlocks;
-					blocksForProtocolRequest =
-						firstBlock?.type === "text"
-							? [{ ...firstBlock, text: `${startupGuidance}\n\n${firstBlock.text}` }, ...remainingBlocks]
-							: [{ type: "text", text: startupGuidance }, ...promptBlocks];
-				}
+				);
 			}
+			let blocksForProtocolRequest = promptBlocks;
+			if (startupGuidance) {
+				const [firstBlock, ...remainingBlocks] = promptBlocks;
+				blocksForProtocolRequest =
+					firstBlock?.type === "text"
+						? [{ ...firstBlock, text: `${startupGuidance}\n\n${firstBlock.text}` }, ...remainingBlocks]
+						: [{ type: "text", text: startupGuidance }, ...promptBlocks];
+			}
+			pending.protocolRequestStarted = true;
 			const response = await connection.prompt(blocksForProtocolRequest);
 			if (pending.cancellationRequested || !this.isPromptTurnStillCurrent(taskId, pending)) return;
 			this.confirmPromptAcceptedFromProtocolEvidence(taskId);
@@ -1132,6 +1286,7 @@ export class AcpTaskSessionService {
 		const pending = this.promptTurnAwaitingProtocolEvidenceByTaskId.get(taskId);
 		if (
 			!pending ||
+			!pending.protocolRequestStarted ||
 			pending.accepted ||
 			pending.cancellationRequested ||
 			!this.isPromptTurnStillCurrent(taskId, pending)
@@ -1139,6 +1294,11 @@ export class AcpTaskSessionService {
 			return;
 		pending.accepted = true;
 		this.connectionsWithStartupGuidanceAlreadyAccepted.add(pending.connection);
+		const startupGuidance = this.pendingStartupGuidanceByConnection.get(pending.connection);
+		this.pendingStartupGuidanceByConnection.delete(pending.connection);
+		const startupSnapshot = pending.startupGuidanceSnapshot;
+		if (startupSnapshot) startupGuidance?.commitRelations?.();
+
 		if (pending.confirmationTimeout) clearTimeout(pending.confirmationTimeout);
 		pending.confirmationTimeout = null;
 		const confirmedAtMs = now();
@@ -1149,6 +1309,7 @@ export class AcpTaskSessionService {
 					pid: pending.connection.pid,
 					agentId: pending.connection.agentId,
 				}),
+				...(startupSnapshot ? { sessionSystemPromptSnapshot: startupSnapshot } : {}),
 				reviewReason: null,
 				agentCurrentWorkPhaseGoalInvalidatedAt: confirmedAtMs,
 				...(pending.entry.summary.taskConversationSessionMetadata
@@ -1180,6 +1341,14 @@ export class AcpTaskSessionService {
 				},
 			}),
 		);
+		const workspaceId = this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId;
+		if (workspaceId && startupSnapshot) {
+			void persistHandedToHarnessSystemPromptSnapshot(workspaceId, pending.entry.summary).catch((error: unknown) =>
+				logTuiFreezeWarning(
+					`ACP 启动提示词证据持久化失败 taskId=${taskId}：${redactSecretShapedSubstringsInCommandLineText(String(error))}`,
+				),
+			);
+		}
 		this.reportPromptAcceptanceOutcome(pending, true);
 		this.userPromptSubmittedListener?.(taskId, pending.originalSubmittedPromptText);
 	}
@@ -1267,6 +1436,34 @@ export class AcpTaskSessionService {
 			pid: null,
 			reviewReason: "error",
 			warningMessage: message,
+		});
+	}
+
+	// ACP 子进程自己退出（非零退出码或被信号杀死）时，把 stderr 尾部写进与 PTY 会话同一个 journal 通道。
+	// 此前它只作为 system 消息追加进内存里的聊天记录，runtime 一重启就没了。
+	private recordAbnormalSelfExitDiagnosticEvidence(
+		taskId: string,
+		context: AcpSessionUpdateContext,
+		detail: AcpConnectionClosedDetail,
+	): void {
+		if (detail.exitCode === 0 && detail.terminationSignal === null) return;
+		const summary = context.entry.summary;
+		appendDiagnosticEventToRotatingJsonlJournal("task-session-abnormal-exit", {
+			taskId,
+			agentId: context.agentId,
+			sessionTransport: "acp_stdio_subprocess",
+			workspaceId: this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment?.workspaceId ?? null,
+			workspacePath: summary.workspacePath ?? null,
+			runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+			agentNativeConversationSessionIdentity: summary.agentNativeConversationSessionIdentity
+				? { ...summary.agentNativeConversationSessionIdentity }
+				: null,
+			pid: context.pid ?? null,
+			exitCode: detail.exitCode,
+			signal: detail.terminationSignal,
+			stderrTailText: detail.stderrDiagnostics.trim()
+				? redactSecretShapedSubstringsInCommandLineText(detail.stderrDiagnostics.slice(-16_000))
+				: null,
 		});
 	}
 

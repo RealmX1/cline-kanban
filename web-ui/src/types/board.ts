@@ -15,24 +15,17 @@ import type {
 	RuntimeTaskCommitIntegrationTrackingStatus,
 	RuntimeTaskConversationMode,
 	RuntimeTaskImage,
+	RuntimeTaskPeerInstanceOwnershipTransfer,
 	RuntimeTaskRetainedCommittedLineChangeSummary,
 	RuntimeTaskStickerEntry,
 	RuntimeTaskTerminalAgentModelOverrideSettings,
+	RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind,
 	RuntimeTaskWorkspaceGitStatusObservationSource,
 	RuntimeTaskWorktreeMode,
 	TaskMainSessionHandoverRecord,
 } from "@/runtime/types";
 
 export type BoardColumnId = RuntimeBoardColumnId;
-
-/** 展示归属与真实 Stage 分开，Shelved 永远不进入持久看板。 */
-export type BoardDisplayGroupId = BoardColumnId | "shelved";
-export interface BoardDisplayGroup {
-	id: BoardDisplayGroupId;
-	title: string;
-	cards: BoardCard[];
-	originalStageByTaskId?: ReadonlyMap<string, BoardColumnId>;
-}
 
 export type TaskAutoReviewMode = RuntimeTaskAutoReviewMode;
 export type TaskImage = RuntimeTaskImage;
@@ -53,7 +46,35 @@ export type TaskCommentEntry = RuntimeTaskCommentEntry;
  * 这一刻才有意义，没必要常驻在 App 根节点）。**留空与省略是同一件事**——都表示「用描述自动推导标题」，
  * 处理方据此还会去异步取一个 AI 名字回填。
  */
+/**
+ * 在另一台已配对设备的项目里建卡时，编辑器交给所属实例的字段。所属实例自己分配任务号、解析有效设置。
+ * `fieldsNotTransferableToOwningInstance` 列出用户填了、但所属实例收不下的设置（图片、本机会话等），
+ * 调用方据此拒绝提交并说明，而不是悄悄丢掉。
+ */
+export interface NewTaskFieldsForOwningPeerKanbanInstanceCreation {
+	title: string;
+	taskDescription: string;
+	backlogTaskStartReadinessConditionsText: string;
+	prompt: string;
+	baseRef: string;
+	startInPlanMode: boolean;
+	taskAgentPermissionMode: RuntimeTaskAgentPermissionMode;
+	autoReviewEnabled: boolean;
+	autoReviewMode: RuntimeTaskAutoReviewMode;
+	agentId?: RuntimeAgentId;
+	modelId?: string;
+	worktreeMode: RuntimeTaskWorktreeMode;
+	fieldsNotTransferableToOwningInstance: string[];
+}
+
+// handleCreateTask 在只收集字段、不分配本机任务号时返回的占位值：任务号由所属实例分配。
+export const TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE = "task-id-to-be-assigned-by-owning-peer-instance";
+
 export interface TaskEditorSubmitOptions {
+	// 给了就只收集字段交给回调，不分配本机任务号、不改本页看板、不复位表单。
+	onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation?: (
+		fields: NewTaskFieldsForOwningPeerKanbanInstanceCreation,
+	) => void;
 	delegateNewTaskCardPersistenceToRuntimeCreationSubmission?: boolean;
 	onTaskPersistenceRequested?: (persistence: Promise<boolean>) => void;
 	targetWorkspaceIdOverride?: string;
@@ -123,6 +144,8 @@ export interface BoardCard {
 	taskClosureSummary?: TaskClosureRecord;
 	taskClosureOperationProgress?: TaskClosureOperationProgress;
 	taskShelvingState?: { isShelved: boolean; lastChangedAt: number };
+	// 跨实例认领的执行归属转移状态（runtime 拥有，整板保存改不动）。同样受 normalizeCard 白名单约束。
+	taskPeerInstanceOwnershipTransfer?: RuntimeTaskPeerInstanceOwnershipTransfer;
 	// 置顶时填的一句原因，可留空（留空时不写字段）。
 	taskPinboardPinReason?: string;
 	agentId?: RuntimeAgentId;
@@ -174,10 +197,17 @@ export interface ReviewTaskWorkspaceSnapshot {
 	// 任务从 base 分叉时的提交（fork-point）；未探测 / 计算失败 / inplace 无分叉为 null。
 	// 会随 base-branch-sync 吸收 base 而前移，故不是「任务最初创建自哪个 commit」。
 	baseCommit: string | null;
-	// 与 base 分支的双向分歧。ahead = 任务开工后落在当前 worktree 上的提交数。
+	// 与有效对比基准（effective baseRef）的双向分歧。ahead = 任务开工后落在当前 worktree 上的提交数。
 	commitsAheadOfBaseRef: number | null;
-	// behind = base 分支独有、任务尚未吸收的提交数；base 推进时增长，吸收后归零。
+	// behind = 有效 base 分支独有、任务尚未吸收的提交数；base 推进时增长，吸收后归零。
 	commitsBehindBaseRef: number | null;
+	// 实际用于计算 ahead/behind/已集成提交的有效对比基准（原 baseRef 合入默认分支后会自动升格为默认分支）。
+	effectiveBaseRef?: string;
+	// 卡片上声明的原始 baseRef。
+	declaredBaseRef?: string;
+	baseRefComparisonTargetKind?: RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind;
+	// 有效对比基准是否就是仓库默认分支；false 时卡片需显式展示非默认分支名。
+	isEffectiveBaseRefRepositoryDefaultBranch?: boolean;
 	// 新 runtime metadata 始终携带；optional 仅用于兼容旧 stream / 测试快照。
 	taskCommitsIntegratedIntoBaseRef?: number | null;
 	taskCommitIntegrationTrackingStatus?: RuntimeTaskCommitIntegrationTrackingStatus;

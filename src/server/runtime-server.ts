@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
+import type { Socket } from "node:net";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { TRPCError } from "@trpc/server";
 import { createHTTPHandler } from "@trpc/server/adapters/standalone";
@@ -10,6 +11,7 @@ import {
 	type AcpTaskSessionService,
 	createAcpTaskSessionService,
 } from "../acp-client-session/acp-task-session-service";
+import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
@@ -26,13 +28,22 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeUpdateStatusResponse,
 } from "../core/api-contract";
-import { resolveCreationStartupSettings } from "../core/creation-startup-settings";
 import {
 	decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
 	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
 } from "../core/kanban-cli-invocation-environment-actor-claims";
 import { resolveKanbanCommandParts } from "../core/kanban-command";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME } from "../core/kanban-web-ui-page-load-request-origin-nonce";
+import type { PeerKanbanInstanceAccessorPrincipal } from "../core/peer-kanban-instance-access-contract";
+import {
+	decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue,
+	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
+} from "../core/peer-kanban-instance-forwarded-request-origin-actor";
+import {
+	BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME,
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+	parsePeerKanbanInstanceQualifiedWorkspaceId,
+} from "../core/peer-kanban-instance-qualified-workspace-id";
 import { resolveHookReviewLifecyclePromptSubmissionOrdering } from "../core/recoverable-hook-review-lifecycle-event";
 import { ensureRuntimeBoundKanbanCliExecutable } from "../core/runtime-bound-kanban-cli-executable";
 import {
@@ -47,7 +58,10 @@ import type {
 	HostedAgentSessionDispositionForRuntimeShutdown,
 	RuntimeShutdownTrigger,
 } from "../core/runtime-shutdown-trigger";
-import { resolveSessionFacets } from "../core/session-activity";
+import {
+	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
+	resolveSessionFacets,
+} from "../core/session-activity";
 import {
 	projectConversationSessionMetadataForMainSessionBinding,
 	resolveMainTaskConversationSessionId,
@@ -68,6 +82,7 @@ import {
 } from "../deployment/post-deploy-verification-done-entry-gate";
 import { startVerificationExecutionRecoveryLifecycle } from "../deployment/verification-execution-recovery";
 import { startEventLoopDelayMonitor } from "../diagnostics/event-loop-delay-monitor";
+import { startExternallyAppendedDiagnosticLogRotation } from "../diagnostics/externally-appended-diagnostic-log-rotation";
 import { startKanbanRuntimeProcessSelfResourceSampleMonitor } from "../diagnostics/kanban-runtime-process-self-resource-sample-monitor";
 import { readPosixProcessResourceTable } from "../diagnostics/posix-process-table-with-resource-columns-reader";
 import { startProcessFileDescriptorWatermarkMonitor } from "../diagnostics/process-file-descriptor-watermark-monitor";
@@ -81,6 +96,7 @@ import { loadExplorationThreadGraphProjection } from "../exploration-thread-grap
 import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread-graph/exploration-thread-graph-session-refs";
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
+import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import {
 	activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture,
 	appendCommittedEventsIntoLedgerOfActiveKanbanRuntimeLiveCaptureAndWaitForCommit,
@@ -88,7 +104,16 @@ import {
 	runInterWorkUnitRelationLedgerClientOperationOfActiveKanbanRuntimeLiveCapture,
 } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
+import { recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
+import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
+import {
+	registerPeerKanbanInstanceIngressListenerReconciliation,
+	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+import { createPeerTaskClaimService } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
+import { createPeerTaskReleaseService } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import {
 	checkRateLimit,
 	clearRateLimit,
@@ -130,6 +155,7 @@ import {
 	probeHookReviewLifecycleWorkspaceSnapshotCommitReadiness,
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
+import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
 import {
 	readTaskClosureOperation,
@@ -142,9 +168,11 @@ import { createTaskClosureRecoveryMonitor } from "../task-closure/task-closure-r
 import { observeOwnerSessionInterruptBeforeOwnedCommandExecutionTerminalInterrupt } from "../task-command-execution/task-command-execution-owner-session-interrupt-port";
 import { createTaskCommandExecutionService } from "../task-command-execution/task-command-execution-service";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { resolveWebTaskCreationSettings } from "../task-editor-creation/resolve-web-task-creation-settings";
 import { createTaskEditorCreationSubmissionService } from "../task-editor-creation/task-editor-creation-submission-service";
 import { recordTaskEditorCreationExplicitStop } from "../task-editor-creation/task-editor-creation-submission-store";
 import { handleTaskFileDownloadHttpRequest } from "../task-file-downloads/task-file-download-http-handler";
+import { closeDefaultTaskIncidentEventArchive } from "../task-incident-event-archive/task-incident-event-archive";
 import { collectTaskIndexingMaterials } from "../task-indexing-support/collect-task-indexing-materials";
 import { readTaskSessionIntentMaterial } from "../task-indexing-support/read-task-session-intent-material";
 import { executeTaskAnalysisApi } from "../task-indexing-support/task-analysis-api-executor";
@@ -153,10 +181,6 @@ import { createTaskLookupConversationService } from "../task-indexing-support/ta
 import { buildTaskLookupCurrentContextMetadata } from "../task-indexing-support/task-lookup-progressive-context";
 import { TaskVisualizationArtifactService } from "../task-visualization-artifacts/task-visualization-artifact-service";
 import { handleTaskVisualizationContentHttpRequest } from "../task-visualization-artifacts/task-visualization-content-http-handler";
-import {
-	readCreationAgentDefaultModel,
-	readCreationAgentDefaultModelWithoutBlockingBacklogCard,
-} from "../terminal/creation-agent-default-model";
 import type { TerminalSessionManager } from "../terminal/session-manager";
 import { createTerminalWebSocketBridge } from "../terminal/ws-server";
 import { type RuntimeTrpcContext, type RuntimeTrpcWorkspaceScope, runtimeAppRouter } from "../trpc/app-router";
@@ -198,6 +222,12 @@ import {
 	reconcileOwnedCommandResultPromptDelivery,
 } from "./owned-command-result-prompt-delivery";
 import {
+	createPeerKanbanInstanceIngressServerManager,
+	type PeerKanbanInstanceIngressServerManager,
+} from "./peer-kanban-instance-ingress-server";
+import { forwardTerminalWebSocketUpgradeToOwningPeerKanbanInstance } from "./peer-kanban-instance-terminal-websocket-forwarder";
+import { forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified } from "./peer-kanban-instance-trpc-request-forwarder";
+import {
 	startStalePendingTaskMessageInjectionSweepsForRuntimeLifetime,
 	sweepStalePendingTaskMessageInjectionsForAllWorkspaces,
 } from "./pending-task-message-injection-startup-sweep";
@@ -214,6 +244,7 @@ import {
 } from "./task-resource-usage-attribution-root-enumeration";
 import { createLiveTaskResourceUsageSnapshotPublisher } from "./task-resource-usage-live-snapshot-publication";
 import { createTransportAwareAgentSessionReclamationExecutor } from "./transport-aware-agent-session-reclamation";
+import { createTrpcInternalServerErrorDiagnosticLogger } from "./trpc-internal-server-error-diagnostic-logging";
 import type { WorkspaceRegistry } from "./workspace-registry";
 
 interface DisposeTrackedWorkspaceResult {
@@ -390,6 +421,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				workspaceScope: null,
 			};
 		}
+		// 带实例限定的项目 ID 属于别的实例：绝不进入本机 scope 解析（以 workspaceId 拼路径的断言会抛错），
+		// 也不会被当成同名的本机项目。走到这里说明请求没有被聚合转发接走，按未知项目处理。
+		if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(requestedWorkspaceId)) {
+			return { requestedWorkspaceId, workspaceScope: null };
+		}
 		const requestedWorkspaceContext = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(requestedWorkspaceId);
 		if (!requestedWorkspaceContext) {
 			return {
@@ -421,6 +457,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		),
 		collect: createDailyWorkProgressStatisticsCollector(),
 		onUpdated: (revision) => deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(revision),
+		onTokenUsageUpdated: (tokenUsageRevision) =>
+			deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(tokenUsageRevision, ["token_usage"]),
 		warn: deps.warn,
 	});
 	const taskVisualizationArtifactApi = new TaskVisualizationArtifactService({
@@ -501,10 +539,20 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const getScopedAcpTaskSessionService = async (scope: RuntimeTrpcWorkspaceScope): Promise<AcpTaskSessionService> => {
 		let service = acpTaskSessionServiceByWorkspaceId.get(scope.workspaceId);
 		if (!service) {
+			const taskExecutionFenceRegistry = await ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard(
+				scope.workspaceId,
+				() => loadWorkspaceBoardById(scope.workspaceId),
+			);
+			// 跨 await 之后再查一次：并发请求可能已经建好了。
+			service = acpTaskSessionServiceByWorkspaceId.get(scope.workspaceId);
+			if (service) return service;
 			service = createAcpTaskSessionService({
 				workspaceId: scope.workspaceId,
 				workspaceRepositoryPath: scope.workspacePath,
 			});
+			service.setTaskExecutionFenceReader((workspaceTaskId) =>
+				taskExecutionFenceRegistry.readTaskExecutionFence(workspaceTaskId),
+			);
 			service.setUserPromptSubmittedListener((taskId, text) => {
 				const summary = service?.getSummary(taskId);
 				if (summary)
@@ -599,9 +647,22 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			deps.workspaceRegistry
 				.getTerminalManagerForWorkspace(workspaceId)
 				?.hasPendingProgrammaticTaskChatInputDelivery(taskId) ?? false,
+		findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt: (workspaceId, taskId, input) =>
+			deps.workspaceRegistry
+				.getTerminalManagerForWorkspace(workspaceId)
+				?.findHumanNativeInputAlreadyDeliveringQueuedProgrammaticPrompt(taskId, input) ?? null,
 		resolveWorkspaceScope: (workspaceId) => {
 			const workspacePath = deps.workspaceRegistry.getWorkspacePathById(workspaceId);
 			return workspacePath === null ? null : { workspaceId, workspacePath };
+		},
+		wakeInactivityReclaimedTaskSessionForQueuedProgrammaticDelivery: async (scope, taskId) =>
+			await runtimeApi.wakeInactivityReclaimedTaskSessionForProgrammaticMessageDelivery(scope, taskId),
+		isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch: async (workspaceId, summary) => {
+			const hostTaskId = summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId;
+			const card = (await loadWorkspaceBoardById(workspaceId)).columns
+				.flatMap((column) => column.cards)
+				.find((candidate) => candidate.id === hostTaskId);
+			return card !== undefined && isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(card, summary);
 		},
 		sendThroughTaskChatTransports: async (
 			scope,
@@ -1484,7 +1545,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					codexReasoningEffortOverride: originatingSessionLaunchSettings
 						? originatingSessionLaunchSettings.codexReasoningEffortOverride
 						: card.codexReasoningEffortOverride,
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
 				});
 				summary = restored.summary;
 				if (
@@ -1598,11 +1659,90 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskCommandExecutionApi.handleOwnerSessionInterrupt,
 		);
 
+	// 跨实例认领：所属实例侧的迁出服务与来访实例侧的认领作业。两者都在 runtime 启动监听后恢复未结束的记录。
+	const peerTaskReleaseApi = createPeerTaskReleaseService({
+		listTaskSessionSummariesLiveInRuntimeProcessMemory: listProjectRuntimeSessionSummaries,
+		stopTaskConversationSession: async (scope, taskConversationSessionId) => {
+			// 等进程确实退出（托管会话同样经这条路径），再由迁出服务按进程代次复核。
+			const hadLiveProcessInThisRuntime = listProjectRuntimeSessionSummaries(scope.workspaceId).some(
+				(summary) => summary.taskId === taskConversationSessionId && summary.pid !== null,
+			);
+			const stopped = await runtimeApi.stopTaskSession(scope, {
+				taskId: taskConversationSessionId,
+				confirmProcessExit: true,
+			});
+			if (stopped.ok) return { error: null };
+			if (stopped.error) return { error: stopped.error };
+			// ok:false 不一定带 error：本 runtime 里有这条会话的进程、却没拿到退出证据，按失败处理，冻结不能继续。
+			// 本 runtime 里根本没有它的进程（从没启动过、早已退出）时没有可停的东西；别处（另一个 runtime、
+			// 还没接回的托管会话）的进程由迁出服务按持久化摘要里的 pid 逐个复核退出。
+			if (hadLiveProcessInThisRuntime) return { error: "没能确认会话进程已经退出。" };
+			return { error: null };
+		},
+		resolveWorkspacePathById: async (workspaceId) =>
+			(await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId))?.repoPath ?? null,
+		readQueuedTaskPromptDeliveryStatesBySessionId: async (workspaceId) =>
+			(await readWorkspaceQueuedTaskPromptDeliverySnapshot(workspaceId)).entriesByTaskId,
+		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
+			deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath),
+		warn: deps.warn,
+		// 冻结时取主会话的计划正文与最后一条回复，认领方的主会话 fallback 成全新会话时交给新会话。
+		collectTaskMainSessionHandoverMaterial,
+		// 冻结时随材料带上来源卡的一度关系邻域（只读快照）。
+		readSourceTaskRelationNeighborhood: async (task) =>
+			await createWorkUnitRelationReadApi({
+				readRecordedInterWorkUnitRelationProjection:
+					readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
+				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+				readLatestNotificationSummaryTextOfTaskCard:
+					readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
+				readKanbanInstanceIdentitiesForRelationPresentation,
+			}).getRelationNeighborhoodSummary({
+				workUnit: {
+					workUnitSelectorKind: "kanban_board_card_by_qualified_reference",
+					kanbanBoardCard: { workUnitType: "kanban_board_card", ...task },
+				},
+			}),
+	});
+	const workUnitRelationAssertionWriteApi = createWorkUnitRelationAssertionWriteApi({
+		readRecordedInterWorkUnitRelationProjection:
+			readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
+		runInterWorkUnitRelationLedgerClientOperation:
+			runInterWorkUnitRelationLedgerClientOperationOfActiveKanbanRuntimeLiveCapture,
+		getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+	});
+	const peerTaskClaimApi = createPeerTaskClaimService({
+		broadcastRuntimeWorkspaceStateUpdated: (workspaceId, workspacePath) =>
+			deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated(workspaceId, workspacePath),
+		warn: deps.warn,
+		// 认领来的卡在激活前一直被围栏，本机不可能有它的活进程；内存里若已有同号的空条目（例如打开过卡片详情），
+		// 用导入的摘要覆盖，否则下次整体落盘会把导入的会话冲掉。仍有活进程的条目保留不动。
+		hydrateImportedTaskSessionSummaries: async (workspaceId, workspacePath, sessions) => {
+			const manager = await deps.ensureTerminalManagerForWorkspace(workspaceId, workspacePath);
+			manager.hydrateFromRecord(
+				Object.fromEntries(
+					Object.entries(sessions).filter(([taskId]) => {
+						const existing = manager.getSummary(taskId);
+						return !existing || existing.pid === null;
+					}),
+				),
+			);
+		},
+		// findings 只能经 exploratory-api 的写点写入（第七个写点：跨实例认领导入）。
+		importExploratoryFindingsFromPeerInstanceClaim: (workspaceId, input) =>
+			exploratoryApi.importFindingsFromPeerInstanceClaim(workspaceId, input),
+		// 来源上已生效、两端都认领到本机的断言型关系经认领导入写入方路径（确认矩阵 M29）重建。
+		importSourceEffectiveReferenceRelationAtPeerTaskClaim: (input) =>
+			workUnitRelationAssertionWriteApi.importSourceEffectiveReferenceRelationAtPeerTaskClaim(input),
+	});
 	const taskMainSessionHandoverApi = createTaskMainSessionHandoverCoordinator({
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,
 		getTerminalManager: getScopedTerminalManager,
+		hasConfirmedTurnCompletion: (input) =>
+			recoverableHookReviewLifecycleEventDeliveries.hasConfirmedTurnCompletion(input),
 		loadScopedRuntimeConfig: deps.workspaceRegistry.loadScopedRuntimeConfig,
-		startTaskSession: (scope, input) => runtimeApi.startTaskSession(scope, input),
+		startTaskSession: (scope, input, context) =>
+			runtimeApi.startTaskSession(scope, input, undefined, undefined, context),
 		sendTaskChatMessage: (scope, input, evidence) => runtimeApi.sendTaskChatMessage(scope, input, evidence),
 		serializer: taskCardActionPerTaskCommandSerializer,
 		runCommand: deps.runCommand,
@@ -1615,13 +1755,6 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		findSession: findRuntimeSessionSummary,
 		listSessions: listProjectRuntimeSessionSummaries,
 		broadcastState: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
-	});
-	const workUnitRelationAssertionWriteApi = createWorkUnitRelationAssertionWriteApi({
-		readRecordedInterWorkUnitRelationProjection:
-			readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
-		runInterWorkUnitRelationLedgerClientOperation:
-			runInterWorkUnitRelationLedgerClientOperationOfActiveKanbanRuntimeLiveCapture,
-		getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 	});
 	const taskIndexingSupportApi = createTaskIndexingSupportRuntimeService({
 		listLiveSessionSummaries: listProjectRuntimeSessionSummaries,
@@ -1736,36 +1869,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		onStatusChanged: () => {
 			void deps.runtimeStateHub.broadcastRuntimeProjectsUpdated(null);
 		},
-		resolveCreationSettings: async (scope, card) => {
-			const config = await deps.workspaceRegistry.loadScopedRuntimeConfig(scope);
-			const agentId = card.agentId ?? config.selectedAgentId;
-			const defaults = await readCreationAgentDefaultModelWithoutBlockingBacklogCard(
-				() =>
-					readCreationAgentDefaultModel(
-						agentId,
-						scope.workspacePath,
-						card.terminalAgentModelOverrideSettings?.agentId === agentId
-							? card.terminalAgentModelOverrideSettings.modelId
-							: undefined,
-					),
-				{
-					taskAgentSessionInitialization: card.taskAgentSessionInitialization,
-				},
-			);
-			return resolveCreationStartupSettings({
-				agentId,
-				agentSelectionSource: card.agentId ? "explicit_request" : "workspace_config_default",
-				startInPlanMode: card.startInPlanMode ?? config.newTaskStartInPlanModeByDefault,
-				taskAgentPermissionMode: card.taskAgentPermissionMode,
-				modelId:
-					card.terminalAgentModelOverrideSettings?.agentId === agentId
-						? card.terminalAgentModelOverrideSettings.modelId
-						: undefined,
-				defaultModelId: defaults.modelId,
-				requestedAgentSessionTransport: card.ompAgentSessionTransport,
-				defaultSessionTransport: agentId === "omp" ? config.ompAgentSessionTransportForNewTasks : undefined,
-			});
-		},
+		resolveCreationSettings: async (scope, card) =>
+			resolveWebTaskCreationSettings(
+				scope.workspacePath,
+				card,
+				await deps.workspaceRegistry.loadScopedRuntimeConfig(scope),
+			),
 		findSession: findRuntimeSessionSummary,
 		resolveIdentity: async (workspaceId, card) => {
 			const { kanbanBoardCardIdentityCandidates } =
@@ -1792,7 +1901,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					}
 				: null;
 		},
-		persistCard: (scope, card, evidence) =>
+		persistCard: (scope, card, evidence, resolvedStartupSettings) =>
 			createWorkspaceControlApi().persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart(
 				scope,
 				{
@@ -1800,6 +1909,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					boardMutationInitiatorOfNewBacklogTaskCards: "web_ui_user_gesture",
 				},
 				evidence,
+				resolvedStartupSettings,
 			),
 		applyAcceptedRelations: (input, acceptedAuthorization) =>
 			applyReferenceRelationModelingChanges(
@@ -1905,27 +2015,62 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			.find((entry) => entry.id === taskId || resolveMainTaskConversationSessionId(entry) === taskId);
 		if (card) await recordTaskEditorCreationExplicitStop(workspaceId, card.id, card.createdAt);
 	};
-	const createTrpcContext = async (req: IncomingMessage): Promise<RuntimeTrpcContext> => {
+	const createTrpcContext = async (
+		req: IncomingMessage,
+		peerKanbanInstanceAccessorPrincipal: PeerKanbanInstanceAccessorPrincipal | null = null,
+	): Promise<RuntimeTrpcContext> => {
 		const requestUrl = new URL(req.url ?? "/", "http://localhost");
 		const scope = await resolveWorkspaceScopeFromRequest(req, requestUrl);
 		// taskCardActionApi 与自动收尾复用同一份 runtimeApi 的起停和投递漏斗。
 		const workspaceApi = createWorkspaceControlApi();
+		const browserViewingPeerKanbanInstanceProjectHeader =
+			req.headers[BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME];
 		return {
 			requestedWorkspaceId: scope.requestedWorkspaceId,
+			browserViewingPeerKanbanInstanceProjectId:
+				!peerKanbanInstanceAccessorPrincipal &&
+				typeof browserViewingPeerKanbanInstanceProjectHeader === "string" &&
+				looksLikePeerKanbanInstanceQualifiedWorkspaceId(browserViewingPeerKanbanInstanceProjectHeader)
+					? browserViewingPeerKanbanInstanceProjectHeader
+					: null,
 			taskCommandExecutionApi,
 			dailyWorkProgressStatisticsApi: dailyWorkProgressStatisticsService,
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
-			kanbanRequestOriginActorEvidence: {
-				decodedCliActorClaimsRequestHeader: decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
-					req.headers[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME],
-				),
-				webUiPageLoadRequestOriginNonceVerificationStatus:
-					verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
-						req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
-					),
-			},
+			peerKanbanInstanceAccessorPrincipal,
+			// 来访实例的页面 nonce 与 CLI 声明头指向它自己的本地状态，在本机解析会误归到撞号的卡：一律不采信。
+			kanbanRequestOriginActorEvidence: peerKanbanInstanceAccessorPrincipal
+				? {
+						decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+						webUiPageLoadRequestOriginNonceVerificationStatus: "absent",
+						// 握手前（未绑定来访实例）只有握手本身能通过基座守卫，那时没有可记录的来源。
+						...(peerKanbanInstanceAccessorPrincipal.accessorPersistentKanbanInstanceId === null
+							? {}
+							: {
+									peerKanbanInstanceRequestOrigin: {
+										originPersistentKanbanInstanceId:
+											peerKanbanInstanceAccessorPrincipal.accessorPersistentKanbanInstanceId,
+										originKanbanInstanceDisplayName: peerKanbanInstanceAccessorPrincipal.accessorDisplayName,
+										peerKanbanInstanceAccessGrantId: peerKanbanInstanceAccessorPrincipal.grantId,
+										actorAsResolvedByOriginKanbanInstance:
+											decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue(
+												req.headers[
+													KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME
+												],
+											),
+									},
+								}),
+					}
+				: {
+						decodedCliActorClaimsRequestHeader: decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
+							req.headers[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME],
+						),
+						webUiPageLoadRequestOriginNonceVerificationStatus:
+							verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
+								req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
+							),
+					},
 			runtimeApi,
 			taskMainSessionHandoverApi,
 			independentTaskCreationApi,
@@ -2011,6 +2156,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
 				readLatestNotificationSummaryTextOfTaskCard:
 					readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
+				readKanbanInstanceIdentitiesForRelationPresentation,
 			}),
 			workUnitRelationPresentationPreferenceApi: createWorkUnitRelationPresentationPreferenceApi({
 				readRecordedInterWorkUnitRelationProjection:
@@ -2022,6 +2168,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			conversationTreeApi: createConversationTreeApi(),
 			exploratoryApi,
 			taskVisualizationArtifactApi,
+			peerTaskReleaseApi,
+			peerTaskClaimApi,
 		};
 	};
 
@@ -2155,7 +2303,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		basePath: "/api/trpc/",
 		router: runtimeAppRouter,
 		createContext: async ({ req }) => await createTrpcContext(req),
+		onError: createTrpcInternalServerErrorDiagnosticLogger("runtime"),
 	});
+	let peerKanbanInstanceIngressServerManager: PeerKanbanInstanceIngressServerManager | null = null;
 
 	const isRemoteMode = isKanbanRemoteHost();
 
@@ -2304,6 +2454,43 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				return;
 			}
 			if (pathname.startsWith("/api/trpc")) {
+				// 带实例限定的项目 ID：由本机代为发往所属实例的对端入口；其余请求照常在本机处理。
+				if (
+					await forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified(
+						{
+							verifyWebUiPageLoadRequestOriginNonce: (request) =>
+								verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
+									request.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
+								),
+							// 10d58：带信封里的会话上下文一起转述（所属实例的创始来源据此给出「来源会话」）。
+							resolveLocalRequestOriginActor: async (request) =>
+								await resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance({
+									decodedCliActorClaimsRequestHeader:
+										decodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
+											request.headers[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME],
+										),
+									webUiPageLoadRequestOriginNonceVerificationStatus:
+										verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue(
+											request.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
+										),
+								}),
+							recordTaskCardCreationOnOtherKanbanInstanceConfirmed:
+								recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking,
+							readLocalPersistentKanbanInstanceId: async () =>
+								(await readKanbanInstanceIdentitiesForRelationPresentation()).localKanbanInstance
+									?.persistentKanbanInstanceId ?? null,
+							lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
+						},
+						{
+							request: req,
+							response: res,
+							requestUrl,
+							requestedWorkspaceId: readWorkspaceIdFromRequest(req, requestUrl),
+						},
+					)
+				) {
+					return;
+				}
 				await trpcHttpHandler(req, res);
 				return;
 			}
@@ -2348,7 +2535,33 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		let requestUrl: URL;
 		try {
 			requestUrl = new URL(request.url ?? "/", getKanbanRuntimeOrigin());
-			if (normalizeRequestPath(requestUrl.pathname) !== "/api/runtime/ws") {
+			const upgradePathname = normalizeRequestPath(requestUrl.pathname);
+			if (upgradePathname === "/api/terminal/io" || upgradePathname === "/api/terminal/control") {
+				// 远端项目里的任务终端：本机没有这个终端，转接到所属实例的对端入口。本机项目的终端照旧由终端桥处理。
+				const terminalTarget = parsePeerKanbanInstanceQualifiedWorkspaceId(
+					requestUrl.searchParams.get("workspaceId")?.trim() ?? "",
+				);
+				if (!terminalTarget) return;
+				// 与本机终端同一道口令闸：终端升级只认浏览器的会话 cookie。
+				if (isRemoteMode && isPasscodeEnabled()) {
+					const sessionToken = extractSessionTokenFromCookie(request.headers.cookie);
+					if (sessionToken === null || !validateSession(sessionToken)) {
+						socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+						socket.destroy();
+						return;
+					}
+				}
+				(request as IncomingMessage & { __kanbanUpgradeHandled?: boolean }).__kanbanUpgradeHandled = true;
+				void forwardTerminalWebSocketUpgradeToOwningPeerKanbanInstance({
+					request,
+					socket: socket as Socket,
+					head,
+					requestUrl,
+					target: terminalTarget,
+				}).catch(() => socket.destroy());
+				return;
+			}
+			if (upgradePathname !== "/api/runtime/ws") {
 				return;
 			}
 		} catch {
@@ -2383,6 +2596,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	// 的子系统里间接显形；这条探针让 fd 水位在爆炸前就可见，对任何一类 fd 泄漏回归都同样有效。
 	const stopProcessFileDescriptorWatermarkMonitor = startProcessFileDescriptorWatermarkMonitor();
 	// Kanban 进程自身的内存 / CPU 基线，用于区分固定服务器成本与独立 Agent 进程成本。
+	// 别的进程按路径追加的诊断日志（PTY host、hook 投递失败、会话启动诊断）没有各自的轮转，由运行时单点负责。
+	const stopExternallyAppendedDiagnosticLogRotation = startExternallyAppendedDiagnosticLogRotation({
+		runtimeHomeDirectoryPath: getRuntimeHomePath(),
+	});
 	const stopKanbanRuntimeProcessSelfResourceSampleMonitor = startKanbanRuntimeProcessSelfResourceSampleMonitor({
 		countLiveSessionsWithOsProcess: () => enumerateCurrentTaskResourceUsageAttributionRoots().roots.length,
 	});
@@ -2458,6 +2675,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskIndexingSupportApi.close(),
 			taskMainSessionHandoverApi.close(),
 			promptDraftUsageService.close(),
+			peerTaskReleaseApi.close(),
+			peerTaskClaimApi.close(),
 		]).then(() => undefined);
 		return runtimeOwnedBackgroundServicesShutdown;
 	};
@@ -2483,9 +2702,20 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		await deps.runtimeStateHub.close();
 		stopEventLoopDelayMonitor();
 		stopProcessFileDescriptorWatermarkMonitor();
+		stopExternallyAppendedDiagnosticLogRotation();
 		await terminalWebSocketBridge.close();
+		registerPeerKanbanInstanceIngressListenerReconciliation(null);
+		registerPeerKanbanInstanceLiveConnectionGrantEnforcement(null);
+		await peerKanbanInstanceIngressServerManager?.close();
+		peerKanbanInstanceIngressServerManager = null;
 		await activatedInterWorkUnitRelationLedgerLiveCapture.deactivate();
 		await stopHttpServerFromAcceptingConnections();
+		// 告警档案 worker 里可能还排着关停过程中批量产生的事件（会话中断等）：有界等它落盘并关闭，
+		// 否则会随 process.exit 一起丢掉。等不到也不拖住退出。
+		await Promise.race([
+			closeDefaultTaskIncidentEventArchive().catch(() => undefined),
+			new Promise<void>((resolveTimeout) => setTimeout(resolveTimeout, 3_000).unref()),
+		]);
 	};
 
 	try {
@@ -2494,6 +2724,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			server.listen(getKanbanRuntimePort(), getKanbanRuntimeHost(), () => {
 				server.off("error", rejectListen);
 				taskVisualizationArtifactApi.startRecovery();
+				peerTaskReleaseApi.startRecovery();
+				peerTaskClaimApi.startRecovery();
 				resolveListen();
 			});
 		});
@@ -2510,6 +2742,23 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	if (!address || typeof address === "string") {
 		throw new Error("Failed to start local server.");
 	}
+	peerKanbanInstanceIngressServerManager = createPeerKanbanInstanceIngressServerManager({
+		acceptAuthenticatedTerminalWebSocketUpgrade:
+			terminalWebSocketBridge.acceptAuthenticatedUpgradeFromPeerKanbanInstanceIngress,
+		createTrpcContextForPeerKanbanInstanceAccessor: createTrpcContext,
+		warn: deps.warn,
+	});
+	registerPeerKanbanInstanceIngressListenerReconciliation(
+		peerKanbanInstanceIngressServerManager.reconcileWithPersistedSettings,
+	);
+	registerPeerKanbanInstanceLiveConnectionGrantEnforcement(
+		peerKanbanInstanceIngressServerManager.disconnectLiveConnectionsNoLongerPermittedByTheirGrant,
+	);
+	// 对端入口是可选能力：它起不来（设置损坏、地址未就绪等）只意味着其他实例暂时访问不了本实例，
+	// 绝不能让本机看板的启动失败。
+	await peerKanbanInstanceIngressServerManager.reconcileWithPersistedSettings().catch((error: unknown) => {
+		deps.warn(`对端入口启动失败，本机看板不受影响：${error instanceof Error ? error.message : String(error)}`);
+	});
 	const activeWorkspaceId = deps.workspaceRegistry.getActiveWorkspaceId();
 	const url = activeWorkspaceId
 		? buildKanbanRuntimeUrl(`/${encodeURIComponent(activeWorkspaceId)}`)
@@ -2563,6 +2812,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			}
 			// 不在这里等：在途请求（含触发 handover 的那条 tRPC 响应）照常完成，close 时再等它们收尾。
 			void stopHttpServerFromAcceptingConnections().catch(() => undefined);
+			// 对端入口与主端口同时停止受理：否则来访实例的写请求会落到一个后台服务正在拆除的 runtime 上。
+			void peerKanbanInstanceIngressServerManager?.close().catch(() => undefined);
 			return {
 				waitForRuntimeOwnedBackgroundServicesToStopBeforeSessionDetach: beginRuntimeOwnedBackgroundServicesShutdown,
 				waitForAlreadyStartedQueuedPromptDispatchAttemptsToSettle:

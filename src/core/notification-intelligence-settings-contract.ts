@@ -1,4 +1,11 @@
 import { z } from "zod";
+import {
+	auxiliaryAiAdapterSchema,
+	auxiliaryAiProviderPresetSchema,
+	auxiliaryAiPurposeSchema,
+	auxiliaryAiRouteSchema,
+	auxiliaryAiSettingsSchema,
+} from "./auxiliary-ai-settings-contract";
 
 export const kanbanModelProviderProfileSchema = z.object({
 	modelProviderId: z
@@ -6,6 +13,7 @@ export const kanbanModelProviderProfileSchema = z.object({
 		.regex(/^[a-z0-9-]+$/u)
 		.max(80),
 	displayName: z.string().min(1).max(100),
+	adapterId: auxiliaryAiAdapterSchema.optional(),
 	providerProtocol: z.enum(["openai_compatible", "deepinfra", "alibaba"]),
 	credentialSource: z.enum(["environment", "system_credential_store"]),
 	baseUrl: z.string().url().optional(),
@@ -45,6 +53,13 @@ export const kanbanModelProviderProfileStatusSchema = kanbanModelProviderProfile
 export const notificationIntelligenceSettingsResponseSchema = z.object({
 	settings: notificationIntelligenceSettingsSchema,
 	providers: z.array(kanbanModelProviderProfileStatusSchema),
+	auxiliaryAi: auxiliaryAiSettingsSchema.optional(),
+	legacyDefaultAiRoutes: z.partialRecord(auxiliaryAiPurposeSchema, auxiliaryAiRouteSchema).optional(),
+	providerPresets: z.array(auxiliaryAiProviderPresetSchema).optional(),
+	defaultSystemPrompts: z.record(auxiliaryAiPurposeSchema, z.string()).optional(),
+});
+export const saveNotificationIntelligenceSettingsRequestSchema = notificationIntelligenceSettingsSchema.extend({
+	auxiliaryAi: auxiliaryAiSettingsSchema.optional(),
 });
 export const saveKanbanModelProviderProfileRequestSchema = z
 	.object({

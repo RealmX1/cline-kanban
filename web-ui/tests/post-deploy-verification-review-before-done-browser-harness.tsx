@@ -2,6 +2,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import { PostDeployVerificationReviewBeforeMoveIntoDoneDialog } from "../src/components/post-deploy-verification/post-deploy-verification-review-before-move-into-done-dialog";
+import { viewingSystemSectionAnchorKey } from "../src/components/post-deploy-verification/verification-anchor-registry";
 import { TaskCardBody } from "../src/components/task-card-body";
 import { buildTaskCardBusinessProps } from "../src/components/task-card-business-props";
 import { TooltipProvider } from "../src/components/ui/tooltip";
@@ -22,8 +23,9 @@ function Harness() {
 	board.columns.find((column) => column.id === columnId)!.cards.push(card);
 	const handlers = { onMoveToTrashTask: () => setReviewOpen(true) };
 	return <TooltipProvider><main className="min-h-screen bg-surface-0 p-4 text-text-primary">
-		<div className="max-w-md"><TaskCardBody {...buildTaskCardBusinessProps({ card, columnId, handlers, sessionSummary: undefined, workspacePath: null, defaultAgentId: null, defaultClineModelId: null, onActivateCard: () => {} })} /></div>
-		<div data-verification-anchor="board-column:validation" className="mt-4">
+		<div className="max-w-md"><TaskCardBody {...buildTaskCardBusinessProps({ card, columnId, handlers, sessionSummary: undefined, workspacePath: null, defaultAgentId: null, onActivateCard: () => {} })} renderRole="expanded_card_copy_in_cross_project_task_switcher_row" /></div>
+		{/* 统一任务视图的 Validation 分区锚点；已注册的引导项仍写着退役看板列的 board-column:validation，由别名承接。 */}
+		<div data-verification-anchor={viewingSystemSectionAnchorKey("validation")} className="mt-4">
 			<button type="button" onClick={() => setObservedInteractionCount((count) => count + 1)}>实际界面操作</button>
 			<output aria-label="实际交互次数">{observedInteractionCount}</output>
 		</div>
@@ -31,7 +33,7 @@ function Harness() {
 		<output aria-label="结案结果">{result}</output>
 		{reviewOpen ? <PostDeployVerificationReviewBeforeMoveIntoDoneDialog
 			workspaceId="isolated-pdv-workspace" taskId={card.id} board={board} verification={verification}
-			realTaskCardRenderingInputs={{ realTaskCardRenderingInputsBoardSourceKind: "current_project_board_hydrated_in_browser", currentProjectTaskSessions: {}, currentProjectTaskCardActionHandlers: handlers, currentProjectWorkspacePath: null, onActivateTaskCardOpeningTaskDetail: () => {}, defaultAgentId: null, defaultClineModelId: null }}
+			realTaskCardRenderingInputs={{ realTaskCardRenderingInputsBoardSourceKind: "current_project_board_hydrated_in_browser", currentProjectTaskSessions: {}, currentProjectTaskCardActionHandlers: handlers, currentProjectWorkspacePath: null, onActivateTaskCardOpeningTaskDetail: () => {}, defaultAgentId: null }}
 			isSubmittingClosure={false} onCancel={() => setReviewOpen(false)}
 			onConfirmClosureRequestsBySelectedTaskId={(requests) => { setResult(JSON.stringify(requests)); setReviewOpen(false); }}
 		/> : null}

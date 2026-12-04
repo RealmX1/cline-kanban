@@ -1,12 +1,14 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 
+import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import type { TaskMutationIntentWithResolvedActor } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { listWorkspaceIndexEntries, loadWorkspaceBoardById } from "../state/workspace-state";
 import {
 	buildTaskMutationIntentFromResolvedKanbanActor,
 	type KanbanActorResolutionLookups,
 	type KanbanRequestOriginActorEvidence,
+	type ResolvedKanbanActorWithEventEnvelopeContext,
 	resolveKanbanActorFromRequestOriginEvidence,
 } from "./kanban-actor-resolution-from-request-origin-evidence";
 
@@ -78,4 +80,29 @@ export async function resolveTaskMutationIntentFromKanbanRequestOriginActorEvide
 		input.taskMutationIntentKind,
 		resolvedKanbanActorWithEventEnvelopeContext,
 	);
+}
+
+// 10d58：转发到另一实例之前在本机解析发起方，并补上「发起会话在发起卡里此刻是主会话还是侧会话」（主会话可以交接给
+// 协作会话，不能只看会话 id 是否等于卡 id）。读不到卡就不补，所属实例按会话 id 回退判断（整条来源会话本就标未核实）。
+export async function resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance(
+	evidence: KanbanRequestOriginActorEvidence,
+	lookups: KanbanActorResolutionLookups = createKanbanActorResolutionLookupsBackedByWorkspaceStateFiles(),
+): Promise<ResolvedKanbanActorWithEventEnvelopeContext> {
+	const resolved = await resolveKanbanActorFromRequestOriginEvidence(evidence, lookups);
+	const actor = resolved.resolvedKanbanActor;
+	const kanbanTaskConversationSessionId = resolved.actorKanbanTaskConversationSessionId;
+	if (actor.kanbanActorKind !== "kanban_board_card_work_unit" || !kanbanTaskConversationSessionId) return resolved;
+	try {
+		const actingCard = (await loadWorkspaceBoardById(actor.actingKanbanBoardCardWorkUnit.workspaceId)).columns
+			.flatMap((column) => column.cards)
+			.find((card) => card.id === actor.actingKanbanBoardCardWorkUnit.taskId);
+		if (!actingCard) return resolved;
+		return {
+			...resolved,
+			actorKanbanTaskConversationSessionRoleInActingCard:
+				resolveMainTaskConversationSessionId(actingCard) === kanbanTaskConversationSessionId ? "main" : "side",
+		};
+	} catch {
+		return resolved;
+	}
 }

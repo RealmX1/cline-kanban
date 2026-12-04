@@ -217,7 +217,9 @@ superseded → 非 pending 最旧 updatedAt，**pending 永不静默裁**。该�
 → ingest 回 `findings_cap_overflow`、人工动作经 handler 目标存活检查回 `PRECONDITION_FAILED`），
 绝不「返回成功但 finding 消失」；让总量回落的写入（reject）即使结果仍超限也放行。
 
-**唯一写点 = `src/trpc/exploratory-api.ts` 的六个 procedure**（全部落 store 的 mutate 原语，
+**唯一写点 = `src/trpc/exploratory-api.ts` 的六个 procedure，加 runtime 内部的跨实例认领导入
+`importFindingsFromPeerInstanceClaim`**（第七个写点，不对外开 procedure，见 `docs/peer-kanban-instance-task-claim.md`
+「附属存储」；全部落 store 的 mutate 原语，
 成功变更 durable 落盘后广播 `exploratory_findings_updated` 全量替换推送——workspace 级、
 不搭车 summary 广播）：
 

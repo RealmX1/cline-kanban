@@ -370,9 +370,10 @@ export class LockedFileSystem {
 		if (this.#isolatedTestLockRoot !== undefined)
 			await this.canonicalizeIsolatedTestLockTarget(path, this.#isolatedTestLockRoot);
 		await this.withLock(options.lock, async () => {
+			// 只传调用方给了的字段：Node 22 的 rm 对显式的 `recursive: undefined` 直接抛 TypeError。
 			await rm(path, {
-				recursive: options.recursive,
-				force: options.force,
+				...(options.recursive === undefined ? {} : { recursive: options.recursive }),
+				...(options.force === undefined ? {} : { force: options.force }),
 			});
 		});
 	}

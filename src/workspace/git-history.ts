@@ -62,6 +62,9 @@ export async function getGitLog(options: {
 	}
 	const repoRoot = repoRootResult.repoRoot;
 	const requestedRefs = normalizeRequestedRefs(refs, ref);
+	if (!requestedRefs.every(isSafeGitRevisionArgument)) {
+		return { ok: false, commits: [], totalCount: 0, error: UNSAFE_GIT_REVISION_ARGUMENT_ERROR };
+	}
 
 	const logArgs = [
 		"log",
@@ -73,7 +76,7 @@ export async function getGitLog(options: {
 	];
 
 	if (requestedRefs.length > 0) {
-		logArgs.push(...requestedRefs);
+		logArgs.push("--end-of-options", ...requestedRefs);
 	}
 
 	const logResult = await runGit(repoRoot, logArgs);
@@ -107,6 +110,7 @@ export async function getGitLog(options: {
 	const countResult = await runGit(repoRoot, [
 		"rev-list",
 		"--count",
+		"--end-of-options",
 		...(requestedRefs.length > 0 ? requestedRefs : ["HEAD"]),
 	]);
 	const totalCount = countResult.ok ? Number.parseInt(countResult.stdout, 10) || commits.length : commits.length;
@@ -227,6 +231,18 @@ export async function getGitRefs(cwd: string): Promise<RuntimeGitRefsResponse> {
 	return { ok: true, refs };
 }
 
+// 这些接口的 ref / commitHash 来自请求方（本机界面，也包括经对端入口来访的其他实例）。它们会成为 git 的位置参数，
+// 所以两道防线一起上：值本身不能长得像选项或带控制字符；调用处一律放在 `--end-of-options` 之后。
+// 少了任何一道，`--output=<路径>` 这类值都能让一个只读接口在本机写文件。
+const UNSAFE_GIT_REVISION_ARGUMENT_PATTERN = /^[-^]|\p{Cc}/u;
+
+export function isSafeGitRevisionArgument(value: string): boolean {
+	return value.length > 0 && value.length <= 512 && !UNSAFE_GIT_REVISION_ARGUMENT_PATTERN.test(value);
+}
+
+const UNSAFE_GIT_REVISION_ARGUMENT_ERROR =
+	"Invalid git revision: it must not start with '-' or '^' or contain control characters.";
+
 function normalizeRequestedRefs(refs: string[] | null | undefined, fallbackRef?: string | null): string[] {
 	const candidates = refs && refs.length > 0 ? refs : fallbackRef ? [fallbackRef] : [];
 	return Array.from(new Set(candidates.map((candidate) => candidate.trim()).filter(Boolean)));
@@ -243,8 +259,8 @@ async function buildCommitRelationMap(repoRoot: string, refs: string[]): Promise
 	}
 
 	const [selectedOnlyResult, upstreamOnlyResult] = await Promise.all([
-		runGit(repoRoot, ["rev-list", selectedRef, "--not", upstreamRef]),
-		runGit(repoRoot, ["rev-list", upstreamRef, "--not", selectedRef]),
+		runGit(repoRoot, ["rev-list", "--end-of-options", selectedRef, `^${upstreamRef}`]),
+		runGit(repoRoot, ["rev-list", "--end-of-options", upstreamRef, `^${selectedRef}`]),
 	]);
 
 	if (!selectedOnlyResult.ok || !upstreamOnlyResult.ok) {
@@ -427,9 +443,32 @@ async function getCommitChangedFileMetadataFromRepository(
 	| { ok: true; files: RuntimeGitCommitChangedFileMetadata[] }
 	| { ok: false; files: RuntimeGitCommitChangedFileMetadata[]; error: string }
 > {
+	if (!isSafeGitRevisionArgument(commitHash)) {
+		return { ok: false, files: [], error: UNSAFE_GIT_REVISION_ARGUMENT_ERROR };
+	}
 	const [nameStatusResult, numstatResult] = await Promise.all([
-		runGit(repoRoot, ["diff-tree", "--root", "--no-commit-id", "-r", "-M", "--name-status", "-z", commitHash]),
-		runGit(repoRoot, ["diff-tree", "--root", "--no-commit-id", "-r", "-M", "--numstat", "-z", commitHash]),
+		runGit(repoRoot, [
+			"diff-tree",
+			"--root",
+			"--no-commit-id",
+			"-r",
+			"-M",
+			"--name-status",
+			"-z",
+			"--end-of-options",
+			commitHash,
+		]),
+		runGit(repoRoot, [
+			"diff-tree",
+			"--root",
+			"--no-commit-id",
+			"-r",
+			"-M",
+			"--numstat",
+			"-z",
+			"--end-of-options",
+			commitHash,
+		]),
 	]);
 
 	if (!nameStatusResult.ok || !numstatResult.ok) {
@@ -515,10 +554,23 @@ export async function getCommitFileDiffPatch(options: {
 		return { ok: false, commitHash, path, previousPath, patch: "", error: repoRootResult.error };
 	}
 
+	if (!isSafeGitRevisionArgument(commitHash)) {
+		return { ok: false, commitHash, path, previousPath, patch: "", error: UNSAFE_GIT_REVISION_ARGUMENT_ERROR };
+	}
 	const pathspecs = previousPath && previousPath !== path ? [previousPath, path] : [path];
 	const diffResult = await runGit(
 		repoRootResult.repoRoot,
-		["show", "--format=", "--find-renames", "--patch", "--diff-algorithm=histogram", commitHash, "--", ...pathspecs],
+		[
+			"show",
+			"--format=",
+			"--find-renames",
+			"--patch",
+			"--diff-algorithm=histogram",
+			"--end-of-options",
+			commitHash,
+			"--",
+			...pathspecs,
+		],
 		{ trimStdout: false },
 	);
 
@@ -554,11 +606,24 @@ export async function getCommitDiff(options: {
 	}
 	const repoRoot = repoRootResult.repoRoot;
 
+	if (!isSafeGitRevisionArgument(commitHash)) {
+		return { ok: false, commitHash, files: [], error: UNSAFE_GIT_REVISION_ARGUMENT_ERROR };
+	}
 	const [changedFileMetadata, diffResult] = await Promise.all([
 		getCommitChangedFileMetadataFromRepository(repoRoot, commitHash),
-		runGit(repoRoot, ["show", "--format=", "--find-renames", "--patch", "--diff-algorithm=histogram", commitHash], {
-			trimStdout: false,
-		}),
+		runGit(
+			repoRoot,
+			[
+				"show",
+				"--format=",
+				"--find-renames",
+				"--patch",
+				"--diff-algorithm=histogram",
+				"--end-of-options",
+				commitHash,
+			],
+			{ trimStdout: false },
+		),
 	]);
 
 	if (!changedFileMetadata.ok) {

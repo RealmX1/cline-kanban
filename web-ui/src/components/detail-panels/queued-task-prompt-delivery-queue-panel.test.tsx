@@ -742,6 +742,98 @@ describe("QueuedTaskPromptDeliveryQueuePanel", () => {
 		expect(controller.retrySettledFailedQueuedPromptDelivery).toHaveBeenCalledWith("failed");
 	});
 
+	it("更早的投递记录默认折叠，展开时才读取，可继续加载更早的一页", async () => {
+		const controller = createControllerDouble([projection("q1")]);
+		const historyEntry = (queueEntryId: string) => ({
+			archivedAt: 10,
+			archiveReason: "retention_window_elapsed" as const,
+			projection: projection(queueEntryId, {
+				deliveryState: "settled_delivered",
+				textPreview: `历史 ${queueEntryId}`,
+			}),
+			text: `历史 ${queueEntryId}`,
+		});
+		const fetchHistoryPage = vi
+			.fn()
+			.mockResolvedValueOnce({
+				ok: true,
+				entries: [historyEntry("h1")],
+				nextCursor: { beforeSettledAt: 1, beforeQueueEntryId: "h1" },
+			})
+			.mockResolvedValueOnce({ ok: true, entries: [historyEntry("h2")], nextCursor: null });
+		controller.fetchHistoryPage = fetchHistoryPage;
+		render(controller);
+		expect(fetchHistoryPage).not.toHaveBeenCalled();
+		await act(async () => {
+			buttonsWithLabel(container, "更早的投递记录")[0]?.click();
+		});
+		expect(fetchHistoryPage).toHaveBeenCalledWith(null);
+		expect(container.textContent).toContain("超过 24 小时移入历史");
+		await act(async () => {
+			buttonsWithLabel(container, "加载更多")[0]?.click();
+		});
+		expect(fetchHistoryPage).toHaveBeenLastCalledWith({ beforeSettledAt: 1, beforeQueueEntryId: "h1" });
+		expect(container.querySelectorAll("[data-queued-prompt-history-entry-id]")).toHaveLength(2);
+		expect(buttonsWithLabel(container, "加载更多")).toHaveLength(0);
+	});
+
+	it("切换会话（读取函数换新）后历史收起并丢弃旧会话的在途结果", async () => {
+		let resolveOldSessionPage: (value: unknown) => void = () => {};
+		const oldSessionController = createControllerDouble([projection("q1")]);
+		oldSessionController.fetchHistoryPage = vi.fn(
+			() =>
+				new Promise((resolve) => {
+					resolveOldSessionPage = resolve;
+				}),
+		) as NonNullable<QueuedTaskPromptDeliveryQueueController["fetchHistoryPage"]>;
+		render(oldSessionController);
+		await act(async () => {
+			buttonsWithLabel(container, "更早的投递记录")[0]?.click();
+		});
+		const newSessionController = createControllerDouble([projection("q2")]);
+		newSessionController.fetchHistoryPage = vi.fn(async () => ({ ok: true, entries: [], nextCursor: null }));
+		render(newSessionController);
+		await act(async () => {
+			resolveOldSessionPage({
+				ok: true,
+				entries: [
+					{
+						archivedAt: 1,
+						archiveReason: "dismissed",
+						projection: projection("old-session-entry", { deliveryState: "settled_delivered" }),
+						text: "旧会话",
+					},
+				],
+				nextCursor: null,
+			});
+		});
+		expect(container.querySelector("[data-queued-prompt-history-entry-id]")).toBeNull();
+		expect(buttonsWithLabel(container, "更早的投递记录")[0]?.getAttribute("aria-expanded")).toBe("false");
+	});
+
+	it("未确认送达的条目用 warning 色说明「先查会话、不要直接重发」，不显示红色失败说明", () => {
+		const controller = createControllerDouble([
+			projection("unconfirmed", {
+				deliveryState: "settled_failed",
+				lastDeliveryFailureNote: "已交给 agent，但未取得接收证据，消息可能已送达。",
+				managedDelivery: {
+					messageType: "programmatic_injection",
+					deliveryStrategy: "after_agent_turn",
+					sourceLabel: null,
+					imageAttachmentCount: 0,
+					terminalDeliveryReceipt: { status: "delivery_failed", reason: "submit_confirmation_budget_exhausted" },
+				},
+			}),
+		]);
+		render(controller);
+		const explanation = Array.from(container.querySelectorAll("p")).find((node) =>
+			node.textContent?.includes("不要直接重发"),
+		);
+		expect(explanation?.className).toContain("text-status-orange");
+		expect(container.querySelector("p.text-status-red")).toBeNull();
+		expect(container.textContent).toContain("未确认送达");
+	});
+
 	// 程序化条目（kanban task message --deliver-when-agent-idle）永远独占一次投递：服务端在它前面断链，
 	// 界面不能显示一条「会一起发」的链、也不能让人点亮它两侧的开关。
 	it("程序化条目挂 Automated 徽标；它两侧的合并开关禁用，链条竖线不跨过它", () => {

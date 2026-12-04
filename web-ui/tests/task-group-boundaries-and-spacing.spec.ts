@@ -42,9 +42,7 @@ async function expectTaskGroupBoundariesAndHeadingContrast(page: Page) {
 						`${document.documentElement.dataset.theme} 标题文字「${title.textContent}」对比度不足：${contrast.toFixed(2)}（${title.className}）`,
 					);
 			}
-			const firstCard = group.querySelector<HTMLElement>(
-				".kb-board-card-shell, [data-cross-project-task-switcher-task-id]",
-			);
+			const firstCard = group.querySelector<HTMLElement>("[data-cross-project-task-switcher-task-id]");
 			if (firstCard?.getBoundingClientRect().width) {
 				const cardBounds = firstCard.getBoundingClientRect();
 				if (Math.abs(cardBounds.left - bounds.left - 3) > 1) errors.push("卡片到分组内缘不是 2px");
@@ -57,6 +55,7 @@ async function expectTaskGroupBoundariesAndHeadingContrast(page: Page) {
 	expect(errors).toEqual([]);
 }
 
+// current = 单项目范围 + Stage 分组；all = 所有项目范围 + Action 分组。两者走同一套首页与 Focus View 呈现。
 for (const scope of ["current", "all"] as const) {
 	for (const view of ["focus", "board"] as const) {
 		for (const width of [1440, 1024, 768, 390, 320]) {
@@ -82,7 +81,7 @@ for (const scope of ["current", "all"] as const) {
 						if (theme === "light")
 							await page.screenshot({ path: test.info().outputPath(`${scope}-${view}-${width}-light.png`) });
 					}
-					if (view === "focus" || (scope === "all" && width <= 768)) {
+					if (view === "focus" || width <= 768) {
 						const scrollRoot = page.locator("[data-task-card-column-scroll-container]");
 						const offsets = await scrollRoot.evaluate((root) => {
 							const group = root.querySelector(".kb-task-group")!.getBoundingClientRect();
@@ -95,12 +94,10 @@ for (const scope of ["current", "all"] as const) {
 						await expect(
 							page.locator('[data-focus-view-group-header][data-presentation="standard"]').first(),
 						).toHaveCSS("font-size", view === "focus" ? "13px" : "14px");
-					} else if (scope === "current" || width > 768) {
+					} else {
 						const gaps = await page
 							.locator(
-								scope === "current"
-									? ".kb-board"
-									: '[data-testid="board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board"] > div',
+								'[data-testid="board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board"] > div',
 							)
 							.last()
 							.evaluate((root) => {
@@ -108,7 +105,7 @@ for (const scope of ["current", "all"] as const) {
 								return groups.slice(1).map((group, index) => {
 									const previous = groups[index]!.getBoundingClientRect();
 									const current = group.getBoundingClientRect();
-									return innerWidth <= 768 ? current.top - previous.bottom : current.left - previous.right;
+									return current.left - previous.right;
 								});
 							});
 						expect(gaps.length).toBeGreaterThan(0);
@@ -124,54 +121,3 @@ for (const scope of ["current", "all"] as const) {
 		}
 	}
 }
-
-test("4px 看板组缝仍可拖动、键盘调宽、双击恢复及拖卡", async ({ page }) => {
-	await page.setViewportSize({ width: 1440, height: 900 });
-	await openIsolatedFocusViewCompactGroupHeadersBrowserHarness(page, "current", { view: "board" });
-	const backlog = page.locator('.kb-board > [data-column-id="backlog"]');
-	const handle = page.getByRole("separator", { name: "Resize Backlog column", exact: true });
-	const initialWidth = (await backlog.boundingBox())!.width;
-	await handle.focus();
-	await handle.press("ArrowRight");
-	await expect.poll(async () => (await backlog.boundingBox())!.width).toBeGreaterThan(initialWidth);
-	await handle.press("Enter");
-	await expect.poll(async () => (await backlog.boundingBox())!.width).toBeCloseTo(initialWidth, 0);
-	const handleBounds = (await handle.boundingBox())!;
-	await page.mouse.move(handleBounds.x, handleBounds.y + 30);
-	await page.mouse.down();
-	await page.mouse.move(handleBounds.x + 70, handleBounds.y + 30, { steps: 8 });
-	await page.mouse.up();
-	await expect.poll(async () => (await backlog.boundingBox())!.width).toBeGreaterThan(initialWidth + 50);
-	await handle.dblclick();
-	await expect.poll(async () => (await backlog.boundingBox())!.width).toBeCloseTo(initialWidth, 0);
-	await page.getByRole("button", { name: "Collapse Review column", exact: true }).click();
-	await expect(page.locator('.kb-board > [data-column-id="review"]')).toHaveAttribute(
-		"data-kanban-board-column-collapsed",
-		"true",
-	);
-	const collapsedHeader = page.getByRole("button", { name: "Expand Review column", exact: true });
-	await page.mouse.move(1400, 10);
-	const collapsedHeaderBackground = await collapsedHeader.evaluate(
-		(element) => getComputedStyle(element).backgroundColor,
-	);
-	await collapsedHeader.hover();
-	await expect
-		.poll(() => collapsedHeader.evaluate((element) => getComputedStyle(element).backgroundColor))
-		.not.toBe(collapsedHeaderBackground);
-	await collapsedHeader.click();
-	const card = backlog.locator("[data-rfd-drag-handle-draggable-id]").first();
-	await card.focus();
-	await page.keyboard.press("Space");
-	await page.keyboard.press("ArrowRight");
-	await page.keyboard.press("Space");
-	await expect(page.getByLabel("动作结果")).toHaveText("移动:backlog-0:in_progress");
-	const secondCardBounds = (await backlog.locator("[data-rfd-drag-handle-draggable-id]").nth(1).boundingBox())!;
-	const destinationBounds = (await page
-		.locator('.kb-board > [data-column-id="in_progress"] .kb-column-cards')
-		.boundingBox())!;
-	await page.mouse.move(secondCardBounds.x + 40, secondCardBounds.y + 10);
-	await page.mouse.down();
-	await page.mouse.move(destinationBounds.x + 40, destinationBounds.y + 20, { steps: 12 });
-	await page.mouse.up();
-	await expect(page.getByLabel("动作结果")).toHaveText("移动:backlog-1:in_progress");
-});

@@ -1,6 +1,7 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
 
 import { z } from "zod";
+import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";
 
 import {
 	backlogTaskCreationRepositoryBaselineSchema,
@@ -38,8 +39,15 @@ export * from "./task-visualization-artifact-contract";
 import { codexNativeSessionControlEndpointSchema } from "./codex-native-session-control-endpoint-contract";
 import { independentTaskCreationProvenanceSchema } from "./independent-task-creation-contract.js";
 import { legacyCodexConfigurationWriterBindingSchema } from "./legacy-codex-configuration-writer-binding-schema";
+import { peerKanbanInstanceAccessPermissionLevelSchema } from "./peer-kanban-instance-access-contract";
+import { runtimeTaskPeerInstanceOwnershipTransferSchema } from "./peer-task-claim-contract";
 
 export * from "./independent-task-creation-contract.js";
+export {
+	isTaskCardMovedOutToPeerInstance,
+	type RuntimeTaskPeerInstanceOwnershipTransfer,
+	runtimeTaskPeerInstanceOwnershipTransferSchema,
+} from "./peer-task-claim-contract";
 
 import { projectVisualIdentitySchema } from "./project-visual-identity.js";
 
@@ -209,6 +217,7 @@ export const runtimeAgentIdSchema = z.enum([
 	// JSON-RPC over stdio）与 `omp acp` 通话，会话状态由结构化 SessionUpdate 驱动而非刮 TUI。
 	// 见 src/acp-client-session/。
 	"omp",
+	"antigravity",
 ]);
 export type RuntimeAgentId = z.infer<typeof runtimeAgentIdSchema>;
 // 哪些 terminal agent 有「模型选择器」这条通道：Kanban 能探测出它的模型目录、并在启动时把选中的
@@ -230,7 +239,7 @@ export type RuntimeTaskAgentSessionInitializationReuseMode = z.infer<
 >;
 // 本任务重启寻址与历史播种分开：Kimi / OMP 支持前者，不因此开放历史选择器。
 export const runtimeObservedAgentNativeConversationSessionResumeAddressingSchema = z.object({
-	sourceAgentId: z.enum(["claude", "codex", "cursor", "kimi", "omp"]),
+	sourceAgentId: z.enum(["claude", "codex", "cursor", "kimi", "omp", "antigravity"]),
 	sourceSessionId: z
 		.string()
 		.trim()
@@ -496,6 +505,8 @@ export const runtimeBoardCardSchema = z
 			.optional(),
 		id: z.string(),
 		taskShelvingState: runtimeTaskShelvingStateSchema.optional(),
+		// 跨实例认领的执行归属转移状态；只由专用卡片动作写入，见 peer-task-claim-contract.ts。
+		taskPeerInstanceOwnershipTransfer: runtimeTaskPeerInstanceOwnershipTransferSchema.optional(),
 		taskClosureSummary: taskClosureRecordSchema.optional(),
 		taskClosureOperationProgress: taskClosureOperationProgressSchema.optional(),
 		// 运行时维护的当前主会话绑定；缺省兼容旧卡片（会话 ID 等于卡片 ID）。
@@ -785,9 +796,21 @@ export const runtimeCreationSettingSourceSchema = z.enum([
 	"codex_profile",
 	"session_role_constraint",
 	"creator_session_agent",
+	"creator_session_model",
+	"unknown",
 ]);
 const creationResolvedSetting = <TValue extends z.ZodType>(value: TValue) =>
 	z.object({ value, source: runtimeCreationSettingSourceSchema });
+const creationRepositorySettingSourceSchema = z.union([
+	runtimeCreationSettingSourceSchema,
+	z.enum([
+		"explicit_flag",
+		"remembered_project_selection",
+		"derived_from_repository_git_state",
+		"derived_from_prompt",
+		"derived_from_invocation_context",
+	]),
+]);
 export const runtimeCreationResolvedSettingsSchema = z.object({
 	effectiveAgentId: creationResolvedSetting(runtimeAgentIdSchema),
 	startInPlanMode: creationResolvedSetting(z.boolean()),
@@ -798,6 +821,10 @@ export const runtimeCreationResolvedSettingsSchema = z.object({
 	roleReadOnlyConstraint: creationResolvedSetting(z.boolean()),
 	modelId: creationResolvedSetting(z.string().nullable()),
 	sessionTransport: creationResolvedSetting(runtimeAgentSessionTransportSchema),
+	baseRef: z.object({ value: z.string(), source: creationRepositorySettingSourceSchema }).optional(),
+	worktreeMode: z
+		.object({ value: runtimeTaskWorktreeModeSchema, source: creationRepositorySettingSourceSchema })
+		.optional(),
 });
 export type RuntimeCreationResolvedSettings = z.infer<typeof runtimeCreationResolvedSettingsSchema>;
 
@@ -1004,6 +1031,7 @@ export const runtimeAgentSessionForkReplayLaunchArgumentsSchema = z.object({
 	sourceAgentId: z.string(),
 	modelArgumentLiteral: z.string().nullable(),
 	appendSystemPromptText: z.string().nullable(),
+	hasUnreplayableSystemPromptOption: z.literal(true).optional(),
 	settingsFilePath: z.string().nullable(),
 	capturedAt: z.number(),
 });
@@ -1667,6 +1695,12 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 		.optional(),
 	// 会话进程的存储归属；缺省的旧记录按原生转录路径回填，不能按新增会话的默认值解释。
 	codexConversationStorageHomeDirectoryPath: z.string().trim().min(1).optional(),
+	// 跨实例认领迁来的会话：原生转录（转录头与迁移前的回合）里记录的、其他实例上的工作目录。续接后的新回合记的是
+	// 本机目录，Kanban 自己的转录读取器比对 cwd 时把这些目录也算作本会话的。只由认领导入写入，续接不改写。
+	agentNativeConversationTranscriptWorkingDirectoryPathsRecordedOnOtherKanbanInstances: z
+		.array(z.string().min(1))
+		.max(16)
+		.optional(),
 	codexConfigurationWriterBinding: legacyCodexConfigurationWriterBindingSchema.nullable().optional(),
 	codexConfigurationPermissionSelectionSource: z.enum(["profile", "task_local"]).optional(),
 	codexRetiredWriterResumeSettings: z
@@ -1701,6 +1735,7 @@ const runtimeTaskSessionSummaryObjectSchema = z.object({
 	// 加性可选：只有已接入的终端 agent（v1 = claude）在建会话时盖章，其余会话与旧盘数据缺它 ⇒ undefined。
 	// 每次新起活体整体替换（同一任务换 agent / 换模型后，旧快照对新会话无意义）。
 	agentSessionForkReplayLaunchArguments: runtimeAgentSessionForkReplayLaunchArgumentsSchema.nullable().optional(),
+	sessionSystemPromptSnapshot: sessionSystemPromptSnapshotSchema.nullable().optional(),
 	// 本代 Codex TUI 独享的原生活动分支控制面；随 summary/adoption record 持久化，换代整体替换。
 	codexNativeSessionControlEndpoint: codexNativeSessionControlEndpointSchema.nullable().optional(),
 	// 仅保存当前状态补证的预算与恢复条件，不代表接受输入或产生对话活动。
@@ -1876,6 +1911,8 @@ export const runtimeAddBacklogTaskRequestSchema = z.object({
 	taskDescription: z.string().trim().max(4000).optional(),
 	backlogTaskStartReadinessConditionsText: z.string().trim().max(4000).optional(),
 	images: z.array(runtimeTaskImageSchema).optional(),
+	// 10d58：Web UI 的发起方标注（例如 Bug 报告浮钮是用户手势）。只在页面 nonce 已校验时生效，CLI 声明头仍然优先。
+	boardMutationInitiatorOfNewBacklogTaskCard: webUiBoardMutationInitiatorSchema.optional(),
 });
 export type RuntimeAddBacklogTaskRequest = z.infer<typeof runtimeAddBacklogTaskRequestSchema>;
 
@@ -1949,6 +1986,7 @@ export type RuntimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionS
 // CLI 已在本进程解析完 effective settings（含 --expect-resolved-settings-fingerprint 校验）之后的建卡字段。
 // task id 由 runtime 在 board 锁内分配。
 export const runtimeKanbanCliBacklogTaskCardFieldValuesResolvedByKanbanCliSchema = z.object({
+	resolvedStartupSettings: runtimeCreationResolvedSettingsSchema.optional(),
 	terminalAgentModelOverrideSettings: runtimeTaskTerminalAgentModelOverrideSettingsSchema.optional(),
 	title: z.string().optional(),
 	taskDescription: z.string().trim().max(4000).optional(),
@@ -2130,6 +2168,9 @@ export const runtimeTaskCardActionStartAgentSessionRequestSchema = z.object({
 	agentTerminalGeometryForTaskSessionSpawn: runtimeAgentTerminalGeometryForTaskSessionSpawnSchema.optional(),
 	// 拖放进 in_progress 的落点；缺省 = 列顶。卡片本来就在 in_progress 时忽略。
 	insertAtIndexWithinInProgressBoardColumn: z.number().int().nonnegative().optional(),
+	// 显式放弃既往对话、以 Initial Prompt 全新开局（CLI `task start --discard-prior-conversation`）。只给旧对话确实
+	// 接不上（例如转录已不在）且用户同意时用；缺省时已有对话的卡一律拒绝（agent_session_has_prior_conversation_…）。
+	discardPriorAgentConversationAndStartFresh: z.literal(true).optional(),
 });
 export type RuntimeTaskCardActionStartAgentSessionRequest = z.infer<
 	typeof runtimeTaskCardActionStartAgentSessionRequestSchema
@@ -2142,6 +2183,9 @@ export const runtimeTaskCardAgentSessionStartOutcomeSchema = z.enum([
 	// 下面两种失败时卡片**留在** in_progress（不回滚到 backlog），失败原文在 agentSessionStartFailureMessage。
 	"task_worktree_ensure_failed",
 	"agent_session_start_failed",
+	// in_progress 卡的主会话已有既往对话（isTaskCardMainSessionNeverSuccessfullyLaunched 为 false）：start 只启动
+	// 从没成功启动过的任务，绝不以 Initial Prompt 全新开局覆盖旧对话。续接走 resumeTaskCardMainAgentSession…。
+	"agent_session_has_prior_conversation_so_fresh_start_was_refused",
 ]);
 export type RuntimeTaskCardAgentSessionStartOutcome = z.infer<typeof runtimeTaskCardAgentSessionStartOutcomeSchema>;
 export const runtimeTaskCardActionStartAgentSessionResponseSchema = z.object({
@@ -2157,6 +2201,45 @@ export const runtimeTaskCardActionStartAgentSessionResponseSchema = z.object({
 });
 export type RuntimeTaskCardActionStartAgentSessionResponse = z.infer<
 	typeof runtimeTaskCardActionStartAgentSessionResponseSchema
+>;
+
+// --- resumeTaskCardMainAgentSessionWithoutResendingPrompt ---
+// CLI `task resume`：与界面「Restart this agent session」同义，按记录的原生身份续接卡片的主会话。
+// 不重投 Initial Prompt、不带 Plan 起步、不移列；Done 以外的列都可用。程序化入口，保留持久 Stop。
+export const runtimeTaskCardActionResumeMainAgentSessionRequestSchema = z.object({
+	taskId: z.string().min(1),
+	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
+	agentTerminalGeometryForTaskSessionSpawn: runtimeAgentTerminalGeometryForTaskSessionSpawnSchema.optional(),
+});
+export type RuntimeTaskCardActionResumeMainAgentSessionRequest = z.infer<
+	typeof runtimeTaskCardActionResumeMainAgentSessionRequestSchema
+>;
+export const runtimeTaskCardMainAgentSessionResumeOutcomeSchema = z.enum([
+	"agent_session_resumed",
+	// 主会话进程还在跑：不停、不重启，视为成功。
+	"agent_session_already_running",
+	// 主会话从没成功启动过（isTaskCardMainSessionNeverSuccessfullyLaunched）：没有可续接的对话，用 start 开局。
+	"no_prior_agent_conversation_to_resume",
+	// 用户显式 Stop 过主会话：程序化续接不越过它，须用户在界面重新启动。
+	"agent_session_explicitly_stopped_by_user",
+	"task_worktree_ensure_failed",
+	"agent_session_resume_failed",
+]);
+export type RuntimeTaskCardMainAgentSessionResumeOutcome = z.infer<
+	typeof runtimeTaskCardMainAgentSessionResumeOutcomeSchema
+>;
+export const runtimeTaskCardActionResumeMainAgentSessionResponseSchema = z.object({
+	boardColumnIdContainingTaskCard: runtimeBoardColumnIdSchema,
+	mainAgentSessionResumeOutcome: runtimeTaskCardMainAgentSessionResumeOutcomeSchema,
+	mainAgentSessionResumeFailureMessage: z.string().nullable(),
+	// 本次按哪个原生会话续接（续接前摘要上记录的身份）；没有记录时为 null（按工作目录寻址或被拒绝）。
+	resumedNativeConversationSessionId: z.string().nullable(),
+	ensuredTaskWorktreeWarningMessage: z.string().nullable(),
+	resumedAgentSessionSummary: runtimeTaskSessionSummarySchema.nullable(),
+	taskCardSnapshotAfterAction: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
+});
+export type RuntimeTaskCardActionResumeMainAgentSessionResponse = z.infer<
+	typeof runtimeTaskCardActionResumeMainAgentSessionResponseSchema
 >;
 
 // --- moveTaskCardIntoReviewByHandingTurnToUser ---
@@ -2248,7 +2331,7 @@ export const runtimeTaskCardActionMoveIntoDoneResponseSchema = z.object({
 export type RuntimeTaskCardActionMoveIntoDoneResponse = z.infer<typeof runtimeTaskCardActionMoveIntoDoneResponseSchema>;
 
 // --- restoreTaskCardFromDoneIntoReviewResumingAgentSession ---
-// 只允许 Done 里的卡。移回 review → ensure worktree → 以 resumeFromTrash 续跑会话；任一步失败都把卡移回 Done
+// 只允许 Done 里的卡。移回 review → ensure worktree → 以 reopen_task_from_done 成因续跑会话；任一步失败都把卡移回 Done
 // 并如实回传失败。成功后关掉卡片的自动 review 动作（与浏览器一致：恢复出来的卡不该被自动提交再次带走）。
 export const runtimeTaskCardActionRestoreFromDoneRequestSchema = z.object({
 	taskId: z.string().min(1),
@@ -2430,6 +2513,10 @@ export const runtimeProjectUnavailableReasonSchema = z.enum([
 	"project_path_not_directory",
 	"project_path_access_could_not_be_verified",
 	"git_work_tree_unavailable",
+	// 以下三项只出现在其他已配对实例的项目上：项目本身没有问题，是所属实例此刻读不到。
+	"owning_peer_kanban_instance_unreachable",
+	"owning_peer_kanban_instance_access_denied",
+	"owning_peer_kanban_instance_reported_error",
 ]);
 export type RuntimeProjectUnavailableReason = z.infer<typeof runtimeProjectUnavailableReasonSchema>;
 
@@ -2491,7 +2578,7 @@ export type RuntimeInProgressTaskDetail = z.infer<typeof runtimeInProgressTaskDe
 // 跨项目「最近活跃任务」切换面板（Focus View 左栏的 All projects 模式，见
 // docs/context-cross-project-recently-active-task-switcher.md）的 per-task 条目。
 //
-// 是上面 in_progress 明细的超集，且由同一个 per-card 构造函数产出（src/server/in-progress-task-detail-projection.ts），
+// 是上面 in_progress 明细的超集，且由同一个 per-card 构造函数产出（src/core/in-progress-task-detail-projection.ts），
 // 不是第二份实现。与它的区别只在**取景**：不按列取，而是取「非 Done 列、且近期被碰过 / 已置顶 / agent 正持有回合」
 // 的卡（取景判据见 isTaskCardWithinCrossProjectTaskSwitcherBroadcastScope）。区归属（Running / 缓存倒计时 /
 // 剩余）在前端按 now 现算，见 src/core/cross-project-recently-active-task-switcher-section-assignment.ts。
@@ -2536,6 +2623,9 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	// 以及 worktree / inplace 图标。几乎不变，不会让广播指纹抖动。加性 optional。
 	baseRef: z.string().optional(),
 	worktreeMode: runtimeTaskWorktreeModeSchema.optional(),
+	// 跨实例认领的归属转移状态（同 board 卡片，见 peer-task-claim-contract）。已迁到另一台实例的墓碑卡只在
+	// Recent 选了「已迁出」筛选时显示，其余分组一律不收（区归属见 section-assignment）。加性 optional。
+	taskPeerInstanceOwnershipTransfer: runtimeTaskPeerInstanceOwnershipTransferSchema.optional(),
 });
 export type RuntimeCrossProjectTaskSwitcherEntry = z.infer<typeof runtimeCrossProjectTaskSwitcherEntrySchema>;
 
@@ -2592,6 +2682,24 @@ export const runtimeProjectSummarySchema = z.object({
 	// has no origin remote / the read failed. Consumed by the bug-report FAB to detect
 	// the cline-kanban developer project by matching its GitHub owner/repo slug.
 	gitRemoteOriginUrl: z.string().nullable().optional(),
+	// 仅其他已配对实例上的项目才有（此时 id 是带实例限定的 ID，path 是所属机器上的路径）。
+	// 本机项目没有这个字段。界面据此显示设备徽标、离线与上次读取时间，并关闭只在本机有意义的功能。
+	owningPeerKanbanInstance: z
+		.object({
+			persistentKanbanInstanceId: z.string(),
+			displayName: z.string(),
+			reachabilityStatus: z.enum(["reachable", "unreachable", "access_denied", "peer_reported_error"]),
+			// 最近一次从该实例成功读到项目目录的时间；不可达时列出的项目就是那一次读到的。
+			lastSuccessfulReadAtEpochMs: z.number().nullable(),
+			// 所属实例在最近一次握手里报的：给本实例的档位、是否接收其他实例的新任务、跨实例协议号是否与本实例一致。
+			// 不可达或握手没成功时为 null（未知，由所属实例在受理时判定）。
+			grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema.nullable().optional(),
+			acceptsNewTasksFromPeerInstances: z.boolean().nullable().optional(),
+			// 是否允许本实例把它的任务认领过来（跨实例认领），与档位独立。
+			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
+			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
+		})
+		.optional(),
 });
 export type RuntimeProjectSummary = z.infer<typeof runtimeProjectSummarySchema>;
 
@@ -2617,14 +2725,28 @@ export type RuntimeTaskWorkspaceGitStatusObservationSource = z.infer<
 	typeof runtimeTaskWorkspaceGitStatusObservationSourceSchema
 >;
 
+export const runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema = z.enum([
+	"declared_base_ref",
+	"promoted_to_repository_default_branch",
+	"fallback_to_repository_default_branch_after_declared_base_ref_missing",
+]);
+export type RuntimeTaskWorkspaceGitStatusBaseRefComparisonTargetKind = z.infer<
+	typeof runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema
+>;
+
 /**
- * 一个 task 与其本地 baseRef 的统一 Git 状态投影。
+ * 一个 task 与其本地有效对比基准（effective baseRef）的统一 Git 状态投影。
  *
  * ahead / behind 是此刻的拓扑分歧；taskCommitsIntegratedIntoBaseRef 则来自持久 task commit
  * provenance，不能用当前 merge-base 反推。null 一律表示没有足够证据，绝不等价于 0。
+ * 当卡片声明的 declaredBaseRef 已合入仓库默认分支并落后于它时，baseRef 自动升格为仓库默认分支，
+ * 并通过 declaredBaseRef / baseRefComparisonTargetKind / isEffectiveBaseRefRepositoryDefaultBranch 标明来源。
  */
 export const runtimeTaskWorkspaceGitStatusSchema = z.object({
 	baseRef: z.string(),
+	declaredBaseRef: z.string().optional(),
+	baseRefComparisonTargetKind: runtimeTaskWorkspaceGitStatusBaseRefComparisonTargetKindSchema.optional(),
+	isEffectiveBaseRefRepositoryDefaultBranch: z.boolean().optional(),
 	commitsAheadOfBaseRef: z.number().int().nonnegative().nullable(),
 	commitsBehindBaseRef: z.number().int().nonnegative().nullable(),
 	taskCommitsIntegratedIntoBaseRef: z.number().int().nonnegative().nullable(),
@@ -2943,6 +3065,14 @@ export const runtimeExploratoryFindingEntrySchema = z.object({
 	findingTags: z.array(z.string().max(40)).max(8).optional(),
 	createdAt: z.number(),
 	updatedAt: z.number(),
+	// 跨实例认领（ad16b）带过来的条目：来自哪个实例的哪条 finding。重放按它认出已导入的条目。
+	importedFromPeerInstanceClaim: z
+		.object({
+			claimId: z.string(),
+			sourcePersistentKanbanInstanceId: z.string(),
+			sourceFindingId: z.string(),
+		})
+		.optional(),
 });
 export type RuntimeExploratoryFindingEntry = z.infer<typeof runtimeExploratoryFindingEntrySchema>;
 
@@ -3252,6 +3382,8 @@ export const queuedTaskPromptDispatchBlockReasonSchema = z.enum([
 	// 会话不在跑（含 runtime 重启后水合出来的历史会话）。保持 queued 不判失败：用户要的是「下一轮」，
 	// 死会话没有下一轮，但它随时可能被续跑起来。
 	"session_not_live",
+	// 队首是程序化条目、会话被看板空闲回收且记录干净：正在唤醒它以便投递。唤醒预算用尽后回到 session_not_live。
+	"waking_inactivity_reclaimed_agent_session",
 	// PTY 恢复守卫武装中（`--continue` 恢复对话本身不等于开始新一轮）。
 	"session_restoring_conversation",
 	"task_main_session_handover_awaiting_user",
@@ -3263,6 +3395,8 @@ export const queuedTaskPromptDispatchBlockReasonSchema = z.enum([
 	// 跨过重启、人也确认过了，但 agent 在确认之后还没停下过一次。用户要的是「确认后在**下一次** stop hook
 	// 注入」——确认那一刻 agent 已经闲着，不等于「下一次 stop」已经到了。
 	"awaiting_first_agent_turn_end_after_restart_reconfirmation",
+	// 任务在跨实例认领的执行围栏里（迁出中、已迁出、等待来源确认），不投递。
+	"task_execution_fenced_by_peer_instance_ownership_transfer",
 ]);
 export type QueuedTaskPromptDispatchBlockReason = z.infer<typeof queuedTaskPromptDispatchBlockReasonSchema>;
 
@@ -3302,6 +3436,15 @@ export const managedTaskPromptDeliveryMetadataSchema = z.object({
 	recoveredTerminalReceiptAtEpochMs: z.number().optional(),
 	previousUnconfirmedTerminalDeliveryReceipt: injectionLedgerTerminalDeliveryReceiptSchema.nullable().optional(),
 	previousUnconfirmedDeliveryFailureNote: z.string().nullable().optional(),
+	// 程序化长消息投递前，发现同一原生会话里入队之后已有人工送达的同一内容（全文、子串或近似匹配），
+	// 于是记为送达、未再次发送。证据只引用原生事件身份，不复制人工输入正文。
+	matchedHumanNativeInput: z
+		.object({
+			eventId: z.string().min(1),
+			observedAtMs: z.number(),
+			matchKind: z.enum(["normalized_exact", "exact_substring", "approximate_substring"]),
+		})
+		.optional(),
 });
 export type ManagedTaskPromptDeliveryMetadata = z.infer<typeof managedTaskPromptDeliveryMetadataSchema>;
 
@@ -3403,6 +3546,19 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 	// expiresAt 对它而言就是调用方给的「最多等 agent 空闲多久」的截止时刻。
 	requiredNativeIndependentUserTurnSessionId: z.string().min(1).optional(),
 	requiredNativeIndependentUserTurnSessionIncarnationId: z.string().min(1).optional(),
+	// 仅程序化条目：为投递它而唤醒「被看板空闲回收、记录干净」的会话的尝试。唤醒前先落盘一条 outcome=null 的
+	// 记录，结束后补写结果。同一个被回收的活体至多唤醒一次、每条至多两次，防止「唤醒 → 投不出 → 再被回收
+	// → 再唤醒」循环。optional（加字段规约）：旧条目缺省即没有尝试过。
+	reclaimedAgentSessionWakeAttempts: z
+		.array(
+			z.object({
+				reclaimedRuntimeSessionIncarnationId: z.string().min(1),
+				attemptedAt: z.number(),
+				// null = 已开始、尚无结果（进行中，或进程在唤醒途中退出）。
+				outcome: z.enum(["woken", "already_live", "ineligible", "failed"]).nullable(),
+			}),
+		)
+		.optional(),
 	programmaticInjectionLedgerReceiptLink: z
 		.object({
 			// 账本记录的 idempotency key（= 调用方传的 --idempotency-key）。交给终端投递时也用它，
@@ -3412,6 +3568,9 @@ export const queuedTaskPromptDeliveryEntrySchema = z.object({
 			injectionLedgerTaskId: z.string().optional(),
 			// 调用方的 --source。交给终端投递时原样带上。
 			injectionSource: z.string(),
+			// 只用于 Queue 显示的来源标签（例：来自其他实例的消息显示来源设备与发起方）。
+			// 与 injectionSource 分开：后者承载后台让位语义，不能拿显示文字去改它。缺省时显示 injectionSource。
+			injectionSourceDisplayLabel: z.string().optional(),
 			// 条目落终态那一刻要镜像进账本的回执。只有出队引擎拿到真实终端回执时才写；其余落定路径
 			// （取消 / 过期 / 重启 / 撂下）的回执由落定后的 deliveryState 推出来，见
 			// src/core/queued-programmatic-injection-ledger-receipt-mirroring.ts。
@@ -3559,6 +3718,35 @@ export const runtimeTaskPromptDeliveryQueueResponseSchema = z.object({
 });
 export type RuntimeTaskPromptDeliveryQueueResponse = z.infer<typeof runtimeTaskPromptDeliveryQueueResponseSchema>;
 
+// 已离开热文件的 Queue 投递记录（长期留存的只追加历史），按任务新到旧分页。只读，不对来访实例开放。
+export const runtimeTaskPromptDeliveryHistoryReadRequestSchema = z.object({
+	taskId: z.string().min(1),
+	limit: z.number().int().min(1).max(100).default(20),
+	cursor: z
+		.object({ beforeSettledAt: z.number(), beforeQueueEntryId: z.string().min(1) })
+		.nullable()
+		.optional(),
+});
+export type RuntimeTaskPromptDeliveryHistoryReadRequest = z.input<
+	typeof runtimeTaskPromptDeliveryHistoryReadRequestSchema
+>;
+
+export const runtimeTaskPromptDeliveryHistoryResponseSchema = z.object({
+	ok: z.boolean(),
+	entries: z.array(
+		z.object({
+			archivedAt: z.number(),
+			archiveReason: z.enum(["retention_window_elapsed", "capacity_overflow", "dismissed", "discarded_with_task"]),
+			projection: runtimeQueuedTaskPromptDeliveryProjectionSchema,
+			// 归档条目已不在热文件里，全文随记录一起返回（与 Queue 读取同一隐私边界）。
+			text: z.string(),
+		}),
+	),
+	nextCursor: z.object({ beforeSettledAt: z.number(), beforeQueueEntryId: z.string() }).nullable(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskPromptDeliveryHistoryResponse = z.infer<typeof runtimeTaskPromptDeliveryHistoryResponseSchema>;
+
 export const runtimeTaskPromptDeliveryQueueMutateRequestSchema = z.object({
 	mutation: queuedTaskPromptDeliveryMutationSchema,
 });
@@ -3694,6 +3882,8 @@ export const runtimeStateStreamPromptLibraryUpdatedMessageSchema = z.object({
 export const runtimeStateStreamDailyWorkProgressStatisticsUpdatedMessageSchema = z.object({
 	type: z.literal("daily_work_progress_statistics_updated"),
 	revision: z.number().int().nonnegative(),
+	// 缺省表示进展统计变化；只含 token_usage 时浏览器只重读 token 区块，不重读进展与庆祝。
+	changedParts: z.array(z.enum(["progress", "token_usage"])).optional(),
 });
 
 export const runtimeSystemLoadAndRuntimeStatusSnapshotSchema = z.object({
@@ -3928,9 +4118,25 @@ export const runtimeRecordTaskOpenedByUserResponseSchema = z.object({
 });
 export type RuntimeRecordTaskOpenedByUserResponse = z.infer<typeof runtimeRecordTaskOpenedByUserResponseSchema>;
 
-// 跨项目切换面板「显示更早」：按放宽后的时间窗现算全部项目的条目（不进 projects_updated 广播）。
+// 统一任务视图的 30 天 / 全部时间窗：按放宽后的时间窗现算本机项目的条目（不进 projects_updated 广播）。
+// 输入可选（旧 bundle 不带 input，按 30 天、全部本机项目）。workspaceIds 只与本机项目索引精确匹配：
+// 限定 ID（`<实例>~<ws>`）与未知 ID 一律忽略，绝不解析或拼路径。
+export const RUNTIME_CROSS_PROJECT_TASK_SWITCHER_EXTENDED_ACTIVITY_HORIZON_REQUEST_MAXIMUM_WORKSPACE_ID_COUNT = 500;
+export const runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema = z.object({
+	activityHorizon: z.enum(["last_30_days", "all_time"]).optional(),
+	workspaceIds: z
+		.array(z.string().min(1))
+		.max(RUNTIME_CROSS_PROJECT_TASK_SWITCHER_EXTENDED_ACTIVITY_HORIZON_REQUEST_MAXIMUM_WORKSPACE_ID_COUNT)
+		.optional(),
+	// 只返回广播取景（7 天）之外的条目：客户端本来就按「广播优先、快照只补范围外」合并，省掉重复载荷。
+	omitsEntriesWithinBroadcastActivityScope: z.boolean().optional(),
+});
+export type RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest = z.infer<
+	typeof runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequestSchema
+>;
 export const runtimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponseSchema = z.object({
-	activityHorizonMs: z.number(),
+	// null 表示「全部」。
+	activityHorizonMs: z.number().nullable(),
 	projects: z.array(
 		z.object({
 			workspaceId: z.string(),
@@ -4587,6 +4793,58 @@ export type RuntimeTaskSessionStartOriginDeclaredByClient = z.infer<
 	typeof runtimeTaskSessionStartOriginDeclaredByClientSchema
 >;
 
+// 「续跑既有 agent 对话、不重投 prompt」的成因。字段存在即续跑（机制），成因只决定少数附带效果
+// （恢复守卫、清聊天镜像、按转录取模型等，策略表见 core/prior-agent-conversation-resumption.ts）。
+// 与 TaskSessionStartOrigin 分工：那边只做归因、不参与判定；这里由服务端各入口按实际成因填写。
+// 两个 legacy_* 只由旧字段归一化产生，用于兼容旧客户端与已持久化的启动请求。
+export const runtimePriorAgentConversationResumptionCauseSchema = z.enum([
+	"reopen_task_from_done",
+	"user_requested_agent_session_restart",
+	// CLI `task resume`（taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt）：显式续接主会话。
+	"explicit_task_main_agent_session_resume",
+	"stale_reclaimed_session_auto_resume_on_user_visit",
+	"pending_user_decision_answer_delivery_wake",
+	"programmatic_task_message_delivery_wake",
+	"agent_session_transport_channel_switch",
+	"durable_task_conversation_session_resume",
+	"main_session_handover_existing_target_resume",
+	"task_owned_command_result_delivery_wake",
+	"automatic_agent_failure_continuation",
+	"automatic_restart_after_agent_process_exit",
+	"deferred_native_conversation_identity_recovery_resume",
+	"codex_conversation_protocol_comparison_resume",
+	"legacy_resume_from_trash",
+	"legacy_resume_without_resending_prompt",
+]);
+export type RuntimePriorAgentConversationResumptionCause = z.infer<
+	typeof runtimePriorAgentConversationResumptionCauseSchema
+>;
+export const runtimePriorAgentConversationResumptionSchema = z.object({
+	resumptionCause: runtimePriorAgentConversationResumptionCauseSchema,
+});
+export type RuntimePriorAgentConversationResumption = z.infer<typeof runtimePriorAgentConversationResumptionSchema>;
+
+// 旧字段 → 新字段。新字段在场时以新字段为准；两个旧字段同时为真时按 resumeFromTrash（其附带效果是超集，
+// 与旧代码「凡读 resumeFromTrash 处都生效」一致）。归一化后的对象不再带旧字段，内部代码只读新字段。
+export function normalizeLegacyPriorAgentConversationResumptionFields<
+	Request extends {
+		priorAgentConversationResumption?: RuntimePriorAgentConversationResumption;
+		resumeFromTrash?: boolean;
+		resumePriorAgentConversationWithoutResendingPrompt?: boolean;
+	},
+>(request: Request): Omit<Request, "resumeFromTrash" | "resumePriorAgentConversationWithoutResendingPrompt"> {
+	const { resumeFromTrash, resumePriorAgentConversationWithoutResendingPrompt, ...rest } = request;
+	if (rest.priorAgentConversationResumption) return rest;
+	if (resumeFromTrash === true)
+		return { ...rest, priorAgentConversationResumption: { resumptionCause: "legacy_resume_from_trash" } };
+	if (resumePriorAgentConversationWithoutResendingPrompt === true)
+		return {
+			...rest,
+			priorAgentConversationResumption: { resumptionCause: "legacy_resume_without_resending_prompt" },
+		};
+	return rest;
+}
+
 export const runtimeTaskSessionStartRequestSchema = z
 	.object({
 		codexReasoningEffortOverride: z.string().trim().min(1).optional(),
@@ -4603,6 +4861,9 @@ export const runtimeTaskSessionStartRequestSchema = z
 		// 省略时由服务端按全局 agentAutonomousModeEnabled 推导（老卡片兼容路径）。
 		taskAgentPermissionMode: runtimeTaskAgentPermissionModeSchema.optional(),
 		mode: runtimeTaskSessionModeSchema.optional(),
+		// 续跑既有对话而不重投 prompt；缺省 = 全新开局。见 runtimePriorAgentConversationResumptionSchema。
+		priorAgentConversationResumption: runtimePriorAgentConversationResumptionSchema.optional(),
+		/** @deprecated 仅兼容旧客户端与已持久化的请求；解析时归一化为 priorAgentConversationResumption。 */
 		resumeFromTrash: z.boolean().optional(),
 		baseRef: z.string(),
 		cols: z.number().int().positive().optional(),
@@ -4615,8 +4876,7 @@ export const runtimeTaskSessionStartRequestSchema = z
 		// 语义，服务端在建会话时盖章进 summary.taskConversationMode。省略 = operational（老客户端/
 		// 老卡片零迁移）。
 		taskConversationMode: runtimeTaskConversationModeSchema.optional(),
-		// 「续跑既有对话、不重投 prompt」。切换通道后重开会话走它：用户已在对话中途，
-		// 重投一次原始 prompt 等于凭空多一轮。与 resumeFromTrash 的区别是后者还带回收/垃圾桶语义。
+		/** @deprecated 仅兼容旧客户端与已持久化的请求；解析时归一化为 priorAgentConversationResumption。 */
 		resumePriorAgentConversationWithoutResendingPrompt: z.boolean().optional(),
 		expectedExistingMainSessionHandoverTargetBinding: taskMainSessionHandoverExistingTargetBindingSchema.optional(),
 		terminalAgentModelOverrideSettings: runtimeTaskTerminalAgentModelOverrideSettingsSchema.optional(),
@@ -4639,8 +4899,11 @@ export const runtimeTaskSessionStartRequestSchema = z
 				message: "Task session initialization agent must match the selected task agent.",
 			});
 		}
-	});
+	})
+	.transform(normalizeLegacyPriorAgentConversationResumptionFields);
+// 归一化之后的形状：不含两个旧续跑字段。线上入参形状（含旧字段）用 RuntimeTaskSessionStartRequestInput。
 export type RuntimeTaskSessionStartRequest = z.infer<typeof runtimeTaskSessionStartRequestSchema>;
+export type RuntimeTaskSessionStartRequestInput = z.input<typeof runtimeTaskSessionStartRequestSchema>;
 
 export const runtimeTerminalAgentModelSelectionOptionsRequestSchema = z.object({
 	agentId: runtimeTerminalAgentModelSelectionAgentIdSchema,
@@ -5351,6 +5614,92 @@ export const runtimeTaskChatSendRequestSchema = z.object({
 });
 export type RuntimeTaskChatSendRequest = z.infer<typeof runtimeTaskChatSendRequestSchema>;
 
+// ── 任务告警与失败档案（L2）──────────────────────────────────────────────────
+// 任务归属的告警、失败与异常状态转换的长期留存（`src/task-incident-event-archive/`）。session summary 上的
+// warningMessage / reviewReason / exitCode 等都是单槽：下一次转换就把上一个原因冲掉，toast 几秒后消失。
+// 档案把这些边沿逐条落进 SQLite，随任务长期保留。**只用于观察与取证，任何运行时决策都不得读它**——
+// summary 仍是唯一真相源。kind 读侧刻意用 string：新版本写入的新种类，旧版本读出时不能因此整页失败。
+export type RuntimeTaskIncidentEventKind =
+	| "session_warning_raised"
+	| "session_warning_changed"
+	| "session_warning_cleared"
+	| "session_review_reason_entered"
+	| "session_process_exited_nonzero"
+	| "session_liveness_failed"
+	| "session_liveness_interrupted"
+	| "session_connection_retry_started"
+	| "session_connection_retry_ended"
+	| "automatic_failure_continuation_phase_changed"
+	| "session_runtime_reclamation_failed"
+	| "native_conversation_persistence_observation_changed"
+	| "native_conversation_held_by_harness_background_session"
+	| "task_worktree_saved_changes_restore_failed"
+	| "board_card_automatic_move_abandoned"
+	| "task_message_injection_outcome_persistence_failed"
+	| "incident_events_suppressed_by_rate_limit";
+
+export const runtimeTaskIncidentEventSeveritySchema = z.enum(["error", "warning", "info"]);
+export type RuntimeTaskIncidentEventSeverity = z.infer<typeof runtimeTaskIncidentEventSeveritySchema>;
+
+export const runtimeTaskIncidentEventSchema = z.object({
+	sequence: z.number().int().positive(),
+	eventId: z.string(),
+	occurredAt: z.number(),
+	recordedAt: z.number(),
+	workspaceId: z.string(),
+	// 卡片 task ID；侧会话的事件也归到宿主卡片，会话本身记在 conversationSessionId。
+	taskId: z.string(),
+	conversationSessionId: z.string().nullable(),
+	runtimeSessionIncarnationId: z.string().nullable(),
+	agentId: z.string().nullable(),
+	source: z.enum(["summary_edge", "explicit"]),
+	kind: z.string(),
+	severity: runtimeTaskIncidentEventSeveritySchema,
+	code: z.string().nullable(),
+	message: z.string(),
+	details: z.record(z.string(), z.unknown()),
+	recorderRuntimeProcessInstanceId: z.string().nullable(),
+	recorderRuntimePort: z.number().int().nullable(),
+});
+export type RuntimeTaskIncidentEvent = z.infer<typeof runtimeTaskIncidentEventSchema>;
+
+export const runtimeTaskIncidentHistoryRequestSchema = z.object({
+	taskId: z.string().min(1),
+	beforeSequence: z.number().int().positive().optional(),
+	limit: z.number().int().min(1).max(200).optional(),
+});
+export type RuntimeTaskIncidentHistoryRequest = z.infer<typeof runtimeTaskIncidentHistoryRequestSchema>;
+
+export const runtimeTaskIncidentHistoryResponseSchema = z.object({
+	ok: z.boolean(),
+	entries: z.array(runtimeTaskIncidentEventSchema),
+	nextBeforeSequence: z.number().int().positive().nullable(),
+	totalCount: z.number().int().nonnegative(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskIncidentHistoryResponse = z.infer<typeof runtimeTaskIncidentHistoryResponseSchema>;
+
+// 运行时进程内的诊断留存计数：`kanban diagnostics retention` 跑在独立 CLI 进程里，读不到运行时的内存，
+// 因此由运行时经本机只读 procedure 交出。只对本机开放（不进对端分类表）。计数随进程重启清零。
+export const runtimeDiagnosticRetentionProcessCountersSchema = z.object({
+	processId: z.number().int(),
+	processStartedAtIso: z.string(),
+	runtimeProcessInstanceId: z.string(),
+	runtimePort: z.number().int(),
+	diagnosticEventJournalWriteFailureCountByChannel: z.record(z.string(), z.number().int().nonnegative()),
+	retentionFloorBreachCountByLabel: z.record(z.string(), z.number().int().nonnegative()),
+	taskIncidentEventRecordingFailureCount: z.number().int().nonnegative(),
+	suppressedFailureCountBySite: z.record(z.string(), z.number().int().nonnegative()),
+	stderrMirror: z
+		.object({
+			currentSegmentFilePath: z.string().nullable(),
+			disabledReason: z.string().nullable(),
+			droppedLineCount: z.number().int().nonnegative(),
+		})
+		.nullable(),
+});
+export type RuntimeDiagnosticRetentionProcessCounters = z.infer<typeof runtimeDiagnosticRetentionProcessCountersSchema>;
+
 // 恢复期被暂存的 harness 通知：列出（只读，供 UI 决定要不要渲染一键放行入口）与放行（消费账本 →
 // 组装成一条 prompt → 经既有 sendTaskChatMessage 出口投递 → 解除恢复守卫）。
 // promptTextPreview 是截断过的预览：正文可能极长（子 agent 的完整 result 会整段塞在里面），列表接口
@@ -5374,6 +5723,8 @@ export type RuntimeDeferredRestorationHarnessNotificationsRequest = z.infer<
 export const runtimeDeferredRestorationHarnessNotificationsResponseSchema = z.object({
 	ok: z.boolean(),
 	notifications: z.array(runtimeDeferredRestorationHarnessNotificationSchema),
+	// 本轮暂存期间因超出暂存上限被转存（放行时不会带上）的通知条数；正文保存在 workspace 的 overflow 文件里。
+	overflowedNotificationCount: z.number().int().nonnegative().optional(),
 	error: z.string().optional(),
 });
 export type RuntimeDeferredRestorationHarnessNotificationsResponse = z.infer<
@@ -5397,6 +5748,14 @@ export const runtimeTaskChatSendResponseSchema = z.object({
 	error: z.string().optional(),
 	// 仅程序化投递（请求带 idempotencyKey）才有；人类聊天不写账本，故为 null。
 	terminalDelivery: terminalDeliveryReceiptSchema.nullable().optional(),
+	// 程序化消息发往不在跑的会话时，投递前尝试唤醒的结果（没有尝试就缺席）。CLI 据此在投递失败时说明原因与下一步。
+	programmaticMessageSessionWake: z
+		.object({
+			outcome: z.enum(["woken", "already_live", "ineligible", "failed"]),
+			reason: z.string().optional(),
+			error: z.string().optional(),
+		})
+		.optional(),
 });
 export type RuntimeTaskChatSendResponse = z.infer<typeof runtimeTaskChatSendResponseSchema>;
 
@@ -5634,6 +5993,16 @@ export const workspacePromptLibraryMutationSchema = z.discriminatedUnion("kind",
 					message: TASK_SCOPED_PROMPT_MUTATION_MISSING_TASK_ID_MESSAGE,
 					path: ["taskId"],
 				}),
+		),
+	}),
+	// 跨实例认领（ad16b）：把来源卡的任务作用域条目导入本机卡的会话桶。条目已按本机会话 ID 分好桶，
+	// 字段原样保留（时间戳、来源、保真度、草稿使用状态）。按 id 幂等：同一个桶里已有同 id 就跳过（重放）；
+	// 同 id 在别的桶里（A→B→A 时来源的已迁出卡还留着同一批条目）就换成由桶与 id 推出的确定新 id。
+	z.object({
+		kind: z.literal("import_task_scoped_prompts_from_peer_instance_claim"),
+		promptsByTaskId: z.record(
+			z.string().min(1),
+			z.array(storedPromptLibraryEntrySchema.extend({ scope: z.literal("task") })),
 		),
 	}),
 ]);
@@ -7564,10 +7933,30 @@ export const runtimeDailyWorkProgressAchievementSchema = z.object({
 	threshold: z.number().positive().nullable(),
 });
 export type RuntimeDailyWorkProgressAchievement = z.infer<typeof runtimeDailyWorkProgressAchievementSchema>;
+export const runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema = z
+	.number()
+	.int()
+	.min(0)
+	.max(8 * 60)
+	.multipleOf(30);
+export const runtimeSetDailyWorkProgressWorkDayStartRequestSchema = z.object({
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
+});
+export type RuntimeSetDailyWorkProgressWorkDayStartRequest = z.infer<
+	typeof runtimeSetDailyWorkProgressWorkDayStartRequestSchema
+>;
+export const runtimeSetDailyWorkProgressWorkDayStartResponseSchema = z.object({
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
+});
+export type RuntimeSetDailyWorkProgressWorkDayStartResponse = z.infer<
+	typeof runtimeSetDailyWorkProgressWorkDayStartResponseSchema
+>;
 export const runtimeDailyWorkProgressSummarySchema = z.object({
 	revision: z.number().int().nonnegative(),
 	dateKey: z.string(),
 	timeZone: z.string(),
+	// 运行时共享的工作日日界线（本地墙钟分钟）；与浏览器计算 dateKey 用的副本不一致时，浏览器须重算后再请求。
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
 	workspaceId: z.string().nullable(),
 	projects: z.array(z.object({ workspaceId: z.string(), projectName: z.string() })),
 	metrics: z.array(
@@ -7594,6 +7983,78 @@ export const runtimeDailyWorkProgressSummarySchema = z.object({
 	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
 });
 export type RuntimeDailyWorkProgressSummary = z.infer<typeof runtimeDailyWorkProgressSummarySchema>;
+const tokenCountSchema = z.number().int().nonnegative();
+// input 含未缓存输入与缓存写入（cache write）；cache read 单列；output 含 reasoning。
+export const runtimeDailyWorkProgressTokenUsageBreakdownSchema = z.object({
+	inputTokens: tokenCountSchema,
+	cacheWriteInputTokens: tokenCountSchema,
+	cacheReadInputTokens: tokenCountSchema,
+	outputTokens: tokenCountSchema,
+	reasoningOutputTokens: tokenCountSchema,
+	totalTokens: tokenCountSchema,
+	requestCount: tokenCountSchema,
+	/** 已定价部分的等效 API 费用；unpricedTokens > 0 时是下界。 */
+	estimatedCostUsd: z.number().nonnegative(),
+	unpricedTokens: tokenCountSchema,
+});
+export type RuntimeDailyWorkProgressTokenUsageBreakdown = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsageBreakdownSchema
+>;
+export const runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema =
+	runtimeDailyWorkProgressTokenUsageBreakdownSchema.extend({
+		providerId: z.string(),
+		providerDisplayName: z.string(),
+		/** Coding Plan 的套餐标识（如 Codex 的 pro）；转录未给出时为空串。 */
+		planLabel: z.string(),
+	});
+export type RuntimeDailyWorkProgressTokenUsageProviderBreakdown = z.infer<
+	typeof runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema
+>;
+export const runtimeDailyWorkProgressTokenUsageSummarySchema = z.object({
+	status: z.enum(["ready", "disabled", "unavailable"]),
+	unavailableReason: z.string().nullable(),
+	/** 运行时生成本响应的时刻；浏览器以它加本地经过时间为滚动窗口的锚点，不依赖设备时钟。 */
+	generatedAtEpochMs: z.number(),
+	dateKey: z.string(),
+	timeZone: z.string(),
+	workDayStartMinuteOfDay: runtimeDailyWorkProgressWorkDayStartMinuteOfDaySchema,
+	workspaceId: z.string().nullable(),
+	today: runtimeDailyWorkProgressTokenUsageBreakdownSchema,
+	todayByProvider: z.array(runtimeDailyWorkProgressTokenUsageProviderBreakdownSchema),
+	/** 之前 7 个完整工作日的日均；记录不足 7 个完整工作日时为 null。 */
+	sevenDayAverage: z
+		.object({ totalTokens: z.number().nonnegative(), estimatedCostUsd: z.number().nonnegative() })
+		.nullable(),
+	/** 近 24 小时按分钟、provider 与套餐聚合的稀疏序列，供滚动窗口在浏览器端求和。 */
+	recentMinuteBuckets: z.array(
+		runtimeDailyWorkProgressTokenUsageBreakdownSchema.extend({
+			minuteStartEpochMs: z.number(),
+			providerId: z.string(),
+			planLabel: z.string(),
+		}),
+	),
+	/** 约一年的工作日序列（稀疏，只含有用量的日子）。 */
+	dailySeries: z.array(
+		z.object({
+			dateKey: z.string(),
+			totalTokens: tokenCountSchema,
+			/** 只算输入与输出：含缓存写入，不含缓存读取。 */
+			inputOutputTokens: tokenCountSchema,
+			estimatedCostUsd: z.number().nonnegative(),
+			/** 价目快照里没有的模型或档位的 token；大于 0 时当天费用是下界。 */
+			unpricedTokens: tokenCountSchema,
+		}),
+	),
+	/** 有记录的最早工作日；更早的格子显示为无记录。 */
+	coverageStartDateKey: z.string().nullable(),
+	priceSnapshot: z.object({
+		asOfDate: z.string(),
+		sources: z.array(z.object({ providerId: z.string(), displayName: z.string(), sourceUrl: z.string() })),
+	}),
+	unpricedModelIds: z.array(z.string()),
+	coverage: z.object({ status: z.enum(["loading", "partial", "complete"]), warnings: z.array(z.string()) }),
+});
+export type RuntimeDailyWorkProgressTokenUsageSummary = z.infer<typeof runtimeDailyWorkProgressTokenUsageSummarySchema>;
 export const runtimeClaimDailyWorkProgressCelebrationsRequestSchema = runtimeDailyWorkProgressRequestSchema.extend({
 	achievementIds: z.array(z.string().max(1024)).max(100),
 });

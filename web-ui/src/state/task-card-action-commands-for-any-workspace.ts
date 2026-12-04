@@ -152,8 +152,6 @@ export async function moveTaskCardBetweenNonTrashColumnsThroughRuntime(input: {
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs?: number;
 	targetBoardColumnId: BoardColumnId;
-	// 拖放落点；缺省 = 列顶（与浏览器既有的「移列即置顶」一致）。
-	insertAtIndexWithinTargetBoardColumn?: number;
 	currentProjectBoardForOptimisticOverlay?: BoardData;
 	boardMutationInitiator?: WebUiBoardMutationInitiator;
 }): Promise<TaskCardActionCommandExecutionResult<RuntimeTaskCardActionMoveBetweenNonTrashColumnsResponse>> {
@@ -166,7 +164,7 @@ export async function moveTaskCardBetweenNonTrashColumnsThroughRuntime(input: {
 			expectedTaskCardMoveIntoBoardColumn(
 				input.currentProjectBoardForOptimisticOverlay,
 				input.targetBoardColumnId,
-				input.insertAtIndexWithinTargetBoardColumn,
+				undefined,
 			),
 		),
 		sendCommand: () =>
@@ -176,9 +174,6 @@ export async function moveTaskCardBetweenNonTrashColumnsThroughRuntime(input: {
 					? { expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs }
 					: {}),
 				targetBoardColumnId: input.targetBoardColumnId,
-				...(input.insertAtIndexWithinTargetBoardColumn !== undefined
-					? { insertAtIndexWithinTargetBoardColumn: input.insertAtIndexWithinTargetBoardColumn }
-					: {}),
 				boardMutationInitiator: input.boardMutationInitiator ?? "web_ui_user_gesture",
 			}),
 		readTaskCardSnapshotsAfterAction: (response) => [response.taskCardSnapshotAfterAction],
@@ -334,8 +329,6 @@ export async function moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThr
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs?: number;
 	taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
-	// 拖放 / 动画落点；缺省 = 列顶。
-	insertAtIndexWithinDoneBoardColumn?: number;
 	currentProjectBoardForOptimisticOverlay?: BoardData;
 	boardMutationInitiator?: WebUiBoardMutationInitiator;
 	// 卡片受 Post-Deploy Verification 门禁时的结案原因 / 确认项；缺省 = 不受门禁或尚未问过原因（受门禁时服务端拒绝）。
@@ -361,11 +354,7 @@ export async function moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThr
 		commandKind: "move_task_card_into_done_stopping_sessions_and_deleting_worktree",
 		expectedBoardEffectByTaskId: expectedBoardEffectsForSingleTaskCard(
 			input.taskId,
-			expectedTaskCardMoveIntoBoardColumn(
-				input.currentProjectBoardForOptimisticOverlay,
-				"trash",
-				input.insertAtIndexWithinDoneBoardColumn,
-			),
+			expectedTaskCardMoveIntoBoardColumn(input.currentProjectBoardForOptimisticOverlay, "trash", undefined),
 		),
 		sendCommand: () =>
 			moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeInWorkspace(input.workspaceId, {
@@ -378,10 +367,6 @@ export async function moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThr
 					: {}),
 				...(taskCommentToAppendWhenMovingIntoDone ? { taskCommentToAppendWhenMovingIntoDone } : {}),
 				boardMutationInitiator: input.boardMutationInitiator ?? "web_ui_user_gesture",
-				// 落点必须发给服务端：只进 overlay 的话，广播回灌后卡片会跳回列顶。
-				...(input.insertAtIndexWithinDoneBoardColumn !== undefined
-					? { insertAtIndexWithinDoneBoardColumn: input.insertAtIndexWithinDoneBoardColumn }
-					: {}),
 				...(input.postDeployVerificationDoneEntryClosure
 					? { postDeployVerificationDoneEntryClosure: input.postDeployVerificationDoneEntryClosure }
 					: {}),

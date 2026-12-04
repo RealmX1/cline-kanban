@@ -1,7 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { buildDetailTaskUrl, parseDetailTaskIdFromSearch } from "@/hooks/app-utils";
+import { buildDetailTaskUrl, parseDetailTaskIdFromSearch, parseProjectIdFromPathname } from "@/hooks/app-utils";
 import { findCardSelection } from "@/state/board-state";
 import type { BoardData } from "@/types";
 import { useWindowEvent } from "@/utils/react-use";
@@ -9,10 +9,7 @@ import { useWindowEvent } from "@/utils/react-use";
 interface UseDetailTaskNavigationInput {
 	board: BoardData;
 	currentProjectId: string | null;
-	isAwaitingWorkspaceSnapshot: boolean;
-	isInitialRuntimeLoad: boolean;
-	isProjectSwitching: boolean;
-	isWorkspaceMetadataPending: boolean;
+	isCurrentProjectBoardSettled: boolean;
 	onDetailClosed?: () => void;
 }
 
@@ -23,29 +20,37 @@ export interface UseDetailTaskNavigationResult {
 	handleBack: () => void;
 }
 
+function readTaskLinkFromLocation() {
+	if (typeof window === "undefined") return null;
+	const taskId = parseDetailTaskIdFromSearch(window.location.search);
+	if (!taskId) return null;
+	return { taskId, projectId: parseProjectIdFromPathname(window.location.pathname) };
+}
+
 export function useDetailTaskNavigation({
 	board,
 	currentProjectId,
-	isAwaitingWorkspaceSnapshot,
-	isInitialRuntimeLoad,
-	isProjectSwitching,
-	isWorkspaceMetadataPending,
+	isCurrentProjectBoardSettled,
 	onDetailClosed,
 }: UseDetailTaskNavigationInput): UseDetailTaskNavigationResult {
-	const [selectedTaskId, setSelectedTaskId] = useState<string | null>(() => {
-		if (typeof window === "undefined") {
-			return null;
-		}
-		return parseDetailTaskIdFromSearch(window.location.search);
-	});
+	const [pendingTaskLink, setPendingTaskLink] = useState(readTaskLinkFromLocation);
+	const [confirmedTaskId, setSelectedTaskIdState] = useState<string | null>(null);
+	const setSelectedTaskId: Dispatch<SetStateAction<string | null>> = useCallback((nextTaskId) => {
+		setPendingTaskLink(null);
+		setSelectedTaskIdState(nextTaskId);
+	}, []);
 	const previousProjectIdRef = useRef<string | null | undefined>(undefined);
 	const onDetailClosedRef = useRef(onDetailClosed);
-	const selectedCard = useMemo(() => {
-		if (!selectedTaskId) {
-			return null;
-		}
-		return findCardSelection(board, selectedTaskId);
-	}, [board, selectedTaskId]);
+	const canResolveTaskLink =
+		isCurrentProjectBoardSettled &&
+		currentProjectId !== null &&
+		(pendingTaskLink?.projectId === null || pendingTaskLink?.projectId === currentProjectId);
+	const candidateTaskId = pendingTaskLink ? (canResolveTaskLink ? pendingTaskLink.taskId : null) : confirmedTaskId;
+	const selectedCard = useMemo(
+		() => (candidateTaskId ? findCardSelection(board, candidateTaskId) : null),
+		[board, candidateTaskId],
+	);
+	const selectedTaskId = pendingTaskLink ? (selectedCard?.card.id ?? null) : confirmedTaskId;
 
 	useEffect(() => {
 		onDetailClosedRef.current = onDetailClosed;
@@ -54,7 +59,7 @@ export function useDetailTaskNavigation({
 	const closeDetail = useCallback(() => {
 		setSelectedTaskId(null);
 		onDetailClosedRef.current?.();
-	}, []);
+	}, [setSelectedTaskId]);
 
 	useEffect(() => {
 		const previousProjectId = previousProjectIdRef.current;
@@ -65,31 +70,30 @@ export function useDetailTaskNavigation({
 		if (previousProjectId === currentProjectId) {
 			return;
 		}
-		closeDetail();
-	}, [closeDetail, currentProjectId]);
+		setSelectedTaskIdState(null);
+		onDetailClosedRef.current?.();
+	}, [currentProjectId]);
 
 	useEffect(() => {
-		if (
-			selectedTaskId &&
-			(isInitialRuntimeLoad || isProjectSwitching || isAwaitingWorkspaceSnapshot || isWorkspaceMetadataPending)
-		) {
-			return;
-		}
-		if (selectedTaskId && !selectedCard) {
+		if (!isCurrentProjectBoardSettled) return;
+		if (pendingTaskLink) {
+			setPendingTaskLink(null);
+			setSelectedTaskIdState(selectedTaskId);
+		} else if (selectedTaskId && !selectedCard) {
 			closeDetail();
 		}
 	}, [
+		board,
 		closeDetail,
-		isAwaitingWorkspaceSnapshot,
-		isInitialRuntimeLoad,
-		isProjectSwitching,
-		isWorkspaceMetadataPending,
+		currentProjectId,
+		isCurrentProjectBoardSettled,
+		pendingTaskLink,
 		selectedCard,
 		selectedTaskId,
 	]);
 
 	useEffect(() => {
-		if (typeof window === "undefined") {
+		if (typeof window === "undefined" || pendingTaskLink) {
 			return;
 		}
 		const currentUrl = new URL(window.location.href);
@@ -108,13 +112,11 @@ export function useDetailTaskNavigation({
 			return;
 		}
 		window.history.replaceState(window.history.state, "", nextUrl);
-	}, [selectedTaskId]);
+	}, [pendingTaskLink, selectedTaskId]);
 
 	const handleTaskDetailPopState = useCallback(() => {
-		if (typeof window === "undefined") {
-			return;
-		}
-		setSelectedTaskId(parseDetailTaskIdFromSearch(window.location.search));
+		setPendingTaskLink(readTaskLinkFromLocation());
+		setSelectedTaskIdState(null);
 		onDetailClosedRef.current?.();
 	}, []);
 	useWindowEvent("popstate", handleTaskDetailPopState);

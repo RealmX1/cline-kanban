@@ -49,6 +49,27 @@ export type NativeAgentConversationAcceptedUserPromptObservation = NativeAgentCo
 		observedSubmissionId?: string;
 	};
 export interface CreateNativeAgentConversationActivityObserverOptions {
+	// 首次建立转录基线时已在其中的本代真人输入：只作历史补证，不是接受边沿（见读取器同名字段）。
+	onAcceptedUserInputsAlreadyPresentWhenActivityBaselineWasEstablished?: (
+		observation: {
+			conversationSessionId: string;
+			workspaceId: string;
+			runtimeSessionIncarnationId: string;
+			nativeSessionId: string;
+		},
+		acceptedUserInputs: readonly NativeAgentConversationTranscriptActivityObservation[],
+		baselineCoversWholeIncarnation: boolean,
+	) => Promise<void> | void;
+	// Claude 的 Esc 中断不发 hook；转录里的中断标记是会话已交还用户的唯一语义证据（只传最新一条）。
+	onClaudeCodeUserInterruptionObserved?: (
+		observation: {
+			conversationSessionId: string;
+			workspaceId: string;
+			runtimeSessionIncarnationId: string;
+			nativeSessionId: string;
+		},
+		marker: { eventId: string; observedAtMs: number },
+	) => Promise<void> | void;
 	onPromptSubmissionAcceptanceReconciliation?: (
 		conversationSessionId: string,
 		workspaceId: string,
@@ -599,6 +620,28 @@ export function createNativeAgentConversationActivityObserver(
 							state.candidateExpiresAtMs = null;
 					}
 
+					const acceptedUserInputsAlreadyPresentWhenBaselineWasEstablished =
+						result.acceptedUserInputsAlreadyPresentWhenBaselineWasEstablished;
+					const baselineNativeSessionId =
+						summaryBeforeRead.agentNativeConversationSessionIdentity?.nativeSessionId;
+					if (
+						acceptedUserInputsAlreadyPresentWhenBaselineWasEstablished?.length &&
+						summaryBeforeRead.runtimeSessionIncarnationId &&
+						baselineNativeSessionId
+					) {
+						await options.onAcceptedUserInputsAlreadyPresentWhenActivityBaselineWasEstablished?.(
+							{
+								conversationSessionId: summaryBeforeRead.taskId,
+								workspaceId: state.workspaceId,
+								runtimeSessionIncarnationId: summaryBeforeRead.runtimeSessionIncarnationId,
+								nativeSessionId: baselineNativeSessionId,
+							},
+							acceptedUserInputsAlreadyPresentWhenBaselineWasEstablished,
+							result.acceptedUserInputsBaselineCoversWholeIncarnation === true,
+						);
+						if (!isReadStillCurrent()) return;
+					}
+
 					for (const event of result.events) {
 						if (!isReadStillCurrent()) return;
 						const observation = { ...context(state), ...event };
@@ -631,6 +674,25 @@ export function createNativeAgentConversationActivityObserver(
 							if (!hasReplacementSubmissionCandidate()) state.candidateExpiresAtMs = null;
 						}
 					}
+					// 中断标记放在本批事件之后：同批里中断之后又有新输入时，下游按时间判定它已过时。
+					const latestClaudeCodeUserInterruptionMarker = result.claudeCodeUserInterruptionMarkers?.at(-1);
+					const interruptionNativeSessionId =
+						summaryBeforeRead.agentNativeConversationSessionIdentity?.nativeSessionId;
+					if (
+						latestClaudeCodeUserInterruptionMarker &&
+						summaryBeforeRead.runtimeSessionIncarnationId &&
+						interruptionNativeSessionId &&
+						isReadStillCurrent()
+					)
+						await options.onClaudeCodeUserInterruptionObserved?.(
+							{
+								conversationSessionId: summaryBeforeRead.taskId,
+								workspaceId: state.workspaceId,
+								runtimeSessionIncarnationId: summaryBeforeRead.runtimeSessionIncarnationId,
+								nativeSessionId: interruptionNativeSessionId,
+							},
+							latestClaudeCodeUserInterruptionMarker,
+						);
 					// 实时事件仍按自身事实处理；旧有损候选只通过已完成唯一性核验的历史出口确认。
 					if (
 						reconciliation &&

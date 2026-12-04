@@ -35,7 +35,7 @@ for (const cardWidth of [200, 240, 320, 480]) {
 	test(`${cardWidth}px 卡宽：普通统计变化保持中间列起点，Files 图标保留可访问文件数`, async ({ page }) => {
 		await page.setViewportSize({ width: 1600, height: 1100 });
 		await mountCardMetadataHarness(page, `cardWidth=${cardWidth}`);
-		const hosts = ["all-projects", "project-specific", "standard-board"];
+		const hosts = ["all-projects", "focused-copy", "standard-board"];
 		const before = await Promise.all(
 			hosts.map((host) =>
 				measureTaskCardSummaryMetadataCellGeometry(
@@ -62,7 +62,7 @@ for (const cardWidth of [200, 240, 320, 480]) {
 		const populatedProjectWidths: number[] = [];
 		for (const zeroStatistics of [false, true]) {
 			await mountCardMetadataHarness(page, `${zeroStatistics ? "zeroStatistics&" : ""}cardWidth=${cardWidth}`);
-			for (const [index, host] of ["all-projects", "project-specific", "standard-board"].entries()) {
+			for (const [index, host] of ["all-projects", "focused-copy", "standard-board"].entries()) {
 				const summary = page.locator(
 					`[data-layout-host="${host}"] [data-task-card-secondary-metadata-row]:visible`,
 				);
@@ -109,7 +109,7 @@ for (const cardWidth of [200, 240, 320, 480]) {
 		}
 		await page.screenshot({ path: test.info().outputPath(`summary-grid-large-statistics-${cardWidth}.png`) });
 		const project = summary.locator("[data-task-card-project-metadata-group]");
-		for (const host of ["all-projects", "project-specific", "standard-board"]) {
+		for (const host of ["all-projects", "focused-copy", "standard-board"]) {
 			await expect(
 				page.locator(`[data-layout-host="${host}"] [data-task-card-project-metadata-group]:visible`),
 			).toHaveAttribute("aria-label", "很长的项目名称-project-with-a-long-name-and-repository-context");
@@ -174,7 +174,7 @@ for (const activation of ["mouse", "touch"] as const) {
 
 test("已知零值统计隐藏内容，但保留固定摘要单元格", async ({ page }) => {
 	const errors = await mountCardMetadataHarness(page, "zeroStatistics");
-	for (const host of ["all-projects", "project-specific", "standard-board"]) {
+	for (const host of ["all-projects", "focused-copy", "standard-board"]) {
 		const summary = page.locator(`[data-layout-host="${host}"] [data-task-card-secondary-metadata-row]:visible`);
 		await expect(summary.locator("[data-task-card-summary-cell]")).toHaveCount(6);
 		await expect(summary.locator('[data-task-card-summary-cell="dirty"]')).toBeEmpty();
@@ -298,7 +298,7 @@ for (const width of [1280, 768, 390, 360]) {
 			await expect(title).toBeVisible();
 			for (const host of [
 				allProjects,
-				page.locator('[data-layout-host="project-specific"]'),
+				page.locator('[data-layout-host="focused-copy"]'),
 				page.locator('[data-layout-host="standard-board"]'),
 			]) {
 				await expect(host.getByRole("button", { name: "部署覆盖：2/5 个已知提交" })).toBeVisible();
@@ -337,7 +337,7 @@ for (const width of [1280, 768, 390, 360]) {
 			// 精简行的元信息宿主不接指针事件，创建时间自身仍需能触发原生 title 提示。
 			await expect(row.locator("[data-task-created-at-pill]:visible")).toHaveCSS("pointer-events", "auto");
 			const deploymentIndicator = page
-				.locator('[data-layout-host="project-specific"]')
+				.locator('[data-layout-host="focused-copy"]')
 				.getByRole("button", { name: "部署覆盖：2/5 个已知提交" });
 			await deploymentIndicator.click();
 			const deploymentDetails = page.getByRole("dialog", { name: "当前部署的提交覆盖" });
@@ -422,7 +422,7 @@ for (const width of [1280, 768, 390, 360]) {
 			}
 			for (const host of [
 				allProjects,
-				page.locator('[data-layout-host="project-specific"]'),
+				page.locator('[data-layout-host="focused-copy"]'),
 				page.locator('[data-layout-host="standard-board"]'),
 			]) {
 				await page.mouse.move(width - 5, 5, { steps: 5 });
@@ -443,7 +443,7 @@ for (const width of [1280, 768, 390, 360]) {
 				if (mode === "inplace") await page.getByRole("button", { name: "切换工作区类型", exact: true }).click();
 				for (const host of [
 					allProjects,
-					page.locator('[data-layout-host="project-specific"]'),
+					page.locator('[data-layout-host="focused-copy"]'),
 					page.locator('[data-layout-host="standard-board"]'),
 				]) {
 					const icon = host.locator(`[data-task-workspace-mode-icon="${mode}"]:visible`);
@@ -501,7 +501,7 @@ for (const width of [1280, 768, 390, 360]) {
 			await page.getByRole("button", { name: "模拟部署回滚", exact: true }).click();
 			for (const host of [
 				allProjects,
-				page.locator('[data-layout-host="project-specific"]'),
+				page.locator('[data-layout-host="focused-copy"]'),
 				page.locator('[data-layout-host="standard-board"]'),
 			]) {
 				await expect(host.getByRole("button", { name: "部署覆盖：0/5 个已知提交" })).toBeVisible();

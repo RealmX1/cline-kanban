@@ -96,6 +96,12 @@ it("重开已有草稿不自动付费；按键仅编辑，关闭会等待持久�
 	await act(() => hook.result.current.close());
 	expect(hook.result.current.open).toBe(false);
 	expect(persisted.initialPrompt).toBe("用户手改需求");
+	expect(mocked.save).toHaveBeenCalledWith(
+		expect.objectContaining({
+			userTaskDescription: "用户的新范围",
+			userTaskDescriptionWasEditedByUser: true,
+		}),
+	);
 	await act(() => hook.result.current.begin());
 	expect(hook.result.current.draft?.initialPrompt).toBe("用户手改需求");
 	expect(mocked.generate).not.toHaveBeenCalled();
@@ -118,10 +124,26 @@ it("生成期间可继续编辑，迟到的结果不能抹掉本地输入", asyn
 	});
 	act(() => hook.result.current.edit({ initialPrompt: "生成期间输入", initialPromptWasEditedByUser: true }));
 	await act(async () => {
-		finish({ ...persisted, revision: 3, initialPrompt: "迟到模型结果" });
+		persisted = {
+			...persisted,
+			revision: 3,
+			userTaskDescription: "服务端说明",
+			generatedFromDescription: "服务端说明",
+		};
+		finish({ ...persisted, initialPrompt: "迟到模型结果" });
 		await generation;
 	});
-	expect(hook.result.current.draft?.initialPrompt).toBe("生成期间输入");
+	expect(hook.result.current.draft).toMatchObject({
+		initialPrompt: "生成期间输入",
+		userTaskDescription: "服务端说明",
+		generatedFromDescription: "服务端说明",
+	});
 	await act(() => hook.result.current.close());
 	expect(persisted.initialPrompt).toBe("生成期间输入");
+	expect(mocked.save).toHaveBeenCalledWith(
+		expect.objectContaining({
+			userTaskDescription: "服务端说明",
+			userTaskDescriptionWasEditedByUser: false,
+		}),
+	);
 });

@@ -63,6 +63,8 @@ export const ACTIVE_PROCESS_STATE_FIELD_DISPOSITION_ACROSS_RUNTIME_RESTART = {
 	// 新 runtime 里是新的一「代」：上一个 runtime 发给 API 调用方的令牌随进程一起失效。
 	terminalSessionIncarnationToken: "reset_on_adoption",
 	terminalSessionIncarnationSpawnedAtEpochMs: "taken_from_agent_session_pty_host",
+	antigravityNativeConversationObserved: "carried_in_adoption_record",
+	antigravityStartupContext: "carried_in_adoption_record",
 	kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch: "carried_in_adoption_record",
 	recentlyAppliedHookEventDeliveryIdempotencyKeys: "carried_in_adoption_record",
 } as const satisfies Record<keyof ActiveProcessState, ActiveProcessStateFieldDispositionAcrossRuntimeRestart>;
@@ -126,6 +128,8 @@ export function captureActiveProcessStateFieldsCarriedInAdoptionRecord(
 		interceptRestorationHarnessGeneratedTaskNotificationsUntilFirstExplicitUserTurnEnds:
 			active.interceptRestorationHarnessGeneratedTaskNotificationsUntilFirstExplicitUserTurnEnds,
 		hasEverLocatedTerminalInputBoxOnScreen: active.hasEverLocatedTerminalInputBoxOnScreen,
+		antigravityNativeConversationObserved: active.antigravityNativeConversationObserved,
+		antigravityStartupContext: active.antigravityStartupContext && { ...active.antigravityStartupContext },
 		kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch:
 			active.kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch,
 		recentlyAppliedHookEventDeliveryIdempotencyKeys: [...active.recentlyAppliedHookEventDeliveryIdempotencyKeys],

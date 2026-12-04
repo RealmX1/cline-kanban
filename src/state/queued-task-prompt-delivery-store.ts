@@ -58,6 +58,7 @@ import {
 } from "../core/managed-task-prompt-delivery";
 import {
 	isQueuedTaskPromptDeliveryAwaitingDispatch,
+	MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY,
 	QUEUED_TASK_PROMPT_DELIVERY_EXPIRY_MS,
 } from "../core/queued-task-prompt-delivery-dispatch-eligibility";
 import { collectQueuedTaskPromptDeliveryChainFromHead } from "../core/queued-task-prompt-delivery-merge";
@@ -69,6 +70,10 @@ import {
 import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { mirrorProgrammaticInjectionQueueTransitionsIntoInjectionLedger } from "./mirror-queued-programmatic-injection-outcomes-into-injection-ledger";
+import {
+	appendQueuedTaskPromptDeliveryHistoryRecords,
+	resolveQueuedTaskPromptDeliveryHistoryArchiveReason,
+} from "./queued-task-prompt-delivery-history-archive";
 import { getThisRuntimeProcessInstanceId } from "./runtime-process-instance-heartbeat-registry";
 import { getWorkspaceDirectoryPath, getWorkspacesRootPath } from "./workspace-state";
 
@@ -78,8 +83,9 @@ const QUEUED_TASK_PROMPT_DELIVERIES_FILENAME = "queued-task-prompt-deliveries.js
 export const MAX_QUEUED_TASK_PROMPT_DELIVERIES_PER_TASK = 20;
 export const MAX_QUEUED_TASK_PROMPT_DELIVERIES_PER_WORKSPACE = 200;
 
-// 终态条目（delivered / failed / cancelled / expired）保留多久供 UI 展示后再裁掉。
-// 与排队意图的保质期同为 24h 不是巧合：两者都是「隔夜还想看见、隔周不必再看」这一条直觉。
+// 终态条目在**热文件**里保留多久（delivered / failed / cancelled / expired）。到期后移入按任务划分的只追加历史，
+// 不再删除（queued-task-prompt-delivery-history-archive.ts），Queue 面板可按需加载更早的记录。
+// 与排队意图的保质期同为 24h：热文件只承担「近期工作集」，长期留存由归档承担。
 export const SETTLED_QUEUED_TASK_PROMPT_DELIVERY_RETENTION_MS = QUEUED_TASK_PROMPT_DELIVERY_EXPIRY_MS;
 
 // 有界重试：同一条意图最多真正交给 transport 三次。上限不是防抖，是防「一条注定发不出去的 prompt
@@ -624,8 +630,12 @@ export function applyQueuedTaskPromptDeliveryMutation(
 	}
 
 	if (mutation.kind === "retry_settled_failed_queued_prompt_delivery") {
+		// 「已由人工送达、未再次发送」的条目同样允许重排：去重是近似判断，人若认为没送到可以亲手再排一次。
 		const failedEntry = entries.find(
-			(entry) => entry.queueEntryId === mutation.queueEntryId && entry.deliveryState === "settled_failed",
+			(entry) =>
+				entry.queueEntryId === mutation.queueEntryId &&
+				(entry.deliveryState === "settled_failed" ||
+					(entry.deliveryState === "settled_delivered" && entry.managedDelivery?.matchedHumanNativeInput != null)),
 		);
 		if (!failedEntry || !isManagedTaskPromptDeliveryScheduledAfterAgentTurn(failedEntry)) {
 			return snapshot;
@@ -709,6 +719,21 @@ async function quarantineUnreadableQueueFileBeforeOverwrite(
 
 // 持锁读-改-写的唯一实现。所有写入口（意图 mutation、dispatcher 三原子、启动清扫）都经它，
 // 于是「锁内重读」这条不变量只需在一处成立——程序化条目的账本镜像也因此只需挂在这一处。
+// 写前在、写后不在的条目（按任务 + queueEntryId）。退役的自动消息只读保留、从不被裁，不进归档。
+export function collectQueuedTaskPromptDeliveryEntriesLeavingHotFile(
+	before: WorkspaceQueuedTaskPromptDeliverySnapshot,
+	after: WorkspaceQueuedTaskPromptDeliverySnapshot,
+): QueuedTaskPromptDeliveryEntry[] {
+	const leaving: QueuedTaskPromptDeliveryEntry[] = [];
+	for (const [taskId, entries] of Object.entries(before.entriesByTaskId)) {
+		const remainingQueueEntryIds = new Set((after.entriesByTaskId[taskId] ?? []).map((entry) => entry.queueEntryId));
+		for (const entry of entries)
+			if (!remainingQueueEntryIds.has(entry.queueEntryId) && !isRetiredRvfAutomaticQueuedDelivery(entry))
+				leaving.push(entry);
+	}
+	return leaving;
+}
+
 export async function updateWorkspaceQueuedTaskPromptDeliveriesUnderLock<TResult>(
 	workspaceId: string,
 	transform: (current: WorkspaceQueuedTaskPromptDeliverySnapshot) => {
@@ -726,6 +751,27 @@ export async function updateWorkspaceQueuedTaskPromptDeliveriesUnderLock<TResult
 		if (next === currentRead.snapshot) return { before: currentRead.snapshot, after: currentRead.snapshot, result };
 		if (currentRead.filePresentButUnreadable)
 			await quarantineUnreadableQueueFileBeforeOverwrite(queuePath, nowEpochMs, quarantineDiscriminator);
+		// 离开热文件的条目先进只追加历史再写热文件（见 queued-task-prompt-delivery-history-archive.ts）。
+		// 归档失败就整次写入失败：热文件不改，条目留着下次再归档，而不是悄悄丢掉。
+		await appendQueuedTaskPromptDeliveryHistoryRecords(
+			workspaceId,
+			// 写前快照先按时间收敛过期（与 mutation 看到的状态一致），过期后被 Dismiss 的条目才以 expired 归档。
+			collectQueuedTaskPromptDeliveryEntriesLeavingHotFile(
+				withExpiredQueuedEntriesSettled(currentRead.snapshot, nowEpochMs),
+				next,
+			).map((entry) => ({
+				schemaVersion: 1 as const,
+				archivedAt: nowEpochMs,
+				archiveReason: resolveQueuedTaskPromptDeliveryHistoryArchiveReason({
+					entry,
+					entryIsTerminal: !isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState),
+					writeDiscriminator: quarantineDiscriminator,
+					nowEpochMs,
+					settledEntryRetentionMs: SETTLED_QUEUED_TASK_PROMPT_DELIVERY_RETENTION_MS,
+				}),
+				entry,
+			})),
+		);
 		await lockedFileSystem.writeJsonFileAtomic(queuePath, next satisfies WorkspaceQueuedTaskPromptDeliverySnapshot, {
 			lock: null,
 		});
@@ -936,6 +982,120 @@ export async function releaseQueuedTaskPromptDeliveryClaim(input: {
 	return snapshot;
 }
 
+// 唤醒被看板空闲回收的会话之前，先在队首程序化条目上落盘一次尝试（outcome=null）。锁内复核：
+// 条目仍在等发（未落定、未过期）且仍是该任务的队首；同一个被回收的活体至多一次、每条至多
+// MAXIMUM_…_PER_QUEUED_PROGRAMMATIC_ENTRY 次。dispatcher 在锁外选的候选，等锁期间可能已过期，
+// 也可能被人排的条目插到前面——那时不该再拉起会话、消耗预算。recorded=false 表示不该唤醒。
+// 先落盘再唤醒：进程若在唤醒途中退出，记录仍在，不会在下一次触发时重复唤醒同一个活体。
+export async function recordQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt(input: {
+	workspaceId: string;
+	taskId: string;
+	queueEntryId: string;
+	reclaimedRuntimeSessionIncarnationId: string;
+	nowEpochMs?: number;
+}): Promise<{ snapshot: WorkspaceQueuedTaskPromptDeliverySnapshot; recorded: boolean }> {
+	const nowEpochMs = input.nowEpochMs ?? Date.now();
+	const { snapshot, result } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
+		input.workspaceId,
+		(current) => {
+			const entries = getTaskEntries(current, input.taskId);
+			const target = entries.find((entry) => entry.queueEntryId === input.queueEntryId);
+			const attempts = target?.reclaimedAgentSessionWakeAttempts ?? [];
+			const currentHead = entries.find((entry) => isQueuedTaskPromptDeliveryAwaitingDispatch(entry, nowEpochMs));
+			if (
+				!target ||
+				target !== currentHead ||
+				target.deliveryState !== "queued" ||
+				!isQueuedTaskPromptDeliveryProgrammaticInjection(target) ||
+				attempts.length >= MAXIMUM_RECLAIMED_AGENT_SESSION_WAKE_ATTEMPTS_PER_QUEUED_PROGRAMMATIC_ENTRY ||
+				attempts.some(
+					(attempt) => attempt.reclaimedRuntimeSessionIncarnationId === input.reclaimedRuntimeSessionIncarnationId,
+				)
+			)
+				return { next: current, result: false };
+			return {
+				next: withTaskEntries(
+					current,
+					input.taskId,
+					entries.map((entry) =>
+						entry === target
+							? {
+									...entry,
+									reclaimedAgentSessionWakeAttempts: [
+										...attempts,
+										{
+											reclaimedRuntimeSessionIncarnationId: input.reclaimedRuntimeSessionIncarnationId,
+											attemptedAt: nowEpochMs,
+											outcome: null,
+										},
+									],
+								}
+							: entry,
+					),
+				),
+				result: true,
+			};
+		},
+		nowEpochMs,
+		"record-reclaimed-agent-session-wake-attempt",
+	);
+	return { snapshot, recorded: result };
+}
+
+// 补写唤醒结果。只改该活体那条仍为 null 的记录；条目此间已落定或被删时原样返回。
+export async function settleQueuedProgrammaticDeliveryReclaimedAgentSessionWakeAttempt(input: {
+	workspaceId: string;
+	taskId: string;
+	queueEntryId: string;
+	reclaimedRuntimeSessionIncarnationId: string;
+	outcome: NonNullable<
+		NonNullable<QueuedTaskPromptDeliveryEntry["reclaimedAgentSessionWakeAttempts"]>[number]["outcome"]
+	>;
+	nowEpochMs?: number;
+}): Promise<WorkspaceQueuedTaskPromptDeliverySnapshot> {
+	const nowEpochMs = input.nowEpochMs ?? Date.now();
+	const { snapshot } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
+		input.workspaceId,
+		(current) => {
+			const entries = getTaskEntries(current, input.taskId);
+			const target = entries.find((entry) => entry.queueEntryId === input.queueEntryId);
+			const attempts = target?.reclaimedAgentSessionWakeAttempts;
+			if (
+				!target ||
+				!attempts?.some(
+					(attempt) =>
+						attempt.reclaimedRuntimeSessionIncarnationId === input.reclaimedRuntimeSessionIncarnationId &&
+						attempt.outcome === null,
+				)
+			)
+				return { next: current, result: null };
+			return {
+				next: withTaskEntries(
+					current,
+					input.taskId,
+					entries.map((entry) =>
+						entry === target
+							? {
+									...entry,
+									reclaimedAgentSessionWakeAttempts: attempts.map((attempt) =>
+										attempt.reclaimedRuntimeSessionIncarnationId ===
+											input.reclaimedRuntimeSessionIncarnationId && attempt.outcome === null
+											? { ...attempt, outcome: input.outcome }
+											: attempt,
+									),
+								}
+							: entry,
+					),
+				),
+				result: null,
+			};
+		},
+		nowEpochMs,
+		"settle-reclaimed-agent-session-wake-attempt",
+	);
+	return snapshot;
+}
+
 // 结算形状的真相在 src/core/queued-task-prompt-delivery-outcome-routing.ts（回执 → 去向的路由表就在它旁边）。
 export type { QueuedTaskPromptDeliverySettlement };
 
@@ -994,6 +1154,9 @@ export async function settleQueuedTaskPromptDelivery(input: {
 									managedDelivery: {
 										...resolveManagedTaskPromptDeliveryMetadata(entry),
 										terminalDeliveryReceipt: input.settlement.terminalDeliveryReceiptForInjectionLedger,
+										...(input.settlement.matchedHumanNativeInput
+											? { matchedHumanNativeInput: input.settlement.matchedHumanNativeInput }
+											: {}),
 									},
 								}
 							: withInjectionReceipt;

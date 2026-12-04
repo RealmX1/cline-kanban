@@ -1,5 +1,8 @@
 import { assertedInterWorkUnitRelationSchema } from "../core/inter-work-unit-asserted-relation-kind-registry-contract";
-import type { InterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
+import type {
+	InterWorkUnitRelationWorkUnitReference,
+	RecordedInterWorkUnitRelationEndpointWorkUnitReference,
+} from "../core/inter-work-unit-relation-ledger-event-contract";
 import type {
 	RelationModelingPreviewRequest,
 	RelationModelingPreviewResponse,
@@ -12,6 +15,8 @@ import type { RecordedInterWorkUnitRelationProjectionReader } from "../inter-wor
 import { collectBoundedRelationModelingNeighborhood } from "../inter-work-unit-relation-ledger/relation-modeling-multi-hop-preview";
 import {
 	buildWorkUnitDisplayEntries,
+	collectKanbanInstanceDisplayNameSnapshotsFromRecordedRelations,
+	type KanbanInstanceDisplayNameLookupByPersistentKanbanInstanceId,
 	type WorkspaceRepositoryPathLookupByWorkspaceId,
 } from "../inter-work-unit-relation-ledger/work-unit-relation-neighborhood-summary-assembly";
 
@@ -20,6 +25,7 @@ export async function buildRelationModelingPreview(
 	root: InterWorkUnitRelationWorkUnitReference | null,
 	input: RelationModelingPreviewRequest,
 	getWorkspacePathById: WorkspaceRepositoryPathLookupByWorkspaceId,
+	lookupKanbanInstanceDisplayName?: KanbanInstanceDisplayNameLookupByPersistentKanbanInstanceId,
 ): Promise<RelationModelingPreviewResponse> {
 	const state = reader.projectionState;
 	input = {
@@ -33,7 +39,8 @@ export async function buildRelationModelingPreview(
 		})),
 	};
 	const rootWorkUnitKey = root ? buildInterWorkUnitRelationWorkUnitKey(root) : "pending-task-creation";
-	const refsByKey = new Map<string, InterWorkUnitRelationWorkUnitReference>();
+	// 记录型关系的端点可能是另一实例上的工作单元（10d58）；草稿对端只会是本机两型。
+	const refsByKey = new Map<string, RecordedInterWorkUnitRelationEndpointWorkUnitReference>();
 	if (root) refsByKey.set(rootWorkUnitKey, root);
 	const revocations = new Set(input.relationRevocations.map((entry) => entry.relationId));
 	const replacements = new Set(input.referenceRelationDrafts.map((entry) => entry.replacesRelationId));
@@ -93,7 +100,13 @@ export async function buildRelationModelingPreview(
 	});
 	return {
 		rootWorkUnitKey,
-		workUnits: await buildWorkUnitDisplayEntries(reader, selectedRefs, getWorkspacePathById),
+		workUnits: await buildWorkUnitDisplayEntries(reader, selectedRefs, getWorkspacePathById, {
+			lookupKanbanInstanceDisplayName,
+			kanbanInstanceDisplayNameSnapshotsByPersistentKanbanInstanceId:
+				collectKanbanInstanceDisplayNameSnapshotsFromRecordedRelations([
+					...state.recordedRelationsByRelationId.values(),
+				]),
+		}),
 		relations: relations.filter((relation) => selectedIds.has(relation.relationId)),
 		truncated: neighborhood.truncated,
 		projectedThroughGlobalCommittedEventSequence: state.lastAppliedGlobalCommittedEventSequence,

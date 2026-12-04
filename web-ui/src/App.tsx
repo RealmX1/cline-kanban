@@ -1,13 +1,16 @@
+import { formatTaskIncarnationKeyInUnifiedBoard } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { FolderOpen } from "lucide-react";
 import type { ReactElement } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AddProjectDialog } from "@/components/add-project-dialog";
 import { notifyError, showAppToast } from "@/components/app-toaster";
-import { BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard } from "@/components/board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board";
+import {
+	BacklogTaskCardBatchStartConfirmDialog,
+	BacklogTaskCardBatchStartSelectionProvider,
+} from "@/components/backlog-task-card-batch-start-selection";
 import { BugReportTriggerButton } from "@/components/bug-report/bug-report-trigger-button";
 import { CardDetailView } from "@/components/card-detail-view";
-import { ClearTrashDialog } from "@/components/clear-trash-dialog";
 import type { ConnectionRetrySessionView } from "@/components/connection-retry-indicator";
 import {
 	DailyWorkProgressExpandedRegion,
@@ -21,12 +24,16 @@ import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "@/com
 import { FocusViewCrossProjectTaskOpenInTransitShell } from "@/components/detail-panels/focus-view-cross-project-task-open-in-transit-shell";
 import { FindingsView } from "@/components/findings/findings-view";
 import { GitHistoryView } from "@/components/git-history-view";
-import { KanbanBoard } from "@/components/kanban-board";
+import {
+	KanbanInstanceDeviceLabelProvider,
+	useLocalKanbanInstanceDisplayName,
+} from "@/components/kanban-instance-device-label";
 import {
 	type NonModalFloatingFormWindowHost,
 	useNonModalFloatingFormWindowHost,
 } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationCenter } from "@/components/notification-center";
+import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
 import { PermanentlyDeletedTaskHistoryDialog } from "@/components/permanently-deleted-task-history-dialog";
 import { PostDeployVerificationController } from "@/components/post-deploy-verification/post-deploy-verification-controller";
 import { PostDeployVerificationEntryNavigationHostProvider } from "@/components/post-deploy-verification/post-deploy-verification-entry-navigation-host-context";
@@ -38,10 +45,10 @@ import { ProjectVisualIdentityProvider } from "@/components/project-visual-ident
 import { RuntimeSettingsDialog, type RuntimeSettingsSection } from "@/components/runtime-settings-dialog";
 import { SideSessionCreationWorkbench } from "@/components/side-session-creation-workbench";
 import { SkipValidationConfirmDialog } from "@/components/skip-validation-confirm-dialog";
-import { StartAllReadyBacklogTasksConfirmDialog } from "@/components/start-all-ready-backlog-tasks-confirm-dialog";
 import { StartupOnboardingDialog } from "@/components/startup-onboarding-dialog";
 import { TaskCommentBeforeMoveIntoDoneDialog } from "@/components/task-comment-before-move-into-done-dialog";
 import { TaskCommentsDialogProvider } from "@/components/task-comments-dialog-provider";
+import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import type { TaskCreationTargetProjectField } from "@/components/task-creation-target-project-field";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
 import { TaskLookupWorkbenchView } from "@/components/task-lookup-workbench-view";
@@ -62,18 +69,17 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { UnavailableProjectRuntimeState } from "@/components/unavailable-project-runtime-state";
 import { UpdateNotificationController } from "@/components/update-notification-controller";
+import { ViewingSystemHomePage } from "@/components/viewing-system-home-page";
 import { VisitedTaskNavigationControls } from "@/components/visited-task-navigation-controls";
 import { createInitialBoardData } from "@/data/board-data";
 import { useExpandedForegroundViewNavigation } from "@/expanded-foreground-view/expanded-foreground-view-context";
 import { createIdleTaskSession } from "@/hooks/app-utils";
 import { RuntimeDisconnectedFallback } from "@/hooks/runtime-disconnected-fallback";
-import { useAllProjectsFocusViewAdjacentTaskKeyboardNavigation } from "@/hooks/use-all-projects-focus-view-adjacent-task-keyboard-navigation";
 import { useAppHotkeys } from "@/hooks/use-app-hotkeys";
+import { useBacklogTaskCardBatchStartSelectionState } from "@/hooks/use-backlog-task-card-batch-start-selection-state";
 import { useBoardInteractions } from "@/hooks/use-board-interactions";
-import { useCacheWarmTaskFocusNavigationAfterValidationMove } from "@/hooks/use-cache-warm-task-focus-navigation-after-validation-move";
 import { useCreatePostDeployVerificationFollowUpTask } from "@/hooks/use-create-post-deploy-verification-follow-up-task";
 import { useCrossProjectRecentlyActiveTaskSwitcherHost } from "@/hooks/use-cross-project-recently-active-task-switcher-host";
-import { useCrossProjectRecentlyActiveTaskSwitcherSections } from "@/hooks/use-cross-project-recently-active-task-switcher-sections";
 import { useCrossProjectTaskOpenInProject } from "@/hooks/use-cross-project-task-open-in-project";
 import { useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansionOnBoardScopeHomePage } from "@/hooks/use-current-project-task-cards-for-cross-project-task-switcher-row-expansion-on-board-scope-home-page";
 import { useDailyWorkProgressStatistics } from "@/hooks/use-daily-work-progress-statistics";
@@ -85,6 +91,7 @@ import { useExploratoryFindings } from "@/hooks/use-exploratory-findings";
 import { useGitActions } from "@/hooks/use-git-actions";
 import { useHomeSidebarAgentPanel } from "@/hooks/use-home-sidebar-agent-panel";
 import { useIsMobile } from "@/hooks/use-is-mobile";
+import { useLocalPersistentKanbanInstanceId } from "@/hooks/use-local-persistent-kanban-instance-id";
 import { useMobileFocusViewCollapsibleControls } from "@/hooks/use-mobile-focus-view-collapsible-controls";
 import { useNotificationCenter } from "@/hooks/use-notification-center";
 import { useNotificationTaskFocus } from "@/hooks/use-notification-task-focus";
@@ -110,18 +117,24 @@ import { useTaskSessions } from "@/hooks/use-task-sessions";
 import { useTaskSpotlightSearchController } from "@/hooks/use-task-spotlight-search-controller";
 import { useTaskStartActions } from "@/hooks/use-task-start-actions";
 import { useTerminalPanels } from "@/hooks/use-terminal-panels";
+import { useViewingSystemEntriesProjectedFromBoardsHeldInBrowser } from "@/hooks/use-viewing-system-entry-source";
+import { useViewingSystemFocusViewAdjacentTaskKeyboardNavigation } from "@/hooks/use-viewing-system-focus-view-adjacent-task-keyboard-navigation";
+import { useViewingSystemModel } from "@/hooks/use-viewing-system-model";
+import { useViewingSystemSameSectionNeighborFocusNavigationAfterValidationMove } from "@/hooks/use-viewing-system-same-section-neighbor-focus-navigation-after-validation-move";
 import { useVisitedTaskNavigationHistoryController } from "@/hooks/use-visited-task-navigation-history-controller";
 import { useWorkspaceSync } from "@/hooks/use-workspace-sync";
 import { LayoutCustomizationsProvider } from "@/resize/layout-customizations";
 import { ResizableBottomPane } from "@/resize/resizable-bottom-pane";
 import { useProjectNavigationLayout } from "@/resize/use-project-navigation-layout";
 import { useSidebarVisibilityLayout } from "@/resize/use-sidebar-visibility-layout";
+import { KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE } from "@/runtime/kanban-runtime-hot-restart-websocket-close";
 import {
 	getTaskAgentNavbarHint,
 	isTaskAgentSetupSatisfied,
 	selectLatestTaskChatMessageForTask,
 	selectTaskChatMessagesForTask,
 } from "@/runtime/native-agent";
+import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import { useRuntimeProjectConfig } from "@/runtime/use-runtime-project-config";
@@ -133,6 +146,8 @@ import { fetchTaskWorkspaceInfoForWorkspace, saveWorkspaceState } from "@/runtim
 import { findCardSelection } from "@/state/board-state";
 import { globalMarkdownDraftBrowserSession } from "@/state/global-markdown-draft-browser-session";
 import { applyPendingTaskCardCommandBoardOverlay } from "@/state/pending-task-card-command-board-overlay";
+import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
+import { startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime } from "@/state/task-card-action-commands-for-any-workspace";
 import {
 	prunePendingTaskCardCommandBoardOverlayEntriesSatisfiedByBoard,
 	usePendingTaskCardCommandBoardOverlayEntries,
@@ -144,8 +159,18 @@ import {
 	replaceWorkspaceMetadata,
 	resetWorkspaceMetadataStore,
 } from "@/stores/workspace-metadata-store";
+import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
 import { useTerminalThemeColors } from "@/terminal/theme-colors";
 import type { BoardCard, BoardData } from "@/types";
+import {
+	collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog,
+	isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer,
+} from "@/utils/peer-task-claim-card-presentation";
+import {
+	buildTaskCreationTargetSelectableProjects,
+	resolveDefaultTaskCreationTargetWorkspaceIdPreferringLocalMemberOfSameRepository,
+	resolveTaskEditorSessionAndTargetForBoardScopeCreation,
+} from "@/utils/task-creation-target-selectable-projects";
 
 function BindTaskNavigationToFloatingFormWindowHost({
 	onHostChanged,
@@ -175,7 +200,6 @@ export default function App(): ReactElement {
 	const sidebarVisibility = useSidebarVisibilityLayout();
 	const isMobile = useIsMobile();
 	const [isFocusViewDiffExpanded, setIsFocusViewDiffExpanded] = useState(false);
-	const [isClearTrashDialogOpen, setIsClearTrashDialogOpen] = useState(false);
 	const [isGitHistoryOpen, setIsGitHistoryOpen] = useState(false);
 	// Exploratory findings 浏览器开关（蓝图 §G.2）：isGitHistoryOpen 同款形态——
 	// 开启时置换 home 主视图，非 overlay；与 git history / All projects 首页互斥。
@@ -234,6 +258,7 @@ export default function App(): ReactElement {
 		streamError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
+		initialSnapshotRecoveryFailed,
 		recheckProjectAvailability,
 		navigationCurrentProjectId,
 		permanentlyDeletingProjectId,
@@ -270,11 +295,13 @@ export default function App(): ReactElement {
 				}
 			: null;
 	const isCurrentProjectRuntimeUnavailable = currentUnavailableProject !== null;
+	// 跨实例统一看板：当前项目在另一个已配对实例上。它的看板由所属实例保存，本页不做整板保存；
+	// 只在本机有意义的功能据此关闭；终端、打开编辑器等按各自所属的项目 ID 判断，不读这个值。
+	const currentProjectBelongsToAnotherKanbanInstance = Boolean(currentProjectSummary?.owningPeerKanbanInstance);
 	const projectRuntimeWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : currentProjectId;
 	const activeNotificationWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : navigationCurrentProjectId;
 	const isDocumentVisible = useDocumentVisibility();
-	const isInitialRuntimeLoad =
-		!hasReceivedSnapshot && currentProjectId === null && projects.length === 0 && !streamError;
+	const isInitialRuntimeLoad = !hasReceivedSnapshot;
 	const isAwaitingWorkspaceSnapshot = projectRuntimeWorkspaceId !== null && streamedWorkspaceState === null;
 	const {
 		config: runtimeProjectConfig,
@@ -294,6 +321,9 @@ export default function App(): ReactElement {
 		workspaceId: projectRuntimeWorkspaceId,
 		refreshKey: streamSnapshotGeneration,
 		pushedProjectedEntriesByTaskId: pushedQueuedTaskPromptDeliveryProjectionsByTaskId,
+		// 远端项目的队列变化不推流（本机 hub 只轮询转发它的看板）。看板每变一次（hub 只在内容变化时下发）
+		// 就重拉一次队列：投递状态的变化总是伴随会话摘要的变化，不会长时间停在旧状态。
+		pullAgainWhenThisChanges: currentProjectBelongsToAnotherKanbanInstance ? streamedWorkspaceState : null,
 	});
 	const isTaskAgentReady = isTaskAgentSetupSatisfied(runtimeProjectConfig);
 	const settingsWorkspaceId = isCurrentProjectRuntimeUnavailable
@@ -471,13 +501,12 @@ export default function App(): ReactElement {
 		[board],
 	);
 
+	const isCurrentProjectBoardSettled =
+		!isInitialRuntimeLoad && !isProjectSwitching && !isAwaitingWorkspaceSnapshot && !isWorkspaceMetadataPending;
 	const { selectedTaskId, selectedCard, setSelectedTaskId, handleBack } = useDetailTaskNavigation({
 		board: displayedBoard,
 		currentProjectId: projectRuntimeWorkspaceId,
-		isAwaitingWorkspaceSnapshot,
-		isInitialRuntimeLoad,
-		isProjectSwitching,
-		isWorkspaceMetadataPending,
+		isCurrentProjectBoardSettled: isCurrentProjectBoardSettled && !isCurrentProjectRuntimeUnavailable,
 		onDetailClosed: () => {
 			setIsGitHistoryOpen(false);
 		},
@@ -530,8 +559,16 @@ export default function App(): ReactElement {
 	);
 	const cancelVisitedTaskHistoryNavigationRef = useRef<() => void>(() => {});
 	const closeTaskLookupWorkbenchForHistoryNavigationRef = useRef<() => void>(() => {});
-	const isCurrentProjectBoardSettled =
-		!isInitialRuntimeLoad && !isProjectSwitching && !isAwaitingWorkspaceSnapshot && !isWorkspaceMetadataPending;
+	// 只以「已迁出」出现的来源卡（含由接续卡推断、卡上还没写 released 的）：任何入口打开它们都是只读详情，不开
+	// Backlog 编辑器。集合在下方算出（依赖统一任务视图的条目），这里经 ref 读取最新值。
+	const taskIncarnationKeysShownOnlyAsMovedOutToPeerInstanceRef = useRef<ReadonlySet<string>>(new Set());
+	const isTaskCardShownOnlyAsMovedOutToPeerInstance = useCallback(
+		(workspaceId: string, card: BoardCard) =>
+			taskIncarnationKeysShownOnlyAsMovedOutToPeerInstanceRef.current.has(
+				formatTaskIncarnationKeyInUnifiedBoard(workspaceId, card.id, card.createdAt),
+			),
+		[],
+	);
 	const {
 		pendingCrossProjectTaskOpen,
 		handleOpenTaskInProject,
@@ -554,6 +591,7 @@ export default function App(): ReactElement {
 			openBacklogTaskEditorForCrossProjectTaskOpenRef.current(workspaceId, card),
 		onOrdinaryTaskOpenRequested: () => cancelVisitedTaskHistoryNavigationRef.current(),
 		floatingFormWindowHost,
+		isTaskCardShownOnlyAsMovedOutToPeerInstance,
 	});
 	const handleOpenTaskAgentStartupDetail = useCallback(
 		(workspaceId: string, taskId: string, taskIncarnationCreatedAtEpochMs: number) =>
@@ -606,20 +644,6 @@ export default function App(): ReactElement {
 		}
 		return excludeProjectIds;
 	}, [currentProjectId, projects]);
-	const taskSpotlightSearch = useTaskSpotlightSearchController({
-		board,
-		currentProjectId,
-		currentProjectName: currentProjectSummary?.name ?? null,
-		currentProjectDefaultAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
-		// 会话摘要只作为「搜索之后叠加」的展示/过滤/排序素材传入。**绝不能进 documents**——
-		// 它每 tick 换引用，会把语义索引反复重建（见 controller 里叠加层那一段）。
-		taskSessionSummariesByTaskId: sessions,
-		canOpen: !hasNoProjects,
-		isBoardScopeAllProjectsSelected,
-		crossProjectWorkspaceId: currentProjectId,
-		crossProjectExcludeProjectIds: crossProjectTaskSearchExcludeProjectIds,
-		onOpenTaskInProject: handleOpenTaskInProject,
-	});
 	const taskLookupWorkbench = useTaskLookupWorkbench({
 		workspaceId: currentProjectId,
 		includeAllProjectsByDefault: isBoardScopeAllProjectsSelected,
@@ -695,14 +719,23 @@ export default function App(): ReactElement {
 		currentProjectId,
 		projects,
 		navigationCurrentProjectId,
-		selectedTaskId,
-		streamError,
+		initialSnapshotRecoveryFailed,
 		isProjectSwitching,
 		isInitialRuntimeLoad,
 		isAwaitingWorkspaceSnapshot,
 		isWorkspaceMetadataPending,
 		hasReceivedSnapshot,
 	});
+	const isTaskLoadFailureShown = shouldShowProjectLoadingState && initialSnapshotRecoveryFailed;
+	const showBoardConnectionStatus =
+		streamedWorkspaceState !== null &&
+		!shouldShowProjectLoadingState &&
+		(isRuntimeDisconnected || initialSnapshotRecoveryFailed);
+	const boardConnectionStatus = initialSnapshotRecoveryFailed
+		? "任务加载失败，正在显示上次加载的看板"
+		: streamError === KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE
+			? "Kanban 正在热重启，会话继续运行。正在重连。"
+			: "Kanban 连接已断开，正在自动重连";
 
 	useReviewReadyNotifications({
 		activeWorkspaceId: activeNotificationWorkspaceId,
@@ -883,44 +916,98 @@ export default function App(): ReactElement {
 
 	// 活跃编辑会话已经固定来源与卡片快照；背景导航只切换看板，不关闭或重铺编辑器。
 
-	// Board Scope 建卡入口（热键 c、跨项目面板与 All projects 首页的 Create task）：默认目标取上下文项目——
-	// 跨项目打开在途时是目标项目，否则是当前项目（Focus View 的焦点任务总在当前项目里）。
-	// EXPERIMENT_NODE: Board Scope 建卡默认目标项目取上下文项目，还是跨次记忆的上次所用项目
-	const handleOpenCreateTaskInCurrentScope = useCallback(() => {
-		if (!isBoardScopeAllProjectsSelected) {
+	// 跨实例统一看板：在其他已配对设备的项目里建卡由所属实例受理（编辑器把字段交给它，它分配任务号、解析自己的默认设置，
+	// 并按幂等键只建一次）。所属实例读不到、只给了只读权限、或关着「接收新任务」时只拦这个远端目标：编辑器照常打开，
+	// 目标字段下说明原因并禁止提交，用户随时可以改选本机项目。不在打开编辑器之前整个拒绝——上下文项目恰好是这样的
+	// 远端项目时，那会连本机建卡也一起挡掉（9256f）。
+
+	// Board Scope 建卡：默认目标此刻不可用（例如读不到的远端项目）时，编辑器会话放到可用的项目上、远端目标仍预选并
+	// 说明原因——会话项目不可用的编辑器不打开，否则连改选本机项目的机会都没有。
+	const handleOpenCreateTaskInBoardScopeOnAvailableEditorSession = useCallback(
+		(defaultTargetWorkspaceId: string) => {
+			const resolved = resolveTaskEditorSessionAndTargetForBoardScopeCreation(projects, defaultTargetWorkspaceId);
+			if (!resolved) {
+				notifyError("没有可用的项目可以建卡：所有项目此刻都不可用。");
+				return;
+			}
+			handleOpenCreateTaskInBoardScope(resolved.editorSessionWorkspaceId);
+			if (resolved.targetWorkspaceId !== resolved.editorSessionWorkspaceId) {
+				handleSelectTaskCreationTargetProject(resolved.targetWorkspaceId);
+			}
+		},
+		[handleOpenCreateTaskInBoardScope, handleSelectTaskCreationTargetProject, projects],
+	);
+
+	// 单项目范围的建卡入口（看板与 Focus View 的 Create task、Backlog 的 +、热键 c）：默认建在本机（9256f 第二轮）。
+	// 当前项目是另一台设备上的项目、而本机恰有同一仓库的可用项目时，默认目标改为本机那个（走「往其他项目建卡」的
+	// 同一条路径，卡不进本页 board）；其余情况与以前一样建在当前项目。编辑器里仍可改选设备。
+	// 当前项目此刻不可用（例如读不到的远端项目）、本机又没有同仓库的项目时：编辑器放到可用的项目上、当前项目仍预选
+	// 并说明原因，而不是在不可用的当前项目上开一个打不开的编辑器。
+	const handleOpenCreateTaskPreferringLocalDevice = useCallback(() => {
+		const defaultTargetWorkspaceId = currentProjectId
+			? resolveDefaultTaskCreationTargetWorkspaceIdPreferringLocalMemberOfSameRepository(projects, currentProjectId)
+			: null;
+		if (!defaultTargetWorkspaceId || defaultTargetWorkspaceId === currentProjectId) {
+			const currentProject = projects.find((project) => project.id === currentProjectId);
+			if (currentProjectId && currentProject && currentProject.availability.status !== "available") {
+				handleOpenCreateTaskInBoardScopeOnAvailableEditorSession(currentProjectId);
+				return;
+			}
 			handleOpenCreateTask();
 			return;
 		}
-		const defaultTargetWorkspaceId =
+		handleOpenCreateTaskInBoardScopeOnAvailableEditorSession(defaultTargetWorkspaceId);
+	}, [currentProjectId, handleOpenCreateTask, handleOpenCreateTaskInBoardScopeOnAvailableEditorSession, projects]);
+
+	// Board Scope 建卡入口（热键 c、跨项目面板与 All projects 首页的 Create task）：默认目标取上下文项目——
+	// 跨项目打开在途时是目标项目，否则是当前项目（Focus View 的焦点任务总在当前项目里）；上下文是另一台设备上的
+	// 项目时同样优先本机的同仓库项目。
+	// EXPERIMENT_NODE: Board Scope 建卡默认目标项目取上下文项目，还是跨次记忆的上次所用项目
+	const handleOpenCreateTaskInCurrentScope = useCallback(() => {
+		if (!isBoardScopeAllProjectsSelected) {
+			handleOpenCreateTaskPreferringLocalDevice();
+			return;
+		}
+		// 没有上下文项目时兜底取可用项目，本机的优先（默认建在本机）。
+		const contextWorkspaceId =
 			pendingCrossProjectTaskOpen?.repoId ??
 			currentProjectId ??
+			projects.find((project) => project.availability.status === "available" && !project.owningPeerKanbanInstance)
+				?.id ??
 			projects.find((project) => project.availability.status === "available")?.id ??
 			null;
-		if (defaultTargetWorkspaceId) {
-			handleOpenCreateTaskInBoardScope(defaultTargetWorkspaceId);
+		if (contextWorkspaceId) {
+			handleOpenCreateTaskInBoardScopeOnAvailableEditorSession(
+				resolveDefaultTaskCreationTargetWorkspaceIdPreferringLocalMemberOfSameRepository(
+					projects,
+					contextWorkspaceId,
+				),
+			);
 		}
 	}, [
 		currentProjectId,
-		handleOpenCreateTask,
-		handleOpenCreateTaskInBoardScope,
+		handleOpenCreateTaskInBoardScopeOnAvailableEditorSession,
+		handleOpenCreateTaskPreferringLocalDevice,
 		isBoardScopeAllProjectsSelected,
 		pendingCrossProjectTaskOpen?.repoId,
 		projects,
 	]);
 
+	const localKanbanInstanceDisplayName = useLocalKanbanInstanceDisplayName(
+		projects.some((project) => project.owningPeerKanbanInstance),
+		// 读失败（runtime 暂未就绪）时随项目目录更新重读；读到后不再读。
+		projects,
+	);
 	// 创建与 Backlog 编辑共用项目选择，迁移在运行时校验未启动身份。
 	const taskCreationTargetProjectFieldOfTaskEditorDialog = useMemo((): TaskCreationTargetProjectField | undefined => {
 		return {
 			taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
-			selectableProjects: projects
-				.filter((project) => project.availability.status === "available")
-				.sort((left, right) => left.name.localeCompare(right.name))
-				.map((project) => ({
-					workspaceId: project.id,
-					projectName: project.name,
-					repositoryPath: project.path,
-					visualIdentity: project.visualIdentity,
-				})),
+			selectableProjects: buildTaskCreationTargetSelectableProjects({
+				projects,
+				editingTaskId,
+				editTaskWorkspaceId,
+				localKanbanInstanceDisplayName,
+			}),
 			selectedTargetWorkspaceId: editingTaskId ? editTaskTargetWorkspaceId : taskCreationTargetWorkspaceId,
 			onSelectTargetWorkspaceId: editingTaskId
 				? handleSelectEditTaskTargetProject
@@ -928,10 +1015,12 @@ export default function App(): ReactElement {
 		};
 	}, [
 		editTaskTargetWorkspaceId,
+		editTaskWorkspaceId,
 		editingTaskId,
 		handleSelectEditTaskTargetProject,
 		handleSelectTaskCreationTargetProject,
 		isBoardScopeAllProjectsSelected,
+		localKanbanInstanceDisplayName,
 		projectRuntimeWorkspaceId,
 		projects,
 		taskCreationTargetWorkspaceId,
@@ -1068,7 +1157,12 @@ export default function App(): ReactElement {
 		workspaceRevision,
 		hydrationNonce: workspaceHydrationNonce,
 		latestWorkspaceBoardHydrationFromRuntime,
-		canPersistWorkspaceState: canPersistWorkspaceState && !isCurrentProjectRuntimeUnavailable,
+		canPersistWorkspaceState:
+			canPersistWorkspaceState &&
+			!isRuntimeDisconnected &&
+			!isCurrentProjectRuntimeUnavailable &&
+			// 整板保存只对本机项目开放：远端项目的每个卡片动作都经所属实例的 per-card 动作执行。
+			!currentProjectBelongsToAnotherKanbanInstance,
 		isDocumentVisible,
 		isWorkspaceStateRefreshing,
 		persistWorkspaceState: persistWorkspaceStateAsync,
@@ -1082,7 +1176,7 @@ export default function App(): ReactElement {
 			lastStreamErrorRef.current = null;
 			return;
 		}
-		if (isRuntimeDisconnected) {
+		if (isRuntimeDisconnected || initialSnapshotRecoveryFailed || shouldShowProjectLoadingState) {
 			lastStreamErrorRef.current = streamError;
 			return;
 		}
@@ -1090,29 +1184,28 @@ export default function App(): ReactElement {
 			notifyError(streamError, { key: `error:${streamError}` });
 		}
 		lastStreamErrorRef.current = streamError;
-	}, [isRuntimeDisconnected, streamError]);
+	}, [initialSnapshotRecoveryFailed, isRuntimeDisconnected, shouldShowProjectLoadingState, streamError]);
 
 	useEffect(() => {
-		if (!isCurrentProjectRuntimeUnavailable) {
+		if (!hasReceivedSnapshot || isProjectSwitching || !isCurrentProjectRuntimeUnavailable) {
 			return;
 		}
 		setCanPersistWorkspaceState(false);
 		setIsGitHistoryOpen(false);
 		setIsFindingsOpen(false);
-		setSelectedTaskId(null);
 		if (taskEditorSessionWorkspaceId === currentProjectId) resetTaskEditorState();
 		resetTerminalPanelsState();
 	}, [
 		currentProjectId,
+		hasReceivedSnapshot,
+		isProjectSwitching,
 		taskEditorSessionWorkspaceId,
 		isCurrentProjectRuntimeUnavailable,
 		resetTaskEditorState,
 		resetTerminalPanelsState,
-		setSelectedTaskId,
 	]);
 
 	useEffect(() => {
-		setIsClearTrashDialogOpen(false);
 		resetGitActionState();
 		resetProjectNavigationState();
 		resetTerminalPanelsState();
@@ -1191,33 +1284,43 @@ export default function App(): ReactElement {
 		explicitEntryNavigationWorkspaceId: postDeployVerificationEntryNavigation.explicitEntryNavigationWorkspaceId,
 	});
 	const { postDeployVerification } = postDeployVerificationForBoardOrSingleProjectScope;
-	const crossProjectTaskSwitcherSectionsModel = useCrossProjectRecentlyActiveTaskSwitcherSections({
-		allProjectsTaskSwitcherView: !isBoardScopeAllProjectsSelected
-			? "outside_all_projects"
-			: selectedTaskId !== null || pendingCrossProjectTaskOpen?.originatedFromFocusView || taskLookupWorkbench.isOpen
-				? "task_focus"
-				: "kanban_board",
-		isTaskSwitcherSectionModelActive: isBoardScopeAllProjectsSelected && !isRuntimeDisconnected,
+	// 本机的持久实例 ID：跨实例认领的接续关系里认出「来源就是本机项目」（All projects 分区与同源合成看板共用）。
+	const localPersistentKanbanInstanceId = useLocalPersistentKanbanInstanceId();
+	// 统一任务视图（docs/viewing-system-scope-grouping-and-activity-window.md）：首页、Focus View 左栏、手机首页与跨项目
+	// 打开在途的过渡外壳共用这一份模型。项目范围只做过滤、分组只做分区、时间窗只作用于取景，四种组合没有专属代码。
+	const { entriesOverridingProjectSummaryByWorkspaceId, memberBoardReadStatusByWorkspaceId } =
+		useViewingSystemEntriesProjectedFromBoardsHeldInBrowser({
+			isEnabled: !isRuntimeDisconnected,
+			selectedScope: selectedBoardOrSingleProjectScope,
+			projects,
+			currentProjectId: projectRuntimeWorkspaceId,
+			currentProjectBoard: displayedBoard,
+			currentProjectSessions: sessions,
+			isCurrentProjectBoardHydrated:
+				projectRuntimeWorkspaceId !== null && projectIdOwningHydratedBoard === projectRuntimeWorkspaceId,
+		});
+	const viewingSystemModel = useViewingSystemModel({
+		isActive: !isRuntimeDisconnected,
+		selectedScope: selectedBoardOrSingleProjectScope,
 		projects,
 		notificationLogByWorkspaceId,
 		currentProjectId,
+		localPersistentKanbanInstanceId,
+		entriesOverridingProjectSummaryByWorkspaceId,
+		memberBoardReadStatusByWorkspaceId,
 	});
-	const captureCacheWarmTaskFocusNavigationAfterValidationMove = useCacheWarmTaskFocusNavigationAfterValidationMove({
-		isBoardScopeAllProjectsSelected,
-		currentProjectId,
-		selectedTaskId,
-		isCrossProjectTaskOpenPending: pendingCrossProjectTaskOpen !== null,
-		promptCacheWarmAwaitingUserEntries:
-			crossProjectTaskSwitcherSectionsModel.sections.promptCacheWarmAwaitingUserEntries,
-		onOpenTaskInProject: handleOpenTaskInProject,
-	});
+	const captureSameSectionNeighborFocusNavigationAfterValidationMove =
+		useViewingSystemSameSectionNeighborFocusNavigationAfterValidationMove({
+			currentProjectId,
+			selectedTaskId,
+			isCrossProjectTaskOpenPending: pendingCrossProjectTaskOpen !== null,
+			sections: viewingSystemModel.sections,
+			onOpenTaskInProject: handleOpenTaskInProject,
+		});
 
 	const {
-		handleProgrammaticCardMoveReady,
-		handleDragEnd,
 		handleStartTask,
 		handleStartAllBacklogTasks,
-		handleDetailTaskDragEnd,
 		handleCardSelect,
 		handleMoveToTrash,
 		handleMoveReviewCardToTrash,
@@ -1248,14 +1351,11 @@ export default function App(): ReactElement {
 		handleUnpinTaskFromTaskPinboard,
 		handleSetTaskShelvingState,
 		taskPinboardPinReasonRequest,
-		handleOpenClearTrash,
-		handleConfirmClearTrash,
 		handleAddReviewComments,
 		handleSendReviewComments,
 		moveToTrashLoadingById,
-		trashTaskCount,
 	} = useBoardInteractions({
-		captureCacheWarmTaskFocusNavigationAfterValidationMove,
+		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 		board,
 		setBoard,
 		sessions,
@@ -1264,7 +1364,6 @@ export default function App(): ReactElement {
 		selectedTaskId,
 		currentProjectId,
 		setSelectedTaskId,
-		setIsClearTrashDialogOpen,
 		setIsGitHistoryOpen,
 		fetchTaskWorkspaceInfo,
 		sendTaskSessionInput,
@@ -1292,13 +1391,9 @@ export default function App(): ReactElement {
 		handleCreateAndStartTasks,
 		handleCreateStartAndOpenTask,
 		handleStartTaskFromBoard,
-		pendingStartAllReadyBacklogTaskCards,
-		requestStartAllReadyBacklogTasksConfirmation,
-		confirmStartAllReadyBacklogTasks,
-		cancelStartAllReadyBacklogTasksConfirmation,
+		handleStartBacklogTaskCardsOfSelectedIncarnations,
 	} = useTaskStartActions({
 		board,
-		currentProjectId,
 		handleCreateTask,
 		handleCreateTasks,
 		handleStartTask,
@@ -1370,7 +1465,7 @@ export default function App(): ReactElement {
 			projects,
 			isTaskEditorOpen: isInlineTaskCreateOpen || editingTaskId !== null,
 			canOpenTaskEditor: runtimeProjectConfig !== null,
-			openTaskEditor: handleOpenCreateTaskInBoardScope,
+			openTaskEditor: handleOpenCreateTaskInBoardScopeOnAvailableEditorSession,
 			initializeFollowUpDraft: setPostDeployVerificationFollowUpTaskCreationDraftSeed,
 		},
 	);
@@ -1406,7 +1501,6 @@ export default function App(): ReactElement {
 		: (selectedCard?.card.id ?? null);
 	useEffect(() => {
 		writeWorkspaceMetadataProbeScopeDeclarationInputsOfBrowserTab({
-			isBoardScopeAllProjectsSelected,
 			focusedTaskInProject:
 				workspaceMetadataProbeFocusedTaskWorkspaceId && workspaceMetadataProbeFocusedTaskId
 					? {
@@ -1415,11 +1509,7 @@ export default function App(): ReactElement {
 						}
 					: null,
 		});
-	}, [
-		isBoardScopeAllProjectsSelected,
-		workspaceMetadataProbeFocusedTaskId,
-		workspaceMetadataProbeFocusedTaskWorkspaceId,
-	]);
+	}, [workspaceMetadataProbeFocusedTaskId, workspaceMetadataProbeFocusedTaskWorkspaceId]);
 	// 范围切换快捷键与顶栏 All projects 按钮：Board Scope ⇄ 焦点任务所属的项目（看板页没有焦点任务时是当前项目）。
 	const handleToggleBetweenBoardScopeAndFocusedTaskProjectScope = useCallback(() => {
 		if (!isBoardScopeAllProjectsSelected) {
@@ -1591,38 +1681,92 @@ export default function App(): ReactElement {
 		onOpenTaskInProject: handleOpenTaskInProject,
 		onNavigateToProjectBoard: navigateToProjectBoardForVerification,
 	});
-	// 跨项目「最近活跃任务」切换面板（Focus View 左栏的 All projects 模式）的宿主数据与动作。
-	const {
-		crossProjectRecentlyActiveTaskSwitcherHost,
-		isFocusViewCrossProjectTaskOpenInTransit,
-		crossProjectTaskOpenInTransitTarget,
-	} = useCrossProjectRecentlyActiveTaskSwitcherHost({
-		defaultAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
-		otherProjectTaskCardActionHandlers,
-		crossProjectTaskSwitcherSectionsModel,
-		projects,
-		notificationLogByWorkspaceId,
+	// 已有认领接续卡的来源卡（还没显示成已迁出的旧快照，或迁出前读到的跨项目索引）只在「已迁出」入口出现，不进
+	// 普通搜索。接续卡从各项目的跨项目条目、当前项目的卡，以及统一任务视图数据源层的条目（远端成员整板投影、
+	// 扩展快照，不受目录 7 天取景限制）里找。
+	const viewingSystemEntriesInProjects = viewingSystemModel.entriesInProjects;
+	const taskIncarnationKeysSupersededByActivePeerClaimSuccessors = useMemo(
+		() =>
+			collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog({
+				currentProjectId,
+				currentProjectBoard: board,
+				projects,
+				localPersistentKanbanInstanceId,
+				additionalEntriesInProjects: viewingSystemEntriesInProjects,
+			}),
+		[board, currentProjectId, localPersistentKanbanInstanceId, projects, viewingSystemEntriesInProjects],
+	);
+	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstanceRef.current =
+		taskIncarnationKeysSupersededByActivePeerClaimSuccessors;
+	const taskSpotlightSearch = useTaskSpotlightSearchController({
+		board,
 		currentProjectId,
+		currentProjectName: currentProjectSummary?.name ?? null,
+		currentProjectDefaultAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
+		// 会话摘要只作为「搜索之后叠加」的展示/过滤/排序素材传入。**绝不能进 documents**——
+		// 它每 tick 换引用，会把语义索引反复重建（见 controller 里叠加层那一段）。
+		taskSessionSummariesByTaskId: sessions,
+		canOpen: !hasNoProjects,
 		isBoardScopeAllProjectsSelected,
-		selectedCardTaskId,
-		pendingCrossProjectTaskOpen,
+		crossProjectWorkspaceId: currentProjectId,
+		crossProjectExcludeProjectIds: crossProjectTaskSearchExcludeProjectIds,
 		onOpenTaskInProject: handleOpenTaskInProject,
-		onOpenBacklogTaskEditorInProject: handleOpenBacklogTaskEditorInProject,
-		onRequestCreateTaskInBoardScope: handleOpenCreateTaskInCurrentScope,
-		onRequestPinCurrentProjectTaskToTaskPinboard: handleRequestPinTaskToTaskPinboard,
-		onUnpinCurrentProjectTaskFromTaskPinboard: handleUnpinTaskFromTaskPinboard,
-		onEditCurrentProjectTaskPinboardPinReason: handleRequestEditTaskPinboardPinReason,
-		onOpenRelationsVisualizationForTask: (task) =>
-			expandedForegroundView?.open({ ...task, viewKind: "task_relations" }),
+		taskIncarnationKeysShownOnlyAsMovedOutToPeerInstance: taskIncarnationKeysSupersededByActivePeerClaimSuccessors,
 	});
-	useAllProjectsFocusViewAdjacentTaskKeyboardNavigation({
-		host: crossProjectRecentlyActiveTaskSwitcherHost,
-		isFocusViewActive:
-			!isRuntimeDisconnected &&
-			(selectedTaskId !== null || pendingCrossProjectTaskOpen?.originatedFromFocusView === true),
+	// 其他项目（含其他设备）的卡：与卡上的 Start 按钮同一条按卡命令，由所属项目执行。
+	const startOtherProjectBacklogTaskCardFromBatchSelection = useCallback(
+		(workspaceId: string, taskId: string, expectedTaskIncarnationCreatedAtEpochMs: number) => {
+			void (async () => {
+				// 列表条目可能比所属项目旧：确认期间这张卡可能已被搁置、移走或进入迁移围栏，而单卡启动会解除 Backlog
+				// 卡的搁置。启动前读一次所属项目里的卡复核（服务端没有「搁置则拒绝」的启动条件，窗口只能缩到一次往返）。
+				try {
+					const read = await readTaskCardWithBoardColumnInWorkspace(
+						workspaceId,
+						taskId,
+						expectedTaskIncarnationCreatedAtEpochMs,
+					);
+					if (
+						read.taskCardLookupOutcome !== "task_card_found_on_workspace_board" ||
+						read.taskCardSnapshot.boardColumnIdContainingTaskCard !== "backlog" ||
+						read.taskCardSnapshot.taskCard.createdAt !== expectedTaskIncarnationCreatedAtEpochMs ||
+						isTaskCardDisplayedOutsideItsStage(read.taskCardSnapshot.taskCard) ||
+						isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(read.taskCardSnapshot.taskCard)
+					) {
+						showAppToast({ intent: "warning", message: "有任务在确认期间已被搁置、移走或正在迁移，未发起。" });
+						return;
+					}
+				} catch (error) {
+					notifyError(`Could not start the task: ${error instanceof Error ? error.message : String(error)}`);
+					return;
+				}
+				const result = await startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime({
+					workspaceId,
+					taskId,
+					expectedTaskIncarnationCreatedAtEpochMs,
+					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
+				});
+				if (result.taskCardActionCommandExecutionOutcome === "command_failed") {
+					notifyError(`Could not start the task: ${result.commandFailureMessage}`);
+				}
+			})();
+		},
+		[],
+	);
+	// 多选发起（9256f 第二轮，移植到统一任务视图）：在 Backlog 行上勾选几张卡一同发起；范围内可跨项目、跨设备，
+	// 各卡由所属项目启动。
+	const backlogTaskCardBatchStartSelection = useBacklogTaskCardBatchStartSelectionState({
+		isEnabled: !isRuntimeDisconnected,
+		// 范围身份不随成员可用性变化：无关设备上下线不清空勾选（不再可选的卡由选择状态自己剔除）。
+		selectionScopeKey: viewingSystemModel.scopeIdentity,
+		sections: viewingSystemModel.sections,
+		projects,
+		currentProjectId,
+		startCurrentProjectBacklogTasks: handleStartBacklogTaskCardsOfSelectedIncarnations,
+		startOtherProjectBacklogTask: startOtherProjectBacklogTaskCardFromBatchSelection,
 	});
-	// All projects 首页分区列看板里，当前项目的行展开成完整卡片时与主看板同数据、同动作。
-	const currentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansionOnBoardScopeHomePage =
+	// 当前项目的行展开成完整卡片时与 Focus View 同数据、同动作（带 overlay 的 board、推流 session、当前项目的卡片动作）。
+	// 单点组装，经宿主 context 给首页与 Focus View 共用。
+	const currentProjectTaskCardsForViewingSystemRowExpansion =
 		useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansionOnBoardScopeHomePage({
 			isDisplayedBoardHydratedForCurrentProject:
 				projectRuntimeWorkspaceId !== null && projectIdOwningHydratedBoard === projectRuntimeWorkspaceId,
@@ -1643,11 +1787,44 @@ export default function App(): ReactElement {
 			onSetTaskShelvingState: handleSetTaskShelvingState,
 			onCancelAutomaticTaskAction: handleCancelAutomaticTaskAction,
 			moveToTrashLoadingById,
+			moveToReviewLoadingById,
 		});
+	// 统一任务视图各呈现面的宿主数据与动作。
+	const {
+		crossProjectRecentlyActiveTaskSwitcherHost,
+		isFocusViewCrossProjectTaskOpenInTransit,
+		crossProjectTaskOpenInTransitTarget,
+	} = useCrossProjectRecentlyActiveTaskSwitcherHost({
+		defaultAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
+		otherProjectTaskCardActionHandlers,
+		viewingSystemModel,
+		currentProjectTaskCardsForRowExpansion: currentProjectTaskCardsForViewingSystemRowExpansion,
+		projects,
+		notificationLogByWorkspaceId,
+		currentProjectId,
+		isBoardScopeAllProjectsSelected,
+		selectedCardTaskId,
+		pendingCrossProjectTaskOpen,
+		onOpenTaskInProject: handleOpenTaskInProject,
+		onOpenBacklogTaskEditorInProject: handleOpenBacklogTaskEditorInProject,
+		onRequestCreateTaskInBoardScope: handleOpenCreateTaskInCurrentScope,
+		onRequestPinCurrentProjectTaskToTaskPinboard: handleRequestPinTaskToTaskPinboard,
+		onUnpinCurrentProjectTaskFromTaskPinboard: handleUnpinTaskFromTaskPinboard,
+		onEditCurrentProjectTaskPinboardPinReason: handleRequestEditTaskPinboardPinReason,
+		onOpenRelationsVisualizationForTask: (task) =>
+			expandedForegroundView?.open({ ...task, viewKind: "task_relations" }),
+	});
+	useViewingSystemFocusViewAdjacentTaskKeyboardNavigation({
+		host: crossProjectRecentlyActiveTaskSwitcherHost,
+		isFocusViewActive:
+			!isRuntimeDisconnected &&
+			(selectedTaskId !== null || pendingCrossProjectTaskOpen?.originatedFromFocusView === true),
+	});
 	// Focus View 的外观（顶栏详情模式、隐藏首页布局与左侧项目栏、看板不挂载）在跨项目打开在途期间保持不变——
 	// 否则一次跨项目打开会画出「旧详情 → 首页 / 看板 → 外壳 → 新详情」四个全屏状态。
 	const isFocusViewChromeShown =
-		selectedCard !== null || isFocusViewCrossProjectTaskOpenInTransit || taskLookupWorkbench.isOpen;
+		!isTaskLoadFailureShown &&
+		(selectedCard !== null || isFocusViewCrossProjectTaskOpenInTransit || taskLookupWorkbench.isOpen);
 	const canToggleFocusViewTaskSidebars = selectedCard !== null || isFocusViewCrossProjectTaskOpenInTransit;
 	const handleToggleCurrentPageLeftSidebar = useCallback(() => {
 		if (isMobile) {
@@ -1702,7 +1879,6 @@ export default function App(): ReactElement {
 		handleOpenSettings,
 		handleToggleGitHistory,
 		handleCloseGitHistory,
-		onRequestStartAllReadyBacklogTasks: requestStartAllReadyBacklogTasksConfirmation,
 		handleToggleBetweenBoardScopeAndFocusedTaskProjectScope: hasNoProjects
 			? null
 			: handleToggleBetweenBoardScopeAndFocusedTaskProjectScope,
@@ -1963,6 +2139,16 @@ export default function App(): ReactElement {
 							}
 						/>
 					</div>
+					{showBoardConnectionStatus ? (
+						<div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-2 text-sm text-text-primary">
+							<span role="status">{boardConnectionStatus}</span>
+							{initialSnapshotRecoveryFailed ? (
+								<Button size="sm" onClick={recheckProjectAvailability}>
+									重试
+								</Button>
+							) : null}
+						</div>
+					) : null}
 					<div className="relative flex flex-1 min-h-0 min-w-0 overflow-hidden">
 						{!isMobile && !isFocusViewChromeShown && sidebarVisibility.isHomeProjectSidebarHidden ? (
 							<DesktopSidebarVisibilityButton
@@ -1982,8 +2168,23 @@ export default function App(): ReactElement {
 							style={isFocusViewChromeShown ? { visibility: "hidden" } : undefined}
 						>
 							{shouldShowProjectLoadingState ? (
-								<div className="flex flex-1 min-h-0 items-center justify-center bg-surface-0">
-									<Spinner size={30} />
+								<div className="flex flex-1 min-h-0 flex-col items-center justify-center gap-3 bg-surface-0 p-6">
+									{isTaskLoadFailureShown ? (
+										<>
+											<p className="text-sm font-semibold text-text-primary" role="alert">
+												任务加载失败
+											</p>
+											<Button onClick={recheckProjectAvailability}>重试</Button>
+										</>
+									) : (
+										<div
+											className="flex flex-col items-center gap-3 text-sm text-text-secondary"
+											role="status"
+										>
+											<Spinner size={30} />
+											正在加载任务
+										</div>
+									)}
 								</div>
 							) : hasNoProjects ? (
 								<div className="flex flex-1 min-h-0 items-center justify-center bg-surface-0 p-6">
@@ -2011,20 +2212,11 @@ export default function App(): ReactElement {
 							) : (
 								<div className="flex flex-1 flex-col min-h-0 min-w-0">
 									<div className="flex flex-1 min-h-0 min-w-0">
-										{/* Focus View 打开时真正卸载看板视图，而不是只让外层 `visibility: hidden`。
-										    隐藏保留布局盒：两个 `DragDropContext`（看板 + Focus View 左侧栏）会同时挂载。
-										    只卸载这一层：外层 wrapper 与底部 home 终端保持挂载——隐藏的 xterm
-										    本就已暂停渲染，卸载它只会换来一次多余的重连 + 快照恢复。
-										    列的滚动位置与渐进渲染进度由 `board-column-scroll-offset-store` 补回。 */}
-										{isFocusViewChromeShown ? null : isBoardScopeAllProjectsSelected ? (
-											<BoardScopeAllProjectsHomePageCrossProjectTaskSwitcherSectionColumnsBoard
-												host={crossProjectRecentlyActiveTaskSwitcherHost}
-												currentProjectTaskCards={
-													currentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansionOnBoardScopeHomePage
-												}
-												defaultAgentId={runtimeProjectConfig?.selectedAgentId ?? null}
-											/>
-										) : isGitHistoryOpen ? (
+										{/* Focus View 打开时真正卸载首页视图，而不是只让外层 `visibility: hidden`：隐藏会保留布局盒，
+										    首页与 Focus View 左栏的统一任务视图会同时挂载。只卸载这一层：外层 wrapper 与底部 home
+										    终端保持挂载——隐藏的 xterm 本就已暂停渲染，卸载它只会换来一次多余的重连 + 快照恢复。
+										    首页各分区列的滚动位置由面板视图连续性存储补回。 */}
+										{isFocusViewChromeShown ? null : isGitHistoryOpen ? (
 											<GitHistoryView
 												workspaceId={currentProjectId}
 												gitHistory={gitHistory}
@@ -2043,40 +2235,11 @@ export default function App(): ReactElement {
 												queryPhase={exploratoryFindingsData.queryPhase}
 											/>
 										) : (
-											<div className="flex flex-1 flex-col min-h-0 min-w-0 bg-surface-0">
-												<KanbanBoard
-													data={displayedBoard}
-													taskSessions={sessions}
-													workspacePath={workspacePath}
-													resolveTaskWorkspaceAbsoluteDirectoryPath={
-														resolveTaskWorkspaceAbsoluteDirectoryPath
-													}
-													onCardSelect={handleCardSelect}
-													onCreateTask={handleOpenCreateTask}
-													onStartTask={handleStartTaskFromBoard}
-													onRequestStartAllReadyBacklogTasks={requestStartAllReadyBacklogTasksConfirmation}
-													onClearTrash={handleOpenClearTrash}
-													onEditTask={handleOpenEditTask}
-													onSaveTaskTitle={handleSaveTaskTitle}
-													onCancelAutomaticTaskAction={handleCancelAutomaticTaskAction}
-													onRequestPinToTaskPinboard={handleRequestPinTaskToTaskPinboard}
-													onUnpinFromTaskPinboard={handleUnpinTaskFromTaskPinboard}
-													onSetTaskShelvingState={handleSetTaskShelvingState}
-													onEditTaskPinboardPinReason={handleRequestEditTaskPinboardPinReason}
-													moveToTrashLoadingById={moveToTrashLoadingById}
-													moveToReviewLoadingById={moveToReviewLoadingById}
-													onMoveToTrashTask={handleMoveReviewCardToTrash}
-													onMoveToValidationTask={handleMoveCardToValidation}
-													onMoveToReviewTask={handleMoveCardToReview}
-													onRestoreFromTrashTask={handleRestoreTaskFromTrash}
-													onDeleteTask={handleOpenDeleteTask}
-													onRequestProgrammaticCardMoveReady={
-														isFocusViewChromeShown ? undefined : handleProgrammaticCardMoveReady
-													}
-													onDragEnd={handleDragEnd}
-													defaultAgentId={runtimeProjectConfig?.selectedAgentId ?? null}
-												/>
-											</div>
+											<ViewingSystemHomePage
+												host={crossProjectRecentlyActiveTaskSwitcherHost}
+												currentProjectTaskCards={currentProjectTaskCardsForViewingSystemRowExpansion}
+												defaultAgentId={runtimeProjectConfig?.selectedAgentId ?? null}
+											/>
 										)}
 									</div>
 									{showHomeBottomTerminal ? (
@@ -2122,7 +2285,7 @@ export default function App(): ReactElement {
 								</div>
 							)}
 						</div>
-						{isFocusViewCrossProjectTaskOpenInTransit ? (
+						{isTaskLoadFailureShown ? null : isFocusViewCrossProjectTaskOpenInTransit ? (
 							<div className="absolute inset-0 flex min-h-0 min-w-0">
 								<FocusViewCrossProjectTaskOpenInTransitShell
 									isFocusViewTaskListSidebarHidden={sidebarVisibility.isFocusViewTaskListSidebarHidden}
@@ -2179,12 +2342,7 @@ export default function App(): ReactElement {
 										})
 									}
 									onSessionSummary={upsertSession}
-									onCardSelect={handleCardSelect}
-									onTaskDragEnd={handleDetailTaskDragEnd}
-									onCreateTask={handleOpenCreateTask}
 									onStartTask={handleStartTaskFromBoard}
-									onRequestStartAllReadyBacklogTasks={requestStartAllReadyBacklogTasksConfirmation}
-									onClearTrash={handleOpenClearTrash}
 									onEditTask={handleOpenEditTask}
 									onSaveTaskTitle={handleSaveTaskTitle}
 									onAgentCommitTask={handleAgentCommitTask}
@@ -2203,7 +2361,6 @@ export default function App(): ReactElement {
 									onRequestPinToTaskPinboard={handleRequestPinTaskToTaskPinboard}
 									onUnpinFromTaskPinboard={handleUnpinTaskFromTaskPinboard}
 									onSetTaskShelvingState={handleSetTaskShelvingState}
-									onEditTaskPinboardPinReason={handleRequestEditTaskPinboardPinReason}
 									onAddReviewComments={(taskId: string, text: string) => {
 										void handleAddReviewComments(taskId, text);
 									}}
@@ -2394,12 +2551,6 @@ export default function App(): ReactElement {
 					agents={runtimeProjectConfig?.agents ?? []}
 					defaultAgentId={taskEditorDefaultAgentId}
 				/>
-				<ClearTrashDialog
-					open={isClearTrashDialogOpen}
-					taskCount={trashTaskCount}
-					onCancel={() => setIsClearTrashDialogOpen(false)}
-					onConfirm={handleConfirmClearTrash}
-				/>
 				<DeleteTaskDialog
 					task={deleteTaskTarget}
 					onCancel={handleCancelDeleteTask}
@@ -2450,10 +2601,6 @@ export default function App(): ReactElement {
 								.taskCommentToAppendWhenMovingIntoDone
 						}
 						onNavigateToProjectBoard={navigateToProjectBoardForVerification}
-						insertAtIndexWithinDoneBoardColumn={
-							postDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone.dialogRequest
-								.insertAtIndexWithinDoneBoardColumn
-						}
 						workspaceId={boardMoveIntoDoneReviewBinding.workspaceId}
 						taskId={postDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone.dialogRequest.taskId}
 						board={boardMoveIntoDoneReviewBinding.board}
@@ -2530,11 +2677,10 @@ export default function App(): ReactElement {
 						onClose={() => setPermanentlyDeletedTaskHistoryScope(null)}
 					/>
 				) : null}
-
-				<StartAllReadyBacklogTasksConfirmDialog
-					tasks={pendingStartAllReadyBacklogTaskCards}
-					onCancel={cancelStartAllReadyBacklogTasksConfirmation}
-					onConfirm={confirmStartAllReadyBacklogTasks}
+				<BacklogTaskCardBatchStartConfirmDialog
+					groups={backlogTaskCardBatchStartSelection.pendingConfirmationGroups}
+					onCancel={backlogTaskCardBatchStartSelection.cancelStartSelectedTaskCards}
+					onConfirm={backlogTaskCardBatchStartSelection.confirmStartSelectedTaskCards}
 				/>
 
 				<AlertDialog
@@ -2605,26 +2751,42 @@ export default function App(): ReactElement {
 	);
 	return (
 		<ProjectVisualIdentityProvider projects={projects}>
-			<PostDeployVerificationEntryNavigationHostProvider value={postDeployVerificationEntryNavigationHost}>
-				<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
-					value={crossProjectRecentlyActiveTaskSwitcherHost}
-				>
-					<LayoutCustomizationsProvider
-						onResetBottomTerminalLayoutCustomizations={resetBottomTerminalLayoutCustomizations}
-						onResetSidebarVisibilityLayoutCustomizations={() => {
-							sidebarVisibility.resetSidebarVisibilityLayoutCustomizations();
-							setIsFocusViewDiffExpanded(false);
-						}}
-					>
-						<TaskCommentsDialogProvider currentWorkspaceId={currentProjectId}>
-							<BindTaskNavigationToFloatingFormWindowHost onHostChanged={setFloatingFormWindowHost} />
-							<PostDeployVerificationTaskClosureFormHost />
-							<SideSessionCreationWorkbench />
-							{isRuntimeDisconnected ? <RuntimeDisconnectedFallback /> : renderedApplicationView}
-						</TaskCommentsDialogProvider>
-					</LayoutCustomizationsProvider>
-				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
-			</PostDeployVerificationEntryNavigationHostProvider>
+			<KanbanInstanceDeviceLabelProvider projects={projects}>
+				<TaskCreationTargetLiveAvailabilityProvider projects={projects}>
+					<PostDeployVerificationEntryNavigationHostProvider value={postDeployVerificationEntryNavigationHost}>
+						<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
+							value={crossProjectRecentlyActiveTaskSwitcherHost}
+						>
+							<LayoutCustomizationsProvider
+								onResetBottomTerminalLayoutCustomizations={resetBottomTerminalLayoutCustomizations}
+								onResetSidebarVisibilityLayoutCustomizations={() => {
+									sidebarVisibility.resetSidebarVisibilityLayoutCustomizations();
+									setIsFocusViewDiffExpanded(false);
+								}}
+							>
+								<TaskCommentsDialogProvider currentWorkspaceId={currentProjectId}>
+									<PeerTaskClaimDialogHostProvider>
+										<BindTaskNavigationToFloatingFormWindowHost onHostChanged={setFloatingFormWindowHost} />
+										<PostDeployVerificationTaskClosureFormHost />
+										<SideSessionCreationWorkbench />
+										<BacklogTaskCardBatchStartSelectionProvider
+											value={backlogTaskCardBatchStartSelection.contextValue}
+										>
+											{isRuntimeDisconnected &&
+											!showBoardConnectionStatus &&
+											!initialSnapshotRecoveryFailed ? (
+												<RuntimeDisconnectedFallback />
+											) : (
+												renderedApplicationView
+											)}
+										</BacklogTaskCardBatchStartSelectionProvider>
+									</PeerTaskClaimDialogHostProvider>
+								</TaskCommentsDialogProvider>
+							</LayoutCustomizationsProvider>
+						</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+					</PostDeployVerificationEntryNavigationHostProvider>
+				</TaskCreationTargetLiveAvailabilityProvider>
+			</KanbanInstanceDeviceLabelProvider>
 		</ProjectVisualIdentityProvider>
 	);
 }

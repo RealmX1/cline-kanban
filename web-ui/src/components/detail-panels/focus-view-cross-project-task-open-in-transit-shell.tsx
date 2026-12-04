@@ -2,7 +2,7 @@ import { X } from "lucide-react";
 import { type ReactElement, useState } from "react";
 import { DesktopSidebarVisibilityButton } from "@/components/desktop-sidebar-visibility-button";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
-import { CrossProjectRecentlyActiveTaskSwitcherPanel } from "@/components/detail-panels/cross-project-recently-active-task-switcher-panel";
+import { ViewingSystemPanel } from "@/components/detail-panels/viewing-system-panel";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useIsMobile } from "@/hooks/use-is-mobile";
@@ -13,8 +13,9 @@ import { loadDetailTaskCardsPanelRatioPreference } from "@/resize/use-card-detai
  *
  * 在途全程都由它顶替详情页（见 use-cross-project-recently-active-task-switcher-host）：切项目开始时 board 不清空，
  * 留着旧详情页的话它会撑过整个 WS 重连、一点点掉内容，快照到达那一帧还会拿旧卡配新项目去挂终端。外壳按详情页
- * 同一比例摆左栏——与 Board Scope 下 Focus View 的左栏一样，就是跨项目切换面板本身（数据来自全局的 projects
- * 广播，切项目时不清空；滚动位置等临时状态经 cross-project-task-switcher-panel-view-continuity-store 接上），
+ * 同一比例摆左栏——与 Focus View 的左栏一样，就是统一任务视图的竖排面板本身（数据来自全局的 projects 广播，
+ * 切项目时不清空；范围不变，打开同源组里另一台设备的卡时左栏也不翻转；滚动位置等临时状态经
+ * cross-project-task-switcher-panel-view-continuity-store 接上），
  * 右侧显示正在打开哪个任务；用户可以在这期间继续点别的任务改主意，或 Cancel 回到发起时的任务。
  */
 export function FocusViewCrossProjectTaskOpenInTransitShell({
@@ -34,6 +35,15 @@ export function FocusViewCrossProjectTaskOpenInTransitShell({
 }): ReactElement {
 	const [taskCardsPanelRatio] = useState(loadDetailTaskCardsPanelRatioPreference);
 	const isMobile = useIsMobile();
+	const sidebarVisibilityButton =
+		!isMobile && onToggleFocusViewTaskListSidebar ? (
+			<DesktopSidebarVisibilityButton
+				side="left"
+				label="任务列表"
+				isHidden={false}
+				onToggle={onToggleFocusViewTaskListSidebar}
+			/>
+		) : undefined;
 	return (
 		<div
 			className="relative flex min-h-0 flex-1 overflow-hidden bg-surface-0"
@@ -54,19 +64,7 @@ export function FocusViewCrossProjectTaskOpenInTransitShell({
 					display: !isMobile && isFocusViewTaskListSidebarHidden ? "none" : undefined,
 				}}
 			>
-				<CrossProjectRecentlyActiveTaskSwitcherPanel
-					host={host}
-					sidebarVisibilityButton={
-						!isMobile && onToggleFocusViewTaskListSidebar ? (
-							<DesktopSidebarVisibilityButton
-								side="left"
-								label="任务列表"
-								isHidden={false}
-								onToggle={onToggleFocusViewTaskListSidebar}
-							/>
-						) : undefined
-					}
-				/>
+				<ViewingSystemPanel host={host} sidebarVisibilityButton={sidebarVisibilityButton} />
 			</div>
 			<div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 text-text-secondary">
 				<div className="flex items-center gap-2 text-sm">

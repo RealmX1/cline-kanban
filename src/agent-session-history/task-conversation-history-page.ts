@@ -15,6 +15,7 @@ import type {
 } from "../core/api-contract";
 import { resolveSessionFacets } from "../core/session-activity";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
+import { isTranscriptRecordedWorkingDirectoryOfSessionAfterResolve } from "./agent-native-transcript-recorded-working-directory-attribution";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
 import { listKnownCodexTranscriptSegmentPaths } from "./codex-native-conversation-transcript-location-for-resume";
 import { readCodexThreadRolloutPath } from "./codex-native-transcript-current-pointer";
@@ -799,7 +800,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 					if (
 						typeof ancestorMetadata?.cwd === "string" &&
 						summary.workspacePath &&
-						resolve(ancestorMetadata.cwd) !== resolve(summary.workspacePath)
+						!isTranscriptRecordedWorkingDirectoryOfSessionAfterResolve(summary, ancestorMetadata.cwd)
 					)
 						throw new Error("父历史分段的工作目录归属不符。");
 					ancestorNativeSessionId = expectedNativeSessionId;
@@ -854,7 +855,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 			if (
 				typeof segmentMetadata?.cwd === "string" &&
 				summary.workspacePath &&
-				resolve(segmentMetadata.cwd) !== resolve(summary.workspacePath)
+				!isTranscriptRecordedWorkingDirectoryOfSessionAfterResolve(summary, segmentMetadata.cwd)
 			)
 				throw new Error("父历史分段的工作目录归属不符。");
 			selectedSegmentNativeSessionId = expectedParentNativeSessionId;

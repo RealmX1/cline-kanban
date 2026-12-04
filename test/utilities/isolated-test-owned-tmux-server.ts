@@ -13,7 +13,8 @@ const ALLOWED_TEST_TMUX_COMMANDS = new Set([
 	"capture-pane",
 	"kill-session",
 ]);
-const TMUX_SESSION_OWNERSHIP_FORMAT = "#{socket_path}\t#{pid}\t#{session_id}";
+// tmux 在非 UTF-8 locale 下会把输出中的制表符转成下划线。
+const TMUX_SESSION_OWNERSHIP_FORMAT = "#{socket_path}|#{pid}|#{session_id}";
 
 export function createIsolatedTestOwnedTmuxServer(inheritedEnvironment: NodeJS.ProcessEnv, tmuxExecutable = "tmux") {
 	// macOS 的 Unix socket 路径很短；独立短根同时避开继承的 TMPDIR 与 TMUX_TMPDIR。
@@ -38,7 +39,7 @@ export function createIsolatedTestOwnedTmuxServer(inheritedEnvironment: NodeJS.P
 		if (result.status === null || !expectedExitCodes.includes(result.status)) {
 			throw new Error(`隔离 tmux ${arguments_[0]} 失败：${result.status}\n${result.stderr}`);
 		}
-		return { exitCode: result.status, stdout: result.stdout.trim() };
+		return { exitCode: result.status, stdout: result.stdout.trim(), stderr: result.stderr.trim() };
 	}
 
 	const initialSessionIdentity = executeTmuxCommand([
@@ -51,7 +52,7 @@ export function createIsolatedTestOwnedTmuxServer(inheritedEnvironment: NodeJS.P
 		TMUX_SESSION_OWNERSHIP_FORMAT,
 		`exec ${quoteShellArg(process.execPath)} -e 'setInterval(() => {}, 1000)'`,
 	]).stdout;
-	const [reportedSocketPath, serverProcessId, initialSessionId] = initialSessionIdentity.split("\t");
+	const [reportedSocketPath, serverProcessId, initialSessionId] = initialSessionIdentity.split("|");
 	if (reportedSocketPath !== socketPath || !/^\d+$/u.test(serverProcessId) || !/^\$\d+$/u.test(initialSessionId)) {
 		throw new Error(`隔离 tmux 未提供可核对的 socket、PID 与会话：${initialSessionIdentity}`);
 	}
@@ -78,14 +79,15 @@ export function createIsolatedTestOwnedTmuxServer(inheritedEnvironment: NodeJS.P
 		environment,
 		runTmuxCommand(arguments_: readonly string[], expectedExitCodes?: readonly number[]) {
 			assertOwnedSocketIdentity();
-			return executeTmuxCommand(arguments_, expectedExitCodes);
+			const { exitCode, stdout } = executeTmuxCommand(arguments_, expectedExitCodes);
+			return { exitCode, stdout };
 		},
 		cleanup() {
 			if (cleanupCompleted) return;
 			assertOwnedSocketIdentity();
 			const sessionIdentities = executeTmuxCommand(["list-sessions", "-F", TMUX_SESSION_OWNERSHIP_FORMAT]).stdout;
-			for (const sessionIdentity of sessionIdentities.split("\n")) {
-				const [currentSocketPath, currentServerProcessId, sessionId] = sessionIdentity.split("\t");
+			const sessionIds = sessionIdentities.split("\n").map((sessionIdentity) => {
+				const [currentSocketPath, currentServerProcessId, sessionId] = sessionIdentity.split("|");
 				if (
 					currentSocketPath !== socketPath ||
 					currentServerProcessId !== serverProcessId ||
@@ -93,8 +95,16 @@ export function createIsolatedTestOwnedTmuxServer(inheritedEnvironment: NodeJS.P
 				) {
 					throw new Error(`隔离 tmux server 或会话归属已改变，拒绝清理：${sessionIdentity}`);
 				}
+				return sessionId;
+			});
+			// 其它进程可自行退出。最后关闭哨兵，让 tmux server 在清理这些会话时保持存活。
+			const sessionIdsInCleanupOrder = sessionIds.filter((sessionId) => sessionId !== initialSessionId);
+			if (sessionIds.includes(initialSessionId)) sessionIdsInCleanupOrder.push(initialSessionId);
+			for (const sessionId of sessionIdsInCleanupOrder) {
 				assertOwnedSocketIdentity();
-				executeTmuxCommand(["kill-session", "-t", sessionId]);
+				const result = executeTmuxCommand(["kill-session", "-t", sessionId], [0, 1]);
+				if (result.exitCode === 1 && result.stderr !== `can't find session: ${sessionId}`)
+					throw new Error(`隔离 tmux kill-session 失败：${result.exitCode}\n${result.stderr}`);
 			}
 			if (executeTmuxCommand(["has-session"], [0, 1]).exitCode !== 1) {
 				throw new Error(`隔离 tmux 仍有活会话，保留目录：${socketPath}`);

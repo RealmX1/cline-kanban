@@ -98,7 +98,7 @@ describe("auto-restart circuit breaker", () => {
 				agentId: "codex",
 				binary: "codex",
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 				additionalAgentStartupArgumentsForThisRestart: additionalArguments,
 			});
 			manager.applyAgentNativeConversationSessionIdentity("task-1", {
@@ -120,7 +120,7 @@ describe("auto-restart circuit breaker", () => {
 				agentId: "codex",
 				binary: "codex",
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			});
 			expect(
 				prepareAgentLaunchMock.mock.calls.at(-1)?.[0].additionalAgentStartupArgumentsForThisRestart,

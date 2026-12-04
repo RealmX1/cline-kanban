@@ -6,6 +6,8 @@ import {
 import { Ellipsis, Info } from "lucide-react";
 import { AgentWorkProgress } from "@/components/agent-work-progress";
 import { AgentRaisedUserDecisionHistoryPanel } from "@/components/detail-panels/agent-raised-user-decision-history-panel";
+import { TaskCreationOriginSection } from "@/components/detail-panels/task-creation-origin-section";
+import { TaskIncidentHistoryPanel } from "@/components/detail-panels/task-incident-history-panel";
 import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-resource-usage-detail-panel";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 
@@ -30,13 +32,14 @@ export function TaskSessionInformationActions({
 	const phaseGoal = resolveAgentCurrentWorkPhaseGoalForDisplay(summary);
 	const latestProgress = resolveAgentWorkProgressEntriesForDisplay(summary).at(-1);
 	return (
-		<div className="flex min-w-0 flex-1 items-center gap-1 max-[769px]:flex-none">
+		<div className="flex min-w-0 flex-1 items-center gap-1 min-[769px]:overflow-x-clip max-[769px]:flex-none">
 			<AgentRaisedUserDecisionHistoryPanel
 				presentation="toolbar_popover"
 				workspaceId={workspaceId}
 				taskId={taskConversationSessionId}
 				pendingUserDecisionIdentityForRefresh={pendingUserDecisionIdentityForRefresh}
 			/>
+			<TaskIncidentHistoryPanel workspaceId={workspaceId} taskId={taskId} />
 			<div className="hidden min-[360px]:contents">
 				<TaskResourceUsageDetailPanel taskCardId={taskId} presentation="toolbar_popover" />
 			</div>
@@ -99,6 +102,12 @@ export function TaskSessionInformationActions({
 								</time>
 							</p>
 							<AgentWorkProgress summary={summary} isProgressHistoryVisible />
+							{/* 浮层打开才挂载，创始来源随之读一次。 */}
+							<TaskCreationOriginSection
+								projectId={workspaceId}
+								taskId={taskId}
+								taskIncarnationCreatedAtEpochMs={taskCreatedAtEpochMs}
+							/>
 						</Popover.Content>
 					</Popover.Portal>
 				</Popover.Root>

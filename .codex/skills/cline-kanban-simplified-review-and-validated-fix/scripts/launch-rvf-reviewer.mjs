@@ -1,0 +1,956 @@
+#!/usr/bin/env node
+// 简化 RVF 的审核快照与审核席位启动器，由 skill `cline-kanban-simplified-review-and-validated-fix` 调用。
+// 三家 harness 的启动参数、会话身份、续接、报告提取和席位表都在这里，每轮不用再临时写脚本。
+//
+//   snapshot --worktree <dir> --round-dir <dir> --label <review|fix|…> --from <commit>
+//   launch   --seat <codex|agy|claude> --worktree <dir> --round-dir <dir> --prompt-file <file>
+//            [--seat-name <name>] [--claude-permission-mode <mode>] [--dry-run]
+//   resume   --seat-dir <dir> [--message-file <file>] [--dry-run]
+//   summary  --round-dir <dir> [--min-delivered <n>] [--json]
+//
+// launch 和 resume 前台等待审核者自然结束，不设执行时限。主 agent 把各席放到后台并行运行，并等待完成通知。
+
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import {
+	closeSync,
+	copyFileSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const META_SCHEMA_VERSION = 1;
+
+export const SEAT_PROFILES = {
+	codex: { harness: "Codex", model: "gpt-6.2-sol", effort: "xhigh" },
+	agy: { harness: "Antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" },
+	claude: { harness: "Claude Code", model: "claude-opus-5-5", effort: "high" },
+};
+
+// Codex 默认只加载 AGENTS.md 的前 32 KiB，本仓库的 AGENTS.md 超出这个预算。
+const CODEX_PROJECT_DOC_MAX_BYTES = 65536;
+
+// Antigravity 的无头模式不能弹出授权，未放行的读文件或命令会被自动拒绝，回合随即以空回复结束。
+// 首发就带上会话级许可，审核者才能读源码、看 diff。命令规则按词前缀匹配（`command(git diff)` 放行
+// `git diff --stat HEAD`），`&&` 与管道里每一段都放行时整条命令可以运行。
+// 这份清单只表达只读意图，不是强制边界：`git diff/log/show --output=<file>` 仍能写文件，permissions.deny 与
+// --sandbox 都实测无效。会执行任意程序或会挂起的命令（rg --pre、git grep -O、tail -f、sed、find）不放，
+// 也不放测试命令：它会执行候选工作树里的代码，超出只读审核的范围。
+const ANTIGRAVITY_READ_ONLY_TOOLS = [
+	"read_file",
+	"list_dir",
+	"grep_search",
+	"find_by_name",
+	"view_file",
+	"view_file_outline",
+	"codebase_search",
+];
+export const ANTIGRAVITY_ALLOWED_COMMANDS = [
+	"git status",
+	"git diff",
+	"git log",
+	"git show",
+	"git rev-parse",
+	"git merge-base",
+	"git ls-files",
+	"git blame",
+	"grep",
+	"cat",
+	"head",
+	"wc",
+	"ls",
+	"echo",
+	"pwd",
+	"sort",
+	"uniq",
+];
+
+// 运行环境限制附在 agy 席的 prompt 与续接消息末尾，免得模型用了未放行的命令后整席中断。它不涉及审核内容。
+const ANTIGRAVITY_ENVIRONMENT_NOTE = `（运行环境说明：这是无头会话，不能弹出授权。读文件、列目录、搜索可以直接用工具；命令只放行 ${ANTIGRAVITY_ALLOWED_COMMANDS.join("、")}，可以用 && 或管道组合。其他命令会被自动拒绝并直接结束本次运行；查看文件片段请用读文件工具。）`;
+
+// 只清理会话身份类变量，避免审核者冒用主 agent 的任务、会话或项目身份。清单与仓库的两份真源对齐，
+// 测试逐项校验：src/terminal/kanban-task-agent-session-work-unit-identity-environment.ts 的擦除清单、
+// src/core/kanban-cli-invocation-environment-actor-claims.ts 的 CLI 行动者声明清单。
+// 例外是 KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH：3b762 清掉它之后，两席都把 CLI 找不到误报成缺陷。
+// 运行时定位（KANBAN_RUNTIME_HOST/PORT）与登录、provider 配置（如 CLAUDE_CODE_OAUTH_TOKEN）也保留。
+const REMOVED_ENVIRONMENT_KEYS = new Set([
+	"KANBAN_TASK_ID",
+	"KANBAN_TASK_CONVERSATION_SESSION_ID",
+	"KANBAN_ATTEMPT_ID",
+	"KANBAN_PROJECT_PATH",
+	"CLINE_KANBAN_TASK_ID",
+	"CLINE_KANBAN_ATTEMPT_ID",
+	"CLINE_KANBAN_PROJECT_PATH",
+	"KANBAN_VISUALIZATION_PUBLISH_COMMAND_JSON",
+	"CLAUDECODE",
+	"CLAUDE_PID",
+	"CLAUDE_EFFORT",
+	"CLAUDE_CODE_ENTRYPOINT",
+	"CLAUDE_CODE_EXECPATH",
+	"CLAUDE_CODE_TASK_LIST_ID",
+	"CODEX_THREAD_ID",
+	"CODEX_TOOL_CALL_ID",
+	"CODEX_SANDBOX",
+	"CODEX_SANDBOX_NETWORK_DISABLED",
+	"CURSOR_CONVERSATION_ID",
+	"TMUX",
+	"TMUX_PANE",
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_COMMON_DIR",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_PREFIX",
+]);
+const REMOVED_ENVIRONMENT_KEY_PREFIXES = [
+	"KANBAN_HOOK_",
+	"KANBAN_AGENT_SESSION_PTY_HOST_",
+	"CLAUDE_CODE_SESSION_",
+	"CLAUDE_CODE_CHILD_",
+	"CLAUDE_CODE_MESSAGING_",
+];
+
+// 额度、登录、认证导致的失败记为 unavailable。只在没有正常交付时，对 CLI 自己报的错误与 stderr 判断；
+// 报告正文、被拒命令之类的中断说明里出现这些词都不算。
+const UNAVAILABLE_PATTERN =
+	/hit your (?:\w+ )?limit|usage limit|rate limit|quota|RESOURCE_EXHAUSTED|out of (?:extra )?usage|credit balance|not logged in|please (?:log ?in|run [^\n]*login)|invalid api key|unauthori[sz]ed|\b401\b/i;
+
+// Claude 的 --permission-mode 合法值，以及 Kanban 任务权限档到它的映射。
+// 无头模式不能逐项询问，「每次询问」只能收紧为 dontAsk（未预先放行的一律拒绝），不放宽。
+const CLAUDE_PERMISSION_MODES = new Set(["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"]);
+const KANBAN_TO_CLAUDE_PERMISSION_MODE = {
+	bypass_all_permission_prompts: "bypassPermissions",
+	auto_approve_file_edits_only: "acceptEdits",
+	ask_for_every_tool_use: "dontAsk",
+};
+
+export function resolveClaudePermissionMode(value) {
+	const mode = KANBAN_TO_CLAUDE_PERMISSION_MODE[value] ?? value;
+	if (!CLAUDE_PERMISSION_MODES.has(mode)) {
+		throw new Error(
+			`--claude-permission-mode 只能是 ${[...Object.keys(KANBAN_TO_CLAUDE_PERMISSION_MODE), ...CLAUDE_PERMISSION_MODES].join("、")}`,
+		);
+	}
+	return mode;
+}
+
+export function buildReviewerEnvironment(parentEnvironment) {
+	const environment = {};
+	const removedKeys = [];
+	for (const [key, value] of Object.entries(parentEnvironment)) {
+		if (value === undefined) continue;
+		if (REMOVED_ENVIRONMENT_KEYS.has(key) || REMOVED_ENVIRONMENT_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+			removedKeys.push(key);
+			continue;
+		}
+		environment[key] = value;
+	}
+	return { environment, removedKeys: removedKeys.sort() };
+}
+
+export function buildAntigravitySessionSettings(userSettingsText, worktreePath) {
+	let trustedWorkspaces = [];
+	try {
+		const parsed = JSON.parse(userSettingsText ?? "");
+		if (Array.isArray(parsed?.trustedWorkspaces)) {
+			trustedWorkspaces = parsed.trustedWorkspaces.filter((entry) => typeof entry === "string");
+		}
+	} catch {
+		// 用户设置缺失或无法解析时，只信任本次的工作树。
+	}
+	return {
+		trustedWorkspaces: [...new Set([...trustedWorkspaces, worktreePath])],
+		permissions: {
+			allow: [
+				...ANTIGRAVITY_READ_ONLY_TOOLS.flatMap((tool) => [tool, `${tool}(*)`, `${tool}(**)`]),
+				...ANTIGRAVITY_ALLOWED_COMMANDS.map((command) => `command(${command})`),
+			],
+		},
+	};
+}
+
+// 正文以 - 开头时会被下游 CLI 当成选项，前置一个换行。
+function asPositionalText(text) {
+	return text.startsWith("-") ? `\n${text}` : text;
+}
+
+export function buildSeatInvocation({ seat, kind, worktreePath, text, sessionId, lastMessagePath, agySettingsPath, claudePermissionMode }) {
+	const profile = SEAT_PROFILES[seat];
+	const body = asPositionalText(text);
+	if (seat === "codex") {
+		const shared = [
+			"-m",
+			profile.model,
+			"-c",
+			`model_reasoning_effort="${profile.effort}"`,
+			"-c",
+			`project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
+			"--json",
+			"-o",
+			lastMessagePath,
+		];
+		return kind === "launch"
+			? { command: "codex", args: ["exec", ...shared, "-s", "workspace-write", "-C", worktreePath, body] }
+			: { command: "codex", args: ["exec", "resume", ...shared, "-c", 'sandbox_mode="workspace-write"', sessionId, body] };
+	}
+	if (seat === "agy") {
+		const shared = ["--model", profile.model, "--effort", profile.effort, "--mode", "plan", "--settings", agySettingsPath];
+		const session = kind === "launch" ? [] : ["--conversation", sessionId];
+		return {
+			command: "agy",
+			args: [...session, ...shared, "--output-format", "stream-json", "-p", `${body}\n\n${ANTIGRAVITY_ENVIRONMENT_NOTE}`],
+		};
+	}
+	if (seat === "claude") {
+		const session = kind === "launch" ? ["--session-id", sessionId] : ["--resume", sessionId];
+		return {
+			command: "claude",
+			args: [
+				"-p",
+				...session,
+				"--model",
+				profile.model,
+				"--effort",
+				profile.effort,
+				"--permission-mode",
+				claudePermissionMode,
+				"--output-format",
+				"json",
+				body,
+			],
+		};
+	}
+	throw new Error(`未知席位：${seat}`);
+}
+
+function parseJsonLines(text) {
+	const events = [];
+	for (const line of text.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			events.push(JSON.parse(line));
+		} catch {
+			// 非 JSON 行（例如 CLI 的提示文字）不参与解析，原文仍保留在 stdout 文件里。
+		}
+	}
+	return events;
+}
+
+function toText(value) {
+	if (value === null || value === undefined) return "";
+	return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+// 返回 { sessionId, observedModels, reportText, completed, cliError, interruption, warnings, usage, costUsd }，未知项为 null。
+// completed 表示看到了回合完成事件；没有它就不算交付。cliError 是 CLI 自己报的错误，interruption 是其他让本次运行
+// 不能算交付的原因（例如 agy 权限被拒），两者分开，免得被拒命令的文字被当成额度或认证证据。
+export function parseSeatOutput(seat, stdoutText, lastMessageText) {
+	const result = {
+		sessionId: null,
+		observedModels: null,
+		reportText: "",
+		completed: false,
+		cliError: null,
+		interruption: null,
+		warnings: [],
+		usage: null,
+		costUsd: null,
+	};
+	if (seat === "codex") {
+		let lastAgentMessage = "";
+		for (const event of parseJsonLines(stdoutText)) {
+			if (event.type === "thread.started") result.sessionId = event.thread_id ?? null;
+			if (event.type === "item.completed" && event.item?.type === "agent_message") lastAgentMessage = toText(event.item.text);
+			if (event.type === "turn.completed") {
+				result.completed = true;
+				if (event.usage) {
+					result.usage = {
+						inputTokens: event.usage.input_tokens ?? null,
+						cachedInputTokens: event.usage.cached_input_tokens ?? null,
+						outputTokens: event.usage.output_tokens ?? null,
+					};
+				}
+			}
+			// 顶层 error（例如流式重连）可能随后恢复，只记为警告；回合失败才算错误。
+			// item.completed 里 type 为 error 的条目也是警告（例如 AGENTS.md 超出预算）。
+			if (event.type === "error") result.warnings.push(toText(event.message) || "error");
+			if (event.type === "turn.failed") result.cliError = toText(event.error?.message) || "turn.failed";
+		}
+		result.reportText = lastMessageText?.trim() ? lastMessageText : lastAgentMessage;
+		return result;
+	}
+	if (seat === "agy") {
+		const deniedCommands = [];
+		for (const event of parseJsonLines(stdoutText)) {
+			if (event.event === "init") {
+				result.sessionId = event.conversation_id || result.sessionId;
+				if (event.init?.model) result.observedModels = [toText(event.init.model)];
+			}
+			const step = event.event === "step_update" ? event.step_update : null;
+			if (step?.state === "ERROR" && /permission|denied/i.test(toText(step.tool_info?.error?.message))) {
+				deniedCommands.push(toText(step.tool_info?.parameters?.CommandLine) || toText(step.tool_name));
+			}
+			if (event.event === "result" && event.result) {
+				const final = event.result;
+				result.completed = true;
+				result.sessionId = final.conversation_id || result.sessionId;
+				result.reportText = toText(final.response);
+				if (final.status !== "SUCCESS") result.cliError = toText(final.error) || toText(final.status) || "ERROR";
+				// 权限被自动拒绝时回合直接结束，status 仍是 SUCCESS；已有的回复只是半段，不算交付。
+				const denied = Array.isArray(final.denied_actions) ? final.denied_actions : [];
+				if (denied.length > 0) {
+					const actions = denied.map((entry) => toText(entry?.action) || "unknown").join("、");
+					const commands = deniedCommands.length > 0 ? `；被拒命令：${deniedCommands.join("；")}` : "";
+					result.interruption = `无头模式自动拒绝了权限：${actions}${commands}`;
+				}
+				// 续接时 result.usage 累计了同一会话的前序调用；input_tokens 不含缓存读取。
+				if (final.usage) {
+					const input = final.usage.input_tokens;
+					const cached = final.usage.cache_read_tokens;
+					result.usage = {
+						inputTokens: typeof input === "number" && typeof cached === "number" ? input + cached : null,
+						cachedInputTokens: cached ?? null,
+						outputTokens: final.usage.output_tokens ?? null,
+					};
+				}
+			}
+		}
+		return result;
+	}
+	if (seat === "claude") {
+		let events = parseJsonLines(stdoutText);
+		if (!events.some((event) => event?.type === "result")) {
+			// 加了 --verbose 等选项时，JSON 可能跨行，或是消息数组。
+			try {
+				const whole = JSON.parse(stdoutText);
+				events = Array.isArray(whole) ? whole : [whole];
+			} catch {
+				// 保持按行解析的结果。
+			}
+		}
+		const final = events.findLast((event) => event?.type === "result");
+		if (!final) return result;
+		result.completed = true;
+		result.sessionId = final.session_id ?? null;
+		result.reportText = toText(final.result);
+		if (final.is_error === true || (final.subtype && final.subtype !== "success")) {
+			result.cliError = result.reportText || toText(final.subtype) || "is_error";
+		}
+		const models = Object.entries(final.modelUsage ?? {})
+			.sort(([, left], [, right]) => (right?.costUSD ?? 0) - (left?.costUSD ?? 0))
+			.map(([model]) => model);
+		if (models.length > 0) result.observedModels = models;
+		if (final.usage) {
+			const fresh = final.usage.input_tokens ?? 0;
+			const created = final.usage.cache_creation_input_tokens ?? 0;
+			const read = final.usage.cache_read_input_tokens ?? 0;
+			result.usage = { inputTokens: fresh + created + read, cachedInputTokens: read, outputTokens: final.usage.output_tokens ?? null };
+		}
+		result.costUsd = typeof final.total_cost_usd === "number" ? final.total_cost_usd : null;
+		return result;
+	}
+	throw new Error(`未知席位：${seat}`);
+}
+
+// 交付要求：退出码为零、看到回合完成事件、没有 CLI 错误、报告非空。退出为零但没有报告，按交付中断处理。
+export function classifySeatOutcome({ exitCode, signal, spawnError, parsed, stderrText }) {
+	const report = parsed.reportText.trim();
+	if (exitCode === 0 && parsed.completed && !parsed.cliError && !parsed.interruption && report.length > 0) {
+		return { status: "delivered", reason: null };
+	}
+	const stderrTail = (stderrText ?? "").slice(-2000);
+	const evidence = [parsed.cliError, stderrTail].filter(Boolean).join("\n");
+	if (UNAVAILABLE_PATTERN.test(evidence)) return { status: "unavailable", reason: evidence.trim().slice(0, 300) };
+	if (spawnError) return { status: "interrupted", reason: `启动失败：${spawnError}` };
+	if (signal) return { status: "interrupted", reason: `被信号 ${signal} 终止` };
+	if (parsed.cliError) return { status: "interrupted", reason: parsed.cliError.slice(0, 500) };
+	if (parsed.interruption) return { status: "interrupted", reason: parsed.interruption.slice(0, 500) };
+	if (exitCode !== 0) return { status: "interrupted", reason: `退出码 ${exitCode}；${stderrTail.trim().slice(-300)}` };
+	if (!parsed.completed) {
+		const warnings = parsed.warnings.length > 0 ? `；警告：${parsed.warnings.join("；").slice(0, 300)}` : "";
+		return { status: "interrupted", reason: `没有看到回合完成事件${warnings}` };
+	}
+	return { status: "interrupted", reason: "退出为零但没有报告" };
+}
+
+function runGit(worktreePath, args, environment, { allowFailure = false, encoding = "utf8" } = {}) {
+	const completed = spawnSync("git", ["--no-optional-locks", "-c", "core.quotePath=false", "-C", worktreePath, ...args], {
+		env: environment,
+		encoding: encoding === "buffer" ? undefined : encoding,
+		maxBuffer: 1 << 30,
+	});
+	if (completed.status !== 0 && !allowFailure) {
+		throw new Error(`git ${args.join(" ")} 失败：${String(completed.stderr ?? completed.error ?? "").trim()}`);
+	}
+	return completed.stdout;
+}
+
+const PLAIN_DIFF_OPTIONS = ["--no-ext-diff", "--no-color"];
+
+// 工作树指纹：HEAD、状态、暂存区与工作区相对 HEAD 的完整 diff、未跟踪文件内容。审核前后不同，说明运行期间
+// 有人改了工作树。--full-index 避免共享对象库增长导致缩写 OID 变长而误报。不覆盖 ignored 路径与工作树外的写入。
+export function computeWorktreeFingerprint(worktreePath, environment) {
+	const hash = createHash("sha256");
+	const diffOptions = ["--binary", "--full-index", ...PLAIN_DIFF_OPTIONS];
+	hash.update(runGit(worktreePath, ["rev-parse", "HEAD"], environment));
+	const status = runGit(worktreePath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], environment);
+	hash.update(status);
+	hash.update(runGit(worktreePath, ["diff", "--cached", ...diffOptions], environment, { encoding: "buffer" }));
+	hash.update(runGit(worktreePath, ["diff", "HEAD", ...diffOptions], environment, { encoding: "buffer" }));
+	for (const entry of status.split("\0")) {
+		if (!entry.startsWith("?? ")) continue;
+		const path = join(worktreePath, entry.slice(3));
+		hash.update(entry);
+		try {
+			const stats = lstatSync(path);
+			if (stats.isSymbolicLink()) hash.update(`symlink:${readlinkSync(path)}`);
+			else if (stats.isFile()) hash.update(readFileSync(path));
+			else hash.update("<not-a-file>");
+		} catch {
+			hash.update("<unreadable>");
+		}
+	}
+	return hash.digest("hex");
+}
+
+// 把当前工作状态（含未提交与未跟踪改动）写成一个不挂任何 ref 的提交，不动真实 index 和工作树。
+function createWorkingStateCommit(worktreePath, scratchDirectoryPath, environment, message) {
+	const head = runGit(worktreePath, ["rev-parse", "HEAD"], environment).trim();
+	const realIndexPath = resolve(worktreePath, runGit(worktreePath, ["rev-parse", "--git-path", "index"], environment).trim());
+	const temporaryIndexPath = join(scratchDirectoryPath, `.snapshot-index-${process.pid}-${Date.now()}`);
+	if (existsSync(realIndexPath)) {
+		copyFileSync(realIndexPath, temporaryIndexPath);
+		// 保留原 index 的时间戳：新的 mtime 会让与旧 index 同秒修改、大小不变的文件被当成干净而漏收。
+		const { atime, mtime } = statSync(realIndexPath);
+		utimesSync(temporaryIndexPath, atime, mtime);
+	}
+	const snapshotEnvironment = {
+		...environment,
+		GIT_INDEX_FILE: temporaryIndexPath,
+		GIT_AUTHOR_NAME: "rvf-snapshot",
+		GIT_AUTHOR_EMAIL: "rvf-snapshot@localhost",
+		GIT_COMMITTER_NAME: "rvf-snapshot",
+		GIT_COMMITTER_EMAIL: "rvf-snapshot@localhost",
+	};
+	try {
+		if (!existsSync(temporaryIndexPath)) runGit(worktreePath, ["read-tree", "HEAD"], snapshotEnvironment);
+		runGit(worktreePath, ["add", "-A"], snapshotEnvironment);
+		const tree = runGit(worktreePath, ["write-tree"], snapshotEnvironment).trim();
+		const commit = runGit(worktreePath, ["commit-tree", tree, "-p", head, "-m", message], snapshotEnvironment).trim();
+		return { head, commit };
+	} finally {
+		rmSync(temporaryIndexPath, { force: true });
+		rmSync(`${temporaryIndexPath}.lock`, { force: true });
+	}
+}
+
+function runSnapshot(options) {
+	const worktreePath = realpathSync(resolve(requireOption(options, "worktree")));
+	const roundDirectoryPath = resolve(requireOption(options, "round-dir"));
+	const label = requireOption(options, "label");
+	const from = requireOption(options, "from");
+	if (!/^[a-z0-9-]+$/.test(label)) throw new Error("--label 只能用小写字母、数字和连字符");
+	const { environment } = buildReviewerEnvironment(process.env);
+	const materialDirectoryPath = join(roundDirectoryPath, "material");
+	mkdirSync(materialDirectoryPath, { recursive: true });
+	const resolvedFrom = runGit(worktreePath, ["rev-parse", "--verify", "--quiet", `${from}^{commit}`], environment, {
+		allowFailure: true,
+	}).trim();
+	if (!resolvedFrom) {
+		throw new Error(
+			`找不到 --from ${from}。上一轮的快照提交不挂 ref，可能已被 git 回收：改用上一轮 review-snapshot.json 里的 head，并把上一轮的 review.patch 写进 prompt 供参照（从 head 起算看不到对上一轮未提交改动的回退），在汇报里说明。`,
+		);
+	}
+	const { head, commit } = createWorkingStateCommit(worktreePath, materialDirectoryPath, environment, `rvf ${label} snapshot`);
+	const changedPaths = runGit(worktreePath, ["diff", "--name-only", ...PLAIN_DIFF_OPTIONS, resolvedFrom, commit], environment)
+		.split("\n")
+		.filter(Boolean);
+	const patchPath = join(materialDirectoryPath, `${label}.patch`);
+	writeFileSync(patchPath, runGit(worktreePath, ["diff", ...PLAIN_DIFF_OPTIONS, resolvedFrom, commit], environment));
+	const snapshot = {
+		label,
+		createdAt: new Date().toISOString(),
+		worktree: worktreePath,
+		head,
+		from,
+		fromCommit: resolvedFrom,
+		snapshotCommit: commit,
+		diffCommand: `git diff ${resolvedFrom} ${commit}`,
+		changedPaths,
+		patchFile: patchPath,
+	};
+	writeFileSync(join(materialDirectoryPath, `${label}-snapshot.json`), `${JSON.stringify(snapshot, null, "\t")}\n`);
+	process.stdout.write(`${JSON.stringify(snapshot, null, "\t")}\n`);
+	return 0;
+}
+
+function localDateDirectoryNames(isoTimes) {
+	const names = new Set();
+	for (const iso of isoTimes) {
+		const date = new Date(iso);
+		if (Number.isNaN(date.getTime())) continue;
+		const pad = (value) => String(value).padStart(2, "0");
+		names.add(join(String(date.getFullYear()), pad(date.getMonth() + 1), pad(date.getDate())));
+	}
+	return [...names];
+}
+
+// Codex 的 --json 事件不带模型，实测模型与 effort 从该会话 rollout 的 turn_context 读取。
+// rollout 建在首次启动当天的目录里，续接会追加到同一文件，所以查全部调用的起止日期。
+function readCodexObservedModel(sessionId, isoTimes, environment) {
+	const sessionsRoot = join(environment.CODEX_HOME || join(environment.HOME || homedir(), ".codex"), "sessions");
+	for (const dateDirectory of localDateDirectoryNames(isoTimes)) {
+		const directoryPath = join(sessionsRoot, dateDirectory);
+		if (!existsSync(directoryPath)) continue;
+		const rollout = readdirSync(directoryPath).find((name) => name.endsWith(`-${sessionId}.jsonl`));
+		if (!rollout) continue;
+		let observed = null;
+		for (const event of parseJsonLines(readFileSync(join(directoryPath, rollout), "utf8"))) {
+			if (event.type === "turn_context" && event.payload?.model) {
+				observed = `${event.payload.model}${event.payload.effort ? ` (${event.payload.effort})` : ""}`;
+			}
+		}
+		if (observed) return [observed];
+	}
+	return null;
+}
+
+function writeMeta(seatDirectoryPath, meta) {
+	writeFileSync(join(seatDirectoryPath, "meta.json"), `${JSON.stringify(meta, null, "\t")}\n`);
+}
+
+function readMeta(seatDirectoryPath) {
+	return JSON.parse(readFileSync(join(seatDirectoryPath, "meta.json"), "utf8"));
+}
+
+function isProcessAlive(pid) {
+	if (!pid) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+}
+
+function readInvocationOutput(seatDirectoryPath, index) {
+	const read = (suffix) => {
+		const path = join(seatDirectoryPath, `invocation-${index}.${suffix}`);
+		return existsSync(path) ? readFileSync(path, "utf8") : "";
+	};
+	return { stdoutText: read("stdout"), stderrText: read("stderr"), lastMessageText: read("last-message.md") };
+}
+
+async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
+	const index = meta.invocations.length + 1;
+	const stdoutPath = join(seatDirectoryPath, `invocation-${index}.stdout`);
+	const stderrPath = join(seatDirectoryPath, `invocation-${index}.stderr`);
+	const lastMessagePath = join(seatDirectoryPath, `invocation-${index}.last-message.md`);
+	if (meta.seat === "agy") {
+		// 续接时也按当前规则重写，旧会话能拿到新增的许可。
+		const userSettingsPath = join(environment.HOME || homedir(), ".gemini", "antigravity-cli", "settings.json");
+		const userSettingsText = existsSync(userSettingsPath) ? readFileSync(userSettingsPath, "utf8") : null;
+		writeFileSync(
+			join(seatDirectoryPath, "agy-settings.json"),
+			`${JSON.stringify(buildAntigravitySessionSettings(userSettingsText, meta.worktree), null, "\t")}\n`,
+		);
+	}
+	const { command, args } = buildSeatInvocation({
+		seat: meta.seat,
+		kind,
+		worktreePath: meta.worktree,
+		text,
+		sessionId: meta.nativeSessionId,
+		lastMessagePath,
+		agySettingsPath: join(seatDirectoryPath, "agy-settings.json"),
+		claudePermissionMode: meta.claudePermissionMode,
+	});
+	const record = {
+		kind,
+		index,
+		argv: [command, ...args.slice(0, -1), "<text>"],
+		startedAt: new Date().toISOString(),
+		finishedAt: null,
+		pid: null,
+		exitCode: null,
+		signal: null,
+		worktreeFingerprintBefore: computeWorktreeFingerprint(meta.worktree, environment),
+		worktreeFingerprintAfter: null,
+		usage: null,
+		costUsd: null,
+		status: "running",
+		statusReason: null,
+	};
+	meta.invocations.push(record);
+	meta.status = "running";
+	meta.statusReason = null;
+	writeMeta(seatDirectoryPath, meta);
+
+	const stdoutFd = openSync(stdoutPath, "w");
+	const stderrFd = openSync(stderrPath, "w");
+	const outcome = await new Promise((resolveOutcome) => {
+		const child = spawn(command, args, { cwd: meta.worktree, env: environment, stdio: ["ignore", stdoutFd, stderrFd] });
+		const forward = (signal) => child.kill(signal);
+		let settled = false;
+		const settle = (value) => {
+			if (settled) return;
+			settled = true;
+			process.off("SIGINT", forward);
+			process.off("SIGTERM", forward);
+			resolveOutcome(value);
+		};
+		record.pid = child.pid ?? null;
+		writeMeta(seatDirectoryPath, meta);
+		process.on("SIGINT", forward);
+		process.on("SIGTERM", forward);
+		child.on("error", (error) => settle({ exitCode: null, signal: null, spawnError: error.message }));
+		child.on("close", (exitCode, signal) => settle({ exitCode, signal, spawnError: null }));
+	});
+	closeSync(stdoutFd);
+	closeSync(stderrFd);
+
+	record.finishedAt = new Date().toISOString();
+	record.exitCode = outcome.exitCode;
+	record.signal = outcome.signal;
+	let classified;
+	let reportText = "";
+	try {
+		const { stdoutText, stderrText, lastMessageText } = readInvocationOutput(seatDirectoryPath, index);
+		const parsed = parseSeatOutput(meta.seat, stdoutText, lastMessageText);
+		record.worktreeFingerprintAfter = computeWorktreeFingerprint(meta.worktree, environment);
+		record.usage = parsed.usage;
+		record.costUsd = parsed.costUsd;
+		meta.nativeSessionId = parsed.sessionId ?? meta.nativeSessionId;
+		if (meta.seat === "codex" && meta.nativeSessionId) {
+			const times = meta.invocations.flatMap((entry) => [entry.startedAt, entry.finishedAt]).filter(Boolean);
+			parsed.observedModels = readCodexObservedModel(meta.nativeSessionId, times, environment) ?? meta.observedModels;
+		}
+		if (parsed.observedModels) meta.observedModels = parsed.observedModels;
+		classified = classifySeatOutcome({ ...outcome, parsed, stderrText });
+		reportText = parsed.reportText;
+	} catch (error) {
+		// 解析失败也要把 meta 收口，免得停在 running。
+		classified = { status: "interrupted", reason: `解析输出失败：${error instanceof Error ? error.message : String(error)}` };
+	}
+	record.status = classified.status;
+	record.statusReason = classified.reason;
+	meta.status = classified.status;
+	meta.statusReason = classified.reason;
+	meta.worktreeChangedDuringRun = meta.invocations.some(
+		(entry) => entry.worktreeFingerprintAfter && entry.worktreeFingerprintAfter !== entry.worktreeFingerprintBefore,
+	);
+	if (classified.status === "delivered") writeFileSync(join(seatDirectoryPath, "report.md"), reportText);
+	writeMeta(seatDirectoryPath, meta);
+	process.stdout.write(
+		`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: classified.status === "delivered" ? join(seatDirectoryPath, "report.md") : null, worktreeChangedDuringRun: meta.worktreeChangedDuringRun }, null, "\t")}\n`,
+	);
+	return classified.status === "delivered" ? 0 : 1;
+}
+
+async function runLaunch(options) {
+	const seat = requireOption(options, "seat");
+	if (!SEAT_PROFILES[seat]) throw new Error(`--seat 只能是 ${Object.keys(SEAT_PROFILES).join("、")}`);
+	const worktreePath = realpathSync(resolve(requireOption(options, "worktree")));
+	const roundDirectoryPath = resolve(requireOption(options, "round-dir"));
+	const promptText = readFileSync(resolve(requireOption(options, "prompt-file")), "utf8");
+	const seatName = options["seat-name"] ?? seat;
+	if (!/^[a-z0-9-]+$/.test(seatName)) throw new Error("--seat-name 只能用小写字母、数字和连字符");
+	const claudePermissionMode =
+		seat === "claude" ? resolveClaudePermissionMode(requireOption(options, "claude-permission-mode")) : null;
+	const seatDirectoryPath = join(roundDirectoryPath, "seats", seatName);
+	if (existsSync(join(seatDirectoryPath, "meta.json"))) {
+		throw new Error(`${seatDirectoryPath} 已有记录：续接用 resume，另派一席换 --seat-name`);
+	}
+	const { environment, removedKeys } = buildReviewerEnvironment(process.env);
+	const meta = {
+		schemaVersion: META_SCHEMA_VERSION,
+		seatName,
+		seat,
+		harness: SEAT_PROFILES[seat].harness,
+		requestedModel: SEAT_PROFILES[seat].model,
+		requestedEffort: SEAT_PROFILES[seat].effort,
+		observedModels: null,
+		nativeSessionId: seat === "claude" ? randomUUID() : null,
+		// agy 续接后 result.usage 累计了同一会话的前序调用，汇总时取最后一次，不再相加。
+		usageIsCumulativeAcrossInvocations: seat === "agy",
+		worktree: worktreePath,
+		claudePermissionMode,
+		removedEnvironmentKeys: removedKeys,
+		status: "running",
+		statusReason: null,
+		worktreeChangedDuringRun: false,
+		invocations: [],
+	};
+	if (options["dry-run"]) {
+		const { command, args } = buildSeatInvocation({
+			seat,
+			kind: "launch",
+			worktreePath,
+			text: "<prompt>",
+			sessionId: meta.nativeSessionId,
+			lastMessagePath: join(seatDirectoryPath, "invocation-1.last-message.md"),
+			agySettingsPath: join(seatDirectoryPath, "agy-settings.json"),
+			claudePermissionMode,
+		});
+		process.stdout.write(`${JSON.stringify({ command, args, cwd: worktreePath, removedEnvironmentKeys: removedKeys }, null, "\t")}\n`);
+		return 0;
+	}
+	mkdirSync(seatDirectoryPath, { recursive: true });
+	writeFileSync(join(seatDirectoryPath, "prompt.md"), promptText);
+	return runInvocation(seatDirectoryPath, meta, "launch", promptText, environment);
+}
+
+export function buildDefaultResumeMessage(meta) {
+	const reason = meta.statusReason ? `（中断原因：${meta.statusReason}）` : "";
+	return `上一次运行在交付报告前中断了${reason}。请从中断处继续完成审核，最后按原要求交付一份完整报告（包括之前已确认的发现）。`;
+}
+
+// 启动器在子进程结束前退出时，meta 停在 running、可能缺会话 ID 与结束指纹。续接前从已落盘的输出补回会话 ID，
+// 以当前工作树补算结束指纹（那次调用期间的改动才会被标出），并把那次调用收口。
+function recoverAbandonedInvocation(seatDirectoryPath, meta, environment) {
+	const last = meta.invocations.at(-1);
+	if (meta.status === "running" && last && last.status === "running") {
+		last.status = "interrupted";
+		last.statusReason = "启动器在子进程结束前退出";
+		last.worktreeFingerprintAfter ??= computeWorktreeFingerprint(meta.worktree, environment);
+		meta.status = "interrupted";
+		meta.statusReason = last.statusReason;
+		meta.worktreeChangedDuringRun = meta.invocations.some(
+			(entry) => entry.worktreeFingerprintAfter && entry.worktreeFingerprintAfter !== entry.worktreeFingerprintBefore,
+		);
+	}
+	if (!meta.nativeSessionId) {
+		for (const entry of [...meta.invocations].reverse()) {
+			const { stdoutText, lastMessageText } = readInvocationOutput(seatDirectoryPath, entry.index);
+			const sessionId = parseSeatOutput(meta.seat, stdoutText, lastMessageText).sessionId;
+			if (sessionId) {
+				meta.nativeSessionId = sessionId;
+				break;
+			}
+		}
+	}
+	writeMeta(seatDirectoryPath, meta);
+}
+
+async function runResume(options) {
+	const seatDirectoryPath = resolve(requireOption(options, "seat-dir"));
+	const meta = readMeta(seatDirectoryPath);
+	const running = meta.invocations.at(-1);
+	if (meta.status === "running" && isProcessAlive(running?.pid)) {
+		throw new Error(`该席仍在运行（pid ${running.pid}），等它结束再续接`);
+	}
+	const { environment } = buildReviewerEnvironment(process.env);
+	if (!options["dry-run"]) recoverAbandonedInvocation(seatDirectoryPath, meta, environment);
+	if (!meta.nativeSessionId) throw new Error("没有原生会话 ID，无法续接；按 skill 换 --seat-name 另派一席");
+	const messageText = options["message-file"]
+		? readFileSync(resolve(options["message-file"]), "utf8")
+		: buildDefaultResumeMessage(meta);
+	if (options["dry-run"]) {
+		const { command, args } = buildSeatInvocation({
+			seat: meta.seat,
+			kind: "resume",
+			worktreePath: meta.worktree,
+			text: messageText,
+			sessionId: meta.nativeSessionId,
+			lastMessagePath: join(seatDirectoryPath, `invocation-${meta.invocations.length + 1}.last-message.md`),
+			agySettingsPath: join(seatDirectoryPath, "agy-settings.json"),
+			claudePermissionMode: meta.claudePermissionMode,
+		});
+		process.stdout.write(`${JSON.stringify({ command, args, cwd: meta.worktree }, null, "\t")}\n`);
+		return 0;
+	}
+	return runInvocation(seatDirectoryPath, meta, "resume", messageText, environment);
+}
+
+// 有调用缺用量时，已知部分只是下限（lowerBound）；全部未知时为 null。unknown 不记作 0。
+function summarizeUsage(meta) {
+	const invocations = meta.invocations;
+	const knownIndexes = invocations.flatMap((entry, index) => (entry.usage ? [index] : []));
+	if (knownIndexes.length === 0) return null;
+	const fields = ["inputTokens", "cachedInputTokens", "outputTokens"];
+	if (meta.usageIsCumulativeAcrossInvocations) {
+		const lastKnown = knownIndexes.at(-1);
+		return {
+			...Object.fromEntries(fields.map((field) => [field, invocations[lastKnown].usage[field] ?? null])),
+			lowerBound: lastKnown < invocations.length - 1,
+		};
+	}
+	const known = knownIndexes.map((index) => invocations[index].usage);
+	return {
+		...Object.fromEntries(
+			fields.map((field) => [
+				field,
+				known.some((usage) => usage[field] === null || usage[field] === undefined)
+					? null
+					: known.reduce((sum, usage) => sum + usage[field], 0),
+			]),
+		),
+		lowerBound: known.length < invocations.length,
+	};
+}
+
+const STATUS_LABELS = { delivered: "已交付", interrupted: "中断", unavailable: "不可用", running: "运行中" };
+
+export function summarizeRound(metas, { minDelivered = 2, now = Date.now() } = {}) {
+	const seats = metas.map((meta) => {
+		const last = meta.invocations.at(-1);
+		const stale = meta.status === "running" && !isProcessAlive(last?.pid);
+		// 耗时是各次调用运行时长之和，不含中断到续接之间的空闲；进程已不在的调用时长未知。
+		let durationMs = 0;
+		for (const entry of meta.invocations) {
+			if (entry.finishedAt) {
+				durationMs += Date.parse(entry.finishedAt) - Date.parse(entry.startedAt);
+			} else if (entry.status === "running" && isProcessAlive(entry.pid)) {
+				durationMs += now - Date.parse(entry.startedAt);
+			} else {
+				durationMs = null;
+				break;
+			}
+		}
+		const costs = meta.invocations.map((entry) => entry.costUsd);
+		const knownCosts = costs.filter((value) => typeof value === "number");
+		return {
+			seatName: meta.seatName,
+			harness: meta.harness,
+			requested: `${meta.requestedModel} · ${meta.requestedEffort}`,
+			observedModels: meta.observedModels,
+			nativeSessionId: meta.nativeSessionId,
+			status: meta.status,
+			statusLabel: `${STATUS_LABELS[meta.status] ?? meta.status}${stale ? "（进程已不在）" : ""}`,
+			statusReason: meta.statusReason,
+			durationMs: meta.invocations.length > 0 ? durationMs : null,
+			launches: meta.invocations.filter((entry) => entry.kind === "launch").length,
+			resumes: meta.invocations.filter((entry) => entry.kind === "resume").length,
+			usage: summarizeUsage(meta),
+			costUsd: knownCosts.length > 0 ? knownCosts.reduce((sum, value) => sum + value, 0) : null,
+			costIsLowerBound: knownCosts.length > 0 && knownCosts.length < costs.length,
+			worktreeChangedDuringRun: meta.worktreeChangedDuringRun === true,
+		};
+	});
+	const delivered = seats.filter((seat) => seat.status === "delivered").length;
+	return { dispatched: seats.length, delivered, minDelivered, degraded: delivered < minDelivered, seats };
+}
+
+function formatNumber(value) {
+	return value === null || value === undefined ? "unknown" : value.toLocaleString("en-US");
+}
+
+export function renderRoundSummaryMarkdown(summary) {
+	const lines = [
+		"| 席位 | harness | 请求模型 · effort | 实测模型 | 原生会话 ID | 状态 | 运行耗时 | 启动/续接 | 输入（其中缓存）/输出 token | 费用 | 工作树变化 |",
+		"| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+	];
+	for (const seat of summary.seats) {
+		const usage = seat.usage
+			? `${seat.usage.lowerBound ? "≥ " : ""}${formatNumber(seat.usage.inputTokens)}（${formatNumber(seat.usage.cachedInputTokens)}）/ ${formatNumber(seat.usage.outputTokens)}`
+			: "unknown";
+		const cost = seat.costUsd === null ? "unknown" : `${seat.costIsLowerBound ? "≥ " : ""}$${seat.costUsd.toFixed(2)}`;
+		const status = seat.statusReason ? `${seat.statusLabel}：${seat.statusReason.replaceAll("\n", " ").replaceAll("|", "\\|")}` : seat.statusLabel;
+		lines.push(
+			`| ${seat.seatName} | ${seat.harness} | ${seat.requested} | ${seat.observedModels?.join("、") ?? "unknown"} | ${seat.nativeSessionId ?? "unknown"} | ${status} | ${seat.durationMs === null ? "unknown" : `${(seat.durationMs / 60000).toFixed(1)} 分`} | ${seat.launches}/${seat.resumes} | ${usage} | ${cost} | ${seat.worktreeChangedDuringRun ? "**有变化**" : "无"} |`,
+		);
+	}
+	lines.push("", `派出 ${summary.dispatched} 席，交付 ${summary.delivered} 席。`);
+	if (summary.degraded) {
+		lines.push(`**交付不足 ${summary.minDelivered} 席：本轮降级，补足至少 ${summary.minDelivered} 席后才能收尾。**`);
+	}
+	return `${lines.join("\n")}\n`;
+}
+
+function runSummary(options) {
+	const seatsDirectoryPath = join(resolve(requireOption(options, "round-dir")), "seats");
+	const minDelivered = options["min-delivered"] === undefined ? 2 : Number(options["min-delivered"]);
+	if (!Number.isInteger(minDelivered) || minDelivered < 1) throw new Error("--min-delivered 必须是正整数");
+	const metas = existsSync(seatsDirectoryPath)
+		? readdirSync(seatsDirectoryPath)
+				.sort()
+				.filter((name) => existsSync(join(seatsDirectoryPath, name, "meta.json")))
+				.map((name) => readMeta(join(seatsDirectoryPath, name)))
+		: [];
+	const summary = summarizeRound(metas, { minDelivered });
+	process.stdout.write(options.json ? `${JSON.stringify(summary, null, "\t")}\n` : renderRoundSummaryMarkdown(summary));
+	return 0;
+}
+
+function requireOption(options, name) {
+	const value = options[name];
+	if (typeof value !== "string" || value.length === 0) throw new Error(`缺少 --${name}`);
+	return value;
+}
+
+const SUBCOMMAND_OPTIONS = {
+	snapshot: { values: ["worktree", "round-dir", "label", "from"], flags: [] },
+	launch: {
+		values: ["seat", "worktree", "round-dir", "prompt-file", "seat-name", "claude-permission-mode"],
+		flags: ["dry-run"],
+	},
+	resume: { values: ["seat-dir", "message-file"], flags: ["dry-run"] },
+	summary: { values: ["round-dir", "min-delivered"], flags: ["json"] },
+};
+
+export function parseArguments(argv) {
+	const [subcommand, ...rest] = argv;
+	const spec = SUBCOMMAND_OPTIONS[subcommand];
+	if (!spec) throw new Error("用法：launch-rvf-reviewer.mjs <snapshot|launch|resume|summary> …（见文件开头）");
+	const options = {};
+	for (let index = 0; index < rest.length; index += 1) {
+		const token = rest[index];
+		if (!token.startsWith("--")) throw new Error(`无法识别的参数：${token}`);
+		const name = token.slice(2);
+		if (spec.flags.includes(name)) {
+			options[name] = true;
+			continue;
+		}
+		if (!spec.values.includes(name)) throw new Error(`${subcommand} 不接受 --${name}`);
+		const value = rest[index + 1];
+		if (value === undefined || value.startsWith("--")) throw new Error(`--${name} 缺少取值`);
+		options[name] = value;
+		index += 1;
+	}
+	return { subcommand, options };
+}
+
+async function main() {
+	const { subcommand, options } = parseArguments(process.argv.slice(2));
+	if (subcommand === "snapshot") return runSnapshot(options);
+	if (subcommand === "launch") return runLaunch(options);
+	if (subcommand === "resume") return runResume(options);
+	return runSummary(options);
+}
+
+// 经 .claude/skills 软链调用时 argv[1] 是软链路径，而 import.meta.url 已解析到真实路径。
+// 被其他模块导入时 argv[1] 可能不是存在的文件，此时不执行 main。
+function isInvokedAsMainModule() {
+	if (!process.argv[1]) return false;
+	try {
+		return realpathSync(resolve(process.argv[1])) === fileURLToPath(import.meta.url);
+	} catch {
+		return false;
+	}
+}
+
+if (isInvokedAsMainModule()) {
+	main().then(
+		(code) => {
+			process.exitCode = code;
+		},
+		(error) => {
+			process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+			process.exitCode = 2;
+		},
+	);
+}

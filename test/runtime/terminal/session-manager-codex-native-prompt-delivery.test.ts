@@ -395,9 +395,7 @@ describe("session manager 的 Codex 原生投递", () => {
 				const lostQueueWrite =
 					scenario === "timeout_then_transport_receipt_readback" ||
 					scenario === "timeout_then_withdrawal_receipt_readback"
-						? vi
-								.spyOn(managedTaskPromptDelivery, "settleManagedTaskPromptDelivery")
-								.mockResolvedValueOnce(undefined)
+						? vi.spyOn(managedTaskPromptDelivery, "settleManagedTaskPromptDelivery").mockResolvedValueOnce(false)
 						: null;
 				await service.sweepExecution("workspace-1", execution.executionId);
 				if (scenario === "timeout_then_withdrawal_receipt_readback")
@@ -1598,4 +1596,124 @@ describe("session manager 的 Codex 原生投递", () => {
 		expect(write).not.toHaveBeenCalled();
 		expect(outcomes).toEqual([{ status: "delivery_failed", reason: "codex_native_prompt_delivery_unconfirmed" }]);
 	});
+});
+
+describe("session manager 的 Claude 启动首发与基线补证", () => {
+	beforeEach(() => {
+		managedRecording.begin.mockReset();
+		managedRecording.settle.mockReset();
+		vi.useFakeTimers();
+		vi.setSystemTime(600_000);
+	});
+	afterEach(() => {
+		vi.clearAllTimers();
+		vi.useRealTimers();
+	});
+
+	function installClaudeStartup(manager: TerminalSessionManager, startupText = "启动首发正文") {
+		const installed = installSession(manager, "");
+		installed.entry.summary.agentId = "claude";
+		installed.entry.summary.startedAt = 500_000;
+		if (installed.entry.summary.agentNativeConversationSessionIdentity)
+			installed.entry.summary.agentNativeConversationSessionIdentity.sourceAgentId = "claude";
+		const handle = { deliveryId: "startup-delivery", settle: vi.fn() };
+		(
+			manager as unknown as {
+				managedArgumentStartupDeliveryByTaskId: Map<
+					string,
+					{ handle: typeof handle; text: string; runtimeSessionIncarnationId: string }
+				>;
+			}
+		).managedArgumentStartupDeliveryByTaskId.set("conversation-1", {
+			handle,
+			text: startupText,
+			runtimeSessionIncarnationId: INCARNATION,
+		});
+		return { ...installed, handle };
+	}
+
+	it("基线里已有本代首发正文时结算为已确认，早于本代启动的同正文不算", () => {
+		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+		const { handle } = installClaudeStartup(manager);
+		const reconcile = (observedAtMs: number) =>
+			manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(
+				"conversation-1",
+				{
+					runtimeSessionIncarnationId: INCARNATION,
+					nativeSessionId: "thread-1",
+					acceptedUserInputs: [
+						{ eventId: `claude:thread-1:${observedAtMs}`, observedAtMs, submittedPromptText: "启动首发正文\n" },
+					],
+				},
+			);
+		reconcile(499_999);
+		expect(managedRecording.settle).not.toHaveBeenCalled();
+		reconcile(500_100);
+		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+			status: "delivered_and_submit_confirmed",
+			reason: null,
+		});
+		expect(
+			manager.isAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(
+				"conversation-1",
+				"claude:thread-1:500100",
+			),
+		).toBe(true);
+	});
+
+	it("人工按键不让 argv 首发判失败；进程退出前仍可由原生证据确认", () => {
+		const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+		const { handle } = installClaudeStartup(manager);
+		manager.writeInput("conversation-1", Buffer.from("人工输入"));
+		expect(managedRecording.settle).not.toHaveBeenCalled();
+		manager.confirmAcceptedAgentConversationInput("conversation-1", {
+			observedAtMs: 600_000,
+			eventId: "claude:thread-1:startup",
+			nativeSessionId: "thread-1",
+			runtimeSessionIncarnationId: INCARNATION,
+			submittedPromptText: "启动首发正文",
+		});
+		expect(managedRecording.settle).toHaveBeenCalledExactlyOnceWith(handle, {
+			status: "delivered_and_submit_confirmed",
+			reason: null,
+		});
+	});
+
+	it.each([
+		{ matchingCount: 1, baselineCoversWholeIncarnation: true, accepted: true },
+		{ matchingCount: 2, baselineCoversWholeIncarnation: true, accepted: false },
+		{ matchingCount: 1, baselineCoversWholeIncarnation: false, accepted: false },
+	])(
+		"基线补证卡片候选：同正文 $matchingCount 条、窗口覆盖整代=$baselineCoversWholeIncarnation 时接受=$accepted",
+		({ matchingCount, baselineCoversWholeIncarnation, accepted }) => {
+			const manager = new TerminalSessionManager({ enableManagedTaskPromptDeliveryRecording: true });
+			const { entry } = installClaudeStartup(manager);
+			manager.markAgentConversationPromptSubmissionPending("conversation-1", 550_000, {
+				source: "harness_submit_hook",
+				submittedPromptText: "卡片候选正文",
+				submittedPromptTextNormalization: "preserve_internal_whitespace",
+			});
+			manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(
+				"conversation-1",
+				{
+					runtimeSessionIncarnationId: INCARNATION,
+					nativeSessionId: "thread-1",
+					acceptedUserInputs: Array.from({ length: matchingCount }, (_, index) => ({
+						eventId: `claude:thread-1:candidate-${index}`,
+						observedAtMs: 548_000 + index,
+						submittedPromptText: "卡片候选正文",
+					})),
+					baselineCoversWholeIncarnation,
+				},
+			);
+			const acceptance = entry.summary.agentConversationPromptSubmissionAcceptance;
+			if (accepted)
+				expect(acceptance).toMatchObject({
+					status: "accepted",
+					eventId: "claude:thread-1:candidate-0",
+					acceptedByHistoricalReconciliation: true,
+				});
+			else expect(acceptance?.status).not.toBe("accepted");
+		},
+	);
 });

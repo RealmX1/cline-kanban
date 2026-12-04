@@ -27,7 +27,7 @@ export interface UseSelectedCardPinStateOptions {
 	selectedTaskId: string;
 	/** 非阶段列表可指定带 workspace 身份的定位行；副本不参与测量。 */
 	selectedCardElementSelector?: string;
-	/** 滚动容器（`.kb-detail-task-list-scroll`）的 ref，作为几何判定的视口基准。 */
+	/** Focus View 左栏任务列表滚动容器的 ref，作为几何判定的视口基准。 */
 	scrollRootRef: RefObject<HTMLElement | null>;
 	/** 为 `false` 时（如拖拽进行中，真实卡会被 portal 到 body 致目标丢失）暂停侦测并归为 `hidden`。 */
 	enabled?: boolean;

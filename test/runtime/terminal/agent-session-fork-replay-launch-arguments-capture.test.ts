@@ -160,3 +160,27 @@ describe("isSameAgentSessionForkReplayLaunchArguments", () => {
 		expect(isSameAgentSessionForkReplayLaunchArguments(null, base)).toBe(false);
 	});
 });
+
+it("marks native system prompt files as requiring a fallback before automatically forking Claude", () => {
+	expect(
+		captureAgentSessionForkReplayLaunchArguments({
+			agentId: "claude",
+			launchArguments: ["--append-system-prompt-file", "native.md"],
+			capturedAt: 1,
+		}),
+	).toMatchObject({ hasUnreplayableSystemPromptOption: true });
+});
+
+it("keeps adjacent replay arguments when Claude specifies a snapshot mode", () => {
+	expect(
+		captureAgentSessionForkReplayLaunchArguments({
+			agentId: "claude",
+			launchArguments: ["--system-prompt-snapshot", "off", "--model", "default", "--settings", "settings.json"],
+			capturedAt: 42,
+		}),
+	).toMatchObject({
+		modelArgumentLiteral: "default",
+		settingsFilePath: "settings.json",
+		hasUnreplayableSystemPromptOption: true,
+	});
+});

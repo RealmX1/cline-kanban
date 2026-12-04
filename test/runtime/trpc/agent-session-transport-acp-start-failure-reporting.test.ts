@@ -343,7 +343,7 @@ describe("createRuntimeApi ACP session start failure reporting", () => {
 					taskId: "task-omp",
 					agentNativeConversationSessionIdentity: identity,
 				}),
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			}),
 		);
 		expect(response.summary?.agentNativeConversationSessionIdentity).toEqual(identity);

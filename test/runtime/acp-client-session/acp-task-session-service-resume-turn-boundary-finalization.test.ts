@@ -100,7 +100,7 @@ async function startResumedTaskSession(): Promise<{
 		cwd: "/tmp/kanban-acp-resume-turn-boundary",
 		prompt: "",
 		permissionMode: "ask_for_every_tool_use",
-		resumePriorAgentConversationWithoutResendingPrompt: true,
+		priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 	});
 	return { service, emittedMessages };
 }

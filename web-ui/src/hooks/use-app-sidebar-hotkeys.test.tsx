@@ -11,12 +11,11 @@ vi.mock("@/utils/platform", () => ({
 	},
 }));
 
-describe("侧栏快捷键和启动全部任务快捷键", () => {
+describe("侧栏快捷键", () => {
 	let container: HTMLDivElement;
 	let root: ReturnType<typeof createRoot>;
 	const toggleLeftSidebar = vi.fn();
 	const toggleWorkbenchSidebar = vi.fn();
-	const startAllTasks = vi.fn();
 	function Harness({ workbenchAvailable = true }: { workbenchAvailable?: boolean }) {
 		useAppHotkeys({
 			selectedCard: null,
@@ -37,7 +36,6 @@ describe("侧栏快捷键和启动全部任务快捷键", () => {
 			handleToggleBetweenBoardScopeAndFocusedTaskProjectScope: null,
 			handleToggleCurrentPageLeftSidebar: toggleLeftSidebar,
 			handleToggleFocusViewWorkbenchSidebar: workbenchAvailable ? toggleWorkbenchSidebar : null,
-			onRequestStartAllReadyBacklogTasks: startAllTasks,
 		});
 		return <textarea aria-label="普通输入框或终端输入入口" />;
 	}
@@ -69,16 +67,15 @@ describe("侧栏快捷键和启动全部任务快捷键", () => {
 		container.remove();
 		vi.unstubAllGlobals();
 	});
-	it.each([true, false])("平台 macOS=%s 时三个组合精确分流且在输入框内生效", (isMacPlatform) => {
+	it.each([true, false])("平台 macOS=%s 时两个组合精确分流且在输入框内生效", (isMacPlatform) => {
 		environment.isMacPlatform = isMacPlatform;
 		expect(press().defaultPrevented).toBe(true);
 		expect(toggleLeftSidebar).toHaveBeenCalledTimes(1);
-		expect(startAllTasks).not.toHaveBeenCalled();
 		expect(press({ altKey: true, key: "∫" }).defaultPrevented).toBe(true);
 		expect(toggleWorkbenchSidebar).toHaveBeenCalledTimes(1);
-		expect(press({ shiftKey: true }).defaultPrevented).toBe(true);
-		expect(startAllTasks).toHaveBeenCalledTimes(1);
 		for (const modifiers of [
+			// ⌘⇧B（启动全部 Backlog）已随阶段批量动作退役：不再拦截，交给浏览器 / 终端。
+			{ shiftKey: true },
 			{ metaKey: !isMacPlatform, ctrlKey: isMacPlatform },
 			{ metaKey: true, ctrlKey: true },
 			{ shiftKey: true, altKey: true },
@@ -87,7 +84,6 @@ describe("侧栏快捷键和启动全部任务快捷键", () => {
 			expect(press(modifiers).defaultPrevented).toBe(false);
 		expect(toggleLeftSidebar).toHaveBeenCalledTimes(1);
 		expect(toggleWorkbenchSidebar).toHaveBeenCalledTimes(1);
-		expect(startAllTasks).toHaveBeenCalledTimes(1);
 	});
 	it("忽略输入法组字、对话框和已处理事件，长按只切换一次", () => {
 		for (const composition of [{ isComposing: true }, { keyCode: 229 }])

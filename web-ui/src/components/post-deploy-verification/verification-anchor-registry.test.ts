@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-	boardColumnAnchorKey,
-	boardTaskCardAnchorKey,
+	crossProjectTaskSwitcherSectionRowAnchorKey,
 	queuedTaskPromptDeliveryQueueTabAnchorKey,
 	spotlightAnchor,
 	taskDetailAnchorKey,
 	VERIFICATION_ANCHOR_ATTR,
 	VERIFICATION_SPOTLIGHT_CLASS,
 	verificationPanelTaskAnchorKey,
+	viewingSystemProjectDeviceFilterAnchorKey,
+	viewingSystemSectionAnchorKey,
+	viewingSystemViewControlsAnchorKey,
 } from "./verification-anchor-registry";
 
 describe("verification-anchor-registry", () => {
@@ -26,14 +28,16 @@ describe("verification-anchor-registry", () => {
 	});
 
 	it("key 构造器产出稳定、可区分的命名", () => {
-		expect(boardTaskCardAnchorKey("t1")).toBe("board-task-card:t1");
-		expect(boardColumnAnchorKey("review")).toBe("board-column:review");
+		expect(crossProjectTaskSwitcherSectionRowAnchorKey("ws-1", "t1")).toBe(
+			"cross-project-task-switcher-section-row:ws-1:t1",
+		);
+		expect(viewingSystemSectionAnchorKey("in_progress")).toBe("cross-project-task-switcher-section:in-progress");
 		expect(taskDetailAnchorKey("t1")).toBe("task-detail:t1");
 		expect(verificationPanelTaskAnchorKey("t1")).toBe("verification-panel-task:t1");
 	});
 
 	it("spotlightAnchor 命中：滚入视野 + 临时挂高亮类，超时后摘除", () => {
-		const key = boardTaskCardAnchorKey("t1");
+		const key = taskDetailAnchorKey("t1");
 		const el = document.createElement("div");
 		el.setAttribute(VERIFICATION_ANCHOR_ATTR, key);
 		document.body.appendChild(el);
@@ -49,7 +53,7 @@ describe("verification-anchor-registry", () => {
 	});
 
 	it("spotlightAnchor 对同一元素连点：重播脉冲动画，并按最后一次调用重新计时", () => {
-		const key = boardTaskCardAnchorKey("t1");
+		const key = taskDetailAnchorKey("t1");
 		const el = document.createElement("div");
 		el.setAttribute(VERIFICATION_ANCHOR_ATTR, key);
 		document.body.appendChild(el);
@@ -75,6 +79,64 @@ describe("verification-anchor-registry", () => {
 
 	it("spotlightAnchor 未命中：返回 false，不抛错", () => {
 		expect(spotlightAnchor("does-not-exist")).toBe(false);
+	});
+
+	// 已注册的验证里还写着退役看板的旧 key，由统一任务视图里承接它的锚点命中。
+	describe("退役锚点的承接", () => {
+		function mountAnchor(anchorKey: string): HTMLElement {
+			const el = document.createElement("div");
+			el.setAttribute(VERIFICATION_ANCHOR_ATTR, anchorKey);
+			document.body.appendChild(el);
+			return el;
+		}
+
+		it("看板列 board-column:<id> 由同名分区承接（含 Shelved）", () => {
+			const shelvedSection = mountAnchor(viewingSystemSectionAnchorKey("shelved"));
+			const inProgressSection = mountAnchor(viewingSystemSectionAnchorKey("in_progress"));
+			expect(spotlightAnchor("board-column:shelved")).toBe(true);
+			expect(shelvedSection.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(true);
+			expect(spotlightAnchor("board-column:in_progress")).toBe(true);
+			expect(inProgressSection.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(true);
+			expect(spotlightAnchor("board-column:validation")).toBe(false);
+		});
+
+		it("Action 分组下没有阶段分区：board-column:<id> 落到 View 控件（在那里切到 Stage 分组）", () => {
+			const viewControls = mountAnchor(viewingSystemViewControlsAnchorKey());
+			expect(spotlightAnchor("board-column:backlog")).toBe(true);
+			expect(viewControls.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(true);
+			const backlogSection = mountAnchor(viewingSystemSectionAnchorKey("backlog"));
+			viewControls.classList.remove(VERIFICATION_SPOTLIGHT_CLASS);
+			expect(spotlightAnchor("board-column:backlog")).toBe(true);
+			expect(backlogSection.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(true);
+			expect(viewControls.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(false);
+		});
+
+		it("合成看板的视图控件先由项目 / 设备筛选承接，筛选隐藏（单成员）时落到 View 控件", () => {
+			const viewControls = mountAnchor(viewingSystemViewControlsAnchorKey());
+			expect(spotlightAnchor("same-repository-merged-board-view-controls")).toBe(true);
+			expect(viewControls.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(true);
+			const filter = mountAnchor(viewingSystemProjectDeviceFilterAnchorKey());
+			viewControls.classList.remove(VERIFICATION_SPOTLIGHT_CLASS);
+			expect(spotlightAnchor("same-repository-merged-board-view-controls")).toBe(true);
+			expect(filter.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(true);
+			expect(viewControls.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(false);
+		});
+
+		it("看板卡 board-task-card:<taskId> 由任一项目里同号任务的行承接，尾段必须完整匹配", () => {
+			mountAnchor(crossProjectTaskSwitcherSectionRowAnchorKey("ws-1", "t10"));
+			const row = mountAnchor(crossProjectTaskSwitcherSectionRowAnchorKey("ws-2", "t1"));
+			expect(spotlightAnchor("board-task-card:t1")).toBe(true);
+			expect(row.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(true);
+			expect(spotlightAnchor("board-task-card:t2")).toBe(false);
+		});
+
+		it("旧 key 自身仍在页面上时直接命中，不走承接", () => {
+			const section = mountAnchor(viewingSystemSectionAnchorKey("review"));
+			const legacy = mountAnchor("board-column:review");
+			expect(spotlightAnchor("board-column:review")).toBe(true);
+			expect(legacy.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(true);
+			expect(section.classList.contains(VERIFICATION_SPOTLIGHT_CLASS)).toBe(false);
+		});
 	});
 
 	it("spotlightAnchor 按 anchorKey 精确匹配（含特殊字符 key 也不误伤 CSS 选择器）", () => {

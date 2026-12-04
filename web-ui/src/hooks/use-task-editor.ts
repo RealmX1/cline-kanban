@@ -28,7 +28,7 @@ import {
 	hasWorkspaceTaskEditDraftServerSnapshotSupersededBrowserLocalStorageMirror,
 	subscribeToTaskEditDraftStore,
 } from "@/runtime/task-edit-draft-store";
-import { requestAutomaticTaskNameBackfill } from "@/runtime/task-name-suggestion-query";
+import { getTaskNamingAvailability, requestAutomaticTaskNameBackfill } from "@/runtime/task-name-suggestion-query";
 import type {
 	RuntimeAgentId,
 	RuntimeAgentSessionTransport,
@@ -67,7 +67,7 @@ import type {
 	TaskEditorSubmitOptions,
 	TaskImage,
 } from "@/types";
-import { resolveTaskAutoReviewMode } from "@/types";
+import { resolveTaskAutoReviewMode, TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE } from "@/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 import { useDebouncedEffect } from "@/utils/react-use";
 
@@ -203,6 +203,18 @@ interface EditTaskFormSeed {
  */
 const TASK_EDIT_DRAFT_PERSIST_DEBOUNCE_MS = 400;
 
+async function showUnconfiguredTaskNamingNotice() {
+	try {
+		if ((await getTaskNamingAvailability()) === "unconfigured")
+			showAppToast(
+				{ intent: "warning", message: "自动起名尚未配置，已使用提示词开头作为任务名。" },
+				"task-naming-provider-unconfigured",
+			);
+	} catch {
+		// 暂时无法读取配置时保持建卡成功回执。
+	}
+}
+
 async function backfillSuggestedTaskTitleWithRuntimeCompareAndSet(
 	workspaceId: string,
 	taskId: string,
@@ -216,7 +228,10 @@ async function backfillSuggestedTaskTitleWithRuntimeCompareAndSet(
 			workspaceId,
 			taskId,
 		});
-		if (outcome.ok) await requestAutomaticTaskNameBackfill(workspaceId, createdCard);
+		if (outcome.ok) {
+			void showUnconfiguredTaskNamingNotice();
+			await requestAutomaticTaskNameBackfill(workspaceId, createdCard);
+		}
 	} catch {
 		/* 保留推导名称，运行时持久创建记录继续接续。 */
 	}
@@ -1550,7 +1565,7 @@ export function useTaskEditor({
 	 *
 	 * 三条刻意的选择：
 	 *   - fire-and-forget：起名要往外发一次网络请求，让建卡等它回来会把「点一下就出卡」变成「转两秒」；
-	 *   - 失败全静默：标题保持正则推导值，用户什么都不会丢，弹提示只会打断建卡节奏；
+	 *   - 配置缺失只在建卡确认后显示轻提示，其余失败保留推导标题；
 	 *   - 服务端同时比对标题与描述：用户手改过、或 agent 已经改过名的卡不该被顶掉。
 	 * 命名调用与回填由运行时持久记录负责，关闭页面不会取消已受理的命名。
 	 */
@@ -1762,6 +1777,42 @@ export function useTaskEditor({
 			// 留空与省略同义：两者都走「先推导、再异步回填 AI 名字」。
 			const explicitTaskName = (options?.taskNameOverride ?? newTaskName).trim();
 			const title = explicitTaskName || deriveTaskTitleFromPrompt(prompt);
+			if (options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation) {
+				// agent 选「默认」时，会跑哪个 agent 由所属设备按它自己的默认决定，本机看到的默认 agent 不算数：
+				// 这时带模型覆盖可能把本机默认 agent 的模型套到所属设备的另一个 agent 上，所以不带，并明确告诉用户。
+				// 显式选了 agent 时，模型覆盖只在属于这个 agent 时随请求带过去。
+				const modelOverrideChosen = newTaskTerminalAgentModelOverrideSettings?.modelId !== undefined;
+				const modelId =
+					newTaskAgentId !== undefined && newTaskTerminalAgentModelOverrideSettings?.agentId === newTaskAgentId
+						? newTaskTerminalAgentModelOverrideSettings?.modelId
+						: undefined;
+				options.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation({
+					title,
+					taskDescription: options?.taskDescriptionOverride ?? newTaskDescription,
+					backlogTaskStartReadinessConditionsText:
+						options?.backlogTaskStartReadinessConditionsTextOverride ??
+						newBacklogTaskStartReadinessConditionsText,
+					prompt,
+					baseRef,
+					startInPlanMode: newTaskStartInPlanMode,
+					taskAgentPermissionMode: newTaskAgentPermissionMode,
+					autoReviewEnabled: newTaskAutoReviewEnabled,
+					autoReviewMode: newTaskAutoReviewMode,
+					agentId: newTaskAgentId,
+					modelId,
+					worktreeMode: newTaskWorktreeMode,
+					fieldsNotTransferableToOwningInstance: [
+						newTaskImages.length > 0 ? "图片" : null,
+						newTaskAgentSessionInitialization ? "复用本机的 agent 会话" : null,
+						newTaskCodexReasoningEffortOverride !== undefined ? "Codex 推理强度" : null,
+						newTaskConversationMode !== "operational" ? "对话模式" : null,
+						modelOverrideChosen && newTaskAgentId === undefined
+							? "模型覆盖（agent 跟随默认时；请显式选择 agent，或改回默认模型）"
+							: null,
+					].filter((label): label is string => label !== null),
+				});
+				return TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE;
+			}
 			if (options?.delegateNewTaskCardPersistenceToRuntimeCreationSubmission) {
 				const workspaceId = options.targetWorkspaceIdOverride ?? taskCreationTargetWorkspaceId;
 				const taskId = takeRuntimeAllocatedTaskIdsForNewTaskCardsOrExplainWhyTaskCreationIsBlocked(
@@ -1970,14 +2021,12 @@ export function useTaskEditor({
 		(workspaceId: string, card: BoardCard, suggestTitle: boolean) => {
 			writeMostRecentlyUsedTaskCreateBaseRefForProject(workspaceId, card.baseRef);
 			if (workspaceId !== currentProjectId) onTaskCardsCreatedInOtherProject?.(workspaceId, 1);
-			if (suggestTitle)
-				void backfillSuggestedTaskTitleWithRuntimeCompareAndSet(
-					workspaceId,
-					card.id,
-					card.prompt,
-					card.title,
-					card,
-				);
+			if (suggestTitle) {
+				void showUnconfiguredTaskNamingNotice();
+				void requestAutomaticTaskNameBackfill(workspaceId, card).catch(() => {
+					/* 落盘已确认，原名称继续有效。 */
+				});
+			}
 			trackTaskCreated({
 				selected_agent_id: toTelemetrySelectedAgentId(card.agentId ?? taskCreationDefaultAgentId),
 				start_in_plan_mode: card.startInPlanMode,

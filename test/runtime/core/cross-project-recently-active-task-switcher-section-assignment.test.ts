@@ -81,9 +81,10 @@ function assign(
 	options: {
 		mode?: CrossProjectTaskSwitcherRemainingSectionOrderingMode;
 		selectedRecentTaskStageFilters?: readonly CrossProjectTaskSwitcherRecentTaskStageFilter[];
-		activityHorizonMs?: number;
-		selectedRecentProjectWorkspaceIds?: readonly string[];
+		activityHorizonMs?: number | null;
 		nowMs?: number;
+		localPersistentKanbanInstanceId?: string | null;
+		displayNameByPeerKanbanInstanceId?: ReadonlyMap<string, string>;
 	} = {},
 ) {
 	return assignCrossProjectTaskSwitcherSections({
@@ -92,9 +93,12 @@ function assign(
 		remainingSectionOrderingMode:
 			options.mode ?? "most_recently_touched_by_conversation_progress_or_user_open_or_description_edit",
 		remainingSectionActivityHorizonMs:
-			options.activityHorizonMs ?? CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
+			options.activityHorizonMs === undefined
+				? CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS
+				: options.activityHorizonMs,
 		selectedRecentTaskStageFilters: options.selectedRecentTaskStageFilters,
-		selectedRecentProjectWorkspaceIds: options.selectedRecentProjectWorkspaceIds,
+		localPersistentKanbanInstanceId: options.localPersistentKanbanInstanceId,
+		displayNameByPeerKanbanInstanceId: options.displayNameByPeerKanbanInstanceId,
 	});
 }
 
@@ -233,20 +237,22 @@ describe("Recent 的阶段多选与统一活动范围", () => {
 		},
 	);
 
-	it("项目多选取并集，再与阶段筛选取交集；同号任务按 workspaceId 独立", () => {
+	it("视图时间窗为「全部」时 Recent 不再按时间截取；同号任务按 workspaceId 独立", () => {
 		const entries = [
-			inProject("ws-a", makeEntry("same", { columnId: "backlog", lastOpenedByUserAt: NOW_MS })),
-			inProject("ws-b", makeEntry("same", { columnId: "validation", lastOpenedByUserAt: NOW_MS })),
-			inProject("ws-c", makeEntry("same", { columnId: "backlog", lastOpenedByUserAt: NOW_MS })),
+			inProject("ws-a", makeEntry("same", { columnId: "backlog", lastOpenedByUserAt: NOW_MS - 90 * DAY_MS })),
+			inProject("ws-b", makeEntry("same", { columnId: "backlog", lastOpenedByUserAt: NOW_MS })),
 		];
-		const selected = assign(entries, {
-			selectedRecentTaskStageFilters: ["backlog"],
-			selectedRecentProjectWorkspaceIds: ["ws-a", "ws-b"],
-		});
-		expect(selected.remainingSection.entries.map(({ workspaceId }) => workspaceId)).toEqual(["ws-a"]);
-		const allStages = assign(entries, { selectedRecentProjectWorkspaceIds: ["ws-a", "ws-b"] });
-		expect(allStages.remainingSection.entries.map(({ workspaceId }) => workspaceId)).toEqual(["ws-a", "ws-b"]);
-		expect(assign(entries, { selectedRecentProjectWorkspaceIds: [] }).remainingSection.entries).toHaveLength(3);
+		expect(
+			assign(entries, { selectedRecentTaskStageFilters: ["backlog"] }).remainingSection.entries.map(
+				({ workspaceId }) => workspaceId,
+			),
+		).toEqual(["ws-b"]);
+		expect(
+			assign(entries, {
+				selectedRecentTaskStageFilters: ["backlog"],
+				activityHorizonMs: null,
+			}).remainingSection.entries.map(({ workspaceId }) => workspaceId),
+		).toEqual(["ws-b", "ws-a"]);
 	});
 
 	it("Running 和 Cache warm 优先于阶段筛选，置顶副本保留且跨项目同号独立", () => {
@@ -1028,5 +1034,297 @@ describe("Shelved 的跨项目唯一归属", () => {
 		expect(sections.runningEntries).toEqual([]);
 		expect(sections.promptCacheWarmAwaitingUserEntries).toEqual([]);
 		expect(sections.remainingSection.entries).toEqual([]);
+	});
+});
+
+describe("已迁到另一台实例的墓碑卡只在 Recent 选了「已迁出」时出现", () => {
+	const movedOut = (releasedAtEpochMs: number) => ({
+		taskPeerInstanceOwnershipTransfer: {
+			role: "releasing_to_peer_instance" as const,
+			claimId: "22222222-2222-4222-8222-222222222222",
+			claimingPeerInstance: {
+				persistentKanbanInstanceId: "m2instance01",
+				displayName: "M2",
+				grantId: "grant-1",
+			},
+			phase: "released" as const,
+			busyStrategy: "wait_until_ready" as const,
+			requestedAtEpochMs: releasedAtEpochMs,
+			lastChangedAtEpochMs: releasedAtEpochMs,
+		},
+	});
+	const entries = () => [
+		// 留在原列、带着置顶与搁置、甚至还像在跑：都不进 Pinned / Shelved / Running / Cache warm。
+		inProject(
+			"alpha",
+			makeEntry("moved-out-pinned-shelved", {
+				...AGENT_RUNNING,
+				columnId: "in_progress",
+				pinnedToTaskPinboardAt: 100,
+				taskShelvingState: { isShelved: true, lastChangedAt: 10 },
+				...movedOut(NOW_MS - 2 * MINUTE_MS),
+			}),
+		),
+		// 最后一次触达在时间窗外，迁出时刻在窗内：按迁出时刻取景与排序。
+		inProject("beta", makeEntry("moved-out-backlog", { columnId: "backlog", ...movedOut(NOW_MS - MINUTE_MS) })),
+		inProject("beta", makeEntry("moved-out-long-ago", { ...movedOut(NOW_MS - 30 * DAY_MS) })),
+		inProject("alpha", makeEntry("live-review", { taskDescriptionLastUpdatedAt: NOW_MS - 3 * MINUTE_MS })),
+	];
+
+	it("Recent 的默认、All 与各阶段项都不含它们，只进独立的「已迁出」分组", () => {
+		for (const selectedRecentTaskStageFilters of [
+			undefined,
+			[],
+			["in_progress_and_review"],
+			["backlog", "validation", "done", "in_progress_and_review"],
+		] as const) {
+			const sections = assign(entries(), { selectedRecentTaskStageFilters });
+			expect(remainingTaskIds(sections)).toEqual(["live-review"]);
+			expect(sections.movedOutToPeerInstanceEntries.map(({ entry }) => entry.taskId)).toEqual([
+				"moved-out-backlog",
+				"moved-out-pinned-shelved",
+				"moved-out-long-ago",
+			]);
+			expect(sections.pinnedEntries).toEqual([]);
+			expect(sections.shelvedEntries).toEqual([]);
+			expect(sections.runningEntries).toEqual([]);
+			expect(sections.promptCacheWarmAwaitingUserEntries).toEqual([]);
+		}
+	});
+
+	it("「已迁出」按迁出时刻倒序，取景前置在视图时间窗（本函数不再按时间截取）", () => {
+		expect(
+			assign(entries(), { activityHorizonMs: null }).movedOutToPeerInstanceEntries.map(({ entry }) => entry.taskId),
+		).toEqual(["moved-out-backlog", "moved-out-pinned-shelved", "moved-out-long-ago"]);
+	});
+});
+
+// 回归样本（M2 d099a 报告）：M2 的 d7ca0 认领到 ws-b 后，ws-b 的 All projects 一度同时显示两张 d7ca0。
+describe("已有激活接续卡的来源卡：普通分组只显示接续卡，来源卡只在「已迁出」里", () => {
+	const M2_INSTANCE_ID = "1eii4h8coplm";
+	const WSB_INSTANCE_ID = "wsbinstance0";
+	const M2_CLINE_KANBAN = `${M2_INSTANCE_ID}~cline-kanban`;
+	const claimedFrom = (
+		sourceInstanceId: string,
+		sourceTask: { workspaceId: string; taskId: string; taskIncarnationCreatedAtEpochMs: number },
+		phase: "awaiting_source_release" | "active" = "active",
+	) => ({
+		taskPeerInstanceOwnershipTransfer: {
+			role: "claimed_from_peer_instance" as const,
+			claimId: "33333333-3333-4333-8333-333333333333",
+			sourcePeerInstance: { persistentKanbanInstanceId: sourceInstanceId, displayName: "来源" },
+			sourceTask,
+			phase,
+			claimInitiator: { initiatorKind: "web_ui_user" as const },
+			lastChangedAtEpochMs: NOW_MS - MINUTE_MS,
+		},
+	});
+	const touched = { taskDescriptionLastUpdatedAt: NOW_MS - 5 * MINUTE_MS };
+	const SOURCE_CREATED_AT = 1795460386585;
+
+	it("对端还没显示成已迁出的旧条目被接续卡取代；同号、没有迁移关系的独立卡与重建的新代次都保留", () => {
+		const sections = assign([
+			// ws-b 本机的接续卡（已激活）。
+			inProject(
+				"cline-kanban",
+				makeEntry("d7ca0", {
+					...touched,
+					createdAt: 1796128746499,
+					...claimedFrom(M2_INSTANCE_ID, {
+						workspaceId: "cline-kanban",
+						taskId: "d7ca0",
+						taskIncarnationCreatedAtEpochMs: SOURCE_CREATED_AT,
+					}),
+				}),
+			),
+			// M2 目录里还没跟上的旧条目：没有迁出字段，看起来还在 Review，甚至置顶。
+			inProject(
+				M2_CLINE_KANBAN,
+				makeEntry("d7ca0", { ...touched, createdAt: SOURCE_CREATED_AT, pinnedToTaskPinboardAt: 100 }),
+			),
+			// 同一项目里别的卡照常显示。
+			inProject(M2_CLINE_KANBAN, makeEntry("aaaa1", { ...touched, createdAt: 7 })),
+			// 别的项目里同号的独立卡。
+			inProject(`${M2_INSTANCE_ID}~other-repo`, makeEntry("d7ca0", { ...touched, createdAt: SOURCE_CREATED_AT })),
+		]);
+		const keys = (items: readonly CrossProjectTaskSwitcherEntryInProject[]) =>
+			items.map(({ workspaceId, entry }) => `${workspaceId}:${entry.taskId}`).sort();
+		expect(keys(sections.remainingSection.entries)).toEqual(
+			[`${M2_INSTANCE_ID}~other-repo:d7ca0`, `${M2_CLINE_KANBAN}:aaaa1`, "cline-kanban:d7ca0"].sort(),
+		);
+		expect(sections.pinnedEntries).toEqual([]);
+		expect(sections.movedOutToPeerInstanceEntries).toHaveLength(1);
+
+		const movedOutOnly = assign([
+			inProject(
+				"cline-kanban",
+				makeEntry("d7ca0", {
+					...touched,
+					...claimedFrom(M2_INSTANCE_ID, {
+						workspaceId: "cline-kanban",
+						taskId: "d7ca0",
+						taskIncarnationCreatedAtEpochMs: SOURCE_CREATED_AT,
+					}),
+				}),
+			),
+			inProject(M2_CLINE_KANBAN, makeEntry("d7ca0", { ...touched, createdAt: SOURCE_CREATED_AT })),
+		]);
+		expect(keys(movedOutOnly.movedOutToPeerInstanceEntries)).toEqual([`${M2_CLINE_KANBAN}:d7ca0`]);
+	});
+
+	it("「已迁出」里的旧来源条目按协议补成已迁出：写明迁到本机并带上接续卡，可跳过去；说不出去向时只分组不补", () => {
+		const successor = inProject(
+			"cline-kanban",
+			makeEntry("d7ca0", {
+				...touched,
+				createdAt: 1796128746499,
+				...claimedFrom(M2_INSTANCE_ID, {
+					workspaceId: "cline-kanban",
+					taskId: "d7ca0",
+					taskIncarnationCreatedAtEpochMs: SOURCE_CREATED_AT,
+				}),
+			}),
+		);
+		const staleSource = inProject(M2_CLINE_KANBAN, makeEntry("d7ca0", { ...touched, createdAt: SOURCE_CREATED_AT }));
+		const movedOutEntryOf = (localPersistentKanbanInstanceId: string | null) =>
+			assign([successor, staleSource], {
+				localPersistentKanbanInstanceId,
+			}).movedOutToPeerInstanceEntries[0]?.entry;
+		expect(movedOutEntryOf(WSB_INSTANCE_ID)?.taskPeerInstanceOwnershipTransfer).toMatchObject({
+			role: "releasing_to_peer_instance",
+			phase: "released",
+			claimingPeerInstance: { persistentKanbanInstanceId: WSB_INSTANCE_ID },
+			claimedTaskOnPeerInstance: {
+				workspaceId: "cline-kanban",
+				taskId: "d7ca0",
+				taskIncarnationCreatedAtEpochMs: 1796128746499,
+			},
+		});
+		// 本机实例 ID 还没读到：认不出「迁到本机」，只分组。
+		expect(movedOutEntryOf(null)?.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+
+		// 来源快照停在冻结阶段：沿用它的迁出记录，只把阶段补成 released。
+		const frozenSource = inProject(
+			M2_CLINE_KANBAN,
+			makeEntry("d7ca0", {
+				...touched,
+				createdAt: SOURCE_CREATED_AT,
+				taskPeerInstanceOwnershipTransfer: {
+					role: "releasing_to_peer_instance",
+					claimId: "33333333-3333-4333-8333-333333333333",
+					claimingPeerInstance: {
+						persistentKanbanInstanceId: WSB_INSTANCE_ID,
+						displayName: "ws-b",
+						grantId: "g-1",
+					},
+					phase: "frozen",
+					busyStrategy: "interrupt",
+					requestedAtEpochMs: 1,
+					lastChangedAtEpochMs: 2,
+				},
+			}),
+		);
+		const frozenSections = assign([successor, frozenSource], {
+			localPersistentKanbanInstanceId: WSB_INSTANCE_ID,
+		});
+		expect(frozenSections.movedOutToPeerInstanceEntries[0]?.entry.taskPeerInstanceOwnershipTransfer).toMatchObject({
+			phase: "released",
+			busyStrategy: "interrupt",
+			claimingPeerInstance: { displayName: "ws-b", grantId: "g-1" },
+			claimedTaskOnPeerInstance: { taskId: "d7ca0" },
+		});
+	});
+
+	it("接续卡在第三台设备上：认得那台设备时按它的显示名写明去向，认不得时只分组", () => {
+		const entries = [
+			inProject(
+				"thirdinst001~cline-kanban",
+				makeEntry("d7ca0", {
+					...touched,
+					createdAt: 1796128746499,
+					...claimedFrom(M2_INSTANCE_ID, {
+						workspaceId: "cline-kanban",
+						taskId: "d7ca0",
+						taskIncarnationCreatedAtEpochMs: SOURCE_CREATED_AT,
+					}),
+				}),
+			),
+			inProject(M2_CLINE_KANBAN, makeEntry("d7ca0", { ...touched, createdAt: SOURCE_CREATED_AT })),
+		];
+		const movedOut = (displayNameByPeerKanbanInstanceId?: ReadonlyMap<string, string>) =>
+			assign(entries, {
+				localPersistentKanbanInstanceId: WSB_INSTANCE_ID,
+				displayNameByPeerKanbanInstanceId,
+			}).movedOutToPeerInstanceEntries;
+		expect(movedOut(new Map([["thirdinst001", "MBP"]]))[0]?.entry.taskPeerInstanceOwnershipTransfer).toMatchObject({
+			phase: "released",
+			claimingPeerInstance: { persistentKanbanInstanceId: "thirdinst001", displayName: "MBP" },
+			claimedTaskOnPeerInstance: { workspaceId: "cline-kanban", taskId: "d7ca0" },
+		});
+		const groupedOnly = movedOut();
+		expect(groupedOnly.map(({ workspaceId }) => workspaceId)).toEqual([M2_CLINE_KANBAN]);
+		expect(groupedOnly[0]?.entry.taskPeerInstanceOwnershipTransfer).toBeUndefined();
+	});
+
+	it("来源上同号的卡已删掉重建（创建代次不同）：不是那次认领的来源，照常显示", () => {
+		const sections = assign([
+			inProject(
+				"cline-kanban",
+				makeEntry("d7ca0", {
+					...touched,
+					...claimedFrom(M2_INSTANCE_ID, {
+						workspaceId: "cline-kanban",
+						taskId: "d7ca0",
+						taskIncarnationCreatedAtEpochMs: SOURCE_CREATED_AT,
+					}),
+				}),
+			),
+			inProject(M2_CLINE_KANBAN, makeEntry("d7ca0", { ...touched, createdAt: SOURCE_CREATED_AT + 1 })),
+		]);
+		expect(sections.remainingSection.entries).toHaveLength(2);
+	});
+
+	it("接续卡还在等来源确认迁出时两张都显示（迁移可能中止，来源仍是执行归属所在）", () => {
+		const sections = assign([
+			inProject(
+				"cline-kanban",
+				makeEntry("d7ca0", {
+					...touched,
+					...claimedFrom(
+						M2_INSTANCE_ID,
+						{ workspaceId: "cline-kanban", taskId: "d7ca0", taskIncarnationCreatedAtEpochMs: SOURCE_CREATED_AT },
+						"awaiting_source_release",
+					),
+				}),
+			),
+			inProject(M2_CLINE_KANBAN, makeEntry("d7ca0", { ...touched, createdAt: SOURCE_CREATED_AT })),
+		]);
+		expect(sections.remainingSection.entries).toHaveLength(2);
+	});
+
+	it("来源是本机项目、接续卡在另一台设备上：认得出本机实例 ID 时同样取代，读不到时不取代", () => {
+		const entriesInProjects = [
+			inProject("cline-kanban", makeEntry("b1234", { ...touched, createdAt: 5 })),
+			inProject(
+				M2_CLINE_KANBAN,
+				makeEntry("b1234", {
+					...touched,
+					createdAt: 9,
+					...claimedFrom(WSB_INSTANCE_ID, {
+						workspaceId: "cline-kanban",
+						taskId: "b1234",
+						taskIncarnationCreatedAtEpochMs: 5,
+					}),
+				}),
+			),
+		];
+		expect(
+			assign(entriesInProjects, { localPersistentKanbanInstanceId: WSB_INSTANCE_ID }).remainingSection.entries.map(
+				({ workspaceId }) => workspaceId,
+			),
+		).toEqual([M2_CLINE_KANBAN]);
+		expect(
+			assign(entriesInProjects, { localPersistentKanbanInstanceId: null }).remainingSection.entries,
+		).toHaveLength(2);
 	});
 });

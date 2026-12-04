@@ -56,11 +56,11 @@ window.__vite_plugin_react_preamble_installed__ = true;`,
 			});
 			await page.addScriptTag({ type: "module", url: "/tests/task-directory-copy-browser-harness.tsx" });
 			const cards = page.locator("[data-browser-test-card-role]");
-			await expect(cards).toHaveCount(4);
+			await expect(cards).toHaveCount(3);
 			if (hasTouch) {
 				expect(await page.evaluate(() => matchMedia("(hover: hover)").matches)).toBe(false);
 			}
-			for (let index = 0; index < 4; index += 1) {
+			for (let index = 0; index < 3; index += 1) {
 				const card = cards.nth(index);
 				const copyButton = (await taskCardActionToolbar(card)).locator('button[aria-label="Copy directory path"]');
 				await page.mouse.move(page.viewportSize()!.width - 5, page.viewportSize()!.height - 5, { steps: 3 });

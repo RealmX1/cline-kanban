@@ -1,12 +1,15 @@
+import {
+	findViewingSystemSection,
+	type ViewingSystemSection,
+	type ViewingSystemSectionId,
+} from "@runtime-viewing-system-task-section-grouping";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-	type CrossProjectRecentlyActiveTaskSwitcherSectionsModel,
-	useCrossProjectRecentlyActiveTaskSwitcherSections,
-} from "@/hooks/use-cross-project-recently-active-task-switcher-sections";
 import { useTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntry } from "@/hooks/use-task-worktree-git-metadata-for-cross-project-task-switcher-entry";
+import { useViewingSystemModel, type ViewingSystemModel } from "@/hooks/use-viewing-system-model";
 import type { RuntimeProjectSummary, RuntimeTaskWorkspaceMetadata } from "@/runtime/types";
+import { LocalStorageKey } from "@/storage/local-storage-store";
 import {
 	applyCrossProjectTaskWorktreeGitMetadataPollResults,
 	getCrossProjectTaskWorktreeGitMetadataPollObservation,
@@ -25,14 +28,20 @@ import {
 const failedProbeMetadataOverrides = createRecentTaskWorktreeUnavailableGitProbeMetadataTestFixture("task-a");
 const unavailableBaseRelationship = failedProbeMetadataOverrides.workspaceGitStatus;
 
-describe("Recent 工作树改动筛选的共享分区模型", () => {
+function taskIdsIn(sections: readonly ViewingSystemSection[], sectionId: ViewingSystemSectionId): string[] {
+	return (findViewingSystemSection(sections, sectionId)?.entries ?? []).map(({ entry }) => entry.taskId);
+}
+
+describe("Recent 工作树改动筛选的统一任务视图模型", () => {
 	let root: Root;
-	let model: CrossProjectRecentlyActiveTaskSwitcherSectionsModel;
+	let model: ViewingSystemModel;
 	let projects: RuntimeProjectSummary[];
 	let currentProjectId: string;
 	let rowSnapshotByWorkspaceId: Record<string, ReviewTaskWorkspaceSnapshot | null>;
 	function Harness() {
-		model = useCrossProjectRecentlyActiveTaskSwitcherSections({
+		model = useViewingSystemModel({
+			isActive: true,
+			selectedScope: "board_scope_all_projects",
 			projects,
 			currentProjectId,
 			notificationLogByWorkspaceId: {},
@@ -67,7 +76,9 @@ describe("Recent 工作树改动筛选的共享分区模型", () => {
 		);
 	}
 	function recentTaskIds() {
-		return model.sections.remainingSection.entries.map(({ workspaceId, entry }) => `${workspaceId}:${entry.taskId}`);
+		return (findViewingSystemSection(model.sections, "remaining")?.entries ?? []).map(
+			({ workspaceId, entry }) => `${workspaceId}:${entry.taskId}`,
+		);
 	}
 	function pushCurrentProjectMetadata(overrides: Partial<RuntimeTaskWorkspaceMetadata>) {
 		act(() =>
@@ -81,6 +92,8 @@ describe("Recent 工作树改动筛选的共享分区模型", () => {
 	beforeEach(() => {
 		vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 		window.localStorage.clear();
+		window.sessionStorage.clear();
+		window.sessionStorage.setItem(LocalStorageKey.ViewingSystemGroupingMode, "action_grouping");
 		resetWorkspaceMetadataStore();
 		resetCrossProjectTaskWorktreeGitMetadataStore();
 		currentProjectId = "project-a";
@@ -131,7 +144,7 @@ describe("Recent 工作树改动筛选的共享分区模型", () => {
 		render();
 		act(() => model.setShowsOnlyRecentTasksWithWorktreeChanges(true));
 		expect(recentTaskIds()).toEqual([]);
-		expect(model.sectionsBeforeRecentWorktreeChangesFilter.remainingSection.entries).toHaveLength(1);
+		expect(taskIdsIn(model.sectionsBeforeRecentWorktreeChangesFilter, "remaining")).toHaveLength(1);
 		observe("task-a", { changedFiles: 1 });
 		expect(recentTaskIds()).toEqual(["project-a:task-a"]);
 		observe("task-a", { changedFiles: 0, commitsAheadOfBaseRef: 1 });
@@ -287,7 +300,7 @@ describe("Recent 工作树改动筛选的共享分区模型", () => {
 		expect(recentTaskIds()).toEqual(["project-b:task-a"]);
 	});
 
-	it("与项目、阶段、时间窗取交集，Pinned、Running、Cache warm 不受影响", () => {
+	it("与阶段、时间窗及视图级项目筛选取交集，Pinned、Running、Cache warm 只受项目筛选影响", () => {
 		const entry = createRecentTaskSwitcherEntryTestFixture;
 		projects = [
 			createRecentTaskSwitcherProjectTestFixture("project-a", [
@@ -316,34 +329,40 @@ describe("Recent 工作树改动筛选的共享分区模型", () => {
 		render();
 		act(() => {
 			model.setShowsOnlyRecentTasksWithWorktreeChanges(true);
-			model.setSelectedRecentProjectWorkspaceIds(["project-b"]);
 			model.setSelectedRecentTaskStageFilters(["validation", "done"]);
 		});
 		expect(new Set(recentTaskIds())).toEqual(new Set(["project-b:validation", "project-b:done"]));
-		expect(model.sections.pinnedEntries.map(({ entry }) => entry.taskId)).toEqual(["pinned"]);
-		expect(model.sections.runningEntries.map(({ entry }) => entry.taskId)).toEqual(["running"]);
-		expect(model.sections.promptCacheWarmAwaitingUserEntries.map(({ entry }) => entry.taskId)).toEqual(["warm"]);
+		expect(taskIdsIn(model.sections, "pinned")).toEqual(["pinned"]);
+		expect(taskIdsIn(model.sections, "running")).toEqual(["running"]);
+		expect(taskIdsIn(model.sections, "prompt_cache_warm")).toEqual(["warm"]);
+		// 视图级项目筛选作用于所有分区。
+		act(() => model.setExcludedWorkspaceIds(["project-a"]));
+		expect(new Set(recentTaskIds())).toEqual(new Set(["project-b:validation", "project-b:done"]));
+		expect(taskIdsIn(model.sections, "pinned")).toEqual([]);
+		expect(taskIdsIn(model.sections, "running")).toEqual([]);
+		expect(taskIdsIn(model.sections, "prompt_cache_warm")).toEqual([]);
 		act(() => {
-			model.setSelectedRecentProjectWorkspaceIds([]);
+			model.setExcludedWorkspaceIds([]);
 			model.setSelectedRecentTaskStageFilters([]);
 		});
 		expect(recentTaskIds()).not.toContain("project-a:backlog");
 		expect(recentTaskIds()).not.toContain("project-b:old");
 	});
 
-	it("切换开关解除 Recent 导航顺序锁，开关关闭恢复全部候选", () => {
+	it("切换开关让 Recent 顺序锁按新参数重新捕获，开关关闭恢复全部候选", () => {
 		projects[0]!.crossProjectTaskSwitcherEntries.push(
-			createRecentTaskSwitcherEntryTestFixture("task-b", { lastOpenedByUserAt: Date.now() }),
+			createRecentTaskSwitcherEntryTestFixture("task-b", { taskDescriptionLastUpdatedAt: Date.now() }),
 		);
 		observe("task-a", { changedFiles: 1 });
 		observe("task-b", { changedFiles: 1 });
 		render();
-		act(() => model.beginRecentSectionKeyboardNavigationOrderLock());
+		act(() => model.beginDisplayOrderLock("keyboard_navigation"));
 		projects = projects.map((project) => ({
 			...project,
 			crossProjectTaskSwitcherEntries: project.crossProjectTaskSwitcherEntries.map((entry) => ({
 				...entry,
-				lastOpenedByUserAt: entry.taskId === "task-a" ? Date.now() + 1_000 : entry.lastOpenedByUserAt,
+				taskDescriptionLastUpdatedAt:
+					entry.taskId === "task-a" ? Date.now() + 1_000 : entry.taskDescriptionLastUpdatedAt,
 			})),
 		}));
 		render();

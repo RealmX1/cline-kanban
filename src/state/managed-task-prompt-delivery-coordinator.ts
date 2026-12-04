@@ -29,7 +29,10 @@ import {
 	withExpiredAndOverflowingEntriesPruned,
 	withTaskEntries,
 } from "./queued-task-prompt-delivery-store";
-import { getThisRuntimeProcessInstanceId } from "./runtime-process-instance-heartbeat-registry";
+import {
+	getThisRuntimeProcessInstanceId,
+	readRuntimeProcessInstanceLiveness,
+} from "./runtime-process-instance-heartbeat-registry";
 import { getWorkspaceDirectoryPath } from "./workspace-state";
 
 // 即时发送的观察预算大于现有 transport 的最坏收敛预算；它不是等待空闲的期限。
@@ -191,8 +194,18 @@ function applyManagedTaskPromptDeliveryTerminalReceipt(
 		recoversOwnedReadinessTimeout && previousReceipt?.reason !== "terminal_prompt_readiness_timeout"
 			? ownedCommandResultReadinessTimeoutReceipt
 			: previousReceipt;
+	const programmaticInjectionLedgerReceiptLink = entry.programmaticInjectionLedgerReceiptLink;
 	return {
 		...entry,
+		// 程序化条目的账本镜像读这里的回执；迟到改判必须同步，否则账本仍按旧失败回执镜像。
+		...(recoversPreviousReceipt && programmaticInjectionLedgerReceiptLink
+			? {
+					programmaticInjectionLedgerReceiptLink: {
+						...programmaticInjectionLedgerReceiptLink,
+						settledTerminalDeliveryReceipt: receipt,
+					},
+				}
+			: {}),
 		deliveryState: delivered ? "settled_delivered" : cancelled ? "cancelled" : "settled_failed",
 		settledAt: nowEpochMs,
 		lastDeliveryFailureNote: delivered
@@ -223,13 +236,13 @@ export async function settleManagedTaskPromptDelivery(input: {
 	failureNote?: string;
 	ownedCommandResultReadinessTimeoutReceipt?: InjectionLedgerTerminalDeliveryReceipt;
 	expectedRegisteredEntry?: QueuedTaskPromptDeliveryEntry;
-}): Promise<void> {
-	if (input.receipt.status === "accepted_pending_submit_confirmation") return;
+}): Promise<boolean> {
+	if (input.receipt.status === "accepted_pending_submit_confirmation") return false;
 	const nowEpochMs = Date.now();
 	const expectedIdentity = input.expectedRegisteredEntry
 		? buildManagedTaskPromptDeliveryReceiptReconciliationIdentity(input.expectedRegisteredEntry)
 		: null;
-	await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
+	const { result: changedAnyEntry } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(
 		input.workspaceId,
 		(current) => {
 			let changed = false;
@@ -254,13 +267,14 @@ export async function settleManagedTaskPromptDelivery(input: {
 				next: changed
 					? withExpiredAndOverflowingEntriesPruned(withTaskEntries(current, input.taskId, entries), nowEpochMs)
 					: current,
-				result: null,
+				result: changed,
 			};
 		},
 		nowEpochMs,
 		"settle-managed-delivery",
 	);
 	await announceManagedDeliveryChange(input.workspaceId, input.taskId);
+	return changedAnyEntry;
 }
 
 export interface ManagedTaskPromptDeliveryHandle {
@@ -450,10 +464,28 @@ export async function reconcileManagedTaskPromptDeliveryReceipts(
 						: {}),
 				},
 			});
-		else if (isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState) && nowEpochMs >= entry.expiresAt)
+		else if (isNonTerminalQueuedTaskPromptDeliveryState(entry.deliveryState) && nowEpochMs >= entry.expiresAt) {
+			// 观察期到点时托管者仍是本进程 ⇒ 期间并无重启，只是没取得接收证据；托管者是另一个仍在运行的实例 ⇒
+			// 交给它自己落定，本进程不替它下「已重启」的结论；只有托管者已退出（或无从核实）才记重启。
+			// 这几种都是「可能已送达」，迟到的原生接受仍可改判（见 isManagedTaskPromptDeliveryAwaitingLateConfirmation）。
+			const custodianRuntimeProcessInstanceId = entry.custodianRuntimeProcessInstanceId ?? null;
+			const custodianIsThisProcess = custodianRuntimeProcessInstanceId === getThisRuntimeProcessInstanceId();
+			if (
+				!custodianIsThisProcess &&
+				custodianRuntimeProcessInstanceId !== null &&
+				(await readRuntimeProcessInstanceLiveness(custodianRuntimeProcessInstanceId)) === "live"
+			)
+				continue;
 			receiptsByDeliveryIdentity.set(buildManagedTaskPromptDeliveryReceiptReconciliationIdentity(entry), {
-				receipt: { status: "delivery_failed", reason: "runtime_restarted_before_confirmation" },
+				receipt: custodianIsThisProcess
+					? {
+							status: "delivery_failed",
+							reason: "submit_confirmation_budget_exhausted",
+							failureNote: "观察期内未取得 agent 接收证据，消息可能已送达。",
+						}
+					: { status: "delivery_failed", reason: "runtime_restarted_before_confirmation" },
 			});
+		}
 	}
 	if (receiptsByDeliveryIdentity.size === 0) return snapshot;
 	const { snapshot: reconciled } = await updateWorkspaceQueuedTaskPromptDeliveriesUnderLock(

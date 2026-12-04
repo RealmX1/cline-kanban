@@ -19,14 +19,15 @@ import { openCodexTranscriptReadSource, readCodexTranscriptSessionMetadata } fro
 // boundary 说明这段 buffer 贴着文件的哪一端，据此决定丢掉哪一侧的半行：
 //   - "file_start"：从文件开头读的，末尾那行可能被切断 ⇒ 丢末行（除非本来就以换行收尾）。
 //   - "file_end"：贴着文件末尾读的，开头那行可能被切断 ⇒ 无条件丢首行。
-export function splitCompleteJsonLines(buffer: Buffer, boundary: "file_start" | "file_end"): string[] {
+//   - "file_middle"：丢首行，并在末行未写完时丢末行。
+export function splitCompleteJsonLines(buffer: Buffer, boundary: "file_start" | "file_end" | "file_middle"): string[] {
 	let text = buffer.toString("utf8");
-	if (boundary === "file_end") {
+	if (boundary !== "file_start") {
 		const firstNewlineIndex = text.indexOf("\n");
 		if (firstNewlineIndex < 0) return [];
 		text = text.slice(firstNewlineIndex + 1);
 	}
-	if (boundary === "file_start" && !text.endsWith("\n")) {
+	if (boundary !== "file_end" && !text.endsWith("\n")) {
 		const lastNewlineIndex = text.lastIndexOf("\n");
 		if (lastNewlineIndex < 0) return [];
 		text = text.slice(0, lastNewlineIndex + 1);

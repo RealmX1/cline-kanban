@@ -1,5 +1,7 @@
 import { AlertTriangle } from "lucide-react";
+import { KanbanInstanceDeviceChip, useKanbanInstanceDeviceLabels } from "@/components/kanban-instance-device-label";
 import { ProjectIcon } from "@/components/project-visual-identity";
+import { SameRepositoryProjectMemberUnavailableMark } from "@/components/same-repository-project-member-unavailable-mark";
 
 import {
 	FUZZY_MATCHED_TEXT_STYLE,
@@ -14,8 +16,10 @@ import {
 import type { ProjectSwitcherTableColumnVisibility } from "@/components/top-bar-project-switcher/project-switcher-table-column-definitions";
 import { cn } from "@/components/ui/cn";
 import type { ProjectNumericSlotGroupNumber } from "@/hooks/use-project-numeric-slot-group-assignments";
+import type { RuntimeProjectSummary } from "@/runtime/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 import { formatPathForDisplay } from "@/utils/path-display";
+import { resolveOwningKanbanInstanceDeviceOfProject } from "@/utils/same-repository-projects-across-kanban-instances";
 
 interface TaskDistributionBadge {
 	id: string;
@@ -25,8 +29,19 @@ interface TaskDistributionBadge {
 	count: number;
 }
 
+// 合成一行（同一仓库在多台设备上）时计数按组内各设备合计；点设备标识打开那台设备上的项目。
+function projectsCountedInRow(row: ProjectSwitcherRow): readonly RuntimeProjectSummary[] {
+	return row.sameRepositoryProjectGroupMembers ?? [row.project];
+}
+
 function buildTaskDistributionBadges(row: ProjectSwitcherRow): TaskDistributionBadge[] {
-	const { taskCounts } = row.project;
+	const taskCounts = { backlog: 0, in_progress: 0, review: 0, validation: 0 };
+	for (const project of projectsCountedInRow(row)) {
+		taskCounts.backlog += project.taskCounts.backlog;
+		taskCounts.in_progress += project.taskCounts.in_progress;
+		taskCounts.review += project.taskCounts.review;
+		taskCounts.validation += project.taskCounts.validation;
+	}
 	return [
 		{
 			id: "backlog",
@@ -110,6 +125,8 @@ export function ProjectSwitcherTableRow({
 	const { project } = row;
 	const isProjectUnavailable = project.availability.status === "unavailable";
 	const taskDistributionBadges = buildTaskDistributionBadges(row);
+	const { localKanbanInstanceDisplayName } = useKanbanInstanceDeviceLabels();
+	const countedProjects = projectsCountedInRow(row);
 
 	return (
 		<tr
@@ -143,7 +160,8 @@ export function ProjectSwitcherTableRow({
 							Current
 						</span>
 					) : null}
-					{isProjectUnavailable ? (
+					{/* 合成一行时不可用逐台标在设备标识后面，行头不再标一个说不清是哪台的 Unavailable。 */}
+					{isProjectUnavailable && !row.sameRepositoryProjectGroupMembers ? (
 						<span
 							role="status"
 							aria-label="Project unavailable"
@@ -157,6 +175,33 @@ export function ProjectSwitcherTableRow({
 				<div className="truncate font-mono text-[10px] text-text-secondary" title={project.path}>
 					{formatPathForDisplay(project.path)}
 				</div>
+				{row.sameRepositoryProjectGroupMembers ? (
+					<div
+						className="mt-0.5 flex flex-wrap items-center gap-1"
+						role="group"
+						aria-label={`${project.name} 所在的设备`}
+						data-testid="project-switcher-row-device-members"
+					>
+						{row.sameRepositoryProjectGroupMembers.map((member) => (
+							<span key={member.id} className="inline-flex items-center gap-1">
+								<KanbanInstanceDeviceChip
+									device={resolveOwningKanbanInstanceDeviceOfProject(member)}
+									localKanbanInstanceDisplayName={localKanbanInstanceDisplayName}
+									isActive={isCurrentProject && member.id === project.id}
+									onSelect={() => onSelectProject(member.id)}
+								/>
+								<SameRepositoryProjectMemberUnavailableMark project={member} />
+							</span>
+						))}
+					</div>
+				) : project.owningPeerKanbanInstance ? (
+					<div className="mt-0.5 flex">
+						<KanbanInstanceDeviceChip
+							device={resolveOwningKanbanInstanceDeviceOfProject(project)}
+							localKanbanInstanceDisplayName={localKanbanInstanceDisplayName}
+						/>
+					</div>
+				) : null}
 			</td>
 
 			{columnVisibility.numeric_slot_group ? (
@@ -174,7 +219,7 @@ export function ProjectSwitcherTableRow({
 
 			<td className="px-2 py-1.5 text-center align-middle">
 				<NumericCountCell
-					count={deriveLiveAgentTaskCount(project)}
+					count={countedProjects.reduce((sum, member) => sum + deriveLiveAgentTaskCount(member), 0)}
 					toneClassName="bg-accent/20 text-accent"
 					title="Tasks whose main agent currently holds the turn"
 				/>
@@ -183,7 +228,7 @@ export function ProjectSwitcherTableRow({
 			{columnVisibility.awaiting_user_task_count ? (
 				<td className="px-2 py-1.5 text-center align-middle">
 					<NumericCountCell
-						count={deriveAwaitingUserTaskCount(project)}
+						count={countedProjects.reduce((sum, member) => sum + deriveAwaitingUserTaskCount(member), 0)}
 						toneClassName="bg-accent-2/20 text-accent-2"
 						title="Tasks waiting for you in Review"
 					/>

@@ -149,7 +149,10 @@ describe("真实运行时启用 Codex 存储隔离的启动边界", () => {
 				},
 			} as RuntimeTaskSessionSummary,
 		});
-		await manager.startTaskSession({ ...request(), resumeFromTrash: true });
+		await manager.startTaskSession({
+			...request(),
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		expect(spawned.mock.calls[0]?.[0].env.CODEX_HOME).toBe(
 			manager.getSummary(request().taskId)?.codexConversationStorageHomeDirectoryPath,
 		);
@@ -182,7 +185,14 @@ describe("真实运行时启用 Codex 存储隔离的启动边界", () => {
 				`${JSON.stringify({ type: "session_meta", payload: { id: nativeSessionId, source: "cli" } })}\n`,
 			);
 			hydrateStoppedCodexSession(manager, home);
-			await manager.refreshTaskTerminal({ ...request(), env: undefined, resumeFromTrash: true }, origin);
+			await manager.refreshTaskTerminal(
+				{
+					...request(),
+					env: undefined,
+					priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+				},
+				origin,
+			);
 			expect(spawned).toHaveBeenCalledOnce();
 			expect(spawned.mock.calls[0]?.[0].env.CODEX_HOME).toBe(
 				manager.getSummary(request().taskId)?.codexConversationStorageHomeDirectoryPath,
@@ -220,13 +230,21 @@ describe("真实运行时启用 Codex 存储隔离的启动边界", () => {
 			).rejects.toThrow();
 			return { args: input.args, env: {} };
 		});
-		await manager.refreshTaskTerminal({ ...request(), env: undefined, resumeFromTrash: true });
+		await manager.refreshTaskTerminal({
+			...request(),
+			env: undefined,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		expect(spawned).toHaveBeenCalledOnce();
 		expect(spawned.mock.calls[0]?.[0].env.CODEX_HOME).toBe(
 			manager.getSummary(request().taskId)?.codexConversationStorageHomeDirectoryPath,
 		);
 		// 启动后的原生 hook 尚未刷新转录路径时，活体仍以本代实际目录为准。
-		await manager.refreshTaskTerminal({ ...request(), env: undefined, resumeFromTrash: true });
+		await manager.refreshTaskTerminal({
+			...request(),
+			env: undefined,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		expect(spawned).toHaveBeenCalledTimes(2);
 		expect(spawned.mock.calls[1]?.[0].env.CODEX_HOME).toBe(
 			manager.getSummary(request().taskId)?.codexConversationStorageHomeDirectoryPath,
@@ -243,7 +261,11 @@ describe("真实运行时启用 Codex 存储隔离的启动边界", () => {
 			observedAt: 1,
 		});
 		const activeProcess = spawned.mock.results[0]?.value;
-		const waitingSummary = await manager.refreshTaskTerminal({ ...request(), env: undefined, resumeFromTrash: true });
+		const waitingSummary = await manager.refreshTaskTerminal({
+			...request(),
+			env: undefined,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
+		});
 		expect(waitingSummary.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(nativeSessionId);
 		expect(waitingSummary.taskConversationSessionNativeIdentityRecovery?.resumeRequestedAtMs).toEqual(
 			expect.any(Number),

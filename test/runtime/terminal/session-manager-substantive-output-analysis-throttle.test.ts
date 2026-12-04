@@ -173,7 +173,7 @@ describe("TerminalSessionManager substantive output analysis throttle", () => {
 			args: [],
 			cwd: "/tmp/task-throttle-guarded",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 		manager.transitionToRunning("task-throttle-guarded");
 		substanceDetectorCallSpy.mockClear();

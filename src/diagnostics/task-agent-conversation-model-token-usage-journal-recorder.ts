@@ -5,7 +5,9 @@
 //   - claude_code_transcript / codex_rollout：由 token 用量监视器读原生会话记录；
 //   - cline_sdk_usage_event：进程内 Cline SDK 的 usage-updated 事件（带 harness 自报的累计 cost）；
 //   - acp_usage_update：ACP 的 usage_update（上下文占用 + harness 自报的累计 cost）。
-// cost 只记 harness 自报的值：不内置价格表（上游定价会漂移，固化进常量就是错的）。
+// 这份 journal 的 cost 只记 harness 自报的值，不在这里按价格表估算（上游定价会漂移，资源记录要的是原始事实）。
+// 唯一例外在用户层面：今日进展的「等效 API 价格」按用户决定使用带 as-of 日期的内置价目快照，
+// 只在读取时换算、不回写这里，见 daily-work-progress-statistics/daily-work-progress-token-usage-pricing.ts。
 
 import type { AgentConversationModelTokenUsageTotals } from "../agent-session-history/agent-conversation-model-token-usage-incremental-reader";
 import {

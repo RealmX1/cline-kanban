@@ -1,7 +1,19 @@
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 
 import { createPostDeployVerificationTaskReadModelTestFixture } from "../src/components/post-deploy-verification/post-deploy-verification-task-read-model-test-fixtures";
 import type { RuntimePostDeployVerificationDeploymentGroup } from "../src/runtime/types";
+import { taskCardActionToolbar } from "./task-card-action-toolbar-browser-locators";
+
+// review / validation 卡用卡片自己的「结案任务」；in_progress 卡没有结案按钮，走 harness 里模拟详情底栏的入口。
+async function requestMoveIntoDone(page: Page, column: string, host: Locator) {
+	if (column === "in_progress") {
+		await page.getByRole("button", { name: "Move task to done", exact: true }).click();
+		return;
+	}
+	const card = host.locator(".kb-board-card-shell").first();
+	await card.hover();
+	await (await taskCardActionToolbar(card)).getByRole("button", { name: "结案任务", exact: true }).click();
+}
 
 async function openIsolatedReview(page: Page, column = "validation", width = 1280, scriptPasses = true) {
 	await page.setViewportSize({ width, height: 900 });
@@ -107,8 +119,7 @@ async function openIsolatedReview(page: Page, column = "validation", width = 128
 		type: "module",
 		url: "/tests/post-deploy-verification-review-before-done-browser-harness.tsx",
 	});
-	await page.locator(".kb-board-card-shell").hover();
-	await page.getByRole("button", { name: "Move task to done", exact: true }).click();
+	await requestMoveIntoDone(page, column, page.locator("main"));
 	await expect(page.getByRole("dialog", { name: "移入 Done 前核对", exact: true })).toBeVisible();
 	await expect(page.getByRole("dialog").getByText("已观察到实际界面交互", { exact: true })).toBeVisible();
 	return requests;
@@ -126,8 +137,7 @@ for (const column of ["review", "validation", "in_progress"]) {
 		if (column === "in_progress") {
 			await page.getByRole("button", { name: "继续填写未完成原因", exact: true }).click();
 		} else {
-			await page.getByRole("dialog").locator(".kb-board-card-shell").hover();
-			await page.getByRole("dialog").getByRole("button", { name: "Move task to done", exact: true }).click();
+			await requestMoveIntoDone(page, column, page.getByRole("dialog"));
 		}
 		await expect(page.getByRole("dialog", { name: "带原因移入 Done", exact: true })).toBeVisible();
 		await expect(page.getByLabel("结案结果")).toBeEmpty();
@@ -141,6 +151,10 @@ for (const width of [390, 1280]) {
 		const requests = await openIsolatedReview(page, "validation", width);
 		await page.getByRole("button", { name: "定位并核对", exact: true }).click();
 		await expect(page.getByRole("dialog")).toHaveCount(0);
+		// 引导项写的是退役锚点 board-column:validation，定位落到承接它的统一任务视图分区上。
+		await expect(
+			page.locator('[data-verification-anchor="cross-project-task-switcher-section:validation"]'),
+		).toHaveClass(/verification-spotlight-active/);
 		await page.getByRole("button", { name: "实际界面操作", exact: true }).click();
 		await expect(page.getByLabel("实际交互次数")).toHaveText("1");
 		await page.getByRole("button", { name: "看到预期 ✓", exact: true }).click();

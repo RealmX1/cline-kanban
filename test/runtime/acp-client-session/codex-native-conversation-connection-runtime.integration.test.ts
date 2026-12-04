@@ -71,7 +71,7 @@ describe("原生 Codex 连接与共用服务合同", () => {
 		const { runtime, directory, requests, replayFlags } = await fixture();
 		const connection = await runtime.startTaskConnection({
 			...launch(directory),
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			observedAgentNativeSessionId: "native-test-thread",
 		});
 		expect(requests).toEqual(["thread/resume", "thread/turns/list"]);
@@ -87,7 +87,7 @@ describe("原生 Codex 连接与共用服务合同", () => {
 		await expect(
 			runtime.startTaskConnection({
 				...launch(directory),
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			}),
 		).rejects.toThrow("确切会话 ID");
 		expect(runtime.getConnection("comparison")).toBeNull();

@@ -5,6 +5,7 @@ import type {
 	RuntimeAllProjectsTaskGroupQueryRequest,
 	RuntimeAllProjectsTaskGroupQuerySnapshot,
 	RuntimeAllProjectsTaskSearchIndexResponse,
+	RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest,
 	RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse,
 	RuntimeCrossProjectTaskSwitcherEntry,
 	RuntimeCrossProjectTaskWorktreeGitMetadata,
@@ -27,6 +28,7 @@ import {
 import { CROSS_PROJECT_TASK_SWITCHER_EXTENDED_REMAINING_SECTION_ACTIVITY_HORIZON_MS } from "../core/cross-project-recently-active-task-switcher-section-assignment";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
+import { assertProjectHasNoPendingPeerTaskOwnershipTransfer } from "../peer-kanban-instance-access/peer-task-ownership-transfer-project-guard";
 import {
 	authorizeExplicitProjectRegistration,
 	previewExplicitProjectRegistration,
@@ -92,7 +94,8 @@ export interface CreateProjectsApiDependencies {
 	pickDirectoryPathFromSystemDialog: () => string | null;
 	serverCwd: string;
 	listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon: (
-		activityHorizonMs: number,
+		activityHorizonMs: number | null,
+		options?: { workspaceIds?: readonly string[]; omitsEntriesWithinBroadcastActivityScope?: boolean },
 	) => Promise<
 		Array<{ workspaceId: string; crossProjectTaskSwitcherEntries: RuntimeCrossProjectTaskSwitcherEntry[] }>
 	>;
@@ -140,14 +143,18 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 
 	return {
 		previewDuplicateProjectConsolidation: consolidation.preview,
-		consolidateDuplicateProject: async (input, evidence) =>
-			consolidation.consolidate(
+		consolidateDuplicateProject: async (input, evidence) => {
+			// 合并会改写任务归属：任一侧还有未结束的跨实例迁出或认领时不合并。
+			await assertProjectHasNoPendingPeerTaskOwnershipTransfer(input.sourceWorkspaceId);
+			await assertProjectHasNoPendingPeerTaskOwnershipTransfer(input.targetWorkspaceId);
+			return consolidation.consolidate(
 				input,
 				await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
 					taskMutationIntentKind: "duplicate_project_consolidated",
 					kanbanRequestOriginActorEvidence: evidence,
 				}),
-			),
+			);
+		},
 		getAllProjectsTaskGroupQuerySnapshot: (input) => deps.getAllProjectsTaskGroupQuerySnapshot(input),
 		setProjectVisualIdentity: async (input) => {
 			await assertWorkspaceHasNotBeenConsolidated(input.workspaceId);
@@ -290,6 +297,7 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 				{ path: duplicateProjectConsolidationDirectory(), type: "directory" },
 				async () => {
 					await assertProjectIsNotInPendingConsolidation(body.projectId);
+					await assertProjectHasNoPendingPeerTaskOwnershipTransfer(body.projectId);
 					return confirmedProjectPermanentDeletionService.permanentlyDeleteProjectData(body);
 				},
 			);
@@ -495,15 +503,24 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 			}
 			return { recorded };
 		},
-		listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon:
-			async (): Promise<RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse> => {
-				const activityHorizonMs = CROSS_PROJECT_TASK_SWITCHER_EXTENDED_REMAINING_SECTION_ACTIVITY_HORIZON_MS;
-				return {
+		listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon: async (
+			input?: RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest,
+		): Promise<RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonResponse> => {
+			const activityHorizonMs =
+				input?.activityHorizon === "all_time"
+					? null
+					: CROSS_PROJECT_TASK_SWITCHER_EXTENDED_REMAINING_SECTION_ACTIVITY_HORIZON_MS;
+			return {
+				activityHorizonMs,
+				projects: await deps.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon(
 					activityHorizonMs,
-					projects:
-						await deps.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon(activityHorizonMs),
-				};
-			},
+					{
+						workspaceIds: input?.workspaceIds,
+						omitsEntriesWithinBroadcastActivityScope: input?.omitsEntriesWithinBroadcastActivityScope,
+					},
+				),
+			};
+		},
 		readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries: async (
 			input: RuntimeReadTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntriesRequest,
 		): Promise<RuntimeReadTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntriesResponse> => {

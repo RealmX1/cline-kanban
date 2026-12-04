@@ -86,6 +86,16 @@ const isolatedDevFullInterWorkUnitRelationLedgerStorageRoot = join(
 	"kanban-dev-full-isolated-inter-work-unit-relation-ledger",
 );
 
+// 任务告警与失败档案：dev 代码产生的告警不混进真实档案（档案可删，但混进去会误导排查）。
+const isolatedDevFullTaskIncidentEventArchiveRoot = join(
+	homedir(),
+	".cline",
+	"kanban-dev-full-isolated-task-incident-event-archive",
+);
+
+// 运行时 stderr 镜像：dev 运行时的日志不混进正式目录，也不与正式实例共用同一份保留预算。
+const isolatedDevFullRuntimeProcessLogRoot = join(homedir(), ".cline", "kanban-dev-full-isolated-runtime-process-logs");
+
 console.log(`\n  Runtime port: ${runtimePort}`);
 console.log(`  Web UI:       http://127.0.0.1:${webUiPort}\n`);
 
@@ -97,6 +107,10 @@ const env = {
 	...(shouldShareRealInterWorkUnitRelationLedger
 		? {}
 		: { KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT: isolatedDevFullInterWorkUnitRelationLedgerStorageRoot }),
+	KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT:
+		process.env.KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT ?? isolatedDevFullTaskIncidentEventArchiveRoot,
+	KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR:
+		process.env.KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR ?? isolatedDevFullRuntimeProcessLogRoot,
 };
 console.log(
 	shouldShareRealInterWorkUnitRelationLedger

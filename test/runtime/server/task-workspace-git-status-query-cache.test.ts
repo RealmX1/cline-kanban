@@ -9,7 +9,7 @@ vi.mock("../../../src/workspace/task-commit-integration-provenance", () => ({
 }));
 vi.mock("../../../src/workspace/task-worktree-git-metadata-probe", () => ({
 	loadTaskWorkspaceMetadata: probes.load,
-	createBaseRefTipResolver: probes.baseTip,
+	createEffectiveTaskBaseRefResolver: probes.baseTip,
 }));
 
 function boardWithTasks(): RuntimeBoardData {

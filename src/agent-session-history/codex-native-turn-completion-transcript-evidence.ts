@@ -3,6 +3,7 @@ import {
 	type CodexNativeAgentTurnExecutionObservation,
 	isCodexNativeTerminalOutcomeForCurrentTurn,
 } from "../core/codex-native-agent-turn-execution-observation";
+import { isTranscriptRecordedWorkingDirectoryOfSession } from "./agent-native-transcript-recorded-working-directory-attribution";
 import {
 	parseTranscriptJsonRecord,
 	readTranscriptRecord,
@@ -36,7 +37,8 @@ export async function readCodexNativeTurnCompletionTranscriptEvidence(input: {
 		const sessionPayload = readTranscriptRecord(session.payload);
 		if (
 			!transcriptMetadataMatchesNativeConversationIdentity(identity, session) ||
-			sessionPayload?.cwd !== summary.workspacePath ||
+			!sessionPayload ||
+			!isTranscriptRecordedWorkingDirectoryOfSession(summary, sessionPayload.cwd) ||
 			!["cli", "vscode"].includes(String(sessionPayload.source))
 		)
 			return null;

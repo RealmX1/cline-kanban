@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,7 @@ vi.mock("../../../src/state/workspace-state", () => ({
 
 const {
 	consumeHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration,
+	countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral,
 	deferHarnessGeneratedPromptDuringAgentSessionRestoration,
 	listHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration,
 	restoreConsumedHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration,
@@ -146,5 +147,124 @@ describe("restoration-deferred-harness-generated-prompt-store — consume 后的
 		});
 
 		expect(writeJsonFileAtomicSpy).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe("restoration-deferred-harness-generated-prompt-store — 超出暂存上限的通知转存而不丢", () => {
+	beforeEach(async () => {
+		testRuntimeHome.path = await mkdtemp(join(tmpdir(), "kanban-restoration-deferred-overflow-"));
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await rm(testRuntimeHome.path, { recursive: true, force: true });
+	});
+
+	async function readOverflowRecords(): Promise<Array<Record<string, unknown>>> {
+		// 转存不放进 workspace 目录（重复项目合并会拒绝不认识的文件），而是与 workspaces 根同级的独立目录。
+		const raw = await readFile(
+			join(
+				testRuntimeHome.path,
+				"restoration-deferred-harness-generated-prompt-overflow",
+				WORKSPACE_ID,
+				"overflow.jsonl",
+			),
+			"utf8",
+		).catch(() => "");
+		return raw
+			.split("\n")
+			.filter((line) => line.trim())
+			.map((line) => JSON.parse(line) as Record<string, unknown>);
+	}
+
+	it("写到第 21 条时最旧的一条转存进 overflow 文件，正文一字不丢，并报告本轮转存条数", async () => {
+		for (let index = 0; index < MAX_DEFERRED_PROMPTS_PER_TASK + 1; index += 1) {
+			await deferNotification({ promptText: `通知 ${index}`, receivedAt: 1_000 + index });
+		}
+		const retained = await listHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration({
+			workspaceId: WORKSPACE_ID,
+			taskId: TASK_ID,
+		});
+		expect(retained).toHaveLength(MAX_DEFERRED_PROMPTS_PER_TASK);
+		expect(retained[0]?.promptText).toBe("通知 1");
+		const overflowRecords = await readOverflowRecords();
+		expect(overflowRecords).toEqual([
+			expect.objectContaining({
+				taskId: TASK_ID,
+				promptText: "通知 0",
+				receivedAt: 1_000,
+				overflowReason: "per_task_cap",
+			}),
+		]);
+		// 留存与转存加起来，恰好是到达过的全部通知。
+		expect(
+			new Set([...retained.map((record) => record.promptText), ...overflowRecords.map((r) => r.promptText)]).size,
+		).toBe(MAX_DEFERRED_PROMPTS_PER_TASK + 1);
+		expect(process.stderr.write).toHaveBeenCalledWith(
+			expect.stringContaining("[restoration-deferred-harness-prompt] overflow"),
+		);
+		await expect(readdir(join(testRuntimeHome.path, "workspaces", WORKSPACE_ID))).resolves.toEqual([
+			"restoration-deferred-harness-generated-prompts.json",
+		]);
+	});
+
+	it("连续超额时计数不少报：同一轮写 45 条，热文件留 20 条，转存与计数都是 25；放行失败写回不开新一轮", async () => {
+		for (let index = 0; index < 45; index += 1) {
+			await deferNotification({ promptText: `通知 ${index}`, receivedAt: 1_000 + index });
+		}
+		expect(await readOverflowRecords()).toHaveLength(25);
+		await expect(
+			countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral({
+				workspaceId: WORKSPACE_ID,
+				taskId: TASK_ID,
+			}),
+		).resolves.toBe(25);
+		const consumed = await consumeHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration({
+			workspaceId: WORKSPACE_ID,
+			taskId: TASK_ID,
+		});
+		await restoreConsumedHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration({
+			workspaceId: WORKSPACE_ID,
+			restoredRecords: consumed,
+		});
+		await expect(
+			countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral({
+				workspaceId: WORKSPACE_ID,
+				taskId: TASK_ID,
+			}),
+		).resolves.toBe(25);
+	});
+
+	it("转存条数只统计本轮暂存：放行之后重新暂存，上一轮的转存不再计入", async () => {
+		const now = vi.spyOn(Date, "now");
+		now.mockReturnValue(10_000);
+		for (let index = 0; index < MAX_DEFERRED_PROMPTS_PER_TASK + 2; index += 1) {
+			await deferNotification({ promptText: `第一轮 ${index}`, receivedAt: 1_000 + index });
+		}
+		await expect(
+			countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral({
+				workspaceId: WORKSPACE_ID,
+				taskId: TASK_ID,
+			}),
+		).resolves.toBe(2);
+		await consumeHarnessGeneratedPromptsDeferredDuringAgentSessionRestoration({
+			workspaceId: WORKSPACE_ID,
+			taskId: TASK_ID,
+		});
+		await expect(
+			countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral({
+				workspaceId: WORKSPACE_ID,
+				taskId: TASK_ID,
+			}),
+		).resolves.toBe(0);
+		now.mockReturnValue(20_000);
+		await deferNotification({ promptText: "第二轮 0", receivedAt: 15_000 });
+		await expect(
+			countHarnessGeneratedPromptsOverflowedDuringCurrentRestorationDeferral({
+				workspaceId: WORKSPACE_ID,
+				taskId: TASK_ID,
+			}),
+		).resolves.toBe(0);
 	});
 });

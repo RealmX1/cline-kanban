@@ -118,6 +118,7 @@ const AUTO_SELECT_AGENT_PRIORITY: readonly RuntimeAgentId[] = [
 	"kiro",
 	"kimi",
 	"omp",
+	"antigravity",
 ];
 const DEFAULT_AGENT_AUTONOMOUS_MODE_ENABLED = true;
 const DEFAULT_NEW_TASK_START_IN_PLAN_MODE_BY_DEFAULT = true;

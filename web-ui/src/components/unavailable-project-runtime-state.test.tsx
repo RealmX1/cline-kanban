@@ -3,7 +3,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { UnavailableProjectRuntimeState } from "@/components/unavailable-project-runtime-state";
-import type { RuntimeProjectSummary } from "@/runtime/types";
+import type { RuntimeProjectSummary, RuntimeWorkspaceStateResponse } from "@/runtime/types";
+
+const lastReadBoardQuery = vi.hoisted(() => ({
+	fetchLastReadPeerKanbanInstanceWorkspaceBoard: vi.fn(),
+}));
+vi.mock("@/runtime/peer-kanban-instance-last-read-board-query", () => lastReadBoardQuery);
 
 const UNAVAILABLE_PROJECT: RuntimeProjectSummary = {
 	id: "project-1",
@@ -62,5 +67,107 @@ describe("UnavailableProjectRuntimeState", () => {
 		expect(recheckButton).toBeDefined();
 		act(() => recheckButton?.click());
 		expect(onRecheck).toHaveBeenCalledTimes(1);
+	});
+
+	describe("另一个实例上的项目", () => {
+		const PEER_PROJECT: RuntimeProjectSummary = {
+			...UNAVAILABLE_PROJECT,
+			id: "bbbbbbbbbbbb~cline-kanban",
+			availability: { status: "unavailable", reason: "owning_peer_kanban_instance_unreachable" },
+			owningPeerKanbanInstance: {
+				persistentKanbanInstanceId: "bbbbbbbbbbbb",
+				displayName: "ws-b",
+				reachabilityStatus: "unreachable",
+				lastSuccessfulReadAtEpochMs: 1_700_000_000_000,
+			},
+		};
+		const LAST_READ_STATE: RuntimeWorkspaceStateResponse = {
+			repoPath: "/owner/cline-kanban",
+			statePath: "/owner/state",
+			git: { currentBranch: "main", defaultBranch: "main", branches: [] },
+			revision: 3,
+			board: {
+				columns: [
+					{
+						id: "in_progress",
+						title: "In Progress",
+						cards: [
+							{
+								id: "abc12",
+								title: "跨实例旧数据",
+								prompt: "完整的任务说明",
+								startInPlanMode: false,
+								baseRef: "main",
+								createdAt: 1,
+								updatedAt: 2,
+							},
+						],
+					},
+					{ id: "trash", title: "Done", cards: [] },
+				],
+			},
+			sessions: {},
+		};
+
+		async function flushQuery() {
+			await act(async () => {
+				await Promise.resolve();
+			});
+		}
+
+		it("所属实例离线：只读展示本机上次读到的看板，展开卡片看到任务说明，没有操作入口", async () => {
+			lastReadBoardQuery.fetchLastReadPeerKanbanInstanceWorkspaceBoard.mockResolvedValue({
+				qualifiedWorkspaceId: PEER_PROJECT.id,
+				capturedAtEpochMs: 1_700_000_000_000,
+				workspaceState: LAST_READ_STATE,
+			});
+			act(() => {
+				root.render(<UnavailableProjectRuntimeState project={PEER_PROJECT} onRecheck={() => {}} />);
+			});
+			await flushQuery();
+			expect(lastReadBoardQuery.fetchLastReadPeerKanbanInstanceWorkspaceBoard).toHaveBeenCalledWith(PEER_PROJECT.id);
+			expect(container.textContent).toContain("「ws-b」上的项目「Cline Kanban」暂时读不到");
+			expect(container.textContent).toContain("只读旧数据");
+			expect(container.textContent).toContain("跨实例旧数据");
+			expect(container.querySelector('[data-verification-anchor="peer-offline-last-read-board"]')).not.toBeNull();
+			expect(container.textContent).not.toContain("完整的任务说明");
+			const card = Array.from(container.querySelectorAll("button")).find((button) =>
+				button.textContent?.includes("跨实例旧数据"),
+			);
+			act(() => card?.click());
+			expect(container.textContent).toContain("完整的任务说明");
+			// 只有展开卡片与重新检查两个按钮：旧数据上没有任何发往所属实例的操作。
+			expect(Array.from(container.querySelectorAll("button")).map((button) => button.textContent?.trim())).toEqual([
+				"Recheck",
+				expect.stringContaining("跨实例旧数据"),
+			]);
+		});
+
+		it("没有缓存时如实说明", async () => {
+			lastReadBoardQuery.fetchLastReadPeerKanbanInstanceWorkspaceBoard.mockResolvedValue(null);
+			act(() => {
+				root.render(<UnavailableProjectRuntimeState project={PEER_PROJECT} onRecheck={() => {}} />);
+			});
+			await flushQuery();
+			expect(container.textContent).toContain("本机没有缓存过这个项目的看板");
+		});
+
+		it("撤权时不读也不展示旧数据", async () => {
+			lastReadBoardQuery.fetchLastReadPeerKanbanInstanceWorkspaceBoard.mockClear();
+			act(() => {
+				root.render(
+					<UnavailableProjectRuntimeState
+						project={{
+							...PEER_PROJECT,
+							availability: { status: "unavailable", reason: "owning_peer_kanban_instance_access_denied" },
+						}}
+						onRecheck={() => {}}
+					/>,
+				);
+			});
+			await flushQuery();
+			expect(lastReadBoardQuery.fetchLastReadPeerKanbanInstanceWorkspaceBoard).not.toHaveBeenCalled();
+			expect(container.textContent).toContain("授权已被撤销");
+		});
 	});
 });

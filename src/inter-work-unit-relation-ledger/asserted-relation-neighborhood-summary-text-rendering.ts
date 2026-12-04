@@ -5,6 +5,7 @@ import {
 	isAssertedRelationPresentedAsAssertedByReaderOrConfirmed,
 	listRelationContributingAgentWorkUnitRefsOfAssertedRelation,
 } from "../core/inter-work-unit-asserted-relation-kind-registry-contract";
+import { isUserOrIndependentVerifierConfirmationDecisionSource } from "../core/inter-work-unit-relation-assertion-lifecycle-event-contract";
 import type { InterWorkUnitRelationWorkUnitReference } from "../core/inter-work-unit-relation-ledger-event-contract";
 import { buildInterWorkUnitRelationWorkUnitKey } from "./kanban-board-card-identity-projection-from-ledger-events";
 
@@ -21,8 +22,7 @@ function truncateWithEllipsis(text: string, maxLength: number): string {
 	return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
 }
 
-function describeDecisionSourceOfAssertedRelation(relation: AssertedInterWorkUnitRelation): string {
-	const decisionSources = relation.decisionSourcesOfEffectiveAssertion;
+function describeDecisionSources(decisionSources: readonly string[]): string {
 	if (decisionSources.includes("asserted_directly_by_user_in_web_ui_with_verified_user_decision_nonce")) {
 		return "asserted by the user";
 	}
@@ -33,6 +33,29 @@ function describeDecisionSourceOfAssertedRelation(relation: AssertedInterWorkUni
 		return "independently verified";
 	}
 	return "agent assertion, not reviewed by the user";
+}
+
+function describeSourceKanbanInstanceOfImportedRelation(relation: AssertedInterWorkUnitRelation): string | null {
+	const importedFrom = relation.importedFromSourceKanbanInstanceAtPeerTaskClaim;
+	if (!importedFrom) return null;
+	return `Kanban instance ${importedFrom.sourceKanbanInstanceDisplayNameAtImport ?? importedFrom.sourcePersistentKanbanInstanceId}`;
+}
+
+// ad16b M9：认领导入的关系写明「在来源实例上是怎么定的」；本机事后的确认（例如用户在本机重断言）单独写，
+// 不能算到来源实例头上。
+function describeDecisionSourceOfAssertedRelation(relation: AssertedInterWorkUnitRelation): string {
+	const importedFrom = relation.importedFromSourceKanbanInstanceAtPeerTaskClaim;
+	const sourceKanbanInstance = describeSourceKanbanInstanceOfImportedRelation(relation);
+	if (importedFrom && sourceKanbanInstance) {
+		const localDecisionSources = relation.decisionSourcesOfEffectiveAssertion.filter(
+			(source) => source !== "already_effective_on_source_kanban_instance_imported_at_peer_task_claim",
+		);
+		const localDescription = localDecisionSources.some(isUserOrIndependentVerifierConfirmationDecisionSource)
+			? `; here: ${describeDecisionSources(localDecisionSources)}`
+			: "";
+		return `imported from ${sourceKanbanInstance} when the tasks were claimed (there: ${describeDecisionSources(importedFrom.sourceDecisionSourcesOfEffectiveAssertion)}${localDescription})`;
+	}
+	return describeDecisionSources(relation.decisionSourcesOfEffectiveAssertion);
 }
 
 function renderAssertedRelationDetails(relation: AssertedInterWorkUnitRelation): string {
@@ -123,10 +146,21 @@ export function renderAssertedRelationNeighborhoodSummarySections(input: {
 		const declaringOtherWorkUnitLabels = contributingAgentWorkUnitRefs
 			.filter((workUnit) => !isReaderWorkUnit(workUnit))
 			.map((workUnit) => input.labelOf(workUnit));
+		const sourceKanbanInstanceOfImportedRelation = describeSourceKanbanInstanceOfImportedRelation(relation);
+		// 认领导入时本机映射不到的来源贡献方（还在来源上的卡、独立会话）只知道个数。
+		const unmappedSourceContributorCount =
+			relation.importedFromSourceKanbanInstanceAtPeerTaskClaim
+				?.sourceContributingAgentCountNotClaimedToThisInstance ?? 0;
+		const unmappedSourceContributorsDescription =
+			unmappedSourceContributorCount > 0 && sourceKanbanInstanceOfImportedRelation
+				? `${unmappedSourceContributorCount === 1 ? "a work unit" : `${unmappedSourceContributorCount} work units`} on ${sourceKanbanInstanceOfImportedRelation}`
+				: null;
 		const declaringPartyDescription =
-			declaringOtherWorkUnitLabels.length > 0
-				? declaringOtherWorkUnitLabels.join(", ")
-				: relation.relationAsserterActorKind;
+			declaringOtherWorkUnitLabels.length > 0 || unmappedSourceContributorsDescription
+				? `${[...declaringOtherWorkUnitLabels, ...(unmappedSourceContributorsDescription ? [unmappedSourceContributorsDescription] : [])].join(", ")}${sourceKanbanInstanceOfImportedRelation ? ` (imported from ${sourceKanbanInstanceOfImportedRelation} when the tasks were claimed)` : ""}`
+				: sourceKanbanInstanceOfImportedRelation
+					? `a work unit on ${sourceKanbanInstanceOfImportedRelation} (imported when the tasks were claimed)`
+					: relation.relationAsserterActorKind;
 		const readerAlsoContributedDescription = contributingAgentWorkUnitRefs.some(isReaderWorkUnit)
 			? " (merged into an assertion this side also made)"
 			: "";

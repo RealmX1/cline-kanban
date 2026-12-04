@@ -64,7 +64,16 @@ export const TASK_START_ONBOARDING_SLIDES: OnboardingSlide[] = [
 	},
 ];
 
-const ONBOARDING_AGENT_IDS: readonly RuntimeAgentId[] = ["claude", "codex", "cursor", "kimi", "omp", "droid", "kiro"];
+const ONBOARDING_AGENT_IDS: readonly RuntimeAgentId[] = [
+	"claude",
+	"codex",
+	"cursor",
+	"kimi",
+	"omp",
+	"antigravity",
+	"droid",
+	"kiro",
+];
 const FALLBACK_ONBOARDING_SLIDE: OnboardingSlide = {
 	kind: "agent-selection",
 	title: "",
@@ -277,6 +286,9 @@ function resolveInstallInstructions(agentId: RuntimeAgentId): string {
 	}
 	if (agentId === "omp") {
 		return "Oh My Pi, driven over the Agent Client Protocol instead of a terminal.";
+	}
+	if (agentId === "antigravity") {
+		return "Install the Antigravity CLI (agy) and sign in from its terminal.";
 	}
 	return "Install from the official docs.";
 }

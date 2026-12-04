@@ -198,6 +198,57 @@ describe("buildWorkUnitAssertedRelationNeighborhoodPresentation", () => {
 		});
 	});
 
+	it("跨实例认领导入的关系：按来源上的决定显示决策来源，并带来源实例的名字", () => {
+		const presentation = buildWorkUnitAssertedRelationNeighborhoodPresentation({
+			relationNeighborhoodSummary: buildRelationNeighborhoodSummaryResponseForTest({
+				subjectWorkUnit: subjectKanbanBoardCardDisplayEntryForTest,
+				neighborWorkUnits: [childNeighborInTrashOfCurrentProjectDisplayEntryForTest],
+				recordedRelations: [],
+				assertedRelations: [
+					buildAssertedRelationForTest({
+						relationId: "imported-at-peer-task-claim",
+						relationKind: "reference_requirement_originates_from",
+						relationStatementSubjectWorkUnitRef: childNeighborInTrashOfCurrentProjectDisplayEntryForTest.workUnit,
+						relationStatementAnchorWorkUnitRef: subjectKanbanBoardCardDisplayEntryForTest.workUnit,
+						relationAsserterActorKind: "kanban_runtime_system_component",
+						relationAsserterWorkUnitRef: null,
+						relationContributingAgentWorkUnitRefs: [],
+						decisionSourcesOfEffectiveAssertion: [
+							"already_effective_on_source_kanban_instance_imported_at_peer_task_claim",
+						],
+						importedFromSourceKanbanInstanceAtPeerTaskClaim: {
+							sourcePersistentKanbanInstanceId: "aaaaaaaaaaaa",
+							sourceKanbanInstanceDisplayNameAtImport: "ws-a",
+							sourceRelationId: "asserted-relation-on-source",
+							sourceAssertedRelationStateVersion: 1,
+							sourceRelationFirstEstablishedAt: 1,
+							sourceRelationAsserterActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce",
+							sourceDecisionSourcesOfEffectiveAssertion: [
+								"asserted_directly_by_user_in_web_ui_with_verified_user_decision_nonce",
+							],
+							peerTaskClaimIdsOfRelationEndpoints: ["claim-1", "claim-2"],
+							sourceContributingAgentWorkUnitRefsClaimedToThisInstance: [],
+							sourceContributingAgentCountNotClaimedToThisInstance: 0,
+						},
+					}),
+				],
+			}),
+			currentKanbanProjectWorkspaceId: CURRENT_KANBAN_PROJECT_WORKSPACE_ID_FOR_TEST,
+			knownKanbanProjectByWorkspaceId: KNOWN_KANBAN_PROJECTS_WITH_BOTH_WORKSPACES,
+		});
+		expect(presentation.unilaterallyDeclaredByAnotherWorkUnitRelationRows).toEqual([]);
+		expect(presentation.assertedByPanelSubjectOrConfirmedRelationRows[0]).toMatchObject({
+			relationId: "imported-at-peer-task-claim",
+			assertedRelationDecisionSourceCategory: "asserted_directly_by_user_in_web_ui",
+			importedFromSourceKanbanInstanceDisplayName: "ws-a",
+			// 断言方是来源上的用户：写明来源设备，不显示本机导入组件的内部名字。
+			relationAsserter: {
+				relationAsserterKind: "other_kanban_actor",
+				relationAsserterDisplayLabel: "the user on ws-a",
+			},
+		});
+	});
+
 	it("对称关系被对端 agent 重断言并入后：与 runtime 文本渲染同一判据，本卡视角按单方面声明分组，并列出对端贡献方", () => {
 		const subject = subjectKanbanBoardCardDisplayEntryForTest.workUnit;
 		const counterpart = creatorNeighborInOtherProjectDisplayEntryForTest.workUnit;

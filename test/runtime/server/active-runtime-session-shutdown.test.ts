@@ -274,7 +274,13 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 				cwd: directory,
 				permissionMode: "ask_for_every_tool_use" as const,
 				prompt: "",
-				resumePriorAgentConversationWithoutResendingPrompt: resume,
+				...(resume
+					? {
+							priorAgentConversationResumption: {
+								resumptionCause: "agent_session_transport_channel_switch" as const,
+							},
+						}
+					: {}),
 				observedAgentNativeConversationSessionIdentity: resume
 					? {
 							sourceAgentId: "omp" as const,

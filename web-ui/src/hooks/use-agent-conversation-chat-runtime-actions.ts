@@ -1,7 +1,7 @@
 // 各聊天入口共享的 tRPC 操作。
 // Detail view and home sidebar both use this to send messages, cancel turns,
 // and load history through one runtime contract.
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
 	ManagedTaskPromptDeliveryOrigin,
@@ -49,10 +49,33 @@ function toErrorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+// 同一条消息「发出后没拿到结论」再发一次时，必须沿用上一次的投递请求标识：所属 runtime 按它去重。
+// 换一个新标识，网络中断、跨实例转发超时之后用户点重发，会让 agent 收到两条一样的消息。
+// 只有拿到明确结论（受理成功，或被明确拒绝）才换新标识；内容一变就是另一条消息。
+function describeTaskChatMessageForRetryIdentity(
+	text: string,
+	options: SendAgentConversationChatMessageOptions | undefined,
+): string {
+	return JSON.stringify({
+		text,
+		mode: options?.mode ?? null,
+		deliveryOrigin: options?.deliveryOrigin ?? null,
+		// 图片正文可能很大，只取能区分不同图片的摘要。
+		images: (options?.images ?? []).map((image) => [
+			image.mimeType,
+			image.data.length,
+			image.data.slice(0, 64),
+			image.data.slice(-64),
+		]),
+	});
+}
+
 export function useAgentConversationChatRuntimeActions({
 	currentProjectId,
 	onSessionSummary,
 }: UseAgentConversationChatRuntimeActionsInput): UseAgentConversationChatRuntimeActionsResult {
+	// 键：项目 + 任务；值：上一次结果未确认的那条消息与它用过的投递请求标识。
+	const unconfirmedDeliveryByTaskRef = useRef(new Map<string, { message: string; deliveryRequestId: string }>());
 	const sendTaskChatMessage = useCallback(
 		async (
 			taskId: string,
@@ -62,16 +85,27 @@ export function useAgentConversationChatRuntimeActions({
 			if (!currentProjectId) {
 				return { ok: false, message: "No project selected." };
 			}
+			const retryKey = `${currentProjectId}\u0000${taskId}`;
+			const message = describeTaskChatMessageForRetryIdentity(text, options);
+			const previousUnconfirmed = unconfirmedDeliveryByTaskRef.current.get(retryKey);
+			const deliveryRequestId =
+				previousUnconfirmed?.message === message
+					? previousUnconfirmed.deliveryRequestId
+					: createRandomUuidV4WithInsecureContextFallback();
 			try {
+				// 先登记再发：请求发出后页面才收到异常时，重发能找回这个标识。
+				unconfirmedDeliveryByTaskRef.current.set(retryKey, { message, deliveryRequestId });
 				const payload = await getRuntimeTrpcClient(currentProjectId).runtime.sendTaskChatMessage.mutate({
 					taskId,
 					targetTaskConversationSessionId: taskId,
 					text,
-					deliveryRequestId: createRandomUuidV4WithInsecureContextFallback(),
+					deliveryRequestId,
 					...(options?.deliveryOrigin ? { deliveryOrigin: options.deliveryOrigin } : {}),
 					...(options?.images && options.images.length > 0 ? { images: options.images } : {}),
 					...(options?.mode ? { mode: options.mode } : {}),
 				});
+				// 拿到了明确结论：下一次发送用新标识。
+				unconfirmedDeliveryByTaskRef.current.delete(retryKey);
 				if (!payload.ok) {
 					return { ok: false, message: payload.error ?? "Task chat message failed." };
 				}

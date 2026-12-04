@@ -173,7 +173,10 @@ describe("TerminalSessionManager 回收后为待答决策答案投递恢复会�
 		const firstLaunchInput = prepareAgentLaunchMock.mock.calls[0]?.[0];
 		const resumeLaunchInput = prepareAgentLaunchMock.mock.calls[1]?.[0];
 		expect(firstLaunchInput).toMatchObject({ prompt: ORIGINAL_TASK_PROMPT });
-		expect(resumeLaunchInput).toMatchObject({ prompt: "", resumeFromTrash: true });
+		expect(resumeLaunchInput).toMatchObject({
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause: "pending_user_decision_answer_delivery_wake" },
+		});
 		expect(manager.getSummary("task-reclaimed")?.restorationContinuationGuardState).toBe(
 			"restored_agent_conversation_waiting_for_explicit_user_input",
 		);
@@ -195,13 +198,15 @@ describe("TerminalSessionManager 回收后为待答决策答案投递恢复会�
 				args: [],
 				cwd: "/tmp/reclaimed-answer-delivery",
 				prompt: "",
-				resumeFromTrash: true,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 			});
 
+			// Codex 的 question 选择器随旧进程消失，降为 needs_input；plan_review / permission 原样保留，
+			// 开局人轴本身统一为 hook。
 			const restoredUserTurnKind = userTurnKind === "question" ? "needs_input" : userTurnKind;
 			expect(manager.getSummary(taskId)).toMatchObject({
 				state: "awaiting_review",
-				reviewReason: "attention",
+				reviewReason: userTurnKind === "question" ? "attention" : "hook",
 				turnOwner: "user",
 				liveness: "live",
 				userTurnKind: restoredUserTurnKind,
@@ -211,6 +216,31 @@ describe("TerminalSessionManager 回收后为待答决策答案投递恢复会�
 			);
 		},
 	);
+
+	// 只有带恢复效果的成因（原 resumeFromTrash 一族）沿用 question → needs_input 降级；其余续跑与旧行为一致，开局 review。
+	it.each([
+		"agent_session_transport_channel_switch",
+		"automatic_restart_after_agent_process_exit",
+		"durable_task_conversation_session_resume",
+	] as const)("Codex question 经不带恢复效果的续跑（%s）开局 review", async (resumptionCause) => {
+		const taskId = `task-persisted-question-${resumptionCause}`;
+		const manager = new TerminalSessionManager();
+		manager.hydrateFromRecord({
+			[taskId]: createPersistedPendingUserDecisionSummary(taskId, "question"),
+		});
+
+		await manager.startTaskSession({
+			taskId,
+			agentId: "codex",
+			binary: "codex",
+			args: [],
+			cwd: "/tmp/reclaimed-answer-delivery",
+			prompt: "",
+			priorAgentConversationResumption: { resumptionCause },
+		});
+
+		expect(manager.getSummary(taskId)).toMatchObject({ reviewReason: "hook", userTurnKind: "review" });
+	});
 
 	it("重启 Codex 保留原生对话身份，新进程再次提问仍进入 question", async () => {
 		const manager = new TerminalSessionManager();
@@ -224,7 +254,7 @@ describe("TerminalSessionManager 回收后为待答决策答案投递恢复会�
 			args: [],
 			cwd: "/tmp/reclaimed-answer-delivery",
 			prompt: "",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 		});
 		expect(before?.userTurnKind).toBe("question");
 		expect(after.runtimeSessionIncarnationId).not.toBe(before?.runtimeSessionIncarnationId);

@@ -8,6 +8,7 @@ import {
 } from "../codex-native-session-protocol/codex-native-conversation-history";
 import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../core/api-contract";
 import { mergeSummaryWithFacets } from "../core/session-activity";
+import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../core/submitted-prompt-text-receipt-equality";
 import type { TaskMainSessionHandoverReportAcceptanceProbe } from "../core/task-main-session-handover-contract";
 import { TaskMainSessionHandoverExecutionProhibitedError } from "./codex-main-session-handover-native-fork";
 
@@ -213,7 +214,11 @@ export async function queryTaskMainSessionHandoverReportAcceptance(
 	});
 	// 不可用页不提供接受证据；丢弃可能过期的游标，下次仍按原绑定重新只读核验。
 	if (page.availability === "unavailable") return { ...input.probe, transcriptHistoryCursor: null };
-	const accepted = page.messages.find((message) => message.role === "user" && message.content === input.prompt);
+	// 历史页已还原 Claude 粘贴包装；终端换行与首尾空白差异按回执判等口径抹平。
+	const accepted = page.messages.find(
+		(message) =>
+			message.role === "user" && areSubmittedPromptTextsEqualForReceiptConfirmation(message.content, input.prompt),
+	);
 	return {
 		...input.probe,
 		transcriptPath: resolvedTranscriptPath ?? input.probe.transcriptPath,

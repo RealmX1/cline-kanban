@@ -95,7 +95,7 @@ describe("parseHookIngestRequest", () => {
 });
 
 describe("parseTaskSessionStartRequest", () => {
-	it("parses resumeFromTrash and trims task identifiers", () => {
+	it("把旧字段 resumeFromTrash 归一化为续跑成因并修剪任务标识", () => {
 		const parsed = parseTaskSessionStartRequest({
 			taskId: "  task-1  ",
 			prompt: "",
@@ -106,7 +106,60 @@ describe("parseTaskSessionStartRequest", () => {
 			taskId: "task-1",
 			prompt: "",
 			baseRef: "main",
-			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "legacy_resume_from_trash" },
 		});
+	});
+
+	it("把旧字段 resumePriorAgentConversationWithoutResendingPrompt 归一化为不带恢复效果的成因", () => {
+		const parsed = parseTaskSessionStartRequest({
+			taskId: "task-1",
+			prompt: "",
+			baseRef: "main",
+			resumePriorAgentConversationWithoutResendingPrompt: true,
+		});
+		expect(parsed).toEqual({
+			taskId: "task-1",
+			prompt: "",
+			baseRef: "main",
+			priorAgentConversationResumption: { resumptionCause: "legacy_resume_without_resending_prompt" },
+		});
+	});
+
+	it("两个旧字段同时为真时按 resumeFromTrash 归一化（其附带效果是超集）", () => {
+		const parsed = parseTaskSessionStartRequest({
+			taskId: "task-1",
+			prompt: "",
+			baseRef: "main",
+			resumeFromTrash: true,
+			resumePriorAgentConversationWithoutResendingPrompt: true,
+		});
+		expect(parsed.priorAgentConversationResumption).toEqual({ resumptionCause: "legacy_resume_from_trash" });
+		expect(parsed).not.toHaveProperty("resumeFromTrash");
+		expect(parsed).not.toHaveProperty("resumePriorAgentConversationWithoutResendingPrompt");
+	});
+
+	it("新字段在场时以新字段为准，旧字段被丢弃", () => {
+		const parsed = parseTaskSessionStartRequest({
+			taskId: "task-1",
+			prompt: "",
+			baseRef: "main",
+			resumeFromTrash: true,
+			priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" },
+		});
+		expect(parsed.priorAgentConversationResumption).toEqual({
+			resumptionCause: "agent_session_transport_channel_switch",
+		});
+		expect(parsed).not.toHaveProperty("resumeFromTrash");
+	});
+
+	it("旧字段为 false 或缺省时保持全新开局", () => {
+		const parsed = parseTaskSessionStartRequest({
+			taskId: "task-1",
+			prompt: "",
+			baseRef: "main",
+			resumeFromTrash: false,
+		});
+		expect(parsed).not.toHaveProperty("priorAgentConversationResumption");
+		expect(parsed).not.toHaveProperty("resumeFromTrash");
 	});
 });

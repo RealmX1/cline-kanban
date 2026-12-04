@@ -4,6 +4,7 @@ import {
 	ASSERTED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY,
 	type AssertedInterWorkUnitReferenceRelationKind,
 	type AssertedReferenceRelationKindSpecificAttributes,
+	type AssertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaim,
 } from "../core/inter-work-unit-asserted-relation-kind-registry-contract";
 import {
 	type InterWorkUnitRelationAssertionLifecycleEventKind,
@@ -28,8 +29,19 @@ import {
 // dd2db 2.1 断言写入的纯规划助手：自然键、证据锚点、提议方策略身份、端点计划指纹、拒绝墓碑匹配、kind 属性与端点校验、
 // 双视角回显、族 4 事件草稿。编排（读投影、守卫读、CAS 提交、错误码）在 src/trpc/work-unit-relation-assertion-write-api.ts。
 
+// 与 task-creation-origin-imported-at-peer-instance-claim-event-recording.ts 的认领服务组件同名。
+const PEER_TASK_CLAIM_SERVICE_COMPONENT_NAME_OF_RELATION_IMPORT = "peer_task_claim_service";
+
 export type InterWorkUnitRelationAssertionProposer =
 	| { proposerKind: "runtime_task_indexing_support_unverified_reference" }
+	| {
+			// ad16b M9：认领服务把来源实例上已生效的断言随认领导入（矩阵 M29）。行动者是认领服务系统组件；
+			// 来源上的断言方若也认领到了本机，记作本机那张卡（关系仍由它「所写」，撤销与呈现按它判断）。
+			proposerKind: "peer_instance_claim_import";
+			importedFromSourceKanbanInstanceAtPeerTaskClaim: AssertedRelationImportedFromSourceKanbanInstanceAtPeerTaskClaim;
+			sourceAsserterWorkUnitClaimedToThisInstance: InterWorkUnitRelationWorkUnitReference | null;
+			importIdempotencyKey: string;
+	  }
 	| {
 			proposerKind: "acting_work_unit_via_kanban_cli";
 			actingWorkUnit: InterWorkUnitRelationWorkUnitReference;
@@ -47,6 +59,7 @@ const WEB_UI_USER_RELATION_PROPOSER_POLICY_IDENTITY_KEY = "kanban_web_ui_user_wi
 export function buildRelationProposerPolicyIdentityKey(proposer: InterWorkUnitRelationAssertionProposer): string {
 	if (proposer.proposerKind === "runtime_task_indexing_support_unverified_reference")
 		return "runtime_task_indexing_support_unverified_reference";
+	if (proposer.proposerKind === "peer_instance_claim_import") return "peer_instance_claim_import";
 	if (proposer.proposerKind === "web_ui_user_with_verified_page_load_nonce") {
 		return WEB_UI_USER_RELATION_PROPOSER_POLICY_IDENTITY_KEY;
 	}
@@ -179,7 +192,8 @@ export function findUserRejectionSuppressionTombstoneSuppressingAssertion(input:
 				tombstone.suppressionScope === "all_relation_proposers_except_web_ui_user_direct_assertions" ||
 				(tombstone.suppressionScope ===
 					"extraction_or_suggestion_origin_proposers_and_same_proposer_policy_identity_only" &&
-					input.proposer.proposerKind === "runtime_task_indexing_support_unverified_reference") ||
+					(input.proposer.proposerKind === "runtime_task_indexing_support_unverified_reference" ||
+						input.proposer.proposerKind === "peer_instance_claim_import")) ||
 				tombstone.suppressedRelationProposerPolicyIdentityKey === proposerPolicyIdentityKey;
 			const rejectedEvidenceAnchors = new Set(tombstone.rejectedEvidenceAnchors);
 			return (
@@ -207,7 +221,10 @@ export function validateAndCompleteAssertedReferenceRelationKindSpecificAttribut
 	},
 	verifiedProposerKind?: InterWorkUnitRelationAssertionProposer["proposerKind"],
 ): RelationAssertionWritePlanningValidationResult<AssertedReferenceRelationKindSpecificAttributes> {
-	const isVerifiedWebUiUser = verifiedProposerKind === "web_ui_user_with_verified_page_load_nonce";
+	// 认领导入的属性在来源实例上已经按那边的规则校验过（理由可能本来就空着，例如来源用户直接断言的）：只校验字段归属。
+	const isVerifiedWebUiUser =
+		verifiedProposerKind === "web_ui_user_with_verified_page_load_nonce" ||
+		verifiedProposerKind === "peer_instance_claim_import";
 	const registryEntry = ASSERTED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY[input.relationKind];
 	const attributes: AssertedReferenceRelationKindSpecificAttributes = {
 		...input.assertedRelationKindSpecificAttributes,
@@ -314,6 +331,11 @@ function resolveActorOfProposer(proposer: InterWorkUnitRelationAssertionProposer
 			kanbanActorKind: "kanban_runtime_system_component",
 			kanbanRuntimeSystemComponentName: "task_indexing_support_relation_triage",
 		};
+	if (proposer.proposerKind === "peer_instance_claim_import")
+		return {
+			kanbanActorKind: "kanban_runtime_system_component",
+			kanbanRuntimeSystemComponentName: PEER_TASK_CLAIM_SERVICE_COMPONENT_NAME_OF_RELATION_IMPORT,
+		};
 	return proposer.proposerKind === "web_ui_user_with_verified_page_load_nonce"
 		? { kanbanActorKind: "kanban_web_ui_user_gesture_with_verified_page_load_nonce" }
 		: proposer.resolvedActorWithEventEnvelopeContext.resolvedKanbanActor;
@@ -355,7 +377,12 @@ export function buildInterWorkUnitRelationAssertionLifecycleEventDraft(input: {
 		capturingKanbanRuntimeInstance: input.capturingKanbanRuntimeInstance,
 		invokingKanbanCliCodeVersion: context?.invokingKanbanCliCodeVersion ?? null,
 		occurredAtConversationTurnReference: null,
-		idempotencyKey: null,
+		// 认领导入只在创建事件上带幂等键：账本 worker 在 CAS 事务里先查它，重复导入（两端各自的认领都会触发）只记一次。
+		idempotencyKey:
+			input.proposer.proposerKind === "peer_instance_claim_import" &&
+			input.eventKind === "relation_affecting_confirmable_change_created_and_routed"
+				? input.proposer.importIdempotencyKey
+				: null,
 		...selectKanbanBoardCardForLedgerEventSubjectIndex(input.relationEndpoints),
 		eventPayload: {
 			...input.eventPayload,

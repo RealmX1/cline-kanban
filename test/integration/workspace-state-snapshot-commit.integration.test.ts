@@ -4,6 +4,7 @@ import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SessionSystemPromptSnapshot } from "../../src/core/agent-system-prompt-contract";
 import type {
 	RuntimeBoardData,
 	RuntimeTaskSessionSummary,
@@ -24,6 +25,7 @@ import {
 	loadWorkspaceContext,
 	loadWorkspaceState,
 	mutateWorkspaceState,
+	persistHandedToHarnessSystemPromptSnapshot,
 	persistHookReviewLifecycleApplicationInWorkspaceSnapshot,
 	persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId,
 	recoverWorkspaceStateSnapshotProjectionWithinLock,
@@ -135,6 +137,57 @@ afterEach(async () => {
 });
 
 describe("workspace 持久快照提交", { timeout: 120_000 }, () => {
+	it("启动提示词交付证据只更新同代摘要并保留其它已持久化的字段", async () => {
+		const initial = await saveInitialSnapshot();
+		const pendingSnapshot: SessionSystemPromptSnapshot = {
+			harness: "omp",
+			kanbanGuidance: "启动指导",
+			guidanceTemplate: "启动指导",
+			usesCustomGuidance: true,
+			extraAppend: null,
+			generatedGuidance: [],
+			base: { status: "unrecorded", source: null, text: null },
+			append: { status: "awaiting_user_prompt", source: "ACP 首条用户请求", text: "启动指导" },
+			replayNativeBase: null,
+		};
+		const persisted: RuntimeTaskSessionSummary = {
+			...session(10),
+			agentId: "omp",
+			agentNativeConversationSessionIdentity: null,
+			runtimeSessionIncarnationId: "startup-generation",
+			sessionSystemPromptSnapshot: pendingSnapshot,
+		};
+		const revision = await savePersistedWorkspaceSessionsById(
+			workspaceId,
+			{ [persisted.taskId]: persisted },
+			initial.revision,
+		);
+		const accepted: RuntimeTaskSessionSummary = {
+			...persisted,
+			updatedAt: 30,
+			sessionSystemPromptSnapshot: {
+				...pendingSnapshot,
+				append: { ...pendingSnapshot.append, status: "handed_to_harness" },
+			},
+		};
+		const before = await getWorkspaceStateSnapshotReadFingerprintById(workspaceId);
+		await persistHandedToHarnessSystemPromptSnapshot(workspaceId, {
+			...accepted,
+			runtimeSessionIncarnationId: "prior-generation",
+		});
+		expect(await getWorkspaceStateSnapshotReadFingerprintById(workspaceId)).toEqual(before);
+		await persistHandedToHarnessSystemPromptSnapshot(workspaceId, accepted);
+		const after = await loadPersistedWorkspaceStateById(workspaceId);
+		expect(after.revision).toBe(revision);
+		expect(after.sessions[persisted.taskId]).toMatchObject({
+			updatedAt: persisted.updatedAt,
+			sessionSystemPromptSnapshot: accepted.sessionSystemPromptSnapshot,
+		});
+		const persistedFingerprint = await getWorkspaceStateSnapshotReadFingerprintById(workspaceId);
+		await persistHandedToHarnessSystemPromptSnapshot(workspaceId, accepted);
+		expect(await getWorkspaceStateSnapshotReadFingerprintById(workspaceId)).toEqual(persistedFingerprint);
+	});
+
 	it("完成事件的领域投影与去重回执同一快照提交，投影恢复不重复应用", async () => {
 		const initial = await saveInitialSnapshot();
 		const receipt = {

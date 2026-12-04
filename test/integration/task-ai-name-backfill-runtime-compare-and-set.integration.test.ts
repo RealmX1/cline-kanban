@@ -80,10 +80,12 @@ async function seedCard(scope: RuntimeTrpcWorkspaceScope, card: RuntimeBoardCard
 			...state.board,
 			columns: state.board.columns.map((column) => ({
 				...column,
-				cards: column.id === "backlog" && card ? [card] : [],
+				cards: column.id === "in_progress" && card ? [card] : [],
 			})),
 		},
-		sessions: card ? { [card.id]: { ...createStartedSessionSummary(), taskId: card.id } } : {},
+		// 「启动在途」：卡已在 In Progress、会话已登记、进程还没起来（没有启动时间）。带启动时间的持久摘要
+		// 表示有过对话，start 会拒绝以 Initial Prompt 全新开局（731ea），那就不是本组要测的慢启动了。
+		sessions: card ? { [card.id]: { ...createStartedSessionSummary(), taskId: card.id, startedAt: null } } : {},
 	});
 }
 

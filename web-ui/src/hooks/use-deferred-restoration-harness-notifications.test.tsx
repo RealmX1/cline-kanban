@@ -6,6 +6,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { DeferredRestorationHarnessNotificationsSnapshot } from "@/runtime/deferred-restoration-harness-notifications-query";
 import type {
 	RuntimeDeferredRestorationHarnessNotification,
 	RuntimeReleaseDeferredRestorationHarnessNotificationsResponse,
@@ -101,8 +102,8 @@ describe("useDeferredRestorationHarnessNotifications 的切任务隔离", () => 
 	});
 
 	it("旧任务的列表请求在切卡之后落地时，不把旧任务的条数写进新任务", async () => {
-		const previousTaskFetch = createManuallySettledPromise<RuntimeDeferredRestorationHarnessNotification[]>();
-		const nextTaskFetch = createManuallySettledPromise<RuntimeDeferredRestorationHarnessNotification[]>();
+		const previousTaskFetch = createManuallySettledPromise<DeferredRestorationHarnessNotificationsSnapshot>();
+		const nextTaskFetch = createManuallySettledPromise<DeferredRestorationHarnessNotificationsSnapshot>();
 		fetchDeferredRestorationHarnessNotificationsMock
 			.mockReturnValueOnce(previousTaskFetch.promise)
 			.mockReturnValueOnce(nextTaskFetch.promise);
@@ -113,10 +114,13 @@ describe("useDeferredRestorationHarnessNotifications 的切任务隔离", () => 
 
 		// 新任务的响应先到位，随后旧任务那笔迟到的响应才落地——若它还能写状态，横幅就会对新任务报「2 条」。
 		await act(async () => {
-			nextTaskFetch.settle(nextTaskNotifications);
+			nextTaskFetch.settle({ notifications: nextTaskNotifications, overflowedNotificationCount: 0 });
 		});
 		await act(async () => {
-			previousTaskFetch.settle([createNotification("subagent-stop"), createNotification("notification")]);
+			previousTaskFetch.settle({
+				notifications: [createNotification("subagent-stop"), createNotification("notification")],
+				overflowedNotificationCount: 3,
+			});
 		});
 
 		expect(requireHookResult().deferredNotifications).toEqual(nextTaskNotifications);
@@ -124,13 +128,15 @@ describe("useDeferredRestorationHarnessNotifications 的切任务隔离", () => 
 
 	it("旧任务的列表请求先失败再落地时，不清掉新任务已经拉到的条目", async () => {
 		let rejectPreviousTaskFetch: (reason: unknown) => void = () => {};
-		const previousTaskFailure = new Promise<RuntimeDeferredRestorationHarnessNotification[]>((_resolve, reject) => {
+		const previousTaskFailure = new Promise<DeferredRestorationHarnessNotificationsSnapshot>((_resolve, reject) => {
 			rejectPreviousTaskFetch = reject;
 		});
 		const nextTaskNotifications = [createNotification("notification")];
 		fetchDeferredRestorationHarnessNotificationsMock
 			.mockReturnValueOnce(previousTaskFailure)
-			.mockReturnValueOnce(Promise.resolve(nextTaskNotifications));
+			.mockReturnValueOnce(
+				Promise.resolve({ notifications: nextTaskNotifications, overflowedNotificationCount: 0 }),
+			);
 
 		await renderHarnessForTask(PREVIOUS_TASK_ID);
 		await renderHarnessForTask(NEXT_TASK_ID);
@@ -144,7 +150,10 @@ describe("useDeferredRestorationHarnessNotifications 的切任务隔离", () => 
 	it("旧任务的放行失败在切卡之后落地时，不把失败信息挂到新任务的横幅上", async () => {
 		const previousTaskRelease =
 			createManuallySettledPromise<RuntimeReleaseDeferredRestorationHarnessNotificationsResponse>();
-		fetchDeferredRestorationHarnessNotificationsMock.mockResolvedValue([createNotification("notification")]);
+		fetchDeferredRestorationHarnessNotificationsMock.mockResolvedValue({
+			notifications: [createNotification("notification")],
+			overflowedNotificationCount: 0,
+		});
 		releaseDeferredRestorationHarnessNotificationsMock.mockReturnValueOnce(previousTaskRelease.promise);
 
 		await renderHarnessForTask(PREVIOUS_TASK_ID);
@@ -167,7 +176,10 @@ describe("useDeferredRestorationHarnessNotifications 的切任务隔离", () => 
 	});
 
 	it("放行按钮始终打给当前任务", async () => {
-		fetchDeferredRestorationHarnessNotificationsMock.mockResolvedValue([createNotification("notification")]);
+		fetchDeferredRestorationHarnessNotificationsMock.mockResolvedValue({
+			notifications: [createNotification("notification")],
+			overflowedNotificationCount: 0,
+		});
 		releaseDeferredRestorationHarnessNotificationsMock.mockResolvedValue({ ok: true, releasedNotificationCount: 1 });
 
 		await renderHarnessForTask(PREVIOUS_TASK_ID);

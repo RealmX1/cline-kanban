@@ -1,26 +1,23 @@
-import type { DropResult } from "@hello-pangea/dnd";
 import type { WebUiBoardMutationInitiator } from "@runtime-kanban-web-ui-page-load-request-origin-nonce";
 import {
 	isAgentConversationRecentlyEffectivelyActiveForContinuousColumnAutoflow,
 	isAwaitingUserReviewTurn,
-	isNeverStartedPlaceholderTaskSessionSummary,
 	isParkedAwaitingDispatchedBackgroundWork,
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
 	resolveLastAgentConversationUserHandoffObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
 	resolveMainTaskConversationSessionSummary,
 	resolveSessionFacets,
 } from "@runtime-session-activity";
-import { classifyTaskCardBoardColumnTransitionRequestedByUserGesture } from "@runtime-task-card-action-board-column-transitions";
 import type { TaskClosureRequest } from "@runtime-task-closure-contract";
 import type { Dispatch, SetStateAction } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import {
 	describePostDeployVerificationDoneEntryGateRejectionForHumans,
 	doesPostDeployVerificationDoneEntryGateRequireClosureReasonsForTask,
 	isMoveIntoDoneFailureMessageRejectedByPostDeployVerificationDoneEntryGate,
-	isWebUiBoardMutationInitiatorClientAutomation,
 	resolvePostDeployVerificationDoneEntryGateRejectionHandlingForMoveIntoDone,
 } from "@/components/post-deploy-verification/post-deploy-verification-done-entry-gate-precheck";
 import type { TaskPinboardPinReasonDialogRequest } from "@/components/task-pinboard-pin-reason-dialog";
@@ -29,7 +26,6 @@ import {
 	type PostDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone,
 	usePostDeployVerificationDoneEntryClosureDialogForBoardMovesIntoDone,
 } from "@/hooks/use-post-deploy-verification-done-entry-closure-dialog-for-board-moves-into-done";
-import { useProgrammaticCardMoves } from "@/hooks/use-programmatic-card-moves";
 import { useReviewAutoActions } from "@/hooks/use-review-auto-actions";
 import {
 	type TaskCommentBeforeMoveIntoDoneController,
@@ -42,15 +38,9 @@ import type {
 	RuntimeTaskSessionSummary,
 	RuntimeTaskWorkspaceInfoResponse,
 } from "@/runtime/types";
-import {
-	disableTaskAutoReview,
-	findCardSelection,
-	getTaskColumnId,
-	moveTaskToColumn,
-	placeTaskCardIntoBoardColumnAtIndexByTaskId,
-	resolveTaskCardDropFromDragResultByTaskId,
-} from "@/state/board-state";
+import { disableTaskAutoReview, findCardSelection, getTaskColumnId, moveTaskToColumn } from "@/state/board-state";
 import { waitForNewTaskCardPersistedByRuntimeBeforeAgentSessionStart } from "@/state/new-backlog-task-cards-awaiting-runtime-persistence-before-agent-session-start";
+import { isTaskCardDisplayedOutsideItsStage } from "@/state/task-board-display-groups";
 import {
 	moveTaskCardBetweenNonTrashColumnsThroughRuntime,
 	moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktreeThroughRuntime,
@@ -62,10 +52,7 @@ import {
 	startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime,
 	updateTaskCardFieldValuesThroughRuntime,
 } from "@/state/task-card-action-commands-for-any-workspace";
-import {
-	recordWebUiBoardMutationInitiatorForTaskCardAspect,
-	withWebUiBoardMutationInitiatorRecordedForChangedTaskCards,
-} from "@/state/web-ui-board-mutation-initiator-records-pending-until-successful-save-state";
+import { recordWebUiBoardMutationInitiatorForTaskCardAspect } from "@/state/web-ui-board-mutation-initiator-records-pending-until-successful-save-state";
 import { hasPendingTaskCardCommandBoardOverlayEntryForTaskCard } from "@/stores/pending-task-card-command-board-overlay-store";
 import { beginTaskAgentSessionStartRequestInFlight } from "@/stores/task-agent-session-start-request-in-flight-store";
 import { readTaskCardActionCommandKindInFlight } from "@/stores/task-card-action-commands-in-flight-store";
@@ -77,15 +64,13 @@ import type {
 	TaskCardMoveIntoDoneRequestHandler,
 	TaskCommentToAppendWhenMovingIntoDone,
 } from "@/types/task-card-move-into-done-request";
-import {
-	getNextDetailTaskIdAfterTrashMove,
-	getNextReviewTaskIdAfterReviewTaskMovesToValidation,
-} from "@/utils/detail-view-task-order";
+import { getNextDetailTaskIdAfterTrashMove } from "@/utils/detail-view-task-order";
 import {
 	getBrowserNotificationPermission,
 	hasPromptedForBrowserNotificationPermission,
 	requestBrowserNotificationPermission,
 } from "@/utils/notification-permission";
+import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 
 interface TaskGitActionLoadingStateLike {
 	commitSource: string | null;
@@ -97,11 +82,6 @@ interface SelectedBoardCard {
 	column: {
 		id: BoardColumnId;
 	};
-}
-
-interface PendingProgrammaticStartMoveCompletion {
-	resolve: (started: boolean) => void;
-	timeoutId: number;
 }
 
 // requestMoveTaskToTrash 撞上浏览器侧在途闸（同卡另有卡片动作命令在途）时抛出：这类失败没有弹过提示、且稍后可重试，
@@ -117,7 +97,6 @@ interface UseBoardInteractionsInput {
 	selectedTaskId: string | null;
 	currentProjectId: string | null;
 	setSelectedTaskId: Dispatch<SetStateAction<string | null>>;
-	setIsClearTrashDialogOpen: Dispatch<SetStateAction<boolean>>;
 	setIsGitHistoryOpen: Dispatch<SetStateAction<boolean>>;
 	fetchTaskWorkspaceInfo: (task: BoardCard) => Promise<RuntimeTaskWorkspaceInfoResponse | null>;
 	sendTaskSessionInput: UseTaskSessionsResult["sendTaskSessionInput"];
@@ -125,8 +104,8 @@ interface UseBoardInteractionsInput {
 	readyForReviewNotificationsEnabled: boolean;
 	taskGitActionLoadingByTaskId: Record<string, TaskGitActionLoadingStateLike>;
 	runAutoReviewGitAction: (taskId: string, action: TaskGitAction) => Promise<boolean>;
-	// All projects Focus View 的分组导航：操作前捕获，成功后调用；null 才回退到普通 Review 列顺序。
-	captureCacheWarmTaskFocusNavigationAfterValidationMove?: (taskId: string) => (() => void) | null;
+	// 统一任务视图的「移入 Validation 后跳到同分区邻项」：操作前捕获，成功后调用；null = 不跳。
+	captureSameSectionNeighborFocusNavigationAfterValidationMove?: (taskId: string) => (() => void) | null;
 	// Post-Deploy Verification「结案」门禁的客户端预检数据：当前项目的活跃部署组（App 持有的唯一
 	// usePostDeployVerification 实例）。缺省 = 不预检，全靠服务端拒绝后的兜底。
 	postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck?: RuntimePostDeployVerificationDeploymentGroup | null;
@@ -141,11 +120,8 @@ export interface PostDeployVerificationMoveIntoDoneCompletionResult {
 }
 
 export interface UseBoardInteractionsResult {
-	handleProgrammaticCardMoveReady: ReturnType<typeof useProgrammaticCardMoves>["handleProgrammaticCardMoveReady"];
-	handleDragEnd: (result: DropResult, options?: { selectDroppedTask?: boolean }) => void;
 	handleStartTask: (taskId: string) => void;
 	handleStartAllBacklogTasks: (taskIds?: string[]) => void;
-	handleDetailTaskDragEnd: (result: DropResult) => void;
 	handleCardSelect: (taskId: string) => void;
 	handleMoveToTrash: () => void;
 	handleMoveReviewCardToTrash: TaskCardMoveIntoDoneRequestHandler;
@@ -191,12 +167,9 @@ export interface UseBoardInteractionsResult {
 	handleUnpinTaskFromTaskPinboard: (taskId: string) => void;
 	handleSetTaskShelvingState: (taskId: string, isShelved: boolean) => void;
 	taskPinboardPinReasonRequest: TaskPinboardPinReasonDialogRequest | null;
-	handleOpenClearTrash: () => void;
-	handleConfirmClearTrash: () => void;
 	handleAddReviewComments: (taskId: string, text: string) => Promise<void>;
 	handleSendReviewComments: (taskId: string, text: string) => Promise<void>;
 	moveToTrashLoadingById: Record<string, boolean>;
-	trashTaskCount: number;
 }
 
 export function useBoardInteractions({
@@ -208,7 +181,6 @@ export function useBoardInteractions({
 	selectedTaskId,
 	currentProjectId,
 	setSelectedTaskId,
-	setIsClearTrashDialogOpen,
 	setIsGitHistoryOpen,
 	fetchTaskWorkspaceInfo,
 	sendTaskSessionInput,
@@ -216,7 +188,7 @@ export function useBoardInteractions({
 	readyForReviewNotificationsEnabled,
 	taskGitActionLoadingByTaskId,
 	runAutoReviewGitAction,
-	captureCacheWarmTaskFocusNavigationAfterValidationMove,
+	captureSameSectionNeighborFocusNavigationAfterValidationMove,
 	postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck = null,
 	refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection,
 }: UseBoardInteractionsInput): UseBoardInteractionsResult {
@@ -226,7 +198,7 @@ export function useBoardInteractions({
 		board,
 		sessions,
 		selectedTaskId,
-		captureCacheWarmTaskFocusNavigationAfterValidationMove,
+		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 		postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck,
 		refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection,
 	});
@@ -234,7 +206,7 @@ export function useBoardInteractions({
 		board,
 		sessions,
 		selectedTaskId,
-		captureCacheWarmTaskFocusNavigationAfterValidationMove,
+		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 		postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck,
 		refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection,
 	};
@@ -261,9 +233,6 @@ export function useBoardInteractions({
 	const previousAutoFlowBoardRef = useRef<BoardData | null>(null);
 	const notificationPermissionPromptInFlightRef = useRef(false);
 	const moveToTrashLoadingByIdRef = useRef<Record<string, true>>({});
-	const pendingProgrammaticStartMoveCompletionByTaskIdRef = useRef<
-		Record<string, PendingProgrammaticStartMoveCompletion>
-	>({});
 	const [moveToTrashLoadingById, setMoveToTrashLoadingById] = useState<Record<string, boolean>>({});
 	// 「移至 Review」按钮的 per-task in-flight 态（端点 await 期间显 Spinner）。
 	const [moveToReviewLoadingById, setMoveToReviewLoadingById] = useState<Record<string, boolean>>({});
@@ -289,40 +258,6 @@ export function useBoardInteractions({
 	// 靠 isEditingExistingPin 区分按钮文案与「确认时是否要写入置顶时间」。
 	const [taskPinboardPinReasonRequest, setTaskPinboardPinReasonRequest] =
 		useState<TaskPinboardPinReasonDialogRequest | null>(null);
-	const {
-		handleProgrammaticCardMoveReady,
-		setRequestMoveTaskToTrashHandler,
-		tryProgrammaticCardMove,
-		consumeProgrammaticCardMove,
-		resolvePendingProgrammaticTrashMove,
-		resetProgrammaticCardMoves,
-		requestMoveTaskToTrashWithAnimation,
-		programmaticCardMoveCycle,
-	} = useProgrammaticCardMoves();
-
-	const resolvePendingProgrammaticStartMove = useCallback((taskId: string, started: boolean) => {
-		const pending = pendingProgrammaticStartMoveCompletionByTaskIdRef.current[taskId];
-		if (!pending) {
-			return;
-		}
-		window.clearTimeout(pending.timeoutId);
-		delete pendingProgrammaticStartMoveCompletionByTaskIdRef.current[taskId];
-		pending.resolve(started);
-	}, []);
-
-	const moveFocusedReviewTaskToNextReviewTaskAfterValidationMove = useCallback(
-		(boardBeforeReviewToValidationMove: BoardData, movedTaskId: string) => {
-			const nextReviewTaskId = getNextReviewTaskIdAfterReviewTaskMovesToValidation(
-				boardBeforeReviewToValidationMove,
-				movedTaskId,
-			);
-			setSelectedTaskId((currentSelectedTaskId) =>
-				currentSelectedTaskId === movedTaskId ? (nextReviewTaskId ?? currentSelectedTaskId) : currentSelectedTaskId,
-			);
-		},
-		[setSelectedTaskId],
-	);
-
 	const setTaskMoveToTrashLoading = useCallback((taskId: string, isLoading: boolean) => {
 		if (isLoading) {
 			moveToTrashLoadingByIdRef.current[taskId] = true;
@@ -383,12 +318,6 @@ export function useBoardInteractions({
 		},
 		[sendTaskChatMessage],
 	);
-
-	const trashTaskIds = useMemo(() => {
-		const trashColumn = board.columns.find((column) => column.id === "trash");
-		return trashColumn ? trashColumn.cards.map((card) => card.id) : [];
-	}, [board.columns]);
-	const trashTaskCount = trashTaskIds.length;
 
 	const maybeRequestNotificationPermissionForTaskStart = useCallback(() => {
 		const shouldPromptForNotificationPermission =
@@ -473,7 +402,8 @@ export function useBoardInteractions({
 				if (
 					response.agentSessionStartOutcome === "backlog_task_start_readiness_review_pending" ||
 					response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
-					response.agentSessionStartOutcome === "agent_session_start_failed"
+					response.agentSessionStartOutcome === "agent_session_start_failed" ||
+					response.agentSessionStartOutcome === "agent_session_has_prior_conversation_so_fresh_start_was_refused"
 				) {
 					// 卡片按服务端规则留在 In Progress，会话状态与错误保持可见。
 					notifyError(response.agentSessionStartFailureMessage ?? "Could not start task session.");
@@ -501,8 +431,8 @@ export function useBoardInteractions({
 		[startTaskCardAgentSessionInCurrentProject],
 	);
 
-	// 下方 level-triggered 列自动流转（会话 facet 驱动）在 updater 里逐卡决定移列；直接落列的分支在这里登记发起方，
-	// 走动画的分支把发起方放进在途移动，由 handleDragEnd 落地时登记。登记是幂等的「按卡覆盖」，updater 重放无害。
+	// 下方 level-triggered 列自动流转（会话 facet 驱动）在 updater 里逐卡决定移列，并在这里登记发起方。登记是幂等的
+	// 「按卡覆盖」，updater 重放无害。
 	const recordSessionFacetDrivenColumnAutoflowInitiator = useCallback((taskId: string) => {
 		recordWebUiBoardMutationInitiatorForTaskCardAspect({
 			taskId,
@@ -553,7 +483,12 @@ export function useBoardInteractions({
 				const taskCardUpdatedAtMs = taskCard?.updatedAt;
 				const facets = resolveSessionFacets(summary);
 				// 会话中断只改变会话状态，不能代替显式结案；保留原列和原工作树以便续跑。
-				if (taskCard?.taskShelvingState?.isShelved || facets.liveness === "interrupted") continue;
+				if (
+					(taskCard && isTaskCardDisplayedOutsideItsStage(taskCard)) ||
+					(taskCard && isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(taskCard)) ||
+					facets.liveness === "interrupted"
+				)
+					continue;
 				if (
 					taskCard?.taskShelvingState &&
 					Math.max(
@@ -576,15 +511,6 @@ export function useBoardInteractions({
 					}
 				}
 				if (isAwaitingUserReviewTurn(facets) && columnId === "in_progress") {
-					const programmaticMoveAttempt = tryProgrammaticCardMove(taskId, columnId, "review", {
-						boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
-					});
-					if (programmaticMoveAttempt === "started" || programmaticMoveAttempt === "blocked") {
-						// B5：本帧未落直接移列（动画接管 / 被在途移动阻塞）的 task 不得记录为已见，
-						// 否则引用短路会吃掉下一 tick 的重试（短路前由 updatedAt guard 放行每 tick 重估）。
-						deferredRetryTaskIds.add(taskId);
-						continue;
-					}
 					const moved = moveTaskToColumn(nextBoard, taskId, "review", { insertAtTop: true });
 					if (moved.moved) {
 						recordSessionFacetDrivenColumnAutoflowInitiator(taskId);
@@ -615,15 +541,6 @@ export function useBoardInteractions({
 							taskCardUpdatedAtMs,
 						));
 				if (shouldBounceRunningToInProgress && (columnId === "review" || columnId === "validation")) {
-					const programmaticMoveAttempt = tryProgrammaticCardMove(taskId, columnId, "in_progress", {
-						skipKickoff: true,
-						boardMutationInitiator: "web_ui_client_automation_session_facet_driven_column_autoflow",
-					});
-					if (programmaticMoveAttempt === "started" || programmaticMoveAttempt === "blocked") {
-						// B5：同 Review 落位分支——动画接管 / 被阻塞的 task 不记录为已见，保留下一 tick 重试。
-						deferredRetryTaskIds.add(taskId);
-						continue;
-					}
 					const moved = moveTaskToColumn(nextBoard, taskId, "in_progress", { insertAtTop: true });
 					if (moved.moved) {
 						recordSessionFacetDrivenColumnAutoflowInitiator(taskId);
@@ -644,11 +561,11 @@ export function useBoardInteractions({
 			previousAutoFlowBoardRef.current = nextBoard;
 			return nextBoard;
 		});
-	}, [currentProjectId, programmaticCardMoveCycle, sessions, setBoard, setSelectedTaskId, tryProgrammaticCardMove]);
+	}, [currentProjectId, sessions, setBoard]);
 
 	// 结案 走 taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree：服务端移列、停 agent 会话与
 	// 详情 shell 终端、删 worktree。浏览器只叠 overlay、把焦点挪到下一张卡。失败时抛错，让可 await 的调用方（PDV 完成）
-	// 拿到失败；动画路径的完成 Promise 照旧不传播失败（与改动前一致）。
+	// 拿到失败。
 	// 服务端以 Post-Deploy Verification 门禁拒绝（PRECONDITION_FAILED，客户端预检数据过期时才会发生）时不弹通用错误，
 	// 按 resolvePostDeployVerificationDoneEntryGateRejectionHandlingForMoveIntoDone 分流：用户手势 → 打开原因对话框；
 	// 浏览器端自动化 → 只提示一次；已带原因 / PDV 面板完成流 → 原样抛给调用方处理。
@@ -657,10 +574,8 @@ export function useBoardInteractions({
 			taskId: string,
 			_fromColumnId: BoardColumnId,
 			options?: {
-				optimisticMoveApplied?: boolean;
 				skipWorkingChangeWarning?: boolean;
 				boardMutationInitiator?: WebUiBoardMutationInitiator;
-				insertAtIndexWithinDoneBoardColumn?: number;
 				postDeployVerificationDoneEntryClosure?: RuntimePostDeployVerificationDoneEntryClosureRequest;
 				taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
 			},
@@ -680,9 +595,6 @@ export function useBoardInteractions({
 					? { taskCommentToAppendWhenMovingIntoDone: options.taskCommentToAppendWhenMovingIntoDone }
 					: {}),
 				currentProjectBoardForOptimisticOverlay: board,
-				...(options?.insertAtIndexWithinDoneBoardColumn !== undefined
-					? { insertAtIndexWithinDoneBoardColumn: options.insertAtIndexWithinDoneBoardColumn }
-					: {}),
 				...(options?.boardMutationInitiator ? { boardMutationInitiator: options.boardMutationInitiator } : {}),
 				...(options?.postDeployVerificationDoneEntryClosure
 					? { postDeployVerificationDoneEntryClosure: options.postDeployVerificationDoneEntryClosure }
@@ -707,7 +619,6 @@ export function useBoardInteractions({
 							boardSnapshotAtOpening: board,
 							taskCommentToAppendWhenMovingIntoDone: options?.taskCommentToAppendWhenMovingIntoDone,
 							taskId,
-							insertAtIndexWithinDoneBoardColumn: options?.insertAtIndexWithinDoneBoardColumn,
 							runtimeRejectedMoveIntoDoneForMissingClosureReasons: true,
 						});
 						break;
@@ -752,13 +663,9 @@ export function useBoardInteractions({
 		],
 	);
 
-	useEffect(() => {
-		setRequestMoveTaskToTrashHandler(requestMoveTaskToTrash);
-	}, [requestMoveTaskToTrash, setRequestMoveTaskToTrashHandler]);
-
-	// 自动 review 完成后的自动结案：受 PDV 门禁（有未勾项）的卡不发起（连动画都不放），只提示一次；
+	// 自动 review 完成后的自动结案：受 PDV 门禁（有未勾项）的卡不发起，只提示一次；
 	// 自动 review 每次只尝试一次（见 use-review-auto-actions 的在途登记），因此不会重试刷屏。
-	const requestMoveTaskToTrashWithAnimationSkippingPostDeployVerificationGatedTaskCards = useCallback(
+	const requestMoveTaskToTrashSkippingPostDeployVerificationGatedTaskCards = useCallback(
 		async (
 			taskId: string,
 			fromColumnId: BoardColumnId,
@@ -774,9 +681,9 @@ export function useBoardInteractions({
 				showOneTimeNoticeForAutomationSkippingPostDeployVerificationGatedTaskCard(taskId);
 				return;
 			}
-			await requestMoveTaskToTrashWithAnimation(taskId, fromColumnId, options);
+			await requestMoveTaskToTrash(taskId, fromColumnId, options);
 		},
-		[requestMoveTaskToTrashWithAnimation, showOneTimeNoticeForAutomationSkippingPostDeployVerificationGatedTaskCard],
+		[requestMoveTaskToTrash, showOneTimeNoticeForAutomationSkippingPostDeployVerificationGatedTaskCard],
 	);
 
 	useReviewAutoActions({
@@ -784,7 +691,7 @@ export function useBoardInteractions({
 		sessions,
 		taskGitActionLoadingByTaskId,
 		runAutoReviewGitAction,
-		requestMoveTaskToTrash: requestMoveTaskToTrashWithAnimationSkippingPostDeployVerificationGatedTaskCards,
+		requestMoveTaskToTrash: requestMoveTaskToTrashSkippingPostDeployVerificationGatedTaskCards,
 		resetKey: currentProjectId,
 	});
 
@@ -829,11 +736,6 @@ export function useBoardInteractions({
 		[currentProjectId],
 	);
 
-	// 拖放落地（含程序化移动的动画落地）。落点按 taskId 解出（见 resolveTaskCardDropFromDragResultByTaskId）。
-	//   - 跨列且由用户手势 / PDV / auto-review 发起：按 core 的移列分类映射到对应 taskCardAction 命令，浏览器只叠
-	//     overlay，不改会被保存的 board；
-	//   - 浏览器端列自动流转（会话 facet 驱动）与列内重排：仍在浏览器改 board、整板保存。
-	//     会话中断保留原列，不发起结案或清理。
 	const handleSetTaskShelvingState = useCallback(
 		(taskId: string, isShelved: boolean) => {
 			if (!currentProjectId) return;
@@ -854,217 +756,6 @@ export function useBoardInteractions({
 		[currentProjectId],
 	);
 
-	const handleDragEnd = useCallback(
-		(result: DropResult, options?: { selectDroppedTask?: boolean }) => {
-			const { board } = latestBoardInteractionStateRef.current;
-			if (options?.selectDroppedTask && result.type.startsWith("CARD") && result.destination) {
-				setSelectedTaskId(result.draggableId);
-			}
-			const { behavior: programmaticMoveBehavior, programmaticCardMoveInFlight } = consumeProgrammaticCardMove(
-				result.draggableId,
-			);
-			const drop = resolveTaskCardDropFromDragResultByTaskId(board, result, { programmaticCardMoveInFlight });
-			// 没有在途程序化移动 = 用户真拖拽；程序化移动（动画）落地时用发起入口随行为一起带来的发起方，没带就登记 null。
-			const boardMutationInitiatorForThisDrop: WebUiBoardMutationInitiator | null =
-				programmaticCardMoveInFlight || programmaticMoveBehavior
-					? (programmaticMoveBehavior?.boardMutationInitiator ?? null)
-					: "web_ui_user_gesture";
-			// 这张卡已有命令在途（或已结算正等广播回灌）：本次拖放作废，别让 board 与在途命令打架。
-			const isTaskCardAwaitingTaskCardActionCommand =
-				currentProjectId !== null &&
-				(readTaskCardActionCommandKindInFlight(currentProjectId, result.draggableId) !== null ||
-					hasPendingTaskCardCommandBoardOverlayEntryForTaskCard(currentProjectId, result.draggableId));
-			if (drop.taskCardDropKind === "no_effective_task_card_drop" || isTaskCardAwaitingTaskCardActionCommand) {
-				resolvePendingProgrammaticStartMove(result.draggableId, false);
-				resolvePendingProgrammaticTrashMove(result.draggableId);
-				return;
-			}
-
-			if (drop.taskCardDropKind === "task_card_shelving_state_changed") {
-				handleSetTaskShelvingState(drop.taskId, drop.isShelved);
-				return;
-			}
-
-			const placeTaskCardInBrowserBoard = (destinationColumnId: BoardColumnId) => {
-				setBoard(
-					withWebUiBoardMutationInitiatorRecordedForChangedTaskCards(
-						boardMutationInitiatorForThisDrop,
-						(currentBoard) => {
-							const placed = placeTaskCardIntoBoardColumnAtIndexByTaskId(
-								currentBoard,
-								drop.taskId,
-								destinationColumnId,
-								drop.destinationIndex,
-							);
-							return placed.placed ? placed.board : currentBoard;
-						},
-					),
-				);
-			};
-
-			if (drop.taskCardDropKind === "task_card_reordered_within_board_column") {
-				placeTaskCardInBrowserBoard(drop.boardColumnId);
-				resolvePendingProgrammaticStartMove(drop.taskId, false);
-				return;
-			}
-
-			const columnTransitionClassification = classifyTaskCardBoardColumnTransitionRequestedByUserGesture(
-				drop.fromColumnId,
-				drop.toColumnId,
-			);
-			// 只对在途程序化移动放行的跨列（in_progress ⇄ review、validation → in_progress）都是浏览器端列自动流转，
-			// 不论入口带没带发起方，都留在浏览器（发起方照实登记，没带就是 null）。
-			const isBrowserColumnAutoflowMove =
-				boardMutationInitiatorForThisDrop === "web_ui_client_automation_session_facet_driven_column_autoflow" ||
-				columnTransitionClassification === "board_column_transition_handing_agent_turn_to_user" ||
-				columnTransitionClassification === "board_column_transition_not_allowed_as_user_gesture";
-			if (isBrowserColumnAutoflowMove) {
-				placeTaskCardInBrowserBoard(drop.toColumnId);
-				resolvePendingProgrammaticStartMove(drop.taskId, false);
-				resolvePendingProgrammaticTrashMove(drop.taskId);
-				return;
-			}
-
-			const boardMutationInitiatorForCommand = boardMutationInitiatorForThisDrop ?? undefined;
-			switch (columnTransitionClassification) {
-				case "board_column_transition_into_done_stopping_sessions_and_deleting_worktree": {
-					if (
-						boardMutationInitiatorForCommand === "web_ui_user_gesture" &&
-						!programmaticCardMoveInFlight &&
-						currentProjectId
-					) {
-						const card = findCardSelection(board, drop.taskId)?.card;
-						if (card) openTaskCommentBeforeMoveIntoDone(currentProjectId, card, drop.destinationIndex);
-						resolvePendingProgrammaticTrashMove(drop.taskId);
-						return;
-					}
-					// Post-Deploy Verification 门禁预检：有未勾项的卡先核对，再决定是否填写原因。board 没被改过（只有命令才叠 overlay），
-					// 卡片自然弹回原列；用户手势打开核对与结案流程（记住落点），浏览器端自动化只提示一次。
-					if (
-						doesPostDeployVerificationDoneEntryGateRequireClosureReasonsForTask(
-							latestBoardInteractionStateRef.current
-								.postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck,
-							drop.taskId,
-						)
-					) {
-						if (isWebUiBoardMutationInitiatorClientAutomation(boardMutationInitiatorForCommand)) {
-							showOneTimeNoticeForAutomationSkippingPostDeployVerificationGatedTaskCard(drop.taskId);
-						} else {
-							openPostDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone({
-								workspaceIdAtOpening: currentProjectId,
-								boardSnapshotAtOpening: board,
-								taskId: drop.taskId,
-								insertAtIndexWithinDoneBoardColumn: drop.destinationIndex,
-								runtimeRejectedMoveIntoDoneForMissingClosureReasons: false,
-							});
-						}
-						resolvePendingProgrammaticTrashMove(drop.taskId);
-						return;
-					}
-					void requestMoveTaskToTrash(drop.taskId, drop.fromColumnId, {
-						optimisticMoveApplied: true,
-						skipWorkingChangeWarning: programmaticMoveBehavior?.skipWorkingChangeWarning,
-						boardMutationInitiator: boardMutationInitiatorForCommand,
-						insertAtIndexWithinDoneBoardColumn: drop.destinationIndex,
-					})
-						.catch(() => {
-							// 失败已在 requestMoveTaskToTrash 里提示。
-						})
-						.finally(() => {
-							resolvePendingProgrammaticTrashMove(drop.taskId);
-						});
-					return;
-				}
-				case "board_column_transition_restoring_from_done_resuming_agent_session":
-					void restoreTaskCardFromDoneInCurrentProject(drop.taskId, {
-						insertAtIndexWithinReviewBoardColumn: drop.destinationIndex,
-					});
-					return;
-				case "board_column_transition_starting_agent_session": {
-					const card = findCardSelection(board, drop.taskId)?.card;
-					if (!card || programmaticMoveBehavior?.skipKickoff) {
-						resolvePendingProgrammaticStartMove(drop.taskId, false);
-						return;
-					}
-					maybeRequestNotificationPermissionForTaskStart();
-					void startTaskCardAgentSessionInCurrentProject(card, {
-						insertAtIndexWithinInProgressBoardColumn: drop.destinationIndex,
-						...(boardMutationInitiatorForCommand
-							? { boardMutationInitiator: boardMutationInitiatorForCommand }
-							: {}),
-					})
-						.then((started) => {
-							resolvePendingProgrammaticStartMove(drop.taskId, started);
-						})
-						.catch(() => {
-							resolvePendingProgrammaticStartMove(drop.taskId, false);
-						});
-					return;
-				}
-				case "board_column_transition_without_session_side_effects": {
-					if (!currentProjectId) {
-						return;
-					}
-					const completeCacheWarmFocusNavigation =
-						drop.fromColumnId === "review" && drop.toColumnId === "validation"
-							? latestBoardInteractionStateRef.current.captureCacheWarmTaskFocusNavigationAfterValidationMove?.(
-									drop.taskId,
-								)
-							: null;
-					if (
-						drop.fromColumnId === "review" &&
-						drop.toColumnId === "validation" &&
-						!completeCacheWarmFocusNavigation
-					) {
-						moveFocusedReviewTaskToNextReviewTaskAfterValidationMove(board, drop.taskId);
-					}
-					void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
-						workspaceId: currentProjectId,
-						taskId: drop.taskId,
-						targetBoardColumnId: drop.toColumnId,
-						insertAtIndexWithinTargetBoardColumn: drop.destinationIndex,
-						currentProjectBoardForOptimisticOverlay: board,
-						...(boardMutationInitiatorForCommand
-							? { boardMutationInitiator: boardMutationInitiatorForCommand }
-							: {}),
-					}).then((commandResult) => {
-						if (
-							commandResult.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime" &&
-							commandResult.response.taskCardSnapshotAfterAction.boardColumnIdContainingTaskCard === "validation"
-						) {
-							completeCacheWarmFocusNavigation?.();
-						}
-						if (commandResult.taskCardActionCommandExecutionOutcome === "command_failed") {
-							notifyError(`Could not move the task: ${commandResult.commandFailureMessage}`);
-						}
-					});
-					return;
-				}
-				default:
-					// 只对浏览器端自动流转放行的移动已在上面的自动流转分支处理。
-					resolvePendingProgrammaticStartMove(drop.taskId, false);
-					return;
-			}
-		},
-		[
-			openTaskCommentBeforeMoveIntoDone,
-			consumeProgrammaticCardMove,
-			handleSetTaskShelvingState,
-			currentProjectId,
-			maybeRequestNotificationPermissionForTaskStart,
-			openPostDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone,
-			requestMoveTaskToTrash,
-			restoreTaskCardFromDoneInCurrentProject,
-			resolvePendingProgrammaticStartMove,
-			resolvePendingProgrammaticTrashMove,
-			moveFocusedReviewTaskToNextReviewTaskAfterValidationMove,
-			setBoard,
-			setSelectedTaskId,
-			showOneTimeNoticeForAutomationSkippingPostDeployVerificationGatedTaskCard,
-			startTaskCardAgentSessionInCurrentProject,
-		],
-	);
-
 	const handleStartTask = useCallback(
 		(taskId: string) => {
 			const { board, sessions } = latestBoardInteractionStateRef.current;
@@ -1080,14 +771,13 @@ export function useBoardInteractions({
 			// 这里刻意只拦「确有启动记录」而不要求「从没启动过」的正面证据：启动史说不清时，详情面板把「启动」
 			// 与「续跑」都摆给人选，人选了启动就走到这里，再要求正面证据会让那个按钮点了没反应。看板 Retry 不是
 			// 人在知情下的选择，所以它在 task-card-body 里另要求正面证据（resolveTaskAgentSessionLaunchHistoryEvidence）。
-			const existingSessionSummary = resolveMainTaskConversationSessionSummary(selection.card, sessions);
-			const isExistingSessionSummaryPlaceholderOfNeverLaunchedTask =
-				existingSessionSummary != null &&
-				isNeverStartedPlaceholderTaskSessionSummary(existingSessionSummary) &&
-				selection.card.mostRecentlyLaunchedAgentSessionAgentId == null;
+			// 判据与服务端 start procedure 共用（isTaskCardMainSessionNeverSuccessfullyLaunched）。
 			if (
 				selection.column.id === "in_progress" &&
-				(existingSessionSummary == null || isExistingSessionSummaryPlaceholderOfNeverLaunchedTask)
+				isTaskCardMainSessionNeverSuccessfullyLaunched(
+					selection.card,
+					resolveMainTaskConversationSessionSummary(selection.card, sessions),
+				)
 			) {
 				maybeRequestNotificationPermissionForTaskStart();
 				void startTaskCardAgentSessionInCurrentProject(selection.card);
@@ -1113,7 +803,11 @@ export function useBoardInteractions({
 				taskIds ??
 				board.columns
 					.find((column) => column.id === "backlog")
-					?.cards.filter((card) => !card.taskShelvingState?.isShelved)
+					?.cards.filter(
+						(card) =>
+							!isTaskCardDisplayedOutsideItsStage(card) &&
+							!isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(card),
+					)
 					.map((card) => card.id) ??
 				[];
 			if (requestedTaskIds.length === 0) {
@@ -1127,7 +821,12 @@ export function useBoardInteractions({
 					continue;
 				}
 				const selection = findCardSelection(board, taskId);
-				if (!selection || selection.column.id !== "backlog" || selection.card.taskShelvingState?.isShelved) {
+				if (
+					!selection ||
+					selection.column.id !== "backlog" ||
+					isTaskCardDisplayedOutsideItsStage(selection.card) ||
+					isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer(selection.card)
+				) {
 					continue;
 				}
 				pendingStarts.push(selection.card);
@@ -1143,13 +842,6 @@ export function useBoardInteractions({
 			}
 		},
 		[maybeRequestNotificationPermissionForTaskStart, startTaskCardAgentSessionInCurrentProject],
-	);
-
-	const handleDetailTaskDragEnd = useCallback(
-		(result: DropResult) => {
-			handleDragEnd(result);
-		},
-		[handleDragEnd],
 	);
 
 	const handleCardSelect = useCallback(
@@ -1180,8 +872,6 @@ export function useBoardInteractions({
 			if (taskCommentToAppendWhenMovingIntoDone) {
 				void requestMoveTaskToTrash(taskId, fromColumnId, {
 					boardMutationInitiator: "web_ui_user_gesture",
-					insertAtIndexWithinDoneBoardColumn:
-						taskCommentToAppendWhenMovingIntoDone.insertAtIndexWithinDoneBoardColumn,
 					taskCommentToAppendWhenMovingIntoDone,
 				})
 					.then(() =>
@@ -1202,7 +892,7 @@ export function useBoardInteractions({
 					.finally(() => setTaskMoveToTrashLoading(taskId, false));
 				return;
 			}
-			void requestMoveTaskToTrashWithAnimation(taskId, fromColumnId, {
+			void requestMoveTaskToTrash(taskId, fromColumnId, {
 				boardMutationInitiator: "web_ui_user_gesture",
 			})
 				.catch(() => {
@@ -1213,7 +903,6 @@ export function useBoardInteractions({
 				});
 		},
 		[
-			requestMoveTaskToTrashWithAnimation,
 			requestMoveTaskToTrash,
 			completeTaskCommentBeforeMoveIntoDone,
 			returnToEditingTaskCommentBeforeMoveIntoDone,
@@ -1225,8 +914,7 @@ export function useBoardInteractions({
 	// 绕过 requestMoveToTrash 对 review/in_progress 的 SkipValidationConfirmDialog 与看板级原因对话框（PDV 面板自有对话框）。
 	// 关键区别：**awaitable 且返回成败**——performMoveToTrash 吞掉 Promise（fire-and-forget），本导出 await 之，
 	// 让调用方在移列确实成功后才回写 boardMovedToDoneAt / 调 confirmVerificationComplete。
-	// 没带 closure（Validation 列全勾）沿用动画路径；带 closure 直接发命令：动画路径的完成 Promise 不传播失败，
-	// 带原因的结案必须让调用方知道服务端有没有收下（门禁拒绝时由调用方提示，不另弹看板级对话框）。
+	// 门禁拒绝时由调用方提示，不另弹看板级对话框。
 	const completePostDeployVerificationMoveToDone = useCallback(
 		async (
 			taskId: string,
@@ -1240,17 +928,11 @@ export function useBoardInteractions({
 			}
 			setTaskMoveToTrashLoading(taskId, true);
 			try {
-				if (postDeployVerificationDoneEntryClosure || taskCommentToAppendWhenMovingIntoDone) {
-					await requestMoveTaskToTrash(taskId, fromColumnId, {
-						boardMutationInitiator: "web_ui_user_gesture_post_deploy_verification_panel_completion",
-						postDeployVerificationDoneEntryClosure,
-						taskCommentToAppendWhenMovingIntoDone,
-					});
-				} else {
-					await requestMoveTaskToTrashWithAnimation(taskId, fromColumnId, {
-						boardMutationInitiator: "web_ui_user_gesture_post_deploy_verification_panel_completion",
-					});
-				}
+				await requestMoveTaskToTrash(taskId, fromColumnId, {
+					boardMutationInitiator: "web_ui_user_gesture_post_deploy_verification_panel_completion",
+					postDeployVerificationDoneEntryClosure,
+					taskCommentToAppendWhenMovingIntoDone,
+				});
 				return { ok: true };
 			} catch (error) {
 				return {
@@ -1261,7 +943,7 @@ export function useBoardInteractions({
 				setTaskMoveToTrashLoading(taskId, false);
 			}
 		},
-		[requestMoveTaskToTrash, requestMoveTaskToTrashWithAnimation, setTaskMoveToTrashLoading],
+		[requestMoveTaskToTrash, setTaskMoveToTrashLoading],
 	);
 
 	// 看板级原因对话框的确认：带上逐项原因直接发命令（不走动画，失败要回到这里处理）。服务端仍以门禁拒绝
@@ -1274,7 +956,7 @@ export function useBoardInteractions({
 			if (!dialogRequest || isPostDeployVerificationDoneEntryClosureForBoardMoveIntoDoneSubmitting) {
 				return;
 			}
-			const { taskId, insertAtIndexWithinDoneBoardColumn } = dialogRequest;
+			const { taskId } = dialogRequest;
 			const postDeployVerificationDoneEntryClosure = closureRequestsBySelectedTaskId[taskId];
 			const fromColumnId = getTaskColumnId(latestBoardInteractionStateRef.current.board, taskId);
 			if (!postDeployVerificationDoneEntryClosure || fromColumnId === null || fromColumnId === "trash") {
@@ -1296,7 +978,6 @@ export function useBoardInteractions({
 				boardMutationInitiator: "web_ui_user_gesture",
 				postDeployVerificationDoneEntryClosure,
 				taskCommentToAppendWhenMovingIntoDone: dialogRequest.taskCommentToAppendWhenMovingIntoDone,
-				...(insertAtIndexWithinDoneBoardColumn !== undefined ? { insertAtIndexWithinDoneBoardColumn } : {}),
 			})
 				.then(() => {
 					if (dialogRequest.taskCommentToAppendWhenMovingIntoDone)
@@ -1399,8 +1080,6 @@ export function useBoardInteractions({
 					boardSnapshotAtOpening: latestBoardInteractionStateRef.current.board,
 					taskCommentToAppendWhenMovingIntoDone,
 					taskId,
-					insertAtIndexWithinDoneBoardColumn:
-						taskCommentToAppendWhenMovingIntoDone?.insertAtIndexWithinDoneBoardColumn,
 					runtimeRejectedMoveIntoDoneForMissingClosureReasons: false,
 				});
 				return;
@@ -1510,10 +1189,10 @@ export function useBoardInteractions({
 			if (!currentProjectId || (fromColumnId !== "in_progress" && fromColumnId !== "review")) {
 				return;
 			}
-			const completeCacheWarmFocusNavigation =
-				fromColumnId === "review"
-					? latestBoardInteractionStateRef.current.captureCacheWarmTaskFocusNavigationAfterValidationMove?.(taskId)
-					: null;
+			const completeSameSectionNeighborFocusNavigation =
+				latestBoardInteractionStateRef.current.captureSameSectionNeighborFocusNavigationAfterValidationMove?.(
+					taskId,
+				) ?? null;
 			void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
 				workspaceId: currentProjectId,
 				taskId,
@@ -1524,15 +1203,12 @@ export function useBoardInteractions({
 					result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime" &&
 					result.response.taskCardSnapshotAfterAction.boardColumnIdContainingTaskCard === "validation"
 				) {
-					completeCacheWarmFocusNavigation?.();
+					completeSameSectionNeighborFocusNavigation?.();
 				}
 				if (result.taskCardActionCommandExecutionOutcome === "command_failed") {
 					notifyError(`Could not move the task to Validation: ${result.commandFailureMessage}`);
 				}
 			});
-			if (fromColumnId === "review" && !completeCacheWarmFocusNavigation) {
-				moveFocusedReviewTaskToNextReviewTaskAfterValidationMove(board, taskId);
-			}
 			// A session that is *actively producing output* in Validation gets auto-migrated back to
 			// In Progress by the level-triggered effect above, so warn the developer instead of leaving
 			// the card looking like it never moved. Idle / already-exited sessions (still flagged
@@ -1556,7 +1232,7 @@ export function useBoardInteractions({
 				});
 			}
 		},
-		[currentProjectId, moveFocusedReviewTaskToNextReviewTaskAfterValidationMove],
+		[currentProjectId],
 	);
 
 	const handleMoveSelectedCardToValidation = useCallback(() => {
@@ -1573,7 +1249,34 @@ export function useBoardInteractions({
 	const handleMoveCardToReview = useCallback(
 		(taskId: string) => {
 			const { board } = latestBoardInteractionStateRef.current;
-			if (!currentProjectId || getTaskColumnId(board, taskId) !== "in_progress") {
+			const fromColumnId = getTaskColumnId(board, taskId);
+			if (!currentProjectId) {
+				return;
+			}
+			// Validation → Review：撤回验证这一步，纯看板重新归类（不交还回合、不动会话）。
+			if (fromColumnId === "validation") {
+				setMoveToReviewLoadingById((current) => ({ ...current, [taskId]: true }));
+				void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
+					workspaceId: currentProjectId,
+					taskId,
+					targetBoardColumnId: "review",
+					currentProjectBoardForOptimisticOverlay: board,
+				})
+					.then((result) => {
+						if (result.taskCardActionCommandExecutionOutcome === "command_failed") {
+							notifyError(`Could not move the task back to Review: ${result.commandFailureMessage}`);
+						}
+					})
+					.finally(() =>
+						setMoveToReviewLoadingById((current) => {
+							if (!(taskId in current)) return current;
+							const { [taskId]: _removed, ...rest } = current;
+							return rest;
+						}),
+					);
+				return;
+			}
+			if (fromColumnId !== "in_progress") {
 				return;
 			}
 			setMoveToReviewLoadingById((current) => ({ ...current, [taskId]: true }));
@@ -1616,21 +1319,14 @@ export function useBoardInteractions({
 	const handleRestoreTaskFromTrash = useCallback(
 		(taskId: string) => {
 			const { board } = latestBoardInteractionStateRef.current;
-			const programmaticMoveAttempt = tryProgrammaticCardMove(taskId, "trash", "review", {
-				boardMutationInitiator: "web_ui_user_gesture",
-			});
-			if (programmaticMoveAttempt === "started" || programmaticMoveAttempt === "blocked") {
-				return;
-			}
-
 			const selection = findCardSelection(board, taskId);
 			if (!selection || selection.column.id !== "trash") {
 				return;
 			}
-			// 没有可用的拖放动画（例如看板不在屏上）：直接发恢复命令，overlay 把卡放到 Review 列顶。
+			// 直接发恢复命令，overlay 把卡放到 Review 列顶。
 			void restoreTaskCardFromDoneInCurrentProject(taskId, { insertAtIndexWithinReviewBoardColumn: 0 });
 		},
-		[restoreTaskCardFromDoneInCurrentProject, tryProgrammaticCardMove],
+		[restoreTaskCardFromDoneInCurrentProject],
 	);
 
 	// 永久删除成功后清掉本地会话摘要（服务端已删 sessions 条目；不等下一次快照，免得详情面板还挂着旧会话）。
@@ -1801,56 +1497,6 @@ export function useBoardInteractions({
 		[submitTaskPinboardPinChange],
 	);
 
-	const handleOpenClearTrash = useCallback(() => {
-		if (trashTaskCount === 0) {
-			return;
-		}
-		setIsClearTrashDialogOpen(true);
-	}, [setIsClearTrashDialogOpen, trashTaskCount]);
-
-	// 清空 Done：同一个永久删除命令按「整列」选择，服务端只删取得串行权的卡（RVF-004），收尾链与单卡删除相同。
-	const handleConfirmClearTrash = useCallback(() => {
-		const { board } = latestBoardInteractionStateRef.current;
-		const taskIds =
-			board.columns
-				.find((column) => column.id === "trash")
-				?.cards.filter((card) => !card.taskShelvingState?.isShelved)
-				.map((card) => card.id) ?? [];
-		setIsClearTrashDialogOpen(false);
-		if (!currentProjectId || taskIds.length === 0) {
-			return;
-		}
-		if (selectedTaskId && taskIds.includes(selectedTaskId)) {
-			setSelectedTaskId(null);
-			clearTaskWorkspaceInfo(selectedTaskId);
-		}
-		void permanentlyDeleteTaskCardsWithFullResourceCleanupThroughRuntime({
-			workspaceId: currentProjectId,
-			permanentlyDeletedTaskCardSelection: {
-				permanentlyDeletedTaskCardSelectionKind: "every_task_card_in_board_column",
-				selectedBoardColumnId: "trash",
-			},
-			taskIdsExpectedToBeDeleted: taskIds,
-			currentProjectBoardForOptimisticOverlay: board,
-		}).then((result) => {
-			if (result.taskCardActionCommandExecutionOutcome === "command_failed") {
-				notifyError(`Could not clear Done: ${result.commandFailureMessage}`);
-				return;
-			}
-			if (result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime") {
-				removeTaskSessionSummariesOfPermanentlyDeletedTaskCards(
-					result.response.permanentlyDeletedTaskCards.map(({ deletedTaskCard }) => deletedTaskCard.id),
-				);
-			}
-		});
-	}, [
-		currentProjectId,
-		removeTaskSessionSummariesOfPermanentlyDeletedTaskCards,
-		selectedTaskId,
-		setIsClearTrashDialogOpen,
-		setSelectedTaskId,
-	]);
-
 	const resetBoardInteractionsState = useCallback(() => {
 		cancelTaskCommentBeforeMoveIntoDone();
 		setPendingMoveToDone(null);
@@ -1858,32 +1504,18 @@ export function useBoardInteractions({
 		previousAutoFlowBoardRef.current = null;
 		moveToTrashLoadingByIdRef.current = {};
 		setMoveToTrashLoadingById({});
-		for (const taskId of Object.keys(pendingProgrammaticStartMoveCompletionByTaskIdRef.current)) {
-			resolvePendingProgrammaticStartMove(taskId, false);
-		}
-		resetProgrammaticCardMoves();
-		setIsClearTrashDialogOpen(false);
 		setDeleteTaskTarget(null);
 		setTaskPinboardPinReasonRequest(null);
 		closePostDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone();
-	}, [
-		cancelTaskCommentBeforeMoveIntoDone,
-		closePostDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone,
-		resetProgrammaticCardMoves,
-		resolvePendingProgrammaticStartMove,
-		setIsClearTrashDialogOpen,
-	]);
+	}, [cancelTaskCommentBeforeMoveIntoDone, closePostDeployVerificationDoneEntryClosureDialogForBoardMoveIntoDone]);
 
 	useEffect(() => {
 		resetBoardInteractionsState();
 	}, [currentProjectId, resetBoardInteractionsState]);
 
 	return {
-		handleProgrammaticCardMoveReady,
-		handleDragEnd,
 		handleStartTask,
 		handleStartAllBacklogTasks,
-		handleDetailTaskDragEnd,
 		handleCardSelect,
 		handleMoveToTrash,
 		handleMoveReviewCardToTrash,
@@ -1914,11 +1546,8 @@ export function useBoardInteractions({
 		handleUnpinTaskFromTaskPinboard,
 		handleSetTaskShelvingState,
 		taskPinboardPinReasonRequest,
-		handleOpenClearTrash,
-		handleConfirmClearTrash,
 		handleAddReviewComments,
 		handleSendReviewComments,
 		moveToTrashLoadingById,
-		trashTaskCount,
 	};
 }

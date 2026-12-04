@@ -12,8 +12,7 @@ interface UseProjectUiStateInput {
 	currentProjectId: string | null;
 	projects: ProjectSummaries;
 	navigationCurrentProjectId: string | null;
-	selectedTaskId: string | null;
-	streamError: string | null;
+	initialSnapshotRecoveryFailed: boolean;
 	isProjectSwitching: boolean;
 	isInitialRuntimeLoad: boolean;
 	isAwaitingWorkspaceSnapshot: boolean;
@@ -35,8 +34,7 @@ export function useProjectUiState({
 	currentProjectId,
 	projects,
 	navigationCurrentProjectId,
-	selectedTaskId,
-	streamError,
+	initialSnapshotRecoveryFailed,
 	isProjectSwitching,
 	isInitialRuntimeLoad,
 	isAwaitingWorkspaceSnapshot,
@@ -66,10 +64,8 @@ export function useProjectUiState({
 	}, [navigationCurrentProjectId, projects]);
 
 	const shouldShowProjectLoadingState =
-		selectedTaskId === null &&
-		!streamError &&
-		(isProjectSwitching || isInitialRuntimeLoad || isAwaitingWorkspaceSnapshot || isWorkspaceMetadataPending);
-	const isProjectListLoading = !hasReceivedSnapshot && !streamError;
+		isProjectSwitching || isInitialRuntimeLoad || isAwaitingWorkspaceSnapshot || isWorkspaceMetadataPending;
+	const isProjectListLoading = !hasReceivedSnapshot && !initialSnapshotRecoveryFailed;
 	const shouldUseNavigationPath = isProjectSwitching || isAwaitingWorkspaceSnapshot || isWorkspaceMetadataPending;
 
 	return {

@@ -147,7 +147,7 @@ export function TaskConversationSessionsPanel({
 	workspaceTaskId: string;
 	mainSessionSummary: RuntimeTaskSessionSummary;
 	mainSessionUserMessagePreview: string;
-	// 任务的初始 prompt 全文。移动端 Focus View 不渲染左侧 ColumnContextPanel，卡片上的
+	// 任务的初始 prompt 全文。移动端 Focus View 不渲染左侧任务列表，卡片上的
 	// 「View original prompt」入口因此整个消失 —— 这里的 Main session 行本就在展示这段 prompt
 	// 的两行预览，把「看全文」挂在它旁边是移动端唯一自然的落点。
 	mainSessionOriginalPromptCard: TaskOriginalPromptCard;

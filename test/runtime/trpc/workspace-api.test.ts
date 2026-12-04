@@ -10,6 +10,7 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "../../../src/core/api-contract";
 import { addTaskToColumn } from "../../../src/core/task-board-mutations";
+import { registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { withTaskClosureLifecycleLocks } from "../../../src/task-closure/task-closure-operation-store";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE } from "../../utilities/task-mutation-intent-for-test-fixture";
@@ -660,6 +661,58 @@ describe("createWorkspaceApi addBacklogTask", () => {
 			}),
 			expect.any(Function),
 		);
+	});
+});
+
+describe("createWorkspaceApi addBacklogTask 的发起方标注（10d58）", () => {
+	beforeEach(() => {
+		workspaceStateMocks.mutateWorkspaceState.mockReset();
+	});
+	afterEach(() => {
+		registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
+	});
+
+	it("页面带用户手势标注、id 由登记簿分配时，按逐卡标注细化建卡行动者；没有分配到 id 时不带标注", async () => {
+		workspaceStateMocks.mutateWorkspaceState.mockImplementation(async (_cwd, _taskMutationIntent, mutate) => {
+			const currentState = createWorkspaceState();
+			const mutation = mutate(currentState);
+			return { value: mutation.value, state: { ...currentState, board: mutation.board }, saved: true };
+		});
+		const api = createWorkspaceApiForTest({
+			loadScopedRuntimeConfig: vi.fn(async () => createRuntimeConfigState({})),
+		});
+		const verifiedPageEvidence = {
+			...KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+			webUiPageLoadRequestOriginNonceVerificationStatus: "verified" as const,
+		};
+		const scope = { workspaceId: "workspace-1", workspacePath: "/tmp/repo" };
+		const request = {
+			prompt: "Bug report",
+			boardMutationInitiatorOfNewBacklogTaskCard: "web_ui_user_gesture" as const,
+		};
+
+		await api.addBacklogTask(scope, request, verifiedPageEvidence);
+		expect(workspaceStateMocks.mutateWorkspaceState.mock.calls[0]?.[1]).not.toHaveProperty(
+			"webUiBoardMutationInitiatorAnnotationsForTaskMutationEventCapture",
+		);
+
+		registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture({
+			allocateTaskIdUniqueAgainstGlobalTaskIdentityRegistry: async () => "abcde",
+		} as unknown as Parameters<typeof registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture>[0]);
+		await api.addBacklogTask(scope, request, verifiedPageEvidence);
+		expect(workspaceStateMocks.mutateWorkspaceState.mock.calls[1]?.[1]).toMatchObject({
+			resolvedKanbanActor: {
+				kanbanActorKind:
+					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
+			},
+			webUiBoardMutationInitiatorAnnotationsForTaskMutationEventCapture: [
+				{
+					taskId: "abcde",
+					annotatedBoardMutationKind: "task_card_created_on_board",
+					boardMutationInitiator: "web_ui_user_gesture",
+				},
+			],
+		});
 	});
 });
 

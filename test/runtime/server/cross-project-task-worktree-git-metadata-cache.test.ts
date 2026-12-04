@@ -15,7 +15,7 @@ const probeMocks = vi.hoisted(() => ({
 
 vi.mock("../../../src/workspace/task-worktree-git-metadata-probe", () => ({
 	loadTaskWorkspaceMetadata: probeMocks.loadTaskWorkspaceMetadata,
-	createBaseRefTipResolver: probeMocks.createBaseRefTipResolver,
+	createEffectiveTaskBaseRefResolver: probeMocks.createBaseRefTipResolver,
 }));
 
 import {

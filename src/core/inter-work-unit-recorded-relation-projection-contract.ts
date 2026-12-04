@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { interWorkUnitRelationWorkUnitReferenceSchema } from "./inter-work-unit-relation-ledger-event-contract";
+import { recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema } from "./inter-work-unit-relation-ledger-event-contract";
 
 // dd2db 阶段 1b：记录型关系（来源轴 3 个 kind + 交互轴 4 个 kind）的投影契约。
 // 权威设计：d-vocab §2.3（关系信封）、§3.1（来源轴）、§3.2 与 §5（交互轴与逐字段白名单）、§10（注册表展示字段），
@@ -14,6 +14,7 @@ export const RECORDED_INTER_WORK_UNIT_RELATION_KINDS = [
 	"provenance_resumed_and_adopted_conversation_session_of",
 	"provenance_forked_conversation_session_of",
 	"provenance_split_from_side_conversation_of",
+	"provenance_claimed_across_kanban_instances_from",
 	"interaction_agent_session_dispatched_or_controlled_by",
 	"interaction_requirements_amended_by",
 	"interaction_execution_configuration_changed_by",
@@ -42,6 +43,15 @@ export const RECORDED_INTER_WORK_UNIT_RELATION_KIND_REGISTRY: Record<
 		relationAxis: "provenance",
 		forwardReadingPhraseFromSubject: "分出自侧会话所属的任务",
 		inverseReadingPhraseFromAnchor: "侧会话分出了独立任务",
+		neighborhoodSummarySectionPriority: 6,
+		defaultVisibleInNeighborhoodSummary: true,
+	},
+	// ad16b M9：跨实例认领之后的接续。主语是接续的卡（在认领方实例上），锚点是已迁出的来源卡。
+	// 迁出方在 released 时记下；两端总有一端在另一实例上。
+	provenance_claimed_across_kanban_instances_from: {
+		relationAxis: "provenance",
+		forwardReadingPhraseFromSubject: "was claimed across Kanban instances from",
+		inverseReadingPhraseFromAnchor: "was claimed across Kanban instances as",
 		neighborhoodSummarySectionPriority: 6,
 		defaultVisibleInNeighborhoodSummary: true,
 	},
@@ -138,8 +148,9 @@ export const recordedInterWorkUnitRelationSchema = z
 	.object({
 		relationId: z.string(),
 		relationKind: z.string(),
-		relationStatementSubjectWorkUnitRef: interWorkUnitRelationWorkUnitReferenceSchema,
-		relationStatementAnchorWorkUnitRef: interWorkUnitRelationWorkUnitReferenceSchema,
+		// 10d58 起端点可以是另一实例上的工作单元（跨实例建卡、认领的来源），见 recordedInterWorkUnitRelationEndpoint…。
+		relationStatementSubjectWorkUnitRef: recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
+		relationStatementAnchorWorkUnitRef: recordedInterWorkUnitRelationEndpointWorkUnitReferenceSchema,
 		relationFirstEstablishedAt: z.number(),
 		relationLastUpdatedAt: z.number(),
 		// 只保留最近 N 条；完整列表由事件日志按端点索引给出。

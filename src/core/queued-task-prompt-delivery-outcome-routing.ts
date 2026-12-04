@@ -11,6 +11,7 @@ import { CLINE_AGENT_RETIRED_EXECUTION_ERROR } from "./agent-catalog";
 
 import type {
 	InjectionLedgerTerminalDeliveryReceipt,
+	ManagedTaskPromptDeliveryMetadata,
 	TerminalDeliveryFailureReason,
 	TerminalDeliveryStatus,
 } from "./api-contract";
@@ -33,6 +34,8 @@ export interface QueuedTaskPromptDeliverySettlement {
 	// 本次投递真实的终端回执，原样镜像进程序化条目的注入账本记录。人排的条目忽略它。
 	// 缺省时（出队引擎之外的落定路径）由落定后的状态推出，见 queued-programmatic-injection-ledger-receipt-mirroring.ts。
 	terminalDeliveryReceiptForInjectionLedger?: InjectionLedgerTerminalDeliveryReceipt;
+	// 仅「已由人工送达、未再次发送」的落定才有（见 managedDelivery.matchedHumanNativeInput）。
+	matchedHumanNativeInput?: NonNullable<ManagedTaskPromptDeliveryMetadata["matchedHumanNativeInput"]>;
 }
 
 // 「确定一个字节都没进 agent」的那几种：回队首、等下一轮再试（重试预算由 store 计）。
@@ -60,11 +63,11 @@ const RETRYABLE_QUEUED_PROMPT_TERMINAL_DELIVERY_FAILURE_NOTES: Partial<Record<Te
 const TERMINAL_QUEUED_PROMPT_TERMINAL_DELIVERY_FAILURE_NOTES: Partial<Record<TerminalDeliveryFailureReason, string>> = {
 	codex_native_prompt_delivery_unconfirmed:
 		"Codex 原生投递尚未得到用户消息接受证明，可能已经送达；检查会话后再决定是否重新排队。",
-	// 契约明说文本可能还躺在输入框里；自动重投 = 把同一段话送两次。
+	// 已交给 agent、只是没取得接收证据：可能已送达（实测 Claude 的粘贴投递多数如此），也可能还在输入框里。
+	// 自动重投 = 把同一段话送两次；迟到的原生接受证据会把它改判为送达。
 	submit_confirmation_budget_exhausted:
-		"The prompt was pasted but its submission was never confirmed. It may still be sitting in the input box — check before requeueing.",
-	runtime_restarted_before_confirmation:
-		"Kanban restarted before the delivery was confirmed, so the prompt may or may not have been sent.",
+		"已交给 agent，但未取得接收证据，消息可能已送达。请先在会话里查看，不要直接重发。",
+	runtime_restarted_before_confirmation: "Kanban 在确认送达前重启，消息可能已送达。请先在会话里查看，不要直接重发。",
 	// 独立回合门禁也会在粘贴后的提交前复检失败；保留终态，不能自动重投或退回普通投递。
 	native_independent_user_turn_capability_unavailable:
 		"无法核实所需原生会话的独立回合控制能力，投递已停止。重新排队前请先检查任务终端。",

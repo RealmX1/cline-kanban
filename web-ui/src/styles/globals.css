@@ -353,39 +353,11 @@ body,
 	color: color-mix(in srgb, var(--color-text-primary) 80%, var(--color-surface-1));
 }
 
-.kb-board {
-	display: flex;
-	flex: 1 1 0;
-	min-height: 0;
-	/* 用户把列宽拖到总和超过视口时横向滚动；未自定义列宽时各列 flex 填充，不会溢出。 */
-	overflow-x: auto;
-	overflow-y: hidden;
-	gap: 4px;
-	padding: 4px 2px 8px;
-}
-
 .kb-home-layout {
 	display: flex;
 	flex: 1 1 0;
 	min-height: 0;
 	overflow: hidden;
-}
-
-.kb-column-cards {
-	display: flex;
-	flex: 1 1 0;
-	flex-direction: column;
-	min-height: 0;
-	overflow-y: auto;
-	scrollbar-gutter: stable;
-	padding: 0 2px 6px;
-}
-
-
-
-.kb-board[data-programmatic-card-move="true"] [data-rfd-draggable-context-id],
-.kb-board[data-programmatic-card-move="true"] [data-rfd-placeholder-context-id] {
-	transition: none !important;
 }
 
 /* -- Scrollbars -- */
@@ -430,22 +402,6 @@ body,
 	border-radius: var(--radius-md);
 }
 
-/*
- * Focus View 左侧列表：钉住期间隐藏「真实选中卡」，只留浮动钉住条里的克隆可见。
- * 真实卡仍带 accent outline、且 margin-bottom:6 / 可能展开内联标题编辑而比克隆更高，
- * 若不隐藏会从克隆下沿探出形成重影。用 visibility:hidden（而非 display:none）——保留布局盒子，
- * useSelectedCardPinState 的 getBoundingClientRect 仍可测得真实几何、pin 判定不变；display:none
- * 会让卡变 0×0 → hook 误判 hidden → 显回 → 再测 → 抖动循环。data-selected-pinned 由
- * ColumnContextPanel 在 pinState!=="hidden" 时写到 scrollport 上。
- *
- * 限定 render-role 为本体：选中任务若恰好被置顶，它在置顶板里的分身同样带 data-selected。
- * 置顶板分段现已移到 scrollport 之外的固定区、本就不会命中此选择器；限定仍保留作防御性边界，
- * 免得分身日后再被挪进 scrollport 时被一起隐藏（分身与「真实卡重影」无关）。
- */
-.kb-detail-task-list-scroll[data-selected-pinned="true"]
-	.kb-board-card-shell[data-selected="true"][data-task-card-render-role="canonical_card_in_its_stage_list"] {
-	visibility: hidden;
-}
 
 /* All projects 的定位行不持有 canonical 卡片身份；Sticky 在 scrollport 外，隐藏源行仍保留测量几何。 */
 [data-cross-project-focused-task-pin-state]:not([data-cross-project-focused-task-pin-state="hidden"])
@@ -1216,41 +1172,6 @@ body,
 /* -- Mobile board -- */
 
 @media (max-width: 768px) {
-	.kb-single-project-home-board-scroll-container {
-		overflow-x: hidden;
-		overflow-y: auto;
-		overscroll-behavior: contain;
-	}
-
-	.kb-board {
-		flex: none;
-		flex-direction: column;
-		overflow: visible;
-	}
-
-	.kb-board > section,
-	.kb-board > section > div {
-		flex: none !important;
-		min-width: 0;
-		width: 100%;
-	}
-
-	.kb-board .kb-column-cards {
-		flex: none;
-		min-height: 44px;
-		overflow: visible;
-		scrollbar-gutter: auto;
-	}
-
-	.kb-board > [role="separator"] {
-		display: none;
-	}
-
-	.kb-board [data-kanban-board-stage-section-header] button {
-		min-height: 44px;
-		min-width: 44px;
-	}
-
 	.kb-board-card-shell {
 		touch-action: manipulation;
 		-webkit-tap-highlight-color: transparent;
@@ -1422,7 +1343,6 @@ body,
 		pointer-events: auto;
 	}
 	.kb-board-card-surface { min-height: 100px; }
-	[data-task-card-compact-row-details-expanded="false"] .kb-board-card-surface { min-height: 44px; }
 }
 
 .kb-task-card-side-attachments [data-related-tasks-preview-trigger] {

@@ -9,6 +9,7 @@ import {
 	isCodexReviewMisclassificationNativeReconciliationCandidate,
 } from "../core/codex-native-agent-turn-execution-observation";
 import { LAST_CONVERSATION_PROGRESS_FUTURE_OBSERVATION_TOLERANCE_MS } from "../core/last-conversation-progress-observation";
+import { isTranscriptRecordedWorkingDirectoryOfSession } from "./agent-native-transcript-recorded-working-directory-attribution";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
 import {
 	openCodexTranscriptHistoryReadSource,
@@ -100,7 +101,8 @@ export async function readCodexCurrentNativeTurnToolActivity(input: {
 		const metadataPayload = readTranscriptRecord(first.payload);
 		if (
 			!transcriptMetadataMatchesNativeConversationIdentity(identity, first) ||
-			metadataPayload?.cwd !== input.summary.workspacePath ||
+			!metadataPayload ||
+			!isTranscriptRecordedWorkingDirectoryOfSession(input.summary, metadataPayload.cwd) ||
 			!["cli", "vscode"].includes(String(metadataPayload.source))
 		)
 			return null;
@@ -137,7 +139,7 @@ export async function readCodexCurrentNativeTurnToolActivity(input: {
 			if (
 				!transcriptMetadataMatchesNativeConversationIdentity(identity, record) ||
 				!["cli", "vscode"].includes(String(payload.source)) ||
-				payload.cwd !== input.summary.workspacePath
+				!isTranscriptRecordedWorkingDirectoryOfSession(input.summary, payload.cwd)
 			)
 				return null;
 			cursor.verifiedSessionMetadata = true;

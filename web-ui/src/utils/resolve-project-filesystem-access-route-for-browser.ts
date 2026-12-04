@@ -1,3 +1,4 @@
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type { RuntimeHostRemoteEditorAccessIdentity } from "@/runtime/types";
 import { isLocalhostAccess, stripSquareBracketsFromIpv6LiteralHostname } from "@/utils/localhost-detection";
 import type { RemoteSshDestinationForEditorDeepLink } from "@/utils/open-targets";
@@ -12,6 +13,17 @@ import type { RemoteSshDestinationForEditorDeepLink } from "@/utils/open-targets
  */
 export function isBrowserOnTheSameMachineAsAgentRuntimeHost(): boolean {
 	return isLocalhostAccess();
+}
+
+// 跨实例统一看板：某个项目（或某个终端所属的项目）的 agent 与文件是否在页面所连的这台 runtime 主机上。
+// 项目在另一个已配对实例上时不在，无论浏览器是否就坐在这台主机前。
+// 按调用方手里的项目 ID 判断，不读「当前项目」：添加本机项目、本机终端的剪贴板等判断与当前打开的是哪个项目无关。
+export function isBrowserOnTheSameMachineAsAgentRuntimeHostOfProject(workspaceId: string | null | undefined): boolean {
+	return !doesProjectBelongToAnotherKanbanInstance(workspaceId) && isLocalhostAccess();
+}
+
+export function doesProjectBelongToAnotherKanbanInstance(workspaceId: string | null | undefined): boolean {
+	return typeof workspaceId === "string" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
 }
 
 export type ProjectFilesystemAccessRouteForBrowser =

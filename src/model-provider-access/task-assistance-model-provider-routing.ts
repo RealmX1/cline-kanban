@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import type { AuxiliaryAiBinding, AuxiliaryAiPurpose, AuxiliaryAiRoute } from "../core/auxiliary-ai-settings-contract";
 import {
 	type TaskAssistanceModelProviderAttempt,
 	type TaskAssistanceModelProviderRoutingSettings,
@@ -10,10 +11,7 @@ import {
 import { appendDiagnosticEventToRotatingJsonlJournal } from "../diagnostics/rotating-jsonl-diagnostic-event-journal";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
-import {
-	readTaskAssistanceModelProviderRoutingSettings,
-	resolveKanbanProviderAccess,
-} from "./kanban-model-provider-settings";
+import { readAuxiliaryAiPurposeConfiguration, resolveAuxiliaryAiBinding } from "./kanban-model-provider-settings";
 import {
 	type ModelProviderCredential,
 	resolveModelProviderCredential,
@@ -40,6 +38,9 @@ const providerRecoveryStateSchema = z.record(
 export interface TaskAssistanceModelRequest extends ModelProviderChatCompletionRequest {
 	operationId: string;
 	stage: string;
+	promptPurpose?: AuxiliaryAiPurpose;
+	systemPromptContext?: string;
+	renderSystemPrompt?: (template: string) => string;
 }
 export interface TaskAssistanceModelRequestOptions<T> extends ModelProviderRequestOptions {
 	storageDirectoryPath?: string;
@@ -48,6 +49,7 @@ export interface TaskAssistanceModelRequestOptions<T> extends ModelProviderReque
 	/** 业务身份、范围及可用性校验也属于结果验收，失败可以切换备用。 */
 	validateParsedJsonObject?: (value: T) => void;
 	onAttempt?: (attempt: TaskAssistanceModelProviderAttempt) => void;
+	purposeConfiguration?: Awaited<ReturnType<typeof readAuxiliaryAiPurposeConfiguration>>;
 }
 export type TaskAssistanceModelResult<T> = ModelProviderJsonObjectResult<T> & {
 	attempts: TaskAssistanceModelProviderAttempt[];
@@ -68,31 +70,64 @@ async function readProviderRecoveryState(path: string) {
 		return {};
 	}
 }
+function bindingForProvider(modelProviderId: string): AuxiliaryAiBinding {
+	return { modelProviderId, modelId: null, reasoning: "kanban_default" };
+}
+
+function routeFromProviderIds(routing: TaskAssistanceModelProviderRoutingSettings): AuxiliaryAiRoute {
+	return {
+		preferred: routing.preferredModelProviderId ? bindingForProvider(routing.preferredModelProviderId) : null,
+		fallback: routing.fallbackModelProviderId ? bindingForProvider(routing.fallbackModelProviderId) : null,
+	};
+}
+
+function candidateBindings(route: AuxiliaryAiRoute): AuxiliaryAiBinding[] {
+	return [
+		route.preferred,
+		route.fallback?.modelProviderId !== route.preferred?.modelProviderId ? route.fallback : null,
+	].filter((binding): binding is AuxiliaryAiBinding => binding !== null);
+}
+
 async function resolveProviderCredential(
-	providerId: string,
+	binding: AuxiliaryAiBinding,
 	environment?: NodeJS.ProcessEnv,
 ): Promise<{ credential: ModelProviderCredential; supportsImages: boolean } | null> {
-	if (environment) {
-		const credential = resolveModelProviderCredential(providerId, environment);
-		return credential ? { credential, supportsImages: /^MiniMax-M3(?:\.|$)/iu.test(credential.modelId) } : null;
+	if (!environment) return resolveAuxiliaryAiBinding(binding);
+	const credential = resolveModelProviderCredential(
+		binding.modelProviderId,
+		environment,
+		binding.modelId ?? undefined,
+	);
+	return credential
+		? {
+				credential: { ...credential, reasoning: binding.reasoning },
+				supportsImages: /^MiniMax-M3(?:\.|$)/iu.test(credential.modelId),
+			}
+		: null;
+}
+
+export async function readAuxiliaryAiPurposeAvailability(
+	purpose: AuxiliaryAiPurpose,
+): Promise<
+	| { status: "available"; configuration: Awaited<ReturnType<typeof readAuxiliaryAiPurposeConfiguration>> }
+	| { status: "unknown" | "unconfigured" }
+> {
+	try {
+		const configuration = await readAuxiliaryAiPurposeConfiguration(purpose);
+		const candidates = await Promise.allSettled(
+			candidateBindings(configuration.route).map(resolveAuxiliaryAiBinding),
+		);
+		for (const candidate of candidates) {
+			if (candidate.status === "fulfilled" && candidate.value) return { status: "available", configuration };
+		}
+		return {
+			status: candidates.some((candidate) => candidate.status === "rejected")
+				? ("unknown" as const)
+				: ("unconfigured" as const),
+		};
+	} catch {
+		return { status: "unknown" as const };
 	}
-	const access = await resolveKanbanProviderAccess(providerId);
-	if (
-		!access ||
-		access.profile.providerProtocol !== "openai_compatible" ||
-		!access.profile.baseUrl ||
-		!access.profile.defaultModelId
-	)
-		return null;
-	return {
-		credential: {
-			modelProviderId: providerId,
-			apiKey: access.apiKey,
-			baseUrl: access.profile.baseUrl.replace(/\/+$/u, ""),
-			modelId: access.profile.defaultModelId,
-		},
-		supportsImages: access.profile.supportsImageInput ?? /^MiniMax-M3(?:\.|$)/iu.test(access.profile.defaultModelId),
-	};
 }
 
 function resolveProviderRecoveryStatePath(storageDirectoryPath?: string) {
@@ -106,14 +141,27 @@ function resolveProviderRecoveryStatePath(storageDirectoryPath?: string) {
 	);
 }
 
-export async function readTaskAssistancePreferredProviderRecovery(routing: TaskAssistanceModelProviderRoutingSettings) {
-	const providerId = routing.preferredModelProviderId;
-	const access = providerId ? await resolveProviderCredential(providerId) : null;
-	if (!providerId || !access) return null;
-	const state = (await readProviderRecoveryState(resolveProviderRecoveryStatePath()))[providerId];
-	return state?.configurationFingerprint === fingerprint([routing, access.credential, access.supportsImages])
-		? state
-		: null;
+type ProviderRecoveryState = z.infer<typeof providerRecoveryStateSchema>;
+
+function recoveryForConfiguration(state: ProviderRecoveryState, providerId: string, configurationFingerprint: string) {
+	const entry = state[`${providerId}:${configurationFingerprint}`] ?? state[providerId];
+	return entry?.configurationFingerprint === configurationFingerprint ? entry : undefined;
+}
+
+export async function readTaskAssistancePreferredProviderRecovery(route: AuxiliaryAiRoute) {
+	const { preferred, fallback } = route;
+	if (!preferred || !fallback || preferred.modelProviderId === fallback.modelProviderId) return null;
+	const [access, backupAccess] = await Promise.all([
+		resolveProviderCredential(preferred),
+		resolveProviderCredential(fallback).catch(() => null),
+	]);
+	if (!access || !backupAccess) return null;
+	const state = await readProviderRecoveryState(resolveProviderRecoveryStatePath());
+	return recoveryForConfiguration(
+		state,
+		preferred.modelProviderId,
+		fingerprint([route, access.credential, access.supportsImages]),
+	);
 }
 
 /** 每个逻辑阶段每家最多一次；取消不降级，首选冷却状态可跨运行时重启。 */
@@ -131,13 +179,25 @@ export async function requestTaskAssistanceJsonObject<T>(
 		attempts,
 	});
 	if (request.abortSignal?.aborted) return cancelled();
-	let routing: TaskAssistanceModelProviderRoutingSettings;
+	let route: AuxiliaryAiRoute;
+	let configuredSystemPrompt: string | undefined;
 	try {
-		routing =
-			options.routingSettings ??
-			(options.environmentVariables
-				? taskAssistanceModelProviderRoutingSettingsSchema.parse({})
-				: await readTaskAssistanceModelProviderRoutingSettings());
+		if (options.purposeConfiguration) {
+			route = options.purposeConfiguration.route;
+			configuredSystemPrompt = options.purposeConfiguration.systemPrompt;
+		} else if (options.routingSettings || options.environmentVariables) {
+			route = routeFromProviderIds(
+				options.routingSettings ?? taskAssistanceModelProviderRoutingSettingsSchema.parse({}),
+			);
+		} else {
+			const settings = await readAuxiliaryAiPurposeConfiguration(request.promptPurpose ?? request.modelUsagePurpose);
+			route = settings.route;
+			configuredSystemPrompt = settings.systemPrompt;
+		}
+		if (request.modelProviderId) {
+			const selected = candidateBindings(route).find((entry) => entry.modelProviderId === request.modelProviderId);
+			route = { preferred: selected ?? bindingForProvider(request.modelProviderId), fallback: null };
+		}
 	} catch {
 		appendDiagnosticEventToRotatingJsonlJournal("task-assistance-routing", {
 			event: "routing_settings_unreadable",
@@ -151,13 +211,14 @@ export async function requestTaskAssistanceJsonObject<T>(
 			attempts,
 		};
 	}
-	const providerIds = [
-		...new Set(
-			[routing.preferredModelProviderId, routing.fallbackModelProviderId].filter((id): id is string => Boolean(id)),
-		),
-	];
 	const recoveryPath = resolveProviderRecoveryStatePath(options.storageDirectoryPath);
-	const prefixHash = request.stablePromptPrefixSha256 ?? fingerprint(request.systemPrompt);
+	const effectiveSystemPrompt = configuredSystemPrompt
+		? (request.renderSystemPrompt?.(configuredSystemPrompt) ?? configuredSystemPrompt) +
+			(request.systemPromptContext ?? "")
+		: request.systemPrompt;
+	const prefixHash = configuredSystemPrompt
+		? fingerprint(effectiveSystemPrompt)
+		: (request.stablePromptPrefixSha256 ?? fingerprint(request.systemPrompt));
 	const now = options.now ?? Date.now;
 	let fallbackReason: string | undefined;
 	let lastResult: ModelProviderJsonObjectResult<T> = {
@@ -169,7 +230,19 @@ export async function requestTaskAssistanceJsonObject<T>(
 		appendDiagnosticEventToRotatingJsonlJournal("task-assistance-routing", { ...attempt });
 		options.onAttempt?.(attempt);
 	};
-	for (const providerId of providerIds) {
+	const candidates = await Promise.all(
+		candidateBindings(route).map(async (binding) => ({
+			binding,
+			access: await resolveProviderCredential(binding, options.environmentVariables).catch(() => null),
+		})),
+	);
+	const requiresImages = Boolean(request.questionImages?.length);
+	const hasFallback = candidates.some(
+		({ binding, access }) =>
+			binding === route.fallback && access !== null && (!requiresImages || access.supportsImages),
+	);
+	for (const { binding, access } of candidates) {
+		const providerId = binding.modelProviderId;
 		if (request.abortSignal?.aborted) return cancelled();
 		const baseAttempt = {
 			operationId: request.operationId,
@@ -178,13 +251,6 @@ export async function requestTaskAssistanceJsonObject<T>(
 			modelProviderId: providerId,
 			stablePromptPrefixSha256: prefixHash,
 		};
-		let access: Awaited<ReturnType<typeof resolveProviderCredential>> = null;
-		try {
-			access = await resolveProviderCredential(providerId, options.environmentVariables);
-		} catch {
-			/* 凭据库失效也允许等价备用路径。 */
-		}
-		if (request.abortSignal?.aborted) return cancelled();
 		const skip = (reason: string, modelId: string | null) => {
 			publish({
 				...baseAttempt,
@@ -202,7 +268,7 @@ export async function requestTaskAssistanceJsonObject<T>(
 			continue;
 		}
 		const { credential } = access;
-		if (request.questionImages?.length && !access.supportsImages) {
+		if (requiresImages && !access.supportsImages) {
 			skip("image_input_not_supported", credential.modelId);
 			lastResult = {
 				status: "unavailable",
@@ -211,13 +277,13 @@ export async function requestTaskAssistanceJsonObject<T>(
 			};
 			continue;
 		}
-		const configurationFingerprint = fingerprint([routing, credential, access.supportsImages]);
-		const recoveryState = (await readProviderRecoveryState(recoveryPath))[providerId];
-		if (
-			providerId === routing.preferredModelProviderId &&
-			recoveryState?.configurationFingerprint === configurationFingerprint &&
-			recoveryState.cooldownUntilEpochMs > now()
-		) {
+		const configurationFingerprint = fingerprint([route, credential, access.supportsImages]);
+		const isPreferred = providerId === route.preferred?.modelProviderId;
+		const isPreferredWithFallback = hasFallback && isPreferred;
+		const recoveryState = isPreferredWithFallback
+			? recoveryForConfiguration(await readProviderRecoveryState(recoveryPath), providerId, configurationFingerprint)
+			: undefined;
+		if (recoveryState && recoveryState.cooldownUntilEpochMs > now()) {
 			skip("preferred_provider_cooling_down", credential.modelId);
 			lastResult = {
 				status: "unavailable",
@@ -238,6 +304,7 @@ export async function requestTaskAssistanceJsonObject<T>(
 			(["task_name_suggestion", "task_project_assignment_analysis"].includes(request.modelUsagePurpose)
 				? 15_000
 				: 60_000);
+		const systemPrompt = `${effectiveSystemPrompt}\n\n只输出最终 JSON 正文，不调用工具。输出 JSON schema：\n${JSON.stringify(z.toJSONSchema(outputSchema, { target: "draft-7", unrepresentable: "any" }))}`;
 		const result = await requestModelProviderJsonObject(
 			{
 				...request,
@@ -245,7 +312,7 @@ export async function requestTaskAssistanceJsonObject<T>(
 				requestTimeoutMs: timeout,
 				stablePromptPrefixSha256: prefixHash,
 				fallbackReason,
-				systemPrompt: `${request.systemPrompt}\n\n只输出最终 JSON 正文，不调用工具。输出 JSON schema：\n${JSON.stringify(z.toJSONSchema(outputSchema, { target: "draft-7", unrepresentable: "any" }))}`,
+				systemPrompt,
 			},
 			schemaWithBusinessValidation,
 			{
@@ -277,26 +344,43 @@ export async function requestTaskAssistanceJsonObject<T>(
 			(result.status === "unavailable" && result.unavailableReason === "execution_cancelled")
 		)
 			return cancelled();
-		if (providerId === routing.preferredModelProviderId) {
+		if (isPreferred) {
 			await lockedFileSystem
 				.withLock({ path: recoveryPath }, async () => {
 					const persisted = await readProviderRecoveryState(recoveryPath);
 					// 取锁与读盘都可能等待；取消后不得新增冷却、清除冷却或覆盖原有失败历史。
 					if (request.abortSignal?.aborted) return;
-					persisted[providerId] = {
-						configurationFingerprint,
-						cooldownUntilEpochMs:
-							result.status === "completed" ? 0 : now() + TASK_ASSISTANCE_PREFERRED_PROVIDER_COOLDOWN_MS,
-						lastFailure:
-							result.status === "completed"
-								? persisted[providerId]?.lastFailure
-								: {
-										occurredAtEpochMs: now(),
-										operationId: request.operationId,
-										stage: request.stage,
-										reason: result.unavailableDetail ?? result.unavailableReason,
-									},
-					};
+					const nowMs = now();
+					const cutoff = nowMs - 7 * 24 * 60 * 60 * 1000;
+					let pruned = false;
+					for (const [key, entry] of Object.entries(persisted)) {
+						const lastRelevantAt = Math.max(
+							entry.cooldownUntilEpochMs,
+							entry.lastFailure?.occurredAtEpochMs ?? 0,
+						);
+						if (lastRelevantAt < cutoff) {
+							delete persisted[key];
+							pruned = true;
+						}
+					}
+					const recoveryKey = `${providerId}:${configurationFingerprint}`;
+					const prior = recoveryForConfiguration(persisted, providerId, configurationFingerprint);
+					if (result.status === "completed") {
+						if (prior?.cooldownUntilEpochMs) {
+							persisted[recoveryKey] = { ...prior, cooldownUntilEpochMs: 0 };
+							if (persisted[providerId] === prior) delete persisted[providerId];
+						} else if (!pruned) return;
+					} else
+						persisted[recoveryKey] = {
+							configurationFingerprint,
+							cooldownUntilEpochMs: hasFallback ? nowMs + TASK_ASSISTANCE_PREFERRED_PROVIDER_COOLDOWN_MS : 0,
+							lastFailure: {
+								occurredAtEpochMs: nowMs,
+								operationId: request.operationId,
+								stage: request.stage,
+								reason: result.unavailableDetail ?? result.unavailableReason,
+							},
+						};
 					await lockedFileSystem.writeJsonFileAtomic(recoveryPath, persisted, { lock: null });
 				})
 				.catch(() =>

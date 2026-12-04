@@ -26,7 +26,8 @@ export type ExplorationThreadGraphSessionRefExclusionReason =
 	| "missing_transcript_path"
 	| "missing_working_directory"
 	| "sidecar_agent_mismatch"
-	| "unsupported_harness";
+	| "unsupported_harness"
+	| "native_system_prompt_override_not_replayable";
 
 export interface ExplorationThreadGraphExcludedSession {
 	taskId: string;
@@ -99,6 +100,12 @@ function buildConversationSessionRefFromSummary(
 	if (nativeIdentity.sourceAgentId !== FORK_CAPABLE_HOST_AGENT_ID) {
 		return exclude("unsupported_harness");
 	}
+
+	if (
+		forkReplayLaunchArguments.hasUnreplayableSystemPromptOption ||
+		summary.sessionSystemPromptSnapshot?.base.status === "handed_to_harness"
+	)
+		return exclude("native_system_prompt_override_not_replayable");
 
 	// transcript 路径是 turn 序列的唯一来源；工作目录决定 fork 出的分身在哪里跑。
 	// 两者都不可推导（绝不从 ~/.claude/projects 反推），缺了就是缺。

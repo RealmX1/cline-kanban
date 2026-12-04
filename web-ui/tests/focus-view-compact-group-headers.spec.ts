@@ -7,6 +7,18 @@ import {
 const railSelector = '[data-testid="stage-header-rail"]';
 const scrollRootSelector = "[data-task-card-column-scroll-container]";
 const compactHeaderSelector = '[data-focus-view-group-header][data-presentation="compact"]';
+const pinnedSectionSelector = '[data-testid="cross-project-task-switcher-section-pinned"]';
+const focusedCopySelector = "[data-cross-project-focused-task-sticky-edge]";
+const sectionExpandedOverridesStorageKey = "kanban.viewing-system-section-expanded-overrides.v1";
+// current = 单项目范围 + Stage 分组；all = 所有项目范围 + Action 分组：同一套分区渲染，只是分区不同。
+const sectionTestIdByGroupName: Record<string, string> = {
+	Review: "review",
+	Backlog: "backlog",
+	Recent: "remaining",
+	Running: "running",
+};
+const sectionByGroupName = (page: Page, groupName: string) =>
+	page.getByTestId(`cross-project-task-switcher-section-${sectionTestIdByGroupName[groupName]}`);
 
 async function expectRowsMatchRenderedGeometry(page: Page) {
 	const errors = await page.locator(railSelector).evaluateAll((rails) => {
@@ -51,11 +63,7 @@ for (const scope of ["current", "all"] as const) {
 		const errors = await openIsolatedFocusViewCompactGroupHeadersBrowserHarness(page, scope, {
 			usesPinnedFixtures: true,
 		});
-		const pinnedSection = page.locator(
-			scope === "current"
-				? '[data-task-pinboard-container="focus-view-section"]'
-				: '[data-testid="cross-project-task-switcher-section-pinned"]',
-		);
+		const pinnedSection = page.locator(pinnedSectionSelector);
 		await expect(pinnedSection).toBeVisible();
 		await pinnedSection.getByRole("button", { name: "Show 2 more", exact: true }).click();
 		const pinnedScroll = pinnedSection.locator(".overflow-y-auto");
@@ -104,13 +112,8 @@ for (const scope of ["current", "all"] as const) {
 				.locator(railSelector)
 				.getByRole("button", { name: `跳转到 ${target}`, exact: true })
 				.click();
-			const section = page.locator(
-				scope === "current"
-					? `[data-stage-section-id="${target === "Review" ? "review" : "backlog"}"]`
-					: `[data-testid="cross-project-task-switcher-section-${target === "Recent" ? "remaining" : "running"}"]`,
-			);
-			const firstCard = section
-				.locator(scope === "current" ? "[data-task-id]" : "[data-cross-project-task-switcher-task-id]")
+			const firstCard = sectionByGroupName(page, target)
+				.locator("[data-cross-project-task-switcher-task-id]")
 				.first();
 			await expect
 				.poll(async () => {
@@ -124,14 +127,13 @@ for (const scope of ["current", "all"] as const) {
 		await expect(pinnedHeader).toHaveCount(0);
 		await expect(pinnedScroll).toBeVisible();
 		await page.screenshot({ path: test.info().outputPath(`${scope}-expanded-pinned.png`) });
+		// 分区展开态按分区 ID 统一持久化，两种分组共用同一份 Pinned 展开态。
 		expect(
 			await page.evaluate(
-				(key) => localStorage.getItem(key),
-				scope === "current"
-					? "kanban.task-pinboard-section-collapsed-in-focus-view.v1"
-					: "kanban.cross-project-task-switcher-pinned-section-collapsed.v1",
+				(key) => JSON.parse(localStorage.getItem(key) ?? "{}").pinned,
+				sectionExpandedOverridesStorageKey,
 			),
-		).toBe("false");
+		).toBe(true);
 		expect(errors).toEqual([]);
 	});
 	for (const [width, height] of [
@@ -157,9 +159,7 @@ for (const scope of ["current", "all"] as const) {
 					.toBe(expectedColumns);
 				const bottomRail = page.locator(`${railSelector}[data-edge="bottom"]`);
 				const count = await bottomRail.locator(compactHeaderSelector).count();
-				const focusedCopy = bottomRail.locator(
-					'[data-testid="stage-header-rail-focused-card"], [data-cross-project-focused-task-sticky-edge]',
-				);
+				const focusedCopy = bottomRail.locator(focusedCopySelector);
 				const headersHeight =
 					(await bottomRail.boundingBox())!.height -
 					((await focusedCopy.count()) > 0 ? (await focusedCopy.boundingBox())!.height : 0);
@@ -201,14 +201,9 @@ for (const scope of ["current", "all"] as const) {
 		await expect(page.getByRole("tooltip").last()).toContainText(groupName);
 		const scrollRoot = page.locator(scrollRootSelector);
 		await jump.press("Enter");
-		const section =
-			scope === "current"
-				? page.locator('[data-stage-section-id="review"]')
-				: page.getByTestId("cross-project-task-switcher-section-remaining");
-		const firstCard =
-			scope === "current"
-				? section.locator("[data-task-id]").first()
-				: section.locator("[data-cross-project-task-switcher-task-id]").first();
+		const firstCard = sectionByGroupName(page, groupName)
+			.locator("[data-cross-project-task-switcher-task-id]")
+			.first();
 		await expect
 			.poll(async () => {
 				const rail = await page.locator(`${railSelector}[data-edge="top"]`).boundingBox();
@@ -218,11 +213,7 @@ for (const scope of ["current", "all"] as const) {
 			})
 			.toBeGreaterThanOrEqual(0);
 		await expect(page.getByLabel("动作结果")).toHaveText("");
-		const copySelector =
-			scope === "current"
-				? '[data-testid="stage-header-rail-focused-card"]'
-				: "[data-cross-project-focused-task-sticky-edge]";
-		const focusedCopy = page.locator(copySelector);
+		const focusedCopy = page.locator(focusedCopySelector);
 		await expect(focusedCopy).toHaveCount(1);
 		const copyRow = focusedCopy.locator("xpath=ancestor::*[@data-focus-view-header-rail-row]");
 		expect(
@@ -250,11 +241,7 @@ for (const scope of ["current", "all"] as const) {
 			const errors = await openIsolatedFocusViewCompactGroupHeadersBrowserHarness(page, scope, {
 				usesPinnedFixtures: true,
 			});
-			const pinnedSection = page.locator(
-				scope === "current"
-					? '[data-task-pinboard-container="focus-view-section"]'
-					: '[data-testid="cross-project-task-switcher-section-pinned"]',
-			);
+			const pinnedSection = page.locator(pinnedSectionSelector);
 			await pinnedSection.getByRole("button", { name: "收起 Pinned", exact: true }).tap();
 			const pinnedHeader = page.locator(`${railSelector} [data-focus-view-group-header-rail-entry="pinned"]`);
 			await expect(pinnedHeader).toBeVisible();
@@ -270,24 +257,12 @@ for (const scope of ["current", "all"] as const) {
 	});
 }
 
-test("当前项目压缩项的更多菜单保留批量操作且不触发跳转", async ({ page }) => {
-	await openIsolatedFocusViewCompactGroupHeadersBrowserHarness(page, "current");
-	await setFocusViewTaskListScrollFractionAndWaitForLayout(page, 0);
-	const trigger = page.getByRole("button", { name: "已结案 更多操作", exact: true });
-	const scrollRoot = page.locator(scrollRootSelector);
-	const before = await scrollRoot.evaluate((root) => root.scrollTop);
-	await trigger.click();
-	await page.getByRole("menuitem", { name: "永久删除已结案任务", exact: true }).click();
-	await expect(page.getByLabel("动作结果")).toHaveText("清空已结案");
-	expect(await scrollRoot.evaluate((root) => root.scrollTop)).toBe(before);
-});
-
 test("All projects 压缩 Recent 保留筛选浮层，数量变化不改变排列", async ({ page }) => {
 	await openIsolatedFocusViewCompactGroupHeadersBrowserHarness(page, "all");
 	await setFocusViewTaskListScrollFractionAndWaitForLayout(page, 0);
 	const recent = page.locator(`${railSelector} [data-focus-view-group-header-rail-entry="remaining"]`);
-	await recent.getByRole("button", { name: /Recent 筛选与排序/ }).click();
-	await expect(page.getByRole("dialog", { name: "Recent 筛选与排序", exact: true })).toBeVisible();
+	await recent.getByRole("button", { name: /^Recent 筛选，/ }).click();
+	await expect(page.getByRole("dialog", { name: "Recent 筛选", exact: true })).toBeVisible();
 	await page.keyboard.press("Escape");
 	const before = await recent.boundingBox();
 	await page.getByRole("button", { name: "增加分组数量", exact: true }).click();

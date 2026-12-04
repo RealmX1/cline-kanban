@@ -256,7 +256,16 @@ describe("createWorkspaceMetadataMonitor", () => {
 			taskCardBoardColumnId: "in_progress",
 			taskCardAutoReviewEnabled: false,
 		};
-		const resolveTip = async () => BASE_REF_TIP_COMMIT;
+		const resolveTip = async (declaredBaseRef: string) => ({
+			declaredBaseRef,
+			declaredBaseRefTipCommit: BASE_REF_TIP_COMMIT,
+			effectiveBaseRef: declaredBaseRef,
+			effectiveBaseRefTipCommit: BASE_REF_TIP_COMMIT,
+			repositoryDefaultBranch: "main",
+			repositoryDefaultBranchTipCommit: BASE_REF_TIP_COMMIT,
+			baseRefComparisonTargetKind: "declared_base_ref" as const,
+			isEffectiveBaseRefRepositoryDefaultBranch: declaredBaseRef === "main",
+		});
 		const first = await loadTaskWorkspaceMetadata("workspace-1", WORKSPACE_PATH, target, null, resolveTip);
 		expect(first?.data.headCommit).not.toBeNull();
 		gitChangeTokenMocks.computeWorktreeGitChangeToken.mockResolvedValue("changed-token");

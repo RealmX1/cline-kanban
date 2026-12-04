@@ -93,10 +93,11 @@ describe.skipIf(process.platform === "win32")("隔离 tmux 清理保全父 serve
 		},
 	);
 
-	it("socket 被替换时拒绝清理；恢复原归属后可幂等收尾", () => {
+	it("C locale 下核对 socket 归属，恢复被替换的 socket 后可幂等收尾", () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
-		const parentServer = createIsolatedTestOwnedTmuxServer(fixture.createIsolatedChildProcessEnvironment());
-		const childServer = createIsolatedTestOwnedTmuxServer(fixture.createIsolatedChildProcessEnvironment());
+		const environment = fixture.createIsolatedChildProcessEnvironment({ LC_ALL: "C" });
+		const parentServer = createIsolatedTestOwnedTmuxServer(environment);
+		const childServer = createIsolatedTestOwnedTmuxServer(environment);
 		const savedSocketPath = `${childServer.socketPath}.original`;
 		try {
 			expect(() => childServer.runTmuxCommand(["-S", parentServer.socketPath, "kill-server"])).toThrow();

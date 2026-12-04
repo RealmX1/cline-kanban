@@ -1,21 +1,61 @@
-import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
-for (const width of [390, 1280])
-	test(`API 主备设置在 ${width}px 下保存、取消并重新读取`, async ({ page }) => {
+const deepseekPreset = {
+	id: "deepseek",
+	name: "DeepSeek",
+	baseUrl: "https://api.deepseek.com",
+	models: [{ id: "deepseek-v4-flash", name: "DeepSeek Flash", imageInput: false, reasoning: ["none", "low"] }],
+};
+const preferred = { modelProviderId: "minimax", modelId: null, reasoning: "kanban_default" };
+const fallback = { modelProviderId: "deepseek", modelId: null, reasoning: "kanban_default" };
+for (const width of [390, 1280]) {
+	test(`辅助 AI 设置在 ${width}px 下添加预设、按用途编辑提示词并持久化`, async ({ page }) => {
 		await page.setViewportSize({ width, height: 850 });
-		let saved = { preferredModelProviderId: "minimax", fallbackModelProviderId: "deepseek" as string | null };
+		type Settings = {
+			sharedRoute: { preferred: typeof preferred; fallback: typeof fallback | null };
+			purposeRoutes: object;
+			systemPrompts: Record<string, string>;
+		};
+		let saved: Settings = { sharedRoute: { preferred, fallback }, purposeRoutes: {}, systemPrompts: {} };
+		const providers: Record<string, unknown>[] = [];
 		let writes = 0;
 		await page.route("**/api/trpc/**", async (route) => {
 			const url = new URL(route.request().url());
 			const names = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
 			const input = route.request().postDataJSON() ?? JSON.parse(url.searchParams.get("input") ?? "{}");
 			const replies = names.map((name, index) => {
-				if (name === "support.setTaskAssistanceModelProviderRoutingSettings") {
-					saved = input[index];
-					writes++;
+				const value = input[index];
+				switch (name) {
+					case "notificationIntelligence.saveProvider":
+						providers.push({ ...value.profile, credentialConfigured: true, credentialStatusMessage: null });
+						return { result: { data: { ok: true } } };
+					case "notificationIntelligence.saveSettings":
+						saved = value.auxiliaryAi;
+						writes++;
+						return { result: { data: { ok: true } } };
+					case "notificationIntelligence.speechModels":
+						return { result: { data: [] } };
+					default:
+						return {
+							result: {
+								data: {
+									settings: {
+										assessmentEnabled: false,
+										fallbackAfterMinutes: 10,
+										summaryLanguage: "zh-CN",
+										speechMode: "chime",
+									},
+									auxiliaryAi: saved,
+									providers,
+									defaultSystemPrompts: {
+										task_name_suggestion: "内置任务起名指引",
+										notification_assessment: "内置摘要指引",
+									},
+									providerPresets: [deepseekPreset],
+								},
+							},
+						};
 				}
-				return { result: { data: saved } };
 			});
 			await route.fulfill({ json: url.searchParams.has("batch") ? replies : replies[0] });
 		});
@@ -35,27 +75,28 @@ for (const width of [390, 1280])
 			type: "module",
 			url: "/tests/task-assistance-model-provider-routing-settings-browser-harness.tsx",
 		});
-		const primary = page.getByRole("combobox", { name: "任务分析首选 provider" });
-		const fallback = page.getByRole("combobox", { name: "任务分析备用 provider" });
-		await expect(primary).toHaveValue("minimax");
-		await expect(fallback).toHaveValue("deepseek");
-		await primary.selectOption("deepseek");
-		await fallback.selectOption("");
-		expect(writes).toBe(0);
+		const taskPrompt = page.getByRole("textbox", { name: "任务起名 System Prompt" });
+		await expect(taskPrompt).toHaveValue("内置任务起名指引");
+		await taskPrompt.fill("取消后不应保存");
 		await page.getByRole("button", { name: "取消修改" }).click();
-		await page.getByRole("button", { name: "打开分析设置" }).click();
-		await expect(primary).toHaveValue("minimax");
-		await expect(fallback).toHaveValue("deepseek");
-		await primary.selectOption("deepseek");
-		await fallback.selectOption("");
+		await page.getByRole("button", { name: "打开 AI 与播报" }).click();
+		await expect(taskPrompt).toHaveValue("内置任务起名指引");
+		await page.getByLabel("Provider 预设").selectOption("deepseek");
+		await page.getByRole("button", { name: "添加语言模型 Provider" }).click();
+		await page.getByLabel("API Key（留空保留，保存后不回显）").fill("fixture-only");
+		await page.getByLabel("默认文本模型").fill("deepseek-v4-flash");
+		await page.getByLabel("共享备用 Provider").selectOption("");
+		await page.getByLabel("共享首选 Provider").selectOption("deepseek");
+		await page.getByLabel("共享首选 Reasoning effort").selectOption("low");
+		await taskPrompt.fill("为测试任务生成名称");
 		await page.getByRole("button", { name: "保存设置" }).click();
 		await expect.poll(() => writes).toBe(1);
-		await page.getByRole("button", { name: "打开分析设置" }).click();
-		await expect(primary).toHaveValue("deepseek");
-		await expect(fallback).toHaveValue("");
-		await expect(page.getByText("模型：configured-model · 凭据已配置")).toBeVisible();
+		await expect(taskPrompt).toBeHidden();
+		await page.getByRole("button", { name: "打开 AI 与播报" }).click();
+		await expect(taskPrompt).toHaveValue("为测试任务生成名称");
+		await expect(page.getByLabel("共享首选 Reasoning effort")).toHaveValue("low");
+		await page.getByRole("button", { name: "恢复默认提示词" }).click();
+		await expect(taskPrompt).toHaveValue("内置任务起名指引");
 		expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-		const directory = process.env.KANBAN_TASK_ASSISTANCE_BROWSER_EVIDENCE_DIRECTORY;
-		if (directory)
-			await page.screenshot({ path: join(directory, `api-routing-settings-${width}px.png`), fullPage: true });
 	});
+}

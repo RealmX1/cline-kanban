@@ -114,7 +114,7 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 			buildStartRequest({
 				persistedTaskSessionSummaryForProgressRestoration: persisted,
 				observedAgentNativeConversationSessionIdentity: persisted.agentNativeConversationSessionIdentity,
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 			}),
 		);
 		expect(emittedSummaries[0]?.agentCurrentWorkPhaseGoal).toEqual(persisted.agentCurrentWorkPhaseGoal);
@@ -127,13 +127,18 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 	it.each(["task-1", "__home_agent__:workspace-1:omp"])("%s 的 ACP 初始请求包含共享起草指导", async (taskId) => {
 		const { service } = startServiceWithSummaryRecorder();
 		const { settleAsEstablished } = createPendingTaskConnection();
-		const started = service.startTaskSession(buildStartRequest({ taskId }));
+		const prompt = "$cline-kanban-local-deploy";
+		const started = service.startTaskSession(buildStartRequest({ taskId, prompt }));
 		const connection = createIdentityTestConnection("guidance-test-native-id");
 		settleAsEstablished(connection);
 		await started;
 		expect(connection.prompt).toHaveBeenCalledExactlyOnceWith([
 			{ type: "text", text: expect.stringContaining(renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()) },
 		]);
+		expect(connection.prompt).toHaveBeenCalledExactlyOnceWith([
+			{ type: "text", text: expect.stringMatching(/\n\n\$cline-kanban-local-deploy$/u) },
+		]);
+		expect(JSON.stringify(connection.prompt.mock.calls)).not.toContain("<task-initial-prompt");
 	});
 
 	it("协作 ACP 会话在连接前后均保留宿主归属", async () => {
@@ -155,13 +160,15 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 			buildStartRequest({ workspaceTaskId: "owner-task", taskConversationSessionMetadata: metadata }),
 		);
 		expect(emittedSummaries[0]?.taskConversationSessionMetadata).toEqual(metadata);
-		expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledWith(
-			expect.objectContaining({
-				env: expect.objectContaining({
-					KANBAN_TASK_ID: "owner-task",
-					KANBAN_TASK_CONVERSATION_SESSION_ID: TASK_ID,
+		await vi.waitFor(() =>
+			expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledWith(
+				expect.objectContaining({
+					env: expect.objectContaining({
+						KANBAN_TASK_ID: "owner-task",
+						KANBAN_TASK_CONVERSATION_SESSION_ID: TASK_ID,
+					}),
 				}),
-			}),
+			),
 		);
 		const connection = createIdentityTestConnection("collaboration-native-id");
 		acpClientConnectionRuntimeTestDouble.getConnection.mockReturnValue(connection as never);
@@ -186,7 +193,9 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 		const { settleAsEstablished } = createPendingTaskConnection();
 
 		const startedSession = service.startTaskSession(
-			buildStartRequest({ resumePriorAgentConversationWithoutResendingPrompt: true }),
+			buildStartRequest({
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
+			}),
 		);
 
 		// 连接还悬着的这一刻：卡片必须已经归用户，且成因是 "hook"（agent 只是把回合交回来了）。
@@ -237,8 +246,11 @@ describe("AcpTaskSessionService.startTaskSession 开局回合归属", () => {
 		const { settleAsFailed } = createPendingTaskConnection();
 
 		const startedSession = service.startTaskSession(
-			buildStartRequest({ resumePriorAgentConversationWithoutResendingPrompt: true }),
+			buildStartRequest({
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
+			}),
 		);
+		await vi.waitFor(() => expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledOnce());
 		settleAsFailed(new Error("omp was not found on PATH"));
 		await startedSession;
 
@@ -323,7 +335,7 @@ describe("ACP 原生身份恢复", () => {
 			);
 			const resumed = await service.startTaskSession(
 				buildStartRequest({
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 					observedAgentNativeConversationSessionIdentity: persisted.agentNativeConversationSessionIdentity,
 					persistedTaskSessionSummaryForProgressRestoration: persisted,
 				}),
@@ -356,7 +368,11 @@ describe("ACP 原生身份恢复", () => {
 			[TASK_ID, "后续用户正文"],
 		]);
 		await service.stopTaskSession(TASK_ID);
-		await service.startTaskSession(buildStartRequest({ resumePriorAgentConversationWithoutResendingPrompt: true }));
+		await service.startTaskSession(
+			buildStartRequest({
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
+			}),
+		);
 		expect(listener).toHaveBeenCalledTimes(2);
 	});
 	it("保存协议 ID，下一次恢复按此 ID 且不重发 prompt", async () => {
@@ -367,7 +383,10 @@ describe("ACP 原生身份恢复", () => {
 		expect(service.getSummary(TASK_ID)?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe("native-A");
 		await service.stopTaskSession(TASK_ID);
 		await service.startTaskSession(
-			buildStartRequest({ resumePriorAgentConversationWithoutResendingPrompt: true, startInPlanMode: true }),
+			buildStartRequest({
+				priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
+				startInPlanMode: true,
+			}),
 		);
 		expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenLastCalledWith(
 			expect.objectContaining({ observedAgentNativeSessionId: "native-A", startInPlanMode: false }),
@@ -387,10 +406,20 @@ describe("ACP 原生身份恢复", () => {
 		expect(after.runtimeSessionIncarnationId).toBe(before.runtimeSessionIncarnationId);
 		expect(isCurrent()).toBe(true);
 	});
+	it("提示词准备期间停止会话时取消连接启动", async () => {
+		const { service } = startServiceWithSummaryRecorder();
+		const start = service.startTaskSession(buildStartRequest({ prompt: "" }));
+		await service.stopTaskSession(TASK_ID);
+		await start;
+		expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).not.toHaveBeenCalled();
+		expect(service.getSummary(TASK_ID)?.agentNativeConversationSessionIdentity).toBeUndefined();
+	});
+
 	it("停止后才完成的旧连接不能覆盖会话身份", async () => {
 		const { service } = startServiceWithSummaryRecorder();
 		const pending = createPendingTaskConnection();
 		const start = service.startTaskSession(buildStartRequest({ prompt: "" }));
+		await vi.waitFor(() => expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledOnce());
 		const isCurrent =
 			acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0].isRuntimeSessionIncarnationCurrent;
 		expect(isCurrent()).toBe(true);
@@ -418,6 +447,7 @@ describe("ACP 原生身份恢复", () => {
 		const pending = createPendingTaskConnection();
 		const beforeAgentProcessLaunch = vi.fn(async (_summary: RuntimeTaskSessionSummary) => undefined);
 		const originalStart = service.startTaskSession(buildStartRequest({ prompt: "", beforeAgentProcessLaunch }));
+		await vi.waitFor(() => expect(acpClientConnectionRuntimeTestDouble.startTaskConnection).toHaveBeenCalledOnce());
 		const launchBoundary =
 			acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0].beforeAgentProcessLaunch;
 		await launchBoundary();

@@ -44,7 +44,7 @@ function Harness({
 	readOnly?: boolean;
 	renderOverlay?: boolean;
 }) {
-	controller = useTaskCardStickers({ card: taskCard, workspaceId, readOnly, isDragging: false });
+	controller = useTaskCardStickers({ card: taskCard, workspaceId, readOnly });
 	return (
 		<div ref={controller.cardElementRef}>{renderOverlay ? <TaskCardStickers controller={controller} /> : null}</div>
 	);

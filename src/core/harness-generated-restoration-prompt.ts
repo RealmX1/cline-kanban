@@ -8,10 +8,15 @@ const CLAUDE_TASK_NOTIFICATION_STATUS_PATTERN = /<status>\s*([^<]*?)\s*<\/status
 // 只截第一段 <summary>，刻意不含 <result>：本活体子 agent 的完成通知会把整篇汇报原样塞进 <result>，
 // 那段正文完全可能顺口写到「from the previous session」，用整条通知去匹配跨会话标记就会误伤。
 const CLAUDE_TASK_NOTIFICATION_SUMMARY_TEXT_PATTERN = /<summary>([\s\S]*?)<\/summary>/i;
-// harness 给跨会话遗留孤儿写的明示标记，两种形态都带这一句：
-//   子 agent：「No completion record was found for N background agents from the previous session」
-//   后台 shell 命令：「No completion record was found for this background shell command from the previous session」
-const CLAUDE_TASK_NOTIFICATION_PREVIOUS_SESSION_ORPHAN_MARKER_PATTERN = /from the previous session/i;
+// harness 给跨会话遗留孤儿写的明示标记。措辞随版本变化，任一命中即可：
+//   较早版本：「No completion record was found for … from the previous session」；
+//   2.1.333 实测（2026-12-01）：子 agent「Background agent "X" didn't finish before the previous session ended」、
+//     后台 shell 命令「Background shell command didn't finish before the previous session ended」；
+//     自动续跑失败「Background agent "X" from the previous session couldn't be restarted: …」。
+// 同版本实测中这些遗留通知只写入转录（queueTranscriptOnly），不经 UserPromptSubmit；本判据是它们
+// 将来若改走 UserPromptSubmit 时的防线。
+const CLAUDE_TASK_NOTIFICATION_PREVIOUS_SESSION_ORPHAN_MARKER_PATTERN =
+	/from the previous session|before the previous session ended/i;
 
 // 只认 Claude 自己生成、结构完整的 <task-notification> 包裹；绝不按模糊关键词拦普通用户消息。
 export function isClaudeHarnessGeneratedTaskNotificationPrompt(promptText: string | undefined): boolean {

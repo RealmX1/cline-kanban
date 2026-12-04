@@ -213,7 +213,7 @@ function Harness() {
 							<div ref={panelRef} className="relative p-2" {...hover.panelPointerHandlers}>
 								<CrossProjectRecentlyActiveTaskSwitcherTaskRow
 									entryInProject={entryInProject}
-									section="remaining"
+									sectionId="remaining"
  promptCacheWarmthEstimate={promptCacheWarmthEstimate}
 									isFocused={false}
 									isUnreadHandoff={hasUnread}
@@ -225,7 +225,7 @@ function Harness() {
 									onTogglePinnedToTaskPinboard={() => {}}
 									onKeepExpandedInListAsFullTaskCard={toggleKeptExpanded}
 									rowHoverExpansionTriggerProps={hover.buildRowHoverExpansionTriggerProps(
-										{ entryKey: "project-a:layout-task", section: "remaining" },
+										{ entryKey: "project-a:layout-task", sectionId: "remaining" },
 										isKeptExpanded ? "kept_expanded_in_list" : "compact_row",
 									)}
 									fullTaskCard={
@@ -259,10 +259,10 @@ function Harness() {
 								/>
 							</div>
 						</section>
-						<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="project-specific">
-							<h2 className="mb-6">Project Specific</h2>
+						<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="focused-copy">
+							<h2 className="mb-6">Focus View 焦点副本</h2>
 							<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
-								<TaskCardBody card={card} columnId="in_progress" sessionSummary={summary} workspacePath={`/isolated/${projectName}`} onClick={openTask} />
+								<TaskCardBody card={card} columnId="in_progress" sessionSummary={summary} workspacePath={`/isolated/${projectName}`} renderRole="focused_task_card_copy_in_cross_project_task_switcher" />
 							</TaskCardBodyVisualDensityProvider>
 						</section>
 						<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="standard-board">

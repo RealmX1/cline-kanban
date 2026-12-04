@@ -53,6 +53,7 @@ interface TaskEditorCreationSubmissionServiceDependencies {
 		scope: RuntimeTrpcWorkspaceScope,
 		card: RuntimeBoardCard,
 		evidence: KanbanRequestOriginActorEvidence,
+		resolvedStartupSettings?: RuntimeCreationResolvedSettings,
 	) => Promise<unknown>;
 	applyAcceptedRelations: (
 		input: ApplyReferenceRelationModelingChangesRequest,
@@ -298,6 +299,7 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 							current.scope,
 							cardWithFrozenStartupSettings,
 							record.acceptedUserAuthorization.requestOriginActorEvidence,
+							settings,
 						);
 					}
 					// 保存成功是历史事实，后续换世或删除只阻止执行，不能撤回保存确认。

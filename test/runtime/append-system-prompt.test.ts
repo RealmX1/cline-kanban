@@ -120,10 +120,11 @@ describe("精简的角色提示", () => {
 		const prompt = render();
 		const guidance = renderTaskInitialPromptAuthoringAndStartupSettingsGuidance();
 		expect(prompt?.split(guidance)).toHaveLength(2);
-		expect(prompt).toContain("## TLDR");
+		expect(prompt).toContain("## 目标");
 		expect(prompt).toContain("startInPlanMode 与权限独立");
-		expect(prompt).toContain("用户原话与来源");
-		expect(prompt).toContain("unknown");
+		expect(prompt).toContain("用户指定一句话或只写 skill 名时");
+		expect(prompt).toContain("task get-current-task --include-source-request");
+		expect(prompt).not.toContain("task-startup-setting-decisions");
 		expect(prompt).not.toContain("固定候选 RVF");
 		expect(prompt).not.toContain("rvf-land");
 	});
@@ -132,8 +133,8 @@ describe("精简的角色提示", () => {
 			resolveAgentGuidanceDocumentPath("task-authoring-and-startup-settings.md"),
 			"utf8",
 		);
-		expect(authoring).toContain("source-request-id");
-		expect(authoring).toContain("XML 文本转义");
+		expect(authoring).toContain("## 约束");
+		expect(authoring).toContain("--include-source-request");
 		expect(authoring).toContain("resolvedSettings");
 		const reference = readFileSync(resolveAgentGuidanceDocumentPath("kanban-command-reference.md"), "utf8");
 		expect(reference).toContain("task delete");

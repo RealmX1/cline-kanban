@@ -21,6 +21,7 @@ import {
 } from "./backlog-task-description-last-updated-ordering";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "./task-agent-permission-mode";
 import { createUniqueTaskId } from "./task-id";
+import { resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock } from "./task-peer-instance-ownership-transfer-execution-gate";
 import { isTaskCardShelved } from "./task-shelving-state";
 import { resolveTaskTitle } from "./task-title";
 
@@ -358,7 +359,7 @@ export function deleteTasksFromBoard(board: RuntimeBoardData, taskIds: Iterable<
 
 // 卡片落进目标列的位置。缺省（不传 insertAtIndex）= 列顶，即历来的「最近移入在最上」语义。
 export interface RuntimeMoveTaskTargetColumnPlacement {
-	// 拖放落点：目标列里**插入之后**这张卡所在的下标（与 @hello-pangea/dnd 的 destination.index 同义）。
+	// 落点：目标列里**插入之后**这张卡所在的下标；缺省 = 列顶。
 	// 越界时钳到 [0, 目标列现有卡数]，不报错——落点是 UI 几何的近似值，列在请求途中被别人改过也不该让移列失败。
 	insertAtIndex?: number;
 }
@@ -396,7 +397,12 @@ export function moveTaskToColumn(
 			fromColumnId: null,
 		};
 	}
-	if (found.columnId === targetColumnId || isTaskCardShelved(found.task)) {
+	// 搁置卡与跨实例认领围栏中的卡都不自动移列（迁出中、已迁出、等待来源确认）。
+	if (
+		found.columnId === targetColumnId ||
+		isTaskCardShelved(found.task) ||
+		resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(found.task) !== null
+	) {
 		return {
 			moved: false,
 			board,

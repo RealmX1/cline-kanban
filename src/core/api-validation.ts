@@ -202,10 +202,13 @@ export function parseProjectAddRequest(value: unknown): RuntimeProjectAddRequest
 	if (!path && !gitUrl) {
 		throw new Error("Either path or gitUrl is required.");
 	}
+	// 授权原话与路径预览指纹必须原样带过去：非界面调用的显式登记要靠它们核对（丢了就永远过不了授权）。
 	return {
 		path,
 		gitUrl,
 		initializeGit: parsed.initializeGit,
+		...(parsed.authorization ? { authorization: parsed.authorization } : {}),
+		...(parsed.previewFingerprint ? { previewFingerprint: parsed.previewFingerprint } : {}),
 	};
 }
 

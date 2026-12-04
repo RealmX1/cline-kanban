@@ -1,6 +1,5 @@
 import { access, lstat, mkdir, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
-
 import type {
 	RuntimeTaskWorkspaceInfoResponse,
 	RuntimeTaskWorktreeMode,
@@ -17,6 +16,7 @@ import {
 	assertIndependentTaskSourceLandedBeforeInitialStart,
 	readValidatedIndependentTaskCreationRecord,
 } from "../independent-task-creation/source-task-landing-gate";
+import { resolvePeerTaskClaimWorktreeSource } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-worktree-source";
 import {
 	getRuntimeHomePath,
 	getTaskWorktreesHomePath,
@@ -24,7 +24,9 @@ import {
 	loadWorkspaceContext,
 } from "../state/workspace-state";
 import { withTaskClosureLifecycleLocks } from "../task-closure/task-closure-operation-store";
+import { resolveEffectiveTaskBaseRef } from "./effective-task-base-ref-resolution";
 import { getGitCommandErrorMessage, getGitStdout, readGitHeadInfo, runGit } from "./git-utils";
+import { materializeGitWorkingStateIntoDetachedWorktree } from "./git-working-state-transfer";
 import { recordTaskWorktreeCreationCommitProvenance } from "./task-commit-integration-provenance";
 import { getWorkspaceFolderLabelForWorktreePath, normalizeTaskIdForWorktreePath } from "./task-worktree-path";
 import { listTurbopackNodeModulesSymlinkSkipPaths } from "./task-worktree-turbopack";
@@ -177,7 +179,7 @@ function getTrashedTaskPatchesRootPath(): string {
 	return join(getRuntimeHomePath(), KANBAN_TRASHED_TASK_PATCHES_DIR_NAME);
 }
 
-function getTaskWorktreePath(repoPath: string, taskId: string): string {
+export function getTaskWorktreePath(repoPath: string, taskId: string): string {
 	const workspaceLabel = getWorkspaceFolderLabelForWorktreePath(repoPath);
 	return join(getWorktreesRootPath(taskId), workspaceLabel);
 }
@@ -581,27 +583,38 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 						};
 					}
 
+					const owningCard = (await loadWorkspaceBoardById(context.workspaceId)).columns
+						.flatMap((column) => column.cards)
+						.find((card) => card.id === taskId);
+					// 跨实例认领而来、还在等来源确认的卡：从认领材料物化，不从 baseRef 新建，也不套用暂存补丁。
+					// 它的起点是材料里的来源 HEAD，所以本机不需要认得来源的 baseRef（来源常从本机没有的本地分支起步）。
+					const peerTaskClaimWorktreeSource = owningCard
+						? await resolvePeerTaskClaimWorktreeSource({ workspaceId: context.workspaceId, card: owningCard })
+						: null;
 					const baseRefResult = await runGit(context.repoPath, [
 						"rev-parse",
 						"--verify",
 						`${requestedBaseRef}^{commit}`,
 					]);
-					if (!baseRefResult.ok) {
-						return {
-							ok: false,
-							path: null,
-							baseRef: requestedBaseRef,
-							baseCommit: null,
-							error: getWorktreeBaseRefResolutionErrorMessage(
-								requestedBaseRef,
-								baseRefResult.stderr || baseRefResult.output,
-							),
-						};
+					// 认领来的卡解析不到 baseRef 时，以来源 HEAD 作创建时的 base 记录（宁可少算任务提交，不把别人的提交算进来）；
+					// 来源记下的 base 边界随附属存储迁移（M3）。
+					const requestedBaseCommit: string = baseRefResult.ok
+						? baseRefResult.stdout
+						: (peerTaskClaimWorktreeSource?.headCommit ?? "");
+					if (!peerTaskClaimWorktreeSource) {
+						if (!baseRefResult.ok) {
+							return {
+								ok: false,
+								path: null,
+								baseRef: requestedBaseRef,
+								baseCommit: null,
+								error: getWorktreeBaseRefResolutionErrorMessage(
+									requestedBaseRef,
+									baseRefResult.stderr || baseRefResult.output,
+								),
+							};
+						}
 					}
-					const requestedBaseCommit = baseRefResult.stdout;
-					const owningCard = (await loadWorkspaceBoardById(context.workspaceId)).columns
-						.flatMap((column) => column.cards)
-						.find((card) => card.id === taskId);
 					if (owningCard) {
 						await readValidatedIndependentTaskCreationRecord(context.workspaceId, owningCard);
 						await assertIndependentTaskSourceLandedBeforeInitialStart({
@@ -628,8 +641,12 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 					)
 						await restoreSourceGitObjectSnapshot(context.repoPath, inheritedSnapshotDirectory);
 
-					const storedPatch = await findTaskPatch(taskId);
-					let baseCommit = storedPatch?.commit ?? inheritedSnapshot?.headCommit ?? requestedBaseCommit;
+					const storedPatch = peerTaskClaimWorktreeSource ? null : await findTaskPatch(taskId);
+					let baseCommit =
+						peerTaskClaimWorktreeSource?.headCommit ??
+						storedPatch?.commit ??
+						inheritedSnapshot?.headCommit ??
+						requestedBaseCommit;
 					let warning: string | undefined;
 
 					if (await pathExists(worktreePath)) {
@@ -665,6 +682,18 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 							"Could not restore the saved task patch onto its original commit. Started from the task base ref instead.";
 						await getGitStdout(["worktree", "add", "--detach", worktreePath, baseCommit], context.repoPath);
 					}
+					if (peerTaskClaimWorktreeSource) {
+						try {
+							await materializeGitWorkingStateIntoDetachedWorktree({
+								worktreePath,
+								indexCommit: peerTaskClaimWorktreeSource.indexCommit,
+								worktreeCommit: peerTaskClaimWorktreeSource.worktreeCommit,
+							});
+						} catch (error) {
+							await removeTaskWorktreeInternal(context.repoPath, worktreePath);
+							throw error;
+						}
+					}
 					await prepareNewTaskWorktree(context.repoPath, worktreePath);
 					if (inheritedSnapshotDirectory && !storedPatch) {
 						try {
@@ -684,10 +713,15 @@ export async function ensureTaskWorktreeIfDoesntExist(options: {
 						}
 					}
 
+					const resolvedEffectiveBaseForProvenance = await resolveEffectiveTaskBaseRef(
+						context.repoPath,
+						requestedBaseRef,
+					);
 					await recordTaskWorktreeCreationCommitProvenance({
 						workspaceId: context.workspaceId,
 						taskId,
-						baseRef: requestedBaseRef,
+						baseRef: resolvedEffectiveBaseForProvenance.effectiveBaseRef,
+						declaredBaseRef: requestedBaseRef,
 						// restored patch 可能以旧 task HEAD 为物理 checkout 起点；所有权边界仍必须是
 						// task 所声明的 baseRef tip，否则会把旧 task commits 静默当成 base 历史。
 						initialBaseCommit: inheritedSnapshot?.headCommit ?? requestedBaseCommit,
@@ -724,6 +758,8 @@ export async function deleteTaskWorktree(options: {
 	taskId: string;
 	worktreeMode?: RuntimeTaskWorktreeMode;
 	assertCleanupStillAuthorizedBeforeRemoval?: () => Promise<void>;
+	// 丢弃一份从未执行过的物化（例如跨实例认领被中止）时不留补丁：那份内容在来源上原样保留着。
+	skipTaskPatchCaptureBeforeRemoval?: boolean;
 }): Promise<RuntimeWorktreeDeleteResponse> {
 	try {
 		// Inplace tasks share an existing worktree owned by another session; never delete it.
@@ -746,11 +782,12 @@ export async function deleteTaskWorktree(options: {
 		}
 
 		try {
-			await captureTaskPatch({
-				repoPath: options.repoPath,
-				taskId,
-				worktreePath,
-			});
+			if (!options.skipTaskPatchCaptureBeforeRemoval)
+				await captureTaskPatch({
+					repoPath: options.repoPath,
+					taskId,
+					worktreePath,
+				});
 		} catch {
 			// Patch capture is best-effort. A corrupted or partially-created
 			// worktree (e.g. plain directory, no git init) should still be removed.

@@ -143,7 +143,7 @@ describe("自动恢复意图的持久重建", () => {
 			expect.objectContaining({
 				automaticFailureContinuationEpisodeId: saved.episodeId,
 				prompt: "",
-				resumePriorAgentConversationWithoutResendingPrompt: true,
+				priorAgentConversationResumption: { resumptionCause: "automatic_agent_failure_continuation" },
 				binary: "original-codex",
 				args: ["--model", "original-model", "--dangerously-bypass-approvals-and-sandbox"],
 				env: { CODEX_HOME: "/isolated/original-codex-home" },

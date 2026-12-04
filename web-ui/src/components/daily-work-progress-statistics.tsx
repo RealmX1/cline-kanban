@@ -1,7 +1,12 @@
 import {
+	formatDailyWorkProgressMinuteOfDay,
+	listDailyWorkProgressWorkDayStartMinuteOptions,
+} from "@runtime-daily-work-progress-work-day";
+import {
 	ArrowUpRight,
 	CheckCheck,
 	ChevronDown,
+	Coins,
 	MessagesSquare,
 	Send,
 	Sparkles,
@@ -9,6 +14,11 @@ import {
 	Trophy,
 	X,
 } from "lucide-react";
+import { DailyWorkProgressTokenUsageSection } from "@/components/daily-work-progress-token-usage";
+import {
+	formatDailyWorkProgressCostUsd,
+	formatDailyWorkProgressTokenCount,
+} from "@/components/daily-work-progress-token-usage-heatmap";
 import { cn } from "@/components/ui/cn";
 import type { DailyWorkProgressStatisticsController } from "@/hooks/use-daily-work-progress-statistics";
 import type { RuntimeDailyWorkProgressAchievement, RuntimeDailyWorkProgressMetric } from "@/runtime/types";
@@ -34,6 +44,7 @@ const METRIC_PRESENTATION = {
 	{ label: string; shortLabel: string; icon: typeof Send; color: string; priority: number }
 >;
 const ALL_METRICS: RuntimeDailyWorkProgressMetric[] = ["entered_validation", "entered_done", "human_prompt"];
+const WORK_DAY_START_OPTIONS = listDailyWorkProgressWorkDayStartMinuteOptions();
 const formatCount = (value: number) => value.toLocaleString("zh-CN");
 export function describeDailyWorkProgressAchievement(achievement: RuntimeDailyWorkProgressAchievement): string {
 	const label = METRIC_PRESENTATION[achievement.metric].label;
@@ -68,7 +79,7 @@ export function DailyWorkProgressSummaryButton({ progress }: { progress: DailyWo
 			aria-expanded={progress.isExpanded}
 			aria-controls="daily-work-progress-expanded-region"
 			data-verification-anchor="daily-work-progress-summary"
-			title={`${scope} · 今天实际进入各阶段的任务数，同一任务每阶段只计一次`}
+			title={`${scope} · 本工作日（${formatDailyWorkProgressMinuteOfDay(progress.workDayStartMinuteOfDay)} 切日）实际进入各阶段的任务数，同一任务每阶段只计一次`}
 			className={cn(
 				"inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-xs text-text-secondary hover:bg-surface-3 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent",
 				progress.isExpanded && "bg-surface-3 text-text-primary",
@@ -91,6 +102,17 @@ export function DailyWorkProgressSummaryButton({ progress }: { progress: DailyWo
 			) : (
 				<span>{progress.error ? "暂不可用" : "…"}</span>
 			)}
+			{progress.tokenUsage.summary?.status === "ready" ? (
+				<span
+					className="hidden items-center gap-1 lg:inline-flex"
+					title={`今日 token 总量 · 等效 API 价格 ${formatDailyWorkProgressCostUsd(progress.tokenUsage.summary.today.estimatedCostUsd)}（价目 ${progress.tokenUsage.summary.priceSnapshot.asOfDate}）`}
+				>
+					<Coins size={12} className="text-accent" aria-hidden="true" />
+					<span className="font-mono tabular-nums">
+						{formatDailyWorkProgressTokenCount(progress.tokenUsage.summary.today.totalTokens)}
+					</span>
+				</span>
+			) : null}
 			<ChevronDown
 				size={12}
 				className={cn("transition-transform motion-reduce:transition-none", progress.isExpanded && "rotate-180")}
@@ -153,6 +175,30 @@ export function DailyWorkProgressExpandedRegion({
 					<span className="text-[11px] text-text-secondary">
 						{summary?.dateKey} {summary?.coverage.status !== "complete" && summary ? "· 已记录" : ""}
 					</span>
+					<label
+						className="inline-flex items-center gap-1 text-[11px] text-text-secondary"
+						title="工作日从这个本地时间开始；之前的活动算作前一个工作日。所有设备共用这个设置。"
+					>
+						<span>日界线</span>
+						<select
+							aria-label="工作日日界线"
+							value={progress.workDayStartMinuteOfDay}
+							disabled={progress.isSavingWorkDayStart}
+							onChange={(event) => progress.changeWorkDayStart(Number(event.target.value))}
+							className="rounded border border-border bg-surface-2 px-1.5 py-1 font-mono text-xs text-text-primary focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-60"
+						>
+							{WORK_DAY_START_OPTIONS.map((minute) => (
+								<option key={minute} value={minute}>
+									{formatDailyWorkProgressMinuteOfDay(minute)}
+								</option>
+							))}
+						</select>
+					</label>
+					{progress.workDayStartError ? (
+						<span role="alert" className="text-[11px] text-status-orange">
+							{progress.workDayStartError}
+						</span>
+					) : null}
 					<div className="ml-auto flex items-center gap-2">
 						{progress.isAutomaticallyExpanded ? (
 							<span className="hidden text-[11px] text-text-secondary sm:inline">稍后自动收起</span>
@@ -250,6 +296,7 @@ export function DailyWorkProgressExpandedRegion({
 								" / ",
 							) || "等待完整记录"}
 						</p>
+						<DailyWorkProgressTokenUsageSection tokenUsage={progress.tokenUsage} />
 						{summary.recentAccomplishments.length ? (
 							<div className="flex min-w-0 flex-col gap-1 border-t border-border pt-2">
 								{summary.recentAccomplishments.map((accomplishment, index) => (

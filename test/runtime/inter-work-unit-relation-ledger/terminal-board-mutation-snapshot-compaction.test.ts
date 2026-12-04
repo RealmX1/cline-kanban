@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readDiagnosticEventJournalRecords } from "../../../src/diagnostics/diagnostic-event-journal-record-reader";
 import { waitForPendingDiagnosticEventJournalWrites } from "../../../src/diagnostics/rotating-jsonl-diagnostic-event-journal";
 import { InterWorkUnitRelationLedgerDatabaseWorkerClient } from "../../../src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker-client";
 import { createTempDir } from "../../utilities/temp-dir";
@@ -38,6 +39,10 @@ async function restartLedgerWorker() {
 	await ledgerClient.close();
 	ledgerClient = new InterWorkUnitRelationLedgerDatabaseWorkerClient(fixture.path);
 	await ledgerClient.readWorkspaceTaskMutationCaptureState("isolated-workspace", null);
+}
+// 经读取侧入口读通道全部分段：journal 按日分段落在 `<root>/<channel>/` 下，不要拼单文件路径。
+function readCompactionJournalRecords() {
+	return readDiagnosticEventJournalRecords("terminal-board-mutation-snapshot-compaction", null);
 }
 function remainingHistoricalSnapshotCount() {
 	return (
@@ -143,15 +148,7 @@ describe("终态看板恢复快照压缩", () => {
 		await restartLedgerWorker();
 		const progressEvents = await vi.waitFor(
 			async () => {
-				const journal = await readFile(
-					join(fixture.path, "diagnostic-journals", "terminal-board-mutation-snapshot-compaction.jsonl"),
-					"utf8",
-				);
-				const events = journal
-					.split("\n")
-					.filter(Boolean)
-					.map((line) => JSON.parse(line))
-					.filter((event) => event.status === "in_progress");
+				const events = readCompactionJournalRecords().filter((event) => event.status === "in_progress");
 				expect(events).toHaveLength(3);
 				return events;
 			},
@@ -275,16 +272,7 @@ describe("终态看板恢复快照压缩", () => {
 		await restartLedgerWorker();
 		await vi.waitFor(
 			async () => {
-				const journal = await readFile(
-					join(fixture.path, "diagnostic-journals", "terminal-board-mutation-snapshot-compaction.jsonl"),
-					"utf8",
-				);
-				expect(
-					journal
-						.split("\n")
-						.filter(Boolean)
-						.map((line) => JSON.parse(line)),
-				).toContainEqual(
+				expect(readCompactionJournalRecords()).toContainEqual(
 					expect.objectContaining({
 						status: "completed",
 						lastCompactedBatchRowId: 2,
@@ -311,11 +299,7 @@ describe("终态看板恢复快照压缩", () => {
 		await restartLedgerWorker();
 		await vi.waitFor(
 			async () => {
-				const journal = await readFile(
-					join(fixture.path, "diagnostic-journals", "terminal-board-mutation-snapshot-compaction.jsonl"),
-					"utf8",
-				);
-				expect(journal).toContain('"status":"waiting_retry"');
+				expect(readCompactionJournalRecords()).toContainEqual(expect.objectContaining({ status: "waiting_retry" }));
 			},
 			{ timeout: 10_000 },
 		);

@@ -23,6 +23,7 @@ import {
 	waitForChildProcessExit,
 	waitForRuntimeServerStartupBannerOrSigkillChild,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
+import { openTaskFromViewingSystemRow, viewingSystemMainTaskRowByTaskId } from "./viewing-system-real-browser-locators";
 
 const packagedCliPath = process.env.KANBAN_COLLABORATION_SESSION_PACKAGED_CLI_PATH;
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
@@ -587,7 +588,7 @@ setInterval(() => {}, 1000);
 					baseRef: card.baseRef,
 					worktreeMode: "inplace",
 					requestedAgentSessionTransport: sessionTransport,
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				});
 				expect(mainStarted.ok, JSON.stringify(mainStarted)).toBe(true);
 				const resumed = await scoped.runtime.startTaskSession.mutate({
@@ -599,7 +600,7 @@ setInterval(() => {}, 1000);
 					worktreeMode: "inplace",
 					requestedAgentSessionTransport: sessionTransport,
 					taskConversationSessionMetadata: persistedBeforeFirstInput?.taskConversationSessionMetadata,
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				});
 				expect(resumed.ok, JSON.stringify(resumed)).toBe(true);
 				await expect
@@ -722,7 +723,7 @@ setInterval(() => {}, 1000);
 						exact: true,
 					})
 					.click();
-				await page.locator(`[data-task-id="${taskId}"] [data-task-card-title]`).click();
+				await openTaskFromViewingSystemRow(viewingSystemMainTaskRowByTaskId(page, taskId));
 				await openSessionsModule();
 				await expect.poll(() => createdSideSessionButton.isVisible()).toBe(true);
 				await expect.poll(() => unreadAnswerIndicator.count()).toBe(0);
@@ -806,7 +807,7 @@ setInterval(() => {}, 1000);
 					requestedAgentSessionTransport: sessionTransport,
 					taskConversationSessionMetadata: summary?.taskConversationSessionMetadata,
 					taskAgentPermissionMode: "bypass_all_permission_prompts",
-					resumePriorAgentConversationWithoutResendingPrompt: true,
+					priorAgentConversationResumption: { resumptionCause: "agent_session_transport_channel_switch" as const },
 				});
 			};
 			const restarted = await restartSideSession();

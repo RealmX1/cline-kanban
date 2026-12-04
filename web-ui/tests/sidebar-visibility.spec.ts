@@ -96,7 +96,7 @@ async function openSidebarHarness(page: Page, width = 1920, height = 1080) {
 }
 
 for (const platform of ["MacIntel", "Win32"]) {
-	test(`${platform} 平台精确修饰键、原生 Ctrl+B、长按和启动全部迁移`, async ({ page }) => {
+	test(`${platform} 平台精确修饰键、原生 Ctrl+B、长按，⌘⇧B 已退役不再拦截`, async ({ page }) => {
 		await page.addInitScript(
 			(platform) => Object.defineProperty(navigator, "platform", { value: platform }),
 			platform,
@@ -114,7 +114,8 @@ for (const platform of ["MacIntel", "Win32"]) {
 			await expect(leftSidebar).toBeVisible();
 		}
 		await page.keyboard.press(`${evidence.modifier}+Shift+b`);
-		await expect(page.getByLabel("启动全部请求次数")).toHaveText("1");
+		await expect(leftSidebar).toBeVisible();
+		await expect(page.getByLabel("被拦截的 ⌘⇧B 次数")).toHaveText("0");
 		await page.keyboard.down(evidence.modifier);
 		await page.keyboard.down("b");
 		await page.keyboard.down("b");
@@ -126,7 +127,7 @@ for (const platform of ["MacIntel", "Win32"]) {
 				.getByRole("button", { name: "显示任务列表", exact: true })
 				.evaluate((button) => getComputedStyle(button).backgroundColor),
 		).not.toBe(visibleSidebarButtonBackground);
-		await expect(page.getByLabel("启动全部请求次数")).toHaveText("1");
+		await expect(page.getByLabel("被拦截的 ⌘⇧B 次数")).toHaveText("0");
 	});
 }
 
@@ -179,10 +180,12 @@ for (const [width, height] of [
 		await page.getByRole("button", { name: "关闭会话创建", exact: true }).click();
 		await expect(page.getByRole("dialog")).toBeHidden();
 		await page.locator(".xterm-helper-textarea").focus();
-		const originalScrollTop = await page.locator(".kb-detail-task-list-scroll").evaluate((element) => {
-			element.scrollTop = 360;
-			return element.scrollTop;
-		});
+		const originalScrollTop = await page
+			.getByTestId("cross-project-recently-active-task-switcher-panel")
+			.evaluate((element) => {
+				element.scrollTop = 360;
+				return element.scrollTop;
+			});
 		expect(originalScrollTop).toBeGreaterThan(0);
 		await page.keyboard.press(`${evidence.modifier}+b`);
 		await expect(left).toBeHidden();
@@ -192,9 +195,11 @@ for (const [width, height] of [
 		);
 		await page.getByRole("button", { name: "显示任务列表", exact: true }).click();
 		await expect(left).toBeVisible();
-		expect(await page.locator(".kb-detail-task-list-scroll").evaluate((element) => element.scrollTop)).toBe(
-			originalScrollTop,
-		);
+		expect(
+			await page
+				.getByTestId("cross-project-recently-active-task-switcher-panel")
+				.evaluate((element) => element.scrollTop),
+		).toBe(originalScrollTop);
 		expect((await left.boundingBox())!.width).toBeCloseTo(initialLeft.width, 0);
 		expect((await agent.boundingBox())!.width).toBeCloseTo(initialAgent.width, 0);
 		expect((await agent.boundingBox())!.height).toBeCloseTo(initialAgent.height, 0);
@@ -320,7 +325,8 @@ for (const [module, expandLabel] of [
 		await page.getByRole("button", { name: "返回", exact: true }).click();
 		await expect(foreground).toHaveCount(0);
 		await expect(page).not.toHaveURL(/expandedView=/u);
-		await expect(page.locator("[inert]")).toHaveCount(0);
+		// 前景退出后不留下它设的 inert；左栏统一任务视图各行收起的浮动操作工具栏按设计常驻 inert，不算。
+		await expect(page.locator("[inert]:not([data-task-card-primary-actions])")).toHaveCount(0);
 		await page.getByRole("button", { name: "隐藏任务工作台", exact: true }).click();
 		await expect(page.locator("[data-focus-view-workbench-sidebar]")).toBeHidden();
 		const restoreWorkbench = page.getByRole("button", { name: "显示任务工作台", exact: true });

@@ -284,6 +284,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 		({
 			workspaceId,
 			taskCard,
+			boardColumnIdContainingTaskCard,
 			taskCardActionCommandKindInFlight,
 		}: {
 			workspaceId: string;
@@ -305,7 +306,18 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					taskId,
 					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
 					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
-				}).then((result) => reportTaskCardActionCommandFailure("start the task", result));
+				}).then((result) => {
+					reportTaskCardActionCommandFailure("start the task", result);
+					// 与当前项目的启动同口径：runtime 受理了但没起成会话（含「已有对话，拒绝全新开局」）时把原因报出来。
+					if (
+						result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime" &&
+						(result.response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
+							result.response.agentSessionStartOutcome === "agent_session_start_failed" ||
+							result.response.agentSessionStartOutcome ===
+								"agent_session_has_prior_conversation_so_fresh_start_was_refused")
+					)
+						notifyError(result.response.agentSessionStartFailureMessage ?? "Could not start task session.");
+				});
 			},
 			onMoveToTrashTask: () => openTaskComment(workspaceId, taskCard),
 			onMoveToValidationTask: (taskId) => {
@@ -317,6 +329,16 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 				}).then((result) => reportTaskCardActionCommandFailure("move the task to Validation", result));
 			},
 			onMoveToReviewTask: (taskId) => {
+				// Validation → Review 是撤回验证这一步（纯看板重新归类）；In Progress → Review 是交还回合。
+				if (boardColumnIdContainingTaskCard === "validation") {
+					void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
+						workspaceId,
+						taskId,
+						expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+						targetBoardColumnId: "review",
+					}).then((result) => reportTaskCardActionCommandFailure("move the task back to Review", result));
+					return;
+				}
 				void moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime({
 					workspaceId,
 					taskId,
@@ -381,8 +403,13 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 					taskCardActionCommandKindInFlight ===
 					"move_task_card_between_non_trash_columns_without_session_side_effects",
 			},
+			// In Progress 卡交还回合、Validation 卡撤回验证（无会话副作用的移列）都由「移到 Review」按钮发起；
+			// 卡体按所在列只取其一，这里两种在途都算。
 			moveToReviewLoadingById: {
-				[taskCard.id]: taskCardActionCommandKindInFlight === "move_task_card_into_review_by_handing_turn_to_user",
+				[taskCard.id]:
+					taskCardActionCommandKindInFlight === "move_task_card_into_review_by_handing_turn_to_user" ||
+					taskCardActionCommandKindInFlight ===
+						"move_task_card_between_non_trash_columns_without_session_side_effects",
 			},
 		}),
 		[

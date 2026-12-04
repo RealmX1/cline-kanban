@@ -20,8 +20,6 @@ export interface PostDeployVerificationDoneEntryClosureDialogRequestForBoardMove
 	openingRequestIdentity?: symbol;
 	taskCommentToAppendWhenMovingIntoDone?: TaskCommentToAppendWhenMovingIntoDone;
 	taskId: string;
-	// 拖拽进 Done 的落点；按钮入口缺省（列顶）。
-	insertAtIndexWithinDoneBoardColumn: number | undefined;
 	// 服务端已以 PRECONDITION_FAILED 拒绝过一次（客户端预检数据过期）。
 	runtimeRejectedMoveIntoDoneForMissingClosureReasons: boolean;
 	runtimeRejectionRevision?: number;

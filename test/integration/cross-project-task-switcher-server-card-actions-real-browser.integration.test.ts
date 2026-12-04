@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as waitForNextObservation } from "node:timers/promises";
 import { createTRPCProxyClient, httpLink } from "@trpc/client";
 import { afterEach, expect, it } from "vitest";
+import type { RuntimeBoardColumnId, RuntimeBoardData } from "../../src/core/api-contract";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME } from "../../src/core/kanban-web-ui-page-load-request-origin-nonce";
 import type { RuntimeAppRouter } from "../../src/trpc/app-router";
 import type { BrowserType, Request } from "../../web-ui/node_modules/playwright-core";
@@ -22,6 +23,13 @@ import { runTaskRetainedCommittedLineChangeRealBrowserCheck } from "./task-retai
 import { runTaskReviewGatewayResponseRecoveryRealBrowserCheck } from "./task-review-gateway-response-recovery-real-browser-check";
 import { runTaskSessionConnectionRetryGroupingRealBrowserCheck } from "./task-session-connection-retry-grouping-real-browser-check";
 import { runTaskShelvingRealBrowserCheck } from "./task-shelving-real-browser-check";
+import {
+	clickTaskCardActionOnViewingSystemRow,
+	expandViewingSystemSectionIfCollapsed,
+	taskCardActionToolbarOwnedBy,
+	viewingSystemMainTaskRow,
+	viewingSystemSection,
+} from "./viewing-system-real-browser-locators";
 
 // 显式启用真实浏览器检查，普通根套件不依赖 Chromium 安装；所有实体、PTY、账本都在 fixture HOME 内。
 const runRelationModelingBrowserCheck =
@@ -44,6 +52,17 @@ const runRealBrowserCheck =
 	runPostDeployVerificationFollowUpBrowserCheck ||
 	process.env.KANBAN_RUN_ISOLATED_CROSS_PROJECT_CARD_ACTION_REAL_BROWSER_CHECK === "1";
 const spawnedChildProcessRegistry = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
+
+// 整板保存不能把 Backlog 卡移出或删掉（Backlog 只能经启动离开，见 src/core/backlog-task-start-readiness-protected-board-state.ts）。
+// 夹具要「没有会话、却已在别的列」的卡时，以 CLI 建的卡为样，在目标列直接放一张新卡（同已提交统计夹具），再永久删除样卡。
+type FixtureCardPlacement = readonly [taskId: string, columnId: RuntimeBoardColumnId];
+function expectFixtureCardPlacements(board: RuntimeBoardData, placements: readonly FixtureCardPlacement[]): void {
+	for (const [taskId, columnId] of placements)
+		expect(
+			board.columns.find((column) => column.id === columnId)?.cards.some((card) => card.id === taskId),
+			`夹具卡片 ${taskId} 在 ${columnId}`,
+		).toBe(true);
+}
 afterEach(() => spawnedChildProcessRegistry.sigkillEveryStillRunningChildProcessAndWaitForExit());
 
 it.skipIf(!runRealBrowserCheck)(
@@ -222,6 +241,51 @@ setInterval(() => {}, 1000);
 			);
 			return result.task.id as string;
 		}
+		async function createTaskPlacedDirectlyInColumn(
+			projectPath: string,
+			workspaceId: string,
+			title: string,
+			columnId: RuntimeBoardColumnId,
+		) {
+			const templateTaskId = await createTask(projectPath, title);
+			const client = runtimeClient(workspaceId);
+			const templateState = await client.workspace.getState.query();
+			const templateCard = templateState.board.columns
+				.flatMap((column) => column.cards)
+				.find((card) => card.id === templateTaskId);
+			if (!templateCard) throw new Error(`缺少夹具样卡 ${title}`);
+			const existingTaskIds = new Set(
+				templateState.board.columns.flatMap((column) => column.cards.map((card) => card.id)),
+			);
+			let taskId = templateTaskId;
+			while (existingTaskIds.has(taskId))
+				taskId = Math.floor(Math.random() * 0xfffff)
+					.toString(16)
+					.padStart(5, "0");
+			const now = Date.now();
+			// 整板保存也不能把卡直接放进 Done：先放进 Review，再走正式的结案动作。
+			const directColumnId: RuntimeBoardColumnId = columnId === "trash" ? "review" : columnId;
+			templateState.board.columns
+				.find((column) => column.id === directColumnId)
+				?.cards.push({ ...templateCard, id: taskId, createdAt: now, updatedAt: now });
+			const placedState = await client.workspace.saveState.mutate({
+				board: templateState.board,
+				sessions: templateState.sessions,
+				expectedRevision: templateState.revision,
+			});
+			expectFixtureCardPlacements(placedState.board, [[taskId, directColumnId]]);
+			if (columnId === "trash") {
+				await client.taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree.mutate({ taskId });
+				expectFixtureCardPlacements((await client.workspace.getState.query()).board, [[taskId, "trash"]]);
+			}
+			await client.taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup.mutate({
+				permanentlyDeletedTaskCardSelection: {
+					permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+					selectedTaskIds: [templateTaskId],
+				},
+			});
+			return taskId;
+		}
 		async function observeUntil(predicate: () => Promise<boolean>, description: string) {
 			const deadline = Date.now() + 20000;
 			while (Date.now() < deadline) {
@@ -265,45 +329,34 @@ setInterval(() => {}, 1000);
 			}
 			const singleStartId = await createTask(firstProject.repositoryPath, "单张启动");
 			const allReadyId = await createTask(firstProject.repositoryPath, "全部就绪启动");
-			const retryId = await createTask(firstProject.repositoryPath, "重试启动");
 			const dragStartId = await createTask(firstProject.repositoryPath, "拖放启动");
-			const focusId = await createTask(firstProject.repositoryPath, "焦点锚点");
 			const autoActionId = await createTask(firstProject.repositoryPath, "取消自动动作", [
 				"--auto-review-enabled",
 				"true",
 			]);
-			const betaId = await createTask(secondProject.repositoryPath, "别的项目任务");
 			const { projects } = await runtimeClient().projects.list.query();
 			const alphaWorkspaceId = projects.find((p) => p.path === firstProject.repositoryPath)?.id;
 			const betaWorkspaceId = projects.find((p) => p.path === secondProject.repositoryPath)?.id;
 			if (!alphaWorkspaceId || !betaWorkspaceId) throw new Error("隔离项目未注册");
-			const state = await runtimeClient(alphaWorkspaceId).workspace.getState.query();
-			for (const [taskId, targetColumn] of [
-				[retryId, "in_progress"],
-				[focusId, "review"],
-			]) {
-				const backlog = state.board.columns.find((c) => c.id === "backlog");
-				const card = backlog?.cards.find((c) => c.id === taskId);
-				if (!card || !backlog) throw new Error("缺少 fixture 卡片");
-				backlog.cards = backlog.cards.filter((c) => c.id !== taskId);
-				state.board.columns.find((c) => c.id === targetColumn)?.cards.push(card);
-			}
-			await runtimeClient(alphaWorkspaceId).workspace.saveState.mutate({
-				board: state.board,
-				sessions: state.sessions,
-				expectedRevision: state.revision,
-			});
-			const betaFixtureState = await runtimeClient(betaWorkspaceId).workspace.getState.query();
-			const betaFixtureBacklog = betaFixtureState.board.columns.find((column) => column.id === "backlog");
-			const betaFixtureCard = betaFixtureBacklog?.cards.find((task) => task.id === betaId);
-			if (!betaFixtureCard || !betaFixtureBacklog) throw new Error("缺少另一个项目的 fixture 卡片");
-			betaFixtureBacklog.cards = betaFixtureBacklog.cards.filter((task) => task.id !== betaId);
-			betaFixtureState.board.columns.find((column) => column.id === "review")?.cards.push(betaFixtureCard);
-			await runtimeClient(betaWorkspaceId).workspace.saveState.mutate({
-				board: betaFixtureState.board,
-				sessions: betaFixtureState.sessions,
-				expectedRevision: betaFixtureState.revision,
-			});
+			// 没起过会话的 In Progress 卡（验证 Retry task start）与 Review 卡。
+			const retryId = await createTaskPlacedDirectlyInColumn(
+				firstProject.repositoryPath,
+				alphaWorkspaceId,
+				"重试启动",
+				"in_progress",
+			);
+			const focusId = await createTaskPlacedDirectlyInColumn(
+				firstProject.repositoryPath,
+				alphaWorkspaceId,
+				"焦点锚点",
+				"review",
+			);
+			const betaId = await createTaskPlacedDirectlyInColumn(
+				secondProject.repositoryPath,
+				betaWorkspaceId,
+				"别的项目任务",
+				"review",
+			);
 			const viteConfigurationPath = join(fixture.fixtureRootDirectoryPath, "isolated-real-browser-vite.config.mts");
 			writeFileSync(
 				viteConfigurationPath,
@@ -333,15 +386,8 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
 			const page = await context.newPage();
 			page.setDefaultTimeout(10000);
-			const taskCardActionToolbar = async (source: ReturnType<typeof page.locator>) => {
-				const toolbarId = (await source
-					.locator("[data-task-card-action-toolbar-placeholder]")
-					.evaluateAll((elements) =>
-						elements.find((element) => !element.closest("[hidden], [inert]"))?.getAttribute("aria-owns"),
-					)) as string | undefined;
-				if (!toolbarId) throw new Error("卡片缺少悬浮动作组归属");
-				return page.locator(`[id=${JSON.stringify(toolbarId)}]`);
-			};
+			const taskCardActionToolbar = (source: ReturnType<typeof page.locator>) =>
+				taskCardActionToolbarOwnedBy(page, source);
 			const pageErrors: string[] = [];
 			writeFileSync(join(evidenceOutputDirectory, "page-errors.json"), "[]");
 			page.on("pageerror", (error) => {
@@ -364,7 +410,8 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 				}
 			});
 			await page.goto(`${webUiOrigin}/${alphaWorkspaceId}`);
-			await page.locator('[data-column-id="backlog"]').first().waitFor();
+			// 新标签页在单项目范围：统一任务视图首页按 Stage 分组。
+			await viewingSystemSection(page, "backlog").waitFor();
 			await page
 				.getByRole("dialog")
 				.filter({ hasText: "Get started" })
@@ -560,8 +607,18 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 				const betaBacklogTaskId = await createTask(secondProject.repositoryPath, "跨项目近期待办");
 				const olderBacklogTaskId = await createTask(firstProject.repositoryPath, "二十天前的待办");
 				const expiredBacklogTaskId = await createTask(firstProject.repositoryPath, "六十天前的待办");
-				const validationTaskId = await createTask(firstProject.repositoryPath, "待验证任务");
-				const doneTaskId = await createTask(firstProject.repositoryPath, "已完成任务");
+				const validationTaskId = await createTaskPlacedDirectlyInColumn(
+					firstProject.repositoryPath,
+					alphaWorkspaceId,
+					"待验证任务",
+					"validation",
+				);
+				const doneTaskId = await createTaskPlacedDirectlyInColumn(
+					firstProject.repositoryPath,
+					alphaWorkspaceId,
+					"已完成任务",
+					"trash",
+				);
 				const recentFixtureClient = runtimeClient(alphaWorkspaceId);
 				const recentFixtureState = await recentFixtureClient.workspace.getState.query();
 				const recentFixtureBacklog = recentFixtureState.board.columns.find((column) => column.id === "backlog");
@@ -574,15 +631,6 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 					const card = recentFixtureBacklog.cards.find((card) => card.id === taskId);
 					if (!card) throw new Error("缺少时间窗口测试卡片");
 					card.updatedAt = card.taskDescriptionLastUpdatedAt = Date.now() - ageDays * 24 * 60 * 60_000;
-				}
-				for (const [taskId, columnId] of [
-					[validationTaskId, "validation"],
-					[doneTaskId, "trash"],
-				] as const) {
-					const card = recentFixtureBacklog.cards.find((card) => card.id === taskId);
-					if (!card) throw new Error("缺少阶段测试卡片");
-					recentFixtureBacklog.cards = recentFixtureBacklog.cards.filter((card) => card.id !== taskId);
-					recentFixtureState.board.columns.find((column) => column.id === columnId)?.cards.push(card);
 				}
 				await recentFixtureClient.workspace.saveState.mutate({
 					board: recentFixtureState.board,
@@ -645,11 +693,12 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 				if (!sourceColumn || !sourceCard) throw new Error("缺少 PDV 来源任务");
 				sourceColumn.cards = sourceColumn.cards.filter((card) => card.id !== focusId);
 				sourceState.board.columns.find((column) => column.id === "validation")?.cards.push(sourceCard);
-				await client.workspace.saveState.mutate({
+				const savedSourceState = await client.workspace.saveState.mutate({
 					board: sourceState.board,
 					sessions: sourceState.sessions,
 					expectedRevision: sourceState.revision,
 				});
+				expectFixtureCardPlacements(savedSourceState.board, [[focusId, "validation"]]);
 				await runCli(
 					[
 						"deployment",
@@ -794,16 +843,25 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 				return;
 			}
 
-			const card = (taskId: string) => page.locator(`[data-task-id="${taskId}"]`).first();
+			// 单项目首页是统一任务视图（Stage 分组）：任务是分区里的行，卡片动作在行 hover 展开的完整卡上。
+			const card = (taskId: string) => viewingSystemMainTaskRow(page, alphaWorkspaceId, taskId);
 			const clickCardAction = async (taskId: string, action: string) => {
 				// 服务端已移列不代表上一个命令的响应已回到浏览器；在途闸尚未释放时下一次点击会被正确拒绝。
 				await observeUntil(async () => pendingTaskCardActionRequests.size === 0, "前一个卡片动作请求完成");
-				// 连续移出 Radix 宽限区，再进入标题；列边缘可能被相邻卡的附着浮层覆盖。
-				await page.mouse.move(1500, 950, { steps: 3 });
-				await card(taskId).locator("[data-task-card-title]").hover();
-				await (await taskCardActionToolbar(card(taskId)))
-					.getByRole("button", { name: action, exact: true })
-					.or(card(taskId).getByRole("button", { name: action, exact: true }))
+				await clickTaskCardActionOnViewingSystemRow(page, card(taskId), action);
+			};
+			// 结案按钮打开结案表单（选结果、写依据、归档并结案）；从 Review / In Progress 直接结案跳过 Validation，
+			// 另有一次确认：受部署后验证门禁的卡是「确认任务结案」浮窗（确认结案），其余是跳过 Validation 的确认框。
+			const closeTaskThroughClosureForm = async (taskId: string) => {
+				await clickCardAction(taskId, "结案任务");
+				await page.getByLabel("结案结果", { exact: true }).selectOption("delivery_accepted");
+				await page.getByLabel("原因或判断依据", { exact: true }).fill("真实浏览器检查结案");
+				await page.getByRole("button", { name: "归档并结案", exact: true }).click();
+				await page
+					.getByRole("alertdialog")
+					.getByRole("button", { name: "结案任务", exact: true })
+					.or(page.getByRole("button", { name: "确认结案", exact: true }))
+					.first()
 					.click();
 			};
 			const taskState = async (taskId: string, workspaceId = alphaWorkspaceId) => {
@@ -836,23 +894,27 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			await clickCardAction(retryId, "Retry task start");
 			await observeUntil(async () => (await taskState(retryId)).summary?.pid != null, "重试 PTY 启动");
 			recordCheck("重试未启动成功的 In Progress 卡");
-			// DnD 走键盘传感器，避免鼠标拖拽中的布局/滚动噪音，仍执行真实拖放回调。
-			await card(dragStartId).focus();
-			await page.keyboard.press("Space");
-			await page.keyboard.press("ArrowRight");
-			await page.keyboard.press("Space");
-			await assertColumn(dragStartId, "in_progress");
-			recordCheck("拖放 backlog 卡启动");
-			await page.getByRole("button", { name: "Start all ready backlog tasks", exact: true }).click();
+			// 拖放启动与「Start all」已退役：改用多选发起（勾选 Backlog 行 → 底栏「启动所选」→ 确认），同一条批量启动路径。
+			for (const [taskId, title] of [
+				[dragStartId, "拖放启动"],
+				[allReadyId, "全部就绪启动"],
+				[autoActionId, "取消自动动作"],
+			] as const) {
+				await card(taskId)
+					.getByRole("checkbox", { name: `选择「${title}」以便一同发起`, exact: true })
+					.check();
+			}
+			await page.getByRole("button", { name: "启动所选", exact: true }).click();
 			await page
-				.getByRole("alertdialog")
-				.getByRole("button", { name: /^Start \d+ tasks$/ })
+				.getByRole("alertdialog", { name: "一同发起选中的 3 个任务？" })
+				.getByRole("button", { name: "发起 3 个", exact: true })
 				.click();
+			await assertColumn(dragStartId, "in_progress");
 			await assertColumn(allReadyId, "in_progress");
 			await assertColumn(autoActionId, "in_progress");
 			await observeUntil(async () => pendingTaskCardActionRequests.size === 0, "批量启动请求完成");
 			await page.waitForTimeout(300);
-			recordCheck("启动全部就绪卡");
+			recordCheck("多选发起三张 Backlog 卡");
 			await clickCardAction(autoActionId, "Cancel Auto-commit");
 			await observeUntil(
 				async () => (await taskState(autoActionId)).card?.autoReviewEnabled !== true,
@@ -860,7 +922,8 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			);
 			recordCheck("取消自动动作");
 			await markReview(singleStartId);
-			await card(singleStartId).getByRole("button", { name: "Edit task title", exact: true }).click();
+			// 行展开的完整卡把改名按钮放在 Portal 动作组里；改名输入框在卡内。
+			await clickCardAction(singleStartId, "Edit task title");
 			await card(singleStartId).locator("textarea").fill("行内改名已生效");
 			await card(singleStartId).locator("textarea").press("Enter");
 			await observeUntil(async () => (await taskState(singleStartId)).card?.title === "行内改名已生效", "行内改名");
@@ -878,13 +941,12 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			recordCheck("置顶与取消置顶统一走 taskCardAction");
 			await clickCardAction(singleStartId, "Move task to validation");
 			await assertColumn(singleStartId, "validation");
-			await page.getByRole("button", { name: "Expand Validation column", exact: true }).click();
-			await card(singleStartId).focus();
-			await page.keyboard.press("Space");
-			await page.keyboard.press("ArrowLeft");
-			await page.keyboard.press("Space");
+			await expandViewingSystemSectionIfCollapsed(viewingSystemSection(page, "validation"));
+			recordCheck("进入 Validation");
+			// 拖放退役后，Validation → Review 由卡片动作「Move back to review」承担（撤回验证，不动会话）。
+			await clickCardAction(singleStartId, "Move task back to review");
 			await assertColumn(singleStartId, "review");
-			recordCheck("进入 Validation、拖放退回 Review");
+			recordCheck("Validation 卡片动作撤回 Review");
 			await clickCardAction(retryId, "Move task to review");
 			await assertColumn(retryId, "review");
 			recordCheck("终端 In Progress 卡按钮移到 Review");
@@ -893,11 +955,9 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			const worktreePath = beforeDoneSummary?.workspacePath;
 			if (!worktreePath) throw new Error("启动后缺 worktree 路径");
 			expect(existsSync(worktreePath)).toBe(true);
-			await clickCardAction(singleStartId, "结案任务");
-			await page.getByRole("alertdialog").getByRole("button", { name: "Move to Done", exact: true }).click();
+			await closeTaskThroughClosureForm(singleStartId);
 			await assertColumn(singleStartId, "trash");
-			const expandDoneColumnButton = page.getByRole("button", { name: "Expand Done column", exact: true });
-			if (await expandDoneColumnButton.count()) await expandDoneColumnButton.click();
+			await expandViewingSystemSectionIfCollapsed(viewingSystemSection(page, "trash"));
 			await observeUntil(
 				async () => !existsSync(worktreePath) && !(await taskState(singleStartId)).summary?.pid,
 				"Done 停终端删 worktree",
@@ -905,7 +965,7 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			await waitForNextObservation(1200);
 			expect((await taskState(singleStartId)).columnId).toBe("trash");
 			recordCheck("移入 Done 无回弹、真实 PTY 停止与 worktree 删除");
-			await clickCardAction(singleStartId, "Restore task from done");
+			await clickCardAction(singleStartId, "重新打开已结案任务");
 			await assertColumn(singleStartId, "review");
 			await observeUntil(
 				async () => existsSync(worktreePath) && Boolean((await taskState(singleStartId)).summary?.pid),
@@ -917,8 +977,7 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 				.map((line) => JSON.parse(line));
 			expect(launchEvidence.some((item) => item.cwd === worktreePath && item.resumePriorConversation)).toBe(true);
 			recordCheck("从 Done 恢复重建 worktree 并续跑旧对话");
-			await clickCardAction(singleStartId, "结案任务");
-			await page.getByRole("alertdialog").getByRole("button", { name: "Move to Done", exact: true }).click();
+			await closeTaskThroughClosureForm(singleStartId);
 			await assertColumn(singleStartId, "trash");
 			await clickCardAction(singleStartId, "Delete task permanently");
 			await page.getByRole("alertdialog").getByRole("button", { name: "Continue", exact: true }).click();
@@ -926,13 +985,16 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			await observeUntil(async () => !(await taskState(singleStartId)).card, "永久删除");
 			recordCheck("永久删除 Done 卡");
 			await markReview(retryId);
-			await clickCardAction(retryId, "结案任务");
-			await page.getByRole("alertdialog").getByRole("button", { name: "Move to Done", exact: true }).click();
+			await closeTaskThroughClosureForm(retryId);
 			await assertColumn(retryId, "trash");
-			await page.getByRole("button", { name: "Clear done", exact: true }).click();
-			await page.getByRole("alertdialog").getByRole("button", { name: "Clear Done", exact: true }).click();
+			// 「Clear done」按钮已退役：整列清空只留给 CLI（kanban task delete --column done）。
+			await runCli(
+				["task", "delete", "--column", "done", "--project-path", firstProject.repositoryPath],
+				firstProject.repositoryPath,
+			);
 			await observeUntil(async () => !(await taskState(retryId)).card, "清空 Done");
-			recordCheck("清空 Done");
+			await card(retryId).waitFor({ state: "detached" });
+			recordCheck("CLI 清空 Done，视图同步移除");
 
 			// 切入 Board Scope Focus View，当前项目的非焦点卡仅由面板轮询补齐 git 元数据。
 			await markReview(dragStartId);
@@ -948,22 +1010,14 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			writeFileSync(join(nonFocusedTaskWorktreePath, "initial.txt"), "initial\nchanged\n");
 			// 别的项目里一张没起过会话的 In progress 卡：旧设计在完整卡首行画 Spinner，标题因此右移约 23px。
 			// 只改 beta 的 board（浏览器此刻停在 alpha，不会并发写 beta）。
-			const betaInProgressGeometryAnchorId = await createTask(secondProject.repositoryPath, "进行中几何锚点");
+			const betaInProgressGeometryAnchorId = await createTaskPlacedDirectlyInColumn(
+				secondProject.repositoryPath,
+				betaWorkspaceId,
+				"进行中几何锚点",
+				"in_progress",
+			);
 			// 别的项目里的 backlog 卡：点它展开后卡片的上沿，应当原地打开编辑框（可观察、不换焦点、不起会话）。
 			const betaBacklogClickAnchorId = await createTask(secondProject.repositoryPath, "顶部点击锚点");
-			const betaGeometryState = await runtimeClient(betaWorkspaceId).workspace.getState.query();
-			const betaGeometryBacklog = betaGeometryState.board.columns.find((column) => column.id === "backlog");
-			const betaGeometryCard = betaGeometryBacklog?.cards.find((task) => task.id === betaInProgressGeometryAnchorId);
-			if (!betaGeometryCard || !betaGeometryBacklog) throw new Error("缺少几何锚点卡");
-			betaGeometryBacklog.cards = betaGeometryBacklog.cards.filter(
-				(task) => task.id !== betaInProgressGeometryAnchorId,
-			);
-			betaGeometryState.board.columns.find((column) => column.id === "in_progress")?.cards.push(betaGeometryCard);
-			await runtimeClient(betaWorkspaceId).workspace.saveState.mutate({
-				board: betaGeometryState.board,
-				sessions: betaGeometryState.sessions,
-				expectedRevision: betaGeometryState.revision,
-			});
 			await page.evaluate(() => {
 				sessionStorage.setItem("kanban.selected-board-or-single-project-scope.v1", "board_scope_all_projects");
 				localStorage.setItem("kanban.selected-board-or-single-project-scope.v1", "board_scope_all_projects");
@@ -1685,17 +1739,25 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 				.filter({ hasText: /^Show only the current project \((⌘⇧E|Ctrl\+Shift\+E)\)$/ })
 				.first()
 				.waitFor();
+			// 两种范围共用同一套统一任务视图首页：收窄范围只过滤掉别的项目的行，首页本身不卸载。
 			await boardScopeToggleButton.click();
-			await boardScopeHomePage.waitFor({ state: "detached" });
-			await page.locator('[data-column-id="backlog"]').first().waitFor();
-			expect(await boardScopeToggleButton.getAttribute("aria-pressed")).toBe("false");
+			await observeUntil(
+				async () => (await boardScopeToggleButton.getAttribute("aria-pressed")) === "false",
+				"收窄到当前项目",
+			);
+			await observeUntil(
+				async () =>
+					(await page.locator(`[data-cross-project-task-switcher-workspace-id="${betaWorkspaceId}"]`).count()) ===
+					0,
+				"单项目范围不再列出别的项目的行",
+			);
 			expect(page.url()).toContain(`/${alphaWorkspaceId}`);
 			await page.mouse.move(800, 600);
 			await page.keyboard.press("ControlOrMeta+Shift+e");
 			await boardScopeHomePage.waitFor();
 			expect(await boardScopeToggleButton.getAttribute("aria-pressed")).toBe("true");
 			recordCheck(
-				"顶栏 All projects 按钮 tooltip 写明 ⌘⇧E / Ctrl+Shift+E，点它收窄到当前项目看板，新快捷键切回 All projects 首页",
+				"顶栏 All projects 按钮 tooltip 写明 ⌘⇧E / Ctrl+Shift+E，点它收窄到当前项目，快捷键切回 All projects",
 			);
 			// 移动端放不下多列：首页回落竖排的切换面板。
 			await page.setViewportSize({ width: 700, height: 900 });

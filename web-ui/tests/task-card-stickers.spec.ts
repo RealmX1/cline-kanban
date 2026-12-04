@@ -1,12 +1,13 @@
 import { expect, type Page, test } from "@playwright/test";
 import { runtimeTaskCardActionApplyTaskStickerEntryMutationRequestSchema } from "../../src/core/api-contract";
 import { applyTaskStickerEntryMutationToTaskCard } from "../../src/core/task-sticker-entry-mutation";
+import { fulfillIsolatedRuntimeTrpcRequest, readIsolatedRuntimeTrpcRequest } from "./isolated-runtime-trpc-route";
 import { taskCardActionToolbar } from "./task-card-action-toolbar-browser-locators";
 import { createTaskStickerBrowserFixtureCard } from "./task-card-stickers-browser-fixture";
 
 async function openStickerCards(page: Page, bottom = false, startsWithoutStickers = false) {
 	const cards = new Map(
-		["main-task", "focus-task", "pin-task", "preview-task"].map((id) => [
+		["main-task", "focus-task", "focused-copy-task", "preview-task"].map((id) => [
 			id,
 			createTaskStickerBrowserFixtureCard(id),
 		]),
@@ -17,14 +18,8 @@ async function openStickerCards(page: Page, bottom = false, startsWithoutSticker
 	let failNextMutation = false;
 	page.on("pageerror", (error) => pageErrors.push(error.message));
 	await page.route("**/api/**", async (route) => {
-		const request = route.request();
-		const url = new URL(request.url());
-		const procedures = url.pathname.split("/api/trpc/")[1]?.split(",") ?? [];
-		const inputs = JSON.parse(
-			request.method() === "GET" ? (url.searchParams.get("input") ?? "{}") : (request.postData() ?? "{}"),
-		) as Record<string, Record<string, unknown>>;
-		const results = procedures.map((procedure, index) => {
-			const input = inputs[index] ?? {};
+		const request = readIsolatedRuntimeTrpcRequest(route);
+		const results = request.calls.map(({ procedure, input }) => {
 			const card = cards.get(String(input.taskId));
 			const snapshot = () => ({
 				taskCard: card,
@@ -64,7 +59,7 @@ async function openStickerCards(page: Page, bottom = false, startsWithoutSticker
 			}
 			return { result: { data } };
 		});
-		await route.fulfill({ json: results });
+		await fulfillIsolatedRuntimeTrpcRequest(route, request.isBatch, results);
 	});
 	await page.routeWebSocket("**/*", () => {});
 	await page.route("**/isolated-task-card-stickers*", (route) =>
@@ -253,7 +248,7 @@ test("触屏点按打开便签后抬手仍保留浮层，允许等待后开始�
 	}
 });
 
-test("新增、编辑、删除独立工作，保存故障保留草稿并幂等重试，不跳转或拖拽", async ({ page }) => {
+test("新增、编辑、删除独立工作，保存故障保留草稿并幂等重试，不跳转", async ({ page }) => {
 	const fixture = await openStickerCards(page);
 	const card = page.locator("[data-sticker-host='board'] .kb-board-card-shell");
 	await card.hover();
@@ -277,7 +272,6 @@ test("新增、编辑、删除独立工作，保存故障保留草稿并幂等�
 	await expect(card.getByRole("button", { name: "便签 2", exact: true })).toBeVisible();
 	await expect(overlay.getByText("第一张首行", { exact: false })).toBeVisible();
 	await expect(page.getByLabel("卡片跳转次数")).toHaveText("0");
-	await expect(page.getByLabel("拖拽次数")).toHaveText("0");
 	expect(fixture.pageErrors).toEqual([]);
 });
 
@@ -429,12 +423,12 @@ for (const presentation of [
 	}
 }
 
-test("Focus、置顶板共用单一浮层，嵌套预览中编辑不会关闭外层", async ({ page }) => {
+test("Focus 行与当前任务副本共用单一浮层，嵌套预览中编辑不会关闭外层", async ({ page }) => {
 	await page.setViewportSize({ width: 1200, height: 850 });
 	await openStickerCards(page);
 	await page.locator("[data-sticker-host='focus'] .kb-board-card-shell").hover();
 	await expect(page.locator("[data-task-sticker-overlay]")).toHaveCount(1);
-	await page.locator("[data-sticker-host='pinboard'] .kb-board-card-shell").hover();
+	await page.locator("[data-sticker-host='focused-copy'] .kb-board-card-shell").hover();
 	await expect(page.locator("[data-task-sticker-overlay]")).toHaveCount(1);
 	await page.mouse.move(0, 0);
 	await expect(page.locator("[data-task-sticker-overlay]")).toHaveCount(0);
@@ -464,7 +458,7 @@ test("键盘操作便签时保留浮层，焦点移出后关闭", async ({ page 
 	await expect(overlay).toHaveCount(0);
 });
 
-test("键盘打开、Escape 关闭并归还焦点，便签按钮不触发键盘拖拽", async ({ page }) => {
+test("键盘打开、Escape 关闭并归还焦点，便签按钮不触发卡片跳转", async ({ page }) => {
 	await openStickerCards(page);
 	const stub = page.locator("[data-sticker-host='board'] [data-task-sticker-stub]");
 	await stub.focus();
@@ -473,7 +467,7 @@ test("键盘打开、Escape 关闭并归还焦点，便签按钮不触发键盘�
 	await page.keyboard.press("Escape");
 	await expect(page.locator("[data-task-sticker-overlay]")).toHaveCount(0);
 	await expect(stub).toBeFocused();
-	await expect(page.getByLabel("拖拽次数")).toHaveText("0");
+	await expect(page.getByLabel("卡片跳转次数")).toHaveText("0");
 });
 
 test("悬停便签时仍可打开关联任务预览，非模态浮层不阻挡其他卡片动作", async ({ page }) => {
@@ -485,18 +479,6 @@ test("悬停便签时仍可打开关联任务预览，非模态浮层不阻挡�
 	await sideAttachments.getByRole("button", { name: "查看关联任务", exact: true }).click();
 	await expect(page.getByRole("dialog", { name: "关联任务预览", exact: true })).toBeVisible();
 	await expect(page.getByText("尚无直接关联任务。", { exact: true })).toBeVisible();
-});
-
-test("卡片仍可键盘拖拽，拖拽期间关闭便签浮层", async ({ page }) => {
-	await openStickerCards(page);
-	const card = page.locator("[data-sticker-host='board'] .kb-board-card-shell");
-	await card.hover();
-	await expect(page.locator("[data-task-sticker-overlay]")).toBeVisible();
-	await card.focus();
-	await page.keyboard.press("Space");
-	await expect(page.locator("[data-task-sticker-overlay]")).toHaveCount(0);
-	await page.keyboard.press("Escape");
-	await expect(page.getByLabel("拖拽次数")).toHaveText("1");
 });
 
 test("触屏通过 stub 打开并编辑便签", async ({ browser }) => {

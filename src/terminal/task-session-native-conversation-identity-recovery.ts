@@ -11,11 +11,13 @@ import {
 	type RuntimeAgentNativeConversationSessionIdentity,
 	type RuntimeTaskSessionSummary,
 	runtimeAgentIdSchema,
+	runtimePriorAgentConversationResumptionSchema,
 	runtimeTaskAgentPermissionModeSchema,
 	runtimeTaskConversationModeSchema,
 	runtimeTaskConversationSessionMetadataSchema,
 	runtimeTaskTerminalAgentModelOverrideSettingsSchema,
 } from "../core/api-contract";
+import { createPriorAgentConversationResumption } from "../core/prior-agent-conversation-resumption";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import type { StartTaskSessionRequest } from "./session-manager";
 
@@ -44,6 +46,9 @@ const persistedResumeRequestSchema = z.object({
 		autoContinueOnConnectionDropEnabled: z.boolean().optional(),
 		codexModelCapacityErrorAutoContinuationEnabled: z.boolean().optional(),
 		automaticFailureContinuationEpisodeId: z.string().optional(),
+		// 保留原请求的续跑成因：补证完成后的续跑与原请求的附带效果一致（例如恢复守卫）。
+		// 升级前写入的记录没有这个字段，读取时按补证续跑处理。
+		priorAgentConversationResumption: runtimePriorAgentConversationResumptionSchema.optional(),
 		cols: z.number().optional(),
 		rows: z.number().optional(),
 	}),
@@ -139,7 +144,9 @@ export async function readTaskSessionResumeRequestWaitingForNativeConversationId
 				? summary.taskConversationSessionMetadata
 				: record.request.taskConversationSessionMetadata,
 			prompt: "",
-			resumePriorAgentConversationWithoutResendingPrompt: true,
+			priorAgentConversationResumption:
+				persistedRequest.priorAgentConversationResumption ??
+				createPriorAgentConversationResumption("deferred_native_conversation_identity_recovery_resume"),
 		};
 	} catch {
 		return null;

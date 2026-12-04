@@ -1,8 +1,11 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { AgentSessionPtyHostUnreachableError } from "../../../src/agent-session-pty-host/runtime-client/agent-session-pty-host-controller-connection";
-import { launchDetachedAgentSessionPtyHostAndWaitUntilSocketAcceptsConnections } from "../../../src/agent-session-pty-host/runtime-client/agent-session-pty-host-detached-process-launcher";
+import {
+	launchDetachedAgentSessionPtyHostAndWaitUntilSocketAcceptsConnections,
+	resolveAgentSessionPtyHostLauncherStderrLogFilePath,
+} from "../../../src/agent-session-pty-host/runtime-client/agent-session-pty-host-detached-process-launcher";
 
 // 替身 host：在 --socket-path 上监听，第一个连接（launcher 的就绪探测）到来后退出，另有 5s 自杀兜底。
 // 不启动真 host，也就不会留下 daemon（测试永不 daemonize host）。`-e` 后要有 `--`，否则 node 会把 launcher
@@ -38,6 +41,35 @@ describe.skipIf(process.platform === "win32")(
 			});
 
 			expect(existsSync(missingRuntimeHomeDirectoryPath)).toBe(true);
+		});
+
+		it("host 外层进程的 stderr 落进 launcher-stderr 日志，而不是被 ignore 丢掉", async () => {
+			const temporaryDirectoryPath = createShortTemporaryDirectory();
+			const hostLogFilePath = join(temporaryDirectoryPath, "p9999-agent-session-pty-host.log");
+			await launchDetachedAgentSessionPtyHostAndWaitUntilSocketAcceptsConnections({
+				launchCommand: {
+					executablePath: process.execPath,
+					leadingArguments: [
+						"-e",
+						`process.stderr.write("node-pty ABI mismatch stand-in\\n");${STAND_IN_HOST_SCRIPT}`,
+						"--",
+					],
+				},
+				socketPath: join(temporaryDirectoryPath, "host.sock"),
+				hostBuildIdentity: "stand-in",
+				hostLogFilePath,
+				hostWorkingDirectoryPath: temporaryDirectoryPath,
+			});
+			const launcherStderrLogFilePath = resolveAgentSessionPtyHostLauncherStderrLogFilePath(hostLogFilePath);
+			expect(launcherStderrLogFilePath).toBe(
+				join(temporaryDirectoryPath, "p9999-agent-session-pty-host-launcher-stderr.log"),
+			);
+			await expect
+				.poll(() => (existsSync(launcherStderrLogFilePath) ? readFileSync(launcherStderrLogFilePath, "utf8") : ""))
+				.toContain("node-pty ABI mismatch stand-in");
+			expect(readFileSync(launcherStderrLogFilePath, "utf8")).toContain(
+				"launching agent session pty host build=stand-in",
+			);
 		});
 
 		it("rejects with the spawn error instead of waiting out the readiness deadline", async () => {

@@ -133,7 +133,7 @@ function buildRefreshRequest() {
 		args: [],
 		cwd: TASK_WORKING_DIRECTORY,
 		prompt: "",
-		resumeFromTrash: true,
+		priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" as const },
 	};
 }
 
@@ -154,6 +154,42 @@ describe("TerminalSessionManager Claude Code background session ownership prefli
 	afterEach(() => {
 		vi.useRealTimers();
 		rmSync(transcriptDirectoryPath, { recursive: true, force: true });
+	});
+
+	// 731ea：要续的转录已经不在（认领后被删、工作目录变了），不拉起注定秒退的进程，拒绝并写明原因。
+	it("refuses to spawn when the transcript of the recorded conversation is missing, and explains where it looked", async () => {
+		const daemonClient = createFakeDaemonClient([]);
+		ptySessionSpawnMock.mockImplementation((request: MockSpawnRequest) => createMockPtySession(100, request));
+		const inspectTranscriptPresence = vi.fn(async () => ({
+			present: false as const,
+			searchedTranscriptPaths: ["/isolated/recorded.jsonl", "/isolated/by-working-directory.jsonl"],
+		}));
+		const manager = new TerminalSessionManager({
+			claudeCodeBackgroundSessionDaemonClient: daemonClient,
+			inspectClaudeCodeResumeTargetTranscriptPresence: inspectTranscriptPresence,
+		});
+		await startFreshClaudeSession(manager);
+		manager.applyAgentNativeConversationSessionIdentity(TASK_ID, {
+			sourceAgentId: "claude",
+			nativeSessionId: RECORDED_NATIVE_SESSION_ID,
+			transcriptPath: "/isolated/recorded.jsonl",
+			observedAt: 1,
+		});
+		manager.stopTaskSession(TASK_ID);
+		const spawnCountBeforeResume = ptySessionSpawnMock.mock.calls.length;
+
+		const refusal = await manager.refreshTaskTerminal(buildRefreshRequest()).catch((error: unknown) => error);
+
+		expect(inspectTranscriptPresence).toHaveBeenCalledWith({
+			nativeSessionId: RECORDED_NATIVE_SESSION_ID,
+			recordedTranscriptPath: "/isolated/recorded.jsonl",
+			workingDirectoryPath: TASK_WORKING_DIRECTORY,
+		});
+		expect(refusal).toBeInstanceOf(Error);
+		expect((refusal as Error).message).toContain(RECORDED_NATIVE_SESSION_ID);
+		expect(ptySessionSpawnMock.mock.calls.length).toBe(spawnCountBeforeResume);
+		expect(daemonClient.listLiveSessionsStartedUnderWorkingDirectory).not.toHaveBeenCalled();
+		expect(manager.getSummary(TASK_ID)?.warningMessage).toContain("/isolated/by-working-directory.jsonl");
 	});
 
 	it("stops the idle background session holding the conversation, then resumes it by id in the kanban terminal", async () => {

@@ -4,6 +4,7 @@ import type {
 	RuntimeSubmittedPromptTextNormalization,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
+import { isTranscriptRecordedWorkingDirectoryOfSession } from "./agent-native-transcript-recorded-working-directory-attribution";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
 import {
 	openCodexTranscriptHistoryReadSource,
@@ -160,7 +161,8 @@ export async function reconcileCodexPromptSubmissionAcceptance(input: {
 			const metadataPayload = readTranscriptRecord(first.payload);
 			if (
 				!transcriptMetadataMatchesNativeConversationIdentity(identity, first) ||
-				metadataPayload?.cwd !== summary.workspacePath ||
+				!metadataPayload ||
+				!isTranscriptRecordedWorkingDirectoryOfSession(summary, metadataPayload.cwd) ||
 				!["cli", "vscode"].includes(String(metadataPayload.source))
 			)
 				return defer("native_identity_changed");
@@ -190,7 +192,7 @@ export async function reconcileCodexPromptSubmissionAcceptance(input: {
 			if (record.type === "session_meta") {
 				if (
 					!transcriptMetadataMatchesNativeConversationIdentity(identity, record) ||
-					payload.cwd !== summary.workspacePath ||
+					!isTranscriptRecordedWorkingDirectoryOfSession(summary, payload.cwd) ||
 					!["cli", "vscode"].includes(String(payload.source))
 				)
 					return defer("native_identity_changed");

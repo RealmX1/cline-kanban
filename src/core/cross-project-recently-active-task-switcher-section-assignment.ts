@@ -7,6 +7,12 @@ import {
 	CODING_AGENT_PROMPT_CACHE_RETENTION_MEASURED_LOWER_BOUND_BY_AGENT_ID,
 	type CodingAgentPromptCacheRetentionMeasuredLowerBound,
 } from "./coding-agent-prompt-cache-retention-measured-ttl-lower-bounds";
+import {
+	buildPeerKanbanInstanceQualifiedWorkspaceId,
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+	parsePeerKanbanInstanceQualifiedWorkspaceId,
+} from "./peer-kanban-instance-qualified-workspace-id";
+import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "./peer-task-claim-contract";
 import { isAutomaticAgentFailureContinuationWaiting } from "./session-activity";
 
 // 跨项目「最近活跃任务」切换面板的区归属（领域词汇见 docs/context-cross-project-recently-active-task-switcher.md）。
@@ -14,7 +20,8 @@ import { isAutomaticAgentFailureContinuationWaiting } from "./session-activity";
 // 从 Pinned、Running 到自动恢复与后台等待，再到 Cache warm、Recent 和 Shelved。
 // Shelved 优先且独占归属；其余任务的 Pinned 允许与主分组重复，主分组互斥。
 // Running 展示可信 Agent 回合与已保存且请求启动的准备状态，不读 PTY 输出新鲜度；准备态不改 session facet。
-// Recent 包含所有阶段，统一按最近触达截取 7 / 30 天，再应用阶段多选与排序。
+// Recent 包含所有阶段，按视图时间窗（7 / 30 天或全部）截取最近触达，再应用阶段多选与排序。
+// 已迁到另一台实例的墓碑卡不进任何其他分组（含 Pinned 与 Shelved），只进独立的「已迁出」分组。
 // Cache warm 继续只收 In progress / Review，避免提醒用户接续已交付验证或完成的对话。
 //
 // 纯函数，前后端共用（web-ui 经 @runtime-cross-project-recently-active-task-switcher-section-assignment 引用）。
@@ -68,6 +75,7 @@ export interface CrossProjectTaskSwitcherRemainingEntryInProject extends CrossPr
 	remainingSectionOrderingKeyAt: number;
 }
 
+// Recent 的阶段多选。已迁出的墓碑卡不在 Recent，而在独立的「已迁出」分组（见 movedOutToPeerInstanceEntries）。
 export type CrossProjectTaskSwitcherRecentTaskStageFilter =
 	| "in_progress_and_review"
 	| "backlog"
@@ -87,21 +95,177 @@ export interface CrossProjectTaskSwitcherSections {
 	ownedBackgroundWorkWaitingEntries: CrossProjectTaskSwitcherEntryInProject[];
 	promptCacheWarmAwaitingUserEntries: CrossProjectTaskSwitcherPromptCacheWarmEntryInProject[];
 	remainingSection: CrossProjectTaskSwitcherRemainingSection;
+	// 已迁出的墓碑卡与「接续卡已激活」推断出的来源卡；独占、按迁出时刻倒序，不进 Pinned / Shelved / Recent。
+	movedOutToPeerInstanceEntries: CrossProjectTaskSwitcherEntryInProject[];
 }
 
 export interface AssignCrossProjectTaskSwitcherSectionsInput {
 	entriesInProjects: readonly CrossProjectTaskSwitcherEntryInProject[];
 	nowMs: number;
 	remainingSectionOrderingMode: CrossProjectTaskSwitcherRemainingSectionOrderingMode;
-	remainingSectionActivityHorizonMs: number;
+	// Recent 内部的时间窗：窗口外仍取景的任务（置顶、搁置等无条件进入的）只留在各自分组，不落进 Recent。
+	// null 表示视图时间窗为「全部」，Recent 不再按时间截取。
+	remainingSectionActivityHorizonMs: number | null;
 	// 空选择表示 All；多个阶段取并集，不影响 Running / Cache warm / Pinned。
 	selectedRecentTaskStageFilters?: readonly CrossProjectTaskSwitcherRecentTaskStageFilter[];
-	// 空选择表示所有项目；使用 workspaceId 避免同名项目或同号任务串组。
-	selectedRecentProjectWorkspaceIds?: readonly string[];
+	// 本机的持久实例 ID（还没读到时为 null）：认领接续卡的来源就是本机时，用它把来源写成裸 workspaceId。
+	localPersistentKanbanInstanceId?: string | null;
+	// 本机给各配对设备起的显示名（按持久实例 ID）：旧来源条目补成已迁出时写明迁到哪台设备。
+	displayNameByPeerKanbanInstanceId?: ReadonlyMap<string, string>;
+	// 认出「已有接续卡的来源卡」用的证据条目，缺省为 entriesInProjects。视图会先按范围、项目 / 设备筛选与时间窗取景
+	// 再分组，接续卡可能被筛掉；证据必须取筛选之前的全部条目，否则来源卡会以普通卡重新出现。
+	peerClaimSuccessorEvidenceEntriesInProjects?: readonly CrossProjectTaskSwitcherEntryInProject[];
 	// 测试注入用；缺省为实测表。
 	promptCacheRetentionMeasuredLowerBoundByAgentId?: Readonly<
 		Partial<Record<RuntimeAgentId, CodingAgentPromptCacheRetentionMeasuredLowerBound>>
 	>;
+}
+
+// 已迁到另一台实例的墓碑卡（与 peer-task-claim-contract 的 isTaskCardMovedOutToPeerInstance 同判据；这里内联，
+// 免得前端经本模块把整份 zod 契约带进来）。
+export function isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(
+	entry: Pick<RuntimeCrossProjectTaskSwitcherEntry, "taskPeerInstanceOwnershipTransfer">,
+): boolean {
+	const transfer = entry.taskPeerInstanceOwnershipTransfer;
+	return transfer?.role === "releasing_to_peer_instance" && transfer.phase === "released";
+}
+
+// 跨实例认领的接续（9256f；回归样本：M2 的 d7ca0 认领到 ws-b 后，ws-b 的 All projects 一度同时显示两张）。
+//
+// 认领方已激活的接续卡（role = claimed_from_peer_instance、phase = active）记着来源卡在来源实例上的身份（实例、
+// workspace、任务号、创建代次）。同一个统一看板里同时看得到来源卡与接续卡时，来源卡即使还没显示成已迁出——读到的是
+// 那台设备离线或撤权前的旧数据，或目录缓存还没跟上——普通列表也只显示接续卡，来源卡与已迁出的墓碑卡一样只在
+// 「已迁出」入口出现。
+//
+// 只认这条明确的认领关系，不按任务号去重：两台设备上同号、没有迁移关系的独立卡各自保留；「复制为独立新任务」
+// （copied_from_peer_instance_without_release_evidence）两边本就各自独立，也都保留。接续卡还在等来源确认迁出
+// （awaiting_source_release）时两张都显示：迁移可能中止，来源仍是执行归属所在，两边各自带着迁移中的说明。
+export function formatTaskIncarnationKeyInUnifiedBoard(
+	workspaceId: string,
+	taskId: string,
+	taskIncarnationCreatedAtEpochMs: number,
+): string {
+	return `${workspaceId}:${taskId}:${taskIncarnationCreatedAtEpochMs}`;
+}
+
+type TaskReleasingToPeerInstanceState = Extract<
+	RuntimeTaskPeerInstanceOwnershipTransfer,
+	{ role: "releasing_to_peer_instance" }
+>;
+type TaskClaimedFromPeerInstanceState = Extract<
+	RuntimeTaskPeerInstanceOwnershipTransfer,
+	{ role: "claimed_from_peer_instance" }
+>;
+
+export interface ActivePeerClaimSuccessorOfSupersededSourceTask {
+	successorWorkspaceIdInUnifiedBoard: string;
+	successorTaskId: string;
+	successorTaskIncarnationCreatedAtEpochMs: number;
+	successorClaim: TaskClaimedFromPeerInstanceState;
+}
+
+// 键是来源卡在统一看板里的「workspace + 任务号 + 代次」（formatTaskIncarnationKeyInUnifiedBoard）。
+export function collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey(
+	tasks: Iterable<{
+		workspaceId: string;
+		taskId: string;
+		createdAt: number;
+		taskPeerInstanceOwnershipTransfer?: RuntimeTaskPeerInstanceOwnershipTransfer;
+	}>,
+	localPersistentKanbanInstanceId: string | null,
+): Map<string, ActivePeerClaimSuccessorOfSupersededSourceTask> {
+	const successors = new Map<string, ActivePeerClaimSuccessorOfSupersededSourceTask>();
+	for (const task of tasks) {
+		const transfer = task.taskPeerInstanceOwnershipTransfer;
+		if (transfer?.role !== "claimed_from_peer_instance" || transfer.phase !== "active") continue;
+		const sourceInstanceId = transfer.sourcePeerInstance.persistentKanbanInstanceId;
+		let sourceWorkspaceIdInUnifiedBoard: string;
+		if (localPersistentKanbanInstanceId !== null && sourceInstanceId === localPersistentKanbanInstanceId) {
+			sourceWorkspaceIdInUnifiedBoard = transfer.sourceTask.workspaceId;
+		} else {
+			try {
+				sourceWorkspaceIdInUnifiedBoard = buildPeerKanbanInstanceQualifiedWorkspaceId({
+					persistentKanbanInstanceId: sourceInstanceId,
+					workspaceId: transfer.sourceTask.workspaceId,
+				});
+			} catch {
+				continue;
+			}
+		}
+		successors.set(
+			formatTaskIncarnationKeyInUnifiedBoard(
+				sourceWorkspaceIdInUnifiedBoard,
+				transfer.sourceTask.taskId,
+				transfer.sourceTask.taskIncarnationCreatedAtEpochMs,
+			),
+			{
+				successorWorkspaceIdInUnifiedBoard: task.workspaceId,
+				successorTaskId: task.taskId,
+				successorTaskIncarnationCreatedAtEpochMs: task.createdAt,
+				successorClaim: transfer,
+			},
+		);
+	}
+	return successors;
+}
+
+// 合成「接续卡已激活所隐含的迁出事实」时，用来填补来源快照里本就没有的 grant ID 的占位值（只用于显示，不持久化、不发出）。
+export const PEER_TASK_RELEASE_IMPLIED_BY_ACTIVE_CLAIM_SUCCESSOR_GRANT_ID_PLACEHOLDER =
+	"implied-by-active-claim-successor";
+
+// 被取代的来源卡在显示上补成已迁出（只用于显示：「已迁到 X」与跳往接续卡）。依据是认领协议：接续卡只在观察到来源
+// 写下 released 之后才激活，所以接续卡已激活即来源已迁出，只是这份来源数据还没跟上。
+// - 来源快照里已有这次认领的迁出记录（停在 requested / frozen）：沿用它，只把阶段补成 released 并带上接续卡；
+// - 没有（快照早于认领）：接续卡在本机时按「已迁到本机」合成；在另一台设备上时按本机给那台设备起的显示名合成；
+// - 说不出接续卡在哪台设备（本机实例 ID 还没读到、或认不得那台设备）时返回 null：只做分组，不补显示。
+export function projectPeerTaskReleaseImpliedByActiveClaimSuccessor(
+	sourceTransfer: RuntimeTaskPeerInstanceOwnershipTransfer | undefined,
+	successor: ActivePeerClaimSuccessorOfSupersededSourceTask,
+	localPersistentKanbanInstanceId: string | null,
+	displayNameByPeerKanbanInstanceId?: ReadonlyMap<string, string>,
+): TaskReleasingToPeerInstanceState | null {
+	const successorWorkspaceId = successor.successorWorkspaceIdInUnifiedBoard;
+	const qualified = parsePeerKanbanInstanceQualifiedWorkspaceId(successorWorkspaceId);
+	if (!qualified && looksLikePeerKanbanInstanceQualifiedWorkspaceId(successorWorkspaceId)) return null;
+	const claimedTaskOnPeerInstance = {
+		workspaceId: qualified?.workspaceId ?? successorWorkspaceId,
+		taskId: successor.successorTaskId,
+		taskIncarnationCreatedAtEpochMs: successor.successorTaskIncarnationCreatedAtEpochMs,
+	};
+	const releasedAtEpochMs = successor.successorClaim.lastChangedAtEpochMs;
+	if (
+		sourceTransfer?.role === "releasing_to_peer_instance" &&
+		sourceTransfer.claimId === successor.successorClaim.claimId
+	) {
+		return {
+			...sourceTransfer,
+			phase: "released",
+			lastChangedAtEpochMs: Math.max(sourceTransfer.lastChangedAtEpochMs, releasedAtEpochMs),
+			claimedTaskOnPeerInstance: sourceTransfer.claimedTaskOnPeerInstance ?? claimedTaskOnPeerInstance,
+		};
+	}
+	const claimingPeerInstance = qualified
+		? {
+				persistentKanbanInstanceId: qualified.persistentKanbanInstanceId,
+				displayName: displayNameByPeerKanbanInstanceId?.get(qualified.persistentKanbanInstanceId) ?? null,
+			}
+		: { persistentKanbanInstanceId: localPersistentKanbanInstanceId, displayName: "本机" };
+	if (claimingPeerInstance.persistentKanbanInstanceId === null || claimingPeerInstance.displayName === null)
+		return null;
+	return {
+		role: "releasing_to_peer_instance",
+		claimId: successor.successorClaim.claimId,
+		claimingPeerInstance: {
+			persistentKanbanInstanceId: claimingPeerInstance.persistentKanbanInstanceId,
+			displayName: claimingPeerInstance.displayName,
+			grantId: PEER_TASK_RELEASE_IMPLIED_BY_ACTIVE_CLAIM_SUCCESSOR_GRANT_ID_PLACEHOLDER,
+		},
+		phase: "released",
+		busyStrategy: "wait_until_ready",
+		requestedAtEpochMs: releasedAtEpochMs,
+		lastChangedAtEpochMs: releasedAtEpochMs,
+		claimedTaskOnPeerInstance,
+	};
 }
 
 // taskId 跨项目会撞号，任何跨项目集合一律以 (workspaceId, taskId) 作键。格式与通知中心的组键一致。
@@ -169,6 +333,29 @@ export function isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSecti
 	columnId: RuntimeCrossProjectTaskSwitcherEntry["columnId"],
 ): boolean {
 	return columnId === "in_progress" || columnId === "review";
+}
+
+// 处在「等人回复」之外的明确状态（搁置、已迁出、自动恢复等待、所属后台工作等待）的条目不估计缓存倒计时。
+// Action 分组按同一顺序先把它们分走，所以 Cache warm 分区与行上的倒计时药丸（两种分组共用）口径一致。
+export function isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser(
+	entry: Pick<
+		RuntimeCrossProjectTaskSwitcherEntry,
+		| "columnId"
+		| "taskShelvingState"
+		| "taskPeerInstanceOwnershipTransfer"
+		| "liveness"
+		| "automaticAgentFailureContinuation"
+		| "ownedBackgroundWorkWaitingStatus"
+	>,
+): boolean {
+	return (
+		entry.taskShelvingState?.isShelved === true ||
+		isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) ||
+		(entry.columnId !== "trash" &&
+			(entry.liveness === "retrying" ||
+				isAutomaticAgentFailureContinuationWaiting(entry.automaticAgentFailureContinuation))) ||
+		Boolean(entry.ownedBackgroundWorkWaitingStatus)
+	);
 }
 
 // Running 区的排序输入。
@@ -323,6 +510,7 @@ function resolveMainAgentConversationPromptCacheWarmthAnchor(
 
 // 模式 ① 的排序键：三个「人或对话真正碰过它」的时刻取最大。刻意**不**用 card.updatedAt——
 // 列自动流转移列也会推进它，打开一个列滞后的项目时会一次性把一批卡顶上来。
+// 已迁出的墓碑卡另算迁出时刻：迁走是用户发起的一次处置，刚迁走的卡应当落在近期窗口里、排在前面。
 export function resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(
 	entry: Pick<
 		RuntimeCrossProjectTaskSwitcherEntry,
@@ -330,12 +518,16 @@ export function resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(
 		| "lastEffectiveAgentConversationActivityObservation"
 		| "lastOpenedByUserAt"
 		| "taskDescriptionLastUpdatedAt"
+		| "taskPeerInstanceOwnershipTransfer"
 	>,
 ): number {
 	return Math.max(
 		resolveLastEffectiveAgentConversationActivityObservation(entry)?.observedAtMs ?? 0,
 		entry.lastOpenedByUserAt ?? 0,
 		entry.taskDescriptionLastUpdatedAt,
+		isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)
+			? (entry.taskPeerInstanceOwnershipTransfer?.lastChangedAtEpochMs ?? 0)
+			: 0,
 	);
 }
 
@@ -356,9 +548,15 @@ export function isTaskCardWithinCrossProjectTaskSwitcherActivityScope(
 		| "lastOpenedByUserAt"
 		| "taskDescriptionLastUpdatedAt"
 		| "taskEditorCreationAgentStartupProgress"
+		| "taskPeerInstanceOwnershipTransfer"
 	>,
 	activityHorizonStartAt: number,
 ): boolean {
+	// 已迁出卡不进 Pinned／Shelved／Running（见 assignCrossProjectTaskSwitcherSections），只按 Recent 的时间窗：
+	// 迁出前留下的置顶、搁置或 agent 回合不能让它永远留在广播里（7 天窗口外界面本来就看不到它）。
+	if (isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
+		return resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry) >= activityHorizonStartAt;
+	}
 	if (entry.taskShelvingState?.isShelved || entry.pinnedToTaskPinboardAt !== null) {
 		return true;
 	}
@@ -369,12 +567,32 @@ export function isTaskCardWithinCrossProjectTaskSwitcherActivityScope(
 	return resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry) >= activityHorizonStartAt;
 }
 
-function compareRecentEntriesByOrderingTimestampDescendingWithDescriptionFallbackThenStableKey(
+// 「按时间排」的分组（Recent，以及统一视图 Stage 分组的各阶段）共用的排序键：
+// - Recently touched：max(对话推进, 我最后打开, Description 编辑)；
+// - Conversation progress：只看对话推进，没有记录的为 -∞（排在末尾，再按 Description 更新时间倒序）。
+export function resolveTimeOrderedSectionOrderingKeyAt(
+	entry: Pick<
+		RuntimeCrossProjectTaskSwitcherEntry,
+		| "lastConversationProgressObservation"
+		| "lastEffectiveAgentConversationActivityObservation"
+		| "lastOpenedByUserAt"
+		| "taskDescriptionLastUpdatedAt"
+		| "taskPeerInstanceOwnershipTransfer"
+	>,
+	orderingMode: CrossProjectTaskSwitcherRemainingSectionOrderingMode,
+): number {
+	return orderingMode === "most_recent_conversation_progress_only"
+		? (resolveLastEffectiveAgentConversationActivityObservation(entry)?.observedAtMs ?? Number.NEGATIVE_INFINITY)
+		: resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry);
+}
+
+function compareEntriesByTimeOrderedSectionOrderingKeyDescendingWithDescriptionFallbackThenStableKey(
 	left: CrossProjectTaskSwitcherRemainingEntryInProject,
 	right: CrossProjectTaskSwitcherRemainingEntryInProject,
 ): number {
 	if (right.remainingSectionOrderingKeyAt !== left.remainingSectionOrderingKeyAt) {
-		return right.remainingSectionOrderingKeyAt - left.remainingSectionOrderingKeyAt;
+		// 不用减法：两侧都是 -∞ 时差为 NaN。
+		return right.remainingSectionOrderingKeyAt > left.remainingSectionOrderingKeyAt ? 1 : -1;
 	}
 	// 只有 Conversation progress 的无记录条目使用 -∞。保留它们落在有记录任务之后的语义，
 	// 再按 Description 更新时间排序；最近打开和创建时间均不参与兜底。
@@ -390,43 +608,136 @@ function compareRecentEntriesByOrderingTimestampDescendingWithDescriptionFallbac
 	);
 }
 
+// 按时间排的分组统一入口：附上排序键后倒序排列，同一时刻按 Description 更新时间（仅无记录者）与稳定键兜底。
+export function sortEntriesByTimeOrderedSectionOrdering<TEntry extends CrossProjectTaskSwitcherEntryInProject>(
+	entries: readonly TEntry[],
+	orderingMode: CrossProjectTaskSwitcherRemainingSectionOrderingMode,
+): (TEntry & { remainingSectionOrderingKeyAt: number })[] {
+	return entries
+		.map((entryInProject) => ({
+			...entryInProject,
+			remainingSectionOrderingKeyAt: resolveTimeOrderedSectionOrderingKeyAt(entryInProject.entry, orderingMode),
+		}))
+		.sort(compareEntriesByTimeOrderedSectionOrderingKeyDescendingWithDescriptionFallbackThenStableKey);
+}
+
 function assignRemainingSection(
 	remainingCandidates: readonly CrossProjectTaskSwitcherEntryInProject[],
 	input: AssignCrossProjectTaskSwitcherSectionsInput,
 ): CrossProjectTaskSwitcherRemainingSection {
-	const activityHorizonStartAt = input.nowMs - input.remainingSectionActivityHorizonMs;
+	const activityHorizonStartAt =
+		input.remainingSectionActivityHorizonMs === null
+			? Number.NEGATIVE_INFINITY
+			: input.nowMs - input.remainingSectionActivityHorizonMs;
 	const selectedStageFilters = input.selectedRecentTaskStageFilters ?? [];
-	const entries = remainingCandidates
-		.filter(({ workspaceId, entry }) => {
-			if (
-				input.selectedRecentProjectWorkspaceIds?.length &&
-				!input.selectedRecentProjectWorkspaceIds.includes(workspaceId)
-			) {
-				return false;
-			}
-			if (resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry) < activityHorizonStartAt) {
-				return false;
-			}
-			return (
-				selectedStageFilters.length === 0 ||
-				selectedStageFilters.some((stageFilter) => {
-					if (stageFilter === "in_progress_and_review") {
-						return entry.columnId === "in_progress" || entry.columnId === "review";
-					}
-					return entry.columnId === (stageFilter === "done" ? "trash" : stageFilter);
-				})
-			);
-		})
-		.map((entryInProject) => ({
-			...entryInProject,
-			remainingSectionOrderingKeyAt:
-				input.remainingSectionOrderingMode === "most_recent_conversation_progress_only"
-					? (resolveLastEffectiveAgentConversationActivityObservation(entryInProject.entry)?.observedAtMs ??
-						Number.NEGATIVE_INFINITY)
-					: resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entryInProject.entry),
-		}))
-		.sort(compareRecentEntriesByOrderingTimestampDescendingWithDescriptionFallbackThenStableKey);
-	return { orderingMode: input.remainingSectionOrderingMode, entries };
+	const entries = remainingCandidates.filter(({ entry }) => {
+		if (resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry) < activityHorizonStartAt) {
+			return false;
+		}
+		return (
+			selectedStageFilters.length === 0 ||
+			selectedStageFilters.some((stageFilter) => {
+				if (stageFilter === "in_progress_and_review") {
+					return entry.columnId === "in_progress" || entry.columnId === "review";
+				}
+				return entry.columnId === (stageFilter === "done" ? "trash" : stageFilter);
+			})
+		);
+	});
+	return {
+		orderingMode: input.remainingSectionOrderingMode,
+		entries: sortEntriesByTimeOrderedSectionOrdering(entries, input.remainingSectionOrderingMode),
+	};
+}
+
+// 「已迁出」分组的成员：已迁出的墓碑卡，加上统一看板里看得到已激活接续卡的来源卡（显示上补成已迁出）。
+// 两种分组（Action / Stage）共用这一步，再各自处理其余条目。
+export function partitionCrossProjectTaskSwitcherEntriesShownOnlyAsMovedOutToPeerInstance(
+	entriesInProjects: readonly CrossProjectTaskSwitcherEntryInProject[],
+	options: {
+		localPersistentKanbanInstanceId?: string | null;
+		displayNameByPeerKanbanInstanceId?: ReadonlyMap<string, string>;
+		peerClaimSuccessorEvidenceEntriesInProjects?: readonly CrossProjectTaskSwitcherEntryInProject[];
+	},
+): {
+	movedOutToPeerInstanceEntries: CrossProjectTaskSwitcherEntryInProject[];
+	otherEntries: CrossProjectTaskSwitcherEntryInProject[];
+} {
+	const localPersistentKanbanInstanceId = options.localPersistentKanbanInstanceId ?? null;
+	const activePeerClaimSuccessorsBySupersededSourceKey =
+		collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey(
+			(options.peerClaimSuccessorEvidenceEntriesInProjects ?? entriesInProjects).map(({ workspaceId, entry }) => ({
+				workspaceId,
+				taskId: entry.taskId,
+				createdAt: entry.createdAt,
+				taskPeerInstanceOwnershipTransfer: entry.taskPeerInstanceOwnershipTransfer,
+			})),
+			localPersistentKanbanInstanceId,
+		);
+	const movedOutToPeerInstanceEntries: CrossProjectTaskSwitcherEntryInProject[] = [];
+	const otherEntries: CrossProjectTaskSwitcherEntryInProject[] = [];
+	for (const entryInProject of entriesInProjects) {
+		const { workspaceId, entry } = entryInProject;
+		if (isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)) {
+			movedOutToPeerInstanceEntries.push(entryInProject);
+			continue;
+		}
+		const activePeerClaimSuccessor = activePeerClaimSuccessorsBySupersededSourceKey.get(
+			formatTaskIncarnationKeyInUnifiedBoard(workspaceId, entry.taskId, entry.createdAt),
+		);
+		if (!activePeerClaimSuccessor) {
+			otherEntries.push(entryInProject);
+			continue;
+		}
+		// 来源卡在显示上补成已迁出（「已迁到 X」、跳往接续卡），见 projectPeerTaskReleaseImplied…。
+		const impliedRelease = projectPeerTaskReleaseImpliedByActiveClaimSuccessor(
+			entry.taskPeerInstanceOwnershipTransfer,
+			activePeerClaimSuccessor,
+			localPersistentKanbanInstanceId,
+			options.displayNameByPeerKanbanInstanceId,
+		);
+		movedOutToPeerInstanceEntries.push(
+			impliedRelease
+				? { ...entryInProject, entry: { ...entry, taskPeerInstanceOwnershipTransfer: impliedRelease } }
+				: entryInProject,
+		);
+	}
+	// 刚迁走的在前；同一时刻按稳定键兜底。
+	movedOutToPeerInstanceEntries.sort(
+		(left, right) =>
+			(right.entry.taskPeerInstanceOwnershipTransfer?.lastChangedAtEpochMs ?? 0) -
+				(left.entry.taskPeerInstanceOwnershipTransfer?.lastChangedAtEpochMs ?? 0) ||
+			buildCrossProjectTaskSwitcherEntryKey(left.workspaceId, left.entry.taskId).localeCompare(
+				buildCrossProjectTaskSwitcherEntryKey(right.workspaceId, right.entry.taskId),
+			),
+	);
+	return { movedOutToPeerInstanceEntries, otherEntries };
+}
+
+// 置顶区（与主分组重复）：最近置顶的在前。两种分组共用。
+export function compareCrossProjectTaskSwitcherPinnedEntriesByPinnedAtDescendingThenStableKey(
+	left: CrossProjectTaskSwitcherEntryInProject,
+	right: CrossProjectTaskSwitcherEntryInProject,
+): number {
+	return (
+		(right.entry.pinnedToTaskPinboardAt ?? 0) - (left.entry.pinnedToTaskPinboardAt ?? 0) ||
+		buildCrossProjectTaskSwitcherEntryKey(left.workspaceId, left.entry.taskId).localeCompare(
+			buildCrossProjectTaskSwitcherEntryKey(right.workspaceId, right.entry.taskId),
+		)
+	);
+}
+
+// 搁置区：最近改变搁置状态的在前。两种分组共用。
+export function compareCrossProjectTaskSwitcherShelvedEntriesByLastChangedAtDescendingThenStableKey(
+	left: CrossProjectTaskSwitcherEntryInProject,
+	right: CrossProjectTaskSwitcherEntryInProject,
+): number {
+	return (
+		(right.entry.taskShelvingState?.lastChangedAt ?? 0) - (left.entry.taskShelvingState?.lastChangedAt ?? 0) ||
+		buildCrossProjectTaskSwitcherEntryKey(left.workspaceId, left.entry.taskId).localeCompare(
+			buildCrossProjectTaskSwitcherEntryKey(right.workspaceId, right.entry.taskId),
+		)
+	);
 }
 
 export function assignCrossProjectTaskSwitcherSections(
@@ -439,7 +750,10 @@ export function assignCrossProjectTaskSwitcherSections(
 	const ownedBackgroundWorkWaitingEntries: CrossProjectTaskSwitcherEntryInProject[] = [];
 	const promptCacheWarmAwaitingUserEntries: CrossProjectTaskSwitcherPromptCacheWarmEntryInProject[] = [];
 	const remainingCandidates: CrossProjectTaskSwitcherEntryInProject[] = [];
-	for (const entryInProject of input.entriesInProjects) {
+	// 已迁出的墓碑卡（及已有接续卡的来源卡）优先于搁置、也不进 Pinned（同单项目看板与 Pinboard），只进「已迁出」。
+	const { movedOutToPeerInstanceEntries, otherEntries } =
+		partitionCrossProjectTaskSwitcherEntriesShownOnlyAsMovedOutToPeerInstance(input.entriesInProjects, input);
+	for (const entryInProject of otherEntries) {
 		const { entry } = entryInProject;
 		if (entry.taskShelvingState?.isShelved) {
 			shelvedEntries.push(entryInProject);
@@ -483,13 +797,7 @@ export function assignCrossProjectTaskSwitcherSections(
 		}
 		remainingCandidates.push(entryInProject);
 	}
-	pinnedEntries.sort(
-		(left, right) =>
-			(right.entry.pinnedToTaskPinboardAt ?? 0) - (left.entry.pinnedToTaskPinboardAt ?? 0) ||
-			buildCrossProjectTaskSwitcherEntryKey(left.workspaceId, left.entry.taskId).localeCompare(
-				buildCrossProjectTaskSwitcherEntryKey(right.workspaceId, right.entry.taskId),
-			),
-	);
+	pinnedEntries.sort(compareCrossProjectTaskSwitcherPinnedEntriesByPinnedAtDescendingThenStableKey);
 	// Running 内先进入的在前、后进入的在后；顺序只在回合边沿变化，不随 agent 输出抖动。
 	runningEntries.sort((left, right) => {
 		const leftStarting = isCrossProjectTaskSwitcherEntryPreparingAgentStartup(left.entry);
@@ -512,13 +820,7 @@ export function assignCrossProjectTaskSwitcherSections(
 				buildCrossProjectTaskSwitcherEntryKey(right.workspaceId, right.entry.taskId),
 			),
 	);
-	shelvedEntries.sort(
-		(left, right) =>
-			(right.entry.taskShelvingState?.lastChangedAt ?? 0) - (left.entry.taskShelvingState?.lastChangedAt ?? 0) ||
-			buildCrossProjectTaskSwitcherEntryKey(left.workspaceId, left.entry.taskId).localeCompare(
-				buildCrossProjectTaskSwitcherEntryKey(right.workspaceId, right.entry.taskId),
-			),
-	);
+	shelvedEntries.sort(compareCrossProjectTaskSwitcherShelvedEntriesByLastChangedAtDescendingThenStableKey);
 	return {
 		shelvedEntries,
 		pinnedEntries,
@@ -527,5 +829,6 @@ export function assignCrossProjectTaskSwitcherSections(
 		ownedBackgroundWorkWaitingEntries,
 		promptCacheWarmAwaitingUserEntries,
 		remainingSection: assignRemainingSection(remainingCandidates, input),
+		movedOutToPeerInstanceEntries,
 	};
 }

@@ -2,8 +2,6 @@ import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-import { BoardCard } from "@/components/board-card";
 import { TaskCardBody } from "@/components/task-card-body";
 import { buildTaskResourceUsagePillTooltipContent } from "@/components/task-card-resource-usage-pill";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -14,23 +12,6 @@ import {
 } from "@/stores/task-resource-usage-snapshot-store";
 
 // 推流 → store → 卡片头部资源药丸的端到端契约：药丸是卡体内的叶子，自己按卡片 id 订阅 store。
-
-vi.mock("@hello-pangea/dnd", () => ({
-	Draggable: ({
-		children,
-	}: {
-		children: (
-			provided: {
-				innerRef: (element: HTMLDivElement | null) => void;
-				draggableProps: object;
-				dragHandleProps: object;
-			},
-			snapshot: { isDragging: boolean },
-		) => ReactNode;
-	}): React.ReactElement => (
-		<>{children({ innerRef: () => {}, draggableProps: {}, dragHandleProps: {} }, { isDragging: false })}</>
-	),
-}));
 
 vi.mock("@/stores/workspace-metadata-store", () => ({
 	useTaskWorkspaceSnapshotValue: () => undefined,
@@ -76,7 +57,15 @@ let root: Root;
 let previousActEnvironment: boolean | undefined;
 
 function renderCard(): HTMLDivElement {
-	act(() => root.render(<BoardCard card={createCard()} index={0} columnId="in_progress" />));
+	act(() =>
+		root.render(
+			<TaskCardBody
+				renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
+				card={createCard()}
+				columnId="in_progress"
+			/>,
+		),
+	);
 	return container;
 }
 

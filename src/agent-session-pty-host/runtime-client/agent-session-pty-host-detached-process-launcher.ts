@@ -4,8 +4,9 @@
 // 不在 runtime 的进程树里：runtime 被 kill -9、dev 工具按进程树整棵 kill 时都碰不到它。
 
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, writeSync } from "node:fs";
 import { createConnection } from "node:net";
+import { dirname } from "node:path";
 import type { AgentSessionPtyHostLaunchCommand } from "./agent-session-pty-host-build-identity-and-launch-command";
 import { AgentSessionPtyHostUnreachableError } from "./agent-session-pty-host-controller-connection";
 
@@ -42,6 +43,38 @@ function isSocketAcceptingConnections(socketPath: string, deadlineMilliseconds: 
 	});
 }
 
+// host 外层进程（`--daemonize` 的那一层）的 stdout/stderr 落到这里。最常见的启动失败——node-pty ABI 不匹配、
+// 模块加载错误——都发生在外层的模块顶层，此前 stdio 是 ignore，失败原因永远看不到。单独成文件而不混进
+// host 日志：host 日志是 JSONL，这里是原始文本。由运行时的外部日志单点轮转一并管理。
+export function resolveAgentSessionPtyHostLauncherStderrLogFilePath(hostLogFilePath: string): string {
+	return `${hostLogFilePath.replace(/\.log$/u, "")}-launcher-stderr.log`;
+}
+
+function openAgentSessionPtyHostLauncherStderrLog(request: AgentSessionPtyHostDetachedLaunchRequest): number | null {
+	let fileDescriptor: number | null = null;
+	try {
+		const launcherStderrLogFilePath = resolveAgentSessionPtyHostLauncherStderrLogFilePath(request.hostLogFilePath);
+		mkdirSync(dirname(launcherStderrLogFilePath), { recursive: true, mode: 0o700 });
+		fileDescriptor = openSync(launcherStderrLogFilePath, "a", 0o600);
+		writeSync(
+			fileDescriptor,
+			`${new Date().toISOString()} [kanban] launching agent session pty host build=${request.hostBuildIdentity} socket=${request.socketPath}\n`,
+		);
+		return fileDescriptor;
+	} catch {
+		// 打开成功、写启动行失败（例如磁盘满）时要把 fd 关掉，否则反复重试启动会在磁盘故障上再叠加 fd 耗尽。
+		if (fileDescriptor !== null) {
+			try {
+				closeSync(fileDescriptor);
+			} catch {
+				// 关闭失败也只能放弃。
+			}
+		}
+		// 日志打不开不影响启动本身，退回原来的 ignore。
+		return null;
+	}
+}
+
 export async function launchDetachedAgentSessionPtyHostAndWaitUntilSocketAcceptsConnections(
 	request: AgentSessionPtyHostDetachedLaunchRequest,
 ): Promise<void> {
@@ -61,11 +94,27 @@ export async function launchDetachedAgentSessionPtyHostAndWaitUntilSocketAccepts
 	// 全新 HOME 下 runtime home 此刻可能还不存在；cwd 不存在时 spawn 只会异步报 ENOENT。
 	mkdirSync(request.hostWorkingDirectoryPath, { recursive: true });
 	let launcherSpawnError: Error | null = null;
-	const launcherProcess = spawn(request.launchCommand.executablePath, hostArguments, {
-		cwd: request.hostWorkingDirectoryPath,
-		detached: true,
-		stdio: "ignore",
-	});
+	const launcherStderrLogFileDescriptor = openAgentSessionPtyHostLauncherStderrLog(request);
+	let launcherProcess: ReturnType<typeof spawn>;
+	try {
+		launcherProcess = spawn(request.launchCommand.executablePath, hostArguments, {
+			cwd: request.hostWorkingDirectoryPath,
+			detached: true,
+			stdio:
+				launcherStderrLogFileDescriptor === null
+					? "ignore"
+					: ["ignore", launcherStderrLogFileDescriptor, launcherStderrLogFileDescriptor],
+		});
+	} finally {
+		// 子进程已持有自己那份 fd；父进程这一份立即关掉，免得每次拉起 host 漏一个 fd。
+		if (launcherStderrLogFileDescriptor !== null) {
+			try {
+				closeSync(launcherStderrLogFileDescriptor);
+			} catch {
+				// 已经关闭，忽略。
+			}
+		}
+	}
 	// 没有 error 监听时 spawn 失败会变成未捕获异常；记下来，让等待立刻带着真实原因失败，而不是空等到超时。
 	launcherProcess.once("error", (error) => {
 		launcherSpawnError = error;
@@ -93,6 +142,6 @@ export async function launchDetachedAgentSessionPtyHostAndWaitUntilSocketAccepts
 		await new Promise((resolve) => setTimeout(resolve, AGENT_SESSION_PTY_HOST_SOCKET_READINESS_POLL_INTERVAL_MS));
 	}
 	throw new Error(
-		`agent session pty host did not start listening on ${request.socketPath} within ${AGENT_SESSION_PTY_HOST_SOCKET_READINESS_DEADLINE_MS}ms (see ${request.hostLogFilePath})`,
+		`agent session pty host did not start listening on ${request.socketPath} within ${AGENT_SESSION_PTY_HOST_SOCKET_READINESS_DEADLINE_MS}ms (see ${request.hostLogFilePath} and ${resolveAgentSessionPtyHostLauncherStderrLogFilePath(request.hostLogFilePath)})`,
 	);
 }

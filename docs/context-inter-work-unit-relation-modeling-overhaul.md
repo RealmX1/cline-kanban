@@ -16,6 +16,14 @@ _Avoid_：node、vertex、entity、task（task 只指卡片）、Exploration（t
 落盘时指称一张卡片的唯一形状：`{workUnitType: "kanban_board_card", workspaceId, taskId, taskIncarnationCreatedAtEpochMs}`，四项在所有落盘位置一律必填。`taskIncarnationCreatedAtEpochMs` 区分同一 taskId 被删除后再次使用的不同「世」。输入面可以接受裸 taskId，由 runtime 解析到当前活着的那一世；有多个候选时拒绝（fail closed）。
 _Avoid_：裸 taskId 作为落盘键（5 位 hex 会跨 project 撞号）、task ref、card id
 
+**另一实例上的工作单元（Kanban Work Unit On Other Kanban Instance）**（10d58 起）：
+记录型关系的第三种端点，指另一个已配对 Kanban 实例上的卡片或独立会话：`{workUnitType: "kanban_work_unit_on_other_kanban_instance", owningPersistentKanbanInstanceId, workUnitInOwningKanbanInstanceNamespace}`。内层是所属实例命名空间里的本机形状引用（项目 ID 是所属实例的裸 ID，卡必带代次）；工作单元键为 `other_kanban_instance:<实例ID>:<内层键>`；显示名不进身份。内层实例就是读取方自己时必须先还原成本机引用。它只出现在记录型关系的端点上（跨实例建卡、认领的来源）：写入面、行动者、onBehalfOf 仍只接受本机两种工作单元，所以「工作单元只有两种」对本机节点仍然成立。跨实例的功能（例如 ad16b 认领）指称「另一台设备上的任务」一律用这个形状。
+_Avoid_：限定项目 ID（`<实例>~<workspaceId>`）作为卡片引用的 workspaceId 落盘、remote task ref、peer card id
+
+**任务创始来源（Task Creation Origin）**（10d58 起）：
+一张卡「从哪来」的读模型，由账本读时推出、不落盘：创建者类别（人工 / Agent / 系统代为执行 / 无法判定）、创建所在实例、派生来源（= 关系树上的创建时主来源）、来源会话，外加独立的迁移来历。推不出来就是「未记录」或「暂不可读」，不猜。全文见 `docs/task-creation-origin-metadata.md`。
+_Avoid_：创建者字段、origin 卡片字段（它不是卡片字段，也不可编辑）
+
 **全局任务身份登记簿（Global Task Identity Registry）**：
 跨全部 workspace 的卡片身份记录，永不删除：删卡只打墓碑，已删卡仍能按 id 解析出身份。taskId 只由 runtime 对照登记簿（含墓碑）分配，保证全局不重复。
 _Avoid_：task index、task cache
@@ -37,7 +45,9 @@ _Avoid_：合并、别名（节点从不合并）
 - 工作单元：`kanban_board_card_work_unit`、`kanban_unmanaged_standalone_agent_conversation_session_work_unit`；
 - 非工作单元：`kanban_home_sidebar_agent_session_not_a_work_unit`、`kanban_web_ui_user_gesture_with_verified_page_load_nonce`（用户在 Web UI 的手势）、`kanban_web_ui_client_side_automation_with_verified_page_load_nonce`（浏览器端自动流转）、`kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation`、`kanban_runtime_system_component{componentName, onBehalfOf?, causedBy?}`、`kanban_cli_invocation_without_task_or_session_environment`、`direct_runtime_trpc_caller_without_cli_actor_header_or_web_ui_page_load_nonce`、`unresolved_actor{unresolvedActorReason}`。
 
-只有前两种是工作单元、能成为关系端点；其余只进事件日志。其中 `unresolved_actor`、无环境 CLI、裸 tRPC 调用方、Web 缺标注请求这 4 个值在确认、门与义务规则里一律「按未解析处理」。CLI 的行动者声明优先于页面 nonce，且永远不记为用户；系统组件身份只能在 runtime 进程内显式传入，不接受请求头或环境变量声明。
+只有前两种是工作单元、能成为关系端点；其余只进事件日志。（10d58 起另有跨实例的 `kanban_peer_instance_forwarded_actor`：所属实例上来访实例转发的请求，来源实例取自 grant、发起方是对方自述；自述的卡或独立会话形状校验通过时，建卡事件投影出以「另一实例上的工作单元」为锚点的来源关系，只供溯源与展示。）
+
+任务创始来源按行动者给出创建者类别：用户手势 → 人工；卡片、独立会话、侧边栏 agent → Agent（任务终端里人手敲的 CLI 也落在这里，CLI 永远不记为用户）；系统组件、浏览器端自动流转 → 系统代为执行；Web 缺标注、无环境 CLI、裸 tRPC、`unresolved_actor` → 无法判定；转发行动者按对方自述的内层行动者再映射一次并标「未核实」。其中 `unresolved_actor`、无环境 CLI、裸 tRPC 调用方、Web 缺标注请求这 4 个值在确认、门与义务规则里一律「按未解析处理」。CLI 的行动者声明优先于页面 nonce，且永远不记为用户；系统组件身份只能在 runtime 进程内显式传入，不接受请求头或环境变量声明。
 _Avoid_：caller、source、initiator（后者专指 saveState 的「发起方标注」）、「未知」（改用 `unresolved_actor`）
 
 **关系断言方（Relation Asserter）**：
@@ -67,7 +77,7 @@ _Avoid_：assertionOriginChannel、eventCaptureChannel 等旧的多套来源枚�
 _Avoid_：推断、inferred（全局禁用；改说「间接证据」「待确认」「抽取或建议类来源」）
 
 **工作单元间关系（Inter-Work-Unit Relation）**：
-两个工作单元之间一条有类型、有方向的联系，端点一律是卡片限定引用或会话身份键。分「记录型」和「断言型」两个品种；类型名一律带轴前缀，以免与 thread graph 的 turn 级边（`TurnRelationEdge` 的 `continues` / `forks_from` 等）同名。词表共 21 个 kind，见「关系轴」。
+两个工作单元之间一条有类型、有方向的联系，端点一律是卡片限定引用或会话身份键。分「记录型」和「断言型」两个品种；类型名一律带轴前缀，以免与 thread graph 的 turn 级边（`TurnRelationEdge` 的 `continues` / `forks_from` 等）同名。词表共 23 个 kind，见「关系轴」。
 _Avoid_：dependency、edge、link（`link` 只是已退役的旧 CLI 动词）、裸词 relation、Task Relation（节点已不只是卡片）
 
 **主体与锚点（Relation Statement Subject / Anchor）**：
@@ -76,7 +86,7 @@ _Avoid_：source / target、from / to（写入动词的 flag 按对端角色命�
 
 **关系轴（Relation Axis）**：
 关系按五条轴组织，约束跟轴走。品种由前缀唯一决定：
-- 来源 `provenance_`（记录型，3 个）：`provenance_created_by`、`provenance_resumed_and_adopted_conversation_session_of`、`provenance_forked_conversation_session_of`；
+- 来源 `provenance_`（记录型，5 个）：`provenance_created_by`、`provenance_resumed_and_adopted_conversation_session_of`、`provenance_forked_conversation_session_of`、`provenance_split_from_side_conversation_of`、`provenance_claimed_across_kanban_instances_from`（ad16b M9：A 上已迁出的卡由另一实例上的卡接续，主语是另一实例上的接续卡，只在迁出方投影，见 `docs/peer-kanban-instance-task-claim.md`「跨实例关系接续」）；
 - 交互 `interaction_`（记录型，4 个，按效果分类）：`interaction_agent_session_dispatched_or_controlled_by`、`interaction_requirements_amended_by`、`interaction_execution_configuration_changed_by`、`interaction_board_lifecycle_transitioned_by`；
 - 义务 `obligation_`（断言型，7 个）：`obligation_is_decomposed_subtask_of`、`obligation_fully_covers_requirements_of`、`obligation_partially_covers_requirements_of`、`obligation_takes_over_all_remaining_obligations_of`、`obligation_renders_obsolete_requirements_of`、`obligation_scope_boundary_excludes_work_owned_by`、`obligation_is_forbidden_to_mutate_resources_of`；
 - 门 `gate_`（1 个，只是门实体的投影，不能直接断言）：`gate_waits_for_condition_on`；
@@ -112,7 +122,7 @@ _Avoid_：TurnRef 判别联合（两种身份都已知时会丢失对应关系�
 _Avoid_：审批单、approval request、pending relation
 
 **确认策略（Confirmation Strategy）**：
-只指 S1–S6 六种生效方式：S1 立即生效不经审阅；S2 立即生效、限时可否决；S3 独立自动核验通过后生效，否则按行回退；S4 等用户决定、截止后按提议生效（不算显式同意）；S5 等用户决定、截止后作废并交还提议方；S6 无期限等用户明确决定。每种变更允许哪些策略由授权矩阵（M1–M28）按行明文列出，这是唯一授权源。
+只指 S1–S6 六种生效方式：S1 立即生效不经审阅；S2 立即生效、限时可否决；S3 独立自动核验通过后生效，否则按行回退；S4 等用户决定、截止后按提议生效（不算显式同意）；S5 等用户决定、截止后作废并交还提议方；S6 无期限等用户明确决定。每种变更允许哪些策略由授权矩阵（M1–M29）按行明文列出，这是唯一授权源。M29（ad16b M9）是「已在来源实例生效的断言随认领导入」：写入方路径 `peer_instance_claim_import`，决策来源 `already_effective_on_source_kanban_instance_imported_at_peer_task_claim`，确认策略版本随之升到 3。
 _Avoid_：autonomy、confirmation policy、risk tier、「底线 + 只能收紧」（已废止的模型）
 
 **决策来源（Decision Provenance）**：
