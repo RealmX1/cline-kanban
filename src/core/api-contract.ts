@@ -6243,6 +6243,10 @@ export const runtimeShellSessionStartResponseSchema = z.object({
 });
 export type RuntimeShellSessionStartResponse = z.infer<typeof runtimeShellSessionStartResponseSchema>;
 
+export const TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT = "Replacing terminal stream after restore snapshot.";
+export const TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE = 1011;
+export const TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX = "Terminal restore mirror replaced: ";
+
 export const runtimeTerminalWsResizeMessageSchema = z.object({
 	type: z.literal("resize"),
 	cols: z.number().int().positive(),
@@ -6270,6 +6274,7 @@ export const runtimeTerminalWsRestoreCompleteMessageSchema = z.object({
 	restoreRequestSequenceNumber: z.number().int().nonnegative().optional(),
 	streamGenerationId: z.string().uuid().optional(),
 	outputVersion: z.number().int().nonnegative().optional(),
+	browserParseMs: z.number().finite().nonnegative().optional().catch(undefined),
 });
 export type RuntimeTerminalWsRestoreCompleteMessage = z.infer<typeof runtimeTerminalWsRestoreCompleteMessageSchema>;
 
@@ -6289,6 +6294,7 @@ export const runtimeTerminalWsClientMessageSchema = z.discriminatedUnion("type",
 		restoreRequestSequenceNumber: z.number().int().nonnegative(),
 		receivedChunkCount: z.number().int().nonnegative(),
 		parsedByteLength: z.number().int().nonnegative(),
+		snapshotReceived: z.literal(true).optional().catch(undefined),
 	}),
 	z.object({
 		type: z.literal("declare_output_demand"),

@@ -2,6 +2,9 @@ import {
 	runtimeTerminalWsRestoreBeginMessageSchema,
 	runtimeTerminalWsRestoreChunkMessageSchema,
 	runtimeTerminalWsRestoreEndMessageSchema,
+	TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT,
+	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
+	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX,
 } from "@runtime-contract";
 import { resolveSessionFacets } from "@runtime-session-activity";
 import { ClipboardAddon } from "@xterm/addon-clipboard";
@@ -394,6 +397,7 @@ class PersistentTerminal {
 	private restoreRequestSequenceNumber: number | undefined;
 	private restoreSnapshotOutputVersion = 0;
 	private chunkedRestoreActive = false;
+	private browserRestoreParseMs: number | null = null;
 	private completedRestoreChunkCount = 0;
 	private pendingChunkedRestore: {
 		begin: RuntimeTerminalWsRestoreBeginMessage;
@@ -402,6 +406,7 @@ class PersistentTerminal {
 	} | null = null;
 	private restoreAttemptStartedAtMs = 0;
 	private failedTerminalRestoreAttemptCount = 0;
+	private restoreFailureCountBeforeCompletion: { restoreRequestSequenceNumber: number; count: number } | null = null;
 	private restoreRetryBudgetExhausted = false;
 	private readonly unsubscribeTerminalRestoreRecoverySignals: () => void;
 	private continuousOutputObservationCount = 0;
@@ -737,6 +742,7 @@ class PersistentTerminal {
 	private beginAwaitingRestoreSnapshotGate(): void {
 		this.cancelPendingOutputAcknowledgement();
 		this.discardStalledTerminalWriteQueue();
+		this.browserRestoreParseMs = null;
 		this.connectionReady = false;
 		this.restoreCompleted = false;
 		this.clearTerminalTransportConnectionStabilityTimer();
@@ -782,7 +788,11 @@ class PersistentTerminal {
 		this.ensureConnected();
 	};
 
-	private reportChunkedRestoreProgress(receivedChunkCount: number, parsedByteLength: number): void {
+	private reportChunkedRestoreProgress(
+		receivedChunkCount: number,
+		parsedByteLength: number,
+		snapshotReceived?: true,
+	): void {
 		if (
 			!this.chunkedRestoreActive ||
 			this.restoreRequestSequenceNumber === undefined ||
@@ -796,6 +806,7 @@ class PersistentTerminal {
 			restoreRequestSequenceNumber: this.restoreRequestSequenceNumber,
 			receivedChunkCount,
 			parsedByteLength,
+			...(snapshotReceived ? { snapshotReceived } : {}),
 		});
 	}
 
@@ -911,6 +922,7 @@ class PersistentTerminal {
 		this.restoreAttemptStartedAtMs = 0;
 		this.outputDemandPaused = false;
 		this.restoreRequestSequenceNumber = undefined;
+		this.restoreFailureCountBeforeCompletion = null;
 		this.hasReceivedRestoreSnapshotForCurrentViewer = false;
 		this.outputTextDecoder = new TextDecoder();
 		for (const stalledSocket of [stalledIoSocket, stalledControlSocket]) {
@@ -980,12 +992,20 @@ class PersistentTerminal {
 		}
 		// 新 IO 打开才证明服务端已替换旧出口，此前不能让快照之后的输出流向正在关闭的旧 IO。
 		this.endAwaitingRestoreSnapshotGate();
+		this.restoreFailureCountBeforeCompletion =
+			this.restoreRequestSequenceNumber === undefined
+				? null
+				: {
+						restoreRequestSequenceNumber: this.restoreRequestSequenceNumber,
+						count: this.failedTerminalRestoreAttemptCount,
+					};
 		this.sendControlMessage({
 			type: "restore_complete",
 			...(this.chunkedRestoreActive
 				? {
 						streamGenerationId: this.outputDemandStreamGenerationId,
 						outputVersion: this.restoreSnapshotOutputVersion,
+						...(this.browserRestoreParseMs === null ? {} : { browserParseMs: this.browserRestoreParseMs }),
 					}
 				: {}),
 			...(this.restoreRequestSequenceNumber === undefined
@@ -1527,7 +1547,7 @@ class PersistentTerminal {
 				}
 				return;
 			}
-			let completedChunkedRestore = false;
+			let browserParseStartedAt: number | null = null;
 			if (payload.type === "restore_begin") {
 				const parsed = runtimeTerminalWsRestoreBeginMessageSchema.safeParse(payload);
 				if (!parsed.success) {
@@ -1591,13 +1611,16 @@ class PersistentTerminal {
 					this.failTerminalRestoreAndReconnect("终端恢复快照不完整。");
 					return;
 				}
+				// 回执先于正文拼接，让服务端能区分传输和浏览器回放。计数未增加时不会续期。
+				this.reportChunkedRestoreProgress(pending.snapshotParts.length, 0, true);
+				browserParseStartedAt = performance.now();
 				this.completedRestoreChunkCount = pending.snapshotParts.length;
 				this.pendingChunkedRestore = null;
-				completedChunkedRestore = true;
 				payload = { ...pending.begin, type: "restore", snapshot: pending.snapshotParts.join("") };
 			}
 			if (payload.type === "restore") {
-				this.chunkedRestoreActive = completedChunkedRestore;
+				this.chunkedRestoreActive = browserParseStartedAt !== null;
+				this.browserRestoreParseMs = null;
 				this.cancelPendingOutputAcknowledgement();
 				this.outputDemandSupported = payload.outputDemandProtocolVersion === 1;
 				this.outputDemandOutputVersion = payload.outputVersion ?? -1;
@@ -1618,7 +1641,7 @@ class PersistentTerminal {
 					this.ioSocket = null;
 					this.outputTextDecoder = new TextDecoder();
 					try {
-						previousIoSocket?.close(1000, "Replacing terminal stream after restore snapshot.");
+						previousIoSocket?.close(1000, TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT);
 					} catch {
 						// 当前实例已不再接受该 IO 的事件，关闭失败不影响新通道建立。
 					}
@@ -1639,6 +1662,8 @@ class PersistentTerminal {
 						if (!applied || !this.isCurrentTerminalRestore(restoreIdentity)) {
 							return;
 						}
+						this.browserRestoreParseMs =
+							browserParseStartedAt === null ? null : performance.now() - browserParseStartedAt;
 						this.restoreCompleted = true;
 						if (this.ioSocket && this.visibleContainer) {
 							this.requestResize();
@@ -1705,6 +1730,23 @@ class PersistentTerminal {
 		};
 		controlSocket.onclose = (closeEvent) => {
 			if (this.disposed || this.controlSocket !== controlSocket) {
+				return;
+			}
+			if (
+				closeEvent.code === TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE &&
+				closeEvent.reason.startsWith(TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX)
+			) {
+				const rejectedSequence = Number(
+					closeEvent.reason.slice(TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX.length),
+				);
+				const previous = this.restoreFailureCountBeforeCompletion;
+				if (previous && previous.restoreRequestSequenceNumber === rejectedSequence) {
+					this.failedTerminalRestoreAttemptCount = Math.max(
+						this.failedTerminalRestoreAttemptCount,
+						previous.count,
+					);
+				}
+				this.failTerminalRestoreAndReconnect("终端恢复期间会话镜像已更新，正在重新握手。");
 				return;
 			}
 			if (this.awaitingRestoreSnapshot && !isWebSocketClosedBecauseKanbanRuntimeIsHotRestarting(closeEvent)) {
