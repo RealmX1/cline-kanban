@@ -9,6 +9,7 @@ import type { RuntimeTerminalWsServerMessage } from "../../src/core/api-contract
 import { getKanbanRuntimePort, setKanbanRuntimePort } from "../../src/core/runtime-endpoint";
 import type * as AgentSessionAdapters from "../../src/terminal/agent-session-adapters";
 import type { AgentAdapterLaunchInput, PreparedAgentLaunch } from "../../src/terminal/agent-session-adapters";
+import { PtySession } from "../../src/terminal/pty-session";
 import { TerminalSessionManager } from "../../src/terminal/session-manager";
 import { createTerminalWebSocketBridge, type TerminalWebSocketBridge } from "../../src/terminal/ws-server";
 import {
@@ -76,6 +77,52 @@ describe("已有终端连接上的进程启动状态传播", { timeout: 95_000 }
 			server.close((error) => (error ? reject(error) : resolve()));
 		});
 		setKanbanRuntimePort(originalRuntimePort);
+	});
+
+	it("空快照确认前的首次 Shell 启动失败在确认后送达现有观看者", async () => {
+		const query = `taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=waiting-for-first-shell`;
+		const ioSocket = new WebSocket(`${terminalWebSocketBaseUrl}/api/terminal/io?${query}`);
+		const controlSocket = new WebSocket(`${terminalWebSocketBaseUrl}/api/terminal/control?${query}`);
+		sockets.push(ioSocket, controlSocket);
+		let receivedOutput = "";
+		let receivedEmptySnapshot = false;
+		ioSocket.on("message", (chunk: Buffer) => {
+			receivedOutput += chunk.toString("utf8");
+		});
+		controlSocket.on("message", (chunk: Buffer) => {
+			const message = JSON.parse(chunk.toString("utf8")) as RuntimeTerminalWsServerMessage;
+			if (message.type === "restore" && message.snapshot === "") receivedEmptySnapshot = true;
+		});
+		await vi.waitFor(
+			() => {
+				expect(ioSocket.readyState).toBe(WebSocket.OPEN);
+				expect(receivedEmptySnapshot).toBe(true);
+			},
+			{ timeout: WEBSOCKET_STATE_AND_OUTPUT_ARRIVAL_TIMEOUT_MS },
+		);
+
+		const spawn = vi.spyOn(PtySession, "spawn").mockImplementationOnce(() => {
+			throw new Error("isolated shell startup failure");
+		});
+		try {
+			const failureMessage = 'Failed to launch "isolated-shell": isolated shell startup failure';
+			await expect(
+				terminalManager.startShellSession({
+					taskId: TASK_ID,
+					binary: "isolated-shell",
+					cwd: isolatedWorkspace.ownedIntegrationProjectsDirectoryPath,
+					env: isolatedWorkspace.createIsolatedChildProcessEnvironment(),
+				}),
+			).rejects.toThrow(failureMessage);
+			expect(receivedOutput).toBe("");
+			controlSocket.send(JSON.stringify({ type: "restore_complete" }));
+			await vi.waitFor(() => expect(receivedOutput).toBe(`\r\n[kanban] ${failureMessage}\r\n`), {
+				timeout: WEBSOCKET_STATE_AND_OUTPUT_ARRIVAL_TIMEOUT_MS,
+			});
+			expect((await terminalManager.getRestoreSnapshot(TASK_ID))?.snapshot).toContain(failureMessage);
+		} finally {
+			spawn.mockRestore();
+		}
 	});
 
 	it.each(["shell", "task"] as const)("%s 无 hook 启动和停止后重启均推送新 pid，无需重连", async (sessionKind) => {

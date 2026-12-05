@@ -1,3 +1,7 @@
+import {
+	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
+	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX,
+} from "@runtime-contract";
 import { Terminal as HeadlessTerminal } from "@xterm/headless";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SHELL_SESSION_TERMINAL_COLS, TASK_SESSION_TERMINAL_COLS } from "@/runtime/task-session-geometry";
@@ -300,9 +304,9 @@ class MockWebSocket {
 	}
 
 	// 服务端带关闭码关掉连接（例如热重启的 1012）。
-	closeFromServerWithCode(code: number): void {
+	closeFromServerWithCode(code: number, reason?: string): void {
 		this.readyState = MockWebSocket.CLOSED;
-		this.onclose?.(new CloseEvent("close", { code }));
+		this.onclose?.(new CloseEvent("close", { code, reason }));
 	}
 
 	send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
@@ -459,9 +463,22 @@ describe("persistent-terminal-manager", () => {
 		send({ type: "restore_chunk", chunkSequenceNumber: 0, snapshotPart: "中文" });
 		await vi.advanceTimersByTimeAsync(0);
 		expect(parseControlMessages(control).some((message) => message.type === "restore_complete")).toBe(false);
+		send({ type: "restore_end", chunkCount: 1, outputVersion: identity.outputVersion + 1 });
+		expect(parseControlMessages(control)).not.toContainEqual(expect.objectContaining({ snapshotReceived: true }));
 		send({ type: "restore_end", chunkCount: 1 });
 		await vi.advanceTimersByTimeAsync(0);
-		expect(parseControlMessages(control)).toContainEqual({ type: "restore_complete", ...identity });
+		expect(parseControlMessages(control)).toContainEqual({
+			type: "restore_progress",
+			...identity,
+			receivedChunkCount: 1,
+			parsedByteLength: 0,
+			snapshotReceived: true,
+		});
+		expect(parseControlMessages(control)).toContainEqual({
+			type: "restore_complete",
+			...identity,
+			browserParseMs: expect.any(Number),
+		});
 		for (let attempt = 0; attempt < 3; attempt += 1) {
 			send({
 				type: "restore_begin",
@@ -486,6 +503,83 @@ describe("persistent-terminal-manager", () => {
 		await vi.advanceTimersByTimeAsync(0);
 		expect(webSocketInstances.length).toBeGreaterThan(socketCount);
 		terminal.dispose();
+	});
+	it("分片回放耗时在新 IO 就绪之前定格", async () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({ ...appearance, taskId: "task-a", workspaceId: "workspace-1" });
+		let now = 100;
+		const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+		try {
+			await completeTerminalRestoreHandshake();
+			const previousIo = findNewestTerminalSocket("io");
+			const control = findNewestTerminalSocket("control");
+			const identity = {
+				streamGenerationId: "00000000-0000-4000-8000-000000000001",
+				outputVersion: 7,
+				restoreRequestSequenceNumber: 2,
+			};
+			const send = (message: object) => dispatchSocketMessage(control, JSON.stringify({ ...identity, ...message }));
+			send({ type: "restore_begin", snapshotByteLength: 4, cols: 80, rows: 24, outputDemandProtocolVersion: 1 });
+			send({ type: "restore_chunk", chunkSequenceNumber: 0, snapshotPart: "test" });
+			send({ type: "restore_end", chunkCount: 1 });
+			const newIo = findNewestTerminalSocket("io");
+			expect(newIo).not.toBe(previousIo);
+			newIo.readyState = 0;
+			now = 107;
+			await vi.advanceTimersByTimeAsync(0);
+			expect(parseControlMessages(control).filter((message) => message.type === "restore_complete")).toHaveLength(1);
+			now = 2_107;
+			newIo.readyState = MockWebSocket.OPEN;
+			newIo.onopen?.(new Event("open"));
+			expect(parseControlMessages(control)).toContainEqual({
+				type: "restore_complete",
+				...identity,
+				browserParseMs: 7,
+			});
+		} finally {
+			terminal.dispose();
+			clock.mockRestore();
+		}
+	});
+	it("镜像换代拒绝已发出的完成确认时，连续三次失败停止重连", async () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({ ...appearance, taskId: "task-a", workspaceId: "workspace-1" });
+		const onLastError = vi.fn();
+		terminal.subscribe({ onLastError });
+		try {
+			for (let index = 0; index < 3; index++) {
+				const control = findNewestTerminalSocket("control");
+				const identity = {
+					streamGenerationId: "00000000-0000-4000-8000-000000000001",
+					outputVersion: index,
+					restoreRequestSequenceNumber: 1,
+				};
+				const send = (message: object) =>
+					dispatchSocketMessage(control, JSON.stringify({ ...identity, ...message }));
+				send({ type: "restore_begin", snapshotByteLength: 4, cols: 80, rows: 24, outputDemandProtocolVersion: 1 });
+				send({ type: "restore_chunk", chunkSequenceNumber: 0, snapshotPart: "test" });
+				send({ type: "restore_end", chunkCount: 1 });
+				await vi.advanceTimersByTimeAsync(0);
+				expect(parseControlMessages(control)).toContainEqual(
+					expect.objectContaining({ type: "restore_complete", ...identity }),
+				);
+
+				control.closeFromServerWithCode(
+					TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
+					`${TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX}${identity.restoreRequestSequenceNumber}`,
+				);
+				if (index < 2) {
+					await vi.advanceTimersByTimeAsync(2000);
+					expect(findNewestTerminalSocket("control")).not.toBe(control);
+				}
+			}
+			const socketCount = webSocketInstances.length;
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(webSocketInstances).toHaveLength(socketCount);
+			expect(onLastError).toHaveBeenLastCalledWith(expect.stringContaining("已连续失败三次"));
+		} finally {
+			terminal.dispose();
+		}
 	});
 	it("解析后的 ACK 累计 32KiB 或等待 8ms，连接淘汰时取消旧批次", async () => {
 		vi.useFakeTimers();

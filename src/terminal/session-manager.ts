@@ -384,7 +384,12 @@ import {
 	resolvePlannedHandoverTerminalMirrorCheckpointUsableForAdoption,
 } from "./terminal-session-planned-handover-terminal-mirror-checkpoint";
 import type { TerminalSessionListener, TerminalSessionService } from "./terminal-session-service";
-import { TerminalStateMirror } from "./terminal-state-mirror";
+import {
+	type TerminalRestoreSnapshot,
+	type TerminalRestoreSnapshotRead,
+	type TerminalRestoreSnapshotRequest,
+	TerminalStateMirror,
+} from "./terminal-state-mirror";
 
 // 环境构造与投递回执类型已迁到独立模块；从这里继续导出，保持既有调用方与测试的导入路径不变。
 export { buildTerminalEnvironment };
@@ -536,10 +541,7 @@ const STALL_SCAN_INTERVAL_MS = 15_000;
 // 本阈值」即主动 transitionToReview 自愈。远大于 45s 日志阈值，取保守 5 分钟：主护栏是「停在交互提示符」这一
 // 强信号（agent 确已空闲、非 mid-tool / 长构建），阈值只作次要防抖，宁可晚翻也不误翻正在干活的会话。
 const IDLE_STALL_AUTO_REVIEW_THRESHOLD_MS = 5 * 60_000;
-// [tui-freeze] 诊断:mirror 快照序列化(@xterm/addon-serialize)是同步的,单次执行期间整个
-// Node 事件循环被阻塞——所有任务的键盘输入与回显全部延迟。取快照耗时越过该阈值即打日志,
-// 用于定位「restore / 就绪判定」哪个触发点在制造事件循环尖峰。
-const MIRROR_SERIALIZE_WARN_THRESHOLD_MS = 50;
+const MIRROR_VIEWPORT_READ_WARN_THRESHOLD_MS = 50;
 // 重分析攒批窗口：首个待分析字节起 50ms 后统一执行 strip + 实质输出检测 + 输出转移检测 +
 // output-reaction 扫描。检测延迟上限 50ms，对下游时间常数（连接错误退避首档 4s、输出静默阈值 2s、
 // 状态机翻面为人类时间尺度）可忽略；收益是 spinner 高频重绘期分析频率从每 chunk（每秒可达数十次）
@@ -816,6 +818,7 @@ interface SessionEntry {
 	summary: RuntimeTaskSessionSummary;
 	active: ActiveProcessState | null;
 	terminalStateMirror: TerminalStateMirror | null;
+	terminalStateMirrorRetirementCount: number;
 	listenerIdCounter: number;
 	listeners: Map<number, TerminalSessionListener>;
 	restartRequest: RestartableSessionRequest | null;
@@ -4856,12 +4859,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 事件循环的，全量最坏 2 万行，而本判定语义上只需要活动屏；stall 扫描每 15s 对每个长思考
 			// 会话走到这里，全量序列化曾是低负载 TUI 卡顿的周期性尖峰来源。
 			const snapshot = await mirror.getViewportSnapshot();
-			this.logMirrorSerializeIfSlow(
-				entry.summary.taskId,
-				"viewport",
-				serializeStartedAtMs,
-				snapshot.snapshot.length,
-			);
+			const durationMs = now() - serializeStartedAtMs;
+			if (durationMs >= MIRROR_VIEWPORT_READ_WARN_THRESHOLD_MS) {
+				logTuiFreezeWarning(
+					`[tui-freeze] mirror-serialize taskId=${entry.summary.taskId} kind=viewport durationMs=${durationMs} snapshotChars=${snapshot.snapshot.length}`,
+				);
+			}
 			// takeLastLines + strip 对 viewport 快照是防御性 no-op 级处理，保持既有判定管线不变。
 			const scan = stripAnsiAndControl(takeLastLines(snapshot.snapshot, snapshot.rows));
 			if (predicate(scan)) {
@@ -5201,6 +5204,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 				summary: hydratedSummary,
 				active: null,
 				terminalStateMirror: carried?.terminalStateMirror ?? null,
+				terminalStateMirrorRetirementCount:
+					(previous?.terminalStateMirrorRetirementCount ?? 0) +
+					(previous?.terminalStateMirror && !carried ? 1 : 0),
 				listenerIdCounter: carried?.listenerIdCounter ?? 1,
 				listeners: carried?.listeners ?? new Map(),
 				restartRequest: null,
@@ -5560,7 +5566,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 追赶末尾可能只有省略号的前几个字节，必须由实时输出接续同一个解码器。
 			this.agentOutputUtf8StreamDecoderByActiveProcess.set(active, kimiCatchUpOutputUtf8StreamDecoder);
 		}
-		entry.terminalStateMirror = terminalStateMirror;
+		this.setTerminalStateMirror(entry, terminalStateMirror);
 		entry.restartRequest = null;
 		if (antigravityCatchUp.latestStatus) {
 			this.applyAntigravityTerminalStatus(entry, antigravityCatchUp.latestStatus, true);
@@ -5765,31 +5771,31 @@ export class TerminalSessionManager implements TerminalSessionService {
 		};
 	}
 
-	async getRestoreSnapshot(taskId: string) {
-		const entry = this.entries.get(taskId);
-		if (!entry?.terminalStateMirror) {
-			return null;
-		}
-		const serializeStartedAtMs = now();
-		const snapshot = await entry.terminalStateMirror.getSnapshot();
-		this.logMirrorSerializeIfSlow(taskId, "restore", serializeStartedAtMs, snapshot.snapshot.length);
-		return snapshot;
-	}
-
-	// [tui-freeze] 诊断:见 MIRROR_SERIALIZE_WARN_THRESHOLD_MS。耗时含排队等待 mirror
-	// operationQueue 的部分——量的是调用方(也是事件循环)实际感受到的阻塞窗口。
-	private logMirrorSerializeIfSlow(
+	getRestoreSnapshot(taskId: string): Promise<TerminalRestoreSnapshot | null>;
+	getRestoreSnapshot(taskId: string, request: TerminalRestoreSnapshotRequest): Promise<TerminalRestoreSnapshotRead>;
+	async getRestoreSnapshot(
 		taskId: string,
-		serializeKind: "restore" | "viewport",
-		serializeStartedAtMs: number,
-		snapshotChars: number,
-	): void {
-		const durationMs = now() - serializeStartedAtMs;
-		if (durationMs >= MIRROR_SERIALIZE_WARN_THRESHOLD_MS) {
-			logTuiFreezeWarning(
-				`[tui-freeze] mirror-serialize taskId=${taskId} kind=${serializeKind} durationMs=${durationMs} snapshotChars=${snapshotChars}`,
-			);
+		request?: TerminalRestoreSnapshotRequest,
+	): Promise<TerminalRestoreSnapshot | null | TerminalRestoreSnapshotRead> {
+		const entry = this.entries.get(taskId);
+		const mirror = entry?.terminalStateMirror ?? null;
+		if (!request) return (await mirror?.getSnapshot()) ?? null;
+		if (!mirror) {
+			// 连接可以先于首次启动，初次装载的输出应从空屏继续。其间若有镜像退役，
+			// 即使当前又为空，缓冲中的字节也可能属于已退役的会话。
+			const retirementCount = entry?.terminalStateMirrorRetirementCount ?? 0;
+			return {
+				kind: "ready",
+				snapshot: null,
+				isMirrorCurrent: () =>
+					(this.entries.get(taskId)?.terminalStateMirrorRetirementCount ?? 0) === retirementCount,
+			};
 		}
+		const isMirrorCurrent = () => (this.entries.get(taskId)?.terminalStateMirror ?? null) === mirror;
+		const isCurrent = () => request.isCurrent() && isMirrorCurrent();
+		const result = await mirror.getSnapshotForRestore({ isCurrent, timing: request.timing });
+		if (result.kind === "obsolete" || !isCurrent()) return { kind: "obsolete" };
+		return { ...result, isMirrorCurrent: () => isMirrorCurrent() && result.isMirrorCurrent() };
 	}
 
 	// taskSessionStartOrigin 只服务归因，不参与任何业务判定：内部三个调用点（终端刷新、回收会话恢复、
@@ -6047,12 +6053,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 		additionalSummaryPatch: Partial<RuntimeTaskSessionSummary> = {},
 	): never {
 		const explanation = Buffer.from(`\r\n[kanban] ${message}\r\n`, "utf8");
-		if (!entry.terminalStateMirror) {
+		let mirror = entry.terminalStateMirror;
+		if (!mirror) {
 			const cols = Number.isFinite(request.cols) && (request.cols ?? 0) > 0 ? Math.floor(request.cols ?? 0) : 120;
 			const rows = Number.isFinite(request.rows) && (request.rows ?? 0) > 0 ? Math.floor(request.rows ?? 0) : 40;
-			entry.terminalStateMirror = new TerminalStateMirror(cols, rows);
+			mirror = new TerminalStateMirror(cols, rows);
+			this.setTerminalStateMirror(entry, mirror);
 		}
-		entry.terminalStateMirror.applyOutput(explanation);
+		mirror.applyOutput(explanation);
 		const summary = updateSummary(entry, { warningMessage: message, ...additionalSummaryPatch });
 		for (const listener of entry.listeners.values()) {
 			listener.onOutput?.(explanation);
@@ -6745,7 +6753,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (isTaskSessionStartCancelled()) return cloneSummary(entry.summary);
 		}
 		entry.terminalStateMirror?.dispose();
-		entry.terminalStateMirror = null;
+		this.setTerminalStateMirror(entry, null);
 		// 闸门的第二道保险（见 runTaskSessionStartExclusivelyPerTask 上方）：记下走到这一步时 active 槽位
 		// 的样子（此处必为 null——要么本来就是，要么刚被上面的换代块置空），下面装载前再核对一次。
 		const activeSlotObservedBeforeSpawn = entry.active;
@@ -7291,7 +7299,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 闩的语义是「这一次退出别自动重启」，它属于上一条命，装载新代时理应归零。
 		entry.suppressAutoRestartOnExit = false;
 		hasInstalledActiveForThisSpawn = true;
-		entry.terminalStateMirror = terminalStateMirror;
+		this.setTerminalStateMirror(entry, terminalStateMirror);
 		entry.lastStallLoggedAt = null;
 		this.ensureStallScanRunning();
 		// argv / 文件随 PTY 启动交付；延迟首发要等到原生用户记录确认同一份正文。
@@ -8228,7 +8236,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (supersededHostedPtyExit) await supersededHostedPtyExit;
 		}
 		entry.terminalStateMirror?.dispose();
-		entry.terminalStateMirror = null;
+		this.setTerminalStateMirror(entry, null);
 		// 同 startTaskSession，见那边的注释。
 		const activeSlotObservedBeforeSpawn = entry.active;
 
@@ -8319,8 +8327,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			// 同 startTaskSession 的失败分支，见那边的注释。shell 侧不喂前端那条自动续跑环
 			// （它要求 summary.agentId 非空），但「启动失败后终端一片空白、什么都不说」是一样的。
 			const shellSpawnFailureMessage = formatShellSpawnFailure(request.binary, error);
-			terminalStateMirror.applyOutput(Buffer.from(`\r\n[kanban] ${shellSpawnFailureMessage}\r\n`, "utf8"));
-			entry.terminalStateMirror = terminalStateMirror;
+			const failureExplanation = Buffer.from(`\r\n[kanban] ${shellSpawnFailureMessage}\r\n`, "utf8");
+			terminalStateMirror.applyOutput(failureExplanation);
+			this.setTerminalStateMirror(entry, terminalStateMirror);
 			const summary = updateSummary(entry, {
 				...buildTerminalFacetPatch(entry.summary, "failed", {
 					reviewReason: "error",
@@ -8339,6 +8348,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 				latestTurnCheckpoint: null,
 				previousTurnCheckpoint: null,
 			});
+			// 已连接的观看者可能正确认空快照，这份说明必须作为边界后的实时输出送达。
+			for (const listener of entry.listeners.values()) listener.onOutput?.(failureExplanation);
 			this.emitSummary(summary);
 			throw new Error(shellSpawnFailureMessage);
 		}
@@ -8394,7 +8405,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 		entry.active = active;
 		hasInstalledActiveForThisShellSpawn = true;
-		entry.terminalStateMirror = terminalStateMirror;
+		this.setTerminalStateMirror(entry, terminalStateMirror);
 
 		updateSummary(entry, {
 			...buildTerminalFacetPatch(entry.summary, "running", {
@@ -12144,6 +12155,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 	}
 
+	private setTerminalStateMirror(entry: SessionEntry, mirror: TerminalStateMirror | null): void {
+		if (entry.terminalStateMirror && entry.terminalStateMirror !== mirror) {
+			entry.terminalStateMirrorRetirementCount = (entry.terminalStateMirrorRetirementCount ?? 0) + 1;
+		}
+		entry.terminalStateMirror = mirror;
+	}
+
 	private ensureEntry(taskId: string): SessionEntry {
 		const existing = this.entries.get(taskId);
 		if (existing) {
@@ -12153,6 +12171,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			summary: createDefaultSummary(taskId),
 			active: null,
 			terminalStateMirror: null,
+			terminalStateMirrorRetirementCount: 0,
 			listenerIdCounter: 1,
 			listeners: new Map(),
 			restartRequest: null,
@@ -12460,7 +12479,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): void {
 		const failureExplanation = Buffer.from(`\r\n[kanban] ${failureMessage}\r\n`, "utf8");
 		terminalStateMirror.applyOutput(failureExplanation);
-		entry.terminalStateMirror = terminalStateMirror;
+		this.setTerminalStateMirror(entry, terminalStateMirror);
 		const summary = updateSummary(entry, {
 			...buildTerminalFacetPatch(entry.summary, "failed", {
 				reviewReason: "error",

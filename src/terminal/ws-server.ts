@@ -4,7 +4,12 @@ import type { Socket } from "node:net";
 import type { RawData, WebSocket } from "ws";
 import { WebSocketServer } from "ws";
 import { assertRuntimeAgentIsNotRetired } from "../core/agent-catalog";
-import type { RuntimeTerminalWsServerMessage } from "../core/api-contract";
+import {
+	type RuntimeTerminalWsServerMessage,
+	TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT,
+	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
+	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX,
+} from "../core/api-contract";
 import { parseTerminalWsClientMessage } from "../core/api-validation";
 import { projectTaskSessionSummaryForBrowser } from "../core/browser-task-session-summary-projection";
 import {
@@ -12,11 +17,12 @@ import {
 	WEBSOCKET_CLOSE_REASON_KANBAN_RUNTIME_HANDOVER_RESTART,
 } from "../core/kanban-runtime-handover-restart-websocket-close";
 import { getKanbanRuntimeOrigin } from "../core/runtime-endpoint";
-import { logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
+import { logTuiFreezeInfo, logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
 import { handleSocketUpgrade } from "../server/middleware";
 import { RUNTIME_WEBSOCKET_COMPRESSION_OPTIONS } from "../server/runtime-websocket-compression-options";
 import { loadPersistedWorkspaceStateById } from "../state/workspace-state";
 import type { TerminalSessionService } from "./terminal-session-service";
+import type { TerminalRestoreSnapshotTiming } from "./terminal-state-mirror";
 
 interface TerminalWebSocketConnectionContext {
 	taskId: string;
@@ -80,29 +86,47 @@ interface IoOutputState {
 // One PTY session can have many browser viewers at the same time.
 // Keep shared stream ownership at the task level, then isolate restore,
 // buffering, and socket replacement per clientId so one tab cannot evict another.
+interface TerminalViewerRestoreAttempt {
+	identity: {
+		streamGenerationId: string;
+		outputVersion: number;
+		restoreRequestSequenceNumber: number;
+	};
+	startedAtMs: number;
+	mirrorTiming: TerminalRestoreSnapshotTiming;
+	isMirrorCurrent: (() => boolean) | null;
+	transmissionStartedAt: number | null;
+	transmissionComplete: boolean;
+	transportToReceiptAckMs: number | null;
+	snapshotByteLength: number | null;
+	sentChunkCount: number;
+	receivedChunkCount: number;
+	parsedByteLength: number;
+}
+
 interface TerminalViewerState {
 	clientId: string;
 	outputDemand: "continuous_output" | "awaiting_restore_snapshot" | "paused_output";
 	restoreRequestSequenceNumber: number;
-	restoreOutputVersion: number;
-	restoreStartedAtMs: number;
-	restoreSnapshotByteLength: number;
-	restoreChunkCount: number;
-	restoreTransmissionComplete: boolean;
-	receivedRestoreChunkCount: number;
-	parsedRestoreByteLength: number;
+	restoreAttempt: TerminalViewerRestoreAttempt | null;
 	pendingOutputChunks: Buffer[];
 	pendingOutputByteLength: number;
 	restoreComplete: boolean;
 	restoreHandshakeCompletionTimeoutTimer: ReturnType<typeof setTimeout> | null;
 	ioState: IoOutputState | null;
 	ioSocket: WebSocket | null;
+	ioInputRevoked: boolean;
 	controlSocket: WebSocket | null;
 	detachControlListener: (() => void) | null;
 	appendPendingOutput: (chunk: Buffer) => void;
 	resetPendingOutput: () => void;
 	flushPendingOutput: () => void;
 	evictUnrestoredViewer: (reason: string) => void;
+	finishRestoreAttempt: (
+		outcome: "completed" | "cancelled" | "failed",
+		reason: string,
+		browserParseMs?: number,
+	) => void;
 	renewRestoreProgressDeadline: () => void;
 	clearRestoreHandshakeCompletionTimeoutTimer: () => void;
 }
@@ -253,6 +277,7 @@ export function createTerminalWebSocketBridge({
 		streamState: TerminalStreamState,
 		clientId: string,
 		taskId: string,
+		workspaceId: string,
 	): TerminalViewerState => {
 		const existing = streamState.viewers.get(clientId);
 		if (existing) {
@@ -262,19 +287,14 @@ export function createTerminalWebSocketBridge({
 			clientId,
 			outputDemand: "continuous_output",
 			restoreRequestSequenceNumber: 0,
-			restoreOutputVersion: 0,
-			restoreStartedAtMs: 0,
-			restoreSnapshotByteLength: 0,
-			restoreChunkCount: 0,
-			restoreTransmissionComplete: false,
-			receivedRestoreChunkCount: 0,
-			parsedRestoreByteLength: 0,
+			restoreAttempt: null,
 			pendingOutputChunks: [],
 			pendingOutputByteLength: 0,
 			restoreComplete: false,
 			restoreHandshakeCompletionTimeoutTimer: null,
 			ioState: null,
 			ioSocket: null,
+			ioInputRevoked: false,
 			controlSocket: null,
 			detachControlListener: null,
 			appendPendingOutput: (chunk: Buffer) => {
@@ -300,19 +320,67 @@ export function createTerminalWebSocketBridge({
 				}
 			},
 			evictUnrestoredViewer: (reason) => {
-				created.clearRestoreHandshakeCompletionTimeoutTimer();
-				logTuiFreezeWarning(
-					`[tui-freeze] restore-viewer-evicted taskId=${taskId} clientId=${clientId} reason=${reason} pendingBytes=${created.pendingOutputByteLength}`,
-				);
+				const rejectedRestoreSequence = created.restoreAttempt?.identity.restoreRequestSequenceNumber;
+				if (created.restoreAttempt) created.finishRestoreAttempt("failed", reason);
+				else
+					logTuiFreezeWarning(
+						`[tui-freeze] restore-viewer-evicted ${JSON.stringify({ workspaceId, taskId, clientId, reason, pendingBytes: created.pendingOutputByteLength })}`,
+					);
 				created.outputDemand = "paused_output";
 				created.resetPendingOutput();
 				created.ioState?.suspendOutputForViewer();
+				const control = created.controlSocket;
+				if (
+					reason === "snapshot-mirror-replaced" &&
+					rejectedRestoreSequence !== undefined &&
+					control &&
+					control.readyState === control.OPEN
+				) {
+					// 由 control 通知确认失败，浏览器收到原因后成对重连，避免 IO 先断掩盖该失败。
+					created.ioInputRevoked = true;
+					control.close(
+						TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
+						`${TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX}${rejectedRestoreSequence}`,
+					);
+					return;
+				}
 				created.ioSocket?.terminate();
-				created.controlSocket?.terminate();
+				control?.terminate();
+			},
+			finishRestoreAttempt: (outcome, reason, browserParseMs) => {
+				const attempt = created.restoreAttempt;
+				created.restoreAttempt = null;
+				created.clearRestoreHandshakeCompletionTimeoutTimer();
+				if (!attempt) return;
+				const { enqueuedAt, queueMs, serializeMs, cacheHit } = attempt.mirrorTiming;
+				const details = {
+					workspaceId,
+					taskId,
+					clientId,
+					...attempt.identity,
+					outcome,
+					reason,
+					mirrorQueueMs: queueMs,
+					mirrorQueueWaitUntilCancelMs:
+						queueMs === null && enqueuedAt !== null ? performance.now() - enqueuedAt : null,
+					serializeMs,
+					cacheHit,
+					transportToReceiptAckMs: attempt.transportToReceiptAckMs,
+					browserParseMs: browserParseMs ?? null,
+					snapshotBytes: attempt.snapshotByteLength,
+					sentChunks: attempt.sentChunkCount,
+					receivedChunks: attempt.receivedChunkCount,
+					parsedBytes: attempt.parsedByteLength,
+					pendingOutputBytes: created.pendingOutputByteLength,
+				};
+				const log = outcome === "failed" ? logTuiFreezeWarning : logTuiFreezeInfo;
+				log(`[tui-freeze] terminal-restore ${JSON.stringify(details)}`);
 			},
 			renewRestoreProgressDeadline: () => {
 				created.clearRestoreHandshakeCompletionTimeoutTimer();
-				const remainingMs = RESTORE_HANDSHAKE_TOTAL_TIMEOUT_MS - (Date.now() - created.restoreStartedAtMs);
+				const attempt = created.restoreAttempt;
+				if (!attempt) return;
+				const remainingMs = RESTORE_HANDSHAKE_TOTAL_TIMEOUT_MS - (Date.now() - attempt.startedAtMs);
 				created.restoreHandshakeCompletionTimeoutTimer = setTimeout(
 					() => created.evictUnrestoredViewer("handshake-timeout"),
 					Math.max(0, Math.min(RESTORE_HANDSHAKE_COMPLETION_TIMEOUT_MS, remainingMs)),
@@ -727,7 +795,7 @@ export function createTerminalWebSocketBridge({
 		const connectionKey = buildConnectionKey(workspaceId, taskId);
 		terminalManager.recoverStaleSession(taskId);
 		const streamState = getOrCreateTerminalStreamState(connectionKey);
-		const viewerState = getOrCreateViewerState(streamState, clientId, taskId);
+		const viewerState = getOrCreateViewerState(streamState, clientId, taskId, workspaceId);
 		const previousIoSocket = viewerState.ioSocket;
 		viewerState.ioState?.dispose();
 		viewerState.ioState = createIoOutputState(ws, streamState, clientId, taskId, terminalManager);
@@ -740,7 +808,7 @@ export function createTerminalWebSocketBridge({
 		}
 
 		ws.on("message", async (rawMessage: RawData) => {
-			if (viewerState.ioSocket !== ws) return;
+			if (viewerState.ioSocket !== ws || viewerState.ioInputRevoked) return;
 			try {
 				// 进程已回收时，保留画面仍可能产生鼠标或焦点报告。没有输入接收者不代表传输故障；
 				// 丢弃这些字节并保留 viewer，续跑后的新进程仍可复用同一条连接。
@@ -761,7 +829,7 @@ export function createTerminalWebSocketBridge({
 			}
 		});
 
-		ws.on("close", () => {
+		ws.on("close", (code, reason) => {
 			detachIoHeartbeat();
 			if (viewerState.ioSocket !== ws) {
 				return;
@@ -769,6 +837,12 @@ export function createTerminalWebSocketBridge({
 			viewerState.ioSocket = null;
 			viewerState.ioState?.dispose();
 			viewerState.ioState = null;
+			// 前一次快照触发的正常换线可能晚于下一次快照入队，关闭旧 IO 时继续等新 IO。
+			const isBrowserReplacingIo =
+				code === 1000 && reason.toString() === TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT;
+			if (!isBrowserReplacingIo && viewerState.restoreAttempt?.transmissionStartedAt === null) {
+				viewerState.evictUnrestoredViewer("io-closed-before-snapshot");
+			}
 			cleanupViewerStateIfUnused(connectionKey, streamState, viewerState);
 		});
 	});
@@ -783,8 +857,9 @@ export function createTerminalWebSocketBridge({
 		const connectionKey = buildConnectionKey(workspaceId, taskId);
 		terminalManager.recoverStaleSession(taskId);
 		const streamState = getOrCreateTerminalStreamState(connectionKey);
-		const viewerState = getOrCreateViewerState(streamState, clientId, taskId);
+		const viewerState = getOrCreateViewerState(streamState, clientId, taskId, workspaceId);
 		const previousControlSocket = viewerState.controlSocket;
+		viewerState.finishRestoreAttempt("cancelled", "control-replaced");
 		viewerState.restoreComplete = false;
 		viewerState.resetPendingOutput();
 		viewerState.controlSocket = ws;
@@ -813,47 +888,62 @@ export function createTerminalWebSocketBridge({
 			previousControlSocket.close(1000, "Replaced by newer terminal control connection.");
 		}
 
+		const verifyRestoreMirror = (attempt: TerminalViewerRestoreAttempt): boolean => {
+			if (attempt.isMirrorCurrent?.() !== false) return true;
+			viewerState.evictUnrestoredViewer("snapshot-mirror-replaced");
+			return false;
+		};
+
 		// Re-enter the restore handshake for this viewer: stop forwarding live output
 		// (it buffers into pendingOutputChunks until restore_complete) and send a fresh
 		// snapshot. Used both on initial connect and when a hidden tab returns and asks
 		// to jump straight to the latest screen via request_restore.
 		const sendRestoreSnapshot = (): void => {
+			viewerState.finishRestoreAttempt("cancelled", "superseded");
 			viewerState.outputDemand = "awaiting_restore_snapshot";
-			const restoreRequestSequenceNumber = ++viewerState.restoreRequestSequenceNumber;
-			const outputVersion = streamState.outputVersion;
-			viewerState.restoreOutputVersion = outputVersion;
-			viewerState.restoreStartedAtMs = Date.now();
-			viewerState.restoreTransmissionComplete = false;
-			viewerState.receivedRestoreChunkCount = 0;
-			viewerState.parsedRestoreByteLength = 0;
+			const identity = {
+				streamGenerationId: streamState.streamGenerationId,
+				outputVersion: streamState.outputVersion,
+				restoreRequestSequenceNumber: ++viewerState.restoreRequestSequenceNumber,
+			};
+			const attempt: TerminalViewerRestoreAttempt = {
+				identity,
+				startedAtMs: Date.now(),
+				mirrorTiming: { enqueuedAt: null, queueMs: null, serializeMs: null, cacheHit: null },
+				isMirrorCurrent: null,
+				transmissionStartedAt: null,
+				transmissionComplete: false,
+				transportToReceiptAckMs: null,
+				snapshotByteLength: null,
+				sentChunkCount: 0,
+				receivedChunkCount: 0,
+				parsedByteLength: 0,
+			};
+			viewerState.restoreAttempt = attempt;
 			viewerState.restoreComplete = false;
 			viewerState.resetPendingOutput();
 			viewerState.renewRestoreProgressDeadline();
 			const isCurrentRestore = () =>
-				viewerState.controlSocket === ws &&
-				viewerState.restoreRequestSequenceNumber === restoreRequestSequenceNumber &&
-				viewerState.outputDemand !== "paused_output" &&
-				ws.readyState === ws.OPEN;
+				viewerState.controlSocket === ws && viewerState.restoreAttempt === attempt && ws.readyState === ws.OPEN;
 			void terminalManager
-				.getRestoreSnapshot(taskId)
-				.then(async (snapshot) => {
-					if (
-						viewerState.controlSocket !== ws ||
-						viewerState.restoreRequestSequenceNumber !== restoreRequestSequenceNumber ||
-						viewerState.outputDemand === "paused_output"
-					)
+				.getRestoreSnapshot(taskId, { isCurrent: isCurrentRestore, timing: attempt.mirrorTiming })
+				.then(async (result) => {
+					if (!isCurrentRestore()) return;
+					if (result.kind === "obsolete") {
+						viewerState.evictUnrestoredViewer("snapshot-mirror-replaced");
 						return;
-					const identity = {
-						streamGenerationId: streamState.streamGenerationId,
-						outputVersion,
-						restoreRequestSequenceNumber,
-					};
+					}
+					attempt.isMirrorCurrent = result.isMirrorCurrent;
+					if (!verifyRestoreMirror(attempt)) return;
+					const { snapshot } = result;
+					attempt.transmissionStartedAt = performance.now();
 					if (chunkedRestoreSupported) {
 						const snapshotBytes = Buffer.from(snapshot?.snapshot ?? "", "utf8");
-						if (snapshotBytes.byteLength > RESTORE_SNAPSHOT_MAXIMUM_UTF8_BYTES)
-							throw new Error("终端快照超过恢复上限");
-						viewerState.restoreSnapshotByteLength = snapshotBytes.byteLength;
-						viewerState.restoreChunkCount = 0;
+						attempt.snapshotByteLength = snapshotBytes.byteLength;
+						if (snapshotBytes.byteLength > RESTORE_SNAPSHOT_MAXIMUM_UTF8_BYTES) {
+							viewerState.evictUnrestoredViewer("snapshot-too-large");
+							return;
+						}
 						sendControlMessage(ws, {
 							type: "restore_begin",
 							...identity,
@@ -863,13 +953,13 @@ export function createTerminalWebSocketBridge({
 							rows: snapshot?.rows ?? null,
 						});
 						for (let offset = 0; offset < snapshotBytes.byteLength; ) {
-							if (!isCurrentRestore()) return;
+							if (!isCurrentRestore() || !verifyRestoreMirror(attempt)) return;
 							let end = Math.min(offset + RESTORE_SNAPSHOT_CHUNK_MAXIMUM_UTF8_BYTES, snapshotBytes.byteLength);
 							while (end < snapshotBytes.byteLength && (snapshotBytes[end]! & 0xc0) === 0x80) end -= 1;
 							const message: RuntimeTerminalWsServerMessage = {
 								type: "restore_chunk",
 								...identity,
-								chunkSequenceNumber: viewerState.restoreChunkCount++,
+								chunkSequenceNumber: attempt.sentChunkCount++,
 								snapshotPart: snapshotBytes.subarray(offset, end).toString("utf8"),
 							};
 							await new Promise<void>((resolve, reject) =>
@@ -877,41 +967,35 @@ export function createTerminalWebSocketBridge({
 							);
 							offset = end;
 						}
-						if (isCurrentRestore()) {
-							viewerState.restoreTransmissionComplete = true;
+						if (isCurrentRestore() && verifyRestoreMirror(attempt)) {
+							attempt.transmissionComplete = true;
 							sendControlMessage(ws, {
 								type: "restore_end",
 								...identity,
-								chunkCount: viewerState.restoreChunkCount,
+								chunkCount: attempt.sentChunkCount,
 							});
 						}
 						return;
 					}
+					attempt.snapshotByteLength = Buffer.byteLength(snapshot?.snapshot ?? "", "utf8");
+					attempt.transmissionComplete = true;
 					sendControlMessage(ws, {
 						type: "restore",
 						outputDemandProtocolVersion: 1,
-						outputVersion,
-						streamGenerationId: streamState.streamGenerationId,
-						restoreRequestSequenceNumber,
+						...identity,
 						snapshot: snapshot?.snapshot ?? "",
 						cols: snapshot?.cols ?? null,
 						rows: snapshot?.rows ?? null,
 					});
 				})
 				.catch(() => {
-					if (
-						viewerState.controlSocket !== ws ||
-						viewerState.restoreRequestSequenceNumber !== restoreRequestSequenceNumber ||
-						viewerState.outputDemand === "paused_output"
-					)
-						return;
-					viewerState.evictUnrestoredViewer("snapshot-read-or-send-failed");
+					if (isCurrentRestore()) viewerState.evictUnrestoredViewer("snapshot-read-or-send-failed");
 				});
 		};
 		sendRestoreSnapshot();
 
 		ws.on("message", (rawMessage: RawData) => {
-			if (viewerState.controlSocket !== ws) return;
+			if (viewerState.controlSocket !== ws || ws.readyState !== ws.OPEN) return;
 			const message = parseWebSocketPayload(rawMessage);
 			if (!message) {
 				sendControlMessage(ws, {
@@ -923,20 +1007,21 @@ export function createTerminalWebSocketBridge({
 
 			if (message.type === "declare_output_demand") {
 				if (message.demand === "paused_output") {
+					viewerState.finishRestoreAttempt("cancelled", "viewer-paused");
 					viewerState.outputDemand = "paused_output";
 					viewerState.restoreComplete = false;
 					viewerState.restoreRequestSequenceNumber += 1;
-					viewerState.clearRestoreHandshakeCompletionTimeoutTimer();
 					viewerState.resetPendingOutput();
 					viewerState.ioState?.suspendOutputForViewer();
 				} else if (
+					!viewerState.ioInputRevoked &&
 					message.demand === "continuous_output" &&
 					message.knownOutputVersion === streamState.outputVersion &&
 					message.knownStreamGenerationId === streamState.streamGenerationId
 				) {
+					viewerState.finishRestoreAttempt("cancelled", "current-output-version");
 					viewerState.outputDemand = "continuous_output";
 					viewerState.restoreComplete = true;
-					viewerState.clearRestoreHandshakeCompletionTimeoutTimer();
 					viewerState.resetPendingOutput();
 				} else {
 					sendRestoreSnapshot();
@@ -979,44 +1064,52 @@ export function createTerminalWebSocketBridge({
 				return;
 			}
 			if (message.type === "restore_progress") {
+				const attempt = viewerState.restoreAttempt;
 				if (
 					!chunkedRestoreSupported ||
-					viewerState.restoreComplete ||
-					viewerState.outputDemand !== "awaiting_restore_snapshot" ||
-					message.restoreRequestSequenceNumber !== viewerState.restoreRequestSequenceNumber ||
-					message.streamGenerationId !== streamState.streamGenerationId ||
-					message.outputVersion !== viewerState.restoreOutputVersion
+					!attempt ||
+					message.restoreRequestSequenceNumber !== attempt.identity.restoreRequestSequenceNumber ||
+					message.streamGenerationId !== attempt.identity.streamGenerationId ||
+					message.outputVersion !== attempt.identity.outputVersion
+				)
+					return;
+				if (!verifyRestoreMirror(attempt)) return;
+				if (
+					message.receivedChunkCount < attempt.receivedChunkCount ||
+					message.receivedChunkCount > attempt.sentChunkCount ||
+					message.parsedByteLength < attempt.parsedByteLength ||
+					message.parsedByteLength > (attempt.snapshotByteLength ?? 0)
 				)
 					return;
 				if (
-					message.receivedChunkCount < viewerState.receivedRestoreChunkCount ||
-					message.receivedChunkCount > viewerState.restoreChunkCount ||
-					message.parsedByteLength < viewerState.parsedRestoreByteLength ||
-					message.parsedByteLength > viewerState.restoreSnapshotByteLength
-				)
-					return;
-				if (
-					message.receivedChunkCount > viewerState.receivedRestoreChunkCount ||
-					message.parsedByteLength > viewerState.parsedRestoreByteLength
+					message.snapshotReceived &&
+					attempt.transmissionComplete &&
+					attempt.transmissionStartedAt !== null &&
+					attempt.transportToReceiptAckMs === null &&
+					message.receivedChunkCount === attempt.sentChunkCount
 				) {
-					viewerState.receivedRestoreChunkCount = message.receivedChunkCount;
-					viewerState.parsedRestoreByteLength = message.parsedByteLength;
+					attempt.transportToReceiptAckMs = performance.now() - attempt.transmissionStartedAt;
+				}
+				if (
+					message.receivedChunkCount > attempt.receivedChunkCount ||
+					message.parsedByteLength > attempt.parsedByteLength
+				) {
+					attempt.receivedChunkCount = message.receivedChunkCount;
+					attempt.parsedByteLength = message.parsedByteLength;
 					viewerState.renewRestoreProgressDeadline();
 				}
 				return;
 			}
 
 			if (message.type === "restore_complete") {
+				const attempt = viewerState.restoreAttempt;
+				if (!attempt?.transmissionComplete) return;
 				if (
 					chunkedRestoreSupported &&
-					(!viewerState.restoreTransmissionComplete || viewerState.ioSocket?.readyState !== ws.OPEN)
-				)
-					return;
-				if (
-					chunkedRestoreSupported &&
-					(message.streamGenerationId !== streamState.streamGenerationId ||
-						message.outputVersion !== viewerState.restoreOutputVersion ||
-						message.restoreRequestSequenceNumber !== viewerState.restoreRequestSequenceNumber)
+					(viewerState.ioSocket?.readyState !== ws.OPEN ||
+						message.streamGenerationId !== attempt.identity.streamGenerationId ||
+						message.outputVersion !== attempt.identity.outputVersion ||
+						message.restoreRequestSequenceNumber !== attempt.identity.restoreRequestSequenceNumber)
 				)
 					return;
 				if (
@@ -1025,9 +1118,16 @@ export function createTerminalWebSocketBridge({
 						message.restoreRequestSequenceNumber !== viewerState.restoreRequestSequenceNumber)
 				)
 					return;
+				if (!verifyRestoreMirror(attempt)) return;
 				viewerState.outputDemand = "continuous_output";
-				viewerState.clearRestoreHandshakeCompletionTimeoutTimer();
 				viewerState.restoreComplete = true;
+				// 换线可能来自刚拒绝的快照，只有确认本代画面才重新放行输入。
+				viewerState.ioInputRevoked = false;
+				viewerState.finishRestoreAttempt(
+					"completed",
+					"restore-complete",
+					chunkedRestoreSupported ? message.browserParseMs : undefined,
+				);
 				viewerState.flushPendingOutput();
 				return;
 			}
@@ -1045,7 +1145,7 @@ export function createTerminalWebSocketBridge({
 			viewerState.controlSocket = null;
 			viewerState.detachControlListener?.();
 			viewerState.detachControlListener = null;
-			viewerState.clearRestoreHandshakeCompletionTimeoutTimer();
+			viewerState.finishRestoreAttempt("cancelled", "control-closed");
 			cleanupViewerStateIfUnused(connectionKey, streamState, viewerState);
 		});
 	});

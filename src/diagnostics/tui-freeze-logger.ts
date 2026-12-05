@@ -16,6 +16,10 @@ export function logTuiFreezeWarning(payload: string): void {
 	emitLine("[warn]", payload);
 }
 
+export function logTuiFreezeInfo(payload: string): void {
+	emitLine("[info]", payload);
+}
+
 export function logTuiFreezeError(payload: string, cause?: unknown): void {
 	emitLine("[error]", payload);
 	if (cause instanceof Error && cause.stack) {

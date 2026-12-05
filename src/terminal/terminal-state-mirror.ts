@@ -11,6 +11,10 @@ const { Terminal } = headlessTerminalModule as typeof import("@xterm/headless");
 // (web-ui/src/terminal/terminal-options.ts) 一致，且 server ≥ client：mirror 持有完整 scrollback，
 // 客户端回收/重连时从这里整段恢复，故服务端不能比客户端短，否则恢复后丢可见历史。
 const TERMINAL_SCROLLBACK = 20_000;
+// 为上一批未完成的 UTF-8 前缀留出空间，实际的 xterm.write 仍以 16 KiB 为上限。
+const MAX_PENDING_UTF8_PREFIX_BYTES = 3;
+const MAX_MIRROR_BATCH_BYTES = 16 * 1024 - MAX_PENDING_UTF8_PREFIX_BYTES;
+const MAX_MIRROR_WRITE_FRAGMENTS = 256;
 
 export interface TerminalRestoreSnapshot {
 	snapshot: string;
@@ -22,6 +26,27 @@ export interface TerminalRestoreSnapshot {
 	terminalModesAreKnown?: boolean;
 }
 
+export interface TerminalRestoreSnapshotTiming {
+	enqueuedAt: number | null;
+	queueMs: number | null;
+	serializeMs: number | null;
+	cacheHit: boolean | null;
+}
+
+export interface TerminalRestoreSnapshotRequest {
+	isCurrent: () => boolean;
+	timing: TerminalRestoreSnapshotTiming;
+}
+
+export type TerminalRestoreSnapshotRead =
+	| { kind: "ready"; snapshot: TerminalRestoreSnapshot | null; isMirrorCurrent: () => boolean }
+	| { kind: "obsolete" };
+
+interface MirrorOutputBatch {
+	fragments: { bytes: Buffer; originalChunkEndsHere: boolean }[];
+	byteLength: number;
+}
+
 interface TerminalStateMirrorOptions {
 	onInputResponse?: (data: string) => void;
 	onTerminalModesRecovered?: () => void;
@@ -31,6 +56,9 @@ export class TerminalStateMirror {
 	private readonly terminal: InstanceType<typeof Terminal>;
 	private readonly serializeAddon = new SerializeAddon();
 	private operationQueue: Promise<void> = Promise.resolve();
+	private pendingOutputBatch: MirrorOutputBatch | null = null;
+	private disposed = false;
+	private pendingAuthoritativeReads = 0;
 	private mouseReportCoordinateEncodingRestoreEscapeSequence = "";
 	// 序列化 20,000 行 scrollback 是一次同步、阻塞事件循环的重活。连续 attach 多个空闲（stalled）终端会把
 	// 多次 serialize 背靠背排上事件循环。dirty-flag 缓存：仅当自上次 serialize 以来终端状态确有变化时才重新
@@ -81,41 +109,76 @@ export class TerminalStateMirror {
 			return false;
 		});
 		this.terminal.onData((data) => {
-			options.onInputResponse?.(data);
+			if (!this.disposed) options.onInputResponse?.(data);
 		});
 	}
 
 	applyOutput(chunk: Buffer): void {
-		const chunkCopy = new Uint8Array(chunk);
-		this.enqueueOperation(
-			() =>
-				new Promise<void>((resolve) => {
-					this.terminalModeRecoveryTracker?.applyOutput(Buffer.from(chunkCopy));
-					const terminalModesRecovered = this.terminalModeRecoveryTracker?.terminalModesAreKnown === true;
-					if (terminalModesRecovered) this.terminalModeRecoveryTracker = null;
-					// 只检查最后四字节，保留与 xterm 增量解码器相同的未完成字符前缀；不读取 xterm 私有状态。
-					const decoderTail =
-						chunkCopy.length >= 4
-							? chunkCopy.subarray(-4)
-							: Buffer.concat([this.pendingUtf8InputBytes, chunkCopy]).subarray(-4);
-					this.pendingUtf8InputBytes = Buffer.alloc(0);
-					for (let index = decoderTail.length - 1; index >= 0; index--) {
-						const byte = decoderTail[index];
-						if ((byte & 0xc0) === 0x80) continue;
-						const expectedLength =
-							(byte & 0xe0) === 0xc0 ? 2 : (byte & 0xf0) === 0xe0 ? 3 : (byte & 0xf8) === 0xf0 ? 4 : 1;
-						if (decoderTail.length - index < expectedLength)
-							this.pendingUtf8InputBytes = Buffer.from(decoderTail.subarray(index));
-						break;
-					}
-					this.terminal.write(chunkCopy, () => {
-						// 写入「被应用」的时刻置 dirty（见类注释 (1)）。
-						this.isSnapshotDirty = true;
-						if (terminalModesRecovered) this.options.onTerminalModesRecovered?.();
-						resolve();
-					});
-				}),
-		);
+		if (this.disposed) return;
+		for (let offset = 0; offset < chunk.length; ) {
+			const batch = this.pendingOutputBatch ?? this.enqueueOutputBatch();
+			const end = Math.min(chunk.length, offset + MAX_MIRROR_BATCH_BYTES - batch.byteLength);
+			batch.fragments.push({
+				bytes: Buffer.from(chunk.subarray(offset, end)),
+				originalChunkEndsHere: end === chunk.length,
+			});
+			batch.byteLength += end - offset;
+			offset = end;
+			if (batch.byteLength === MAX_MIRROR_BATCH_BYTES || batch.fragments.length === MAX_MIRROR_WRITE_FRAGMENTS) {
+				this.pendingOutputBatch = null;
+			}
+		}
+	}
+
+	private enqueueOutputBatch(): MirrorOutputBatch {
+		const batch: MirrorOutputBatch = { fragments: [], byteLength: 0 };
+		// 同步占住 FIFO 位置，开始执行时封口。xterm 的异步写回调负责在批次间让出事件循环。
+		void this.enqueueOperation(() => {
+			if (this.pendingOutputBatch === batch) this.pendingOutputBatch = null;
+			if (this.shouldApplyQueuedChanges()) return this.writeOutputBatch(batch);
+		});
+		this.pendingOutputBatch = batch;
+		return batch;
+	}
+
+	private async writeOutputBatch(batch: MirrorOutputBatch): Promise<void> {
+		let terminalModesRecovered = false;
+		if (this.terminalModeRecoveryTracker) {
+			for (const fragment of batch.fragments) {
+				this.terminalModeRecoveryTracker.applyOutput(fragment.bytes);
+				if (fragment.originalChunkEndsHere && this.terminalModeRecoveryTracker.terminalModesAreKnown) {
+					this.terminalModeRecoveryTracker = null;
+					terminalModesRecovered = true;
+					break;
+				}
+			}
+		}
+		const fragments = batch.fragments.map((fragment) => fragment.bytes);
+		const prefix = this.pendingUtf8InputBytes;
+		if (prefix.length) fragments.unshift(prefix);
+		const bytes = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments, batch.byteLength + prefix.length);
+		const completeByteLength = this.findCompleteUtf8InputByteLength(bytes);
+		this.pendingUtf8InputBytes = Buffer.from(bytes.subarray(completeByteLength));
+		if (completeByteLength > 0) {
+			await new Promise<void>((resolve) => this.terminal.write(bytes.subarray(0, completeByteLength), resolve));
+		}
+		this.isSnapshotDirty = true;
+		if (terminalModesRecovered && !this.disposed) this.options.onTerminalModesRecovered?.();
+	}
+
+	private findCompleteUtf8InputByteLength(bytes: Buffer): number {
+		// 某些含 0x80 延续字节的码点跨 write 时会被 xterm 丢弃。镜像保留完整前缀，
+		// 接管 checkpoint 仍按该前缀的长度回退并从 host 重读。
+		const earliestPossiblePrefix = Math.max(0, bytes.length - MAX_PENDING_UTF8_PREFIX_BYTES);
+		for (let index = bytes.length - 1; index >= earliestPossiblePrefix; index--) {
+			const byte = bytes[index];
+			if ((byte & 0xc0) === 0x80) continue;
+			const expectedLength =
+				(byte & 0xe0) === 0xc0 ? 2 : (byte & 0xf0) === 0xe0 ? 3 : (byte & 0xf8) === 0xf0 ? 4 : 1;
+			if (bytes.length - index < expectedLength) return index;
+			break;
+		}
+		return bytes.length;
 	}
 
 	get terminalModesAreKnown(): boolean {
@@ -123,7 +186,9 @@ export class TerminalStateMirror {
 	}
 
 	markTerminalModesUnknownUntilReinitialized(): void {
-		this.enqueueOperation(() => {
+		if (this.disposed) return;
+		void this.enqueueOperation(() => {
+			if (!this.shouldApplyQueuedChanges()) return;
 			this.terminalModeRecoveryTracker = new HostedSessionTerminalModeStateTracker();
 			this.terminalModeRecoveryTracker.markTerminalModesUnknown();
 			this.isSnapshotDirty = true;
@@ -131,31 +196,46 @@ export class TerminalStateMirror {
 	}
 
 	resize(cols: number, rows: number): void {
-		if (cols === this.terminal.cols && rows === this.terminal.rows) {
-			return;
-		}
-		this.enqueueOperation(() => {
+		if (this.disposed) return;
+		void this.enqueueOperation(() => {
+			if (!this.shouldApplyQueuedChanges() || (cols === this.terminal.cols && rows === this.terminal.rows)) return;
 			this.terminal.resize(cols, rows);
 			this.isSnapshotDirty = true;
 		});
 	}
 
-	async getSnapshot(): Promise<TerminalRestoreSnapshot> {
-		return await this.enqueueSnapshot();
+	getSnapshot(): Promise<TerminalRestoreSnapshot> {
+		return this.enqueueAuthoritativeRead(() => this.serializeWithCache());
+	}
+
+	getSnapshotForRestore({ isCurrent, timing }: TerminalRestoreSnapshotRequest): Promise<TerminalRestoreSnapshotRead> {
+		const enqueuedAt = performance.now();
+		timing.enqueuedAt = enqueuedAt;
+		const isMirrorCurrent = () => !this.disposed;
+		return this.enqueueOperation(() => {
+			if (!isMirrorCurrent() || !isCurrent()) return { kind: "obsolete" };
+			const startedAt = performance.now();
+			timing.queueMs = startedAt - enqueuedAt;
+			timing.cacheHit = !this.isSnapshotDirty && this.cachedSnapshot !== null;
+			try {
+				return { kind: "ready", snapshot: this.serializeWithCache(), isMirrorCurrent };
+			} finally {
+				timing.serializeMs = timing.cacheHit ? 0 : performance.now() - startedAt;
+			}
+		});
 	}
 
 	// 只序列化当前活动屏（scrollback: 0，成本 rows×cols 级），供「提示符就绪判定」这类
 	// 只看最后一屏的消费者使用。serialize 是同步的、执行期间阻塞整个事件循环——全量
 	// getSnapshot() 最坏序列化 2 万行 scrollback，周期性调用（如 15s stall 扫描）会造成
 	// 事件循环尖峰、冻结所有任务的键盘回显；就绪判定语义上本就只按当前视口判定，用本方法。
-	async getViewportSnapshot(): Promise<TerminalRestoreSnapshot> {
-		await this.operationQueue;
-		return {
+	getViewportSnapshot(): Promise<TerminalRestoreSnapshot> {
+		return this.enqueueAuthoritativeRead(() => ({
 			snapshot:
 				this.mouseReportCoordinateEncodingRestoreEscapeSequence + this.serializeAddon.serialize({ scrollback: 0 }),
 			cols: this.terminal.cols,
 			rows: this.terminal.rows,
-		};
+		}));
 	}
 
 	// 按「行 + 软折行标记」读取当前活动屏，供 terminal-input-box-reader 做结构化读框
@@ -168,14 +248,17 @@ export class TerminalStateMirror {
 	// 成本远低于 getViewportSnapshot：只遍历 rows 行、不做序列化，也不吃 serialize 那份
 	// 阻塞事件循环的开销。仍排进 operationQueue，保证相对写入严格有序（否则会读到写入尚未
 	// 应用的中间态）。
-	async getScreenSnapshot(options: { includeDimmedTextColumnRanges?: boolean } = {}): Promise<TerminalScreenSnapshot> {
-		await this.operationQueue;
+	getScreenSnapshot(options: { includeDimmedTextColumnRanges?: boolean } = {}): Promise<TerminalScreenSnapshot> {
+		return this.enqueueAuthoritativeRead(() => this.readScreen(options.includeDimmedTextColumnRanges ?? false));
+	}
+
+	private readScreen(includeDimmedTextColumnRanges: boolean): TerminalScreenSnapshot {
 		const buffer = this.terminal.buffer.active;
 		const lines: TerminalScreenLineSnapshot[] = [];
 		for (let rowOffset = 0; rowOffset < this.terminal.rows; rowOffset += 1) {
 			const line = buffer.getLine(buffer.baseY + rowOffset);
 			const dimmedTextColumnRanges: [number, number][] = [];
-			if (options.includeDimmedTextColumnRanges && line) {
+			if (includeDimmedTextColumnRanges && line) {
 				let dimmedRangeStart: number | null = null;
 				for (let column = 0; column <= this.terminal.cols; column += 1) {
 					const dimmed = column < this.terminal.cols && Boolean(line.getCell(column)?.isDim());
@@ -191,38 +274,43 @@ export class TerminalStateMirror {
 				// 都是有意义的定位信息，去掉就没法剥前缀了。
 				text: line?.translateToString(false) ?? "",
 				isWrapped: line?.isWrapped ?? false,
-				...(options.includeDimmedTextColumnRanges ? { dimmedTextColumnRanges } : {}),
+				...(includeDimmedTextColumnRanges ? { dimmedTextColumnRanges } : {}),
 			});
 		}
 		return { lines, columnCount: this.terminal.cols, cursorRow: buffer.cursorY, cursorColumn: buffer.cursorX };
 	}
 
 	dispose(): void {
-		this.terminal.dispose();
+		if (this.disposed) return;
+		this.disposed = true;
+		// 已入队的非观看者读屏仍可完成；xterm 释放前等最后一次异步 write 回调。
+		void this.enqueueOperation(() => this.terminal.dispose());
 	}
 
-	private enqueueOperation(operation: () => void | Promise<void>): void {
-		this.operationQueue = this.operationQueue
-			.catch(() => undefined)
-			.then(async () => {
-				await operation();
-			});
+	private shouldApplyQueuedChanges(): boolean {
+		return !this.disposed || this.pendingAuthoritativeReads > 0;
 	}
 
-	// 把 serialize 排进 operationQueue（见类注释 (2)），使其相对写入严格有序，再据 dirty-flag 决定
-	// 复用缓存还是重新序列化。
-	private enqueueSnapshot(): Promise<TerminalRestoreSnapshot> {
-		return new Promise<TerminalRestoreSnapshot>((resolve, reject) => {
-			this.operationQueue = this.operationQueue
-				.catch(() => undefined)
-				.then(() => {
-					try {
-						resolve(this.serializeWithCache());
-					} catch (error) {
-						reject(error instanceof Error ? error : new Error(String(error)));
-					}
-				});
+	private enqueueAuthoritativeRead<T>(read: () => T): Promise<T> {
+		if (this.disposed) return this.enqueueOperation(read);
+		this.pendingAuthoritativeReads += 1;
+		return this.enqueueOperation(() => {
+			try {
+				return read();
+			} finally {
+				this.pendingAuthoritativeReads -= 1;
+			}
 		});
+	}
+
+	private enqueueOperation<T>(operation: () => T | Promise<T>): Promise<T> {
+		this.pendingOutputBatch = null;
+		const result = this.operationQueue.then(operation);
+		this.operationQueue = result.then(
+			() => undefined,
+			() => undefined,
+		);
+		return result;
 	}
 
 	private serializeWithCache(): TerminalRestoreSnapshot {
