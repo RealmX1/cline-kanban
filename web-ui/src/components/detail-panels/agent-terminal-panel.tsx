@@ -424,6 +424,7 @@ function AgentTerminalEmptySessionRecoveryNotice({
 // - Restart：杀掉 agent 进程再从磁盘 transcript 续跑。它会丢掉当前这一轮（还没落盘），所以在活跃回合里
 //   先弹确认。
 function TerminalViewResyncAndAgentSessionRestartButtons({
+	agentId,
 	workspaceId,
 	taskId,
 	runtimeSessionIncarnationId,
@@ -439,6 +440,7 @@ function TerminalViewResyncAndAgentSessionRestartButtons({
 	iconSize,
 	variant,
 }: {
+	agentId?: string | null;
 	workspaceId: string | null;
 	taskId: string;
 	runtimeSessionIncarnationId?: string | null;
@@ -521,6 +523,7 @@ function TerminalViewResyncAndAgentSessionRestartButtons({
 			) : null}
 			{isRestartWithArgumentsDialogOpen ? (
 				<AgentSessionRestartWithAdditionalStartupArgumentsDialog
+					agentId={agentId}
 					openingRequestSequence={restartWithArgumentsOpeningRequestSequence}
 					workspaceId={workspaceId}
 					conversationSessionId={taskId}
@@ -1006,12 +1009,14 @@ function AgentTerminalPanelLayout({
 				/>
 			</Tooltip>
 			<TerminalViewResyncAndAgentSessionRestartButtons
+				agentId={summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId ?? null}
 				workspaceId={workspaceId}
 				taskId={taskId}
 				runtimeSessionIncarnationId={summary?.runtimeSessionIncarnationId}
 				captureAgentSessionRestartForFloatingForm={captureAgentSessionRestartForFloatingForm}
 				supportsAdditionalStartupArgumentsForRestart={
-					(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) === "codex"
+					(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) === "codex" ||
+					(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) === "antigravity"
 				}
 				showAgentSessionRestartButton={showRefreshButton}
 				canRestartAgentSession={canRefresh}
@@ -1224,13 +1229,18 @@ function AgentTerminalPanelLayout({
 									/>
 								</Tooltip>
 								<TerminalViewResyncAndAgentSessionRestartButtons
+									agentId={
+										summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId ?? null
+									}
 									workspaceId={workspaceId}
 									taskId={taskId}
 									runtimeSessionIncarnationId={summary?.runtimeSessionIncarnationId}
 									captureAgentSessionRestartForFloatingForm={captureAgentSessionRestartForFloatingForm}
 									supportsAdditionalStartupArgumentsForRestart={
 										(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) ===
-										"codex"
+											"codex" ||
+										(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) ===
+											"antigravity"
 									}
 									showAgentSessionRestartButton={showRefreshButton}
 									canRestartAgentSession={canRefresh}

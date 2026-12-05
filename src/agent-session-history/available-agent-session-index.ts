@@ -1,7 +1,10 @@
 import type { Dirent } from "node:fs";
+import { existsSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 import {
 	getManagedCodexConversationStorageHomeDirectoryPath,
 	inferCodexHomeDirectoryPathFromTranscriptPath,
@@ -14,7 +17,9 @@ import type {
 	RuntimeAvailableAgentSessionsResponse,
 	RuntimeResumableAgentSessionSourceAgentId,
 } from "../core/api-contract";
+import { isAntigravityConversationId } from "../terminal/antigravity-terminal-status";
 import { runGit } from "../workspace/git-utils";
+import { buildAntigravityCliStorageRootPath, unwrapAntigravityUserInputContent } from "./antigravity-native-transcript";
 import {
 	encodedAgentProjectPath,
 	parseTranscriptJsonRecord,
@@ -210,6 +215,134 @@ async function collectSessionFiles(
 	return candidates;
 }
 
+interface AntigravityConversationSummaryIndexEntry {
+	title: string | null;
+	workspaceDirectoryPath: string | null;
+	isSubagent: boolean;
+}
+
+function parseFirstWorkspaceDirectoryFromAntigravityWorkspaceUris(rawWorkspaceUris: unknown): string | null {
+	if (typeof rawWorkspaceUris !== "string" || !rawWorkspaceUris.trim()) return null;
+	try {
+		const parsed: unknown = JSON.parse(rawWorkspaceUris);
+		if (!Array.isArray(parsed)) return null;
+		for (const item of parsed) {
+			if (typeof item !== "string" || !item.trim()) continue;
+			if (item.startsWith("file://")) {
+				try {
+					const converted = fileURLToPath(item);
+					if (converted.trim()) return converted;
+				} catch {
+					// 忽略非法 file:// URI
+				}
+			} else if (item.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(item)) {
+				return item;
+			}
+		}
+	} catch {
+		// 非法 JSON 时降级为无工作目录
+	}
+	return null;
+}
+
+const ANTIGRAVITY_SUMMARY_DB_BUSY_RETRY_DELAYS_MS = [50, 100, 150] as const;
+
+function isSqliteBusyOrLockedError(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const code = "code" in error && typeof error.code === "string" ? error.code : "";
+	const message = error instanceof Error ? error.message : String(error);
+	return (
+		code === "SQLITE_BUSY" ||
+		code === "SQLITE_LOCKED" ||
+		/SQLITE_BUSY|SQLITE_LOCKED|database is locked/iu.test(message)
+	);
+}
+
+async function readAntigravityConversationSummaryIndex(
+	warnings: string[],
+): Promise<Map<string, AntigravityConversationSummaryIndexEntry>> {
+	const index = new Map<string, AntigravityConversationSummaryIndexEntry>();
+	const databasePath = join(buildAntigravityCliStorageRootPath(), "conversation_summaries.db");
+	if (!existsSync(databasePath)) return index;
+	// 使用 timeout: 0 避免 better-sqlite3 同步阻塞主线程事件循环；遇到瞬时锁竞争改走异步短退避重试。
+	for (let attempt = 0; attempt <= ANTIGRAVITY_SUMMARY_DB_BUSY_RETRY_DELAYS_MS.length; attempt += 1) {
+		try {
+			const database = new Database(databasePath, { readonly: true, fileMustExist: true, timeout: 0 });
+			try {
+				const rows = database
+					.prepare(
+						"SELECT conversation_id, title, workspace_uris, parent_conversation_id, nesting_depth FROM conversation_summaries",
+					)
+					.all() as Array<{
+					conversation_id?: unknown;
+					title?: unknown;
+					workspace_uris?: unknown;
+					parent_conversation_id?: unknown;
+					nesting_depth?: unknown;
+				}>;
+				for (const row of rows) {
+					if (typeof row.conversation_id !== "string" || !isAntigravityConversationId(row.conversation_id))
+						continue;
+					const parentId = typeof row.parent_conversation_id === "string" ? row.parent_conversation_id.trim() : "";
+					const nestingDepth = typeof row.nesting_depth === "number" ? row.nesting_depth : 0;
+					index.set(row.conversation_id.toLowerCase(), {
+						title: readString(row.title),
+						workspaceDirectoryPath: parseFirstWorkspaceDirectoryFromAntigravityWorkspaceUris(row.workspace_uris),
+						isSubagent: parentId.length > 0 || nestingDepth > 0,
+					});
+				}
+				return index;
+			} finally {
+				database.close();
+			}
+		} catch (error) {
+			const retryDelayMs = ANTIGRAVITY_SUMMARY_DB_BUSY_RETRY_DELAYS_MS[attempt];
+			if (retryDelayMs !== undefined && isSqliteBusyOrLockedError(error)) {
+				await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+				continue;
+			}
+			warnings.push(
+				`Antigravity conversation_summaries.db 暂时不可读（已降级为纯转录扫描）：${error instanceof Error ? error.message : String(error)}`,
+			);
+			return index;
+		}
+	}
+	return index;
+}
+
+async function discoverAntigravitySessionFiles(): Promise<SessionFileCandidate[]> {
+	const storageRootPath = buildAntigravityCliStorageRootPath();
+	const brainRootPath = join(storageRootPath, "brain");
+	const conversationsRootPath = join(storageRootPath, "conversations");
+	let entries: Dirent[];
+	try {
+		entries = await readdir(brainRootPath, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	const candidates: SessionFileCandidate[] = [];
+	for (const entry of entries) {
+		if (!entry.isDirectory() || !isAntigravityConversationId(entry.name)) continue;
+		const transcriptPath = join(brainRootPath, entry.name, ".system_generated", "logs", "transcript_full.jsonl");
+		const conversationDbPath = join(conversationsRootPath, `${entry.name}.db`);
+		try {
+			const [metadata, dbMetadata] = await Promise.all([stat(transcriptPath), stat(conversationDbPath)]);
+			if (!metadata.isFile() || !dbMetadata.isFile()) continue;
+			candidates.push({
+				agentId: "antigravity",
+				filePath: transcriptPath,
+				modifiedAt: metadata.mtime.toISOString(),
+				mtimeMs: metadata.mtimeMs,
+				size: metadata.size,
+				fileVersion: `${metadata.dev}:${metadata.ino}:${metadata.ctimeMs}`,
+			});
+		} catch {
+			// 该 brain 目录尚无转录文件或缺少可恢复的 conversations/<uuid>.db。
+		}
+	}
+	return candidates;
+}
+
 async function discoverSessionFiles(
 	agentId: RuntimeResumableAgentSessionSourceAgentId,
 ): Promise<SessionFileCandidate[]> {
@@ -223,17 +356,38 @@ async function discoverSessionFiles(
 			await Promise.all([...roots].map((root) => collectSessionFiles(join(root, "sessions"), agentId, () => true)))
 		).flat();
 	}
+	if (agentId === "antigravity") {
+		return discoverAntigravitySessionFiles();
+	}
 	return collectSessionFiles(join(homedir(), ".cursor", "projects"), agentId, (filePath) =>
 		filePath.split(/[\\/]/u).includes("agent-transcripts"),
 	);
 }
 
+function buildAvailableSessionCacheSignature(
+	candidate: SessionFileCandidate,
+	maximumBytesToRead: number,
+	antigravitySummaryEntry?: AntigravityConversationSummaryIndexEntry,
+): string {
+	const antigravitySummarySignature = antigravitySummaryEntry
+		? `:${antigravitySummaryEntry.isSubagent ? "1" : "0"}:${antigravitySummaryEntry.title ?? ""}:${antigravitySummaryEntry.workspaceDirectoryPath ?? ""}`
+		: "";
+	return `${candidate.fileVersion}:${candidate.mtimeMs}:${candidate.size}:${maximumBytesToRead}${antigravitySummarySignature}`;
+}
+
 async function parseAvailableAgentSession(
 	candidate: SessionFileCandidate,
 	maximumBytesToRead: number,
+	antigravitySummaryById?: ReadonlyMap<string, AntigravityConversationSummaryIndexEntry>,
 ): Promise<ParsedSessionResult> {
+	let sourceSessionId = basename(candidate.filePath, ".jsonl");
+	if (candidate.agentId === "antigravity") {
+		sourceSessionId = basename(dirname(dirname(dirname(candidate.filePath))));
+	}
+	const antigravitySummaryEntry =
+		candidate.agentId === "antigravity" ? antigravitySummaryById?.get(sourceSessionId.toLowerCase()) : undefined;
 	const cacheKey = `${candidate.agentId}:${candidate.filePath}`;
-	const signature = `${candidate.fileVersion}:${candidate.mtimeMs}:${candidate.size}:${maximumBytesToRead}`;
+	const signature = buildAvailableSessionCacheSignature(candidate, maximumBytesToRead, antigravitySummaryEntry);
 	const cachedSession = getCachedParsedSession(cacheKey, signature);
 	if (cachedSession !== undefined) {
 		return {
@@ -242,7 +396,6 @@ async function parseAvailableAgentSession(
 		};
 	}
 
-	let sourceSessionId = basename(candidate.filePath, ".jsonl");
 	if (candidate.agentId === "codex") {
 		const idMatch =
 			/([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})(?:_[0-9a-f-]{36})?\.jsonl$/iu.exec(
@@ -252,14 +405,19 @@ async function parseAvailableAgentSession(
 	}
 	let sessionTitle = "Untitled session";
 	let firstUserTitle: string | null = null;
-	let generatedTitle: string | null = null;
-	let sessionWorkingDirectoryPath: string | null = null;
+	let generatedTitle: string | null = antigravitySummaryEntry?.title ?? null;
+	let sessionWorkingDirectoryPath: string | null = antigravitySummaryEntry?.workspaceDirectoryPath ?? null;
 	let gitBranchName: string | null = null;
 	let modelId: string | null = null;
 	let lastUpdatedAt = candidate.modifiedAt;
-	let rejectedWorkerSession = false;
+	let rejectedWorkerSession = antigravitySummaryEntry?.isSubagent === true;
 	let codexMetadataVerified = false;
+	let antigravitySawExplicitUserInput = false;
 	const previewConversationTurns: RuntimeAvailableAgentSessionPreviewTurn[] = [];
+	if (rejectedWorkerSession) {
+		cacheParsedSession(cacheKey, { signature, session: null, transcriptWasTruncated: false });
+		return { session: null, transcriptWasTruncated: false };
+	}
 
 	const { lines, transcriptWasTruncated } = await readBoundedJsonLines(
 		candidate.filePath,
@@ -273,9 +431,29 @@ async function parseAvailableAgentSession(
 		if (!record) {
 			continue;
 		}
-		const timestamp = readString(record.timestamp);
+		const timestamp = readString(record.timestamp) ?? readString(record.created_at);
 		if (timestamp) {
 			lastUpdatedAt = timestamp;
+		}
+		if (candidate.agentId === "antigravity") {
+			if (record.source === "USER_EXPLICIT" && record.type === "USER_INPUT" && typeof record.content === "string") {
+				antigravitySawExplicitUserInput = true;
+				const userText = unwrapAntigravityUserInputContent(record.content);
+				const text = normalizePreviewText(userText);
+				firstUserTitle ??= text || null;
+				addPreviewTurn(previewConversationTurns, "user", userText, record.created_at ?? record.timestamp);
+			} else if (record.source === "MODEL" && record.type === "PLANNER_RESPONSE") {
+				modelId = readString(record.model) ?? modelId;
+				if (typeof record.content === "string" && record.content.trim()) {
+					addPreviewTurn(
+						previewConversationTurns,
+						"assistant",
+						record.content,
+						record.created_at ?? record.timestamp,
+					);
+				}
+			}
+			continue;
 		}
 		if (candidate.agentId === "claude") {
 			sourceSessionId = readString(record.sessionId) ?? sourceSessionId;
@@ -354,6 +532,7 @@ async function parseAvailableAgentSession(
 	if (
 		rejectedWorkerSession ||
 		(candidate.agentId === "codex" && !codexMetadataVerified) ||
+		(candidate.agentId === "antigravity" && !antigravitySawExplicitUserInput) ||
 		!SESSION_UUID_PATTERN.test(sourceSessionId) ||
 		previewConversationTurns.length === 0
 	) {
@@ -473,6 +652,8 @@ export async function listAvailableAgentSessions(
 			parsedSessionCache.delete(key);
 		}
 	}
+	const antigravitySummaryById =
+		request.agentId === "antigravity" ? await readAntigravityConversationSummaryIndex(warnings) : undefined;
 	const parsed: IndexedAvailableAgentSession[] = [];
 	let candidateIndex = 0;
 	let remainingTranscriptReadBytes = availableAgentSessionIndexLimits.maximumTranscriptBytesPerScan;
@@ -495,7 +676,15 @@ export async function listAvailableAgentSessions(
 				availableAgentSessionIndexLimits.maximumTranscriptBytesPerFile,
 			);
 			const cacheKey = `${candidate.agentId}:${candidate.filePath}`;
-			const desiredSignature = `${candidate.fileVersion}:${candidate.mtimeMs}:${candidate.size}:${desiredMaximumBytesToRead}`;
+			const antigravitySummaryEntry =
+				candidate.agentId === "antigravity"
+					? antigravitySummaryById?.get(basename(dirname(dirname(dirname(candidate.filePath)))).toLowerCase())
+					: undefined;
+			const desiredSignature = buildAvailableSessionCacheSignature(
+				candidate,
+				desiredMaximumBytesToRead,
+				antigravitySummaryEntry,
+			);
 			const hasDesiredCachedResult = parsedSessionCache.get(cacheKey)?.signature === desiredSignature;
 			if (hasDesiredCachedResult) {
 				batch.push({ candidate, maximumBytesToRead: desiredMaximumBytesToRead });
@@ -518,7 +707,7 @@ export async function listAvailableAgentSessions(
 		const batchResults = await Promise.all(
 			batch.map(async ({ candidate, maximumBytesToRead }) => {
 				try {
-					return await parseAvailableAgentSession(candidate, maximumBytesToRead);
+					return await parseAvailableAgentSession(candidate, maximumBytesToRead, antigravitySummaryById);
 				} catch (error) {
 					warnings.push(
 						`${basename(candidate.filePath)}: ${error instanceof Error ? error.message : String(error)}`,

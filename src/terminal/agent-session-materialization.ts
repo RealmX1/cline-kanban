@@ -4,6 +4,10 @@ import { access, copyFile, cp, link, lstat, mkdir, readdir, realpath, rename, rm
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
+import {
+	buildAntigravityConversationDatabasePath,
+	getAntigravityUserHomeDirectoryPath,
+} from "../agent-session-history/antigravity-native-transcript";
 import type { RuntimeTaskAgentSessionInitialization } from "../core/api-contract";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import {
@@ -240,9 +244,23 @@ export async function materializeTaskAgentSessionForExecutionWorkingDirectory(in
 	executionWorkingDirectoryPath: string;
 	// 启动请求里对 cursor 配置目录的 env 覆写（CURSOR_CONFIG_DIR / XDG_CONFIG_HOME），决定 chat store 在哪。
 	cursorAgentChatStoreEnvironmentOverrides?: CursorAgentChatStoreEnvironmentOverrides;
+	// 启动请求中覆写的 HOME/USERPROFILE（用于定位 Antigravity 全局 conversations/<uuid>.db）。
+	homeDirectoryPath?: string;
 }): Promise<void> {
 	const { initialization } = input;
 	if (!initialization || initialization.sourceAgentId === "codex") {
+		return;
+	}
+	if (initialization.sourceAgentId === "antigravity") {
+		const databasePath = buildAntigravityConversationDatabasePath(
+			getAntigravityUserHomeDirectoryPath(input.homeDirectoryPath),
+			initialization.sourceSessionId,
+		);
+		if (!databasePath || !(await pathExists(databasePath))) {
+			throw new Error(
+				`Google Antigravity session ${initialization.sourceSessionId} was not found in local conversation storage (${databasePath ?? "invalid session ID"}).`,
+			);
+		}
 		return;
 	}
 	const canonicalExecutionWorkingDirectoryPath = await canonicalizeWorkingDirectoryPath(

@@ -971,6 +971,49 @@ describe("TerminalSessionManager planned handover restart", () => {
 		},
 	);
 
+	it("FR-3: keeps Antigravity unready when catch-up transitions from idle <old> to initializing <new>", async () => {
+		const taskId = "agy-catchup-idle-to-init-new";
+		const pid = 4546;
+		const previous = await startHostedTaskSessionInPreviousRuntime({
+			taskId,
+			pid,
+			prompt: "",
+			agentId: "antigravity",
+		});
+		const manager = new TerminalSessionManager();
+		try {
+			const incarnation = previous.previousRuntimeManager.getSummary(taskId)?.runtimeSessionIncarnationId;
+			const oldId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+			const newId = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+			previous.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle ${oldId}\u0007`);
+			await previous.previousRuntimeManager.detachHostedPtySessionsForRuntimeHandover({
+				readHostedSessionOrphanReclamationEligibleAtEpochMs: () => null,
+			});
+			const { candidate, handle, emitLiveOutput } = createFakeAdoptionCandidate({
+				taskId,
+				pid,
+				terminalSessionAdoptionRecord: previous.readLatestPublishedAdoptionRecord(),
+				catchUpOutputTexts: [
+					`\u001b]0;kanban-agy ${incarnation} idle ${oldId}\u0007`,
+					`\u001b]0;kanban-agy ${incarnation} initializing ${newId}\u0007`,
+				],
+			});
+			manager.hydrateFromRecord({}, new Set([taskId]));
+			const [outcome] = await manager.adoptHostedTerminalPtySessionsAfterRuntimeRestart([candidate]);
+			expect(outcome?.adoptionOutcome).toBe("adopted_running_session");
+			expect(manager.getSummary(taskId)?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(newId);
+			// 新会话仍在 initializing，不应把旧会话的 idle 套到新会话上提前放行粘贴
+			manager.submitTaskChatInputWhenReady(taskId, "等待新会话就绪后投递", { idempotencyKey: "k-fr3" });
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(handle.write).not.toHaveBeenCalled();
+			emitLiveOutput(`\u001b]0;kanban-agy ${incarnation} idle ${newId}\u0007`);
+			await vi.waitFor(() => expect(writtenTextOf(handle)).toContain("等待新会话就绪后投递"), { timeout: 3000 });
+		} finally {
+			previous.previousRuntimeManager.dispose();
+			manager.dispose();
+		}
+	});
+
 	it.each(["checkpoint", "catch-up", "catch-up with initialization"])(
 		"submits a pending Antigravity startup prompt after handover from %s",
 		async (readinessSource) => {

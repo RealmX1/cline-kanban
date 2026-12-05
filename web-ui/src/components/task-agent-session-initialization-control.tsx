@@ -18,7 +18,7 @@ const SESSION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0
 function isSessionInitializableAgentId(
 	agentId: RuntimeAgentId | null | undefined,
 ): agentId is RuntimeTaskAgentSessionInitialization["sourceAgentId"] {
-	return agentId === "claude" || agentId === "codex" || agentId === "cursor";
+	return agentId === "claude" || agentId === "codex" || agentId === "cursor" || agentId === "antigravity";
 }
 
 export function TaskAgentSessionInitializationControl({
@@ -325,14 +325,14 @@ export function TaskAgentSessionInitializationControl({
 					<NativeSelect
 						size="sm"
 						value={value?.sourceSessionReuseMode ?? "resume_existing_session"}
-						disabled={!value || initializableAgentId === "cursor"}
+						disabled={!value || initializableAgentId === "cursor" || initializableAgentId === "antigravity"}
 						onChange={(event) =>
 							updateReuseMode(event.currentTarget.value as RuntimeTaskAgentSessionInitializationReuseMode)
 						}
 						className="w-full"
 					>
 						<option value="resume_existing_session">Resume existing session</option>
-						{initializableAgentId !== "cursor" ? (
+						{initializableAgentId !== "cursor" && initializableAgentId !== "antigravity" ? (
 							<option value="fork_existing_session">Fork into a new session</option>
 						) : null}
 					</NativeSelect>
@@ -342,9 +342,11 @@ export function TaskAgentSessionInitializationControl({
 				<GitFork size={13} className="mt-0.5 shrink-0" />
 				{initializableAgentId === "cursor"
 					? "Cursor resumes the original chat; Kanban copies its local chat store into the task workspace and leaves the source chat untouched."
-					: initializableAgentId === "claude"
-						? "Claude resumes or forks the selected session; Kanban links its transcript into the task workspace."
-						: "Resume continues the original session. Fork keeps the source session independent."}
+					: initializableAgentId === "antigravity"
+						? "Google Antigravity resumes the selected conversation directly via --conversation (native forking is not supported)."
+						: initializableAgentId === "claude"
+							? "Claude resumes or forks the selected session; Kanban links its transcript into the task workspace."
+							: "Resume continues the original session. Fork keeps the source session independent."}
 			</p>
 		</div>
 	);

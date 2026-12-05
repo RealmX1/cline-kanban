@@ -84,6 +84,7 @@ import {
 	type RuntimeStateBroadcastCostRecorder,
 	type RuntimeStateWebSocketSendOutcome,
 } from "../diagnostics/runtime-state-broadcast-cost-recorder";
+import { captureTaskMainSessionHandoverReportNativeIdentity } from "../state/capture-task-main-session-handover-report-native-identity";
 import { completeTaskMainSessionHandoverAfterUserMessage } from "../state/complete-task-main-session-handover-after-user-message";
 import { buildNotificationFeedEntries } from "../state/notification-feed-builder";
 import { readAllNotificationLogs, readNotificationLog } from "../state/notification-log-store";
@@ -296,6 +297,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const terminalManagersByWorkspaceId = new Map<string, TerminalSessionManager>();
 	const acceptedEdgeBySession = new Map<string, string | null>();
 	const pendingAttemptBySession = new Map<string, string>();
+	const capturedAntigravityHandoverIdentityKeyBySession = new Map<string, string>();
+	const inFlightAntigravityHandoverIdentityKeyBySession = new Map<string, string>();
 	const acceptedTransitionsInFlight = new Set<string>();
 	const acceptedTransitionRetryTimers = new Set<ReturnType<typeof setTimeout>>();
 	const acceptedTransitionAttemptCount = new Map<string, number>();
@@ -1208,6 +1211,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				acceptedEdgeBySession.delete(key);
 				pendingAttemptBySession.delete(key);
 			}
+		for (const key of capturedAntigravityHandoverIdentityKeyBySession.keys())
+			if (key.startsWith(`${workspaceId}:`)) capturedAntigravityHandoverIdentityKeyBySession.delete(key);
+		for (const key of inFlightAntigravityHandoverIdentityKeyBySession.keys())
+			if (key.startsWith(`${workspaceId}:`)) inFlightAntigravityHandoverIdentityKeyBySession.delete(key);
 		for (const subscriptionKey of listConversationSubscriptionKeys(workspaceId)) {
 			for (const unsubscribeMap of [
 				conversationSummaryUnsubscribeBySubscriptionKey,
@@ -2099,12 +2106,60 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				);
 				const pending = summary.agentConversationPromptSubmissionAcceptance;
 				const pendingKey = `${workspaceId}:${summary.taskId}`;
-				const attemptKey = pending ? `${pending.runtimeSessionIncarnationId}:${pending.attemptedAtMs}` : null;
+				const attemptKey = pending
+					? `${pending.runtimeSessionIncarnationId}:${pending.attemptedAtMs}:${summary.agentNativeConversationSessionIdentity?.nativeSessionId ?? ""}`
+					: null;
 				if (pending?.status === "pending" && attemptKey && pendingAttemptBySession.get(pendingKey) !== attemptKey) {
 					pendingAttemptBySession.set(pendingKey, attemptKey);
 					nativeActivityObserver.wakeForPotentialUserPromptSubmission(workspaceId, summary, () =>
 						manager.getSummary(summary.taskId),
 					);
+				}
+				const antigravityIdentity = summary.agentNativeConversationSessionIdentity;
+				if (
+					summary.agentId === "antigravity" &&
+					summary.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover &&
+					summary.runtimeSessionIncarnationId &&
+					antigravityIdentity?.sourceAgentId === "antigravity" &&
+					antigravityIdentity.nativeSessionId
+				) {
+					const captureKey = JSON.stringify([
+						summary.runtimeSessionIncarnationId,
+						antigravityIdentity.nativeSessionId,
+						antigravityIdentity.transcriptPath,
+					]);
+					if (
+						capturedAntigravityHandoverIdentityKeyBySession.get(pendingKey) !== captureKey &&
+						inFlightAntigravityHandoverIdentityKeyBySession.get(pendingKey) !== captureKey
+					) {
+						inFlightAntigravityHandoverIdentityKeyBySession.set(pendingKey, captureKey);
+						const capturedSummary = summary;
+						const capturedIdentity = antigravityIdentity;
+						void (async () => {
+							try {
+								const workspace = await loadWorkspaceContextById(workspaceId);
+								if (!workspace) return;
+								const persisted = await captureTaskMainSessionHandoverReportNativeIdentity({
+									workspacePath: workspace.repoPath,
+									summary: capturedSummary,
+									identity: capturedIdentity,
+									hookRuntimeSessionIncarnationId: capturedSummary.runtimeSessionIncarnationId ?? undefined,
+								});
+								// 仅在真正持久化了 reportAcceptanceProbe 后记入完成缓存；若 binding 尚未落盘，下次 summary 自动重试。
+								if (persisted) {
+									capturedAntigravityHandoverIdentityKeyBySession.set(pendingKey, captureKey);
+								}
+							} catch (error) {
+								logAgentSessionRetentionWarning(
+									`antigravity-handover-native-identity-capture-failed workspaceId=${workspaceId} taskId=${capturedSummary.taskId} reason=${error instanceof Error ? error.message : String(error)}`,
+								);
+							} finally {
+								if (inFlightAntigravityHandoverIdentityKeyBySession.get(pendingKey) === captureKey) {
+									inFlightAntigravityHandoverIdentityKeyBySession.delete(pendingKey);
+								}
+							}
+						})();
+					}
 				}
 				queueTaskSessionSummaryBroadcast(workspaceId, summary);
 				// 转录探测只挂在终端通道：能按工作目录直接寻址转录的目前只有 claude（PTY），Cline/ACP 的
@@ -2250,6 +2305,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			terminalManagersByWorkspaceId.clear();
 			acceptedEdgeBySession.clear();
 			pendingAttemptBySession.clear();
+			capturedAntigravityHandoverIdentityKeyBySession.clear();
+			inFlightAntigravityHandoverIdentityKeyBySession.clear();
 			for (const timer of acceptedTransitionRetryTimers) clearTimeout(timer);
 			acceptedTransitionRetryTimers.clear();
 			acceptedTransitionAttemptCount.clear();

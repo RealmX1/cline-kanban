@@ -228,7 +228,7 @@ export type RuntimeTerminalAgentModelSelectionAgentId = z.infer<typeof runtimeTe
 //
 // 这与「有没有模型选择器」是两件互不蕴含的事，曾经共用一个枚举，导致「给某个 agent 加模型选择器」会
 // 顺带开放历史会话播种。Kimi / OMP 的本任务按 ID 恢复由独立契约声明，不进入此历史选择枚举。
-export const runtimeResumableAgentSessionSourceAgentIdSchema = z.enum(["claude", "codex", "cursor"]);
+export const runtimeResumableAgentSessionSourceAgentIdSchema = z.enum(["claude", "codex", "cursor", "antigravity"]);
 export type RuntimeResumableAgentSessionSourceAgentId = z.infer<typeof runtimeResumableAgentSessionSourceAgentIdSchema>;
 export const runtimeTaskAgentSessionInitializationReuseModeSchema = z.enum([
 	"resume_existing_session",
@@ -272,6 +272,16 @@ export const runtimeTaskAgentSessionInitializationSchema = z
 				code: z.ZodIssueCode.custom,
 				path: ["sourceSessionReuseMode"],
 				message: "Cursor Agent does not support forking existing sessions.",
+			});
+		}
+		if (
+			initialization.sourceAgentId === "antigravity" &&
+			initialization.sourceSessionReuseMode === "fork_existing_session"
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["sourceSessionReuseMode"],
+				message: "Google Antigravity does not support forking existing sessions.",
 			});
 		}
 	});

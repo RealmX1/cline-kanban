@@ -1,5 +1,9 @@
 import { basename } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import {
+	alignEpochMsFloorToAntigravitySecondPrecision,
+	resolveVerifiedAntigravityNativeTranscriptPath,
+} from "../agent-session-history/antigravity-native-transcript";
 import { readTranscriptRecord } from "../agent-session-history/bounded-agent-transcript-reader";
 import type { RuntimeDailyWorkProgressSummary } from "../core/api-contract";
 import type { CommittedInterWorkUnitRelationLedgerEvent } from "../core/inter-work-unit-relation-ledger-event-contract";
@@ -216,7 +220,13 @@ export function createDailyWorkProgressStatisticsCollector(
 						const task = state.tasksByWorkspaceAndTaskKey[taskKey(entry.workspaceId, owner)];
 						if (!task) continue;
 						const identity = summary.agentNativeConversationSessionIdentity;
-						if (!identity?.transcriptPath) {
+						const resolvedTranscriptPath =
+							identity?.sourceAgentId === "antigravity" && !identity.transcriptPath
+								? await resolveVerifiedAntigravityNativeTranscriptPath({
+										conversationId: identity.nativeSessionId,
+									})
+								: identity?.transcriptPath;
+						if (!identity || !resolvedTranscriptPath) {
 							warnings.push("部分已启动任务缺少可确认的原生转录");
 							continue;
 						}
@@ -224,7 +234,7 @@ export function createDailyWorkProgressStatisticsCollector(
 						const sourceNativeConversationIdentityFields = {
 							sourceAgentId: identity.sourceAgentId,
 							nativeSessionId: identity.nativeSessionId,
-							transcriptPath: identity.transcriptPath,
+							transcriptPath: resolvedTranscriptPath,
 						};
 						// 与持久 schema 的键顺序一致，避免发现轮次仅因对象键重排而写盘。
 						state.nativeSourcesByIdentityKey[key] = canonicalRecordPersistenceEnabled
@@ -295,7 +305,7 @@ export function createDailyWorkProgressStatisticsCollector(
 			const source = state.nativeSourcesByIdentityKey[key];
 			if (!source) continue;
 			if (
-				!["codex", "claude", "omp", "kimi", "cursor"].includes(source.sourceAgentId) ||
+				!["codex", "claude", "omp", "kimi", "cursor", "antigravity"].includes(source.sourceAgentId) ||
 				(!source.transcriptPath.endsWith(".jsonl") &&
 					!(source.sourceAgentId === "codex" && source.transcriptPath.endsWith(".jsonl.zst")))
 			) {
@@ -370,9 +380,13 @@ export function createDailyWorkProgressStatisticsCollector(
 				complete: (!result.warning || excludedDescendantSession) && result.cursor.complete,
 			};
 			if (!result.warning && !result.cursor.complete && !excludedDescendantSession) hasPendingHistoricalReads = true;
+			const effectiveTaskIncarnationCreatedAtEpochMs =
+				source.sourceAgentId === "antigravity"
+					? alignEpochMsFloorToAntigravitySecondPrecision(source.taskIncarnationCreatedAtEpochMs)
+					: source.taskIncarnationCreatedAtEpochMs;
 			for (const submission of result.submissions) {
 				// 显式复用外部会话时，建卡以前的转录属于先前工作，不能记到新任务。
-				if (submission.submittedAtEpochMs < source.taskIncarnationCreatedAtEpochMs) continue;
+				if (submission.submittedAtEpochMs < effectiveTaskIncarnationCreatedAtEpochMs) continue;
 				const eventId = `prompt:${submission.submissionId}`;
 				if (state.factsByEventId[eventId]) continue;
 				state.factsByEventId[eventId] = {
