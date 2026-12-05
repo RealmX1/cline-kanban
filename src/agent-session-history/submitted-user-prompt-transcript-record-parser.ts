@@ -3,6 +3,10 @@ import {
 	classifyClaudeCodeTranscriptRecord,
 	readUserMessageText,
 } from "agent-conversation-exploration-thread-graph/harness-claude-code";
+import {
+	parseAntigravityTranscriptRecordTimestampMs,
+	unwrapAntigravityUserInputContent,
+} from "./antigravity-native-transcript";
 import { readTranscriptRecord } from "./bounded-agent-transcript-reader";
 import { unwrapClaudeCodePastedContentWrappers } from "./claude-code-pasted-content-wrapper-unwrapping";
 
@@ -95,6 +99,10 @@ export function extractSubmittedUserPromptFromTranscriptRecord(
 			text = readTextBlocks(payload.content, isCodexTextBlockEligibleForUserPromptEvidence);
 			if (typeof payload.id === "string") messageId = payload.id;
 		} else return null;
+	} else if (sourceAgentId === "antigravity") {
+		if (record.source !== "USER_EXPLICIT" || record.type !== "USER_INPUT" || typeof record.content !== "string")
+			return null;
+		text = unwrapAntigravityUserInputContent(record.content);
 	} else {
 		if (record.isCompactSummary === true || record.promptSource === "system") return null;
 		const message = readTranscriptRecord(record.message) ?? record;
@@ -108,9 +116,17 @@ export function extractSubmittedUserPromptFromTranscriptRecord(
 		text = readTextBlocks(message.content ?? message.message);
 	}
 	if (!text.trim() || text.trimStart().startsWith("<task-notification>")) return null;
-	const timestamp = record.timestamp ?? record.createdAt;
 	const parsedTimestamp =
-		typeof timestamp === "number" ? timestamp : typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
+		sourceAgentId === "antigravity"
+			? parseAntigravityTranscriptRecordTimestampMs(record)
+			: (() => {
+					const timestamp = record.timestamp ?? record.createdAt ?? record.created_at;
+					return typeof timestamp === "number"
+						? timestamp
+						: typeof timestamp === "string"
+							? Date.parse(timestamp)
+							: Number.NaN;
+				})();
 	return {
 		text,
 		submittedAtEpochMs: Number.isFinite(parsedTimestamp) ? parsedTimestamp : null,

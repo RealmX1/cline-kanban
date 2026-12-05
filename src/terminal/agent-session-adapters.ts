@@ -47,7 +47,16 @@ import {
 import { combineAppendSystemPrompts } from "../prompts/append-system-prompt";
 import { resolveSessionSystemPromptContext } from "../prompts/session-system-prompt-context";
 import { getRuntimeHomePath } from "../state/workspace-state";
+import {
+	appendAntigravityManagedArgumentsBeforeDoubleDash,
+	buildMergedAntigravitySettingsObject,
+	collectAntigravityTrustedWorkspacesFromSettingsObjects,
+	hasExplicitAntigravityConversationSelectionForRestart,
+	readExplicitAntigravityConversationSelection,
+	validateAndMergeAntigravityStartupArguments,
+} from "./antigravity-additional-startup-arguments";
 import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
+import { resolveAntigravityWorktreeTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
 import {
 	hasExplicitCodexConversationSelectionForRestart,
@@ -180,6 +189,9 @@ export interface PreparedAgentLaunch {
 	// 首条 prompt 实际交给 agent 的正文（带图时含图片路径前缀；由 prepareAgentLaunch 在合流点填写，adapter 不设）。
 	// 启动首发的接受核验必须拿它与原生转录比对，而不是拿用户填写的原文。
 	startupPromptTextAsHandedToAgent?: string;
+	// Antigravity 带历史种子（taskAgentSessionInitialization）首次开局时的源对话 ID；供 session-manager
+	// 在收到 idle <seedId> 后安全投递新任务的延迟首发提示词，并跳过仅查 steps[0] 的全新对话探针。
+	antigravitySeededConversationId?: string;
 }
 
 interface HookContext {
@@ -967,6 +979,12 @@ function resolveTaskAgentSessionInitialization(
 			explicitInitialization.sourceSessionReuseMode === "fork_existing_session"
 		) {
 			throw new Error("Cursor Agent does not support forking existing sessions.");
+		}
+		if (
+			explicitInitialization.sourceAgentId === "antigravity" &&
+			explicitInitialization.sourceSessionReuseMode === "fork_existing_session"
+		) {
+			throw new Error("Google Antigravity does not support forking existing sessions.");
 		}
 		return explicitInitialization;
 	}
@@ -1826,35 +1844,61 @@ const cursorAdapter: AgentSessionAdapter = {
 
 const antigravityAdapter: AgentSessionAdapter = {
 	async prepare(input) {
-		const resumeId = resolveObservedAgentNativeConversationSessionResumeAddressing(input)?.sourceSessionId;
+		const additionalArguments = input.additionalAgentStartupArgumentsForThisRestart ?? [];
+		const explicitAdditionalSelection = hasExplicitAntigravityConversationSelectionForRestart(
+			additionalArguments,
+			input.cwd,
+		);
+		const resumeId = explicitAdditionalSelection
+			? undefined
+			: resolveObservedAgentNativeConversationSessionResumeAddressing(input)?.sourceSessionId;
+		const continuesWithoutNewPrompt = isPriorAgentConversationResumptionRequested(input);
 		if (
 			(resumeId && !isAntigravityConversationId(resumeId)) ||
-			(!resumeId && isPriorAgentConversationResumptionRequested(input))
+			(!resumeId && continuesWithoutNewPrompt && !explicitAdditionalSelection)
 		) {
 			throw new Error("Antigravity resume requires this task's recorded conversation ID.");
 		}
 		if (
 			input.readOnlyQuestionSession ||
 			input.forkLatestWorkingDirectorySession ||
-			input.taskConversationSessionContextForkSourceNativeSessionId ||
-			input.taskAgentSessionInitialization
+			input.taskConversationSessionContextForkSourceNativeSessionId
 		) {
 			throw new Error("Antigravity does not support this Kanban session launch mode.");
 		}
-		if (input.args.length > 0 || input.additionalAgentStartupArgumentsForThisRestart?.length) {
-			throw new Error("Additional startup arguments are unavailable for managed Antigravity sessions.");
+		const initialization =
+			continuesWithoutNewPrompt || resumeId || explicitAdditionalSelection
+				? null
+				: resolveTaskAgentSessionInitialization(input);
+		if (initialization && !isAntigravityConversationId(initialization.sourceSessionId)) {
+			throw new Error("Antigravity session initialization requires a valid conversation ID.");
 		}
+		const mergedArguments = validateAndMergeAntigravityStartupArguments({
+			defaultArguments: input.args,
+			additionalArguments,
+			stripConversationSelectionAndPromptFromDefaults: Boolean(
+				resumeId || continuesWithoutNewPrompt || explicitAdditionalSelection || initialization,
+			),
+			workingDirectoryPath: input.cwd,
+		});
 		const permissionMode = resolveLaunchPermissionMode(input);
 		// Native accept-edits lets global command allow rules bypass prompting.
-		const mode = !resumeId && input.startInPlanMode ? "plan" : "default";
-		const settings: {
-			agentMode: string;
-			toolPermission: string;
-			title?: { type: "command"; enabled: true; command: string };
-		} = {
-			agentMode: mode === "plan" ? "plan" : "",
-			toolPermission: permissionMode === "bypass_all_permission_prompts" ? "request-review" : "strict",
-		};
+		const mode =
+			!resumeId && !continuesWithoutNewPrompt && !explicitAdditionalSelection && input.startInPlanMode
+				? "plan"
+				: "default";
+		const homeDirectory =
+			(process.platform === "win32"
+				? (input.env?.USERPROFILE ?? process.env.USERPROFILE)
+				: (input.env?.HOME ?? process.env.HOME)) || homedir();
+		const worktreeTrustedWorkspaces = await resolveAntigravityWorktreeTrustedWorkspacesForSession({
+			cwd: input.cwd,
+			homeDirectoryPath: homeDirectory,
+			existingTrustedWorkspaces: collectAntigravityTrustedWorkspacesFromSettingsObjects(
+				mergedArguments.userSettingsObjects,
+			),
+		});
+		let managedTitleSetting: { type: "command"; enabled: true; command: string } | undefined;
 		if (input.runtimeSessionIncarnationId) {
 			const callbackPath = await ensureContentAddressedTextFile({
 				directoryPath: getHookAgentDirectory("antigravity"),
@@ -1862,24 +1906,101 @@ const antigravityAdapter: AgentSessionAdapter = {
 				fileNameExtension: ".cjs",
 				content: ANTIGRAVITY_TITLE_CALLBACK_SCRIPT,
 			});
-			settings.title = {
+			managedTitleSetting = {
 				type: "command",
 				enabled: true,
 				command: buildShellCommandLine(process.execPath, [callbackPath, input.runtimeSessionIncarnationId]),
 			};
 		}
-		const args = ["--settings", JSON.stringify(settings)];
-		if (mode === "plan") args.push("--mode=plan");
-		if (permissionMode === "bypass_all_permission_prompts") args.push("--dangerously-skip-permissions");
-		if (resumeId)
-			return { args: [...args, "--conversation", resumeId], env: {}, resumesPriorAgentConversation: true };
+		const effectiveBypassPermissions =
+			mergedArguments.explicitDangerouslySkipPermissionsState === "enabled" ||
+			(mergedArguments.explicitDangerouslySkipPermissionsState === null &&
+				permissionMode === "bypass_all_permission_prompts");
+		const defaultSettings: Record<string, unknown> = {
+			...(mergedArguments.hasExplicitMode ? {} : { agentMode: mode === "plan" ? "plan" : "" }),
+			toolPermission: effectiveBypassPermissions ? "request-review" : "strict",
+		};
+		const settings = buildMergedAntigravitySettingsObject({
+			defaultSettings,
+			userSettingsObjects: mergedArguments.userSettingsObjects,
+			worktreeTrustedWorkspaces,
+			managedTitleSetting,
+		});
+		const managedPrefixArgs = ["--settings", JSON.stringify(settings)];
+		if (mode === "plan" && !mergedArguments.hasExplicitMode) managedPrefixArgs.push("--mode=plan");
+		if (
+			permissionMode === "bypass_all_permission_prompts" &&
+			mergedArguments.explicitDangerouslySkipPermissionsState === null
+		)
+			managedPrefixArgs.push("--dangerously-skip-permissions");
+		const baseArgs = [...managedPrefixArgs, ...mergedArguments.passthroughArgs];
+		if (explicitAdditionalSelection) {
+			return { args: baseArgs, env: {}, resumesPriorAgentConversation: true };
+		}
+		if (resumeId) {
+			return {
+				args: appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, ["--conversation", resumeId]),
+				env: {},
+				resumesPriorAgentConversation: true,
+			};
+		}
 		const prompt = prependTaskSessionGuidanceToPrompt(input).trim();
+		if (initialization) {
+			const seededArgs = appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, [
+				"--conversation",
+				initialization.sourceSessionId,
+			]);
+			if (!mergedArguments.hasExplicitInteractivePrompt && prompt) {
+				return {
+					args: seededArgs,
+					env: {},
+					deferredStartupPromptText: prompt,
+					startupPromptTextAsHandedToAgent: prompt,
+					resumesPriorAgentConversation: true,
+					antigravitySeededConversationId: initialization.sourceSessionId,
+				};
+			}
+			return {
+				args: seededArgs,
+				env: {},
+				startupPromptTextAsHandedToAgent: mergedArguments.hasExplicitInteractivePrompt
+					? (mergedArguments.explicitInteractivePromptText ?? "")
+					: "",
+				resumesPriorAgentConversation: true,
+				antigravitySeededConversationId: initialization.sourceSessionId,
+			};
+		}
+		if (mergedArguments.hasExplicitInteractivePrompt) {
+			return {
+				args: baseArgs,
+				env: {},
+				startupPromptTextAsHandedToAgent: mergedArguments.explicitInteractivePromptText ?? "",
+				...(mergedArguments.hasExplicitConversationSelectionInMerged
+					? { resumesPriorAgentConversation: true }
+					: {}),
+			};
+		}
 		// Keep argv under OS command-line limits, including quoting overhead on Windows.
 		if (Buffer.byteLength(prompt, "utf8") > 12 * 1024) {
-			return { args, env: {}, deferredStartupPromptText: prompt, startupPromptTextAsHandedToAgent: prompt };
+			return {
+				args: baseArgs,
+				env: {},
+				deferredStartupPromptText: prompt,
+				startupPromptTextAsHandedToAgent: prompt,
+				...(mergedArguments.hasExplicitConversationSelectionInMerged
+					? { resumesPriorAgentConversation: true }
+					: {}),
+			};
 		}
-		if (prompt) args.push(`--prompt-interactive=${prompt}`);
-		return { args, env: {}, startupPromptTextAsHandedToAgent: prompt };
+		const finalArgs = prompt
+			? appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, [`--prompt-interactive=${prompt}`])
+			: baseArgs;
+		return {
+			args: finalArgs,
+			env: {},
+			startupPromptTextAsHandedToAgent: prompt,
+			...(mergedArguments.hasExplicitConversationSelectionInMerged ? { resumesPriorAgentConversation: true } : {}),
+		};
 	},
 };
 
@@ -2862,7 +2983,11 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 	});
 	const usesRuntimeResumeAddressing = isPriorAgentConversationResumptionRequested(input);
 	const supportsContextFork = input.agentId === "claude" || input.agentId === "codex" || input.agentId === "omp";
-	const supportsTaskSeed = input.agentId === "claude" || input.agentId === "codex" || input.agentId === "cursor";
+	const supportsTaskSeed =
+		input.agentId === "claude" ||
+		input.agentId === "codex" ||
+		input.agentId === "cursor" ||
+		input.agentId === "antigravity";
 	// 与 adapter 的寻址顺序一致：重启恢复本会话，建卡种子只参与开局。
 	const knownSourceNativeSessionId =
 		input.observedAgentNativeConversationSessionResumeAddressing?.sourceSessionId ??
@@ -2889,16 +3014,27 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 		"--session",
 		"--fork-session",
 		"--fork",
+		...(input.agentId === "antigravity" ? ["-c", "--conversation"] : []),
 		...(input.agentId === "kimi" ? ["-S", "-c"] : []),
 		...(input.agentId === "opencode" ? ["-c", "-s"] : []),
 		...(input.agentId === "omp" ? ["-c", "--restore"] : []),
 		...(input.agentId === "claude" ? ["-c", "--from-pr", "--teleport", "--cloud"] : []),
 	);
-	const explicitCodexRestart =
+	const explicitRestartSelection =
 		input.agentId === "codex"
 			? readExplicitCodexConversationSelection(input.additionalAgentStartupArgumentsForThisRestart ?? [])
-			: null;
-	const explicitCodexLaunch = input.agentId === "codex" ? readExplicitCodexConversationSelection(input.args) : null;
+			: input.agentId === "antigravity"
+				? readExplicitAntigravityConversationSelection(
+						input.additionalAgentStartupArgumentsForThisRestart ?? [],
+						input.cwd,
+					)
+				: null;
+	const explicitLaunchSelection =
+		input.agentId === "codex"
+			? readExplicitCodexConversationSelection(input.args)
+			: input.agentId === "antigravity"
+				? readExplicitAntigravityConversationSelection(input.args, input.cwd)
+				: null;
 	const explicitNativeSessionId = explicitSelection?.value?.replace(/^=/u, "");
 	const explicitSelectionHasNativeSessionId = Boolean(
 		explicitNativeSessionId &&
@@ -2908,11 +3044,11 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 					explicitNativeSessionId.startsWith("session_") &&
 					UUID_PATTERN.test(explicitNativeSessionId.slice("session_".length)))),
 	);
-	const sourceNativeSessionId = explicitCodexRestart
-		? explicitCodexRestart.nativeSessionId
+	const sourceNativeSessionId = explicitRestartSelection
+		? explicitRestartSelection.nativeSessionId
 		: (knownSourceNativeSessionId ??
-			(explicitCodexLaunch
-				? explicitCodexLaunch.nativeSessionId
+			(explicitLaunchSelection
+				? explicitLaunchSelection.nativeSessionId
 				: explicitSelectionHasNativeSessionId
 					? explicitNativeSessionId
 					: undefined));
@@ -2920,13 +3056,13 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 		knownSourceNativeSessionId ||
 			usesRuntimeResumeAddressing ||
 			((input.agentId === "claude" || input.agentId === "codex") && input.forkLatestWorkingDirectorySession) ||
-			explicitCodexRestart ||
-			explicitCodexLaunch ||
-			(input.agentId !== "codex" && explicitSelection),
+			explicitRestartSelection ||
+			explicitLaunchSelection ||
+			(input.agentId !== "codex" && input.agentId !== "antigravity" && explicitSelection),
 	);
 	const canUsePriorSummary =
 		sourceNativeSessionId ||
-		(usesRuntimeResumeAddressing && !explicitCodexRestart && !explicitCodexLaunch && !explicitSelection);
+		(usesRuntimeResumeAddressing && !explicitRestartSelection && !explicitLaunchSelection && !explicitSelection);
 
 	if (input.agentId !== "codex") warnUnsupportedParentSessionId(input.agentId, input.parentSessionId);
 	const { context, commitRelations } = await resolveSessionSystemPromptContext({

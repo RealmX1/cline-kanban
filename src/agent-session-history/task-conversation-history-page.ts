@@ -16,6 +16,10 @@ import type {
 import { resolveSessionFacets } from "../core/session-activity";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
 import { isTranscriptRecordedWorkingDirectoryOfSessionAfterResolve } from "./agent-native-transcript-recorded-working-directory-attribution";
+import {
+	isCanonicalAntigravityNativeTranscriptPath,
+	isValidAntigravityTranscriptRecordShape,
+} from "./antigravity-native-transcript";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
 import { listKnownCodexTranscriptSegmentPaths } from "./codex-native-conversation-transcript-location-for-resume";
 import { readCodexThreadRolloutPath } from "./codex-native-transcript-current-pointer";
@@ -122,7 +126,7 @@ function projectNativeHistoryRecord(
 	const payload = readTranscriptRecord(record.payload) ?? record;
 	const rawMessage = readTranscriptRecord(payload.message) ?? payload;
 	const message = agentId === "cursor" ? { ...rawMessage, role: payload.role } : rawMessage;
-	const rawTimestamp = record.timestamp ?? message.timestamp;
+	const rawTimestamp = record.timestamp ?? record.created_at ?? message.timestamp;
 	const timestamp = typeof rawTimestamp === "number" ? rawTimestamp : Date.parse(String(rawTimestamp ?? ""));
 	const nativeMessageId = [record.uuid, message.id, payload.id].find(
 		(value): value is string => typeof value === "string" && value.length > 0,
@@ -147,6 +151,42 @@ function projectNativeHistoryRecord(
 			meta: { toolName, toolCallId, ...(role === "assistant" ? { nativeMessageIdentity, nativeMessagePhase } : {}) },
 		});
 	};
+	if (agentId === "antigravity") {
+		if (record.source === "USER_EXPLICIT" && record.type === "USER_INPUT") {
+			const prompt = extractSubmittedUserPromptFromTranscriptRecord("antigravity", record);
+			if (prompt) append("user", prompt.text);
+			return messages;
+		}
+		if (record.source === "MODEL" && record.type === "PLANNER_RESPONSE") {
+			if (typeof record.thinking === "string" && record.thinking.trim()) append("reasoning", record.thinking);
+			if (typeof record.content === "string" && record.content.trim()) append("assistant", record.content);
+			if (Array.isArray(record.tool_calls)) {
+				for (const rawCall of record.tool_calls) {
+					const call = readTranscriptRecord(rawCall);
+					if (!call) continue;
+					const toolName = typeof call.name === "string" && call.name.trim() ? call.name : "工具调用";
+					const toolCallId = typeof call.id === "string" ? call.id : "";
+					const rawArguments = call.args ?? call.arguments ?? call.input;
+					const formattedArguments =
+						typeof rawArguments === "string" ? rawArguments : JSON.stringify(rawArguments ?? {}, null, 2);
+					append("tool", formattedArguments, toolName, toolCallId);
+				}
+			}
+			return messages;
+		}
+		if (record.source === "MODEL" && record.type === "GENERIC") {
+			const parts: string[] = [];
+			if (typeof record.content === "string" && record.content.trim()) parts.push(record.content);
+			if (typeof record.error === "string" && record.error.trim()) parts.push(`错误: ${record.error}`);
+			if (parts.length > 0) append("tool", parts.join("\n"), "工具结果", "");
+			return messages;
+		}
+		if (record.source === "SYSTEM" && (record.type === "CHECKPOINT" || record.type === "SYSTEM_MESSAGE")) {
+			if (typeof record.content === "string" && record.content.trim()) append("system", record.content);
+			return messages;
+		}
+		return messages;
+	}
 	const user =
 		agentId === "kimi"
 			? parseAcceptedKimiMainUserMessage(record, conversationSessionId)?.submittedPromptText
@@ -287,6 +327,44 @@ async function assertNativeTranscriptIdentity(
 	if (!identity) throw new Error("缺少可信原生会话身份，无法读取历史。");
 	// 这两个来源已经逐次通过精确 chat/state/index 归属和原生导出路径核验；导出正文自身没有 session header。
 	if (identity.sourceAgentId === "cursor" || identity.sourceAgentId === "kimi") return null;
+	if (identity.sourceAgentId === "antigravity") {
+		const recordedPath = handle.nativePath ?? identity.transcriptPath;
+		if (!recordedPath) throw new Error("缺少可信原生会话转录路径。");
+		const resolvedPath = await realpath(recordedPath).catch(() => null);
+		if (!resolvedPath || !isCanonicalAntigravityNativeTranscriptPath(resolvedPath, identity.nativeSessionId))
+			throw new Error("原生会话身份与记录归属不匹配。");
+		let headerBuffer = Buffer.alloc(0);
+		let headerPosition = 0;
+		let observedAnyBytes = false;
+		while (headerPosition < MAXIMUM_TRANSCRIPT_PAGE_READ_BYTES) {
+			const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
+			const { bytesRead } = await handle.read(chunk, 0, chunk.length, headerPosition);
+			if (bytesRead === 0) break;
+			observedAnyBytes = true;
+			headerPosition += bytesRead;
+			headerBuffer = Buffer.concat([headerBuffer, chunk.subarray(0, bytesRead)]);
+			let lineStart = 0;
+			for (let index = 0; index < headerBuffer.length; index++) {
+				if (headerBuffer[index] !== 10) continue;
+				const lineText = headerBuffer.subarray(lineStart, index).toString("utf8").trim();
+				lineStart = index + 1;
+				if (!lineText) continue;
+				const record = parseTranscriptJsonRecord(lineText);
+				if (!record || !isValidAntigravityTranscriptRecordShape(record))
+					throw new Error("无法核实这份 Antigravity 记录的原生会话身份格式。");
+				return null;
+			}
+			headerBuffer = headerBuffer.subarray(lineStart);
+			if (headerBuffer.length > MAXIMUM_TRANSCRIPT_RECORD_BYTES) break;
+		}
+		if (!observedAnyBytes) return null;
+		const trailingLine = headerBuffer.toString("utf8").trim();
+		if (trailingLine) {
+			const record = parseTranscriptJsonRecord(trailingLine);
+			if (record && isValidAntigravityTranscriptRecordShape(record)) return null;
+		}
+		throw new Error("无法核实这份 Antigravity 记录的原生会话身份。");
+	}
 	if (identity.sourceAgentId === "codex") {
 		const metadata = await readCodexTranscriptSessionMetadata(handle).catch(() => {
 			throw new Error("无法核实这份记录的完整原生会话身份。");
@@ -558,7 +636,27 @@ async function loadTaskConversationHistoryPageFromSummary(
 					agentNativeConversationSessionIdentity: readOnlyEvidence.identity,
 				}
 			: await resolveTaskConversationHistorySummaryForCodexStorageBinding(summary);
-		if (summary.agentId === "cursor" || summary.agentId === "kimi") {
+		if (summary.agentId === "cursor" || summary.agentId === "kimi" || summary.agentId === "antigravity") {
+			const recordedIdentity = summary.agentNativeConversationSessionIdentity;
+			if (
+				summary.agentId === "antigravity" &&
+				recordedIdentity &&
+				recordedIdentity.sourceAgentId === "antigravity" &&
+				recordedIdentity.transcriptPath?.trim()
+			) {
+				const resolvedRecordedPath = await realpath(recordedIdentity.transcriptPath).catch(() => null);
+				if (
+					!isCanonicalAntigravityNativeTranscriptPath(
+						resolvedRecordedPath ?? recordedIdentity.transcriptPath,
+						recordedIdentity.nativeSessionId,
+					)
+				) {
+					return buildUnavailableTaskConversationHistoryPage(
+						"原生会话身份与记录归属不匹配。",
+						"identity_mismatch",
+					);
+				}
+			}
 			const transcriptPath = await resolveVerifiedAdditionalNativeConversationTranscriptPath(summary);
 			if (!transcriptPath || !summary.agentNativeConversationSessionIdentity)
 				return buildUnavailableTaskConversationHistoryPage(
@@ -584,7 +682,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 	if (
 		!identity?.transcriptPath ||
 		identity.sourceAgentId !== summary.agentId ||
-		!["claude", "codex", "omp", "cursor", "kimi"].includes(identity.sourceAgentId)
+		!["claude", "codex", "omp", "cursor", "kimi", "antigravity"].includes(identity.sourceAgentId)
 	) {
 		if (retainedMessages?.length) {
 			try {

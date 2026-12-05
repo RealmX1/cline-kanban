@@ -3142,7 +3142,10 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		.option("--auto-review-enabled [value]", "Enable auto-review behavior (true|false). Flag-only implies true.")
 		.option("--auto-review-mode <mode>", "Auto-review mode: commit | pr.", parseAutoReviewMode)
 		.option("--agent-id <id>", "Agent override, for example claude, codex, antigravity, or default.")
-		.option("--agent-session-initialization-id <uuid>", "Existing Claude, Codex, or Cursor session UUID.")
+		.option(
+			"--agent-session-initialization-id <uuid>",
+			"Existing Claude, Codex, Cursor, or Antigravity session UUID.",
+		)
 		.option(
 			"--agent-session-initialization-mode <mode>",
 			"Session reuse mode: resume_existing_session | fork_existing_session.",
@@ -3252,7 +3255,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		.option("--agent-id <id>", 'Agent override, for example claude, codex, or antigravity. Use "default" to clear.')
 		.option(
 			"--agent-session-initialization-id <uuid>",
-			'Existing Claude, Codex, or Cursor session UUID. Use "inherit" to clear.',
+			'Existing Claude, Codex, Cursor, or Antigravity session UUID. Use "inherit" to clear.',
 		)
 		.option(
 			"--agent-session-initialization-mode <mode>",

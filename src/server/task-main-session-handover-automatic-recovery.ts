@@ -48,7 +48,10 @@ export async function fingerprintTaskMainSessionHandoverRecoveryEvidence(input: 
 	const additionalNativeEvidencePaths: string[] = [];
 	for (const summary of [input.source, input.target]) {
 		const identity = summary?.agentNativeConversationSessionIdentity;
-		if (summary && (summary.agentId === "cursor" || summary.agentId === "kimi")) {
+		if (
+			summary &&
+			(summary.agentId === "cursor" || summary.agentId === "kimi" || summary.agentId === "antigravity")
+		) {
 			const path = await resolveVerifiedAdditionalNativeConversationTranscriptPath(summary).catch(() => null);
 			descriptions.push([summary.taskId, path]);
 			if (path) additionalNativeEvidencePaths.push(path);

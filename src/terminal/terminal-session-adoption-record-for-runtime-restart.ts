@@ -64,6 +64,7 @@ export const ACTIVE_PROCESS_STATE_FIELD_DISPOSITION_ACROSS_RUNTIME_RESTART = {
 	terminalSessionIncarnationToken: "reset_on_adoption",
 	terminalSessionIncarnationSpawnedAtEpochMs: "taken_from_agent_session_pty_host",
 	antigravityNativeConversationObserved: "carried_in_adoption_record",
+	antigravityLastTerminalState: "carried_in_adoption_record",
 	antigravityStartupContext: "carried_in_adoption_record",
 	kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch: "carried_in_adoption_record",
 	recentlyAppliedHookEventDeliveryIdempotencyKeys: "carried_in_adoption_record",
@@ -129,6 +130,7 @@ export function captureActiveProcessStateFieldsCarriedInAdoptionRecord(
 			active.interceptRestorationHarnessGeneratedTaskNotificationsUntilFirstExplicitUserTurnEnds,
 		hasEverLocatedTerminalInputBoxOnScreen: active.hasEverLocatedTerminalInputBoxOnScreen,
 		antigravityNativeConversationObserved: active.antigravityNativeConversationObserved,
+		antigravityLastTerminalState: active.antigravityLastTerminalState,
 		antigravityStartupContext: active.antigravityStartupContext && { ...active.antigravityStartupContext },
 		kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch:
 			active.kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch,
