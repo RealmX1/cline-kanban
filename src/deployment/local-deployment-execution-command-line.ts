@@ -30,14 +30,21 @@ import {
 	localDeploymentIndependentFindingsSchema,
 } from "./local-deployment-execution-contract";
 import { runLocalDeploymentCommandPreservingOriginalOutput } from "./local-deployment-execution-process";
+import {
+	localDeploymentNativeProcessIdentitySchema,
+	proveLocalDeploymentProcessChanged,
+	resolveLocalDeploymentDarwinNativeProbe,
+} from "./local-deployment-process-identity";
 import { observeLocalDeploymentRecoveryEvidence } from "./local-deployment-recovery-evidence";
 import { verifyLocalDeploymentRegistrationEffectFromPersistedEvidence } from "./local-deployment-registration-effect-evidence";
+import { verifyLocalDeploymentReleasePublished } from "./local-deployment-release";
 import {
 	completeLocalDeploymentTargetStageAttempt,
 	readLocalDeploymentTargetStageRecoveryBudget,
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "./local-deployment-target-stage-recovery-budget";
+import { admitAndStartLocalRedeployment } from "./local-redeployment-admission";
 import {
 	cleanupLocalRedeploymentFailedAttemptArtifacts,
 	setLocalRedeploymentAutomaticFailedAttemptCleanup,
@@ -70,6 +77,16 @@ import {
 	observeStandardLocalRedeploymentRecoveryEvidence,
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 } from "./local-redeployment-standard-execution";
+import {
+	assertLocalRedeploymentBackgroundNotificationCurrent,
+	dispatchLocalRedeploymentBackgroundValidation,
+	runLocalRedeploymentBackgroundValidation,
+} from "./local-redeployment-validation";
+import {
+	readBoundVersionedRelease,
+	readVerifiedVersionedRuntime,
+	verifyBoundVersionedReleaseLauncher,
+} from "./local-redeployment-versioned-release";
 
 const executeDeploymentEffectVerificationOrRecoveryCommand = promisify(execFile);
 
@@ -183,11 +200,43 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 		.command("cleanup-redeployment-failed-attempts")
 		.requiredOption("--execution-directory <path>")
 		.action(async (options: { executionDirectory: string }) => {
-			const result = await cleanupLocalRedeploymentFailedAttemptArtifacts(
-				await assertPersistentExecutionDirectory(options.executionDirectory),
-			);
+			const directory = await assertPersistentExecutionDirectory(options.executionDirectory);
+			const result = await cleanupLocalRedeploymentFailedAttemptArtifacts(directory);
+			await dispatchLocalRedeploymentBackgroundValidation(directory);
 			printResult(result);
 			if (result.status === "pending") process.exitCode = 2;
+		});
+	program
+		.command("validate-redeployment-background-notification")
+		.requiredOption("--execution-directory <path>")
+		.action(async (options: { executionDirectory: string }) => {
+			printResult(
+				await assertLocalRedeploymentBackgroundNotificationCurrent(
+					await assertPersistentExecutionDirectory(options.executionDirectory),
+				),
+			);
+		});
+	program
+		.command("run-redeployment-background-validation")
+		.requiredOption("--execution-directory <path>")
+		.action(async (options: { executionDirectory: string }) => {
+			await runLocalRedeploymentBackgroundValidation(
+				await assertPersistentExecutionDirectory(options.executionDirectory),
+			);
+		});
+	program
+		.command("redeploy")
+		.requiredOption("--execution-directory <path>")
+		.requiredOption("--request-file <path>")
+		.action(async (options: { executionDirectory: string; requestFile: string }) => {
+			const directory = await assertPersistentExecutionDirectory(options.executionDirectory);
+			printResult(
+				await admitAndStartLocalRedeployment(
+					directory,
+					JSON.parse(await readFile(options.requestFile, "utf8")),
+					process.argv[1],
+				),
+			);
 		});
 	program
 		.command("prepare-redeployment")
@@ -562,10 +611,19 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 		.command("finish")
 		.requiredOption("--execution-directory <path>")
 		.requiredOption("--outcome <failed|rolled_back|abandoned>")
-		.action(async (options: { executionDirectory: string; outcome: string }) => {
+		.option("--rollback-execution-directory <path>")
+		.action(async (options: { executionDirectory: string; outcome: string; rollbackExecutionDirectory?: string }) => {
 			if (options.outcome !== "failed" && options.outcome !== "rolled_back" && options.outcome !== "abandoned")
 				throw new Error("不支持的结束结果");
-			printResult(await finishLocalDeploymentExecution(options.executionDirectory, options.outcome));
+			printResult(
+				await finishLocalDeploymentExecution(
+					options.executionDirectory,
+					options.outcome,
+					options.rollbackExecutionDirectory
+						? await assertPersistentExecutionDirectory(options.rollbackExecutionDirectory)
+						: undefined,
+				),
+			);
 		});
 	program
 		.command("restrict")
@@ -610,17 +668,35 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 			.requiredOption("--execution-directory <path>")
 			.action(async (options: { executionDirectory: string }) => {
 				const { manifest } = await readLocalDeploymentExecution(options.executionDirectory);
+				const directory = resolve(options.executionDirectory);
+				const frozen =
+					manifest.schemaVersion === 2 && existsSync(join(directory, "frozen-redeployment-request.json"))
+						? await readFrozenLocalRedeploymentRequest(directory)
+						: null;
+				const release = frozen?.request.versionedRelease
+					? await readBoundVersionedRelease(directory, frozen, manifest)
+					: null;
+				const isPublicationPresent = () =>
+					release
+						? verifyLocalDeploymentReleasePublished({
+								executionDirectory: directory,
+								releaseRootDirectoryPath: release.root,
+								releaseId: release.releaseId,
+							}).then(Boolean)
+						: verifyLocalDeploymentPublishedFiles(manifest);
 				let ok = false;
 				if (operation === "verify-publication") {
-					ok = await verifyLocalDeploymentPublishedFiles(manifest);
-					if (ok && manifest.schemaVersion === 2) {
+					ok = await isPublicationPresent();
+					if (ok && release && frozen) await verifyBoundVersionedReleaseLauncher(frozen, true);
+					else if (ok && manifest.schemaVersion === 2) {
 						ok = await localDeploymentGlobalCliLinkMatchesPublishedEntrypoint(
 							manifest.deploymentNodeBinaryPath,
 							manifest.distributionDirectoryPath,
 						).catch(() => false);
 					}
 				}
-				if (operation === "verify-runtime-restart" && (await verifyLocalDeploymentPublishedFiles(manifest))) {
+				if (operation === "verify-runtime-restart" && (await isPublicationPresent())) {
+					const darwinNativeProbe = await resolveLocalDeploymentDarwinNativeProbe();
 					const result = await executeDeploymentEffectVerificationOrRecoveryCommand(
 						process.execPath,
 						[join(manifest.sourceCheckoutPath, "scripts/verify-agent-session-pty-host-runtime-readiness.mjs")],
@@ -628,6 +704,7 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 							cwd: manifest.sourceCheckoutPath,
 							env: {
 								...process.env,
+								KANBAN_DEPLOYMENT_DARWIN_NATIVE_PROBE: darwinNativeProbe ?? undefined,
 								KANBAN_RUNTIME_HOST: manifest.runtimeIdentity.runtimeHost,
 								KANBAN_RUNTIME_PORT: String(manifest.runtimeIdentity.runtimePort),
 							},
@@ -648,8 +725,14 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 						Number.isInteger(evidence.runtimeProcessId) &&
 						typeof evidence.runtimeProcessStartTimeText === "string" &&
 						(manifest.runtimeBefore === null ||
-							evidence.runtimeProcessId !== manifest.runtimeBefore.processId ||
-							evidence.runtimeProcessStartTimeText !== manifest.runtimeBefore.processStartTimeText);
+							proveLocalDeploymentProcessChanged(manifest.runtimeBefore, {
+								processId: evidence.runtimeProcessId,
+								nativeIdentity: localDeploymentNativeProcessIdentitySchema.safeParse(
+									evidence.runtimeNativeIdentity,
+								).data,
+							}));
+					if (ok && release && frozen)
+						await readVerifiedVersionedRuntime(frozen, release.candidate, evidence.runtimeProcessId);
 					if (ok && manifest.schemaVersion === 2)
 						await preserveLocalRedeploymentRuntimeRestartAcceptance(
 							options.executionDirectory,
@@ -669,7 +752,7 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 					await executeDeploymentEffectVerificationOrRecoveryCommand(
 						process.execPath,
 						[
-							join(manifest.distributionDirectoryPath, "cli.js"),
+							join(release?.candidate.distributionDirectoryPath ?? manifest.distributionDirectoryPath, "cli.js"),
 							"deployment",
 							"record",
 							"--execution-directory",
@@ -688,6 +771,7 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 							workspaceId: string;
 							deployedSourceCommit: string;
 							previousDeployedSourceCommit: string | null;
+							previousDeploymentMarkerIdObservedAtGroupCreation?: string | null;
 							deployedAtIso: string;
 							foldedAtIso: string | null;
 						}>;

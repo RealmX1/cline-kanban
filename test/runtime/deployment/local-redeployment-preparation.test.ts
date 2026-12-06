@@ -4,7 +4,9 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { analyzeLocalDeploymentExecutions } from "../../../src/deployment/local-deployment-execution";
 import { localDeploymentExecutionManifestSchema } from "../../../src/deployment/local-deployment-execution-contract";
 import {
+	chooseBoundDeploymentValidationProfile,
 	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
+	localRedeploymentRequestSchema,
 	prepareLocalRedeployment,
 	readFrozenLocalRedeploymentRequest,
 } from "../../../src/deployment/local-redeployment-preparation";
@@ -60,6 +62,15 @@ describe("构建前准备标准重部署", () => {
 			authorization: { sourceReference: "test:explicit-deployment", userRequestQuote: "只部署隔离实例" },
 		};
 		const result = await prepareLocalRedeployment(directory, request, executor);
+		const parsed = localRedeploymentRequestSchema.parse(request);
+		const defaultProfile = chooseBoundDeploymentValidationProfile(parsed, true);
+		expect(defaultProfile.sourceValidationProfile).toBe("fast_then_background");
+		expect(JSON.stringify(localRedeploymentRequestSchema.parse(JSON.parse(JSON.stringify(defaultProfile))))).toBe(
+			JSON.stringify(defaultProfile),
+		);
+		expect(chooseBoundDeploymentValidationProfile(parsed, false)).toBe(parsed);
+		const explicit = { ...parsed, sourceValidationProfile: "full_before_publication" as const };
+		expect(chooseBoundDeploymentValidationProfile(explicit, true)).toBe(explicit);
 		expect(result.specification.command).toContain("run-redeployment");
 		expect(result.specification.resumeCommand).toEqual(result.specification.command);
 		await expect(readFile(join(repository.repositoryPath, "dist/cli.js"))).rejects.toThrow();

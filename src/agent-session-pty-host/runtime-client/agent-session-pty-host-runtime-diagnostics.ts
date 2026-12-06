@@ -9,7 +9,12 @@ import {
 } from "../../core/agent-session-pty-host-diagnostics-contract";
 import { readPosixProcessResourceTable } from "../../diagnostics/posix-process-table-with-resource-columns-reader";
 import { lockedFileSystem } from "../../fs/locked-file-system";
-import { RUNTIME_LOADED_ENTRYPOINT_SHA256 } from "../../state/runtime-loaded-entrypoint-identity";
+import {
+	RUNTIME_LOADED_ENTRYPOINT_PATH,
+	RUNTIME_LOADED_ENTRYPOINT_SHA256,
+	RUNTIME_NODE_BINARY_PATH,
+	RUNTIME_RELEASE_LAUNCHER_PATH,
+} from "../../state/runtime-loaded-entrypoint-identity";
 import type { AgentSessionPtyHostModeEnablementDecision } from "./agent-session-pty-host-mode-enablement";
 import {
 	type AgentSessionPtyHostRuntimeIdentity,
@@ -132,6 +137,10 @@ export function createAgentSessionPtyHostDiagnosticsReport(input: {
 		runtimeProcessId: process.pid,
 		runtimeProcessStartTimeText: input.runtimeProcessStartTimeText ?? null,
 		runtimeLoadedEntrypointSha256: RUNTIME_LOADED_ENTRYPOINT_SHA256,
+		supportsBackgroundTaskCommandPresentation: true,
+		runtimeLoadedEntrypointPath: RUNTIME_LOADED_ENTRYPOINT_PATH,
+		runtimeNodeBinaryPath: RUNTIME_NODE_BINARY_PATH,
+		runtimeReleaseLauncherPath: RUNTIME_RELEASE_LAUNCHER_PATH,
 		runtimeProcessStatus: "running",
 		startupDecision: input.startupDecision,
 		configurationReadError: input.configurationReadError ?? null,

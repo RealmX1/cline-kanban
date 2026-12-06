@@ -24,7 +24,6 @@ import {
 } from "../task-command-execution/task-command-execution-store";
 import {
 	cancelOwnedCommandProcesses,
-	hasSameProcessGeneration,
 	inspectOwnedCommandSupervisor,
 	launchOwnedCommandSupervisor,
 	readProcessIdentity,
@@ -37,6 +36,10 @@ import {
 	summarizeLocalDeploymentExecution,
 } from "./local-deployment-execution";
 import { runLocalDeploymentCommandPreservingOriginalOutput } from "./local-deployment-execution-process";
+import {
+	proveLocalDeploymentProcessChanged,
+	readLocalDeploymentNativeProcessIdentity,
+} from "./local-deployment-process-identity";
 import {
 	assertLocalRedeploymentNotRevoked,
 	assertLocalRedeploymentOwnerStillEligible,
@@ -307,12 +310,16 @@ export async function startPreparedLocalRedeployment(directory: string) {
 				try {
 					const expected = original.data.runtimeBefore;
 					const current = await readProcessIdentity(expected.processId);
-					if (current)
-						originatingRuntimeHasExited = !hasSameProcessGeneration(current, {
-							pid: expected.processId,
-							startAndCommand: `${expected.processStartTimeText} bound-runtime`,
+					if (current) {
+						// 旧 lstart 展示随时区变化。PID 仍存在时，只能由 boot/原生代际证明旧接受者已退出。
+						const nativeIdentity = expected.nativeIdentity
+							? await readLocalDeploymentNativeProcessIdentity(current.pid)
+							: null;
+						originatingRuntimeHasExited = proveLocalDeploymentProcessChanged(expected, {
+							processId: current.pid,
+							nativeIdentity: nativeIdentity ?? undefined,
 						});
-					else {
+					} else {
 						// ps 不可用也可能返回 null，须用原生 PID 不存在补证，不能据此重复派发。
 						try {
 							process.kill(expected.processId, 0);

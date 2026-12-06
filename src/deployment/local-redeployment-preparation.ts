@@ -19,9 +19,14 @@ import {
 	loadPersistedWorkspaceStateById,
 } from "../state/workspace-state";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { localDeploymentNativeProcessIdentitySchema } from "./local-deployment-process-identity";
 
 export class LocalRedeploymentIdentityMismatch extends Error {
 	override name = "LocalRedeploymentIdentityMismatch";
+}
+
+export class LocalRedeploymentOwnerInactive extends LocalRedeploymentIdentityMismatch {
+	override name = "LocalRedeploymentOwnerInactive";
 }
 
 export const executeLocalRedeploymentFile = promisify(execFile);
@@ -31,6 +36,7 @@ const absolutePath = z.string().min(1).refine(isAbsolute, "必须提供绝对路
 const processBaseline = z.strictObject({
 	processId: z.number().int().positive(),
 	processStartTimeText: z.string().min(1),
+	nativeIdentity: localDeploymentNativeProcessIdentitySchema.optional(),
 });
 const nonPreservableSessionInterruptionAuthorizationSchema = z.strictObject({
 	sourceReference: z.string().trim().min(1),
@@ -49,6 +55,23 @@ export const localRedeploymentRequestSchema = z.strictObject({
 	originatingTaskWorktreePath: absolutePath,
 	sourceCheckoutPath: absolutePath,
 	candidateSourceCommit: z.string().regex(/^[a-f0-9]{40}$/u),
+	sourceValidationProfile: z.enum(["full_before_publication", "fast_then_background"]).optional(),
+	versionedRelease: z
+		.strictObject({
+			releaseRootDirectoryPath: absolutePath,
+			storageCompatibilityEvidenceFilePath: absolutePath,
+			storageCompatibilityEvidenceSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+			affectedTasks: z
+				.array(
+					z.strictObject({
+						workspaceId: z.string().regex(/^[A-Za-z0-9_.-]+$/u),
+						taskId: z.string().min(1),
+						taskIncarnationCreatedAtEpochMs: z.number().finite(),
+					}),
+				)
+				.optional(),
+		})
+		.optional(),
 	previousDeploymentExecution: z
 		.strictObject({
 			executionId: z.uuid(),
@@ -331,8 +354,22 @@ export async function canonicalizeLocalRedeploymentRequest(
 	};
 }
 
-export async function prepareLocalRedeployment(directory: string, raw: unknown, executorPath: string) {
-	const request = await canonicalizeLocalRedeploymentRequest(localRedeploymentRequestSchema.parse(raw));
+export function chooseBoundDeploymentValidationProfile(
+	request: LocalRedeploymentRequest,
+	boundBackgroundAvailable: boolean,
+) {
+	return boundBackgroundAvailable && request.sourceValidationProfile === undefined
+		? localRedeploymentRequestSchema.parse({ ...request, sourceValidationProfile: "fast_then_background" })
+		: request;
+}
+
+export async function prepareLocalRedeployment(
+	directory: string,
+	raw: unknown,
+	executorPath: string,
+	{ defaultToBackgroundValidation = false } = {},
+) {
+	let request = await canonicalizeLocalRedeploymentRequest(localRedeploymentRequestSchema.parse(raw));
 	if ((await realpath(request.deploymentNodeBinaryPath)) !== (await realpath(process.execPath)))
 		throw new Error("必须使用本次服务绑定的实际 Node 准备重部署");
 	const commit = (
@@ -348,6 +385,8 @@ export async function prepareLocalRedeployment(directory: string, raw: unknown, 
 	if (!isAbsolute(request.serviceLaunch.command[0])) throw new Error("服务启动入口必须是绑定的绝对路径");
 	await mkdir(directory, { recursive: true });
 	return lockedFileSystem.withLock({ path: join(directory, "redeployment-request-preparation") }, async () => {
+		const owner = await readCurrentBoundLocalRedeploymentOwner(request);
+		request = chooseBoundDeploymentValidationProfile(request, defaultToBackgroundValidation && owner !== null);
 		const source = await readFile(executorPath);
 		const sourceValidationPreparer = await readFile(
 			join(dirname(executorPath), LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME),
@@ -359,7 +398,7 @@ export async function prepareLocalRedeployment(directory: string, raw: unknown, 
 			sourceValidationPreparerSha256: localRedeploymentSha256(sourceValidationPreparer),
 			npmCliEntrypointPath: await realpath(join(dirname(request.deploymentNodeBinaryPath), "npm")),
 			serviceExecutableSha256: localRedeploymentSha256(await readFile(request.serviceLaunch.command[0])),
-			owner: await readCurrentBoundLocalRedeploymentOwner(request),
+			owner,
 		};
 		if (!frozen.owner && getRuntimeHomePath() === request.runtimeIdentity.runtimeHomeDirectoryPath) {
 			const { board } = await loadPersistedWorkspaceStateById(request.workspaceId);
@@ -398,9 +437,9 @@ export async function prepareLocalRedeployment(directory: string, raw: unknown, 
 			if (!existsSync(destination) && existsSync(original))
 				await cp(await realpath(original), destination, { recursive: true, dereference: true });
 		}
-		await writeLocalRedeploymentJson(join(directory, "frozen-redeployment-request.json"), frozen);
 		const specification = createLocalRedeploymentOwnedCommandSpecification(directory, frozen);
 		await writeLocalRedeploymentJson(join(directory, "owned-command-specification.json"), specification);
+		await writeLocalRedeploymentJson(join(directory, "frozen-redeployment-request.json"), frozen);
 		return {
 			ok: true,
 			executionDirectory: directory,
@@ -474,17 +513,17 @@ export async function readBoundPreviousLocalRedeployment(
 export async function createBoundLocalRedeploymentSourceValidationArguments(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
+	outputDirectory = join(directory, "source-validation"),
 ): Promise<string[]> {
 	const predecessor = await readBoundPreviousLocalRedeployment(directory, frozen);
 	const previousDirectory = frozen.request.previousDeploymentExecution?.executionDirectory;
-	const previousReportPath =
-		predecessor && previousDirectory
-			? join(previousDirectory, "source-validation", deploymentSourceValidationReportFilename)
-			: null;
-	const boundPreviousReportPath =
-		previousReportPath && (await isBoundPredecessorSourceValidationReportPath(previousReportPath))
-			? previousReportPath
-			: null;
+	const boundPreviousReportPaths: string[] = [];
+	if (predecessor && previousDirectory) {
+		for (const reportDirectory of ["source-validation", "full-runtime-validation"]) {
+			const path = join(previousDirectory, reportDirectory, deploymentSourceValidationReportFilename);
+			if (await isBoundPredecessorSourceValidationReportPath(path)) boundPreviousReportPaths.push(path);
+		}
+	}
 	return [
 		join(directory, LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME),
 		"--source-checkout-path",
@@ -494,12 +533,12 @@ export async function createBoundLocalRedeploymentSourceValidationArguments(
 		"--runtime-home-directory",
 		frozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
 		"--output-directory",
-		join(directory, "source-validation"),
+		outputDirectory,
 		...[
 			...(frozen.request.sourceValidationEvidenceFilePaths ?? []).filter(
 				(path) => basename(resolve(path)) !== deploymentSourceValidationReportFilename,
 			),
-			...(boundPreviousReportPath ? [boundPreviousReportPath] : []),
+			...boundPreviousReportPaths,
 		].flatMap((path) => ["--source-validation-evidence-file-path", path]),
 	];
 }
@@ -574,8 +613,16 @@ export async function assertLocalRedeploymentOwnerStillEligible(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
 ): Promise<void> {
+	await resolveLocalRedeploymentCurrentOwner(directory, frozen, { recordObservedStop: true });
+}
+
+export async function resolveLocalRedeploymentCurrentOwner(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	{ recordObservedStop = false } = {},
+): Promise<NonNullable<FrozenLocalRedeploymentRequest["owner"]> | null> {
 	assertLocalRedeploymentNotRevoked(directory);
-	if (!frozen.owner) return;
+	if (!frozen.owner) return null;
 	const project = (await listWorkspaceIndexEntries({ requireCompleteRead: true })).find(
 		(project) => project.workspaceId === frozen.request.workspaceId,
 	);
@@ -585,12 +632,13 @@ export async function assertLocalRedeploymentOwnerStillEligible(
 		workspacePath: project.repoPath,
 	});
 	if (operations.explicitlyStoppedSessionIds.includes(frozen.owner.conversationSessionId)) {
-		await writeLocalRedeploymentJson(join(directory, "redeployment-revocation.json"), {
-			executionId: frozen.request.executionId,
-			source: "persistent_explicit_session_stop",
-			revokedAtEpochMs: Date.now(),
-		});
-		throw new Error("原会话持久 Stop 继续有效");
+		if (recordObservedStop)
+			await writeLocalRedeploymentJson(join(directory, "redeployment-revocation.json"), {
+				executionId: frozen.request.executionId,
+				source: "persistent_explicit_session_stop",
+				revokedAtEpochMs: Date.now(),
+			});
+		throw new LocalRedeploymentOwnerInactive("原会话持久 Stop 继续有效");
 	}
 	const state = await loadPersistedWorkspaceStateById(frozen.request.workspaceId);
 	const column = state.board.columns.find((column) => column.cards.some((card) => card.id === frozen.request.taskId));
@@ -602,7 +650,7 @@ export async function assertLocalRedeploymentOwnerStillEligible(
 		column?.id === "trash" ||
 		card.taskShelvingState
 	)
-		throw new LocalRedeploymentIdentityMismatch("原任务 incarnation 或后续执行资格已变化");
+		throw new LocalRedeploymentOwnerInactive("原任务 incarnation 或后续执行资格已变化");
 	const summary = (
 		await loadPersistedWorkspaceSessionsById(frozen.request.workspaceId, { requireCompleteRead: true })
 	)[frozen.owner.conversationSessionId];
@@ -622,4 +670,16 @@ export async function assertLocalRedeploymentOwnerStillEligible(
 		(await realpath(frozen.request.originatingTaskWorktreePath)) !== frozen.owner.worktreeIdentity.realPath
 	)
 		throw new LocalRedeploymentIdentityMismatch("所属工作树实体已变化");
+	const currentNativeSessionId = summary?.agentNativeConversationSessionIdentity?.nativeSessionId;
+	if (
+		currentNativeSessionId !== frozen.owner.nativeSessionId ||
+		!summary?.workspacePath ||
+		(await realpath(summary.workspacePath)) !== frozen.owner.worktreeIdentity.realPath
+	)
+		return null;
+	return {
+		...frozen.owner,
+		nativeSessionId: currentNativeSessionId,
+		runtimeSessionIncarnationId: summary.runtimeSessionIncarnationId ?? null,
+	};
 }

@@ -419,6 +419,8 @@ export interface CreateDeploymentGroupInput {
 	packageVersion: string;
 	// 绑定执行在同一 state 锁内核对前驱，避免两个候选并发登记时覆盖后来部署。
 	expectedCurrentDeployedSourceCommit?: string | null;
+	expectedCurrentDeploymentId?: string | null;
+	assertDeploymentRuntimeStillCurrent?: () => Promise<void>;
 	// 调用方在 state 锁外组装好的任务条目；其中延续来的那些在锁内还会按旧副本的当前状态重新落定（见下）。
 	tasks: RuntimePostDeployVerificationTask[];
 	// 延续来的任务 → 调用方无锁预读时那份旧副本所在组的 deploymentId（RVF-002）。锁内沿延续链找到旧副本的当前状态，
@@ -449,13 +451,15 @@ export async function createDeploymentGroup(
 
 	return await lockedFileSystem.withLock(getPostDeployVerificationStateLockRequest(), async () => {
 		const state = await readPostDeployVerificationStateCorruptionTolerant(nowIso);
-		const currentMarker = await readDeployMarker();
+		const currentMarker = await readDeployMarker({ requireValid: input.expectedCurrentDeploymentId !== undefined });
 		const existingGroup = state.deploymentGroups.find((group) => group.deploymentId === input.deploymentId);
 		if (existingGroup) {
 			if (
 				existingGroup.workspaceId !== input.workspaceId ||
 				existingGroup.deployedSourceCommit !== input.deployedSourceCommit ||
-				existingGroup.previousDeployedSourceCommit !== input.previousDeployedSourceCommit
+				existingGroup.previousDeployedSourceCommit !== input.previousDeployedSourceCommit ||
+				(input.expectedCurrentDeploymentId !== undefined &&
+					existingGroup.previousDeploymentMarkerIdObservedAtGroupCreation !== input.expectedCurrentDeploymentId)
 			) {
 				throw new Error("部署执行身份已绑定不同 workspace、候选或前驱，不能重复建组");
 			}
@@ -464,20 +468,27 @@ export async function createDeploymentGroup(
 			if (
 				currentMarker?.deploymentId === existingGroup.deploymentId ||
 				(existingGroup.foldedAtIso === null &&
-					(currentMarker === null ||
-						(currentMarker.deploymentId === existingGroup.previousDeploymentMarkerIdObservedAtGroupCreation &&
+					((currentMarker === null &&
+						(input.expectedCurrentDeploymentId === undefined || input.expectedCurrentDeploymentId === null)) ||
+						(currentMarker !== null &&
+							currentMarker.deploymentId === existingGroup.previousDeploymentMarkerIdObservedAtGroupCreation &&
 							currentMarker.deployedSourceCommit === existingGroup.previousDeployedSourceCommit)))
 			) {
+				if (currentMarker?.deploymentId !== existingGroup.deploymentId)
+					await input.assertDeploymentRuntimeStillCurrent?.();
 				await writeDeployMarker(existingMarker, { lock: null });
 			}
 			return { group: existingGroup, marker: existingMarker };
 		}
 		if (
-			input.expectedCurrentDeployedSourceCommit !== undefined &&
-			(currentMarker?.deployedSourceCommit ?? null) !== input.expectedCurrentDeployedSourceCommit
+			(input.expectedCurrentDeployedSourceCommit !== undefined &&
+				(currentMarker?.deployedSourceCommit ?? null) !== input.expectedCurrentDeployedSourceCommit) ||
+			(input.expectedCurrentDeploymentId !== undefined &&
+				(currentMarker?.deploymentId ?? null) !== input.expectedCurrentDeploymentId)
 		) {
 			throw new Error("部署前驱已变化，不能覆盖其他执行的登记");
 		}
+		await input.assertDeploymentRuntimeStillCurrent?.();
 		const tasksOfNewGroup: RuntimePostDeployVerificationTask[] = [];
 		for (const taskAssembledFromUnlockedPreRead of input.tasks) {
 			const previousActiveGroupDeploymentId =

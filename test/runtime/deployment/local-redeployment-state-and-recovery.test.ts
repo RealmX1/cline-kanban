@@ -16,8 +16,10 @@ import {
 } from "../../../src/deployment/local-redeployment-preparation";
 import {
 	backupLocalRedeploymentRuntimeState,
+	preserveLocalRedeploymentMigrationWriteSet,
 	preserveLocalRedeploymentWorktree,
 } from "../../../src/deployment/local-redeployment-state-preservation";
+import type { LocalRedeploymentStorageAdmissionReceipt } from "../../../src/deployment/local-redeployment-storage-compatibility";
 import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system";
 import { isFilesystemKernelAtomicWriteTemporaryFilePath, lockedFileSystem } from "../../../src/fs/locked-file-system";
 import {
@@ -76,6 +78,84 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		};
 		return { request, directory, runtimeHomeDirectoryPath };
 	}
+	it("旧保全让工程复制归档原地保留，不扫描或复制归档正文", async () => {
+		const { request, directory, runtimeHomeDirectoryPath } = await createRuntimeStateBackupFixture("direct_child");
+		const archive = join(runtimeHomeDirectoryPath, "engineering-workspace-replication");
+		await mkdir(archive);
+		await writeFile(join(archive, "history.json"), "历史交接原件");
+		await writeFile(join(runtimeHomeDirectoryPath, "config.json"), "保全必要配置");
+		const inventory = vi.mocked(filesystem.readdir);
+		inventory.mockClear();
+		await backupLocalRedeploymentRuntimeState(request, directory);
+		expect(inventory).not.toHaveBeenCalledWith(archive);
+		expect(await readFile(join(archive, "history.json"), "utf8")).toBe("历史交接原件");
+		expect(await readFile(join(directory, "preserved-runtime-state", "config.json"), "utf8")).toBe("保全必要配置");
+		const receipt = JSON.parse(await readFile(join(directory, "runtime-state-backup-receipt.json"), "utf8"));
+		expect(receipt.preservedInPlaceOrTransientEndpoints).toContain(archive);
+	});
+	it("只保全批准的迁移写集合，复用时验证原件和退场证据", async () => {
+		const { request, runtimeHomeDirectoryPath } = await createRuntimeStateBackupFixture("direct_child");
+		const directory = join(request.sourceCheckoutPath, "scoped-migration");
+		await mkdir(directory);
+		await writeFile(join(runtimeHomeDirectoryPath, "settings.json"), '{"version":1}');
+		await writeFile(join(runtimeHomeDirectoryPath, "unaffected.json"), "原地保留");
+		const database = new Database(join(runtimeHomeDirectoryPath, "state.sqlite"));
+		onTestFinished(() => {
+			database.close();
+		});
+		database.pragma("journal_mode = WAL");
+		database.exec("CREATE TABLE migration_fixture(value TEXT); INSERT INTO migration_fixture VALUES ('WAL 原件')");
+		const requestSha256 = "a".repeat(64);
+		const release = {
+			releaseId: "candidate",
+			sourceCommit: request.candidateSourceCommit,
+			releaseDirectoryPath: request.sourceCheckoutPath,
+			distributionDirectoryPath: request.distributionDirectoryPath,
+			distributionSha256: "b".repeat(64),
+		};
+		const admission: Extract<LocalRedeploymentStorageAdmissionReceipt, { kind: "migration" }> = {
+			kind: "migration",
+			schemaVersion: 1,
+			executionId: request.executionId,
+			requestSha256,
+			compatibilityEvidenceSha256: "c".repeat(64),
+			writerInventorySha256: "d".repeat(64),
+			target: request.runtimeIdentity,
+			previousRelease: { ...release, releaseId: "previous" },
+			candidateRelease: release,
+			runtimeGeneration: { bootIdentity: "boot", processId: process.pid, processGenerationIdentity: "generation" },
+			migrations: [
+				{
+					id: "fixture",
+					family: "sqlite_runtime_state",
+					writeSet: [
+						{ kind: "file", relativePath: "settings.json" },
+						{ kind: "sqlite", relativePath: "state.sqlite" },
+						{ kind: "file", relativePath: "new-projection.json" },
+					],
+					recovery: { kind: "forward_recovery", procedureId: "fixture-recovery" },
+				},
+			],
+		};
+		const input = { request, requestSha256, directory, admission, verifyRetiredWriters: async () => "e".repeat(64) };
+		const result = await preserveLocalRedeploymentMigrationWriteSet(input);
+		expect(result.resources.map((resource) => resource.state)).toEqual(["preserved", "preserved", "verified_absent"]);
+		const [configArtifact, sqliteArtifact] = result.resources.flatMap((resource) => resource.artifacts);
+		if (!configArtifact || !sqliteArtifact) throw new Error("隔离迁移保全产物缺失");
+		expect(await readFile(configArtifact.path, "utf8")).toBe('{"version":1}');
+		const preserved = new Database(sqliteArtifact.path, { readonly: true, fileMustExist: true });
+		try {
+			expect(preserved.prepare("SELECT value FROM migration_fixture").pluck().get()).toBe("WAL 原件");
+		} finally {
+			preserved.close();
+		}
+		await expect(preserveLocalRedeploymentMigrationWriteSet(input)).resolves.toEqual(result);
+		await expect(
+			preserveLocalRedeploymentMigrationWriteSet({ ...input, verifyRetiredWriters: async () => "f".repeat(64) }),
+		).rejects.toThrow("退休写入者证据不一致");
+		await writeFile(configArtifact.path, "损坏");
+		await expect(preserveLocalRedeploymentMigrationWriteSet(input)).rejects.toThrow("迁移原件摘要或归属变化");
+	});
 	it("保全 Codex 会话和未知缓存，原地保留退役配置写入器目录", async () => {
 		const { request, directory, runtimeHomeDirectoryPath } = await createRuntimeStateBackupFixture("direct_child");
 		const retiredWriterDirectoryName = "codex-configuration-writer-bindings-and-sync";

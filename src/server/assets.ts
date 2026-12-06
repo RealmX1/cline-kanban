@@ -84,6 +84,20 @@ export async function readAsset(rootDir: string, requestPathname: string): Promi
 			contentType: MIME_TYPES[extension] ?? "application/octet-stream",
 		};
 	} catch (error) {
+		const previousWebRoot = process.env.KANBAN_PREVIOUS_RELEASE_WEB_ROOT;
+		// 仅允许旧 HTML 已引用的散列资源跨切换读取，不从旧版回退 HTML、SW 或非版本化资源。
+		if (
+			previousWebRoot &&
+			(error as NodeJS.ErrnoException).code === "ENOENT" &&
+			/^\/assets\/[^/\\]+-[\w-]{8,}\.[\w.]+$/u.test(requestPathname)
+		) {
+			const previousAsset = resolveAssetPath(previousWebRoot, requestPathname);
+			const content = await readFile(previousAsset);
+			return {
+				content,
+				contentType: MIME_TYPES[extname(previousAsset).toLowerCase()] ?? "application/octet-stream",
+			};
+		}
 		if (!shouldFallbackToIndexHtml(requestPathname)) {
 			throw error;
 		}

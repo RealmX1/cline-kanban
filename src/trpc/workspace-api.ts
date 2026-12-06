@@ -58,6 +58,10 @@ import {
 	withTaskClosureLifecycleLocks,
 	writeTaskClosureOperation,
 } from "../task-closure/task-closure-operation-store";
+import {
+	readTaskWorktreePhysicalIdentity,
+	recordTaskClosureSourceWorktreeRemoval,
+} from "../task-closure/task-worktree-removal-evidence";
 import { assertTaskWorktreeCleanupHasCurrentVerifiedArchive } from "../task-closure/task-worktree-verified-archive-cleanup-guard";
 import { describeWebTaskCreationSettings } from "../task-editor-creation/resolve-web-task-creation-settings";
 import { recordTaskIncidentEvents } from "../task-incident-event-archive/task-incident-event-recording";
@@ -619,10 +623,25 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 				if (operation && cleanupPath.exists)
 					await beginTaskClosureAutomaticSideEffect(operation, "remove_source_worktree", true);
 				let deletionResult: Awaited<ReturnType<typeof deleteTaskWorktree>>;
+				let worktreeBeforeRemoval: Awaited<ReturnType<typeof readTaskWorktreePhysicalIdentity>> | undefined;
+				const reportRemovalEvidenceFailure = (error: unknown) =>
+					reportSuppressedFailure("workspace-api.task-worktree-removal-evidence", error, {
+						workspaceId: workspaceScope.workspaceId,
+						taskId: body.taskId,
+					});
 				try {
 					deletionResult = await deleteTaskWorktree({
 						repoPath: workspaceScope.workspacePath,
-						assertCleanupStillAuthorizedBeforeRemoval,
+						assertCleanupStillAuthorizedBeforeRemoval: async () => {
+							await assertCleanupStillAuthorizedBeforeRemoval();
+							if (operation) {
+								try {
+									worktreeBeforeRemoval = await readTaskWorktreePhysicalIdentity(cleanupPath.path);
+								} catch (error) {
+									reportRemovalEvidenceFailure(error);
+								}
+							}
+						},
 						taskId: body.taskId,
 						worktreeMode: body.worktreeMode,
 					});
@@ -632,6 +651,13 @@ export function createWorkspaceApi(deps: CreateWorkspaceApiDependencies): Runtim
 							operation.progress.closureRequestId,
 						);
 						if (current) Object.assign(operation, current);
+						if (deletionResult.ok && deletionResult.removed && worktreeBeforeRemoval) {
+							await recordTaskClosureSourceWorktreeRemoval({
+								operation,
+								sourceWorktreePath: cleanupPath.path,
+								removedWorktree: worktreeBeforeRemoval,
+							}).catch(reportRemovalEvidenceFailure);
+						}
 						if (deletionResult.ok)
 							await completeTaskClosureAutomaticSideEffect(operation, "remove_source_worktree");
 						else

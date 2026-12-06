@@ -83,6 +83,10 @@ const agentSessionPtyHostDiagnosticsStructureSchema = z.object({
 	runtimeProcessId: z.number().int().positive().nullable(),
 	runtimeProcessStartTimeText: z.string().nullable(),
 	runtimeLoadedEntrypointSha256: z.string().nullable().optional(),
+	supportsBackgroundTaskCommandPresentation: z.boolean().optional(),
+	runtimeLoadedEntrypointPath: z.string().nullable().optional(),
+	runtimeNodeBinaryPath: z.string().nullable().optional(),
+	runtimeReleaseLauncherPath: z.string().nullable().optional(),
 	// 缺省表示旧 runtime。它不认识交接绑定，调用方不能靠追加字段约束它的布尔中断。
 	enforcesAuthorizedUnretainableSessionHandoverBinding: z.boolean().optional(),
 	// 已验收基线会报告上面的绑定字段，但没有专用 procedure。只有本 build 的在线诊断给出 true。

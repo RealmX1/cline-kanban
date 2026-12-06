@@ -55,6 +55,11 @@ import {
 } from "../../../src/task-closure/task-closure-operation-store";
 import { assertTaskClosureRestorationWorktreeContainsOnlySnapshotDerivatives } from "../../../src/task-closure/task-closure-restoration-worktree-preservation-guard";
 import { reclaimRedundantUnverifiedTaskClosureCandidate } from "../../../src/task-closure/task-closure-unverified-candidate-reclamation";
+import {
+	readTaskClosureSourceWorktreeRemoval,
+	readTaskWorktreePhysicalIdentity,
+	recordTaskClosureSourceWorktreeRemoval,
+} from "../../../src/task-closure/task-worktree-removal-evidence";
 import { assertTaskWorktreeCleanupHasCurrentVerifiedArchive } from "../../../src/task-closure/task-worktree-verified-archive-cleanup-guard";
 import { deleteTaskWorktree, ensureTaskWorktreeIfDoesntExist } from "../../../src/workspace/task-worktree";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
@@ -166,6 +171,37 @@ describe("结案归档的实际恢复验证", () => {
 		expect(await reconcileTaskClosureCompletedSourceWorktreeRemoval(operation)).toBe(true);
 		expect(operation.progress.automaticRecovery).toMatchObject({ automaticAttemptCount: 3, pendingSideEffect: null });
 		expect(existsSync(operation.archiveManifest.archiveDirectory)).toBe(true);
+	});
+	it("真实删除回执绑定原目录代际，归档与旧完成记录自身不证明目录已被合法移除", async () => {
+		const { operation, sourcePath } = await createClosurePreservationFixture();
+		operation.archiveManifest = await captureAndVerifyTaskClosureArchive(operation);
+		operation.progress.phase = "closed_cleanup_pending";
+		await beginTaskClosureAutomaticSideEffect(operation, "remove_source_worktree");
+		const removedWorktree = await readTaskWorktreePhysicalIdentity(sourcePath);
+		const input = { operation, sourceWorktreePath: sourcePath, removedWorktree };
+		await expect(recordTaskClosureSourceWorktreeRemoval(input)).rejects.toThrow("原路径未消失");
+		expect(
+			await deleteTaskWorktree({
+				repoPath: operation.workspacePath,
+				taskId: operation.taskIdentity.taskId,
+			}),
+		).toMatchObject({ ok: true, removed: true });
+		const expected = { taskIdentity: operation.taskIdentity, removedWorktree };
+		expect(await readTaskClosureSourceWorktreeRemoval(expected)).toBeNull();
+		await recordTaskClosureSourceWorktreeRemoval(input);
+		await recordTaskClosureSourceWorktreeRemoval(input);
+		expect(await readTaskClosureSourceWorktreeRemoval(expected)).toMatchObject({
+			...operation.taskIdentity,
+			path: removedWorktree.realPath,
+			eventType: "archived",
+			evidenceSha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
+		});
+		expect(
+			await readTaskClosureSourceWorktreeRemoval({
+				...expected,
+				removedWorktree: { ...removedWorktree, inode: removedWorktree.inode + 1 },
+			}),
+		).toBeNull();
 	});
 	it("只有确因余量不足等待的请求在安全阈值恢复后补试，64 MiB 波动不能发放机会", async () => {
 		const { operation } = await createClosurePreservationFixture();

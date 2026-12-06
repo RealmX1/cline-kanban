@@ -1,6 +1,7 @@
 import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { taskCommandExecutionSpecificationSchema } from "../core/task-command-execution-contract";
+import { localDeploymentNativeProcessIdentitySchema } from "./local-deployment-process-identity";
 
 export const LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER = [
 	"candidate_preparation",
@@ -69,7 +70,11 @@ const localDeploymentExecutionManifestFieldsSchema = z.strictObject({
 		runtimeHost: nonemptyText,
 		runtimePort: z.number().int().min(1).max(65535),
 	}),
-	runtimeBefore: z.strictObject({ processId: z.number().int().positive(), processStartTimeText: nonemptyText }),
+	runtimeBefore: z.strictObject({
+		processId: z.number().int().positive(),
+		processStartTimeText: nonemptyText,
+		nativeIdentity: localDeploymentNativeProcessIdentitySchema.optional(),
+	}),
 	authorization: z.strictObject({ sourceReference: nonemptyText, userRequestQuote: nonemptyText }),
 	stages: z.array(localDeploymentStageCommandSchema).length(LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER.length),
 });
@@ -78,6 +83,7 @@ export const localDeploymentExecutionManifestSchema = z
 		localDeploymentExecutionManifestFieldsSchema,
 		localDeploymentExecutionManifestFieldsSchema.extend({
 			schemaVersion: z.literal(2),
+			previousDeploymentId: z.uuid().nullable().optional(),
 			runtimeBefore: localDeploymentExecutionManifestFieldsSchema.shape.runtimeBefore.nullable(),
 			runtimeStartingState: z.enum(["verified_online", "verified_offline"]),
 			runtimeStartingStateEvidenceFilePath: absolutePath,
@@ -85,6 +91,17 @@ export const localDeploymentExecutionManifestSchema = z
 		}),
 	])
 	.superRefine((manifest, context) => {
+		if (
+			manifest.schemaVersion === 2 &&
+			manifest.previousDeploymentId !== undefined &&
+			(manifest.previousDeploymentId === null) !== (manifest.previousDeployedSourceCommit === null)
+		) {
+			context.addIssue({
+				code: "custom",
+				message: "已绑定的部署前驱必须同时包含执行身份和源提交",
+				path: ["previousDeploymentId"],
+			});
+		}
 		if (
 			manifest.schemaVersion === 2 &&
 			(manifest.runtimeStartingState === "verified_online") !== (manifest.runtimeBefore !== null)

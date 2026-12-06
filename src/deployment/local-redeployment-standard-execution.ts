@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, open, readdir, readFile, realpath, rename } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as waitForRuntimeReadiness } from "node:timers/promises";
+import { z } from "zod";
 import {
 	type AuthorizedUnretainableHandoverSession,
 	authorizedUnretainableHandoverSessionSchema,
@@ -28,6 +29,7 @@ import {
 	hostedSessionRuntimeAdoptionAcceptanceReceiptDirectory,
 	hostedSessionRuntimeAdoptionAcceptanceReceiptSchema,
 } from "../terminal/hosted-session-runtime-adoption-acceptance-receipt";
+import { readDeployMarker } from "./deploy-marker";
 import { inspectFilesystemLockProtocolTransitionPreflight } from "./filesystem-lock-protocol-transition-preflight";
 import {
 	fingerprintLocalDeploymentDistribution,
@@ -43,10 +45,26 @@ import {
 	localDeploymentCommandOriginalSchema,
 	localDeploymentExecutionManifestSchema,
 } from "./local-deployment-execution-contract";
+import {
+	localDeploymentNativeProcessIdentitySchema,
+	proveLocalDeploymentProcessChanged,
+	readLocalDeploymentNativeProcessIdentity,
+	resolveLocalDeploymentDarwinNativeProbe,
+} from "./local-deployment-process-identity";
 import { observeLocalDeploymentRecoveryEvidence } from "./local-deployment-recovery-evidence";
+import { assertRecordedDeploymentRuntimeGeneration } from "./local-deployment-registration-runtime";
 import { readLocalDeploymentTargetStageRecoveryBudget } from "./local-deployment-target-stage-recovery-budget";
 import { registerLocalRedeploymentRebuildableArtifact } from "./local-redeployment-failed-attempt-artifact-cleanup";
 import { observeLocalRedeploymentBlockingFailureRecovery } from "./local-redeployment-failure-recovery-evidence";
+import {
+	captureLocalRedeploymentLivePaths,
+	compareLocalRedeploymentLivePaths,
+	type LocalRedeploymentLiveSessionBinding,
+	localRedeploymentLivePathInventorySchema,
+	readLocalRedeploymentPriorAffectedTaskBindings,
+	readLocalRedeploymentVerifiedPathRemovals,
+	resolveLocalRedeploymentAffectedTasks,
+} from "./local-redeployment-live-paths";
 import {
 	clearLocalRedeploymentFilesystemEvidenceRequests,
 	observeLocalRedeploymentFilesystemEvidence,
@@ -78,6 +96,29 @@ import {
 	captureLocalRedeploymentState,
 	queryLocalRedeploymentRuntime,
 } from "./local-redeployment-state-preservation";
+import {
+	assessLocalRedeploymentStorageCompatibility,
+	type LocalRedeploymentObservedWriterInventory,
+	type LocalRedeploymentStorageCompatibilityBinding,
+	localRedeploymentStorageAdmissionReceiptSchema,
+} from "./local-redeployment-storage-compatibility";
+import {
+	assertLocalRedeploymentFullValidationAllowsPublication,
+	smokeLocalRedeploymentPackagedRelease,
+	smokeLocalRedeploymentStagedCandidate,
+	verifyLocalRedeploymentLegacyRuntimeDependencies,
+	writeLocalRedeploymentBackgroundValidationIntent,
+	writeLocalRedeploymentValidationPlans,
+} from "./local-redeployment-validation";
+import {
+	acceptBoundVersionedRelease,
+	prepareBoundVersionedRelease,
+	publishBoundVersionedRelease,
+	readBoundVersionedRelease,
+	readVerifiedVersionedRuntime,
+	verifyBoundVersionedReleaseLauncher,
+	versionedReleaseStorageIdentity,
+} from "./local-redeployment-versioned-release";
 
 export class LocalRedeploymentQualityFailure extends Error {
 	override name = "LocalRedeploymentQualityFailure";
@@ -256,6 +297,40 @@ function readNativeHandoverOutcome(stdout: string): {
 }
 const candidateCheckout = (directory: string) => join(directory, "candidate-source-checkout");
 const frozenExecutor = (directory: string) => join(directory, "frozen-local-redeployment-executor.mjs");
+const usesBackgroundSourceValidation = (request: FrozenLocalRedeploymentRequest["request"]) =>
+	request.sourceValidationProfile === undefined
+		? request.versionedRelease !== undefined
+		: request.sourceValidationProfile === "fast_then_background";
+
+interface LocalRedeploymentRuntimeDiagnostic {
+	runtimeProcessId: number;
+	runtimeProcessStartTimeText: string;
+	runtimeLoadedEntrypointSha256?: string;
+	runtimeIdentity: { runtimeHomeDirectoryPath: string; runtimePort: number };
+}
+
+function matchesDeploymentRuntimeTarget(
+	report: LocalRedeploymentRuntimeDiagnostic,
+	target: FrozenLocalRedeploymentRequest["request"]["runtimeIdentity"],
+): boolean {
+	return (
+		report.runtimeIdentity.runtimeHomeDirectoryPath === target.runtimeHomeDirectoryPath &&
+		report.runtimeIdentity.runtimePort === target.runtimePort
+	);
+}
+
+async function readSingleDeploymentRuntimeListener(port: number): Promise<number | null> {
+	const binary = process.platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
+	try {
+		const { stdout } = await executeLocalRedeploymentFile(binary, ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], {
+			timeout: 3_000,
+		});
+		const listeners = [...new Set([...stdout.matchAll(/^p([1-9]\d*)$/gmu)].map((item) => Number(item[1])))];
+		return listeners.length === 1 ? listeners[0] : null;
+	} catch {
+		return null;
+	}
+}
 
 export async function observeLocalRedeploymentRuntimeBaseline(
 	frozen: FrozenLocalRedeploymentRequest,
@@ -263,16 +338,13 @@ export async function observeLocalRedeploymentRuntimeBaseline(
 ) {
 	const request = frozen.request;
 	try {
-		const report = (await queryLocalRedeploymentRuntime(request, "runtime.getAgentSessionPtyHostDiagnostics")) as {
-			runtimeProcessId: number;
-			runtimeProcessStartTimeText: string;
-			runtimeLoadedEntrypointSha256?: string;
-			runtimeIdentity: { runtimeHomeDirectoryPath: string; runtimePort: number };
-		};
-		if (
-			report.runtimeIdentity.runtimeHomeDirectoryPath !== request.runtimeIdentity.runtimeHomeDirectoryPath ||
-			report.runtimeIdentity.runtimePort !== request.runtimeIdentity.runtimePort
-		)
+		const readReport = () =>
+			queryLocalRedeploymentRuntime(
+				request,
+				"runtime.getAgentSessionPtyHostDiagnostics",
+			) as Promise<LocalRedeploymentRuntimeDiagnostic>;
+		const report = await readReport();
+		if (!matchesDeploymentRuntimeTarget(report, request.runtimeIdentity))
 			throw new Error("监听实例 home 或端口与冻结目标不匹配");
 		if (
 			expectedLoadedEntrypointSha256 !== undefined &&
@@ -283,17 +355,40 @@ export async function observeLocalRedeploymentRuntimeBaseline(
 				runtimeBefore: null,
 				reason: "监听实例已加载的入口与待登记候选不一致",
 			});
-		const current = await readProcessIdentity(report.runtimeProcessId);
+		const [current, nativeIdentity] = await Promise.all([
+			readProcessIdentity(report.runtimeProcessId),
+			readLocalDeploymentNativeProcessIdentity(report.runtimeProcessId),
+		]);
 		if (
 			!current ||
 			!normalizeStart(current.startAndCommand).startsWith(`${normalizeStart(report.runtimeProcessStartTimeText)} `)
-		)
-			throw new Error("监听实例原生进程代际尚未核实");
+		) {
+			// 旧诊断包含启动时本地时区的 lstart。严格绑定监听者与两次原生代际，可在时区切换后继续验证。
+			if (
+				!nativeIdentity ||
+				(await readSingleDeploymentRuntimeListener(request.runtimeIdentity.runtimePort)) !== report.runtimeProcessId
+			)
+				throw new Error("监听实例原生进程代际尚未核实");
+			const repeated = await readReport();
+			const repeatedListener = await readSingleDeploymentRuntimeListener(request.runtimeIdentity.runtimePort);
+			const repeatedIdentity = await readLocalDeploymentNativeProcessIdentity(report.runtimeProcessId);
+			if (
+				!matchesDeploymentRuntimeTarget(repeated, request.runtimeIdentity) ||
+				repeated.runtimeProcessId !== report.runtimeProcessId ||
+				repeated.runtimeProcessStartTimeText !== report.runtimeProcessStartTimeText ||
+				repeated.runtimeLoadedEntrypointSha256 !== report.runtimeLoadedEntrypointSha256 ||
+				repeatedListener !== report.runtimeProcessId ||
+				repeatedIdentity?.systemBootIdentity !== nativeIdentity.systemBootIdentity ||
+				repeatedIdentity.nativeProcessGenerationIdentity !== nativeIdentity.nativeProcessGenerationIdentity
+			)
+				throw new Error("监听实例在旧诊断原生补证期间变化");
+		}
 		return localRedeploymentRuntimeBaselineSchema.parse({
 			state: "verified_online",
 			runtimeBefore: {
 				processId: report.runtimeProcessId,
 				processStartTimeText: report.runtimeProcessStartTimeText,
+				...(nativeIdentity ? { nativeIdentity } : {}),
 			},
 		});
 	} catch (error) {
@@ -365,6 +460,7 @@ async function observeLocalRedeploymentSessionContinuity(
 	let readinessCommandSucceeded = false;
 	const authorization = await readLocalRedeploymentSessionInterruptionAuthorization(directory, frozen);
 	try {
+		const darwinNativeProbe = await resolveLocalDeploymentDarwinNativeProbe();
 		output = (
 			await executeLocalRedeploymentFile(
 				request.deploymentNodeBinaryPath,
@@ -381,6 +477,7 @@ async function observeLocalRedeploymentSessionContinuity(
 					maxBuffer: 4_194_304,
 					env: {
 						...process.env,
+						KANBAN_DEPLOYMENT_DARWIN_NATIVE_PROBE: darwinNativeProbe ?? undefined,
 						KANBAN_RUNTIME_HOST: request.runtimeIdentity.runtimeHost,
 						KANBAN_RUNTIME_PORT: String(request.runtimeIdentity.runtimePort),
 					},
@@ -489,6 +586,8 @@ export async function runLocalRedeploymentStandardCommand(
 	let exitCode: number | null = null;
 	let candidateDistributionVerificationError: unknown;
 	try {
+		const darwinNativeProbe =
+			name === "current-runtime-readiness" ? await resolveLocalDeploymentDarwinNativeProbe() : null;
 		assertLocalRedeploymentNotRevoked(directory);
 		exitCode = await new Promise<number | null>((resolve, reject) => {
 			const child = spawn(command[0], command.slice(1), {
@@ -496,6 +595,7 @@ export async function runLocalRedeploymentStandardCommand(
 				stdio: ["ignore", stdout.fd, stderr.fd],
 				env: {
 					...process.env,
+					...(darwinNativeProbe ? { KANBAN_DEPLOYMENT_DARWIN_NATIVE_PROBE: darwinNativeProbe } : {}),
 					...(name === "start-bound-service-in-new-tmux-window"
 						? { KANBAN_OWNED_COMMAND_EXECUTION_NONCE: undefined }
 						: {}),
@@ -797,9 +897,55 @@ async function verifyLocalRedeploymentCandidateBuildCommandResults(
 	}
 }
 
+async function useExtendedLocalRedeploymentChecks(directory: string, frozen: FrozenLocalRedeploymentRequest) {
+	if (!usesBackgroundSourceValidation(frozen.request)) return false;
+	const path = join(directory, "source-validation-scope.json");
+	const scopeSchema = z.object({ requestSha256: z.string(), extended: z.boolean() });
+	const existing = await readLocalRedeploymentJson(path);
+	if (existing) {
+		const scope = scopeSchema.parse(existing);
+		if (scope.requestSha256 !== frozen.requestSha256)
+			throw new LocalRedeploymentIdentityMismatch("快验覆盖与冻结请求不一致");
+		return scope.extended;
+	}
+	const previous = await readDeployMarker({ requireValid: true });
+	let extended = true;
+	if (previous && !frozen.request.versionedRelease) {
+		try {
+			const { stdout } = await executeLocalRedeploymentFile(
+				"git",
+				[
+					"--no-optional-locks",
+					"diff",
+					"--name-only",
+					"--no-renames",
+					"-z",
+					previous.deployedSourceCommit,
+					frozen.request.candidateSourceCommit,
+					"--",
+				],
+				{ cwd: candidateCheckout(directory), timeout: 5_000 },
+			);
+			extended = stdout
+				.split("\0")
+				.some((file) =>
+					/^(?:src\/(?:deployment|task-command-execution|task-closure|agent-session-pty-host|fs|state|terminal|server|trpc)\/|src\/commands\/deployment-|src\/core\/(?:api-contract|task-command-execution-contract|agent-session-pty-host-diagnostics-contract)\.|scripts\/(?:build\.|agent-session-pty-host|promote-staged-kanban-build-output)|\.codex\/skills\/cline-kanban-local-deploy\/|package(?:-lock)?\.json$)/u.test(
+						file,
+					),
+				);
+		} catch {
+			// 前驱源或改动范围读取失败时前移完整的发布和热交接相关检查。
+		}
+	}
+	await writeLocalRedeploymentJson(path, { requestSha256: frozen.requestSha256, extended });
+	return extended;
+}
+
 async function preparePrivateCandidate(directory: string, frozen: FrozenLocalRedeploymentRequest): Promise<void> {
 	const request = frozen.request;
 	const candidate = candidateCheckout(directory);
+	if (usesBackgroundSourceValidation(request) && !frozen.owner)
+		throw new LocalRedeploymentIdentityMismatch("延后完整验证必须先绑定可交接的任务会话");
 	await lockedFileSystem.withLock({ path: join(directory, "candidate-preparation-single-flight") }, async () => {
 		if (!existsSync(join(candidate, ".git"))) {
 			await runLocalRedeploymentStandardCommand(
@@ -852,32 +998,9 @@ async function preparePrivateCandidate(directory: string, frozen: FrozenLocalRed
 				node: request.deploymentNodeBinaryPath,
 			});
 		}
-		const plan = join(directory, "frozen-source-validation-plan.json");
-		await writeLocalRedeploymentJson(plan, {
-			schemaVersion: 1,
-			commands: [
-				{
-					name: "runtime-typecheck",
-					argv: [request.deploymentNodeBinaryPath, frozen.npmCliEntrypointPath, "run", "typecheck"],
-				},
-				{
-					name: "web-typecheck",
-					argv: [request.deploymentNodeBinaryPath, frozen.npmCliEntrypointPath, "run", "web:typecheck"],
-				},
-				{
-					name: "runtime-tests",
-					argv: [request.deploymentNodeBinaryPath, frozen.npmCliEntrypointPath, "run", "test"],
-					timeoutMs: 3_600_000,
-				},
-				{
-					name: "web-tests",
-					argv: [request.deploymentNodeBinaryPath, frozen.npmCliEntrypointPath, "run", "web:test"],
-				},
-				{
-					name: "source-lint",
-					argv: [request.deploymentNodeBinaryPath, frozen.npmCliEntrypointPath, "run", "lint"],
-				},
-			],
+		const { sourceValidationPlanPath } = await writeLocalRedeploymentValidationPlans(directory, frozen, {
+			fast: usesBackgroundSourceValidation(request),
+			extended: await useExtendedLocalRedeploymentChecks(directory, frozen),
 		});
 		await runLocalRedeploymentStandardCommand(
 			directory,
@@ -887,10 +1010,17 @@ async function preparePrivateCandidate(directory: string, frozen: FrozenLocalRed
 				request.deploymentNodeBinaryPath,
 				...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen)),
 				"--validation-plan",
-				plan,
+				sourceValidationPlanPath,
 			],
 			candidate,
 		);
+		if (usesBackgroundSourceValidation(request)) {
+			const validation = await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
+			if (validation.status === "quality_validation_failed")
+				throw new LocalRedeploymentQualityFailure(
+					`已有相同候选的完整验证失败证据 ${validation.evidencePath ?? ""}`,
+				);
+		}
 		const buildReceiptPath = join(directory, "candidate-build-receipt.json");
 		const buildReceipt = (await readLocalRedeploymentJson(
 			buildReceiptPath,
@@ -1035,15 +1165,15 @@ export async function initializeStandardLocalRedeployment(directory: string): Pr
 		throw Object.assign(new Error("实例起点身份仍未知，候选已保留，等待原生监听证据恢复"), {
 			verificationCheckKey: "native_listener_and_boot_identity",
 		});
-	const marker = (await readLocalRedeploymentJson(
-		join(frozen.request.runtimeIdentity.runtimeHomeDirectoryPath, "last-deployed-source-commit.json"),
-	)) as { deployedSourceCommit?: string } | null;
+	const marker = await readDeployMarker({ requireValid: true });
 	const candidateDistributionDirectoryPath = join(candidateCheckout(directory), "dist");
 	const {
 		serviceLaunch: _serviceLaunch,
 		sourceValidationEvidenceFilePaths: _sourceEvidence,
 		previousDeploymentExecution: _previousExecution,
 		nonPreservableSessionInterruptionAuthorization: _sessionInterruptionAuthorization,
+		versionedRelease: _versionedRelease,
+		sourceValidationProfile: _sourceValidationProfile,
 		...manifestFields
 	} = frozen.request;
 	const manifest = localDeploymentExecutionManifestSchema.parse({
@@ -1051,6 +1181,7 @@ export async function initializeStandardLocalRedeployment(directory: string): Pr
 		schemaVersion: 2,
 		sourceCheckoutPath: candidateCheckout(directory),
 		previousDeployedSourceCommit: marker?.deployedSourceCommit ?? null,
+		previousDeploymentId: marker?.deploymentId ?? null,
 		candidateDistributionDirectoryPath,
 		candidateDistributionSha256: (await fingerprintLocalDeploymentDistribution(candidateDistributionDirectoryPath))
 			.candidateDistributionSha256,
@@ -1429,9 +1560,120 @@ async function readVerifiedPredecessorBackupDirectories(
 	return verifiedDirectories;
 }
 
+type ObserveStorageWriters = (
+	binding: LocalRedeploymentStorageCompatibilityBinding,
+) => Promise<LocalRedeploymentObservedWriterInventory | null>;
+
+const compatiblePreservationReceiptFilename = "compatible-storage-preservation-receipt.json";
+const hostedVersionedPathSchema = z.object({
+	workspaceId: z.string(),
+	conversationSessionId: z.string(),
+	hostedSessionKind: z.enum(["task_agent_session", "shell_session"]),
+	runtimeSessionIncarnationId: z.string().nullable().optional(),
+	nativeConversationSessionId: z.string().nullable().optional(),
+});
+
+async function captureVersionedLivePaths(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	label: "before-publication" | "after-runtime-validation",
+	readiness: Record<string, unknown>,
+	previousInventory?: z.infer<typeof localRedeploymentLivePathInventorySchema>,
+) {
+	const hosted = hostedVersionedPathSchema.array().parse(readiness.validatedHostedSessions);
+	const liveSessions: LocalRedeploymentLiveSessionBinding[] = [];
+	for (const entry of hosted) {
+		if (entry.hostedSessionKind === "task_agent_session") {
+			if (!entry.runtimeSessionIncarnationId || !entry.nativeConversationSessionId)
+				throw new LocalRedeploymentIdentityMismatch("活任务会话缺少连续的原生与 Kanban 代际");
+			liveSessions.push({
+				kind: "task",
+				workspaceId: entry.workspaceId,
+				conversationSessionId: entry.conversationSessionId,
+				runtimeSessionIncarnationId: entry.runtimeSessionIncarnationId,
+				nativeConversationSessionId: entry.nativeConversationSessionId,
+			});
+		} else {
+			const sessions = await loadPersistedWorkspaceSessionsById(entry.workspaceId, { requireCompleteRead: true });
+			const summary = sessions[entry.conversationSessionId];
+			if (!summary?.workspacePath) throw new LocalRedeploymentIdentityMismatch("活 Shell 缺少持久工作路径归属");
+			liveSessions.push({
+				kind: "workspace_shell",
+				workspaceId: entry.workspaceId,
+				conversationSessionId: entry.conversationSessionId,
+				verifiedWorkspacePath: summary.workspacePath,
+			});
+		}
+	}
+	let affectedTasks: ReturnType<typeof readLocalRedeploymentPriorAffectedTaskBindings>;
+	if (previousInventory) affectedTasks = readLocalRedeploymentPriorAffectedTaskBindings(previousInventory);
+	else {
+		const affected = await resolveLocalRedeploymentAffectedTasks(
+			frozen.request,
+			frozen.request.versionedRelease?.affectedTasks ?? [],
+		);
+		await writeLocalRedeploymentJson(join(directory, "before-publication-affected-tasks.json"), {
+			...affected,
+			requestSha256: frozen.requestSha256,
+		});
+		affectedTasks = affected.bindings;
+	}
+	return captureLocalRedeploymentLivePaths({
+		request: frozen.request,
+		requestSha256: frozen.requestSha256,
+		directory,
+		label,
+		liveSessions,
+		affectedTasks,
+	});
+}
+
+async function assessVersionedPreservation(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	release: Awaited<ReturnType<typeof readBoundVersionedRelease>>,
+	observeStorageWriters: ObserveStorageWriters | undefined,
+) {
+	const config = frozen.request.versionedRelease;
+	if (!config || !observeStorageWriters)
+		throw new LocalRedeploymentIdentityMismatch("兼容快路径缺少覆盖全部写入口的现场证据采集");
+	const baseline = await observeLocalRedeploymentRuntimeBaseline(frozen, release.previous.entrypointSha256);
+	if (baseline.state !== "verified_online" || !baseline.runtimeBefore.nativeIdentity)
+		throw new LocalRedeploymentIdentityMismatch("无法核验前驱完整版本所运行的原生代际");
+	await readVerifiedVersionedRuntime(frozen, release.previous, baseline.runtimeBefore.processId);
+	const binding: LocalRedeploymentStorageCompatibilityBinding = {
+		target: frozen.request.runtimeIdentity,
+		previousRelease: versionedReleaseStorageIdentity(release.previous),
+		candidateRelease: versionedReleaseStorageIdentity(release.candidate),
+		runtimeGeneration: {
+			bootIdentity: baseline.runtimeBefore.nativeIdentity.systemBootIdentity,
+			processId: baseline.runtimeBefore.processId,
+			processGenerationIdentity: baseline.runtimeBefore.nativeIdentity.nativeProcessGenerationIdentity,
+		},
+	};
+	const admission = await assessLocalRedeploymentStorageCompatibility({
+		binding,
+		executionId: frozen.request.executionId,
+		requestSha256: frozen.requestSha256,
+		trustedEvidence: {
+			path: config.storageCompatibilityEvidenceFilePath,
+			sha256: config.storageCompatibilityEvidenceSha256,
+		},
+		observedWriterInventory: await observeStorageWriters(binding),
+	});
+	if (admission.kind !== "compatible")
+		throw new LocalRedeploymentIdentityMismatch(
+			admission.kind === "unknown" ? admission.reasons.join("；") : "检测到数据迁移，需要对应协议的受保护恢复路径",
+		);
+	const readiness = await requireLocalRedeploymentSessionContinuity(directory, frozen, baseline);
+	if (!readiness) throw new LocalRedeploymentIdentityMismatch("无法核验前驱活会话范围");
+	return { admission, readiness, baseline };
+}
+
 export async function executeStandardLocalRedeploymentStage(
 	directory: string,
 	stage: LocalDeploymentStage,
+	observeStorageWriters?: ObserveStorageWriters,
 ): Promise<void> {
 	const frozen = await readFrozenLocalRedeploymentRequest(directory);
 	await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
@@ -1446,7 +1688,13 @@ export async function executeStandardLocalRedeploymentStage(
 	assertLocalRedeploymentNotRevoked(directory);
 	const candidate = candidateCheckout(directory);
 	const node = request.deploymentNodeBinaryPath;
-	const cli = join(request.distributionDirectoryPath, "cli.js");
+	const versioned =
+		request.versionedRelease && stage !== "candidate_preparation"
+			? stage === "state_preservation"
+				? await prepareBoundVersionedRelease(directory, frozen, manifest)
+				: await readBoundVersionedRelease(directory, frozen, manifest)
+			: null;
+	const cli = join(versioned?.candidate.distributionDirectoryPath ?? request.distributionDirectoryPath, "cli.js");
 	const run = (name: string, command: string[], cwd = candidate) =>
 		runLocalRedeploymentStandardCommand(directory, frozen, name, command, cwd);
 	if (stage === "candidate_preparation") {
@@ -1455,8 +1703,33 @@ export async function executeStandardLocalRedeploymentStage(
 				.candidateDistributionSha256 !== manifest.candidateDistributionSha256
 		)
 			throw new Error("候选产物变化");
+		if (usesBackgroundSourceValidation(request) && !request.versionedRelease) {
+			await verifyLocalRedeploymentLegacyRuntimeDependencies(directory, frozen);
+			await smokeLocalRedeploymentStagedCandidate(directory, frozen, manifest.candidateDistributionSha256);
+		}
 	}
 	if (stage === "state_preservation") {
+		if (versioned) {
+			const { admission, readiness } = await assessVersionedPreservation(
+				directory,
+				frozen,
+				versioned,
+				observeStorageWriters,
+			);
+			await smokeLocalRedeploymentPackagedRelease(directory, versioned.candidate, {
+				requireBackgroundValidationSupport: usesBackgroundSourceValidation(request),
+			});
+			const livePaths = await captureVersionedLivePaths(directory, frozen, "before-publication", readiness);
+			if (livePaths.unresolved.length) throw new LocalRedeploymentIdentityMismatch("活路径归属待证，禁止发布");
+			await writeLocalRedeploymentJson(join(directory, "before-runtime-restart.json"), readiness);
+			await writeLocalRedeploymentJson(
+				join(directory, "runtime-config-before.json"),
+				await queryLocalRedeploymentRuntime(request, "runtime.getConfig"),
+			);
+			assertLocalRedeploymentNotRevoked(directory);
+			await writeLocalRedeploymentJson(join(directory, compatiblePreservationReceiptFilename), admission);
+			return;
+		}
 		await requireLocalRedeploymentSessionContinuity(
 			directory,
 			frozen,
@@ -1491,7 +1764,9 @@ export async function executeStandardLocalRedeploymentStage(
 				join(directory, "runtime-config-before.json"),
 				await queryLocalRedeploymentRuntime(request, "runtime.getConfig"),
 			);
-		await captureLocalRedeploymentState(request, directory, "before-publication", true);
+		await captureLocalRedeploymentState(request, directory, "before-publication", true, [], {
+			inspectUnboundWorktrees: !usesBackgroundSourceValidation(request),
+		});
 		const readiness = await requireLocalRedeploymentSessionContinuity(
 			directory,
 			frozen,
@@ -1504,6 +1779,54 @@ export async function executeStandardLocalRedeploymentStage(
 		]);
 	}
 	if (stage === "build_publication") {
+		if (manifest.previousDeploymentId !== undefined) {
+			const now = await readDeployMarker({ requireValid: true });
+			if (
+				(now?.deploymentId ?? null) !== manifest.previousDeploymentId ||
+				(now?.deployedSourceCommit ?? null) !== manifest.previousDeployedSourceCommit
+			)
+				throw new LocalRedeploymentIdentityMismatch("发布前驱登记已变化，旧授权无法覆盖当前目标");
+		}
+		if (usesBackgroundSourceValidation(request)) {
+			const validation = await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen);
+			if (validation.status === "quality_validation_failed")
+				throw new LocalRedeploymentQualityFailure(
+					`已有相同候选的完整验证失败证据 ${validation.evidencePath ?? ""}`,
+				);
+			await writeLocalRedeploymentBackgroundValidationIntent(
+				directory,
+				frozen,
+				manifest.candidateDistributionSha256,
+			);
+			if (!request.versionedRelease) await verifyLocalRedeploymentLegacyRuntimeDependencies(directory, frozen);
+		}
+		if (versioned) {
+			await assertTaskClosureStorageProtocolCompatibleWithDistribution(
+				versioned.candidate.distributionDirectoryPath,
+				request.runtimeIdentity.runtimeHomeDirectoryPath,
+			);
+			const preserved = localRedeploymentStorageAdmissionReceiptSchema.parse(
+				await readLocalRedeploymentJson(join(directory, compatiblePreservationReceiptFilename)),
+			);
+			const verifyPublicationAuthority = async () => {
+				const { admission } = await assessVersionedPreservation(
+					directory,
+					frozen,
+					versioned,
+					observeStorageWriters,
+				);
+				if (JSON.stringify(preserved) !== JSON.stringify(admission))
+					throw new LocalRedeploymentIdentityMismatch("兼容性保全后原生代际或写入者发生变化");
+				await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
+				assertLocalRedeploymentNotRevoked(directory);
+			};
+			await publishBoundVersionedRelease({
+				directory,
+				release: versioned,
+				assertMayWrite: verifyPublicationAuthority,
+			});
+			return;
+		}
 		await assertTaskClosureStorageProtocolCompatibleWithDistribution(
 			manifest.candidateDistributionDirectoryPath,
 			request.runtimeIdentity.runtimeHomeDirectoryPath,
@@ -1546,6 +1869,21 @@ export async function executeStandardLocalRedeploymentStage(
 		}
 		const current = await observeLocalRedeploymentRuntimeBaseline(frozen);
 		await requireLocalRedeploymentSessionContinuity(directory, frozen, current);
+		if (current.state === "verified_online") {
+			const diagnosis = (await queryLocalRedeploymentRuntime(
+				request,
+				"runtime.getAgentSessionPtyHostDiagnostics",
+			)) as {
+				runtimeProcessId?: number;
+				runtimeLoadedEntrypointPath?: string | null;
+				runtimeReleaseLauncherPath?: string | null;
+			};
+			if (
+				diagnosis.runtimeProcessId !== current.runtimeBefore.processId ||
+				(diagnosis.runtimeReleaseLauncherPath && diagnosis.runtimeLoadedEntrypointPath !== cli)
+			)
+				throw new LocalRedeploymentIdentityMismatch("当前监听者已选择版本化发布，旧入口不能写同一目标");
+		}
 		if (!existsSync(join(directory, "publication-runtime-baseline.json")))
 			await writeLocalRedeploymentJson(join(directory, "publication-runtime-baseline.json"), current);
 		if (needsCandidatePublication) {
@@ -1572,15 +1910,16 @@ export async function executeStandardLocalRedeploymentStage(
 	}
 	if (stage === "runtime_restart") {
 		await assertTaskClosureStorageProtocolCompatibleWithDistribution(
-			request.distributionDirectoryPath,
+			versioned?.candidate.distributionDirectoryPath ?? request.distributionDirectoryPath,
 			request.runtimeIdentity.runtimeHomeDirectoryPath,
 		);
 		let restartBaseline: typeof manifest.runtimeBefore = null;
-		await run(
-			"published-runtime-abi",
-			[node, join(request.sourceCheckoutPath, "scripts/verify-notification-archive-native-runtime.mjs")],
-			request.sourceCheckoutPath,
-		);
+		if (!versioned)
+			await run(
+				"published-runtime-abi",
+				[node, join(request.sourceCheckoutPath, "scripts/verify-notification-archive-native-runtime.mjs")],
+				request.sourceCheckoutPath,
+			);
 		const current = await observeLocalRedeploymentRuntimeBaseline(frozen);
 		if (current.state === "unknown") throw new Error("重启前监听归属未知");
 		if (current.state === "verified_online") {
@@ -1600,9 +1939,8 @@ export async function executeStandardLocalRedeploymentStage(
 			)
 				throw new Error("重启前 runtime 代际已变化，重新核验当前代际后接续");
 			if (
-				(current.runtimeBefore.processId === manifest.runtimeBefore?.processId &&
-					normalizeStart(current.runtimeBefore.processStartTimeText) ===
-						normalizeStart(manifest.runtimeBefore.processStartTimeText)) ||
+				(manifest.runtimeBefore &&
+					!proveLocalDeploymentProcessChanged(manifest.runtimeBefore, current.runtimeBefore)) ||
 				diagnostic.runtimeLoadedEntrypointSha256 !==
 					localRedeploymentSha256(await readFile(join(candidate, "dist/cli.js")))
 			) {
@@ -1660,7 +1998,8 @@ export async function executeStandardLocalRedeploymentStage(
 				if (authorizedOwner.status === "unconfirmed") {
 					throw new Error("发起会话位于不可保留清单，交接前无法核对原生身份，拒绝重启");
 				}
-				const handoverArguments = [node, cli, "runtime", "handover-restart"];
+				const handoverCli = versioned ? join(versioned.previous.distributionDirectoryPath, "cli.js") : cli;
+				const handoverArguments = [node, handoverCli, "runtime", "handover-restart"];
 				if (sendBoundInterruption) {
 					handoverArguments.push(
 						"--authorized-unretainable-session-handover",
@@ -1722,9 +2061,13 @@ export async function executeStandardLocalRedeploymentStage(
 		const after = await verifyCandidateRuntimeReadiness(directory, frozen);
 		if (
 			restartBaseline &&
-			after.runtimeProcessId === restartBaseline.processId &&
-			normalizeStart(String(after.runtimeProcessStartTimeText)) ===
-				normalizeStart(restartBaseline.processStartTimeText)
+			!(
+				typeof after.runtimeProcessId === "number" &&
+				proveLocalDeploymentProcessChanged(restartBaseline, {
+					processId: after.runtimeProcessId,
+					nativeIdentity: localDeploymentNativeProcessIdentitySchema.safeParse(after.runtimeNativeIdentity).data,
+				})
+			)
 		)
 			throw new Error("原 runtime 尚未交接，保留待证");
 		await preserveLocalRedeploymentRuntimeRestartAcceptance(directory, manifest, after);
@@ -1734,7 +2077,7 @@ export async function executeStandardLocalRedeploymentStage(
 		const runtimeFingerprint = localRedeploymentSha256(
 			JSON.stringify([
 				current.runtimeProcessId,
-				current.runtimeProcessStartTimeText,
+				current.runtimeNativeIdentity ?? current.runtimeProcessStartTimeText,
 				manifest.candidateDistributionSha256,
 			]),
 		);
@@ -1790,46 +2133,105 @@ export async function executeStandardLocalRedeploymentStage(
 				!!value && typeof value === "object" && "ok" in value && value.ok === true,
 		});
 		await validateHistoricalSessionAdoption(directory, frozen);
-		const afterInventory = await captureLocalRedeploymentState(request, directory, "after-runtime-validation", false);
-		const beforeInventory = (await readLocalRedeploymentJson(
-			join(directory, "before-publication/state-and-worktree-inventory.json"),
-		)) as typeof afterInventory | null;
-		if (!beforeInventory) throw new Error("缺少发布前状态保全清单");
-		const changedWorktrees = beforeInventory.worktrees.flatMap((before) => {
-			const after = afterInventory.worktrees.find((after) => after.path === before.path);
-			if ("missing" in before) return [];
-			if (!after || "missing" in after)
-				throw new LocalRedeploymentQualityFailure(`部署后工作树路径缺失，保留原始快照供核对：${before.path}`);
-			return before.headCommit === after.headCommit &&
-				before.statusSha256 === after.statusSha256 &&
-				before.diffSha256 === after.diffSha256 &&
-				before.stagedSha256 === after.stagedSha256 &&
-				JSON.stringify(before.files) === JSON.stringify(after.files)
-				? []
-				: [
-						{
-							path: before.path,
-							attribution:
-								before.path === request.sourceCheckoutPath
-									? "source_checkout_changes_require_comparison_with_preserved_content"
-									: "concurrent_changes_outside_deployment_working_file_write_set",
-							originalSnapshotPreserved: true,
-						},
-					];
-		});
-		await writeLocalRedeploymentJson(join(directory, "state-preservation-comparison.json"), {
-			changedWorktrees,
-			beforeInventoryFilePath: join(directory, "before-publication/state-and-worktree-inventory.json"),
-			afterInventoryFilePath: join(directory, "after-runtime-validation/state-and-worktree-inventory.json"),
-			mappingChanges: beforeInventory.mappings.filter(
-				(before) =>
-					JSON.stringify(before.cards) !==
-					JSON.stringify(afterInventory.mappings.find((after) => after.workspaceId === before.workspaceId)?.cards),
-			),
-			parallelChangesAreNotAutomaticallyAttributedToDeployment: true,
-		});
-		await writeLocalRedeploymentJson(join(directory, "runtime-validation-receipt.json"), {
+		if (versioned) {
+			const before = localRedeploymentLivePathInventorySchema.parse(
+				await readLocalRedeploymentJson(join(directory, "before-publication-live-paths.json")),
+			);
+			const after = await captureVersionedLivePaths(directory, frozen, "after-runtime-validation", current, before);
+			const authorizedRemovals = await readLocalRedeploymentVerifiedPathRemovals(request, before);
+			const comparison = await compareLocalRedeploymentLivePaths(before, after, authorizedRemovals);
+			await writeLocalRedeploymentJson(join(directory, "versioned-live-path-comparison.json"), comparison);
+			if (!comparison.ok) throw new LocalRedeploymentIdentityMismatch(comparison.unresolved.join("；"));
+			await acceptBoundVersionedRelease({
+				directory,
+				frozen,
+				release: versioned,
+				expectedProcessId: z.number().int().positive().parse(current.runtimeProcessId),
+				assertMayWrite: async () => {
+					await assertLocalRedeploymentOwnerStillEligible(directory, frozen);
+					assertLocalRedeploymentNotRevoked(directory);
+				},
+			});
+			await verifyBoundVersionedReleaseLauncher(frozen, true);
+		} else {
+			const beforeInventory = (await readLocalRedeploymentJson(
+				join(directory, "before-publication/state-and-worktree-inventory.json"),
+			)) as Awaited<ReturnType<typeof captureLocalRedeploymentState>> | null;
+			if (!beforeInventory) throw new Error("缺少发布前状态保全清单");
+			const afterInventory = await captureLocalRedeploymentState(
+				request,
+				directory,
+				"after-runtime-validation",
+				false,
+				beforeInventory.worktrees.filter((worktree) => !("missing" in worktree)).map(({ path }) => path),
+				{ inspectUnboundWorktrees: beforeInventory.inspectedUnboundWorktrees ?? true },
+			);
+			const changedWorktrees = beforeInventory.worktrees.flatMap((before) => {
+				const after = afterInventory.worktrees.find((after) => after.path === before.path);
+				if ("missing" in before) return [];
+				if (!after || "missing" in after)
+					throw new LocalRedeploymentQualityFailure(`部署后工作树路径缺失，保留原始快照供核对：${before.path}`);
+				return before.headCommit === after.headCommit &&
+					before.statusSha256 === after.statusSha256 &&
+					before.diffSha256 === after.diffSha256 &&
+					before.stagedSha256 === after.stagedSha256 &&
+					JSON.stringify(before.files) === JSON.stringify(after.files)
+					? []
+					: [
+							{
+								path: before.path,
+								attribution:
+									before.path === request.sourceCheckoutPath
+										? "source_checkout_changes_require_comparison_with_preserved_content"
+										: "concurrent_changes_outside_deployment_working_file_write_set",
+								originalSnapshotPreserved: true,
+							},
+						];
+			});
+			await writeLocalRedeploymentJson(join(directory, "state-preservation-comparison.json"), {
+				changedWorktrees,
+				beforeInventoryFilePath: join(directory, "before-publication/state-and-worktree-inventory.json"),
+				afterInventoryFilePath: join(directory, "after-runtime-validation/state-and-worktree-inventory.json"),
+				mappingChanges: beforeInventory.mappings.filter(
+					(before) =>
+						JSON.stringify(before.cards) !==
+						JSON.stringify(
+							afterInventory.mappings.find((after) => after.workspaceId === before.workspaceId)?.cards,
+						),
+				),
+				parallelChangesAreNotAutomaticallyAttributedToDeployment: true,
+			});
+		}
+		const baseline = await observeLocalRedeploymentRuntimeBaseline(
+			frozen,
+			z.string().parse(current.runtimeLoadedEntrypointSha256),
+		);
+		if (
+			baseline.state !== "verified_online" ||
+			baseline.runtimeBefore.processId !== current.runtimeProcessId ||
+			baseline.runtimeBefore.processStartTimeText !== current.runtimeProcessStartTimeText
+		)
+			throw new Error("运行验收期间监听进程代际已变化，须重新核验当前实例");
+		const validationReceiptPath = join(directory, "runtime-validation-receipt.json");
+		const priorValidationReceipt = await readLocalRedeploymentJson(validationReceiptPath);
+		if (priorValidationReceipt !== null) {
+			const digest = localRedeploymentSha256(JSON.stringify(priorValidationReceipt));
+			await writeLocalRedeploymentJson(
+				join(directory, "runtime-validation-generations", `${digest}.json`),
+				priorValidationReceipt,
+			);
+		}
+		await writeLocalRedeploymentJson(validationReceiptPath, {
 			requestSha256: frozen.requestSha256,
+			candidateDistributionSha256: manifest.candidateDistributionSha256,
+			verifiedAtEpochMs: Date.now(),
+			runtimeGeneration: {
+				...baseline.runtimeBefore,
+				entrypointSha256: current.runtimeLoadedEntrypointSha256,
+				...(versioned
+					? { entrypointPath: current.runtimeLoadedEntrypointPath, nodeBinaryPath: current.runtimeNodeBinaryPath }
+					: {}),
+			},
 			runtimeFingerprint,
 			historicalAcceptanceAndCurrentStateSeparated: true,
 		});
@@ -1839,6 +2241,20 @@ export async function executeStandardLocalRedeploymentStage(
 			throw Object.assign(new Error("等待核对当前候选与本次登记身份"), {
 				verificationCheckKey: "deployment-registration",
 			});
+		const marker = await readDeployMarker({ requireValid: manifest.previousDeploymentId !== undefined });
+		if (
+			manifest.previousDeploymentId !== undefined &&
+			(marker?.deploymentId ?? null) === manifest.previousDeploymentId &&
+			(marker?.deployedSourceCommit ?? null) === manifest.previousDeployedSourceCommit
+		) {
+			try {
+				await assertRecordedDeploymentRuntimeGeneration(directory, manifest);
+			} catch {
+				// 同一候选重启仅补当前代际的运行验收，历史交接接受原件和原登记身份继续保留。
+				await executeStandardLocalRedeploymentStage(directory, "runtime_validation", observeStorageWriters);
+				await assertRecordedDeploymentRuntimeGeneration(directory, manifest);
+			}
+		}
 		await run(
 			"record-deployment",
 			[node, cli, "deployment", "record", "--execution-directory", directory],
@@ -1956,6 +2372,7 @@ async function observeLocalRedeploymentRegistrationRecovery(directory: string, f
 					workspaceId: string;
 					deployedSourceCommit: string;
 					previousDeployedSourceCommit: string | null;
+					previousDeploymentMarkerIdObservedAtGroupCreation?: string | null;
 				}>;
 			} | null;
 			const sameExecutionGroup = state?.deploymentGroups.find(
@@ -1964,21 +2381,35 @@ async function observeLocalRedeploymentRegistrationRecovery(directory: string, f
 			const expectedGroup =
 				sameExecutionGroup?.workspaceId === manifest.workspaceId &&
 				sameExecutionGroup.deployedSourceCommit === manifest.candidateSourceCommit &&
-				sameExecutionGroup.previousDeployedSourceCommit === manifest.previousDeployedSourceCommit;
-			const hasPreviousMarker = (marker?.deployedSourceCommit ?? null) === manifest.previousDeployedSourceCommit;
-			const liveCandidateMatches =
-				!sameExecutionGroup && hasPreviousMarker
-					? (
-							await observeLocalRedeploymentRuntimeBaseline(
-								frozen,
-								localRedeploymentSha256(await readFile(join(candidateCheckout(directory), "dist/cli.js"))),
-							)
-						).state === "verified_online"
-					: null;
-			recoveryEvidenceReady = sameExecutionGroup ? expectedGroup : liveCandidateMatches === true;
+				sameExecutionGroup.previousDeployedSourceCommit === manifest.previousDeployedSourceCommit &&
+				(manifest.previousDeploymentId === undefined ||
+					sameExecutionGroup.previousDeploymentMarkerIdObservedAtGroupCreation === manifest.previousDeploymentId);
+			const hasPreviousMarker =
+				(marker?.deployedSourceCommit ?? null) === manifest.previousDeployedSourceCommit &&
+				(manifest.previousDeploymentId === undefined ||
+					(marker?.deploymentId ?? null) === manifest.previousDeploymentId);
+			const liveCandidate = hasPreviousMarker
+				? await observeLocalRedeploymentRuntimeBaseline(
+						frozen,
+						localRedeploymentSha256(await readFile(join(candidateCheckout(directory), "dist/cli.js"))),
+					)
+				: null;
+			const liveCandidateMatches = liveCandidate?.state === "verified_online";
+			recoveryEvidenceReady = sameExecutionGroup
+				? expectedGroup && (!hasPreviousMarker || liveCandidateMatches)
+				: liveCandidateMatches;
 			recoveryEvidence = {
 				runtimeValidationAccepted: true,
 				liveCandidateMatches,
+				verifiedRuntimeGeneration:
+					liveCandidate?.state === "verified_online"
+						? {
+								processId: liveCandidate.runtimeBefore.processId,
+								generation:
+									liveCandidate.runtimeBefore.nativeIdentity ??
+									liveCandidate.runtimeBefore.processStartTimeText,
+							}
+						: null,
 				markerIdentity: marker ? [marker.deploymentId, marker.deployedSourceCommit] : null,
 				sameExecutionRegistration: sameExecutionGroup ? (expectedGroup ? "accepted" : "conflicting") : "absent",
 				// 原登记可能已经启动，同一 ID 可在效果探测后补做一次。
@@ -2148,12 +2579,14 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		];
 		let output = "";
 		try {
+			const darwinNativeProbe = await resolveLocalDeploymentDarwinNativeProbe();
 			output = (
 				await executeLocalRedeploymentFile(frozen.request.deploymentNodeBinaryPath, command, {
 					timeout: 7_000,
 					maxBuffer: 1024 * 1024,
 					env: {
 						...process.env,
+						KANBAN_DEPLOYMENT_DARWIN_NATIVE_PROBE: darwinNativeProbe ?? undefined,
 						KANBAN_RUNTIME_HOST: frozen.request.runtimeIdentity.runtimeHost,
 						KANBAN_RUNTIME_PORT: String(frozen.request.runtimeIdentity.runtimePort),
 					},
@@ -2196,7 +2629,9 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 					? {
 							verifiedSessionReadinessRuntimeGeneration: {
 								processId: baseline.runtimeBefore.processId,
-								processStartTimeText: normalizeStart(baseline.runtimeBefore.processStartTimeText),
+								generation:
+									baseline.runtimeBefore.nativeIdentity ??
+									normalizeStart(baseline.runtimeBefore.processStartTimeText),
 							},
 						}
 					: {}),

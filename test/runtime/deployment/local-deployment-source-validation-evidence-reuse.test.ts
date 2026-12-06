@@ -135,6 +135,7 @@ function createValidationFixture() {
 	function run(
 		options: {
 			inspectOnly?: boolean;
+			isolateTestPtyLifetime?: boolean;
 			observeRecovery?: boolean;
 			plan?: boolean;
 			commit?: string;
@@ -156,6 +157,7 @@ function createValidationFixture() {
 			options.outputDirectory ?? output,
 			...(options.plan === false ? [] : ["--validation-plan", planPath]),
 			...(options.inspectOnly ? ["--inspect-only"] : []),
+			...(options.isolateTestPtyLifetime ? ["--isolate-test-pty-lifetime"] : []),
 			...(options.observeRecovery ? ["--observe-recovery-evidence"] : []),
 			...[...(options.evidenceFilePaths ?? sourceValidationEvidenceFilePaths)].flatMap((path) => [
 				"--source-validation-evidence-file-path",
@@ -463,6 +465,69 @@ function createValidationFixture() {
 }
 
 describe("local deploy 自动复用源码验证证据", () => {
+	it.each([0, 1, 126, 127, 143])("下一部署只复用同环境的完整后台检查结论，退出 %d", (exitCode) => {
+		const fixture = createValidationFixture();
+		const prior = fixture.repository.createLinkedWorktree({
+			worktreeDirectoryName: "candidate-source-checkout",
+			branchName: "previous-background-validation",
+		});
+		const previousOutput = join(dirname(prior.worktreePath), "full-runtime-validation");
+		writeJson(fixture.planPath, {
+			schemaVersion: 1,
+			commands: [
+				{
+					name: "runtime-tests",
+					argv: [
+						process.execPath,
+						"-e",
+						"const path = process.env.CLINE_KANBAN_TEST_PTY_LIFETIME_RECORDS_DIRECTORY; if (!path?.endsWith('/isolated-pty-lifetime')) process.exit(3); process.exit(process.env.REDEPLOYMENT_VALIDATION_FIXTURE_DRIFT ? 0 : Number(process.argv[1]));",
+						String(exitCode),
+					],
+				},
+			],
+		});
+		const original = fixture.run({
+			checkoutPath: prior.worktreePath,
+			outputDirectory: previousOutput,
+			isolateTestPtyLifetime: true,
+		});
+		expect(original.summary.status).toBe(
+			exitCode === 0 ? "passed" : exitCode === 1 ? "quality_validation_failed" : "machine_evidence_pending",
+		);
+		const statePath = join(previousOutput, "source-validation-execution-state.json");
+		const state = JSON.parse(readFileSync(statePath, "utf8"));
+		expect(state.attempts).toMatchObject([{ exitCode }]);
+		if (exitCode === 127) {
+			// 旧版曾把命令不可用写成 failed，保留真实退出原件重复检查。
+			state.attempts[0].status = "failed";
+			writeJson(statePath, state);
+			const sameExecution = fixture.run({
+				checkoutPath: prior.worktreePath,
+				outputDirectory: previousOutput,
+				inspectOnly: true,
+			});
+			expect(sameExecution.report().sourceValidationCheckResults[0].decision).toBe("missing_check");
+		}
+		const priorReport = join(previousOutput, "source-validation-evidence-reuse-report.json");
+		const inspection = fixture.run({ inspectOnly: true, evidenceFilePaths: [priorReport] });
+		expect(inspection.report().sourceValidationCheckResults[0].decision).toBe(
+			exitCode === 0 ? "reused_source_evidence" : exitCode === 1 ? "quality_validation_failed" : "missing_check",
+		);
+		const changedEnvironment = fixture.run({
+			inspectOnly: true,
+			evidenceFilePaths: [priorReport],
+			environment: { REDEPLOYMENT_VALIDATION_FIXTURE_DRIFT: "1" },
+		});
+		expect(changedEnvironment.report().sourceValidationCheckResults[0].decision).toBe("missing_check");
+		if (exitCode === 127) {
+			const fixed = fixture.run({
+				isolateTestPtyLifetime: true,
+				evidenceFilePaths: [priorReport],
+				environment: { REDEPLOYMENT_VALIDATION_FIXTURE_DRIFT: "1" },
+			});
+			expect(fixed.summary).toMatchObject({ status: "passed", executedMissingSourceValidationCheckCount: 1 });
+		}
+	});
 	it.each([
 		"same",
 		"inherited_check",

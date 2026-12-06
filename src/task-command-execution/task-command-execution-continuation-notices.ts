@@ -6,35 +6,63 @@ import {
 	taskCommandExecutionContinuationNoticeSchema,
 } from "../core/task-command-execution-contract";
 
+import { readOnlyTaskCommandExecutionRecoveryEvidenceObservation } from "./read-only-task-command-execution-recovery-evidence-observation";
+
 const continuationNoticeManifestSchema = z.object({
 	notices: z.array(taskCommandExecutionContinuationNoticeSchema),
+	backgroundPresentation: z.unknown().optional(),
 });
+const backgroundPresentationSchema = z.object({
+	materialSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+	notice: taskCommandExecutionContinuationNoticeSchema.optional(),
+});
+
+async function readContinuationNoticeManifest(record: TaskCommandExecutionRecord) {
+	if (!record.specification.continuationNoticesFile) return null;
+	try {
+		const manifest = continuationNoticeManifestSchema.parse(
+			JSON.parse(await readFile(record.specification.continuationNoticesFile, "utf8")),
+		);
+		const presentation = backgroundPresentationSchema.safeParse(manifest.backgroundPresentation);
+		const background =
+			!manifest.notices.length &&
+			record.specification.readOnlyRecoveryEvidenceObservationCommand &&
+			presentation.success &&
+			presentation.data.materialSha256 === record.specification.materialSha256
+				? presentation.data
+				: undefined;
+		return { notices: manifest.notices, background };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+}
+
+export async function hasBackgroundTaskCommandPresentation(record: TaskCommandExecutionRecord) {
+	return !!(await readContinuationNoticeManifest(record))?.background;
+}
 
 export async function readEligibleTaskCommandContinuationNotices(
 	record: TaskCommandExecutionRecord,
 	result: Record<string, unknown> | null,
 ): Promise<TaskCommandExecutionContinuationNotice[]> {
 	if (record.specification.continuationNoticesFile) {
-		try {
-			const manifest = continuationNoticeManifestSchema.parse(
-				JSON.parse(await readFile(record.specification.continuationNoticesFile, "utf8")),
-			);
-			if (new Set(manifest.notices.map((notice) => notice.noticeId)).size !== manifest.notices.length)
-				throw new Error("后台事件清单含重复 noticeId");
-			const currentNotice = taskCommandExecutionContinuationNoticeSchema.safeParse(result?.agentContinuationNotice);
-			return manifest.notices.filter(
-				(notice) =>
-					!notice.requiresCurrentResultNoticeMatch ||
-					(currentNotice.success &&
-						currentNotice.data.requiresCurrentResultNoticeMatch === true &&
-						currentNotice.data.noticeId === notice.noticeId &&
-						currentNotice.data.stage === notice.stage &&
-						currentNotice.data.text === notice.text),
-			);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-			throw error;
-		}
+		const manifest = await readContinuationNoticeManifest(record);
+		if (!manifest) return [];
+		// 发布通知只写入扩展区。旧版能读取该清单，但看不到新版的后台通知。
+		const notices = [...manifest.notices, ...(manifest.background?.notice ? [manifest.background.notice] : [])];
+		if (new Set(notices.map((notice) => notice.noticeId)).size !== notices.length)
+			throw new Error("后台事件清单含重复 noticeId");
+		const currentNotice = taskCommandExecutionContinuationNoticeSchema.safeParse(result?.agentContinuationNotice);
+		return notices.filter(
+			(notice) =>
+				!notice.requiresCurrentResultNoticeMatch ||
+				(currentNotice.success &&
+					currentNotice.data.requiresCurrentResultNoticeMatch === true &&
+					currentNotice.data.noticeId === notice.noticeId &&
+					currentNotice.data.stage === notice.stage &&
+					currentNotice.data.text === notice.text),
+		);
 	}
 	if (result?.agentContinuationNotice !== undefined)
 		return [taskCommandExecutionContinuationNoticeSchema.parse(result.agentContinuationNotice)];
@@ -68,6 +96,17 @@ export async function assertTaskCommandContinuationNoticeStillEligible(
 	if (!notice) throw new Error("原后台通知已从当前可投递清单撤下，可能已被消费或被新结果替换。");
 	if (delivery.text !== formatTaskCommandContinuationNotice(record, notice))
 		throw new Error("原后台通知的冻结正文与当前修订不一致。");
+	if ((await readContinuationNoticeManifest(record))?.background?.notice?.noticeId === notice.noticeId) {
+		// 资格检查取注册规格中已冻结的只读观察，不从通知文件接收可执行命令。
+		const command = record.specification.readOnlyRecoveryEvidenceObservationCommand;
+		if (!command) throw new Error("后台通知缺少已冻结的只读资格核验");
+		const evidence = await readOnlyTaskCommandExecutionRecoveryEvidenceObservation({
+			command,
+			workingDirectory: record.specification.workingDirectory,
+			signal: AbortSignal.timeout(5_000),
+		});
+		if (!/^[a-f0-9]{64}$/u.test(evidence)) throw new Error("后台通知的当前通知资格未证明");
+	}
 }
 
 export function formatTaskCommandContinuationNotice(

@@ -21,11 +21,11 @@ description: Project-local workflow for safely deploying this Cline Kanban runni
 2. 用实际服务 Node 调用已经打包的执行器。准备冻结请求、归属与工具；启动交给所属命令执行或既有独立 supervisor。
 
    ```sh
-   "$DEPLOYMENT_NODE" "$INSTALLED_DEPLOYMENT_EXECUTOR" prepare-redeployment \
+   "$DEPLOYMENT_NODE" "$INSTALLED_DEPLOYMENT_EXECUTOR" redeploy \
      --execution-directory "$EXECUTION_DIRECTORY" --request-file "$REQUEST_FILE"
-   "$DEPLOYMENT_NODE" "$INSTALLED_DEPLOYMENT_EXECUTOR" start-redeployment \
-     --execution-directory "$EXECUTION_DIRECTORY"
    ```
+
+   使用旧版已安装执行器时，仍使用 `prepare-redeployment` 和 `start-redeployment`。重复发起 `redeploy` 使用同一 UUID、目录、请求和工具。启动受理后使用现有监督者的结果交回。
 
 3. 用会话绑定的 Kanban CLI 读取同一执行。目录指向本轮已冻结、可跨重启读取的材料。
 
@@ -34,6 +34,9 @@ description: Project-local workflow for safely deploying this Cline Kanban runni
    ```
 
    从准备起可看本次候选及验证复用数。会话暂不可交接时，私有候选可继续验证和构建，状态保全等待门禁。可恢复缺口由 supervisor 按条件接续；同目录的 `start-redeployment` 复用原执行，显式取消使用 `cancel-redeployment`。历史执行继续读取其原件，并由其冻结工具接续。
+
+- 有可信所属会话的日常 `redeploy` 默认冻结 `fast_then_background`。前置通过类型检查、lint、Web、守卫核心测试，以及打包冒烟和实际依赖探针。`analyze` 的 `operationalProgress.backgroundValidation` 独立显示完整运行时回归；正常通过静默落盘，当前版本可处置的失败走所属结果。无可信所属会话时沿用完整前验；特殊候选可在请求显式指定 `sourceValidationProfile: "full_before_publication"`。
+- 日常保全权威运行状态、配置、数据库及发布相关的工作树，按注册项目、发起/来源路径、在办任务和活会话定向核验，历史工程归档原地保留。遇到已有配置、数据库或工作区写协议迁移时，继续通过相应的专用保全与恢复门禁。
 
 ## 处理结果
 

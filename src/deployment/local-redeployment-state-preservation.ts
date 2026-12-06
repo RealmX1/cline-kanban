@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import {
 	chmod,
 	cp,
@@ -15,8 +15,11 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import Database from "better-sqlite3";
+import { z } from "zod";
 import { getRuntimeFetch } from "../core/runtime-endpoint";
-import { isFilesystemKernelAtomicWriteTemporaryFilePath } from "../fs/locked-file-system";
+import { resolveSessionFacets } from "../core/session-activity";
+import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { isFilesystemKernelAtomicWriteTemporaryFilePath, lockedFileSystem } from "../fs/locked-file-system";
 import {
 	getWorkspaceStateSnapshotReadFingerprintById,
 	listWorkspaceIndexEntries,
@@ -29,6 +32,7 @@ import {
 	WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME,
 	WORKSPACE_STATE_SNAPSHOT_PROJECTION_FILENAMES,
 } from "../state/workspace-state-snapshot-storage";
+import { getTaskWorktreePath } from "../workspace/task-worktree";
 import { reuseLocalRedeploymentCheck } from "./local-redeployment-persistent-checks";
 import {
 	assertLocalRedeploymentNotRevoked,
@@ -38,6 +42,10 @@ import {
 	readLocalRedeploymentJson,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
+import {
+	type LocalRedeploymentStorageAdmissionReceipt,
+	localRedeploymentMigrationWriteSchema,
+} from "./local-redeployment-storage-compatibility";
 
 export async function queryLocalRedeploymentRuntime(
 	request: LocalRedeploymentRequest,
@@ -284,15 +292,31 @@ async function lockedWriteBuffer(path: string, value: Buffer): Promise<void> {
 	await writeLocalRedeploymentJson(`${path}.base64.json`, { encoding: "base64", content: value.toString("base64") });
 }
 
+// Deployment changes its published release, while handoff and replication packages stay in
+// their existing locations. An authoritative board or live session can still bind a worktree
+// inside one of these historical roots, so the inventory always honors those explicit paths.
+const historicalDeploymentArchiveDirectories = [
+	"cross-task-handoff-artifacts",
+	"task-cross-task-handoff-artifacts",
+	"engineering-workspace-replication",
+];
+
 export async function captureLocalRedeploymentState(
 	request: LocalRedeploymentRequest,
 	directory: string,
 	label: string,
 	preserveContents: boolean,
+	requiredWorktreePaths: readonly string[] = [],
+	{ inspectUnboundWorktrees = true }: { inspectUnboundWorktrees?: boolean } = {},
 ) {
 	const target = join(directory, label);
 	const projects = await listWorkspaceIndexEntries({ requireCompleteRead: true });
-	const worktrees = new Set<string>([request.sourceCheckoutPath, request.originatingTaskWorktreePath]);
+	const worktrees = new Set<string>();
+	const explicitlyBoundPaths = new Set([
+		request.sourceCheckoutPath,
+		request.originatingTaskWorktreePath,
+		...requiredWorktreePaths,
+	]);
 	const mappings = [];
 	for (const project of projects) {
 		assertLocalRedeploymentNotRevoked(directory);
@@ -317,11 +341,57 @@ export async function captureLocalRedeploymentState(
 				]),
 			),
 		});
+		const boundCards = state.board.columns.flatMap((column) => {
+			if (column.id === "in_progress" || column.id === "review" || column.id === "validation") return column.cards;
+			if (inspectUnboundWorktrees) return [];
+			return column.cards.filter((card) => {
+				const phase = card.taskClosureOperationProgress?.phase;
+				return phase && phase !== "completed" && phase !== "cancelled";
+			});
+		});
+		const boundTaskIds = new Set(boundCards.map((card) => card.id));
+		const boundMainSessionIds = new Set(boundCards.map(resolveMainTaskConversationSessionId));
+		for (const [sessionId, summary] of Object.entries(state.sessions)) {
+			const { liveness } = resolveSessionFacets(summary);
+			const scopedTaskId = summary.taskConversationSessionMetadata?.workspaceTaskId;
+			if (
+				summary.workspacePath &&
+				(liveness === "starting" ||
+					liveness === "live" ||
+					liveness === "retrying" ||
+					boundMainSessionIds.has(sessionId) ||
+					(scopedTaskId && boundTaskIds.has(scopedTaskId)))
+			)
+				explicitlyBoundPaths.add(summary.workspacePath);
+		}
+		if (!inspectUnboundWorktrees) {
+			for (const card of boundCards) {
+				const mainSessionId = resolveMainTaskConversationSessionId(card);
+				if (card.worktreeMode === "inplace" || state.sessions[mainSessionId]?.workspacePath) continue;
+				const worktreePath = getTaskWorktreePath(project.repoPath, card.id);
+				try {
+					await lstat(worktreePath);
+					explicitlyBoundPaths.add(worktreePath);
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				}
+			}
+		}
 		try {
-			const registered = (
-				await readOnlyWorktreeGit(project.repoPath, ["worktree", "list", "--porcelain", "-z"])
-			).toString("utf8");
-			for (const field of registered.split("\0")) if (field.startsWith("worktree ")) worktrees.add(field.slice(9));
+			if (inspectUnboundWorktrees) {
+				const registered = (
+					await readOnlyWorktreeGit(project.repoPath, ["worktree", "list", "--porcelain", "-z"])
+				).toString("utf8");
+				for (const field of registered.split("\0"))
+					if (field.startsWith("worktree ")) worktrees.add(field.slice(9));
+			} else {
+				const top = (await readOnlyWorktreeGit(project.repoPath, ["rev-parse", "--show-toplevel"]))
+					.toString("utf8")
+					.trim();
+				if (!top || (await realpath(top)) !== (await realpath(project.repoPath)))
+					throw new Error("注册项目的 Git 根已变化");
+			}
+			explicitlyBoundPaths.add(project.repoPath);
 		} catch (error) {
 			// 已删除的项目不等于部署丢失；仍保留其任务快照和不可读来源。
 			await writeLocalRedeploymentJson(join(target, "unavailable-projects", `${project.workspaceId}.json`), {
@@ -330,7 +400,27 @@ export async function captureLocalRedeploymentState(
 			});
 		}
 	}
+	for (const path of explicitlyBoundPaths) worktrees.add(path);
+	const canonicalExplicitPaths = new Set(
+		inspectUnboundWorktrees
+			? await Promise.all(
+					[...explicitlyBoundPaths].map(async (path) => {
+						try {
+							return await realpath(path);
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException).code === "ENOENT") return resolve(path);
+							throw error;
+						}
+					}),
+				)
+			: [],
+	);
+	const runtimeHome = await realpath(request.runtimeIdentity.runtimeHomeDirectoryPath);
+	const historicalRoots = inspectUnboundWorktrees
+		? historicalDeploymentArchiveDirectories.map((name) => join(runtimeHome, name))
+		: [];
 	const snapshots = [];
+	const preservedInPlaceArchiveWorktrees: string[] = [];
 	const preservedCanonicalWorktreePaths = new Set<string>();
 	for (const path of [...worktrees].sort()) {
 		assertLocalRedeploymentNotRevoked(directory);
@@ -338,15 +428,300 @@ export async function captureLocalRedeploymentState(
 			const canonicalWorktreePath = await realpath(path);
 			if (preservedCanonicalWorktreePaths.has(canonicalWorktreePath)) continue;
 			preservedCanonicalWorktreePaths.add(canonicalWorktreePath);
+			if (
+				!canonicalExplicitPaths.has(canonicalWorktreePath) &&
+				historicalRoots.some(
+					(root) => canonicalWorktreePath === root || canonicalWorktreePath.startsWith(`${root}${sep}`),
+				)
+			) {
+				preservedInPlaceArchiveWorktrees.push(canonicalWorktreePath);
+				continue;
+			}
 			snapshots.push(await preserveLocalRedeploymentWorktree(canonicalWorktreePath, target, preserveContents));
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 			snapshots.push({ path, missing: true });
 		}
 	}
-	const result = { mappings, worktrees: snapshots };
+	const result = {
+		mappings,
+		worktrees: snapshots,
+		preservedInPlaceArchiveWorktrees,
+		inspectedUnboundWorktrees: inspectUnboundWorktrees,
+	};
 	await writeLocalRedeploymentJson(join(target, "state-and-worktree-inventory.json"), result);
 	return result;
+}
+
+const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
+export const localRedeploymentMigrationPreservationReceiptSchema = z.strictObject({
+	schemaVersion: z.literal(1),
+	executionId: z.uuid(),
+	requestSha256: digestSchema,
+	compatibilityEvidenceSha256: digestSchema,
+	retiredWritersEvidenceSha256: digestSchema,
+	resources: z
+		.array(
+			z.strictObject({
+				write: localRedeploymentMigrationWriteSchema,
+				state: z.enum(["preserved", "verified_absent"]),
+				artifacts: z.array(
+					z.strictObject({
+						originalName: z.string(),
+						path: z.string(),
+						sha256: digestSchema,
+						mode: z.number().int(),
+					}),
+				),
+			}),
+		)
+		.min(1),
+});
+export type LocalRedeploymentMigrationPreservationReceipt = z.infer<
+	typeof localRedeploymentMigrationPreservationReceiptSchema
+>;
+
+async function requireUnaliasedMigrationPath(runtimeHome: string, relativePath: string): Promise<string> {
+	let current = runtimeHome;
+	const parts = relativePath.split("/");
+	for (const [index, part] of parts.entries()) {
+		current = join(current, part);
+		const metadata = await lstat(current).catch((error: unknown) => {
+			if (index === parts.length - 1 && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
+			throw error;
+		});
+		if (metadata?.isSymbolicLink() || (index < parts.length - 1 && !metadata?.isDirectory()))
+			throw new Error(`迁移保全路径不能沿链接或非目录前进：${relativePath}`);
+	}
+	return current;
+}
+
+async function writeScopedSnapshotFile(path: string, bytes: Buffer) {
+	const file = await open(path, "wx", 0o600);
+	try {
+		await file.writeFile(bytes);
+		await file.sync();
+	} finally {
+		await file.close();
+	}
+}
+
+async function fsyncScopedSnapshotPath(path: string) {
+	const file = await open(path, "r");
+	try {
+		await file.sync();
+	} finally {
+		await file.close();
+	}
+}
+
+async function hashScopedSnapshotFile(path: string) {
+	const hash = createHash("sha256");
+	const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		for await (const bytes of file.createReadStream({ autoClose: false })) hash.update(bytes);
+	} finally {
+		await file.close();
+	}
+	return hash.digest("hex");
+}
+
+async function copyLocalRedeploymentSqliteSnapshot(source: string, destination: string, reportProgress?: () => void) {
+	const database = new Database(source, { readonly: true, fileMustExist: true });
+	try {
+		let fewestRemainingPages = Infinity;
+		await database.backup(destination, {
+			progress: ({ remainingPages }) => {
+				if (remainingPages < fewestRemainingPages) {
+					fewestRemainingPages = remainingPages;
+					reportProgress?.();
+				}
+				return 100;
+			},
+		});
+	} finally {
+		database.close();
+	}
+	const preserved = new Database(destination, { readonly: true, fileMustExist: true });
+	try {
+		if (preserved.pragma("quick_check", { simple: true }) !== "ok")
+			throw new Error(`运行时数据库备份未通过 SQLite 一致性核验：${source}`);
+	} finally {
+		preserved.close();
+	}
+}
+
+async function assertScopedSnapshotArtifactsIntact(
+	directory: string,
+	receipt: LocalRedeploymentMigrationPreservationReceipt,
+) {
+	const backupRoot = join(await realpath(directory), "migration-state-preservation");
+	for (const { artifacts } of receipt.resources) {
+		for (const artifact of artifacts) {
+			const resolved = await realpath(artifact.path);
+			if (
+				resolved !== artifact.path ||
+				!resolved.startsWith(`${backupRoot}${sep}`) ||
+				!(await lstat(resolved)).isFile() ||
+				(await hashScopedSnapshotFile(resolved)) !== artifact.sha256
+			)
+				throw new Error(`迁移原件摘要或归属变化：${artifact.path}`);
+		}
+	}
+}
+
+// The caller validates a migration-specific native writer retirement proof before each callback
+// return. Snapshot creation never applies the migration or restores over newer state.
+interface ScopedMigrationPreservationInput {
+	request: LocalRedeploymentRequest;
+	requestSha256: string;
+	directory: string;
+	admission: Extract<LocalRedeploymentStorageAdmissionReceipt, { kind: "migration" }>;
+	verifyRetiredWriters: () => Promise<string>;
+}
+
+export async function preserveLocalRedeploymentMigrationWriteSet(
+	input: ScopedMigrationPreservationInput,
+): Promise<LocalRedeploymentMigrationPreservationReceipt> {
+	const directory = await realpath(input.directory);
+	const runtimeHome = await realpath(input.request.runtimeIdentity.runtimeHomeDirectoryPath);
+	if (directory === runtimeHome || directory.startsWith(`${runtimeHome}${sep}`))
+		throw new Error("迁移保全目录须独立于真实运行状态");
+	return lockedFileSystem.withLock({ path: join(directory, "migration-preservation-single-flight") }, () =>
+		captureLocalRedeploymentMigrationWriteSet(input, directory, runtimeHome),
+	);
+}
+
+async function captureLocalRedeploymentMigrationWriteSet(
+	input: ScopedMigrationPreservationInput,
+	directory: string,
+	runtimeHome: string,
+): Promise<LocalRedeploymentMigrationPreservationReceipt> {
+	const { request, admission } = input;
+	if (
+		admission.executionId !== request.executionId ||
+		admission.requestSha256 !== input.requestSha256 ||
+		admission.target.runtimeHomeDirectoryPath !== runtimeHome ||
+		admission.target.runtimeHost !== request.runtimeIdentity.runtimeHost ||
+		admission.target.runtimePort !== request.runtimeIdentity.runtimePort ||
+		admission.candidateRelease.sourceCommit !== request.candidateSourceCommit
+	)
+		throw new Error("迁移准入回执与当前冻结请求或目标不匹配");
+	assertLocalRedeploymentNotRevoked(directory);
+	const retiredWritersEvidenceSha256 = digestSchema.parse(await input.verifyRetiredWriters());
+	const receiptPath = join(directory, "migration-state-preservation-receipt.json");
+	const writeSet = admission.migrations
+		.flatMap((migration) => migration.writeSet)
+		.map((write) => localRedeploymentMigrationWriteSchema.parse(write));
+	const previousReceipt = await readLocalRedeploymentJson(receiptPath);
+	if (previousReceipt) {
+		const receipt = localRedeploymentMigrationPreservationReceiptSchema.parse(previousReceipt);
+		if (
+			receipt.executionId !== request.executionId ||
+			receipt.requestSha256 !== admission.requestSha256 ||
+			receipt.compatibilityEvidenceSha256 !== admission.compatibilityEvidenceSha256 ||
+			receipt.retiredWritersEvidenceSha256 !== retiredWritersEvidenceSha256 ||
+			JSON.stringify(receipt.resources.map((resource) => resource.write)) !== JSON.stringify(writeSet)
+		)
+			throw new Error("已有迁移保全回执与本次写入集合或退休写入者证据不一致");
+		await assertScopedSnapshotArtifactsIntact(directory, receipt);
+		if ((await input.verifyRetiredWriters()) !== retiredWritersEvidenceSha256)
+			throw new Error("迁移快照重验期间退休写入者证据变化");
+		assertLocalRedeploymentNotRevoked(directory);
+		return receipt;
+	}
+	const backupRoot = join(directory, "migration-state-preservation");
+	await mkdir(backupRoot, { recursive: true, mode: 0o700 });
+	if ((await realpath(backupRoot)) !== backupRoot) throw new Error("迁移保全根被链接重定向");
+	const attempt = join(backupRoot, randomUUID());
+	await mkdir(attempt, { mode: 0o700 });
+	const resources: LocalRedeploymentMigrationPreservationReceipt["resources"] = [];
+	const seen = new Set<string>();
+	for (const [index, write] of writeSet.entries()) {
+		assertLocalRedeploymentNotRevoked(directory);
+		const logicalPath = write.kind === "workspace_snapshot" ? `workspaces/${write.workspaceId}` : write.relativePath;
+		const logicalKey = logicalPath.normalize("NFD").toUpperCase().toLowerCase();
+		if (seen.has(logicalKey)) throw new Error(`迁移写入集合包含重复目标：${logicalPath}`);
+		seen.add(logicalKey);
+		const source = await requireUnaliasedMigrationPath(runtimeHome, logicalPath);
+		const snapshotDirectory = join(attempt, String(index));
+		const artifacts: LocalRedeploymentMigrationPreservationReceipt["resources"][number]["artifacts"] = [];
+		await mkdir(snapshotDirectory, { mode: 0o700 });
+		if (write.kind === "workspace_snapshot") {
+			const snapshot = await readRegisteredWorkspaceRawSnapshot(runtimeHome, write.workspaceId);
+			for (const { filename, bytes, mode } of snapshot.files) {
+				const path = join(snapshotDirectory, filename);
+				await writeScopedSnapshotFile(path, bytes);
+				artifacts.push({ originalName: filename, path, sha256: localRedeploymentSha256(bytes), mode });
+			}
+		} else {
+			if (
+				logicalKey.startsWith("filesystem-kernel-write-locks/") ||
+				/-(?:wal|shm)$/iu.test(logicalPath) ||
+				(logicalKey.startsWith("workspaces/") &&
+					[WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME, ...WORKSPACE_STATE_SNAPSHOT_PROJECTION_FILENAMES].some(
+						(name) => logicalKey.endsWith(`/${name}`),
+					)) ||
+				(write.kind === "file" && /\.(?:sqlite|sqlite3|db)$/iu.test(logicalPath))
+			)
+				throw new Error(`迁移目标须使用权威快照、SQLite 在线备份或专用锁协议门禁：${logicalPath}`);
+			const metadata = await lstat(source).catch((error: unknown) => {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw error;
+			});
+			if (metadata) {
+				if (!metadata.isFile()) throw new Error(`按写入范围仅可保全普通文件：${logicalPath}`);
+				const path = join(snapshotDirectory, basename(source));
+				let sha256: string;
+				if (write.kind === "sqlite") {
+					await copyLocalRedeploymentSqliteSnapshot(source, path);
+					await chmod(path, 0o600);
+					await fsyncScopedSnapshotPath(path);
+					sha256 = await hashScopedSnapshotFile(path);
+				} else {
+					const file = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+					try {
+						const opened = await file.stat();
+						if (!opened.isFile() || opened.dev !== metadata.dev || opened.ino !== metadata.ino)
+							throw new Error(`迁移源文件在读取前变化：${logicalPath}`);
+						const bytes = await file.readFile();
+						await writeScopedSnapshotFile(path, bytes);
+						sha256 = localRedeploymentSha256(bytes);
+						const current = await lstat(source);
+						if (
+							current.dev !== metadata.dev ||
+							current.ino !== metadata.ino ||
+							current.size !== metadata.size ||
+							current.mtimeMs !== metadata.mtimeMs ||
+							current.ctimeMs !== metadata.ctimeMs
+						)
+							throw new Error(`迁移源文件在保全期间变化：${logicalPath}`);
+					} finally {
+						await file.close();
+					}
+				}
+				artifacts.push({ originalName: basename(source), path, sha256, mode: metadata.mode & 0o7777 });
+			}
+		}
+		await fsyncScopedSnapshotPath(snapshotDirectory);
+		resources.push({ write, state: artifacts.length ? "preserved" : "verified_absent", artifacts });
+	}
+	await fsyncScopedSnapshotPath(attempt);
+	await fsyncScopedSnapshotPath(backupRoot);
+	const receipt = localRedeploymentMigrationPreservationReceiptSchema.parse({
+		schemaVersion: 1,
+		executionId: request.executionId,
+		requestSha256: admission.requestSha256,
+		compatibilityEvidenceSha256: admission.compatibilityEvidenceSha256,
+		retiredWritersEvidenceSha256,
+		resources,
+	});
+	await assertScopedSnapshotArtifactsIntact(directory, receipt);
+	if ((await input.verifyRetiredWriters()) !== retiredWritersEvidenceSha256)
+		throw new Error("迁移快照采集期间退休写入者证据变化");
+	assertLocalRedeploymentNotRevoked(directory);
+	await writeLocalRedeploymentJson(receiptPath, receipt);
+	return receipt;
 }
 
 export async function backupLocalRedeploymentRuntimeState(
@@ -367,8 +742,7 @@ export async function backupLocalRedeploymentRuntimeState(
 	const backupRoot = join(directory, "preserved-runtime-state");
 	const preservedInPlace = new Set([
 		"codex-configuration-writer-bindings-and-sync",
-		"cross-task-handoff-artifacts",
-		"task-cross-task-handoff-artifacts",
+		...historicalDeploymentArchiveDirectories,
 		"task-handoff-artifacts",
 		"task-validation-artifacts",
 		"task-implementation-evidence",
@@ -569,30 +943,9 @@ export async function backupLocalRedeploymentRuntimeState(
 			await chmod(destination, metadata.mode & 0o7777);
 		} else if (metadata.isFile() && /\.(?:sqlite|sqlite3|db)$/u.test(source)) {
 			await mkdir(dirname(destination), { recursive: true });
-			const database = new Database(source, { readonly: true, fileMustExist: true });
-			try {
-				let fewestRemainingPages = Infinity;
-				await database.backup(destination, {
-					progress: ({ remainingPages }) => {
-						if (remainingPages < fewestRemainingPages) {
-							fewestRemainingPages = remainingPages;
-							reportBackupProgress();
-						}
-						return 100;
-					},
-				});
-			} finally {
-				database.close();
-			}
+			await copyLocalRedeploymentSqliteSnapshot(source, destination, reportBackupProgress);
 			await chmod(destination, metadata.mode & 0o7777);
 			measurements.copiedBytes += (await lstat(destination)).size;
-			const preservedDatabase = new Database(destination, { readonly: true, fileMustExist: true });
-			try {
-				if (preservedDatabase.pragma("quick_check", { simple: true }) !== "ok")
-					throw new Error(`运行时数据库备份未通过 SQLite 一致性核验：${source}`);
-			} finally {
-				preservedDatabase.close();
-			}
 		} else {
 			await cp(source, destination, { dereference: false, verbatimSymlinks: true });
 			if (metadata.isFile()) measurements.copiedBytes += metadata.size;
@@ -937,7 +1290,17 @@ export async function backupLocalRedeploymentRuntimeState(
 			dereference: false,
 			verbatimSymlinks: true,
 		});
-		await writeLocalRedeploymentJson(join(directory, "previous-distribution-backup.json"), { previousBuild });
+		const previousEntrypointSha256 = await readFile(join(previousBuild, "cli.js")).then(
+			(bytes) => localRedeploymentSha256(bytes),
+			(error: NodeJS.ErrnoException) => {
+				if (error.code !== "ENOENT") throw error;
+				return null;
+			},
+		);
+		await writeLocalRedeploymentJson(join(directory, "previous-distribution-backup.json"), {
+			previousBuild,
+			previousEntrypointSha256,
+		});
 	}
 	if (failures.length) throw failures[0];
 	await writeLocalRedeploymentJson(join(directory, "runtime-state-backup-receipt.json"), {
