@@ -383,6 +383,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				nativeAgentResponseAcceptedUserInputEventId: observation.nativeAgentResponseAcceptedUserInputEventId,
 			});
 		},
+		onAntigravityPromptCacheReference: (observation, reference) => {
+			terminalManagersByWorkspaceId
+				.get(observation.workspaceId)
+				?.recordAntigravityPromptCacheReference(
+					observation.conversationSessionId,
+					observation.runtimeSessionIncarnationId,
+					reference,
+				);
+		},
 		onClaudeCodeUserInterruptionObserved: (observation, marker) => {
 			terminalManagersByWorkspaceId
 				.get(observation.workspaceId)

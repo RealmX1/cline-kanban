@@ -21,6 +21,7 @@ import type {
 } from "../core/api-contract";
 import {
 	CROSS_PROJECT_TASK_SWITCHER_DEFAULT_REMAINING_SECTION_ACTIVITY_HORIZON_MS,
+	isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection,
 	isTaskCardWithinCrossProjectTaskSwitcherActivityScope,
 } from "../core/cross-project-recently-active-task-switcher-section-assignment";
 import { collectCrossProjectTaskSwitcherEntriesFromBoard } from "../core/cross-project-task-switcher-entry-projection";
@@ -611,6 +612,9 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 			sessionFactsByTaskId = new Map(
 				await persistedTaskSessionFactsCacheForUnloadedProjects.loadTaskSessionFactsByTaskId(workspaceId, {
 					requireCompleteRead,
+					cacheWarmCards: board.columns
+						.filter((column) => isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection(column.id))
+						.flatMap((column) => column.cards),
 				}),
 			);
 		}

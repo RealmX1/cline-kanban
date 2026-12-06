@@ -402,7 +402,7 @@ export const compareRunningSectionEntriesByCurrentAgentTurnStartAscendingThenSta
 // 没回复的任务，缓存照样在流失。
 //
 // 资格按缓存所在位置分两类（见 CodingAgentPromptCacheRetentionScope）：
-//   - 服务端缓存（Claude / Cursor）：只要求 turnOwner !== "agent"。不要求「可通知的用户回合」——runtime
+//   - 服务端缓存（Claude / Cursor / Antigravity Neon）：只要求 turnOwner !== "agent"。不要求「可通知的用户回合」——runtime
 //     重启、会话被回收后 facet 变成 none，但服务端缓存照样热，用户此刻回复照样命中。
 //   - 同进程缓存（Codex / Kimi）：要求 agent 进程还活着，且起点不早于当前进程的启动时刻——恢复出来的
 //     新进程拿不到旧进程的缓存。
@@ -465,6 +465,14 @@ function resolveMainAgentConversationPromptCacheWarmthAnchor(
 	measuredLowerBound: CodingAgentPromptCacheRetentionMeasuredLowerBound,
 ): Omit<CrossProjectTaskSwitcherPromptCacheWarmthEstimate, "promptCacheExpectedExpiryAt"> | null {
 	const cacheReferenceObservation = resolveLastAgentConversationPromptCacheReferenceObservation(entry);
+	if (measuredLowerBound.promptCacheWarmthAnchorSignal === "completed_antigravity_native_planner_response") {
+		const modelId = cacheReferenceObservation?.antigravityNativeResponse?.modelId;
+		if (!modelId || !/^gemini-4-neon(?:-(?:low|medium|high|xhigh|max))?$/u.test(modelId)) return null;
+		return {
+			promptCacheWarmthAnchorAt: cacheReferenceObservation.observedAtMs,
+			promptCacheWarmthAnchorSource: "main_agent_conversation_request_processing_cache_reference_estimate",
+		};
+	}
 	if (
 		measuredLowerBound.promptCacheWarmthAnchorSignal === "main_agent_conversation_model_request_dispatch_hook_events"
 	) {

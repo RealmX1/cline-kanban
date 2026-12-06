@@ -22,6 +22,7 @@ import type {
 import { readNativeAgentConversationActivity } from "../agent-session-history/native-agent-conversation-activity-reader";
 import type { NativeAgentConversationTranscriptActivityObservation } from "../agent-session-history/native-agent-conversation-transcript-activity";
 import type {
+	RuntimeLastAgentConversationPromptCacheReferenceObservation,
 	RuntimeLastEffectiveAgentConversationActivityObservation,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
@@ -54,6 +55,10 @@ export type NativeAgentConversationAcceptedUserPromptObservation = NativeAgentCo
 		observedSubmissionId?: string;
 	};
 export interface CreateNativeAgentConversationActivityObserverOptions {
+	onAntigravityPromptCacheReference?: (
+		context: NativeAgentConversationActivityObservationContext,
+		reference: RuntimeLastAgentConversationPromptCacheReferenceObservation,
+	) => void;
 	// 首次建立转录基线时已在其中的本代真人输入：只作历史补证，不是接受边沿（见读取器同名字段）。
 	onAcceptedUserInputsAlreadyPresentWhenActivityBaselineWasEstablished?: (
 		observation: {
@@ -144,6 +149,8 @@ interface NativeConversationObservationState {
 	candidateExpiresAtMs: number | null;
 	lastCodexNativeConversationRewindSignalKey: string | null;
 	retryTimer: ReturnType<typeof setTimeout> | null;
+	antigravityBoundaryReadPending: boolean;
+	antigravityBoundaryReadTimer: ReturnType<typeof setTimeout> | null;
 	transcriptBacklogRetryTimer: ReturnType<typeof setTimeout> | null;
 	transcriptBacklogReadWindowExpiresAtMs: number | null;
 	codexFullMessageReadContinuation:
@@ -206,6 +213,7 @@ export function createNativeAgentConversationActivityObserver(
 		if (state.acceptanceReconciliationRetryTimer) clearTimeout(state.acceptanceReconciliationRetryTimer);
 		state.transcriptWatcher?.close();
 		if (state.retryTimer) clearTimeout(state.retryTimer);
+		if (state.antigravityBoundaryReadTimer) clearTimeout(state.antigravityBoundaryReadTimer);
 		if (state.transcriptBacklogRetryTimer) clearTimeout(state.transcriptBacklogRetryTimer);
 		if (state.codexFullMessageReadContinuationRetryTimer)
 			clearTimeout(state.codexFullMessageReadContinuationRetryTimer);
@@ -426,7 +434,15 @@ export function createNativeAgentConversationActivityObserver(
 		nativeReadinessOnly = false,
 	): Promise<void> {
 		if (state.inFlight) return state.inFlight;
-		if (!force && nowMs() - state.lastReadStartedAtMs < (options.cooldownMs ?? 250)) {
+		const remainingCooldownMs = (options.cooldownMs ?? 250) - (nowMs() - state.lastReadStartedAtMs);
+		if (!force && remainingCooldownMs > 0) {
+			if (state.antigravityBoundaryReadPending && !state.antigravityBoundaryReadTimer) {
+				state.antigravityBoundaryReadTimer = setTimeout(() => {
+					state.antigravityBoundaryReadTimer = null;
+					if (isCurrent(state)) void scheduleRead(state);
+				}, remainingCooldownMs);
+				state.antigravityBoundaryReadTimer.unref();
+			}
 			// 新触发即使落在冷却期，也必须在自己的固定窗口内得到补读。
 			scheduleCandidateRetry(state);
 			return Promise.resolve();
@@ -442,9 +458,14 @@ export function createNativeAgentConversationActivityObserver(
 			) {
 				state.inFlight = null;
 				resolveScheduledRead();
+				// 输入候选等过期了也要独立派发已登记的 Antigravity 交棒或退出补读。
+				if (state.antigravityBoundaryReadPending && isCurrent(state)) void scheduleRead(state);
 				return;
 			}
 			concurrentReadCount += 1;
+			state.antigravityBoundaryReadPending = false;
+			if (state.antigravityBoundaryReadTimer) clearTimeout(state.antigravityBoundaryReadTimer);
+			state.antigravityBoundaryReadTimer = null;
 			if (state.codexFullMessageReadContinuationRetryTimer)
 				clearTimeout(state.codexFullMessageReadContinuationRetryTimer);
 			state.codexFullMessageReadContinuationRetryTimer = null;
@@ -665,6 +686,11 @@ export function createNativeAgentConversationActivityObserver(
 						if (!isReadStillCurrent()) return;
 					}
 
+					if (result.antigravityPromptCacheReferenceObservation !== undefined && isReadStillCurrent())
+						options.onAntigravityPromptCacheReference?.(
+							context(state),
+							result.antigravityPromptCacheReferenceObservation,
+						);
 					for (const event of result.events) {
 						if (!isReadStillCurrent()) return;
 						const observation = { ...context(state), ...event };
@@ -795,6 +821,7 @@ export function createNativeAgentConversationActivityObserver(
 					state.inFlight = null;
 					resolveScheduledRead();
 					scheduleCandidateRetry(state);
+					if (state.antigravityBoundaryReadPending && isReadStillCurrent()) void scheduleRead(state);
 					if (state.acceptanceReconciliationRetryTimer) clearTimeout(state.acceptanceReconciliationRetryTimer);
 					state.acceptanceReconciliationRetryTimer = null;
 					scheduleAcceptanceReconciliation(state);
@@ -868,6 +895,8 @@ export function createNativeAgentConversationActivityObserver(
 			candidateExpiresAtMs: null,
 			lastCodexNativeConversationRewindSignalKey: null,
 			retryTimer: null,
+			antigravityBoundaryReadPending: false,
+			antigravityBoundaryReadTimer: null,
 			transcriptBacklogRetryTimer: null,
 			transcriptBacklogReadWindowExpiresAtMs: null,
 			codexFullMessageReadContinuation: null,
@@ -888,11 +917,24 @@ export function createNativeAgentConversationActivityObserver(
 	}
 	return {
 		observeTaskSessionSummary(workspaceId, summary, getCurrentSummary) {
+			const previous = states.get(`${workspaceId}::${summary.taskId}`)?.summary;
 			const state = stateFor(workspaceId, summary, getCurrentSummary);
 			if (state) {
-				if (summary.agentId === "antigravity" && resolveSessionFacets(summary).liveness !== "live") {
-					state.transcriptWatcher?.close();
-					state.transcriptWatcher = null;
+				if (summary.agentId === "antigravity") {
+					const facets = resolveSessionFacets(summary);
+					if (previous && observationIdentityKey(previous) === state.identityKey) {
+						const previousFacets = resolveSessionFacets(previous);
+						// 交棒或退出可能撞上在途读取或冷却；即使文件监听已关闭也要补读一次。
+						if (
+							(previousFacets.turnOwner === "agent" && facets.turnOwner !== "agent") ||
+							(previousFacets.liveness === "live" && facets.liveness !== "live")
+						)
+							state.antigravityBoundaryReadPending = true;
+					}
+					if (facets.liveness !== "live") {
+						state.transcriptWatcher?.close();
+						state.transcriptWatcher = null;
+					}
 				}
 				const rewindSignalKey = isCodexNativeConversationRewindSignal(summary.latestHookActivity ?? undefined)
 					? JSON.stringify([summary.lastHookAt, summary.latestHookActivity?.hookEventName])
