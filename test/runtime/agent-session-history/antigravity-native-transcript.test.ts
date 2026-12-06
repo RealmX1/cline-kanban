@@ -6,9 +6,11 @@ import {
 	alignEpochMsFloorToAntigravitySecondPrecision,
 	buildAntigravityNativeTranscriptPath,
 	isCanonicalAntigravityNativeTranscriptPath,
+	readAntigravityNativePromptCacheReference,
 	resolveVerifiedAntigravityNativeTranscriptPath,
 	unwrapAntigravityUserInputContent,
 } from "../../../src/agent-session-history/antigravity-native-transcript";
+import { readCompleteJsonLinesBackwards } from "../../../src/agent-session-history/bounded-agent-transcript-reader";
 import { readNativeAgentConversationActivity } from "../../../src/agent-session-history/native-agent-conversation-activity-reader";
 import { parseNativeAgentConversationTranscriptActivity } from "../../../src/agent-session-history/native-agent-conversation-transcript-activity";
 import {
@@ -260,7 +262,7 @@ describe("Antigravity 原生转录基础设施与按文档阅读", () => {
 			serializedRecord: JSON.stringify(plannerToolOnlyRecord),
 		});
 		expect(toolCallActivity?.activityKind).toBe("tool_activity");
-		expect(toolCallActivity?.nativeAgentResponsePromptCacheReferenceObservation?.observedAtMs).toBe(
+		expect(readAntigravityNativePromptCacheReference(plannerToolOnlyRecord, CONVERSATION_ID)?.observedAtMs).toBe(
 			Date.parse("2026-12-04T08:01:10.000Z"),
 		);
 
@@ -278,7 +280,7 @@ describe("Antigravity 原生转录基础设施与按文档阅读", () => {
 			serializedRecord: JSON.stringify(plannerReplyRecord),
 		});
 		expect(replyActivity?.activityKind).toBe("agent_output");
-		expect(replyActivity?.nativeAgentResponsePromptCacheReferenceObservation?.observedAtMs).toBe(
+		expect(readAntigravityNativePromptCacheReference(plannerReplyRecord, CONVERSATION_ID)?.observedAtMs).toBe(
 			Date.parse("2026-12-04T08:02:00.000Z"),
 		);
 
@@ -307,6 +309,110 @@ describe("Antigravity 原生转录基础设施与按文档阅读", () => {
 			observedAtMs: Date.parse("2026-12-04T08:02:00.000Z"),
 			evidenceKind: "persisted_agent_transcript",
 		});
+	});
+
+	it("缓存补读只采用长转录的连续尾窗，超长追加行之后还能读到新模型", async () => {
+		const home = createIsolatedHome();
+		const created_at = "2026-12-04T08:01:00Z";
+		const response = (step_index: number, model: string) => ({
+			step_index,
+			source: "MODEL",
+			type: "PLANNER_RESPONSE",
+			status: "DONE",
+			created_at,
+			model,
+		});
+		const output = (step_index: number, size: number) => ({
+			step_index,
+			source: "MODEL",
+			type: "GENERIC",
+			status: "DONE",
+			created_at,
+			content: "x".repeat(size * 1024),
+		});
+		const path = writeAntigravityTranscript(home, CONVERSATION_ID, [
+			response(0, "gemini-4-neon-high"),
+			output(1, 90),
+			response(2, "gemini-4-argon-high"),
+			output(3, 210),
+		]);
+		const input = { workspaceId: "ws-1", summary: makeSummary(), observedAtMs: Date.parse(created_at) + 25_000 };
+		const baseline = await readNativeAgentConversationActivity({ ...input, cursor: null });
+		expect(baseline?.antigravityPromptCacheReferenceObservation?.antigravityNativeResponse?.modelId).toBe(
+			"gemini-4-argon-high",
+		);
+		expect(baseline?.cursor).not.toBeNull();
+		const largeResponse = { ...response(4, "gemini-4-neon-xhigh"), content: "x".repeat(300 * 1024) };
+		appendFileSync(path, `${JSON.stringify(largeResponse)}\n`);
+		const incremental = await readNativeAgentConversationActivity({ ...input, cursor: baseline?.cursor ?? null });
+		expect(incremental?.antigravityPromptCacheReferenceObservation?.antigravityNativeResponse).toMatchObject({
+			stepIndex: 4,
+			modelId: "gemini-4-neon-xhigh",
+		});
+		appendFileSync(
+			path,
+			`${JSON.stringify({ ...response(5, "gemini-4-argon-high"), content: "x".repeat(13 * 1024 * 1024) })}\n`,
+		);
+		const veryLargeResponse = await readNativeAgentConversationActivity({
+			...input,
+			cursor: incremental?.cursor ?? null,
+		});
+		expect(veryLargeResponse?.antigravityPromptCacheReferenceObservation?.antigravityNativeResponse?.modelId).toBe(
+			"gemini-4-argon-high",
+		);
+		appendFileSync(
+			path,
+			`${JSON.stringify(response(7, "gemini-4-argon-high"))}\n${JSON.stringify(response(6, "gemini-4-neon-high"))}\n`,
+		);
+		appendFileSync(
+			path,
+			`${JSON.stringify(output(8, 10 * 1024))}\n${JSON.stringify(response(6, "gemini-4-neon-high"))}\n`,
+		);
+		const restarted = await readNativeAgentConversationActivity({ ...input, cursor: null });
+		expect(restarted?.antigravityPromptCacheReferenceObservation?.antigravityNativeResponse).toMatchObject({
+			stepIndex: 7,
+			modelId: "gemini-4-argon-high",
+		});
+	});
+
+	it("反向读取辨认预算边缘的完整行、跨块行和未完成尾行", async () => {
+		const directory = createIsolatedHome();
+		const path = join(directory, "bounded.jsonl");
+		const prefix = '{"step_index":1,"content":"old"}';
+		const longLine = JSON.stringify({ step_index: 3, content: "长".repeat(256 * 1024) });
+		const tail = `\n{"step_index":2}\n${longLine}\n{"step_index":4}\n{"step_index":5`;
+		const contents = Buffer.from(prefix + tail);
+		writeFileSync(path, contents);
+		for (const maximumBytesToRead of [Buffer.byteLength(tail) + 4, Buffer.byteLength(tail) - 1]) {
+			const steps: number[] = [];
+			for await (const line of readCompleteJsonLinesBackwards(path, contents.length, { maximumBytesToRead })) {
+				const json =
+					typeof line === "string"
+						? line
+						: contents.toString("utf8", line.startByteOffset, line.endByteOffsetExclusive);
+				steps.push(JSON.parse(json).step_index);
+			}
+			expect(steps).toEqual([4, 3, 2]);
+		}
+	});
+
+	it("在半行中建立基线，写完后仍能读取最新模型", async () => {
+		const home = createIsolatedHome();
+		const created_at = "2026-12-04T08:02:00Z";
+		const record = { step_index: 0, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at };
+		const path = writeAntigravityTranscript(home, CONVERSATION_ID, [{ ...record, model: "gemini-4-neon-high" }]);
+		const next = `${JSON.stringify({ ...record, step_index: 1, model: "gemini-4-argon-high" })}\n`;
+		appendFileSync(path, next.slice(0, 40));
+		const input = { workspaceId: "ws-1", summary: makeSummary(), observedAtMs: Date.parse(created_at) + 25_000 };
+		const baseline = await readNativeAgentConversationActivity({ ...input, cursor: null });
+		expect(baseline?.antigravityPromptCacheReferenceObservation?.antigravityNativeResponse?.modelId).toBe(
+			"gemini-4-neon-high",
+		);
+		appendFileSync(path, next.slice(40));
+		const incremental = await readNativeAgentConversationActivity({ ...input, cursor: baseline?.cursor ?? null });
+		expect(incremental?.antigravityPromptCacheReferenceObservation?.antigravityNativeResponse?.modelId).toBe(
+			"gemini-4-argon-high",
+		);
 	});
 
 	it("支持按文档阅读稳定快照分页、存量 null 路径补全、追加不失效、篡改前缀与伪造路径拒绝", async () => {
@@ -552,9 +658,11 @@ describe("Antigravity 原生转录基础设施与按文档阅读", () => {
 		});
 		expect(incremental?.events.map((event) => event.activityKind)).toEqual(["accepted_user_input", "agent_output"]);
 		expect(incremental?.events[0]?.submittedPromptText).toBe("请开始实现");
-		expect(incremental?.events[1]?.nativeAgentResponsePromptCacheReferenceObservation?.observedAtMs).toBe(
-			Date.parse("2026-12-04T08:00:25.000Z"),
-		);
+		expect(incremental?.antigravityPromptCacheReferenceObservation).toEqual({
+			observedAtMs: Date.parse("2026-12-04T08:00:25.000Z"),
+			evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate",
+			antigravityNativeResponse: { nativeSessionId: CONVERSATION_ID, stepIndex: 3, modelId: null },
+		});
 	});
 
 	it("F01：整秒精度 created_at 与毫秒级 startedAt/baselineAtMs 落在同一秒时不漏检基线与增量输入", async () => {

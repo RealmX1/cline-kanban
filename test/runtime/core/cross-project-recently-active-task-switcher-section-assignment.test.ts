@@ -366,6 +366,57 @@ describe("isCrossProjectTaskSwitcherEntryRunning", () => {
 describe("estimateMainAgentConversationPromptCacheWarmthForTaskOutsideAgentTurn", () => {
 	const estimate = estimateMainAgentConversationPromptCacheWarmthForTaskOutsideAgentTurn;
 
+	it.each(["gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-max"])(
+		"Antigravity %s 按原响应时间跨进程留区，恰好 120 分钟后回到 Recent",
+		(modelId) => {
+			const referenceAt = NOW_MS - 120 * MINUTE_MS;
+			const entry = makeEntry("neon", {
+				...USER_REVIEW_LIVE,
+				agentId: "antigravity",
+				agentProcessStartedAt: NOW_MS - MINUTE_MS,
+				lastOpenedByUserAt: NOW_MS - 1,
+				lastOutputAt: NOW_MS - 2,
+				agentResponseGenerationStopped: stoppedAt(NOW_MS - 3),
+				lastAgentConversationPromptCacheReferenceObservation: {
+					observedAtMs: referenceAt,
+					evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate",
+					antigravityNativeResponse: { nativeSessionId: "native", stepIndex: 42, modelId },
+				},
+			});
+			const justBeforeExpiry = assign([inProject("ws", entry)], { nowMs: NOW_MS - 1 });
+			expect(justBeforeExpiry.promptCacheWarmAwaitingUserEntries[0]?.promptCacheWarmthEstimate).toEqual({
+				promptCacheWarmthAnchorAt: referenceAt,
+				promptCacheWarmthAnchorSource: "main_agent_conversation_request_processing_cache_reference_estimate",
+				promptCacheExpectedExpiryAt: NOW_MS,
+			});
+			expect(estimate({ ...entry, ...USER_REVIEW_EXITED }, NOW_MS - 1)?.promptCacheExpectedExpiryAt).toBe(NOW_MS);
+			const atExpiry = assign([inProject("ws", entry)], { nowMs: NOW_MS });
+			expect(atExpiry.promptCacheWarmAwaitingUserEntries).toEqual([]);
+			expect(remainingTaskIds(atExpiry)).toEqual(["neon"]);
+		},
+	);
+
+	it.each([undefined, null, "gemini-4-argon-high", "gemini-4-neon-unrecognized"])(
+		"Antigravity 的最新模型为 %s 时按 Recent 分组",
+		(modelId) => {
+			const entry = makeEntry("agy", {
+				...USER_REVIEW_LIVE,
+				agentId: "antigravity",
+				lastOpenedByUserAt: NOW_MS - 1,
+				lastAgentConversationPromptCacheReferenceObservation: {
+					observedAtMs: NOW_MS - MINUTE_MS,
+					evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate",
+					...(modelId !== undefined
+						? { antigravityNativeResponse: { nativeSessionId: "native", stepIndex: 42, modelId } }
+						: {}),
+				},
+			});
+			const sections = assign([inProject("ws", entry)]);
+			expect(sections.promptCacheWarmAwaitingUserEntries).toEqual([]);
+			expect(remainingTaskIds(sections)).toEqual(["agy"]);
+		},
+	);
+
 	it("真实处理推导的请求时间保留专用估计来源，沿用 measured TTL 和同进程门", () => {
 		const reference = {
 			observedAtMs: NOW_MS - MINUTE_MS,

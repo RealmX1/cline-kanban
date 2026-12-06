@@ -171,9 +171,7 @@ export function parseNativeAgentConversationTranscriptActivity(input: {
 		...(queuedPrompt ? { acceptedNativeAgentTurnIsInProgress: true } : {}),
 		...(record.isCompactSummary !== true &&
 		message?.isCompactSummary !== true &&
-		(record.type === "assistant" ||
-			(record.type === "message" && message?.role === "assistant") ||
-			(source === "antigravity" && record.source === "MODEL" && record.type === "PLANNER_RESPONSE")) &&
+		(record.type === "assistant" || (record.type === "message" && message?.role === "assistant")) &&
 		(activityKind === "agent_output" || activityKind === "tool_activity")
 			? {
 					nativeAgentResponsePromptCacheReferenceObservation: {

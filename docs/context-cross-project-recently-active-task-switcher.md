@@ -42,15 +42,16 @@ _Avoid_: In Progress（那是 board 列名，列里允许停着已中断的任�
 agent 没在持有回合、且按 agent 的实测 TTL 估算**主对话** prompt cache 仍热的任务，按**失效时刻升序**排（最快失效的在最前）。**不看是否已读**：读过但没回复的任务，缓存照样在流失。估算在 `estimateMainAgentConversationPromptCacheWarmthForTaskOutsideAgentTurn`：
 - 计时起点 = 主对话最后一次向模型发请求的时刻：summary sidecar `lastMainAgentConversationModelRequestDispatchObservation`，由 hooks-api 在「harness 紧接着就会发请求」的 hook（未被恢复守卫拦下的 UserPromptSubmit、主对话的 PostToolUse / PostToolUseFailure，Gemini 的 BeforeAgent / AfterTool）上以 ingest 时刻记下（判据 `main-agent-conversation-model-request-dispatch-hook-event-classification.ts`）。子代理内的事件（hook stdin 带 `agent_id`，2026-10-03 用 Claude Code 2.1.288 实测确认只在子代理事件上出现）不记；用户回合里到来的工具事件（主 agent 已 Stop、后台子代理还在跑）不记，例外是工具调用自己引出的提问 / 计划审批 / 授权答完之后。
 - **绝不读 `agentResponseGenerationStopped`**：会话恢复（换 incarnation）也算一次停止边沿，起点会被刷成恢复时刻（2026-10-03 实测三个 Claude 任务显示「18 分钟前」，真实最后请求在 11~21 小时前）。
-- Cursor 没有回合类 hook，起点读最近一次实质输出（有恢复重播保护）。其余 agent 没有发请求观测时不进 Cache warm 区；对话推进观测只参与剩余区排序。
+- Cursor 没有回合类 hook，起点读最近一次实质输出（有恢复重播保护）。Antigravity 用转录中最新一条已完成的主对话 `PLANNER_RESPONSE` 的原始时间估算请求时刻，由 `step_index` 判定响应顺序。只有该响应的实际模型属于 Gemini 4 Neon 系列时才进入 Cache warm。首次读取会检查最多 24 MiB 的连续转录后缀，跨块记录仅流式提取模型、时间和归属字段。未加载项目只为符合阶段资格且未搁置的卡片补齐当前主会话，对同一转录的检查间隔至少 15 秒。切换原生会话会清除旧参考。
+- Neon 各推理档共用 120 分钟经验估算。原研究任务 `d5375` 的《Antigravity CLI / Gemini 4 Neon 主对话 Prompt Cache 留存时间实测》保存在恢复任务 `88027` 的工作树，文件为 `docs/antigravity-gemini-4-neon-prompt-cache-retention-measurements.md`。使用 `agy 1.5.20` 与 Neon High，同一原生会话跨进程续跑在两小时及以内严格命中 30/36，两小时档命中 2/3，三小时和四小时各 0/3。这个时限用于排序和提醒，实际命中取决于当次请求。
 - 列资格：只收 **In progress / Review** 列（`isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection`）。已移入 Validation 的任务即使缓存仍热也下放到剩余区，由剩余区的排序模式与时间窗决定显不显示（2026-10-04 用户反馈：移入 Validation / Done 就是不打算再接这一轮对话）；Done 也进入 Recent 的时间窗与筛选判定。Validation 里 agent 正在干活照样进 Running，置顶照样在 Pinned。
-- 资格按缓存所在位置分：服务端缓存（Claude / Cursor）只要求 `turnOwner !== "agent"`，runtime 重启、会话被回收后照样在区内；同进程缓存（Codex / Kimi）要求 `liveness === "live"` 且起点不早于当前进程的启动时刻，恢复出来的新进程不算。
+- 资格按缓存所在位置分：服务端缓存（Claude / Cursor / Antigravity Neon）只要求 `turnOwner !== "agent"`，runtime 重启或同一原生会话被回收后沿用原失效时刻；同进程缓存（Codex / Kimi）要求 `liveness === "live"` 且起点不早于当前进程的启动时刻，恢复出来的新进程不算。
 - 倒计时药丸的 tooltip 写明起点的绝对时间与来源。
 - **压缩**（2026-10-05 用户拍板 B′）：Claude / Codex / Kimi 的 `PostCompact` 经专用 hook 事件 `main_agent_conversation_context_compaction_completed` 推进起点（不复用 `activity`，故不推进对话推进、不进通知捕获；Codex 刻意不用 SessionStart(compact)，它要等到下一次请求前才触发）。
   - 自动压缩（agent 回合中，`trigger=auto`）：续写请求紧随其后，按普通发请求计。
   - 手动 `/compact`（用户回合）：任务**留在区内但不显示倒计时**，行上显示「Compacted」，tooltip 写明压缩时刻与「下一条回复要重写压缩后的上下文」。理由（ccflare 逐请求实测）：压缩请求只按 5 分钟档读了被替换前的旧前缀、写入为 0；压缩后下一条请求不论早晚都要重写 86k–103k，只有 system + 项目上下文层（34k–47k）还能命中。留区时长按该 agent 的 TTL 下界（`EXPERIMENT_NODE`：A 续期 / B 退出 / B′ 留区、以及留区时长）。下一次真实请求后恢复普通倒计时。
   - 「回复需重写约 N k」只在 harness 自己报了压缩后大小时显示（目前只有 Kimi 的 `estimatedTokenCount`，载荷拼写未经真机核对）。Claude / Codex 不报，按摘要长度或 transcript 内容估算与实测相差 3–10 倍，故不造数字。
-  - 残余：Cursor 没有 postCompact（它的起点读 TUI 实质输出，压缩时是否推进未验证）；子代理自己的自动压缩带 `agent_id`，不记；omp / Cline 没有压缩事件，也不在 TTL 表里。
+  - Cursor 用实质输出近似请求，压缩后的计时结果仍待实测。Antigravity 的倒计时沿用最近一次完成响应，`CHECKPOINT` 后首轮的缓存命中可能变化。子代理自动压缩按 `agent_id` 排除。omp / Cline 暂无适用的缓存时长估算。
 - 已知残余：会话恢复后到 idle_stall 之前（2026-10-04 实测 12 秒到约 80 秒）facet 是 agent 回合，这段时间任务显示在 Running 区（排在末尾，不扰动别的行）。部署重启自动续跑、点终端的重启按钮、从 Done 恢复都会触发。修法要动 Claude / Kimi / Codex 共用的 prompt-ready 状态机，另起任务。
 TTL 表在 `src/core/coding-agent-prompt-cache-retention-measured-ttl-lower-bounds.ts`（2026-10-02 本机实测下限，带 `EXPERIMENT_NODE`）。表里没有的 agent 不进这一区。
 _Avoid_: hot tasks, urgent

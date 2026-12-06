@@ -545,6 +545,147 @@ describe("Antigravity CLI 启动参数透传与带参数重启", () => {
 });
 
 describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () => {
+	it("缓存参考从转录补齐，模型切换与同秒响应按原生顺序合并，且只在同一原生会话的重启中保留", async () => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+		const request = {
+			taskId: "agy-cache-reference",
+			agentId: "antigravity" as const,
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		};
+		const getSummary = () => manager.getSummary(request.taskId);
+		const getReference = () => getSummary()?.lastAgentConversationPromptCacheReferenceObservation;
+		const observedAtMs = alignEpochMsFloorToAntigravitySecondPrecision(Date.now()) - 60_000;
+		const transcriptPath = buildAntigravityNativeTranscriptPath(home, SEED_CONVERSATION_ID);
+		if (!transcriptPath) throw new Error("expected canonical path");
+		mkdirSync(dirname(transcriptPath), { recursive: true });
+		const appendResponse = (stepIndex: number, model?: string, status = "DONE", timestamp = observedAtMs) => {
+			appendFileSync(
+				transcriptPath,
+				`${JSON.stringify({
+					step_index: stepIndex,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status,
+					created_at: new Date(timestamp).toISOString(),
+					model,
+					content: "原生响应",
+				})}\n`,
+			);
+		};
+		appendResponse(2, "gemini-4-neon-xhigh");
+		appendResponse(1, "gemini-4-neon-high");
+		appendResponse(3, "gemini-4-argon-high", "RUNNING");
+		const observer = createNativeAgentConversationActivityObserver({
+			cooldownMs: 0,
+			onAccepted: () => {
+				throw new Error("unexpected accepted input");
+			},
+			onAntigravityPromptCacheReference: (context, reference) =>
+				manager.recordAntigravityPromptCacheReference(
+					context.conversationSessionId,
+					context.runtimeSessionIncarnationId,
+					reference,
+				),
+		});
+		const observe = async () => {
+			const summary = getSummary();
+			if (!summary) throw new Error("expected task summary");
+			await observer.observeTaskSessionSummary("ws", summary, getSummary);
+		};
+		try {
+			await manager.startTaskSession(request);
+			const firstIncarnation = getSummary()?.runtimeSessionIncarnationId;
+			spawned[0].emitOutput(`\u001b]0;kanban-agy ${firstIncarnation} idle ${SEED_CONVERSATION_ID}\u0007`);
+			const previousActivity = getSummary()?.lastEffectiveAgentConversationActivityObservation;
+			await observe();
+			expect(getReference()?.observedAtMs).toBe(observedAtMs);
+			expect(getReference()?.antigravityNativeResponse).toEqual({
+				nativeSessionId: SEED_CONVERSATION_ID,
+				stepIndex: 2,
+				modelId: "gemini-4-neon-xhigh",
+			});
+			expect(getSummary()?.lastEffectiveAgentConversationActivityObservation).toEqual(previousActivity);
+
+			appendResponse(5);
+			await observe();
+			expect(getReference()?.antigravityNativeResponse).toMatchObject({ stepIndex: 5, modelId: null });
+			appendResponse(4, "gemini-4-neon-high");
+			await observe();
+			expect(getReference()?.antigravityNativeResponse).toMatchObject({ stepIndex: 5, modelId: null });
+			appendResponse(6, "gemini-4-argon-high", "DONE", observedAtMs - 1000);
+			await observe();
+			expect(getReference()?.antigravityNativeResponse).toMatchObject({
+				stepIndex: 6,
+				modelId: "gemini-4-argon-high",
+			});
+			appendResponse(7, "gemini-4-neon-high", "DONE", observedAtMs + 1000);
+			await observe();
+			const beforeRestart = getReference();
+			expect(beforeRestart?.observedAtMs).toBe(observedAtMs + 1000);
+			expect(beforeRestart?.antigravityNativeResponse?.modelId).toBe("gemini-4-neon-high");
+			for (let stepIndex = 8; stepIndex < 18; stepIndex++) {
+				const toolOutput = {
+					step_index: stepIndex,
+					source: "MODEL",
+					type: "GENERIC",
+					status: "DONE",
+					content: "x".repeat(1024 * 1024),
+					created_at: new Date(observedAtMs + 1000).toISOString(),
+				};
+				appendFileSync(transcriptPath, `${JSON.stringify(toolOutput)}\n`);
+			}
+			await observe();
+			expect(getReference()).toEqual(beforeRestart);
+
+			await manager.refreshTaskTerminal({
+				...request,
+				priorAgentConversationResumption: { resumptionCause: "user_requested_agent_session_restart" },
+			});
+			const secondIncarnation = getSummary()?.runtimeSessionIncarnationId;
+			expect(secondIncarnation).not.toBe(firstIncarnation);
+			expect(spawned[1].request.args).toContain(SEED_CONVERSATION_ID);
+			expect(getReference()).toEqual(beforeRestart);
+			spawned[1].emitOutput(`\u001b]0;kanban-agy ${secondIncarnation} idle ${SEED_CONVERSATION_ID}\u0007`);
+			spawned[1].emitOutput("\u001b[2Jterminal redraw");
+			await observe();
+			expect(getReference()).toEqual(beforeRestart);
+
+			await manager.refreshTaskTerminal({
+				...request,
+				additionalAgentStartupArgumentsForThisRestart: ["--conversation", SEED_CONVERSATION_ID],
+			});
+			const explicitRestartIncarnation = getSummary()?.runtimeSessionIncarnationId;
+			expect(explicitRestartIncarnation).not.toBe(secondIncarnation);
+			expect(getReference()).toEqual(beforeRestart);
+			spawned[2].emitOutput(`\u001b]0;kanban-agy ${explicitRestartIncarnation} idle ${SEED_CONVERSATION_ID}\u0007`);
+			if (!beforeRestart) throw new Error("expected old native reference");
+			const lastSummaryBeforeDuplicate = getSummary();
+			manager.recordAntigravityPromptCacheReference(
+				request.taskId,
+				explicitRestartIncarnation ?? null,
+				beforeRestart,
+			);
+			expect(getSummary()).toEqual(lastSummaryBeforeDuplicate);
+			spawned[2].emitOutput(`\u001b]0;kanban-agy ${explicitRestartIncarnation} idle -\u0007`);
+			expect(getReference()).toBeNull();
+			spawned[2].emitOutput(`\u001b]0;kanban-agy ${explicitRestartIncarnation} idle ${NEW_CONVERSATION_ID}\u0007`);
+			manager.recordAntigravityPromptCacheReference(
+				request.taskId,
+				explicitRestartIncarnation ?? null,
+				beforeRestart,
+			);
+			expect(getReference()).toBeNull();
+		} finally {
+			observer.dispose();
+		}
+	});
+
 	it("空框会话等待 idle - 才粘贴，并在 null -> <uuid> 切换后经基线或实时确认结算回执", async () => {
 		const home = createIsolatedHome();
 		const { spawned, spawner } = createFakePtyEnvironment();

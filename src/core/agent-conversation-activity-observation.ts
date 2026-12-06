@@ -167,6 +167,23 @@ export function resolveLastAgentConversationPromptCacheReferenceObservation(
 		: (summary.lastMainAgentConversationModelRequestDispatchObservation ?? null);
 }
 
+// agy 的 created_at 用于计时，step_index 用于同一原生会话内的响应排序（含同秒和宿主时钟回拨）。
+export function selectLatestAntigravityNativePromptCacheReference(
+	previous: RuntimeLastAgentConversationPromptCacheReferenceObservation | null,
+	incoming: RuntimeLastAgentConversationPromptCacheReferenceObservation,
+): RuntimeLastAgentConversationPromptCacheReferenceObservation | null {
+	const previousResponse = previous?.antigravityNativeResponse;
+	const incomingResponse = incoming.antigravityNativeResponse;
+	if (!incomingResponse) return previous;
+	if (
+		!previousResponse ||
+		previousResponse.nativeSessionId !== incomingResponse.nativeSessionId ||
+		incomingResponse.stepIndex > previousResponse.stepIndex
+	)
+		return incoming;
+	return previous;
+}
+
 export function recordEffectiveAgentConversationActivityPatch(
 	observation: RuntimeLastEffectiveAgentConversationActivityObservation,
 	promptCacheReferenceObservation?: RuntimeLastAgentConversationPromptCacheReferenceObservation | null,

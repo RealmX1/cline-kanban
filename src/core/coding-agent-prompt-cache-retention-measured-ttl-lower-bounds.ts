@@ -12,7 +12,7 @@ import type { RuntimeAgentId } from "./api-contract";
 // 没测过就不猜。
 
 export type CodingAgentPromptCacheRetentionScope =
-	// 缓存在服务端，按前缀命中：agent 进程退出后用 --resume 续会话照样命中（Claude Code、Cursor 实测）。
+	// 缓存在服务端，同一原生会话换进程续跑仍可命中（Claude Code、Cursor、Antigravity Neon 实测）。
 	| "provider_server_side_cache_survives_agent_process_restart"
 	// 换进程续会话会重新注入 developer / world_state 段，前缀失配，旧轮次全价重算（Codex、Kimi 实测）。
 	// 所以只有 agent 进程还活着（liveness === "live"）时，倒计时才有意义。
@@ -23,6 +23,8 @@ export type CodingAgentPromptCacheWarmthAnchorSignal =
 	// harness 有「紧接着就发请求」的 hook（UserPromptSubmit / PostToolUse …），读
 	// summary.lastMainAgentConversationModelRequestDispatchObservation。
 	| "main_agent_conversation_model_request_dispatch_hook_events"
+	// Antigravity 用完成的主模型响应原始时间近似请求时刻，所用模型也来自这一条响应。
+	| "completed_antigravity_native_planner_response"
 	// harness 没有回合类 hook（Cursor），退而读最近一次实质 TUI 输出（≈ 最后一次响应结束）。它有会话恢复
 	// 重播保护（suppressSubstantiveOutputUntilContinues），不会被恢复刷成 now。
 	| "last_substantive_agent_terminal_output_because_harness_has_no_turn_hooks";
@@ -62,5 +64,11 @@ export const CODING_AGENT_PROMPT_CACHE_RETENTION_MEASURED_LOWER_BOUND_BY_AGENT_I
 		promptCacheRetentionTtlLowerBoundMs: 20 * MINUTE_MS,
 		promptCacheRetentionScope: "provider_server_side_cache_survives_agent_process_restart",
 		promptCacheWarmthAnchorSignal: "last_substantive_agent_terminal_output_because_harness_has_no_turn_hooks",
+	},
+	// 实测任务 d5375（恢复任务 88027）：Neon High 跨进程 2h 仍有 2/3 命中，3h / 4h 各 0/3。
+	antigravity: {
+		promptCacheRetentionTtlLowerBoundMs: 120 * MINUTE_MS,
+		promptCacheRetentionScope: "provider_server_side_cache_survives_agent_process_restart",
+		promptCacheWarmthAnchorSignal: "completed_antigravity_native_planner_response",
 	},
 };
