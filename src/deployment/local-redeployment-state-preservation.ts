@@ -33,6 +33,12 @@ import {
 	WORKSPACE_STATE_SNAPSHOT_PROJECTION_FILENAMES,
 } from "../state/workspace-state-snapshot-storage";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
+import {
+	assertNoBoundMissingGitParentWorktreeWriter,
+	type BoundWorktreeGitParent,
+	preserveWorktreeWithMissingGitParent,
+	readMissingWorktreeGitParent,
+} from "./local-redeployment-missing-git-parent-worktree";
 import { reuseLocalRedeploymentCheck } from "./local-redeployment-persistent-checks";
 import {
 	assertLocalRedeploymentNotRevoked,
@@ -302,6 +308,82 @@ const historicalDeploymentArchiveDirectories = [
 	"native-agent-fork-prompt-cache-measurements",
 ];
 
+function readBoundGitParentWorktrees(
+	project: { workspaceId: string; repoPath: string },
+	state: PersistedWorkspaceStateById,
+) {
+	const bindings = new Map<string, BoundWorktreeGitParent>();
+	for (const column of state.board.columns) {
+		if (!["in_progress", "review", "validation"].includes(column.id)) continue;
+		for (const card of column.cards) {
+			if (card.worktreeMode === "inplace") continue;
+			const path = getTaskWorktreePath(project.repoPath, card.id);
+			const mainSession = state.sessions[resolveMainTaskConversationSessionId(card)];
+			if (mainSession?.workspacePath && mainSession.workspacePath !== path) continue;
+			bindings.set(path, {
+				repoPath: project.repoPath,
+				workspaceId: project.workspaceId,
+				recordedProcessIds: [
+					...new Set(
+						Object.values(state.sessions)
+							.filter((session) => session.workspacePath === path)
+							.flatMap(({ pid }) =>
+								typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? [pid] : [],
+							),
+					),
+				],
+			});
+		}
+	}
+	return bindings;
+}
+
+export async function observeBoundWorktreeWithMissingGitParent(
+	request: LocalRedeploymentRequest,
+	path: string,
+	repoPath: string,
+	allowRestoredGitIdentity = false,
+) {
+	const project = (await listWorkspaceIndexEntries({ requireCompleteRead: true })).find(
+		(project) => project.repoPath === repoPath,
+	);
+	if (!project) throw new Error(`缺失 Git 父仓的项目归属待证：${path}`);
+	const state = await loadPersistedWorkspaceStateById(project.workspaceId);
+	const binding = readBoundGitParentWorktrees(project, state).get(path);
+	if (!binding) throw new Error(`缺失 Git 父仓的工作树卡片归属待证：${path}`);
+	const assertNoWriter = () =>
+		assertNoBoundMissingGitParentWorktreeWriter(path, binding, request.runtimeIdentity, () =>
+			queryLocalRedeploymentRuntime(request, "runtime.getAgentSessionPtyHostDiagnostics"),
+		);
+	const parent = await readMissingWorktreeGitParent(path, repoPath);
+	const runtimeWriterEvidence = await assertNoWriter();
+	let restoredGitIdentity: string[] | null = null;
+	if (!parent && allowRestoredGitIdentity) {
+		const git = (
+			await readOnlyWorktreeGit(path, [
+				"rev-parse",
+				"--path-format=absolute",
+				"--show-toplevel",
+				"--git-common-dir",
+				"--git-dir",
+				"HEAD",
+			])
+		)
+			.toString("utf8")
+			.trimEnd()
+			.split("\n");
+		if (
+			git.length === 4 &&
+			git[0] === path &&
+			git[1] === join(repoPath, ".git") &&
+			dirname(git[2]) === join(git[1], "worktrees") &&
+			/^[a-f0-9]{40,64}$/u.test(git[3])
+		)
+			restoredGitIdentity = git;
+	}
+	return { parent, binding, assertNoWriter, runtimeWriterEvidence, restoredGitIdentity };
+}
+
 export async function captureLocalRedeploymentState(
 	request: LocalRedeploymentRequest,
 	directory: string,
@@ -313,6 +395,7 @@ export async function captureLocalRedeploymentState(
 	const target = join(directory, label);
 	const projects = await listWorkspaceIndexEntries({ requireCompleteRead: true });
 	const worktrees = new Set<string>();
+	const boundGitParents = new Map<string, BoundWorktreeGitParent>();
 	const explicitlyBoundPaths = new Set([
 		request.sourceCheckoutPath,
 		request.originatingTaskWorktreePath,
@@ -322,6 +405,15 @@ export async function captureLocalRedeploymentState(
 	for (const project of projects) {
 		assertLocalRedeploymentNotRevoked(directory);
 		const state = await readLocalRedeploymentWorkspaceState(request, target, project.workspaceId);
+		const projectPathMissing = await lstat(project.repoPath).then(
+			() => false,
+			(error: NodeJS.ErrnoException) => error.code === "ENOENT",
+		);
+		if (projectPathMissing)
+			for (const [path, binding] of readBoundGitParentWorktrees(project, state)) {
+				boundGitParents.set(path, binding);
+				explicitlyBoundPaths.add(path);
+			}
 		await writeLocalRedeploymentJson(
 			join(target, "consistent-workspace-states", `${project.workspaceId}.json`),
 			state,
@@ -425,23 +517,46 @@ export async function captureLocalRedeploymentState(
 	const preservedCanonicalWorktreePaths = new Set<string>();
 	for (const path of [...worktrees].sort()) {
 		assertLocalRedeploymentNotRevoked(directory);
-		try {
-			const canonicalWorktreePath = await realpath(path);
-			if (preservedCanonicalWorktreePaths.has(canonicalWorktreePath)) continue;
-			preservedCanonicalWorktreePaths.add(canonicalWorktreePath);
-			if (
-				!canonicalExplicitPaths.has(canonicalWorktreePath) &&
-				historicalRoots.some(
-					(root) => canonicalWorktreePath === root || canonicalWorktreePath.startsWith(`${root}${sep}`),
-				)
-			) {
-				preservedInPlaceArchiveWorktrees.push(canonicalWorktreePath);
-				continue;
-			}
-			snapshots.push(await preserveLocalRedeploymentWorktree(canonicalWorktreePath, target, preserveContents));
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		const canonicalWorktreePath = await realpath(path).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return null;
+			throw error;
+		});
+		if (!canonicalWorktreePath) {
 			snapshots.push({ path, missing: true });
+			continue;
+		}
+		if (preservedCanonicalWorktreePaths.has(canonicalWorktreePath)) continue;
+		preservedCanonicalWorktreePaths.add(canonicalWorktreePath);
+		if (
+			!canonicalExplicitPaths.has(canonicalWorktreePath) &&
+			historicalRoots.some(
+				(root) => canonicalWorktreePath === root || canonicalWorktreePath.startsWith(`${root}${sep}`),
+			)
+		) {
+			preservedInPlaceArchiveWorktrees.push(canonicalWorktreePath);
+			continue;
+		}
+		const gitParent = boundGitParents.get(path);
+		// 只有原项目整个路径消失时才尝试普通文件保全。可读 Git 工作树保持原检查。
+		if (
+			gitParent &&
+			path === canonicalWorktreePath &&
+			(await readMissingWorktreeGitParent(path, gitParent.repoPath))
+		) {
+			const snapshot = await preserveWorktreeWithMissingGitParent(
+				path,
+				gitParent.repoPath,
+				target,
+				preserveContents,
+				() => assertLocalRedeploymentNotRevoked(directory),
+				() =>
+					assertNoBoundMissingGitParentWorktreeWriter(path, gitParent, request.runtimeIdentity, () =>
+						queryLocalRedeploymentRuntime(request, "runtime.getAgentSessionPtyHostDiagnostics"),
+					),
+			);
+			snapshots.push(snapshot);
+		} else {
+			snapshots.push(await preserveLocalRedeploymentWorktree(canonicalWorktreePath, target, preserveContents));
 		}
 	}
 	const result = {

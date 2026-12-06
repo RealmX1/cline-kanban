@@ -63,6 +63,16 @@ async function createStandardStageFixture(
 	const directory = await realpath(temporary.path);
 	const source = join(directory, "source");
 	const candidate = join(directory, "candidate-source-checkout");
+	await mkdir(join(directory, "before-publication"));
+	await writeFile(
+		join(directory, "before-publication/state-and-worktree-inventory.json"),
+		JSON.stringify({
+			mappings: [],
+			worktrees: [],
+			preservedInPlaceArchiveWorktrees: [],
+			inspectedUnboundWorktrees: true,
+		}),
+	);
 	await mkdir(join(source, "scripts"), { recursive: true });
 	await mkdir(join(source, "dist"), { recursive: true });
 	await mkdir(join(candidate, "scripts"), { recursive: true });
