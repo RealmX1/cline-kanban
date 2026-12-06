@@ -549,7 +549,10 @@ export function createTaskCardActionApi(
 		taskCard: RuntimeBoardCard,
 		hints: Parameters<typeof buildTaskSessionStartRequestFromBoardCard>[1],
 		failureMessageFallback: string,
-		beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>,
+		beforeAgentProcessLaunch?: (
+			launchingSummary: RuntimeTaskSessionSummary,
+			launchContext?: { startupPromptTextAsHandedToAgent?: string },
+		) => Promise<void>,
 		backlogTaskStartReadinessOperationId?: string,
 		startAuthorization?: Parameters<RuntimeTrpcContext["runtimeApi"]["startTaskSession"]>[4],
 	): Promise<
@@ -558,15 +561,16 @@ export function createTaskCardActionApi(
 	> => {
 		try {
 			const request = buildTaskSessionStartRequestFromBoardCard(taskCard, hints);
-			const started = beforeAgentProcessLaunch
-				? await deps.runtimeApi.startTaskSession(
-						workspaceScope,
-						request,
-						beforeAgentProcessLaunch,
-						backlogTaskStartReadinessOperationId,
-						startAuthorization,
-					)
-				: await deps.runtimeApi.startTaskSession(workspaceScope, request);
+			const started =
+				beforeAgentProcessLaunch || backlogTaskStartReadinessOperationId || startAuthorization
+					? await deps.runtimeApi.startTaskSession(
+							workspaceScope,
+							request,
+							beforeAgentProcessLaunch,
+							backlogTaskStartReadinessOperationId,
+							startAuthorization,
+						)
+					: await deps.runtimeApi.startTaskSession(workspaceScope, request);
 			if (!started.ok || !started.summary) {
 				return {
 					ok: false,
@@ -1818,7 +1822,7 @@ export function createTaskCardActionApi(
 					{ agentTerminalGeometryForTaskSessionSpawn: input.agentTerminalGeometryForTaskSessionSpawn },
 					"Could not start task session.",
 					readinessOperation
-						? async (launchingSummary) => {
+						? async (launchingSummary, launchContext) => {
 								const latest = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
 									workspaceScope,
 									input.taskId,
@@ -1833,6 +1837,10 @@ export function createTaskCardActionApi(
 								readinessOperation.initialPromptSha256 = submittedPromptSha256(
 									buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? "",
 								);
+								const handedStartupPromptText = launchContext?.startupPromptTextAsHandedToAgent?.trim();
+								readinessOperation.handedInitialPromptSha256 = handedStartupPromptText
+									? submittedPromptSha256(handedStartupPromptText)
+									: null;
 								readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs = Date.now();
 								readinessOperation.agentProcessLaunchConfirmedAtEpochMs = undefined;
 								try {
@@ -2004,6 +2012,8 @@ export function createTaskCardActionApi(
 					"Could not resume task session.",
 					// 启动前（锁外、进程拉起之前）再核一次：等待期间用户可能刚点了 Stop。
 					assertMainSessionNotExplicitlyStopped,
+					undefined,
+					{ kind: "existing_session_resume", reason: "task_card_main_session_resume" },
 				);
 				if (!resumed.ok) {
 					const stoppedWhileLaunching = await assertMainSessionNotExplicitlyStopped().then(

@@ -1425,6 +1425,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		requestPlannedHandoverRestartPreservingHostedAgentSessions,
 		requestRuntimeStopTerminatingHostedAgentSessions,
 		queuedTaskPromptDeliveryDispatcher,
+		hasConfirmedTurnCompletion: (input) =>
+			recoverableHookReviewLifecycleEventDeliveries.hasConfirmedTurnCompletion(input),
 	});
 	// 单飞恢复扫描只处理已登记的会话操作；无需浏览器保持打开。
 	const reconcileConversationSessions = () => {
@@ -1537,16 +1539,22 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				if (!card) throw new Error("原任务已不存在");
 				const originatingSessionLaunchSettings =
 					summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings;
-				const restored = await runtimeApi.startTaskSession(scope, {
-					taskId: record.originatingConversationSessionId,
-					workspaceTaskId: record.taskId,
-					prompt: "",
-					baseRef: card.baseRef ?? "main",
-					codexReasoningEffortOverride: originatingSessionLaunchSettings
-						? originatingSessionLaunchSettings.codexReasoningEffortOverride
-						: card.codexReasoningEffortOverride,
-					priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
-				});
+				const restored = await runtimeApi.startTaskSession(
+					scope,
+					{
+						taskId: record.originatingConversationSessionId,
+						workspaceTaskId: record.taskId,
+						prompt: "",
+						baseRef: card.baseRef ?? "main",
+						codexReasoningEffortOverride: originatingSessionLaunchSettings
+							? originatingSessionLaunchSettings.codexReasoningEffortOverride
+							: card.codexReasoningEffortOverride,
+						priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
+					},
+					undefined,
+					undefined,
+					{ kind: "existing_session_resume", reason: "task_owned_command_result_delivery_wake" },
+				);
 				summary = restored.summary;
 				if (
 					!restored.ok ||

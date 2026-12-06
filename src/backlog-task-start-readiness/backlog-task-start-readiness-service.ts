@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
-import {
-	reconcileCodexPromptSubmissionAcceptance,
-	submittedPromptSha256,
-} from "../agent-session-history/codex-prompt-submission-acceptance-reconciliation";
+import { alignEpochMsFloorToAntigravitySecondPrecision } from "../agent-session-history/antigravity-native-transcript";
 import type {
 	RuntimeAgentConversationPromptSubmissionAcceptance,
 	RuntimeBoardCard,
@@ -32,6 +29,10 @@ import {
 	readTaskEditorCreationExplicitStopAtLaunchBoundary,
 } from "../task-editor-creation/task-editor-creation-submission-store";
 import type { RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
+import {
+	doesSubmittedPromptTextMatchInitialLaunchPrompt,
+	reconcileBacklogInitialLaunchReceiptForHarness,
+} from "./backlog-task-initial-launch-receipt-reconciliation";
 import {
 	assessBacklogTaskStartReadiness,
 	BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS,
@@ -686,7 +687,7 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 	const observed = sameGenerationSession ?? prepared;
 	const persistedLaunchReceiptVerification = prepared.agentConversationPromptSubmissionAcceptance?.verification;
 	const persistedOriginalGenerationEventId = persistedLaunchReceiptVerification?.requiredNativeEventId;
-	let differentGenerationLacksStart = false;
+	let differentGenerationLacksStart = record.laterGenerationWithoutStartObserved === true;
 	// 后续摘要会替换旧摘要。已知的第一条换代边界只允许收紧。
 	let exclusiveAcceptedBeforeMs = persistedLaunchReceiptVerification?.exclusiveAcceptedBeforeMs;
 	for (const candidate of knownSessions) {
@@ -700,6 +701,23 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 				? candidate.startedAt
 				: Math.min(exclusiveAcceptedBeforeMs, candidate.startedAt);
 	}
+	if (differentGenerationLacksStart && record.laterGenerationWithoutStartObserved !== true) {
+		record.laterGenerationWithoutStartObserved = true;
+		await writeBacklogTaskStartReadinessOperation(record).catch(() => undefined);
+	}
+	const effectiveLaunchTimestamp =
+		prepared.agentId === "antigravity"
+			? alignEpochMsFloorToAntigravitySecondPrecision(launchTimestamp)
+			: launchTimestamp;
+	const handedPromptSha256 = record.handedInitialPromptSha256 ?? null;
+	const matchesExpectedPromptHash = (candidateSha256: string | null | undefined): boolean =>
+		Boolean(
+			candidateSha256 &&
+				(candidateSha256 === promptSha256 ||
+					(handedPromptSha256 !== null && candidateSha256 === handedPromptSha256)),
+		);
+	const isTranscriptNativeEventIdEligibleForBacklogReceipt = (eventId: string): boolean =>
+		!eventId.startsWith("acp-prompt:") && !/^antigravity:[^:]+:steps:0$/u.test(eventId);
 	const originalGenerationEventId =
 		persistedOriginalGenerationEventId ??
 		[observed, prepared]
@@ -707,9 +725,13 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 			.find(
 				(candidate) =>
 					candidate?.runtimeSessionIncarnationId === generation &&
-					candidate.attemptedAtMs >= launchTimestamp &&
+					candidate.attemptedAtMs >= effectiveLaunchTimestamp &&
+					(candidate.submittedPromptSha256 != null
+						? matchesExpectedPromptHash(candidate.submittedPromptSha256)
+						: prepared.agentId === "codex") &&
 					typeof candidate.eventId === "string" &&
-					candidate.eventId.length > 0,
+					candidate.eventId.length > 0 &&
+					isTranscriptNativeEventIdEligibleForBacklogReceipt(candidate.eventId),
 			)?.eventId;
 	const launchReceiptCandidates = [
 		prepared.agentConversationPromptSubmissionAcceptance,
@@ -717,14 +739,14 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 	].filter(
 		(candidate): candidate is RuntimeAgentConversationPromptSubmissionAcceptance =>
 			candidate?.runtimeSessionIncarnationId === generation &&
-			candidate.attemptedAtMs >= launchTimestamp &&
-			candidate.submittedPromptSha256 === promptSha256,
+			candidate.attemptedAtMs >= effectiveLaunchTimestamp &&
+			matchesExpectedPromptHash(candidate.submittedPromptSha256),
 	);
 	if (
 		launchReceiptCandidates.some(
 			(candidate) =>
 				candidate.status === "accepted" &&
-				(candidate.confirmedAtMs ?? 0) >= launchTimestamp &&
+				(candidate.confirmedAtMs ?? 0) >= effectiveLaunchTimestamp &&
 				(!persistedOriginalGenerationEventId || candidate.eventId === persistedOriginalGenerationEventId),
 		)
 	)
@@ -739,60 +761,89 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 					entry.managedDelivery?.messageType === "session_startup" &&
 					entry.managedDelivery.targetRuntimeSessionIncarnationId === generation &&
 					entry.managedDelivery.terminalDeliveryReceipt?.status === "delivered_and_submit_confirmed" &&
-					submittedPromptSha256(entry.text, "preserve_internal_whitespace") === promptSha256,
+					doesSubmittedPromptTextMatchInitialLaunchPrompt(entry.text, promptSha256, handedPromptSha256),
 			)
 		)
 			return true;
 
-		const nativeIdentity =
+		const sameGenerationNativeIdentity =
 			observed.agentNativeConversationSessionIdentity ?? prepared.agentNativeConversationSessionIdentity;
+		const borrowedLaterGenerationNativeIdentity =
+			!sameGenerationNativeIdentity && !differentGenerationLacksStart && prepared.agentId
+				? knownSessions.find(
+						(candidate) =>
+							candidate.taskId === prepared.taskId &&
+							candidate.agentId === prepared.agentId &&
+							candidate.agentNativeConversationSessionIdentity?.sourceAgentId === prepared.agentId,
+					)?.agentNativeConversationSessionIdentity
+				: null;
+		const nativeIdentity = sameGenerationNativeIdentity ?? borrowedLaterGenerationNativeIdentity ?? null;
+		const nativeIdentityWasBorrowedFromLaterGeneration =
+			sameGenerationNativeIdentity == null && borrowedLaterGenerationNativeIdentity != null;
+		const laterGenerationStartedStrictlyAfterOriginalLaunch =
+			exclusiveAcceptedBeforeMs !== undefined &&
+			exclusiveAcceptedBeforeMs > Math.max(launchTimestamp, prepared.startedAt ?? -Infinity);
 		// 换代后若不知道新代次何时开始，共享转录里的同文记录无法归给原代次。
-		if (prepared.agentId === "codex" && nativeIdentity?.sourceAgentId === "codex" && !differentGenerationLacksStart) {
-			// 摘要可能没有正文摘要，或已被后续提交覆盖。沿原启动的代次、时刻和正文摘要只读核对。
-			const candidate = launchReceiptCandidates.find(
-				(candidate) =>
-					candidate.status !== "accepted" &&
-					(!candidate.nativeSessionId || candidate.nativeSessionId === nativeIdentity.nativeSessionId),
-			) ?? {
-				status: "pending" as const,
-				attemptedAtMs: launchTimestamp,
-				runtimeSessionIncarnationId: generation,
-				nativeSessionId: nativeIdentity.nativeSessionId,
-				submittedPromptSha256: promptSha256,
-			};
-			const observation = await reconcileCodexPromptSubmissionAcceptance({
-				summary: {
-					...prepared,
-					agentNativeConversationSessionIdentity: nativeIdentity,
-					agentConversationPromptSubmissionAcceptance: candidate,
-				},
-				observedAtMs: Date.now(),
-				maximumReadBytes: 256000,
+		if (prepared.agentId && nativeIdentity?.sourceAgentId === prepared.agentId && !differentGenerationLacksStart) {
+			const observation = await reconcileBacklogInitialLaunchReceiptForHarness(prepared.agentId, {
+				prepared,
+				nativeIdentity,
+				launchTimestamp,
+				generation,
+				promptSha256,
+				handedInitialPromptSha256: handedPromptSha256,
+				launchReceiptCandidates,
 				requiredNativeEventId: originalGenerationEventId,
 				exclusiveAcceptedBeforeMs,
+				maximumReadBytes: 256_000,
+				observedAtMs: Date.now(),
 			});
-			if (observation) {
+			const canPersistBorrowedObservation =
+				!nativeIdentityWasBorrowedFromLaterGeneration ||
+				Boolean(observation?.accepted) ||
+				laterGenerationStartedStrictlyAfterOriginalLaunch;
+			if (observation && canPersistBorrowedObservation) {
 				record.launchingSessionSnapshot = {
 					...prepared,
-					agentNativeConversationSessionIdentity: observation.verification.transcriptCursor
-						?.verifiedSessionMetadata
-						? nativeIdentity
-						: prepared.agentNativeConversationSessionIdentity,
-					agentConversationPromptSubmissionAcceptance: {
-						...candidate,
-						verification: observation.verification,
-						...(observation.accepted
-							? {
-									status: "accepted",
-									confirmedAtMs: observation.accepted.acceptedAtMs,
-									eventId: observation.accepted.eventId,
-								}
-							: {}),
-					},
+					agentNativeConversationSessionIdentity:
+						observation.verifiedNativeIdentity &&
+						(!nativeIdentityWasBorrowedFromLaterGeneration || Boolean(observation.accepted))
+							? nativeIdentity
+							: prepared.agentNativeConversationSessionIdentity,
+					...(observation.updatedAcceptanceCandidate
+						? { agentConversationPromptSubmissionAcceptance: observation.updatedAcceptanceCandidate }
+						: {}),
 				};
 				await writeBacklogTaskStartReadinessOperation(record);
 				return Boolean(observation.accepted);
 			}
+		}
+		if (
+			laterGenerationStartedStrictlyAfterOriginalLaunch &&
+			exclusiveAcceptedBeforeMs !== undefined &&
+			exclusiveAcceptedBeforeMs < (persistedLaunchReceiptVerification?.exclusiveAcceptedBeforeMs ?? Infinity)
+		) {
+			record.launchingSessionSnapshot = {
+				...prepared,
+				agentConversationPromptSubmissionAcceptance: {
+					...(prepared.agentConversationPromptSubmissionAcceptance?.status !== "accepted"
+						? prepared.agentConversationPromptSubmissionAcceptance
+						: {}),
+					status: "pending",
+					attemptedAtMs: effectiveLaunchTimestamp,
+					runtimeSessionIncarnationId: generation,
+					submittedPromptSha256: promptSha256,
+					verification: {
+						checkedAtMs: Date.now(),
+						nextCheckAtMs: null,
+						consecutiveUnchangedCheckCount: 0,
+						reason: "native_evidence_unavailable",
+						...(originalGenerationEventId ? { requiredNativeEventId: originalGenerationEventId } : {}),
+						exclusiveAcceptedBeforeMs,
+					},
+				},
+			};
+			await writeBacklogTaskStartReadinessOperation(record);
 		}
 	} catch {
 		/* 原生记录或投递回执暂不可读时保留未知，不启动新进程补证。 */

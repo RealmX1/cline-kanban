@@ -1035,7 +1035,10 @@ export interface RuntimeTrpcContext {
 		startTaskSession: (
 			scope: RuntimeTrpcWorkspaceScope,
 			input: RuntimeTaskSessionStartRequest,
-			beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>,
+			beforeAgentProcessLaunch?: (
+				launchingSummary: RuntimeTaskSessionSummary,
+				launchContext?: { startupPromptTextAsHandedToAgent?: string },
+			) => Promise<void>,
 			backlogTaskStartReadinessOperationId?: string,
 			startAuthorization?: TaskSessionStartAuthorization,
 		) => Promise<RuntimeTaskSessionStartResponse>;
