@@ -6,6 +6,12 @@ import {
 	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
 	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX,
 } from "@runtime-contract";
+import {
+	describePeerTerminalWebSocketCloseCode,
+	isPeerTerminalWebSocketPermanentRejectionCloseCode,
+	isPeerTerminalWebSocketTransientOutageCloseCode,
+	PEER_TERMINAL_WS_CLOSE_CODE_FORBIDDEN,
+} from "@runtime-peer-kanban-instance-terminal-websocket-close-codes";
 import { resolveSessionFacets } from "@runtime-session-activity";
 import { ClipboardAddon } from "@xterm/addon-clipboard";
 import { FitAddon } from "@xterm/addon-fit";
@@ -19,6 +25,7 @@ import {
 	isWebSocketClosedBecauseKanbanRuntimeIsHotRestarting,
 	KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE,
 } from "@/runtime/kanban-runtime-hot-restart-websocket-close";
+import { subscribeToPeerKanbanInstanceRecovery } from "@/runtime/peer-kanban-instance-recovery-events";
 import { estimateTaskSessionGeometry, SHELL_SESSION_TERMINAL_COLS } from "@/runtime/task-session-geometry";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
@@ -87,6 +94,8 @@ const OUTPUT_ACKNOWLEDGEMENT_BATCH_MAXIMUM_BYTES = 32 * 1024;
 const OUTPUT_ACKNOWLEDGEMENT_BATCH_MAXIMUM_DELAY_MS = 8;
 // 可见性恢复超时后重建两条通道，避免在错误的屏幕和鼠标模式上续写。
 const AWAITING_RESTORE_SNAPSHOT_TIMEOUT_MS = 5_000;
+// 跨实例远端终端的快照恢复等待余量：经由局域网/公网隧道转发大快照时留出更宽松窗口。
+const PEER_AWAITING_RESTORE_SNAPSHOT_TIMEOUT_MS = 10_000;
 const TERMINAL_RESTORE_TOTAL_TIMEOUT_MS = 60_000;
 const TERMINAL_RESTORE_MAXIMUM_FAILED_ATTEMPTS_PER_EPISODE = 3;
 // 「重新同步画面」（resyncTerminalViewFromServerMirrorWithoutRestartingAgentSession）等第一份服务端快照的
@@ -408,7 +417,11 @@ class PersistentTerminal {
 	private failedTerminalRestoreAttemptCount = 0;
 	private restoreFailureCountBeforeCompletion: { restoreRequestSequenceNumber: number; count: number } | null = null;
 	private restoreRetryBudgetExhausted = false;
+	private permanentPeerRejectionActive = false;
+	private permanentPeerRejectionCloseCode: number | null = null;
+	private inputDisabled = false;
 	private readonly unsubscribeTerminalRestoreRecoverySignals: () => void;
+	private readonly unsubscribePeerKanbanInstanceRecoverySignals: () => void;
 	private continuousOutputObservationCount = 0;
 	private inactiveOutputPauseTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -662,6 +675,43 @@ class PersistentTerminal {
 			if (message.type === "stream_reconnected" && message.workspaceId === this.workspaceId)
 				this.resumeTerminalRestoreAfterRecoverySignal();
 		});
+		const peerSeparatorIndex = this.workspaceId.indexOf("~");
+		const owningPeerKanbanInstanceId = peerSeparatorIndex > 0 ? this.workspaceId.slice(0, peerSeparatorIndex) : null;
+		this.unsubscribePeerKanbanInstanceRecoverySignals = owningPeerKanbanInstanceId
+			? subscribeToPeerKanbanInstanceRecovery((event) => {
+					if (event.persistentKanbanInstanceId !== owningPeerKanbanInstanceId) return;
+					// 4403（权限不足，未达到 act_as_user）仅在权限档位明确升至 act_as_user 时重试，
+					// 收到普通 reachable 恢复事件不应盲目重连。
+					if (
+						this.permanentPeerRejectionActive &&
+						this.permanentPeerRejectionCloseCode === PEER_TERMINAL_WS_CLOSE_CODE_FORBIDDEN &&
+						event.kind !== "terminal_permission_granted"
+					) {
+						return;
+					}
+					// 若已在握手中则不打断当前新连接。
+					const connectingState =
+						typeof WebSocket !== "undefined" && typeof WebSocket.CONNECTING === "number"
+							? WebSocket.CONNECTING
+							: 0;
+					if (
+						!this.permanentPeerRejectionActive &&
+						!this.restoreRetryBudgetExhausted &&
+						((this.ioSocket !== null && this.ioSocket.readyState === connectingState) ||
+							(this.controlSocket !== null && this.controlSocket.readyState === connectingState))
+					) {
+						return;
+					}
+					if (
+						this.permanentPeerRejectionActive ||
+						this.restoreRetryBudgetExhausted ||
+						!this.connectionReady ||
+						this.lastError !== null
+					) {
+						this.retryConnectionNow();
+					}
+				})
+			: () => {};
 		// 焦点点进终端也算「回到这个任务」：覆盖标签页一直可见、人离开数小时后回来直接点进终端的情形——
 		// 那时既没有新的挂载，也没有可见性变化。
 		this.hostElement.addEventListener("focusin", this.handleTerminalFocusIn);
@@ -739,33 +789,91 @@ class PersistentTerminal {
 		this.sendControlMessage({ type: "request_restore" });
 	}
 
-	private beginAwaitingRestoreSnapshotGate(): void {
+	private beginAwaitingRestoreSnapshotGate(options?: { startTimeoutTimer?: boolean }): void {
 		this.cancelPendingOutputAcknowledgement();
 		this.discardStalledTerminalWriteQueue();
 		this.browserRestoreParseMs = null;
 		this.connectionReady = false;
 		this.restoreCompleted = false;
 		this.clearTerminalTransportConnectionStabilityTimer();
+		this.clearAwaitingRestoreSnapshotTimeoutTimer();
 		this.awaitingRestoreSnapshot = true;
-		this.restoreAttemptStartedAtMs = Date.now();
-		this.renewTerminalRestoreProgressDeadline();
+		if (options?.startTimeoutTimer !== false) {
+			this.restoreAttemptStartedAtMs = Date.now();
+			this.renewTerminalRestoreProgressDeadline();
+		}
 	}
 
 	private renewTerminalRestoreProgressDeadline(): void {
 		this.clearAwaitingRestoreSnapshotTimeoutTimer();
+		const stepTimeoutMs = this.workspaceId.includes("~")
+			? PEER_AWAITING_RESTORE_SNAPSHOT_TIMEOUT_MS
+			: AWAITING_RESTORE_SNAPSHOT_TIMEOUT_MS;
+		const elapsedMs = this.restoreAttemptStartedAtMs > 0 ? Date.now() - this.restoreAttemptStartedAtMs : 0;
 		this.awaitingRestoreSnapshotTimeoutTimer = setTimeout(
 			() => {
 				this.awaitingRestoreSnapshotTimeoutTimer = null;
 				this.failTerminalRestoreAndReconnect("终端恢复未取得有效进展，正在重新握手。");
 			},
-			Math.max(
-				0,
-				Math.min(
-					AWAITING_RESTORE_SNAPSHOT_TIMEOUT_MS,
-					TERMINAL_RESTORE_TOTAL_TIMEOUT_MS - (Date.now() - this.restoreAttemptStartedAtMs),
-				),
-			),
+			Math.max(0, Math.min(stepTimeoutMs, TERMINAL_RESTORE_TOTAL_TIMEOUT_MS - elapsedMs)),
 		);
+	}
+
+	private handleDeterministicPeerTerminalClose(closeEvent: CloseEvent): boolean {
+		const code = closeEvent.code;
+		if (isPeerTerminalWebSocketPermanentRejectionCloseCode(code)) {
+			this.permanentPeerRejectionActive = true;
+			this.permanentPeerRejectionCloseCode = code;
+			this.clearReconnectTimer();
+			this.clearAwaitingRestoreSnapshotTimeoutTimer();
+			this.clearTerminalTransportConnectionStabilityTimer();
+			this.awaitingRestoreSnapshot = false;
+			this.connectionReady = false;
+			const previousIo = this.ioSocket;
+			const previousControl = this.controlSocket;
+			this.ioSocket = null;
+			this.controlSocket = null;
+			try {
+				previousIo?.close(1000, "peer_terminal_rejected");
+			} catch {
+				// 忽略关闭异常。
+			}
+			try {
+				previousControl?.close(1000, "peer_terminal_rejected");
+			} catch {
+				// 忽略关闭异常。
+			}
+			this.lastError = describePeerTerminalWebSocketCloseCode(code, closeEvent.reason);
+			this.notifyLastError();
+			return true;
+		}
+		if (isPeerTerminalWebSocketTransientOutageCloseCode(code)) {
+			// 对端暂不可达（4502）：保留当前画面并按退避重连，但不消耗三次快照恢复预算。
+			this.clearAwaitingRestoreSnapshotTimeoutTimer();
+			this.clearTerminalTransportConnectionStabilityTimer();
+			this.lastError = describePeerTerminalWebSocketCloseCode(code, closeEvent.reason);
+			this.notifyLastError();
+			this.reconnectTerminalSocketsUnderRotatedClientId({ preserveReconnectBackoff: true });
+			return true;
+		}
+		return false;
+	}
+
+	retryConnectionNow(): void {
+		if (this.disposed) return;
+		this.permanentPeerRejectionActive = false;
+		this.permanentPeerRejectionCloseCode = null;
+		this.restoreRetryBudgetExhausted = false;
+		this.failedTerminalRestoreAttemptCount = 0;
+		this.reconnectAttempt = 0;
+		this.clearReconnectTimer();
+		this.lastError = null;
+		this.notifyLastError();
+		if (this.ioSocket || this.controlSocket) {
+			this.reconnectTerminalSocketsUnderRotatedClientId({ preserveReconnectBackoff: false });
+			return;
+		}
+		this.ensureConnected();
 	}
 
 	private failTerminalRestoreAndReconnect(message: string): void {
@@ -1111,8 +1219,13 @@ class PersistentTerminal {
 		return true;
 	}
 
+	setInputDisabled(disabled: boolean): void {
+		this.inputDisabled = disabled;
+	}
+
 	private canSendTerminalInputToCurrentSession(): boolean {
 		if (
+			this.inputDisabled ||
 			this.shouldDeferAutomaticSessionResumeUntilVisibleMount ||
 			!this.ioSocket ||
 			this.ioSocket.readyState !== WebSocket.OPEN
@@ -1479,6 +1592,9 @@ class PersistentTerminal {
 			if (this.disposed || this.ioSocket !== ioSocket) {
 				return;
 			}
+			if (this.handleDeterministicPeerTerminalClose(closeEvent)) {
+				return;
+			}
 			if (this.awaitingRestoreSnapshot && !isWebSocketClosedBecauseKanbanRuntimeIsHotRestarting(closeEvent)) {
 				this.failTerminalRestoreAndReconnect("终端恢复连接中断，正在重新握手。");
 				return;
@@ -1501,11 +1617,17 @@ class PersistentTerminal {
 		}
 		const controlSocket = new WebSocket(getTerminalControlWebSocketUrl(this.taskId, this.workspaceId, this.clientId));
 		this.controlSocket = controlSocket;
-		if (!this.awaitingRestoreSnapshot) this.beginAwaitingRestoreSnapshotGate();
+		// 建连握手阶段只武装门控不启动快照超时计时，待 controlSocket.onopen 后再开始计算快照等待时间，
+		// 避免跨机握手耗时提前触发 5s 快照恢复超时。
+		if (!this.awaitingRestoreSnapshot) this.beginAwaitingRestoreSnapshotGate({ startTimeoutTimer: false });
 		this.lastSentResizeMessage = null;
 		controlSocket.onopen = () => {
 			if (this.disposed || this.controlSocket !== controlSocket) {
 				return;
+			}
+			if (this.awaitingRestoreSnapshot) {
+				this.restoreAttemptStartedAtMs = Date.now();
+				this.renewTerminalRestoreProgressDeadline();
 			}
 			this.notifyConnectionReady();
 		};
@@ -1732,6 +1854,9 @@ class PersistentTerminal {
 			if (this.disposed || this.controlSocket !== controlSocket) {
 				return;
 			}
+			if (this.handleDeterministicPeerTerminalClose(closeEvent)) {
+				return;
+			}
 			if (
 				closeEvent.code === TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE &&
 				closeEvent.reason.startsWith(TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX)
@@ -1765,7 +1890,12 @@ class PersistentTerminal {
 	}
 
 	private ensureConnected(): void {
-		if (this.disposed || this.reconnectTimer !== null || this.restoreRetryBudgetExhausted) {
+		if (
+			this.disposed ||
+			this.reconnectTimer !== null ||
+			this.restoreRetryBudgetExhausted ||
+			this.permanentPeerRejectionActive
+		) {
 			return;
 		}
 		if (!this.ioSocket) {
@@ -2255,6 +2385,7 @@ class PersistentTerminal {
 		this.disposed = true;
 		window.removeEventListener("online", this.resumeTerminalRestoreAfterRecoverySignal);
 		this.unsubscribeTerminalRestoreRecoverySignals();
+		this.unsubscribePeerKanbanInstanceRecoverySignals();
 		this.pendingChunkedRestore = null;
 		this.cancelPendingOutputAcknowledgement();
 		if (this.inactiveOutputPauseTimer) clearTimeout(this.inactiveOutputPauseTimer);

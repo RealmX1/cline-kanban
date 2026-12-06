@@ -38,7 +38,9 @@ interface UpgradeRequest extends IncomingMessage {
 
 export interface CreateTerminalWebSocketBridgeRequest {
 	server: Server;
-	resolveTerminalManager: (workspaceId: string) => TerminalSessionService | null;
+	resolveTerminalManager: (
+		workspaceId: string,
+	) => TerminalSessionService | null | Promise<TerminalSessionService | null>;
 	isTerminalIoWebSocketPath: (pathname: string) => boolean;
 	isTerminalControlWebSocketPath: (pathname: string) => boolean;
 	/**
@@ -720,7 +722,7 @@ export function createTerminalWebSocketBridge({
 		};
 	};
 
-	// 鉴权之后的公共部分：按 URL 找到任务的终端并接上对应的 io / control 流。
+	// 鉴权之后的公共部分：按 URL 找到（必要时懒加载）任务的终端管理器并接上对应的 io / control 流。
 	const acceptAuthenticatedTerminalUpgrade = (
 		request: IncomingMessage,
 		socket: Socket,
@@ -736,22 +738,35 @@ export function createTerminalWebSocketBridge({
 			socket.destroy();
 			return;
 		}
-		const terminalManager = resolveTerminalManager(workspaceId);
-		if (!terminalManager) {
-			socket.destroy();
+		socket.on("error", () => {
+			if (!socket.destroyed) socket.destroy();
+		});
+		const completeUpgradeWithManager = (terminalManager: TerminalSessionService | null) => {
+			if (socket.destroyed) return;
+			if (!terminalManager) {
+				socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+				return;
+			}
+			const targetServer = isIoRequest ? ioServer : controlServer;
+			const clientId = `${clientIdPrefix}${getTerminalClientId(url)}`;
+			targetServer.handleUpgrade(request, socket, head, (ws: WebSocket) => {
+				targetServer.emit("connection", ws, {
+					taskId,
+					workspaceId,
+					clientId,
+					terminalManager,
+					chunkedRestoreSupported: url.searchParams.get("restoreProtocolVersion") === "2",
+				});
+			});
+		};
+		const maybePromise = resolveTerminalManager(workspaceId);
+		if (maybePromise instanceof Promise) {
+			void maybePromise.then(completeUpgradeWithManager).catch(() => {
+				if (!socket.destroyed) socket.destroy();
+			});
 			return;
 		}
-		const targetServer = isIoRequest ? ioServer : controlServer;
-		const clientId = `${clientIdPrefix}${getTerminalClientId(url)}`;
-		targetServer.handleUpgrade(request, socket, head, (ws: WebSocket) => {
-			targetServer.emit("connection", ws, {
-				taskId,
-				workspaceId,
-				clientId,
-				terminalManager,
-				chunkedRestoreSupported: url.searchParams.get("restoreProtocolVersion") === "2",
-			});
-		});
+		completeUpgradeWithManager(maybePromise);
 	};
 
 	server.on("upgrade", (request, socket, head) => {

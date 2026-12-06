@@ -112,10 +112,11 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 
 export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 	endpoint: PeerKanbanInstanceIngressEndpoint,
+	options: { requestTimeoutMs?: number } = {},
 ): Promise<PeerKanbanInstanceIngressHandshakeResponse> {
 	const local = await describeLocalKanbanInstanceForPeerAccess();
 	return await createPeerKanbanInstanceIngressTrpcClient(endpoint, {
-		requestTimeoutMs: PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS,
+		requestTimeoutMs: options.requestTimeoutMs ?? PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS,
 	}).peerInstanceAccess.handshakeWithOwningInstance.mutate({
 		accessorPersistentKanbanInstanceId: local.identity.persistentKanbanInstanceId,
 		accessorDisplayName: local.identity.displayName,

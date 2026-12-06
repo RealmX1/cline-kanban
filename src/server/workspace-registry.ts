@@ -77,6 +77,8 @@ import { inspectRuntimeProjectAvailability } from "./runtime-project-availabilit
 
 // 项目 git origin 的缓存时效：改指或补设 origin 后，项目列表（含跨设备同源合并）最迟这么久后跟上。
 const GIT_REMOTE_ORIGIN_URL_CACHE_TTL_MS = 5 * 60_000;
+// 项目路径可用性探测的短 TTL：避免 projects.list（含跨实例目录轮询）每次对全部仓库同步跑 git rev-parse。
+const RUNTIME_PROJECT_AVAILABILITY_CACHE_TTL_MS = 30_000;
 
 export interface WorkspaceRegistryScope {
 	workspaceId: string;
@@ -285,6 +287,10 @@ export interface WorkspaceRegistry {
 		currentProjectId: string | null;
 		projects: RuntimeProjectSummary[];
 	}>;
+	buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability: (preferredCurrentProjectId: string | null) => Promise<{
+		currentProjectId: string | null;
+		projects: RuntimeProjectSummary[];
+	}>;
 	buildProjectsPayloadUsingCachedRuntimeProjectAvailability: (preferredCurrentProjectId: string | null) => Promise<{
 		currentProjectId: string | null;
 		projects: RuntimeProjectSummary[];
@@ -401,7 +407,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 	const gitRemoteOriginUrlByWorkspaceId = new Map<string, { originUrl: string | null; resolvedAtMs: number }>();
 	const runtimeProjectAvailabilityByWorkspaceId = new Map<
 		string,
-		{ repoPath: string; availability: RuntimeProjectAvailability }
+		{ repoPath: string; availability: RuntimeProjectAvailability; checkedAtMs: number }
 	>();
 	const pendingProjectAvailabilityInspectionsByWorkspaceId = new Map<
 		string,
@@ -807,7 +813,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 			return cached.availability;
 		}
 		const availability = await inspectRuntimeProjectAvailabilityForRegistry(repoPath);
-		runtimeProjectAvailabilityByWorkspaceId.set(workspaceId, { repoPath, availability });
+		runtimeProjectAvailabilityByWorkspaceId.set(workspaceId, { repoPath, availability, checkedAtMs: now() });
 		return availability;
 	};
 
@@ -838,6 +844,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 				runtimeProjectAvailabilityByWorkspaceId.set(project.workspaceId, {
 					repoPath: project.repoPath,
 					availability,
+					checkedAtMs: now(),
 				});
 			}),
 		);
@@ -893,6 +900,26 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		return await buildProjectsPayloadFromRegisteredProjects(preferredCurrentProjectId, projects);
 	};
 
+	const buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability = async (
+		preferredCurrentProjectId: string | null,
+	) => {
+		const projects = await listWorkspaceIndexEntries();
+		const currentNow = now();
+		const staleProjects = projects.filter((project) => {
+			const cached = runtimeProjectAvailabilityByWorkspaceId.get(project.workspaceId);
+			return (
+				!cached ||
+				cached.repoPath !== project.repoPath ||
+				cached.checkedAtMs <= 0 ||
+				currentNow - cached.checkedAtMs >= RUNTIME_PROJECT_AVAILABILITY_CACHE_TTL_MS
+			);
+		});
+		if (staleProjects.length > 0) {
+			await refreshRuntimeProjectAvailabilityForRegisteredProjects(staleProjects);
+		}
+		return await buildProjectsPayloadFromRegisteredProjects(preferredCurrentProjectId, projects);
+	};
+
 	const buildProjectsPayloadUsingCachedRuntimeProjectAvailability = async (
 		preferredCurrentProjectId: string | null,
 	) => {
@@ -925,6 +952,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 				runtimeProjectAvailabilityByWorkspaceId.set(project.workspaceId, {
 					repoPath: project.repoPath,
 					availability: { status: "unavailable", reason: "project_path_access_could_not_be_verified" },
+					checkedAtMs: 0,
 				});
 		}
 		void refreshRuntimeProjectAvailabilityForRegisteredProjects(otherProjects).then(() => {
@@ -987,6 +1015,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		createProjectSummary: toProjectSummary,
 		buildWorkspaceStateSnapshot,
 		buildProjectsPayload,
+		buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability,
 		buildProjectsPayloadUsingCachedRuntimeProjectAvailability,
 		resolveWorkspaceForStream,
 		listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon,

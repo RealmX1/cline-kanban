@@ -14,8 +14,8 @@ export const KANBAN_RUNTIME_CODE_VERSION_FOR_PEER_INSTANCE_ACCESS =
 	typeof packageJson.version === "string" ? packageJson.version : "0.0.0";
 
 export const PEER_KANBAN_INSTANCE_INGRESS_DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
-// 握手与目录读取用更短的超时：对端离线时不能拖住本机看板。
-export const PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS = 4_000;
+// 握手与目录读取超时：兼顾多项目实例冷读与离线快速失败（默认 10 秒）。
+export const PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS = 10_000;
 
 export interface PeerKanbanInstanceIngressEndpoint {
 	ingressBaseUrl: string;

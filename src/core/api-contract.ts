@@ -4063,6 +4063,10 @@ export const runtimeStateStreamClientMessageSchema = z.discriminatedUnion("type"
 		sequenceNumber: z.number().int().nonnegative(),
 	}),
 	z.object({ type: z.literal("declare_pty_host_diagnostics_subscription"), subscribed: z.boolean() }),
+	z.object({
+		type: z.literal("recheck_peer_project_availability"),
+		workspaceId: z.string().min(1).nullable().optional(),
+	}),
 	taskVisualizationBrowserContextMessageSchema,
 	taskVisualizationPreviewAcknowledgmentMessageSchema,
 	runtimeStateStreamClientDeclareWorkspaceMetadataProbeScopeMessageSchema,
