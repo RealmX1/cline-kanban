@@ -53,7 +53,10 @@ import {
 } from "./local-deployment-process-identity";
 import { observeLocalDeploymentRecoveryEvidence } from "./local-deployment-recovery-evidence";
 import { assertRecordedDeploymentRuntimeGeneration } from "./local-deployment-registration-runtime";
-import { readLocalDeploymentTargetStageRecoveryBudget } from "./local-deployment-target-stage-recovery-budget";
+import {
+	isClosedLocalDeploymentPreservationCancellation,
+	readLocalDeploymentTargetStageRecoveryBudget,
+} from "./local-deployment-target-stage-recovery-budget";
 import { registerLocalRedeploymentRebuildableArtifact } from "./local-redeployment-failed-attempt-artifact-cleanup";
 import { observeLocalRedeploymentBlockingFailureRecovery } from "./local-redeployment-failure-recovery-evidence";
 import {
@@ -2437,6 +2440,17 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 	if (activeStage === "deployment_record") return observeLocalRedeploymentRegistrationRecovery(directory, frozen);
 	const targetBudget = await readLocalDeploymentTargetStageRecoveryBudget(frozen.request, activeStage);
 	const failure = targetBudget?.blockingFailure;
+	if (
+		targetBudget &&
+		(await isClosedLocalDeploymentPreservationCancellation(targetBudget, frozen.request.executionId))
+	) {
+		return {
+			evidenceSha256: localRedeploymentSha256(
+				JSON.stringify({ closedPreservationCancellation: targetBudget.attempts.at(-1) }),
+			),
+			recoveryEvidenceReady: true,
+		};
+	}
 	if (failure) {
 		const repair = await observeLocalRedeploymentRepairValidationEligibility(directory, failure);
 		if (repair) return repair;

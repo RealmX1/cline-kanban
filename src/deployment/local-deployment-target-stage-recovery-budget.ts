@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { lockedFileSystem } from "../fs/locked-file-system";
@@ -8,6 +9,7 @@ import {
 	LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER,
 	localDeploymentCommandOriginalSchema,
 	localDeploymentExecutionRecordSchema,
+	localRedeploymentRevocationSchema,
 } from "./local-deployment-execution-contract";
 
 export const localDeploymentBlockingFailureSchema = z.strictObject({
@@ -112,7 +114,46 @@ interface LocalDeploymentTargetStageAttemptInput {
 	attemptNumber: number;
 }
 
-async function isClosedPreservationCancellation(
+async function hasEarlierPreservationCancellationRequest(
+	directory: string,
+	executionId: string,
+	commandFinishedAtEpochMs: number,
+): Promise<boolean> {
+	const requestsDirectory = join(directory, "retrospective-analysis-requests");
+	if ((await realpath(requestsDirectory)) !== requestsDirectory) return false;
+	for (const entry of await readdir(requestsDirectory, { withFileTypes: true })) {
+		const fingerprint = entry.name.slice(0, -5);
+		if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/u.test(entry.name)) continue;
+		try {
+			await using file = await open(join(requestsDirectory, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW);
+			const stats = await file.stat();
+			if (!stats.isFile() || Math.max(stats.birthtimeMs, stats.ctimeMs, stats.mtimeMs) >= commandFinishedAtEpochMs)
+				continue;
+			const request = z
+				.object({
+					schemaVersion: z.literal(1),
+					executionId: z.literal(executionId),
+					analysisFingerprint: z.literal(fingerprint),
+					restriction: z.object({
+						kind: z.literal("permission_revoked"),
+						sourceReference: z.literal(`local-redeployment:${executionId}`),
+					}),
+					analysis: z.object({
+						deploymentOutcome: z.literal("permission_revoked"),
+						executionId: z.literal(executionId),
+						recovery: z.object({ unfinishedStage: z.literal("state_preservation") }),
+					}),
+				})
+				.safeParse(JSON.parse(await file.readFile("utf8")));
+			if (request.success) return true;
+		} catch {
+			// 缺损原件不提供证据，其余独立请求仍可证明旧执行的撤销。
+		}
+	}
+	return false;
+}
+
+export async function isClosedLocalDeploymentPreservationCancellation(
 	budget: LocalDeploymentTargetStageRecoveryBudget,
 	newExecutionId: string,
 ): Promise<boolean> {
@@ -154,13 +195,7 @@ async function isClosedPreservationCancellation(
 					)
 				: null,
 			readOriginal(join(directory, "redeployment-revocation.json")).then((value) =>
-				z
-					.object({
-						executionId: z.string(),
-						source: z.literal("explicit_redeployment_cancel"),
-						revokedAtEpochMs: z.number(),
-					})
-					.parse(value),
+				localRedeploymentRevocationSchema.parse(value),
 			),
 			readOriginal(join(directory, "local-deployment-execution.json")).then((value) =>
 				localDeploymentExecutionRecordSchema.parse(value),
@@ -170,12 +205,16 @@ async function isClosedPreservationCancellation(
 			),
 		]);
 		const cancelledByGuard =
-			originalFailure?.error === "Error: 本次重部署已有持久撤销或执行限制" &&
+			(originalFailure?.error === "Error: 本次重部署已有持久撤销或执行限制" ||
+				originalFailure?.error === "LocalRedeploymentOwnerInactive: 原会话持久 Stop 继续有效") &&
 			result.exitCode !== null &&
 			result.exitCode !== 0;
 		const cancelledBySignal =
-			referencedCommand && result.exitCode === null && (result.signal === "SIGTERM" || result.signal === "SIGKILL");
-		return (
+			referencedCommand &&
+			result.exitCode === null &&
+			!result.backupProgressTimedOut &&
+			(result.signal === "SIGTERM" || result.signal === "SIGKILL");
+		const terminalMatches =
 			(cancelledByGuard || cancelledBySignal) &&
 			revocation.executionId === attempt.executionId &&
 			record.manifest.executionId === attempt.executionId &&
@@ -189,14 +228,25 @@ async function isClosedPreservationCancellation(
 				(item) =>
 					item.stage === budget.stage &&
 					item.kind === "command_failed" &&
-					item.attemptNumber === attempt.attemptNumber,
+					item.attemptNumber === attempt.attemptNumber &&
+					item.commandOutputDirectory === outputDirectory &&
+					item.exitCode === result.exitCode,
 			) &&
 			result.attemptIdentity?.executionId === attempt.executionId &&
 			result.attemptIdentity.stage === budget.stage &&
 			result.attemptIdentity.attemptNumber === attempt.attemptNumber &&
 			result.attemptIdentity.commandOutputDirectory === outputDirectory &&
-			result.processWasStarted &&
-			result.finishedAtEpochMs >= revocation.revokedAtEpochMs
+			result.processWasStarted;
+		if (!terminalMatches) return false;
+		if (result.finishedAtEpochMs >= revocation.revokedAtEpochMs) return true;
+		// 旧版重复写入撤销回执会移动时间。只接受保全命令按撤销守卫退出前已持久化的同一执行撤销请求。
+		const stageCommand = record.manifest.stages.find((stage) => stage.stage === budget.stage)?.command;
+		return (
+			cancelledByGuard &&
+			record.manifest.schemaVersion === 2 &&
+			result.cwd === record.manifest.sourceCheckoutPath &&
+			JSON.stringify(result.command) === JSON.stringify(stageCommand) &&
+			(await hasEarlierPreservationCancellationRequest(directory, attempt.executionId, result.finishedAtEpochMs))
 		);
 	} catch {
 		return false;
@@ -226,7 +276,7 @@ export async function reserveLocalDeploymentTargetStageAttempt(
 		if (
 			predecessor &&
 			budget.blockingFailure &&
-			(await isClosedPreservationCancellation(budget, input.binding.executionId))
+			(await isClosedLocalDeploymentPreservationCancellation(budget, input.binding.executionId))
 		) {
 			const archiveId = createHash("sha256").update(JSON.stringify(predecessor)).digest("hex");
 			await lockedFileSystem.writeJsonFileAtomic(

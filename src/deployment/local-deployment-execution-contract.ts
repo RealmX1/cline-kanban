@@ -136,6 +136,12 @@ export const localDeploymentExecutionRestrictionSchema = z.strictObject({
 });
 export type LocalDeploymentExecutionRestriction = z.infer<typeof localDeploymentExecutionRestrictionSchema>;
 
+export const localRedeploymentRevocationSchema = z.object({
+	executionId: nonemptyText,
+	source: z.enum(["explicit_redeployment_cancel", "persistent_explicit_session_stop"]),
+	revokedAtEpochMs: z.number().int().nonnegative(),
+});
+
 export const localDeploymentObservationSchema = z.strictObject({
 	sequence: z.number().int().positive(),
 	stage: z.enum(LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER),
@@ -182,6 +188,7 @@ export const localDeploymentCommandOriginalSchema = z.object({
 	processId: z.number().int().positive().nullable(),
 	exitCode: z.number().int().nullable(),
 	signal: z.string().nullable().optional(),
+	backupProgressTimedOut: z.boolean().optional(),
 	startedAtEpochMs: z.number().nonnegative(),
 	finishedAtEpochMs: z.number().nonnegative(),
 	attemptIdentity: z

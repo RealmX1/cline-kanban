@@ -49,6 +49,7 @@ import {
 	localRedeploymentSha256,
 	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
+	recordFirstLocalRedeploymentRevocation,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 import {
@@ -461,17 +462,21 @@ export async function startPreparedLocalRedeployment(directory: string) {
 
 export async function cancelPreparedLocalRedeployment(directory: string): Promise<void> {
 	const frozen = await readFrozenLocalRedeploymentRequest(directory);
-	await writeLocalRedeploymentJson(join(directory, "redeployment-revocation.json"), {
-		executionId: frozen.request.executionId,
-		source: "explicit_redeployment_cancel",
-		revokedAtEpochMs: Date.now(),
-	});
+	const localArtifactFailures: unknown[] = [];
+	const retainArtifactFailure = (error: unknown) => {
+		localArtifactFailures.push(error);
+	};
+	await recordFirstLocalRedeploymentRevocation(
+		directory,
+		frozen.request.executionId,
+		"explicit_redeployment_cancel",
+	).catch(retainArtifactFailure);
 	if (existsSync(join(directory, "local-deployment-execution.json")))
 		await restrictLocalDeploymentExecution(directory, {
 			kind: "permission_revoked",
 			reason: "本次重部署收到持久取消",
 			sourceReference: `local-redeployment:${frozen.request.executionId}`,
-		});
+		}).catch(retainArtifactFailure);
 	const reference = (await readLocalRedeploymentJson(
 		join(directory, "independent-redeployment-supervisor-reference.json"),
 	)) as {
@@ -492,5 +497,8 @@ export async function cancelPreparedLocalRedeployment(directory: string): Promis
 			previousLaunchNonces: reference.previousLaunchNonces ?? [],
 			specification: { workingDirectory: frozen.request.originatingTaskWorktreePath },
 		});
+	}
+	if (localArtifactFailures.length) {
+		throw new AggregateError(localArtifactFailures, "已继续部署取消流程，原撤销材料保留待核对");
 	}
 }

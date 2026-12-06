@@ -19,6 +19,7 @@ import {
 	loadPersistedWorkspaceStateById,
 } from "../state/workspace-state";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { localRedeploymentRevocationSchema } from "./local-deployment-execution-contract";
 import { localDeploymentNativeProcessIdentitySchema } from "./local-deployment-process-identity";
 
 export class LocalRedeploymentIdentityMismatch extends Error {
@@ -147,6 +148,31 @@ export async function readLocalRedeploymentJson(path: string): Promise<unknown |
 export async function writeLocalRedeploymentJson(path: string, value: unknown): Promise<void> {
 	await lockedFileSystem.writeJsonFileAtomic(path, value, { durable: true, fileMode: 0o600 });
 }
+
+export async function recordFirstLocalRedeploymentRevocation(
+	directory: string,
+	executionId: string,
+	source: z.infer<typeof localRedeploymentRevocationSchema>["source"],
+): Promise<void> {
+	const path = join(directory, "redeployment-revocation.json");
+	await lockedFileSystem.withLock({ path }, async () => {
+		const previous = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return null;
+			throw error;
+		});
+		if (
+			previous !== null &&
+			localRedeploymentRevocationSchema.parse(JSON.parse(previous)).executionId !== executionId
+		)
+			throw new LocalRedeploymentIdentityMismatch("撤销回执与部署执行不匹配");
+		await lockedFileSystem.writeTextFileAtomic(
+			path,
+			previous ?? JSON.stringify({ executionId, source, revokedAtEpochMs: Date.now() }, null, 2),
+			{ lock: null, durable: true, fileMode: 0o600 },
+		);
+	});
+}
+
 export function assertLocalRedeploymentNotRevoked(directory: string): void {
 	for (const name of ["redeployment-revocation.json", "local-deployment-execution-restriction.json"])
 		if (existsSync(join(directory, name))) throw new Error("本次重部署已有持久撤销或执行限制");
@@ -633,10 +659,12 @@ export async function resolveLocalRedeploymentCurrentOwner(
 	});
 	if (operations.explicitlyStoppedSessionIds.includes(frozen.owner.conversationSessionId)) {
 		if (recordObservedStop)
-			await writeLocalRedeploymentJson(join(directory, "redeployment-revocation.json"), {
-				executionId: frozen.request.executionId,
-				source: "persistent_explicit_session_stop",
-				revokedAtEpochMs: Date.now(),
+			await recordFirstLocalRedeploymentRevocation(
+				directory,
+				frozen.request.executionId,
+				"persistent_explicit_session_stop",
+			).catch((cause: unknown) => {
+				throw new LocalRedeploymentOwnerInactive("原会话持久 Stop 继续有效", { cause });
 			});
 		throw new LocalRedeploymentOwnerInactive("原会话持久 Stop 继续有效");
 	}

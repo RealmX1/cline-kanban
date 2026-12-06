@@ -1,4 +1,4 @@
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { mkdir, realpath, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import {
@@ -6,14 +6,36 @@ import {
 	LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER,
 } from "../../../src/deployment/local-deployment-execution-contract";
 import {
+	isClosedLocalDeploymentPreservationCancellation,
 	readLocalDeploymentTargetStageRecoveryBudget,
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "../../../src/deployment/local-deployment-target-stage-recovery-budget";
+import {
+	localRedeploymentRequestSchema,
+	localRedeploymentSha256,
+} from "../../../src/deployment/local-redeployment-preparation";
+import { observeStandardLocalRedeploymentStageRecoveryEvidence } from "../../../src/deployment/local-redeployment-standard-execution";
 import { createTempDir } from "../../utilities/temp-dir";
 
 describe("部署目标的持久阶段恢复预算", () => {
-	it("只解除已被显式取消且未发生发布动作的旧保全占用", async () => {
+	it.each([
+		["显式取消", "explicit_redeployment_cancel", "Error: 本次重部署已有持久撤销或执行限制", false],
+		[
+			"持久会话 Stop",
+			"persistent_explicit_session_stop",
+			"LocalRedeploymentOwnerInactive: 原会话持久 Stop 继续有效",
+			false,
+		],
+		[
+			"显式取消与所有者 Stop 同时发生",
+			"explicit_redeployment_cancel",
+			"LocalRedeploymentOwnerInactive: 原会话持久 Stop 继续有效",
+			false,
+		],
+		["先保全超时再收到 Stop", "persistent_explicit_session_stop", null, false],
+		["旧回执重复写入", "explicit_redeployment_cancel", "Error: 本次重部署已有持久撤销或执行限制", true],
+	] as const)("只解除已撤销且未发布的旧保全占用（%s）", async (_scenario, source, guardError, lateRevocation) => {
 		const temporary = createTempDir("local-deployment-revoked-preservation-");
 		onTestFinished(temporary.cleanup);
 		const root = await realpath(temporary.path);
@@ -40,7 +62,10 @@ describe("部署目标的持久阶段恢复预算", () => {
 		const outputDirectory = join(executionDirectory, "stage-command-originals", stage, "attempt-1");
 		await Promise.all([mkdir(failureDirectory, { recursive: true }), mkdir(outputDirectory, { recursive: true })]);
 		expect(await reserveLocalDeploymentTargetStageAttempt(input)).toBe(true);
-		const originalErrorReference = join(failureDirectory, "cancelled.json");
+		const backupProgressTimedOut = guardError === null;
+		const guardOriginal = join(failureDirectory, "cancelled.json");
+		const originalErrorReference = backupProgressTimedOut ? outputDirectory : guardOriginal;
+		const exitCode = backupProgressTimedOut ? null : 2;
 		await recordLocalDeploymentTargetStageFailure({
 			...input,
 			failure: {
@@ -80,14 +105,15 @@ describe("部署目标的持久阶段恢复预算", () => {
 				...(LOCAL_DEPLOYMENT_IRREVERSIBLE_STAGES.has(current) ? { effectVerificationCommand: ["test"] } : {}),
 			})),
 		};
+		const finishedAt = Date.now() + 60_000;
 		const failed = {
 			sequence: 1,
 			stage,
 			kind: "command_failed",
-			observedAtEpochMs: 3,
+			observedAtEpochMs: finishedAt + 1,
 			attemptNumber: 1,
 			recoveryEvidenceSha256: "d".repeat(64),
-			exitCode: 2,
+			exitCode,
 			commandOutputDirectory: outputDirectory,
 			detail: "",
 		};
@@ -100,20 +126,21 @@ describe("部署目标的持久阶段恢复预算", () => {
 			retrospective: { status: "not_requested", analysisFingerprint: null, independentFindingsFilePath: null },
 		};
 		await Promise.all([
-			write(originalErrorReference, { stage, sourcePath: null, error: "Error: 本次重部署已有持久撤销或执行限制" }),
+			write(guardOriginal, { stage, sourcePath: null, error: guardError }),
 			write(join(executionDirectory, "redeployment-revocation.json"), {
 				executionId: binding.executionId,
-				source: "explicit_redeployment_cancel",
-				revokedAtEpochMs: 2,
+				source,
+				revokedAtEpochMs: finishedAt + (lateRevocation ? 500 : -500),
 			}),
 			write(join(outputDirectory, "command-result.json"), {
 				command: ["test"],
 				cwd: root,
 				processWasStarted: true,
 				processId: 100,
-				exitCode: 2,
+				exitCode,
+				...(backupProgressTimedOut ? { signal: "SIGKILL", backupProgressTimedOut } : {}),
 				startedAtEpochMs: 1,
-				finishedAtEpochMs: 3,
+				finishedAtEpochMs: finishedAt,
 				attemptIdentity: {
 					executionId: binding.executionId,
 					stage,
@@ -131,6 +158,67 @@ describe("部署目标的持久阶段恢复预算", () => {
 		]);
 		expect(await reserveLocalDeploymentTargetStageAttempt(newer)).toBe(false);
 		await write(recordPath, { ...record, observations: [failed] });
+		if (backupProgressTimedOut) {
+			expect(await reserveLocalDeploymentTargetStageAttempt(newer)).toBe(false);
+			return;
+		}
+		if (lateRevocation) {
+			const budget = await readLocalDeploymentTargetStageRecoveryBudget(binding, stage);
+			expect(await reserveLocalDeploymentTargetStageAttempt(newer)).toBe(false);
+			const requests = join(executionDirectory, "retrospective-analysis-requests");
+			const fingerprint = "e".repeat(64);
+			const request = {
+				schemaVersion: 1,
+				executionId: binding.executionId,
+				analysisFingerprint: fingerprint,
+				restriction: { kind: "permission_revoked", sourceReference: `local-redeployment:${binding.executionId}` },
+				analysis: {
+					deploymentOutcome: "permission_revoked",
+					executionId: binding.executionId,
+					recovery: { unfinishedStage: stage },
+				},
+			};
+			await mkdir(requests);
+			await writeFile(join(requests, `${"0".repeat(64)}.json`), "{坏文件");
+			const requestPath = join(requests, `${fingerprint}.json`);
+			await write(requestPath, { ...request, executionId: newer.binding.executionId });
+			expect(await reserveLocalDeploymentTargetStageAttempt(newer)).toBe(false);
+			await write(requestPath, request);
+			await utimes(requestPath, new Date(finishedAt + 10), new Date(finishedAt + 10));
+			expect(await reserveLocalDeploymentTargetStageAttempt(newer)).toBe(false);
+			await utimes(requestPath, new Date(), new Date());
+			expect(
+				budget && (await isClosedLocalDeploymentPreservationCancellation(budget, newer.binding.executionId)),
+			).toBe(true);
+			const frozenRequest = localRedeploymentRequestSchema.parse({
+				...newer.binding,
+				schemaVersion: 1,
+				workspaceId: manifest.workspaceId,
+				taskId: manifest.taskId,
+				originatingTaskWorktreePath: root,
+				sourceCheckoutPath: root,
+				candidateSourceCommit: manifest.candidateSourceCommit,
+				deploymentNodeBinaryPath: process.execPath,
+				serviceLaunch: { command: [process.execPath] },
+				authorization: manifest.authorization,
+			});
+			const executor = "// 隔离部署执行器";
+			await mkdir(newer.executionDirectory);
+			await writeFile(join(newer.executionDirectory, "frozen-local-redeployment-executor.mjs"), executor);
+			await write(join(newer.executionDirectory, "frozen-redeployment-request.json"), {
+				request: frozenRequest,
+				requestSha256: localRedeploymentSha256(JSON.stringify(frozenRequest)),
+				executorSha256: localRedeploymentSha256(executor),
+				npmCliEntrypointPath: process.execPath,
+				serviceExecutableSha256: "f".repeat(64),
+				owner: null,
+			});
+			const evidence = await observeStandardLocalRedeploymentStageRecoveryEvidence(newer.executionDirectory, stage);
+			expect(evidence.recoveryEvidenceReady).toBe(true);
+			expect(await observeStandardLocalRedeploymentStageRecoveryEvidence(newer.executionDirectory, stage)).toEqual(
+				evidence,
+			);
+		}
 		expect(await reserveLocalDeploymentTargetStageAttempt(newer)).toBe(true);
 		expect((await readLocalDeploymentTargetStageRecoveryBudget(binding, stage))?.attempts.at(-1)?.executionId).toBe(
 			newer.binding.executionId,
