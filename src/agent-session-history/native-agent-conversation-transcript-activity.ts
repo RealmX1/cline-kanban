@@ -91,7 +91,7 @@ export function parseNativeAgentConversationTranscriptActivity(input: {
 	const { identity, record } = input;
 	if (record.isSidechain === true || record.synthetic === true || record.isMeta === true) return null;
 	if (typeof record.sessionId === "string" && record.sessionId !== identity.nativeSessionId) return null;
-	const timestamp = record.timestamp ?? record.createdAt;
+	const timestamp = record.timestamp ?? record.createdAt ?? record.created_at;
 	const observedAtMs =
 		typeof timestamp === "number" ? timestamp : typeof timestamp === "string" ? Date.parse(timestamp) : Number.NaN;
 	if (!Number.isFinite(observedAtMs)) return null;
@@ -137,6 +137,17 @@ export function parseNativeAgentConversationTranscriptActivity(input: {
 			(record.type === "event_msg" && ["agent_message", "agent_reasoning"].includes(String(payload?.type)))
 		)
 			activityKind = "agent_output";
+	} else if (source === "antigravity") {
+		if (record.source === "SYSTEM" && record.type === "CHECKPOINT") activityKind = "context_compaction";
+		else if (record.source === "MODEL" && record.type === "GENERIC") activityKind = "tool_activity";
+		else if (record.source === "MODEL" && record.type === "PLANNER_RESPONSE") {
+			const hasVisibleOutput =
+				(typeof record.content === "string" && record.content.trim().length > 0) ||
+				(typeof record.thinking === "string" && record.thinking.trim().length > 0);
+			const hasToolCalls = Array.isArray(record.tool_calls) && record.tool_calls.length > 0;
+			if (hasVisibleOutput) activityKind = "agent_output";
+			else if (hasToolCalls) activityKind = "tool_activity";
+		}
 	}
 	if (!activityKind) return null;
 	const nativeMessageId =
@@ -160,7 +171,9 @@ export function parseNativeAgentConversationTranscriptActivity(input: {
 		...(queuedPrompt ? { acceptedNativeAgentTurnIsInProgress: true } : {}),
 		...(record.isCompactSummary !== true &&
 		message?.isCompactSummary !== true &&
-		(record.type === "assistant" || (record.type === "message" && message?.role === "assistant")) &&
+		(record.type === "assistant" ||
+			(record.type === "message" && message?.role === "assistant") ||
+			(source === "antigravity" && record.source === "MODEL" && record.type === "PLANNER_RESPONSE")) &&
 		(activityKind === "agent_output" || activityKind === "tool_activity")
 			? {
 					nativeAgentResponsePromptCacheReferenceObservation: {

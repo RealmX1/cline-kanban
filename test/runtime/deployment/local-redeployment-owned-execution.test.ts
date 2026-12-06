@@ -2,7 +2,10 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getRuntimeFetch } from "../../../src/core/runtime-endpoint";
-import { startPreparedLocalRedeployment } from "../../../src/deployment/local-redeployment-owned-execution";
+import {
+	cancelPreparedLocalRedeployment,
+	startPreparedLocalRedeployment,
+} from "../../../src/deployment/local-redeployment-owned-execution";
 import {
 	assertLocalRedeploymentOwnerStillEligible,
 	createLocalRedeploymentOwnedCommandSpecification,
@@ -12,12 +15,14 @@ import {
 import { observeLocalRedeploymentRuntimeBaseline } from "../../../src/deployment/local-redeployment-standard-execution";
 import { readTaskCommandExecutions } from "../../../src/task-command-execution/task-command-execution-store";
 import {
+	cancelOwnedCommandProcesses,
 	inspectOwnedCommandSupervisor,
 	launchOwnedCommandSupervisor,
 	readProcessIdentity,
 	readSystemBootIdentity,
 } from "../../../src/task-command-execution/task-command-execution-supervisor";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { createTempDir } from "../../utilities/temp-dir";
 
 vi.mock("../../../src/core/runtime-endpoint", () => ({ getRuntimeFetch: vi.fn() }));
 vi.mock("../../../src/deployment/local-redeployment-preparation", async (importOriginal) => ({
@@ -47,6 +52,34 @@ beforeEach(() => vi.resetAllMocks());
 afterEach(() => {
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
+});
+
+it("旧撤销回执和阶段记录损坏时仍撤销独立监督者并保留原件", async () => {
+	const sandbox = createTempDir("redeployment-cancel-corrupt-receipt-");
+	onTestFinished(sandbox.cleanup);
+	const executionId = "032609d8-7508-4bdc-b202-1d7bd7da8a14";
+	const marker = join(sandbox.path, "redeployment-revocation.json");
+	const reference = {
+		workspaceId: "isolated",
+		executionId: "032609d8-7508-4bdc-b202-1d7bd7da8a15",
+		launchNonce: "nonce",
+		revocationFile: join(sandbox.path, "supervisor-revocation.json"),
+		launchAttemptCount: 1,
+	};
+	vi.mocked(readFrozenLocalRedeploymentRequest).mockResolvedValue({
+		request: { executionId, originatingTaskWorktreePath: sandbox.path },
+	} as FrozenLocalRedeploymentRequest);
+	await Promise.all([
+		writeFile(marker, "{损坏的撤销回执"),
+		writeFile(join(sandbox.path, "local-deployment-execution.json"), "{损坏的阶段记录"),
+		writeFile(join(sandbox.path, "independent-redeployment-supervisor-reference.json"), JSON.stringify(reference)),
+	]);
+	await expect(cancelPreparedLocalRedeployment(sandbox.path)).rejects.toThrow("原撤销材料保留待核对");
+	expect(await readFile(marker, "utf8")).toBe("{损坏的撤销回执");
+	expect(JSON.parse(await readFile(reference.revocationFile, "utf8"))).toMatchObject({
+		executionId: reference.executionId,
+	});
+	expect(cancelOwnedCommandProcesses).toHaveBeenCalledWith(expect.objectContaining(reference));
 });
 
 describe("在线登记结果未知时避免重复离线派发", () => {

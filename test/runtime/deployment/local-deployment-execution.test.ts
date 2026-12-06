@@ -398,17 +398,15 @@ describe("本地部署执行与复盘", () => {
 	it("意图持久化期间运行时锁失效，不能启动发布且仍留下未启动与复盘事实", async () => {
 		const directory = createExecutionDirectory("local-deployment-lock-compromise-after-intent-");
 		await initializeLocalDeploymentExecution(directory, manifest(directory));
-		const originalWithLock = lockedFileSystem.withLock.bind(lockedFileSystem);
+		const originalWithLocks = lockedFileSystem.withLocks.bind(lockedFileSystem);
 		const originalWrite = lockedFileSystem.writeJsonFileAtomic.bind(lockedFileSystem);
 		let reportRuntimeLockCompromise: ((error: Error) => void) | undefined;
-		vi.spyOn(lockedFileSystem, "withLock").mockImplementation(async (request, operation) => {
-			if (
-				typeof request === "object" &&
-				"lockfileName" in request &&
-				request.lockfileName?.startsWith(".local-deployment-runtime-")
-			)
-				reportRuntimeLockCompromise = request.onCompromised;
-			return originalWithLock(request, operation);
+		vi.spyOn(lockedFileSystem, "withLocks").mockImplementation(async (requests, operation) => {
+			const runtimeLock = requests.find(
+				(request) => "lockfileName" in request && request.lockfileName?.startsWith(".local-deployment-runtime-"),
+			);
+			if (runtimeLock) reportRuntimeLockCompromise = runtimeLock.onCompromised;
+			return originalWithLocks(requests, operation);
 		});
 		vi.spyOn(lockedFileSystem, "writeJsonFileAtomic").mockImplementation(async (path, value, options) => {
 			await originalWrite(path, value, options);
@@ -429,12 +427,31 @@ describe("本地部署执行与复盘", () => {
 				return { exitCode: 0, stdout: verifiedEffectStdout(command), stderr: "" };
 			},
 		});
+		expect(reportRuntimeLockCompromise).toBeTypeOf("function");
 		expect(commands).not.toContain("publish");
 		expect(result.deploymentOutcome).toBe("machine_evidence_pending");
 		expect((await readLocalDeploymentExecution(directory)).observations).toContainEqual(
 			expect.objectContaining({ stage: "build_publication", kind: "command_not_started" }),
 		);
 		expect(await readdir(join(directory, "retrospective-analysis-requests"))).toHaveLength(1);
+	});
+
+	it("新标准部署不能在没有发布效果时登记旧版恢复", async () => {
+		const directory = createExecutionDirectory("local-deployment-unverified-rollback-");
+		await initializeLocalDeploymentExecution(directory, {
+			...manifest(directory),
+			schemaVersion: 2,
+			previousDeploymentId: null,
+			previousDeployedSourceCommit: null,
+			runtimeBefore: null,
+			runtimeStartingState: "verified_offline",
+			runtimeStartingStateEvidenceFilePath: join(directory, "isolated-offline-evidence.json"),
+			redeploymentRequestSha256: "c".repeat(64),
+		});
+		await expect(finishLocalDeploymentExecution(directory, "rolled_back")).rejects.toThrow(
+			"尚无本次发布的已核验事实",
+		);
+		expect((await readLocalDeploymentExecution(directory)).finishedOutcome).toBeNull();
 	});
 
 	it.each([

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { runtimePtySessionProcessOwnershipSchema } from "../core/agent-session-pty-host-diagnostics-contract";
 import { getRuntimeFetch } from "../core/runtime-endpoint";
 import { lockedFileSystem } from "../fs/locked-file-system";
@@ -29,6 +29,7 @@ import {
 	localDeploymentIndependentFindingsSchema,
 } from "./local-deployment-execution-contract";
 import { analyzeLegacyLocalDeploymentExecution } from "./local-deployment-legacy-execution-analysis";
+import { assertLegacyDeploymentRollbackRestored } from "./local-deployment-registration-runtime";
 import {
 	completeLocalDeploymentTargetStageAttempt,
 	type LocalDeploymentRecoveryBudgetStage,
@@ -43,6 +44,8 @@ import {
 	LOCAL_REDEPLOYMENT_SESSION_CONTINUITY_PREFLIGHT_FILENAME,
 	readFrozenLocalRedeploymentRequest,
 } from "./local-redeployment-preparation";
+import { readLocalRedeploymentBackgroundValidationStatus } from "./local-redeployment-validation";
+import { readVersionedRollbackReceiptForDeployment } from "./local-redeployment-versioned-rollback";
 
 export const LOCAL_DEPLOYMENT_EXECUTION_RECORD_FILENAME = "local-deployment-execution.json";
 const MAXIMUM_COMMAND_ATTEMPTS_PER_RECOVERY_EVIDENCE = 2;
@@ -307,6 +310,7 @@ export interface LocalDeploymentExecutionAnalysis {
 		};
 		verifiedCheckpointFilePaths: string[];
 		failedAttemptCleanup: unknown;
+		backgroundValidation?: Awaited<ReturnType<typeof readLocalRedeploymentBackgroundValidationStatus>>;
 		sessionContinuityPreflight?: {
 			requestSha256: string;
 			status: string;
@@ -786,13 +790,14 @@ async function readFrozenLocalRedeploymentOperationalProgress(
 	frozen: FrozenLocalRedeploymentRequest,
 ) {
 	const reportPath = join(directory, "source-validation", "source-validation-evidence-reuse-report.json");
-	const [continuity, report, backupProgress, supervisorProgress] = await Promise.allSettled([
+	const [continuity, report, backupProgress, supervisorProgress, backgroundValidation] = await Promise.allSettled([
 		readJsonIfPresent(join(directory, LOCAL_REDEPLOYMENT_SESSION_CONTINUITY_PREFLIGHT_FILENAME)),
 		readJsonIfPresent(reportPath),
 		readJsonIfPresent(join(directory, "runtime-state-backup-progress.json")) as Promise<
 			NonNullable<LocalDeploymentExecutionAnalysis["operationalProgress"]>["runtimeStateBackupProgress"]
 		>,
 		readBoundRedeploymentSupervisorProgress(directory, frozen),
+		readLocalRedeploymentBackgroundValidationStatus(directory),
 	]);
 	const sessionContinuityPreflight =
 		continuity.status === "fulfilled"
@@ -867,6 +872,7 @@ async function readFrozenLocalRedeploymentOperationalProgress(
 			reportPath: boundReport ? reportPath : null,
 		},
 		runtimeStateBackupProgress: boundBackup,
+		backgroundValidation: backgroundValidation.status === "fulfilled" ? backgroundValidation.value : null,
 	};
 }
 
@@ -1405,16 +1411,54 @@ export async function executeLocalDeploymentStages(
 	deps: { runCommand: LocalDeploymentCommandRunner; readNowEpochMs?: () => number },
 ): Promise<LocalDeploymentExecutionAnalysis> {
 	const initialRecord = await readLocalDeploymentExecution(directory);
+	const manifest = initialRecord.manifest;
+	const frozen =
+		manifest.schemaVersion === 2 &&
+		(manifest.previousDeploymentId !== undefined || existsSync(join(directory, "frozen-redeployment-request.json")))
+			? await readFrozenLocalRedeploymentRequest(directory)
+			: null;
+	const { runtimeHomeDirectoryPath, runtimePort } = manifest.runtimeIdentity;
+	const dist = manifest.distributionDirectoryPath;
+	const releaseRoot = frozen?.request.versionedRelease?.releaseRootDirectoryPath;
+	const dependencyRootPath = frozen && !releaseRoot ? join(frozen.request.sourceCheckoutPath, "node_modules") : null;
+	const dependencyRoot = dependencyRootPath
+		? await realpath(dependencyRootPath).catch((error: unknown) => {
+				if (isMissingFile(error)) return dependencyRootPath;
+				throw error;
+			})
+		: null;
+	const nodeBinary = await realpath(manifest.deploymentNodeBinaryPath).catch((error: unknown) => {
+		if (isMissingFile(error) && !frozen) return manifest.deploymentNodeBinaryPath;
+		throw error;
+	});
 	let runtimeLockCompromised: Error | null = null;
-	return await lockedFileSystem.withLock(
-		{
-			type: "directory",
-			path: initialRecord.manifest.runtimeIdentity.runtimeHomeDirectoryPath,
-			lockfileName: `.local-deployment-runtime-${initialRecord.manifest.runtimeIdentity.runtimePort}.lock`,
-			onCompromised: (error) => {
-				runtimeLockCompromised = error;
+	return await lockedFileSystem.withLocks(
+		[
+			{
+				type: "directory",
+				path: runtimeHomeDirectoryPath,
+				lockfileName: `.local-deployment-runtime-${runtimePort}.lock`,
+				onCompromised: (error) => {
+					runtimeLockCompromised = error;
+				},
 			},
-		},
+			{ path: join(runtimeHomeDirectoryPath, ".local-deployment-shared-state-publication") },
+			{ path: join(dirname(dist), `.${basename(dist)}.kanban-local-publication`) },
+			// CLI 是可替换的软链，锁绑定原槽位和实际 Node 的规范槽位。
+			{ path: join(dirname(manifest.deploymentNodeBinaryPath), ".kanban-local-cli-publication") },
+			{ path: join(dirname(nodeBinary), ".kanban-local-cli-publication") },
+			...(releaseRoot ? [{ path: join(releaseRoot, ".kanban-local-release-publication") }] : []),
+			...(dependencyRoot
+				? [
+						{
+							path: join(
+								dirname(dependencyRoot),
+								`.${basename(dependencyRoot)}.kanban-local-dependency-publication`,
+							),
+						},
+					]
+				: []),
+		],
 		async () =>
 			await withExecutionLock(directory, async (assertExecutionLockHeld) => {
 				const record = await readLocalDeploymentExecution(directory);
@@ -1427,8 +1471,11 @@ export async function executeLocalDeploymentStages(
 				if (!record.finishedOutcome && !restriction) {
 					for (const stage of record.manifest.stages.slice(0, 6)) {
 						restriction = await readLocalDeploymentExecutionRestriction(directory);
-						if (restriction) break;
-						if (!(await executeOneStage(directory, record, stage, stageDeps, assertExecutionLockHeld))) break;
+						if (
+							restriction ||
+							!(await executeOneStage(directory, record, stage, stageDeps, assertExecutionLockHeld))
+						)
+							break;
 					}
 					// 清理独立于剩余部署步骤；评论需要服务，部署尚未核验时不发布完成评论。
 					restriction = await readLocalDeploymentExecutionRestriction(directory);
@@ -1504,9 +1551,24 @@ export async function restrictLocalDeploymentExecution(
 export async function finishLocalDeploymentExecution(
 	directory: string,
 	outcome: "failed" | "rolled_back" | "abandoned",
+	rollbackExecutionDirectory?: string,
 ): Promise<LocalDeploymentExecutionAnalysis> {
 	return await withExecutionLock(directory, async (assertLockHeld) => {
 		const record = await readLocalDeploymentExecution(directory);
+		const requiresRollbackEvidence =
+			outcome === "rolled_back" &&
+			record.manifest.schemaVersion === 2 &&
+			record.manifest.previousDeploymentId !== undefined;
+		if (requiresRollbackEvidence) {
+			if (!stageSucceeded(record, "build_publication")) throw new Error("尚无本次发布的已核验事实");
+			const frozen = await readFrozenLocalRedeploymentRequest(directory);
+			if (frozen.request.versionedRelease) {
+				if (!rollbackExecutionDirectory) throw new Error("登记回退需要独立的实际版本恢复回执");
+				await readVersionedRollbackReceiptForDeployment(rollbackExecutionDirectory, record.manifest);
+			} else {
+				await assertLegacyDeploymentRollbackRestored(directory, record.manifest);
+			}
+		}
 		if (record.finishedOutcome && record.finishedOutcome !== outcome)
 			throw new Error("已有结束事实，不能覆盖；更正应另存证据");
 		if (summarizeLocalDeploymentExecution(record).deploymentOutcome === "succeeded" && outcome !== "rolled_back")

@@ -4,6 +4,10 @@ import { z } from "zod";
 import { readLocalDeploymentExecution } from "./local-deployment-execution";
 import type { LocalDeploymentExecutionManifest } from "./local-deployment-execution-contract";
 import {
+	localDeploymentNativeProcessIdentitySchema,
+	proveLocalDeploymentProcessChanged,
+} from "./local-deployment-process-identity";
+import {
 	LocalRedeploymentIdentityMismatch,
 	localRedeploymentRuntimeBaselineSchema,
 	localRedeploymentSha256,
@@ -22,6 +26,7 @@ const runtimeRestartAcceptanceSchema = z.object({
 			runtimeLoadedEntrypointSha256: z.string(),
 			runtimeProcessId: z.number().int().positive(),
 			runtimeProcessStartTimeText: z.string().min(1),
+			runtimeNativeIdentity: localDeploymentNativeProcessIdentitySchema.optional(),
 			runtimeIdentity: z
 				.object({ runtimeHomeDirectoryPath: z.string(), runtimePort: z.number().int() })
 				.passthrough(),
@@ -130,9 +135,10 @@ async function recoverSuccessfulReadinessCommandOriginal(
 				continue;
 			if (
 				previousRuntime &&
-				runtime.data.runtimeProcessId === previousRuntime.processId &&
-				runtime.data.runtimeProcessStartTimeText.trim().replace(/\s+/gu, " ") ===
-					previousRuntime.processStartTimeText.trim().replace(/\s+/gu, " ")
+				!proveLocalDeploymentProcessChanged(previousRuntime, {
+					processId: runtime.data.runtimeProcessId,
+					nativeIdentity: runtime.data.runtimeNativeIdentity,
+				})
 			)
 				continue;
 			if (earliestAcceptance && earliestAcceptance.observedAtEpochMs <= result.data.finishedAtEpochMs) continue;

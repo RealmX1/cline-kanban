@@ -1,9 +1,16 @@
 import { createHash } from "node:crypto";
-import { readFile, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { lockedFileSystem } from "../fs/locked-file-system";
-import { LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER } from "./local-deployment-execution-contract";
+import {
+	LOCAL_DEPLOYMENT_IRREVERSIBLE_STAGES,
+	LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER,
+	localDeploymentCommandOriginalSchema,
+	localDeploymentExecutionRecordSchema,
+	localRedeploymentRevocationSchema,
+} from "./local-deployment-execution-contract";
 
 export const localDeploymentBlockingFailureSchema = z.strictObject({
 	classification: z.enum([
@@ -107,6 +114,145 @@ interface LocalDeploymentTargetStageAttemptInput {
 	attemptNumber: number;
 }
 
+async function hasEarlierPreservationCancellationRequest(
+	directory: string,
+	executionId: string,
+	commandFinishedAtEpochMs: number,
+): Promise<boolean> {
+	const requestsDirectory = join(directory, "retrospective-analysis-requests");
+	if ((await realpath(requestsDirectory)) !== requestsDirectory) return false;
+	for (const entry of await readdir(requestsDirectory, { withFileTypes: true })) {
+		const fingerprint = entry.name.slice(0, -5);
+		if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/u.test(entry.name)) continue;
+		try {
+			await using file = await open(join(requestsDirectory, entry.name), constants.O_RDONLY | constants.O_NOFOLLOW);
+			const stats = await file.stat();
+			if (!stats.isFile() || Math.max(stats.birthtimeMs, stats.ctimeMs, stats.mtimeMs) >= commandFinishedAtEpochMs)
+				continue;
+			const request = z
+				.object({
+					schemaVersion: z.literal(1),
+					executionId: z.literal(executionId),
+					analysisFingerprint: z.literal(fingerprint),
+					restriction: z.object({
+						kind: z.literal("permission_revoked"),
+						sourceReference: z.literal(`local-redeployment:${executionId}`),
+					}),
+					analysis: z.object({
+						deploymentOutcome: z.literal("permission_revoked"),
+						executionId: z.literal(executionId),
+						recovery: z.object({ unfinishedStage: z.literal("state_preservation") }),
+					}),
+				})
+				.safeParse(JSON.parse(await file.readFile("utf8")));
+			if (request.success) return true;
+		} catch {
+			// 缺损原件不提供证据，其余独立请求仍可证明旧执行的撤销。
+		}
+	}
+	return false;
+}
+
+export async function isClosedLocalDeploymentPreservationCancellation(
+	budget: LocalDeploymentTargetStageRecoveryBudget,
+	newExecutionId: string,
+): Promise<boolean> {
+	const attempt = budget.attempts.at(-1);
+	const failure = budget.blockingFailure;
+	if (
+		budget.stage !== "state_preservation" ||
+		!attempt ||
+		attempt.executionId === newExecutionId ||
+		failure?.classification !== "unclassified_failure" ||
+		failure.logicalResource !== budget.stage ||
+		failure.sourcePath !== undefined
+	)
+		return false;
+	try {
+		const directory = await realpath(attempt.executionDirectory);
+		const outputDirectory = join(
+			directory,
+			"stage-command-originals",
+			budget.stage,
+			`attempt-${attempt.attemptNumber}`,
+		);
+		const referencedCommand = failure.originalErrorReference === outputDirectory;
+		const referencedFailure =
+			dirname(failure.originalErrorReference) === join(directory, "stage-failure-originals", budget.stage);
+		if (
+			directory !== attempt.executionDirectory ||
+			(!referencedCommand && !referencedFailure) ||
+			(await realpath(failure.originalErrorReference)) !== failure.originalErrorReference
+		)
+			return false;
+		const readOriginal = async (path: string): Promise<unknown> => JSON.parse(await readFile(path, "utf8"));
+		const [originalFailure, revocation, record, result] = await Promise.all([
+			referencedFailure
+				? readOriginal(failure.originalErrorReference).then((value) =>
+						z
+							.object({ stage: z.literal("state_preservation"), error: z.string(), sourcePath: z.null() })
+							.parse(value),
+					)
+				: null,
+			readOriginal(join(directory, "redeployment-revocation.json")).then((value) =>
+				localRedeploymentRevocationSchema.parse(value),
+			),
+			readOriginal(join(directory, "local-deployment-execution.json")).then((value) =>
+				localDeploymentExecutionRecordSchema.parse(value),
+			),
+			readOriginal(join(outputDirectory, "command-result.json")).then((value) =>
+				localDeploymentCommandOriginalSchema.parse(value),
+			),
+		]);
+		const cancelledByGuard =
+			(originalFailure?.error === "Error: 本次重部署已有持久撤销或执行限制" ||
+				originalFailure?.error === "LocalRedeploymentOwnerInactive: 原会话持久 Stop 继续有效") &&
+			result.exitCode !== null &&
+			result.exitCode !== 0;
+		const cancelledBySignal =
+			referencedCommand &&
+			result.exitCode === null &&
+			!result.backupProgressTimedOut &&
+			(result.signal === "SIGTERM" || result.signal === "SIGKILL");
+		const terminalMatches =
+			(cancelledByGuard || cancelledBySignal) &&
+			revocation.executionId === attempt.executionId &&
+			record.manifest.executionId === attempt.executionId &&
+			(await resolveCanonicalDeploymentTargetPath(record.manifest.runtimeIdentity.runtimeHomeDirectoryPath)) ===
+				budget.target.runtimeHomeDirectoryPath &&
+			record.manifest.runtimeIdentity.runtimePort === budget.target.runtimePort &&
+			(await resolveCanonicalDeploymentTargetPath(record.manifest.distributionDirectoryPath)) ===
+				budget.target.distributionDirectoryPath &&
+			!record.observations.some((item) => LOCAL_DEPLOYMENT_IRREVERSIBLE_STAGES.has(item.stage)) &&
+			record.observations.some(
+				(item) =>
+					item.stage === budget.stage &&
+					item.kind === "command_failed" &&
+					item.attemptNumber === attempt.attemptNumber &&
+					item.commandOutputDirectory === outputDirectory &&
+					item.exitCode === result.exitCode,
+			) &&
+			result.attemptIdentity?.executionId === attempt.executionId &&
+			result.attemptIdentity.stage === budget.stage &&
+			result.attemptIdentity.attemptNumber === attempt.attemptNumber &&
+			result.attemptIdentity.commandOutputDirectory === outputDirectory &&
+			result.processWasStarted;
+		if (!terminalMatches) return false;
+		if (result.finishedAtEpochMs >= revocation.revokedAtEpochMs) return true;
+		// 旧版重复写入撤销回执会移动时间。只接受保全命令按撤销守卫退出前已持久化的同一执行撤销请求。
+		const stageCommand = record.manifest.stages.find((stage) => stage.stage === budget.stage)?.command;
+		return (
+			cancelledByGuard &&
+			record.manifest.schemaVersion === 2 &&
+			result.cwd === record.manifest.sourceCheckoutPath &&
+			JSON.stringify(result.command) === JSON.stringify(stageCommand) &&
+			(await hasEarlierPreservationCancellationRequest(directory, attempt.executionId, result.finishedAtEpochMs))
+		);
+	} catch {
+		return false;
+	}
+}
+
 export async function reserveLocalDeploymentTargetStageAttempt(
 	input: LocalDeploymentTargetStageAttemptInput & {
 		recoveryEvidenceSha256: string | null;
@@ -115,7 +261,10 @@ export async function reserveLocalDeploymentTargetStageAttempt(
 ): Promise<boolean> {
 	const { target, path } = await resolveLocalDeploymentTargetStageRecoveryBudgetLocation(input.binding, input.stage);
 	return lockedFileSystem.withLock({ path }, async () => {
-		const budget = (await readLocalDeploymentTargetStageRecoveryBudget(input.binding, input.stage)) ?? {
+		const budget: LocalDeploymentTargetStageRecoveryBudget = (await readLocalDeploymentTargetStageRecoveryBudget(
+			input.binding,
+			input.stage,
+		)) ?? {
 			schemaVersion: 1 as const,
 			target,
 			stage: input.stage,
@@ -123,6 +272,23 @@ export async function reserveLocalDeploymentTargetStageAttempt(
 			consumedRecoveryEvidence: [],
 			attempts: [],
 		};
+		const predecessor = budget.attempts.at(-1);
+		if (
+			predecessor &&
+			budget.blockingFailure &&
+			(await isClosedLocalDeploymentPreservationCancellation(budget, input.binding.executionId))
+		) {
+			const archiveId = createHash("sha256").update(JSON.stringify(predecessor)).digest("hex");
+			await lockedFileSystem.writeJsonFileAtomic(
+				join(`${path}.revoked-preservation-failures`, `${archiveId}.json`),
+				{
+					attempt: predecessor,
+					failure: budget.blockingFailure,
+				},
+				{ durable: true, fileMode: 0o600 },
+			);
+			budget.blockingFailure = null;
+		}
 		const failure = budget.blockingFailure;
 		const evidenceKey = JSON.stringify([
 			failure?.classification,

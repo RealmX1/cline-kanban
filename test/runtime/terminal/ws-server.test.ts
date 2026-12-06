@@ -1,15 +1,24 @@
 import { EventEmitter, once } from "node:events";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import serializeAddon from "@xterm/addon-serialize";
+import xterm, { type Terminal } from "@xterm/headless";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RawData } from "ws";
 import { WebSocket } from "ws";
 
-import type { RuntimeTaskSessionSummary, RuntimeTerminalWsServerMessage } from "../../../src/core/api-contract";
+import {
+	type RuntimeTaskSessionSummary,
+	type RuntimeTerminalWsServerMessage,
+	TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT,
+	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
+	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX,
+} from "../../../src/core/api-contract";
 import { getKanbanRuntimePort, setKanbanRuntimePort } from "../../../src/core/runtime-endpoint";
+import * as tuiFreezeLogger from "../../../src/diagnostics/tui-freeze-logger";
 import type { TerminalSessionListener, TerminalSessionService } from "../../../src/terminal/terminal-session-service";
-import type { TerminalRestoreSnapshot } from "../../../src/terminal/terminal-state-mirror";
+import { TerminalStateMirror } from "../../../src/terminal/terminal-state-mirror";
 import { createTerminalWebSocketBridge, type TerminalWebSocketBridge } from "../../../src/terminal/ws-server";
 
 const persistedWorkspaceStateMocks = vi.hoisted(() => ({
@@ -79,16 +88,14 @@ class FakeTerminalManager implements TerminalSessionService {
 		};
 	}
 
-	getRestoreSnapshot = vi.fn(
-		async (): Promise<TerminalRestoreSnapshot> => ({
-			snapshot: "",
-			cols: 80,
-			rows: 24,
-		}),
-	);
+	getRestoreSnapshot = vi.fn<TerminalSessionService["getRestoreSnapshot"]>(async () => ({
+		kind: "ready",
+		snapshot: { snapshot: "", cols: 80, rows: 24 },
+		isMirrorCurrent: () => true,
+	}));
 	recoverStaleSession = vi.fn(() => createSummary());
 	writeInput = vi.fn<TerminalSessionService["writeInput"]>(() => createSummary());
-	resize = vi.fn(() => true);
+	resize = vi.fn<TerminalSessionService["resize"]>(() => true);
 	pauseOutput = vi.fn(() => true);
 	resumeOutput = vi.fn(() => true);
 	stopTaskSession = vi.fn(() => createSummary());
@@ -447,9 +454,367 @@ describe("createTerminalWebSocketBridge", { timeout: TEST_TIMEOUT_MS_COVERING_NI
 			expect(terminalManager.pauseOutput.mock.calls.length).toBe(terminalManager.resumeOutput.mock.calls.length),
 		);
 	});
+	it.each(["superseded", "control-closed", "io-closed-before-snapshot", "viewer-paused"] as const)(
+		"恢复在队列中失效时跳过旧序列化，%s",
+		async (reason) => {
+			const mirror = new TerminalStateMirror(80, 24);
+			let releaseWrite = () => {};
+			const writeGate = new Promise<void>((resolve) => {
+				releaseWrite = resolve;
+			});
+			const originalWrite = xterm.Terminal.prototype.write;
+			const write = vi.spyOn(xterm.Terminal.prototype, "write").mockImplementationOnce(function (
+				this: Terminal,
+				data,
+				callback,
+			) {
+				originalWrite.call(this, data, () => void writeGate.then(callback));
+			});
+			const serialize = vi.spyOn(serializeAddon.SerializeAddon.prototype, "serialize");
+			const info = vi.spyOn(tuiFreezeLogger, "logTuiFreezeInfo");
+			const warn = vi.spyOn(tuiFreezeLogger, "logTuiFreezeWarning");
+			const readLogs = () =>
+				[...info.mock.calls, ...warn.mock.calls]
+					.map(([line]) => line)
+					.filter((line) => line.startsWith("[tui-freeze] terminal-restore "))
+					.map(
+						(line) => JSON.parse(line.slice("[tui-freeze] terminal-restore ".length)) as Record<string, unknown>,
+					);
+			const emitOutput = (data: string) => {
+				mirror.applyOutput(Buffer.from(data));
+				terminalManager.emitOutput(TASK_ID, data);
+			};
+			const endpoint = (role: string, clientId: string) =>
+				`${runtimeUrl}/api/terminal/${role}?taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=${clientId}&restoreProtocolVersion=2`;
+			terminalManager.getRestoreSnapshot.mockImplementation((_taskId, request) =>
+				mirror.getSnapshotForRestore(request),
+			);
+			terminalManager.resize.mockImplementation((_taskId, cols, rows) => {
+				mirror.resize(cols, rows);
+				return true;
+			});
+			try {
+				let io = await openQueuedWebSocket(endpoint("io", "queued-restore"));
+				emitOutput("private-before-cut");
+				let control = await openQueuedWebSocket(endpoint("control", "queued-restore"));
+				await waitForAssertion(() => expect(terminalManager.getRestoreSnapshot).toHaveBeenCalledTimes(1));
+				emitOutput("-included-in-next-snapshot");
+				if (reason === "superseded") {
+					control.socket.send(JSON.stringify({ type: "request_restore" }));
+				} else if (reason === "viewer-paused") {
+					control.socket.send(JSON.stringify({ type: "declare_output_demand", demand: "paused_output" }));
+					await waitForControlMessage(control, (message) => message.type === "output_demand_state");
+					control.socket.send(JSON.stringify({ type: "request_restore" }));
+				} else {
+					await closeSocket(reason === "control-closed" ? control.socket : io.socket);
+					await waitForAssertion(() => expect(readLogs()).toEqual([expect.objectContaining({ reason })]));
+					io = await openQueuedWebSocket(endpoint("io", "fresh-restore"));
+					control = await openQueuedWebSocket(endpoint("control", "fresh-restore"));
+				}
+				await waitForAssertion(() => expect(terminalManager.getRestoreSnapshot).toHaveBeenCalledTimes(2));
+				const [, obsoleteRequest] = terminalManager.getRestoreSnapshot.mock.calls[0];
+				expect(obsoleteRequest.isCurrent()).toBe(false);
+				expect(readLogs()).toEqual([
+					expect.objectContaining({
+						reason,
+						mirrorQueueMs: null,
+						mirrorQueueWaitUntilCancelMs: expect.any(Number),
+						serializeMs: null,
+						transportToReceiptAckMs: null,
+						browserParseMs: null,
+					}),
+				]);
+
+				control.socket.send(JSON.stringify({ type: "resize", cols: 100, rows: 30 }));
+				await waitForAssertion(() => expect(terminalManager.resize).toHaveBeenCalledTimes(1));
+				emitOutput("-live-only");
+				releaseWrite();
+				const begin = await waitForControlMessage(control, (message) => message.type === "restore_begin");
+				const chunk = await waitForControlMessage(control, (message) => message.type === "restore_chunk");
+				const end = await waitForControlMessage(control, (message) => message.type === "restore_end");
+				expect(begin).toMatchObject({ cols: 80, rows: 24 });
+				expect(chunk).toMatchObject({ snapshotPart: "private-before-cut-included-in-next-snapshot" });
+				expect(serialize).toHaveBeenCalledTimes(1);
+				expect(io.queue).toHaveLength(0);
+
+				if (end.type !== "restore_end") throw new Error("Expected restore_end");
+				const { outputVersion, streamGenerationId, restoreRequestSequenceNumber } = end;
+				const identity = { outputVersion, streamGenerationId, restoreRequestSequenceNumber };
+				control.socket.send(
+					JSON.stringify({
+						type: "restore_progress",
+						...identity,
+						outputVersion: outputVersion + 1,
+						receivedChunkCount: 1,
+						parsedByteLength: 0,
+						snapshotReceived: true,
+					}),
+				);
+				control.socket.send(
+					JSON.stringify({
+						type: "restore_complete",
+						...identity,
+						restoreRequestSequenceNumber: restoreRequestSequenceNumber + 1,
+						browserParseMs: 99,
+					}),
+				);
+				const beforeMatchingReceipt = once(control.socket, "pong");
+				control.socket.ping();
+				await beforeMatchingReceipt;
+				expect(readLogs()).toHaveLength(1);
+				expect(io.queue).toHaveLength(0);
+
+				if (reason !== "control-closed") {
+					control.socket.send(
+						JSON.stringify({
+							type: "restore_progress",
+							...identity,
+							receivedChunkCount: 1,
+							parsedByteLength: 0,
+							snapshotReceived: true,
+						}),
+					);
+				}
+				const completion = JSON.stringify({ type: "restore_complete", ...identity, browserParseMs: 12 });
+				control.socket.send(completion);
+				control.socket.send(completion);
+				await expect(waitForIoMessage(io)).resolves.toEqual(Buffer.from("-live-only"));
+				await waitForAssertion(() => expect(readLogs()).toHaveLength(2));
+				expect(readLogs().find((entry) => entry.outcome === "completed")).toMatchObject({
+					...identity,
+					outcome: "completed",
+					mirrorQueueMs: expect.any(Number),
+					serializeMs: expect.any(Number),
+					transportToReceiptAckMs: reason === "control-closed" ? null : expect.any(Number),
+					browserParseMs: 12,
+				});
+				expect(JSON.stringify(readLogs())).not.toContain("private-before-cut");
+				expect(io.queue).toHaveLength(0);
+				await expect(mirror.getSnapshot()).resolves.toMatchObject({ cols: 100, rows: 30 });
+			} finally {
+				releaseWrite();
+				await mirror.getScreenSnapshot();
+				mirror.dispose();
+				write.mockRestore();
+				serialize.mockRestore();
+				info.mockRestore();
+				warn.mockRestore();
+			}
+		},
+	);
+
+	it.each(["first-chunk", "acknowledgement"] as const)("镜像换代淘汰在途快照，%s", async (stage) => {
+		let isMirrorCurrent = true;
+		let releaseChunk = () => {};
+		const chunkGate = new Promise<void>((resolve) => {
+			releaseChunk = resolve;
+		});
+		const originalSend = WebSocket.prototype.send;
+		const send = vi.spyOn(WebSocket.prototype, "send").mockImplementation(function (this: WebSocket, ...args) {
+			const [data, optionsOrCallback] = args;
+			if (stage === "first-chunk" && typeof data === "string" && data.includes('"type":"restore_chunk"')) {
+				const callback = optionsOrCallback as (error?: Error) => void;
+				return originalSend.call(this, data, {}, (error) => void chunkGate.then(() => callback(error)));
+			}
+			return Reflect.apply(originalSend, this, args);
+		});
+		try {
+			terminalManager.getRestoreSnapshot.mockResolvedValueOnce({
+				kind: "ready",
+				snapshot: { snapshot: "old-incarnation", cols: 80, rows: 24 },
+				isMirrorCurrent: () => isMirrorCurrent,
+			});
+			const query = `taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=swap-mirror&restoreProtocolVersion=2`;
+			const io = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/io?${query}`);
+			const control = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/control?${query}`);
+			const begin = await waitForControlMessage(control, (message) => message.type === "restore_begin");
+			if (begin.type !== "restore_begin") throw new Error("Expected restore_begin");
+			const observedFrame = stage === "first-chunk" ? "restore_chunk" : "restore_end";
+			await waitForControlMessage(control, (message) => message.type === observedFrame);
+			const controlClosed = once(control.socket, "close");
+			isMirrorCurrent = false;
+			terminalManager.emitOutput(TASK_ID, "new-incarnation");
+			if (stage === "first-chunk") {
+				releaseChunk();
+			} else {
+				control.socket.send(
+					JSON.stringify({
+						type: "restore_complete",
+						streamGenerationId: begin.streamGenerationId,
+						outputVersion: begin.outputVersion,
+						restoreRequestSequenceNumber: begin.restoreRequestSequenceNumber,
+					}),
+				);
+			}
+			await controlClosed;
+			expect(control.queue.some((raw) => rawDataToBuffer(raw).includes('"type":"restore_end"'))).toBe(false);
+			expect(io.queue).toHaveLength(0);
+			// control 必须先送错误原因，但旧 IO 此时已没有进程输入资格。
+			const staleInputProcessed = once(io.socket, "pong");
+			io.socket.send("old-screen-input");
+			io.socket.ping();
+			await staleInputProcessed;
+			expect(terminalManager.writeInput).not.toHaveBeenCalled();
+		} finally {
+			releaseChunk();
+			send.mockRestore();
+		}
+	});
+
+	it.each(["替换 IO", "保留 IO"] as const)("镜像换代拒绝后，%s 在当前快照确认前都不能写入", async (mode) => {
+		const replaceIo = mode === "替换 IO";
+		let isMirrorCurrent = true;
+		terminalManager.getRestoreSnapshot.mockResolvedValueOnce({
+			kind: "ready",
+			snapshot: { snapshot: "old-screen", cols: 80, rows: 24 },
+			isMirrorCurrent: () => isMirrorCurrent,
+		});
+		const query = `taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=revoked-input${replaceIo ? "&restoreProtocolVersion=2" : ""}`;
+		const ioUrl = `${runtimeUrl}/api/terminal/io?${query}`;
+		const controlUrl = `${runtimeUrl}/api/terminal/control?${query}`;
+		const originalIo = await openQueuedWebSocket(ioUrl);
+		const originalControl = await openQueuedWebSocket(controlUrl);
+		const restoreFrameType = replaceIo ? "restore_end" : "restore";
+		const rejectedSnapshot = await waitForControlMessage(
+			originalControl,
+			(message) => message.type === restoreFrameType,
+		);
+		if (rejectedSnapshot.type !== "restore_end" && rejectedSnapshot.type !== "restore") {
+			throw new Error("Expected restore frame");
+		}
+		isMirrorCurrent = false;
+		const rejection = once(originalControl.socket, "close");
+		originalControl.socket.send(
+			JSON.stringify(
+				rejectedSnapshot.type === "restore_end"
+					? {
+							type: "restore_progress",
+							streamGenerationId: rejectedSnapshot.streamGenerationId,
+							outputVersion: rejectedSnapshot.outputVersion,
+							restoreRequestSequenceNumber: rejectedSnapshot.restoreRequestSequenceNumber,
+							receivedChunkCount: rejectedSnapshot.chunkCount,
+							parsedByteLength: 0,
+							snapshotReceived: true,
+						}
+					: { type: "restore_complete" },
+			),
+		);
+		expect((await rejection)[0]).toBe(TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE);
+
+		const io = replaceIo ? await openQueuedWebSocket(ioUrl) : originalIo;
+		const staleInputProcessed = once(io.socket, "pong");
+		io.socket.send("from-rejected-restore");
+		io.socket.ping();
+		await staleInputProcessed;
+		expect(terminalManager.writeInput).not.toHaveBeenCalled();
+
+		const control = await openQueuedWebSocket(controlUrl);
+		const currentSnapshot = await waitForControlMessage(control, (message) => message.type === restoreFrameType);
+		if (currentSnapshot.type !== "restore_end" && currentSnapshot.type !== "restore") {
+			throw new Error("Expected restore frame");
+		}
+		terminalManager.emitOutput(TASK_ID, "on-current-screen");
+		control.socket.send(
+			JSON.stringify({
+				type: "restore_complete",
+				streamGenerationId: currentSnapshot.streamGenerationId,
+				outputVersion: currentSnapshot.outputVersion,
+				restoreRequestSequenceNumber: currentSnapshot.restoreRequestSequenceNumber,
+			}),
+		);
+		await expect(waitForIoMessage(io)).resolves.toEqual(Buffer.from("on-current-screen"));
+		io.socket.send("from-current-screen");
+		await waitForAssertion(() =>
+			expect(terminalManager.writeInput).toHaveBeenCalledExactlyOnceWith(
+				TASK_ID,
+				Buffer.from("from-current-screen"),
+			),
+		);
+	});
+
+	it("两次空镜像之间的会话输出不会接在旧空快照后", async () => {
+		let isMirrorCurrent = true;
+		terminalManager.getRestoreSnapshot.mockResolvedValueOnce({
+			kind: "ready",
+			snapshot: null,
+			isMirrorCurrent: () => isMirrorCurrent,
+		});
+		const query = `taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=empty-mirror&restoreProtocolVersion=2`;
+		const io = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/io?${query}`);
+		const control = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/control?${query}`);
+		const end = await waitForControlMessage(control, (message) => message.type === "restore_end");
+		if (end.type !== "restore_end") throw new Error("Expected restore_end");
+
+		// 模拟管理器在两次空镜像之间侦测到一次镜像退役。
+		terminalManager.emitOutput(TASK_ID, "from-retired-session");
+		isMirrorCurrent = false;
+		const rejected = once(control.socket, "close");
+		control.socket.send(
+			JSON.stringify({
+				type: "restore_complete",
+				streamGenerationId: end.streamGenerationId,
+				outputVersion: end.outputVersion,
+				restoreRequestSequenceNumber: end.restoreRequestSequenceNumber,
+			}),
+		);
+		const [code, reason] = await rejected;
+		expect(code).toBe(TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE);
+		expect(String(reason)).toBe(
+			`${TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX}${end.restoreRequestSequenceNumber}`,
+		);
+		expect(io.queue).toHaveLength(0);
+	});
+
+	it("上一份快照触发的正常 IO 换线不会取消排队中的新恢复", async () => {
+		const query = `taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=rotate-io&restoreProtocolVersion=2`;
+		const oldIo = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/io?${query}`);
+		const control = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/control?${query}`);
+		await waitForControlMessage(control, (message) => message.type === "restore_end");
+		let resumeSnapshot = () => {};
+		const snapshotGate = new Promise<void>((resolve) => {
+			resumeSnapshot = resolve;
+		});
+		terminalManager.getRestoreSnapshot.mockImplementationOnce(async () => {
+			await snapshotGate;
+			return {
+				kind: "ready",
+				snapshot: { snapshot: "latest-screen", cols: 80, rows: 24 },
+				isMirrorCurrent: () => true,
+			};
+		});
+		try {
+			control.socket.send(JSON.stringify({ type: "request_restore" }));
+			await waitForAssertion(() => expect(terminalManager.getRestoreSnapshot).toHaveBeenCalledTimes(2));
+			const oldIoClosed = once(oldIo.socket, "close");
+			oldIo.socket.close(1000, TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT);
+			await oldIoClosed;
+			const newIo = await openQueuedWebSocket(`${runtimeUrl}/api/terminal/io?${query}`);
+			resumeSnapshot();
+			const end = await waitForControlMessage(control, (message) => message.type === "restore_end");
+			if (end.type !== "restore_end") throw new Error("Expected restore_end");
+			expect(end.restoreRequestSequenceNumber).toBe(2);
+			terminalManager.emitOutput(TASK_ID, "on-new-io");
+			control.socket.send(
+				JSON.stringify({
+					type: "restore_complete",
+					streamGenerationId: end.streamGenerationId,
+					outputVersion: end.outputVersion,
+					restoreRequestSequenceNumber: end.restoreRequestSequenceNumber,
+				}),
+			);
+			await expect(waitForIoMessage(newIo)).resolves.toEqual(Buffer.from("on-new-io"));
+		} finally {
+			resumeSnapshot();
+		}
+	});
+
 	it("新端协商 64KiB UTF-8 分片，完整身份确认前不放出实时输出", async () => {
 		const snapshot = "中文😀\x1b[32m重绘\x1b[0m\r\n".repeat(12_000);
-		terminalManager.getRestoreSnapshot.mockResolvedValue({ snapshot, cols: 80, rows: 24 });
+		terminalManager.getRestoreSnapshot.mockResolvedValue({
+			kind: "ready",
+			snapshot: { snapshot, cols: 80, rows: 24 },
+			isMirrorCurrent: () => true,
+		});
 		const io = await openQueuedWebSocket(
 			`${runtimeUrl}/api/terminal/io?taskId=${TASK_ID}&workspaceId=${WORKSPACE_ID}&clientId=chunked`,
 		);
@@ -1035,7 +1400,11 @@ describe("createTerminalWebSocketBridge", { timeout: TEST_TIMEOUT_MS_COVERING_NI
 
 		// A returning hidden tab asks for the latest screen. The server should serialize a
 		// fresh snapshot and resend it (the second getRestoreSnapshot call).
-		terminalManager.getRestoreSnapshot.mockResolvedValueOnce({ snapshot: "fresh-snap", cols: 80, rows: 24 });
+		terminalManager.getRestoreSnapshot.mockResolvedValueOnce({
+			kind: "ready",
+			snapshot: { snapshot: "fresh-snap", cols: 80, rows: 24 },
+			isMirrorCurrent: () => true,
+		});
 		controlSocket.socket.send(JSON.stringify({ type: "request_restore" }));
 
 		const resnapshot = await waitForControlMessage(

@@ -1,0 +1,344 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import type * as LocalDeploymentProcessIdentityModule from "../../../src/deployment/local-deployment-process-identity";
+import type * as LocalRedeploymentPreparationModule from "../../../src/deployment/local-redeployment-preparation";
+import {
+	type FrozenLocalRedeploymentRequest,
+	LocalRedeploymentOwnerInactive,
+	localRedeploymentSha256,
+} from "../../../src/deployment/local-redeployment-preparation";
+import {
+	assertLocalRedeploymentBackgroundNotificationCurrent,
+	assertLocalRedeploymentFullValidationAllowsPublication,
+	dispatchLocalRedeploymentBackgroundValidation,
+	smokeLocalRedeploymentPackagedRelease,
+	writeLocalRedeploymentBackgroundValidationIntent,
+	writeLocalRedeploymentValidationPlans,
+} from "../../../src/deployment/local-redeployment-validation";
+import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+
+const doubles = vi.hoisted(() => ({
+	currentOwner: vi.fn<() => Promise<FrozenLocalRedeploymentRequest["owner"]>>(),
+	execute: vi.fn(async () => ({ stdout: "", stderr: "" })),
+	readFrozen: vi.fn<() => Promise<FrozenLocalRedeploymentRequest>>(),
+	exitProof: vi.fn(async () => true),
+	readRecords: vi.fn<() => Promise<unknown[]>>(),
+	runtimeFetch: vi.fn<typeof fetch>(),
+}));
+
+vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
+	const actual = await importOriginal<typeof LockedFileSystemModule>();
+	const guardedTestDirectory = process.env.TMPDIR;
+	if (!guardedTestDirectory) throw new Error("必须经守卫测试提供临时目录");
+	return { ...actual, lockedFileSystem: await actual.LockedFileSystem.forIsolatedTestDirectory(guardedTestDirectory) };
+});
+
+vi.mock("../../../src/deployment/local-redeployment-preparation", async (importOriginal) => {
+	const actual = await importOriginal<typeof LocalRedeploymentPreparationModule>();
+	return {
+		...actual,
+		executeLocalRedeploymentFile: doubles.execute,
+		readFrozenLocalRedeploymentRequest: doubles.readFrozen,
+		assertLocalRedeploymentOwnerStillEligible: vi.fn(async () => undefined),
+		resolveLocalRedeploymentCurrentOwner: doubles.currentOwner,
+	};
+});
+
+vi.mock("../../../src/deployment/local-redeployment-failed-attempt-artifact-cleanup", () => ({
+	hasConfirmedLocalRedeploymentProcessExit: doubles.exitProof,
+}));
+
+vi.mock("../../../src/task-command-execution/task-command-execution-store", () => ({
+	readTaskCommandExecutions: doubles.readRecords,
+}));
+
+vi.mock("../../../src/core/runtime-endpoint", () => ({ getRuntimeFetch: async () => doubles.runtimeFetch }));
+
+vi.mock("../../../src/deployment/local-deployment-process-identity", async (importOriginal) => ({
+	...(await importOriginal<typeof LocalDeploymentProcessIdentityModule>()),
+	readLocalDeploymentNativeProcessIdentity: vi.fn(async () => ({
+		systemBootIdentity: "isolated-boot",
+		nativeProcessGenerationIdentity: "darwin_unique_process_id:42",
+	})),
+}));
+
+afterEach(() => {
+	vi.clearAllMocks();
+	vi.unstubAllEnvs();
+});
+
+function fixture() {
+	const isolation = createIsolatedGitTestWorkspaceFixture();
+	onTestFinished(isolation.cleanup);
+	const directory = isolation.fixtureRootDirectoryPath;
+	const runtimeHomeDirectoryPath = join(directory, "runtime-home");
+	const frozen: FrozenLocalRedeploymentRequest = {
+		request: {
+			schemaVersion: 1,
+			executionId: "032609d8-7508-4bdc-b202-1d7bd7da8a14",
+			workspaceId: "test-workspace",
+			taskId: "test-task",
+			originatingTaskWorktreePath: directory,
+			sourceCheckoutPath: directory,
+			candidateSourceCommit: "a".repeat(40),
+			deploymentNodeBinaryPath: process.execPath,
+			distributionDirectoryPath: join(directory, "dist"),
+			runtimeIdentity: { runtimeHomeDirectoryPath, runtimeHost: "127.0.0.1", runtimePort: 39884 },
+			serviceLaunch: { command: [process.execPath] },
+			authorization: { sourceReference: "test", userRequestQuote: "隔离部署" },
+		},
+		requestSha256: "b".repeat(64),
+		executorSha256: "c".repeat(64),
+		npmCliEntrypointPath: join(directory, "npm"),
+		serviceExecutableSha256: "d".repeat(64),
+		owner: {
+			taskIncarnationCreatedAtEpochMs: 1,
+			conversationSessionId: "test-session",
+			nativeSessionId: "test-native-session",
+			runtimeSessionIncarnationId: "test-launch",
+			worktreeIdentity: { realPath: directory, device: 1, inode: 2, createdAtEpochMs: 1 },
+		},
+	};
+	doubles.readFrozen.mockResolvedValue(frozen);
+	doubles.currentOwner.mockResolvedValue(frozen.owner);
+	doubles.readRecords.mockResolvedValue([
+		{
+			taskId: frozen.request.taskId,
+			idempotencyKey: `local-redeployment:${frozen.request.executionId}`,
+			specification: { materialSha256: localRedeploymentSha256(JSON.stringify(frozen)) },
+			revokedAtEpochMs: null,
+			revocationFile: join(directory, "parent-revocation.json"),
+		},
+	]);
+	return { directory, frozen, runtimeHomeDirectoryPath };
+}
+
+it("将受守卫快验与完整运行时验证分别冻结，拒绝恢复时换计划", async () => {
+	const { directory, frozen } = fixture();
+	const plans = await writeLocalRedeploymentValidationPlans(directory, frozen, { fast: true, extended: true });
+	const fast = JSON.parse(await readFile(plans.sourceValidationPlanPath, "utf8"));
+	const full = JSON.parse(await readFile(plans.fullRuntimeValidationPlanPath ?? "", "utf8"));
+	expect(fast.commands.map((entry: { name: string }) => entry.name)).toEqual([
+		"runtime-typecheck",
+		"web-typecheck",
+		"release-critical-runtime-tests",
+		"release-protocol-integration-tests",
+		"web-tests",
+		"source-lint",
+	]);
+	expect(fast.commands[2].argv.slice(2, 7)).toEqual(["run", "test:guarded", "--", "--project", "precommit-safe"]);
+	expect(fast.commands[2].argv).toHaveLength(19);
+	expect(fast.commands[3].argv).toContain("runtime-integration");
+	expect(full.commands).toEqual([
+		{
+			name: "runtime-tests",
+			argv: [frozen.request.deploymentNodeBinaryPath, frozen.npmCliEntrypointPath, "run", "test"],
+			timeoutMs: 3_600_000,
+		},
+	]);
+	await expect(writeLocalRedeploymentValidationPlans(directory, frozen, { fast: false })).rejects.toThrow("已冻结");
+});
+
+it.each([
+	["quality_validation_failed", "quality_validation_failed"],
+	["reused_source_evidence", "verified"],
+	["missing_check", "pending"],
+] as const)("完整验证的 %s 只读门禁返回 %s", async (decision, status) => {
+	const { directory, frozen } = fixture();
+	await writeLocalRedeploymentValidationPlans(directory, frozen, { fast: true });
+	const output = join(directory, "full-runtime-validation");
+	await mkdir(output);
+	await writeFile(
+		join(output, "source-validation-evidence-reuse-report.json"),
+		JSON.stringify({
+			candidateSourceCommit: frozen.request.candidateSourceCommit,
+			status: "inspection_complete",
+			sourceValidationCheckResults: [{ name: "runtime-tests", decision }],
+		}),
+	);
+	expect(await assertLocalRedeploymentFullValidationAllowsPublication(directory, frozen)).toMatchObject({ status });
+	expect(doubles.execute).toHaveBeenCalledOnce();
+});
+
+async function backgroundFixture() {
+	const { directory, frozen, runtimeHomeDirectoryPath } = fixture();
+	await writeLocalRedeploymentValidationPlans(directory, frozen, { fast: true });
+	const candidate = join(directory, "candidate-source-checkout", "dist");
+	await mkdir(candidate, { recursive: true });
+	const entrypoint = "isolated validated candidate";
+	await writeFile(join(candidate, "cli.js"), entrypoint);
+	await writeLocalRedeploymentBackgroundValidationIntent(directory, frozen, localRedeploymentSha256("isolated"));
+	const receipt = JSON.stringify({
+		deploymentId: frozen.request.executionId,
+		deployedSourceCommit: frozen.request.candidateSourceCommit,
+	});
+	await mkdir(runtimeHomeDirectoryPath);
+	await writeFile(join(runtimeHomeDirectoryPath, "last-deployed-source-commit.json"), receipt);
+	await writeFile(join(directory, "deployment-record-receipt.json"), receipt);
+	vi.stubEnv("KANBAN_COMMAND_EXECUTION_EXIT_CONFIRMATION_FILE", join(directory, "parent-exit"));
+	const diagnostic = {
+		runtimeIdentity: { runtimeHomeDirectoryPath, runtimePort: frozen.request.runtimeIdentity.runtimePort },
+		runtimeProcessId: 123,
+		runtimeLoadedEntrypointSha256: localRedeploymentSha256(entrypoint),
+		supportsBackgroundTaskCommandPresentation: true,
+	};
+	const archivedStatus = async () =>
+		JSON.parse(await readFile(join(directory, "background-validation-status.json"), "utf8"));
+	const requests = () => doubles.runtimeFetch.mock.calls.filter(([, init]) => init?.method === "POST");
+	return { directory, frozen, diagnostic, archivedStatus, requests };
+}
+
+it("父进程未确认退出时保留待派发意图", async () => {
+	const { directory, archivedStatus } = await backgroundFixture();
+	doubles.exitProof.mockResolvedValueOnce(false);
+	await expect(dispatchLocalRedeploymentBackgroundValidation(directory)).rejects.toThrow("尚未确认退出");
+	expect(doubles.runtimeFetch).not.toHaveBeenCalled();
+	expect(await archivedStatus()).toMatchObject({ status: "pending" });
+});
+
+it("线上未知保持稳定子键和旧规格，父 Stop 终止后续派发", async () => {
+	const { directory, frozen, diagnostic, archivedStatus, requests } = await backgroundFixture();
+	doubles.runtimeFetch.mockImplementation(async (_url, init) =>
+		init?.method === "POST" ? new Response(null, { status: 503 }) : Response.json({ result: { data: diagnostic } }),
+	);
+	const owner = { ...frozen.owner, runtimeSessionIncarnationId: "authorized-new-generation" };
+	doubles.currentOwner.mockResolvedValue(owner as NonNullable<FrozenLocalRedeploymentRequest["owner"]>);
+	await expect(dispatchLocalRedeploymentBackgroundValidation(directory)).rejects.toThrow("尚未确认");
+	await expect(dispatchLocalRedeploymentBackgroundValidation(directory)).rejects.toThrow("尚未确认");
+	let capturedKey: string | undefined;
+	for (const [, init] of requests()) {
+		const data = JSON.parse(String(init?.body));
+		capturedKey ??= data.idempotencyKey;
+		expect(data.idempotencyKey).toBe(capturedKey);
+		expect(data.expectedOwner).toEqual(owner);
+		expect(data.specification).not.toHaveProperty("background");
+		expect(JSON.parse(await readFile(data.specification.continuationNoticesFile, "utf8"))).toMatchObject({
+			notices: [],
+			backgroundPresentation: { materialSha256: data.specification.materialSha256 },
+		});
+	}
+	const parentRevocationPath = join(directory, "parent-revocation.json");
+	await writeFile(parentRevocationPath, "{}");
+	await dispatchLocalRedeploymentBackgroundValidation(directory);
+	expect(requests()).toHaveLength(2);
+	expect(await archivedStatus()).toMatchObject({ status: "cancelled" });
+}, 15_000);
+
+it("marker 相同但线上实际加载另一候选时归档为已取代，跳过派发", async () => {
+	const { directory, diagnostic, archivedStatus, requests } = await backgroundFixture();
+	doubles.runtimeFetch.mockResolvedValue(
+		new Response(
+			JSON.stringify({
+				result: { data: { ...diagnostic, runtimeLoadedEntrypointSha256: "e".repeat(64) } },
+			}),
+		),
+	);
+	await dispatchLocalRedeploymentBackgroundValidation(directory);
+	expect(requests()).toHaveLength(0);
+	expect(await archivedStatus()).toMatchObject({ status: "superseded" });
+});
+
+it("遇到不支持旧兼容扩展的运行实例时保留有限重试事实", async () => {
+	const { directory, diagnostic, archivedStatus, requests } = await backgroundFixture();
+	const { supportsBackgroundTaskCommandPresentation, ...legacyDiagnostic } = diagnostic;
+	expect(supportsBackgroundTaskCommandPresentation).toBe(true);
+	doubles.runtimeFetch.mockResolvedValue(Response.json({ result: { data: legacyDiagnostic } }));
+	await expect(dispatchLocalRedeploymentBackgroundValidation(directory)).rejects.toThrow("等待支持");
+	expect(requests()).toHaveLength(0);
+	expect(await archivedStatus()).toMatchObject({ status: "pending" });
+	expect(JSON.parse(await readFile(join(directory, "background-validation-dispatch-attempts.json"), "utf8"))).toEqual({
+		attempts: 1,
+	});
+});
+
+it("登记前 Done 取消后台测试且不向线上实例发起请求", async () => {
+	const { directory, archivedStatus, requests } = await backgroundFixture();
+	doubles.currentOwner.mockRejectedValueOnce(new LocalRedeploymentOwnerInactive("任务已关闭"));
+	await dispatchLocalRedeploymentBackgroundValidation(directory);
+	expect(requests()).toHaveLength(0);
+	expect(await archivedStatus()).toMatchObject({ status: "cancelled", error: "任务已关闭" });
+});
+
+it("同一本地发布重启换代后拒绝旧代挂起通知", async () => {
+	const { directory, diagnostic } = await backgroundFixture();
+	const intent = JSON.parse(await readFile(join(directory, "background-validation-intent.json"), "utf8"));
+	const nativeIdentity = {
+		systemBootIdentity: "isolated-boot",
+		nativeProcessGenerationIdentity: "darwin_unique_process_id:42",
+	};
+	const evidenceSha256 = localRedeploymentSha256(
+		JSON.stringify({
+			intent,
+			observation: { state: "current", nativeIdentity, processId: diagnostic.runtimeProcessId },
+		}),
+	);
+	await writeFile(
+		join(directory, "background-validation-result.json"),
+		JSON.stringify({
+			disposition: "agent_judgment_required",
+			releaseGenerationSha256: evidenceSha256,
+		}),
+	);
+	doubles.runtimeFetch.mockImplementation(async () => Response.json({ result: { data: diagnostic } }));
+	await expect(assertLocalRedeploymentBackgroundNotificationCurrent(directory)).resolves.toEqual({ evidenceSha256 });
+	diagnostic.runtimeProcessId = 124;
+	await expect(assertLocalRedeploymentBackgroundNotificationCurrent(directory)).rejects.toThrow("结果代际已经退出");
+});
+
+it.each([true, false, undefined, "true"] as const)(
+	"后台能力必须来自绑定产物实际启动后的诊断，报告值 %s",
+	async (capability) => {
+		const { directory, frozen } = fixture();
+		const distributionDirectoryPath = join(directory, "isolated-candidate-distribution");
+		await mkdir(distributionDirectoryPath);
+		const entrypoint = [
+			"const { createServer } = require('node:http');",
+			"const { createHash } = require('node:crypto');",
+			"const { readFileSync } = require('node:fs');",
+			"const { join } = require('node:path');",
+			"const entrypointSha256 = createHash('sha256').update(readFileSync(__filename)).digest('hex');",
+			"const runtimeHomeDirectoryPath = join(process.env.HOME, '.cline', 'kanban');",
+			"const server = createServer((request, response) => {",
+			"  if (request.url === '/') return response.end('<html>isolated candidate</html>');",
+			"  const data = request.url.endsWith('getConfig') ? { detectedCommands: [] } : {",
+			"    runtimeProcessId: process.pid, runtimeLoadedEntrypointSha256: entrypointSha256,",
+			"    runtimeIdentity: { runtimeHomeDirectoryPath, runtimePort: server.address().port },",
+			JSON.stringify({ supportsBackgroundTaskCommandPresentation: capability }).slice(1, -1),
+			"  };",
+			"  response.setHeader('content-type', 'application/json');",
+			"  response.end(JSON.stringify({ result: { data } }));",
+			"});",
+			"server.listen(0, '127.0.0.1', () => process.stdout.write('Cline Kanban running at http://127.0.0.1:' + server.address().port + '\\n'));",
+		].join("\n");
+		await writeFile(join(distributionDirectoryPath, "cli.js"), entrypoint);
+		const target = {
+			sourceCommit: frozen.request.candidateSourceCommit,
+			distributionSha256: "b".repeat(64),
+			entrypointSha256: localRedeploymentSha256(entrypoint),
+			nodeBinarySha256: "c".repeat(64),
+			nodeBinaryPath: process.execPath,
+			distributionDirectoryPath,
+			installedDependencyMetadataSha256: "d".repeat(64),
+		};
+		const receiptPath = join(directory, "packaged-release-smoke-receipt.json");
+		const requireCapability = () =>
+			smokeLocalRedeploymentPackagedRelease(directory, target, { requireBackgroundValidationSupport: true });
+		if (capability === true) {
+			await requireCapability();
+			expect(JSON.parse(await readFile(receiptPath, "utf8"))).toMatchObject({
+				supportsBackgroundTaskCommandPresentation: true,
+			});
+			await requireCapability();
+			expect(doubles.execute).toHaveBeenCalledTimes(2);
+			return;
+		}
+		await smokeLocalRedeploymentPackagedRelease(directory, target);
+		expect(JSON.parse(await readFile(receiptPath, "utf8"))).not.toHaveProperty(
+			"supportsBackgroundTaskCommandPresentation",
+		);
+		await expect(requireCapability()).rejects.toThrow(/未声明支持后台完整验证.*full_before_publication/u);
+		expect(doubles.execute).toHaveBeenCalledTimes(4);
+	},
+);

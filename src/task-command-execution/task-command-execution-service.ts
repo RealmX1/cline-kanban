@@ -30,6 +30,7 @@ import { readOnlyTaskCommandExecutionRecoveryEvidenceObservation } from "./read-
 import {
 	assertTaskCommandContinuationNoticeStillEligible,
 	formatTaskCommandContinuationNotice,
+	hasBackgroundTaskCommandPresentation,
 	readEligibleTaskCommandContinuationNotices,
 } from "./task-command-execution-continuation-notices";
 import { recoverOwnedCommandPostProcessExitCleanup } from "./task-command-execution-post-process-exit-cleanup";
@@ -351,6 +352,7 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 		);
 	};
 	const retainOwnedWait = async (record: TaskCommandExecutionRecord) => {
+		if (await hasBackgroundTaskCommandPresentation(record)) return;
 		const current = await inspect(record.workspaceId, record);
 		if (
 			stopped ||
@@ -905,11 +907,6 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 							},
 				);
 			}
-			try {
-				await assertOwnership(record, false, true);
-			} catch {
-				return;
-			}
 			let result: Record<string, unknown> | null = null;
 			try {
 				result = JSON.parse(await readFile(record.specification.resultFile, "utf8")) as Record<string, unknown>;
@@ -917,6 +914,29 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 				/* 原件未出现或写入未完成，继续等待机器证据。 */
 			}
 			const disposition = result?.disposition ?? record.businessDisposition;
+			const background = result !== null && (await hasBackgroundTaskCommandPresentation(record));
+			if (background && (disposition === "agent_review_ready" || disposition === "agent_judgment_required")) {
+				if (record.launchState !== "exited") {
+					if ((await (deps.inspectWorker ?? inspectOwnedCommandSupervisor)(record)) !== "exited") return;
+					record = await update(workspaceId, executionId, (value) =>
+						value.revokedAtEpochMs !== null || value.launchNonce !== record.launchNonce
+							? value
+							: {
+									...value,
+									launchState: "exited",
+									businessDisposition: disposition,
+									progress: result,
+									recovery: null,
+								},
+					);
+				}
+				if (!(await readEligibleTaskCommandContinuationNotices(record, result)).length) return;
+			}
+			try {
+				await assertOwnership(record, false, true);
+			} catch {
+				return;
+			}
 			if (result?.disposition === "cancelled") {
 				await cancel(workspaceId, record, {
 					source: "producer_cancellation_result",
@@ -926,6 +946,7 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 				return;
 			}
 			const notices = await readEligibleTaskCommandContinuationNotices(record, result);
+
 			for (const notice of notices) {
 				const prior = [
 					...record.resultDeliveryHistory,

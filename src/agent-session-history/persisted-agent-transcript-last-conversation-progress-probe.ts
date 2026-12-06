@@ -6,6 +6,7 @@ import type {
 	RuntimeAgentNativeConversationSessionIdentity,
 	RuntimeLastConversationProgressObservation,
 } from "../core/api-contract";
+import { resolveVerifiedAntigravityNativeTranscriptPath } from "./antigravity-native-transcript";
 import { parseTranscriptJsonRecord, readBoundedJsonLines } from "./bounded-agent-transcript-reader";
 import {
 	codexTranscriptMetadataMatchesPersistentMainConversation,
@@ -31,7 +32,7 @@ export function getPersistedAgentTranscriptProbeCacheSizeForTests(): number {
 export function supportsPersistedAgentTranscriptConversationProgressProbe(
 	agentId: RuntimeAgentId | null | undefined,
 ): boolean {
-	return agentId === "claude" || agentId === "omp" || agentId === "codex";
+	return agentId === "claude" || agentId === "omp" || agentId === "codex" || agentId === "antigravity";
 }
 export interface PersistedAgentTranscriptProbeInput {
 	agentId: RuntimeAgentId | null | undefined;
@@ -56,15 +57,22 @@ export async function probePersistedAgentTranscriptLastConversationProgress(
 	input: PersistedAgentTranscriptProbeInput,
 ): Promise<RuntimeLastConversationProgressObservation | null> {
 	const identity = input.agentNativeConversationSessionIdentity;
-	const filePath = identity?.transcriptPath?.trim();
 	if (
 		!identity ||
-		!filePath ||
 		!identity.nativeSessionId.trim() ||
 		identity.sourceAgentId !== input.agentId ||
 		!supportsPersistedAgentTranscriptConversationProgressProbe(input.agentId)
 	)
 		return null;
+	const filePath =
+		identity.sourceAgentId === "antigravity"
+			? await resolveVerifiedAntigravityNativeTranscriptPath({
+					conversationId: identity.nativeSessionId,
+					recordedTranscriptPath: identity.transcriptPath,
+					homeDirectoryPath: input.homeDirectoryPath,
+				})
+			: identity.transcriptPath?.trim();
+	if (!filePath) return null;
 	try {
 		const metadata =
 			identity.sourceAgentId === "codex"

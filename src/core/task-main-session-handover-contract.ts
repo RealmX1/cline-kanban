@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const taskMainSessionHandoverAgentIdSchema = z.enum([
+	"antigravity",
 	"claude",
 	"codex",
 	"cursor",
@@ -10,7 +11,14 @@ export const taskMainSessionHandoverAgentIdSchema = z.enum([
 	"omp",
 ]);
 export type TaskMainSessionHandoverAgentId = z.infer<typeof taskMainSessionHandoverAgentIdSchema>;
-export const taskMainSessionHandoverExistingPeerAgentIdSchema = z.enum(["claude", "codex", "cursor", "kimi", "omp"]);
+export const taskMainSessionHandoverExistingPeerAgentIdSchema = z.enum([
+	"antigravity",
+	"claude",
+	"codex",
+	"cursor",
+	"kimi",
+	"omp",
+]);
 const contextInheritanceModeSchema = z.enum([
 	"fresh_context_with_handover_material",
 	"fork_complete_native_conversation",

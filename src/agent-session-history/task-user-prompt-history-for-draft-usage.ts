@@ -8,6 +8,7 @@ import {
 import type { RuntimeAgentNativeConversationSessionIdentity } from "../core/api-contract";
 import { runInterWorkUnitRelationLedgerClientOperationOfActiveKanbanRuntimeLiveCapture } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
 import { loadPersistedWorkspaceSessionsById } from "../state/workspace-state";
+import { resolveVerifiedAntigravityNativeTranscriptPath } from "./antigravity-native-transcript";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
 import {
 	openCodexTranscriptReadSource,
@@ -104,7 +105,13 @@ export async function readTaskUserPromptHistoryForDraftUsage(input: {
 
 	async function* prompts(): AsyncGenerator<TaskUserPromptForDraftUsage> {
 		for (const identity of identities.values()) {
-			const path = identity.transcriptPath;
+			const path =
+				identity.sourceAgentId === "antigravity"
+					? await resolveVerifiedAntigravityNativeTranscriptPath({
+							conversationId: identity.nativeSessionId,
+							recordedTranscriptPath: identity.transcriptPath,
+						})
+					: identity.transcriptPath;
 			if (
 				!path ||
 				(!path.endsWith(".jsonl") && !(identity.sourceAgentId === "codex" && path.endsWith(".jsonl.zst")))

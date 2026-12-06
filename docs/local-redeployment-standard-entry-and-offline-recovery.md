@@ -35,17 +35,19 @@
 ```
 
 ```sh
-"$DEPLOYMENT_NODE" "$INSTALLED_DEPLOYMENT_EXECUTOR" prepare-redeployment \
+"$DEPLOYMENT_NODE" "$INSTALLED_DEPLOYMENT_EXECUTOR" redeploy \
   --execution-directory "$EXECUTION_DIRECTORY" --request-file "$REQUEST_FILE"
-"$DEPLOYMENT_NODE" "$INSTALLED_DEPLOYMENT_EXECUTOR" start-redeployment \
-  --execution-directory "$EXECUTION_DIRECTORY"
 ```
+
+统一入口先持久绑定执行身份、请求和两份工具摘要，再准备与启动。重试复用同一目录、请求和工具。历史执行用原冻结工具的 `start-redeployment` 接续；旧执行器的开始命令仍分为 `prepare-redeployment` 和 `start-redeployment`。
 
 准备只冻结请求、工具摘要和统一命令规格。启动后在私有 checkout 固定 commit、独立安装根与 Web 依赖、复用源码验证证据、显式指定私有生产输出。每个实际命令保存意图、stdout、stderr 和退出事实。请求是数据文件，八阶段脚本与观察器由程序生成。
 
 状态保全使用准备时冻结的执行器。若已安装执行器早于所需的备份范围修复，用包含该修复且已验证的打包执行器准备经授权的新一轮部署。
 
 标准源码验证计划同时包含运行时与 Web 类型检查、各自测试以及源码 lint。可选字段 `sourceValidationEvidenceFilePaths` 只引用已绑定候选的上游回执或原件。部署使用随执行器冻结的验证工具、逐项核对原命令与候选完整树；读不到的原件直接在私有候选补验，已确认的质量失败禁止继续发布。支持的原件入口见[源码验证证据交接](../.codex/skills/cline-kanban-local-deploy/references/source-validation-evidence-reuse.md)。
+
+`redeploy` 有可信所属会话时默认 `fast_then_background`，将带守卫的核心运行时测试、两套类型检查、lint、Web、私有生产构建和真实启动冒烟置于发布前。保留原地发布时另核对实际主仓依赖锁和四个原生依赖。真实候选运行时必须在隔离冒烟声明支持后台验证呈现。无可信所属会话时沿用完整前验，特殊候选也可显式指定 `sourceValidationProfile: "full_before_publication"`。完整验证意图在发布前冻结，部署成功且所属父进程确认退出后由其通用退出回调登记一个独立的后台执行。普通通过静默保存，已上线版本的验证失败走所属结果。`deployment analyze` 分别展示上线登记和 `operationalProgress.backgroundValidation`，后台结果不改变 PDV 或旧上线事实。
 
 `kanban deployment analyze --execution-directory <持久目录>` 可在准备完成后读取执行身份。启动后沿同一目录呈现源码复用／补跑数、会话阻塞、最近核验时间、重查条件和备份检查点。
 
@@ -103,6 +105,8 @@ v2 manifest 在候选完成后固定产物摘要。`runtimeStartingState` 区分
 会话门禁解除时，就绪证据绑定实际核验的 runtime PID 与启动时刻。同一代际的同一份证据只消费一次。下一代即使复用了 PID，重新取得的就绪证据也可派发一次。发布、重启与登记仍各自核验实际效果。
 
 保全配置、SQLite online backup、一致性工作区快照、任务映射、Git binary/full-index 补丁以及真实 staged/unstaged/untracked 内容。Git 只读查询不取 optional locks。逐项目缓存成功核验，快照指纹变化只使相关结果失效；API 超时或不可达时，使用 `loadPersistedWorkspaceStateById` 读取一致性持久快照。前后变化保存在 `state-preservation-comparison.json`，并行改动不自动归因于部署丢失。
+
+`engineering-workspace-replication` 及已知的历史任务交接工件根原地保留。日常减量模式从注册项目、来源工作树、发起人路径以及在办任务和活会话定向核验，无需枚举全仓 Git 工作树。工作树回执用 `inspectedUnboundWorktrees` 呈现范围，发布后沿用发布前的范围与路径绑定。权威工作区快照、SQLite 和运行配置沿用原保全。
 
 运行目录备份排除执行目录本身和包含它的目录。单项失败时继续保全独立项，保留待补原因及已成功项。接续按内容指纹重验已有副本并补缺，源内容变化时保留首份历史原件，另存当前版本。阶段恢复预算绑定当前阶段的语义机器证据；会话自然结束、文件恢复可读或 API 恢复可自动解锁。
 

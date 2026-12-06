@@ -11,12 +11,14 @@ import {
 } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
 
 function AgentSessionRestartWithAdditionalStartupArgumentsDialogForm({
+	agentId = "codex",
 	open,
 	onOpenChange,
 	isAgentSessionInActiveTurn,
 	onRestartAgentSession,
 	disabled = false,
 }: {
+	agentId?: string | null;
 	workspaceId?: string | null;
 	conversationSessionId?: string;
 	runtimeSessionIncarnationId?: string | null;
@@ -27,6 +29,11 @@ function AgentSessionRestartWithAdditionalStartupArgumentsDialogForm({
 	onRestartAgentSession: (additionalAgentStartupArgumentsForThisRestart: string[]) => Promise<void>;
 	disabled?: boolean;
 }) {
+	const isAntigravity = agentId === "antigravity";
+	const dialogTitle = isAntigravity ? "带参数重启 Google Antigravity" : "带参数重启 Codex";
+	const placeholderText = isAntigravity
+		? '--model gemini-4-neon-xhigh --effort xhigh --add-dir "/path with spaces"'
+		: '--cd "/path with spaces" -c \'tui.resume_cwd="current"\'';
 	const inputId = useId();
 	const descriptionId = useId();
 	const errorId = useId();
@@ -62,7 +69,7 @@ function AgentSessionRestartWithAdditionalStartupArgumentsDialogForm({
 			}}
 			contentAriaDescribedBy={descriptionId}
 		>
-			<DialogHeader title="带参数重启 Codex" />
+			<DialogHeader title={dialogTitle} />
 			<form
 				className="flex min-h-0 flex-1 flex-col"
 				onKeyDown={handleRestartWithArgumentsPrimaryActionKeyDown}
@@ -92,7 +99,7 @@ function AgentSessionRestartWithAdditionalStartupArgumentsDialogForm({
 						spellCheck={false}
 						aria-invalid={errorMessage !== null}
 						aria-describedby={errorMessage ? errorId : undefined}
-						placeholder={'--cd "/path with spaces" -c \'tui.resume_cwd="current"\''}
+						placeholder={placeholderText}
 						className="w-full resize-y rounded-md border border-border-bright bg-surface-2 p-2 font-mono text-sm text-text-primary placeholder:text-text-secondary focus:outline-accent disabled:opacity-50"
 					/>
 					<p className="text-xs text-text-secondary">

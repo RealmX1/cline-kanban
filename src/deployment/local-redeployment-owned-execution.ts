@@ -24,7 +24,6 @@ import {
 } from "../task-command-execution/task-command-execution-store";
 import {
 	cancelOwnedCommandProcesses,
-	hasSameProcessGeneration,
 	inspectOwnedCommandSupervisor,
 	launchOwnedCommandSupervisor,
 	readProcessIdentity,
@@ -38,6 +37,10 @@ import {
 } from "./local-deployment-execution";
 import { runLocalDeploymentCommandPreservingOriginalOutput } from "./local-deployment-execution-process";
 import {
+	proveLocalDeploymentProcessChanged,
+	readLocalDeploymentNativeProcessIdentity,
+} from "./local-deployment-process-identity";
+import {
 	assertLocalRedeploymentNotRevoked,
 	assertLocalRedeploymentOwnerStillEligible,
 	createLocalRedeploymentOwnedCommandSpecification,
@@ -46,6 +49,7 @@ import {
 	localRedeploymentSha256,
 	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
+	recordFirstLocalRedeploymentRevocation,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
 import {
@@ -307,12 +311,16 @@ export async function startPreparedLocalRedeployment(directory: string) {
 				try {
 					const expected = original.data.runtimeBefore;
 					const current = await readProcessIdentity(expected.processId);
-					if (current)
-						originatingRuntimeHasExited = !hasSameProcessGeneration(current, {
-							pid: expected.processId,
-							startAndCommand: `${expected.processStartTimeText} bound-runtime`,
+					if (current) {
+						// 旧 lstart 展示随时区变化。PID 仍存在时，只能由 boot/原生代际证明旧接受者已退出。
+						const nativeIdentity = expected.nativeIdentity
+							? await readLocalDeploymentNativeProcessIdentity(current.pid)
+							: null;
+						originatingRuntimeHasExited = proveLocalDeploymentProcessChanged(expected, {
+							processId: current.pid,
+							nativeIdentity: nativeIdentity ?? undefined,
 						});
-					else {
+					} else {
 						// ps 不可用也可能返回 null，须用原生 PID 不存在补证，不能据此重复派发。
 						try {
 							process.kill(expected.processId, 0);
@@ -454,17 +462,21 @@ export async function startPreparedLocalRedeployment(directory: string) {
 
 export async function cancelPreparedLocalRedeployment(directory: string): Promise<void> {
 	const frozen = await readFrozenLocalRedeploymentRequest(directory);
-	await writeLocalRedeploymentJson(join(directory, "redeployment-revocation.json"), {
-		executionId: frozen.request.executionId,
-		source: "explicit_redeployment_cancel",
-		revokedAtEpochMs: Date.now(),
-	});
+	const localArtifactFailures: unknown[] = [];
+	const retainArtifactFailure = (error: unknown) => {
+		localArtifactFailures.push(error);
+	};
+	await recordFirstLocalRedeploymentRevocation(
+		directory,
+		frozen.request.executionId,
+		"explicit_redeployment_cancel",
+	).catch(retainArtifactFailure);
 	if (existsSync(join(directory, "local-deployment-execution.json")))
 		await restrictLocalDeploymentExecution(directory, {
 			kind: "permission_revoked",
 			reason: "本次重部署收到持久取消",
 			sourceReference: `local-redeployment:${frozen.request.executionId}`,
-		});
+		}).catch(retainArtifactFailure);
 	const reference = (await readLocalRedeploymentJson(
 		join(directory, "independent-redeployment-supervisor-reference.json"),
 	)) as {
@@ -485,5 +497,8 @@ export async function cancelPreparedLocalRedeployment(directory: string): Promis
 			previousLaunchNonces: reference.previousLaunchNonces ?? [],
 			specification: { workingDirectory: frozen.request.originatingTaskWorktreePath },
 		});
+	}
+	if (localArtifactFailures.length) {
+		throw new AggregateError(localArtifactFailures, "已继续部署取消流程，原撤销材料保留待核对");
 	}
 }

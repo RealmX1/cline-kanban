@@ -151,6 +151,89 @@ function fixture(
 	};
 }
 
+function backgroundRequest(f: ReturnType<typeof fixture>) {
+	return {
+		...f.request,
+		specification: {
+			...f.request.specification,
+			continuationNoticesFile: join(directory, "background-notices.json"),
+			readOnlyRecoveryEvidenceObservationCommand: [process.execPath, "--version"] as [string, ...string[]],
+		},
+	};
+}
+
+it("后台执行无需 park，任务关闭后仍根据真实进程退出静默保存成功结果", async () => {
+	const f = fixture();
+	const request = backgroundRequest(f);
+	const compatibilityManifest = {
+		notices: [],
+		backgroundPresentation: { materialSha256: request.specification.materialSha256 },
+	};
+	await writeFile(request.specification.continuationNoticesFile, JSON.stringify(compatibilityManifest));
+	const running = await f.service.start("workspace", request);
+	await expect(f.service.start("workspace", f.request)).rejects.toThrow("幂等键已用于不同材料");
+	await writeFile(
+		request.specification.resultFile,
+		JSON.stringify({ disposition: "agent_review_ready", status: "passed" }),
+	);
+	await f.service.sweepExecution("workspace", running.executionId);
+	expect((await f.service.inspect("workspace", running)).businessDisposition).toBeNull();
+	f.readOwner.mockResolvedValue(null);
+	f.inspectWorker.mockResolvedValue("exited");
+	await f.service.sweepExecution("workspace", running.executionId);
+	await f.service.sweepExecution("workspace", running.executionId);
+	expect(await f.service.inspect("workspace", running)).toMatchObject({
+		launchState: "exited",
+		businessDisposition: "agent_review_ready",
+		logicalResultCount: 0,
+		progress: { status: "passed" },
+	});
+	expect(f.park).not.toHaveBeenCalled();
+	expect(f.deliver).not.toHaveBeenCalled();
+});
+
+it("后台执行不 park，同代失败只交回一次，任务 Stop 仍撤销所属执行", async () => {
+	const f = fixture();
+	const request = backgroundRequest(f);
+	const manifest = { notices: [], backgroundPresentation: { materialSha256: request.specification.materialSha256 } };
+	await writeFile(request.specification.continuationNoticesFile, JSON.stringify(manifest));
+	const running = await f.service.start("workspace", request);
+	const notice = {
+		noticeId: "frozen-deployment-failure",
+		stage: "deployment_full_validation",
+		text: "原代失败",
+		requiresCurrentResultNoticeMatch: true,
+	};
+	await writeFile(
+		request.specification.continuationNoticesFile,
+		JSON.stringify({ ...manifest, backgroundPresentation: { ...manifest.backgroundPresentation, notice } }),
+	);
+	await writeFile(
+		request.specification.resultFile,
+		JSON.stringify({ disposition: "agent_judgment_required", status: "failed", agentContinuationNotice: notice }),
+	);
+	f.inspectWorker.mockResolvedValue("exited");
+	const observation = vi
+		.spyOn(recoveryObservation, "readOnlyTaskCommandExecutionRecoveryEvidenceObservation")
+		.mockResolvedValue("a".repeat(64));
+	try {
+		await f.service.sweepExecution("workspace", running.executionId);
+		await f.service.sweepExecution("workspace", running.executionId);
+		expect(f.park).not.toHaveBeenCalled();
+		expect(f.deliver).toHaveBeenCalledTimes(1);
+		expect(observation).toHaveBeenCalled();
+		const settled = await f.service.inspect("workspace", running);
+		observation.mockResolvedValue("unknown");
+		await expect(continuationNotices.assertTaskCommandContinuationNoticeStillEligible(settled)).rejects.toThrow(
+			"当前通知资格未证明",
+		);
+		await f.service.cancelForTask("workspace", "task");
+		expect((await f.service.inspect("workspace", running)).revokedAtEpochMs).not.toBeNull();
+	} finally {
+		observation.mockRestore();
+	}
+});
+
 it.each(["running", "unknown"] as const)(
 	"65 条 %s 的未变化等待记录每轮最多解析两次账本且不写盘",
 	async (workerState) => {

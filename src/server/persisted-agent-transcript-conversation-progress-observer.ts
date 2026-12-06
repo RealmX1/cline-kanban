@@ -216,9 +216,14 @@ export function createPersistedAgentTranscriptConversationProgressObserver(
 
 	const observer: PersistedAgentTranscriptConversationProgressObserver = {
 		observeTaskSessionSummary(workspaceId, summary, manager) {
+			const identity = summary.agentNativeConversationSessionIdentity;
+			const hasResolvableTranscriptSource = Boolean(
+				identity?.transcriptPath || (summary.agentId === "antigravity" && identity?.nativeSessionId),
+			);
 			if (
 				disposed ||
-				!summary.agentNativeConversationSessionIdentity?.transcriptPath ||
+				!identity ||
+				!hasResolvableTranscriptSource ||
 				!supportsPersistedAgentTranscriptConversationProgressProbe(summary.agentId)
 			) {
 				return;
@@ -240,9 +245,9 @@ export function createPersistedAgentTranscriptConversationProgressObserver(
 				isProbeQueuedOrInFlight: true,
 			};
 			probeStateByWorkspaceScopedTaskProbeStateKey.set(probeStateKey, probeState);
-			const capturedSummary = {
+			const capturedSummary: RuntimeTaskSessionSummary = {
 				...summary,
-				agentNativeConversationSessionIdentity: { ...summary.agentNativeConversationSessionIdentity },
+				agentNativeConversationSessionIdentity: { ...identity },
 			};
 			const queuedProbe: QueuedTranscriptProbe = {
 				probeStateKey,

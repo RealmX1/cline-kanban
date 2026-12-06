@@ -228,7 +228,7 @@ export type RuntimeTerminalAgentModelSelectionAgentId = z.infer<typeof runtimeTe
 //
 // 这与「有没有模型选择器」是两件互不蕴含的事，曾经共用一个枚举，导致「给某个 agent 加模型选择器」会
 // 顺带开放历史会话播种。Kimi / OMP 的本任务按 ID 恢复由独立契约声明，不进入此历史选择枚举。
-export const runtimeResumableAgentSessionSourceAgentIdSchema = z.enum(["claude", "codex", "cursor"]);
+export const runtimeResumableAgentSessionSourceAgentIdSchema = z.enum(["claude", "codex", "cursor", "antigravity"]);
 export type RuntimeResumableAgentSessionSourceAgentId = z.infer<typeof runtimeResumableAgentSessionSourceAgentIdSchema>;
 export const runtimeTaskAgentSessionInitializationReuseModeSchema = z.enum([
 	"resume_existing_session",
@@ -272,6 +272,16 @@ export const runtimeTaskAgentSessionInitializationSchema = z
 				code: z.ZodIssueCode.custom,
 				path: ["sourceSessionReuseMode"],
 				message: "Cursor Agent does not support forking existing sessions.",
+			});
+		}
+		if (
+			initialization.sourceAgentId === "antigravity" &&
+			initialization.sourceSessionReuseMode === "fork_existing_session"
+		) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["sourceSessionReuseMode"],
+				message: "Google Antigravity does not support forking existing sessions.",
 			});
 		}
 	});
@@ -6251,6 +6261,10 @@ export const runtimeShellSessionStartResponseSchema = z.object({
 });
 export type RuntimeShellSessionStartResponse = z.infer<typeof runtimeShellSessionStartResponseSchema>;
 
+export const TERMINAL_IO_CLOSE_REASON_REPLACING_AFTER_SNAPSHOT = "Replacing terminal stream after restore snapshot.";
+export const TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE = 1011;
+export const TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX = "Terminal restore mirror replaced: ";
+
 export const runtimeTerminalWsResizeMessageSchema = z.object({
 	type: z.literal("resize"),
 	cols: z.number().int().positive(),
@@ -6278,6 +6292,7 @@ export const runtimeTerminalWsRestoreCompleteMessageSchema = z.object({
 	restoreRequestSequenceNumber: z.number().int().nonnegative().optional(),
 	streamGenerationId: z.string().uuid().optional(),
 	outputVersion: z.number().int().nonnegative().optional(),
+	browserParseMs: z.number().finite().nonnegative().optional().catch(undefined),
 });
 export type RuntimeTerminalWsRestoreCompleteMessage = z.infer<typeof runtimeTerminalWsRestoreCompleteMessageSchema>;
 
@@ -6297,6 +6312,7 @@ export const runtimeTerminalWsClientMessageSchema = z.discriminatedUnion("type",
 		restoreRequestSequenceNumber: z.number().int().nonnegative(),
 		receivedChunkCount: z.number().int().nonnegative(),
 		parsedByteLength: z.number().int().nonnegative(),
+		snapshotReceived: z.literal(true).optional().catch(undefined),
 	}),
 	z.object({
 		type: z.literal("declare_output_demand"),

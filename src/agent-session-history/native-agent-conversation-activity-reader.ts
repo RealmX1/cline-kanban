@@ -12,6 +12,10 @@ import {
 	type CodexNativeDirectInputReadinessObservation,
 	isCodexAwaitingInputNativeReconciliationCandidate,
 } from "../core/codex-native-direct-input-readiness";
+import {
+	alignEpochMsFloorToAntigravitySecondPrecision,
+	resolveVerifiedAntigravityNativeTranscriptPath,
+} from "./antigravity-native-transcript";
 import { parseTranscriptJsonRecord, readBoundedJsonLines } from "./bounded-agent-transcript-reader";
 import {
 	type CodexCurrentNativeTurnToolActivityReadCursor,
@@ -117,14 +121,20 @@ async function readExactNativeTranscriptActivity(
 	input: ReadNativeAgentConversationActivityInput,
 ): Promise<NativeAgentConversationActivityReadResult | null> {
 	const identity = input.summary.agentNativeConversationSessionIdentity;
-	const path = identity?.transcriptPath;
 	if (
 		!identity ||
-		!path ||
-		!["claude", "omp"].includes(identity.sourceAgentId) ||
+		!["claude", "omp", "antigravity"].includes(identity.sourceAgentId) ||
 		identity.sourceAgentId !== input.summary.agentId
 	)
 		return null;
+	const path =
+		identity.sourceAgentId === "antigravity"
+			? await resolveVerifiedAntigravityNativeTranscriptPath({
+					conversationId: identity.nativeSessionId,
+					recordedTranscriptPath: identity.transcriptPath,
+				})
+			: identity.transcriptPath;
+	if (!path) return null;
 	const metadata = await stat(path);
 	if (!metadata.isFile()) return null;
 	const fileIdentity = `${metadata.dev}:${metadata.ino}`;
@@ -139,7 +149,11 @@ async function readExactNativeTranscriptActivity(
 		const seenEventIds: string[] = [];
 		const acceptedUserInputsSinceIncarnationStarted: NativeAgentConversationTranscriptActivityObservation[] = [];
 		let latestClaudeCodeUserInterruptionMarker: { eventId: string; observedAtMs: number } | null = null;
-		const incarnationStartedAtMs = input.summary.startedAt;
+		const rawIncarnationStartedAtMs = input.summary.startedAt;
+		const incarnationStartedAtMs =
+			identity.sourceAgentId === "antigravity" && typeof rawIncarnationStartedAtMs === "number"
+				? alignEpochMsFloorToAntigravitySecondPrecision(rawIncarnationStartedAtMs)
+				: rawIncarnationStartedAtMs;
 		// 窗口覆盖本代启动以来的全部记录（整份读完，或窗口里已出现本代启动之前的记录），才能据此判断唯一性。
 		let baselineCoversWholeIncarnation =
 			!baseline.transcriptWasTruncated && metadata.size <= MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES;
@@ -147,7 +161,13 @@ async function readExactNativeTranscriptActivity(
 			const record = parseTranscriptJsonRecord(line);
 			if (!record) continue;
 			if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
-			const recordTimestampMs = typeof record.timestamp === "string" ? Date.parse(record.timestamp) : Number.NaN;
+			const rawRecordTimestamp = record.timestamp ?? record.createdAt ?? record.created_at;
+			const recordTimestampMs =
+				typeof rawRecordTimestamp === "number"
+					? rawRecordTimestamp
+					: typeof rawRecordTimestamp === "string"
+						? Date.parse(rawRecordTimestamp)
+						: Number.NaN;
 			const recordIsFromThisIncarnation =
 				typeof incarnationStartedAtMs === "number" &&
 				Number.isFinite(recordTimestampMs) &&
@@ -228,7 +248,12 @@ async function readExactNativeTranscriptActivity(
 		if (!event?.eventId || seen.has(event.eventId)) continue;
 		seen.add(event.eventId);
 		// 新追加的旧转录复制记录不能伪装成刚接受的输入；其余活动保留自身时间交 reducer 合并。
-		if (event.activityKind === "accepted_user_input" && event.observedAtMs < cursor.baselineAtMs) continue;
+		// Antigravity 的 created_at 仅精确到整秒，同秒内新追加（且不在 seenEventIds 中）的记录不应被毫秒级基线误丢弃。
+		const effectiveBaselineAtMs =
+			identity.sourceAgentId === "antigravity"
+				? alignEpochMsFloorToAntigravitySecondPrecision(cursor.baselineAtMs)
+				: cursor.baselineAtMs;
+		if (event.activityKind === "accepted_user_input" && event.observedAtMs < effectiveBaselineAtMs) continue;
 		events.push(event);
 	}
 	return {

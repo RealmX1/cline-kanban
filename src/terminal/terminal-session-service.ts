@@ -1,5 +1,5 @@
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
-import type { TerminalRestoreSnapshot } from "./terminal-state-mirror";
+import type { TerminalRestoreSnapshotRead, TerminalRestoreSnapshotRequest } from "./terminal-state-mirror";
 
 export interface TerminalSessionListener {
 	onOutput?: (chunk: Buffer) => void;
@@ -10,7 +10,7 @@ export interface TerminalSessionListener {
 export interface TerminalSessionService {
 	getSummary(taskId: string): RuntimeTaskSessionSummary | null;
 	attach(taskId: string, listener: TerminalSessionListener): (() => void) | null;
-	getRestoreSnapshot(taskId: string): Promise<TerminalRestoreSnapshot | null>;
+	getRestoreSnapshot(taskId: string, request: TerminalRestoreSnapshotRequest): Promise<TerminalRestoreSnapshotRead>;
 	recoverStaleSession(taskId: string): RuntimeTaskSessionSummary | null;
 	writeInput(taskId: string, data: Buffer): RuntimeTaskSessionSummary | null;
 	resize(taskId: string, cols: number, rows: number, pixelWidth?: number, pixelHeight?: number): boolean;

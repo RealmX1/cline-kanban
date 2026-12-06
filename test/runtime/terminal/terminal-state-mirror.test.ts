@@ -1,3 +1,5 @@
+import { setTimeout } from "node:timers/promises";
+import xterm from "@xterm/headless";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -5,7 +7,7 @@ import {
 	measureTerminalDisplayColumnWidth,
 	readTerminalInputBox,
 } from "../../../src/terminal/terminal-input-box-reader";
-import { TerminalStateMirror } from "../../../src/terminal/terminal-state-mirror";
+import { type TerminalRestoreSnapshotTiming, TerminalStateMirror } from "../../../src/terminal/terminal-state-mirror";
 
 const mirrors: TerminalStateMirror[] = [];
 
@@ -22,6 +24,152 @@ afterEach(() => {
 });
 
 describe("TerminalStateMirror", () => {
+	it("将高频小块和大块写成有界批次，并生成相同快照", async () => {
+		const write = vi.spyOn(xterm.Terminal.prototype, "write");
+		try {
+			const fragmented = createMirror(100, 30);
+			const chunks = Array.from({ length: 6_000 }, (_, index) =>
+				Buffer.from(`\x1b[3${index % 8}m${index} 汉字🙂\x1b[0m\r\n`),
+			);
+			for (const chunk of chunks) fragmented.applyOutput(chunk);
+			const fragmentedSnapshot = await fragmented.getSnapshot();
+			expect(write).toHaveBeenCalledTimes(24);
+			write.mockClear();
+
+			const contiguous = createMirror(100, 30);
+			const bytes = Buffer.concat(chunks);
+			contiguous.applyOutput(bytes);
+			expect(await contiguous.getSnapshot()).toEqual(fragmentedSnapshot);
+			expect(write).toHaveBeenCalledTimes(Math.ceil(bytes.length / (16 * 1024)));
+			expect(write.mock.calls.every(([batch]) => batch.length <= 16 * 1024)).toBe(true);
+			const written = write.mock.calls.map(([batch]) => (typeof batch === "string" ? Buffer.from(batch) : batch));
+			expect(Buffer.concat(written)).toEqual(bytes);
+		} finally {
+			write.mockRestore();
+		}
+	});
+
+	it("跨批次保留 UTF-8 尾字节和 ANSI，resize 与两类读屏按入队顺序执行", async () => {
+		const mirror = createMirror(80, 24);
+		const modePrefixWithBoundary = Buffer.concat([Buffer.alloc(16 * 1024 - 4, 0), Buffer.from("\x1b[?1049h")]);
+		const character = Buffer.from("🙂");
+		mirror.applyOutput(modePrefixWithBoundary);
+		mirror.applyOutput(character.subarray(0, 2));
+		const checkpoint = mirror.getSnapshot();
+		mirror.resize(100, 30);
+		const viewport = mirror.getViewportSnapshot();
+		mirror.applyOutput(character.subarray(2));
+		const screen = mirror.getScreenSnapshot();
+		mirror.resize(80, 24);
+		mirror.applyOutput(Buffer.from("\x1b[?1000h\x1b[?1006h尾"));
+
+		await expect(checkpoint).resolves.toMatchObject({
+			snapshot: expect.stringContaining("\x1b[?1049h"),
+			pendingUtf8InputByteLength: 2,
+			cols: 80,
+			rows: 24,
+		});
+		await expect(viewport).resolves.toMatchObject({ cols: 100, rows: 30 });
+		expect((await screen).lines[0]?.text.trim()).toBe("🙂");
+		const final = await mirror.getSnapshot();
+		expect(final).toMatchObject({ cols: 80, rows: 24 });
+		expect(final.pendingUtf8InputByteLength).toBeUndefined();
+		expect(final.snapshot).toContain("🙂尾");
+		expect(final.snapshot).toContain("\x1b[?1006h");
+	});
+
+	it.each(["退", "䀀", "𐀀"])("跨批和读屏边界保留带 0x80 延续字节的码点 %s", async (character) => {
+		const mirror = createMirror();
+		const bytes = Buffer.from(character);
+		mirror.applyOutput(Buffer.concat([Buffer.alloc(16 * 1024 - 2, 0), bytes, Buffer.from("!")]));
+		expect((await mirror.getScreenSnapshot()).lines[0]?.text.trim()).toBe(`${character}!`);
+		mirror.applyOutput(Buffer.concat([Buffer.alloc(16 * 1024 - 5, 0), bytes, Buffer.from("!")]));
+		expect((await mirror.getScreenSnapshot()).lines[0]?.text.trim()).toBe(`${character}!${character}!`);
+		mirror.applyOutput(bytes.subarray(0, bytes.length - 1));
+		expect((await mirror.getSnapshot()).pendingUtf8InputByteLength).toBe(bytes.length - 1);
+		mirror.applyOutput(bytes.subarray(-1));
+		expect((await mirror.getScreenSnapshot()).lines[0]?.text.trim()).toBe(`${character}!${character}!${character}`);
+	});
+
+	it("换代保留已经排队的读屏，跳过其后的废弃镜像批次", async () => {
+		const mirror = createMirror();
+		const write = vi.spyOn(xterm.Terminal.prototype, "write");
+		try {
+			mirror.applyOutput(Buffer.from("before-dispose"));
+			const finalScreen = mirror.getScreenSnapshot();
+			mirror.applyOutput(Buffer.alloc(256 * 1024, 0x61));
+			const restore = mirror.getSnapshotForRestore({
+				isCurrent: () => true,
+				timing: { enqueuedAt: null, queueMs: null, serializeMs: null, cacheHit: null },
+			});
+			mirror.dispose();
+			expect((await finalScreen).lines[0]?.text.trim()).toBe("before-dispose");
+			await expect(restore).resolves.toEqual({ kind: "obsolete" });
+			expect(write).toHaveBeenCalledTimes(1);
+		} finally {
+			write.mockRestore();
+		}
+	});
+
+	it("持续输出时快照保留已入队边界，其他镜像仍可应答", async () => {
+		const noisyMirror = createMirror(80, 24);
+		const responses: string[] = [];
+		const quietMirror = new TerminalStateMirror(80, 24, { onInputResponse: (data) => responses.push(data) });
+		mirrors.push(quietMirror);
+
+		noisyMirror.applyOutput(Buffer.from("before-snapshot"));
+		const snapshot = noisyMirror.getSnapshot();
+		let keepProducing = true;
+		let produced = 0;
+		const flood = (async () => {
+			while (keepProducing && produced < 32_768) {
+				for (let index = 0; index < 128; index++) {
+					noisyMirror.applyOutput(Buffer.from("\r\nafter-snapshot"));
+					produced++;
+				}
+				await setTimeout(1);
+			}
+		})();
+		quietMirror.applyOutput(Buffer.from("ping\x1b[6n"));
+		try {
+			const screen = await quietMirror.getScreenSnapshot();
+			expect(screen.lines[0]?.text.trim()).toBe("ping");
+			expect(responses).toEqual(["\x1b[1;5R"]);
+			expect(produced).toBeGreaterThan(0);
+			expect(produced).toBeLessThan(32_768);
+			const captured = await snapshot;
+			expect(captured.snapshot).toContain("before-snapshot");
+			expect(captured.snapshot).not.toContain("after-snapshot");
+		} finally {
+			keepProducing = false;
+			await flood;
+			await noisyMirror.getSnapshot();
+		}
+	});
+
+	it("取消旧恢复只跳过快照，后续输出和缓存状态仍按顺序应用", async () => {
+		const mirror = createMirror();
+		const timing: TerminalRestoreSnapshotTiming = {
+			enqueuedAt: null,
+			queueMs: null,
+			serializeMs: null,
+			cacheHit: null,
+		};
+		let isCurrent = true;
+		mirror.applyOutput(Buffer.from("before"));
+		const obsolete = mirror.getSnapshotForRestore({ isCurrent: () => isCurrent, timing });
+		mirror.applyOutput(Buffer.from("-after"));
+		isCurrent = false;
+		await expect(obsolete).resolves.toEqual({ kind: "obsolete" });
+		expect(timing).toEqual({ enqueuedAt: expect.any(Number), queueMs: null, serializeMs: null, cacheHit: null });
+
+		const latest = await mirror.getSnapshotForRestore({ isCurrent: () => true, timing });
+		expect(latest).toMatchObject({ kind: "ready", snapshot: { snapshot: expect.stringContaining("before-after") } });
+		expect(timing).toMatchObject({ queueMs: expect.any(Number), serializeMs: expect.any(Number), cacheHit: false });
+		await mirror.getSnapshotForRestore({ isCurrent: () => true, timing });
+		expect(timing).toMatchObject({ serializeMs: 0, cacheHit: true });
+	});
+
 	it.each([1006, 1016])("快照往返保留鼠标坐标编码 %i，并在启用跟踪前恢复编码", async (encodingMode) => {
 		const mirror = createMirror(200, 40);
 		mirror.applyOutput(Buffer.from(`\u001b[?1003h\u001b[?${encodingMode}h\u001b[?2004h画面`, "utf8"));

@@ -62,6 +62,26 @@ function sha256(value) {
 function isSourceValidationInterruptedExitCode(exitCode) {
 	return [130, -2].includes(exitCode);
 }
+
+function classifyLocalDeploymentNativeValidationExit(result) {
+	const { exitCode } = result;
+	if (result.spawnError || exitCode === 126 || exitCode === 127) return "validation_environment_unavailable";
+	if (result.interrupted || result.signal || !Number.isInteger(exitCode) || exitCode < 0 ||
+		(exitCode >= 129 && exitCode <= 192)) return "interrupted";
+	return exitCode === 0 ? "passed" : "failed";
+}
+
+function isConclusiveLocalDeploymentNativeValidationAttempt(attempt) {
+	return ["passed", "failed"].includes(attempt.status) && classifyLocalDeploymentNativeValidationExit(attempt) === attempt.status;
+}
+
+async function retainsLocalDeploymentNativeValidationConclusion(check, originalRecordPath) {
+	if (check.sourceFormat !== "local-deployment-native-validation") return true;
+	if (!originalRecordPath) return false;
+	const native = await readBoundedJsonEvidenceFile(originalRecordPath);
+	return native.schemaVersion === 1 && native.status === "completed" &&
+		["passed", "failed"].includes(check.status) && classifyLocalDeploymentNativeValidationExit(native) === check.status;
+}
 function isPathInsideDirectory(root, path) {
 	const suffix = relative(root, path);
 	return suffix === "" || (!suffix.startsWith("..") && !isAbsolute(suffix));
@@ -966,9 +986,9 @@ async function readReferencedSourceValidationChecks(
 		);
 		assert(report.treeOid === treeOid && report.contentManifestSha256 === contentManifestSha256,
 			"前序验证的完整源码树不同");
-		assert(serializePythonCompatibleCommandFingerprintJson(report.validationEnvironmentIdentity) ===
-			serializePythonCompatibleCommandFingerprintJson(currentEnvironment),
-			"前序验证的 Node、依赖或进程环境不同");
+		const environmentCompatible =
+			serializePythonCompatibleCommandFingerprintJson(report.validationEnvironmentIdentity) ===
+			serializePythonCompatibleCommandFingerprintJson(currentEnvironment);
 		const statePath = join(outputDirectory, "source-validation-execution-state.json");
 		const state = await readBoundedJsonEvidenceFile(statePath);
 		assert(state.schemaVersion === 1 && Array.isArray(state.attempts), "前序验证接续记录格式不合法");
@@ -981,7 +1001,7 @@ async function readReferencedSourceValidationChecks(
 			validationEnvironmentIdentity: report.validationEnvironmentIdentity,
 		}));
 		for (const attempt of state.attempts || []) {
-			if (!["passed", "failed"].includes(attempt.status) ||
+			if (!isConclusiveLocalDeploymentNativeValidationAttempt(attempt) ||
 				attempt.contextFingerprintSha256 !== priorContextFingerprint) continue;
 			try {
 				const commandIdentity = createSourceValidationCommandIdentityKey(attempt.argv, priorCheckout);
@@ -998,7 +1018,7 @@ async function readReferencedSourceValidationChecks(
 				assert(native.schemaVersion === 1 && native.status === "completed" && native.interrupted === false &&
 					native.launchToken === attempt.launchToken && native.concludedAt === attempt.concludedAt &&
 					JSON.stringify(native.argv) === JSON.stringify(attempt.argv) && native.exitCode === attempt.exitCode &&
-					Number.isInteger(native.exitCode) && (native.exitCode === 0) === (attempt.status === "passed"),
+					classifyLocalDeploymentNativeValidationExit(native) === attempt.status,
 					"前序检查缺少匹配的原始退出证据");
 				const proofFiles = [];
 				const nativeSha256 = await computeEvidenceFileSha256Once(attempt.nativeSupervisionPath);
@@ -1018,7 +1038,7 @@ async function readReferencedSourceValidationChecks(
 					commandWorkingDirectory: attempt.cwd,
 					commandEnvironmentFingerprintSha256: attempt.commandEnvironmentFingerprintSha256,
 					proofFiles,
-					environmentCompatible: true,
+					environmentCompatible,
 					status: attempt.status,
 					sourceFormat: "local-deployment-native-validation",
 					concludedAt: attempt.concludedAt,
@@ -1059,6 +1079,7 @@ async function readReferencedSourceValidationChecks(
 						snapshot.snapshotPath, snapshot.sha256, outputDirectory,
 					));
 				}
+				if (!(await retainsLocalDeploymentNativeValidationConclusion(check, retainedCheck.snapshotPath))) continue;
 				let commandKeys = check.commandKeys;
 				let commandWorkingDirectory = check.commandWorkingDirectory;
 				let commandEnvironmentFingerprintSha256 = check.commandEnvironmentFingerprintSha256;
@@ -1093,6 +1114,7 @@ async function readReferencedSourceValidationChecks(
 				}
 				sourceValidationCheckResults.push({
 					...check, commandKeys, proofFiles,
+					environmentCompatible: environmentCompatible && check.environmentCompatible,
 					commandWorkingDirectory, commandEnvironmentFingerprintSha256,
 				});
 			} catch (error) {
@@ -1290,16 +1312,8 @@ async function finalizeSourceValidationAttempt(
 		childProcessStartIdentity: result.childProcessStartIdentity ?? attempt.childProcessStartIdentity ?? null,
 		status: !sourceRemainedUnchanged
 			? "source_changed_during_validation"
-			: attempt.spawnError ||
-					result.spawnError ||
-					result.exitCode === null ||
-					isSourceValidationInterruptedExitCode(result.exitCode) ||
-					result.interrupted ||
-					stopped
-				? "interrupted"
-				: result.exitCode === 0
-					? "passed"
-					: "failed",
+			: stopped ? "interrupted"
+				: classifyLocalDeploymentNativeValidationExit({ ...result, spawnError: attempt.spawnError ?? result.spawnError }),
 		stdoutSha256: await computeEvidenceFileSha256Once(attempt.stdoutPath),
 		stderrSha256: await computeEvidenceFileSha256Once(attempt.stderrPath),
 		concludedAt: result.concludedAt || new Date().toISOString(),
@@ -1402,6 +1416,7 @@ async function executeMissingSourceValidationCheckWithResume(
 	contextFingerprint,
 	commandFingerprint,
 	expectedSourceSnapshot,
+	testPtyLifetimeDirectory,
 ) {
 	const commandIdentity = createSourceValidationCommandIdentityKey(command.argv, sourceCheckoutPath);
 	for (const attempt of state.attempts) {
@@ -1428,7 +1443,7 @@ async function executeMissingSourceValidationCheckWithResume(
 			attempt.commandEnvironmentFingerprintSha256 === commandFingerprint &&
 			attempt.sourceValidationCommandIdentityKey === commandIdentity,
 	);
-	const previousConclusion = sameCheck.findLast((attempt) => ["passed", "failed"].includes(attempt.status));
+	const previousConclusion = sameCheck.findLast(isConclusiveLocalDeploymentNativeValidationAttempt);
 	if (previousConclusion?.status === "failed")
 		return { name: command.name, decision: "quality_validation_failed", evidencePath: statePath };
 	const completed = sameCheck.findLast((attempt) => attempt.status === "passed");
@@ -1495,6 +1510,7 @@ async function executeMissingSourceValidationCheckWithResume(
 					String(command.timeoutMs ?? 900_000),
 					"--launch-token",
 					attempt.launchToken,
+					...(testPtyLifetimeDirectory ? ["--test-pty-lifetime-directory", testPtyLifetimeDirectory] : []),
 					"--",
 					...command.argv,
 				],
@@ -1544,9 +1560,7 @@ async function executeMissingSourceValidationCheckWithResume(
 			decision:
 				attempt.status === "passed"
 					? "executed_missing_check"
-					: ["interrupted", "source_changed_during_validation"].includes(attempt.status)
-						? "machine_evidence_pending"
-						: "quality_validation_failed",
+					: attempt.status === "failed" ? "quality_validation_failed" : "machine_evidence_pending",
 		};
 	} finally {
 		await stdout.close();
@@ -1564,6 +1578,7 @@ async function superviseSourceValidationCheck() {
 			cwd: { type: "string" },
 			"timeout-ms": { type: "string" },
 			"launch-token": { type: "string" },
+			"test-pty-lifetime-directory": { type: "string" },
 		},
 	});
 	const argv = process.argv.slice(separator + 1);
@@ -1584,11 +1599,14 @@ async function superviseSourceValidationCheck() {
 		startedAt: new Date().toISOString(),
 	};
 	await writeJsonFileDurablyWhenChanged(values.record, record);
+	const environment = currentSourceValidationProcessEnvironment();
+	if (values["test-pty-lifetime-directory"])
+		environment.CLINE_KANBAN_TEST_PTY_LIFETIME_RECORDS_DIRECTORY = values["test-pty-lifetime-directory"];
 	const child = spawn(argv[0], argv.slice(1), {
 		cwd: values.cwd,
 		detached: false,
 		stdio: ["ignore", 1, 2],
-		env: currentSourceValidationProcessEnvironment(),
+		env: environment,
 	});
 	activeChild = child;
 	record.childProcessId = child.pid ?? null;
@@ -1754,6 +1772,7 @@ async function main() {
 			"validation-plan": { type: "string" },
 			"source-validation-evidence-file-path": { type: "string", multiple: true, default: [] },
 			"inspect-only": { type: "boolean", default: false },
+			"isolate-test-pty-lifetime": { type: "boolean", default: false },
 			"observe-recovery-evidence": { type: "boolean", default: false },
 		},
 	});
@@ -1810,6 +1829,7 @@ async function main() {
 			"--output-directory",
 			sourceValidationOutputDirectory,
 			...(values["validation-plan"] ? ["--validation-plan", resolve(values["validation-plan"])] : []),
+			...(values["isolate-test-pty-lifetime"] ? ["--isolate-test-pty-lifetime"] : []),
 			...values["source-validation-evidence-file-path"].flatMap((path) => ["--source-validation-evidence-file-path", path]),
 		];
 		const gitCommonDirectory = resolve(
@@ -1831,6 +1851,16 @@ async function main() {
 		);
 		const plan = values["validation-plan"] ? await readBoundedJsonEvidenceFile(values["validation-plan"]) : null;
 		if (plan) validateFrozenSourceValidationPlan(plan);
+		const testPtyLifetimeDirectory = values["isolate-test-pty-lifetime"]
+			? join(sourceValidationOutputDirectory, "isolated-pty-lifetime")
+			: null;
+		if (testPtyLifetimeDirectory && !values["inspect-only"]) {
+			await mkdir(testPtyLifetimeDirectory, { recursive: true, mode: 0o700 });
+			assert(
+				(await realpath(testPtyLifetimeDirectory)) === testPtyLifetimeDirectory,
+				"PTY 测试生命周期目录不能越出隔离验证目录",
+			);
+		}
 		const contextFingerprint = sha256(
 			JSON.stringify({
 				sourceCheckoutPath: sourceCheckoutPath,
@@ -1866,7 +1896,9 @@ async function main() {
 					);
 					evidenceSnapshots.set(snapshot.sha256, snapshot);
 				}
-				availableSourceValidationChecks.push(imported.check);
+				const originalRecord = imported.snapshots.find((snapshot) => snapshot.sha256 === imported.check.evidenceSha256);
+				if (await retainsLocalDeploymentNativeValidationConclusion(imported.check, originalRecord?.snapshotPath))
+					availableSourceValidationChecks.push(imported.check);
 			} catch (error) {
 				evidenceDiscoveryIssues.push({ evidencePath: imported.check?.evidencePath, reason: error.message });
 			}
@@ -1897,14 +1929,15 @@ async function main() {
 			const matches = availableSourceValidationChecks.filter(
 				(record) =>
 					record.commandKeys.includes(commandIdentity) &&
-					(record.status !== "passed" || record.environmentCompatible),
+					(record.environmentCompatible ||
+						(record.status !== "passed" && record.sourceFormat !== "local-deployment-native-validation")),
 			);
 			const previousConclusion = state.attempts.findLast(
 				(attempt) =>
 					attempt.contextFingerprintSha256 === contextFingerprint &&
 					attempt.commandEnvironmentFingerprintSha256 === commandFingerprint &&
 					attempt.sourceValidationCommandIdentityKey === commandIdentity &&
-					["passed", "failed"].includes(attempt.status),
+					isConclusiveLocalDeploymentNativeValidationAttempt(attempt),
 			);
 			const latest = selectLatestSourceValidationConclusion([
 				...matches,
@@ -1941,6 +1974,7 @@ async function main() {
 						contextFingerprint,
 						commandFingerprint,
 						{ commit, snapshot: { treeOid, contentManifestSha256 } },
+						testPtyLifetimeDirectory,
 					),
 				);
 			if (checkEvidenceMismatches.length && !sourceValidationCheckResults.at(-1).decision.startsWith("reused_"))

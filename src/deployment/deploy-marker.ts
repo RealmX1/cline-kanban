@@ -19,7 +19,9 @@ export function getDeployMarkerPath(): string {
  * 读取部署标记；文件不存在返回 null（尚未部署）。
  * 内容用 marker schema 校验；损坏时降级为 null（record 会重写），并打 warn。
  */
-export async function readDeployMarker(): Promise<RuntimeDeploymentMarker | null> {
+export async function readDeployMarker(
+	options: { requireValid?: boolean } = {},
+): Promise<RuntimeDeploymentMarker | null> {
 	const path = getDeployMarkerPath();
 	let raw: string;
 	try {
@@ -33,6 +35,7 @@ export async function readDeployMarker(): Promise<RuntimeDeploymentMarker | null
 	try {
 		return parseDeploymentMarker(JSON.parse(raw));
 	} catch (error) {
+		if (options.requireValid) throw error;
 		logDeploymentDiagnosticWarning(`[deploy-marker] 部署标记损坏，按未部署处理（${path}）：${errorMessage(error)}`);
 		return null;
 	}

@@ -42,8 +42,16 @@ export function buildTaskAgentSessionInitialization(input: {
 	}
 	const sourceSessionId = input.sourceSessionId ?? input.existing?.sourceSessionId;
 	const sourceAgentId = input.agentId ?? input.existingTaskAgentId ?? input.existing?.sourceAgentId;
-	if (!sourceSessionId || (sourceAgentId !== "claude" && sourceAgentId !== "codex" && sourceAgentId !== "cursor")) {
-		throw new Error("Agent session initialization requires --agent-id claude, codex, or cursor and a session UUID.");
+	if (
+		!sourceSessionId ||
+		(sourceAgentId !== "claude" &&
+			sourceAgentId !== "codex" &&
+			sourceAgentId !== "cursor" &&
+			sourceAgentId !== "antigravity")
+	) {
+		throw new Error(
+			"Agent session initialization requires --agent-id claude, codex, cursor, or antigravity and a session UUID.",
+		);
 	}
 	return runtimeTaskAgentSessionInitializationSchema.parse({
 		sourceAgentId,

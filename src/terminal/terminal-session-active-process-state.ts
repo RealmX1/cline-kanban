@@ -148,11 +148,15 @@ export interface ActiveProcessState {
 	terminalSessionIncarnationSpawnedAtEpochMs: number;
 	// Records whether this PTY has already opened a native conversation.
 	antigravityNativeConversationObserved?: boolean;
+	// Records the most recent OSC title terminal state reported by agy (e.g. initializing, idle, working).
+	antigravityLastTerminalState?: string | null;
 	antigravityStartupContext?: {
 		workspaceId?: string;
 		homeDirectory: string;
 		composerReady: boolean;
 		awaitingInitialConversation: boolean;
+		seededConversationId?: string | null;
+		seededStartupPromptDispatched?: boolean;
 	};
 	// 「kanban 分配 id 的全新开局，首轮有没有落进 cursor 的 chat store」看门狗（只有 Cursor 会创建）。
 	// 由卡顿扫描每轮推进，对话建立后置 null；PTY 退出时若仍未建立，就把会话标成「从未建立对话」。
@@ -169,6 +173,8 @@ export interface PendingProgrammaticDeliveryReceipt {
 	firstSubmitCarriageReturnAtEpochMs?: number;
 	// 与写前游标同一目标的完整身份指纹；首个 CR 固定后不可换绑，缺失时不能用接受记录确认送达。
 	nativeConversationIdentityImmediatelyBeforeFirstSubmitCarriageReturn?: string;
+	// 仅用于 Antigravity 空输入框首次粘贴并由 agy 分配首个原生对话 ID 时的确认接续（此时写 CR 前尚无原生游标）。
+	attachedToFirstObservedAntigravityConversation?: boolean;
 	// 写CR前固定原生消息前驱；相同正文的历史接受不能冒领本次投递。
 	nativeConversationActivityCursorImmediatelyBeforeSubmit?: NativeAgentConversationActivityReadCursor | null;
 	// 取消要认的 key；用户发起的发送没有 key（不写账本），恒 null。

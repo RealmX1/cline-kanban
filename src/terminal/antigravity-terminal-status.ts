@@ -28,6 +28,7 @@ export interface AntigravityTerminalStatus {
 	// A ready composer with no conversation clears the binding. Other ID-less states
 	// can occur while a conversation is loading and carry no identity information.
 	nativeSessionId: string | null | undefined;
+	terminalState: string;
 	event: SessionTransitionEvent | null;
 }
 
@@ -47,16 +48,21 @@ export function readAntigravityTerminalStatus(
 	const nativeSessionId = id === "-" ? (state === "idle" ? null : undefined) : id;
 	switch (state) {
 		case "initializing":
-			return { nativeSessionId, event: null };
+			return { nativeSessionId, terminalState: state, event: null };
 		case "working":
 		case "tool_use":
-			return { nativeSessionId, event: { type: "hook.to_in_progress" } };
+			return { nativeSessionId, terminalState: state, event: { type: "hook.to_in_progress" } };
 		case "authenticating":
 		case "reviewing":
-			return { nativeSessionId, event: { type: "agent.terminal-status-user-turn", reviewReason: "attention" } };
+			return {
+				nativeSessionId,
+				terminalState: state,
+				event: { type: "agent.terminal-status-user-turn", reviewReason: "attention" },
+			};
 		case "permission":
 			return {
 				nativeSessionId,
+				terminalState: state,
 				event: {
 					type: "agent.terminal-status-user-turn",
 					reviewReason: "attention",
@@ -64,9 +70,17 @@ export function readAntigravityTerminalStatus(
 				},
 			};
 		case "error":
-			return { nativeSessionId, event: { type: "agent.terminal-status-user-turn", reviewReason: "error" } };
+			return {
+				nativeSessionId,
+				terminalState: state,
+				event: { type: "agent.terminal-status-user-turn", reviewReason: "error" },
+			};
 		case "idle":
-			return { nativeSessionId, event: { type: "agent.terminal-status-user-turn", reviewReason: "hook" } };
+			return {
+				nativeSessionId,
+				terminalState: state,
+				event: { type: "agent.terminal-status-user-turn", reviewReason: "hook" },
+			};
 		default:
 			return null;
 	}

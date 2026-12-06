@@ -3,7 +3,12 @@ import type { LocalDeploymentExecutionManifest } from "./local-deployment-execut
 
 type AcceptedDeploymentGroupIdentity = Pick<
 	RuntimePostDeployVerificationDeploymentGroup,
-	"deploymentId" | "workspaceId" | "deployedSourceCommit" | "previousDeployedSourceCommit" | "foldedAtIso"
+	| "deploymentId"
+	| "workspaceId"
+	| "deployedSourceCommit"
+	| "previousDeployedSourceCommit"
+	| "previousDeploymentMarkerIdObservedAtGroupCreation"
+	| "foldedAtIso"
 >;
 
 /** marker 是 runtime-home 全局状态；跨 workspace 的顺序只能由接受关系证明，不能由墙钟猜测。 */
@@ -12,12 +17,15 @@ export function verifyLocalDeploymentRegistrationEffectFromPersistedEvidence(inp
 	deploymentGroups: readonly AcceptedDeploymentGroupIdentity[];
 	marker: { deploymentId: string; deployedSourceCommit: string };
 }): boolean {
+	const previousDeploymentId = input.manifest.schemaVersion === 2 ? input.manifest.previousDeploymentId : undefined;
 	const registeredGroup = input.deploymentGroups.find(
 		(group) =>
 			group.deploymentId === input.manifest.executionId &&
 			group.workspaceId === input.manifest.workspaceId &&
 			group.deployedSourceCommit === input.manifest.candidateSourceCommit &&
-			group.previousDeployedSourceCommit === input.manifest.previousDeployedSourceCommit,
+			group.previousDeployedSourceCommit === input.manifest.previousDeployedSourceCommit &&
+			(previousDeploymentId === undefined ||
+				group.previousDeploymentMarkerIdObservedAtGroupCreation === previousDeploymentId),
 	);
 	if (!registeredGroup) return false;
 	const markerGroup = input.deploymentGroups.find(
@@ -33,17 +41,22 @@ export function verifyLocalDeploymentRegistrationEffectFromPersistedEvidence(inp
 		markerGroup.foldedAtIso === null
 	)
 		return true;
-	const visitedDeploymentIds = new Set<string>();
-	let predecessorCommit = markerGroup.previousDeployedSourceCommit;
-	while (predecessorCommit !== null) {
-		const predecessors = input.deploymentGroups.filter((group) => group.deployedSourceCommit === predecessorCommit);
-		// 同一 SHA 多次部署时，commit 不能替代执行身份；缺少唯一前驱便保留未知。
+	const visitedDeploymentIds = new Set([markerGroup.deploymentId]);
+	let descendant = markerGroup;
+	while (descendant.previousDeployedSourceCommit !== null) {
+		const predecessors = input.deploymentGroups.filter(
+			(group) =>
+				group.deployedSourceCommit === descendant.previousDeployedSourceCommit &&
+				(descendant.previousDeploymentMarkerIdObservedAtGroupCreation === undefined ||
+					group.deploymentId === descendant.previousDeploymentMarkerIdObservedAtGroupCreation),
+		);
+		// 历史组缺少前驱 ID 时，仅接受唯一的源提交前驱。
 		if (predecessors.length !== 1) return false;
 		const predecessor = predecessors[0];
 		if (predecessor.deploymentId === registeredGroup.deploymentId) return true;
 		if (visitedDeploymentIds.has(predecessor.deploymentId)) return false;
 		visitedDeploymentIds.add(predecessor.deploymentId);
-		predecessorCommit = predecessor.previousDeployedSourceCommit;
+		descendant = predecessor;
 	}
 	return false;
 }

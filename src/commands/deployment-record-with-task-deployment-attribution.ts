@@ -13,6 +13,7 @@ import { readDeployMarker } from "../deployment/deploy-marker";
 import { readLocalDeploymentExecution } from "../deployment/local-deployment-execution";
 import type { LocalDeploymentExecutionManifest } from "../deployment/local-deployment-execution-contract";
 import { recordBoundLocalDeploymentExecutionOnce } from "../deployment/local-deployment-execution-registration";
+import { assertRecordedDeploymentRuntimeGeneration } from "../deployment/local-deployment-registration-runtime";
 import {
 	assemblePostDeployVerificationTaskForDeploymentGroup,
 	isPostDeployVerificationTaskAwaitingVerification,
@@ -76,8 +77,9 @@ interface RecordDeploymentWithTaskDeploymentAttributionInput {
 export async function recordDeploymentWithTaskDeploymentAttribution(
 	input: RecordDeploymentWithTaskDeploymentAttributionInput,
 ): Promise<JsonRecord> {
-	if (!input.executionDirectory) return await recordDeploymentFromValidatedSource(input);
-	const { manifest } = await readLocalDeploymentExecution(input.executionDirectory);
+	const executionDirectory = input.executionDirectory;
+	if (!executionDirectory) return await recordDeploymentFromValidatedSource(input);
+	const { manifest } = await readLocalDeploymentExecution(executionDirectory);
 	if (getRuntimeHomePath() !== manifest.runtimeIdentity.runtimeHomeDirectoryPath)
 		throw new Error("登记 runtime home 与本次执行绑定不一致");
 	// 私有候选只提供源码；缺省项目归属来自冻结的 workspaceId。
@@ -88,7 +90,7 @@ export async function recordDeploymentWithTaskDeploymentAttribution(
 		: await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(manifest.workspaceId);
 	if (!target || target.workspaceId !== manifest.workspaceId) throw new Error("已注册项目与部署执行绑定不一致");
 	const receipt = await recordBoundLocalDeploymentExecutionOnce({
-		executionDirectory: input.executionDirectory,
+		executionDirectory,
 		sourceCheckoutPath: input.sourceCheckoutPath
 			? resolveProjectInputPath(input.sourceCheckoutPath, input.cwd)
 			: undefined,
@@ -114,6 +116,9 @@ export async function recordDeploymentWithTaskDeploymentAttribution(
 				workspaceId: manifest.workspaceId,
 				deployedSourceCommit: manifest.candidateSourceCommit,
 				previousDeployedSourceCommit: manifest.previousDeployedSourceCommit,
+				expectedCurrentDeploymentId: manifest.schemaVersion === 2 ? manifest.previousDeploymentId : undefined,
+				assertDeploymentRuntimeStillCurrent: () =>
+					assertRecordedDeploymentRuntimeGeneration(executionDirectory, manifest),
 				sourceCheckoutPath: manifest.sourceCheckoutPath,
 				packageVersion: KANBAN_PACKAGE_VERSION,
 				tasks: existing.tasks,
@@ -162,6 +167,9 @@ async function recordDeploymentFromValidatedSource(
 	const oldSha = boundExecution
 		? boundExecution.manifest.previousDeployedSourceCommit
 		: (previousMarker?.deployedSourceCommit ?? null);
+	const expectedCurrentDeploymentId =
+		boundExecution?.manifest.schemaVersion === 2 ? boundExecution.manifest.previousDeploymentId : undefined;
+	const executionDirectory = input.executionDirectory;
 	const deploymentId = boundExecution?.manifest.executionId ?? randomUUID();
 	const nowIso = boundExecution?.requestedAtIso ?? new Date().toISOString();
 
@@ -174,7 +182,9 @@ async function recordDeploymentFromValidatedSource(
 			if (
 				existing.workspaceId !== workspace.workspaceId ||
 				existing.deployedSourceCommit !== newSha ||
-				existing.previousDeployedSourceCommit !== oldSha
+				existing.previousDeployedSourceCommit !== oldSha ||
+				(expectedCurrentDeploymentId !== undefined &&
+					existing.previousDeploymentMarkerIdObservedAtGroupCreation !== expectedCurrentDeploymentId)
 			) {
 				throw new Error("原部署登记身份已绑定不同事实");
 			}
@@ -193,7 +203,11 @@ async function recordDeploymentFromValidatedSource(
 				originalRegistrationStatistics: null,
 			};
 		}
-		if ((previousMarker?.deployedSourceCommit ?? null) !== oldSha) {
+		if (
+			(previousMarker?.deployedSourceCommit ?? null) !== oldSha ||
+			(expectedCurrentDeploymentId !== undefined &&
+				(previousMarker?.deploymentId ?? null) !== expectedCurrentDeploymentId)
+		) {
 			throw new Error("部署前驱已变化且原登记未查得；保留未知，不覆盖他人部署或另建一组");
 		}
 	}
@@ -320,6 +334,11 @@ async function recordDeploymentFromValidatedSource(
 			sourceCheckoutPath,
 			packageVersion: KANBAN_PACKAGE_VERSION,
 			...(boundExecution ? { expectedCurrentDeployedSourceCommit: oldSha } : {}),
+			expectedCurrentDeploymentId,
+			assertDeploymentRuntimeStillCurrent:
+				executionDirectory && boundExecution
+					? () => assertRecordedDeploymentRuntimeGeneration(executionDirectory, boundExecution.manifest)
+					: undefined,
 			tasks: groupTasks,
 			previousActiveGroupDeploymentIdObservedByUnlockedPreReadByCarriedForwardTaskId,
 		},

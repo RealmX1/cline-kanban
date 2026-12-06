@@ -7,6 +7,7 @@ import {
 	isCursorAgentChatConversationEstablished,
 	resolvePhysicalWorkingDirectoryPath,
 } from "../terminal/cursor-agent-chat-store-location-and-conversation-inspection";
+import { resolveVerifiedAntigravityNativeTranscriptPath } from "./antigravity-native-transcript";
 import { resolveExactKimiMainWirePath } from "./kimi-native-conversation-activity-reader";
 
 // 身份来自持久绑定；路径只用于精确寻址，不从路径反推身份，也不打开 Cursor 的 sqlite。
@@ -14,7 +15,14 @@ export async function resolveVerifiedAdditionalNativeConversationTranscriptPath(
 	summary: RuntimeTaskSessionSummary,
 ): Promise<string | null> {
 	const identity = summary.agentNativeConversationSessionIdentity;
-	if (!identity || identity.sourceAgentId !== summary.agentId || !summary.workspacePath) return null;
+	if (!identity || identity.sourceAgentId !== summary.agentId) return null;
+	if (summary.agentId === "antigravity") {
+		return await resolveVerifiedAntigravityNativeTranscriptPath({
+			conversationId: identity.nativeSessionId,
+			recordedTranscriptPath: identity.transcriptPath,
+		}).catch(() => null);
+	}
+	if (!summary.workspacePath) return null;
 	if (summary.agentId === "kimi") return await resolveExactKimiMainWirePath({ summary }).catch(() => null);
 	if (summary.agentId !== "cursor") return null;
 	const inspection = await inspectCursorAgentChatInWorkingDirectoryBucket({

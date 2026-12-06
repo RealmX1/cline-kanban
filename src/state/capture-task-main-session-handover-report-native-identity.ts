@@ -13,7 +13,7 @@ export async function captureTaskMainSessionHandoverReportNativeIdentity(input: 
 	summary: RuntimeTaskSessionSummary;
 	identity: RuntimeAgentNativeConversationSessionIdentity;
 	hookRuntimeSessionIncarnationId: string | undefined;
-}): Promise<void> {
+}): Promise<boolean> {
 	if (
 		!isTaskMainSessionHandoverAgentSupported(input.summary.agentId) ||
 		input.identity.sourceAgentId !== input.summary.agentId ||
@@ -21,8 +21,8 @@ export async function captureTaskMainSessionHandoverReportNativeIdentity(input: 
 		!input.hookRuntimeSessionIncarnationId ||
 		input.hookRuntimeSessionIncarnationId !== input.summary.runtimeSessionIncarnationId
 	)
-		return;
-	await mutateWorkspaceState(
+		return false;
+	const result = await mutateWorkspaceState(
 		input.workspacePath,
 		buildTaskMutationIntentForKanbanRuntimeSystemComponent(
 			"runtime_capture_handover_report_native_identity",
@@ -77,7 +77,8 @@ export async function captureTaskMainSessionHandoverReportNativeIdentity(input: 
 					};
 				}),
 			}));
-			return { board: changed ? { ...state.board, columns } : state.board, value: null, save: changed };
+			return { board: changed ? { ...state.board, columns } : state.board, value: changed, save: changed };
 		},
 	);
+	return result.value;
 }

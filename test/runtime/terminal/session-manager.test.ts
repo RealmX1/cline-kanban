@@ -8,6 +8,7 @@ import {
 	createTerminalInputBoxOccupancyTrackerState,
 	type TerminalInputBoxOccupancyTrackerState,
 } from "../../../src/terminal/terminal-input-box-occupancy";
+import { TerminalStateMirror } from "../../../src/terminal/terminal-state-mirror";
 
 function createSummary(overrides: Partial<RuntimeTaskSessionSummary> = {}): RuntimeTaskSessionSummary {
 	return {
@@ -413,6 +414,55 @@ describe("TerminalSessionManager", () => {
 			rows: 40,
 		});
 		expect(getSnapshotSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("恢复身份从镜像入队保持到发送完成，换代后即失效", async () => {
+		const manager = new TerminalSessionManager();
+		const oldMirror = new TerminalStateMirror(80, 24);
+		const newMirror = new TerminalStateMirror(100, 30);
+		const taskId = "task-restore-incarnation";
+		const entry = {
+			summary: createSummary({ taskId }),
+			active: null,
+			terminalStateMirror: oldMirror,
+			terminalStateMirrorRetirementCount: 0,
+			listenerIdCounter: 1,
+			listeners: new Map(),
+		};
+		const request = () => ({
+			isCurrent: () => true,
+			timing: { enqueuedAt: null, queueMs: null, serializeMs: null, cacheHit: null },
+		});
+		try {
+			const empty = await manager.getRestoreSnapshot(taskId, request());
+			expect(empty).toMatchObject({ kind: "ready", snapshot: null });
+			const sessionManager = manager as unknown as {
+				entries: Map<string, typeof entry>;
+				setTerminalStateMirror: (sessionEntry: typeof entry, mirror: TerminalStateMirror | null) => void;
+			};
+			sessionManager.entries.set(taskId, entry);
+			if (empty.kind !== "ready") throw new Error("Expected empty snapshot");
+			expect(empty.isMirrorCurrent()).toBe(true);
+
+			oldMirror.applyOutput(Buffer.from("previous-incarnation"));
+			const queued = manager.getRestoreSnapshot(taskId, request());
+			sessionManager.setTerminalStateMirror(entry, null);
+			oldMirror.dispose();
+			expect(empty.isMirrorCurrent()).toBe(false);
+			await expect(queued).resolves.toEqual({ kind: "obsolete" });
+
+			sessionManager.setTerminalStateMirror(entry, newMirror);
+			newMirror.applyOutput(Buffer.from("current-incarnation"));
+			const ready = await manager.getRestoreSnapshot(taskId, request());
+			if (ready.kind !== "ready") throw new Error("Expected current snapshot");
+			expect(ready.snapshot?.snapshot).toBe("current-incarnation");
+			expect(ready.isMirrorCurrent()).toBe(true);
+			newMirror.dispose();
+			expect(ready.isMirrorCurrent()).toBe(false);
+		} finally {
+			oldMirror.dispose();
+			newMirror.dispose();
+		}
 	});
 
 	// resolveTaskTerminalInputBoxOccupancy 的读屏要排进镜像 operationQueue，那段 await 会跨越宏任务：

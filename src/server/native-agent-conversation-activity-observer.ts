@@ -3,6 +3,10 @@ import { type FSWatcher, type Stats, unwatchFile, watch, watchFile } from "node:
 import { stat } from "node:fs/promises";
 import { basename, dirname } from "node:path";
 import {
+	buildAntigravityNativeTranscriptPath,
+	getAntigravityUserHomeDirectoryPath,
+} from "../agent-session-history/antigravity-native-transcript";
+import {
 	type CodexPromptSubmissionAcceptanceReconciliation,
 	requiresLegacyHookPromptTextNormalizationReconciliation,
 	shouldRestartLegacyHookPromptAcceptanceReconciliation,
@@ -32,6 +36,7 @@ import {
 	isCodexAwaitingInputNativeReconciliationCandidate,
 	isCodexNativeConversationRewindSignal,
 } from "../core/codex-native-direct-input-readiness";
+import { resolveSessionFacets } from "../core/session-activity";
 
 export interface NativeAgentConversationActivityObservationContext {
 	workspaceId: string;
@@ -257,6 +262,21 @@ export function createNativeAgentConversationActivityObserver(
 	function scheduleAcceptanceReconciliation(state: NativeConversationObservationState): void {
 		if (!isCurrent(state)) return;
 		const summary = state.getCurrentSummary();
+		if (summary?.agentId === "antigravity") {
+			if (resolveSessionFacets(summary).liveness !== "live") {
+				state.transcriptWatcher?.close();
+				state.transcriptWatcher = null;
+				return;
+			}
+			const identity = summary.agentNativeConversationSessionIdentity;
+			const transcriptPath =
+				identity?.transcriptPath ??
+				(identity?.nativeSessionId
+					? buildAntigravityNativeTranscriptPath(getAntigravityUserHomeDirectoryPath(), identity.nativeSessionId)
+					: null);
+			if (!state.transcriptWatcher && transcriptPath) observeTranscriptFileChanges(state, transcriptPath);
+			return;
+		}
 		const pending = summary?.agentConversationPromptSubmissionAcceptance;
 		if (
 			summary?.agentId !== "codex" ||
@@ -340,11 +360,14 @@ export function createNativeAgentConversationActivityObserver(
 			if (isInitialMetadataObservation) {
 				const cursor =
 					state.getCurrentSummary()?.agentConversationPromptSubmissionAcceptance?.verification?.transcriptCursor;
+				const transcriptCursor = state.cursor?.transport === "transcript" ? state.cursor : null;
 				// 挂载前刚读过的内容不因迟到的创建通知重读；读后出现或替换的文件仍须唤醒。
 				if (
 					!metadata ||
 					(cursor?.fileIdentity === `${metadata.dev}:${metadata.ino}` &&
-						cursor.lastObservedFileSize === metadata.size)
+						cursor.lastObservedFileSize === metadata.size) ||
+					(transcriptCursor?.fileIdentity === `${metadata.dev}:${metadata.ino}` &&
+						transcriptCursor.nextByteOffset === metadata.size)
 				)
 					return;
 			}
@@ -810,7 +833,7 @@ export function createNativeAgentConversationActivityObserver(
 			disposed ||
 			!identity?.nativeSessionId ||
 			identity.sourceAgentId !== summary.agentId ||
-			!["claude", "omp", "codex", "kimi"].includes(identity.sourceAgentId)
+			!["claude", "omp", "codex", "kimi", "antigravity"].includes(identity.sourceAgentId)
 		)
 			return null;
 		const key = `${workspaceId}::${summary.taskId}`;
@@ -818,8 +841,8 @@ export function createNativeAgentConversationActivityObserver(
 		const previous = states.get(key);
 		if (previous?.identityKey === identityKey) {
 			previous.getCurrentSummary = getCurrentSummary;
-			// Kimi 的首次接受可能先于 observer 建基线，回查须使用本代最新的提交候选。
-			if (summary.agentId === "kimi") previous.summary = { ...summary };
+			// Kimi / Antigravity 的首次接受可能先于 observer 建基线，回查须使用本代最新的提交候选。
+			if (summary.agentId === "kimi" || summary.agentId === "antigravity") previous.summary = { ...summary };
 			return previous;
 		}
 		if (previous) forgetState(previous);
@@ -867,6 +890,10 @@ export function createNativeAgentConversationActivityObserver(
 		observeTaskSessionSummary(workspaceId, summary, getCurrentSummary) {
 			const state = stateFor(workspaceId, summary, getCurrentSummary);
 			if (state) {
+				if (summary.agentId === "antigravity" && resolveSessionFacets(summary).liveness !== "live") {
+					state.transcriptWatcher?.close();
+					state.transcriptWatcher = null;
+				}
 				const rewindSignalKey = isCodexNativeConversationRewindSignal(summary.latestHookActivity ?? undefined)
 					? JSON.stringify([summary.lastHookAt, summary.latestHookActivity?.hookEventName])
 					: null;

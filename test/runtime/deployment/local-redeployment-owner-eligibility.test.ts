@@ -6,6 +6,7 @@ import {
 	assertLocalRedeploymentOwnerStillEligible,
 	type FrozenLocalRedeploymentRequest,
 	LOCAL_REDEPLOYMENT_AUTHORIZED_OWNER_INTERRUPTION_FILENAME,
+	recordFirstLocalRedeploymentRevocation,
 } from "../../../src/deployment/local-redeployment-preparation";
 import {
 	listWorkspaceIndexEntries,
@@ -131,6 +132,36 @@ describe("后续部署动作严格复核冻结会话", () => {
 			executionId: "deployment",
 			source: "persistent_explicit_session_stop",
 		});
+	});
+	it("并发和重复撤销保留第一份执行绑定及时间", async () => {
+		const filename = join(sandbox.path, "redeployment-revocation.json");
+		const first = { executionId: "deployment", source: "explicit_redeployment_cancel", revokedAtEpochMs: 1 };
+		const original = `${JSON.stringify(first)}\n`;
+		await writeFile(filename, original);
+		const before = await stat(filename);
+		await Promise.all([
+			recordFirstLocalRedeploymentRevocation(sandbox.path, "deployment", "explicit_redeployment_cancel"),
+			recordFirstLocalRedeploymentRevocation(sandbox.path, "deployment", "persistent_explicit_session_stop"),
+		]);
+		await expect(
+			recordFirstLocalRedeploymentRevocation(sandbox.path, "other", "explicit_redeployment_cancel"),
+		).rejects.toThrow("撤销回执与部署执行不匹配");
+		expect(await readFile(filename, "utf8")).toBe(original);
+		expect((await stat(filename)).ino).toBe(before.ino);
+	});
+	it("首次撤销由回执锁串行，后续取消保留先写入的持久 Stop", async () => {
+		const filename = join(sandbox.path, "redeployment-revocation.json");
+		await Promise.all([
+			recordFirstLocalRedeploymentRevocation(sandbox.path, "deployment", "persistent_explicit_session_stop"),
+			recordFirstLocalRedeploymentRevocation(sandbox.path, "deployment", "persistent_explicit_session_stop"),
+		]);
+		const original = await readFile(filename, "utf8");
+		expect(JSON.parse(original)).toMatchObject({
+			executionId: "deployment",
+			source: "persistent_explicit_session_stop",
+		});
+		await recordFirstLocalRedeploymentRevocation(sandbox.path, "deployment", "explicit_redeployment_cancel");
+		expect(await readFile(filename, "utf8")).toBe(original);
 	});
 	it("只在该执行已验收授权交接之后允许原发起会话退出，明确 Stop 仍撤销", async () => {
 		const { frozen } = await createOwnerContext();

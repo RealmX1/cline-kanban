@@ -10,6 +10,11 @@ import {
 	readSystemBootIdentity,
 } from "../task-command-execution/task-command-execution-supervisor";
 import {
+	localDeploymentNativeProcessIdentitySchema,
+	proveLocalDeploymentProcessChanged,
+	readLocalDeploymentNativeProcessIdentity,
+} from "./local-deployment-process-identity";
+import {
 	type FrozenLocalRedeploymentRequest,
 	localRedeploymentSha256,
 	readFrozenLocalRedeploymentRequest,
@@ -27,6 +32,7 @@ const registeredArtifactWriterProcessScopeSchema = z.strictObject({
 	pid: z.number(),
 	startAndCommand: z.string(),
 	systemBootIdentity: z.string().nullable(),
+	nativeIdentity: localDeploymentNativeProcessIdentitySchema.optional(),
 	registeredAtEpochMs: z.number(),
 	stage: z.string(),
 	attemptNumber: z.number(),
@@ -225,6 +231,7 @@ export async function registerLocalRedeploymentRebuildableArtifact(
 			throw new Error("已登记产物实体变化，禁止继续写入或清理");
 		const writer = await readProcessIdentity(process.pid);
 		if (!writer) throw new Error("产物创建前无法证明执行进程身份");
+		const nativeIdentity = await readLocalDeploymentNativeProcessIdentity(process.pid);
 		artifact ??= {
 			path,
 			kind: input.kind,
@@ -239,7 +246,8 @@ export async function registerLocalRedeploymentRebuildableArtifact(
 		artifact.writers.push({
 			pid: writer.pid,
 			startAndCommand: writer.startAndCommand,
-			systemBootIdentity: await readSystemBootIdentity(),
+			systemBootIdentity: nativeIdentity?.systemBootIdentity ?? (await readSystemBootIdentity()),
+			...(nativeIdentity ? { nativeIdentity } : {}),
 			registeredAtEpochMs: Date.now(),
 			stage: input.stage,
 			attemptNumber: input.attemptNumber,
@@ -317,20 +325,36 @@ async function readConfirmedProcessExitEvidence(
 			if (writer.registeredAtEpochMs > proof.confirmedAtEpochMs) throw new Error("退出确认早于本次产物写入");
 			if (boot && writer.systemBootIdentity && boot !== writer.systemBootIdentity) continue;
 			const current = await readProcessIdentity(writer.pid);
+			const currentNative = writer.nativeIdentity
+				? await readLocalDeploymentNativeProcessIdentity(writer.pid)
+				: null;
+			if (
+				currentNative &&
+				proveLocalDeploymentProcessChanged(
+					{ processId: writer.pid, nativeIdentity: writer.nativeIdentity },
+					{ processId: writer.pid, nativeIdentity: currentNative },
+				)
+			)
+				continue;
 			if (hasSameProcessGeneration(current, writer)) return { status: "running", reference };
-			if (!current) {
-				try {
-					process.kill(writer.pid, 0);
-					return { status: "unknown", reference };
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "ESRCH") return { status: "unknown", reference };
-				}
+			try {
+				process.kill(writer.pid, 0);
+				return { status: "unknown", reference };
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ESRCH") return { status: "unknown", reference };
 			}
 		}
 		return { status: "exited", reference };
 	} catch {
 		return { status: "unknown", reference };
 	}
+}
+
+export async function hasConfirmedLocalRedeploymentProcessExit(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+) {
+	return (await readConfirmedProcessExitEvidence(directory, frozen, [], null)).status === "exited";
 }
 
 async function isLocalRedeploymentArtifactReferencedByRetainedCheckpoint(

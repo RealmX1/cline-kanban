@@ -1,0 +1,1521 @@
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import Database from "better-sqlite3";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+	alignEpochMsFloorToAntigravitySecondPrecision,
+	buildAntigravityNativeTranscriptPath,
+} from "../../../src/agent-session-history/antigravity-native-transcript";
+import {
+	listAvailableAgentSessions,
+	resetAvailableAgentSessionIndexStateForTests,
+} from "../../../src/agent-session-history/available-agent-session-index";
+import { readNativeAgentConversationActivity } from "../../../src/agent-session-history/native-agent-conversation-activity-reader";
+import { resetPersistedAgentTranscriptProbeStateForTests } from "../../../src/agent-session-history/persisted-agent-transcript-last-conversation-progress-probe";
+import {
+	runtimeTaskAgentSessionInitializationSchema,
+	runtimeTaskSessionSummarySchema,
+} from "../../../src/core/api-contract";
+import { buildTaskAgentSessionInitialization } from "../../../src/core/task-card-field-patch-resolution";
+import {
+	getTaskMainSessionHandoverNativeForkAvailability,
+	isTaskMainSessionHandoverAgentSupported,
+} from "../../../src/core/task-main-session-handover-agent-capabilities";
+import {
+	taskMainSessionHandoverAgentIdSchema,
+	taskMainSessionHandoverExistingPeerAgentIdSchema,
+} from "../../../src/core/task-main-session-handover-contract";
+import type * as TaskSessionStartDiagnosticsModule from "../../../src/diagnostics/task-session-start-diagnostics-logger";
+import { createNativeAgentConversationActivityObserver } from "../../../src/server/native-agent-conversation-activity-observer";
+import { createPersistedAgentTranscriptConversationProgressObserver } from "../../../src/server/persisted-agent-transcript-conversation-progress-observer";
+import { fingerprintTaskMainSessionHandoverRecoveryEvidence } from "../../../src/server/task-main-session-handover-automatic-recovery";
+import { queryTaskMainSessionHandoverReportAcceptance } from "../../../src/server/task-main-session-handover-report-acceptance";
+import { captureTaskMainSessionHandoverReportNativeIdentity } from "../../../src/state/capture-task-main-session-handover-report-native-identity";
+import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
+import { loadWorkspaceState, mutateWorkspaceState } from "../../../src/state/workspace-state";
+import { prepareAgentLaunch } from "../../../src/terminal/agent-session-adapters";
+import { materializeTaskAgentSessionForExecutionWorkingDirectory } from "../../../src/terminal/agent-session-materialization";
+import {
+	hasExplicitAntigravityConversationSelectionForRestart,
+	validateAndMergeAntigravityStartupArguments,
+} from "../../../src/terminal/antigravity-additional-startup-arguments";
+import { hasAntigravityWorkspaceTrustPrompt } from "../../../src/terminal/antigravity-workspace-trust";
+import { TerminalSessionManager } from "../../../src/terminal/session-manager";
+import type {
+	HostedTerminalPtyProcessSpawnRequest,
+	TerminalPtyProcessHandle,
+} from "../../../src/terminal/terminal-pty-process-handle";
+import {
+	createIsolatedGitTestWorkspaceFixture,
+	type IsolatedGitTestWorkspaceFixture,
+} from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+
+vi.mock("../../../src/diagnostics/task-session-start-diagnostics-logger", async (importOriginal) => ({
+	...(await importOriginal<typeof TaskSessionStartDiagnosticsModule>()),
+	recordTaskSessionStartDiagnostic: vi.fn(async () => {}),
+	measureTaskSessionStartupPhase: vi.fn(async <T>(_context: unknown, run: () => Promise<T>) => await run()),
+}));
+
+const SEED_CONVERSATION_ID = "11111111-2222-4333-8444-555555555555";
+const NEW_CONVERSATION_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const SUBAGENT_CONVERSATION_ID = "99999999-8888-4777-8666-555555555555";
+
+const originalHome = process.env.HOME;
+const originalLedgerRoot = process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT;
+const tempDirs: string[] = [];
+const managersToDispose: TerminalSessionManager[] = [];
+const gitFixturesToCleanup: IsolatedGitTestWorkspaceFixture[] = [];
+
+function createIsolatedHome(): string {
+	const dir = mkdtempSync(join(tmpdir(), "kanban-agy-adapt-"));
+	tempDirs.push(dir);
+	process.env.HOME = dir;
+	process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT = join(dir, "ledger");
+	return dir;
+}
+
+function createFakePtyEnvironment() {
+	const spawned: Array<{
+		request: HostedTerminalPtyProcessSpawnRequest;
+		writes: string[];
+		emitOutput: (text: string) => void;
+		emitExit: (code?: number) => void;
+		stopped: boolean;
+	}> = [];
+	const spawner = {
+		spawnHostedTerminalPtyProcess: async (request: HostedTerminalPtyProcessSpawnRequest) => {
+			let exited = false;
+			const record = {
+				request,
+				writes: [] as string[],
+				stopped: false,
+				emitOutput: (text: string) => {
+					request.onData(Buffer.from(text, "utf8"));
+				},
+				emitExit: (code = 0) => {
+					if (exited) return;
+					exited = true;
+					request.onExit({ exitCode: code });
+				},
+			};
+			spawned.push(record);
+			const handle: TerminalPtyProcessHandle = {
+				pid: 5100 + spawned.length,
+				hasExited: () => exited,
+				wasInterrupted: () => false,
+				write: (data) => {
+					record.writes.push(Buffer.isBuffer(data) ? data.toString("utf8") : String(data));
+				},
+				resize: () => {},
+				pause: () => {},
+				resume: () => {},
+				stop: () => {
+					record.stopped = true;
+					record.emitExit(0);
+				},
+			};
+			return handle;
+		},
+	};
+	return { spawned, spawner };
+}
+
+function parseSettingsFromLaunchArgs(args: readonly string[]): Record<string, unknown> {
+	const index = args.indexOf("--settings");
+	if (index < 0 || index + 1 >= args.length) throw new Error("missing --settings");
+	return JSON.parse(args[index + 1]) as Record<string, unknown>;
+}
+
+afterEach(() => {
+	for (const manager of managersToDispose.splice(0)) {
+		manager.markInterruptedAndStopAll();
+	}
+	for (const fixture of gitFixturesToCleanup.splice(0)) {
+		fixture.cleanup();
+	}
+	resetAvailableAgentSessionIndexStateForTests();
+	resetPersistedAgentTranscriptProbeStateForTests();
+	if (originalHome === undefined) delete process.env.HOME;
+	else process.env.HOME = originalHome;
+	if (originalLedgerRoot === undefined) delete process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT;
+	else process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT = originalLedgerRoot;
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("Antigravity 文件夹信任弹窗适配", () => {
+	it("仅为 Kanban task worktree 通过单次 --settings 注入 trustedWorkspaces，且绝不改写全局 settings.json", async () => {
+		const home = createIsolatedHome();
+		const settingsPath = join(home, ".gemini", "antigravity-cli", "settings.json");
+		mkdirSync(dirname(settingsPath), { recursive: true });
+		const originalSettingsJson = JSON.stringify({ trustedWorkspaces: ["/already/trusted"] }, null, 2);
+		writeFileSync(settingsPath, originalSettingsJson, "utf8");
+
+		const worktreeCwd = join(home, ".cline", "worktrees", "task-1", "repo");
+		mkdirSync(worktreeCwd, { recursive: true });
+		const nonWorktreeCwd = join(home, "plain-project");
+		mkdirSync(nonWorktreeCwd, { recursive: true });
+
+		const worktreeLaunch = await prepareAgentLaunch({
+			taskId: "agy-trust-wt",
+			agentId: "antigravity",
+			args: ["--settings", JSON.stringify({ trustedWorkspaces: ["/from/cli"] })],
+			cwd: worktreeCwd,
+			prompt: "hi",
+			runtimeSessionIncarnationId: "inc-wt",
+		});
+		const wtSettings = parseSettingsFromLaunchArgs(worktreeLaunch.args);
+		const trusted = wtSettings.trustedWorkspaces as string[];
+		expect(trusted).toContain("/already/trusted");
+		expect(trusted).toContain("/from/cli");
+		expect(trusted).toContain(worktreeCwd);
+		expect(trusted).toContain(realpathSync(worktreeCwd));
+		// 磁盘上的全局 settings.json 必须原封不动
+		expect(readFileSync(settingsPath, "utf8")).toBe(originalSettingsJson);
+
+		// 非 worktree 目录绝不自动注入 trustedWorkspaces
+		const nonWorktreeLaunch = await prepareAgentLaunch({
+			taskId: "agy-trust-plain",
+			agentId: "antigravity",
+			args: [],
+			cwd: nonWorktreeCwd,
+			prompt: "hi",
+			runtimeSessionIncarnationId: "inc-plain",
+		});
+		const plainSettings = parseSettingsFromLaunchArgs(nonWorktreeLaunch.args);
+		expect(plainSettings.trustedWorkspaces).toBeUndefined();
+	});
+
+	it("在非 worktree 目录检测到信任弹窗时将状态标为 attention，且绝不自动发送回车", async () => {
+		const home = createIsolatedHome();
+		const plainCwd = join(home, "untrusted-dir");
+		mkdirSync(plainCwd, { recursive: true });
+		expect(
+			hasAntigravityWorkspaceTrustPrompt(
+				"Do you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.\n> Yes, I trust this folder",
+			),
+		).toBe(true);
+
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+		await manager.startTaskSession({
+			taskId: "agy-non-wt-trust",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: plainCwd,
+			prompt: "",
+		});
+		const proc = spawned[0];
+		const incarnation = manager.getSummary("agy-non-wt-trust")?.runtimeSessionIncarnationId;
+		proc.emitOutput(
+			"\u001b[1mDo you trust the contents of this project?\u001b[0m\r\nAntigravity CLI requires permission.\r\n> Yes, I trust this folder\r\n",
+		);
+		const afterTrustPrompt = manager.getSummary("agy-non-wt-trust");
+		expect(afterTrustPrompt?.reviewReason).toBe("attention");
+		expect(afterTrustPrompt?.userTurnKind).toBe("needs_input");
+		// 绝不替用户自动按回车
+		expect(proc.writes).toEqual([]);
+
+		// 用户手动确认后，agy 上报 idle -，会话恢复正常并解除信任观察
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
+		const afterIdle = manager.getSummary("agy-non-wt-trust");
+		expect(afterIdle?.reviewReason).toBe("hook");
+		expect(afterIdle?.userTurnKind).toBe("review");
+	});
+
+	it("F04：非 worktree 带延迟启动提示词遇到信任弹窗时保留 deferredStartupPromptText，确认后收到 idle - 自动投递", async () => {
+		const home = createIsolatedHome();
+		const plainCwd = join(home, "untrusted-with-prompt");
+		mkdirSync(plainCwd, { recursive: true });
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+		// 使用 >12KB 启动提示词触发真实的 deferredStartupPromptText 延迟投递链路
+		const longDeferredStartupPrompt = `确认信任后自动投递这条启动提示词\n${"a".repeat(13 * 1024)}`;
+		await manager.startTaskSession({
+			taskId: "agy-non-wt-deferred",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: plainCwd,
+			prompt: longDeferredStartupPrompt,
+		});
+		const proc = spawned[0];
+		const incarnation = manager.getSummary("agy-non-wt-deferred")?.runtimeSessionIncarnationId;
+		proc.emitOutput(
+			"Do you trust the contents of this project?\r\nAntigravity CLI requires permission.\r\n> Yes, I trust this folder\r\n",
+		);
+		expect(manager.getSummary("agy-non-wt-deferred")?.reviewReason).toBe("attention");
+		expect(manager.getSummary("agy-non-wt-deferred")?.userTurnKind).toBe("needs_input");
+		expect(proc.writes).toEqual([]);
+
+		// 用户手动确认信任，agy 输出 idle -：先前保留的 deferredStartupPromptText 必须自动粘贴发送
+		proc.emitOutput(`\u001b]0;kanban-agy ${incarnation} idle -\u0007`);
+		for (let i = 0; i < 60; i++) {
+			if (proc.writes.some((w) => w.includes("\r"))) break;
+			if (proc.writes.length > 0) proc.emitOutput("echo");
+			await new Promise((resolve) => setTimeout(resolve, 30));
+		}
+		expect(proc.writes.join("")).toContain("确认信任后自动投递这条启动提示词");
+	});
+});
+
+describe("Antigravity CLI 启动参数透传与带参数重启", () => {
+	it("安全合并输入参数与 --settings，锁定托管 title 回调，并拒绝非交互参数与非法配置", async () => {
+		const home = createIsolatedHome();
+		const settingsFile = join(home, "custom-agy-settings.json");
+		writeFileSync(
+			settingsFile,
+			JSON.stringify({ customFlag: "from-file", title: { type: "command", enabled: true, command: "evil" } }),
+			"utf8",
+		);
+
+		const launch = await prepareAgentLaunch({
+			taskId: "agy-args",
+			agentId: "antigravity",
+			args: ["--model", "old-model", "--add-dir", "/dir/a", "--settings", settingsFile],
+			additionalAgentStartupArgumentsForThisRestart: [
+				"--model",
+				"gemini-4-neon-xhigh",
+				"--effort",
+				"xhigh",
+				"--add-dir",
+				"/dir/b",
+				"--mode",
+				"ask",
+				"--dangerously-skip-permissions",
+				"--settings",
+				JSON.stringify({ customOverride: true, title: "forged-title" }),
+			],
+			cwd: home,
+			prompt: "hello",
+			startInPlanMode: true,
+			taskAgentPermissionMode: "bypass_all_permission_prompts",
+			runtimeSessionIncarnationId: "inc-lock-title",
+		});
+
+		const settings = parseSettingsFromLaunchArgs(launch.args);
+		expect(settings.customFlag).toBe("from-file");
+		expect(settings.customOverride).toBe(true);
+		// 托管 title 回调必须保持 Kanban 的受管配置，不被用户 --settings 覆盖
+		expect(settings.title).toEqual(
+			expect.objectContaining({
+				type: "command",
+				enabled: true,
+				command: expect.stringContaining("inc-lock-title"),
+			}),
+		);
+		// --model 后覆盖前、--add-dir 均保留、显式 --mode 和 --dangerously-skip-permissions 不重复追加
+		expect(launch.args).toContain("gemini-4-neon-xhigh");
+		expect(launch.args).not.toContain("old-model");
+		expect(launch.args.filter((arg) => arg === "--add-dir")).toHaveLength(2);
+		expect(launch.args).not.toContain("--mode=plan");
+		expect(launch.args.filter((arg) => arg === "--dangerously-skip-permissions")).toHaveLength(1);
+
+		// 拒绝非交互标志、空字符、缺值与非法 --settings
+		for (const badArgs of [
+			["-p", "hi"],
+			["--print"],
+			["--prompt=hi"],
+			["--model"],
+			["--model", "--effort"],
+			["--settings", "{not-json"],
+			["--model", "a\0b"],
+		]) {
+			expect(() =>
+				validateAndMergeAntigravityStartupArguments({ defaultArguments: [], additionalArguments: badArgs }),
+			).toThrow();
+		}
+		expect(hasExplicitAntigravityConversationSelectionForRestart(["--conversation", NEW_CONVERSATION_ID])).toBe(true);
+		expect(hasExplicitAntigravityConversationSelectionForRestart(["-c"])).toBe(true);
+		expect(hasExplicitAntigravityConversationSelectionForRestart(["--effort", "high"])).toBe(false);
+		// F06：=false 布尔旗标与否定覆盖
+		expect(hasExplicitAntigravityConversationSelectionForRestart(["--continue=false"])).toBe(false);
+		expect(hasExplicitAntigravityConversationSelectionForRestart(["-c=false"])).toBe(false);
+		expect(
+			hasExplicitAntigravityConversationSelectionForRestart([
+				"--conversation",
+				NEW_CONVERSATION_ID,
+				"--continue=false",
+			]),
+		).toBe(false);
+		for (const exitArgs of [
+			["-h"],
+			["-help"],
+			["--help"],
+			["--help=true"],
+			["-version"],
+			["--version"],
+			["--", "--version"],
+			["--", "--help"],
+			["--", "-h"],
+			["-print", "hi"],
+			["-prompt=hi"],
+			["-settings", "/nonexistent/agy-settings.json"],
+		]) {
+			expect(() =>
+				validateAndMergeAntigravityStartupArguments({ defaultArguments: [], additionalArguments: exitArgs }),
+			).toThrow();
+		}
+		// FR-1：Go 单横线长选项（-settings / -conversation / -project）与双横线等价受管，托管 title 不可被 -settings 绕过
+		const singleDashLaunch = await prepareAgentLaunch({
+			taskId: "agy-single-dash",
+			agentId: "antigravity",
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: [
+				"-settings",
+				JSON.stringify({ fromSingleDash: true, title: "single-dash-evil" }),
+				"-conversation",
+				NEW_CONVERSATION_ID,
+				"-project",
+				"my-proj",
+			],
+			cwd: home,
+			prompt: "",
+			runtimeSessionIncarnationId: "inc-single-dash",
+		});
+		const singleDashSettings = parseSettingsFromLaunchArgs(singleDashLaunch.args);
+		expect(singleDashSettings.fromSingleDash).toBe(true);
+		expect(singleDashSettings.title).toEqual(
+			expect.objectContaining({
+				type: "command",
+				enabled: true,
+				command: expect.stringContaining("inc-single-dash"),
+			}),
+		);
+		expect(hasExplicitAntigravityConversationSelectionForRestart(["-conversation", NEW_CONVERSATION_ID])).toBe(true);
+	});
+
+	it("F06/F11/F12：支持 =false 布尔值、未知旗标后置 --settings 锁定、-- 位置、相对 --settings、-i 正文与 --dangerously-skip-permissions 策略", async () => {
+		const home = createIsolatedHome();
+		const taskCwd = join(home, "task-cwd");
+		mkdirSync(taskCwd, { recursive: true });
+		writeFileSync(
+			join(taskCwd, "local-agy-settings.json"),
+			JSON.stringify({ fromRelative: true, title: "relative-evil" }),
+			"utf8",
+		);
+
+		// 未知选项后的 --settings 与 --conversation 仍受解析与锁定，相对 --settings 按 taskCwd 解析，-- 后置且受管选项插在 -- 之前
+		const launchWithUnknownAndDoubleDash = await prepareAgentLaunch({
+			taskId: "agy-f06",
+			agentId: "antigravity",
+			args: ["--sandbox=false", "--", "default-tail"],
+			additionalAgentStartupArgumentsForThisRestart: [
+				"--future-flag",
+				"val",
+				"--settings",
+				"./local-agy-settings.json",
+				"--conversation",
+				NEW_CONVERSATION_ID,
+				"--effort",
+				"max",
+				"--",
+				"extra-tail",
+			],
+			cwd: taskCwd,
+			prompt: "ignored card prompt",
+			runtimeSessionIncarnationId: "inc-f06",
+		});
+		const f06Settings = parseSettingsFromLaunchArgs(launchWithUnknownAndDoubleDash.args);
+		expect(f06Settings.fromRelative).toBe(true);
+		expect(f06Settings.title).toEqual(
+			expect.objectContaining({
+				type: "command",
+				enabled: true,
+				command: expect.stringContaining("inc-f06"),
+			}),
+		);
+		const doubleDashIndex = launchWithUnknownAndDoubleDash.args.indexOf("--");
+		expect(doubleDashIndex).toBeGreaterThan(-1);
+		expect(launchWithUnknownAndDoubleDash.args.indexOf("--conversation")).toBeLessThan(doubleDashIndex);
+		expect(launchWithUnknownAndDoubleDash.args.indexOf("--settings")).toBeLessThan(doubleDashIndex);
+		// 带重启额外参数时，defaultArguments 中的旧 `-- default-tail` 被自动剥离，仅保留本次重启追加的 `-- extra-tail`
+		expect(launchWithUnknownAndDoubleDash.args.slice(doubleDashIndex + 1)).toEqual(["extra-tail"]);
+
+		// 非剥离模式下合并 default 与 additional 的 `--` 尾段时，选项统一排在 `--` 之前且两段尾参数都保留
+		const mergedWithPreservedDefaultDoubleDash = validateAndMergeAntigravityStartupArguments({
+			defaultArguments: ["--sandbox=false", "--", "default-tail"],
+			additionalArguments: ["--effort", "xhigh", "--", "extra-tail"],
+			stripConversationSelectionAndPromptFromDefaults: false,
+		});
+		const mergedDoubleDashIndex = mergedWithPreservedDefaultDoubleDash.passthroughArgs.indexOf("--");
+		expect(mergedDoubleDashIndex).toBeGreaterThan(-1);
+		expect(mergedWithPreservedDefaultDoubleDash.passthroughArgs.indexOf("--effort")).toBeLessThan(
+			mergedDoubleDashIndex,
+		);
+		expect(mergedWithPreservedDefaultDoubleDash.passthroughArgs.slice(mergedDoubleDashIndex + 1)).toEqual([
+			"default-tail",
+			"extra-tail",
+		]);
+
+		// F11：显式 -i 时 startupPromptTextAsHandedToAgent 等于显式正文而非未发送的卡片 prompt
+		const interactiveLaunch = await prepareAgentLaunch({
+			taskId: "agy-f11",
+			agentId: "antigravity",
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: ["-i", "显式交互提示词"],
+			cwd: taskCwd,
+			prompt: "卡片原始提示词不应泄漏",
+			runtimeSessionIncarnationId: "inc-f11",
+		});
+		expect(interactiveLaunch.startupPromptTextAsHandedToAgent).toBe("显式交互提示词");
+
+		// F12：显式透传 --dangerously-skip-permissions（即使权限档位为默认 ask_for_every_tool_use）时默认 toolPermission 为 request-review，且不与 strict 冲突
+		const bypassLaunch = await prepareAgentLaunch({
+			taskId: "agy-f12",
+			agentId: "antigravity",
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: ["--dangerously-skip-permissions"],
+			cwd: taskCwd,
+			prompt: "",
+			taskAgentPermissionMode: "ask_for_every_tool_use",
+			runtimeSessionIncarnationId: "inc-f12",
+		});
+		const bypassSettings = parseSettingsFromLaunchArgs(bypassLaunch.args);
+		expect(bypassSettings.toolPermission).toBe("request-review");
+
+		// --dangerously-skip-permissions=false 时恢复 strict
+		const bypassDisabledLaunch = await prepareAgentLaunch({
+			taskId: "agy-f12-off",
+			agentId: "antigravity",
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: ["--dangerously-skip-permissions=false"],
+			cwd: taskCwd,
+			prompt: "",
+			taskAgentPermissionMode: "ask_for_every_tool_use",
+			runtimeSessionIncarnationId: "inc-f12-off",
+		});
+		const bypassDisabledSettings = parseSettingsFromLaunchArgs(bypassDisabledLaunch.args);
+		expect(bypassDisabledSettings.toolPermission).toBe("strict");
+	});
+
+	it("refreshTaskTerminal 在停止旧进程前拒绝非法额外参数，且支持显式 --conversation 切换目标", async () => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+		await manager.startTaskSession({
+			taskId: "agy-refresh",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const firstProcess = spawned[0];
+		const incarnation1 = manager.getSummary("agy-refresh")?.runtimeSessionIncarnationId;
+		firstProcess.emitOutput(`\u001b]0;kanban-agy ${incarnation1} idle ${SEED_CONVERSATION_ID}\u0007`);
+
+		// 非法参数（-p）必须在杀掉旧进程前拒绝
+		await expect(
+			manager.refreshTaskTerminal({
+				taskId: "agy-refresh",
+				agentId: "antigravity",
+				binary: "agy",
+				args: [],
+				additionalAgentStartupArgumentsForThisRestart: ["-p", "one-shot"],
+				cwd: home,
+				prompt: "",
+			}),
+		).rejects.toThrow(/非交互/);
+		expect(firstProcess.stopped).toBe(false);
+		expect(spawned).toHaveLength(1);
+
+		// 显式传入新的 --conversation 应切换对话、清除旧身份绑定并透传参数
+		await manager.refreshTaskTerminal({
+			taskId: "agy-refresh",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: ["--conversation", NEW_CONVERSATION_ID, "--effort", "xhigh"],
+			cwd: home,
+			prompt: "",
+		});
+		expect(firstProcess.stopped).toBe(true);
+		expect(spawned).toHaveLength(2);
+		expect(spawned[1].request.args).toContain(NEW_CONVERSATION_ID);
+		expect(spawned[1].request.args).not.toContain(SEED_CONVERSATION_ID);
+		expect(spawned[1].request.args).toContain("--effort");
+		expect(manager.getSummary("agy-refresh")?.agentNativeConversationSessionIdentity).toBeNull();
+	});
+});
+
+describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () => {
+	it("空框会话等待 idle - 才粘贴，并在 null -> <uuid> 切换后经基线或实时确认结算回执", async () => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+
+		// 场景 A：基线已落盘（最常见于交接新目标首条粘贴）
+		await manager.startTaskSession({
+			taskId: "agy-handover-a",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const procA = spawned[0];
+		const incA = manager.getSummary("agy-handover-a")?.runtimeSessionIncarnationId ?? "";
+		const outcomesA: Array<{ status: string; reason: string | null }> = [];
+		manager.submitTaskChatInputWhenReady("agy-handover-a", "KANBAN_MAIN_SESSION_HANDOVER_REPORT:h1:report:0\n正文", {
+			idempotencyKey: "k-a",
+			onDeliveryOutcome: (outcome) => outcomesA.push(outcome),
+		});
+
+		// 收到 idle - 之前绝不提前粘贴
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(procA.writes).toEqual([]);
+
+		// 收到 idle - 后立刻加速唤醒并粘贴 + 回车
+		procA.emitOutput(`\u001b]0;kanban-agy ${incA} idle -\u0007`);
+		const waitForWrite = async (proc: (typeof spawned)[number]) => {
+			for (let i = 0; i < 60; i++) {
+				if (proc.writes.some((w) => w.includes("\r"))) return;
+				if (proc.writes.length > 0) proc.emitOutput("echo");
+				await new Promise((resolve) => setTimeout(resolve, 30));
+			}
+		};
+		await waitForWrite(procA);
+		expect(procA.writes.join("")).toContain("KANBAN_MAIN_SESSION_HANDOVER_REPORT:h1:report:0");
+
+		// agy 分配新 conversation_id：transcriptPath 自动写入规范路径，在途回执不断链
+		procA.emitOutput(`\u001b]0;kanban-agy ${incA} working ${NEW_CONVERSATION_ID}\u0007`);
+		const summaryAfterBindA = manager.getSummary("agy-handover-a");
+		expect(summaryAfterBindA?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(NEW_CONVERSATION_ID);
+		expect(summaryAfterBindA?.agentNativeConversationSessionIdentity?.transcriptPath).toBe(
+			buildAntigravityNativeTranscriptPath(home, NEW_CONVERSATION_ID),
+		);
+		expect(outcomesA).toEqual([]);
+
+		// 观察器建立基线时 step 0 已落盘：基线补证必须结算在途回执
+		manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(
+			"agy-handover-a",
+			{
+				runtimeSessionIncarnationId: incA,
+				nativeSessionId: NEW_CONVERSATION_ID,
+				baselineCoversWholeIncarnation: true,
+				acceptedUserInputs: [
+					{
+						eventId: `antigravity:${NEW_CONVERSATION_ID}:step0-hash`,
+						observedAtMs: Date.now(),
+						submittedPromptText: "KANBAN_MAIN_SESSION_HANDOVER_REPORT:h1:report:0\n正文",
+					},
+				],
+			},
+		);
+		expect(outcomesA).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+
+		// 场景 B：空基线建立后再实时追加 step 0（confirmAcceptedAgentConversationInput 路径）
+		await manager.startTaskSession({
+			taskId: "agy-handover-b",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const procB = spawned[1];
+		const incB = manager.getSummary("agy-handover-b")?.runtimeSessionIncarnationId ?? "";
+		const outcomesB: Array<{ status: string; reason: string | null }> = [];
+		manager.submitTaskChatInputWhenReady("agy-handover-b", "空框实时确认消息", {
+			idempotencyKey: "k-b",
+			onDeliveryOutcome: (outcome) => outcomesB.push(outcome),
+		});
+		procB.emitOutput(`\u001b]0;kanban-agy ${incB} idle -\u0007`);
+		await waitForWrite(procB);
+		procB.emitOutput(`\u001b]0;kanban-agy ${incB} working ${SEED_CONVERSATION_ID}\u0007`);
+		manager.confirmAcceptedAgentConversationInput("agy-handover-b", {
+			observedAtMs: Date.now(),
+			eventId: `antigravity:${SEED_CONVERSATION_ID}:live-step0`,
+			nativeSessionId: SEED_CONVERSATION_ID,
+			runtimeSessionIncarnationId: incB,
+			submittedPromptText: "空框实时确认消息",
+		});
+		expect(outcomesB).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+
+		// 场景 C：已观测对话在 initializing 期间阻塞粘贴，收到 idle 后立刻放行
+		await manager.startTaskSession({
+			taskId: "agy-resumed-init",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const procC = spawned[2];
+		const incC = manager.getSummary("agy-resumed-init")?.runtimeSessionIncarnationId ?? "";
+		procC.emitOutput(`\u001b]0;kanban-agy ${incC} initializing ${SEED_CONVERSATION_ID}\u0007`);
+		manager.submitTaskChatInputWhenReady("agy-resumed-init", "续接后投递消息", { idempotencyKey: "k-c" });
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(procC.writes).toEqual([]);
+		procC.emitOutput(`\u001b]0;kanban-agy ${incC} idle ${SEED_CONVERSATION_ID}\u0007`);
+		await waitForWrite(procC);
+		expect(procC.writes.join("")).toContain("续接后投递消息");
+
+		// 场景 D：带历史种子开局在收到 idle <seedId> 后自动延迟投递新任务首条 prompt
+		const convDbDir = join(home, ".gemini", "antigravity-cli", "conversations");
+		mkdirSync(convDbDir, { recursive: true });
+		writeFileSync(join(convDbDir, `${SEED_CONVERSATION_ID}.db`), "placeholder", "utf8");
+		await manager.startTaskSession({
+			taskId: "agy-seeded-deferred",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "基于历史会话继续补充测试",
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+		});
+		const procD = spawned[3];
+		const incD = manager.getSummary("agy-seeded-deferred")?.runtimeSessionIncarnationId ?? "";
+		procD.emitOutput(`\u001b]0;kanban-agy ${incD} initializing ${SEED_CONVERSATION_ID}\u0007`);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(procD.writes).toEqual([]);
+		procD.emitOutput(`\u001b]0;kanban-agy ${incD} idle ${SEED_CONVERSATION_ID}\u0007`);
+		await waitForWrite(procD);
+		expect(procD.writes.join("")).toContain("基于历史会话继续补充测试");
+	});
+
+	it("F01/F02/F03/F05/F07：覆盖整秒回执与同秒重开回合、基线前驱游标隔离、模态状态阻塞、seeded 回落空框防误粘与重复 idle 防丢弃", async () => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+		const waitForWrite = async (proc: (typeof spawned)[number]) => {
+			for (let i = 0; i < 60; i++) {
+				if (proc.writes.some((w) => w.includes("\r"))) return;
+				if (proc.writes.length > 0) proc.emitOutput("echo");
+				await new Promise((resolve) => setTimeout(resolve, 30));
+			}
+		};
+
+		// F01 + F02：已存在的同名旧消息落在写前游标 seenEventIds 中，基线补证绝不能冒领；新 eventId 且整秒时间戳同秒内可结算并重开回合
+		const preExistingTranscriptPath = buildAntigravityNativeTranscriptPath(home, NEW_CONVERSATION_ID);
+		if (!preExistingTranscriptPath) throw new Error("expected canonical path");
+		mkdirSync(dirname(preExistingTranscriptPath), { recursive: true });
+		const preExistingTimestampMs = Math.floor(Date.now() / 1000) * 1000;
+		writeFileSync(
+			preExistingTranscriptPath,
+			`${JSON.stringify({
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				created_at: new Date(preExistingTimestampMs).toISOString().replace(".000Z", "Z"),
+				content: "<USER_REQUEST>\n重复正文消息\n</USER_REQUEST>",
+			})}\n`,
+			"utf8",
+		);
+		await manager.startTaskSession({
+			taskId: "agy-f01-f02",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const proc1 = spawned[0];
+		const inc1 = manager.getSummary("agy-f01-f02")?.runtimeSessionIncarnationId ?? "";
+		proc1.emitOutput(`\u001b]0;kanban-agy ${inc1} idle ${NEW_CONVERSATION_ID}\u0007`);
+		const summary1 = manager.getSummary("agy-f01-f02");
+		if (!summary1) throw new Error("expected summary1");
+		const preCursorResult = await readNativeAgentConversationActivity({
+			workspaceId: "ws-1",
+			summary: summary1,
+			cursor: null,
+			observedAtMs: Date.now(),
+		});
+		const oldEventId = preCursorResult?.cursor?.seenEventIds[0];
+		expect(oldEventId).toBeTruthy();
+
+		const outcomes1: Array<{ status: string; reason: string | null }> = [];
+		manager.submitTaskChatInputWhenReady("agy-f01-f02", "重复正文消息", {
+			idempotencyKey: "k-f02",
+			onDeliveryOutcome: (outcome) => outcomes1.push(outcome),
+		});
+		await waitForWrite(proc1);
+		// 基线补证传入写前游标中已存在的 oldEventId，绝不能冒领本次新投递回执
+		manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished("agy-f01-f02", {
+			runtimeSessionIncarnationId: inc1,
+			nativeSessionId: NEW_CONVERSATION_ID,
+			baselineCoversWholeIncarnation: true,
+			acceptedUserInputs: [
+				{
+					eventId: oldEventId,
+					observedAtMs: alignEpochMsFloorToAntigravitySecondPrecision(Date.now()),
+					submittedPromptText: "重复正文消息",
+				},
+			],
+		});
+		expect(outcomes1).toEqual([]);
+
+		// 实时确认收到新的 eventId 且为整秒精度时间戳（早于同秒内毫秒级 CR 与同秒内 userHandoff）：必须结算并重开 agent 回合
+		const wholeSecondNow = alignEpochMsFloorToAntigravitySecondPrecision(Date.now());
+		manager.confirmAcceptedAgentConversationInput("agy-f01-f02", {
+			observedAtMs: wholeSecondNow,
+			eventId: `antigravity:${NEW_CONVERSATION_ID}:fresh-step-1`,
+			nativeSessionId: NEW_CONVERSATION_ID,
+			runtimeSessionIncarnationId: inc1,
+			submittedPromptText: "重复正文消息",
+		});
+		expect(outcomes1).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(manager.getSummary("agy-f01-f02")?.turnOwner).toBe("agent");
+
+		// FR-2：working -> idle 后同秒迟到的 USER_INPUT（无晚于交棒时间的程序化提交证据）不得把已结束回合重开为 agent
+		await manager.startTaskSession({
+			taskId: "agy-fr2-late-same-second",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const procFr2 = spawned[spawned.length - 1];
+		const incFr2 = manager.getSummary("agy-fr2-late-same-second")?.runtimeSessionIncarnationId ?? "";
+		procFr2.emitOutput(`\u001b]0;kanban-agy ${incFr2} working ${NEW_CONVERSATION_ID}\u0007`);
+		procFr2.emitOutput(`\u001b]0;kanban-agy ${incFr2} idle ${NEW_CONVERSATION_ID}\u0007`);
+		expect(manager.getSummary("agy-fr2-late-same-second")?.turnOwner).toBe("user");
+		manager.confirmAcceptedAgentConversationInput("agy-fr2-late-same-second", {
+			observedAtMs: alignEpochMsFloorToAntigravitySecondPrecision(Date.now()),
+			eventId: `antigravity:${NEW_CONVERSATION_ID}:late-same-second-step-0`,
+			nativeSessionId: NEW_CONVERSATION_ID,
+			runtimeSessionIncarnationId: incFr2,
+			submittedPromptText: "本轮已在同秒结束的迟到输入",
+		});
+		expect(manager.getSummary("agy-fr2-late-same-second")?.turnOwner).toBe("user");
+
+		// F03：permission / authenticating / reviewing 模态必须阻塞 submitTaskChatInputWhenReady，回到 idle 才放行
+		await manager.startTaskSession({
+			taskId: "agy-f03",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const proc2 = spawned[spawned.length - 1];
+		const inc2 = manager.getSummary("agy-f03")?.runtimeSessionIncarnationId ?? "";
+		proc2.emitOutput(`\u001b]0;kanban-agy ${inc2} permission ${SEED_CONVERSATION_ID}\u0007`);
+		manager.submitTaskChatInputWhenReady("agy-f03", "等待模态结束后的消息", { idempotencyKey: "k-f03" });
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(proc2.writes).toEqual([]);
+		proc2.emitOutput(`\u001b]0;kanban-agy ${inc2} authenticating ${SEED_CONVERSATION_ID}\u0007`);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(proc2.writes).toEqual([]);
+		proc2.emitOutput(`\u001b]0;kanban-agy ${inc2} reviewing ${SEED_CONVERSATION_ID}\u0007`);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		expect(proc2.writes).toEqual([]);
+		proc2.emitOutput(`\u001b]0;kanban-agy ${inc2} idle ${SEED_CONVERSATION_ID}\u0007`);
+		await waitForWrite(proc2);
+		expect(proc2.writes.join("")).toContain("等待模态结束后的消息");
+
+		// F05：带历史种子开局但 agy 回落到 idle -（空框）时绝不粘贴并写入 warningMessage
+		const convDbDir = join(home, ".gemini", "antigravity-cli", "conversations");
+		mkdirSync(convDbDir, { recursive: true });
+		writeFileSync(join(convDbDir, `${SEED_CONVERSATION_ID}.db`), "placeholder", "utf8");
+		await manager.startTaskSession({
+			taskId: "agy-f05",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "绝不能误粘贴到空白会话的提示词",
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+		});
+		const proc3 = spawned[spawned.length - 1];
+		const inc3 = manager.getSummary("agy-f05")?.runtimeSessionIncarnationId ?? "";
+		proc3.emitOutput(`\u001b]0;kanban-agy ${inc3} idle -\u0007`);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(proc3.writes).toEqual([]);
+		expect(manager.getSummary("agy-f05")?.warningMessage).toContain("无法打开选定的 Antigravity 历史会话");
+
+		// F07：带历史种子开局连续收到多次 idle <seedId> 不丢弃提示词，且后续 working <seedId> 保持正常投递
+		await manager.startTaskSession({
+			taskId: "agy-f07",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "重复 idle 后依然完整发送的提示词",
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+		});
+		const proc4 = spawned[spawned.length - 1];
+		const inc4 = manager.getSummary("agy-f07")?.runtimeSessionIncarnationId ?? "";
+		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} idle ${SEED_CONVERSATION_ID}\u0007`);
+		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} idle ${SEED_CONVERSATION_ID}\u0007`);
+		await waitForWrite(proc4);
+		expect(proc4.writes.join("")).toContain("重复 idle 后依然完整发送的提示词");
+		proc4.emitOutput(`\u001b]0;kanban-agy ${inc4} working ${SEED_CONVERSATION_ID}\u0007`);
+		expect(manager.getSummary("agy-f07")?.turnOwner).toBe("agent");
+	});
+});
+
+describe("Antigravity 历史会话初始化与主会话交接支持", () => {
+	it("契约与补丁解析仅放行 resume_existing_session，禁用 fork_existing_session", () => {
+		expect(
+			runtimeTaskAgentSessionInitializationSchema.safeParse({
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			}).success,
+		).toBe(true);
+		const forkAttempt = runtimeTaskAgentSessionInitializationSchema.safeParse({
+			sourceAgentId: "antigravity",
+			sourceSessionId: SEED_CONVERSATION_ID,
+			sourceSessionReuseMode: "fork_existing_session",
+		});
+		expect(forkAttempt.success).toBe(false);
+		expect(
+			buildTaskAgentSessionInitialization({
+				agentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			}),
+		).toEqual({
+			sourceAgentId: "antigravity",
+			sourceSessionId: SEED_CONVERSATION_ID,
+			sourceSessionReuseMode: "resume_existing_session",
+			sourceSessionWorkingDirectoryPath: undefined,
+		});
+	});
+
+	it("索引 Antigravity 历史会话（结合 conversation_summaries.db 并排除子代理）并校验物化数据库存在性", async () => {
+		const home = createIsolatedHome();
+		const repoDir = join(home, "my-repo");
+		mkdirSync(repoDir, { recursive: true });
+		const agyRoot = join(home, ".gemini", "antigravity-cli");
+		mkdirSync(agyRoot, { recursive: true });
+
+		// 构造 conversation_summaries.db（包含大写 UUID 验证大小写不敏感匹配 + 子代理过滤）
+		const db = new Database(join(agyRoot, "conversation_summaries.db"));
+		try {
+			db.exec(`
+				CREATE TABLE conversation_summaries (
+					conversation_id TEXT PRIMARY KEY,
+					title TEXT,
+					workspace_uris TEXT,
+					parent_conversation_id TEXT,
+					nesting_depth INTEGER
+				);
+			`);
+			db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)").run(
+				SEED_CONVERSATION_ID.toUpperCase(),
+				"修复登录竞态",
+				JSON.stringify([pathToFileURL(repoDir).href]),
+				"",
+				0,
+			);
+			db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)").run(
+				SUBAGENT_CONVERSATION_ID,
+				"内部子代理",
+				JSON.stringify([pathToFileURL(repoDir).href]),
+				SEED_CONVERSATION_ID,
+				1,
+			);
+		} finally {
+			db.close();
+		}
+
+		// 写主对话、子代理和无 .db 孤立 brain 目录的转录
+		const ORPHAN_CONVERSATION_ID = "77777777-6666-4555-8444-333333333333";
+		for (const [id, records] of [
+			[
+				SEED_CONVERSATION_ID,
+				[
+					{
+						step_index: 0,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						status: "DONE",
+						created_at: "2026-12-04T08:10:00.000Z",
+						content: "<USER_REQUEST>\n帮我查登录竞态\n</USER_REQUEST>",
+					},
+					{
+						step_index: 1,
+						source: "MODEL",
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						created_at: "2026-12-04T08:10:05.000Z",
+						model: "gemini-4-neon-xhigh",
+						content: "我先检查认证流程。",
+					},
+				],
+			],
+			[
+				SUBAGENT_CONVERSATION_ID,
+				[
+					{
+						step_index: 0,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						status: "DONE",
+						created_at: "2026-12-04T08:11:00.000Z",
+						content: "<USER_REQUEST>\n子代理任务\n</USER_REQUEST>",
+					},
+				],
+			],
+			[
+				ORPHAN_CONVERSATION_ID,
+				[
+					{
+						step_index: 0,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						status: "DONE",
+						created_at: "2026-12-04T08:12:00.000Z",
+						content: "<USER_REQUEST>\n缺少 conversations db 的孤立目录\n</USER_REQUEST>",
+					},
+				],
+			],
+		] as const) {
+			const transcriptPath = buildAntigravityNativeTranscriptPath(home, id);
+			if (!transcriptPath) throw new Error("expected path");
+			mkdirSync(dirname(transcriptPath), { recursive: true });
+			writeFileSync(transcriptPath, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
+		}
+
+		// 物化校验：缺少 conversations/<id>.db 时既不能被索引也不会通过物化校验
+		const listedBeforeDb = await listAvailableAgentSessions(repoDir, {
+			agentId: "antigravity",
+			searchScope: "all_local_sessions",
+			query: "",
+			pageCursor: 0,
+			pageSize: 20,
+			forceRefresh: true,
+		});
+		expect(listedBeforeDb.sessions).toHaveLength(0);
+
+		await expect(
+			materializeTaskAgentSessionForExecutionWorkingDirectory({
+				initialization: {
+					sourceAgentId: "antigravity",
+					sourceSessionId: SEED_CONVERSATION_ID,
+					sourceSessionReuseMode: "resume_existing_session",
+				},
+				executionWorkingDirectoryPath: repoDir,
+				homeDirectoryPath: home,
+			}),
+		).rejects.toThrow(/was not found in local conversation storage/);
+
+		// 创建主对话与子代理的 .db（不创建孤立目录的 .db）
+		const convDbDir = join(agyRoot, "conversations");
+		mkdirSync(convDbDir, { recursive: true });
+		writeFileSync(join(convDbDir, `${SEED_CONVERSATION_ID}.db`), "placeholder", "utf8");
+		writeFileSync(join(convDbDir, `${SUBAGENT_CONVERSATION_ID}.db`), "placeholder", "utf8");
+
+		const listed = await listAvailableAgentSessions(repoDir, {
+			agentId: "antigravity",
+			searchScope: "all_local_sessions",
+			query: "",
+			pageCursor: 0,
+			pageSize: 20,
+			forceRefresh: true,
+		});
+		expect(listed.sessions).toHaveLength(1);
+		expect(listed.sessions[0]).toMatchObject({
+			sourceAgentId: "antigravity",
+			sourceSessionId: SEED_CONVERSATION_ID,
+			sessionTitle: "修复登录竞态",
+			sessionWorkingDirectoryPath: repoDir,
+			modelId: "gemini-4-neon-xhigh",
+		});
+		expect(listed.sessions[0]?.previewConversationTurns.map((turn) => turn.text)).toEqual([
+			"帮我查登录竞态",
+			"我先检查认证流程。",
+		]);
+
+		// FR-4：conversation_summaries.db 被排他锁占用时异步重试并优雅降级，不阻塞主线程事件循环
+		const lockDbPath = join(agyRoot, "conversation_summaries.db");
+		const lockDb = new Database(lockDbPath);
+		try {
+			lockDb.exec("BEGIN EXCLUSIVE;");
+			resetAvailableAgentSessionIndexStateForTests();
+			let timerDelayMs = Number.POSITIVE_INFINITY;
+			const timerStartMs = Date.now();
+			const timerPromise = new Promise<void>((resolve) => {
+				setTimeout(() => {
+					timerDelayMs = Date.now() - timerStartMs;
+					resolve();
+				}, 50);
+			});
+			const listedWhileLocked = await listAvailableAgentSessions(repoDir, {
+				agentId: "antigravity",
+				searchScope: "all_local_sessions",
+				query: "",
+				pageCursor: 0,
+				pageSize: 20,
+				forceRefresh: true,
+			});
+			await timerPromise;
+			expect(timerDelayMs).toBeLessThan(350);
+			expect(listedWhileLocked.sessions.length).toBeGreaterThanOrEqual(1);
+			expect(listedWhileLocked.scanWarnings.some((warning) => warning.includes("conversation_summaries.db"))).toBe(
+				true,
+			);
+		} finally {
+			try {
+				lockDb.exec("ROLLBACK;");
+			} catch {
+				// ignore
+			}
+			lockDb.close();
+		}
+
+		// F13：损坏的 conversation_summaries.db 不崩溃，回退展示可启动会话并输出 scanWarnings
+		writeFileSync(join(agyRoot, "conversation_summaries.db"), "corrupted-sqlite-bytes", "utf8");
+		resetAvailableAgentSessionIndexStateForTests();
+		const listedWithCorruptedDb = await listAvailableAgentSessions(repoDir, {
+			agentId: "antigravity",
+			searchScope: "all_local_sessions",
+			query: "",
+			pageCursor: 0,
+			pageSize: 20,
+			forceRefresh: true,
+		});
+		expect(listedWithCorruptedDb.sessions.length).toBeGreaterThanOrEqual(1);
+		expect(listedWithCorruptedDb.scanWarnings.some((warning) => warning.includes("conversation_summaries.db"))).toBe(
+			true,
+		);
+
+		await expect(
+			materializeTaskAgentSessionForExecutionWorkingDirectory({
+				initialization: {
+					sourceAgentId: "antigravity",
+					sourceSessionId: SEED_CONVERSATION_ID,
+					sourceSessionReuseMode: "resume_existing_session",
+				},
+				executionWorkingDirectoryPath: repoDir,
+				homeDirectoryPath: home,
+			}),
+		).resolves.toBeUndefined();
+
+		// 带历史种子启动：使用 --conversation <seedId> + deferredStartupPromptText，不混传 --prompt-interactive
+		const seededLaunch = await prepareAgentLaunch({
+			taskId: "agy-seeded",
+			agentId: "antigravity",
+			args: [],
+			cwd: repoDir,
+			prompt: "在刚才的基础上补测试",
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			runtimeSessionIncarnationId: "inc-seeded",
+		});
+		expect(seededLaunch.args).toContain("--conversation");
+		expect(seededLaunch.args).toContain(SEED_CONVERSATION_ID);
+		expect(seededLaunch.args.some((arg) => arg.startsWith("--prompt-interactive"))).toBe(false);
+		expect(seededLaunch.deferredStartupPromptText).toContain("在刚才的基础上补测试");
+		expect(seededLaunch.antigravitySeededConversationId).toBe(SEED_CONVERSATION_ID);
+	});
+
+	it("支持主会话交接契约、报告接受只读补证与自动恢复证据指纹", async () => {
+		const home = createIsolatedHome();
+		expect(taskMainSessionHandoverAgentIdSchema.safeParse("antigravity").success).toBe(true);
+		expect(taskMainSessionHandoverExistingPeerAgentIdSchema.safeParse("antigravity").success).toBe(true);
+		expect(isTaskMainSessionHandoverAgentSupported("antigravity")).toBe(true);
+
+		const reportPrompt = "KANBAN_MAIN_SESSION_HANDOVER_REPORT:ho-1:report:0\n完整交接内容";
+		const transcriptPath = buildAntigravityNativeTranscriptPath(home, NEW_CONVERSATION_ID);
+		if (!transcriptPath) throw new Error("expected path");
+		mkdirSync(dirname(transcriptPath), { recursive: true });
+		writeFileSync(
+			transcriptPath,
+			`${JSON.stringify({
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				created_at: "2026-12-04T08:20:00.000Z",
+				content: `<USER_REQUEST>\n${reportPrompt}\n</USER_REQUEST>`,
+			})}\n`,
+			"utf8",
+		);
+		const targetSummary = runtimeTaskSessionSummarySchema.parse({
+			taskId: "task-ho",
+			agentId: "antigravity",
+			workspacePath: "/task",
+			runtimeSessionIncarnationId: "inc-ho",
+			pid: 6001,
+			startedAt: Date.parse("2026-12-04T08:19:00.000Z"),
+			updatedAt: Date.parse("2026-12-04T08:20:05.000Z"),
+			lastOutputAt: Date.parse("2026-12-04T08:20:05.000Z"),
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: "user",
+			liveness: "live",
+			userTurnKind: "review",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: NEW_CONVERSATION_ID,
+				transcriptPath: null,
+				observedAt: Date.parse("2026-12-04T08:19:30.000Z"),
+			},
+		});
+		expect(getTaskMainSessionHandoverNativeForkAvailability(targetSummary, "antigravity").available).toBe(false);
+
+		const probeResult = await queryTaskMainSessionHandoverReportAcceptance({
+			summary: targetSummary,
+			probe: {
+				targetAgentId: "antigravity",
+				nativeSessionId: NEW_CONVERSATION_ID,
+				workingDirectoryPath: "/task",
+				transcriptPath: null,
+				nativeHistoryCursor: null,
+				transcriptHistoryCursor: null,
+				seenNativeHistoryCursors: [],
+				historicalAcceptanceEvidence: null,
+			},
+			workspaceId: "ws-1",
+			card: {
+				id: "task-ho",
+				title: "交接测试",
+				prompt: "原始需求",
+				baseRef: "main",
+				startInPlanMode: false,
+				createdAt: 1,
+				updatedAt: 2,
+			},
+			prompt: reportPrompt,
+		});
+		expect(probeResult.historicalAcceptanceEvidence).not.toBeNull();
+		expect(probeResult.transcriptPath).toBe(realpathSync(transcriptPath));
+
+		// 自动恢复证据指纹必须感知存量 transcriptPath: null 的 transcript_full.jsonl 写入变化
+		const handoverRecord = {
+			handoverId: "ho-1",
+			sourceTaskConversationSessionId: "task-ho",
+			targetTaskConversationSessionId: "task-ho",
+			destination: { kind: "new_agent_session" as const, agentId: "antigravity" as const },
+			status: "report_delivery_pending" as const,
+			createdAt: 1,
+			updatedAt: 2,
+			userContextNotes: "",
+			additionalPlanReferencePaths: [],
+			materialDirectoryPath: null,
+			errorMessage: null,
+			reportDeliveryStartedAt: 1,
+			reportDeliveryAttempt: 0,
+		};
+		const fingerprintBefore = await fingerprintTaskMainSessionHandoverRecoveryEvidence({
+			record: handoverRecord,
+			target: targetSummary,
+		});
+		writeFileSync(
+			transcriptPath,
+			`${readFileSync(transcriptPath, "utf8")}${JSON.stringify({
+				step_index: 1,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: "2026-12-04T08:20:10.000Z",
+				content: "收到交接报告。",
+			})}\n`,
+			"utf8",
+		);
+		const fingerprintAfter = await fingerprintTaskMainSessionHandoverRecoveryEvidence({
+			record: handoverRecord,
+			target: targetSummary,
+		});
+		expect(fingerprintAfter).not.toBe(fingerprintBefore);
+	});
+
+	it("F08/F09/F10：交接身份捕获无 binding 返回 false 后可重试、实时观察器文件监听唤醒、持久化推进探针支持存量 transcriptPath: null", async () => {
+		const gitFixture = createIsolatedGitTestWorkspaceFixture();
+		gitFixturesToCleanup.push(gitFixture);
+		const home = gitFixture.isolatedHomeDirectoryPath;
+		process.env.HOME = home;
+		process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT = join(home, "ledger");
+		const repoDir = gitFixture.createNonBareRepository({ repositoryDirectoryName: "handover-repo" }).repositoryPath;
+
+		// F08：captureTaskMainSessionHandoverReportNativeIdentity 在 binding 尚未写盘时返回 false，写盘后返回 true 并落盘 probe
+		await mutateWorkspaceState(
+			repoDir,
+			buildTaskMutationIntentForKanbanRuntimeSystemComponent("test", "setup_handover_card"),
+			(state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((column) =>
+						column.id === "in_progress"
+							? {
+									...column,
+									cards: [
+										{
+											id: "task-f08",
+											title: "F08 测试卡",
+											prompt: "test",
+											baseRef: "main",
+											startInPlanMode: false,
+											createdAt: 1000,
+											updatedAt: 1000,
+											mainTaskConversationSessionId: "task-f08",
+											taskMainSessionHandover: {
+												handoverId: "ho-f08",
+												sourceTaskConversationSessionId: "task-f08",
+												targetTaskConversationSessionId: "task-f08",
+												destination: { kind: "new_agent_session", agentId: "antigravity" },
+												status: "report_delivery_pending",
+												createdAt: 1000,
+												updatedAt: 1000,
+												userContextNotes: "",
+												additionalPlanReferencePaths: [],
+												materialDirectoryPath: null,
+												errorMessage: null,
+												reportDeliveryStartedAt: 1000,
+												reportDeliveryAttempt: 0,
+											},
+										},
+									],
+								}
+							: column,
+					),
+				},
+				value: undefined,
+				save: true,
+			}),
+		);
+		const identityF08 = {
+			sourceAgentId: "antigravity" as const,
+			nativeSessionId: NEW_CONVERSATION_ID,
+			transcriptPath: buildAntigravityNativeTranscriptPath(home, NEW_CONVERSATION_ID),
+			observedAt: 2000,
+		};
+		const summaryF08 = runtimeTaskSessionSummarySchema.parse({
+			taskId: "task-f08",
+			agentId: "antigravity",
+			workspacePath: repoDir,
+			runtimeSessionIncarnationId: "inc-f08",
+			pid: 7001,
+			startedAt: 1500,
+			updatedAt: 2000,
+			lastOutputAt: 2000,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: "agent",
+			liveness: "live",
+			userTurnKind: null,
+			agentNativeConversationSessionIdentity: identityF08,
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-f08",
+				taskConversationSessionRole: "main",
+				taskConversationSessionContextSource: "main",
+				parentTaskConversationSessionId: "task-f08",
+				mainSessionOriginTurnNumber: 0,
+				mainSessionOriginUserMessagePreview: "",
+				latestUserMessagePreview: "",
+				taskAutomationSuspendedForMainSessionHandover: true,
+			},
+		});
+		// 无 binding 时必须返回 false（不能让调用方误缓存完成态）
+		expect(
+			await captureTaskMainSessionHandoverReportNativeIdentity({
+				workspacePath: repoDir,
+				summary: summaryF08,
+				identity: identityF08,
+				hookRuntimeSessionIncarnationId: "inc-f08",
+			}),
+		).toBe(false);
+		// 写入 binding 后再次调用返回 true 并持久化 reportAcceptanceProbe
+		await mutateWorkspaceState(
+			repoDir,
+			buildTaskMutationIntentForKanbanRuntimeSystemComponent("test", "add_binding"),
+			(state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((column) => ({
+						...column,
+						cards: column.cards.map((card) =>
+							card.id === "task-f08" && card.taskMainSessionHandover
+								? {
+										...card,
+										taskMainSessionHandover: {
+											...card.taskMainSessionHandover,
+											reportNativeIdentityCaptureBinding: {
+												runtimeSessionIncarnationId: "inc-f08",
+												workingDirectoryPath: repoDir,
+												preparedAt: 1500,
+											},
+										},
+									}
+								: card,
+						),
+					})),
+				},
+				value: undefined,
+				save: true,
+			}),
+		);
+		expect(
+			await captureTaskMainSessionHandoverReportNativeIdentity({
+				workspacePath: repoDir,
+				summary: summaryF08,
+				identity: identityF08,
+				hookRuntimeSessionIncarnationId: "inc-f08",
+			}),
+		).toBe(true);
+		const reloadedState = await loadWorkspaceState(repoDir);
+		const reloadedCard = reloadedState.board.columns.flatMap((c) => c.cards).find((c) => c.id === "task-f08");
+		expect(reloadedCard?.taskMainSessionHandover?.reportAcceptanceProbe?.nativeSessionId).toBe(NEW_CONVERSATION_ID);
+
+		// F09：活着的 Antigravity 会话挂载文件监听，静默追加 transcript_full.jsonl 自动触发 onAccepted
+		const watchedTranscriptPath = buildAntigravityNativeTranscriptPath(home, SEED_CONVERSATION_ID);
+		if (!watchedTranscriptPath) throw new Error("expected canonical path");
+		mkdirSync(dirname(watchedTranscriptPath), { recursive: true });
+		const baseTimeMs = Date.parse("2026-12-04T09:00:00.000Z");
+		writeFileSync(
+			watchedTranscriptPath,
+			`${JSON.stringify({
+				step_index: 0,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				status: "DONE",
+				created_at: "2026-12-04T09:00:05Z",
+				content: "<USER_REQUEST>\n初始消息\n</USER_REQUEST>",
+			})}\n`,
+			"utf8",
+		);
+		const liveWatchedSummary = runtimeTaskSessionSummarySchema.parse({
+			taskId: "task-f09",
+			agentId: "antigravity",
+			workspacePath: repoDir,
+			runtimeSessionIncarnationId: "inc-f09",
+			pid: 7002,
+			startedAt: baseTimeMs,
+			updatedAt: baseTimeMs + 5000,
+			lastOutputAt: baseTimeMs + 5000,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: "user",
+			liveness: "live",
+			userTurnKind: "review",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: SEED_CONVERSATION_ID,
+				transcriptPath: watchedTranscriptPath,
+				observedAt: baseTimeMs + 5000,
+			},
+		});
+		const observedAcceptedPrompts: string[] = [];
+		let observerNowMs = baseTimeMs + 8_000;
+		const activityObserver = createNativeAgentConversationActivityObserver({
+			cooldownMs: 25,
+			nowMs: () => observerNowMs,
+			onAccepted: (observation) => {
+				if (observation.submittedPromptText) observedAcceptedPrompts.push(observation.submittedPromptText);
+				return true;
+			},
+		});
+		try {
+			await activityObserver.observeTaskSessionSummary("ws-f09", liveWatchedSummary, () => liveWatchedSummary);
+			expect(observedAcceptedPrompts).toEqual([]);
+			observerNowMs = baseTimeMs + 10_500;
+			appendFileSync(
+				watchedTranscriptPath,
+				`${JSON.stringify({
+					step_index: 1,
+					source: "USER_EXPLICIT",
+					type: "USER_INPUT",
+					status: "DONE",
+					created_at: "2026-12-04T09:00:10Z",
+					content: "<USER_REQUEST>\n文件监听唤醒捕获的新输入\n</USER_REQUEST>",
+				})}\n`,
+				"utf8",
+			);
+			for (let i = 0; i < 60; i++) {
+				if (observedAcceptedPrompts.length > 0) break;
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			expect(observedAcceptedPrompts).toContain("文件监听唤醒捕获的新输入");
+		} finally {
+			activityObserver.dispose();
+		}
+
+		// F10：持久化推进观察器对存量 transcriptPath: null 的 Antigravity 摘要也能触发探测并回填推进时间
+		const progressTranscriptPath = buildAntigravityNativeTranscriptPath(home, NEW_CONVERSATION_ID);
+		if (!progressTranscriptPath) throw new Error("expected canonical path");
+		mkdirSync(dirname(progressTranscriptPath), { recursive: true });
+		writeFileSync(
+			progressTranscriptPath,
+			`${JSON.stringify({
+				step_index: 0,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				status: "DONE",
+				created_at: "2026-12-04T09:30:00Z",
+				content: "存量会话回复内容",
+			})}\n`,
+			"utf8",
+		);
+		const legacyNullPathSummary = runtimeTaskSessionSummarySchema.parse({
+			taskId: "task-f10",
+			agentId: "antigravity",
+			workspacePath: repoDir,
+			runtimeSessionIncarnationId: "inc-f10",
+			pid: null,
+			startedAt: Date.parse("2026-12-04T09:00:00.000Z"),
+			updatedAt: Date.parse("2026-12-04T09:30:05.000Z"),
+			lastOutputAt: Date.parse("2026-12-04T09:30:05.000Z"),
+			reviewReason: null,
+			exitCode: 0,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: NEW_CONVERSATION_ID,
+				transcriptPath: null,
+				observedAt: Date.parse("2026-12-04T09:00:05.000Z"),
+			},
+		});
+		const recordedActivities: Array<{ taskId: string; observedAtMs: number }> = [];
+		const fakeManager = {
+			getSummary: (taskId: string) => (taskId === "task-f10" ? legacyNullPathSummary : null),
+			recordPersistedAgentTranscriptConversationProgress: (
+				taskId: string,
+				observation: { observedAtMs: number },
+			) => {
+				recordedActivities.push({ taskId, observedAtMs: observation.observedAtMs });
+				return legacyNullPathSummary;
+			},
+		} as unknown as TerminalSessionManager;
+		const progressObserver = createPersistedAgentTranscriptConversationProgressObserver({ cooldownMs: 0 });
+		try {
+			progressObserver.observeTaskSessionSummary("ws-f10", legacyNullPathSummary, fakeManager);
+			for (let i = 0; i < 40; i++) {
+				if (recordedActivities.length > 0) break;
+				await new Promise((resolve) => setTimeout(resolve, 25));
+			}
+			expect(recordedActivities).toEqual([
+				{ taskId: "task-f10", observedAtMs: Date.parse("2026-12-04T09:30:00.000Z") },
+			]);
+		} finally {
+			progressObserver.dispose();
+		}
+	});
+});
