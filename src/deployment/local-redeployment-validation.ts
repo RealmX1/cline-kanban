@@ -35,6 +35,7 @@ import {
 	resolveLocalRedeploymentCurrentOwner,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
+import { cleanupLocalRedeploymentPostSuccessCandidateNodeModules } from "./local-redeployment-storage-governance";
 
 const hourMs = 3_600_000;
 const fullRuntimeValidationDirectoryName = "full-runtime-validation";
@@ -68,6 +69,7 @@ const releaseCriticalTests = [
 	"test/runtime/deployment/local-deployment-record-idempotency.test.ts",
 	"test/runtime/deployment/local-deployment-release.test.ts",
 	"test/runtime/deployment/local-redeployment-storage-compatibility.test.ts",
+	"test/runtime/deployment/local-redeployment-storage-governance.test.ts",
 	"test/runtime/deployment/local-redeployment-validation.test.ts",
 	"test/runtime/deployment/local-deployment-target-stage-recovery-budget.test.ts",
 ] as const;
@@ -668,12 +670,31 @@ export async function runLocalRedeploymentBackgroundValidation(directory: string
 					}
 				: {}),
 		});
+		if (status === "passed") {
+			await cleanupLocalRedeploymentPostSuccessCandidateNodeModules(directory, {
+				trigger: "background_validation_terminal",
+			}).catch((error: unknown) => {
+				process.stderr.write(`部署后清理候选 node_modules 失败（不影响部署结果）：${String(error)}\n`);
+			});
+		}
 	};
 	const lockRetries = { retries: 360, minTimeout: 10_000, maxTimeout: 10_000, factor: 1 };
 	await lockedFileSystem.withLock(
 		{ path: join(directory, "background-validation-worker"), retries: lockRetries },
 		async () => {
-			if (existsSync(resultFile)) return;
+			if (existsSync(resultFile)) {
+				const existingResult = (await readLocalRedeploymentJson(resultFile).catch(() => null)) as {
+					status?: unknown;
+				} | null;
+				if (existingResult?.status === "passed") {
+					await cleanupLocalRedeploymentPostSuccessCandidateNodeModules(directory, {
+						trigger: "background_validation_terminal",
+					}).catch((error: unknown) => {
+						process.stderr.write(`部署后补清候选 node_modules 失败（不影响部署结果）：${String(error)}\n`);
+					});
+				}
+				return;
+			}
 			try {
 				if (cancelled()) return await finish("cancelled");
 				if ((await observeBackgroundValidationCurrentRelease(frozen, intent)).state === "superseded")
