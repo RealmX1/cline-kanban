@@ -23,6 +23,7 @@ import type {
 } from "../core/api-contract";
 import { buildQueuedProgrammaticInjectionQueueEntryId } from "../core/queued-programmatic-injection-ledger-receipt-mirroring";
 import { QUEUED_TASK_PROMPT_DELIVERY_EXPIRY_MS } from "../core/queued-task-prompt-delivery-dispatch-eligibility";
+import { resolvePreferredTaskSessionSummary } from "../core/session-activity";
 import { resolveTaskChatMessageTargetConversationSessionSummary } from "../core/task-main-conversation-session-binding";
 import {
 	createPendingTaskMessageInjectionRecord,
@@ -91,7 +92,9 @@ export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 	}
 	const { board, sessions } = await loadPersistedWorkspaceStateById(workspaceId);
 	const cards = board.columns.flatMap((column) => column.cards);
-	const addressedConversationSession = deps.getTaskSessionSummary?.(taskId) ?? sessions[taskId];
+	const getPreferredTaskSessionSummary = (sessionId: string) =>
+		resolvePreferredTaskSessionSummary(deps.getTaskSessionSummary?.(sessionId), sessions[sessionId]) ?? null;
+	const addressedConversationSession = getPreferredTaskSessionSummary(taskId);
 	// 程序化消息沿用会话 ID 寻址；先核实真实宿主卡片，再保留调用方原有的账本键。
 	const card =
 		cards.find((candidate) => candidate.id === taskId) ??
@@ -106,7 +109,7 @@ export async function enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 				card,
 				sessions,
 				requestedConversationSessionId ?? (card.id !== taskId ? taskId : undefined),
-				deps.getTaskSessionSummary,
+				getPreferredTaskSessionSummary,
 			)
 		: null;
 	if ((destinationSummary?.agentId ?? addressedConversationSession?.agentId ?? card?.agentId) === "cline")

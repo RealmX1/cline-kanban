@@ -1,6 +1,7 @@
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import {
 	deriveSessionFacetsFromLegacyState,
+	isNeverStartedPlaceholderWithoutRuntimeIdentity,
 	mergeSummaryWithFacets,
 	resolveSessionFacets,
 } from "../core/session-activity";
@@ -61,9 +62,28 @@ export async function persistSafelyStoppedRuntimeSessionsByWorkspaceId(
 	}
 
 	const nextSessions = { ...workspaceState.sessions };
+	let persistedSessionCount = 0;
 	for (const runtimeSessionSummary of runtimeSessionSummariesForSafePersistence) {
+		const existingPersisted = nextSessions[runtimeSessionSummary.taskId];
+		// 前端连接终端 WS 触发 `ensureEntry` 造出的未启动空白壳，不能在安全停机持久化时覆盖盘上真实会话或仅存的归属元数据，也不应凭空写盘。
+		if (
+			isNeverStartedPlaceholderWithoutRuntimeIdentity(runtimeSessionSummary) &&
+			(!existingPersisted ||
+				!isNeverStartedPlaceholderWithoutRuntimeIdentity(existingPersisted) ||
+				(runtimeSessionSummary.taskConversationSessionMetadata == null &&
+					existingPersisted.taskConversationSessionMetadata != null))
+		) {
+			continue;
+		}
 		const safelyProjectedSummary = projectStoppedRuntimeSessionForSafePersistence(runtimeSessionSummary);
 		nextSessions[runtimeSessionSummary.taskId] = safelyProjectedSummary;
+		persistedSessionCount += 1;
+	}
+	if (persistedSessionCount === 0) {
+		return {
+			persistedSessionCount: 0,
+			workspaceStateRevision: workspaceState.revision,
+		};
 	}
 
 	const workspaceStateRevision = await savePersistedWorkspaceSessionsById(
@@ -72,7 +92,7 @@ export async function persistSafelyStoppedRuntimeSessionsByWorkspaceId(
 		workspaceState.revision,
 	);
 	return {
-		persistedSessionCount: runtimeSessionSummariesForSafePersistence.length,
+		persistedSessionCount,
 		workspaceStateRevision,
 	};
 }

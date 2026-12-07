@@ -33,7 +33,10 @@ import {
 } from "@/components/detail-panels/agent-conversation-chat-panel";
 import { AgentRaisedPendingUserDecisionPanel } from "@/components/detail-panels/agent-raised-pending-user-decision-panel";
 import { AgentSessionToolbarFocusedTaskProjectNarrowingButton } from "@/components/detail-panels/agent-session-toolbar-focused-task-project-narrowing-button";
-import { AgentTerminalPanel } from "@/components/detail-panels/agent-terminal-panel";
+import {
+	AgentTerminalPanel,
+	type PendingMainSessionHandoverEmptyTerminalState,
+} from "@/components/detail-panels/agent-terminal-panel";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { DeferredRestorationHarnessNotificationReleaseBanner } from "@/components/detail-panels/deferred-restoration-harness-notification-release-banner";
 import { type DiffLineComment, DiffViewerPanel } from "@/components/detail-panels/diff-viewer-panel";
@@ -1779,6 +1782,16 @@ export function CardDetailView({
 			/>
 		</>
 	);
+	const handoverRecord = selection.card.taskMainSessionHandover;
+	const pendingMainSessionHandoverTargetState: PendingMainSessionHandoverEmptyTerminalState | null =
+		handoverRecord &&
+		handoverRecord.targetTaskConversationSessionId === selectedTaskConversationSessionId &&
+		handoverRecord.status !== "completed" &&
+		handoverRecord.status !== "cancelled"
+			? handoverRecord.status === "failed"
+				? "failed"
+				: "in_progress"
+			: null;
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([currentProjectId, selection.card.id, selectedTaskConversationSessionId])}
@@ -1925,6 +1938,7 @@ export function CardDetailView({
 			taskAgentSessionLaunchHistoryEvidence={
 				isMainTaskConversationSessionSelected ? mainTaskAgentSessionLaunchHistoryEvidence : undefined
 			}
+			pendingMainSessionHandoverTargetState={pendingMainSessionHandoverTargetState}
 			// 只有 In Progress 的卡能被 onStartTask 就地启动（handleStartTask 对其它非 backlog 列是 no-op）。
 			onStartTaskAgentSessionWithTaskPrompt={
 				!isTaskExecutionWriteDisabled &&
