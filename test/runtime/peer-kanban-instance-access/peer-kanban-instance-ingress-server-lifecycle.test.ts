@@ -49,11 +49,20 @@ async function findFreePort(): Promise<number> {
 
 function createManager(warnings: string[] = []) {
 	const acceptedTerminalUpgrades: Array<{ socket: Socket; clientIdPrefix: string; url: string }> = [];
+	const acceptedStateStreamUpgrades: Array<{ socket: Socket; grantId: string; permissionLevel: string }> = [];
 	const manager = createPeerKanbanInstanceIngressServerManager({
 		// 测试里不需要真的终端：握住连接、回一个最小的 101，足以观察连接此后是否被入口断开。
 		acceptAuthenticatedTerminalWebSocketUpgrade: (request, socket, _head, options) => {
 			socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
 			acceptedTerminalUpgrades.push({ socket, clientIdPrefix: options.clientIdPrefix, url: request.url ?? "" });
+		},
+		acceptAuthenticatedPeerStateStreamWebSocketUpgrade: (_request, socket, _head, context) => {
+			socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+			acceptedStateStreamUpgrades.push({
+				socket,
+				grantId: context.principal.grantId,
+				permissionLevel: context.principal.permissionLevel,
+			});
 		},
 		createTrpcContextForPeerKanbanInstanceAccessor: async () => {
 			throw new Error("本测试不走 tRPC");
@@ -62,7 +71,43 @@ function createManager(warnings: string[] = []) {
 		timing: { liveConnectionGrantRecheckIntervalMs: 50, listenRetryInitialDelayMs: 80 },
 	});
 	managers.push(manager);
-	return { manager, acceptedTerminalUpgrades };
+	return { manager, acceptedTerminalUpgrades, acceptedStateStreamUpgrades };
+}
+
+async function requestPeerStateStreamUpgrade(
+	port: number,
+	accessToken: string,
+	extraHeaders: string[] = ["x-kanban-peer-instance-access-protocol-version: 1"],
+): Promise<{ statusLine: string; socket: Socket }> {
+	const socket = connect({ host: "127.0.0.1", port });
+	clientSockets.push(socket);
+	await new Promise<void>((resolve, reject) => {
+		socket.once("connect", resolve);
+		socket.once("error", reject);
+	});
+	socket.write(
+		[
+			"GET /api/peer-state/ws HTTP/1.1",
+			`Host: 127.0.0.1:${port}`,
+			"Upgrade: websocket",
+			"Connection: Upgrade",
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+			"Sec-WebSocket-Version: 13",
+			`Authorization: Bearer ${accessToken}`,
+			...extraHeaders,
+			"",
+			"",
+		].join("\r\n"),
+	);
+	const statusLine = await new Promise<string>((resolve) => {
+		let received = "";
+		socket.on("data", (chunk) => {
+			received += String(chunk);
+			if (received.includes("\r\n")) resolve(received.split("\r\n")[0] ?? "");
+		});
+		socket.once("close", () => resolve(received.split("\r\n")[0] ?? "(closed without response)"));
+	});
+	return { statusLine, socket };
 }
 
 // 发一条原始的终端升级请求，返回应答首行与这条连接本身。
@@ -282,5 +327,90 @@ describe("对端入口监听的生命周期", () => {
 		// 服务端已销毁它那一端；客户端这一端稍后才观察到关闭。
 		await socketCloses(open.socket, "换监听后旧终端连接断开", testContext);
 		expect((await requestTerminalUpgrade(secondPort, grant.accessToken, "abc12")).statusLine).toContain("101");
+	});
+
+	it("对端状态流 /api/peer-state/ws：未配对 grant 被拒 403，已绑定 read 档可接入，撤权/改档立即断开，开关改动触发通知", async (testContext) => {
+		useIsolatedRuntimeHome();
+		const port = await findFreePort();
+		await updatePeerKanbanInstanceAccessLocalSettings({ ingressListener: { host: "127.0.0.1", port } });
+		let settingsChangedNotifications = 0;
+		const acceptedStateStreamUpgrades: string[] = [];
+		const manager = createPeerKanbanInstanceIngressServerManager({
+			acceptAuthenticatedPeerStateStreamWebSocketUpgrade: (_request, socket, _head, context) => {
+				acceptedStateStreamUpgrades.push(context.principal.grantId);
+				socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+			},
+			onPeerAccessSettingsChanged: () => {
+				settingsChangedNotifications += 1;
+			},
+			createTrpcContextForPeerKanbanInstanceAccessor: async () => {
+				throw new Error("unexpected tRPC call");
+			},
+			warn: () => undefined,
+			timing: { liveConnectionGrantRecheckIntervalMs: 50, listenRetryInitialDelayMs: 50 },
+		});
+		managers.push(manager);
+		await manager.reconcileWithPersistedSettings();
+
+		const readGrant = await issuePeerKanbanInstanceAccessGrant({
+			accessorDisplayName: "M2",
+			permissionLevel: "read",
+		});
+		const revokedGrant = await issuePeerKanbanInstanceAccessGrant({
+			accessorDisplayName: "M2-revoked",
+			permissionLevel: "read",
+		});
+
+		// 尚未完成握手配对的 grant 不允许接入状态流（与 tRPC / 终端一致返回 403）。
+		expect((await requestPeerStateStreamUpgrade(port, readGrant.accessToken)).statusLine).toContain("403");
+		expect(acceptedStateStreamUpgrades).toHaveLength(0);
+
+		await bindPeerKanbanInstanceAccessGrantToAccessorInstance({
+			grantId: readGrant.grant.grantId,
+			accessorPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+			accessorDisplayName: "M2",
+		});
+		await bindPeerKanbanInstanceAccessGrantToAccessorInstance({
+			grantId: revokedGrant.grant.grantId,
+			accessorPersistentKanbanInstanceId: "cccccccccccc",
+			accessorDisplayName: "M2-revoked",
+		});
+
+		expect(
+			(
+				await requestPeerStateStreamUpgrade(port, readGrant.accessToken, [
+					"Origin: http://evil.example",
+					"x-kanban-peer-instance-access-protocol-version: 1",
+				])
+			).statusLine,
+		).toContain("403");
+		expect((await requestPeerStateStreamUpgrade(port, `${readGrant.accessToken}x`)).statusLine).toContain("401");
+		expect(
+			(
+				await requestPeerStateStreamUpgrade(port, readGrant.accessToken, [
+					"x-kanban-peer-instance-access-protocol-version: 2",
+				])
+			).statusLine,
+		).toContain("426");
+		expect(acceptedStateStreamUpgrades).toHaveLength(0);
+
+		const upgradedRead = await requestPeerStateStreamUpgrade(port, readGrant.accessToken);
+		const upgradedRevoked = await requestPeerStateStreamUpgrade(port, revokedGrant.accessToken);
+		expect(upgradedRead.statusLine).toContain("101");
+		expect(upgradedRevoked.statusLine).toContain("101");
+
+		// 修改接收新任务开关，即使监听地址未变也会通知状态流广播更新。
+		await updatePeerKanbanInstanceAccessLocalSettings({ acceptsNewTasksFromPeerInstances: true });
+		await manager.reconcileWithPersistedSettings();
+		expect(settingsChangedNotifications).toBeGreaterThanOrEqual(1);
+
+		// 撤权立即断开。
+		await revokeIssuedPeerKanbanInstanceAccessGrant(revokedGrant.grant.grantId);
+		await manager.disconnectLiveConnectionsNoLongerPermittedByTheirGrant();
+		await socketCloses(upgradedRevoked.socket, "撤权后对端状态流断开", testContext);
+
+		// 权限升档也会主动断开，促使来访方重连并立即获得最新权限档位。
+		await setIssuedPeerKanbanInstanceAccessGrantPermissionLevel(readGrant.grant.grantId, "act_as_user");
+		await socketCloses(upgradedRead.socket, "改档后对端状态流断开重连", testContext);
 	});
 });

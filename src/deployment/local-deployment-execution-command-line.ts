@@ -45,6 +45,7 @@ import {
 	reserveLocalDeploymentTargetStageAttempt,
 } from "./local-deployment-target-stage-recovery-budget";
 import { admitAndStartLocalRedeployment } from "./local-redeployment-admission";
+import { verifyLocalRedeploymentRuntimeStateBackup } from "./local-redeployment-backup-verification";
 import {
 	cleanupLocalRedeploymentFailedAttemptArtifacts,
 	setLocalRedeploymentAutomaticFailedAttemptCleanup,
@@ -656,6 +657,18 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 		.requiredOption("--execution-directory <paths...>")
 		.action(async (options: { executionDirectory: string[] }) => {
 			printResult({ ok: true, ...(await analyzeLocalDeploymentExecutions(options.executionDirectory)) });
+		});
+	program
+		.command("verify-backup")
+		.requiredOption("--execution-directory <path>")
+		.option("--drill-restore-directory <path>")
+		.action(async (options: { executionDirectory: string; drillRestoreDirectory?: string }) => {
+			const result = await verifyLocalRedeploymentRuntimeStateBackup({
+				executionDirectory: options.executionDirectory,
+				drillRestoreDirectory: options.drillRestoreDirectory,
+			});
+			printResult(result);
+			if (!result.ok) process.exitCode = 2;
 		});
 	for (const operation of [
 		"verify-publication",

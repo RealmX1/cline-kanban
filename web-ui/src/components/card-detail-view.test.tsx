@@ -45,6 +45,7 @@ const {
 	mockAgentRaisedPendingUserDecisionPanel,
 	mockUseConversationSessionTurnProjection,
 	mockReadOnlyTaskConversationHistoryPanel,
+	mockTaskConversationTranscriptDocumentReaderPanel,
 } = vi.hoisted(() => ({
 	mockAgentTerminalPanel: vi.fn(
 		(_props: {
@@ -56,6 +57,9 @@ const {
 	),
 	mockAgentConversationChatPanel: vi.fn((..._args: unknown[]) => null),
 	mockReadOnlyTaskConversationHistoryPanel: vi.fn((_props: unknown) => <div data-testid="read-only-task-history" />),
+	mockTaskConversationTranscriptDocumentReaderPanel: vi.fn((_props: unknown) => (
+		<div data-testid="task-conversation-transcript-document-reader" />
+	)),
 	mockDiffViewerPanel: vi.fn((..._args: unknown[]) => null),
 	mockClineAppendToDraft: vi.fn(),
 	mockClineSendText: vi.fn(async () => {}),
@@ -86,6 +90,9 @@ vi.mock("@/components/detail-panels/agent-terminal-panel", () => ({
 }));
 vi.mock("@/components/detail-panels/read-only-task-conversation-history-panel", () => ({
 	ReadOnlyTaskConversationHistoryPanel: mockReadOnlyTaskConversationHistoryPanel,
+}));
+vi.mock("@/components/detail-panels/task-conversation-transcript-document-reader-panel", () => ({
+	TaskConversationTranscriptDocumentReaderPanel: mockTaskConversationTranscriptDocumentReaderPanel,
 }));
 
 vi.mock("@/components/detail-panels/agent-raised-pending-user-decision-panel", () => ({
@@ -2461,5 +2468,111 @@ describe("CardDetailView", () => {
 			readSystemPromptSpy.mockRestore();
 			consoleErrorSpy.mockRestore();
 		}
+	});
+
+	it("跨实例只读/operate 档位聚焦任务默认直接渲染文档阅读模式且不挂载终端；升至 act_as_user 后切回终端；ACP 只读传 isReadOnly", async () => {
+		const card = createCard("peer-task-1");
+		const columns: BoardColumn[] = [
+			{ id: "backlog", title: "Backlog", cards: [] },
+			{ id: "in_progress", title: "In Progress", cards: [card] },
+			{ id: "review", title: "Review", cards: [] },
+			{ id: "validation", title: "Validation", cards: [] },
+			{ id: "trash", title: "Done", cards: [] },
+		];
+		const ptySummary = createSessionSummary("peer-task-1", { agentId: "codex", sessionTransport: "pty_terminal" });
+		const renderPeer = async (
+			grantedPermissionLevel: "read" | "operate" | "act_as_user" | null,
+			summary: RuntimeTaskSessionSummary = ptySummary,
+			options?: { disconnected?: boolean },
+		) => {
+			await act(async () => {
+				root.render(
+					<NonModalFloatingFormWindowHostProvider>
+						<TooltipProvider>
+							<CardDetailView
+								selection={{ card, column: columns[1]!, allColumns: columns }}
+								currentProjectId="kimqcvgglqm5~cline-kanban"
+								selectedAgentId="codex"
+								sessionSummary={summary}
+								taskSessions={{ "peer-task-1": summary }}
+								owningPeerKanbanInstance={{
+									persistentKanbanInstanceId: "kimqcvgglqm5",
+									displayName: "M4 MM",
+									reachabilityStatus: options?.disconnected ? "unreachable" : "reachable",
+									lastSuccessfulReadAtEpochMs: 1000,
+									grantedPermissionLevel,
+									acceptsNewTasksFromPeerInstances: false,
+									releasesTasksToPeerInstances: false,
+									peerProtocolVersionCompatible: true,
+								}}
+								isPeerInstanceTemporarilyDisconnected={options?.disconnected ?? false}
+								onForceRecheckPeerConnection={() => {}}
+								onSessionSummary={() => {}}
+								onMoveToTrash={() => {}}
+								bottomTerminalOpen={false}
+								bottomTerminalTaskId={null}
+								bottomTerminalSummary={null}
+								onBottomTerminalClose={() => {}}
+							/>
+						</TooltipProvider>
+					</NonModalFloatingFormWindowHostProvider>,
+				);
+			});
+		};
+
+		// read 档位：直接渲染文档阅读器 + 权限与升级命令提示，绝不挂载 AgentTerminalPanel。
+		mockAgentTerminalPanel.mockClear();
+		mockTaskConversationTranscriptDocumentReaderPanel.mockClear();
+		await renderPeer("read");
+		expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).not.toBeNull();
+		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain("只读（read）");
+		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain(
+			"--permission act_as_user",
+		);
+		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
+
+		// operate 档位：同样默认文档阅读模式，不建立终端连接。
+		mockAgentTerminalPanel.mockClear();
+		await renderPeer("operate");
+		expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).not.toBeNull();
+		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain("操作（operate）");
+		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
+
+		// 权限升至 act_as_user 后自动切回实时终端面板。
+		mockAgentTerminalPanel.mockClear();
+		await renderPeer("act_as_user");
+		expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).toBeNull();
+		expect(mockAgentTerminalPanel).toHaveBeenCalled();
+
+		// ACP 会话在 read 档位下保持结构化聊天面板渲染，并透传 isReadOnly=true 禁用输入且不传决策回调。
+		mockAgentConversationChatPanel.mockClear();
+		const acpSummary = createSessionSummary("peer-task-1", {
+			agentId: "omp",
+			sessionTransport: "acp_stdio_subprocess",
+		});
+		await renderPeer("read", acpSummary);
+		expect(mockAgentConversationChatPanel).toHaveBeenCalledWith(
+			expect.objectContaining({
+				isReadOnly: true,
+				onResolveUserDecision: undefined,
+				readOnlyNotice: expect.stringContaining("只读（read）"),
+			}),
+		);
+
+		// 失败关闭：权限档位未知（null）或断连期仍留在文档阅读模式，绝不卸载文档并反向挂载 AgentTerminalPanel。
+		mockAgentTerminalPanel.mockClear();
+		await renderPeer(null, ptySummary, { disconnected: true });
+		expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).not.toBeNull();
+		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
+
+		// act_as_user 远端任务在临时断连期保持终端挂载（保留画面），但透传 disableTerminalInput=true 软禁用写入。
+		mockAgentTerminalPanel.mockClear();
+		await renderPeer("act_as_user", ptySummary, { disconnected: true });
+		expect(mockAgentTerminalPanel).toHaveBeenCalledWith(
+			expect.objectContaining({
+				terminalEnabled: true,
+				disableTerminalInput: true,
+			}),
+		);
 	});
 });

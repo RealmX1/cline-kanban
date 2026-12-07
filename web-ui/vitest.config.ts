@@ -17,6 +17,10 @@ export default defineConfig({
 	resolve: {
 		alias: {
 			"@runtime-contract": resolve(__dirname, "../src/core/api-contract.ts"),
+			"@runtime-peer-kanban-instance-terminal-websocket-close-codes": resolve(
+				__dirname,
+				"../src/core/peer-kanban-instance-terminal-websocket-close-codes.ts",
+			),
 			"@runtime-agent-system-prompt-contract": resolve(__dirname, "../src/core/agent-system-prompt-contract.ts"),
 			"@runtime-state-stream-entity-synchronization": resolve(
 				__dirname,

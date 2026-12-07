@@ -6,9 +6,12 @@ import {
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
 	type PeerKanbanInstanceAccessorPrincipal,
+	type PeerKanbanInstanceAccessPermissionLevel,
 	type PeerKanbanInstanceIngressListenerSettings,
 } from "../core/peer-kanban-instance-access-contract";
 import { PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_PROTOCOL_VERSION } from "../core/peer-kanban-instance-ingress-procedure-classification";
+import type { PeerKanbanInstanceOwningAdvertisedAccess } from "../core/peer-kanban-instance-project-catalog-contract";
+import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../core/peer-kanban-instance-state-stream-contract";
 import {
 	isWorkspaceHomeUserShellTerminalSessionTaskId,
 	parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId,
@@ -121,6 +124,17 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		head: Buffer,
 		options: { clientIdPrefix: string },
 	) => void;
+	// 鉴权通过后的只读对端状态流升级（/api/peer-state/ws）交给 runtimeStateHub；不注入则回 404（旧端回退 HTTP 轮询）。
+	acceptAuthenticatedPeerStateStreamWebSocketUpgrade?: (
+		request: IncomingMessage,
+		socket: Socket,
+		head: Buffer,
+		context: {
+			principal: PeerKanbanInstanceAccessorPrincipal;
+			readOwningInstanceAdvertisedAccess: () => Promise<PeerKanbanInstanceOwningAdvertisedAccess | null>;
+		},
+	) => void;
+	onPeerAccessSettingsChanged?: () => void;
 	createTrpcContextForPeerKanbanInstanceAccessor: (
 		request: IncomingMessage,
 		principal: PeerKanbanInstanceAccessorPrincipal,
@@ -186,35 +200,94 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 	let listenRetryTimer: NodeJS.Timeout | null = null;
 	let listenRetryDelayMs = listenRetryInitialDelayMs;
 
-	// 已升级的终端连接：握手时的鉴权只代表那一刻。grant 之后被撤销或降档，这些连接必须断开，
-	// 否则来访方保有对所属机器 PTY 的键入能力，直到它自己愿意断开。
+	// 已升级的终端与对端状态流连接：握手时的鉴权只代表那一刻。grant 之后被撤销或改档，这些连接必须及时断开
+	// （终端被撤销/降档立即断开；状态流被撤销立即断开，改档时也断开触发对方重连立即拿到最新档位）。
 	const liveTerminalSocketsByGrantId = new Map<string, Set<Socket>>();
+	const liveStateStreamSocketsByGrantId = new Map<
+		string,
+		Map<Socket, { permissionLevelAtConnect: PeerKanbanInstanceAccessPermissionLevel }>
+	>();
 	let liveConnectionGrantRecheckTimer: NodeJS.Timeout | null = null;
+	let lastObservedLocalPeerAccessPolicySignature: string | null = null;
 
 	const stopLiveConnectionGrantRecheckWhenIdle = (): void => {
-		if (liveTerminalSocketsByGrantId.size > 0 || !liveConnectionGrantRecheckTimer) return;
+		if (
+			liveTerminalSocketsByGrantId.size > 0 ||
+			liveStateStreamSocketsByGrantId.size > 0 ||
+			!liveConnectionGrantRecheckTimer
+		)
+			return;
 		clearInterval(liveConnectionGrantRecheckTimer);
 		liveConnectionGrantRecheckTimer = null;
 	};
 
+	const ensureLiveConnectionGrantRecheckTimerRunning = (): void => {
+		// 定时复核兜住所有改动授权文件的途径（包括 runtime 之外的直接改写），改权接口另外会立即触发一次。
+		if (!liveConnectionGrantRecheckTimer) {
+			liveConnectionGrantRecheckTimer = setInterval(() => {
+				void disconnectLiveConnectionsNoLongerPermittedByTheirGrant();
+			}, liveConnectionGrantRecheckIntervalMs);
+			liveConnectionGrantRecheckTimer.unref();
+		}
+	};
+
 	const disconnectLiveConnectionsNoLongerPermittedByTheirGrant = async (): Promise<void> => {
-		for (const [grantId, sockets] of [...liveTerminalSocketsByGrantId]) {
-			let stillPermitted = false;
+		const grantIds = new Set<string>([
+			...liveTerminalSocketsByGrantId.keys(),
+			...liveStateStreamSocketsByGrantId.keys(),
+		]);
+		for (const grantId of grantIds) {
+			let grant: Awaited<ReturnType<typeof findIssuedPeerKanbanInstanceAccessGrantById>> = null;
 			try {
-				const grant = await findIssuedPeerKanbanInstanceAccessGrantById(grantId);
-				stillPermitted =
-					grant !== null &&
-					grant.revokedAtEpochMs === null &&
-					doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, "act_as_user");
+				grant = await findIssuedPeerKanbanInstanceAccessGrantById(grantId);
 			} catch {
 				// 授权文件读不出来时无法证明连接仍被允许：断开。
-				stillPermitted = false;
+				grant = null;
 			}
-			if (stillPermitted) continue;
-			for (const socket of sockets) socket.destroy();
-			liveTerminalSocketsByGrantId.delete(grantId);
+			const isGrantActive = grant !== null && grant.revokedAtEpochMs === null;
+
+			const terminalSockets = liveTerminalSocketsByGrantId.get(grantId);
+			if (terminalSockets) {
+				const terminalStillPermitted =
+					isGrantActive &&
+					grant !== null &&
+					doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, "act_as_user");
+				if (!terminalStillPermitted) {
+					for (const socket of terminalSockets) socket.destroy();
+					liveTerminalSocketsByGrantId.delete(grantId);
+				}
+			}
+
+			const stateStreamSockets = liveStateStreamSocketsByGrantId.get(grantId);
+			if (stateStreamSockets) {
+				for (const [socket, tracked] of [...stateStreamSockets]) {
+					const stateStreamStillMatches =
+						isGrantActive && grant !== null && grant.permissionLevel === tracked.permissionLevelAtConnect;
+					if (stateStreamStillMatches) continue;
+					socket.destroy();
+					stateStreamSockets.delete(socket);
+				}
+				if (stateStreamSockets.size === 0) {
+					liveStateStreamSocketsByGrantId.delete(grantId);
+				}
+			}
 		}
 		stopLiveConnectionGrantRecheckWhenIdle();
+		if (liveStateStreamSocketsByGrantId.size > 0 && deps.onPeerAccessSettingsChanged) {
+			try {
+				const localSettings = await readPeerKanbanInstanceAccessLocalSettings();
+				const nextSignature = `${localSettings.acceptsNewTasksFromPeerInstances}:${localSettings.releasesTasksToPeerInstances}`;
+				if (
+					lastObservedLocalPeerAccessPolicySignature !== null &&
+					lastObservedLocalPeerAccessPolicySignature !== nextSignature
+				) {
+					deps.onPeerAccessSettingsChanged();
+				}
+				lastObservedLocalPeerAccessPolicySignature = nextSignature;
+			} catch {
+				// 忽略本地设置瞬时读取失败，下次周期再核对。
+			}
+		}
 	};
 
 	const trackLiveTerminalSocket = (grantId: string, socket: Socket): void => {
@@ -228,12 +301,46 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			}
 			stopLiveConnectionGrantRecheckWhenIdle();
 		});
-		// 定时复核兜住所有改动授权文件的途径（包括 runtime 之外的直接改写），改权接口另外会立即触发一次。
-		if (!liveConnectionGrantRecheckTimer) {
-			liveConnectionGrantRecheckTimer = setInterval(() => {
-				void disconnectLiveConnectionsNoLongerPermittedByTheirGrant();
-			}, liveConnectionGrantRecheckIntervalMs);
-			liveConnectionGrantRecheckTimer.unref();
+		ensureLiveConnectionGrantRecheckTimerRunning();
+	};
+
+	const trackLiveStateStreamSocket = (
+		grantId: string,
+		permissionLevelAtConnect: PeerKanbanInstanceAccessPermissionLevel,
+		socket: Socket,
+	): void => {
+		const sockets =
+			liveStateStreamSocketsByGrantId.get(grantId) ??
+			new Map<Socket, { permissionLevelAtConnect: PeerKanbanInstanceAccessPermissionLevel }>();
+		sockets.set(socket, { permissionLevelAtConnect });
+		liveStateStreamSocketsByGrantId.set(grantId, sockets);
+		socket.once("close", () => {
+			sockets.delete(socket);
+			if (sockets.size === 0 && liveStateStreamSocketsByGrantId.get(grantId) === sockets) {
+				liveStateStreamSocketsByGrantId.delete(grantId);
+			}
+			stopLiveConnectionGrantRecheckWhenIdle();
+		});
+		ensureLiveConnectionGrantRecheckTimerRunning();
+	};
+
+	const readOwningInstanceAdvertisedAccessForGrant = async (
+		grantId: string,
+	): Promise<PeerKanbanInstanceOwningAdvertisedAccess | null> => {
+		try {
+			const [grant, localSettings] = await Promise.all([
+				findIssuedPeerKanbanInstanceAccessGrantById(grantId),
+				readPeerKanbanInstanceAccessLocalSettings(),
+			]);
+			if (!grant || grant.revokedAtEpochMs !== null) return null;
+			return {
+				grantedPermissionLevel: grant.permissionLevel,
+				acceptsNewTasksFromPeerInstances: localSettings.acceptsNewTasksFromPeerInstances,
+				releasesTasksToPeerInstances: localSettings.releasesTasksToPeerInstances,
+				peerProtocolVersionCompatible: true,
+			};
+		} catch {
+			return null;
 		}
 	};
 
@@ -259,15 +366,32 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 	const reconcile = async (): Promise<PeerKanbanInstanceIngressListenerSettings | null> => {
 		cancelListenRetry();
 		let wanted: PeerKanbanInstanceIngressListenerSettings | null = null;
+		let nextPolicySignature: string | null = null;
 		if (!closed) {
 			try {
-				wanted = (await readPeerKanbanInstanceAccessLocalSettings()).ingressListener;
+				const localSettings = await readPeerKanbanInstanceAccessLocalSettings();
+				wanted = localSettings.ingressListener;
+				nextPolicySignature = `${localSettings.acceptsNewTasksFromPeerInstances}:${localSettings.releasesTasksToPeerInstances}`;
 			} catch (error) {
 				// 设置文件读不出来或内容不合法：按「不开入口」处理并告警。入口是可选能力，不能让它拖垮本机看板的启动。
 				deps.warn(`对端入口设置无法读取，入口保持关闭：${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
-		if (isSameListener(active?.listener ?? null, wanted)) return active?.listener ?? null;
+		if (isSameListener(active?.listener ?? null, wanted)) {
+			if (nextPolicySignature !== null) {
+				const policyChanged =
+					lastObservedLocalPeerAccessPolicySignature !== null &&
+					lastObservedLocalPeerAccessPolicySignature !== nextPolicySignature;
+				lastObservedLocalPeerAccessPolicySignature = nextPolicySignature;
+				if (policyChanged && liveStateStreamSocketsByGrantId.size > 0) {
+					deps.onPeerAccessSettingsChanged?.();
+				}
+			}
+			return active?.listener ?? null;
+		}
+		if (nextPolicySignature !== null) {
+			lastObservedLocalPeerAccessPolicySignature = nextPolicySignature;
+		}
 		await stopActive();
 		if (!wanted) return null;
 		const connectedSockets = new Set<Socket>();
@@ -276,11 +400,17 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			connectedSockets.add(socket);
 			socket.once("close", () => connectedSockets.delete(socket));
 		});
-		// 入口上唯一接受的升级是任务终端（io / control），且要求 grant 达到 act_as_user（视同本人）：
-		// 终端能向 agent 的 TUI 直接键入，等同在所属机器上有一个 shell。状态流不经入口（聚合方用轮询读看板）。
+		// 入口接受两类 WebSocket 升级：
+		// 1. 对端只读状态流（/api/peer-state/ws）：read 及以上档位即可，只推送脱敏后的本机目录与已订阅看板增量；
+		// 2. 任务终端（/api/terminal/io & /api/terminal/control）：要求 grant 达到 act_as_user（视同本人），且禁止非任务 shell。
 		server.on("upgrade", (request, socket, head) => {
+			socket.on("error", () => {
+				if (!socket.destroyed) socket.destroy();
+			});
 			const rejectUpgrade = (statusLine: string) => {
-				socket.end(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+				if (!socket.destroyed) {
+					socket.end(`HTTP/1.1 ${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+				}
 			};
 			void (async () => {
 				const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
@@ -289,6 +419,25 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				}
 				const { principal } = authentication;
 				const upgradeUrl = new URL(request.url ?? "/", "http://localhost");
+				if (upgradeUrl.pathname === PEER_KANBAN_INSTANCE_STATE_STREAM_PATH) {
+					if (!deps.acceptAuthenticatedPeerStateStreamWebSocketUpgrade) {
+						return rejectUpgrade("404 Not Found");
+					}
+					if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, [])) {
+						return rejectUpgrade("426 Upgrade Required");
+					}
+					// 握手配对完成前 grant 尚未绑定来访实例身份，只允许 tRPC 握手，不允许订阅状态流。
+					if (principal.accessorPersistentKanbanInstanceId === null) {
+						return rejectUpgrade("403 Forbidden");
+					}
+					trackLiveStateStreamSocket(principal.grantId, principal.permissionLevel, socket as Socket);
+					deps.acceptAuthenticatedPeerStateStreamWebSocketUpgrade(request, socket as Socket, head, {
+						principal,
+						readOwningInstanceAdvertisedAccess: () =>
+							readOwningInstanceAdvertisedAccessForGrant(principal.grantId),
+					});
+					return;
+				}
 				if (upgradeUrl.pathname !== "/api/terminal/io" && upgradeUrl.pathname !== "/api/terminal/control") {
 					return rejectUpgrade("404 Not Found");
 				}

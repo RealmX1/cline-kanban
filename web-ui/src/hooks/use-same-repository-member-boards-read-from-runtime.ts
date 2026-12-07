@@ -14,17 +14,15 @@ import { useInterval } from "@/utils/react-use";
 // active workspace；远端由本机 runtime 转发，并顺带写入「上次读到的看板」缓存）。读到的卡与会话只给合成看板显示，
 // 绝不写进 App 的 board / sessions。以后把兄弟板改由状态流推送时，只换这里的数据源，合成层不用改。
 //
-// - 本机兄弟：它的项目摘要随状态流实时推来，摘要里的「变化提示」（计数与条目的列、状态、标题等）变了就去抖重读，
-//   另有低频兜底轮询。
-// - 远端兄弟：摘要只随项目目录约 10 秒刷新一次，直接按固定间隔轮询（与 runtime 轮询正在查看的远端看板同频）。
+// - 本机兄弟与远端兄弟均由项目摘要的「变化提示」驱动去抖重读（对端状态流实时推来 projects_updated），
+//   另有 15 秒低频兜底轮询，避免对大看板每 2.5 秒重复拉取整板。
 //   所属实例读不到、拒绝访问、协议不一致或项目不可用时停止轮询，保留上一份快照（卡转为只读）。
 // - 共同：页面隐藏时不读，重新可见时立即补读；按成员单飞，请求序号丢弃过期响应；读失败保留上一份；内容不变不
 //   setState，卡与会话按内容复用旧对象，卡体 memo 照常生效。
 
 const LOCAL_SIBLING_MEMBER_BOARD_CHANGE_HINT_REREAD_DEBOUNCE_MS = 300;
 const LOCAL_SIBLING_MEMBER_BOARD_FALLBACK_POLL_INTERVAL_MS = 15_000;
-// EXPERIMENT_NODE: 远端兄弟成员的整板轮询间隔（与 runtime 轮询正在查看的远端看板同为 2.5s）——大看板经转发的开销
-const REMOTE_SIBLING_MEMBER_BOARD_POLL_INTERVAL_MS = 2_500;
+const REMOTE_SIBLING_MEMBER_BOARD_POLL_INTERVAL_MS = 15_000;
 const POLL_TICK_MS = 500;
 
 export interface SameRepositoryMemberBoardSnapshot {
