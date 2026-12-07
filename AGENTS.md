@@ -45,7 +45,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - tmux 测试只经 `test/utilities/isolated-test-owned-tmux-server.ts` 绑定自有 socket，校验归属后按 session 清理；禁止 `kill-server`。仅改 `TMUX_TMPDIR` 不能覆盖继承的 `TMUX`，派生环境也须清除 `TMUX/TMUX_PANE`。见 `test/README.md`。
 - runtime 测试的 `createSpawnedChildProcessRegistrySigkilledAfterEachTest` 只登记句柄，必须显式在 `afterEach` 调用其回收方法；不能让仍在写盘的 runtime 与 fixture 清理并发。
 - 计时 / 资源阈值断言（等子进程退出、性能绊线、RSS 上限）按 `test/README.md`「负载敏感的墙钟 / 资源断言」分类：测试侧等待用两档（软档只告警、硬档才失败），并闭合用例与 hook 超时；**不要**用宿主 CPU 争用信号放过失败（实测不可靠）。
-- pre-commit（husky）顺序：`biome check --staged` → `npm run typecheck` → `npm run test:precommit`。
+- pre-commit（husky）为纯静态门禁，不再运行 Vitest：始终执行 `biome check --staged`；暂存区涉及 `test/` 下 TS 文件时跑 `npm run test:policy`，涉及根项目代码/测试/TypeScript 或依赖配置时跑 `npm run typecheck`。
 
 ## 架构 orientation（读单个文件看不出来的部分）
 
