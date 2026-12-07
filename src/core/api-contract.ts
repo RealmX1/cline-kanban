@@ -1436,6 +1436,13 @@ export const runtimeLastAgentConversationPromptCacheReferenceObservationSchema =
 			// 已有真实主 Agent 处理/响应，时间仍是请求的代理估计，不声称 provider 创建了缓存。
 			z.literal("main_agent_conversation_request_processing_cache_reference_estimate"),
 		]),
+		antigravityNativeResponse: z
+			.object({
+				nativeSessionId: z.string(),
+				stepIndex: z.number().int().nonnegative(),
+				modelId: z.string().nullable(),
+			})
+			.optional(),
 	});
 export type RuntimeLastAgentConversationPromptCacheReferenceObservation = z.infer<
 	typeof runtimeLastAgentConversationPromptCacheReferenceObservationSchema
@@ -4056,6 +4063,10 @@ export const runtimeStateStreamClientMessageSchema = z.discriminatedUnion("type"
 		sequenceNumber: z.number().int().nonnegative(),
 	}),
 	z.object({ type: z.literal("declare_pty_host_diagnostics_subscription"), subscribed: z.boolean() }),
+	z.object({
+		type: z.literal("recheck_peer_project_availability"),
+		workspaceId: z.string().min(1).nullable().optional(),
+	}),
 	taskVisualizationBrowserContextMessageSchema,
 	taskVisualizationPreviewAcknowledgmentMessageSchema,
 	runtimeStateStreamClientDeclareWorkspaceMetadataProbeScopeMessageSchema,

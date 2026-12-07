@@ -124,7 +124,7 @@ function sameSocketIdentity(
 export function resolveTestPtyLifetimeRecordsDirectory(): string {
 	return (
 		process.env[TEST_PTY_LIFETIME_RECORDS_DIRECTORY_ENVIRONMENT_VARIABLE] ??
-		join(homedir(), ".cline", "kanban", "isolated-test-pty-lifetime-records")
+		join(homedir(), ".cline", "kanban-test-ephemeral", "isolated-test-pty-lifetime-records")
 	);
 }
 

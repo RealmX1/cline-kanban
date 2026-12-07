@@ -3,6 +3,7 @@ import {
 	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
 	resolveLastAgentConversationPromptCacheReferenceObservation,
 	resolveLastEffectiveAgentConversationActivityObservation,
+	selectLatestAntigravityNativePromptCacheReference,
 } from "./agent-conversation-activity-observation";
 import { mergeWorkPhaseGoalConversationOwnership } from "./agent-current-work-phase-goal";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
@@ -476,11 +477,25 @@ function mergeAgentConversationActivityProjections(
 	}
 	const previousCacheReference = resolveLastAgentConversationPromptCacheReferenceObservation(prev);
 	const incomingCacheReference = resolveLastAgentConversationPromptCacheReferenceObservation(patch);
+	const currentNativeIdentity = merged.agentNativeConversationSessionIdentity;
+	const currentAntigravityNativeSessionId =
+		merged.agentId === "antigravity" && currentNativeIdentity?.sourceAgentId === "antigravity"
+			? currentNativeIdentity.nativeSessionId
+			: null;
 	const shouldClearCache =
 		patch.lastAgentConversationPromptCacheReferenceObservation === null ||
 		(patch.lastAgentConversationPromptCacheReferenceObservation === undefined &&
 			patch.lastMainAgentConversationModelRequestDispatchObservation === null);
 	let cacheReference = previousCacheReference;
+	if (
+		(previousCacheReference?.antigravityNativeResponse &&
+			previousCacheReference.antigravityNativeResponse.nativeSessionId !== currentAntigravityNativeSessionId) ||
+		(prev.agentId === "antigravity" &&
+			(merged.agentId !== prev.agentId ||
+				(prev.agentNativeConversationSessionIdentity?.nativeSessionId ?? null) !==
+					currentAntigravityNativeSessionId))
+	)
+		cacheReference = null;
 	if (shouldClearCache) cacheReference = null;
 	else if (
 		incomingCacheReference &&
@@ -488,11 +503,16 @@ function mergeAgentConversationActivityProjections(
 		incomingCacheReference.observedAtMs > 0 &&
 		incomingCacheReference.observedAtMs <= merged.updatedAt + 60_000
 	) {
-		const normalized =
-			incomingCacheReference.observedAtMs > merged.updatedAt
-				? { ...incomingCacheReference, observedAtMs: merged.updatedAt }
-				: incomingCacheReference;
-		if (!cacheReference || normalized.observedAtMs > cacheReference.observedAtMs) cacheReference = normalized;
+		if (incomingCacheReference.antigravityNativeResponse) {
+			if (incomingCacheReference.antigravityNativeResponse.nativeSessionId === currentAntigravityNativeSessionId)
+				cacheReference = selectLatestAntigravityNativePromptCacheReference(cacheReference, incomingCacheReference);
+		} else if (merged.agentId !== "antigravity") {
+			const normalized =
+				incomingCacheReference.observedAtMs > merged.updatedAt
+					? { ...incomingCacheReference, observedAtMs: merged.updatedAt }
+					: incomingCacheReference;
+			if (!cacheReference || normalized.observedAtMs > cacheReference.observedAtMs) cacheReference = normalized;
+		}
 	}
 	if (
 		cacheReference != null ||

@@ -63,6 +63,7 @@ const releaseCriticalTests = [
 	"test/runtime/deployment/local-redeployment-owner-eligibility.test.ts",
 	"test/runtime/deployment/local-redeployment-owned-execution.test.ts",
 	"test/runtime/deployment/local-redeployment-state-and-recovery.test.ts",
+	"test/runtime/deployment/local-redeployment-incremental-backup.test.ts",
 	"test/runtime/deployment/local-deployment-distribution-manifest.test.ts",
 	"test/runtime/deployment/local-deployment-record-idempotency.test.ts",
 	"test/runtime/deployment/local-deployment-release.test.ts",

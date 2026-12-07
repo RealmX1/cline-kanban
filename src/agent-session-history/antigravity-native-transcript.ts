@@ -1,9 +1,18 @@
 // Antigravity 原生转录路径解析、安全边界校验与记录辅助工具。
 // 所有消费者共用同一规范路径布局与 <USER_REQUEST> 包装解包规则。
+import { createReadStream } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import streamJson from "stream-json";
+import Filter from "stream-json/filters/Filter.js";
+import Stringer from "stream-json/Stringer.js";
+import type { RuntimeLastAgentConversationPromptCacheReferenceObservation } from "../core/api-contract";
+import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import { isAntigravityConversationId } from "../terminal/antigravity-terminal-status";
+import { parseTranscriptJsonRecord, type TranscriptJsonLineByteRange } from "./bounded-agent-transcript-reader";
 
 const USER_REQUEST_OPEN_TAG = "<USER_REQUEST>";
 const USER_REQUEST_CLOSE_TAG = "</USER_REQUEST>";
@@ -153,4 +162,91 @@ export function isValidAntigravityTranscriptRecordShape(record: Record<string, u
 		typeof record.type === "string" &&
 		record.type.length > 0
 	);
+}
+
+export function readAntigravityNativePromptCacheReference(
+	record: Record<string, unknown>,
+	nativeSessionId: string,
+): RuntimeLastAgentConversationPromptCacheReferenceObservation | null {
+	const stepIndex = record.step_index;
+	if (
+		record.source !== "MODEL" ||
+		record.type !== "PLANNER_RESPONSE" ||
+		record.status !== "DONE" ||
+		record.isSidechain === true ||
+		record.synthetic === true ||
+		record.isMeta === true ||
+		record.isCompactSummary === true ||
+		typeof stepIndex !== "number" ||
+		!Number.isSafeInteger(stepIndex) ||
+		stepIndex < 0
+	)
+		return null;
+	const observedAtMs = parseAntigravityTranscriptRecordTimestampMs(record);
+	if (!Number.isFinite(observedAtMs) || observedAtMs <= 0) return null;
+	return {
+		observedAtMs,
+		evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate",
+		antigravityNativeResponse: {
+			nativeSessionId,
+			stepIndex,
+			modelId: typeof record.model === "string" ? record.model.trim() || null : null,
+		},
+	};
+}
+
+const ANTIGRAVITY_CACHE_REFERENCE_RECORD_FIELDS = new Set([
+	"step_index",
+	"source",
+	"type",
+	"status",
+	"model",
+	"created_at",
+	"timestamp",
+	"createdAt",
+	"sessionId",
+	"isSidechain",
+	"synthetic",
+	"isMeta",
+	"isCompactSummary",
+]);
+
+// 跨块记录可能携带大段工具输出或响应正文。只组装用于校验和缓存参考的顶层字段。
+export async function readAntigravityPromptCacheRecordFromRange(
+	path: string,
+	range: TranscriptJsonLineByteRange,
+	signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+	const metadataChunks: Buffer[] = [];
+	let metadataBytes = 0;
+	try {
+		await pipeline(
+			createReadStream(path, { start: range.startByteOffset, end: range.endByteOffsetExclusive - 1 }),
+			streamJson.parser({ packValues: false, packKeys: true }),
+			new Filter({
+				filter: (stack) =>
+					stack.length === 1 &&
+					typeof stack[0] === "string" &&
+					ANTIGRAVITY_CACHE_REFERENCE_RECORD_FIELDS.has(stack[0]),
+			}),
+			new Stringer(),
+			new Writable({
+				write(chunk: Buffer, _encoding, callback) {
+					metadataBytes += chunk.length;
+					if (metadataBytes > 16 * 1024) {
+						callback(new Error("Antigravity 缓存响应元数据超出读取预算。"));
+						return;
+					}
+					metadataChunks.push(chunk);
+					callback();
+				},
+			}),
+			{ signal },
+		);
+		return parseTranscriptJsonRecord(Buffer.concat(metadataChunks).toString("utf8"));
+	} catch (error) {
+		if (signal?.aborted) return null;
+		reportSuppressedFailure("antigravity-native-transcript.cache-response-metadata", error);
+		return null;
+	}
 }

@@ -295,11 +295,27 @@ export default function App(): ReactElement {
 				}
 			: null;
 	const isCurrentProjectRuntimeUnavailable = currentUnavailableProject !== null;
+	// 仅对所属实例临时不可达（owning_peer_kanban_instance_unreachable）走断连原地保活；
+	// 单个项目路径丢失、非 git 仓或协议版本错误仍按正常不可用提示处理。
+	const isCurrentPeerProjectTemporarilyDisconnected =
+		currentUnavailableProject?.owningPeerKanbanInstance !== undefined &&
+		currentUnavailableProject.availability.reason === "owning_peer_kanban_instance_unreachable";
+	const isCurrentPeerProjectWriteDisabled =
+		currentProjectSummary?.owningPeerKanbanInstance !== undefined &&
+		(currentProjectSummary.owningPeerKanbanInstance.grantedPermissionLevel === "read" ||
+			currentProjectSummary.owningPeerKanbanInstance.grantedPermissionLevel == null ||
+			isCurrentPeerProjectTemporarilyDisconnected);
+	// 已水合的远端项目遇到临时断连（非 401 撤权）时原地保留当前看板与 Focus View，不清空 selectedTaskId / ?task=，
+	// 避免对端几秒抖动把用户甩回 Projects Kanban View。
+	const shouldRetainHydratedPeerProjectInPlace =
+		isCurrentPeerProjectTemporarilyDisconnected && currentProjectId !== null && streamedWorkspaceState !== null;
+	const isCurrentProjectBlockingUnavailable =
+		isCurrentProjectRuntimeUnavailable && !shouldRetainHydratedPeerProjectInPlace;
 	// 跨实例统一看板：当前项目在另一个已配对实例上。它的看板由所属实例保存，本页不做整板保存；
 	// 只在本机有意义的功能据此关闭；终端、打开编辑器等按各自所属的项目 ID 判断，不读这个值。
 	const currentProjectBelongsToAnotherKanbanInstance = Boolean(currentProjectSummary?.owningPeerKanbanInstance);
-	const projectRuntimeWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : currentProjectId;
-	const activeNotificationWorkspaceId = isCurrentProjectRuntimeUnavailable ? null : navigationCurrentProjectId;
+	const projectRuntimeWorkspaceId = isCurrentProjectBlockingUnavailable ? null : currentProjectId;
+	const activeNotificationWorkspaceId = isCurrentProjectBlockingUnavailable ? null : navigationCurrentProjectId;
 	const isDocumentVisible = useDocumentVisibility();
 	const isInitialRuntimeLoad = !hasReceivedSnapshot;
 	const isAwaitingWorkspaceSnapshot = projectRuntimeWorkspaceId !== null && streamedWorkspaceState === null;
@@ -326,7 +342,7 @@ export default function App(): ReactElement {
 		pullAgainWhenThisChanges: currentProjectBelongsToAnotherKanbanInstance ? streamedWorkspaceState : null,
 	});
 	const isTaskAgentReady = isTaskAgentSetupSatisfied(runtimeProjectConfig);
-	const settingsWorkspaceId = isCurrentProjectRuntimeUnavailable
+	const settingsWorkspaceId = isCurrentProjectBlockingUnavailable
 		? null
 		: (navigationCurrentProjectId ?? currentProjectId);
 	const { config: settingsRuntimeProjectConfig, refresh: refreshSettingsRuntimeProjectConfig } =
@@ -502,11 +518,15 @@ export default function App(): ReactElement {
 	);
 
 	const isCurrentProjectBoardSettled =
-		!isInitialRuntimeLoad && !isProjectSwitching && !isAwaitingWorkspaceSnapshot && !isWorkspaceMetadataPending;
+		!isInitialRuntimeLoad &&
+		!isProjectSwitching &&
+		!isAwaitingWorkspaceSnapshot &&
+		!isWorkspaceMetadataPending &&
+		!isCurrentProjectBlockingUnavailable;
 	const { selectedTaskId, selectedCard, setSelectedTaskId, handleBack } = useDetailTaskNavigation({
 		board: displayedBoard,
 		currentProjectId: projectRuntimeWorkspaceId,
-		isCurrentProjectBoardSettled: isCurrentProjectBoardSettled && !isCurrentProjectRuntimeUnavailable,
+		isCurrentProjectBoardSettled,
 		onDetailClosed: () => {
 			setIsGitHistoryOpen(false);
 		},
@@ -569,6 +589,15 @@ export default function App(): ReactElement {
 			),
 		[],
 	);
+	const canPrewarmTerminalForProject = useCallback(
+		(repoId: string) => {
+			const targetProject = projects.find((project) => project.id === repoId);
+			const owningPeer = targetProject?.owningPeerKanbanInstance;
+			if (!owningPeer) return true;
+			return owningPeer.reachabilityStatus === "reachable" && owningPeer.grantedPermissionLevel === "act_as_user";
+		},
+		[projects],
+	);
 	const {
 		pendingCrossProjectTaskOpen,
 		handleOpenTaskInProject,
@@ -592,6 +621,7 @@ export default function App(): ReactElement {
 		onOrdinaryTaskOpenRequested: () => cancelVisitedTaskHistoryNavigationRef.current(),
 		floatingFormWindowHost,
 		isTaskCardShownOnlyAsMovedOutToPeerInstance,
+		canPrewarmTerminalForProject,
 	});
 	const handleOpenTaskAgentStartupDetail = useCallback(
 		(workspaceId: string, taskId: string, taskIncarnationCreatedAtEpochMs: number) =>
@@ -1187,7 +1217,7 @@ export default function App(): ReactElement {
 	}, [initialSnapshotRecoveryFailed, isRuntimeDisconnected, shouldShowProjectLoadingState, streamError]);
 
 	useEffect(() => {
-		if (!hasReceivedSnapshot || isProjectSwitching || !isCurrentProjectRuntimeUnavailable) {
+		if (!hasReceivedSnapshot || isProjectSwitching || !isCurrentProjectBlockingUnavailable) {
 			return;
 		}
 		setCanPersistWorkspaceState(false);
@@ -1200,7 +1230,7 @@ export default function App(): ReactElement {
 		hasReceivedSnapshot,
 		isProjectSwitching,
 		taskEditorSessionWorkspaceId,
-		isCurrentProjectRuntimeUnavailable,
+		isCurrentProjectBlockingUnavailable,
 		resetTaskEditorState,
 		resetTerminalPanelsState,
 	]);
@@ -1613,7 +1643,7 @@ export default function App(): ReactElement {
 	const navbarWorkspaceHint = hasNoProjects ? undefined : activeWorkspaceHint;
 	const navbarRuntimeHint = hasNoProjects ? undefined : runtimeHint;
 	const shouldHideProjectDependentTopBarActions =
-		isCurrentProjectRuntimeUnavailable ||
+		isCurrentProjectBlockingUnavailable ||
 		// 跨项目打开在途：屏幕上是过渡外壳，顶栏不该还挂着上一个任务的工作区路径、提示和运行动作。
 		pendingCrossProjectTaskOpen?.originatedFromFocusView === true ||
 		(!selectedCard && (isProjectSwitching || isAwaitingWorkspaceSnapshot || isWorkspaceMetadataPending));
@@ -1774,18 +1804,18 @@ export default function App(): ReactElement {
 			currentProjectTaskSessions: sessions,
 			currentProjectWorkspacePath: workspacePath ?? null,
 			resolveTaskWorkspaceAbsoluteDirectoryPath,
-			onStartTask: handleStartTaskFromBoard,
-			onMoveToTrashTask: handleMoveReviewCardToTrash,
-			onMoveToValidationTask: handleMoveCardToValidation,
-			onMoveToReviewTask: handleMoveCardToReview,
-			onRestoreFromTrashTask: handleRestoreTaskFromTrash,
-			onDeleteTask: handleOpenDeleteTask,
-			onSaveTitle: handleSaveTaskTitle,
-			onEditTask: handleOpenEditTask,
-			onRequestPinToTaskPinboard: handleRequestPinTaskToTaskPinboard,
-			onUnpinFromTaskPinboard: handleUnpinTaskFromTaskPinboard,
-			onSetTaskShelvingState: handleSetTaskShelvingState,
-			onCancelAutomaticTaskAction: handleCancelAutomaticTaskAction,
+			onStartTask: isCurrentPeerProjectWriteDisabled ? undefined : handleStartTaskFromBoard,
+			onMoveToTrashTask: isCurrentPeerProjectWriteDisabled ? undefined : handleMoveReviewCardToTrash,
+			onMoveToValidationTask: isCurrentPeerProjectWriteDisabled ? undefined : handleMoveCardToValidation,
+			onMoveToReviewTask: isCurrentPeerProjectWriteDisabled ? undefined : handleMoveCardToReview,
+			onRestoreFromTrashTask: isCurrentPeerProjectWriteDisabled ? undefined : handleRestoreTaskFromTrash,
+			onDeleteTask: isCurrentPeerProjectWriteDisabled ? undefined : handleOpenDeleteTask,
+			onSaveTitle: isCurrentPeerProjectWriteDisabled ? undefined : handleSaveTaskTitle,
+			onEditTask: isCurrentPeerProjectWriteDisabled ? undefined : handleOpenEditTask,
+			onRequestPinToTaskPinboard: isCurrentPeerProjectWriteDisabled ? undefined : handleRequestPinTaskToTaskPinboard,
+			onUnpinFromTaskPinboard: isCurrentPeerProjectWriteDisabled ? undefined : handleUnpinTaskFromTaskPinboard,
+			onSetTaskShelvingState: isCurrentPeerProjectWriteDisabled ? undefined : handleSetTaskShelvingState,
+			onCancelAutomaticTaskAction: isCurrentPeerProjectWriteDisabled ? undefined : handleCancelAutomaticTaskAction,
 			moveToTrashLoadingById,
 			moveToReviewLoadingById,
 		});
@@ -1855,6 +1885,13 @@ export default function App(): ReactElement {
 		if (!isFocusViewChromeShown) setIsFocusViewDiffExpanded(false);
 	}, [isFocusViewChromeShown]);
 
+	// 远端项目不支持用户本地 shell 终端（startShellSession 永远不对其他实例开放），顶栏按钮与 Cmd/Ctrl+J 均禁用。
+	const canToggleBottomShellTerminal =
+		!hasNoProjects &&
+		!taskLookupWorkbench.isOpen &&
+		!isCurrentProjectRuntimeUnavailable &&
+		!isFocusViewCrossProjectTaskOpenInTransit &&
+		!currentProjectBelongsToAnotherKanbanInstance;
 	useAppHotkeys({
 		selectedCard,
 		handleToggleCurrentPageLeftSidebar:
@@ -1870,8 +1907,8 @@ export default function App(): ReactElement {
 		canUseCreateTaskShortcut:
 			!hasNoProjects && (projectRuntimeWorkspaceId !== null || isBoardScopeAllProjectsSelected),
 		canUseTaskSpotlightSearch: taskSpotlightSearch.canOpen,
-		handleToggleDetailTerminal,
-		handleToggleHomeTerminal,
+		handleToggleDetailTerminal: canToggleBottomShellTerminal ? handleToggleDetailTerminal : () => {},
+		handleToggleHomeTerminal: canToggleBottomShellTerminal ? handleToggleHomeTerminal : () => {},
 		handleToggleExpandDetailTerminal,
 		handleToggleExpandHomeTerminal: handleToggleExpandHomeTerminal,
 		handleOpenCreateTask: handleOpenCreateTaskInCurrentScope,
@@ -2049,10 +2086,7 @@ export default function App(): ReactElement {
 										}
 							}
 							onToggleTerminal={
-								hasNoProjects ||
-								taskLookupWorkbench.isOpen ||
-								isCurrentProjectRuntimeUnavailable ||
-								isFocusViewCrossProjectTaskOpenInTransit
+								!canToggleBottomShellTerminal
 									? undefined
 									: selectedCard
 										? handleToggleDetailTerminal
@@ -2149,6 +2183,31 @@ export default function App(): ReactElement {
 							) : null}
 						</div>
 					) : null}
+					{shouldRetainHydratedPeerProjectInPlace && currentUnavailableProject?.owningPeerKanbanInstance ? (
+						<div
+							role="status"
+							data-testid="peer-project-temporary-disconnect-banner"
+							className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-status-amber/40 bg-status-amber/10 px-3 py-1.5 text-xs text-text-primary"
+						>
+							<div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+								<span>
+									与「{currentUnavailableProject.owningPeerKanbanInstance.displayName}
+									」的连接暂时中断，已保留当前画面（暂不可写入），正在自动重连…
+								</span>
+								{currentUnavailableProject.owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs ? (
+									<span className="text-text-secondary">
+										上次同步：
+										{new Date(
+											currentUnavailableProject.owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs,
+										).toLocaleTimeString()}
+									</span>
+								) : null}
+							</div>
+							<Button size="sm" variant="default" onClick={recheckProjectAvailability}>
+								立即重试
+							</Button>
+						</div>
+					) : null}
 					<div className="relative flex flex-1 min-h-0 min-w-0 overflow-hidden">
 						{!isMobile && !isFocusViewChromeShown && sidebarVisibility.isHomeProjectSidebarHidden ? (
 							<DesktopSidebarVisibilityButton
@@ -2204,7 +2263,7 @@ export default function App(): ReactElement {
 										</Button>
 									</div>
 								</div>
-							) : currentUnavailableProject ? (
+							) : isCurrentProjectBlockingUnavailable && currentUnavailableProject ? (
 								<UnavailableProjectRuntimeState
 									project={currentUnavailableProject}
 									onRecheck={recheckProjectAvailability}
@@ -2334,6 +2393,9 @@ export default function App(): ReactElement {
 									exploratoryFindings={exploratoryFindingsData.findings}
 									explorationThreadGraph={explorationThreadGraphData}
 									runtimeStreamSnapshotGeneration={streamSnapshotGeneration}
+									owningPeerKanbanInstance={currentProjectSummary?.owningPeerKanbanInstance ?? null}
+									isPeerInstanceTemporarilyDisconnected={isCurrentPeerProjectTemporarilyDisconnected}
+									onForceRecheckPeerConnection={recheckProjectAvailability}
 									isTaskChangesSidebarOpen={isTaskChangesSidebarOpen}
 									onCreateTaskConversationSession={async (input) =>
 										await createTaskConversationSession({

@@ -6,6 +6,7 @@ import type {
 	StructuredAgentConversationBackendDefinition,
 	StructuredAgentConversationConnectionRuntime,
 } from "../agent-conversation/structured-agent-conversation-connection-runtime";
+import { submittedPromptSha256 } from "../agent-session-history/codex-prompt-submission-acceptance-reconciliation";
 import {
 	describeRefusedAmbiguousExecutionWorkingDirectoryResumeAddressing,
 	resolveAgentConversationSessionResumeAddressing,
@@ -131,7 +132,10 @@ export interface StartAcpTaskSessionRequest {
 	taskConversationSessionContextForkSourceNativeSessionId?: string;
 	revalidateTaskConversationSessionMainContextForkSource?: () => Promise<void>;
 	revalidateExistingMainSessionHandoverTargetBeforeLaunch?: () => Promise<void>;
-	beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>;
+	beforeAgentProcessLaunch?: (
+		launchingSummary: RuntimeTaskSessionSummary,
+		launchContext?: { startupPromptTextAsHandedToAgent?: string },
+	) => Promise<void>;
 	observedAgentNativeConversationSessionIdentity?: RuntimeAgentNativeConversationSessionIdentity | null;
 	persistedTaskSessionSummaryForProgressRestoration?: RuntimeTaskSessionSummary | null;
 	taskConversationSessionsSharingExecutionWorkingDirectory?: TaskConversationSessionSharingExecutionWorkingDirectory[];
@@ -562,7 +566,10 @@ export class AcpTaskSessionService {
 			if (!isCurrentLaunch()) return this.getSummary(request.taskId) ?? cloneAcpSummary(entry.summary);
 			const connection = await this.connectionRuntime.startTaskConnection({
 				beforeAgentProcessLaunch: request.beforeAgentProcessLaunch
-					? async () => await request.beforeAgentProcessLaunch?.(processLaunchSummary)
+					? async () =>
+							await request.beforeAgentProcessLaunch?.(processLaunchSummary, {
+								startupPromptTextAsHandedToAgent: promptText || undefined,
+							})
 					: undefined,
 				revalidateExistingMainSessionHandoverTargetBeforeLaunch:
 					request.revalidateExistingMainSessionHandoverTargetBeforeLaunch,
@@ -1134,6 +1141,9 @@ export class AcpTaskSessionService {
 			acceptanceOutcomeReported: false,
 		};
 		this.promptTurnAwaitingProtocolEvidenceByTaskId.set(taskId, pending);
+		const submittedSha256 = pending.originalSubmittedPromptText
+			? submittedPromptSha256(pending.originalSubmittedPromptText)
+			: undefined;
 		this.emitSummary(
 			updateAcpSummary(entry, {
 				agentConversationPromptSubmissionAcceptance: {
@@ -1142,6 +1152,7 @@ export class AcpTaskSessionService {
 					eventId: pending.eventId,
 					nativeSessionId: connection.sessionId,
 					runtimeSessionIncarnationId,
+					...(submittedSha256 ? { submittedPromptSha256: submittedSha256 } : {}),
 				},
 			}),
 		);
@@ -1156,6 +1167,7 @@ export class AcpTaskSessionService {
 							eventId: pending.eventId,
 							nativeSessionId: connection.sessionId,
 							runtimeSessionIncarnationId,
+							...(submittedSha256 ? { submittedPromptSha256: submittedSha256 } : {}),
 						},
 					}),
 				);
@@ -1327,6 +1339,9 @@ export class AcpTaskSessionService {
 					eventId: pending.eventId,
 					nativeSessionId: pending.connection.sessionId,
 					runtimeSessionIncarnationId: pending.runtimeSessionIncarnationId,
+					...(pending.originalSubmittedPromptText
+						? { submittedPromptSha256: submittedPromptSha256(pending.originalSubmittedPromptText) }
+						: {}),
 				},
 				lastEffectiveAgentConversationActivityObservation: {
 					observedAtMs: confirmedAtMs,

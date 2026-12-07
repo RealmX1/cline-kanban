@@ -87,6 +87,7 @@ import {
 	recordEffectiveAgentConversationActivityPatch,
 	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
 	resolveLastEffectiveAgentConversationActivityObservation,
+	selectLatestAntigravityNativePromptCacheReference,
 } from "../core/agent-conversation-activity-observation";
 import {
 	type AgentConversationSessionResumeAddressing,
@@ -219,6 +220,7 @@ import {
 } from "./agent-user-question-selector-dismissal-before-programmatic-answer-delivery";
 import {
 	hasExplicitAntigravityConversationSelectionForRestart,
+	readExplicitAntigravityConversationSelection,
 	removeAntigravityConversationSelectionAndPromptFromStartupArguments,
 	validateAndMergeAntigravityStartupArguments,
 } from "./antigravity-additional-startup-arguments";
@@ -511,7 +513,7 @@ const PASTE_INGESTION_EVIDENCE_POLL_BEFORE_SUBMIT_MS = 60;
 // agy redraws while the paste is still being ingested. Its first redraw does
 // not mean it can accept Enter yet, especially when a prompt spans PTY chunks.
 const ANTIGRAVITY_PASTE_SETTLE_MS = 750;
-const ANTIGRAVITY_STARTUP_EVIDENCE_RETRY_DELAYS_MS = [0, 100, 250, 500, 1000, 2000];
+const ANTIGRAVITY_STARTUP_EVIDENCE_RETRY_DELAYS_MS = [0, 100, 250, 500, 1000, 2000, 4000, 8000];
 // 等摄入证据的预算。到点仍无证据也照发 CR：那时的行为不劣于旧实现（旧实现连等都不等），且确认链仍在
 // 后面兜底。故本门只消掉「同 chunk 到达即被吞」这一确定条件，不引入新的挂起点。
 const PASTE_INGESTION_EVIDENCE_MAX_WAIT_BEFORE_SUBMIT_MS = 1_500;
@@ -883,7 +885,10 @@ export interface StartTaskSessionRequest {
 	taskConversationSessionMainContextForkSourceCodexHomeDirectoryPath?: string;
 	revalidateTaskConversationSessionMainContextForkSource?: () => Promise<void>;
 	revalidateExistingMainSessionHandoverTargetBeforeLaunch?: () => Promise<void>;
-	beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>;
+	beforeAgentProcessLaunch?: (
+		launchingSummary: RuntimeTaskSessionSummary,
+		launchContext?: { startupPromptTextAsHandedToAgent?: string },
+	) => Promise<void>;
 	terminalAgentModelOverrideSettings?: AgentAdapterLaunchInput["terminalAgentModelOverrideSettings"];
 }
 
@@ -7057,14 +7062,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 					runtimeSessionIncarnationId,
 				});
 			throwIfTaskSessionStartWasCancelled();
+			const handedStartupPromptText =
+				launch.deferredStartupPromptText ?? launch.startupPromptTextAsHandedToAgent ?? request.prompt;
 			const beforeAgentProcessLaunch = request.beforeAgentProcessLaunch
 				? async () => {
-						await request.beforeAgentProcessLaunch?.({
-							...cloneSummary(entry.summary),
-							agentId: request.agentId,
-							runtimeSessionIncarnationId,
-							workspacePath: request.cwd,
-						});
+						await request.beforeAgentProcessLaunch?.(
+							{
+								...cloneSummary(entry.summary),
+								agentId: request.agentId,
+								runtimeSessionIncarnationId,
+								workspacePath: request.cwd,
+							},
+							{ startupPromptTextAsHandedToAgent: handedStartupPromptText },
+						);
 						throwIfTaskSessionStartWasCancelled();
 					}
 				: undefined;
@@ -7367,8 +7377,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 				userTurnKindBeforeAgentConversationRestoration === "permission")
 				? userTurnKindBeforeAgentConversationRestoration
 				: undefined;
+		const explicitlyRestartsSameAntigravityConversation =
+			resumeAddressing.kind === "addressed_by_explicit_restart_arguments" &&
+			request.agentId === "antigravity" &&
+			entry.summary.agentNativeConversationSessionIdentity?.sourceAgentId === "antigravity" &&
+			readExplicitAntigravityConversationSelection(launch.args, request.cwd)?.nativeSessionId ===
+				entry.summary.agentNativeConversationSessionIdentity.nativeSessionId;
 		const clearsRecordedNativeConversationIdentityForLaunch =
-			resumeAddressing.kind === "addressed_by_explicit_restart_arguments" ||
+			(resumeAddressing.kind === "addressed_by_explicit_restart_arguments" &&
+				!explicitlyRestartsSameAntigravityConversation) ||
 			(request.agentId === "antigravity" && !launch.resumesPriorAgentConversation) ||
 			(request.agentId === "codex" &&
 				hasExplicitCodexRemoteConnectionForRestart(request.additionalAgentStartupArgumentsForThisRestart ?? []));
@@ -10271,6 +10288,29 @@ export class TerminalSessionManager implements TerminalSessionService {
 		});
 	}
 
+	// 原生转录基线与增量共用此入口，只更新缓存参考，不重放历史活动或改变回合。
+	recordAntigravityPromptCacheReference(
+		taskId: string,
+		runtimeSessionIncarnationId: string | null,
+		reference: RuntimeLastAgentConversationPromptCacheReferenceObservation,
+	): void {
+		const entry = this.entries.get(taskId);
+		if (
+			!entry ||
+			(entry.summary.runtimeSessionIncarnationId ?? null) !== runtimeSessionIncarnationId ||
+			entry.summary.agentId !== "antigravity" ||
+			entry.summary.agentNativeConversationSessionIdentity?.sourceAgentId !== "antigravity" ||
+			entry.summary.agentNativeConversationSessionIdentity.nativeSessionId !==
+				reference.antigravityNativeResponse?.nativeSessionId
+		)
+			return;
+		const previous = entry.summary.lastAgentConversationPromptCacheReferenceObservation ?? null;
+		const next = selectLatestAntigravityNativePromptCacheReference(previous, reference);
+		if (next === previous) return;
+		const updated = updateSummary(entry, { lastAgentConversationPromptCacheReferenceObservation: next });
+		if (updated.lastAgentConversationPromptCacheReferenceObservation !== previous) this.emitSummary(updated);
+	}
+
 	// 各证据适配器汇入同一活动字段；原生观察器在调用前、这里在落定前分别核对会话身份。
 	recordEffectiveAgentConversationActivity(
 		taskId: string,
@@ -10987,8 +11027,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 								? {
 										submissionId: previous.submissionId,
 										submissionSource: previous.submissionSource,
+										submittedPromptSha256: previous.submittedPromptSha256,
 										submittedPromptTextNormalization: previous.submittedPromptTextNormalization,
 									}
+								: {}),
+							...(input.submittedPromptText &&
+							!(previous && previous.status !== "accepted" && previous.submittedPromptSha256)
+								? { submittedPromptSha256: submittedPromptSha256(input.submittedPromptText) }
 								: {}),
 							status: "accepted",
 							attemptedAtMs:

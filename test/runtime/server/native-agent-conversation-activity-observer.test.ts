@@ -17,6 +17,107 @@ afterEach(async () => {
 	for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 
+it("Antigravity 退出撞上在途读取与冷却时仍补读最终缓存参考", async () => {
+	const { summary } = await transcriptFixture();
+	let current: RuntimeTaskSessionSummary = {
+		...summary,
+		agentId: "antigravity",
+		agentNativeConversationSessionIdentity: {
+			sourceAgentId: "antigravity",
+			nativeSessionId: "11111111-2222-4333-8444-555555555555",
+			transcriptPath: null,
+			observedAt: 1,
+		},
+		turnOwner: "agent",
+		liveness: "live",
+		userTurnKind: null,
+	};
+	const reference = {
+		observedAtMs: Date.now(),
+		evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate" as const,
+		antigravityNativeResponse: {
+			nativeSessionId: "11111111-2222-4333-8444-555555555555",
+			stepIndex: 1,
+			modelId: "gemini-4-neon-high",
+		},
+	};
+	let resolveFirstRead!: (value: NativeAgentConversationActivityReadResult) => void;
+	const firstRead = new Promise<NativeAgentConversationActivityReadResult>((resolve) => {
+		resolveFirstRead = resolve;
+	});
+	const read = vi
+		.fn<NonNullable<Parameters<typeof createNativeAgentConversationActivityObserver>[0]["readNativeActivity"]>>()
+		.mockReturnValueOnce(firstRead)
+		.mockResolvedValue({ events: [], cursor: null, antigravityPromptCacheReferenceObservation: reference });
+	const onCacheReference = vi.fn();
+	const observer = createNativeAgentConversationActivityObserver({
+		readNativeActivity: read,
+		onAccepted: vi.fn(),
+		onAntigravityPromptCacheReference: onCacheReference,
+	});
+	const observe = () => observer.observeTaskSessionSummary("workspace", current, () => current);
+	try {
+		const inFlight = observe();
+		await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+		current = { ...current, turnOwner: "user", liveness: "exited", userTurnKind: "review" };
+		void observe();
+		resolveFirstRead({ events: [], cursor: null });
+		await inFlight;
+		await vi.waitFor(() => expect(onCacheReference).toHaveBeenCalledWith(expect.anything(), reference));
+		expect(read).toHaveBeenCalledTimes(2);
+	} finally {
+		observer.dispose();
+	}
+});
+
+it("Antigravity 退出补读在排队的输入核验过期后仍独立派发", async () => {
+	const { summary } = await transcriptFixture();
+	const subject: RuntimeTaskSessionSummary = {
+		...summary,
+		agentId: "antigravity",
+		agentNativeConversationSessionIdentity: {
+			sourceAgentId: "antigravity",
+			nativeSessionId: "11111111-2222-4333-8444-555555555555",
+			transcriptPath: null,
+			observedAt: 1,
+		},
+		turnOwner: "agent",
+		liveness: "live",
+		userTurnKind: null,
+	};
+	const blocker = { ...subject, taskId: "occupied-reader-slot" };
+	let current = subject;
+	let nowMs = 10_000;
+	let release!: (value: NativeAgentConversationActivityReadResult) => void;
+	const holdingRead = new Promise<NativeAgentConversationActivityReadResult>((resolve) => {
+		release = resolve;
+	});
+	const read = vi
+		.fn<NonNullable<Parameters<typeof createNativeAgentConversationActivityObserver>[0]["readNativeActivity"]>>()
+		.mockReturnValueOnce(holdingRead)
+		.mockResolvedValue({ events: [], cursor: null });
+	const observer = createNativeAgentConversationActivityObserver({
+		readNativeActivity: read,
+		onAccepted: vi.fn(),
+		nowMs: () => nowMs,
+		maxConcurrentReads: 1,
+	});
+	try {
+		const inFlight = observer.observeTaskSessionSummary("workspace", blocker, () => blocker);
+		await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+		observer.wakeForPotentialUserPromptSubmission("workspace", current, () => current);
+		current = { ...current, turnOwner: "user", liveness: "exited", userTurnKind: "review" };
+		void observer.observeTaskSessionSummary("workspace", current, () => current);
+		nowMs += 6000;
+		release({ events: [], cursor: null });
+		await inFlight;
+		await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+		expect(read.mock.calls[1]?.[0].summary).toBe(current);
+	} finally {
+		observer.dispose();
+	}
+});
+
 describe("Codex 转录缺失与轮换后的自动补证恢复", { timeout: 60_000 }, () => {
 	const observers: ReturnType<typeof createNativeAgentConversationActivityObserver>[] = [];
 	afterEach(() => {

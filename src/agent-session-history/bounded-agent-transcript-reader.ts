@@ -35,6 +35,54 @@ export function splitCompleteJsonLines(buffer: Buffer, boundary: "file_start" | 
 	return text.split(/\r?\n/u).filter(Boolean);
 }
 
+export interface TranscriptJsonLineByteRange {
+	startByteOffset: number;
+	endByteOffsetExclusive: number;
+}
+
+// 以固定块读取连续后缀。块内的完整行直接解码，跨块的行返回范围，供调用方按需流式解析。
+export async function* readCompleteJsonLinesBackwards(
+	filePath: string,
+	fileSize: number,
+	options: { maximumBytesToRead: number; signal?: AbortSignal },
+): AsyncGenerator<string | TranscriptJsonLineByteRange> {
+	const blockSize = 256 * 1024;
+	const firstByteOffset = Math.max(0, fileSize - options.maximumBytesToRead);
+	const fileHandle = await open(filePath, "r");
+	try {
+		const boundary = Buffer.alloc(1);
+		const startsAtLineBoundary =
+			firstByteOffset === 0 ||
+			((await fileHandle.read(boundary, 0, 1, firstByteOffset - 1)).bytesRead === 1 && boundary[0] === 0x0a);
+		let blockEnd = fileSize;
+		let lineEnd: number | undefined;
+		while (blockEnd > firstByteOffset && !options.signal?.aborted) {
+			const blockStart = Math.max(firstByteOffset, blockEnd - blockSize);
+			const expectedByteCount = blockEnd - blockStart;
+			const buffer = Buffer.allocUnsafe(expectedByteCount);
+			const { bytesRead } = await fileHandle.read(buffer, 0, expectedByteCount, blockStart);
+			if (bytesRead !== expectedByteCount) return;
+			let scanEnd = bytesRead;
+			while (scanEnd > 0 && !options.signal?.aborted) {
+				const separator = buffer.lastIndexOf(0x0a, scanEnd - 1);
+				if (separator < 0) break;
+				const lineStart = blockStart + separator + 1;
+				if (lineEnd !== undefined && lineStart < lineEnd)
+					yield lineEnd <= blockEnd
+						? buffer.toString("utf8", separator + 1, lineEnd - blockStart)
+						: { startByteOffset: lineStart, endByteOffsetExclusive: lineEnd };
+				lineEnd = lineStart - 1;
+				scanEnd = separator;
+			}
+			blockEnd = blockStart;
+		}
+		if (startsAtLineBoundary && !options.signal?.aborted && lineEnd !== undefined && lineEnd > firstByteOffset)
+			yield { startByteOffset: firstByteOffset, endByteOffsetExclusive: lineEnd };
+	} finally {
+		await fileHandle.close();
+	}
+}
+
 // 在 maximumBytesToRead 预算内读出尽可能有用的完整 JSON 行。
 // transcriptWasTruncated 如实上报「中间有一段没读」，调用方据此决定要不要降级结论——**绝不要**把它
 // 当成「文件很小、读全了」而静默采信部分数据。
@@ -47,8 +95,12 @@ export async function readBoundedJsonLines(
 ): Promise<{
 	lines: string[];
 	transcriptWasTruncated: boolean;
+	// Antigravity 的实时游标只从完整换行处续读。截断时，缓存证据只取连续尾窗。
+	contiguousTailLineCount?: number;
+	nextCompleteLineByteOffset?: number | null;
 }> {
 	const isCodex = sourceAgentId === "codex" || filePath.endsWith(".jsonl.zst");
+	const isAntigravity = sourceAgentId === "antigravity";
 	const fileHandle = isCodex
 		? nativeSessionId
 			? await openCodexTranscriptHistoryReadSource(filePath, nativeSessionId)
@@ -61,11 +113,14 @@ export async function readBoundedJsonLines(
 		if (boundedMaximumBytesToRead >= fileSize) {
 			const buffer = Buffer.allocUnsafe(fileSize);
 			const { bytesRead } = await fileHandle.read(buffer, 0, fileSize, 0);
+			const bytes = buffer.subarray(0, bytesRead);
 			return {
-				lines: isCodex
-					? splitCompleteJsonLines(buffer.subarray(0, bytesRead), "file_start")
-					: buffer.subarray(0, bytesRead).toString("utf8").split(/\r?\n/u).filter(Boolean),
-				transcriptWasTruncated: isCodex && bytesRead > 0 && buffer[bytesRead - 1] !== 10,
+				lines:
+					isCodex || isAntigravity
+						? splitCompleteJsonLines(bytes, "file_start")
+						: bytes.toString("utf8").split(/\r?\n/u).filter(Boolean),
+				transcriptWasTruncated: (isCodex || isAntigravity) && bytesRead > 0 && buffer[bytesRead - 1] !== 10,
+				...(isAntigravity ? { nextCompleteLineByteOffset: bytes.lastIndexOf(0x0a) + 1 } : {}),
 			};
 		}
 
@@ -77,15 +132,25 @@ export async function readBoundedJsonLines(
 			fileHandle.read(headBuffer, 0, headByteCount, 0),
 			fileHandle.read(tailBuffer, 0, tailByteCount, fileSize - tailByteCount),
 		]);
-		const lines = [
-			...splitCompleteJsonLines(headBuffer.subarray(0, headBytesRead), "file_start"),
-			...splitCompleteJsonLines(tailBuffer.subarray(0, tailBytesRead), "file_end"),
-		];
+		const tailBytes = tailBuffer.subarray(0, tailBytesRead);
+		const tailLines = splitCompleteJsonLines(tailBytes, isAntigravity ? "file_middle" : "file_end");
+		const lines = [...splitCompleteJsonLines(headBuffer.subarray(0, headBytesRead), "file_start"), ...tailLines];
 		if (isCodex && parseTranscriptJsonRecord(lines[0] ?? "")?.type !== "session_meta") {
 			const metadata = await readCodexTranscriptSessionMetadata(fileHandle);
 			lines.unshift(JSON.stringify(metadata.record));
 		}
-		return { lines, transcriptWasTruncated: true };
+		const lastTailNewline = tailBytes.lastIndexOf(0x0a);
+		return {
+			lines,
+			transcriptWasTruncated: true,
+			...(isAntigravity
+				? {
+						contiguousTailLineCount: tailLines.length,
+						nextCompleteLineByteOffset:
+							lastTailNewline < 0 ? null : fileSize - tailByteCount + lastTailNewline + 1,
+					}
+				: {}),
+		};
 	} finally {
 		await fileHandle.close();
 	}

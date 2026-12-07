@@ -17,6 +17,14 @@ export const peerKanbanInstanceReachabilitySchema = z.discriminatedUnion("status
 ]);
 export type PeerKanbanInstanceReachability = z.infer<typeof peerKanbanInstanceReachabilitySchema>;
 
+export const peerKanbanInstanceOwningAdvertisedAccessSchema = z.object({
+	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
+	acceptsNewTasksFromPeerInstances: z.boolean(),
+	releasesTasksToPeerInstances: z.boolean().default(false),
+	peerProtocolVersionCompatible: z.boolean().default(true),
+});
+export type PeerKanbanInstanceOwningAdvertisedAccess = z.infer<typeof peerKanbanInstanceOwningAdvertisedAccessSchema>;
+
 export const peerKanbanInstanceProjectCatalogSchema = z.object({
 	peer: pairedPeerKanbanInstanceSummarySchema,
 	reachability: peerKanbanInstanceReachabilitySchema,
@@ -26,15 +34,7 @@ export const peerKanbanInstanceProjectCatalogSchema = z.object({
 	projectsAreFromLastSuccessfulRead: z.boolean(),
 	// 这次读取时所属实例在握手里报的档位、「接收新任务」开关与协议号是否一致；握手没成功（或对端读不到）时为 null。
 	// 协议号不一致时只能读目录：界面据此不让在它的项目里建卡，而不是等提交时才报错。
-	owningInstanceAdvertisedAccess: z
-		.object({
-			grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
-			acceptsNewTasksFromPeerInstances: z.boolean(),
-			releasesTasksToPeerInstances: z.boolean().default(false),
-			peerProtocolVersionCompatible: z.boolean().default(true),
-		})
-		.nullable()
-		.default(null),
+	owningInstanceAdvertisedAccess: peerKanbanInstanceOwningAdvertisedAccessSchema.nullable().default(null),
 	projects: z.array(runtimeProjectSummarySchema),
 });
 export type PeerKanbanInstanceProjectCatalog = z.infer<typeof peerKanbanInstanceProjectCatalogSchema>;

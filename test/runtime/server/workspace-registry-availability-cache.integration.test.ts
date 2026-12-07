@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -6,8 +6,10 @@ import {
 	type AcpTaskConnection,
 } from "../../../src/acp-client-session/acp-client-connection-runtime";
 import { AcpTaskSessionService } from "../../../src/acp-client-session/acp-task-session-service";
-import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
+import { buildAntigravityNativeTranscriptPath } from "../../../src/agent-session-history/antigravity-native-transcript";
+import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import * as agentSessionResponseGenerationStopObserver from "../../../src/server/agent-session-response-generation-stop-observer";
+import { createPersistedTaskSessionFactsCacheForUnloadedProjects } from "../../../src/server/persisted-task-session-facts-cache-for-unloaded-projects";
 import { createRuntimeStateHub, type RuntimeStateHub } from "../../../src/server/runtime-state-hub";
 import { createWorkspaceRegistry } from "../../../src/server/workspace-registry";
 import * as workspaceState from "../../../src/state/workspace-state";
@@ -15,6 +17,119 @@ import { loadWorkspaceContext, loadWorkspaceState } from "../../../src/state/wor
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 describe("workspace registry runtime project availability cache", () => {
+	it("项目未加载时，跨项目读取从原生转录补齐存量 Neon 缓存参考", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const project = fixture.createNonBareRepository({ repositoryDirectoryName: "unloaded-neon-project" });
+		const home = fixture.isolatedHomeDirectoryPath;
+		const previousHome = process.env.HOME;
+		process.env.HOME = home;
+		try {
+			const initial = await loadWorkspaceState(project.repositoryPath);
+			const { workspaceId } = await loadWorkspaceContext(project.repositoryPath);
+			const nativeSessionId = "11111111-2222-4333-8444-555555555555";
+			const transcriptPath = buildAntigravityNativeTranscriptPath(home, nativeSessionId);
+			if (!transcriptPath) throw new Error("expected canonical Antigravity transcript path");
+			await mkdir(join(transcriptPath, ".."), { recursive: true });
+			const observedAtMs = Date.now() - 1000;
+			await writeFile(
+				transcriptPath,
+				`${JSON.stringify({
+					step_index: 1,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					model: "gemini-4-neon-xhigh",
+					created_at: new Date(observedAtMs).toISOString(),
+				})}\n`,
+			);
+			const summary: RuntimeTaskSessionSummary = {
+				taskId: "old-neon",
+				agentId: "antigravity",
+				state: "awaiting_review",
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "review",
+				workspacePath: project.repositoryPath,
+				pid: null,
+				startedAt: observedAtMs - 3 * 60 * 60_000 - 1000,
+				updatedAt: observedAtMs - 3 * 60 * 60_000,
+				lastOutputAt: observedAtMs - 3 * 60 * 60_000,
+				reviewReason: null,
+				exitCode: 0,
+				lastHookAt: null,
+				latestHookActivity: null,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId,
+					transcriptPath,
+					observedAt: observedAtMs,
+				},
+			};
+			await workspaceState.savePersistedWorkspaceSessionsById(
+				workspaceId,
+				{ [summary.taskId]: summary },
+				initial.revision,
+			);
+			let nowMs = Date.now();
+			const cache = createPersistedTaskSessionFactsCacheForUnloadedProjects(() => nowMs);
+			const card: RuntimeBoardCard = {
+				id: summary.taskId,
+				title: "Neon",
+				prompt: "",
+				baseRef: "main",
+				startInPlanMode: false,
+				createdAt: summary.updatedAt,
+				updatedAt: summary.updatedAt,
+			};
+			expect(
+				(await cache.loadTaskSessionFactsByTaskId(workspaceId)).get(summary.taskId)
+					?.lastAgentConversationPromptCacheReferenceObservation,
+			).toBeNull();
+			const shelvedCard = { ...card, taskShelvingState: { isShelved: true, lastChangedAt: nowMs } };
+			expect(
+				(await cache.loadTaskSessionFactsByTaskId(workspaceId, { cacheWarmCards: [shelvedCard] })).get(
+					summary.taskId,
+				)?.lastAgentConversationPromptCacheReferenceObservation,
+			).toBeNull();
+			for (const requireCompleteRead of [false, true]) {
+				const facts = (
+					await cache.loadTaskSessionFactsByTaskId(workspaceId, { requireCompleteRead, cacheWarmCards: [card] })
+				).get(summary.taskId);
+				expect(facts?.lastAgentConversationPromptCacheReferenceObservation).toMatchObject({
+					observedAtMs,
+					antigravityNativeResponse: { modelId: "gemini-4-neon-xhigh", nativeSessionId },
+				});
+			}
+			await appendFile(
+				transcriptPath,
+				`${JSON.stringify({
+					step_index: 2,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					model: "gemini-4-argon-high",
+					created_at: new Date(observedAtMs).toISOString(),
+				})}\n`,
+			);
+			expect(
+				(await cache.loadTaskSessionFactsByTaskId(workspaceId, { cacheWarmCards: [card] })).get(summary.taskId)
+					?.lastAgentConversationPromptCacheReferenceObservation?.antigravityNativeResponse?.modelId,
+			).toBe("gemini-4-neon-xhigh");
+			nowMs += 15_000;
+			for (const requireCompleteRead of [false, true]) {
+				const facts = (
+					await cache.loadTaskSessionFactsByTaskId(workspaceId, { requireCompleteRead, cacheWarmCards: [card] })
+				).get(summary.taskId);
+				expect(
+					facts?.lastAgentConversationPromptCacheReferenceObservation?.antigravityNativeResponse?.modelId,
+				).toBe("gemini-4-argon-high");
+			}
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+		}
+	});
+
 	it("切换项目只等待目标核验，其他项目在后台补证并广播", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const first = fixture.createNonBareRepository({ repositoryDirectoryName: "target-project" }).repositoryPath;

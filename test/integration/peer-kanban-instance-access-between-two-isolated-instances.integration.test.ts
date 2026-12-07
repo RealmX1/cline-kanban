@@ -8,6 +8,12 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import {
+	decodePeerKanbanInstancePairingCode,
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
+} from "../../src/core/peer-kanban-instance-access-contract";
+import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../../src/core/peer-kanban-instance-state-stream-contract";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../utilities/load-sensitive-wall-clock-two-tier-deadline";
 import {
@@ -278,7 +284,7 @@ describe(
 		}),
 	},
 	() => {
-		it("配对后经本机转发读写所属实例的任务；同名项目不串线；降档与撤权立即生效；所属实例离线不影响本机", async () => {
+		it("配对后经本机转发读写所属实例的任务；同名项目不串线；降档与撤权立即生效；所属实例离线不影响本机", async (testContext) => {
 			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
 
 			const createLocalTask = async (instance: IsolatedInstance, title: string) => {
@@ -510,6 +516,125 @@ describe(
 			const refusedWebCreate = await createFromWebUi("web-ui-integration-key-2");
 			expect(refusedWebCreate).toMatchObject({ ok: false, owningInstanceDoesNotAcceptNewTasks: true });
 
+			// ── 对端状态流 /api/peer-state/ws 端到端实时推送：直连对端入口验 hello/snapshot/delta + 撤权断流 ──
+			const qualifiedWorkspaceId = `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
+			const directPeerStreamFrames: Array<Record<string, unknown>> = [];
+			let directPeerStreamClosed = false;
+			const { accessToken: pairedAccessToken } = decodePeerKanbanInstancePairingCode(
+				String(issued.json.pairingCode),
+			);
+			const directPeerStreamSocket = new WebSocket(
+				`ws://127.0.0.1:${ingressPort}${PEER_KANBAN_INSTANCE_STATE_STREAM_PATH}`,
+				{
+					headers: {
+						authorization: `Bearer ${pairedAccessToken}`,
+						[PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME]: String(
+							PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+						),
+					},
+				},
+			);
+			directPeerStreamSocket.on("error", () => undefined);
+			directPeerStreamSocket.on("close", () => {
+				directPeerStreamClosed = true;
+			});
+			streamClients.push(directPeerStreamSocket);
+			directPeerStreamSocket.on("open", () => {
+				directPeerStreamSocket.send(
+					JSON.stringify({ type: "subscribe_workspaces", workspaceIds: [SHARED_PROJECT_DIRECTORY_NAME] }),
+				);
+			});
+			directPeerStreamSocket.on("message", (raw) => {
+				try {
+					directPeerStreamFrames.push(JSON.parse(String(raw)) as Record<string, unknown>);
+				} catch {
+					// 忽略非 JSON 帧。
+				}
+			});
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "所属实例 /api/peer-state/ws 下发 hello、projects 与 workspace_snapshot",
+					softDeadlineMsExpectedOnUncontendedHost: 5_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 20_000,
+				},
+				() =>
+					directPeerStreamFrames.some((frame) => frame.type === "peer_stream_hello") &&
+					directPeerStreamFrames.some((frame) => frame.type === "peer_projects_updated") &&
+					directPeerStreamFrames.some((frame) => frame.type === "peer_workspace_snapshot"),
+			);
+			const directSnapshotFrame = directPeerStreamFrames.find(
+				(frame) => frame.type === "peer_workspace_snapshot",
+			) as { workspaceState: { sessions: Record<string, unknown> } };
+			expect(Object.keys(directSnapshotFrame.workspaceState.sessions).some((id) => id.startsWith("__"))).toBe(false);
+
+			const receivedStreamMessages: Array<Record<string, unknown>> = [];
+			const accessorStreamSocket = new WebSocket(
+				`ws://127.0.0.1:${accessor.runtimePort}/api/runtime/ws?stateProtocolVersion=2&workspaceId=${encodeURIComponent(qualifiedWorkspaceId)}`,
+			);
+			accessorStreamSocket.on("error", () => undefined);
+			streamClients.push(accessorStreamSocket);
+			accessorStreamSocket.on("message", (raw) => {
+				try {
+					receivedStreamMessages.push(JSON.parse(String(raw)) as Record<string, unknown>);
+				} catch {
+					// 忽略非 JSON 帧。
+				}
+			});
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "来访实例浏览器经 /api/peer-state/ws 收到远端项目首帧快照",
+					softDeadlineMsExpectedOnUncontendedHost: 8_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 30_000,
+				},
+				() =>
+					receivedStreamMessages.some((message) => {
+						const snapshotState =
+							message.type === "snapshot"
+								? (message.workspaceState as { board?: unknown } | null)
+								: message.type === "state_snapshot_v2"
+									? ((message.snapshot as { workspaceState?: { board?: unknown } | null } | undefined)
+											?.workspaceState ?? null)
+									: null;
+						return snapshotState?.board != null;
+					}),
+			);
+
+			// 在所属实例修改任务标题，验证所属侧 /api/peer-state/ws 发出真实 peer_workspace_delta，且来访浏览器实时收到。
+			await owning.cli(
+				"task",
+				"update",
+				"--project-path",
+				owning.repositoryPath,
+				"--task-id",
+				owningTaskId,
+				"--title",
+				"状态流实时推送标题",
+			);
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "所属实例 /api/peer-state/ws 发出 peer_workspace_delta 且来访浏览器收到新标题",
+					softDeadlineMsExpectedOnUncontendedHost: 5_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 25_000,
+				},
+				() =>
+					directPeerStreamFrames.some(
+						(frame) =>
+							frame.type === "peer_workspace_delta" && JSON.stringify(frame).includes("状态流实时推送标题"),
+					) &&
+					receivedStreamMessages.some(
+						(message) =>
+							(message.type === "workspace_state_updated" ||
+								message.type === "state_delta_v2" ||
+								message.type === "snapshot" ||
+								message.type === "state_snapshot_v2") &&
+							JSON.stringify(message).includes("状态流实时推送标题"),
+					),
+			);
+			accessorStreamSocket.close();
+
 			// ── 目录、撤权、离线 ─────────────────────────────────────────────────────────
 			type Catalog = {
 				instances: Array<{
@@ -523,6 +648,16 @@ describe(
 			expect(catalogWhileReachable.instances[0]?.projects).toHaveLength(1);
 
 			await owning.cli("instance", "grant", "revoke", "--grant-id", grantId);
+			// 撤权后活跃的 /api/peer-state/ws 连接必须被所属实例主动断开。
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "撤权后所属实例主动断开 /api/peer-state/ws",
+					softDeadlineMsExpectedOnUncontendedHost: 4_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 15_000,
+				},
+				() => directPeerStreamClosed,
+			);
 			// 撤权之后本机第一次碰到所属实例走的是目录读取（不经 tRPC 转发）：同样要删掉看板缓存。
 			const catalogAfterRevoke = (await accessor.cli("instance", "projects")).json as unknown as Catalog;
 			expect(catalogAfterRevoke.instances[0]?.reachability.status).toBe("access_denied");

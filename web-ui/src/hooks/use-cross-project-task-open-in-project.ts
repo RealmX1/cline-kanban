@@ -102,6 +102,7 @@ export function useCrossProjectTaskOpenInProject({
 	onOrdinaryTaskOpenRequested,
 	floatingFormWindowHost,
 	isTaskCardShownOnlyAsMovedOutToPeerInstance,
+	canPrewarmTerminalForProject,
 }: {
 	board: BoardData;
 	currentProjectId: string | null;
@@ -119,6 +120,8 @@ export function useCrossProjectTaskOpenInProject({
 	floatingFormWindowHost?: NonModalFloatingFormWindowHost | null;
 	// 只以「已迁出」出现的来源卡（由接续卡推断、卡上还没写 released）：从任何入口打开都是只读详情。
 	isTaskCardShownOnlyAsMovedOutToPeerInstance?: (workspaceId: string, card: BoardCard) => boolean;
+	// 判断是否允许对目标项目预热终端 WS（远端项目仅在线且具备 act_as_user 权限时允许预热）。
+	canPrewarmTerminalForProject?: (repoId: string) => boolean;
 }): {
 	pendingCrossProjectTaskOpen: PendingCrossProjectTaskOpen | null;
 	handleOpenTaskInProject: OpenTaskInProject;
@@ -142,6 +145,8 @@ export function useCrossProjectTaskOpenInProject({
 } {
 	const isTaskCardShownOnlyAsMovedOutToPeerInstanceRef = useRef(isTaskCardShownOnlyAsMovedOutToPeerInstance);
 	isTaskCardShownOnlyAsMovedOutToPeerInstanceRef.current = isTaskCardShownOnlyAsMovedOutToPeerInstance;
+	const canPrewarmTerminalForProjectRef = useRef(canPrewarmTerminalForProject);
+	canPrewarmTerminalForProjectRef.current = canPrewarmTerminalForProject;
 	const opensBacklogTaskEditorInWorkspace = (workspaceId: string, columnId: string, card: BoardCard) =>
 		isBacklogTaskCardOpenedInEditor(columnId, card) &&
 		!isTaskCardShownOnlyAsMovedOutToPeerInstanceRef.current?.(workspaceId, card);
@@ -501,8 +506,11 @@ export function useCrossProjectTaskOpenInProject({
 
 	useEffect(() => {
 		if (!pendingCrossProjectTaskOpen) return;
-		let isTerminalPrewarmReadCancelledByTaskNavigation = false;
 		const { repoId, taskId } = pendingCrossProjectTaskOpen;
+		if (canPrewarmTerminalForProjectRef.current && !canPrewarmTerminalForProjectRef.current(repoId)) {
+			return;
+		}
+		let isTerminalPrewarmReadCancelledByTaskNavigation = false;
 		const expectedCreatedAt = pendingCrossProjectTaskOpen.expectedTaskIncarnationCreatedAtEpochMs;
 		void (
 			expectedCreatedAt === undefined

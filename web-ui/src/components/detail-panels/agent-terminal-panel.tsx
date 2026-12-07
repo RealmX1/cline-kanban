@@ -99,12 +99,14 @@ interface AgentTerminalSessionControls {
 	openTerminalSearch: () => void;
 	scrollTerminalToLatest: () => void;
 	focusTerminalInputAfterShortcutInsertion: () => boolean;
+	retryConnection?: () => void;
 }
 
 export interface AgentTerminalPanelProps {
 	taskId: string;
 	workspaceId: string | null;
 	terminalEnabled?: boolean;
+	disableTerminalInput?: boolean;
 	summary: RuntimeTaskSessionSummary | null;
 	onSummary?: (summary: RuntimeTaskSessionSummary) => void;
 	onCommit?: () => void;
@@ -823,6 +825,7 @@ function AgentTerminalPanelLayout({
 	terminalBackgroundColor = "var(--color-surface-1)",
 	cursorColor: _cursorColor = "var(--color-text-primary)",
 	isVisible = true,
+	disableTerminalInput = false,
 	isMouseWheelScrollInteractionEnabled = true,
 	onConnectionReady: _onConnectionReady,
 	agentCommand,
@@ -856,6 +859,7 @@ function AgentTerminalPanelLayout({
 		resyncTerminalView,
 		scrollTerminalToLatest,
 		focusTerminalInputAfterShortcutInsertion,
+		retryConnection,
 		stopTerminal,
 		isScrolledAwayFromLatest,
 	} = sessionControls;
@@ -1469,7 +1473,7 @@ function AgentTerminalPanelLayout({
 						summary?.runtimeSessionIncarnationId ?? summary?.startedAt ?? null,
 						isTranscriptReaderOpen,
 					])}
-					isTerminalKeyInputInteractive={isVisible}
+					isTerminalKeyInputInteractive={isVisible && !disableTerminalInput}
 					onScrollByMouseWheelLines={scrollByMouseWheelLines}
 					scrollInteractionIdentity={scrollInteractionIdentity}
 				/>
@@ -1482,9 +1486,14 @@ function AgentTerminalPanelLayout({
 			{lastError ? (
 				<div
 					role="alert"
-					className="flex gap-2 rounded-none border-t border-status-red/30 bg-status-red/10 p-3 text-[13px] text-status-red"
+					className="flex flex-wrap items-center justify-between gap-2 rounded-none border-t border-status-red/30 bg-status-red/10 p-3 text-[13px] text-status-red"
 				>
-					{lastError}
+					<span className="min-w-0 flex-1">{lastError}</span>
+					{retryConnection ? (
+						<Button size="sm" variant="default" onClick={retryConnection}>
+							重试连接
+						</Button>
+					) : null}
 				</div>
 			) : null}
 		</div>
@@ -1498,6 +1507,7 @@ export function AgentTerminalPanel(props: AgentTerminalPanelProps): ReactElement
 		taskId: props.taskId,
 		workspaceId: props.workspaceId,
 		enabled: props.terminalEnabled ?? true,
+		disableTerminalInput: props.disableTerminalInput ?? false,
 		onSummary: props.onSummary,
 		onConnectionReady: props.onConnectionReady,
 		autoFocus: props.autoFocus,

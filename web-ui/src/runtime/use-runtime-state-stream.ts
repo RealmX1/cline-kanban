@@ -15,6 +15,7 @@ import {
 	KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE,
 } from "@/runtime/kanban-runtime-hot-restart-websocket-close";
 import { reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime } from "@/runtime/kanban-web-ui-page-load-request-origin-nonce-store";
+import { notifyPeerKanbanInstanceRecovered } from "@/runtime/peer-kanban-instance-recovery-events";
 import { notifyPromptLibraryInvalidated } from "@/runtime/prompt-library-invalidation-events";
 import {
 	MAX_SNAPSHOT_RECOVERY_ATTEMPTS,
@@ -155,12 +156,16 @@ function pruneNotificationLogToWorkspaces(
 function getRuntimeStreamUrl(
 	workspaceId: string | null,
 	workspaceMetadataProbeScope: RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient,
+	options: { forceRecheckPeerAvailability?: boolean } = {},
 ): string {
 	const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
 	const url = new URL(`${protocol}//${window.location.host}/api/runtime/ws`);
 	url.searchParams.set("stateProtocolVersion", "2");
 	if (workspaceId) {
 		url.searchParams.set("workspaceId", workspaceId);
+	}
+	if (options.forceRecheckPeerAvailability) {
+		url.searchParams.set("forceRecheck", "1");
 	}
 	url.searchParams.set(
 		RUNTIME_WORKSPACE_METADATA_PROBE_SCOPE_URL_SEARCH_PARAM,
@@ -352,6 +357,16 @@ function runtimeStateStreamReducer(
 		};
 	}
 	if (action.type === "snapshot") {
+		const targetProjectInSnapshot =
+			action.payload.projects.find((project) => project.id === action.payload.currentProjectId) ?? null;
+		const shouldPreserveHydratedPeerWorkspaceOnTransientOfflineSnapshot =
+			action.payload.workspaceState === null &&
+			state.workspaceState !== null &&
+			action.payload.currentProjectId !== null &&
+			state.currentProjectId === action.payload.currentProjectId &&
+			targetProjectInSnapshot?.owningPeerKanbanInstance !== undefined &&
+			targetProjectInSnapshot.availability.status === "unavailable" &&
+			targetProjectInSnapshot.availability.reason === "owning_peer_kanban_instance_unreachable";
 		const nextWorkspaceState = action.payload.workspaceState
 			? {
 					...action.payload.workspaceState,
@@ -362,7 +377,9 @@ function runtimeStateStreamReducer(
 								Object.values(action.payload.workspaceState.sessions ?? {}),
 							),
 				}
-			: null;
+			: shouldPreserveHydratedPeerWorkspaceOnTransientOfflineSnapshot
+				? state.workspaceState
+				: null;
 		return {
 			requestedWorkspaceId: state.requestedWorkspaceId,
 			currentProjectId: action.payload.currentProjectId,
@@ -542,10 +559,80 @@ export function useRuntimeStateStream(
 	// WS 回调经此 ref 读最新 applier，避免把回调身份编进连接 effect 的依赖（那会每次渲染都重连）。
 	const onTaskSessionSummariesRef = useRef<StreamedTaskSessionSummariesApplier | undefined>(undefined);
 	onTaskSessionSummariesRef.current = onTaskSessionSummaries;
+	const activeSocketRef = useRef<WebSocket | null>(null);
+	const currentProjectIdRef = useRef<string | null>(requestedWorkspaceId);
+	currentProjectIdRef.current = state.currentProjectId;
+	const initialSnapshotRecoveryFailedRef = useRef(false);
+	initialSnapshotRecoveryFailedRef.current = state.initialSnapshotRecoveryFailed;
+	const forceRecheckOnNextConnectRef = useRef(false);
+	const previousPeerAccessByInstanceIdRef = useRef(
+		new Map<string, { reachabilityStatus: string; grantedPermissionLevel: string | null }>(),
+	);
+	const observePeerAccessTransitions = useCallback((projects: readonly RuntimeProjectSummary[]) => {
+		const seenThisFrame = new Map<string, { reachabilityStatus: string; grantedPermissionLevel: string | null }>();
+		for (const project of projects) {
+			const owner = project.owningPeerKanbanInstance;
+			if (!owner || seenThisFrame.has(owner.persistentKanbanInstanceId)) continue;
+			seenThisFrame.set(owner.persistentKanbanInstanceId, {
+				reachabilityStatus: owner.reachabilityStatus,
+				grantedPermissionLevel: owner.grantedPermissionLevel ?? null,
+			});
+		}
+		for (const [peerId, next] of seenThisFrame) {
+			const previous = previousPeerAccessByInstanceIdRef.current.get(peerId);
+			if (previous) {
+				const becameTerminalPermitted =
+					previous.grantedPermissionLevel !== "act_as_user" && next.grantedPermissionLevel === "act_as_user";
+				const becameReachable =
+					previous.reachabilityStatus !== "reachable" && next.reachabilityStatus === "reachable";
+				// 同一帧同时发生恢复在线与权限升档时只派发一次（terminal_permission_granted 语义更强），
+				// 避免终端在同一 tick 内被连续触发两次重连。
+				if (becameTerminalPermitted) {
+					notifyPeerKanbanInstanceRecovered({
+						persistentKanbanInstanceId: peerId,
+						kind: "terminal_permission_granted",
+					});
+				} else if (becameReachable) {
+					notifyPeerKanbanInstanceRecovered({
+						persistentKanbanInstanceId: peerId,
+						kind: "reachable",
+					});
+				}
+			}
+			previousPeerAccessByInstanceIdRef.current.set(peerId, next);
+		}
+		for (const trackedPeerId of [...previousPeerAccessByInstanceIdRef.current.keys()]) {
+			if (!seenThisFrame.has(trackedPeerId)) {
+				previousPeerAccessByInstanceIdRef.current.delete(trackedPeerId);
+			}
+		}
+	}, []);
 	const [runtimeStreamConnectionGeneration, setRuntimeStreamConnectionGeneration] = useState(0);
 	const recheckProjectAvailability = useCallback(() => {
+		const currentId = currentProjectIdRef.current ?? requestedWorkspaceId;
+		const isPeerProject = typeof currentId === "string" && currentId.includes("~");
+		const openSocket = activeSocketRef.current;
+		if (
+			isPeerProject &&
+			!initialSnapshotRecoveryFailedRef.current &&
+			openSocket &&
+			openSocket.readyState === WebSocket.OPEN
+		) {
+			try {
+				openSocket.send(
+					JSON.stringify({
+						type: "recheck_peer_project_availability",
+						workspaceId: currentId,
+					} satisfies RuntimeStateStreamClientMessage),
+				);
+				return;
+			} catch {
+				// 发送失败时回退到重连。
+			}
+		}
+		forceRecheckOnNextConnectRef.current = true;
 		setRuntimeStreamConnectionGeneration((currentGeneration) => currentGeneration + 1);
-	}, []);
+	}, [requestedWorkspaceId]);
 	useEffect(() => {
 		let cancelled = false;
 		let socket: WebSocket | null = null;
@@ -626,6 +713,9 @@ export function useRuntimeStateStream(
 			detachTaskVisualizationStreamSender?.();
 			detachTaskVisualizationStreamSender = null;
 			if (socket) {
+				if (activeSocketRef.current === socket) {
+					activeSocketRef.current = null;
+				}
 				socket.onopen = null;
 				socket.onmessage = null;
 				socket.onerror = null;
@@ -666,7 +756,14 @@ export function useRuntimeStateStream(
 				const workspaceMetadataProbeScope = resolveWorkspaceMetadataProbeScopeOfThisBrowserTabForWorkspace(
 					requestedWorkspaceForConnection,
 				);
-				socket = new WebSocket(getRuntimeStreamUrl(requestedWorkspaceForConnection, workspaceMetadataProbeScope));
+				const forceRecheckPeerAvailability = forceRecheckOnNextConnectRef.current;
+				forceRecheckOnNextConnectRef.current = false;
+				socket = new WebSocket(
+					getRuntimeStreamUrl(requestedWorkspaceForConnection, workspaceMetadataProbeScope, {
+						forceRecheckPeerAvailability,
+					}),
+				);
+				activeSocketRef.current = socket;
 				workspaceMetadataProbeScopeJsonDeclaredOnSocket = JSON.stringify(workspaceMetadataProbeScope);
 			} catch (error) {
 				updateRuntimeSystemStatusStreamConnectionState(hasOpenedRuntimeStream ? "reconnecting" : "connecting");
@@ -749,6 +846,7 @@ export function useRuntimeStateStream(
 					}
 					if (payload.type === "snapshot") {
 						interruptedInitialSnapshotAttempts = 0;
+						observePeerAccessTransitions(payload.projects);
 						observeDailyWorkProgressStatisticsUpdated(true);
 						detachTaskVisualizationStreamSender?.();
 						detachTaskVisualizationStreamSender = attachTaskVisualizationRuntimeStreamSender(
@@ -778,6 +876,7 @@ export function useRuntimeStateStream(
 						return;
 					}
 					if (payload.type === "projects_updated") {
+						observePeerAccessTransitions(payload.projects);
 						const previousWorkspaceId = activeWorkspaceId;
 						const nextProjectId = resolveProjectIdAfterProjectsUpdate(activeWorkspaceId, payload);
 						switchActiveWorkspaceIdAndResetTaskResourceUsageSnapshotsOnChange(nextProjectId);

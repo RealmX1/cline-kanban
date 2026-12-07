@@ -77,6 +77,8 @@ export async function reconcileCodexPromptSubmissionAcceptance(input: {
 	requiredNativeEventId?: string;
 	// 下一代运行时开始时刻。没有精确事件编号时，此界之后的转录不属于本次提交。
 	exclusiveAcceptedBeforeMs?: number;
+	// 实际交付给 agent 的正文与原始正文不同（例如 /plan 前缀或附图路径）时，在单次分页扫描内一并核对。
+	additionalSubmittedPromptSha256s?: ReadonlyArray<string>;
 }): Promise<CodexPromptSubmissionAcceptanceReconciliation | null> {
 	const { summary, observedAtMs } = input;
 	const candidate = summary.agentConversationPromptSubmissionAcceptance;
@@ -230,9 +232,11 @@ export async function reconcileCodexPromptSubmissionAcceptance(input: {
 					type: "response_item",
 					payload: { type: "message", role: "user", content: item.content },
 				});
+				const promptHash = prompt ? submittedPromptSha256(prompt.text, submittedPromptTextNormalization) : null;
 				if (
-					!prompt ||
-					submittedPromptSha256(prompt.text, submittedPromptTextNormalization) !== candidate.submittedPromptSha256
+					!promptHash ||
+					(promptHash !== candidate.submittedPromptSha256 &&
+						!input.additionalSubmittedPromptSha256s?.includes(promptHash))
 				)
 					continue;
 			}

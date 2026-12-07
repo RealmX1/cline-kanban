@@ -2,6 +2,10 @@ import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import {
+	type PeerKanbanInstanceRecoveryEvent,
+	subscribeToPeerKanbanInstanceRecovery,
+} from "@/runtime/peer-kanban-instance-recovery-events";
 import type { RuntimeLiveTaskResourceUsageSnapshot, RuntimeStateStreamClientMessage } from "@/runtime/types";
 import type {
 	StreamedTaskSessionSummariesApplier,
@@ -1005,5 +1009,132 @@ describe("useRuntimeStateStream", () => {
 			});
 			expect(latestRenderedSnapshotForTaskCard()).toBeNull();
 		});
+	});
+
+	it("远端项目临时断连保留已水合 workspaceState，recheck 发流内指令不重建连接，对端恢复或升权触发恢复事件", async () => {
+		const recoveryEvents: PeerKanbanInstanceRecoveryEvent[] = [];
+		const unsubscribe = subscribeToPeerKanbanInstanceRecovery((event) => recoveryEvents.push(event));
+		const captured: { current: UseRuntimeStateStreamResult | null } = { current: null };
+		try {
+			await act(async () => {
+				root.render(
+					<RuntimeStateStreamHarness
+						requestedWorkspaceId="kimqcvgglqm5~cline-kanban"
+						onSnapshot={(snapshot) => {
+							captured.current = snapshot;
+						}}
+					/>,
+				);
+			});
+			const socket = MockRuntimeStateWebSocket.instances[0];
+			if (!socket) throw new Error("Expected runtime stream socket.");
+			act(() => socket.triggerOpen());
+
+			const peerProject = (
+				reachabilityStatus: "reachable" | "unreachable",
+				grantedPermissionLevel: "read" | "act_as_user",
+			) => ({
+				id: "kimqcvgglqm5~cline-kanban",
+				path: "/owner/cline-kanban",
+				name: "cline-kanban",
+				taskCounts: { backlog: 0, in_progress: 1, review: 0, validation: 0, trash: 0 },
+				availability:
+					reachabilityStatus === "reachable"
+						? { status: "available" as const }
+						: { status: "unavailable" as const, reason: "owning_peer_kanban_instance_unreachable" as const },
+				owningPeerKanbanInstance: {
+					persistentKanbanInstanceId: "kimqcvgglqm5",
+					displayName: "M4 MM",
+					reachabilityStatus,
+					lastSuccessfulReadAtEpochMs: 1000,
+					grantedPermissionLevel,
+					acceptsNewTasksFromPeerInstances: false,
+					releasesTasksToPeerInstances: false,
+					peerProtocolVersionCompatible: true,
+				},
+			});
+
+			await act(async () => {
+				socket.triggerMessage({
+					type: "snapshot",
+					currentProjectId: "kimqcvgglqm5~cline-kanban",
+					projects: [peerProject("reachable", "read")],
+					workspaceState: emptyWorkspaceState("kimqcvgglqm5~cline-kanban"),
+					workspaceMetadata: null,
+					notificationLog: [],
+				});
+			});
+			expect(captured.current?.workspaceState).not.toBeNull();
+
+			// 对端临时断连：projects_updated 标记 unavailable，但已水合的 workspaceState 保持不清空。
+			await act(async () => {
+				socket.triggerMessage({
+					type: "projects_updated",
+					currentProjectId: "kimqcvgglqm5~cline-kanban",
+					projects: [peerProject("unreachable", "read")],
+				});
+			});
+			expect(captured.current?.workspaceState).not.toBeNull();
+			expect(captured.current?.currentProjectId).toBe("kimqcvgglqm5~cline-kanban");
+
+			// 对端临时断连期间，即使本机状态流重连收到 workspaceState: null 的 snapshot，也必须原地保留已水合看板。
+			await act(async () => {
+				socket.triggerMessage({
+					type: "snapshot",
+					currentProjectId: "kimqcvgglqm5~cline-kanban",
+					projects: [peerProject("unreachable", "read")],
+					workspaceState: null,
+					workspaceMetadata: null,
+					notificationLog: [],
+				});
+			});
+			expect(captured.current?.workspaceState).not.toBeNull();
+			expect(captured.current?.currentProjectId).toBe("kimqcvgglqm5~cline-kanban");
+
+			// 界面点击「立即重试」：直接通过已开 WS 发 recheck_peer_project_availability，不重建本地 WS。
+			act(() => captured.current?.recheckProjectAvailability());
+			expect(MockRuntimeStateWebSocket.instances).toHaveLength(1);
+			expect(socket.sentMessages).toContainEqual({
+				type: "recheck_peer_project_availability",
+				workspaceId: "kimqcvgglqm5~cline-kanban",
+			});
+
+			// 对端恢复在线并升至 act_as_user：同一帧去重为单次 terminal_permission_granted 恢复事件，避免终端连重连两次。
+			await act(async () => {
+				socket.triggerMessage({
+					type: "projects_updated",
+					currentProjectId: "kimqcvgglqm5~cline-kanban",
+					projects: [peerProject("reachable", "act_as_user")],
+				});
+			});
+			expect(recoveryEvents).toEqual([
+				{ persistentKanbanInstanceId: "kimqcvgglqm5", kind: "terminal_permission_granted" },
+			]);
+
+			// 撤权（access_denied）的离线 snapshot 不应原地保留旧看板。
+			await act(async () => {
+				socket.triggerMessage({
+					type: "snapshot",
+					currentProjectId: "kimqcvgglqm5~cline-kanban",
+					projects: [
+						{
+							...peerProject("unreachable", "read"),
+							availability: { status: "unavailable", reason: "owning_peer_kanban_instance_access_denied" },
+							owningPeerKanbanInstance: {
+								...peerProject("unreachable", "read").owningPeerKanbanInstance,
+								reachabilityStatus: "access_denied",
+								grantedPermissionLevel: null,
+							},
+						},
+					],
+					workspaceState: null,
+					workspaceMetadata: null,
+					notificationLog: [],
+				});
+			});
+			expect(captured.current?.workspaceState).toBeNull();
+		} finally {
+			unsubscribe();
+		}
 	});
 });

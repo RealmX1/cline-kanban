@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../../../src/core/kanban-web-ui-page-load-request-origin-nonce";
 import { decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue } from "../../../src/core/peer-kanban-instance-forwarded-request-origin-actor";
@@ -46,7 +47,7 @@ async function listen(server: Server): Promise<string> {
 // 起一个假的所属实例入口和一个挂着转发器的「本机主端口」，用真实 HTTP 走完整条转发链路。
 async function scenario(
 	options: {
-		ownerResponse?: { status: number; body: unknown };
+		ownerResponse?: { status: number; body: unknown; gzip?: boolean };
 		nonceStatus?: KanbanWebUiPageLoadRequestOriginNonceVerificationStatus;
 		paired?: boolean;
 		ownerReachable?: boolean;
@@ -67,8 +68,17 @@ async function scenario(
 					body: Buffer.concat(chunks).toString("utf8"),
 				});
 				const ownerResponse = options.ownerResponse ?? { status: 200, body: { result: { data: {} } } };
+				const jsonBuffer = Buffer.from(JSON.stringify(ownerResponse.body), "utf8");
+				if (ownerResponse.gzip) {
+					response.writeHead(ownerResponse.status, {
+						"content-type": "application/json",
+						"content-encoding": "gzip",
+					});
+					response.end(gzipSync(jsonBuffer));
+					return;
+				}
 				response.writeHead(ownerResponse.status, { "content-type": "application/json" });
-				response.end(JSON.stringify(ownerResponse.body));
+				response.end(jsonBuffer);
 			});
 		}),
 	);
@@ -161,6 +171,7 @@ describe("聚合方的 tRPC 转发", () => {
 		expect(forwarded?.headers["x-kanban-web-ui-page-load-request-origin-nonce"]).toBeUndefined();
 		expect(forwarded?.headers["x-kanban-cli-invocation-environment-actor-claims"]).toBeUndefined();
 		expect(forwarded?.headers.origin).toBeUndefined();
+		expect(forwarded?.headers["accept-encoding"]).not.toBe("identity");
 		const forwardedUrl = new URL(forwarded?.url ?? "/", "http://owner");
 		expect(forwardedUrl.pathname).toBe("/api/trpc/taskCardAction.readTaskCardWithBoardColumn");
 		expect(forwardedUrl.searchParams.get("batch")).toBe("1");
@@ -702,6 +713,25 @@ describe("聚合方的 tRPC 转发", () => {
 				kanbanActorKind:
 					"kanban_web_ui_request_with_verified_page_load_nonce_without_board_mutation_initiator_annotation",
 			});
+		});
+
+		it("上游返回 gzip 压缩响应时透明解压并正确改写限定项目 ID", async () => {
+			const { call, ownerRequests } = await scenario({
+				ownerResponse: {
+					status: 200,
+					gzip: true,
+					body: [{ result: { data: { kanbanBoardCard: { workspaceId: "cline-kanban", taskId: "6fb5e" } } } }],
+				},
+			});
+			const input = encodeURIComponent(JSON.stringify({ "0": { taskId: "6fb5e" } }));
+			const result = await call(`/api/trpc/taskCardAction.readTaskCardWithBoardColumn?batch=1&input=${input}`, {
+				workspaceId: qualified,
+			});
+			expect(result.status).toBe(200);
+			expect(ownerRequests[0]?.headers["accept-encoding"]).not.toBe("identity");
+			expect(result.body).toEqual([
+				{ result: { data: { kanbanBoardCard: { workspaceId: qualified, taskId: "6fb5e" } } } },
+			]);
 		});
 	});
 });

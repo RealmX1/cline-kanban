@@ -8,6 +8,7 @@ import type {
 	RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequest,
 	RuntimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponse,
 	RuntimeAgentSessionTransport,
+	RuntimeBoardCard,
 	RuntimeBoardData,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskConversationHistoryPageRequest,
@@ -97,10 +98,20 @@ export interface TaskConversationSessionServiceDependencies {
 	readState(
 		scope: TaskConversationSessionWorkspaceScope,
 	): Promise<{ board: RuntimeBoardData; sessions: Record<string, RuntimeTaskSessionSummary> }>;
+	assertOriginalBacklogLaunchOccurred?(
+		scope: TaskConversationSessionWorkspaceScope,
+		card: RuntimeBoardCard,
+		sessions: Readonly<Record<string, RuntimeTaskSessionSummary>>,
+	): Promise<void>;
 	startSession(
 		scope: TaskConversationSessionWorkspaceScope,
 		request: RuntimeTaskSessionStartRequest,
 		beforeLaunch: () => Promise<void>,
+		authorization: {
+			requestId: string;
+			taskConversationSessionId: string;
+			taskIncarnationCreatedAtEpochMs: number;
+		},
 	): Promise<RuntimeTaskSessionStartResponse>;
 	resumeSession(
 		scope: TaskConversationSessionWorkspaceScope,
@@ -220,6 +231,10 @@ export function assertTaskAllowsExecution(board: RuntimeBoardData, taskId: strin
 	const card = column?.cards.find((card) => card.id === taskId);
 	if (!card || (incarnation !== undefined && card.createdAt !== incarnation))
 		throw new TaskConversationSessionExecutionProhibitedError("任务不存在或已换代。");
+	if (column?.id === "backlog")
+		throw new TaskConversationSessionExecutionProhibitedError(
+			"请先通过 Backlog 启动入口开启任务，再创建或恢复侧会话。",
+		);
 	if (column?.id === "trash" || isTaskCardShelved(card))
 		throw new TaskConversationSessionExecutionProhibitedError("任务已停止执行、已结案或已搁置。");
 	const peerInstanceOwnershipTransferBlock = resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card);
@@ -564,6 +579,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 			record.progress.taskId,
 			record.progress.taskIncarnationCreatedAt,
 		);
+		await deps.assertOriginalBacklogLaunchOccurred?.(scope, card, state.sessions);
 		const store = await operations.read(scope);
 		assertNotStopped(store, record.progress.creatorTaskConversationSessionId);
 		assertNotStopped(store, record.progress.taskConversationSessionId);
@@ -644,14 +660,25 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 		let result: RuntimeTaskSessionStartResponse;
 		try {
 			await assertCreationEligible(scope, record);
-			result = await deps.startSession(scope, record.launchRequest, async () => {
-				await assertCreationEligible(scope, record);
-				// 这条标记先于原生启动持久化：标记存在后只补证，绝不把未知启动再做一次。
-				await operations.update(scope, (store) => {
-					const current = store.creations.find((entry) => entry.progress.requestId === record.progress.requestId);
-					if (current) current.processLaunchMayHaveStarted = true;
-				});
-			});
+			result = await deps.startSession(
+				scope,
+				record.launchRequest,
+				async () => {
+					await assertCreationEligible(scope, record);
+					// 这条标记先于原生启动持久化：标记存在后只补证，绝不把未知启动再做一次。
+					await operations.update(scope, (store) => {
+						const current = store.creations.find(
+							(entry) => entry.progress.requestId === record.progress.requestId,
+						);
+						if (current) current.processLaunchMayHaveStarted = true;
+					});
+				},
+				{
+					requestId: record.progress.requestId,
+					taskConversationSessionId: record.progress.taskConversationSessionId,
+					taskIncarnationCreatedAtEpochMs: record.progress.taskIncarnationCreatedAt,
+				},
+			);
 		} catch (error) {
 			result = { ok: false, summary: null, error: String(error) };
 		} finally {
@@ -1436,6 +1463,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 					};
 				}
 				assertTaskAllowsExecution(state.board, input.taskId);
+				await deps.assertOriginalBacklogLaunchOccurred?.(scope, card, state.sessions);
 				const agentId = input.agentId ?? creator.agentId;
 				assertRuntimeAgentIsNotRetired(agentId);
 				if (!agentId || !isRuntimeAgentLaunchSupported(agentId)) throw new Error("所选 Agent 不支持启动。");

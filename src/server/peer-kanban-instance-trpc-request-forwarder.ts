@@ -54,7 +54,7 @@ import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanb
 const MAXIMUM_FORWARDED_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 // 两个超时都短于本机 CLI 自己的 tRPC 预算（28 秒）：让调用方先拿到这里给出的明确结论，
 // 而不是先被自己的超时打断、只剩一句笼统的 aborted。
-const FORWARDED_READ_REQUEST_TIMEOUT_MS = 12_000;
+const FORWARDED_READ_REQUEST_TIMEOUT_MS = 20_000;
 const FORWARDED_WRITE_REQUEST_TIMEOUT_MS = 25_000;
 
 const CONNECTION_ESTABLISHMENT_FAILURE_CODES = new Set([
@@ -565,8 +565,7 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 						PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 					),
 					"x-kanban-workspace-id": target.workspaceId,
-					// 响应要在本机改写后再交给本机的压缩层，上游不要压缩。
-					"accept-encoding": "identity",
+					// 允许 Node fetch 协商 gzip/br 压缩（响应经 .text() 自动解压后再在本机改写并交给本机压缩层），显著降低大看板传输耗时。
 					...(upstreamBody === undefined ? {} : { "content-type": "application/json" }),
 					...(forwardedRequestOriginActorHeaderValue === null
 						? {}

@@ -16,6 +16,7 @@ interface UsePersistentTerminalSessionInput {
 	taskId: string;
 	workspaceId: string | null;
 	enabled?: boolean;
+	disableTerminalInput?: boolean;
 	onSummary?: (summary: RuntimeTaskSessionSummary) => void;
 	onConnectionReady?: (taskId: string) => void;
 	autoFocus?: boolean;
@@ -66,6 +67,7 @@ export interface UsePersistentTerminalSessionResult {
 	resyncTerminalView: () => Promise<void>;
 	scrollTerminalToLatest: () => void;
 	focusTerminalInputAfterShortcutInsertion: () => boolean;
+	retryConnection: () => void;
 	stopTerminal: () => Promise<void>;
 }
 
@@ -77,6 +79,7 @@ export function usePersistentTerminalSession({
 	taskId,
 	workspaceId,
 	enabled = true,
+	disableTerminalInput = false,
 	onSummary,
 	onConnectionReady,
 	autoFocus = false,
@@ -204,6 +207,7 @@ export function usePersistentTerminalSession({
 			terminalBackgroundColor,
 			themeColors,
 		});
+		terminal.setInputDisabled?.(disableTerminalInput);
 		if (didSessionRestart) {
 			// 显式重启保留原回滚与新一代的完成提示；其他换代仍重置画面并补读服务端快照。
 			if (!terminal.consumeRestartResetSuppression()) {
@@ -429,6 +433,10 @@ export function usePersistentTerminalSession({
 		terminalRef.current?.clear();
 	}, []);
 
+	useEffect(() => {
+		terminalRef.current?.setInputDisabled?.(disableTerminalInput);
+	}, [disableTerminalInput]);
+
 	const openTerminalSearch = useCallback(() => {
 		setIsSearchOpen(true);
 		setSearchOpenRequestKey((current) => current + 1);
@@ -450,6 +458,10 @@ export function usePersistentTerminalSession({
 		return terminalRef.current?.searchPrevious(query, options) ?? false;
 	}, []);
 
+	const retryConnection = useCallback(() => {
+		terminalRef.current?.retryConnectionNow();
+	}, []);
+
 	return {
 		containerRef,
 		lastError,
@@ -467,6 +479,7 @@ export function usePersistentTerminalSession({
 		findNextInTerminal,
 		findPreviousInTerminal,
 		openTerminalSearch,
+		retryConnection,
 		captureAgentSessionRestartForFloatingForm: () => {
 			const terminal = terminalRef.current;
 			return terminal

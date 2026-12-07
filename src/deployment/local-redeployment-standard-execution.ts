@@ -60,6 +60,12 @@ import {
 import { registerLocalRedeploymentRebuildableArtifact } from "./local-redeployment-failed-attempt-artifact-cleanup";
 import { observeLocalRedeploymentBlockingFailureRecovery } from "./local-redeployment-failure-recovery-evidence";
 import {
+	isPathEqualOrInside,
+	readTargetVerifiedBackupBaseline,
+	resolveCanonicalPathHandlingMissingTail,
+	writeTargetVerifiedBackupBaseline,
+} from "./local-redeployment-incremental-backup";
+import {
 	captureLocalRedeploymentLivePaths,
 	compareLocalRedeploymentLivePaths,
 	type LocalRedeploymentLiveSessionBinding,
@@ -1494,13 +1500,55 @@ async function validateHistoricalSessionAdoption(
 	});
 }
 
-async function readVerifiedPredecessorBackupDirectories(
+async function verifyTerminatedStatePreservationExecution(
+	candidateDirectory: string,
+	expectedExecutionId: string,
+	expectedRequestSha256: string,
+): Promise<boolean> {
+	const stage = "state_preservation";
+	const record = await readLocalDeploymentExecution(candidateDirectory).catch(() => null);
+	const latest = record?.observations
+		.filter(
+			(item) =>
+				item.stage === stage &&
+				["command_execution_intent_persisted", "command_succeeded", "command_failed"].includes(item.kind),
+		)
+		.at(-1);
+	if (
+		record?.manifest.schemaVersion !== 2 ||
+		record.manifest.executionId !== expectedExecutionId ||
+		record.manifest.redeploymentRequestSha256 !== expectedRequestSha256 ||
+		!latest ||
+		!["command_succeeded", "command_failed"].includes(latest.kind) ||
+		latest.commandOutputDirectory !==
+			join(candidateDirectory, "stage-command-originals", stage, `attempt-${latest.attemptNumber}`)
+	)
+		return false;
+	const command = localDeploymentCommandOriginalSchema.safeParse(
+		await readLocalRedeploymentJson(join(latest.commandOutputDirectory, "command-result.json")).catch(() => null),
+	);
+	return (
+		command.success &&
+		command.data.processWasStarted &&
+		command.data.cwd === candidateCheckout(candidateDirectory) &&
+		Boolean(command.data.processId) &&
+		(command.data.exitCode !== null || Boolean(command.data.signal)) &&
+		command.data.attemptIdentity?.executionId === expectedExecutionId &&
+		command.data.attemptIdentity.attemptNumber === latest.attemptNumber &&
+		command.data.attemptIdentity.stage === stage &&
+		command.data.attemptIdentity.commandOutputDirectory === latest.commandOutputDirectory &&
+		JSON.stringify(command.data.command) ===
+			JSON.stringify(record.manifest.stages.find((item) => item.stage === stage)?.command)
+	);
+}
+
+export async function readVerifiedPredecessorBackupDirectories(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
 ): Promise<string[]> {
-	const stage = "state_preservation";
 	const verifiedDirectories: string[] = [];
-	const visitedDirectories = new Set([directory]);
+	const canonicalCurrentDirectory = await realpath(directory).catch(() => resolve(directory));
+	const visitedDirectories = new Set([directory, canonicalCurrentDirectory]);
 	const visitedExecutionIds = new Set([frozen.request.executionId]);
 	let successorDirectory = directory;
 	let successor = frozen;
@@ -1519,46 +1567,142 @@ async function readVerifiedPredecessorBackupDirectories(
 			},
 		);
 		if (!predecessor) break;
-		const record = await readLocalDeploymentExecution(predecessorDirectory).catch(() => null);
-		const latest = record?.observations
-			.filter(
-				(item) =>
-					item.stage === stage &&
-					["command_execution_intent_persisted", "command_succeeded", "command_failed"].includes(item.kind),
-			)
-			.at(-1);
 		if (
-			record?.manifest.schemaVersion !== 2 ||
-			record.manifest.executionId !== predecessor.request.executionId ||
-			record.manifest.redeploymentRequestSha256 !== predecessor.requestSha256 ||
-			!latest ||
-			!["command_succeeded", "command_failed"].includes(latest.kind) ||
-			latest.commandOutputDirectory !==
-				join(predecessorDirectory, "stage-command-originals", stage, `attempt-${latest.attemptNumber}`)
-		)
-			break;
-		const command = localDeploymentCommandOriginalSchema.safeParse(
-			await readLocalRedeploymentJson(join(latest.commandOutputDirectory, "command-result.json")).catch(() => null),
-		);
-		if (
-			!command.success ||
-			!command.data.processWasStarted ||
-			command.data.cwd !== candidateCheckout(predecessorDirectory) ||
-			!command.data.processId ||
-			(command.data.exitCode === null && !command.data.signal) ||
-			command.data.attemptIdentity?.executionId !== predecessor.request.executionId ||
-			command.data.attemptIdentity.attemptNumber !== latest.attemptNumber ||
-			command.data.attemptIdentity.stage !== stage ||
-			command.data.attemptIdentity.commandOutputDirectory !== latest.commandOutputDirectory ||
-			JSON.stringify(command.data.command) !==
-				JSON.stringify(record.manifest.stages.find((item) => item.stage === stage)?.command)
+			!(await verifyTerminatedStatePreservationExecution(
+				predecessorDirectory,
+				predecessor.request.executionId,
+				predecessor.requestSha256,
+			))
 		)
 			break;
 		verifiedDirectories.push(predecessorDirectory);
 		visitedDirectories.add(predecessorDirectory);
+		const canonicalPredecessor = await realpath(predecessorDirectory).catch(() => null);
+		if (canonicalPredecessor) visitedDirectories.add(canonicalPredecessor);
 		visitedExecutionIds.add(predecessorExecutionId);
 		successorDirectory = predecessorDirectory;
 		successor = predecessor;
+	}
+	const canonicalRuntimeHome = await realpath(frozen.request.runtimeIdentity.runtimeHomeDirectoryPath).catch(
+		() => null,
+	);
+	if (canonicalRuntimeHome) {
+		const baseline = await readTargetVerifiedBackupBaseline(directory, {
+			runtimeHomeDirectoryPath: canonicalRuntimeHome,
+			runtimeHost: frozen.request.runtimeIdentity.runtimeHost,
+			runtimePort: frozen.request.runtimeIdentity.runtimePort,
+		});
+		if (baseline) {
+			const verifyBaselineCandidate = async (
+				candidateDirectory: string,
+				expectedExecutionId?: string,
+			): Promise<{
+				canonicalCandidate: string;
+				executionId: string;
+				referencedBackupOwnerDirectories: string[];
+			} | null> => {
+				const canonicalCandidate = await realpath(candidateDirectory).catch(() => null);
+				if (
+					!canonicalCandidate ||
+					canonicalCandidate !== candidateDirectory ||
+					isPathEqualOrInside(canonicalCandidate, canonicalRuntimeHome) ||
+					visitedDirectories.has(canonicalCandidate)
+				) {
+					return null;
+				}
+				const candidateFrozen = await readFrozenLocalRedeploymentRequest(canonicalCandidate).catch(() => null);
+				if (!candidateFrozen || visitedExecutionIds.has(candidateFrozen.request.executionId)) return null;
+				const candidateRuntimeHome = await realpath(
+					candidateFrozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
+				).catch(() => null);
+				if (
+					candidateRuntimeHome !== canonicalRuntimeHome ||
+					candidateFrozen.request.runtimeIdentity.runtimeHost !== frozen.request.runtimeIdentity.runtimeHost ||
+					candidateFrozen.request.runtimeIdentity.runtimePort !== frozen.request.runtimeIdentity.runtimePort ||
+					(expectedExecutionId && candidateFrozen.request.executionId !== expectedExecutionId)
+				) {
+					return null;
+				}
+				if (
+					!(await verifyTerminatedStatePreservationExecution(
+						canonicalCandidate,
+						candidateFrozen.request.executionId,
+						candidateFrozen.requestSha256,
+					))
+				) {
+					return null;
+				}
+				const receipt = (await readLocalRedeploymentJson(
+					join(canonicalCandidate, "runtime-state-backup-receipt.json"),
+				).catch(() => null)) as {
+					backupRoot?: unknown;
+					currentEntryBackups?: unknown;
+					referencedBackupOwnerDirectories?: unknown;
+				} | null;
+				if (!receipt || typeof receipt.backupRoot !== "string" || !Array.isArray(receipt.currentEntryBackups)) {
+					return null;
+				}
+				const expectedBackupRoot = join(canonicalCandidate, "preserved-runtime-state");
+				const resolvedReceiptBackupRoot = await resolveCanonicalPathHandlingMissingTail(receipt.backupRoot).catch(
+					() => null,
+				);
+				const backupRootStat = await lstat(expectedBackupRoot).catch((error: NodeJS.ErrnoException) => {
+					if (error.code === "ENOENT") return null;
+					throw error;
+				});
+				if (
+					resolvedReceiptBackupRoot !== expectedBackupRoot ||
+					(backupRootStat !== null && !backupRootStat.isDirectory())
+				) {
+					return null;
+				}
+				const referencedOwners = Array.isArray(receipt.referencedBackupOwnerDirectories)
+					? receipt.referencedBackupOwnerDirectories.filter((entry): entry is string => typeof entry === "string")
+					: [];
+				return {
+					canonicalCandidate,
+					executionId: candidateFrozen.request.executionId,
+					referencedBackupOwnerDirectories: referencedOwners,
+				};
+			};
+
+			const primaryCandidates = baseline.recentBaselines ?? [
+				{
+					executionId: baseline.executionId,
+					executionDirectory: baseline.executionDirectory,
+					referencedBackupOwnerDirectories: baseline.referencedBackupOwnerDirectories,
+					recordedAtEpochMs: baseline.recordedAtEpochMs,
+				},
+			];
+			// 若最新基线所属的 state_preservation 尚未终结（例如中途被强杀或并发运行），回退尝试上一个已终结的健康基线。
+			for (const primary of primaryCandidates) {
+				const verifiedPrimary = await verifyBaselineCandidate(primary.executionDirectory, primary.executionId);
+				if (!verifiedPrimary) continue;
+				verifiedDirectories.push(verifiedPrimary.canonicalCandidate);
+				visitedDirectories.add(verifiedPrimary.canonicalCandidate);
+				visitedExecutionIds.add(verifiedPrimary.executionId);
+				const ownerQueue = [
+					...primary.referencedBackupOwnerDirectories,
+					...verifiedPrimary.referencedBackupOwnerDirectories,
+				];
+				let inspectedOwners = 0;
+				const maxBaselineChainInspections = 32;
+				while (ownerQueue.length > 0 && inspectedOwners < maxBaselineChainInspections) {
+					const ownerDirectory = ownerQueue.shift();
+					if (!ownerDirectory || visitedDirectories.has(ownerDirectory)) continue;
+					inspectedOwners++;
+					const verifiedOwner = await verifyBaselineCandidate(ownerDirectory);
+					if (!verifiedOwner) continue;
+					verifiedDirectories.push(verifiedOwner.canonicalCandidate);
+					visitedDirectories.add(verifiedOwner.canonicalCandidate);
+					visitedExecutionIds.add(verifiedOwner.executionId);
+					for (const nextOwner of verifiedOwner.referencedBackupOwnerDirectories) {
+						if (!visitedDirectories.has(nextOwner)) ownerQueue.push(nextOwner);
+					}
+				}
+				break;
+			}
+		}
 	}
 	return verifiedDirectories;
 }
@@ -1761,6 +1905,24 @@ export async function executeStandardLocalRedeploymentStage(
 			);
 		} finally {
 			if (process.connected) process.send?.("runtime_state_backup_finished", () => undefined);
+		}
+		const completedBackupReceipt = (await readLocalRedeploymentJson(
+			join(directory, "runtime-state-backup-receipt.json"),
+		).catch(() => null)) as { referencedBackupOwnerDirectories?: unknown } | null;
+		if (completedBackupReceipt) {
+			const referencedBackupOwnerDirectories = Array.isArray(completedBackupReceipt.referencedBackupOwnerDirectories)
+				? completedBackupReceipt.referencedBackupOwnerDirectories.filter(
+						(item): item is string => typeof item === "string",
+					)
+				: [];
+			await writeTargetVerifiedBackupBaseline({
+				executionDirectory: directory,
+				runtimeHomeDirectoryPath: request.runtimeIdentity.runtimeHomeDirectoryPath,
+				runtimeHost: request.runtimeIdentity.runtimeHost,
+				runtimePort: request.runtimeIdentity.runtimePort,
+				executionId: request.executionId,
+				referencedBackupOwnerDirectories,
+			});
 		}
 		if ((await observeLocalRedeploymentRuntimeBaseline(frozen)).state === "verified_online")
 			await writeLocalRedeploymentJson(

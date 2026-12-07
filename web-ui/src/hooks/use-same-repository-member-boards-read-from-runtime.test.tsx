@@ -99,7 +99,7 @@ describe("useSameRepositoryMemberBoardsReadFromRuntime", () => {
 		});
 	}
 
-	it("新成员立即读；远端按 2.5s 轮询并单飞；内容不变时快照与卡对象引用都不变", async () => {
+	it("新成员立即读；远端按 15s 兜底轮询并单飞；内容不变时快照与卡对象引用都不变", async () => {
 		fetchWorkspaceState.mockResolvedValue(response(["a"]));
 		await act(async () => root.render(<Harness members={[remote()]} />));
 		await flush();
@@ -108,14 +108,18 @@ describe("useSameRepositoryMemberBoardsReadFromRuntime", () => {
 		expect(reviewCards(first).map((card) => card.title)).toEqual(["a"]);
 		expect(latest?.readStatusByWorkspaceId.get(M2)).toBe("loaded");
 
-		await act(async () => vi.advanceTimersByTime(2_600));
+		await act(async () => vi.advanceTimersByTime(5_000));
+		await flush();
+		expect(fetchWorkspaceState).toHaveBeenCalledTimes(1);
+
+		await act(async () => vi.advanceTimersByTime(10_500));
 		await flush();
 		expect(fetchWorkspaceState).toHaveBeenCalledTimes(2);
 		expect(latest?.snapshotsByWorkspaceId.get(M2)).toBe(first);
 
 		// 第二张卡出现：快照更新，未变的卡沿用旧对象。
 		fetchWorkspaceState.mockResolvedValue(response(["a", "b"]));
-		await act(async () => vi.advanceTimersByTime(2_600));
+		await act(async () => vi.advanceTimersByTime(15_500));
 		await flush();
 		const second = latest?.snapshotsByWorkspaceId.get(M2);
 		expect(second).not.toBe(first);
@@ -129,9 +133,9 @@ describe("useSameRepositoryMemberBoardsReadFromRuntime", () => {
 					resolveSlow = resolve;
 				}),
 		);
-		await act(async () => vi.advanceTimersByTime(2_600));
+		await act(async () => vi.advanceTimersByTime(15_500));
 		const callsWithSlowInFlight = fetchWorkspaceState.mock.calls.length;
-		await act(async () => vi.advanceTimersByTime(5_000));
+		await act(async () => vi.advanceTimersByTime(20_000));
 		expect(fetchWorkspaceState.mock.calls.length).toBe(callsWithSlowInFlight);
 		await act(async () => resolveSlow(response(["a", "b"])));
 	});
@@ -141,14 +145,14 @@ describe("useSameRepositoryMemberBoardsReadFromRuntime", () => {
 		await act(async () => root.render(<Harness members={[remote()]} />));
 		await flush();
 		fetchWorkspaceState.mockRejectedValue(new Error("timeout"));
-		await act(async () => vi.advanceTimersByTime(2_600));
+		await act(async () => vi.advanceTimersByTime(15_500));
 		await flush();
 		expect(latest?.readStatusByWorkspaceId.get(M2)).toBe("failed");
 		expect(reviewCards(latest?.snapshotsByWorkspaceId.get(M2))).toHaveLength(1);
 
 		await act(async () => root.render(<Harness members={[remote({ isReadable: false })]} />));
 		const calls = fetchWorkspaceState.mock.calls.length;
-		await act(async () => vi.advanceTimersByTime(10_000));
+		await act(async () => vi.advanceTimersByTime(20_000));
 		expect(fetchWorkspaceState.mock.calls.length).toBe(calls);
 		expect(latest?.readStatusByWorkspaceId.get(M2)).toBe("paused");
 		expect(reviewCards(latest?.snapshotsByWorkspaceId.get(M2))).toHaveLength(1);

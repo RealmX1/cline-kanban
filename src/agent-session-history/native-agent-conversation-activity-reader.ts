@@ -3,7 +3,9 @@ import { stat } from "node:fs/promises";
 import { readAppendedCompleteJsonLines } from "agent-conversation-exploration-thread-graph/harness-claude-code";
 import { z } from "zod";
 import { withRunningCodexAppServerControlSocketConnection } from "../codex-native-session-protocol/codex-app-server-request-connection";
+import { selectLatestAntigravityNativePromptCacheReference } from "../core/agent-conversation-activity-observation";
 import type {
+	RuntimeLastAgentConversationPromptCacheReferenceObservation,
 	RuntimeLastEffectiveAgentConversationActivityObservation,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
@@ -14,9 +16,15 @@ import {
 } from "../core/codex-native-direct-input-readiness";
 import {
 	alignEpochMsFloorToAntigravitySecondPrecision,
+	readAntigravityNativePromptCacheReference,
+	readAntigravityPromptCacheRecordFromRange,
 	resolveVerifiedAntigravityNativeTranscriptPath,
 } from "./antigravity-native-transcript";
-import { parseTranscriptJsonRecord, readBoundedJsonLines } from "./bounded-agent-transcript-reader";
+import {
+	parseTranscriptJsonRecord,
+	readBoundedJsonLines,
+	readCompleteJsonLinesBackwards,
+} from "./bounded-agent-transcript-reader";
 import {
 	type CodexCurrentNativeTurnToolActivityReadCursor,
 	readCodexCurrentNativeTurnToolActivity,
@@ -43,6 +51,7 @@ import { transcriptMetadataMatchesNativeConversationIdentity } from "./persisted
 import { extractSubmittedUserPromptFromTranscriptRecord } from "./submitted-user-prompt-transcript-record-parser";
 
 export const MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES = 256 * 1024;
+const MAX_ANTIGRAVITY_CACHE_REFERENCE_TRANSCRIPT_READ_BYTES = 24 * 1024 * 1024;
 export const MAX_RECENT_CODEX_NATIVE_ACTIVITY_TURNS = 32;
 const MAX_REMEMBERED_NATIVE_ACTIVITY_EVENT_IDS = 512;
 
@@ -83,6 +92,8 @@ export type NativeAgentConversationActivityReadCursor =
 export interface NativeAgentConversationActivityReadResult {
 	events: NativeAgentConversationTranscriptActivityObservation[];
 	cursor: NativeAgentConversationActivityReadCursor | null;
+	// 基线和增量都读请求参考。基线只作缓存补证，不重放历史活动或接受边沿。
+	antigravityPromptCacheReferenceObservation?: RuntimeLastAgentConversationPromptCacheReferenceObservation;
 	moreAppendedTranscriptBytesRemain?: boolean;
 	promptSubmissionAcceptanceReconciliation?: CodexPromptSubmissionAcceptanceReconciliation | null;
 	codexNativeDirectInputReadiness?: CodexNativeDirectInputReadinessObservation;
@@ -117,8 +128,10 @@ function rememberEventIds(ids: Iterable<string>): string[] {
 	return [...new Set(ids)].slice(-MAX_REMEMBERED_NATIVE_ACTIVITY_EVENT_IDS);
 }
 
-async function readExactNativeTranscriptActivity(
-	input: ReadNativeAgentConversationActivityInput,
+export async function readExactNativeTranscriptActivity(
+	input: Pick<ReadNativeAgentConversationActivityInput, "cursor" | "observedAtMs" | "signal"> & {
+		summary: Pick<RuntimeTaskSessionSummary, "agentId" | "agentNativeConversationSessionIdentity" | "startedAt">;
+	},
 ): Promise<NativeAgentConversationActivityReadResult | null> {
 	const identity = input.summary.agentNativeConversationSessionIdentity;
 	if (
@@ -139,13 +152,21 @@ async function readExactNativeTranscriptActivity(
 	if (!metadata.isFile()) return null;
 	const fileIdentity = `${metadata.dev}:${metadata.ino}`;
 	const cursor = input.cursor?.transport === "transcript" ? input.cursor : null;
+	let cacheReference: RuntimeLastAgentConversationPromptCacheReferenceObservation | null = null;
+	const observeAntigravityCacheReference = (record: Record<string, unknown>) => {
+		if (identity.sourceAgentId !== "antigravity") return;
+		const incoming = readAntigravityNativePromptCacheReference(record, identity.nativeSessionId);
+		if (incoming) cacheReference = selectLatestAntigravityNativePromptCacheReference(cacheReference, incoming);
+	};
 	if (!cursor || cursor.fileIdentity !== fileIdentity || metadata.size < cursor.nextByteOffset) {
 		// 重启、身份更换、转录替换或截断只建立新基线，不重放历史的接受边沿。
 		const baseline = await readBoundedJsonLines(
 			path,
 			metadata.size,
 			MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES,
+			identity.sourceAgentId,
 		);
+		const contiguousTailStart = baseline.lines.length - (baseline.contiguousTailLineCount ?? baseline.lines.length);
 		const seenEventIds: string[] = [];
 		const acceptedUserInputsSinceIncarnationStarted: NativeAgentConversationTranscriptActivityObservation[] = [];
 		let latestClaudeCodeUserInterruptionMarker: { eventId: string; observedAtMs: number } | null = null;
@@ -157,10 +178,11 @@ async function readExactNativeTranscriptActivity(
 		// 窗口覆盖本代启动以来的全部记录（整份读完，或窗口里已出现本代启动之前的记录），才能据此判断唯一性。
 		let baselineCoversWholeIncarnation =
 			!baseline.transcriptWasTruncated && metadata.size <= MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES;
-		for (const line of baseline.lines) {
+		for (const [index, line] of baseline.lines.entries()) {
 			const record = parseTranscriptJsonRecord(line);
 			if (!record) continue;
 			if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
+			if (index >= contiguousTailStart) observeAntigravityCacheReference(record);
 			const rawRecordTimestamp = record.timestamp ?? record.createdAt ?? record.created_at;
 			const recordTimestampMs =
 				typeof rawRecordTimestamp === "number"
@@ -199,15 +221,37 @@ async function readExactNativeTranscriptActivity(
 			)
 				acceptedUserInputsSinceIncarnationStarted.push(activity);
 		}
+		if (
+			identity.sourceAgentId === "antigravity" &&
+			metadata.size > MAX_INCREMENTAL_NATIVE_ACTIVITY_TRANSCRIPT_READ_BYTES
+		) {
+			// 响应可能乱序落盘。普通活动仍用原预算，缓存补证在连续后缀内按原生步骤选取最新响应。
+			for await (const line of readCompleteJsonLinesBackwards(path, metadata.size, {
+				maximumBytesToRead: MAX_ANTIGRAVITY_CACHE_REFERENCE_TRANSCRIPT_READ_BYTES,
+				signal: input.signal,
+			})) {
+				const record =
+					typeof line === "string"
+						? parseTranscriptJsonRecord(line)
+						: await readAntigravityPromptCacheRecordFromRange(path, line, input.signal);
+				if (!record) continue;
+				if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
+				observeAntigravityCacheReference(record);
+			}
+		}
 		return {
 			events: [],
-			cursor: {
-				transport: "transcript",
-				fileIdentity,
-				nextByteOffset: metadata.size,
-				baselineAtMs: input.observedAtMs,
-				seenEventIds: rememberEventIds(seenEventIds),
-			},
+			...(cacheReference ? { antigravityPromptCacheReferenceObservation: cacheReference } : {}),
+			cursor:
+				baseline.nextCompleteLineByteOffset === null
+					? null
+					: {
+							transport: "transcript",
+							fileIdentity,
+							nextByteOffset: baseline.nextCompleteLineByteOffset ?? metadata.size,
+							baselineAtMs: input.observedAtMs,
+							seenEventIds: rememberEventIds(seenEventIds),
+						},
 			...(acceptedUserInputsSinceIncarnationStarted.length > 0
 				? {
 						acceptedUserInputsAlreadyPresentWhenBaselineWasEstablished: acceptedUserInputsSinceIncarnationStarted,
@@ -227,6 +271,13 @@ async function readExactNativeTranscriptActivity(
 	if (appended.fileWasTruncated) return null;
 	const latestMetadata = await stat(path);
 	if (`${latestMetadata.dev}:${latestMetadata.ino}` !== fileIdentity) return null;
+	if (
+		identity.sourceAgentId === "antigravity" &&
+		appended.appendedBytesRemainBeyondIncrementalReadBudget &&
+		appended.nextByteOffset === cursor.nextByteOffset
+	)
+		// 单行超过预算时，重建有界尾窗可继续观察后续完成响应，不从超长行中段重放活动。
+		return readExactNativeTranscriptActivity({ ...input, cursor: null });
 	const seen = new Set(cursor.seenEventIds);
 	const events: NativeAgentConversationTranscriptActivityObservation[] = [];
 	const claudeCodeUserInterruptionMarkers: { eventId: string; observedAtMs: number }[] = [];
@@ -234,6 +285,7 @@ async function readExactNativeTranscriptActivity(
 		const record = parseTranscriptJsonRecord(line);
 		if (!record) continue;
 		if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record)) return null;
+		observeAntigravityCacheReference(record);
 		if (identity.sourceAgentId === "claude" && isClaudeCodeUserInterruptionMarkerRecord(record)) {
 			const markerEventId =
 				typeof record.uuid === "string" ? `claude:${identity.nativeSessionId}:${record.uuid}` : null;
@@ -258,6 +310,7 @@ async function readExactNativeTranscriptActivity(
 	}
 	return {
 		events,
+		...(cacheReference ? { antigravityPromptCacheReferenceObservation: cacheReference } : {}),
 		cursor: { ...cursor, nextByteOffset: appended.nextByteOffset, seenEventIds: rememberEventIds(seen) },
 		moreAppendedTranscriptBytesRemain: appended.appendedBytesRemainBeyondIncrementalReadBudget,
 		...(claudeCodeUserInterruptionMarkers.length > 0 ? { claudeCodeUserInterruptionMarkers } : {}),

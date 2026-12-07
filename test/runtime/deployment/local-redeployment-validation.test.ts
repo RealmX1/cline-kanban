@@ -129,7 +129,8 @@ it("将受守卫快验与完整运行时验证分别冻结，拒绝恢复时换�
 		"source-lint",
 	]);
 	expect(fast.commands[2].argv.slice(2, 7)).toEqual(["run", "test:guarded", "--", "--project", "precommit-safe"]);
-	expect(fast.commands[2].argv).toHaveLength(19);
+	expect(fast.commands[2].argv).toHaveLength(20);
+	expect(fast.commands[2].argv).toContain("test/runtime/deployment/local-redeployment-incremental-backup.test.ts");
 	expect(fast.commands[3].argv).toContain("runtime-integration");
 	expect(full.commands).toEqual([
 		{
