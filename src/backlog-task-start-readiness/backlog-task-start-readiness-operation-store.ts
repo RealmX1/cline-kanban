@@ -49,6 +49,8 @@ const operationSchema = z.object({
 	agentProcessLaunchConfirmedAtEpochMs: z.number().optional(),
 	launchingSessionSnapshot: runtimeTaskSessionSummarySchema.nullable().default(null),
 	initialPromptSha256: z.string().nullable().default(null),
+	handedInitialPromptSha256: z.string().nullable().optional(),
+	laterGenerationWithoutStartObserved: z.boolean().optional(),
 	appliedRevisionTaskFingerprint: z.string().nullable(),
 	failureHistory: z.array(z.object({ occurredAtEpochMs: z.number(), message: z.string() })),
 	previousWorkspaceIds: z.array(z.string()).default([]),

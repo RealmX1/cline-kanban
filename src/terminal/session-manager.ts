@@ -513,7 +513,7 @@ const PASTE_INGESTION_EVIDENCE_POLL_BEFORE_SUBMIT_MS = 60;
 // agy redraws while the paste is still being ingested. Its first redraw does
 // not mean it can accept Enter yet, especially when a prompt spans PTY chunks.
 const ANTIGRAVITY_PASTE_SETTLE_MS = 750;
-const ANTIGRAVITY_STARTUP_EVIDENCE_RETRY_DELAYS_MS = [0, 100, 250, 500, 1000, 2000];
+const ANTIGRAVITY_STARTUP_EVIDENCE_RETRY_DELAYS_MS = [0, 100, 250, 500, 1000, 2000, 4000, 8000];
 // 等摄入证据的预算。到点仍无证据也照发 CR：那时的行为不劣于旧实现（旧实现连等都不等），且确认链仍在
 // 后面兜底。故本门只消掉「同 chunk 到达即被吞」这一确定条件，不引入新的挂起点。
 const PASTE_INGESTION_EVIDENCE_MAX_WAIT_BEFORE_SUBMIT_MS = 1_500;
@@ -885,7 +885,10 @@ export interface StartTaskSessionRequest {
 	taskConversationSessionMainContextForkSourceCodexHomeDirectoryPath?: string;
 	revalidateTaskConversationSessionMainContextForkSource?: () => Promise<void>;
 	revalidateExistingMainSessionHandoverTargetBeforeLaunch?: () => Promise<void>;
-	beforeAgentProcessLaunch?: (launchingSummary: RuntimeTaskSessionSummary) => Promise<void>;
+	beforeAgentProcessLaunch?: (
+		launchingSummary: RuntimeTaskSessionSummary,
+		launchContext?: { startupPromptTextAsHandedToAgent?: string },
+	) => Promise<void>;
 	terminalAgentModelOverrideSettings?: AgentAdapterLaunchInput["terminalAgentModelOverrideSettings"];
 }
 
@@ -7059,14 +7062,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 					runtimeSessionIncarnationId,
 				});
 			throwIfTaskSessionStartWasCancelled();
+			const handedStartupPromptText =
+				launch.deferredStartupPromptText ?? launch.startupPromptTextAsHandedToAgent ?? request.prompt;
 			const beforeAgentProcessLaunch = request.beforeAgentProcessLaunch
 				? async () => {
-						await request.beforeAgentProcessLaunch?.({
-							...cloneSummary(entry.summary),
-							agentId: request.agentId,
-							runtimeSessionIncarnationId,
-							workspacePath: request.cwd,
-						});
+						await request.beforeAgentProcessLaunch?.(
+							{
+								...cloneSummary(entry.summary),
+								agentId: request.agentId,
+								runtimeSessionIncarnationId,
+								workspacePath: request.cwd,
+							},
+							{ startupPromptTextAsHandedToAgent: handedStartupPromptText },
+						);
 						throwIfTaskSessionStartWasCancelled();
 					}
 				: undefined;
@@ -11019,8 +11027,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 								? {
 										submissionId: previous.submissionId,
 										submissionSource: previous.submissionSource,
+										submittedPromptSha256: previous.submittedPromptSha256,
 										submittedPromptTextNormalization: previous.submittedPromptTextNormalization,
 									}
+								: {}),
+							...(input.submittedPromptText &&
+							!(previous && previous.status !== "accepted" && previous.submittedPromptSha256)
+								? { submittedPromptSha256: submittedPromptSha256(input.submittedPromptText) }
 								: {}),
 							status: "accepted",
 							attemptedAtMs:

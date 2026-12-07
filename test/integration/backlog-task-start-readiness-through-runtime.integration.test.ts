@@ -1,6 +1,7 @@
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AcpTaskSessionService } from "../../src/acp-client-session/acp-task-session-service";
 import { submittedPromptSha256 } from "../../src/agent-session-history/codex-prompt-submission-acceptance-reconciliation";
 import { BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS } from "../../src/backlog-task-start-readiness/backlog-task-start-readiness-assessment";
 import {
@@ -16,16 +17,22 @@ import {
 	BacklogTaskStartReadinessRuntimeClosingError,
 	transferBacklogTaskStartReadinessIntentAfterMigration,
 } from "../../src/backlog-task-start-readiness/backlog-task-start-readiness-service";
+import { loadRuntimeConfig } from "../../src/config/runtime-config";
 import { type RuntimeTaskSessionSummary, runtimeTaskSessionSummarySchema } from "../../src/core/api-contract";
 import { backlogTaskStartReadinessDecisionSchema } from "../../src/core/backlog-task-start-readiness-contract";
-import { addTaskToColumn } from "../../src/core/task-board-mutations";
+import { createPriorAgentConversationResumption } from "../../src/core/prior-agent-conversation-resumption";
+import { addTaskToColumn, moveTaskToColumn } from "../../src/core/task-board-mutations";
+import { taskClosureRecordSchema } from "../../src/core/task-closure-contract";
 import {
 	loadPersistedWorkspaceStateById,
 	loadWorkspaceContext,
 	mutateWorkspaceState,
 } from "../../src/state/workspace-state";
+import { writeTaskClosureOperation } from "../../src/task-closure/task-closure-operation-store";
 import { recordTaskEditorCreationExplicitStop } from "../../src/task-editor-creation/task-editor-creation-submission-store";
+import type { TerminalSessionManager } from "../../src/terminal/session-manager";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../../src/trpc/app-router";
+import { createRuntimeApi } from "../../src/trpc/runtime-api";
 import { createTaskCardActionApi } from "../../src/trpc/task-card-action-api";
 import { createTaskCardActionPerTaskCommandSerializer } from "../../src/trpc/task-card-action-per-task-command-serializer";
 import { getTaskWorkspacePathInfo } from "../../src/workspace/task-worktree";
@@ -1193,5 +1200,506 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 			h.caller.taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress({ taskId: stopped.id }),
 		).rejects.toThrow("Stop");
 		expect(h.launches).toHaveLength(0);
+	});
+
+	it("Coordination Surface：Antigravity 停留在 waiting_for_evidence 时按原启动事实统一放行侧会话/续跑/唤醒/重开并拒绝未授权裸启动", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+		vi.stubEnv(
+			"KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT",
+			join(fixture.isolatedHomeDirectoryPath, "isolated-model-provider-settings"),
+		);
+		vi.stubEnv(
+			"KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
+			join(fixture.isolatedHomeDirectoryPath, "isolated-relation-ledger"),
+		);
+		const repository = fixture.createNonBareRepository({
+			repositoryDirectoryName: "coordination-surface-project",
+			initialBranchName: "main",
+		});
+		writeFileSync(join(repository.repositoryPath, "index.ts"), "export const ok = true;\n");
+		repository.commitAllRepositoryFilesAtDate({
+			message: "初始化仓库",
+			authorAndCommitterIsoDate: "2026-01-01T00:00:00Z",
+		});
+		const context = await loadWorkspaceContext(repository.repositoryPath);
+		const scope = { workspaceId: context.workspaceId, workspacePath: context.repoPath };
+		const liveSessions = new Map<string, RuntimeTaskSessionSummary>();
+		let nextPid = 30_000;
+		const evidence = { decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" as const } };
+
+		const buildSummary = (overrides: Partial<RuntimeTaskSessionSummary> & { taskId: string }) =>
+			runtimeTaskSessionSummarySchema.parse({
+				turnOwner: "agent",
+				liveness: "live",
+				userTurnKind: null,
+				agentId: "antigravity",
+				workspacePath: scope.workspacePath,
+				pid: null,
+				runtimeSessionIncarnationId: globalThis.crypto.randomUUID(),
+				startedAt: null,
+				updatedAt: Date.now(),
+				lastOutputAt: null,
+				reviewReason: null,
+				exitCode: null,
+				lastHookAt: null,
+				latestHookActivity: null,
+				latestTurnCheckpoint: null,
+				previousTurnCheckpoint: null,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: globalThis.crypto.randomUUID(),
+					transcriptPath: null,
+					observedAt: Date.now(),
+				},
+				...overrides,
+			});
+
+		const saveSession = async (summary: RuntimeTaskSessionSummary) => {
+			liveSessions.set(summary.taskId, summary);
+			await mutateWorkspaceState(scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: state.board,
+				sessions: { ...state.sessions, [summary.taskId]: summary },
+				value: null,
+			}));
+		};
+
+		const addCard = async (
+			column: "backlog" | "in_progress",
+			prompt: string,
+			title: string,
+			startInPlanMode: boolean,
+		) =>
+			(
+				await mutateWorkspaceState(scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => {
+					const added = addTaskToColumn(
+						state.board,
+						column,
+						{ prompt, title, baseRef: "main", worktreeMode: "inplace", agentId: "antigravity", startInPlanMode },
+						() => globalThis.crypto.randomUUID(),
+					);
+					return { board: added.board, value: added.task };
+				})
+			).value;
+
+		const moveCard = async (taskId: string, column: "in_progress" | "review") =>
+			mutateWorkspaceState(scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: moveTaskToColumn(state.board, taskId, column).board,
+				value: null,
+			}));
+
+		const fakeTerminalStart = vi.fn(async (request: Record<string, unknown>) => {
+			const taskId = String(request.taskId);
+			const nowMs = Date.now();
+			const existing = liveSessions.get(taskId);
+			const agentId = (request.agentId as RuntimeTaskSessionSummary["agentId"]) ?? "antigravity";
+			const summary = buildSummary({
+				taskId,
+				agentId,
+				workspacePath: String(request.cwd ?? scope.workspacePath),
+				pid: ++nextPid,
+				startedAt: nowMs,
+				updatedAt: nowMs,
+				taskConversationSessionMetadata:
+					(request.taskConversationSessionMetadata as RuntimeTaskSessionSummary["taskConversationSessionMetadata"]) ??
+					existing?.taskConversationSessionMetadata,
+				agentNativeConversationSessionIdentity: existing?.agentNativeConversationSessionIdentity ?? {
+					sourceAgentId: agentId,
+					nativeSessionId: globalThis.crypto.randomUUID(),
+					transcriptPath: null,
+					observedAt: nowMs,
+				},
+			});
+			const beforeLaunch = request.beforeAgentProcessLaunch as
+				| ((launchingSummary: RuntimeTaskSessionSummary) => Promise<void>)
+				| undefined;
+			if (beforeLaunch) await beforeLaunch(summary);
+			await saveSession(summary);
+			return summary;
+		});
+
+		const runtimeApi = createRuntimeApi({
+			getActiveWorkspaceId: () => scope.workspaceId,
+			loadScopedRuntimeConfig: async () => ({
+				...(await loadRuntimeConfig(scope.workspacePath)),
+				selectedAgentId: "antigravity",
+			}),
+			setActiveRuntimeConfig: vi.fn(),
+			getScopedTerminalManager: async () =>
+				({
+					getSummary: (taskId: string) => liveSessions.get(taskId) ?? null,
+					listSummaries: () => [...liveSessions.values()],
+					startTaskSession: fakeTerminalStart,
+					stopTaskSession: vi.fn(async () => null),
+					stopTaskSessionAndConfirmExit: vi.fn(async () => ({ summary: null, processExitConfirmed: true })),
+				}) as unknown as TerminalSessionManager,
+			getScopedAcpTaskSessionService: async () =>
+				({ getSummary: () => null, listSummaries: () => [] }) as unknown as AcpTaskSessionService,
+			resolveInteractiveShellCommand: vi.fn(() => ({ binary: "/bin/sh", args: [] })),
+			runCommand: vi.fn(),
+			getUpdateStatus: vi.fn(),
+			runUpdateNow: vi.fn(),
+		});
+		const taskCardActionApi = createTaskCardActionApi({
+			runtimeApi,
+			workspaceApi: {
+				ensureWorktree: async () => ({
+					ok: true,
+					path: scope.workspacePath,
+					baseRef: "main",
+					baseCommit: "a".repeat(40),
+				}),
+				deleteWorktree: async () => ({ ok: true, removed: false }),
+			},
+			broadcastRuntimeProjectsUpdated: vi.fn(),
+			broadcastRuntimeWorkspaceStateUpdated: vi.fn(),
+			findTaskSessionSummaryLiveInRuntimeProcessMemory: (_workspaceId, taskId) => liveSessions.get(taskId) ?? null,
+			taskCardActionPerTaskCommandSerializer: createTaskCardActionPerTaskCommandSerializer(),
+		});
+
+		const startSession = (
+			req: Parameters<typeof runtimeApi.startTaskSession>[1],
+			auth?: Parameters<typeof runtimeApi.startTaskSession>[4],
+		) => runtimeApi.startTaskSession(scope, req, undefined, undefined, auth);
+
+		const createPeer = (cardId: string, cardCreatedAt: number, idempotencyKey: string, initialMessage: string) =>
+			runtimeApi.createTaskConversationSession(
+				scope,
+				{
+					taskId: cardId,
+					sessionRole: "task_collaborator",
+					agentId: "antigravity",
+					contextSource: "fresh",
+					initialMessage,
+					startInPlanMode: false,
+					idempotencyKey,
+					creationReason: initialMessage,
+					expectedTaskIncarnationCreatedAtEpochMs: cardCreatedAt,
+				},
+				evidence,
+			);
+
+		// 1) Backlog 卡片：直接创建侧会话与 refreshTaskTerminal（RVF F7）均必须被拒绝
+		const card = await addCard("backlog", "Antigravity 原始任务", "[TEST]Antigravity 任务", true);
+		const mainSummaryBeforeLaunch = buildSummary({
+			taskId: card.id,
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+			runtimeSessionIncarnationId: "gen-main-1",
+		});
+		await saveSession(mainSummaryBeforeLaunch);
+
+		const peerWhileInBacklog = await createPeer(card.id, card.createdAt, "peer-backlog", "在 backlog 创建 peer");
+		expect(peerWhileInBacklog.ok).toBe(false);
+		expect(peerWhileInBacklog.error).toContain("Backlog");
+
+		const refreshWhileInBacklog = await runtimeApi.refreshTaskTerminal(scope, { taskId: card.id });
+		expect(refreshWhileInBacklog.ok).toBe(false);
+		expect(refreshWhileInBacklog.error).toContain("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress");
+
+		// 2) 移入 in_progress 且停在 waiting_for_evidence，但原启动尚未确认发生 → 拒绝侧会话
+		await moveCard(card.id, "in_progress");
+		const launchBoundary = Date.now();
+		await writeBacklogTaskStartReadinessOperation({
+			schemaVersion: 1,
+			workspaceId: scope.workspaceId,
+			workspacePath: scope.workspacePath,
+			taskId: card.id,
+			taskIncarnationCreatedAtEpochMs: card.createdAt,
+			acceptedAtEpochMs: launchBoundary - 500,
+			startRequested: true,
+			acceptedStartRequest: { taskId: card.id },
+			acceptedRequestOriginEvidence: evidence,
+			review: {
+				operationId: globalThis.crypto.randomUUID(),
+				phase: "waiting_for_evidence",
+				summary: "等待核验原会话是否已接受 Initial Prompt。",
+				updatedAtEpochMs: launchBoundary,
+			},
+			reports: [],
+			completedReadOnlyRoundCount: 0,
+			readOnlyEvidence: [],
+			lastDependencyFingerprint: null,
+			sameDependencyAttemptCount: 0,
+			nextAttemptAtEpochMs: 0,
+			agentProcessLaunchMayHaveBegunAtEpochMs: launchBoundary,
+			launchingSessionSnapshot: mainSummaryBeforeLaunch,
+			initialPromptSha256: submittedPromptSha256(card.prompt),
+			appliedRevisionTaskFingerprint: null,
+			failureHistory: [],
+			previousWorkspaceIds: [],
+			conditionOverrides: [],
+		});
+
+		const peerBeforeLaunchConfirmed = await createPeer(
+			card.id,
+			card.createdAt,
+			"peer-unconfirmed",
+			"原启动未确认时创建 peer",
+		);
+		expect(peerBeforeLaunchConfirmed.ok).toBe(false);
+		expect(peerBeforeLaunchConfirmed.error).toContain("尚未确认原会话已启动");
+
+		// 3) 写入原启动已确认事实并移入 review（真实 a10e8 形态）
+		const existingOp = await readBacklogTaskStartReadinessOperation(scope.workspaceId, card.id, card.createdAt);
+		if (!existingOp) throw new Error("缺少 readiness 操作记录");
+		await writeBacklogTaskStartReadinessOperation({
+			...existingOp,
+			agentProcessLaunchConfirmedAtEpochMs: launchBoundary + 100,
+		});
+		await moveCard(card.id, "review");
+
+		// 3a) 未授权裸 startTaskSession 仍被拒绝
+		const rawBareStart = await startSession({
+			taskId: card.id,
+			prompt: card.prompt,
+			baseRef: "main",
+			agentId: "antigravity",
+		});
+		expect(rawBareStart.ok).toBe(false);
+		expect(rawBareStart.error).toContain("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress");
+
+		// 3b) 外部 explicit_resume 带非空 prompt 被拒绝，空 prompt 放行
+		const restartResumption = createPriorAgentConversationResumption("user_requested_agent_session_restart");
+		const externalFreshPromptStart = await startSession(
+			{
+				taskId: card.id,
+				prompt: "试图借道发送新提示词",
+				baseRef: "main",
+				agentId: "antigravity",
+				priorAgentConversationResumption: restartResumption,
+			},
+			{ kind: "explicit_resume" },
+		);
+		expect(externalFreshPromptStart.ok).toBe(false);
+		expect(externalFreshPromptStart.error).toContain(
+			"taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress",
+		);
+
+		const externalValidResume = await startSession(
+			{
+				taskId: card.id,
+				prompt: "",
+				baseRef: "main",
+				agentId: "antigravity",
+				priorAgentConversationResumption: restartResumption,
+			},
+			{ kind: "explicit_resume" },
+		);
+		expect(externalValidResume.ok).toBe(true);
+
+		// 3c) 创建 Antigravity Peer 会话成功，且 durable 恢复 Peer 也成功
+		const peerCreated = await createPeer(card.id, card.createdAt, "peer-confirmed", "请协助排查侧会话问题");
+		expect(peerCreated.ok, peerCreated.error ?? undefined).toBe(true);
+		expect(peerCreated.creation?.status).toBe("started");
+		const peerSessionId = peerCreated.creation?.taskConversationSessionId;
+		const peerNativeId = peerCreated.summary?.agentNativeConversationSessionIdentity?.nativeSessionId;
+		if (!peerSessionId || !peerNativeId) throw new Error("Peer 会话缺少身份");
+
+		const peerResumed = await runtimeApi.resumeTaskConversationSession(
+			scope,
+			{
+				taskId: card.id,
+				taskConversationSessionId: peerSessionId,
+				expectedNativeConversationSessionId: peerNativeId,
+				expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+			},
+			evidence,
+		);
+		expect(peerResumed.ok, peerResumed.error ?? undefined).toBe(true);
+
+		// 3d) kanban task resume（主会话退出后续接）成功
+		const currentMain = liveSessions.get(card.id);
+		if (!currentMain) throw new Error("缺少主会话摘要");
+		await saveSession(
+			runtimeTaskSessionSummarySchema.parse({
+				...currentMain,
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "review",
+				pid: null,
+			}),
+		);
+		const resumedMain = await taskCardActionApi.resumeTaskCardMainAgentSessionWithoutResendingPrompt(scope, {
+			taskId: card.id,
+		});
+		expect(
+			resumedMain.mainAgentSessionResumeOutcome,
+			resumedMain.mainAgentSessionResumeFailureMessage ?? undefined,
+		).toBe("agent_session_resumed");
+
+		// 3e) 程序化/命令结果唤醒与通道切换授权均成功
+		for (const reason of [
+			"programmatic_or_human_message_wake",
+			"task_owned_command_result_delivery_wake",
+			"agent_session_transport_switch",
+		] as const) {
+			const isSwitch = reason === "agent_session_transport_switch";
+			const wakeResult = await startSession(
+				{
+					taskId: card.id,
+					prompt: isSwitch ? card.prompt : "",
+					baseRef: "main",
+					agentId: "antigravity",
+					priorAgentConversationResumption: createPriorAgentConversationResumption(
+						isSwitch ? "agent_session_transport_channel_switch" : "task_owned_command_result_delivery_wake",
+					),
+				},
+				{ kind: "existing_session_resume", reason },
+			);
+			expect(wakeResult.ok, wakeResult.error ?? undefined).toBe(true);
+		}
+
+		// 3f) 非交接任务的 Done 重开（reopen_from_done）在 waiting_for_evidence 下放行
+		const closureOperationId = globalThis.crypto.randomUUID();
+		const closureRecord = taskClosureRecordSchema.parse({
+			closureRequestId: closureOperationId,
+			taskIdentity: {
+				workspaceId: scope.workspaceId,
+				taskId: card.id,
+				taskIncarnationCreatedAtEpochMs: card.createdAt,
+			},
+			details: { outcome: "closure_outcome_unspecified" },
+			recordedAtEpochMs: Date.now(),
+			actor: {},
+			eventKind: "closed",
+			previousClosureRequestId: null,
+			isCurrentlyClosed: true,
+			archiveManifest: {
+				archiveDirectory: "",
+				headCommit: null,
+				persistentHeadReference: null,
+				verifiedAtEpochMs: null,
+				availability: "historical_artifacts_unavailable",
+				preservedFileCount: 0,
+				selectedArtifactRelativePaths: [],
+			},
+		});
+		await writeTaskClosureOperation({
+			schemaVersion: 1,
+			taskIdentity: closureRecord.taskIdentity,
+			workspacePath: scope.workspacePath,
+			sourceWorktreePath: null,
+			sourceBoardColumnId: "trash",
+			sourceTaskUpdatedAtEpochMs: card.updatedAt,
+			request: { taskId: card.id },
+			intent: TASK_MUTATION_INTENT_FOR_TEST_FIXTURE,
+			progress: {
+				closureRequestId: closureOperationId,
+				phase: "cancelled",
+				lastError: null,
+				attemptCount: 0,
+				nextRetryAtEpochMs: null,
+				recoveryCondition: null,
+			},
+			archiveManifest: closureRecord.archiveManifest,
+			closureRecord,
+			lastAttemptRuntimeInstanceId: null,
+			lastRecoveryProbeFingerprint: null,
+			reopening: {
+				request: { taskId: card.id, reopeningRequestId: closureOperationId },
+				reopeningRequestId: closureOperationId,
+				intent: TASK_MUTATION_INTENT_FOR_TEST_FIXTURE,
+				phase: "resuming_session",
+				sourceTaskUpdatedAtEpochMs: card.updatedAt,
+				startedAtEpochMs: card.updatedAt,
+				lastError: null,
+			},
+		});
+		const reopenResult = await startSession(
+			{
+				taskId: card.id,
+				prompt: "",
+				baseRef: "main",
+				agentId: "antigravity",
+				priorAgentConversationResumption: { resumptionCause: "reopen_task_from_done" },
+			},
+			{ kind: "reopen_from_done", closureOperationId },
+		);
+		expect(reopenResult.ok, reopenResult.error ?? undefined).toBe(true);
+
+		// 3g & 3g-2) 跨任务伪造 workspaceTaskId（无论宿主卡是否存在 pendingBacklogStart）必须被拒绝（RVF F9 + FR-1）
+		const otherCard = await addCard("in_progress", "另一张任务卡", "[TEST]另一张卡", false);
+		for (const [taskId, workspaceTaskId] of [
+			[otherCard.id, card.id],
+			[card.id, otherCard.id],
+		] as const) {
+			const crossTask = await startSession(
+				{
+					taskId,
+					workspaceTaskId,
+					prompt: "",
+					baseRef: "main",
+					agentId: "antigravity",
+					priorAgentConversationResumption: restartResumption,
+				},
+				{ kind: "explicit_resume" },
+			);
+			expect(crossTask.ok).toBe(false);
+			expect(crossTask.error).toContain("目标会话不属于当前宿主任务");
+		}
+
+		// 3h) 显式 Stop 的主会话交接目标不能被 existing_session_resume 绕过拉起（RVF F1）
+		const stoppedHandoverTargetId = `task-conversation-session-${globalThis.crypto.randomUUID()}`;
+		await mutateWorkspaceState(scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) => ({
+					...column,
+					cards: column.cards.map((entry) =>
+						entry.id !== card.id
+							? entry
+							: {
+									...entry,
+									mainTaskConversationSessionId: stoppedHandoverTargetId,
+									taskMainSessionHandover: {
+										handoverId: globalThis.crypto.randomUUID(),
+										status: "awaiting_user_message" as const,
+										createdAt: Date.now(),
+										updatedAt: Date.now(),
+										sourceTaskConversationSessionId: card.id,
+										sourceAgentId: "antigravity" as const,
+										targetTaskConversationSessionId: stoppedHandoverTargetId,
+										destination: { kind: "new_agent_session" as const, agentId: "antigravity" as const },
+										userContextNotes: "",
+										additionalPlanReferencePaths: [],
+										materialDirectoryPath: "",
+										errorMessage: null,
+										reportDeliveryStartedAt: null,
+										targetSessionStartupCompletedAt: Date.now(),
+										reportDeliveryAttempt: 1,
+										automaticRecovery: {
+											classification: "execution_prohibited" as const,
+											stage: "preparing_target_session" as const,
+											evidenceFingerprint: "explicit-user-stop",
+											attemptCount: 1,
+											lastAttemptAt: Date.now(),
+											nextAttemptAt: null,
+											recheckCondition: "等待用户显式恢复",
+											reason: "用户已显式停止交接。",
+										},
+									},
+								},
+					),
+				})),
+			},
+			value: null,
+		}));
+		const wakeStoppedHandover = await startSession(
+			{
+				taskId: stoppedHandoverTargetId,
+				workspaceTaskId: card.id,
+				prompt: "",
+				baseRef: "main",
+				agentId: "antigravity",
+				priorAgentConversationResumption: createPriorAgentConversationResumption(
+					"task_owned_command_result_delivery_wake",
+				),
+			},
+			{ kind: "existing_session_resume", reason: "task_owned_command_result_delivery_wake" },
+		);
+		expect(wakeStoppedHandover.ok).toBe(false);
+		expect(wakeStoppedHandover.error).toContain("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress");
 	});
 });

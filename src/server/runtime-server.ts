@@ -1425,6 +1425,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		requestPlannedHandoverRestartPreservingHostedAgentSessions,
 		requestRuntimeStopTerminatingHostedAgentSessions,
 		queuedTaskPromptDeliveryDispatcher,
+		hasConfirmedTurnCompletion: (input) =>
+			recoverableHookReviewLifecycleEventDeliveries.hasConfirmedTurnCompletion(input),
 	});
 	// 单飞恢复扫描只处理已登记的会话操作；无需浏览器保持打开。
 	const reconcileConversationSessions = () => {
@@ -1537,16 +1539,22 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				if (!card) throw new Error("原任务已不存在");
 				const originatingSessionLaunchSettings =
 					summary?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings;
-				const restored = await runtimeApi.startTaskSession(scope, {
-					taskId: record.originatingConversationSessionId,
-					workspaceTaskId: record.taskId,
-					prompt: "",
-					baseRef: card.baseRef ?? "main",
-					codexReasoningEffortOverride: originatingSessionLaunchSettings
-						? originatingSessionLaunchSettings.codexReasoningEffortOverride
-						: card.codexReasoningEffortOverride,
-					priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
-				});
+				const restored = await runtimeApi.startTaskSession(
+					scope,
+					{
+						taskId: record.originatingConversationSessionId,
+						workspaceTaskId: record.taskId,
+						prompt: "",
+						baseRef: card.baseRef ?? "main",
+						codexReasoningEffortOverride: originatingSessionLaunchSettings
+							? originatingSessionLaunchSettings.codexReasoningEffortOverride
+							: card.codexReasoningEffortOverride,
+						priorAgentConversationResumption: { resumptionCause: "task_owned_command_result_delivery_wake" },
+					},
+					undefined,
+					undefined,
+					{ kind: "existing_session_resume", reason: "task_owned_command_result_delivery_wake" },
+				);
 				summary = restored.summary;
 				if (
 					!restored.ok ||
@@ -2094,7 +2102,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				disposeProjectRuntime,
 				duplicateProjectConsolidationService,
 				warn: deps.warn,
-				buildProjectsPayload: deps.workspaceRegistry.buildProjectsPayload,
+				buildProjectsPayload: deps.workspaceRegistry.buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability,
 				getAllProjectsTaskGroupQuerySnapshot: deps.workspaceRegistry.getAllProjectsTaskGroupQuerySnapshot,
 				listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon:
 					deps.workspaceRegistry.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon,
@@ -2584,9 +2592,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		// ── End passcode gate ─────────────────────────────────────────────────
 		(request as IncomingMessage & { __kanbanUpgradeHandled?: boolean }).__kanbanUpgradeHandled = true;
 		const requestedWorkspaceId = requestUrl.searchParams.get("workspaceId")?.trim() || null;
+		const forceRecheckPeerAvailability = requestUrl.searchParams.get("forceRecheck") === "1";
 		deps.runtimeStateHub.handleUpgrade(request, socket, head, {
 			requestedWorkspaceId,
 			initialWorkspaceMetadataProbeScope: parseWorkspaceMetadataProbeScopeFromRuntimeStateStreamUrl(requestUrl),
+			forceRecheckPeerAvailability,
 		});
 	});
 	// [tui-freeze] 诊断:终端回显链路与所有任务的输入处理共享这个 Node 事件循环,
@@ -2605,7 +2615,18 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	});
 	const terminalWebSocketBridge = createTerminalWebSocketBridge({
 		server,
-		resolveTerminalManager: (workspaceId) => deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId),
+		resolveTerminalManager: async (workspaceId) => {
+			const existing = deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId);
+			if (existing) return existing;
+			const registeredScope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId).catch(
+				() => null,
+			);
+			if (!registeredScope) return null;
+			return await deps.workspaceRegistry.ensureTerminalManagerForWorkspace(
+				registeredScope.workspaceId,
+				registeredScope.repoPath,
+			);
+		},
 		isTerminalIoWebSocketPath: (pathname) => normalizeRequestPath(pathname) === "/api/terminal/io",
 		isTerminalControlWebSocketPath: (pathname) => normalizeRequestPath(pathname) === "/api/terminal/control",
 		validateUpgradeSession:
@@ -2745,6 +2766,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	peerKanbanInstanceIngressServerManager = createPeerKanbanInstanceIngressServerManager({
 		acceptAuthenticatedTerminalWebSocketUpgrade:
 			terminalWebSocketBridge.acceptAuthenticatedUpgradeFromPeerKanbanInstanceIngress,
+		acceptAuthenticatedPeerStateStreamWebSocketUpgrade: deps.runtimeStateHub.handlePeerInstanceStateStreamUpgrade,
+		onPeerAccessSettingsChanged: deps.runtimeStateHub.notifyPeerAccessSettingsChanged,
 		createTrpcContextForPeerKanbanInstanceAccessor: createTrpcContext,
 		warn: deps.warn,
 	});

@@ -2,8 +2,14 @@ import {
 	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_CODE,
 	TERMINAL_RESTORE_MIRROR_REPLACED_CLOSE_REASON_PREFIX,
 } from "@runtime-contract";
+import {
+	PEER_TERMINAL_WS_CLOSE_CODE_FORBIDDEN,
+	PEER_TERMINAL_WS_CLOSE_CODE_PEER_UNREACHABLE,
+	PEER_TERMINAL_WS_CLOSE_CODE_UNAUTHORIZED,
+} from "@runtime-peer-kanban-instance-terminal-websocket-close-codes";
 import { Terminal as HeadlessTerminal } from "@xterm/headless";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { notifyPeerKanbanInstanceRecovered } from "@/runtime/peer-kanban-instance-recovery-events";
 import { SHELL_SESSION_TERMINAL_COLS, TASK_SESSION_TERMINAL_COLS } from "@/runtime/task-session-geometry";
 import * as runtimeTrpcClientQueryModule from "@/runtime/trpc-client";
 import type { RuntimeTerminalWsResizeMessage } from "@/runtime/types";
@@ -2645,5 +2651,127 @@ describe("persistent-terminal-manager", () => {
 		});
 
 		expect(webglAddonConstructions.count).toBe(0);
+	});
+
+	it.each([
+		[PEER_TERMINAL_WS_CLOSE_CODE_FORBIDDEN, "权限不足，需 act_as_user"],
+		[PEER_TERMINAL_WS_CLOSE_CODE_UNAUTHORIZED, "访问令牌已失效"],
+	])("收到跨实例确定性永久拒绝关闭码 %d 时立即停止重连并显示服务端原因，不报连续失败三次", (closeCode, reason) => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({
+			...appearance,
+			taskId: "task-a",
+			workspaceId: "peer12345678~workspace-1",
+		});
+		const onLastError = vi.fn();
+		terminal.subscribe({ onLastError });
+		try {
+			const control = findNewestTerminalSocket("control");
+			const socketCountBeforeClose = webSocketInstances.length;
+			control.closeFromServerWithCode(closeCode, reason);
+
+			expect(onLastError).toHaveBeenLastCalledWith(reason);
+			vi.advanceTimersByTime(60_000);
+			// 永久拒绝期间不再创建新的重连 socket。
+			expect(webSocketInstances).toHaveLength(socketCountBeforeClose);
+			expect(onLastError).not.toHaveBeenCalledWith(expect.stringContaining("已连续失败三次"));
+
+			// 手动重试或收到权限升级恢复事件后重新建连。
+			notifyPeerKanbanInstanceRecovered({
+				persistentKanbanInstanceId: "peer12345678",
+				kind: "terminal_permission_granted",
+			});
+			expect(webSocketInstances.length).toBeGreaterThan(socketCountBeforeClose);
+		} finally {
+			disposeAllPersistentTerminalsForWorkspace("peer12345678~workspace-1");
+		}
+	});
+
+	it("收到 4502（对端暂不可达）时不消耗三次恢复预算，并在收到对端恢复事件后立即重连", () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({
+			...appearance,
+			taskId: "task-a",
+			workspaceId: "peer12345678~workspace-1",
+		});
+		const onLastError = vi.fn();
+		terminal.subscribe({ onLastError });
+		try {
+			// 连续 4 次 4502 关闭都不应触发「终端画面恢复已连续失败三次」锁死。
+			for (let index = 0; index < 4; index++) {
+				const control = findNewestTerminalSocket("control");
+				control.closeFromServerWithCode(PEER_TERMINAL_WS_CLOSE_CODE_PEER_UNREACHABLE, "所属实例暂不可达");
+				expect(onLastError).toHaveBeenLastCalledWith("所属实例暂不可达");
+				expect(onLastError).not.toHaveBeenCalledWith(expect.stringContaining("已连续失败三次"));
+				vi.advanceTimersByTime(5_500);
+			}
+			const countBeforeRecovery = webSocketInstances.length;
+			// 再次 4502 进入退避后，对端恢复事件应立即打断退避建连。
+			findNewestTerminalSocket("control").closeFromServerWithCode(
+				PEER_TERMINAL_WS_CLOSE_CODE_PEER_UNREACHABLE,
+				"所属实例暂不可达",
+			);
+			notifyPeerKanbanInstanceRecovered({
+				persistentKanbanInstanceId: "peer12345678",
+				kind: "reachable",
+			});
+			expect(webSocketInstances.length).toBeGreaterThan(countBeforeRecovery);
+		} finally {
+			disposeAllPersistentTerminalsForWorkspace("peer12345678~workspace-1");
+		}
+	});
+
+	it("快照恢复超时仅在 controlSocket.onopen 之后开始计时，远端项目等待 10s", () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({
+			...appearance,
+			taskId: "task-a",
+			workspaceId: "peer12345678~workspace-1",
+		});
+		const onLastError = vi.fn();
+		terminal.subscribe({ onLastError });
+		try {
+			const control = findNewestTerminalSocket("control");
+			// 握手尚未 onopen：推进 15 秒不应触发快照恢复超时。
+			vi.advanceTimersByTime(15_000);
+			expect(onLastError).not.toHaveBeenCalledWith(expect.stringContaining("未取得有效进展"));
+
+			// onopen 后开始计 10s（6s 时未超时，10s 时超时）。
+			control.onopen?.(new Event("open"));
+			vi.advanceTimersByTime(6_000);
+			expect(onLastError).not.toHaveBeenCalledWith(expect.stringContaining("未取得有效进展"));
+			vi.advanceTimersByTime(4_100);
+			expect(onLastError).toHaveBeenLastCalledWith(expect.stringContaining("未取得有效进展"));
+		} finally {
+			disposeAllPersistentTerminalsForWorkspace("peer12345678~workspace-1");
+		}
+	});
+
+	it("4403 权限不足永久拒绝态忽略普通 reachable 恢复事件，仅在 terminal_permission_granted 时重连", () => {
+		vi.useFakeTimers();
+		const terminal = ensurePersistentTerminal({
+			...appearance,
+			taskId: "task-a",
+			workspaceId: "peer12345678~workspace-1",
+		});
+		const onLastError = vi.fn();
+		terminal.subscribe({ onLastError });
+		try {
+			findNewestTerminalSocket("control").closeFromServerWithCode(PEER_TERMINAL_WS_CLOSE_CODE_FORBIDDEN, "权限不足");
+			const countAfter4403 = webSocketInstances.length;
+			notifyPeerKanbanInstanceRecovered({
+				persistentKanbanInstanceId: "peer12345678",
+				kind: "reachable",
+			});
+			expect(webSocketInstances.length).toBe(countAfter4403);
+
+			notifyPeerKanbanInstanceRecovered({
+				persistentKanbanInstanceId: "peer12345678",
+				kind: "terminal_permission_granted",
+			});
+			expect(webSocketInstances.length).toBeGreaterThan(countAfter4403);
+		} finally {
+			disposeAllPersistentTerminalsForWorkspace("peer12345678~workspace-1");
+		}
 	});
 });

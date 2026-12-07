@@ -3,6 +3,9 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { type WebSocket, WebSocketServer } from "ws";
+import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../../../src/core/peer-kanban-instance-state-stream-contract";
+import { buildRuntimeStateEntityUpdate } from "../../../src/core/runtime-state-stream-entity-synchronization";
 import {
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
 	upsertPairedPeerKanbanInstance,
@@ -135,7 +138,14 @@ describe("聚合方状态源", () => {
 		const suspended = await startFakeOwningInstance(hanging);
 		await pair("aaaaaaaaaaaa", "healthy", healthy.url);
 		await pair("cccccccccccc", "suspended", suspended.url);
-		const source = createPeerKanbanInstanceRuntimeStateSource();
+		const source = createPeerKanbanInstanceRuntimeStateSource({
+			timing: {
+				workspaceStateReadTimeoutMs: 400,
+				handshakeProbeTimeoutMs: 150,
+				consecutiveTransientFailuresBeforeUnreachable: 1,
+				enablePeerStateStreamWebSocket: false,
+			},
+		});
 		let changeNotifications = 0;
 		source.setProjectCatalogsChangedListener(() => {
 			changeNotifications += 1;
@@ -232,7 +242,14 @@ describe("聚合方状态源", () => {
 		const silent = await startFakeOwningInstance({ hang: false, projectName: "silent" });
 		await pair("aaaaaaaaaaaa", "advertising", advertising.url);
 		await pair("cccccccccccc", "silent", silent.url);
-		const source = createPeerKanbanInstanceRuntimeStateSource();
+		const source = createPeerKanbanInstanceRuntimeStateSource({
+			timing: {
+				workspaceStateReadTimeoutMs: 400,
+				handshakeProbeTimeoutMs: 150,
+				consecutiveTransientFailuresBeforeUnreachable: 1,
+				enablePeerStateStreamWebSocket: false,
+			},
+		});
 		await source.refreshProjectCatalogs();
 		const owners = Object.fromEntries(
 			source.listPeerProjectSummaries().map((project) => [project.id, project.owningPeerKanbanInstance]),
@@ -354,5 +371,640 @@ describe("聚合方状态源", () => {
 		expect(await readdir(snapshotDirectory)).toEqual(["aaaaaaaaaaaa.json"]);
 		await removePeerKanbanInstanceProjectCatalogSnapshot("aaaaaaaaaaaa");
 		expect(await readdir(snapshotDirectory)).toEqual([]);
+	}, 30_000);
+
+	it("滞回判离线：大看板超时但轻量握手成功时不翻为 unreachable；连续三次临时失败才标离线，forceRecheckPeer 可穿透退避", async () => {
+		const home = createTempDir("kanban-peer-hysteresis-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		let hangGetState = false;
+		let hangHandshake = false;
+		const server = createServer((request, response) => {
+			const path = new URL(request.url ?? "/", "http://localhost").pathname.replace("/api/trpc/", "");
+			if (path === "projects.list") {
+				trpcResult(response, {
+					currentProjectId: null,
+					projects: [
+						{
+							id: "proj",
+							path: "/owner/proj",
+							name: "proj",
+							taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+							availability: { status: "available" },
+						},
+					],
+				});
+				return;
+			}
+			if (path === "peerInstanceAccess.handshakeWithOwningInstance") {
+				if (hangHandshake) return;
+				trpcResult(response, {
+					owningPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+					owningDisplayName: "owner",
+					owningPeerProtocolVersion: 1,
+					owningKanbanRuntimeCodeVersion: "0.0.0",
+					grantId: "grant-aaaaaaaaaaaa",
+					grantedPermissionLevel: "read",
+					acceptsNewTasksFromPeerInstances: false,
+					releasesTasksToPeerInstances: false,
+				});
+				return;
+			}
+			if (path === "workspace.getState") {
+				if (hangGetState) return;
+				trpcResult(response, {
+					repoPath: "/owner/proj",
+					statePath: "/owner/state",
+					git: { currentBranch: "main", defaultBranch: "main", branches: [] },
+					revision: 1,
+					board: { columns: [] },
+					sessions: {},
+				});
+				return;
+			}
+			response.writeHead(404).end();
+		});
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		await pair("aaaaaaaaaaaa", "owner", url);
+
+		const source = createPeerKanbanInstanceRuntimeStateSource({
+			timing: {
+				workspaceStateReadTimeoutMs: 250,
+				handshakeProbeTimeoutMs: 150,
+				consecutiveTransientFailuresBeforeUnreachable: 3,
+				activeCatalogRetryInitialDelayMs: 60_000,
+				idleCatalogRetryInitialDelayMs: 60_000,
+				enablePeerStateStreamWebSocket: false,
+			},
+		});
+		try {
+			await source.refreshProjectCatalogs();
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe("reachable");
+
+			// 仅 workspace.getState 超时，但轻量 handshake 仍成功：对端在线但繁忙，保持 reachable。
+			hangGetState = true;
+			await expect(source.readWorkspaceState("aaaaaaaaaaaa~proj")).rejects.toBeInstanceOf(
+				PeerKanbanInstanceWorkspaceStateUnavailableError,
+			);
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe("reachable");
+
+			// 连 handshake 也超时：前两次临时失败仍保留 reachable（滞回），第三次才翻转 unreachable。
+			hangHandshake = true;
+			await expect(source.readWorkspaceState("aaaaaaaaaaaa~proj")).rejects.toBeInstanceOf(
+				PeerKanbanInstanceWorkspaceStateUnavailableError,
+			);
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe("reachable");
+			await expect(source.readWorkspaceState("aaaaaaaaaaaa~proj")).rejects.toBeInstanceOf(
+				PeerKanbanInstanceWorkspaceStateUnavailableError,
+			);
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe("reachable");
+			await expect(source.readWorkspaceState("aaaaaaaaaaaa~proj")).rejects.toBeInstanceOf(
+				PeerKanbanInstanceWorkspaceStateUnavailableError,
+			);
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe("unreachable");
+			expect(source.listPeerProjectSummaries().map((project) => project.id)).toEqual(["aaaaaaaaaaaa~proj"]);
+
+			// 恢复后普通 refresh 仍在 60s 退避期，但 forceRecheckPeer 立即穿透退避恢复在线。
+			hangGetState = false;
+			hangHandshake = false;
+			await source.refreshProjectCatalogs();
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe("unreachable");
+			await source.forceRecheckPeer?.("aaaaaaaaaaaa~proj");
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe("reachable");
+		} finally {
+			source.close?.();
+		}
+	}, 30_000);
+
+	it("对端状态流 WebSocket：实时推送目录、基线快照与增量 delta，readWorkspaceState 零 HTTP 命中；401 立即撤权清缓存", async () => {
+		const home = createTempDir("kanban-peer-state-stream-ws-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const wss = new WebSocketServer({ noServer: true });
+		let httpGetStateCount = 0;
+		let rejectNextWsWith401 = false;
+		const activePeerSocketRef: { current: WebSocket | null } = { current: null };
+		const baseBoard = {
+			repoPath: "/owner/proj",
+			statePath: "/owner/state",
+			git: { currentBranch: "main", defaultBranch: "main", branches: [] },
+			revision: 1,
+			board: {
+				columns: [
+					{
+						id: "in_progress",
+						title: "In Progress",
+						cards: [],
+					},
+				],
+			},
+			sessions: {},
+		};
+		const updatedBoard = {
+			...baseBoard,
+			revision: 2,
+			board: {
+				columns: [
+					{
+						id: "in_progress",
+						title: "In Progress",
+						cards: [
+							{
+								id: "task1",
+								title: "流推送新卡",
+								prompt: "测试流增量",
+								startInPlanMode: false,
+								autoReviewEnabled: false,
+								autoReviewMode: "commit",
+								baseRef: "main",
+								createdAt: 100,
+								updatedAt: 100,
+							},
+						],
+					},
+				],
+			},
+		};
+		const server = createServer((request, response) => {
+			const path = new URL(request.url ?? "/", "http://localhost").pathname.replace("/api/trpc/", "");
+			if (path === "workspace.getState") httpGetStateCount += 1;
+			response.writeHead(404).end();
+		});
+		server.on("upgrade", (request, socket, head) => {
+			const url = new URL(request.url ?? "/", "http://localhost");
+			if (url.pathname !== PEER_KANBAN_INSTANCE_STATE_STREAM_PATH) {
+				socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+				return;
+			}
+			if (rejectNextWsWith401) {
+				socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+				return;
+			}
+			wss.handleUpgrade(request, socket, head, (ws) => {
+				activePeerSocketRef.current = ws;
+				ws.send(
+					JSON.stringify({
+						type: "peer_stream_hello",
+						runtimeGenerationId: "gen-1",
+						owningInstanceAdvertisedAccess: {
+							grantedPermissionLevel: "read",
+							acceptsNewTasksFromPeerInstances: false,
+							releasesTasksToPeerInstances: false,
+							peerProtocolVersionCompatible: true,
+						},
+					}),
+				);
+				ws.send(
+					JSON.stringify({
+						type: "peer_projects_updated",
+						projects: [
+							{
+								id: "proj",
+								path: "/owner/proj",
+								name: "proj",
+								taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+								availability: { status: "available" },
+							},
+						],
+						owningInstanceAdvertisedAccess: {
+							grantedPermissionLevel: "read",
+							acceptsNewTasksFromPeerInstances: false,
+							releasesTasksToPeerInstances: false,
+							peerProtocolVersionCompatible: true,
+						},
+					}),
+				);
+				ws.on("message", (raw) => {
+					const msg = JSON.parse(String(raw)) as { type: string; workspaceIds?: string[] };
+					if (msg.type === "subscribe_workspaces" && msg.workspaceIds?.includes("proj")) {
+						ws.send(
+							JSON.stringify({
+								type: "peer_workspace_snapshot",
+								workspaceId: "proj",
+								sequenceNumber: 1,
+								workspaceState: baseBoard,
+							}),
+						);
+						const delta = buildRuntimeStateEntityUpdate(
+							{
+								type: "snapshot",
+								currentProjectId: "proj",
+								projects: [],
+								workspaceState: baseBoard as never,
+								workspaceMetadata: null,
+								notificationLog: [],
+							},
+							{
+								type: "workspace_state_updated",
+								workspaceId: "proj",
+								workspaceState: updatedBoard as never,
+							},
+						);
+						if (delta) {
+							ws.send(
+								JSON.stringify({
+									type: "peer_workspace_delta",
+									workspaceId: "proj",
+									previousSequenceNumber: 1,
+									sequenceNumber: 2,
+									update: delta,
+								}),
+							);
+						}
+					}
+				});
+			});
+		});
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		await pair("aaaaaaaaaaaa", "owner", url);
+
+		const removedPeers: string[] = [];
+		const pushedRevisions: number[] = [];
+		const source = createPeerKanbanInstanceRuntimeStateSource({
+			lastReadWorkspaceBoardStore: {
+				currentPurgeGenerationOfPeer: () => 0,
+				record: () => undefined,
+				read: async () => null,
+				removeAllOfPeer: async (peerId) => {
+					removedPeers.push(peerId);
+				},
+				flush: async () => undefined,
+			},
+		});
+		try {
+			source.setWorkspaceStateUpdatedListener?.((_workspaceId, workspaceState) => {
+				pushedRevisions.push(workspaceState.revision);
+			});
+			source.setWatchedPeerWorkspaceIds?.(new Set(["aaaaaaaaaaaa~proj"]));
+			source.setActiveStreamConsumption?.(true);
+			await vi.waitFor(() => {
+				expect(pushedRevisions).toContain(2);
+			});
+			const syncedState = await source.readWorkspaceState("aaaaaaaaaaaa~proj");
+			expect(syncedState.revision).toBe(2);
+			expect(syncedState.board.columns[0]?.cards[0]?.title).toBe("流推送新卡");
+			expect(httpGetStateCount).toBe(0);
+
+			// 模拟对端撤权：关流后重连返回 401，立即标 access_denied 并清缓存。
+			rejectNextWsWith401 = true;
+			activePeerSocketRef.current?.close(1008, "grant_revoked");
+			await vi.waitFor(
+				() => {
+					expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe(
+						"access_denied",
+					);
+				},
+				{ timeout: 4_000 },
+			);
+			expect(removedPeers).toContain("aaaaaaaaaaaa");
+		} finally {
+			source.close?.();
+			await new Promise<void>((resolve) => wss.close(() => resolve()));
+		}
+	}, 30_000);
+
+	it("迟到的 HTTP 目录响应不覆盖已确认的 401 撤权，且在途旧 revision HTTP 看板不倒退状态流新 revision", async () => {
+		const home = createTempDir("kanban-peer-state-stream-races-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const wss = new WebSocketServer({ noServer: true });
+		const releaseSlowCatalogHttpRef: { current: (() => void) | null } = { current: null };
+		const releaseSlowBoardHttpRef: { current: (() => void) | null } = { current: null };
+		const activeSocketRef: { current: WebSocket | null } = { current: null };
+		let rejectWs401 = false;
+
+		const boardRev1 = {
+			repoPath: "/owner/proj",
+			statePath: "/owner/state",
+			git: { currentBranch: "main", defaultBranch: "main", branches: [] },
+			revision: 1,
+			board: { columns: [{ id: "in_progress", title: "In Progress", cards: [] }] },
+			sessions: {},
+		};
+		const boardRev2 = {
+			...boardRev1,
+			revision: 2,
+		};
+
+		const server = createServer((request, response) => {
+			const path = new URL(request.url ?? "/", "http://localhost").pathname.replace("/api/trpc/", "");
+			if (path === "projects.list") {
+				releaseSlowCatalogHttpRef.current = () =>
+					trpcResult(response, {
+						currentProjectId: null,
+						projects: [
+							{
+								id: "proj",
+								path: "/owner/proj",
+								name: "proj",
+								taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+								availability: { status: "available" },
+							},
+						],
+					});
+				return;
+			}
+			if (path === "peerInstanceAccess.handshakeWithOwningInstance") {
+				return trpcResult(response, {
+					owningPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+					owningDisplayName: "owner",
+					owningPeerProtocolVersion: 1,
+					owningKanbanRuntimeCodeVersion: "0.0.0",
+					grantId: "grant-aaaaaaaaaaaa",
+					grantedPermissionLevel: "read",
+					acceptsNewTasksFromPeerInstances: false,
+					releasesTasksToPeerInstances: false,
+				});
+			}
+			if (path === "workspace.getState") {
+				releaseSlowBoardHttpRef.current = () => trpcResult(response, boardRev1);
+				return;
+			}
+			response.writeHead(404).end();
+		});
+		server.on("upgrade", (request, socket, head) => {
+			if (rejectWs401) {
+				socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+				return;
+			}
+			wss.handleUpgrade(request, socket, head, (ws) => {
+				activeSocketRef.current = ws;
+				ws.send(
+					JSON.stringify({
+						type: "peer_stream_hello",
+						runtimeGenerationId: "gen-1",
+						owningInstanceAdvertisedAccess: {
+							grantedPermissionLevel: "read",
+							acceptsNewTasksFromPeerInstances: false,
+							releasesTasksToPeerInstances: false,
+							peerProtocolVersionCompatible: true,
+						},
+					}),
+				);
+				ws.send(
+					JSON.stringify({
+						type: "peer_projects_updated",
+						projects: [
+							{
+								id: "proj",
+								path: "/owner/proj",
+								name: "proj",
+								taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+								availability: { status: "available" },
+							},
+						],
+						owningInstanceAdvertisedAccess: {
+							grantedPermissionLevel: "read",
+							acceptsNewTasksFromPeerInstances: false,
+							releasesTasksToPeerInstances: false,
+							peerProtocolVersionCompatible: true,
+						},
+					}),
+				);
+				ws.on("message", (raw) => {
+					const msg = JSON.parse(String(raw)) as { type: string; workspaceIds?: string[] };
+					if (msg.type === "subscribe_workspaces" && msg.workspaceIds?.includes("proj")) {
+						ws.send(
+							JSON.stringify({
+								type: "peer_workspace_snapshot",
+								workspaceId: "proj",
+								sequenceNumber: 1,
+								workspaceState: boardRev2,
+							}),
+						);
+					}
+				});
+			});
+		});
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		await pair("aaaaaaaaaaaa", "owner", url);
+
+		const source = createPeerKanbanInstanceRuntimeStateSource({
+			timing: { streamDisconnectGraceMs: 120 },
+		});
+		try {
+			// 先发起挂起的 HTTP 目录读取与 HTTP 看板读取（返回 rev 1）。
+			const slowCatalogRead = source.refreshProjectCatalogs();
+			const slowBoardRead = source.readWorkspaceState("aaaaaaaaaaaa~proj");
+			await vi.waitFor(() => {
+				expect(releaseSlowCatalogHttpRef.current).not.toBeNull();
+				expect(releaseSlowBoardHttpRef.current).not.toBeNull();
+			});
+
+			// 在 HTTP 尚未返回期间激活状态流并推送 rev 2。
+			source.setWatchedPeerWorkspaceIds?.(new Set(["aaaaaaaaaaaa~proj"]));
+			source.setActiveStreamConsumption?.(true);
+			await vi.waitFor(() => {
+				expect(source.isWorkspaceSyncedByPeerStateStream?.("aaaaaaaaaaaa~proj")).toBe(true);
+			});
+
+			// 释放旧 HTTP rev 1 响应：返回值不得倒退到 rev 1。
+			releaseSlowBoardHttpRef.current?.();
+			const boardResult = await slowBoardRead;
+			expect(boardResult.revision).toBe(2);
+
+			// 再发一次挂起的 HTTP 看板读取（在撤权前发起、撤权后返回）：必须抛出 access_denied 且不得把目录退回 unreachable。
+			const resetSlowBoardRelease = () => {
+				releaseSlowBoardHttpRef.current = null;
+			};
+			resetSlowBoardRelease();
+			const slowBoardReadBeforeRevoke = source.readWorkspaceState("aaaaaaaaaaaa~proj-2");
+			await vi.waitFor(() => {
+				expect(releaseSlowBoardHttpRef.current).not.toBeNull();
+			});
+
+			// 触发 WS 401 撤权。
+			rejectWs401 = true;
+			activeSocketRef.current?.close(1008, "grant_revoked");
+			await vi.waitFor(
+				() => {
+					expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe(
+						"access_denied",
+					);
+				},
+				{ timeout: 4_000 },
+			);
+
+			// 释放撤权前发出的 HTTP 看板读取：应按 access_denied 拒绝且目录仍保持 access_denied。
+			releaseSlowBoardHttpRef.current?.();
+			await expect(slowBoardReadBeforeRevoke).rejects.toMatchObject({
+				unavailableReason: "owning_peer_kanban_instance_access_denied",
+			});
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe(
+				"access_denied",
+			);
+
+			// 释放撤权前已发出的旧 HTTP 目录成功响应：不得将 access_denied 改回 reachable。
+			releaseSlowCatalogHttpRef.current?.();
+			await slowCatalogRead;
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe(
+				"access_denied",
+			);
+		} finally {
+			source.close?.();
+			await new Promise<void>((resolve) => wss.close(() => resolve()));
+		}
+	}, 30_000);
+
+	it("状态流断连宽限期到期保留已知权限档位，forceRecheckPeer 保持心跳，404 自动回退 HTTP 且 426 在升级后恢复", async () => {
+		const home = createTempDir("kanban-peer-state-stream-lifecycle-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const wss = new WebSocketServer({ noServer: true });
+		let upgradeMode: "accept" | "404" | "426" | "drop" = "accept";
+		let pingReceivedCount = 0;
+		const activeSocketRef: { current: WebSocket | null } = { current: null };
+
+		const server = createServer((request, response) => {
+			const path = new URL(request.url ?? "/", "http://localhost").pathname.replace("/api/trpc/", "");
+			if (path === "projects.list") {
+				return trpcResult(response, {
+					currentProjectId: null,
+					projects: [
+						{
+							id: "proj",
+							path: "/owner/proj",
+							name: "proj",
+							taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+							availability: { status: "available" },
+						},
+					],
+				});
+			}
+			if (path === "peerInstanceAccess.handshakeWithOwningInstance") {
+				return trpcResult(response, {
+					owningPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+					owningDisplayName: "owner",
+					owningPeerProtocolVersion: 1,
+					owningKanbanRuntimeCodeVersion: "0.0.0",
+					grantId: "grant-aaaaaaaaaaaa",
+					grantedPermissionLevel: "read",
+					acceptsNewTasksFromPeerInstances: false,
+					releasesTasksToPeerInstances: false,
+				});
+			}
+			response.writeHead(404).end();
+		});
+		server.on("upgrade", (request, socket, head) => {
+			if (upgradeMode === "404") {
+				socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+				return;
+			}
+			if (upgradeMode === "426") {
+				socket.end("HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n");
+				return;
+			}
+			if (upgradeMode === "drop") {
+				socket.destroy();
+				return;
+			}
+			wss.handleUpgrade(request, socket, head, (ws) => {
+				activeSocketRef.current = ws;
+				ws.on("ping", () => {
+					pingReceivedCount += 1;
+				});
+				ws.send(
+					JSON.stringify({
+						type: "peer_stream_hello",
+						runtimeGenerationId: "gen-1",
+						owningInstanceAdvertisedAccess: {
+							grantedPermissionLevel: "read",
+							acceptsNewTasksFromPeerInstances: false,
+							releasesTasksToPeerInstances: false,
+							peerProtocolVersionCompatible: true,
+						},
+					}),
+				);
+				ws.send(
+					JSON.stringify({
+						type: "peer_projects_updated",
+						projects: [
+							{
+								id: "proj",
+								path: "/owner/proj",
+								name: "proj",
+								taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+								availability: { status: "available" },
+							},
+						],
+						owningInstanceAdvertisedAccess: {
+							grantedPermissionLevel: "read",
+							acceptsNewTasksFromPeerInstances: false,
+							releasesTasksToPeerInstances: false,
+							peerProtocolVersionCompatible: true,
+						},
+					}),
+				);
+			});
+		});
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		await pair("aaaaaaaaaaaa", "owner", url);
+
+		const source = createPeerKanbanInstanceRuntimeStateSource({
+			timing: {
+				streamDisconnectGraceMs: 80,
+				consecutiveTransientFailuresBeforeUnreachable: 1,
+			},
+		});
+		try {
+			source.setActiveStreamConsumption?.(true);
+			await vi.waitFor(() => {
+				expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.grantedPermissionLevel).toBe("read");
+			});
+
+			// forceRecheckPeer 在已连接状态下不能停掉 ping 心跳。
+			const beforePings = pingReceivedCount;
+			await source.forceRecheckPeer?.("aaaaaaaaaaaa");
+			expect(activeSocketRef.current?.readyState).toBe(1);
+			expect(pingReceivedCount).toBeGreaterThanOrEqual(beforePings);
+
+			// 断流并在宽限期内无法重连：翻为 unreachable，但保留已知的 read 权限档位，不清空为 null。
+			upgradeMode = "drop";
+			activeSocketRef.current?.terminate();
+			await vi.waitFor(
+				() => {
+					expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe(
+						"unreachable",
+					);
+				},
+				{ timeout: 3_000 },
+			);
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.grantedPermissionLevel).toBe("read");
+
+			// 模拟旧对端返回 404：通过 HTTP 仍可恢复为 reachable。
+			upgradeMode = "404";
+			await source.forceRecheckPeer?.("aaaaaaaaaaaa");
+			expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.reachabilityStatus).toBe("reachable");
+
+			// 模拟 426 协议不兼容后对端升级恢复：HTTP 发现兼容后自动重建 WS 状态流。
+			upgradeMode = "426";
+			await source.forceRecheckPeer?.("aaaaaaaaaaaa");
+			await vi.waitFor(() => {
+				expect(source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.peerProtocolVersionCompatible).toBe(
+					false,
+				);
+			});
+			upgradeMode = "accept";
+			await source.refreshProjectCatalogs();
+			await vi.waitFor(
+				() => {
+					expect(
+						source.listPeerProjectSummaries()[0]?.owningPeerKanbanInstance?.peerProtocolVersionCompatible,
+					).toBe(true);
+				},
+				{ timeout: 3_000 },
+			);
+		} finally {
+			source.close?.();
+			await new Promise<void>((resolve) => wss.close(() => resolve()));
+		}
 	}, 30_000);
 });

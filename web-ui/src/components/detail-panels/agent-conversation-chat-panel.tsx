@@ -97,6 +97,9 @@ export interface AgentConversationChatPanelProps {
 	// 「存为 finding」affordance；PTY 终端会话没有结构化消息项，本面板本就不渲染。
 	exploratoryFindings?: RuntimeExploratoryFindingEntry[] | null;
 	turnProjection?: RuntimeConversationSessionTurnProjectionResponse | null;
+	// 只读模式（如跨实例 read 档位或临时断连）：保留结构化消息渲染，禁用输入框与写按钮。
+	isReadOnly?: boolean;
+	readOnlyNotice?: string | null;
 }
 
 export const AgentConversationChatPanel = React.forwardRef<
@@ -135,6 +138,8 @@ export const AgentConversationChatPanel = React.forwardRef<
 		onConversationAnchorClick,
 		exploratoryFindings,
 		turnProjection = null,
+		isReadOnly = false,
+		readOnlyNotice = null,
 	},
 	ref,
 ): ReactElement {
@@ -189,7 +194,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 	// 「存为 finding」（蓝图 §D.2.1）：affordance 只出现在有 findings 上下文的宿主
 	// （detail 视图传 exploratoryFindings；home 侧栏不传）。选区在 mousedown 时捕获
 	// ——click 时浏览器已把选区坍缩掉；只有选区落在该消息元素内才作预填来源。
-	const canSaveMessageAsFinding = Boolean(workspaceId) && exploratoryFindings !== undefined;
+	const canSaveMessageAsFinding = !isReadOnly && Boolean(workspaceId) && exploratoryFindings !== undefined;
 	const [saveFindingDraft, setSaveFindingDraft] = useState<{
 		bodyMarkdown: string;
 		turnNumber: number | undefined;
@@ -310,6 +315,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 
 	const handleAppendToDraft = useCallback(
 		(text: string, options?: { preserveInsertedTextBoundaryWhitespace?: boolean }) => {
+			if (isReadOnly) return;
 			// Prompts 已补好前后换行，逐字追加才能保留边界和已有草稿。
 			if (options?.preserveInsertedTextBoundaryWhitespace) {
 				setDraft(`${draft}${text}`);
@@ -325,14 +331,15 @@ export const AgentConversationChatPanel = React.forwardRef<
 			}
 			setDraft(`${draft.trimEnd()}\n\n${trimmed}`);
 		},
-		[draft, setDraft],
+		[draft, isReadOnly, setDraft],
 	);
 
 	const handleSendComposerText = useCallback(
 		async (text: string): Promise<void> => {
+			if (isReadOnly) return;
 			await handleSendText(text, mode);
 		},
-		[handleSendText, mode],
+		[handleSendText, isReadOnly, mode],
 	);
 
 	useImperativeHandle(
@@ -341,23 +348,36 @@ export const AgentConversationChatPanel = React.forwardRef<
 			appendToDraft: handleAppendToDraft,
 			sendText: handleSendComposerText,
 			focusAgentInputAfterShortcutInsertion: () =>
-				composerShortcutInputFocusHandleRef.current?.focusAgentInputAfterShortcutInsertion() ?? false,
+				isReadOnly
+					? false
+					: (composerShortcutInputFocusHandleRef.current?.focusAgentInputAfterShortcutInsertion() ?? false),
 		}),
-		[handleAppendToDraft, handleSendComposerText],
+		[handleAppendToDraft, handleSendComposerText, isReadOnly],
 	);
 
 	const handleComposerSend = useCallback(async () => {
+		if (isReadOnly) return;
 		const sent = await handleSendDraft(mode, draftImages);
 		if (sent) {
 			setDraftImages([]);
 		}
-	}, [draftImages, handleSendDraft, mode]);
+	}, [draftImages, handleSendDraft, isReadOnly, mode]);
 
 	return (
 		<div className="flex min-h-0 min-w-0 flex-1 flex-col">
+			{isReadOnly && readOnlyNotice ? (
+				<div
+					role="status"
+					data-agent-conversation-chat-readonly-notice=""
+					className="shrink-0 border-b border-border bg-surface-2 px-3 py-2 text-xs text-text-secondary"
+				>
+					{readOnlyNotice}
+				</div>
+			) : null}
 			{/* 会话级工具条。目前只承载「换通话通道」一个动作，故仅当该会话真能切换时才占一行高度
 				    切换到 PTY 后显示 xterm 面板，该面板也提供相同的切换入口。 */}
-			{summary &&
+			{!isReadOnly &&
+			summary &&
 			canAgentSessionTransportBeSwitched(agentId ?? null) &&
 			(!mobileControls?.isEnabled || mobileControls.upperNavigationAndToolsExpanded) ? (
 				<div className="flex items-center justify-end gap-1 px-2 pt-2">
@@ -407,7 +427,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 								<AgentConversationChatMessageItem
 									message={message}
 									taskId={taskId}
-									onResolveUserDecision={onResolveUserDecision}
+									onResolveUserDecision={isReadOnly ? undefined : onResolveUserDecision}
 									resolveConversationAnchor={resolveConversationAnchor}
 									onConversationAnchorClick={onConversationAnchorClick}
 								/>
@@ -428,7 +448,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 					})}
 					{showAgentProgressIndicator ? <AgentConversationThinkingIndicator /> : null}
 				</div>
-				{showActionFooter || showCancelAutomaticAction ? (
+				{!isReadOnly && (showActionFooter || showCancelAutomaticAction) ? (
 					<div className="absolute bottom-[max(0.5rem,env(safe-area-inset-bottom))] right-[max(0.5rem,env(safe-area-inset-right))] z-20 flex flex-col items-end gap-1">
 						{showCancelAutomaticAction ? (
 							<button
@@ -463,28 +483,38 @@ export const AgentConversationChatPanel = React.forwardRef<
 					{panelError}
 				</div>
 			) : null}
-			<div className="px-2 py-3">
-				<AgentConversationChatComposer
-					taskId={taskId}
-					shortcutInputFocusHandleRef={composerShortcutInputFocusHandleRef}
-					agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
-					draft={draft}
-					onDraftChange={setDraft}
-					images={draftImages}
-					onImagesChange={setDraftImages}
-					placeholder={composerPlaceholderText}
-					mode={mode}
-					onModeChange={handleModeChange}
-					showModeToggle={showComposerModeToggle}
-					canSend={canSend}
-					canCancel={canCancel}
-					onSend={handleComposerSend}
-					onCancel={handleCancelTurn}
-					isSending={isSending}
-					warningMessage={summary?.warningMessage ?? null}
-					workspaceId={workspaceId}
-				/>
-			</div>
+			{isReadOnly ? (
+				<div
+					role="status"
+					data-agent-conversation-chat-readonly=""
+					className="shrink-0 border-t border-border bg-surface-1 px-3 py-2 text-xs text-text-secondary"
+				>
+					当前连接为只读模式，已禁用消息输入。
+				</div>
+			) : (
+				<div className="px-2 py-3">
+					<AgentConversationChatComposer
+						taskId={taskId}
+						shortcutInputFocusHandleRef={composerShortcutInputFocusHandleRef}
+						agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
+						draft={draft}
+						onDraftChange={setDraft}
+						images={draftImages}
+						onImagesChange={setDraftImages}
+						placeholder={composerPlaceholderText}
+						mode={mode}
+						onModeChange={handleModeChange}
+						showModeToggle={showComposerModeToggle}
+						canSend={canSend}
+						canCancel={canCancel}
+						onSend={handleComposerSend}
+						onCancel={handleCancelTurn}
+						isSending={isSending}
+						warningMessage={summary?.warningMessage ?? null}
+						workspaceId={workspaceId}
+					/>
+				</div>
+			)}
 			{saveFindingDraft && workspaceId ? (
 				<SaveFindingDialog
 					openingRequestIdentity={saveFindingDraft}

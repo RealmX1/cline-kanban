@@ -78,6 +78,9 @@
       "@runtime-peer-kanban-instance-ingress-procedure-classification": [
         "../src/core/peer-kanban-instance-ingress-procedure-classification.ts"
       ],
+      "@runtime-peer-kanban-instance-terminal-websocket-close-codes": [
+        "../src/core/peer-kanban-instance-terminal-websocket-close-codes.ts"
+      ],
       "@runtime-task-pinboard-pinning": ["../src/core/task-pinboard-pinning.ts"],
       "@runtime-task-title": ["../src/core/task-title.ts"],
       "@runtime-task-worktree-path": ["../src/workspace/task-worktree-path.ts"],
