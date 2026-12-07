@@ -763,6 +763,10 @@ export async function readTargetVerifiedBackupBaseline(
 	}
 }
 
+export function resolveTargetBackupBaselinesCoordinationLockPath(executionsRoot: string): string {
+	return join(executionsRoot, TARGET_VERIFIED_BACKUP_BASELINES_DIRECTORY_NAME, ".coordination");
+}
+
 export async function writeTargetVerifiedBackupBaseline(input: {
 	executionDirectory: string;
 	runtimeHomeDirectoryPath: string;
@@ -794,47 +798,57 @@ export async function writeTargetVerifiedBackupBaseline(input: {
 		referencedBackupOwnerDirectories: dedupedOwners,
 		recordedAtEpochMs,
 	};
-	await lockedFileSystem.withLock({ path: location.path }, async () => {
-		const existing = await readTargetVerifiedBackupBaseline(input.executionDirectory, {
-			runtimeHomeDirectoryPath: input.runtimeHomeDirectoryPath,
-			runtimeHost: input.runtimeHost,
-			runtimePort: input.runtimePort,
-		});
-		const priorEntries: TargetVerifiedBackupBaselineEntry[] = existing
-			? (existing.recentBaselines ?? [
-					{
-						executionId: existing.executionId,
-						executionDirectory: existing.executionDirectory,
-						referencedBackupOwnerDirectories: existing.referencedBackupOwnerDirectories,
-						recordedAtEpochMs: existing.recordedAtEpochMs,
-					},
-				])
-			: [];
-		const mergedRecent: TargetVerifiedBackupBaselineEntry[] = [newEntry];
-		const seenExecutionDirs = new Set<string>([newEntry.executionDirectory]);
-		for (const prior of priorEntries) {
-			if (mergedRecent.length >= MAX_RECENT_TARGET_BASELINES) break;
-			if (seenExecutionDirs.has(prior.executionDirectory)) continue;
-			if (isPathEqualOrInside(prior.executionDirectory, location.canonicalRuntimeHome)) continue;
-			seenExecutionDirs.add(prior.executionDirectory);
-			mergedRecent.push(prior);
+	const coordinationLockPath = join(location.baselinesDirectory, ".coordination");
+	const wrotePath = await lockedFileSystem.withLock({ path: coordinationLockPath }, async () => {
+		for (const requiredDirectory of [location.canonicalExecutionDirectory, ...dedupedOwners]) {
+			const stat = await lstat(requiredDirectory).catch(() => null);
+			if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
+				return null;
+			}
 		}
-		const payload = targetVerifiedBackupBaselineSchema.parse({
-			schemaVersion: 1,
-			runtimeHomeDirectoryPath: location.canonicalRuntimeHome,
-			runtimeHost: input.runtimeHost,
-			runtimePort: input.runtimePort,
-			executionId: newEntry.executionId,
-			executionDirectory: newEntry.executionDirectory,
-			referencedBackupOwnerDirectories: newEntry.referencedBackupOwnerDirectories,
-			recordedAtEpochMs: newEntry.recordedAtEpochMs,
-			recentBaselines: mergedRecent,
+		await lockedFileSystem.withLock({ path: location.path }, async () => {
+			const existing = await readTargetVerifiedBackupBaseline(input.executionDirectory, {
+				runtimeHomeDirectoryPath: input.runtimeHomeDirectoryPath,
+				runtimeHost: input.runtimeHost,
+				runtimePort: input.runtimePort,
+			});
+			const priorEntries: TargetVerifiedBackupBaselineEntry[] = existing
+				? (existing.recentBaselines ?? [
+						{
+							executionId: existing.executionId,
+							executionDirectory: existing.executionDirectory,
+							referencedBackupOwnerDirectories: existing.referencedBackupOwnerDirectories,
+							recordedAtEpochMs: existing.recordedAtEpochMs,
+						},
+					])
+				: [];
+			const mergedRecent: TargetVerifiedBackupBaselineEntry[] = [newEntry];
+			const seenExecutionDirs = new Set<string>([newEntry.executionDirectory]);
+			for (const prior of priorEntries) {
+				if (mergedRecent.length >= MAX_RECENT_TARGET_BASELINES) break;
+				if (seenExecutionDirs.has(prior.executionDirectory)) continue;
+				if (isPathEqualOrInside(prior.executionDirectory, location.canonicalRuntimeHome)) continue;
+				seenExecutionDirs.add(prior.executionDirectory);
+				mergedRecent.push(prior);
+			}
+			const payload = targetVerifiedBackupBaselineSchema.parse({
+				schemaVersion: 1,
+				runtimeHomeDirectoryPath: location.canonicalRuntimeHome,
+				runtimeHost: input.runtimeHost,
+				runtimePort: input.runtimePort,
+				executionId: newEntry.executionId,
+				executionDirectory: newEntry.executionDirectory,
+				referencedBackupOwnerDirectories: newEntry.referencedBackupOwnerDirectories,
+				recordedAtEpochMs: newEntry.recordedAtEpochMs,
+				recentBaselines: mergedRecent,
+			});
+			await lockedFileSystem.writeJsonFileAtomic(location.path, payload, {
+				lock: null,
+				durable: true,
+				fileMode: 0o600,
+			});
 		});
-		await lockedFileSystem.writeJsonFileAtomic(location.path, payload, {
-			lock: null,
-			durable: true,
-			fileMode: 0o600,
-		});
+		return location.path;
 	});
-	return location.path;
+	return wrotePath;
 }
