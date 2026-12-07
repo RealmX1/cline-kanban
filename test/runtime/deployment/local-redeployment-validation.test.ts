@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -12,6 +13,7 @@ import {
 	assertLocalRedeploymentBackgroundNotificationCurrent,
 	assertLocalRedeploymentFullValidationAllowsPublication,
 	dispatchLocalRedeploymentBackgroundValidation,
+	runLocalRedeploymentBackgroundValidation,
 	smokeLocalRedeploymentPackagedRelease,
 	writeLocalRedeploymentBackgroundValidationIntent,
 	writeLocalRedeploymentValidationPlans,
@@ -129,8 +131,9 @@ it("将受守卫快验与完整运行时验证分别冻结，拒绝恢复时换�
 		"source-lint",
 	]);
 	expect(fast.commands[2].argv.slice(2, 7)).toEqual(["run", "test:guarded", "--", "--project", "precommit-safe"]);
-	expect(fast.commands[2].argv).toHaveLength(20);
+	expect(fast.commands[2].argv).toHaveLength(21);
 	expect(fast.commands[2].argv).toContain("test/runtime/deployment/local-redeployment-incremental-backup.test.ts");
+	expect(fast.commands[2].argv).toContain("test/runtime/deployment/local-redeployment-storage-governance.test.ts");
 	expect(fast.commands[3].argv).toContain("runtime-integration");
 	expect(full.commands).toEqual([
 		{
@@ -343,3 +346,86 @@ it.each([true, false, undefined, "true"] as const)(
 		expect(doubles.execute).toHaveBeenCalledTimes(4);
 	},
 );
+
+it("后台完整验证仅在 passed 终态（含结果已存在时的重入恢复）自动清理候选 node_modules，superseded 不清理", async () => {
+	const { directory, frozen, diagnostic } = await backgroundFixture();
+	const candidateNodeModules = join(directory, "candidate-source-checkout", "node_modules", "pkg");
+	await mkdir(candidateNodeModules, { recursive: true });
+	await writeFile(join(candidateNodeModules, "index.js"), "console.log('pkg');\n");
+	await writeFile(
+		join(directory, "deployment-record-receipt.json"),
+		JSON.stringify({
+			ok: true,
+			deploymentId: frozen.request.executionId,
+			deployedSourceCommit: frozen.request.candidateSourceCommit,
+		}),
+	);
+	await writeFile(
+		join(directory, "owned-command-business-result.json"),
+		JSON.stringify({
+			disposition: "agent_review_ready",
+			deploymentExecutionId: frozen.request.executionId,
+			analysis: { deploymentOutcome: "succeeded" },
+		}),
+	);
+
+	// 1. Capture the real child specification + idempotencyKey from dispatch's POST payload
+	const childExecutionId = "bg-child-exec-1";
+	let capturedSpecification: Record<string, unknown> | null = null;
+	let capturedIdempotencyKey = "";
+	doubles.runtimeFetch.mockImplementation(async (_url, init) => {
+		if (init?.method === "POST") {
+			const payload = JSON.parse(String(init.body)) as {
+				idempotencyKey: string;
+				specification: Record<string, unknown>;
+			};
+			capturedIdempotencyKey = payload.idempotencyKey;
+			capturedSpecification = payload.specification;
+			return new Response(null, { status: 503 });
+		}
+		return Response.json({ result: { data: diagnostic } });
+	});
+	await expect(dispatchLocalRedeploymentBackgroundValidation(directory)).rejects.toThrow("尚未确认");
+	expect(capturedSpecification).toBeTruthy();
+
+	const childRevocationFile = join(directory, "child-revocation.json");
+	const parentRecords = await doubles.readRecords();
+	doubles.readRecords.mockResolvedValue([
+		...parentRecords,
+		{
+			executionId: childExecutionId,
+			taskId: frozen.request.taskId,
+			idempotencyKey: capturedIdempotencyKey,
+			specification: capturedSpecification,
+			revocationFile: childRevocationFile,
+			revokedAtEpochMs: null,
+		},
+	]);
+	vi.stubEnv("KANBAN_COMMAND_EXECUTION_ID", childExecutionId);
+	vi.stubEnv("KANBAN_COMMAND_EXECUTION_REVOCATION_FILE", childRevocationFile);
+
+	// 2. Superseded path MUST NOT delete candidate node_modules
+	await writeFile(
+		join(frozen.request.runtimeIdentity.runtimeHomeDirectoryPath, "last-deployed-source-commit.json"),
+		JSON.stringify({ deploymentId: "newer-deploy-id", deployedSourceCommit: "f".repeat(40) }),
+	);
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(JSON.parse(await readFile(join(directory, "background-validation-result.json"), "utf8"))).toMatchObject({
+		status: "superseded",
+	});
+	expect(existsSync(join(directory, "candidate-source-checkout", "node_modules"))).toBe(true);
+
+	// 3. Re-entry recovery: if resultFile already exists with status="passed", re-running cleans candidate node_modules
+	await writeFile(
+		join(directory, "background-validation-result.json"),
+		JSON.stringify({
+			disposition: "agent_review_ready",
+			status: "passed",
+			deploymentExecutionId: frozen.request.executionId,
+			candidateSourceCommit: frozen.request.candidateSourceCommit,
+		}),
+	);
+	await runLocalRedeploymentBackgroundValidation(directory);
+	expect(existsSync(join(directory, "candidate-source-checkout", "node_modules"))).toBe(false);
+	expect(existsSync(join(directory, "post-success-candidate-node-modules-cleanup.json"))).toBe(true);
+});
