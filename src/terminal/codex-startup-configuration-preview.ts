@@ -56,8 +56,13 @@ async function seedCodexStartupPreviewSqliteHome(workingDirectory: string, previ
 		const before = await Promise.all(sourcePaths.map(readCodexPreviewSnapshotSourceVersion));
 		if (!before[0]) return;
 		// SQLite 以只读方式打开 WAL 库也可能创建附属文件，因此只打开经双重核验的私有文件副本。
-		for (const [index, source] of sourcePaths.entries()) {
-			if (before[index]) await copyFile(source, privateSnapshotPaths[index], constants.COPYFILE_FICLONE);
+		for (const [index, filename] of snapshotFilenames.entries()) {
+			if (before[index])
+				await copyFile(
+					join(nativeSqliteHome, filename),
+					join(previewSqliteHome, filename),
+					constants.COPYFILE_FICLONE,
+				);
 		}
 		const after = await Promise.all(sourcePaths.map(readCodexPreviewSnapshotSourceVersion));
 		if (before.some((version, index) => version !== after[index])) throw new Error("复制期间原生状态库发生变化");
