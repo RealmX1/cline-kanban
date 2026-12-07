@@ -60,7 +60,7 @@ owner/host 启动世代与 socket，并持有独立的 owner 连接。fixture �
 host 的 SIGTERM 与 5 秒 SIGKILL 进程组升级。每轮回收最多 30 秒，缺证保留 `unknown` 和 fixture，不能把
 调用关闭、删除目录或 ps 失败写成已退出。owner 补证最多重试 6 次，自动回收控制器最多重启 3 次；
 `test:guarded` 启动和结束时自动补证尚未完成的持久记录，fixture 关停写入也会恢复 owner 补证，重复执行幂等。
-记录缺省放在调用者 HOME 的 `.cline/kanban/isolated-test-pty-lifetime-records`；canary 在隔离 HOME 前绑定
+记录缺省放在调用者 HOME 的 `.cline/kanban-test-ephemeral/isolated-test-pty-lifetime-records`（位于生产运行目录 `.cline/kanban` 之外，避免污染部署状态备份）；canary 在隔离 HOME 前绑定
 这个持久根，也可用 `CLINE_KANBAN_TEST_PTY_LIFETIME_RECORDS_DIRECTORY` 指定持久证据目录。
 正常回收保留 host 退出记录及只追加的尝试日志（后续补证不抹去失败），无 host 的寿命目录自动删除。此规则仅由测试环境的 `NODE_OPTIONS` 启用，
 生产 PTY 跨 runtime 重启的行为不变。测试侧 owner 重接、回收控制器中断和故障矩阵见

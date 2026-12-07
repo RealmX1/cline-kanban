@@ -206,7 +206,6 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 			await mkdir(nextDirectory);
 			if (change === "source_changed") await writeFile(source, "新配置");
 			if (change === "preserved_copy_corrupted") await writeFile(preserved, "损坏副本");
-			vi.mocked(filesystem.cp).mockClear();
 			await backupLocalRedeploymentRuntimeState(
 				{ ...request, executionId: "132609d8-7508-4bdc-b202-1d7bd7da8a14", candidateSourceCommit: "b".repeat(40) },
 				nextDirectory,
@@ -215,14 +214,19 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 			const receipt = JSON.parse(await readFile(join(nextDirectory, "runtime-state-backup-receipt.json"), "utf8"));
 			const accepted = receipt.currentEntryBackups.find((entry: { source: string }) => entry.source === source);
 			expect(await readFile(accepted.destination, "utf8")).toBe(change === "source_changed" ? "新配置" : "原配置");
-			expect(vi.mocked(filesystem.cp).mock.calls.some(([copiedSource]) => copiedSource === source)).toBe(
-				change !== "unchanged",
-			);
+			expect(receipt.measurements.copiedFileCount).toBe(change === "unchanged" ? 0 : 1);
+			expect(receipt.measurements.reusedCheckpointCount).toBe(change === "unchanged" ? 1 : 0);
+			if (change === "preserved_copy_corrupted") {
+				expect(receipt.measurements.repairedCorruptFileCount).toBe(1);
+			}
 			expect(accepted.destination === preserved).toBe(change === "unchanged");
 			if (change === "unchanged") {
-				vi.mocked(filesystem.cp).mockClear();
 				await backupLocalRedeploymentRuntimeState(request, nextDirectory, [directory]);
-				expect(vi.mocked(filesystem.cp).mock.calls.some(([copiedSource]) => copiedSource === source)).toBe(false);
+				const repeatedReceipt = JSON.parse(
+					await readFile(join(nextDirectory, "runtime-state-backup-receipt.json"), "utf8"),
+				);
+				expect(repeatedReceipt.measurements.copiedFileCount).toBe(0);
+				expect(repeatedReceipt.measurements.reusedCheckpointCount).toBe(1);
 
 				const thirdDirectory = join(dirname(directory), "third-redeployment-execution");
 				await mkdir(thirdDirectory);
@@ -278,16 +282,19 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		const ordinaryConfigurationDirectory = join(runtimeHomeDirectoryPath, "settings", "task-command-executions");
 		await mkdir(ordinaryConfigurationDirectory, { recursive: true });
 		await writeFile(join(ordinaryConfigurationDirectory, "config.json"), "普通同名目录仍须备份");
-		const originalFilesystemEntryCopy = vi.mocked(filesystem.cp).getMockImplementation();
-		if (!originalFilesystemEntryCopy) throw new Error("缺少真实文件复制函数");
+		const originalOpen = vi.mocked(filesystem.open).getMockImplementation();
+		if (!originalOpen) throw new Error("缺少真实文件打开函数");
 		onTestFinished(() => {
-			vi.mocked(filesystem.cp).mockImplementation(originalFilesystemEntryCopy);
+			vi.mocked(filesystem.open).mockImplementation(originalOpen);
 		});
-		vi.mocked(filesystem.cp).mockImplementation(async (...filesystemEntryCopyArguments) => {
-			await originalFilesystemEntryCopy(...filesystemEntryCopyArguments);
+		let supervisorProgressed = false;
+		vi.mocked(filesystem.open).mockImplementation(async (path, ...openArguments) => {
 			// 在真实复制期间模拟并发监督进度，避免依赖墙钟与调度速度。
-			if (String(filesystemEntryCopyArguments[0]) === workspaceBoardFilePath)
+			if (!supervisorProgressed && String(path) === workspaceBoardFilePath) {
+				supervisorProgressed = true;
 				await writeFile(supervisorProgressFilePath, '{"observation":2}');
+			}
+			return originalOpen(path, ...openArguments);
 		});
 		await backupLocalRedeploymentRuntimeState(request, directory);
 		const preservedWorkspaceDirectory = join(directory, "preserved-runtime-state", "workspaces", request.workspaceId);
@@ -361,12 +368,12 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 			}) as typeof readdir);
 			vi.mocked(filesystem.open).mockImplementation(async (path, ...args) => {
 				if (scenario === "read" && path === journal) await projectOnce();
+				if (scenario === "copy" && path === ordinaryFile) await projectOnce();
+				if (scenario === "ordinary_file" && path === ordinaryFile)
+					await unlink(disappearingFile).catch((error: NodeJS.ErrnoException) => {
+						if (error.code !== "ENOENT") throw error;
+					});
 				return realOpen(path, ...args);
-			});
-			vi.mocked(filesystem.cp).mockImplementation(async (source, ...args) => {
-				if (source === ordinaryFile && scenario === "copy") await projectOnce();
-				if (source === ordinaryFile && scenario === "ordinary_file") await unlink(disappearingFile);
-				await realCopy(source, ...args);
 			});
 			if (["damaged", "wrong_workspace", "ordinary_file"].includes(scenario)) {
 				await expect(backupLocalRedeploymentRuntimeState(request, directory)).rejects.toThrow();
@@ -576,14 +583,18 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 			);
 			await writeFile(committedFile, '{"committed":true}');
 			await writeFile(unpublishedTemporaryFile, '{"pending":true}');
-			const originalCopy = vi.mocked(filesystem.cp).getMockImplementation();
-			if (!originalCopy) throw new Error("缺少真实复制函数");
+			const originalOpen = vi.mocked(filesystem.open).getMockImplementation();
+			if (!originalOpen) throw new Error("缺少真实文件打开函数");
 			onTestFinished(() => {
-				vi.mocked(filesystem.cp).mockImplementation(originalCopy);
+				vi.mocked(filesystem.open).mockImplementation(originalOpen);
 			});
-			vi.mocked(filesystem.cp).mockImplementation(async (...arguments_) => {
-				await originalCopy(...arguments_);
-				if (String(arguments_[0]) === committedFile) await unlink(unpublishedTemporaryFile);
+			let unlinkedTemporaryFile = false;
+			vi.mocked(filesystem.open).mockImplementation(async (path, ...arguments_) => {
+				if (!unlinkedTemporaryFile && String(path) === committedFile) {
+					unlinkedTemporaryFile = true;
+					await unlink(unpublishedTemporaryFile);
+				}
+				return originalOpen(path, ...arguments_);
 			});
 			await backupLocalRedeploymentRuntimeState(request, directory);
 			const relativeCommittedFile = committedFile.slice(runtimeHomeDirectoryPath.length + 1);
@@ -675,17 +686,19 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		});
 		database.pragma("journal_mode = WAL");
 		database.exec("CREATE TABLE messages(value TEXT); INSERT INTO messages VALUES('已保全消息')");
-		const originalFilesystemEntryCopy = vi.mocked(filesystem.cp).getMockImplementation();
-		if (!originalFilesystemEntryCopy) throw new Error("缺少真实文件复制函数");
+		const originalOpen = vi.mocked(filesystem.open).getMockImplementation();
+		if (!originalOpen) throw new Error("缺少真实文件打开函数");
 		onTestFinished(() => {
-			vi.mocked(filesystem.cp).mockImplementation(originalFilesystemEntryCopy);
+			vi.mocked(filesystem.open).mockImplementation(originalOpen);
 		});
-		vi.mocked(filesystem.cp).mockImplementation(async (...arguments_) => {
-			await originalFilesystemEntryCopy(...arguments_);
-			if (String(arguments_[0]) === copiedLastPath) {
+		let concurrentlyMutated = false;
+		vi.mocked(filesystem.open).mockImplementation(async (path, ...arguments_) => {
+			if (!concurrentlyMutated && String(path) === copiedLastPath) {
+				concurrentlyMutated = true;
 				await writeFile(cachePath, '{"fetched_at":2,"models":[]}');
 				database.exec("INSERT INTO messages VALUES('备份后新消息')");
 			}
+			return originalOpen(path, ...arguments_);
 		});
 		await backupLocalRedeploymentRuntimeState(request, directory);
 		const checkpoint = JSON.parse(
@@ -717,14 +730,26 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		const { request, directory, runtimeHomeDirectoryPath } = await createRuntimeStateBackupFixture("direct_child");
 		const source = join(runtimeHomeDirectoryPath, "config.json");
 		await writeFile(source, '{"version":1}');
-		const originalFilesystemEntryCopy = vi.mocked(filesystem.cp).getMockImplementation();
-		if (!originalFilesystemEntryCopy) throw new Error("缺少真实文件复制函数");
+		const originalOpen = vi.mocked(filesystem.open).getMockImplementation();
+		if (!originalOpen) throw new Error("缺少真实文件打开函数");
 		onTestFinished(() => {
-			vi.mocked(filesystem.cp).mockImplementation(originalFilesystemEntryCopy);
+			vi.mocked(filesystem.open).mockImplementation(originalOpen);
 		});
-		vi.mocked(filesystem.cp).mockImplementation(async (...arguments_) => {
-			await originalFilesystemEntryCopy(...arguments_);
-			if (String(arguments_[0]) === source) await writeFile(source, '{"version":2}');
+		let mutatedDuringCopy = false;
+		vi.mocked(filesystem.open).mockImplementation(async (path, ...arguments_) => {
+			const handle = await originalOpen(path, ...arguments_);
+			if (!mutatedDuringCopy && String(path) === source) {
+				const originalRead = handle.read.bind(handle);
+				handle.read = (async (...readArguments: Parameters<typeof handle.read>) => {
+					const readResult = await originalRead(...readArguments);
+					if (!mutatedDuringCopy && readResult.bytesRead === 0) {
+						mutatedDuringCopy = true;
+						await writeFile(source, '{"version":2}');
+					}
+					return readResult;
+				}) as typeof handle.read;
+			}
+			return handle;
 		});
 		await expect(backupLocalRedeploymentRuntimeState(request, directory)).rejects.toMatchObject({
 			code: "SOURCE_CONTENT_CHANGED_DURING_CAPTURE",
@@ -740,15 +765,15 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		const independentConfigurationPath = join(runtimeHomeDirectoryPath, "z-independent-configuration.json");
 		await writeFile(temporarilyUnreadablePath, "待恢复的状态");
 		await writeFile(independentConfigurationPath, "可立即保全的状态");
-		const originalCopy = vi.mocked(filesystem.cp).getMockImplementation();
-		if (!originalCopy) throw new Error("缺少真实复制实现");
+		const originalOpen = vi.mocked(filesystem.open).getMockImplementation();
+		if (!originalOpen) throw new Error("缺少真实文件打开实现");
 		onTestFinished(() => {
-			vi.mocked(filesystem.cp).mockImplementation(originalCopy);
+			vi.mocked(filesystem.open).mockImplementation(originalOpen);
 		});
-		vi.mocked(filesystem.cp).mockImplementation(async (source, ...arguments_) => {
-			if (source === temporarilyUnreadablePath)
-				throw Object.assign(new Error("暂时不能复制"), { code: "EACCES", path: source });
-			return originalCopy(source, ...arguments_);
+		vi.mocked(filesystem.open).mockImplementation(async (path, ...arguments_) => {
+			if (String(path) === temporarilyUnreadablePath)
+				throw Object.assign(new Error("暂时不能复制"), { code: "EACCES", path: String(path) });
+			return originalOpen(path, ...arguments_);
 		});
 		await expect(backupLocalRedeploymentRuntimeState(request, directory)).rejects.toThrow("暂时不能复制");
 		const preservedConfiguration = join(directory, "preserved-runtime-state", "z-independent-configuration.json");
@@ -756,10 +781,22 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		await expect(readFile(join(directory, "runtime-state-backup-receipt.json"))).rejects.toMatchObject({
 			code: "ENOENT",
 		});
-		vi.mocked(filesystem.cp).mockClear();
-		vi.mocked(filesystem.cp).mockImplementation(originalCopy);
+		vi.mocked(filesystem.open).mockClear();
+		vi.mocked(filesystem.open).mockImplementation(originalOpen);
 		await backupLocalRedeploymentRuntimeState(request, directory);
-		expect(vi.mocked(filesystem.cp).mock.calls.map(([source]) => source)).toEqual([temporarilyUnreadablePath]);
+		const retryReceipt = JSON.parse(await readFile(join(directory, "runtime-state-backup-receipt.json"), "utf8"));
+		expect(retryReceipt.measurements.reusedCheckpointCount).toBe(1);
+		expect(retryReceipt.measurements.copiedFileCount).toBe(1);
+		expect(
+			vi.mocked(filesystem.open).mock.calls.some(([openedPath, flags]) => {
+				return String(openedPath).endsWith("a-temporarily-unreadable.json") && flags === "wx";
+			}),
+		).toBe(true);
+		expect(
+			vi.mocked(filesystem.open).mock.calls.some(([openedPath, flags]) => {
+				return String(openedPath).endsWith("z-independent-configuration.json") && flags === "wx";
+			}),
+		).toBe(false);
 		expect(await readFile(join(directory, "runtime-state-backup-receipt.json"), "utf8")).toContain(
 			"z-independent-configuration.json",
 		);
@@ -884,6 +921,60 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		expect(Buffer.from(patch.content, "base64").toString()).toContain("已暂存");
 		expect(repository.runGit(["status", "--porcelain=v1"]).stdout).toBe(before);
 		await mkdir(join(fixture.fixtureRootDirectoryPath, "kept-evidence"));
+	});
+	it("工作树非首次保全遇到并发改写不毒化目标目录，恢复原内容后重试成功且拒绝损坏的半成品目录", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		onTestFinished(fixture.cleanup);
+		const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "worktree-concurrent-retry" });
+		await writeFile(join(repository.repositoryPath, "tracked.txt"), "base\n");
+		repository.commitAllRepositoryFilesAtDate({
+			message: "基线",
+			authorAndCommitterIsoDate: "2026-12-07T00:00:00Z",
+		});
+		const untrackedPath = join(repository.repositoryPath, "draft.txt");
+		await writeFile(untrackedPath, "state-A\n");
+		const outDir = join(fixture.fixtureRootDirectoryPath, "preserved-worktrees");
+		const first = await preserveLocalRedeploymentWorktree(repository.repositoryPath, outDir, true);
+		expect(first.preservedDirectory).toBeTruthy();
+
+		// 改为 state-B；由于 git status/diff 与文件清单和 state-A 完全一致，命中缓存预检后走非首次分支。
+		// 在第二次读取（复制阶段）期间改为 state-C，应报 SOURCE_CONTENT_CHANGED_DURING_CAPTURE 且绝不污染 state-B 目标目录。
+		await writeFile(untrackedPath, "state-B\n");
+		const originalOpen = vi.mocked(filesystem.open).getMockImplementation();
+		if (!originalOpen) throw new Error("缺少真实 open");
+		onTestFinished(() => {
+			vi.mocked(filesystem.open).mockImplementation(originalOpen);
+		});
+		let openCountForDraft = 0;
+		vi.mocked(filesystem.open).mockImplementation(async (path, ...args) => {
+			if (String(path) === untrackedPath) {
+				openCountForDraft++;
+				if (openCountForDraft === 2) {
+					await writeFile(untrackedPath, "state-C\n");
+				}
+			}
+			return originalOpen(path, ...args);
+		});
+		await expect(preserveLocalRedeploymentWorktree(repository.repositoryPath, outDir, true)).rejects.toMatchObject({
+			code: "SOURCE_CONTENT_CHANGED_DURING_CAPTURE",
+			path: untrackedPath,
+		});
+		vi.mocked(filesystem.open).mockImplementation(originalOpen);
+
+		// 恢复为 state-B 后重试应顺利保全，证明上次并发失败未毒化目标目录
+		await writeFile(untrackedPath, "state-B\n");
+		const retried = await preserveLocalRedeploymentWorktree(repository.repositoryPath, outDir, true);
+		expect(retried.preservedDirectory).toBeTruthy();
+		expect(
+			await readFile(join(retried.preservedDirectory ?? "", "preserved-working-files", "draft.txt"), "utf8"),
+		).toBe("state-B\n");
+
+		// 删除回执并篡改半成品目标目录中的原件：单遍 staging 遇到已有目录时必须核验并拒绝覆盖/虚报通过
+		await unlink(join(retried.preservedDirectory ?? "", "worktree-content-snapshot.json"));
+		await writeFile(join(retried.preservedDirectory ?? "", "preserved-working-files", "draft.txt"), "corrupted\n");
+		await expect(preserveLocalRedeploymentWorktree(repository.repositoryPath, outDir, true)).rejects.toThrow(
+			"未完成的保全原件摘要不一致，禁止覆盖",
+		);
 	});
 	it("文件缺证记录可跨重启观察；仅修改 mtime 不重置语义预算", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();

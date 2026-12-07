@@ -106,26 +106,28 @@ v2 manifest 在候选完成后固定产物摘要。`runtimeStartingState` 区分
 
 保全配置、SQLite online backup、一致性工作区快照、任务映射、Git binary/full-index 补丁以及真实 staged/unstaged/untracked 内容。Git 只读查询不取 optional locks。逐项目缓存成功核验，快照指纹变化只使相关结果失效；API 超时或不可达时，使用 `loadPersistedWorkspaceStateById` 读取一致性持久快照。前后变化保存在 `state-preservation-comparison.json`，并行改动不自动归因于部署丢失。
 
-`engineering-workspace-replication` 及已知的历史任务交接工件根原地保留。日常减量模式从注册项目、来源工作树、发起人路径以及在办任务和活会话定向核验，无需枚举全仓 Git 工作树。工作树回执用 `inspectedUnboundWorktrees` 呈现范围，发布后沿用发布前的范围与路径绑定。权威工作区快照、SQLite 和运行配置沿用原保全。
+`engineering-workspace-replication` 及已知的历史任务交接工件根原地保留；瞬态写锁与心跳探测（`filesystem-kernel-write-locks`、`task-closure-volume-write-locks`、`task-lifecycle-operation-locks`、`runtime-process-instance-heartbeats`、`darwin-owned-process-native-probes`）、不参与运行时决策的纯观测诊断日志（`diagnostic-event-journals`、`runtime-process-logs`、`task-session-start-diagnostics`、`task-incident-event-archive`）、已归档实验数据（`native-agent-fork-prompt-cache-measurements`）及历史遗留测试目录（`isolated-test-pty-lifetime-records`，新测试默认写入 `~/.cline/kanban-test-ephemeral/`）同样原地保留，不在部署前复制或哈希。日常减量模式从注册项目、来源工作树、发起人路径以及在办任务和活会话定向核验，无需枚举全仓 Git 工作树；未跟踪文件由 `git ls-files --others --exclude-standard -z` 自动跳过 `.gitignore` 覆盖路径，工作树保全采用单遍流式拷贝与哈希，并在回执的 `largeUntrackedFiles` 暴露超过 10 MB 的未忽略未跟踪文件。工作树回执用 `inspectedUnboundWorktrees` 呈现范围，发布后沿用发布前的范围与路径绑定。权威工作区快照、SQLite 和运行配置沿用原保全。
 
-运行目录备份排除执行目录本身和包含它的目录。单项失败时继续保全独立项，保留待补原因及已成功项。接续按内容指纹重验已有副本并补缺，源内容变化时保留首份历史原件，另存当前版本。阶段恢复预算绑定当前阶段的语义机器证据；会话自然结束、文件恢复可读或 API 恢复可自动解锁。
+运行目录备份排除执行目录本身和包含它的目录。单项失败时继续保全独立项，保留待补原因及已成功项。备份引擎以文件级清单（`manifestVersion: 2`）为核心：普通文件单遍流式读取并同步计算 SHA-256 与落盘，小文件或无亚毫秒精度的粗时钟文件在 2 秒 racy 窗口内追加源端复核；大于 64 KB 且距上次捕获超过 2 秒（racy-clean）的稳定文件通过 6 元组 `(dev, ino, size, mtimeNs, ctimeNs, mode)` 免重读核验（racy 复验确认稳定后同步刷新捕获时间戳），冷副本复验 TTL 默认 7 天，小于等于 64 KB 或 2 秒窗口内的文件始终重算内容摘要。完全未变条目在核验副本目录结构、权限与无多余残留后沿用整条目指针复用；部分变更目录仅重采变更或损坏的单文件，未变子文件优先使用 CoW 零拷贝（macOS APFS 大文件经 `/bin/cp -c -P -p` 调用 `clonefile`，Linux 经 `COPYFILE_FICLONE_FORCE`）组装自包含目录，不支持 CoW 时回落普通复制并执行文件级 `fsync` 且如实计入 `copiedBytes`，同时保留首份历史原件与受损原件不被覆盖。阶段恢复预算绑定当前阶段的语义机器证据；会话自然结束、文件恢复可读或 API 恢复可自动解锁。
 
 首次登记但尚未初始化的工作区只保全原有索引及磁盘条目。已观察到目录消失、已有快照或检查点的工作区缺失状态时保留待补项。旧版仅含 `sessions.json` 与无提交 ID 的 `meta.json` 时保全原始字节。
 
-活动目录备份按普通文件逐项核验、SQLite 在线快照保全，不承诺整个目录的全局同一时点快照。已核验文件随后更新不使整目录副本作废；复制期间普通文件不一致仍拒绝。回执保留源目录前后指纹与并发变化事实，发生变化的目录不作为当前源状态的可复用检查点。
+活动目录备份按普通文件逐项核验、SQLite 在线快照保全，不承诺整个目录的全局同一时点快照。SQLite 在线备份前后独立核验源库与 WAL 状态，备份期间发生并发写入的数据库副本标记为不可复用，防止新源摘要绑定旧副本；已核验普通文件随后更新不使整目录副本作废，复制期间普通文件不一致仍拒绝。回执保留源目录前后指纹、并发变化事实及成功捕获的逐文件清单，发生变化的目录不作为整条目指针复用对象，但后续部署仍可对其未变子文件进行文件级 CoW 复用。
 
-备份 worker 报告读取、复制与 SQLite 页面进展。进展中断时，已绑定的父进程结束该 worker，保存原生退出原件。接续验证目标、阶段、命令与尝试身份，才允许按已完成检查点的内容领取恢复预算。接续可读取由 `previousDeploymentExecution` 显式绑定的前序检查点。先核对前序工作进程的终结原件，再核对当前源、规范副本路径和副本摘要。会话门禁解除后重新核对备份，由原发布与停止门禁再次核验现场。
+备份 worker 报告读取、复制与 SQLite 页面进展。进展中断时，已绑定的父进程结束该 worker，保存原生退出原件。接续验证目标、阶段、命令与尝试身份，才允许按已完成检查点的内容领取恢复预算。除 `previousDeploymentExecution` 显式绑定的前序链外，位于 `runtimeHome` 之外的标准执行目录会在备份成功后按 `(canonicalRuntimeHome, runtimeHost, runtimePort)` 分桶原子刷新目标级最近已核验备份基线（`<executionsParent>/.target-verified-backup-baselines/<sha256>.json`，保留多条近期记录）；后续跨任务日常部署读取该基线并经同等归属、目标一致与进程终结门禁核验后自动增量复用，最新记录未终结时自动回退到上一条已终结的健康基线。会话门禁解除后重新核对备份，由原发布与停止门禁再次核验现场。
+
+可使用独立只读子命令 `verify-backup --execution-directory <目录> [--drill-restore-directory <隔离目录>]` 校验备份回执与全部检查点/目录树完整性（含拥有者边界、无符号链接逃逸、目录与文件权限、无清单外多余残留、全部文件 SHA-256 及在隔离临时副本上执行的无副作用 SQLite `PRAGMA quick_check`）；提供 `--drill-restore-directory` 时会在隔离目录重组完整运行目录并经 `readRegisteredWorkspaceIdsForRawSnapshot` / `readRegisteredWorkspaceRawSnapshot` 核验所有已登记工作区可完整加载（绝不触碰真实运行目录）。
 
 `workspaces/<workspaceId>/task-command-executions/` 的持久执行原件按产物目录原地保留，并在备份回执中列明，避免监督进度和原子写临时文件使备份自阻塞；同级 `task-command-executions.json` 索引及其他工作区状态仍备份。
 
 已登记工作区各自持有备份检查点。日志存在时保存经过工作区身份、提交 ID 和原始正文校验的完整日志字节。日志正常退场时，在前后文件身份围栏内读取 `board.json`、`sessions.json` 与 `meta.json`，将同次捕获的三个原件一起保全。旧盘记录以实际原始投影为准，缺少必需文件或发现损坏时保留失败并继续独立项。历史日志身份未捕获时，后续一致投影只证明当前可保全。备份读取保持只读。
 
-保全进度保存活动资源、待补资源、观察时间和复用计数。回执记录扫描、内容哈希、复制和重验的开销与字节数。工作树保全按规范路径去重，保留索引、工作树、未跟踪文件和符号链接的原有语义。
+保全进度保存活动资源、待补资源、观察时间和复用计数。回执记录扫描、内容哈希（分源/副本）、复制、文件级复用/CoW 克隆/免读元数据核验/损坏自愈计数、总耗时以及按体积和文件数排序的 `largestEntries`（Top 10）。工作树保全按规范路径去重，保留索引、工作树、未跟踪文件和符号链接的原有语义。
 
 `deployment analyze` 同时显示执行自己的失败原件、目标级共享预算及其最近尝试身份。实时监听和已接受的效果各有来源和采样时间。预计重查使用已核验监督者保存的时间，旧记录或尚未取得调度证据时为 `null`。
 
 
-`codex-configuration-writer-bindings-and-sync/` 是退役的 Codex 配置写入器历史目录，本地部署整棵目录原地保留并在备份回执中列明。`codex-conversation-storage-home/` 的原生会话与 SQLite 仍按运行状态保全。
+`codex-configuration-writer-bindings-and-sync/` 是退役的 Codex 配置写入器历史目录，本地部署整棵目录原地保留并在备份回执中列明。`codex-conversation-storage-home/` 的原生会话与核心 SQLite（`state_5`、`thread_history_1`、`memories_1`、`goals_1`、`queue_1` 等）仍按运行状态保全，可重建目录缓存、内部滚动日志库（`logs_*.sqlite`）与 `models_cache.json` 原地跳过。
 
 发布、重启和登记结果未知时先核验原生效果。v2 可显式声明 `idempotentEffectRecoveryCommand`，只补齐同一清单、同一启动或同一登记；v1 不获得该恢复资格。副作用动作之后立即重查效果，不沿用先前失败探测的冷却状态。发布同时验证 CLI 链接，重启验证进程启动时实际载入的入口摘要。
 
