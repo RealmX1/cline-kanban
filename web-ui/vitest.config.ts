@@ -3,9 +3,14 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
+import { AgentReporter } from "vitest/node";
+
+import { resolveTestOutputMode } from "../test/output-mode/test-output-mode.js";
+import { createCompactVitestReporter } from "../test/output-mode/vitest-compact-reporter.js";
 
 const require = createRequire(import.meta.url);
 const rootPkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf-8")) as { version: string };
+const outputMode = resolveTestOutputMode(process.env);
 
 export default defineConfig({
 	plugins: [react()],
@@ -154,5 +159,12 @@ export default defineConfig({
 		include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
 		passWithNoTests: true,
 		setupFiles: ["./vitest.setup.ts"],
+		...(outputMode && {
+			reporters: [
+				...(process.env.GITHUB_ACTIONS === "true" ? (["github-actions"] as const) : []),
+				outputMode === "compact" ? createCompactVitestReporter(AgentReporter) : "default",
+			],
+			silent: outputMode === "compact" ? "passed-only" : false,
+		}),
 	},
 });

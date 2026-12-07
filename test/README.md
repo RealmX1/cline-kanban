@@ -7,6 +7,21 @@
 | `*.test.ts` | `precommit-safe` | 普通测试；允许在每个测试独占的临时目录中读写，也允许通过统一 fixture 使用真实 Git。最多两个 workers。 |
 | `*.integration.test.ts` | `runtime-integration` | 真实 server、CLI、WebSocket、PTY 或需要完整进程生命周期的测试。单 worker 串行。 |
 
+## 测试输出模式
+
+看板任务 Agent 会话自动使用紧凑输出。普通终端与 CI 沿用工具默认值，显式设置 `KANBAN_TEST_OUTPUT` 可覆盖自动选择。
+
+```bash
+KANBAN_TEST_OUTPUT=compact npm run check
+KANBAN_TEST_OUTPUT=compact npm run test:guarded -- --project precommit-safe <file>
+KANBAN_TEST_OUTPUT=compact npm run web:test -- <file> -t '<用例名>'
+KANBAN_TEST_OUTPUT=full npm run web:test -- <file>
+```
+
+紧凑模式在 Vitest 保留最终计数、失败用例 stdout/stderr、错误与堆栈，并显示根测试软档告警及 GitHub Actions 注解。整轮出现未处理错误时，会补发 Vitest 已捕获的相关文件日志。错误缺少文件归属时，会补发未完成文件及无归属的日志。Biome 显示 error 和检查摘要。根测试继续经过静态策略与宿主仓 canary。`full` 恢复 Vitest 默认 reporter 与用例日志，并显示 Biome 的 warning/info。命令行 `--reporter` 会按 Vitest 自身规则替换配置里的 reporter 列表。
+
+排查通过用例日志时，直接设置 `KANBAN_TEST_OUTPUT=full` 可同时恢复默认 reporter 和日志输出。单独传 `--reporter` 或 `--silent=false` 只会覆盖对应一项配置。
+
 ## Git 测试必须使用统一 fixture
 
 Git repository mutation safety 基础设施集中在 `test/git-repository-mutation-safety/`。真实 Git 测试只能通过 `isolated-git-test-workspace-fixture.ts` 操作仓库；测试文件不得直接执行 literal `git` binary。
