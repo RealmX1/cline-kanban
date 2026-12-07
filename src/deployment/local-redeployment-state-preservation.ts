@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import {
 	chmod,
 	cp,
@@ -11,6 +11,7 @@ import {
 	readlink,
 	realpath,
 	rename,
+	rm,
 	symlink,
 } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -33,6 +34,34 @@ import {
 	WORKSPACE_STATE_SNAPSHOT_PROJECTION_FILENAMES,
 } from "../state/workspace-state-snapshot-storage";
 import { getTaskWorktreePath } from "../workspace/task-worktree";
+import {
+	canTrustPreservedMetadataWithoutHash,
+	canTrustSourceMetadataWithoutHash,
+	cloneVerifiedPreservedFile,
+	compareDeterministicCodeUnits,
+	computeCompletedBackupEntryManifestSha256,
+	computeDirectoryFingerprintFromFileManifest,
+	computeEntrySourceFingerprintFromFileManifest,
+	computeManifestPreservedStats,
+	copyAndHashOrdinaryFileSinglePass,
+	DEFAULT_PRESERVED_VERIFICATION_TTL_MS,
+	hashRegularFileStream,
+	isPathEqualOrInside,
+	isStatWithinRacyWindow,
+	isUnaliasedDirectoryPathInsideRoot,
+	joinManifestRelativePath,
+	listLocalPreservedRuntimeEntryNames,
+	normalizeManifestRelativePath,
+	type RuntimeStateBackupCheckpointManifestV2,
+	type RuntimeStateFileManifestEntry,
+	type RuntimeStateStatSnapshot,
+	readStatSnapshot,
+	resolveVerifiedBackupDestinationWithinOwner,
+	runtimeStateBackupCheckpointManifestV2Schema,
+	SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES,
+	statSnapshotsEqual,
+	verifySqliteDatabaseQuickCheckReadOnly,
+} from "./local-redeployment-incremental-backup";
 import { reuseLocalRedeploymentCheck } from "./local-redeployment-persistent-checks";
 import {
 	assertLocalRedeploymentNotRevoked,
@@ -120,12 +149,15 @@ async function readOnlyWorktreeGit(path: string, arguments_: string[]): Promise<
 	).stdout;
 }
 
+const LARGE_UNTRACKED_WORKTREE_FILE_THRESHOLD_BYTES = 10 * 1024 * 1024;
+
 export async function preserveLocalRedeploymentWorktree(path: string, directory: string, preserveContents: boolean) {
 	const scanStartedAt = performance.now();
 	let worktreeScanElapsedMs = 0;
 	let worktreeHashedBytes = 0;
 	let worktreeHashElapsedMs = 0;
 	let worktreeCopiedBytes = 0;
+	let worktreeCopyElapsedMs = 0;
 	function hashWorktreeBytes(bytes: Buffer) {
 		const startedAt = performance.now();
 		const digest = localRedeploymentSha256(bytes);
@@ -146,145 +178,301 @@ export async function preserveLocalRedeploymentWorktree(path: string, directory:
 	for (const index of [3, 4])
 		if (!Buffer.from(results[index].toString("utf8")).equals(results[index]))
 			throw new Error("Git 路径不是可无损表示的 UTF-8，保留原始 NUL 清单，不能虚报保全");
+	const untrackedNames = new Set(results[3].toString("utf8").split("\0").filter(Boolean));
 	const names = [
 		...new Set(`${results[3].toString("utf8")}${results[4].toString("utf8")}`.split("\0").filter(Boolean)),
 	].sort();
+	const headCommit = results[5].toString("utf8").trim();
+	const statusSha256 = hashWorktreeBytes(results[0]);
+	const diffSha256 = hashWorktreeBytes(results[1]);
+	const stagedSha256 = hashWorktreeBytes(results[2]);
+	const worktreeRoot = join(directory, "worktrees", localRedeploymentSha256(path));
+	const existingWorktreeSnapshots = await readdir(worktreeRoot).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return [];
+		throw error;
+	});
+	// 只有已有已完成快照与当前 git 摘要及文件清单完全一致时才先流式哈希尝试命中缓存；否则直接单遍暂存，避免改后重跑退化为双遍读取。
+	let hasMatchingCachedCandidate = false;
+	if (preserveContents) {
+		for (const candidateDir of existingWorktreeSnapshots) {
+			if (candidateDir.startsWith(".staging-")) continue;
+			const candidateReceipt = (await readLocalRedeploymentJson(
+				join(worktreeRoot, candidateDir, "worktree-content-snapshot.json"),
+			).catch(() => null)) as {
+				headCommit?: string;
+				statusSha256?: string;
+				diffSha256?: string;
+				stagedSha256?: string;
+				concurrentChangeDuringCapture?: boolean;
+				preservedDirectory?: string | null;
+				files?: Record<string, unknown>;
+			} | null;
+			if (
+				candidateReceipt &&
+				!candidateReceipt.concurrentChangeDuringCapture &&
+				candidateReceipt.preservedDirectory !== null &&
+				candidateReceipt.headCommit === headCommit &&
+				candidateReceipt.statusSha256 === statusSha256 &&
+				candidateReceipt.diffSha256 === diffSha256 &&
+				candidateReceipt.stagedSha256 === stagedSha256 &&
+				candidateReceipt.files &&
+				JSON.stringify(Object.keys(candidateReceipt.files).sort()) === JSON.stringify(names)
+			) {
+				hasMatchingCachedCandidate = true;
+				break;
+			}
+		}
+	}
+	const useSinglePassStaging = preserveContents && !hasMatchingCachedCandidate;
+	let stagingDirectory: string | null = useSinglePassStaging ? join(worktreeRoot, `.staging-${randomUUID()}`) : null;
+	const stagingDirectoriesToSynchronize = new Set<string>(stagingDirectory ? [stagingDirectory] : []);
 	const files: Record<
 		string,
 		{ sha256: string; sourceFilePermissionMode: number } | { symlinkTarget: string } | { absent: true }
 	> = {};
-	for (const name of names) {
-		const source = resolve(path, name);
-		if (relative(path, source).startsWith("..")) throw new Error("Git 文件路径越出所属工作树");
-		try {
-			const metadata = await lstat(source);
-			if (metadata.isSymbolicLink()) files[name] = { symlinkTarget: await readlink(source) };
-			else if (metadata.isFile())
-				files[name] = {
-					sha256: hashWorktreeBytes(await readFile(source)),
-					sourceFilePermissionMode: metadata.mode & 0o7777,
-				};
-			else throw new Error(`WIP 包含无法保全的文件类型：${name}`);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-			files[name] = { absent: true };
+	const largeUntrackedFiles: Array<{ relativePath: string; sizeBytes: number }> = [];
+	const recordLargeUntrackedFile = (relativePath: string, sizeBytes: number) => {
+		if (untrackedNames.has(relativePath) && sizeBytes > LARGE_UNTRACKED_WORKTREE_FILE_THRESHOLD_BYTES) {
+			largeUntrackedFiles.push({ relativePath, sizeBytes });
 		}
-	}
-	const contentIdentity = {
-		path,
-		headCommit: results[5].toString("utf8").trim(),
-		statusSha256: hashWorktreeBytes(results[0]),
-		diffSha256: hashWorktreeBytes(results[1]),
-		stagedSha256: hashWorktreeBytes(results[2]),
-		files,
 	};
-	const target = join(
-		directory,
-		"worktrees",
-		localRedeploymentSha256(path),
-		localRedeploymentSha256(JSON.stringify({ contentIdentity, preserveContents })),
-	);
-	const receiptPath = join(target, "worktree-content-snapshot.json");
-	const cached = (await readLocalRedeploymentJson(receiptPath)) as
-		| (typeof contentIdentity & { concurrentChangeDuringCapture: boolean; preservedDirectory: string | null })
-		| null;
-	const copyStartedAt = performance.now();
-	if (cached && !cached.concurrentChangeDuringCapture)
-		return {
-			...cached,
+	const singlePassCopyStartedAt = useSinglePassStaging ? performance.now() : 0;
+	try {
+		if (stagingDirectory) await mkdir(stagingDirectory, { recursive: true });
+		for (const name of names) {
+			const source = resolve(path, name);
+			if (relative(path, source).startsWith("..")) throw new Error("Git 文件路径越出所属工作树");
+			try {
+				const metadata = await lstat(source);
+				if (metadata.isSymbolicLink()) {
+					const symlinkTarget = await readlink(source);
+					files[name] = { symlinkTarget };
+					if (stagingDirectory) {
+						const destination = join(stagingDirectory, "preserved-working-files", name);
+						await mkdir(dirname(destination), { recursive: true });
+						for (let parent = dirname(destination); parent.startsWith(stagingDirectory); parent = dirname(parent))
+							stagingDirectoriesToSynchronize.add(parent);
+						await symlink(symlinkTarget, destination);
+						if ((await readlink(destination)) !== symlinkTarget)
+							throw new Error("已保留符号链接原件与内容摘要不一致");
+					}
+				} else if (metadata.isFile()) {
+					recordLargeUntrackedFile(name, metadata.size);
+					if (stagingDirectory) {
+						const destination = join(stagingDirectory, "preserved-working-files", name);
+						await mkdir(dirname(destination), { recursive: true });
+						for (let parent = dirname(destination); parent.startsWith(stagingDirectory); parent = dirname(parent))
+							stagingDirectoriesToSynchronize.add(parent);
+						const hashStartedAt = performance.now();
+						const copied = await copyAndHashOrdinaryFileSinglePass({
+							source,
+							destination,
+							onBytesHashed: (bytes) => {
+								worktreeHashedBytes += bytes;
+							},
+							onBytesCopied: (bytes) => {
+								worktreeCopiedBytes += bytes;
+							},
+						});
+						worktreeHashElapsedMs += performance.now() - hashStartedAt;
+						files[name] = {
+							sha256: copied.sha256,
+							sourceFilePermissionMode: copied.sourceStat.mode,
+						};
+					} else {
+						const hashStartedAt = performance.now();
+						const hashed = await hashRegularFileStream(source, {
+							onBytesHashed: (bytes) => {
+								worktreeHashedBytes += bytes;
+							},
+						});
+						worktreeHashElapsedMs += performance.now() - hashStartedAt;
+						files[name] = {
+							sha256: hashed.sha256,
+							sourceFilePermissionMode: hashed.statSnapshot.mode,
+						};
+					}
+				} else throw new Error(`WIP 包含无法保全的文件类型：${name}`);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				files[name] = { absent: true };
+			}
+		}
+		largeUntrackedFiles.sort(
+			(left, right) =>
+				right.sizeBytes - left.sizeBytes || compareDeterministicCodeUnits(left.relativePath, right.relativePath),
+		);
+		const contentIdentity = {
+			path,
+			headCommit,
+			statusSha256,
+			diffSha256,
+			stagedSha256,
+			files,
+		};
+		const target = join(worktreeRoot, localRedeploymentSha256(JSON.stringify({ contentIdentity, preserveContents })));
+		const receiptPath = join(target, "worktree-content-snapshot.json");
+		const cached = (await readLocalRedeploymentJson(receiptPath)) as
+			| (typeof contentIdentity & {
+					concurrentChangeDuringCapture: boolean;
+					preservedDirectory: string | null;
+					largeUntrackedFiles?: Array<{ relativePath: string; sizeBytes: number }>;
+			  })
+			| null;
+		if (cached && !cached.concurrentChangeDuringCapture) {
+			if (stagingDirectory) await rm(stagingDirectory, { recursive: true, force: true }).catch(() => undefined);
+			return {
+				...cached,
+				largeUntrackedFiles: cached.largeUntrackedFiles ?? largeUntrackedFiles,
+				preservationMeasurements: {
+					worktreeScanElapsedMs,
+					worktreeHashElapsedMs,
+					worktreeHashedBytes,
+					worktreeCopiedBytes: 0,
+					worktreeCopyElapsedMs: 0,
+					reusedWorktreeCheckpoint: true,
+				},
+			};
+		}
+		if (preserveContents) {
+			const copyStartedAt = useSinglePassStaging ? singlePassCopyStartedAt : performance.now();
+			// 非单遍分支同样先写入独立 staging 目录并校验摘要，绝不向最终内容寻址目标写入未核验/并发污染的半成品。
+			if (!stagingDirectory) {
+				stagingDirectory = join(worktreeRoot, `.staging-${randomUUID()}`);
+				stagingDirectoriesToSynchronize.add(stagingDirectory);
+				await mkdir(stagingDirectory, { recursive: true });
+				for (const [name, fingerprint] of Object.entries(files)) {
+					if ("absent" in fingerprint) continue;
+					const stagedDestination = join(stagingDirectory, "preserved-working-files", name);
+					await mkdir(dirname(stagedDestination), { recursive: true });
+					for (
+						let parent = dirname(stagedDestination);
+						parent.startsWith(stagingDirectory);
+						parent = dirname(parent)
+					)
+						stagingDirectoriesToSynchronize.add(parent);
+					if ("symlinkTarget" in fingerprint) {
+						await symlink(fingerprint.symlinkTarget, stagedDestination);
+						if ((await readlink(stagedDestination)) !== fingerprint.symlinkTarget)
+							throw new Error("已保留符号链接原件与内容摘要不一致");
+					} else {
+						const sourcePath = join(path, name);
+						const hashStartedAt = performance.now();
+						const copied = await copyAndHashOrdinaryFileSinglePass({
+							source: sourcePath,
+							destination: stagedDestination,
+							onBytesHashed: (bytes) => {
+								worktreeHashedBytes += bytes;
+							},
+							onBytesCopied: (bytes) => {
+								worktreeCopiedBytes += bytes;
+							},
+						});
+						worktreeHashElapsedMs += performance.now() - hashStartedAt;
+						if (copied.sha256 !== fingerprint.sha256)
+							throw Object.assign(new Error("文件在保全期间变化，等待逐项重验"), {
+								code: "SOURCE_CONTENT_CHANGED_DURING_CAPTURE",
+								path: sourcePath,
+							});
+					}
+				}
+			}
+			for (const parent of [...stagingDirectoriesToSynchronize].sort((left, right) => right.length - left.length)) {
+				const handle = await open(parent, "r");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			}
+			const gitPatchFilenames = [
+				"status-porcelain-v1.bin",
+				"working-tree-vs-head.patch",
+				"index-vs-head.patch",
+				"untracked-files.bin",
+			] as const;
+			for (const [index, filename] of gitPatchFilenames.entries()) {
+				await lockedWriteBuffer(join(stagingDirectory, filename), results[index]);
+				worktreeCopiedBytes += results[index].length;
+			}
+			const targetExists = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return null;
+				throw error;
+			});
+			if (!targetExists) {
+				await rename(stagingDirectory, target);
+				stagingDirectory = null;
+				await fsyncScopedSnapshotPath(worktreeRoot);
+			} else {
+				// 已有无回执的同名目标目录（如上次崩溃遗留）：逐文件核验已有原件完整性并补齐缺件，绝不盲目覆盖或虚报通过。
+				const directoriesToSync = new Set<string>([target]);
+				for (const [name, fingerprint] of Object.entries(files)) {
+					if ("absent" in fingerprint) continue;
+					const stagedPath = join(stagingDirectory, "preserved-working-files", name);
+					const finalPath = join(target, "preserved-working-files", name);
+					await mkdir(dirname(finalPath), { recursive: true });
+					for (let parent = dirname(finalPath); parent.startsWith(target); parent = dirname(parent))
+						directoriesToSync.add(parent);
+					const existing = await lstat(finalPath).catch((error: NodeJS.ErrnoException) => {
+						if (error.code === "ENOENT") return null;
+						throw error;
+					});
+					if ("symlinkTarget" in fingerprint) {
+						if (!existing) await rename(stagedPath, finalPath);
+						else if (!existing.isSymbolicLink() || (await readlink(finalPath)) !== fingerprint.symlinkTarget)
+							throw new Error("已保留符号链接原件与内容摘要不一致");
+					} else if (!existing) {
+						await rename(stagedPath, finalPath);
+					} else {
+						if (!existing.isFile()) throw new Error("未完成的保全原件摘要不一致，禁止覆盖");
+						const hashStartedAt = performance.now();
+						const existingHashed = await hashRegularFileStream(finalPath, {
+							onBytesHashed: (bytes) => {
+								worktreeHashedBytes += bytes;
+							},
+						});
+						worktreeHashElapsedMs += performance.now() - hashStartedAt;
+						if (existingHashed.sha256 !== fingerprint.sha256)
+							throw new Error("未完成的保全原件摘要不一致，禁止覆盖");
+					}
+				}
+				for (const [index, filename] of gitPatchFilenames.entries()) {
+					await lockedWriteBuffer(join(target, filename), results[index]);
+				}
+				for (const parent of [...directoriesToSync].sort((left, right) => right.length - left.length)) {
+					await fsyncScopedSnapshotPath(parent);
+				}
+				await rm(stagingDirectory, { recursive: true, force: true }).catch(() => undefined);
+				stagingDirectory = null;
+			}
+			worktreeCopyElapsedMs = performance.now() - copyStartedAt;
+		} else {
+			await mkdir(target, { recursive: true });
+		}
+		const finalScanStartedAt = performance.now();
+		const afterStatus = await readOnlyWorktreeGit(path, ["status", "--porcelain=v1", "-z"]);
+		const afterDifference = await readOnlyWorktreeGit(path, ["diff", "--binary", "--full-index", "HEAD", "--"]);
+		worktreeScanElapsedMs += performance.now() - finalScanStartedAt;
+		const snapshot = {
+			...contentIdentity,
+			largeUntrackedFiles,
 			preservationMeasurements: {
 				worktreeScanElapsedMs,
 				worktreeHashElapsedMs,
 				worktreeHashedBytes,
 				worktreeCopiedBytes,
-				worktreeCopyElapsedMs: 0,
-				reusedWorktreeCheckpoint: true,
+				worktreeCopyElapsedMs,
+				reusedWorktreeCheckpoint: false,
 			},
+			concurrentChangeDuringCapture: !results[0].equals(afterStatus) || !results[1].equals(afterDifference),
+			preservedDirectory: preserveContents ? target : null,
 		};
-	await mkdir(target, { recursive: true });
-	if (preserveContents) {
-		const directoriesToSynchronize = new Set<string>([target]);
-		for (const [name, fingerprint] of Object.entries(files)) {
-			if ("absent" in fingerprint) continue;
-			const destination = join(target, "preserved-working-files", name);
-			await mkdir(dirname(destination), { recursive: true });
-			for (let parent = dirname(destination); parent.startsWith(target); parent = dirname(parent))
-				directoriesToSynchronize.add(parent);
-			if ("symlinkTarget" in fingerprint) {
-				if (
-					!(await lstat(destination).catch((error) => {
-						if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-						throw error;
-					}))
-				)
-					await symlink(fingerprint.symlinkTarget, destination);
-				if ((await readlink(destination)) !== fingerprint.symlinkTarget)
-					throw new Error("已保留符号链接原件与内容摘要不一致");
-			} else {
-				const bytes = await readFile(join(path, name));
-				if (hashWorktreeBytes(bytes) !== fingerprint.sha256)
-					throw Object.assign(new Error("文件在保全期间变化，等待逐项重验"), {
-						code: "SOURCE_CONTENT_CHANGED_DURING_CAPTURE",
-						path: join(path, name),
-					});
-				if (
-					await lstat(destination).catch((error) => {
-						if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-						throw error;
-					})
-				) {
-					if (hashWorktreeBytes(await readFile(destination)) !== fingerprint.sha256)
-						throw new Error("未完成的保全原件摘要不一致，禁止覆盖");
-				} else {
-					const file = await open(destination, "wx", 0o600);
-					try {
-						await file.writeFile(bytes);
-						await file.sync();
-						worktreeCopiedBytes += bytes.length;
-					} finally {
-						await file.close();
-					}
-				}
-			}
-		}
-		for (const parent of [...directoriesToSynchronize].sort((left, right) => right.length - left.length)) {
-			const handle = await open(parent, "r");
-			try {
-				await handle.sync();
-			} finally {
-				await handle.close();
-			}
-		}
-		for (const [index, filename] of [
-			"status-porcelain-v1.bin",
-			"working-tree-vs-head.patch",
-			"index-vs-head.patch",
-			"untracked-files.bin",
-		].entries()) {
-			await lockedWriteBuffer(join(target, filename), results[index]);
-			worktreeCopiedBytes += results[index].length;
-		}
+		await writeLocalRedeploymentJson(receiptPath, snapshot);
+		return snapshot;
+	} catch (error) {
+		if (stagingDirectory) await rm(stagingDirectory, { recursive: true, force: true }).catch(() => undefined);
+		throw error;
 	}
-	const worktreeCopyElapsedMs = preserveContents ? performance.now() - copyStartedAt : 0;
-	const finalScanStartedAt = performance.now();
-	const afterStatus = await readOnlyWorktreeGit(path, ["status", "--porcelain=v1", "-z"]);
-	const afterDifference = await readOnlyWorktreeGit(path, ["diff", "--binary", "--full-index", "HEAD", "--"]);
-	worktreeScanElapsedMs += performance.now() - finalScanStartedAt;
-	const snapshot = {
-		...contentIdentity,
-		preservationMeasurements: {
-			worktreeScanElapsedMs,
-			worktreeHashElapsedMs,
-			worktreeHashedBytes,
-			worktreeCopiedBytes,
-			worktreeCopyElapsedMs,
-			reusedWorktreeCheckpoint: false,
-		},
-		concurrentChangeDuringCapture: !results[0].equals(afterStatus) || !results[1].equals(afterDifference),
-		preservedDirectory: preserveContents ? target : null,
-	};
-	await writeLocalRedeploymentJson(receiptPath, snapshot);
-	return snapshot;
 }
 
 async function lockedWriteBuffer(path: string, value: Buffer): Promise<void> {
@@ -516,14 +704,7 @@ async function fsyncScopedSnapshotPath(path: string) {
 }
 
 async function hashScopedSnapshotFile(path: string) {
-	const hash = createHash("sha256");
-	const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-	try {
-		for await (const bytes of file.createReadStream({ autoClose: false })) hash.update(bytes);
-	} finally {
-		await file.close();
-	}
-	return hash.digest("hex");
+	return (await hashRegularFileStream(path)).sha256;
 }
 
 async function copyLocalRedeploymentSqliteSnapshot(source: string, destination: string, reportProgress?: () => void) {
@@ -542,13 +723,8 @@ async function copyLocalRedeploymentSqliteSnapshot(source: string, destination: 
 	} finally {
 		database.close();
 	}
-	const preserved = new Database(destination, { readonly: true, fileMustExist: true });
-	try {
-		if (preserved.pragma("quick_check", { simple: true }) !== "ok")
-			throw new Error(`运行时数据库备份未通过 SQLite 一致性核验：${source}`);
-	} finally {
-		preserved.close();
-	}
+	const quickCheckIssue = await verifySqliteDatabaseQuickCheckReadOnly(destination);
+	if (quickCheckIssue) throw new Error(`运行时数据库备份未通过 SQLite 一致性核验：${source}（${quickCheckIssue}）`);
 }
 
 async function assertScopedSnapshotArtifactsIntact(
@@ -724,12 +900,67 @@ async function captureLocalRedeploymentMigrationWriteSet(
 	return receipt;
 }
 
+export interface BackupLocalRedeploymentRuntimeStateOptions {
+	nowEpochMs?: () => number;
+	preservedVerificationMaxAgeMs?: number;
+}
+
+type ScannedRuntimeStateSourceItem =
+	| {
+			kind: "file";
+			relativePath: string;
+			sourcePath: string;
+			stat: RuntimeStateStatSnapshot;
+	  }
+	| {
+			kind: "symlink";
+			relativePath: string;
+			sourcePath: string;
+			symlinkTarget: string;
+	  }
+	| {
+			kind: "sqlite";
+			relativePath: string;
+			sourcePath: string;
+			stat: RuntimeStateStatSnapshot;
+			walStat: RuntimeStateStatSnapshot | null;
+	  };
+
+interface ScannedRuntimeStateSourceInventory {
+	isRootDirectory: boolean;
+	directoryModes: Record<string, number>;
+	items: ScannedRuntimeStateSourceItem[];
+}
+
+function directoryModesEqual(left: Readonly<Record<string, number>>, right: Readonly<Record<string, number>>): boolean {
+	const leftKeys = Object.keys(left);
+	const rightKeys = Object.keys(right);
+	if (leftKeys.length !== rightKeys.length) return false;
+	for (const key of leftKeys) {
+		if (left[key] !== right[key]) return false;
+	}
+	return true;
+}
+
 export async function backupLocalRedeploymentRuntimeState(
 	request: LocalRedeploymentRequest,
 	directory: string,
 	verifiedPredecessorBackupDirectories: readonly string[] = [],
+	options?: BackupLocalRedeploymentRuntimeStateOptions,
 ): Promise<void> {
-	const [checkpointReuseDirectory] = verifiedPredecessorBackupDirectories;
+	const backupStartedAt = performance.now();
+	const nowEpochMs = () => options?.nowEpochMs?.() ?? Date.now();
+	const preservedVerificationMaxAgeMs =
+		options?.preservedVerificationMaxAgeMs ?? DEFAULT_PRESERVED_VERIFICATION_TTL_MS;
+	const canonicalDirectory = await realpath(directory);
+	const canonicalVerifiedPredecessors = new Set<string>();
+	const canonicalPredecessorList: Array<{ original: string; canonical: string }> = [];
+	for (const predecessor of verifiedPredecessorBackupDirectories) {
+		const canonical = await realpath(predecessor).catch(() => null);
+		if (!canonical || canonicalVerifiedPredecessors.has(canonical)) continue;
+		canonicalVerifiedPredecessors.add(canonical);
+		canonicalPredecessorList.push({ original: predecessor, canonical });
+	}
 	let lastProgressReport = -Infinity;
 	function reportBackupProgress(): void {
 		const now = Date.now();
@@ -741,6 +972,7 @@ export async function backupLocalRedeploymentRuntimeState(
 	reportBackupProgress();
 	const backupRoot = join(directory, "preserved-runtime-state");
 	const preservedInPlace = new Set([
+		// 历史交接、复制与任务产物归档
 		"codex-configuration-writer-bindings-and-sync",
 		...historicalDeploymentArchiveDirectories,
 		"task-handoff-artifacts",
@@ -749,7 +981,21 @@ export async function backupLocalRedeploymentRuntimeState(
 		"verification-workspaces",
 		"task-artifacts",
 		"task-closure-preserved-artifacts",
+		// 退役与实验性观测归档
+		"native-agent-fork-prompt-cache-measurements",
+		// 瞬态写锁、进程心跳与原生探测
 		"filesystem-kernel-write-locks",
+		"task-closure-volume-write-locks",
+		"task-lifecycle-operation-locks",
+		"runtime-process-instance-heartbeats",
+		"darwin-owned-process-native-probes",
+		// 纯观测诊断日志与任务告警档案（AGENTS.md 明确不参与运行时决策）
+		"diagnostic-event-journals",
+		"runtime-process-logs",
+		"task-session-start-diagnostics",
+		"task-incident-event-archive",
+		// 历史遗留测试 PTY 寿命记录目录（新测试默认已迁出生产 runtimeHome）
+		"isolated-test-pty-lifetime-records",
 	]);
 	const skipped: string[] = [];
 	const runtimeHome = request.runtimeIdentity.runtimeHomeDirectoryPath;
@@ -763,13 +1009,25 @@ export async function backupLocalRedeploymentRuntimeState(
 		inventoryScanElapsedMs: 0,
 		contentHashElapsedMs: 0,
 		hashedBytes: 0,
+		hashedSourceBytes: 0,
+		hashedPreservedBytes: 0,
 		copyElapsedMs: 0,
 		copiedBytes: 0,
+		copiedFileCount: 0,
 		checkpointVerificationElapsedMs: 0,
 		reusedCheckpointCount: 0,
 		reusedBytes: 0,
+		reusedFileCount: 0,
+		reusedFileBytes: 0,
+		clonedFileCount: 0,
+		clonedFileBytes: 0,
+		fallbackCopiedUnchangedFileCount: 0,
+		fallbackCopiedUnchangedBytes: 0,
+		metadataOnlyVerifiedFileCount: 0,
+		repairedCorruptFileCount: 0,
+		totalElapsedMs: 0,
 	};
-	let measuredBytes = 0;
+	const referencedOwnerDirectories = new Set<string>();
 	async function readRuntimeStateDirectory(path: string) {
 		const start = performance.now();
 		try {
@@ -779,10 +1037,15 @@ export async function backupLocalRedeploymentRuntimeState(
 		}
 	}
 	const currentEntryBackups: Array<{
+		entryName: string;
 		source: string;
 		destination: string;
 		sourceFingerprint: string | null;
 		preservedFingerprint: string;
+		preservedBytes: number;
+		preservedFileCount: number;
+		reusedFromPredecessor: boolean;
+		reusedFromExecutionDirectory?: string;
 	}> = [];
 	function isRuntimeWorkspaceCommandExecutionArtifactDirectory(path: string): boolean {
 		const runtimeHomeRelativePathSegments = relative(request.runtimeIdentity.runtimeHomeDirectoryPath, path).split(
@@ -802,167 +1065,187 @@ export async function backupLocalRedeploymentRuntimeState(
 			isFilesystemKernelAtomicWriteTemporaryFilePath(path)
 		);
 	}
-	function isRebuildableCodexCatalogCacheFile(path: string): boolean {
-		const [storageDirectory, ...cachePath] = relative(request.runtimeIdentity.runtimeHomeDirectoryPath, path).split(
+	function isRebuildableCodexCacheOrInternalLogFile(path: string): boolean {
+		const [storageDirectory, ...subPath] = relative(request.runtimeIdentity.runtimeHomeDirectoryPath, path).split(
 			sep,
 		);
+		if (storageDirectory !== "codex-conversation-storage-home") return false;
+		if (
+			subPath.length === 3 &&
+			subPath[0] === "cache" &&
+			(subPath[1] === "remote_plugin_catalog" || subPath[1] === "codex_apps_tools") &&
+			/^[a-f0-9]+\.json$/u.test(subPath[2] ?? "")
+		)
+			return true;
 		return (
-			storageDirectory === "codex-conversation-storage-home" &&
-			cachePath.length === 3 &&
-			cachePath[0] === "cache" &&
-			(cachePath[1] === "remote_plugin_catalog" || cachePath[1] === "codex_apps_tools") &&
-			/^[a-f0-9]+\.json$/.test(cachePath[2] ?? "")
+			subPath.length === 1 && (subPath[0] === "models_cache.json" || /^logs_[^/]+\.sqlite$/u.test(subPath[0] ?? ""))
 		);
 	}
-	async function hashRuntimeStateFileContents(path: string): Promise<string> {
-		const hash = createHash("sha256");
+	async function hashMeasuredFileStream(
+		path: string,
+		side: "source" | "preserved",
+	): Promise<{ sha256: string; bytesRead: number; statSnapshot: RuntimeStateStatSnapshot }> {
 		const start = performance.now();
 		try {
-			for await (const chunk of createReadStream(path)) {
-				hash.update(chunk);
-				measurements.hashedBytes += chunk.length;
-				measuredBytes += chunk.length;
-				reportBackupProgress();
-			}
-			return hash.digest("hex");
+			return await hashRegularFileStream(path, {
+				assertNotRevoked: () => assertLocalRedeploymentNotRevoked(directory),
+				onBytesHashed: (bytes) => {
+					measurements.hashedBytes += bytes;
+					if (side === "source") measurements.hashedSourceBytes += bytes;
+					else measurements.hashedPreservedBytes += bytes;
+				},
+				reportProgress: reportBackupProgress,
+			});
 		} finally {
 			measurements.contentHashElapsedMs += performance.now() - start;
 		}
 	}
-	async function fingerprintRuntimeStateEntry(
-		path: string,
-		recordSkipped = false,
-		readWorkspaceSnapshot?: () => ReturnType<typeof readRegisteredWorkspaceRawSnapshot>,
-	): Promise<string | null> {
-		assertLocalRedeploymentNotRevoked(directory);
-		// 活跃监督原件原地保留；内核发布前临时文件可随 rename 消失，不作为正式状态。
-		if (
-			isRuntimeWorkspaceCommandExecutionArtifactDirectory(path) ||
-			isUnpublishedNativeRuntimeAtomicWriteTemporaryFile(path)
-		) {
-			if (recordSkipped) skipped.push(path);
-			return null;
-		}
-		const metadata = await lstat(path);
-		reportBackupProgress();
-		if (
-			metadata.isSocket() ||
-			path.endsWith("-wal") ||
-			path.endsWith("-shm") ||
-			(metadata.isFile() && isRebuildableCodexCatalogCacheFile(path))
-		) {
-			if (recordSkipped) skipped.push(path);
-			return null;
-		}
-		if (metadata.isSymbolicLink())
-			return localRedeploymentSha256(JSON.stringify({ symbolicLinkTarget: await readlink(path) }));
-		const mode = metadata.mode & 0o7777;
-		if (metadata.isDirectory()) {
-			const children: Array<[string, string]> = [];
-			for (const name of await readRuntimeStateDirectory(path)) {
-				if (readWorkspaceSnapshot && workspaceSnapshotFilenames.has(name)) continue;
-				const fingerprint = await fingerprintRuntimeStateEntry(join(path, name), recordSkipped);
-				if (fingerprint !== null) children.push([name, fingerprint]);
-			}
-			if (readWorkspaceSnapshot) {
-				const snapshot = await readWorkspaceSnapshot();
-				for (const { filename, bytes, mode } of snapshot.files) {
-					const start = performance.now();
-					children.push([
-						filename,
-						localRedeploymentSha256(JSON.stringify({ mode, sha256: localRedeploymentSha256(bytes) })),
-					]);
-					measurements.contentHashElapsedMs += performance.now() - start;
-					measurements.hashedBytes += bytes.length;
-					measuredBytes += bytes.length;
-				}
-			}
-			return localRedeploymentSha256(JSON.stringify({ mode, children }));
-		}
-		if (!metadata.isFile()) throw new Error(`运行时状态包含无法保全的文件类型：${path}`);
-		const databaseWalContentSha256 = /\.(?:sqlite|sqlite3|db)$/u.test(path)
-			? await hashRuntimeStateFileContents(`${path}-wal`).catch((error: unknown) => {
-					if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-					throw error;
-				})
-			: undefined;
-		return localRedeploymentSha256(
-			JSON.stringify({
-				mode,
-				contentSha256: await hashRuntimeStateFileContents(path),
-				databaseWalContentSha256,
-			}),
+	const isEmptyWalStat = (walStat: RuntimeStateStatSnapshot | null): boolean => walStat === null || walStat.size === 0;
+	const walStatsStructurallyEqual = (
+		left: RuntimeStateStatSnapshot | null,
+		right: RuntimeStateStatSnapshot | null,
+	): boolean => {
+		if (isEmptyWalStat(left) && isEmptyWalStat(right)) return true;
+		if (left === null || right === null) return false;
+		return statSnapshotsEqual(left, right);
+	};
+	async function readOptionalWalStat(sqliteSourcePath: string): Promise<RuntimeStateStatSnapshot | null> {
+		return readStatSnapshot(`${sqliteSourcePath}-wal`).then(
+			({ stats, snapshot }) => (stats.isFile() ? snapshot : null),
+			(error: unknown) => {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw error;
+			},
 		);
 	}
-	async function copyRuntimeStateEntry(
-		source: string,
-		destination: string,
-		readWorkspaceSnapshot?: () => ReturnType<typeof readRegisteredWorkspaceRawSnapshot>,
-	): Promise<void> {
+	async function scanRuntimeStateEntryMetadata(
+		entryRootPath: string,
+		hasWorkspaceSnapshot: boolean,
+		recordSkipped: boolean,
+	): Promise<ScannedRuntimeStateSourceInventory | null> {
 		assertLocalRedeploymentNotRevoked(directory);
 		if (
-			isRuntimeWorkspaceCommandExecutionArtifactDirectory(source) ||
-			isUnpublishedNativeRuntimeAtomicWriteTemporaryFile(source)
+			isRuntimeWorkspaceCommandExecutionArtifactDirectory(entryRootPath) ||
+			isUnpublishedNativeRuntimeAtomicWriteTemporaryFile(entryRootPath)
 		) {
-			skipped.push(source);
-			return;
+			if (recordSkipped) skipped.push(entryRootPath);
+			return null;
 		}
-		const metadata = await lstat(source);
+		const scanStart = performance.now();
+		const { stats: rootStats, snapshot: rootSnapshot } = await readStatSnapshot(entryRootPath);
+		measurements.inventoryScanElapsedMs += performance.now() - scanStart;
 		reportBackupProgress();
 		if (
-			metadata.isSocket() ||
-			source.endsWith("-wal") ||
-			source.endsWith("-shm") ||
-			(metadata.isFile() && isRebuildableCodexCatalogCacheFile(source))
+			rootStats.isSocket() ||
+			entryRootPath.endsWith("-wal") ||
+			entryRootPath.endsWith("-shm") ||
+			(rootStats.isFile() && isRebuildableCodexCacheOrInternalLogFile(entryRootPath))
 		) {
-			skipped.push(source);
-			return;
+			if (recordSkipped) skipped.push(entryRootPath);
+			return null;
 		}
-		if (metadata.isDirectory()) {
-			await mkdir(destination, { recursive: true });
-			for (const name of await readRuntimeStateDirectory(source)) {
-				if (readWorkspaceSnapshot && workspaceSnapshotFilenames.has(name)) continue;
-				await copyRuntimeStateEntry(join(source, name), join(destination, name));
+		if (rootStats.isSymbolicLink()) {
+			return {
+				isRootDirectory: false,
+				directoryModes: {},
+				items: [
+					{
+						kind: "symlink",
+						relativePath: "",
+						sourcePath: entryRootPath,
+						symlinkTarget: await readlink(entryRootPath),
+					},
+				],
+			};
+		}
+		if (rootStats.isFile()) {
+			if (/\.(?:sqlite|sqlite3|db)$/u.test(entryRootPath)) {
+				return {
+					isRootDirectory: false,
+					directoryModes: {},
+					items: [
+						{
+							kind: "sqlite",
+							relativePath: "",
+							sourcePath: entryRootPath,
+							stat: rootSnapshot,
+							walStat: await readOptionalWalStat(entryRootPath),
+						},
+					],
+				};
 			}
-			if (readWorkspaceSnapshot) {
-				const snapshot = await readWorkspaceSnapshot();
-				for (const { filename, bytes, mode } of snapshot.files) {
-					const file = await open(join(destination, filename), "wx", mode);
-					try {
-						await file.writeFile(bytes);
-						await file.chmod(mode);
-						await file.sync();
-						if (!(await readFile(join(destination, filename))).equals(bytes))
-							throw new Error(`工作区原始快照副本与捕获字节不同：${filename}`);
-						measurements.copiedBytes += bytes.length;
-					} finally {
-						await file.close();
+			return {
+				isRootDirectory: false,
+				directoryModes: {},
+				items: [{ kind: "file", relativePath: "", sourcePath: entryRootPath, stat: rootSnapshot }],
+			};
+		}
+		if (!rootStats.isDirectory()) throw new Error(`运行时状态包含无法保全的文件类型：${entryRootPath}`);
+		const directoryModes: Record<string, number> = { "": rootSnapshot.mode };
+		const items: ScannedRuntimeStateSourceItem[] = [];
+		async function walkDirectory(currentDirectory: string, relativeDirectory: string): Promise<void> {
+			for (const childName of await readRuntimeStateDirectory(currentDirectory)) {
+				assertLocalRedeploymentNotRevoked(directory);
+				if (hasWorkspaceSnapshot && relativeDirectory === "" && workspaceSnapshotFilenames.has(childName)) continue;
+				const childPath = join(currentDirectory, childName);
+				if (
+					isRuntimeWorkspaceCommandExecutionArtifactDirectory(childPath) ||
+					isUnpublishedNativeRuntimeAtomicWriteTemporaryFile(childPath)
+				) {
+					if (recordSkipped) skipped.push(childPath);
+					continue;
+				}
+				const statStart = performance.now();
+				const { stats: childStats, snapshot: childSnapshot } = await readStatSnapshot(childPath);
+				measurements.inventoryScanElapsedMs += performance.now() - statStart;
+				reportBackupProgress();
+				if (
+					childStats.isSocket() ||
+					childPath.endsWith("-wal") ||
+					childPath.endsWith("-shm") ||
+					(childStats.isFile() && isRebuildableCodexCacheOrInternalLogFile(childPath))
+				) {
+					if (recordSkipped) skipped.push(childPath);
+					continue;
+				}
+				const childRelativePath = normalizeManifestRelativePath(
+					relativeDirectory ? `${relativeDirectory}/${childName}` : childName,
+				);
+				if (childStats.isDirectory()) {
+					directoryModes[childRelativePath] = childSnapshot.mode;
+					await walkDirectory(childPath, childRelativePath);
+				} else if (childStats.isSymbolicLink()) {
+					items.push({
+						kind: "symlink",
+						relativePath: childRelativePath,
+						sourcePath: childPath,
+						symlinkTarget: await readlink(childPath),
+					});
+				} else if (childStats.isFile()) {
+					if (/\.(?:sqlite|sqlite3|db)$/u.test(childPath)) {
+						items.push({
+							kind: "sqlite",
+							relativePath: childRelativePath,
+							sourcePath: childPath,
+							stat: childSnapshot,
+							walStat: await readOptionalWalStat(childPath),
+						});
+					} else {
+						items.push({
+							kind: "file",
+							relativePath: childRelativePath,
+							sourcePath: childPath,
+							stat: childSnapshot,
+						});
 					}
+				} else {
+					throw new Error(`运行时状态包含无法保全的文件类型：${childPath}`);
 				}
 			}
-			await chmod(destination, metadata.mode & 0o7777);
-		} else if (metadata.isFile() && /\.(?:sqlite|sqlite3|db)$/u.test(source)) {
-			await mkdir(dirname(destination), { recursive: true });
-			await copyLocalRedeploymentSqliteSnapshot(source, destination, reportBackupProgress);
-			await chmod(destination, metadata.mode & 0o7777);
-			measurements.copiedBytes += (await lstat(destination)).size;
-		} else {
-			await cp(source, destination, { dereference: false, verbatimSymlinks: true });
-			if (metadata.isFile()) measurements.copiedBytes += metadata.size;
-			if ((await fingerprintRuntimeStateEntry(source)) !== (await fingerprintRuntimeStateEntry(destination)))
-				throw Object.assign(new Error("运行时文件副本与源内容不一致，等待逐项重验"), {
-					code: "SOURCE_CONTENT_CHANGED_DURING_CAPTURE",
-					path: source,
-				});
 		}
-		if (!metadata.isSymbolicLink()) {
-			const handle = await open(destination, "r");
-			try {
-				await handle.sync();
-			} finally {
-				await handle.close();
-			}
-		}
+		await walkDirectory(entryRootPath, "");
+		items.sort((left, right) => compareDeterministicCodeUnits(left.relativePath, right.relativePath));
+		return { isRootDirectory: true, directoryModes, items };
 	}
 	async function preserveRuntimeStateEntry(name: string, workspaceId?: string): Promise<void> {
 		const source = join(runtimeHome, name);
@@ -991,14 +1274,17 @@ export async function backupLocalRedeploymentRuntimeState(
 			});
 		const receiptRelativePath = join("runtime-backup-checkpoints", `${localRedeploymentSha256(name)}.json`);
 		const receiptPath = join(directory, receiptRelativePath);
-		async function readReusableCheckpoint(path: string) {
+		async function readReusableCheckpoint(path: string): Promise<Record<string, unknown> | null> {
 			const bytes = await readFile(path).catch((error: NodeJS.ErrnoException) => {
 				if (error.code === "ENOENT") return null;
 				throw error;
 			});
 			if (!bytes) return null;
 			try {
-				return JSON.parse(bytes.toString("utf8"));
+				const parsed = JSON.parse(bytes.toString("utf8"));
+				return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+					? (parsed as Record<string, unknown>)
+					: null;
 			} catch (error) {
 				if (!(error instanceof SyntaxError)) throw error;
 				await writeLocalRedeploymentJson(
@@ -1012,21 +1298,84 @@ export async function backupLocalRedeploymentRuntimeState(
 				return null;
 			}
 		}
-		const localCheckpoint = await readReusableCheckpoint(receiptPath);
-		const previous = (localCheckpoint ??
-			(checkpointReuseDirectory &&
-				(await readReusableCheckpoint(join(checkpointReuseDirectory, receiptRelativePath))))) as {
+		interface VerifiedPredecessorCheckpoint {
+			checkpoint: RuntimeStateBackupCheckpointManifestV2;
+			checkpointDirectory: string;
+			receiptOwnerDirectory: string;
+			canonicalOwnerDirectory: string;
+			canonicalDestination: string;
+			isLocalCheckpoint: boolean;
+		}
+		interface RawPreviousWorkspaceGuard {
 			source?: string;
-			destination?: string;
-			sourceFingerprint?: string;
-			preservedFingerprint?: string;
-			reusedFromExecutionDirectory?: string;
 			workspaceSnapshotKind?: "uninitialized" | "legacy" | "journal" | "projection";
-		} | null;
+		}
+		let rawPreviousForWorkspaceGuard: RawPreviousWorkspaceGuard | null = null;
+		async function validatePredecessorCandidate(
+			raw: Record<string, unknown>,
+			checkpointDirectory: string,
+			canonicalCheckpointDirectory: string,
+			isLocalCheckpoint: boolean,
+		): Promise<VerifiedPredecessorCheckpoint | null> {
+			const parsed = runtimeStateBackupCheckpointManifestV2Schema.safeParse(raw);
+			if (!parsed.success) return null;
+			const checkpoint = parsed.data;
+			if (checkpoint.source !== source) return null;
+			const receiptOwnerDirectory = checkpoint.reusedFromExecutionDirectory ?? checkpointDirectory;
+			const canonicalOwnerDirectory = await realpath(receiptOwnerDirectory).catch(() => null);
+			const verifiedReceiptOwner =
+				canonicalOwnerDirectory !== null &&
+				(canonicalOwnerDirectory === canonicalCheckpointDirectory ||
+					canonicalVerifiedPredecessors.has(canonicalOwnerDirectory));
+			if (!verifiedReceiptOwner) return null;
+			const verifiedDestination = await resolveVerifiedBackupDestinationWithinOwner({
+				canonicalOwnerDirectory,
+				entryName: name,
+				candidateDestination: checkpoint.destination,
+			});
+			if (!verifiedDestination) return null;
+			const expectedPreservedFingerprint = computeDirectoryFingerprintFromFileManifest(
+				checkpoint.fileManifest,
+				checkpoint.directoryModes,
+			);
+			if (expectedPreservedFingerprint !== checkpoint.preservedFingerprint) return null;
+			return {
+				checkpoint,
+				checkpointDirectory,
+				receiptOwnerDirectory,
+				canonicalOwnerDirectory,
+				canonicalDestination: verifiedDestination,
+				isLocalCheckpoint,
+			};
+		}
+		let verifiedPredecessor: VerifiedPredecessorCheckpoint | null = null;
+		const localRawCheckpoint = await readReusableCheckpoint(receiptPath);
+		if (localRawCheckpoint) {
+			rawPreviousForWorkspaceGuard = localRawCheckpoint as RawPreviousWorkspaceGuard;
+			verifiedPredecessor = await validatePredecessorCandidate(
+				localRawCheckpoint,
+				directory,
+				canonicalDirectory,
+				true,
+			);
+		}
+		if (!verifiedPredecessor) {
+			for (const candidate of canonicalPredecessorList) {
+				const raw = await readReusableCheckpoint(join(candidate.original, receiptRelativePath));
+				if (!raw) continue;
+				rawPreviousForWorkspaceGuard ??= raw as RawPreviousWorkspaceGuard;
+				const validated = await validatePredecessorCandidate(raw, candidate.original, candidate.canonical, false);
+				if (validated) {
+					verifiedPredecessor = validated;
+					break;
+				}
+			}
+		}
 		const priorFailure = pendingEntries.get(name);
-		let workspaceSnapshotKind: NonNullable<typeof previous>["workspaceSnapshotKind"];
+		let workspaceSnapshotKind: "uninitialized" | "legacy" | "journal" | "projection" | undefined;
 		let initializedWorkspaceSnapshotObserved =
-			(previous?.source === source && previous.workspaceSnapshotKind !== "uninitialized") ||
+			(rawPreviousForWorkspaceGuard?.source === source &&
+				rawPreviousForWorkspaceGuard.workspaceSnapshotKind !== "uninitialized") ||
 			priorFailure?.code === "WORKSPACE_SNAPSHOT_UNAVAILABLE";
 		const readWorkspaceSnapshot = workspaceId
 			? async () => {
@@ -1045,7 +1394,7 @@ export async function backupLocalRedeploymentRuntimeState(
 			if (
 				readWorkspaceSnapshot &&
 				!sourceMetadataBeforeCapture &&
-				previous?.source !== source &&
+				rawPreviousForWorkspaceGuard?.source !== source &&
 				!priorFailure?.code &&
 				!observedWorkspaceDirectoryNames.has(name) &&
 				(await readWorkspaceSnapshot()).kind === "uninitialized"
@@ -1057,55 +1406,410 @@ export async function backupLocalRedeploymentRuntimeState(
 				syscall: "lstat_workspace_directory",
 			});
 		}
-		const sourceFingerprint = await fingerprintRuntimeStateEntry(source, true, readWorkspaceSnapshot);
-		if (sourceFingerprint === null) return;
-		if (
-			previous?.source === source &&
-			previous.sourceFingerprint === sourceFingerprint &&
-			typeof previous.destination === "string"
-		) {
-			const previousDestination = previous.destination;
+		const scanned = await scanRuntimeStateEntryMetadata(source, Boolean(readWorkspaceSnapshot), true);
+		if (scanned === null) return;
+		const captureClockEpochMs = nowEpochMs();
+
+		type PredecessorPreservedCheckResult =
+			| {
+					intact: true;
+					preservedFilePath: string;
+					verifiedAtEpochMs: number;
+					metadataOnly: boolean;
+					refreshedVerification: boolean;
+			  }
+			| { intact: false; corrupt: boolean };
+		type SourceMatchCheckResult =
+			| {
+					unchanged: true;
+					metadataOnly: boolean;
+			  }
+			| { unchanged: false };
+
+		const predecessorEntryByRelativePath = new Map<string, RuntimeStateFileManifestEntry>(
+			(verifiedPredecessor?.checkpoint.fileManifest ?? []).map((entry) => [entry.relativePath, entry]),
+		);
+		const preservedCheckCache = new Map<string, PredecessorPreservedCheckResult>();
+		const sourceMatchCache = new Map<string, SourceMatchCheckResult>();
+		const corruptFilesCounted = new Set<string>();
+		const countCorruptPredecessorFileOnce = (relativePath: string) => {
+			if (corruptFilesCounted.has(relativePath)) return;
+			corruptFilesCounted.add(relativePath);
+			measurements.repairedCorruptFileCount++;
+		};
+
+		async function verifyPredecessorPreservedEntry(
+			predecessor: VerifiedPredecessorCheckpoint,
+			predecessorEntry: RuntimeStateFileManifestEntry,
+		): Promise<PredecessorPreservedCheckResult> {
+			const cached = preservedCheckCache.get(predecessorEntry.relativePath);
+			if (cached) return cached;
+			const result = await (async (): Promise<PredecessorPreservedCheckResult> => {
+				if (predecessorEntry.preservedRelativePath.split("/").includes("..")) {
+					return { intact: false, corrupt: true };
+				}
+				const preservedFilePath = joinManifestRelativePath(
+					predecessor.canonicalDestination,
+					predecessorEntry.preservedRelativePath,
+				);
+				if (!isPathEqualOrInside(preservedFilePath, predecessor.canonicalDestination)) {
+					return { intact: false, corrupt: true };
+				}
+				if (
+					predecessorEntry.preservedRelativePath !== "" &&
+					!(await isUnaliasedDirectoryPathInsideRoot(predecessor.canonicalDestination, dirname(preservedFilePath)))
+				) {
+					return { intact: false, corrupt: true };
+				}
+				const statResult = await readStatSnapshot(preservedFilePath).catch(() => null);
+				if (!statResult) return { intact: false, corrupt: true };
+				if (predecessorEntry.kind === "symlink") {
+					if (!statResult.stats.isSymbolicLink()) return { intact: false, corrupt: true };
+					const target = await readlink(preservedFilePath).catch(() => null);
+					if (target !== predecessorEntry.symlinkTarget) return { intact: false, corrupt: true };
+					return {
+						intact: true,
+						preservedFilePath,
+						verifiedAtEpochMs: predecessorEntry.verifiedAtEpochMs,
+						metadataOnly: false,
+						refreshedVerification: false,
+					};
+				}
+				if (!statResult.stats.isFile()) return { intact: false, corrupt: true };
+				if (
+					canTrustPreservedMetadataWithoutHash(
+						statResult.snapshot,
+						predecessorEntry,
+						captureClockEpochMs,
+						preservedVerificationMaxAgeMs,
+					)
+				) {
+					return {
+						intact: true,
+						preservedFilePath,
+						verifiedAtEpochMs: predecessorEntry.verifiedAtEpochMs,
+						metadataOnly: true,
+						refreshedVerification: false,
+					};
+				}
+				if (
+					statResult.snapshot.size !== predecessorEntry.preservedStat.size ||
+					statResult.snapshot.mode !== predecessorEntry.preservedStat.mode
+				) {
+					return { intact: false, corrupt: true };
+				}
+				const hashed = await hashMeasuredFileStream(preservedFilePath, "preserved").catch(() => null);
+				if (!hashed || hashed.sha256 !== predecessorEntry.preservedSha256) {
+					return { intact: false, corrupt: true };
+				}
+				const refreshed = captureClockEpochMs - predecessorEntry.verifiedAtEpochMs > preservedVerificationMaxAgeMs;
+				return {
+					intact: true,
+					preservedFilePath,
+					verifiedAtEpochMs: refreshed ? captureClockEpochMs : predecessorEntry.verifiedAtEpochMs,
+					metadataOnly: false,
+					refreshedVerification: refreshed,
+				};
+			})();
+			preservedCheckCache.set(predecessorEntry.relativePath, result);
+			return result;
+		}
+
+		async function verifySourceItemMatchesPredecessor(
+			predecessor: VerifiedPredecessorCheckpoint,
+			item: ScannedRuntimeStateSourceItem,
+			predecessorEntry: RuntimeStateFileManifestEntry,
+		): Promise<SourceMatchCheckResult> {
+			const cached = sourceMatchCache.get(item.relativePath);
+			if (cached) return cached;
+			const result = await (async (): Promise<SourceMatchCheckResult> => {
+				if (item.kind !== predecessorEntry.kind) return { unchanged: false };
+				if (item.kind === "symlink" && predecessorEntry.kind === "symlink") {
+					return item.symlinkTarget === predecessorEntry.symlinkTarget
+						? { unchanged: true, metadataOnly: false }
+						: { unchanged: false };
+				}
+				if (item.kind === "file" && predecessorEntry.kind === "file") {
+					if (
+						canTrustSourceMetadataWithoutHash(
+							item.stat,
+							predecessorEntry.sourceStat,
+							predecessor.checkpoint.capturedAtEpochMs,
+							captureClockEpochMs,
+						)
+					) {
+						return { unchanged: true, metadataOnly: true };
+					}
+					if (
+						item.stat.size !== predecessorEntry.sourceStat.size ||
+						item.stat.mode !== predecessorEntry.sourceStat.mode
+					) {
+						return { unchanged: false };
+					}
+					if (
+						item.stat.size > SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+						!statSnapshotsEqual(item.stat, predecessorEntry.sourceStat)
+					) {
+						return { unchanged: false };
+					}
+					const hashed = await hashMeasuredFileStream(item.sourcePath, "source");
+					return hashed.sha256 === predecessorEntry.sourceSha256
+						? { unchanged: true, metadataOnly: false }
+						: { unchanged: false };
+				}
+				if (item.kind === "sqlite" && predecessorEntry.kind === "sqlite") {
+					if (predecessorEntry.concurrentlyMutatedDuringCapture) return { unchanged: false };
+					let mainMetadataOnly = false;
+					if (
+						canTrustSourceMetadataWithoutHash(
+							item.stat,
+							predecessorEntry.sourceStat,
+							predecessor.checkpoint.capturedAtEpochMs,
+							captureClockEpochMs,
+						)
+					) {
+						mainMetadataOnly = true;
+					} else if (
+						item.stat.size !== predecessorEntry.sourceStat.size ||
+						item.stat.mode !== predecessorEntry.sourceStat.mode
+					) {
+						return { unchanged: false };
+					} else if (
+						item.stat.size > SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+						!statSnapshotsEqual(item.stat, predecessorEntry.sourceStat)
+					) {
+						return { unchanged: false };
+					} else if (predecessorEntry.sourceSha256 === null) {
+						return { unchanged: false };
+					} else {
+						const hashedMain = await hashMeasuredFileStream(item.sourcePath, "source");
+						if (hashedMain.sha256 !== predecessorEntry.sourceSha256) return { unchanged: false };
+					}
+					let walMetadataOnly = false;
+					if (isEmptyWalStat(item.walStat) && isEmptyWalStat(predecessorEntry.walStat)) {
+						walMetadataOnly = true;
+					} else if (isEmptyWalStat(item.walStat) || isEmptyWalStat(predecessorEntry.walStat)) {
+						return { unchanged: false };
+					} else if (
+						item.walStat !== null &&
+						predecessorEntry.walStat !== null &&
+						canTrustSourceMetadataWithoutHash(
+							item.walStat,
+							predecessorEntry.walStat,
+							predecessor.checkpoint.capturedAtEpochMs,
+							captureClockEpochMs,
+						)
+					) {
+						walMetadataOnly = true;
+					} else if (
+						item.walStat === null ||
+						predecessorEntry.walStat === null ||
+						item.walStat.size !== predecessorEntry.walStat.size
+					) {
+						return { unchanged: false };
+					} else if (
+						item.walStat.size > SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+						!statSnapshotsEqual(item.walStat, predecessorEntry.walStat)
+					) {
+						return { unchanged: false };
+					} else if (predecessorEntry.walSha256 === null) {
+						return { unchanged: false };
+					} else {
+						const hashedWal = await hashMeasuredFileStream(`${item.sourcePath}-wal`, "source").catch(
+							(error: unknown) => {
+								if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+								throw error;
+							},
+						);
+						if (!hashedWal || hashedWal.sha256 !== predecessorEntry.walSha256) return { unchanged: false };
+					}
+					return { unchanged: true, metadataOnly: mainMetadataOnly && walMetadataOnly };
+				}
+				return { unchanged: false };
+			})();
+			sourceMatchCache.set(item.relativePath, result);
+			return result;
+		}
+
+		// 1) 尝试整条目指针复用（0 拷贝、0 克隆、冷大文件 0 字节重读）
+		if (verifiedPredecessor && verifiedPredecessor.checkpoint.sourceFingerprint !== null) {
 			const checkpointStarted = performance.now();
-			const checkpointBytesBefore = measuredBytes;
-			const checkpointDirectory = localCheckpoint ? directory : checkpointReuseDirectory;
-			const receiptOwnerDirectory = previous.reusedFromExecutionDirectory ?? checkpointDirectory;
-			const verifiedReceiptOwner =
-				typeof receiptOwnerDirectory === "string" &&
-				(receiptOwnerDirectory === checkpointDirectory ||
-					verifiedPredecessorBackupDirectories.includes(receiptOwnerDirectory));
-			const preservedParent = await realpath(dirname(previousDestination)).catch(() => null);
-			const directBackupParent = verifiedReceiptOwner
-				? join(receiptOwnerDirectory, "preserved-runtime-state", dirname(name))
-				: null;
-			const versionBackupRoot = verifiedReceiptOwner
-				? join(receiptOwnerDirectory, "preserved-runtime-state-versions", localRedeploymentSha256(name))
-				: null;
-			const belongsToVerifiedBackup =
-				verifiedReceiptOwner &&
-				preservedParent !== null &&
-				(preservedParent === directBackupParent || dirname(preservedParent) === versionBackupRoot);
-			const preservedFingerprint =
-				!belongsToVerifiedBackup || basename(previousDestination) !== basename(name)
-					? null
-					: await fingerprintRuntimeStateEntry(previousDestination).catch(() => null);
+			let canReuseWholeEntry = directoryModesEqual(
+				scanned.directoryModes,
+				verifiedPredecessor.checkpoint.directoryModes,
+			);
+			const predecessorWorkspaceEntries = verifiedPredecessor.checkpoint.fileManifest.filter(
+				(entry) => entry.kind === "workspace_snapshot_file",
+			);
+			const predecessorOrdinaryEntries = verifiedPredecessor.checkpoint.fileManifest.filter(
+				(entry) => entry.kind !== "workspace_snapshot_file",
+			);
+			if (canReuseWholeEntry && predecessorOrdinaryEntries.length !== scanned.items.length) {
+				canReuseWholeEntry = false;
+			}
+			// 核验旧副本的实际目录结构、目录权限及无多余文件（仅 metadata 扫描，不读任何文件字节）。
+			if (canReuseWholeEntry && scanned.isRootDirectory) {
+				const expectedDirPaths = new Set(Object.keys(verifiedPredecessor.checkpoint.directoryModes));
+				const expectedFilePaths = new Set(
+					verifiedPredecessor.checkpoint.fileManifest.map((entry) => entry.preservedRelativePath),
+				);
+				const observedDirModes: Record<string, number> = {};
+				const walkPreservedStructure = async (currentDir: string, relativeDir: string): Promise<boolean> => {
+					if (!(await isUnaliasedDirectoryPathInsideRoot(verifiedPredecessor.canonicalDestination, currentDir)))
+						return false;
+					const dirStat = await readStatSnapshot(currentDir).catch(() => null);
+					if (!dirStat?.stats.isDirectory()) return false;
+					if (verifiedPredecessor.checkpoint.directoryModes[relativeDir] !== dirStat.snapshot.mode) return false;
+					observedDirModes[relativeDir] = dirStat.snapshot.mode;
+					const entries = await readRuntimeStateDirectory(currentDir).catch(() => null);
+					if (!entries) return false;
+					for (const childName of entries) {
+						const childRel = normalizeManifestRelativePath(
+							relativeDir ? `${relativeDir}/${childName}` : childName,
+						);
+						const childPath = join(currentDir, childName);
+						const childStat = await readStatSnapshot(childPath).catch(() => null);
+						if (!childStat) return false;
+						if (childStat.stats.isDirectory()) {
+							if (!expectedDirPaths.has(childRel)) return false;
+							if (!(await walkPreservedStructure(childPath, childRel))) return false;
+						} else if (!expectedFilePaths.has(childRel)) {
+							return false;
+						}
+					}
+					return true;
+				};
+				if (
+					!(await walkPreservedStructure(verifiedPredecessor.canonicalDestination, "")) ||
+					!directoryModesEqual(observedDirModes, verifiedPredecessor.checkpoint.directoryModes)
+				) {
+					canReuseWholeEntry = false;
+				}
+			}
+			let metadataOnlyInEntry = 0;
+			let anyVerificationRefreshed = false;
+			let anySourceRacyReverified = false;
+			const updatedVerifiedAtByPath = new Map<string, number>();
+
+			if (canReuseWholeEntry && readWorkspaceSnapshot) {
+				const liveSnapshot = await readWorkspaceSnapshot();
+				if (
+					verifiedPredecessor.checkpoint.workspaceSnapshotKind !== liveSnapshot.kind ||
+					predecessorWorkspaceEntries.length !== liveSnapshot.files.length
+				) {
+					canReuseWholeEntry = false;
+				} else {
+					const predByFilename = new Map(
+						predecessorWorkspaceEntries.map((entry) => [entry.relativePath, entry] as const),
+					);
+					for (const { filename, bytes, mode } of liveSnapshot.files) {
+						const pred = predByFilename.get(filename);
+						if (!pred || pred.mode !== mode) {
+							canReuseWholeEntry = false;
+							break;
+						}
+						const hashStart = performance.now();
+						const sha256 = localRedeploymentSha256(bytes);
+						measurements.contentHashElapsedMs += performance.now() - hashStart;
+						measurements.hashedBytes += bytes.length;
+						measurements.hashedSourceBytes += bytes.length;
+						if (sha256 !== pred.sourceSha256) {
+							canReuseWholeEntry = false;
+							break;
+						}
+						const preservedCheck = await verifyPredecessorPreservedEntry(verifiedPredecessor, pred);
+						if (!preservedCheck.intact) {
+							if (preservedCheck.corrupt) countCorruptPredecessorFileOnce(pred.relativePath);
+							canReuseWholeEntry = false;
+							break;
+						}
+						if (preservedCheck.metadataOnly) metadataOnlyInEntry++;
+						if (preservedCheck.refreshedVerification) anyVerificationRefreshed = true;
+						updatedVerifiedAtByPath.set(pred.relativePath, preservedCheck.verifiedAtEpochMs);
+					}
+				}
+			}
+
+			if (canReuseWholeEntry) {
+				for (const item of scanned.items) {
+					const pred = predecessorEntryByRelativePath.get(item.relativePath);
+					if (!pred) {
+						canReuseWholeEntry = false;
+						break;
+					}
+					const sourceCheck = await verifySourceItemMatchesPredecessor(verifiedPredecessor, item, pred);
+					if (!sourceCheck.unchanged) {
+						canReuseWholeEntry = false;
+						break;
+					}
+					const preservedCheck = await verifyPredecessorPreservedEntry(verifiedPredecessor, pred);
+					if (!preservedCheck.intact) {
+						if (preservedCheck.corrupt) countCorruptPredecessorFileOnce(pred.relativePath);
+						canReuseWholeEntry = false;
+						break;
+					}
+					if (sourceCheck.metadataOnly && preservedCheck.metadataOnly) metadataOnlyInEntry++;
+					if (
+						!sourceCheck.metadataOnly &&
+						(item.kind === "file" || item.kind === "sqlite") &&
+						item.stat.size > SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+						!isStatWithinRacyWindow(item.stat, captureClockEpochMs)
+					) {
+						anySourceRacyReverified = true;
+					}
+					if (preservedCheck.refreshedVerification) anyVerificationRefreshed = true;
+					updatedVerifiedAtByPath.set(pred.relativePath, preservedCheck.verifiedAtEpochMs);
+				}
+			}
+
 			measurements.checkpointVerificationElapsedMs += performance.now() - checkpointStarted;
-			if (preservedFingerprint !== null && preservedFingerprint === previous.preservedFingerprint) {
+			if (canReuseWholeEntry) {
+				const stats = computeManifestPreservedStats(verifiedPredecessor.checkpoint.fileManifest);
 				measurements.reusedCheckpointCount++;
-				measurements.reusedBytes += measuredBytes - checkpointBytesBefore;
-				if (!localCheckpoint)
-					await writeLocalRedeploymentJson(receiptPath, {
-						...previous,
-						reusedFromExecutionDirectory: receiptOwnerDirectory,
+				measurements.reusedBytes += stats.preservedBytes;
+				measurements.reusedFileCount += stats.preservedFileCount;
+				measurements.reusedFileBytes += stats.preservedBytes;
+				measurements.metadataOnlyVerifiedFileCount += metadataOnlyInEntry;
+				if (verifiedPredecessor.canonicalOwnerDirectory !== canonicalDirectory) {
+					referencedOwnerDirectories.add(verifiedPredecessor.canonicalOwnerDirectory);
+				}
+				if (!verifiedPredecessor.isLocalCheckpoint || anyVerificationRefreshed || anySourceRacyReverified) {
+					const updatedManifest = verifiedPredecessor.checkpoint.fileManifest.map((entry) => {
+						const refreshedAt = updatedVerifiedAtByPath.get(entry.relativePath);
+						return refreshedAt !== undefined && refreshedAt !== entry.verifiedAtEpochMs
+							? { ...entry, verifiedAtEpochMs: refreshedAt }
+							: entry;
 					});
+					const nextReusedFrom = verifiedPredecessor.isLocalCheckpoint
+						? verifiedPredecessor.checkpoint.reusedFromExecutionDirectory
+						: verifiedPredecessor.receiptOwnerDirectory;
+					await writeLocalRedeploymentJson(receiptPath, {
+						...verifiedPredecessor.checkpoint,
+						capturedAtEpochMs: anySourceRacyReverified
+							? captureClockEpochMs
+							: verifiedPredecessor.checkpoint.capturedAtEpochMs,
+						...(nextReusedFrom ? { reusedFromExecutionDirectory: nextReusedFrom } : {}),
+						fileManifest: updatedManifest,
+					});
+				}
 				currentEntryBackups.push({
+					entryName: name,
 					source,
-					destination: previous.destination,
-					sourceFingerprint,
-					preservedFingerprint,
+					destination: verifiedPredecessor.checkpoint.destination,
+					sourceFingerprint: verifiedPredecessor.checkpoint.sourceFingerprint ?? null,
+					preservedFingerprint: verifiedPredecessor.checkpoint.preservedFingerprint,
+					preservedBytes: stats.preservedBytes,
+					preservedFileCount: stats.preservedFileCount,
+					reusedFromPredecessor: !verifiedPredecessor.isLocalCheckpoint,
+					...(verifiedPredecessor.canonicalOwnerDirectory !== canonicalDirectory
+						? { reusedFromExecutionDirectory: verifiedPredecessor.receiptOwnerDirectory }
+						: {}),
 				});
 				return;
 			}
 		}
+
+		// 2) 文件级增量捕获（未变子文件 CoW 克隆组装，变更/损坏/新增文件单遍流式拷贝哈希或 SQLite 在线备份）
 		const initialDestination = join(backupRoot, name);
 		const initialBackupExists = await lstat(initialDestination).catch((error: unknown) => {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -1114,30 +1818,443 @@ export async function backupLocalRedeploymentRuntimeState(
 		const captureDirectory = join(directory, "runtime-state-backup-capture-attempts", randomUUID());
 		const capturedEntry = join(captureDirectory, basename(name));
 		await mkdir(captureDirectory, { recursive: true });
+
+		const newFileManifest: RuntimeStateFileManifestEntry[] = [];
 		const copyStarted = performance.now();
 		try {
-			await copyRuntimeStateEntry(source, capturedEntry, readWorkspaceSnapshot);
+			if (scanned.isRootDirectory) {
+				const sortedDirectories = Object.keys(scanned.directoryModes).sort(
+					(left, right) => left.length - right.length || left.localeCompare(right),
+				);
+				for (const relDir of sortedDirectories) {
+					await mkdir(joinManifestRelativePath(capturedEntry, relDir), { recursive: true });
+				}
+			}
+
+			for (const item of scanned.items) {
+				assertLocalRedeploymentNotRevoked(directory);
+				const destPath = joinManifestRelativePath(capturedEntry, item.relativePath);
+				let clonedFromPredecessor = false;
+				if (verifiedPredecessor) {
+					const pred = predecessorEntryByRelativePath.get(item.relativePath);
+					if (pred && pred.kind === item.kind) {
+						const verifyStarted = performance.now();
+						const sourceCheck = await verifySourceItemMatchesPredecessor(verifiedPredecessor, item, pred);
+						if (sourceCheck.unchanged) {
+							const preservedCheck = await verifyPredecessorPreservedEntry(verifiedPredecessor, pred);
+							measurements.checkpointVerificationElapsedMs += performance.now() - verifyStarted;
+							if (!preservedCheck.intact) {
+								if (preservedCheck.corrupt) countCorruptPredecessorFileOnce(pred.relativePath);
+							} else {
+								if (item.kind === "symlink" && pred.kind === "symlink") {
+									await mkdir(dirname(destPath), { recursive: true });
+									await symlink(item.symlinkTarget, destPath);
+									if ((await readlink(destPath)) !== item.symlinkTarget) {
+										throw new Error(`已保留符号链接目标不一致：${destPath}`);
+									}
+									newFileManifest.push({
+										...pred,
+										verifiedAtEpochMs: preservedCheck.verifiedAtEpochMs,
+									});
+									measurements.clonedFileCount++;
+									clonedFromPredecessor = true;
+								} else if (
+									(item.kind === "file" && pred.kind === "file") ||
+									(item.kind === "sqlite" && pred.kind === "sqlite")
+								) {
+									const { preservedStat, usedCopyOnWrite } = await cloneVerifiedPreservedFile({
+										predecessorFilePath: preservedCheck.preservedFilePath,
+										destinationPath: destPath,
+										expectedMode: pred.preservedStat.mode,
+									});
+									if (usedCopyOnWrite) {
+										measurements.clonedFileCount++;
+										measurements.clonedFileBytes += preservedStat.size;
+									} else {
+										measurements.fallbackCopiedUnchangedFileCount++;
+										measurements.fallbackCopiedUnchangedBytes += preservedStat.size;
+										measurements.copiedFileCount++;
+										measurements.copiedBytes += preservedStat.size;
+									}
+									if (sourceCheck.metadataOnly && preservedCheck.metadataOnly) {
+										measurements.metadataOnlyVerifiedFileCount++;
+									}
+									if (item.kind === "file" && pred.kind === "file") {
+										newFileManifest.push({
+											kind: "file",
+											relativePath: item.relativePath,
+											sourceStat: item.stat,
+											sourceSha256: pred.sourceSha256,
+											preservedRelativePath: item.relativePath,
+											preservedStat,
+											preservedSha256: pred.preservedSha256,
+											verifiedAtEpochMs: preservedCheck.verifiedAtEpochMs,
+										});
+									} else if (item.kind === "sqlite" && pred.kind === "sqlite") {
+										newFileManifest.push({
+											kind: "sqlite",
+											relativePath: item.relativePath,
+											sourceStat: item.stat,
+											walStat: item.walStat,
+											sourceSha256: pred.sourceSha256,
+											walSha256: pred.walSha256,
+											preservedRelativePath: item.relativePath,
+											preservedStat,
+											preservedSha256: pred.preservedSha256,
+											verifiedAtEpochMs: preservedCheck.verifiedAtEpochMs,
+										});
+									}
+									clonedFromPredecessor = true;
+								}
+							}
+						} else {
+							measurements.checkpointVerificationElapsedMs += performance.now() - verifyStarted;
+						}
+					}
+				}
+				if (clonedFromPredecessor) continue;
+
+				if (item.kind === "symlink") {
+					await mkdir(dirname(destPath), { recursive: true });
+					await symlink(item.symlinkTarget, destPath);
+					const currentTarget = await readlink(item.sourcePath).catch(() => null);
+					if (currentTarget !== item.symlinkTarget || (await readlink(destPath)) !== item.symlinkTarget) {
+						throw Object.assign(new Error("运行时符号链接在保全期间变化，等待逐项重验"), {
+							code: "SOURCE_CONTENT_CHANGED_DURING_CAPTURE",
+							path: item.sourcePath,
+							dest: destPath,
+						});
+					}
+					newFileManifest.push({
+						kind: "symlink",
+						relativePath: item.relativePath,
+						symlinkTarget: item.symlinkTarget,
+						preservedRelativePath: item.relativePath,
+						preservedSha256: localRedeploymentSha256(JSON.stringify({ symbolicLinkTarget: item.symlinkTarget })),
+						verifiedAtEpochMs: captureClockEpochMs,
+					});
+					measurements.copiedFileCount++;
+				} else if (item.kind === "sqlite") {
+					await mkdir(dirname(destPath), { recursive: true });
+					// 先采集备份前的源 stat 与小型库/WAL 摘要，再执行在线备份，最后核验期间未发生并发修改；
+					// 若备份期间发生并发写入，则绝不把新源摘要绑定到旧副本，而是标记不可复用。
+					const beforeMainStat = (await readStatSnapshot(item.sourcePath)).snapshot;
+					const beforeWalStat = await readOptionalWalStat(item.sourcePath);
+					const preSourceSha256 =
+						beforeMainStat.size <= SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES
+							? (await hashMeasuredFileStream(item.sourcePath, "source")).sha256
+							: null;
+					const preWalSha256 =
+						beforeWalStat &&
+						beforeWalStat.size > 0 &&
+						beforeWalStat.size <= SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES
+							? await hashMeasuredFileStream(`${item.sourcePath}-wal`, "source").then(
+									(result) => result.sha256,
+									(error: unknown) => {
+										if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+										throw error;
+									},
+								)
+							: null;
+					await copyLocalRedeploymentSqliteSnapshot(item.sourcePath, destPath, reportBackupProgress);
+					await chmod(destPath, beforeMainStat.mode);
+					await fsyncScopedSnapshotPath(destPath);
+					const preservedHashed = await hashMeasuredFileStream(destPath, "preserved");
+					measurements.copiedBytes += preservedHashed.statSnapshot.size;
+					measurements.copiedFileCount++;
+					const afterMainStat = await readStatSnapshot(item.sourcePath).then(
+						(result) => (result.stats.isFile() ? result.snapshot : null),
+						() => null,
+					);
+					const afterWalStat = await readOptionalWalStat(item.sourcePath);
+					let mutatedDuringBackup =
+						!afterMainStat ||
+						!statSnapshotsEqual(beforeMainStat, afterMainStat) ||
+						!walStatsStructurallyEqual(beforeWalStat, afterWalStat);
+					if (!mutatedDuringBackup && preSourceSha256 !== null) {
+						const afterMainHashed = await hashMeasuredFileStream(item.sourcePath, "source").catch(() => null);
+						if (!afterMainHashed || afterMainHashed.sha256 !== preSourceSha256) mutatedDuringBackup = true;
+					}
+					if (!mutatedDuringBackup && preWalSha256 !== null) {
+						const afterWalHashed = await hashMeasuredFileStream(`${item.sourcePath}-wal`, "source").catch(
+							() => null,
+						);
+						if (!afterWalHashed || afterWalHashed.sha256 !== preWalSha256) mutatedDuringBackup = true;
+					}
+					newFileManifest.push({
+						kind: "sqlite",
+						relativePath: item.relativePath,
+						sourceStat: beforeMainStat,
+						walStat: beforeWalStat,
+						sourceSha256: mutatedDuringBackup ? null : preSourceSha256,
+						walSha256: mutatedDuringBackup ? null : preWalSha256,
+						...(mutatedDuringBackup ? { concurrentlyMutatedDuringCapture: true } : {}),
+						preservedRelativePath: item.relativePath,
+						preservedStat: preservedHashed.statSnapshot,
+						preservedSha256: preservedHashed.sha256,
+						verifiedAtEpochMs: captureClockEpochMs,
+					});
+				} else {
+					const hashStart = performance.now();
+					const copied = await copyAndHashOrdinaryFileSinglePass({
+						source: item.sourcePath,
+						destination: destPath,
+						nowEpochMs,
+						assertNotRevoked: () => assertLocalRedeploymentNotRevoked(directory),
+						onBytesHashed: (bytes) => {
+							measurements.hashedBytes += bytes;
+							measurements.hashedSourceBytes += bytes;
+						},
+						onBytesCopied: (bytes) => {
+							measurements.copiedBytes += bytes;
+						},
+						reportProgress: reportBackupProgress,
+					});
+					measurements.contentHashElapsedMs += performance.now() - hashStart;
+					measurements.copiedFileCount++;
+					newFileManifest.push({
+						kind: "file",
+						relativePath: item.relativePath,
+						sourceStat: copied.sourceStat,
+						sourceSha256: copied.sha256,
+						preservedRelativePath: item.relativePath,
+						preservedStat: copied.preservedStat,
+						preservedSha256: copied.sha256,
+						verifiedAtEpochMs: captureClockEpochMs,
+					});
+				}
+			}
+
+			// 已登记工作区的权威快照须在普通子文件复制后实时捕获，保持既有事务日志投影语义。
+			if (readWorkspaceSnapshot) {
+				const snapshot = await readWorkspaceSnapshot();
+				for (const { filename, bytes, mode } of snapshot.files) {
+					const destPath = join(capturedEntry, filename);
+					const file = await open(destPath, "wx", mode);
+					try {
+						await file.writeFile(bytes);
+						await file.chmod(mode);
+						await file.sync();
+						if (!(await readFile(destPath)).equals(bytes))
+							throw new Error(`工作区原始快照副本与捕获字节不同：${filename}`);
+						measurements.copiedBytes += bytes.length;
+						measurements.copiedFileCount++;
+					} finally {
+						await file.close();
+					}
+					const hashStart = performance.now();
+					const sha256 = localRedeploymentSha256(bytes);
+					measurements.contentHashElapsedMs += performance.now() - hashStart;
+					measurements.hashedBytes += bytes.length;
+					measurements.hashedSourceBytes += bytes.length;
+					const { snapshot: preservedStat } = await readStatSnapshot(destPath);
+					newFileManifest.push({
+						kind: "workspace_snapshot_file",
+						relativePath: filename,
+						mode,
+						sourceSha256: sha256,
+						preservedRelativePath: filename,
+						preservedStat,
+						preservedSha256: sha256,
+						verifiedAtEpochMs: captureClockEpochMs,
+					});
+				}
+			}
+
+			if (scanned.isRootDirectory) {
+				const deepestFirst = Object.entries(scanned.directoryModes).sort(
+					([left], [right]) => right.length - left.length || left.localeCompare(right),
+				);
+				for (const [relDir, mode] of deepestFirst) {
+					const dirPath = joinManifestRelativePath(capturedEntry, relDir);
+					await chmod(dirPath, mode);
+					await fsyncScopedSnapshotPath(dirPath);
+				}
+			}
 		} finally {
 			measurements.copyElapsedMs += performance.now() - copyStarted;
 		}
+
+		newFileManifest.sort((left, right) => compareDeterministicCodeUnits(left.relativePath, right.relativePath));
 		const preservedWorkspaceSnapshotKind = workspaceSnapshotKind;
-		const preservedFingerprint = await fingerprintRuntimeStateEntry(capturedEntry);
-		const sourceFingerprintAfterCapture = await fingerprintRuntimeStateEntry(source, false, readWorkspaceSnapshot);
-		const concurrentSourceChangesObserved = sourceFingerprintAfterCapture !== sourceFingerprint;
-		if (preservedWorkspaceSnapshotKind === "uninitialized" && workspaceSnapshotKind !== "uninitialized")
-			throw Object.assign(new Error("工作区在保全期间首次写入快照，等待补齐新状态"), {
-				code: "WORKSPACE_SNAPSHOT_UNAVAILABLE",
-				path: join(source, WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME),
-			});
+		const preservedFingerprint = computeDirectoryFingerprintFromFileManifest(newFileManifest, scanned.directoryModes);
+		const sourceFingerprintBeforeCapture = computeEntrySourceFingerprintFromFileManifest(
+			newFileManifest,
+			scanned.directoryModes,
+		);
+
+		// 轻量后验：核对捕获期间源端是否发生并发变化（大文件仅比对 6 元组 stat，0 字节重读；小文件在实时 racy 窗口内复核摘要）。
+		let concurrentSourceChangesObserved = false;
+		let sourceFingerprintAfterCapture = sourceFingerprintBeforeCapture;
+		const postCheckNowMs = Date.now();
+		if (scanned.isRootDirectory) {
+			const postScan = await scanRuntimeStateEntryMetadata(source, Boolean(readWorkspaceSnapshot), false);
+			const postDiffMarkers: string[] = [];
+			if (!postScan || !postScan.isRootDirectory) {
+				postDiffMarkers.push("root_changed");
+			} else {
+				if (!directoryModesEqual(scanned.directoryModes, postScan.directoryModes)) {
+					postDiffMarkers.push("directory_modes_changed");
+				}
+				const capturedByPath = new Map(
+					newFileManifest
+						.filter((entry) => entry.kind !== "workspace_snapshot_file")
+						.map((entry) => [entry.relativePath, entry] as const),
+				);
+				if (capturedByPath.size !== postScan.items.length) {
+					postDiffMarkers.push(`item_count:${capturedByPath.size}->${postScan.items.length}`);
+				}
+				for (const postItem of postScan.items) {
+					const captured = capturedByPath.get(postItem.relativePath);
+					if (!captured || captured.kind !== postItem.kind) {
+						postDiffMarkers.push(`kind:${postItem.relativePath}`);
+						continue;
+					}
+					if (postItem.kind === "symlink" && captured.kind === "symlink") {
+						if (postItem.symlinkTarget !== captured.symlinkTarget)
+							postDiffMarkers.push(`symlink:${postItem.relativePath}`);
+					} else if (postItem.kind === "file" && captured.kind === "file") {
+						if (!statSnapshotsEqual(postItem.stat, captured.sourceStat)) {
+							postDiffMarkers.push(`stat:${postItem.relativePath}`);
+						} else if (
+							postItem.stat.size <= SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+							isStatWithinRacyWindow(postItem.stat, postCheckNowMs)
+						) {
+							const rehashed = await hashMeasuredFileStream(postItem.sourcePath, "source").catch(() => null);
+							if (!rehashed || rehashed.sha256 !== captured.sourceSha256) {
+								postDiffMarkers.push(`content:${postItem.relativePath}`);
+							}
+						}
+					} else if (postItem.kind === "sqlite" && captured.kind === "sqlite") {
+						if (captured.concurrentlyMutatedDuringCapture) {
+							postDiffMarkers.push(`sqlite_concurrent_capture:${postItem.relativePath}`);
+						} else if (
+							!statSnapshotsEqual(postItem.stat, captured.sourceStat) ||
+							!walStatsStructurallyEqual(postItem.walStat, captured.walStat)
+						) {
+							postDiffMarkers.push(`sqlite_stat:${postItem.relativePath}`);
+						} else {
+							if (
+								captured.sourceSha256 !== null &&
+								postItem.stat.size <= SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+								isStatWithinRacyWindow(postItem.stat, postCheckNowMs)
+							) {
+								const rehashedMain = await hashMeasuredFileStream(postItem.sourcePath, "source").catch(
+									() => null,
+								);
+								if (!rehashedMain || rehashedMain.sha256 !== captured.sourceSha256) {
+									postDiffMarkers.push(`sqlite_main:${postItem.relativePath}`);
+								}
+							}
+							if (
+								postItem.walStat &&
+								captured.walSha256 !== null &&
+								postItem.walStat.size <= SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+								isStatWithinRacyWindow(postItem.walStat, postCheckNowMs)
+							) {
+								const rehashedWal = await hashMeasuredFileStream(`${postItem.sourcePath}-wal`, "source").catch(
+									() => null,
+								);
+								if (!rehashedWal || rehashedWal.sha256 !== captured.walSha256) {
+									postDiffMarkers.push(`sqlite_wal:${postItem.relativePath}`);
+								}
+							}
+						}
+					}
+				}
+			}
+			if (readWorkspaceSnapshot) {
+				if (preservedWorkspaceSnapshotKind === "uninitialized") {
+					await readWorkspaceSnapshot();
+					if (workspaceSnapshotKind !== "uninitialized")
+						throw Object.assign(new Error("工作区在保全期间首次写入快照，等待补齐新状态"), {
+							code: "WORKSPACE_SNAPSHOT_UNAVAILABLE",
+							path: join(source, WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME),
+						});
+				} else {
+					const capturedWorkspaceFiles = newFileManifest.filter(
+						(entry) => entry.kind === "workspace_snapshot_file",
+					);
+					const postSnapshot = await readWorkspaceSnapshot();
+					if (
+						postSnapshot.kind !== preservedWorkspaceSnapshotKind ||
+						postSnapshot.files.length !== capturedWorkspaceFiles.length
+					) {
+						postDiffMarkers.push("workspace_snapshot_changed");
+					} else {
+						const byName = new Map(capturedWorkspaceFiles.map((entry) => [entry.relativePath, entry] as const));
+						for (const file of postSnapshot.files) {
+							const prev = byName.get(file.filename);
+							const hashStart = performance.now();
+							const currentSha256 = localRedeploymentSha256(file.bytes);
+							measurements.contentHashElapsedMs += performance.now() - hashStart;
+							measurements.hashedBytes += file.bytes.length;
+							measurements.hashedSourceBytes += file.bytes.length;
+							if (!prev || prev.mode !== file.mode || currentSha256 !== prev.sourceSha256) {
+								postDiffMarkers.push(`workspace_snapshot:${file.filename}`);
+							}
+						}
+					}
+				}
+			}
+			if (postDiffMarkers.length > 0) {
+				concurrentSourceChangesObserved = true;
+				sourceFingerprintAfterCapture = localRedeploymentSha256(
+					JSON.stringify({ before: sourceFingerprintBeforeCapture, diffs: postDiffMarkers }),
+				);
+			}
+		} else if (newFileManifest[0]?.kind === "sqlite") {
+			const captured = newFileManifest[0];
+			const postStat = await readStatSnapshot(source).catch(() => null);
+			const postWalStat = await readOptionalWalStat(source);
+			let changed =
+				Boolean(captured.concurrentlyMutatedDuringCapture) ||
+				!postStat ||
+				!postStat.stats.isFile() ||
+				!statSnapshotsEqual(postStat.snapshot, captured.sourceStat) ||
+				!walStatsStructurallyEqual(postWalStat, captured.walStat);
+			if (
+				!changed &&
+				captured.sourceSha256 !== null &&
+				postStat &&
+				postStat.snapshot.size <= SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+				isStatWithinRacyWindow(postStat.snapshot, postCheckNowMs)
+			) {
+				const rehashedMain = await hashMeasuredFileStream(source, "source").catch(() => null);
+				if (!rehashedMain || rehashedMain.sha256 !== captured.sourceSha256) changed = true;
+			}
+			if (
+				!changed &&
+				postWalStat &&
+				captured.walSha256 !== null &&
+				postWalStat.size <= SMALL_FILE_ALWAYS_HASH_THRESHOLD_BYTES &&
+				isStatWithinRacyWindow(postWalStat, postCheckNowMs)
+			) {
+				const rehashedWal = await hashMeasuredFileStream(`${source}-wal`, "source").catch(() => null);
+				if (!rehashedWal || rehashedWal.sha256 !== captured.walSha256) changed = true;
+			}
+			if (changed) {
+				concurrentSourceChangesObserved = true;
+				sourceFingerprintAfterCapture = localRedeploymentSha256(
+					JSON.stringify({
+						before: sourceFingerprintBeforeCapture,
+						postStat: postStat?.snapshot ?? null,
+						postWalStat,
+					}),
+				);
+			}
+		}
+
 		// 活目录采用逐文件核验与 SQLite 在线快照；之后的新活动不使已保全副本作废。
 		const supportsConcurrentSourceChanges =
 			sourceMetadataBeforeCapture.isDirectory() ||
 			(sourceMetadataBeforeCapture.isFile() && /\.(?:sqlite|sqlite3|db)$/u.test(source));
-		if (preservedFingerprint === null || (concurrentSourceChangesObserved && !supportsConcurrentSourceChanges))
+		if (concurrentSourceChangesObserved && !supportsConcurrentSourceChanges)
 			throw Object.assign(new Error("运行时状态在保全期间变化，等待逐项重验"), {
 				code: "SOURCE_CONTENT_CHANGED_DURING_CAPTURE",
 				path: source,
 			});
+
 		const destination = initialBackupExists
 			? join(
 					directory,
@@ -1149,26 +2266,40 @@ export async function backupLocalRedeploymentRuntimeState(
 			: initialDestination;
 		await mkdir(dirname(destination), { recursive: true });
 		await rename(capturedEntry, destination);
-		const destinationParent = await open(dirname(destination), "r");
-		try {
-			await destinationParent.sync();
-		} finally {
-			await destinationParent.close();
+		await fsyncScopedSnapshotPath(dirname(destination));
+		// POSIX/APFS 上直接 rename 顶层文件可能刷新该文件的 ctimeNs；发布后再采集一次 preservedStat 确保元数据一致。
+		if (!scanned.isRootDirectory && newFileManifest.length === 1 && newFileManifest[0]?.kind !== "symlink") {
+			const publishedStat = (await readStatSnapshot(destination)).snapshot;
+			newFileManifest[0] = { ...newFileManifest[0], preservedStat: publishedStat };
 		}
-		const receipt = {
+		const stats = computeManifestPreservedStats(newFileManifest);
+		const receipt: RuntimeStateBackupCheckpointManifestV2 = {
+			manifestVersion: 2,
 			source,
 			destination,
-			sourceFingerprint: concurrentSourceChangesObserved ? null : sourceFingerprint,
-			sourceFingerprintBeforeCapture: sourceFingerprint,
+			sourceFingerprint: concurrentSourceChangesObserved ? null : sourceFingerprintBeforeCapture,
+			sourceFingerprintBeforeCapture,
 			sourceFingerprintAfterCapture,
 			concurrentSourceChangesObserved,
 			preservedFingerprint,
 			workspaceSnapshotKind: preservedWorkspaceSnapshotKind,
-			copiedAtEpochMs: Date.now(),
+			capturedAtEpochMs: captureClockEpochMs,
+			copiedAtEpochMs: captureClockEpochMs,
+			directoryModes: scanned.directoryModes,
+			fileManifest: newFileManifest,
 		};
 		await writeLocalRedeploymentJson(join(captureDirectory, "verified-entry-backup.json"), receipt);
 		await writeLocalRedeploymentJson(receiptPath, receipt);
-		currentEntryBackups.push(receipt);
+		currentEntryBackups.push({
+			entryName: name,
+			source,
+			destination,
+			sourceFingerprint: receipt.sourceFingerprint ?? null,
+			preservedFingerprint,
+			preservedBytes: stats.preservedBytes,
+			preservedFileCount: stats.preservedFileCount,
+			reusedFromPredecessor: false,
+		});
 	}
 	const progressPath = join(directory, "runtime-state-backup-progress.json");
 	const previousProgress = (await readLocalRedeploymentJson(progressPath)) as {
@@ -1195,7 +2326,7 @@ export async function backupLocalRedeploymentRuntimeState(
 			"runtime-backup-checkpoints",
 			`${localRedeploymentSha256(workspaceIndexEntryName)}.json`,
 		);
-		for (const checkpointOwnerDirectory of [directory, checkpointReuseDirectory]) {
+		for (const checkpointOwnerDirectory of [directory, ...verifiedPredecessorBackupDirectories]) {
 			if (!checkpointOwnerDirectory) continue;
 			const checkpoint = await lstat(join(checkpointOwnerDirectory, checkpointRelativePath)).catch(
 				(error: NodeJS.ErrnoException) => {
@@ -1255,13 +2386,14 @@ export async function backupLocalRedeploymentRuntimeState(
 			pendingEntries.delete(pendingName);
 	}
 	runtimeEntryNames.sort((left, right) => Number(pendingEntries.has(left)) - Number(pendingEntries.has(right)));
-	const recordBackupProgress = (activeEntryName: string | null) =>
+	const recordBackupProgress = (activeEntryName: string | null, completedEntryManifestSha256: string | null = null) =>
 		writeLocalRedeploymentJson(progressPath, {
 			requestExecutionId: request.executionId,
-			observedAtEpochMs: Date.now(),
-			backupMeasurements: measurements,
+			observedAtEpochMs: nowEpochMs(),
+			backupMeasurements: { ...measurements, totalElapsedMs: performance.now() - backupStartedAt },
 			activeEntryName,
 			pendingEntries: [...pendingEntries].map(([entryName, failure]) => ({ entryName, ...failure })),
+			completedEntryManifestSha256,
 			recoveryCondition: pendingEntries.size ? "待保全项恢复可读或可复制后，重新核验并接续原检查点" : null,
 		});
 	const failures: unknown[] = [];
@@ -1303,11 +2435,54 @@ export async function backupLocalRedeploymentRuntimeState(
 		});
 	}
 	if (failures.length) throw failures[0];
+	measurements.totalElapsedMs = performance.now() - backupStartedAt;
+	const largestEntries = [...currentEntryBackups]
+		.sort(
+			(left, right) =>
+				right.preservedBytes - left.preservedBytes ||
+				right.preservedFileCount - left.preservedFileCount ||
+				left.entryName.localeCompare(right.entryName),
+		)
+		.slice(0, 10)
+		.map((entry) => ({
+			entryName: entry.entryName,
+			source: entry.source,
+			destination: entry.destination,
+			preservedBytes: entry.preservedBytes,
+			preservedFileCount: entry.preservedFileCount,
+			reusedFromPredecessor: entry.reusedFromPredecessor,
+		}));
+	const coveredEntryNames = new Set(currentEntryBackups.map((entry) => entry.entryName));
+	const coveredCheckpointFilenames = new Set(
+		currentEntryBackups.map((entry) => `${localRedeploymentSha256(entry.entryName)}.json`),
+	);
+	const checkpointsDirectory = join(directory, "runtime-backup-checkpoints");
+	const checkpointFilesOnDisk = (await readdir(checkpointsDirectory).catch(() => []))
+		.filter((filename) => filename.endsWith(".json"))
+		.sort(compareDeterministicCodeUnits);
+	const retiredHistoricalCheckpointFilenames = checkpointFilesOnDisk.filter(
+		(filename) => !coveredCheckpointFilenames.has(filename),
+	);
+	const localPreservedEntryNames = await listLocalPreservedRuntimeEntryNames(backupRoot);
+	const retiredHistoricalEntryNames = localPreservedEntryNames.filter(
+		(entryName) => !coveredEntryNames.has(entryName),
+	);
+	const completedEntryManifestSha256 = computeCompletedBackupEntryManifestSha256({
+		currentEntryBackups,
+		retiredHistoricalCheckpointFilenames,
+		retiredHistoricalEntryNames,
+	});
 	await writeLocalRedeploymentJson(join(directory, "runtime-state-backup-receipt.json"), {
 		backupRoot,
 		captureConsistency: "workspace_snapshot_units_individually_verified_files_and_online_sqlite_snapshots",
 		measurements,
+		largestEntries,
+		referencedBackupOwnerDirectories: [...referencedOwnerDirectories].sort(),
 		currentEntryBackups,
+		retiredHistoricalCheckpointFilenames,
+		retiredHistoricalEntryNames,
+		completedEntryManifestSha256,
 		preservedInPlaceOrTransientEndpoints: skipped,
 	});
+	await recordBackupProgress(null, completedEntryManifestSha256);
 }

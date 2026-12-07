@@ -95,6 +95,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **隐式续跑的 cwd-latest 必须保持任务目录范围**：Codex `resume/fork --last` 的隔离配置放在子命令后；显式 ID 的跨目录复用保留。不能用「切换执行 cwd」代替「重新选会话」。原生回归、OMP 例外与后备方案见 `docs/runbooks/agent-conversation-resume-working-directory-isolation.md`。
 - **Claude `/background`，或在空输入框按 ←（agent view 手势，改不了键但可在 `/config` 关掉「← opens agents」，kanban 里多为误触），会把对话搬进 Claude 自己的守护进程**，之后按 id 续跑会被拒绝并秒退。续跑前预检 `claude-code-background-session-ownership-preflight-before-resume.ts` 负责处理：后台会话 idle 且输入框为空时才自动收回，否则拒绝，并盯梢等待或交给终端面板一键接管。注意 Claude 报的 `idle` 不排除外部编辑器 / 未提交草稿；`claude agents --json` 还会列出退役后台任务的残留（无 `pid`），不算占用。守护进程的 env 继承自第一个拉起它的进程（已实测），所以 `/bg` 出去的会话，hook 可能报到别的任务上（未修）。全文：`docs/post-mortems/claude-code-background-session-resume-refusal-2026-10-07.md`。
 - **诊断与告警要留得住、但不参与决策**：运行时 stderr 由镜像带时间戳落盘，journal 按日分段只追加；任务告警档案（`src/task-incident-event-archive/`）只用于观察取证，任何运行时决策不得读它。吞错与 fail-open 降级须计数留痕或另存原文；留存旁路文件不得放进 workspace 目录（重复项目合并会拒绝不认识的文件）；测试须隔离档案、镜像与另存根目录。见 `docs/durable-retention-of-diagnostics-and-task-incidents.md`。
+- **生产状态域与工作树写入卫生**：临时实验、排查转储与测试残骸不得直接写进 `~/.cline/kanban/` 根或 `workspaces/<id>/`（部署保全会将其视为正式运行状态）；任务工作树内的本地临时产物须放进 `.gitignore` 覆盖路径或 scratch 目录。
 - **终端 agent 检测/启动别走交互 shell**（`zsh -i`、shell fallback 命令发现等）：重 shell init（conda/nvm）下每任务一次会冻结运行时。显式 shell 终端例外。
 - **headless 远端**（SSH+tunnel）没有 zenity/kdialog：folder picker 用手动路径兜底，别引桌面包。
 - Node 22 CI 挂起：先查活体子进程 / SDK-host 启动路径，别先假设测试慢。调查史：`.plan/docs/node22-ci-hanging-tests-investigation.md`。
