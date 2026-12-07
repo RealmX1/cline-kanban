@@ -726,6 +726,38 @@ export function isNeverStartedPlaceholderTaskSessionSummary(summary: RuntimeTask
 	);
 }
 
+// 没有任何原生身份或运行代际的未启动空白壳（包含裸 `ensureEntry` 占位以及被误贴过元数据的空白壳）。
+export function isNeverStartedPlaceholderWithoutRuntimeIdentity(summary: RuntimeTaskSessionSummary): boolean {
+	return (
+		isNeverStartedPlaceholderTaskSessionSummary(summary) &&
+		summary.agentNativeConversationSessionIdentity == null &&
+		summary.runtimeSessionIncarnationId == null
+	);
+}
+
+// `terminalManager.ensureEntry` 在没有任何持久化/归属元数据时造出的裸空白壳。
+// 额外排除带归属元数据、原生身份或运行代际的条目，确保跨任务会话或已水合记录绝不会被当作裸空白壳忽略。
+export function isUnownedNeverStartedTerminalPlaceholderSummary(summary: RuntimeTaskSessionSummary): boolean {
+	return isNeverStartedPlaceholderWithoutRuntimeIdentity(summary) && summary.taskConversationSessionMetadata == null;
+}
+
+// 跨内存管理器与持久化快照读取同一会话时，优先选用非空白壳的真实记录，避免 `ensureEntry` 占位（即使曾被贴过元数据）
+// 遮蔽盘上完整归属与身份；若所有候选均为空白壳，则优先保留带归属元数据的候选，再回退首个非空候选，
+// 从而在无持久化记录时仍不削弱跨任务归属拒绝。
+export function resolvePreferredTaskSessionSummary(
+	...candidates: Array<RuntimeTaskSessionSummary | null | undefined>
+): RuntimeTaskSessionSummary | undefined {
+	let metadataShellFallback: RuntimeTaskSessionSummary | undefined;
+	let bareFallback: RuntimeTaskSessionSummary | undefined;
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		if (!isNeverStartedPlaceholderWithoutRuntimeIdentity(candidate)) return candidate;
+		if (candidate.taskConversationSessionMetadata != null) metadataShellFallback ??= candidate;
+		else bareFallback ??= candidate;
+	}
+	return metadataShellFallback ?? bareFallback;
+}
+
 // 会话摘要本身能证明「这段会话有过对话」：有原生会话身份、启动时间或进程。没有卡片可读的续跑请求
 // （侧会话、交接后的主会话的 durable 续跑）只看这一条；主会话另有卡片证据，见下一条判据。
 export function hasAgentSessionSummaryPriorConversationEvidence(

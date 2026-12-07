@@ -19,7 +19,12 @@ import {
 	type RuntimeTaskSessionSummary,
 	runtimeTaskSessionSummarySchema,
 } from "../core/api-contract";
-import { MODAL_USER_DECISION_TURN_KINDS, resolveSessionFacets } from "../core/session-activity";
+import {
+	isNeverStartedPlaceholderWithoutRuntimeIdentity,
+	MODAL_USER_DECISION_TURN_KINDS,
+	resolvePreferredTaskSessionSummary,
+	resolveSessionFacets,
+} from "../core/session-activity";
 import { resolveTaskAgentPermissionModeFromLegacyAutonomousFlag } from "../core/task-agent-permission-mode";
 import { getTaskColumnId } from "../core/task-board-mutations";
 import {
@@ -61,7 +66,10 @@ import {
 	type TaskMessageInjectionRecord,
 	withTaskMessageInjectionLedgerLock,
 } from "../core/task-message-injection-ledger";
-import { TaskExecutionBlockedByPeerInstanceOwnershipTransferError } from "../core/task-peer-instance-ownership-transfer-execution-gate";
+import {
+	resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock,
+	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
+} from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
@@ -110,6 +118,81 @@ import {
 	TaskMainSessionHandoverShelvedError,
 	type TaskMainSessionHandoverStartContext,
 } from "./task-main-session-handover-start-eligibility";
+
+function buildDurableNewHandoverTargetSummary(input: {
+	taskId: string;
+	card: RuntimeBoardCard;
+	record: TaskMainSessionHandoverRecord;
+	workspacePath: string;
+	taskAgentPermissionMode: ReturnType<typeof resolveTaskAgentPermissionModeFromLegacyAutonomousFlag>;
+	scopedRuntimeConfig: Pick<RuntimeConfigState, "agentAutonomousModeEnabled"> &
+		Partial<Pick<RuntimeConfigState, "ompAgentSessionTransportForNewTasks">>;
+	source?: RuntimeTaskSessionSummary;
+	nativeFork?: {
+		nativeSessionId: string;
+		transcriptPath: string;
+		codexConversationStorageHomeDirectoryPath?: string;
+		sourceCompletedTurnCount?: number | null;
+	} | null;
+}): RuntimeTaskSessionSummary {
+	const { taskId, card, record, workspacePath, taskAgentPermissionMode, scopedRuntimeConfig, source, nativeFork } =
+		input;
+	const targetAgentId = resolveTaskMainSessionHandoverTargetAgentId(record.destination);
+	return runtimeTaskSessionSummarySchema.parse({
+		taskId: record.targetTaskConversationSessionId,
+		state: "idle",
+		agentId: targetAgentId,
+		workspacePath,
+		pid: null,
+		startedAt: null,
+		updatedAt: Date.now(),
+		lastOutputAt: null,
+		reviewReason: null,
+		exitCode: null,
+		lastHookAt: null,
+		latestHookActivity: null,
+		...(nativeFork
+			? {
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: targetAgentId,
+						nativeSessionId: nativeFork.nativeSessionId,
+						transcriptPath: nativeFork.transcriptPath,
+						observedAt: Date.now(),
+					},
+					codexConversationStorageHomeDirectoryPath: nativeFork.codexConversationStorageHomeDirectoryPath,
+				}
+			: {}),
+		turnOwner: null,
+		liveness: "none",
+		userTurnKind: null,
+		taskConversationSessionMetadata: {
+			workspaceTaskId: taskId,
+			taskConversationSessionRole: "main",
+			taskConversationSessionRoleAtCreation: "task_collaborator",
+			taskConversationSessionHasHeldMainResponsibility: true,
+			taskAutomationSuspendedForMainSessionHandover: true,
+			taskConversationSessionContextSource: nativeFork ? "forked_from_main_current_turn" : "started_from_scratch",
+			parentTaskConversationSessionId: nativeFork ? (source?.taskId ?? null) : null,
+			mainSessionOriginTurnNumber: nativeFork?.sourceCompletedTurnCount ?? null,
+			mainSessionOriginUserMessagePreview: null,
+			latestUserMessagePreview: "读取交接材料并汇报现状",
+			// 与主绑定一起落盘，冷恢复不依赖首次 start 已经写入快照。
+			taskConversationSessionLaunchSettings: {
+				taskAgentPermissionMode,
+				...(card.codexReasoningEffortOverride
+					? { codexReasoningEffortOverride: card.codexReasoningEffortOverride }
+					: {}),
+				...(record.destination.kind === "new_agent_session" ? { startInPlanMode: true } : {}),
+				sessionTransport:
+					nativeFork && source
+						? resolveRuntimeAgentSessionTransportFromSummary(source)
+						: targetAgentId === "omp"
+							? (scopedRuntimeConfig.ompAgentSessionTransportForNewTasks ?? "pty_terminal")
+							: "pty_terminal",
+			},
+		},
+	});
+}
 
 export const MAIN_SESSION_HANDOVER_REPORT_SOURCE = "task_main_session_handover";
 export const MAIN_SESSION_HANDOVER_REPORT_MARKER = "KANBAN_MAIN_SESSION_HANDOVER_REPORT:";
@@ -485,11 +568,22 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			hasPendingProgrammaticTaskChatInputDelivery: (id: string) =>
 				terminalManager.hasPendingProgrammaticTaskChatInputDelivery?.(id) ?? false,
 		};
-		const live = Object.fromEntries(manager.listSummaries().map((summary) => [summary.taskId, summary]));
+		const mergedSessions = { ...state.sessions };
+		for (const summary of manager.listSummaries()) {
+			const persisted = mergedSessions[summary.taskId];
+			if (
+				isNeverStartedPlaceholderWithoutRuntimeIdentity(summary) &&
+				persisted &&
+				!isNeverStartedPlaceholderWithoutRuntimeIdentity(persisted)
+			) {
+				continue;
+			}
+			mergedSessions[summary.taskId] = summary;
+		}
 		return {
 			...state,
 			persistedSessions: state.sessions,
-			sessions: projectTaskConversationSessionsForMainSessionBinding(state.board, { ...state.sessions, ...live }),
+			sessions: projectTaskConversationSessionsForMainSessionBinding(state.board, mergedSessions),
 			manager,
 		};
 	}
@@ -537,8 +631,16 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 		const state = await loadState(scope);
 		for (const summary of Object.values(state.sessions)) {
 			const existing = state.manager.getSummary(summary.taskId);
-			if (existing)
-				state.manager.applyTaskConversationSessionMetadata(summary.taskId, summary.taskConversationSessionMetadata);
+			if (!existing) continue;
+			if (
+				!state.manager.hasLiveTaskSession(summary.taskId) &&
+				isNeverStartedPlaceholderWithoutRuntimeIdentity(existing) &&
+				!isNeverStartedPlaceholderWithoutRuntimeIdentity(summary)
+			) {
+				state.manager.hydrateFromRecord({ [summary.taskId]: summary });
+				continue;
+			}
+			state.manager.applyTaskConversationSessionMetadata(summary.taskId, summary.taskConversationSessionMetadata);
 		}
 		await deps.broadcastState(scope.workspaceId, scope.workspacePath);
 	}
@@ -738,7 +840,10 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 				);
 			let originalAcpProcessExitConfirmed = false;
 			const stopped = () => {
-				const current = state.manager.getSummary(sessionId) ?? state.sessions[sessionId];
+				const current = resolvePreferredTaskSessionSummary(
+					state.manager.getSummary(sessionId),
+					state.sessions[sessionId],
+				);
 				if (
 					!current ||
 					current.agentId !== interruption.agentId ||
@@ -779,7 +884,13 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					}),
 					undefined,
 					patch.confirmedStoppedAtMs != null
-						? () => (stopped() ? (state.manager.getSummary(sessionId) ?? state.sessions[sessionId]) : null)
+						? () =>
+								stopped()
+									? (resolvePreferredTaskSessionSummary(
+											state.manager.getSummary(sessionId),
+											state.sessions[sessionId],
+										) ?? null)
+									: null
 						: undefined,
 				);
 			};
@@ -802,7 +913,10 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					beforeStop.automaticRecovery?.classification === "execution_prohibited"
 				)
 					throw new TaskMainSessionHandoverExecutionProhibitedError("交接已停止，未继续中断会话。");
-				const beforeStopSummary = state.manager.getSummary(sessionId) ?? state.sessions[sessionId];
+				const beforeStopSummary = resolvePreferredTaskSessionSummary(
+					state.manager.getSummary(sessionId),
+					state.sessions[sessionId],
+				);
 				if (!stopped() && !state.manager.hasLiveTaskSession(sessionId) && beforeStopSummary?.pid === null) {
 					pendingStopEvidence = true;
 					continue;
@@ -890,6 +1004,92 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			}
 			if (!record || !["waiting_for_sessions_to_stop", "report_delivery_pending", "failed"].includes(record.status))
 				return;
+			const isCardInTrash = state.board.columns.some(
+				(column) => column.id === "trash" && column.cards.some((entry) => entry.id === taskId),
+			);
+			const existingTargetForRepair = state.sessions[record.targetTaskConversationSessionId];
+			// 历史缺陷曾让 WS `ensureEntry` 空白占位经安全停机持久化把未启动的新交接目标记录盖成无归属空壳；
+			// 仅对非原生复刻的全新目标（排除 existing target 与 fork_complete_native_conversation，避免把原生复刻降级为空白会话）
+			// 在主绑定已切向该目标且尚未发起汇报投递时重建启动前摘要并水合，使其可自愈。
+			if (
+				!isCardInTrash &&
+				!card.taskShelvingState?.isShelved &&
+				!card.taskClosureSummary?.isCurrentlyClosed &&
+				resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(card) === null &&
+				!isTaskMainSessionHandoverExistingTarget(record.destination) &&
+				!isTaskMainSessionHandoverNativeForkRequested(record.destination) &&
+				record.reportDeliveryStartedAt === null &&
+				resolveMainTaskConversationSessionId(card) === record.targetTaskConversationSessionId &&
+				(!existingTargetForRepair || isNeverStartedPlaceholderWithoutRuntimeIdentity(existingTargetForRepair))
+			) {
+				const recordForRepair = record;
+				const sourceForRepair = state.sessions[recordForRepair.sourceTaskConversationSessionId];
+				const workspacePath =
+					sourceForRepair?.workspacePath ??
+					(
+						await getTaskWorkspacePathInfo({
+							cwd: scope.workspacePath,
+							taskId: card.id,
+							baseRef: card.baseRef,
+							worktreeMode: card.worktreeMode,
+						})
+					).path;
+				const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(scope);
+				const repaired = await mutateWorkspaceState(scope.workspacePath, systemIntent(), (latest) => {
+					const currentCard = findCard(latest.board, taskId);
+					const currentRecord = currentCard.taskMainSessionHandover;
+					const latestCardInTrash = latest.board.columns.some(
+						(column) => column.id === "trash" && column.cards.some((entry) => entry.id === taskId),
+					);
+					if (
+						latestCardInTrash ||
+						currentCard.taskShelvingState?.isShelved ||
+						currentCard.taskClosureSummary?.isCurrentlyClosed ||
+						resolveTaskCardPeerInstanceOwnershipTransferExecutionBlock(currentCard) !== null ||
+						currentCard.createdAt !== card.createdAt ||
+						currentRecord?.handoverId !== recordForRepair.handoverId ||
+						!["report_delivery_pending", "failed"].includes(currentRecord.status) ||
+						isTaskMainSessionHandoverExistingTarget(currentRecord.destination) ||
+						isTaskMainSessionHandoverNativeForkRequested(currentRecord.destination) ||
+						currentRecord.reportDeliveryStartedAt !== null ||
+						resolveMainTaskConversationSessionId(currentCard) !== currentRecord.targetTaskConversationSessionId
+					) {
+						return { board: latest.board, value: null, save: false };
+					}
+					const latestTarget = latest.sessions[currentRecord.targetTaskConversationSessionId];
+					if (latestTarget && !isNeverStartedPlaceholderWithoutRuntimeIdentity(latestTarget)) {
+						return { board: latest.board, value: latestTarget, save: false };
+					}
+					const taskAgentPermissionMode =
+						currentCard.taskAgentPermissionMode ??
+						resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
+							scopedRuntimeConfig.agentAutonomousModeEnabled,
+						);
+					const repairedTarget = buildDurableNewHandoverTargetSummary({
+						taskId: currentCard.id,
+						card: currentCard,
+						record: currentRecord,
+						workspacePath,
+						taskAgentPermissionMode,
+						scopedRuntimeConfig,
+					});
+					return {
+						board: latest.board,
+						sessions: {
+							...latest.sessions,
+							[currentRecord.targetTaskConversationSessionId]: repairedTarget,
+						},
+						value: repairedTarget,
+					};
+				});
+				if (repaired.value) {
+					if (!state.manager.hasLiveTaskSession(repaired.value.taskId)) {
+						state.manager.hydrateFromRecord({ [repaired.value.taskId]: repaired.value });
+					}
+					state.sessions[repaired.value.taskId] = repaired.value;
+					if (repaired.saved) await syncManager(scope);
+				}
+			}
 			const resumingFailedRecord = record.status === "failed";
 			if (resumingFailedRecord) {
 				if (!record.automaticRecovery) return;
@@ -1120,7 +1320,10 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					const interruptedSource = selectedRecord.blockingSessionInterruptionRequests?.find(
 						(entry) => entry.taskConversationSessionId === source.taskId,
 					);
-					const currentSource = state.manager.getSummary(source.taskId) ?? latest.sessions[source.taskId];
+					const currentSource = resolvePreferredTaskSessionSummary(
+						state.manager.getSummary(source.taskId),
+						latest.sessions[source.taskId],
+					);
 					if (
 						interruptedSource &&
 						(currentSource?.agentNativeConversationSessionIdentity?.nativeSessionId !==
@@ -1166,9 +1369,16 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						resolveTaskAgentPermissionModeFromLegacyAutonomousFlag(
 							scopedRuntimeConfig.agentAutonomousModeEnabled,
 						);
+					const resolvedExistingTarget = resolvePreferredTaskSessionSummary(
+						state.manager.getSummary(selectedRecord.targetTaskConversationSessionId),
+						latest.sessions[selectedRecord.targetTaskConversationSessionId],
+					);
 					const latestExistingTarget =
-						state.manager.getSummary(selectedRecord.targetTaskConversationSessionId) ??
-						latest.sessions[selectedRecord.targetTaskConversationSessionId];
+						!isTaskMainSessionHandoverExistingTarget(selectedRecord.destination) &&
+						resolvedExistingTarget &&
+						isNeverStartedPlaceholderWithoutRuntimeIdentity(resolvedExistingTarget)
+							? undefined
+							: resolvedExistingTarget;
 					if (selectedRecord.existingTargetSessionBinding)
 						assertTaskMainSessionHandoverExistingTargetBinding({
 							workspaceId: scope.workspaceId,
@@ -1178,65 +1388,22 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						});
 					const targetSummary =
 						latestExistingTarget ??
-						runtimeTaskSessionSummarySchema.parse({
-							taskId: selectedRecord.targetTaskConversationSessionId,
-							state: "idle",
-							agentId: resolveTaskMainSessionHandoverTargetAgentId(selectedRecord.destination),
+						buildDurableNewHandoverTargetSummary({
+							taskId,
+							card: current,
+							record: selectedRecord,
 							workspacePath: material.workspacePath,
-							pid: null,
-							startedAt: null,
-							updatedAt: Date.now(),
-							lastOutputAt: null,
-							reviewReason: null,
-							exitCode: null,
-							lastHookAt: null,
-							latestHookActivity: null,
-							...(nativeFork
-								? {
-										agentNativeConversationSessionIdentity: {
-											sourceAgentId: resolveTaskMainSessionHandoverTargetAgentId(selectedRecord.destination),
-											nativeSessionId: nativeFork.nativeSessionId,
-											transcriptPath: nativeFork.transcriptPath,
-											observedAt: Date.now(),
-										},
-										codexConversationStorageHomeDirectoryPath:
-											nativeFork.codexConversationStorageHomeDirectoryPath,
-									}
-								: {}),
-							turnOwner: null,
-							liveness: "none",
-							userTurnKind: null,
-							taskConversationSessionMetadata: {
-								workspaceTaskId: taskId,
-								taskConversationSessionRole: "main",
-								taskConversationSessionRoleAtCreation: "task_collaborator",
-								taskConversationSessionHasHeldMainResponsibility: true,
-								taskConversationSessionContextSource: nativeFork
-									? "forked_from_main_current_turn"
-									: "started_from_scratch",
-								parentTaskConversationSessionId: nativeFork ? source.taskId : null,
-								mainSessionOriginTurnNumber: nativeFork?.sourceCompletedTurnCount ?? null,
-								mainSessionOriginUserMessagePreview: null,
-								latestUserMessagePreview: "读取交接材料并汇报现状",
-								// 与主绑定一起落盘，冷恢复不依赖首次 start 已经写入快照。
-								taskConversationSessionLaunchSettings: {
-									taskAgentPermissionMode,
-									...(current.codexReasoningEffortOverride
-										? { codexReasoningEffortOverride: current.codexReasoningEffortOverride }
-										: {}),
-									...(selectedRecord.destination.kind === "new_agent_session"
-										? { startInPlanMode: true }
-										: {}),
-									sessionTransport: nativeFork
-										? resolveRuntimeAgentSessionTransportFromSummary(source)
-										: resolveTaskMainSessionHandoverTargetAgentId(selectedRecord.destination) === "omp"
-											? (scopedRuntimeConfig.ompAgentSessionTransportForNewTasks ?? "pty_terminal")
-											: "pty_terminal",
-								},
-							},
+							taskAgentPermissionMode,
+							scopedRuntimeConfig,
+							source,
+							nativeFork,
 						});
 					const sourceSummary =
-						state.manager.getSummary(source.taskId) ?? latest.sessions[source.taskId] ?? source;
+						resolvePreferredTaskSessionSummary(
+							state.manager.getSummary(source.taskId),
+							latest.sessions[source.taskId],
+							source,
+						) ?? source;
 					const sourceMetadata = sourceSummary.taskConversationSessionMetadata;
 					// 原主会话的配置可能只存在卡片上；切主前留下其独立启动快照。
 					const durableSourceSummary = {
@@ -1281,10 +1448,26 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					};
 				});
 				if (!switched.value) return;
-				state.manager.applyTaskConversationSessionMetadata(
-					source.taskId,
-					switched.state.sessions[source.taskId]?.taskConversationSessionMetadata,
-				);
+				const switchedTargetSummary = switched.state.sessions[selectedRecord.targetTaskConversationSessionId];
+				if (switchedTargetSummary && !state.manager.hasLiveTaskSession(switchedTargetSummary.taskId)) {
+					state.manager.hydrateFromRecord({ [switchedTargetSummary.taskId]: switchedTargetSummary });
+				}
+				const switchedSourceSummary = switched.state.sessions[source.taskId];
+				const existingSourceInManager = state.manager.getSummary(source.taskId);
+				if (
+					switchedSourceSummary &&
+					existingSourceInManager &&
+					!state.manager.hasLiveTaskSession(source.taskId) &&
+					isNeverStartedPlaceholderWithoutRuntimeIdentity(existingSourceInManager) &&
+					!isNeverStartedPlaceholderWithoutRuntimeIdentity(switchedSourceSummary)
+				) {
+					state.manager.hydrateFromRecord({ [source.taskId]: switchedSourceSummary });
+				} else {
+					state.manager.applyTaskConversationSessionMetadata(
+						source.taskId,
+						switchedSourceSummary?.taskConversationSessionMetadata,
+					);
+				}
 				await syncManager(scope);
 				record = findCard(switched.state.board, taskId).taskMainSessionHandover;
 			}
@@ -1451,8 +1634,12 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			const beforeStart = await loadState(scope);
 			const latestBeforeStart = getCurrentHandoverCard(beforeStart.board);
 			const target = beforeStart.sessions[record.targetTaskConversationSessionId];
-			if (target?.agentNativeConversationSessionIdentity && !state.manager.getSummary(target.taskId))
-				state.manager.hydrateFromRecord({ [target.taskId]: target });
+			if (target && !state.manager.hasLiveTaskSession(target.taskId)) {
+				const existingManagerTarget = state.manager.getSummary(target.taskId);
+				if (!existingManagerTarget || isNeverStartedPlaceholderWithoutRuntimeIdentity(existingManagerTarget)) {
+					state.manager.hydrateFromRecord({ [target.taskId]: target });
+				}
+			}
 			const canReuseStartedTarget =
 				target &&
 				state.manager.hasLiveTaskSession(target.taskId) &&
@@ -1486,6 +1673,15 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					target,
 					binding: record.existingTargetSessionBinding,
 				});
+			if (
+				!canReuseStartedTarget &&
+				isTaskMainSessionHandoverNativeForkRequested(record.destination) &&
+				!target?.agentNativeConversationSessionIdentity
+			) {
+				throw new TaskMainSessionHandoverExecutionProhibitedError(
+					"完整原生复刻目标缺少已准备的原生会话身份，未降级为全新空白上下文。",
+				);
+			}
 			const startup = canReuseStartedTarget
 				? { ok: true, summary: target }
 				: await deps.startTaskSession(
@@ -1994,7 +2190,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					}
 				}
 				const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(scope);
-				await mutateWorkspaceState(scope.workspacePath, intent, (latest) => {
+				const recovered = await mutateWorkspaceState(scope.workspacePath, intent, (latest) => {
 					const current = findCard(latest.board, input.taskId);
 					if (
 						current.taskMainSessionHandover?.handoverId !== record.handoverId ||
@@ -2010,11 +2206,16 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					}
 					const targetId = receipt.replacementTargetTaskConversationSessionId;
 					// 材料和配置读取期间仍可能收到旧会话的身份 hook；切主只改角色，不能回写早先快照。
-					const latestPreviousTarget =
-						state.manager.getSummary(record.targetTaskConversationSessionId) ??
-						latest.sessions[record.targetTaskConversationSessionId] ??
-						previousTarget;
-					if (latest.sessions[targetId] || state.manager.getSummary(targetId)) {
+					const latestPreviousTarget = resolvePreferredTaskSessionSummary(
+						state.manager.getSummary(record.targetTaskConversationSessionId),
+						latest.sessions[record.targetTaskConversationSessionId],
+						previousTarget,
+					);
+					const existingReplacement = resolvePreferredTaskSessionSummary(
+						state.manager.getSummary(targetId),
+						latest.sessions[targetId],
+					);
+					if (existingReplacement && !isNeverStartedPlaceholderWithoutRuntimeIdentity(existingReplacement)) {
 						throw new TRPCError({ code: "CONFLICT", message: "预留接任会话 ID 已被占用，未覆盖任何会话。" });
 					}
 					const replacement = runtimeTaskSessionSummarySchema.parse({
@@ -2109,9 +2310,12 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							...(latestPreviousTarget ? { [latestPreviousTarget.taskId]: latestPreviousTarget } : {}),
 							[targetId]: replacement,
 						},
-						value: null,
+						value: replacement,
 					};
 				});
+				if (recovered.value && !state.manager.hasLiveTaskSession(recovered.value.taskId)) {
+					state.manager.hydrateFromRecord({ [recovered.value.taskId]: recovered.value });
+				}
 				await syncManager(scope);
 			},
 		);

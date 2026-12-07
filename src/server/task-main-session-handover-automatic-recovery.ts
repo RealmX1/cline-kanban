@@ -72,6 +72,9 @@ export async function fingerprintTaskMainSessionHandoverRecoveryEvidence(input: 
 		}
 		descriptions.push([
 			summary?.taskId,
+			summary?.agentId ?? null,
+			summary?.workspacePath ?? null,
+			summary?.taskConversationSessionMetadata?.workspaceTaskId ?? null,
 			identity?.nativeSessionId,
 			identity?.transcriptPath,
 			migratedHome,

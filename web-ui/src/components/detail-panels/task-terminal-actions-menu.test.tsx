@@ -21,6 +21,7 @@ it("失去操作资格即关闭菜单，恢复资格不会重开旧菜单", asyn
 	);
 	try {
 		await act(async () => root.render(renderMenu(true)));
+		expect(container.querySelector("button")?.className).toContain("select-none");
 		await act(async () =>
 			container
 				.querySelector("button")!

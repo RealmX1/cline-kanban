@@ -59,6 +59,7 @@ import type {
 	RuntimeShutdownTrigger,
 } from "../core/runtime-shutdown-trigger";
 import {
+	isNeverStartedPlaceholderWithoutRuntimeIdentity,
 	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	resolveSessionFacets,
 } from "../core/session-activity";
@@ -856,7 +857,17 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		sessions: Record<string, RuntimeTaskSessionSummary>,
 	) => {
 		const manager = await deps.ensureTerminalManagerForWorkspace(workspaceId, repoPath);
-		manager.hydrateFromRecord(Object.fromEntries(Object.entries(sessions).filter(([id]) => !manager.getSummary(id))));
+		manager.hydrateFromRecord(
+			Object.fromEntries(
+				Object.entries(sessions).filter(([id]) => {
+					const existing = manager.getSummary(id);
+					return (
+						!existing ||
+						(!manager.hasLiveTaskSession(id) && isNeverStartedPlaceholderWithoutRuntimeIdentity(existing))
+					);
+				}),
+			),
+		);
 	};
 	const duplicateProjectConsolidationService = createDuplicateProjectConsolidationService({
 		runtimeProcessInstanceId: runtimeProcessInstanceHeartbeat.runtimeProcessInstanceId,

@@ -166,12 +166,15 @@ import { buildRuntimeQueuedTaskPromptDeliveryProjection } from "../core/queued-t
 import {
 	hasAgentSessionSummaryPriorConversationEvidence,
 	type InactivityReclaimedTaskSessionProgrammaticWakeOutcome,
+	isNeverStartedPlaceholderWithoutRuntimeIdentity,
 	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	isSessionInActiveTurn,
 	isTaskConversationSessionWithoutTaskLifecycleAuthority,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
+	isUnownedNeverStartedTerminalPlaceholderSummary,
 	type ProgrammaticMessageDeliveryWakeSessionEligibilityMode,
 	resolveInactivityReclaimedAgentSessionWakeEligibility,
+	resolvePreferredTaskSessionSummary,
 	resolveSessionFacets,
 	resolveTaskConversationSessionMainContextForkSelection,
 } from "../core/session-activity";
@@ -1001,10 +1004,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				),
 				(state) => {
 					const card = findWorkspaceBoardCard(state.board, input.taskId);
-					const session =
-						acp.getSummary(input.taskConversationSessionId) ??
-						terminal.getSummary(input.taskConversationSessionId) ??
-						state.sessions[input.taskConversationSessionId];
+					const session = resolvePreferredTaskSessionSummary(
+						acp.getSummary(input.taskConversationSessionId),
+						terminal.getSummary(input.taskConversationSessionId),
+						state.sessions[input.taskConversationSessionId],
+					);
 					const metadata = session?.taskConversationSessionMetadata;
 					if (
 						!card ||
@@ -1020,14 +1024,34 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						conversationSessionNameVersion: input.expectedNameVersion + 1,
 						conversationSessionNameSource: source,
 					};
-					const summary = acp.applyTaskConversationSessionMetadata(
+					const updatedPersistedSummary: RuntimeTaskSessionSummary = {
+						...session,
+						taskConversationSessionMetadata: nextMetadata,
+					};
+					const appliedAcp = acp.applyTaskConversationSessionMetadata(
 						input.taskConversationSessionId,
 						nextMetadata,
-					) ??
-						terminal.applyTaskConversationSessionMetadata(input.taskConversationSessionId, nextMetadata) ?? {
-							...session,
-							taskConversationSessionMetadata: nextMetadata,
-						};
+					);
+					let appliedTerminal: RuntimeTaskSessionSummary | null = null;
+					if (!appliedAcp) {
+						const existingTerminalSummary = terminal.getSummary(input.taskConversationSessionId);
+						if (
+							existingTerminalSummary &&
+							!terminal.hasLiveTaskSession(input.taskConversationSessionId) &&
+							isNeverStartedPlaceholderWithoutRuntimeIdentity(existingTerminalSummary) &&
+							!isNeverStartedPlaceholderWithoutRuntimeIdentity(updatedPersistedSummary) &&
+							updatedPersistedSummary.sessionTransport !== "acp_stdio_subprocess"
+						) {
+							terminal.hydrateFromRecord({ [updatedPersistedSummary.taskId]: updatedPersistedSummary });
+						}
+						appliedTerminal = terminal.applyTaskConversationSessionMetadata(
+							input.taskConversationSessionId,
+							nextMetadata,
+						);
+					}
+					const summary =
+						resolvePreferredTaskSessionSummary(appliedAcp, appliedTerminal, updatedPersistedSummary) ??
+						updatedPersistedSummary;
 					return { board: state.board, sessions: { ...state.sessions, [session.taskId]: summary }, value: true };
 				},
 			);
@@ -1061,6 +1085,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				...(typeof terminal.listSummaries === "function" ? terminal.listSummaries() : []),
 				...acp.listSummaries(),
 			]) {
+				const existing = sessions[summary.taskId];
+				if (
+					isNeverStartedPlaceholderWithoutRuntimeIdentity(summary) &&
+					existing &&
+					!isNeverStartedPlaceholderWithoutRuntimeIdentity(existing)
+				) {
+					continue;
+				}
 				const card = findWorkspaceBoardCard(
 					state.board,
 					summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId,
@@ -1258,10 +1290,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			const acp = await deps.getScopedAcpTaskSessionService(workspaceScope);
 			const terminal = await deps.getScopedTerminalManager(workspaceScope);
 			return (
-				acp.getSummary(taskId) ??
-				terminal.getSummary(taskId) ??
-				(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[taskId] ??
-				null
+				resolvePreferredTaskSessionSummary(
+					acp.getSummary(taskId),
+					terminal.getSummary(taskId),
+					(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[taskId],
+				) ?? null
 			);
 		};
 		const resolveTaskLevelIneligibility = async (
@@ -1734,10 +1767,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					const targetId = directCard.mainTaskConversationSessionId;
 					const acp = await deps.getScopedAcpTaskSessionService(workspaceScope);
 					const manager = await deps.getScopedTerminalManager(workspaceScope);
-					const primary =
-						acp.getSummary(targetId) ??
-						manager.getSummary(targetId) ??
-						(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[targetId];
+					const primary = resolvePreferredTaskSessionSummary(
+						acp.getSummary(targetId),
+						manager.getSummary(targetId),
+						(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[targetId],
+					);
 					if (!primary) return { ok: false, summary: null, error: "当前主会话记录缺失，无法恢复。" };
 					const resumed = await buildTaskConversationSessionDurableResumeRequest(workspaceScope, primary);
 					if (!resumed) return { ok: false, summary: null, error: "当前主会话无法恢复。" };
@@ -1779,13 +1813,21 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						deps.getScopedTerminalManager(workspaceScope),
 						deps.getScopedAcpTaskSessionService(workspaceScope),
 					]);
-					const existingTargetSummary =
-						acpForOwnership?.getSummary?.(body.taskId) ??
-						terminalForOwnership?.getSummary?.(body.taskId) ??
-						persistedForOwnership.sessions[body.taskId];
+					const ownershipCandidates = [
+						acpForOwnership?.getSummary?.(body.taskId),
+						terminalForOwnership?.getSummary?.(body.taskId),
+						persistedForOwnership.sessions[body.taskId],
+					].filter((candidate): candidate is RuntimeTaskSessionSummary => candidate != null);
+					const nonUnownedOwnershipCandidates = ownershipCandidates.filter(
+						(candidate) => !isUnownedNeverStartedTerminalPlaceholderSummary(candidate),
+					);
+					const effectiveOwnershipCandidates =
+						nonUnownedOwnershipCandidates.length > 0 ? nonUnownedOwnershipCandidates : ownershipCandidates;
 					if (
-						(existingTargetSummary && !doesConversationSessionBelongToTask(existingTargetSummary, hostTaskId)) ||
-						(startAuthorization?.kind === "explicit_resume" && !existingTargetSummary)
+						effectiveOwnershipCandidates.some(
+							(candidate) => !doesConversationSessionBelongToTask(candidate, hostTaskId),
+						) ||
+						(startAuthorization?.kind === "explicit_resume" && effectiveOwnershipCandidates.length === 0)
 					)
 						return {
 							ok: false,
@@ -2221,10 +2263,15 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					!taskConversationSessionMetadata.creationRequestId
 				) {
 					const persisted = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
-					const previousMetadata = (terminalManager.getSummary(body.taskId) ?? persisted.sessions[body.taskId])
-						?.taskConversationSessionMetadata;
+					const previousMetadata = resolvePreferredTaskSessionSummary(
+						terminalManager.getSummary(body.taskId),
+						persisted.sessions[body.taskId],
+					)?.taskConversationSessionMetadata;
 					const originMainId = owningCard ? resolveMainTaskConversationSessionId(owningCard) : workspaceTaskId;
-					const originMain = terminalManager.getSummary(originMainId) ?? persisted.sessions[originMainId];
+					const originMain = resolvePreferredTaskSessionSummary(
+						terminalManager.getSummary(originMainId),
+						persisted.sessions[originMainId],
+					);
 					taskConversationSessionMetadata = {
 						...taskConversationSessionMetadata,
 						sideSessionCreatedAt: previousMetadata?.sideSessionCreatedAt ?? Date.now(),
@@ -2464,10 +2511,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									workspaceId: workspaceScope.workspaceId,
 									card,
 									binding,
-									target:
-										acp.getSummary(body.taskId) ??
-										terminalManager.getSummary(body.taskId) ??
+									target: resolvePreferredTaskSessionSummary(
+										acp.getSummary(body.taskId),
+										terminalManager.getSummary(body.taskId),
 										latest.sessions[body.taskId],
+									),
 								});
 							}
 						: undefined;
@@ -2482,8 +2530,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						!hydratedTerminalTaskSessionSummary?.agentNativeConversationSessionIdentity
 							? (await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[body.taskId]
 							: undefined;
-					const persistedTaskSessionSummaryForProgressRestoration =
-						hydratedTerminalTaskSessionSummary ?? persistedMainSessionHandoverSummary;
+					const persistedTaskSessionSummaryForProgressRestoration = resolvePreferredTaskSessionSummary(
+						hydratedTerminalTaskSessionSummary,
+						persistedMainSessionHandoverSummary,
+					);
 					const previousNativeIdentity =
 						acpTaskSessionService.getSummary(body.taskId)?.agentNativeConversationSessionIdentity ??
 						hydratedTerminalTaskSessionSummary?.agentNativeConversationSessionIdentity ??
@@ -2794,7 +2844,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						: undefined;
 				await assertAutomaticResumeNotExplicitlyStopped?.();
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
-				const currentSummary = terminalManager.getSummary(body.taskId);
+				const persistedStateForRefresh = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+				const currentSummary =
+					resolvePreferredTaskSessionSummary(
+						terminalManager.getSummary(body.taskId),
+						persistedStateForRefresh.sessions[body.taskId],
+					) ?? null;
 				// 这里刻意**不**在解析卡片之前就以「没有活体 summary」或「summary.agentId 为 null」拒绝。
 				//
 				// 「重启终端会话」正是给「会话已经不在了」准备的按钮：下游的 terminalManager.refreshTaskTerminal
@@ -2837,6 +2892,20 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						ok: false,
 						summary: null,
 						error: "Backlog 必须通过 taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress 核对启动资格并保留启动记录。",
+					};
+				}
+				const handover = card.taskMainSessionHandover;
+				if (
+					handover &&
+					handover.targetTaskConversationSessionId === body.taskId &&
+					["waiting_for_sessions_to_stop", "report_delivery_pending", "failed"].includes(handover.status) &&
+					currentSummary?.startedAt == null &&
+					currentSummary?.pid == null
+				) {
+					return {
+						ok: false,
+						summary: null,
+						error: "主会话交接目标尚未完成首次启动，请在会话面板等待或重试交接，不能直接续跑。",
 					};
 				}
 				const pendingBacklogStart = await readBacklogTaskStartReadinessOperation(
@@ -4341,8 +4410,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					deps.getScopedTerminalManager(workspaceScope),
 				]);
 				const getCurrentTaskSessionSummary = (sessionId: string) =>
-					acpService.getSummary?.(sessionId) ?? terminalManager.getSummary?.(sessionId) ?? null;
-				const summary = getCurrentTaskSessionSummary(resolvedSessionId) ?? state.sessions[resolvedSessionId];
+					resolvePreferredTaskSessionSummary(
+						acpService.getSummary?.(sessionId),
+						terminalManager.getSummary?.(sessionId),
+						state.sessions[sessionId],
+					) ?? null;
+				const summary = getCurrentTaskSessionSummary(resolvedSessionId);
 				const addressesConversationSessionDirectly = input.taskId === resolvedSessionId;
 				// 真人 home 面板没有卡片，也允许首条消息沿既有路径启动会话；自动投递仍必须有真实宿主卡片。
 				const addressesWorkspaceHomeAgent =

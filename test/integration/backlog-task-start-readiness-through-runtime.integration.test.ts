@@ -1318,6 +1318,26 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 			return summary;
 		});
 
+		const acpSessions = new Map<string, RuntimeTaskSessionSummary>();
+		const acpApplyMetadataSpy = vi.fn(
+			(taskId: string, metadata: RuntimeTaskSessionSummary["taskConversationSessionMetadata"]) => {
+				const existing = acpSessions.get(taskId);
+				if (!existing) return null;
+				const next = { ...existing, taskConversationSessionMetadata: metadata };
+				acpSessions.set(taskId, next);
+				return next;
+			},
+		);
+		const terminalApplyMetadataSpy = vi.fn(
+			(taskId: string, metadata: RuntimeTaskSessionSummary["taskConversationSessionMetadata"]) => {
+				const existing = liveSessions.get(taskId);
+				if (!existing || (existing.pid === null && existing.agentId === null && existing.workspacePath === null))
+					return null;
+				const next = { ...existing, taskConversationSessionMetadata: metadata };
+				liveSessions.set(taskId, next);
+				return next;
+			},
+		);
 		const runtimeApi = createRuntimeApi({
 			getActiveWorkspaceId: () => scope.workspaceId,
 			loadScopedRuntimeConfig: async () => ({
@@ -1329,12 +1349,21 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 				({
 					getSummary: (taskId: string) => liveSessions.get(taskId) ?? null,
 					listSummaries: () => [...liveSessions.values()],
+					hasLiveTaskSession: (taskId: string) => (liveSessions.get(taskId)?.pid ?? null) !== null,
+					hydrateFromRecord: (summaries: Record<string, RuntimeTaskSessionSummary>) => {
+						for (const [id, summary] of Object.entries(summaries)) liveSessions.set(id, summary);
+					},
+					applyTaskConversationSessionMetadata: terminalApplyMetadataSpy,
 					startTaskSession: fakeTerminalStart,
 					stopTaskSession: vi.fn(async () => null),
 					stopTaskSessionAndConfirmExit: vi.fn(async () => ({ summary: null, processExitConfirmed: true })),
 				}) as unknown as TerminalSessionManager,
 			getScopedAcpTaskSessionService: async () =>
-				({ getSummary: () => null, listSummaries: () => [] }) as unknown as AcpTaskSessionService,
+				({
+					getSummary: (taskId: string) => acpSessions.get(taskId) ?? null,
+					listSummaries: () => [...acpSessions.values()],
+					applyTaskConversationSessionMetadata: acpApplyMetadataSpy,
+				}) as unknown as AcpTaskSessionService,
 			resolveInteractiveShellCommand: vi.fn(() => ({ binary: "/bin/sh", args: [] })),
 			runCommand: vi.fn(),
 			getUpdateStatus: vi.fn(),
@@ -1701,5 +1730,317 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		);
 		expect(wakeStoppedHandover.ok).toBe(false);
 		expect(wakeStoppedHandover.error).toContain("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress");
+
+		// 3i) terminalManager 中由 WS attach/ensureEntry 产生的无归属空白占位不能遮蔽盘上完整归属，
+		// 否则交接目标启动会被误拒为「目标会话不属于当前宿主任务，未恢复。」；无持久化记录的 explicit_resume 仍须拒绝。
+		const persistedHandoverTargetId = `task-conversation-session-${globalThis.crypto.randomUUID()}`;
+		await mutateWorkspaceState(scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) => ({
+					...column,
+					cards: column.cards.map((entry) =>
+						entry.id !== card.id
+							? entry
+							: {
+									...entry,
+									mainTaskConversationSessionId: persistedHandoverTargetId,
+									taskMainSessionHandover: undefined,
+								},
+					),
+				})),
+			},
+			sessions: {
+				...state.sessions,
+				[persistedHandoverTargetId]: {
+					taskId: persistedHandoverTargetId,
+					state: "idle",
+					agentId: "antigravity",
+					workspacePath: scope.workspacePath,
+					pid: null,
+					startedAt: null,
+					updatedAt: Date.now(),
+					lastOutputAt: null,
+					reviewReason: null,
+					exitCode: null,
+					lastHookAt: null,
+					latestHookActivity: null,
+					turnOwner: null,
+					liveness: "none",
+					userTurnKind: null,
+					taskConversationSessionMetadata: {
+						workspaceTaskId: card.id,
+						taskConversationSessionRole: "main",
+						taskConversationSessionRoleAtCreation: "task_collaborator",
+						taskConversationSessionContextSource: "started_from_scratch",
+						parentTaskConversationSessionId: null,
+						mainSessionOriginTurnNumber: null,
+						mainSessionOriginUserMessagePreview: null,
+						latestUserMessagePreview: "读取交接材料并汇报现状",
+					},
+				},
+			},
+			value: null,
+		}));
+		liveSessions.set(persistedHandoverTargetId, {
+			taskId: persistedHandoverTargetId,
+			state: "idle",
+			agentId: null,
+			workspacePath: null,
+			pid: null,
+			startedAt: null,
+			updatedAt: Date.now() + 50,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: null,
+			liveness: "none",
+			userTurnKind: null,
+		});
+		const startWithShadowingPlaceholder = await startSession(
+			{
+				taskId: persistedHandoverTargetId,
+				workspaceTaskId: card.id,
+				prompt: "",
+				baseRef: "main",
+				agentId: "antigravity",
+				priorAgentConversationResumption: restartResumption,
+			},
+			{ kind: "explicit_resume" },
+		);
+		expect(startWithShadowingPlaceholder.ok, startWithShadowingPlaceholder.error ?? undefined).toBe(true);
+
+		const unpersistedPlaceholderId = `task-conversation-session-${globalThis.crypto.randomUUID()}`;
+		liveSessions.set(unpersistedPlaceholderId, {
+			taskId: unpersistedPlaceholderId,
+			state: "idle",
+			agentId: null,
+			workspacePath: null,
+			pid: null,
+			startedAt: null,
+			updatedAt: Date.now() + 50,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: null,
+			liveness: "none",
+			userTurnKind: null,
+		});
+		const unpersistedPlaceholderResume = await startSession(
+			{
+				taskId: unpersistedPlaceholderId,
+				workspaceTaskId: card.id,
+				prompt: "",
+				baseRef: "main",
+				agentId: "antigravity",
+				priorAgentConversationResumption: restartResumption,
+			},
+			{ kind: "explicit_resume" },
+		);
+		expect(unpersistedPlaceholderResume.ok).toBe(false);
+		expect(unpersistedPlaceholderResume.error).toContain("目标会话不属于当前宿主任务");
+
+		// 3j) 内存为空白占位、磁盘有完整摘要时，renameTaskConversationSession 仍把新名称持久落盘且保留 agentId；
+		// 从未启动的待交接/失败交接目标禁止经 refreshTaskTerminal 直接续跑。
+		const renamedTargetId = `task-conversation-session-${globalThis.crypto.randomUUID()}`;
+		await mutateWorkspaceState(scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) => ({
+					...column,
+					cards: column.cards.map((entry) =>
+						entry.id !== card.id
+							? entry
+							: {
+									...entry,
+									mainTaskConversationSessionId: renamedTargetId,
+									taskMainSessionHandover: {
+										handoverId: globalThis.crypto.randomUUID(),
+										sourceTaskConversationSessionId: card.id,
+										targetTaskConversationSessionId: renamedTargetId,
+										destination: { kind: "new_agent_session" as const, agentId: "antigravity" as const },
+										busySessionHandoverStrategy: "wait_until_ready" as const,
+										status: "failed" as const,
+										createdAt: Date.now(),
+										updatedAt: Date.now(),
+										userContextNotes: "",
+										additionalPlanReferencePaths: [],
+										materialDirectoryPath: "",
+										errorMessage: "交接暂未完成。",
+										reportDeliveryStartedAt: null,
+										reportDeliveryAttempt: 1,
+									},
+								},
+					),
+				})),
+			},
+			sessions: {
+				...state.sessions,
+				[renamedTargetId]: {
+					taskId: renamedTargetId,
+					state: "idle",
+					agentId: "antigravity",
+					workspacePath: scope.workspacePath,
+					pid: null,
+					startedAt: null,
+					updatedAt: Date.now(),
+					lastOutputAt: null,
+					reviewReason: null,
+					exitCode: null,
+					lastHookAt: null,
+					latestHookActivity: null,
+					turnOwner: null,
+					liveness: "none",
+					userTurnKind: null,
+					taskConversationSessionMetadata: {
+						workspaceTaskId: card.id,
+						taskConversationSessionRole: "main",
+						taskConversationSessionRoleAtCreation: "task_collaborator",
+						taskConversationSessionContextSource: "started_from_scratch",
+						taskAutomationSuspendedForMainSessionHandover: true,
+						parentTaskConversationSessionId: null,
+						mainSessionOriginTurnNumber: null,
+						mainSessionOriginUserMessagePreview: null,
+						latestUserMessagePreview: "读取交接材料并汇报现状",
+					},
+				},
+			},
+			value: null,
+		}));
+		liveSessions.set(renamedTargetId, {
+			taskId: renamedTargetId,
+			state: "idle",
+			agentId: null,
+			workspacePath: null,
+			pid: null,
+			startedAt: null,
+			updatedAt: Date.now() + 50,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: null,
+			liveness: "none",
+			userTurnKind: null,
+		});
+		const renameOutcome = await runtimeApi.renameTaskConversationSession(scope, {
+			taskId: card.id,
+			taskConversationSessionId: renamedTargetId,
+			conversationSessionName: "交接接任会话",
+			expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+			expectedNameVersion: 0,
+		});
+		expect(renameOutcome.ok).toBe(true);
+		const reloadedAfterRename = await loadPersistedWorkspaceStateById(scope.workspaceId);
+		expect(reloadedAfterRename.sessions[renamedTargetId]?.agentId).toBe("antigravity");
+		expect(
+			reloadedAfterRename.sessions[renamedTargetId]?.taskConversationSessionMetadata?.conversationSessionName,
+		).toBe("交接接任会话");
+
+		const refreshUnlaunchedHandover = await runtimeApi.refreshTaskTerminal(scope, {
+			taskId: renamedTargetId,
+			cols: 120,
+			rows: 40,
+			taskSessionStartOriginDeclaredByClient: "stale_session_client_auto_resume",
+		});
+		expect(refreshUnlaunchedHandover.ok).toBe(false);
+		expect(refreshUnlaunchedHandover.error).toContain("尚未完成首次启动");
+
+		// 3k) 内存占位带另一任务归属与磁盘冲突时，显式续跑必须拒绝；ACP 接管会话改名时不再回写旧 PTY 条目。
+		liveSessions.set(persistedHandoverTargetId, {
+			taskId: persistedHandoverTargetId,
+			state: "idle",
+			agentId: null,
+			workspacePath: null,
+			pid: null,
+			startedAt: null,
+			updatedAt: Date.now() + 100,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: null,
+			liveness: "none",
+			userTurnKind: null,
+			taskConversationSessionMetadata: {
+				workspaceTaskId: otherCard.id,
+				taskConversationSessionRole: "main",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		});
+		const conflictingOwnershipResume = await startSession(
+			{
+				taskId: persistedHandoverTargetId,
+				workspaceTaskId: card.id,
+				prompt: "",
+				baseRef: "main",
+				agentId: "antigravity",
+				priorAgentConversationResumption: restartResumption,
+			},
+			{ kind: "explicit_resume" },
+		);
+		expect(conflictingOwnershipResume.ok).toBe(false);
+		expect(conflictingOwnershipResume.error).toContain("目标会话不属于当前宿主任务");
+
+		const acpSwitchedSessionId = `task-conversation-session-${globalThis.crypto.randomUUID()}`;
+		const acpLiveSummary: RuntimeTaskSessionSummary = {
+			taskId: acpSwitchedSessionId,
+			state: "running",
+			agentId: "omp",
+			workspacePath: scope.workspacePath,
+			pid: 4242,
+			startedAt: Date.now(),
+			updatedAt: Date.now(),
+			lastOutputAt: Date.now(),
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			sessionTransport: "acp_stdio_subprocess",
+			turnOwner: "agent",
+			liveness: "live",
+			userTurnKind: null,
+			taskConversationSessionMetadata: {
+				workspaceTaskId: card.id,
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		};
+		acpSessions.set(acpSwitchedSessionId, acpLiveSummary);
+		liveSessions.set(acpSwitchedSessionId, {
+			...acpLiveSummary,
+			state: "awaiting_review",
+			pid: null,
+			sessionTransport: "pty_terminal",
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+		});
+		terminalApplyMetadataSpy.mockClear();
+		acpApplyMetadataSpy.mockClear();
+		const acpRename = await runtimeApi.renameTaskConversationSession(scope, {
+			taskId: card.id,
+			taskConversationSessionId: acpSwitchedSessionId,
+			conversationSessionName: "ACP 活跃会话",
+			expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+			expectedNameVersion: 0,
+		});
+		expect(acpRename.ok).toBe(true);
+		expect(acpApplyMetadataSpy).toHaveBeenCalledTimes(1);
+		expect(terminalApplyMetadataSpy).not.toHaveBeenCalled();
 	});
 });

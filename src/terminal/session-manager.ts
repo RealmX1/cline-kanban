@@ -167,6 +167,7 @@ import {
 	isAgentOutputQuiet as evaluateAgentOutputQuiet,
 	hasRestorationContinuationGuardOutlivedItsMaximumArmedDuration,
 	isAwaitingUserReviewTurn,
+	isNeverStartedPlaceholderWithoutRuntimeIdentity,
 	isParkedAwaitingDispatchedBackgroundWork,
 	isRestorationContinuationGuardArmed,
 	isRestorationContinuationGuardDeclaredArmedIgnoringMaximumArmedDuration,
@@ -11282,6 +11283,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): RuntimeTaskSessionSummary | null {
 		const entry = this.entries.get(taskId);
 		if (!entry) return null;
+		// 绝不把归属元数据单独贴到未水合的 `ensureEntry` 空白壳上：那会造出无 agentId/原生身份却带归属的半残壳，
+		// 进而遮蔽磁盘真实记录或导致改名落盘被占位守卫丢弃。调用方应先 hydrate 完整记录或直接更新磁盘记录。
+		if (entry.active === null && isNeverStartedPlaceholderWithoutRuntimeIdentity(entry.summary)) return null;
 		if (JSON.stringify(entry.summary.taskConversationSessionMetadata) === JSON.stringify(metadata))
 			return cloneSummary(entry.summary);
 		// 名称回填不改变恢复身份，不能取消正在等待原生身份的启动。

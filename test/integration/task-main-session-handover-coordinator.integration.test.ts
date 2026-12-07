@@ -36,6 +36,7 @@ import type {
 	prepareCodexMainSessionHandoverNativeFork,
 	prepareCodexMainSessionHandoverRecoveryNativeFork,
 } from "../../src/server/codex-main-session-handover-native-fork";
+import { fingerprintTaskMainSessionHandoverRecoveryEvidence } from "../../src/server/task-main-session-handover-automatic-recovery";
 import {
 	createTaskMainSessionHandoverCoordinator,
 	renderTaskMainSessionHandoverReportPrompt,
@@ -3960,5 +3961,510 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			await coordinator.sweep();
 			await coordinator.sweep();
 			expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
+		}));
+
+	it("切换新交接目标后在广播前先 hydrate 到 terminalManager，避免浏览器 WS ensureEntry 造出无归属空白占位", async () =>
+		fixture(async (f) => {
+			const observedSummariesAtBroadcast: RuntimeTaskSessionSummary[] = [];
+			f.broadcastState.mockImplementation(async () => {
+				const board = (await loadWorkspaceState(f.scope.workspacePath)).board;
+				const card = board.columns.flatMap((column) => column.cards).find((entry) => entry.id === "task-1");
+				const targetId = card?.taskMainSessionHandover?.targetTaskConversationSessionId;
+				if (
+					targetId &&
+					card?.mainTaskConversationSessionId === targetId &&
+					observedSummariesAtBroadcast.length === 0
+				) {
+					const observed = f.manager.getSummary(targetId);
+					if (observed) observedSummariesAtBroadcast.push(observed);
+				}
+			});
+			const coordinator = f.create();
+			await coordinator.request(f.scope, {
+				...request,
+				destination: { kind: "new_agent_session", agentId: "antigravity" },
+			});
+			await coordinator.sweep();
+			await coordinator.sweep();
+
+			expect(observedSummariesAtBroadcast).toHaveLength(1);
+			expect(observedSummariesAtBroadcast[0]?.agentId).toBe("antigravity");
+			expect(observedSummariesAtBroadcast[0]?.taskConversationSessionMetadata?.workspaceTaskId).toBe("task-1");
+			expect(
+				observedSummariesAtBroadcast[0]?.taskConversationSessionMetadata
+					?.taskAutomationSuspendedForMainSessionHandover,
+			).toBe(true);
+			expect(f.startTaskSession).toHaveBeenCalledTimes(1);
+			expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
+		}));
+
+	it("syncManager 遇到内存裸占位时会 hydrate 完整磁盘摘要（保留原生身份），而不是只贴元数据制造半残壳", async () =>
+		fixture(async (f) => {
+			const targetId = "task-conversation-session-forked-retry-target";
+			const handoverId = "77777777-7777-4777-8777-777777777777";
+			const materialDirectoryPath = join(f.scope.workspacePath, ".plan", "sync-hydrate-material");
+			mkdirSync(materialDirectoryPath, { recursive: true });
+			writeFileSync(join(materialDirectoryPath, "HANDOVER.md"), "# Handover\n");
+			const persistedTarget = runtimeTaskSessionSummarySchema.parse({
+				taskId: targetId,
+				state: "idle",
+				agentId: "claude",
+				workspacePath: f.scope.workspacePath,
+				pid: null,
+				startedAt: null,
+				updatedAt: 100,
+				lastOutputAt: null,
+				reviewReason: null,
+				exitCode: null,
+				lastHookAt: null,
+				latestHookActivity: null,
+				turnOwner: null,
+				liveness: "none",
+				userTurnKind: null,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "claude",
+					nativeSessionId: "forked-native-id-preserved",
+					transcriptPath: join(f.scope.workspacePath, ".plan", "forked.jsonl"),
+					observedAt: 100,
+				},
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "task-1",
+					taskConversationSessionRole: "main",
+					taskConversationSessionRoleAtCreation: "task_collaborator",
+					taskConversationSessionHasHeldMainResponsibility: true,
+					taskAutomationSuspendedForMainSessionHandover: true,
+					taskConversationSessionContextSource: "forked_from_main_current_turn",
+					parentTaskConversationSessionId: "task-1",
+					mainSessionOriginTurnNumber: 1,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: "读取交接材料并汇报现状",
+				},
+			});
+			const barePlaceholder = runtimeTaskSessionSummarySchema.parse({
+				taskId: targetId,
+				state: "idle",
+				agentId: null,
+				workspacePath: null,
+				pid: null,
+				startedAt: null,
+				updatedAt: 200,
+				lastOutputAt: null,
+				reviewReason: null,
+				exitCode: null,
+				lastHookAt: null,
+				latestHookActivity: null,
+				turnOwner: null,
+				liveness: "none",
+				userTurnKind: null,
+			});
+			const persistedBefore = await loadWorkspaceState(f.scope.workspacePath);
+			await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((column) => ({
+						...column,
+						cards: column.cards.map((card) =>
+							card.id !== "task-1"
+								? card
+								: {
+										...card,
+										agentId: "claude" as const,
+										mainTaskConversationSessionId: targetId,
+										taskMainSessionHandover: {
+											handoverId,
+											sourceTaskConversationSessionId: "task-1",
+											targetTaskConversationSessionId: targetId,
+											destination: {
+												kind: "new_agent_session" as const,
+												agentId: "claude" as const,
+												contextInheritanceMode: "fork_complete_native_conversation" as const,
+											},
+											busySessionHandoverStrategy: "wait_until_ready" as const,
+											status: "failed" as const,
+											createdAt: 1,
+											updatedAt: 200,
+											userContextNotes: "",
+											additionalPlanReferencePaths: [],
+											materialDirectoryPath,
+											errorMessage: "上次启动失败。",
+											reportDeliveryStartedAt: null,
+											reportDeliveryAttempt: 1,
+										},
+									},
+						),
+					})),
+				},
+				sessions: {
+					...persistedBefore.sessions,
+					[targetId]: persistedTarget,
+				},
+				value: null,
+			}));
+			f.live[targetId] = barePlaceholder;
+
+			const coordinator = f.create();
+			await coordinator.retry(f.scope, { taskId: "task-1" });
+			await coordinator.sweep();
+
+			expect(f.startTaskSession).toHaveBeenCalledTimes(1);
+			const startRequest = f.startTaskSession.mock.calls[0]?.[1];
+			expect(startRequest?.priorAgentConversationResumption).toEqual({
+				resumptionCause: "main_session_handover_existing_target_resume",
+			});
+			expect(f.manager.getSummary(targetId)?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(
+				"forked-native-id-preserved",
+			);
+		}));
+
+	it("完整原生复刻（fork_complete_native_conversation）磁盘摘要受损时，自愈分支不会将其静默降级为 started_from_scratch", async () =>
+		fixture(async (f) => {
+			const targetId = "task-conversation-session-clobbered-fork-target";
+			const handoverId = "88888888-8888-4888-8888-888888888888";
+			const materialDirectoryPath = join(f.scope.workspacePath, ".plan", "clobbered-fork-material");
+			mkdirSync(materialDirectoryPath, { recursive: true });
+			writeFileSync(join(materialDirectoryPath, "HANDOVER.md"), "# Handover\n");
+			const clobberedBarePlaceholder = runtimeTaskSessionSummarySchema.parse({
+				taskId: targetId,
+				state: "idle",
+				agentId: null,
+				workspacePath: null,
+				pid: null,
+				startedAt: null,
+				updatedAt: 100,
+				lastOutputAt: null,
+				reviewReason: null,
+				exitCode: null,
+				lastHookAt: null,
+				latestHookActivity: null,
+				turnOwner: null,
+				liveness: "none",
+				userTurnKind: null,
+			});
+			const baseRecord = {
+				handoverId,
+				sourceTaskConversationSessionId: "task-1",
+				targetTaskConversationSessionId: targetId,
+				destination: {
+					kind: "new_agent_session" as const,
+					agentId: "claude" as const,
+					contextInheritanceMode: "fork_complete_native_conversation" as const,
+				},
+				busySessionHandoverStrategy: "wait_until_ready" as const,
+				status: "failed" as const,
+				createdAt: 1,
+				updatedAt: 200,
+				userContextNotes: "",
+				additionalPlanReferencePaths: [],
+				materialDirectoryPath,
+				errorMessage: "原生复刻摘要受损。",
+				reportDeliveryStartedAt: null,
+				reportDeliveryAttempt: 3,
+			};
+			const projectedSourceForFingerprint = {
+				...f.source,
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "task-1",
+					taskConversationSessionRole: "task_collaborator" as const,
+					taskConversationSessionRoleAtCreation: "main" as const,
+					taskConversationSessionContextSource: "main" as const,
+					parentTaskConversationSessionId: null,
+					mainSessionOriginTurnNumber: null,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: null,
+				},
+			};
+			const staleEvidenceFingerprint = await fingerprintTaskMainSessionHandoverRecoveryEvidence({
+				record: baseRecord,
+				source: projectedSourceForFingerprint,
+				target: clobberedBarePlaceholder,
+			});
+			const persistedBefore = await loadWorkspaceState(f.scope.workspacePath);
+			await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((column) => ({
+						...column,
+						cards: column.cards.map((card) =>
+							card.id !== "task-1"
+								? card
+								: {
+										...card,
+										agentId: "claude" as const,
+										mainTaskConversationSessionId: targetId,
+										taskMainSessionHandover: {
+											...baseRecord,
+											automaticRecovery: {
+												classification: "waiting_for_machine_evidence" as const,
+												stage: "preparing_target_session" as const,
+												reason: "原生复刻摘要受损。",
+												evidenceFingerprint: staleEvidenceFingerprint,
+												attemptCount: 3,
+												lastAttemptAt: Date.now() - 60_000,
+												nextAttemptAt: null,
+												recheckCondition: "证据变化后自动重验。",
+												reportAcceptanceScanPendingContinuation: false,
+												reportAcceptanceScanVisitedCursorPairs: [],
+											},
+										},
+									},
+						),
+					})),
+				},
+				sessions: {
+					...persistedBefore.sessions,
+					[targetId]: clobberedBarePlaceholder,
+				},
+				value: null,
+			}));
+			f.live[targetId] = clobberedBarePlaceholder;
+
+			f.advanceRecoveryClock(20_000);
+			const coordinator = f.create();
+			coordinator.start();
+			await coordinator.sweep();
+
+			const after = await loadWorkspaceState(f.scope.workspacePath);
+			expect(after.sessions[targetId]?.agentId).toBeNull();
+			expect(after.sessions[targetId]?.taskConversationSessionMetadata).toBeUndefined();
+			expect(f.startTaskSession).not.toHaveBeenCalled();
+			await coordinator.close();
+
+			// 手动 retry 时，即使目标摘要仍带归属元数据但缺少原生身份，也不允许静默降级为全新空白上下文启动。
+			const metadataOnlyWithoutNativeIdentity = runtimeTaskSessionSummarySchema.parse({
+				...clobberedBarePlaceholder,
+				agentId: "claude",
+				workspacePath: f.scope.workspacePath,
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "task-1",
+					taskConversationSessionRole: "main",
+					taskConversationSessionRoleAtCreation: "task_collaborator",
+					taskConversationSessionContextSource: "forked_from_main_current_turn",
+					parentTaskConversationSessionId: "task-1",
+					mainSessionOriginTurnNumber: 1,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: "读取交接材料并汇报现状",
+				},
+			});
+			await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: state.board,
+				sessions: { ...state.sessions, [targetId]: metadataOnlyWithoutNativeIdentity },
+				value: null,
+			}));
+			f.live[targetId] = metadataOnlyWithoutNativeIdentity;
+			const manualRetryCoordinator = f.create();
+			await manualRetryCoordinator.retry(f.scope, { taskId: "task-1" });
+			await manualRetryCoordinator.sweep();
+			expect(f.startTaskSession).not.toHaveBeenCalled();
+			const afterManualRetry = await manualRetryCoordinator.getStatus(f.scope, { taskId: "task-1" });
+			expect(afterManualRetry.record?.status).toBe("failed");
+			expect(afterManualRetry.record?.automaticRecovery?.classification).toBe("execution_prohibited");
+			expect(afterManualRetry.record?.errorMessage).toContain("未降级为全新空白上下文");
+		}));
+
+	it.each(["antigravity", "codex"] as const)(
+		"历史上因安全停机持久化把未启动的新 %s 交接目标盖成空白占位且预算耗尽（3/3）时，重启 sweep 会自愈并自动恢复",
+		async (targetAgentId) =>
+			fixture(async (f) => {
+				const targetId = `task-conversation-session-clobbered-${targetAgentId}`;
+				const handoverId = "99999999-9999-4999-8999-999999999999";
+				const materialDirectoryPath = join(f.scope.workspacePath, ".plan", `clobbered-handover-${targetAgentId}`);
+				mkdirSync(materialDirectoryPath, { recursive: true });
+				writeFileSync(join(materialDirectoryPath, "HANDOVER.md"), "# Handover\n");
+				const clobberedBarePlaceholder = runtimeTaskSessionSummarySchema.parse({
+					taskId: targetId,
+					state: "idle",
+					agentId: null,
+					workspacePath: null,
+					pid: null,
+					startedAt: null,
+					updatedAt: 100,
+					lastOutputAt: null,
+					reviewReason: null,
+					exitCode: null,
+					lastHookAt: null,
+					latestHookActivity: null,
+					turnOwner: null,
+					liveness: "none",
+					userTurnKind: null,
+				});
+				const baseRecord = {
+					handoverId,
+					sourceTaskConversationSessionId: "task-1",
+					targetTaskConversationSessionId: targetId,
+					destination: { kind: "new_agent_session" as const, agentId: targetAgentId },
+					busySessionHandoverStrategy: "wait_until_ready" as const,
+					status: "failed" as const,
+					createdAt: 1,
+					updatedAt: 200,
+					userContextNotes: "",
+					additionalPlanReferencePaths: [],
+					materialDirectoryPath,
+					errorMessage: "目标会话不属于当前宿主任务，未恢复。",
+					reportDeliveryStartedAt: null,
+					reportDeliveryAttempt: 3,
+				};
+				const staleEvidenceFingerprint = await fingerprintTaskMainSessionHandoverRecoveryEvidence({
+					record: baseRecord,
+					source: f.source,
+					target: clobberedBarePlaceholder,
+				});
+				const persistedBefore = await loadWorkspaceState(f.scope.workspacePath);
+				await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+					board: {
+						...state.board,
+						columns: state.board.columns.map((column) => ({
+							...column,
+							cards: column.cards.map((card) =>
+								card.id !== "task-1"
+									? card
+									: {
+											...card,
+											agentId: targetAgentId,
+											mainTaskConversationSessionId: targetId,
+											taskMainSessionHandover: {
+												...baseRecord,
+												automaticRecovery: {
+													classification: "waiting_for_machine_evidence" as const,
+													stage: "preparing_target_session" as const,
+													reason: "目标会话不属于当前宿主任务，未恢复。",
+													evidenceFingerprint: staleEvidenceFingerprint,
+													attemptCount: 3,
+													lastAttemptAt: Date.now() - 60_000,
+													nextAttemptAt: null,
+													recheckCondition: "证据变化后自动重验。",
+													reportAcceptanceScanPendingContinuation: false,
+													reportAcceptanceScanVisitedCursorPairs: [],
+												},
+											},
+										},
+							),
+						})),
+					},
+					sessions: {
+						...persistedBefore.sessions,
+						[targetId]: clobberedBarePlaceholder,
+					},
+					value: null,
+				}));
+				f.live[targetId] = clobberedBarePlaceholder;
+
+				f.advanceRecoveryClock(20_000);
+				const coordinator = f.create();
+				coordinator.start();
+				await vi.waitFor(
+					async () => {
+						expect((await coordinator.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
+							"awaiting_user_message",
+						);
+					},
+					{ timeout: 10_000 },
+				);
+
+				const after = await loadWorkspaceState(f.scope.workspacePath);
+				expect(after.sessions[targetId]?.agentId).toBe(targetAgentId);
+				expect(after.sessions[targetId]?.taskConversationSessionMetadata?.workspaceTaskId).toBe("task-1");
+				expect(f.startTaskSession).toHaveBeenCalledTimes(1);
+				expect(f.sendTaskChatMessage).toHaveBeenCalledTimes(1);
+			}),
+	);
+
+	it("recoverWithNewAgentSession 在广播前即把新接任会话水合进 terminalManager", async () =>
+		fixture(async (f) => {
+			const previousTargetId = "task-conversation-session-failed-prev-target";
+			const handoverId = "66666666-6666-4666-8666-666666666666";
+			const materialDirectoryPath = join(f.scope.workspacePath, ".plan", "recover-hydrate-material");
+			mkdirSync(materialDirectoryPath, { recursive: true });
+			writeFileSync(join(materialDirectoryPath, "HANDOVER.md"), "# Handover\n");
+			const previousTarget = runtimeTaskSessionSummarySchema.parse({
+				taskId: previousTargetId,
+				state: "idle",
+				agentId: "antigravity",
+				workspacePath: f.scope.workspacePath,
+				pid: null,
+				startedAt: 10,
+				updatedAt: 200,
+				lastOutputAt: 200,
+				reviewReason: null,
+				exitCode: null,
+				lastHookAt: null,
+				latestHookActivity: null,
+				turnOwner: null,
+				liveness: "none",
+				userTurnKind: null,
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "task-1",
+					taskConversationSessionRole: "main",
+					taskConversationSessionRoleAtCreation: "task_collaborator",
+					taskConversationSessionContextSource: "started_from_scratch",
+					parentTaskConversationSessionId: null,
+					mainSessionOriginTurnNumber: null,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: "读取交接材料并汇报现状",
+				},
+			});
+			const persistedBefore = await loadWorkspaceState(f.scope.workspacePath);
+			await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((column) => ({
+						...column,
+						cards: column.cards.map((card) =>
+							card.id !== "task-1"
+								? card
+								: {
+										...card,
+										agentId: "antigravity" as const,
+										mainTaskConversationSessionId: previousTargetId,
+										taskMainSessionHandover: {
+											handoverId,
+											sourceTaskConversationSessionId: "task-1",
+											targetTaskConversationSessionId: previousTargetId,
+											destination: { kind: "new_agent_session" as const, agentId: "antigravity" as const },
+											busySessionHandoverStrategy: "wait_until_ready" as const,
+											status: "failed" as const,
+											createdAt: 1,
+											updatedAt: 200,
+											userContextNotes: "",
+											additionalPlanReferencePaths: [],
+											materialDirectoryPath,
+											errorMessage: "需要新建接任会话。",
+											reportDeliveryStartedAt: 150,
+											reportDeliveryAttempt: 1,
+										},
+									},
+						),
+					})),
+				},
+				sessions: {
+					...persistedBefore.sessions,
+					[previousTargetId]: previousTarget,
+				},
+				value: null,
+			}));
+			f.live[previousTargetId] = previousTarget;
+
+			const observedReplacementAtBroadcast: RuntimeTaskSessionSummary[] = [];
+			f.broadcastState.mockImplementation(async () => {
+				const board = (await loadWorkspaceState(f.scope.workspacePath)).board;
+				const card = board.columns.flatMap((column) => column.cards).find((entry) => entry.id === "task-1");
+				const targetId = card?.taskMainSessionHandover?.targetTaskConversationSessionId;
+				if (targetId && targetId !== previousTargetId && observedReplacementAtBroadcast.length === 0) {
+					const observed = f.manager.getSummary(targetId);
+					if (observed) observedReplacementAtBroadcast.push(observed);
+				}
+			});
+
+			const coordinator = f.create();
+			await coordinator.recoverWithNewAgentSession(f.scope, {
+				taskId: "task-1",
+				expectedHandoverId: handoverId,
+				expectedReportDeliveryAttempt: 1,
+				requestId: "55555555-5555-4555-8555-555555555555",
+				acknowledgePossibleDuplicateReport: true,
+			});
+
+			expect(observedReplacementAtBroadcast).toHaveLength(1);
+			expect(observedReplacementAtBroadcast[0]?.agentId).toBe("antigravity");
+			expect(observedReplacementAtBroadcast[0]?.taskConversationSessionMetadata?.workspaceTaskId).toBe("task-1");
 		}));
 });

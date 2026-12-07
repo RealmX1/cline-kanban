@@ -175,6 +175,101 @@ describe("active runtime session shutdown", () => {
 			else process.env.HOME = previousHome;
 		}
 	});
+
+	it("does not overwrite persisted handover target sessions with unowned bare placeholders on shutdown", async () => {
+		const workspaceFixture = createIsolatedGitTestWorkspaceFixture();
+		const projectPath = workspaceFixture.createNonBareRepository({
+			repositoryDirectoryName: "shutdown-placeholder-guard",
+		}).repositoryPath;
+		const previousHome = process.env.HOME;
+		process.env.HOME = workspaceFixture.isolatedHomeDirectoryPath;
+
+		try {
+			const initial = await loadWorkspaceState(projectPath);
+			const workspaceContext = await loadWorkspaceContext(projectPath);
+			const persistedHandoverTarget: RuntimeTaskSessionSummary = {
+				...createSummary("task-conversation-session-handover-target", "idle", "codex"),
+				agentId: "antigravity",
+				workspacePath: projectPath,
+				startedAt: null,
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "task-host",
+					taskConversationSessionRole: "main",
+					taskConversationSessionRoleAtCreation: "task_collaborator",
+					taskConversationSessionContextSource: "started_from_scratch",
+					parentTaskConversationSessionId: null,
+					mainSessionOriginTurnNumber: null,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: "读取交接材料并汇报现状",
+				},
+			};
+			await saveWorkspaceState(projectPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: initial.board,
+				sessions: { [persistedHandoverTarget.taskId]: persistedHandoverTarget },
+				expectedRevision: initial.revision,
+			});
+			const bareEnsureEntryPlaceholder: RuntimeTaskSessionSummary = {
+				taskId: persistedHandoverTarget.taskId,
+				state: "idle",
+				agentId: null,
+				workspacePath: null,
+				pid: null,
+				startedAt: null,
+				updatedAt: 999,
+				lastOutputAt: null,
+				reviewReason: null,
+				exitCode: null,
+				lastHookAt: null,
+				latestHookActivity: null,
+				turnOwner: null,
+				liveness: "none",
+				userTurnKind: null,
+			};
+			const unseenBarePlaceholder: RuntimeTaskSessionSummary = {
+				...bareEnsureEntryPlaceholder,
+				taskId: "task-conversation-session-unseen-bare",
+			};
+			const metadataStampedPlaceholder: RuntimeTaskSessionSummary = {
+				...bareEnsureEntryPlaceholder,
+				taskConversationSessionMetadata: persistedHandoverTarget.taskConversationSessionMetadata,
+			};
+
+			const metadataOnlyPersistedId = "task-conversation-session-metadata-only-persisted";
+			const metadataOnlyPersistedSummary: RuntimeTaskSessionSummary = {
+				...bareEnsureEntryPlaceholder,
+				taskId: metadataOnlyPersistedId,
+				taskConversationSessionMetadata: persistedHandoverTarget.taskConversationSessionMetadata,
+			};
+			const beforeMetadataOnlySave = await loadWorkspaceState(projectPath);
+			await saveWorkspaceState(projectPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: beforeMetadataOnlySave.board,
+				sessions: {
+					...beforeMetadataOnlySave.sessions,
+					[metadataOnlyPersistedId]: metadataOnlyPersistedSummary,
+				},
+				expectedRevision: beforeMetadataOnlySave.revision,
+			});
+
+			const persistence = await persistSafelyStoppedRuntimeSessionsByWorkspaceId(workspaceContext.workspaceId, [
+				bareEnsureEntryPlaceholder,
+				metadataStampedPlaceholder,
+				unseenBarePlaceholder,
+				{ ...bareEnsureEntryPlaceholder, taskId: metadataOnlyPersistedId },
+			]);
+			const after = await loadWorkspaceState(projectPath);
+
+			expect(persistence.persistedSessionCount).toBe(0);
+			expect(after.sessions[persistedHandoverTarget.taskId]).toEqual(persistedHandoverTarget);
+			expect(after.sessions[metadataOnlyPersistedId]?.taskConversationSessionMetadata).toEqual(
+				persistedHandoverTarget.taskConversationSessionMetadata,
+			);
+			expect(after.sessions[unseenBarePlaceholder.taskId]).toBeUndefined();
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			workspaceFixture.cleanup();
+		}
+	});
 });
 
 it("separates sessions actually stopped from every loaded summary that must be safely persisted", async () => {
