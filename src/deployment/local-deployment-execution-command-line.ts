@@ -233,8 +233,8 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 		.requiredOption("--executions-root <path>")
 		.option("--keep-recent-succeeded <count>", "每个目标保留的最近成功部署数量（>= 1）", "2")
 		.option("--keep-recent-failed <count>", "每个目标保留的最近失败部署数量（>= 0）", "2")
-		.option("--min-age-hours <hours>", "仅裁剪超过该小时数的历史执行（默认 24）", "24")
-		.option("--apply", "显式应用删除；默认只读预览（dry-run）", false)
+		.option("--min-age-hours <hours>", "预览超过该小时数的历史执行（默认 24）", "24")
+		.option("--apply", "请求实际裁剪。跨执行根目录的引用覆盖待证时拒绝删除", false)
 		.action(
 			async (options: {
 				executionsRoot: string;

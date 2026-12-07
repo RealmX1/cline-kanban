@@ -1,7 +1,6 @@
-import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstat, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { hasConfirmedLocalRedeploymentProcessExit } from "./local-redeployment-failed-attempt-artifact-cleanup";
@@ -9,7 +8,6 @@ import {
 	compareDeterministicCodeUnits,
 	isPathEqualOrInside,
 	resolveCanonicalPathHandlingMissingTail,
-	resolveTargetBackupBaselinesCoordinationLockPath,
 	TARGET_VERIFIED_BACKUP_BASELINES_DIRECTORY_NAME,
 	targetVerifiedBackupBaselineSchema,
 } from "./local-redeployment-incremental-backup";
@@ -60,6 +58,7 @@ const backgroundValidationTerminalFileSchema = z.object({
 	status: z.string().min(1),
 	deploymentExecutionId: z.string().min(1),
 	candidateSourceCommit: z.string().min(1),
+	childExecutionId: z.string().optional(),
 });
 
 const failedAttemptCleanupSettingSchema = z.object({
@@ -272,10 +271,9 @@ export async function cleanupLocalRedeploymentPostSuccessCandidateNodeModules(
 		receiptPath: null,
 	});
 
-	return lockedFileSystem.withLock({ path: join(canonicalDirectory, "candidate-node-modules-cleanup") }, async () => {
-		const cleanupSetting = await readJsonFileStrictIfPresent(
-			join(canonicalDirectory, "failed-attempt-artifact-cleanup.json"),
-		);
+	const cleanupSettingPath = join(canonicalDirectory, "failed-attempt-artifact-cleanup.json");
+	return lockedFileSystem.withLock({ path: cleanupSettingPath }, async () => {
+		const cleanupSetting = await readJsonFileStrictIfPresent(cleanupSettingPath);
 		if (cleanupSetting.status === "corrupt") {
 			return baseResult("skipped_unsafe", `自动清理配置损坏，拒绝删除：${cleanupSetting.reason}`, false);
 		}
@@ -502,12 +500,6 @@ interface ScannedExecutionRecord {
 	repairContinuationDirectories: string[];
 }
 
-interface VerifiedCandidateWorktreeAdminReference {
-	adminDirectoryPath: string;
-	expectedCandidateGitFilePath: string;
-	repositoryRootPath: string;
-}
-
 function addProtectionReason(reasonsByDir: Map<string, Set<string>>, directory: string, reason: string): boolean {
 	let reasons = reasonsByDir.get(directory);
 	const isNewDirectory = !reasons;
@@ -634,55 +626,6 @@ async function resolveExecutionDirectoryFromReferencePath(
 	const topSegment = rel.split(sep)[0];
 	if (!topSegment || topSegment === "." || topSegment === "..") return null;
 	return join(canonicalRoot, topSegment);
-}
-
-async function captureVerifiedCandidateWorktreeAdminDirectory(
-	executionDirectory: string,
-): Promise<VerifiedCandidateWorktreeAdminReference | null> {
-	const candidateCheckoutPath = join(executionDirectory, "candidate-source-checkout");
-	const candidateGitFilePath = join(candidateCheckoutPath, ".git");
-	const gitFileStat = await readLstatIfPresent(candidateGitFilePath).catch(() => null);
-	if (!gitFileStat || !gitFileStat.isFile() || gitFileStat.isSymbolicLink()) return null;
-	const rawGitFile = await readFile(candidateGitFilePath, "utf8").catch(() => null);
-	if (!rawGitFile) return null;
-	const match = rawGitFile.trim().match(/^gitdir:\s*(.+)$/u);
-	if (!match?.[1]) return null;
-	const rawAdminPath = match[1].trim();
-	const resolvedAdminPath = isAbsolute(rawAdminPath) ? rawAdminPath : resolve(candidateCheckoutPath, rawAdminPath);
-	const canonicalAdminPath = await realpath(resolvedAdminPath).catch(() => null);
-	if (!canonicalAdminPath) return null;
-	const worktreesParent = dirname(canonicalAdminPath);
-	if (basename(worktreesParent) !== "worktrees") return null;
-	const commonGitDir = dirname(worktreesParent);
-	const adminStat = await readLstatIfPresent(canonicalAdminPath).catch(() => null);
-	if (!adminStat || !adminStat.isDirectory() || adminStat.isSymbolicLink()) return null;
-	if (await readLstatIfPresent(join(canonicalAdminPath, "locked")).catch(() => null)) return null;
-	const backPointerRaw = await readFile(join(canonicalAdminPath, "gitdir"), "utf8").catch(() => null);
-	if (!backPointerRaw) return null;
-	const backPointerCanonical = await resolveCanonicalPathHandlingMissingTail(backPointerRaw.trim());
-	const expectedCandidateGitFilePath = await resolveCanonicalPathHandlingMissingTail(candidateGitFilePath);
-	if (backPointerCanonical !== expectedCandidateGitFilePath) return null;
-	const repositoryRootPath = basename(commonGitDir) === ".git" ? dirname(commonGitDir) : commonGitDir;
-	return {
-		adminDirectoryPath: canonicalAdminPath,
-		expectedCandidateGitFilePath,
-		repositoryRootPath,
-	};
-}
-
-async function removeVerifiedCandidateWorktreeAdminDirectory(
-	reference: VerifiedCandidateWorktreeAdminReference,
-): Promise<boolean> {
-	const adminStat = await readLstatIfPresent(reference.adminDirectoryPath).catch(() => null);
-	if (!adminStat || !adminStat.isDirectory() || adminStat.isSymbolicLink()) return false;
-	if (await readLstatIfPresent(join(reference.adminDirectoryPath, "locked")).catch(() => null)) return false;
-	const backPointerRaw = await readFile(join(reference.adminDirectoryPath, "gitdir"), "utf8").catch(() => null);
-	if (!backPointerRaw) return false;
-	const backPointerCanonical = await resolveCanonicalPathHandlingMissingTail(backPointerRaw.trim());
-	if (backPointerCanonical !== reference.expectedCandidateGitFilePath) return false;
-	if (existsSync(reference.expectedCandidateGitFilePath)) return false;
-	await rm(reference.adminDirectoryPath, { recursive: true, force: false });
-	return true;
 }
 
 async function scanExecutionDirectory(
@@ -850,6 +793,13 @@ async function scanExecutionDirectory(
 
 	let outcome: ScannedExecutionRecord["outcome"] = "in_flight";
 	let businessResultDeploymentSucceeded = false;
+	const backgroundValidationIntent = await readLstatIfPresent(
+		join(dirPath, "background-validation-intent.json"),
+	).catch((error: unknown) => {
+		metadataCorruptReason ??= `后台验证意图无法核验：${String(error)}`;
+		return null;
+	});
+	const requiresBackgroundValidation = usesBackgroundValidationFromRequest || backgroundValidationIntent !== null;
 	const businessResultFile = await readJsonFileStrictIfPresent(join(dirPath, "owned-command-business-result.json"));
 	if (businessResultFile.status === "corrupt") {
 		metadataCorruptReason ??= `无法解析 owned-command-business-result.json：${businessResultFile.reason}`;
@@ -865,10 +815,7 @@ async function scanExecutionDirectory(
 			const disposition = parsedBusiness.data.disposition;
 			if (deploymentOutcome === "succeeded") {
 				businessResultDeploymentSucceeded = true;
-				const bgIntentStat = await readLstatIfPresent(join(dirPath, "background-validation-intent.json")).catch(
-					() => null,
-				);
-				if (bgIntentStat || usesBackgroundValidationFromRequest) {
+				if (requiresBackgroundValidation) {
 					const bgResult = await readJsonFileStrictIfPresent(join(dirPath, "background-validation-result.json"));
 					if (bgResult.status === "corrupt") {
 						metadataCorruptReason ??= `background-validation-result.json 损坏：${bgResult.reason}`;
@@ -895,7 +842,10 @@ async function scanExecutionDirectory(
 							if (!parsedStatus.success || parsedStatus.data.deploymentExecutionId !== executionId) {
 								metadataCorruptReason ??= "background-validation-status.json 结构或归属无效";
 								outcome = "in_flight";
-							} else if (TERMINAL_BACKGROUND_VALIDATION_STATUSES.has(parsedStatus.data.status)) {
+							} else if (
+								parsedStatus.data.childExecutionId === undefined &&
+								(parsedStatus.data.status === "superseded" || parsedStatus.data.status === "cancelled")
+							) {
 								outcome = "succeeded";
 							}
 						}
@@ -919,7 +869,7 @@ async function scanExecutionDirectory(
 		manifestFinishedOutcome === "abandoned"
 	) {
 		outcome = "failed";
-	} else if (outcome === "in_flight" && manifestFinishedOutcome === "succeeded") {
+	} else if (outcome === "in_flight" && manifestFinishedOutcome === "succeeded" && !requiresBackgroundValidation) {
 		outcome = "succeeded";
 	}
 
@@ -953,7 +903,6 @@ async function scanExecutionDirectory(
 interface AnalyzedPrunePlan {
 	blockedReasons: string[];
 	skippedEntries: Array<{ path: string; reason: string }>;
-	scannedByDir: Map<string, ScannedExecutionRecord>;
 	protectedExecutions: PruneExecutionEntrySummary[];
 	prunableExecutions: PruneExecutionEntrySummary[];
 }
@@ -1267,20 +1216,19 @@ async function analyzePrunePlan(input: {
 	return {
 		blockedReasons,
 		skippedEntries,
-		scannedByDir,
 		protectedExecutions,
 		prunableExecutions,
 	};
 }
 
 /**
- * 预览或执行本地部署 executions 根目录的安全裁剪。
+ * 预览执行根目录内的历史部署回收范围。
  * 默认 dry-run（apply=false）；严格 fail-closed 保护：
  * 1) .target-verified-backup-baselines/* 及其全部 recentBaselines 与 referencedBackupOwnerDirectories；
  * 2) 当前活跃/未终结、人工关闭自动清理、未知目标或低于 minAgeHours 的执行；
  * 3) 各目标最新部署标记（last-deployed-source-commit.json）、目标阶段恢复预算阻塞原件及保留配额内的成功/失败执行；
  * 4) 任意受保护执行的传递备份拥有者链（含 v1 路径与 runtime-backup-checkpoints/*.json）及修复接续链。
- * apply=true 时在基线协调锁下原子重扫并隔离迁入临时垃圾桶，锁外逐目录安全删除并仅注销被删候选工作树自身的 Git 管理目录。
+ * 跨执行根目录的引用覆盖尚不可证，申请实际裁剪只返回阻断原因。
  */
 export async function pruneLocalDeploymentExecutions(
 	input: PruneLocalDeploymentExecutionsInput,
@@ -1307,213 +1255,37 @@ export async function pruneLocalDeploymentExecutions(
 		throw new Error(`executionsRoot 不是有效目录：${canonicalRoot}`);
 	}
 
+	const plan = await analyzePrunePlan({
+		canonicalRoot,
+		keepRecentSucceeded,
+		keepRecentFailed,
+		minAgeHours,
+		nowEpochMs,
+	});
+	const blockedReasons = apply
+		? [...plan.blockedReasons, "跨执行根目录的部署与备份引用覆盖待证，拒绝实际裁剪"]
+		: plan.blockedReasons;
+	let reclaimableBytes = 0;
 	if (!apply) {
-		const plan = await analyzePrunePlan({
-			canonicalRoot,
-			keepRecentSucceeded,
-			keepRecentFailed,
-			minAgeHours,
-			nowEpochMs,
-		});
-		let reclaimableBytes = 0;
 		for (const item of plan.prunableExecutions) {
 			const sizeBytes = await measureDirectoryBytesBestEffort(item.executionDirectory);
 			item.sizeBytes = sizeBytes;
 			reclaimableBytes += sizeBytes;
 		}
-		return {
-			ok: plan.blockedReasons.length === 0,
-			applied: false,
-			executionsRoot: canonicalRoot,
-			policy: { keepRecentSucceeded, keepRecentFailed, minAgeHours },
-			blockedReasons: plan.blockedReasons,
-			protectedExecutions: plan.protectedExecutions,
-			prunableExecutions: plan.prunableExecutions,
-			deletedExecutions: [],
-			skippedEntries: plan.skippedEntries,
-			reclaimableBytes,
-			reclaimedBytes: 0,
-			prunedGitWorktreeRepos: [],
-			warnings: [],
-		};
 	}
-
-	const warnings: string[] = [];
-	const coordinationLockPath = resolveTargetBackupBaselinesCoordinationLockPath(canonicalRoot);
-	const trashRoot = join(canonicalRoot, `.prune-trash-${randomUUID()}`);
-	const quarantined: Array<{
-		summary: PruneExecutionEntrySummary;
-		quarantinedPath: string;
-		worktreeAdminRef: VerifiedCandidateWorktreeAdminReference | null;
-	}> = [];
-	const ownTrashLockRef: { release: (() => Promise<void>) | null } = { release: null };
-
-	const planUnderLock = await lockedFileSystem.withLock({ path: coordinationLockPath }, async () => {
-		const plan = await analyzePrunePlan({
-			canonicalRoot,
-			keepRecentSucceeded,
-			keepRecentFailed,
-			minAgeHours,
-			nowEpochMs,
-		});
-		if (plan.blockedReasons.length > 0 || plan.prunableExecutions.length === 0) {
-			return plan;
-		}
-		await mkdir(trashRoot, { recursive: true, mode: 0o700 });
-		ownTrashLockRef.release = await lockedFileSystem.acquireLock({ path: trashRoot, retries: 0 });
-		for (const candidate of plan.prunableExecutions) {
-			const dirPath = candidate.executionDirectory;
-			if (dirname(dirPath) !== canonicalRoot) {
-				warnings.push(`跳过越界路径：${dirPath}`);
-				continue;
-			}
-			const stat = await readLstatIfPresent(dirPath);
-			if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) {
-				warnings.push(`删除前路径状态已变化，跳过：${dirPath}`);
-				continue;
-			}
-			let releaseCleanupLock: (() => Promise<void>) | null = null;
-			let releaseExecutionLock: (() => Promise<void>) | null = null;
-			try {
-				releaseCleanupLock = await lockedFileSystem.acquireLock({
-					path: join(dirPath, "failed-attempt-artifact-cleanup.json"),
-					retries: 0,
-				});
-				releaseExecutionLock = await lockedFileSystem.acquireLock({
-					type: "directory",
-					path: dirPath,
-					lockfileName: ".local-deployment-execution.lock",
-					retries: 0,
-				});
-			} catch {
-				warnings.push(`执行目录存在并发锁占用，跳过删除：${dirPath}`);
-				await releaseExecutionLock?.().catch(() => undefined);
-				await releaseCleanupLock?.().catch(() => undefined);
-				continue;
-			}
-			try {
-				const liveCleanupSetting = await readJsonFileStrictIfPresent(
-					join(dirPath, "failed-attempt-artifact-cleanup.json"),
-				);
-				if (liveCleanupSetting.status === "corrupt") {
-					warnings.push(`删除前自动清理配置异常，跳过：${dirPath}`);
-					continue;
-				}
-				if (liveCleanupSetting.status === "ok") {
-					const parsedLiveSetting = failedAttemptCleanupSettingSchema.safeParse(liveCleanupSetting.value);
-					if (!parsedLiveSetting.success || !parsedLiveSetting.data.automaticCleanupEnabled) {
-						warnings.push(`删除前自动清理已被人工关闭，跳过：${dirPath}`);
-						continue;
-					}
-				}
-				const worktreeAdminRef = await captureVerifiedCandidateWorktreeAdminDirectory(dirPath);
-				const quarantinedPath = join(trashRoot, basename(dirPath));
-				await rename(dirPath, quarantinedPath);
-				quarantined.push({ summary: candidate, quarantinedPath, worktreeAdminRef });
-			} catch (error) {
-				warnings.push(`隔离待删执行目录失败（${dirPath}）：${String(error)}`);
-			} finally {
-				await releaseExecutionLock().catch(() => undefined);
-				await releaseCleanupLock().catch(() => undefined);
-			}
-		}
-		return plan;
-	});
-
-	if (planUnderLock.blockedReasons.length > 0) {
-		return {
-			ok: false,
-			applied: false,
-			executionsRoot: canonicalRoot,
-			policy: { keepRecentSucceeded, keepRecentFailed, minAgeHours },
-			blockedReasons: planUnderLock.blockedReasons,
-			protectedExecutions: planUnderLock.protectedExecutions,
-			prunableExecutions: planUnderLock.prunableExecutions,
-			deletedExecutions: [],
-			skippedEntries: planUnderLock.skippedEntries,
-			reclaimableBytes: 0,
-			reclaimedBytes: 0,
-			prunedGitWorktreeRepos: [],
-			warnings,
-		};
-	}
-
-	const deletedExecutions: PruneExecutionEntrySummary[] = [];
-	let reclaimableBytes = 0;
-	let reclaimedBytes = 0;
-	const prunedRepos = new Set<string>();
-
-	try {
-		for (const entry of quarantined) {
-			const sizeBytes = await measureDirectoryBytesBestEffort(entry.quarantinedPath);
-			entry.summary.sizeBytes = sizeBytes;
-			reclaimableBytes += sizeBytes;
-			try {
-				await rm(entry.quarantinedPath, { recursive: true, force: false });
-				deletedExecutions.push(entry.summary);
-				reclaimedBytes += sizeBytes;
-				if (entry.worktreeAdminRef) {
-					try {
-						const removed = await removeVerifiedCandidateWorktreeAdminDirectory(entry.worktreeAdminRef);
-						if (removed) prunedRepos.add(entry.worktreeAdminRef.repositoryRootPath);
-					} catch (error) {
-						warnings.push(
-							`注销已删候选工作树管理目录失败（${entry.worktreeAdminRef.adminDirectoryPath}）：${String(error)}`,
-						);
-					}
-				}
-			} catch (error) {
-				warnings.push(`删除已隔离执行目录失败（${entry.summary.executionDirectory}）：${String(error)}`);
-			}
-		}
-
-		if (existsSync(trashRoot)) {
-			await rmdir(trashRoot).catch(() => undefined);
-		}
-	} finally {
-		await ownTrashLockRef.release?.().catch(() => undefined);
-	}
-
-	// 补清因前次裁剪进程中途退出而遗留的孤立 .prune-trash-* 目录
-	const postEntries = (await readdir(canonicalRoot, { withFileTypes: true }).catch(() => [])).sort((left, right) =>
-		compareDeterministicCodeUnits(left.name, right.name),
-	);
-	for (const entry of postEntries) {
-		if (!entry.name.startsWith(".prune-trash-")) continue;
-		if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-		const staleTrashPath = join(canonicalRoot, entry.name);
-		if (staleTrashPath === trashRoot) continue;
-		let releaseStaleLock: (() => Promise<void>) | null = null;
-		try {
-			releaseStaleLock = await lockedFileSystem.acquireLock({ path: staleTrashPath, retries: 0 });
-		} catch {
-			continue;
-		}
-		try {
-			const staleBytes = await measureDirectoryBytesBestEffort(staleTrashPath);
-			await rm(staleTrashPath, { recursive: true, force: false });
-			reclaimableBytes += staleBytes;
-			reclaimedBytes += staleBytes;
-		} catch (error) {
-			warnings.push(`清理遗留隔离目录失败（${staleTrashPath}）：${String(error)}`);
-		} finally {
-			await releaseStaleLock().catch(() => undefined);
-		}
-	}
-
 	return {
-		ok: true,
-		applied: true,
+		ok: blockedReasons.length === 0,
+		applied: false,
 		executionsRoot: canonicalRoot,
 		policy: { keepRecentSucceeded, keepRecentFailed, minAgeHours },
-		blockedReasons: [],
-		protectedExecutions: planUnderLock.protectedExecutions,
-		prunableExecutions: planUnderLock.prunableExecutions,
-		deletedExecutions,
-		skippedEntries: planUnderLock.skippedEntries,
+		blockedReasons,
+		protectedExecutions: plan.protectedExecutions,
+		prunableExecutions: plan.prunableExecutions,
+		deletedExecutions: [],
+		skippedEntries: plan.skippedEntries,
 		reclaimableBytes,
-		reclaimedBytes,
-		prunedGitWorktreeRepos: [...prunedRepos].sort(compareDeterministicCodeUnits),
-		warnings,
+		reclaimedBytes: 0,
+		prunedGitWorktreeRepos: [],
+		warnings: [],
 	};
 }

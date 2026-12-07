@@ -6,7 +6,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
 	assertNoBoundMissingGitParentWorktreeWriter,
 	preserveWorktreeWithMissingGitParent,
-	readBoundMissingGitParentWorktreeWriterCheck,
+	readBoundMissingGitParentWorktreeVerificationCheck,
 	readMissingWorktreeGitParent,
 	verifyPreservedMissingGitParentWorktreeCopy,
 } from "../../../src/deployment/local-redeployment-missing-git-parent-worktree";
@@ -1078,7 +1078,7 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 				(error: Error & { verificationCheckKey?: string }) => error,
 			);
 			expect(error?.message).toContain("仍有会话");
-			expect(readBoundMissingGitParentWorktreeWriterCheck(error?.verificationCheckKey ?? "")).toEqual([
+			expect(readBoundMissingGitParentWorktreeVerificationCheck(error?.verificationCheckKey ?? "")).toEqual([
 				"bound_missing_git_parent_worktree_writer",
 				worktreePath,
 				repoPath,
@@ -1109,7 +1109,43 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 				() => {},
 				async () => {},
 			),
-		).rejects.toThrow("在保全期间变化");
+		).rejects.toMatchObject({
+			message: expect.stringContaining("在保全期间变化"),
+			verificationCheckKey: JSON.stringify([
+				"bound_missing_git_parent_worktree_source_stability",
+				worktreePath,
+				repoPath,
+			]),
+		});
+		vi.mocked(filesystem.cp).mockImplementationOnce(async (...arguments_) => {
+			await writeFile(join(worktreePath, "tracked.txt"), "复制前一次并发改写");
+			await realCopy(...arguments_);
+		});
+		await expect(
+			preserveWorktreeWithMissingGitParent(
+				worktreePath,
+				repoPath,
+				target,
+				true,
+				() => {},
+				async () => {},
+			),
+		).rejects.toMatchObject({
+			verificationCheckKey: JSON.stringify([
+				"bound_missing_git_parent_worktree_source_stability",
+				worktreePath,
+				repoPath,
+			]),
+		});
+		const retry = await preserveWorktreeWithMissingGitParent(
+			worktreePath,
+			repoPath,
+			target,
+			false,
+			() => {},
+			async () => {},
+		);
+		expect(retry.sourceFingerprint.files).toBeGreaterThan(1);
 	});
 
 	it("文件缺证记录可跨重启观察；仅修改 mtime 不重置语义预算", async () => {

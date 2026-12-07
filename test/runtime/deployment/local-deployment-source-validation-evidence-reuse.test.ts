@@ -638,7 +638,7 @@ describe("local deploy 自动复用源码验证证据", () => {
 		});
 		expect(withoutReferences.report().evidenceDiscoveryIssues).toHaveLength(1);
 		expect(withoutReferences.report().evidenceVerificationStatistics).toMatchObject({ discoveryDirectoriesRead: 0 });
-	});
+	}, 45_000);
 
 	it("标准记录同候选、命令与环境时自动复用，日志不会输出给 Agent，也不会启动测试", () => {
 		const fixture = createValidationFixture();

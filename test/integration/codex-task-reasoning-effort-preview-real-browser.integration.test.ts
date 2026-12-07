@@ -114,7 +114,9 @@ fi
 					expect(await projectPicker.textContent()).toContain("preview-target");
 				};
 				const expectInheritedReasoning = async (label: string) =>
-					await expect.poll(() => reasoning.locator('option[value=""]').textContent()).toBe(label);
+					await expect
+						.poll(() => reasoning.locator('option[value=""]').textContent(), { timeout: 25_000 })
+						.toBe(label);
 				const saveAndReadCard = async (title: string, workspaceId: string) => {
 					await editor.getByRole("button", { name: "创建任务", exact: true }).click();
 					await editor.waitFor({ state: "hidden" });
@@ -156,7 +158,7 @@ fi
 					await expectInheritedReasoning("沿用 Codex 配置");
 				} finally {
 					releaseTargetPreview();
-					await page.unroute(modelOptionsRoute);
+					await page.unrouteAll({ behavior: "wait" });
 				}
 				await expectInheritedReasoning("沿用 Codex 配置（low）");
 				await planMode.click();

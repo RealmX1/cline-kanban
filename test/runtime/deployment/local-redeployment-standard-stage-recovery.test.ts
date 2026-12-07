@@ -20,6 +20,7 @@ import {
 	readBoundPreviousLocalRedeployment,
 	readFrozenLocalRedeploymentRequest,
 } from "../../../src/deployment/local-redeployment-preparation";
+import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "../../../src/deployment/local-redeployment-runtime-restart-acceptance";
 import {
 	executeStandardLocalRedeploymentStage,
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
@@ -30,6 +31,7 @@ import {
 import {
 	backupLocalRedeploymentRuntimeState,
 	queryLocalRedeploymentRuntime,
+	verifyLocalRedeploymentBoundMissingGitParentWorktreePreservation,
 } from "../../../src/deployment/local-redeployment-state-preservation";
 import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system";
 import { readProcessIdentity } from "../../../src/task-command-execution/task-command-execution-supervisor";
@@ -46,6 +48,7 @@ vi.mock("../../../src/deployment/local-redeployment-state-preservation", () => (
 	queryLocalRedeploymentRuntime: vi.fn(),
 	backupLocalRedeploymentRuntimeState: vi.fn(),
 	captureLocalRedeploymentState: vi.fn(),
+	verifyLocalRedeploymentBoundMissingGitParentWorktreePreservation: vi.fn(async () => {}),
 }));
 vi.mock("../../../src/task-command-execution/task-command-execution-supervisor", () => ({
 	readProcessIdentity: vi.fn(),
@@ -828,6 +831,90 @@ describe("标准部署当前代际与恢复语义", () => {
 		await writeFile(originalPath, JSON.stringify({ ...original, finishedAtEpochMs: 3 }));
 		expect(await observe()).toEqual(recovered);
 	});
+	it("离线交接恢复只消费绑定本尝试的交接意图", async () => {
+		const { directory, request, current } = await createStandardStageFixture();
+		const stage = "runtime_restart";
+		const attempt = { binding: request, stage, executionDirectory: directory, attemptNumber: 1 } as const;
+		const commandOutputDirectory = join(directory, "stage-command-originals", stage, "attempt-1");
+		await reserveLocalDeploymentTargetStageAttempt({
+			...attempt,
+			recoveryEvidenceReady: false,
+			recoveryEvidenceSha256: null,
+		});
+		await recordLocalDeploymentTargetStageFailure({
+			...attempt,
+			failure: {
+				classification: "unclassified_failure",
+				logicalResource: stage,
+				recoveryCondition: "等待离线接续",
+				originalErrorReference: commandOutputDirectory,
+			},
+		});
+		const executionPath = join(directory, "local-deployment-execution.json");
+		const execution = JSON.parse(await readFile(executionPath, "utf8"));
+		execution.observations.push({
+			stage,
+			sequence: 1,
+			kind: "command_execution_intent_persisted",
+			observedAtEpochMs: 100,
+			attemptNumber: 1,
+			recoveryEvidenceSha256: "a".repeat(64),
+			exitCode: null,
+			commandOutputDirectory,
+			detail: "隔离交接",
+		});
+		await writeFile(executionPath, JSON.stringify(execution));
+		await writeFile(
+			join(directory, "runtime-restart-target-baseline.json"),
+			JSON.stringify({
+				state: "verified_online",
+				runtimeBefore: { processId: 2_000_000_000, processStartTimeText: current.runtimeProcessStartTimeText },
+			}),
+		);
+		vi.mocked(queryLocalRedeploymentRuntime).mockRejectedValue(new Error("隔离实例已退出"));
+		const originalPath = join(directory, "standard-command-originals", "handover-restart-original", "intent.json");
+		await mkdir(dirname(originalPath), { recursive: true });
+		const intent = {
+			requestSha256: execution.manifest.redeploymentRequestSha256,
+			cwd: join(directory, "candidate-source-checkout"),
+			startedAtEpochMs: 101,
+			command: [
+				request.deploymentNodeBinaryPath,
+				join(request.distributionDirectoryPath, "cli.js"),
+				"runtime",
+				"handover-restart",
+				"--wait-for-successor-seconds",
+				"60",
+			],
+		};
+		const observe = () => observeStandardLocalRedeploymentStageRecoveryEvidence(directory, stage);
+		await writeFile(originalPath, JSON.stringify({ ...intent, requestSha256: "b".repeat(64) }));
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		await writeFile(originalPath, JSON.stringify(intent));
+		const recovered = await observe();
+		expect(recovered.recoveryEvidenceReady).toBe(true);
+		expect(await observe()).toEqual(recovered);
+	});
+
+	it("重启效果原件尚未接受时，损坏的失联工作树副本阻断接受", async () => {
+		const { directory, current } = await createStandardStageFixture({ candidateAlreadyLoaded: true });
+		const { manifest } = await readLocalDeploymentExecution(directory);
+		vi.mocked(verifyLocalRedeploymentBoundMissingGitParentWorktreePreservation).mockRejectedValueOnce(
+			new Error("失联工作树备份身份或内容已变化"),
+		);
+		await expect(preserveLocalRedeploymentRuntimeRestartAcceptance(directory, manifest, current)).rejects.toThrow(
+			"失联工作树备份身份或内容已变化",
+		);
+		await expect(readFile(join(directory, "runtime-restart-acceptance.json"))).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		await preserveLocalRedeploymentRuntimeRestartAcceptance(directory, manifest, current);
+		expect(
+			JSON.parse(await readFile(join(directory, "runtime-restart-acceptance.json"), "utf8")).runtime
+				.runtimeProcessId,
+		).toBe(current.runtimeProcessId);
+	});
+
 	it("构建期间 P1 被旧产物 P2 替代后，连续性核验 P2 并交接至本候选 P3", async () => {
 		const fixture = await createStandardStageFixture();
 		await executeStandardLocalRedeploymentStage(fixture.directory, "runtime_restart");

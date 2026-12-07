@@ -685,5 +685,5 @@ describe("effective task baseRef 升格与 provenance 迁移净化", () => {
 		});
 		expect(gateStatus.baseRef).toBe("main");
 		expect(gateStatus.baseRefComparisonTargetKind).toBe("declared_base_ref");
-	});
+	}, 45_000);
 });

@@ -67,11 +67,14 @@ import {
 	type BoundWorktreeGitParent,
 	preserveWorktreeWithMissingGitParent,
 	readMissingWorktreeGitParent,
+	verifyPreservedMissingGitParentWorktreeCopy,
 } from "./local-redeployment-missing-git-parent-worktree";
 import { reuseLocalRedeploymentCheck } from "./local-redeployment-persistent-checks";
 import {
 	assertLocalRedeploymentNotRevoked,
 	executeLocalRedeploymentFile,
+	type FrozenLocalRedeploymentRequest,
+	LocalRedeploymentIdentityMismatch,
 	type LocalRedeploymentRequest,
 	localRedeploymentSha256,
 	readLocalRedeploymentJson,
@@ -755,6 +758,41 @@ export async function captureLocalRedeploymentState(
 	};
 	await writeLocalRedeploymentJson(join(target, "state-and-worktree-inventory.json"), result);
 	return result;
+}
+
+export async function verifyLocalRedeploymentBoundMissingGitParentWorktreePreservation(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+) {
+	const { request } = frozen;
+	const beforeInventory = (await readLocalRedeploymentJson(
+		join(directory, "before-publication/state-and-worktree-inventory.json"),
+	)) as Awaited<ReturnType<typeof captureLocalRedeploymentState>> | null;
+	if (!beforeInventory) throw new Error("发布前缺少状态保全清单");
+	for (const before of beforeInventory.worktrees) {
+		if (!("missingGitParent" in before)) continue;
+		const { assertNoWriter } = await observeBoundWorktreeWithMissingGitParent(
+			request,
+			before.path,
+			before.missingGitParent.repoPath,
+		);
+		await verifyPreservedMissingGitParentWorktreeCopy(join(directory, "before-publication"), before, () =>
+			assertLocalRedeploymentNotRevoked(directory),
+		);
+		const current = await preserveWorktreeWithMissingGitParent(
+			before.path,
+			before.missingGitParent.repoPath,
+			directory,
+			false,
+			() => assertLocalRedeploymentNotRevoked(directory),
+			assertNoWriter,
+		);
+		if (
+			JSON.stringify(before.missingGitParent) !== JSON.stringify(current.missingGitParent) ||
+			JSON.stringify(before.sourceFingerprint) !== JSON.stringify(current.sourceFingerprint)
+		)
+			throw new LocalRedeploymentIdentityMismatch(`发布前失联工作树或 Git 指针已有变化：${before.path}`);
+	}
 }
 
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/u);
