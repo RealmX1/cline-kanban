@@ -79,6 +79,10 @@ import {
 	observeStandardLocalRedeploymentStageRecoveryEvidence,
 } from "./local-redeployment-standard-execution";
 import {
+	cleanupLocalRedeploymentPostSuccessCandidateNodeModules,
+	pruneLocalDeploymentExecutions,
+} from "./local-redeployment-storage-governance";
+import {
 	assertLocalRedeploymentBackgroundNotificationCurrent,
 	dispatchLocalRedeploymentBackgroundValidation,
 	runLocalRedeploymentBackgroundValidation,
@@ -204,9 +208,72 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 			const directory = await assertPersistentExecutionDirectory(options.executionDirectory);
 			const result = await cleanupLocalRedeploymentFailedAttemptArtifacts(directory);
 			await dispatchLocalRedeploymentBackgroundValidation(directory);
+			await cleanupLocalRedeploymentPostSuccessCandidateNodeModules(directory, {
+				trigger: "post_process_exit_full_before_publication",
+				requireConfirmedProcessExit: true,
+			}).catch((error: unknown) => {
+				process.stderr.write(`部署后清理候选 node_modules 失败（不影响部署结果）：${String(error)}\n`);
+			});
 			printResult(result);
 			if (result.status === "pending") process.exitCode = 2;
 		});
+	program
+		.command("cleanup-candidate-node-modules")
+		.requiredOption("--execution-directory <path>")
+		.action(async (options: { executionDirectory: string }) => {
+			const result = await cleanupLocalRedeploymentPostSuccessCandidateNodeModules(options.executionDirectory, {
+				trigger: "manual_cli",
+				requireConfirmedProcessExit: false,
+			});
+			printResult(result);
+			if (!result.ok) process.exitCode = 2;
+		});
+	program
+		.command("prune-executions")
+		.requiredOption("--executions-root <path>")
+		.option("--keep-recent-succeeded <count>", "每个目标保留的最近成功部署数量（>= 1）", "2")
+		.option("--keep-recent-failed <count>", "每个目标保留的最近失败部署数量（>= 0）", "2")
+		.option("--min-age-hours <hours>", "仅裁剪超过该小时数的历史执行（默认 24）", "24")
+		.option("--apply", "显式应用删除；默认只读预览（dry-run）", false)
+		.action(
+			async (options: {
+				executionsRoot: string;
+				keepRecentSucceeded: string;
+				keepRecentFailed: string;
+				minAgeHours: string;
+				apply?: boolean;
+			}) => {
+				const parseStrictNonNegativeInteger = (raw: string, flagName: string): number => {
+					if (!/^\d+$/u.test(raw.trim())) {
+						throw new Error(`${flagName} 必须为非负整数`);
+					}
+					return Number.parseInt(raw.trim(), 10);
+				};
+				const parseStrictNonNegativeNumber = (raw: string, flagName: string): number => {
+					const trimmed = raw.trim();
+					if (!trimmed || !/^(?:\d+(?:\.\d+)?|\.\d+)$/u.test(trimmed)) {
+						throw new Error(`${flagName} 必须为 >= 0 的有限数值`);
+					}
+					const parsed = Number(trimmed);
+					if (!Number.isFinite(parsed) || parsed < 0) {
+						throw new Error(`${flagName} 必须为 >= 0 的有限数值`);
+					}
+					return parsed;
+				};
+				const result = await pruneLocalDeploymentExecutions({
+					executionsRoot: options.executionsRoot,
+					keepRecentSucceeded: parseStrictNonNegativeInteger(
+						options.keepRecentSucceeded,
+						"--keep-recent-succeeded",
+					),
+					keepRecentFailed: parseStrictNonNegativeInteger(options.keepRecentFailed, "--keep-recent-failed"),
+					minAgeHours: parseStrictNonNegativeNumber(options.minAgeHours, "--min-age-hours"),
+					apply: options.apply === true,
+				});
+				printResult(result);
+				if (!result.ok) process.exitCode = 2;
+			},
+		);
 	program
 		.command("validate-redeployment-background-notification")
 		.requiredOption("--execution-directory <path>")

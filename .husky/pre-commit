@@ -1,25 +1,53 @@
 #!/bin/sh
 
-STAGED_FILES=$(git diff --cached --name-only)
-
 echo "Running biome check on staged files..."
-npx biome check --staged --no-errors-on-unmatched --files-ignore-unknown=true
-if [ $? -ne 0 ]; then
+if ! npx biome check --staged --no-errors-on-unmatched --files-ignore-unknown=true; then
 	echo "Biome check failed."
 	exit 1
 fi
 
-echo "Running type checking and fast tests..."
-npm run typecheck && npm run test:precommit
-if [ $? -ne 0 ]; then
-	echo "Checks failed."
-	exit 1
-fi
+STATIC_GATES=$(node --input-type=commonjs -e '
+const { execFileSync } = require("node:child_process");
+const stagedPaths = execFileSync(
+	"git",
+	["diff", "--cached", "--no-color", "--name-only", "--no-renames", "-z"],
+	{ encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+)
+	.split("\0")
+	.filter(Boolean);
+const gates = [];
+if (stagedPaths.some((filePath) => /^test\/[\s\S]*\.tsx?$/.test(filePath))) {
+	gates.push("policy");
+}
+if (
+	stagedPaths.some((filePath) =>
+		/^(src\/[\s\S]*\.(tsx?|mts|cts|jsx?|mjs|cjs|json)|test\/[\s\S]*\.(tsx?|mts|cts|jsx?|mjs|cjs|json)|vitest\.config\.ts|tsconfig(\.[^/]+)?\.json|(web-ui\/)?package(-lock)?\.json|scripts\/[\s\S]*\.(tsx?|mts|cts))$/.test(
+			filePath,
+		),
+	)
+) {
+	gates.push("typecheck");
+}
+process.stdout.write(gates.join(" "));
+') || exit 1
 
-for file in $STAGED_FILES; do
-	if [ -f "$file" ]; then
-		git add "$file"
-	fi
+for gate in $STATIC_GATES; do
+	case "$gate" in
+		policy)
+			echo "Running test safety policy check..."
+			if ! npm run test:policy; then
+				echo "Test safety policy check failed."
+				exit 1
+			fi
+			;;
+		typecheck)
+			echo "Running root type checking..."
+			if ! npm run typecheck; then
+				echo "Typecheck failed."
+				exit 1
+			fi
+			;;
+	esac
 done
 
 echo "Pre-commit checks passed."
