@@ -44,6 +44,7 @@ import {
 	type LocalDeploymentStage,
 	localDeploymentCommandOriginalSchema,
 	localDeploymentExecutionManifestSchema,
+	localRedeploymentRevocationSchema,
 } from "./local-deployment-execution-contract";
 import {
 	localDeploymentNativeProcessIdentitySchema,
@@ -55,6 +56,7 @@ import { observeLocalDeploymentRecoveryEvidence } from "./local-deployment-recov
 import { assertRecordedDeploymentRuntimeGeneration } from "./local-deployment-registration-runtime";
 import {
 	isClosedLocalDeploymentPreservationCancellation,
+	type LocalDeploymentTargetStageRecoveryBudget,
 	readLocalDeploymentTargetStageRecoveryBudget,
 } from "./local-deployment-target-stage-recovery-budget";
 import { registerLocalRedeploymentRebuildableArtifact } from "./local-redeployment-failed-attempt-artifact-cleanup";
@@ -74,6 +76,11 @@ import {
 	readLocalRedeploymentVerifiedPathRemovals,
 	resolveLocalRedeploymentAffectedTasks,
 } from "./local-redeployment-live-paths";
+import {
+	preserveWorktreeWithMissingGitParent,
+	readBoundMissingGitParentWorktreeWriterCheck,
+	verifyPreservedMissingGitParentWorktreeCopy,
+} from "./local-redeployment-missing-git-parent-worktree";
 import {
 	clearLocalRedeploymentFilesystemEvidenceRequests,
 	observeLocalRedeploymentFilesystemEvidence,
@@ -103,6 +110,7 @@ import { preserveLocalRedeploymentRuntimeRestartAcceptance } from "./local-redep
 import {
 	backupLocalRedeploymentRuntimeState,
 	captureLocalRedeploymentState,
+	observeBoundWorktreeWithMissingGitParent,
 	queryLocalRedeploymentRuntime,
 } from "./local-redeployment-state-preservation";
 import {
@@ -1500,6 +1508,41 @@ async function validateHistoricalSessionAdoption(
 	});
 }
 
+async function verifyLegacyWorktreePreservationBeforeMutation(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+) {
+	const { request } = frozen;
+	const beforeInventory = (await readLocalRedeploymentJson(
+		join(directory, "before-publication/state-and-worktree-inventory.json"),
+	)) as Awaited<ReturnType<typeof captureLocalRedeploymentState>> | null;
+	if (!beforeInventory) throw new Error("发布前缺少状态保全清单");
+	for (const before of beforeInventory.worktrees) {
+		if (!("missingGitParent" in before)) continue;
+		const { assertNoWriter } = await observeBoundWorktreeWithMissingGitParent(
+			request,
+			before.path,
+			before.missingGitParent.repoPath,
+		);
+		await verifyPreservedMissingGitParentWorktreeCopy(join(directory, "before-publication"), before, () =>
+			assertLocalRedeploymentNotRevoked(directory),
+		);
+		const current = await preserveWorktreeWithMissingGitParent(
+			before.path,
+			before.missingGitParent.repoPath,
+			directory,
+			false,
+			() => assertLocalRedeploymentNotRevoked(directory),
+			assertNoWriter,
+		);
+		if (
+			JSON.stringify(before.missingGitParent) !== JSON.stringify(current.missingGitParent) ||
+			JSON.stringify(before.sourceFingerprint) !== JSON.stringify(current.sourceFingerprint)
+		)
+			throw new LocalRedeploymentIdentityMismatch(`发布前失联工作树或 Git 指针已有变化：${before.path}`);
+	}
+}
+
 async function verifyTerminatedStatePreservationExecution(
 	candidateDirectory: string,
 	expectedExecutionId: string,
@@ -1882,6 +1925,9 @@ export async function executeStandardLocalRedeploymentStage(
 			frozen,
 			await observeLocalRedeploymentRuntimeBaseline(frozen),
 		);
+		await captureLocalRedeploymentState(request, directory, "before-publication", true, [], {
+			inspectUnboundWorktrees: !usesBackgroundSourceValidation(request),
+		});
 		const attemptNumber = Number(process.env.KANBAN_LOCAL_DEPLOYMENT_STAGE_ATTEMPT_NUMBER ?? "1");
 		if (!Number.isSafeInteger(attemptNumber) || attemptNumber < 1) throw new Error("复制产物缺少合法尝试身份");
 		await registerLocalRedeploymentRebuildableArtifact(directory, {
@@ -1929,9 +1975,6 @@ export async function executeStandardLocalRedeploymentStage(
 				join(directory, "runtime-config-before.json"),
 				await queryLocalRedeploymentRuntime(request, "runtime.getConfig"),
 			);
-		await captureLocalRedeploymentState(request, directory, "before-publication", true, [], {
-			inspectUnboundWorktrees: !usesBackgroundSourceValidation(request),
-		});
 		const readiness = await requireLocalRedeploymentSessionContinuity(
 			directory,
 			frozen,
@@ -2051,6 +2094,7 @@ export async function executeStandardLocalRedeploymentStage(
 		}
 		if (!existsSync(join(directory, "publication-runtime-baseline.json")))
 			await writeLocalRedeploymentJson(join(directory, "publication-runtime-baseline.json"), current);
+		await verifyLegacyWorktreePreservationBeforeMutation(directory, frozen);
 		if (needsCandidatePublication) {
 			await run("promote-bound-candidate", [
 				node,
@@ -2078,6 +2122,7 @@ export async function executeStandardLocalRedeploymentStage(
 			versioned?.candidate.distributionDirectoryPath ?? request.distributionDirectoryPath,
 			request.runtimeIdentity.runtimeHomeDirectoryPath,
 		);
+		if (!versioned) await verifyLegacyWorktreePreservationBeforeMutation(directory, frozen);
 		let restartBaseline: typeof manifest.runtimeBefore = null;
 		if (!versioned)
 			await run(
@@ -2336,6 +2381,16 @@ export async function executeStandardLocalRedeploymentStage(
 				if ("missing" in before) return [];
 				if (!after || "missing" in after)
 					throw new LocalRedeploymentQualityFailure(`部署后工作树路径缺失，保留原始快照供核对：${before.path}`);
+				if ("missingGitParent" in before || "missingGitParent" in after) {
+					if (
+						!("missingGitParent" in before) ||
+						!("missingGitParent" in after) ||
+						JSON.stringify(before.missingGitParent) !== JSON.stringify(after.missingGitParent) ||
+						JSON.stringify(before.sourceFingerprint) !== JSON.stringify(after.sourceFingerprint)
+					)
+						throw new LocalRedeploymentQualityFailure(`部署后失联工作树保全指纹变化：${before.path}`);
+					return [];
+				}
 				return before.headCommit === after.headCommit &&
 					before.statusSha256 === after.statusSha256 &&
 					before.diffSha256 === after.diffSha256 &&
@@ -2589,6 +2644,88 @@ async function observeLocalRedeploymentRegistrationRecovery(directory: string, f
 	return { evidenceSha256: localRedeploymentSha256(JSON.stringify(recoveryEvidence)), recoveryEvidenceReady };
 }
 
+async function observeMissingGitParentPredecessorRecovery(
+	directory: string,
+	frozen: FrozenLocalRedeploymentRequest,
+	budget: LocalDeploymentTargetStageRecoveryBudget,
+) {
+	const previous = frozen.request.previousDeploymentExecution;
+	const failed = budget.blockingFailure;
+	const attempt = budget.attempts.at(-1);
+	if (
+		!previous ||
+		!failed ||
+		!attempt ||
+		failed.classification !== "unclassified_failure" ||
+		failed.logicalResource !== "state_preservation" ||
+		failed.sourcePath !== undefined ||
+		attempt.executionId !== previous.executionId ||
+		attempt.executionDirectory !== previous.executionDirectory ||
+		dirname(failed.originalErrorReference) !==
+			join(previous.executionDirectory, "stage-failure-originals", "state_preservation")
+	)
+		return null;
+	try {
+		if (!(await readVerifiedPredecessorBackupDirectories(directory, frozen)).includes(previous.executionDirectory))
+			return null;
+		const prior = await readLocalDeploymentExecution(previous.executionDirectory);
+		const resultPath = join(
+			previous.executionDirectory,
+			"stage-command-originals",
+			"state_preservation",
+			`attempt-${attempt.attemptNumber}`,
+			"command-result.json",
+		);
+		const command = localDeploymentCommandOriginalSchema.parse(await readLocalRedeploymentJson(resultPath));
+		const revocation = localRedeploymentRevocationSchema.parse(
+			await readLocalRedeploymentJson(join(previous.executionDirectory, "redeployment-revocation.json")),
+		);
+		if (
+			revocation.executionId !== previous.executionId ||
+			revocation.source !== "explicit_redeployment_cancel" ||
+			revocation.revokedAtEpochMs < command.finishedAtEpochMs ||
+			command.exitCode !== 2 ||
+			command.signal ||
+			prior.observations.some(
+				({ stage, kind }) =>
+					LOCAL_DEPLOYMENT_IRREVERSIBLE_STAGES.has(stage) && kind === "command_execution_intent_persisted",
+			)
+		)
+			return null;
+		const failureBytes = await readFile(failed.originalErrorReference);
+		const original = z
+			.object({
+				stage: z.literal("state_preservation"),
+				code: z.literal(128),
+				sourcePath: z.null(),
+				error: z.string(),
+			})
+			.parse(JSON.parse(failureBytes.toString("utf8")));
+		const match =
+			/^Error: Command failed: git --no-optional-locks -c core\.hooksPath=\/dev\/null -C (.+) (?:diff --binary --full-index HEAD --|status --porcelain=v1 -z|diff --cached --binary --full-index HEAD --|ls-files --others --exclude-standard -z|diff --name-only -z HEAD --|rev-parse HEAD)\nfatal: not a git repository: (.+)\n?$/u.exec(
+				original.error,
+			);
+		if (!match) return null;
+		const [, path, gitDir] = match;
+		const repoPath = dirname(dirname(dirname(gitDir)));
+		const evidence = await observeBoundWorktreeWithMissingGitParent(frozen.request, path, repoPath);
+		if (evidence.parent?.gitDir !== gitDir) return null;
+		return {
+			evidenceSha256: localRedeploymentSha256(
+				JSON.stringify({
+					kind: "bound_missing_git_parent_predecessor",
+					failedExecutionId: previous.executionId,
+					failureSha256: localRedeploymentSha256(failureBytes),
+					parent: evidence.parent,
+				}),
+			),
+			recoveryEvidenceReady: true,
+		};
+	} catch {
+		return null;
+	}
+}
+
 export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 	directory: string,
 	activeStage: LocalDeploymentStage | "candidate_bootstrap",
@@ -2614,6 +2751,10 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 		};
 	}
 	if (failure) {
+		if (activeStage === "state_preservation" && targetBudget) {
+			const orphan = await observeMissingGitParentPredecessorRecovery(directory, frozen, targetBudget);
+			if (orphan) return orphan;
+		}
 		const repair = await observeLocalRedeploymentRepairValidationEligibility(directory, failure);
 		if (repair) return repair;
 	}
@@ -2639,6 +2780,29 @@ export async function observeStandardLocalRedeploymentStageRecoveryEvidence(
 				return { evidenceSha256: localRedeploymentSha256(await readFile(original)), recoveryEvidenceReady: true };
 		} catch {
 			// 部分构建、工具变化和产物漂移都不能给同一输入补发预算。
+		}
+	}
+	if (failure?.classification === "verification_evidence_pending") {
+		const writerCheck = readBoundMissingGitParentWorktreeWriterCheck(failure.logicalResource);
+		if (writerCheck) {
+			const [, path, repoPath] = writerCheck;
+			const evidence = await observeBoundWorktreeWithMissingGitParent(
+				frozen.request,
+				path,
+				repoPath,
+				activeStage === "state_preservation",
+			).catch(() => null);
+			return {
+				evidenceSha256: localRedeploymentSha256(
+					JSON.stringify([
+						writerCheck,
+						evidence?.parent ?? null,
+						evidence?.restoredGitIdentity ?? null,
+						evidence?.runtimeWriterEvidence ?? null,
+					]),
+				),
+				recoveryEvidenceReady: !!(evidence?.parent || evidence?.restoredGitIdentity),
+			};
 		}
 	}
 	if (failure && failure.classification !== "verification_evidence_pending")

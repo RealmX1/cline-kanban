@@ -108,6 +108,10 @@ v2 manifest 在候选完成后固定产物摘要。`runtimeStartingState` 区分
 
 `engineering-workspace-replication` 及已知的历史任务交接工件根原地保留；瞬态写锁与心跳探测（`filesystem-kernel-write-locks`、`task-closure-volume-write-locks`、`task-lifecycle-operation-locks`、`runtime-process-instance-heartbeats`、`darwin-owned-process-native-probes`）、不参与运行时决策的纯观测诊断日志（`diagnostic-event-journals`、`runtime-process-logs`、`task-session-start-diagnostics`、`task-incident-event-archive`）、已归档实验数据（`native-agent-fork-prompt-cache-measurements`）及历史遗留测试目录（`isolated-test-pty-lifetime-records`，新测试默认写入 `~/.cline/kanban-test-ephemeral/`）同样原地保留，不在部署前复制或哈希。日常减量模式从注册项目、来源工作树、发起人路径以及在办任务和活会话定向核验，无需枚举全仓 Git 工作树；未跟踪文件由 `git ls-files --others --exclude-standard -z` 自动跳过 `.gitignore` 覆盖路径，工作树保全采用单遍流式拷贝与哈希，并在回执的 `largeUntrackedFiles` 暴露超过 10 MB 的未忽略未跟踪文件。工作树回执用 `inspectedUnboundWorktrees` 呈现范围，发布后沿用发布前的范围与路径绑定。权威工作区快照、SQLite 和运行配置沿用原保全。
 
+发布前先核验绑定工作树，再开始大规模运行目录备份。在办卡的标准 linked worktree 若原登记仓库整个路径缺失，且原 `.git` 普通文件明确指向该仓的工作树管理目录，只有运行时和本机进程证据均未发现写入者时才使用普通文件快照。原工作树及 `.git` 保留原位，回执独立保存内容、文件实体和指针指纹。发布前同时复核源与副本，启动后复核源。Git 父仓或文件实体变化、活会话或证据不明均保持门禁。活写入者和诊断暂不可读均登记为可复核的写入门禁。实例离线时如无法证明独立 PTY host 的归属，等权威诊断恢复后再接续该工作树的保全。
+
+旧冻结执行器的此类保全故障须保留原退出与失败原件。显式撤销旧执行并绑定为新请求的 `previousDeploymentExecution` 后，新执行器只在旧失败确证为同一失联 Git 父仓、未派发发布或重启，且新条件已核实时，才用稳定语义证据申请一次原保全阶段预算。已核验的旧备份按通常的源和副本指纹合同复用。
+
 运行目录备份排除执行目录本身和包含它的目录。单项失败时继续保全独立项，保留待补原因及已成功项。备份引擎以文件级清单（`manifestVersion: 2`）为核心：普通文件单遍流式读取并同步计算 SHA-256 与落盘，小文件或无亚毫秒精度的粗时钟文件在 2 秒 racy 窗口内追加源端复核；大于 64 KB 且距上次捕获超过 2 秒（racy-clean）的稳定文件通过 6 元组 `(dev, ino, size, mtimeNs, ctimeNs, mode)` 免重读核验（racy 复验确认稳定后同步刷新捕获时间戳），冷副本复验 TTL 默认 7 天，小于等于 64 KB 或 2 秒窗口内的文件始终重算内容摘要。完全未变条目在核验副本目录结构、权限与无多余残留后沿用整条目指针复用；部分变更目录仅重采变更或损坏的单文件，未变子文件优先使用 CoW 零拷贝（macOS APFS 大文件经 `/bin/cp -c -P -p` 调用 `clonefile`，Linux 经 `COPYFILE_FICLONE_FORCE`）组装自包含目录，不支持 CoW 时回落普通复制并执行文件级 `fsync` 且如实计入 `copiedBytes`，同时保留首份历史原件与受损原件不被覆盖。阶段恢复预算绑定当前阶段的语义机器证据；会话自然结束、文件恢复可读或 API 恢复可自动解锁。
 
 首次登记但尚未初始化的工作区只保全原有索引及磁盘条目。已观察到目录消失、已有快照或检查点的工作区缺失状态时保留待补项。旧版仅含 `sessions.json` 与无提交 ID 的 `meta.json` 时保全原始字节。
