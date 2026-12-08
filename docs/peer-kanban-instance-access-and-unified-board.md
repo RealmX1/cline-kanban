@@ -60,21 +60,30 @@ kanban instance grant issue --accessor-name "M2" --permission read           # �
 
 ```bash
 kanban instance peer add --url http://<B 的可达地址>:<端口> --pairing-code-file <文件>
+# 或经标准输入传入配对码（避免配对码出现在命令参数或 shell 历史中）：
+pbpaste | kanban instance peer add --url http://<B 的可达地址>:<端口> --pairing-code-stdin
+# 或从临时文件重定向：kanban instance peer add --url http://<B 的可达地址>:<端口> --pairing-code-stdin < /path/to/pairing-code.txt
 kanban instance peer check --instance ws-b             # 可达性、当前档位、版本兼容性、是否接收新任务
 kanban instance projects                               # 各已配对实例上的项目
 ```
 
 对端入口是 runtime 进程内另起的一个监听，与浏览器主端口分开：每个请求都必须带未撤销的 grant 令牌，带 `Origin` 头的请求一律拒绝（浏览器因此无法跨站冒用令牌），只挂 tRPC 与任务终端升级，不提供页面。入口地址可以是 tailnet 地址，也可以是一条手动开的 SSH 端口转发的本地端。
 
-### 调整与撤销
+### 调整与撤销（含双向授权快捷入口与方向确认规则）
 
 ```bash
-kanban instance grant list
-kanban instance grant set-permission --grant-id <id> --permission operate
-kanban instance grant revoke --grant-id <id>           # 不可恢复
+kanban instance grant status [--instance <name|id>]    # 并列核对本机 ↔ 对端的双向权限与实例开关
+kanban instance grant list                             # [单向] 仅列本实例签发给来访实例的 grant
+kanban instance grant set-permission --grant-id <id> --permission operate   # [单向] 仅改「本机 → 来访方」
+kanban instance grant set-bidirectional-permission --instance <name|id> --permission act_as_user --peer-ssh <user@host>
+kanban instance grant pair-bidirectional --peer-ssh <user@host> --permission act_as_user
+kanban instance grant revoke --grant-id <id>           # [单向] 不可恢复
 kanban instance settings --accepts-new-tasks true
 kanban instance access-log --limit 50                  # 其他实例在本实例做过的写操作与终端连接
 ```
+
+- **双向快捷入口与安全边界**：对端入口（HTTP）按安全边界始终禁止远程修改 `grant` 或实例设置（避免低权对端自我提权）。同级的双向快捷入口 `set-bidirectional-permission`（已双向配对时同步改权）与 `pair-bidirectional`（初次双向配对或补齐缺失反向；配对码经 SSH stdin 送至 `--pairing-code-stdin`，不落远端命令参数）通过既有带外管理通道 `--peer-ssh <ssh-target>` 在目标机本地调用 `kanban`，执行前强制核对目标机的 `persistentKanbanInstanceId` 防连错机器，完成后经握手复核两端一致。未提供 `--peer-ssh`（或带 `--dry-run`）时采用 fail-closed：不单边修改，直接输出两端对照现状、一步 SSH 命令与两端精确手工命令。
+- **Agent 执行前方向确认规则**：`kanban instance grant` 及下属各命令的 `--help` 与 JSON 输出均内置方向提示——若用户未明确说明本次授权是**单向**还是**双向**（例如只说「把两台机器权限放到最高」），或指定了单向却未明确**哪一台实例向哪一台实例授予该档位权限**，Agent 执行前必须先向用户再次确认，并视需要确认是否同步调整实例级开关 `--accepts-new-tasks` / `--releases-tasks`。
 
 入口每次鉴权都重新读授权文件，降档与撤销在下一个请求生效。撤销后要恢复访问必须重新签发并重新配对。B 的 runtime 没在跑时，`revoke`、`set-permission` 与 `settings` 直接改写对应文件（与 runtime 同一份 schema 与文件锁）。
 

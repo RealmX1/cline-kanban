@@ -2483,7 +2483,7 @@ describe("CardDetailView", () => {
 		const renderPeer = async (
 			grantedPermissionLevel: "read" | "operate" | "act_as_user" | null,
 			summary: RuntimeTaskSessionSummary = ptySummary,
-			options?: { disconnected?: boolean },
+			options?: { disconnected?: boolean; grantId?: string },
 		) => {
 			await act(async () => {
 				root.render(
@@ -2498,6 +2498,7 @@ describe("CardDetailView", () => {
 								owningPeerKanbanInstance={{
 									persistentKanbanInstanceId: "kimqcvgglqm5",
 									displayName: "M4 MM",
+									...(options?.grantId !== undefined ? { grantId: options.grantId } : {}),
 									reachabilityStatus: options?.disconnected ? "unreachable" : "reachable",
 									lastSuccessfulReadAtEpochMs: 1000,
 									grantedPermissionLevel,
@@ -2520,22 +2521,31 @@ describe("CardDetailView", () => {
 			});
 		};
 
-		// read 档位：直接渲染文档阅读器 + 权限与升级命令提示，绝不挂载 AgentTerminalPanel。
+		// read 档位：直接渲染文档阅读器 + 明确单向方向与真实 grantId 升级命令，绝不挂载 AgentTerminalPanel。
 		mockAgentTerminalPanel.mockClear();
 		mockTaskConversationTranscriptDocumentReaderPanel.mockClear();
-		await renderPeer("read");
+		await renderPeer("read", ptySummary, { grantId: "b482e55e-8f97-4e86-9921-a2463ff995de" });
 		expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).not.toBeNull();
-		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain("只读（read）");
-		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain(
-			"--permission act_as_user",
-		);
+		const readNotice = container.querySelector("[data-peer-permission-mode-notice]")?.textContent ?? "";
+		expect(readNotice).toContain("授给本机的连接档位");
+		expect(readNotice).toContain("只读（read）");
+		expect(readNotice).toContain("--grant-id b482e55e-8f97-4e86-9921-a2463ff995de --permission act_as_user");
 		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
+
+		// 缺失 grantId 时安全回退为 <grantId> 占位符。
+		await renderPeer("read");
+		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain(
+			"--grant-id <grantId> --permission act_as_user",
+		);
 
 		// operate 档位：同样默认文档阅读模式，不建立终端连接。
 		mockAgentTerminalPanel.mockClear();
-		await renderPeer("operate");
+		await renderPeer("operate", ptySummary, { grantId: "b482e55e-8f97-4e86-9921-a2463ff995de" });
 		expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).not.toBeNull();
-		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain("操作（operate）");
+		const operateNotice = container.querySelector("[data-peer-permission-mode-notice]")?.textContent ?? "";
+		expect(operateNotice).toContain("授给本机的连接档位");
+		expect(operateNotice).toContain("操作（operate）");
+		expect(operateNotice).toContain("--grant-id b482e55e-8f97-4e86-9921-a2463ff995de --permission act_as_user");
 		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
 
 		// 权限升至 act_as_user 后自动切回实时终端面板。

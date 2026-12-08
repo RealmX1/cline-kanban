@@ -141,6 +141,7 @@ function toProjectSummaries(
 	const owningPeerKanbanInstance = {
 		persistentKanbanInstanceId: catalog.peer.persistentKanbanInstanceId,
 		displayName: catalog.peer.displayName,
+		grantId: catalog.peer.grantId,
 		reachabilityStatus: catalog.reachability.status,
 		lastSuccessfulReadAtEpochMs: catalog.lastSuccessfulReadAtEpochMs,
 		grantedPermissionLevel: catalog.owningInstanceAdvertisedAccess?.grantedPermissionLevel ?? null,
