@@ -31,10 +31,19 @@ import { ORIGIN_ACTOR_CONVERSATION_SESSION_CONTEXT_KEY } from "../inter-work-uni
 import type { TaskCardCreationOnOtherKanbanInstanceConfirmation } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import { describeKanbanActorForWebUiBoardMutationInitiator } from "../inter-work-unit-relation-ledger/web-ui-board-mutation-initiator-annotation-pairing-with-board-diff-occurrences";
 import {
+	buildOutboundEndpointFromPairedPeerRecord,
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
-import { buildPeerKanbanInstanceIngressAuthorizationHeaderValue } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import {
+	buildPeerKanbanInstanceIngressAuthorizationHeaderValue,
+	classifyPeerKanbanInstanceIngressRequestFailure,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import {
+	createPeerKanbanInstanceIngressFetch,
+	PeerKanbanInstanceInsecureDowngradeRejectedError,
+	PeerKanbanInstanceTlsCertificateMismatchError,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-tls-transport";
 import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 
 // 聚合方的 tRPC 转发：浏览器与 CLI 带着限定项目 ID（<实例>~<workspaceId>）发来的请求，由本机 runtime 代为
@@ -69,9 +78,17 @@ const CONNECTION_ESTABLISHMENT_FAILURE_CODES = new Set([
 
 function isConnectionEstablishmentFailure(error: unknown): boolean {
 	let current: unknown = error;
-	for (let depth = 0; depth < 6 && current !== null && typeof current === "object"; depth += 1) {
+	for (let depth = 0; depth < 8 && current !== null && typeof current === "object"; depth += 1) {
 		const code = (current as { code?: unknown }).code;
 		if (typeof code === "string" && CONNECTION_ESTABLISHMENT_FAILURE_CODES.has(code)) return true;
+		// Node 连接 localhost 双栈（::1 / 127.0.0.1）均失败时会抛出 AggregateError，子错误在 errors 数组里。
+		const subErrors = (current as { errors?: unknown }).errors;
+		if (Array.isArray(subErrors)) {
+			for (const sub of subErrors) {
+				const subCode = typeof sub === "object" && sub !== null ? (sub as { code?: unknown }).code : undefined;
+				if (typeof subCode === "string" && CONNECTION_ESTABLISHMENT_FAILURE_CODES.has(subCode)) return true;
+			}
+		}
 		current = (current as { cause?: unknown }).cause;
 	}
 	return false;
@@ -482,7 +499,8 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		const method = (request.method ?? "GET").toUpperCase();
 		if (method !== "GET" && method !== "POST") return reject("METHOD_NOT_SUPPORTED", "只转发 GET 与 POST。");
 
-		const upstreamUrl = new URL(`${peer.ingressBaseUrl}${TRPC_PATH_PREFIX}${procedurePaths.join(",")}`);
+		const effectiveEndpoint = buildOutboundEndpointFromPairedPeerRecord(peer);
+		const upstreamUrl = new URL(`${effectiveEndpoint.ingressBaseUrl}${TRPC_PATH_PREFIX}${procedurePaths.join(",")}`);
 		if (isBatch) upstreamUrl.searchParams.set("batch", "1");
 		const rawInput = requestUrl.searchParams.get("input");
 		let parsedQueryInput: unknown;
@@ -556,6 +574,10 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		// 发请求之前取清理代次：请求在路上时发生撤权或移除配对，读到的看板不写进缓存。
 		const purgeGenerationAtRequestStart =
 			dependencies.lastReadWorkspaceBoardStore?.currentPurgeGenerationOfPeer(target.persistentKanbanInstanceId) ?? 0;
+		const ingressFetch = createPeerKanbanInstanceIngressFetch({
+			tlsCertificateSha256Fingerprint: effectiveEndpoint.tlsCertificateSha256Fingerprint,
+			baseFetch: dependencies.fetchFromOwningInstance,
+		});
 		// 只读 GET 转发联动下游断连取消：浏览器切换任务或主动 abort 时立即中止上游读取，不向已关闭连接写响应也不重试。
 		// POST 写请求故意不联动下游断连取消，保留既有「结果未确认」与幂等确认语义。
 		const clientDisconnectAbortController = method === "GET" ? new AbortController() : null;
@@ -577,10 +599,10 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 			const upstreamSignal = clientDisconnectAbortController
 				? AbortSignal.any([timeoutSignal, clientDisconnectAbortController.signal])
 				: timeoutSignal;
-			return await (dependencies.fetchFromOwningInstance ?? fetch)(upstreamUrl, {
+			return await ingressFetch(upstreamUrl, {
 				method,
 				headers: {
-					authorization: buildPeerKanbanInstanceIngressAuthorizationHeaderValue(peer.accessToken),
+					authorization: buildPeerKanbanInstanceIngressAuthorizationHeaderValue(effectiveEndpoint.accessToken),
 					[PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME]: String(
 						PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 					),
@@ -613,29 +635,62 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				upstreamResponse = await sendToOwningInstance();
 			} catch (firstError) {
 				if (clientDisconnectedBeforeResponseEnded) return true;
+				// TLS 指纹不匹配或明文降级在发送任何 HTTP 请求头之前就被阻断，写请求也确知未发出。
+				if (
+					firstError instanceof PeerKanbanInstanceTlsCertificateMismatchError ||
+					firstError instanceof PeerKanbanInstanceInsecureDowngradeRejectedError
+				) {
+					return reject("PRECONDITION_FAILED", firstError.message);
+				}
+				const firstFailure = classifyPeerKanbanInstanceIngressRequestFailure(firstError, {
+					ingressBaseUrl: effectiveEndpoint.ingressBaseUrl,
+				});
 				if (method !== "GET") {
+					// 写请求保持保守的 502「结果未确认」契约，同时在原因中明确点出本机转发端口未监听或超时。
 					return rejectUnconfirmedWrite(
-						isRequestTimeoutError(firstError)
-							? `所属实例在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答`
-							: "与所属实例的连接中断",
+						firstFailure.reasonCode === "local_tunnel_port_not_listening"
+							? `本机转发端口（${upstreamUrl.host}）未监听（本地中转隧道未启动或已退出）`
+							: isRequestTimeoutError(firstError)
+								? `所属实例在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答`
+								: "与所属实例的连接中断",
 					);
 				}
-				// 读请求只在「连接没能建立」时重试一次。超时不重试：对端慢的时候重试只会让它的负载翻倍，
-				// 也会超出调用方自己的等待预算。
+				// 读请求只在「连接没能建立」时重试一次；超时与 TLS 握手错误不做无谓重试。
 				if (!isConnectionEstablishmentFailure(firstError)) {
 					return reject(
 						isRequestTimeoutError(firstError) ? "GATEWAY_TIMEOUT" : "SERVICE_UNAVAILABLE",
-						isRequestTimeoutError(firstError)
-							? `所属实例「${peer.displayName}」在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答。`
-							: `所属实例「${peer.displayName}」当前不可达。`,
+						firstFailure.reasonCode === "local_tunnel_port_not_listening" ||
+							firstFailure.reasonCode === "tunnel_upstream_unreachable" ||
+							firstFailure.reasonCode === "tls_handshake_failed"
+							? firstFailure.message
+							: isRequestTimeoutError(firstError)
+								? `所属实例「${peer.displayName}」在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答。`
+								: `所属实例「${peer.displayName}」当前不可达。`,
 					);
 				}
 				try {
 					upstreamResponse = await sendToOwningInstance();
 				} catch (secondError) {
 					if (clientDisconnectedBeforeResponseEnded) return true;
+					if (
+						secondError instanceof PeerKanbanInstanceTlsCertificateMismatchError ||
+						secondError instanceof PeerKanbanInstanceInsecureDowngradeRejectedError
+					) {
+						return reject("PRECONDITION_FAILED", secondError.message);
+					}
+					const secondFailure = classifyPeerKanbanInstanceIngressRequestFailure(secondError, {
+						ingressBaseUrl: effectiveEndpoint.ingressBaseUrl,
+					});
+					const secondStatusCode = isRequestTimeoutError(secondError) ? "GATEWAY_TIMEOUT" : "SERVICE_UNAVAILABLE";
+					if (
+						secondFailure.reasonCode === "local_tunnel_port_not_listening" ||
+						secondFailure.reasonCode === "tunnel_upstream_unreachable" ||
+						secondFailure.reasonCode === "tls_handshake_failed"
+					) {
+						return reject(secondStatusCode, secondFailure.message);
+					}
 					return reject(
-						isRequestTimeoutError(secondError) ? "GATEWAY_TIMEOUT" : "SERVICE_UNAVAILABLE",
+						secondStatusCode,
 						isRequestTimeoutError(secondError)
 							? `所属实例「${peer.displayName}」在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答。`
 							: `所属实例「${peer.displayName}」当前不可达。`,

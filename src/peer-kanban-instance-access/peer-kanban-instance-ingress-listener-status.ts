@@ -2,15 +2,22 @@ import type { PeerKanbanInstanceIngressListenerSettings } from "../core/peer-kan
 
 // 本 runtime 进程实际在监听的对端入口。监听可能失败（端口被占、地址未就绪），所以「设置」与「实际」分开报告。
 let activeIngressListener: PeerKanbanInstanceIngressListenerSettings | null = null;
+let activeIngressTlsCertificateSha256Fingerprint: string | null = null;
 
 export function recordActivePeerKanbanInstanceIngressListener(
 	listener: PeerKanbanInstanceIngressListenerSettings | null,
+	tlsCertificateSha256Fingerprint: string | null = null,
 ): void {
 	activeIngressListener = listener;
+	activeIngressTlsCertificateSha256Fingerprint = listener ? tlsCertificateSha256Fingerprint : null;
 }
 
 export function getActivePeerKanbanInstanceIngressListener(): PeerKanbanInstanceIngressListenerSettings | null {
 	return activeIngressListener;
+}
+
+export function getActivePeerKanbanInstanceIngressTlsCertificateSha256Fingerprint(): string | null {
+	return activeIngressTlsCertificateSha256Fingerprint;
 }
 
 // 本进程的入口监听由 runtime server 持有；这里只登记「让实际监听追上落盘设置」的回调，

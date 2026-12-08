@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createNetServer } from "node:net";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../../../src/core/kanban-web-ui-page-load-request-origin-nonce";
@@ -282,6 +282,56 @@ describe("聚合方的 tRPC 转发", () => {
 		const result = await call("/api/trpc/workspace.getState", { workspaceId: qualified });
 		expect(result.status).toBe(503);
 		expect(result.body).toMatchObject({ error: { data: { code: "SERVICE_UNAVAILABLE" } } });
+	});
+
+	it("本机转发端口未监听（含 127.0.0.1 与 localhost AggregateError）：写保持 502 结果未确认、读报 503 并明确指向本机转发端口", async () => {
+		const probe = createNetServer();
+		await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+		const unusedPort = (probe.address() as AddressInfo).port;
+		await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+		const { call: callLoopback } = await scenario({
+			extraDependencies: {
+				findPairedPeer: async () => ({
+					persistentKanbanInstanceId: OWNER,
+					displayName: "所属实例",
+					ingressBaseUrl: `http://127.0.0.1:${unusedPort}`,
+					grantId: "grant-1",
+					accessToken: ACCESS_TOKEN,
+					addedAtEpochMs: 1,
+				}),
+			},
+		});
+		const writeResult = await callLoopback("/api/trpc/taskCardAction.updateTaskCardFieldValues?batch=1", {
+			workspaceId: qualified,
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ "0": { taskId: "6fb5e" } }),
+		});
+		expect(writeResult.status).toBe(502);
+		expect(JSON.stringify(writeResult.body)).toContain("结果未确认");
+		expect(JSON.stringify(writeResult.body)).toContain("本机转发端口");
+
+		const readResult = await callLoopback("/api/trpc/workspace.getState", { workspaceId: qualified });
+		expect(readResult.status).toBe(503);
+		expect(JSON.stringify(readResult.body)).toContain("本机转发端口");
+
+		// localhost 双栈解析在 Node 22 下会抛 AggregateError([ECONNREFUSED, ECONNREFUSED])，仍须准确识别本机转发端口未监听。
+		const { call: callLocalhost } = await scenario({
+			extraDependencies: {
+				findPairedPeer: async () => ({
+					persistentKanbanInstanceId: OWNER,
+					displayName: "所属实例",
+					ingressBaseUrl: `http://localhost:${unusedPort}`,
+					grantId: "grant-1",
+					accessToken: ACCESS_TOKEN,
+					addedAtEpochMs: 1,
+				}),
+			},
+		});
+		const localhostResult = await callLocalhost("/api/trpc/workspace.getState", { workspaceId: qualified });
+		expect(localhostResult.status).toBe(503);
+		expect(JSON.stringify(localhostResult.body)).toContain("本机转发端口");
 	});
 	describe("上次读到的看板缓存", () => {
 		function recordingStore() {

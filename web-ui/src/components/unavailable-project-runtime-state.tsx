@@ -24,6 +24,30 @@ interface UnavailableProjectRuntimeStateProps {
 	onRecheck: () => void;
 }
 
+const PEER_FAILURE_REASON_CODE_LABELS: Record<string, string> = {
+	local_tunnel_port_not_listening: "本机转发端口未监听（本地中转隧道未启动或已退出），请启动隧道或切换至备用端点",
+	tunnel_upstream_unreachable: "本机转发端口已监听，但经中转隧道访问远端所属实例不可达或超时",
+	tls_certificate_mismatch: "所属实例的端到端 TLS 证书指纹与已配对记录不匹配，已阻断连接（请核对证书或重新配对）",
+	tls_handshake_failed: "与所属实例的端到端 TLS 握手失败（请核对协议与证书配置）",
+	remote_port_refused: "远端主机可达，但对端入口端口未监听（所属实例可能未运行或未开启入口）",
+	connection_timeout: "连接所属实例超时（离线、休眠或跨洋链路拥塞）",
+	network_or_dns_unreachable: "网络不可达或地址无法解析（请检查本机网络或 Tailscale 状态）",
+};
+
+function describeUnavailablePeerReason(
+	reason: RuntimeProjectUnavailableReason,
+	owningPeerKanbanInstance: NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]>,
+): string {
+	const reasonCode = owningPeerKanbanInstance.reachabilityFailureReasonCode;
+	if (reasonCode && reasonCode in PEER_FAILURE_REASON_CODE_LABELS) {
+		const endpointHint = owningPeerKanbanInstance.activeIngressEndpointBaseUrl
+			? `（当前端点：${owningPeerKanbanInstance.activeIngressEndpointLabel ? `${owningPeerKanbanInstance.activeIngressEndpointLabel} · ` : ""}${owningPeerKanbanInstance.activeIngressEndpointBaseUrl}）`
+			: "";
+		return `${PEER_FAILURE_REASON_CODE_LABELS[reasonCode]}${endpointHint}`;
+	}
+	return UNAVAILABLE_PROJECT_REASON_LABELS[reason];
+}
+
 // 另一个实例上的项目读不到：上方说明原因，下方只读展示本机上次读到的看板。撤权时不展示旧数据（本机已删除缓存）。
 function UnavailablePeerKanbanInstanceProject({
 	project,
@@ -45,7 +69,9 @@ function UnavailablePeerKanbanInstanceProject({
 					<h2 className="text-sm font-semibold text-text-primary">
 						{`「${owningPeerKanbanInstance.displayName}」上的项目「${project.name}」暂时读不到`}
 					</h2>
-					<p className="mt-1 text-sm text-text-secondary">{UNAVAILABLE_PROJECT_REASON_LABELS[reason]}</p>
+					<p className="mt-1 text-sm text-text-secondary">
+						{describeUnavailablePeerReason(reason, owningPeerKanbanInstance)}
+					</p>
 					<p className="mt-1 text-xs text-status-green">
 						{`任务和会话都在所属实例上，不受影响。${formatLastSuccessfulReadTime(owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs)}`}
 					</p>

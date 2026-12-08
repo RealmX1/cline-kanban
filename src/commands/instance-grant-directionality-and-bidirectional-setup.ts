@@ -1,11 +1,13 @@
 import { spawn } from "node:child_process";
-import type {
-	IssuedPeerKanbanInstanceAccessGrantSummary,
-	LocalKanbanInstancePeerAccessOverviewResponse,
-	PairedPeerKanbanInstanceSummary,
-	PeerKanbanInstanceAccessPermissionLevel,
-	PeerKanbanInstanceIngressHandshakeResponse,
-	PeerKanbanInstanceIngressListenerSettings,
+import {
+	type IssuedPeerKanbanInstanceAccessGrantSummary,
+	isPeerKanbanInstanceIngressListenerTlsEnabled,
+	type LocalKanbanInstancePeerAccessOverviewResponse,
+	type PairedPeerKanbanInstanceSummary,
+	type PeerKanbanInstanceAccessPermissionLevel,
+	type PeerKanbanInstanceIngressHandshakeResponse,
+	type PeerKanbanInstanceIngressListenerSettings,
+	peerKanbanInstanceIngressListenerSettingsSchema,
 } from "../core/peer-kanban-instance-access-contract";
 import { normalizePeerKanbanInstanceIngressBaseUrl } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import type { PairedPeerKanbanInstanceCheckResult } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
@@ -325,10 +327,8 @@ function readRemoteOverviewIdentityAndSettings(
 		throw new Error(`远端（${peerSsh}）的 \`kanban instance show\` 响应缺少实例身份或设置字段。`);
 	}
 	const parseListener = (raw: unknown): PeerKanbanInstanceIngressListenerSettings | null => {
-		const candidate = raw as { host?: unknown; port?: unknown } | null | undefined;
-		return candidate && typeof candidate.host === "string" && typeof candidate.port === "number"
-			? { host: candidate.host, port: candidate.port }
-			: null;
+		const parsed = peerKanbanInstanceIngressListenerSettingsSchema.safeParse(raw);
+		return parsed.success ? parsed.data : null;
 	};
 	const ingressListener = parseListener(settings.ingressListener);
 	const hasExplicitActiveListenerField = Object.hasOwn(result.parsedJson, "activeIngressListenerInThisRuntimeProcess");
@@ -466,7 +466,12 @@ function resolveReachableIngressBaseUrl(input: {
 		input.listener.host.includes(":") && !input.listener.host.startsWith("[")
 			? `[${input.listener.host}]`
 			: input.listener.host;
-	return normalizePeerKanbanInstanceIngressBaseUrl(`http://${hostPart}:${input.listener.port}`);
+	const scheme =
+		isPeerKanbanInstanceIngressListenerTlsEnabled(input.activeListener) ||
+		isPeerKanbanInstanceIngressListenerTlsEnabled(input.listener)
+			? "https"
+			: "http";
+	return normalizePeerKanbanInstanceIngressBaseUrl(`${scheme}://${hostPart}:${input.listener.port}`);
 }
 
 function matchPairedPeerByNameOrId(

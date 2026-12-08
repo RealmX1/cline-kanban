@@ -2,25 +2,56 @@ import {
 	decodePeerKanbanInstancePairingCode,
 	encodePeerKanbanInstancePairingCode,
 	type IssuedPeerKanbanInstanceAccessGrantSummary,
+	isPeerKanbanInstanceIngressListenerTlsEnabled,
+	normalizePeerKanbanInstanceTlsCertificateSha256Fingerprint,
+	type PairedPeerKanbanInstanceLiveStatus,
 	type PairedPeerKanbanInstanceSummary,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 	type PeerKanbanInstanceAccessLocalSettings,
 	type PeerKanbanInstanceAccessorPrincipal,
 	type PeerKanbanInstanceAccessPermissionLevel,
+	type PeerKanbanInstanceEndpointSelectionMode,
+	type PeerKanbanInstanceIngressEndpointEntry,
+	type PeerKanbanInstanceIngressEndpointKind,
 	type PeerKanbanInstanceIngressHandshakeRequest,
 	type PeerKanbanInstanceIngressHandshakeResponse,
+	type PeerKanbanInstanceReachabilityFailureReasonCode,
+	type PeerKanbanInstanceTransportSecurityMode,
 	type PersistentKanbanInstanceIdentity,
+	type UpdatePairedPeerKanbanInstanceEndpointsRequest,
 } from "../core/peer-kanban-instance-access-contract";
 import {
 	bindPeerKanbanInstanceAccessGrantToAccessorInstance,
 	issuePeerKanbanInstanceAccessGrant,
 } from "./issued-peer-kanban-instance-access-grant-store";
 import {
+	buildOutboundEndpointFromPairedPeerRecord,
+	defaultLabelForPeerKanbanInstanceIngressEndpointKind,
+	inferPeerKanbanInstanceIngressEndpointKind,
+	listPairedPeerKanbanInstanceRecordsWithAccessToken,
+	mutatePairedPeerKanbanInstanceRecord,
 	normalizePeerKanbanInstanceIngressBaseUrl,
+	normalizePeerKanbanInstanceIngressEndpointId,
+	normalizePeerKanbanInstanceIngressEndpoints,
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
+	resolveEffectiveEndpointOfPairedPeerRecord,
 	resolvePairedPeerKanbanInstanceByNameOrId,
+	summarizePairedPeerRecord,
 	upsertPairedPeerKanbanInstance,
 } from "./paired-peer-kanban-instance-store";
+import {
+	bumpPeerKanbanInstanceConfigurationGeneration,
+	clearRuntimePeerKanbanInstanceTracking,
+	disconnectLivePeerTerminalForwardingsForPeer,
+	getRuntimeActiveIngressEndpointIdForPeer,
+	getRuntimePeerKanbanInstanceLiveObservation,
+	notifyPairedPeerConfigurationChanged,
+	setRuntimeActiveIngressEndpointIdForPeer,
+} from "./peer-kanban-instance-active-endpoint-registry";
+import {
+	getActivePeerKanbanInstanceIngressTlsCertificateSha256Fingerprint,
+	reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings,
+} from "./peer-kanban-instance-ingress-listener-status";
 import {
 	classifyPeerKanbanInstanceIngressRequestFailure,
 	createPeerKanbanInstanceIngressTrpcClient,
@@ -29,6 +60,11 @@ import {
 	type PeerKanbanInstanceIngressEndpoint,
 	type PeerKanbanInstanceIngressRequestFailureKind,
 } from "./peer-kanban-instance-ingress-outbound-client";
+import {
+	loadConfiguredPeerIngressTlsMaterial,
+	rotateSelfSignedPeerIngressTlsMaterial,
+} from "./peer-kanban-instance-ingress-tls-certificate";
+import { resolvePeerKanbanInstanceTransportSecurityMode } from "./peer-kanban-instance-ingress-tls-transport";
 import {
 	readOrCreatePersistentKanbanInstanceIdentity,
 	readPeerKanbanInstanceAccessLocalSettings,
@@ -42,14 +78,65 @@ export interface LocalKanbanInstancePeerAccessOverview {
 	settings: PeerKanbanInstanceAccessLocalSettings;
 	peerProtocolVersion: number;
 	kanbanRuntimeCodeVersion: string;
+	activeIngressTlsCertificateSha256Fingerprint: string | null;
+	configuredIngressTlsCertificateSha256Fingerprint: string | null;
+}
+
+async function resolveConfiguredIngressTlsCertificateSha256FingerprintStrict(
+	identity: PersistentKanbanInstanceIdentity,
+	settings: PeerKanbanInstanceAccessLocalSettings,
+): Promise<string | null> {
+	if (!settings.ingressListener || !isPeerKanbanInstanceIngressListenerTlsEnabled(settings.ingressListener)) {
+		return null;
+	}
+	const material = await loadConfiguredPeerIngressTlsMaterial(
+		settings.ingressListener.tls,
+		identity.persistentKanbanInstanceId,
+	);
+	if (!material) {
+		throw new Error("对端入口已启用 TLS，但未能加载有效的证书材料。");
+	}
+	return material.sha256Fingerprint;
+}
+
+async function resolveConfiguredIngressTlsCertificateSha256FingerprintBestEffort(
+	identity: PersistentKanbanInstanceIdentity,
+	settings: PeerKanbanInstanceAccessLocalSettings,
+): Promise<string | null> {
+	try {
+		return await resolveConfiguredIngressTlsCertificateSha256FingerprintStrict(identity, settings);
+	} catch {
+		return null;
+	}
 }
 
 export async function describeLocalKanbanInstanceForPeerAccess(): Promise<LocalKanbanInstancePeerAccessOverview> {
+	const [identity, settings] = await Promise.all([
+		readOrCreatePersistentKanbanInstanceIdentity(),
+		readPeerKanbanInstanceAccessLocalSettings(),
+	]);
+	const configuredIngressTlsCertificateSha256Fingerprint =
+		await resolveConfiguredIngressTlsCertificateSha256FingerprintBestEffort(identity, settings);
 	return {
-		identity: await readOrCreatePersistentKanbanInstanceIdentity(),
-		settings: await readPeerKanbanInstanceAccessLocalSettings(),
+		identity,
+		settings,
 		peerProtocolVersion: PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 		kanbanRuntimeCodeVersion: KANBAN_RUNTIME_CODE_VERSION_FOR_PEER_INSTANCE_ACCESS,
+		activeIngressTlsCertificateSha256Fingerprint: getActivePeerKanbanInstanceIngressTlsCertificateSha256Fingerprint(),
+		configuredIngressTlsCertificateSha256Fingerprint,
+	};
+}
+
+export async function rotateLocalSelfSignedPeerIngressTlsCertificate(): Promise<{
+	sha256Fingerprint: string;
+	overview: LocalKanbanInstancePeerAccessOverview;
+}> {
+	const identity = await readOrCreatePersistentKanbanInstanceIdentity();
+	const rotated = await rotateSelfSignedPeerIngressTlsMaterial(identity.persistentKanbanInstanceId);
+	await reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings();
+	return {
+		sha256Fingerprint: rotated.sha256Fingerprint,
+		overview: await describeLocalKanbanInstanceForPeerAccess(),
 	};
 }
 
@@ -57,7 +144,12 @@ export async function issuePeerKanbanInstanceAccessGrantWithPairingCode(input: {
 	accessorDisplayName: string;
 	permissionLevel: PeerKanbanInstanceAccessPermissionLevel;
 }): Promise<{ grant: IssuedPeerKanbanInstanceAccessGrantSummary; pairingCode: string }> {
-	const identity = await readOrCreatePersistentKanbanInstanceIdentity();
+	const [identity, settings] = await Promise.all([
+		readOrCreatePersistentKanbanInstanceIdentity(),
+		readPeerKanbanInstanceAccessLocalSettings(),
+	]);
+	// 已配置 TLS 时 fail-closed：证书文件缺失、过期或密钥不匹配必须拒绝签出，绝不静默签发无指纹配对码。
+	const tlsFingerprint = await resolveConfiguredIngressTlsCertificateSha256FingerprintStrict(identity, settings);
 	const { grant, accessToken } = await issuePeerKanbanInstanceAccessGrant(input);
 	return {
 		grant,
@@ -67,6 +159,7 @@ export async function issuePeerKanbanInstanceAccessGrantWithPairingCode(input: {
 			owningDisplayName: identity.displayName,
 			grantId: grant.grantId,
 			accessToken,
+			...(tlsFingerprint ? { tlsCertificateSha256Fingerprint: tlsFingerprint } : {}),
 		}),
 	};
 }
@@ -108,7 +201,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 	};
 }
 
-// ── 来访实例侧：发起握手、配对、探测 ─────────────────────────────────────────────
+// ── 来访实例侧：发起握手、配对、探测、多端点热切换 ───────────────────────────────────
 
 export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 	endpoint: PeerKanbanInstanceIngressEndpoint,
@@ -135,9 +228,58 @@ export function resolvePeerKanbanInstanceCompatibility(
 		: "protocol_version_mismatch";
 }
 
+function assertEndpointsRespectTlsPinning(
+	endpoints: readonly PeerKanbanInstanceIngressEndpointEntry[],
+	tlsCertificateSha256Fingerprint: string | null,
+): void {
+	if (!tlsCertificateSha256Fingerprint) return;
+	const insecureEndpoint = endpoints.find((entry) => new URL(entry.baseUrl).protocol !== "https:");
+	if (insecureEndpoint) {
+		throw new Error(
+			`该对端已固定端到端 TLS 证书指纹，端点「${insecureEndpoint.label}」（${insecureEndpoint.baseUrl}）必须使用 https:// 地址（或显式传入 --allow-insecure-http-downgrade 解除指纹固定）。`,
+		);
+	}
+}
+
+function resolveAndValidateTlsFingerprintForEndpointUpdate(input: {
+	existingFingerprint: string | null;
+	requestedFingerprint: string | null | undefined;
+	nextEndpoints: readonly PeerKanbanInstanceIngressEndpointEntry[];
+	allowInsecureHttpDowngrade: boolean;
+}): string | null {
+	let nextFingerprint =
+		input.requestedFingerprint === undefined
+			? input.existingFingerprint
+			: input.requestedFingerprint === null
+				? null
+				: normalizePeerKanbanInstanceTlsCertificateSha256Fingerprint(input.requestedFingerprint);
+
+	const hasPlaintextHttpEndpoint = input.nextEndpoints.some((entry) => new URL(entry.baseUrl).protocol !== "https:");
+	const clearingExistingPin = input.existingFingerprint !== null && nextFingerprint === null;
+
+	// 原有记录已固定指纹时，无论是直接传 null 清空指纹还是混入 http:// 明文端点，
+	// 都必须显式传 allowInsecureHttpDowngrade: true，防止绕过降级授权或被并发旧编辑覆盖。
+	if (clearingExistingPin && !input.allowInsecureHttpDowngrade) {
+		throw new Error(
+			"该对端已固定端到端 TLS 证书指纹；解除指纹固定必须显式提供 allowInsecureHttpDowngrade（--allow-insecure-http-downgrade）。",
+		);
+	}
+	if (hasPlaintextHttpEndpoint && (input.existingFingerprint !== null || nextFingerprint !== null)) {
+		if (!input.allowInsecureHttpDowngrade) {
+			assertEndpointsRespectTlsPinning(input.nextEndpoints, nextFingerprint ?? input.existingFingerprint);
+		}
+		nextFingerprint = null;
+	}
+	return nextFingerprint;
+}
+
 export async function pairWithOwningKanbanInstanceUsingPairingCode(input: {
 	ingressBaseUrl: string;
 	pairingCode: string;
+	endpointId?: string;
+	endpointLabel?: string;
+	endpointKind?: PeerKanbanInstanceIngressEndpointKind;
+	tlsCertificateSha256Fingerprint?: string | null;
 }): Promise<{ peer: PairedPeerKanbanInstanceSummary; handshake: PeerKanbanInstanceIngressHandshakeResponse }> {
 	const ingressBaseUrl = normalizePeerKanbanInstanceIngressBaseUrl(input.ingressBaseUrl);
 	const pairing = decodePeerKanbanInstancePairingCode(input.pairingCode);
@@ -146,9 +288,34 @@ export async function pairWithOwningKanbanInstanceUsingPairingCode(input: {
 	if (pairing.owningPersistentKanbanInstanceId === local.persistentKanbanInstanceId) {
 		throw new Error("这个配对码是本实例自己签发的，不能和自己配对。");
 	}
+	const explicitFingerprint =
+		typeof input.tlsCertificateSha256Fingerprint === "string"
+			? normalizePeerKanbanInstanceTlsCertificateSha256Fingerprint(input.tlsCertificateSha256Fingerprint)
+			: null;
+	const pairingFingerprint = pairing.tlsCertificateSha256Fingerprint ?? null;
+	if (explicitFingerprint && pairingFingerprint && explicitFingerprint !== pairingFingerprint) {
+		throw new Error("显式传入的 TLS 证书指纹与配对码中携带的所属实例指纹不一致，已拒绝配对。");
+	}
+	const tlsCertificateSha256Fingerprint = pairingFingerprint ?? explicitFingerprint;
+	const inferredKind = input.endpointKind ?? inferPeerKanbanInstanceIngressEndpointKind(ingressBaseUrl);
+	const initialEndpoint: PeerKanbanInstanceIngressEndpointEntry = {
+		id: input.endpointId?.trim() || "primary",
+		label: input.endpointLabel?.trim() || defaultLabelForPeerKanbanInstanceIngressEndpointKind(inferredKind),
+		baseUrl: ingressBaseUrl,
+		kind: inferredKind,
+	};
+	const normalizedEndpoints = normalizePeerKanbanInstanceIngressEndpoints([initialEndpoint]);
+	const [primaryEndpoint] = normalizedEndpoints;
+	if (!primaryEndpoint) {
+		throw new Error("无法归一化初始对端入口端点。");
+	}
+	assertEndpointsRespectTlsPinning(normalizedEndpoints, tlsCertificateSha256Fingerprint);
+
 	const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor({
 		ingressBaseUrl,
 		accessToken: pairing.accessToken,
+		tlsCertificateSha256Fingerprint,
+		endpointId: primaryEndpoint.id,
 	});
 	// 地址指错（连到了别的实例的入口）时令牌本就无效；这里再核一遍身份，防止入口被转发到非预期实例。
 	if (handshake.owningPersistentKanbanInstanceId !== pairing.owningPersistentKanbanInstanceId) {
@@ -160,10 +327,20 @@ export async function pairWithOwningKanbanInstanceUsingPairingCode(input: {
 		persistentKanbanInstanceId: handshake.owningPersistentKanbanInstanceId,
 		displayName: handshake.owningDisplayName,
 		ingressBaseUrl,
+		ingressEndpoints: normalizedEndpoints,
+		activeIngressEndpointId: primaryEndpoint.id,
+		endpointSelectionMode: "auto_failover",
+		tlsCertificateSha256Fingerprint,
 		grantId: handshake.grantId,
 		accessToken: pairing.accessToken,
 		addedAtEpochMs: Date.now(),
 	});
+	clearRuntimePeerKanbanInstanceTracking(peer.persistentKanbanInstanceId);
+	disconnectLivePeerTerminalForwardingsForPeer(
+		peer.persistentKanbanInstanceId,
+		"对端已重新配对，正在按新配置重连终端。",
+	);
+	await notifyPairedPeerConfigurationChanged(peer.persistentKanbanInstanceId);
 	return { peer, handshake };
 }
 
@@ -173,18 +350,41 @@ export type PairedPeerKanbanInstanceCheckResult =
 			handshake: PeerKanbanInstanceIngressHandshakeResponse;
 			compatibility: PeerKanbanInstanceCompatibility;
 			kanbanRuntimeCodeVersionMatchesLocal: boolean;
+			activeEndpointId?: string | null;
+			activeBaseUrl?: string;
+			roundTripLatencyMs?: number;
+			transportSecurityMode?: PeerKanbanInstanceTransportSecurityMode;
 	  }
-	| { reachable: false; failureKind: PeerKanbanInstanceIngressRequestFailureKind; message: string };
+	| {
+			reachable: false;
+			failureKind: PeerKanbanInstanceIngressRequestFailureKind;
+			failureReasonCode?: PeerKanbanInstanceReachabilityFailureReasonCode;
+			testedEndpointId?: string | null;
+			testedBaseUrl?: string;
+			message: string;
+	  };
 
 export async function checkPairedPeerKanbanInstanceRecord(
 	record: PairedPeerKanbanInstanceRecordWithAccessToken,
+	options: {
+		explicitEndpoint?: PeerKanbanInstanceIngressEndpointEntry;
+		requestTimeoutMs?: number;
+	} = {},
 ): Promise<PairedPeerKanbanInstanceCheckResult> {
+	const outbound = buildOutboundEndpointFromPairedPeerRecord(record, options.explicitEndpoint);
+	const startedAt = Date.now();
 	try {
-		const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor(record);
+		const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor(outbound, {
+			requestTimeoutMs: options.requestTimeoutMs,
+		});
+		const roundTripLatencyMs = Math.max(0, Date.now() - startedAt);
 		if (handshake.owningPersistentKanbanInstanceId !== record.persistentKanbanInstanceId) {
 			return {
 				reachable: false,
 				failureKind: "peer_reported_error",
+				failureReasonCode: "peer_ingress_rejected",
+				testedEndpointId: outbound.endpointId,
+				testedBaseUrl: outbound.ingressBaseUrl,
 				message: "入口地址现在应答的是另一个实例；请核对地址或重新配对。",
 			};
 		}
@@ -194,10 +394,26 @@ export async function checkPairedPeerKanbanInstanceRecord(
 			compatibility: resolvePeerKanbanInstanceCompatibility(handshake),
 			kanbanRuntimeCodeVersionMatchesLocal:
 				handshake.owningKanbanRuntimeCodeVersion === KANBAN_RUNTIME_CODE_VERSION_FOR_PEER_INSTANCE_ACCESS,
+			activeEndpointId: outbound.endpointId,
+			activeBaseUrl: outbound.ingressBaseUrl,
+			roundTripLatencyMs,
+			transportSecurityMode: resolvePeerKanbanInstanceTransportSecurityMode(
+				outbound.ingressBaseUrl,
+				outbound.tlsCertificateSha256Fingerprint,
+			),
 		};
 	} catch (error) {
-		const failure = classifyPeerKanbanInstanceIngressRequestFailure(error);
-		return { reachable: false, failureKind: failure.kind, message: failure.message };
+		const failure = classifyPeerKanbanInstanceIngressRequestFailure(error, {
+			ingressBaseUrl: outbound.ingressBaseUrl,
+		});
+		return {
+			reachable: false,
+			failureKind: failure.kind,
+			failureReasonCode: failure.reasonCode,
+			testedEndpointId: outbound.endpointId,
+			testedBaseUrl: outbound.ingressBaseUrl,
+			message: failure.message,
+		};
 	}
 }
 
@@ -206,6 +422,177 @@ export async function checkPairedPeerKanbanInstanceByNameOrId(nameOrId: string):
 	check: PairedPeerKanbanInstanceCheckResult;
 }> {
 	const record = await resolvePairedPeerKanbanInstanceByNameOrId(nameOrId);
-	const { accessToken: _accessToken, ...peer } = record;
-	return { peer, check: await checkPairedPeerKanbanInstanceRecord(record) };
+	return { peer: summarizePairedPeerRecord(record), check: await checkPairedPeerKanbanInstanceRecord(record) };
+}
+
+export async function probePairedPeerKanbanInstanceEndpointsByNameOrId(nameOrId: string): Promise<{
+	peer: PairedPeerKanbanInstanceSummary;
+	probes: Array<{
+		endpoint: PeerKanbanInstanceIngressEndpointEntry;
+		isActive: boolean;
+		check: PairedPeerKanbanInstanceCheckResult;
+	}>;
+}> {
+	const record = await resolvePairedPeerKanbanInstanceByNameOrId(nameOrId);
+	const effective = resolveEffectiveEndpointOfPairedPeerRecord(record);
+	const probes = await Promise.all(
+		record.ingressEndpoints.map(async (endpoint) => ({
+			endpoint,
+			isActive: endpoint.id === effective.id,
+			check: await checkPairedPeerKanbanInstanceRecord(record, { explicitEndpoint: endpoint }),
+		})),
+	);
+	return { peer: summarizePairedPeerRecord(record), probes };
+}
+
+// 免重配对更新已配对实例的候选端点、活跃端点、切换模式或固定 TLS 指纹；保留既有 grant 令牌与离线看板缓存。
+export async function updatePairedPeerKanbanInstanceEndpoints(
+	input: UpdatePairedPeerKanbanInstanceEndpointsRequest,
+): Promise<{
+	peer: PairedPeerKanbanInstanceSummary;
+	handshake: PeerKanbanInstanceIngressHandshakeResponse | null;
+}> {
+	const existing = await resolvePairedPeerKanbanInstanceByNameOrId(input.instance);
+	const previousRuntimeActiveId = getRuntimeActiveIngressEndpointIdForPeer(existing.persistentKanbanInstanceId);
+	const previousEffectiveEndpoint = resolveEffectiveEndpointOfPairedPeerRecord(existing);
+	const nextEndpoints = input.ingressEndpoints
+		? normalizePeerKanbanInstanceIngressEndpoints(input.ingressEndpoints)
+		: existing.ingressEndpoints;
+	const normalizedRequestedActiveId =
+		input.activeIngressEndpointId !== undefined
+			? normalizePeerKanbanInstanceIngressEndpointId(input.activeIngressEndpointId)
+			: undefined;
+	const requestedActiveId = normalizedRequestedActiveId ?? existing.activeIngressEndpointId;
+	const nextActiveEndpoint =
+		nextEndpoints.find((entry) => entry.id === requestedActiveId) ??
+		(normalizedRequestedActiveId !== undefined ? null : (nextEndpoints[0] ?? null));
+	if (!nextActiveEndpoint) {
+		throw new Error(`目标活跃端点 ID「${requestedActiveId}」不在候选端点列表中。`);
+	}
+	const nextSelectionMode: PeerKanbanInstanceEndpointSelectionMode =
+		input.endpointSelectionMode ?? existing.endpointSelectionMode;
+	const allowInsecureHttpDowngrade = input.allowInsecureHttpDowngrade === true;
+
+	const nextTlsFingerprint = resolveAndValidateTlsFingerprintForEndpointUpdate({
+		existingFingerprint: existing.tlsCertificateSha256Fingerprint,
+		requestedFingerprint: input.tlsCertificateSha256Fingerprint,
+		nextEndpoints,
+		allowInsecureHttpDowngrade,
+	});
+
+	let verifiedHandshake: PeerKanbanInstanceIngressHandshakeResponse | null = null;
+	if (!input.skipHandshakeVerification) {
+		// 若本次新增或修改了候选端点 URL（例如 `endpoints add` 或 `set-url`），直接核验新增/变更的端点，
+		// 既避免坏的备用地址静默落盘，也避免主端点离线时无法添加可用的应急备用端点；
+		// 否则（如 `endpoints use` 切活跃端点或仅改 TLS 指纹）核验新的目标活跃端点。
+		const existingUrls = new Set(existing.ingressEndpoints.map((entry) => entry.baseUrl));
+		const newlyAddedOrChangedEndpoints = nextEndpoints.filter((entry) => !existingUrls.has(entry.baseUrl));
+		const endpointsToVerify =
+			newlyAddedOrChangedEndpoints.length > 0 ? newlyAddedOrChangedEndpoints : [nextActiveEndpoint];
+
+		for (const candidate of endpointsToVerify) {
+			// 注意：此处刻意不传 persistentKanbanInstanceId，防止管理员误填另一台实例的地址收到 401 时
+			// 触发 notePeerKanbanInstanceAccessTokenRejected 误删本机为原所属实例保存的离线看板缓存。
+			const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor({
+				ingressBaseUrl: candidate.baseUrl,
+				accessToken: existing.accessToken,
+				tlsCertificateSha256Fingerprint: nextTlsFingerprint,
+				endpointId: candidate.id,
+			});
+			if (handshake.owningPersistentKanbanInstanceId !== existing.persistentKanbanInstanceId) {
+				throw new Error(
+					`目标端点「${candidate.label}」（${candidate.baseUrl}）应答的实例是「${handshake.owningDisplayName}」，与已配对的「${existing.displayName}」不一致，已拒绝修改。`,
+				);
+			}
+			verifiedHandshake = handshake;
+		}
+	}
+
+	const updated = await mutatePairedPeerKanbanInstanceRecord(existing.persistentKanbanInstanceId, (current) => {
+		// 文件锁内二次核验降级策略：防止并发开启 TLS pin 的操作被先前启动的旧明文编辑静默覆写。
+		const verifiedFingerprintUnderLock = resolveAndValidateTlsFingerprintForEndpointUpdate({
+			existingFingerprint: current.tlsCertificateSha256Fingerprint,
+			requestedFingerprint:
+				input.tlsCertificateSha256Fingerprint === undefined
+					? current.tlsCertificateSha256Fingerprint
+					: input.tlsCertificateSha256Fingerprint,
+			nextEndpoints,
+			allowInsecureHttpDowngrade,
+		});
+		return {
+			...current,
+			displayName: verifiedHandshake?.owningDisplayName ?? current.displayName,
+			ingressBaseUrl: nextActiveEndpoint.baseUrl,
+			ingressEndpoints: nextEndpoints,
+			activeIngressEndpointId: nextActiveEndpoint.id,
+			endpointSelectionMode: nextSelectionMode,
+			tlsCertificateSha256Fingerprint: verifiedFingerprintUnderLock,
+		};
+	});
+
+	// 推进配置代次让迟到自动探测作废；仅当用户显式切换活跃端点/模式、改动 TLS 指纹，或当前运行态 failover 端点
+	// 被删改时才清除运行态覆盖——单纯编辑未使用的第三候选端点时保留已恢复的运行态路由，不把流量切回故障主端点。
+	bumpPeerKanbanInstanceConfigurationGeneration(updated.persistentKanbanInstanceId);
+	const previousRuntimeEndpointStillIntact =
+		previousRuntimeActiveId !== null &&
+		updated.ingressEndpoints.some(
+			(entry) => entry.id === previousRuntimeActiveId && entry.baseUrl === previousEffectiveEndpoint.baseUrl,
+		);
+	const shouldPreserveRuntimeActiveOverride =
+		previousRuntimeEndpointStillIntact &&
+		input.activeIngressEndpointId === undefined &&
+		updated.endpointSelectionMode === "auto_failover" &&
+		existing.tlsCertificateSha256Fingerprint === updated.tlsCertificateSha256Fingerprint;
+	if (!shouldPreserveRuntimeActiveOverride) {
+		setRuntimeActiveIngressEndpointIdForPeer(updated.persistentKanbanInstanceId, null);
+	}
+
+	const nextEffectiveEndpoint = resolveEffectiveEndpointOfPairedPeerRecord(updated);
+	const effectiveEndpointOrTlsChanged =
+		previousEffectiveEndpoint.baseUrl !== nextEffectiveEndpoint.baseUrl ||
+		existing.tlsCertificateSha256Fingerprint !== updated.tlsCertificateSha256Fingerprint;
+	if (effectiveEndpointOrTlsChanged) {
+		disconnectLivePeerTerminalForwardingsForPeer(
+			updated.persistentKanbanInstanceId,
+			"对端入口端点或 TLS 配置已切换，正在按新配置重连终端。",
+		);
+	}
+	await notifyPairedPeerConfigurationChanged(updated.persistentKanbanInstanceId);
+	return { peer: summarizePairedPeerRecord(updated), handshake: verifiedHandshake };
+}
+
+export async function listPairedPeerKanbanInstancesWithLiveStatus(): Promise<PairedPeerKanbanInstanceLiveStatus[]> {
+	const records = await listPairedPeerKanbanInstanceRecordsWithAccessToken();
+	return records.map((record) => {
+		const summary = summarizePairedPeerRecord(record);
+		const live = getRuntimePeerKanbanInstanceLiveObservation(record.persistentKanbanInstanceId);
+		const effectiveEndpoint = resolveEffectiveEndpointOfPairedPeerRecord(record);
+		const liveMatchedEndpoint = live?.activeEndpointId
+			? record.ingressEndpoints.find((entry) => entry.id === live.activeEndpointId)
+			: undefined;
+		const resolvedEndpoint = liveMatchedEndpoint ?? effectiveEndpoint;
+		const resolvedBaseUrl = liveMatchedEndpoint
+			? (live?.activeEndpointBaseUrl ?? liveMatchedEndpoint.baseUrl)
+			: effectiveEndpoint.baseUrl;
+		return {
+			peer: summary,
+			reachabilityStatus: live?.reachabilityStatus ?? "unknown",
+			reachabilityFailureReasonCode: live?.reachabilityFailureReasonCode ?? null,
+			reachabilityMessage: live?.reachabilityMessage ?? null,
+			lastSuccessfulReadAtEpochMs: live?.lastSuccessfulReadAtEpochMs ?? null,
+			activeIngressEndpointId: resolvedEndpoint.id,
+			activeIngressEndpointLabel: resolvedEndpoint.label,
+			activeIngressEndpointBaseUrl: resolvedBaseUrl,
+			transportSecurityMode: resolvePeerKanbanInstanceTransportSecurityMode(
+				resolvedBaseUrl,
+				record.tlsCertificateSha256Fingerprint,
+			),
+			activeStateTransport: live?.activeStateTransport ?? "disconnected",
+			grantedPermissionLevel: live?.grantedPermissionLevel ?? null,
+			acceptsNewTasksFromPeerInstances: live?.acceptsNewTasksFromPeerInstances ?? null,
+			releasesTasksToPeerInstances: live?.releasesTasksToPeerInstances ?? null,
+			peerProtocolVersionCompatible: live?.peerProtocolVersionCompatible ?? null,
+			lastObservedRoundTripLatencyMs: live?.lastObservedRoundTripLatencyMs ?? null,
+		};
+	});
 }

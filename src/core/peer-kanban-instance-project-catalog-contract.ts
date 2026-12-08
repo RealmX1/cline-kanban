@@ -3,15 +3,26 @@ import { runtimeProjectSummarySchema } from "./api-contract";
 import {
 	pairedPeerKanbanInstanceSummarySchema,
 	peerKanbanInstanceAccessPermissionLevelSchema,
+	peerKanbanInstanceReachabilityFailureReasonCodeSchema,
+	peerKanbanInstanceTransportSecurityModeSchema,
 } from "./peer-kanban-instance-access-contract";
 
 // 聚合方看到的「某个已配对实例上有哪些项目」。项目 ID 一律是带实例限定的 ID。
 // 对端离线或拒绝访问时不报错：给出原因，并附上上次成功读取的结果与读取时间，由界面和 CLI 标成旧数据。
 
 export const peerKanbanInstanceReachabilitySchema = z.discriminatedUnion("status", [
-	z.object({ status: z.literal("reachable") }),
+	z.object({
+		status: z.literal("reachable"),
+		activeEndpointId: z.string().nullable().optional(),
+		activeBaseUrl: z.string().optional(),
+		roundTripLatencyMs: z.number().nonnegative().optional(),
+		transportSecurityMode: peerKanbanInstanceTransportSecurityModeSchema.optional(),
+	}),
 	z.object({
 		status: z.enum(["unreachable", "access_denied", "peer_reported_error"]),
+		failureReasonCode: peerKanbanInstanceReachabilityFailureReasonCodeSchema.optional(),
+		testedEndpointId: z.string().nullable().optional(),
+		testedBaseUrl: z.string().optional(),
 		message: z.string(),
 	}),
 ]);
