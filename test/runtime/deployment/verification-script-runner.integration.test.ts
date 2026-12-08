@@ -1,21 +1,52 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ensureVerificationAssetsDir } from "../../../src/deployment/verification-assets";
 import { runVerificationScript } from "../../../src/deployment/verification-script-runner";
+import { prepareDarwinProcessOriginalParentGenerationProbe } from "../../../src/task-command-execution/darwin-process-original-parent-generation-probe";
 import { createTempDir } from "../../utilities/temp-dir";
 import { cleanupIsolatedVerificationExecutionAttempts } from "./verification-execution-isolated-runtime-fixture";
 
 describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
+	let precompiledProbeSandbox: ReturnType<typeof createTempDir> | null = null;
+	let precompiledProbeDirectoryPath: string | null = null;
 	let sandbox: ReturnType<typeof createTempDir>;
 	let previousHome: string | undefined;
 	let previousUserProfile: string | undefined;
 
-	beforeEach(() => {
+	beforeAll(async () => {
+		if (process.platform !== "darwin") return;
+		precompiledProbeSandbox = createTempDir("kanban-verification-probe-cache-");
+		const savedHome = process.env.HOME;
+		const savedUserProfile = process.env.USERPROFILE;
+		process.env.HOME = precompiledProbeSandbox.path;
+		process.env.USERPROFILE = precompiledProbeSandbox.path;
+		try {
+			const probePath =
+				(await prepareDarwinProcessOriginalParentGenerationProbe()) ??
+				(await prepareDarwinProcessOriginalParentGenerationProbe());
+			if (probePath) {
+				precompiledProbeDirectoryPath = dirname(dirname(probePath));
+			}
+		} finally {
+			if (savedHome === undefined) delete process.env.HOME;
+			else process.env.HOME = savedHome;
+			if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+			else process.env.USERPROFILE = savedUserProfile;
+		}
+	}, 45_000);
+
+	afterAll(() => {
+		precompiledProbeSandbox?.cleanup();
+		precompiledProbeSandbox = null;
+		precompiledProbeDirectoryPath = null;
+	});
+
+	beforeEach(async () => {
 		sandbox = createTempDir("kanban-verification-runner-");
 		previousHome = process.env.HOME;
 		previousUserProfile = process.env.USERPROFILE;
@@ -23,6 +54,12 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 		process.env.USERPROFILE = sandbox.path;
 		vi.stubEnv("CODEX_HOME", join(sandbox.path, "codex"));
 		vi.stubEnv("CODEX_SQLITE_HOME", join(sandbox.path, "codex-sqlite"));
+		// 复用 beforeAll 预编译好的 macOS 原生探针二进制，避免 10 个用例反复触发 /usr/bin/cc 冷编译。
+		if (precompiledProbeDirectoryPath && existsSync(precompiledProbeDirectoryPath)) {
+			const targetProbesRoot = join(sandbox.path, ".cline", "kanban", "darwin-owned-process-native-probes");
+			mkdirSync(dirname(targetProbesRoot), { recursive: true });
+			cpSync(precompiledProbeDirectoryPath, targetProbesRoot, { recursive: true });
+		}
 	});
 
 	afterEach(async () => {
@@ -55,7 +92,7 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 
 		const outcome = await runVerificationScript({
 			verificationId,
-			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 10000 },
+			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
 			startedAtIso: FIXED_START,
 			finishedAtIsoProvider: () => FIXED_FINISH,
 		});
@@ -73,7 +110,7 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 
 		const outcome = await runVerificationScript({
 			verificationId,
-			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 10000 },
+			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
 			startedAtIso: FIXED_START,
 			finishedAtIsoProvider: () => FIXED_FINISH,
 		});
@@ -175,7 +212,7 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 
 		const outcome = await runVerificationScript({
 			verificationId,
-			script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 10000 },
+			script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 30_000 },
 			startedAtIso: FIXED_START,
 			finishedAtIsoProvider: () => FIXED_FINISH,
 		});
@@ -233,7 +270,7 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 
 		const outcome = await runVerificationScript({
 			verificationId,
-			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 10000 },
+			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
 			startedAtIso: FIXED_START,
 			finishedAtIsoProvider: () => FIXED_FINISH,
 		});
@@ -254,7 +291,7 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 
 		const outcome = await runVerificationScript({
 			verificationId,
-			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 20000 },
+			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 30_000 },
 			startedAtIso: FIXED_START,
 			finishedAtIsoProvider: () => FIXED_FINISH,
 		});
