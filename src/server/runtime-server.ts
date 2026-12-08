@@ -615,7 +615,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		inspectNativeTurnExecutionBeforeReviewReclamation: async (workspaceId, taskId) =>
 			(await deps.workspaceRegistry
 				.getTerminalManagerForWorkspace(workspaceId)
-				?.inspectCodexNativeTurnBeforeReviewSessionReclamation(taskId)) ?? "allow_reclamation",
+				?.inspectNativeExecutionBeforeReviewSessionReclamation(taskId)) ?? "allow_reclamation",
+		isSessionStillEligibleForScheduledReclamationSynchronously: (workspaceId, record) =>
+			deps.workspaceRegistry
+				.getTerminalManagerForWorkspace(workspaceId)
+				?.isSessionStillEligibleForScheduledReclamationSynchronously(record) ?? true,
 		reclaimAgentSession: createTransportAwareAgentSessionReclamationExecutor({
 			getTerminalManager: (workspaceId) => deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId),
 			getAcpTaskSessionService: (workspaceId) => acpTaskSessionServiceByWorkspaceId.get(workspaceId) ?? null,

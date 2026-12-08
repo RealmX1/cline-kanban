@@ -1160,7 +1160,12 @@ export function hasReclaimableAgentSessionRuntime(facets: SessionFacets): boolea
 //   - incarnation 没变但 turnSequence 变了 ⇒ 同一活体内用户又发了一句、agent 已经继续跑过。
 // 任一不匹配即返回 false，调用方必须放弃回收并把记录置 superseded。
 export function isReclamationDeadlineStillCurrentForSession(
-	deadline: { runtimeSessionIncarnationId: string; agentResponseGenerationTurnSequence: number },
+	deadline: {
+		runtimeSessionIncarnationId: string;
+		agentResponseGenerationTurnSequence: number;
+		retentionAnchorKind?: string;
+		retentionAnchorAt?: number;
+	},
 	summary: RuntimeTaskSessionSummary | null | undefined,
 ): boolean {
 	if (summary == null) {
@@ -1169,7 +1174,28 @@ export function isReclamationDeadlineStillCurrentForSession(
 	if (summary.runtimeSessionIncarnationId !== deadline.runtimeSessionIncarnationId) {
 		return false;
 	}
-	return (summary.agentResponseGenerationTurnSequence ?? 0) === deadline.agentResponseGenerationTurnSequence;
+	if ((summary.agentResponseGenerationTurnSequence ?? 0) !== deadline.agentResponseGenerationTurnSequence) {
+		return false;
+	}
+	// 同代同回合下若待命起点已向后重锚（例如 Antigravity 用户回合内携带的原生后台任务结束，
+	// 重新起算完整 1 小时宽限），旧锚点记录不再代表当前有效期限——在线回收与热交接孤儿期限共同失效之。
+	if (
+		deadline.retentionAnchorKind === "agent_response_generation_stopped" &&
+		typeof deadline.retentionAnchorAt === "number"
+	) {
+		const currentIdleRetentionStarted =
+			summary.currentAgentProcessUserTurnIdleRetentionStarted !== undefined
+				? summary.currentAgentProcessUserTurnIdleRetentionStarted
+				: (summary.agentResponseGenerationStopped ?? null);
+		if (
+			currentIdleRetentionStarted &&
+			currentIdleRetentionStarted.turnSequence === (summary.agentResponseGenerationTurnSequence ?? 0) &&
+			currentIdleRetentionStarted.stoppedAt > deadline.retentionAnchorAt
+		) {
+			return false;
+		}
+	}
+	return true;
 }
 
 // ── 展示叠加：把存储基值 liveness 的 "live" 按新鲜度细分为 computing / quiet ──────────────
