@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { type TRPCClient, TRPCClientError } from "@trpc/client";
 import { z } from "zod";
+import { CodexCrossInstanceConversationDivergedError } from "../../codex-conversation-storage/codex-conversation-storage-cross-instance-transfer";
 import { loadRuntimeConfig } from "../../config/runtime-config";
 import {
 	type RuntimeBoardCard,
@@ -27,6 +28,7 @@ import {
 	isPeerTaskClaimRecordSettled,
 	type PeerTaskClaimCopyReconciliation,
 	type PeerTaskClaimInitiatorLedgerActorEnvelope,
+	type PeerTaskClaimNativeConversationDivergence,
 	type PeerTaskClaimPreviewRequest,
 	type PeerTaskClaimPreviewResponse,
 	type PeerTaskClaimRecord,
@@ -91,12 +93,17 @@ import {
 	classifyPeerKanbanInstanceIngressRequestFailure,
 	createPeerKanbanInstanceIngressTrpcClient,
 	type PeerKanbanInstanceIngressEndpoint,
+	PeerKanbanInstanceIngressRejectedRequestError,
 } from "../peer-kanban-instance-ingress-outbound-client";
 import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
 import {
 	importPeerTaskClaudeFileHistoryArchive,
 	PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
 } from "../peer-task-native-conversation/peer-task-claude-file-history-transfer";
+import {
+	importPeerTaskPlansArchive,
+	PEER_TASK_CLAUDE_PLANS_MATERIAL_LABEL,
+} from "../peer-task-native-conversation/peer-task-claude-plans-transfer";
 import {
 	MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
 	type PeerTaskMainSessionFallbackHandoverMaterial,
@@ -116,6 +123,7 @@ import {
 	publishPeerTaskTurnCheckpointsFromClaimStaging,
 	readTurnCheckpointCommitsOfTargetSessions,
 } from "../peer-task-native-conversation/peer-task-turn-checkpoint-transfer";
+import { supportedPortableArchiveCompressionEncodings } from "../peer-task-native-conversation/portable-file-set-archive";
 import { computePeerTaskReleaseManifestSha256 } from "../peer-task-release/peer-task-release-journal";
 import type { PeerInstanceClaimExploratoryFindingsImporter } from "../peer-task-side-stores/peer-task-exploratory-findings-transfer";
 import {
@@ -126,9 +134,17 @@ import {
 import { createPeerTaskSideStoreTransfers } from "../peer-task-side-stores/peer-task-side-store-transfers";
 import { readOrCreatePersistentKanbanInstanceIdentity } from "../persistent-kanban-instance-identity-store";
 import {
+	createDirectHttpBinaryStreamBlobTransport,
+	createLegacyTrpcBase64BlobTransport,
+	PeerMaterialBlobBinaryStreamUnsupportedError,
+	PeerMaterialBlobTransientTransferError,
+	type PeerMaterialBlobTransport,
+} from "./peer-material-blob-transport";
+import {
 	adoptPeerTaskClaimMaterialBlobFromAnotherClaim,
 	appendPeerTaskClaimMaterialChunk,
 	finalizePeerTaskClaimMaterialBlob,
+	findLocalClaimWithCompleteMaterialBlob,
 	isPeerTaskClaimMaterialBlobComplete,
 	listPeerTaskClaimRecords,
 	mutatePeerTaskClaimRecord,
@@ -224,6 +240,14 @@ export interface PeerTaskClaimServiceDependencies {
 		endpoint: PeerKanbanInstanceIngressEndpoint,
 		options: { workspaceId: string; requestTimeoutMs?: number },
 	) => TRPCClient<RuntimeAppRouter>;
+	// 可插拔材料 blob 传输注入（如外部云对象存储、跨境中继或测试桩）；缺省按来源能力选直连二进制流或旧版分块。
+	createMaterialBlobTransport?: (input: {
+		endpoint: PeerKanbanInstanceIngressEndpoint;
+		workspaceId: string;
+		client: TRPCClient<RuntimeAppRouter>;
+		sourceSupportsBinaryMaterialStream: boolean;
+		idleTimeoutMs: number;
+	}) => PeerMaterialBlobTransport;
 	// 导入的会话摘要写盘后装进本项目的会话管理器（缺省不装：测试或管理器尚未建出时，下次加载项目时从盘上读到）。
 	hydrateImportedTaskSessionSummaries?: (
 		workspaceId: string,
@@ -451,18 +475,22 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		).catch(() => undefined);
 	};
 
+	const endpointFor = async (peerInstanceId: string): Promise<PeerKanbanInstanceIngressEndpoint> => {
+		const peer = await findPairedPeerKanbanInstanceRecordWithAccessToken(peerInstanceId);
+		if (!peer) throw new PeerTaskClaimSourceAccessRevokedError("来源实例已不在本机的配对列表里。");
+		return {
+			ingressBaseUrl: peer.ingressBaseUrl,
+			accessToken: peer.accessToken,
+			persistentKanbanInstanceId: peer.persistentKanbanInstanceId,
+		};
+	};
+
 	const clientFor = async (
 		peerInstanceId: string,
 		sourceWorkspaceId: string,
 		requestTimeoutMs?: number,
 	): Promise<TRPCClient<RuntimeAppRouter>> => {
-		const peer = await findPairedPeerKanbanInstanceRecordWithAccessToken(peerInstanceId);
-		if (!peer) throw new PeerTaskClaimSourceAccessRevokedError("来源实例已不在本机的配对列表里。");
-		const endpoint = {
-			ingressBaseUrl: peer.ingressBaseUrl,
-			accessToken: peer.accessToken,
-			persistentKanbanInstanceId: peer.persistentKanbanInstanceId,
-		};
+		const endpoint = await endpointFor(peerInstanceId);
 		const options = { workspaceId: sourceWorkspaceId, ...(requestTimeoutMs ? { requestTimeoutMs } : {}) };
 		return deps.createPeerClient
 			? deps.createPeerClient(endpoint, options)
@@ -476,34 +504,59 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			requestTimeoutMs,
 		);
 
+	const extractMainSessionDivergenceForCard = (record: PeerTaskClaimRecord) => {
+		const mainDivergence = record.sessionImport?.nativeConversationDivergences?.find((item) => item.isMainSession);
+		return mainDivergence
+			? {
+					agentId: mainDivergence.agentId,
+					nativeSessionId: mainDivergence.nativeSessionId,
+					summaryMessage: mainDivergence.summaryMessage,
+				}
+			: undefined;
+	};
+
 	const transferOf = (
 		record: PeerTaskClaimRecord,
 		phase: "awaiting_source_release" | "active",
-	): RuntimeTaskPeerInstanceOwnershipTransfer => ({
-		role: "claimed_from_peer_instance",
-		claimId: record.claimId,
-		sourcePeerInstance: record.sourcePeerInstance,
-		sourceTask: record.sourceTask,
-		phase,
-		claimInitiator: record.claimInitiator,
-		lastChangedAtEpochMs: now(),
-		...(record.sessionImport ? { mainSessionContinuation: record.sessionImport.mainSessionContinuation } : {}),
-	});
+	): RuntimeTaskPeerInstanceOwnershipTransfer => {
+		const mainSessionNativeConversationDivergence = extractMainSessionDivergenceForCard(record);
+		return {
+			role: "claimed_from_peer_instance",
+			claimId: record.claimId,
+			sourcePeerInstance: record.sourcePeerInstance,
+			sourceTask: record.sourceTask,
+			phase,
+			claimInitiator: record.claimInitiator,
+			lastChangedAtEpochMs: now(),
+			...(mainSessionNativeConversationDivergence
+				? { mainSessionNativeConversationDivergence }
+				: record.sessionImport
+					? { mainSessionContinuation: record.sessionImport.mainSessionContinuation }
+					: {}),
+		};
+	};
 
 	const copiedTransferOf = (
 		record: PeerTaskClaimRecord,
 		sourceReconciliation: TaskCopiedFromPeerInstanceSourceReconciliation | null,
-	): RuntimeTaskPeerInstanceOwnershipTransfer => ({
-		role: "copied_from_peer_instance_without_release_evidence",
-		claimId: record.claimId,
-		sourcePeerInstance: record.sourcePeerInstance,
-		sourceTask: record.sourceTask,
-		claimInitiator: record.claimInitiator,
-		copiedAtEpochMs: record.copyAsIndependentTaskRequest?.requestedAtEpochMs ?? now(),
-		lastChangedAtEpochMs: now(),
-		...(record.sessionImport ? { mainSessionContinuation: record.sessionImport.mainSessionContinuation } : {}),
-		...(sourceReconciliation ? { sourceReconciliation } : {}),
-	});
+	): RuntimeTaskPeerInstanceOwnershipTransfer => {
+		const mainSessionNativeConversationDivergence = extractMainSessionDivergenceForCard(record);
+		return {
+			role: "copied_from_peer_instance_without_release_evidence",
+			claimId: record.claimId,
+			sourcePeerInstance: record.sourcePeerInstance,
+			sourceTask: record.sourceTask,
+			claimInitiator: record.claimInitiator,
+			copiedAtEpochMs: record.copyAsIndependentTaskRequest?.requestedAtEpochMs ?? now(),
+			lastChangedAtEpochMs: now(),
+			...(mainSessionNativeConversationDivergence
+				? { mainSessionNativeConversationDivergence }
+				: record.sessionImport
+					? { mainSessionContinuation: record.sessionImport.mainSessionContinuation }
+					: {}),
+			...(sourceReconciliation ? { sourceReconciliation } : {}),
+		};
+	};
 
 	// ── 本机物化的清理（丢弃）────────────────────────────────────────────────────────
 
@@ -822,24 +875,83 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		return false;
 	};
 
+	const SMALL_BLOB_CONCURRENCY_LIMIT = 3;
+	const SMALL_BLOB_MAXIMUM_BYTES = 8 * 1024 * 1024;
+
 	const downloadMaterial = async (record: PeerTaskClaimRecord) => {
 		const manifest = record.manifest;
 		if (!manifest) throw new Error("还没有材料清单。");
 		const peerId = record.sourcePeerInstance.persistentKanbanInstanceId;
 		const generation = revocationGenerationByPeerInstanceId.get(peerId) ?? 0;
-		const client = await sourceClientOf(record, BLOB_READ_TIMEOUT_MS);
+		const endpoint = await endpointFor(peerId);
+		const client = deps.createPeerClient
+			? deps.createPeerClient(endpoint, {
+					workspaceId: record.sourceTask.workspaceId,
+					requestTimeoutMs: BLOB_READ_TIMEOUT_MS,
+				})
+			: createPeerKanbanInstanceIngressTrpcClient(endpoint, {
+					workspaceId: record.sourceTask.workspaceId,
+					requestTimeoutMs: BLOB_READ_TIMEOUT_MS,
+				});
+		const legacyTransport = createLegacyTrpcBase64BlobTransport({
+			client,
+			chunkBytes: MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES,
+		});
+		let activeTransport: PeerMaterialBlobTransport = deps.createMaterialBlobTransport
+			? deps.createMaterialBlobTransport({
+					endpoint,
+					workspaceId: record.sourceTask.workspaceId,
+					client,
+					sourceSupportsBinaryMaterialStream: record.sourceSupportsBinaryMaterialStream,
+					idleTimeoutMs: BLOB_READ_TIMEOUT_MS,
+				})
+			: record.sourceSupportsBinaryMaterialStream && !deps.createPeerClient
+				? createDirectHttpBinaryStreamBlobTransport({
+						endpoint,
+						workspaceId: record.sourceTask.workspaceId,
+						idleTimeoutMs: BLOB_READ_TIMEOUT_MS,
+					})
+				: legacyTransport;
 		// 同批兄弟的列表只读一次（每个 blob 都扫全部认领记录，批大时是平方级的读）。
 		const siblingClaimIds = record.batchId
 			? (await listPeerTaskClaimRecords())
 					.filter((candidate) => candidate.batchId === record.batchId && candidate.claimId !== record.claimId)
 					.map((candidate) => candidate.claimId)
 			: [];
+		// 同一清单中按 sha256 去重：避免重复下载相同内容。
+		const uniqueBlobs: typeof manifest.blobs = [];
+		const seenSha256s = new Set<string>();
 		for (const blob of manifest.blobs) {
+			if (seenSha256s.has(blob.sha256)) continue;
+			seenSha256s.add(blob.sha256);
+			uniqueBlobs.push(blob);
+		}
+		const downloadSingleBlob = async (blob: (typeof manifest.blobs)[number], signal?: AbortSignal): Promise<void> => {
+			if (signal?.aborted) {
+				throw signal.reason instanceof Error ? signal.reason : new Error("材料下载已取消。");
+			}
 			const sharedKey = record.batchId ? `${record.batchId}\u0000${blob.sha256}` : null;
 			let releaseSharedDownload: (() => void) | null = null;
 			for (;;) {
+				if (signal?.aborted) {
+					throw signal.reason instanceof Error ? signal.reason : new Error("材料下载已取消。");
+				}
 				if (await isPeerTaskClaimMaterialBlobComplete(record.claimId, blob.sha256)) break;
 				if (await adoptCompleteMaterialBlobFromBatchSibling(record, siblingClaimIds, blob.sha256)) break;
+				// 跨批整文件 sha256 零索引复用：本机活跃材料池里已有校验通过的同 sha256 文件时直接硬链接/CoW 复用。
+				const localReusableClaimId = await findLocalClaimWithCompleteMaterialBlob(blob.sha256, record.claimId);
+				if (localReusableClaimId) {
+					try {
+						await adoptPeerTaskClaimMaterialBlobFromAnotherClaim(
+							localReusableClaimId,
+							record.claimId,
+							blob.sha256,
+						);
+						break;
+					} catch {
+						// 原材料并发清理时回退正常下载。
+					}
+				}
 				const inFlight = sharedKey ? sharedMaterialDownloadsByBatchAndSha.get(sharedKey) : undefined;
 				if (inFlight) {
 					await inFlight.catch(() => undefined);
@@ -862,30 +974,97 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			}
 			if (await isPeerTaskClaimMaterialBlobComplete(record.claimId, blob.sha256)) {
 				releaseSharedDownload?.();
-				continue;
+				return;
 			}
 			try {
-				let offset = await readPeerTaskClaimMaterialPartialLength(record.claimId, blob.sha256);
-				while (offset < blob.byteLength) {
-					const chunk = await client.taskPeerRelease.readMaterialBlob.query({
-						claimId: record.claimId,
-						blobSha256: blob.sha256,
-						offset,
-						length: MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES,
-					});
-					if ((revocationGenerationByPeerInstanceId.get(peerId) ?? 0) !== generation)
+				const runDownloadWithTransport = async (transport: PeerMaterialBlobTransport) => {
+					if (signal?.aborted) {
+						throw signal.reason instanceof Error ? signal.reason : new Error("材料下载已取消。");
+					}
+					const offset = await readPeerTaskClaimMaterialPartialLength(record.claimId, blob.sha256);
+					if (offset < blob.byteLength) {
+						await transport.downloadBlobRangeToWriter(
+							{
+								claimId: record.claimId,
+								blobSha256: blob.sha256,
+								expectedByteLength: blob.byteLength,
+								resumeFromByteOffset: offset,
+								signal,
+							},
+							async (chunk) => {
+								if (signal?.aborted) {
+									throw signal.reason instanceof Error ? signal.reason : new Error("材料下载已取消。");
+								}
+								if ((revocationGenerationByPeerInstanceId.get(peerId) ?? 0) !== generation) {
+									throw new PeerTaskClaimSourceAccessRevokedError("下载期间观察到来源撤销了访问授权。");
+								}
+								await appendPeerTaskClaimMaterialChunk(record.claimId, blob.sha256, chunk);
+							},
+						);
+					}
+					if (signal?.aborted) {
+						throw signal.reason instanceof Error ? signal.reason : new Error("材料下载已取消。");
+					}
+					if ((revocationGenerationByPeerInstanceId.get(peerId) ?? 0) !== generation) {
 						throw new PeerTaskClaimSourceAccessRevokedError("下载期间观察到来源撤销了访问授权。");
-					const data = Buffer.from(chunk.dataBase64, "base64");
-					if (data.length === 0) throw new Error("来源返回了空的材料分块。");
-					await appendPeerTaskClaimMaterialChunk(record.claimId, blob.sha256, data);
-					offset += data.length;
+					}
+					if (blob.byteLength === 0 && offset === 0) {
+						await appendPeerTaskClaimMaterialChunk(record.claimId, blob.sha256, Buffer.alloc(0));
+					}
+					await finalizePeerTaskClaimMaterialBlob(record.claimId, blob.sha256);
+				};
+				const attemptedTransport = activeTransport;
+				try {
+					await runDownloadWithTransport(attemptedTransport);
+				} catch (error) {
+					if (
+						!signal?.aborted &&
+						error instanceof PeerMaterialBlobBinaryStreamUnsupportedError &&
+						attemptedTransport.transportKind === "direct_http_binary_stream"
+					) {
+						activeTransport = legacyTransport;
+						await runDownloadWithTransport(legacyTransport);
+					} else {
+						throw error;
+					}
 				}
-				await finalizePeerTaskClaimMaterialBlob(record.claimId, blob.sha256);
 			} finally {
 				releaseSharedDownload?.();
 			}
+		};
+		const smallBlobs = uniqueBlobs.filter((blob) => blob.byteLength <= SMALL_BLOB_MAXIMUM_BYTES);
+		const largeBlobs = uniqueBlobs.filter((blob) => blob.byteLength > SMALL_BLOB_MAXIMUM_BYTES);
+		if (smallBlobs.length > 0) {
+			let nextIndex = 0;
+			let firstError: unknown;
+			let hasError = false;
+			const batchAbortController = new AbortController();
+			const workerCount = Math.min(SMALL_BLOB_CONCURRENCY_LIMIT, smallBlobs.length);
+			// 用统一 AbortController + allSettled 保证首个 worker 失败后立刻取消其余 worker 并等待全部退出，
+			// 避免旧 worker 在外层重试或清理材料目录时继续往同一 `.partial` 文件追加字节。
+			await Promise.allSettled(
+				Array.from({ length: workerCount }, async () => {
+					try {
+						while (!batchAbortController.signal.aborted && nextIndex < smallBlobs.length) {
+							const current = smallBlobs[nextIndex];
+							nextIndex += 1;
+							if (current) await downloadSingleBlob(current, batchAbortController.signal);
+						}
+					} catch (workerError) {
+						if (!hasError) {
+							hasError = true;
+							firstError = workerError;
+							batchAbortController.abort(workerError);
+						}
+					}
+				}),
+			);
+			if (hasError) throw firstError;
 		}
-		return manifest.blobs.map((blob) => blob.sha256);
+		for (const blob of largeBlobs) {
+			await downloadSingleBlob(blob);
+		}
+		return uniqueBlobs.map((blob) => blob.sha256);
 	};
 
 	const buildTargetCard = async (
@@ -1111,6 +1290,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		targetWorktreePath: string;
 		importedNativeConversations: ImportedPeerTaskNativeConversation[];
 		failureReasonBySessionId: Map<string, string>;
+		nativeConversationDivergencesBySessionId: Map<string, PeerTaskClaimNativeConversationDivergence>;
 		mainSessionFallbackHandoverMaterial: PeerTaskMainSessionFallbackHandoverMaterial | null;
 		importedTurnCheckpointCommitsBySourceSessionId: PeerTaskImportedTurnCheckpointCommits;
 		agentPermissionModeCeiling: RuntimeTaskAgentPermissionMode;
@@ -1170,6 +1350,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					.catch(() => null)
 			: null;
 		const failureReasonBySessionId = new Map<string, string>();
+		const nativeConversationDivergencesBySessionId = new Map<string, PeerTaskClaimNativeConversationDivergence>();
 		for (const notice of manifest.notices)
 			if (notice.taskConversationSessionId)
 				failureReasonBySessionId.set(notice.taskConversationSessionId, notice.message);
@@ -1179,37 +1360,83 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		// 主会话先导：侧会话多是从主会话分叉的，主会话的 rollout 先在本机落位，侧会话的分页读取依赖就直接用它。
 		const nativeBlobs = manifest.blobs
 			.filter((blob) => blob.kind === "native_conversation_archive" && blob.label)
-			.sort(
-				(left, right) =>
-					Number(right.label === sourceMainTaskConversationSessionId) -
-					Number(left.label === sourceMainTaskConversationSessionId),
-			);
+			.sort((left, right) => {
+				const rightIncludesMain =
+					right.label === sourceMainTaskConversationSessionId ||
+					(right.sharedLabels?.includes(sourceMainTaskConversationSessionId) ?? false);
+				const leftIncludesMain =
+					left.label === sourceMainTaskConversationSessionId ||
+					(left.sharedLabels?.includes(sourceMainTaskConversationSessionId) ?? false);
+				return Number(rightIncludesMain) - Number(leftIncludesMain);
+			});
 		for (const blob of nativeBlobs) {
-			const label = blob.label as string;
+			const primaryLabel = blob.label as string;
+			const targetSessionLabels = blob.sharedLabels?.length
+				? [...new Set([primaryLabel, ...blob.sharedLabels])]
+				: [primaryLabel];
 			const sourceIdentity = sourceSummaries.find(
-				(summary) => summary.taskId === label,
+				(summary) => summary.taskId === primaryLabel,
 			)?.agentNativeConversationSessionIdentity;
 			try {
 				if (!sourceIdentity) throw new Error("来源摘要里没有这个会话的原生身份。");
-				importedNativeConversations.push(
-					await importNativeConversation({
-						archivePath: peerTaskClaimMaterialBlobPath(record.claimId, blob.sha256),
-						targetWorktreePath: pathInfo.path,
-						scratchDirectoryPath: join(
-							peerTaskClaimMaterialDirectoryPath(record.claimId),
-							`native-import-${blob.sha256}`,
-						),
-						now: now(),
-						expectedTaskConversationSessionId: label,
-						expectedNativeSessionId: sourceIdentity.nativeSessionId,
-						importOwnerKey: record.claimId,
-					}),
-				);
+				const imported = await importNativeConversation({
+					archivePath: peerTaskClaimMaterialBlobPath(record.claimId, blob.sha256),
+					targetWorktreePath: pathInfo.path,
+					scratchDirectoryPath: join(
+						peerTaskClaimMaterialDirectoryPath(record.claimId),
+						`native-import-${blob.sha256}`,
+					),
+					now: now(),
+					expectedTaskConversationSessionId: primaryLabel,
+					expectedNativeSessionId: sourceIdentity.nativeSessionId,
+					importOwnerKey: record.claimId,
+				});
+				importedNativeConversations.push(imported);
+				// 多条看板会话共用同一原生 UUID：原生存储只落盘一次，其余会话核对原生身份一致后共享绑定。
+				for (const sharedLabel of targetSessionLabels) {
+					if (sharedLabel === primaryLabel) continue;
+					const siblingSummary = sourceSummaries.find((summary) => summary.taskId === sharedLabel);
+					const siblingIdentity = siblingSummary?.agentNativeConversationSessionIdentity;
+					if (
+						siblingSummary?.agentId === imported.agentId &&
+						siblingIdentity?.nativeSessionId === imported.identity.nativeSessionId
+					) {
+						importedNativeConversations.push({
+							...imported,
+							taskConversationSessionId: sharedLabel,
+						});
+					} else {
+						failureReasonBySessionId.set(sharedLabel, "原生对话共享清单里的会话身份与来源摘要不一致。");
+					}
+				}
 			} catch (error) {
-				failureReasonBySessionId.set(
-					label,
-					`原生对话没能导入本机：${error instanceof Error ? error.message : String(error)}`,
-				);
+				if (error instanceof CodexCrossInstanceConversationDivergedError) {
+					for (const sessionLabel of targetSessionLabels) {
+						const summaryForLabel = sourceSummaries.find((summary) => summary.taskId === sessionLabel);
+						const nativeIdForLabel =
+							summaryForLabel?.agentNativeConversationSessionIdentity?.nativeSessionId ??
+							sourceIdentity?.nativeSessionId ??
+							sessionLabel;
+						nativeConversationDivergencesBySessionId.set(sessionLabel, {
+							taskConversationSessionId: sessionLabel,
+							agentId: summaryForLabel?.agentId ?? "codex",
+							nativeSessionId: nativeIdForLabel,
+							isMainSession: sessionLabel === sourceMainTaskConversationSessionId,
+							summaryMessage: error.message,
+							divergences: error.divergences.map((item) => ({
+								nativeSessionId: item.nativeSessionId,
+								reason: item.reason,
+								detail: item.detail,
+							})),
+						});
+						failureReasonBySessionId.set(sessionLabel, error.message);
+					}
+				} else {
+					const message = `原生对话没能导入本机：${error instanceof Error ? error.message : String(error)}`;
+					for (const sessionLabel of targetSessionLabels) {
+						failureReasonBySessionId.set(sessionLabel, message);
+					}
+				}
 			}
 		}
 		// Claude 的文件备份：只给原生对话导进来了的 Claude 会话落位；本机已有内容不同的同名备份不覆盖。失败只记提示。
@@ -1236,6 +1463,31 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				notices.push({
 					code: "claude_file_history_not_imported",
 					message: `Claude 的文件备份没能导入本机（/rewind 只能回退对话、恢复不了迁移之前的文件）：${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+		// 任务 Plan 双写落位：同步本机 ~/.claude/plans/（冲突不覆盖）+ 本任务 Canonical Plan Store。
+		const taskPlansBlob = manifest.blobs.find(
+			(blob) => blob.kind === "side_store_snapshot" && blob.label === PEER_TASK_CLAUDE_PLANS_MATERIAL_LABEL,
+		);
+		if (taskPlansBlob)
+			try {
+				const importedPlans = await importPeerTaskPlansArchive({
+					archivePath: peerTaskClaimMaterialBlobPath(record.claimId, taskPlansBlob.sha256),
+					targetWorkspaceId: record.target.workspaceId,
+					targetTaskId: record.reservedTargetTaskId,
+					targetTaskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs ?? now(),
+					now: now(),
+				});
+				if (importedPlans.claudePlansSkippedDifferentCount > 0) {
+					notices.push({
+						code: "task_claude_plans_partially_imported",
+						message: `有 ${importedPlans.claudePlansSkippedDifferentCount} 个 ~/.claude/plans/ 文件与本机已有同名文件不同，保留本机副本并将随迁版本保存到了任务 Canonical Plan Store。`,
+					});
+				}
+			} catch (error) {
+				notices.push({
+					code: "task_plans_not_imported",
+					message: `任务的 Plan 文件没能导入本机：${error instanceof Error ? error.message : String(error)}`,
 				});
 			}
 		// turn checkpoint：先抓进本次认领的暂存命名空间，会话摘要按抓到的提交接上；摘要写完再发布到本机会话的命名空间。
@@ -1283,6 +1535,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			targetWorktreePath: pathInfo.path,
 			importedNativeConversations,
 			failureReasonBySessionId,
+			nativeConversationDivergencesBySessionId,
 			mainSessionFallbackHandoverMaterial,
 			importedTurnCheckpointCommitsBySourceSessionId,
 			agentPermissionModeCeiling: resolveClaimedTaskAgentPermissionModeCeiling(
@@ -1326,6 +1579,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 								targetWorktreePath: prepared.targetWorktreePath,
 								importedNativeConversations: prepared.importedNativeConversations,
 								nativeConversationFailureReasonBySessionId: prepared.failureReasonBySessionId,
+								nativeConversationDivergencesBySessionId: prepared.nativeConversationDivergencesBySessionId,
 								mainSessionFallbackHandoverMaterial: prepared.mainSessionFallbackHandoverMaterial,
 								importedTurnCheckpointCommitsBySourceSessionId:
 									prepared.importedTurnCheckpointCommitsBySourceSessionId,
@@ -1406,6 +1660,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					[record.sourceTask.taskId]: record.reservedTargetTaskId,
 				},
 				nativelyContinuedTargetSessionIds: result?.nativelyContinuedTargetSessionIds ?? [],
+				nativeConversationDivergences: result?.nativeConversationDivergences ?? [],
 			};
 		} catch (error) {
 			// 会话导入失败不拦激活：执行归属已经在本机，卡片与工作树都是好的；主会话下次启动按全新会话开始。
@@ -1427,6 +1682,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				freshMainSessionHandover: null,
 				targetSessionIdBySourceSessionId: { [record.sourceTask.taskId]: record.reservedTargetTaskId },
 				nativelyContinuedTargetSessionIds: [],
+				nativeConversationDivergences: [],
 			};
 		}
 		return (await update(record.claimId, () => ({ sessionImport }))) ?? record;
@@ -2093,6 +2349,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 							...(record.transferMode === "card_only" ? { transferMode: "card_only" as const } : {}),
 							// 同样只在来源预检声明支持时才会有。
 							...(record.batchId ? { batchId: record.batchId } : {}),
+							...(record.sourceSupportsCompressedPortableArchive
+								? {
+										acceptedPortableArchiveEncodings: supportedPortableArchiveCompressionEncodings(),
+										sharedNativeConversationArchiveSupported: true,
+									}
+								: {}),
 						},
 					],
 					prerequisiteHaveCommits: haves,
@@ -2287,12 +2549,17 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			typeof error === "object" && error !== null && "data" in error
 				? (error as { data?: { code?: unknown } | null }).data?.code
 				: undefined;
-		if (httpCode === "FORBIDDEN") return await reconcileAfterForbidden(record, message);
-		// 确定性的失败（本机物化、bundle 校验、材料不符、来源按请求报错）计入上限；连不上来源不计，按退避一直重试。
+		const isForbidden =
+			httpCode === "FORBIDDEN" ||
+			(error instanceof PeerKanbanInstanceIngressRejectedRequestError && error.httpStatus === 403);
+		if (isForbidden) return await reconcileAfterForbidden(record, message);
+		// 确定性的失败（本机物化、bundle 校验、材料不符、来源按请求报错）计入上限；
+		// 连不上来源或二进制流传输层瞬态故障（空闲超时、断网、流提前断开、503）不计入上限，按退避续传。
 		const deterministic =
-			error instanceof PeerTaskClaimMaterializationError ||
-			!(error instanceof TRPCClientError) ||
-			classification.kind === "peer_reported_error";
+			!(error instanceof PeerMaterialBlobTransientTransferError) &&
+			(error instanceof PeerTaskClaimMaterializationError ||
+				!(error instanceof TRPCClientError) ||
+				classification.kind === "peer_reported_error");
 		if (deterministic) {
 			const attempts = (materializationAttemptsByClaimId.get(record.claimId) ?? 0) + 1;
 			materializationAttemptsByClaimId.set(record.claimId, attempts);
@@ -3001,6 +3268,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 								? "card_only"
 								: "git_worktree",
 						batchId,
+						sourceSupportsBinaryMaterialStream: sourcePreview.binaryMaterialStreamSupported === true,
+						sourceSupportsCompressedPortableArchive: sourcePreview.compressedPortableArchiveSupported === true,
 						target: { workspaceId: target.workspaceId, workspacePath: target.repoPath },
 						reservedTargetTaskId,
 						busyStrategy: input.busyStrategy,
@@ -3066,6 +3335,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				busyStrategy: record.busyStrategy,
 				...(record.transferMode === "card_only" ? { transferMode: "card_only" as const } : {}),
 				...(record.batchId ? { batchId: record.batchId } : {}),
+				...(record.sourceSupportsCompressedPortableArchive
+					? {
+							acceptedPortableArchiveEncodings: supportedPortableArchiveCompressionEncodings(),
+							sharedNativeConversationArchiveSupported: true,
+						}
+					: {}),
 			})),
 			prerequisiteHaveCommits: haves,
 		});

@@ -48,6 +48,7 @@ import {
 	isCurrentCodexNativeAgentTurnExecutionObservation,
 } from "../core/codex-native-agent-turn-execution-observation";
 import type { WebUiBoardMutationInitiator } from "../core/kanban-web-ui-page-load-request-origin-nonce";
+import { resolveTaskCardMainSessionNativeConversationDivergence } from "../core/peer-task-claim-contract";
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "../core/post-deploy-verification-done-entry-closure-contract";
 import { createPriorAgentConversationResumption } from "../core/prior-agent-conversation-resumption";
 import { isTaskCardMainSessionNeverSuccessfullyLaunched, resolveSessionFacets } from "../core/session-activity";
@@ -1973,6 +1974,12 @@ export function createTaskCardActionApi(
 				};
 				if (liveMainSessionSummary && resolveSessionFacets(liveMainSessionSummary).liveness === "live")
 					return await respond("agent_session_already_running", null, { resumed: liveMainSessionSummary });
+				const mainSessionDivergence = resolveTaskCardMainSessionNativeConversationDivergence(found.taskCard);
+				if (mainSessionDivergence)
+					return await respond(
+						"agent_session_resume_failed",
+						`任务 ${input.taskId} 的主会话原生对话（${mainSessionDivergence.agentId}:${mainSessionDivergence.nativeSessionId}）与本机同 UUID 副本存在真实分叉，已保留现场并禁止自动续接：${mainSessionDivergence.summaryMessage}`,
+					);
 				if (isTaskCardMainSessionNeverSuccessfullyLaunched(found.taskCard, mainSessionSummary))
 					return await respond(
 						"no_prior_agent_conversation_to_resume",
