@@ -1097,11 +1097,9 @@ export function useTaskConversationHistory(input: {
 					estimatedTotalBytes: 0,
 					error: null,
 				});
-				const firstPage = await fetchTaskConversationHistoryPage(
-					input.workspaceId,
-					buildPageRequestPayload(null),
-					{ signal: controller.signal },
-				);
+				const firstPage = await fetchTaskConversationHistoryPage(input.workspaceId, buildPageRequestPayload(null), {
+					signal: controller.signal,
+				});
 				if (controller.signal.aborted || identityRef.current !== startIdentity) return false;
 				if (firstPage.availability === "unavailable") {
 					throw new Error(firstPage.notice ?? "无法读取会话骨架页。");
