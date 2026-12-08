@@ -20,17 +20,17 @@ import {
 import type { RuntimeAppRouter } from "../../trpc/app-router";
 import { notePeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access-token-rejection-observation";
 import {
-	createPeerKanbanInstanceIngressFetch,
-	PeerKanbanInstanceInsecureDowngradeRejectedError,
-	PeerKanbanInstanceTlsCertificateMismatchError,
-} from "../peer-kanban-instance-ingress-tls-transport";
-import {
 	buildPeerKanbanInstanceIngressAuthorizationHeaderValue,
 	PeerKanbanInstanceIngressAccessTokenRejectedError,
 	type PeerKanbanInstanceIngressEndpoint,
 	PeerKanbanInstanceIngressRejectedRequestError,
 	PeerKanbanInstanceProtocolVersionMismatchError,
 } from "../peer-kanban-instance-ingress-outbound-client";
+import {
+	createPeerKanbanInstanceIngressFetch,
+	PeerKanbanInstanceInsecureDowngradeRejectedError,
+	PeerKanbanInstanceTlsCertificateMismatchError,
+} from "../peer-kanban-instance-ingress-tls-transport";
 
 export type PeerMaterialBlobTransportKind =
 	| "direct_http_binary_stream"
@@ -275,7 +275,8 @@ export function createDirectHttpBinaryStreamBlobTransport(input: {
 					await response.body?.cancel();
 					if (
 						input.endpoint.persistentKanbanInstanceId &&
-						(!input.endpoint.shouldObserveAccessTokenRejection || input.endpoint.shouldObserveAccessTokenRejection())
+						(!input.endpoint.shouldObserveAccessTokenRejection ||
+							input.endpoint.shouldObserveAccessTokenRejection())
 					) {
 						notePeerKanbanInstanceAccessTokenRejected(input.endpoint.persistentKanbanInstanceId);
 					}
