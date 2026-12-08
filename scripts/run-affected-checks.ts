@@ -11,7 +11,11 @@ import {
 	selectAffectedIntegrationTests,
 } from "../test/affected-integration-test-mapping";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../test/runtime-integration-serial-files";
-import { HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR } from "../test/utilities/host-test-resource-concurrency-gate";
+import {
+	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
+	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
+	isRvfReviewerSession,
+} from "../test/utilities/host-test-resource-concurrency-gate";
 
 export interface MainlineTestTrainPolicy {
 	schemaVersion: number;
@@ -735,14 +739,28 @@ async function main(): Promise<void> {
 				detail: plan.webSkipReason ?? "skipped",
 			});
 		} else if (plan.webTestMode === "full") {
-			allPassed =
-				(await runStep(stepResults, "web:test (full: config changed)", async () => ({
-					exitCode: await runSubprocess({
-						command: npmCommand,
-						args: ["run", "web:test"],
-						cwd: repositoryRootPath,
-					}),
-				}))) && allPassed;
+			if (isRvfReviewerSession(process.env)) {
+				stepResults.push({
+					name: "web:test (full: config changed)",
+					status: "skipped",
+					durationMs: 0,
+					detail: "skipped in RVF reviewer session (run targeted web:test files instead)",
+				});
+			} else {
+				const fullWebTestEnv: NodeJS.ProcessEnv = {
+					...process.env,
+					[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1",
+				};
+				allPassed =
+					(await runStep(stepResults, "web:test (full: config changed)", async () => ({
+						exitCode: await runSubprocess({
+							command: npmCommand,
+							args: ["run", "web:test"],
+							cwd: repositoryRootPath,
+							env: fullWebTestEnv,
+						}),
+					}))) && allPassed;
+			}
 		} else {
 			const existingWebRelatedFiles = plan.webRelatedInputFiles.filter((webRelativePath) =>
 				existsSync(resolve(repositoryRootPath, "web-ui", webRelativePath)),

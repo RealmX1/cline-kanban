@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import {
 	acquireHostTestResourceSlot,
 	classifyVitestResourcePool,
+	evaluateFullTestSuiteExecutionGuard,
 	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
@@ -270,13 +271,17 @@ export function expandLegacyRuntimeIntegrationProjectArguments(args: readonly st
 	for (let index = 0; index < args.length; index++) {
 		const token = args[index] ?? "";
 		if ((token === "--project" || token === "-p") && args[index + 1] === LEGACY_RUNTIME_INTEGRATION_PROJECT_NAME) {
+			// Vitest 4 CLI 只接受 `--project`（不接受 `-p`），统一规范化为 `--project`。
 			for (const splitName of RUNTIME_INTEGRATION_SPLIT_PROJECT_NAMES) {
-				expanded.push(token, splitName);
+				expanded.push("--project", splitName);
 			}
 			index += 1;
 			continue;
 		}
-		if (token === `--project=${LEGACY_RUNTIME_INTEGRATION_PROJECT_NAME}`) {
+		if (
+			token === `--project=${LEGACY_RUNTIME_INTEGRATION_PROJECT_NAME}` ||
+			token === `-p=${LEGACY_RUNTIME_INTEGRATION_PROJECT_NAME}`
+		) {
 			for (const splitName of RUNTIME_INTEGRATION_SPLIT_PROJECT_NAMES) {
 				expanded.push(`--project=${splitName}`);
 			}
@@ -431,6 +436,26 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 		? expandLegacyRuntimeIntegrationProjectArguments(rawArguments)
 		: rawArguments;
 	const interactiveWatchMode = vitestCommand && isVitestWatchMode(effectiveArguments);
+	// 无论是否 watch 模式均先执行全量护栏：普通人工终端在护栏内部本就放行，防止任务 Agent / 审核席通过 --watch 绕过护栏与并发闸门。
+	if (vitestCommand) {
+		const fullSuiteGuard = evaluateFullTestSuiteExecutionGuard({
+			target: "root-vitest",
+			args: effectiveArguments,
+			env: process.env,
+		});
+		if (!fullSuiteGuard.allowed) {
+			if (fullSuiteGuard.message) {
+				process.stderr.write(`${fullSuiteGuard.message}\n`);
+			}
+			return {
+				exitCode: 2,
+				originalChildExitCode: null,
+				originalChildSignal: null,
+				mutationCategories: [],
+				diagnosticReportPath: null,
+			};
+		}
+	}
 	const resourcePool =
 		resolveExplicitHostTestResourcePoolOverride(process.env) ??
 		(vitestCommand ? classifyVitestResourcePool(effectiveArguments) : "light-test");

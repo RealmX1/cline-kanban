@@ -606,7 +606,13 @@ export async function runLocalRedeploymentStandardCommand(
 					...process.env,
 					...(darwinNativeProbe ? { KANBAN_DEPLOYMENT_DARWIN_NATIVE_PROBE: darwinNativeProbe } : {}),
 					...(name === "start-bound-service-in-new-tmux-window"
-						? { KANBAN_OWNED_COMMAND_EXECUTION_NONCE: undefined }
+						? {
+								KANBAN_OWNED_COMMAND_EXECUTION_NONCE: undefined,
+								KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID: undefined,
+							}
+						: {}),
+					...(name === "source-validation"
+						? { KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID: frozen.request.executionId }
 						: {}),
 					PATH: `${dirname(frozen.request.deploymentNodeBinaryPath)}:${process.env.PATH ?? ""}`,
 					HUSKY: "0",

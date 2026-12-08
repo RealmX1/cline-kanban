@@ -38,12 +38,20 @@
   - 比对 `test/mainline-test-train-policy.json` 输出 `highBlastRadiusMatches` 与 `platformSpecificMatches`。
 - 配套慢测试分析工具：`npm run test:profile:slow`（`scripts/profile-vitest-slow-files.ts`）。
 
-### 2.4 RVF 瘦身与席位不可用缓存
+### 2.4 RVF 瘦身、席位不可用缓存与审核席硬拦截
 
 - `launch-rvf-reviewer.mjs` 增加本机短 TTL 不可用缓存（默认 `~/.cline/kanban-test-ephemeral/rvf-seat-availability-cache.json`，TTL 30 分钟，支持 `--force-recheck-seat` 复探，成功交付自动清除）；
+- `launch-rvf-reviewer.mjs` 在 `buildReviewerEnvironment` 中剥离 `KANBAN_ALLOW_FULL_TEST_SUITE` 并强制注入 `KANBAN_RVF_REVIEWER_SESSION=1`；
 - `cline-kanban-simplified-review-and-validated-fix/SKILL.md` 取消 §1 与审核并行跑全量，改为先过 Tier 1 再派审核，并在审核 prompt 中约束只运行与改动相关的局部测试。
 
-### 2.5 策略契约与 `base-branch-sync` 5 维适用情形决策点
+### 2.5 全量重型测试默认可达性护栏
+
+- 由 `test/utilities/host-test-resource-concurrency-gate.ts` 的 `evaluateFullTestSuiteExecutionGuard` 统一裁决，在 `scripts/run-resource-gated-command.ts`（`check` / `check:full` / `test:full` / `web:test` / `web:test:full`）与 `run-test-projects-with-invoking-repository-mutation-canary.ts`（根 Vitest 入口）前置执行，命中拦截直接以退出码 `2` 快速失败（不耗费 biome/tsc/闸门排队时间）：
+  - **简化 RVF 审核席（`KANBAN_RVF_REVIEWER_SESSION=1`）**：最高优先级硬拦截一切无文件过滤的全量套件（含 `precommit-safe` 与 `*:full` 入口），仅放行显式文件/目录测试与 `vitest related`；`check:task` 在命中配置变更触发全量 `web:test` 时亦自动跳过；
+  - **看板任务 Agent 会话（`KANBAN_TASK_ID` / `CLINE_KANBAN_TASK_ID` 在场且非 CI、非 `KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID`）**：默认拦截无文件过滤的 `npm run check`、`npm test`、`npm run test:integration*` 与 `npm run web:test`，放行 `npm run check:task`、`npm run test:affected`、`npm run test:precommit` 与显式全量入口 `npm run check:full` / `npm run test:full` / `npm run web:test:full`（或 `KANBAN_ALLOW_FULL_TEST_SUITE=1`）；
+  - **普通人工终端、CI 与本机部署编排验证**：完全豁免，保持原有调用习惯不变。
+
+### 2.6 策略契约与 `base-branch-sync` 5 维适用情形决策点
 
 - 本仓在 `test/mainline-test-train-policy.json` 声明机器可读策略（Phase 1 阶段 `"enabled": false`，待 Phase 2 列车上线后切换为 `"enabled": true`）；
 - 全局 `base-branch-sync` skill 在 `references/mainline-test-train-applicability-decision.md` 定义 5 维适用情形决策矩阵（基础设施与授权前提、改动影响面与隔离度、并发吞吐与成本收益、可归因性与耦合风险、分支拓扑与平台覆盖匹配度），供 Agent 在锁外构造 `--validation-plan` 时决定 `defer_heavy_to_train` 或 `inline_full_before_handback`。
