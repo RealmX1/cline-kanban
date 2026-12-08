@@ -60,17 +60,18 @@ for (const taskId of ["mobile-scroll-task-1", "mobile-scroll-task-2"]) {
 }
 function Harness() {
 	const [taskId, setTaskId] = useState("mobile-scroll-task-1");
+	const agentId = (new URLSearchParams(window.location.search).get("agentId") ?? "codex") as RuntimeTaskSessionSummary["agentId"];
 	const controls = useMobileFocusViewCollapsibleControls({ enabled: true, focusedTaskIdentity: `mobile-browser-test/${taskId}` });
 	const now = Date.now();
-	const card: BoardCard = { id: taskId, title: "独立折叠与长按加速滚动", prompt: "隔离浏览器交互验证", agentId: "codex", startInPlanMode: false, baseRef: "main", createdAt: now, updatedAt: now };
+	const card: BoardCard = { id: taskId, title: "独立折叠与长按加速滚动", prompt: "隔离浏览器交互验证", agentId, startInPlanMode: false, baseRef: "main", createdAt: now, updatedAt: now };
 	const column = { id: "in_progress" as const, title: "In Progress", cards: [card] };
 	const selection: CardSelection = { card, column, allColumns: [column] };
-	const summary: RuntimeTaskSessionSummary = { taskId, agentId: "codex", state: "running", turnOwner: "agent", liveness: "live", userTurnKind: null, workspacePath: "/isolated/mobile-controls", pid: 1, startedAt: 1, updatedAt: now, lastOutputAt: now, reviewReason: null, exitCode: null, lastHookAt: null, latestHookActivity: null, latestTurnCheckpoint: null, previousTurnCheckpoint: null };
+	const summary: RuntimeTaskSessionSummary = { taskId, agentId, state: "running", turnOwner: "agent", liveness: "live", userTurnKind: null, workspacePath: "/isolated/mobile-controls", pid: 1, startedAt: 1, updatedAt: now, lastOutputAt: now, reviewReason: null, exitCode: null, lastHookAt: null, latestHookActivity: null, latestTurnCheckpoint: null, previousTurnCheckpoint: null };
 	return <TooltipProvider>
 		<button type="button" hidden data-switch-browser-test-task="" onClick={() => setTaskId((id) => id.endsWith("1") ? "mobile-scroll-task-2" : "mobile-scroll-task-1")}>切换验证任务</button>
 		<div ref={controls.focusViewRootRef} style={{ height: controls.visibleViewportHeightPx }} className="flex h-dvh min-w-0 flex-col overflow-hidden bg-surface-0 text-text-primary">
 			<div hidden={!controls.upperNavigationAndToolsExpanded} className="shrink-0" data-mobile-focus-view-global-navigation=""><header className="flex h-11 items-center px-3">Kanban · 隔离验证</header></div>
-			<CardDetailView selection={selection} currentProjectId="mobile-browser-test" workspacePath="/isolated/mobile-controls" selectedAgentId="codex" sessionSummary={summary} taskSessions={{ [taskId]: summary }} onSessionSummary={() => {}} onMoveToTrash={() => {}} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} mobileFocusViewControls={controls} onBackToBoard={() => { document.body.dataset.returnedToBoard = "true"; }} />
+			<CardDetailView selection={selection} currentProjectId="mobile-browser-test" workspacePath="/isolated/mobile-controls" selectedAgentId={agentId} sessionSummary={summary} taskSessions={{ [taskId]: summary }} onSessionSummary={() => {}} onMoveToTrash={() => {}} bottomTerminalOpen={false} bottomTerminalTaskId={null} bottomTerminalSummary={null} onBottomTerminalClose={() => {}} mobileFocusViewControls={controls} onBackToBoard={() => { document.body.dataset.returnedToBoard = "true"; }} />
 		</div>
 	</TooltipProvider>;
 }

@@ -334,6 +334,50 @@ describe("terminal input box occupancy — 粘贴账本", () => {
 		expect(state.pasteLedger).toHaveLength(1);
 		expect(state.pasteLedger[0].payloadText).toBe("next composition");
 	});
+
+	it("配置 additionalSubmissionEscapeSequences（如 Antigravity Alt+M）时，原子发出的序列复位占用并记提交边沿；跨 chunk 孤立 ESC+m 与未配置 harness 不误触发", () => {
+		const antigravityState = createTerminalInputBoxOccupancyTrackerState();
+		feed(antigravityState, "立刻发给 agent");
+		expect(antigravityState.hasUncommittedInputFromInputSideByteTracking).toBe(true);
+
+		const atomicSubmit = recordTerminalInputBytesIntoOccupancyTracker(
+			antigravityState,
+			Buffer.from("\u001bm", "utf8"),
+			2_000,
+			{ additionalSubmissionEscapeSequences: ["\u001bm"] },
+		);
+		expect(atomicSubmit.submissionCarriageReturnObserved).toBe(true);
+		expect(antigravityState.hasUncommittedInputFromInputSideByteTracking).toBe(false);
+
+		// 跨 chunk 到达的孤立 ESC 与随后的字母 m（用户先按 Escape 再输入 m）绝不能误判为 Alt+M 提交。
+		feed(antigravityState, "草稿");
+		const escOnly = recordTerminalInputBytesIntoOccupancyTracker(
+			antigravityState,
+			Buffer.from("\u001b", "utf8"),
+			2_100,
+			{ additionalSubmissionEscapeSequences: ["\u001bm"] },
+		);
+		const followingM = recordTerminalInputBytesIntoOccupancyTracker(
+			antigravityState,
+			Buffer.from("m", "utf8"),
+			2_200,
+			{ additionalSubmissionEscapeSequences: ["\u001bm"] },
+		);
+		expect(escOnly.submissionCarriageReturnObserved).toBe(false);
+		expect(followingM.submissionCarriageReturnObserved).toBe(false);
+		expect(antigravityState.hasUncommittedInputFromInputSideByteTracking).toBe(true);
+
+		// 未配置该提交序列的其他 harness 保持原有保守行为：Alt+M 不会清空输入框占用。
+		const otherHarnessState = createTerminalInputBoxOccupancyTrackerState();
+		feed(otherHarnessState, "草稿");
+		const otherObservation = recordTerminalInputBytesIntoOccupancyTracker(
+			otherHarnessState,
+			Buffer.from("\u001bm", "utf8"),
+			2_300,
+		);
+		expect(otherObservation.submissionCarriageReturnObserved).toBe(false);
+		expect(otherHarnessState.hasUncommittedInputFromInputSideByteTracking).toBe(true);
+	});
 });
 
 describe("resolveTerminalInputBoxOccupancy — 两路保守的并", () => {

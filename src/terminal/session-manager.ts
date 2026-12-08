@@ -8918,6 +8918,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.active.inputBoxOccupancyTracker,
 			data,
 			entry.active.lastUserInputAt,
+			entry.summary.agentId === "antigravity" ? { additionalSubmissionEscapeSequences: ["\u001bm"] } : undefined,
 		);
 		if (editorBridge && inputObservation.externalEditorShortcutObserved)
 			reserveCodexDraftEditorInvocation(editorBridge, { origin: "manual", invocationId: randomUUID() });

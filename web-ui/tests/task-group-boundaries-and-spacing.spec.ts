@@ -82,6 +82,54 @@ for (const scope of ["current", "all"] as const) {
 							await page.screenshot({ path: test.info().outputPath(`${scope}-${view}-${width}-light.png`) });
 					}
 					if (view === "focus" || width <= 768) {
+						const toolbarMetrics = await page
+							.locator('[data-testid="viewing-system-panel-toolbar"]')
+							.evaluate((bar) => {
+								const barRect = bar.getBoundingClientRect();
+								const buttons = [...bar.querySelectorAll<HTMLButtonElement>("button")].filter((button) => {
+									const rect = button.getBoundingClientRect();
+									return rect.width > 0 && rect.height > 0;
+								});
+								return {
+									barRight: barRect.right,
+									buttons: buttons.map((button) => {
+										const rect = button.getBoundingClientRect();
+										return {
+											label: button.getAttribute("aria-label") ?? button.textContent?.trim() ?? "",
+											top: rect.top,
+											bottom: rect.bottom,
+											left: rect.left,
+											right: rect.right,
+											height: rect.height,
+											scrollWidth: button.scrollWidth,
+											clientWidth: button.clientWidth,
+										};
+									}),
+								};
+							});
+						expect(toolbarMetrics.buttons.length).toBeGreaterThan(0);
+						for (const button of toolbarMetrics.buttons) {
+							expect(button.height, button.label).toBeGreaterThanOrEqual(27);
+							expect(button.height, button.label).toBeLessThanOrEqual(29);
+							expect(button.right, button.label).toBeLessThanOrEqual(toolbarMetrics.barRight + 1);
+							if (button.label === "Create task") {
+								expect(button.scrollWidth, "Create task 文本不得溢出按钮盒").toBeLessThanOrEqual(
+									button.clientWidth + 1,
+								);
+							}
+						}
+						for (let index = 0; index < toolbarMetrics.buttons.length; index++) {
+							for (let otherIndex = index + 1; otherIndex < toolbarMetrics.buttons.length; otherIndex++) {
+								const first = toolbarMetrics.buttons[index]!;
+								const second = toolbarMetrics.buttons[otherIndex]!;
+								const verticallyOverlaps = first.top < second.bottom - 1 && second.top < first.bottom - 1;
+								const horizontallyOverlaps = first.left < second.right - 1 && second.left < first.right - 1;
+								expect(
+									verticallyOverlaps && horizontallyOverlaps,
+									`${first.label} 与 ${second.label} 不得重叠`,
+								).toBe(false);
+							}
+						}
 						const scrollRoot = page.locator("[data-task-card-column-scroll-container]");
 						const offsets = await scrollRoot.evaluate((root) => {
 							const group = root.querySelector(".kb-task-group")!.getBoundingClientRect();
@@ -120,4 +168,83 @@ for (const scope of ["current", "all"] as const) {
 			});
 		}
 	}
+}
+
+for (const scenario of [
+	{
+		name: "桌面 260px 窄侧栏 All projects 完整五控件折行不挤压",
+		viewportWidth: 1280,
+		view: "focus" as const,
+		panelWidthPx: 260,
+	},
+	{ name: "移动端 320px 看板 All projects 完整工具栏不重叠不溢出", viewportWidth: 320, view: "board" as const },
+	{ name: "移动端 360px 看板 All projects 完整工具栏不重叠不溢出", viewportWidth: 360, view: "board" as const },
+	{ name: "移动端 390px 看板 All projects 完整工具栏不重叠不溢出", viewportWidth: 390, view: "board" as const },
+]) {
+	test(scenario.name, async ({ browser }) => {
+		const isMobile = scenario.viewportWidth <= 768;
+		const context = await browser.newContext({
+			viewport: { width: scenario.viewportWidth, height: 900 },
+			isMobile,
+			hasTouch: isMobile,
+		});
+		try {
+			const page = await context.newPage();
+			const pageErrors = await openIsolatedFocusViewCompactGroupHeadersBrowserHarness(page, "all", {
+				view: scenario.view,
+				usesFullToolbarControls: true,
+				panelWidthPx: scenario.panelWidthPx,
+			});
+			const toolbar = page.locator('[data-testid="viewing-system-panel-toolbar"]');
+			await expect(toolbar).toBeVisible();
+			await expect(toolbar.getByRole("button", { name: "Create task", exact: true })).toBeVisible();
+			await expect(toolbar.getByTestId("viewing-system-project-device-filter")).toBeVisible();
+			await expect(toolbar.getByTestId("viewing-system-view-controls")).toBeVisible();
+			if (scenario.view === "focus") {
+				await expect(toolbar.getByRole("button", { name: "隐藏任务列表", exact: true })).toBeVisible();
+				await expect(toolbar.getByRole("button", { name: "已删除 Task", exact: true })).toBeVisible();
+			}
+			const metrics = await toolbar.evaluate((bar) => {
+				const barRect = bar.getBoundingClientRect();
+				const buttons = [...bar.querySelectorAll<HTMLButtonElement>("button")].map((button) => {
+					const rect = button.getBoundingClientRect();
+					return {
+						label: button.getAttribute("aria-label") ?? button.textContent?.trim() ?? "",
+						top: rect.top,
+						bottom: rect.bottom,
+						left: rect.left,
+						right: rect.right,
+						height: rect.height,
+						scrollWidth: button.scrollWidth,
+						clientWidth: button.clientWidth,
+					};
+				});
+				return { barLeft: barRect.left, barRight: barRect.right, buttons };
+			});
+			expect(metrics.buttons.length).toBeGreaterThanOrEqual(scenario.view === "focus" ? 5 : 3);
+			for (const button of metrics.buttons) {
+				expect(button.height, button.label).toBeGreaterThanOrEqual(27);
+				expect(button.height, button.label).toBeLessThanOrEqual(29);
+				expect(button.left, button.label).toBeGreaterThanOrEqual(metrics.barLeft - 1);
+				expect(button.right, button.label).toBeLessThanOrEqual(metrics.barRight + 1);
+				if (button.label === "Create task") {
+					expect(button.scrollWidth, "Create task 文本不得溢出按钮盒").toBeLessThanOrEqual(button.clientWidth + 1);
+				}
+			}
+			for (let index = 0; index < metrics.buttons.length; index++) {
+				for (let otherIndex = index + 1; otherIndex < metrics.buttons.length; otherIndex++) {
+					const first = metrics.buttons[index]!;
+					const second = metrics.buttons[otherIndex]!;
+					const verticallyOverlaps = first.top < second.bottom - 1 && second.top < first.bottom - 1;
+					const horizontallyOverlaps = first.left < second.right - 1 && second.left < first.right - 1;
+					expect(verticallyOverlaps && horizontallyOverlaps, `${first.label} 与 ${second.label} 不得重叠`).toBe(
+						false,
+					);
+				}
+			}
+			expect(pageErrors).toEqual([]);
+		} finally {
+			await context.close();
+		}
+	});
 }
