@@ -87,7 +87,10 @@ import {
 	ensureTaskWorktreeIfDoesntExist,
 	getTaskWorkspacePathInfo,
 } from "../../workspace/task-worktree";
-import { findPairedPeerKanbanInstanceRecordWithAccessToken } from "../paired-peer-kanban-instance-store";
+import {
+	buildOutboundEndpointFromPairedPeerRecord,
+	findPairedPeerKanbanInstanceRecordWithAccessToken,
+} from "../paired-peer-kanban-instance-store";
 import { onPeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access-token-rejection-observation";
 import {
 	classifyPeerKanbanInstanceIngressRequestFailure,
@@ -478,11 +481,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	const endpointFor = async (peerInstanceId: string): Promise<PeerKanbanInstanceIngressEndpoint> => {
 		const peer = await findPairedPeerKanbanInstanceRecordWithAccessToken(peerInstanceId);
 		if (!peer) throw new PeerTaskClaimSourceAccessRevokedError("来源实例已不在本机的配对列表里。");
-		return {
-			ingressBaseUrl: peer.ingressBaseUrl,
-			accessToken: peer.accessToken,
-			persistentKanbanInstanceId: peer.persistentKanbanInstanceId,
-		};
+		return buildOutboundEndpointFromPairedPeerRecord(peer);
 	};
 
 	const clientFor = async (

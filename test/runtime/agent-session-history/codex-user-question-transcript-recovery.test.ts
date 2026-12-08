@@ -339,4 +339,80 @@ describe("Codex 原生问答的实时捕获与恢复投影", () => {
 			}
 		},
 	);
+
+	it("单次恢复每条普通转录行仅 JSON.parse 一次，且保留坏行与异常 request_user_input 的覆盖不足判定", async () => {
+		const codexHome = await mkdtemp(join(tmpdir(), "codex-question-single-pass-parse-"));
+		try {
+			const directory = join(codexHome, "sessions");
+			await mkdir(directory, { recursive: true });
+			const transcriptPath = join(directory, `rollout-2026-10-17T06-00-00-${sessionId}.jsonl`);
+			const metaLine = JSON.stringify({
+				type: "session_meta",
+				timestamp: "2026-10-17T06:00:00.000Z",
+				payload: { id: sessionId, timestamp: "2026-10-17T06:00:00.000Z" },
+			});
+			const ordinaryLines = Array.from({ length: 20 }, (_, index) =>
+				JSON.stringify({
+					type: "response_item",
+					timestamp: "2026-10-17T06:00:01.000Z",
+					payload: {
+						type: "message",
+						role: "assistant",
+						content: [{ type: "output_text", text: `ordinary-marker-${index}` }],
+					},
+				}),
+			);
+			await writeFile(transcriptPath, `${[metaLine, ...ordinaryLines, question("call-single-pass")].join("\n")}\n`);
+
+			const originalJsonParse = JSON.parse;
+			const parseSpy = vi.spyOn(JSON, "parse");
+			let ordinaryParseCount = 0;
+			parseSpy.mockImplementation((text, reviver) => {
+				if (typeof text === "string" && text.includes("ordinary-marker-")) {
+					ordinaryParseCount += 1;
+				}
+				return Reflect.apply(originalJsonParse, JSON, [text, reviver]);
+			});
+			try {
+				const recovered = await recoverCodexUserQuestionsFromKnownConversation({
+					sessionId,
+					transcriptPath,
+					homeDirectoryPath: codexHome,
+				});
+				expect(recovered.coverage).toBe("complete");
+				expect(recovered.exchanges.map((exchange) => exchange.callId)).toEqual(["call-single-pass"]);
+				expect(ordinaryParseCount).toBe(ordinaryLines.length);
+			} finally {
+				parseSpy.mockRestore();
+			}
+
+			// 追加一条无效的 request_user_input 记录：仍正确降级为 incomplete。
+			await writeFile(
+				transcriptPath,
+				`${[
+					metaLine,
+					question("call-single-pass"),
+					JSON.stringify({
+						type: "response_item",
+						timestamp: "2026-10-17T06:00:02.000Z",
+						payload: {
+							type: "function_call",
+							name: "request_user_input",
+							call_id: "call-broken",
+							arguments: "{not-json",
+						},
+					}),
+				].join("\n")}\n`,
+			);
+			const degraded = await recoverCodexUserQuestionsFromKnownConversation({
+				sessionId,
+				transcriptPath,
+				homeDirectoryPath: codexHome,
+			});
+			expect(degraded.coverage).toBe("incomplete");
+			expect(degraded.exchanges.map((exchange) => exchange.callId)).toEqual(["call-single-pass"]);
+		} finally {
+			await rm(codexHome, { recursive: true, force: true });
+		}
+	});
 });

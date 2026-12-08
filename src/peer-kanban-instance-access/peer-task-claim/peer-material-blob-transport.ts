@@ -20,6 +20,11 @@ import {
 import type { RuntimeAppRouter } from "../../trpc/app-router";
 import { notePeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access-token-rejection-observation";
 import {
+	createPeerKanbanInstanceIngressFetch,
+	PeerKanbanInstanceInsecureDowngradeRejectedError,
+	PeerKanbanInstanceTlsCertificateMismatchError,
+} from "../peer-kanban-instance-ingress-tls-transport";
+import {
 	buildPeerKanbanInstanceIngressAuthorizationHeaderValue,
 	PeerKanbanInstanceIngressAccessTokenRejectedError,
 	type PeerKanbanInstanceIngressEndpoint,
@@ -176,7 +181,11 @@ export function createDirectHttpBinaryStreamBlobTransport(input: {
 	idleTimeoutMs: number;
 	fetchImplementation?: typeof fetch;
 }): PeerMaterialBlobTransport {
-	const fetchImpl = input.fetchImplementation ?? fetch;
+	const fetchImpl = createPeerKanbanInstanceIngressFetch({
+		tlsCertificateSha256Fingerprint: input.endpoint.tlsCertificateSha256Fingerprint ?? null,
+		baseFetch: input.fetchImplementation,
+		streamResponseBody: true,
+	});
 	return {
 		transportKind: "direct_http_binary_stream",
 		async downloadBlobRangeToWriter(target, onChunk) {
@@ -249,7 +258,11 @@ export function createDirectHttpBinaryStreamBlobTransport(input: {
 							{ cause: fetchError },
 						);
 					}
-					if (fetchError instanceof PeerMaterialBlobTransientTransferError) {
+					if (
+						fetchError instanceof PeerMaterialBlobTransientTransferError ||
+						fetchError instanceof PeerKanbanInstanceTlsCertificateMismatchError ||
+						fetchError instanceof PeerKanbanInstanceInsecureDowngradeRejectedError
+					) {
 						throw fetchError;
 					}
 					throw new PeerMaterialBlobTransientTransferError(
@@ -260,7 +273,10 @@ export function createDirectHttpBinaryStreamBlobTransport(input: {
 				clearHeaderTimeout();
 				if (response.status === 401) {
 					await response.body?.cancel();
-					if (input.endpoint.persistentKanbanInstanceId) {
+					if (
+						input.endpoint.persistentKanbanInstanceId &&
+						(!input.endpoint.shouldObserveAccessTokenRejection || input.endpoint.shouldObserveAccessTokenRejection())
+					) {
 						notePeerKanbanInstanceAccessTokenRejected(input.endpoint.persistentKanbanInstanceId);
 					}
 					throw new PeerKanbanInstanceIngressAccessTokenRejectedError();

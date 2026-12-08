@@ -73,6 +73,7 @@ import {
 	taskClosureRequestSchema,
 } from "../core/task-closure-contract";
 import { validateExternalWorkflowRunBindingUpdate } from "../core/task-external-workflow-run-binding";
+import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import {
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummaryForTaskId,
@@ -356,11 +357,18 @@ function assertTaskCardIncarnationMatchesExpected(
 	expectedCreatedAt: number | undefined,
 ): void {
 	if (expectedCreatedAt !== undefined && taskCard.createdAt !== expectedCreatedAt) {
-		throw new TRPCError({
-			code: "CONFLICT",
-			message: "这张任务卡已被删除并重建；原关联引用不能操作新的同 ID 任务，请刷新后重试。",
-		});
+		throw new TaskIncarnationIdentityConflictError(
+			"这张任务卡已被删除并重建；原关联引用不能操作新的同 ID 任务，请刷新后重试。",
+		);
 	}
+}
+
+function clearUnspawnedBacklogStartLaunchEvidence(operation: BacklogTaskStartReadinessOperation): void {
+	operation.agentProcessLaunchMayHaveBegunAtEpochMs = null;
+	operation.agentProcessLaunchConfirmedAtEpochMs = undefined;
+	operation.launchingSessionSnapshot = null;
+	operation.initialPromptSha256 = null;
+	operation.handedInitialPromptSha256 = null;
 }
 
 function findTaskCardWithBoardColumnOrThrowNotFound(
@@ -1870,7 +1878,7 @@ export function createTaskCardActionApi(
 									);
 									assertBacklogTaskStartNotStoppedAtLaunchBoundary(readinessOperation);
 								} catch (error) {
-									readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs = null;
+									clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
 									try {
 										const afterGateFailure = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
 											workspaceScope,
@@ -1895,8 +1903,7 @@ export function createTaskCardActionApi(
 				);
 				if (!started.ok) {
 					if (readinessOperation && started.agentProcessConfirmedNotSpawned) {
-						readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs = null;
-						readinessOperation.launchingSessionSnapshot = null;
+						clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
 					}
 					return await buildResponse({
 						agentSessionStartOutcome: "agent_session_start_failed",

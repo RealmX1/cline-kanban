@@ -90,7 +90,11 @@ import {
 	probePersistedAgentTranscriptModelIdentityForAgentNativeConversationSession,
 	supportsPersistedAgentTranscriptLastConversationModelProbe,
 } from "../agent-session-history/persisted-agent-transcript-last-conversation-model-probe";
-import { loadTaskConversationHistoryPage } from "../agent-session-history/task-conversation-history-page";
+import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
+import {
+	loadTaskConversationHistoryMessageBodies,
+	loadTaskConversationHistoryPage,
+} from "../agent-session-history/task-conversation-history-page";
 import type { RuntimeConfigState } from "../config/runtime-config";
 import { updateGlobalRuntimeConfig, updateRuntimeConfig } from "../config/runtime-config";
 import {
@@ -1244,7 +1248,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				notice: "正在分页核对创建时原生来源历史，未投递尚未证明归属的声明。",
 			};
 		},
-		readHistory: (scope, request) => runtimeApi.getTaskConversationHistoryPage(scope, request),
+		readHistory: (scope, request) =>
+			runtimeApi.getTaskConversationHistoryPage(scope, request, { skipHistoryCacheWriteThrough: true }),
 		enqueueReport: (scope, request) =>
 			runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(scope, request, {
 				decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
@@ -1271,7 +1276,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		},
 	});
 	const taskFileDownloads = createTaskFileDownloadService((scope, input) =>
-		runtimeApi.getTaskConversationHistoryPage(scope, input),
+		runtimeApi.getTaskConversationHistoryPage(scope, input, { skipHistoryCacheWriteThrough: true }),
 	);
 	// 程序化消息（空闲投递队列与即时 task message 共用）唤醒不在跑的会话。判据分两层：
 	//   - 会话层：纯谓词 resolveInactivityReclaimedAgentSessionWakeEligibility。默认只认「被看板空闲回收、
@@ -3280,13 +3285,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			let decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
 			const taskId = input.taskId?.trim();
 			let transcriptRecoveryNotice: string | null = null;
+			const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
+			let currentCard:
+				| Awaited<ReturnType<typeof loadWorkspaceBoardById>>["columns"][number]["cards"][number]
+				| undefined;
 			if (taskId) {
-				const manager = await deps.getScopedTerminalManager(workspaceScope);
-				const currentSummary = manager.getSummary(taskId);
+				const currentSummary = terminalManager.getSummary(taskId);
 				const currentBoard = await loadWorkspaceBoardById(workspaceScope.workspaceId);
-				const currentCard = currentBoard.columns
-					.flatMap((column) => column.cards)
-					.find((card) => card.id === taskId);
+				currentCard = currentBoard.columns.flatMap((column) => column.cards).find((card) => card.id === taskId);
 				const initialization = currentCard?.taskAgentSessionInitialization;
 				const identity = currentSummary?.agentNativeConversationSessionIdentity;
 				const sessionId =
@@ -3310,39 +3316,39 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					transcriptRecoveryNotice = "暂时无法确认旧对话归属，旧问答记录尚未恢复。";
 				}
 			}
-			const reconciliationManager = await deps.getScopedTerminalManager(workspaceScope);
 			const reconciliationAcpService = decisions.some(
 				(decision) => decision.sessionTransport === "acp_stdio_subprocess",
 			)
 				? await deps.getScopedAcpTaskSessionService(workspaceScope)
 				: null;
+			let reconciledAnyAnsweredDecision = false;
 			for (const decision of decisions) {
 				if (
 					(!taskId || decision.taskId === taskId) &&
 					decision.status === "answered" &&
 					!decision.answerHandledConfirmation &&
 					decision.answerDeliveryState !== "delivered"
-				)
+				) {
+					reconciledAnyAnsweredDecision = true;
 					await reconcileAgentRaisedPendingUserDecisionAnswerDelivery({
 						workspaceId: workspaceScope.workspaceId,
 						decisionId: decision.decisionId,
-						getSummary: (id) => reconciliationAcpService?.getSummary(id) ?? reconciliationManager.getSummary(id),
+						getSummary: (id) => reconciliationAcpService?.getSummary(id) ?? terminalManager.getSummary(id),
 					});
+				}
 			}
-			decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
+			if (reconciledAnyAnsweredDecision) {
+				decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
+			}
 			const alreadyHasOpenDecisionForTask =
 				taskId !== undefined &&
 				decisions.some((decision) => decision.taskId === taskId && isOpenAgentRaisedPendingUserDecision(decision));
-			if (taskId && !alreadyHasOpenDecisionForTask) {
+			if (taskId && !alreadyHasOpenDecisionForTask && currentCard) {
 				// 历史补录只在用户打开一个具体任务时触发。Claude 只查该 worktree 可直接寻址的目录；
 				// Codex 只接受卡片已知的精确 session id，绝不为此跑全盘 rollout 内容扫描。
-				const board = await loadWorkspaceBoardById(workspaceScope.workspaceId);
-				const card = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === taskId);
-				if (card) {
-					const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
-					const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
-					const agentId =
-						terminalManager.getSummary(taskId)?.agentId ?? card.agentId ?? scopedRuntimeConfig.selectedAgentId;
+				const knownAgentId = terminalManager.getSummary(taskId)?.agentId ?? currentCard.agentId;
+				const agentId = knownAgentId ?? (await deps.loadScopedRuntimeConfig(workspaceScope)).selectedAgentId;
+				if (agentId === "claude") {
 					let taskCwd: string | null = null;
 					try {
 						taskCwd = isHomeAgentSessionId(taskId)
@@ -3350,23 +3356,22 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							: await resolveTaskCwd({
 									cwd: workspaceScope.workspacePath,
 									taskId,
-									baseRef: card.baseRef,
+									baseRef: currentCard.baseRef,
 									ensure: false,
-									worktreeMode: card.worktreeMode,
+									worktreeMode: currentCard.worktreeMode,
 								});
 					} catch {
 						// Worktree 已不存在时不为了 salvage 重建它；这是只读、按需的保守恢复。
 					}
-					const knownSessionInitialization = card.taskAgentSessionInitialization;
-					const salvaged =
-						agentId === "claude" && taskCwd
-							? await salvageLatestUnansweredClaudeUserQuestionForTask({
-									workspacePath: taskCwd,
-									...(knownSessionInitialization?.sourceAgentId === "claude"
-										? { knownSessionId: knownSessionInitialization.sourceSessionId }
-										: {}),
-								})
-							: null;
+					const knownSessionInitialization = currentCard.taskAgentSessionInitialization;
+					const salvaged = taskCwd
+						? await salvageLatestUnansweredClaudeUserQuestionForTask({
+								workspacePath: taskCwd,
+								...(knownSessionInitialization?.sourceAgentId === "claude"
+									? { knownSessionId: knownSessionInitialization.sourceSessionId }
+									: {}),
+							})
+						: null;
 					if (salvaged) {
 						const summary = terminalManager.getSummary(taskId);
 						await recordAgentRaisedPendingUserDecision(workspaceScope.workspaceId, {
@@ -4205,7 +4210,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				};
 			}
 		},
-		getTaskConversationHistoryPage: async (workspaceScope, input) => {
+		getTaskConversationHistoryPage: async (workspaceScope, input, options) => {
 			// 仅从持久快照读取，历史查询不取得 terminal manager。
 			const readSnapshot = async () => {
 				const state = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
@@ -4217,6 +4222,25 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}).sessionsWithoutSummariesOwnedByOtherWorkspaces;
 				const card = findWorkspaceBoardCard(state.board, input.workspaceTaskId);
 				return { card, sessions, summary: sessions[input.taskConversationSessionId] };
+			};
+			const historyRequestOrderWatermark = getTaskConversationHistoryCacheStore().allocateRequestOrderWatermark();
+			const recordLocalHistoryPageToCache = (
+				card: ReturnType<typeof findWorkspaceBoardCard>,
+				page: Awaited<ReturnType<typeof loadTaskConversationHistoryPage>>,
+			) => {
+				if (options?.skipHistoryCacheWriteThrough || page.availability === "unavailable") return;
+				getTaskConversationHistoryCacheStore().mergeHistoryPage(
+					{
+						workspaceId: workspaceScope.workspaceId,
+						workspaceTaskId: input.workspaceTaskId,
+						taskConversationSessionId: input.taskConversationSessionId,
+						taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
+					},
+					input,
+					page,
+					0,
+					historyRequestOrderWatermark,
+				);
 			};
 			const initial = await readSnapshot();
 			const retainedMessages =
@@ -4235,19 +4259,32 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				retainedMessages,
 				nativeHistoryScope: workspaceScope,
 			});
-			if (!page.nativeHistoryLookup) return page;
+			if (!page.nativeHistoryLookup) {
+				recordLocalHistoryPageToCache(initial.card, page);
+				return page;
+			}
 			const current = await readSnapshot();
 			const superseded =
 				nativeHistoryOwnershipFingerprint(initial.card, initial.summary, initial.sessions) !==
 				nativeHistoryOwnershipFingerprint(current.card, current.summary, current.sessions);
-			if (!superseded) return page;
+			if (!superseded) {
+				recordLocalHistoryPageToCache(initial.card, page);
+				return page;
+			}
 			// 读取期间补写身份或更换任务代次时，只以新快照及权威绑定回应。
 			if (
 				initial.card?.createdAt === current.card?.createdAt &&
 				!input.cursor &&
 				current.summary?.agentNativeConversationSessionIdentity
-			)
-				return loadTaskConversationHistoryPage({ request: input, card: current.card, sessions: current.sessions });
+			) {
+				const retryPage = await loadTaskConversationHistoryPage({
+					request: input,
+					card: current.card,
+					sessions: current.sessions,
+				});
+				recordLocalHistoryPageToCache(current.card, retryPage);
+				return retryPage;
+			}
 			return {
 				availability: "unavailable",
 				messages: [],
@@ -4255,6 +4292,36 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				unavailabilityReason: "snapshot_invalid",
 				notice: "原生会话归属在读取期间发生变化，请刷新后重试。",
 			};
+		},
+		getTaskConversationHistoryMessageBodies: async (workspaceScope, input) => {
+			const state = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+			const sessions = removeTaskSessionSummariesOwnedByOtherWorkspaces({
+				workspaceId: workspaceScope.workspaceId,
+				workspaceRepositoryPath: workspaceScope.workspacePath,
+				taskWorktreesHomePath: getTaskWorktreesHomePath(),
+				sessions: state.sessions,
+			}).sessionsWithoutSummariesOwnedByOtherWorkspaces;
+			const card = findWorkspaceBoardCard(state.board, input.workspaceTaskId);
+			const response = await loadTaskConversationHistoryMessageBodies({
+				request: input,
+				card,
+				sessions,
+				nativeHistoryScope: workspaceScope,
+			});
+			if (response.availability !== "unavailable") {
+				getTaskConversationHistoryCacheStore().mergeMessageBodies(
+					{
+						workspaceId: workspaceScope.workspaceId,
+						workspaceTaskId: input.workspaceTaskId,
+						taskConversationSessionId: input.taskConversationSessionId,
+						taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
+					},
+					input,
+					response,
+					0,
+				);
+			}
+			return response;
 		},
 		getTaskChatMessages: async (workspaceScope, input) => {
 			try {

@@ -3,6 +3,7 @@ import { hostname } from "node:os";
 import { z } from "zod";
 import {
 	type PeerKanbanInstanceAccessLocalSettings,
+	type PeerKanbanInstanceIngressTlsSettings,
 	type PersistentKanbanInstanceIdentity,
 	peerKanbanInstanceAccessLocalSettingsSchema,
 	persistentKanbanInstanceIdentitySchema,
@@ -96,10 +97,40 @@ export async function readPeerKanbanInstanceAccessLocalSettings(): Promise<PeerK
 }
 
 export async function updatePeerKanbanInstanceAccessLocalSettings(
-	patch: Partial<PeerKanbanInstanceAccessLocalSettings>,
+	patch: Partial<PeerKanbanInstanceAccessLocalSettings> & {
+		ingressListenerTls?: PeerKanbanInstanceIngressTlsSettings;
+	},
 ): Promise<PeerKanbanInstanceAccessLocalSettings> {
 	return await settingsStore.mutate((current) => {
-		const settings = peerKanbanInstanceAccessLocalSettingsSchema.parse({ ...current.settings, ...patch });
+		const { ingressListenerTls, ...restPatch } = patch;
+		let nextIngressListener =
+			restPatch.ingressListener !== undefined ? restPatch.ingressListener : current.settings.ingressListener;
+		if (
+			restPatch.ingressListener !== undefined &&
+			restPatch.ingressListener !== null &&
+			restPatch.ingressListener.tls === undefined &&
+			current.settings.ingressListener?.tls !== undefined
+		) {
+			// 在文件锁内原子保留既有 TLS 设置：仅修改 host/port 而省略 tls 时绝不把并发刚启用的 TLS 降级回明文。
+			// 如需关闭 TLS，必须显式传入 tls: { mode: "none" }。
+			nextIngressListener = {
+				...restPatch.ingressListener,
+				tls: current.settings.ingressListener.tls,
+			};
+		} else if (restPatch.ingressListener === undefined && ingressListenerTls !== undefined) {
+			if (!current.settings.ingressListener) {
+				throw new Error("当前尚未开启对端入口：请同时指定 --ingress-host 与 --ingress-port。");
+			}
+			nextIngressListener = {
+				...current.settings.ingressListener,
+				tls: ingressListenerTls,
+			};
+		}
+		const settings = peerKanbanInstanceAccessLocalSettingsSchema.parse({
+			...current.settings,
+			...restPatch,
+			ingressListener: nextIngressListener,
+		});
 		return { document: { schemaVersion: 1 as const, settings }, result: settings };
 	});
 }

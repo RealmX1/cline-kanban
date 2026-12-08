@@ -1,9 +1,11 @@
 import { createReadStream } from "node:fs";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
 import { createHTTPHandler } from "@trpc/server/adapters/standalone";
 import {
 	doesPeerKanbanInstanceAccessPermissionLevelSatisfy,
+	isPeerKanbanInstanceIngressListenerTlsEnabled,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
 	type PeerKanbanInstanceAccessorPrincipal,
@@ -24,8 +26,15 @@ import {
 } from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
 import { recordPeerKanbanInstanceIngressAccess } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import { recordActivePeerKanbanInstanceIngressListener } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import {
+	type LoadedPeerKanbanInstanceIngressTlsMaterial,
+	loadConfiguredPeerIngressTlsMaterial,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-tls-certificate";
 import { PeerTaskReleaseRequestRejectedError } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
-import { readPeerKanbanInstanceAccessLocalSettings } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import {
+	readOrCreatePersistentKanbanInstanceIdentity,
+	readPeerKanbanInstanceAccessLocalSettings,
+} from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import { extractBearerToken } from "../security/passcode-manager";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../trpc/app-router";
 import { withCompressedHttpResponses } from "./http-response-compression";
@@ -82,11 +91,24 @@ function writeJson(response: ServerResponse, httpStatus: number, payload: unknow
 	response.end(JSON.stringify(payload));
 }
 
+function normalizeTlsSettingsKey(listener: PeerKanbanInstanceIngressListenerSettings | null): string {
+	if (!listener?.tls || listener.tls.mode === "none") return "none";
+	if (listener.tls.mode === "self_signed") return "self_signed";
+	return `custom_files:${listener.tls.certFilePath}:${listener.tls.keyFilePath}`;
+}
+
 function isSameListener(
 	left: PeerKanbanInstanceIngressListenerSettings | null,
 	right: PeerKanbanInstanceIngressListenerSettings | null,
+	leftTlsFingerprint: string | null,
+	rightTlsFingerprint: string | null,
 ): boolean {
-	return left?.host === right?.host && left?.port === right?.port;
+	return (
+		left?.host === right?.host &&
+		left?.port === right?.port &&
+		normalizeTlsSettingsKey(left) === normalizeTlsSettingsKey(right) &&
+		leftTlsFingerprint === rightTlsFingerprint
+	);
 }
 
 // 协议号不同的来访实例只能握手和读项目目录（界面据此显示「不兼容」而不是空白）；其余请求一律拒绝。
@@ -226,6 +248,18 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			}
 		},
 	);
+
+	let active: {
+		listener: PeerKanbanInstanceIngressListenerSettings;
+		tlsCertificateSha256Fingerprint: string | null;
+		server: Server;
+		connectedSockets: Set<Socket>;
+	} | null = null;
+	let closed = false;
+	// 串行化：并发的设置改动不能让两次换监听交错。
+	let pendingReconciliation: Promise<unknown> = Promise.resolve();
+	let listenRetryTimer: NodeJS.Timeout | null = null;
+	let listenRetryDelayMs = listenRetryInitialDelayMs;
 
 	// 已升级的终端、对端状态流连接以及活跃的二进制材料流：握手/开流时的鉴权只代表那一刻。
 	// grant 之后被撤销或改档，这些长连接/长传输必须及时断开（终端需 act_as_user、材料流需 operate；
@@ -503,17 +537,6 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		compressedTrpcRequestListener(request, response);
 	};
 
-	let active: {
-		listener: PeerKanbanInstanceIngressListenerSettings;
-		server: Server;
-		connectedSockets: Set<Socket>;
-	} | null = null;
-	let closed = false;
-	// 串行化：并发的设置改动不能让两次换监听交错。
-	let pendingReconciliation: Promise<unknown> = Promise.resolve();
-	let listenRetryTimer: NodeJS.Timeout | null = null;
-	let listenRetryDelayMs = listenRetryInitialDelayMs;
-
 	const disconnectLiveConnectionsNoLongerPermittedByTheirGrant = async (): Promise<void> => {
 		const grantIds = new Set<string>([
 			...liveTerminalSocketsByGrantId.keys(),
@@ -648,7 +671,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 	const stopActive = async (): Promise<void> => {
 		const stopping = active;
 		active = null;
-		recordActivePeerKanbanInstanceIngressListener(null);
+		recordActivePeerKanbanInstanceIngressListener(null, null);
 		if (!stopping) return;
 		await new Promise<void>((resolveClose) => {
 			stopping.server.close(() => resolveClose());
@@ -657,6 +680,22 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			for (const socket of stopping.connectedSockets) socket.destroy();
 			stopping.server.closeAllConnections();
 		});
+	};
+
+	const scheduleListenRetry = (reasonMessage: string, listener: PeerKanbanInstanceIngressListenerSettings): void => {
+		// 入口起不来（端口被占、地址还没就绪、证书暂不可读）不能拖垮本机看板：告警后继续，并按退避间隔自动重试——
+		// 开机时网络地址晚于 runtime 就绪是常态，而这台机器可能没有人能上去手动重试。
+		deps.warn(
+			`对端入口未能在 ${listener.host}:${listener.port} 监听，其他实例暂时无法访问本实例，${Math.round(
+				listenRetryDelayMs / 1000,
+			)} 秒后重试：${reasonMessage}`,
+		);
+		listenRetryTimer = setTimeout(() => {
+			listenRetryTimer = null;
+			void enqueue(reconcile).catch(() => undefined);
+		}, listenRetryDelayMs);
+		listenRetryTimer.unref();
+		listenRetryDelayMs = Math.min(listenRetryDelayMs * 2, LISTEN_RETRY_MAXIMUM_DELAY_MS);
 	};
 
 	const reconcile = async (): Promise<PeerKanbanInstanceIngressListenerSettings | null> => {
@@ -673,7 +712,29 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				deps.warn(`对端入口设置无法读取，入口保持关闭：${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
-		if (isSameListener(active?.listener ?? null, wanted)) {
+		let wantedTlsMaterial: LoadedPeerKanbanInstanceIngressTlsMaterial | null = null;
+		if (wanted && isPeerKanbanInstanceIngressListenerTlsEnabled(wanted)) {
+			try {
+				const identity = await readOrCreatePersistentKanbanInstanceIdentity();
+				wantedTlsMaterial = await loadConfiguredPeerIngressTlsMaterial(
+					wanted.tls,
+					identity.persistentKanbanInstanceId,
+				);
+			} catch (error) {
+				await stopActive();
+				scheduleListenRetry(error instanceof Error ? error.message : String(error), wanted);
+				return null;
+			}
+		}
+		const wantedTlsFingerprint = wantedTlsMaterial?.sha256Fingerprint ?? null;
+		if (
+			isSameListener(
+				active?.listener ?? null,
+				wanted,
+				active?.tlsCertificateSha256Fingerprint ?? null,
+				wantedTlsFingerprint,
+			)
+		) {
 			if (nextPolicySignature !== null) {
 				const policyChanged =
 					lastObservedLocalPeerAccessPolicySignature !== null &&
@@ -691,11 +752,24 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		await stopActive();
 		if (!wanted) return null;
 		const connectedSockets = new Set<Socket>();
-		const server = createServer(requestListener);
-		server.on("connection", (socket: Socket) => {
+		const server: Server = wantedTlsMaterial
+			? createHttpsServer(
+					{
+						cert: wantedTlsMaterial.certPem,
+						key: wantedTlsMaterial.keyPem,
+						minVersion: "TLSv1.2",
+					},
+					requestListener,
+				)
+			: createHttpServer(requestListener);
+		const trackConnectedSocket = (socket: Socket) => {
 			connectedSockets.add(socket);
 			socket.once("close", () => connectedSockets.delete(socket));
-		});
+		};
+		server.on("connection", trackConnectedSocket);
+		if (wantedTlsMaterial) {
+			server.on("secureConnection", trackConnectedSocket);
+		}
 		// 入口接受两类 WebSocket 升级：
 		// 1. 对端只读状态流（/api/peer-state/ws）：read 及以上档位即可，只推送脱敏后的本机目录与已订阅看板增量；
 		// 2. 任务终端（/api/terminal/io & /api/terminal/control）：要求 grant 达到 act_as_user（视同本人），且禁止非任务 shell。
@@ -789,24 +863,17 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				});
 			});
 		} catch (error) {
-			// 入口起不来（端口被占、地址还没就绪）不能拖垮本机看板：告警后继续，并按退避间隔自动重试——
-			// 开机时网络地址晚于 runtime 就绪是常态，而这台机器可能没有人能上去手动重试。
-			deps.warn(
-				`对端入口未能在 ${wanted.host}:${wanted.port} 监听，其他实例暂时无法访问本实例，${Math.round(
-					listenRetryDelayMs / 1000,
-				)} 秒后重试：${error instanceof Error ? error.message : String(error)}`,
-			);
-			listenRetryTimer = setTimeout(() => {
-				listenRetryTimer = null;
-				void enqueue(reconcile).catch(() => undefined);
-			}, listenRetryDelayMs);
-			listenRetryTimer.unref();
-			listenRetryDelayMs = Math.min(listenRetryDelayMs * 2, LISTEN_RETRY_MAXIMUM_DELAY_MS);
+			scheduleListenRetry(error instanceof Error ? error.message : String(error), wanted);
 			return null;
 		}
 		listenRetryDelayMs = listenRetryInitialDelayMs;
-		active = { listener: wanted, server, connectedSockets };
-		recordActivePeerKanbanInstanceIngressListener(wanted);
+		active = {
+			listener: wanted,
+			tlsCertificateSha256Fingerprint: wantedTlsFingerprint,
+			server,
+			connectedSockets,
+		};
+		recordActivePeerKanbanInstanceIngressListener(wanted, wantedTlsFingerprint);
 		return wanted;
 	};
 

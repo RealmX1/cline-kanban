@@ -109,6 +109,9 @@ describe("对端入口的 procedure 守卫", () => {
 		"peerInstanceAccess.revokeGrant",
 		"peerInstanceAccess.pairWithOwningInstance",
 		"peerInstanceAccess.updateLocalInstanceSettings",
+		"taskConversationHistoryCache.read",
+		"taskConversationHistoryCache.listForWorkspace",
+		"taskConversationHistoryCache.clearSession",
 	])("实例级管理与高危操作 %s 永不对来访实例开放", (path) => {
 		expect(procedurePaths).toContain(path);
 		expect(decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", path)).toMatchObject({
@@ -121,6 +124,9 @@ describe("对端入口的 procedure 守卫", () => {
 		const context = contextFor(principal("read"));
 		// 缺 workspace scope / 输入不合法都说明请求已经越过守卫。
 		expect(await rejectionCodeOf(callProcedure(context, "runtime.getTaskConversationHistoryPage", {}))).toBe(
+			"BAD_REQUEST",
+		);
+		expect(await rejectionCodeOf(callProcedure(context, "runtime.getTaskConversationHistoryMessageBodies", {}))).toBe(
 			"BAD_REQUEST",
 		);
 		expect(await rejectionCodeOf(callProcedure(context, "taskCardAction.readTaskCardWithBoardColumn", {}))).toBe(

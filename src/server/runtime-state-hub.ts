@@ -133,9 +133,13 @@ const TASK_SESSION_STREAM_BATCH_MS = 150;
 // EXPERIMENT_NODE: summary flush 触发的 projects_updated 合并窗口（1 秒）
 const PROJECTS_BROADCAST_COALESCING_WINDOW_AFTER_TASK_SESSION_SUMMARY_FLUSH_MS = 1_000;
 
+export { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 export { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+
 // 启动入口只懒加载本模块，顺带从这里取远端状态源的构造函数。
-export { createPeerKanbanInstanceRuntimeStateSource } from "./peer-kanban-instance-runtime-state-source";
+import { registerPairedPeerConfigurationChangedNotifier } from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
+import { createPeerKanbanInstanceRuntimeStateSource } from "./peer-kanban-instance-runtime-state-source";
+export { createPeerKanbanInstanceRuntimeStateSource };
 
 export interface CreateRuntimeStateHubDependencies {
 	// undefined 使用常驻刻度；null 仅用于隔离的开销对照，不新增运行时设置或推流字段。
@@ -272,6 +276,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			? createRuntimeStateBroadcastCostRecorder()
 			: deps.runtimeStateBroadcastCostRecorder;
 	const peerKanbanInstanceRuntimeStateSource = deps.peerKanbanInstanceRuntimeStateSource ?? null;
+	if (peerKanbanInstanceRuntimeStateSource) {
+		registerPairedPeerConfigurationChangedNotifier(async (peerId) => {
+			if (peerKanbanInstanceRuntimeStateSource.forceRecheckPeer) {
+				await peerKanbanInstanceRuntimeStateSource.forceRecheckPeer(peerId);
+			} else {
+				await peerKanbanInstanceRuntimeStateSource.refreshProjectCatalogs();
+			}
+		});
+	}
 	const isPeerKanbanInstanceWorkspaceId = (workspaceId: string | null | undefined): workspaceId is string =>
 		typeof workspaceId === "string" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
 	const requirePeerKanbanInstanceRuntimeStateSource = (): PeerKanbanInstanceRuntimeStateSource => {
@@ -2800,6 +2813,9 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		close: async () => {
 			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
 			peerKanbanInstanceStatePollTimer = null;
+			if (peerKanbanInstanceRuntimeStateSource) {
+				registerPairedPeerConfigurationChangedNotifier(null);
+			}
 			peerKanbanInstanceRuntimeStateSource?.close?.();
 			for (const peerClient of [...peerStateStreamClients]) {
 				cleanupPeerStateStreamClient(peerClient);

@@ -106,6 +106,7 @@ export type PendingMainSessionHandoverEmptyTerminalState = "in_progress" | "fail
 
 export interface AgentTerminalPanelProps {
 	taskId: string;
+	taskIncarnationCreatedAtEpochMs?: number | null;
 	workspaceId: string | null;
 	terminalEnabled?: boolean;
 	disableTerminalInput?: boolean;
@@ -817,6 +818,7 @@ function TerminalSearchBar({
 
 function AgentTerminalPanelLayout({
 	taskId,
+	taskIncarnationCreatedAtEpochMs = null,
 	workspaceId,
 	summary,
 	onSummary: _onSummary,
@@ -937,11 +939,20 @@ function AgentTerminalPanelLayout({
 	const showCompactHeader = !showSessionToolbar;
 	const isMobile = useIsMobile();
 	const [isTranscriptReaderOpen, setIsTranscriptReaderOpen] = useState(false);
-	const transcriptReaderIdentity = JSON.stringify([workspaceId, taskId]);
+	const transcriptReaderIdentity = JSON.stringify([workspaceId, taskId, taskIncarnationCreatedAtEpochMs ?? null]);
 	const [openedTranscriptReaderIdentity, setOpenedTranscriptReaderIdentity] = useState<string | null>(null);
+	const previousTranscriptReaderIdentityRef = useRef(transcriptReaderIdentity);
 	useEffect(() => {
-		if (isTranscriptReaderOpen) setOpenedTranscriptReaderIdentity(transcriptReaderIdentity);
-	}, [isTranscriptReaderOpen, transcriptReaderIdentity]);
+		if (previousTranscriptReaderIdentityRef.current !== transcriptReaderIdentity) {
+			previousTranscriptReaderIdentityRef.current = transcriptReaderIdentity;
+			if (!isTranscriptReaderOpen) {
+				setOpenedTranscriptReaderIdentity(null);
+			}
+		}
+		if (isTranscriptReaderOpen && isVisible) {
+			setOpenedTranscriptReaderIdentity(transcriptReaderIdentity);
+		}
+	}, [isTranscriptReaderOpen, isVisible, transcriptReaderIdentity]);
 	useImperativeHandle(
 		shortcutInputFocusHandleRef,
 		() => ({
@@ -1432,7 +1443,7 @@ function AgentTerminalPanelLayout({
 						{isSyntheticShellSession ? (
 							<TerminalScrollbackTranscriptReaderPanel
 								taskId={taskId}
-								isVisible={isTranscriptReaderOpen}
+								isVisible={isVisible && isTranscriptReaderOpen}
 								scrollContainerRef={readerScrollContainerRef}
 							/>
 						) : (
@@ -1441,6 +1452,7 @@ function AgentTerminalPanelLayout({
 								workspaceId={workspaceId}
 								workspaceTaskId={summary?.taskConversationSessionMetadata?.workspaceTaskId ?? taskId}
 								taskConversationSessionId={taskId}
+								taskIncarnationCreatedAtEpochMs={taskIncarnationCreatedAtEpochMs}
 								nativeTranscriptBindingKey={JSON.stringify([
 									summary?.agentId,
 									summary?.workspacePath,
@@ -1448,7 +1460,7 @@ function AgentTerminalPanelLayout({
 									summary?.agentNativeConversationSessionIdentity?.nativeSessionId,
 									summary?.agentNativeConversationSessionIdentity?.transcriptPath,
 								])}
-								isVisible={isTranscriptReaderOpen}
+								isVisible={isVisible && isTranscriptReaderOpen}
 								scrollContainerRef={readerScrollContainerRef}
 							/>
 						)}

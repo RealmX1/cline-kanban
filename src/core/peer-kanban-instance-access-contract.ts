@@ -15,6 +15,78 @@ export const PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME =
 
 export const persistentKanbanInstanceIdSchema = z.string().regex(PERSISTENT_KANBAN_INSTANCE_ID_PATTERN);
 
+// 端到端 TLS 证书 DER SHA-256 指纹：64 位小写十六进制。
+export const PEER_KANBAN_INSTANCE_TLS_CERT_SHA256_FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/u;
+export const peerKanbanInstanceTlsCertificateSha256FingerprintSchema = z
+	.string()
+	.regex(PEER_KANBAN_INSTANCE_TLS_CERT_SHA256_FINGERPRINT_PATTERN);
+
+// 允许用户输入带冒号或大小写的指纹（如 openssl 输出格式），归一化为 64 位小写 hex。
+export function normalizePeerKanbanInstanceTlsCertificateSha256Fingerprint(rawFingerprint: string): string {
+	const normalized = rawFingerprint
+		.trim()
+		.replace(/^sha256:/iu, "")
+		.replace(/[:\s-]+/gu, "")
+		.toLowerCase();
+	if (!PEER_KANBAN_INSTANCE_TLS_CERT_SHA256_FINGERPRINT_PATTERN.test(normalized)) {
+		throw new Error("TLS 证书 SHA-256 指纹格式无效：需要 64 位十六进制字符（可含冒号分隔）。");
+	}
+	return normalized;
+}
+
+export const PEER_KANBAN_INSTANCE_REACHABILITY_FAILURE_REASON_CODES = [
+	"local_tunnel_port_not_listening",
+	"tunnel_upstream_unreachable",
+	"tls_certificate_mismatch",
+	"tls_handshake_failed",
+	"remote_port_refused",
+	"connection_timeout",
+	"network_or_dns_unreachable",
+	"access_token_rejected",
+	"protocol_version_mismatch",
+	"peer_ingress_rejected",
+	"unknown_unreachable",
+] as const;
+export const peerKanbanInstanceReachabilityFailureReasonCodeSchema = z.enum(
+	PEER_KANBAN_INSTANCE_REACHABILITY_FAILURE_REASON_CODES,
+);
+export type PeerKanbanInstanceReachabilityFailureReasonCode = z.infer<
+	typeof peerKanbanInstanceReachabilityFailureReasonCodeSchema
+>;
+
+export const PEER_KANBAN_INSTANCE_TRANSPORT_SECURITY_MODES = [
+	"plaintext_http",
+	"tls_pinned_cert",
+	"tls_system_ca",
+] as const;
+export const peerKanbanInstanceTransportSecurityModeSchema = z.enum(PEER_KANBAN_INSTANCE_TRANSPORT_SECURITY_MODES);
+export type PeerKanbanInstanceTransportSecurityMode = z.infer<typeof peerKanbanInstanceTransportSecurityModeSchema>;
+
+export const PEER_KANBAN_INSTANCE_STATE_TRANSPORTS = ["state_stream_ws", "http_polling", "disconnected"] as const;
+export const peerKanbanInstanceStateTransportSchema = z.enum(PEER_KANBAN_INSTANCE_STATE_TRANSPORTS);
+export type PeerKanbanInstanceStateTransport = z.infer<typeof peerKanbanInstanceStateTransportSchema>;
+
+export const PEER_KANBAN_INSTANCE_INGRESS_ENDPOINT_KINDS = [
+	"local_tunnel",
+	"tailnet_direct",
+	"direct_network",
+	"custom",
+] as const;
+export const peerKanbanInstanceIngressEndpointKindSchema = z.enum(PEER_KANBAN_INSTANCE_INGRESS_ENDPOINT_KINDS);
+export type PeerKanbanInstanceIngressEndpointKind = z.infer<typeof peerKanbanInstanceIngressEndpointKindSchema>;
+
+export const peerKanbanInstanceIngressEndpointEntrySchema = z.object({
+	id: z.string().min(1).max(40),
+	label: z.string().min(1).max(60),
+	baseUrl: z.string().min(1),
+	kind: peerKanbanInstanceIngressEndpointKindSchema.default("custom"),
+});
+export type PeerKanbanInstanceIngressEndpointEntry = z.infer<typeof peerKanbanInstanceIngressEndpointEntrySchema>;
+
+export const PEER_KANBAN_INSTANCE_ENDPOINT_SELECTION_MODES = ["manual", "auto_failover"] as const;
+export const peerKanbanInstanceEndpointSelectionModeSchema = z.enum(PEER_KANBAN_INSTANCE_ENDPOINT_SELECTION_MODES);
+export type PeerKanbanInstanceEndpointSelectionMode = z.infer<typeof peerKanbanInstanceEndpointSelectionModeSchema>;
+
 // 三档权限，逐级包含。档位只管「能做什么」；「标记来源」与档位无关，所属实例对每一次来访写操作都记下来源
 //（来访记录，见 peer-kanban-instance-ingress-access-log.ts）。operate 与 act_as_user 的分界是「所属机器的 agent
 // 能不能看到操作来自别的设备」：
@@ -52,11 +124,30 @@ export const persistentKanbanInstanceIdentitySchema = z.object({
 });
 export type PersistentKanbanInstanceIdentity = z.infer<typeof persistentKanbanInstanceIdentitySchema>;
 
+export const peerKanbanInstanceIngressTlsSettingsSchema = z.discriminatedUnion("mode", [
+	z.object({ mode: z.literal("none") }),
+	z.object({ mode: z.literal("self_signed") }),
+	z.object({
+		mode: z.literal("custom_files"),
+		certFilePath: z.string().min(1),
+		keyFilePath: z.string().min(1),
+	}),
+]);
+export type PeerKanbanInstanceIngressTlsSettings = z.infer<typeof peerKanbanInstanceIngressTlsSettingsSchema>;
+
 export const peerKanbanInstanceIngressListenerSettingsSchema = z.object({
 	host: z.string().min(1),
 	port: z.number().int().min(1).max(65535),
+	// 缺省按 none（明文 HTTP）处理，向后兼容旧设置文件；经中转 VPS 传输时应启用 self_signed 或 custom_files。
+	tls: peerKanbanInstanceIngressTlsSettingsSchema.optional(),
 });
 export type PeerKanbanInstanceIngressListenerSettings = z.infer<typeof peerKanbanInstanceIngressListenerSettingsSchema>;
+
+export function isPeerKanbanInstanceIngressListenerTlsEnabled(
+	listener: PeerKanbanInstanceIngressListenerSettings | null | undefined,
+): boolean {
+	return listener?.tls !== undefined && listener.tls.mode !== "none";
+}
 
 export const peerKanbanInstanceAccessLocalSettingsSchema = z.object({
 	// 「能否接收新任务」与访问权限是两个独立维度：关着时即使来访方有 operate 也拒绝建卡。
@@ -91,6 +182,8 @@ export const peerKanbanInstancePairingCodePayloadSchema = z.object({
 	owningDisplayName: z.string(),
 	grantId: z.string(),
 	accessToken: z.string().min(32),
+	// 所属实例启用了端到端 TLS 入口时携带证书 DER SHA-256 指纹，供来访实例固定（pin）防中转窃听/MITM。
+	tlsCertificateSha256Fingerprint: peerKanbanInstanceTlsCertificateSha256FingerprintSchema.optional(),
 });
 export type PeerKanbanInstancePairingCodePayload = z.infer<typeof peerKanbanInstancePairingCodePayloadSchema>;
 
@@ -114,7 +207,15 @@ export function decodePeerKanbanInstancePairingCode(pairingCode: string): PeerKa
 export const pairedPeerKanbanInstanceSummarySchema = z.object({
 	persistentKanbanInstanceId: persistentKanbanInstanceIdSchema,
 	displayName: z.string(),
+	// 兼容旧字段：始终等于当前激活端点的 baseUrl。
 	ingressBaseUrl: z.string(),
+	// 单对端有序候选端点列表（按优先级排列）；旧数据缺省时读侧归一化为单条目列表。
+	ingressEndpoints: z.array(peerKanbanInstanceIngressEndpointEntrySchema).min(1).optional(),
+	// 当前持久首选/生效端点 ID（manual 模式下固定使用，auto_failover 模式下作为粘性初始端点）。
+	activeIngressEndpointId: z.string().min(1).optional(),
+	endpointSelectionMode: peerKanbanInstanceEndpointSelectionModeSchema.optional(),
+	// 固定的端到端 TLS 证书 SHA-256 指纹；null 表示未 pin（走明文 HTTP 或系统 CA）。
+	tlsCertificateSha256Fingerprint: peerKanbanInstanceTlsCertificateSha256FingerprintSchema.nullable().optional(),
 	grantId: z.string(),
 	addedAtEpochMs: z.number(),
 });
@@ -177,25 +278,35 @@ export const localKanbanInstancePeerAccessOverviewSchema = z.object({
 	kanbanRuntimeCodeVersion: z.string(),
 	// 当前这个 runtime 进程实际在监听的对端入口；监听失败（端口被占、地址未就绪）时与 settings.ingressListener 不同。
 	activeIngressListenerInThisRuntimeProcess: peerKanbanInstanceIngressListenerSettingsSchema.nullable(),
+	// 当前正在监听的对端入口使用的 TLS 证书 DER SHA-256 指纹；未启用 TLS 或入口未监听时为 null。
+	activeIngressTlsCertificateSha256Fingerprint: peerKanbanInstanceTlsCertificateSha256FingerprintSchema
+		.nullable()
+		.optional(),
+	// 已配置 TLS 模式对应的证书指纹（即便入口暂未监听，也可供管理员核对或签发配对码前确认）。
+	configuredIngressTlsCertificateSha256Fingerprint: peerKanbanInstanceTlsCertificateSha256FingerprintSchema
+		.nullable()
+		.optional(),
 	// 需要管理员留意的事项（例如入口绑在了没有网络层加密的地址上）。没有则为空数组。
 	warnings: z.array(z.string()),
 });
 
-// 对端入口是明文 HTTP：令牌与任务内容不加密，传输安全依赖网络层。
-// - loopback：只有本机进程能连（典型用法是经 SSH 端口转发访问），无需提示；
+// 对端入口未开启 TLS 时是明文 HTTP：令牌与任务内容不加密，传输安全依赖网络层。
+// - 已开启端到端 TLS：传输内容与令牌已加密，无需再报明文告警；
+// - loopback：只有本机进程能连（典型用法是经本地隧道转发访问），无需提示；
 // - 100.64.0.0/10：Tailscale 分配的 tailnet 地址，链路由 WireGuard 加密，无需提示；
 // - 其余（0.0.0.0、局域网地址、公网地址）：同网段的任何设备都能看到令牌，必须提示。
 export function describePeerKanbanInstanceIngressListenerExposureWarnings(
 	listener: PeerKanbanInstanceIngressListenerSettings | null,
 ): string[] {
 	if (!listener) return [];
+	if (isPeerKanbanInstanceIngressListenerTlsEnabled(listener)) return [];
 	const host = listener.host.trim().toLowerCase();
 	const isLoopback = host === "localhost" || host === "::1" || host === "[::1]" || /^127\./u.test(host);
 	const tailnetMatch = /^100\.(\d{1,3})\./u.exec(host);
 	const isTailnetAddress = tailnetMatch !== null && Number(tailnetMatch[1]) >= 64 && Number(tailnetMatch[1]) <= 127;
 	if (isLoopback || isTailnetAddress) return [];
 	return [
-		`对端入口绑定在 ${listener.host}，它是明文 HTTP：访问令牌和任务内容在这个网络上不加密。请只绑定到 tailnet 这类已加密网络的地址，或绑定 127.0.0.1 并经 SSH 端口转发访问。`,
+		`对端入口绑定在 ${listener.host}，它是明文 HTTP：访问令牌和任务内容在这个网络上不加密。请只绑定到 tailnet 这类已加密网络的地址，或启用端到端 TLS（--ingress-tls self-signed），或绑定 127.0.0.1 并经加密隧道访问。`,
 	];
 }
 export type LocalKanbanInstancePeerAccessOverviewResponse = z.infer<typeof localKanbanInstancePeerAccessOverviewSchema>;
@@ -204,6 +315,8 @@ export const peerKanbanInstanceAccessLocalSettingsUpdateRequestSchema = z.object
 	acceptsNewTasksFromPeerInstances: z.boolean().optional(),
 	releasesTasksToPeerInstances: z.boolean().optional(),
 	ingressListener: peerKanbanInstanceIngressListenerSettingsSchema.nullable().optional(),
+	// 原子仅更新既有入口的 TLS 模式（保留文件锁内最新的 host/port），避免并发改端口与改 TLS 相互覆盖。
+	ingressListenerTls: peerKanbanInstanceIngressTlsSettingsSchema.optional(),
 });
 
 export const peerKanbanInstanceAccessGrantIssueRequestSchema = z.object({
@@ -219,6 +332,11 @@ export const peerKanbanInstanceAccessGrantIssueResponseSchema = z.object({
 export const peerKanbanInstancePairingRequestSchema = z.object({
 	ingressBaseUrl: z.string().min(1),
 	pairingCode: z.string().min(1),
+	endpointId: z.string().min(1).max(40).optional(),
+	endpointLabel: z.string().min(1).max(60).optional(),
+	endpointKind: peerKanbanInstanceIngressEndpointKindSchema.optional(),
+	// 允许覆盖或显式指定证书指纹；若配对码已内置指纹且传入值不同则会拒绝防误配。
+	tlsCertificateSha256Fingerprint: z.string().min(1).nullable().optional(),
 });
 export const peerKanbanInstancePairingResponseSchema = z.object({
 	peer: pairedPeerKanbanInstanceSummarySchema,
@@ -231,14 +349,82 @@ export const pairedPeerKanbanInstanceCheckResultSchema = z.discriminatedUnion("r
 		handshake: peerKanbanInstanceIngressHandshakeResponseSchema,
 		compatibility: z.enum(["compatible", "protocol_version_mismatch"]),
 		kanbanRuntimeCodeVersionMatchesLocal: z.boolean(),
+		activeEndpointId: z.string().nullable().optional(),
+		activeBaseUrl: z.string().optional(),
+		roundTripLatencyMs: z.number().nonnegative().optional(),
+		transportSecurityMode: peerKanbanInstanceTransportSecurityModeSchema.optional(),
 	}),
 	z.object({
 		reachable: z.literal(false),
 		failureKind: z.enum(["unreachable", "access_denied", "peer_reported_error"]),
+		failureReasonCode: peerKanbanInstanceReachabilityFailureReasonCodeSchema.optional(),
+		testedEndpointId: z.string().nullable().optional(),
+		testedBaseUrl: z.string().optional(),
 		message: z.string(),
 	}),
 ]);
 export const pairedPeerKanbanInstanceCheckResponseSchema = z.object({
 	peer: pairedPeerKanbanInstanceSummarySchema,
 	check: pairedPeerKanbanInstanceCheckResultSchema,
+});
+
+export const pairedPeerKanbanInstanceEndpointProbeResultSchema = z.object({
+	endpoint: peerKanbanInstanceIngressEndpointEntrySchema,
+	isActive: z.boolean(),
+	check: pairedPeerKanbanInstanceCheckResultSchema,
+});
+export type PairedPeerKanbanInstanceEndpointProbeResult = z.infer<
+	typeof pairedPeerKanbanInstanceEndpointProbeResultSchema
+>;
+
+export const probePairedPeerKanbanInstanceEndpointsResponseSchema = z.object({
+	peer: pairedPeerKanbanInstanceSummarySchema,
+	probes: z.array(pairedPeerKanbanInstanceEndpointProbeResultSchema),
+});
+
+export const updatePairedPeerKanbanInstanceEndpointsRequestSchema = z.object({
+	instance: z.string().min(1),
+	// 整体替换有序候选列表（传参时必须非空，按数组顺序决定优先级）。
+	ingressEndpoints: z.array(peerKanbanInstanceIngressEndpointEntrySchema).min(1).optional(),
+	// 切换当前活跃端点 ID（必须在更新后的候选列表中存在）。
+	activeIngressEndpointId: z.string().min(1).optional(),
+	endpointSelectionMode: peerKanbanInstanceEndpointSelectionModeSchema.optional(),
+	// 显式更新/轮换或清除固定指纹（undefined 表示保持不变）。
+	tlsCertificateSha256Fingerprint: z.string().min(1).nullable().optional(),
+	// 仅在显式允许时才允许将已 pin 指纹的对端改为明文 http:// 端点。
+	allowInsecureHttpDowngrade: z.boolean().optional(),
+	// 默认先对生效端点做一次握手校验，确认目标仍是同一持久实例；离线改配置可传 true 跳过。
+	skipHandshakeVerification: z.boolean().optional(),
+});
+export type UpdatePairedPeerKanbanInstanceEndpointsRequest = z.infer<
+	typeof updatePairedPeerKanbanInstanceEndpointsRequestSchema
+>;
+
+export const updatePairedPeerKanbanInstanceEndpointsResponseSchema = z.object({
+	peer: pairedPeerKanbanInstanceSummarySchema,
+	handshake: peerKanbanInstanceIngressHandshakeResponseSchema.nullable(),
+});
+
+// 面向 83e8f Web UI 与 CLI 的合并视图：静态配对配置 + 本机运行态实时连接信息。
+export const pairedPeerKanbanInstanceLiveStatusSchema = z.object({
+	peer: pairedPeerKanbanInstanceSummarySchema,
+	reachabilityStatus: z.enum(["reachable", "unreachable", "access_denied", "peer_reported_error", "unknown"]),
+	reachabilityFailureReasonCode: peerKanbanInstanceReachabilityFailureReasonCodeSchema.nullable(),
+	reachabilityMessage: z.string().nullable(),
+	lastSuccessfulReadAtEpochMs: z.number().nullable(),
+	activeIngressEndpointId: z.string().nullable(),
+	activeIngressEndpointLabel: z.string().nullable(),
+	activeIngressEndpointBaseUrl: z.string(),
+	transportSecurityMode: peerKanbanInstanceTransportSecurityModeSchema,
+	activeStateTransport: peerKanbanInstanceStateTransportSchema,
+	grantedPermissionLevel: peerKanbanInstanceAccessPermissionLevelSchema.nullable(),
+	acceptsNewTasksFromPeerInstances: z.boolean().nullable(),
+	releasesTasksToPeerInstances: z.boolean().nullable(),
+	peerProtocolVersionCompatible: z.boolean().nullable(),
+	lastObservedRoundTripLatencyMs: z.number().nonnegative().nullable(),
+});
+export type PairedPeerKanbanInstanceLiveStatus = z.infer<typeof pairedPeerKanbanInstanceLiveStatusSchema>;
+
+export const listPairedPeerKanbanInstancesWithLiveStatusResponseSchema = z.object({
+	peers: z.array(pairedPeerKanbanInstanceLiveStatusSchema),
 });

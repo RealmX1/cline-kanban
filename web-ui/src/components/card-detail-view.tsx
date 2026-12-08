@@ -1269,15 +1269,16 @@ export function CardDetailView({
 	const scrollPeerTranscriptReaderByMouseWheelLines = useCallback((lineDelta: number) => {
 		peerTranscriptReaderScrollContainerRef.current?.scrollBy({ top: lineDelta * 20, behavior: "instant" });
 	}, []);
+	const peerGrantIdForUpgradeCommand = owningPeerKanbanInstance?.grantId ?? "<grantId>";
 	const peerPermissionModeNoticeText =
 		owningPeerKanbanInstance && isPeerInstanceTerminalAccessWithheld
 			? owningPeerKanbanInstance.grantedPermissionLevel === "read"
-				? `「${owningPeerKanbanInstance.displayName}」当前为只读（read）连接档位，已默认以文档阅读模式展示会话记录。如需交互式终端或操作权限，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id <grantId> --permission act_as_user`
+				? `「${owningPeerKanbanInstance.displayName}」授给本机的连接档位当前为只读（read），已默认以文档阅读模式展示会话记录。如需交互式终端或操作权限，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
 				: owningPeerKanbanInstance.grantedPermissionLevel === "operate"
-					? `「${owningPeerKanbanInstance.displayName}」当前为操作（operate）连接档位（未开启交互式终端），已默认以文档阅读模式展示会话记录。如需实时终端，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id <grantId> --permission act_as_user`
+					? `「${owningPeerKanbanInstance.displayName}」授给本机的连接档位当前为操作（operate）（未开启交互式终端），已默认以文档阅读模式展示会话记录。如需实时终端，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
 					: isPeerInstanceTemporarilyDisconnected
 						? `与「${owningPeerKanbanInstance.displayName}」的连接暂时中断，已保留文档阅读模式（只读）。`
-						: `暂未确认「${owningPeerKanbanInstance.displayName}」的交互式终端权限，已默认以文档阅读模式展示会话记录。如需实时终端，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id <grantId> --permission act_as_user`
+						: `暂未确认「${owningPeerKanbanInstance.displayName}」授给本机的交互式终端权限，已默认以文档阅读模式展示会话记录。如需实时终端，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
 			: isPeerInstanceTemporarilyDisconnected && owningPeerKanbanInstance
 				? `与「${owningPeerKanbanInstance.displayName}」的连接暂时中断，已保留当前画面（只读）。`
 				: null;
@@ -1794,10 +1795,16 @@ export function CardDetailView({
 			: null;
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
-			key={JSON.stringify([currentProjectId, selection.card.id, selectedTaskConversationSessionId])}
+			key={JSON.stringify([
+				currentProjectId,
+				selection.card.id,
+				selectedTaskConversationSessionId,
+				selection.card.createdAt,
+			])}
 			workspaceId={currentProjectId}
 			workspaceTaskId={selection.card.id}
 			taskConversationSessionId={selectedTaskConversationSessionId}
+			taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
 			onRestoreTask={
 				!isPeerInstanceWriteDisabled && onRestoreTaskFromTrash
 					? () => onRestoreTaskFromTrash(selection.card.id)
@@ -1892,10 +1899,16 @@ export function CardDetailView({
 				</div>
 			) : null}
 			<TaskConversationTranscriptDocumentReaderPanel
-				key={JSON.stringify([currentProjectId, selection.card.id, selectedTaskConversationSessionId])}
+				key={JSON.stringify([
+					currentProjectId,
+					selection.card.id,
+					selectedTaskConversationSessionId,
+					selection.card.createdAt,
+				])}
 				workspaceId={currentProjectId}
 				workspaceTaskId={selection.card.id}
 				taskConversationSessionId={selectedTaskConversationSessionId}
+				taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
 				nativeTranscriptBindingKey={JSON.stringify([
 					activeTaskConversationSessionSummary?.agentId,
 					activeTaskConversationSessionSummary?.workspacePath,
@@ -1924,6 +1937,7 @@ export function CardDetailView({
 	) : (
 		<AgentTerminalPanel
 			taskId={selectedTaskConversationSessionId}
+			taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
 			shortcutInputFocusHandleRef={terminalShortcutInputFocusHandleRef}
 			workspaceId={currentProjectId}
 			terminalEnabled={isTaskTerminalEnabled}
