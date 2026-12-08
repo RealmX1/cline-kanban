@@ -350,17 +350,17 @@ export type PairedPeerKanbanInstanceCheckResult =
 			handshake: PeerKanbanInstanceIngressHandshakeResponse;
 			compatibility: PeerKanbanInstanceCompatibility;
 			kanbanRuntimeCodeVersionMatchesLocal: boolean;
-			activeEndpointId: string | null;
-			activeBaseUrl: string;
-			roundTripLatencyMs: number;
-			transportSecurityMode: PeerKanbanInstanceTransportSecurityMode;
+			activeEndpointId?: string | null;
+			activeBaseUrl?: string;
+			roundTripLatencyMs?: number;
+			transportSecurityMode?: PeerKanbanInstanceTransportSecurityMode;
 	  }
 	| {
 			reachable: false;
 			failureKind: PeerKanbanInstanceIngressRequestFailureKind;
-			failureReasonCode: PeerKanbanInstanceReachabilityFailureReasonCode;
-			testedEndpointId: string | null;
-			testedBaseUrl: string;
+			failureReasonCode?: PeerKanbanInstanceReachabilityFailureReasonCode;
+			testedEndpointId?: string | null;
+			testedBaseUrl?: string;
 			message: string;
 	  };
 
