@@ -1,16 +1,22 @@
 import { getRuntimeAgentCatalogEntry } from "@runtime-agent-catalog";
-import { resolveLastAgentConversationUserHandoffObservation } from "@runtime-agent-conversation-activity-observation";
+import {
+	resolveLastAgentConversationUserHandoffObservation,
+	resolveLastEffectiveAgentConversationActivityObservation,
+} from "@runtime-agent-conversation-activity-observation";
 import { resolveSessionFacets } from "@runtime-session-activity";
-import { FileText, MessageCircleQuestion, Plus } from "lucide-react";
+import { FileText, MessageCircleQuestion, MessagesSquare, Plus } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ConversationSessionNameEditor } from "@/components/conversation-session-name-editor";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { TruncatedIdentifierChipWithCopyOnClick } from "@/components/shared/truncated-identifier-chip-with-copy-on-click";
+import { describeSingleTaskConversationSessionTimeMetadata } from "@/components/task-conversation-session-activity-description";
 import { TaskOriginalPromptDialog } from "@/components/task-original-prompt-dialog";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
+import { Tooltip } from "@/components/ui/tooltip";
 import { buildProjectTaskDeepLinkUrl } from "@/hooks/app-utils";
+import { useSharedCoarseClockTimestampMs } from "@/hooks/use-shared-coarse-clock";
 import type { RuntimeAgentDefinition, RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import {
 	openSideSessionCreationWorkbench,
@@ -18,6 +24,7 @@ import {
 } from "@/state/side-session-creation-workbench-store";
 import { LocalStorageKey, readLocalStorageItem, writeLocalStorageItem } from "@/storage/local-storage-store";
 import type { BoardCard } from "@/types";
+import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 import { IndependentTaskCreationAction } from "./independent-task-creation-action";
 import { TaskMainSessionHandoverAction } from "./task-main-session-handover-action";
 
@@ -91,6 +98,33 @@ function getMainSessionTurnNumber(summary: RuntimeTaskSessionSummary): number {
 	return summary.latestTurnCheckpoint?.turn ?? (summary.startedAt === null ? 0 : 1);
 }
 
+function TaskConversationSessionActivityTimeBadge({
+	summary,
+	nowMs,
+}: {
+	summary: RuntimeTaskSessionSummary;
+	nowMs: number;
+}): React.ReactElement | null {
+	const activity = resolveLastEffectiveAgentConversationActivityObservation(summary);
+	const handoff = resolveLastAgentConversationUserHandoffObservation(summary);
+	if (!activity && !handoff) return null;
+	const description = describeSingleTaskConversationSessionTimeMetadata(summary, nowMs);
+	return (
+		<Tooltip content={<span className="whitespace-pre-line">{description}</span>}>
+			<span
+				data-task-conversation-session-activity-time-pill=""
+				title={description}
+				className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-[10px] leading-none text-text-tertiary"
+			>
+				<MessagesSquare size={10} className="shrink-0" />
+				{activity
+					? formatCompactElapsedSince(activity.observedAtMs, nowMs)
+					: `交回 ${formatCompactElapsedSince(handoff!.observedAtMs, nowMs)}`}
+			</span>
+		</Tooltip>
+	);
+}
+
 function getSessionStatusLabel(summary: RuntimeTaskSessionSummary): string {
 	const facets = resolveSessionFacets(summary);
 	if (facets.turnOwner === "agent") {
@@ -160,6 +194,7 @@ export function TaskConversationSessionsPanel({
 		request: CreateTaskConversationSessionRequest,
 	) => Promise<{ ok: boolean; message?: string }>;
 }): React.ReactElement {
+	const elapsedNowMs = useSharedCoarseClockTimestampMs();
 	const [isOriginalPromptDialogOpen, setIsOriginalPromptDialogOpen] = useState(false);
 	const panelMounted = useRef(true);
 	const displayedTaskIdentity = JSON.stringify([
@@ -297,8 +332,9 @@ export function TaskConversationSessionsPanel({
 							<span className="text-xs font-medium text-text-primary">
 								{mainSessionSummary.taskConversationSessionMetadata?.conversationSessionName || "Main session"}
 							</span>
-							<span className="ml-auto text-[11px] text-text-tertiary">
-								{getSessionStatusLabel(mainSessionSummary)}
+							<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 text-[11px] text-text-tertiary">
+								<TaskConversationSessionActivityTimeBadge summary={mainSessionSummary} nowMs={elapsedNowMs} />
+								<span>{getSessionStatusLabel(mainSessionSummary)}</span>
 							</span>
 						</div>
 						<p className="mt-1 line-clamp-2 pr-9 text-xs text-text-secondary">{mainSessionUserMessagePreview}</p>
@@ -372,8 +408,9 @@ export function TaskConversationSessionsPanel({
 									{hasUnreadCompletion ? (
 										<span role="img" className="h-2 w-2 rounded-full bg-accent" aria-label="Unread answer" />
 									) : null}
-									<span className="ml-auto text-[11px] text-text-tertiary">
-										{getSessionStatusLabel(summary)}
+									<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 text-[11px] text-text-tertiary">
+										<TaskConversationSessionActivityTimeBadge summary={summary} nowMs={elapsedNowMs} />
+										<span>{getSessionStatusLabel(summary)}</span>
 									</span>
 								</div>
 								<p className="mt-1 line-clamp-2 text-xs text-text-secondary">

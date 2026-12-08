@@ -1,3 +1,4 @@
+import { resolveLastAgentConversationUserHandoffObservation } from "@runtime-agent-conversation-activity-observation";
 import {
 	type CrossProjectTaskSwitcherEntryInProject,
 	type CrossProjectTaskSwitcherPromptCacheWarmthEstimate,
@@ -19,6 +20,7 @@ import { TaskCardActionToolbar } from "@/components/task-card-action-toolbar";
 import { TaskCardBody, type TaskCardBodyCrossProjectTaskSwitcherRowElements } from "@/components/task-card-body";
 import { TaskCardBodyVisualDensityProvider } from "@/components/task-card-body-visual-density-context";
 import { buildTaskCardBusinessProps, type TaskCardActionHandlerBundle } from "@/components/task-card-business-props";
+import { selectPreferredTaskConversationSessionActivityObservations } from "@/components/task-conversation-session-activity-description";
 import { Spinner } from "@/components/ui/spinner";
 import { useCallbackRefHandingOffInListExpansionToggleKeyboardFocusWhenElementIsRemoved } from "@/hooks/use-cross-project-task-switcher-row-in-list-expansion-toggle-keyboard-focus-handoff";
 import type { TaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher } from "@/hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher";
@@ -329,17 +331,43 @@ function OtherProjectExpandedTaskCard({
 				taskCardSnapshot.taskCard,
 				entryInProject.entry,
 			);
+			const snapshotMainSessionSummary =
+				taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory ??
+				taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile ??
+				undefined;
+			const resolvedSessionActivityObservations = selectPreferredTaskConversationSessionActivityObservations(
+				taskCardSnapshot.taskConversationSessionActivityObservations,
+				entryInProject.entry.taskConversationSessionActivityObservations,
+				{ preferSnapshotOnTie: loadState.isCurrentForEntryRefreshKey },
+			);
+			const usesSnapshotObservations =
+				taskCardSnapshot.taskConversationSessionActivityObservations !== undefined &&
+				resolvedSessionActivityObservations !== undefined &&
+				resolvedSessionActivityObservations.length ===
+					taskCardSnapshot.taskConversationSessionActivityObservations.length &&
+				resolvedSessionActivityObservations.every(
+					(item, index) => item === taskCardSnapshot.taskConversationSessionActivityObservations?.[index],
+				);
+			const entryInProjectForCard: CrossProjectTaskSwitcherEntryInProject = usesSnapshotObservations
+				? {
+						...entryInProject,
+						entry: {
+							...entryInProject.entry,
+							taskConversationSessionActivityObservations: resolvedSessionActivityObservations,
+							// 与快照的会话列表保持同源，避免旧目录条目顶层的原主交棒时间错挂到快照中的新主会话。
+							lastAgentConversationUserHandoffObservation: snapshotMainSessionSummary
+								? resolveLastAgentConversationUserHandoffObservation(snapshotMainSessionSummary)
+								: null,
+						},
+					}
+				: entryInProject;
 			return (
 				<TaskCardBody
 					{...buildTaskCardBusinessProps({
 						card: taskCard,
-						taskConversationSessionActivityObservations:
-							entryInProject.entry.taskConversationSessionActivityObservations,
+						taskConversationSessionActivityObservations: resolvedSessionActivityObservations,
 						columnId: taskCardSnapshot.boardColumnIdContainingTaskCard,
-						sessionSummary:
-							taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory ??
-							taskCardSnapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile ??
-							undefined,
+						sessionSummary: snapshotMainSessionSummary,
 						handlers: buildTaskCardActionHandlerBundleForOtherProjectTaskCard({
 							workspaceId,
 							taskCard,
@@ -356,7 +384,7 @@ function OtherProjectExpandedTaskCard({
 					taskCardOwnedByOtherProjectWorkspaceId={workspaceId}
 					crossProjectTaskSwitcherRowElementsMergedIntoCardCopy={buildTaskCardBodyCrossProjectTaskSwitcherRowElements(
 						rowContext,
-						entryInProject,
+						entryInProjectForCard,
 						currentProjectId,
 					)}
 				/>

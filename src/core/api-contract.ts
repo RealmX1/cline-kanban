@@ -1522,6 +1522,9 @@ export const runtimeTaskConversationSessionActivityObservationSchema = z.object(
 	agentId: runtimeAgentIdSchema.nullable(),
 	lastEffectiveAgentConversationActivityObservation:
 		runtimeLastEffectiveAgentConversationActivityObservationSchema.nullable(),
+	lastAgentConversationUserHandoffObservation: runtimeLastAgentConversationUserHandoffObservationSchema
+		.nullable()
+		.optional(),
 });
 export type RuntimeTaskConversationSessionActivityObservation = z.infer<
 	typeof runtimeTaskConversationSessionActivityObservationSchema
@@ -2091,6 +2094,9 @@ export const runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema
 	boardColumnIdContainingTaskCard: runtimeBoardColumnIdSchema,
 	taskSessionSummaryLiveInRuntimeProcessMemory: runtimeTaskSessionSummarySchema.nullable(),
 	taskSessionSummaryPersistedInWorkspaceSessionsFile: runtimeTaskSessionSummarySchema.nullable(),
+	taskConversationSessionActivityObservations: z
+		.array(runtimeTaskConversationSessionActivityObservationSchema)
+		.optional(),
 });
 export const runtimeTaskCardActionApplyTaskStickerEntryMutationRequestSchema = z.object({
 	taskId: z.string().min(1),
