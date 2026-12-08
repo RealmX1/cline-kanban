@@ -504,6 +504,32 @@ export async function markAgentRaisedPendingUserDecisionsReclaimed(
 	});
 }
 
+// 回收执行器在发送终止信号前的最后一拍取消本次终止时，撤销本次尝试写入的 reclaimedAt（严格按同一时间戳匹配，
+// 不影响更早或更晚的真实回收记录）。
+export async function unmarkAgentRaisedPendingUserDecisionsReclaimedForAbortedAttempt(
+	workspaceId: string,
+	taskId: string,
+	reclaimedAt: number,
+	restoredAt: number,
+): Promise<number> {
+	return await enqueueWrite(workspaceId, async () => {
+		const records = await readRawDecisions(workspaceId);
+		let unmarkedCount = 0;
+		const nextRecords = records.map((record) => {
+			if (record.taskId === taskId && record.status === "pending" && record.reclaimedAt === reclaimedAt) {
+				unmarkedCount += 1;
+				return { ...record, reclaimedAt: null, updatedAt: restoredAt };
+			}
+			return record;
+		});
+		if (unmarkedCount === 0) {
+			return 0;
+		}
+		await writeDecisions(workspaceId, nextRecords);
+		return unmarkedCount;
+	});
+}
+
 // 草稿允许空选与未完成问题；只有显式提交才进入 answer / 投递状态机。
 export async function saveAgentRaisedPendingUserDecisionAnswerDraft(
 	workspaceId: string,

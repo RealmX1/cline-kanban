@@ -18,6 +18,15 @@ import type { AgentSessionReclamationRequest } from "./agent-session-inactivity-
 const DEFAULT_GRACEFUL_TIMEOUT_MS = 2_000;
 const DEFAULT_FORCEFUL_TIMEOUT_MS = 500;
 
+// 回收前异步准备工作（写账本、标记待答、枚举后代进程）期间，若会话在真正发送终止信号前的最后一拍
+// 恢复活跃或新上报在途原生后台工作，执行器抛出本错误取消终止，避免 TOCTOU 误杀。
+export class AgentSessionReclamationAbortedBeforeTerminationError extends Error {
+	constructor(message = "会话在回收前恢复活跃或上报在途原生后台工作，已取消本次终止") {
+		super(message);
+		this.name = "AgentSessionReclamationAbortedBeforeTerminationError";
+	}
+}
+
 function resolveReclamationTrigger(
 	request: AgentSessionReclamationRequest,
 ): RuntimeAgentSessionReclamationOutcome["reclamationTrigger"] {
@@ -100,6 +109,12 @@ export function createTransportAwareAgentSessionReclamationExecutor(
 		const rootPid = request.summary.pid;
 		// 杀之前先快照后代 pid：进程一死，父子关系就查不到了，事后无从复核。
 		const descendantPidsBeforeKill = rootPid !== null ? await inspectDescendants(rootPid) : [];
+
+		// 同步最后一道防线：与下方 forceStopTaskSession 位于同一事件循环 tick（中间无 await），
+		// 拦截在异步枚举后代期间刚恢复执行或新上报原生后台任务的 TOCTOU 竞态。
+		if (terminalManager.isSessionStillEligibleForScheduledReclamationSynchronously?.(request.record) === false) {
+			throw new AgentSessionReclamationAbortedBeforeTerminationError();
+		}
 
 		// forceStopTaskSession 已有 SIGTERM →（graceful 窗口）→ SIGKILL → 轮询的升级逻辑，
 		// 且 PTY 侧的信号本来就发给整个进程组（pty-session.ts 的 terminatePtyProcess）。
