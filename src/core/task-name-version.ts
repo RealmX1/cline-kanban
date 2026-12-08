@@ -15,9 +15,13 @@ export function preserveTaskNameVersionsAgainstIncomingBoardSnapshot(
 				if (!previous || previous.createdAt !== card.createdAt) return card;
 				const previousVersion = previous.taskNameVersion ?? 0;
 				const incomingVersion = card.taskNameVersion ?? 0;
+				const nextVersion = Math.max(previousVersion + (card.title !== previous.title ? 1 : 0), incomingVersion);
+				if (nextVersion === 0 && previous.taskNameVersion === undefined && card.taskNameVersion === undefined) {
+					return card;
+				}
 				return {
 					...card,
-					taskNameVersion: Math.max(previousVersion + (card.title !== previous.title ? 1 : 0), incomingVersion),
+					taskNameVersion: nextVersion,
 				};
 			}),
 		})),
