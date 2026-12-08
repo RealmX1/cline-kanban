@@ -64,6 +64,7 @@ import {
 	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	resolveSessionFacets,
 } from "../core/session-activity";
+import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import {
 	projectConversationSessionMetadataForMainSessionBinding,
 	resolveMainTaskConversationSessionId,
@@ -1913,8 +1914,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						candidate.previousWorkspaceRepositoryPaths?.includes(originalProjectPath))
 				);
 			});
-			if (matches.length > 1)
-				throw new TRPCError({ code: "CONFLICT", message: "任务身份不唯一，未执行旧创建提交。" });
+			if (matches.length > 1) throw new TaskIncarnationIdentityConflictError("任务身份不唯一，未执行旧创建提交。");
 			const identity = matches[0];
 			return identity
 				? {

@@ -1265,6 +1265,46 @@ export async function persistRuntimeAgentNativeConversationSessionIdentityByWork
 	});
 }
 
+// 仅回滚本轮 spawn 前刚写入（预分配或播种）却在真正 spawn 之前被并发 Stop 取消的原生身份，
+// 避免在「落盘完成 → spawn 前一瞬间 Stop」窄窗口内残留虚假既往对话记录。
+export async function rollbackUnspawnedKanbanAssignedAgentNativeConversationSessionIdentityByWorkspaceId(
+	workspaceId: string,
+	taskId: string,
+	expectedAssignedNativeSessionId: string,
+	readCurrentSessionSummary: () => RuntimeTaskSessionSummary | null,
+): Promise<boolean> {
+	return await lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(workspaceId), async () => {
+		const { board, sessions, meta: currentMeta } = await prepareWorkspaceStateSnapshotForWriteWithinLock(workspaceId);
+		const savedSummary = sessions[taskId];
+		const savedIdentity = savedSummary?.agentNativeConversationSessionIdentity;
+		if (
+			!savedSummary ||
+			(savedIdentity?.identityEstablishmentMethod !== "kanban_assigned_before_agent_launch" &&
+				savedIdentity?.identityEstablishmentMethod !==
+					"task_agent_session_initialization_seed_materialized_into_working_directory") ||
+			savedIdentity.nativeSessionId !== expectedAssignedNativeSessionId
+		) {
+			return false;
+		}
+		const currentSummary = readCurrentSessionSummary();
+		const nextSessions: Record<string, RuntimeTaskSessionSummary> = { ...sessions };
+		if (currentSummary && currentSummary.taskId === taskId) {
+			nextSessions[taskId] = runtimeTaskSessionSummarySchema.parse(currentSummary);
+		} else {
+			const { agentNativeConversationSessionIdentity: _discarded, ...rest } = savedSummary;
+			nextSessions[taskId] = runtimeTaskSessionSummarySchema.parse(rest);
+		}
+		await commitWorkspaceStateSnapshotWithinLock(
+			workspaceId,
+			board,
+			nextSessions,
+			{ revision: currentMeta.revision + 1, updatedAt: Date.now() },
+			{ boardJsonText: await readWorkspaceBoardFileRawText(workspaceId) },
+		);
+		return true;
+	});
+}
+
 function removeTaskSessionSummariesOwnedByOtherWorkspacesFromWorkspaceSessions(
 	context: RuntimeWorkspaceContext,
 	sessions: Record<string, RuntimeTaskSessionSummary>,

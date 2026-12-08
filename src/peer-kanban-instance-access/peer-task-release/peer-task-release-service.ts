@@ -1,4 +1,4 @@
-import { lstat, rm, stat } from "node:fs/promises";
+import { lstat, readFile, rm, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { followClaudeCodeConversationContinuedInChainFromTranscript } from "../../agent-session-history/claude-code-transcript-continued-in-chain";
 import type { RuntimeBoardCard, RuntimeBoardColumnId, RuntimeTaskSessionSummary } from "../../core/api-contract";
@@ -41,7 +41,7 @@ import {
 	hasSameProcessGeneration,
 	readProcessIdentity,
 } from "../../task-command-execution/task-command-execution-supervisor";
-import { runGit } from "../../workspace/git-utils";
+import { filterLocalExistingGitCommitOids, runGit } from "../../workspace/git-utils";
 import {
 	captureGitWorkingStateForTransfer,
 	createGitBundleForWorkingStateTransfer,
@@ -50,6 +50,7 @@ import {
 } from "../../workspace/git-working-state-transfer";
 import { getTaskWorkspacePathInfo } from "../../workspace/task-worktree";
 import { listIssuedPeerKanbanInstanceAccessGrants } from "../issued-peer-kanban-instance-access-grant-store";
+import { isMaterialBlobKindIncompressible } from "../migration-coverage-exclusion-policy";
 import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
 import {
 	exportPeerTaskClaudeFileHistoryArchive,
@@ -57,9 +58,16 @@ import {
 	PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
 } from "../peer-task-native-conversation/peer-task-claude-file-history-transfer";
 import {
+	exportPeerTaskPlansArchive,
+	MAXIMUM_TASK_PLANS_ARCHIVE_BYTES,
+	PEER_TASK_CLAUDE_PLANS_MATERIAL_LABEL,
+	readTaskCanonicalPlanStoreIndex,
+} from "../peer-task-native-conversation/peer-task-claude-plans-transfer";
+import {
 	type CollectTaskMainSessionHandoverMaterialForPeerTaskFallback,
 	collectPeerTaskMainSessionFallbackHandoverMaterial,
 	MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
+	peerTaskMainSessionFallbackHandoverMaterialSchema,
 } from "../peer-task-native-conversation/peer-task-main-session-fallback-handover-material";
 import {
 	exportPeerTaskNativeConversationArchive,
@@ -70,6 +78,10 @@ import {
 	exportPeerTaskTurnCheckpointBundle,
 	PEER_TASK_TURN_CHECKPOINTS_MATERIAL_LABEL,
 } from "../peer-task-native-conversation/peer-task-turn-checkpoint-transfer";
+import {
+	computePortableFileSetArchiveContentFingerprint,
+	selectPortableArchiveCompressionEncoding,
+} from "../peer-task-native-conversation/portable-file-set-archive";
 import {
 	exportPeerTaskSideStoreArchive,
 	type PeerTaskSideStoreTransfer,
@@ -100,6 +112,7 @@ import {
 	readPeerTaskReleaseMaterialChunk,
 	removePeerTaskReleaseBatchScratchFile,
 	removePeerTaskReleaseMaterial,
+	resolvePeerTaskReleaseMaterialBlobFileInfo,
 	writePeerTaskReleaseMaterialBuffer,
 } from "./peer-task-release-material-store";
 
@@ -497,9 +510,16 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			...Object.values(persisted.sessions),
 			...deps.listTaskSessionSummariesLiveInRuntimeProcessMemory(scope.workspaceId),
 		];
-		const recognizedHaves: string[] = [];
-		for (const have of input.prerequisiteHaveCommits)
-			if ((await runGit(scope.workspacePath, ["cat-file", "-e", `${have}^{commit}`])).ok) recognizedHaves.push(have);
+		let recognizedHaves: string[] | null = null;
+		const resolveRecognizedHaves = async (): Promise<string[]> => {
+			if (recognizedHaves === null) {
+				recognizedHaves = await filterLocalExistingGitCommitOids(
+					scope.workspacePath,
+					input.prerequisiteHaveCommits,
+				);
+			}
+			return recognizedHaves;
+		};
 		const origin = await runGit(scope.workspacePath, ["remote", "get-url", "origin"]);
 		const objectFormat = await runGit(scope.workspacePath, ["rev-parse", "--show-object-format"]);
 		const tasks: PeerTaskReleasePreviewTask[] = [];
@@ -520,7 +540,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					const readiness = await inspectGitWorkingStateTransferReadiness({
 						worktreePath: pathInfo.path,
 						maximumTransferBytes: deps.maximumTransferBytes ?? DEFAULT_MAXIMUM_TRANSFER_BYTES,
-						prerequisiteHaveCommits: recognizedHaves,
+						prerequisiteHaveCommits: await resolveRecognizedHaves(),
 					});
 					for (const blocker of readiness.blockers)
 						blockers.push({
@@ -576,11 +596,14 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 				originUrlWithoutCredentials:
 					origin.ok && origin.stdout ? stripCredentialsFromRemoteUrl(origin.stdout) : null,
 				objectFormat: objectFormat.ok && objectFormat.stdout === "sha256" ? "sha256" : "sha1",
-				recognizedPrerequisiteHaveCommits: recognizedHaves,
+				recognizedPrerequisiteHaveCommits: recognizedHaves ?? [],
 			},
 			tasks,
 			cardOnlyTransferSupported: true,
 			batchedReleaseSupported: true,
+			binaryMaterialStreamSupported: true,
+			compressedPortableArchiveSupported: true,
+			claudePlansSideStoreSupported: true,
 			sourceNativeAgentCliVersions: { codex: await readCodexCliVersionForPeerTaskClaimPreview() },
 		};
 	};
@@ -744,6 +767,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 							waitingFor: null,
 							manifest: manifest.manifest,
 							manifestSha256,
+							frozenTaskPlansMaximumBytes: manifest.frozenTaskPlansMaximumBytes,
 							updatedAtEpochMs: now(),
 						};
 						return { document: withReplacedPeerTaskReleaseRecord(current, next), result: next };
@@ -786,8 +810,59 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		scratchDirectoryPath,
 	});
 
-	// commit 时的停写证据（附属存储部分）：重导出每个存储，与冻结时的材料哈希比对。冻结时就没导出成功的存储不比
-	//（认领方已知道它没迁过来）；比对本身失败按「有变化」处理，宁可让认领重来，也不迁走可能过时的内容。
+	// commit 时的停写证据（附属存储与 Plan 文件部分）：重导出每个存储，按解析后的明文内容指纹比对
+	//（与归档版本或压缩库版本无关，杜绝跨版本压缩字节漂移误报）。冻结时就没导出成功的存储不比；
+	// 比对本身失败按「有变化」处理，宁可让认领重来，也不迁走可能过时的内容。
+	const resolvePortableArchiveOptionsForRecord = (
+		record: PeerTaskReleaseRecord,
+		blobKind: PeerTaskReleaseMaterialBlob["kind"] = "side_store_snapshot",
+	) => {
+		const archiveFormatVersion: 1 | 2 = record.acceptedPortableArchiveEncodings.length > 0 ? 2 : 1;
+		const compressionEncoding =
+			archiveFormatVersion === 2
+				? isMaterialBlobKindIncompressible(blobKind)
+					? ("identity" as const)
+					: selectPortableArchiveCompressionEncoding(record.acceptedPortableArchiveEncodings)
+				: undefined;
+		return { archiveFormatVersion, compressionEncoding };
+	};
+
+	const collectPlanTranscriptFilePathsForTask = async (
+		sessionSummaries: readonly RuntimeTaskSessionSummary[],
+		worktreePath: string,
+	): Promise<string[]> => {
+		const planTranscriptFilePaths = new Set<string>();
+		for (const summary of sessionSummaries) {
+			const identity = summary.agentNativeConversationSessionIdentity;
+			if (!identity) continue;
+			if (summary.agentId === "claude") {
+				for (const filePath of await listClaudeSourceConversationTranscriptFilePaths({
+					nativeSessionId: identity.nativeSessionId,
+					transcriptPath: identity.transcriptPath,
+					worktreePath,
+				})) {
+					planTranscriptFilePaths.add(filePath);
+				}
+			} else if (identity.transcriptPath) {
+				planTranscriptFilePaths.add(identity.transcriptPath);
+			}
+		}
+		return [...planTranscriptFilePaths];
+	};
+
+	const collectRecordedOtherInstanceWorkspacePathsForTask = (
+		sessionSummaries: readonly RuntimeTaskSessionSummary[],
+	): string[] => {
+		const paths = new Set<string>();
+		for (const summary of sessionSummaries) {
+			for (const recorded of summary.agentNativeConversationTranscriptWorkingDirectoryPathsRecordedOnOtherKanbanInstances ??
+				[]) {
+				if (recorded) paths.add(recorded);
+			}
+		}
+		return [...paths];
+	};
+
 	const listSideStoresChangedSinceFreeze = async (
 		scope: PeerTaskReleaseWorkspaceScope,
 		record: PeerTaskReleaseRecord,
@@ -796,7 +871,13 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const manifest = record.manifest;
 		if (!manifest) return [];
 		const persisted = await loadPersistedWorkspaceStateById(scope.workspaceId);
-		const sessionIds = collectTaskConversationSessionIds(card, Object.values(persisted.sessions));
+		const allPersistedSummaries = Object.values(persisted.sessions);
+		const sessionIds = collectTaskConversationSessionIds(card, allPersistedSummaries);
+		const taskSessionSummaries = allPersistedSummaries.filter((summary) => sessionIds.has(summary.taskId));
+		const { archiveFormatVersion, compressionEncoding } = resolvePortableArchiveOptionsForRecord(
+			record,
+			"side_store_snapshot",
+		);
 		const changed: string[] = [];
 		for (const transfer of sideStoreTransfers()) {
 			if (manifest.notices.some((notice) => notice.sideStoreName === transfer.storeName)) continue;
@@ -811,14 +892,122 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					transfer,
 					context: sideStoreExportContextOf(scope, record, sessionIds, scratchDirectoryPath),
 					outputPath: archivePath,
+					archiveFormatVersion,
+					compressionEncoding,
 				});
-				const currentSha256 = exported ? await hashPeerTaskReleaseMaterialFile(archivePath) : null;
-				if (currentSha256 !== (frozenBlob?.sha256 ?? null)) changed.push(transfer.storeDisplayName);
+				if (!exported && !frozenBlob) continue;
+				if (!exported || !frozenBlob) {
+					changed.push(transfer.storeDisplayName);
+					continue;
+				}
+				const frozenBlobInfo = await resolvePeerTaskReleaseMaterialBlobFileInfo({
+					claimId: record.claimId,
+					sha256: frozenBlob.sha256,
+				});
+				if (!frozenBlobInfo) {
+					changed.push(transfer.storeDisplayName);
+					continue;
+				}
+				const [frozenFingerprint, currentFingerprint] = await Promise.all([
+					computePortableFileSetArchiveContentFingerprint(frozenBlobInfo.filePath),
+					computePortableFileSetArchiveContentFingerprint(archivePath),
+				]);
+				if (currentFingerprint !== frozenFingerprint) changed.push(transfer.storeDisplayName);
 			} catch {
 				changed.push(transfer.storeDisplayName);
 			} finally {
 				await rm(archivePath, { force: true }).catch(() => undefined);
 				await rm(scratchDirectoryPath, { recursive: true, force: true }).catch(() => undefined);
+			}
+		}
+
+		// 同步复核随迁 Plan 材料（含外部 ~/.claude/plans/ 与本任务 Canonical Plan Store）：
+		// 若冻结之后外部 Plan 文件被修改，阻止以过时快照提交迁出。
+		if (!manifest.notices.some((notice) => notice.code === "task_plans_not_transferred")) {
+			const frozenPlansBlob = manifest.blobs.find(
+				(blob) => blob.kind === "side_store_snapshot" && blob.label === PEER_TASK_CLAUDE_PLANS_MATERIAL_LABEL,
+			);
+			const planArchivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "task-plans-recheck");
+			const planScratchDir = peerTaskReleaseMaterialScratchPathFor(record.claimId, "task-plans-recheck-work");
+			try {
+				const pathInfo = await getTaskWorkspacePathInfo({
+					cwd: scope.workspacePath,
+					taskId: card.id,
+					baseRef: card.baseRef,
+					worktreeMode: card.worktreeMode,
+				});
+				let frozenFallbackPlanMarkdown: string | null = null;
+				const frozenHandoverBlob = manifest.blobs.find(
+					(blob) =>
+						blob.kind === "side_store_snapshot" && blob.label === MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
+				);
+				if (frozenHandoverBlob) {
+					const handoverInfo = await resolvePeerTaskReleaseMaterialBlobFileInfo({
+						claimId: record.claimId,
+						sha256: frozenHandoverBlob.sha256,
+					});
+					if (handoverInfo) {
+						const parsedHandover = peerTaskMainSessionFallbackHandoverMaterialSchema.safeParse(
+							JSON.parse(await readFile(handoverInfo.filePath, "utf8")),
+						);
+						if (parsedHandover.success) {
+							frozenFallbackPlanMarkdown = parsedHandover.data.planText;
+						}
+					}
+				}
+				const existingCanonicalPlans = await readTaskCanonicalPlanStoreIndex({
+					workspaceId: scope.workspaceId,
+					taskId: card.id,
+					taskIncarnationCreatedAtEpochMs: card.createdAt,
+				});
+				if (pathInfo.exists || frozenFallbackPlanMarkdown || existingCanonicalPlans.length > 0) {
+					await ensurePeerTaskReleaseMaterialDirectory(record.claimId);
+					const planTranscriptFilePaths = await collectPlanTranscriptFilePathsForTask(
+						taskSessionSummaries,
+						pathInfo.path,
+					);
+					const exportedPlans = await exportPeerTaskPlansArchive({
+						transcriptFilePaths: planTranscriptFilePaths,
+						worktreePath: pathInfo.path,
+						fallbackInlinePlanMarkdown: frozenFallbackPlanMarkdown,
+						outputPath: planArchivePath,
+						scratchDirectoryPath: planScratchDir,
+						maximumBytes: record.frozenTaskPlansMaximumBytes ?? MAXIMUM_TASK_PLANS_ARCHIVE_BYTES,
+						archiveFormatVersion,
+						compressionEncoding,
+						sourceWorkspaceId: scope.workspaceId,
+						sourceTaskId: card.id,
+						sourceTaskIncarnationCreatedAtEpochMs: card.createdAt,
+						recordedOtherInstanceWorkspacePaths:
+							collectRecordedOtherInstanceWorkspacePathsForTask(taskSessionSummaries),
+					});
+					if (!exportedPlans && !frozenPlansBlob) {
+						// 两边均无 Plan 材料。
+					} else if (!exportedPlans || !frozenPlansBlob) {
+						changed.push("任务 Plan 文件");
+					} else {
+						const frozenBlobInfo = await resolvePeerTaskReleaseMaterialBlobFileInfo({
+							claimId: record.claimId,
+							sha256: frozenPlansBlob.sha256,
+						});
+						if (!frozenBlobInfo) {
+							changed.push("任务 Plan 文件");
+						} else {
+							const [frozenFingerprint, currentFingerprint] = await Promise.all([
+								computePortableFileSetArchiveContentFingerprint(frozenBlobInfo.filePath),
+								computePortableFileSetArchiveContentFingerprint(planArchivePath),
+							]);
+							if (currentFingerprint !== frozenFingerprint) changed.push("任务 Plan 文件");
+						}
+					}
+				} else if (frozenPlansBlob) {
+					changed.push("任务 Plan 文件");
+				}
+			} catch {
+				changed.push("任务 Plan 文件");
+			} finally {
+				await rm(planArchivePath, { force: true }).catch(() => undefined);
+				await rm(planScratchDir, { recursive: true, force: true }).catch(() => undefined);
 			}
 		}
 		return changed;
@@ -926,7 +1115,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		scope: PeerTaskReleaseWorkspaceScope,
 		record: PeerTaskReleaseRecord,
 	): Promise<
-		{ manifest: PeerTaskReleaseMaterialManifest } | { blockers: Array<{ code: string; detail: string }> }
+		| { manifest: PeerTaskReleaseMaterialManifest; frozenTaskPlansMaximumBytes: number | null }
+		| { blockers: Array<{ code: string; detail: string }> }
 	> => {
 		const persisted = await loadPersistedWorkspaceStateById(scope.workspaceId);
 		const found = findCardWithColumn(persisted.board, record.sourceTask.taskId);
@@ -1013,12 +1203,48 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		);
 		blobs.push({ ...sessionsBlob, kind: "task_session_summaries" });
 		// 原生对话逐会话导出；某个会话导不出来只记提示（到 B 上该会话 fallback 成全新会话），不拦整张卡的迁出。
+		// 当认领方声明支持 v2 归档与自然键去重时：同一卡片内多条看板会话指向同一 (agentId, nativeSessionId)
+		// 只导出/存储/传输 1 份归档，避免如主/侧共用同一大转录时重复打包双份。
+		const { archiveFormatVersion, compressionEncoding } = resolvePortableArchiveOptionsForRecord(record);
 		const sessionNotices: PeerTaskReleaseNotice[] = [];
 		// 原生会话材料与 Git 共用每任务的体量上限；超出的会话 fallback 成全新会话，不拦整张卡。
 		const maximumTransferBytes = deps.maximumTransferBytes ?? DEFAULT_MAXIMUM_TRANSFER_BYTES;
 		let remainingTransferBytes = maximumTransferBytes - bundleByteLength;
-		for (const summary of sessionSummaries) {
-			if (forecastPeerTaskSessionContinuation(summary).expectedContinuation !== "native_resume") continue;
+		const mainSessionId = resolveMainTaskConversationSessionId(found.card);
+		const nativeResumableSummaries = sessionSummaries.filter(
+			(summary) => forecastPeerTaskSessionContinuation(summary).expectedContinuation === "native_resume",
+		);
+		const nativeExportGroups: Array<{ primary: RuntimeTaskSessionSummary; members: RuntimeTaskSessionSummary[] }> =
+			[];
+		if (record.sharedNativeConversationArchiveSupported) {
+			const groupIndexByNaturalKey = new Map<string, number>();
+			for (const summary of nativeResumableSummaries) {
+				const identity = summary.agentNativeConversationSessionIdentity;
+				const naturalKey =
+					summary.agentId && identity ? `${summary.agentId}\u0000${identity.nativeSessionId}` : summary.taskId;
+				const existingIndex = groupIndexByNaturalKey.get(naturalKey);
+				if (existingIndex === undefined) {
+					groupIndexByNaturalKey.set(naturalKey, nativeExportGroups.length);
+					nativeExportGroups.push({ primary: summary, members: [summary] });
+				} else {
+					const group = nativeExportGroups[existingIndex] as {
+						primary: RuntimeTaskSessionSummary;
+						members: RuntimeTaskSessionSummary[];
+					};
+					group.members.push(summary);
+					if (summary.taskId === mainSessionId) {
+						group.primary = summary;
+					}
+				}
+			}
+		} else {
+			for (const summary of nativeResumableSummaries) {
+				nativeExportGroups.push({ primary: summary, members: [summary] });
+			}
+		}
+		for (const group of nativeExportGroups) {
+			const summary = group.primary;
+			const memberSessionIds = group.members.map((member) => member.taskId);
 			const archivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "native-conversation");
 			const scratchDirectoryPath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "native-conversation-work");
 			try {
@@ -1027,6 +1253,9 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					worktreePath: pathInfo.path,
 					outputPath: archivePath,
 					scratchDirectoryPath,
+					...(memberSessionIds.length > 1 ? { sharedTaskConversationSessionIds: memberSessionIds } : {}),
+					archiveFormatVersion,
+					compressionEncoding,
 				});
 				if (exported.byteLength > remainingTransferBytes)
 					throw new Error(
@@ -1039,14 +1268,17 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					byteLength: adopted.byteLength,
 					kind: "native_conversation_archive",
 					label: summary.taskId,
+					...(memberSessionIds.length > 1 ? { sharedLabels: memberSessionIds } : {}),
 				});
 			} catch (error) {
 				await rm(archivePath, { force: true }).catch(() => undefined);
-				sessionNotices.push({
-					code: "native_conversation_not_transferred",
-					message: `原生对话没能导出：${error instanceof Error ? error.message : String(error)}`,
-					taskConversationSessionId: summary.taskId,
-				});
+				for (const member of group.members) {
+					sessionNotices.push({
+						code: "native_conversation_not_transferred",
+						message: `原生对话没能导出：${error instanceof Error ? error.message : String(error)}`,
+						taskConversationSessionId: member.taskId,
+					});
+				}
 			} finally {
 				await rm(scratchDirectoryPath, { recursive: true, force: true }).catch(() => undefined);
 			}
@@ -1061,6 +1293,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					transfer,
 					context: sideStoreExportContextOf(scope, record, sessionIds, scratchDirectoryPath),
 					outputPath: archivePath,
+					archiveFormatVersion,
+					compressionEncoding,
 				});
 				if (!exported) continue;
 				if (exported.byteLength > remainingTransferBytes)
@@ -1092,7 +1326,11 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const claudeSessionsWithTranscript = sessionSummaries.flatMap((summary) =>
 			summary.agentId === "claude" &&
 			summary.agentNativeConversationSessionIdentity &&
-			blobs.some((blob) => blob.kind === "native_conversation_archive" && blob.label === summary.taskId)
+			blobs.some(
+				(blob) =>
+					blob.kind === "native_conversation_archive" &&
+					(blob.label === summary.taskId || (blob.sharedLabels?.includes(summary.taskId) ?? false)),
+			)
 				? [summary.agentNativeConversationSessionIdentity]
 				: [],
 		);
@@ -1115,6 +1353,8 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					outputPath: archivePath,
 					// 剩余体量不够时在导出途中就停，不先写出整份再判超限。
 					maximumBytes: Math.max(0, Math.min(MAXIMUM_PEER_TASK_CLAUDE_FILE_HISTORY_BYTES, remainingTransferBytes)),
+					archiveFormatVersion,
+					compressionEncoding,
 				});
 				if (exported) {
 					if (exported.byteLength > remainingTransferBytes)
@@ -1196,6 +1436,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		const mainSessionSummary = sessionSummaries.find(
 			(summary) => summary.taskId === resolveMainTaskConversationSessionId(found.card),
 		);
+		let capturedFallbackPlanMarkdown: string | null = null;
 		if (mainSessionSummary?.agentId && deps.collectTaskMainSessionHandoverMaterial)
 			try {
 				const fallbackMaterial = await collectPeerTaskMainSessionFallbackHandoverMaterial({
@@ -1206,6 +1447,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					collectMaterial: deps.collectTaskMainSessionHandoverMaterial,
 				});
 				if (fallbackMaterial) {
+					capturedFallbackPlanMarkdown = fallbackMaterial.planText;
 					const written = await writePeerTaskReleaseMaterialBuffer(
 						record.claimId,
 						Buffer.from(JSON.stringify(fallbackMaterial), "utf8"),
@@ -1222,6 +1464,62 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					message: `主会话的计划正文与最后一条回复没能随材料带上（主会话原生续接时用不到）：${error instanceof Error ? error.message : String(error)}`,
 				});
 			}
+		// Claude ~/.claude/plans/*.md 与规范计划副本（Canonical Plan Store，支持 A→B→C 多跳）：旧版认领方忽略此标签。
+		const frozenTaskPlansMaximumBytes = Math.max(
+			0,
+			Math.min(MAXIMUM_TASK_PLANS_ARCHIVE_BYTES, remainingTransferBytes),
+		);
+		const existingCanonicalPlans = await readTaskCanonicalPlanStoreIndex({
+			workspaceId: scope.workspaceId,
+			taskId: found.card.id,
+			taskIncarnationCreatedAtEpochMs: found.card.createdAt,
+		});
+		if (pathInfo.exists || capturedFallbackPlanMarkdown || existingCanonicalPlans.length > 0) {
+			const planArchivePath = peerTaskReleaseMaterialScratchPathFor(record.claimId, "task-plans");
+			const planScratchDir = peerTaskReleaseMaterialScratchPathFor(record.claimId, "task-plans-work");
+			try {
+				const planTranscriptFilePaths = await collectPlanTranscriptFilePathsForTask(
+					sessionSummaries,
+					pathInfo.path,
+				);
+				const exportedPlans = await exportPeerTaskPlansArchive({
+					transcriptFilePaths: planTranscriptFilePaths,
+					worktreePath: pathInfo.path,
+					fallbackInlinePlanMarkdown: capturedFallbackPlanMarkdown,
+					outputPath: planArchivePath,
+					scratchDirectoryPath: planScratchDir,
+					maximumBytes: frozenTaskPlansMaximumBytes,
+					archiveFormatVersion,
+					compressionEncoding,
+					sourceWorkspaceId: scope.workspaceId,
+					sourceTaskId: found.card.id,
+					sourceTaskIncarnationCreatedAtEpochMs: found.card.createdAt,
+					recordedOtherInstanceWorkspacePaths: collectRecordedOtherInstanceWorkspacePathsForTask(sessionSummaries),
+				});
+				if (exportedPlans) {
+					if (exportedPlans.byteLength > remainingTransferBytes) {
+						throw new Error(
+							`${Math.ceil(exportedPlans.byteLength / 1024 / 1024)} MiB，加上已打包的内容超出每任务 ${Math.floor(maximumTransferBytes / 1024 / 1024)} MiB 的上限。`,
+						);
+					}
+					remainingTransferBytes -= exportedPlans.byteLength;
+					const adopted = await adoptPeerTaskReleaseMaterialFile(record.claimId, planArchivePath);
+					blobs.push({
+						...adopted,
+						kind: "side_store_snapshot",
+						label: PEER_TASK_CLAUDE_PLANS_MATERIAL_LABEL,
+					});
+				}
+			} catch (error) {
+				await rm(planArchivePath, { force: true }).catch(() => undefined);
+				sideStoreNotices.push({
+					code: "task_plans_not_transferred",
+					message: `任务的 Plan 文件没能随材料带上：${error instanceof Error ? error.message : String(error)}`,
+				});
+			} finally {
+				await rm(planScratchDir, { recursive: true, force: true }).catch(() => undefined);
+			}
+		}
 		const manifest = peerTaskReleaseMaterialManifestSchema.parse({
 			schemaVersion: 1,
 			claimId: record.claimId,
@@ -1232,7 +1530,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 			blobs,
 			notices: [...gitNotices, ...sessionNotices, ...sideStoreNotices],
 		});
-		return { manifest };
+		return { manifest, frozenTaskPlansMaximumBytes };
 	};
 
 	const startFreezeJob = (scope: PeerTaskReleaseWorkspaceScope, releaseKey: string) => {
@@ -1376,6 +1674,10 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					busyStrategy: item.busyStrategy,
 					transferMode,
 					batchId: item.batchId ?? null,
+					acceptedPortableArchiveEncodings: item.acceptedPortableArchiveEncodings
+						? [...item.acceptedPortableArchiveEncodings]
+						: [],
+					sharedNativeConversationArchiveSupported: item.sharedNativeConversationArchiveSupported === true,
 					prerequisiteHaveCommits: [...prerequisiteHaveCommits],
 					phase: "requested",
 					abortReason: null,
@@ -1388,6 +1690,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 					updatedAtEpochMs: now(),
 					manifest: null,
 					manifestSha256: null,
+					frozenTaskPlansMaximumBytes: null,
 					claimedTaskOnPeerInstance: null,
 					continuationLedgerEventRecordedAtEpochMs: null,
 				};
@@ -1436,9 +1739,11 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		origin: PeerKanbanInstanceRequestOrigin,
 		input: { items: PeerTaskReleaseRequestItem[]; prerequisiteHaveCommits: readonly string[] },
 	) => {
-		const recognizedHaves: string[] = [];
-		for (const have of input.prerequisiteHaveCommits)
-			if ((await runGit(scope.workspacePath, ["cat-file", "-e", `${have}^{commit}`])).ok) recognizedHaves.push(have);
+		// 全 card_only 批次不建 Git bundle，短路跳过本地 commit 探测，避免无谓起 git 进程。
+		const batchNeedsGitTransfer = input.items.some((item) => (item.transferMode ?? "git_worktree") !== "card_only");
+		const recognizedHaves = batchNeedsGitTransfer
+			? await filterLocalExistingGitCommitOids(scope.workspacePath, input.prerequisiteHaveCommits)
+			: [];
 		const results: PeerTaskReleaseRequestOutcome[] = [];
 		// 整批的条目都写进日志之后才开始冻结：批屏障按日志判定兄弟，冻结早于后面条目的受理时，屏障会提前闭合、
 		// 共享 bundle 被拆散。
@@ -1499,6 +1804,28 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		});
 		if (!chunk) throw new PeerTaskReleaseRequestRejectedError("材料已清理（认领方确认之后不再保留）。");
 		return { dataBase64: chunk.data.toString("base64"), totalByteLength: chunk.totalByteLength };
+	};
+
+	const resolveMaterialBlobForStream = async (
+		scope: PeerTaskReleaseWorkspaceScope,
+		origin: PeerKanbanInstanceRequestOrigin,
+		input: { claimId: string; blobSha256: string },
+	): Promise<{ filePath: string; byteLength: number }> => {
+		const record = await findRecord(
+			scope.workspaceId,
+			buildPeerTaskReleaseKey(origin.peerKanbanInstanceAccessGrantId, input.claimId),
+		);
+		if (!record?.manifest || (record.phase !== "frozen" && record.phase !== "released"))
+			throw new PeerTaskReleaseRequestRejectedError("这次认领没有可读取的材料。");
+		if (!record.manifest.blobs.some((blob) => blob.sha256 === input.blobSha256))
+			throw new PeerTaskReleaseRequestRejectedError("材料清单里没有这个对象。");
+		touchLease(scope.workspaceId, record);
+		const fileInfo = await resolvePeerTaskReleaseMaterialBlobFileInfo({
+			claimId: input.claimId,
+			sha256: input.blobSha256,
+		});
+		if (!fileInfo) throw new PeerTaskReleaseRequestRejectedError("材料已清理（认领方确认之后不再保留）。");
+		return fileInfo;
 	};
 
 	// ── 提交：核对回读证据与来源停写证据，写 released（I2）───────────────────────────────
@@ -1915,6 +2242,7 @@ export function createPeerTaskReleaseService(deps: PeerTaskReleaseServiceDepende
 		request,
 		getStatus,
 		readMaterialBlob,
+		resolveMaterialBlobForStream,
 		commit,
 		acknowledge,
 		cancelFromClaimingInstance,

@@ -6,6 +6,7 @@ import {
 	selectLatestAntigravityNativePromptCacheReference,
 } from "./agent-conversation-activity-observation";
 import { mergeWorkPhaseGoalConversationOwnership } from "./agent-current-work-phase-goal";
+import { resolveTaskCardMainSessionNativeConversationDivergence } from "./peer-task-claim-contract";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
 export { resolveAgentCurrentWorkPhaseGoalForDisplay } from "./agent-current-work-phase-goal";
@@ -58,6 +59,8 @@ export function isTaskConversationSessionWithoutTaskLifecycleAuthority(
 	return metadata !== undefined && metadata.taskConversationSessionRole !== "main";
 }
 
+const ANTIGRAVITY_CONVERSATION_ID_PATTERN = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+
 // 人工与 agent 创建复用来源身份判据；已有侧会话不限制再次复刻。
 export function resolveTaskConversationSessionMainContextForkSelection(input: {
 	sessionRole?: "by_the_way" | "task_collaborator";
@@ -70,10 +73,10 @@ export function resolveTaskConversationSessionMainContextForkSelection(input: {
 	const sessions = input.existingTaskConversationSessionSummaries;
 	const isTaskCollaborator = input.sessionRole === "task_collaborator";
 	if (isTaskCollaborator) {
-		if (!["claude", "codex", "omp"].includes(input.launchAgentId)) {
+		if (!["claude", "codex", "omp", "antigravity"].includes(input.launchAgentId)) {
 			return { forkRejectionReason: "当前 Agent 不支持复刻主会话，请使用全新上下文。" };
 		}
-		if (input.mainSessionSummary?.startedAt == null) {
+		if (!input.mainSessionSummary || !hasAgentSessionSummaryPriorConversationEvidence(input.mainSessionSummary)) {
 			return { forkRejectionReason: "主会话尚未建立，请使用全新上下文。" };
 		}
 	}
@@ -97,7 +100,8 @@ export function resolveTaskConversationSessionMainContextForkSelection(input: {
 			nativeSessionId.startsWith("-") ||
 			Array.from(nativeSessionId).some(
 				(character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-			)
+			) ||
+			(input.launchAgentId === "antigravity" && !ANTIGRAVITY_CONVERSATION_ID_PATTERN.test(nativeSessionId))
 		) {
 			return { forkRejectionReason: "主会话记录的原生会话 ID 无效，无法安全 fork，请从全新上下文开始。" };
 		}
@@ -787,6 +791,8 @@ export function isTaskCardMainSessionNeverSuccessfullyLaunched(
 	card: Pick<RuntimeBoardCard, "mostRecentlyLaunchedAgentSessionAgentId" | "taskPeerInstanceOwnershipTransfer">,
 	mainSessionSummary: RuntimeTaskSessionSummary | null | undefined,
 ): boolean {
+	// 主会话原生对话存在未解决的分叉时，绝不允许当作“从未启动过”用 Initial Prompt 全新开局。
+	if (resolveTaskCardMainSessionNativeConversationDivergence(card)) return false;
 	if (mainSessionSummary && hasAgentSessionSummaryPriorConversationEvidence(mainSessionSummary)) return false;
 	return (
 		card.mostRecentlyLaunchedAgentSessionAgentId == null ||

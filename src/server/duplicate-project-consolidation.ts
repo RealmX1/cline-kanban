@@ -15,6 +15,7 @@ import {
 } from "../core/duplicate-project-consolidation-contract";
 import { resolveSessionFacets } from "../core/session-activity";
 import { lockedFileSystem } from "../fs/locked-file-system";
+import { migrateTaskCanonicalPlanStoreBetweenWorkspaces } from "../peer-kanban-instance-access/peer-task-native-conversation/peer-task-claude-plans-transfer";
 import {
 	mergeTransferredAgentRaisedPendingUserDecisionsWithinPausedWrites,
 	withAgentRaisedPendingUserDecisionWritesPaused,
@@ -297,6 +298,12 @@ async function mergeAuxiliaryState(receipt: Receipt) {
 		const sourceText = files[filename];
 		if (sourceText) await merge(receipt.targetWorkspaceId, sourceText);
 	}
+	// 跨设备迁移落盘的任务 Canonical Plan Store 按 workspaceId 分桶：随任务幂等复制到目标项目，避免合并后失联。
+	await migrateTaskCanonicalPlanStoreBetweenWorkspaces({
+		sourceWorkspaceId: receipt.sourceWorkspaceId,
+		targetWorkspaceId: receipt.targetWorkspaceId,
+		tasks: receipt.tasks,
+	});
 	// 生命周期投递原件只留在持久回执中，不注入目标恢复扫描器，避免重复应用旧事件。
 	// 任务告警档案按 workspace 归档：随任务一起改挂到目标项目。幂等（重放时影响 0 行）。档案只是观察面，
 	// 迁移失败不阻断合并——事件仍留在来源 workspace ID 下，可按 ID 查到——但必须留痕。

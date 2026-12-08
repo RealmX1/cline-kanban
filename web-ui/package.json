@@ -9,8 +9,9 @@
     "preview": "vite preview",
     "lint": "biome lint .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "test": "node scripts/run-web-test.mjs web:test --",
+    "test:full": "node scripts/run-web-test.mjs web:test:full --",
+    "test:watch": "node scripts/run-web-test.mjs web:test:watch --",
     "e2e": "playwright test",
     "generate-notification-sounds": "node scripts/generate-notification-sounds.mjs"
   },

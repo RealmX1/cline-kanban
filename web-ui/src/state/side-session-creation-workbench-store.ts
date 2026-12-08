@@ -21,6 +21,7 @@ export interface SideSessionCreationWorkbenchTarget {
 }
 export interface SideSessionCreationWorkbenchDraft {
 	draftId: string;
+	agentIdExplicitlySelected?: boolean;
 	request: RuntimeTaskConversationSessionCreateRequest;
 	pendingSubmission?: RuntimeTaskConversationSessionCreateRequest;
 }
@@ -31,7 +32,9 @@ export function openSideSessionCreationWorkbench(target: SideSessionCreationWork
 	for (const listener of listeners) listener();
 }
 export function refreshSideSessionCreationWorkbenchContext(
-	target: Pick<SideSessionCreationWorkbenchTarget, "workspaceId" | "task" | "mainSessionSummary" | "taskSessions">,
+	target: Pick<SideSessionCreationWorkbenchTarget, "workspaceId" | "task" | "mainSessionSummary" | "taskSessions"> & {
+		agentId?: RuntimeAgentId;
+	},
 ) {
 	if (
 		!activeTarget ||
@@ -40,12 +43,19 @@ export function refreshSideSessionCreationWorkbenchContext(
 		activeTarget.task.createdAt !== target.task.createdAt
 	)
 		return;
+	const nextAgentId = target.agentId ?? target.mainSessionSummary.agentId ?? activeTarget.agentId;
 	if (
 		activeTarget.mainSessionSummary === target.mainSessionSummary &&
-		activeTarget.taskSessions === target.taskSessions
+		activeTarget.taskSessions === target.taskSessions &&
+		activeTarget.agentId === nextAgentId
 	)
 		return;
-	activeTarget = { ...activeTarget, mainSessionSummary: target.mainSessionSummary, taskSessions: target.taskSessions };
+	activeTarget = {
+		...activeTarget,
+		agentId: nextAgentId,
+		mainSessionSummary: target.mainSessionSummary,
+		taskSessions: target.taskSessions,
+	};
 	for (const listener of listeners) listener();
 }
 export function closeSideSessionCreationWorkbench() {
@@ -180,6 +190,7 @@ export function createSideSessionCreationDraft(
 	const draftId = createRandomUuidV4WithInsecureContextFallback();
 	return {
 		draftId,
+		agentIdExplicitlySelected: false,
 		request: {
 			taskId: target.task.id,
 			expectedTaskIncarnationCreatedAtEpochMs: target.task.createdAt,

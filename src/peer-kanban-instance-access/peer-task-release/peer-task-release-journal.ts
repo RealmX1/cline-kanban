@@ -10,6 +10,7 @@ import {
 } from "../../core/peer-task-claim-contract";
 import {
 	type PeerTaskReleaseStatus,
+	peerTaskPortableArchiveCompressionEncodingSchema,
 	peerTaskReleaseAbortReasonSchema,
 	peerTaskReleaseMaterialManifestSchema,
 	peerTaskReleaseRecordPhaseSchema,
@@ -40,6 +41,10 @@ export const peerTaskReleaseRecordSchema = z.object({
 	transferMode: peerTaskReleaseTransferModeSchema.default("git_worktree"),
 	// 同一批认领（旧记录没有）：冻结时整批共用一个 bundle。
 	batchId: z.string().nullable().default(null),
+	// 认领方声明接受的 v2 压缩编码（旧记录为空数组，退回 v1 未压缩格式）。
+	acceptedPortableArchiveEncodings: z.array(peerTaskPortableArchiveCompressionEncodingSchema).default([]),
+	// 认领方声明支持同原生 UUID 共享单份归档（旧记录为 false）。
+	sharedNativeConversationArchiveSupported: z.boolean().default(false),
 	prerequisiteHaveCommits: z.array(z.string()).default([]),
 	phase: peerTaskReleaseRecordPhaseSchema,
 	abortReason: peerTaskReleaseAbortReasonSchema.nullable(),
@@ -52,6 +57,8 @@ export const peerTaskReleaseRecordSchema = z.object({
 	updatedAtEpochMs: z.number().int().nonnegative(),
 	manifest: peerTaskReleaseMaterialManifestSchema.nullable(),
 	manifestSha256: z.string().nullable(),
+	// 冻结时分配给 task_plans_and_claude_plans 的字节预算：提交复核须沿用同一预算，避免近上限时选入文件集合漂移。
+	frozenTaskPlansMaximumBytes: z.number().int().nonnegative().nullable().default(null),
 	claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema.nullable(),
 	// M9：「由另一实例接续」已写进本机关系账本的时间；没写上的由启动恢复再写（幂等键去重）。旧记录没有。
 	continuationLedgerEventRecordedAtEpochMs: z.number().int().nonnegative().nullable().default(null),

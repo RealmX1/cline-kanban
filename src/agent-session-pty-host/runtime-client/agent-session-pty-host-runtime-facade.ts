@@ -570,7 +570,13 @@ export class AgentSessionPtyHostRuntimeFacade {
 			this.pendingHostedSessionSpawnOwnership = this.pendingHostedSessionSpawnOwnership.filter(
 				(pending) => pending.hostedSessionKey !== hostedSessionKey,
 			);
-			await this.persistPendingHostedSessionSpawnOwnership();
+			try {
+				await this.persistPendingHostedSessionSpawnOwnership();
+			} catch (cleanupError) {
+				this.options.warn(
+					`撤销尚未发送 spawn 的 hosted session 预留落盘失败 taskId=${request.taskId} hostedSessionKey=${hostedSessionKey}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+				);
+			}
 			throw error;
 		}
 		let outcome: SpawnHostedSessionOutcome;

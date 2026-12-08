@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
@@ -14,6 +15,7 @@ import {
 import { PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_PROTOCOL_VERSION } from "../core/peer-kanban-instance-ingress-procedure-classification";
 import type { PeerKanbanInstanceOwningAdvertisedAccess } from "../core/peer-kanban-instance-project-catalog-contract";
 import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../core/peer-kanban-instance-state-stream-contract";
+import { PEER_TASK_RELEASE_BINARY_MATERIAL_STREAM_PATH_PREFIX } from "../core/peer-task-claim-protocol-contract";
 import {
 	isWorkspaceHomeUserShellTerminalSessionTaskId,
 	parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId,
@@ -28,6 +30,7 @@ import {
 	type LoadedPeerKanbanInstanceIngressTlsMaterial,
 	loadConfiguredPeerIngressTlsMaterial,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-tls-certificate";
+import { PeerTaskReleaseRequestRejectedError } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
 import {
 	readOrCreatePersistentKanbanInstanceIdentity,
 	readPeerKanbanInstanceAccessLocalSettings,
@@ -134,6 +137,39 @@ export function isUserShellTerminalSessionTaskId(sessionTaskId: string): boolean
 	);
 }
 
+const BINARY_MATERIAL_STREAM_CLAIM_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const BINARY_MATERIAL_STREAM_SHA256_PATTERN = /^[0-9a-f]{64}$/u;
+
+function parseSingleByteRangeHeader(
+	rangeHeader: string | string[] | undefined,
+	totalByteLength: number,
+): { status: 200; start: number; end: number } | { status: 206; start: number; end: number } | { status: 416 } {
+	const raw = Array.isArray(rangeHeader) ? rangeHeader[0] : rangeHeader;
+	if (!raw || raw.trim() === "") {
+		return { status: 200, start: 0, end: Math.max(0, totalByteLength - 1) };
+	}
+	if (totalByteLength === 0) {
+		return { status: 416 };
+	}
+	const match = /^bytes=(\d+)-(\d*)$/u.exec(raw.trim());
+	if (!match) {
+		return { status: 416 };
+	}
+	const start = Number.parseInt(match[1] ?? "", 10);
+	const endRaw = match[2] ?? "";
+	const end = endRaw === "" ? totalByteLength - 1 : Math.min(Number.parseInt(endRaw, 10), totalByteLength - 1);
+	if (
+		!Number.isSafeInteger(start) ||
+		!Number.isSafeInteger(end) ||
+		start < 0 ||
+		start >= totalByteLength ||
+		end < start
+	) {
+		return { status: 416 };
+	}
+	return { status: 206, start, end };
+}
+
 const LIVE_CONNECTION_GRANT_RECHECK_INTERVAL_MS = 2_000;
 const LISTEN_RETRY_INITIAL_DELAY_MS = 5_000;
 const LISTEN_RETRY_MAXIMUM_DELAY_MS = 60_000;
@@ -180,36 +216,38 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		},
 		onError: createTrpcInternalServerErrorDiagnosticLogger("peer_ingress"),
 	});
-	const requestListener = withCompressedHttpResponses(async (request: IncomingMessage, response: ServerResponse) => {
-		try {
-			const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
-			if (!authentication.authenticated) {
-				writeJson(response, authentication.httpStatus, { error: authentication.message });
-				return;
+	const compressedTrpcRequestListener = withCompressedHttpResponses(
+		async (request: IncomingMessage, response: ServerResponse) => {
+			try {
+				const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
+				if (!authentication.authenticated) {
+					writeJson(response, authentication.httpStatus, { error: authentication.message });
+					return;
+				}
+				const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+				if (!pathname.startsWith("/api/trpc/")) {
+					writeJson(response, 404, { error: "Not found" });
+					return;
+				}
+				const procedurePaths = decodeURIComponent(pathname.slice("/api/trpc/".length))
+					.split(",")
+					.filter((path) => path.length > 0);
+				if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, procedurePaths)) {
+					writeJson(response, 426, {
+						error: "来访实例与本实例的跨实例协议版本不一致；请把两台设备升级到相同版本。",
+						owningPeerProtocolVersion: PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+					});
+					return;
+				}
+				principalByRequest.set(request, authentication.principal);
+				await trpcHttpHandler(request, response);
+			} catch (error) {
+				deps.warn(`对端入口请求处理失败：${error instanceof Error ? error.message : String(error)}`);
+				if (!response.headersSent) writeJson(response, 500, { error: "Internal error" });
+				else response.end();
 			}
-			const pathname = new URL(request.url ?? "/", "http://localhost").pathname;
-			if (!pathname.startsWith("/api/trpc/")) {
-				writeJson(response, 404, { error: "Not found" });
-				return;
-			}
-			const procedurePaths = decodeURIComponent(pathname.slice("/api/trpc/".length))
-				.split(",")
-				.filter((path) => path.length > 0);
-			if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, procedurePaths)) {
-				writeJson(response, 426, {
-					error: "来访实例与本实例的跨实例协议版本不一致；请把两台设备升级到相同版本。",
-					owningPeerProtocolVersion: PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
-				});
-				return;
-			}
-			principalByRequest.set(request, authentication.principal);
-			await trpcHttpHandler(request, response);
-		} catch (error) {
-			deps.warn(`对端入口请求处理失败：${error instanceof Error ? error.message : String(error)}`);
-			if (!response.headersSent) writeJson(response, 500, { error: "Internal error" });
-			else response.end();
-		}
-	});
+		},
+	);
 
 	let active: {
 		listener: PeerKanbanInstanceIngressListenerSettings;
@@ -223,13 +261,15 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 	let listenRetryTimer: NodeJS.Timeout | null = null;
 	let listenRetryDelayMs = listenRetryInitialDelayMs;
 
-	// 已升级的终端与对端状态流连接：握手时的鉴权只代表那一刻。grant 之后被撤销或改档，这些连接必须及时断开
-	// （终端被撤销/降档立即断开；状态流被撤销立即断开，改档时也断开触发对方重连立即拿到最新档位）。
+	// 已升级的终端、对端状态流连接以及活跃的二进制材料流：握手/开流时的鉴权只代表那一刻。
+	// grant 之后被撤销或改档，这些长连接/长传输必须及时断开（终端需 act_as_user、材料流需 operate；
+	// 状态流被撤销立即断开，改档时也断开触发对方重连立即拿到最新档位）。
 	const liveTerminalSocketsByGrantId = new Map<string, Set<Socket>>();
 	const liveStateStreamSocketsByGrantId = new Map<
 		string,
 		Map<Socket, { permissionLevelAtConnect: PeerKanbanInstanceAccessPermissionLevel }>
 	>();
+	const liveMaterialStreamsByGrantId = new Map<string, Set<{ abort: () => void }>>();
 	let liveConnectionGrantRecheckTimer: NodeJS.Timeout | null = null;
 	let lastObservedLocalPeerAccessPolicySignature: string | null = null;
 
@@ -237,6 +277,7 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		if (
 			liveTerminalSocketsByGrantId.size > 0 ||
 			liveStateStreamSocketsByGrantId.size > 0 ||
+			liveMaterialStreamsByGrantId.size > 0 ||
 			!liveConnectionGrantRecheckTimer
 		)
 			return;
@@ -254,10 +295,253 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		}
 	};
 
+	const trackLiveMaterialStream = (grantId: string, handle: { abort: () => void }): (() => void) => {
+		const streams = liveMaterialStreamsByGrantId.get(grantId) ?? new Set<{ abort: () => void }>();
+		streams.add(handle);
+		liveMaterialStreamsByGrantId.set(grantId, streams);
+		ensureLiveConnectionGrantRecheckTimerRunning();
+		return () => {
+			streams.delete(handle);
+			if (streams.size === 0 && liveMaterialStreamsByGrantId.get(grantId) === streams) {
+				liveMaterialStreamsByGrantId.delete(grantId);
+			}
+			stopLiveConnectionGrantRecheckWhenIdle();
+		};
+	};
+
+	// 二进制材料直连流：绕过 withCompressedHttpResponses（杜绝二次压缩），支持 Range 续传，
+	// 复用同一鉴权、协议版本、operate 权限档位与 grant 归属校验，并纳入实时撤权/降档断开与来访审计日志。
+	const handleBinaryMaterialStreamRequest = async (
+		request: IncomingMessage,
+		response: ServerResponse,
+		pathname: string,
+	): Promise<void> => {
+		let auditContext: {
+			principal: PeerKanbanInstanceAccessorPrincipal;
+			workspaceId: string | null;
+			claimId: string;
+		} | null = null;
+		const recordMaterialStreamAudit = (outcome: "succeeded" | "failed", failureCode: string | null) => {
+			if (!auditContext) return;
+			recordPeerKanbanInstanceIngressAccess({
+				grantId: auditContext.principal.grantId,
+				accessorPersistentKanbanInstanceId: auditContext.principal.accessorPersistentKanbanInstanceId,
+				accessorDisplayName: auditContext.principal.accessorDisplayName,
+				grantedPermissionLevel: auditContext.principal.permissionLevel,
+				event: "procedure_call",
+				procedurePath: "taskPeerRelease.streamMaterialBlob",
+				workspaceId: auditContext.workspaceId,
+				taskId: null,
+				claimIds: [auditContext.claimId],
+				forwardedActorAsDeclaredByAccessor: null,
+				outcome,
+				failureCode,
+				terminalChannel: null,
+				terminalInboundByteCount: null,
+			});
+		};
+		let untrackStream: (() => void) | null = null;
+		let activeReadStream: ReturnType<typeof createReadStream> | null = null;
+		let abortedByGrantRevocation = false;
+		try {
+			const authentication = await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (!authentication.authenticated) {
+				writeJson(response, authentication.httpStatus, { error: authentication.message });
+				return;
+			}
+			const { principal } = authentication;
+			if (!isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable(request, [])) {
+				writeJson(response, 426, {
+					error: "来访实例与本实例的跨实例协议版本不一致；请把两台设备升级到相同版本。",
+					owningPeerProtocolVersion: PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+				});
+				return;
+			}
+			if (request.method !== "GET") {
+				writeJson(response, 405, { error: "只支持 GET 读取二进制材料流。" });
+				return;
+			}
+			if (
+				principal.accessorPersistentKanbanInstanceId === null ||
+				!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(principal.permissionLevel, "operate")
+			) {
+				writeJson(response, 403, { error: "当前访问令牌的权限档位不足，无法读取认领材料。" });
+				return;
+			}
+			// 鉴权通过后立即登记活跃句柄，覆盖后续异步解析材料期间的撤权/降权窗口，防止撤权后仍开流发送数据。
+			untrackStream = trackLiveMaterialStream(principal.grantId, {
+				abort: () => {
+					abortedByGrantRevocation = true;
+					if (activeReadStream && !activeReadStream.destroyed) activeReadStream.destroy();
+					if (response.headersSent && !response.destroyed) response.destroy();
+				},
+			});
+			const remainder = pathname.slice(PEER_TASK_RELEASE_BINARY_MATERIAL_STREAM_PATH_PREFIX.length);
+			const parts = remainder.split("/");
+			if (parts.length !== 2) {
+				writeJson(response, 400, { error: "材料流路径格式不合法。" });
+				return;
+			}
+			let claimId: string;
+			let blobSha256: string;
+			try {
+				claimId = decodeURIComponent(parts[0] ?? "");
+				blobSha256 = decodeURIComponent(parts[1] ?? "");
+			} catch {
+				writeJson(response, 400, { error: "材料流路径编码不合法。" });
+				return;
+			}
+			if (
+				!BINARY_MATERIAL_STREAM_CLAIM_ID_PATTERN.test(claimId) ||
+				!BINARY_MATERIAL_STREAM_SHA256_PATTERN.test(blobSha256)
+			) {
+				writeJson(response, 400, { error: "材料流参数 claimId 或 blobSha256 格式不合法。" });
+				return;
+			}
+			const ctx = await deps.createTrpcContextForPeerKanbanInstanceAccessor(request, principal);
+			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			if (!ctx.workspaceScope || !origin) {
+				writeJson(response, 400, { error: "缺少有效的项目作用域头 x-kanban-workspace-id。" });
+				return;
+			}
+			auditContext = {
+				principal,
+				workspaceId: ctx.workspaceScope.workspaceId,
+				claimId,
+			};
+			if (!ctx.peerTaskReleaseApi) {
+				recordMaterialStreamAudit("failed", "SERVICE_UNAVAILABLE");
+				writeJson(response, 503, { error: "迁出服务未启动。" });
+				return;
+			}
+			let fileInfo: { filePath: string; byteLength: number };
+			try {
+				fileInfo = await ctx.peerTaskReleaseApi.resolveMaterialBlobForStream(ctx.workspaceScope, origin, {
+					claimId,
+					blobSha256,
+				});
+			} catch (error) {
+				if (error instanceof PeerTaskReleaseRequestRejectedError) {
+					recordMaterialStreamAudit("failed", "NOT_FOUND");
+					writeJson(response, 404, { error: error.message });
+					return;
+				}
+				throw error;
+			}
+			// 开流前二次复验授权状态与撤权标记，闭合异步解析材料与写响应头之间的竞态窗口。
+			const preStreamAuthRecheck = abortedByGrantRevocation
+				? null
+				: await authenticatePeerKanbanInstanceIngressRequest(request);
+			if (
+				abortedByGrantRevocation ||
+				!preStreamAuthRecheck?.authenticated ||
+				!doesPeerKanbanInstanceAccessPermissionLevelSatisfy(
+					preStreamAuthRecheck.principal.permissionLevel,
+					"operate",
+				)
+			) {
+				recordMaterialStreamAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+				const status =
+					preStreamAuthRecheck && !preStreamAuthRecheck.authenticated ? preStreamAuthRecheck.httpStatus : 403;
+				writeJson(response, status, { error: "访问授权在开流前已撤销或权限降级。" });
+				return;
+			}
+			const range = parseSingleByteRangeHeader(request.headers.range, fileInfo.byteLength);
+			if (range.status === 416) {
+				recordMaterialStreamAudit("failed", "RANGE_NOT_SATISFIABLE");
+				response.writeHead(416, {
+					"Content-Type": "application/json; charset=utf-8",
+					"Content-Range": `bytes */${fileInfo.byteLength}`,
+					"Cache-Control": "no-store",
+				});
+				response.end(JSON.stringify({ error: "请求的字节范围超出材料长度。" }));
+				return;
+			}
+			if (fileInfo.byteLength === 0) {
+				response.writeHead(200, {
+					"Content-Type": "application/octet-stream",
+					"Content-Length": "0",
+					"Accept-Ranges": "bytes",
+					"Cache-Control": "no-store",
+					"Content-Encoding": "identity",
+				});
+				response.end();
+				recordMaterialStreamAudit("succeeded", null);
+				return;
+			}
+			const contentLength = range.end - range.start + 1;
+			response.writeHead(range.status, {
+				"Content-Type": "application/octet-stream",
+				"Content-Length": String(contentLength),
+				"Accept-Ranges": "bytes",
+				"Cache-Control": "no-store",
+				"Content-Encoding": "identity",
+				...(range.status === 206
+					? { "Content-Range": `bytes ${range.start}-${range.end}/${fileInfo.byteLength}` }
+					: {}),
+			});
+			const stream = createReadStream(fileInfo.filePath, { start: range.start, end: range.end });
+			activeReadStream = stream;
+			let completedNormally = false;
+			if (abortedByGrantRevocation) {
+				stream.destroy();
+				if (!response.destroyed) response.destroy();
+			} else {
+				await new Promise<void>((resolveStream, rejectStream) => {
+					const onClose = () => {
+						if (!stream.destroyed) stream.destroy();
+						resolveStream();
+					};
+					response.once("close", onClose);
+					response.once("finish", () => {
+						completedNormally = true;
+						response.off("close", onClose);
+						resolveStream();
+					});
+					stream.once("error", (streamError) => {
+						response.off("close", onClose);
+						rejectStream(streamError);
+					});
+					stream.pipe(response);
+				});
+			}
+			if (abortedByGrantRevocation) {
+				recordMaterialStreamAudit("failed", "GRANT_REVOKED_OR_DOWNGRADED");
+			} else if (completedNormally) {
+				recordMaterialStreamAudit("succeeded", null);
+			} else {
+				recordMaterialStreamAudit("failed", "CLIENT_DISCONNECTED");
+			}
+		} catch (error) {
+			recordMaterialStreamAudit("failed", "INTERNAL_SERVER_ERROR");
+			deps.warn(`对端入口二进制材料流请求失败：${error instanceof Error ? error.message : String(error)}`);
+			if (!response.headersSent) writeJson(response, 500, { error: "Internal error" });
+			else response.end();
+		} finally {
+			untrackStream?.();
+		}
+	};
+
+	const requestListener = (request: IncomingMessage, response: ServerResponse) => {
+		let pathname: string;
+		try {
+			pathname = new URL(request.url ?? "/", "http://localhost").pathname;
+		} catch {
+			writeJson(response, 400, { error: "Malformed request URL." });
+			return;
+		}
+		if (pathname.startsWith(PEER_TASK_RELEASE_BINARY_MATERIAL_STREAM_PATH_PREFIX)) {
+			void handleBinaryMaterialStreamRequest(request, response, pathname);
+			return;
+		}
+		compressedTrpcRequestListener(request, response);
+	};
+
 	const disconnectLiveConnectionsNoLongerPermittedByTheirGrant = async (): Promise<void> => {
 		const grantIds = new Set<string>([
 			...liveTerminalSocketsByGrantId.keys(),
 			...liveStateStreamSocketsByGrantId.keys(),
+			...liveMaterialStreamsByGrantId.keys(),
 		]);
 		for (const grantId of grantIds) {
 			let grant: Awaited<ReturnType<typeof findIssuedPeerKanbanInstanceAccessGrantById>> = null;
@@ -292,6 +576,18 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				}
 				if (stateStreamSockets.size === 0) {
 					liveStateStreamSocketsByGrantId.delete(grantId);
+				}
+			}
+
+			const materialStreams = liveMaterialStreamsByGrantId.get(grantId);
+			if (materialStreams) {
+				const materialStreamStillPermitted =
+					isGrantActive &&
+					grant !== null &&
+					doesPeerKanbanInstanceAccessPermissionLevelSatisfy(grant.permissionLevel, "operate");
+				if (!materialStreamStillPermitted) {
+					for (const handle of [...materialStreams]) handle.abort();
+					liveMaterialStreamsByGrantId.delete(grantId);
 				}
 			}
 		}

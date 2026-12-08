@@ -72,9 +72,22 @@ export const taskReleasingToPeerInstanceStateSchema = z
 	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
 	.strip();
 
-// 认领激活后主会话怎么接上：按原生身份续接、fallback 成全新会话，或者来源本来就没有会话。启动时追加的说明据此措辞。
+// 认领激活后主会话怎么接上：按原生身份续接、fallback 成全新会话、或来源本来就没有会话。
+// 保持 v1 三元枚举不变，确保旧版运行时回退或收到跨实例卡片快照时不会整板解析失败；
+// 原生对话存在真实分叉时，通过下方可选的 `.strip()` 字段 `mainSessionNativeConversationDivergence` 表达。
 export const peerTaskClaimMainSessionContinuationSchema = z.enum(["native_resume", "fresh_session", "no_session"]);
 export type PeerTaskClaimMainSessionContinuation = z.infer<typeof peerTaskClaimMainSessionContinuationSchema>;
+
+export const taskPeerClaimMainSessionNativeConversationDivergenceSchema = z
+	.object({
+		agentId: z.string().min(1),
+		nativeSessionId: z.string().min(1),
+		summaryMessage: z.string().min(1),
+	})
+	.strip();
+export type TaskPeerClaimMainSessionNativeConversationDivergence = z.infer<
+	typeof taskPeerClaimMainSessionNativeConversationDivergenceSchema
+>;
 
 export const taskClaimedFromPeerInstanceStateSchema = z
 	.object({
@@ -86,6 +99,8 @@ export const taskClaimedFromPeerInstanceStateSchema = z
 		claimInitiator: peerTaskClaimInitiatorSchema,
 		lastChangedAtEpochMs: z.number().int().nonnegative(),
 		mainSessionContinuation: peerTaskClaimMainSessionContinuationSchema.optional(),
+		// 本机既有同 UUID 原生对话与传入版本存在真实分叉时写入；此时省略 mainSessionContinuation 并围栏启动/续接。
+		mainSessionNativeConversationDivergence: taskPeerClaimMainSessionNativeConversationDivergenceSchema.optional(),
 	})
 	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
 	.strip();
@@ -121,6 +136,8 @@ export const taskCopiedFromPeerInstanceWithoutReleaseEvidenceStateSchema = z
 		lastChangedAtEpochMs: z.number().int().nonnegative(),
 		// 复制时同样导入会话：主会话怎么接上（启动时追加的说明据此措辞）。
 		mainSessionContinuation: peerTaskClaimMainSessionContinuationSchema.optional(),
+		// 本机既有同 UUID 原生对话与传入版本存在真实分叉时写入；此时省略 mainSessionContinuation 并围栏启动/续接。
+		mainSessionNativeConversationDivergence: taskPeerClaimMainSessionNativeConversationDivergenceSchema.optional(),
 		// 与来源的对账状态（旧卡没有：复制早于对账功能，按「未对账」显示）。
 		sourceReconciliation: taskCopiedFromPeerInstanceSourceReconciliationSchema.optional(),
 	})
@@ -139,6 +156,19 @@ export function isTaskCardMovedOutToPeerInstance(card: {
 }): boolean {
 	const transfer = card.taskPeerInstanceOwnershipTransfer;
 	return transfer?.role === "releasing_to_peer_instance" && transfer.phase === "released";
+}
+
+export function resolveTaskCardMainSessionNativeConversationDivergence(card: {
+	taskPeerInstanceOwnershipTransfer?: RuntimeTaskPeerInstanceOwnershipTransfer;
+}): TaskPeerClaimMainSessionNativeConversationDivergence | null {
+	const transfer = card.taskPeerInstanceOwnershipTransfer;
+	if (
+		transfer?.role === "claimed_from_peer_instance" ||
+		transfer?.role === "copied_from_peer_instance_without_release_evidence"
+	) {
+		return transfer.mainSessionNativeConversationDivergence ?? null;
+	}
+	return null;
 }
 
 // ---------------------------------------------------------------------------------------------

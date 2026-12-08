@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { type TRPCClient, TRPCClientError } from "@trpc/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeClaudeProjectDirectoryName } from "../../../src/agent-session-history/bounded-agent-transcript-reader";
+import { CodexCrossInstanceConversationDivergedError } from "../../../src/codex-conversation-storage/codex-conversation-storage-cross-instance-transfer";
 import type {
 	RuntimeBoardCard,
 	RuntimeProjectAddRequest,
@@ -270,6 +271,7 @@ async function harness(
 		// M9：来源冻结时读的关系邻域，与本机导入来源断言的写入端口（缺省都不接入）。
 		readSourceTaskRelationNeighborhood?: PeerTaskReleaseServiceDependencies["readSourceTaskRelationNeighborhood"];
 		importSourceAssertedRelation?: PeerTaskClaimServiceDependencies["importSourceEffectiveReferenceRelationAtPeerTaskClaim"];
+		importNativeConversationArchive?: PeerTaskClaimServiceDependencies["importNativeConversationArchive"];
 	} = {},
 ) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
@@ -523,6 +525,9 @@ async function harness(
 				: {}),
 			...(options.importSourceAssertedRelation
 				? { importSourceEffectiveReferenceRelationAtPeerTaskClaim: options.importSourceAssertedRelation }
+				: {}),
+			...(options.importNativeConversationArchive
+				? { importNativeConversationArchive: options.importNativeConversationArchive }
 				: {}),
 			...(options.withLocalRepositoryDiscoveryHome
 				? {
@@ -1780,4 +1785,50 @@ describe("认领服务：跨实例关系接续（M9）", () => {
 			"source_asserted_relations_not_imported",
 		);
 	});
+
+	it(
+		"F6 + FR3/FR4：原生对话导入抛出 CodexCrossInstanceConversationDivergedError 时透传结构化分叉摘要、卡片写入向后兼容的分叉标记且不降级为 fresh_session",
+		{ timeout: 60_000 },
+		async () => {
+			const h = await harness({
+				seedSourceClaudeMainSessionWithTurnHistory: true,
+				importNativeConversationArchive: async ({ expectedNativeSessionId }) => {
+					throw new CodexCrossInstanceConversationDivergedError("本机已有分叉副本", [
+						{
+							nativeSessionId: expectedNativeSessionId,
+							reason: "target_has_extra_database_state",
+							detail: "本机 queue_1.sqlite/queued_items 含有独立状态",
+						},
+					]);
+				},
+			});
+			const claimId = await h.startClaim();
+			const activated = await h.waitForRecord(claimId, (record) => record.phase === "active", "激活");
+			expect(activated.sessionImport?.mainSessionContinuation).toBe("no_session");
+			expect(activated.sessionImport?.nativeConversationDivergences).toHaveLength(1);
+			expect(activated.sessionImport?.nativeConversationDivergences[0]).toMatchObject({
+				isMainSession: true,
+				summaryMessage: "本机已有分叉副本",
+				divergences: [
+					{
+						reason: "target_has_extra_database_state",
+					},
+				],
+			});
+			expect(activated.sessionImport?.notices.map((n) => n.code)).toContain("codex_native_conversation_diverged");
+			expect(activated.sessionImport?.notices.map((n) => n.code)).not.toContain("main_session_starts_fresh");
+			// 卡片上省略 mainSessionContinuation 并写入可选 mainSessionNativeConversationDivergence，旧版三元枚举 schema 可直接解析
+			const targetBoard = await loadWorkspaceBoardById(h.targetScope.workspaceId);
+			const targetCard = targetBoard.columns
+				.flatMap((column) => column.cards)
+				.find((card) => card.id === activated.reservedTargetTaskId);
+			expect(targetCard?.taskPeerInstanceOwnershipTransfer?.role).toBe("claimed_from_peer_instance");
+			if (targetCard?.taskPeerInstanceOwnershipTransfer?.role === "claimed_from_peer_instance") {
+				expect(targetCard.taskPeerInstanceOwnershipTransfer.mainSessionContinuation).toBeUndefined();
+				expect(targetCard.taskPeerInstanceOwnershipTransfer.mainSessionNativeConversationDivergence).toMatchObject({
+					summaryMessage: "本机已有分叉副本",
+				});
+			}
+		},
+	);
 });

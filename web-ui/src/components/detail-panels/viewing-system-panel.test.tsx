@@ -798,32 +798,40 @@ describe("ViewingSystemPanel", () => {
 		expect(rowInPlaceExpansionState(stickyRow())).toBe("kept_expanded_in_list");
 	});
 
-	it("sticky 的 hover 仅临时展开副本，不改变源行或固定展开记录", async () => {
-		vi.useFakeTimers();
-		stickyLayout.edge = "pinBottom";
-		renderFocusedTask("warm", "review");
-		const source = container.querySelector<HTMLElement>("[data-cross-project-focused-task-scroll-anchor]")!;
-		const sticky = container.querySelector<HTMLElement>(
-			"[data-cross-project-focused-task-sticky-edge] [data-cross-project-task-switcher-row-in-place-expansion-state]",
-		)!;
-		await hoverRowUntilExpandedInPlace(sticky);
-		expect(rowInPlaceExpansionState(sticky)).toBe("expanded_in_place_by_hover");
-		expect(rowInPlaceExpansionState(source)).toBe("compact_row");
-		expect(
-			sticky
-				.querySelector("[data-cross-project-task-switcher-compact-row-placeholder]")
-				?.getAttribute("aria-hidden"),
-		).toBe("true");
-		act(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-		expect(rowInPlaceExpansionState(sticky)).toBe("compact_row");
-		act(() => root.render(null));
-		renderFocusedTask("warm", "review");
-		expect(
-			rowInPlaceExpansionState(
-				container.querySelector<HTMLElement>("[data-cross-project-focused-task-scroll-anchor]"),
-			),
-		).toBe("compact_row");
-	});
+	it.each(["pinTop", "pinBottom"] as const)(
+		"%s sticky 的 hover 仅临时展开副本且占位脱离文档流，不改变源行或固定展开记录",
+		async (edge) => {
+			vi.useFakeTimers();
+			stickyLayout.edge = edge;
+			renderFocusedTask("warm", "review");
+			const source = container.querySelector<HTMLElement>("[data-cross-project-focused-task-scroll-anchor]")!;
+			const sticky = container.querySelector<HTMLElement>(
+				"[data-cross-project-focused-task-sticky-edge] [data-cross-project-task-switcher-row-in-place-expansion-state]",
+			)!;
+			const placeholder = () =>
+				sticky.querySelector<HTMLElement>("[data-cross-project-task-switcher-compact-row-placeholder]");
+			expect(placeholder()?.classList.contains("relative")).toBe(true);
+			expect(placeholder()?.classList.contains("absolute")).toBe(false);
+			await hoverRowUntilExpandedInPlace(sticky);
+			expect(rowInPlaceExpansionState(sticky)).toBe("expanded_in_place_by_hover");
+			expect(rowInPlaceExpansionState(source)).toBe("compact_row");
+			expect(placeholder()?.getAttribute("aria-hidden")).toBe("true");
+			// cn 不做 tailwind-merge：sticky hover 展开时占位节点只能带 absolute、不能残留 relative。
+			expect(placeholder()?.classList.contains("absolute")).toBe(true);
+			expect(placeholder()?.classList.contains("relative")).toBe(false);
+			act(() => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+			expect(rowInPlaceExpansionState(sticky)).toBe("compact_row");
+			expect(placeholder()?.classList.contains("relative")).toBe(true);
+			expect(placeholder()?.classList.contains("absolute")).toBe(false);
+			act(() => root.render(null));
+			renderFocusedTask("warm", "review");
+			expect(
+				rowInPlaceExpansionState(
+					container.querySelector<HTMLElement>("[data-cross-project-focused-task-scroll-anchor]"),
+				),
+			).toBe("compact_row");
+		},
+	);
 
 	it("Recent 收起时保留 Backlog 焦点任务的唯一定位行，不另造组外副本", () => {
 		const host = makeHost({
@@ -1653,6 +1661,8 @@ describe("ViewingSystemPanel", () => {
 		const placeholder = expandedRow?.querySelector("[data-cross-project-task-switcher-compact-row-placeholder]");
 		expect(placeholder?.hasAttribute("inert")).toBe(true);
 		expect(placeholder?.classList.contains("invisible")).toBe(true);
+		expect(placeholder?.classList.contains("relative")).toBe(true);
+		expect(placeholder?.classList.contains("absolute")).toBe(false);
 		expect(placeholder?.querySelector("[data-cross-project-task-switcher-row-title]")).not.toBeNull();
 		expect(
 			expandedRow

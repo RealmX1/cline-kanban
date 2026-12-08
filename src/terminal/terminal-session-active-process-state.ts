@@ -161,6 +161,8 @@ export interface ActiveProcessState {
 		composerReady: boolean;
 		awaitingInitialConversation: boolean;
 		seededConversationId?: string | null;
+		seededConversationPurpose?: "initialization" | "fork";
+		seededStartInPlanMode?: boolean;
 		seededStartupPromptDispatched?: boolean;
 	};
 	// 「kanban 分配 id 的全新开局，首轮有没有落进 cursor 的 chat store」看门狗（只有 Cursor 会创建）。
