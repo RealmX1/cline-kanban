@@ -655,11 +655,8 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 								: "与所属实例的连接中断",
 					);
 				}
-				// 读请求只在「瞬时建连失败」时重试一次；本地转发端口未监听（ECONNREFUSED）与超时不做无谓重试。
-				if (
-					firstFailure.reasonCode === "local_tunnel_port_not_listening" ||
-					!isConnectionEstablishmentFailure(firstError)
-				) {
+				// 读请求只在「连接没能建立」时重试一次；超时与 TLS 握手错误不做无谓重试。
+				if (!isConnectionEstablishmentFailure(firstError)) {
 					return reject(
 						isRequestTimeoutError(firstError) ? "GATEWAY_TIMEOUT" : "SERVICE_UNAVAILABLE",
 						firstFailure.reasonCode === "local_tunnel_port_not_listening" ||
