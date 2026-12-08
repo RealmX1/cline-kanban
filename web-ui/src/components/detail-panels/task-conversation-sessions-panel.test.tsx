@@ -655,4 +655,152 @@ describe("TaskConversationSessionsPanel", () => {
 			.filter((label) => label?.startsWith("Copy the "));
 		expect(copiedIdentifiers).toEqual(["Copy the Session id task-1"]);
 	});
+
+	it("renders independent progression time pills and tooltips for main, peer, by_the_way, and former_main sessions", async () => {
+		const nowMs = Date.now();
+		const mainSessionSummary = createSessionSummary("main-2", {
+			updatedAt: nowMs - 20 * 60_000,
+			lastEffectiveAgentConversationActivityObservation: {
+				observedAtMs: nowMs - 3 * 60 * 60_000,
+				evidenceKind: "persisted_agent_transcript",
+				activityKind: "agent_output",
+			},
+			lastAgentConversationUserHandoffObservation: {
+				observedAtMs: nowMs - 2 * 60 * 60_000,
+				signalConfidence: "harness_turn_complete",
+				turnSequence: 2,
+			},
+		});
+		const peerSessionSummary = createSessionSummary("peer-1", {
+			updatedAt: nowMs - 2 * 60_000,
+			lastEffectiveAgentConversationActivityObservation: {
+				observedAtMs: nowMs - 5 * 60_000,
+				evidenceKind: "agent_lifecycle_hook_event",
+				activityKind: "tool_activity",
+			},
+			lastAgentConversationUserHandoffObservation: {
+				observedAtMs: nowMs - 4 * 60_000,
+				signalConfidence: "harness_turn_complete",
+				turnSequence: 1,
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-1",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "Peer work",
+			},
+		});
+		const btwSessionSummary = createSessionSummary("btw-1", {
+			updatedAt: nowMs - 60_000,
+			lastEffectiveAgentConversationActivityObservation: {
+				observedAtMs: nowMs - 2 * 60_000,
+				evidenceKind: "native_user_prompt_acceptance",
+				activityKind: "accepted_user_input",
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-1",
+				taskConversationSessionRole: "by_the_way",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "Quick question",
+			},
+		});
+		const formerMainSummary = createSessionSummary("task-1", {
+			updatedAt: nowMs - 10 * 60_000,
+			lastEffectiveAgentConversationActivityObservation: {
+				observedAtMs: nowMs - 2 * 24 * 60 * 60_000,
+				evidenceKind: "persisted_agent_transcript",
+				activityKind: "agent_output",
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-1",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionRoleAtCreation: "main",
+				taskConversationSessionHasHeldMainResponsibility: true,
+				taskConversationSessionContextSource: "main",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "Old main",
+			},
+		});
+		const idlePeerSummary = createSessionSummary("peer-idle", {
+			updatedAt: nowMs - 30 * 60_000,
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-1",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "No activity yet",
+			},
+		});
+		const handoffOnlyPeerSummary = createSessionSummary("peer-handoff-only", {
+			updatedAt: nowMs - 8 * 60_000,
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+			lastEffectiveAgentConversationActivityObservation: null,
+			lastAgentConversationUserHandoffObservation: {
+				observedAtMs: nowMs - 8 * 60_000,
+				signalConfidence: "harness_turn_complete",
+				turnSequence: 1,
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-1",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "Post-exit handoff only",
+			},
+		});
+
+		await act(async () => {
+			root.render(
+				<TaskConversationSessionsPanel
+					workspaceTaskId="task-1"
+					mainSessionSummary={mainSessionSummary}
+					mainSessionUserMessagePreview="Build sessions"
+					mainSessionOriginalPromptCard={ORIGINAL_PROMPT_CARD}
+					effectiveAgentId="codex"
+					taskSessions={{
+						"main-2": mainSessionSummary,
+						"peer-1": peerSessionSummary,
+						"btw-1": btwSessionSummary,
+						"task-1": formerMainSummary,
+						"peer-idle": idlePeerSummary,
+						"peer-handoff-only": handoffOnlyPeerSummary,
+					}}
+					selectedTaskConversationSessionId="main-2"
+					onSelectTaskConversationSession={() => {}}
+					onCreateTaskConversationSession={async () => ({ ok: true })}
+				/>,
+			);
+		});
+
+		const sessionPill = (sessionId: string) =>
+			container.querySelector<HTMLElement>(
+				`[data-task-conversation-session-id="${sessionId}"] [data-task-conversation-session-activity-time-pill]`,
+			);
+		expect(sessionPill("main-2")?.textContent).toBe("3h");
+		expect(sessionPill("main-2")?.title).toContain("交回用户 · 2h");
+		expect(sessionPill("peer-1")?.textContent).toBe("5m");
+		expect(sessionPill("peer-1")?.title).toContain("工具活动 · 证据：agent_lifecycle_hook_event");
+		expect(sessionPill("peer-1")?.title).toContain("交回用户 · 4m");
+		expect(sessionPill("btw-1")?.textContent).toBe("2m");
+		expect(sessionPill("btw-1")?.title).toContain("输入已被接受 · 证据：native_user_prompt_acceptance");
+		expect(sessionPill("task-1")?.textContent).toBe("2d");
+		expect(sessionPill("peer-idle")).toBeNull();
+		expect(sessionPill("peer-handoff-only")?.textContent).toBe("交回 8m");
+		expect(sessionPill("peer-handoff-only")?.title).toContain("尚无可信活动时间");
+		expect(sessionPill("peer-handoff-only")?.title).toContain("交回用户 · 8m");
+	});
 });

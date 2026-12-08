@@ -1,5 +1,8 @@
 import { getRuntimeAgentCatalogEntry } from "@runtime-agent-catalog";
-import { resolveLastEffectiveAgentConversationActivityObservation } from "@runtime-agent-conversation-activity-observation";
+import {
+	collectTaskConversationSessionActivityObservations,
+	resolveAggregatedTaskConversationActivityObservation,
+} from "@runtime-agent-conversation-activity-observation";
 import { formatTaskIncarnationKeyInUnifiedBoard } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -236,11 +239,43 @@ function buildTaskSessionOverlay(
 	board: BoardData,
 	taskSessionSummariesByTaskId: Record<string, RuntimeTaskSessionSummary>,
 ): Map<string, TaskSessionOverlayEntry> {
+	const sessionsByOwningCardId = new Map<string, RuntimeTaskSessionSummary[]>();
+	for (const summary of Object.values(taskSessionSummariesByTaskId)) {
+		const owningCardId =
+			summary.taskConversationSessionMetadata !== undefined
+				? summary.taskConversationSessionMetadata.workspaceTaskId
+				: summary.taskId;
+		if (!owningCardId) continue;
+		const owned = sessionsByOwningCardId.get(owningCardId);
+		if (owned) owned.push(summary);
+		else sessionsByOwningCardId.set(owningCardId, [summary]);
+	}
+
 	const overlayByTaskId = new Map<string, TaskSessionOverlayEntry>();
 	for (const card of board.columns.flatMap((column) => column.cards)) {
 		const taskId = card.id;
 		const summary = resolveMainTaskConversationSessionSummary(card, taskSessionSummariesByTaskId);
-		if (!summary) continue;
+		const ownedSessions = sessionsByOwningCardId.get(taskId) ?? [];
+		const aggregatedProgressAtEpochMs =
+			ownedSessions.length > 0
+				? (resolveAggregatedTaskConversationActivityObservation({
+						taskConversationSessionActivityObservations: collectTaskConversationSessionActivityObservations(
+							card,
+							ownedSessions,
+						),
+					})?.observation.observedAtMs ?? null)
+				: null;
+		if (!summary) {
+			if (aggregatedProgressAtEpochMs !== null) {
+				overlayByTaskId.set(taskId, {
+					agentId: null,
+					sessionActivity: null,
+					sessionActivityCategory: "no_live_session",
+					agentConversationProgressAtEpochMs: aggregatedProgressAtEpochMs,
+				});
+			}
+			continue;
+		}
 		// 展示文案与过滤分类必须对 park 给出同一个判断：parked 的主 agent 在 facet 上就是个普通 running 三元组
 		// {turnOwner:"agent", liveness:"live", userTurnKind:null}，`deriveCardSessionActivity` 不读 park sidecar，
 		// 会把它画成「Thinking...」；而 `deriveTaskSessionActivityFilterCategory` 读 sidecar、判成 Parked。
@@ -254,8 +289,7 @@ function buildTaskSessionOverlay(
 					? buildParkedAwaitingDispatchedBackgroundWorkSessionActivity(summary)
 					: deriveCardSessionActivity(summary),
 			sessionActivityCategory,
-			agentConversationProgressAtEpochMs:
-				resolveLastEffectiveAgentConversationActivityObservation(summary)?.observedAtMs ?? null,
+			agentConversationProgressAtEpochMs: aggregatedProgressAtEpochMs,
 		});
 	}
 	return overlayByTaskId;
