@@ -2,9 +2,15 @@ import { EventEmitter } from "node:events";
 import { createConnection, type Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentSessionPtyHostControllerConnection } from "../../../src/agent-session-pty-host/runtime-client/agent-session-pty-host-controller-connection";
-import { queryAgentSessionPtyHostControllerPresence } from "../../../src/agent-session-pty-host/runtime-client/hosted-session-cli-client-requests-to-agent-session-pty-host";
+import {
+	queryAgentSessionPtyHostControllerPresence,
+	queryAgentSessionPtyHostReadOnlyStatus,
+} from "../../../src/agent-session-pty-host/runtime-client/hosted-session-cli-client-requests-to-agent-session-pty-host";
 import { HostedTerminalPtyProcessHandleOverAgentSessionPtyHost } from "../../../src/agent-session-pty-host/runtime-client/hosted-terminal-pty-process-handle-over-agent-session-pty-host";
-import { encodeJsonControlMessageFrame } from "../../../src/agent-session-pty-host/wire-protocol/agent-session-pty-host-wire-frame-codec";
+import {
+	encodeHostedSessionOutputBytesFrame,
+	encodeJsonControlMessageFrame,
+} from "../../../src/agent-session-pty-host/wire-protocol/agent-session-pty-host-wire-frame-codec";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import type { HostedTerminalPtyProcessSpawnRequest } from "../../../src/terminal/terminal-pty-process-handle";
 
@@ -85,6 +91,59 @@ describe("controller 连接与握手共用同一截止时间", () => {
 		expect(await timedOutConnection).toBeInstanceOf(Error);
 		expect(String(await timedOutConnection)).toContain("handshake timed out");
 		expect(timedOutSocket.destroy).toHaveBeenCalled();
+	});
+
+	it("握手截止时间到期后 hello 跨 chunk 到达时，有界排空接收剩余字节", async () => {
+		vi.useFakeTimers();
+		const socket = createMockHostSocket();
+		const pendingConnection = AgentSessionPtyHostControllerConnection.connectAsController("/isolated-host.sock", 100);
+		socket.emit("connect");
+		await Promise.resolve();
+		const fullHelloFrame = isolatedHostHelloFrame();
+		const splitIndex = Math.floor(fullHelloFrame.byteLength / 2);
+		vi.advanceTimersByTime(100);
+		socket.emit("data", fullHelloFrame.subarray(0, splitIndex));
+		await vi.advanceTimersByTimeAsync(20);
+		expect(socket.destroy).not.toHaveBeenCalled();
+		socket.emit("data", fullHelloFrame.subarray(splitIndex));
+		const connection = await pendingConnection;
+		expect(connection.hostHello.hostProcessId).toBe(100);
+		expect(socket.destroy).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("建连本身在阻塞恢复后才跨过总截止期时，给刚发出的 controller_hello 一次有界等待，无回应仍迅速失败", async () => {
+		vi.useFakeTimers();
+		const socket = createMockHostSocket();
+		let settled = false;
+		const pendingConnection = AgentSessionPtyHostControllerConnection.connectAsController(
+			"/isolated-host.sock",
+			100,
+		).finally(() => {
+			settled = true;
+		});
+		vi.advanceTimersByTime(100);
+		socket.emit("connect");
+		await vi.advanceTimersByTimeAsync(20);
+		expect(settled).toBe(false);
+		expect(socket.destroy).not.toHaveBeenCalled();
+		socket.emit("data", isolatedHostHelloFrame());
+		const connection = await pendingConnection;
+		expect(connection.hostHello.hostProcessId).toBe(100);
+		expect(vi.getTimerCount()).toBe(0);
+
+		const unresponsiveSocket = createMockHostSocket();
+		const timedOutConnection = AgentSessionPtyHostControllerConnection.connectAsController(
+			"/isolated-host-unresponsive.sock",
+			100,
+		).catch((error: unknown) => error);
+		vi.advanceTimersByTime(100);
+		unresponsiveSocket.emit("connect");
+		await vi.advanceTimersByTimeAsync(160);
+		expect(await timedOutConnection).toBeInstanceOf(Error);
+		expect(String(await timedOutConnection)).toContain("handshake timed out");
+		expect(unresponsiveSocket.destroy).toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
 	});
 });
 
@@ -187,6 +246,143 @@ describe("PTY host 请求到期时先接收已经到达的 socket 回应", () =>
 		expect(await result).toEqual({ controllerConnected: true, controllerAbsentSinceEpochMs: null });
 		expect(vi.getTimerCount()).toBe(0);
 		expect(socket.destroy).toHaveBeenCalledTimes(1);
+	});
+
+	it("到期后首轮 I/O 仅收到半帧时，进入有界排空等待剩余分片且不重发请求", async () => {
+		vi.useFakeTimers();
+		const socket = createMockHostSocket();
+		const connection = await connectMockHostController(socket);
+		let settled = false;
+		const result = connection.requestListHostedSessions(100).finally(() => {
+			settled = true;
+		});
+		const { requestId } = readLastMockHostRequest(socket);
+		const fullFrame = encodeJsonControlMessageFrame({
+			type: "list_hosted_sessions_response",
+			requestId,
+			hostedSessions: [],
+		});
+		const splitIndex = Math.floor(fullFrame.byteLength / 2);
+		vi.advanceTimersByTime(100);
+		socket.emit("data", fullFrame.subarray(0, splitIndex));
+		await vi.advanceTimersByTimeAsync(20);
+		expect(settled).toBe(false);
+		socket.emit("data", fullFrame.subarray(splitIndex));
+		expect(await result).toEqual([]);
+		expect(socket.write).toHaveBeenCalledTimes(2);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("到期前临界窗口内刚收到半帧时同样进入有界排空，而起始期无关帧不会延长无响应请求", async () => {
+		vi.useFakeTimers();
+		const socket = createMockHostSocket();
+		const connection = await connectMockHostController(socket);
+		let settled = false;
+		const result = connection.requestListHostedSessions(100).finally(() => {
+			settled = true;
+		});
+		const { requestId } = readLastMockHostRequest(socket);
+		const fullFrame = encodeJsonControlMessageFrame({
+			type: "list_hosted_sessions_response",
+			requestId,
+			hostedSessions: [],
+		});
+		const splitIndex = Math.floor(fullFrame.byteLength / 2);
+		// 在 deadline - 5ms 收到首块半帧：到期时仍处于近邻在途窗口，应进入有界排空等待余下字节。
+		await vi.advanceTimersByTimeAsync(95);
+		socket.emit("data", fullFrame.subarray(0, splitIndex));
+		await vi.advanceTimersByTimeAsync(20);
+		expect(settled).toBe(false);
+		socket.emit("data", fullFrame.subarray(splitIndex));
+		expect(await result).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+
+		// 起始期（t = 10ms）收到一条无关输出帧，之后 90ms 无进展：到期后必须立刻超时，不触发排空延长。
+		let stalledSettled = false;
+		const stalledResult = connection
+			.requestListHostedSessions(100)
+			.catch((error: unknown) => error)
+			.finally(() => {
+				stalledSettled = true;
+			});
+		await vi.advanceTimersByTimeAsync(10);
+		socket.emit("data", encodeHostedSessionOutputBytesFrame(1, 0, Buffer.from("early-output")));
+		await vi.advanceTimersByTimeAsync(91);
+		expect(stalledSettled).toBe(true);
+		expect(await stalledResult).toBeInstanceOf(Error);
+		expect(String(await stalledResult)).toContain("list_hosted_sessions_request");
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("到期后虽有无关输出帧持续到达，触及有界排空硬上限仍会超时且回调延迟不混入排空时长", async () => {
+		vi.useFakeTimers();
+		const socket = createMockHostSocket();
+		const connection = await connectMockHostController(socket);
+		const result = connection.requestListHostedSessions(100).catch((error: unknown) => error);
+		vi.advanceTimersByTime(100);
+		let byteOffset = 0;
+		for (let step = 0; step < 45; step += 1) {
+			const payload = Buffer.from(`chunk-${step}`);
+			socket.emit("data", encodeHostedSessionOutputBytesFrame(1, byteOffset, payload));
+			byteOffset += payload.byteLength;
+			await vi.advanceTimersByTimeAsync(25);
+		}
+		const error = await result;
+		expect(error).toBeInstanceOf(Error);
+		expect(String(error)).toContain("list_hosted_sessions_request");
+		expect(String(error)).toContain("期限 100ms");
+		expect(String(error)).toContain("超时回调延迟 0ms");
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("只读短连接在阻塞恢复后的 poll 中刚完成 connect 并写出请求时，允许有界等待回应；无回应仍迅速超时", async () => {
+		vi.useFakeTimers();
+		const socket = createMockHostSocket();
+		let settled = false;
+		const result = queryAgentSessionPtyHostReadOnlyStatus({
+			agentSessionPtyHostSocketPath: "/isolated-host.sock",
+			responseDeadlineMilliseconds: 100,
+		}).finally(() => {
+			settled = true;
+		});
+		// 到期时 connect 尚未触发，模拟 runtime 阻塞发生在 createConnection 之后、connect 之前。
+		vi.advanceTimersByTime(100);
+		socket.emit("connect");
+		const { requestId } = readLastMockHostRequest(socket);
+		await vi.advanceTimersByTimeAsync(20);
+		expect(settled).toBe(false);
+		socket.emit(
+			"data",
+			encodeJsonControlMessageFrame({
+				type: "query_agent_session_pty_host_readonly_status_response",
+				requestId,
+				hostProcessId: 100,
+				hostStartedAtEpochMs: 1,
+				hostProcessInstanceId: "host-1",
+				hostBuildIdentity: "isolated-host",
+				hostLifecycleState: "serving",
+				controllerProcessId: 200,
+				hostedSessions: [],
+			}),
+		);
+		expect(await result).toEqual(expect.objectContaining({ hostProcessId: 100, hostedSessions: [] }));
+		expect(vi.getTimerCount()).toBe(0);
+
+		const unresponsiveSocket = createMockHostSocket();
+		const timedOutResult = queryAgentSessionPtyHostReadOnlyStatus({
+			agentSessionPtyHostSocketPath: "/isolated-host.sock",
+			responseDeadlineMilliseconds: 100,
+		});
+		vi.advanceTimersByTime(100);
+		unresponsiveSocket.emit("connect");
+		await vi.advanceTimersByTimeAsync(160);
+		expect(await timedOutResult).toEqual(
+			expect.objectContaining({
+				kind: "agent_session_pty_host_unreachable",
+				failureMessage: expect.stringContaining("query_agent_session_pty_host_readonly_status_request"),
+			}),
+		);
+		expect(vi.getTimerCount()).toBe(0);
 	});
 });
 

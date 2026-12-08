@@ -21,6 +21,7 @@ import {
 	type TerminateAllHostedSessionsIfNoControllerOutcome,
 } from "../wire-protocol/agent-session-pty-host-wire-protocol-messages";
 import {
+	type AgentSessionPtyHostResponseDeadlineObservation,
 	describeAgentSessionPtyHostResponseDeadlineExceeded,
 	scheduleAgentSessionPtyHostResponseDeadlineAfterPendingSocketIo,
 } from "./agent-session-pty-host-response-deadline-after-pending-socket-io";
@@ -52,6 +53,8 @@ export type HostedSessionCliClientRequestFailure = {
 	failureMessage: string;
 	// 仅明确的 ECONNREFUSED / ENOENT 表示无 host；旧 host 不支持、响应超时和协议错误不等于不存在。
 	noHostIsListening?: boolean;
+	// 若本次失败源于响应截止期超时，携带结构化计时观测（供调用方区分真实旧 host 静默与 runtime 自身卡顿）。
+	deadlineExceeded?: AgentSessionPtyHostResponseDeadlineObservation;
 };
 
 // 连上 → hello + 请求 → 等同 requestId 的响应 → 断开。连不上、对端先断开（旧 host 不认这个握手）、超时都按不可达返回，绝不抛。
@@ -64,6 +67,12 @@ function sendOneHostedSessionCliClientRequest(
 	const request = buildRequest(requestId);
 	return new Promise((resolve) => {
 		let settled = false;
+		let socketIoProgressToken = 0;
+		let lastSocketIoProgressAtMonotonicMilliseconds: number | null = null;
+		const markSocketIoProgress = () => {
+			socketIoProgressToken += 1;
+			lastSocketIoProgressAtMonotonicMilliseconds = performance.now();
+		};
 		const socket = createConnection(agentSessionPtyHostSocketPath);
 		const settle = (result: { kind: "responded"; response: unknown } | HostedSessionCliClientRequestFailure) => {
 			if (settled) {
@@ -80,10 +89,18 @@ function sendOneHostedSessionCliClientRequest(
 				settle({
 					kind: "agent_session_pty_host_unreachable",
 					failureMessage: describeAgentSessionPtyHostResponseDeadlineExceeded(request.type, observation),
+					deadlineExceeded: observation,
 				}),
+			{
+				readSocketIoProgress: () => ({
+					progressToken: socketIoProgressToken,
+					lastProgressAtMonotonicMilliseconds: lastSocketIoProgressAtMonotonicMilliseconds,
+				}),
+			},
 		);
 		const decoder = new AgentSessionPtyHostWireFrameDecoder();
 		socket.once("connect", () => {
+			markSocketIoProgress();
 			socket.write(
 				encodeJsonControlMessageFrame({
 					type: "hosted_session_cli_client_hello",
@@ -94,6 +111,7 @@ function sendOneHostedSessionCliClientRequest(
 			socket.write(encodeJsonControlMessageFrame(request));
 		});
 		socket.on("data", (chunk: Buffer) => {
+			markSocketIoProgress();
 			let frames: ReturnType<AgentSessionPtyHostWireFrameDecoder["push"]>;
 			try {
 				frames = decoder.push(chunk);
