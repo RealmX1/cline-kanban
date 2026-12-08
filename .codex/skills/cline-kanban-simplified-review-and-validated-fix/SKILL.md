@@ -27,7 +27,7 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 - 默认三席：`codex`（GPT-6.2 Sol · xhigh）、`agy`（Gemini 4 Neon · xhigh）、`claude`（Opus 5.5 · high）。主 agent 自审不计席。
 - 三席用同一份 prompt（文末模板），在同一轮各自作为后台任务启动：
   `node "$L" launch --seat <codex|agy|claude> --worktree <工作树> --round-dir "$R" --prompt-file "$R/material/prompt.md"`，`claude` 席另加 `--claude-permission-mode <本任务权限档>`（可直接用 `task get-current-task` 的 `taskAgentPermissionMode`）。
-- 脚本固定模型、effort 和各 harness 的参数，只清理会话身份变量，记录原生会话 ID、实测模型、耗时、token、费用和运行前后的工作树指纹，报告写到 `$R/seats/<席位>/report.md`。harness 细节与手工兜底见 [审核者 harness 说明](references/reviewer-harnesses.md)。
+- 脚本固定模型、effort 和各 harness 的参数，只清理会话身份变量并注入 `KANBAN_RVF_REVIEWER_SESSION=1`（宿主机测试护栏据此硬拦截审核席误跑全量套件，仅放行局部/单文件测试），记录原生会话 ID、实测模型、耗时、token、费用和运行前后的工作树指纹，报告写到 `$R/seats/<席位>/report.md`。harness 细节与手工兜底见 [审核者 harness 说明](references/reviewer-harnesses.md)。
 - 审核者只报告，不改源码、不暂存、不提交（用户原话「不要求完全只读，但是修改工作确实不是他们负责的」）；可以跑命令与测试，临时文件放仓库外；不对正在运行的 Kanban 实例做写操作；遵守 AGENTS.md。
 - 不设执行时限。靠后台任务的完成通知等待，不 sleep 轮询；只能轮询时，间隔不短于 5 分钟。
 - 某席 `interrupted`：先用 `node "$L" resume --seat-dir "$R/seats/<席位>"` 续接原会话。确认无法续接后，再用 `--seat-name <席位>-2` 另派一席。
@@ -46,7 +46,7 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 - Codex 沙箱里出现的 EPERM、SQLite 锁等失败，先在沙箱外复现再下判定。
 - **谁来做**：主 agent 自己做，或按组派 subagent。核实用的 subagent 要同时拿到审核原文和整合稿。并行修改时先划清文件归属，不让两个 subagent 改同一个文件。
 - 每条成立项要么有修复，要么写明不修的理由。核实中发现的新问题一并处理，在汇报里单列。
-- **测试**：修复附测试；先跑 `npm run check:task`（受影响的单测、领域集成测试与按需 `web:typecheck`/`web:test`，纯后端改动自动跳过前端）。收尾覆盖按 `test/mainline-test-train-policy.json` 决定：若集中测试列车已启用（`enabled: true`）且经 `base-branch-sync` 5 维适用情形决策点判定适合上列车，则以 `npm run check:task` 交付、由基线集中列车合批覆盖全量重型回归；列车未启用前或命中高扇出路径时，在宿主测试资源并发闸门保护下补跑全套（`npm run check`，受前端影响时补 `npm run web:typecheck`、`npm run web:test`）。guarded 测试运行期间不改工作区。
+- **测试**：修复附测试；先跑 `npm run check:task`（受影响的单测、领域集成测试与按需 `web:typecheck`/`web:test`，纯后端改动自动跳过前端）。收尾覆盖按 `test/mainline-test-train-policy.json` 决定：若集中测试列车已启用（`enabled: true`）且经 `base-branch-sync` 5 维适用情形决策点判定适合上列车，则以 `npm run check:task` 交付、由基线集中列车合批覆盖全量重型回归；列车未启用前或命中高扇出路径时，在宿主测试资源并发闸门保护下显式补跑全套（`npm run check:full`，受前端影响时补 `npm run web:typecheck`、`npm run web:test:full`）。guarded 测试运行期间不改工作区。
 - **上报**：只把涉及范围、取舍、偏离原需求的问题带回给用户（用户原话「在有必要性的情况下，Elevate 给我」），其余自行决定。
 
 ## 5. 修复复审
@@ -74,7 +74,7 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
   - <路径>：之后用户的答复与要求（原文摘录）。
   - <路径>：用户批准的方案。
 
-你负责审核并把发现反馈回来；修复不由你负责，请不要修改这个 worktree 里的源码，也不要暂存或提交。需要时可以运行命令和**与改动直接相关的局部/单文件测试**来核实你的判断（不要在审核过程中运行全量 `npm run check`、`npm test` 或全量 `npm run web:test`），临时文件请放在仓库之外。不要对本机正在运行的 Kanban 实例做写操作。仓库约定见根目录的 AGENTS.md。
+你负责审核并把发现反馈回来；修复不由你负责，请不要修改这个 worktree 里的源码，也不要暂存或提交。需要时可以运行命令和**与改动直接相关的局部/单文件测试**来核实你的判断（不要在审核过程中运行全量 `npm run check`、`npm run check:full`、`npm test`、`npm run test:full`、全量 `npm run web:test` 或 `npm run web:test:full`），临时文件请放在仓库之外。不要对本机正在运行的 Kanban 实例做写操作。仓库约定见根目录的 AGENTS.md。
 
 报告请用中文，按严重程度排序；每条写明位置（文件与行号）、问题是什么、在什么情况下会出错或造成什么后果。最后说明你实际检查了哪些部分、哪些没有检查。
 ```

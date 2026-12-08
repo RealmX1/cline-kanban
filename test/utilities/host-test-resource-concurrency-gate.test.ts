@@ -1,5 +1,6 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +9,11 @@ import { expandLegacyRuntimeIntegrationProjectArguments } from "../git-repositor
 import {
 	acquireHostTestResourceSlot,
 	classifyVitestResourcePool,
+	evaluateFullTestSuiteExecutionGuard,
+	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
+	HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
+	HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR,
 	isVitestWatchMode,
 } from "./host-test-resource-concurrency-gate";
 import { createTempDir } from "./temp-dir";
@@ -73,6 +78,333 @@ describe("host-test-resource-concurrency-gate", () => {
 		expect(isVitestWatchMode(["list", "--project", "precommit-safe"], { isTty: true, env: {} })).toBe(false);
 	});
 
+	it("evaluateFullTestSuiteExecutionGuard 拦截审核席与看板任务 Agent 误跑全量重型套件，并准确放行定向/显式全量/CI/部署验证", () => {
+		// 1. 简化 RVF 审核席：所有无文件过滤套件一律拦截（含 precommit-safe 与显式 KANBAN_ALLOW_FULL_TEST_SUITE=1）
+		const rvfEnv = {
+			[HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]: "1",
+			[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1",
+		};
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "precommit-safe"],
+				env: rvfEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "rvf_reviewer_unfiltered_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run"],
+				env: rvfEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "rvf_reviewer_unfiltered_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "check-command",
+				args: [],
+				env: rvfEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "rvf_reviewer_unfiltered_suite" });
+		// 审核席运行单文件或 related 定向测试应放行
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "precommit-safe", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["related", "--run", "src/core/api-contract.ts"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run", "src/components/board-card.test.tsx"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["list", "--project", "precommit-safe"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+
+		// 2. 看板任务 Agent 会话：默认拦截 check、全量 test、未过滤集成测试与全量 web:test
+		const taskAgentEnv = { KANBAN_TASK_ID: "6c6b5" };
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "check-command",
+				args: [],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "precommit-safe", "--project", "runtime-integration-parallel"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "runtime-integration-serial"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "-t", "some pattern without file path"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+
+		// 看板任务 Agent 放行 precommit-safe 轻量单测、定向文件、显式全量标记、CI 与本地部署验证
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "precommit-safe"],
+				env: taskAgentEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project=precommit-safe"],
+				env: taskAgentEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "runtime-integration-serial", "test/integration/foo.integration.test.ts"],
+				env: taskAgentEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "check-command",
+				args: [],
+				env: { ...taskAgentEnv, [HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1" },
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "runtime-integration-parallel"],
+				env: { ...taskAgentEnv, [HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR]: "deploy-exec-1" },
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "runtime-integration-parallel"],
+				env: { ...taskAgentEnv, CI: "true" },
+			}).allowed,
+		).toBe(true);
+
+		// Vitest 4 kebab-case 与额外带值选项不得被误判成文件过滤参数，宽泛目录、混合宽泛路径、watch 模式、run --version 与 -t -v 亦不得绕过拦截
+		for (const unfilteredArgs of [
+			["run", "--maxConcurrency", "1"],
+			["run", "--max-concurrency", "1"],
+			["run", "--max-workers", "2"],
+			["run", "--test-name-pattern", "foo"],
+			["run", "--reporters", "verbose"],
+			["run", "--outputFile.json", "/tmp/report.json"],
+			["run", "--test-timeout", "60000"],
+			["run", "--changed", "HEAD~1"],
+			["run", "-t", "-v"],
+			["run", "--version"],
+			["run", "--watch", "true"],
+			["run", "--watch", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+			["run", "."],
+			["run", "./"],
+			["run", "test"],
+			["run", "test/"],
+			["run", "test", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+			["watch"],
+			["watch", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+			["run", "--watch"],
+		]) {
+			expect(
+				evaluateFullTestSuiteExecutionGuard({
+					target: "root-vitest",
+					args: unfilteredArgs,
+					env: rvfEnv,
+				}),
+			).toMatchObject({ allowed: false, reason: "rvf_reviewer_unfiltered_suite" });
+			expect(
+				evaluateFullTestSuiteExecutionGuard({
+					target: "root-vitest",
+					args: unfilteredArgs,
+					env: taskAgentEnv,
+				}),
+			).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		}
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run", "src"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "test/utilities/"],
+				env: taskAgentEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["--version"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--help"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		// 普通人工终端仍可使用 watch 模式
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["watch", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+				env: {},
+			}).allowed,
+		).toBe(true);
+
+		// 3. 普通人工终端（无 KANBAN_TASK_ID / KANBAN_RVF_REVIEWER_SESSION）：完整放行
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "check-command",
+				args: [],
+				env: {},
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run"],
+				env: {},
+			}).allowed,
+		).toBe(true);
+	});
+
+	it("CLI 入口在被护栏拦截时直接返回退出码 2（不进入 biome/tsc/vitest 或闸门排队）", () => {
+		const repoRoot = resolve(process.cwd());
+		const gatedRunnerScript = join(repoRoot, "scripts", "run-resource-gated-command.ts");
+		const canaryScript = join(
+			repoRoot,
+			"test",
+			"git-repository-mutation-safety",
+			"run-test-projects-with-invoking-repository-mutation-canary.ts",
+		);
+		const minimalEnv: NodeJS.ProcessEnv = {
+			PATH: process.env.PATH,
+			HOME: process.env.HOME,
+		};
+
+		const blockedCheckInTask = spawnSync(process.execPath, ["--import", "tsx", gatedRunnerScript, "check"], {
+			cwd: repoRoot,
+			env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+			encoding: "utf8",
+		});
+		expect(blockedCheckInTask.status).toBe(2);
+		expect(blockedCheckInTask.stderr).toContain("npm run check:task");
+		expect(blockedCheckInTask.stderr).toContain("npm run check:full");
+
+		const blockedCheckFullInRvf = spawnSync(process.execPath, ["--import", "tsx", gatedRunnerScript, "check:full"], {
+			cwd: repoRoot,
+			env: { ...minimalEnv, [HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]: "1" },
+			encoding: "utf8",
+		});
+		expect(blockedCheckFullInRvf.status).toBe(2);
+		expect(blockedCheckFullInRvf.stderr).toContain("KANBAN_RVF_REVIEWER_SESSION=1");
+
+		const blockedWebTestInTask = spawnSync(process.execPath, ["--import", "tsx", gatedRunnerScript, "web:test"], {
+			cwd: repoRoot,
+			env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+			encoding: "utf8",
+		});
+		expect(blockedWebTestInTask.status).toBe(2);
+		expect(blockedWebTestInTask.stderr).toContain("npm run web:test:full");
+
+		const blockedWebTestFullInRvf = spawnSync(
+			process.execPath,
+			["--import", "tsx", gatedRunnerScript, "web:test:full"],
+			{
+				cwd: repoRoot,
+				env: { ...minimalEnv, [HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]: "1" },
+				encoding: "utf8",
+			},
+		);
+		expect(blockedWebTestFullInRvf.status).toBe(2);
+		expect(blockedWebTestFullInRvf.stderr).toContain("KANBAN_RVF_REVIEWER_SESSION=1");
+
+		const blockedWebTestWatchInTask = spawnSync(
+			process.execPath,
+			["--import", "tsx", gatedRunnerScript, "web:test:watch"],
+			{
+				cwd: repoRoot,
+				env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+				encoding: "utf8",
+			},
+		);
+		expect(blockedWebTestWatchInTask.status).toBe(2);
+		expect(blockedWebTestWatchInTask.stderr).toContain("npm run web:test:full");
+
+		const blockedTestFullInRvf = spawnSync(process.execPath, ["--import", "tsx", gatedRunnerScript, "test:full"], {
+			cwd: repoRoot,
+			env: { ...minimalEnv, [HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]: "1" },
+			encoding: "utf8",
+		});
+		expect(blockedTestFullInRvf.status).toBe(2);
+		expect(blockedTestFullInRvf.stderr).toContain("KANBAN_RVF_REVIEWER_SESSION=1");
+
+		const blockedCanaryWatchInTask = spawnSync(
+			process.execPath,
+			["--import", "tsx", canaryScript, "--", "vitest", "run", "--watch", "--project", "runtime-integration"],
+			{
+				cwd: repoRoot,
+				env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+				encoding: "utf8",
+			},
+		);
+		expect(blockedCanaryWatchInTask.status).toBe(2);
+		expect(blockedCanaryWatchInTask.stderr).toContain("npm run test:full");
+
+		const blockedCanaryInTask = spawnSync(
+			process.execPath,
+			["--import", "tsx", canaryScript, "--", "vitest", "run", "--project", "runtime-integration"],
+			{
+				cwd: repoRoot,
+				env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+				encoding: "utf8",
+			},
+		);
+		expect(blockedCanaryInTask.status).toBe(2);
+		expect(blockedCanaryInTask.stderr).toContain("npm run test:full");
+	}, 60_000);
+
 	it("expandLegacyRuntimeIntegrationProjectArguments 向下兼容展开旧 project 名称", () => {
 		expect(
 			expandLegacyRuntimeIntegrationProjectArguments([
@@ -94,11 +426,16 @@ describe("host-test-resource-concurrency-gate", () => {
 			"--project=runtime-integration-parallel",
 			"--project=runtime-integration-serial",
 		]);
+		expect(expandLegacyRuntimeIntegrationProjectArguments(["run", "-p=runtime-integration"])).toEqual([
+			"run",
+			"--project=runtime-integration-parallel",
+			"--project=runtime-integration-serial",
+		]);
 		expect(expandLegacyRuntimeIntegrationProjectArguments(["run", "-p", "runtime-integration"])).toEqual([
 			"run",
-			"-p",
+			"--project",
 			"runtime-integration-parallel",
-			"-p",
+			"--project",
 			"runtime-integration-serial",
 		]);
 		expect(expandLegacyRuntimeIntegrationProjectArguments(["run", "--project", "precommit-safe"])).toEqual([

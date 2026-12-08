@@ -113,6 +113,7 @@ const REMOVED_ENVIRONMENT_KEYS = new Set([
 	"CLINE_KANBAN_ATTEMPT_ID",
 	"CLINE_KANBAN_PROJECT_PATH",
 	"KANBAN_VISUALIZATION_PUBLISH_COMMAND_JSON",
+	"KANBAN_ALLOW_FULL_TEST_SUITE",
 	"CLAUDECODE",
 	"CLAUDE_PID",
 	"CLAUDE_EFFORT",
@@ -180,6 +181,8 @@ export function buildReviewerEnvironment(parentEnvironment) {
 		}
 		environment[key] = value;
 	}
+	// 显式标记审核席会话：宿主机测试护栏据此硬拦截无文件过滤的全量重型测试，仅放行局部/单文件测试。
+	environment.KANBAN_RVF_REVIEWER_SESSION = "1";
 	return { environment, removedKeys: removedKeys.sort() };
 }
 

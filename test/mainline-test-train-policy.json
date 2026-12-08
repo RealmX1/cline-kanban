@@ -4,7 +4,7 @@
 	"phaseNote": "Phase 1 止血期保持 enabled=false（单卡测试通过宿主并发闸门 + 并行拆档 + npm run check:task 提速）；Phase 2 基线集中测试列车与 Monitor AI 上线后翻为 true。",
 	"trainProvider": "cline-kanban-mainline-test-train",
 	"tier1Command": "npm run check:task",
-	"fullValidationCommand": "npm run check",
+	"fullValidationCommand": "npm run check:full",
 	"fullSuiteBaselineMinutes": 15,
 	"supportedTrainPlatforms": ["darwin-arm64"],
 	"highBlastRadiusPathGlobs": [

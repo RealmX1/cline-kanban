@@ -64,6 +64,17 @@ export const HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR = "KANBAN_TEST_RESOURCE_GATE_DI
 export const HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR = "KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE";
 export const HOST_TEST_LOW_PRIORITY_ENV_VAR = "KANBAN_TEST_LOW_PRIORITY";
 export const HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR = "KANBAN_TEST_RESOURCE_POOL";
+export const HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR = "KANBAN_RVF_REVIEWER_SESSION";
+export const HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR = "KANBAN_ALLOW_FULL_TEST_SUITE";
+export const HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR = "KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID";
+
+export type FullTestSuiteGuardTarget = "root-vitest" | "web-vitest" | "check-command";
+
+export interface FullTestSuiteExecutionGuardResult {
+	allowed: boolean;
+	reason: "allowed" | "rvf_reviewer_unfiltered_suite" | "kanban_task_agent_unfiltered_heavy_suite";
+	message: string | null;
+}
 
 const DEFAULT_POOL_LIMITS: Record<HostTestResourcePool, number> = {
 	"heavy-test": 1,
@@ -91,35 +102,122 @@ const SERIAL_INTEGRATION_FILE_SUFFIXES = RUNTIME_INTEGRATION_SERIAL_FILES.map((f
 	file.replaceAll("\\", "/").replace(/^\.\//u, ""),
 );
 
-const VITEST_FLAGS_TAKING_VALUE = new Set([
-	"--project",
-	"-p",
-	"--reporter",
-	"--outputFile",
-	"-c",
-	"--config",
-	"-t",
-	"--testNamePattern",
-	"--maxWorkers",
-	"--minWorkers",
-	"--pool",
-	"--testTimeout",
-	"--hookTimeout",
-	"--bail",
-	"--retry",
+// Vitest 4 CLI 带必选值的选项集合（已统一转为 camelCase；短选项单独列出）。
+// 对照 node_modules/vitest/dist/chunks/cac.*.js 的 cliOptionsConfig；解析器会自动把 kebab-case 归一化到 camelCase。
+const VITEST_FLAGS_TAKING_REQUIRED_VALUE = new Set([
 	"--root",
 	"-r",
+	"--config",
+	"-c",
+	"--testNamePattern",
+	"-t",
 	"--dir",
+	"--reporters",
+	"--reporter",
+	"--outputFile",
 	"--mode",
+	"--browser",
+	"--pool",
+	"--execArgv",
+	"--vmMemoryLimit",
+	"--maxWorkers",
+	"--minWorkers",
+	"--environment",
 	"--shard",
+	"--sequence",
+	"--testTimeout",
+	"--hookTimeout",
+	"--teardownTimeout",
+	"--slowTestThreshold",
+	"--bail",
+	"--retry",
+	"--diff",
 	"--exclude",
 	"--include",
 	"--setupFiles",
-	"--environment",
-	"--sequence.seed",
+	"--project",
+	"-p",
+	"--maxConcurrency",
+	"--attachmentsDir",
+	"--configLoader",
+	"--tagsFilter",
+	"--experimental",
+	"--coverage.provider",
+	"--coverage.include",
+	"--coverage.exclude",
+	"--coverage.reportsDirectory",
 	"--coverage.reporter",
-	"--mergeReports",
+	"--coverage.thresholds.lines",
+	"--coverage.thresholds.functions",
+	"--coverage.thresholds.branches",
+	"--coverage.thresholds.statements",
+	"--coverage.thresholds.autoUpdate",
+	"--sequence.seed",
+	"--sequence.hooks",
+	"--sequence.setupFiles",
+	"--sequence.groupOrder",
 ]);
+
+const VITEST_SILENT_OPTIONAL_VALUES = new Set(["true", "false", "yes", "no", "passed-only"]);
+const VITEST_UPDATE_OPTIONAL_VALUES = new Set(["true", "false", "new", "all", "none"]);
+const VITEST_BROAD_UNFILTERED_PATH_TARGETS = new Set([
+	"",
+	".",
+	"*",
+	"**",
+	"test",
+	"tests",
+	"src",
+	"web-ui",
+	"web-ui/src",
+	"web-ui/tests",
+]);
+
+function normalizeVitestFlagName(rawFlag: string): string {
+	if (!rawFlag.startsWith("--")) return rawFlag;
+	const withoutDashes = rawFlag.slice(2);
+	const camelCased = withoutDashes.replace(/-([a-z])/gu, (_, letter: string) => letter.toUpperCase());
+	return `--${camelCased}`;
+}
+
+function vitestFlagTakesRequiredValue(normalizedFlag: string): boolean {
+	if (VITEST_FLAGS_TAKING_REQUIRED_VALUE.has(normalizedFlag)) return true;
+	if (normalizedFlag.startsWith("--outputFile.")) return true;
+	return false;
+}
+
+function isBooleanLiteralToken(token: string | undefined): boolean {
+	return token === "true" || token === "false";
+}
+
+function vitestOptionalFlagConsumesNextToken(normalizedFlag: string, nextToken: string | undefined): boolean {
+	if (!nextToken || nextToken.startsWith("-")) return false;
+	if (normalizedFlag === "--silent") {
+		return VITEST_SILENT_OPTIONAL_VALUES.has(nextToken);
+	}
+	if (normalizedFlag === "--update" || normalizedFlag === "-u") {
+		return VITEST_UPDATE_OPTIONAL_VALUES.has(nextToken);
+	}
+	if (normalizedFlag === "--api" || normalizedFlag === "--inspect" || normalizedFlag === "--inspectBrk") {
+		return /^(?:[^:\s]+:)?\d+$/u.test(nextToken);
+	}
+	if (normalizedFlag === "--changed" || normalizedFlag === "--mergeReports" || normalizedFlag === "--listTags") {
+		return !TEST_FILE_PATTERN.test(nextToken);
+	}
+	// Vitest 4 (cac) 中，任意布尔开关后紧跟字面量 `true` / `false`（如 `--watch true`）会被当作选项值而非文件路径过滤。
+	if (isBooleanLiteralToken(nextToken)) {
+		return true;
+	}
+	return false;
+}
+
+function isBroadUnfilteredPositionalTarget(rawTarget: string): boolean {
+	const normalized = rawTarget
+		.replaceAll("\\", "/")
+		.replace(/^(?:\.\/)+/u, "")
+		.replace(/\/+$/u, "");
+	return VITEST_BROAD_UNFILTERED_PATH_TARGETS.has(normalized);
+}
 
 const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 
@@ -190,7 +288,8 @@ export function isVitestWatchMode(
 	let hasRunFlag = false;
 	let expectValueForPreviousFlag = false;
 
-	for (const token of args) {
+	for (let index = 0; index < args.length; index++) {
+		const token = args[index] ?? "";
 		if (expectValueForPreviousFlag) {
 			expectValueForPreviousFlag = false;
 			continue;
@@ -200,13 +299,19 @@ export function isVitestWatchMode(
 			if (token === "--run" || token === "--run=true") {
 				hasRunFlag = true;
 			} else if (token === "--watch" || token === "-w" || token === "--watch=true") {
-				explicitWatchState = true;
+				explicitWatchState = args[index + 1] !== "false";
 			} else if (token === "--watch=false" || token === "--no-watch") {
 				explicitWatchState = false;
 			}
-			const flagName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
-			if (!token.includes("=") && VITEST_FLAGS_TAKING_VALUE.has(flagName)) {
-				expectValueForPreviousFlag = true;
+			const equalsIndex = token.indexOf("=");
+			if (equalsIndex < 0) {
+				const normalizedFlag = normalizeVitestFlagName(token);
+				if (
+					vitestFlagTakesRequiredValue(normalizedFlag) ||
+					vitestOptionalFlagConsumesNextToken(normalizedFlag, args[index + 1])
+				) {
+					expectValueForPreviousFlag = true;
+				}
 			}
 			continue;
 		}
@@ -240,36 +345,180 @@ export function isVitestWatchMode(
 	return isTty && env.CI !== "true" && env.GITHUB_ACTIONS !== "true";
 }
 
-export function classifyVitestResourcePool(args: readonly string[]): "heavy-test" | "light-test" {
-	const positionalArguments: string[] = [];
-	let subcommandSkipped = false;
-	let expectValueForPreviousFlag = false;
+interface ParsedVitestArguments {
+	subcommand: string | null;
+	projects: string[];
+	positionalArguments: string[];
+	hasHelpFlag: boolean;
+	hasVersionFlag: boolean;
+}
 
-	for (const token of args) {
-		if (expectValueForPreviousFlag) {
-			expectValueForPreviousFlag = false;
+function parseVitestArguments(args: readonly string[]): ParsedVitestArguments {
+	const positionalArguments: string[] = [];
+	const projects: string[] = [];
+	let subcommand: string | null = null;
+	let pendingFlagName: string | null = null;
+	let hasHelpFlag = false;
+	let hasVersionFlag = false;
+
+	for (let index = 0; index < args.length; index++) {
+		const token = args[index] ?? "";
+		if (pendingFlagName !== null) {
+			if (pendingFlagName === "--project" || pendingFlagName === "-p") {
+				projects.push(token);
+			}
+			pendingFlagName = null;
 			continue;
 		}
 		if (token === "--") {
 			continue;
 		}
 		if (token.startsWith("-")) {
-			const flagName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
-			if (!token.includes("=") && VITEST_FLAGS_TAKING_VALUE.has(flagName)) {
-				expectValueForPreviousFlag = true;
+			if (token === "--help" || token === "-h") {
+				hasHelpFlag = true;
+			} else if (token === "--version" || token === "-v") {
+				hasVersionFlag = true;
+			}
+			const equalsIndex = token.indexOf("=");
+			const rawFlagName = equalsIndex >= 0 ? token.slice(0, equalsIndex) : token;
+			const normalizedFlag = normalizeVitestFlagName(rawFlagName);
+			if (equalsIndex >= 0) {
+				if (normalizedFlag === "--project" || normalizedFlag === "-p") {
+					const value = token.slice(equalsIndex + 1);
+					if (value) projects.push(value);
+				}
+			} else if (
+				vitestFlagTakesRequiredValue(normalizedFlag) ||
+				vitestOptionalFlagConsumesNextToken(normalizedFlag, args[index + 1])
+			) {
+				pendingFlagName = normalizedFlag;
 			}
 			continue;
 		}
-		if (!subcommandSkipped && (token === "run" || token === "watch" || token === "related" || token === "list")) {
-			subcommandSkipped = true;
-			if (token === "related") {
-				// `vitest related` 传入源码文件可能扇出大量测试，保守归入 heavy-test。
-				return "heavy-test";
-			}
+		if (
+			subcommand === null &&
+			(token === "run" ||
+				token === "watch" ||
+				token === "related" ||
+				token === "list" ||
+				token === "bench" ||
+				token === "typecheck")
+		) {
+			subcommand = token;
 			continue;
 		}
 		positionalArguments.push(token);
 	}
+
+	return { subcommand, projects, positionalArguments, hasHelpFlag, hasVersionFlag };
+}
+
+function isTruthyEnvironmentFlag(value: string | undefined): boolean {
+	const normalized = value?.trim().toLowerCase();
+	return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+export function isRvfReviewerSession(env: NodeJS.ProcessEnv = process.env): boolean {
+	return isTruthyEnvironmentFlag(env[HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]);
+}
+
+export function evaluateFullTestSuiteExecutionGuard(options: {
+	target: FullTestSuiteGuardTarget;
+	args: readonly string[];
+	env?: NodeJS.ProcessEnv;
+	isTty?: boolean;
+}): FullTestSuiteExecutionGuardResult {
+	const env = options.env ?? process.env;
+	const parsed = options.target === "check-command" ? null : parseVitestArguments(options.args);
+
+	if (
+		parsed !== null &&
+		(parsed.subcommand === "list" ||
+			parsed.subcommand === "bench" ||
+			parsed.subcommand === "typecheck" ||
+			parsed.hasHelpFlag ||
+			(parsed.hasVersionFlag && parsed.subcommand === null))
+	) {
+		return { allowed: true, reason: "allowed", message: null };
+	}
+
+	const watchMode =
+		options.target !== "check-command" && isVitestWatchMode(options.args, { env, isTty: options.isTty });
+	// Vitest 对多个路径过滤取并集：只要存在任一宽泛路径（如 `.` / `test` / `src`），整个调用仍会命中全套。
+	const hasBroadTarget = (parsed?.positionalArguments ?? []).some((target) =>
+		isBroadUnfilteredPositionalTarget(target),
+	);
+	const isUnfiltered =
+		options.target === "check-command" || (parsed?.positionalArguments.length ?? 0) === 0 || hasBroadTarget;
+
+	// 1. 简化 RVF 审核席：禁止一切无文件过滤的全量套件及交互式 watch 模式（watch 可在会话内清除过滤并绕过资源槽位）。
+	if (isRvfReviewerSession(env)) {
+		if (!isUnfiltered && !watchMode) {
+			return { allowed: true, reason: "allowed", message: null };
+		}
+		return {
+			allowed: false,
+			reason: "rvf_reviewer_unfiltered_suite",
+			message:
+				"[host-test-guard] 已拦截：当前处于简化 RVF 审核席会话（KANBAN_RVF_REVIEWER_SESSION=1），禁止运行全量/无文件过滤测试套件或 watch 模式。请仅运行单次定向测试（如 npm run test:guarded -- --project precommit-safe <test-file> 或 npm run web:test -- <test-file>）。",
+		};
+	}
+
+	if (!isUnfiltered && !watchMode) {
+		return { allowed: true, reason: "allowed", message: null };
+	}
+
+	// 2. CI、本机部署编排验证与显式声明全量意图均放行。
+	if (
+		env.GITHUB_ACTIONS === "true" ||
+		env.CI === "true" ||
+		Boolean(env[HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR]?.trim()) ||
+		isTruthyEnvironmentFlag(env[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR])
+	) {
+		return { allowed: true, reason: "allowed", message: null };
+	}
+
+	// 3. 看板任务 Agent 会话：默认拦住无文件过滤的全量重型套件及 watch 模式（watch 可清除过滤且不占宿主并发槽位）。
+	const isKanbanTaskAgentSession = Boolean(env.KANBAN_TASK_ID?.trim() || env.CLINE_KANBAN_TASK_ID?.trim());
+	if (!isKanbanTaskAgentSession) {
+		return { allowed: true, reason: "allowed", message: null };
+	}
+
+	if (
+		!watchMode &&
+		options.target === "root-vitest" &&
+		parsed !== null &&
+		parsed.projects.length > 0 &&
+		parsed.projects.every((project) => project === "precommit-safe")
+	) {
+		// npm run test:precommit / test:fast 属于轻量单测集（不含长程集成测试），仍受 heavy-test 并发闸门保护。
+		return { allowed: true, reason: "allowed", message: null };
+	}
+
+	if (options.target === "web-vitest") {
+		return {
+			allowed: false,
+			reason: "kanban_task_agent_unfiltered_heavy_suite",
+			message:
+				"[host-test-guard] 已拦截：看板任务 Agent 会话默认禁止直接运行全量 web:test（请优先使用 npm run check:task、npm run web:test -- <test-file> 或 npm run web:test -- related <file>）。确需运行全量前端测试时，请改用 npm run web:test:full 或显式设置 KANBAN_ALLOW_FULL_TEST_SUITE=1。",
+		};
+	}
+
+	return {
+		allowed: false,
+		reason: "kanban_task_agent_unfiltered_heavy_suite",
+		message:
+			"[host-test-guard] 已拦截：看板任务 Agent 会话默认禁止直接运行全量重型测试（请优先使用 npm run check:task、npm run test:affected、npm run test:precommit 或传入具体测试文件路径）。确需运行全量套件（如命中高扇出路径、上线验收或用户明确要求）时，请改用 npm run check:full / npm run test:full，或显式设置 KANBAN_ALLOW_FULL_TEST_SUITE=1。",
+	};
+}
+
+export function classifyVitestResourcePool(args: readonly string[]): "heavy-test" | "light-test" {
+	const parsed = parseVitestArguments(args);
+	if (parsed.subcommand === "related") {
+		// `vitest related` 传入源码文件可能扇出大量测试，保守归入 heavy-test。
+		return "heavy-test";
+	}
+	const { positionalArguments } = parsed;
 
 	if (positionalArguments.length === 0 || positionalArguments.length > LIGHT_TEST_MAX_EXPLICIT_FILE_COUNT) {
 		return "heavy-test";

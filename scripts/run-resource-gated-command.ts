@@ -18,15 +18,26 @@ import { fileURLToPath } from "node:url";
 import {
 	acquireHostTestResourceSlot,
 	classifyVitestResourcePool,
+	evaluateFullTestSuiteExecutionGuard,
+	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
 	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
 	type HostTestResourcePool,
 	isProcessAlive,
+	isVitestWatchMode,
 	resolveExplicitHostTestResourcePoolOverride,
 } from "../test/utilities/host-test-resource-concurrency-gate";
 
-type SupportedGatedCommandMode = "typecheck" | "web:typecheck" | "web:test";
+type SupportedGatedCommandMode =
+	| "typecheck"
+	| "web:typecheck"
+	| "web:test"
+	| "web:test:full"
+	| "web:test:watch"
+	| "check"
+	| "check:full"
+	| "test:full";
 
 const SIGNAL_EXIT_CODES: Partial<Record<NodeJS.Signals, number>> = {
 	SIGINT: 130,
@@ -181,13 +192,16 @@ function resolveBinaryExecutable(candidateDirectories: readonly string[], binary
 	return `${binaryName}${executableSuffix}`;
 }
 
-function buildChildEnvironment(options: { heavySlotExclusive: boolean }): NodeJS.ProcessEnv {
+function buildChildEnvironment(options: { heavySlotExclusive: boolean; allowFullSuite?: boolean }): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	delete env[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR];
 	delete env[HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR];
 	env[HOST_TEST_RESOURCE_GATE_ENV_VAR] = "off";
 	if (options.heavySlotExclusive) {
 		env[HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR] = "1";
+	}
+	if (options.allowFullSuite) {
+		env[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR] = "1";
 	}
 	return env;
 }
@@ -236,7 +250,7 @@ function spawnInheritedCommand(options: {
 }
 
 function resolveCommandPlan(
-	mode: SupportedGatedCommandMode,
+	mode: "typecheck" | "web:typecheck" | "web:test" | "web:test:full" | "web:test:watch",
 	repositoryRootPath: string,
 	extraArgs: readonly string[],
 ): {
@@ -245,6 +259,8 @@ function resolveCommandPlan(
 	args: string[];
 	cwd: string;
 	commandLabel: string;
+	allowFullSuite: boolean;
+	interactiveWatchMode: boolean;
 	onChildSpawn: (childPid: number) => void;
 	releaseExtraResources: () => void;
 } {
@@ -267,40 +283,158 @@ function resolveCommandPlan(
 			args: ["-p", "tsconfig.json", "--noEmit", ...incrementalArgs, ...extraArgs],
 			cwd: mode === "typecheck" ? repositoryRootPath : webUiDir,
 			commandLabel: mode,
+			allowFullSuite: false,
+			interactiveWatchMode: false,
 			onChildSpawn: (childPid) => incrementalLease?.updateChildPid(childPid),
 			releaseExtraResources: () => incrementalLease?.release(),
 		};
 	}
 
-	// web:test
+	// web:test / web:test:full / web:test:watch
 	const vitestArgs =
-		extraArgs[0] === "related"
-			? ["related", ...(extraArgs.includes("--run") ? extraArgs.slice(1) : ["--run", ...extraArgs.slice(1)])]
-			: ["run", ...extraArgs];
+		mode === "web:test:watch"
+			? [...extraArgs]
+			: extraArgs[0] === "related"
+				? ["related", ...(extraArgs.includes("--run") ? extraArgs.slice(1) : ["--run", ...extraArgs.slice(1)])]
+				: ["run", ...extraArgs];
 	return {
 		pool: explicitPool ?? classifyVitestResourcePool(vitestArgs),
 		command: resolveBinaryExecutable([webBinDir, rootBinDir], "vitest"),
 		args: vitestArgs,
 		cwd: webUiDir,
-		commandLabel: `web:test ${extraArgs.slice(0, 3).join(" ")}`.trim(),
+		commandLabel: `${mode} ${extraArgs.slice(0, 3).join(" ")}`.trim(),
+		allowFullSuite: mode === "web:test:full",
+		interactiveWatchMode: isVitestWatchMode(vitestArgs),
 		onChildSpawn: () => {},
 		releaseExtraResources: () => {},
 	};
 }
 
+function hasExplicitProjectFlag(args: readonly string[]): boolean {
+	return args.some(
+		(token) => token === "--project" || token === "-p" || token.startsWith("--project=") || token.startsWith("-p="),
+	);
+}
+
+async function runOrchestratedFullSuiteMode(
+	mode: "check" | "check:full" | "test:full",
+	repositoryRootPath: string,
+	extraArgs: readonly string[],
+): Promise<number> {
+	const allowFullSuite = mode === "check:full" || mode === "test:full";
+	const effectiveEnv: NodeJS.ProcessEnv = allowFullSuite
+		? { ...process.env, [HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1" }
+		: process.env;
+	const checkHasExtraArgs = (mode === "check" || mode === "check:full") && extraArgs.length > 0;
+	const guard = evaluateFullTestSuiteExecutionGuard({
+		target: mode === "test:full" || checkHasExtraArgs ? "root-vitest" : "check-command",
+		args:
+			mode === "test:full"
+				? ["run", ...extraArgs]
+				: checkHasExtraArgs
+					? [
+							"run",
+							"--project",
+							"precommit-safe",
+							"--project",
+							"runtime-integration-parallel",
+							"--project",
+							"runtime-integration-serial",
+							...extraArgs,
+						]
+					: [],
+		env: effectiveEnv,
+	});
+	if (!guard.allowed) {
+		if (guard.message) {
+			process.stderr.write(`${guard.message}\n`);
+		}
+		return 2;
+	}
+
+	const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+	if (mode === "test:full") {
+		const npmScript = hasExplicitProjectFlag(extraArgs) ? "test:guarded" : "test";
+		const npmArgs = extraArgs.length > 0 ? ["run", npmScript, "--", ...extraArgs] : ["run", npmScript];
+		const completion = await spawnInheritedCommand({
+			command: npmCommand,
+			args: npmArgs,
+			cwd: repositoryRootPath,
+			env: effectiveEnv,
+		});
+		return completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
+	}
+
+	const testStepArgs = extraArgs.length > 0 ? ["run", "test", "--", ...extraArgs] : ["run", "test"];
+	const steps: Array<{ command: string; args: readonly string[] }> = [
+		{ command: process.execPath, args: ["--import", "tsx", "test/output-mode/run-check-biome.ts"] },
+		{ command: npmCommand, args: ["run", "typecheck"] },
+		{ command: npmCommand, args: testStepArgs },
+	];
+	for (const step of steps) {
+		const completion = await spawnInheritedCommand({
+			command: step.command,
+			args: step.args,
+			cwd: repositoryRootPath,
+			env: effectiveEnv,
+		});
+		const exitCode = completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
+		if (exitCode !== 0) {
+			return exitCode;
+		}
+	}
+	return 0;
+}
+
+const SUPPORTED_MODES: ReadonlySet<string> = new Set<SupportedGatedCommandMode>([
+	"typecheck",
+	"web:typecheck",
+	"web:test",
+	"web:test:full",
+	"web:test:watch",
+	"check",
+	"check:full",
+	"test:full",
+]);
+
 async function main(): Promise<void> {
 	const rawMode = process.argv[2];
-	if (rawMode !== "typecheck" && rawMode !== "web:typecheck" && rawMode !== "web:test") {
+	if (!rawMode || !SUPPORTED_MODES.has(rawMode)) {
 		process.stderr.write(
-			"Usage: node --import tsx scripts/run-resource-gated-command.ts <typecheck|web:typecheck|web:test> [-- args...]\n",
+			"Usage: node --import tsx scripts/run-resource-gated-command.ts <typecheck|web:typecheck|web:test|web:test:full|web:test:watch|check|check:full|test:full> [-- args...]\n",
 		);
 		process.exitCode = 2;
 		return;
 	}
+	const mode = rawMode as SupportedGatedCommandMode;
 	const restArgs = process.argv.slice(3);
 	const extraArgs = restArgs[0] === "--" ? restArgs.slice(1) : restArgs;
 	const repositoryRootPath = resolveRepositoryRootDirectory();
-	const plan = resolveCommandPlan(rawMode, repositoryRootPath, extraArgs);
+
+	if (mode === "check" || mode === "check:full" || mode === "test:full") {
+		process.exitCode = await runOrchestratedFullSuiteMode(mode, repositoryRootPath, extraArgs);
+		return;
+	}
+
+	const plan = resolveCommandPlan(mode, repositoryRootPath, extraArgs);
+	if (mode === "web:test" || mode === "web:test:full" || mode === "web:test:watch") {
+		const guardEnv: NodeJS.ProcessEnv = plan.allowFullSuite
+			? { ...process.env, [HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1" }
+			: process.env;
+		const guard = evaluateFullTestSuiteExecutionGuard({
+			target: "web-vitest",
+			args: plan.args,
+			env: guardEnv,
+		});
+		if (!guard.allowed) {
+			if (guard.message) {
+				process.stderr.write(`${guard.message}\n`);
+			}
+			plan.releaseExtraResources();
+			process.exitCode = 2;
+			return;
+		}
+	}
 
 	const waitAbortController = new AbortController();
 	let abortedSignal: NodeJS.Signals | null = null;
@@ -320,23 +454,36 @@ async function main(): Promise<void> {
 	};
 
 	let slot: Awaited<ReturnType<typeof acquireHostTestResourceSlot>>;
-	try {
-		slot = await acquireHostTestResourceSlot({
-			pool: plan.pool,
-			commandLabel: plan.commandLabel,
-			worktreePath: repositoryRootPath,
-			signal: waitAbortController.signal,
-		});
-	} catch (error) {
+	if (plan.interactiveWatchMode) {
+		// 交互式 watch 仅在已通过全量护栏后（如普通人工终端或定向单文件）跳过批处理槽位，避免常驻饿死其他 worktree。
 		removeWaitSignalHandlers();
-		plan.releaseExtraResources();
-		if (abortedSignal) {
-			process.exitCode = SIGNAL_EXIT_CODES[abortedSignal] ?? 1;
-			return;
+		slot = {
+			pool: plan.pool,
+			bypassed: true,
+			slotIndex: null,
+			waitedMs: 0,
+			updateChildProcess: () => {},
+			release: () => {},
+		};
+	} else {
+		try {
+			slot = await acquireHostTestResourceSlot({
+				pool: plan.pool,
+				commandLabel: plan.commandLabel,
+				worktreePath: repositoryRootPath,
+				signal: waitAbortController.signal,
+			});
+		} catch (error) {
+			removeWaitSignalHandlers();
+			plan.releaseExtraResources();
+			if (abortedSignal) {
+				process.exitCode = SIGNAL_EXIT_CODES[abortedSignal] ?? 1;
+				return;
+			}
+			throw error;
 		}
-		throw error;
+		removeWaitSignalHandlers();
 	}
-	removeWaitSignalHandlers();
 
 	try {
 		const completion = await spawnInheritedCommand({
@@ -345,6 +492,7 @@ async function main(): Promise<void> {
 			cwd: plan.cwd,
 			env: buildChildEnvironment({
 				heavySlotExclusive: slot.pool === "heavy-test" && !slot.bypassed,
+				allowFullSuite: plan.allowFullSuite,
 			}),
 			onSpawn: (childPid) => {
 				slot.updateChildProcess(childPid);
