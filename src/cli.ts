@@ -6,6 +6,7 @@ import { resolve } from "node:path";
 import { Command, Option } from "commander";
 import ora, { type Ora } from "ora";
 import packageJson from "../package.json" with { type: "json" };
+import { registerBackupCommand } from "./commands/backup";
 import { registerCodexConversationStorageCommand } from "./commands/codex-conversation-storage";
 import { registerDeploymentCommand } from "./commands/deployment";
 import { registerDiagnosticsCommand } from "./commands/diagnostics";
@@ -964,6 +965,7 @@ function createProgram(invocationArgs: string[]): Command {
 	registerTaskCommand(program);
 	registerProjectCommand(program);
 	registerInstanceCommand(program);
+	registerBackupCommand(program);
 	registerSupportCommand(program);
 	registerWorkUnitCommand(program);
 	registerHooksCommand(program);

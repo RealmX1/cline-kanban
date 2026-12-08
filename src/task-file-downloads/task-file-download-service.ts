@@ -11,6 +11,12 @@ import {
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummary,
 } from "../core/task-main-conversation-session-binding";
+import {
+	claudePlansDirectoryPath,
+	computeTaskCanonicalPlanCandidateId,
+	type ResolvedTaskCanonicalPlanEntry,
+	readTaskCanonicalPlanStoreIndex,
+} from "../peer-kanban-instance-access/peer-task-native-conversation/peer-task-claude-plans-transfer";
 import { removeTaskSessionSummariesOwnedByOtherWorkspaces } from "../state/task-session-summaries-owned-by-other-workspaces-removal";
 import { getTaskWorktreesHomePath, loadPersistedWorkspaceStateById } from "../state/workspace-state";
 import { getTaskWorkspacePathInfo, resolveTaskCwd } from "../workspace/task-worktree";
@@ -20,7 +26,12 @@ import {
 	openTaskRegularFile,
 	taskFileAccessError,
 } from "./task-file-access";
-import { readLatestTaskMainSessionPlan, taskPlanCandidateId } from "./task-main-session-plan";
+import {
+	isClaudePlansPathReference,
+	readLatestTaskMainSessionPlan,
+	resolveCrossInstancePlanSourcePathCandidates,
+	taskPlanCandidateId,
+} from "./task-main-session-plan";
 
 type WorkspaceScope = { workspaceId: string; workspacePath: string };
 type ReadHistory = (
@@ -39,6 +50,58 @@ async function openPlanSourceFile(workspacePath: string, sourceReference: string
 		!isAbsolute(fromWorkspace);
 	if (insideWorkspace) return openTaskRegularFile(workspacePath, fromWorkspace);
 	return openTaskRegularFile(dirname(sourceReference), basename(sourceReference));
+}
+
+async function openPlanSourceFileWithCrossInstanceFallback(input: {
+	workspacePath: string;
+	sourceReference: string;
+	recordedOtherInstanceWorkspacePaths: readonly string[];
+	canonicalPlanEntries: readonly ResolvedTaskCanonicalPlanEntry[];
+	expectedMarkdown: string | null;
+}): Promise<{ file: OpenedTaskFileDownload; resolvedPath: string }> {
+	const localClaudePlansDir = claudePlansDirectoryPath();
+	const pathCandidates = resolveCrossInstancePlanSourcePathCandidates({
+		sourceReference: input.sourceReference,
+		localWorkspacePath: input.workspacePath,
+		recordedOtherInstanceWorkspacePaths: input.recordedOtherInstanceWorkspacePaths,
+		localClaudePlansDirectoryPath: localClaudePlansDir,
+	});
+	const matchingCanonicalPaths: string[] = [];
+	const targetFileName = basename(input.sourceReference);
+	for (const entry of input.canonicalPlanEntries) {
+		if (entry.originalPath === input.sourceReference) {
+			matchingCanonicalPaths.push(entry.canonicalAbsolutePath);
+		}
+	}
+	for (const entry of input.canonicalPlanEntries) {
+		if (entry.fileName === targetFileName && !matchingCanonicalPaths.includes(entry.canonicalAbsolutePath)) {
+			matchingCanonicalPaths.push(entry.canonicalAbsolutePath);
+		}
+	}
+	// 关键隔离：~/.claude/plans/ 是本机所有任务共享的全局目录。当引用指向共享 Claude Plans 且本任务在
+	// Canonical Plan Store 中存有专属副本时，优先读本任务 Canonical Plan Store；若后续主会话内联正文变化导致
+	// 规范副本与最新 markdown 不一致，下方逐候选校验会自动继续尝试本机 ~/.claude/plans/ 副本。
+	const isGlobalClaudePlanRef = isClaudePlansPathReference(input.sourceReference, localClaudePlansDir);
+	const orderedCandidates =
+		isGlobalClaudePlanRef && matchingCanonicalPaths.length > 0
+			? [...new Set([...matchingCanonicalPaths, ...pathCandidates])]
+			: [...new Set([...pathCandidates, ...matchingCanonicalPaths])];
+
+	let lastError: unknown;
+	let openedMismatchError: Error | null = null;
+	for (const candidatePath of orderedCandidates) {
+		try {
+			const file = await openPlanSourceFile(input.workspacePath, candidatePath);
+			if (await planFileAgreesWithMarkdown(file, input.expectedMarkdown)) {
+				return { file, resolvedPath: candidatePath };
+			}
+			await file.handle.close();
+			openedMismatchError = new Error("计划来源文件内容与主会话记录正文不一致。");
+		} catch (error) {
+			lastError = error;
+		}
+	}
+	throw openedMismatchError ?? lastError ?? new Error("无法打开计划来源文件。");
 }
 
 async function planFileAgreesWithMarkdown(file: OpenedTaskFileDownload, markdown: string | null): Promise<boolean> {
@@ -108,6 +171,14 @@ export function createTaskFileDownloadService(readHistory: ReadHistory) {
 			)
 				throw new TRPCError({ code: "CONFLICT", message: "主会话来源已变化，请重试。" });
 		};
+		const recordedOtherInstanceWorkspacePaths =
+			summary?.agentNativeConversationTranscriptWorkingDirectoryPathsRecordedOnOtherKanbanInstances ?? [];
+		const canonicalPlanEntries = await readTaskCanonicalPlanStoreIndex({
+			workspaceId: scope.workspaceId,
+			taskId: card.id,
+			taskIncarnationCreatedAtEpochMs: card.createdAt,
+		});
+		const canonicalEntryByCandidateId = new Map<string, ResolvedTaskCanonicalPlanEntry>();
 		if (plan.version) {
 			const readableCandidates = [];
 			for (const candidate of plan.response.candidates) {
@@ -116,14 +187,23 @@ export function createTaskFileDownloadService(readHistory: ReadHistory) {
 					continue;
 				}
 				try {
-					const file = await openPlanSourceFile(workspacePath, candidate.sourceReference);
+					const { file, resolvedPath } = await openPlanSourceFileWithCrossInstanceFallback({
+						workspacePath,
+						sourceReference: candidate.sourceReference,
+						recordedOtherInstanceWorkspacePaths,
+						canonicalPlanEntries,
+						expectedMarkdown: plan.version.markdown,
+					});
 					try {
-						if (await planFileAgreesWithMarkdown(file, plan.version.markdown)) readableCandidates.push(candidate);
+						readableCandidates.push({
+							...candidate,
+							sourceReference: resolvedPath,
+						});
 					} finally {
 						await file.handle.close();
 					}
 				} catch {
-					/* 明确正文仍可导出，缺失原文件不能冒充可下载。 */
+					/* 明确正文仍可导出，缺失或不匹配的原文件不能冒充可下载。 */
 				}
 			}
 			if (!readableCandidates.length && plan.version.markdown)
@@ -138,9 +218,56 @@ export function createTaskFileDownloadService(readHistory: ReadHistory) {
 				plan.response.availability = "unknown";
 				plan.response.notice = "已找到计划来源，但文件不存在、没有读取权限或暂不可读，请重试。";
 			}
+		} else if (
+			canonicalPlanEntries.length > 0 &&
+			plan.response.notice !== "只读补证不能作为主会话 Plan 的可信来源。" &&
+			(plan.response.availability === "none" ||
+				(!summary?.agentNativeConversationSessionIdentity && plan.response.availability === "unknown"))
+		) {
+			// 会话回落成全新会话或转录尚未写入新计划时，回退读取本任务迁移落位的 Canonical Plan Store（优先展示内联/Claude Plan）。
+			const canonicalOriginRank: Record<ResolvedTaskCanonicalPlanEntry["originKind"], number> = {
+				inline_markdown: 0,
+				claude_plans: 1,
+				worktree_plan: 2,
+			};
+			const orderedCanonicalEntries = [...canonicalPlanEntries].sort(
+				(left, right) => canonicalOriginRank[left.originKind] - canonicalOriginRank[right.originKind],
+			);
+			const canonicalCandidates = [];
+			for (const entry of orderedCanonicalEntries) {
+				try {
+					const file = await openPlanSourceFile(workspacePath, entry.canonicalAbsolutePath);
+					await file.handle.close();
+					const candidateId = computeTaskCanonicalPlanCandidateId(card.id, entry);
+					canonicalEntryByCandidateId.set(candidateId, entry);
+					canonicalCandidates.push({
+						candidateId,
+						fileName: entry.fileName,
+						sourceKind: "file" as const,
+						sourceReference: entry.canonicalAbsolutePath,
+					});
+				} catch {
+					// 跳过不可读的规范副本。
+				}
+			}
+			if (canonicalCandidates.length > 0) {
+				plan.response = {
+					availability: "available",
+					candidates: canonicalCandidates,
+					notice: null,
+				};
+			}
 		}
 		await assertCurrentSource();
-		return { ...plan, sessionId, assertCurrentSource, workspacePath };
+		return {
+			...plan,
+			sessionId,
+			assertCurrentSource,
+			workspacePath,
+			recordedOtherInstanceWorkspacePaths,
+			canonicalPlanEntries,
+			canonicalEntryByCandidateId,
+		};
 	};
 	return {
 		listDirectory: async (scope: WorkspaceScope, input: RuntimeTaskDirectoryRequest) => {
@@ -188,11 +315,40 @@ export function createTaskFileDownloadService(readHistory: ReadHistory) {
 			}
 			const plan = await readPlan(scope, input);
 			const candidate = plan.response.candidates.find((entry) => entry.candidateId === input.candidateId);
-			if (!candidate || !plan.version)
+			if (!candidate)
 				throw new TRPCError({ code: "CONFLICT", message: "Plan 来源已变化或暂不可读，请刷新 Plan 后重试。" });
+			if (!plan.version) {
+				const canonicalEntry = plan.canonicalEntryByCandidateId.get(candidate.candidateId);
+				if (!canonicalEntry)
+					throw new TRPCError({ code: "CONFLICT", message: "Plan 来源已变化或暂不可读，请刷新 Plan 后重试。" });
+				const file = await openPlanSourceFile(plan.workspacePath, canonicalEntry.canonicalAbsolutePath);
+				let deliverFile = false;
+				try {
+					await plan.assertCurrentSource();
+					deliverFile = true;
+					return file;
+				} finally {
+					if (!deliverFile) await file.handle.close();
+				}
+			}
 			if (candidate.sourceKind === "markdown" && plan.version.markdown)
 				return { markdown: plan.version.markdown, fileName: `${input.taskId}-main-session-plan.md` };
-			const file = await openPlanSourceFile(plan.workspacePath, candidate.sourceReference);
+			let opened: { file: OpenedTaskFileDownload; resolvedPath: string };
+			try {
+				opened = await openPlanSourceFileWithCrossInstanceFallback({
+					workspacePath: plan.workspacePath,
+					sourceReference: candidate.sourceReference,
+					recordedOtherInstanceWorkspacePaths: plan.recordedOtherInstanceWorkspacePaths,
+					canonicalPlanEntries: plan.canonicalPlanEntries,
+					expectedMarkdown: plan.version.markdown,
+				});
+			} catch (error) {
+				if (plan.version.markdown) {
+					return { markdown: plan.version.markdown, fileName: `${input.taskId}-main-session-plan.md` };
+				}
+				throw error;
+			}
+			const { file } = opened;
 			let deliverFile = false;
 			try {
 				await plan.assertCurrentSource();

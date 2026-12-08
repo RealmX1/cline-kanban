@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { appendFile, copyFile, link, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { appendFile, link, mkdir, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
 	type PeerTaskClaimRecord,
@@ -10,6 +10,7 @@ import {
 } from "../../core/peer-task-claim-local-contract";
 import { lockedFileSystem } from "../../fs/locked-file-system";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../peer-kanban-instance-access-json-document-store";
+import { copyFilePreferringClone } from "../peer-task-native-conversation/portable-file-set-archive";
 
 // 来访实例侧的认领记录：每条认领一个文件（`peer-task-claims/<claimId>.json`），下载的材料放在同名目录里按 sha 存。
 // 记录在第一次向所属实例发送之前落盘，之后每一步先写记录、再做下一步，重启后从记录继续。
@@ -144,9 +145,31 @@ export async function adoptPeerTaskClaimMaterialBlobFromAnotherClaim(
 	try {
 		await link(peerTaskClaimMaterialBlobPath(fromClaimId, sha256), partialPath);
 	} catch {
-		await copyFile(peerTaskClaimMaterialBlobPath(fromClaimId, sha256), partialPath);
+		await copyFilePreferringClone(peerTaskClaimMaterialBlobPath(fromClaimId, sha256), partialPath);
 	}
 	await finalizePeerTaskClaimMaterialBlob(toClaimId, sha256);
+}
+
+// 跨批整文件 sha256 零索引复用：扫描本机仍保留材料目录的其他认领，若已存在完整校验的同 sha256 文件则直接返回其 claimId。
+export async function findLocalClaimWithCompleteMaterialBlob(
+	sha256: string,
+	excludeClaimId: string,
+): Promise<string | null> {
+	if (!SHA256_PATTERN.test(sha256)) return null;
+	let entries: string[];
+	try {
+		entries = await readdir(claimsDirectoryPath());
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+	for (const entry of entries) {
+		if (entry === excludeClaimId || !CLAIM_ID_PATTERN.test(entry)) continue;
+		if (await isPeerTaskClaimMaterialBlobComplete(entry, sha256)) {
+			return entry;
+		}
+	}
+	return null;
 }
 
 export async function readPeerTaskClaimMaterialBlob(claimId: string, sha256: string): Promise<Buffer> {

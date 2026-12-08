@@ -32,7 +32,13 @@ import {
 	type RuntimeTaskSessionSummary,
 	runtimeTaskSessionSummarySchema,
 } from "../../core/api-contract";
-import type { PeerTaskFreshMainSessionHandover } from "../../core/peer-task-claim-local-contract";
+import type { PeerTaskClaimMainSessionContinuation } from "../../core/peer-task-claim-contract";
+import type {
+	PeerTaskClaimNativeConversationDivergence,
+	PeerTaskFreshMainSessionHandover,
+} from "../../core/peer-task-claim-local-contract";
+import type { PeerTaskPortableArchiveCompressionEncoding } from "../../core/peer-task-claim-protocol-contract";
+import { isPathExcludedByMigrationCoveragePolicy } from "../migration-coverage-exclusion-policy";
 import type { PeerTaskMainSessionFallbackHandoverMaterial } from "./peer-task-main-session-fallback-handover-material";
 import {
 	carryImportedTurnCheckpointsForTargetSession,
@@ -53,6 +59,8 @@ export const peerTaskNativeConversationArchiveMetadataSchema = z.discriminatedUn
 			schemaVersion: z.literal(1),
 			agentId: z.literal("claude"),
 			taskConversationSessionId: z.string().min(1),
+			// 当同一原生 UUID 被多个看板会话共用时记录全部关联会话 ID（旧端未声明支持时不写入，保持 strict 兼容）。
+			sharedTaskConversationSessionIds: z.array(z.string().min(1)).min(2).max(200).optional(),
 			nativeSessionId: nativeSessionIdSchema,
 		})
 		.strict(),
@@ -61,6 +69,7 @@ export const peerTaskNativeConversationArchiveMetadataSchema = z.discriminatedUn
 			schemaVersion: z.literal(1),
 			agentId: z.literal("codex"),
 			taskConversationSessionId: z.string().min(1),
+			sharedTaskConversationSessionIds: z.array(z.string().min(1)).min(2).max(200).optional(),
 			nativeSessionId: nativeSessionIdSchema,
 			family: codexCrossInstanceConversationFamilyDescriptorSchema,
 		})
@@ -116,9 +125,12 @@ async function listClaudeCompanionFiles(projectDirectory: string, nativeSessionI
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw error;
 	}
-	return (await listRegularFilesUnderDirectory(companionDirectory)).map(
-		(relativePath) => `${nativeSessionId}/${relativePath}`,
-	);
+	return (await listRegularFilesUnderDirectory(companionDirectory))
+		.filter(
+			(relativePath) =>
+				!isPathExcludedByMigrationCoveragePolicy(relativePath, { excludeRebuildableDependencies: false }),
+		)
+		.map((relativePath) => `${nativeSessionId}/${relativePath}`);
 }
 
 async function resolveClaudeSourceProjectDirectory(input: {
@@ -165,11 +177,18 @@ export async function exportPeerTaskNativeConversationArchive(input: {
 	worktreePath: string;
 	outputPath: string;
 	scratchDirectoryPath: string;
+	sharedTaskConversationSessionIds?: readonly string[];
+	archiveFormatVersion?: 1 | 2;
+	compressionEncoding?: PeerTaskPortableArchiveCompressionEncoding;
 }): Promise<{ metadata: PeerTaskNativeConversationArchiveMetadata; byteLength: number }> {
 	const forecast = forecastPeerTaskSessionContinuation(input.summary);
 	const identity = input.summary.agentNativeConversationSessionIdentity;
 	if (forecast.expectedContinuation !== "native_resume" || !identity) throw new Error(forecast.reason);
 	const nativeSessionId = nativeSessionIdSchema.parse(identity.nativeSessionId);
+	const uniqueSharedIds =
+		input.sharedTaskConversationSessionIds && input.sharedTaskConversationSessionIds.length > 1
+			? [...new Set([input.summary.taskId, ...input.sharedTaskConversationSessionIds])]
+			: undefined;
 	if (input.summary.agentId === "claude") {
 		const projectDirectory = await resolveClaudeSourceProjectDirectory({
 			nativeSessionId,
@@ -182,6 +201,9 @@ export async function exportPeerTaskNativeConversationArchive(input: {
 			schemaVersion: 1,
 			agentId: "claude",
 			taskConversationSessionId: input.summary.taskId,
+			...(uniqueSharedIds && uniqueSharedIds.length > 1
+				? { sharedTaskConversationSessionIds: uniqueSharedIds }
+				: {}),
 			nativeSessionId,
 		});
 		const written = await writePortableFileSetArchive({
@@ -191,6 +213,8 @@ export async function exportPeerTaskNativeConversationArchive(input: {
 				relativePath,
 				sourcePath: join(projectDirectory, ...relativePath.split("/")),
 			})),
+			archiveFormatVersion: input.archiveFormatVersion,
+			compressionEncoding: input.compressionEncoding,
 		});
 		return { metadata, byteLength: written.byteLength };
 	}
@@ -211,6 +235,7 @@ export async function exportPeerTaskNativeConversationArchive(input: {
 		schemaVersion: 1,
 		agentId: "codex",
 		taskConversationSessionId: input.summary.taskId,
+		...(uniqueSharedIds && uniqueSharedIds.length > 1 ? { sharedTaskConversationSessionIds: uniqueSharedIds } : {}),
 		nativeSessionId,
 		family: exported.descriptor,
 	});
@@ -224,6 +249,8 @@ export async function exportPeerTaskNativeConversationArchive(input: {
 			relativePath,
 			sourcePath: join(stagingHomeDirectoryPath, ...relativePath.split("/")),
 		})),
+		archiveFormatVersion: input.archiveFormatVersion,
+		compressionEncoding: input.compressionEncoding,
 	});
 	return { metadata, byteLength: written.byteLength };
 }
@@ -249,10 +276,10 @@ export async function importPeerTaskNativeConversationArchive(input: {
 }): Promise<ImportedPeerTaskNativeConversation> {
 	const { header } = await readPortableFileSetArchiveHeader(input.archivePath);
 	const metadata = peerTaskNativeConversationArchiveMetadataSchema.parse(header.metadata);
-	if (
-		metadata.taskConversationSessionId !== input.expectedTaskConversationSessionId ||
-		metadata.nativeSessionId !== input.expectedNativeSessionId
-	)
+	const sessionIdMatches =
+		metadata.taskConversationSessionId === input.expectedTaskConversationSessionId ||
+		(metadata.sharedTaskConversationSessionIds?.includes(input.expectedTaskConversationSessionId) ?? false);
+	if (!sessionIdMatches || metadata.nativeSessionId !== input.expectedNativeSessionId)
 		throw new Error("会话材料的身份与清单或来源摘要不一致。");
 	if (metadata.agentId === "claude") {
 		const projectDirectory = join(
@@ -271,7 +298,7 @@ export async function importPeerTaskNativeConversationArchive(input: {
 			targetRootDirectoryPath: projectDirectory,
 		});
 		return {
-			taskConversationSessionId: metadata.taskConversationSessionId,
+			taskConversationSessionId: input.expectedTaskConversationSessionId,
 			agentId: "claude",
 			identity: {
 				sourceAgentId: "claude",
@@ -304,7 +331,7 @@ export async function importPeerTaskNativeConversationArchive(input: {
 		importOwnerKey: input.importOwnerKey,
 	});
 	return {
-		taskConversationSessionId: metadata.taskConversationSessionId,
+		taskConversationSessionId: input.expectedTaskConversationSessionId,
 		agentId: "codex",
 		identity: {
 			sourceAgentId: "codex",
@@ -319,7 +346,7 @@ export async function importPeerTaskNativeConversationArchive(input: {
 export interface PeerTaskImportedSessionSummariesResult {
 	sessions: Record<string, RuntimeTaskSessionSummary>;
 	notices: Array<{ code: string; message: string; taskConversationSessionId?: string }>;
-	mainSessionContinuation: "native_resume" | "fresh_session" | "no_session";
+	mainSessionContinuation: PeerTaskClaimMainSessionContinuation;
 	// 来源交接过主会话（主会话绑在侧会话上）、且那个会话原生续接时，本机卡要写的 mainTaskConversationSessionId。
 	mainTaskConversationSessionIdBinding: string | null;
 	freshMainSessionHandover: PeerTaskFreshMainSessionHandover | null;
@@ -327,6 +354,8 @@ export interface PeerTaskImportedSessionSummariesResult {
 	targetSessionIdBySourceSessionId: Record<string, string>;
 	// 原生对话迁过来了的本机会话 ID。
 	nativelyContinuedTargetSessionIds: string[];
+	// 发生真实分叉、未静默降级为全新会话的结构化分叉记录。
+	nativeConversationDivergences: PeerTaskClaimNativeConversationDivergence[];
 }
 
 function describeSession(summary: RuntimeTaskSessionSummary) {
@@ -381,6 +410,7 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 	targetWorktreePath: string;
 	importedNativeConversations: readonly ImportedPeerTaskNativeConversation[];
 	nativeConversationFailureReasonBySessionId: ReadonlyMap<string, string>;
+	nativeConversationDivergencesBySessionId?: ReadonlyMap<string, PeerTaskClaimNativeConversationDivergence>;
 	isSessionIdOccupiedByAnotherTask: (sessionId: string) => boolean;
 	tightenTaskAgentPermissionMode: (mode: RuntimeTaskAgentPermissionMode) => RuntimeTaskAgentPermissionMode;
 	// 来源冻结时取的主会话计划正文与最后一条回复（旧版来源不带）。
@@ -431,8 +461,18 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 		const failureReason =
 			input.nativeConversationFailureReasonBySessionId.get(source.taskId) ??
 			forecastPeerTaskSessionContinuation(source).reason;
+		const divergence = input.nativeConversationDivergencesBySessionId?.get(source.taskId);
 		if (isMain && !imported) {
-			if (source.agentId) {
+			if (divergence) {
+				// 保持 v1 mainSessionContinuation 三元枚举不变，通过结构化 nativeConversationDivergences 与卡片
+				// mainSessionNativeConversationDivergence 表达待处置分叉，避免旧版运行时整板解析失败。
+				mainSessionContinuation = "no_session";
+				notices.push({
+					code: "codex_native_conversation_diverged",
+					message: `主会话原生对话与本机同 UUID 副本存在真实分叉，已保留现场并等待人工或 Agent 处置（未静默降级为全新空白会话）：${divergence.summaryMessage}`,
+					taskConversationSessionId: source.taskId,
+				});
+			} else if (source.agentId) {
 				mainSessionContinuation = "fresh_session";
 				freshMainSessionHandover = buildFreshMainSessionHandover(
 					source,
@@ -449,16 +489,20 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 		if (!willImport(source)) {
 			if (hadNativeConversation)
 				notices.push({
-					code: "former_main_session_not_transferred",
-					message: `交接之前的主会话没有迁过来：${failureReason}`,
+					code: divergence ? "codex_native_conversation_diverged" : "former_main_session_not_transferred",
+					message: divergence
+						? `交接之前的主会话原生对话与本机同 UUID 副本存在真实分叉，已保留现场：${divergence.summaryMessage}`
+						: `交接之前的主会话没有迁过来：${failureReason}`,
 					taskConversationSessionId: source.taskId,
 				});
 			continue;
 		}
 		if (!imported && hadNativeConversation)
 			notices.push({
-				code: "side_session_metadata_only",
-				message: `${describeSession(source)}的原生对话没有迁过来，只保留了元数据与进展，不能恢复：${failureReason}`,
+				code: divergence ? "codex_native_conversation_diverged" : "side_session_metadata_only",
+				message: divergence
+					? `${describeSession(source)}的原生对话与本机同 UUID 副本存在真实分叉，已保留现场并等待处置：${divergence.summaryMessage}`
+					: `${describeSession(source)}的原生对话没有迁过来，只保留了元数据与进展，不能恢复：${failureReason}`,
 				taskConversationSessionId: source.taskId,
 			});
 		const targetSessionId = isMain ? targetMainId : mapSessionId(source.taskId);
@@ -619,5 +663,8 @@ export function buildPeerTaskImportedSessionSummaries(input: {
 			.filter((sourceId) => importedSourceIds.has(sourceId))
 			.map((sourceId) => mapSessionId(sourceId))
 			.filter((targetSessionId) => sessions[targetSessionId] !== undefined),
+		nativeConversationDivergences: input.nativeConversationDivergencesBySessionId
+			? [...input.nativeConversationDivergencesBySessionId.values()]
+			: [],
 	};
 }
