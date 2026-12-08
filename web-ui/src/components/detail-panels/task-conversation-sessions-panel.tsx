@@ -171,8 +171,14 @@ export function TaskConversationSessionsPanel({
 	displayedTaskIdentityRef.current = displayedTaskIdentity;
 	useEffect(() => {
 		if (workspaceId && taskCard)
-			refreshSideSessionCreationWorkbenchContext({ workspaceId, task: taskCard, mainSessionSummary, taskSessions });
-	}, [workspaceId, taskCard, mainSessionSummary, taskSessions]);
+			refreshSideSessionCreationWorkbenchContext({
+				workspaceId,
+				task: taskCard,
+				mainSessionSummary,
+				taskSessions,
+				agentId: effectiveAgentId,
+			});
+	}, [workspaceId, taskCard, mainSessionSummary, taskSessions, effectiveAgentId]);
 	useEffect(
 		() => () => {
 			panelMounted.current = false;

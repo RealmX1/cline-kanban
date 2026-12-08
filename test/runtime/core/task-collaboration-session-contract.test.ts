@@ -98,8 +98,11 @@ describe("By the way 主对话身份边界", () => {
 	});
 });
 
+const ANTIGRAVITY_MAIN_UUID = "4a5195bb-824b-49ab-bd9b-bb67d0429d72";
+
 describe("协作会话按精确主身份 fork", () => {
-	it.each(["claude", "codex", "omp"] as const)("%s 不受已有侧会话次数限制", (agentId) => {
+	it.each(["claude", "codex", "omp", "antigravity"] as const)("%s 不受已有侧会话次数限制", (agentId) => {
+		const nativeSessionId = agentId === "antigravity" ? ANTIGRAVITY_MAIN_UUID : "main-native-id";
 		const selection = resolveTaskConversationSessionMainContextForkSelection({
 			workspaceTaskId: "task-1",
 			sessionRole: "task_collaborator",
@@ -109,7 +112,7 @@ describe("协作会话按精确主身份 fork", () => {
 				taskId: "current-main",
 				agentId,
 				startedAt: 1,
-				agentNativeConversationSessionIdentity: { sourceAgentId: agentId, nativeSessionId: "main-native-id" },
+				agentNativeConversationSessionIdentity: { sourceAgentId: agentId, nativeSessionId },
 			} as RuntimeTaskSessionSummary,
 			existingTaskConversationSessionSummaries: [
 				{
@@ -124,19 +127,81 @@ describe("协作会话按精确主身份 fork", () => {
 		});
 		expect(selection).toEqual({
 			forkRejectionReason: null,
-			mainSessionNativeConversationSessionId: "main-native-id",
+			mainSessionNativeConversationSessionId: nativeSessionId,
 		});
 	});
-	it.each(["claude", "codex", "omp", "kimi"] as const)("%s 缺少可靠主身份不能回退 cwd-latest", (agentId) => {
+	it("冷重启或跨实例认领后 startedAt 为 null 但保留有效原生身份的主会话仍允许复刻", () => {
+		for (const [agentId, nativeSessionId] of [
+			["codex", "codex-cold-main-id"],
+			["antigravity", ANTIGRAVITY_MAIN_UUID],
+		] as const) {
+			const selection = resolveTaskConversationSessionMainContextForkSelection({
+				workspaceTaskId: "task-1",
+				sessionRole: "task_collaborator",
+				launchAgentId: agentId,
+				mainSessionWorkingDirectoryPath: "/repo",
+				mainSessionSummary: {
+					taskId: "current-main",
+					agentId,
+					startedAt: null,
+					pid: null,
+					agentNativeConversationSessionIdentity: { sourceAgentId: agentId, nativeSessionId },
+				} as RuntimeTaskSessionSummary,
+				existingTaskConversationSessionSummaries: [],
+			});
+			expect(selection).toEqual({
+				forkRejectionReason: null,
+				mainSessionNativeConversationSessionId: nativeSessionId,
+			});
+		}
+	});
+	it("真正从未建立对话的主会话（无 startedAt、pid 与原生身份）仍拒绝复刻", () => {
 		const selection = resolveTaskConversationSessionMainContextForkSelection({
 			workspaceTaskId: "task-1",
 			sessionRole: "task_collaborator",
-			launchAgentId: agentId,
+			launchAgentId: "antigravity",
 			mainSessionWorkingDirectoryPath: "/repo",
-			mainSessionSummary: { agentId, startedAt: 1 } as RuntimeTaskSessionSummary,
+			mainSessionSummary: {
+				taskId: "current-main",
+				agentId: "antigravity",
+				startedAt: null,
+				pid: null,
+			} as RuntimeTaskSessionSummary,
 			existingTaskConversationSessionSummaries: [],
 		});
-		expect(selection.forkRejectionReason).toBeTruthy();
+		expect(selection.forkRejectionReason).toBe("主会话尚未建立，请使用全新上下文。");
 		expect(selection.mainSessionNativeConversationSessionId).toBeUndefined();
 	});
+	it("Antigravity 主会话记录非 UUID 原生 ID 时拒绝复刻", () => {
+		const selection = resolveTaskConversationSessionMainContextForkSelection({
+			workspaceTaskId: "task-1",
+			sessionRole: "task_collaborator",
+			launchAgentId: "antigravity",
+			mainSessionWorkingDirectoryPath: "/repo",
+			mainSessionSummary: {
+				taskId: "current-main",
+				agentId: "antigravity",
+				startedAt: 1,
+				agentNativeConversationSessionIdentity: { sourceAgentId: "antigravity", nativeSessionId: "not-a-uuid" },
+			} as RuntimeTaskSessionSummary,
+			existingTaskConversationSessionSummaries: [],
+		});
+		expect(selection.forkRejectionReason).toContain("原生会话 ID 无效");
+		expect(selection.mainSessionNativeConversationSessionId).toBeUndefined();
+	});
+	it.each(["claude", "codex", "omp", "antigravity", "kimi"] as const)(
+		"%s 缺少可靠主身份不能回退 cwd-latest",
+		(agentId) => {
+			const selection = resolveTaskConversationSessionMainContextForkSelection({
+				workspaceTaskId: "task-1",
+				sessionRole: "task_collaborator",
+				launchAgentId: agentId,
+				mainSessionWorkingDirectoryPath: "/repo",
+				mainSessionSummary: { agentId, startedAt: 1 } as RuntimeTaskSessionSummary,
+				existingTaskConversationSessionSummaries: [],
+			});
+			expect(selection.forkRejectionReason).toBeTruthy();
+			expect(selection.mainSessionNativeConversationSessionId).toBeUndefined();
+		},
+	);
 });
