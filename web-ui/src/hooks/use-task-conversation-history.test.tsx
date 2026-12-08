@@ -58,11 +58,15 @@ describe("只读历史分页与查询归属", () => {
 		await act(async () => root.render(<Harness workspaceId="project" />));
 		await act(async () => captured.loadOlder());
 		expect(container.textContent).toBe("更早|最新");
-		expect(fetchPage).toHaveBeenLastCalledWith("project", {
-			workspaceTaskId: "task",
-			taskConversationSessionId: "main",
-			cursor: "older",
-		});
+		expect(fetchPage).toHaveBeenLastCalledWith(
+			"project",
+			{
+				workspaceTaskId: "task",
+				taskConversationSessionId: "main",
+				cursor: "older",
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
 	});
 	it("切项目立即清空旧消息，迟到响应不能串入同号任务", async () => {
 		let resolveOld: (response: RuntimeTaskConversationHistoryPageResponse) => void = () => {};
@@ -229,7 +233,11 @@ describe("只读历史分页与查询归属", () => {
 		expect(captured.page?.nativeHistoryLookup).toEqual(terminal.nativeHistoryLookup);
 		expect(container.textContent).toBe("更早|最新");
 		expect(fetchPage).toHaveBeenCalledTimes(3 + terminalAttempt);
-		expect(fetchPage).toHaveBeenLastCalledWith("project", expect.objectContaining({ cursor: "oldest" }));
+		expect(fetchPage).toHaveBeenLastCalledWith(
+			"project",
+			expect.objectContaining({ cursor: "oldest" }),
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
 	});
 	it("扫描排队超过单次预算后仍自动重查", async () => {
 		vi.useFakeTimers();
@@ -268,5 +276,42 @@ describe("只读历史分页与查询归属", () => {
 		for (let attempt = 0; attempt < 100; attempt++) await act(async () => vi.advanceTimersByTimeAsync(2_000));
 		expect(captured.error).toContain("自动重查已达到等待上限");
 		expect(captured.page?.nativeHistoryLookup?.searchedDirectories).toEqual(["/native/history"]);
+	});
+
+	it.each(["GATEWAY_TIMEOUT", "UNAUTHORIZED", "FORBIDDEN"] as const)(
+		"稳定快照遇到确定性/超时错误 %s 时立即结束，不盲目重试 2 次",
+		async (code) => {
+			vi.useFakeTimers();
+			const error = Object.assign(new Error(`error-${code}`), { data: { code } });
+			fetchPage.mockRejectedValue(error);
+			await act(async () => root.render(<Harness workspaceId="project" stable />));
+			await act(async () => vi.runAllTimersAsync());
+			expect(fetchPage).toHaveBeenCalledTimes(1);
+			expect(captured.error).toBe(`error-${code}`);
+		},
+	);
+
+	it("卸载或切换项目时立即中止底层 AbortSignal", async () => {
+		let capturedSignal: AbortSignal | undefined;
+		fetchPage.mockImplementationOnce((_workspaceId: string, _input: unknown, options?: { signal?: AbortSignal }) => {
+			capturedSignal = options?.signal;
+			return new Promise(() => {});
+		});
+		await act(async () => root.render(<Harness workspaceId="peer~project" stable />));
+		expect(capturedSignal?.aborted).toBe(false);
+		fetchPage.mockResolvedValueOnce(page("新项目"));
+		await act(async () => root.render(<Harness workspaceId="local-project" stable />));
+		expect(capturedSignal?.aborted).toBe(true);
+	});
+
+	it("非本 hook 主动取消的外部 AbortError 结束加载态并展示错误，不永久停在 loading 且不重试", async () => {
+		vi.useFakeTimers();
+		const externalAbort = Object.assign(new Error("外部请求中止"), { name: "AbortError" });
+		fetchPage.mockRejectedValue(externalAbort);
+		await act(async () => root.render(<Harness workspaceId="project" stable />));
+		await act(async () => vi.runAllTimersAsync());
+		expect(fetchPage).toHaveBeenCalledTimes(1);
+		expect(captured.isLoading).toBe(false);
+		expect(captured.error).toBe("外部请求中止");
 	});
 });

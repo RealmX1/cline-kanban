@@ -556,8 +556,28 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		// 发请求之前取清理代次：请求在路上时发生撤权或移除配对，读到的看板不写进缓存。
 		const purgeGenerationAtRequestStart =
 			dependencies.lastReadWorkspaceBoardStore?.currentPurgeGenerationOfPeer(target.persistentKanbanInstanceId) ?? 0;
-		const sendToOwningInstance = async () =>
-			await (dependencies.fetchFromOwningInstance ?? fetch)(upstreamUrl, {
+		// 只读 GET 转发联动下游断连取消：浏览器切换任务或主动 abort 时立即中止上游读取，不向已关闭连接写响应也不重试。
+		// POST 写请求故意不联动下游断连取消，保留既有「结果未确认」与幂等确认语义。
+		const clientDisconnectAbortController = method === "GET" ? new AbortController() : null;
+		let clientDisconnectedBeforeResponseEnded = false;
+		const onDownstreamResponseClose = () => {
+			if (!clientDisconnectAbortController || response.writableEnded) return;
+			clientDisconnectedBeforeResponseEnded = true;
+			clientDisconnectAbortController.abort(new Error("downstream_client_disconnected"));
+		};
+		if (clientDisconnectAbortController) {
+			if (response.destroyed && !response.writableEnded) {
+				onDownstreamResponseClose();
+			} else {
+				response.once("close", onDownstreamResponseClose);
+			}
+		}
+		const sendToOwningInstance = async () => {
+			const timeoutSignal = AbortSignal.timeout(requestTimeoutMs);
+			const upstreamSignal = clientDisconnectAbortController
+				? AbortSignal.any([timeoutSignal, clientDisconnectAbortController.signal])
+				: timeoutSignal;
+			return await (dependencies.fetchFromOwningInstance ?? fetch)(upstreamUrl, {
 				method,
 				headers: {
 					authorization: buildPeerKanbanInstanceIngressAuthorizationHeaderValue(peer.accessToken),
@@ -575,8 +595,9 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 							}),
 				},
 				body: upstreamBody,
-				signal: AbortSignal.timeout(requestTimeoutMs),
+				signal: upstreamSignal,
 			});
+		};
 		// 写请求一旦发出，任何失败都只能报「结果未确认」：所属实例可能已经执行。
 		const rejectUnconfirmedWrite = (whatHappened: string) =>
 			reject(
@@ -585,58 +606,76 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 			);
 
 		let upstreamResponse: Response;
+		let upstreamText: string;
 		try {
-			upstreamResponse = await sendToOwningInstance();
-		} catch (firstError) {
-			if (method !== "GET") {
-				return rejectUnconfirmedWrite(
-					isRequestTimeoutError(firstError)
-						? `所属实例在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答`
-						: "与所属实例的连接中断",
+			if (clientDisconnectedBeforeResponseEnded) return true;
+			try {
+				upstreamResponse = await sendToOwningInstance();
+			} catch (firstError) {
+				if (clientDisconnectedBeforeResponseEnded) return true;
+				if (method !== "GET") {
+					return rejectUnconfirmedWrite(
+						isRequestTimeoutError(firstError)
+							? `所属实例在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答`
+							: "与所属实例的连接中断",
+					);
+				}
+				// 读请求只在「连接没能建立」时重试一次。超时不重试：对端慢的时候重试只会让它的负载翻倍，
+				// 也会超出调用方自己的等待预算。
+				if (!isConnectionEstablishmentFailure(firstError)) {
+					return reject(
+						isRequestTimeoutError(firstError) ? "GATEWAY_TIMEOUT" : "SERVICE_UNAVAILABLE",
+						isRequestTimeoutError(firstError)
+							? `所属实例「${peer.displayName}」在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答。`
+							: `所属实例「${peer.displayName}」当前不可达。`,
+					);
+				}
+				try {
+					upstreamResponse = await sendToOwningInstance();
+				} catch (secondError) {
+					if (clientDisconnectedBeforeResponseEnded) return true;
+					return reject(
+						isRequestTimeoutError(secondError) ? "GATEWAY_TIMEOUT" : "SERVICE_UNAVAILABLE",
+						isRequestTimeoutError(secondError)
+							? `所属实例「${peer.displayName}」在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答。`
+							: `所属实例「${peer.displayName}」当前不可达。`,
+					);
+				}
+			}
+
+			if (upstreamResponse.status === 401) {
+				await upstreamResponse.body?.cancel();
+				await dependencies.lastReadWorkspaceBoardStore
+					?.removeAllOfPeer(target.persistentKanbanInstanceId)
+					.catch(() => undefined);
+				if (clientDisconnectedBeforeResponseEnded) return true;
+				return reject(
+					"UNAUTHORIZED",
+					`所属实例「${peer.displayName}」拒绝了本实例的访问令牌：授权可能已被撤销，需要在所属实例重新签发并重新配对。`,
 				);
 			}
-			// 读请求只在「连接没能建立」时重试一次。超时不重试：对端慢的时候重试只会让它的负载翻倍，
-			// 也会超出调用方自己的等待预算。
-			if (!isConnectionEstablishmentFailure(firstError)) {
+			if (upstreamResponse.status === 426) {
+				await upstreamResponse.body?.cancel();
+				if (clientDisconnectedBeforeResponseEnded) return true;
 				return reject(
-					isRequestTimeoutError(firstError) ? "GATEWAY_TIMEOUT" : "SERVICE_UNAVAILABLE",
-					isRequestTimeoutError(firstError)
-						? `所属实例「${peer.displayName}」在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答。`
-						: `所属实例「${peer.displayName}」当前不可达。`,
+					"PRECONDITION_FAILED",
+					`所属实例「${peer.displayName}」与本实例的跨实例协议版本不一致，暂时只能查看它的项目目录；请把两台设备升级到相同版本。`,
 				);
 			}
 			try {
-				upstreamResponse = await sendToOwningInstance();
+				upstreamText = await upstreamResponse.text();
 			} catch {
-				return reject("SERVICE_UNAVAILABLE", `所属实例「${peer.displayName}」当前不可达。`);
+				if (clientDisconnectedBeforeResponseEnded) return true;
+				// 响应头到了、正文没读完：对写请求同样是「结果未确认」。
+				return method === "GET"
+					? reject("GATEWAY_TIMEOUT", `所属实例「${peer.displayName}」的应答没有传完。`)
+					: rejectUnconfirmedWrite("所属实例的应答没有传完");
 			}
-		}
-
-		if (upstreamResponse.status === 401) {
-			await upstreamResponse.body?.cancel();
-			await dependencies.lastReadWorkspaceBoardStore
-				?.removeAllOfPeer(target.persistentKanbanInstanceId)
-				.catch(() => undefined);
-			return reject(
-				"UNAUTHORIZED",
-				`所属实例「${peer.displayName}」拒绝了本实例的访问令牌：授权可能已被撤销，需要在所属实例重新签发并重新配对。`,
-			);
-		}
-		if (upstreamResponse.status === 426) {
-			await upstreamResponse.body?.cancel();
-			return reject(
-				"PRECONDITION_FAILED",
-				`所属实例「${peer.displayName}」与本实例的跨实例协议版本不一致，暂时只能查看它的项目目录；请把两台设备升级到相同版本。`,
-			);
-		}
-		let upstreamText: string;
-		try {
-			upstreamText = await upstreamResponse.text();
-		} catch {
-			// 响应头到了、正文没读完：对写请求同样是「结果未确认」。
-			return method === "GET"
-				? reject("GATEWAY_TIMEOUT", `所属实例「${peer.displayName}」的应答没有传完。`)
-				: rejectUnconfirmedWrite("所属实例的应答没有传完");
+			if (clientDisconnectedBeforeResponseEnded) return true;
+		} finally {
+			if (clientDisconnectAbortController) {
+				response.off("close", onDownstreamResponseClose);
+			}
 		}
 		let upstreamJson: unknown;
 		try {

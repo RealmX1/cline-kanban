@@ -99,12 +99,16 @@ describe("原生会话转录文档", () => {
 	});
 	it("默认全部记录，工具与可读推理逐条折叠；三级可见度保存并保留展开状态", async () => {
 		await render();
-		expect(fetchPage).toHaveBeenCalledWith("project", {
-			workspaceTaskId: "host-task",
-			taskConversationSessionId: "side-session",
-			cursor: null,
-			transcriptReadConsistency: "stable_snapshot",
-		});
+		expect(fetchPage).toHaveBeenCalledWith(
+			"project",
+			{
+				workspaceTaskId: "host-task",
+				taskConversationSessionId: "side-session",
+				cursor: null,
+				transcriptReadConsistency: "stable_snapshot",
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
 		expect(visibleRoles()).toEqual(["user", "assistant", "tool", "reasoning", "system"]);
 		expect(container.textContent).not.toContain("工具的完整输出");
 		expect(container.textContent).not.toContain("已经持久化的可读推理");

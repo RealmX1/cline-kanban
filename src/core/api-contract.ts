@@ -2705,6 +2705,8 @@ export const runtimeProjectSummarySchema = z.object({
 		.object({
 			persistentKanbanInstanceId: z.string(),
 			displayName: z.string(),
+			// 所属实例签发给本实例的 grantId（非敏感 UUID，由本机 runtime 为本机浏览器合成，不跨实例转发）。
+			grantId: z.string().optional(),
 			reachabilityStatus: z.enum(["reachable", "unreachable", "access_denied", "peer_reported_error"]),
 			// 最近一次从该实例成功读到项目目录的时间；不可达时列出的项目就是那一次读到的。
 			lastSuccessfulReadAtEpochMs: z.number().nullable(),

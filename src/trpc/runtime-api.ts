@@ -3280,13 +3280,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			let decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
 			const taskId = input.taskId?.trim();
 			let transcriptRecoveryNotice: string | null = null;
+			const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
+			let currentCard:
+				| Awaited<ReturnType<typeof loadWorkspaceBoardById>>["columns"][number]["cards"][number]
+				| undefined;
 			if (taskId) {
-				const manager = await deps.getScopedTerminalManager(workspaceScope);
-				const currentSummary = manager.getSummary(taskId);
+				const currentSummary = terminalManager.getSummary(taskId);
 				const currentBoard = await loadWorkspaceBoardById(workspaceScope.workspaceId);
-				const currentCard = currentBoard.columns
-					.flatMap((column) => column.cards)
-					.find((card) => card.id === taskId);
+				currentCard = currentBoard.columns.flatMap((column) => column.cards).find((card) => card.id === taskId);
 				const initialization = currentCard?.taskAgentSessionInitialization;
 				const identity = currentSummary?.agentNativeConversationSessionIdentity;
 				const sessionId =
@@ -3310,39 +3311,39 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					transcriptRecoveryNotice = "暂时无法确认旧对话归属，旧问答记录尚未恢复。";
 				}
 			}
-			const reconciliationManager = await deps.getScopedTerminalManager(workspaceScope);
 			const reconciliationAcpService = decisions.some(
 				(decision) => decision.sessionTransport === "acp_stdio_subprocess",
 			)
 				? await deps.getScopedAcpTaskSessionService(workspaceScope)
 				: null;
+			let reconciledAnyAnsweredDecision = false;
 			for (const decision of decisions) {
 				if (
 					(!taskId || decision.taskId === taskId) &&
 					decision.status === "answered" &&
 					!decision.answerHandledConfirmation &&
 					decision.answerDeliveryState !== "delivered"
-				)
+				) {
+					reconciledAnyAnsweredDecision = true;
 					await reconcileAgentRaisedPendingUserDecisionAnswerDelivery({
 						workspaceId: workspaceScope.workspaceId,
 						decisionId: decision.decisionId,
-						getSummary: (id) => reconciliationAcpService?.getSummary(id) ?? reconciliationManager.getSummary(id),
+						getSummary: (id) => reconciliationAcpService?.getSummary(id) ?? terminalManager.getSummary(id),
 					});
+				}
 			}
-			decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
+			if (reconciledAnyAnsweredDecision) {
+				decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
+			}
 			const alreadyHasOpenDecisionForTask =
 				taskId !== undefined &&
 				decisions.some((decision) => decision.taskId === taskId && isOpenAgentRaisedPendingUserDecision(decision));
-			if (taskId && !alreadyHasOpenDecisionForTask) {
+			if (taskId && !alreadyHasOpenDecisionForTask && currentCard) {
 				// 历史补录只在用户打开一个具体任务时触发。Claude 只查该 worktree 可直接寻址的目录；
 				// Codex 只接受卡片已知的精确 session id，绝不为此跑全盘 rollout 内容扫描。
-				const board = await loadWorkspaceBoardById(workspaceScope.workspaceId);
-				const card = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === taskId);
-				if (card) {
-					const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
-					const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
-					const agentId =
-						terminalManager.getSummary(taskId)?.agentId ?? card.agentId ?? scopedRuntimeConfig.selectedAgentId;
+				const knownAgentId = terminalManager.getSummary(taskId)?.agentId ?? currentCard.agentId;
+				const agentId = knownAgentId ?? (await deps.loadScopedRuntimeConfig(workspaceScope)).selectedAgentId;
+				if (agentId === "claude") {
 					let taskCwd: string | null = null;
 					try {
 						taskCwd = isHomeAgentSessionId(taskId)
@@ -3350,23 +3351,22 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							: await resolveTaskCwd({
 									cwd: workspaceScope.workspacePath,
 									taskId,
-									baseRef: card.baseRef,
+									baseRef: currentCard.baseRef,
 									ensure: false,
-									worktreeMode: card.worktreeMode,
+									worktreeMode: currentCard.worktreeMode,
 								});
 					} catch {
 						// Worktree 已不存在时不为了 salvage 重建它；这是只读、按需的保守恢复。
 					}
-					const knownSessionInitialization = card.taskAgentSessionInitialization;
-					const salvaged =
-						agentId === "claude" && taskCwd
-							? await salvageLatestUnansweredClaudeUserQuestionForTask({
-									workspacePath: taskCwd,
-									...(knownSessionInitialization?.sourceAgentId === "claude"
-										? { knownSessionId: knownSessionInitialization.sourceSessionId }
-										: {}),
-								})
-							: null;
+					const knownSessionInitialization = currentCard.taskAgentSessionInitialization;
+					const salvaged = taskCwd
+						? await salvageLatestUnansweredClaudeUserQuestionForTask({
+								workspacePath: taskCwd,
+								...(knownSessionInitialization?.sourceAgentId === "claude"
+									? { knownSessionId: knownSessionInitialization.sourceSessionId }
+									: {}),
+							})
+						: null;
 					if (salvaged) {
 						const summary = terminalManager.getSummary(taskId);
 						await recordAgentRaisedPendingUserDecision(workspaceScope.workspaceId, {

@@ -796,9 +796,14 @@ async function loadTaskConversationHistoryPageFromSummary(
 				"会话记录已变化，请刷新后重新加载历史。",
 				"snapshot_invalid",
 			);
+		const existingSnapshotFilesFromCursor = usesStableSnapshot
+			? decodedCursor?.stableSnapshotFiles
+			: decodedCursor?.codexContentSnapshotFiles;
+		const capturedFreshRootFilePrefix =
+			(usesStableSnapshot || usesCodexLogicalCursor) && !existingSnapshotFilesFromCursor;
 		const stableSnapshotFiles =
 			usesStableSnapshot || usesCodexLogicalCursor
-				? ((usesStableSnapshot ? decodedCursor?.stableSnapshotFiles : decodedCursor?.codexContentSnapshotFiles) ?? [
+				? (existingSnapshotFilesFromCursor ?? [
 						{
 							segmentThreadId: null,
 							filePrefix: await captureNativeTranscriptFilePrefixSnapshot(
@@ -811,7 +816,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 				: undefined;
 		const rootFilePrefix = stableSnapshotFiles?.find((entry) => entry.segmentThreadId === null)?.filePrefix;
 		if (usesStableSnapshot && !rootFilePrefix) throw new NativeTranscriptSnapshotInvalidError();
-		if (rootFilePrefix)
+		if (rootFilePrefix && !capturedFreshRootFilePrefix)
 			await assertNativeTranscriptFilePrefixSnapshot(
 				handle,
 				rootNativePath,
@@ -902,6 +907,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 					)
 						throw new Error("父历史分段的工作目录归属不符。");
 					ancestorNativeSessionId = expectedNativeSessionId;
+					const capturedFreshAncestorSnapshot = !snapshot;
 					if (!snapshot) {
 						snapshot = {
 							segmentThreadId: base.data.thread_id,
@@ -915,7 +921,9 @@ async function loadTaskConversationHistoryPageFromSummary(
 					}
 					if (snapshot.filePrefix.endByteOffset !== base.data.end_byte_offset)
 						throw new NativeTranscriptSnapshotInvalidError();
-					await assertNativeTranscriptFilePrefixSnapshot(ancestorHandle, parentPath, snapshot.filePrefix, true);
+					if (!capturedFreshAncestorSnapshot) {
+						await assertNativeTranscriptFilePrefixSnapshot(ancestorHandle, parentPath, snapshot.filePrefix, true);
+					}
 					verifiedSnapshotPaths.set(base.data.thread_id, parentPath);
 					input.onVerifiedTranscriptSegment?.(parentPath);
 				} finally {
