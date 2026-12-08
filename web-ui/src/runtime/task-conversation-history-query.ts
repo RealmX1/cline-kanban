@@ -13,11 +13,11 @@ import type {
 export async function fetchTaskConversationHistoryPage(
 	workspaceId: string,
 	input: RuntimeTaskConversationHistoryPageRequest,
-	signal?: AbortSignal,
+	options?: { signal?: AbortSignal },
 ): Promise<RuntimeTaskConversationHistoryPageResponse> {
 	return await getRuntimeTrpcClient(workspaceId).runtime.getTaskConversationHistoryPage.query(input, {
+		...(options?.signal ? { signal: options.signal } : {}),
 		context: { sendAsIndependentHttpRequest: true },
-		signal,
 	});
 }
 

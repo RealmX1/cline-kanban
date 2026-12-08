@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, chmod, mkdir, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
-import { createServer } from "node:net";
+import { connect as connectTcp, createServer, type Server as NetServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -32,7 +32,7 @@ const cliEntrypoint = resolve(process.cwd(), "src/cli.ts");
 const SHARED_PROJECT_DIRECTORY_NAME = "shared-fixture-project";
 
 const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
-const proxyServers: HttpServer[] = [];
+const proxyServers: Array<HttpServer | NetServer> = [];
 const streamClients: WebSocket[] = [];
 afterEach(async () => {
 	for (const client of streamClients.splice(0)) client.terminate();
@@ -41,7 +41,9 @@ afterEach(async () => {
 			(server) =>
 				new Promise<void>((resolveClose) => {
 					server.close(() => resolveClose());
-					server.closeAllConnections();
+					if ("closeAllConnections" in server && typeof server.closeAllConnections === "function") {
+						server.closeAllConnections();
+					}
 				}),
 		),
 	);
@@ -1508,6 +1510,204 @@ describe(
 				}
 			).result.data.cached;
 			expect(cachedAfterRevoke).toBeNull();
+
+			await Promise.all([
+				owning.stopRuntimeTerminatingHostedSessions(),
+				accessor.stopRuntimeTerminatingHostedSessions(),
+			]);
+		});
+
+		it("端到端自签 TLS（经中转零明文）、单对端多端点免重配对热切换、本机隧道未监听归因与证书轮换", async () => {
+			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
+			const owningIngressPort = await findFreeLoopbackPort();
+
+			// 所属实例启用自签端到端 TLS 对端入口
+			const setTls = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(owningIngressPort),
+				"--ingress-tls",
+				"self-signed",
+			);
+			expect(setTls.exitCode).toBe(0);
+			const owningOverview = (await owning.cli("instance", "show")).json as {
+				activeIngressTlsCertificateSha256Fingerprint: string | null;
+				warnings: string[];
+			};
+			expect(owningOverview.activeIngressTlsCertificateSha256Fingerprint).toMatch(/^[0-9a-f]{64}$/u);
+			expect(owningOverview.warnings).toEqual([]);
+
+			// F-03 回归：只改 --ingress-host / --ingress-port 而省略 --ingress-tls 时，必须保留既有自签 TLS 不得静默降级明文。
+			const keepTlsOnPortUpdate = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(owningIngressPort),
+			);
+			expect(keepTlsOnPortUpdate.exitCode).toBe(0);
+			const owningOverviewAfterKeepTls = (await owning.cli("instance", "show")).json as {
+				activeIngressTlsCertificateSha256Fingerprint: string | null;
+			};
+			expect(owningOverviewAfterKeepTls.activeIngressTlsCertificateSha256Fingerprint).toBe(
+				owningOverview.activeIngressTlsCertificateSha256Fingerprint,
+			);
+
+			// 签发配对码，验证自动携带证书指纹
+			const issued = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"M2-TLS",
+				"--permission",
+				"operate",
+			);
+			expect(issued.exitCode).toBe(0);
+			const pairingCode = String(issued.json.pairingCode);
+			const decodedPairing = decodePeerKanbanInstancePairingCode(pairingCode);
+			expect(decodedPairing.tlsCertificateSha256Fingerprint).toBe(
+				owningOverview.activeIngressTlsCertificateSha256Fingerprint,
+			);
+
+			// 搭建本地 TCP 转发器模拟中转隧道，并抓取经过中转的所有原始字节，验证零明文令牌/项目名泄露
+			const capturedRelayBytes: Buffer[] = [];
+			const tunnelServer = createServer((clientSocket) => {
+				const upstream = connectTcp({ host: "127.0.0.1", port: owningIngressPort });
+				clientSocket.on("data", (chunk) => capturedRelayBytes.push(Buffer.from(chunk)));
+				upstream.on("data", (chunk) => capturedRelayBytes.push(Buffer.from(chunk)));
+				clientSocket.pipe(upstream);
+				upstream.pipe(clientSocket);
+				clientSocket.on("error", () => upstream.destroy());
+				upstream.on("error", () => clientSocket.destroy());
+			});
+			proxyServers.push(tunnelServer);
+			await new Promise<void>((resolveListen) => tunnelServer.listen(0, "127.0.0.1", resolveListen));
+			const tunnelPort = (tunnelServer.address() as { port: number }).port;
+
+			// 来访实例经模拟中转隧道完成 HTTPS Pinned TLS 配对
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
+				`https://127.0.0.1:${tunnelPort}`,
+				"--pairing-code",
+				pairingCode,
+				"--endpoint-id",
+				"zorocloud-tunnel",
+				"--label",
+				"ZoroCloud 隧道",
+			);
+			expect(paired.exitCode).toBe(0);
+			const owningInstanceId = decodedPairing.owningPersistentKanbanInstanceId;
+
+			// 经加密隧道访问远端项目，核验中转抓包完全不含明文令牌与项目目录名
+			const projectsViaTunnel = await accessor.cli("instance", "projects", "--instance", owningInstanceId);
+			expect(projectsViaTunnel.exitCode).toBe(0);
+			const rawRelayText = Buffer.concat(capturedRelayBytes).toString("latin1");
+			expect(rawRelayText.length).toBeGreaterThan(200);
+			expect(rawRelayText).not.toContain(decodedPairing.accessToken);
+			expect(rawRelayText).not.toContain(SHARED_PROJECT_DIRECTORY_NAME);
+
+			// 免重配对新增第二个备用端点（直连），并并行探测双端点
+			const addedBackup = await accessor.cli(
+				"instance",
+				"peer",
+				"endpoints",
+				"add",
+				"--instance",
+				owningInstanceId,
+				"--id",
+				"direct-fallback",
+				"--label",
+				"直连备用",
+				"--url",
+				`https://127.0.0.1:${owningIngressPort}`,
+			);
+			expect(addedBackup.exitCode).toBe(0);
+			const probedBoth = (
+				await accessor.cli("instance", "peer", "endpoints", "probe", "--instance", owningInstanceId)
+			).json as {
+				probes: Array<{ endpoint: { id: string }; check: { reachable: boolean; transportSecurityMode?: string } }>;
+			};
+			expect(probedBoth.probes).toHaveLength(2);
+			expect(probedBoth.probes.every((probe) => probe.check.reachable)).toBe(true);
+			expect(probedBoth.probes.every((probe) => probe.check.transportSecurityMode === "tls_pinned_cert")).toBe(true);
+
+			// 停掉本地中转隧道：manual 锁定时 check 明确报告 local_tunnel_port_not_listening
+			await new Promise<void>((resolveClose) => tunnelServer.close(() => resolveClose()));
+			await accessor.cli(
+				"instance",
+				"peer",
+				"endpoints",
+				"set-mode",
+				"--instance",
+				owningInstanceId,
+				"--mode",
+				"manual",
+			);
+			const checkTunnelDown = (await accessor.cli("instance", "peer", "check", "--instance", owningInstanceId))
+				.json as {
+				check: { reachable: boolean; failureReasonCode?: string };
+			};
+			expect(checkTunnelDown.check.reachable).toBe(false);
+			expect(checkTunnelDown.check.failureReasonCode).toBe("local_tunnel_port_not_listening");
+
+			// 免重配对热切换到直连备用端点，立即恢复可读
+			const switchedToBackup = await accessor.cli(
+				"instance",
+				"peer",
+				"endpoints",
+				"use",
+				"--instance",
+				owningInstanceId,
+				"--endpoint",
+				"direct-fallback",
+			);
+			expect(switchedToBackup.exitCode).toBe(0);
+			const checkAfterSwitch = (await accessor.cli("instance", "peer", "check", "--instance", owningInstanceId))
+				.json as {
+				check: { reachable: boolean; activeEndpointId?: string; transportSecurityMode?: string };
+			};
+			expect(checkAfterSwitch.check.reachable).toBe(true);
+			expect(checkAfterSwitch.check.activeEndpointId).toBe("direct-fallback");
+			expect(checkAfterSwitch.check.transportSecurityMode).toBe("tls_pinned_cert");
+
+			// 所属实例主动轮换自签 TLS 证书：来访实例旧指纹立即拦截并报 tls_certificate_mismatch
+			const rotated = (await owning.cli("instance", "tls", "rotate")).json as { sha256Fingerprint: string };
+			expect(rotated.sha256Fingerprint).toMatch(/^[0-9a-f]{64}$/u);
+			expect(rotated.sha256Fingerprint).not.toBe(owningOverview.activeIngressTlsCertificateSha256Fingerprint);
+			const checkAfterRotate = (await accessor.cli("instance", "peer", "check", "--instance", owningInstanceId))
+				.json as {
+				check: { reachable: boolean; failureReasonCode?: string };
+			};
+			expect(checkAfterRotate.check.reachable).toBe(false);
+			expect(checkAfterRotate.check.failureReasonCode).toBe("tls_certificate_mismatch");
+
+			// 来访实例免重配对更新固定指纹后立刻恢复
+			const updatedFingerprint = await accessor.cli(
+				"instance",
+				"peer",
+				"set-url",
+				"--instance",
+				owningInstanceId,
+				"--url",
+				`https://127.0.0.1:${owningIngressPort}`,
+				"--tls-fingerprint",
+				rotated.sha256Fingerprint,
+			);
+			expect(updatedFingerprint.exitCode).toBe(0);
+			const checkRecovered = (await accessor.cli("instance", "peer", "check", "--instance", owningInstanceId))
+				.json as {
+				check: { reachable: boolean; transportSecurityMode?: string };
+			};
+			expect(checkRecovered.check.reachable).toBe(true);
+			expect(checkRecovered.check.transportSecurityMode).toBe("tls_pinned_cert");
 
 			await Promise.all([
 				owning.stopRuntimeTerminatingHostedSessions(),

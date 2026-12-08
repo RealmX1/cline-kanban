@@ -31,13 +31,12 @@ export interface CodexUserQuestionTranscriptExchange {
 	resolvedAt: number | null;
 }
 
-export function projectCodexUserQuestionTranscriptLines(
-	lines: readonly string[],
+function projectCodexUserQuestionTranscriptRecords(
+	records: ReadonlyArray<Record<string, unknown> | null>,
 	nativeSessionId?: string,
 ): CodexUserQuestionTranscriptExchange[] {
 	const exchanges = new Map<string, CodexUserQuestionTranscriptExchange>();
-	for (const line of lines) {
-		const record = parseTranscriptJsonRecord(line);
+	for (const record of records) {
 		if (!record) continue;
 		const payload = readTranscriptRecord(record.payload);
 		if (!payload) continue;
@@ -133,6 +132,16 @@ export function projectCodexUserQuestionTranscriptLines(
 		}
 	}
 	return [...exchanges.values()];
+}
+
+export function projectCodexUserQuestionTranscriptLines(
+	lines: readonly string[],
+	nativeSessionId?: string,
+): CodexUserQuestionTranscriptExchange[] {
+	return projectCodexUserQuestionTranscriptRecords(
+		lines.map((line) => parseTranscriptJsonRecord(line)),
+		nativeSessionId,
+	);
 }
 
 export function buildCodexUserQuestionTranscriptHistoryEntries(
@@ -302,14 +311,19 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 	const readSegment = async (
 		segment: CodexTranscriptSegment,
 		endByteOffset: number,
-	): Promise<{ lines: string[]; complete: boolean }> => {
+	): Promise<{
+		relevantRecords: Record<string, unknown>[];
+		knownQuestionCallIds: Set<string>;
+		totalRecordCount: number;
+		complete: boolean;
+	}> => {
 		if (
 			visited.has(segment.filePath) ||
 			endByteOffset > segment.byteLength ||
 			endByteOffset > remainingBytes ||
 			endByteOffset <= 0
 		)
-			return { lines: [], complete: false };
+			return { relevantRecords: [], knownQuestionCallIds: new Set<string>(), totalRecordCount: 0, complete: false };
 		visited.add(segment.filePath);
 		remainingBytes -= endByteOffset;
 		const transcriptFileHandle = await openCodexTranscriptReadSource(segment.filePath);
@@ -322,13 +336,19 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 				bytesRead !== endByteOffset ||
 				(endByteOffset < segment.byteLength && transcriptPrefixBuffer[endByteOffset - 1] !== 0x0a)
 			)
-				return { lines: [], complete: false };
+				return {
+					relevantRecords: [],
+					knownQuestionCallIds: new Set<string>(),
+					totalRecordCount: 0,
+					complete: false,
+				};
 		} finally {
 			await transcriptFileHandle.close();
 		}
-		const lines = transcriptPrefixBuffer.toString("utf8").split(/\r?\n/u).filter(Boolean);
-		let complete = lines.every((line) => parseTranscriptJsonRecord(line) !== null);
-		let prefix: string[] = [];
+		let complete = true;
+		let prefixRecords: Record<string, unknown>[] = [];
+		let prefixRecordCount = 0;
+		const knownQuestionCallIds = new Set<string>();
 		if (segment.metadata.history_mode === "paginated" && segment.metadata.history_base != null) {
 			const base = readTranscriptRecord(segment.metadata.history_base);
 			const matchingParentSegments = segments.filter((candidate) => candidate.rolloutThreadId === base?.thread_id);
@@ -343,24 +363,74 @@ export async function recoverCodexUserQuestionsFromKnownConversation(
 				complete = false;
 			else {
 				const recoveredParentPrefix = await readSegment(parentSegment, base.end_byte_offset as number);
-				if (recoveredParentPrefix.complete && recoveredParentPrefix.lines.length === base.end_ordinal_exclusive)
-					prefix = recoveredParentPrefix.lines;
-				else complete = false;
+				if (
+					recoveredParentPrefix.complete &&
+					recoveredParentPrefix.totalRecordCount === base.end_ordinal_exclusive
+				) {
+					prefixRecords = recoveredParentPrefix.relevantRecords;
+					prefixRecordCount = recoveredParentPrefix.totalRecordCount;
+					for (const callId of recoveredParentPrefix.knownQuestionCallIds) {
+						knownQuestionCallIds.add(callId);
+					}
+				} else complete = false;
 			}
 		}
-		return { lines: [...prefix, ...lines], complete };
+		const lines = transcriptPrefixBuffer.toString("utf8").split(/\r?\n/u).filter(Boolean);
+		const relevantRecords: Record<string, unknown>[] = [];
+		for (let index = 0; index < lines.length; index++) {
+			const parsedRecord = parseTranscriptJsonRecord(lines[index] as string);
+			if (parsedRecord === null) {
+				complete = false;
+				continue;
+			}
+			// 仅保留 session_meta、retained_context(verified_answer)、request_user_input 及其对应 call_id 的工具结果，
+			// 避免把大量普通工具调用的 function_call / function_call_output 解析对象滞留在 V8 堆中。
+			if (parsedRecord.type === "session_meta" || parsedRecord.type === "retained_context") {
+				relevantRecords.push(parsedRecord);
+				continue;
+			}
+			const payload = readTranscriptRecord(parsedRecord.payload);
+			if (!payload) continue;
+			if (payload.name === "request_user_input") {
+				if (
+					parsedRecord.type === "response_item" &&
+					payload.type === "function_call" &&
+					typeof payload.call_id === "string"
+				) {
+					knownQuestionCallIds.add(payload.call_id);
+				}
+				relevantRecords.push(parsedRecord);
+				continue;
+			}
+			if (
+				parsedRecord.type === "response_item" &&
+				payload.type === "function_call_output" &&
+				typeof payload.call_id === "string" &&
+				knownQuestionCallIds.has(payload.call_id)
+			) {
+				relevantRecords.push(parsedRecord);
+			}
+		}
+		return {
+			relevantRecords: [...prefixRecords, ...relevantRecords],
+			knownQuestionCallIds,
+			totalRecordCount: prefixRecordCount + lines.length,
+			complete,
+		};
 	};
 	try {
 		const recoveredCurrentSegment = await readSegment(current, current.byteLength);
-		const lines = recoveredCurrentSegment.lines;
+		const relevantRecords = recoveredCurrentSegment.relevantRecords;
 		let complete = recoveredCurrentSegment.complete;
-		const exchanges = projectCodexUserQuestionTranscriptLines(lines, input.sessionId);
-		for (const line of lines) {
-			const record = parseTranscriptJsonRecord(line);
-			const payload = readTranscriptRecord(record?.payload);
+		const exchanges = projectCodexUserQuestionTranscriptRecords(relevantRecords, input.sessionId);
+		const recoveredCallIds = new Set(exchanges.map((exchange) => exchange.callId));
+		for (const record of relevantRecords) {
+			const payload = readTranscriptRecord(record.payload);
 			if (
 				payload?.name === "request_user_input" &&
-				(!exchanges.some((exchange) => exchange.callId === payload.call_id) || payload.type !== "function_call")
+				(typeof payload.call_id !== "string" ||
+					!recoveredCallIds.has(payload.call_id) ||
+					payload.type !== "function_call")
 			)
 				complete = false;
 		}

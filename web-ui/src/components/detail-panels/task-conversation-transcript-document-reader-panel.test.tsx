@@ -138,7 +138,7 @@ describe("原生会话转录文档（二阶分组、按需正文与缓存）", (
 				detailLevel: "skeleton",
 				primaryMessageLimit: 20,
 			},
-			expect.any(AbortSignal),
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
 		// Level 1 shows primary messages + 1 collapsed activity group ("3 步过程 · 1 段推理 · 1 条命令 · 1 条状态")
 		expect(container.textContent).toContain("用户提问");
@@ -220,7 +220,7 @@ describe("原生会话转录文档（二阶分组、按需正文与缓存）", (
 		expect(fetchPage).toHaveBeenLastCalledWith(
 			"project",
 			expect.objectContaining({ afterSnapshotCursor: "head-cursor-1" }),
-			expect.any(AbortSignal),
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
 		expect(input.value).toBe("npm run test");
 		expect(scroller.scrollTop).toBe(321);

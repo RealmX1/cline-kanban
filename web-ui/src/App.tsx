@@ -2215,8 +2215,13 @@ export default function App(): ReactElement {
 						>
 							<div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
 								<span>
-									与「{currentUnavailableProject.owningPeerKanbanInstance.displayName}
-									」的连接暂时中断，已保留当前画面（暂不可写入），正在自动重连…
+									{currentUnavailableProject.owningPeerKanbanInstance.reachabilityFailureReasonCode ===
+									"local_tunnel_port_not_listening"
+										? `访问「${currentUnavailableProject.owningPeerKanbanInstance.displayName}」的本机转发端口未监听（本地隧道未启动），已保留当前画面（暂不可写入），正在自动重连…`
+										: currentUnavailableProject.owningPeerKanbanInstance.reachabilityFailureReasonCode ===
+												"tunnel_upstream_unreachable"
+											? `访问「${currentUnavailableProject.owningPeerKanbanInstance.displayName}」的本机隧道已监听，但远端所属实例不可达，已保留当前画面（暂不可写入），正在自动重连…`
+											: `与「${currentUnavailableProject.owningPeerKanbanInstance.displayName}」的连接暂时中断，已保留当前画面（暂不可写入），正在自动重连…`}
 								</span>
 								{currentUnavailableProject.owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs ? (
 									<span className="text-text-secondary">

@@ -1852,3 +1852,122 @@ describe("骨架模式、主对话无上限分页、增量推进与 O(1) 正文�
 		expect(scannedBytes).toBe(Buffer.byteLength(`${line0}\n`, "utf8"));
 	});
 });
+
+it("未压缩大 Codex 转录首开避免 5× 全文件哈希与 64KB 细碎读取，且仍能检测快照篡改与截断", async () => {
+	const padding = "x".repeat(25_000);
+	const records = [
+		{
+			type: "session_meta",
+			timestamp: "2026-10-23T10:00:00Z",
+			payload: { id: "native", timestamp: "2026-10-23T10:00:00Z" },
+		},
+		...Array.from({ length: 120 }, (_, index) => ({
+			type: "response_item",
+			timestamp: "2026-10-23T10:01:00Z",
+			payload: {
+				type: "message",
+				role: index % 2 === 0 ? "user" : "assistant",
+				content: [{ type: index % 2 === 0 ? "input_text" : "output_text", text: `turn-${index}-${padding}` }],
+			},
+		})),
+	];
+	const f = await fixture("codex", records);
+	const { open: actualOpen } = await vi.importActual<typeof fileSystemPromises>("node:fs/promises");
+	let openCount = 0;
+	let readCallCount = 0;
+	let totalBytesRead = 0;
+	const openSpy = vi.spyOn(fileSystemPromises, "open").mockImplementation(async (...args) => {
+		const handle = await actualOpen(...args);
+		if (args[0] === f.path) {
+			openCount += 1;
+			const originalRead = handle.read.bind(handle);
+			handle.read = (async (...readArgs: Parameters<typeof handle.read>) => {
+				readCallCount += 1;
+				const result = await originalRead(...readArgs);
+				totalBytesRead += result.bytesRead;
+				return result;
+			}) as typeof handle.read;
+		}
+		return handle;
+	});
+	let firstPage: Awaited<ReturnType<typeof loadTaskConversationHistoryPage>>;
+	try {
+		firstPage = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: { ...f.input.request, transcriptReadConsistency: "stable_snapshot" },
+		});
+	} finally {
+		openSpy.mockRestore();
+	}
+	expect(firstPage.availability).toBe("available");
+	expect(firstPage.nextCursor).toBeTruthy();
+	// 3.0 MB 文件：主 handle + 读后 stat + 读后终验最多 3 次 open，2 遍 1 MiB 哈希 + 1 页读取总字节 < 10 MiB（远低于旧版 5×3MB+页读 > 17 MiB 与 240+ 次 64KB 读）。
+	expect(openCount).toBeLessThanOrEqual(3);
+	expect(readCallCount).toBeLessThan(70);
+	expect(totalBytesRead).toBeLessThan(10 * 1024 * 1024);
+
+	// 篡改已捕获前缀后再按 cursor 翻页：仍必须准确报 snapshot_invalid。
+	const originalBytes = await readFile(f.path);
+	const tamperedBytes = Buffer.from(originalBytes);
+	const firstTurnOffset = tamperedBytes.indexOf("turn-0-");
+	expect(firstTurnOffset).toBeGreaterThan(0);
+	tamperedBytes[firstTurnOffset] = "T".charCodeAt(0);
+	await writeFile(f.path, tamperedBytes);
+	const tamperedNextPage = await loadTaskConversationHistoryPage({
+		...f.input,
+		request: {
+			...f.input.request,
+			cursor: firstPage.nextCursor,
+			transcriptReadConsistency: "stable_snapshot",
+		},
+	});
+	expect(tamperedNextPage.availability).toBe("unavailable");
+	expect(tamperedNextPage.unavailabilityReason).toBe("snapshot_invalid");
+});
+
+it("未压缩 Codex 转录终验哈希期间发生同 inode 等长原位改写时仍触发回退复核并拒绝快照", async () => {
+	const { assertNativeTranscriptFilePrefixSnapshot, captureNativeTranscriptFilePrefixSnapshot } = await import(
+		"../../../src/agent-session-history/native-transcript-file-prefix-snapshot"
+	);
+	const { openCodexTranscriptReadSource } = await import(
+		"../../../src/agent-session-history/codex-transcript-read-source"
+	);
+	const chunkPayload = "a".repeat(1_200_000);
+	const f = await fixture("codex", [
+		{
+			type: "session_meta",
+			timestamp: "2026-10-23T10:00:00Z",
+			payload: { id: "native", timestamp: "2026-10-23T10:00:00Z" },
+		},
+		{
+			type: "response_item",
+			timestamp: "2026-10-23T10:01:00Z",
+			payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: chunkPayload }] },
+		},
+	]);
+	const source = await openCodexTranscriptReadSource(f.path, "native", "history_pagination");
+	try {
+		const snapshot = await captureNativeTranscriptFilePrefixSnapshot(source, undefined, true);
+		const originalRead = source.read.bind(source);
+		let readIndex = 0;
+		// 在第一次 1 MiB 块读完后，原地覆盖第 0 字节附近（保持完全同 inode、同字节长度）。
+		source.read = (async (...args: Parameters<typeof source.read>) => {
+			const res = await originalRead(...args);
+			readIndex += 1;
+			if (readIndex === 1) {
+				const rw = await fileSystemPromises.open(f.path, "r+");
+				try {
+					await rw.write(Buffer.from("Z"), 0, 1, 100);
+				} finally {
+					await rw.close();
+				}
+			}
+			return res;
+		}) as typeof source.read;
+		await expect(assertNativeTranscriptFilePrefixSnapshot(source, f.path, snapshot, true)).rejects.toThrow(
+			"会话快照的来源已被替换、截断或改写",
+		);
+	} finally {
+		await source.close();
+	}
+});

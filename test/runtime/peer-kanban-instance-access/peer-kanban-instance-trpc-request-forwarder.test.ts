@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createNetServer } from "node:net";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTaskConversationHistoryCacheStore } from "../../../src/agent-session-history/task-conversation-history-cache-store";
@@ -287,6 +287,56 @@ describe("聚合方的 tRPC 转发", () => {
 		const result = await call("/api/trpc/workspace.getState", { workspaceId: qualified });
 		expect(result.status).toBe(503);
 		expect(result.body).toMatchObject({ error: { data: { code: "SERVICE_UNAVAILABLE" } } });
+	});
+
+	it("本机转发端口未监听（含 127.0.0.1 与 localhost AggregateError）：写保持 502 结果未确认、读报 503 并明确指向本机转发端口", async () => {
+		const probe = createNetServer();
+		await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+		const unusedPort = (probe.address() as AddressInfo).port;
+		await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+		const { call: callLoopback } = await scenario({
+			extraDependencies: {
+				findPairedPeer: async () => ({
+					persistentKanbanInstanceId: OWNER,
+					displayName: "所属实例",
+					ingressBaseUrl: `http://127.0.0.1:${unusedPort}`,
+					grantId: "grant-1",
+					accessToken: ACCESS_TOKEN,
+					addedAtEpochMs: 1,
+				}),
+			},
+		});
+		const writeResult = await callLoopback("/api/trpc/taskCardAction.updateTaskCardFieldValues?batch=1", {
+			workspaceId: qualified,
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ "0": { taskId: "6fb5e" } }),
+		});
+		expect(writeResult.status).toBe(502);
+		expect(JSON.stringify(writeResult.body)).toContain("结果未确认");
+		expect(JSON.stringify(writeResult.body)).toContain("本机转发端口");
+
+		const readResult = await callLoopback("/api/trpc/workspace.getState", { workspaceId: qualified });
+		expect(readResult.status).toBe(503);
+		expect(JSON.stringify(readResult.body)).toContain("本机转发端口");
+
+		// localhost 双栈解析在 Node 22 下会抛 AggregateError([ECONNREFUSED, ECONNREFUSED])，仍须准确识别本机转发端口未监听。
+		const { call: callLocalhost } = await scenario({
+			extraDependencies: {
+				findPairedPeer: async () => ({
+					persistentKanbanInstanceId: OWNER,
+					displayName: "所属实例",
+					ingressBaseUrl: `http://localhost:${unusedPort}`,
+					grantId: "grant-1",
+					accessToken: ACCESS_TOKEN,
+					addedAtEpochMs: 1,
+				}),
+			},
+		});
+		const localhostResult = await callLocalhost("/api/trpc/workspace.getState", { workspaceId: qualified });
+		expect(localhostResult.status).toBe(503);
+		expect(JSON.stringify(localhostResult.body)).toContain("本机转发端口");
 	});
 	describe("上次读到的看板缓存", () => {
 		function recordingStore() {
@@ -936,6 +986,118 @@ describe("聚合方的 tRPC 转发", () => {
 			} finally {
 				cacheDir.cleanup();
 			}
+		});
+
+		it("下游客户端取消只读 GET 转发时立即中止上游 fetch 且不重试；POST 写请求不因下游断连提前取消", async () => {
+			let upstreamGetCalls = 0;
+			let upstreamGetAborted = false;
+			let markUpstreamGetStarted = () => {};
+			const upstreamGetStarted = new Promise<void>((resolve) => {
+				markUpstreamGetStarted = resolve;
+			});
+			let markUpstreamGetAborted = () => {};
+			const upstreamGetAbortedPromise = new Promise<void>((resolve) => {
+				markUpstreamGetAborted = resolve;
+			});
+			const getScenario = await scenario({
+				extraDependencies: {
+					fetchFromOwningInstance: (_url, init) => {
+						upstreamGetCalls += 1;
+						markUpstreamGetStarted();
+						return new Promise<Response>((_resolve, reject) => {
+							init?.signal?.addEventListener(
+								"abort",
+								() => {
+									upstreamGetAborted = true;
+									markUpstreamGetAborted();
+									reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+								},
+								{ once: true },
+							);
+						});
+					},
+				},
+			});
+			const downstreamAbort = new AbortController();
+			const downstreamFetch = getScenario
+				.call("/api/trpc/workspace.getState?batch=1&input=%7B%7D", {
+					workspaceId: qualified,
+					signal: downstreamAbort.signal,
+				})
+				.catch(() => undefined);
+			await upstreamGetStarted;
+			downstreamAbort.abort();
+			await Promise.all([upstreamGetAbortedPromise, downstreamFetch]);
+			expect(upstreamGetAborted).toBe(true);
+			expect(upstreamGetCalls).toBe(1);
+
+			// POST 写请求：下游断连不提前取消上游（保留结果未确认语义）。
+			let upstreamPostSignal: AbortSignal | null | undefined;
+			let resolveUpstreamPost!: (response: Response) => void;
+			let markUpstreamPostStarted = () => {};
+			const upstreamPostStarted = new Promise<void>((resolve) => {
+				markUpstreamPostStarted = resolve;
+			});
+			const postScenario = await scenario({
+				extraDependencies: {
+					fetchFromOwningInstance: (_url, init) => {
+						upstreamPostSignal = init?.signal;
+						markUpstreamPostStarted();
+						return new Promise<Response>((resolve) => {
+							resolveUpstreamPost = resolve;
+						});
+					},
+				},
+			});
+			const postAbort = new AbortController();
+			const postFetch = postScenario
+				.call("/api/trpc/taskCardAction.appendTaskComment?batch=1", {
+					workspaceId: qualified,
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ "0": { taskId: "6fb5e", text: "hi" } }),
+					signal: postAbort.signal,
+				})
+				.catch(() => undefined);
+			await upstreamPostStarted;
+			postAbort.abort();
+			await postFetch;
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			expect(upstreamPostSignal?.aborted).toBe(false);
+			resolveUpstreamPost(
+				new Response(JSON.stringify([{ result: { data: {} } }]), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+			);
+		});
+
+		it("GET 首次建连失败重试后若第二次超时，返回 HTTP 504 GATEWAY_TIMEOUT 而非 SERVICE_UNAVAILABLE", async () => {
+			let attempt = 0;
+			const retryTimeoutScenario = await scenario({
+				extraDependencies: {
+					fetchFromOwningInstance: async () => {
+						attempt += 1;
+						if (attempt === 1) {
+							const connRefused = Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" });
+							throw Object.assign(new TypeError("fetch failed"), { cause: connRefused });
+						}
+						throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+					},
+				},
+			});
+			const result = await retryTimeoutScenario.call("/api/trpc/workspace.getState?batch=1&input=%7B%7D", {
+				workspaceId: qualified,
+			});
+			expect(attempt).toBe(2);
+			expect(result.status).toBe(504);
+			expect(result.body).toEqual([
+				expect.objectContaining({
+					error: expect.objectContaining({
+						data: expect.objectContaining({ code: "GATEWAY_TIMEOUT" }),
+					}),
+				}),
+			]);
 		});
 	});
 });

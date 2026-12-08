@@ -19,6 +19,32 @@ import type {
 	RuntimeTaskConversationHistoryPageRequest,
 	RuntimeTaskConversationHistoryPageResponse,
 } from "@/runtime/types";
+import { isAbortError } from "@/utils/is-abort-error";
+
+const NON_RETRYABLE_STABLE_SNAPSHOT_HISTORY_ERROR_CODES = new Set([
+	"GATEWAY_TIMEOUT",
+	"TIMEOUT",
+	"UNAUTHORIZED",
+	"FORBIDDEN",
+	"PRECONDITION_FAILED",
+	"NOT_FOUND",
+	"BAD_REQUEST",
+]);
+
+function shouldRetryStableSnapshotHistoryReadError(error: unknown): boolean {
+	if (isAbortError(error)) {
+		return false;
+	}
+	if (typeof error === "object" && error !== null) {
+		const data = (error as { data?: unknown }).data;
+		if (typeof data === "object" && data !== null && typeof (data as { code?: unknown }).code === "string") {
+			if (NON_RETRYABLE_STABLE_SNAPSHOT_HISTORY_ERROR_CODES.has((data as { code: string }).code)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
 
 const nativeHistoryScanPollMilliseconds = 2_000;
 // 前台为两轮目录扫描预留自动重查时间，其他会话排队仍可能更久。
@@ -486,7 +512,9 @@ export function useTaskConversationHistory(input: {
 				);
 				for (let attempt = 0; attempt <= maximumRetries; attempt++) {
 					try {
-						page = await fetchTaskConversationHistoryPage(input.workspaceId, requestPayload, controller.signal);
+						page = await fetchTaskConversationHistoryPage(input.workspaceId, requestPayload, {
+							signal: controller.signal,
+						});
 						if (!isCurrentRequest()) return false;
 						if (
 							page.availability !== "unavailable" ||
@@ -496,7 +524,12 @@ export function useTaskConversationHistory(input: {
 							break;
 					} catch (error) {
 						if (!isCurrentRequest()) return false;
-						if (isUnauthorizedTrpcError(error) || attempt === maximumRetries) throw error;
+						if (
+							isUnauthorizedTrpcError(error) ||
+							attempt === maximumRetries ||
+							!shouldRetryStableSnapshotHistoryReadError(error)
+						)
+							throw error;
 					}
 					await new Promise<void>((resolve) => {
 						const complete = () => {
@@ -1067,7 +1100,7 @@ export function useTaskConversationHistory(input: {
 				const firstPage = await fetchTaskConversationHistoryPage(
 					input.workspaceId,
 					buildPageRequestPayload(null),
-					controller.signal,
+					{ signal: controller.signal },
 				);
 				if (controller.signal.aborted || identityRef.current !== startIdentity) return false;
 				if (firstPage.availability === "unavailable") {
@@ -1131,7 +1164,7 @@ export function useTaskConversationHistory(input: {
 				const olderPage = await fetchTaskConversationHistoryPage(
 					input.workspaceId,
 					buildPageRequestPayload(nextOlderCursor),
-					controller.signal,
+					{ signal: controller.signal },
 				);
 				if (identityRef.current !== startIdentity) {
 					return false;

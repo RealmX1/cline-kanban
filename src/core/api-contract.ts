@@ -39,7 +39,12 @@ export * from "./task-visualization-artifact-contract";
 import { codexNativeSessionControlEndpointSchema } from "./codex-native-session-control-endpoint-contract";
 import { independentTaskCreationProvenanceSchema } from "./independent-task-creation-contract.js";
 import { legacyCodexConfigurationWriterBindingSchema } from "./legacy-codex-configuration-writer-binding-schema";
-import { peerKanbanInstanceAccessPermissionLevelSchema } from "./peer-kanban-instance-access-contract";
+import {
+	peerKanbanInstanceAccessPermissionLevelSchema,
+	peerKanbanInstanceReachabilityFailureReasonCodeSchema,
+	peerKanbanInstanceStateTransportSchema,
+	peerKanbanInstanceTransportSecurityModeSchema,
+} from "./peer-kanban-instance-access-contract";
 import { runtimeTaskPeerInstanceOwnershipTransferSchema } from "./peer-task-claim-contract";
 
 export * from "./independent-task-creation-contract.js";
@@ -2705,6 +2710,8 @@ export const runtimeProjectSummarySchema = z.object({
 		.object({
 			persistentKanbanInstanceId: z.string(),
 			displayName: z.string(),
+			// 所属实例签发给本实例的 grantId（非敏感 UUID，由本机 runtime 为本机浏览器合成，不跨实例转发）。
+			grantId: z.string().optional(),
 			reachabilityStatus: z.enum(["reachable", "unreachable", "access_denied", "peer_reported_error"]),
 			// 最近一次从该实例成功读到项目目录的时间；不可达时列出的项目就是那一次读到的。
 			lastSuccessfulReadAtEpochMs: z.number().nullable(),
@@ -2715,6 +2722,15 @@ export const runtimeProjectSummarySchema = z.object({
 			// 是否允许本实例把它的任务认领过来（跨实例认领），与档位独立。
 			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
+			// 细粒度不可达归因（如区分本机转发隧道端口未监听 vs 远端所属实例不可达 vs TLS 证书不匹配），供界面与 83e8f 展示。
+			reachabilityFailureReasonCode: peerKanbanInstanceReachabilityFailureReasonCodeSchema.nullable().optional(),
+			// 当前活跃端点、多端点数量、传输安全模式与状态流通道类型，供 83e8f 与断连横幅展示及切换。
+			activeIngressEndpointId: z.string().nullable().optional(),
+			activeIngressEndpointLabel: z.string().nullable().optional(),
+			activeIngressEndpointBaseUrl: z.string().nullable().optional(),
+			configuredIngressEndpointCount: z.number().int().min(1).optional(),
+			transportSecurityMode: peerKanbanInstanceTransportSecurityModeSchema.nullable().optional(),
+			activeStateTransport: peerKanbanInstanceStateTransportSchema.nullable().optional(),
 		})
 		.optional(),
 });

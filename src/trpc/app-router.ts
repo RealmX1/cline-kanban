@@ -577,6 +577,7 @@ import {
 import {
 	describePeerKanbanInstanceIngressListenerExposureWarnings,
 	issuedPeerKanbanInstanceAccessGrantSummarySchema,
+	listPairedPeerKanbanInstancesWithLiveStatusResponseSchema,
 	localKanbanInstancePeerAccessOverviewSchema,
 	type PeerKanbanInstanceAccessorPrincipal,
 	pairedPeerKanbanInstanceCheckResponseSchema,
@@ -589,6 +590,10 @@ import {
 	peerKanbanInstanceIngressHandshakeResponseSchema,
 	peerKanbanInstancePairingRequestSchema,
 	peerKanbanInstancePairingResponseSchema,
+	peerKanbanInstanceTlsCertificateSha256FingerprintSchema,
+	probePairedPeerKanbanInstanceEndpointsResponseSchema,
+	updatePairedPeerKanbanInstanceEndpointsRequestSchema,
+	updatePairedPeerKanbanInstanceEndpointsResponseSchema,
 } from "../core/peer-kanban-instance-access-contract";
 import {
 	decidePeerKanbanInstanceIngressProcedureAccess,
@@ -838,9 +843,18 @@ import {
 	checkPairedPeerKanbanInstanceByNameOrId,
 	describeLocalKanbanInstanceForPeerAccess,
 	issuePeerKanbanInstanceAccessGrantWithPairingCode,
+	listPairedPeerKanbanInstancesWithLiveStatus,
 	PeerKanbanInstanceHandshakeRejectedError,
 	pairWithOwningKanbanInstanceUsingPairingCode,
+	probePairedPeerKanbanInstanceEndpointsByNameOrId,
+	rotateLocalSelfSignedPeerIngressTlsCertificate,
+	updatePairedPeerKanbanInstanceEndpoints,
 } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import {
+	clearRuntimePeerKanbanInstanceTracking,
+	disconnectLivePeerTerminalForwardingsForPeer,
+	notifyPairedPeerConfigurationChanged,
+} from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
 import { recordPeerKanbanInstanceIngressAccess } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import {
 	enforceCurrentGrantsOnLivePeerKanbanInstanceConnections,
@@ -3614,6 +3628,41 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 	listPairedPeers: localInstanceAdministrationProcedure
 		.output(z.object({ peers: z.array(pairedPeerKanbanInstanceSummarySchema) }))
 		.query(async () => ({ peers: await listPairedPeerKanbanInstances() })),
+	// 供 83e8f Web UI 与 CLI 一次性读取静态配对配置 + 运行态活跃端点/通道/故障归因。
+	listPairedPeersWithLiveStatus: localInstanceAdministrationProcedure
+		.output(listPairedPeerKanbanInstancesWithLiveStatusResponseSchema)
+		.query(async () => ({ peers: await listPairedPeerKanbanInstancesWithLiveStatus() })),
+	// 免重配对管理单对端多端点、热切活跃端点、切 manual/auto_failover 模式或更新固定 TLS 指纹。
+	updatePairedPeerEndpoints: localInstanceAdministrationProcedure
+		.input(updatePairedPeerKanbanInstanceEndpointsRequestSchema)
+		.output(updatePairedPeerKanbanInstanceEndpointsResponseSchema)
+		.mutation(async ({ input }) => await updatePairedPeerKanbanInstanceEndpoints(input)),
+	// 并行探测某对端全部候选端点的可达性、延迟与细粒度故障归因。
+	probePairedPeerEndpoints: localInstanceAdministrationProcedure
+		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
+		.output(probePairedPeerKanbanInstanceEndpointsResponseSchema)
+		.query(async ({ input }) => await probePairedPeerKanbanInstanceEndpointsByNameOrId(input.instance)),
+	// 轮换本机对端入口自签 TLS 证书并立即热重建监听；返回新指纹供重新分发或更新对端 pin。
+	rotateSelfSignedIngressTlsCertificate: localInstanceAdministrationProcedure
+		.output(
+			z.object({
+				sha256Fingerprint: peerKanbanInstanceTlsCertificateSha256FingerprintSchema,
+				overview: localKanbanInstancePeerAccessOverviewSchema,
+			}),
+		)
+		.mutation(async () => {
+			const rotated = await rotateLocalSelfSignedPeerIngressTlsCertificate();
+			return {
+				sha256Fingerprint: rotated.sha256Fingerprint,
+				overview: {
+					...rotated.overview,
+					activeIngressListenerInThisRuntimeProcess: getActivePeerKanbanInstanceIngressListener(),
+					warnings: describePeerKanbanInstanceIngressListenerExposureWarnings(
+						rotated.overview.settings.ingressListener,
+					),
+				},
+			};
+		}),
 	checkPairedPeer: localInstanceAdministrationProcedure
 		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
 		.output(pairedPeerKanbanInstanceCheckResponseSchema)
@@ -3667,6 +3716,8 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 		.mutation(async ({ input }) => {
 			const { accessToken: _accessToken, ...peer } = await resolvePairedPeerKanbanInstanceByNameOrId(input.instance);
 			const removed = await removePairedPeerKanbanInstance(peer.persistentKanbanInstanceId);
+			clearRuntimePeerKanbanInstanceTracking(peer.persistentKanbanInstanceId);
+			disconnectLivePeerTerminalForwardingsForPeer(peer.persistentKanbanInstanceId, "已移除该所属实例的配对关系。");
 			await removePeerKanbanInstanceProjectCatalogSnapshot(peer.persistentKanbanInstanceId).catch(() => undefined);
 			await getPeerKanbanInstanceLastReadWorkspaceBoardStore()
 				.removeAllOfPeer(peer.persistentKanbanInstanceId)
@@ -3674,6 +3725,7 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			await getTaskConversationHistoryCacheStore()
 				.removeAllOfPeer(peer.persistentKanbanInstanceId)
 				.catch(() => undefined);
+			await notifyPairedPeerConfigurationChanged(peer.persistentKanbanInstanceId).catch(() => undefined);
 			return { removed, peer };
 		}),
 });

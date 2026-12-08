@@ -4,7 +4,8 @@ import { stat } from "node:fs/promises";
 import { z } from "zod";
 import { type NativeTranscriptReadHandle, openCodexTranscriptReadSource } from "./codex-transcript-read-source";
 
-const TRANSCRIPT_PREFIX_HASH_CHUNK_BYTES = 64 * 1024;
+const TRANSCRIPT_PREFIX_HASH_CHUNK_BYTES = 1024 * 1024;
+const TRANSCRIPT_NEWLINE_SCAN_CHUNK_BYTES = 64 * 1024;
 const PREFIX_HASH_MEMO_MIN_BYTES = 256 * 1024;
 const PREFIX_HASH_MEMO_MAX_ENTRIES = 128;
 const PREFIX_HASH_EDGE_SAMPLE_BYTES = 64;
@@ -58,7 +59,6 @@ async function readPrefixEdgeSampleHex(
 	}
 	return `${head.toString("hex")}:${tail.toString("hex")}`;
 }
-
 export const nativeTranscriptFilePrefixSnapshotSchema = z.object({
 	deviceId: z.number(),
 	inodeId: z.number(),
@@ -92,7 +92,8 @@ async function hashTranscriptFilePrefixUncached(
 ): Promise<string> {
 	if (handle.hashPrefix) return handle.hashPrefix(endByteOffset);
 	const hash = createHash("sha256");
-	const chunk = Buffer.alloc(TRANSCRIPT_PREFIX_HASH_CHUNK_BYTES);
+	if (endByteOffset === 0) return hash.digest("hex");
+	const chunk = Buffer.alloc(Math.min(TRANSCRIPT_PREFIX_HASH_CHUNK_BYTES, endByteOffset));
 	for (let position = 0; position < endByteOffset; ) {
 		const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, endByteOffset - position), position);
 		if (bytesRead === 0) throw new NativeTranscriptSnapshotInvalidError();
@@ -142,7 +143,7 @@ export async function findLastCompleteTranscriptLineEndByteOffset(
 	const metadata = await handle.stat();
 	let endByteOffset = maxEndByteOffset ?? metadata.size;
 	if (endByteOffset > metadata.size) throw new NativeTranscriptSnapshotInvalidError();
-	const chunk = Buffer.alloc(TRANSCRIPT_PREFIX_HASH_CHUNK_BYTES);
+	const chunk = Buffer.alloc(TRANSCRIPT_NEWLINE_SCAN_CHUNK_BYTES);
 	while (endByteOffset > 0) {
 		const start = Math.max(0, endByteOffset - chunk.length);
 		const length = endByteOffset - start;
@@ -192,11 +193,36 @@ export async function assertNativeTranscriptFilePrefixSnapshot(
 	allowEquivalentCodexContent = false,
 ): Promise<void> {
 	if (allowEquivalentCodexContent || snapshot.codexLogicalContent) {
+		const handleStats = await handle.stat();
 		if (
-			(await handle.stat()).size < snapshot.endByteOffset ||
+			handleStats.size < snapshot.endByteOffset ||
 			(await hashTranscriptFilePrefix(handle, snapshot.endByteOffset)) !== snapshot.prefixSha256
 		)
 			throw new NativeTranscriptSnapshotInvalidError();
+		// 未压缩普通 .jsonl：若哈希前后路径仍指向同一物理 inode 且未发生任何写入（dev/ino/birthtime/mtime/ctime/size 均未变），
+		// 直接复用刚完成的哈希结论，避免对同一个未压缩大文件重开再做第二遍全量 SHA-256。
+		// 哈希期间若发生任何写入（含同长原位改写，POSIX ctimeMs 无法被普通进程 utimes 伪造）、路径切换为 .jsonl.zst 或 inode 变化，
+		// 一律回退到 openCodexTranscriptReadSource 复核最新逻辑内容。
+		const isUncompressedPlainHandle = !handle.hashPrefix && !handle.nativePath?.endsWith(".jsonl.zst");
+		if (isUncompressedPlainHandle && handleStats.isFile() && handleStats.ino !== 0) {
+			try {
+				const pathStats = await stat(path);
+				if (
+					pathStats.isFile() &&
+					pathStats.dev === handleStats.dev &&
+					pathStats.ino === handleStats.ino &&
+					pathStats.birthtimeMs === handleStats.birthtimeMs &&
+					pathStats.mtimeMs === handleStats.mtimeMs &&
+					pathStats.ctimeMs === handleStats.ctimeMs &&
+					pathStats.size === handleStats.size &&
+					pathStats.size >= snapshot.endByteOffset
+				) {
+					return;
+				}
+			} catch {
+				// 路径可能已切换为 .jsonl.zst 或被替换，回退至逻辑内容核验。
+			}
+		}
 		const current = await openCodexTranscriptReadSource(path, undefined, "history_pagination");
 		try {
 			if (
