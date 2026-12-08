@@ -6,6 +6,7 @@ import {
 	selectLatestAntigravityNativePromptCacheReference,
 } from "./agent-conversation-activity-observation";
 import { mergeWorkPhaseGoalConversationOwnership } from "./agent-current-work-phase-goal";
+import { resolveTaskCardMainSessionNativeConversationDivergence } from "./peer-task-claim-contract";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
 export { resolveAgentCurrentWorkPhaseGoalForDisplay } from "./agent-current-work-phase-goal";
@@ -790,6 +791,8 @@ export function isTaskCardMainSessionNeverSuccessfullyLaunched(
 	card: Pick<RuntimeBoardCard, "mostRecentlyLaunchedAgentSessionAgentId" | "taskPeerInstanceOwnershipTransfer">,
 	mainSessionSummary: RuntimeTaskSessionSummary | null | undefined,
 ): boolean {
+	// 主会话原生对话存在未解决的分叉时，绝不允许当作“从未启动过”用 Initial Prompt 全新开局。
+	if (resolveTaskCardMainSessionNativeConversationDivergence(card)) return false;
 	if (mainSessionSummary && hasAgentSessionSummaryPriorConversationEvidence(mainSessionSummary)) return false;
 	return (
 		card.mostRecentlyLaunchedAgentSessionAgentId == null ||

@@ -25,7 +25,8 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
 import { createGitProcessEnv } from "../core/git-process-env";
-import { type RunGitOptions, runGit } from "./git-utils";
+import { evaluateMigrationCoverageExclusion } from "../peer-kanban-instance-access/migration-coverage-exclusion-policy";
+import { filterLocalExistingGitCommitOids, type RunGitOptions, runGit } from "./git-utils";
 
 export type GitObjectFormat = "sha1" | "sha256";
 
@@ -52,6 +53,8 @@ export type GitWorkingStateTransferBlockerCode =
 	| "skip_worktree_or_assume_unchanged_entries"
 	| "sparse_checkout_enabled"
 	| "shallow_repository"
+	// 工作树中存在命中负向排除策略的未跟踪/新增暂存文件（凭据私钥、宿主瞬态锁、或未忽略的依赖/构建目录）。
+	| "excluded_sensitive_or_transient_path"
 	// 相对 HEAD 有变化的文件原始大小超限：与接收方有没有历史无关。
 	| "transfer_size_exceeds_limit"
 	// 按接收方已有的提交估算的传输体量超限：接收方还没有仓库（要克隆）时按完整历史算，克隆后会变小。
@@ -808,6 +811,54 @@ export async function inspectGitWorkingStateTransferReadiness(input: {
 			"列出已暂存的变化",
 		),
 	);
+	const stagedAddedPaths = splitNulTerminatedRecords(
+		await requireStreamedGitStdout(
+			topLevelPath,
+			[
+				"diff-index",
+				"-z",
+				"--cached",
+				"--name-only",
+				"--diff-filter=A",
+				"--no-renames",
+				"--end-of-options",
+				headCommit,
+			],
+			"列出新增暂存文件",
+		),
+	);
+	// 接入统一覆盖排除策略：
+	// - 未跟踪文件与新增暂存文件：阻断凭据私钥、宿主运行时瞬态锁与未忽略的依赖/构建目录进入 git bundle；
+	// - 已跟踪的修改/暂存文件：同样阻断凭据私钥与宿主运行时瞬态锁（不阻断仓库刻意跟踪的构建产物目录）。
+	const excludedPolicyPaths: string[] = [];
+	const seenExcludedPolicyPaths = new Set<string>();
+	const checkExcludedPolicy = (candidatePath: string, excludeRebuildableDependencies: boolean) => {
+		if (seenExcludedPolicyPaths.has(candidatePath)) return;
+		const decision = evaluateMigrationCoverageExclusion(candidatePath, { excludeRebuildableDependencies });
+		if (decision.excluded) {
+			seenExcludedPolicyPaths.add(candidatePath);
+			excludedPolicyPaths.push(candidatePath);
+		}
+	};
+	for (const candidatePath of untrackedFilePaths) {
+		checkExcludedPolicy(candidatePath, true);
+	}
+	for (const candidatePath of stagedAddedPaths) {
+		checkExcludedPolicy(candidatePath, true);
+	}
+	for (const candidatePath of modifiedTrackedPaths) {
+		checkExcludedPolicy(candidatePath, false);
+	}
+	for (const candidatePath of stagedPaths) {
+		checkExcludedPolicy(candidatePath, false);
+	}
+	if (excludedPolicyPaths.length > 0) {
+		blockers.push({
+			code: "excluded_sensitive_or_transient_path",
+			detail: `工作树包含命中负向排除策略的变更文件（凭据、瞬态锁或未忽略的新增构建/依赖目录；${describePathCount(excludedPolicyPaths)}），请移出工作树或撤销敏感改动后再迁移。`,
+			paths: limitPaths(excludedPolicyPaths),
+		});
+	}
 	const candidateSizes = await measureFileSizes(topLevelPath, [
 		...new Set([...untrackedFilePaths, ...modifiedTrackedPaths, ...stagedPaths]),
 	]);
@@ -825,7 +876,12 @@ export async function inspectGitWorkingStateTransferReadiness(input: {
 		});
 	}
 
-	if (unmergedPaths.length === 0 && nestedRepositoryPaths.length === 0 && !rawCandidatesExceedLimit) {
+	if (
+		unmergedPaths.length === 0 &&
+		nestedRepositoryPaths.length === 0 &&
+		excludedPolicyPaths.length === 0 &&
+		!rawCandidatesExceedLimit
+	) {
 		await withTemporaryDirectory(async (temporaryDirectoryPath) => {
 			const trees = await computeTreesAtLocation(location, temporaryDirectoryPath);
 
@@ -1040,7 +1096,9 @@ async function retainFrozenWorktreeIndex(
 }
 
 async function isAncestorOrSameCommit(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
-	const result = await runGit(cwd, ["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant]);
+	const result = await runGit(cwd, ["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant], {
+		env: createGitProcessEnv({ GIT_NO_LAZY_FETCH: "1" }),
+	});
 	if (result.ok) {
 		return true;
 	}
@@ -1064,14 +1122,14 @@ async function resolveBundleExclusionCommits(
 		0,
 		MAXIMUM_PREREQUISITE_HAVE_COMMITS,
 	);
+	const localCommitHaves = await filterLocalExistingGitCommitOids(cwd, haves);
+	const noLazyFetchEnv = createGitProcessEnv({ GIT_NO_LAZY_FETCH: "1" });
 	const pending: string[] = [];
-	for (const have of haves) {
-		const objectType = await runGit(cwd, ["cat-file", "-t", "--end-of-options", have]);
-		if (!objectType.ok || objectType.stdout !== "commit") {
-			continue;
-		}
+	for (const have of localCommitHaves) {
 		for (const tip of tipCommits) {
-			const mergeBases = await runGit(cwd, ["merge-base", "--all", "--end-of-options", tip, have]);
+			const mergeBases = await runGit(cwd, ["merge-base", "--all", "--end-of-options", tip, have], {
+				env: noLazyFetchEnv,
+			});
 			if (mergeBases.ok) {
 				pending.push(...mergeBases.stdout.split("\n").filter(isGitObjectId));
 			}

@@ -9,6 +9,7 @@
 
 import { rm } from "node:fs/promises";
 import { z } from "zod";
+import type { PeerTaskPortableArchiveCompressionEncoding } from "../../core/peer-task-claim-protocol-contract";
 import {
 	extractPortableFileSetArchive,
 	type PortableFileSetArchiveSourceFile,
@@ -93,6 +94,8 @@ export async function exportPeerTaskSideStoreArchive(input: {
 	transfer: PeerTaskSideStoreTransfer;
 	context: PeerTaskSideStoreExportContext;
 	outputPath: string;
+	archiveFormatVersion?: 1 | 2;
+	compressionEncoding?: PeerTaskPortableArchiveCompressionEncoding;
 }): Promise<{ byteLength: number } | null> {
 	const exported = await input.transfer.exportSnapshot(input.context);
 	if (!exported) return null;
@@ -104,6 +107,8 @@ export async function exportPeerTaskSideStoreArchive(input: {
 			storeMetadata: exported.storeMetadata,
 		} satisfies z.infer<typeof peerTaskSideStoreArchiveMetadataSchema>,
 		files: exported.files,
+		archiveFormatVersion: input.archiveFormatVersion,
+		compressionEncoding: input.compressionEncoding,
 	});
 	return { byteLength };
 }

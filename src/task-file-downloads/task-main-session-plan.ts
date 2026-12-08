@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readTranscriptRecord } from "../agent-session-history/bounded-agent-transcript-reader";
 import type {
 	RuntimeTaskChatMessage,
@@ -71,6 +71,91 @@ export function taskPlanCandidateId(sessionId: string, version: CompleteTaskPlan
 	return createHash("sha256")
 		.update(JSON.stringify([sessionId, version, path]))
 		.digest("hex");
+}
+
+function normalizePosixSlashesForPrefixMatch(rawPath: string): string {
+	return rawPath.replaceAll("\\", "/").replace(/\/+$/u, "");
+}
+
+function extractRelativePathInsideClaudePlans(rawPath: string, localClaudePlansDirectoryPath?: string): string | null {
+	const normalizedSource = normalizePosixSlashesForPrefixMatch(rawPath);
+	if (localClaudePlansDirectoryPath) {
+		const normalizedLocalPlansRoot = normalizePosixSlashesForPrefixMatch(localClaudePlansDirectoryPath);
+		if (normalizedLocalPlansRoot && normalizedSource.startsWith(`${normalizedLocalPlansRoot}/`)) {
+			const rel = normalizedSource.slice(normalizedLocalPlansRoot.length + 1);
+			if (rel && !rel.includes("\0") && !rel.split("/").includes("..")) {
+				return rel;
+			}
+		}
+	}
+	const claudeDotMatch = /(?:^|\/)\.claude\/plans\/((?:[^/]+\/)*[^/]+\.md)$/u.exec(normalizedSource);
+	if (claudeDotMatch?.[1] && !claudeDotMatch[1].split("/").includes("..")) {
+		return claudeDotMatch[1];
+	}
+	const customClaudeDirMatch = /(?:^|\/)[^/]*claude[^/]*\/plans\/((?:[^/]+\/)*[^/]+\.md)$/iu.exec(normalizedSource);
+	if (customClaudeDirMatch?.[1] && !customClaudeDirMatch[1].split("/").includes("..")) {
+		return customClaudeDirMatch[1];
+	}
+	return null;
+}
+
+export function isClaudePlansPathReference(rawPath: string, localClaudePlansDirectoryPath?: string): boolean {
+	return extractRelativePathInsideClaudePlans(rawPath, localClaudePlansDirectoryPath) !== null;
+}
+
+/**
+ * 跨机路径重映射：当迁移后的转录仍引用来源机的工作树路径（含换号后的旧 taskId 目录）
+ * 或来源机的 `~/.claude/plans/<...>.md`（含自定义 `CLAUDE_CONFIG_DIR`）时，生成按优先级排列的本机候选路径。
+ */
+export function resolveCrossInstancePlanSourcePathCandidates(input: {
+	sourceReference: string;
+	localWorkspacePath: string;
+	recordedOtherInstanceWorkspacePaths?: readonly string[];
+	localClaudePlansDirectoryPath: string;
+}): string[] {
+	const candidates: string[] = [input.sourceReference];
+	const normalizedSource = normalizePosixSlashesForPrefixMatch(input.sourceReference);
+	let matchedWorktreePrefix = false;
+	for (const recordedPath of input.recordedOtherInstanceWorkspacePaths ?? []) {
+		const normalizedPrefix = normalizePosixSlashesForPrefixMatch(recordedPath);
+		if (!normalizedPrefix) continue;
+		if (normalizedSource.startsWith(`${normalizedPrefix}/`)) {
+			const relativeSuffix = normalizedSource.slice(normalizedPrefix.length + 1);
+			if (relativeSuffix && !relativeSuffix.includes("\0") && !relativeSuffix.split("/").includes("..")) {
+				const remapped = resolve(input.localWorkspacePath, ...relativeSuffix.split("/"));
+				const fromLocalWorkspace = relative(input.localWorkspacePath, remapped);
+				if (
+					fromLocalWorkspace !== "" &&
+					fromLocalWorkspace !== ".." &&
+					!fromLocalWorkspace.startsWith(`..${sep}`) &&
+					!isAbsolute(fromLocalWorkspace)
+				) {
+					matchedWorktreePrefix = true;
+					candidates.push(remapped);
+				}
+			}
+		}
+	}
+	const claudePlansRelative = extractRelativePathInsideClaudePlans(
+		normalizedSource,
+		input.localClaudePlansDirectoryPath,
+	);
+	if (claudePlansRelative) {
+		candidates.push(join(input.localClaudePlansDirectoryPath, ...claudePlansRelative.split("/")));
+	} else if (!matchedWorktreePrefix) {
+		// 兼容完全不包含 "claude" 字样的自定义 CLAUDE_CONFIG_DIR（如 /tmp/cfg-1/plans/my-plan.md）：
+		// 只要路径不在当前工作树内且符合 `.../plans/<file>.md`，同样尝试重映射到本机 plans 目录。
+		const normalizedLocalWorkspace = normalizePosixSlashesForPrefixMatch(input.localWorkspacePath);
+		const insideLocalWorkspace =
+			normalizedLocalWorkspace.length > 0 && normalizedSource.startsWith(`${normalizedLocalWorkspace}/`);
+		if (!insideLocalWorkspace) {
+			const genericPlansMatch = /\/plans\/([^/]+\.md)$/u.exec(normalizedSource);
+			if (genericPlansMatch?.[1] && !genericPlansMatch[1].includes("..")) {
+				candidates.push(join(input.localClaudePlansDirectoryPath, genericPlansMatch[1]));
+			}
+		}
+	}
+	return [...new Set(candidates)];
 }
 
 export async function readLatestTaskMainSessionPlan(input: {

@@ -741,4 +741,81 @@ describe("git working state transfer", { timeout: 60_000 }, () => {
 			"1 条",
 		);
 	});
+
+	it("partial clone / promisor 配置下打包排除提交只走本地批量探测，不触发远端 lazy fetch", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const { source, worktreePath, baseCommit } = createSourceTaskWorktreeWithMixedWorkingState(fixture);
+		const capture = await captureGitWorkingStateForTransfer({
+			worktreePath,
+			refNamespace: SOURCE_REF_NAMESPACE,
+			commitTimestampEpochSeconds: FIXED_TRANSFER_TIMESTAMP_SECONDS,
+		});
+		const brokenPromisorPath = join(source.repositoryPath, "..", "broken-promisor-dir");
+		mkdirSync(brokenPromisorPath, { recursive: true });
+		source.runGit(["config", "extensions.partialClone", "origin"]);
+		source.runGit(["remote", "add", "origin", brokenPromisorPath]);
+		source.runGit(["config", "remote.origin.promisor", "true"]);
+		source.runGit(["config", "remote.origin.partialclonefilter", "blob:none"]);
+
+		const created = await createGitBundleForWorkingStateTransfer({
+			repoPath: source.repositoryPath,
+			refNames: [capture.refNames.head, capture.refNames.index, capture.refNames.worktree],
+			prerequisiteHaveCommits: ["0".repeat(40), "a".repeat(40), baseCommit],
+			bundlePath: createBundlePath(fixture, "partial-clone-haves.bundle"),
+		});
+		expect(created.prerequisiteCommits).toEqual([baseCommit]);
+	});
+
+	it("F7：工作树交接预检接入统一排除策略，阻断未跟踪/新增暂存凭据与未忽略构建依赖目录，同时放行 Cargo.lock 等正当依赖锁文件", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const { repository } = createSingleRepositoryWithBaseCommit(fixture);
+		const root = repository.repositoryPath;
+
+		// 正常源码依赖锁文件（如 Cargo.lock / yarn.lock）不能被 .lock 瞬态规则误杀
+		writeFileSync(join(root, "Cargo.lock"), "# cargo lockfile\n");
+		writeFileSync(join(root, "yarn.lock"), "# yarn lockfile\n");
+		expect((await inspectBlockerCodes(root)).codes).toEqual([]);
+
+		// 未跟踪的凭据（auth.json）与未忽略的 node_modules 必须阻断且不进临时对象库
+		writeFileSync(join(root, "auth.json"), '{"token":"secret"}\n');
+		mkdirSync(join(root, "node_modules", "pkg"), { recursive: true });
+		writeFileSync(join(root, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+		const blockedUntracked = await inspectBlockerCodes(root);
+		expect(blockedUntracked.codes).toContain("excluded_sensitive_or_transient_path");
+		const blockerPaths =
+			blockedUntracked.readiness.blockers.find((b) => b.code === "excluded_sensitive_or_transient_path")?.paths ??
+			[];
+		expect(blockerPaths).toContain("auth.json");
+		expect(blockerPaths).toContain("node_modules/pkg/index.js");
+
+		// 新增暂存的私钥文件与新增暂存的 node_modules 同样必须阻断（FR1）
+		rmSync(join(root, "auth.json"));
+		rmSync(join(root, "node_modules"), { recursive: true, force: true });
+		writeFileSync(join(root, "deploy.pem"), "-----BEGIN PRIVATE KEY-----\n");
+		mkdirSync(join(root, "node_modules", "staged-pkg"), { recursive: true });
+		writeFileSync(join(root, "node_modules", "staged-pkg", "index.js"), "module.exports = 2;\n");
+		repository.runGit(["add", "deploy.pem", "node_modules/staged-pkg/index.js"]);
+		const blockedStaged = await inspectBlockerCodes(root);
+		expect(blockedStaged.codes).toContain("excluded_sensitive_or_transient_path");
+		const stagedBlockerPaths =
+			blockedStaged.readiness.blockers.find((b) => b.code === "excluded_sensitive_or_transient_path")?.paths ?? [];
+		expect(stagedBlockerPaths).toContain("deploy.pem");
+		expect(stagedBlockerPaths).toContain("node_modules/staged-pkg/index.js");
+
+		// 已跟踪的凭据文件（如历史已提交的 auth.json）发生工作区修改时，也必须被负向排除策略阻断（FR1）
+		repository.runGit(["reset", "--", "deploy.pem", "node_modules/staged-pkg/index.js"]);
+		rmSync(join(root, "deploy.pem"));
+		rmSync(join(root, "node_modules"), { recursive: true, force: true });
+		writeFileSync(join(root, "auth.json"), '{"placeholder":true}\n');
+		repository.runGit(["add", "auth.json"]);
+		repository.runGit(["commit", "-m", "track placeholder auth.json"]);
+		expect((await inspectBlockerCodes(root)).codes).toEqual([]);
+		writeFileSync(join(root, "auth.json"), '{"token":"live-secret"}\n');
+		const blockedModifiedTracked = await inspectBlockerCodes(root);
+		expect(blockedModifiedTracked.codes).toContain("excluded_sensitive_or_transient_path");
+		expect(
+			blockedModifiedTracked.readiness.blockers.find((b) => b.code === "excluded_sensitive_or_transient_path")
+				?.paths,
+		).toContain("auth.json");
+	});
 });
