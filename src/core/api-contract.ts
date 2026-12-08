@@ -5065,6 +5065,7 @@ export const runtimeTaskSessionStartResponseSchema = z.object({
 	summary: runtimeTaskSessionSummarySchema.nullable(),
 	error: z.string().optional(),
 	agentProcessConfirmedNotSpawned: z.boolean().optional(),
+	nonRetryableLaunchPreparationFailure: z.boolean().optional(),
 	taskSessionStartRejectionReason: runtimeTaskSessionStartRejectionReasonSchema.optional(),
 });
 export type RuntimeTaskSessionStartResponse = z.infer<typeof runtimeTaskSessionStartResponseSchema>;

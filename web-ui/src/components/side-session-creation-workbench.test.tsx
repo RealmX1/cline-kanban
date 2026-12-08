@@ -17,6 +17,7 @@ import {
 	closeSideSessionCreationWorkbench,
 	openSideSessionCreationWorkbench,
 	readActiveSideSessionCreationDraft,
+	refreshSideSessionCreationWorkbenchContext,
 	type SideSessionCreationWorkbenchTarget,
 } from "@/state/side-session-creation-workbench-store";
 import { LocalStorageKey } from "@/storage/local-storage-store";
@@ -529,5 +530,276 @@ describe("共享侧会话创建工作台", () => {
 		await act(async () => closeSideSessionCreationWorkbench());
 		await open({ ...value, task: { ...value.task, createdAt: 2 } });
 		expect(document.querySelector("textarea")?.value).toBe("");
+	});
+	it("Antigravity 与冷态主会话（startedAt 为 null 但有原生 ID）新建 Peer 默认复刻当前主会话", async () => {
+		const agyUuid = "4a5195bb-824b-49ab-bd9b-bb67d0429d72";
+		const agyBase = target("antigravity");
+		const agyColdTarget: SideSessionCreationWorkbenchTarget = {
+			...agyBase,
+			mainSessionSummary: {
+				...agyBase.mainSessionSummary,
+				startedAt: null,
+				pid: null,
+				liveness: "exited",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: agyUuid,
+					transcriptPath: null,
+					observedAt: 1,
+				},
+			},
+			taskSessions: {
+				abcde: {
+					...agyBase.mainSessionSummary,
+					startedAt: null,
+					pid: null,
+					liveness: "exited",
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "antigravity",
+						nativeSessionId: agyUuid,
+						transcriptPath: null,
+						observedAt: 1,
+					},
+				},
+			},
+		};
+		await open(agyColdTarget);
+		expect(document.body.textContent).toContain("复刻当前主会话");
+		await click("创建会话");
+		const submitted = vi
+			.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation)
+			.mock.calls.at(-1)?.[1];
+		expect(submitted?.agentId).toBe("antigravity");
+		expect(submitted?.contextSource).toBe("current_main");
+		expect(submitted?.contextSourceTaskConversationSessionId).toBe("abcde");
+	});
+	it("主会话交接切主后提交与预览同步当前主会话 ID，选择全新上下文时清除来源 ID", async () => {
+		const previewSpy = vi
+			.spyOn(creationQueries, "previewTaskConversationSessionCreation")
+			.mockResolvedValue({ ok: true, resolvedSettings: null });
+		const first = target("antigravity");
+		const firstUuid = "11111111-2222-4333-8444-555555555555";
+		const handoverUuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+		const initialTarget: SideSessionCreationWorkbenchTarget = {
+			...first,
+			mainSessionSummary: {
+				...first.mainSessionSummary,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: firstUuid,
+					transcriptPath: null,
+					observedAt: 1,
+				},
+			},
+		};
+		initialTarget.taskSessions = { abcde: initialTarget.mainSessionSummary };
+		await act(async () => {
+			openSideSessionCreationWorkbench(initialTarget);
+			root.render(
+				<TooltipProvider>
+					<NonModalFloatingFormWindowHostProvider>
+						<SideSessionCreationWorkbench />
+					</NonModalFloatingFormWindowHostProvider>
+				</TooltipProvider>,
+			);
+		});
+
+		const nextMain: RuntimeTaskSessionSummary = {
+			...initialTarget.mainSessionSummary,
+			taskId: "task-conversation-session-handover-main",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: handoverUuid,
+				transcriptPath: null,
+				observedAt: 2,
+			},
+		};
+		await act(async () => {
+			openSideSessionCreationWorkbench({
+				...initialTarget,
+				mainSessionSummary: nextMain,
+				taskSessions: {
+					abcde: initialTarget.mainSessionSummary,
+					[nextMain.taskId]: nextMain,
+				},
+			});
+		});
+
+		await click("预览启动设置");
+		expect(previewSpy.mock.calls.at(-1)?.[1]).toMatchObject({
+			contextSource: "current_main",
+			contextSourceTaskConversationSessionId: "task-conversation-session-handover-main",
+		});
+
+		await click("创建会话");
+		expect(
+			vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mock.calls.at(-1)?.[1],
+		).toMatchObject({
+			contextSource: "current_main",
+			contextSourceTaskConversationSessionId: "task-conversation-session-handover-main",
+		});
+
+		// 展开「更多设置」并切换为「全新上下文」后，提交和预览不再携带旧的 contextSourceTaskConversationSessionId
+		const expandMoreSettings = Array.from(document.body.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("会话上下文"),
+		);
+		if (!expandMoreSettings) throw new Error("缺少会话上下文折叠项");
+		await act(async () => expandMoreSettings.click());
+		const contextSelect = Array.from(document.body.querySelectorAll<HTMLSelectElement>("select")).find((select) =>
+			Array.from(select.options).some((option) => option.value === "fresh"),
+		);
+		if (!contextSelect) throw new Error("缺少上下文选择器");
+		await act(async () => {
+			contextSelect.value = "fresh";
+			contextSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+
+		await click("预览启动设置");
+		expect(previewSpy.mock.calls.at(-1)?.[1]?.contextSource).toBe("fresh");
+		expect(previewSpy.mock.calls.at(-1)?.[1]?.contextSourceTaskConversationSessionId).toBeUndefined();
+
+		await click("创建会话");
+		const freshSubmitted = vi
+			.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation)
+			.mock.calls.at(-1)?.[1];
+		expect(freshSubmitted?.contextSource).toBe("fresh");
+		expect(freshSubmitted?.contextSourceTaskConversationSessionId).toBeUndefined();
+	});
+	it("跨 Agent 交接经 refreshSideSessionCreationWorkbenchContext 刷新后，未改过 Agent 的草稿跟随新主 Agent 保持默认复刻", async () => {
+		const previewSpy = vi
+			.spyOn(creationQueries, "previewTaskConversationSessionCreation")
+			.mockResolvedValue({ ok: true, resolvedSettings: null });
+		const codexTarget = target("codex");
+		await act(async () => {
+			openSideSessionCreationWorkbench(codexTarget);
+			root.render(
+				<TooltipProvider>
+					<NonModalFloatingFormWindowHostProvider>
+						<SideSessionCreationWorkbench />
+					</NonModalFloatingFormWindowHostProvider>
+				</TooltipProvider>,
+			);
+		});
+
+		const agyUuid = "4a5195bb-824b-49ab-bd9b-bb67d0429d72";
+		// 先为默认 Codex 选中一个显式模型，验证跨 Agent 交接后不会把旧 Agent 的模型覆盖发给新主 Agent
+		const modelSelect = Array.from(document.body.querySelectorAll<HTMLSelectElement>("select")).find((select) =>
+			Array.from(select.options).some((option) => option.value === "explicit-model"),
+		);
+		if (modelSelect) {
+			await act(async () => {
+				modelSelect.value = "explicit-model";
+				modelSelect.dispatchEvent(new Event("change", { bubbles: true }));
+			});
+		}
+		const agyMain: RuntimeTaskSessionSummary = {
+			...codexTarget.mainSessionSummary,
+			taskId: "task-conversation-session-agy-main",
+			agentId: "antigravity",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: agyUuid,
+				transcriptPath: null,
+				observedAt: 2,
+			},
+		};
+		await act(async () => {
+			refreshSideSessionCreationWorkbenchContext({
+				workspaceId: codexTarget.workspaceId,
+				task: codexTarget.task,
+				mainSessionSummary: agyMain,
+				taskSessions: {
+					abcde: codexTarget.mainSessionSummary,
+					[agyMain.taskId]: agyMain,
+				},
+				agentId: "antigravity",
+			});
+		});
+
+		expect(document.body.textContent).toContain("复刻当前主会话");
+		await click("预览启动设置");
+		expect(previewSpy.mock.calls.at(-1)?.[1]).toMatchObject({
+			agentId: "antigravity",
+			contextSource: "current_main",
+			contextSourceTaskConversationSessionId: "task-conversation-session-agy-main",
+		});
+		expect(previewSpy.mock.calls.at(-1)?.[1]?.terminalAgentModelOverrideSettings).toBeUndefined();
+		await click("创建会话");
+		expect(
+			vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mock.calls.at(-1)?.[1],
+		).toMatchObject({
+			agentId: "antigravity",
+			contextSource: "current_main",
+			contextSourceTaskConversationSessionId: "task-conversation-session-agy-main",
+		});
+		expect(
+			vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mock.calls.at(-1)?.[1]
+				?.terminalAgentModelOverrideSettings,
+		).toBeUndefined();
+	});
+	it("旧版 agy 复刻返回 failed 后释放表单，允许切换为全新上下文并以新幂等键重提", async () => {
+		const agyBase = target("antigravity");
+		const agyUuid = "4a5195bb-824b-49ab-bd9b-bb67d0429d72";
+		const agyTarget: SideSessionCreationWorkbenchTarget = {
+			...agyBase,
+			mainSessionSummary: {
+				...agyBase.mainSessionSummary,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: agyUuid,
+					transcriptPath: null,
+					observedAt: 1,
+				},
+			},
+		};
+		agyTarget.taskSessions = { abcde: agyTarget.mainSessionSummary };
+		vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mockResolvedValueOnce({
+			ok: true,
+			creation: {
+				requestId: "req-old-agy",
+				taskId: "abcde",
+				taskIncarnationCreatedAt: 1,
+				taskConversationSessionId: "session-old-agy",
+				creatorTaskConversationSessionId: "abcde",
+				contextSourceTaskConversationSessionId: "abcde",
+				createdAt: 1,
+				status: "failed",
+				notice:
+					"当前安装的 Antigravity (agy) 不支持原生 ACP session/fork，无法复刻会话。请升级 agy 或改用全新上下文。",
+				unchangedEvidenceProbeCount: 0,
+				nextEvidenceProbeAt: null,
+			},
+			summary: null,
+		});
+		await open(agyTarget);
+		await text("低版本回退测试");
+		await click("创建会话");
+		expect(document.querySelector("fieldset")?.disabled).toBe(false);
+		expect(document.body.textContent).toContain("不支持原生 ACP session/fork");
+		const firstAttempt = vi
+			.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation)
+			.mock.calls.at(-1)?.[1];
+
+		const expandMoreSettings = Array.from(document.body.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("会话上下文"),
+		);
+		if (!expandMoreSettings) throw new Error("缺少会话上下文折叠项");
+		await act(async () => expandMoreSettings.click());
+		const contextSelect = Array.from(document.body.querySelectorAll<HTMLSelectElement>("select")).find((select) =>
+			Array.from(select.options).some((option) => option.value === "fresh"),
+		);
+		if (!contextSelect) throw new Error("缺少上下文选择器");
+		await act(async () => {
+			contextSelect.value = "fresh";
+			contextSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await click("创建会话");
+		const secondAttempt = vi
+			.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation)
+			.mock.calls.at(-1)?.[1];
+		expect(secondAttempt?.contextSource).toBe("fresh");
+		expect(secondAttempt?.contextSourceTaskConversationSessionId).toBeUndefined();
+		expect(secondAttempt?.initialMessage).toBe("低版本回退测试");
+		expect(secondAttempt?.idempotencyKey).not.toBe(firstAttempt?.idempotencyKey);
 	});
 });
