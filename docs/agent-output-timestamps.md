@@ -10,10 +10,10 @@
 
 | 字段 | 含义 | 消费者 |
 | --- | --- | --- |
-| `lastEffectiveAgentConversationActivityObservation` | 最后一次有效活动及其证据 | Progress、默认活动排序、近期活动、持续自动流转 |
-| `lastAgentConversationUserHandoffObservation` | 最后一次真正结束、中断或可信待答 | 交棒药丸、需要新交棒的投递触发 |
+| `lastEffectiveAgentConversationActivityObservation` | 单条会话最后一次有效活动及其证据 | 单会话独立时间（Sessions 面板、卡片 Tooltip）；跨归属会话综合后用于卡片综合推进药丸、Viewing System 排序/时间窗、CLI 跨项目查询与 Spotlight；主会话自身值继续用于持续自动流转 |
+| `lastAgentConversationUserHandoffObservation` | 单条会话最后一次真正结束、中断或可信待答 | 卡片 Tooltip / Sessions 面板详情、Sessions 未读回答蓝点、需要新交棒的队列投递与重启确认、AI 通知过时判定、防迟到输入/解除搁置重放（不再作为卡片默认常驻药丸） |
 | `currentAgentProcessUserTurnIdleRetentionStarted` | 当前进程开始用户回合待命的边沿 | 普通待命回收（默认60分钟，可全局调整）、资源诊断 |
-| `lastAgentConversationPromptCacheReferenceObservation` | 请求或压缩的缓存参考证据 | Cache warm 估算 |
+| `lastAgentConversationPromptCacheReferenceObservation` | 请求或压缩的缓存参考证据 | Cache warm 估算（仅主会话） |
 
 活动种类包括已接受输入、Agent 输出、工具、上下文压缩、真实回合边界及请求；带发生时间、证据来源，可附原生消息身份。合并单调，迟到 Agent 转录不能回拉更晚的可信输入或压缩。明确的旧 TUI 猜测才可纠偏。
 
@@ -53,9 +53,9 @@
 
 ## 历史与生命周期
 
-新进程就绪可以刷新本代待命起点，不能制造历史交棒。接管同一活进程保留原待命起点。Agent 继续清待命、保留历史；Agent 回合及 park 时交棒药丸隐藏。普通待命默认60分钟，最新全局设置按原锚点更新期限；park 独立期限及 incarnation＋turnSequence 旧定时器保护继续保留。设置与恢复测量见 [会话待命回收时间与恢复耗时](agent-session-user-turn-idle-process-retention-and-resume-latency.md)。
+新进程就绪可以刷新本代待命起点，不能制造历史交棒。接管同一活进程保留原待命起点。Agent 继续清待命、保留历史。普通待命默认60分钟，最新全局设置按原锚点更新期限；park 独立期限及 incarnation＋turnSequence 旧定时器保护继续保留。设置与恢复测量见 [会话待命回收时间与恢复耗时](agent-session-user-turn-idle-process-retention-and-resume-latency.md)。
 
-当前主身份统一解析 `mainTaskConversationSessionId ?? card.id`。主药丸、Direct 和默认活动排序只取主对话；hover 分列协作、By the way、前主的时间与来源。内部 subagent 不直接刷新主活动，主对话收到结果后才推进。
+每条具体会话（`main` / `task_collaborator` / `by_the_way` / `former_main`）各自独立记录活动与交棒时间，不得跨会话互写污染，并在 Sessions 面板与卡片 Tooltip 中各自独立展示。任务级的推进时间展示（卡片综合推进药丸）、Viewing System 排序（`Conversation progress` 与 `Recently touched`）及时间窗取景、CLI `task list --all-projects` 与 Spotlight 搜索统一经 `resolveAggregatedTaskConversationActivityObservation` 综合归属该任务卡的全部对话会话；创建时间始终只读 `card.createdAt`，不参与跨会话综合。Cache warm、Running、自动流转、Auto-Review、通知、Checkpoint、呼吸点与空闲回收仍严格按主会话/单会话独立判定。内部 subagent 不直接刷新主活动，主对话收到结果后才推进。
 
 缓存使用专用投影与既有 measured TTL/进程作用域/手动压缩政策；请求代理标估计。Stop、恢复及普通活动不补满 TTL。Cursor 无原生请求遥测时，内容分类只写明确标为估计的缓存参考。通知版本取回合与真实交棒，压缩不单独取消有效通知。
 
@@ -65,6 +65,6 @@
 
 兼容读旧 Progress、请求参考、进程停止对象，只新写新字段。旧实质 TUI 戳不升级可信活动；旧 Stopped 无法证明真实交棒时隐藏。不用恢复或升级时间补 now。
 
-内存、磁盘轻量读取、主看板、Focus View 和跨项目卡片语义一致，无可靠时间显示未知。Created 放详情，主时间组只留交棒和推进。
+内存、磁盘轻量读取、主看板、Focus View、跨项目卡片与 Spotlight 语义一致，无可靠时间显示未知。卡片默认主时间组只留创建时间（`card.createdAt`）和跨会话综合推进时间，不再默认直接显示交棒药丸；各会话独立推进与交棒时间在卡片 Tooltip 与 Sessions 面板可见。
 
 测试覆盖 core reducer、回收边沿、定向原生 reader/observer、ACP 接受及回执、卡片与跨项目排序，使用受保护根测试入口和独立 Web UI 测试。真实部署后的 harness/hook/广播链按本任务 PDV 观察；源码验证不等于部署验证。

@@ -291,7 +291,6 @@ describe("TaskCardBody 的视觉密度", () => {
 			"directory",
 			"pinned-marker",
 			"progress-pill",
-			"stopped-pill",
 			"title",
 		]);
 		expect(compactItems).toEqual(standardItems);
@@ -303,7 +302,8 @@ describe("TaskCardBody 的视觉密度", () => {
 		expect(host.querySelector(".kb-board-card-surface")?.className).not.toContain("border-border-bright");
 		const metadataRow = host.querySelector("[data-task-card-compact-metadata-row]");
 		expect(metadataRow?.querySelector("[data-task-created-at-pill]")?.textContent).toBe("3d");
-		expect(metadataRow?.querySelector("[data-agent-response-generation-stopped-pill]")).not.toBeNull();
+		expect(metadataRow?.querySelector("[data-agent-response-generation-stopped-pill]")).toBeNull();
+		expect(metadataRow?.querySelector("[data-last-conversation-progress-pill]")).not.toBeNull();
 		expect(metadataRow?.querySelector("[data-task-pinboard-pinned-marker]")).not.toBeNull();
 		expect(metadataRow?.hasAttribute("data-task-directory")).toBe(true);
 		const cancelButton = [...host.querySelectorAll("button")].find((button) =>
