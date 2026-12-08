@@ -63,6 +63,7 @@ import {
 import { readCodexDraftStashOperationStatus } from "../terminal/codex-draft-stash-operation";
 import { exitCodexNativeConversationPlanMode } from "../terminal/codex-native-conversation-plan-mode-exit";
 import { readCreationAgentDefaultModel } from "../terminal/creation-agent-default-model";
+import { NonRetryableAgentSessionLaunchPreparationError } from "../terminal/non-retryable-agent-session-launch-preparation-error";
 import { PtyAgentProcessConfirmedNotSpawnedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
 // Coordinates the runtime-side TRPC handlers used by the browser.
 // This is the main backend entrypoint for sessions, settings, git, and
@@ -2403,14 +2404,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								terminalManager.getSummary(currentMainSessionId);
 							if (
 								!latestCard ||
-								(!taskConversationSessionMetadata?.contextSourceTaskConversationSessionId &&
+								((!taskConversationSessionMetadata?.contextSourceTaskConversationSessionId ||
+									taskConversationSessionMetadata.contextSourceSelectionAtCreation === "current_main") &&
 									resolveMainTaskConversationSessionId(latestCard) !== currentMainSessionId) ||
 								latestSummary?.agentId !== effectiveAgentId ||
 								latestSummary.agentNativeConversationSessionIdentity?.sourceAgentId !== effectiveAgentId ||
 								latestSummary?.agentNativeConversationSessionIdentity?.nativeSessionId !==
 									expectedSourceNativeSessionId
 							) {
-								throw new Error("主会话在创建期间已变化，请刷新后重新创建协作会话。");
+								throw new NonRetryableAgentSessionLaunchPreparationError(
+									"主会话在创建期间已变化，请刷新后重新创建协作会话。",
+								);
 							}
 						};
 					}
@@ -2830,6 +2834,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					error: message,
 					...(error instanceof PtyAgentProcessConfirmedNotSpawnedError
 						? { agentProcessConfirmedNotSpawned: true }
+						: {}),
+					...(error instanceof NonRetryableAgentSessionLaunchPreparationError
+						? { nonRetryableLaunchPreparationFailure: true }
 						: {}),
 				};
 			}

@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { Agent as HttpsAgent, type RequestOptions as HttpsRequestOptions, request as httpsRequest } from "node:https";
 import { connect as connectTcp, isIP, type Socket } from "node:net";
-import type { Duplex } from "node:stream";
+import { type Duplex, Readable } from "node:stream";
 import { connect as connectTls, type TLSSocket } from "node:tls";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 import type { ClientOptions as WebSocketClientOptions } from "ws";
@@ -310,6 +310,7 @@ function executePinnedHttpsFetch(
 	urlInput: string | URL | Request,
 	init: RequestInit | undefined,
 	expectedSha256Fingerprint: string,
+	options: { streamResponseBody?: boolean } = {},
 ): Promise<Response> {
 	return new Promise<Response>((resolve, reject) => {
 		const initialSignal = init?.signal ?? (urlInput instanceof Request ? urlInput.signal : undefined);
@@ -330,10 +331,11 @@ function executePinnedHttpsFetch(
 					headers["content-length"] = String(bodyBuffer.length);
 				}
 				let settled = false;
-				const settleResolve = (response: Response) => {
+				let activeResponseStream: Readable | null = null;
+				const settleResolve = (response: Response, keepAbortListenerForStream = false) => {
 					if (settled) return;
 					settled = true;
-					cleanupAbort();
+					if (!keepAbortListenerForStream) cleanupAbort();
 					resolve(response);
 				};
 				const settleReject = (error: unknown) => {
@@ -358,7 +360,7 @@ function executePinnedHttpsFetch(
 					const encodingHeader = (res.headers["content-encoding"] ?? "").toString().trim().toLowerCase();
 					const shouldDecompress =
 						encodingHeader === "gzip" || encodingHeader === "br" || encodingHeader === "deflate";
-					const decompressedStream =
+					const decompressedStream: Readable =
 						encodingHeader === "gzip"
 							? res.pipe(createGunzip())
 							: encodingHeader === "br"
@@ -366,6 +368,26 @@ function executePinnedHttpsFetch(
 								: encodingHeader === "deflate"
 									? res.pipe(createInflate())
 									: res;
+					const statusCode = res.statusCode ?? 502;
+					if (options.streamResponseBody) {
+						activeResponseStream = decompressedStream;
+						res.once("close", cleanupAbort);
+						decompressedStream.once("close", cleanupAbort);
+						decompressedStream.once("end", cleanupAbort);
+						const webBody =
+							statusCode === 204 || statusCode === 304
+								? null
+								: (Readable.toWeb(decompressedStream) as unknown as ReadableStream);
+						settleResolve(
+							new Response(webBody, {
+								status: statusCode,
+								statusText: res.statusMessage ?? "",
+								headers: toResponseHeaders(res.headers, shouldDecompress),
+							}),
+							true,
+						);
+						return;
+					}
 					const chunks: Buffer[] = [];
 					decompressedStream.on("data", (chunk: Buffer) => {
 						chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -373,7 +395,6 @@ function executePinnedHttpsFetch(
 					decompressedStream.once("error", settleReject);
 					res.once("error", settleReject);
 					decompressedStream.once("end", () => {
-						const statusCode = res.statusCode ?? 502;
 						const responseBody = statusCode === 204 || statusCode === 304 ? null : Buffer.concat(chunks);
 						settleResolve(
 							new Response(responseBody, {
@@ -388,6 +409,9 @@ function executePinnedHttpsFetch(
 				const onAbort = () => {
 					const reason =
 						signal?.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError");
+					if (activeResponseStream && !activeResponseStream.destroyed) {
+						activeResponseStream.destroy(reason);
+					}
 					req.destroy(reason);
 					settleReject(reason);
 				};
@@ -411,16 +435,18 @@ function executePinnedHttpsFetch(
 export function createPeerKanbanInstanceIngressFetch(input: {
 	tlsCertificateSha256Fingerprint?: string | null;
 	baseFetch?: typeof fetch;
+	streamResponseBody?: boolean;
 }): typeof fetch {
 	const pinnedFingerprint = input.tlsCertificateSha256Fingerprint ?? null;
 	const baseFetch = input.baseFetch ?? fetch;
+	const streamResponseBody = input.streamResponseBody === true;
 	return async (urlInput, init) => {
 		const url = urlInput instanceof URL ? urlInput : new URL(typeof urlInput === "string" ? urlInput : urlInput.url);
 		if (pinnedFingerprint) {
 			if (url.protocol !== "https:") {
 				throw new PeerKanbanInstanceInsecureDowngradeRejectedError();
 			}
-			return await executePinnedHttpsFetch(urlInput, init, pinnedFingerprint);
+			return await executePinnedHttpsFetch(urlInput, init, pinnedFingerprint, { streamResponseBody });
 		}
 		return await baseFetch(urlInput, init);
 	};

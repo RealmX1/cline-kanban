@@ -203,6 +203,7 @@ function createValidationFixture() {
 			startedAt?: string;
 			concludedAt?: string;
 			command?: typeof command;
+			extraEnvironment?: Record<string, string>;
 		} = {},
 	) {
 		const validationCommand = options.command ?? command;
@@ -229,7 +230,7 @@ function createValidationFixture() {
 		const scriptSha256 = Object.fromEntries(
 			validationCommand.argv
 				.slice(1)
-				.filter((argument) => /\.mjs$/u.test(argument))
+				.filter((argument) => /\.(?:py|sh|bash|js|mjs|cjs)$/u.test(argument))
 				.map((scriptPath) => [scriptPath, digest(readFileSync(scriptPath))]),
 		);
 		const commandFingerprint = digest(
@@ -269,7 +270,9 @@ function createValidationFixture() {
 			pythonVersion: currentPython.pythonVersion,
 			environment: options.wrongEnvironment
 				? { ...currentEnvironment.environment, SOURCE_CHECK_MODE: "historical-pass" }
-				: currentEnvironment.environment,
+				: options.extraEnvironment
+					? { ...currentEnvironment.environment, ...options.extraEnvironment }
+					: currentEnvironment.environment,
 		};
 		const preflight = {
 			status: "READY",
@@ -1420,5 +1423,86 @@ describe("local deploy 自动复用源码验证证据", () => {
 			commands: [{ name: "同样越界", argv: ["/usr/bin/env", "EXAMPLE=1", "npm", "run", "build"] }],
 		});
 		expect(fixture.run().summary.reason).toContain("不得构建");
+	});
+
+	it("复用 test:full / web:test:full 与 KANBAN_ALLOW_FULL_TEST_SUITE=1 上游验证证据，且监督执行自带放行标记", () => {
+		const fixture = createValidationFixture();
+		const selectedNpmCli = realpathSync(join(dirname(process.execPath), "npm"));
+		writeJson(fixture.planPath, {
+			schemaVersion: 1,
+			commands: [
+				{ name: "runtime-tests", argv: [process.execPath, selectedNpmCli, "run", "test"] },
+				{ name: "web-tests", argv: [process.execPath, selectedNpmCli, "run", "web:test"] },
+			],
+		});
+		fixture.addStandardRecord({
+			operationName: "handback-test-full",
+			command: {
+				name: "runtime-tests-full",
+				argv: [process.execPath, selectedNpmCli, "run", "test:full"],
+				coverage: ["完整根测试"],
+			},
+			// 模拟上游 base-branch-sync 进程本身已导出 KANBAN_ALLOW_FULL_TEST_SUITE=1
+			extraEnvironment: { KANBAN_ALLOW_FULL_TEST_SUITE: "1" },
+		});
+		fixture.addStandardRecord({
+			operationName: "handback-web-test-full",
+			command: {
+				name: "web-tests-full",
+				argv: [process.execPath, selectedNpmCli, "run", "web:test:full"],
+				coverage: ["完整前端测试"],
+			},
+			extraEnvironment: { KANBAN_ALLOW_FULL_TEST_SUITE: "1" },
+		});
+		const reused = fixture.run({
+			inspectOnly: true,
+			environment: { KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID: "deploy-exec-reuse-test" },
+		});
+		expect(reused.status).toBe(0);
+		expect(reused.report().sourceValidationCheckResults.map((entry) => entry.decision)).toEqual([
+			"reused_source_evidence",
+			"reused_source_evidence",
+		]);
+
+		// 验证带 env KANBAN_ALLOW_FULL_TEST_SUITE=1 前缀的验证计划也可合法声明并归一化匹配
+		writeJson(fixture.planPath, {
+			schemaVersion: 1,
+			commands: [
+				{
+					name: "runtime-tests-env-optin",
+					argv: ["/usr/bin/env", "KANBAN_ALLOW_FULL_TEST_SUITE=1", "npm", "run", "test"],
+				},
+				{ name: "web-tests-full-plan", argv: ["npm", "run", "web:test:full"] },
+			],
+		});
+		const reusedWithOptIn = fixture.run({
+			inspectOnly: true,
+			environment: { KANBAN_ALLOW_FULL_TEST_SUITE: "1" },
+		});
+		expect(reusedWithOptIn.status).toBe(0);
+		expect(reusedWithOptIn.report().sourceValidationCheckResults.map((entry) => entry.decision)).toEqual([
+			"reused_source_evidence",
+			"reused_source_evidence",
+		]);
+
+		// 验证监督器在 KANBAN_TASK_ID 存在的环境下自动向子检查注入 KANBAN_ALLOW_FULL_TEST_SUITE=1
+		const observedFlagPath = join(fixture.fixture.fixtureRootDirectoryPath, "supervised-allow-flag.txt");
+		writeJson(fixture.planPath, {
+			schemaVersion: 1,
+			commands: [
+				{
+					name: "check-supervised-allow-flag",
+					argv: [
+						process.execPath,
+						"-e",
+						"require('node:fs').writeFileSync(process.argv[1], process.env.KANBAN_ALLOW_FULL_TEST_SUITE ?? '')",
+						observedFlagPath,
+					],
+				},
+			],
+		});
+		const supervised = fixture.run({ environment: { KANBAN_TASK_ID: "6c6b5" } });
+		expect(supervised.status).toBe(0);
+		expect(readFileSync(observedFlagPath, "utf8")).toBe("1");
 	});
 });

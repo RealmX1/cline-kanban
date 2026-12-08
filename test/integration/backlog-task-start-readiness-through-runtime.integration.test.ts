@@ -21,8 +21,13 @@ import { loadRuntimeConfig } from "../../src/config/runtime-config";
 import { type RuntimeTaskSessionSummary, runtimeTaskSessionSummarySchema } from "../../src/core/api-contract";
 import { backlogTaskStartReadinessDecisionSchema } from "../../src/core/backlog-task-start-readiness-contract";
 import { createPriorAgentConversationResumption } from "../../src/core/prior-agent-conversation-resumption";
-import { addTaskToColumn, moveTaskToColumn } from "../../src/core/task-board-mutations";
+import {
+	addTaskToColumn,
+	applyAutomaticTaskNameBackfillTitle,
+	moveTaskToColumn,
+} from "../../src/core/task-board-mutations";
 import { taskClosureRecordSchema } from "../../src/core/task-closure-contract";
+import { preserveTaskNameVersionsAgainstIncomingBoardSnapshot } from "../../src/core/task-name-version";
 import {
 	loadPersistedWorkspaceStateById,
 	loadWorkspaceContext,
@@ -2042,5 +2047,200 @@ describe("Backlog 开启复核的持久运行时链路", () => {
 		expect(acpRename.ok).toBe(true);
 		expect(acpApplyMetadataSpy).toHaveBeenCalledTimes(1);
 		expect(terminalApplyMetadataSpy).not.toHaveBeenCalled();
+	});
+
+	it("直接启动门禁窗口内并发发生自动命名回填、评论更新与整板保存时，一次平滑启动不误报冲突", async () => {
+		const h = await createHarness();
+		const target = await h.add("复现 6c6b5 与 0ea3e 并发命名");
+		const sibling = await h.add("同项目其他卡片");
+		const result = await h.api.startTaskCardAgentSessionMovingItIntoInProgress(
+			h.scope,
+			{ taskId: target.id, expectedTaskIncarnationCreatedAtEpochMs: target.createdAt },
+			h.evidence,
+			async () => {
+				// 1) 并发自动命名回填（只改标题、名称版本与 updatedAt）
+				await mutateWorkspaceState(h.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+					board: applyAutomaticTaskNameBackfillTitle(state.board, target.id, "[FIX]自动命名后的新标题").board,
+					value: null,
+				}));
+				// 2) 并发写非执行元数据（评论 + 外部工作流绑定）
+				await mutateWorkspaceState(h.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+					board: {
+						...state.board,
+						columns: state.board.columns.map((column) => ({
+							...column,
+							cards: column.cards.map((card) =>
+								card.id === target.id
+									? {
+											...card,
+											taskCommentEntries: [
+												{
+													taskCommentEntryId: "comment-1",
+													commentText: "并发评论",
+													createdAt: Date.now(),
+													updatedAt: Date.now(),
+												},
+											],
+										}
+									: card,
+							),
+						})),
+					},
+					value: null,
+				}));
+				// 3) 同项目其他卡片触发整板保存（不能把未改名卡片的 taskNameVersion 物化成 0）
+				await mutateWorkspaceState(h.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => {
+					const movedSibling = moveTaskToColumn(state.board, sibling.id, "in_progress").board;
+					return {
+						board: preserveTaskNameVersionsAgainstIncomingBoardSnapshot(state.board, movedSibling),
+						value: null,
+					};
+				});
+			},
+		);
+		expect(result.agentSessionStartOutcome).toBe("agent_session_started");
+		expect(result.agentSessionStartFailureMessage).toBeNull();
+		expect(h.launches).toHaveLength(1);
+		const persistedTarget = (await loadPersistedWorkspaceStateById(h.scope.workspaceId)).board.columns
+			.flatMap((column) => column.cards)
+			.find((card) => card.id === target.id);
+		expect(persistedTarget?.title).toBe("[FIX]自动命名后的新标题");
+		expect(persistedTarget?.codexConfigurationPermissionSelectionSource).toBeUndefined();
+	});
+
+	it.each([
+		["prompt", { prompt: "准备期间被用户改写的实质正文" }],
+		["backlogTaskStartReadinessConditionsText", { backlogTaskStartReadinessConditionsText: "必须等待前置完成" }],
+		["taskAgentPermissionMode", { taskAgentPermissionMode: "ask_for_every_tool_use" as const }],
+		[
+			"codexConfigurationPermissionSelectionSource",
+			{ codexConfigurationPermissionSelectionSource: "task_local" as const },
+		],
+		["baseRef", { baseRef: "release" }],
+	])("直接启动门禁窗口内编辑实质字段 %s 仍严格拦截并原子清理未 spawn 启动痕迹", async (_fieldName, patch) => {
+		const h = await createHarness();
+		const target = await h.add("核验实质编辑拦截");
+		const result = await h.api.startTaskCardAgentSessionMovingItIntoInProgress(
+			h.scope,
+			{ taskId: target.id, expectedTaskIncarnationCreatedAtEpochMs: target.createdAt },
+			h.evidence,
+			async () => {
+				await mutateWorkspaceState(h.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+					board: {
+						...state.board,
+						columns: state.board.columns.map((column) => ({
+							...column,
+							cards: column.cards.map((card) => (card.id === target.id ? { ...card, ...patch } : card)),
+						})),
+					},
+					value: null,
+				}));
+			},
+		);
+		expect(result.agentSessionStartOutcome).toBe("agent_session_start_failed");
+		expect(h.launches).toHaveLength(0);
+		const record = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, target.id, target.createdAt);
+		expect(record?.review.phase).toBe("invalidated");
+		expect(record?.agentProcessLaunchMayHaveBegunAtEpochMs).toBeNull();
+		expect(record?.agentProcessLaunchConfirmedAtEpochMs).toBeUndefined();
+		expect(record?.launchingSessionSnapshot).toBeNull();
+		expect(record?.initialPromptSha256).toBeNull();
+		expect(record?.handedInitialPromptSha256).toBeNull();
+	});
+
+	it("旧版指纹已受理的条件覆盖在升级旋转 operationId 后，恢复不会因重放旧覆盖 ID 陷入 CONFLICT/reviewing 死循环", async () => {
+		const h = await createHarness();
+		const card = await h.add("升级兼容条件覆盖", "等待条件满足");
+		const oldOperationId = globalThis.crypto.randomUUID();
+		const now = Date.now();
+		// 模拟旧版本已受理过条件覆盖（绑定旧指纹与旧 operationId），但在 spawn 前中断。
+		await writeBacklogTaskStartReadinessOperation({
+			schemaVersion: 1,
+			workspaceId: h.scope.workspaceId,
+			workspacePath: h.scope.workspacePath,
+			taskId: card.id,
+			taskIncarnationCreatedAtEpochMs: card.createdAt,
+			acceptedAtEpochMs: now,
+			startRequested: true,
+			acceptedStartRequest: {
+				taskId: card.id,
+				expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+				overrideUnmetBacklogTaskStartConditions: {
+					operationId: oldOperationId,
+					reason: "旧版本已确认覆盖",
+				},
+			},
+			acceptedRequestOriginEvidence: h.evidence,
+			review: {
+				operationId: oldOperationId,
+				phase: "waiting_for_evidence",
+				summary: "等待依赖恢复。",
+				updatedAtEpochMs: now,
+			},
+			reports: [
+				{
+					operationId: oldOperationId,
+					workspaceId: h.scope.workspaceId,
+					taskId: card.id,
+					taskIncarnationCreatedAtEpochMs: card.createdAt,
+					assessedAtEpochMs: now - 1000,
+					taskFingerprint: "legacy-fingerprint-including-taskNameVersion",
+					repositoryFingerprint: "legacy-repo-fingerprint",
+					evidence: {},
+					decision: {
+						conclusion: "conditions_not_met",
+						summary: "旧复核：条件尚未满足。",
+						evidenceReferences: [],
+						remainingWorkRevision: null,
+						readOnlyEvidenceRequests: [],
+					},
+					previousTaskContent: { title: card.title, taskDescription: card.taskDescription, prompt: card.prompt },
+				},
+			],
+			completedReadOnlyRoundCount: 0,
+			readOnlyEvidence: [],
+			lastDependencyFingerprint: "legacy-dependency-fingerprint",
+			sameDependencyAttemptCount: 1,
+			nextAttemptAtEpochMs: 0,
+			agentProcessLaunchMayHaveBegunAtEpochMs: null,
+			previousWorkspaceIds: [],
+			launchingSessionSnapshot: null,
+			initialPromptSha256: null,
+			appliedRevisionTaskFingerprint: null,
+			failureHistory: [],
+			conditionOverrides: [
+				{
+					operationId: oldOperationId,
+					reason: "旧版本已确认覆盖",
+					dependencyFingerprint: "legacy-dependency-fingerprint",
+					acceptedAtEpochMs: now,
+					requestOriginEvidence: h.evidence,
+				},
+			],
+		});
+
+		model.respond.mockResolvedValue({
+			...ready(),
+			conclusion: "conditions_not_met",
+			summary: "新复核仍需确认条件。",
+		});
+		const resumed = await h.api.startTaskCardAgentSessionMovingItIntoInProgress(
+			h.scope,
+			{
+				taskId: card.id,
+				expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+				overrideUnmetBacklogTaskStartConditions: {
+					operationId: oldOperationId,
+					reason: "旧版本已确认覆盖",
+				},
+				resumeBacklogTaskStartReadinessOperationId: oldOperationId,
+			},
+			h.evidence,
+		);
+		expect(resumed.agentSessionStartOutcome).toBe("backlog_task_start_readiness_review_pending");
+		const updatedRecord = await readBacklogTaskStartReadinessOperation(h.scope.workspaceId, card.id, card.createdAt);
+		expect(updatedRecord?.review.phase).toBe("conditions_not_met");
+		expect(updatedRecord?.review.operationId).not.toBe(oldOperationId);
+		expect(updatedRecord?.acceptedStartRequest.overrideUnmetBacklogTaskStartConditions).toBeUndefined();
 	});
 });

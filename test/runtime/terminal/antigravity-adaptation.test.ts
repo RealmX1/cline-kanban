@@ -1,4 +1,13 @@
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -18,6 +27,7 @@ import {
 	runtimeTaskAgentSessionInitializationSchema,
 	runtimeTaskSessionSummarySchema,
 } from "../../../src/core/api-contract";
+import { createPriorAgentConversationResumption } from "../../../src/core/prior-agent-conversation-resumption";
 import { buildTaskAgentSessionInitialization } from "../../../src/core/task-card-field-patch-resolution";
 import {
 	getTaskMainSessionHandoverNativeForkAvailability,
@@ -51,6 +61,7 @@ import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestWorkspaceFixture,
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import { waitForConditionWithinLoadSensitiveTwoTierDeadline } from "../../utilities/load-sensitive-wall-clock-two-tier-deadline";
 
 vi.mock("../../../src/diagnostics/task-session-start-diagnostics-logger", async (importOriginal) => ({
 	...(await importOriginal<typeof TaskSessionStartDiagnosticsModule>()),
@@ -86,6 +97,7 @@ function createFakePtyEnvironment() {
 	}> = [];
 	const spawner = {
 		spawnHostedTerminalPtyProcess: async (request: HostedTerminalPtyProcessSpawnRequest) => {
+			await request.beforeAgentProcessLaunch?.();
 			let exited = false;
 			const record = {
 				request,
@@ -1659,4 +1671,367 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 			progressObserver.dispose();
 		}
 	});
+
+	it("支持 Peer 会话原生 ACP 复刻、beforeAgentProcessLaunch 前置门控、spawn 即刻盖章、就绪前崩溃续投首条消息与打开失败保留子 ID", async (context) => {
+		const home = createIsolatedHome();
+		const repoDir = join(home, "repo");
+		const convDbDir = join(home, ".gemini", "antigravity-cli", "conversations");
+		mkdirSync(repoDir, { recursive: true });
+		mkdirSync(convDbDir, { recursive: true });
+		writeFileSync(join(convDbDir, `${SEED_CONVERSATION_ID}.db`), "parent-db", "utf8");
+
+		const forkCounterPath = join(home, "fork-count.txt");
+		writeFileSync(forkCounterPath, "0", "utf8");
+		const fakeAgyPath = join(home, "fake-agy-peer-fork");
+		const FORKED_CHILD_IDS = [
+			"22222222-3333-4444-8555-666666666661",
+			"22222222-3333-4444-8555-666666666662",
+			"22222222-3333-4444-8555-666666666663",
+			"22222222-3333-4444-8555-666666666664",
+			"22222222-3333-4444-8555-666666666665",
+		];
+		writeFileSync(
+			fakeAgyPath,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+const counterPath = ${JSON.stringify(forkCounterPath)};
+const convDir = ${JSON.stringify(convDbDir)};
+const childIds = ${JSON.stringify(FORKED_CHILD_IDS)};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+rl.on("line", (line) => {
+	if (!line.trim()) return;
+	const req = JSON.parse(line);
+	if (req.method === "initialize") {
+		send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {}, close: {} } } } });
+	} else if (req.method === "session/fork") {
+		const count = Number(fs.readFileSync(counterPath, "utf8").trim() || "0");
+		fs.writeFileSync(counterPath, String(count + 1), "utf8");
+		const nextId = childIds[count] ?? childIds[childIds.length - 1];
+		fs.writeFileSync(path.join(convDir, nextId + ".db"), "child-db-" + count, "utf8");
+		send({ jsonrpc: "2.0", id: req.id, result: { sessionId: nextId } });
+	} else if (req.method === "session/close") {
+		send({ jsonrpc: "2.0", id: req.id, result: {} });
+	}
+});
+rl.on("close", () => process.exit(0));
+`,
+			"utf8",
+		);
+		chmodSync(fakeAgyPath, 0o755);
+		const readForkCount = () => Number(readFileSync(forkCounterPath, "utf8").trim());
+
+		// 1. 首次空消息复刻（含 Plan Mode）
+		const emptyForkLaunch = await prepareAgentLaunch({
+			taskId: "peer-empty",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "",
+			startInPlanMode: true,
+			forkLatestWorkingDirectorySession: true,
+			taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+			runtimeSessionIncarnationId: "inc-peer-empty",
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "host-task",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "forked_from_main_current_turn",
+				parentTaskConversationSessionId: "host-task",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		});
+		expect(readForkCount()).toBe(1);
+		expect(emptyForkLaunch.antigravityForkedChildConversationId).toBe(FORKED_CHILD_IDS[0]);
+		expect(emptyForkLaunch.antigravitySeededConversationId).toBe(FORKED_CHILD_IDS[0]);
+		expect(emptyForkLaunch.antigravitySeededConversationPurpose).toBe("fork");
+		expect(emptyForkLaunch.resumesPriorAgentConversation).toBe(true);
+		expect(emptyForkLaunch.args).toContain("--conversation");
+		expect(emptyForkLaunch.args).toContain(FORKED_CHILD_IDS[0]);
+		expect(emptyForkLaunch.args).toContain("--mode=plan");
+		expect(emptyForkLaunch.deferredStartupPromptText).toBeUndefined();
+
+		// 2. 续接已复刻的 Peer 会话（仍携带持久 forkLatestWorkingDirectorySession: true）不报错也不重复 fork
+		const resumedForkLaunch = await prepareAgentLaunch({
+			taskId: "peer-empty",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "不会被重投",
+			startInPlanMode: true,
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: FORKED_CHILD_IDS[0],
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			forkLatestWorkingDirectorySession: true,
+			taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+			runtimeSessionIncarnationId: "inc-peer-empty-resume",
+		});
+		expect(readForkCount()).toBe(1);
+		expect(resumedForkLaunch.args).toContain("--conversation");
+		expect(resumedForkLaunch.args).toContain(FORKED_CHILD_IDS[0]);
+		expect(resumedForkLaunch.args).not.toContain("--mode=plan");
+		expect(resumedForkLaunch.antigravityForkedChildConversationId).toBeUndefined();
+		expect(resumedForkLaunch.deferredStartupPromptText).toBeUndefined();
+
+		// 3. By the way 只读会话与无来源 ID 的裸 fork 仍被拒绝
+		await expect(
+			prepareAgentLaunch({
+				taskId: "btw-agy",
+				agentId: "antigravity",
+				binary: fakeAgyPath,
+				args: [],
+				cwd: repoDir,
+				prompt: "只读提问",
+				readOnlyQuestionSession: true,
+			}),
+		).rejects.toThrow(/does not support/);
+		await expect(
+			prepareAgentLaunch({
+				taskId: "bare-fork",
+				agentId: "antigravity",
+				binary: fakeAgyPath,
+				args: [],
+				cwd: repoDir,
+				prompt: "",
+				forkLatestWorkingDirectorySession: true,
+			}),
+		).rejects.toThrow(/recorded source conversation ID/);
+
+		// 4. TerminalSessionManager 全生命周期
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+		const waitForWrite = async (proc: (typeof spawned)[number]) => {
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				context,
+				{
+					waitedForDescription: "等待 Antigravity 延迟首发提示词写入 PTY",
+					softDeadlineMsExpectedOnUncontendedHost: 2_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+				},
+				() => {
+					if (proc.writes.some((w) => w.includes("\r"))) return true;
+					if (proc.writes.length > 0) proc.emitOutput("echo");
+					return false;
+				},
+			);
+		};
+
+		// 4a. prepareAgentLaunch 之前复验失败或 beforeAgentProcessLaunch 拒绝时，绝不执行 agy acp session/fork
+		const forkCountBeforePreCheck = readForkCount();
+		await expect(
+			manager.startTaskSession({
+				taskId: "peer-stale-precheck",
+				agentId: "antigravity",
+				binary: fakeAgyPath,
+				args: [],
+				cwd: repoDir,
+				prompt: "不应 fork",
+				taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+				revalidateTaskConversationSessionMainContextForkSource: async () => {
+					throw new Error("主会话在创建期间已变化");
+				},
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "host-task",
+					taskConversationSessionRole: "task_collaborator",
+					taskConversationSessionContextSource: "forked_from_main_current_turn",
+					parentTaskConversationSessionId: "host-task",
+					mainSessionOriginTurnNumber: null,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: "不应 fork",
+				},
+			}),
+		).rejects.toThrow(/主会话在创建期间已变化/);
+		expect(readForkCount()).toBe(forkCountBeforePreCheck);
+
+		await expect(
+			manager.startTaskSession({
+				taskId: "peer-before-launch-blocked",
+				agentId: "antigravity",
+				binary: fakeAgyPath,
+				args: [],
+				cwd: repoDir,
+				prompt: "被 Stop 门控拦截",
+				taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+				beforeAgentProcessLaunch: async () => {
+					throw new Error("任务已停止执行");
+				},
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "host-task",
+					taskConversationSessionRole: "task_collaborator",
+					taskConversationSessionContextSource: "forked_from_main_current_turn",
+					parentTaskConversationSessionId: "host-task",
+					mainSessionOriginTurnNumber: null,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: "被 Stop 门控拦截",
+				},
+			}),
+		).rejects.toThrow(/任务已停止执行/);
+		expect(readForkCount()).toBe(forkCountBeforePreCheck);
+
+		// 4b. 带首条消息的复刻：beforeAgentProcessLaunch 在 session/fork 前与 PTY 启动前各核验一次；
+		// 若在 fork 期间资格被撤销（例如创建者收到 Stop），第二次核验拦截 PTY 启动且不发送首条消息
+		let blockedAfterForkCalls = 0;
+		const spawnedBeforeBlockedAfterFork = spawned.length;
+		await expect(
+			manager.startTaskSession({
+				taskId: "peer-stopped-during-fork",
+				agentId: "antigravity",
+				binary: fakeAgyPath,
+				args: [],
+				cwd: repoDir,
+				prompt: "fork 期间被 Stop 不得启动 PTY",
+				taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+				beforeAgentProcessLaunch: async () => {
+					blockedAfterForkCalls += 1;
+					if (blockedAfterForkCalls === 2) throw new Error("创建者已被显式停止");
+				},
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "host-task",
+					taskConversationSessionRole: "task_collaborator",
+					taskConversationSessionContextSource: "forked_from_main_current_turn",
+					parentTaskConversationSessionId: "host-task",
+					mainSessionOriginTurnNumber: null,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: "fork 期间被 Stop 不得启动 PTY",
+				},
+			}),
+		).rejects.toThrow(/创建者已被显式停止/);
+		expect(blockedAfterForkCalls).toBe(2);
+		expect(spawned.length).toBe(spawnedBeforeBlockedAfterFork);
+
+		let beforeLaunchCallCount = 0;
+		const startedSummary = await manager.startTaskSession({
+			taskId: "peer-with-prompt",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "沿用主会话结论补写测试",
+			taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+			beforeAgentProcessLaunch: async () => {
+				beforeLaunchCallCount += 1;
+				if (beforeLaunchCallCount === 1) expect(readForkCount()).toBe(2);
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "host-task",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "forked_from_main_current_turn",
+				parentTaskConversationSessionId: "host-task",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "沿用主会话结论补写测试",
+			},
+		});
+		expect(beforeLaunchCallCount).toBe(2);
+		expect(readForkCount()).toBe(3);
+		expect(startedSummary.agentNativeConversationSessionIdentity?.sourceAgentId).toBe("antigravity");
+		expect(startedSummary.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[2]);
+		expect(startedSummary.taskConversationSessionNativeIdentityRecovery).toBeNull();
+		const procForkPrompt = spawned[0];
+		expect(procForkPrompt.request.args).toContain(FORKED_CHILD_IDS[2]);
+		const incForkPrompt = startedSummary.runtimeSessionIncarnationId ?? "";
+		procForkPrompt.emitOutput(`\u001b]0;kanban-agy ${incForkPrompt} idle ${FORKED_CHILD_IDS[2]}\u0007`);
+		await waitForWrite(procForkPrompt);
+		expect(procForkPrompt.writes.join("")).toContain("沿用主会话结论补写测试");
+
+		// 4c. 连续两次在就绪前极早崩溃：自动重启直接续接子 ID，且第三代仍保留 --mode=plan 与首条消息
+		const earlyCrashSummary = await manager.startTaskSession({
+			taskId: "peer-early-crash",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "就绪前崩溃绝不丢失的首条消息",
+			startInPlanMode: true,
+			taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "host-task",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "forked_from_main_current_turn",
+				parentTaskConversationSessionId: "host-task",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "就绪前崩溃绝不丢失的首条消息",
+			},
+		});
+		expect(readForkCount()).toBe(4);
+		expect(earlyCrashSummary.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[3]);
+		const detachEarlyCrashListener = manager.attach("peer-early-crash", {});
+		const procBeforeCrash1 = spawned[1];
+		procBeforeCrash1.emitExit(1);
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待 Antigravity 复刻会话第一次就绪前崩溃后自动重启",
+				softDeadlineMsExpectedOnUncontendedHost: 2_000,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => spawned.length >= 3,
+		);
+		expect(readForkCount()).toBe(4);
+		const procAfterCrash1 = spawned[2];
+		expect(procAfterCrash1?.request.args).toContain("--conversation");
+		expect(procAfterCrash1?.request.args).toContain(FORKED_CHILD_IDS[3]);
+		expect(procAfterCrash1?.request.args).toContain("--mode=plan");
+		// 第二次在就绪前崩溃，第三代仍须保留 --mode=plan 与首条待发消息
+		procAfterCrash1.emitExit(1);
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待 Antigravity 复刻会话第二次就绪前崩溃后自动重启",
+				softDeadlineMsExpectedOnUncontendedHost: 4_000,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 12_000,
+			},
+			() => spawned.length >= 4,
+		);
+		expect(readForkCount()).toBe(4);
+		const procAfterCrash2 = spawned[3];
+		expect(procAfterCrash2?.request.args).toContain("--conversation");
+		expect(procAfterCrash2?.request.args).toContain(FORKED_CHILD_IDS[3]);
+		expect(procAfterCrash2?.request.args).toContain("--mode=plan");
+		const incAfterCrash2 = manager.getSummary("peer-early-crash")?.runtimeSessionIncarnationId ?? "";
+		procAfterCrash2.emitOutput(`\u001b]0;kanban-agy ${incAfterCrash2} idle ${FORKED_CHILD_IDS[3]}\u0007`);
+		await waitForWrite(procAfterCrash2);
+		expect(procAfterCrash2.writes.join("")).toContain("就绪前崩溃绝不丢失的首条消息");
+		detachEarlyCrashListener?.();
+
+		// 4d. 若 agy 打开复刻子会话失败并回落空输入框 idle -，停止延迟投递、显示复刻专用警告，并保留已落盘的子 ID
+		const failedOpenSummary = await manager.startTaskSession({
+			taskId: "peer-open-fallback",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "绝不发进空对话",
+			taskConversationSessionContextForkSourceNativeSessionId: SEED_CONVERSATION_ID,
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "host-task",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "forked_from_main_current_turn",
+				parentTaskConversationSessionId: "host-task",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "绝不发进空对话",
+			},
+		});
+		const procFailedOpen = spawned[spawned.length - 1];
+		const incFailedOpen = failedOpenSummary.runtimeSessionIncarnationId ?? "";
+		procFailedOpen.emitOutput(`\u001b]0;kanban-agy ${incFailedOpen} idle -\u0007`);
+		await new Promise((resolve) => setTimeout(resolve, 650));
+		expect(procFailedOpen.writes).toEqual([]);
+		const summaryAfterFailedOpen = manager.getSummary("peer-open-fallback");
+		expect(summaryAfterFailedOpen?.warningMessage).toContain("无法打开复刻后的 Antigravity 子会话");
+		expect(summaryAfterFailedOpen?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[4]);
+	}, 25_000);
 });

@@ -298,6 +298,16 @@ for (const edge of ["top", "bottom"] as const) {
 			"data-cross-project-task-switcher-row-in-place-expansion-state",
 			"expanded_in_place_by_hover",
 		);
+		const stickyPlaceholder = stickyRow.locator("[data-cross-project-task-switcher-compact-row-placeholder]");
+		const stickyFullCard = stickyRow.getByTestId("cross-project-task-switcher-full-task-card");
+		await expect(stickyPlaceholder).toHaveCSS("position", "absolute");
+		await expect(stickyFullCard).toBeVisible();
+		const [stickyRowBox, stickyFullCardBox] = await Promise.all([
+			stickyRow.boundingBox(),
+			stickyFullCard.boundingBox(),
+		]);
+		expect(Math.abs(stickyFullCardBox!.y - stickyRowBox!.y)).toBeLessThan(1);
+		expect(Math.abs(stickyRowBox!.height - stickyFullCardBox!.height)).toBeLessThan(1);
 		await expect(source).toHaveAttribute(
 			"data-cross-project-task-switcher-row-in-place-expansion-state",
 			"compact_row",

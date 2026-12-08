@@ -35,6 +35,7 @@ Current behavior:
 - `npm run preview`
 - `npm run lint`
 - `npm run typecheck`
-- `npm run test`
+- `npm run test` (routed through the root host resource concurrency gate and full-suite guard; pass a test file path or use `npm run test:full` when explicitly running the full suite in a Kanban task agent session)
+- `npm run test:full`
 - `npm run test:watch`
 - `npm run e2e`

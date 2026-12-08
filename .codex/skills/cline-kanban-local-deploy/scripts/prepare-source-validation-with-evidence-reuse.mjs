@@ -279,6 +279,27 @@ function unwrapRvfBoundNpmCommandWithEquivalentPath(argv) {
 	return argv;
 }
 
+function normalizeEquivalentFullValidationNpmCommand(normalizedCommand) {
+	if (normalizedCommand[0] !== "npm" || normalizedCommand[1] !== "run") return normalizedCommand;
+	const script = normalizedCommand[2];
+	const rest = normalizedCommand.slice(3);
+	const passthrough = rest[0] === "--" ? rest.slice(1) : rest;
+	if (script === "check:full") return ["npm", "run", "check", ...rest];
+	if (script === "web:test:full") return ["npm", "run", "web:test", ...rest];
+	if (script === "test:full") {
+		const hasProjectFlag = passthrough.some(
+			(token) => token === "--project" || token === "-p" || token.startsWith("--project=") || token.startsWith("-p="),
+		);
+		if (hasProjectFlag) return ["npm", "run", "test:guarded", "--", ...passthrough];
+		return ["npm", "run", "test", ...rest];
+	}
+	return normalizedCommand;
+}
+
+function isIgnorableFullSuiteOptInEnvironmentAssignment(assignment) {
+	return /^KANBAN_ALLOW_FULL_TEST_SUITE=(?:1|true|yes)$/i.test(assignment);
+}
+
 function createSourceValidationCommandIdentityKey(argv, sourceCheckoutPath) {
 	assert(stringArray(argv), "命令必须是非空 argv 数组");
 	const command = [...argv];
@@ -287,10 +308,12 @@ function createSourceValidationCommandIdentityKey(argv, sourceCheckoutPath) {
 		command.shift();
 		while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(command[0] || "")) {
 			const assignment = command.shift();
-			validationEnvironmentIdentity.push(assignment);
+			if (!isIgnorableFullSuiteOptInEnvironmentAssignment(assignment)) {
+				validationEnvironmentIdentity.push(assignment);
+			}
 		}
 	}
-	const normalizedCommand = normalizeBoundNpmCommand(command);
+	const normalizedCommand = normalizeEquivalentFullValidationNpmCommand(normalizeBoundNpmCommand(command));
 	return JSON.stringify([
 		validationEnvironmentIdentity.sort(),
 		normalizedCommand.map((argument) =>
@@ -354,7 +377,15 @@ function currentSourceValidationProcessEnvironment() {
 				!key.startsWith("GIT_") &&
 				!key.startsWith("BASE_BRANCH_SYNC_") &&
 				!key.startsWith("RVF_INDEPENDENT_") &&
-				!["_", "SHLVL", "PWD", "OLDPWD", "__PYVENV_LAUNCHER__"].includes(key),
+				![
+					"_",
+					"SHLVL",
+					"PWD",
+					"OLDPWD",
+					"__PYVENV_LAUNCHER__",
+					"KANBAN_ALLOW_FULL_TEST_SUITE",
+					"KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID",
+				].includes(key),
 		),
 	);
 }
@@ -410,14 +441,23 @@ async function isStandardRecordEnvironmentCompatible(record, state, current) {
 	if (sha256(serializePythonCompatibleCommandFingerprintJson(nodeIdentity)) !== preflight.environmentFingerprintSha256)
 		return false;
 	const environment = currentSourceValidationProcessEnvironment();
-	const currentFingerprints = (await currentBaseBranchSyncPythonIdentities()).map((python) =>
-		sha256(
-			serializePythonCompatibleCommandFingerprintJson({
-				node: preflight.environmentFingerprintSha256,
-				pythonExecutable: python.pythonExecutable,
-				pythonVersion: python.pythonVersion,
-				environment,
-			}),
+	// 兼容上游 base-branch-sync 进程已导出 KANBAN_ALLOW_FULL_TEST_SUITE 的情况：该开关仅影响护栏放行，不改变测试语义。
+	const candidateEnvironments = [
+		environment,
+		{ ...environment, KANBAN_ALLOW_FULL_TEST_SUITE: "1" },
+		{ ...environment, KANBAN_ALLOW_FULL_TEST_SUITE: "true" },
+		{ ...environment, KANBAN_ALLOW_FULL_TEST_SUITE: "yes" },
+	];
+	const currentFingerprints = (await currentBaseBranchSyncPythonIdentities()).flatMap((python) =>
+		candidateEnvironments.map((candidateEnvironment) =>
+			sha256(
+				serializePythonCompatibleCommandFingerprintJson({
+					node: preflight.environmentFingerprintSha256,
+					pythonExecutable: python.pythonExecutable,
+					pythonVersion: python.pythonVersion,
+					environment: candidateEnvironment,
+				}),
+			),
 		),
 	);
 	if (!currentFingerprints.includes(record.environmentFingerprintSha256)) return false;
@@ -436,12 +476,25 @@ async function isStandardRecordEnvironmentCompatible(record, state, current) {
 	);
 }
 
+const IGNORED_FULL_SUITE_GUARD_ENVIRONMENT_KEYS = new Set([
+	"KANBAN_ALLOW_FULL_TEST_SUITE",
+	"KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID",
+]);
+
+function stripIgnoredFullSuiteGuardEnvironmentKeys(environment) {
+	return Object.fromEntries(
+		Object.entries(environment).filter(([key]) => !IGNORED_FULL_SUITE_GUARD_ENVIRONMENT_KEYS.has(key)),
+	);
+}
+
 function isExplicitRecordEnvironmentCompatible(historical, current) {
 	if (!historical || typeof historical.environment !== "object" || !historical.environment) return false;
 	const { environment: historicalEnvironment, ...historicalIdentity } = historical;
 	const { processEnvironmentSha256, ...currentIdentity } = current;
 	return (
-		sha256(serializePythonCompatibleCommandFingerprintJson(historicalEnvironment)) === processEnvironmentSha256 &&
+		sha256(
+			serializePythonCompatibleCommandFingerprintJson(stripIgnoredFullSuiteGuardEnvironmentKeys(historicalEnvironment)),
+		) === processEnvironmentSha256 &&
 		serializePythonCompatibleCommandFingerprintJson(historicalIdentity) ===
 			serializePythonCompatibleCommandFingerprintJson(currentIdentity)
 	);
@@ -1186,7 +1239,7 @@ function validateFrozenSourceValidationPlan(plan) {
 			const action = effectiveArgv[effectiveArgv.indexOf("run") + 1];
 			assert(
 				effectiveArgv.includes("run") &&
-					/^(?:typecheck|lint|check|test(?::[a-z-]+)?|web:(?:test|typecheck))$/.test(action),
+					/^(?:typecheck|lint|check(?::[a-z-]+)?|test(?::[a-z-]+)?|web:(?:test(?::[a-z-]+)?|typecheck))$/.test(action),
 				"npm 计划只能声明源码检查，不得构建、安装、发布或重启",
 			);
 		}
@@ -1600,6 +1653,8 @@ async function superviseSourceValidationCheck() {
 	};
 	await writeJsonFileDurablyWhenChanged(values.record, record);
 	const environment = currentSourceValidationProcessEnvironment();
+	// 部署源码验证监督器显式允许执行冻结计划里的全量验证命令，避免在离线/独立 supervisor 或任务会话下被任务全量护栏误拦。
+	environment.KANBAN_ALLOW_FULL_TEST_SUITE = "1";
 	if (values["test-pty-lifetime-directory"])
 		environment.CLINE_KANBAN_TEST_PTY_LIFETIME_RECORDS_DIRECTORY = values["test-pty-lifetime-directory"];
 	const child = spawn(argv[0], argv.slice(1), {
@@ -1652,6 +1707,8 @@ async function readSourceValidationEnvironmentIdentity(sourceCheckoutPath) {
 						"KANBAN_COMMAND_EXECUTION_ID",
 						"KANBAN_COMMAND_EXECUTION_REVOCATION_FILE",
 						"KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY",
+						"KANBAN_ALLOW_FULL_TEST_SUITE",
+						"KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID",
 					].includes(key))),
 			),
 		),

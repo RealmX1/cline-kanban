@@ -152,6 +152,25 @@ export const peerTaskClaimCopyReconciliationSchema = z.object({
 });
 export type PeerTaskClaimCopyReconciliation = z.infer<typeof peerTaskClaimCopyReconciliationSchema>;
 
+export const peerTaskClaimNativeConversationDivergenceDetailSchema = z.object({
+	nativeSessionId: z.string().min(1),
+	reason: z.string().min(1),
+	detail: z.string().min(1),
+});
+export type PeerTaskClaimNativeConversationDivergenceDetail = z.infer<
+	typeof peerTaskClaimNativeConversationDivergenceDetailSchema
+>;
+
+export const peerTaskClaimNativeConversationDivergenceSchema = z.object({
+	taskConversationSessionId: z.string().min(1),
+	agentId: z.string().min(1),
+	nativeSessionId: z.string().min(1),
+	isMainSession: z.boolean(),
+	summaryMessage: z.string().min(1),
+	divergences: z.array(peerTaskClaimNativeConversationDivergenceDetailSchema).min(1),
+});
+export type PeerTaskClaimNativeConversationDivergence = z.infer<typeof peerTaskClaimNativeConversationDivergenceSchema>;
+
 export const peerTaskClaimRecordSchema = z.object({
 	schemaVersion: z.literal(1),
 	claimId: peerTaskClaimIdSchema,
@@ -167,6 +186,10 @@ export const peerTaskClaimRecordSchema = z.object({
 	transferMode: peerTaskReleaseTransferModeSchema.default("git_worktree"),
 	// 一次发起的多张卡（同一来源项目）共用的批 ID：来源为整批打一个共享 bundle，本机按 sha 去重下载。旧记录没有。
 	batchId: z.string().nullable().default(null),
+	// 来源预检声明支持二进制 HTTP 流式材料传输（旧记录缺省为 false，回退 tRPC 分块）。
+	sourceSupportsBinaryMaterialStream: z.boolean().default(false),
+	// 来源预检声明支持 v2 单遍压缩归档与同原生 UUID 去重（旧记录缺省为 false）。
+	sourceSupportsCompressedPortableArchive: z.boolean().default(false),
 	claimInitiator: peerTaskClaimInitiatorSchema,
 	// 来源卡的权限档位比本机默认宽时，是否保留（须本机用户明确授权）；否则收紧到本机默认档。
 	keepSourceAgentPermissionMode: z.boolean(),
@@ -206,6 +229,8 @@ export const peerTaskClaimRecordSchema = z.object({
 			targetSessionIdBySourceSessionId: z.record(z.string(), z.string()).default({}),
 			// 原生对话迁过来了的本机会话：只有它们的历史里有来源的轮次与消息，turn 锚与草稿的已用证据才保留。
 			nativelyContinuedTargetSessionIds: z.array(z.string()).default([]),
+			// 本机既有同 UUID 原生对话与传入版本存在真实分叉时的结构化摘要（供控制面展示或交 Agent 分析，不静默降级）。
+			nativeConversationDivergences: z.array(peerTaskClaimNativeConversationDivergenceSchema).default([]),
 		})
 		.nullable()
 		.default(null),
