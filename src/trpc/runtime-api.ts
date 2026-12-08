@@ -90,7 +90,11 @@ import {
 	probePersistedAgentTranscriptModelIdentityForAgentNativeConversationSession,
 	supportsPersistedAgentTranscriptLastConversationModelProbe,
 } from "../agent-session-history/persisted-agent-transcript-last-conversation-model-probe";
-import { loadTaskConversationHistoryPage } from "../agent-session-history/task-conversation-history-page";
+import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
+import {
+	loadTaskConversationHistoryMessageBodies,
+	loadTaskConversationHistoryPage,
+} from "../agent-session-history/task-conversation-history-page";
 import type { RuntimeConfigState } from "../config/runtime-config";
 import { updateGlobalRuntimeConfig, updateRuntimeConfig } from "../config/runtime-config";
 import {
@@ -1244,7 +1248,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				notice: "正在分页核对创建时原生来源历史，未投递尚未证明归属的声明。",
 			};
 		},
-		readHistory: (scope, request) => runtimeApi.getTaskConversationHistoryPage(scope, request),
+		readHistory: (scope, request) =>
+			runtimeApi.getTaskConversationHistoryPage(scope, request, { skipHistoryCacheWriteThrough: true }),
 		enqueueReport: (scope, request) =>
 			runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(scope, request, {
 				decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
@@ -1271,7 +1276,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		},
 	});
 	const taskFileDownloads = createTaskFileDownloadService((scope, input) =>
-		runtimeApi.getTaskConversationHistoryPage(scope, input),
+		runtimeApi.getTaskConversationHistoryPage(scope, input, { skipHistoryCacheWriteThrough: true }),
 	);
 	// 程序化消息（空闲投递队列与即时 task message 共用）唤醒不在跑的会话。判据分两层：
 	//   - 会话层：纯谓词 resolveInactivityReclaimedAgentSessionWakeEligibility。默认只认「被看板空闲回收、
@@ -4205,7 +4210,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				};
 			}
 		},
-		getTaskConversationHistoryPage: async (workspaceScope, input) => {
+		getTaskConversationHistoryPage: async (workspaceScope, input, options) => {
 			// 仅从持久快照读取，历史查询不取得 terminal manager。
 			const readSnapshot = async () => {
 				const state = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
@@ -4217,6 +4222,25 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}).sessionsWithoutSummariesOwnedByOtherWorkspaces;
 				const card = findWorkspaceBoardCard(state.board, input.workspaceTaskId);
 				return { card, sessions, summary: sessions[input.taskConversationSessionId] };
+			};
+			const historyRequestOrderWatermark = getTaskConversationHistoryCacheStore().allocateRequestOrderWatermark();
+			const recordLocalHistoryPageToCache = (
+				card: ReturnType<typeof findWorkspaceBoardCard>,
+				page: Awaited<ReturnType<typeof loadTaskConversationHistoryPage>>,
+			) => {
+				if (options?.skipHistoryCacheWriteThrough || page.availability === "unavailable") return;
+				getTaskConversationHistoryCacheStore().mergeHistoryPage(
+					{
+						workspaceId: workspaceScope.workspaceId,
+						workspaceTaskId: input.workspaceTaskId,
+						taskConversationSessionId: input.taskConversationSessionId,
+						taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
+					},
+					input,
+					page,
+					0,
+					historyRequestOrderWatermark,
+				);
 			};
 			const initial = await readSnapshot();
 			const retainedMessages =
@@ -4235,19 +4259,32 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				retainedMessages,
 				nativeHistoryScope: workspaceScope,
 			});
-			if (!page.nativeHistoryLookup) return page;
+			if (!page.nativeHistoryLookup) {
+				recordLocalHistoryPageToCache(initial.card, page);
+				return page;
+			}
 			const current = await readSnapshot();
 			const superseded =
 				nativeHistoryOwnershipFingerprint(initial.card, initial.summary, initial.sessions) !==
 				nativeHistoryOwnershipFingerprint(current.card, current.summary, current.sessions);
-			if (!superseded) return page;
+			if (!superseded) {
+				recordLocalHistoryPageToCache(initial.card, page);
+				return page;
+			}
 			// 读取期间补写身份或更换任务代次时，只以新快照及权威绑定回应。
 			if (
 				initial.card?.createdAt === current.card?.createdAt &&
 				!input.cursor &&
 				current.summary?.agentNativeConversationSessionIdentity
-			)
-				return loadTaskConversationHistoryPage({ request: input, card: current.card, sessions: current.sessions });
+			) {
+				const retryPage = await loadTaskConversationHistoryPage({
+					request: input,
+					card: current.card,
+					sessions: current.sessions,
+				});
+				recordLocalHistoryPageToCache(current.card, retryPage);
+				return retryPage;
+			}
 			return {
 				availability: "unavailable",
 				messages: [],
@@ -4255,6 +4292,36 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				unavailabilityReason: "snapshot_invalid",
 				notice: "原生会话归属在读取期间发生变化，请刷新后重试。",
 			};
+		},
+		getTaskConversationHistoryMessageBodies: async (workspaceScope, input) => {
+			const state = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+			const sessions = removeTaskSessionSummariesOwnedByOtherWorkspaces({
+				workspaceId: workspaceScope.workspaceId,
+				workspaceRepositoryPath: workspaceScope.workspacePath,
+				taskWorktreesHomePath: getTaskWorktreesHomePath(),
+				sessions: state.sessions,
+			}).sessionsWithoutSummariesOwnedByOtherWorkspaces;
+			const card = findWorkspaceBoardCard(state.board, input.workspaceTaskId);
+			const response = await loadTaskConversationHistoryMessageBodies({
+				request: input,
+				card,
+				sessions,
+				nativeHistoryScope: workspaceScope,
+			});
+			if (response.availability !== "unavailable") {
+				getTaskConversationHistoryCacheStore().mergeMessageBodies(
+					{
+						workspaceId: workspaceScope.workspaceId,
+						workspaceTaskId: input.workspaceTaskId,
+						taskConversationSessionId: input.taskConversationSessionId,
+						taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
+					},
+					input,
+					response,
+					0,
+				);
+			}
+			return response;
 		},
 		getTaskChatMessages: async (workspaceScope, input) => {
 			try {

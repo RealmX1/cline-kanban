@@ -63,17 +63,37 @@ function appendReadFileSummary(summaries: string[], value: unknown): void {
 	const path =
 		typeof value.path === "string"
 			? value.path.trim()
-			: typeof value.file_path === "string"
-				? value.file_path.trim()
-				: typeof value.filePath === "string"
-					? value.filePath.trim()
-					: "";
+			: typeof value.Path === "string"
+				? value.Path.trim()
+				: typeof value.file_path === "string"
+					? value.file_path.trim()
+					: typeof value.filePath === "string"
+						? value.filePath.trim()
+						: typeof value.file === "string"
+							? value.file.trim()
+							: typeof value.TargetFile === "string"
+								? value.TargetFile.trim()
+								: typeof value.AbsolutePath === "string"
+									? value.AbsolutePath.trim()
+									: "";
 	if (path.length === 0) {
 		return;
 	}
 
-	const startLine = Number.isInteger(value.start_line) ? Number(value.start_line) : null;
-	const endLine = Number.isInteger(value.end_line) ? Number(value.end_line) : null;
+	const startLine = Number.isInteger(value.start_line)
+		? Number(value.start_line)
+		: Number.isInteger(value.StartLine)
+			? Number(value.StartLine)
+			: Number.isInteger(value.offset)
+				? Number(value.offset)
+				: null;
+	const endLine = Number.isInteger(value.end_line)
+		? Number(value.end_line)
+		: Number.isInteger(value.EndLine)
+			? Number(value.EndLine)
+			: Number.isInteger(value.limit) && startLine !== null
+				? startLine + Number(value.limit) - 1
+				: null;
 
 	if (startLine === null && endLine === null) {
 		summaries.push(path);
@@ -83,6 +103,20 @@ function appendReadFileSummary(summaries: string[], value: unknown): void {
 	const start = startLine ?? 1;
 	const end = endLine ?? "EOF";
 	summaries.push(`${path}:${start}-${end}`);
+}
+
+function summarizeApplyPatchInput(patchText: string): string | null {
+	const files: string[] = [];
+	for (const line of patchText.split("\n")) {
+		const match = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/.exec(line.trim());
+		if (match?.[1]) {
+			files.push(match[1].trim());
+		}
+	}
+	if (files.length === 0) {
+		return summarizeStringInput(patchText);
+	}
+	return formatArraySummary(Array.from(new Set(files)));
 }
 
 function extractReadFileSummaries(input: unknown): string[] {
@@ -218,9 +252,28 @@ function summarizeParsedToolInput(toolName: string, input: unknown): string | nu
 
 	const normalizedToolName = normalizeToolName(toolName);
 
-	if (normalizedToolName === "readfiles") {
+	if (
+		normalizedToolName === "readfiles" ||
+		normalizedToolName === "readfile" ||
+		normalizedToolName === "read" ||
+		normalizedToolName === "viewfile"
+	) {
 		const readFileSummaries = extractReadFileSummaries(input);
-		return readFileSummaries.length > 0 ? formatArrayList(readFileSummaries) : null;
+		if (readFileSummaries.length > 0) {
+			return formatArrayList(readFileSummaries);
+		}
+		if (normalizedToolName === "readfiles") {
+			return null;
+		}
+	}
+
+	if (normalizedToolName === "applypatch") {
+		if (typeof input === "string") {
+			return summarizeApplyPatchInput(input);
+		}
+		if (isRecord(input) && typeof input.patch === "string") {
+			return summarizeApplyPatchInput(input.patch);
+		}
 	}
 
 	if (isRecord(input)) {
@@ -233,9 +286,101 @@ function summarizeParsedToolInput(toolName: string, input: unknown): string | nu
 				}
 				break;
 			}
+			case "bash":
+			case "execcommand":
+			case "shellcommand":
+			case "runcommand":
+			case "runshellcommand":
+			case "shell": {
+				const commandValue =
+					typeof record.cmd === "string"
+						? record.cmd
+						: typeof record.command === "string"
+							? record.command
+							: typeof record.CommandLine === "string"
+								? record.CommandLine
+								: null;
+				if (commandValue && commandValue.trim().length > 0) {
+					return summarizeStringInput(commandValue);
+				}
+				break;
+			}
+			case "edit":
+			case "editfile":
+			case "write":
+			case "writefile":
+			case "writetofile":
+			case "multiedit":
+			case "replacefilecontent":
+			case "multireplacefilecontent": {
+				const fileSummaries = extractReadFileSummaries(record);
+				if (fileSummaries.length > 0) {
+					return formatArrayList(fileSummaries);
+				}
+				break;
+			}
+			case "grep":
+			case "grepsearch":
+			case "glob":
+			case "findbyname": {
+				const pattern =
+					typeof record.pattern === "string"
+						? record.pattern.trim()
+						: typeof record.Query === "string"
+							? record.Query.trim()
+							: typeof record.Pattern === "string"
+								? record.Pattern.trim()
+								: typeof record.query === "string"
+									? record.query.trim()
+									: "";
+				const target =
+					typeof record.path === "string"
+						? record.path.trim()
+						: typeof record.SearchPath === "string"
+							? record.SearchPath.trim()
+							: typeof record.SearchDirectory === "string"
+								? record.SearchDirectory.trim()
+								: "";
+				if (pattern && target) {
+					return `${pattern} in ${target}`.slice(0, 120);
+				}
+				if (pattern) {
+					return pattern.slice(0, 120);
+				}
+				if (target) {
+					return target.slice(0, 120);
+				}
+				break;
+			}
 			case "searchcodebase": {
 				if (Array.isArray(record.queries)) {
 					return formatArraySummary(record.queries);
+				}
+				break;
+			}
+			case "searchweb":
+			case "websearch": {
+				const query =
+					typeof record.query === "string"
+						? record.query.trim()
+						: typeof record.Query === "string"
+							? record.Query.trim()
+							: "";
+				if (query) {
+					return query.slice(0, 120);
+				}
+				break;
+			}
+			case "webfetch":
+			case "readurlcontent": {
+				const url =
+					typeof record.url === "string"
+						? record.url.trim()
+						: typeof record.Url === "string"
+							? record.Url.trim()
+							: "";
+				if (url) {
+					return url.slice(0, 120);
 				}
 				break;
 			}

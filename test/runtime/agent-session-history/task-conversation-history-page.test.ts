@@ -10,7 +10,11 @@ import {
 	inspectLegacyNativeHistoryTranscript,
 	requestLegacyNativeHistorySourceScan,
 } from "../../../src/agent-session-history/legacy-native-history-source-scan";
-import { loadTaskConversationHistoryPage } from "../../../src/agent-session-history/task-conversation-history-page";
+import {
+	loadTaskConversationHistoryMessageBodies,
+	loadTaskConversationHistoryPage,
+	readMultipleTranscriptLinesAtOffsetsViaStreamScan,
+} from "../../../src/agent-session-history/task-conversation-history-page";
 import {
 	getCodexConversationMigrationRecordPath,
 	prepareManagedCodexConversationStorageHome,
@@ -1422,6 +1426,431 @@ it("缺失的 Claude 项目目录经轮询收敛，目录出现后重新扫描",
 	await rescan?.completion;
 	expect(rescan).not.toBe(first);
 	expect(rescan?.files.has(transcript)).toBe(true);
+});
+
+describe("骨架模式、主对话无上限分页、增量推进与 O(1) 正文按需读取", () => {
+	it("skeleton 模式剥离 >256B 次要正文并保留 ≤256B 短内容及全部主消息，且支持按主对话条数无记录上限分页", async () => {
+		const largeOutput = `${"工具大输出行\n".repeat(40)}TAIL_MARKER`;
+		const records: unknown[] = [{ type: "session_meta", payload: { id: "native", source: "cli" } }];
+		// 25 primary turns, each with 6 tool records (total 150+ records > old 100 cap)
+		for (let turn = 0; turn < 25; turn += 1) {
+			records.push({
+				type: "response_item",
+				payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `主回答 ${turn}` }] },
+			});
+			for (let step = 0; step < 3; step += 1) {
+				const callId = `call-${turn}-${step}`;
+				records.push({
+					type: "response_item",
+					payload: {
+						type: "function_call",
+						name: "exec_command",
+						call_id: callId,
+						arguments: JSON.stringify({ cmd: `echo turn-${turn}-step-${step}` }),
+					},
+				});
+				records.push({
+					type: "response_item",
+					payload: {
+						type: "function_call_output",
+						call_id: callId,
+						output: step === 0 ? largeOutput : "ok",
+					},
+				});
+			}
+		}
+		const f = await fixture("codex", records);
+		const page1 = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: {
+				...f.input.request,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				primaryMessageLimit: 20,
+			},
+		});
+
+		expect(page1.availability).toBe("available");
+		expect(page1.detailLevel).toBe("skeleton");
+		expect(page1.deltaMode).toBe("full_page");
+		expect(page1.snapshotHeadCursor).toBeTruthy();
+		// 20 primary messages + 20 * 6 tool records = 140 records (> 100 old cap!)
+		const primaryMessagesPage1 = page1.messages.filter((m) => m.role === "assistant");
+		expect(primaryMessagesPage1).toHaveLength(20);
+		expect(page1.messages.length).toBeGreaterThan(100);
+		expect(primaryMessagesPage1[0]?.content).toBe("主回答 5");
+		expect(primaryMessagesPage1.at(-1)?.content).toBe("主回答 24");
+
+		const deferredTools = page1.messages.filter((m) => m.meta?.deferredBody);
+		expect(deferredTools.length).toBe(20);
+		for (const msg of deferredTools) {
+			expect(msg.content).toBe("");
+			expect(msg.meta?.deferredBody?.byteLength).toBe(Buffer.byteLength(largeOutput, "utf8"));
+			expect(msg.meta?.contentSummary).toContain("工具大输出行");
+		}
+		// Short "ok" outputs (<= 256B) remain inline without deferredBody
+		const inlineShortResults = page1.messages.filter(
+			(m) => m.role === "tool" && m.meta?.toolRole === "result" && !m.meta?.deferredBody,
+		);
+		expect(inlineShortResults.length).toBeGreaterThanOrEqual(40);
+		expect(inlineShortResults[0]?.content).toBe("ok");
+
+		// Older page loads remaining 5 primary messages cleanly
+		expect(page1.nextCursor).toBeTruthy();
+		const page2 = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: {
+				...f.input.request,
+				cursor: page1.nextCursor,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				primaryMessageLimit: 20,
+			},
+		});
+		expect(page2.nextCursor).toBeNull();
+		const primaryMessagesPage2 = page2.messages.filter((m) => m.role === "assistant");
+		expect(primaryMessagesPage2.map((m) => m.content)).toEqual([
+			"主回答 0",
+			"主回答 1",
+			"主回答 2",
+			"主回答 3",
+			"主回答 4",
+		]);
+
+		// O(1) batch seek reads deferred bodies out-of-order and returns them in requested order
+		const locatorA = deferredTools[10]?.meta?.deferredBody?.locator;
+		const locatorB = deferredTools[2]?.meta?.deferredBody?.locator;
+		const headCursor1 = page1.snapshotHeadCursor;
+		if (!locatorA || !locatorB || !headCursor1) {
+			throw new Error("缺少预期的 deferredBody 定位器或 snapshotHeadCursor");
+		}
+		const locators = [locatorA, locatorB];
+		const bodiesRes = await loadTaskConversationHistoryMessageBodies({
+			card: f.input.card,
+			sessions: f.input.sessions,
+			request: {
+				workspaceTaskId: "task",
+				taskConversationSessionId: "task",
+				snapshotHeadCursor: headCursor1,
+				locators,
+			},
+		});
+		expect(bodiesRes.availability).toBe("available");
+		expect(bodiesRes.bodies).toHaveLength(2);
+		expect(bodiesRes.bodies[0]?.messageId).toBe(locators[0]?.messageId);
+		expect(bodiesRes.bodies[0]?.content).toBe(largeOutput);
+		expect(bodiesRes.bodies[1]?.messageId).toBe(locators[1]?.messageId);
+		expect(bodiesRes.bodies[1]?.content).toBe(largeOutput);
+	});
+
+	it("支持 afterSnapshotCursor 增量推进：无变化返回 unchanged，追加返回 incremental_append（含 Codex 去重），改写同往返返回 reset_required", async () => {
+		const f = await fixture("codex", [
+			{ type: "session_meta", payload: { id: "native", source: "cli" } },
+			{
+				type: "response_item",
+				payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "第一轮" }] },
+			},
+		]);
+		const first = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: { ...f.input.request, transcriptReadConsistency: "stable_snapshot", detailLevel: "skeleton" },
+		});
+		expect(first.snapshotHeadCursor).toBeTruthy();
+
+		// Unchanged probe
+		const unchanged = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: {
+				...f.input.request,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				afterSnapshotCursor: first.snapshotHeadCursor,
+			},
+		});
+		expect(unchanged.deltaMode).toBe("unchanged");
+		expect(unchanged.messages).toEqual([]);
+
+		// Append duplicate event_msg + response_item pair and a new tool call
+		await appendFile(
+			f.path,
+			`${[
+				{ type: "event_msg", payload: { type: "agent_message", message: "第一轮" } },
+				{
+					type: "response_item",
+					payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "第二轮" }] },
+				},
+			]
+				.map((r) => JSON.stringify(r))
+				.join("\n")}\n`,
+		);
+		const appended = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: {
+				...f.input.request,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				afterSnapshotCursor: first.snapshotHeadCursor,
+			},
+		});
+		expect(appended.deltaMode).toBe("incremental_append");
+		expect(appended.messages.map((m) => m.content)).toEqual(["第二轮"]);
+		expect(appended.snapshotHeadCursor).not.toBe(first.snapshotHeadCursor);
+
+		// Rewrite prefix -> single-RTT reset_required fallback
+		const currentText = await readFile(f.path, "utf8");
+		await writeFile(f.path, currentText.replaceAll("第一轮", "改写轮"));
+		const reset = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: {
+				...f.input.request,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				afterSnapshotCursor: appended.snapshotHeadCursor,
+			},
+		});
+		expect(reset.deltaMode).toBe("reset_required");
+		expect(reset.messages.map((m) => m.content)).toEqual(["改写轮", "第二轮"]);
+
+		// Old snapshotHeadCursor is rejected by O(1) body loader after rewrite
+		const oldHeadCursor = appended.snapshotHeadCursor;
+		if (!oldHeadCursor) {
+			throw new Error("缺少增量推进的 snapshotHeadCursor");
+		}
+		const invalidBodies = await loadTaskConversationHistoryMessageBodies({
+			card: f.input.card,
+			sessions: f.input.sessions,
+			request: {
+				workspaceTaskId: "task",
+				taskConversationSessionId: "task",
+				snapshotHeadCursor: oldHeadCursor,
+				locators: [{ messageId: "x", segmentThreadId: null, byteOffset: 0, subIndex: 0 }],
+			},
+		});
+		expect(invalidBodies.availability).toBe("unavailable");
+		expect(invalidBodies.unavailabilityReason).toBe("snapshot_invalid");
+	});
+
+	it("Claude 增量推进检测分支切换（Rewind）并自动在同一次往返中 reset_required", async () => {
+		const f = await fixture("claude", [
+			claudeMessage("u1", null, "user", "问题 1"),
+			claudeMessage("a1", "u1", "assistant", [{ type: "text", text: "回答 1" }]),
+		]);
+		const first = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: { ...f.input.request, transcriptReadConsistency: "stable_snapshot", detailLevel: "skeleton" },
+		});
+		expect(first.messages.map((m) => m.content)).toEqual(["问题 1", "回答 1"]);
+
+		// Normal linear continuation
+		await appendFile(
+			f.path,
+			`${JSON.stringify(claudeMessage("u2", "a1", "user", "问题 2"))}\n${JSON.stringify(claudeMessage("a2", "u2", "assistant", [{ type: "text", text: "回答 2" }]))}\n`,
+		);
+		const linear = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: {
+				...f.input.request,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				afterSnapshotCursor: first.snapshotHeadCursor,
+			},
+		});
+		expect(linear.deltaMode).toBe("incremental_append");
+		expect(linear.messages.map((m) => m.content)).toEqual(["问题 2", "回答 2"]);
+
+		// Rewind/branch switch pointing back to u1 instead of a2
+		await appendFile(
+			f.path,
+			`${JSON.stringify(claudeMessage("a1-alt", "u1", "assistant", [{ type: "text", text: "分支回答" }]))}\n`,
+		);
+		const branched = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: {
+				...f.input.request,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				afterSnapshotCursor: linear.snapshotHeadCursor,
+			},
+		});
+		expect(branched.deltaMode).toBe("reset_required");
+		expect(branched.messages.map((m) => m.content)).toEqual(["问题 1", "分支回答"]);
+	});
+
+	it("O(1) 批量取正文对单个坏定位返回项级错误而不阻断同批有效条目", async () => {
+		const bigBody = "A".repeat(400);
+		const f = await fixture("claude", [
+			claudeMessage("u1", null, "user", "run"),
+			claudeMessage("a1", "u1", "assistant", [
+				{ type: "thinking", thinking: bigBody },
+				{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "src/a.ts", extra: bigBody } },
+			]),
+		]);
+		const page = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: { ...f.input.request, transcriptReadConsistency: "stable_snapshot", detailLevel: "skeleton" },
+		});
+		const deferred = page.messages.filter((m) => m.meta?.deferredBody);
+		expect(deferred).toHaveLength(2);
+		const loc0 = deferred[0]?.meta?.deferredBody?.locator;
+		const loc1 = deferred[1]?.meta?.deferredBody?.locator;
+		const pageHeadCursor = page.snapshotHeadCursor;
+		if (!loc0 || !loc1 || !pageHeadCursor) {
+			throw new Error("缺少预期的定位器或 snapshotHeadCursor");
+		}
+		// Same byteOffset (two subIndices on line 2) + one invalid locator
+		const result = await loadTaskConversationHistoryMessageBodies({
+			card: f.input.card,
+			sessions: f.input.sessions,
+			request: {
+				workspaceTaskId: "task",
+				taskConversationSessionId: "task",
+				snapshotHeadCursor: pageHeadCursor,
+				locators: [loc0, { messageId: "bad-id", segmentThreadId: null, byteOffset: 999999, subIndex: 0 }, loc1],
+			},
+		});
+		expect(result.availability).toBe("partially_available");
+		expect(result.bodies[0]?.content).toBe(bigBody);
+		expect(result.bodies[1]?.error).toBeTruthy();
+		expect(result.bodies[2]?.content).toContain("src/a.ts");
+	});
+
+	it("detailLevel=skeleton 未强制 stable_snapshot 时：无原生文件可回落 retainedMessages，有原生文件仍生成 snapshotHeadCursor", async () => {
+		const retainedSummary: RuntimeTaskSessionSummary = {
+			taskId: "task",
+			agentId: "omp",
+			workspacePath: "/tmp/acp-ws",
+			state: "idle",
+			pid: null,
+			startedAt: null,
+			updatedAt: 1,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+		};
+		const retainedPage = await loadTaskConversationHistoryPage({
+			request: {
+				workspaceTaskId: "task",
+				taskConversationSessionId: "task",
+				detailLevel: "skeleton",
+				primaryMessageLimit: 20,
+			},
+			card,
+			sessions: { task: retainedSummary },
+			retainedMessages: [{ id: "acp-1", role: "assistant", content: "ACP 内存保留消息", createdAt: 1 }],
+		});
+		expect(retainedPage.availability).toBe("partially_available");
+		expect(retainedPage.messages.map((m) => m.content)).toEqual(["ACP 内存保留消息"]);
+		expect(retainedPage.taskIncarnationCreatedAtEpochMs).toBe(card.createdAt);
+
+		const f = await fixture("claude", [claudeMessage("u1", null, "user", "原生骨架")]);
+		const nativeSkeleton = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: { ...f.input.request, detailLevel: "skeleton", primaryMessageLimit: 20 },
+		});
+		expect(nativeSkeleton.availability).toBe("available");
+		expect(nativeSkeleton.snapshotHeadCursor).toBeTruthy();
+		expect(nativeSkeleton.taskIncarnationCreatedAtEpochMs).toBe(card.createdAt);
+	});
+
+	it("Codex 尾记录已在首读配对抵消时清空 tailEnvelope，后续同文新回合不被误吞", async () => {
+		const f = await fixture("codex", [
+			{ type: "session_meta", payload: { id: "native", source: "cli" } },
+			{
+				type: "response_item",
+				timestamp: 100,
+				payload: { type: "message", role: "user", content: [{ type: "input_text", text: "继续" }] },
+			},
+			{ type: "event_msg", timestamp: 101, payload: { type: "user_message", message: "继续" } },
+		]);
+		const first = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: { ...f.input.request, transcriptReadConsistency: "stable_snapshot", detailLevel: "skeleton" },
+		});
+		expect(first.messages.map((m) => m.content)).toEqual(["继续"]);
+		// 用户下一轮再次输入完全相同的文本「继续」
+		await appendFile(
+			f.path,
+			`${[
+				{
+					type: "response_item",
+					timestamp: 200,
+					payload: { type: "message", role: "user", content: [{ type: "input_text", text: "继续" }] },
+				},
+				{ type: "event_msg", timestamp: 201, payload: { type: "user_message", message: "继续" } },
+			]
+				.map((r) => JSON.stringify(r))
+				.join("\n")}\n`,
+		);
+		const delta = await loadTaskConversationHistoryPage({
+			...f.input,
+			request: {
+				...f.input.request,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				afterSnapshotCursor: first.snapshotHeadCursor,
+			},
+		});
+		expect(delta.deltaMode).toBe("incremental_append");
+		expect(delta.messages.map((m) => m.content)).toEqual(["继续"]);
+	});
+
+	it("readMultipleTranscriptLinesAtOffsetsViaStreamScan 单次流扫描跨块提取多行并拒绝非换行边界偏移", async () => {
+		const line0 = '{"n":0}';
+		const line1 = '{"n":1,"text":"hello"}';
+		const line2 = '{"n":2,"text":"world"}';
+		const content = Buffer.from(`${line0}\n${line1}\n${line2}\n`, "utf8");
+		const offset1 = Buffer.byteLength(`${line0}\n`, "utf8");
+		const offset2 = offset1 + Buffer.byteLength(`${line1}\n`, "utf8");
+		let scanCalls = 0;
+		const fakeStreamingHandle = {
+			streamingRangeReads: true,
+			read: vi.fn(),
+			stat: vi.fn(),
+			close: vi.fn(),
+			scanPrefix: async (endByteOffset: number, inspectChunk: (chunk: Uint8Array) => void) => {
+				scanCalls += 1;
+				// 故意按 5 字节极小分片输送，覆盖换行符恰好落在分片尾部的边界情况
+				for (let pos = 0; pos < endByteOffset; pos += 5) {
+					inspectChunk(content.subarray(pos, Math.min(endByteOffset, pos + 5)));
+				}
+			},
+		};
+		const results = await readMultipleTranscriptLinesAtOffsetsViaStreamScan(
+			fakeStreamingHandle,
+			[0, offset1, offset1 + 2, offset2],
+			content.length,
+		);
+		expect(scanCalls).toBe(1);
+		expect(fakeStreamingHandle.read).not.toHaveBeenCalled();
+		expect(results.get(0)?.text).toBe(line0);
+		expect(results.get(offset1)?.text).toBe(line1);
+		expect(results.get(offset1 + 2)?.error).toContain("换行边界");
+		expect(results.get(offset2)?.text).toBe(line2);
+
+		// 仅提取首行时，读完目标行应立即返回 false 终止后续分片解压扫描
+		let scannedBytes = 0;
+		const hugeHandle = {
+			streamingRangeReads: true,
+			read: vi.fn(),
+			stat: vi.fn(),
+			close: vi.fn(),
+			scanPrefix: async (endByteOffset: number, inspectChunk: (chunk: Uint8Array) => unknown) => {
+				const tailPadding = Buffer.alloc(4096, 65);
+				const fullChunks = [Buffer.from(`${line0}\n`, "utf8"), tailPadding, tailPadding, tailPadding];
+				for (const chunk of fullChunks) {
+					scannedBytes += chunk.length;
+					if (inspectChunk(chunk) === false || scannedBytes >= endByteOffset) {
+						break;
+					}
+				}
+			},
+		};
+		const earlyStopResults = await readMultipleTranscriptLinesAtOffsetsViaStreamScan(hugeHandle, [0], 100_000);
+		expect(earlyStopResults.get(0)?.text).toBe(line0);
+		expect(scannedBytes).toBe(Buffer.byteLength(`${line0}\n`, "utf8"));
+	});
 });
 
 it("未压缩大 Codex 转录首开避免 5× 全文件哈希与 64KB 细碎读取，且仍能检测快照篡改与截断", async () => {

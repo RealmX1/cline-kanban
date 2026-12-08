@@ -5317,6 +5317,31 @@ export type RuntimeTaskAgentUserDecisionResolveResponse = z.infer<
 	typeof runtimeTaskAgentUserDecisionResolveResponseSchema
 >;
 
+export const runtimeTaskConversationHistoryBodyLocatorSchema = z.object({
+	messageId: z.string().min(1),
+	segmentThreadId: z.string().nullable(),
+	byteOffset: z.number().int().nonnegative(),
+	subIndex: z.number().int().nonnegative(),
+});
+export type RuntimeTaskConversationHistoryBodyLocator = z.infer<typeof runtimeTaskConversationHistoryBodyLocatorSchema>;
+
+export const runtimeTaskChatMessageDeferredBodySchema = z.object({
+	byteLength: z.number().int().nonnegative(),
+	lineCount: z.number().int().nonnegative().optional(),
+	locator: runtimeTaskConversationHistoryBodyLocatorSchema,
+});
+export type RuntimeTaskChatMessageDeferredBody = z.infer<typeof runtimeTaskChatMessageDeferredBodySchema>;
+
+export const runtimeTaskChatStructuredToolCallSchema = z.object({
+	terminalOutputText: z.string().optional(),
+	protocolMetadata: z.record(z.string(), z.unknown()).optional(),
+	rawInput: z.unknown().optional(),
+	rawOutput: z.unknown().optional(),
+	content: z.array(z.unknown()).nullish(),
+	locations: z.array(z.object({ path: z.string(), line: z.number().nullish() })).nullish(),
+});
+export type RuntimeTaskChatStructuredToolCall = z.infer<typeof runtimeTaskChatStructuredToolCallSchema>;
+
 export const runtimeTaskChatMessageSchema = z.object({
 	id: z.string(),
 	role: z.enum(["user", "assistant", "system", "tool", "reasoning", "status"]),
@@ -5331,6 +5356,7 @@ export const runtimeTaskChatMessageSchema = z.object({
 			toolName: z.string().nullable().optional(),
 			hookEventName: z.string().nullable().optional(),
 			toolCallId: z.string().nullable().optional(),
+			toolRole: z.enum(["call", "result", "combined"]).optional(),
 			streamType: z.string().nullable().optional(),
 			messageKind: z.string().nullable().optional(),
 			displayRole: z.string().nullable().optional(),
@@ -5338,22 +5364,15 @@ export const runtimeTaskChatMessageSchema = z.object({
 			source: z.string().nullable().optional(),
 			idempotencyKey: z.string().nullable().optional(),
 			promptSha256: z.string().nullable().optional(),
+			contentSummary: z.string().max(300).optional(),
+			deferredBody: runtimeTaskChatMessageDeferredBodySchema.optional(),
 			// ACP 会话专用：工具调用的语义类别与状态，用于聊天面板给工具消息选图标/配色。
 			// 其余富信息（diff、文件位置、plan 条目）直接渲染进 content 的 markdown，
 			// 以复用既有的 markdown 渲染器，避免为每种结构再造一套 schema 与渲染分支。
 			toolKind: z.string().nullable().optional(),
 			toolCallStatus: z.string().nullable().optional(),
 			// 原文用于展开和导出，展示摘要不得替代完整协议内容。
-			structuredToolCall: z
-				.object({
-					terminalOutputText: z.string().optional(),
-					protocolMetadata: z.record(z.string(), z.unknown()).optional(),
-					rawInput: z.unknown().optional(),
-					rawOutput: z.unknown().optional(),
-					content: z.array(z.unknown()).nullish(),
-					locations: z.array(z.object({ path: z.string(), line: z.number().nullish() })).nullish(),
-				})
-				.optional(),
+			structuredToolCall: runtimeTaskChatStructuredToolCallSchema.optional(),
 			// 等待用户拍板的决策（ACP 的 session/request_permission 与 form 型 elicitation）。
 			// 挂在消息上而不是另开一条 UI 通道：决策天然属于会话流的一部分，且刷新/重连后
 			// 能随消息历史一起恢复，不会丢。
@@ -5443,11 +5462,25 @@ export const runtimeTaskFileDownloadRequestSchema = runtimeTaskFileIdentityReque
 export type RuntimeTaskFileDownloadRequest = z.infer<typeof runtimeTaskFileDownloadRequestSchema>;
 
 // 任务工作台的只读历史，与会启动或恢复 agent 的聊天操作分开。
+export const runtimeTaskConversationHistoryDetailLevelSchema = z.enum(["full", "skeleton"]);
+export type RuntimeTaskConversationHistoryDetailLevel = z.infer<typeof runtimeTaskConversationHistoryDetailLevelSchema>;
+
+export const runtimeTaskConversationHistoryDeltaModeSchema = z.enum([
+	"full_page",
+	"incremental_append",
+	"unchanged",
+	"reset_required",
+]);
+export type RuntimeTaskConversationHistoryDeltaMode = z.infer<typeof runtimeTaskConversationHistoryDeltaModeSchema>;
+
 export const runtimeTaskConversationHistoryPageRequestSchema = z.object({
 	workspaceTaskId: z.string().min(1),
 	taskConversationSessionId: z.string().min(1),
 	cursor: z.string().max(32768).nullish(),
 	transcriptReadConsistency: z.enum(["strict_revision", "stable_snapshot"]).optional(),
+	detailLevel: runtimeTaskConversationHistoryDetailLevelSchema.optional(),
+	primaryMessageLimit: z.number().int().min(1).max(100).optional(),
+	afterSnapshotCursor: z.string().max(32768).nullish(),
 });
 export type RuntimeTaskConversationHistoryPageRequest = z.infer<typeof runtimeTaskConversationHistoryPageRequestSchema>;
 export const runtimeTaskConversationHistoryPageResponseSchema = z.object({
@@ -5472,9 +5505,142 @@ export const runtimeTaskConversationHistoryPageResponseSchema = z.object({
 			searchedDirectories: z.array(z.string()),
 		})
 		.optional(),
+	snapshotHeadCursor: z.string().nullable().optional(),
+	deltaMode: runtimeTaskConversationHistoryDeltaModeSchema.optional(),
+	detailLevel: runtimeTaskConversationHistoryDetailLevelSchema.optional(),
+	taskIncarnationCreatedAtEpochMs: z.number().int().nonnegative().nullable().optional(),
 });
 export type RuntimeTaskConversationHistoryPageResponse = z.infer<
 	typeof runtimeTaskConversationHistoryPageResponseSchema
+>;
+
+export const runtimeTaskConversationHistoryMessageBodiesRequestSchema = z.object({
+	workspaceTaskId: z.string().min(1),
+	taskConversationSessionId: z.string().min(1),
+	snapshotHeadCursor: z.string().min(1).max(32768),
+	locators: z.array(runtimeTaskConversationHistoryBodyLocatorSchema).min(1).max(100),
+});
+export type RuntimeTaskConversationHistoryMessageBodiesRequest = z.infer<
+	typeof runtimeTaskConversationHistoryMessageBodiesRequestSchema
+>;
+
+export const runtimeTaskConversationHistoryMessageBodyItemSchema = z.object({
+	messageId: z.string().min(1),
+	content: z.string(),
+	structuredToolCall: runtimeTaskChatStructuredToolCallSchema.optional(),
+	error: z.string().optional(),
+});
+export type RuntimeTaskConversationHistoryMessageBodyItem = z.infer<
+	typeof runtimeTaskConversationHistoryMessageBodyItemSchema
+>;
+
+export const runtimeTaskConversationHistoryMessageBodiesResponseSchema = z.object({
+	availability: z.enum(["available", "partially_available", "unavailable"]),
+	bodies: z.array(runtimeTaskConversationHistoryMessageBodyItemSchema),
+	notice: z.string().nullable(),
+	unavailabilityReason: z
+		.enum(["binding_pending", "source_unavailable", "identity_mismatch", "snapshot_invalid"])
+		.optional(),
+});
+export type RuntimeTaskConversationHistoryMessageBodiesResponse = z.infer<
+	typeof runtimeTaskConversationHistoryMessageBodiesResponseSchema
+>;
+
+export const runtimeTaskConversationHistoryCacheCompletenessSchema = z.enum([
+	"skeleton_only",
+	"partial_bodies",
+	"full_downloaded",
+]);
+export type RuntimeTaskConversationHistoryCacheCompleteness = z.infer<
+	typeof runtimeTaskConversationHistoryCacheCompletenessSchema
+>;
+
+export const runtimeCachedTaskConversationHistorySessionSchema = z.object({
+	workspaceId: z.string().min(1),
+	workspaceTaskId: z.string().min(1),
+	taskIncarnationCreatedAtEpochMs: z.number().int().nonnegative().nullable(),
+	taskConversationSessionId: z.string().min(1),
+	capturedAtEpochMs: z.number().int().nonnegative(),
+	lastSyncedAtEpochMs: z.number().int().nonnegative(),
+	completeness: runtimeTaskConversationHistoryCacheCompletenessSchema,
+	totalDeferredItemCount: z.number().int().nonnegative(),
+	cachedDeferredBodyCount: z.number().int().nonnegative(),
+	estimatedRemainingBodyBytes: z.number().int().nonnegative(),
+	snapshotHeadCursor: z.string().nullable(),
+	nextCursor: z.string().nullable(),
+	availability: z.enum(["available", "partially_available", "unavailable"]),
+	notice: z.string().nullable(),
+	nativeHistorySource: z.literal("verified_read_only").optional(),
+	messages: z.array(runtimeTaskChatMessageSchema),
+});
+export type RuntimeCachedTaskConversationHistorySession = z.infer<
+	typeof runtimeCachedTaskConversationHistorySessionSchema
+>;
+
+export const runtimeCachedTaskConversationHistorySummarySchema = z.object({
+	workspaceId: z.string().min(1),
+	workspaceTaskId: z.string().min(1),
+	taskIncarnationCreatedAtEpochMs: z.number().int().nonnegative().nullable(),
+	taskConversationSessionId: z.string().min(1),
+	capturedAtEpochMs: z.number().int().nonnegative(),
+	lastSyncedAtEpochMs: z.number().int().nonnegative(),
+	completeness: runtimeTaskConversationHistoryCacheCompletenessSchema,
+	messageCount: z.number().int().nonnegative(),
+	totalDeferredItemCount: z.number().int().nonnegative(),
+	cachedDeferredBodyCount: z.number().int().nonnegative(),
+	estimatedRemainingBodyBytes: z.number().int().nonnegative(),
+	hasOlderPages: z.boolean(),
+});
+export type RuntimeCachedTaskConversationHistorySummary = z.infer<
+	typeof runtimeCachedTaskConversationHistorySummarySchema
+>;
+
+export const runtimeTaskConversationHistoryCacheReadRequestSchema = z.object({
+	workspaceId: z.string().min(1),
+	workspaceTaskId: z.string().min(1),
+	taskConversationSessionId: z.string().min(1),
+	taskIncarnationCreatedAtEpochMs: z.number().int().nonnegative().nullish(),
+});
+export type RuntimeTaskConversationHistoryCacheReadRequest = z.infer<
+	typeof runtimeTaskConversationHistoryCacheReadRequestSchema
+>;
+
+export const runtimeTaskConversationHistoryCacheReadResponseSchema = z.object({
+	cached: runtimeCachedTaskConversationHistorySessionSchema.nullable(),
+});
+export type RuntimeTaskConversationHistoryCacheReadResponse = z.infer<
+	typeof runtimeTaskConversationHistoryCacheReadResponseSchema
+>;
+
+export const runtimeTaskConversationHistoryCacheListForWorkspaceRequestSchema = z.object({
+	workspaceId: z.string().min(1),
+});
+export type RuntimeTaskConversationHistoryCacheListForWorkspaceRequest = z.infer<
+	typeof runtimeTaskConversationHistoryCacheListForWorkspaceRequestSchema
+>;
+
+export const runtimeTaskConversationHistoryCacheListForWorkspaceResponseSchema = z.object({
+	sessions: z.array(runtimeCachedTaskConversationHistorySummarySchema),
+});
+export type RuntimeTaskConversationHistoryCacheListForWorkspaceResponse = z.infer<
+	typeof runtimeTaskConversationHistoryCacheListForWorkspaceResponseSchema
+>;
+
+export const runtimeTaskConversationHistoryCacheClearSessionRequestSchema = z.object({
+	workspaceId: z.string().min(1),
+	workspaceTaskId: z.string().min(1),
+	taskConversationSessionId: z.string().min(1),
+	taskIncarnationCreatedAtEpochMs: z.number().int().nonnegative().nullish(),
+});
+export type RuntimeTaskConversationHistoryCacheClearSessionRequest = z.infer<
+	typeof runtimeTaskConversationHistoryCacheClearSessionRequestSchema
+>;
+
+export const runtimeTaskConversationHistoryCacheClearSessionResponseSchema = z.object({
+	removed: z.boolean(),
+});
+export type RuntimeTaskConversationHistoryCacheClearSessionResponse = z.infer<
+	typeof runtimeTaskConversationHistoryCacheClearSessionResponseSchema
 >;
 
 // EXPERIMENT_NODE: 本轮侧会话不接收独立探索模式；未来按用户需求和底层会话能力重新评估开放边界。

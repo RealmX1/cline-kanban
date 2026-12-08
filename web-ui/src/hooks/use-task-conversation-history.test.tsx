@@ -2,10 +2,27 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useTaskConversationHistory } from "@/hooks/use-task-conversation-history";
-import type { RuntimeTaskConversationHistoryPageResponse } from "@/runtime/types";
+import {
+	buildTaskConversationHistoryClientCacheKey,
+	getTaskConversationHistoryClientCacheEntry,
+	resetTaskConversationHistoryClientCacheForTests,
+} from "@/runtime/task-conversation-history-client-cache";
+import type {
+	RuntimeCachedTaskConversationHistorySession,
+	RuntimeTaskConversationHistoryMessageBodiesResponse,
+	RuntimeTaskConversationHistoryPageResponse,
+} from "@/runtime/types";
 
-const fetchPage = vi.hoisted(() => vi.fn());
-vi.mock("@/runtime/task-conversation-history-query", () => ({ fetchTaskConversationHistoryPage: fetchPage }));
+const { fetchPage, fetchBodies, readCached } = vi.hoisted(() => ({
+	fetchPage: vi.fn(),
+	fetchBodies: vi.fn(),
+	readCached: vi.fn(),
+}));
+vi.mock("@/runtime/task-conversation-history-query", () => ({
+	fetchTaskConversationHistoryPage: fetchPage,
+	fetchTaskConversationHistoryMessageBodies: fetchBodies,
+	readCachedTaskConversationHistory: readCached,
+}));
 type History = ReturnType<typeof useTaskConversationHistory>;
 let captured: History;
 const globalThisWithReactActEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -13,11 +30,15 @@ function Harness({
 	workspaceId,
 	sessionId = "main",
 	stable = false,
+	detailLevel,
+	offlineOnly = false,
 	bindingKey,
 }: {
 	workspaceId: string;
 	sessionId?: string;
 	stable?: boolean;
+	detailLevel?: "full" | "skeleton";
+	offlineOnly?: boolean;
 	bindingKey?: string;
 }) {
 	captured = useTaskConversationHistory({
@@ -25,6 +46,8 @@ function Harness({
 		workspaceTaskId: "task",
 		taskConversationSessionId: sessionId,
 		...(stable ? { transcriptReadConsistency: "stable_snapshot" as const } : {}),
+		...(detailLevel ? { detailLevel } : {}),
+		offlineOnly,
 		nativeTranscriptBindingKey: bindingKey,
 	});
 	return <div>{captured.page?.messages.map((message) => message.content).join("|")}</div>;
@@ -37,7 +60,7 @@ function page(content: string, nextCursor: string | null = null): RuntimeTaskCon
 		notice: null,
 	};
 }
-describe("只读历史分页与查询归属", () => {
+describe("只读历史分页、SWR 缓存与离线按需加载", () => {
 	let root: Root;
 	let container: HTMLDivElement;
 	let previousActEnvironment: boolean | undefined;
@@ -46,11 +69,15 @@ describe("只读历史分页与查询归属", () => {
 		globalThisWithReactActEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
 		container = document.createElement("div");
 		root = createRoot(container);
+		resetTaskConversationHistoryClientCacheForTests();
 		fetchPage.mockReset();
+		fetchBodies.mockReset();
+		readCached.mockReset().mockResolvedValue(null);
 	});
 	afterEach(() => {
 		act(() => root.unmount());
 		vi.useRealTimers();
+		resetTaskConversationHistoryClientCacheForTests();
 		globalThisWithReactActEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
 	});
 	it("读取最新页后可以加载更早记录，保持时间顺序", async () => {
@@ -91,12 +118,13 @@ describe("只读历史分页与查询归属", () => {
 		await act(async () => captured.refresh());
 		expect(container.textContent).toBe("重新读取");
 	});
-	it("刷新失败保留已加载内容", async () => {
+	it("刷新失败保留已加载内容并切入离线缓存降级态", async () => {
 		fetchPage.mockResolvedValueOnce(page("已读")).mockRejectedValueOnce(new Error("读取失败"));
 		await act(async () => root.render(<Harness workspaceId="project" />));
 		await act(async () => captured.refresh());
 		expect(container.textContent).toBe("已读");
 		expect(captured.error).toBe("读取失败");
+		expect(captured.cacheFallbackMode).toBe("offline_cache");
 	});
 	it("稳定快照的临时错误最多自动重试两次，身份错误不重试", async () => {
 		vi.useFakeTimers();
@@ -276,6 +304,376 @@ describe("只读历史分页与查询归属", () => {
 		for (let attempt = 0; attempt < 100; attempt++) await act(async () => vi.advanceTimersByTimeAsync(2_000));
 		expect(captured.error).toContain("自动重查已达到等待上限");
 		expect(captured.page?.nativeHistoryLookup?.searchedDirectories).toEqual(["/native/history"]);
+	});
+
+	it("L2 缓存命中时先瞬时呈现，再凭 afterSnapshotCursor 增量同步；对端离线时保留缓存", async () => {
+		const l2Cached: RuntimeCachedTaskConversationHistorySession = {
+			workspaceId: "peer12345678~remote",
+			workspaceTaskId: "task",
+			taskIncarnationCreatedAtEpochMs: 1,
+			taskConversationSessionId: "main",
+			capturedAtEpochMs: 1000,
+			lastSyncedAtEpochMs: 1000,
+			completeness: "skeleton_only",
+			totalDeferredItemCount: 0,
+			cachedDeferredBodyCount: 0,
+			estimatedRemainingBodyBytes: 0,
+			snapshotHeadCursor: "head-v1",
+			nextCursor: null,
+			availability: "available",
+			notice: null,
+			messages: [{ id: "m1", role: "assistant", content: "缓存旧轮次", createdAt: 1 }],
+		};
+		readCached.mockResolvedValueOnce(l2Cached);
+		let resolveUpstream: (res: RuntimeTaskConversationHistoryPageResponse) => void = () => {};
+		fetchPage.mockReturnValueOnce(
+			new Promise<RuntimeTaskConversationHistoryPageResponse>((resolve) => {
+				resolveUpstream = resolve;
+			}),
+		);
+		await act(async () => root.render(<Harness workspaceId="peer12345678~remote" stable detailLevel="skeleton" />));
+		// While upstream is still pending, L2 cache is already rendered!
+		expect(container.textContent).toBe("缓存旧轮次");
+		expect(captured.cacheSource).toBe("disk_l2");
+		expect(captured.isRefreshing).toBe(true);
+		expect(fetchPage).toHaveBeenCalledWith(
+			"peer12345678~remote",
+			expect.objectContaining({
+				afterSnapshotCursor: "head-v1",
+				detailLevel: "skeleton",
+			}),
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+
+		await act(async () =>
+			resolveUpstream({
+				availability: "available",
+				messages: [{ id: "m2", role: "assistant", content: "增量新轮次", createdAt: 2 }],
+				nextCursor: null,
+				notice: null,
+				snapshotHeadCursor: "head-v2",
+				deltaMode: "incremental_append",
+				detailLevel: "skeleton",
+			}),
+		);
+		expect(container.textContent).toBe("缓存旧轮次|增量新轮次");
+		expect(captured.cacheSource).toBe("live");
+		expect(captured.snapshotHeadCursor).toBe("head-v2");
+	});
+
+	it("支持单飞按需加载正文与断点续传式增量下载完整离线缓存", async () => {
+		const locator1 = { messageId: "t1", segmentThreadId: null, byteOffset: 100, subIndex: 0 };
+		const locator2 = { messageId: "t2", segmentThreadId: null, byteOffset: 200, subIndex: 0 };
+		fetchPage.mockResolvedValueOnce({
+			availability: "available",
+			nextCursor: "older-cursor",
+			notice: null,
+			snapshotHeadCursor: "head-1",
+			detailLevel: "skeleton",
+			deltaMode: "full_page",
+			messages: [
+				{ id: "a1", role: "assistant", content: "主回答", createdAt: 2 },
+				{
+					id: "t1",
+					role: "tool",
+					content: "",
+					createdAt: 3,
+					meta: { toolName: "exec_command", deferredBody: { byteLength: 600, locator: locator1 } },
+				},
+			],
+		});
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" />));
+
+		// Single-flight load of t1
+		let resolveBody1: (res: RuntimeTaskConversationHistoryMessageBodiesResponse) => void = () => {};
+		fetchBodies.mockReturnValueOnce(
+			new Promise<RuntimeTaskConversationHistoryMessageBodiesResponse>((resolve) => {
+				resolveBody1 = resolve;
+			}),
+		);
+		act(() => {
+			void captured.loadMessageBodies([locator1]);
+			void captured.loadMessageBodies([locator1]); // duplicate call should be deduped
+		});
+		expect(fetchBodies).toHaveBeenCalledTimes(1);
+		await act(async () =>
+			resolveBody1({
+				availability: "available",
+				bodies: [{ messageId: "t1", content: "已单独加载的 t1" }],
+				notice: null,
+			}),
+		);
+		expect(container.textContent).toContain("已单独加载的 t1");
+
+		// Now full offline download should fetch older page (containing t2) and ONLY request locator2 (excluding already-cached t1!)
+		fetchPage.mockResolvedValueOnce({
+			availability: "available",
+			nextCursor: null,
+			notice: null,
+			detailLevel: "skeleton",
+			deltaMode: "full_page",
+			messages: [
+				{
+					id: "t2",
+					role: "tool",
+					content: "",
+					createdAt: 1,
+					meta: { toolName: "read_file", deferredBody: { byteLength: 800, locator: locator2 } },
+				},
+			],
+		});
+		fetchBodies.mockResolvedValueOnce({
+			availability: "available",
+			bodies: [{ messageId: "t2", content: "批量补齐的 t2" }],
+			notice: null,
+		});
+
+		await act(async () => {
+			await captured.downloadFullOfflineCache();
+		});
+
+		expect(fetchBodies).toHaveBeenCalledTimes(2);
+		expect(fetchBodies).toHaveBeenLastCalledWith(
+			"project",
+			expect.objectContaining({
+				snapshotHeadCursor: "head-1",
+				locators: [locator2],
+			}),
+			expect.any(AbortSignal),
+		);
+		expect(captured.offlineDownloadState.status).toBe("completed");
+		expect(captured.deferredSummary.isFullyCached).toBe(true);
+		expect(container.textContent).toContain("批量补齐的 t2");
+	});
+
+	it("401 UNAUTHORIZED 撤权时不重试、立即清空当前页与该对端 L1 缓存，绝不切入 offline_cache", async () => {
+		vi.useFakeTimers();
+		const peerWs = "peer12345678~remote";
+		fetchPage.mockResolvedValueOnce({
+			...page("敏感远端正文"),
+			snapshotHeadCursor: "head-1",
+		});
+		await act(async () => root.render(<Harness workspaceId={peerWs} stable detailLevel="skeleton" />));
+		expect(container.textContent).toBe("敏感远端正文");
+		const cacheKey = buildTaskConversationHistoryClientCacheKey(peerWs, "task", "main", null);
+		expect(getTaskConversationHistoryClientCacheEntry(cacheKey)).not.toBeNull();
+
+		const unauthorizedErr = Object.assign(new Error("访问凭证已被撤销"), {
+			data: { code: "UNAUTHORIZED", httpStatus: 401 },
+		});
+		fetchPage.mockRejectedValueOnce(unauthorizedErr);
+		await act(async () => {
+			await captured.refresh();
+		});
+		// No retry on 401: total calls = 1 (initial) + 1 (refresh) = 2
+		expect(fetchPage).toHaveBeenCalledTimes(2);
+		expect(captured.page).toBeNull();
+		expect(captured.cacheFallbackMode).toBe("live");
+		expect(captured.error).toContain("访问凭证已被撤销");
+		expect(getTaskConversationHistoryClientCacheEntry(cacheKey)).toBeNull();
+	});
+
+	it("Rewind 重置后拒绝旧快照代次的迟到正文，且超 100 locator 按 ≤80 分块请求，下载遇 partially_available 报 error", async () => {
+		const loc1 = { messageId: "t-shared", segmentThreadId: null, byteOffset: 100, subIndex: 0 };
+		fetchPage.mockResolvedValueOnce({
+			availability: "available",
+			nextCursor: null,
+			notice: null,
+			snapshotHeadCursor: "head-before-rewind",
+			detailLevel: "skeleton",
+			deltaMode: "full_page",
+			messages: [
+				{
+					id: "t-shared",
+					role: "tool",
+					content: "",
+					createdAt: 1,
+					meta: { toolName: "exec_command", deferredBody: { byteLength: 400, locator: loc1 } },
+				},
+			],
+		});
+		await act(async () => root.render(<Harness workspaceId="project" stable detailLevel="skeleton" />));
+
+		let resolveStaleBody: (res: RuntimeTaskConversationHistoryMessageBodiesResponse) => void = () => {};
+		fetchBodies.mockReturnValueOnce(
+			new Promise<RuntimeTaskConversationHistoryMessageBodiesResponse>((resolve) => {
+				resolveStaleBody = resolve;
+			}),
+		);
+		act(() => {
+			void captured.loadMessageBodies([loc1]);
+		});
+
+		// Rewind happens while old body request is in-flight!
+		fetchPage.mockResolvedValueOnce({
+			availability: "available",
+			nextCursor: null,
+			notice: null,
+			snapshotHeadCursor: "head-after-rewind",
+			detailLevel: "skeleton",
+			deltaMode: "reset_required",
+			messages: [
+				{
+					id: "t-shared",
+					role: "tool",
+					content: "",
+					createdAt: 2,
+					meta: { toolName: "exec_command", deferredBody: { byteLength: 500, locator: loc1 } },
+				},
+			],
+		});
+		await act(async () => {
+			await captured.refresh();
+		});
+		await act(async () =>
+			resolveStaleBody({
+				availability: "available",
+				bodies: [{ messageId: "t-shared", content: "STALE PRE-REWIND BODY" }],
+				notice: null,
+			}),
+		);
+		expect(captured.page?.messages[0]?.content).toBe("");
+		expect(captured.page?.messages[0]?.meta?.deferredBody?.byteLength).toBe(500);
+
+		// Chunking > 100 locators into <= 80 per call
+		const manyLocators = Array.from({ length: 105 }, (_, i) => ({
+			messageId: `m-${i}`,
+			segmentThreadId: null,
+			byteOffset: 100 + i * 10,
+			subIndex: 0,
+		}));
+		fetchBodies
+			.mockResolvedValueOnce({
+				availability: "available",
+				bodies: manyLocators.slice(0, 80).map((l) => ({ messageId: l.messageId, content: "ok" })),
+				notice: null,
+			})
+			.mockResolvedValueOnce({
+				availability: "available",
+				bodies: manyLocators.slice(80).map((l) => ({ messageId: l.messageId, content: "ok" })),
+				notice: null,
+			});
+		await act(async () => {
+			await captured.loadMessageBodies(manyLocators);
+		});
+		expect(fetchBodies).toHaveBeenCalledTimes(3);
+		expect(fetchBodies.mock.calls[1]?.[1]?.locators).toHaveLength(80);
+		expect(fetchBodies.mock.calls[2]?.[1]?.locators).toHaveLength(25);
+
+		// Download full offline cache when batch returns partially_available with item error -> must report error (not completed)
+		fetchBodies.mockResolvedValueOnce({
+			availability: "partially_available",
+			bodies: [{ messageId: "t-shared", content: "", error: "单条损坏" }],
+			notice: "部分记录正文无法读取。",
+		});
+		let ok = true;
+		await act(async () => {
+			ok = await captured.downloadFullOfflineCache();
+		});
+		expect(ok).toBe(false);
+		expect(captured.offlineDownloadState.status).toBe("error");
+		expect(captured.offlineDownloadState.error).toContain("单条损坏");
+		expect(captured.offlineDownloadState.completedBodies).toBe(0);
+
+		// Rewind during in-flight offline download exits cleanly into error state (never stuck on fetching_bodies)
+		let resolveInFlightDownloadBatch!: (value: RuntimeTaskConversationHistoryMessageBodiesResponse) => void;
+		fetchBodies.mockImplementationOnce(
+			() =>
+				new Promise<RuntimeTaskConversationHistoryMessageBodiesResponse>((resolve) => {
+					resolveInFlightDownloadBatch = resolve;
+				}),
+		);
+		let downloadPromise!: Promise<boolean>;
+		await act(async () => {
+			downloadPromise = captured.downloadFullOfflineCache();
+		});
+		expect(captured.offlineDownloadState.status).toBe("fetching_bodies");
+		fetchPage.mockResolvedValueOnce({
+			availability: "available",
+			messages: [{ id: "m-after-rewind-2", role: "assistant", content: "post-rewind-2", createdAt: 99 }],
+			nextCursor: null,
+			notice: null,
+			snapshotHeadCursor: "head-v3",
+			deltaMode: "reset_required",
+		});
+		await act(async () => {
+			await captured.refresh();
+		});
+		await act(async () => {
+			resolveInFlightDownloadBatch({
+				availability: "available",
+				bodies: [{ messageId: "t-shared", content: "STALE" }],
+				notice: null,
+			});
+			expect(await downloadPromise).toBe(false);
+		});
+		expect(captured.offlineDownloadState.status).toBe("error");
+		expect(captured.offlineDownloadState.error).toContain("已重置");
+
+		// 401 on body fetch must also abort/invalidate an in-flight page refresh so late page response cannot restore UI/L1
+		let resolveLatePageAfter401!: (value: RuntimeTaskConversationHistoryPageResponse) => void;
+		fetchPage.mockImplementationOnce(
+			() =>
+				new Promise<RuntimeTaskConversationHistoryPageResponse>((resolve) => {
+					resolveLatePageAfter401 = resolve;
+				}),
+		);
+		fetchBodies.mockRejectedValueOnce(Object.assign(new Error("401 revoked"), { data: { code: "UNAUTHORIZED" } }));
+		let refreshPromise!: Promise<boolean>;
+		await act(async () => {
+			refreshPromise = captured.refresh();
+		});
+		await act(async () => {
+			await captured.loadMessageBodies([loc1]);
+		});
+		expect(captured.page).toBeNull();
+		await act(async () => {
+			resolveLatePageAfter401({
+				availability: "available",
+				messages: [{ id: "resurrected", role: "assistant", content: "SHOULD NOT APPEAR", createdAt: 100 }],
+				nextCursor: null,
+				notice: null,
+				snapshotHeadCursor: "head-v4",
+				deltaMode: "full_page",
+			});
+			await refreshPromise;
+		});
+		expect(captured.page).toBeNull();
+	});
+
+	it("无快照头的保留消息刷新有新增尾消息时不保留旧游标，确保可继续加载更早页", async () => {
+		fetchPage.mockResolvedValueOnce({
+			availability: "partially_available",
+			messages: [{ id: "r2", role: "assistant", content: "m2", createdAt: 2 }],
+			nextCursor: "retained-rev1-p1",
+			notice: "retained",
+		});
+		await act(async () => root.render(<Harness workspaceId="project-retained" />));
+		fetchPage.mockResolvedValueOnce({
+			availability: "partially_available",
+			messages: [{ id: "r1", role: "user", content: "m1", createdAt: 1 }],
+			nextCursor: "retained-rev1-p0",
+			notice: "retained",
+		});
+		await act(async () => {
+			await captured.loadOlder();
+		});
+		expect(captured.page?.nextCursor).toBe("retained-rev1-p0");
+
+		// Refresh observes new retained message r3 with rev2 cursor
+		fetchPage.mockResolvedValueOnce({
+			availability: "partially_available",
+			messages: [
+				{ id: "r2", role: "assistant", content: "m2", createdAt: 2 },
+				{ id: "r3", role: "assistant", content: "m3", createdAt: 3 },
+			],
+			nextCursor: "retained-rev2-p1",
+			notice: "retained",
+		});
+		await act(async () => {
+			await captured.refresh();
+		});
+		expect(captured.page?.nextCursor).toBe("retained-rev2-p1");
 	});
 
 	it.each(["GATEWAY_TIMEOUT", "UNAUTHORIZED", "FORBIDDEN"] as const)(

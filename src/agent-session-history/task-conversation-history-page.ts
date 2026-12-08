@@ -3,12 +3,22 @@ import { open, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
+	classifyAgentConversationToolKind,
+	isPrimaryTimelineMessage,
+} from "../agent-conversation/agent-conversation-timeline-grouping";
+import { getAgentConversationToolCallDisplay } from "../agent-conversation/agent-conversation-tool-call-display";
+import {
 	inferCodexHomeDirectoryPathFromTranscriptPath,
 	resolveMigratedCodexConversationHome,
 } from "../codex-conversation-storage/codex-conversation-storage-home";
 import type {
 	RuntimeBoardCard,
 	RuntimeTaskChatMessage,
+	RuntimeTaskConversationHistoryDeltaMode,
+	RuntimeTaskConversationHistoryDetailLevel,
+	RuntimeTaskConversationHistoryMessageBodiesRequest,
+	RuntimeTaskConversationHistoryMessageBodiesResponse,
+	RuntimeTaskConversationHistoryMessageBodyItem,
 	RuntimeTaskConversationHistoryPageRequest,
 	RuntimeTaskConversationHistoryPageResponse,
 	RuntimeTaskSessionSummary,
@@ -41,6 +51,7 @@ import { nativeHistoryFileRevision } from "./legacy-native-history-source-scan";
 import {
 	assertNativeTranscriptFilePrefixSnapshot,
 	captureNativeTranscriptFilePrefixSnapshot,
+	findLastCompleteTranscriptLineEndByteOffset,
 	NativeTranscriptSnapshotInvalidError,
 	nativeTranscriptFilePrefixSnapshotSchema,
 } from "./native-transcript-file-prefix-snapshot";
@@ -49,6 +60,10 @@ import { extractSubmittedUserPromptFromTranscriptRecord } from "./submitted-user
 import { resolveVerifiedAdditionalNativeConversationTranscriptPath } from "./verified-additional-native-conversation-transcript-location";
 
 const HISTORY_MESSAGES_PER_PAGE = 100;
+const DEFAULT_SKELETON_PRIMARY_MESSAGES_PER_PAGE = 20;
+const INLINE_SECONDARY_BODY_MAX_BYTES = 256;
+const MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAXIMUM_CONTENT_SUMMARY_CHARS = 140;
 const TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024;
 const MAXIMUM_TRANSCRIPT_RECORD_BYTES = 8 * 1024 * 1024;
 const MAXIMUM_TRANSCRIPT_PAGE_READ_BYTES = 16 * 1024 * 1024;
@@ -71,6 +86,18 @@ const historyCursorSchema = z.object({
 	stableSnapshotFiles: snapshotFilesSchema.optional(),
 });
 type HistoryCursor = z.infer<typeof historyCursorSchema>;
+const historyHeadCursorSchema = z.object({
+	internalVersion: z.literal(1),
+	readOnlyNativeHistorySourceKey: z.string().optional(),
+	nativeSessionId: z.string(),
+	sourceRevision: z.string(),
+	stableSnapshotFiles: snapshotFilesSchema,
+	headEndByteOffset: z.number().int().nonnegative(),
+	tailRecordId: z.string().nullable(),
+	branchTrackingEnabled: z.boolean(),
+	tailEnvelope: z.object({ kind: z.string(), fingerprint: z.string() }).nullable(),
+});
+type HistoryHeadCursor = z.infer<typeof historyHeadCursorSchema>;
 const retainedMessagesCursorSchema = z.object({
 	retainedMessagesRevision: z.string(),
 	beforeMessageIndex: z.number().int().nonnegative(),
@@ -115,6 +142,72 @@ function readNativeTranscriptContentText(value: unknown): string {
 		.join("\n");
 }
 
+function buildTextContentSummary(text: string): string | undefined {
+	const firstNonEmptyLine = text
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.find((line) => line.length > 0);
+	if (!firstNonEmptyLine) {
+		return undefined;
+	}
+	return firstNonEmptyLine.length > MAXIMUM_CONTENT_SUMMARY_CHARS
+		? `${firstNonEmptyLine.slice(0, MAXIMUM_CONTENT_SUMMARY_CHARS - 1)}…`
+		: firstNonEmptyLine;
+}
+
+function countTextLines(text: string): number {
+	if (!text) return 0;
+	let count = 1;
+	for (let index = 0; index < text.length; index += 1) {
+		if (text.charCodeAt(index) === 10) count += 1;
+	}
+	return count;
+}
+
+function applySkeletonDetailLevel(
+	message: RuntimeTaskChatMessage,
+	segmentThreadId: string | null,
+	byteOffset: number,
+	subIndex: number,
+): RuntimeTaskChatMessage {
+	if (isPrimaryTimelineMessage(message)) {
+		return message;
+	}
+	const byteLength = Buffer.byteLength(message.content, "utf8");
+	if (byteLength <= INLINE_SECONDARY_BODY_MAX_BYTES) {
+		return message;
+	}
+	return {
+		...message,
+		content: "",
+		meta: {
+			...message.meta,
+			deferredBody: {
+				byteLength,
+				lineCount: countTextLines(message.content),
+				locator: {
+					messageId: message.id,
+					segmentThreadId,
+					byteOffset,
+					subIndex,
+				},
+			},
+		},
+	};
+}
+
+function estimateMessageJsonBytes(message: RuntimeTaskChatMessage): number {
+	const metaSize = message.meta ? Buffer.byteLength(JSON.stringify(message.meta), "utf8") : 0;
+	return 96 + Buffer.byteLength(message.id, "utf8") + Buffer.byteLength(message.content, "utf8") + metaSize;
+}
+
+interface ProjectedMessageExtraMeta {
+	toolRole?: "call" | "result" | "combined";
+	toolKind?: string;
+	toolCallStatus?: string;
+	contentSummary?: string;
+}
+
 function projectNativeHistoryRecord(
 	record: Record<string, unknown>,
 	agentId: string,
@@ -136,19 +229,40 @@ function projectNativeHistoryRecord(
 		: `native-record:${createHash("sha256").update(JSON.stringify(record)).digest("hex")}`;
 	const nativeMessagePhase = typeof message.phase === "string" ? message.phase : undefined;
 	const messages: RuntimeTaskChatMessage[] = [];
-	const append = (role: RuntimeTaskChatMessage["role"], content: string, toolName?: string, toolCallId?: string) => {
+	const append = (
+		role: RuntimeTaskChatMessage["role"],
+		content: string,
+		toolName?: string,
+		toolCallId?: string,
+		extraMeta?: ProjectedMessageExtraMeta,
+	) => {
 		if (!content.trim()) return;
 		const previousMessage = messages.at(-1);
 		if (role === "assistant" && previousMessage?.role === "assistant") {
 			previousMessage.content += `\n${content}`;
 			return;
 		}
+		const contentSummary =
+			extraMeta?.contentSummary ??
+			(role === "reasoning" || role === "system" || role === "tool" ? buildTextContentSummary(content) : undefined);
+		const clampedSummary =
+			contentSummary && contentSummary.length > MAXIMUM_CONTENT_SUMMARY_CHARS
+				? `${contentSummary.slice(0, MAXIMUM_CONTENT_SUMMARY_CHARS - 1)}…`
+				: contentSummary;
 		messages.push({
 			id: `${conversationSessionId}:${byteOffset}:${messages.length}`,
 			role,
 			content,
 			createdAt: Number.isFinite(timestamp) ? timestamp : 0,
-			meta: { toolName, toolCallId, ...(role === "assistant" ? { nativeMessageIdentity, nativeMessagePhase } : {}) },
+			meta: {
+				toolName,
+				toolCallId,
+				...(extraMeta?.toolRole ? { toolRole: extraMeta.toolRole } : {}),
+				...(extraMeta?.toolKind ? { toolKind: extraMeta.toolKind } : {}),
+				...(extraMeta?.toolCallStatus ? { toolCallStatus: extraMeta.toolCallStatus } : {}),
+				...(clampedSummary ? { contentSummary: clampedSummary } : {}),
+				...(role === "assistant" ? { nativeMessageIdentity, nativeMessagePhase } : {}),
+			},
 		});
 	};
 	if (agentId === "antigravity") {
@@ -169,7 +283,13 @@ function projectNativeHistoryRecord(
 					const rawArguments = call.args ?? call.arguments ?? call.input;
 					const formattedArguments =
 						typeof rawArguments === "string" ? rawArguments : JSON.stringify(rawArguments ?? {}, null, 2);
-					append("tool", formattedArguments, toolName, toolCallId);
+					const displaySummary =
+						getAgentConversationToolCallDisplay(toolName, rawArguments).inputSummary ?? undefined;
+					append("tool", formattedArguments, toolName, toolCallId, {
+						toolRole: "call",
+						toolKind: classifyAgentConversationToolKind(toolName),
+						contentSummary: displaySummary,
+					});
 				}
 			}
 			return messages;
@@ -177,8 +297,13 @@ function projectNativeHistoryRecord(
 		if (record.source === "MODEL" && record.type === "GENERIC") {
 			const parts: string[] = [];
 			if (typeof record.content === "string" && record.content.trim()) parts.push(record.content);
-			if (typeof record.error === "string" && record.error.trim()) parts.push(`错误: ${record.error}`);
-			if (parts.length > 0) append("tool", parts.join("\n"), "工具结果", "");
+			const hasError = typeof record.error === "string" && record.error.trim().length > 0;
+			if (hasError) parts.push(`错误: ${String(record.error)}`);
+			if (parts.length > 0)
+				append("tool", parts.join("\n"), "工具结果", "", {
+					toolRole: "result",
+					toolCallStatus: hasError ? "failed" : "completed",
+				});
 			return messages;
 		}
 		if (record.source === "SYSTEM" && (record.type === "CHECKPOINT" || record.type === "SYSTEM_MESSAGE")) {
@@ -217,12 +342,12 @@ function projectNativeHistoryRecord(
 	if (record.type === "event_msg" && payload.type === "agent_message")
 		append("assistant", readNativeTranscriptContentText(payload.message));
 	if (message.role === "toolResult" || message.role === "tool") {
-		append(
-			"tool",
-			readNativeTranscriptContentText(message.content),
-			String(message.toolName ?? "工具结果"),
-			String(message.toolCallId ?? ""),
-		);
+		const toolName = String(message.toolName ?? "工具结果");
+		append("tool", readNativeTranscriptContentText(message.content), toolName, String(message.toolCallId ?? ""), {
+			toolRole: "result",
+			toolKind: classifyAgentConversationToolKind(toolName),
+			toolCallStatus: message.isError === true ? "failed" : "completed",
+		});
 	}
 	for (const value of Array.isArray(message.content) ? message.content : [payload]) {
 		const block = readTranscriptRecord(value);
@@ -231,19 +356,19 @@ function projectNativeHistoryRecord(
 		const toolCallId = String(block.call_id ?? block.tool_use_id ?? block.id ?? "");
 		if (["tool_use", "toolCall", "function_call", "custom_tool_call"].includes(type)) {
 			const argumentsValue = block.input ?? block.arguments;
-			append(
-				"tool",
-				typeof argumentsValue === "string" ? argumentsValue : JSON.stringify(argumentsValue ?? {}, null, 2),
-				String(block.name ?? "工具调用"),
-				toolCallId,
-			);
+			const toolName = String(block.name ?? "工具调用");
+			const formattedArguments =
+				typeof argumentsValue === "string" ? argumentsValue : JSON.stringify(argumentsValue ?? {}, null, 2);
+			const displaySummary = getAgentConversationToolCallDisplay(toolName, argumentsValue).inputSummary ?? undefined;
+			append("tool", formattedArguments, toolName, toolCallId, {
+				toolRole: "call",
+				toolKind: classifyAgentConversationToolKind(toolName),
+				contentSummary: displaySummary,
+			});
 		} else if (["tool_result", "function_call_output", "custom_tool_call_output"].includes(type)) {
 			const structuredQuestionResult = agentId === "claude" ? readTranscriptRecord(record.toolUseResult) : null;
-			if (
-				block.is_error !== true &&
-				typeof structuredQuestionResult?.plan === "string" &&
-				structuredQuestionResult.plan.trim()
-			) {
+			const isError = block.is_error === true;
+			if (!isError && typeof structuredQuestionResult?.plan === "string" && structuredQuestionResult.plan.trim()) {
 				append(
 					"tool",
 					JSON.stringify({
@@ -252,6 +377,11 @@ function projectNativeHistoryRecord(
 					}),
 					"完整计划来源",
 					toolCallId,
+					{
+						toolRole: "result",
+						toolCallStatus: "completed",
+						contentSummary: "完整计划来源",
+					},
 				);
 			}
 			append(
@@ -264,6 +394,10 @@ function projectNativeHistoryRecord(
 					: readNativeTranscriptContentText(block.content ?? block.output),
 				"工具结果",
 				toolCallId,
+				{
+					toolRole: "result",
+					toolCallStatus: isError ? "failed" : "completed",
+				},
 			);
 		} else if (type === "reasoning" || type === "thinking") {
 			append("reasoning", readNativeTranscriptContentText(block.summary ?? block.content ?? block.thinking));
@@ -272,6 +406,200 @@ function projectNativeHistoryRecord(
 		}
 	}
 	return messages;
+}
+
+async function* readCompleteTranscriptLinesForward(
+	handle: NativeTranscriptReadHandle,
+	startByteOffset: number,
+	endByteOffset: number,
+) {
+	let offset = startByteOffset;
+	let carry = Buffer.alloc(0);
+	let carryStartOffset = startByteOffset;
+	while (offset < endByteOffset) {
+		const chunkLength = Math.min(
+			endByteOffset - offset,
+			handle.streamingRangeReads ? MAXIMUM_TRANSCRIPT_PAGE_READ_BYTES : TRANSCRIPT_READ_CHUNK_BYTES,
+		);
+		const chunk = Buffer.alloc(chunkLength);
+		const { bytesRead } = await handle.read(chunk, 0, chunkLength, offset);
+		if (bytesRead !== chunkLength) throw new Error("会话记录读取期间发生变化，请刷新后重试。");
+		const combined = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+		let lineStart = 0;
+		for (let index = 0; index < combined.length; index += 1) {
+			if (combined[index] !== 10) continue;
+			const line = combined.subarray(lineStart, index);
+			if (line.length > MAXIMUM_TRANSCRIPT_RECORD_BYTES) throw new Error("单条会话记录过大，无法完整展示这一页。");
+			yield { text: line.toString("utf8"), startOffset: carryStartOffset + lineStart };
+			lineStart = index + 1;
+		}
+		carry = combined.subarray(lineStart);
+		carryStartOffset += lineStart;
+		if (carry.length > MAXIMUM_TRANSCRIPT_RECORD_BYTES) throw new Error("单条会话记录过大，无法完整展示这一页。");
+		offset += bytesRead;
+	}
+	if (carry.length > 0) {
+		yield { text: carry.toString("utf8"), startOffset: carryStartOffset };
+	}
+}
+
+async function readSingleTranscriptLineAtOffset(
+	handle: NativeTranscriptReadHandle,
+	byteOffset: number,
+	segmentEndByteOffset: number,
+): Promise<string> {
+	if (byteOffset < 0 || byteOffset >= segmentEndByteOffset) {
+		throw new Error("记录字节偏移超出有效范围。");
+	}
+	if (byteOffset > 0) {
+		const previousByte = Buffer.alloc(1);
+		const { bytesRead } = await handle.read(previousByte, 0, 1, byteOffset - 1);
+		if (bytesRead !== 1 || previousByte[0] !== 10) {
+			throw new Error("记录偏移不是有效的换行边界。");
+		}
+	}
+	const chunks: Buffer[] = [];
+	let totalBytes = 0;
+	let position = byteOffset;
+	while (position < segmentEndByteOffset && totalBytes <= MAXIMUM_TRANSCRIPT_RECORD_BYTES) {
+		const readLength = Math.min(TRANSCRIPT_READ_CHUNK_BYTES, segmentEndByteOffset - position);
+		const chunk = Buffer.alloc(readLength);
+		const { bytesRead } = await handle.read(chunk, 0, readLength, position);
+		if (bytesRead !== readLength) {
+			throw new Error("读取单条记录正文失败。");
+		}
+		const newlineIndex = chunk.indexOf(10);
+		if (newlineIndex >= 0) {
+			totalBytes += newlineIndex;
+			if (totalBytes > MAXIMUM_TRANSCRIPT_RECORD_BYTES) {
+				throw new Error("单条会话记录过大，无法读取完整正文。");
+			}
+			chunks.push(chunk.subarray(0, newlineIndex));
+			return Buffer.concat(chunks).toString("utf8");
+		}
+		totalBytes += bytesRead;
+		if (totalBytes > MAXIMUM_TRANSCRIPT_RECORD_BYTES) {
+			throw new Error("单条会话记录过大，无法读取完整正文。");
+		}
+		chunks.push(chunk);
+		position += bytesRead;
+	}
+	return Buffer.concat(chunks).toString("utf8");
+}
+
+// 当读取句柄为流式重解压源（例如超大未落盘的 Codex `.jsonl.zst`）时，单次流扫描提取同一分段内全部定位行，
+// 避免逐条 random seek 触发 2*N 次完整流重解压。
+export async function readMultipleTranscriptLinesAtOffsetsViaStreamScan(
+	handle: NativeTranscriptReadHandle,
+	sortedUniqueByteOffsets: readonly number[],
+	segmentEndByteOffset: number,
+): Promise<Map<number, { text?: string; error?: string }>> {
+	const results = new Map<number, { text?: string; error?: string }>();
+	const validOffsets: number[] = [];
+	for (const offset of sortedUniqueByteOffsets) {
+		if (offset < 0 || offset >= segmentEndByteOffset) {
+			results.set(offset, { error: "记录字节偏移超出有效范围。" });
+		} else {
+			validOffsets.push(offset);
+		}
+	}
+	if (validOffsets.length === 0 || !handle.scanPrefix) {
+		return results;
+	}
+
+	let streamPos = 0;
+	let prevByte: number | null = null;
+	let nextTargetIdx = 0;
+	let activeTargetOffset: number | null = null;
+	let activeChunks: Buffer[] = [];
+	let activeLength = 0;
+	let activeOversized = false;
+
+	await handle.scanPrefix(segmentEndByteOffset, (chunk) => {
+		if (chunk.length === 0) return;
+		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+		let cursorInChunk = 0;
+
+		while (cursorInChunk < buf.length) {
+			if (activeTargetOffset !== null) {
+				const nlIdx = buf.indexOf(10, cursorInChunk);
+				if (nlIdx >= 0) {
+					const sliceLen = nlIdx - cursorInChunk;
+					if (!activeOversized) {
+						if (activeLength + sliceLen > MAXIMUM_TRANSCRIPT_RECORD_BYTES) {
+							results.set(activeTargetOffset, { error: "单条会话记录过大，无法读取完整正文。" });
+						} else {
+							if (sliceLen > 0) {
+								activeChunks.push(Buffer.from(buf.subarray(cursorInChunk, nlIdx)));
+							}
+							results.set(activeTargetOffset, { text: Buffer.concat(activeChunks).toString("utf8") });
+						}
+					}
+					activeTargetOffset = null;
+					activeChunks = [];
+					activeLength = 0;
+					activeOversized = false;
+					cursorInChunk = nlIdx + 1;
+				} else {
+					const sliceLen = buf.length - cursorInChunk;
+					if (!activeOversized) {
+						if (activeLength + sliceLen > MAXIMUM_TRANSCRIPT_RECORD_BYTES) {
+							activeOversized = true;
+							activeChunks = [];
+							results.set(activeTargetOffset, { error: "单条会话记录过大，无法读取完整正文。" });
+						} else {
+							activeChunks.push(Buffer.from(buf.subarray(cursorInChunk)));
+							activeLength += sliceLen;
+						}
+					}
+					cursorInChunk = buf.length;
+				}
+			} else {
+				while (nextTargetIdx < validOffsets.length) {
+					const candidate = validOffsets[nextTargetIdx];
+					if (candidate === undefined || candidate >= streamPos + cursorInChunk) break;
+					results.set(candidate, { error: "记录偏移不是有效的换行边界。" });
+					nextTargetIdx += 1;
+				}
+				if (nextTargetIdx >= validOffsets.length) return false;
+				const targetOffset = validOffsets[nextTargetIdx];
+				if (targetOffset === undefined || targetOffset >= streamPos + buf.length) break;
+
+				const relIdx = targetOffset - streamPos;
+				if (targetOffset > 0) {
+					const byteBefore = relIdx > 0 ? buf[relIdx - 1] : prevByte;
+					if (byteBefore !== 10) {
+						results.set(targetOffset, { error: "记录偏移不是有效的换行边界。" });
+						nextTargetIdx += 1;
+						cursorInChunk = relIdx;
+						continue;
+					}
+				}
+				activeTargetOffset = targetOffset;
+				activeChunks = [];
+				activeLength = 0;
+				activeOversized = false;
+				nextTargetIdx += 1;
+				cursorInChunk = relIdx;
+			}
+		}
+
+		prevByte = buf[buf.length - 1] ?? prevByte;
+		streamPos += buf.length;
+		if (activeTargetOffset === null && nextTargetIdx >= validOffsets.length) {
+			return false;
+		}
+	});
+
+	if (activeTargetOffset !== null && !activeOversized) {
+		results.set(activeTargetOffset, { text: Buffer.concat(activeChunks).toString("utf8") });
+	}
+	for (const offset of validOffsets) {
+		if (!results.has(offset)) {
+			results.set(offset, { error: "读取单条记录正文失败。" });
+		}
+	}
+	return results;
 }
 
 // 按 LF 的字节边界倒读，U+2028/U+2029 只是 JSON 正文，不能被 readline 当成换行。
@@ -421,10 +749,24 @@ function encodeTaskConversationHistoryCursor(cursor: HistoryCursor): string {
 	return Buffer.from(JSON.stringify(cursor)).toString("base64url");
 }
 
+function decodeTaskConversationHistoryHeadCursor(cursor: string | null | undefined): HistoryHeadCursor | null {
+	if (!cursor) return null;
+	try {
+		return historyHeadCursorSchema.parse(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")));
+	} catch {
+		return null;
+	}
+}
+
+function encodeTaskConversationHistoryHeadCursor(cursor: HistoryHeadCursor): string {
+	return Buffer.from(JSON.stringify(cursor)).toString("base64url");
+}
+
 function loadRetainedMessagesPage(
 	request: RuntimeTaskConversationHistoryPageRequest,
 	summary: RuntimeTaskSessionSummary,
 	messages: readonly RuntimeTaskChatMessage[],
+	taskIncarnationCreatedAtEpochMs: number,
 ): RuntimeTaskConversationHistoryPageResponse {
 	const retainedMessagesRevision = createHash("sha256")
 		.update(JSON.stringify([summary.taskId, messages]))
@@ -453,6 +795,7 @@ function loadRetainedMessagesPage(
 					)
 				: null,
 		notice: "显示当前运行实例保留的消息，持久会话记录暂不可用。",
+		taskIncarnationCreatedAtEpochMs,
 	};
 }
 
@@ -565,6 +908,13 @@ export async function loadTaskConversationHistoryPage(
 		}
 		if (!cursor?.readOnlyNativeHistorySourceKey) return boundPage;
 		if (boundPage.unavailabilityReason === "snapshot_invalid") return boundPage;
+	} else if (request.afterSnapshotCursor) {
+		const headCursor = decodeTaskConversationHistoryHeadCursor(request.afterSnapshotCursor);
+		if (headCursor && !headCursor.readOnlyNativeHistorySourceKey) {
+			// Bound transcript vanished after previous bound read; allow legacy fallback only if no snapshot_invalid
+			if (boundPage.unavailabilityReason === "snapshot_invalid") return boundPage;
+		}
+		if (boundPage.unavailabilityReason === "snapshot_invalid") return boundPage;
 	}
 	const resolution = await resolveLegacyNativeHistorySource({
 		scope: input.nativeHistoryScope,
@@ -622,7 +972,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 						"文档阅读只读取持久转录，请刷新后重试。",
 						"snapshot_invalid",
 					);
-				return loadRetainedMessagesPage(request, summary, retainedMessages ?? []);
+				return loadRetainedMessagesPage(request, summary, retainedMessages ?? [], card.createdAt);
 			}
 		} catch {
 			return buildUnavailableTaskConversationHistoryPage("历史分页标记无效，请刷新后重试。");
@@ -686,7 +1036,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 	) {
 		if (retainedMessages?.length) {
 			try {
-				return loadRetainedMessagesPage(request, summary, retainedMessages);
+				return loadRetainedMessagesPage(request, summary, retainedMessages, card.createdAt);
 			} catch {
 				return buildUnavailableTaskConversationHistoryPage("历史分页标记无效，请刷新后重试。");
 			}
@@ -717,14 +1067,21 @@ async function loadTaskConversationHistoryPageFromSummary(
 				"code" in error &&
 				error.code === "ENOENT"
 			)
-				return loadRetainedMessagesPage(request, summary, retainedMessages);
+				return loadRetainedMessagesPage(request, summary, retainedMessages, card.createdAt);
 			throw error;
 		}
 		let metadata = await handle.stat();
 		if (!metadata.isFile()) return buildUnavailableTaskConversationHistoryPage("会话记录不是可读取的文件。");
 		const rootMetadata = metadata;
 		const rootNativePath = handle.nativePath ?? identity.transcriptPath;
-		const usesStableSnapshot = Boolean(readOnlyEvidence) || request.transcriptReadConsistency === "stable_snapshot";
+		const detailLevel: RuntimeTaskConversationHistoryDetailLevel = request.detailLevel ?? "full";
+		const usePrimaryMessagePagination = detailLevel === "skeleton" || request.primaryMessageLimit !== undefined;
+		const primaryMessageLimit = request.primaryMessageLimit ?? DEFAULT_SKELETON_PRIMARY_MESSAGES_PER_PAGE;
+		const usesStableSnapshot =
+			Boolean(readOnlyEvidence) ||
+			request.transcriptReadConsistency === "stable_snapshot" ||
+			detailLevel === "skeleton" ||
+			Boolean(request.afterSnapshotCursor);
 		const decodedCursor = decodeTaskConversationHistoryCursor(request.cursor);
 		const readOnlyNativeHistorySourceKey =
 			readOnlyEvidence &&
@@ -796,49 +1153,8 @@ async function loadTaskConversationHistoryPageFromSummary(
 				"会话记录已变化，请刷新后重新加载历史。",
 				"snapshot_invalid",
 			);
-		const existingSnapshotFilesFromCursor = usesStableSnapshot
-			? decodedCursor?.stableSnapshotFiles
-			: decodedCursor?.codexContentSnapshotFiles;
-		const capturedFreshRootFilePrefix =
-			(usesStableSnapshot || usesCodexLogicalCursor) && !existingSnapshotFilesFromCursor;
-		const stableSnapshotFiles =
-			usesStableSnapshot || usesCodexLogicalCursor
-				? (existingSnapshotFilesFromCursor ?? [
-						{
-							segmentThreadId: null,
-							filePrefix: await captureNativeTranscriptFilePrefixSnapshot(
-								handle,
-								undefined,
-								identity.sourceAgentId === "codex",
-							),
-						},
-					])
-				: undefined;
-		const rootFilePrefix = stableSnapshotFiles?.find((entry) => entry.segmentThreadId === null)?.filePrefix;
-		if (usesStableSnapshot && !rootFilePrefix) throw new NativeTranscriptSnapshotInvalidError();
-		if (rootFilePrefix && !capturedFreshRootFilePrefix)
-			await assertNativeTranscriptFilePrefixSnapshot(
-				handle,
-				rootNativePath,
-				rootFilePrefix,
-				identity.sourceAgentId === "codex",
-			);
 		let segmentMetadata = await assertNativeTranscriptIdentity(handle, summary);
 		if (!readOnlyEvidence) input.onVerifiedTranscriptSegment?.(handle.nativePath ?? identity.transcriptPath);
-		const cursor: HistoryCursor = decodedCursor ?? {
-			internalVersion: 2,
-			readOnlyNativeHistorySourceKey,
-			nativeSessionId: identity.nativeSessionId,
-			sourceRevision,
-			beforeByteOffset: rootFilePrefix?.endByteOffset ?? metadata.size,
-			branchTrackingEnabled: false,
-			expectedAncestorRecordId: null,
-			newerEnvelope: null,
-			segmentThreadId: null,
-			segmentRevision: null,
-			stableSnapshotFiles: usesStableSnapshot ? stableSnapshotFiles : undefined,
-			codexContentSnapshotFiles: usesCodexLogicalCursor && !usesStableSnapshot ? stableSnapshotFiles : undefined,
-		};
 		const verifiedSnapshotPaths = new Map<string | null, string>([[null, rootNativePath]]);
 		const knownCodexSegmentPaths = new Map<string, string[]>();
 		const findParentSegment = async (
@@ -873,18 +1189,20 @@ async function loadTaskConversationHistoryPageFromSummary(
 			}
 			return matching.length === 1 ? (matching[0] ?? null) : null;
 		};
-		let selectedSegmentNativeSessionId = identity.nativeSessionId;
 
-		// 首次打开就固定全部可核实的祖先前缀，不能等用户翻页时再采纳已改写的父段。
-		if (stableSnapshotFiles && identity.sourceAgentId === "codex") {
+		const verifyCodexAncestorSnapshots = async (
+			targetSnapshotFiles: z.infer<typeof snapshotFilesSchema>,
+			requireExistingEntries: boolean,
+		) => {
+			if (identity.sourceAgentId !== "codex") return;
 			let ancestorMetadata = segmentMetadata;
 			let ancestorNativeSessionId = identity.nativeSessionId;
 			const ancestorPaths = new Set([identity.transcriptPath]);
 			while (ancestorMetadata?.history_mode === "paginated" && ancestorPaths.size < 32) {
 				const base = codexHistoryBaseSchema.safeParse(ancestorMetadata.history_base);
 				if (!base.success) break;
-				let snapshot = stableSnapshotFiles.find((entry) => entry.segmentThreadId === base.data.thread_id);
-				if (decodedCursor && !snapshot) break;
+				let snapshot = targetSnapshotFiles.find((entry) => entry.segmentThreadId === base.data.thread_id);
+				if (requireExistingEntries && !snapshot) break;
 				const parentSegment = await findParentSegment(
 					base.data.thread_id,
 					ancestorNativeSessionId,
@@ -917,7 +1235,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 								true,
 							),
 						};
-						stableSnapshotFiles.push(snapshot);
+						targetSnapshotFiles.push(snapshot);
 					}
 					if (snapshot.filePrefix.endByteOffset !== base.data.end_byte_offset)
 						throw new NativeTranscriptSnapshotInvalidError();
@@ -930,6 +1248,302 @@ async function loadTaskConversationHistoryPageFromSummary(
 					await ancestorHandle.close();
 				}
 			}
+		};
+
+		let deltaModeForPageRead: RuntimeTaskConversationHistoryDeltaMode = "full_page";
+
+		// 增量推进快速路径：先核验旧快照前缀，未变则零重传，仅追加则正序只读新增字节区间；
+		// 前缀被改写/截断/换源/分支切换/增量超限时，在同一次往返内回落到完整最新页并标 reset_required。
+		if (!decodedCursor && request.afterSnapshotCursor) {
+			const requestedHeadCursor = decodeTaskConversationHistoryHeadCursor(request.afterSnapshotCursor);
+			if (
+				!requestedHeadCursor ||
+				requestedHeadCursor.readOnlyNativeHistorySourceKey !== readOnlyNativeHistorySourceKey ||
+				requestedHeadCursor.sourceRevision !== sourceRevision ||
+				requestedHeadCursor.nativeSessionId !== identity.nativeSessionId
+			) {
+				deltaModeForPageRead = "reset_required";
+			} else {
+				const prevRootPrefix = requestedHeadCursor.stableSnapshotFiles.find(
+					(entry) => entry.segmentThreadId === null,
+				)?.filePrefix;
+				if (!prevRootPrefix || prevRootPrefix.endByteOffset !== requestedHeadCursor.headEndByteOffset) {
+					deltaModeForPageRead = "reset_required";
+				} else {
+					let incrementalIdentityMismatch = false;
+					try {
+						await assertNativeTranscriptFilePrefixSnapshot(
+							handle,
+							rootNativePath,
+							prevRootPrefix,
+							identity.sourceAgentId === "codex",
+						);
+						await verifyCodexAncestorSnapshots(requestedHeadCursor.stableSnapshotFiles, true);
+						for (const snapshot of requestedHeadCursor.stableSnapshotFiles) {
+							if (snapshot.segmentThreadId !== null && !verifiedSnapshotPaths.has(snapshot.segmentThreadId)) {
+								throw new NativeTranscriptSnapshotInvalidError();
+							}
+						}
+						const currentEndByteOffset = await findLastCompleteTranscriptLineEndByteOffset(handle);
+						if (currentEndByteOffset < requestedHeadCursor.headEndByteOffset) {
+							throw new NativeTranscriptSnapshotInvalidError();
+						}
+						if (currentEndByteOffset === requestedHeadCursor.headEndByteOffset) {
+							return {
+								availability: "available",
+								messages: [],
+								nextCursor: null,
+								notice: null,
+								snapshotHeadCursor: request.afterSnapshotCursor,
+								deltaMode: "unchanged",
+								detailLevel,
+								taskIncarnationCreatedAtEpochMs: card.createdAt,
+							};
+						}
+						const appendedBytes = currentEndByteOffset - requestedHeadCursor.headEndByteOffset;
+						if (appendedBytes > MAXIMUM_TRANSCRIPT_PAGE_READ_BYTES) {
+							deltaModeForPageRead = "reset_required";
+						} else {
+							const metadataEndByteOffset =
+								identity.sourceAgentId === "codex"
+									? (await readCodexTranscriptSessionMetadata(handle)).endByteOffset
+									: 0;
+							const appendedRecords: Array<{ startOffset: number; record: Record<string, unknown> }> = [];
+							let deltaNotice: string | null = null;
+							for await (const line of readCompleteTranscriptLinesForward(
+								handle,
+								Math.max(requestedHeadCursor.headEndByteOffset, metadataEndByteOffset),
+								currentEndByteOffset,
+							)) {
+								if (!line.text.trim()) continue;
+								const record = parseTranscriptJsonRecord(line.text);
+								if (!record) {
+									deltaNotice = "部分会话记录损坏，已展示可读取的内容。";
+									continue;
+								}
+								if (record.isSidechain === true) continue;
+								if (
+									!transcriptMetadataMatchesNativeConversationIdentity(
+										{ ...identity, nativeSessionId: identity.nativeSessionId },
+										record,
+									)
+								) {
+									incrementalIdentityMismatch = true;
+									break;
+								}
+								appendedRecords.push({ startOffset: line.startOffset, record });
+							}
+							if (incrementalIdentityMismatch) {
+								return buildUnavailableTaskConversationHistoryPage(
+									"原生会话身份与记录不匹配。",
+									"identity_mismatch",
+								);
+							}
+							const parentField =
+								identity.sourceAgentId === "claude"
+									? "parentUuid"
+									: identity.sourceAgentId === "omp"
+										? "parentId"
+										: null;
+							const selectedFlags = appendedRecords.map(() => true);
+							let nextBranchTrackingEnabled = requestedHeadCursor.branchTrackingEnabled;
+							let nextTailRecordId = requestedHeadCursor.tailRecordId;
+							let branchResetRequired = false;
+							if (parentField && appendedRecords.length > 0) {
+								let localBranchTracking = false;
+								let localExpectedAncestor: string | null = null;
+								let localNewTailId: string | null = null;
+								for (let index = appendedRecords.length - 1; index >= 0; index -= 1) {
+									const entry = appendedRecords[index];
+									if (!entry) continue;
+									const recordId = identity.sourceAgentId === "claude" ? entry.record.uuid : entry.record.id;
+									if (parentField in entry.record && typeof recordId === "string") {
+										if (localBranchTracking && localExpectedAncestor !== recordId) {
+											selectedFlags[index] = false;
+											continue;
+										}
+										if (!localBranchTracking) {
+											localNewTailId = recordId;
+											localBranchTracking = true;
+										}
+										localExpectedAncestor =
+											typeof entry.record[parentField] === "string"
+												? String(entry.record[parentField])
+												: null;
+									}
+								}
+								if (localBranchTracking) {
+									if (
+										requestedHeadCursor.branchTrackingEnabled &&
+										localExpectedAncestor !== requestedHeadCursor.tailRecordId
+									) {
+										branchResetRequired = true;
+									} else {
+										nextBranchTrackingEnabled = true;
+										nextTailRecordId = localNewTailId;
+									}
+								}
+							}
+							if (branchResetRequired) {
+								deltaModeForPageRead = "reset_required";
+							} else {
+								const deltaMessages: RuntimeTaskChatMessage[] = [];
+								let prevEnvelope = requestedHeadCursor.tailEnvelope;
+								let accumulatedDeltaBytes = 0;
+								let deltaOversized = false;
+								for (let index = 0; index < appendedRecords.length; index += 1) {
+									if (!selectedFlags[index]) continue;
+									const entry = appendedRecords[index];
+									if (!entry) continue;
+									const projected = projectNativeHistoryRecord(
+										entry.record,
+										identity.sourceAgentId,
+										JSON.stringify([summary.taskId, null]),
+										entry.startOffset,
+									);
+									if (projected.length === 0) continue;
+									if (identity.sourceAgentId === "codex") {
+										const fingerprint = createHash("sha256")
+											.update(JSON.stringify(projected.map(({ role, content }) => [role, content])))
+											.digest("hex");
+										const kind = String(entry.record.type);
+										if (
+											prevEnvelope?.fingerprint === fingerprint &&
+											prevEnvelope.kind !== kind &&
+											["event_msg", "response_item"].includes(kind) &&
+											["event_msg", "response_item"].includes(prevEnvelope.kind)
+										) {
+											prevEnvelope = null;
+											continue;
+										}
+										prevEnvelope = { kind, fingerprint };
+									}
+									const shaped =
+										detailLevel === "skeleton"
+											? projected.map((msg, subIndex) =>
+													applySkeletonDetailLevel(msg, null, entry.startOffset, subIndex),
+												)
+											: projected;
+									for (const msg of shaped) {
+										accumulatedDeltaBytes += estimateMessageJsonBytes(msg);
+										deltaMessages.push(msg);
+									}
+									if (accumulatedDeltaBytes > MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES) {
+										deltaOversized = true;
+										break;
+									}
+								}
+								if (deltaOversized) {
+									deltaModeForPageRead = "reset_required";
+								} else {
+									const updatedRootPrefix = await captureNativeTranscriptFilePrefixSnapshot(
+										handle,
+										currentEndByteOffset,
+										identity.sourceAgentId === "codex",
+									);
+									const updatedSnapshotFiles = requestedHeadCursor.stableSnapshotFiles.map((entry) =>
+										entry.segmentThreadId === null
+											? { segmentThreadId: null, filePrefix: updatedRootPrefix }
+											: entry,
+									);
+									for (const snapshot of updatedSnapshotFiles) {
+										const path = verifiedSnapshotPaths.get(snapshot.segmentThreadId);
+										if (!path) throw new NativeTranscriptSnapshotInvalidError();
+										const snapshotHandle =
+											identity.sourceAgentId === "codex"
+												? await openCodexTranscriptReadSource(path, undefined, "history_pagination")
+												: await open(path, "r");
+										try {
+											await assertNativeTranscriptFilePrefixSnapshot(
+												snapshotHandle,
+												path,
+												snapshot.filePrefix,
+												identity.sourceAgentId === "codex",
+											);
+										} finally {
+											await snapshotHandle.close();
+										}
+									}
+									const nextHeadCursor = encodeTaskConversationHistoryHeadCursor({
+										internalVersion: 1,
+										readOnlyNativeHistorySourceKey,
+										nativeSessionId: identity.nativeSessionId,
+										sourceRevision,
+										stableSnapshotFiles: updatedSnapshotFiles,
+										headEndByteOffset: currentEndByteOffset,
+										tailRecordId: nextTailRecordId,
+										branchTrackingEnabled: nextBranchTrackingEnabled,
+										tailEnvelope: prevEnvelope,
+									});
+									return {
+										availability: deltaNotice ? "partially_available" : "available",
+										messages: deltaMessages,
+										nextCursor: null,
+										notice: deltaNotice,
+										snapshotHeadCursor: nextHeadCursor,
+										deltaMode: "incremental_append",
+										detailLevel,
+										taskIncarnationCreatedAtEpochMs: card.createdAt,
+									};
+								}
+							}
+						}
+					} catch {
+						// 前缀被截断、改写或祖先变更，单次往返内回落到最新完整基线。
+						verifiedSnapshotPaths.clear();
+						verifiedSnapshotPaths.set(null, rootNativePath);
+						deltaModeForPageRead = "reset_required";
+					}
+				}
+			}
+		}
+
+		const existingSnapshotFilesFromCursor = usesStableSnapshot
+			? decodedCursor?.stableSnapshotFiles
+			: decodedCursor?.codexContentSnapshotFiles;
+		const capturedFreshRootFilePrefix =
+			(usesStableSnapshot || usesCodexLogicalCursor) && !existingSnapshotFilesFromCursor;
+		const stableSnapshotFiles =
+			usesStableSnapshot || usesCodexLogicalCursor
+				? (existingSnapshotFilesFromCursor ?? [
+						{
+							segmentThreadId: null,
+							filePrefix: await captureNativeTranscriptFilePrefixSnapshot(
+								handle,
+								undefined,
+								identity.sourceAgentId === "codex",
+							),
+						},
+					])
+				: undefined;
+		const rootFilePrefix = stableSnapshotFiles?.find((entry) => entry.segmentThreadId === null)?.filePrefix;
+		if (usesStableSnapshot && !rootFilePrefix) throw new NativeTranscriptSnapshotInvalidError();
+		if (rootFilePrefix && !capturedFreshRootFilePrefix)
+			await assertNativeTranscriptFilePrefixSnapshot(
+				handle,
+				rootNativePath,
+				rootFilePrefix,
+				identity.sourceAgentId === "codex",
+			);
+		const cursor: HistoryCursor = decodedCursor ?? {
+			internalVersion: 2,
+			readOnlyNativeHistorySourceKey,
+			nativeSessionId: identity.nativeSessionId,
+			sourceRevision,
+			beforeByteOffset: rootFilePrefix?.endByteOffset ?? metadata.size,
+			branchTrackingEnabled: false,
+			expectedAncestorRecordId: null,
+			newerEnvelope: null,
+			segmentThreadId: null,
+			segmentRevision: null,
+			stableSnapshotFiles: usesStableSnapshot ? stableSnapshotFiles : undefined,
+			codexContentSnapshotFiles: usesCodexLogicalCursor && !usesStableSnapshot ? stableSnapshotFiles : undefined,
+		};
+		let selectedSegmentNativeSessionId = identity.nativeSessionId;
+
+		// 首次打开就固定全部可核实的祖先前缀，不能等用户翻页时再采纳已改写的父段。
+		if (stableSnapshotFiles && identity.sourceAgentId === "codex") {
+			await verifyCodexAncestorSnapshots(stableSnapshotFiles, Boolean(decodedCursor));
 		}
 
 		let selectedSegmentThreadId: string | null = null;
@@ -1006,6 +1620,12 @@ async function loadTaskConversationHistoryPageFromSummary(
 		cursor.segmentRevision = segmentRevision;
 		const newestMessagesFirst: RuntimeTaskChatMessage[] = [];
 		let notice: string | null = null;
+		let primaryMessageCount = 0;
+		let accumulatedResponseBytes = 0;
+		let newestTailRecordId: string | null = null;
+		let newestBranchTrackingEnabled = false;
+		let newestTailEnvelope: { kind: string; fingerprint: string } | null = null;
+		let newestTailEnvelopeCandidateActive = !decodedCursor && selectedSegmentThreadId === null;
 		const metadataEndByteOffset =
 			identity.sourceAgentId === "codex" ? (await readCodexTranscriptSessionMetadata(handle)).endByteOffset : 0;
 		for await (const line of readCompleteTranscriptLinesBackwards(
@@ -1013,6 +1633,10 @@ async function loadTaskConversationHistoryPageFromSummary(
 			cursor.beforeByteOffset,
 			metadataEndByteOffset,
 		)) {
+			const prevBeforeByteOffset = cursor.beforeByteOffset;
+			const prevBranchTrackingEnabled = cursor.branchTrackingEnabled;
+			const prevExpectedAncestorRecordId = cursor.expectedAncestorRecordId;
+			const prevNewerEnvelope = cursor.newerEnvelope;
 			cursor.beforeByteOffset = line.startOffset;
 			if (!line.text.trim()) continue;
 			const record = parseTranscriptJsonRecord(line.text);
@@ -1033,6 +1657,10 @@ async function loadTaskConversationHistoryPageFromSummary(
 			const recordId = identity.sourceAgentId === "claude" ? record.uuid : record.id;
 			if (parentField && parentField in record && typeof recordId === "string") {
 				if (cursor.branchTrackingEnabled && cursor.expectedAncestorRecordId !== recordId) continue;
+				if (!cursor.branchTrackingEnabled && !decodedCursor && selectedSegmentThreadId === null) {
+					newestBranchTrackingEnabled = true;
+					newestTailRecordId = recordId;
+				}
 				cursor.branchTrackingEnabled = true;
 				cursor.expectedAncestorRecordId = typeof record[parentField] === "string" ? record[parentField] : null;
 			}
@@ -1054,13 +1682,60 @@ async function loadTaskConversationHistoryPageFromSummary(
 					["event_msg", "response_item"].includes(kind) &&
 					["event_msg", "response_item"].includes(cursor.newerEnvelope.kind)
 				) {
+					if (newestTailEnvelopeCandidateActive) {
+						// 文件尾记录已在本次倒扫中被紧邻的前一条记录配对抵消，清空尾信封，避免误吞后续同文新回合。
+						newestTailEnvelope = null;
+						newestTailEnvelopeCandidateActive = false;
+					}
 					cursor.newerEnvelope = null;
 					continue;
 				}
-				cursor.newerEnvelope = { kind, fingerprint };
+				const envelope = { kind, fingerprint };
+				if (newestTailEnvelopeCandidateActive) {
+					if (!newestTailEnvelope) {
+						newestTailEnvelope = envelope;
+					} else {
+						newestTailEnvelopeCandidateActive = false;
+					}
+				}
+				cursor.newerEnvelope = envelope;
 			}
-			newestMessagesFirst.push(...projected.reverse());
-			if (newestMessagesFirst.length >= HISTORY_MESSAGES_PER_PAGE) break;
+			const shaped =
+				detailLevel === "skeleton"
+					? projected.map((msg, subIndex) =>
+							applySkeletonDetailLevel(msg, selectedSegmentThreadId, line.startOffset, subIndex),
+						)
+					: projected;
+			if (usePrimaryMessagePagination) {
+				let lineEstimatedBytes = 0;
+				for (const msg of shaped) {
+					lineEstimatedBytes += estimateMessageJsonBytes(msg);
+				}
+				// 刻意保留的前向推进不变量：每页至少吐出 1 条记录（newestMessagesFirst.length > 0 才截断），
+				// 避免单条 >4 MiB 主消息导致分页游标无法推进；单记录大小仍由 MAXIMUM_TRANSCRIPT_RECORD_BYTES (8 MiB) 封顶。
+				if (
+					newestMessagesFirst.length > 0 &&
+					accumulatedResponseBytes + lineEstimatedBytes > MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES
+				) {
+					cursor.beforeByteOffset = prevBeforeByteOffset;
+					cursor.branchTrackingEnabled = prevBranchTrackingEnabled;
+					cursor.expectedAncestorRecordId = prevExpectedAncestorRecordId;
+					cursor.newerEnvelope = prevNewerEnvelope;
+					break;
+				}
+				accumulatedResponseBytes += lineEstimatedBytes;
+				for (const msg of shaped) {
+					if (isPrimaryTimelineMessage(msg)) {
+						primaryMessageCount += 1;
+					}
+				}
+			}
+			newestMessagesFirst.push(...shaped.reverse());
+			if (usePrimaryMessagePagination) {
+				if (primaryMessageCount >= primaryMessageLimit) break;
+			} else if (newestMessagesFirst.length >= HISTORY_MESSAGES_PER_PAGE) {
+				break;
+			}
 		}
 		if (cursor.beforeByteOffset === 0 && cursor.branchTrackingEnabled && cursor.expectedAncestorRecordId !== null)
 			notice = "会话分支的部分祖先记录不可用，已展示可确认的内容。";
@@ -1118,11 +1793,29 @@ async function loadTaskConversationHistoryPageFromSummary(
 				await snapshotHandle.close();
 			}
 		}
+		const snapshotHeadCursor =
+			!decodedCursor && stableSnapshotFiles && rootFilePrefix
+				? encodeTaskConversationHistoryHeadCursor({
+						internalVersion: 1,
+						readOnlyNativeHistorySourceKey,
+						nativeSessionId: identity.nativeSessionId,
+						sourceRevision,
+						stableSnapshotFiles,
+						headEndByteOffset: rootFilePrefix.endByteOffset,
+						tailRecordId: newestTailRecordId,
+						branchTrackingEnabled: newestBranchTrackingEnabled,
+						tailEnvelope: newestTailEnvelope,
+					})
+				: undefined;
 		return {
 			availability: notice ? "partially_available" : "available",
 			messages: newestMessagesFirst.reverse(),
 			nextCursor: cursor.beforeByteOffset > 0 ? encodeTaskConversationHistoryCursor(cursor) : null,
 			notice,
+			...(snapshotHeadCursor ? { snapshotHeadCursor } : {}),
+			deltaMode: deltaModeForPageRead,
+			detailLevel,
+			taskIncarnationCreatedAtEpochMs: card.createdAt,
 		};
 	} catch (error) {
 		return buildUnavailableTaskConversationHistoryPage(
@@ -1137,5 +1830,512 @@ async function loadTaskConversationHistoryPageFromSummary(
 		);
 	} finally {
 		await handle?.close();
+	}
+}
+
+export interface LoadTaskConversationHistoryMessageBodiesInput {
+	request: RuntimeTaskConversationHistoryMessageBodiesRequest;
+	card: RuntimeBoardCard | null;
+	sessions: Record<string, RuntimeTaskSessionSummary>;
+	nativeHistoryScope?: LegacyNativeHistoryWorkspaceScope;
+	waitForNativeHistoryScan?: boolean;
+}
+
+function buildUnavailableMessageBodiesResponse(
+	notice: string,
+	unavailabilityReason: RuntimeTaskConversationHistoryMessageBodiesResponse["unavailabilityReason"] = "source_unavailable",
+): RuntimeTaskConversationHistoryMessageBodiesResponse {
+	return { availability: "unavailable", bodies: [], notice, unavailabilityReason };
+}
+
+export async function loadTaskConversationHistoryMessageBodies(
+	input: LoadTaskConversationHistoryMessageBodiesInput,
+): Promise<RuntimeTaskConversationHistoryMessageBodiesResponse> {
+	const { request, card, sessions } = input;
+	const summary = sessions[request.taskConversationSessionId];
+	const boundResult = await loadTaskConversationHistoryMessageBodiesFromSummary(input);
+	if (
+		!input.nativeHistoryScope ||
+		!card ||
+		card.id !== request.workspaceTaskId ||
+		!summary ||
+		summary.taskId !== request.taskConversationSessionId ||
+		!doesConversationSessionBelongToTask(summary, card.id) ||
+		(summary.agentId !== "codex" && summary.agentId !== "claude") ||
+		boundResult.availability !== "unavailable"
+	) {
+		return boundResult;
+	}
+	const headCursor = decodeTaskConversationHistoryHeadCursor(request.snapshotHeadCursor);
+	if (!headCursor?.readOnlyNativeHistorySourceKey) return boundResult;
+	if (boundResult.unavailabilityReason === "snapshot_invalid") return boundResult;
+	const resolution = await resolveLegacyNativeHistorySource({
+		scope: input.nativeHistoryScope,
+		card,
+		summary,
+		sessions,
+		waitForScan: input.waitForNativeHistoryScan,
+	});
+	if (!resolution.evidence) {
+		return buildUnavailableMessageBodiesResponse(
+			resolution.notice,
+			resolution.status === "scanning" ? boundResult.unavailabilityReason : "snapshot_invalid",
+		);
+	}
+	return loadTaskConversationHistoryMessageBodiesFromSummary(input, resolution.evidence);
+}
+
+async function loadTaskConversationHistoryMessageBodiesFromSummary(
+	input: LoadTaskConversationHistoryMessageBodiesInput,
+	readOnlyEvidence?: LegacyNativeHistoryEvidence,
+): Promise<RuntimeTaskConversationHistoryMessageBodiesResponse> {
+	const { request, card, sessions } = input;
+	const decodedHeadCursor = decodeTaskConversationHistoryHeadCursor(request.snapshotHeadCursor);
+	if (!decodedHeadCursor) {
+		return buildUnavailableMessageBodiesResponse("会话快照标记无效，请刷新到最新后重试。", "snapshot_invalid");
+	}
+	let summary = sessions[request.taskConversationSessionId];
+	if (!card || card.id !== request.workspaceTaskId) {
+		return buildUnavailableMessageBodiesResponse("找不到归属于此任务的会话历史。", "identity_mismatch");
+	}
+	if (!summary) {
+		return buildUnavailableMessageBodiesResponse("等待此会话的持久摘要与原生转录绑定。", "binding_pending");
+	}
+	if (summary.taskId !== request.taskConversationSessionId || !doesConversationSessionBelongToTask(summary, card.id)) {
+		return buildUnavailableMessageBodiesResponse("找不到归属于此任务的会话历史。", "identity_mismatch");
+	}
+	try {
+		summary = readOnlyEvidence
+			? {
+					...summary,
+					workspacePath: readOnlyEvidence.workingDirectoryPath,
+					agentNativeConversationSessionIdentity: readOnlyEvidence.identity,
+				}
+			: await resolveTaskConversationHistorySummaryForCodexStorageBinding(summary);
+		if (summary.agentId === "cursor" || summary.agentId === "kimi" || summary.agentId === "antigravity") {
+			const recordedIdentity = summary.agentNativeConversationSessionIdentity;
+			if (
+				summary.agentId === "antigravity" &&
+				recordedIdentity &&
+				recordedIdentity.sourceAgentId === "antigravity" &&
+				recordedIdentity.transcriptPath?.trim()
+			) {
+				const resolvedRecordedPath = await realpath(recordedIdentity.transcriptPath).catch(() => null);
+				if (
+					!isCanonicalAntigravityNativeTranscriptPath(
+						resolvedRecordedPath ?? recordedIdentity.transcriptPath,
+						recordedIdentity.nativeSessionId,
+					)
+				) {
+					return buildUnavailableMessageBodiesResponse("原生会话身份与记录归属不匹配。", "identity_mismatch");
+				}
+			}
+			const transcriptPath = await resolveVerifiedAdditionalNativeConversationTranscriptPath(summary);
+			if (!transcriptPath || !summary.agentNativeConversationSessionIdentity) {
+				return buildUnavailableMessageBodiesResponse("等待此原生身份及工作目录的可信导出记录。", "binding_pending");
+			}
+			summary = {
+				...summary,
+				agentNativeConversationSessionIdentity: {
+					...summary.agentNativeConversationSessionIdentity,
+					transcriptPath,
+				},
+			};
+		}
+	} catch (error) {
+		return buildUnavailableMessageBodiesResponse(error instanceof Error ? error.message : "原生历史绑定暂不可核实。");
+	}
+	const identity = summary.agentNativeConversationSessionIdentity;
+	if (identity && summary.agentId && identity.sourceAgentId !== summary.agentId) {
+		return buildUnavailableMessageBodiesResponse("原生会话身份与当前 agent 不匹配。", "identity_mismatch");
+	}
+	if (
+		!identity?.transcriptPath ||
+		identity.sourceAgentId !== summary.agentId ||
+		!["claude", "codex", "omp", "cursor", "kimi", "antigravity"].includes(identity.sourceAgentId)
+	) {
+		return buildUnavailableMessageBodiesResponse("此会话缺少可读取的可信持久记录。", "binding_pending");
+	}
+
+	let rootHandle: NativeTranscriptReadHandle | null = null;
+	try {
+		rootHandle =
+			identity.sourceAgentId === "codex"
+				? await openCodexTranscriptReadSource(
+						identity.transcriptPath,
+						identity.nativeSessionId,
+						"history_pagination",
+					)
+				: await open(identity.transcriptPath, "r");
+		const metadata = await rootHandle.stat();
+		if (!metadata.isFile()) {
+			return buildUnavailableMessageBodiesResponse("会话记录不是可读取的文件。");
+		}
+		const rootNativePath = rootHandle.nativePath ?? identity.transcriptPath;
+		const readOnlyNativeHistorySourceKey =
+			readOnlyEvidence &&
+			createHash("sha256")
+				.update(
+					JSON.stringify([
+						readOnlyEvidence.sourceInstanceId,
+						readOnlyEvidence.workspaceId,
+						readOnlyEvidence.taskId,
+						readOnlyEvidence.taskIncarnationCreatedAtEpochMs,
+						readOnlyEvidence.conversationSessionId,
+						readOnlyEvidence.agentId,
+						readOnlyEvidence.identity.nativeSessionId,
+						readOnlyEvidence.agentId === "codex" && readOnlyEvidence.identity.transcriptPath
+							? codexTranscriptJsonlPath(readOnlyEvidence.identity.transcriptPath)
+							: readOnlyEvidence.identity.transcriptPath,
+					]),
+				)
+				.digest("hex");
+		if (decodedHeadCursor.readOnlyNativeHistorySourceKey !== readOnlyNativeHistorySourceKey) {
+			// 持久路径的原生身份通过核验后，才可使补证来源的快照失效（与分页读取同口径）。
+			if (!readOnlyEvidence && decodedHeadCursor.readOnlyNativeHistorySourceKey) {
+				await assertNativeTranscriptIdentity(rootHandle, summary);
+			}
+			return buildUnavailableMessageBodiesResponse("历史读取来源已切换，请刷新后重试。", "snapshot_invalid");
+		}
+		if (
+			readOnlyEvidence &&
+			nativeHistoryFileRevision(await stat(rootNativePath)) !== readOnlyEvidence.transcriptRevision
+		) {
+			throw new NativeTranscriptSnapshotInvalidError();
+		}
+		const usesStableSnapshot = true;
+		const usesCodexLogicalCursor = identity.sourceAgentId === "codex";
+		const sourceRevision = createHash("sha256")
+			.update(
+				JSON.stringify(
+					usesCodexLogicalCursor
+						? [
+								card.id,
+								card.createdAt,
+								summary.taskId,
+								summary.workspacePath,
+								identity.sourceAgentId,
+								identity.nativeSessionId,
+								codexTranscriptJsonlPath(identity.transcriptPath),
+								usesStableSnapshot,
+							]
+						: [
+								card.id,
+								card.createdAt,
+								summary.taskId,
+								summary.workspacePath,
+								identity.sourceAgentId,
+								identity.nativeSessionId,
+								identity.transcriptPath,
+							],
+				),
+			)
+			.digest("hex");
+		if (
+			decodedHeadCursor.sourceRevision !== sourceRevision ||
+			decodedHeadCursor.nativeSessionId !== identity.nativeSessionId
+		) {
+			return buildUnavailableMessageBodiesResponse("会话记录已变化，请刷新后重试。", "snapshot_invalid");
+		}
+
+		const rootSnapshot = decodedHeadCursor.stableSnapshotFiles.find((entry) => entry.segmentThreadId === null);
+		if (!rootSnapshot) {
+			throw new NativeTranscriptSnapshotInvalidError();
+		}
+		await assertNativeTranscriptFilePrefixSnapshot(
+			rootHandle,
+			rootNativePath,
+			rootSnapshot.filePrefix,
+			identity.sourceAgentId === "codex",
+		);
+		const rootSegmentMetadata = await assertNativeTranscriptIdentity(rootHandle, summary);
+
+		const verifiedSegments = new Map<string | null, { path: string; nativeSessionId: string; endByteOffset: number }>(
+			[
+				[
+					null,
+					{
+						path: rootNativePath,
+						nativeSessionId: identity.nativeSessionId,
+						endByteOffset: rootSnapshot.filePrefix.endByteOffset,
+					},
+				],
+			],
+		);
+
+		if (identity.sourceAgentId === "codex" && decodedHeadCursor.stableSnapshotFiles.length > 1) {
+			const knownCodexSegmentPaths = new Map<string, string[]>();
+			const findParentSegment = async (
+				threadId: string,
+				currentNativeSessionId: string,
+				currentSegmentMetadata: Record<string, unknown> | null,
+			): Promise<{ path: string; nativeSessionId: string } | null> => {
+				const nativeSessionIds = new Set([currentNativeSessionId]);
+				if (typeof currentSegmentMetadata?.forked_from_id === "string" && currentSegmentMetadata.forked_from_id)
+					nativeSessionIds.add(currentSegmentMetadata.forked_from_id);
+				const matching: { path: string; nativeSessionId: string }[] = [];
+				for (const nativeSessionId of nativeSessionIds) {
+					let paths = knownCodexSegmentPaths.get(nativeSessionId);
+					if (!paths) {
+						paths = await listKnownCodexTranscriptSegmentPaths(
+							codexTranscriptSegmentSearchRoot(rootNativePath),
+							nativeSessionId,
+							{ includeCompressedTranscripts: true },
+						);
+						knownCodexSegmentPaths.set(nativeSessionId, paths);
+					}
+					for (const path of paths)
+						if (
+							basename(codexTranscriptJsonlPath(path)).endsWith(
+								threadId === nativeSessionId
+									? `-${nativeSessionId}.jsonl`
+									: `-${nativeSessionId}_${threadId}.jsonl`,
+							)
+						)
+							matching.push({ path, nativeSessionId });
+				}
+				return matching.length === 1 ? (matching[0] ?? null) : null;
+			};
+
+			let ancestorMetadata = rootSegmentMetadata;
+			let ancestorNativeSessionId = identity.nativeSessionId;
+			const ancestorPaths = new Set([identity.transcriptPath]);
+			while (ancestorMetadata?.history_mode === "paginated" && ancestorPaths.size < 32) {
+				const base = codexHistoryBaseSchema.safeParse(ancestorMetadata.history_base);
+				if (!base.success) break;
+				const snapshot = decodedHeadCursor.stableSnapshotFiles.find(
+					(entry) => entry.segmentThreadId === base.data.thread_id,
+				);
+				if (!snapshot) break;
+				const parentSegment = await findParentSegment(
+					base.data.thread_id,
+					ancestorNativeSessionId,
+					ancestorMetadata,
+				);
+				if (!parentSegment || ancestorPaths.has(parentSegment.path)) break;
+				ancestorPaths.add(parentSegment.path);
+				const ancestorHandle = await openCodexTranscriptReadSource(
+					parentSegment.path,
+					undefined,
+					"history_pagination",
+				);
+				try {
+					ancestorMetadata = await assertNativeTranscriptIdentity(
+						ancestorHandle,
+						summary,
+						parentSegment.nativeSessionId,
+					);
+					if (
+						typeof ancestorMetadata?.cwd === "string" &&
+						summary.workspacePath &&
+						!isTranscriptRecordedWorkingDirectoryOfSessionAfterResolve(summary, ancestorMetadata.cwd)
+					)
+						throw new Error("父历史分段的工作目录归属不符。");
+					ancestorNativeSessionId = parentSegment.nativeSessionId;
+					if (snapshot.filePrefix.endByteOffset !== base.data.end_byte_offset)
+						throw new NativeTranscriptSnapshotInvalidError();
+					await assertNativeTranscriptFilePrefixSnapshot(
+						ancestorHandle,
+						parentSegment.path,
+						snapshot.filePrefix,
+						true,
+					);
+					verifiedSegments.set(base.data.thread_id, {
+						path: parentSegment.path,
+						nativeSessionId: parentSegment.nativeSessionId,
+						endByteOffset: snapshot.filePrefix.endByteOffset,
+					});
+				} finally {
+					await ancestorHandle.close();
+				}
+			}
+		}
+
+		// 按 segmentThreadId 分组并在每段内按 byteOffset 升序顺序 seek，同偏移多 subIndex 只读解析一次。
+		const groupedLocators = new Map<
+			string | null,
+			Array<{
+				requestIndex: number;
+				locator: RuntimeTaskConversationHistoryMessageBodiesRequest["locators"][number];
+			}>
+		>();
+		for (let requestIndex = 0; requestIndex < request.locators.length; requestIndex += 1) {
+			const locator = request.locators[requestIndex];
+			if (!locator) continue;
+			const bucket = groupedLocators.get(locator.segmentThreadId) ?? [];
+			bucket.push({ requestIndex, locator });
+			groupedLocators.set(locator.segmentThreadId, bucket);
+		}
+
+		const resultsByRequestIndex = new Array<RuntimeTaskConversationHistoryMessageBodyItem>(request.locators.length);
+		let successCount = 0;
+		let errorCount = 0;
+		const recheckedSegments = new Set<string | null>();
+
+		for (const [segmentThreadId, entries] of groupedLocators) {
+			const segmentInfo = verifiedSegments.get(segmentThreadId);
+			if (!segmentInfo) {
+				for (const { requestIndex, locator } of entries) {
+					resultsByRequestIndex[requestIndex] = {
+						messageId: locator.messageId,
+						content: "",
+						error: "找不到对应的已核实历史分段。",
+					};
+					errorCount += 1;
+				}
+				continue;
+			}
+			entries.sort((a, b) => a.locator.byteOffset - b.locator.byteOffset || a.locator.subIndex - b.locator.subIndex);
+
+			const isRootSegment = segmentThreadId === null;
+			const segmentHandle = isRootSegment
+				? rootHandle
+				: await openCodexTranscriptReadSource(segmentInfo.path, undefined, "history_pagination");
+			try {
+				let streamedLinesByOffset: Map<number, { text?: string; error?: string }> | null = null;
+				if (segmentHandle.streamingRangeReads && segmentHandle.scanPrefix) {
+					const uniqueOffsets: number[] = [];
+					for (const { locator } of entries) {
+						if (uniqueOffsets.at(-1) !== locator.byteOffset) {
+							uniqueOffsets.push(locator.byteOffset);
+						}
+					}
+					streamedLinesByOffset = await readMultipleTranscriptLinesAtOffsetsViaStreamScan(
+						segmentHandle,
+						uniqueOffsets,
+						segmentInfo.endByteOffset,
+					);
+				}
+
+				let lastByteOffset = -1;
+				let lastProjected: RuntimeTaskChatMessage[] | null = null;
+				let lastLineError: string | null = null;
+
+				for (const { requestIndex, locator } of entries) {
+					if (locator.byteOffset !== lastByteOffset) {
+						lastByteOffset = locator.byteOffset;
+						lastProjected = null;
+						lastLineError = null;
+						try {
+							let lineText: string;
+							if (streamedLinesByOffset) {
+								const streamed = streamedLinesByOffset.get(locator.byteOffset);
+								if (!streamed || streamed.error || streamed.text === undefined) {
+									lastLineError = streamed?.error ?? "读取单条记录正文失败。";
+									lineText = "";
+								} else {
+									lineText = streamed.text;
+								}
+							} else {
+								lineText = await readSingleTranscriptLineAtOffset(
+									segmentHandle,
+									locator.byteOffset,
+									segmentInfo.endByteOffset,
+								);
+							}
+							if (!lastLineError) {
+								const record = parseTranscriptJsonRecord(lineText);
+								if (!record) {
+									lastLineError = "单条会话记录损坏，无法解析。";
+								} else if (
+									!transcriptMetadataMatchesNativeConversationIdentity(
+										{ ...identity, nativeSessionId: segmentInfo.nativeSessionId },
+										record,
+									)
+								) {
+									lastLineError = "原生会话身份与记录不匹配。";
+								} else {
+									lastProjected = projectNativeHistoryRecord(
+										record,
+										identity.sourceAgentId,
+										JSON.stringify([summary.taskId, segmentThreadId]),
+										locator.byteOffset,
+									);
+								}
+							}
+						} catch (error) {
+							lastLineError = error instanceof Error ? error.message : "读取单条记录正文失败。";
+						}
+					}
+
+					if (lastLineError || !lastProjected) {
+						resultsByRequestIndex[requestIndex] = {
+							messageId: locator.messageId,
+							content: "",
+							error: lastLineError ?? "无法解析记录正文。",
+						};
+						errorCount += 1;
+						continue;
+					}
+
+					const targetMessage = lastProjected[locator.subIndex];
+					if (!targetMessage || targetMessage.id !== locator.messageId) {
+						resultsByRequestIndex[requestIndex] = {
+							messageId: locator.messageId,
+							content: "",
+							error: "记录定位与快照内容不一致，请刷新到最新后重试。",
+						};
+						errorCount += 1;
+						continue;
+					}
+
+					resultsByRequestIndex[requestIndex] = {
+						messageId: locator.messageId,
+						content: targetMessage.content,
+						...(targetMessage.meta?.structuredToolCall
+							? { structuredToolCall: targetMessage.meta.structuredToolCall }
+							: {}),
+					};
+					successCount += 1;
+				}
+
+				// 读后复检已触及分段的前缀快照，消除读前核验与按偏移取正文之间的 TOCTOU 窗口。
+				const segmentSnapshot = decodedHeadCursor.stableSnapshotFiles.find(
+					(entry) => entry.segmentThreadId === segmentThreadId,
+				);
+				if (!segmentSnapshot) {
+					throw new NativeTranscriptSnapshotInvalidError();
+				}
+				await assertNativeTranscriptFilePrefixSnapshot(
+					segmentHandle,
+					segmentInfo.path,
+					segmentSnapshot.filePrefix,
+					identity.sourceAgentId === "codex",
+				);
+				recheckedSegments.add(segmentThreadId);
+			} finally {
+				if (!isRootSegment) {
+					await segmentHandle.close();
+				}
+			}
+		}
+
+		if (!recheckedSegments.has(null)) {
+			await assertNativeTranscriptFilePrefixSnapshot(
+				rootHandle,
+				rootNativePath,
+				rootSnapshot.filePrefix,
+				identity.sourceAgentId === "codex",
+			);
+		}
+
+		return {
+			availability: errorCount === 0 ? "available" : successCount > 0 ? "partially_available" : "unavailable",
+			bodies: resultsByRequestIndex,
+			notice: errorCount > 0 ? "部分记录正文无法读取。" : null,
+		};
+	} catch (error) {
+		return buildUnavailableMessageBodiesResponse(
+			error instanceof Error && !String(error.message).includes("ENOENT")
+				? error.message
+				: "会话记录不存在或已被移走。",
+			error instanceof NativeTranscriptSnapshotInvalidError
+				? "snapshot_invalid"
+				: error instanceof Error && /身份|归属/.test(error.message)
+					? "identity_mismatch"
+					: "source_unavailable",
+		);
+	} finally {
+		await rootHandle?.close();
 	}
 }

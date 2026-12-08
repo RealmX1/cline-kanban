@@ -135,6 +135,7 @@ import {
 	selectTaskChatMessagesForTask,
 } from "@/runtime/native-agent";
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
+import { purgeTaskConversationHistoryClientCacheForPeerInstance } from "@/runtime/task-conversation-history-client-cache";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import { useRuntimeProjectConfig } from "@/runtime/use-runtime-project-config";
@@ -311,6 +312,29 @@ export default function App(): ReactElement {
 		isCurrentPeerProjectTemporarilyDisconnected && currentProjectId !== null && streamedWorkspaceState !== null;
 	const isCurrentProjectBlockingUnavailable =
 		isCurrentProjectRuntimeUnavailable && !shouldRetainHydratedPeerProjectInPlace;
+	// 跨实例撤权或取消配对时立即清空浏览器 L1 内存中的会话历史缓存，防止残留展示。
+	const previousPairedPeerIdsRef = useRef<Set<string>>(new Set());
+	useEffect(() => {
+		const activePeerIds = new Set<string>();
+		for (const project of projects) {
+			const peerId = project.owningPeerKanbanInstance?.persistentKanbanInstanceId;
+			if (!peerId) continue;
+			if (
+				project.availability.status === "unavailable" &&
+				project.availability.reason === "owning_peer_kanban_instance_access_denied"
+			) {
+				purgeTaskConversationHistoryClientCacheForPeerInstance(peerId);
+			} else {
+				activePeerIds.add(peerId);
+			}
+		}
+		for (const prevPeerId of previousPairedPeerIdsRef.current) {
+			if (!activePeerIds.has(prevPeerId)) {
+				purgeTaskConversationHistoryClientCacheForPeerInstance(prevPeerId);
+			}
+		}
+		previousPairedPeerIdsRef.current = activePeerIds;
+	}, [projects]);
 	// 跨实例统一看板：当前项目在另一个已配对实例上。它的看板由所属实例保存，本页不做整板保存；
 	// 只在本机有意义的功能据此关闭；终端、打开编辑器等按各自所属的项目 ID 判断，不读这个值。
 	const currentProjectBelongsToAnotherKanbanInstance = Boolean(currentProjectSummary?.owningPeerKanbanInstance);
@@ -2271,6 +2295,12 @@ export default function App(): ReactElement {
 							) : isCurrentProjectBlockingUnavailable && currentUnavailableProject ? (
 								<UnavailableProjectRuntimeState
 									project={currentUnavailableProject}
+									initialTaskId={
+										selectedTaskId ??
+										(typeof window !== "undefined"
+											? new URLSearchParams(window.location.search).get("task")
+											: null)
+									}
 									onRecheck={recheckProjectAvailability}
 								/>
 							) : (

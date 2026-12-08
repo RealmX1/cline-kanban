@@ -21,6 +21,7 @@ function formatLastSuccessfulReadTime(epochMs: number | null): string {
 
 interface UnavailableProjectRuntimeStateProps {
 	project: RuntimeProjectSummary;
+	initialTaskId?: string | null;
 	onRecheck: () => void;
 }
 
@@ -53,11 +54,13 @@ function UnavailablePeerKanbanInstanceProject({
 	project,
 	owningPeerKanbanInstance,
 	reason,
+	initialTaskId,
 	onRecheck,
 }: {
 	project: RuntimeProjectSummary;
 	owningPeerKanbanInstance: NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]>;
 	reason: RuntimeProjectUnavailableReason;
+	initialTaskId?: string | null;
 	onRecheck: () => void;
 }): React.ReactElement {
 	const accessWasRevoked = reason === "owning_peer_kanban_instance_access_denied";
@@ -83,7 +86,11 @@ function UnavailablePeerKanbanInstanceProject({
 			{accessWasRevoked ? (
 				<p className="text-sm text-text-secondary">授权已被撤销，本机不再展示这台设备的旧数据。</p>
 			) : (
-				<PeerKanbanInstanceLastReadBoardView qualifiedWorkspaceId={project.id} />
+				<PeerKanbanInstanceLastReadBoardView
+					qualifiedWorkspaceId={project.id}
+					initialTaskId={initialTaskId}
+					onRecheck={onRecheck}
+				/>
 			)}
 		</div>
 	);
@@ -91,6 +98,7 @@ function UnavailablePeerKanbanInstanceProject({
 
 export function UnavailableProjectRuntimeState({
 	project,
+	initialTaskId = null,
 	onRecheck,
 }: UnavailableProjectRuntimeStateProps): React.ReactElement {
 	if (project.availability.status !== "unavailable") {
@@ -103,6 +111,7 @@ export function UnavailableProjectRuntimeState({
 				project={project}
 				owningPeerKanbanInstance={owningPeerKanbanInstance}
 				reason={project.availability.reason}
+				initialTaskId={initialTaskId}
 				onRecheck={onRecheck}
 			/>
 		);
