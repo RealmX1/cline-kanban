@@ -65,6 +65,7 @@ import {
 } from "../state/managed-task-prompt-delivery-coordinator";
 import { persistHandedToHarnessSystemPromptSnapshot } from "../state/workspace-state";
 import { buildKanbanTaskAgentSessionWorkUnitIdentityEnvironment } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
+import { PreLaunchGateRejectedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
 import {
 	AcpClientConnectionRuntime,
 	type AcpConnectionClosedDetail,
@@ -277,6 +278,8 @@ export class AcpTaskSessionService {
 	// （cwd / 权限档 / plan 起步），否则等于拿默认档悄悄换了一个语义不同的会话跑下去。
 	// 与终端侧的 entry.restartRequest 对位：纯内存，Kanban 进程重启后不复存在（届时如实报「起不来」）。
 	private readonly latestStartRequestByTaskId = new Map<string, StartAcpTaskSessionRequest>();
+	// 追踪带有 beforeAgentProcessLaunch 门禁、尚未跨过门禁的启动代次，供并发 stopTaskSession 取消识别。
+	private readonly activePreLaunchTokenByTaskId = new Map<string, string>();
 	private userDecisionBroker: AcpUserDecisionBroker = DENY_ALL_USER_DECISION_BROKER;
 
 	constructor(
@@ -405,11 +408,25 @@ export class AcpTaskSessionService {
 		);
 		const entry = this.registry.ensureEntry(request.taskId, request.agentId);
 		if (this.connectionRuntime.getConnection(request.taskId)) return cloneAcpSummary(entry.summary);
-		this.latestStartRequestByTaskId.set(request.taskId, {
+		const hadPreviousStartRequest = this.latestStartRequestByTaskId.has(request.taskId);
+		const previousStartRequest = this.latestStartRequestByTaskId.get(request.taskId);
+		const storedStartRequest: StartAcpTaskSessionRequest = {
 			...request,
 			revalidateExistingMainSessionHandoverTargetBeforeLaunch: undefined,
 			beforeAgentProcessLaunch: undefined,
-		});
+		};
+		const restorePreviousStartRequest = () => {
+			// 仅当缓存槽位仍归属于本轮启动时才还原，绝不覆盖后续新一代启动或复活 /clear 已清空的记录。
+			if (this.latestStartRequestByTaskId.get(request.taskId) !== storedStartRequest) {
+				return;
+			}
+			if (hadPreviousStartRequest && previousStartRequest) {
+				this.latestStartRequestByTaskId.set(request.taskId, previousStartRequest);
+			} else {
+				this.latestStartRequestByTaskId.delete(request.taskId);
+			}
+		};
+		this.latestStartRequestByTaskId.set(request.taskId, storedStartRequest);
 		const startedAt = now();
 		const runtimeSessionIncarnationId = randomUUID();
 		const persistedProgressSummary = request.persistedTaskSessionSummaryForProgressRestoration;
@@ -421,73 +438,121 @@ export class AcpTaskSessionService {
 
 		// 乐观消息只表示发送尝试；在协议证明接受之前不将回合交给 Agent。
 		const promptText = shouldResumeWithoutResendingPrompt ? "" : request.prompt.trim();
-		if (
-			!isForkingMainContext &&
-			(promptText || (!shouldResumeWithoutResendingPrompt && (request.images?.length ?? 0) > 0))
-		) {
-			this.emitMessage(
-				request.taskId,
-				appendAcpMessage(
-					entry,
-					createAcpMessage(request.taskId, "user", request.prompt, { source: "acp" }, request.images),
-				),
-			);
-		}
-		// 新建、重开及 session/load 期间均等待真实接受证据，不能用进程就绪冒充开工。
 		const sessionStateWhileConnectionIsBeingEstablished = "awaiting_review";
 		const reviewReasonWhileConnectionIsBeingEstablished = "hook";
-		this.emitSummary(
-			updateAcpSummary(entry, {
-				...deriveAcpFacetPatch(
-					sessionStateWhileConnectionIsBeingEstablished,
-					reviewReasonWhileConnectionIsBeingEstablished,
-					{ pid: null, agentId: request.agentId },
-				),
-				// 新活体不继承上一个活体的 park（park 只描述某次回合在等什么）。
-				...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
-				agentId: request.agentId,
-				sessionTransport: this.structuredConversationBackend?.sessionTransport ?? "acp_stdio_subprocess",
-				workspacePath: request.cwd,
-				...(persistedProgressSummary?.taskId === request.taskId
-					? {
-							agentWorkProgressEntries: preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot(
-								persistedProgressSummary.agentWorkProgressEntries,
-								entry.summary.agentWorkProgressEntries,
-							),
-							...(entry.summary.agentCurrentWorkPhaseGoal === undefined &&
-							persistedProgressSummary.agentCurrentWorkPhaseGoal !== undefined
-								? { agentCurrentWorkPhaseGoal: persistedProgressSummary.agentCurrentWorkPhaseGoal }
-								: {}),
-							...(persistedProgressSummary.agentCurrentWorkPhaseGoalInvalidatedAt !== undefined
-								? {
-										agentCurrentWorkPhaseGoalInvalidatedAt: Math.max(
-											entry.summary.agentCurrentWorkPhaseGoalInvalidatedAt ?? 0,
-											persistedProgressSummary.agentCurrentWorkPhaseGoalInvalidatedAt,
-										),
+		const sessionTransportForLaunch = this.structuredConversationBackend?.sessionTransport ?? "acp_stdio_subprocess";
+		let hasCommittedOptimisticLaunchState = false;
+		const commitOptimisticLaunchState = (): void => {
+			if (hasCommittedOptimisticLaunchState) return;
+			hasCommittedOptimisticLaunchState = true;
+			if (
+				!isForkingMainContext &&
+				(promptText || (!shouldResumeWithoutResendingPrompt && (request.images?.length ?? 0) > 0))
+			) {
+				this.emitMessage(
+					request.taskId,
+					appendAcpMessage(
+						entry,
+						createAcpMessage(request.taskId, "user", request.prompt, { source: "acp" }, request.images),
+					),
+				);
+			}
+			// 新建、重开及 session/load 期间均等待真实接受证据，不能用进程就绪冒充开工。
+			this.emitSummary(
+				updateAcpSummary(entry, {
+					...deriveAcpFacetPatch(
+						sessionStateWhileConnectionIsBeingEstablished,
+						reviewReasonWhileConnectionIsBeingEstablished,
+						{ pid: null, agentId: request.agentId },
+					),
+					// 新活体不继承上一个活体的 park（park 只描述某次回合在等什么）。
+					...ACP_SUMMARY_PATCH_CLEARING_PARK_AWAITING_DISPATCHED_BACKGROUND_WORK,
+					agentId: request.agentId,
+					sessionTransport: sessionTransportForLaunch,
+					workspacePath: request.cwd,
+					...(persistedProgressSummary?.taskId === request.taskId
+						? {
+								agentWorkProgressEntries: preservePersistedAgentWorkProgressEntriesAgainstStaleSnapshot(
+									persistedProgressSummary.agentWorkProgressEntries,
+									entry.summary.agentWorkProgressEntries,
+								),
+								...(entry.summary.agentCurrentWorkPhaseGoal === undefined &&
+								persistedProgressSummary.agentCurrentWorkPhaseGoal !== undefined
+									? { agentCurrentWorkPhaseGoal: persistedProgressSummary.agentCurrentWorkPhaseGoal }
+									: {}),
+								...(persistedProgressSummary.agentCurrentWorkPhaseGoalInvalidatedAt !== undefined
+									? {
+											agentCurrentWorkPhaseGoalInvalidatedAt: Math.max(
+												entry.summary.agentCurrentWorkPhaseGoalInvalidatedAt ?? 0,
+												persistedProgressSummary.agentCurrentWorkPhaseGoalInvalidatedAt,
+											),
+										}
+									: {}),
+							}
+						: {}),
+					...(request.observedAgentNativeConversationSessionIdentity
+						? { agentNativeConversationSessionIdentity: request.observedAgentNativeConversationSessionIdentity }
+						: {}),
+					...(request.taskConversationSessionMetadata
+						? {
+								taskConversationSessionMetadata: (() => {
+									const currentMetadata = entry.summary.taskConversationSessionMetadata;
+									if (
+										currentMetadata &&
+										(currentMetadata.conversationSessionNameVersion ?? 0) >=
+											(request.taskConversationSessionMetadata.conversationSessionNameVersion ?? 0) &&
+										(currentMetadata.conversationSessionName !== undefined ||
+											currentMetadata.conversationSessionNameVersion !== undefined)
+									) {
+										return {
+											...request.taskConversationSessionMetadata,
+											conversationSessionName: currentMetadata.conversationSessionName,
+											conversationSessionNameVersion: currentMetadata.conversationSessionNameVersion,
+										};
 									}
-								: {}),
-						}
-					: {}),
-				...(request.observedAgentNativeConversationSessionIdentity
-					? { agentNativeConversationSessionIdentity: request.observedAgentNativeConversationSessionIdentity }
-					: {}),
+									return request.taskConversationSessionMetadata;
+								})(),
+							}
+						: {}),
+					reviewReason: reviewReasonWhileConnectionIsBeingEstablished,
+					startedAt,
+					runtimeSessionIncarnationId,
+					sessionSystemPromptSnapshot: null,
+					exitCode: null,
+					warningMessage: null,
+					// 会话模式盖章：每次建会话（含续跑重开 / 回收后重建）都从启动请求快照一次；缺省不物化。
+					...(request.taskConversationMode !== undefined
+						? { taskConversationMode: request.taskConversationMode }
+						: {}),
+				}),
+			);
+		};
+
+		// 若调用方传入了 beforeAgentProcessLaunch 门禁，则把乐观用户消息与启动中摘要（含 startedAt / awaiting_review）
+		// 推迟到门禁与并发 Stop 校验通过之后再提交，从根源避免门禁拒绝或并发 Stop 留下幽灵消息、虚假 startedAt、
+		// 覆盖门禁期间并发改名或重试误发 Ready-for-Review 通知。
+		let processLaunchSummary: RuntimeTaskSessionSummary;
+		if (request.beforeAgentProcessLaunch) {
+			this.activePreLaunchTokenByTaskId.set(request.taskId, runtimeSessionIncarnationId);
+			processLaunchSummary = {
+				...cloneAcpSummary(entry.summary),
+				agentId: request.agentId,
+				sessionTransport: sessionTransportForLaunch,
+				workspacePath: request.cwd,
+				runtimeSessionIncarnationId,
 				...(request.taskConversationSessionMetadata
 					? { taskConversationSessionMetadata: request.taskConversationSessionMetadata }
 					: {}),
-				reviewReason: reviewReasonWhileConnectionIsBeingEstablished,
-				startedAt,
-				runtimeSessionIncarnationId,
-				sessionSystemPromptSnapshot: null,
-				exitCode: null,
-				warningMessage: null,
-				// 会话模式盖章：每次建会话（含续跑重开 / 回收后重建）都从启动请求快照一次；缺省不物化。
-				...(request.taskConversationMode !== undefined
-					? { taskConversationMode: request.taskConversationMode }
-					: {}),
-			}),
-		);
-
-		const processLaunchSummary = cloneAcpSummary(entry.summary);
+			};
+		} else {
+			commitOptimisticLaunchState();
+			processLaunchSummary = cloneAcpSummary(entry.summary);
+		}
+		const isCurrentLaunch = () =>
+			this.registry.getEntry(request.taskId) === entry &&
+			(hasCommittedOptimisticLaunchState
+				? entry.summary.runtimeSessionIncarnationId === runtimeSessionIncarnationId
+				: this.activePreLaunchTokenByTaskId.get(request.taskId) === runtimeSessionIncarnationId);
 		try {
 			const resumeAddressing = resolveAgentConversationSessionResumeAddressing({
 				resumesPriorAgentConversation: shouldResumeWithoutResendingPrompt,
@@ -522,7 +587,8 @@ export class AcpTaskSessionService {
 							taskId: request.taskId,
 							agentId: request.agentId,
 							cwd: request.cwd,
-							taskConversationSessionMetadata: entry.summary.taskConversationSessionMetadata,
+							taskConversationSessionMetadata:
+								request.taskConversationSessionMetadata ?? entry.summary.taskConversationSessionMetadata,
 							workspaceId,
 							taskConversationMode: request.taskConversationMode,
 							launchResumesRecordedNativeConversation: observedNativeSessionId !== undefined,
@@ -560,16 +626,30 @@ export class AcpTaskSessionService {
 					source: "ACP 首条用户请求",
 					text: systemPrompt.guidance,
 				};
-			const isCurrentLaunch = () =>
-				this.registry.getEntry(request.taskId) === entry &&
-				entry.summary.runtimeSessionIncarnationId === runtimeSessionIncarnationId;
-			if (!isCurrentLaunch()) return this.getSummary(request.taskId) ?? cloneAcpSummary(entry.summary);
+			if (!isCurrentLaunch()) {
+				restorePreviousStartRequest();
+				return this.getSummary(request.taskId) ?? cloneAcpSummary(entry.summary);
+			}
 			const connection = await this.connectionRuntime.startTaskConnection({
 				beforeAgentProcessLaunch: request.beforeAgentProcessLaunch
-					? async () =>
-							await request.beforeAgentProcessLaunch?.(processLaunchSummary, {
-								startupPromptTextAsHandedToAgent: promptText || undefined,
-							})
+					? async () => {
+							try {
+								await request.beforeAgentProcessLaunch?.(processLaunchSummary, {
+									startupPromptTextAsHandedToAgent: promptText || undefined,
+								});
+							} catch (error) {
+								if (error instanceof PreLaunchGateRejectedError) {
+									throw error;
+								}
+								throw new PreLaunchGateRejectedError(error instanceof Error ? error.message : String(error), {
+									cause: error,
+								});
+							}
+							if (!isCurrentLaunch()) {
+								return;
+							}
+							commitOptimisticLaunchState();
+						}
 					: undefined,
 				revalidateExistingMainSessionHandoverTargetBeforeLaunch:
 					request.revalidateExistingMainSessionHandoverTargetBeforeLaunch,
@@ -676,12 +756,23 @@ export class AcpTaskSessionService {
 				);
 			}
 		} catch (error) {
-			if (
-				this.registry.getEntry(request.taskId) !== entry ||
-				entry.summary.runtimeSessionIncarnationId !== runtimeSessionIncarnationId
-			)
+			if (!isCurrentLaunch()) {
+				if (!hasCommittedOptimisticLaunchState) {
+					restorePreviousStartRequest();
+				}
 				return this.getSummary(request.taskId) ?? cloneAcpSummary(entry.summary);
+			}
+			// 启动前门禁拦截且 100% 确认未创建 ACP 子进程：未曾写入乐观消息与启动中摘要，
+			// 仅还原 latestStartRequestByTaskId 并原样重抛，不标 failed/error 也不覆盖并发改名。
+			if (error instanceof PreLaunchGateRejectedError) {
+				restorePreviousStartRequest();
+				throw error;
+			}
 			this.emitSummary(this.recordTaskFailure(request.taskId, request.agentId, error));
+		} finally {
+			if (this.activePreLaunchTokenByTaskId.get(request.taskId) === runtimeSessionIncarnationId) {
+				this.activePreLaunchTokenByTaskId.delete(request.taskId);
+			}
 		}
 
 		return cloneAcpSummary(entry.summary);
@@ -905,6 +996,7 @@ export class AcpTaskSessionService {
 	}
 
 	async stopTaskSession(taskId: string): Promise<RuntimeTaskSessionSummary | null> {
+		this.activePreLaunchTokenByTaskId.delete(taskId);
 		this.finishTrackingPromptTurn(taskId);
 		const entry = this.registry.getEntry(taskId);
 		if (!entry) {
@@ -996,6 +1088,7 @@ export class AcpTaskSessionService {
 		this.userDecisionBroker.cancelPendingDecisions(taskId);
 		this.connectionRuntime.disposeTaskConnection(taskId);
 		// 会话被清空 ⇒ 旧启动参数连同旧对话一起作废，绝不能被后续的「恢复投递」拿去复活。
+		this.activePreLaunchTokenByTaskId.delete(taskId);
 		this.latestStartRequestByTaskId.delete(taskId);
 		this.registry.deleteEntry(taskId);
 		// 重建一条空 entry：`/clear` 只是清空对话，这**仍然是一条 ACP 会话**，下一条消息还得走 ACP。
@@ -1018,6 +1111,7 @@ export class AcpTaskSessionService {
 		this.finishTrackingPromptTurn(taskId);
 		this.userDecisionBroker.cancelPendingDecisions(taskId);
 		this.connectionRuntime.disposeTaskConnection(taskId);
+		this.activePreLaunchTokenByTaskId.delete(taskId);
 		this.latestStartRequestByTaskId.delete(taskId);
 		this.registry.deleteEntry(taskId);
 	}

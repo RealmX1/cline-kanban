@@ -53,6 +53,7 @@ import {
 	loadWorkspaceState,
 	persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId,
 	type RuntimeWorkspaceIndexEntry,
+	rollbackUnspawnedKanbanAssignedAgentNativeConversationSessionIdentityByWorkspaceId,
 } from "../state/workspace-state";
 import {
 	ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard,
@@ -497,6 +498,18 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 					await persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId(
 						workspaceId,
 						kanbanTaskConversationSessionId,
+						readCurrentSessionSummary,
+					);
+				},
+				rollbackUnspawnedKanbanAssignedAgentNativeConversationSessionIdentityImmediately: async (
+					kanbanTaskConversationSessionId,
+					expectedAssignedNativeSessionId,
+					readCurrentSessionSummary,
+				) => {
+					await rollbackUnspawnedKanbanAssignedAgentNativeConversationSessionIdentityByWorkspaceId(
+						workspaceId,
+						kanbanTaskConversationSessionId,
+						expectedAssignedNativeSessionId,
 						readCurrentSessionSummary,
 					);
 				},
