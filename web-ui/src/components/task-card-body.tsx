@@ -6,6 +6,7 @@ import { collectTaskConversationSessionActivityObservations } from "@runtime-age
 import { buildCrossProjectTaskSwitcherEntryKey } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
 	deriveSessionRecentEffectiveActivityDisplayLiveness,
+	doesConversationSessionBelongToTask,
 	isNeverStartedPlaceholderTaskSessionSummary,
 	isParkedAwaitingDispatchedBackgroundWork,
 	resolveSessionFacets,
@@ -711,14 +712,17 @@ export const TaskCardBody = memo(function TaskCardBody(
 			</span>
 		</Tooltip>
 	) : null;
+	const ownedMainSessionSummaryForTimePills =
+		sessionSummary && doesConversationSessionBelongToTask(sessionSummary, card.id) ? sessionSummary : undefined;
 	const elapsedTimePills = (
 		<>
 			<TaskActivityElapsedTimePills
 				task={{
-					...sessionSummary,
+					...ownedMainSessionSummaryForTimePills,
 					createdAt: card.createdAt,
 					turnOwner: sessionFacets?.turnOwner,
 					isParkedAwaitingDispatchedBackgroundWork: isParkedAwaitingBackgroundWork,
+					fallbackMainHandoffSessionId: ownedMainSessionSummaryForTimePills?.taskId ?? null,
 					taskConversationSessionActivityObservations: sessionActivityObservations,
 				}}
 				nowMs={elapsedNowMs}

@@ -2804,6 +2804,157 @@ describe("taskCardAction.readTaskCardWithBoardColumn", () => {
 			lookedUpTaskId: "nope1",
 		});
 	});
+
+	it("快照合并盘上与内存中的侧会话并附带 taskConversationSessionActivityObservations", async () => {
+		const mainSummary = createSummary("task-v", {
+			lastEffectiveAgentConversationActivityObservation: {
+				observedAtMs: 1_000,
+				evidenceKind: "persisted_agent_transcript",
+				activityKind: "agent_output",
+			},
+		});
+		const persistedPeerSummary = createSummary("peer-1", {
+			agentId: "claude",
+			lastEffectiveAgentConversationActivityObservation: {
+				observedAtMs: 2_000,
+				evidenceKind: "persisted_agent_transcript",
+				activityKind: "agent_output",
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-v",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "Peer work",
+			},
+		});
+		const liveBtwSummary = createSummary("btw-1", {
+			agentId: "codex",
+			lastEffectiveAgentConversationActivityObservation: {
+				observedAtMs: 3_000,
+				evidenceKind: "agent_lifecycle_hook_event",
+				activityKind: "agent_turn_boundary",
+			},
+			lastAgentConversationUserHandoffObservation: {
+				observedAtMs: 3_000,
+				signalConfidence: "harness_turn_complete",
+				turnSequence: 1,
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-v",
+				taskConversationSessionRole: "by_the_way",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "Side question",
+			},
+		});
+		seedWorkspace(createBoard({ validation: [createCard("task-v")] }), {
+			"task-v": mainSummary,
+			"peer-1": persistedPeerSummary,
+		});
+		const { api, liveTaskSessionSummaryByTaskId } = createApiForTest();
+		liveTaskSessionSummaryByTaskId.set("btw-1", liveBtwSummary);
+
+		const found = await api.readTaskCardWithBoardColumn(WORKSPACE_SCOPE, { taskId: "task-v" });
+		if (found.taskCardLookupOutcome !== "task_card_found_on_workspace_board")
+			throw new Error("Expected task-v to be found.");
+		expect(found.taskCardSnapshot.taskConversationSessionActivityObservations).toEqual([
+			{
+				sessionId: "task-v",
+				role: "main",
+				agentId: "claude",
+				lastEffectiveAgentConversationActivityObservation: {
+					observedAtMs: 1_000,
+					evidenceKind: "persisted_agent_transcript",
+					activityKind: "agent_output",
+				},
+				lastAgentConversationUserHandoffObservation: null,
+			},
+			{
+				sessionId: "btw-1",
+				role: "by_the_way",
+				agentId: "codex",
+				lastEffectiveAgentConversationActivityObservation: {
+					observedAtMs: 3_000,
+					evidenceKind: "agent_lifecycle_hook_event",
+					activityKind: "agent_turn_boundary",
+				},
+				lastAgentConversationUserHandoffObservation: {
+					observedAtMs: 3_000,
+					signalConfidence: "harness_turn_complete",
+					turnSequence: 1,
+				},
+			},
+			{
+				sessionId: "peer-1",
+				role: "task_collaborator",
+				agentId: "claude",
+				lastEffectiveAgentConversationActivityObservation: {
+					observedAtMs: 2_000,
+					evidenceKind: "persisted_agent_transcript",
+					activityKind: "agent_output",
+				},
+				lastAgentConversationUserHandoffObservation: null,
+			},
+		]);
+
+		// 变更动作返回的 taskCardSnapshotAfterAction 同样携带一致的各会话观测列表。
+		const pinned = await api.setTaskPinboardPinStateOfTaskCard(
+			WORKSPACE_SCOPE,
+			{
+				taskId: "task-v",
+				taskPinboardPinAction: "pin_task_card_or_update_pin_reason",
+				taskPinboardPinReason: null,
+			},
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+		);
+		expect(pinned.taskCardSnapshotAfterAction.taskConversationSessionActivityObservations).toEqual(
+			found.taskCardSnapshot.taskConversationSessionActivityObservations,
+		);
+	});
+
+	it("快照过滤归属其他任务的内存主会话摘要，防止跨卡泄漏交棒时间", async () => {
+		seedWorkspace(
+			createBoard({ review: [createCard("task-a", { mainTaskConversationSessionId: "shared-session" })] }),
+		);
+		const { api, liveTaskSessionSummaryByTaskId } = createApiForTest();
+		liveTaskSessionSummaryByTaskId.set(
+			"shared-session",
+			createSummary("shared-session", {
+				lastAgentConversationUserHandoffObservation: {
+					observedAtMs: 9_000,
+					signalConfidence: "harness_turn_complete",
+					turnSequence: 1,
+				},
+				taskConversationSessionMetadata: {
+					workspaceTaskId: "task-b",
+					taskConversationSessionRole: "main",
+					taskConversationSessionContextSource: "main",
+					parentTaskConversationSessionId: null,
+					mainSessionOriginTurnNumber: null,
+					mainSessionOriginUserMessagePreview: null,
+					latestUserMessagePreview: null,
+				},
+			}),
+		);
+		const found = await api.readTaskCardWithBoardColumn(WORKSPACE_SCOPE, { taskId: "task-a" });
+		if (found.taskCardLookupOutcome !== "task_card_found_on_workspace_board")
+			throw new Error("Expected task-a to be found.");
+		expect(found.taskCardSnapshot.taskSessionSummaryLiveInRuntimeProcessMemory).toBeNull();
+		expect(found.taskCardSnapshot.taskConversationSessionActivityObservations).toEqual([
+			{
+				sessionId: "shared-session",
+				role: "main",
+				agentId: null,
+				lastEffectiveAgentConversationActivityObservation: null,
+				lastAgentConversationUserHandoffObservation: null,
+			},
+		]);
+	});
 });
 
 describe("关联预览动作的一世身份门禁", () => {

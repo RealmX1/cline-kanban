@@ -34,7 +34,9 @@ import type {
 } from "./api-contract.js";
 
 export {
+	type AggregatedTaskConversationActivityObservation,
 	collectTaskConversationSessionActivityObservations,
+	resolveAggregatedTaskConversationActivityObservation,
 	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
 	resolveLastAgentConversationPromptCacheReferenceObservation,
 	resolveLastAgentConversationUserHandoffObservation,

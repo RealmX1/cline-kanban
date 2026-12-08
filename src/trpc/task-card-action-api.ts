@@ -18,7 +18,10 @@ import {
 	observeBacklogTaskInitialLaunchReceipt,
 	prepareBacklogTaskStartReadiness,
 } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
-import { resolveCurrentAgentProcessUserTurnIdleRetentionStarted } from "../core/agent-conversation-activity-observation";
+import {
+	collectTaskConversationSessionActivityObservations,
+	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
+} from "../core/agent-conversation-activity-observation";
 import type {
 	RuntimeBoardCard,
 	RuntimeBoardColumnId,
@@ -51,7 +54,11 @@ import type { WebUiBoardMutationInitiator } from "../core/kanban-web-ui-page-loa
 import { resolveTaskCardMainSessionNativeConversationDivergence } from "../core/peer-task-claim-contract";
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "../core/post-deploy-verification-done-entry-closure-contract";
 import { createPriorAgentConversationResumption } from "../core/prior-agent-conversation-resumption";
-import { isTaskCardMainSessionNeverSuccessfullyLaunched, resolveSessionFacets } from "../core/session-activity";
+import {
+	isTaskCardMainSessionNeverSuccessfullyLaunched,
+	resolvePreferredTaskSessionSummary,
+	resolveSessionFacets,
+} from "../core/session-activity";
 import { projectTaskBoardAfterAcceptedMainConversationInput } from "../core/task-board-accepted-agent-conversation-input";
 import {
 	deleteTasksFromBoard,
@@ -75,6 +82,7 @@ import {
 import { validateExternalWorkflowRunBindingUpdate } from "../core/task-external-workflow-run-binding";
 import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import {
+	doesConversationSessionBelongToTask,
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummaryForTaskId,
 } from "../core/task-main-conversation-session-binding";
@@ -450,15 +458,47 @@ export function createTaskCardActionApi(
 		workspaceScope: RuntimeTrpcWorkspaceScope,
 		found: TaskCardFoundWithBoardColumn,
 		taskSessionSummaryPersistedInWorkspaceSessionsFile: RuntimeTaskSessionSummary | null,
-	): RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries => ({
-		taskCard: found.taskCard,
-		boardColumnIdContainingTaskCard: found.boardColumnId,
-		taskSessionSummaryLiveInRuntimeProcessMemory: deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
+		persistedWorkspaceSessions?: Readonly<Record<string, RuntimeTaskSessionSummary>>,
+	): RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries => {
+		const rawLiveMainSessionSummary = deps.findTaskSessionSummaryLiveInRuntimeProcessMemory(
 			workspaceScope.workspaceId,
 			resolveMainTaskConversationSessionId(found.taskCard),
-		),
-		taskSessionSummaryPersistedInWorkspaceSessionsFile,
-	});
+		);
+		const liveMainSessionSummary =
+			rawLiveMainSessionSummary && doesConversationSessionBelongToTask(rawLiveMainSessionSummary, found.taskCard.id)
+				? rawLiveMainSessionSummary
+				: null;
+		let taskConversationSessionActivityObservations:
+			| RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries["taskConversationSessionActivityObservations"]
+			| undefined;
+		if (persistedWorkspaceSessions) {
+			const mergedSummaries = new Map<string, RuntimeTaskSessionSummary>(Object.entries(persistedWorkspaceSessions));
+			for (const liveSummary of deps.listTaskSessionSummariesLiveInRuntimeProcessMemory?.(
+				workspaceScope.workspaceId,
+			) ?? []) {
+				const preferred = resolvePreferredTaskSessionSummary(liveSummary, mergedSummaries.get(liveSummary.taskId));
+				if (preferred) mergedSummaries.set(liveSummary.taskId, preferred);
+			}
+			if (liveMainSessionSummary) {
+				const preferredMain = resolvePreferredTaskSessionSummary(
+					liveMainSessionSummary,
+					mergedSummaries.get(liveMainSessionSummary.taskId),
+				);
+				if (preferredMain) mergedSummaries.set(liveMainSessionSummary.taskId, preferredMain);
+			}
+			taskConversationSessionActivityObservations = collectTaskConversationSessionActivityObservations(
+				found.taskCard,
+				mergedSummaries.values(),
+			);
+		}
+		return {
+			taskCard: found.taskCard,
+			boardColumnIdContainingTaskCard: found.boardColumnId,
+			taskSessionSummaryLiveInRuntimeProcessMemory: liveMainSessionSummary,
+			taskSessionSummaryPersistedInWorkspaceSessionsFile,
+			...(taskConversationSessionActivityObservations ? { taskConversationSessionActivityObservations } : {}),
+		};
+	};
 	const publishBacklogTaskStartReadinessReview = async (
 		scope: RuntimeTrpcWorkspaceScope,
 		card: RuntimeBoardCard,
@@ -496,14 +536,17 @@ export function createTaskCardActionApi(
 		foundWithinBoardLock: TaskCardFoundWithBoardColumn,
 		taskSessionSummaryPersistedInWorkspaceSessionsFile: RuntimeTaskSessionSummary | null,
 	): Promise<RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries> => {
-		const boardAfterSessionSideEffects = await loadWorkspaceBoardById(workspaceScope.workspaceId).catch(() => null);
-		const foundAfterSessionSideEffects = boardAfterSessionSideEffects
-			? findTaskCardWithBoardColumn(boardAfterSessionSideEffects, foundWithinBoardLock.taskCard.id)
+		const persistedWorkspaceStateAfterSideEffects = await loadPersistedWorkspaceStateById(
+			workspaceScope.workspaceId,
+		).catch(() => null);
+		const foundAfterSessionSideEffects = persistedWorkspaceStateAfterSideEffects
+			? findTaskCardWithBoardColumn(persistedWorkspaceStateAfterSideEffects.board, foundWithinBoardLock.taskCard.id)
 			: null;
 		return buildTaskCardSnapshot(
 			workspaceScope,
 			foundAfterSessionSideEffects ?? foundWithinBoardLock,
 			taskSessionSummaryPersistedInWorkspaceSessionsFile,
+			persistedWorkspaceStateAfterSideEffects?.sessions,
 		);
 	};
 
@@ -515,6 +558,7 @@ export function createTaskCardActionApi(
 	): Promise<
 		TaskCardFoundWithBoardColumn & {
 			taskSessionSummaryPersistedInWorkspaceSessionsFile: RuntimeTaskSessionSummary | null;
+			persistedWorkspaceSessions: Readonly<Record<string, RuntimeTaskSessionSummary>>;
 		}
 	> => {
 		const persistedWorkspaceState = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
@@ -531,6 +575,7 @@ export function createTaskCardActionApi(
 				persistedWorkspaceState.sessions,
 				taskId,
 			),
+			persistedWorkspaceSessions: persistedWorkspaceState.sessions,
 		};
 	};
 
@@ -722,6 +767,7 @@ export function createTaskCardActionApi(
 			workspaceScope,
 			rollback.value ?? foundWithinRestoreBoardLock,
 			taskSessionSummaryPersistedInWorkspaceSessionsFile,
+			rollback.state.sessions,
 		);
 	};
 
@@ -1360,6 +1406,7 @@ export function createTaskCardActionApi(
 						persistedWorkspaceState.sessions,
 						input.taskId,
 					),
+					persistedWorkspaceState.sessions,
 				),
 			};
 		},
@@ -2075,6 +2122,7 @@ export function createTaskCardActionApi(
 							workspaceScope,
 							foundBeforeHandoff,
 							foundBeforeHandoff.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+							foundBeforeHandoff.persistedWorkspaceSessions,
 						),
 					};
 				}
@@ -2133,6 +2181,7 @@ export function createTaskCardActionApi(
 						workspaceScope,
 						movement.value.foundAfterMovement,
 						movement.value.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+						movement.state.sessions,
 					),
 				};
 			}),
@@ -2224,6 +2273,7 @@ export function createTaskCardActionApi(
 						workspaceScope,
 						movement.value.foundAfterMovement,
 						movement.value.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+						movement.state.sessions,
 					),
 				};
 			}),
@@ -2264,6 +2314,7 @@ export function createTaskCardActionApi(
 								workspaceScope,
 								before,
 								before.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+								before.persistedWorkspaceSessions,
 							),
 						};
 					if (
@@ -2305,6 +2356,7 @@ export function createTaskCardActionApi(
 									workspaceScope,
 									before,
 									before.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+									before.persistedWorkspaceSessions,
 								),
 							};
 						if (
@@ -2489,6 +2541,7 @@ export function createTaskCardActionApi(
 								workspaceScope,
 								reopeningCard,
 								reopeningCard.taskSessionSummaryPersistedInWorkspaceSessionsFile,
+								reopeningCard.persistedWorkspaceSessions,
 							),
 						};
 
@@ -3221,6 +3274,7 @@ export function createTaskCardActionApi(
 							workspaceScope,
 							found,
 							resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, identity.taskId),
+							state.sessions,
 						);
 					if (found.taskCard.title === input.title) return { board: state.board, value: snapshot(), save: false };
 					const timestamp = Date.now();
@@ -3246,6 +3300,7 @@ export function createTaskCardActionApi(
 							workspaceScope,
 							{ ...found, taskCard: updated.task ?? found.taskCard },
 							resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, identity.taskId),
+							state.sessions,
 						),
 					};
 				},
@@ -3302,6 +3357,7 @@ export function createTaskCardActionApi(
 								workspaceScope,
 								found,
 								resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId),
+								state.sessions,
 							),
 							save: false,
 						};
@@ -3329,6 +3385,7 @@ export function createTaskCardActionApi(
 							workspaceScope,
 							{ taskCard: updated.task, boardColumnId: found.boardColumnId },
 							resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId),
+							state.sessions,
 						),
 					};
 				},
@@ -3369,6 +3426,7 @@ export function createTaskCardActionApi(
 								workspaceScope,
 								{ ...found, taskCard },
 								resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId),
+								state.sessions,
 							),
 						};
 					},
@@ -3408,6 +3466,7 @@ export function createTaskCardActionApi(
 								workspaceScope,
 								updatedFound,
 								resolveMainTaskConversationSessionSummaryForTaskId(state.board, state.sessions, input.taskId),
+								state.sessions,
 							),
 						};
 					},
@@ -3453,6 +3512,7 @@ export function createTaskCardActionApi(
 								workspaceScope,
 								found,
 								taskSessionSummaryPersistedInWorkspaceSessionsFile,
+								state.sessions,
 							),
 							save: false,
 						};
@@ -3463,6 +3523,7 @@ export function createTaskCardActionApi(
 							workspaceScope,
 							foundAfterPinning,
 							taskSessionSummaryPersistedInWorkspaceSessionsFile,
+							state.sessions,
 						),
 					};
 				},
