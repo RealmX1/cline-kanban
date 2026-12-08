@@ -1794,10 +1794,16 @@ export function CardDetailView({
 			: null;
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
-			key={JSON.stringify([currentProjectId, selection.card.id, selectedTaskConversationSessionId])}
+			key={JSON.stringify([
+				currentProjectId,
+				selection.card.id,
+				selectedTaskConversationSessionId,
+				selection.card.createdAt,
+			])}
 			workspaceId={currentProjectId}
 			workspaceTaskId={selection.card.id}
 			taskConversationSessionId={selectedTaskConversationSessionId}
+			taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
 			onRestoreTask={
 				!isPeerInstanceWriteDisabled && onRestoreTaskFromTrash
 					? () => onRestoreTaskFromTrash(selection.card.id)
@@ -1892,10 +1898,16 @@ export function CardDetailView({
 				</div>
 			) : null}
 			<TaskConversationTranscriptDocumentReaderPanel
-				key={JSON.stringify([currentProjectId, selection.card.id, selectedTaskConversationSessionId])}
+				key={JSON.stringify([
+					currentProjectId,
+					selection.card.id,
+					selectedTaskConversationSessionId,
+					selection.card.createdAt,
+				])}
 				workspaceId={currentProjectId}
 				workspaceTaskId={selection.card.id}
 				taskConversationSessionId={selectedTaskConversationSessionId}
+				taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
 				nativeTranscriptBindingKey={JSON.stringify([
 					activeTaskConversationSessionSummary?.agentId,
 					activeTaskConversationSessionSummary?.workspacePath,
@@ -1924,6 +1936,7 @@ export function CardDetailView({
 	) : (
 		<AgentTerminalPanel
 			taskId={selectedTaskConversationSessionId}
+			taskIncarnationCreatedAtEpochMs={selection.card.createdAt}
 			shortcutInputFocusHandleRef={terminalShortcutInputFocusHandleRef}
 			workspaceId={currentProjectId}
 			terminalEnabled={isTaskTerminalEnabled}

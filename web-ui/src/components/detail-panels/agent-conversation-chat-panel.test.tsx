@@ -162,6 +162,8 @@ describe("AgentConversationChatPanel", () => {
 			await Promise.resolve();
 		});
 
+		// tool-1 has hookEventName: "tool_call_start" (actively running), so the activity group auto-opens
+		expect(container.textContent).toContain("2 步过程");
 		expect(container.textContent).toContain("Reasoning");
 		expect(container.textContent).not.toContain("Thinking through the next edit");
 
@@ -197,6 +199,53 @@ describe("AgentConversationChatPanel", () => {
 
 		expect(container.textContent).toContain("Output");
 		expect(container.textContent).toContain('{"ok":true}');
+	});
+
+	it("folds completed secondary reasoning and tool steps into a level-1 activity group", async () => {
+		const messages: AgentConversationChatMessage[] = [
+			{ id: "u1", role: "user", content: "Inspect code", createdAt: 1 },
+			{
+				id: "reasoning-1",
+				role: "reasoning",
+				content: "Checking index.ts first",
+				createdAt: 2,
+				meta: { hookEventName: "reasoning_end" },
+			},
+			{
+				id: "tool-1",
+				role: "tool",
+				content: ["Tool: Read", "Input:", '{"file":"src/index.ts"}', "Output:", "ok"].join("\n"),
+				createdAt: 3,
+				meta: { hookEventName: "tool_call_end", toolName: "Read", toolCallStatus: "completed" },
+			},
+			{ id: "a1", role: "assistant", content: "Done inspecting", createdAt: 4 },
+		];
+
+		await act(async () => {
+			renderPanel(
+				root,
+				<AgentConversationChatPanel taskId="task-1" summary={null} onLoadMessages={async () => messages} />,
+			);
+			await Promise.resolve();
+		});
+
+		expect(container.textContent).toContain("Inspect code");
+		expect(container.textContent).toContain("Done inspecting");
+		expect(container.textContent).toContain("2 步过程");
+		expect(container.textContent).not.toContain("Reasoning");
+
+		const groupToggle = Array.from(container.querySelectorAll("button")).find((button) =>
+			button.textContent?.includes("2 步过程"),
+		);
+		expect(groupToggle).toBeInstanceOf(HTMLButtonElement);
+		if (!(groupToggle instanceof HTMLButtonElement)) {
+			throw new Error("Expected activity group toggle button");
+		}
+		await act(async () => {
+			groupToggle.click();
+		});
+		expect(container.textContent).toContain("Reasoning");
+		expect(container.textContent).toContain("Read");
 	});
 
 	it("keeps completed reasoning collapsed after the stream finishes", async () => {

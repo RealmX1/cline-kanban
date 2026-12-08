@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
@@ -65,6 +65,7 @@ interface CliResult {
 interface IsolatedInstance {
 	runtimePort: number;
 	repositoryPath: string;
+	isolatedHomeDirectoryPath: string;
 	runtime: ChildProcess;
 	cli: (...args: string[]) => Promise<CliResult>;
 	// 10d58：带额外环境变量跑 CLI（例如模拟「某张卡的 agent 在自己的任务终端里调用」）。
@@ -167,6 +168,7 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 	const instance: IsolatedInstance = {
 		runtimePort,
 		repositoryPath: repository.repositoryPath,
+		isolatedHomeDirectoryPath: fixture.isolatedHomeDirectoryPath,
 		runtime,
 		cli,
 		cliWithEnvironment,
@@ -1175,6 +1177,337 @@ describe(
 				`This task created task ${remoteTaskId} [${SHARED_PROJECT_DIRECTORY_NAME}] on Kanban instance`,
 			);
 			expect(lastSourceNeighborhoodText.split(`created task ${remoteTaskId}`)).toHaveLength(2);
+
+			await Promise.all([
+				owning.stopRuntimeTerminatingHostedSessions(),
+				accessor.stopRuntimeTerminatingHostedSessions(),
+			]);
+		});
+
+		it("跨实例会话文档阅读：骨架分页 → O(1) 按需取正文 → 增量推进 → 断点补齐 → 对端离线可读 → 撤权清空缓存", async () => {
+			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
+
+			// 在所属实例建卡并绑定一份真实 Claude 原生转录（含两条 >256B 的大工具输出）
+			const created = await owning.cli(
+				"task",
+				"create",
+				"--project-path",
+				owning.repositoryPath,
+				"--prompt",
+				"跨实例离线文档阅读测试任务",
+				"--start-in-plan-mode",
+				"false",
+			);
+			const taskId = String((created.json.task as { id: string }).id);
+			const nativeSessionId = `claude-peer-doc-${randomUUID()}`;
+			const transcriptDir = join(owning.isolatedHomeDirectoryPath, "isolated-claude-home", "projects", "test-proj");
+			await mkdir(transcriptDir, { recursive: true });
+			const transcriptPath = join(transcriptDir, `${nativeSessionId}.jsonl`);
+			const largeOutput1 = `${"第一段工具大输出\n".repeat(30)}SENTINEL_ONE`;
+			const largeOutput2 = `${"第二段工具大输出\n".repeat(30)}SENTINEL_TWO`;
+			const claudeRecord = (
+				uuid: string,
+				parentUuid: string | null,
+				role: "user" | "assistant",
+				content: unknown,
+			) => ({
+				type: role,
+				promptSource: role === "user" ? "typed" : undefined,
+				sessionId: nativeSessionId,
+				uuid,
+				parentUuid,
+				timestamp: "2026-10-23T10:00:00Z",
+				message: { role, content },
+			});
+			await writeFile(
+				transcriptPath,
+				`${[
+					claudeRecord("u1", null, "user", "请帮我检查构建状态"),
+					claudeRecord("a1", "u1", "assistant", [
+						{ type: "tool_use", id: "tool-1", name: "Bash", input: { command: "npm run check" } },
+					]),
+					claudeRecord("r1", "a1", "user", [
+						{ type: "tool_result", tool_use_id: "tool-1", content: largeOutput1 },
+					]),
+					claudeRecord("a2", "r1", "assistant", [{ type: "text", text: "第一轮检查已完成" }]),
+				]
+					.map((r) => JSON.stringify(r))
+					.join("\n")}\n`,
+			);
+
+			// 通过界面整板保存接口绑定会话摘要与原生转录路径
+			const owningBase = `http://127.0.0.1:${owning.runtimePort}/api/trpc`;
+			const owningScope = { "x-kanban-workspace-id": SHARED_PROJECT_DIRECTORY_NAME };
+			const owningState = (
+				(await (await fetch(`${owningBase}/workspace.getState`, { headers: owningScope })).json()) as {
+					result: { data: { revision: number; board: unknown; sessions: Record<string, unknown> } };
+				}
+			).result.data;
+			const now = Date.now();
+			owningState.sessions[taskId] = {
+				taskId,
+				agentId: "claude",
+				state: "awaiting_review",
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "review",
+				workspacePath: owning.repositoryPath,
+				pid: null,
+				startedAt: now,
+				updatedAt: now,
+				lastOutputAt: now,
+				reviewReason: null,
+				exitCode: 0,
+				lastHookAt: null,
+				latestHookActivity: null,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "claude",
+					nativeSessionId,
+					transcriptPath,
+					observedAt: now,
+				},
+			};
+			const savedState = await fetch(`${owningBase}/workspace.saveState`, {
+				method: "POST",
+				headers: {
+					...owningScope,
+					"content-type": "application/json",
+					"x-kanban-web-ui-page-load-request-origin-nonce": await issueWebUiPageLoadNonce(owning.runtimePort),
+				},
+				body: JSON.stringify({
+					board: owningState.board,
+					sessions: owningState.sessions,
+					expectedRevision: owningState.revision,
+				}),
+			});
+			expect(savedState.status, await savedState.clone().text()).toBe(200);
+
+			// 配对 accessor -> owning（只读 read 档即可完成全部会话文档阅读与 O(1) 正文读取）
+			const ingressPort = await findFreeLoopbackPort();
+			const settings = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(ingressPort),
+			);
+			expect(settings.json.activeIngressListenerInThisRuntimeProcess).toEqual({
+				host: "127.0.0.1",
+				port: ingressPort,
+			});
+			const issuedGrant = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"访问方",
+				"--permission",
+				"read",
+			);
+			const grantId = String((issuedGrant.json.grant as { grantId: string }).grantId);
+			const pairingCode = String(issuedGrant.json.pairingCode);
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
+				`http://127.0.0.1:${ingressPort}`,
+				"--pairing-code",
+				pairingCode,
+			);
+			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
+			const owningInstanceId = (paired.json.peer as { persistentKanbanInstanceId: string })
+				.persistentKanbanInstanceId;
+
+			const qualifiedWorkspaceId = `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
+			const accessorBase = `http://127.0.0.1:${accessor.runtimePort}/api/trpc`;
+			const accessorScope = { "x-kanban-workspace-id": qualifiedWorkspaceId };
+
+			// 1. 经转发读取骨架页
+			const pageInput1 = encodeURIComponent(
+				JSON.stringify({
+					workspaceTaskId: taskId,
+					taskConversationSessionId: taskId,
+					transcriptReadConsistency: "stable_snapshot",
+					detailLevel: "skeleton",
+					primaryMessageLimit: 20,
+				}),
+			);
+			const page1Json = (await (
+				await fetch(`${accessorBase}/runtime.getTaskConversationHistoryPage?input=${pageInput1}`, {
+					headers: accessorScope,
+				})
+			).json()) as {
+				result: {
+					data: {
+						availability: string;
+						deltaMode?: string;
+						detailLevel?: string;
+						snapshotHeadCursor?: string | null;
+						messages: Array<{
+							id: string;
+							role: string;
+							content: string;
+							meta?: {
+								deferredBody?: {
+									byteLength: number;
+									locator: {
+										messageId: string;
+										segmentThreadId: string | null;
+										byteOffset: number;
+										subIndex: number;
+									};
+								};
+							};
+						}>;
+					};
+				};
+			};
+			const page1 = page1Json.result.data;
+			expect(page1.availability).toBe("available");
+			expect(page1.detailLevel).toBe("skeleton");
+			expect(page1.snapshotHeadCursor).toBeTruthy();
+			const deferred1 = page1.messages.find((m) => m.meta?.deferredBody);
+			const locator1 = deferred1?.meta?.deferredBody?.locator;
+			expect(deferred1).toBeDefined();
+			expect(locator1).toBeDefined();
+			expect(deferred1?.content).toBe("");
+			if (!locator1) throw new Error("缺少第一条延迟正文定位器");
+
+			// 2. O(1) 按需读取单条正文（POST），验证返回完整内容
+			const bodies1Res = await fetch(`${accessorBase}/runtime.getTaskConversationHistoryMessageBodies`, {
+				method: "POST",
+				headers: { ...accessorScope, "content-type": "application/json" },
+				body: JSON.stringify({
+					workspaceTaskId: taskId,
+					taskConversationSessionId: taskId,
+					snapshotHeadCursor: page1.snapshotHeadCursor,
+					locators: [locator1],
+				}),
+			});
+			expect(bodies1Res.status).toBe(200);
+			const bodies1 = (
+				(await bodies1Res.json()) as {
+					result: { data: { availability: string; bodies: Array<{ messageId: string; content: string }> } };
+				}
+			).result.data;
+			expect(bodies1.availability).toBe("available");
+			expect(bodies1.bodies[0]?.content).toBe(largeOutput1);
+
+			// 3. 所属实例追加新回合 -> 访问方凭 afterSnapshotCursor 增量推进，只传新回合
+			await appendFile(
+				transcriptPath,
+				`${[
+					claudeRecord("u2", "a2", "user", "再跑一次测试"),
+					claudeRecord("a3", "u2", "assistant", [
+						{ type: "tool_use", id: "tool-2", name: "Bash", input: { command: "npm test" } },
+					]),
+					claudeRecord("r2", "a3", "user", [
+						{ type: "tool_result", tool_use_id: "tool-2", content: largeOutput2 },
+					]),
+					claudeRecord("a4", "r2", "assistant", [{ type: "text", text: "第二轮测试通过" }]),
+				]
+					.map((r) => JSON.stringify(r))
+					.join("\n")}\n`,
+			);
+			const pageInput2 = encodeURIComponent(
+				JSON.stringify({
+					workspaceTaskId: taskId,
+					taskConversationSessionId: taskId,
+					transcriptReadConsistency: "stable_snapshot",
+					detailLevel: "skeleton",
+					afterSnapshotCursor: page1.snapshotHeadCursor,
+				}),
+			);
+			const page2 = (
+				(await (
+					await fetch(`${accessorBase}/runtime.getTaskConversationHistoryPage?input=${pageInput2}`, {
+						headers: accessorScope,
+					})
+				).json()) as typeof page1Json
+			).result.data;
+			expect(page2.deltaMode).toBe("incremental_append");
+			expect(page2.messages.some((m) => m.content === "第二轮测试通过")).toBe(true);
+			expect(page2.messages.some((m) => m.content === "第一轮检查已完成")).toBe(false);
+			const deferred2 = page2.messages.find((m) => m.meta?.deferredBody);
+			const locator2 = deferred2?.meta?.deferredBody?.locator;
+			expect(deferred2).toBeDefined();
+			expect(locator2).toBeDefined();
+			if (!locator2) throw new Error("缺少第二条延迟正文定位器");
+
+			// 4. 仅补齐新增回合未缓存的正文（增量完整下载）
+			const bodies2Res = await fetch(`${accessorBase}/runtime.getTaskConversationHistoryMessageBodies`, {
+				method: "POST",
+				headers: { ...accessorScope, "content-type": "application/json" },
+				body: JSON.stringify({
+					workspaceTaskId: taskId,
+					taskConversationSessionId: taskId,
+					snapshotHeadCursor: page2.snapshotHeadCursor,
+					locators: [locator2],
+				}),
+			});
+			expect(bodies2Res.status).toBe(200);
+
+			// 5. 停掉所属实例 -> 访问方仍可离线完整读取 L2 缓存（含两段已补齐正文）
+			await owning.stopRuntimeTerminatingHostedSessions();
+			const listInput = encodeURIComponent(JSON.stringify({ workspaceId: qualifiedWorkspaceId }));
+			const listedCache = (
+				(await (
+					await fetch(`${accessorBase}/taskConversationHistoryCache.listForWorkspace?input=${listInput}`)
+				).json()) as {
+					result: { data: { sessions: Array<{ workspaceTaskId: string; completeness: string }> } };
+				}
+			).result.data;
+			expect(listedCache.sessions).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({ workspaceTaskId: taskId, completeness: "full_downloaded" }),
+				]),
+			);
+			const readCacheInput = encodeURIComponent(
+				JSON.stringify({
+					workspaceId: qualifiedWorkspaceId,
+					workspaceTaskId: taskId,
+					taskConversationSessionId: taskId,
+				}),
+			);
+			const cachedOffline = (
+				(await (
+					await fetch(`${accessorBase}/taskConversationHistoryCache.read?input=${readCacheInput}`)
+				).json()) as {
+					result: {
+						data: {
+							cached: {
+								completeness: string;
+								messages: Array<{ content: string }>;
+							} | null;
+						};
+					};
+				}
+			).result.data.cached;
+			expect(cachedOffline?.completeness).toBe("full_downloaded");
+			expect(cachedOffline?.messages.some((m) => m.content.includes("SENTINEL_ONE"))).toBe(true);
+			expect(cachedOffline?.messages.some((m) => m.content.includes("SENTINEL_TWO"))).toBe(true);
+
+			// 6. 重启所属实例并撤销 grant -> 访问方收到 401 后立即清空该对端的全部会话历史缓存
+			await owning.restartRuntime();
+			await owning.cli("instance", "grant", "revoke", "--grant-id", grantId);
+			const afterRevokeFetch = await fetch(
+				`${accessorBase}/runtime.getTaskConversationHistoryPage?input=${pageInput1}`,
+				{
+					headers: accessorScope,
+				},
+			);
+			expect(afterRevokeFetch.status).toBe(401);
+
+			const cachedAfterRevoke = (
+				(await (
+					await fetch(`${accessorBase}/taskConversationHistoryCache.read?input=${readCacheInput}`)
+				).json()) as {
+					result: { data: { cached: unknown } };
+				}
+			).result.data.cached;
+			expect(cachedAfterRevoke).toBeNull();
 
 			await Promise.all([
 				owning.stopRuntimeTerminatingHostedSessions(),

@@ -11,6 +11,7 @@ import {
 	type AcpTaskSessionService,
 	createAcpTaskSessionService,
 } from "../acp-client-session/acp-task-session-service";
+import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
@@ -2499,6 +2500,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 								(await readKanbanInstanceIdentitiesForRelationPresentation()).localKanbanInstance
 									?.persistentKanbanInstanceId ?? null,
 							lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
+							taskConversationHistoryCacheStore: getTaskConversationHistoryCacheStore(),
 						},
 						{
 							request: req,

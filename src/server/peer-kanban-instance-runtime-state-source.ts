@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { TaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import type {
 	RuntimeProjectSummary,
 	RuntimeProjectUnavailableReason,
@@ -163,6 +164,7 @@ function resolvePeerIdFromPeerOrWorkspaceId(peerIdOrQualifiedWorkspaceId: string
 export function createPeerKanbanInstanceRuntimeStateSource(
 	options: {
 		lastReadWorkspaceBoardStore?: PeerKanbanInstanceLastReadWorkspaceBoardStore | null;
+		taskConversationHistoryCacheStore?: TaskConversationHistoryCacheStore | null;
 		timing?: PeerKanbanInstanceRuntimeStateSourceTimingOptions;
 	} = {},
 ): PeerKanbanInstanceRuntimeStateSource {
@@ -188,8 +190,10 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 	const enablePeerStateStreamWebSocket = options.timing?.enablePeerStateStreamWebSocket ?? true;
 
 	const lastReadWorkspaceBoardStore = options.lastReadWorkspaceBoardStore ?? null;
+	const taskConversationHistoryCacheStore = options.taskConversationHistoryCacheStore ?? null;
 	const forgetLastReadBoardsAfterAccessDenied = (peerId: string) => {
 		void lastReadWorkspaceBoardStore?.removeAllOfPeer(peerId).catch(() => undefined);
+		void taskConversationHistoryCacheStore?.removeAllOfPeer(peerId).catch(() => undefined);
 	};
 
 	const catalogByPeerId = new Map<string, PeerKanbanInstanceProjectCatalog>();

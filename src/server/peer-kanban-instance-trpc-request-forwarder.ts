@@ -2,6 +2,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { TRPCError } from "@trpc/server";
 import { getHTTPStatusCodeFromError } from "@trpc/server/http";
 import { TRPC_ERROR_CODES_BY_KEY } from "@trpc/server/rpc";
+import type { TaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
+import {
+	runtimeTaskConversationHistoryMessageBodiesRequestSchema,
+	runtimeTaskConversationHistoryMessageBodiesResponseSchema,
+	runtimeTaskConversationHistoryPageRequestSchema,
+	runtimeTaskConversationHistoryPageResponseSchema,
+} from "../core/api-contract";
 import {
 	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
 	webUiBoardMutationInitiatorSchema,
@@ -14,7 +21,10 @@ import {
 	encodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue,
 	KANBAN_PEER_INSTANCE_FORWARDED_REQUEST_ORIGIN_ACTOR_REQUEST_HEADER_NAME,
 } from "../core/peer-kanban-instance-forwarded-request-origin-actor";
-import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "../core/peer-kanban-instance-ingress-procedure-classification";
+import {
+	isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId,
+	resolvePeerKanbanInstanceIngressProcedureClassification,
+} from "../core/peer-kanban-instance-ingress-procedure-classification";
 import { parsePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import {
 	PeerKanbanInstanceWorkspaceIdRewriteRejectedError,
@@ -83,6 +93,68 @@ function isRequestTimeoutError(error: unknown): boolean {
 }
 const TRPC_PATH_PREFIX = "/api/trpc/";
 const WORKSPACE_STATE_READ_PROCEDURE_PATH = "workspace.getState";
+const TASK_CONVERSATION_HISTORY_PAGE_PROCEDURE_PATH = "runtime.getTaskConversationHistoryPage";
+const TASK_CONVERSATION_HISTORY_MESSAGE_BODIES_PROCEDURE_PATH = "runtime.getTaskConversationHistoryMessageBodies";
+
+function recordForwardedTaskConversationHistoryReads(
+	store: TaskConversationHistoryCacheStore,
+	input: {
+		qualifiedWorkspaceId: string;
+		procedurePaths: string[];
+		isBatch: boolean;
+		method: string;
+		parsedQueryInput: unknown;
+		parsedBody: unknown;
+		qualifiedResponse: unknown;
+		purgeGenerationAtRequestStart: number;
+		requestOrderWatermark: number;
+	},
+): void {
+	const rawInputs = input.method === "POST" ? input.parsedBody : input.parsedQueryInput;
+	input.procedurePaths.forEach((path, index) => {
+		if (
+			path !== TASK_CONVERSATION_HISTORY_PAGE_PROCEDURE_PATH &&
+			path !== TASK_CONVERSATION_HISTORY_MESSAGE_BODIES_PROCEDURE_PATH
+		) {
+			return;
+		}
+		const data = readSuccessfulResultData(readEnvelopeAt(input.qualifiedResponse, input.isBatch, index));
+		if (typeof data !== "object" || data === null) return;
+		const procedureInput = readProcedureInputAt(rawInputs, input.isBatch, index);
+		if (path === TASK_CONVERSATION_HISTORY_PAGE_PROCEDURE_PATH) {
+			const parsedReq = runtimeTaskConversationHistoryPageRequestSchema.safeParse(procedureInput);
+			const parsedRes = runtimeTaskConversationHistoryPageResponseSchema.safeParse(data);
+			if (!parsedReq.success || !parsedRes.success) return;
+			store.mergeHistoryPage(
+				{
+					workspaceId: input.qualifiedWorkspaceId,
+					workspaceTaskId: parsedReq.data.workspaceTaskId,
+					taskConversationSessionId: parsedReq.data.taskConversationSessionId,
+					taskIncarnationCreatedAtEpochMs: parsedRes.data.taskIncarnationCreatedAtEpochMs ?? null,
+				},
+				parsedReq.data,
+				parsedRes.data,
+				input.purgeGenerationAtRequestStart,
+				input.requestOrderWatermark,
+			);
+			return;
+		}
+		const parsedReq = runtimeTaskConversationHistoryMessageBodiesRequestSchema.safeParse(procedureInput);
+		const parsedRes = runtimeTaskConversationHistoryMessageBodiesResponseSchema.safeParse(data);
+		if (!parsedReq.success || !parsedRes.success) return;
+		store.mergeMessageBodies(
+			{
+				workspaceId: input.qualifiedWorkspaceId,
+				workspaceTaskId: parsedReq.data.workspaceTaskId,
+				taskConversationSessionId: parsedReq.data.taskConversationSessionId,
+				taskIncarnationCreatedAtEpochMs: null,
+			},
+			parsedReq.data,
+			parsedRes.data,
+			input.purgeGenerationAtRequestStart,
+		);
+	});
+}
 
 function recordForwardedWorkspaceStateReads(
 	store: PeerKanbanInstanceLastReadWorkspaceBoardStore,
@@ -432,6 +504,7 @@ export interface PeerKanbanInstanceTrpcRequestForwardingDependencies {
 	) => Promise<PairedPeerKanbanInstanceRecordWithAccessToken | null>;
 	// 不给就不缓存（测试默认如此）。
 	lastReadWorkspaceBoardStore?: PeerKanbanInstanceLastReadWorkspaceBoardStore | null;
+	taskConversationHistoryCacheStore?: TaskConversationHistoryCacheStore | null;
 }
 
 // 返回 true 表示请求已由转发器处理完（含拒绝）；false 表示这不是带限定项目 ID 的请求，交回本机 tRPC 处理。
@@ -551,11 +624,25 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 			}
 		}
 
-		const requestTimeoutMs =
-			method === "GET" ? FORWARDED_READ_REQUEST_TIMEOUT_MS : FORWARDED_WRITE_REQUEST_TIMEOUT_MS;
-		// 发请求之前取清理代次：请求在路上时发生撤权或移除配对，读到的看板不写进缓存。
+		const isReadOnlyForward =
+			method === "GET" ||
+			(procedurePaths.length > 0 &&
+				procedurePaths.every(
+					(path) =>
+						resolvePeerKanbanInstanceIngressProcedureClassification(path)?.minimumPermissionLevel === "read",
+				));
+		const requestTimeoutMs = isReadOnlyForward
+			? FORWARDED_READ_REQUEST_TIMEOUT_MS
+			: FORWARDED_WRITE_REQUEST_TIMEOUT_MS;
+		// 发请求之前取清理代次：请求在路上时发生撤权或移除配对，读到的看板与会话历史都不写进缓存。
 		const purgeGenerationAtRequestStart =
 			dependencies.lastReadWorkspaceBoardStore?.currentPurgeGenerationOfPeer(target.persistentKanbanInstanceId) ?? 0;
+		const historyCachePurgeGenerationAtRequestStart =
+			dependencies.taskConversationHistoryCacheStore?.currentPurgeGenerationOfPeer(
+				target.persistentKanbanInstanceId,
+			) ?? 0;
+		const historyCacheRequestOrderWatermark =
+			dependencies.taskConversationHistoryCacheStore?.allocateRequestOrderWatermark() ?? Date.now();
 		const sendToOwningInstance = async () =>
 			await (dependencies.fetchFromOwningInstance ?? fetch)(upstreamUrl, {
 				method,
@@ -588,7 +675,7 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 		try {
 			upstreamResponse = await sendToOwningInstance();
 		} catch (firstError) {
-			if (method !== "GET") {
+			if (!isReadOnlyForward) {
 				return rejectUnconfirmedWrite(
 					isRequestTimeoutError(firstError)
 						? `所属实例在 ${Math.round(requestTimeoutMs / 1000)} 秒内没有应答`
@@ -617,6 +704,9 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 			await dependencies.lastReadWorkspaceBoardStore
 				?.removeAllOfPeer(target.persistentKanbanInstanceId)
 				.catch(() => undefined);
+			await dependencies.taskConversationHistoryCacheStore
+				?.removeAllOfPeer(target.persistentKanbanInstanceId)
+				.catch(() => undefined);
 			return reject(
 				"UNAUTHORIZED",
 				`所属实例「${peer.displayName}」拒绝了本实例的访问令牌：授权可能已被撤销，需要在所属实例重新签发并重新配对。`,
@@ -634,7 +724,7 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 			upstreamText = await upstreamResponse.text();
 		} catch {
 			// 响应头到了、正文没读完：对写请求同样是「结果未确认」。
-			return method === "GET"
+			return isReadOnlyForward
 				? reject("GATEWAY_TIMEOUT", `所属实例「${peer.displayName}」的应答没有传完。`)
 				: rejectUnconfirmedWrite("所属实例的应答没有传完");
 		}
@@ -654,7 +744,7 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				? (upstreamJson as { error: string }).error
 				: null;
 		if (ingressLevelRejectionMessage !== null) {
-			if (upstreamResponse.status >= 500 && method !== "GET") {
+			if (upstreamResponse.status >= 500 && !isReadOnlyForward) {
 				return rejectUnconfirmedWrite(`所属实例的对端入口处理请求时出错（${ingressLevelRejectionMessage}）`);
 			}
 			return reject(
@@ -728,6 +818,19 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				});
 			}
 		}
+		// 请求在途期间若另一并发请求收到 401 撤权或配对被移除，拒绝把撤权前的过期响应交回浏览器，避免复活已清缓存与页面。
+		const peerRevokedOrPurgedDuringRequest =
+			(dependencies.lastReadWorkspaceBoardStore?.currentPurgeGenerationOfPeer(target.persistentKanbanInstanceId) ??
+				purgeGenerationAtRequestStart) !== purgeGenerationAtRequestStart ||
+			(dependencies.taskConversationHistoryCacheStore?.currentPurgeGenerationOfPeer(
+				target.persistentKanbanInstanceId,
+			) ?? historyCachePurgeGenerationAtRequestStart) !== historyCachePurgeGenerationAtRequestStart;
+		if (peerRevokedOrPurgedDuringRequest) {
+			return reject(
+				"UNAUTHORIZED",
+				`所属实例「${peer.displayName}」的访问令牌在请求期间已失效：授权可能已被撤销，已清除本机缓存。`,
+			);
+		}
 		if (dependencies.lastReadWorkspaceBoardStore) {
 			recordForwardedWorkspaceStateReads(dependencies.lastReadWorkspaceBoardStore, {
 				qualifiedWorkspaceId: requestedWorkspaceId,
@@ -735,6 +838,19 @@ export async function forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorksp
 				isBatch,
 				qualifiedResponse,
 				purgeGenerationAtRequestStart,
+			});
+		}
+		if (dependencies.taskConversationHistoryCacheStore) {
+			recordForwardedTaskConversationHistoryReads(dependencies.taskConversationHistoryCacheStore, {
+				qualifiedWorkspaceId: requestedWorkspaceId,
+				procedurePaths,
+				isBatch,
+				method,
+				parsedQueryInput,
+				parsedBody,
+				qualifiedResponse,
+				purgeGenerationAtRequestStart: historyCachePurgeGenerationAtRequestStart,
+				requestOrderWatermark: historyCacheRequestOrderWatermark,
 			});
 		}
 		response.writeHead(upstreamResponse.status, {

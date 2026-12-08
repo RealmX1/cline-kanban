@@ -133,6 +133,7 @@ const TASK_SESSION_STREAM_BATCH_MS = 150;
 // EXPERIMENT_NODE: summary flush 触发的 projects_updated 合并窗口（1 秒）
 const PROJECTS_BROADCAST_COALESCING_WINDOW_AFTER_TASK_SESSION_SUMMARY_FLUSH_MS = 1_000;
 
+export { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 export { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 // 启动入口只懒加载本模块，顺带从这里取远端状态源的构造函数。
 export { createPeerKanbanInstanceRuntimeStateSource } from "./peer-kanban-instance-runtime-state-source";
