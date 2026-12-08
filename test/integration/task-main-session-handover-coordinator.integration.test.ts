@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -45,6 +45,7 @@ import type { prepareTaskMainSessionHandoverTranscriptNativeFork } from "../../s
 import type { queryCodexMainSessionHandoverReportAcceptance } from "../../src/server/task-main-session-handover-report-acceptance";
 import {
 	MAIN_SESSION_HANDOVER_ORIGINAL_BACKLOG_LAUNCH_UNCONFIRMED,
+	resolveTaskMainSessionHandoverForDurableTargetResume,
 	type TaskMainSessionHandoverStartContext,
 } from "../../src/server/task-main-session-handover-start-eligibility";
 import { captureTaskMainSessionHandoverReportNativeIdentity } from "../../src/state/capture-task-main-session-handover-report-native-identity";
@@ -4466,5 +4467,455 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			expect(observedReplacementAtBroadcast).toHaveLength(1);
 			expect(observedReplacementAtBroadcast[0]?.agentId).toBe("antigravity");
 			expect(observedReplacementAtBroadcast[0]?.taskConversationSessionMetadata?.workspaceTaskId).toBe("task-1");
+		}));
+
+	it("已有会话 clean 交接直接切主并立即完成，不生成材料、不发提示词、不拉起进程，且支持再次切回", async () =>
+		fixture(async (f) => {
+			const planPath = join(f.scope.workspacePath, ".plan", "approved-capability.md");
+			const peer = installExistingPeer(f, "codex");
+			// 模拟已退出/被回收的目标会话：非 live，验证 clean 交接不主动拉起进程。
+			f.live[peer.taskId] = mergeSummaryWithFacets(
+				{ ...peer, pid: null, startedAt: 500 },
+				{ turnOwner: "user", liveness: "exited", userTurnKind: "review" },
+			);
+			const coordinator = f.create();
+			await coordinator.request(f.scope, {
+				...request,
+				destination: {
+					kind: "existing_agent_session",
+					agentId: "codex",
+					taskConversationSessionId: peer.taskId,
+				},
+				handoverPromptMode: "clean_switch_without_prompt",
+				userContextNotes: "应被 clean 模式忽略的补充说明",
+				additionalPlanReferencePaths: [planPath],
+			});
+			await coordinator.sweep();
+
+			const status = await coordinator.getStatus(f.scope, { taskId: "task-1" });
+			expect(status.record?.status).toBe("completed");
+			expect(status.record?.handoverPromptMode).toBe("clean_switch_without_prompt");
+			expect(status.record?.materialDirectoryPath).toBeNull();
+			expect(status.record?.targetSessionStartupCompletedAt).toBe(500);
+			expect(status.record?.userContextNotes).toBe("");
+			expect(status.record?.additionalPlanReferencePaths).toEqual([]);
+			expect(f.startTaskSession).not.toHaveBeenCalled();
+			expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
+			const workspaceContext = await loadWorkspaceContext(f.scope.workspacePath);
+			const ledger = await readTaskMessageInjectionLedger(
+				getTaskMessageInjectionLedgerPath(workspaceContext.statePath),
+			);
+			expect(ledger).toEqual([]);
+			expect(
+				existsSync(
+					join(
+						process.env.HOME ?? "",
+						".cline",
+						"kanban",
+						"cross-task-handoff-artifacts",
+						f.scope.workspaceId,
+						"task-task-1-main-session-handover",
+						request.requestId,
+					),
+				),
+			).toBe(false);
+
+			const persisted = await loadWorkspaceState(f.scope.workspacePath);
+			const card = findFixtureTaskCard(persisted.board);
+			expect(card.mainTaskConversationSessionId).toBe(peer.taskId);
+			expect(card.agentId).toBe("codex");
+			expect(
+				resolveTaskMainSessionHandoverForDurableTargetResume(card, peer.taskId)?.targetSessionStartupCompletedAt,
+			).toBe(500);
+			const oldMain = persisted.sessions["task-1"];
+			expect(oldMain?.taskConversationSessionMetadata?.taskConversationSessionHasHeldMainResponsibility).toBe(true);
+			expect(oldMain?.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings).toBeDefined();
+			expect(
+				f.manager.getSummary(peer.taskId)?.taskConversationSessionMetadata
+					?.taskAutomationSuspendedForMainSessionHandover,
+			).toBe(false);
+
+			// 可以再次无提示词切回原主会话。
+			await coordinator.request(f.scope, {
+				...request,
+				expectedMainTaskConversationSessionId: peer.taskId,
+				requestId: "66666666-6666-4666-8666-666666666666",
+				destination: {
+					kind: "existing_agent_session",
+					agentId: "claude",
+					taskConversationSessionId: "task-1",
+				},
+				handoverPromptMode: "clean_switch_without_prompt",
+			});
+			await coordinator.sweep();
+			const afterReturn = await loadWorkspaceState(f.scope.workspacePath);
+			const cardAfterReturn = findFixtureTaskCard(afterReturn.board);
+			expect(cardAfterReturn.mainTaskConversationSessionId).toBe("task-1");
+			expect(cardAfterReturn.agentId).toBe("claude");
+			expect(cardAfterReturn.taskMainSessionHandover?.status).toBe("completed");
+			expect(f.startTaskSession).not.toHaveBeenCalled();
+			expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
+		}));
+
+	it("已有会话 clean 交接在阻塞时保留等待与强制中断策略，空闲后无提示词完成切主", async () =>
+		fixture(async (f) => {
+			const peer = installExistingPeer(f, "codex");
+			f.live["task-1"] = mergeSummaryWithFacets(
+				{ ...f.source, pid: 101, runtimeSessionIncarnationId: "source-inc" },
+				{ turnOwner: "agent", liveness: "live", userTurnKind: null },
+			);
+			f.liveProcessSessionIds.add("task-1");
+			const coordinator = f.create();
+
+			// 1. 等待策略：阻塞期间不切主，变为空闲后立即完成 clean 切主。
+			await coordinator.request(f.scope, {
+				...request,
+				destination: {
+					kind: "existing_agent_session",
+					agentId: "codex",
+					taskConversationSessionId: peer.taskId,
+				},
+				handoverPromptMode: "clean_switch_without_prompt",
+				busySessionHandoverStrategy: "wait_until_ready",
+			});
+			await coordinator.sweep();
+			expect((await coordinator.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe(
+				"waiting_for_sessions_to_stop",
+			);
+			expect(
+				findFixtureTaskCard((await loadWorkspaceState(f.scope.workspacePath)).board).mainTaskConversationSessionId,
+			).toBeUndefined();
+
+			f.live["task-1"] = mergeSummaryWithFacets(f.live["task-1"], {
+				turnOwner: "user",
+				liveness: "live",
+				userTurnKind: "review",
+			});
+			await coordinator.sweep();
+			expect((await coordinator.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe("completed");
+			expect(f.startTaskSession).not.toHaveBeenCalled();
+			expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
+
+			// 2. 强制中断策略：中断当前主会话后，clean 切回 task-1。
+			f.live[peer.taskId] = mergeSummaryWithFacets(
+				{ ...peer, pid: 202, runtimeSessionIncarnationId: "peer-inc" },
+				{ turnOwner: "agent", liveness: "live", userTurnKind: null },
+			);
+			f.liveProcessSessionIds.add(peer.taskId);
+			const forceStop = vi.fn(async (id: string) => {
+				f.liveProcessSessionIds.delete(id);
+				f.live[id] = mergeSummaryWithFacets(
+					{ ...f.live[id], pid: null },
+					{ turnOwner: "user", liveness: "exited", userTurnKind: "interrupted" },
+				);
+			});
+			f.manager.forceStopTaskSession = forceStop;
+			await coordinator.request(f.scope, {
+				...request,
+				expectedMainTaskConversationSessionId: peer.taskId,
+				requestId: "77777777-7777-4777-8777-777777777777",
+				destination: {
+					kind: "existing_agent_session",
+					agentId: "claude",
+					taskConversationSessionId: "task-1",
+				},
+				handoverPromptMode: "clean_switch_without_prompt",
+				busySessionHandoverStrategy: "interrupt_blocking_sessions",
+			});
+			await coordinator.sweep();
+			expect(forceStop).toHaveBeenCalledWith(peer.taskId);
+			expect((await coordinator.getStatus(f.scope, { taskId: "task-1" })).record?.status).toBe("completed");
+			expect(
+				findFixtureTaskCard((await loadWorkspaceState(f.scope.workspacePath)).board).mainTaskConversationSessionId,
+			).toBe("task-1");
+			expect(f.startTaskSession).not.toHaveBeenCalled();
+			expect(f.sendTaskChatMessage).not.toHaveBeenCalled();
+		}));
+
+	it("新建会话目标拒绝无提示词交接，普通交接拒绝空白自定义提示词", async () =>
+		fixture(async (f) => {
+			const coordinator = f.create();
+			await expect(
+				coordinator.request(f.scope, {
+					...request,
+					destination: { kind: "new_agent_session", agentId: "codex" },
+					handoverPromptMode: "clean_switch_without_prompt",
+				}),
+			).rejects.toThrow("仅交接给已有会话时允许无提示词直接切换主会话。");
+
+			await expect(
+				coordinator.request(f.scope, {
+					...request,
+					destination: { kind: "new_agent_session", agentId: "codex" },
+					customReportPromptBody: "   \n\t ",
+				}),
+			).rejects.toThrow("交接提示词正文不能为空。");
+		}));
+
+	it("普通交接支持裁剪材料段与单条计划、编辑提示词与关闭 Codex /plan 前缀，不落盘被排除快照", async () =>
+		fixture(async (f) => {
+			const planPath = join(f.scope.workspacePath, ".plan", "approved-capability.md");
+			const secondPlanPath = join(f.scope.workspacePath, ".plan", "excluded-draft.md");
+			writeFileSync(secondPlanPath, "不应被包含的草案计划\n");
+			const coordinator = f.create();
+			await coordinator.request(f.scope, {
+				...request,
+				destination: { kind: "new_agent_session", agentId: "codex" },
+				additionalPlanReferencePaths: [secondPlanPath],
+				materialSelection: {
+					includeTaskPrompt: false,
+					includeCurrentWorkPhaseGoal: false,
+					includePlanReferences: true,
+					excludedPlanReferencePaths: [secondPlanPath],
+					includeEmbeddedPlanReferences: false,
+					includeTranscriptReferences: false,
+					includeLastAgentMessage: false,
+					includeWorkspaceGitState: false,
+					includeUserIntentContext: false,
+					includeMissingMaterialDescriptions: false,
+				},
+				customReportPromptBody: "仅按 {{HANDOVER_MD_PATH}} 核对保留的计划文件。",
+				includeCodexPlanPrefix: false,
+			});
+			await coordinator.sweep();
+
+			const record = (await coordinator.getStatus(f.scope, { taskId: "task-1" })).record;
+			assert(record?.materialDirectoryPath);
+			const markdown = await readFile(join(record.materialDirectoryPath, "HANDOVER.md"), "utf8");
+			const persistedJson = JSON.parse(
+				await readFile(join(record.materialDirectoryPath, "handover-material.json"), "utf8"),
+			) as Record<string, unknown>;
+
+			expect(markdown).not.toContain("## 原任务需求与用户约束");
+			expect(markdown).not.toContain("## 当前阶段目标");
+			expect(markdown).not.toContain("## 意图材料来源");
+			expect(markdown).not.toContain("## 最后一条可确认的 agent 正文");
+			expect(markdown).not.toContain("## 工作区当前状态");
+			expect(markdown).not.toContain("## 材料缺失与证据限制");
+			expect(markdown).not.toContain("## 接任要求");
+			expect(markdown).toContain(planPath);
+			expect(markdown).not.toContain(secondPlanPath);
+			expect(markdown).not.toContain("transcript 快照");
+
+			expect(existsSync(join(record.materialDirectoryPath, "source-plan-reference-1.md"))).toBe(true);
+			expect(existsSync(join(record.materialDirectoryPath, "source-plan-reference-2.md"))).toBe(false);
+			expect(existsSync(join(record.materialDirectoryPath, "source-agent-transcript-1.jsonl"))).toBe(false);
+
+			expect(persistedJson.sourceNativeConversationSessionId).toBe(
+				f.source.agentNativeConversationSessionIdentity?.nativeSessionId,
+			);
+			expect(persistedJson.workspacePath).toBe(f.scope.workspacePath);
+			expect(persistedJson.taskPrompt).toBe("");
+			expect(persistedJson.lastAgentMessage).toBeNull();
+			expect(persistedJson.transcriptReferences).toEqual([]);
+			expect(persistedJson.userIntentContext).toBeUndefined();
+
+			const sentPrompt = f.sendTaskChatMessage.mock.calls[0]?.[1]?.text;
+			expect(sentPrompt).toBe(
+				`KANBAN_MAIN_SESSION_HANDOVER_REPORT:${record.handoverId}:report:0\n仅按 ${join(record.materialDirectoryPath, "HANDOVER.md")} 核对保留的计划文件。`,
+			);
+			expect(sentPrompt).not.toMatch(/^\/plan /u);
+		}));
+
+	it("普通交接新建非 Codex 支持关闭 Plan Mode，且 retry 与 recoverWithNewAgentSession 保留自定义配置", async () =>
+		fixture(async (f) => {
+			f.startTaskSession.mockResolvedValueOnce({ ok: false, summary: null, error: "模拟首次启动失败" });
+			const coordinator = f.create();
+			await coordinator.request(f.scope, {
+				...request,
+				destination: { kind: "new_agent_session", agentId: "claude" },
+				materialSelection: {
+					includeTaskPrompt: true,
+					includeCurrentWorkPhaseGoal: true,
+					includePlanReferences: true,
+					includeEmbeddedPlanReferences: true,
+					includeTranscriptReferences: false,
+					includeLastAgentMessage: true,
+					includeWorkspaceGitState: true,
+					includeUserIntentContext: true,
+					includeMissingMaterialDescriptions: true,
+				},
+				customReportPromptBody: "读取 {{HANDOVER_MD_PATH}} 后直接开始核对。",
+				startNewTargetInPlanMode: false,
+			});
+			await coordinator.sweep();
+			expect(f.startTaskSession.mock.calls[0]?.[1]?.startInPlanMode).toBe(false);
+
+			await coordinator.retry(f.scope, { taskId: "task-1" });
+			await coordinator.sweep();
+			const afterRetry = (await coordinator.getStatus(f.scope, { taskId: "task-1" })).record;
+			assert(afterRetry);
+			expect(afterRetry.startNewTargetInPlanMode).toBe(false);
+			expect(afterRetry.customReportPromptBody).toBe("读取 {{HANDOVER_MD_PATH}} 后直接开始核对。");
+			expect(afterRetry.materialSelection?.includeTranscriptReferences).toBe(false);
+			expect(f.startTaskSession.mock.calls[1]?.[1]?.startInPlanMode).toBe(false);
+			expect(f.sendTaskChatMessage.mock.calls[0]?.[1]?.text).toContain("读取 ");
+			expect(f.sendTaskChatMessage.mock.calls[0]?.[1]?.text).toContain("HANDOVER.md 后直接开始核对。");
+
+			// 模拟失败后经 recoverWithNewAgentSession 另建会话，确认仍保留自定义配置。
+			await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((column) => ({
+						...column,
+						cards: column.cards.map((card) =>
+							card.id !== "task-1" || !card.taskMainSessionHandover
+								? card
+								: {
+										...card,
+										taskMainSessionHandover: {
+											...card.taskMainSessionHandover,
+											status: "failed" as const,
+											errorMessage: "模拟不确定投递",
+										},
+									},
+						),
+					})),
+				},
+				value: null,
+			}));
+			await coordinator.recoverWithNewAgentSession(f.scope, {
+				taskId: "task-1",
+				expectedHandoverId: afterRetry.handoverId,
+				expectedReportDeliveryAttempt: afterRetry.reportDeliveryAttempt,
+				requestId: "88888888-8888-4888-8888-888888888888",
+				acknowledgePossibleDuplicateReport: true,
+			});
+			await coordinator.sweep();
+			const afterRecover = (await coordinator.getStatus(f.scope, { taskId: "task-1" })).record;
+			expect(afterRecover?.startNewTargetInPlanMode).toBe(false);
+			expect(afterRecover?.customReportPromptBody).toBe("读取 {{HANDOVER_MD_PATH}} 后直接开始核对。");
+			expect(afterRecover?.materialSelection?.includeTranscriptReferences).toBe(false);
+			expect(f.startTaskSession.mock.calls[2]?.[1]?.startInPlanMode).toBe(false);
+		}));
+
+	it("原生复刻即使取消包含 transcript 引用，仍能基于来源原生 transcript 完成复刻", async () =>
+		fixture(async (f) => {
+			f.prepareTranscriptNativeFork.mockImplementationOnce(
+				async (input: Parameters<typeof prepareTaskMainSessionHandoverTranscriptNativeFork>[0]) => {
+					expect(input.sourceTranscriptSnapshotPath).toBeUndefined();
+					expect(input.sourceTranscriptPath).toBe(f.source.agentNativeConversationSessionIdentity?.transcriptPath);
+					return {
+						nativeSessionId: "forked-claude-session-id",
+						transcriptPath: input.sourceTranscriptPath,
+						sourceCompletedTurnCount: null,
+						codexConversationStorageHomeDirectoryPath: undefined,
+					};
+				},
+			);
+			const coordinator = f.create();
+			await coordinator.request(f.scope, {
+				...request,
+				destination: {
+					kind: "new_agent_session",
+					agentId: "claude",
+					contextInheritanceMode: "fork_complete_native_conversation",
+				},
+				materialSelection: {
+					includeTaskPrompt: true,
+					includeCurrentWorkPhaseGoal: true,
+					includePlanReferences: true,
+					includeEmbeddedPlanReferences: true,
+					includeTranscriptReferences: false,
+					includeLastAgentMessage: true,
+					includeWorkspaceGitState: true,
+					includeUserIntentContext: true,
+					includeMissingMaterialDescriptions: true,
+				},
+			});
+			await coordinator.sweep();
+			expect(f.prepareTranscriptNativeFork).toHaveBeenCalledTimes(1);
+			const record = (await coordinator.getStatus(f.scope, { taskId: "task-1" })).record;
+			assert(record?.materialDirectoryPath);
+			expect(existsSync(join(record.materialDirectoryPath, "source-agent-transcript-1.jsonl"))).toBe(false);
+			// 原生复刻的内部冻结凭据与快照放在独立内部目录，避免 transcript 副本落入 HANDOVER.md 所在目录。
+			expect(record.nativeForkPreparationReceiptPath).toContain("main-session-handover-native-fork");
+			expect(record.nativeForkPreparationReceiptPath).not.toContain(record.materialDirectoryPath);
+			expect(f.prepareTranscriptNativeFork.mock.calls[0]?.[0].startInPlanMode).toBe(true);
+		}));
+
+	it("仅排除 Git 状态与 Transcript 引用时保留缺失提示不注入伪造报错、脱敏最后消息路径，且规范化提示词末尾换行", async () =>
+		fixture(async (f) => {
+			const coordinator = f.create();
+			await coordinator.request(f.scope, {
+				...request,
+				destination: { kind: "new_agent_session", agentId: "codex" },
+				materialSelection: {
+					includeTaskPrompt: true,
+					includeCurrentWorkPhaseGoal: true,
+					includePlanReferences: false,
+					includeEmbeddedPlanReferences: false,
+					includeTranscriptReferences: false,
+					includeLastAgentMessage: true,
+					includeWorkspaceGitState: false,
+					includeUserIntentContext: true,
+					includeMissingMaterialDescriptions: true,
+				},
+				customReportPromptBody: "请读取 {{HANDOVER_MD_PATH}} 后继续。\r\n\n  ",
+				includeCodexPlanPrefix: true,
+			});
+			await coordinator.sweep();
+
+			const record = (await coordinator.getStatus(f.scope, { taskId: "task-1" })).record;
+			assert(record?.materialDirectoryPath);
+			const markdown = await readFile(join(record.materialDirectoryPath, "HANDOVER.md"), "utf8");
+			const persistedJson = JSON.parse(
+				await readFile(join(record.materialDirectoryPath, "handover-material.json"), "utf8"),
+			) as {
+				lastAgentMessage?: { text: string; sourceReference: string } | null;
+				missingMaterialDescriptions?: string[];
+			};
+
+			expect(markdown).not.toContain("## 计划与 transcript 引用");
+			expect(markdown).not.toContain("无法读取任务工作目录的 git 状态");
+			expect(markdown).not.toContain("无法确认任务工作目录的 HEAD");
+			expect(markdown).not.toContain("claude-task-history.jsonl");
+			expect(persistedJson.lastAgentMessage?.text).toContain("已完成第一部分");
+			expect(persistedJson.lastAgentMessage?.sourceReference).not.toContain("claude-task-history.jsonl");
+			expect(
+				(persistedJson.missingMaterialDescriptions ?? []).some(
+					(entry) => entry.includes("git 状态") || entry.includes("HEAD"),
+				),
+			).toBe(false);
+
+			const sentPrompt = f.sendTaskChatMessage.mock.calls[0]?.[1]?.text;
+			expect(sentPrompt).toBe(renderTaskMainSessionHandoverReportPrompt(record));
+			expect(sentPrompt).toBe(sentPrompt?.trim());
+			expect(sentPrompt).not.toContain("\r");
+			const workspaceContext = await loadWorkspaceContext(f.scope.workspacePath);
+			const ledger = await readTaskMessageInjectionLedger(
+				getTaskMessageInjectionLedgerPath(workspaceContext.statePath),
+			);
+			expect(ledger[0]?.prompt_sha256).toBe(
+				createHash("sha256")
+					.update(sentPrompt ?? "")
+					.digest("hex"),
+			);
+		}));
+
+	it("OMP 原生复刻关闭 Plan Mode 时透传 startInPlanMode=false（含恢复复刻）", async () =>
+		fixture(async (f) => {
+			assert(f.source.agentNativeConversationSessionIdentity);
+			f.live["task-1"] = {
+				...f.source,
+				agentId: "omp",
+				agentNativeConversationSessionIdentity: {
+					...f.source.agentNativeConversationSessionIdentity,
+					sourceAgentId: "omp",
+				},
+			};
+			const coordinator = f.create();
+			await coordinator.request(f.scope, {
+				...request,
+				destination: {
+					kind: "new_agent_session",
+					agentId: "omp",
+					contextInheritanceMode: "fork_complete_native_conversation",
+				},
+				startNewTargetInPlanMode: false,
+			});
+			await coordinator.sweep();
+			expect(f.prepareTranscriptNativeFork).toHaveBeenCalledTimes(1);
+			expect(f.prepareTranscriptNativeFork.mock.calls[0]?.[0].startInPlanMode).toBe(false);
 		}));
 });
