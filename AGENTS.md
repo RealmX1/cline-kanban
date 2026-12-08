@@ -32,12 +32,13 @@
 ```bash
 npm run dev:full         # 首选：运行时 watch + Vite 同开，自动挑空闲端口
 npm run web:dev          # 仅 Vite（4173，/api 代理到 3484）——改 UI 用这个地址才有 HMR
-npm run check            # biome + typecheck + test（根项目全套）
-npm run web:typecheck    # web-ui 是独立 tsconfig，根 typecheck 覆盖不到——两个都要跑
+npm run check:task       # 首选日常验证：biome + 增量 typecheck + 按需 web + 受影响测试（Tier 1）
+npm run check            # biome + typecheck + test（根项目全套，自动经宿主并发闸门串行）
+npm run web:typecheck    # web-ui 是独立 tsconfig，根 typecheck 覆盖不到——涉及前端/共享契约时必跑
 npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打包态（非源码态）行为
 ```
 
-- `npm test` 是 `test:guarded`（`test:policy` AST 静态策略 + invoking-repository mutation canary），**不要直接 `npx vitest`**——那会绕过策略与 canary。两个 project：`precommit-safe`（`test/**/*.test.ts`）与 `runtime-integration`（`*.integration.test.ts`，串行单 worker）。单文件：`npm run test:guarded -- --project precommit-safe <file>`。web-ui 是另一套 vitest（jsdom、测试与源码同目录）：`npm run web:test`；e2e 用 Playwright：`npm --prefix web-ui run e2e`。桌面壳：`npm --prefix packages/desktop run typecheck|test`。
+- `npm test` 是 `test:guarded`（`test:policy` AST 静态策略 + invoking-repository mutation canary + 宿主机资源并发闸门），**不要直接 `npx vitest`**——那会绕过策略、canary 与并发闸门。三个根 project：`precommit-safe`（`test/**/*.test.ts`）、`runtime-integration-parallel`（隔离集成测试并行）与 `runtime-integration-serial`（`test/runtime-integration-serial-files.ts` 清单，串行单 worker）；旧命令 `--project runtime-integration` 自动向下兼容展开。日常单卡与 RVF 前检优先 `npm run check:task` / `npm run test:affected`；策略与分档细则见 `test/mainline-test-train-policy.json` 与 `docs/mainline-test-train-and-resource-gated-testing.md`。web-ui 是另一套 vitest（jsdom、测试与源码同目录）：`npm run web:test`；e2e 用 Playwright：`npm --prefix web-ui run e2e`。桌面壳：`npm --prefix packages/desktop run typecheck|test`。
 - Agent 优先用紧凑输出跑检查与测试。看板任务 Agent 会话默认启用，其他调用可设 `KANBAN_TEST_OUTPUT=compact`，排查通过用例日志时用 `KANBAN_TEST_OUTPUT=full`。见 [测试输出模式](test/README.md#测试输出模式)。
 - **验证构建前先检查 `dist` 与 `web-ui/dist` 的 realpath**：任务 worktree 可能把它们软链到主仓库共享产物。必须先隔离两处输出，并显式设置 `KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY`；不能把更新共享产物当成普通验证构建。
 - 安装依赖前同样检查 `node_modules`：`npm ci` 可能沿软链清空共享目标。先显式移除软链并确认目标路径，再在任务目录安装独立依赖。
@@ -143,7 +144,8 @@ web-ui：
 | `docs/codex-session-restart-additional-startup-arguments.md` | Codex 单次重启参数、覆盖规则、原生旁路与实际 argv/身份/目录证据 |
 | `docs/task-initial-prompt-structured-markup.md` | 可解析的 Markdown 执行正文、自动创建记录、按需查证和历史兼容边界 |
 | `DEVELOPMENT.md` | dev/dogfood 工作流、tmux 长驻约定、hook 事件→状态迁移映射 |
-| `test/README.md` | 测试执行形态与 git 安全契约 |
+| `test/README.md` | 测试执行形态、宿主并发闸门、并行拆档与 git 安全契约 |
+| `docs/mainline-test-train-and-resource-gated-testing.md` | 多任务测试资源并发闸门、Tier 1 `check:task`、并行拆档及 Phase 2 基线集中测试列车与 Monitor AI 契约 |
 | `docs/cli-environment.md` | CLI/hook 环境变量 |
 | `docs/durable-retention-of-diagnostics-and-task-incidents.md` | 状态、告警与报错的长期留存：stderr 镜像、journal 日分段与三档策略、外部日志轮转、任务告警档案、retention 报告与后续项 |
 | `docs/task-list-git-query-scope-caching-and-resource-verification.md` | 列表 Git 查询范围、身份与归属失效、失败恢复及资源对照 |
