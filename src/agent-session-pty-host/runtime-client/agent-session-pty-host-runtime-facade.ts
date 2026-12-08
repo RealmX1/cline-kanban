@@ -8,7 +8,7 @@
 //   HostedSessionHookSpoolDrainCoordinator 按序应用回 hooks ingest。
 
 import { randomUUID } from "node:crypto";
-import { unlinkSync } from "node:fs";
+import { lstatSync, unlinkSync } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as waitForRuntimeOwnedPtyHostRecoveryCheck } from "node:timers/promises";
@@ -65,6 +65,7 @@ import {
 import {
 	AGENT_SESSION_PTY_HOST_HOSTED_SESSION_KEY_ENVIRONMENT_VARIABLE_NAME,
 	AGENT_SESSION_PTY_HOST_SOCKET_PATH_ENVIRONMENT_VARIABLE_NAME,
+	type HostedSessionCliClientRequestFailure,
 	queryAgentSessionPtyHostControllerPresence,
 	queryAgentSessionPtyHostReadOnlyStatus,
 } from "./hosted-session-cli-client-requests-to-agent-session-pty-host";
@@ -79,6 +80,39 @@ import { HostedTerminalPtyProcessHandleOverAgentSessionPtyHost } from "./hosted-
 // EXPERIMENT_NODE: spool 读请求的应答期限。host 只是读内存里的数组，正常亚毫秒级；直投 hook 与退出交付都在等这次读，
 // 期限必须明显短于 hooks CLI 单次投递超时（3.5s），超时 fail-open（直投照常应用、退出照常交付，条目留在 host）。
 const HOOK_SPOOL_READ_RESPONSE_DEADLINE_MILLISECONDS = 1_500;
+// EXPERIMENT_NODE: 启动前去重与创建归属核对为 fail-closed 路径，高负载 runtime 事件循环抖动可达 1–2s，
+// 需明显高于单次抖动，同时仍远低于 spawn（15s）与重开等待退出（30s）预算。
+const PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS = 5_000;
+// EXPERIMENT_NODE: 在线诊断每个 generation 的共享总期限。CLI `kanban diagnostics` 与部署登记核验的 RPC 超时均为 2_000ms，
+// 共享 1_500ms 预算（有 controller 回退时只读最多占 1_000ms）保证只读+回退串行总耗时严格小于 2_000ms。
+const DIAGNOSTICS_HOST_QUERY_TOTAL_DEADLINE_MS = 1_500;
+const DIAGNOSTICS_READONLY_QUERY_MAX_DEADLINE_WHEN_FALLBACK_AVAILABLE_MS = 1_000;
+// EXPERIMENT_NODE: 后台启动/周期恢复探活与待核对创建证据补证的只读查询期限（不受 2s 诊断 CLI 超时约束）。
+const RECOVERY_READONLY_HOST_QUERY_RESPONSE_DEADLINE_MS = 3_000;
+// EXPERIMENT_NODE: 握手前所有权预检的单次查询上限（结合总预算均分，既容忍高负载抖动，也保留旧 host 回退与握手余量）。
+const HANDSHAKE_PREFLIGHT_SINGLE_QUERY_MAX_DEADLINE_MS = 1_500;
+// EXPERIMENT_NODE: 判断只读超时是否由本机 runtime 事件循环卡顿引起的回调延迟阈值；达到该阈值不把 host 降级为跳过只读。
+const RUNTIME_STALL_CALLBACK_DELAY_THRESHOLD_MS = 50;
+// EXPERIMENT_NODE: 旧 generation host 只读超时后的临时冷却时长；到期后再次试探只读通道，避免一次对端短暂繁忙永久退回重通道。
+const LEGACY_HOST_READONLY_TIMEOUT_COOLDOWN_MS = 60_000;
+
+type ReadOnlyHostStatusSupportState =
+	| { kind: "supported" }
+	| { kind: "unsupported_protocol" }
+	| { kind: "timeout_cooldown"; reprobeAfterEpochMs: number };
+
+type ReadOnlyHostStatusPreHandshakeProbe =
+	| { kind: "supported"; hostProcessId: number; hostStartedAtEpochMs: number }
+	| { kind: "unsupported_protocol"; probedSocketInode: number | null }
+	| { kind: "timeout_cooldown"; reprobeAfterEpochMs: number; probedSocketInode: number | null };
+
+function readSocketPathInodeOrNull(socketPath: string): number | null {
+	try {
+		return lstatSync(socketPath).ino;
+	} catch {
+		return null;
+	}
+}
 
 // 支持 hook spool 的 host 在 listing 里总会带 pendingHookSpoolEntryCount（哪怕是 0）；旧 build（P2）的 host 不带，
 // 也不认 spool 读请求（只会等满请求期限）——不为它们的会话登记排空目标。
@@ -168,6 +202,18 @@ const pendingHostedSessionSpawnOwnershipSchema = z.array(
 
 export class AgentSessionPtyHostRuntimeFacade {
 	private readonly generationLinksBySocketPath = new Map<string, AgentSessionPtyHostGenerationControllerLink>();
+	private readonly readOnlyHostStatusSupportByConnection = new WeakMap<
+		AgentSessionPtyHostControllerConnection,
+		ReadOnlyHostStatusSupportState
+	>();
+	private readonly connectionSocketInodeByConnection = new WeakMap<
+		AgentSessionPtyHostControllerConnection,
+		number | null
+	>();
+	private readonly readOnlyHostStatusPreHandshakeProbeBySocketPath = new Map<
+		string,
+		ReadOnlyHostStatusPreHandshakeProbe
+	>();
 	private runtimeControllerOwnership: Awaited<
 		ReturnType<typeof claimAgentSessionPtyHostRuntimeControllerOwnership>
 	> | null = null;
@@ -248,7 +294,10 @@ export class AgentSessionPtyHostRuntimeFacade {
 				async () => {
 					const statuses = await Promise.all(
 						listAgentSessionPtyHostGenerationSocketPaths(options.runtimeIdentity).map((socketPath) =>
-							queryAgentSessionPtyHostReadOnlyStatus({ agentSessionPtyHostSocketPath: socketPath }),
+							queryAgentSessionPtyHostReadOnlyStatus({
+								agentSessionPtyHostSocketPath: socketPath,
+								responseDeadlineMilliseconds: RECOVERY_READONLY_HOST_QUERY_RESPONSE_DEADLINE_MS,
+							}),
 						),
 					);
 					return statuses.every((status) => "hostProcessId" in status || status.noHostIsListening === true);
@@ -606,9 +655,9 @@ export class AgentSessionPtyHostRuntimeFacade {
 			...listAgentSessionPtyHostGenerationSocketPaths(this.options.runtimeIdentity),
 			...this.generationLinksBySocketPath.keys(),
 		])) {
-			const link = this.generationLinksBySocketPath.get(socketPath);
-			if (link && !link.connection.isClosed) {
-				const listings = await link.connection.requestListHostedSessions(1_000);
+			const assertNoLiveMatchingConversationInListings = (
+				listings: AgentSessionPtyHostHostedSessionListing[],
+			): void => {
 				if (
 					listings.some(
 						(listing) =>
@@ -616,13 +665,82 @@ export class AgentSessionPtyHostRuntimeFacade {
 							listing.hostedSessionDescriptor.workspaceId === workspaceId &&
 							listing.hostedSessionDescriptor.taskId === conversationSessionId,
 					)
-				)
+				) {
 					throw new Error(
 						`会话 ${workspaceId}/${conversationSessionId} 仍由 ${socketPath} 托管，拒绝重复创建 PTY`,
 					);
+				}
+			};
+			const link = this.generationLinksBySocketPath.get(socketPath);
+			if (link && !link.connection.isClosed) {
+				if (!this.shouldSkipReadOnlyHostStatusQueryForConnection(socketPath, link.connection)) {
+					// 优先走独立非 controller 只读通道：不携带 adoptionRecord，且不受 controller socket 上积压 PTY 输出的队头阻塞。
+					const status = await queryAgentSessionPtyHostReadOnlyStatus({
+						agentSessionPtyHostSocketPath: socketPath,
+						responseDeadlineMilliseconds: PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
+					});
+					if ("hostProcessId" in status) {
+						if (
+							status.hostedSessions.some(
+								(session) =>
+									!session.exited &&
+									session.workspaceId === workspaceId &&
+									session.conversationSessionId === conversationSessionId,
+							)
+						) {
+							throw new Error(
+								`会话 ${workspaceId}/${conversationSessionId} 仍由 ${socketPath} 托管，拒绝重复创建 PTY`,
+							);
+						}
+						const readOnlyStatusMatchesControllerHost =
+							link.connection.hostHello !== undefined &&
+							status.hostProcessId === link.connection.hostHello.hostProcessId &&
+							status.hostStartedAtEpochMs === link.connection.hostHello.hostStartedAtEpochMs;
+						if (readOnlyStatusMatchesControllerHost) {
+							this.readOnlyHostStatusSupportByConnection.set(link.connection, { kind: "supported" });
+							continue;
+						}
+						// socket 文件已被另一 host 进程替换、旧 link 仍连着原进程：补查旧连接，确保两侧均不漏检。
+						assertNoLiveMatchingConversationInListings(
+							await link.connection.requestListHostedSessions(
+								PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
+							),
+						);
+						continue;
+					}
+					if (status.noHostIsListening) {
+						// socket 文件已删或单测 fake link 替身：回退已持有的 controller 连接核验。
+						assertNoLiveMatchingConversationInListings(
+							await link.connection.requestListHostedSessions(
+								PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
+							),
+						);
+						continue;
+					}
+					// await 期间并发的诊断或去重可能已确认该连接支持只读：重新读取最新能力，避免凭过期快照误降级。
+					if (this.readOnlyHostStatusSupportByConnection.get(link.connection)?.kind === "supported") {
+						throw new AgentSessionPtyHostUnreachableError(status.failureMessage, false);
+					}
+					// 尚未确认该旧 generation host 是否支持只读通道：回退 controller 列表查询以兼容旧版 host；
+					// 回退成功后按失败类型记录永久不支持或有界冷却，但绝不覆盖已确认的 supported。
+					const listings = await link.connection.requestListHostedSessions(
+						PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
+					);
+					this.recordReadOnlyHostStatusFailureForConnection(link.connection, status);
+					assertNoLiveMatchingConversationInListings(listings);
+					continue;
+				}
+				assertNoLiveMatchingConversationInListings(
+					await link.connection.requestListHostedSessions(
+						PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
+					),
+				);
 				continue;
 			}
-			const status = await queryAgentSessionPtyHostReadOnlyStatus({ agentSessionPtyHostSocketPath: socketPath });
+			const status = await queryAgentSessionPtyHostReadOnlyStatus({
+				agentSessionPtyHostSocketPath: socketPath,
+				responseDeadlineMilliseconds: PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
+			});
 			if ("hostProcessId" in status) {
 				if (
 					status.hostedSessions.some(
@@ -631,10 +749,15 @@ export class AgentSessionPtyHostRuntimeFacade {
 							session.workspaceId === workspaceId &&
 							session.conversationSessionId === conversationSessionId,
 					)
-				)
+				) {
 					throw new Error(`原 hosted 会话仍存活，等待接回 ${workspaceId}/${conversationSessionId}`);
-			} else if (!status.noHostIsListening)
-				throw new Error(`无法核对 ${socketPath} 中的会话归属，拒绝降级或重复创建：${status.failureMessage}`);
+				}
+			} else if (!status.noHostIsListening) {
+				throw new AgentSessionPtyHostUnreachableError(
+					`无法核对 ${socketPath} 中的会话归属，拒绝降级或重复创建：${status.failureMessage}`,
+					false,
+				);
+			}
 		}
 	}
 
@@ -693,6 +816,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 						continue;
 					const status = await queryAgentSessionPtyHostReadOnlyStatus({
 						agentSessionPtyHostSocketPath: pending.socketPath,
+						responseDeadlineMilliseconds: RECOVERY_READONLY_HOST_QUERY_RESPONSE_DEADLINE_MS,
 					});
 					if (
 						!("hostProcessId" in status) ||
@@ -743,29 +867,117 @@ export class AgentSessionPtyHostRuntimeFacade {
 		}
 	}
 
+	private shouldSkipReadOnlyHostStatusQueryForConnection(
+		socketPath: string,
+		connection: AgentSessionPtyHostControllerConnection,
+	): boolean {
+		const state = this.readOnlyHostStatusSupportByConnection.get(connection);
+		if (!state || state.kind === "supported") {
+			return false;
+		}
+		if (state.kind === "timeout_cooldown" && Date.now() >= state.reprobeAfterEpochMs) {
+			return false;
+		}
+		// 若 socket 文件已被另一 host 进程换绑（inode 变化）或连线时无 inode 证据，不得跳过只读查询，
+		// 避免漏检新监听进程上已存在的活会话。
+		const recordedInode = this.connectionSocketInodeByConnection.get(connection);
+		const currentInode = readSocketPathInodeOrNull(socketPath);
+		if (
+			recordedInode === undefined ||
+			recordedInode === null ||
+			currentInode === null ||
+			currentInode !== recordedInode
+		) {
+			return false;
+		}
+		return true;
+	}
+
+	private recordReadOnlyHostStatusFailureForConnection(
+		connection: AgentSessionPtyHostControllerConnection,
+		failure: HostedSessionCliClientRequestFailure,
+	): void {
+		if (failure.noHostIsListening) return;
+		if (this.readOnlyHostStatusSupportByConnection.get(connection)?.kind === "supported") {
+			return;
+		}
+		if (connection.hostHello?.hostBuildIdentity === this.currentBuildHostDescriptor.hostBuildIdentity) {
+			return;
+		}
+		if (!failure.deadlineExceeded) {
+			// 非超时的明确协议拒绝（例如旧 P2 host 断连或返回无效只读结构）：永久标为不支持。
+			this.readOnlyHostStatusSupportByConnection.set(connection, { kind: "unsupported_protocol" });
+			return;
+		}
+		if (
+			failure.deadlineExceeded.responseDeadlineCallbackDelayMilliseconds < RUNTIME_STALL_CALLBACK_DELAY_THRESHOLD_MS
+		) {
+			// 定时器准时到期但对端无回包：可能是静默忽略未知请求的旧 P3 host，也可能是旧代 host 短暂繁忙。
+			// 仅进入有界冷却期，冷却后自动重新试探只读通道，避免永久退回重通道。
+			this.readOnlyHostStatusSupportByConnection.set(connection, {
+				kind: "timeout_cooldown",
+				reprobeAfterEpochMs: Date.now() + LEGACY_HOST_READONLY_TIMEOUT_COOLDOWN_MS,
+			});
+		}
+	}
+
 	private async assertNoOtherRuntimeControllerBeforeHandshake(
 		socketPath: string,
-		deadlineAtEpochMs = Date.now() + 1_000,
+		deadlineAtEpochMs = Date.now() + PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
 	): Promise<void> {
-		if (Date.now() >= deadlineAtEpochMs)
+		const remainingBeforeReadOnly = deadlineAtEpochMs - Date.now();
+		if (remainingBeforeReadOnly <= 0)
 			throw new AgentSessionPtyHostUnreachableError("核验 controller 所有权的预算已耗尽", false);
+		const probedSocketInode = readSocketPathInodeOrNull(socketPath);
+		const readOnlyDeadlineMs = Math.min(
+			HANDSHAKE_PREFLIGHT_SINGLE_QUERY_MAX_DEADLINE_MS,
+			Math.max(1, Math.floor(remainingBeforeReadOnly / 2)),
+		);
 		const status = await queryAgentSessionPtyHostReadOnlyStatus({
 			agentSessionPtyHostSocketPath: socketPath,
-			responseDeadlineMilliseconds: Math.min(500, Math.max(1, deadlineAtEpochMs - Date.now())),
+			responseDeadlineMilliseconds: readOnlyDeadlineMs,
 		});
 		if ("hostProcessId" in status) {
 			if (status.controllerProcessId !== null && status.controllerProcessId !== process.pid)
 				throw new AgentSessionPtyHostPreventsSafeRuntimeStartupError(
 					`host ${socketPath} 仍由 pid=${status.controllerProcessId} 控制，拒绝抢占`,
 				);
+			this.readOnlyHostStatusPreHandshakeProbeBySocketPath.set(socketPath, {
+				kind: "supported",
+				hostProcessId: status.hostProcessId,
+				hostStartedAtEpochMs: status.hostStartedAtEpochMs,
+			});
 			return;
 		}
-		if (status.noHostIsListening) return;
+		if (status.noHostIsListening) {
+			this.readOnlyHostStatusPreHandshakeProbeBySocketPath.delete(socketPath);
+			return;
+		}
 		const legacyPresence = await queryAgentSessionPtyHostControllerPresence({
 			agentSessionPtyHostSocketPath: socketPath,
-			responseDeadlineMilliseconds: Math.min(500, Math.max(1, deadlineAtEpochMs - Date.now())),
+			responseDeadlineMilliseconds: Math.min(
+				HANDSHAKE_PREFLIGHT_SINGLE_QUERY_MAX_DEADLINE_MS,
+				Math.max(1, deadlineAtEpochMs - Date.now()),
+			),
 		});
-		if ("controllerConnected" in legacyPresence && !legacyPresence.controllerConnected) return;
+		if ("controllerConnected" in legacyPresence && !legacyPresence.controllerConnected) {
+			if (!status.deadlineExceeded) {
+				this.readOnlyHostStatusPreHandshakeProbeBySocketPath.set(socketPath, {
+					kind: "unsupported_protocol",
+					probedSocketInode,
+				});
+			} else if (
+				status.deadlineExceeded.responseDeadlineCallbackDelayMilliseconds <
+				RUNTIME_STALL_CALLBACK_DELAY_THRESHOLD_MS
+			) {
+				this.readOnlyHostStatusPreHandshakeProbeBySocketPath.set(socketPath, {
+					kind: "timeout_cooldown",
+					reprobeAfterEpochMs: Date.now() + LEGACY_HOST_READONLY_TIMEOUT_COOLDOWN_MS,
+					probedSocketInode,
+				});
+			}
+			return;
+		}
 		throw new AgentSessionPtyHostPreventsSafeRuntimeStartupError(
 			`无法证明 host ${socketPath} 没有其他 controller，保留 unknown：${status.failureMessage}`,
 		);
@@ -783,6 +995,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 					"hostProcessId" in
 					(await queryAgentSessionPtyHostReadOnlyStatus({
 						agentSessionPtyHostSocketPath: this.currentGenerationSocketPath,
+						responseDeadlineMilliseconds: RECOVERY_READONLY_HOST_QUERY_RESPONSE_DEADLINE_MS,
 					})),
 			);
 			if (result.kind !== "ready")
@@ -817,7 +1030,9 @@ export class AgentSessionPtyHostRuntimeFacade {
 				return null;
 			if (!originalLink.connection.isClosed) {
 				try {
-					const listings = await originalLink.connection.requestListHostedSessions(1_000);
+					const listings = await originalLink.connection.requestListHostedSessions(
+						PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
+					);
 					const listing = listings.find((candidate) => candidate.hostedSessionKey === hostedSessionKey);
 					return listing ? { link: originalLink, listing } : null;
 				} catch {
@@ -826,6 +1041,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 			}
 			const status = await queryAgentSessionPtyHostReadOnlyStatus({
 				agentSessionPtyHostSocketPath: originalLink.socketPath,
+				responseDeadlineMilliseconds: PRE_SPAWN_HOSTED_SESSION_DEDUP_CHECK_RESPONSE_DEADLINE_MS,
 			});
 			if (
 				"hostProcessId" in status &&
@@ -882,22 +1098,24 @@ export class AgentSessionPtyHostRuntimeFacade {
 		]);
 		const generations = await Promise.all(
 			[...paths].map(async (socketPath): Promise<AgentSessionPtyHostDiagnostics["generations"][number]> => {
-				const status = await queryAgentSessionPtyHostReadOnlyStatus({ agentSessionPtyHostSocketPath: socketPath });
-				if ("hostProcessId" in status)
-					return {
-						socketPath,
-						readiness: "ready",
-						observationSource: "readonly_host_query",
-						failureMessage: null,
-						hostStatus: status,
-					};
-				// 旧 host 不懂新诊断消息时，只使用本 runtime 已拥有的连接，绝不另发 controller 握手。
+				const generationDeadlineAtEpochMs = Date.now() + DIAGNOSTICS_HOST_QUERY_TOTAL_DEADLINE_MS;
 				const link = this.generationLinksBySocketPath.get(socketPath);
-				if (link && !link.connection.isClosed && link.connection.hostHello) {
+				const hasOwnControllerFallback =
+					link !== undefined && !link.connection.isClosed && link.connection.hostHello !== undefined;
+				let ownControllerFailureMessage: string | null = null;
+				const readGenerationViaOwnControllerConnection = async (
+					controllerLink: AgentSessionPtyHostGenerationControllerLink,
+				): Promise<AgentSessionPtyHostDiagnostics["generations"][number] | null> => {
+					if (controllerLink.connection.isClosed || !controllerLink.connection.hostHello) return null;
+					const remainingDeadlineMs = generationDeadlineAtEpochMs - Date.now();
+					if (remainingDeadlineMs <= 0) {
+						ownControllerFailureMessage = "在线诊断总期限已耗尽";
+						return null;
+					}
 					try {
-						const listings = await link.connection.requestListHostedSessions(1_000);
+						const listings = await controllerLink.connection.requestListHostedSessions(remainingDeadlineMs);
 						const hostStatus: AgentSessionPtyHostReadOnlyHostStatus = {
-							...link.connection.hostHello,
+							...controllerLink.connection.hostHello,
 							hostProcessInstanceId: null,
 							hostLifecycleState:
 								socketPath === this.currentGenerationSocketPath ? "serving" : "retiring_when_drained",
@@ -921,8 +1139,58 @@ export class AgentSessionPtyHostRuntimeFacade {
 							failureMessage: null,
 							hostStatus,
 						};
-					} catch {
+					} catch (error) {
 						/* 不把缓存中的握手冒充当前响应。 */
+						ownControllerFailureMessage = error instanceof Error ? error.message : String(error);
+						return null;
+					}
+				};
+				if (
+					hasOwnControllerFallback &&
+					this.shouldSkipReadOnlyHostStatusQueryForConnection(socketPath, link.connection)
+				) {
+					const ownControllerReport = await readGenerationViaOwnControllerConnection(link);
+					if (ownControllerReport) return ownControllerReport;
+					return {
+						socketPath,
+						readiness: "unknown",
+						observationSource: "unavailable",
+						failureMessage: ownControllerFailureMessage ?? "无法经已有 controller 连接读取会话列表",
+						hostStatus: null,
+					};
+				}
+				const readOnlyDeadlineMs = hasOwnControllerFallback
+					? Math.min(
+							DIAGNOSTICS_READONLY_QUERY_MAX_DEADLINE_WHEN_FALLBACK_AVAILABLE_MS,
+							Math.max(1, generationDeadlineAtEpochMs - Date.now()),
+						)
+					: Math.max(1, generationDeadlineAtEpochMs - Date.now());
+				const status = await queryAgentSessionPtyHostReadOnlyStatus({
+					agentSessionPtyHostSocketPath: socketPath,
+					responseDeadlineMilliseconds: readOnlyDeadlineMs,
+				});
+				if ("hostProcessId" in status) {
+					if (
+						hasOwnControllerFallback &&
+						status.hostProcessId === link.connection.hostHello.hostProcessId &&
+						status.hostStartedAtEpochMs === link.connection.hostHello.hostStartedAtEpochMs
+					) {
+						this.readOnlyHostStatusSupportByConnection.set(link.connection, { kind: "supported" });
+					}
+					return {
+						socketPath,
+						readiness: "ready",
+						observationSource: "readonly_host_query",
+						failureMessage: null,
+						hostStatus: status,
+					};
+				}
+				// 旧 host 不懂新诊断消息时，只使用本 runtime 已拥有的连接，绝不另发 controller 握手，且共享总期限不重复发送列表请求。
+				if (hasOwnControllerFallback) {
+					const ownControllerReport = await readGenerationViaOwnControllerConnection(link);
+					if (ownControllerReport) {
+						this.recordReadOnlyHostStatusFailureForConnection(link.connection, status);
+						return ownControllerReport;
 					}
 				}
 				return {
@@ -1216,6 +1484,7 @@ export class AgentSessionPtyHostRuntimeFacade {
 			(closedLink) => {
 				if (this.generationLinksBySocketPath.get(closedLink.socketPath) === closedLink) {
 					this.generationLinksBySocketPath.delete(closedLink.socketPath);
+					this.readOnlyHostStatusPreHandshakeProbeBySocketPath.delete(closedLink.socketPath);
 					notifyAgentSessionPtyHostDiagnosticsChanged();
 				}
 			},
@@ -1234,6 +1503,36 @@ export class AgentSessionPtyHostRuntimeFacade {
 					coordinator.forgetHookSpoolDrainTargetHostedSession(hostedSessionKey),
 			},
 		);
+		const connectedSocketInode = readSocketPathInodeOrNull(socketPath);
+		this.connectionSocketInodeByConnection.set(connection, connectedSocketInode);
+		const preHandshakeProbe = this.readOnlyHostStatusPreHandshakeProbeBySocketPath.get(socketPath);
+		this.readOnlyHostStatusPreHandshakeProbeBySocketPath.delete(socketPath);
+		if (connection.hostHello?.hostBuildIdentity === this.currentBuildHostDescriptor.hostBuildIdentity) {
+			// 当前 build 的 host 源码必然实现只读状态协议，直接固定为 supported，防止短暂繁忙将其永久降级。
+			this.readOnlyHostStatusSupportByConnection.set(connection, { kind: "supported" });
+		} else if (
+			preHandshakeProbe?.kind === "supported" &&
+			connection.hostHello !== undefined &&
+			preHandshakeProbe.hostProcessId === connection.hostHello.hostProcessId &&
+			preHandshakeProbe.hostStartedAtEpochMs === connection.hostHello.hostStartedAtEpochMs
+		) {
+			this.readOnlyHostStatusSupportByConnection.set(connection, { kind: "supported" });
+		} else if (
+			preHandshakeProbe?.kind === "unsupported_protocol" &&
+			connectedSocketInode !== null &&
+			preHandshakeProbe.probedSocketInode === connectedSocketInode
+		) {
+			this.readOnlyHostStatusSupportByConnection.set(connection, { kind: "unsupported_protocol" });
+		} else if (
+			preHandshakeProbe?.kind === "timeout_cooldown" &&
+			connectedSocketInode !== null &&
+			preHandshakeProbe.probedSocketInode === connectedSocketInode
+		) {
+			this.readOnlyHostStatusSupportByConnection.set(connection, {
+				kind: "timeout_cooldown",
+				reprobeAfterEpochMs: preHandshakeProbe.reprobeAfterEpochMs,
+			});
+		}
 		this.generationLinksBySocketPath.set(socketPath, link);
 		return link;
 	}
