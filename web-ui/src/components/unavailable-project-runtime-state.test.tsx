@@ -169,5 +169,29 @@ describe("UnavailableProjectRuntimeState", () => {
 			expect(lastReadBoardQuery.fetchLastReadPeerKanbanInstanceWorkspaceBoard).not.toHaveBeenCalled();
 			expect(container.textContent).toContain("授权已被撤销");
 		});
+
+		it("本地隧道转发端口未监听时，明确区分于远端所属实例不可达并标明当前端点", async () => {
+			lastReadBoardQuery.fetchLastReadPeerKanbanInstanceWorkspaceBoard.mockResolvedValue(null);
+			act(() => {
+				root.render(
+					<UnavailableProjectRuntimeState
+						project={{
+							...PEER_PROJECT,
+							owningPeerKanbanInstance: {
+								...PEER_PROJECT.owningPeerKanbanInstance!,
+								reachabilityFailureReasonCode: "local_tunnel_port_not_listening",
+								activeIngressEndpointId: "zorocloud-tunnel",
+								activeIngressEndpointLabel: "ZoroCloud 隧道",
+								activeIngressEndpointBaseUrl: "https://127.0.0.1:13611",
+							},
+						}}
+						onRecheck={() => {}}
+					/>,
+				);
+			});
+			await flushQuery();
+			expect(container.textContent).toContain("本机转发端口未监听（本地中转隧道未启动或已退出）");
+			expect(container.textContent).toContain("ZoroCloud 隧道 · https://127.0.0.1:13611");
+		});
 	});
 });

@@ -78,7 +78,31 @@ kanban instance access-log --limit 50                  # 其他实例在本实�
 
 入口每次鉴权都重新读授权文件，降档与撤销在下一个请求生效。撤销后要恢复访问必须重新签发并重新配对。B 的 runtime 没在跑时，`revoke`、`set-permission` 与 `settings` 直接改写对应文件（与 runtime 同一份 schema 与文件锁）。
 
-**传输安全。** 对端入口是明文 HTTP：令牌与任务内容不加密，安全依赖网络层。只应绑定 tailnet 地址（WireGuard 加密），或绑定 `127.0.0.1` 并经 SSH 端口转发访问。绑定到其他地址时 `kanban instance show` 会给出警告。
+**传输安全（可选端到端 TLS 与证书指纹固定）。** 对端入口默认明文 HTTP（适合仅在 Tailnet 内直连），也支持启用端到端 TLS（经中转 VPS 隧道传输 `operate` / `act_as_user` 流量时强烈建议启用，消除中转机可见明文令牌、看板内容与 PTY 的风险）：
+
+```bash
+# 在所属实例上启用自签端到端 TLS（零外部依赖自动生成 ECDSA P-256 证书，签发配对码时自动携带 SHA-256 指纹）
+kanban instance settings --ingress-host 127.0.0.1 --ingress-port 3611 --ingress-tls self-signed
+kanban instance show          # 查看生效的证书 SHA-256 指纹
+kanban instance tls rotate    # 主动轮换自签证书（立即热重建监听）
+```
+
+来访实例使用带指纹的配对码经 `https://` 完成配对后，tRPC、状态流 WebSocket、跨实例认领与终端 WebSocket 四条出站通道都会在 TLS 握手完成、发送 `Authorization` 头之前先校验对端证书 DER SHA-256 指纹（不受 `127.0.0.1:13611` 隧道或 `100.x.y.z:3611` 直连主机名变化影响）；指纹不匹配立即阻断并绝不降级成明文。未启用 TLS 且绑定非 loopback / tailnet 地址时，`kanban instance show` 会给出警告。
+
+**多端点免重配对热切换与故障归因。** 每个已配对实例可维护有序候选端点列表（例如「经 ZoroCloud 隧道 `https://127.0.0.1:13611`」+「Tailscale 直连 `https://100.x.y.z:3611`」），保留原有 grant 令牌、固定 TLS 指纹与离线看板缓存：
+
+```bash
+kanban instance peer set-url --instance ws-a --url https://127.0.0.1:13611
+kanban instance peer endpoints add --instance ws-a --url https://100.96.53.77:3611 --label "Tailscale 直连"
+kanban instance peer endpoints list --instance ws-a
+kanban instance peer endpoints probe --instance ws-a             # 并行探测全部候选端点与延迟
+kanban instance peer endpoints use --instance ws-a --endpoint tailscale   # 热切换并立即重连状态流
+kanban instance peer endpoints set-mode --instance ws-a --mode auto_failover|manual
+kanban instance peer status                                       # 合并查看静态配置与运行态活跃端点/通道/故障归因
+```
+
+- `auto_failover`（默认）在当前活跃端点不可达时按优先级探活并切换运行态端点（不因 `401` 撤权或 `tls_certificate_mismatch` 盲切，也不重发已发出的写请求），并在切到备用端点后低频探测更高优先级主端点，连续成功 2 次后自动平滑回切；`manual` 模式固定使用指定端点（适合 A/B 对照实测）。
+- 健康检查、项目目录推流与断连横幅均携带细分故障归因 `failureReasonCode`，明确区分 `local_tunnel_port_not_listening`（本机转发端口未监听 / 本地隧道未开）、`tunnel_upstream_unreachable`（本机隧道已开但远端不可达）、`tls_certificate_mismatch`（证书指纹不匹配）与 `remote_port_refused` / `connection_timeout`（远端所属实例不可达）。
 
 **协议版本。** 每个请求都带协议号；与所属实例不一致时只放行握手与项目目录，其余请求以明确的「协议版本不一致」拒绝。
 
@@ -239,7 +263,8 @@ agent 发的正文在另一台机器上同样只是协作上下文（`context_on
 | `persistent-kanban-instance-identity.json` | 持久实例身份 |
 | `peer-kanban-instance-access-local-settings.json` | 是否接收新任务、对端入口监听地址 |
 | `issued-peer-kanban-instance-access-grants.json`（0600） | 本实例签发的 grant，只存令牌的 SHA-256 |
-| `paired-peer-kanban-instances.json`（0600） | 本实例已配对的所属实例，含令牌明文 |
+| `paired-peer-kanban-instances.json`（0600） | 本实例已配对的所属实例，含令牌明文、多端点列表、切换模式与固定 TLS 指纹 |
+| `ingress-tls-self-signed-material.json`（0600） | 本实例对端入口启用 `self_signed` TLS 时自动生成并原子成对保存的自签证书与私钥 |
 | `peer-project-catalog-snapshots/<实例>.json` | 各实例项目目录的上次成功读取；移除配对时一并删除 |
 | `peer-workspace-board-snapshots/<实例>/<项目摘要>.json`（0600） | 上次读到的远端看板；观察到撤权或移除配对时删除整个实例目录 |
 | `ingress-access-log/<年-月>.jsonl`（0600） | 本实例作为所属实例的来访记录，保留 12 个月 |
