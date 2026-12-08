@@ -55,6 +55,7 @@ import {
 	readExplicitAntigravityConversationSelection,
 	validateAndMergeAntigravityStartupArguments,
 } from "./antigravity-additional-startup-arguments";
+import { forkAntigravityNativeConversationSession } from "./antigravity-native-session-fork";
 import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
 import { resolveAntigravityWorktreeTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
@@ -75,6 +76,7 @@ import { isKanbanTaskWorktreeWorkingDirectoryPath } from "./kanban-task-worktree
 import { seedKanbanManagedKimiCodeHome } from "./kimi-hook-config";
 import { resolveKimiLaunchDefaultModelId } from "./kimi-latest-managed-stable-model-selection";
 import { hasKimiInteractivePrompt } from "./kimi-readiness";
+import { NonRetryableAgentSessionLaunchPreparationError } from "./non-retryable-agent-session-launch-preparation-error";
 import { writeOmpNativeConversationSessionIdentityAndPromptSubmissionExtension } from "./omp-native-conversation-session-identity-and-prompt-submission-extension";
 import { writeOmpTaskCollaboratorForkInitialPlanModeExtension } from "./omp-task-collaborator-fork-initial-plan-mode-extension";
 import { detectOmpTerminalTitleStateTransition } from "./omp-terminal-title-state";
@@ -149,6 +151,15 @@ export interface AgentAdapterLaunchInput {
 	forkLatestWorkingDirectorySession?: boolean;
 	// 仅首次侧会话 fork 使用；与历史播种及子会话自身的重启寻址分开。
 	taskConversationSessionContextForkSourceNativeSessionId?: string;
+	isLaunchCancelled?: () => boolean;
+	beforeAntigravityNativeForkSideEffect?: (handedStartupPromptText: string) => Promise<void>;
+	// Antigravity 复刻/播种会话在首条延迟提示词尚未写入 PTY 前即意外退出时，自动重启沿同一子 ID 续投。
+	antigravityCarryForwardUndispatchedSeededStartupPrompt?: {
+		conversationId: string;
+		purpose: "initialization" | "fork";
+		promptText: string;
+		startInPlanMode: boolean;
+	};
 	codexConversationStorageHomeDirectoryPath?: string;
 	terminalAgentModelOverrideSettings?: RuntimeTaskTerminalAgentModelOverrideSettings;
 }
@@ -189,9 +200,12 @@ export interface PreparedAgentLaunch {
 	// 首条 prompt 实际交给 agent 的正文（带图时含图片路径前缀；由 prepareAgentLaunch 在合流点填写，adapter 不设）。
 	// 启动首发的接受核验必须拿它与原生转录比对，而不是拿用户填写的原文。
 	startupPromptTextAsHandedToAgent?: string;
-	// Antigravity 带历史种子（taskAgentSessionInitialization）首次开局时的源对话 ID；供 session-manager
-	// 在收到 idle <seedId> 后安全投递新任务的延迟首发提示词，并跳过仅查 steps[0] 的全新对话探针。
+	// Antigravity 带历史种子（taskAgentSessionInitialization）或复刻子会话首次开局时的对话 ID；供 session-manager
+	// 在收到 idle <seedId> 后安全投递延迟首发提示词，并跳过仅查 steps[0] 的全新对话探针。
 	antigravitySeededConversationId?: string;
+	antigravitySeededConversationPurpose?: "initialization" | "fork";
+	// Antigravity 原生复刻在 spawn 前已落盘的独立子会话 ID；供 session-manager 在 spawn 时立即盖章身份。
+	antigravityForkedChildConversationId?: string;
 }
 
 interface HookContext {
@@ -1859,15 +1873,37 @@ const antigravityAdapter: AgentSessionAdapter = {
 		) {
 			throw new Error("Antigravity resume requires this task's recorded conversation ID.");
 		}
-		if (
-			input.readOnlyQuestionSession ||
-			input.forkLatestWorkingDirectorySession ||
-			input.taskConversationSessionContextForkSourceNativeSessionId
-		) {
-			throw new Error("Antigravity does not support this Kanban session launch mode.");
+		if (input.readOnlyQuestionSession) {
+			throw new NonRetryableAgentSessionLaunchPreparationError(
+				"Antigravity does not support this Kanban session launch mode.",
+			);
 		}
-		const initialization =
+		const forkSourceNativeSessionId =
 			continuesWithoutNewPrompt || resumeId || explicitAdditionalSelection
+				? undefined
+				: input.taskConversationSessionContextForkSourceNativeSessionId?.trim() || undefined;
+		if (
+			!continuesWithoutNewPrompt &&
+			!resumeId &&
+			!explicitAdditionalSelection &&
+			input.forkLatestWorkingDirectorySession &&
+			!forkSourceNativeSessionId
+		) {
+			throw new NonRetryableAgentSessionLaunchPreparationError(
+				"Antigravity fork requires a recorded source conversation ID.",
+			);
+		}
+		if (forkSourceNativeSessionId && !isAntigravityConversationId(forkSourceNativeSessionId)) {
+			throw new NonRetryableAgentSessionLaunchPreparationError(
+				"Antigravity fork requires a valid source conversation ID.",
+			);
+		}
+		const carryForwardSeededStartup =
+			resumeId && input.antigravityCarryForwardUndispatchedSeededStartupPrompt?.conversationId === resumeId
+				? input.antigravityCarryForwardUndispatchedSeededStartupPrompt
+				: null;
+		const initialization =
+			continuesWithoutNewPrompt || resumeId || explicitAdditionalSelection || forkSourceNativeSessionId
 				? null
 				: resolveTaskAgentSessionInitialization(input);
 		if (initialization && !isAntigravityConversationId(initialization.sourceSessionId)) {
@@ -1877,14 +1913,19 @@ const antigravityAdapter: AgentSessionAdapter = {
 			defaultArguments: input.args,
 			additionalArguments,
 			stripConversationSelectionAndPromptFromDefaults: Boolean(
-				resumeId || continuesWithoutNewPrompt || explicitAdditionalSelection || initialization,
+				resumeId ||
+					continuesWithoutNewPrompt ||
+					explicitAdditionalSelection ||
+					forkSourceNativeSessionId ||
+					initialization,
 			),
 			workingDirectoryPath: input.cwd,
 		});
 		const permissionMode = resolveLaunchPermissionMode(input);
 		// Native accept-edits lets global command allow rules bypass prompting.
 		const mode =
-			!resumeId && !continuesWithoutNewPrompt && !explicitAdditionalSelection && input.startInPlanMode
+			(!resumeId && !continuesWithoutNewPrompt && !explicitAdditionalSelection && input.startInPlanMode) ||
+			Boolean(carryForwardSeededStartup?.startInPlanMode)
 				? "plan"
 				: "default";
 		const homeDirectory =
@@ -1938,13 +1979,65 @@ const antigravityAdapter: AgentSessionAdapter = {
 			return { args: baseArgs, env: {}, resumesPriorAgentConversation: true };
 		}
 		if (resumeId) {
+			const resumedArgs = appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, ["--conversation", resumeId]);
+			if (carryForwardSeededStartup) {
+				return {
+					args: resumedArgs,
+					env: {},
+					deferredStartupPromptText: carryForwardSeededStartup.promptText,
+					startupPromptTextAsHandedToAgent: carryForwardSeededStartup.promptText,
+					resumesPriorAgentConversation: true,
+					antigravitySeededConversationId: resumeId,
+					antigravitySeededConversationPurpose: carryForwardSeededStartup.purpose,
+				};
+			}
 			return {
-				args: appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, ["--conversation", resumeId]),
+				args: resumedArgs,
 				env: {},
 				resumesPriorAgentConversation: true,
 			};
 		}
 		const prompt = prependTaskSessionGuidanceToPrompt(input).trim();
+		if (forkSourceNativeSessionId) {
+			const forked = await forkAntigravityNativeConversationSession({
+				binary: input.binary,
+				sourceNativeSessionId: forkSourceNativeSessionId,
+				cwd: input.cwd,
+				homeDirectoryPath: homeDirectory,
+				env: input.env,
+				isCancelled: input.isLaunchCancelled,
+				beforeNativeForkSideEffect: input.beforeAntigravityNativeForkSideEffect
+					? () => input.beforeAntigravityNativeForkSideEffect?.(prompt) ?? Promise.resolve()
+					: undefined,
+			});
+			const forkedArgs = appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, [
+				"--conversation",
+				forked.childNativeSessionId,
+			]);
+			if (!mergedArguments.hasExplicitInteractivePrompt && prompt) {
+				return {
+					args: forkedArgs,
+					env: {},
+					deferredStartupPromptText: prompt,
+					startupPromptTextAsHandedToAgent: prompt,
+					resumesPriorAgentConversation: true,
+					antigravitySeededConversationId: forked.childNativeSessionId,
+					antigravitySeededConversationPurpose: "fork",
+					antigravityForkedChildConversationId: forked.childNativeSessionId,
+				};
+			}
+			return {
+				args: forkedArgs,
+				env: {},
+				startupPromptTextAsHandedToAgent: mergedArguments.hasExplicitInteractivePrompt
+					? (mergedArguments.explicitInteractivePromptText ?? "")
+					: "",
+				resumesPriorAgentConversation: true,
+				antigravitySeededConversationId: forked.childNativeSessionId,
+				antigravitySeededConversationPurpose: "fork",
+				antigravityForkedChildConversationId: forked.childNativeSessionId,
+			};
+		}
 		if (initialization) {
 			const seededArgs = appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, [
 				"--conversation",
@@ -1958,6 +2051,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 					startupPromptTextAsHandedToAgent: prompt,
 					resumesPriorAgentConversation: true,
 					antigravitySeededConversationId: initialization.sourceSessionId,
+					antigravitySeededConversationPurpose: "initialization",
 				};
 			}
 			return {
@@ -1968,6 +2062,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 					: "",
 				resumesPriorAgentConversation: true,
 				antigravitySeededConversationId: initialization.sourceSessionId,
+				antigravitySeededConversationPurpose: "initialization",
 			};
 		}
 		if (mergedArguments.hasExplicitInteractivePrompt) {
@@ -2982,7 +3077,11 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 		images: input.images,
 	});
 	const usesRuntimeResumeAddressing = isPriorAgentConversationResumptionRequested(input);
-	const supportsContextFork = input.agentId === "claude" || input.agentId === "codex" || input.agentId === "omp";
+	const supportsContextFork =
+		input.agentId === "claude" ||
+		input.agentId === "codex" ||
+		input.agentId === "omp" ||
+		input.agentId === "antigravity";
 	const supportsTaskSeed =
 		input.agentId === "claude" ||
 		input.agentId === "codex" ||
