@@ -12,6 +12,7 @@
 //   计划内 handover 会先排空它们（见计划 P4）。
 
 import { type RuntimeTaskSessionSummary, runtimeTaskSessionSummarySchema } from "../core/api-contract";
+import type { AntigravityNativeBackgroundWorkObservation } from "./antigravity-terminal-status";
 import type { ActiveProcessState } from "./terminal-session-active-process-state";
 
 export type ActiveProcessStateFieldDispositionAcrossRuntimeRestart =
@@ -65,6 +66,7 @@ export const ACTIVE_PROCESS_STATE_FIELD_DISPOSITION_ACROSS_RUNTIME_RESTART = {
 	terminalSessionIncarnationSpawnedAtEpochMs: "taken_from_agent_session_pty_host",
 	antigravityNativeConversationObserved: "carried_in_adoption_record",
 	antigravityLastTerminalState: "carried_in_adoption_record",
+	antigravityNativeBackgroundWorkObservation: "carried_in_adoption_record",
 	antigravityStartupContext: "carried_in_adoption_record",
 	kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch: "carried_in_adoption_record",
 	recentlyAppliedHookEventDeliveryIdempotencyKeys: "carried_in_adoption_record",
@@ -131,6 +133,9 @@ export function captureActiveProcessStateFieldsCarriedInAdoptionRecord(
 		hasEverLocatedTerminalInputBoxOnScreen: active.hasEverLocatedTerminalInputBoxOnScreen,
 		antigravityNativeConversationObserved: active.antigravityNativeConversationObserved,
 		antigravityLastTerminalState: active.antigravityLastTerminalState,
+		antigravityNativeBackgroundWorkObservation: active.antigravityNativeBackgroundWorkObservation
+			? { ...active.antigravityNativeBackgroundWorkObservation }
+			: active.antigravityNativeBackgroundWorkObservation,
 		antigravityStartupContext: active.antigravityStartupContext && { ...active.antigravityStartupContext },
 		kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch:
 			active.kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch,
@@ -147,6 +152,41 @@ export function readRecentlyAppliedHookEventDeliveryIdempotencyKeysFromCarriedFi
 		return [];
 	}
 	return carriedKeys.filter((carriedKey): carriedKey is string => typeof carriedKey === "string");
+}
+
+// 只增字段的读侧兼容：旧 runtime 写的接管记录不含该字段（schema 版本不变，缺省为 null）。
+export function readAntigravityNativeBackgroundWorkObservationFromCarriedFields(
+	carriedActiveProcessStateFields: ActiveProcessStateFieldsCarriedInAdoptionRecord | null,
+): AntigravityNativeBackgroundWorkObservation | null {
+	const raw: unknown = carriedActiveProcessStateFields?.antigravityNativeBackgroundWorkObservation;
+	if (!isRecordObject(raw)) {
+		return null;
+	}
+	const { runningTaskCount, runningSubagentCount, pendingInputCount, observedAtMs, lastChangedAtMs, activeSinceMs } =
+		raw;
+	if (
+		typeof runningTaskCount !== "number" ||
+		!Number.isInteger(runningTaskCount) ||
+		runningTaskCount < 0 ||
+		typeof runningSubagentCount !== "number" ||
+		!Number.isInteger(runningSubagentCount) ||
+		runningSubagentCount < 0 ||
+		typeof pendingInputCount !== "number" ||
+		!Number.isInteger(pendingInputCount) ||
+		pendingInputCount < 0 ||
+		typeof observedAtMs !== "number" ||
+		!Number.isFinite(observedAtMs)
+	) {
+		return null;
+	}
+	return {
+		runningTaskCount,
+		runningSubagentCount,
+		pendingInputCount,
+		observedAtMs,
+		...(typeof lastChangedAtMs === "number" && Number.isFinite(lastChangedAtMs) ? { lastChangedAtMs } : {}),
+		activeSinceMs: typeof activeSinceMs === "number" && Number.isFinite(activeSinceMs) ? activeSinceMs : null,
+	};
 }
 
 export function buildTerminalSessionAdoptionRecord(input: {
