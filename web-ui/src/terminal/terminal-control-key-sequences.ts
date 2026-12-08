@@ -37,6 +37,9 @@ export const TERMINAL_TAB_SEQUENCE = "\t";
 /** Shift+Tab（CSI Z，back-tab）。Claude Code 用它反向循环权限/计划模式。 */
 export const TERMINAL_BACK_TAB_SEQUENCE = "\u001b[Z";
 
+/** Alt+M（Meta+m，ESC 前缀 + 小写 m，对齐 xterm `macOptionIsMeta: true`）。Antigravity CLI 用它立刻发送给 Agent。 */
+export const TERMINAL_ALT_M_SEQUENCE = "\u001bm";
+
 export type TerminalControlKeyId =
 	| "interrupt_and_clear_input_line"
 	| "rewind_double_escape"
@@ -48,9 +51,18 @@ export type TerminalControlKeyId =
 	| "tab"
 	| "back_tab";
 
+/**
+ * 跨 harness 键位不同、且用途单一高频的语义动作。
+ * 多用途物理键（Ctrl+C / Esc Esc / Tab / ⇧Tab / 方向键 / Enter）保留键名；
+ * 跨 harness 差异化的单一高频动作按用途呈现，并按 `agentId` 映射到对应 harness 的真实控制序列。
+ */
+export type TerminalSemanticControlActionId = "steer_immediately";
+
+export type TerminalControlKeyDefinitionId = TerminalControlKeyId | TerminalSemanticControlActionId;
+
 export interface TerminalControlKeyDefinition {
-	id: TerminalControlKeyId;
-	/** 按钮上的可见文字。方向键用箭头字形，其余用短标签。 */
+	id: TerminalControlKeyDefinitionId;
+	/** 按钮上的可见文字。方向键用箭头字形，通用物理键用短键名，跨 harness 单一高频动作按用途命名。 */
 	label: string;
 	/** 无障碍标签：说清这个键对 agent 做什么，触摸端没有 hover tooltip 可依赖。 */
 	accessibleDescription: string;
@@ -66,7 +78,7 @@ export interface TerminalControlKeyDefinition {
 	 * 按住是否连发（对齐物理键盘的 typematic 重复）。
 	 *
 	 * 只有方向键开：在 AskUserQuestion 的长选项列表或 rewind 历史里逐下点按翻十几项非常折磨人。
-	 * 其余键一律关 —— Ctrl+C 连发会把打断信号刷屏、Enter 连发会重复提交、Tab/⇧Tab 连发会把
+	 * 其余键一律关 —— Ctrl+C 连发会把打断信号刷屏、Enter/即发 连发会重复提交、Tab/⇧Tab 连发会把
 	 * 权限/计划模式循环到用户没预期的档位，这些都是不可逆或代价明显高于省下几次点按的操作。
 	 */
 	supportsAutoRepeatOnLongPress: boolean;
@@ -173,3 +185,30 @@ export const TERMINAL_VIRTUAL_KEY_BAR_ACTION_KEY_IDS: readonly TerminalControlKe
 
 /** Enter 紧邻方向键簇右侧且占满两行高：它是「导航到目标后确认」这条动作链的终点。 */
 export const TERMINAL_VIRTUAL_KEY_BAR_SUBMIT_KEY_ID: TerminalControlKeyId = "submit";
+
+const HARNESS_SPECIFIC_CONTROL_KEY_DEFINITIONS: Readonly<
+	Record<string, Partial<Record<TerminalSemanticControlActionId, TerminalControlKeyDefinition>>>
+> = {
+	antigravity: {
+		steer_immediately: {
+			id: "steer_immediately",
+			label: "即发",
+			accessibleDescription: "立即发送给 Agent（不等待当前回复结束，Alt+M）",
+			inputSequences: [TERMINAL_ALT_M_SEQUENCE],
+			isDestructive: false,
+			supportsAutoRepeatOnLongPress: false,
+		},
+	},
+};
+
+/**
+ * 解析当前 harness（`agentId`）对某个单一高频语义动作的键位映射。
+ * 无需独立于通用按键（例如 Codex 已由 Enter 直接 steer）或未登记的 harness 返回 `null`。
+ */
+export function resolveHarnessSpecificControlKeyDefinition(
+	agentId: string | null | undefined,
+	actionId: TerminalSemanticControlActionId,
+): TerminalControlKeyDefinition | null {
+	if (!agentId) return null;
+	return HARNESS_SPECIFIC_CONTROL_KEY_DEFINITIONS[agentId]?.[actionId] ?? null;
+}

@@ -141,31 +141,33 @@ function ExpandedTaskCardUnavailableFallback({
 				rowContext.onActivateRow();
 			}}
 		>
-			<CrossProjectTaskSwitcherRowSummaryMetadata
-				entryInProject={entryInProject}
-				currentProjectId={currentProjectId}
-				projectName={rowContext.projectName}
-				nowMs={rowContext.nowMs}
-				sectionId={rowContext.sectionId}
-				promptCacheWarmthEstimate={rowContext.promptCacheWarmthEstimate}
-			/>
-			{/* 块级包一层不改首行几何；单击仍由外层统一处理（这一层不是 <button>，closest("button") 不拦）。 */}
-			<div
-				role="button"
-				tabIndex={0}
-				data-cross-project-task-switcher-full-task-card-unavailable-fallback-open-task-keyboard-entry=""
-				className="rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
-				onKeyDown={(event) => {
-					if (event.key === "Enter" || event.key === " ") {
-						event.preventDefault();
-						rowContext.onActivateRow();
-					}
-				}}
-			>
-				<CrossProjectTaskSwitcherRowAgentAndTitle
-					agentId={entryInProject.entry.agentId}
-					title={entryInProject.entry.title}
+			<div className="min-w-0 [@media(hover:none),(pointer:coarse)]:pr-11">
+				<CrossProjectTaskSwitcherRowSummaryMetadata
+					entryInProject={entryInProject}
+					currentProjectId={currentProjectId}
+					projectName={rowContext.projectName}
+					nowMs={rowContext.nowMs}
+					sectionId={rowContext.sectionId}
+					promptCacheWarmthEstimate={rowContext.promptCacheWarmthEstimate}
 				/>
+				{/* 块级包一层不改首行几何；单击仍由外层统一处理（这一层不是 <button>，closest("button") 不拦）。 */}
+				<div
+					role="button"
+					tabIndex={0}
+					data-cross-project-task-switcher-full-task-card-unavailable-fallback-open-task-keyboard-entry=""
+					className="rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
+					onKeyDown={(event) => {
+						if (event.key === "Enter" || event.key === " ") {
+							event.preventDefault();
+							rowContext.onActivateRow();
+						}
+					}}
+				>
+					<CrossProjectTaskSwitcherRowAgentAndTitle
+						agentId={entryInProject.entry.agentId}
+						title={entryInProject.entry.title}
+					/>
+				</div>
 			</div>
 			<div data-task-card-status-notices="" className="mt-1 flex flex-wrap gap-1 empty:hidden">
 				<CrossProjectTaskSwitcherAgentStartupProgressStatusNotice entryInProject={entryInProject} />

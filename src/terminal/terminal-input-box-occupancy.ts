@@ -417,6 +417,13 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 	// 本次字节到达的时刻。由调用方传入而不是模块自己读时钟：本模块其余部分是纯状态机，
 	// 唯一用到时间的是未闭合粘贴的封账上界，把它留在参数上，判据就能在测试里被直接钉住。
 	nowEpochMs: number,
+	options?: {
+		/**
+		 * 特定 harness 的额外「直接提交并清框」转义序列（例如 Antigravity CLI 的 Alt+M `\u001bm`）。
+		 * 仅在同一次 onData 原子到达时识别（不跨越上一 chunk 结转的孤立 ESC），避免把「先按 Esc 再打字」误判为提交。
+		 */
+		additionalSubmissionEscapeSequences?: readonly string[];
+	},
 ): { submissionCarriageReturnObserved: boolean; externalEditorShortcutObserved?: boolean } {
 	let submissionCarriageReturnObserved = false;
 	let externalEditorShortcutObserved = false;
@@ -461,6 +468,17 @@ export function recordTerminalInputBytesIntoOccupancyTracker(
 				openBracketedPaste(state, nowEpochMs);
 				index += BRACKETED_PASTE_START_MARKER.length;
 				continue;
+			}
+			if (index >= carriedOverUnparsedTextLength && options?.additionalSubmissionEscapeSequences?.length) {
+				const matchedSubmissionSequence = options.additionalSubmissionEscapeSequences.find((sequence) =>
+					text.startsWith(sequence, index),
+				);
+				if (matchedSubmissionSequence) {
+					submissionCarriageReturnObserved = true;
+					resetTerminalInputBoxOccupancyTrackerComposition(state);
+					index += matchedSubmissionSequence.length;
+					continue;
+				}
 			}
 			const escapeSequenceLength = measureEscapeSequenceLength(text, index, index < carriedOverUnparsedTextLength);
 			if (escapeSequenceLength === "incomplete") {

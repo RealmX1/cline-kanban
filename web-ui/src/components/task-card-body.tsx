@@ -1039,116 +1039,120 @@ export const TaskCardBody = memo(function TaskCardBody(
 						sessionSummary={sessionSummary}
 					/>
 				)}
-				{crossProjectTaskSwitcherRowElements?.summaryMetadata ?? (
-					<TaskCardSummaryMetadata
-						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
-						projectName={
-							isCrossProjectTaskSwitcherRowCopy
-								? crossProjectTaskSwitcherRowElements?.projectName
-								: workspacePath?.replace(/\/+$/, "").split("/").pop()
-						}
-						task={card}
-						snapshot={reviewWorkspaceSnapshot}
-						showGitMetadata={!historicalContext && showDirectoryRow}
-						timePills={
-							<>
-								{crossProjectTaskSwitcherRowElements?.promptCacheWarmthPill}
-								{elapsedTimePills}
-								{resourceUsagePill}
-								{pinnedMarkerOrTaskPinboardStageLabel}
-							</>
-						}
-					/>
-				)}
-				<div
-					className={cn(
-						isCompactRowInFocusViewLeftColumn ? "flex items-start gap-1.5" : "flex items-start gap-2 pt-0.5",
-					)}
-					style={isCompactRowInFocusViewLeftColumn ? undefined : { minHeight: 24 }}
-				>
-					{isBacklogBatchStartSelectable ? (
-						<BacklogTaskCardBatchStartSelectionCheckbox
-							taskCardKey={backlogBatchStartSelectionKey ?? ""}
-							taskCardTitle={card.title}
-							className={isCompactRowInFocusViewLeftColumn ? "mt-[3px]" : undefined}
+				<div className={cn(!usesInFlowActionToolbar && "min-w-0 [@media(hover:none),(pointer:coarse)]:pr-11")}>
+					{crossProjectTaskSwitcherRowElements?.summaryMetadata ?? (
+						<TaskCardSummaryMetadata
+							workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
+							projectName={
+								isCrossProjectTaskSwitcherRowCopy
+									? crossProjectTaskSwitcherRowElements?.projectName
+									: workspacePath?.replace(/\/+$/, "").split("/").pop()
+							}
+							task={card}
+							snapshot={reviewWorkspaceSnapshot}
+							showGitMetadata={!historicalContext && showDirectoryRow}
+							timePills={
+								<>
+									{crossProjectTaskSwitcherRowElements?.promptCacheWarmthPill}
+									{elapsedTimePills}
+									{resourceUsagePill}
+									{pinnedMarkerOrTaskPinboardStageLabel}
+								</>
+							}
 						/>
-					) : null}
-					{!isCrossProjectTaskSwitcherRowCopy && statusMarker ? (
-						<div className={cn("inline-flex items-center", isCompactRowInFocusViewLeftColumn && "mt-[3px]")}>
-							{statusMarker}
-						</div>
-					) : null}
-					{agentBadge ? <span className="mt-[3px] inline-flex shrink-0">{agentBadge}</span> : null}
-					<div className={cn("relative min-w-0 flex-1", showTitleEditButton && "group/title")}>
-						{isEditingTitle ? (
-							// 标题语义上仍是单串；改 textarea 只为长标题视觉 wraparound + 随内容自增高
-							// （原生 field-sizing:content，目标运行环境是现代 Chrome）。Enter 仍保存、Esc 仍取消。
-							<textarea
-								data-mobile-focus-view-idle-collapse-suspension=""
-								ref={titleInputRef}
-								value={draftTitle}
-								rows={1}
-								onChange={(event) => setDraftTitle(event.currentTarget.value)}
-								onBlur={submitTitle}
-								onKeyDown={handleTitleKeyDown}
-								onMouseDown={(event) => {
-									event.stopPropagation();
-								}}
-								className="w-full resize-none rounded-md border border-border-focus bg-surface-2 px-2 py-1 text-sm font-medium text-text-primary focus:outline-none [field-sizing:content]"
-							/>
-						) : (
-							<>
-								<p
-									data-task-card-title=""
-									role={isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow ? "button" : undefined}
-									tabIndex={isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow ? 0 : undefined}
-									onKeyDown={
-										isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow
-											? (event) => {
-													if (event.key === "Enter" || event.key === " ") {
-														event.preventDefault();
-														onClick?.(card);
-													}
-												}
-											: undefined
-									}
-									className={cn(
-										"line-clamp-3 m-0 font-medium",
-										isCompactRowInFocusViewLeftColumn ? "text-[13px] leading-snug" : "text-sm",
-										isTrashCard && "line-through text-text-tertiary",
-										isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow &&
-											"rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
-									)}
-								>
-									{displayTitle}
-								</p>
-							</>
+					)}
+					<div
+						className={cn(
+							isCompactRowInFocusViewLeftColumn ? "flex items-start gap-1.5" : "flex items-start gap-2 pt-0.5",
 						)}
-						{showTitleEditButton &&
-						!isCompactRowInFocusViewLeftColumn &&
-						!isMobileDetailHeaderCopy &&
-						!isRelatedTaskPreviewCopy ? (
-							<TaskCardTitleRowHoverActions>
-								<Tooltip side="bottom" content={onOpenTaskEditor ? "Edit task" : "Edit title"}>
-									<Button
-										icon={<Pencil size={12} />}
-										variant="ghost"
-										size="xs"
-										aria-label="Edit task title"
-										onMouseDown={stopEvent}
-										onClick={(event) => {
-											stopEvent(event);
-											if (onOpenTaskEditor) {
-												onOpenTaskEditor(card);
-												return;
-											}
-											setDraftTitle(card.title);
-											setIsEditingTitle(true);
-										}}
-									/>
-								</Tooltip>
-							</TaskCardTitleRowHoverActions>
+						style={isCompactRowInFocusViewLeftColumn ? undefined : { minHeight: 24 }}
+					>
+						{isBacklogBatchStartSelectable ? (
+							<BacklogTaskCardBatchStartSelectionCheckbox
+								taskCardKey={backlogBatchStartSelectionKey ?? ""}
+								taskCardTitle={card.title}
+								className={isCompactRowInFocusViewLeftColumn ? "mt-[3px]" : undefined}
+							/>
 						) : null}
+						{!isCrossProjectTaskSwitcherRowCopy && statusMarker ? (
+							<div className={cn("inline-flex items-center", isCompactRowInFocusViewLeftColumn && "mt-[3px]")}>
+								{statusMarker}
+							</div>
+						) : null}
+						{agentBadge ? <span className="mt-[3px] inline-flex shrink-0">{agentBadge}</span> : null}
+						<div className={cn("relative min-w-0 flex-1", showTitleEditButton && "group/title")}>
+							{isEditingTitle ? (
+								// 标题语义上仍是单串；改 textarea 只为长标题视觉 wraparound + 随内容自增高
+								// （原生 field-sizing:content，目标运行环境是现代 Chrome）。Enter 仍保存、Esc 仍取消。
+								<textarea
+									data-mobile-focus-view-idle-collapse-suspension=""
+									ref={titleInputRef}
+									value={draftTitle}
+									rows={1}
+									onChange={(event) => setDraftTitle(event.currentTarget.value)}
+									onBlur={submitTitle}
+									onKeyDown={handleTitleKeyDown}
+									onMouseDown={(event) => {
+										event.stopPropagation();
+									}}
+									className="w-full resize-none rounded-md border border-border-focus bg-surface-2 px-2 py-1 text-sm font-medium text-text-primary focus:outline-none [field-sizing:content]"
+								/>
+							) : (
+								<>
+									<p
+										data-task-card-title=""
+										role={
+											isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow ? "button" : undefined
+										}
+										tabIndex={isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow ? 0 : undefined}
+										onKeyDown={
+											isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow
+												? (event) => {
+														if (event.key === "Enter" || event.key === " ") {
+															event.preventDefault();
+															onClick?.(card);
+														}
+													}
+												: undefined
+										}
+										className={cn(
+											"line-clamp-3 m-0 font-medium",
+											isCompactRowInFocusViewLeftColumn ? "text-[13px] leading-snug" : "text-sm",
+											isTrashCard && "line-through text-text-tertiary",
+											isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow &&
+												"rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
+										)}
+									>
+										{displayTitle}
+									</p>
+								</>
+							)}
+							{showTitleEditButton &&
+							!isCompactRowInFocusViewLeftColumn &&
+							!isMobileDetailHeaderCopy &&
+							!isRelatedTaskPreviewCopy ? (
+								<TaskCardTitleRowHoverActions>
+									<Tooltip side="bottom" content={onOpenTaskEditor ? "Edit task" : "Edit title"}>
+										<Button
+											icon={<Pencil size={12} />}
+											variant="ghost"
+											size="xs"
+											aria-label="Edit task title"
+											onMouseDown={stopEvent}
+											onClick={(event) => {
+												stopEvent(event);
+												if (onOpenTaskEditor) {
+													onOpenTaskEditor(card);
+													return;
+												}
+												setDraftTitle(card.title);
+												setIsEditingTitle(true);
+											}}
+										/>
+									</Tooltip>
+								</TaskCardTitleRowHoverActions>
+							) : null}
+						</div>
 					</div>
 				</div>
 				<TaskCardActionToolbar

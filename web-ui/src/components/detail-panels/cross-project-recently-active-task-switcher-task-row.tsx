@@ -230,7 +230,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 					aria-hidden={isHoverExpandedCardVisible || undefined}
 					{...{ inert: isHoverExpandedCardVisible ? "" : undefined }}
 					className={cn(
-						"group group/card relative flex min-w-0 rounded-md hover:bg-surface-3",
+						"group group/card relative flex min-w-0 rounded-md hover:bg-surface-3 [@media(hover:none),(pointer:coarse)]:min-h-11",
 						isOwnedByAnotherKanbanInstance
 							? TASK_CARD_SURFACE_TONE_CLASS_NAMES_ON_ANOTHER_KANBAN_INSTANCE.compactRow
 							: "bg-surface-2/35 ring-1 ring-inset ring-border-bright/65",
@@ -267,7 +267,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								className="absolute left-1.5 top-1 z-[1] mt-0"
 							/>
 						) : null}
-						<div className="pointer-events-none relative">
+						<div className="pointer-events-none relative [@media(hover:none),(pointer:coarse)]:pr-11">
 							<CrossProjectTaskSwitcherRowSummaryMetadata
 								entryInProject={entryInProject}
 								currentProjectId={currentProjectId}
@@ -276,8 +276,6 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								sectionId={sectionId}
 								promptCacheWarmthEstimate={promptCacheWarmthEstimate}
 							/>
-						</div>
-						<div className="pointer-events-none relative">
 							<CrossProjectTaskSwitcherRowAgentAndTitle agentId={entry.agentId} title={entry.title} />
 						</div>
 						<div
@@ -346,6 +344,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 						sourceCardAnchorElementRef={compactRowPlaceholderRef}
 						isCompactTaskRow
 						actionToolbarRightInsetPx={4}
+						hidden={isHoverExpandedCardVisible}
 					>
 						{focusedTaskSourcePositionReturnAction}
 						{isCopyOfMainRow && onEditTaskPinboardPinReason ? (
