@@ -19,15 +19,35 @@ export const backlogTaskStartReadinessFingerprint = (value: unknown) =>
 			),
 		)
 		.digest("hex");
-export function fingerprintBacklogTaskStartReadinessInput(card: RuntimeBoardCard) {
+function stripNonExecutionMetadataFromBoardCard(card: RuntimeBoardCard) {
 	const {
 		backlogTaskStartReadinessReview: _review,
 		backlogTaskStartReadinessExecutionRevision: _revision,
 		// 搁置变更由启动授权和移列门禁核验。
 		taskShelvingState: _shelving,
+		// 仅用于并发命名保护、展示排序、置顶、便签、评论与外部工作流引用的元数据，不参与启动执行输入。
+		taskNameVersion: _taskNameVersion,
+		taskDescriptionLastUpdatedAt: _taskDescriptionLastUpdatedAt,
+		taskCommentEntries: _taskCommentEntries,
+		externalWorkflowRunBinding: _externalWorkflowRunBinding,
+		pinnedToTaskPinboardAt: _pinnedAt,
+		taskPinboardPinReason: _pinReason,
+		taskStickerEntries: _stickers,
+		taskStickerDeletedEntryIds: _deletedStickers,
 		updatedAt: _updatedAt,
 		...input
 	} = card;
+	return input;
+}
+
+export function fingerprintBacklogTaskStartReadinessInput(card: RuntimeBoardCard) {
+	return backlogTaskStartReadinessFingerprint(stripNonExecutionMetadataFromBoardCard(card));
+}
+
+// 新建/近期无条件直接启动路径：标题允许在准备期间被自动命名回填或微调，不因此作废已授权的直接启动；
+// 其余所有实质字段（含 prompt、taskDescription、开启条件、agent、权限与选型来源、工作树配置等）继续严格参与指纹校验。
+export function fingerprintBacklogTaskUnconditionedDirectStartInput(card: RuntimeBoardCard) {
+	const { title: _title, ...input } = stripNonExecutionMetadataFromBoardCard(card);
 	return backlogTaskStartReadinessFingerprint(input);
 }
 const gitRead = (repositoryPath: string, args: string[]) =>

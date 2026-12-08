@@ -109,11 +109,11 @@ function SideSessionCreationWorkbenchForm({
 	if (
 		liveTarget?.workspaceId === boundTarget.workspaceId &&
 		liveTarget.task.id === boundTarget.task.id &&
-		liveTarget.task.createdAt === boundTarget.task.createdAt &&
-		liveTarget.mainSessionSummary.taskId === boundTarget.mainSessionSummary.taskId
+		liveTarget.task.createdAt === boundTarget.task.createdAt
 	)
 		latestBoundTarget.current = {
 			...boundTarget,
+			agentId: liveTarget.agentId,
 			mainSessionSummary: liveTarget.mainSessionSummary,
 			taskSessions: liveTarget.taskSessions,
 		};
@@ -167,7 +167,13 @@ function SideSessionCreationWorkbenchForm({
 	latestDraft.current = draft;
 	const request = draft.request;
 	const defaultAgentId = role === "by_the_way" && !isByTheWayCreationAgent(target.agentId) ? "codex" : target.agentId;
-	const agentId = request.agentId ?? target.agentId;
+	const agentId = draft.agentIdExplicitlySelected === false ? defaultAgentId : (request.agentId ?? defaultAgentId);
+	const effectiveTerminalAgentModelOverrideSettings =
+		request.terminalAgentModelOverrideSettings?.agentId === agentId
+			? request.terminalAgentModelOverrideSettings
+			: undefined;
+	const effectiveRequestedAgentSessionTransport =
+		agentId === "omp" ? request.requestedAgentSessionTransport : undefined;
 	const forkSelection = resolveTaskConversationSessionMainContextForkSelection({
 		workspaceTaskId: target.task.id,
 		launchAgentId: agentId,
@@ -177,6 +183,9 @@ function SideSessionCreationWorkbenchForm({
 		existingTaskConversationSessionSummaries: Object.values(target.taskSessions),
 	});
 	const contextSource = forkSelection.forkRejectionReason ? "fresh" : request.contextSource;
+	const effectiveContextSource = contextSource === "fresh" ? "fresh" : "current_main";
+	const effectiveContextSourceTaskConversationSessionId =
+		effectiveContextSource === "current_main" ? target.mainSessionSummary.taskId : undefined;
 	const agents = target.agents?.filter((agent) => role !== "by_the_way" || isByTheWayCreationAgent(agent.id));
 	const installed = agents?.find((agent) => agent.id === agentId)?.installed !== false;
 	const canUseAgent =
@@ -230,7 +239,11 @@ function SideSessionCreationWorkbenchForm({
 			const geometry = resolveAgentTerminalGeometryForTaskSessionSpawn(target.task.id);
 			const frozen = frozenDraft.pendingSubmission ?? {
 				...frozenDraft.request,
-				contextSource,
+				agentId,
+				terminalAgentModelOverrideSettings: effectiveTerminalAgentModelOverrideSettings,
+				requestedAgentSessionTransport: effectiveRequestedAgentSessionTransport,
+				contextSource: effectiveContextSource,
+				contextSourceTaskConversationSessionId: effectiveContextSourceTaskConversationSessionId,
 				cols: geometry.cols,
 				rows: geometry.rows,
 			};
@@ -243,7 +256,11 @@ function SideSessionCreationWorkbenchForm({
 			// 尚未启动或启动结果未知则保留原提交，不能当成成功关掉窗口。
 			if (creation?.status === "failed" || creation?.status === "execution_prohibited") {
 				const replacement = createSideSessionCreationDraft(target, frozen.sessionRole, frozen.startInPlanMode);
-				persist({ ...replacement, request: { ...frozenDraft.request, idempotencyKey: replacement.draftId } });
+				persist({
+					...replacement,
+					agentIdExplicitlySelected: frozenDraft.agentIdExplicitlySelected,
+					request: { ...frozenDraft.request, idempotencyKey: replacement.draftId },
+				});
 			}
 			if (!creation || creation.status !== "started")
 				throw new Error(result.error ?? creation?.notice ?? "创建未完成，原输入和提交身份已保留。");
@@ -404,14 +421,27 @@ function SideSessionCreationWorkbenchForm({
 							defaultAgentId={defaultAgentId}
 							agents={agents}
 							selectableAgentIds={role === "by_the_way" ? BY_THE_WAY_CREATION_AGENT_IDS : undefined}
-							onAgentIdChange={(nextAgentId) =>
-								update({
-									agentId: nextAgentId ?? defaultAgentId,
-									terminalAgentModelOverrideSettings: undefined,
-									requestedAgentSessionTransport: undefined,
-								})
-							}
-							terminalAgentModelOverrideSettings={request.terminalAgentModelOverrideSettings}
+							onAgentIdChange={(nextAgentId) => {
+								if (isSubmitting || latestDraft.current.pendingSubmission) return;
+								try {
+									previewGeneration.current += 1;
+									persist({
+										...latestDraft.current,
+										agentIdExplicitlySelected: nextAgentId !== undefined,
+										request: {
+											...latestDraft.current.request,
+											agentId: nextAgentId ?? defaultAgentId,
+											terminalAgentModelOverrideSettings: undefined,
+											requestedAgentSessionTransport: undefined,
+										},
+									});
+									setError(null);
+									setPreview(null);
+								} catch (cause) {
+									setError(String(cause));
+								}
+							}}
+							terminalAgentModelOverrideSettings={effectiveTerminalAgentModelOverrideSettings}
 							onTerminalAgentModelOverrideSettingsChange={(terminalAgentModelOverrideSettings) =>
 								update({ terminalAgentModelOverrideSettings })
 							}
@@ -436,8 +466,13 @@ function SideSessionCreationWorkbenchForm({
 									content: (
 										<CreationWorkbenchContextControl
 											sideSessionContext={{
-												value: contextSource === "fresh" ? "fresh" : "current_main",
-												onChange: (value) => update({ contextSource: value }),
+												value: effectiveContextSource,
+												onChange: (value) =>
+													update({
+														contextSource: value,
+														contextSourceTaskConversationSessionId:
+															value === "current_main" ? target.mainSessionSummary.taskId : undefined,
+													}),
 												forkRejectionReason: forkSelection.forkRejectionReason,
 											}}
 										/>
@@ -497,7 +532,14 @@ function SideSessionCreationWorkbenchForm({
 						disabled={isSubmitting}
 						onClick={() => {
 							const generation = ++previewGeneration.current;
-							void previewTaskConversationSessionCreation(target.workspaceId, { ...request, contextSource })
+							void previewTaskConversationSessionCreation(target.workspaceId, {
+								...request,
+								agentId,
+								terminalAgentModelOverrideSettings: effectiveTerminalAgentModelOverrideSettings,
+								requestedAgentSessionTransport: effectiveRequestedAgentSessionTransport,
+								contextSource: effectiveContextSource,
+								contextSourceTaskConversationSessionId: effectiveContextSourceTaskConversationSessionId,
+							})
 								.then((result) => {
 									if (mounted.current && previewGeneration.current === generation) {
 										setPreview(result.resolvedSettings);

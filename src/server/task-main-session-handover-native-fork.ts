@@ -24,6 +24,7 @@ const transcriptForkReceiptSchema = z.object({
 	frozenTranscriptSha256: z.string(),
 	sourceLastMessageId: z.string().optional(),
 	frozenOmpArtifactFilesSha256: z.record(z.string(), z.string()).optional(),
+	startInPlanMode: z.boolean().optional(),
 	attempts: z.array(
 		z.object({
 			startedAt: z.number(),
@@ -43,6 +44,7 @@ interface TranscriptForkInput {
 	receiptFilePath: string;
 	frozenReceiptFilePath?: string;
 	sourceTranscriptSnapshotPath?: string;
+	startInPlanMode?: boolean;
 }
 export interface TaskMainSessionHandoverTranscriptNativeForkPort {
 	createIndependentFork(
@@ -148,7 +150,7 @@ export default function registerHandoverNativePreparation(api) {
   try {
    const manager = context.sessionManager;
    if (manager.getSessionId() === ${JSON.stringify(input.sourceNativeSessionId)}) throw new Error("原生 fork 没有独立身份");
-   manager.appendModeChange("plan"); await manager.flush();
+   manager.appendModeChange(${JSON.stringify(input.startInPlanMode === false ? "none" : "plan")}); await manager.flush();
    const path = ${JSON.stringify(input.childIdentityReceiptFilePath)};
    const handle = await open(path + ".writing", "w", 0o600);
    try { await handle.writeFile(JSON.stringify({ nativeSessionId: manager.getSessionId(), transcriptPath: manager.getSessionFile() })); await handle.sync(); } finally { await handle.close(); }
@@ -189,7 +191,11 @@ export async function prepareTaskMainSessionHandoverTranscriptNativeFork(
 				const frozen = transcriptForkReceiptSchema.parse(
 					JSON.parse(await readFile(input.frozenReceiptFilePath, "utf8")),
 				);
-				receipt = { ...frozen, attempts: [] };
+				receipt = {
+					...frozen,
+					startInPlanMode: input.startInPlanMode ?? frozen.startInPlanMode,
+					attempts: [],
+				};
 			} else {
 				const text = await readFile(input.sourceTranscriptSnapshotPath ?? input.sourceTranscriptPath, "utf8");
 				const records = readRecords(text);
@@ -236,6 +242,7 @@ export async function prepareTaskMainSessionHandoverTranscriptNativeFork(
 					sourceLastMessageId: records.filter((record) => typeof record.uuid === "string").at(-1)?.uuid as
 						| string
 						| undefined,
+					startInPlanMode: input.startInPlanMode,
 					attempts: [],
 				};
 			}

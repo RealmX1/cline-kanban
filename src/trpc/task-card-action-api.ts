@@ -48,6 +48,7 @@ import {
 	isCurrentCodexNativeAgentTurnExecutionObservation,
 } from "../core/codex-native-agent-turn-execution-observation";
 import type { WebUiBoardMutationInitiator } from "../core/kanban-web-ui-page-load-request-origin-nonce";
+import { resolveTaskCardMainSessionNativeConversationDivergence } from "../core/peer-task-claim-contract";
 import { POST_DEPLOY_VERIFICATION_DONE_ENTRY_REQUIRES_UNCHECKED_ITEM_CLOSURE_REASONS_ERROR_MESSAGE_PREFIX } from "../core/post-deploy-verification-done-entry-closure-contract";
 import { createPriorAgentConversationResumption } from "../core/prior-agent-conversation-resumption";
 import { isTaskCardMainSessionNeverSuccessfullyLaunched, resolveSessionFacets } from "../core/session-activity";
@@ -72,6 +73,7 @@ import {
 	taskClosureRequestSchema,
 } from "../core/task-closure-contract";
 import { validateExternalWorkflowRunBindingUpdate } from "../core/task-external-workflow-run-binding";
+import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import {
 	resolveMainTaskConversationSessionId,
 	resolveMainTaskConversationSessionSummaryForTaskId,
@@ -355,11 +357,18 @@ function assertTaskCardIncarnationMatchesExpected(
 	expectedCreatedAt: number | undefined,
 ): void {
 	if (expectedCreatedAt !== undefined && taskCard.createdAt !== expectedCreatedAt) {
-		throw new TRPCError({
-			code: "CONFLICT",
-			message: "这张任务卡已被删除并重建；原关联引用不能操作新的同 ID 任务，请刷新后重试。",
-		});
+		throw new TaskIncarnationIdentityConflictError(
+			"这张任务卡已被删除并重建；原关联引用不能操作新的同 ID 任务，请刷新后重试。",
+		);
 	}
+}
+
+function clearUnspawnedBacklogStartLaunchEvidence(operation: BacklogTaskStartReadinessOperation): void {
+	operation.agentProcessLaunchMayHaveBegunAtEpochMs = null;
+	operation.agentProcessLaunchConfirmedAtEpochMs = undefined;
+	operation.launchingSessionSnapshot = null;
+	operation.initialPromptSha256 = null;
+	operation.handedInitialPromptSha256 = null;
 }
 
 function findTaskCardWithBoardColumnOrThrowNotFound(
@@ -1869,7 +1878,7 @@ export function createTaskCardActionApi(
 									);
 									assertBacklogTaskStartNotStoppedAtLaunchBoundary(readinessOperation);
 								} catch (error) {
-									readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs = null;
+									clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
 									try {
 										const afterGateFailure = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
 											workspaceScope,
@@ -1894,8 +1903,7 @@ export function createTaskCardActionApi(
 				);
 				if (!started.ok) {
 					if (readinessOperation && started.agentProcessConfirmedNotSpawned) {
-						readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs = null;
-						readinessOperation.launchingSessionSnapshot = null;
+						clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
 					}
 					return await buildResponse({
 						agentSessionStartOutcome: "agent_session_start_failed",
@@ -1973,6 +1981,12 @@ export function createTaskCardActionApi(
 				};
 				if (liveMainSessionSummary && resolveSessionFacets(liveMainSessionSummary).liveness === "live")
 					return await respond("agent_session_already_running", null, { resumed: liveMainSessionSummary });
+				const mainSessionDivergence = resolveTaskCardMainSessionNativeConversationDivergence(found.taskCard);
+				if (mainSessionDivergence)
+					return await respond(
+						"agent_session_resume_failed",
+						`任务 ${input.taskId} 的主会话原生对话（${mainSessionDivergence.agentId}:${mainSessionDivergence.nativeSessionId}）与本机同 UUID 副本存在真实分叉，已保留现场并禁止自动续接：${mainSessionDivergence.summaryMessage}`,
+					);
 				if (isTaskCardMainSessionNeverSuccessfullyLaunched(found.taskCard, mainSessionSummary))
 					return await respond(
 						"no_prior_agent_conversation_to_resume",

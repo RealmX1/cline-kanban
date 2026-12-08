@@ -15,6 +15,12 @@ const sha256Schema = z.string().regex(/^[0-9a-f]{64}$/u);
 
 export const MAXIMUM_PEER_TASK_RELEASE_BATCH_SIZE = 200;
 export const MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES = 2 * 1024 * 1024;
+export const PEER_TASK_RELEASE_BINARY_MATERIAL_STREAM_PATH_PREFIX = "/api/peer-task-release/material/";
+
+export const peerTaskPortableArchiveCompressionEncodingSchema = z.enum(["identity", "gzip", "zstd"]);
+export type PeerTaskPortableArchiveCompressionEncoding = z.infer<
+	typeof peerTaskPortableArchiveCompressionEncodingSchema
+>;
 
 // ── 预检 ─────────────────────────────────────────────────────────────────────
 
@@ -124,6 +130,12 @@ export const peerTaskReleasePreviewResponseSchema = z.object({
 	cardOnlyTransferSupported: z.boolean().optional(),
 	// 所属实例支持按批共享 bundle（旧版不带）：认领方据此决定请求条目里能不能带 batchId。
 	batchedReleaseSupported: z.boolean().optional(),
+	// 所属实例支持通过二进制 HTTP Range 流读取材料（旧版不带；不带时回退 readMaterialBlob）。
+	binaryMaterialStreamSupported: z.boolean().optional(),
+	// 所属实例支持 v2 单遍压缩文件集归档与同原生 UUID 自然键去重（旧版不带）。
+	compressedPortableArchiveSupported: z.boolean().optional(),
+	// 所属实例支持随迁 Claude ~/.claude/plans/ 与 Canonical Plan Store 快照（旧版不带）。
+	claudePlansSideStoreSupported: z.boolean().optional(),
 	// 来源上的 agent CLI 版本（读不到为 null；旧版本不带）。
 	sourceNativeAgentCliVersions: z.object({ codex: z.string().nullable() }).optional(),
 });
@@ -161,6 +173,8 @@ export const peerTaskReleaseMaterialBlobSchema = z.object({
 	kind: peerTaskReleaseMaterialBlobKindSchema,
 	// 同一 kind 下的区分（例如会话 ID）。
 	label: z.string().max(200).optional(),
+	// 多条看板会话指向同一 (agentId, nativeSessionId) 原生对话时，单一归档 blob 服务的全部会话 ID（仅在认领方声明支持时携带）。
+	sharedLabels: z.array(z.string().max(200)).min(2).max(200).optional(),
 });
 export type PeerTaskReleaseMaterialBlob = z.infer<typeof peerTaskReleaseMaterialBlobSchema>;
 
@@ -226,6 +240,14 @@ export const peerTaskReleaseRequestItemSchema = z
 		// 同一批认领（一次发起的多张卡）：所属实例冻结时为整批打一个共享的 bundle，共享历史只传一次。
 		// 只在所属实例预检声明 batchedReleaseSupported 时才带（请求是 strict 的）。
 		batchId: z.string().uuid().optional(),
+		// 认领方接受的 v2 可移植文件集压缩编码列表；只在所属实例预检声明 compressedPortableArchiveSupported 时才带。
+		acceptedPortableArchiveEncodings: z
+			.array(peerTaskPortableArchiveCompressionEncodingSchema)
+			.min(1)
+			.max(4)
+			.optional(),
+		// 认领方支持按 (agentId, nativeSessionId) 共享单份原生会话归档；只在所属实例预检声明 compressedPortableArchiveSupported 时才带。
+		sharedNativeConversationArchiveSupported: z.boolean().optional(),
 	})
 	.strict();
 export type PeerTaskReleaseRequestItem = z.infer<typeof peerTaskReleaseRequestItemSchema>;

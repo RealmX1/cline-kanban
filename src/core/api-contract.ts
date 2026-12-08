@@ -99,16 +99,30 @@ export * from "./permanently-deleted-task-history-contract.js";
 // （原因见该文件顶部），这里原样转出，调用方照旧从 api-contract 取。
 export * from "./post-deploy-verification-done-entry-closure-contract.js";
 export type {
+	NormalizedTaskMainSessionHandoverMaterialSelection,
 	TaskMainSessionHandoverAgentId,
 	TaskMainSessionHandoverMaterial,
+	TaskMainSessionHandoverMaterialSelection,
 	TaskMainSessionHandoverPrepareResponse,
+	TaskMainSessionHandoverPromptMode,
 	TaskMainSessionHandoverRecord,
 	TaskMainSessionHandoverRecoverWithNewAgentSessionRequest,
 	TaskMainSessionHandoverRecoverWithNewCodexSessionRequest,
 	TaskMainSessionHandoverRequest,
 	TaskMainSessionHandoverStatusResponse,
 } from "./task-main-session-handover-contract";
-export { taskMainSessionHandoverRecordSchema } from "./task-main-session-handover-contract";
+export {
+	buildDefaultTaskMainSessionHandoverReportPromptBody,
+	DEFAULT_TASK_MAIN_SESSION_HANDOVER_MATERIAL_SELECTION,
+	HANDOVER_MATERIAL_FILE_PATH_PLACEHOLDER,
+	isTaskMainSessionHandoverCleanSwitchWithoutPrompt,
+	isTaskMainSessionHandoverMaterialSelectionDefault,
+	normalizeTaskMainSessionHandoverCustomReportPromptBody,
+	normalizeTaskMainSessionHandoverMaterialSelection,
+	taskMainSessionHandoverMaterialSelectionSchema,
+	taskMainSessionHandoverPromptModeSchema,
+	taskMainSessionHandoverRecordSchema,
+} from "./task-main-session-handover-contract";
 export * from "./task-rvf-history-contract.js";
 export * from "./task-sticker-entry-contract.js";
 
@@ -5051,6 +5065,7 @@ export const runtimeTaskSessionStartResponseSchema = z.object({
 	summary: runtimeTaskSessionSummarySchema.nullable(),
 	error: z.string().optional(),
 	agentProcessConfirmedNotSpawned: z.boolean().optional(),
+	nonRetryableLaunchPreparationFailure: z.boolean().optional(),
 	taskSessionStartRejectionReason: runtimeTaskSessionStartRejectionReasonSchema.optional(),
 });
 export type RuntimeTaskSessionStartResponse = z.infer<typeof runtimeTaskSessionStartResponseSchema>;

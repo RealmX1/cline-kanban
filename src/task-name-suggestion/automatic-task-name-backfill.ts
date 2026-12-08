@@ -4,7 +4,7 @@ import { join } from "node:path";
 import pLimit from "p-limit";
 import { z } from "zod";
 import type { RuntimeBoardCard } from "../core/api-contract";
-import { updateTask } from "../core/task-board-mutations";
+import { applyAutomaticTaskNameBackfillTitle } from "../core/task-board-mutations";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
@@ -124,7 +124,8 @@ async function reconcileBackfill(
 					(card.taskNameVersion ?? 0) !== record.nameVersion
 				)
 					return { board: state.board, value: false, save: false };
-				const updated = updateTask(state.board, card.id, { ...card, title: record.suggestedName });
+				const updated = applyAutomaticTaskNameBackfillTitle(state.board, card.id, record.suggestedName ?? "");
+				if (!updated.updated) return { board: state.board, value: false, save: false };
 				return { board: updated.board, value: true };
 			},
 		);

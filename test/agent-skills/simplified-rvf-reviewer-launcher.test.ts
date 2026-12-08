@@ -39,7 +39,7 @@ const args = process.argv.slice(2);
 const controlDirectory = process.env.RVF_STUB_CONTROL_DIRECTORY;
 const scenarioPath = join(controlDirectory, name + ".scenario");
 const scenario = existsSync(scenarioPath) ? readFileSync(scenarioPath, "utf8").trim() : "ok";
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(KANBAN|CLINE_KANBAN|CLAUDE|CODEX|CURSOR)/.test(key)));
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(KANBAN|CLINE_KANBAN|CLAUDE|CODEX|CURSOR|ANTIGRAVITY)/.test(key)));
 appendFileSync(join(controlDirectory, name + ".calls.jsonl"), JSON.stringify({ args, cwd: process.cwd(), env }) + "\\n");
 const valueAfter = (flag) => { const index = args.indexOf(flag); return index >= 0 ? args[index + 1] : null; };
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
