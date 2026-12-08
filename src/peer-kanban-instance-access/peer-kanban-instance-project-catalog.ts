@@ -2,13 +2,16 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { type RuntimeProjectSummary, runtimeProjectSummarySchema } from "../core/api-contract";
+import type { PeerKanbanInstanceIngressEndpointEntry } from "../core/peer-kanban-instance-access-contract";
 import type { PeerKanbanInstanceProjectCatalog } from "../core/peer-kanban-instance-project-catalog-contract";
 import { buildPeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import { qualifyBareWorkspaceIdsFromOwningKanbanInstance } from "../core/peer-kanban-instance-workspace-id-json-rewriting";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
+	buildOutboundEndpointFromPairedPeerRecord,
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
+	summarizePairedPeerRecord,
 } from "./paired-peer-kanban-instance-store";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "./peer-kanban-instance-access-json-document-store";
 import {
@@ -20,6 +23,7 @@ import {
 	createPeerKanbanInstanceIngressTrpcClient,
 	PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS,
 } from "./peer-kanban-instance-ingress-outbound-client";
+import { resolvePeerKanbanInstanceTransportSecurityMode } from "./peer-kanban-instance-ingress-tls-transport";
 
 // 聚合方的对端项目目录：向每个已配对实例读取项目列表，把项目 ID 换成带实例限定的 ID。
 // 每次成功读取都落盘一份快照；对端离线或拒绝访问时返回快照并标明上次读取时间——一台机器离线不影响其他实例，
@@ -129,22 +133,34 @@ export async function persistPeerKanbanInstanceProjectCatalogSnapshot(input: {
 
 export async function readPeerKanbanInstanceProjectCatalog(
 	record: PairedPeerKanbanInstanceRecordWithAccessToken,
-	options: { requestTimeoutMs?: number; shouldPersistSnapshot?: () => boolean } = {},
+	options: {
+		requestTimeoutMs?: number;
+		shouldPersistSnapshot?: () => boolean;
+		shouldObserveAccessTokenRejection?: () => boolean;
+		explicitEndpoint?: PeerKanbanInstanceIngressEndpointEntry;
+	} = {},
 ): Promise<PeerKanbanInstanceProjectCatalog> {
-	const { accessToken: _accessToken, ...peer } = record;
+	const peer = summarizePairedPeerRecord(record);
+	const baseOutboundEndpoint = buildOutboundEndpointFromPairedPeerRecord(record, options.explicitEndpoint);
+	const shouldObserveRejection = options.shouldObserveAccessTokenRejection ?? options.shouldPersistSnapshot;
+	const outboundEndpoint = shouldObserveRejection
+		? { ...baseOutboundEndpoint, shouldObserveAccessTokenRejection: shouldObserveRejection }
+		: baseOutboundEndpoint;
 	const requestTimeoutMs = options.requestTimeoutMs ?? PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS;
 	const removalGenerationAtRequestStart =
 		catalogSnapshotRemovalGenerationByPeerId.get(record.persistentKanbanInstanceId) ?? 0;
+	const startedAt = Date.now();
 	// 与目录同时握手一次，拿所属实例此刻给的档位、「接收新任务」开关与协议号（界面据此决定能不能在它的项目里建卡）。
 	// 握手在所属实例那边不写盘（绑定关系不变时）；握手失败不影响目录本身。
-	const handshake = performPeerKanbanInstanceIngressHandshakeAsAccessor(record, { requestTimeoutMs }).catch(
+	const handshake = performPeerKanbanInstanceIngressHandshakeAsAccessor(outboundEndpoint, { requestTimeoutMs }).catch(
 		() => null,
 	);
 	try {
-		const response = await createPeerKanbanInstanceIngressTrpcClient(record, {
+		const response = await createPeerKanbanInstanceIngressTrpcClient(outboundEndpoint, {
 			requestTimeoutMs,
 		}).projects.list.query();
 		const handshakeResponse = await handshake;
+		const roundTripLatencyMs = Math.max(0, Date.now() - startedAt);
 		const projects = qualifyProjectSummariesFromOwningKanbanInstance(
 			response.projects,
 			record.persistentKanbanInstanceId,
@@ -163,7 +179,16 @@ export async function readPeerKanbanInstanceProjectCatalog(
 		}
 		return {
 			peer,
-			reachability: { status: "reachable" },
+			reachability: {
+				status: "reachable",
+				activeEndpointId: outboundEndpoint.endpointId,
+				activeBaseUrl: outboundEndpoint.ingressBaseUrl,
+				roundTripLatencyMs,
+				transportSecurityMode: resolvePeerKanbanInstanceTransportSecurityMode(
+					outboundEndpoint.ingressBaseUrl,
+					outboundEndpoint.tlsCertificateSha256Fingerprint,
+				),
+			},
 			lastSuccessfulReadAtEpochMs: capturedAtEpochMs,
 			projectsAreFromLastSuccessfulRead: false,
 			owningInstanceAdvertisedAccess: handshakeResponse
@@ -179,11 +204,19 @@ export async function readPeerKanbanInstanceProjectCatalog(
 		};
 	} catch (error) {
 		await handshake;
-		const failure = classifyPeerKanbanInstanceIngressRequestFailure(error);
+		const failure = classifyPeerKanbanInstanceIngressRequestFailure(error, {
+			ingressBaseUrl: outboundEndpoint.ingressBaseUrl,
+		});
 		const snapshot = await readCatalogSnapshot(record.persistentKanbanInstanceId);
 		return {
 			peer,
-			reachability: { status: failure.kind, message: failure.message },
+			reachability: {
+				status: failure.kind,
+				failureReasonCode: failure.reasonCode,
+				testedEndpointId: outboundEndpoint.endpointId,
+				testedBaseUrl: outboundEndpoint.ingressBaseUrl,
+				message: failure.message,
+			},
 			lastSuccessfulReadAtEpochMs: snapshot?.capturedAtEpochMs ?? null,
 			projectsAreFromLastSuccessfulRead: snapshot !== null,
 			owningInstanceAdvertisedAccess: null,

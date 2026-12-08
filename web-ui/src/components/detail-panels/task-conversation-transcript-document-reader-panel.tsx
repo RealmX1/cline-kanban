@@ -1,70 +1,171 @@
-import { ArrowDownToLine, ChevronDown, ChevronRight, RotateCcw, Search } from "lucide-react";
-import { type MutableRefObject, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AgentConversationChatMessageItem } from "@/components/detail-panels/agent-conversation-chat-message-item";
-import { AgentConversationMarkdownContent } from "@/components/detail-panels/agent-conversation-markdown-content";
+import { buildAgentConversationTimelineNodes } from "@runtime-agent-conversation-timeline-grouping";
+import { ArrowDownToLine, CloudOff, Download, RotateCcw, Search, X } from "lucide-react";
+import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { formatCompactByteLength } from "@/components/detail-panels/agent-conversation-chat-message-item";
+import { AgentConversationTimeline } from "@/components/detail-panels/agent-conversation-timeline";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
 import { NativeSelect } from "@/components/ui/native-select";
+import { Spinner } from "@/components/ui/spinner";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useSharedMobileFocusViewCollapsibleControls } from "@/hooks/use-mobile-focus-view-collapsible-controls";
 import { useTaskConversationHistory } from "@/hooks/use-task-conversation-history";
+import {
+	buildTaskConversationHistoryClientCacheKey,
+	getTaskConversationHistoryClientCacheEntry,
+	updateTaskConversationHistoryClientCacheUiState,
+} from "@/runtime/task-conversation-history-client-cache";
+import type { RuntimeTaskConversationHistoryBodyLocator } from "@/runtime/types";
 import { useTaskConversationTranscriptDocumentVisibilityPreference } from "@/runtime/use-user-interface-preferences-shared-across-browser-origins";
+
+function formatShortTimestamp(epochMs: number | null): string {
+	if (!epochMs) return "";
+	const date = new Date(epochMs);
+	const hours = String(date.getHours()).padStart(2, "0");
+	const minutes = String(date.getMinutes()).padStart(2, "0");
+	return `${hours}:${minutes}`;
+}
 
 export function TaskConversationTranscriptDocumentReaderPanel({
 	workspaceId,
 	workspaceTaskId,
 	taskConversationSessionId,
+	taskIncarnationCreatedAtEpochMs,
 	nativeTranscriptBindingKey,
 	isVisible = true,
 	scrollContainerRef,
+	offlineOnly = false,
+	offlineBannerTitle,
+	onBackToOfflineBoard,
+	onRetryOnlineConnection,
 }: {
 	workspaceId: string | null;
 	workspaceTaskId: string;
 	taskConversationSessionId: string;
+	taskIncarnationCreatedAtEpochMs?: number | null;
 	nativeTranscriptBindingKey?: string;
 	isVisible?: boolean;
 	scrollContainerRef?: MutableRefObject<HTMLElement | null>;
+	offlineOnly?: boolean;
+	offlineBannerTitle?: string;
+	onBackToOfflineBoard?: () => void;
+	onRetryOnlineConnection?: () => void;
 }) {
+	const cacheKey = workspaceId
+		? buildTaskConversationHistoryClientCacheKey(
+				workspaceId,
+				workspaceTaskId,
+				taskConversationSessionId,
+				taskIncarnationCreatedAtEpochMs ?? null,
+			)
+		: null;
+	const initialCacheEntry = cacheKey ? getTaskConversationHistoryClientCacheEntry(cacheKey) : null;
+
 	const history = useTaskConversationHistory({
 		workspaceId,
 		workspaceTaskId,
 		taskConversationSessionId,
+		taskIncarnationCreatedAtEpochMs,
 		nativeTranscriptBindingKey,
 		transcriptReadConsistency: "stable_snapshot",
+		detailLevel: "skeleton",
+		primaryMessageLimit: 20,
+		offlineOnly,
 	});
+
 	const [visibility, setVisibility] = useTaskConversationTranscriptDocumentVisibilityPreference();
 	const [searchQuery, setSearchQuery] = useState("");
-	const [expandedMessageIds, setExpandedMessageIds] = useState<ReadonlySet<string>>(new Set());
+	const [expandedGroupKeys, setExpandedGroupKeys] = useState<ReadonlySet<string>>(
+		() => new Set(initialCacheEntry?.expandedGroupKeys ?? []),
+	);
+	const [expandedItemIds, setExpandedItemIds] = useState<ReadonlySet<string>>(
+		() => new Set(initialCacheEntry?.expandedItemIds ?? []),
+	);
 	const [isScrolledAwayFromLatest, setIsScrolledAwayFromLatest] = useState(false);
 	const documentScrollContainerRef = useRef<HTMLDivElement | null>(null);
-	const savedScrollTopRef = useRef(0);
+	const savedScrollTopRef = useRef<number>(initialCacheEntry?.scrollTop ?? 0);
 	const olderPageAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
-	const scrollToLatestAfterReadRef = useRef(true);
+	const scrollToLatestAfterReadRef = useRef(initialCacheEntry?.scrollTop === null || initialCacheEntry === null);
 	const isMobile = useIsMobile();
 	const controls = useSharedMobileFocusViewCollapsibleControls();
 	const upperToolsExpanded = !controls?.isEnabled || controls.upperNavigationAndToolsExpanded;
-	const messages = history.page?.messages;
-	const visibleMessageIds = useMemo(() => {
-		const normalizedSearch = searchQuery.trim().toLocaleLowerCase();
-		return new Set(
-			(messages ?? [])
-				.filter((message) => {
-					if (visibility === "conversation_only" && !["user", "assistant"].includes(message.role)) return false;
-					if (visibility === "conversation_and_tools" && !["user", "assistant", "tool"].includes(message.role))
-						return false;
-					return (
-						!normalizedSearch ||
-						`${message.meta?.toolName ?? ""}\n${message.content}`.toLocaleLowerCase().includes(normalizedSearch)
-					);
-				})
-				.map((message) => message.id),
-		);
-	}, [messages, searchQuery, visibility]);
+
+	// Restore cached expansion & scroll state when switching session
+	const previousCacheKeyRef = useRef<string | null>(cacheKey);
+	useEffect(() => {
+		if (previousCacheKeyRef.current === cacheKey) return;
+		previousCacheKeyRef.current = cacheKey;
+		const cached = cacheKey ? getTaskConversationHistoryClientCacheEntry(cacheKey) : null;
+		setExpandedGroupKeys(new Set(cached?.expandedGroupKeys ?? []));
+		setExpandedItemIds(new Set(cached?.expandedItemIds ?? []));
+		savedScrollTopRef.current = cached?.scrollTop ?? 0;
+		scrollToLatestAfterReadRef.current = !cached || cached.scrollTop === null;
+	}, [cacheKey]);
+
+	const handleExpandedGroupKeysChange = useCallback(
+		(next: ReadonlySet<string>) => {
+			setExpandedGroupKeys(next);
+			if (cacheKey) {
+				updateTaskConversationHistoryClientCacheUiState(cacheKey, {
+					expandedGroupKeys: Array.from(next),
+				});
+			}
+		},
+		[cacheKey],
+	);
+
+	const handleExpandedItemIdsChange = useCallback(
+		(next: ReadonlySet<string>) => {
+			setExpandedItemIds(next);
+			if (cacheKey) {
+				updateTaskConversationHistoryClientCacheUiState(cacheKey, {
+					expandedItemIds: Array.from(next),
+				});
+			}
+		},
+		[cacheKey],
+	);
+
+	// 同一任务切回终端后再次打开文档阅读器时，触发静默后台增量同步（保留当前滚动位置、筛选与展开态）。
+	const previousIsVisibleRef = useRef(isVisible);
+	const historyRefreshMetaRef = useRef({
+		isLoading: history.isLoading,
+		isRefreshing: history.isRefreshing,
+		refresh: history.refresh,
+	});
+	historyRefreshMetaRef.current = {
+		isLoading: history.isLoading,
+		isRefreshing: history.isRefreshing,
+		refresh: history.refresh,
+	};
+	useEffect(() => {
+		const wasVisible = previousIsVisibleRef.current;
+		previousIsVisibleRef.current = isVisible;
+		if (!wasVisible && isVisible && !offlineOnly) {
+			const { isLoading, isRefreshing, refresh } = historyRefreshMetaRef.current;
+			if (!isLoading && !isRefreshing) {
+				void refresh({ backgroundRefresh: true });
+			}
+		}
+	}, [isVisible, offlineOnly]);
+
+	const handleLoadDeferredBodies = useCallback(
+		(locators: readonly RuntimeTaskConversationHistoryBodyLocator[]) => {
+			void history.loadMessageBodies(locators);
+		},
+		[history.loadMessageBodies],
+	);
+
+	const messages = history.page?.messages ?? [];
+	const timelineSummary = useMemo(
+		() => buildAgentConversationTimelineNodes({ messages, visibility, searchQuery }),
+		[messages, searchQuery, visibility],
+	);
 
 	useLayoutEffect(() => {
 		const container = documentScrollContainerRef.current;
 		if (!container || !isVisible || !history.page) return;
-		if (olderPageAnchorRef.current && !history.isLoading) {
+		if (olderPageAnchorRef.current && !history.isLoading && !history.isRefreshing) {
 			const anchor = olderPageAnchorRef.current;
 			container.scrollTop = anchor.scrollTop + container.scrollHeight - anchor.scrollHeight;
 			olderPageAnchorRef.current = null;
@@ -72,21 +173,97 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 			scrollToLatestAfterReadRef.current &&
 			history.page.availability !== "unavailable" &&
 			!history.isLoading &&
+			!history.isRefreshing &&
 			!history.error
 		) {
 			container.scrollTop = container.scrollHeight;
 			scrollToLatestAfterReadRef.current = false;
-		} else container.scrollTop = savedScrollTopRef.current;
+		} else {
+			container.scrollTop = savedScrollTopRef.current;
+		}
 		savedScrollTopRef.current = container.scrollTop;
 		setIsScrolledAwayFromLatest(container.scrollHeight - container.scrollTop - container.clientHeight > 40);
-	}, [history.page, history.isLoading, history.error, isVisible]);
+	}, [history.page, history.isLoading, history.isRefreshing, history.error, isVisible]);
+
+	const isOfflineCacheMode = offlineOnly || history.cacheFallbackMode === "offline_cache";
+	const isDownloadingOfflineCache =
+		history.offlineDownloadState.status === "fetching_skeleton" ||
+		history.offlineDownloadState.status === "fetching_bodies";
+	const canTriggerOfflineDownload =
+		!isOfflineCacheMode &&
+		!isDownloadingOfflineCache &&
+		Boolean(history.page && history.page.availability !== "unavailable") &&
+		!history.deferredSummary.isFullyCached;
+
+	const downloadButtonLabel = useMemo(() => {
+		const { remainingCount, estimatedRemainingBytes, hasOlderPages } = history.deferredSummary;
+		const verb = history.cachedDeferredBodyCount > 0 ? "补齐离线缓存" : "下载完整离线缓存";
+		if (remainingCount > 0 && estimatedRemainingBytes > 0) {
+			return `${verb}（约 ${formatCompactByteLength(estimatedRemainingBytes)}${hasOlderPages ? "+" : ""}）`;
+		}
+		return hasOlderPages ? `${verb}（含更早页）` : verb;
+	}, [history.cachedDeferredBodyCount, history.deferredSummary]);
+
+	const syncStatusText = useMemo(() => {
+		if (isOfflineCacheMode) {
+			const captured = formatShortTimestamp(history.capturedAtEpochMs);
+			return captured ? `离线缓存（读取于 ${captured}）` : "离线缓存模式";
+		}
+		if (history.isRefreshing && !history.isLoading) {
+			return "已展示本地缓存 · 正在后台增量同步…";
+		}
+		if (history.deferredSummary.isFullyCached) {
+			return "已完整离线缓存";
+		}
+		if (history.deferredSummary.remainingCount > 0) {
+			return `骨架模式 · ${history.deferredSummary.remainingCount} 项折叠正文按需加载（约 ${formatCompactByteLength(history.deferredSummary.estimatedRemainingBytes)}）`;
+		}
+		return "稳定快照";
+	}, [
+		history.capturedAtEpochMs,
+		history.deferredSummary.estimatedRemainingBytes,
+		history.deferredSummary.isFullyCached,
+		history.deferredSummary.remainingCount,
+		history.isLoading,
+		history.isRefreshing,
+		isOfflineCacheMode,
+	]);
 
 	return (
 		<section
 			aria-label="会话转录文档"
 			data-task-conversation-transcript-document-reader=""
+			data-cache-mode={isOfflineCacheMode ? "offline_cache" : "live"}
 			className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface-0 text-text-primary"
 		>
+			{isOfflineCacheMode && (offlineBannerTitle || onBackToOfflineBoard || onRetryOnlineConnection) ? (
+				<div
+					role="status"
+					data-offline-cache-banner=""
+					className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-surface-2 px-3 py-2 text-xs text-text-secondary"
+				>
+					<CloudOff size={14} className="shrink-0 text-text-secondary" />
+					<span className="font-medium text-text-primary">
+						{offlineBannerTitle ?? "所属实例当前离线 · 展示本机离线缓存"}
+					</span>
+					{history.capturedAtEpochMs ? (
+						<span>（读取于 {formatShortTimestamp(history.capturedAtEpochMs)}）</span>
+					) : null}
+					<div className="ml-auto flex items-center gap-1.5">
+						{onRetryOnlineConnection ? (
+							<Button size="sm" variant="ghost" onClick={onRetryOnlineConnection}>
+								重新检查连接
+							</Button>
+						) : null}
+						{onBackToOfflineBoard ? (
+							<Button size="sm" variant="ghost" onClick={onBackToOfflineBoard}>
+								返回离线看板
+							</Button>
+						) : null}
+					</div>
+				</div>
+			) : null}
+
 			<div
 				className={cn(
 					"shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2",
@@ -123,26 +300,65 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 						)}
 					/>
 				</div>
-				<Button
-					size={isMobile ? "md" : "sm"}
-					variant="ghost"
-					icon={<RotateCcw size={14} />}
-					disabled={history.isLoading}
-					onClick={() => {
-						scrollToLatestAfterReadRef.current = true;
-						void history.refresh().then((success) => {
-							if (!success) scrollToLatestAfterReadRef.current = false;
-						});
-					}}
-					className={cn(isMobile && "min-h-11")}
-				>
-					刷新到最新
-				</Button>
+				{!offlineOnly ? (
+					<Button
+						size={isMobile ? "md" : "sm"}
+						variant="ghost"
+						icon={history.isRefreshing ? <Spinner size={13} /> : <RotateCcw size={14} />}
+						disabled={history.isLoading || history.isRefreshing}
+						onClick={() => {
+							scrollToLatestAfterReadRef.current = true;
+							void history.refresh().then((success) => {
+								if (!success) scrollToLatestAfterReadRef.current = false;
+							});
+						}}
+						className={cn(isMobile && "min-h-11")}
+					>
+						刷新到最新
+					</Button>
+				) : null}
+				{canTriggerOfflineDownload ? (
+					<Button
+						size={isMobile ? "md" : "sm"}
+						variant="ghost"
+						icon={<Download size={14} />}
+						onClick={() => {
+							void history.downloadFullOfflineCache();
+						}}
+						className={cn(isMobile && "min-h-11")}
+					>
+						{downloadButtonLabel}
+					</Button>
+				) : null}
+				{isDownloadingOfflineCache ? (
+					<div className="flex items-center gap-1.5 rounded-md border border-border bg-surface-1 px-2 py-1 text-xs text-text-secondary">
+						<Spinner size={12} />
+						<span>
+							{history.offlineDownloadState.status === "fetching_skeleton"
+								? "正在补齐历史骨架页…"
+								: `正在下载正文 ${history.offlineDownloadState.completedBodies}/${history.offlineDownloadState.totalBodies}`}
+						</span>
+						<button
+							type="button"
+							aria-label="取消离线下载"
+							onClick={history.cancelOfflineDownload}
+							className="rounded p-0.5 text-text-tertiary hover:bg-surface-2 hover:text-text-primary"
+						>
+							<X size={13} />
+						</button>
+					</div>
+				) : null}
 				<p className="w-full text-xs text-text-secondary">
-					稳定快照 · 已加载 {messages?.length ?? 0} 条，显示 {visibleMessageIds.size}{" "}
-					条。仅搜索当前可见的已加载记录。
+					{syncStatusText} · 已加载 {messages.length} 条，当前可见 {timelineSummary.visibleMessageCount} 条
+					{searchQuery.trim() ? `（匹配 ${timelineSummary.matchingItemCount} 处）` : ""}。仅搜索已加载记录。
 				</p>
+				{history.offlineDownloadState.status === "error" && history.offlineDownloadState.error ? (
+					<p role="status" className="w-full text-xs text-status-red">
+						离线下载中断：{history.offlineDownloadState.error}
+					</p>
+				) : null}
 			</div>
+
 			<div
 				ref={(element) => {
 					documentScrollContainerRef.current = element;
@@ -154,16 +370,21 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 					if (!isVisible) return;
 					const container = event.currentTarget;
 					savedScrollTopRef.current = container.scrollTop;
+					if (cacheKey) {
+						updateTaskConversationHistoryClientCacheUiState(cacheKey, {
+							scrollTop: container.scrollTop,
+						});
+					}
 					if (olderPageAnchorRef.current) olderPageAnchorRef.current.scrollTop = container.scrollTop;
 					setIsScrolledAwayFromLatest(container.scrollHeight - container.scrollTop - container.clientHeight > 40);
 				}}
 			>
 				<div className="mx-auto max-w-[75ch] space-y-4 px-3 py-4 sm:px-5">
-					{history.page?.nextCursor ? (
+					{history.page?.nextCursor && !isOfflineCacheMode ? (
 						<Button
 							size={isMobile ? "md" : "sm"}
 							variant="ghost"
-							disabled={history.isLoading}
+							disabled={history.isLoading || history.isRefreshing}
 							onClick={() => {
 								const container = documentScrollContainerRef.current;
 								if (container)
@@ -184,94 +405,56 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 					) : null}
 					{history.error || history.page?.notice ? (
 						<p role="status" className="whitespace-pre-wrap text-sm text-text-secondary">
-							{history.error ?? history.page?.notice}
+							{history.error
+								? isOfflineCacheMode && messages.length > 0
+									? `同步失败（${history.error}），当前展示本机离线缓存。`
+									: history.error
+								: history.page?.notice}
 						</p>
 					) : null}
 					{history.page &&
 					history.page.availability !== "unavailable" &&
 					!history.isLoading &&
-					visibleMessageIds.size === 0 ? (
+					timelineSummary.nodes.length === 0 ? (
 						<p className="text-sm text-text-secondary">
-							{messages?.length
+							{messages.length > 0
 								? "当前可见度与搜索条件下没有记录。"
 								: "这条会话尚无已持久化的可读记录。落盘后可刷新到最新。"}
 						</p>
 					) : null}
-					{messages?.map((message) => {
-						const expanded = expandedMessageIds.has(message.id);
-						const collapsible = message.role === "tool" || message.role === "reasoning";
-						return (
-							<div
-								key={message.id}
-								hidden={!visibleMessageIds.has(message.id)}
-								data-history-message-role={message.role}
-								data-history-message-id={message.id}
-								className="min-w-0"
-							>
-								{collapsible ? (
-									<>
-										<button
-											type="button"
-											aria-expanded={expanded}
-											className={cn(
-												"flex w-full items-center gap-2 rounded px-1 py-1 text-left text-sm text-text-secondary hover:bg-surface-2 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent",
-												isMobile && "min-h-11",
-											)}
-											onClick={() =>
-												setExpandedMessageIds((current) => {
-													const next = new Set(current);
-													if (next.has(message.id)) next.delete(message.id);
-													else next.add(message.id);
-													return next;
-												})
-											}
-										>
-											{expanded ? (
-												<ChevronDown size={14} aria-hidden />
-											) : (
-												<ChevronRight size={14} aria-hidden />
-											)}
-											<span className="min-w-0 break-words">
-												{message.role === "reasoning" ? "可读推理" : message.meta?.toolName || "工具记录"}
-											</span>
-										</button>
-										{expanded ? (
-											message.role === "tool" ? (
-												<pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded bg-surface-1 p-3 text-xs">
-													{message.content}
-												</pre>
-											) : (
-												<AgentConversationMarkdownContent content={message.content} />
-											)
-										) : null}
-									</>
-								) : (
-									<AgentConversationChatMessageItem message={message} />
-								)}
-							</div>
-						);
-					})}
+					{timelineSummary.nodes.length > 0 ? (
+						<AgentConversationTimeline
+							messages={messages}
+							visibility={visibility}
+							searchQuery={searchQuery}
+							precomputedTimeline={timelineSummary}
+							expandedGroupKeys={expandedGroupKeys}
+							onExpandedGroupKeysChange={handleExpandedGroupKeysChange}
+							expandedItemIds={expandedItemIds}
+							onExpandedItemIdsChange={handleExpandedItemIdsChange}
+							reasoningLabel="可读推理"
+							onLoadDeferredBodies={handleLoadDeferredBodies}
+							loadingBodyMessageIds={history.loadingBodyMessageIds}
+							bodyErrorByMessageId={history.bodyErrorByMessageId}
+							isOfflineCacheMode={isOfflineCacheMode}
+						/>
+					) : null}
 				</div>
 			</div>
 			{isScrolledAwayFromLatest ? (
-				<div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
-					<Button
-						variant="default"
-						size={isMobile ? "md" : "sm"}
-						icon={<ArrowDownToLine size={14} />}
-						className="pointer-events-auto"
-						onClick={() => {
-							const container = documentScrollContainerRef.current;
-							if (container) {
-								container.scrollTop = container.scrollHeight;
-								savedScrollTopRef.current = container.scrollTop;
-							}
-							setIsScrolledAwayFromLatest(false);
-						}}
-					>
-						返回最新
-					</Button>
-				</div>
+				<Button
+					size="sm"
+					variant="default"
+					icon={<ArrowDownToLine size={14} />}
+					aria-label="返回最新"
+					onClick={() => {
+						const container = documentScrollContainerRef.current;
+						if (container) container.scrollTop = container.scrollHeight;
+					}}
+					className={cn("absolute right-3 bottom-3 z-10 shadow-md", isMobile && "min-h-11")}
+				>
+					返回最新
+				</Button>
 			) : null}
 		</section>
 	);

@@ -1,7 +1,8 @@
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createNetServer } from "node:net";
 import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import { createTaskConversationHistoryCacheStore } from "../../../src/agent-session-history/task-conversation-history-cache-store";
 import { KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE } from "../../../src/core/kanban-web-ui-page-load-request-origin-nonce";
 import { decodeKanbanPeerInstanceForwardedRequestOriginActorHeaderValue } from "../../../src/core/peer-kanban-instance-forwarded-request-origin-actor";
 import { taskCreationOriginSchema } from "../../../src/core/task-creation-origin-contract";
@@ -9,11 +10,15 @@ import type { ResolvedKanbanActorWithEventEnvelopeContext } from "../../../src/i
 import type { KanbanWebUiPageLoadRequestOriginNonceVerificationStatus } from "../../../src/inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import type { TaskCardCreationOnOtherKanbanInstanceConfirmation } from "../../../src/inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import type { PairedPeerKanbanInstanceRecordWithAccessToken } from "../../../src/peer-kanban-instance-access/paired-peer-kanban-instance-store";
-import type { PeerKanbanInstanceLastReadWorkspaceBoardStore } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+import {
+	createPeerKanbanInstanceLastReadWorkspaceBoardStore,
+	type PeerKanbanInstanceLastReadWorkspaceBoardStore,
+} from "../../../src/peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import {
 	forwardTrpcHttpRequestToOwningPeerKanbanInstanceWhenWorkspaceIdIsQualified,
 	type PeerKanbanInstanceTrpcRequestForwardingDependencies,
 } from "../../../src/server/peer-kanban-instance-trpc-request-forwarder";
+import { createTempDir } from "../../utilities/temp-dir";
 
 const OWNER = "bbbbbbbbbbbb";
 const ACCESS_TOKEN = "t".repeat(43);
@@ -282,6 +287,56 @@ describe("聚合方的 tRPC 转发", () => {
 		const result = await call("/api/trpc/workspace.getState", { workspaceId: qualified });
 		expect(result.status).toBe(503);
 		expect(result.body).toMatchObject({ error: { data: { code: "SERVICE_UNAVAILABLE" } } });
+	});
+
+	it("本机转发端口未监听（含 127.0.0.1 与 localhost AggregateError）：写保持 502 结果未确认、读报 503 并明确指向本机转发端口", async () => {
+		const probe = createNetServer();
+		await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+		const unusedPort = (probe.address() as AddressInfo).port;
+		await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+		const { call: callLoopback } = await scenario({
+			extraDependencies: {
+				findPairedPeer: async () => ({
+					persistentKanbanInstanceId: OWNER,
+					displayName: "所属实例",
+					ingressBaseUrl: `http://127.0.0.1:${unusedPort}`,
+					grantId: "grant-1",
+					accessToken: ACCESS_TOKEN,
+					addedAtEpochMs: 1,
+				}),
+			},
+		});
+		const writeResult = await callLoopback("/api/trpc/taskCardAction.updateTaskCardFieldValues?batch=1", {
+			workspaceId: qualified,
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ "0": { taskId: "6fb5e" } }),
+		});
+		expect(writeResult.status).toBe(502);
+		expect(JSON.stringify(writeResult.body)).toContain("结果未确认");
+		expect(JSON.stringify(writeResult.body)).toContain("本机转发端口");
+
+		const readResult = await callLoopback("/api/trpc/workspace.getState", { workspaceId: qualified });
+		expect(readResult.status).toBe(503);
+		expect(JSON.stringify(readResult.body)).toContain("本机转发端口");
+
+		// localhost 双栈解析在 Node 22 下会抛 AggregateError([ECONNREFUSED, ECONNREFUSED])，仍须准确识别本机转发端口未监听。
+		const { call: callLocalhost } = await scenario({
+			extraDependencies: {
+				findPairedPeer: async () => ({
+					persistentKanbanInstanceId: OWNER,
+					displayName: "所属实例",
+					ingressBaseUrl: `http://localhost:${unusedPort}`,
+					grantId: "grant-1",
+					accessToken: ACCESS_TOKEN,
+					addedAtEpochMs: 1,
+				}),
+			},
+		});
+		const localhostResult = await callLocalhost("/api/trpc/workspace.getState", { workspaceId: qualified });
+		expect(localhostResult.status).toBe(503);
+		expect(JSON.stringify(localhostResult.body)).toContain("本机转发端口");
 	});
 	describe("上次读到的看板缓存", () => {
 		function recordingStore() {
@@ -731,6 +786,317 @@ describe("聚合方的 tRPC 转发", () => {
 			expect(ownerRequests[0]?.headers["accept-encoding"]).not.toBe("identity");
 			expect(result.body).toEqual([
 				{ result: { data: { kanbanBoardCard: { workspaceId: qualified, taskId: "6fb5e" } } } },
+			]);
+		});
+
+		it("转发会话历史分页与正文按需读取时写穿 L2 缓存，且收到 401 撤权同步清理看板与会话缓存", async () => {
+			const cacheDir = createTempDir("kanban-forwarder-history-cache-");
+			try {
+				const historyCacheStore = createTaskConversationHistoryCacheStore({
+					storageDirectoryPath: () => cacheDir.path,
+				});
+				const boardCacheStore = createPeerKanbanInstanceLastReadWorkspaceBoardStore({
+					storageDirectoryPath: () => cacheDir.path,
+					persistIntervalMs: 0,
+				});
+				const pagePayload = {
+					availability: "available",
+					messages: [
+						{ id: "m1", role: "assistant", content: "远端正文", createdAt: 1 },
+						{
+							id: "m2",
+							role: "tool",
+							content: "",
+							createdAt: 2,
+							meta: {
+								toolName: "exec_command",
+								deferredBody: {
+									byteLength: 500,
+									locator: { messageId: "m2", segmentThreadId: null, byteOffset: 100, subIndex: 0 },
+								},
+							},
+						},
+					],
+					nextCursor: null,
+					notice: null,
+					snapshotHeadCursor: "head-1",
+					deltaMode: "full_page",
+					detailLevel: "skeleton",
+					taskIncarnationCreatedAtEpochMs: 12345,
+				};
+
+				const { call } = await scenario({
+					ownerResponse: { status: 200, body: { result: { data: pagePayload } } },
+					extraDependencies: {
+						lastReadWorkspaceBoardStore: boardCacheStore,
+						taskConversationHistoryCacheStore: historyCacheStore,
+					},
+				});
+
+				const pageInput = encodeURIComponent(
+					JSON.stringify({ workspaceTaskId: "t1", taskConversationSessionId: "t1", detailLevel: "skeleton" }),
+				);
+				const pageRes = await call(`/api/trpc/runtime.getTaskConversationHistoryPage?input=${pageInput}`, {
+					workspaceId: qualified,
+				});
+				expect(pageRes.status).toBe(200);
+				await historyCacheStore.flush();
+
+				let cached = await historyCacheStore.read({
+					workspaceId: qualified,
+					workspaceTaskId: "t1",
+					taskConversationSessionId: "t1",
+				});
+				expect(cached?.completeness).toBe("skeleton_only");
+				expect(cached?.messages).toHaveLength(2);
+				expect(cached?.taskIncarnationCreatedAtEpochMs).toBe(12345);
+				expect(
+					await historyCacheStore.read({
+						workspaceId: qualified,
+						workspaceTaskId: "t1",
+						taskConversationSessionId: "t1",
+						taskIncarnationCreatedAtEpochMs: 99999,
+					}),
+				).toBeNull();
+
+				// Forward POST getTaskConversationHistoryMessageBodies -> hydrates L2 cache to full_downloaded
+				const { call: callBodies } = await scenario({
+					ownerResponse: {
+						status: 200,
+						body: {
+							result: {
+								data: {
+									availability: "available",
+									bodies: [{ messageId: "m2", content: "FULL REMOTE BODY" }],
+									notice: null,
+								},
+							},
+						},
+					},
+					extraDependencies: {
+						lastReadWorkspaceBoardStore: boardCacheStore,
+						taskConversationHistoryCacheStore: historyCacheStore,
+					},
+				});
+				const bodyRes = await callBodies("/api/trpc/runtime.getTaskConversationHistoryMessageBodies", {
+					workspaceId: qualified,
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						workspaceTaskId: "t1",
+						taskConversationSessionId: "t1",
+						snapshotHeadCursor: "head-1",
+						locators: [{ messageId: "m2", segmentThreadId: null, byteOffset: 100, subIndex: 0 }],
+					}),
+				});
+				expect(bodyRes.status).toBe(200);
+				await historyCacheStore.flush();
+
+				cached = await historyCacheStore.read({
+					workspaceId: qualified,
+					workspaceTaskId: "t1",
+					taskConversationSessionId: "t1",
+				});
+				expect(cached?.completeness).toBe("full_downloaded");
+				expect(cached?.messages.find((m) => m.id === "m2")?.content).toBe("FULL REMOTE BODY");
+
+				// 401 from owning instance purges L2 conversation history cache immediately
+				const { call: callRevoked } = await scenario({
+					ownerResponse: { status: 401, body: { error: "revoked" } },
+					extraDependencies: {
+						lastReadWorkspaceBoardStore: boardCacheStore,
+						taskConversationHistoryCacheStore: historyCacheStore,
+					},
+				});
+				const revokedRes = await callRevoked(
+					`/api/trpc/runtime.getTaskConversationHistoryPage?input=${pageInput}`,
+					{
+						workspaceId: qualified,
+					},
+				);
+				expect(revokedRes.status).toBe(401);
+				expect(
+					await historyCacheStore.read({
+						workspaceId: qualified,
+						workspaceTaskId: "t1",
+						taskConversationSessionId: "t1",
+					}),
+				).toBeNull();
+
+				// 只读 POST（getTaskConversationHistoryMessageBodies）遇到对端入口 500 应返回 BAD_GATEWAY 而非「结果未确认」写入错误
+				const { call: callIngress500 } = await scenario({
+					ownerResponse: { status: 500, body: { error: "upstream ingress crash" } },
+					extraDependencies: {
+						lastReadWorkspaceBoardStore: boardCacheStore,
+						taskConversationHistoryCacheStore: historyCacheStore,
+					},
+				});
+				const ingress500Res = await callIngress500("/api/trpc/runtime.getTaskConversationHistoryMessageBodies", {
+					workspaceId: qualified,
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						workspaceTaskId: "t1",
+						taskConversationSessionId: "t1",
+						snapshotHeadCursor: "head-1",
+						locators: [{ messageId: "m2", segmentThreadId: null, byteOffset: 100, subIndex: 0 }],
+					}),
+				});
+				expect(ingress500Res.status).toBe(502);
+				expect(JSON.stringify(ingress500Res.body)).toContain("BAD_GATEWAY");
+				expect(JSON.stringify(ingress500Res.body)).not.toContain("可能已经写入");
+
+				// 请求在途期间若另一并发请求触发撤权（purgeGeneration 前进），转发器拒绝把撤权前的 200 响应交回浏览器
+				let releaseStaleUpstream!: () => void;
+				const staleUpstreamGate = new Promise<void>((resolve) => {
+					releaseStaleUpstream = resolve;
+				});
+				const { call: callDuringRevocation } = await scenario({
+					extraDependencies: {
+						lastReadWorkspaceBoardStore: boardCacheStore,
+						taskConversationHistoryCacheStore: historyCacheStore,
+						fetchFromOwningInstance: async () => {
+							await staleUpstreamGate;
+							return new Response(
+								JSON.stringify({
+									result: {
+										data: {
+											availability: "available",
+											messages: [{ id: "leaked", role: "assistant", content: "LEAKED", createdAt: 1 }],
+											nextCursor: null,
+											notice: null,
+										},
+									},
+								}),
+								{ status: 200, headers: { "content-type": "application/json" } },
+							);
+						},
+					},
+				});
+				const inFlightPromise = callDuringRevocation(
+					`/api/trpc/runtime.getTaskConversationHistoryPage?input=${pageInput}`,
+					{ workspaceId: qualified },
+				);
+				await new Promise((r) => setTimeout(r, 20));
+				await historyCacheStore.removeAllOfPeer(OWNER);
+				releaseStaleUpstream();
+				const postRevocationRes = await inFlightPromise;
+				expect(postRevocationRes.status).toBe(401);
+				expect(JSON.stringify(postRevocationRes.body)).not.toContain("LEAKED");
+			} finally {
+				cacheDir.cleanup();
+			}
+		});
+
+		it("下游客户端取消只读 GET 转发时立即中止上游 fetch 且不重试；POST 写请求不因下游断连提前取消", async () => {
+			let upstreamGetCalls = 0;
+			let upstreamGetAborted = false;
+			let markUpstreamGetStarted = () => {};
+			const upstreamGetStarted = new Promise<void>((resolve) => {
+				markUpstreamGetStarted = resolve;
+			});
+			let markUpstreamGetAborted = () => {};
+			const upstreamGetAbortedPromise = new Promise<void>((resolve) => {
+				markUpstreamGetAborted = resolve;
+			});
+			const getScenario = await scenario({
+				extraDependencies: {
+					fetchFromOwningInstance: (_url, init) => {
+						upstreamGetCalls += 1;
+						markUpstreamGetStarted();
+						return new Promise<Response>((_resolve, reject) => {
+							init?.signal?.addEventListener(
+								"abort",
+								() => {
+									upstreamGetAborted = true;
+									markUpstreamGetAborted();
+									reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+								},
+								{ once: true },
+							);
+						});
+					},
+				},
+			});
+			const downstreamAbort = new AbortController();
+			const downstreamFetch = getScenario
+				.call("/api/trpc/workspace.getState?batch=1&input=%7B%7D", {
+					workspaceId: qualified,
+					signal: downstreamAbort.signal,
+				})
+				.catch(() => undefined);
+			await upstreamGetStarted;
+			downstreamAbort.abort();
+			await Promise.all([upstreamGetAbortedPromise, downstreamFetch]);
+			expect(upstreamGetAborted).toBe(true);
+			expect(upstreamGetCalls).toBe(1);
+
+			// POST 写请求：下游断连不提前取消上游（保留结果未确认语义）。
+			let upstreamPostSignal: AbortSignal | null | undefined;
+			let resolveUpstreamPost!: (response: Response) => void;
+			let markUpstreamPostStarted = () => {};
+			const upstreamPostStarted = new Promise<void>((resolve) => {
+				markUpstreamPostStarted = resolve;
+			});
+			const postScenario = await scenario({
+				extraDependencies: {
+					fetchFromOwningInstance: (_url, init) => {
+						upstreamPostSignal = init?.signal;
+						markUpstreamPostStarted();
+						return new Promise<Response>((resolve) => {
+							resolveUpstreamPost = resolve;
+						});
+					},
+				},
+			});
+			const postAbort = new AbortController();
+			const postFetch = postScenario
+				.call("/api/trpc/taskCardAction.appendTaskComment?batch=1", {
+					workspaceId: qualified,
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ "0": { taskId: "6fb5e", text: "hi" } }),
+					signal: postAbort.signal,
+				})
+				.catch(() => undefined);
+			await upstreamPostStarted;
+			postAbort.abort();
+			await postFetch;
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			expect(upstreamPostSignal?.aborted).toBe(false);
+			resolveUpstreamPost(
+				new Response(JSON.stringify([{ result: { data: {} } }]), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				}),
+			);
+		});
+
+		it("GET 首次建连失败重试后若第二次超时，返回 HTTP 504 GATEWAY_TIMEOUT 而非 SERVICE_UNAVAILABLE", async () => {
+			let attempt = 0;
+			const retryTimeoutScenario = await scenario({
+				extraDependencies: {
+					fetchFromOwningInstance: async () => {
+						attempt += 1;
+						if (attempt === 1) {
+							const connRefused = Object.assign(new Error("ECONNREFUSED"), { code: "ECONNREFUSED" });
+							throw Object.assign(new TypeError("fetch failed"), { cause: connRefused });
+						}
+						throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+					},
+				},
+			});
+			const result = await retryTimeoutScenario.call("/api/trpc/workspace.getState?batch=1&input=%7B%7D", {
+				workspaceId: qualified,
+			});
+			expect(attempt).toBe(2);
+			expect(result.status).toBe(504);
+			expect(result.body).toEqual([
+				expect.objectContaining({
+					error: expect.objectContaining({
+						data: expect.objectContaining({ code: "GATEWAY_TIMEOUT" }),
+					}),
+				}),
 			]);
 		});
 	});

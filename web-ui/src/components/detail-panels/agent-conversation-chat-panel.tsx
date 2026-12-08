@@ -24,7 +24,7 @@ import {
 	deriveTurnBoundariesFromChatMessages,
 } from "@/components/conversation-tree/conversation-tree-model";
 import { AgentConversationChatComposer } from "@/components/detail-panels/agent-conversation-chat-composer";
-import { AgentConversationChatMessageItem } from "@/components/detail-panels/agent-conversation-chat-message-item";
+import { AgentConversationTimeline } from "@/components/detail-panels/agent-conversation-timeline";
 import { AgentSessionTransportSwitchButton } from "@/components/detail-panels/agent-session-transport-switch-button";
 import { TaskTerminalActionsMenu } from "@/components/detail-panels/task-terminal-actions-menu";
 import { buildSaveFindingBodyPrefill, resolveSaveFindingTurnAnchor } from "@/components/findings/findings-model";
@@ -412,40 +412,33 @@ export const AgentConversationChatPanel = React.forwardRef<
 							{`Show ${hiddenOlderMessageCount} earlier message${hiddenOlderMessageCount === 1 ? "" : "s"}`}
 						</button>
 					) : null}
-					{visibleMessages.map((message) => {
-						const turnNumber = turnNumberByMessageId.get(message.id);
-						// 包装 div 承载 per-message DOM 锚（首个 turn 边界之前的旁白消息无 turn 不挂）。
-						// user 消息的 ml-auto 右对齐在 block 级包装内照常生效（margin auto 不依赖 flex 上下文）。
-						const isSaveableMessage =
-							(message.role === "assistant" || message.role === "user") && message.content.trim().length > 0;
-						return (
-							<div
-								key={message.id}
-								data-turn-anchor={turnNumber !== undefined ? `T${turnNumber}` : undefined}
-								className="group relative"
-							>
-								<AgentConversationChatMessageItem
-									message={message}
-									taskId={taskId}
-									onResolveUserDecision={isReadOnly ? undefined : onResolveUserDecision}
-									resolveConversationAnchor={resolveConversationAnchor}
-									onConversationAnchorClick={onConversationAnchorClick}
-								/>
-								{canSaveMessageAsFinding && isSaveableMessage ? (
-									<button
-										type="button"
-										title="Save as finding"
-										aria-label="Save as finding"
-										onMouseDown={handleSaveFindingButtonMouseDown}
-										onClick={() => handleOpenSaveFinding(message, turnNumber)}
-										className="absolute top-1 right-1 z-10 flex h-6 w-6 items-center justify-center rounded-md border border-border bg-surface-2 text-text-tertiary opacity-0 transition-opacity group-hover:opacity-100 hover:text-text-primary focus-visible:opacity-100 max-md:opacity-100"
-									>
-										<BookmarkPlus size={13} />
-									</button>
-								) : null}
-							</div>
-						);
-					})}
+					<AgentConversationTimeline
+						messages={visibleMessages}
+						className="space-y-2"
+						reasoningLabel="Reasoning"
+						taskId={taskId}
+						onResolveUserDecision={isReadOnly ? undefined : onResolveUserDecision}
+						resolveConversationAnchor={resolveConversationAnchor}
+						onConversationAnchorClick={onConversationAnchorClick}
+						turnNumberByMessageId={turnNumberByMessageId}
+						renderPrimaryMessageOverlay={(message, turnNumber) => {
+							const isSaveableMessage =
+								(message.role === "assistant" || message.role === "user") && message.content.trim().length > 0;
+							if (!canSaveMessageAsFinding || !isSaveableMessage) return null;
+							return (
+								<button
+									type="button"
+									title="Save as finding"
+									aria-label="Save as finding"
+									onMouseDown={handleSaveFindingButtonMouseDown}
+									onClick={() => handleOpenSaveFinding(message, turnNumber)}
+									className="absolute top-1 right-1 z-10 flex h-6 w-6 items-center justify-center rounded-md border border-border bg-surface-2 text-text-tertiary opacity-0 transition-opacity group-hover:opacity-100 hover:text-text-primary focus-visible:opacity-100 max-md:opacity-100"
+								>
+									<BookmarkPlus size={13} />
+								</button>
+							);
+						}}
+					/>
 					{showAgentProgressIndicator ? <AgentConversationThinkingIndicator /> : null}
 				</div>
 				{!isReadOnly && (showActionFooter || showCancelAutomaticAction) ? (
