@@ -22,6 +22,7 @@ export interface RunGitOptions {
 	trimStdout?: boolean;
 	env?: NodeJS.ProcessEnv;
 	timeoutMs?: number;
+	stdin?: string;
 }
 
 function normalizeProcessExitCode(code: unknown): number {
@@ -40,13 +41,20 @@ function normalizeProcessExitCode(code: unknown): number {
 export async function runGit(cwd: string, args: string[], options: RunGitOptions = {}): Promise<GitCommandResult> {
 	try {
 		const fullArgs = ["-c", "core.quotepath=false", ...args];
-		const { stdout, stderr } = await execFileAsync("git", fullArgs, {
+		const execution = execFileAsync("git", fullArgs, {
 			cwd,
 			encoding: "utf8",
 			maxBuffer: GIT_MAX_BUFFER_BYTES,
 			env: options.env || createGitProcessEnv(),
 			...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 		});
+		if (options.stdin !== undefined) {
+			// Git may exit before reading all stdin (e.g. empty diff or invalid args).
+			// Swallow EPIPE so the process exit result reports the actual failure.
+			execution.child.stdin?.on("error", () => {});
+			execution.child.stdin?.end(options.stdin);
+		}
+		const { stdout, stderr } = await execution;
 		const normalizedStdout = String(stdout ?? "").trim();
 		const normalizedStderr = String(stderr ?? "").trim();
 		return {
@@ -104,37 +112,38 @@ export async function getGitStdout(args: string[], cwd: string, options: RunGitO
 	return result.stdout;
 }
 
-// `runGit` 走 execFile，无法向 git 的 stdin 灌数据；`git patch-id` 只从 stdin 读 patch，故需一个 spawn 版本。
-// 保持不导出：只服务本文件单提交的 patch-id 两步管道（按区间批量的走下方 runGitLogPatchesPipedIntoGitStablePatchId）。
-async function runGitReadingStdin(
+const GIT_COMMIT_OID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
+const DEFAULT_LOCAL_GIT_COMMIT_CHECK_TIMEOUT_MS = 5_000;
+
+/**
+ * 批量判定哪些候选 OID 是当前仓库本地已存在的 commit 对象。
+ *
+ * 使用单次 `git cat-file --batch-check=%(objecttype)` + `GIT_NO_LAZY_FETCH=1`，
+ * 避免 partial clone / promisor remote 对缺失提交触发远端按需拉取或逐条起进程的阻塞。
+ */
+export async function filterLocalExistingGitCommitOids(
 	cwd: string,
-	args: string[],
-	stdin: string,
-): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-	return await new Promise((resolve) => {
-		const child = spawn("git", ["-c", "core.quotepath=false", ...args], {
-			cwd,
-			env: createGitProcessEnv(),
-		});
-		let stdout = "";
-		let stderr = "";
-		child.stdout.on("data", (chunk) => {
-			stdout += chunk.toString();
-		});
-		child.stderr.on("data", (chunk) => {
-			stderr += chunk.toString();
-		});
-		child.on("error", (error) => {
-			resolve({ ok: false, stdout: "", stderr: error instanceof Error ? error.message : String(error) });
-		});
-		child.on("close", (code) => {
-			resolve({ ok: code === 0, stdout, stderr: stderr.trim() });
-		});
-		// git 可能在读完前关闭 stdin（如空 diff）——吞掉 EPIPE，让 close 事件裁决成败。
-		child.stdin.on("error", () => {});
-		child.stdin.write(stdin);
-		child.stdin.end();
+	candidateOids: readonly string[],
+	options: { timeoutMs?: number } = {},
+): Promise<string[]> {
+	const valid = [...new Set(candidateOids.filter((oid) => GIT_COMMIT_OID_PATTERN.test(oid)))];
+	if (valid.length === 0) {
+		return [];
+	}
+	const inspected = await runGit(cwd, ["cat-file", "--batch-check=%(objecttype)"], {
+		env: createGitProcessEnv({ GIT_NO_LAZY_FETCH: "1" }),
+		stdin: `${valid.join("\n")}\n`,
+		trimStdout: false,
+		timeoutMs: options.timeoutMs ?? DEFAULT_LOCAL_GIT_COMMIT_CHECK_TIMEOUT_MS,
 	});
+	if (!inspected.ok) {
+		return [];
+	}
+	const lines = inspected.stdout.replace(/\r?\n$/u, "").split(/\r?\n/u);
+	if (lines.length !== valid.length) {
+		return [];
+	}
+	return valid.filter((_, index) => lines[index] === "commit");
 }
 
 /**
@@ -147,7 +156,7 @@ export async function computeStablePatchId(cwd: string, sha: string): Promise<st
 	if (!show.ok || show.stdout.trim() === "") {
 		return null;
 	}
-	const patchId = await runGitReadingStdin(cwd, ["patch-id", "--stable"], show.stdout);
+	const patchId = await runGit(cwd, ["patch-id", "--stable"], { stdin: show.stdout });
 	if (!patchId.ok) {
 		return null;
 	}

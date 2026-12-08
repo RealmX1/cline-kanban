@@ -12,8 +12,18 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	acquireHostTestResourceSlot,
+	classifyVitestResourcePool,
+	evaluateFullTestSuiteExecutionGuard,
+	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
+	HOST_TEST_RESOURCE_GATE_ENV_VAR,
+	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
+	isVitestWatchMode,
+	resolveExplicitHostTestResourcePoolOverride,
+} from "../utilities/host-test-resource-concurrency-gate";
 import {
 	recoverAbandonedTestPtyHostLifetimes,
 	resolveTestPtyLifetimeRecordsDirectory,
@@ -250,7 +260,47 @@ export function compareInvokingRepositoryEvidenceSnapshots(
 	return changedCategories;
 }
 
-function createIsolatedChildTestEnvironment(diagnosticDirectoryPath: string): NodeJS.ProcessEnv {
+export const LEGACY_RUNTIME_INTEGRATION_PROJECT_NAME = "runtime-integration";
+export const RUNTIME_INTEGRATION_SPLIT_PROJECT_NAMES = [
+	"runtime-integration-parallel",
+	"runtime-integration-serial",
+] as const;
+
+export function expandLegacyRuntimeIntegrationProjectArguments(args: readonly string[]): string[] {
+	const expanded: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const token = args[index] ?? "";
+		if ((token === "--project" || token === "-p") && args[index + 1] === LEGACY_RUNTIME_INTEGRATION_PROJECT_NAME) {
+			// Vitest 4 CLI 只接受 `--project`（不接受 `-p`），统一规范化为 `--project`。
+			for (const splitName of RUNTIME_INTEGRATION_SPLIT_PROJECT_NAMES) {
+				expanded.push("--project", splitName);
+			}
+			index += 1;
+			continue;
+		}
+		if (
+			token === `--project=${LEGACY_RUNTIME_INTEGRATION_PROJECT_NAME}` ||
+			token === `-p=${LEGACY_RUNTIME_INTEGRATION_PROJECT_NAME}`
+		) {
+			for (const splitName of RUNTIME_INTEGRATION_SPLIT_PROJECT_NAMES) {
+				expanded.push(`--project=${splitName}`);
+			}
+			continue;
+		}
+		expanded.push(token);
+	}
+	return expanded;
+}
+
+function isVitestExecutable(command: string): boolean {
+	const executableName = basename(command).toLowerCase();
+	return executableName === "vitest" || executableName === "vitest.cmd" || executableName === "vitest.exe";
+}
+
+function createIsolatedChildTestEnvironment(
+	diagnosticDirectoryPath: string,
+	options: { heavySlotExclusive: boolean },
+): NodeJS.ProcessEnv {
 	const isolatedHomeDirectoryPath = join(diagnosticDirectoryPath, "isolated-child-home");
 	const isolatedXdgConfigDirectoryPath = join(diagnosticDirectoryPath, "isolated-child-xdg-config");
 	const isolatedTemporaryDirectoryPath = join(diagnosticDirectoryPath, "isolated-child-temporary-files");
@@ -264,9 +314,14 @@ function createIsolatedChildTestEnvironment(diagnosticDirectoryPath: string): No
 	const environmentVariables = createGitEnvironmentWithoutInheritedRepositoryLocationVariables();
 	delete environmentVariables.TMUX;
 	delete environmentVariables.TMUX_PANE;
+	delete environmentVariables[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR];
+	delete environmentVariables[HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR];
 	return {
 		...environmentVariables,
 		[TEST_PTY_LIFETIME_RECORDS_DIRECTORY_ENVIRONMENT_VARIABLE]: resolveTestPtyLifetimeRecordsDirectory(),
+		// 外层 canary 已持有宿主测试资源槽位，子测试内部再派生隔离 Vitest / canary 时跳过闸门以防自锁。
+		[HOST_TEST_RESOURCE_GATE_ENV_VAR]: "off",
+		...(options.heavySlotExclusive ? { [HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR]: "1" } : {}),
 		HOME: isolatedHomeDirectoryPath,
 		USERPROFILE: isolatedHomeDirectoryPath,
 		XDG_CONFIG_HOME: isolatedXdgConfigDirectoryPath,
@@ -306,13 +361,18 @@ function spawnCommandAndForwardTerminationSignals(options: {
 	arguments: readonly string[];
 	workingDirectoryPath: string;
 	environmentVariables: NodeJS.ProcessEnv;
+	onSpawn?: (pid: number) => void;
 }): Promise<SpawnedCommandCompletion> {
 	return new Promise((resolveCompletion, rejectCompletion) => {
 		const childProcess = spawn(options.command, [...options.arguments], {
 			cwd: options.workingDirectoryPath,
 			env: options.environmentVariables,
 			stdio: "inherit",
+			shell: process.platform === "win32" && options.command.toLowerCase().endsWith(".cmd"),
 		});
+		if (childProcess.pid) {
+			options.onSpawn?.(childProcess.pid);
+		}
 		const forwardedSignalHandlers = new Map<NodeJS.Signals, () => void>();
 		for (const signal of ["SIGINT", "SIGTERM"] as const) {
 			const handler = () => {
@@ -370,59 +430,149 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 	command: string;
 	arguments?: readonly string[];
 }): Promise<InvokingRepositoryMutationCanaryRunResult> {
-	await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
-	const before = captureInvokingRepositoryEvidenceSnapshot(options.invokingDirectoryPath);
-	const diagnosticDirectoryPath = mkdtempSync(join(tmpdir(), "cline-kanban-invoking-repository-canary-"));
-	let childCompletion: SpawnedCommandCompletion;
-	try {
-		childCompletion = await spawnCommandAndForwardTerminationSignals({
-			command: options.command,
-			arguments: options.arguments ?? [],
-			workingDirectoryPath: before.invokingWorktreePath,
-			environmentVariables: prependInvokingWorktreeNodeModuleBinaries(
-				createIsolatedChildTestEnvironment(diagnosticDirectoryPath),
-				before.invokingWorktreePath,
-			),
+	const rawArguments = options.arguments ?? [];
+	const vitestCommand = isVitestExecutable(options.command);
+	const effectiveArguments = vitestCommand
+		? expandLegacyRuntimeIntegrationProjectArguments(rawArguments)
+		: rawArguments;
+	const interactiveWatchMode = vitestCommand && isVitestWatchMode(effectiveArguments);
+	// 无论是否 watch 模式均先执行全量护栏：普通人工终端在护栏内部本就放行，防止任务 Agent / 审核席通过 --watch 绕过护栏与并发闸门。
+	if (vitestCommand) {
+		const fullSuiteGuard = evaluateFullTestSuiteExecutionGuard({
+			target: "root-vitest",
+			args: effectiveArguments,
+			env: process.env,
 		});
-	} catch (error: unknown) {
-		process.stderr.write(`子测试命令无法启动：${error instanceof Error ? error.message : String(error)}\n`);
-		childCompletion = { exitCode: 1, signal: null };
+		if (!fullSuiteGuard.allowed) {
+			if (fullSuiteGuard.message) {
+				process.stderr.write(`${fullSuiteGuard.message}\n`);
+			}
+			return {
+				exitCode: 2,
+				originalChildExitCode: null,
+				originalChildSignal: null,
+				mutationCategories: [],
+				diagnosticReportPath: null,
+			};
+		}
 	}
-	await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
-	let after: InvokingRepositoryEvidenceSnapshot | null = null;
+	const resourcePool =
+		resolveExplicitHostTestResourcePoolOverride(process.env) ??
+		(vitestCommand ? classifyVitestResourcePool(effectiveArguments) : "light-test");
+
+	const waitAbortController = new AbortController();
+	let abortedBySignal: NodeJS.Signals | null = null;
+	const waitSignalHandlers = new Map<NodeJS.Signals, () => void>();
+	for (const signal of ["SIGINT", "SIGTERM"] as const) {
+		const handler = () => {
+			abortedBySignal = signal;
+			waitAbortController.abort();
+		};
+		waitSignalHandlers.set(signal, handler);
+		process.on(signal, handler);
+	}
+	const removeWaitSignalHandlers = () => {
+		for (const [signal, handler] of waitSignalHandlers) {
+			process.removeListener(signal, handler);
+		}
+	};
+
+	let resourceSlot: Awaited<ReturnType<typeof acquireHostTestResourceSlot>>;
+	if (interactiveWatchMode) {
+		// 交互式 test:watch 常驻运行，不占批处理 heavy-test 槽位（也不放大 worker），避免饿死其他 worktree。
+		removeWaitSignalHandlers();
+		resourceSlot = {
+			pool: resourcePool,
+			bypassed: true,
+			slotIndex: null,
+			waitedMs: 0,
+			updateChildProcess: () => {},
+			release: () => {},
+		};
+	} else {
+		try {
+			resourceSlot = await acquireHostTestResourceSlot({
+				pool: resourcePool,
+				commandLabel: `${basename(options.command)} ${effectiveArguments.slice(0, 4).join(" ")}`.trim(),
+				worktreePath: options.invokingDirectoryPath,
+				signal: waitAbortController.signal,
+			});
+		} catch (error) {
+			removeWaitSignalHandlers();
+			if (abortedBySignal) {
+				return {
+					exitCode: SIGNAL_EXIT_CODES[abortedBySignal] ?? 1,
+					originalChildExitCode: null,
+					originalChildSignal: abortedBySignal,
+					mutationCategories: [],
+					diagnosticReportPath: null,
+				};
+			}
+			throw error;
+		}
+		removeWaitSignalHandlers();
+	}
+
 	try {
-		after = captureInvokingRepositoryEvidenceSnapshot(before.invokingWorktreePath);
-	} catch {
-		after = null;
-	}
-	const mutationCategories: InvokingRepositoryMutationCategory[] = after
-		? compareInvokingRepositoryEvidenceSnapshots(before, after)
-		: [...ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES];
-	if (mutationCategories.length > 0) {
-		const diagnosticReportPath = writeMutationDiagnosticReport({
-			diagnosticDirectoryPath,
-			before,
-			after,
-			mutationCategories,
-			childCompletion,
-		});
+		await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
+		const before = captureInvokingRepositoryEvidenceSnapshot(options.invokingDirectoryPath);
+		const diagnosticDirectoryPath = mkdtempSync(join(tmpdir(), "cline-kanban-invoking-repository-canary-"));
+		let childCompletion: SpawnedCommandCompletion;
+		try {
+			childCompletion = await spawnCommandAndForwardTerminationSignals({
+				command: options.command,
+				arguments: effectiveArguments,
+				workingDirectoryPath: before.invokingWorktreePath,
+				environmentVariables: prependInvokingWorktreeNodeModuleBinaries(
+					createIsolatedChildTestEnvironment(diagnosticDirectoryPath, {
+						heavySlotExclusive: resourceSlot.pool === "heavy-test" && !resourceSlot.bypassed,
+					}),
+					before.invokingWorktreePath,
+				),
+				onSpawn: (childPid) => resourceSlot.updateChildProcess(childPid),
+			});
+		} catch (error: unknown) {
+			process.stderr.write(`子测试命令无法启动：${error instanceof Error ? error.message : String(error)}\n`);
+			childCompletion = { exitCode: 1, signal: null };
+		}
+		await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
+		let after: InvokingRepositoryEvidenceSnapshot | null = null;
+		try {
+			after = captureInvokingRepositoryEvidenceSnapshot(before.invokingWorktreePath);
+		} catch {
+			after = null;
+		}
+		const mutationCategories: InvokingRepositoryMutationCategory[] = after
+			? compareInvokingRepositoryEvidenceSnapshots(before, after)
+			: [...ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES];
+		if (mutationCategories.length > 0) {
+			const diagnosticReportPath = writeMutationDiagnosticReport({
+				diagnosticDirectoryPath,
+				before,
+				after,
+				mutationCategories,
+				childCompletion,
+			});
+			return {
+				exitCode: 1,
+				originalChildExitCode: childCompletion.exitCode,
+				originalChildSignal: childCompletion.signal,
+				mutationCategories,
+				diagnosticReportPath,
+			};
+		}
+		rmSync(diagnosticDirectoryPath, { recursive: true, force: false });
 		return {
-			exitCode: 1,
+			exitCode:
+				childCompletion.exitCode ?? (childCompletion.signal ? (SIGNAL_EXIT_CODES[childCompletion.signal] ?? 1) : 1),
 			originalChildExitCode: childCompletion.exitCode,
 			originalChildSignal: childCompletion.signal,
 			mutationCategories,
-			diagnosticReportPath,
+			diagnosticReportPath: null,
 		};
+	} finally {
+		resourceSlot.release();
 	}
-	rmSync(diagnosticDirectoryPath, { recursive: true, force: false });
-	return {
-		exitCode:
-			childCompletion.exitCode ?? (childCompletion.signal ? (SIGNAL_EXIT_CODES[childCompletion.signal] ?? 1) : 1),
-		originalChildExitCode: childCompletion.exitCode,
-		originalChildSignal: childCompletion.signal,
-		mutationCategories,
-		diagnosticReportPath: null,
-	};
 }
 
 async function runInvokingRepositoryMutationCanaryCommand(): Promise<void> {

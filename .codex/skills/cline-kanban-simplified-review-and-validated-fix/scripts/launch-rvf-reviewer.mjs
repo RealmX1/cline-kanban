@@ -4,7 +4,7 @@
 //
 //   snapshot --worktree <dir> --round-dir <dir> --label <review|fix|…> --from <commit>
 //   launch   --seat <codex|agy|claude> --worktree <dir> --round-dir <dir> --prompt-file <file>
-//            [--seat-name <name>] [--claude-permission-mode <mode>] [--dry-run]
+//            [--seat-name <name>] [--claude-permission-mode <mode>] [--force-recheck-seat] [--dry-run]
 //   resume   --seat-dir <dir> [--message-file <file>] [--dry-run]
 //   summary  --round-dir <dir> [--min-delivered <n>] [--json]
 //
@@ -23,16 +23,34 @@ import {
 	readFileSync,
 	readlinkSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const META_SCHEMA_VERSION = 1;
+const SEAT_AVAILABILITY_CACHE_SCHEMA_VERSION = 1;
+const DEFAULT_SEAT_UNAVAILABLE_TTL_MS = 30 * 60 * 1000;
+const SEAT_AVAILABILITY_CACHE_PATH_ENV_VAR = "KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH";
+const SEAT_UNAVAILABLE_TTL_MS_ENV_VAR = "KANBAN_RVF_SEAT_UNAVAILABLE_TTL_MS";
+const SEAT_AVAILABILITY_LOCK_STALE_MS = 5_000;
+const SEAT_PROFILE_ENVIRONMENT_KEYS = {
+	claude: [
+		"HOME",
+		"CLAUDE_CONFIG_DIR",
+		"CLAUDE_CODE_OAUTH_TOKEN",
+		"ANTHROPIC_API_KEY",
+		"ANTHROPIC_AUTH_TOKEN",
+		"ANTHROPIC_BASE_URL",
+	],
+	codex: ["HOME", "CODEX_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+	agy: ["HOME", "GOOGLE_API_KEY", "GEMINI_API_KEY", "XDG_CONFIG_HOME"],
+};
 
 export const SEAT_PROFILES = {
 	codex: { harness: "Codex", model: "gpt-6.2-sol", effort: "xhigh" },
@@ -95,6 +113,7 @@ const REMOVED_ENVIRONMENT_KEYS = new Set([
 	"CLINE_KANBAN_ATTEMPT_ID",
 	"CLINE_KANBAN_PROJECT_PATH",
 	"KANBAN_VISUALIZATION_PUBLISH_COMMAND_JSON",
+	"KANBAN_ALLOW_FULL_TEST_SUITE",
 	"CLAUDECODE",
 	"CLAUDE_PID",
 	"CLAUDE_EFFORT",
@@ -162,6 +181,8 @@ export function buildReviewerEnvironment(parentEnvironment) {
 		}
 		environment[key] = value;
 	}
+	// 显式标记审核席会话：宿主机测试护栏据此硬拦截无文件过滤的全量重型测试，仅放行局部/单文件测试。
+	environment.KANBAN_RVF_REVIEWER_SESSION = "1";
 	return { environment, removedKeys: removedKeys.sort() };
 }
 
@@ -540,6 +561,151 @@ function readMeta(seatDirectoryPath) {
 	return JSON.parse(readFileSync(join(seatDirectoryPath, "meta.json"), "utf8"));
 }
 
+export function resolveSeatAvailabilityCachePath(environment) {
+	const explicitPath = environment?.[SEAT_AVAILABILITY_CACHE_PATH_ENV_VAR]?.trim();
+	if (explicitPath) return explicitPath;
+	return join(environment?.HOME || homedir(), ".cline", "kanban-test-ephemeral", "rvf-seat-availability-cache.json");
+}
+
+export function resolveSeatUnavailableTtlMs(environment) {
+	const raw = environment?.[SEAT_UNAVAILABLE_TTL_MS_ENV_VAR]?.trim();
+	if (!raw) return DEFAULT_SEAT_UNAVAILABLE_TTL_MS;
+	const parsed = Number.parseInt(raw, 10);
+	if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_SEAT_UNAVAILABLE_TTL_MS;
+	return parsed;
+}
+
+function readSeatAvailabilityCacheDocument(cachePath) {
+	if (!existsSync(cachePath)) {
+		return { schemaVersion: SEAT_AVAILABILITY_CACHE_SCHEMA_VERSION, entries: {} };
+	}
+	try {
+		const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
+		if (parsed && typeof parsed === "object" && parsed.entries && typeof parsed.entries === "object") {
+			return { schemaVersion: SEAT_AVAILABILITY_CACHE_SCHEMA_VERSION, entries: { ...parsed.entries } };
+		}
+	} catch {
+		// 缓存损坏时按空处理，不阻塞审核。
+	}
+	return { schemaVersion: SEAT_AVAILABILITY_CACHE_SCHEMA_VERSION, entries: {} };
+}
+
+export function resolveSeatAvailabilityCacheKey(seat, environment) {
+	const keys = SEAT_PROFILE_ENVIRONMENT_KEYS[seat] ?? ["HOME"];
+	const hash = createHash("sha256");
+	for (const key of keys) {
+		const value = environment?.[key] ?? "";
+		hash.update(`${key}=${value}\0`);
+	}
+	return `${seat}:${hash.digest("hex").slice(0, 16)}`;
+}
+
+function sleepSyncBrief(durationMs) {
+	const sharedArray = new Int32Array(new SharedArrayBuffer(4));
+	Atomics.wait(sharedArray, 0, 0, durationMs);
+}
+
+function withSeatAvailabilityCacheLock(cachePath, action) {
+	try {
+		mkdirSync(dirname(cachePath), { recursive: true });
+	} catch {
+		return null;
+	}
+	const lockDir = `${cachePath}.lock`;
+	let acquired = false;
+	for (let attempt = 0; attempt < 100; attempt += 1) {
+		try {
+			mkdirSync(lockDir);
+			acquired = true;
+			break;
+		} catch (error) {
+			if (error?.code !== "EEXIST") return null;
+			try {
+				const stats = statSync(lockDir);
+				if (Date.now() - stats.mtimeMs >= SEAT_AVAILABILITY_LOCK_STALE_MS) {
+					rmSync(lockDir, { recursive: true, force: true });
+					continue;
+				}
+			} catch {
+				continue;
+			}
+			sleepSyncBrief(10);
+		}
+	}
+	if (!acquired) return null;
+	try {
+		return action();
+	} catch {
+		return null;
+	} finally {
+		try {
+			rmSync(lockDir, { recursive: true, force: true });
+		} catch {
+			// 忽略锁清理失败。
+		}
+	}
+}
+
+function writeSeatAvailabilityCacheDocument(cachePath, document) {
+	const tempPath = `${cachePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+	try {
+		mkdirSync(dirname(cachePath), { recursive: true });
+		writeFileSync(tempPath, `${JSON.stringify(document, null, "\t")}\n`, "utf8");
+		renameSync(tempPath, cachePath);
+	} catch {
+		try {
+			rmSync(tempPath, { force: true });
+		} catch {
+			// 忽略残留临时文件清理失败。
+		}
+	}
+}
+
+export function readActiveSeatUnavailableCacheEntry(seat, environment, nowMs = Date.now()) {
+	const ttlMs = resolveSeatUnavailableTtlMs(environment);
+	if (ttlMs <= 0) return null;
+	const cachePath = resolveSeatAvailabilityCachePath(environment);
+	const document = readSeatAvailabilityCacheDocument(cachePath);
+	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment);
+	const entry = document.entries[cacheKey];
+	if (!entry || typeof entry.expiresAtIso !== "string") return null;
+	const expiresAtMs = Date.parse(entry.expiresAtIso);
+	if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) return null;
+	return entry;
+}
+
+export function recordSeatUnavailableCacheEntry(seat, reason, environment, nowMs = Date.now()) {
+	const ttlMs = resolveSeatUnavailableTtlMs(environment);
+	if (ttlMs <= 0) return null;
+	const cachePath = resolveSeatAvailabilityCachePath(environment);
+	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment);
+	return withSeatAvailabilityCacheLock(cachePath, () => {
+		const document = readSeatAvailabilityCacheDocument(cachePath);
+		const entry = {
+			seat,
+			cacheKey,
+			reason: String(reason ?? "unavailable").slice(0, 300),
+			recordedAtIso: new Date(nowMs).toISOString(),
+			expiresAtIso: new Date(nowMs + ttlMs).toISOString(),
+		};
+		document.entries[cacheKey] = entry;
+		writeSeatAvailabilityCacheDocument(cachePath, document);
+		return entry;
+	});
+}
+
+export function clearSeatUnavailableCacheEntry(seat, environment) {
+	const cachePath = resolveSeatAvailabilityCachePath(environment);
+	if (!existsSync(cachePath)) return;
+	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment);
+	withSeatAvailabilityCacheLock(cachePath, () => {
+		const document = readSeatAvailabilityCacheDocument(cachePath);
+		if (!(cacheKey in document.entries)) return;
+		delete document.entries[cacheKey];
+		writeSeatAvailabilityCacheDocument(cachePath, document);
+	});
+}
+
 function isProcessAlive(pid) {
 	if (!pid) return false;
 	try {
@@ -656,8 +822,20 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 	meta.worktreeChangedDuringRun = meta.invocations.some(
 		(entry) => entry.worktreeFingerprintAfter && entry.worktreeFingerprintAfter !== entry.worktreeFingerprintBefore,
 	);
-	if (classified.status === "delivered") writeFileSync(join(seatDirectoryPath, "report.md"), reportText);
+	if (classified.status === "delivered") {
+		writeFileSync(join(seatDirectoryPath, "report.md"), reportText);
+	}
+	// 先把席位终态落盘，再更新可选的本机不可用缓存，确保缓存路径异常绝不会让已结束席位停留在 running。
 	writeMeta(seatDirectoryPath, meta);
+	try {
+		if (classified.status === "delivered") {
+			clearSeatUnavailableCacheEntry(meta.seat, environment);
+		} else if (classified.status === "unavailable") {
+			recordSeatUnavailableCacheEntry(meta.seat, classified.reason, environment);
+		}
+	} catch {
+		// 可选缓存更新失败不影响席位结果与主流程。
+	}
 	process.stdout.write(
 		`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: classified.status === "delivered" ? join(seatDirectoryPath, "report.md") : null, worktreeChangedDuringRun: meta.worktreeChangedDuringRun }, null, "\t")}\n`,
 	);
@@ -714,6 +892,21 @@ async function runLaunch(options) {
 	}
 	mkdirSync(seatDirectoryPath, { recursive: true });
 	writeFileSync(join(seatDirectoryPath, "prompt.md"), promptText);
+	if (!options["force-recheck-seat"]) {
+		const cachedUnavailable = readActiveSeatUnavailableCacheEntry(seat, environment);
+		if (cachedUnavailable) {
+			// 未实际启动子进程时清空预生成的原生会话 ID，避免 summary 显示虚构 ID 或被 resume 误用。
+			meta.nativeSessionId = null;
+			meta.status = "unavailable";
+			meta.statusReason = `命中不可用缓存（${cachedUnavailable.recordedAtIso} 起至 ${cachedUnavailable.expiresAtIso}，可用 --force-recheck-seat 复探）：${cachedUnavailable.reason}`;
+			meta.availabilityCacheHit = cachedUnavailable;
+			writeMeta(seatDirectoryPath, meta);
+			process.stdout.write(
+				`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: null, worktreeChangedDuringRun: false, availabilityCacheHit: true }, null, "\t")}\n`,
+			);
+			return 1;
+		}
+	}
 	return runInvocation(seatDirectoryPath, meta, "launch", promptText, environment);
 }
 
@@ -899,7 +1092,7 @@ const SUBCOMMAND_OPTIONS = {
 	snapshot: { values: ["worktree", "round-dir", "label", "from"], flags: [] },
 	launch: {
 		values: ["seat", "worktree", "round-dir", "prompt-file", "seat-name", "claude-permission-mode"],
-		flags: ["dry-run"],
+		flags: ["dry-run", "force-recheck-seat"],
 	},
 	resume: { values: ["seat-dir", "message-file"], flags: ["dry-run"] },
 	summary: { values: ["round-dir", "min-delivered"], flags: ["json"] },
