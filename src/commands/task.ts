@@ -48,6 +48,7 @@ import {
 } from "../core/kanban-cli-invocation-environment-actor-claims";
 import { isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId } from "../core/peer-kanban-instance-ingress-procedure-classification";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-message-session-wake-failure-description";
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
 import { resolveSessionFacets } from "../core/session-activity";
@@ -324,7 +325,7 @@ export function createRuntimeTrpcClient(
 	});
 }
 
-async function resolveRuntimeWorkspace(
+export async function resolveRuntimeWorkspace(
 	projectPath: string | undefined,
 	cwd: string,
 	options: { autoCreateIfMissing?: boolean } = {},
@@ -336,7 +337,7 @@ async function resolveRuntimeWorkspace(
 }
 
 // 只需要「发请求用的项目 ID + 输出用的标签」的命令走这里：本机项目照旧解析，跨实例目标给出限定项目 ID。
-async function resolveRuntimeWorkspaceRequestTarget(
+export async function resolveRuntimeWorkspaceRequestTarget(
 	projectPath: string | undefined,
 	cwd: string,
 ): Promise<{ workspaceId: string; repoPath: string; peerInstanceTarget: ActivePeerInstanceTaskTarget | null }> {
@@ -584,6 +585,7 @@ async function listTasks(input: {
 	projectPath?: string;
 	column?: ListTaskColumn;
 	closureOutcome?: TaskClosureOutcome;
+	includeMovedOut?: boolean;
 }): Promise<JsonRecord> {
 	const workspace = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
@@ -599,10 +601,11 @@ async function listTasks(input: {
 		return boardColumn.cards
 			.filter(
 				(task) =>
-					!input.closureOutcome ||
-					(boardColumn.id === "trash" &&
-						resolveTaskClosureOutcomeForBoardColumn(boardColumn.id, task.taskClosureSummary) ===
-							input.closureOutcome),
+					(input.includeMovedOut === true || !isTaskCardMovedOutToPeerInstance(task)) &&
+					(!input.closureOutcome ||
+						(boardColumn.id === "trash" &&
+							resolveTaskClosureOutcomeForBoardColumn(boardColumn.id, task.taskClosureSummary) ===
+								input.closureOutcome)),
 			)
 			.map((task) => ({ task, columnId: boardColumn.id }));
 	});

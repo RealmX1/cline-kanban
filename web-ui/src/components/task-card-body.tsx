@@ -18,6 +18,8 @@ import {
 	Archive,
 	ArchiveRestore,
 	Check,
+	CheckCheck,
+	CirclePause,
 	ClipboardCheck,
 	Copy,
 	Eye,
@@ -846,7 +848,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 						machineWaitingBadgeSizeClassName,
 					)}
 				>
-					<Hourglass size={machineWaitingBadgeIconSize} className="shrink-0" />
+					<CirclePause size={machineWaitingBadgeIconSize} className="shrink-0" />
 					<span className="truncate">{terminalDeliveryContentionNotice.headline}</span>
 				</span>
 			),
@@ -1420,7 +1422,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 							onOpenChange={(open) =>
 								setOpenedQuickActionMenu((current) => (open ? "done" : current === "done" ? null : current))
 							}
-							icon={isMoveToTrashLoading ? <Spinner size={12} /> : <Archive size={12} />}
+							icon={isMoveToTrashLoading ? <Spinner size={12} /> : <CheckCheck size={12} />}
 							touchAdditionalActionTrigger="long_press_primary_button"
 							variant="status-green"
 							primaryLabel="结案"
@@ -1434,7 +1436,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 							}}
 						/>
 					) : null}
-					{columnId === "trash" && !card.taskShelvingState?.isShelved ? (
+					{columnId === "trash" && !card.taskShelvingState?.isShelved && Boolean(onRestoreFromTrash) ? (
 						<Tooltip
 							side="bottom"
 							content={

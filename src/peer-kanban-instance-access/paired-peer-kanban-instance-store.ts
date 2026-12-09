@@ -292,6 +292,28 @@ export async function mutatePairedPeerKanbanInstanceRecord(
 	});
 }
 
+export function normalizePairedPeerKanbanInstanceDisplayName(displayName: string): string {
+	const normalized = displayName
+		.replace(/\p{Cc}+/gu, " ")
+		.replace(/\s+/gu, " ")
+		.trim()
+		.slice(0, 80);
+	if (!normalized) throw new Error("已配对实例的显示名不能为空。");
+	return normalized;
+}
+
+export async function setPairedPeerKanbanInstanceDisplayName(
+	persistentKanbanInstanceId: string,
+	displayName: string,
+): Promise<PairedPeerKanbanInstanceSummary> {
+	const normalizedDisplayName = normalizePairedPeerKanbanInstanceDisplayName(displayName);
+	const updated = await mutatePairedPeerKanbanInstanceRecord(persistentKanbanInstanceId, (current) => ({
+		...current,
+		displayName: normalizedDisplayName,
+	}));
+	return summarizePairedPeerRecord(updated);
+}
+
 export async function removePairedPeerKanbanInstance(persistentKanbanInstanceId: string): Promise<boolean> {
 	return await pairedPeerStore.mutate((current) => {
 		const remaining = current.peers.filter(

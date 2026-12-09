@@ -32,6 +32,7 @@ import {
 	extractTaskSessionFactsForCrossProjectTaskViews,
 	type TaskSessionFactsForCrossProjectTaskViews,
 } from "../core/in-progress-task-detail-projection";
+import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { getDefaultProjectVisualIdentity, type ProjectVisualIdentity } from "../core/project-visual-identity";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
 import type { TaskCommandExecutionRecord } from "../core/task-command-execution-contract";
@@ -333,7 +334,8 @@ function createEmptyProjectTaskCounts(): RuntimeProjectTaskCounts {
 function countTasksByColumn(board: RuntimeBoardData): RuntimeProjectTaskCounts {
 	const counts = createEmptyProjectTaskCounts();
 	for (const column of board.columns) {
-		const count = column.cards.length;
+		// 已迁出墓碑卡不再属于本机活跃任务，过滤掉它们以消除旧设备上的 Review / In Progress 幽灵计数。
+		const count = column.cards.filter((card) => !isTaskCardMovedOutToPeerInstance(card)).length;
 		switch (column.id) {
 			case "backlog":
 				counts.backlog += count;

@@ -45,6 +45,7 @@ export function PeerTaskClaimDialogHostProvider({ children }: { children: ReactN
 			{children}
 			{request?.kind === "claim_to_this_instance" ? (
 				<ClaimTaskToThisInstanceDialog
+					key={`${request.remoteProjectId}:${request.taskId}`}
 					open
 					onOpenChange={(open) => !open && close()}
 					remoteProjectId={request.remoteProjectId}
@@ -52,10 +53,14 @@ export function PeerTaskClaimDialogHostProvider({ children }: { children: ReactN
 				/>
 			) : null}
 			{request?.kind === "claim_project_to_this_instance" ? (
-				<ClaimProjectToThisInstanceDialog remoteProjectId={request.remoteProjectId} onClose={close} />
+				<ClaimProjectToThisInstanceDialog
+					key={request.remoteProjectId}
+					remoteProjectId={request.remoteProjectId}
+					onClose={close}
+				/>
 			) : null}
 			{request?.kind === "claim_progress" ? (
-				<Dialog open onOpenChange={(open) => !open && close()}>
+				<Dialog key={request.claimId} open onOpenChange={(open) => !open && close()}>
 					<DialogHeader title="认领进度" />
 					<DialogBody>
 						<PeerTaskClaimProgressView claimId={request.claimId} />

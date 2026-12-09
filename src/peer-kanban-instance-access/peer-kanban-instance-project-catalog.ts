@@ -18,6 +18,7 @@ import {
 	performPeerKanbanInstanceIngressHandshakeAsAccessor,
 	resolvePeerKanbanInstanceCompatibility,
 } from "./peer-kanban-instance-access-local-administration";
+import { recordLastObservedOwningDisplayNameForPeer } from "./peer-kanban-instance-active-endpoint-registry";
 import {
 	classifyPeerKanbanInstanceIngressRequestFailure,
 	createPeerKanbanInstanceIngressTrpcClient,
@@ -160,6 +161,15 @@ export async function readPeerKanbanInstanceProjectCatalog(
 			requestTimeoutMs,
 		}).projects.list.query();
 		const handshakeResponse = await handshake;
+		if (
+			handshakeResponse &&
+			handshakeResponse.owningPersistentKanbanInstanceId === record.persistentKanbanInstanceId
+		) {
+			recordLastObservedOwningDisplayNameForPeer(
+				record.persistentKanbanInstanceId,
+				handshakeResponse.owningDisplayName,
+			);
+		}
 		const roundTripLatencyMs = Math.max(0, Date.now() - startedAt);
 		const projects = qualifyProjectSummariesFromOwningKanbanInstance(
 			response.projects,

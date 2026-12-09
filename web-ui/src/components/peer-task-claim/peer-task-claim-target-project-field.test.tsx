@@ -3,13 +3,17 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClaimProjectToThisInstanceDialog } from "@/components/peer-task-claim/claim-project-to-this-instance-dialog";
 import { ClaimTaskToThisInstanceDialog } from "@/components/peer-task-claim/claim-task-to-this-instance-dialog";
+import {
+	PeerTaskClaimDialogHostProvider,
+	usePeerTaskClaimDialogHost,
+} from "@/components/peer-task-claim/peer-task-claim-dialog-host";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 const claimQuery = vi.hoisted(() => ({
 	previewPeerTaskClaim: vi.fn(),
 	startPeerTaskClaimFromExplicitUserGesture: vi.fn(),
-	readPeerTaskClaimRecord: vi.fn(async () => null),
-	readPeerTaskClaimRecords: vi.fn(async () => []),
+	readPeerTaskClaimRecord: vi.fn<() => Promise<unknown>>(async () => null),
+	readPeerTaskClaimRecords: vi.fn<() => Promise<unknown[]>>(async () => []),
 	listClaimableSourceTasksOfPeerProject: vi.fn(),
 	discardPeerTaskClaimFromExplicitUserGesture: vi.fn(),
 	copyPeerTaskClaimAsIndependentTaskFromExplicitUserGesture: vi.fn(),
@@ -364,5 +368,221 @@ describe("认领对话框的目标项目", () => {
 				targetProjectRegistration: expect.objectContaining({ repositoryPath: FOUND_PATH }),
 			}),
 		);
+	});
+
+	function makeClaimRecord(overrides: Record<string, unknown> = {}) {
+		return {
+			claimId: "claim-1",
+			phase: "copying",
+			sourcePeerInstance: {
+				persistentKanbanInstanceId: SOURCE_INSTANCE_ID,
+				displayName: "Peer A",
+			},
+			sourceTask: {
+				workspaceId: "ws-a",
+				taskId: "t1",
+				taskIncarnationCreatedAtEpochMs: 3,
+			},
+			sourceTaskTitle: "要认领的卡",
+			reservedTargetTaskId: "local-1",
+			sourceWaitingFor: null,
+			sessionImport: null,
+			sideStoreImport: null,
+			outcome: null,
+			rejectionBlockers: [],
+			notices: [],
+			lastError: null,
+			copyReconciliation: null,
+			...overrides,
+		};
+	}
+
+	it("宿主切换认领对象时按 key 重新挂载，避免旧 claimId 串线到新卡", async () => {
+		claimQuery.previewPeerTaskClaim.mockImplementation(async (input: { taskIds: string[] }) =>
+			previewResponse({
+				targetProjectCandidates: [{ workspaceId: "ws-local", name: "Local", path: "/repos/local" }],
+				selectedTargetWorkspaceId: "ws-local",
+				existingOpenClaims:
+					input.taskIds[0] === "task-a" ? [{ claimId: "claim-a", sourceTaskId: "task-a", phase: "copying" }] : [],
+			}),
+		);
+		claimQuery.readPeerTaskClaimRecord.mockResolvedValue(
+			makeClaimRecord({
+				claimId: "claim-a",
+				phase: "copying",
+				sourceTask: { workspaceId: "ws-a", taskId: "task-a", taskIncarnationCreatedAtEpochMs: 3 },
+			}),
+		);
+
+		let hostOpen!: NonNullable<ReturnType<typeof usePeerTaskClaimDialogHost>>["open"];
+		function HostTrigger() {
+			const host = usePeerTaskClaimDialogHost();
+			if (host) hostOpen = host.open;
+			return null;
+		}
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<PeerTaskClaimDialogHostProvider>
+						<HostTrigger />
+					</PeerTaskClaimDialogHostProvider>
+				</TooltipProvider>,
+			),
+		);
+
+		await act(async () => {
+			hostOpen({ kind: "claim_to_this_instance", remoteProjectId: `${SOURCE_INSTANCE_ID}~ws-a`, taskId: "task-a" });
+		});
+		expect(claimQuery.previewPeerTaskClaim).toHaveBeenCalledWith(expect.objectContaining({ taskIds: ["task-a"] }));
+
+		// 切到 task-b：必须重新挂载并发起 task-b 预检，不得沿用 claim-a。
+		await act(async () => {
+			hostOpen({ kind: "claim_to_this_instance", remoteProjectId: `${SOURCE_INSTANCE_ID}~ws-a`, taskId: "task-b" });
+		});
+		expect(claimQuery.previewPeerTaskClaim).toHaveBeenCalledWith(expect.objectContaining({ taskIds: ["task-b"] }));
+		expect(document.body.querySelector('[data-floating-form-ownership-label=""]')?.textContent).toContain("task-b");
+		expect(buttonWithText("关闭（认领在后台继续）")).toBeUndefined();
+	});
+
+	it("单卡认领在发起期阻止关闭，转为独立副本对账分叉时标红并冻结耗时（父重渲染不漂移）", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-09T12:00:00.000Z"));
+		try {
+			claimQuery.previewPeerTaskClaim.mockResolvedValue(
+				previewResponse({
+					targetProjectCandidates: [{ workspaceId: "ws-local", name: "Local", path: "/repos/local" }],
+					selectedTargetWorkspaceId: "ws-local",
+				}),
+			);
+			let resolveStart!: (value: { claims: Array<{ claimId: string }>; notStarted: unknown[] }) => void;
+			claimQuery.startPeerTaskClaimFromExplicitUserGesture.mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveStart = resolve;
+				}),
+			);
+			claimQuery.readPeerTaskClaimRecord.mockResolvedValue(
+				makeClaimRecord({
+					claimId: "claim-copy-1",
+					phase: "copied_as_independent_task",
+					copyReconciliation: { state: "diverged", detail: "双边历史已分叉" },
+				}),
+			);
+			const onOpenChange = vi.fn();
+			const renderDialog = (extraKey = 0) =>
+				root.render(
+					<TooltipProvider>
+						<div data-rerender={extraKey}>
+							<ClaimTaskToThisInstanceDialog
+								open
+								onOpenChange={(nextOpen) => onOpenChange(nextOpen)}
+								remoteProjectId={`${SOURCE_INSTANCE_ID}~ws-a`}
+								taskId="t1"
+							/>
+						</div>
+					</TooltipProvider>,
+				);
+			await act(async () => renderDialog(0));
+
+			// 点击发起后，处于 isStarting 阶段，Cancel 与关闭按钮不得关闭弹窗。
+			await act(async () => {
+				buttonWithText("认领到本机")?.click();
+			});
+			expect(buttonWithText("取消")?.disabled).toBe(true);
+			await act(async () => {
+				document.body.querySelector<HTMLButtonElement>('button[aria-label="关闭认领任务到本机"]')?.click();
+			});
+			expect(onOpenChange).not.toHaveBeenCalledWith(false);
+
+			await act(async () => {
+				vi.advanceTimersByTime(4000);
+				resolveStart({ claims: [{ claimId: "claim-copy-1" }], notStarted: [] });
+			});
+			await act(async () => {
+				await Promise.resolve();
+			});
+
+			expect(
+				document.body
+					.querySelector('[data-floating-form-submission-bar=""]')
+					?.getAttribute("data-submission-status"),
+			).toBe("failed");
+			const frozenElapsed = document.body.querySelector('[data-floating-form-submission-elapsed=""]')?.textContent;
+			expect(frozenElapsed).toBe("4s");
+
+			// 推进时间并触发父组件以新闭包重渲染，失败耗时仍保持冻结。
+			await act(async () => {
+				vi.advanceTimersByTime(9000);
+				renderDialog(1);
+			});
+			expect(document.body.querySelector('[data-floating-form-submission-elapsed=""]')?.textContent).toBe(
+				frozenElapsed,
+			);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("整项目认领在记录缺失且无进行中任务时标红而非永久停留在 running", async () => {
+		vi.useFakeTimers();
+		try {
+			claimQuery.listClaimableSourceTasksOfPeerProject.mockResolvedValue({
+				tasks: [
+					{ taskId: "t1", title: "一", boardColumnId: "in_progress" },
+					{ taskId: "t2", title: "二", boardColumnId: "in_progress" },
+				],
+				truncated: false,
+			});
+			claimQuery.previewPeerTaskClaim.mockResolvedValue(
+				previewResponse({
+					source: {
+						...previewResponse().source,
+						tasks: [
+							...previewResponse().source.tasks,
+							{ ...previewResponse().source.tasks[0], taskId: "t2", title: "第二张" },
+						],
+					},
+					targetProjectCandidates: [{ workspaceId: "ws-local", name: "Local", path: "/repos/local" }],
+					selectedTargetWorkspaceId: "ws-local",
+				}),
+			);
+			claimQuery.startPeerTaskClaimFromExplicitUserGesture.mockResolvedValue({
+				claims: [{ claimId: "c1" }, { claimId: "c2" }],
+				notStarted: [],
+			});
+			// 只返回了 1/2 条记录且该条已 active，另一条记录缺失。
+			claimQuery.readPeerTaskClaimRecords.mockResolvedValue([
+				makeClaimRecord({
+					claimId: "c1",
+					phase: "active",
+				}),
+			]);
+
+			const onClose = vi.fn();
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<ClaimProjectToThisInstanceDialog
+							remoteProjectId={`${SOURCE_INSTANCE_ID}~ws-a`}
+							onClose={() => onClose()}
+						/>
+					</TooltipProvider>,
+				),
+			);
+			await act(async () => {
+				buttonWithText("认领 2 张卡到本机")?.click();
+			});
+			await act(async () => {
+				await Promise.resolve();
+			});
+
+			expect(onClose).not.toHaveBeenCalled();
+			expect(
+				document.body
+					.querySelector('[data-floating-form-submission-bar=""]')
+					?.getAttribute("data-submission-status"),
+			).toBe("failed");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

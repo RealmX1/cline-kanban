@@ -298,7 +298,7 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 					await deps.setActiveWorkspace(context.workspaceId, context.repoPath);
 				}
 				const taskCounts = await deps.summarizeProjectTaskCounts(context.workspaceId, context.repoPath);
-				void deps.broadcastRuntimeProjectsUpdated(context.workspaceId);
+				await deps.broadcastRuntimeProjectsUpdated(context.workspaceId);
 				return {
 					ok: true,
 					project: {

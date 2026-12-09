@@ -48,16 +48,26 @@ import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 import { describePeerInstanceReleaseDestination } from "@/utils/peer-task-claim-card-presentation";
 
-// 已迁出的墓碑卡在「已迁出」分区里：精简行上写明去向，免得和本机还在做的卡混在一起。
+// 已迁出的墓碑卡在「已迁出」分区里：精简行上写明去向及已同步的终态，免得和本机还在做的卡混在一起。
 function CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice({
 	transfer,
 }: {
 	transfer: Extract<RuntimeTaskPeerInstanceOwnershipTransfer, { role: "releasing_to_peer_instance" }>;
 }): ReactElement {
 	const localInstanceId = useLocalPersistentKanbanInstanceId();
+	const terminalKind = transfer.claimedTaskTerminalState?.terminalKind;
+	const terminalSuffix =
+		terminalKind === "done" ? " · 已完成" : terminalKind === "permanently_deleted" ? " · 已删除" : "";
+	const title =
+		terminalKind === "done"
+			? "只读的已迁出卡，迁移后的任务已在对方实例结案（Done）。"
+			: terminalKind === "permanently_deleted"
+				? "只读的已迁出卡，迁移后的任务已在对方实例永久删除。"
+				: "只读的已迁出卡，迁移后的卡在对方实例上继续。";
 	return (
-		<span className="shrink-0 text-text-secondary" title="只读的已迁出卡，迁移后的卡在对方实例上继续。">
+		<span className="shrink-0 text-text-secondary" title={title}>
 			已迁到{describePeerInstanceReleaseDestination(transfer, localInstanceId)}
+			{terminalSuffix}
 		</span>
 	);
 }
@@ -339,7 +349,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									</span>
 								)}
 							{entry.ownedBackgroundWorkWaitingStatus && (
-								<span className="text-status-orange">
+								<span className="text-status-purple">
 									{
 										{
 											background_execution_running: "后台执行中",

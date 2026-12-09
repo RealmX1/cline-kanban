@@ -100,6 +100,7 @@ export interface AgentConversationChatPanelProps {
 	// 只读模式（如跨实例 read 档位或临时断连）：保留结构化消息渲染，禁用输入框与写按钮。
 	isReadOnly?: boolean;
 	readOnlyNotice?: string | null;
+	readOnlyNoticeAction?: React.ReactNode;
 }
 
 export const AgentConversationChatPanel = React.forwardRef<
@@ -140,6 +141,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 		turnProjection = null,
 		isReadOnly = false,
 		readOnlyNotice = null,
+		readOnlyNoticeAction = null,
 	},
 	ref,
 ): ReactElement {
@@ -369,9 +371,12 @@ export const AgentConversationChatPanel = React.forwardRef<
 				<div
 					role="status"
 					data-agent-conversation-chat-readonly-notice=""
-					className="shrink-0 border-b border-border bg-surface-2 px-3 py-2 text-xs text-text-secondary"
+					className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-2 text-xs text-text-secondary"
 				>
-					{readOnlyNotice}
+					<span className="min-w-0 flex-1">{readOnlyNotice}</span>
+					{readOnlyNoticeAction ? (
+						<div className="flex shrink-0 items-center gap-1.5">{readOnlyNoticeAction}</div>
+					) : null}
 				</div>
 			) : null}
 			{/* 会话级工具条。目前只承载「换通话通道」一个动作，故仅当该会话真能切换时才占一行高度

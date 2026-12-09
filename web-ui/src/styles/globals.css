@@ -24,10 +24,19 @@
 	from { opacity: 0; transform: scale(0.85); }
 	to { opacity: 1; transform: scale(1); }
 }
+@keyframes kb-floating-form-progress-indeterminate {
+	0% { transform: translateX(-100%); }
+	100% { transform: translateX(350%); }
+}
 .daily-work-progress-reveal { animation: daily-work-progress-reveal 180ms ease-out; }
 .daily-work-progress-celebration { animation: daily-work-progress-celebration 220ms ease-out; }
+.kb-floating-form-progress-indeterminate {
+	animation: kb-floating-form-progress-indeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
 @media (prefers-reduced-motion: reduce) {
-	.daily-work-progress-reveal, .daily-work-progress-celebration { animation: none; }
+	.daily-work-progress-reveal,
+	.daily-work-progress-celebration,
+	.kb-floating-form-progress-indeterminate { animation: none; }
 }
 
 @theme {
@@ -62,6 +71,7 @@
 	--color-status-blue: #4C9AFF;
 	--color-status-green: #3FB950;
 	--color-status-orange: #D29922;
+	--color-status-orange-fg: #000000;
 	--color-status-red: #F85149;
 	--color-status-purple: #A371F7;
 	--color-status-gold: #D4A72C;
@@ -1307,6 +1317,17 @@ body,
 }
 
 [data-theme="light"], [data-theme="overcast"], [data-theme="solarized-light"], [data-theme="latte"], [data-theme="high-contrast-light"] {
+	--color-status-blue: #0969DA;
+	--color-status-green: #1A7F37;
+	--color-status-orange: #B45309;
+	--color-status-orange-fg: #FFFFFF;
+	--color-status-red: #CF222E;
+	--color-status-purple: #8250DF;
+	--color-status-gold: #8A5A00;
+	--color-status-violet: #6D28D9;
+	--color-status-rose: #BE123C;
+	--color-status-cyan: #0E7490;
+	--color-status-lime: #4D7C0F;
 	--color-project-identity-slate: #475569;
 	--color-project-identity-blue: #1D4ED8;
 	--color-project-identity-cyan: #0E7490;
@@ -1352,4 +1373,15 @@ body,
 .kb-task-card-side-attachments [data-related-tasks-preview-trigger] > span {
 	min-width: 0;
 	overflow-wrap: anywhere;
+}
+
+/* 强制配色模式会改写 background-color 为按钮底色，导致 CSS mask 图标隐身；显式使用系统按钮前景色保证明暗强制配色皆可见。 */
+@media (forced-colors: active) {
+	[data-open-target-icon] {
+		forced-color-adjust: none;
+		background-color: ButtonText !important;
+	}
+	button:disabled [data-open-target-icon] {
+		background-color: GrayText !important;
+	}
 }

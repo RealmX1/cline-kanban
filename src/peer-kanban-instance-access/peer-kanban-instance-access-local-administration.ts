@@ -1,3 +1,5 @@
+import { homedir, userInfo } from "node:os";
+import { resolve } from "node:path";
 import {
 	decodePeerKanbanInstancePairingCode,
 	encodePeerKanbanInstancePairingCode,
@@ -20,6 +22,7 @@ import {
 	type PersistentKanbanInstanceIdentity,
 	type UpdatePairedPeerKanbanInstanceEndpointsRequest,
 } from "../core/peer-kanban-instance-access-contract";
+import { getKanbanRuntimeHost, getKanbanRuntimePort } from "../core/runtime-endpoint";
 import {
 	bindPeerKanbanInstanceAccessGrantToAccessorInstance,
 	issuePeerKanbanInstanceAccessGrant,
@@ -27,6 +30,7 @@ import {
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	defaultLabelForPeerKanbanInstanceIngressEndpointKind,
+	findPairedPeerKanbanInstanceRecordWithAccessToken,
 	inferPeerKanbanInstanceIngressEndpointKind,
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
 	mutatePairedPeerKanbanInstanceRecord,
@@ -36,17 +40,23 @@ import {
 	type PairedPeerKanbanInstanceRecordWithAccessToken,
 	resolveEffectiveEndpointOfPairedPeerRecord,
 	resolvePairedPeerKanbanInstanceByNameOrId,
+	setPairedPeerKanbanInstanceDisplayName,
 	summarizePairedPeerRecord,
 	upsertPairedPeerKanbanInstance,
 } from "./paired-peer-kanban-instance-store";
+import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "./peer-kanban-instance-access-json-document-store";
 import {
 	bumpPeerKanbanInstanceConfigurationGeneration,
 	clearRuntimePeerKanbanInstanceTracking,
 	disconnectLivePeerTerminalForwardingsForPeer,
+	getLastObservedOwningDisplayNameForPeer,
+	getPeerKanbanInstanceConfigurationGeneration,
 	getRuntimeActiveIngressEndpointIdForPeer,
 	getRuntimePeerKanbanInstanceLiveObservation,
 	notifyPairedPeerConfigurationChanged,
+	recordLastObservedOwningDisplayNameForPeer,
 	setRuntimeActiveIngressEndpointIdForPeer,
+	triggerForceRecheckPeerKanbanInstance,
 } from "./peer-kanban-instance-active-endpoint-registry";
 import {
 	getActivePeerKanbanInstanceIngressTlsCertificateSha256Fingerprint,
@@ -80,6 +90,21 @@ export interface LocalKanbanInstancePeerAccessOverview {
 	kanbanRuntimeCodeVersion: string;
 	activeIngressTlsCertificateSha256Fingerprint: string | null;
 	configuredIngressTlsCertificateSha256Fingerprint: string | null;
+	runtimeMainHost: string;
+	runtimeMainPort: number;
+	storageDirectoryPath: string;
+	isUsingDefaultHomeStorageRoot: boolean;
+	settingsReadErrorMessage?: string | null;
+}
+
+function isUsingDefaultOsHomeStorageRoot(): boolean {
+	try {
+		const osHome = userInfo().homedir;
+		if (!osHome) return true;
+		return resolve(homedir()) === resolve(osHome);
+	} catch {
+		return true;
+	}
 }
 
 async function resolveConfiguredIngressTlsCertificateSha256FingerprintStrict(
@@ -110,11 +135,28 @@ async function resolveConfiguredIngressTlsCertificateSha256FingerprintBestEffort
 	}
 }
 
-export async function describeLocalKanbanInstanceForPeerAccess(): Promise<LocalKanbanInstancePeerAccessOverview> {
-	const [identity, settings] = await Promise.all([
-		readOrCreatePersistentKanbanInstanceIdentity(),
-		readPeerKanbanInstanceAccessLocalSettings(),
-	]);
+const EMPTY_LOCAL_PEER_ACCESS_SETTINGS: PeerKanbanInstanceAccessLocalSettings = {
+	acceptsNewTasksFromPeerInstances: false,
+	releasesTasksToPeerInstances: false,
+	ingressListener: null,
+};
+
+export async function describeLocalKanbanInstanceForPeerAccess(options?: {
+	tolerateCorruptSettingsForDiagnostics?: boolean;
+}): Promise<LocalKanbanInstancePeerAccessOverview> {
+	const identity = await readOrCreatePersistentKanbanInstanceIdentity();
+	let settings: PeerKanbanInstanceAccessLocalSettings;
+	let settingsReadErrorMessage: string | null = null;
+	if (options?.tolerateCorruptSettingsForDiagnostics) {
+		try {
+			settings = await readPeerKanbanInstanceAccessLocalSettings();
+		} catch (error) {
+			settings = EMPTY_LOCAL_PEER_ACCESS_SETTINGS;
+			settingsReadErrorMessage = error instanceof Error ? error.message : String(error);
+		}
+	} else {
+		settings = await readPeerKanbanInstanceAccessLocalSettings();
+	}
 	const configuredIngressTlsCertificateSha256Fingerprint =
 		await resolveConfiguredIngressTlsCertificateSha256FingerprintBestEffort(identity, settings);
 	return {
@@ -124,6 +166,11 @@ export async function describeLocalKanbanInstanceForPeerAccess(): Promise<LocalK
 		kanbanRuntimeCodeVersion: KANBAN_RUNTIME_CODE_VERSION_FOR_PEER_INSTANCE_ACCESS,
 		activeIngressTlsCertificateSha256Fingerprint: getActivePeerKanbanInstanceIngressTlsCertificateSha256Fingerprint(),
 		configuredIngressTlsCertificateSha256Fingerprint,
+		runtimeMainHost: getKanbanRuntimeHost(),
+		runtimeMainPort: getKanbanRuntimePort(),
+		storageDirectoryPath: getPeerKanbanInstanceAccessStorageDirectoryPath(),
+		isUsingDefaultHomeStorageRoot: isUsingDefaultOsHomeStorageRoot(),
+		...(settingsReadErrorMessage ? { settingsReadErrorMessage } : {}),
 	};
 }
 
@@ -369,9 +416,17 @@ export async function checkPairedPeerKanbanInstanceRecord(
 	options: {
 		explicitEndpoint?: PeerKanbanInstanceIngressEndpointEntry;
 		requestTimeoutMs?: number;
+		observeAccessTokenRejection?: boolean;
+		shouldObserveAccessTokenRejection?: () => boolean;
 	} = {},
 ): Promise<PairedPeerKanbanInstanceCheckResult> {
-	const outbound = buildOutboundEndpointFromPairedPeerRecord(record, options.explicitEndpoint);
+	const baseOutbound = buildOutboundEndpointFromPairedPeerRecord(record, options.explicitEndpoint);
+	const outbound: PeerKanbanInstanceIngressEndpoint =
+		options.observeAccessTokenRejection === false
+			? { ...baseOutbound, shouldObserveAccessTokenRejection: () => false }
+			: options.shouldObserveAccessTokenRejection
+				? { ...baseOutbound, shouldObserveAccessTokenRejection: options.shouldObserveAccessTokenRejection }
+				: baseOutbound;
 	const startedAt = Date.now();
 	try {
 		const handshake = await performPeerKanbanInstanceIngressHandshakeAsAccessor(outbound, {
@@ -388,6 +443,7 @@ export async function checkPairedPeerKanbanInstanceRecord(
 				message: "入口地址现在应答的是另一个实例；请核对地址或重新配对。",
 			};
 		}
+		recordLastObservedOwningDisplayNameForPeer(record.persistentKanbanInstanceId, handshake.owningDisplayName);
 		return {
 			reachable: true,
 			handshake,
@@ -425,6 +481,38 @@ export async function checkPairedPeerKanbanInstanceByNameOrId(nameOrId: string):
 	return { peer: summarizePairedPeerRecord(record), check: await checkPairedPeerKanbanInstanceRecord(record) };
 }
 
+export async function recheckPairedPeerKanbanInstanceByNameOrId(nameOrId: string): Promise<{
+	peer: PairedPeerKanbanInstanceSummary;
+	check: PairedPeerKanbanInstanceCheckResult;
+	recheckTriggeredInRuntime: boolean;
+}> {
+	const initialRecord = await resolvePairedPeerKanbanInstanceByNameOrId(nameOrId);
+	const peerId = initialRecord.persistentKanbanInstanceId;
+	const recheckTriggeredInRuntime = await triggerForceRecheckPeerKanbanInstance(peerId).catch(() => false);
+	// 必须在异步读取记录前捕获配置代次：若读盘期间完成重新配对（代次递增），即便读回旧令牌也不得把旧令牌的 401 算到新配对上。
+	const configGenBeforeRead = getPeerKanbanInstanceConfigurationGeneration(peerId);
+	const latestRecord = await findPairedPeerKanbanInstanceRecordWithAccessToken(peerId);
+	if (!latestRecord) {
+		throw new Error(`已配对实例「${initialRecord.displayName}」已被移除。`);
+	}
+	const check = await checkPairedPeerKanbanInstanceRecord(latestRecord, {
+		shouldObserveAccessTokenRejection: () =>
+			getPeerKanbanInstanceConfigurationGeneration(peerId) === configGenBeforeRead,
+	});
+	return { peer: summarizePairedPeerRecord(latestRecord), check, recheckTriggeredInRuntime };
+}
+
+export async function renamePairedPeerKanbanInstance(
+	instance: string,
+	displayName: string,
+): Promise<PairedPeerKanbanInstanceSummary> {
+	const record = await resolvePairedPeerKanbanInstanceByNameOrId(instance);
+	const updated = await setPairedPeerKanbanInstanceDisplayName(record.persistentKanbanInstanceId, displayName);
+	bumpPeerKanbanInstanceConfigurationGeneration(updated.persistentKanbanInstanceId);
+	await notifyPairedPeerConfigurationChanged(updated.persistentKanbanInstanceId);
+	return updated;
+}
+
 export async function probePairedPeerKanbanInstanceEndpointsByNameOrId(nameOrId: string): Promise<{
 	peer: PairedPeerKanbanInstanceSummary;
 	probes: Array<{
@@ -439,7 +527,11 @@ export async function probePairedPeerKanbanInstanceEndpointsByNameOrId(nameOrId:
 		record.ingressEndpoints.map(async (endpoint) => ({
 			endpoint,
 			isActive: endpoint.id === effective.id,
-			check: await checkPairedPeerKanbanInstanceRecord(record, { explicitEndpoint: endpoint }),
+			// 并行探测多个候选地址时，单个旧备用地址误返 401 不得触发全对端撤权清理本机离线缓存。
+			check: await checkPairedPeerKanbanInstanceRecord(record, {
+				explicitEndpoint: endpoint,
+				observeAccessTokenRejection: false,
+			}),
 		})),
 	);
 	return { peer: summarizePairedPeerRecord(record), probes };
@@ -504,6 +596,7 @@ export async function updatePairedPeerKanbanInstanceEndpoints(
 					`目标端点「${candidate.label}」（${candidate.baseUrl}）应答的实例是「${handshake.owningDisplayName}」，与已配对的「${existing.displayName}」不一致，已拒绝修改。`,
 				);
 			}
+			recordLastObservedOwningDisplayNameForPeer(existing.persistentKanbanInstanceId, handshake.owningDisplayName);
 			verifiedHandshake = handshake;
 		}
 	}
@@ -521,7 +614,8 @@ export async function updatePairedPeerKanbanInstanceEndpoints(
 		});
 		return {
 			...current,
-			displayName: verifiedHandshake?.owningDisplayName ?? current.displayName,
+			// 保留用户在本机编辑的显示名，不再被远端握手自报名静默覆写；远端自报名仅作内存只读对照提示。
+			displayName: current.displayName,
 			ingressBaseUrl: nextActiveEndpoint.baseUrl,
 			ingressEndpoints: nextEndpoints,
 			activeIngressEndpointId: nextActiveEndpoint.id,
@@ -593,6 +687,7 @@ export async function listPairedPeerKanbanInstancesWithLiveStatus(): Promise<Pai
 			releasesTasksToPeerInstances: live?.releasesTasksToPeerInstances ?? null,
 			peerProtocolVersionCompatible: live?.peerProtocolVersionCompatible ?? null,
 			lastObservedRoundTripLatencyMs: live?.lastObservedRoundTripLatencyMs ?? null,
+			lastObservedOwningDisplayName: getLastObservedOwningDisplayNameForPeer(record.persistentKanbanInstanceId),
 		};
 	});
 }

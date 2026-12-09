@@ -238,12 +238,22 @@ function MovedOutNotice({
 			)
 		: null;
 	const destination = describePeerInstanceReleaseDestination(transfer, localInstanceId);
+	const terminalState = transfer.claimedTaskTerminalState;
+	const terminalSuffix =
+		terminalState?.terminalKind === "done"
+			? " · 已完成"
+			: terminalState?.terminalKind === "permanently_deleted"
+				? " · 已删除"
+				: "";
+	const canOpenClaimed = Boolean(
+		claimed && claimedProject && host && terminalState?.terminalKind !== "permanently_deleted",
+	);
 	return (
 		<NoticeChip
 			tone="neutral"
 			icon={<ArrowUpRight size={10} aria-hidden />}
 			onClick={
-				claimed && claimedProject && host
+				canOpenClaimed && claimed && claimedProject && host
 					? () =>
 							host.onOpenTaskInProject(
 								claimedProject.id,
@@ -253,14 +263,21 @@ function MovedOutNotice({
 					: undefined
 			}
 			tooltip={
-				claimedProject
-					? `这张卡已迁到${destination}继续，这里是只读的已迁出卡。点击打开迁移后的卡。`
-					: movedToThisInstance
-						? "这张卡已迁到本机继续，这里是只读的已迁出卡；本机找不到迁移后的那张卡（可能已删除）。"
-						: `这张卡已迁到「${peerName}」继续，这里是只读的已迁出卡。本机没有与「${peerName}」配对，打不开迁移后的卡。`
+				terminalState?.terminalKind === "permanently_deleted"
+					? `这张卡已迁到${destination}，并已在对方实例永久删除；本机保留只读墓碑记录。`
+					: terminalState?.terminalKind === "done"
+						? canOpenClaimed
+							? `这张卡已迁到${destination}并已结案（Done）；本机为只读墓碑卡。点击打开对方的已结案卡。`
+							: `这张卡已迁到${destination}并已结案（Done）；本机为只读墓碑卡。`
+						: claimedProject
+							? `这张卡已迁到${destination}继续，这里是只读的已迁出卡。点击打开迁移后的卡。`
+							: movedToThisInstance
+								? "这张卡已迁到本机继续，这里是只读的已迁出卡；本机找不到迁移后的那张卡（可能已删除）。"
+								: `这张卡已迁到「${peerName}」继续，这里是只读的已迁出卡。本机没有与「${peerName}」配对，打不开迁移后的卡。`
 			}
 		>
 			已迁到{destination}
+			{terminalSuffix}
 		</NoticeChip>
 	);
 }

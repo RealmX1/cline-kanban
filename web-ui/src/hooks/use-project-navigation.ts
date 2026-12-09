@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import { buildProjectPathname, parseProjectIdFromPathname } from "@/hooks/app-utils";
@@ -84,7 +84,7 @@ export interface UseProjectNavigationResult {
 	clearNumericSlotGroupNumber: (slotNumber: ProjectNumericSlotGroupNumber) => void;
 	handleSelectProject: (projectId: string) => void;
 	handleAddProject: () => void;
-	handleAddProjectSuccess: (projectId: string) => void;
+	handleAddProjectSuccess: (projectId: string) => Promise<void>;
 	handleGetPermanentDeletionPreview: (projectId: string) => Promise<RuntimeProjectPermanentDeletionPreview | null>;
 	handlePermanentlyDeleteProjectData: (
 		input: RuntimeProjectPermanentDeletionRequest,
@@ -176,13 +176,136 @@ export function useProjectNavigation({
 		[currentProjectId, onProjectSwitchStart, requestedProjectId],
 	);
 
-	const handleAddProjectSuccess = useCallback(
-		(projectId: string) => {
-			setPendingAddedProjectId(projectId);
-			handleSelectProject(projectId);
-		},
-		[handleSelectProject],
-	);
+	const latestProjectNavigationStateRef = useRef({
+		projects,
+		currentProjectId,
+		requestedProjectId,
+		isProjectSwitching,
+		hasReceivedSnapshot,
+		workspaceState,
+	});
+	latestProjectNavigationStateRef.current = {
+		projects,
+		currentProjectId,
+		requestedProjectId,
+		isProjectSwitching,
+		hasReceivedSnapshot,
+		workspaceState,
+	};
+	const handleSelectProjectRef = useRef(handleSelectProject);
+	handleSelectProjectRef.current = handleSelectProject;
+	const recheckProjectAvailabilityRef = useRef(recheckProjectAvailability);
+	recheckProjectAvailabilityRef.current = recheckProjectAvailability;
+	const addedProjectReadyWaitersRef = useRef<
+		Map<
+			string,
+			Array<{
+				resolve: () => void;
+				reject: (error: Error) => void;
+				timer: number;
+			}>
+		>
+	>(new Map());
+
+	useEffect(() => {
+		const waitersMap = addedProjectReadyWaitersRef.current;
+		if (waitersMap.size === 0) {
+			return;
+		}
+		for (const [projectId, waiters] of [...waitersMap.entries()]) {
+			const projectExists = projects.some((project) => project.id === projectId);
+			if (!projectExists) {
+				continue;
+			}
+			const switchedToAddedProject =
+				currentProjectId === projectId && !isProjectSwitching && hasReceivedSnapshot && workspaceState !== null;
+			const userSwitchedAwayAfterProjectRegistered = requestedProjectId !== null && requestedProjectId !== projectId;
+			if (!switchedToAddedProject && !userSwitchedAwayAfterProjectRegistered) {
+				continue;
+			}
+			waitersMap.delete(projectId);
+			for (const waiter of waiters) {
+				window.clearTimeout(waiter.timer);
+				waiter.resolve();
+			}
+		}
+	}, [currentProjectId, hasReceivedSnapshot, isProjectSwitching, projects, requestedProjectId, workspaceState]);
+
+	useEffect(() => {
+		return () => {
+			const waitersMap = addedProjectReadyWaitersRef.current;
+			for (const waiters of waitersMap.values()) {
+				for (const waiter of waiters) {
+					window.clearTimeout(waiter.timer);
+					waiter.resolve();
+				}
+			}
+			waitersMap.clear();
+		};
+	}, []);
+
+	const handleAddProjectSuccess = useCallback((projectId: string): Promise<void> => {
+		setPendingAddedProjectId(projectId);
+		handleSelectProjectRef.current(projectId);
+		const latest = latestProjectNavigationStateRef.current;
+		const alreadyPresentAndActive =
+			latest.projects.some((project) => project.id === projectId) &&
+			latest.currentProjectId === projectId &&
+			!latest.isProjectSwitching &&
+			latest.hasReceivedSnapshot &&
+			latest.workspaceState !== null;
+		if (alreadyPresentAndActive) {
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve, reject) => {
+			const entry = {
+				resolve,
+				reject,
+				timer: 0,
+			};
+			entry.timer = window.setTimeout(() => {
+				const waitersMap = addedProjectReadyWaitersRef.current;
+				const currentWaiters = waitersMap.get(projectId);
+				if (currentWaiters) {
+					const remaining = currentWaiters.filter((candidate) => candidate !== entry);
+					if (remaining.length > 0) {
+						waitersMap.set(projectId, remaining);
+					} else {
+						waitersMap.delete(projectId);
+					}
+				}
+				const trpcClient = getRuntimeTrpcClient(latestProjectNavigationStateRef.current.currentProjectId);
+				void trpcClient.projects.list
+					.query()
+					.then((response) => {
+						if (response.projects.some((project) => project.id === projectId)) {
+							recheckProjectAvailabilityRef.current();
+							const currentState = latestProjectNavigationStateRef.current;
+							const alreadySwitched =
+								currentState.currentProjectId === projectId &&
+								!currentState.isProjectSwitching &&
+								currentState.hasReceivedSnapshot &&
+								currentState.workspaceState !== null;
+							const userSwitchedAway =
+								currentState.requestedProjectId !== null && currentState.requestedProjectId !== projectId;
+							if (alreadySwitched || userSwitchedAway) {
+								resolve();
+								return;
+							}
+							reject(new Error("项目已注册，但界面切换至新工作区超时，请刷新或从项目列表手动切换。"));
+							return;
+						}
+						reject(new Error("项目已提交添加，但尚未同步到项目列表，请刷新后重试。"));
+					})
+					.catch(() => {
+						reject(new Error("项目已添加，但同步项目列表超时，请刷新后确认。"));
+					});
+			}, 15_000);
+			const existing = addedProjectReadyWaitersRef.current.get(projectId) ?? [];
+			existing.push(entry);
+			addedProjectReadyWaitersRef.current.set(projectId, existing);
+		});
+	}, []);
 
 	const handleAddProject = useCallback(async () => {
 		if (!isBrowserOnTheSameMachineAsAgentRuntimeHost()) {
@@ -209,7 +332,7 @@ export function useProjectNavigation({
 					}
 					throw new Error(added.error ?? "Could not add project.");
 				}
-				handleAddProjectSuccess(added.project.id);
+				await handleAddProjectSuccess(added.project.id);
 				return;
 			}
 			if (!picked.ok && picked.error === "No directory was selected.") {

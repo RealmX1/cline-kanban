@@ -713,3 +713,83 @@ export async function extractPortableFileSetArchive(input: {
 	}
 	return { writtenRelativePaths, alreadyPresentRelativePaths, skippedDifferentRelativePaths };
 }
+
+/**
+ * 零落盘完整校验可移植文件集归档（v1 / v2）：
+ * 核验头/尾魔数、索引哈希、路径安全性、逐文件流式解压与明文 sha256，以及总明文 2 GiB 硬上限。
+ */
+export async function verifyPortableFileSetArchiveIntegrity(input: {
+	archivePath: string;
+	maximumTotalExtractedBytes?: number;
+}): Promise<{
+	formatVersion: 1 | 2;
+	header: PortableFileSetArchiveHeader;
+	totalUncompressedBytes: number;
+	contentFingerprintSha256: string;
+}> {
+	const { header, dataOffset, formatVersion, entries } = await readPortableFileSetArchiveHeader(input.archivePath);
+	const maxTotalExtractedBytes = input.maximumTotalExtractedBytes ?? DEFAULT_MAXIMUM_PORTABLE_ARCHIVE_EXTRACTED_BYTES;
+	if (!Number.isSafeInteger(maxTotalExtractedBytes) || maxTotalExtractedBytes < 0) {
+		throw new Error("文件集解压总字节上限不合法。");
+	}
+	let declaredTotalBytes = 0;
+	for (const entry of entries) {
+		declaredTotalBytes += entry.byteLength;
+		if (declaredTotalBytes > maxTotalExtractedBytes) {
+			throw new Error(`文件集声明的明文总大小超出硬上限（${maxTotalExtractedBytes} 字节）。`);
+		}
+	}
+	let totalExtractedPlaintextBytes = 0;
+	let offset = dataOffset;
+	for (const file of entries) {
+		const start = offset;
+		offset += file.storedByteLength;
+		const hash = createHash("sha256");
+		let actualPlaintextBytes = 0;
+		if (file.storedByteLength > 0) {
+			const verifyTransform = new Transform({
+				transform(chunk, _enc, callback) {
+					const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+					actualPlaintextBytes += bytes.length;
+					totalExtractedPlaintextBytes += bytes.length;
+					if (actualPlaintextBytes > file.byteLength) {
+						callback(new Error(`文件集解压后的字节数超出声明上限：${file.relativePath}`));
+						return;
+					}
+					if (totalExtractedPlaintextBytes > maxTotalExtractedBytes) {
+						callback(new Error(`文件集解压后的明文总字节数超出硬上限（${maxTotalExtractedBytes} 字节）。`));
+						return;
+					}
+					hash.update(bytes);
+					callback();
+				},
+			});
+			const discardSink = new Writable({
+				write(_chunk, _enc, callback) {
+					callback();
+				},
+			});
+			const readStream = createReadStream(input.archivePath, {
+				start,
+				end: start + file.storedByteLength - 1,
+			});
+			if (file.encoding === "identity") {
+				await pipeline(readStream, verifyTransform, discardSink);
+			} else {
+				await pipeline(readStream, createDecompressorStream(file.encoding), verifyTransform, discardSink);
+			}
+		} else if (file.encoding !== "identity" || file.byteLength !== 0) {
+			throw new Error(`文件集条目为空但声明长度或编码不一致：${file.relativePath}`);
+		}
+		if (actualPlaintextBytes !== file.byteLength || hash.digest("hex") !== file.sha256) {
+			throw new Error(`文件集内容与头部哈希不符：${file.relativePath}`);
+		}
+	}
+	const contentFingerprintSha256 = await computePortableFileSetArchiveContentFingerprint(input.archivePath);
+	return {
+		formatVersion,
+		header,
+		totalUncompressedBytes: totalExtractedPlaintextBytes,
+		contentFingerprintSha256,
+	};
+}

@@ -4,7 +4,6 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { type TRPCClient, TRPCClientError } from "@trpc/client";
 import { z } from "zod";
-import { CodexCrossInstanceConversationDivergedError } from "../../codex-conversation-storage/codex-conversation-storage-cross-instance-transfer";
 import { loadRuntimeConfig } from "../../config/runtime-config";
 import {
 	type RuntimeBoardCard,
@@ -22,11 +21,16 @@ import type {
 	PeerTaskClaimInitiator,
 	RuntimeTaskPeerInstanceOwnershipTransfer,
 	TaskCopiedFromPeerInstanceSourceReconciliation,
+	TaskPeerClaimedTaskTerminalKind,
 } from "../../core/peer-task-claim-contract";
 import {
 	isPeerTaskClaimRecordAwaitingCopyReconciliation,
 	isPeerTaskClaimRecordSettled,
 	type PeerTaskClaimCopyReconciliation,
+	type PeerTaskClaimExportTaskCapsuleRequest,
+	type PeerTaskClaimExportTaskCapsuleResponse,
+	type PeerTaskClaimImportOfflineCapsuleRequest,
+	type PeerTaskClaimImportOfflineCapsuleResponse,
 	type PeerTaskClaimInitiatorLedgerActorEnvelope,
 	type PeerTaskClaimNativeConversationDivergence,
 	type PeerTaskClaimPreviewRequest,
@@ -35,6 +39,8 @@ import {
 	type PeerTaskClaimSourceTaskCreationOrigin,
 	type PeerTaskClaimStartRequest,
 	type PeerTaskClaimStartResponse,
+	type PeerTaskClaimSyncTerminalStatesToSourcesRequest,
+	type PeerTaskClaimSyncTerminalStatesToSourcesResponse,
 	peerTaskClaimSourceRelationNeighborhoodSnapshotSchema,
 } from "../../core/peer-task-claim-local-contract";
 import {
@@ -42,11 +48,13 @@ import {
 	MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES,
 	type PeerTaskReleaseCancelResponse,
 	type PeerTaskReleaseCommitResponse,
+	type PeerTaskReleaseMaterialManifest,
 	type PeerTaskReleaseNotice,
 	type PeerTaskReleasePreviewResponse,
 	type PeerTaskReleaseStatus,
 } from "../../core/peer-task-claim-protocol-contract";
 import { resolveTaskAgentPermissionModeFromLegacyAutonomousFlag } from "../../core/task-agent-permission-mode";
+import { type TaskClosureOutcome, taskClosureRecordSchema } from "../../core/task-closure-contract";
 import {
 	buildTaskCreationOriginSnapshotForClaimImportFromDirectSourceKanbanInstanceRead,
 	PEER_INSTANCE_TASK_CLAIM_TASK_MUTATION_INTENT_KIND,
@@ -55,6 +63,7 @@ import {
 } from "../../core/task-creation-origin-contract";
 import { createUniqueTaskId } from "../../core/task-id";
 import { resolveMainTaskConversationSessionId } from "../../core/task-main-conversation-session-binding";
+import type { GetRelationNeighborhoodSummaryResponse } from "../../core/work-unit-relation-read-api-contract";
 import { recordTaskCreationOriginImportedAtPeerInstanceClaimWithoutBlocking } from "../../inter-work-unit-relation-ledger/task-creation-origin-imported-at-peer-instance-claim-event-recording";
 import { previewExplicitProjectRegistration } from "../../projects/explicit-project-registration";
 import { resolveProjectInputPath } from "../../projects/project-path";
@@ -74,7 +83,10 @@ import {
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../../state/workspace-task-execution-fence-registries";
-import { withTaskClosureLifecycleLocks } from "../../task-closure/task-closure-operation-store";
+import {
+	withTaskClosureLifecycleLocks,
+	writeTaskClosureHistoryRecord,
+} from "../../task-closure/task-closure-operation-store";
 import type { RuntimeAppRouter } from "../../trpc/app-router";
 import type { PeerInstanceClaimImportOfSourceEffectiveReferenceRelationWritePort } from "../../trpc/work-unit-relation-assertion-write-api";
 import { runGit } from "../../workspace/git-utils";
@@ -82,31 +94,34 @@ import {
 	fetchVerifiedGitBundleIntoRefNamespace,
 	verifyGitWorkingStateMatchesTrees,
 } from "../../workspace/git-working-state-transfer";
+import { removeTaskScratchDirectory } from "../../workspace/task-scratch-directory";
 import {
 	deleteTaskWorktree,
 	ensureTaskWorktreeIfDoesntExist,
 	getTaskWorkspacePathInfo,
 } from "../../workspace/task-worktree";
+import { isHarnessNativeConversationDivergedError } from "../harness-portability/harness-portability-errors";
+import {
+	getDefaultHarnessPortabilityAdapterRegistry,
+	type HarnessPortabilityAdapterRegistry,
+} from "../harness-portability/harness-portability-registry";
 import {
 	buildOutboundEndpointFromPairedPeerRecord,
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
 } from "../paired-peer-kanban-instance-store";
 import { onPeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access-token-rejection-observation";
+import { registerPeerInstanceBecameReachableListener } from "../peer-kanban-instance-active-endpoint-registry";
 import {
 	classifyPeerKanbanInstanceIngressRequestFailure,
 	createPeerKanbanInstanceIngressTrpcClient,
 	type PeerKanbanInstanceIngressEndpoint,
 	PeerKanbanInstanceIngressRejectedRequestError,
 } from "../peer-kanban-instance-ingress-outbound-client";
-import { readCodexCliVersionForPeerTaskClaimPreview } from "../peer-task-native-conversation/native-agent-cli-version";
-import {
-	importPeerTaskClaudeFileHistoryArchive,
-	PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
-} from "../peer-task-native-conversation/peer-task-claude-file-history-transfer";
 import {
 	importPeerTaskPlansArchive,
 	PEER_TASK_CLAUDE_PLANS_MATERIAL_LABEL,
 } from "../peer-task-native-conversation/peer-task-claude-plans-transfer";
+import type { CollectTaskMainSessionHandoverMaterialForPeerTaskFallback } from "../peer-task-native-conversation/peer-task-main-session-fallback-handover-material";
 import {
 	MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
 	type PeerTaskMainSessionFallbackHandoverMaterial,
@@ -130,12 +145,27 @@ import { supportedPortableArchiveCompressionEncodings } from "../peer-task-nativ
 import { computePeerTaskReleaseManifestSha256 } from "../peer-task-release/peer-task-release-journal";
 import type { PeerInstanceClaimExploratoryFindingsImporter } from "../peer-task-side-stores/peer-task-exploratory-findings-transfer";
 import {
+	importPeerTaskScratchDirArchive,
+	PEER_TASK_SCRATCH_DIR_MATERIAL_LABEL,
+} from "../peer-task-side-stores/peer-task-scratch-dir-transfer";
+import {
 	importPeerTaskSideStoreArchive,
 	type PeerTaskSideStoreTransfer,
 	SOURCE_RELATION_NEIGHBORHOOD_SNAPSHOT_LABEL,
 } from "../peer-task-side-stores/peer-task-side-store-transfer";
 import { createPeerTaskSideStoreTransfers } from "../peer-task-side-stores/peer-task-side-store-transfers";
 import { readOrCreatePersistentKanbanInstanceIdentity } from "../persistent-kanban-instance-identity-store";
+import {
+	exportTaskCapsuleV1,
+	sanitizeTaskClosureRecordForPortableArchive,
+	TASK_CLOSURE_HISTORY_SNAPSHOT_LABEL,
+	TASK_CREATION_ORIGIN_SNAPSHOT_LABEL,
+} from "../task-capsule/task-capsule-export-service";
+import {
+	readTaskCapsuleManifestPreview,
+	verifyAndStageTaskCapsuleBlobsIntoClaimStore,
+	verifyTaskCapsuleSource,
+} from "../task-capsule/task-capsule-verification";
 import {
 	createDirectHttpBinaryStreamBlobTransport,
 	createLegacyTrpcBase64BlobTransport,
@@ -280,6 +310,20 @@ export interface PeerTaskClaimServiceDependencies {
 	importSourceEffectiveReferenceRelationAtPeerTaskClaim?: PeerInstanceClaimImportOfSourceEffectiveReferenceRelationWritePort["importSourceEffectiveReferenceRelationAtPeerTaskClaim"];
 	// 测试注入：导入暂时失败后的重试间隔（缺省 60 秒）。
 	sourceAssertedRelationImportRetryDelayMs?: number;
+	// 可注入 Harness 便携性适配器注册表（默认含 Claude L4 / Codex L3 / Retired Cline L0 / L1 回落）。
+	harnessPortabilityRegistry?: HarnessPortabilityAdapterRegistry;
+	// 导出 Task Capsule v1 时用于附带交接材料、关系邻域与创始来源快照（runtime 注入，缺省可选）。
+	collectTaskMainSessionHandoverMaterial?: CollectTaskMainSessionHandoverMaterialForPeerTaskFallback;
+	readSourceTaskRelationNeighborhood?: (input: {
+		workspaceId: string;
+		taskId: string;
+		taskIncarnationCreatedAtEpochMs: number;
+	}) => Promise<GetRelationNeighborhoodSummaryResponse>;
+	readSourceTaskCreationOrigin?: (input: {
+		workspaceId: string;
+		taskId: string;
+		taskIncarnationCreatedAtEpochMs: number;
+	}) => Promise<TaskCreationOrigin | null>;
 }
 
 export class PeerTaskClaimRequestError extends Error {}
@@ -374,6 +418,7 @@ export function downgradeEstimatedTransferSizeBlockersWithoutTargetRepository(
 
 export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencies) {
 	const now = deps.now ?? Date.now;
+	const harnessRegistry = deps.harnessPortabilityRegistry ?? getDefaultHarnessPortabilityAdapterRegistry();
 	const pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
 	const heartbeatIntervalMs = deps.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
 	const thisRuntimeProcessInstanceId = getThisRuntimeProcessInstanceId();
@@ -691,10 +736,50 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					});
 					return cards.length === column.cards.length ? column : { ...column, cards };
 				});
-				return { board: removed ? { ...state.board, columns } : state.board, value: removed, save: removed };
+				const cardStillExists = columns.some((column) =>
+					column.cards.some((card) => card.id === record.reservedTargetTaskId),
+				);
+				// 当半成品卡已被本次回滚移除（或离线冷导入中途崩溃尚未落卡）时，同步清理已写入的孤立会话摘要。
+				let sessionsChanged = false;
+				const nextSessions = { ...state.sessions };
+				if (removed || (!cardStillExists && record.offlineCapsuleReconciliationContext !== null)) {
+					const sessionIdsToRemove = new Set<string>([record.reservedTargetTaskId]);
+					for (const targetSessionId of Object.values(
+						record.sessionImport?.targetSessionIdBySourceSessionId ?? {},
+					)) {
+						sessionIdsToRemove.add(targetSessionId);
+					}
+					for (const [sessionId, summary] of Object.entries(nextSessions)) {
+						if (
+							sessionIdsToRemove.has(sessionId) ||
+							summary.taskConversationSessionMetadata?.workspaceTaskId === record.reservedTargetTaskId
+						) {
+							delete nextSessions[sessionId];
+							sessionsChanged = true;
+						}
+					}
+				}
+				const changed = removed || sessionsChanged;
+				return {
+					board: removed ? { ...state.board, columns } : state.board,
+					...(sessionsChanged ? { sessions: nextSessions } : {}),
+					value: { removed, cardStillExists },
+					save: changed,
+				};
 			},
 		);
-		if (discardMutation.value) registry.setTaskPeerInstanceOwnershipTransfer(record.reservedTargetTaskId, undefined);
+		if (discardMutation.value.removed) {
+			registry.setTaskPeerInstanceOwnershipTransfer(record.reservedTargetTaskId, undefined);
+		}
+		if (
+			discardMutation.value.removed ||
+			(!discardMutation.value.cardStillExists && record.offlineCapsuleReconciliationContext !== null)
+		) {
+			await removeTaskScratchDirectory({
+				workspaceId: record.target.workspaceId,
+				taskId: record.reservedTargetTaskId,
+			}).catch(() => undefined);
+		}
 		await removeWorktreeMaterializedByThisClaim(record, workspacePath);
 		if (record.createdLocalBranchName && record.manifest?.git) {
 			// 只删本次认领新建、仍指向来源 HEAD、也没有被别的工作树检出的分支。
@@ -1086,6 +1171,18 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			!record.keepSourceAgentPermissionMode
 		)
 			portable.taskAgentPermissionMode = targetDefault;
+		const portableClosureSummary =
+			snapshot.boardColumnId === "trash" && source.taskClosureSummary
+				? {
+						...sanitizeTaskClosureRecordForPortableArchive(source.taskClosureSummary),
+						// 重绑 taskIdentity 到本机新卡身份，防止 readTaskClosureHistory 写错来源桶或与本机既有记录冲突。
+						taskIdentity: {
+							workspaceId: record.target.workspaceId,
+							taskId: record.reservedTargetTaskId,
+							taskIncarnationCreatedAtEpochMs: createdAt,
+						},
+					}
+				: undefined;
 		return {
 			...portable,
 			// 主会话绑定不在这里带：要看会话导入的结果（激活时随会话摘要一起写），复制为独立任务时不带。
@@ -1097,6 +1194,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			worktreeMode: "branch",
 			createdAt,
 			updatedAt: createdAt,
+			...(portableClosureSummary ? { taskClosureSummary: portableClosureSummary } : {}),
 			taskPeerInstanceOwnershipTransfer: transferOf(record, "awaiting_source_release"),
 		};
 	};
@@ -1300,8 +1398,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		record: PeerTaskClaimRecord,
 	): Promise<PreparedClaimedTaskSessionImport | null> => {
 		const manifest = record.manifest;
-		// 只迁卡片的认领没有会话（来源卡没有会话才允许只迁卡片），也没有工作树可落原生对话。
-		if (!manifest?.git) return null;
+		const isDoneReadOnlyArchive =
+			record.transferMode === "done_read_only_archive" || manifest?.boardColumnId === "trash";
+		if (!manifest) return null;
 		const git = manifest.git;
 		const sessionsBlob = manifest.blobs.find((blob) => blob.kind === "task_session_summaries");
 		const cardBlob = manifest.blobs.find((blob) => blob.kind === "task_card_snapshot");
@@ -1327,13 +1426,24 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					message: "来源有一条会话摘要格式无法识别，没有迁过来。",
 				});
 		}
-		const pathInfo = await getTaskWorkspacePathInfo({
-			cwd: record.target.workspacePath,
-			taskId: record.reservedTargetTaskId,
-			baseRef: git.headCommit,
-			worktreeMode: "branch",
-		});
-		if (!pathInfo.exists) throw new Error("本机工作树不存在，无法导入会话。");
+		const hasPlansOrHandoverBlob = manifest.blobs.some(
+			(blob) =>
+				blob.kind === "side_store_snapshot" &&
+				(blob.label === PEER_TASK_CLAUDE_PLANS_MATERIAL_LABEL ||
+					blob.label === MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL),
+		);
+		// 纯空白 Backlog card_only 卡（无 Git、非 Done、无任何会话与 Plan/交接材料）跳过会话导入；
+		// 无工作树但携带会话/Plan 的离线胶囊仍完整导入只读摘要、时间戳、交接材料与 Plans。
+		if (!git && !isDoneReadOnlyArchive && sourceSummaries.length === 0 && !hasPlansOrHandoverBlob) return null;
+		const pathInfo = git
+			? await getTaskWorkspacePathInfo({
+					cwd: record.target.workspacePath,
+					taskId: record.reservedTargetTaskId,
+					baseRef: git.headCommit,
+					worktreeMode: "branch",
+				})
+			: { exists: false, path: record.target.workspacePath };
+		if (!isDoneReadOnlyArchive && !pathInfo.exists) throw new Error("本机工作树不存在，无法导入会话。");
 		// 主会话 fallback 时交给新会话的计划正文与最后一条回复（旧版来源不带；读不出来就不带，不拦导入）。
 		const fallbackMaterialBlob = manifest.blobs.find(
 			(blob) => blob.kind === "side_store_snapshot" && blob.label === MAIN_SESSION_FALLBACK_HANDOVER_MATERIAL_LABEL,
@@ -1380,7 +1490,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				if (!sourceIdentity) throw new Error("来源摘要里没有这个会话的原生身份。");
 				const imported = await importNativeConversation({
 					archivePath: peerTaskClaimMaterialBlobPath(record.claimId, blob.sha256),
-					targetWorktreePath: pathInfo.path,
+					targetWorktreePath: pathInfo.exists ? pathInfo.path : null,
 					scratchDirectoryPath: join(
 						peerTaskClaimMaterialDirectoryPath(record.claimId),
 						`native-import-${blob.sha256}`,
@@ -1389,6 +1499,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					expectedTaskConversationSessionId: primaryLabel,
 					expectedNativeSessionId: sourceIdentity.nativeSessionId,
 					importOwnerKey: record.claimId,
+					...(isDoneReadOnlyArchive || !pathInfo.exists ? { mode: "read_only_history_only" as const } : {}),
+					registry: harnessRegistry,
 				});
 				importedNativeConversations.push(imported);
 				// 多条看板会话共用同一原生 UUID：原生存储只落盘一次，其余会话核对原生身份一致后共享绑定。
@@ -1409,16 +1521,17 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					}
 				}
 			} catch (error) {
-				if (error instanceof CodexCrossInstanceConversationDivergedError) {
+				if (isHarnessNativeConversationDivergedError(error)) {
 					for (const sessionLabel of targetSessionLabels) {
 						const summaryForLabel = sourceSummaries.find((summary) => summary.taskId === sessionLabel);
 						const nativeIdForLabel =
 							summaryForLabel?.agentNativeConversationSessionIdentity?.nativeSessionId ??
 							sourceIdentity?.nativeSessionId ??
+							error.nativeSessionId ??
 							sessionLabel;
 						nativeConversationDivergencesBySessionId.set(sessionLabel, {
 							taskConversationSessionId: sessionLabel,
-							agentId: summaryForLabel?.agentId ?? "codex",
+							agentId: error.agentId || summaryForLabel?.agentId || "codex",
 							nativeSessionId: nativeIdForLabel,
 							isMainSession: sessionLabel === sourceMainTaskConversationSessionId,
 							summaryMessage: error.message,
@@ -1438,32 +1551,42 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				}
 			}
 		}
-		// Claude 的文件备份：只给原生对话导进来了的 Claude 会话落位；本机已有内容不同的同名备份不覆盖。失败只记提示。
-		const fileHistoryBlob = manifest.blobs.find(
-			(blob) => blob.kind === "side_store_snapshot" && blob.label === PEER_TASK_CLAUDE_FILE_HISTORY_MATERIAL_LABEL,
-		);
-		const importedClaudeNativeSessionIds = new Set(
-			importedNativeConversations
-				.filter((conversation) => conversation.agentId === "claude")
-				.map((conversation) => conversation.identity.nativeSessionId),
-		);
-		if (fileHistoryBlob && importedClaudeNativeSessionIds.size)
-			try {
-				const imported = await importPeerTaskClaudeFileHistoryArchive({
-					archivePath: peerTaskClaimMaterialBlobPath(record.claimId, fileHistoryBlob.sha256),
-					allowedNativeSessionIds: importedClaudeNativeSessionIds,
-				});
-				if (imported.skippedDifferentFileCount)
-					notices.push({
-						code: "claude_file_history_partially_imported",
-						message: `Claude 的文件备份有 ${imported.skippedDifferentFileCount} 个与本机已有的同名备份内容不同，保留本机的、没有覆盖。`,
+		// 通过 HarnessPortabilityAdapter SPI 导入各 L4 适配器专属附属资产（例如 Claude 文件备份）：
+		// 只给原生对话导进来了的会话落位，本机已有内容不同的同名文件不覆盖，失败只记提示。
+		const seenImportAuxKeys = new Set<string>();
+		for (const importedConversation of importedNativeConversations) {
+			const adapter = harnessRegistry.getAdapter(importedConversation.agentId);
+			for (const spec of adapter?.auxiliaryArtifactSpecs ?? []) {
+				const specKey = `${importedConversation.agentId}:${spec.sideStoreLabel}`;
+				if (seenImportAuxKeys.has(specKey)) continue;
+				seenImportAuxKeys.add(specKey);
+				const auxBlob = manifest.blobs.find(
+					(blob) => blob.kind === "side_store_snapshot" && blob.label === spec.sideStoreLabel,
+				);
+				if (!auxBlob) continue;
+				const importedIdsForAgent = new Set(
+					importedNativeConversations
+						.filter((conversation) => conversation.agentId === importedConversation.agentId)
+						.map((conversation) => conversation.identity.nativeSessionId),
+				);
+				if (importedIdsForAgent.size === 0) continue;
+				try {
+					const auxResult = await spec.importArchive({
+						archivePath: peerTaskClaimMaterialBlobPath(record.claimId, auxBlob.sha256),
+						importedNativeSessionIds: importedIdsForAgent,
+						targetWorkspaceId: record.target.workspaceId,
+						targetTaskId: record.reservedTargetTaskId,
+						targetWorktreePath: pathInfo.exists ? pathInfo.path : null,
 					});
-			} catch (error) {
-				notices.push({
-					code: "claude_file_history_not_imported",
-					message: `Claude 的文件备份没能导入本机（/rewind 只能回退对话、恢复不了迁移之前的文件）：${error instanceof Error ? error.message : String(error)}`,
-				});
+					notices.push(...auxResult.notices);
+				} catch (error) {
+					notices.push({
+						code: spec.failureImportNoticeCode,
+						message: `${spec.displayName}没能导入本机：${error instanceof Error ? error.message : String(error)}`,
+					});
+				}
 			}
+		}
 		// 任务 Plan 双写落位：同步本机 ~/.claude/plans/（冲突不覆盖）+ 本任务 Canonical Plan Store。
 		const taskPlansBlob = manifest.blobs.find(
 			(blob) => blob.kind === "side_store_snapshot" && blob.label === PEER_TASK_CLAUDE_PLANS_MATERIAL_LABEL,
@@ -1548,8 +1671,13 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		};
 	};
 
-	const importSessionsBeforeActivation = async (record: PeerTaskClaimRecord): Promise<PeerTaskClaimRecord> => {
+	const importSessionsBeforeActivation = async (
+		record: PeerTaskClaimRecord,
+		options?: { armRestorationContinuationGuardOnImportedSummaries?: boolean },
+	): Promise<PeerTaskClaimRecord> => {
 		if (record.sessionImport) return record;
+		const isDoneReadOnlyArchive =
+			record.transferMode === "done_read_only_archive" || record.manifest?.boardColumnId === "trash";
 		let sessionImport: NonNullable<PeerTaskClaimRecord["sessionImport"]>;
 		// 摘要写成之后，暂存的 checkpoint ref 可能是摘要所指提交唯一的引用：之后出错也不能删。
 		let sessionSummariesWritten = false;
@@ -1582,6 +1710,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 								mainSessionFallbackHandoverMaterial: prepared.mainSessionFallbackHandoverMaterial,
 								importedTurnCheckpointCommitsBySourceSessionId:
 									prepared.importedTurnCheckpointCommitsBySourceSessionId,
+								armRestorationContinuationGuardOnImportedSummaries:
+									options?.armRestorationContinuationGuardOnImportedSummaries === true,
+								preserveReadOnlySummariesForDoneArchive: isDoneReadOnlyArchive,
 								isSessionIdOccupiedByAnotherTask: (sessionId) => {
 									const existing = state.sessions[sessionId];
 									return Boolean(
@@ -1594,6 +1725,7 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 									PERMISSION_MODE_RANK[mode] > PERMISSION_MODE_RANK[prepared.agentPermissionModeCeiling]
 										? prepared.agentPermissionModeCeiling
 										: mode,
+								registry: harnessRegistry,
 								now: now(),
 							});
 							const binding = result.mainTaskConversationSessionIdBinding;
@@ -1812,6 +1944,93 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 						},
 					};
 				})) ?? current;
+		}
+		// 受管暂存区（KANBAN_TASK_SCRATCH_DIR）导入：接收端再次过排除策略（防篡改胶囊夹带凭据），冲突不覆盖。
+		{
+			const progress = current.sideStoreImport ?? { completedStoreNames: [], notices: [], completedAtEpochMs: null };
+			if (!progress.completedStoreNames.includes(PEER_TASK_SCRATCH_DIR_MATERIAL_LABEL)) {
+				const scratchBlob = record.manifest.blobs.find(
+					(candidate) =>
+						candidate.kind === "side_store_snapshot" && candidate.label === PEER_TASK_SCRATCH_DIR_MATERIAL_LABEL,
+				);
+				const scratchNotices: PeerTaskReleaseNotice[] = [];
+				if (scratchBlob) {
+					try {
+						const importedScratch = await importPeerTaskScratchDirArchive({
+							archivePath: peerTaskClaimMaterialBlobPath(record.claimId, scratchBlob.sha256),
+							targetWorkspaceId: record.target.workspaceId,
+							targetTaskId: record.reservedTargetTaskId,
+						});
+						scratchNotices.push(...importedScratch.notices);
+					} catch (error) {
+						scratchNotices.push({
+							code: "task_scratch_dir_not_imported",
+							sideStoreName: PEER_TASK_SCRATCH_DIR_MATERIAL_LABEL,
+							message: `受管暂存区没能导入本机：${error instanceof Error ? error.message : String(error)}`,
+						});
+					}
+				}
+				current =
+					(await update(record.claimId, (latest) => {
+						const previous = latest.sideStoreImport ?? progress;
+						return {
+							sideStoreImport: {
+								completedStoreNames: [...previous.completedStoreNames, PEER_TASK_SCRATCH_DIR_MATERIAL_LABEL],
+								notices: [...previous.notices, ...scratchNotices],
+								completedAtEpochMs: null,
+							},
+						};
+					})) ?? current;
+			}
+		}
+		// Done 只读归档结案历史导入：消费胶囊附带的 task_closure_history，脱敏并重绑 taskIdentity 到本机新卡身份。
+		{
+			const progress = current.sideStoreImport ?? { completedStoreNames: [], notices: [], completedAtEpochMs: null };
+			if (!progress.completedStoreNames.includes(TASK_CLOSURE_HISTORY_SNAPSHOT_LABEL)) {
+				const closureHistoryBlob = record.manifest.blobs.find(
+					(candidate) =>
+						candidate.kind === "side_store_snapshot" && candidate.label === TASK_CLOSURE_HISTORY_SNAPSHOT_LABEL,
+				);
+				const closureNotices: PeerTaskReleaseNotice[] = [];
+				if (closureHistoryBlob && record.targetTaskIncarnationCreatedAtEpochMs !== null) {
+					try {
+						const parsedPayload = JSON.parse(
+							(await readPeerTaskClaimMaterialBlob(record.claimId, closureHistoryBlob.sha256)).toString("utf8"),
+						) as { records?: unknown[] };
+						const rawRecords = Array.isArray(parsedPayload?.records) ? parsedPayload.records : [];
+						for (const rawEntry of rawRecords) {
+							const parsedEntry = taskClosureRecordSchema.safeParse(rawEntry);
+							if (!parsedEntry.success) continue;
+							const rebound = {
+								...sanitizeTaskClosureRecordForPortableArchive(parsedEntry.data),
+								taskIdentity: {
+									workspaceId: record.target.workspaceId,
+									taskId: record.reservedTargetTaskId,
+									taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+								},
+							};
+							await writeTaskClosureHistoryRecord(rebound);
+						}
+					} catch (error) {
+						closureNotices.push({
+							code: "task_closure_history_not_imported",
+							sideStoreName: TASK_CLOSURE_HISTORY_SNAPSHOT_LABEL,
+							message: `结案历史没能完整导入本机：${error instanceof Error ? error.message : String(error)}`,
+						});
+					}
+				}
+				current =
+					(await update(record.claimId, (latest) => {
+						const previous = latest.sideStoreImport ?? progress;
+						return {
+							sideStoreImport: {
+								completedStoreNames: [...previous.completedStoreNames, TASK_CLOSURE_HISTORY_SNAPSHOT_LABEL],
+								notices: [...previous.notices, ...closureNotices],
+								completedAtEpochMs: null,
+							},
+						};
+					})) ?? current;
+			}
 		}
 		return (
 			(await update(record.claimId, (latest) => ({
@@ -2079,6 +2298,44 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		if (upgraded) void acknowledgeSource(upgraded);
 		if (upgraded)
 			void sourceAssertedRelationImporter.schedule(upgraded.sourcePeerInstance.persistentKanbanInstanceId);
+		// 如果本机卡在升级为正式认领前就已经进入 Done 或被永久删除，随即追补 B→A 墓碑终态同步（D3）。
+		if (upgraded && upgraded.targetTaskIncarnationCreatedAtEpochMs !== null) {
+			const boardAfterUpgrade = await loadWorkspaceBoardById(upgraded.target.workspaceId).catch(() => null);
+			if (boardAfterUpgrade) {
+				let foundColumn: RuntimeBoardColumnId | null = null;
+				let foundCard: RuntimeBoardCard | null = null;
+				for (const column of boardAfterUpgrade.columns) {
+					const matched = column.cards.find(
+						(candidate) =>
+							candidate.id === upgraded.reservedTargetTaskId &&
+							candidate.createdAt === upgraded.targetTaskIncarnationCreatedAtEpochMs,
+					);
+					if (matched) {
+						foundColumn = column.id;
+						foundCard = matched;
+						break;
+					}
+				}
+				if (foundColumn === "trash" && foundCard) {
+					void notifyClaimedTaskReachedTerminalState({
+						workspaceId: upgraded.target.workspaceId,
+						taskId: upgraded.reservedTargetTaskId,
+						taskIncarnationCreatedAtEpochMs: upgraded.targetTaskIncarnationCreatedAtEpochMs,
+						terminalKind: "done",
+						closureOutcome: foundCard.taskClosureSummary?.details.outcome ?? null,
+						closureReason: foundCard.taskClosureSummary?.details.reason ?? null,
+						closedAtEpochMs: foundCard.taskClosureSummary?.recordedAtEpochMs ?? now(),
+					}).catch(() => undefined);
+				} else if (!foundCard) {
+					void notifyClaimedTaskReachedTerminalState({
+						workspaceId: upgraded.target.workspaceId,
+						taskId: upgraded.reservedTargetTaskId,
+						taskIncarnationCreatedAtEpochMs: upgraded.targetTaskIncarnationCreatedAtEpochMs,
+						terminalKind: "permanently_deleted",
+					}).catch(() => undefined);
+				}
+			}
+		}
 		return null;
 	};
 
@@ -2273,8 +2530,111 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		);
 	};
 
+	// 离线冷导入（Task Capsule v1）的重连合龙路径（D1 推荐方案）：
+	// 源设备在冷导入时离线，没有产生过原 release 记录；重连后经 reconcileOfflineCapsuleTakeover 核验 A 未修改则自动合龙为 released。
+	const reconcileOfflineCapsuleClaimWithSource = async (record: PeerTaskClaimRecord): Promise<number | null> => {
+		const context = record.offlineCapsuleReconciliationContext;
+		if (!context || record.targetTaskIncarnationCreatedAtEpochMs === null) return null;
+		const card = await settleUnlessCopiedTargetCardIsStillOurs(record);
+		if (card.settled) return card.nextDelayMs;
+
+		const pairedPeer = await findPairedPeerKanbanInstanceRecordWithAccessToken(
+			record.sourcePeerInstance.persistentKanbanInstanceId,
+		);
+		if (!pairedPeer) {
+			return await keepWatchingSource(record, {
+				lastObservedSourcePhase: "unreachable",
+				message: `来源实例「${record.sourcePeerInstance.displayName}」尚未在本机配对，配对并上线后将自动核验合龙。`,
+			});
+		}
+
+		let client: TRPCClient<RuntimeAppRouter>;
+		try {
+			client = await sourceClientOf(record, COPY_RECONCILIATION_REQUEST_TIMEOUT_MS);
+		} catch (error) {
+			return await handleCopyReconciliationRequestFailure(record, error, "status");
+		}
+
+		// 先核对来源能力位（strict 协议向后兼容：旧版源机不调用新 procedure）。
+		try {
+			const preview = await client.taskPeerRelease.preview.query({
+				taskIds: [record.sourceTask.taskId],
+				prerequisiteHaveCommits: [],
+			});
+			if (preview.offlineCapsuleReconciliationSupported !== true) {
+				return await keepWatchingSource(record, {
+					lastObservedSourcePhase: "unknown",
+					message: "来源实例版本尚未支持离线胶囊自动合龙，待来源升级后自动继续合龙。",
+				});
+			}
+		} catch (error) {
+			return await handleCopyReconciliationRequestFailure(record, error, "status");
+		}
+
+		const locked = await withTaskClosureLifecycleLocks(
+			record.target.workspaceId,
+			[record.reservedTargetTaskId],
+			async () => {
+				const latestCard = await settleUnlessCopiedTargetCardIsStillOurs(record);
+				if (latestCard.settled) return latestCard;
+				try {
+					const response = await client.taskPeerRelease.reconcileOfflineCapsuleTakeover.mutate({
+						claimId: record.claimId,
+						capsuleId: context.capsuleId,
+						sourceTask: record.sourceTask,
+						claimedTaskOnPeerInstance: {
+							workspaceId: record.target.workspaceId,
+							taskId: record.reservedTargetTaskId,
+							taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs as number,
+						},
+						expectedSourceBoardColumnId: context.expectedSourceBoardColumnId,
+						expectedSourceCardUpdatedAtEpochMs: context.expectedSourceCardUpdatedAtEpochMs,
+						expectedSourceGitTrees: context.expectedSourceGitTrees,
+						...(Object.keys(context.expectedSourceSideStoreFingerprints).length > 0
+							? { expectedSourceSideStoreFingerprints: context.expectedSourceSideStoreFingerprints }
+							: {}),
+					});
+					if (response.outcome === "released") {
+						return { settled: true as const, nextDelayMs: await upgradeCopiedClaimAfterSourceRelease(record) };
+					}
+					return { response };
+				} catch (error) {
+					return {
+						settled: true as const,
+						nextDelayMs: await handleCopyReconciliationRequestFailure(record, error, "commit"),
+					};
+				}
+			},
+		);
+		if ("settled" in locked) return locked.nextDelayMs;
+		const { response } = locked;
+		if (response.outcome === "diverged") {
+			return await settleCopyReconciliation(
+				record,
+				"diverged",
+				response.message ?? "来源任务自离线胶囊捕获后已被修改，两边各自独立，已标出分叉。",
+				{ sourceAbortReason: response.divergenceReason ?? "offline_capsule_source_diverged", writeCard: true },
+			);
+		}
+		if (response.outcome === "not_found") {
+			return await observeSourceCannotFindCopiedClaim(record, response.message);
+		}
+		return await keepWatchingSource(record, {
+			lastObservedSourcePhase: "unknown",
+			message: response.message ?? "来源当前拒绝离线合龙，稍后再试。",
+		});
+	};
+
 	const reconcileCopiedClaimWithSource = async (record: PeerTaskClaimRecord): Promise<number | null> => {
 		if (!isPeerTaskClaimRecordAwaitingCopyReconciliation(record)) return null;
+		if (record.offlineCapsuleReconciliationContext) {
+			try {
+				return await reconcileOfflineCapsuleClaimWithSource(record);
+			} catch (error) {
+				deps.warn(`[peer-task-claim] 离线胶囊对账失败 claim=${record.claimId} ${String(error)}`);
+				return nextCopyReconciliationDelay(record.claimId);
+			}
+		}
 		try {
 			const card = await settleUnlessCopiedTargetCardIsStillOurs(record);
 			if (card.settled) return card.nextDelayMs;
@@ -2323,6 +2683,98 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		return "retry" as const;
 	};
 
+	/**
+	 * 离线冷导入在把目标卡写入 copied_as_independent_task 之后、把认领记录更新为 copied_as_independent_task 之前若崩溃，
+	 * 目标卡已是有效独立副本（不能被回滚删掉，也不得把认领记录标为 discarded 导致重试建第二张卡）。
+	 * 该自愈助手核对看板上是否已存在同 claimId 且已落成 copied_as_independent_task / active 的目标卡，
+	 * 若存在则把认领记录原子晋升回对应终态并恢复后台合龙调度。
+	 */
+	const healInterruptedOfflineCapsuleFinalizationIfCardAlreadyCopied = async (
+		record: PeerTaskClaimRecord,
+	): Promise<PeerTaskClaimRecord | null> => {
+		if (
+			record.offlineCapsuleReconciliationContext === null ||
+			record.phase === "copied_as_independent_task" ||
+			record.phase === "active"
+		) {
+			return null;
+		}
+		const board = await loadWorkspaceBoardById(record.target.workspaceId).catch(() => null);
+		if (!board) return null;
+		const existingCard = board.columns
+			.flatMap((column) => column.cards)
+			.find((card) => {
+				if (card.id !== record.reservedTargetTaskId) return false;
+				const transfer = card.taskPeerInstanceOwnershipTransfer;
+				if (!transfer || transfer.claimId !== record.claimId) return false;
+				return (
+					transfer.role === "copied_from_peer_instance_without_release_evidence" ||
+					(transfer.role === "claimed_from_peer_instance" && transfer.phase === "active")
+				);
+			});
+		const cardTransfer = existingCard?.taskPeerInstanceOwnershipTransfer;
+		if (
+			!existingCard ||
+			!cardTransfer ||
+			(cardTransfer.role !== "copied_from_peer_instance_without_release_evidence" &&
+				!(cardTransfer.role === "claimed_from_peer_instance" && cardTransfer.phase === "active"))
+		) {
+			return null;
+		}
+		const isAlreadyActive = cardTransfer.role === "claimed_from_peer_instance" && cardTransfer.phase === "active";
+		const sourceReconciliation =
+			cardTransfer.role === "copied_from_peer_instance_without_release_evidence"
+				? (cardTransfer.sourceReconciliation ?? null)
+				: null;
+		const shouldWatchSource = !isAlreadyActive && sourceReconciliation?.state === "watching";
+		const reconciliationState = sourceReconciliation?.state ?? "stopped";
+		const reconciliationMessage =
+			sourceReconciliation?.message ?? "离线胶囊冷导入已在前一次运行中落盘，已自动补全收口状态。";
+		const firstCheckDelayMs = shouldWatchSource ? nextCopyReconciliationDelay(record.claimId) : null;
+		const mergedNotices: PeerTaskReleaseNotice[] = [
+			...record.notices,
+			...(record.sessionImport?.notices ?? []),
+			...(record.sideStoreImport?.notices ?? []),
+		];
+		const nextPhase = isAlreadyActive ? "active" : "copied_as_independent_task";
+		const finalized =
+			(await update(record.claimId, () => ({
+				phase: nextPhase,
+				targetTaskIncarnationCreatedAtEpochMs:
+					record.targetTaskIncarnationCreatedAtEpochMs ?? existingCard.createdAt,
+				notices: mergedNotices,
+				outcome: {
+					code: nextPhase === "active" ? "activated" : "copied_without_source_release_evidence",
+					message: reconciliationMessage,
+				},
+				lastError: null,
+				custodianRuntimeProcessInstanceId: null,
+				...(nextPhase === "copied_as_independent_task"
+					? {
+							copyReconciliation: {
+								state: reconciliationState,
+								startedAtEpochMs: record.copyReconciliation?.startedAtEpochMs ?? now(),
+								lastCheckedAtEpochMs: record.copyReconciliation?.lastCheckedAtEpochMs ?? null,
+								nextCheckAtEpochMs: firstCheckDelayMs !== null ? now() + firstCheckDelayMs : null,
+								consecutiveNotFoundCount: record.copyReconciliation?.consecutiveNotFoundCount ?? 0,
+								lastObservedSourcePhase: record.copyReconciliation?.lastObservedSourcePhase ?? "unknown",
+								message: reconciliationMessage,
+								settledAtEpochMs: shouldWatchSource ? null : now(),
+								stopRequest: record.copyReconciliation?.stopRequest ?? null,
+							},
+						}
+					: {}),
+			}))) ?? record;
+		await removePeerTaskClaimMaterial(record.claimId).catch(() => undefined);
+		if (finalized.sourceTaskCreationOrigin?.readState === "read") {
+			await recordCreationOriginImport(finalized).catch(() => undefined);
+		}
+		if (firstCheckDelayMs !== null && isPeerTaskClaimRecordAwaitingCopyReconciliation(finalized)) {
+			scheduleJobResume(finalized.claimId, firstCheckDelayMs);
+		}
+		return finalized;
+	};
+
 	const step = async (record: PeerTaskClaimRecord): Promise<StepResult> => {
 		if (record.phase === "copied_as_independent_task") {
 			// 复制之后的对账：每次只查一轮，下一轮按退避另排定时器（不在作业循环里长时间睡眠，关闭时能立即收尾）。
@@ -2332,6 +2784,26 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		}
 		if (record.copyAsIndependentTaskRequest) {
 			await completeCopyAsIndependentTask(record);
+			return "stop";
+		}
+		// 离线胶囊冷导入记录绝不走在线认领状态机（源机原本即处于断连/未配对态）：
+		// 若上次冷导入已在写卡解围栏后、写记录前中断，先晋升记录避免丢卡与重试建双卡；
+		// 否则安全回滚清理半成品以便幂等重试。
+		if (
+			record.offlineCapsuleReconciliationContext !== null &&
+			record.phase !== "active" &&
+			record.phase !== "discarded" &&
+			record.phase !== "failed"
+		) {
+			const healed = await healInterruptedOfflineCapsuleFinalizationIfCardAlreadyCopied(record);
+			if (healed) {
+				return "stop";
+			}
+			await settleAsDiscarded(
+				record,
+				"materialization_failed",
+				"离线胶囊冷导入在前一次运行中中断，已自动回滚半成品；可重新执行冷导入。",
+			);
 			return "stop";
 		}
 		switch (record.phase) {
@@ -2344,8 +2816,10 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 							claimId: record.claimId,
 							sourceTask: record.sourceTask,
 							busyStrategy: record.busyStrategy,
-							// 只在来源预检声明支持时才会是 card_only；旧版来源不认识这个字段，完整迁移时不带。
-							...(record.transferMode === "card_only" ? { transferMode: "card_only" as const } : {}),
+							// 只在来源预检声明支持时才会是 card_only / done_read_only_archive；旧版来源不认识此字段，完整迁移时不带。
+							...(record.transferMode === "card_only" || record.transferMode === "done_read_only_archive"
+								? { transferMode: record.transferMode }
+								: {}),
 							// 同样只在来源预检声明支持时才会有。
 							...(record.batchId ? { batchId: record.batchId } : {}),
 							...(record.sourceSupportsCompressedPortableArchive
@@ -2838,7 +3312,10 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 	// 发起时的目标项目：已登记的直接用；要登记的按「添加项目」同一条路径显式登记（或克隆后登记），失败就整体不发起。
 	// 重试安全：上次已经登记成功（应答丢了）时，这次预览会看到它已登记，直接用，不再登记第二次。
 	const resolveOrRegisterTargetWorkspaceForStart = async (
-		input: PeerTaskClaimStartRequest,
+		input: Pick<
+			PeerTaskClaimStartRequest,
+			"targetWorkspaceId" | "targetProjectRegistration" | "targetProjectRegistrationAuthorization"
+		>,
 		options: PeerTaskClaimStartOptions,
 	): Promise<{
 		workspaceId: string;
@@ -3064,18 +3541,23 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			const open = await findOpenClaimForSourceTask(input.sourcePeerInstanceId, input.sourceWorkspaceId, taskId);
 			if (open) existingOpenClaims.push({ taskId, claimId: open.claimId, phase: open.phase });
 		}
+		const codexAdapter = harnessRegistry.getAdapter("codex");
 		const codexCliVersions = {
 			source: source.sourceNativeAgentCliVersions?.codex ?? null,
-			target: await readCodexCliVersionForPeerTaskClaimPreview(),
+			target: (await codexAdapter?.readCliVersionForPreview?.()) ?? null,
 		};
 		const codexVersionsDiffer = Boolean(
 			codexCliVersions.source && codexCliVersions.target && codexCliVersions.source !== codexCliVersions.target,
 		);
-		if (codexVersionsDiffer)
+		const codexMismatchNotice = codexAdapter?.describeCliVersionMismatchNotice?.(
+			codexCliVersions.source,
+			codexCliVersions.target,
+		);
+		if (codexVersionsDiffer && codexMismatchNotice)
 			for (const task of source.tasks)
 				for (const session of task.sessions)
 					if (session.agentId === "codex" && session.expectedContinuation === "native_resume")
-						session.reason = `${session.reason} 注意：两端 Codex 版本不同（来源 ${codexCliVersions.source}，本机 ${codexCliVersions.target}），数据库结构不同时这个会话会 fallback 成全新会话；可以先把两端升到同一版本。`;
+						session.reason = `${session.reason} ${codexMismatchNotice}`;
 		const discovery = await discoverUnregisteredLocalTargetRepositories({
 			normalizedSourceOriginUrl: sourceOrigin,
 			sourceRepositoryDirectoryName: source.repository.repositoryDirectoryName,
@@ -3263,9 +3745,12 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 						},
 						sourceTaskTitle: task.title,
 						transferMode:
-							sourcePreview.cardOnlyTransferSupported === true && task.transferMode === "card_only"
-								? "card_only"
-								: "git_worktree",
+							sourcePreview.doneReadOnlyArchiveTransferSupported === true &&
+							task.transferMode === "done_read_only_archive"
+								? "done_read_only_archive"
+								: sourcePreview.cardOnlyTransferSupported === true && task.transferMode === "card_only"
+									? "card_only"
+									: "git_worktree",
 						batchId,
 						sourceSupportsBinaryMaterialStream: sourcePreview.binaryMaterialStreamSupported === true,
 						sourceSupportsCompressedPortableArchive: sourcePreview.compressedPortableArchiveSupported === true,
@@ -3301,6 +3786,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 						creationOriginImportEventRecordedAtEpochMs: null,
 						copyReconciliation: null,
 						sourceAssertedRelationImportSettledAtEpochMs: null,
+						offlineCapsuleReconciliationContext: null,
+						capsuleTimestampsSnapshot: null,
+						terminalStateSync: null,
 					};
 					// 第一次发送之前先落盘 claimId 与预留的任务号。
 					await mutatePeerTaskClaimRecord(claimId, () => ({ next: record, result: undefined }));
@@ -3332,7 +3820,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 				claimId: record.claimId,
 				sourceTask: record.sourceTask,
 				busyStrategy: record.busyStrategy,
-				...(record.transferMode === "card_only" ? { transferMode: "card_only" as const } : {}),
+				...(record.transferMode === "card_only" || record.transferMode === "done_read_only_archive"
+					? { transferMode: record.transferMode }
+					: {}),
 				...(record.batchId ? { batchId: record.batchId } : {}),
 				...(record.sourceSupportsCompressedPortableArchive
 					? {
@@ -3570,14 +4060,778 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			};
 		});
 
+	// ── B→A 墓碑终态同步（D3 推荐方案）────────────────────────────────────────────────────
+	const syncTerminalStateForClaimRecord = async (
+		record: PeerTaskClaimRecord,
+	): Promise<PeerTaskClaimSyncTerminalStatesToSourcesResponse["results"][number]> => {
+		const sync = record.terminalStateSync;
+		if (!sync || record.targetTaskIncarnationCreatedAtEpochMs === null) {
+			return {
+				claimId: record.claimId,
+				targetTaskId: record.reservedTargetTaskId,
+				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+				outcome: "rejected",
+				message: "认领记录尚未记录待同步的终态。",
+			};
+		}
+		if (sync.state === "synced") {
+			return {
+				claimId: record.claimId,
+				targetTaskId: record.reservedTargetTaskId,
+				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+				outcome: "already_synced",
+				message: "终态已同步至来源实例。",
+			};
+		}
+		const paired = await findPairedPeerKanbanInstanceRecordWithAccessToken(
+			record.sourcePeerInstance.persistentKanbanInstanceId,
+		);
+		if (!paired) {
+			await update(record.claimId, (latest) => ({
+				terminalStateSync: latest.terminalStateSync
+					? {
+							...latest.terminalStateSync,
+							lastAttemptAtEpochMs: now(),
+							message: "来源实例尚未配对，待配对并上线后自动同步终态。",
+						}
+					: null,
+			}));
+			return {
+				claimId: record.claimId,
+				targetTaskId: record.reservedTargetTaskId,
+				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+				outcome: "deferred_unreachable",
+				message: "来源实例尚未配对，已保留待同步。",
+			};
+		}
+		const sentTerminalKind = sync.terminalKind;
+		const sentObservedAtEpochMs = sync.observedAtEpochMs;
+		try {
+			const client = await sourceClientOf(record, COPY_RECONCILIATION_REQUEST_TIMEOUT_MS);
+			const preview = await client.taskPeerRelease.preview.query({
+				taskIds: [record.sourceTask.taskId],
+				prerequisiteHaveCommits: [],
+			});
+			if (preview.terminalStateSyncSupported !== true) {
+				await update(record.claimId, (latest) => {
+					if (
+						!latest.terminalStateSync ||
+						latest.terminalStateSync.terminalKind !== sentTerminalKind ||
+						latest.terminalStateSync.observedAtEpochMs !== sentObservedAtEpochMs ||
+						latest.terminalStateSync.state === "synced"
+					) {
+						return {};
+					}
+					return {
+						terminalStateSync: {
+							...latest.terminalStateSync,
+							state: "unsupported_by_source",
+							lastAttemptAtEpochMs: now(),
+							message: "来源实例版本尚未支持墓碑终态同步。",
+						},
+					};
+				});
+				return {
+					claimId: record.claimId,
+					targetTaskId: record.reservedTargetTaskId,
+					sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+					outcome: "unsupported_by_source",
+					message: "来源实例版本尚未支持墓碑终态同步。",
+				};
+			}
+			const response = await client.taskPeerRelease.syncClaimedTaskTerminalState.mutate({
+				claimId: record.claimId,
+				sourceTask: record.sourceTask,
+				claimedTaskOnPeerInstance: {
+					workspaceId: record.target.workspaceId,
+					taskId: record.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: record.targetTaskIncarnationCreatedAtEpochMs,
+				},
+				terminalKind: sentTerminalKind,
+				observedAtEpochMs: sentObservedAtEpochMs,
+				...(sync.closureOutcome !== null ? { closureOutcome: sync.closureOutcome } : {}),
+				...(sync.closureReason !== null ? { closureReason: sync.closureReason } : {}),
+				...(sync.closedAtEpochMs !== null ? { closedAtEpochMs: sync.closedAtEpochMs } : {}),
+			});
+			if (response.outcome === "synced" || response.outcome === "already_synced") {
+				await update(record.claimId, (latest) => {
+					// 防止并发乱序：若在途期间记录已更新为更高优先级的终态（例如 done 发出后紧接着被永久删除），
+					// 绝不把更新后的 pending 终态误标为 synced。
+					if (
+						!latest.terminalStateSync ||
+						latest.terminalStateSync.terminalKind !== sentTerminalKind ||
+						latest.terminalStateSync.observedAtEpochMs !== sentObservedAtEpochMs
+					) {
+						return {};
+					}
+					return {
+						terminalStateSync: {
+							...latest.terminalStateSync,
+							state: "synced",
+							lastAttemptAtEpochMs: now(),
+							syncedAtEpochMs: now(),
+							message: response.movedSourceTombstoneToDone
+								? "已同步终态并将来源旧卡墓碑移入 Done。"
+								: "已同步终态至来源实例。",
+						},
+					};
+				});
+				return {
+					claimId: record.claimId,
+					targetTaskId: record.reservedTargetTaskId,
+					sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+					outcome: response.outcome,
+					message: response.movedSourceTombstoneToDone
+						? "已同步终态并将来源旧卡墓碑移入 Done。"
+						: "终态已同步至来源实例。",
+				};
+			}
+			await update(record.claimId, (latest) => {
+				if (
+					!latest.terminalStateSync ||
+					latest.terminalStateSync.terminalKind !== sentTerminalKind ||
+					latest.terminalStateSync.observedAtEpochMs !== sentObservedAtEpochMs
+				) {
+					return {};
+				}
+				return {
+					terminalStateSync: {
+						...latest.terminalStateSync,
+						state: response.outcome === "not_found" ? "stopped" : "pending",
+						lastAttemptAtEpochMs: now(),
+						message: response.message ?? `来源返回 ${response.outcome}。`,
+					},
+				};
+			});
+			return {
+				claimId: record.claimId,
+				targetTaskId: record.reservedTargetTaskId,
+				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+				outcome: response.outcome,
+				message: response.message ?? `来源返回 ${response.outcome}。`,
+			};
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			await update(record.claimId, (latest) => {
+				// 防止迟到的旧请求超时/断连错误把已推进的新终态或已同步终态回退为 pending。
+				if (
+					!latest.terminalStateSync ||
+					latest.terminalStateSync.terminalKind !== sentTerminalKind ||
+					latest.terminalStateSync.observedAtEpochMs !== sentObservedAtEpochMs ||
+					latest.terminalStateSync.state === "synced"
+				) {
+					return {};
+				}
+				return {
+					terminalStateSync: {
+						...latest.terminalStateSync,
+						state: "pending",
+						lastAttemptAtEpochMs: now(),
+						message: `来源暂不可达，待重连后自动补同步：${message}`,
+					},
+				};
+			});
+			return {
+				claimId: record.claimId,
+				targetTaskId: record.reservedTargetTaskId,
+				sourcePeerInstanceId: record.sourcePeerInstance.persistentKanbanInstanceId,
+				outcome: "deferred_unreachable",
+				message: `来源暂不可达，待重连后自动补同步：${message}`,
+			};
+		}
+	};
+
+	const notifyClaimedTaskReachedTerminalState = async (input: {
+		workspaceId: string;
+		taskId: string;
+		taskIncarnationCreatedAtEpochMs: number;
+		terminalKind: TaskPeerClaimedTaskTerminalKind;
+		closureOutcome?: TaskClosureOutcome | null;
+		closureReason?: string | null;
+		closedAtEpochMs?: number | null;
+	}): Promise<void> => {
+		const records = await listPeerTaskClaimRecords();
+		const matched = records.find(
+			(record) =>
+				record.phase === "active" &&
+				record.target.workspaceId === input.workspaceId &&
+				record.reservedTargetTaskId === input.taskId &&
+				record.targetTaskIncarnationCreatedAtEpochMs === input.taskIncarnationCreatedAtEpochMs,
+		);
+		if (!matched) return;
+		const updated = await update(matched.claimId, (latest) => {
+			if (
+				(latest.terminalStateSync?.terminalKind === "permanently_deleted" && input.terminalKind === "done") ||
+				(latest.terminalStateSync?.state === "synced" &&
+					latest.terminalStateSync.terminalKind === input.terminalKind)
+			) {
+				return {};
+			}
+			return {
+				terminalStateSync: {
+					state: "pending",
+					terminalKind: input.terminalKind,
+					observedAtEpochMs: now(),
+					closureOutcome: input.closureOutcome ?? null,
+					closureReason: input.closureReason ?? null,
+					closedAtEpochMs: input.closedAtEpochMs ?? null,
+					lastAttemptAtEpochMs: null,
+					syncedAtEpochMs: null,
+					message: null,
+				},
+			};
+		});
+		if (updated && updated.terminalStateSync?.state === "pending") {
+			void syncTerminalStateForClaimRecord(updated).catch((error: unknown) =>
+				deps.warn(`[peer-task-claim] 终态异步同步失败 claim=${updated.claimId} ${String(error)}`),
+			);
+		}
+	};
+
+	const syncTerminalStatesToSources = async (
+		input: PeerTaskClaimSyncTerminalStatesToSourcesRequest = {},
+	): Promise<PeerTaskClaimSyncTerminalStatesToSourcesResponse> => {
+		const records = await listPeerTaskClaimRecords();
+		const filtered = records.filter((record) => {
+			if (record.phase !== "active" || record.targetTaskIncarnationCreatedAtEpochMs === null) return false;
+			if (input.claimIds?.length && !input.claimIds.includes(record.claimId)) return false;
+			if (
+				input.sourcePeerInstanceId &&
+				record.sourcePeerInstance.persistentKanbanInstanceId !== input.sourcePeerInstanceId
+			) {
+				return false;
+			}
+			return true;
+		});
+		const boardCache = new Map<string, Awaited<ReturnType<typeof loadWorkspaceBoardById>> | null>();
+		const loadBoardCached = async (workspaceId: string) => {
+			if (!boardCache.has(workspaceId)) {
+				boardCache.set(workspaceId, await loadWorkspaceBoardById(workspaceId).catch(() => null));
+			}
+			return boardCache.get(workspaceId) ?? null;
+		};
+		const results: PeerTaskClaimSyncTerminalStatesToSourcesResponse["results"] = [];
+		for (const record of filtered) {
+			let current = record;
+			if (current.terminalStateSync?.state === "synced") {
+				if (input.claimIds?.length) {
+					results.push({
+						claimId: current.claimId,
+						targetTaskId: current.reservedTargetTaskId,
+						sourcePeerInstanceId: current.sourcePeerInstance.persistentKanbanInstanceId,
+						outcome: "already_synced",
+						message: "终态已同步至来源实例。",
+					});
+				}
+				continue;
+			}
+			if (!current.terminalStateSync) {
+				// 扫描历史已结案或已删除的认领卡（如 9ab17 / 1af11），自动发现并追补同步。
+				const board = await loadBoardCached(current.target.workspaceId);
+				if (!board) continue;
+				let foundColumn: RuntimeBoardColumnId | null = null;
+				let foundCard: RuntimeBoardCard | null = null;
+				for (const column of board.columns) {
+					const candidate = column.cards.find(
+						(item) =>
+							item.id === current.reservedTargetTaskId &&
+							item.createdAt === current.targetTaskIncarnationCreatedAtEpochMs,
+					);
+					if (candidate) {
+						foundColumn = column.id;
+						foundCard = candidate;
+						break;
+					}
+				}
+				if (foundColumn === "trash" && foundCard) {
+					current =
+						(await update(current.claimId, () => ({
+							terminalStateSync: {
+								state: "pending",
+								terminalKind: "done",
+								observedAtEpochMs: now(),
+								closureOutcome: foundCard.taskClosureSummary?.details.outcome ?? null,
+								closureReason: foundCard.taskClosureSummary?.details.reason ?? null,
+								closedAtEpochMs: foundCard.taskClosureSummary?.recordedAtEpochMs ?? now(),
+								lastAttemptAtEpochMs: null,
+								syncedAtEpochMs: null,
+								message: null,
+							},
+						}))) ?? current;
+				} else if (!foundCard) {
+					current =
+						(await update(current.claimId, () => ({
+							terminalStateSync: {
+								state: "pending",
+								terminalKind: "permanently_deleted",
+								observedAtEpochMs: now(),
+								closureOutcome: null,
+								closureReason: null,
+								closedAtEpochMs: null,
+								lastAttemptAtEpochMs: null,
+								syncedAtEpochMs: null,
+								message: null,
+							},
+						}))) ?? current;
+				} else {
+					continue;
+				}
+			}
+			results.push(await syncTerminalStateForClaimRecord(current));
+		}
+		return { results };
+	};
+
+	// ── 高保真离线冷导入（peerTaskClaim.importOfflineCapsule，策略 A）─────────────────────────
+	// 进程内串行互斥，避免两个并发冷导入请求同时穿过幂等检查为同一胶囊建两张卡。
+	let offlineCapsuleImportChain: Promise<unknown> = Promise.resolve();
+	const runOfflineCapsuleImportSerially = async <T>(action: () => Promise<T>): Promise<T> => {
+		const previous = offlineCapsuleImportChain;
+		let release!: () => void;
+		offlineCapsuleImportChain = new Promise<void>((resolveChain) => {
+			release = resolveChain;
+		});
+		await previous.catch(() => undefined);
+		try {
+			return await action();
+		} finally {
+			release();
+		}
+	};
+
+	const importOfflineCapsule = async (
+		input: PeerTaskClaimImportOfflineCapsuleRequest,
+		{ claimInitiator, ledgerActorEnvelope }: PeerTaskClaimStartInitiator,
+		options: PeerTaskClaimStartOptions = {},
+	): Promise<PeerTaskClaimImportOfflineCapsuleResponse> =>
+		await runOfflineCapsuleImportSerially(async () => {
+			if (input.keepSourceAgentPermissionMode && !input.agentPermissionModeAuthorization) {
+				throw new PeerTaskClaimRequestError("保留来源卡更宽的权限档位需要本机用户明确授权：请附上授权原话与来源。");
+			}
+
+			// 1. 先预检胶囊：当本次导入需顺带登记新项目时先做零落盘完整校验，确保损坏/篡改胶囊绝不留下新登记项目；
+			//    目标项目已登记时仅做轻量 manifest 预读，将全量流式校验合并到步骤 4 单遍执行。
+			const previewed = input.targetWorkspaceId
+				? await readTaskCapsuleManifestPreview({
+						capsulePath: input.capsulePath,
+						expectedManifestSha256: input.expectedManifestSha256,
+					})
+				: await verifyTaskCapsuleSource({
+						capsulePath: input.capsulePath,
+						expectedManifestSha256: input.expectedManifestSha256,
+					});
+			const capsuleManifest = previewed.manifest;
+
+			// 2. 解析或显式登记目标项目，并核对来源与目标仓库身份（双端均配置 origin 时禁止误导入无关仓库）。
+			const resolvedTarget = await resolveOrRegisterTargetWorkspaceForStart(input, options);
+			const target = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(resolvedTarget.workspaceId);
+			if (!target) {
+				throw new PeerTaskClaimRequestError("目标项目没有在本机登记。请先显式登记目标项目再导入胶囊。");
+			}
+			if (
+				capsuleManifest.transferMode === "git_worktree" &&
+				input.allowDifferentTargetRepository !== true &&
+				capsuleManifest.sourceProject.originUrlWithoutCredentials
+			) {
+				const targetOriginRes = await runGit(target.repoPath, ["config", "--get", "remote.origin.url"]);
+				const targetOriginRaw = targetOriginRes.ok && targetOriginRes.stdout ? targetOriginRes.stdout.trim() : null;
+				if (targetOriginRaw) {
+					const normalizedSourceOrigin = normalizeGitRemoteUrlForRepositoryMatching(
+						capsuleManifest.sourceProject.originUrlWithoutCredentials,
+					);
+					const normalizedTargetOrigin = normalizeGitRemoteUrlForRepositoryMatching(targetOriginRaw);
+					if (
+						normalizedSourceOrigin &&
+						normalizedTargetOrigin &&
+						normalizedSourceOrigin !== normalizedTargetOrigin
+					) {
+						throw new PeerTaskClaimRequestError(
+							`目标仓库 origin（${normalizedTargetOrigin}）与胶囊来源仓库（${normalizedSourceOrigin}）不匹配，拒绝写入无关仓库（如确认要跨仓库导入请显式传 allowDifferentTargetRepository: true）。`,
+						);
+					}
+				}
+			}
+
+			// 3. 严格幂等检查：
+			// - 若显式指定了 claimId，命中已有记录时必须校验 capsuleId 与 targetWorkspaceId 一致，否则拒绝冲突复用；
+			// - 仅对真正完成收口的记录（copied_as_independent_task / active）返回 reusedExistingImport: true。
+			const existingRecords = await listPeerTaskClaimRecords();
+			if (input.claimId) {
+				let byClaimId = existingRecords.find((record) => record.claimId === input.claimId);
+				if (byClaimId) {
+					const sameCapsuleAndTarget =
+						byClaimId.offlineCapsuleReconciliationContext?.capsuleId === capsuleManifest.capsuleId &&
+						byClaimId.target.workspaceId === target.workspaceId;
+					if (!sameCapsuleAndTarget) {
+						throw new PeerTaskClaimRequestError(
+							`指定的 claimId（${input.claimId}）已被另一份胶囊或另一个目标项目占用，拒绝复用。`,
+						);
+					}
+					if (byClaimId.phase !== "copied_as_independent_task" && byClaimId.phase !== "active") {
+						const healed = await healInterruptedOfflineCapsuleFinalizationIfCardAlreadyCopied(byClaimId);
+						if (healed) byClaimId = healed;
+					}
+					if (
+						(byClaimId.phase === "copied_as_independent_task" || byClaimId.phase === "active") &&
+						byClaimId.targetTaskIncarnationCreatedAtEpochMs !== null
+					) {
+						const existingHasMainDivergence = (byClaimId.sessionImport?.nativeConversationDivergences ?? []).some(
+							(item) => item.isMainSession,
+						);
+						return {
+							reusedExistingImport: true,
+							claimId: byClaimId.claimId,
+							capsuleId: capsuleManifest.capsuleId,
+							manifestSha256: previewed.manifestSha256,
+							targetWorkspaceId: byClaimId.target.workspaceId,
+							targetTaskId: byClaimId.reservedTargetTaskId,
+							targetTaskIncarnationCreatedAtEpochMs: byClaimId.targetTaskIncarnationCreatedAtEpochMs,
+							restoredBoardColumnId: byClaimId.manifest?.boardColumnId ?? capsuleManifest.boardColumnId,
+							mainSessionContinuation: existingHasMainDivergence
+								? null
+								: (byClaimId.sessionImport?.mainSessionContinuation ?? null),
+							nativeConversationDivergences: byClaimId.sessionImport?.nativeConversationDivergences ?? [],
+							notices: byClaimId.notices,
+							record: byClaimId,
+						};
+					}
+					throw new PeerTaskClaimRequestError(
+						`指定的 claimId（${input.claimId}）处于未完成或已结束状态（${byClaimId.phase}），请换用新的 claimId 重试。`,
+					);
+				}
+			}
+			let existingByCapsule = existingRecords.find(
+				(record) =>
+					(record.phase === "copied_as_independent_task" || record.phase === "active") &&
+					record.targetTaskIncarnationCreatedAtEpochMs !== null &&
+					record.offlineCapsuleReconciliationContext?.capsuleId === capsuleManifest.capsuleId &&
+					record.target.workspaceId === target.workspaceId,
+			);
+			if (!existingByCapsule) {
+				const sameCapsuleCandidates = existingRecords.filter(
+					(record) =>
+						record.offlineCapsuleReconciliationContext?.capsuleId === capsuleManifest.capsuleId &&
+						record.target.workspaceId === target.workspaceId,
+				);
+				for (const candidate of sameCapsuleCandidates) {
+					const healed = await healInterruptedOfflineCapsuleFinalizationIfCardAlreadyCopied(candidate);
+					if (healed) {
+						existingByCapsule = healed;
+						break;
+					}
+				}
+			}
+			if (existingByCapsule && existingByCapsule.targetTaskIncarnationCreatedAtEpochMs !== null) {
+				const existingHasMainDivergence = (
+					existingByCapsule.sessionImport?.nativeConversationDivergences ?? []
+				).some((item) => item.isMainSession);
+				return {
+					reusedExistingImport: true,
+					claimId: existingByCapsule.claimId,
+					capsuleId: capsuleManifest.capsuleId,
+					manifestSha256: previewed.manifestSha256,
+					targetWorkspaceId: existingByCapsule.target.workspaceId,
+					targetTaskId: existingByCapsule.reservedTargetTaskId,
+					targetTaskIncarnationCreatedAtEpochMs: existingByCapsule.targetTaskIncarnationCreatedAtEpochMs,
+					restoredBoardColumnId: existingByCapsule.manifest?.boardColumnId ?? capsuleManifest.boardColumnId,
+					mainSessionContinuation: existingHasMainDivergence
+						? null
+						: (existingByCapsule.sessionImport?.mainSessionContinuation ?? null),
+					nativeConversationDivergences: existingByCapsule.sessionImport?.nativeConversationDivergences ?? [],
+					notices: existingByCapsule.notices,
+					record: existingByCapsule,
+				};
+			}
+
+			const claimId = input.claimId ?? randomUUID();
+			const board = await loadWorkspaceBoardById(target.workspaceId);
+			const reservedTargetTaskId =
+				(await allocateTaskIdForNewTaskCardThroughRegisteredCaptureWhenAvailable({
+					requestingWorkspaceId: target.workspaceId,
+					preferredTaskIds: [capsuleManifest.sourceTask.taskId],
+				})) ??
+				(board.columns.some((column) => column.cards.some((card) => card.id === capsuleManifest.sourceTask.taskId))
+					? createUniqueTaskId(
+							new Set(board.columns.flatMap((column) => column.cards.map((card) => card.id))),
+							() => randomUUID(),
+						)
+					: capsuleManifest.sourceTask.taskId);
+
+			// 4. 单遍完整流式校验并落位全部已校验 blob（SHA-256 / 2 GiB 明文硬上限 / 凭据排除 / git bundle 拓扑），
+			//    避免对接近 2 GiB 的胶囊重复扫两遍；若中途校验失败立即清理暂存材料。
+			let preVerified: Awaited<ReturnType<typeof verifyAndStageTaskCapsuleBlobsIntoClaimStore>>;
+			try {
+				preVerified = await verifyAndStageTaskCapsuleBlobsIntoClaimStore({
+					capsulePath: input.capsulePath,
+					claimId,
+					expectedManifestSha256: previewed.manifestSha256,
+					targetRepositoryPath: target.repoPath,
+				});
+			} catch (error) {
+				await removePeerTaskClaimMaterial(claimId).catch(() => undefined);
+				throw error;
+			}
+
+			// 4. 若胶囊携带离线创始来源快照，离线换算到本机命名空间（无需连源机 RPC）。
+			let offlineCreationOrigin: PeerTaskClaimSourceTaskCreationOrigin | null = null;
+			const creationOriginBlob = capsuleManifest.blobs.find(
+				(blob) => blob.kind === "side_store_snapshot" && blob.label === TASK_CREATION_ORIGIN_SNAPSHOT_LABEL,
+			);
+			if (creationOriginBlob) {
+				try {
+					const rawOrigin = JSON.parse(
+						(await readPeerTaskClaimMaterialBlob(claimId, creationOriginBlob.sha256)).toString("utf8"),
+					);
+					const parsedOrigin = taskCreationOriginSchema.safeParse(rawOrigin);
+					if (parsedOrigin.success && parsedOrigin.data.recordState !== "unavailable") {
+						const localPersistentKanbanInstanceId = deps.readLocalPersistentKanbanInstanceId
+							? await deps.readLocalPersistentKanbanInstanceId()
+							: (await readOrCreatePersistentKanbanInstanceIdentity()).persistentKanbanInstanceId;
+						const converted = taskCreationOriginSchema.parse(
+							buildTaskCreationOriginSnapshotForClaimImportFromDirectSourceKanbanInstanceRead(
+								parsedOrigin.data,
+								{
+									sourcePersistentKanbanInstanceId: capsuleManifest.sourceInstance.persistentKanbanInstanceId,
+									localPersistentKanbanInstanceId,
+								},
+							),
+						);
+						offlineCreationOrigin = {
+							readState: "read",
+							readAtEpochMs: now(),
+							importedTaskCreationOriginSnapshot: converted,
+						};
+					}
+				} catch {
+					// 离线创始来源解析失败不阻断冷导入。
+				}
+			}
+
+			// 5. 将 TaskCapsuleV1Manifest 投影为标准 PeerTaskReleaseMaterialManifest 以复用完整物化/会话/侧存储管线。
+			const projectedManifest: PeerTaskReleaseMaterialManifest = {
+				schemaVersion: 1,
+				claimId,
+				sourceTask: capsuleManifest.sourceTask,
+				frozenAtEpochMs: capsuleManifest.capturedAtEpochMs,
+				boardColumnId: capsuleManifest.boardColumnId,
+				git: capsuleManifest.git,
+				blobs: capsuleManifest.blobs.map((blob) => ({
+					sha256: blob.sha256,
+					byteLength: blob.byteLength,
+					kind: blob.kind,
+					...(blob.label ? { label: blob.label } : {}),
+					...(blob.sharedLabels ? { sharedLabels: blob.sharedLabels } : {}),
+				})),
+				notices: capsuleManifest.notices,
+			};
+			const projectedManifestSha256 = computePeerTaskReleaseManifestSha256(projectedManifest);
+			const verifiedBlobSha256s = [...new Set(projectedManifest.blobs.map((blob) => blob.sha256))];
+
+			const timestamp = now();
+			const initialRecord: PeerTaskClaimRecord = {
+				schemaVersion: 1,
+				claimId,
+				createdAtEpochMs: timestamp,
+				updatedAtEpochMs: timestamp,
+				sourcePeerInstance: capsuleManifest.sourceInstance,
+				sourceTask: capsuleManifest.sourceTask,
+				sourceTaskTitle: capsuleManifest.sourceTaskTitle,
+				target: { workspaceId: target.workspaceId, workspacePath: target.repoPath },
+				reservedTargetTaskId,
+				busyStrategy: "wait_until_ready",
+				transferMode: capsuleManifest.transferMode,
+				batchId: null,
+				sourceSupportsBinaryMaterialStream: false,
+				sourceSupportsCompressedPortableArchive: true,
+				claimInitiator,
+				keepSourceAgentPermissionMode: input.keepSourceAgentPermissionMode,
+				agentPermissionModeAuthorization: input.agentPermissionModeAuthorization ?? null,
+				phase: "material_fetched",
+				sourceObservedPhase: "unknown",
+				sourceWaitingFor: null,
+				manifest: projectedManifest,
+				manifestSha256: projectedManifestSha256,
+				verifiedBlobSha256s,
+				targetTaskIncarnationCreatedAtEpochMs: null,
+				readbackEvidence: null,
+				commitFirstSentAtEpochMs: null,
+				activatedAtEpochMs: null,
+				sourceAcknowledgedAtEpochMs: null,
+				rejectionBlockers: [],
+				notices: capsuleManifest.notices,
+				lastError: null,
+				outcome: null,
+				custodianRuntimeProcessInstanceId: null,
+				createdLocalBranchName: null,
+				sessionImport: null,
+				sideStoreImport: null,
+				sourceRelationNeighborhoodSnapshotState: null,
+				copyAsIndependentTaskRequest: null,
+				claimInitiatorLedgerActorEnvelope: ledgerActorEnvelope,
+				sourceTaskCreationOrigin: offlineCreationOrigin,
+				creationOriginImportEventRecordedAtEpochMs: null,
+				copyReconciliation: null,
+				sourceAssertedRelationImportSettledAtEpochMs: null,
+				offlineCapsuleReconciliationContext: {
+					capsuleId: capsuleManifest.capsuleId,
+					capturedAtEpochMs: capsuleManifest.capturedAtEpochMs,
+					expectedSourceBoardColumnId: capsuleManifest.reconciliationBaseline.sourceBoardColumnId,
+					expectedSourceCardUpdatedAtEpochMs: capsuleManifest.reconciliationBaseline.sourceCardUpdatedAtEpochMs,
+					expectedSourceGitTrees: capsuleManifest.git
+						? {
+								headCommit: capsuleManifest.git.headCommit,
+								indexTree: capsuleManifest.git.indexTree,
+								worktreeTree: capsuleManifest.git.worktreeTree,
+							}
+						: null,
+					expectedSourceSideStoreFingerprints: capsuleManifest.reconciliationBaseline.sideStoreContentFingerprints,
+				},
+				capsuleTimestampsSnapshot: capsuleManifest.timestamps,
+				terminalStateSync: null,
+			};
+			await mutatePeerTaskClaimRecord(claimId, () => ({ next: initialRecord, result: undefined }));
+
+			try {
+				// 6. 中间态先以 awaiting_source_release 强围栏落入原 boardColumnId，物化工作树（Done / card_only 跳过）。
+				const materialized = await materialize(initialRecord);
+				if (materialized.targetTaskIncarnationCreatedAtEpochMs === null) {
+					throw new PeerTaskClaimMaterializationError("离线冷导入物化后缺少本机卡代次。");
+				}
+				// 7. 强制开启 restorationContinuationGuardState 导入会话摘要，并导入全部附属存储/Plan/Scratch；绝不自动启动 Agent。
+				const withSessions = await importSessionsBeforeActivation(materialized, {
+					armRestorationContinuationGuardOnImportedSummaries: true,
+				});
+				const withContent = await importSideStoresBeforeActivation(withSessions);
+
+				const isDoneArchive = capsuleManifest.boardColumnId === "trash";
+				const shouldWatchSource = input.enableSourceReconciliation !== false && !isDoneArchive;
+				const reconciliationState = shouldWatchSource ? "watching" : "stopped";
+				const reconciliationMessage = isDoneArchive
+					? "Done 只读归档离线导入完成。"
+					: shouldWatchSource
+						? "离线胶囊冷导入完成（策略 A）：可立即手动继续执行，后台等待源设备重连后自动核验合龙。"
+						: "离线胶囊冷导入完成（已按请求关闭后台源设备合龙）。";
+
+				await writeTaskCardPeerInstanceOwnershipTransfer({
+					workspaceId: withContent.target.workspaceId,
+					workspacePath: withContent.target.workspacePath,
+					taskId: withContent.reservedTargetTaskId,
+					taskIncarnationCreatedAtEpochMs: materialized.targetTaskIncarnationCreatedAtEpochMs,
+					expectedClaimIdBeforeWrite: claimId,
+					nextTransfer: copiedTransferOf(withContent, {
+						state: reconciliationState,
+						changedAtEpochMs: now(),
+						message: reconciliationMessage,
+						sourceAbortReason: null,
+					}),
+					intent: intentFor("peer_instance_task_claim_imported_from_offline_capsule"),
+				});
+
+				const firstCheckDelayMs = shouldWatchSource ? nextCopyReconciliationDelay(claimId) : null;
+				const mergedNotices: PeerTaskReleaseNotice[] = [
+					...withContent.notices,
+					...(withContent.sessionImport?.notices ?? []),
+					...(withContent.sideStoreImport?.notices ?? []),
+				];
+				const finalized =
+					(await update(claimId, () => ({
+						phase: "copied_as_independent_task",
+						notices: mergedNotices,
+						outcome: {
+							code: "copied_without_source_release_evidence",
+							message: reconciliationMessage,
+						},
+						lastError: null,
+						custodianRuntimeProcessInstanceId: null,
+						copyReconciliation: {
+							state: reconciliationState,
+							startedAtEpochMs: now(),
+							lastCheckedAtEpochMs: null,
+							nextCheckAtEpochMs: firstCheckDelayMs !== null ? now() + firstCheckDelayMs : null,
+							consecutiveNotFoundCount: 0,
+							lastObservedSourcePhase: "unknown",
+							message: reconciliationMessage,
+							settledAtEpochMs: shouldWatchSource ? null : now(),
+							stopRequest: null,
+						},
+					}))) ?? withContent;
+
+				broadcastTarget(finalized);
+				await removePeerTaskClaimMaterial(claimId).catch(() => undefined);
+				if (finalized.sourceTaskCreationOrigin?.readState === "read") {
+					await recordCreationOriginImport(finalized).catch(() => undefined);
+				}
+				if (firstCheckDelayMs !== null && isPeerTaskClaimRecordAwaitingCopyReconciliation(finalized)) {
+					scheduleJobResume(claimId, firstCheckDelayMs);
+				}
+
+				const hasMainDivergence = (finalized.sessionImport?.nativeConversationDivergences ?? []).some(
+					(item) => item.isMainSession,
+				);
+				return {
+					reusedExistingImport: false,
+					claimId: finalized.claimId,
+					capsuleId: capsuleManifest.capsuleId,
+					manifestSha256: preVerified.manifestSha256,
+					targetWorkspaceId: finalized.target.workspaceId,
+					targetTaskId: finalized.reservedTargetTaskId,
+					targetTaskIncarnationCreatedAtEpochMs: materialized.targetTaskIncarnationCreatedAtEpochMs,
+					restoredBoardColumnId: capsuleManifest.boardColumnId,
+					mainSessionContinuation: hasMainDivergence
+						? null
+						: (finalized.sessionImport?.mainSessionContinuation ?? null),
+					nativeConversationDivergences: finalized.sessionImport?.nativeConversationDivergences ?? [],
+					notices: finalized.notices,
+					record: finalized,
+				};
+			} catch (error) {
+				// 导入中途失败：彻底回滚已落盘的半成品卡、工作树与材料缓存，确保不留脏现场。
+				const latestOnFailure = (await readPeerTaskClaimRecord(claimId)) ?? initialRecord;
+				await settleAsDiscarded(
+					latestOnFailure,
+					"materialization_failed",
+					`离线胶囊冷导入失败并已回滚：${error instanceof Error ? error.message : String(error)}`,
+				).catch(() => undefined);
+				throw error;
+			}
+		});
+
+	// 来源实例状态从非 reachable 转为 reachable 时由 runtime 状态源立即唤醒：
+	// 1. 立即执行等待该源机的 watching 对账（含离线胶囊重连合龙），不等最长 5 分钟退避；
+	// 2. 立即补发该源机下待同步的 B→A 墓碑终态通知。
+	const notifyPeerInstanceBecameReachable = (peerInstanceId: string): void => {
+		if (closed) return;
+		void (async () => {
+			const records = await listPeerTaskClaimRecords();
+			for (const record of records) {
+				if (record.sourcePeerInstance.persistentKanbanInstanceId !== peerInstanceId) continue;
+				if (isPeerTaskClaimRecordAwaitingCopyReconciliation(record)) {
+					const pendingTimer = resumeTimersByClaimId.get(record.claimId);
+					if (pendingTimer) {
+						clearTimeout(pendingTimer.timer);
+						resumeTimersByClaimId.delete(record.claimId);
+					}
+					startJob(record.claimId);
+				}
+				if (record.phase === "active" && record.terminalStateSync?.state === "pending") {
+					void syncTerminalStateForClaimRecord(record).catch(() => undefined);
+				}
+			}
+		})().catch(() => undefined);
+	};
+
 	// 整项目认领的候选：读来源项目的看板（read 档即可），按列与卡片状态初筛；能不能迁出由预检判。
-	const listClaimableSourceTasks = async (input: { sourcePeerInstanceId: string; sourceWorkspaceId: string }) => {
+	const listClaimableSourceTasks = async (input: {
+		sourcePeerInstanceId: string;
+		sourceWorkspaceId: string;
+		includeDoneTasks?: boolean;
+	}) => {
 		await resolveSourcePeer(input.sourcePeerInstanceId);
 		const client = await clientFor(input.sourcePeerInstanceId, input.sourceWorkspaceId, 30_000);
 		const state = await client.workspace.getState.query();
 		const tasks: Array<{ taskId: string; title: string | null; boardColumnId: string }> = [];
 		for (const column of state.board.columns) {
-			if (column.id === "trash") continue;
+			if (column.id === "trash" && !input.includeDoneTasks) continue;
 			for (const card of column.cards) {
 				if (card.taskShelvingState?.isShelved) continue;
 				const transfer = card.taskPeerInstanceOwnershipTransfer;
@@ -3614,11 +4868,45 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 					void settleCreationOriginImport(record).catch(() => undefined);
 				if (record.phase === "active" && record.sourceAcknowledgedAtEpochMs === null)
 					void acknowledgeSource(record);
+				if (record.phase === "active" && record.terminalStateSync?.state === "pending")
+					void syncTerminalStateForClaimRecord(record).catch(() => undefined);
 			}
 		}
 		for (const sourcePersistentKanbanInstanceId of sourceInstanceIdsWithUnsettledRelationImport)
 			void sourceAssertedRelationImporter.schedule(sourcePersistentKanbanInstanceId);
 	};
+
+	const exportTaskCapsule = async (
+		input: PeerTaskClaimExportTaskCapsuleRequest,
+	): Promise<PeerTaskClaimExportTaskCapsuleResponse> => {
+		const target = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(input.workspaceId);
+		if (!target) {
+			throw new PeerTaskClaimRequestError(`项目 ${input.workspaceId} 未在本机登记，无法导出任务胶囊。`);
+		}
+		const exported = await exportTaskCapsuleV1({
+			workspaceId: target.workspaceId,
+			workspacePath: target.repoPath,
+			taskId: input.taskId,
+			outputPath: input.outputPath,
+			carrierFormat: input.carrierFormat,
+			prerequisiteHaveCommits: input.prerequisiteHaveCommits,
+			allowDoneArchive: input.allowDoneArchive,
+			harnessPortabilityRegistry: harnessRegistry,
+			sideStoreTransfers: deps.sideStoreTransfers,
+			collectTaskMainSessionHandoverMaterial: deps.collectTaskMainSessionHandoverMaterial,
+			readSourceTaskRelationNeighborhood: deps.readSourceTaskRelationNeighborhood,
+			readSourceTaskCreationOrigin: deps.readSourceTaskCreationOrigin,
+			now,
+		});
+		return {
+			outputPath: exported.outputPath,
+			carrierFormat: exported.carrierFormat,
+			manifestSha256: exported.manifestSha256,
+			manifest: exported.manifest,
+		};
+	};
+
+	let stopListeningForPeerReachability: (() => void) | null = null;
 
 	const startRecovery = () => {
 		stopListeningForRevocations = onPeerKanbanInstanceAccessTokenRejected((persistentKanbanInstanceId) => {
@@ -3629,6 +4917,9 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 			for (const key of [...batchedSourceReleaseStatusesByKey.keys()])
 				if (key.startsWith(`${persistentKanbanInstanceId}\u0000`)) batchedSourceReleaseStatusesByKey.delete(key);
 		});
+		stopListeningForPeerReachability = registerPeerInstanceBecameReachableListener((persistentKanbanInstanceId) => {
+			notifyPeerInstanceBecameReachable(persistentKanbanInstanceId);
+		});
 		void recoverPending().catch((error: unknown) => deps.warn(`[peer-task-claim] 启动恢复失败：${String(error)}`));
 	};
 
@@ -3638,6 +4929,8 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		for (const { timer } of resumeTimersByClaimId.values()) clearTimeout(timer);
 		resumeTimersByClaimId.clear();
 		stopListeningForRevocations?.();
+		stopListeningForPeerReachability?.();
+		stopListeningForPeerReachability = null;
 		await Promise.allSettled([...jobsByClaimId.values()]);
 		await sourceAssertedRelationImporter.close();
 	};
@@ -3651,6 +4944,11 @@ export function createPeerTaskClaimService(deps: PeerTaskClaimServiceDependencie
 		stopCopyReconciliation,
 		readSourceRelationNeighborhoodSnapshot,
 		listClaimableSourceTasks,
+		exportTaskCapsule,
+		importOfflineCapsule,
+		notifyClaimedTaskReachedTerminalState,
+		syncTerminalStatesToSources,
+		notifyPeerInstanceBecameReachable,
 		startRecovery,
 		recoverPending,
 		close,

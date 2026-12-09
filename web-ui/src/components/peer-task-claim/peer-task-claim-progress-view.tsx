@@ -73,8 +73,17 @@ export function usePeerTaskClaimRecord(claimId: string | null): {
 
 const COPY_CONFIRM_LABEL = "复制为本机的独立任务";
 
-export function PeerTaskClaimProgressView({ claimId }: { claimId: string }): React.ReactElement {
+export function PeerTaskClaimProgressView({
+	claimId,
+	onRecordChange,
+}: {
+	claimId: string;
+	onRecordChange?: (record: PeerTaskClaimRecord | null) => void;
+}): React.ReactElement {
 	const { record, loaded, refresh } = usePeerTaskClaimRecord(claimId);
+	useEffect(() => {
+		onRecordChange?.(record);
+	}, [record, onRecordChange]);
 	const [isDiscardConfirmOpen, setIsDiscardConfirmOpen] = useState(false);
 	const [isCopyConfirmOpen, setIsCopyConfirmOpen] = useState(false);
 	if (!record && loaded)

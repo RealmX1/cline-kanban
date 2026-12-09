@@ -1,5 +1,6 @@
 import { ClipboardCheck } from "lucide-react";
-import { type ReactElement, useEffect, useState } from "react";
+import { type ReactElement, useEffect, useRef, useState } from "react";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import {
@@ -38,6 +39,8 @@ export interface PostDeployVerificationReviewBeforeMoveIntoDoneDialogProps {
 	verification: UsePostDeployVerificationResult;
 	realTaskCardRenderingInputs: RealTaskCardRenderingInputsForPostDeployVerificationPanelEntries | null;
 	isSubmittingClosure: boolean;
+	isRequestingTaskComment?: boolean;
+	submissionErrorMessage?: string | null;
 	runtimeRejectionRevision?: number;
 	onCancel: () => void;
 	onConfirmClosureRequestsBySelectedTaskId: (
@@ -99,9 +102,61 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 		setGuidedManualItem(null);
 	}, [workspaceId, taskId, deploymentId]);
 	const isVerificationScriptRunning = !!task?.checklist.some((item) => item.run?.status === "running");
+	const isClosureSubmitting = props.isSubmittingClosure || review.isPreparingCompletion;
+	const effectiveSubmissionErrorMessage = review.completionError ?? props.submissionErrorMessage ?? null;
+	const submissionProgress = useFloatingFormSubmissionProgress();
+	const wasClosureSubmittingRef = useRef(false);
+	useEffect(() => {
+		const isOpen = review.phase === "verification" && guidedManualItem === null;
+		if (!isOpen) {
+			wasClosureSubmittingRef.current = false;
+			submissionProgress.clear();
+			return;
+		}
+		if (isClosureSubmitting) {
+			const stageId = props.isSubmittingClosure ? "moving_to_done" : "preparing_closure";
+			const label = props.isSubmittingClosure ? "正在提交结案并移入 Done…" : "正在刷新并校验结案条件…";
+			if (!wasClosureSubmittingRef.current) {
+				wasClosureSubmittingRef.current = true;
+				submissionProgress.begin({
+					currentStageLabel: label,
+					stages: [
+						{ id: "preparing_closure", label: "校验核对项与任务状态" },
+						{ id: "moving_to_done", label: "提交结案并移入 Done" },
+					],
+					activeStageId: stageId,
+					diagnostics: { workspaceId, taskId },
+				});
+			} else {
+				submissionProgress.advanceStage(stageId, { currentStageLabel: label });
+			}
+			return;
+		}
+		if (wasClosureSubmittingRef.current) {
+			wasClosureSubmittingRef.current = false;
+			if (effectiveSubmissionErrorMessage) {
+				submissionProgress.fail(effectiveSubmissionErrorMessage, { diagnostics: { workspaceId, taskId } });
+			} else {
+				submissionProgress.clear();
+			}
+		}
+	}, [
+		review.phase,
+		guidedManualItem,
+		isClosureSubmitting,
+		props.isSubmittingClosure,
+		effectiveSubmissionErrorMessage,
+		workspaceId,
+		taskId,
+		submissionProgress.begin,
+		submissionProgress.advanceStage,
+		submissionProgress.fail,
+		submissionProgress.clear,
+	]);
 	const isBusy =
 		isGuidanceNavigationPending ||
 		props.isSubmittingClosure ||
+		Boolean(props.isRequestingTaskComment) ||
 		review.isPreparingCompletion ||
 		verification.isVerificationWriteInFlight ||
 		isVerificationScriptRunning;
@@ -134,6 +189,8 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 		<>
 			<Dialog
 				open={review.phase === "verification" && guidedManualItem === null}
+				collapseControlLabel="结案前核对"
+				submissionProgress={submissionProgress.progress}
 				onOpenChange={(open) => {
 					if (!open && !isBusy) onCancel();
 				}}
@@ -203,9 +260,9 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 							我已了解 In Progress 任务的会话可能仍在运行，结案会停止会话并清理 worktree。
 						</label>
 					) : null}
-					{guidanceNavigationError || review.completionError || verification.loadError ? (
+					{guidanceNavigationError || effectiveSubmissionErrorMessage || verification.loadError ? (
 						<p role="alert" className="text-sm text-status-red">
-							{guidanceNavigationError ?? review.completionError ?? verification.loadError}
+							{guidanceNavigationError ?? effectiveSubmissionErrorMessage ?? verification.loadError}
 						</p>
 					) : null}
 				</DialogBody>
@@ -231,9 +288,10 @@ export function PostDeployVerificationReviewBeforeMoveIntoDoneDialog(
 				<PostDeployVerificationUncheckedItemsClosureReasonDialog
 					open={review.phase === "closure_reasons"}
 					dialogTitle="带原因结案"
+					submissionErrorMessage={props.submissionErrorMessage}
 					taskEntries={review.taskEntries}
 					taskEntrySelectionMode="single_task_entry_always_included"
-					isSubmittingClosure={isBusy}
+					isSubmittingClosure={props.isSubmittingClosure}
 					onReturnToVerification={review.returnToVerification}
 					onCancel={onCancel}
 					onConfirmClosureRequestsBySelectedTaskId={review.confirmClosureRequests}

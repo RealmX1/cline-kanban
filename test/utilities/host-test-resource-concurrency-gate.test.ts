@@ -13,8 +13,11 @@ import {
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
 	HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
+	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
 	HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR,
 	isVitestWatchMode,
+	resolveExplicitHostTestResourcePoolOverride,
+	resolveHostTestResourcePoolLimit,
 } from "./host-test-resource-concurrency-gate";
 import { createTempDir } from "./temp-dir";
 
@@ -33,10 +36,11 @@ describe("host-test-resource-concurrency-gate", () => {
 		return dir.path;
 	}
 
-	it("classifyVitestResourcePool 准确区分重型套件、串行集成测试与定向轻量测试", () => {
+	it("classifyVitestResourcePool 准确区分 heavy-test、medium-test、串行集成测试与定向 light-test", () => {
 		expect(classifyVitestResourcePool(["run"])).toBe("heavy-test");
-		expect(classifyVitestResourcePool(["run", "--project", "precommit-safe"])).toBe("heavy-test");
+		expect(classifyVitestResourcePool(["run", "--project", "precommit-safe"])).toBe("medium-test");
 		expect(classifyVitestResourcePool(["run", "--project", "runtime-integration-parallel"])).toBe("heavy-test");
+		expect(classifyVitestResourcePool(["run", "--project", "runtime-integration-serial"])).toBe("heavy-test");
 		expect(
 			classifyVitestResourcePool([
 				"run",
@@ -48,7 +52,7 @@ describe("host-test-resource-concurrency-gate", () => {
 		expect(classifyVitestResourcePool(["run", "--reporter", "verbose", "src/a.test.tsx", "src/b.test.ts"])).toBe(
 			"light-test",
 		);
-		// 串行清单里的单个集成测试（含仅传文件名）不得进入并发 light-test 池
+		// 串行清单里的单个集成测试（含仅传文件名或显式 runtime-integration-parallel 混入串行文件）严禁离开 heavy-test 池
 		expect(
 			classifyVitestResourcePool([
 				"run",
@@ -58,9 +62,101 @@ describe("host-test-resource-concurrency-gate", () => {
 			]),
 		).toBe("heavy-test");
 		expect(classifyVitestResourcePool(["run", "verification-script-runner.integration.test.ts"])).toBe("heavy-test");
-		const thirteenFiles = Array.from({ length: 13 }, (_, index) => `test/file-${index}.test.ts`);
-		expect(classifyVitestResourcePool(["run", ...thirteenFiles])).toBe("heavy-test");
+		expect(
+			classifyVitestResourcePool([
+				"run",
+				"--project",
+				"runtime-integration-parallel",
+				"test/runtime/deployment/verification-script-runner.integration.test.ts",
+			]),
+		).toBe("heavy-test");
+		// 仅限定 precommit-safe 时不可能执行任何 *.integration.test.ts（vitest.config.ts 已排除），
+		// 目录/关键词过滤（如 test/runtime/deployment/、codex）不得因串行清单子串匹配被误升至 heavy-test
+		expect(classifyVitestResourcePool(["run", "--project", "precommit-safe", "test/runtime/deployment/"])).toBe(
+			"medium-test",
+		);
+		expect(classifyVitestResourcePool(["run", "--project", "precommit-safe", "codex"])).toBe("medium-test");
+		// 超过 12 个显式非串行文件：纯单测或显式 runtime-integration-parallel 走 medium-test，未限定 project 的集成批量走 heavy-test
+		const thirteenUnitFiles = Array.from({ length: 13 }, (_, index) => `test/file-${index}.test.ts`);
+		expect(classifyVitestResourcePool(["run", ...thirteenUnitFiles])).toBe("medium-test");
+		const thirteenIntegrationFiles = Array.from(
+			{ length: 13 },
+			(_, index) => `test/file-${index}.integration.test.ts`,
+		);
+		expect(classifyVitestResourcePool(["run", ...thirteenIntegrationFiles])).toBe("heavy-test");
+		expect(
+			classifyVitestResourcePool(["run", "--project", "runtime-integration-parallel", ...thirteenIntegrationFiles]),
+		).toBe("medium-test");
+		// related：仅限定 precommit-safe 走 medium-test；未限定 project 可能命中串行集成，保持 heavy-test
+		expect(
+			classifyVitestResourcePool(["related", "--run", "--project", "precommit-safe", "src/core/api-contract.ts"]),
+		).toBe("medium-test");
 		expect(classifyVitestResourcePool(["related", "--run", "src/core/api-contract.ts"])).toBe("heavy-test");
+		// web-ui 全量 / related / 批量均走 medium-test，避免与 25+ 分钟根全量队头互堵；<=12 文件走 light-test
+		expect(classifyVitestResourcePool(["run"], { target: "web-vitest" })).toBe("medium-test");
+		expect(classifyVitestResourcePool(["related", "--run", "src/App.tsx"], { target: "web-vitest" })).toBe(
+			"medium-test",
+		);
+		expect(classifyVitestResourcePool(["run", ...thirteenUnitFiles], { target: "web-vitest" })).toBe("medium-test");
+		expect(classifyVitestResourcePool(["run", "src/a.test.tsx", "src/b.test.ts"], { target: "web-vitest" })).toBe(
+			"light-test",
+		);
+		expect(
+			resolveExplicitHostTestResourcePoolOverride({ [HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR]: "medium-test" }),
+		).toBe("medium-test");
+		expect(resolveHostTestResourcePoolLimit("medium-test", {})).toBe(1);
+		expect(resolveHostTestResourcePoolLimit("medium-test", { KANBAN_TEST_MEDIUM_SLOT_LIMIT: "2" })).toBe(2);
+	});
+
+	it("medium-test(1) 与 heavy-test(1) 互不队头阻塞，且同池内部仍严格互斥", async () => {
+		const gateRoot = createIsolatedGateRoot();
+		const mediumStderrLines: string[] = [];
+		const heavySlot = await acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "check:full",
+			gateRootDirectoryPath: gateRoot,
+			slotLimit: 1,
+			env: {},
+			forceEnable: true,
+			stderrWrite: () => {},
+		});
+		const mediumSlot1 = await acquireHostTestResourceSlot({
+			pool: "medium-test",
+			commandLabel: "web:test:full",
+			gateRootDirectoryPath: gateRoot,
+			slotLimit: 1,
+			env: {},
+			waitNoticeDelayMs: 60_000,
+			forceEnable: true,
+			stderrWrite: (line) => mediumStderrLines.push(line),
+		});
+		expect(heavySlot.bypassed).toBe(false);
+		expect(mediumSlot1.bypassed).toBe(false);
+		expect(mediumSlot1.slotIndex).toBe(0);
+		expect(mediumStderrLines).toEqual([]);
+
+		let secondMediumAcquired = false;
+		const mediumSlot2Promise = acquireHostTestResourceSlot({
+			pool: "medium-test",
+			commandLabel: "precommit-safe related",
+			gateRootDirectoryPath: gateRoot,
+			slotLimit: 1,
+			env: {},
+			pollIntervalMs: 30,
+			forceEnable: true,
+			stderrWrite: () => {},
+		}).then((slot) => {
+			secondMediumAcquired = true;
+			return slot;
+		});
+
+		await delay(100);
+		expect(secondMediumAcquired).toBe(false);
+		mediumSlot1.release();
+		const mediumSlot2 = await mediumSlot2Promise;
+		expect(secondMediumAcquired).toBe(true);
+		mediumSlot2.release();
+		heavySlot.release();
 	});
 
 	it("isVitestWatchMode 与 Vitest 4 语义一致（含 run --watch 与无 TTY 裸 vitest）", () => {

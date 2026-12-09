@@ -3,7 +3,7 @@ import {
 	isCrossProjectTaskSwitcherEntryPreparingAgentStartup,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
-import { Activity, Archive, ArrowUpRight, Flame, History, Pin, TimerReset } from "lucide-react";
+import { Activity, Archive, ArrowUpRight, Flame, History, Hourglass, Pin, TimerReset } from "lucide-react";
 import type { ReactNode } from "react";
 import { ColumnIndicator } from "@/components/ui/column-indicator";
 
@@ -120,7 +120,7 @@ export const VIEWING_SYSTEM_SECTION_PRESENTATION: Record<ViewingSystemSectionId,
 	},
 	waiting_owned_background_work: {
 		title: "等待所属后台工作",
-		icon: <TimerReset size={13} className="text-status-orange" />,
+		icon: <Hourglass size={13} className="text-status-purple" />,
 		defaultExpanded: true,
 		isCollapsible: false,
 		alwaysListsRowsInHomePageColumn: true,
