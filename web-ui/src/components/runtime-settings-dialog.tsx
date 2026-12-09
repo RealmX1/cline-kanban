@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentSystemPromptButton } from "@/components/agent-system-prompt-editor";
+import { getAgentVisual } from "@/components/agent-visual";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowSession } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationIntelligenceSettingsSection } from "@/components/notification-intelligence-settings";
@@ -120,7 +121,16 @@ const GIT_PROMPT_VARIANT_OPTIONS: Array<{ value: TaskGitAction; label: string }>
 
 export type RuntimeSettingsSection = "shortcuts";
 
-const SETTINGS_AGENT_ORDER: readonly RuntimeAgentId[] = ["claude", "codex", "cursor", "kimi", "omp", "droid", "kiro"];
+const SETTINGS_AGENT_ORDER: readonly RuntimeAgentId[] = [
+	"claude",
+	"codex",
+	"cursor",
+	"kimi",
+	"omp",
+	"antigravity",
+	"droid",
+	"kiro",
+];
 
 type SettingsNavId =
 	| "general"
@@ -191,6 +201,7 @@ function AgentRow({
 	const installUrl = getRuntimeAgentCatalogEntry(agent.id)?.installUrl;
 	const isInstalled = agent.installed === true;
 	const isInstallStatusPending = agent.installed === null;
+	const { Icon: AgentIcon, className: agentIconClassName } = getAgentVisual(agent.id);
 
 	return (
 		<div
@@ -220,6 +231,7 @@ function AgentRow({
 				)}
 				<div className="min-w-0">
 					<div className="flex items-center gap-2">
+						<AgentIcon size={14} className={cn("shrink-0", agentIconClassName)} />
 						<span className="text-[13px] text-text-primary">{agent.label}</span>
 						{isInstalled ? (
 							<span className="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium bg-status-green/10 text-status-green">
