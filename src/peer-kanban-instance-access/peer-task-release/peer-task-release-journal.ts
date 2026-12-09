@@ -7,6 +7,7 @@ import {
 	peerInstanceTaskIncarnationReferenceSchema,
 	peerTaskClaimIdSchema,
 	peerTaskReleaseBusyStrategySchema,
+	taskReleasingToPeerInstanceClaimedTaskTerminalStateSchema,
 } from "../../core/peer-task-claim-contract";
 import {
 	type PeerTaskReleaseStatus,
@@ -62,6 +63,8 @@ export const peerTaskReleaseRecordSchema = z.object({
 	claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema.nullable(),
 	// M9：「由另一实例接续」已写进本机关系账本的时间；没写上的由启动恢复再写（幂等键去重）。旧记录没有。
 	continuationLedgerEventRecordedAtEpochMs: z.number().int().nonnegative().nullable().default(null),
+	// 认领方（B）上的卡进入 Done 或永久删除后同步回来的终态信息（D3 推荐方案）。旧记录没有。
+	claimedTaskTerminalState: taskReleasingToPeerInstanceClaimedTaskTerminalStateSchema.nullable().default(null),
 });
 export type PeerTaskReleaseRecord = z.infer<typeof peerTaskReleaseRecordSchema>;
 

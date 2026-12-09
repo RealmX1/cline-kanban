@@ -5,6 +5,7 @@ import {
 	kanbanWorkUnitOnOtherKanbanInstanceReferenceSchema,
 } from "./inter-work-unit-relation-ledger-event-contract";
 import { persistentKanbanInstanceIdSchema } from "./peer-kanban-instance-access-contract";
+import { taskClosureOutcomeSchema } from "./task-closure-contract";
 
 // 跨实例认领（peer task claim）：来访实例 B 把所属实例 A 上的任务连同卡片、工作树、会话与执行权迁到 B 继续。
 // 调用只有 B→A 一个方向：B 的 runtime 作业驱动全程，A 只被动应答。全文见 docs/peer-kanban-instance-task-claim.md。
@@ -57,6 +58,26 @@ export const peerTaskClaimInitiatorSchema = z.discriminatedUnion("initiatorKind"
 ]);
 export type PeerTaskClaimInitiator = z.infer<typeof peerTaskClaimInitiatorSchema>;
 
+// B 上已认领的卡进入终态（Done 或永久删除）后同步回 A 的墓碑终态信息。
+// 纯数据、宿主无关：既可供 B→A 直连 RPC 写入，也可供 d36c9（NATS JetStream KV）直接复制与消费。
+export const taskPeerClaimedTaskTerminalKindSchema = z.enum(["done", "permanently_deleted"]);
+export type TaskPeerClaimedTaskTerminalKind = z.infer<typeof taskPeerClaimedTaskTerminalKindSchema>;
+
+export const taskReleasingToPeerInstanceClaimedTaskTerminalStateSchema = z
+	.object({
+		terminalKind: taskPeerClaimedTaskTerminalKindSchema,
+		observedAtEpochMs: z.number().int().nonnegative(),
+		reportedByPeerInstanceId: persistentKanbanInstanceIdSchema,
+		claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema,
+		closureOutcome: taskClosureOutcomeSchema.nullable().optional(),
+		closureReason: z.string().nullable().optional(),
+		closedAtEpochMs: z.number().int().nonnegative().nullable().optional(),
+	})
+	.strip();
+export type TaskReleasingToPeerInstanceClaimedTaskTerminalState = z.infer<
+	typeof taskReleasingToPeerInstanceClaimedTaskTerminalStateSchema
+>;
+
 export const taskReleasingToPeerInstanceStateSchema = z
 	.object({
 		role: z.literal("releasing_to_peer_instance"),
@@ -68,6 +89,8 @@ export const taskReleasingToPeerInstanceStateSchema = z
 		lastChangedAtEpochMs: z.number().int().nonnegative(),
 		// released 时由 B 的 commit 报来：迁移后的卡在 B 上的身份，供墓碑卡跳转。
 		claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema.optional(),
+		// 迁移后的卡在认领方进入终态（Done 或永久删除）后回写的终态摘要；旧版运行时读取时忽略即可。
+		claimedTaskTerminalState: taskReleasingToPeerInstanceClaimedTaskTerminalStateSchema.optional(),
 	})
 	// 卡片上的持久字段不用严格模式：较新版本加的可选字段，旧版本读到时丢掉即可，不能让整张看板解析失败。
 	.strip();
@@ -156,6 +179,16 @@ export function isTaskCardMovedOutToPeerInstance(card: {
 }): boolean {
 	const transfer = card.taskPeerInstanceOwnershipTransfer;
 	return transfer?.role === "releasing_to_peer_instance" && transfer.phase === "released";
+}
+
+export function resolveTaskCardMovedOutTerminalState(card: {
+	taskPeerInstanceOwnershipTransfer?: RuntimeTaskPeerInstanceOwnershipTransfer;
+}): TaskReleasingToPeerInstanceClaimedTaskTerminalState | null {
+	const transfer = card.taskPeerInstanceOwnershipTransfer;
+	if (transfer?.role === "releasing_to_peer_instance" && transfer.phase === "released") {
+		return transfer.claimedTaskTerminalState ?? null;
+	}
+	return null;
 }
 
 export function resolveTaskCardMainSessionNativeConversationDivergence(card: {

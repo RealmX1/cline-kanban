@@ -154,6 +154,7 @@ import {
 	readSystemBootIdentity,
 } from "../task-command-execution/task-command-execution-supervisor";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { removeTaskScratchDirectory } from "../workspace/task-scratch-directory";
 import { getTaskWorkspacePathInfo } from "../workspace/task-worktree";
 import { deleteAllTaskTurnCheckpointRefs } from "../workspace/turn-checkpoints";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "./app-router";
@@ -198,6 +199,16 @@ export interface CreateTaskCardActionApiDependencies {
 	// 移入 Done 的 Post-Deploy Verification 门禁（src/deployment/post-deploy-verification-done-entry-gate.ts）。runtime 注入；
 	// 缺省 = 不设门禁（单元测试默认不读 runtime home 下的 PDV 状态）。
 	postDeployVerificationDoneEntryGate?: TaskCardActionPostDeployVerificationDoneEntryGate;
+	// B 上跨实例认领而来的卡进入 Done 或被永久删除后，异步触发 B→A 墓碑终态同步（D3 推荐方案）。
+	onClaimedTaskCardReachedTerminalState?: (input: {
+		workspaceId: string;
+		taskId: string;
+		taskIncarnationCreatedAtEpochMs: number;
+		terminalKind: "done" | "permanently_deleted";
+		closureOutcome?: TaskClosureRecord["details"]["outcome"] | null;
+		closureReason?: string | null;
+		closedAtEpochMs?: number | null;
+	}) => void | Promise<void>;
 }
 
 export interface TaskCardActionPostDeployVerificationDoneEntryGate {
@@ -1291,6 +1302,7 @@ export function createTaskCardActionApi(
 					input.taskId,
 					input.expectedTaskIncarnationCreatedAtEpochMs,
 				);
+				assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
 				const history = await readTaskClosureHistory({
 					workspaceId: scope.workspaceId,
 					taskId: input.taskId,
@@ -1348,6 +1360,7 @@ export function createTaskCardActionApi(
 				input.taskId,
 				input.expectedTaskIncarnationCreatedAtEpochMs,
 			);
+			assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(current.taskCard);
 			for (const operation of await listTaskClosureOperations({
 				workspaceId: scope.workspaceId,
 				taskId: input.taskId,
@@ -1365,6 +1378,7 @@ export function createTaskCardActionApi(
 					input.taskId,
 					input.expectedTaskIncarnationCreatedAtEpochMs,
 				);
+				assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
 				await cancelPendingClosureOperations(scope, found.taskCard);
 				return await readTaskClosureHistory({
 					workspaceId: scope.workspaceId,
@@ -2439,6 +2453,22 @@ export function createTaskCardActionApi(
 						nextRetryAtEpochMs: null,
 					};
 					await writeClosureProgress(workspaceScope, operation);
+					if (movement.saved) {
+						const movedCard = movement.value.foundAfterMovement.taskCard;
+						if (movedCard.taskPeerInstanceOwnershipTransfer?.role === "claimed_from_peer_instance") {
+							void Promise.resolve(
+								deps.onClaimedTaskCardReachedTerminalState?.({
+									workspaceId: workspaceScope.workspaceId,
+									taskId: movedCard.id,
+									taskIncarnationCreatedAtEpochMs: movedCard.createdAt,
+									terminalKind: "done",
+									closureOutcome: operation.closureRecord?.details.outcome ?? null,
+									closureReason: operation.closureRecord?.details.reason ?? null,
+									closedAtEpochMs: operation.closureRecord?.recordedAtEpochMs ?? Date.now(),
+								}),
+							).catch(() => undefined);
+						}
+					}
 					return {
 						boardColumnIdOfTaskCardBeforeAction: operation.sourceBoardColumnId,
 						taskCardWasAlreadyInTrashColumnSoNoSessionOrWorktreeCleanupRan: !movement.saved,
@@ -3227,6 +3257,27 @@ export function createTaskCardActionApi(
 							await deleteAllTaskTurnCheckpointRefs({ cwd: workspaceScope.workspacePath, taskId });
 						} catch {
 							// 收尾清理，best-effort。
+						}
+					}
+					// 受管暂存区在移入 Done 时保留供只读查阅与胶囊导出，仅在永久删卡后做 best-effort 清理。
+					for (const taskId of deletedTaskIds) {
+						try {
+							await removeTaskScratchDirectory({ workspaceId: workspaceScope.workspaceId, taskId });
+						} catch {
+							// 收尾清理，best-effort。
+						}
+					}
+					// 若被永久删除的是跨实例认领而来的卡，异步通知来源实例 A 同步墓碑终态（D3）。
+					for (const deleted of permanentlyDeletedTaskCards) {
+						if (deleted.taskCard.taskPeerInstanceOwnershipTransfer?.role === "claimed_from_peer_instance") {
+							void Promise.resolve(
+								deps.onClaimedTaskCardReachedTerminalState?.({
+									workspaceId: workspaceScope.workspaceId,
+									taskId: deleted.taskCard.id,
+									taskIncarnationCreatedAtEpochMs: deleted.taskCard.createdAt,
+									terminalKind: "permanently_deleted",
+								}),
+							).catch(() => undefined);
 						}
 					}
 

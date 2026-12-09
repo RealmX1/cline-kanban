@@ -173,6 +173,74 @@ describe("卡片上的跨实例认领状态", () => {
 		expect(onOpenTaskInProject).toHaveBeenCalledWith(`${CLAIMING_INSTANCE_ID}~ws-b`, "t1b", 7);
 	});
 
+	it("已迁出且同步了远端终态：done 显示「· 已完成」并仍可跳转；permanently_deleted 显示「· 已删除」并禁用跳转", () => {
+		const claimedProject = { ...remoteProject(), id: `${CLAIMING_INSTANCE_ID}~ws-b` } as RuntimeProjectSummary;
+		render(
+			<TaskCardPeerInstanceOwnershipTransferNotice
+				card={card({
+					role: "releasing_to_peer_instance",
+					claimId: CLAIM_ID,
+					claimingPeerInstance: {
+						persistentKanbanInstanceId: CLAIMING_INSTANCE_ID,
+						displayName: "M2",
+						grantId: "g",
+					},
+					phase: "released",
+					busyStrategy: "wait_until_ready",
+					requestedAtEpochMs: 1,
+					lastChangedAtEpochMs: 2,
+					claimedTaskOnPeerInstance: { workspaceId: "ws-b", taskId: "t1b", taskIncarnationCreatedAtEpochMs: 7 },
+					claimedTaskTerminalState: {
+						terminalKind: "done",
+						observedAtEpochMs: 2,
+						reportedByPeerInstanceId: CLAIMING_INSTANCE_ID,
+						claimedTaskOnPeerInstance: { workspaceId: "ws-b", taskId: "t1b", taskIncarnationCreatedAtEpochMs: 7 },
+						closureOutcome: "delivery_accepted",
+						closureReason: "已合入",
+						closedAtEpochMs: 2,
+					},
+				})}
+				workspaceId="ws-a"
+				readOnly={false}
+			/>,
+			[claimedProject],
+		);
+		expect(container.textContent).toContain("已迁到「M2」 · 已完成");
+		act(() => buttonWithText("已迁到「M2」 · 已完成")?.click());
+		expect(onOpenTaskInProject).toHaveBeenCalledWith(`${CLAIMING_INSTANCE_ID}~ws-b`, "t1b", 7);
+
+		onOpenTaskInProject.mockReset();
+		render(
+			<TaskCardPeerInstanceOwnershipTransferNotice
+				card={card({
+					role: "releasing_to_peer_instance",
+					claimId: CLAIM_ID,
+					claimingPeerInstance: {
+						persistentKanbanInstanceId: CLAIMING_INSTANCE_ID,
+						displayName: "M2",
+						grantId: "g",
+					},
+					phase: "released",
+					busyStrategy: "wait_until_ready",
+					requestedAtEpochMs: 1,
+					lastChangedAtEpochMs: 3,
+					claimedTaskOnPeerInstance: { workspaceId: "ws-b", taskId: "t1b", taskIncarnationCreatedAtEpochMs: 7 },
+					claimedTaskTerminalState: {
+						terminalKind: "permanently_deleted",
+						observedAtEpochMs: 3,
+						reportedByPeerInstanceId: CLAIMING_INSTANCE_ID,
+						claimedTaskOnPeerInstance: { workspaceId: "ws-b", taskId: "t1b", taskIncarnationCreatedAtEpochMs: 7 },
+					},
+				})}
+				workspaceId="ws-a"
+				readOnly={false}
+			/>,
+			[claimedProject],
+		);
+		expect(container.textContent).toContain("已迁到「M2」 · 已删除");
+		expect(buttonWithText("已迁到「M2」 · 已删除")).toBeUndefined();
+	});
+
 	it("从另一台设备的项目里看已迁到本机的原卡（回归样本 d7ca0）：「已迁到本机」打开本机的接续卡", async () => {
 		const localProject = {
 			...remoteProject(),

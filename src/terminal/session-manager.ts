@@ -14,6 +14,7 @@ import {
 	readAutomaticAgentFailureContinuations,
 } from "../state/automatic-agent-failure-continuation-store";
 import { hasSessionOwnedBackgroundAgentExecutionRequiringRetention } from "../state/session-owned-background-agent-executions";
+import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
 import {
 	type AutomaticFailureContinuationAttemptResult,
 	claudeAutomaticFailureContinuationMayStartWrite,
@@ -7010,6 +7011,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			error: null,
 			session: null,
 		});
+		const scratchDirectoryPath = request.workspaceId
+			? await ensureTaskScratchDirectory({
+					workspaceId: request.workspaceId,
+					taskId: request.workspaceTaskId ?? request.taskId,
+				}).catch(() => null)
+			: null;
 		const taskContextEnv = {
 			...(process.env.KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH
 				? { KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH: process.env.KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH }
@@ -7022,6 +7029,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			KANBAN_TASK_CONVERSATION_SESSION_ID: request.taskId,
 			KANBAN_PROJECT_PATH: request.projectPath ?? request.cwd,
 			CLINE_KANBAN_PROJECT_PATH: request.projectPath ?? request.cwd,
+			...(scratchDirectoryPath ? { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } : {}),
 		};
 		const env = buildTerminalEnvironment({ forceColor: true }, request.env, launch.env, taskContextEnv);
 		env.KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID = runtimeSessionIncarnationId;

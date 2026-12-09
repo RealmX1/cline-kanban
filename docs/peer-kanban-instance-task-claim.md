@@ -246,3 +246,22 @@ kanban task release-cancel --claim-id <id> [--project-path <A 上的项目>]   #
 - **分叉之后。** 复制卡与来源卡分叉（`diverged`）之后的差异比对与合并（工作树、会话）没有做，界面只提示。
 - **批量的已知缺口。** commit 与 acknowledge 逐卡各一次，各卡并行。不合成一次提交（2026-11-29 定）：大头的数据（共享 bundle）已经只传一次，commit 与 acknowledge 都是几 KB 的哈希与引用，20 张卡省下约 38 次小请求，体感不到；做成全有或全无反而会让一张冻结后被改的卡拖住整批。真正的开销在 A 的停写核验，已改为按 stat 走（见「材料」的 Git 一节）。批屏障只在内存里，A 重启后同批里已冻结的卡不再参与共享（各自已有 bundle）；整项目一次最多 200 张。
 - **Git 的已知缺口。** bundle 抓取时 fsck 是否生效还没有测试；两端的换行或编码配置（`core.autocrlf`、`eol`／`text`／`working-tree-encoding` 属性）不同时，树一致不保证磁盘字节一致。
+
+## Wave 2a：Task Capsule v1、断连冷导入、SPI 框架与 Done 墓碑终态同步
+
+- **纯数据、宿主无关的 `Task Capsule v1`**（`src/core/task-capsule-contract.ts`、`src/peer-kanban-instance-access/task-capsule/`）：
+  - 统一输出 JSON manifest（`.strip()` 演进兼容）+ 内容寻址 `sha256` blob 清单，支持内容寻址目录载体与外层 `identity` 单文件 v2 归档载体，供本地离线恢复、外部云增量备份与 L3 NATS JetStream Object Store / KV 直接消费；
+  - 复用 `MigrationCoverageExclusionPolicy`（已补全 `.env`/`.env.*` 硬排除与 `.env.example` 等安全模板白名单，并在 `kanban backup exclusion-policy` 中同步导出）、Canonical Plan Store、双端 2 GiB 明文硬上限以及只读 SQLite Online Backup + WAL 折叠快照（`createConsistentCollapsedSqliteSnapshot`）；
+  - 受管暂存区 `KANBAN_TASK_SCRATCH_DIR` 位于 `<runtimeHome>/task-scratch/<workspaceId>/<taskId>`（不放 `workspaces/<id>/`，已接入重复项目合并、本地重部署 `preservedInPlace`、启动环境变量擦除与永久删除清理；64 MiB 软上限最新优先保留 + 双端凭据排除）。
+  - CLI：`kanban backup capsule-export`、`kanban backup capsule-verify`。
+- **源机彻底断连的高保真冷导入（`peerTaskClaim.importOfflineCapsule`，策略 A）**：
+  - 仅挂载在本机 `localPeerTaskClaimProcedure`（对来访实例默认 `FORBIDDEN`），零落盘预检全部 blob 哈希、2 GiB 上限、凭据合规性与 `git bundle`，经中间态 `awaiting_source_release` 直接还原原 Stage（绕过 Backlog 门禁），保留可信会话活动/交棒时间戳与时间元数据兼容位；
+  - 强制在全部导入会话摘要上写入 `restorationContinuationGuardState: "restored_agent_conversation_waiting_for_explicit_user_input"`，**绝不自动启动 Agent 或重发 Initial Prompt**；
+  - 默认可立即手动继续执行并挂载后台 `sourceReconciliation`，待源机重连（由 `registerPeerInstanceBecameReachableListener` 立即唤醒）后经 `taskPeerRelease.reconcileOfflineCapsuleTakeover`（`peerRuntimeDirect("operate")`）核验源机未改动则自动合龙 `released`，已改动则显式标出 `diverged`；目标机同 UUID 原生对话分叉继续复用 v1 三元 `mainSessionContinuation` + 可选 `mainSessionNativeConversationDivergence` 围栏。
+  - CLI：`kanban task claim-import-capsule`。
+- **`HarnessPortabilityAdapter` SPI 框架（L0–L4）**（`src/core/harness-portability-contract.ts`、`src/peer-kanban-instance-access/harness-portability/`）：
+  - 抽离 Claude（L4）、Codex（L3）、Fallback（L1）与已退役 Cline（L0），统一 `HarnessNativeConversationDivergedError` 异常层次、per-adapter 会话 ID 校验、附属资产 `auxiliaryArtifactSpecs`、在线一致快照导出、Done 无工作树只读导入与独立非看板会话枚举插槽，为 Wave 2b（Antigravity L3/L4、Kimi L1/L2）提供稳定扩展边界。
+- **Done 只读归档与 B→A 墓碑终态同步**：
+  - 支持离线/在线 `done_read_only_archive` 轻量归档（脱敏源机绝对路径，不建工作树、不检 `baseRef`，落入 `trash` 直接复用 Done 只读工作台）；
+  - B 上已认领卡进入 Done 或永久删除（以及复制卡升级后发现已结案/已删除）时持久排队调用 A 侧 `taskPeerRelease.syncClaimedTaskTerminalState`（`peerRuntimeDirect("operate")`），在锁内写入 `claimedTaskTerminalState` 并将 A 侧 `released` 墓碑卡底层列移入 `trash`（严守 I4 保留原工作树与 refs），同时在 `countTasksByColumn`、`collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts`、`kanban task list`（默认隐藏，新增 `--include-moved-out`）、`CardDetailView` 与 `MovedOutNotice` 中全面消除旧设备的 Review 幽灵卡。
+  - CLI：`kanban task claim-sync-tombstones`。

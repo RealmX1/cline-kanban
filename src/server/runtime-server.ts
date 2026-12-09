@@ -1760,6 +1760,43 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		// 来源上已生效、两端都认领到本机的断言型关系经认领导入写入方路径（确认矩阵 M29）重建。
 		importSourceEffectiveReferenceRelationAtPeerTaskClaim: (input) =>
 			workUnitRelationAssertionWriteApi.importSourceEffectiveReferenceRelationAtPeerTaskClaim(input),
+		// 导出 Task Capsule v1 时复用本机交接材料、关系邻域与创始来源读取器。
+		collectTaskMainSessionHandoverMaterial,
+		readSourceTaskRelationNeighborhood: async (task) =>
+			await createWorkUnitRelationReadApi({
+				readRecordedInterWorkUnitRelationProjection:
+					readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
+				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+				readLatestNotificationSummaryTextOfTaskCard:
+					readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
+				readKanbanInstanceIdentitiesForRelationPresentation,
+			}).getRelationNeighborhoodSummary({
+				workUnit: {
+					workUnitSelectorKind: "kanban_board_card_by_qualified_reference",
+					kanbanBoardCard: { workUnitType: "kanban_board_card", ...task },
+				},
+			}),
+		readSourceTaskCreationOrigin: async (task) => {
+			const workspacePath =
+				(await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(task.workspaceId))?.repoPath ??
+				deps.workspaceRegistry.getWorkspacePathById(task.workspaceId);
+			if (!workspacePath) return null;
+			const result = await createWorkUnitRelationReadApi({
+				readRecordedInterWorkUnitRelationProjection:
+					readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
+				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+				readLatestNotificationSummaryTextOfTaskCard:
+					readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
+				readKanbanInstanceIdentitiesForRelationPresentation,
+			}).getTaskCreationOrigin(
+				{ workspaceId: task.workspaceId, workspacePath },
+				{
+					taskId: task.taskId,
+					taskIncarnationCreatedAtEpochMs: task.taskIncarnationCreatedAtEpochMs,
+				},
+			);
+			return result.taskCreationOrigin;
+		},
 	});
 	const taskMainSessionHandoverApi = createTaskMainSessionHandoverCoordinator({
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,
@@ -1836,6 +1873,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone,
 				revokePostDeployVerificationDoneEntryAuthorizationAfterMoveIntoDoneFailed,
 			},
+			// 跨实例认领而来的卡在本机移入 Done 或永久删除时，异步同步终态给来源实例 A（D3 推荐方案）。
+			onClaimedTaskCardReachedTerminalState: (event) =>
+				peerTaskClaimApi.notifyClaimedTaskReachedTerminalState(event),
 		});
 
 	const backlogTaskStartReadinessRecovery = createBacklogTaskStartReadinessRecovery({

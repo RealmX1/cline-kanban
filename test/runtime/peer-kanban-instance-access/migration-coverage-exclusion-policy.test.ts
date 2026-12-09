@@ -22,6 +22,19 @@ describe("migration-coverage-exclusion-policy", () => {
 			excluded: true,
 			category: "credentials_and_secrets",
 		});
+		expect(evaluateMigrationCoverageExclusion(".env")).toMatchObject({
+			excluded: true,
+			category: "credentials_and_secrets",
+			matchedRule: "env_file_pattern:.env*",
+		});
+		expect(evaluateMigrationCoverageExclusion("apps/web/.env.local")).toMatchObject({
+			excluded: true,
+			category: "credentials_and_secrets",
+		});
+		expect(evaluateMigrationCoverageExclusion(".env.production")).toMatchObject({
+			excluded: true,
+			category: "credentials_and_secrets",
+		});
 		expect(evaluateMigrationCoverageExclusion("/repo/web-ui/node_modules/react/index.js")).toMatchObject({
 			excluded: true,
 			category: "rebuildable_dependencies_and_build_caches",
@@ -55,6 +68,10 @@ describe("migration-coverage-exclusion-policy", () => {
 		expect(isPathExcludedByMigrationCoveragePolicy("/repo/.plan/migration-design.md")).toBe(false);
 		expect(isPathExcludedByMigrationCoveragePolicy("src/workspace/git-utils.ts")).toBe(false);
 		expect(isPathExcludedByMigrationCoveragePolicy("sessions/2026/12/rollout-123.jsonl")).toBe(false);
+		expect(isPathExcludedByMigrationCoveragePolicy(".env.example")).toBe(false);
+		expect(isPathExcludedByMigrationCoveragePolicy("config/.env.sample")).toBe(false);
+		expect(isPathExcludedByMigrationCoveragePolicy(".env.template")).toBe(false);
+		expect(isPathExcludedByMigrationCoveragePolicy("Cargo.lock")).toBe(false);
 	});
 
 	it("按文件扩展名与材料种类准确区分不可二次压缩对象", () => {
@@ -75,8 +92,11 @@ describe("migration-coverage-exclusion-policy", () => {
 		expect(doc.schemaVersion).toBe(MIGRATION_COVERAGE_EXCLUSION_POLICY_SCHEMA_VERSION);
 		expect(doc.credentialsAndSecrets.fileNames).toContain(".credentials.json");
 		expect(doc.credentialsAndSecrets.fileNames).toContain("auth.json");
+		expect(doc.credentialsAndSecrets.knownSafeEnvTemplateFileNames).toContain(".env.example");
+		expect(doc.credentialsAndSecrets.envFilePrefixRegexSource).toBe("^\\.env(?:\\..+)?$");
 		expect(doc.rebuildableDependenciesAndBuildCaches.directoryNames).toContain("node_modules");
 		expect(doc.hostRuntimeTransientAndLocks.directoryNames).toContain("filesystem-kernel-write-locks");
+		expect(doc.hostRuntimeTransientAndLocks.knownDependencyLockfileNames).toContain("cargo.lock");
 		expect(doc.incompressibleMaterialBlobKinds).toContain("git_bundle");
 	});
 });
