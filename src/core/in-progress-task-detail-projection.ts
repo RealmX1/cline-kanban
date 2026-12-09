@@ -18,6 +18,7 @@ import type {
 	RuntimeTaskSessionUserTurnKind,
 	RuntimeWorkspaceStateResponse,
 } from "./api-contract";
+import { isTaskCardMovedOutToPeerInstance } from "./peer-task-claim-contract";
 import { isParkedAwaitingDispatchedBackgroundWork, resolveSessionFacets } from "./session-activity";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
@@ -232,12 +233,14 @@ export function collectInProgressTaskDetailsFromBoardUsingTaskSessionFacts(
 	if (!inProgressColumn) {
 		return [];
 	}
-	return inProgressColumn.cards.map((card) =>
-		buildTaskActivityDetailFromBoardCardAndTaskSessionFacts(
-			card,
-			resolveCurrentMainConversationTaskSessionFactsWithVerifiedCardOwnership(card, sessionFactsByTaskId),
-		),
-	);
+	return inProgressColumn.cards
+		.filter((card) => !isTaskCardMovedOutToPeerInstance(card))
+		.map((card) =>
+			buildTaskActivityDetailFromBoardCardAndTaskSessionFacts(
+				card,
+				resolveCurrentMainConversationTaskSessionFactsWithVerifiedCardOwnership(card, sessionFactsByTaskId),
+			),
+		);
 }
 
 export function collectInProgressTaskDetailsFromBoard(

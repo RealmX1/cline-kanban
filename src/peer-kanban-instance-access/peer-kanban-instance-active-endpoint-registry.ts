@@ -28,6 +28,16 @@ export interface RuntimePeerKanbanInstanceLiveObservation {
 const runtimeActiveEndpointIdByPeerId = new Map<string, string>();
 const runtimeLiveObservationByPeerId = new Map<string, RuntimePeerKanbanInstanceLiveObservation>();
 const configurationGenerationByPeerId = new Map<string, number>();
+const peerInstanceBecameReachableListeners = new Set<(persistentKanbanInstanceId: string) => void>();
+
+export function registerPeerInstanceBecameReachableListener(
+	listener: (persistentKanbanInstanceId: string) => void,
+): () => void {
+	peerInstanceBecameReachableListeners.add(listener);
+	return () => {
+		peerInstanceBecameReachableListeners.delete(listener);
+	};
+}
 
 export function bumpPeerKanbanInstanceConfigurationGeneration(persistentKanbanInstanceId: string): number {
 	const next = (configurationGenerationByPeerId.get(persistentKanbanInstanceId) ?? 0) + 1;
@@ -58,11 +68,21 @@ export function recordRuntimePeerKanbanInstanceLiveObservation(
 	persistentKanbanInstanceId: string,
 	observation: RuntimePeerKanbanInstanceLiveObservation | null,
 ): void {
+	const previousStatus = runtimeLiveObservationByPeerId.get(persistentKanbanInstanceId)?.reachabilityStatus ?? null;
 	if (observation === null) {
 		runtimeLiveObservationByPeerId.delete(persistentKanbanInstanceId);
 		return;
 	}
 	runtimeLiveObservationByPeerId.set(persistentKanbanInstanceId, observation);
+	if (previousStatus !== "reachable" && observation.reachabilityStatus === "reachable") {
+		for (const listener of peerInstanceBecameReachableListeners) {
+			try {
+				listener(persistentKanbanInstanceId);
+			} catch {
+				// 单个监听器失败不影响其他唤醒通知。
+			}
+		}
+	}
 }
 
 export function getRuntimePeerKanbanInstanceLiveObservation(

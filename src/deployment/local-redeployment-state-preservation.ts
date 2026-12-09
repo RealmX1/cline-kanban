@@ -981,6 +981,7 @@ export async function backupLocalRedeploymentRuntimeState(
 		"verification-workspaces",
 		"task-artifacts",
 		"task-closure-preserved-artifacts",
+		"task-scratch",
 		// 退役与实验性观测归档
 		"native-agent-fork-prompt-cache-measurements",
 		// 瞬态写锁、进程心跳与原生探测

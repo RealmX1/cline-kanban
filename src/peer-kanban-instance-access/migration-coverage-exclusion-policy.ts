@@ -40,6 +40,23 @@ export const EXCLUDED_CREDENTIAL_FILE_NAMES: ReadonlySet<string> = new Set([
 	"login.keychain-db",
 ]);
 
+export const KNOWN_SAFE_ENV_TEMPLATE_FILE_NAMES: ReadonlySet<string> = new Set([
+	".env.example",
+	".env.sample",
+	".env.template",
+	".env.schema",
+	".env.defaults",
+	".env.dist",
+]);
+
+export const EXCLUDED_ENV_FILE_PREFIX_REGEX_SOURCE = "^\\.env(?:\\..+)?$";
+
+export function isExcludedSecretEnvFileName(lowerFileName: string): boolean {
+	if (lowerFileName === ".env") return true;
+	if (!lowerFileName.startsWith(".env.")) return false;
+	return !KNOWN_SAFE_ENV_TEMPLATE_FILE_NAMES.has(lowerFileName);
+}
+
 export const EXCLUDED_CREDENTIAL_DIRECTORY_NAMES: ReadonlySet<string> = new Set([".ssh", ".gnupg", ".aws"]);
 
 export const EXCLUDED_CREDENTIAL_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -214,6 +231,13 @@ export function evaluateMigrationCoverageExclusion(
 			matchedRule: `file:${lowerFileName}`,
 		};
 	}
+	if (isExcludedSecretEnvFileName(lowerFileName)) {
+		return {
+			excluded: true,
+			category: "credentials_and_secrets",
+			matchedRule: "env_file_pattern:.env*",
+		};
+	}
 	if (lowerExtension && EXCLUDED_CREDENTIAL_FILE_EXTENSIONS.has(lowerExtension)) {
 		return {
 			excluded: true,
@@ -284,6 +308,8 @@ export interface MigrationCoverageExclusionPolicyDocument {
 		directoryNames: string[];
 		fileNames: string[];
 		fileExtensions: string[];
+		envFilePrefixRegexSource: string;
+		knownSafeEnvTemplateFileNames: string[];
 	};
 	rebuildableDependenciesAndBuildCaches: {
 		directoryNames: string[];
@@ -291,6 +317,7 @@ export interface MigrationCoverageExclusionPolicyDocument {
 	hostRuntimeTransientAndLocks: {
 		directoryNames: string[];
 		fileSuffixes: string[];
+		knownDependencyLockfileNames: string[];
 	};
 	externalOsTempAndHarnessSpill: {
 		pathRegexSources: string[];
@@ -310,6 +337,8 @@ export function exportMigrationCoverageExclusionPolicyDocument(): MigrationCover
 			directoryNames: [...EXCLUDED_CREDENTIAL_DIRECTORY_NAMES].sort(),
 			fileNames: [...EXCLUDED_CREDENTIAL_FILE_NAMES].sort(),
 			fileExtensions: [...EXCLUDED_CREDENTIAL_FILE_EXTENSIONS].sort(),
+			envFilePrefixRegexSource: EXCLUDED_ENV_FILE_PREFIX_REGEX_SOURCE,
+			knownSafeEnvTemplateFileNames: [...KNOWN_SAFE_ENV_TEMPLATE_FILE_NAMES].sort(),
 		},
 		rebuildableDependenciesAndBuildCaches: {
 			directoryNames: [...EXCLUDED_REBUILDABLE_DIRECTORY_NAMES].sort(),
@@ -317,6 +346,7 @@ export function exportMigrationCoverageExclusionPolicyDocument(): MigrationCover
 		hostRuntimeTransientAndLocks: {
 			directoryNames: [...EXCLUDED_HOST_RUNTIME_TRANSIENT_DIRECTORY_NAMES].sort(),
 			fileSuffixes: [...EXCLUDED_HOST_RUNTIME_TRANSIENT_SUFFIXES].sort(),
+			knownDependencyLockfileNames: [...KNOWN_DEPENDENCY_LOCKFILE_NAMES].sort(),
 		},
 		externalOsTempAndHarnessSpill: {
 			pathRegexSources: EXCLUDED_EXTERNAL_TEMP_PREFIX_PATTERNS.map((pattern) => pattern.source),

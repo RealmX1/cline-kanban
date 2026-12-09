@@ -27,6 +27,7 @@ interface TaskGroupQueryCommandOptions {
 	recentDays?: 7 | 30;
 	intervalMs?: number;
 	exitWhenEmpty?: boolean;
+	includeMovedOut?: boolean;
 }
 
 interface TaskGroupQueryCommandDependencies {
@@ -38,6 +39,7 @@ interface TaskGroupQueryCommandDependencies {
 		projectPath?: string;
 		column?: RuntimeBoardColumnId;
 		closureOutcome?: TaskClosureOutcome;
+		includeMovedOut?: boolean;
 	}) => Promise<Record<string, unknown>>;
 	runTaskCommand: (handler: () => Promise<Record<string, unknown>>) => Promise<void>;
 }
@@ -156,6 +158,7 @@ export function registerAllProjectsTaskGroupQueryCommands(
 ): void {
 	addTaskGroupQueryOptions(task.command("list").description("列出当前项目任务，或按 All Projects 分组查询全项目。"))
 		.option("--project-path <path>", "项目主仓库路径；默认使用当前目录所属项目。")
+		.option("--include-moved-out", "同时显示已迁出到其他设备的只读墓碑卡（默认隐藏）。")
 		.action(async (options: TaskGroupQueryCommandOptions) =>
 			dependencies.runTaskCommand(async () => {
 				validateQueryOptions(options, false);
@@ -164,6 +167,7 @@ export function registerAllProjectsTaskGroupQueryCommands(
 						projectPath: options.projectPath,
 						column: options.column,
 						closureOutcome: options.closureOutcome,
+						...(options.includeMovedOut ? { includeMovedOut: true } : {}),
 					});
 				const snapshot = await readCompatibleSnapshot(
 					dependencies,

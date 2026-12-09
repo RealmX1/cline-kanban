@@ -1399,7 +1399,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 							}}
 						/>
 					) : null}
-					{columnId === "trash" && !card.taskShelvingState?.isShelved ? (
+					{columnId === "trash" && !card.taskShelvingState?.isShelved && Boolean(onRestoreFromTrash) ? (
 						<Tooltip
 							side="bottom"
 							content={
