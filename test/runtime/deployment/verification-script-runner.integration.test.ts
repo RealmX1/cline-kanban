@@ -6,12 +6,19 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ensureVerificationAssetsDir } from "../../../src/deployment/verification-assets";
-import { runVerificationScript } from "../../../src/deployment/verification-script-runner";
+import { readVerificationExecutionAttempt } from "../../../src/deployment/verification-execution-attempt-store";
+import {
+	readVerificationExecutionTerminalRun,
+	readVerificationSupervisorProgress,
+	runVerificationScript,
+} from "../../../src/deployment/verification-script-runner";
+import { LockedFileSystem } from "../../../src/fs/locked-file-system";
 import { prepareDarwinProcessOriginalParentGenerationProbe } from "../../../src/task-command-execution/darwin-process-original-parent-generation-probe";
+import { readProcessIdentity } from "../../../src/task-command-execution/task-command-execution-supervisor";
 import { createTempDir } from "../../utilities/temp-dir";
 import { cleanupIsolatedVerificationExecutionAttempts } from "./verification-execution-isolated-runtime-fixture";
 
-describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
+describe.sequential("verification-script-runner", { timeout: 90_000 }, () => {
 	let precompiledProbeSandbox: ReturnType<typeof createTempDir> | null = null;
 	let precompiledProbeDirectoryPath: string | null = null;
 	let sandbox: ReturnType<typeof createTempDir>;
@@ -26,12 +33,12 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 		process.env.HOME = precompiledProbeSandbox.path;
 		process.env.USERPROFILE = precompiledProbeSandbox.path;
 		try {
+			const fileSystem = await LockedFileSystem.forIsolatedTestDirectory(precompiledProbeSandbox.path);
 			const probePath =
-				(await prepareDarwinProcessOriginalParentGenerationProbe()) ??
-				(await prepareDarwinProcessOriginalParentGenerationProbe());
-			if (probePath) {
-				precompiledProbeDirectoryPath = dirname(dirname(probePath));
-			}
+				(await prepareDarwinProcessOriginalParentGenerationProbe(fileSystem)) ??
+				(await prepareDarwinProcessOriginalParentGenerationProbe(fileSystem));
+			if (!probePath) throw new Error("Darwin 原生探针隔离预编译失败");
+			precompiledProbeDirectoryPath = dirname(dirname(probePath));
 		} finally {
 			if (savedHome === undefined) delete process.env.HOME;
 			else process.env.HOME = savedHome;
@@ -54,8 +61,7 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 		process.env.USERPROFILE = sandbox.path;
 		vi.stubEnv("CODEX_HOME", join(sandbox.path, "codex"));
 		vi.stubEnv("CODEX_SQLITE_HOME", join(sandbox.path, "codex-sqlite"));
-		// 复用 beforeAll 预编译好的 macOS 原生探针二进制，避免 10 个用例反复触发 /usr/bin/cc 冷编译。
-		if (precompiledProbeDirectoryPath && existsSync(precompiledProbeDirectoryPath)) {
+		if (precompiledProbeDirectoryPath) {
 			const targetProbesRoot = join(sandbox.path, ".cline", "kanban", "darwin-owned-process-native-probes");
 			mkdirSync(dirname(targetProbesRoot), { recursive: true });
 			cpSync(precompiledProbeDirectoryPath, targetProbesRoot, { recursive: true });
@@ -84,6 +90,55 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 	async function writeScript(verificationId: string, filename: string, contents: string): Promise<void> {
 		const dir = await ensureVerificationAssetsDir(verificationId);
 		writeFileSync(join(dir, filename), contents, "utf8");
+	}
+
+	async function waitForDescendantWritesAndOutcome(
+		descendantWritesPath: string,
+		pendingOutcome: ReturnType<typeof runVerificationScript>,
+	) {
+		const [readiness, outcome] = await Promise.allSettled([
+			vi.waitFor(() => expect(existsSync(descendantWritesPath)).toBe(true), { timeout: 25_000 }),
+			pendingOutcome,
+		]);
+		if (outcome.status === "rejected") throw outcome.reason;
+		if (readiness.status === "rejected") {
+			throw new Error(`后代未写入；outcome=${JSON.stringify(outcome.value)}`, { cause: readiness.reason });
+		}
+		return outcome.value;
+	}
+
+	async function confirmTimedOutAfterOutcome(outcome: Awaited<ReturnType<typeof runVerificationScript>>) {
+		if (outcome.status === "running") {
+			expect(outcome.recoveryObservation?.reason).toBe("awaiting_exit_confirmation");
+			const attemptId = outcome.verificationExecutionAttemptId;
+			if (!attemptId) throw new Error("running 结果缺少 attempt ID");
+			const attempt = await readVerificationExecutionAttempt(attemptId);
+			await vi.waitFor(
+				async () => {
+					const progress = await readVerificationSupervisorProgress(attempt);
+					expect(progress?.status).toBe("cancelled");
+					expect(progress?.timedOut).toBe(true);
+				},
+				{ timeout: 30_000 },
+			);
+			const terminal = await readVerificationExecutionTerminalRun(
+				await readVerificationExecutionAttempt(attemptId),
+				() => FIXED_FINISH,
+			);
+			expect(terminal?.status).toBe("timed_out");
+		} else {
+			expect(outcome.status).toBe("timed_out");
+		}
+	}
+
+	async function confirmDescendantStoppedAfterOutcome(
+		outcome: Awaited<ReturnType<typeof runVerificationScript>>,
+		descendantPidPath: string,
+	) {
+		await confirmTimedOutAfterOutcome(outcome);
+		const descendantPid = Number(readFileSync(descendantPidPath, "utf8"));
+		expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
+		expect(await readProcessIdentity(descendantPid)).toBeNull();
 	}
 
 	it("exit 0 → passed，捕获 stdout，注入 KANBAN_VERIFICATION_ID", async () => {
@@ -122,16 +177,22 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 
 	it("超过 timeout → timed_out", async () => {
 		const verificationId = randomUUID();
-		await writeScript(verificationId, "run.sh", "sleep 5\n");
+		const scriptStartedPath = join(sandbox.path, "short-timeout-script-started.txt");
+		await writeScript(
+			verificationId,
+			"run.js",
+			`require('node:fs').writeFileSync(${JSON.stringify(scriptStartedPath)},'started');setInterval(()=>{},1000)`,
+		);
 
 		const outcome = await runVerificationScript({
 			verificationId,
-			script: { entrypoint: "run.sh", interpreter: "bash", timeoutMs: 150 },
+			script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
 			startedAtIso: FIXED_START,
 			finishedAtIsoProvider: () => FIXED_FINISH,
 		});
 
-		expect(outcome.status).toBe("timed_out");
+		await confirmTimedOutAfterOutcome(outcome);
+		expect(readFileSync(scriptStartedPath, "utf8")).toBe("started");
 	});
 
 	it("超时返回前确认孙进程停止写入", async () => {
@@ -147,15 +208,12 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 		try {
 			const pendingOutcome = runVerificationScript({
 				verificationId,
-				script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 2000 },
+				script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
 				startedAtIso: FIXED_START,
 				finishedAtIsoProvider: () => FIXED_FINISH,
 			});
-			await vi.waitFor(() => expect(existsSync(descendantWritesPath)).toBe(true), { timeout: 10_000 });
-			const outcome = await pendingOutcome;
-			if (outcome.status === "running")
-				expect(outcome.recoveryObservation?.reason).toBe("awaiting_exit_confirmation");
-			else expect(outcome.status).toBe("timed_out");
+			const outcome = await waitForDescendantWritesAndOutcome(descendantWritesPath, pendingOutcome);
+			await confirmDescendantStoppedAfterOutcome(outcome, descendantPidPath);
 			const writesAfterConfirmedExit = readFileSync(descendantWritesPath, "utf8");
 			await delay(200);
 			expect(readFileSync(descendantWritesPath, "utf8")).toBe(writesAfterConfirmedExit);
@@ -182,16 +240,15 @@ describe.sequential("verification-script-runner", { timeout: 45_000 }, () => {
 			`require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(intermediateSource)}],{detached:true,stdio:'ignore'}).unref()`,
 		);
 		try {
-			const outcome = await runVerificationScript({
+			const pendingOutcome = runVerificationScript({
 				verificationId,
-				script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 2000 },
+				script: { entrypoint: "run.js", interpreter: "node", timeoutMs: 15_000 },
 				startedAtIso: FIXED_START,
 				finishedAtIsoProvider: () => FIXED_FINISH,
 			});
-			await vi.waitFor(() => expect(existsSync(descendantWritesPath)).toBe(true), { timeout: 10_000 });
-			if (outcome.status === "running")
-				expect(outcome.recoveryObservation?.reason).toBe("awaiting_exit_confirmation");
-			else expect(outcome.status).toBe("timed_out");
+			// 两级脱组也包含进程冷启动；先观察目标后代，再核对超时后的停止写入。
+			const outcome = await waitForDescendantWritesAndOutcome(descendantWritesPath, pendingOutcome);
+			await confirmDescendantStoppedAfterOutcome(outcome, descendantPidPath);
 			const writesAfterConfirmedExit = readFileSync(descendantWritesPath, "utf8");
 			await delay(200);
 			expect(readFileSync(descendantWritesPath, "utf8")).toBe(writesAfterConfirmedExit);
