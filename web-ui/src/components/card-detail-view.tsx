@@ -8,16 +8,17 @@ import {
 } from "@runtime-session-activity";
 import {
 	AlertTriangle,
+	CirclePause,
 	Files,
 	FileText,
 	GitCompareArrows,
-	Hourglass,
 	List,
 	ListOrdered,
 	Maximize2,
 	MessageSquare,
 	Minimize2,
 	Monitor,
+	SquareTerminal,
 	X,
 } from "lucide-react";
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "react";
@@ -370,7 +371,7 @@ function TerminalDeliveryContentionBanner({
 	}
 	return (
 		<div className="mb-1 flex items-start gap-2 rounded-md border border-status-orange/30 bg-status-orange/10 px-2 py-1.5 text-xs text-status-orange">
-			<Hourglass size={13} className="mt-0.5 shrink-0" />
+			<CirclePause size={13} className="mt-0.5 shrink-0" />
 			<div className="min-w-0 flex-1">
 				<div className="font-medium">{notice.headline}</div>
 				<div className="mt-0.5 text-text-secondary">{notice.detail}</div>
@@ -484,7 +485,7 @@ const MOBILE_DEFAULT_TABS: { id: MobileTab; label: string; icon: React.ReactElem
 	{ id: "sessions", label: "Sessions", icon: <List size={14} /> },
 	{ id: "visualizations", label: "可视化", icon: <Monitor size={14} /> },
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
-	{ id: "commands", label: "Commands", icon: <FileText size={14} /> },
+	{ id: "commands", label: "Commands", icon: <SquareTerminal size={14} /> },
 	{ id: "queue", label: "Queue", icon: <ListOrdered size={14} /> },
 ];
 
@@ -497,7 +498,7 @@ type DetailUtilityTab = "prompts" | "commands" | "queue";
 
 const DETAIL_UTILITY_TABS: { id: DetailUtilityTab; label: string; icon: React.ReactElement }[] = [
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
-	{ id: "commands", label: "Commands", icon: <FileText size={14} /> },
+	{ id: "commands", label: "Commands", icon: <SquareTerminal size={14} /> },
 	{ id: "queue", label: "Queue", icon: <ListOrdered size={14} /> },
 ];
 

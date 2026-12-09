@@ -2585,4 +2585,73 @@ describe("CardDetailView", () => {
 			}),
 		);
 	});
+
+	it("renders distinct icons for Prompts (FileText) and Commands (SquareTerminal) tabs and CirclePause on contention banner", async () => {
+		const card = createCard("task-tabs");
+		const columns: BoardColumn[] = [
+			{ id: "backlog", title: "Backlog", cards: [] },
+			{ id: "in_progress", title: "In Progress", cards: [card] },
+			{ id: "review", title: "Review", cards: [] },
+			{ id: "validation", title: "Validation", cards: [] },
+			{ id: "trash", title: "Done", cards: [] },
+		];
+		const summary = createSessionSummary("task-tabs", {
+			terminalDeliveryContention: {
+				pendingProgrammaticDeliveryCount: 1,
+				inputBoxHasUncommittedText: true,
+				waitingForHumanBecauseAutomaticPreemptionIsUnavailable: true,
+			},
+		});
+
+		try {
+			mockUseIsMobile.mockReturnValue(true);
+			await act(async () => {
+				root.render(
+					<CardDetailView
+						selection={{ card, column: columns[1]!, allColumns: columns }}
+						currentProjectId="workspace-1"
+						selectedAgentId="codex"
+						sessionSummary={summary}
+						taskSessions={{ "task-tabs": summary }}
+						onSessionSummary={() => {}}
+						onMoveToTrash={() => {}}
+						bottomTerminalOpen={true}
+						bottomTerminalTaskId="task-tabs"
+						bottomTerminalSummary={summary}
+						onBottomTerminalClose={() => {}}
+					/>,
+				);
+			});
+
+			expect(container.querySelector("svg.lucide-circle-pause")).not.toBeNull();
+			expect(container.querySelector("svg.lucide-hourglass")).toBeNull();
+			expect(container.querySelector("svg.lucide-timer")).toBeNull();
+
+			const mobileTabButtons = Array.from(container.querySelectorAll("[data-mobile-focus-view-detail-tabs] button"));
+			const mobilePromptsTab = mobileTabButtons.find((button) => button.textContent?.trim() === "Prompts");
+			const mobileCommandsTab = mobileTabButtons.find((button) => button.textContent?.trim() === "Commands");
+			expect(mobilePromptsTab).toBeInstanceOf(HTMLButtonElement);
+			expect(mobileCommandsTab).toBeInstanceOf(HTMLButtonElement);
+			expect(mobilePromptsTab?.querySelector("svg.lucide-file-text")).not.toBeNull();
+			expect(mobileCommandsTab?.querySelector("svg.lucide-square-terminal")).not.toBeNull();
+			expect(mobileCommandsTab?.querySelector("svg.lucide-file-text")).toBeNull();
+
+			await act(async () => {
+				(mobilePromptsTab as HTMLButtonElement).click();
+			});
+
+			const utilityTabButtons = Array.from(
+				container.querySelectorAll('[data-testid="prompt-library-panel"] button[role="tab"]'),
+			);
+			const utilityPromptsTab = utilityTabButtons.find((button) => button.textContent?.trim() === "Prompts");
+			const utilityCommandsTab = utilityTabButtons.find((button) => button.textContent?.trim() === "Commands");
+			expect(utilityPromptsTab).toBeInstanceOf(HTMLButtonElement);
+			expect(utilityCommandsTab).toBeInstanceOf(HTMLButtonElement);
+			expect(utilityPromptsTab?.querySelector("svg.lucide-file-text")).not.toBeNull();
+			expect(utilityCommandsTab?.querySelector("svg.lucide-square-terminal")).not.toBeNull();
+			expect(utilityCommandsTab?.querySelector("svg.lucide-file-text")).toBeNull();
+		} finally {
+			mockUseIsMobile.mockReturnValue(false);
+		}
+	});
 });
