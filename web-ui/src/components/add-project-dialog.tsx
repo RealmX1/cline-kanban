@@ -2,6 +2,7 @@ import { FolderOpen, GitBranch, Search } from "lucide-react";
 import { type ReactElement, useCallback, useEffect, useRef, useState } from "react";
 import { showAppToast } from "@/components/app-toaster";
 import { DirectoryAutocomplete } from "@/components/directory-autocomplete";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -22,10 +23,34 @@ import {
 
 type AddProjectTab = "path" | "clone";
 
+/** 清除 Git URL 中的内嵌凭据（如 https://user:token@host/repo.git），防止写入诊断详情或自动复制到剪贴板。 */
+function redactCredentialsInGitUrl(rawUrl: string): string {
+	const trimmed = rawUrl.trim();
+	if (!trimmed) {
+		return trimmed;
+	}
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.username || parsed.password) {
+			parsed.username = "***";
+			parsed.password = "";
+			return parsed.toString();
+		}
+		return trimmed;
+	} catch {
+		return trimmed.replace(/^([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/iu, "$1***@");
+	}
+}
+
+/** 清除错误文本或命令行输出中夹带的 URL 内嵌凭据，防止失败详情展开时复制到剪贴板。 */
+function redactCredentialsInText(rawText: string): string {
+	return rawText.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s'"`]+)@/giu, "$1***@");
+}
+
 export interface AddProjectDialogProps {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
-	onProjectAdded: (projectId: string) => void;
+	onProjectAdded: (projectId: string) => void | Promise<void>;
 	currentProjectId: string | null;
 	registeredProjectPaths?: readonly string[];
 	/** When set, the dialog opens directly to the git-init confirmation for this absolute path. */
@@ -57,11 +82,25 @@ function AddProjectDialogForm({
 	registeredProjectPathsRef.current = registeredProjectPaths;
 	const pathInputWasEditedRef = useRef(false);
 	const cloneDestinationWasEditedRef = useRef(false);
+	// 若后端已完成克隆/注册、仅前端切项目同步超时，记录已注册的 projectId，重试时直接切入而不重复克隆。
+	const registeredProjectPendingSwitchRef = useRef<{ requestKey: string; projectId: string } | null>(null);
+	const {
+		progress: submissionProgress,
+		begin: beginSubmissionProgress,
+		advanceStage: advanceSubmissionStage,
+		complete: completeSubmissionProgress,
+		fail: failSubmissionProgress,
+		clear: clearSubmissionProgress,
+	} = useFloatingFormSubmissionProgress();
 
 	useEffect(() => {
 		if (!open) {
+			registeredProjectPendingSwitchRef.current = null;
+			clearSubmissionProgress();
 			return;
 		}
+		registeredProjectPendingSwitchRef.current = null;
+		clearSubmissionProgress();
 		setActiveTab("path");
 		setPathInput("/");
 		setGitUrlInput("");
@@ -101,7 +140,7 @@ function AddProjectDialogForm({
 		return () => {
 			initialDirectoryPrefillCancelled = true;
 		};
-	}, [open, currentProjectId, initialGitInitPath]);
+	}, [open, currentProjectId, initialGitInitPath, clearSubmissionProgress]);
 
 	// Focus the git URL input when switching to the clone tab (since it
 	// doesn't have a dropdown that would pop open). We intentionally do NOT
@@ -138,33 +177,87 @@ function AddProjectDialogForm({
 				return;
 			}
 			const trimmed = absolutePath;
+			const requestKey = JSON.stringify(["path", trimmed, initializeGit]);
+			const alreadyRegisteredProjectId =
+				registeredProjectPendingSwitchRef.current?.requestKey === requestKey
+					? registeredProjectPendingSwitchRef.current.projectId
+					: null;
 			if (initializeGit) {
 				setIsInitializingGit(true);
 			} else {
 				setIsAddingByPath(true);
 			}
+			beginSubmissionProgress({
+				currentStageLabel: alreadyRegisteredProjectId
+					? "正在同步项目列表并切换到新项目…"
+					: initializeGit
+						? "正在初始化 Git 仓库并注册项目…"
+						: "正在校验路径并注册项目…",
+				stages: initializeGit
+					? [
+							{ id: "init_git", label: "初始化 Git 仓库并创建初始提交" },
+							{ id: "sync_and_switch", label: "同步项目列表并切换到新项目" },
+						]
+					: [
+							{ id: "validate_and_register", label: "校验路径并注册项目" },
+							{ id: "sync_and_switch", label: "同步项目列表并切换到新项目" },
+						],
+				activeStageId: alreadyRegisteredProjectId
+					? "sync_and_switch"
+					: initializeGit
+						? "init_git"
+						: "validate_and_register",
+				detailSummary: `目标路径：${trimmed}`,
+				diagnostics: { mode: initializeGit ? "init_git" : "path", path: trimmed },
+			});
 			try {
-				const trpcClient = getRuntimeTrpcClient(currentProjectId);
-				const added = await trpcClient.projects.add.mutate({ path: trimmed, initializeGit });
-				if (!added.ok || !added.project) {
-					if (added.requiresGitInitialization) {
-						setPendingGitInitPath(trimmed);
-						return;
+				let projectId = alreadyRegisteredProjectId;
+				if (!projectId) {
+					const trpcClient = getRuntimeTrpcClient(currentProjectId);
+					const added = await trpcClient.projects.add.mutate({ path: trimmed, initializeGit });
+					if (!added.ok || !added.project) {
+						if (added.requiresGitInitialization) {
+							setPendingGitInitPath(trimmed);
+							clearSubmissionProgress();
+							return;
+						}
+						throw new Error(added.error ?? "Could not add project.");
 					}
-					throw new Error(added.error ?? "Could not add project.");
+					projectId = added.project.id;
+					registeredProjectPendingSwitchRef.current = { requestKey, projectId };
+					setPendingGitInitPath(null);
+					advanceSubmissionStage("sync_and_switch", {
+						currentStageLabel: "正在同步项目列表并切换到新项目…",
+						diagnostics: { projectId, path: trimmed },
+					});
 				}
-				setPendingGitInitPath(null);
-				onProjectAdded(added.project.id);
+				await onProjectAdded(projectId);
+				registeredProjectPendingSwitchRef.current = null;
+				completeSubmissionProgress({ currentStageLabel: "项目已添加并切换就绪" });
+				clearSubmissionProgress();
 				onOpenChange(false);
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
+				const message = redactCredentialsInText(error instanceof Error ? error.message : String(error));
+				failSubmissionProgress(message, {
+					diagnostics: { mode: initializeGit ? "init_git" : "path", path: trimmed },
+				});
 				showAppToast({ intent: "danger", icon: "warning-sign", message, timeout: 7000 });
 			} finally {
 				setIsAddingByPath(false);
 				setIsInitializingGit(false);
 			}
 		},
-		[currentProjectId, onOpenChange, onProjectAdded, resolveToAbsolutePath],
+		[
+			advanceSubmissionStage,
+			beginSubmissionProgress,
+			clearSubmissionProgress,
+			completeSubmissionProgress,
+			currentProjectId,
+			failSubmissionProgress,
+			onOpenChange,
+			onProjectAdded,
+			resolveToAbsolutePath,
+		],
 	);
 
 	// Initialize git and add a project using an already-absolute path.
@@ -173,24 +266,65 @@ function AddProjectDialogForm({
 	// OS picker), so it must not go through resolveToAbsolutePath again.
 	const handleInitializeGit = useCallback(
 		async (absolutePath: string) => {
+			const requestKey = JSON.stringify(["init_git", absolutePath]);
+			const alreadyRegisteredProjectId =
+				registeredProjectPendingSwitchRef.current?.requestKey === requestKey
+					? registeredProjectPendingSwitchRef.current.projectId
+					: null;
 			setIsInitializingGit(true);
+			beginSubmissionProgress({
+				currentStageLabel: alreadyRegisteredProjectId
+					? "正在同步项目列表并切换到新项目…"
+					: "正在初始化 Git 仓库并注册项目…",
+				stages: [
+					{ id: "init_git", label: "初始化 Git 仓库并创建初始提交" },
+					{ id: "sync_and_switch", label: "同步项目列表并切换到新项目" },
+				],
+				activeStageId: alreadyRegisteredProjectId ? "sync_and_switch" : "init_git",
+				detailSummary: `目标路径：${absolutePath}`,
+				diagnostics: { mode: "init_git", path: absolutePath },
+			});
 			try {
-				const trpcClient = getRuntimeTrpcClient(currentProjectId);
-				const added = await trpcClient.projects.add.mutate({ path: absolutePath, initializeGit: true });
-				if (!added.ok || !added.project) {
-					throw new Error(added.error ?? "Could not add project.");
+				let projectId = alreadyRegisteredProjectId;
+				if (!projectId) {
+					const trpcClient = getRuntimeTrpcClient(currentProjectId);
+					const added = await trpcClient.projects.add.mutate({ path: absolutePath, initializeGit: true });
+					if (!added.ok || !added.project) {
+						throw new Error(added.error ?? "Could not add project.");
+					}
+					projectId = added.project.id;
+					registeredProjectPendingSwitchRef.current = { requestKey, projectId };
+					setPendingGitInitPath(null);
+					advanceSubmissionStage("sync_and_switch", {
+						currentStageLabel: "正在同步项目列表并切换到新项目…",
+						diagnostics: { projectId, path: absolutePath },
+					});
 				}
-				setPendingGitInitPath(null);
-				onProjectAdded(added.project.id);
+				await onProjectAdded(projectId);
+				registeredProjectPendingSwitchRef.current = null;
+				completeSubmissionProgress({ currentStageLabel: "项目已初始化并切换就绪" });
+				clearSubmissionProgress();
 				onOpenChange(false);
 			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
+				const message = redactCredentialsInText(error instanceof Error ? error.message : String(error));
+				failSubmissionProgress(message, {
+					diagnostics: { mode: "init_git", path: absolutePath },
+				});
 				showAppToast({ intent: "danger", icon: "warning-sign", message, timeout: 7000 });
 			} finally {
 				setIsInitializingGit(false);
 			}
 		},
-		[currentProjectId, onOpenChange, onProjectAdded],
+		[
+			advanceSubmissionStage,
+			beginSubmissionProgress,
+			clearSubmissionProgress,
+			completeSubmissionProgress,
+			currentProjectId,
+			failSubmissionProgress,
+			onOpenChange,
+			onProjectAdded,
+		],
 	);
 
 	const handleClone = useCallback(async () => {
@@ -199,37 +333,79 @@ function AddProjectDialogForm({
 			return;
 		}
 		setIsCloning(true);
-		try {
-			const trpcClient = getRuntimeTrpcClient(currentProjectId);
-			const mutationInput: { gitUrl: string; path?: string } = { gitUrl: trimmedUrl };
-			const trimmedDest = cloneDestInput.trim();
-			const trimmedFolder = cloneFolderName.trim();
+		const mutationInput: { gitUrl: string; path?: string } = { gitUrl: trimmedUrl };
+		const trimmedDest = cloneDestInput.trim();
+		const trimmedFolder = cloneFolderName.trim();
 
-			if (trimmedDest && trimmedDest !== "/") {
-				// Append custom folder name to the destination if provided
-				const resolvedDest = resolveToAbsolutePath(trimmedDest);
-				mutationInput.path = trimmedFolder ? toServerAbsolute(resolvedDest, trimmedFolder) : resolvedDest;
-			} else if (trimmedFolder) {
-				// Custom folder name with default destination (server root)
-				mutationInput.path = serverRootPath ? toServerAbsolute(serverRootPath, trimmedFolder) : trimmedFolder;
+		if (trimmedDest && trimmedDest !== "/") {
+			// Append custom folder name to the destination if provided
+			const resolvedDest = resolveToAbsolutePath(trimmedDest);
+			mutationInput.path = trimmedFolder ? toServerAbsolute(resolvedDest, trimmedFolder) : resolvedDest;
+		} else if (trimmedFolder) {
+			// Custom folder name with default destination (server root)
+			mutationInput.path = serverRootPath ? toServerAbsolute(serverRootPath, trimmedFolder) : trimmedFolder;
+		}
+		const redactedGitUrl = redactCredentialsInGitUrl(trimmedUrl);
+		const requestKey = JSON.stringify(["clone", trimmedUrl, mutationInput.path ?? null]);
+		const alreadyRegisteredProjectId =
+			registeredProjectPendingSwitchRef.current?.requestKey === requestKey
+				? registeredProjectPendingSwitchRef.current.projectId
+				: null;
+		beginSubmissionProgress({
+			currentStageLabel: alreadyRegisteredProjectId ? "正在同步项目列表并切换到新项目…" : "正在克隆远程仓库…",
+			stages: [
+				{ id: "clone_repo", label: "克隆远程仓库并注册项目" },
+				{ id: "sync_and_switch", label: "同步项目列表并切换到新项目" },
+			],
+			activeStageId: alreadyRegisteredProjectId ? "sync_and_switch" : "clone_repo",
+			detailSummary: mutationInput.path
+				? `仓库：${redactedGitUrl}\n目录：${mutationInput.path}`
+				: `仓库：${redactedGitUrl}`,
+			diagnostics: { mode: "clone", gitUrl: redactedGitUrl, destinationPath: mutationInput.path ?? null },
+		});
+		try {
+			let projectId = alreadyRegisteredProjectId;
+			if (!projectId) {
+				const trpcClient = getRuntimeTrpcClient(currentProjectId);
+				const added = await trpcClient.projects.add.mutate(mutationInput);
+				if (!added.ok || !added.project) {
+					throw new Error(added.error ?? "Clone failed.");
+				}
+				projectId = added.project.id;
+				registeredProjectPendingSwitchRef.current = { requestKey, projectId };
+				advanceSubmissionStage("sync_and_switch", {
+					currentStageLabel: "正在同步项目列表并切换到新项目…",
+					diagnostics: {
+						projectId,
+						gitUrl: redactedGitUrl,
+						destinationPath: mutationInput.path ?? null,
+					},
+				});
 			}
-			const added = await trpcClient.projects.add.mutate(mutationInput);
-			if (!added.ok || !added.project) {
-				throw new Error(added.error ?? "Clone failed.");
-			}
+			await onProjectAdded(projectId);
+			registeredProjectPendingSwitchRef.current = null;
 			showAppToast({ intent: "success", message: "Repository cloned and added successfully.", timeout: 4000 });
-			onProjectAdded(added.project.id);
+			completeSubmissionProgress({ currentStageLabel: "仓库已克隆并切换就绪" });
+			clearSubmissionProgress();
 			onOpenChange(false);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
+			const message = redactCredentialsInText(error instanceof Error ? error.message : String(error));
+			failSubmissionProgress(message, {
+				diagnostics: { mode: "clone", gitUrl: redactedGitUrl, destinationPath: mutationInput.path ?? null },
+			});
 			showAppToast({ intent: "danger", icon: "warning-sign", message, timeout: 7000 });
 		} finally {
 			setIsCloning(false);
 		}
 	}, [
+		advanceSubmissionStage,
+		beginSubmissionProgress,
+		clearSubmissionProgress,
 		cloneDestInput,
 		cloneFolderName,
+		completeSubmissionProgress,
 		currentProjectId,
+		failSubmissionProgress,
 		gitUrlInput,
 		onOpenChange,
 		onProjectAdded,
@@ -274,6 +450,8 @@ function AddProjectDialogForm({
 			<Dialog
 				onKeyDown={handlePrimaryActionKeyDown}
 				open={open}
+				collapseControlLabel="添加项目"
+				submissionProgress={submissionProgress}
 				onOpenChange={(isOpen) => {
 					if (!isOpen && isBusy) {
 						return;

@@ -2,6 +2,8 @@ const openSideSessionCreationWorkbenchMock = vi.hoisted(() => vi.fn());
 vi.mock("@/state/side-session-creation-workbench-store", () => ({
 	refreshSideSessionCreationWorkbenchContext: vi.fn(),
 	openSideSessionCreationWorkbench: openSideSessionCreationWorkbenchMock,
+	setActiveTaskConversationSessionsPanelIdentity: vi.fn(),
+	clearActiveTaskConversationSessionsPanelIdentityIfMatching: vi.fn(),
 }));
 
 import { act } from "react";
@@ -565,6 +567,72 @@ describe("TaskConversationSessionsPanel", () => {
 		await act(async () => root.render(renderPanel("project-b")));
 		await act(async () => openingTarget?.onCreated?.("late-from-a"));
 		expect(onSelect).toHaveBeenCalledTimes(1);
+	});
+
+	it("新建会话入口透传所属项目的人类可读名称 projectName", async () => {
+		const { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } = await import(
+			"@/components/detail-panels/cross-project-recently-active-task-switcher-host-context"
+		);
+		const main = createSessionSummary("task-1");
+		const task = { ...ORIGINAL_PROMPT_CARD, id: "task-1", startInPlanMode: true, baseRef: "main", updatedAt: 1 };
+		await act(async () =>
+			root.render(
+				<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
+					value={{
+						projects: [
+							{
+								id: "project-a",
+								name: "Readable Alpha",
+								path: "/repos/alpha",
+								taskCounts: {
+									backlog: 0,
+									in_progress: 0,
+									review: 0,
+									validation: 0,
+									trash: 0,
+								},
+								availability: { status: "available" },
+								inProgressTaskDetails: [],
+								crossProjectTaskSwitcherEntries: [],
+							},
+						],
+						notificationLogByWorkspaceId: {},
+						currentProjectId: "project-a",
+						isBoardScopeAllProjectsSelected: false,
+						focusedTaskInProject: null,
+						onOpenTaskInProject: vi.fn(),
+						onRequestPinCurrentProjectTaskToTaskPinboard: vi.fn(),
+						onUnpinCurrentProjectTaskFromTaskPinboard: vi.fn(),
+						onEditCurrentProjectTaskPinboardPinReason: vi.fn(),
+					}}
+				>
+					<TaskConversationSessionsPanel
+						workspaceId="project-a"
+						taskCard={task}
+						workspaceTaskId="task-1"
+						mainSessionSummary={main}
+						mainSessionUserMessagePreview="原正文"
+						mainSessionOriginalPromptCard={ORIGINAL_PROMPT_CARD}
+						effectiveAgentId="claude"
+						taskSessions={{ "task-1": main }}
+						selectedTaskConversationSessionId="task-1"
+						onSelectTaskConversationSession={vi.fn()}
+						onCreateTaskConversationSession={async () => ({ ok: true })}
+					/>
+				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>,
+			),
+		);
+		await act(async () =>
+			Array.from(document.body.querySelectorAll("button"))
+				.find((button) => button.textContent?.includes("新建会话"))
+				?.click(),
+		);
+		expect(openSideSessionCreationWorkbenchMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				workspaceId: "project-a",
+				projectName: "Readable Alpha",
+			}),
+		);
 	});
 
 	// 用户要拿会话 id 去对照日志 / 转录文件名，「看得见」与「拿得走」是两件事。

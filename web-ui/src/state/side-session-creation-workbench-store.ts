@@ -12,11 +12,14 @@ import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-ra
 export interface SideSessionCreationWorkbenchTarget {
 	openingRequestIdentity?: symbol;
 	workspaceId: string;
+	projectName?: string;
 	task: BoardCard;
 	mainSessionSummary: RuntimeTaskSessionSummary;
 	agentId: RuntimeAgentId;
 	agents?: RuntimeAgentDefinition[];
 	taskSessions: Record<string, RuntimeTaskSessionSummary>;
+	/** 宿主任务的 Sessions 面板是否已切走或卸载（与原目标不再对应，用于同步等待提前识别 left_task）。 */
+	hostTaskSessionsPanelDeparted?: boolean;
 	onCreated?: (sessionId: string) => void;
 }
 export interface SideSessionCreationWorkbenchDraft {
@@ -27,34 +30,68 @@ export interface SideSessionCreationWorkbenchDraft {
 }
 let activeTarget: SideSessionCreationWorkbenchTarget | null = null;
 const listeners = new Set<() => void>();
+function sideSessionWorkbenchTargetIdentity(
+	target: Pick<SideSessionCreationWorkbenchTarget, "workspaceId"> & { task: Pick<BoardCard, "id" | "createdAt"> },
+): string {
+	return JSON.stringify([target.workspaceId, target.task.id, target.task.createdAt]);
+}
 export function openSideSessionCreationWorkbench(target: SideSessionCreationWorkbenchTarget) {
-	activeTarget = { ...target, openingRequestIdentity: Symbol("side-session-creation-opening-request") };
+	activeTarget = {
+		...target,
+		hostTaskSessionsPanelDeparted: false,
+		openingRequestIdentity: Symbol("side-session-creation-opening-request"),
+	};
+	for (const listener of listeners) listener();
+}
+export function setActiveTaskConversationSessionsPanelIdentity(displayedTaskIdentity: string) {
+	if (!activeTarget) return;
+	const departed = sideSessionWorkbenchTargetIdentity(activeTarget) !== displayedTaskIdentity;
+	if (Boolean(activeTarget.hostTaskSessionsPanelDeparted) === departed) return;
+	activeTarget = { ...activeTarget, hostTaskSessionsPanelDeparted: departed };
+	for (const listener of listeners) listener();
+}
+export function clearActiveTaskConversationSessionsPanelIdentityIfMatching(displayedTaskIdentity: string) {
+	if (!activeTarget) return;
+	if (sideSessionWorkbenchTargetIdentity(activeTarget) !== displayedTaskIdentity) return;
+	if (activeTarget.hostTaskSessionsPanelDeparted) return;
+	activeTarget = { ...activeTarget, hostTaskSessionsPanelDeparted: true };
 	for (const listener of listeners) listener();
 }
 export function refreshSideSessionCreationWorkbenchContext(
 	target: Pick<SideSessionCreationWorkbenchTarget, "workspaceId" | "task" | "mainSessionSummary" | "taskSessions"> & {
 		agentId?: RuntimeAgentId;
+		projectName?: string;
 	},
 ) {
+	if (!activeTarget) return;
 	if (
-		!activeTarget ||
 		activeTarget.workspaceId !== target.workspaceId ||
 		activeTarget.task.id !== target.task.id ||
 		activeTarget.task.createdAt !== target.task.createdAt
-	)
+	) {
+		if (!activeTarget.hostTaskSessionsPanelDeparted) {
+			activeTarget = { ...activeTarget, hostTaskSessionsPanelDeparted: true };
+			for (const listener of listeners) listener();
+		}
 		return;
+	}
 	const nextAgentId = target.agentId ?? target.mainSessionSummary.agentId ?? activeTarget.agentId;
+	const nextProjectName = target.projectName ?? activeTarget.projectName;
 	if (
 		activeTarget.mainSessionSummary === target.mainSessionSummary &&
 		activeTarget.taskSessions === target.taskSessions &&
-		activeTarget.agentId === nextAgentId
+		activeTarget.agentId === nextAgentId &&
+		activeTarget.projectName === nextProjectName &&
+		!activeTarget.hostTaskSessionsPanelDeparted
 	)
 		return;
 	activeTarget = {
 		...activeTarget,
 		agentId: nextAgentId,
+		...(nextProjectName ? { projectName: nextProjectName } : {}),
 		mainSessionSummary: target.mainSessionSummary,
 		taskSessions: target.taskSessions,
+		hostTaskSessionsPanelDeparted: false,
 	};
 	for (const listener of listeners) listener();
 }

@@ -5,6 +5,7 @@ import {
 	CreationWorkbenchContextControl,
 	CreationWorkbenchStartupSettings,
 } from "@/components/creation-workbench-startup-settings";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { NonModalFloatingFormWindow } from "@/components/non-modal-floating-form-window";
 import {
@@ -19,6 +20,7 @@ import { DialogBody, DialogFooter } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useFormPrimaryActionSubmitKeyboardShortcut } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
 import {
+	lookupTaskConversationSessionCreation,
 	previewTaskConversationSessionCreation,
 	submitOrRecoverTaskConversationSessionCreation,
 } from "@/runtime/task-conversation-session-creation-query";
@@ -44,7 +46,41 @@ import {
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
 
 const BY_THE_WAY_CREATION_AGENT_IDS = ["claude", "codex"] as const;
+const SIDE_SESSION_CREATION_PENDING_STATUSES = new Set(["reserved", "launch_requested", "awaiting_startup_evidence"]);
+const SIDE_SESSION_CREATION_POLL_INTERVAL_MS = 400;
+const SIDE_SESSION_CREATION_MAX_POLLS = 45;
+const SIDE_SESSION_LIST_SYNC_TIMEOUT_MS = 5000;
 type SideSessionCreationRole = "task_collaborator" | "by_the_way";
+
+function describePendingSideSessionCreationStatus(status: string): string {
+	switch (status) {
+		case "reserved":
+			return "正在排队启动会话…";
+		case "launch_requested":
+			return "正在启动会话进程…";
+		case "awaiting_startup_evidence":
+			return "正在核验会话启动证据…";
+		default:
+			return "正在启动会话…";
+	}
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
+	if (signal.aborted) {
+		return Promise.resolve(false);
+	}
+	return new Promise<boolean>((resolve) => {
+		const onAbort = () => {
+			window.clearTimeout(timer);
+			resolve(false);
+		};
+		const timer = window.setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve(true);
+		}, ms);
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
 type SideSessionDraftImages = NonNullable<RuntimeTaskConversationSessionCreateRequest["images"]>;
 
 function mergeSideSessionDraftImages(
@@ -105,6 +141,14 @@ function SideSessionCreationWorkbenchForm({
 	onClose: () => void;
 }) {
 	const liveTarget = useSideSessionCreationWorkbenchTarget();
+	const liveTargetRef = useRef(liveTarget);
+	liveTargetRef.current = liveTarget;
+	const liveSessionWaitersRef = useRef<Set<() => void>>(new Set());
+	useEffect(() => {
+		for (const notify of liveSessionWaitersRef.current) {
+			notify();
+		}
+	}, [liveTarget]);
 	const latestBoundTarget = useRef(boundTarget);
 	if (
 		liveTarget?.workspaceId === boundTarget.workspaceId &&
@@ -113,6 +157,7 @@ function SideSessionCreationWorkbenchForm({
 	)
 		latestBoundTarget.current = {
 			...boundTarget,
+			projectName: liveTarget.projectName ?? boundTarget.projectName,
 			agentId: liveTarget.agentId,
 			mainSessionSummary: liveTarget.mainSessionSummary,
 			taskSessions: liveTarget.taskSessions,
@@ -154,12 +199,16 @@ function SideSessionCreationWorkbenchForm({
 	const [isSubmitting, setIsSubmitting] = useState(false);
 	const [isPreparingImages, setIsPreparingImages] = useState(false);
 	const [preview, setPreview] = useState<RuntimeCreationResolvedSettings | null>(null);
+	const submissionProgress = useFloatingFormSubmissionProgress();
 	const submissionInFlight = useRef(false);
+	const activeSubmissionAbortControllerRef = useRef<AbortController | null>(null);
 	const mounted = useRef(true);
 	useEffect(() => {
 		mounted.current = true;
 		return () => {
 			mounted.current = false;
+			activeSubmissionAbortControllerRef.current?.abort();
+			activeSubmissionAbortControllerRef.current = null;
 		};
 	}, []);
 	const previewGeneration = useRef(0);
@@ -230,11 +279,83 @@ function SideSessionCreationWorkbenchForm({
 			setError(String(cause));
 		}
 	};
+	const waitForSessionToAppearInLiveTarget = (
+		sessionId: string,
+		signal: AbortSignal,
+	): Promise<"arrived" | "left_task" | "aborted" | "timed_out"> => {
+		const isStillViewingSameTask = () => {
+			const current = liveTargetRef.current;
+			return (
+				current !== null &&
+				!current.hostTaskSessionsPanelDeparted &&
+				current.workspaceId === boundTarget.workspaceId &&
+				current.task.id === boundTarget.task.id &&
+				current.task.createdAt === boundTarget.task.createdAt
+			);
+		};
+		if (signal.aborted) {
+			return Promise.resolve("aborted");
+		}
+		if (!isStillViewingSameTask()) {
+			return Promise.resolve("left_task");
+		}
+		if (liveTargetRef.current?.taskSessions[sessionId]) {
+			return Promise.resolve("arrived");
+		}
+		return new Promise<"arrived" | "left_task" | "aborted" | "timed_out">((resolve) => {
+			let settled = false;
+			const finish = (outcome: "arrived" | "left_task" | "aborted" | "timed_out") => {
+				if (settled) return;
+				settled = true;
+				liveSessionWaitersRef.current.delete(check);
+				signal.removeEventListener("abort", onAbort);
+				window.clearTimeout(timer);
+				resolve(outcome);
+			};
+			const onAbort = () => finish("aborted");
+			const check = () => {
+				if (signal.aborted) {
+					finish("aborted");
+					return;
+				}
+				if (!isStillViewingSameTask()) {
+					finish("left_task");
+					return;
+				}
+				if (liveTargetRef.current?.taskSessions[sessionId]) {
+					finish("arrived");
+				}
+			};
+			const timer = window.setTimeout(() => finish("timed_out"), SIDE_SESSION_LIST_SYNC_TIMEOUT_MS);
+			signal.addEventListener("abort", onAbort, { once: true });
+			liveSessionWaitersRef.current.add(check);
+			check();
+		});
+	};
 	const submit = async (frozenDraft = draft) => {
 		if (submissionInFlight.current || isPreparingImages || !canUseAgent) return;
 		submissionInFlight.current = true;
+		const abortController = new AbortController();
+		activeSubmissionAbortControllerRef.current = abortController;
 		setIsSubmitting(true);
 		setError(null);
+		const sessionRoleLabel = frozenDraft.request.sessionRole === "by_the_way" ? "By the way" : "Peer";
+		submissionProgress.begin({
+			currentStageLabel: "正在登记会话创建请求…",
+			stages: [
+				{ id: "register", label: "核验并登记会话创建请求" },
+				{ id: "launch", label: "启动 Agent 会话并核验证据" },
+				{ id: "sync_session", label: "同步会话列表并切换" },
+			],
+			activeStageId: "register",
+			detailSummary: `${sessionRoleLabel} · ${target.task.title} (${target.task.id})`,
+			diagnostics: {
+				workspaceId: target.workspaceId,
+				taskId: target.task.id,
+				sessionRole: frozenDraft.request.sessionRole,
+				agentId: frozenDraft.pendingSubmission?.agentId ?? agentId,
+			},
+		});
 		try {
 			const geometry = resolveAgentTerminalGeometryForTaskSessionSpawn(target.task.id);
 			const frozen = frozenDraft.pendingSubmission ?? {
@@ -249,9 +370,45 @@ function SideSessionCreationWorkbenchForm({
 			};
 			// 请求发出前写盘；响应丢失和重启先核验原请求，不能换目标、设置或首条消息。
 			persist({ ...frozenDraft, pendingSubmission: frozen });
-			const result = await submitOrRecoverTaskConversationSessionCreation(target.workspaceId, frozen);
-			const creation = result.creation;
+			let result = await submitOrRecoverTaskConversationSessionCreation(target.workspaceId, frozen);
+			if (abortController.signal.aborted || !mounted.current) return;
+			let creation = result.creation;
 			if (!result.ok && !creation) persist({ ...frozenDraft, pendingSubmission: undefined });
+			if (creation && SIDE_SESSION_CREATION_PENDING_STATUSES.has(creation.status)) {
+				submissionProgress.advanceStage("launch", {
+					currentStageLabel: describePendingSideSessionCreationStatus(creation.status),
+					detail: creation.notice,
+					diagnostics: {
+						requestId: creation.requestId,
+						sessionId: creation.taskConversationSessionId,
+						status: creation.status,
+						notice: creation.notice,
+					},
+				});
+				for (let poll = 0; poll < SIDE_SESSION_CREATION_MAX_POLLS; poll += 1) {
+					const waited = await abortableDelay(SIDE_SESSION_CREATION_POLL_INTERVAL_MS, abortController.signal);
+					if (!waited || !mounted.current) return;
+					const latest = await lookupTaskConversationSessionCreation(target.workspaceId, frozen);
+					if (abortController.signal.aborted || !mounted.current) return;
+					if (!latest) break;
+					result = latest;
+					creation = latest.creation;
+					if (!creation || !SIDE_SESSION_CREATION_PENDING_STATUSES.has(creation.status)) {
+						break;
+					}
+					submissionProgress.advanceStage("launch", {
+						currentStageLabel: describePendingSideSessionCreationStatus(creation.status),
+						detail: creation.notice,
+						diagnostics: {
+							requestId: creation.requestId,
+							sessionId: creation.taskConversationSessionId,
+							status: creation.status,
+							notice: creation.notice,
+							pollAttempt: poll + 1,
+						},
+					});
+				}
+			}
 			// 确定失败或明确未启动的禁止结果要换新草稿，否则同一幂等请求会占住入口。
 			// 尚未启动或启动结果未知则保留原提交，不能当成成功关掉窗口。
 			if (creation?.status === "failed" || creation?.status === "execution_prohibited") {
@@ -265,13 +422,58 @@ function SideSessionCreationWorkbenchForm({
 			if (!creation || creation.status !== "started")
 				throw new Error(result.error ?? creation?.notice ?? "创建未完成，原输入和提交身份已保留。");
 			persistSideSessionCreationDraft(target, null, frozen.sessionRole, frozenDraft.draftId);
-			if (mounted.current) {
-				target.onCreated?.(creation.taskConversationSessionId);
-				onClose();
+			submissionProgress.advanceStage("sync_session", {
+				currentStageLabel: "正在同步会话列表并切换…",
+				diagnostics: {
+					requestId: creation.requestId,
+					sessionId: creation.taskConversationSessionId,
+					status: creation.status,
+				},
+			});
+			const syncOutcome = await waitForSessionToAppearInLiveTarget(
+				creation.taskConversationSessionId,
+				abortController.signal,
+			);
+			if (syncOutcome === "aborted" || abortController.signal.aborted || !mounted.current) return;
+			if (syncOutcome === "timed_out") {
+				const replacement = createSideSessionCreationDraft(target, frozen.sessionRole, frozen.startInPlanMode);
+				latestDraft.current = replacement;
+				setDraft(replacement);
+				const timeoutMessage = `会话 ${creation.taskConversationSessionId} 已启动，但尚未同步到当前会话列表，请勿重复提交；可关闭窗口并刷新 Sessions 面板查看。`;
+				setError(timeoutMessage);
+				submissionProgress.fail(timeoutMessage, {
+					stageId: "sync_session",
+					currentStageLabel: "会话已启动（等待列表同步超时）",
+					diagnostics: {
+						requestId: creation.requestId,
+						sessionId: creation.taskConversationSessionId,
+						status: creation.status,
+					},
+				});
+				return;
 			}
+			submissionProgress.complete({ currentStageLabel: "会话已创建并就绪" });
+			submissionProgress.clear();
+			if (syncOutcome === "arrived") {
+				target.onCreated?.(creation.taskConversationSessionId);
+			}
+			onClose();
 		} catch (cause) {
-			if (mounted.current) setError(cause instanceof Error ? cause.message : String(cause));
+			if (mounted.current && !abortController.signal.aborted) {
+				const message = cause instanceof Error ? cause.message : String(cause);
+				setError(message);
+				submissionProgress.fail(message, {
+					diagnostics: {
+						workspaceId: target.workspaceId,
+						taskId: target.task.id,
+						sessionRole: frozenDraft.request.sessionRole,
+					},
+				});
+			}
 		} finally {
+			if (activeSubmissionAbortControllerRef.current === abortController) {
+				activeSubmissionAbortControllerRef.current = null;
+			}
 			submissionInFlight.current = false;
 			if (mounted.current) setIsSubmitting(false);
 		}
@@ -340,7 +542,8 @@ function SideSessionCreationWorkbenchForm({
 		<NonModalFloatingFormWindow
 			open
 			collapseControlLabel="会话创建"
-			ownershipLabel={`${target.workspaceId} / ${target.task.title} · ${target.task.id}`}
+			ownershipLabel={`${target.projectName ?? target.workspaceId} / ${target.task.title} · ${target.task.id}`}
+			submissionProgress={submissionProgress.progress}
 			onOpenChange={(open) => {
 				if (!open) onClose();
 			}}
