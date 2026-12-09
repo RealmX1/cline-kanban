@@ -458,7 +458,7 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 	}
 	const resourcePool =
 		resolveExplicitHostTestResourcePoolOverride(process.env) ??
-		(vitestCommand ? classifyVitestResourcePool(effectiveArguments) : "light-test");
+		(vitestCommand ? classifyVitestResourcePool(effectiveArguments, { target: "root-vitest" }) : "light-test");
 
 	const waitAbortController = new AbortController();
 	let abortedBySignal: NodeJS.Signals | null = null;

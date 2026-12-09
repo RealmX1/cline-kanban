@@ -6,7 +6,7 @@ import { basename, join } from "node:path";
 
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
 
-export type HostTestResourcePool = "heavy-test" | "light-test" | "typecheck";
+export type HostTestResourcePool = "heavy-test" | "medium-test" | "light-test" | "typecheck";
 
 export interface HostTestResourceLeaseRecord {
 	leaseToken: string;
@@ -78,12 +78,14 @@ export interface FullTestSuiteExecutionGuardResult {
 
 const DEFAULT_POOL_LIMITS: Record<HostTestResourcePool, number> = {
 	"heavy-test": 1,
+	"medium-test": 1,
 	"light-test": 3,
 	typecheck: 2,
 };
 
 const POOL_LIMIT_ENV_VARS: Record<HostTestResourcePool, string> = {
 	"heavy-test": "KANBAN_TEST_HEAVY_SLOT_LIMIT",
+	"medium-test": "KANBAN_TEST_MEDIUM_SLOT_LIMIT",
 	"light-test": "KANBAN_TEST_LIGHT_SLOT_LIMIT",
 	typecheck: "KANBAN_TEST_TYPECHECK_SLOT_LIMIT",
 };
@@ -220,6 +222,7 @@ function isBroadUnfilteredPositionalTarget(rawTarget: string): boolean {
 }
 
 const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+const INTEGRATION_TEST_FILE_PATTERN = /\.integration\.(?:test|spec)\.[cm]?[jt]sx?$/i;
 
 function parsePositiveIntegerEnv(value: string | undefined, fallback: number): number {
 	if (!value) return fallback;
@@ -259,7 +262,7 @@ export function resolveExplicitHostTestResourcePoolOverride(
 	env: NodeJS.ProcessEnv = process.env,
 ): HostTestResourcePool | null {
 	const raw = env[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR]?.trim();
-	if (raw === "heavy-test" || raw === "light-test" || raw === "typecheck") {
+	if (raw === "heavy-test" || raw === "medium-test" || raw === "light-test" || raw === "typecheck") {
 		return raw;
 	}
 	return null;
@@ -491,7 +494,7 @@ export function evaluateFullTestSuiteExecutionGuard(options: {
 		parsed.projects.length > 0 &&
 		parsed.projects.every((project) => project === "precommit-safe")
 	) {
-		// npm run test:precommit / test:fast 属于轻量单测集（不含长程集成测试），仍受 heavy-test 并发闸门保护。
+		// npm run test:precommit / test:fast 属于轻量单测集（不含长程集成测试），受 medium-test 并发闸门保护（不与长程全量/串行集成争抢 heavy-test 槽位）。
 		return { allowed: true, reason: "allowed", message: null };
 	}
 
@@ -512,24 +515,70 @@ export function evaluateFullTestSuiteExecutionGuard(options: {
 	};
 }
 
-export function classifyVitestResourcePool(args: readonly string[]): "heavy-test" | "light-test" {
+export function classifyVitestResourcePool(
+	args: readonly string[],
+	options: { target?: "root-vitest" | "web-vitest" } = {},
+): "heavy-test" | "medium-test" | "light-test" {
+	const target = options.target ?? "root-vitest";
 	const parsed = parseVitestArguments(args);
-	if (parsed.subcommand === "related") {
-		// `vitest related` 传入源码文件可能扇出大量测试，保守归入 heavy-test。
-		return "heavy-test";
-	}
-	const { positionalArguments } = parsed;
+	const { subcommand, projects, positionalArguments } = parsed;
 
-	if (positionalArguments.length === 0 || positionalArguments.length > LIGHT_TEST_MAX_EXPLICIT_FILE_COUNT) {
-		return "heavy-test";
+	// Web UI 测试全部是纯 jsdom 单测（无 tmux / PTY host / 真实 runtime / 串行绊线），
+	// 不进入 heavy-test，避免被 25+ 分钟的根全量/列车回归队头阻塞。
+	if (target === "web-vitest") {
+		if (subcommand === "related") {
+			return "medium-test";
+		}
+		if (
+			positionalArguments.length > 0 &&
+			positionalArguments.length <= LIGHT_TEST_MAX_EXPLICIT_FILE_COUNT &&
+			positionalArguments.every((arg) => TEST_FILE_PATTERN.test(arg))
+		) {
+			return "light-test";
+		}
+		return "medium-test";
 	}
-	const allAreExplicitTestFiles = positionalArguments.every((arg) => TEST_FILE_PATTERN.test(arg));
-	if (!allAreExplicitTestFiles) return "heavy-test";
-	// 命中串行集成清单的用例（tmux、PTY host、Playwright、进程表快照、RSS/墙钟绊线）严禁进入并发 light-test 池。
+
+	const isPrecommitSafeOnly = projects.length > 0 && projects.every((project) => project === "precommit-safe");
+	const isParallelIntegrationOnly =
+		projects.length > 0 && projects.every((project) => project === "runtime-integration-parallel");
+
+	if (subcommand === "related") {
+		// 仅限 precommit-safe 的 related 归入 medium-test（避免与全量/串行集成抢同一单槽）；
+		// 未限定 project 的 related 可能命含串行集成测试，继续保守归入 heavy-test。
+		return isPrecommitSafeOnly ? "medium-test" : "heavy-test";
+	}
+
+	// vitest.config.ts 将所有 *.integration.test.ts 排除在 precommit-safe 之外，而串行清单全部为 *.integration.test.ts；
+	// 因此仅限定 precommit-safe 时不可能执行任何串行集成测试，不得因目录/关键词子串（如 test/runtime/deployment/）误升为 heavy-test。
+	if (isPrecommitSafeOnly) {
+		if (
+			positionalArguments.length > 0 &&
+			positionalArguments.length <= LIGHT_TEST_MAX_EXPLICIT_FILE_COUNT &&
+			positionalArguments.every((arg) => TEST_FILE_PATTERN.test(arg) && !INTEGRATION_TEST_FILE_PATTERN.test(arg))
+		) {
+			return "light-test";
+		}
+		return "medium-test";
+	}
+
+	// 命中串行集成清单的用例（tmux、PTY host、Playwright、进程表快照、RSS/墙钟绊线）严禁离开 heavy-test。
 	if (positionalArguments.some((arg) => matchesSerialIntegrationTestPath(arg))) {
 		return "heavy-test";
 	}
-	return "light-test";
+
+	if (positionalArguments.length > 0 && positionalArguments.every((arg) => TEST_FILE_PATTERN.test(arg))) {
+		if (positionalArguments.length <= LIGHT_TEST_MAX_EXPLICIT_FILE_COUNT) {
+			return "light-test";
+		}
+		// 超过 12 个显式非串行测试文件时：纯单测或显式限定 runtime-integration-parallel 走 medium-test，避免与根全量/串行集成队头互堵。
+		if (isParallelIntegrationOnly || positionalArguments.every((arg) => !INTEGRATION_TEST_FILE_PATTERN.test(arg))) {
+			return "medium-test";
+		}
+		return "heavy-test";
+	}
+
+	return "heavy-test";
 }
 
 export function isProcessAlive(pid: number): boolean {
