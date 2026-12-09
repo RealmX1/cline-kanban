@@ -870,5 +870,106 @@ describe("TaskConversationSessionsPanel", () => {
 		expect(sessionPill("peer-handoff-only")?.textContent).toBe("交回 8m");
 		expect(sessionPill("peer-handoff-only")?.title).toContain("尚无可信活动时间");
 		expect(sessionPill("peer-handoff-only")?.title).toContain("交回用户 · 8m");
+
+		const mainButton = container.querySelector('[data-task-conversation-session-id="main-2"]');
+		const peerButton = container.querySelector('[data-task-conversation-session-id="peer-1"]');
+		const btwButton = container.querySelector('[data-task-conversation-session-id="btw-1"]');
+		const formerMainButton = container.querySelector('[data-task-conversation-session-id="task-1"]');
+		const countBrandSvgs = (element: Element | null) =>
+			Array.from(element?.querySelectorAll("svg") ?? []).filter(
+				(svg) => !(svg.getAttribute("class") ?? "").includes("lucide-"),
+			).length;
+		expect(countBrandSvgs(mainButton)).toBe(1);
+		expect(countBrandSvgs(peerButton)).toBe(1);
+		expect(countBrandSvgs(btwButton)).toBe(1);
+		expect(countBrandSvgs(formerMainButton)).toBe(1);
+		expect(peerButton?.querySelector("svg.lucide-users")).not.toBeNull();
+		expect(peerButton?.querySelector("svg.lucide-message-circle-question-mark")).toBeNull();
+		expect(btwButton?.querySelector("svg.lucide-message-circle-question-mark")).not.toBeNull();
+		expect(formerMainButton?.querySelector("svg.lucide-history")).not.toBeNull();
+		expect(formerMainButton?.querySelector("svg.lucide-message-circle-question-mark")).toBeNull();
+	});
+
+	it("does not fake Codex for null agentId and labels retired cline sessions consistently", async () => {
+		const mainSessionSummary = createSessionSummary("main-1", { agentId: "antigravity" });
+		const unknownAgentSideSession = createSessionSummary("side-unknown", {
+			agentId: null,
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-1",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: "main-1",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "Missing agent id",
+			},
+		});
+		const retiredClineSideSession = createSessionSummary("side-cline", {
+			agentId: "cline",
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "task-1",
+				taskConversationSessionRole: "by_the_way",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: "main-1",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: "Legacy cline session",
+			},
+		});
+
+		await act(async () => {
+			root.render(
+				<TaskConversationSessionsPanel
+					workspaceTaskId="task-1"
+					mainSessionSummary={mainSessionSummary}
+					mainSessionUserMessagePreview="Build sessions"
+					mainSessionOriginalPromptCard={ORIGINAL_PROMPT_CARD}
+					effectiveAgentId="antigravity"
+					taskSessions={{
+						"main-1": mainSessionSummary,
+						"side-unknown": unknownAgentSideSession,
+						"side-cline": retiredClineSideSession,
+					}}
+					selectedTaskConversationSessionId="main-1"
+					onSelectTaskConversationSession={() => {}}
+					onCreateTaskConversationSession={async () => ({ ok: true })}
+				/>,
+			);
+		});
+
+		const unknownRow = container.querySelector('[data-task-conversation-session-id="side-unknown"]');
+		expect(unknownRow?.textContent).toContain("未知 Agent");
+		expect(unknownRow?.textContent).not.toContain("OpenAI Codex");
+		expect(unknownRow?.querySelector("svg.lucide-bot")).not.toBeNull();
+
+		const clineRow = container.querySelector('[data-task-conversation-session-id="side-cline"]');
+		expect(clineRow?.textContent).toContain("Cline（已退役）");
+		expect(clineRow?.querySelector("svg.lucide-bot")).toBeNull();
+	});
+
+	it("does not fabricate project default effectiveAgentId on a historical main session with null agentId", async () => {
+		const unknownMainSession = createSessionSummary("legacy-done-main", { agentId: null });
+		await act(async () => {
+			root.render(
+				<TaskConversationSessionsPanel
+					workspaceTaskId="legacy-done-main"
+					mainSessionSummary={unknownMainSession}
+					mainSessionUserMessagePreview="Legacy done task"
+					mainSessionOriginalPromptCard={ORIGINAL_PROMPT_CARD}
+					effectiveAgentId="codex"
+					taskSessions={{ "legacy-done-main": unknownMainSession }}
+					selectedTaskConversationSessionId="legacy-done-main"
+					onSelectTaskConversationSession={() => {}}
+					onCreateTaskConversationSession={async () => ({ ok: true })}
+				/>,
+			);
+		});
+
+		const mainRow = container.querySelector('[data-task-conversation-session-id="legacy-done-main"]');
+		expect(mainRow?.textContent).not.toContain("OpenAI Codex");
+		const brandSvgs = Array.from(mainRow?.querySelectorAll("svg") ?? []).filter(
+			(svg) => !(svg.getAttribute("class") ?? "").includes("lucide-"),
+		);
+		expect(brandSvgs).toHaveLength(0);
 	});
 });
