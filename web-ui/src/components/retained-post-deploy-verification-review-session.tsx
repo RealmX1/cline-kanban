@@ -1,4 +1,4 @@
-import { type ComponentProps, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useRef, useState } from "react";
 import { PostDeployVerificationReviewBeforeMoveIntoDoneDialog } from "@/components/post-deploy-verification/post-deploy-verification-review-before-move-into-done-dialog";
 import { usePostDeployVerification } from "@/hooks/use-post-deploy-verification";
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
@@ -32,6 +32,13 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 	const [taskComment, setTaskComment] = useState(props.taskCommentToAppendWhenMovingIntoDone);
 	const [requestingComment, setRequestingComment] = useState(false);
 	const receipt = useRef<BoundFloatingFormTaskClosureCompletionReceipt>({ moveCompleted: false });
+	const cancelledOrUnmountedRef = useRef(false);
+	useEffect(() => {
+		cancelledOrUnmountedRef.current = false;
+		return () => {
+			cancelledOrUnmountedRef.current = true;
+		};
+	}, []);
 	const incarnation = findCardSelection(props.board, props.taskId)?.card.createdAt;
 	const refreshBoundBoard = async (): Promise<BoardData> => {
 		if (incarnation === undefined) throw new Error("原任务身份尚未确认，核对内容已保留。");
@@ -54,22 +61,35 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 		return next;
 	};
 	const complete = async (requests: Record<string, RuntimePostDeployVerificationDoneEntryClosureRequest>) => {
-		if (submitting || incarnation === undefined) return;
-		setSubmitting(true);
+		if (submitting || requestingComment || cancelledOrUnmountedRef.current || incarnation === undefined) return;
 		setError(null);
-		try {
-			let comment = taskComment;
-			if (props.postDeployVerificationCompletionDeploymentId && !comment?.closure) {
+		let comment = taskComment;
+		if (props.postDeployVerificationCompletionDeploymentId && !comment?.closure) {
+			setRequestingComment(true);
+			try {
 				const selected = await requestPostDeployVerificationTaskClosureForm(
 					props.workspaceId,
 					props.taskId,
 					incarnation,
 				);
-				if (selected === null) return;
+				if (cancelledOrUnmountedRef.current || selected === null) return;
 				if (!selected?.closure) throw new Error("尚未取得结案内容，原核对与输入已保留。");
 				comment = selected;
 				setTaskComment(selected);
+			} catch (failure) {
+				if (!cancelledOrUnmountedRef.current) {
+					setError(failure instanceof Error ? failure.message : String(failure));
+				}
+				return;
+			} finally {
+				if (!cancelledOrUnmountedRef.current) {
+					setRequestingComment(false);
+				}
 			}
+		}
+		if (cancelledOrUnmountedRef.current) return;
+		setSubmitting(true);
+		try {
 			await completeTaskClosureFromBoundFloatingForm({
 				workspaceId: props.workspaceId,
 				taskId: props.taskId,
@@ -80,12 +100,17 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 				completionDeploymentId: props.postDeployVerificationCompletionDeploymentId,
 				receipt: receipt.current,
 			});
+			if (cancelledOrUnmountedRef.current) return;
 			props.onBeforeHostedClose?.("completed");
 			props.onCancel();
 		} catch (failure) {
-			setError(failure instanceof Error ? failure.message : String(failure));
+			if (!cancelledOrUnmountedRef.current) {
+				setError(failure instanceof Error ? failure.message : String(failure));
+			}
 		} finally {
-			setSubmitting(false);
+			if (!cancelledOrUnmountedRef.current) {
+				setSubmitting(false);
+			}
 		}
 	};
 	const source = props.realTaskCardRenderingInputs;
@@ -96,7 +121,9 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 				board={board}
 				verification={verification}
 				refreshAndReadBoardBeforeCompletion={refreshBoundBoard}
-				isSubmittingClosure={submitting || requestingComment}
+				isSubmittingClosure={submitting}
+				isRequestingTaskComment={requestingComment}
+				submissionErrorMessage={error}
 				continueConfirmationAfterMove={
 					receipt.current.moveCompleted || receipt.current.moveSubmissionAttempted === true
 				}
@@ -105,20 +132,29 @@ export function RetainedPostDeployVerificationReviewSession(props: BoundReviewPr
 					else props.onSelectTask?.();
 				}}
 				onCancel={() => {
+					cancelledOrUnmountedRef.current = true;
 					props.onBeforeHostedClose?.("dismissed");
 					props.onCancel();
 				}}
 				onNavigateToBoard={() => props.onNavigateToProjectBoard?.(props.workspaceId)}
 				onRequestTaskCommentBeforeMovingIntoDone={() => {
-					if (requestingComment || incarnation === undefined) return;
+					if (requestingComment || cancelledOrUnmountedRef.current || incarnation === undefined) return;
 					setRequestingComment(true);
 					setError(null);
 					void requestPostDeployVerificationTaskClosureForm(props.workspaceId, props.taskId, incarnation)
 						.then((comment) => {
-							if (comment) setTaskComment(comment);
+							if (!cancelledOrUnmountedRef.current && comment) setTaskComment(comment);
 						})
-						.catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
-						.finally(() => setRequestingComment(false));
+						.catch((failure: unknown) => {
+							if (!cancelledOrUnmountedRef.current) {
+								setError(failure instanceof Error ? failure.message : String(failure));
+							}
+						})
+						.finally(() => {
+							if (!cancelledOrUnmountedRef.current) {
+								setRequestingComment(false);
+							}
+						});
 				}}
 				realTaskCardRenderingInputs={
 					source

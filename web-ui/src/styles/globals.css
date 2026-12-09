@@ -24,10 +24,19 @@
 	from { opacity: 0; transform: scale(0.85); }
 	to { opacity: 1; transform: scale(1); }
 }
+@keyframes kb-floating-form-progress-indeterminate {
+	0% { transform: translateX(-100%); }
+	100% { transform: translateX(350%); }
+}
 .daily-work-progress-reveal { animation: daily-work-progress-reveal 180ms ease-out; }
 .daily-work-progress-celebration { animation: daily-work-progress-celebration 220ms ease-out; }
+.kb-floating-form-progress-indeterminate {
+	animation: kb-floating-form-progress-indeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
 @media (prefers-reduced-motion: reduce) {
-	.daily-work-progress-reveal, .daily-work-progress-celebration { animation: none; }
+	.daily-work-progress-reveal,
+	.daily-work-progress-celebration,
+	.kb-floating-form-progress-indeterminate { animation: none; }
 }
 
 @theme {

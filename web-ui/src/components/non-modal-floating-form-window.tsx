@@ -14,6 +14,8 @@ import {
 	useRef,
 	useState,
 } from "react";
+import type { NonModalFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
+import { NonModalFloatingFormSubmissionHeaderBar } from "@/components/non-modal-floating-form-submission-header-bar";
 import { useNonModalFloatingFormWindowSession } from "@/components/non-modal-floating-form-window-host-provider";
 import { cn } from "@/components/ui/cn";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
@@ -84,6 +86,7 @@ export interface NonModalFloatingFormWindowProps extends FloatingFormContentEven
 	contentAriaDescribedBy?: string;
 	headerActions?: ReactNode;
 	ownershipLabel?: string;
+	submissionProgress?: NonModalFloatingFormSubmissionProgress | null;
 	verificationAnchor?: string;
 	collapseControlLabel?: string;
 	resizableLayout?: {
@@ -103,6 +106,7 @@ export function NonModalFloatingFormWindow({
 	contentAriaDescribedBy,
 	headerActions,
 	ownershipLabel,
+	submissionProgress,
 	verificationAnchor = "non-modal-floating-form-window",
 	maximumExpandedViewportHeightRatio = 0.88,
 	collapseControlLabel = "填写窗口",
@@ -131,12 +135,57 @@ export function NonModalFloatingFormWindow({
 	const [collapsed, setCollapsed] = useState(false);
 	const lastHandledCollapseSequence = useRef(session?.collapseSequence ?? 0);
 	const lastReportedRevealSequence = useRef<number | null>(null);
+	const lastAutoCollapsedSubmissionIdRef = useRef<string | null>(null);
+	const lastAutoExpandedFailedSubmissionIdRef = useRef<string | null>(null);
+	const wasAutoCollapsedByCurrentSubmissionRef = useRef(false);
 	useLayoutEffect(() => {
 		const collapseSequence = session?.collapseSequence;
 		if (collapseSequence === undefined || lastHandledCollapseSequence.current === collapseSequence) return;
 		lastHandledCollapseSequence.current = collapseSequence;
+		wasAutoCollapsedByCurrentSubmissionRef.current = false;
 		setCollapsed(true);
 	}, [session?.collapseSequence]);
+	useLayoutEffect(() => {
+		if (!open) {
+			lastAutoCollapsedSubmissionIdRef.current = null;
+			lastAutoExpandedFailedSubmissionIdRef.current = null;
+			wasAutoCollapsedByCurrentSubmissionRef.current = false;
+			return;
+		}
+		if (!submissionProgress) {
+			if (wasAutoCollapsedByCurrentSubmissionRef.current) {
+				wasAutoCollapsedByCurrentSubmissionRef.current = false;
+				setCollapsed(false);
+			}
+			return;
+		}
+		const { submissionId, status, autoCollapseOnStart = true, autoExpandOnFailure = true } = submissionProgress;
+		if (status === "running" && autoCollapseOnStart && lastAutoCollapsedSubmissionIdRef.current !== submissionId) {
+			lastAutoCollapsedSubmissionIdRef.current = submissionId;
+			wasAutoCollapsedByCurrentSubmissionRef.current = true;
+			if (bodyRef.current?.contains(document.activeElement)) {
+				previousBodyFocus.current = document.activeElement as HTMLElement;
+				expandButtonRef.current?.focus({ preventScroll: true });
+			}
+			setCollapsed(true);
+			return;
+		}
+		if (
+			status === "failed" &&
+			autoExpandOnFailure &&
+			lastAutoExpandedFailedSubmissionIdRef.current !== submissionId
+		) {
+			lastAutoExpandedFailedSubmissionIdRef.current = submissionId;
+			wasAutoCollapsedByCurrentSubmissionRef.current = false;
+			setCollapsed(false);
+		}
+	}, [
+		open,
+		submissionProgress?.submissionId,
+		submissionProgress?.status,
+		submissionProgress?.autoCollapseOnStart,
+		submissionProgress?.autoExpandOnFailure,
+	]);
 	useEffect(() => {
 		if (!open || collapsed) {
 			lastReportedRevealSequence.current = null;
@@ -186,6 +235,7 @@ export function NonModalFloatingFormWindow({
 		target?.focus({ preventScroll: true });
 	}, [session?.revealSequence, collapsed]);
 	const toggleCollapsed = () => {
+		wasAutoCollapsedByCurrentSubmissionRef.current = false;
 		if (!collapsed) {
 			if (bodyRef.current?.contains(document.activeElement))
 				previousBodyFocus.current = document.activeElement as HTMLElement;
@@ -201,14 +251,14 @@ export function NonModalFloatingFormWindow({
 	}, [collapsed]);
 	const expandedLayoutWidth = Math.min(preferredBounds?.width ?? 620, Math.max(0, viewport.width - 16));
 	const expandedLayoutHeight = Math.min(preferredBounds?.height ?? 520, Math.max(0, viewport.height - 16));
-	const collapsedWidth = Math.min(320, viewport.width * 0.94, viewport.width - 16);
+	const collapsedWidth = Math.min(submissionProgress ? 380 : 320, viewport.width * 0.94, viewport.width - 16);
 	const resizableWindowPosition = clampNonModalFloatingFormWindowPosition(
 		preferredBounds ?? {
 			left: viewport.left + (viewport.width - expandedLayoutWidth) / 2,
 			top: viewport.top + Math.min(viewport.height * 0.05, 40) + (session?.initialCascadeOffsetPx ?? 0),
 		},
 		collapsed ? collapsedWidth : expandedLayoutWidth,
-		collapsed ? 58 : expandedLayoutHeight,
+		collapsed ? (submissionProgress ? 104 : 58) : expandedLayoutHeight,
 		viewport,
 	);
 	const changePreferredBounds = (bounds: NonModalFloatingFormWindowBounds) => {
@@ -379,17 +429,21 @@ export function NonModalFloatingFormWindow({
 							}}
 						>
 							<GripHorizontal size={16} className="shrink-0 text-text-secondary" aria-hidden />
-							<div className="mr-auto min-w-0 flex-1">
+							<div className="mr-auto flex min-w-0 flex-1 items-center gap-2">
 								<DialogPrimitive.Title
 									id={accessibleTitleId}
-									className="truncate text-sm font-semibold text-text-primary"
+									className="min-w-0 flex-1 truncate text-sm font-semibold text-text-primary"
 								>
 									{title}
 								</DialogPrimitive.Title>
 								{displayedOwnership && (
-									<p className="truncate text-xs text-text-secondary" title={displayedOwnership}>
+									<span
+										className="max-w-[55%] min-w-0 shrink-0 truncate text-right text-xs text-text-secondary"
+										title={displayedOwnership}
+										data-floating-form-ownership-label=""
+									>
 										{displayedOwnership}
-									</p>
+									</span>
 								)}
 							</div>
 							{!collapsed && headerActions}
@@ -417,6 +471,18 @@ export function NonModalFloatingFormWindow({
 								<X size={16} />
 							</button>
 						</div>
+						{submissionProgress && (
+							<NonModalFloatingFormSubmissionHeaderBar
+								title={title}
+								ownershipLabel={displayedOwnership || null}
+								progress={submissionProgress}
+								isFormCollapsed={collapsed}
+								onExpandForm={() => {
+									wasAutoCollapsedByCurrentSubmissionRef.current = false;
+									setCollapsed(false);
+								}}
+							/>
+						)}
 						<div
 							ref={bodyRef}
 							hidden={collapsed}

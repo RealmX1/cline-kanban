@@ -68,15 +68,16 @@ export function RetainedTaskClosureFormSession(props: ComponentProps<typeof Task
 				receipt: completionReceipt.current,
 			});
 			props.controller.cancel();
+		} catch (failure) {
+			setError(failure instanceof Error ? failure.message : String(failure));
+			throw failure;
 		} finally {
 			setSubmitting(false);
 		}
 	};
 	const confirmReview = (requests: Record<string, RuntimePostDeployVerificationDoneEntryClosureRequest>) => {
 		if (!review || submitting) return;
-		void complete(review.comment, requests[request.taskId]).catch((failure: unknown) =>
-			setError(failure instanceof Error ? failure.message : String(failure)),
-		);
+		void complete(review.comment, requests[request.taskId]).catch(() => {});
 	};
 	return (
 		<>
@@ -128,12 +129,14 @@ export function RetainedTaskClosureFormSession(props: ComponentProps<typeof Task
 							}
 							realTaskCardRenderingInputs={null}
 							isSubmittingClosure={submitting}
+							submissionErrorMessage={error}
 							onCancel={() => setReview(null)}
 							onConfirmClosureRequestsBySelectedTaskId={confirmReview}
 						/>
 					) : (
 						<PostDeployVerificationUncheckedItemsClosureReasonDialog
 							dialogTitle="确认任务结案"
+							submissionErrorMessage={error}
 							taskEntries={buildPostDeployVerificationDoneEntryClosureDialogTaskEntriesFromReadModelAndBoard({
 								taskIds: [request.taskId],
 								board: review.board,

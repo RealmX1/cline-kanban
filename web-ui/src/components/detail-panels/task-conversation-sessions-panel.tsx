@@ -19,12 +19,15 @@ import { buildProjectTaskDeepLinkUrl } from "@/hooks/app-utils";
 import { useSharedCoarseClockTimestampMs } from "@/hooks/use-shared-coarse-clock";
 import type { RuntimeAgentDefinition, RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import {
+	clearActiveTaskConversationSessionsPanelIdentityIfMatching,
 	openSideSessionCreationWorkbench,
 	refreshSideSessionCreationWorkbenchContext,
+	setActiveTaskConversationSessionsPanelIdentity,
 } from "@/state/side-session-creation-workbench-store";
 import { LocalStorageKey, readLocalStorageItem, writeLocalStorageItem } from "@/storage/local-storage-store";
 import type { BoardCard } from "@/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
+import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "./cross-project-recently-active-task-switcher-host-context";
 import { IndependentTaskCreationAction } from "./independent-task-creation-action";
 import { TaskMainSessionHandoverAction } from "./task-main-session-handover-action";
 
@@ -195,6 +198,11 @@ export function TaskConversationSessionsPanel({
 	) => Promise<{ ok: boolean; message?: string }>;
 }): React.ReactElement {
 	const elapsedNowMs = useSharedCoarseClockTimestampMs();
+	const switcherHost = useCrossProjectRecentlyActiveTaskSwitcherHostContext();
+	const currentProjectDisplayName = useMemo(
+		() => (workspaceId ? switcherHost?.projects.find((project) => project.id === workspaceId)?.name : undefined),
+		[switcherHost?.projects, workspaceId],
+	);
 	const [isOriginalPromptDialogOpen, setIsOriginalPromptDialogOpen] = useState(false);
 	const panelMounted = useRef(true);
 	const displayedTaskIdentity = JSON.stringify([
@@ -205,15 +213,23 @@ export function TaskConversationSessionsPanel({
 	const displayedTaskIdentityRef = useRef(displayedTaskIdentity);
 	displayedTaskIdentityRef.current = displayedTaskIdentity;
 	useEffect(() => {
+		if (!workspaceId || !taskCard) return;
+		setActiveTaskConversationSessionsPanelIdentity(displayedTaskIdentity);
+		return () => {
+			clearActiveTaskConversationSessionsPanelIdentityIfMatching(displayedTaskIdentity);
+		};
+	}, [workspaceId, taskCard, displayedTaskIdentity]);
+	useEffect(() => {
 		if (workspaceId && taskCard)
 			refreshSideSessionCreationWorkbenchContext({
 				workspaceId,
+				...(currentProjectDisplayName ? { projectName: currentProjectDisplayName } : {}),
 				task: taskCard,
 				mainSessionSummary,
 				taskSessions,
 				agentId: effectiveAgentId,
 			});
-	}, [workspaceId, taskCard, mainSessionSummary, taskSessions, effectiveAgentId]);
+	}, [workspaceId, currentProjectDisplayName, taskCard, mainSessionSummary, taskSessions, effectiveAgentId]);
 	useEffect(
 		() => () => {
 			panelMounted.current = false;
@@ -280,6 +296,7 @@ export function TaskConversationSessionsPanel({
 						if (!workspaceId || !taskCard) return;
 						openSideSessionCreationWorkbench({
 							workspaceId,
+							...(currentProjectDisplayName ? { projectName: currentProjectDisplayName } : {}),
 							task: taskCard,
 							mainSessionSummary,
 							agentId: effectiveAgentId,

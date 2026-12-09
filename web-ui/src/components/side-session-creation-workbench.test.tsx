@@ -802,4 +802,137 @@ describe("共享侧会话创建工作台", () => {
 		expect(secondAttempt?.initialMessage).toBe("低版本回退测试");
 		expect(secondAttempt?.idempotencyKey).not.toBe(firstAttempt?.idempotencyKey);
 	});
+
+	it("提交时自动收起，对非终态轮询直至 started 并等待会话出现在列表后才调用 onCreated 并关闭", async () => {
+		vi.useFakeTimers();
+		try {
+			const onCreated = vi.fn();
+			vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mockResolvedValueOnce(
+				creationResult("reserved", "正在排队"),
+			);
+			const lookupSpy = vi
+				.spyOn(creationQueries, "lookupTaskConversationSessionCreation")
+				.mockResolvedValueOnce(creationResult("awaiting_startup_evidence", "正在核验启动证据"))
+				.mockResolvedValueOnce(creationResult("started", null));
+
+			const value = { ...target(), onCreated };
+			await open(value);
+			await text("轮询测试消息");
+			await click("创建会话");
+
+			const dialog = document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			expect(dialog?.getAttribute("data-collapsed")).toBe("true");
+			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
+				"排队启动",
+			);
+			expect(onCreated).not.toHaveBeenCalled();
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(450);
+			});
+			expect(lookupSpy).toHaveBeenCalledTimes(1);
+			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
+				"核验会话启动证据",
+			);
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(450);
+			});
+			expect(lookupSpy).toHaveBeenCalledTimes(2);
+			// 此时后端已 started，但新会话尚未推送到当前任务的 taskSessions 列表，仍在 sync_session 阶段等待。
+			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
+				"同步会话列表",
+			);
+			expect(onCreated).not.toHaveBeenCalled();
+
+			const createdSessionSummary: RuntimeTaskSessionSummary = {
+				...value.mainSessionSummary,
+				taskId: "session",
+			};
+			await act(async () => {
+				refreshSideSessionCreationWorkbenchContext({
+					workspaceId: value.workspaceId,
+					task: value.task,
+					mainSessionSummary: value.mainSessionSummary,
+					taskSessions: {
+						...value.taskSessions,
+						session: createdSessionSummary,
+					},
+				});
+			});
+
+			expect(onCreated).toHaveBeenCalledWith("session");
+			expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("后端已 started 但新会话在同步超时内未进入列表时，标红展开并保留窗口，不调用 onCreated", async () => {
+		vi.useFakeTimers();
+		try {
+			const onCreated = vi.fn();
+			vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mockResolvedValueOnce(
+				creationResult("started", null),
+			);
+
+			const value = { ...target(), onCreated };
+			await open(value);
+			await text("列表同步超时测试");
+			await click("创建会话");
+
+			const dialog = () => document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("true");
+			expect(onCreated).not.toHaveBeenCalled();
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(5200);
+			});
+
+			expect(onCreated).not.toHaveBeenCalled();
+			expect(dialog()).not.toBeNull();
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("false");
+			expect(
+				document.body
+					.querySelector('[data-floating-form-submission-bar=""]')
+					?.getAttribute("data-submission-status"),
+			).toBe("failed");
+			expect(document.body.textContent).toContain("尚未同步到当前会话列表");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("后端已 started 但用户已切走到其他任务时，识别为 left_task 立即正常关闭而不误报同步超时", async () => {
+		vi.useFakeTimers();
+		try {
+			const onCreated = vi.fn();
+			vi.mocked(creationQueries.submitOrRecoverTaskConversationSessionCreation).mockResolvedValueOnce(
+				creationResult("started", null),
+			);
+
+			const value = { ...target(), onCreated };
+			await open(value);
+			await text("切走任务测试");
+			await click("创建会话");
+
+			const dialog = () => document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("true");
+
+			// 模拟用户切换到另一张卡，Sessions 面板按新任务刷新上下文。
+			await act(async () => {
+				refreshSideSessionCreationWorkbenchContext({
+					workspaceId: value.workspaceId,
+					task: { ...value.task, id: "other-task-9" },
+					mainSessionSummary: { ...value.mainSessionSummary, taskId: "other-task-9" },
+					taskSessions: {},
+				});
+			});
+
+			expect(dialog()).toBeNull();
+			expect(onCreated).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
