@@ -230,7 +230,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 					aria-hidden={isHoverExpandedCardVisible || undefined}
 					{...{ inert: isHoverExpandedCardVisible ? "" : undefined }}
 					className={cn(
-						"group group/card flex min-w-0 rounded-md hover:bg-surface-3",
+						"group group/card flex min-w-0 rounded-md hover:bg-surface-3 [@media(hover:none),(pointer:coarse)]:min-h-11",
 						// cn 不做 tailwind-merge，.relative 在样式表中排在 .absolute 之后，必须互斥以免 sticky 占位留在文档流。
 						isFocusedTaskStickyCopy && isHoverExpandedCardVisible
 							? "absolute inset-x-0 top-0 max-h-full overflow-hidden"
@@ -270,7 +270,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								className="absolute left-1.5 top-1 z-[1] mt-0"
 							/>
 						) : null}
-						<div className="pointer-events-none relative">
+						<div className="pointer-events-none relative [@media(hover:none),(pointer:coarse)]:pr-11">
 							<CrossProjectTaskSwitcherRowSummaryMetadata
 								entryInProject={entryInProject}
 								currentProjectId={currentProjectId}
@@ -279,8 +279,6 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								sectionId={sectionId}
 								promptCacheWarmthEstimate={promptCacheWarmthEstimate}
 							/>
-						</div>
-						<div className="pointer-events-none relative">
 							<CrossProjectTaskSwitcherRowAgentAndTitle agentId={entry.agentId} title={entry.title} />
 						</div>
 						<div
@@ -322,7 +320,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									</span>
 								)}
 							{entry.ownedBackgroundWorkWaitingStatus && (
-								<span className="text-status-orange">
+								<span className="text-status-purple">
 									{
 										{
 											background_execution_running: "后台执行中",
@@ -349,6 +347,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 						sourceCardAnchorElementRef={compactRowPlaceholderRef}
 						isCompactTaskRow
 						actionToolbarRightInsetPx={4}
+						hidden={isHoverExpandedCardVisible}
 					>
 						{focusedTaskSourcePositionReturnAction}
 						{isCopyOfMainRow && onEditTaskPinboardPinReason ? (

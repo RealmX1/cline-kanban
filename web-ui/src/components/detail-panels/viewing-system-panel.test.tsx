@@ -2801,7 +2801,7 @@ describe("ViewingSystemPanel", () => {
 		});
 
 		it.each([true, false])(
-			"头部一行：侧栏按钮 → Create task → View 控件 → 已删除 Task，固定在滚动区外、位于所有分区之前（All projects=%s）",
+			"头部工具栏：侧栏按钮 → Create task → 已删除 Task → Projects 筛选 → View 控件，固定在滚动区外、位于所有分区之前（All projects=%s）",
 			(isBoardScopeAllProjectsSelected) => {
 				const host = makeHost({
 					isBoardScopeAllProjectsSelected,
@@ -2825,18 +2825,28 @@ describe("ViewingSystemPanel", () => {
 						/>,
 					),
 				);
-				const createButton = container.querySelector<HTMLButtonElement>('button[aria-label="Create task"]')!;
-				const headerRow = createButton.parentElement!;
-				const hideButton = headerRow.querySelector('[aria-label="隐藏任务列表"]');
-				const viewControls = headerRow.querySelector('[data-testid="viewing-system-view-controls"]');
-				const historyButton = headerRow.querySelector<HTMLButtonElement>('[aria-label="已删除 Task"]');
-				expect(headerRow.firstElementChild).toBe(hideButton);
+				const toolbar = container.querySelector<HTMLElement>('[data-testid="viewing-system-panel-toolbar"]')!;
+				const createButton = toolbar.querySelector<HTMLButtonElement>('button[aria-label="Create task"]')!;
+				const hideButton = toolbar.querySelector('[aria-label="隐藏任务列表"]');
+				const projectFilter = toolbar.querySelector('[data-testid="viewing-system-project-device-filter"]');
+				const viewControls = toolbar.querySelector('[data-testid="viewing-system-view-controls"]');
+				const historyButton = toolbar.querySelector<HTMLButtonElement>('[aria-label="已删除 Task"]');
+				const historyIcon = historyButton?.querySelector("svg");
+				expect(hideButton).not.toBeNull();
 				expect(viewControls).not.toBeNull();
 				expect(historyButton).not.toBeNull();
+				expect(createButton.className).toContain("h-7");
+				expect(historyButton?.className).toContain("h-7");
+				expect(historyButton?.className).toContain("shrink-0");
+				expect(historyIcon?.getAttribute("width")).toBe("16");
+				expect(historyIcon?.getAttribute("height")).toBe("16");
+				if (isBoardScopeAllProjectsSelected) expect(projectFilter).not.toBeNull();
 				const follows = (earlier: Element | null, later: Element | null) =>
 					Boolean(earlier && later && earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
-				expect(follows(createButton, viewControls)).toBe(true);
-				expect(follows(viewControls, historyButton)).toBe(true);
+				expect(follows(hideButton, createButton)).toBe(true);
+				expect(follows(createButton, historyButton)).toBe(true);
+				expect(follows(historyButton, viewControls)).toBe(true);
+				if (isBoardScopeAllProjectsSelected) expect(follows(projectFilter, viewControls)).toBe(true);
 				const scrollContainer = container.querySelector(
 					'[data-testid="cross-project-recently-active-task-switcher-panel"]',
 				);

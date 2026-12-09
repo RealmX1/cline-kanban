@@ -86,4 +86,89 @@ describe("ViewingSystemSectionBlock 的渲染行数上报（git 元数据轮询�
 		act(() => root.render(<TooltipProvider>{null}</TooltipProvider>));
 		expect(onRenderedRowCountChange).toHaveBeenLastCalledWith("review", null);
 	});
+
+	it("等待所属后台工作使用紫色沙漏图标，与等待自动恢复的橙色复位计时器图标区分", () => {
+		const parkedEntry: CrossProjectTaskSwitcherEntryInProject = {
+			...reviewEntry("parked-1"),
+			entry: {
+				...reviewEntry("parked-1").entry,
+				columnId: "in_progress",
+				turnOwner: "agent",
+				liveness: "live",
+				isParkedAwaitingDispatchedBackgroundWork: true,
+				ownedBackgroundWorkWaitingStatus: "background_execution_running",
+			},
+		};
+		const model = createViewingSystemModelForTests({
+			groupingMode: "action_grouping",
+			nowMs: NOW_MS,
+			entriesInProjects: [parkedEntry],
+			expandedSectionIds: ["waiting_owned_background_work"],
+		});
+		const section = findViewingSystemSection(model.sections, "waiting_owned_background_work");
+		if (!section) throw new Error("缺 waiting_owned_background_work 分区");
+
+		act(() =>
+			root.render(
+				<TooltipProvider>
+					<ViewingSystemSectionBlock
+						section={section}
+						presentation="stacked_section_in_focus_view_left_column_panel"
+						model={model}
+						renderRowInHostingScrollContainer={({ entry }) => <div key={entry.taskId}>{entry.taskId}</div>}
+						rendersGroupHeaderRailEntry={false}
+					/>
+				</TooltipProvider>,
+			),
+		);
+
+		const hourglass = container.querySelector("svg.lucide-hourglass");
+		expect(hourglass).not.toBeNull();
+		expect(hourglass?.getAttribute("class")).toContain("text-status-purple");
+		expect(container.querySelector("svg.lucide-timer-reset")).toBeNull();
+		const sectionContainer = container.querySelector<HTMLElement>(
+			'[data-testid="cross-project-task-switcher-section-waiting-owned-background-work"]',
+		);
+		expect(sectionContainer?.style.getPropertyValue("--kb-task-group-color")).toBe("var(--color-status-purple)");
+
+		const recoveryEntry: CrossProjectTaskSwitcherEntryInProject = {
+			...reviewEntry("recovery-1"),
+			entry: {
+				...reviewEntry("recovery-1").entry,
+				columnId: "in_progress",
+				turnOwner: "agent",
+				liveness: "retrying",
+			},
+		};
+		const recoveryModel = createViewingSystemModelForTests({
+			groupingMode: "action_grouping",
+			nowMs: NOW_MS,
+			entriesInProjects: [recoveryEntry],
+			expandedSectionIds: ["waiting_automatic_recovery"],
+		});
+		const recoverySection = findViewingSystemSection(recoveryModel.sections, "waiting_automatic_recovery");
+		if (!recoverySection) throw new Error("缺 waiting_automatic_recovery 分区");
+
+		act(() =>
+			root.render(
+				<TooltipProvider>
+					<ViewingSystemSectionBlock
+						section={recoverySection}
+						presentation="stacked_section_in_focus_view_left_column_panel"
+						model={recoveryModel}
+						renderRowInHostingScrollContainer={({ entry }) => <div key={entry.taskId}>{entry.taskId}</div>}
+						rendersGroupHeaderRailEntry={false}
+					/>
+				</TooltipProvider>,
+			),
+		);
+
+		const timerReset = container.querySelector("svg.lucide-timer-reset");
+		expect(timerReset).not.toBeNull();
+		expect(timerReset?.getAttribute("class")).toContain("text-status-orange");
+		const recoveryContainer = container.querySelector<HTMLElement>(
+			'[data-testid="cross-project-task-switcher-section-waiting-automatic-recovery"]',
+		);
+		expect(recoveryContainer?.style.getPropertyValue("--kb-task-group-color")).toBe("var(--color-status-orange)");
+	});
 });

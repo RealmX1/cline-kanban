@@ -1517,6 +1517,7 @@ function AgentTerminalPanelLayout({
 			{showVirtualKeyInputBar && lowerKeysExpanded ? (
 				<TerminalVirtualKeyInputBar
 					taskId={taskId}
+					agentId={summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId ?? null}
 					terminalInputTargetIdentity={JSON.stringify([
 						workspaceId,
 						taskId,

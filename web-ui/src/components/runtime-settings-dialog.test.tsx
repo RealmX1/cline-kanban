@@ -1100,4 +1100,61 @@ describe("RuntimeSettingsDialog", () => {
 		expect(window.localStorage.getItem("kanban.theme")).toBe("graphite");
 		expect(document.documentElement.getAttribute("data-theme")).toBe("graphite");
 	});
+
+	it("renders native brand icons on agent rows and places Antigravity in the configured settings order", async () => {
+		const configWithMultipleAgents = {
+			...savedClineOauthConfig,
+			agents: [
+				{
+					id: "droid",
+					label: "Factory Droid",
+					binary: "droid",
+					command: "droid",
+					installed: true,
+				},
+				{
+					id: "antigravity",
+					label: "Google Antigravity",
+					binary: "agy",
+					command: "agy",
+					installed: true,
+				},
+				{
+					id: "omp",
+					label: "Oh My Pi (omp)",
+					binary: "omp",
+					command: "omp",
+					installed: true,
+				},
+			],
+		} as unknown as RuntimeConfigResponse;
+
+		await act(async () => {
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId={"workspace-1"}
+					initialConfig={configWithMultipleAgents}
+					onOpenChange={() => {}}
+				/>,
+			);
+		});
+
+		const agentRows = Array.from(document.querySelectorAll<HTMLElement>('[role="button"]'));
+		const ompIndex = agentRows.findIndex((row) => row.textContent?.includes("Oh My Pi (omp)"));
+		const antigravityIndex = agentRows.findIndex((row) => row.textContent?.includes("Google Antigravity"));
+		const droidIndex = agentRows.findIndex((row) => row.textContent?.includes("Factory Droid"));
+		expect(ompIndex).toBeGreaterThanOrEqual(0);
+		expect(antigravityIndex).toBeGreaterThan(ompIndex);
+		expect(droidIndex).toBeGreaterThan(antigravityIndex);
+
+		for (const rowIndex of [ompIndex, antigravityIndex, droidIndex]) {
+			const row = agentRows[rowIndex];
+			const brandSvgs = Array.from(row?.querySelectorAll("svg") ?? []).filter(
+				(svg) => !(svg.getAttribute("class") ?? "").includes("lucide-"),
+			);
+			expect(brandSvgs).toHaveLength(1);
+			expect(row?.querySelector("svg.lucide-bot")).toBeNull();
+		}
+	});
 });

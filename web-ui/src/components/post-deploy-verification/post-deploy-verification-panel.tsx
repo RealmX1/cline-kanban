@@ -272,7 +272,7 @@ export function PostDeployVerificationPanel(props: PostDeployVerificationPanelPr
 						</span>
 					) : null}
 					{pendingCount > 0 ? (
-						<span className="inline-flex min-w-5 items-center justify-center rounded-full bg-status-orange px-1.5 text-[11px] font-semibold text-black">
+						<span className="inline-flex min-w-5 items-center justify-center rounded-full bg-status-orange px-1.5 text-[11px] font-semibold text-status-orange-fg">
 							{pendingCount}
 						</span>
 					) : null}

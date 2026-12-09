@@ -27,6 +27,7 @@ export interface RuntimePeerKanbanInstanceLiveObservation {
 
 const runtimeActiveEndpointIdByPeerId = new Map<string, string>();
 const runtimeLiveObservationByPeerId = new Map<string, RuntimePeerKanbanInstanceLiveObservation>();
+const lastObservedOwningDisplayNameByPeerId = new Map<string, string>();
 const configurationGenerationByPeerId = new Map<string, number>();
 
 export function bumpPeerKanbanInstanceConfigurationGeneration(persistentKanbanInstanceId: string): number {
@@ -71,10 +72,27 @@ export function getRuntimePeerKanbanInstanceLiveObservation(
 	return runtimeLiveObservationByPeerId.get(persistentKanbanInstanceId) ?? null;
 }
 
+export function recordLastObservedOwningDisplayNameForPeer(
+	persistentKanbanInstanceId: string,
+	owningDisplayName: string | null,
+): void {
+	const normalized = owningDisplayName?.trim() || null;
+	if (normalized === null) {
+		lastObservedOwningDisplayNameByPeerId.delete(persistentKanbanInstanceId);
+		return;
+	}
+	lastObservedOwningDisplayNameByPeerId.set(persistentKanbanInstanceId, normalized);
+}
+
+export function getLastObservedOwningDisplayNameForPeer(persistentKanbanInstanceId: string): string | null {
+	return lastObservedOwningDisplayNameByPeerId.get(persistentKanbanInstanceId) ?? null;
+}
+
 export function clearRuntimePeerKanbanInstanceTracking(persistentKanbanInstanceId: string): void {
 	bumpPeerKanbanInstanceConfigurationGeneration(persistentKanbanInstanceId);
 	runtimeActiveEndpointIdByPeerId.delete(persistentKanbanInstanceId);
 	runtimeLiveObservationByPeerId.delete(persistentKanbanInstanceId);
+	lastObservedOwningDisplayNameByPeerId.delete(persistentKanbanInstanceId);
 }
 
 // 由 runtime server / state source 登记的「立即同步已配对对端配置变化」回调，
@@ -89,6 +107,21 @@ export function registerPairedPeerConfigurationChangedNotifier(
 
 export async function notifyPairedPeerConfigurationChanged(peerId: string | null): Promise<void> {
 	await notifyPairedPeerConfigurationChangedCallback?.(peerId);
+}
+
+// 由 runtime state hub 登记的「穿透退避强制重检某对端」回调（含 0 项目对端）。
+let forceRecheckPeerHandler: ((peerId: string | null) => Promise<unknown>) | null = null;
+
+export function registerPeerKanbanInstanceForceRecheckHandler(
+	handler: ((peerId: string | null) => Promise<unknown>) | null,
+): void {
+	forceRecheckPeerHandler = handler;
+}
+
+export async function triggerForceRecheckPeerKanbanInstance(peerId: string | null): Promise<boolean> {
+	if (!forceRecheckPeerHandler) return false;
+	await forceRecheckPeerHandler(peerId);
+	return true;
 }
 
 // 由终端转发器登记：当某对端的活跃端点/指纹被显式切换或对端被移除时，断开该对端仍走旧链路的活终端连接，

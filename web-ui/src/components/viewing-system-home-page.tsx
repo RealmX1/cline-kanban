@@ -1,3 +1,4 @@
+import { Plus } from "lucide-react";
 import { type ReactElement, type ReactNode, useEffect } from "react";
 import { BacklogTaskCardBatchStartSelectionBar } from "@/components/backlog-task-card-batch-start-selection";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
@@ -40,16 +41,13 @@ function describeScopeMemberCount(selectedScope: ViewingSystemModel["selectedSco
 function ViewingSystemHomePageHeader({
 	host,
 	model,
-	showsCreateTaskButtonAndViewControls,
 	leadingHeaderAccessory,
 }: {
 	host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue;
 	model: ViewingSystemModel;
-	// 手机首页下方是竖排面板，它的头部自带 Create task、View 控件与筛选，页头不再重复。
-	showsCreateTaskButtonAndViewControls: boolean;
 	leadingHeaderAccessory?: ReactNode;
 }): ReactElement {
-	// 标题与计数只表达项目范围（看哪些项目），与分组无关。计数与顶栏项目切换器的 Live / 等你处理两列同一来源。
+	// 计数只表达项目范围（看哪些项目），与分组无关。项目名已由顶栏项目切换器展示，这里不再重复大号标题。
 	const scopeWorkspaceIdSet = new Set(model.scopeWorkspaceIds);
 	const scopeProjects = host.projects.filter((project) => scopeWorkspaceIdSet.has(project.id));
 	const liveAgentTaskCount = scopeProjects.reduce((total, project) => total + deriveLiveAgentTaskCount(project), 0);
@@ -57,45 +55,38 @@ function ViewingSystemHomePageHeader({
 		(total, project) => total + deriveAwaitingUserTaskCount(project),
 		0,
 	);
-	const title =
-		model.selectedScope === "board_scope_all_projects"
-			? "All projects"
-			: (model.projectDeviceFilterOptions[0]?.primaryProject.name ?? "Project");
 	return (
-		<header className="flex shrink-0 flex-col gap-1.5 px-3 pt-3 pb-2">
-			<div className="flex min-w-0 items-center gap-3">
+		<header className="flex shrink-0 flex-wrap items-center gap-2 px-3 py-2">
+			<div className="flex min-w-0 flex-wrap items-center gap-2">
 				{leadingHeaderAccessory}
-				<div className="flex min-w-0 flex-col">
-					<h1 className="m-0 truncate text-lg font-semibold text-text-primary">{title}</h1>
-					<span
-						className="truncate text-xs text-text-tertiary"
-						data-testid="board-scope-all-projects-home-page-summary"
-					>
-						{`${describeScopeMemberCount(model.selectedScope, scopeProjects.length)} · ${liveAgentTaskCount} live · ${awaitingUserTaskCount} awaiting you`}
-					</span>
-				</div>
-				<div className="ml-auto flex shrink-0 items-center gap-1.5">
-					{showsCreateTaskButtonAndViewControls ? <ViewingSystemViewControls model={model} /> : null}
-					{/* 建卡：对话框带目标项目字段（Task Creation Target Project），默认上下文项目，不切项目。 */}
-					{showsCreateTaskButtonAndViewControls && host.onRequestCreateTaskInBoardScope ? (
-						<Button
-							icon={<span style={{ fontSize: 16, lineHeight: 1 }}>+</span>}
-							aria-label="Create task"
-							size="sm"
-							className="shrink-0"
-							onClick={host.onRequestCreateTaskInBoardScope}
-						>
-							<span className="inline-flex items-center gap-1.5">
-								<span>Create task</span>
-								<span aria-hidden className="text-text-secondary">
-									(c)
-								</span>
-							</span>
-						</Button>
-					) : null}
-				</div>
+				<span
+					className="truncate text-xs text-text-tertiary"
+					data-testid="board-scope-all-projects-home-page-summary"
+				>
+					{`${describeScopeMemberCount(model.selectedScope, scopeProjects.length)} · ${liveAgentTaskCount} live · ${awaitingUserTaskCount} awaiting you`}
+				</span>
+				<ViewingSystemProjectDeviceFilter model={model} />
 			</div>
-			{showsCreateTaskButtonAndViewControls ? <ViewingSystemProjectDeviceFilter model={model} /> : null}
+			<div className="ml-auto flex shrink-0 items-center gap-1.5">
+				<ViewingSystemViewControls model={model} />
+				{/* 建卡：对话框带目标项目字段（Task Creation Target Project），默认上下文项目，不切项目。 */}
+				{host.onRequestCreateTaskInBoardScope ? (
+					<Button
+						icon={<Plus size={14} className="shrink-0" />}
+						aria-label="Create task"
+						size="sm"
+						className="shrink-0 whitespace-nowrap"
+						onClick={host.onRequestCreateTaskInBoardScope}
+					>
+						<span className="inline-flex items-center gap-1.5">
+							<span>Create task</span>
+							<span aria-hidden className="text-text-secondary">
+								(c)
+							</span>
+						</span>
+					</Button>
+				) : null}
+			</div>
 		</header>
 	);
 }
@@ -126,12 +117,7 @@ function ViewingSystemHomePageSectionColumns({
 			data-testid="board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board"
 			data-viewing-system-grouping-mode={model.groupingMode}
 		>
-			<ViewingSystemHomePageHeader
-				host={host}
-				model={model}
-				showsCreateTaskButtonAndViewControls
-				leadingHeaderAccessory={leadingHeaderAccessory}
-			/>
+			<ViewingSystemHomePageHeader host={host} model={model} leadingHeaderAccessory={leadingHeaderAccessory} />
 			{/* 列不够宽时整排横向滚动，列本身不压到 260px 以下。指针停在列里时冻结按时间排序分区的显示顺序。 */}
 			<div
 				className="flex flex-1 min-h-0 min-w-0 gap-1 overflow-x-auto px-0.5 pb-3"
@@ -165,20 +151,15 @@ export function ViewingSystemHomePage({
 	leadingHeaderAccessory,
 }: ViewingSystemHomePageProps): ReactElement {
 	const isMobile = useIsMobile();
-	const model = requireViewingSystemModel(host);
+	requireViewingSystemModel(host);
 	if (isMobile) {
 		return (
 			<div
 				className="flex flex-1 min-h-0 min-w-0 flex-col bg-surface-0 [&_[data-focus-view-group-header]]:text-sm"
 				data-testid="board-scope-all-projects-home-page-stacked-panel-on-mobile"
 			>
-				<ViewingSystemHomePageHeader
-					host={host}
-					model={model}
-					showsCreateTaskButtonAndViewControls={false}
-					leadingHeaderAccessory={leadingHeaderAccessory}
-				/>
 				<ViewingSystemPanel
+					sidebarVisibilityButton={leadingHeaderAccessory}
 					host={host}
 					currentProjectTaskCards={currentProjectTaskCards}
 					defaultAgentId={defaultAgentId}

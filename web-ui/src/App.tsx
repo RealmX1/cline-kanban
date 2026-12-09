@@ -33,6 +33,8 @@ import {
 	useNonModalFloatingFormWindowHost,
 } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationCenter } from "@/components/notification-center";
+import { PeerKanbanInstanceManagementDialog } from "@/components/peer-kanban-instance-management/peer-kanban-instance-management-dialog";
+import { TopBarPeerKanbanInstanceStatusControl } from "@/components/peer-kanban-instance-management/top-bar-peer-kanban-instance-status-control";
 import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
 import { PermanentlyDeletedTaskHistoryDialog } from "@/components/permanently-deleted-task-history-dialog";
 import { PostDeployVerificationController } from "@/components/post-deploy-verification/post-deploy-verification-controller";
@@ -97,6 +99,7 @@ import { useNotificationCenter } from "@/hooks/use-notification-center";
 import { useNotificationTaskFocus } from "@/hooks/use-notification-task-focus";
 import { useNotificationTaskFocusRouting } from "@/hooks/use-notification-task-focus-routing";
 import { useOpenWorkspace } from "@/hooks/use-open-workspace";
+import { usePeerKanbanInstanceManagementPanel } from "@/hooks/use-peer-kanban-instance-management-panel";
 import { usePostDeployVerificationControllerInputsForBoardOrSingleProjectScope } from "@/hooks/use-post-deploy-verification-controller-inputs-for-board-or-single-project-scope";
 import { usePostDeployVerificationEntryNavigation } from "@/hooks/use-post-deploy-verification-entry-navigation";
 import { usePostDeployVerificationForBoardOrSingleProjectScope } from "@/hooks/use-post-deploy-verification-for-board-or-single-project-scope";
@@ -748,6 +751,7 @@ export default function App(): ReactElement {
 		openTaskInProjectInPlace: handleOpenTaskInProject,
 	});
 	const dailyWorkProgressStatistics = useDailyWorkProgressStatistics();
+	const peerKanbanInstanceManagement = usePeerKanbanInstanceManagementPanel(projects);
 	useNotificationTaskFocus({ openTaskInProjectInPlace: handleOpenTaskInProject });
 
 	useEffect(() => {
@@ -2188,6 +2192,12 @@ export default function App(): ReactElement {
 							}
 							postDeployVerificationPendingCount={postDeployVerificationPendingCount}
 							onOpenPostDeployVerification={handleOpenPostDeployVerification}
+							peerInstanceStatusControl={
+								<TopBarPeerKanbanInstanceStatusControl
+									controller={peerKanbanInstanceManagement}
+									isMobile={isMobile}
+								/>
+							}
 							bugReportTriggerButton={
 								<BugReportTriggerButton
 									projects={projects}
@@ -2232,9 +2242,28 @@ export default function App(): ReactElement {
 									</span>
 								) : null}
 							</div>
-							<Button size="sm" variant="default" onClick={recheckProjectAvailability}>
-								立即重试
-							</Button>
+							<div className="flex shrink-0 items-center gap-1.5">
+								<Button
+									size="sm"
+									variant="default"
+									data-testid="peer-temporary-disconnect-open-management-button"
+									onClick={() => {
+										const peerId =
+											currentUnavailableProject.owningPeerKanbanInstance?.persistentKanbanInstanceId;
+										if (peerId) {
+											peerKanbanInstanceManagement.openPeerDetails(peerId, {
+												expandEndpoints: true,
+												highlightReason: "disconnected",
+											});
+										}
+									}}
+								>
+									管理连接与端点
+								</Button>
+								<Button size="sm" variant="default" onClick={recheckProjectAvailability}>
+									立即重试
+								</Button>
+							</div>
 						</div>
 					) : null}
 					<div className="relative flex flex-1 min-h-0 min-w-0 overflow-hidden">
@@ -2302,6 +2331,7 @@ export default function App(): ReactElement {
 											: null)
 									}
 									onRecheck={recheckProjectAvailability}
+									onOpenPeerKanbanInstanceManagement={peerKanbanInstanceManagement.openPeerDetails}
 								/>
 							) : (
 								<div className="flex flex-1 flex-col min-h-0 min-w-0">
@@ -2431,6 +2461,7 @@ export default function App(): ReactElement {
 									owningPeerKanbanInstance={currentProjectSummary?.owningPeerKanbanInstance ?? null}
 									isPeerInstanceTemporarilyDisconnected={isCurrentPeerProjectTemporarilyDisconnected}
 									onForceRecheckPeerConnection={recheckProjectAvailability}
+									onOpenPeerKanbanInstanceManagement={peerKanbanInstanceManagement.openPeerDetails}
 									isTaskChangesSidebarOpen={isTaskChangesSidebarOpen}
 									onCreateTaskConversationSession={async (input) =>
 										await createTaskConversationSession({
@@ -2517,7 +2548,9 @@ export default function App(): ReactElement {
 						refreshRuntimeProjectConfig();
 						refreshSettingsRuntimeProjectConfig();
 					}}
+					onOpenPeerKanbanInstanceManagement={() => peerKanbanInstanceManagement.openManagementDialog()}
 				/>
+				<PeerKanbanInstanceManagementDialog controller={peerKanbanInstanceManagement} />
 				<DebugDialog
 					open={isDebugDialogOpen}
 					onOpenChange={handleDebugDialogOpenChange}

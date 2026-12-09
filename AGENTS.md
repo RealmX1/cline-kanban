@@ -73,8 +73,8 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **Codex 原生配置和会话存储分开**：看板桥接用户原生配置，保持历史与 SQLite 隔离。旧 writer 只作兼容与证据保全，禁止按目录年龄清除。见 [profiles 退役](docs/codex-profile-retirement-and-storage-preservation.md)。
 - **facet 模型**：`turnOwner` / `liveness` / `userTurnKind` 三 facet 是写时主真相，legacy `state` 是纯派生投影。① 绝不手写 `state:` 进 summary patch（一切写入走终端与 ACP 的 `updateSummary` 漏斗）；② 每次 facet 写入必须是完整三元组（残缺的会在广播/持久化边界的 Zod superRefine 炸开）；③ 消费者经 `resolveSessionFacets` 读 facet，决策**绝不**读 `summary.state`。全文：`docs/session-facet-model.md`。
 - **模态待答判据**集中在 `session-activity.ts` 的 `MODAL_USER_DECISION_TURN_KINDS`：有意只收 question / plan_review / permission / needs_input，**绝不含 `review`**——review 是程序化投递的目标态，算进去 = 每次投递让位、永不落地。
-- **卡片历史时间与进程待命时间分开**：药丸只读 `lastAgentConversationUserHandoffObservation` / `lastEffectiveAgentConversationActivityObservation`；恢复进程不刷新历史交棒。`currentAgentProcessUserTurnIdleRetentionStarted` 只驱动本代回收，旧四字段仅兼容读，缺可信历史就隐藏。全文：`docs/agent-output-timestamps.md`。
-- **有效活动必须有会话归属与语义证据**：前置提交 hook、Enter、PTY 重绘不证明接受；原生用户记录或可关联协议处理事件确认后才推进接受边沿。各独立会话各记活动，卡片与默认排序只取当前主绑定；缓存继续用专用请求参考，Cursor 新内容仅作显式估计。全文同上。
+- **卡片历史时间与进程待命时间分开**：每条会话独立维护 `lastEffectiveAgentConversationActivityObservation` 与 `lastAgentConversationUserHandoffObservation`；恢复进程不刷新历史交棒。卡片默认仅常驻创建时间（`card.createdAt`）与跨会话综合推进时间，交棒时间保留底层消费者并在卡片 Tooltip 与 Sessions 面板展示；`currentAgentProcessUserTurnIdleRetentionStarted` 只驱动本代回收，旧四字段仅兼容读。全文：`docs/agent-output-timestamps.md`。
+- **有效活动必须有会话归属与语义证据**：前置提交 hook、Enter、PTY 重绘不证明接受；原生用户记录或可关联协议处理事件确认后才推进接受边沿。各独立会话各记活动不互写，任务级推进时间药丸、Viewing System 排序/时间窗、CLI 与 Spotlight 综合归属该卡的全部会话（`main` / `task_collaborator` / `by_the_way` / `former_main`）；Cache warm、Running 与自动流转仍按主会话独立判定，Cursor 新内容仅作显式估计。全文同上。
 - **Claude 的用户正文必须先还原粘贴包装**：≥2.1.330 的 bracketed paste 在转录与 UserPromptSubmit hook 里都包成 `pasted_content`，读取一律经 `claude-code-pasted-content-wrapper-unwrapping.ts`，且两侧同口径（id 是会话级的，不当身份）；Esc 中断不发任何 hook，只有转录中断标记可交还回合。见 `docs/post-mortems/claude-code-pasted-content-wrapper-and-interrupt-delivery-2026-11-28.md`。
 - **输入接受不能受工具历史预算阻塞**：Codex 用户消息单独记原生位置水位；历史补证只修正标记，不发布新输入或重开回合。持久扫描、按键候选和退出/Rewind 边界见 `docs/runbooks/prompt-submission-acceptance-reconciliation.md`。
 - **Codex 暂存与注入分开**：Ctrl+S／Cmd+S 只走本代原生编辑器桥接，写库失败须非零退出；确认原生清框/恢复后才解锁与回放。注入继续 `turn/start`，旧会话不得转发无效 Ctrl+S。协议与恢复见 `docs/codex-draft-stash-to-prompts.md`。
@@ -147,6 +147,7 @@ web-ui：
 | `test/README.md` | 测试执行形态、宿主并发闸门、并行拆档与 git 安全契约 |
 | `docs/mainline-test-train-and-resource-gated-testing.md` | 多任务测试资源并发闸门、Tier 1 `check:task`、并行拆档及 Phase 2 基线集中测试列车与 Monitor AI 契约 |
 | `docs/cli-environment.md` | CLI/hook 环境变量 |
+| `docs/remote-access-via-tailscale-serve.md` | 经 Tailscale Serve HTTPS 暴露远程访问、受信 Origin、跨重启/重部署保持、代理分流与 Remote-SSH 深链 |
 | `docs/durable-retention-of-diagnostics-and-task-incidents.md` | 状态、告警与报错的长期留存：stderr 镜像、journal 日分段与三档策略、外部日志轮转、任务告警档案、retention 报告与后续项 |
 | `docs/task-list-git-query-scope-caching-and-resource-verification.md` | 列表 Git 查询范围、身份与归属失效、失败恢复及资源对照 |
 | `docs/codex-conversation-storage-isolation.md` | Codex 独立存储、旧目录绑定、整族停写门禁、历史迁移与回退及 App Recents 待验边界 |
