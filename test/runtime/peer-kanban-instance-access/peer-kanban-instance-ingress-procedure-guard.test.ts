@@ -106,8 +106,15 @@ describe("对端入口的 procedure 守卫", () => {
 		"taskCardAction.transferNeverStartedBacklogTaskToProject",
 		"hooks.ingest",
 		"peerInstanceAccess.issueGrant",
+		"peerInstanceAccess.listIngressAccessLog",
+		"peerInstanceAccess.setGrantPermissionLevel",
 		"peerInstanceAccess.revokeGrant",
 		"peerInstanceAccess.pairWithOwningInstance",
+		"peerInstanceAccess.setPairedPeerDisplayName",
+		"peerInstanceAccess.updatePairedPeerEndpoints",
+		"peerInstanceAccess.recheckPairedPeer",
+		"peerInstanceAccess.removePairedPeer",
+		"peerInstanceAccess.rotateSelfSignedIngressTlsCertificate",
 		"peerInstanceAccess.updateLocalInstanceSettings",
 		"taskConversationHistoryCache.read",
 		"taskConversationHistoryCache.listForWorkspace",
@@ -270,5 +277,177 @@ describe("对端入口的请求鉴权", () => {
 				accessorDisplayName: "M2",
 			},
 		});
+	});
+});
+
+describe("本机高危跨实例管理操作的页面加载 Nonce 强校验（B5）", () => {
+	function localContext(options: {
+		hasBrowserRequestOriginHeaders?: boolean;
+		nonceStatus?: "verified" | "unknown" | "absent";
+		cliStatus?: "absent" | "present_valid" | "present_malformed";
+	}): RuntimeTrpcContext {
+		return {
+			requestedWorkspaceId: null,
+			workspaceScope: null,
+			peerKanbanInstanceAccessorPrincipal: null,
+			hasBrowserRequestOriginHeaders: options.hasBrowserRequestOriginHeaders ?? false,
+			kanbanRequestOriginActorEvidence: {
+				decodedCliActorClaimsRequestHeader:
+					options.cliStatus === "present_valid"
+						? {
+								cliActorClaimsRequestHeaderStatus: "present_valid",
+								decodedClaims: {
+									kanbanTaskId: "83e8f",
+									kanbanTaskWorkspaceId: "cline-kanban",
+									kanbanTaskConversationSessionId: "83e8f",
+								},
+							}
+						: options.cliStatus === "present_malformed"
+							? { cliActorClaimsRequestHeaderStatus: "present_malformed" }
+							: { cliActorClaimsRequestHeaderStatus: "absent" },
+				webUiPageLoadRequestOriginNonceVerificationStatus: options.nonceStatus ?? "absent",
+			},
+		} as unknown as RuntimeTrpcContext;
+	}
+
+	it("浏览器来源且缺少 Nonce 时，高危控制面写操作一律 FORBIDDEN 拒绝，且不改动持久状态", async () => {
+		const home = createTempDir("kanban-peer-nonce-guard-browser-absent-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const { grant } = await issuePeerKanbanInstanceAccessGrant({
+			accessorDisplayName: "M4-mini",
+			permissionLevel: "read",
+		});
+		const ctx = localContext({ hasBrowserRequestOriginHeaders: true, nonceStatus: "absent" });
+		expect(
+			await rejectionCodeOf(
+				callProcedure(ctx, "peerInstanceAccess.issueGrant", {
+					accessorDisplayName: "Other",
+					permissionLevel: "read",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(ctx, "peerInstanceAccess.setGrantPermissionLevel", {
+					grantId: grant.grantId,
+					permissionLevel: "act_as_user",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(callProcedure(ctx, "peerInstanceAccess.revokeGrant", { grantId: grant.grantId })),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(ctx, "peerInstanceAccess.updateLocalInstanceSettings", {
+					acceptsNewTasksFromPeerInstances: true,
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(callProcedure(ctx, "peerInstanceAccess.removePairedPeer", { instance: "nonexistent" })),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(callProcedure(ctx, "peerInstanceAccess.rotateSelfSignedIngressTlsCertificate")),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(ctx, "peerInstanceAccess.pairWithOwningInstance", {
+					ingressBaseUrl: "http://127.0.0.1:9999",
+					pairingCode: "invalid",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(ctx, "peerInstanceAccess.updatePairedPeerEndpoints", {
+					instance: "nonexistent",
+					endpointSelectionMode: "manual",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		home.cleanup();
+	});
+
+	it("显式传 requireVerifiedWebUiPageLoadNonce=true 但缺 Nonce 时同样 FORBIDDEN", async () => {
+		const home = createTempDir("kanban-peer-nonce-guard-explicit-flag-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const ctx = localContext({ hasBrowserRequestOriginHeaders: false, nonceStatus: "absent" });
+		expect(
+			await rejectionCodeOf(
+				callProcedure(ctx, "peerInstanceAccess.issueGrant", {
+					accessorDisplayName: "Other",
+					permissionLevel: "read",
+					requireVerifiedWebUiPageLoadNonce: true,
+				}),
+			),
+		).toBe("FORBIDDEN");
+		home.cleanup();
+	});
+
+	it("浏览器来源带过期/未知 Nonce 返回 PRECONDITION_FAILED 供客户端自动重取并重试", async () => {
+		const home = createTempDir("kanban-peer-nonce-guard-unknown-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const ctx = localContext({ hasBrowserRequestOriginHeaders: true, nonceStatus: "unknown" });
+		expect(
+			await rejectionCodeOf(
+				callProcedure(ctx, "peerInstanceAccess.updateLocalInstanceSettings", {
+					acceptsNewTasksFromPeerInstances: true,
+					requireVerifiedWebUiPageLoadNonce: true,
+				}),
+			),
+		).toBe("PRECONDITION_FAILED");
+		home.cleanup();
+	});
+
+	it("浏览器来源同时伪造 CLI 声明头时即使带 verified Nonce 也拒绝 FORBIDDEN", async () => {
+		const home = createTempDir("kanban-peer-nonce-guard-spoofed-cli-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const ctx = localContext({
+			hasBrowserRequestOriginHeaders: true,
+			nonceStatus: "verified",
+			cliStatus: "present_valid",
+		});
+		expect(
+			await rejectionCodeOf(
+				callProcedure(ctx, "peerInstanceAccess.issueGrant", {
+					accessorDisplayName: "Other",
+					permissionLevel: "read",
+					requireVerifiedWebUiPageLoadNonce: true,
+				}),
+			),
+		).toBe("FORBIDDEN");
+		home.cleanup();
+	});
+
+	it("浏览器来源带 verified Nonce 且无 CLI 头时放行；本机 CLI 无浏览器头且缺 Nonce 时继续兼容放行", async () => {
+		const home = createTempDir("kanban-peer-nonce-guard-allowed-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const cliCtx = localContext({ hasBrowserRequestOriginHeaders: false, nonceStatus: "absent" });
+		const issuedByCli = (await callProcedure(cliCtx, "peerInstanceAccess.issueGrant", {
+			accessorDisplayName: "CLI-Peer",
+			permissionLevel: "read",
+		})) as { grant: { grantId: string; permissionLevel: string } };
+		expect(issuedByCli.grant.permissionLevel).toBe("read");
+
+		const browserCtx = localContext({ hasBrowserRequestOriginHeaders: true, nonceStatus: "verified" });
+		const upgradedByBrowser = (await callProcedure(browserCtx, "peerInstanceAccess.setGrantPermissionLevel", {
+			grantId: issuedByCli.grant.grantId,
+			permissionLevel: "act_as_user",
+			requireVerifiedWebUiPageLoadNonce: true,
+		})) as { grant: { permissionLevel: string } };
+		expect(upgradedByBrowser.grant.permissionLevel).toBe("act_as_user");
+
+		const revokedByBrowser = (await callProcedure(browserCtx, "peerInstanceAccess.revokeGrant", {
+			grantId: issuedByCli.grant.grantId,
+			requireVerifiedWebUiPageLoadNonce: true,
+		})) as { grant: { revokedAtEpochMs: number | null } };
+		expect(revokedByBrowser.grant.revokedAtEpochMs).not.toBeNull();
+		home.cleanup();
 	});
 });

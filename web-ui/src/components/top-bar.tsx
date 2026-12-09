@@ -296,6 +296,7 @@ export function TopBar({
 	bugReportTriggerButton,
 	dailyWorkProgressSummaryControl,
 	notificationCenter,
+	peerInstanceStatusControl,
 	postDeployVerificationPendingCount,
 	onOpenPostDeployVerification,
 }: {
@@ -361,6 +362,8 @@ export function TopBar({
 	dailyWorkProgressSummaryControl?: React.ReactNode;
 	// 全局通知铃铛（跨 repo）：由 App.tsx 渲染 <NotificationCenter/> 后作为 slot 传入，始终可见。
 	notificationCenter?: React.ReactNode;
+	// 跨实例互联状态指示器 + 快捷状态 Popover（方案 B）：未展开前仅消费既有 projects 推流。
+	peerInstanceStatusControl?: React.ReactNode;
 	// null/undefined 表示尚未加载或没有部署记录；number（含 0）保留当前及历史部署的唯一入口。
 	postDeployVerificationPendingCount?: number | null;
 	onOpenPostDeployVerification?: () => void;
@@ -688,6 +691,7 @@ export function TopBar({
 
 					{/* 图标和计数共用常驻边界，当前或历史部署均可从此展开面板。 */}
 					<RuntimeSystemLoadAndRuntimeStatus isMobile={isMobile} />
+					{peerInstanceStatusControl}
 					{onOpenPostDeployVerification && postDeployVerificationPendingCount != null ? (
 						<Tooltip
 							side="bottom"

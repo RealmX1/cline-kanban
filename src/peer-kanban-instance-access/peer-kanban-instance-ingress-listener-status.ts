@@ -1,8 +1,13 @@
-import type { PeerKanbanInstanceIngressListenerSettings } from "../core/peer-kanban-instance-access-contract";
+import type {
+	PeerKanbanInstanceActiveIncomingConnectionsOverview,
+	PeerKanbanInstanceIngressListenerFailure,
+	PeerKanbanInstanceIngressListenerSettings,
+} from "../core/peer-kanban-instance-access-contract";
 
 // 本 runtime 进程实际在监听的对端入口。监听可能失败（端口被占、地址未就绪），所以「设置」与「实际」分开报告。
 let activeIngressListener: PeerKanbanInstanceIngressListenerSettings | null = null;
 let activeIngressTlsCertificateSha256Fingerprint: string | null = null;
+let lastIngressListenerFailure: PeerKanbanInstanceIngressListenerFailure | null = null;
 
 export function recordActivePeerKanbanInstanceIngressListener(
 	listener: PeerKanbanInstanceIngressListenerSettings | null,
@@ -10,6 +15,9 @@ export function recordActivePeerKanbanInstanceIngressListener(
 ): void {
 	activeIngressListener = listener;
 	activeIngressTlsCertificateSha256Fingerprint = listener ? tlsCertificateSha256Fingerprint : null;
+	if (listener !== null) {
+		lastIngressListenerFailure = null;
+	}
 }
 
 export function getActivePeerKanbanInstanceIngressListener(): PeerKanbanInstanceIngressListenerSettings | null {
@@ -18,6 +26,35 @@ export function getActivePeerKanbanInstanceIngressListener(): PeerKanbanInstance
 
 export function getActivePeerKanbanInstanceIngressTlsCertificateSha256Fingerprint(): string | null {
 	return activeIngressTlsCertificateSha256Fingerprint;
+}
+
+export function recordPeerKanbanInstanceIngressListenerFailure(
+	failure: PeerKanbanInstanceIngressListenerFailure | null,
+): void {
+	lastIngressListenerFailure = failure;
+}
+
+export function getLastPeerKanbanInstanceIngressListenerFailure(): PeerKanbanInstanceIngressListenerFailure | null {
+	return lastIngressListenerFailure;
+}
+
+const EMPTY_ACTIVE_INCOMING_CONNECTIONS: PeerKanbanInstanceActiveIncomingConnectionsOverview = {
+	stateStreamCount: 0,
+	terminalCount: 0,
+	materialStreamCount: 0,
+	byGrantId: {},
+};
+
+let readActiveIncomingConnections: (() => PeerKanbanInstanceActiveIncomingConnectionsOverview) | null = null;
+
+export function registerPeerKanbanInstanceActiveIncomingConnectionsReader(
+	reader: (() => PeerKanbanInstanceActiveIncomingConnectionsOverview) | null,
+): void {
+	readActiveIncomingConnections = reader;
+}
+
+export function getActivePeerKanbanInstanceIncomingConnections(): PeerKanbanInstanceActiveIncomingConnectionsOverview {
+	return readActiveIncomingConnections?.() ?? { ...EMPTY_ACTIVE_INCOMING_CONNECTIONS, byGrantId: {} };
 }
 
 // 本进程的入口监听由 runtime server 持有；这里只登记「让实际监听追上落盘设置」的回调，

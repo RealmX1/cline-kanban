@@ -111,6 +111,7 @@ import { recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking } f
 import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
 import {
+	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
@@ -2063,6 +2064,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
 			peerKanbanInstanceAccessorPrincipal,
+			hasBrowserRequestOriginHeaders: Boolean(
+				req.headers.origin || req.headers["sec-fetch-site"] || req.headers["sec-fetch-mode"],
+			),
 			// 来访实例的页面 nonce 与 CLI 声明头指向它自己的本地状态，在本机解析会误归到撞号的卡：一律不采信。
 			kanbanRequestOriginActorEvidence: peerKanbanInstanceAccessorPrincipal
 				? {
@@ -2744,6 +2748,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		await terminalWebSocketBridge.close();
 		registerPeerKanbanInstanceIngressListenerReconciliation(null);
 		registerPeerKanbanInstanceLiveConnectionGrantEnforcement(null);
+		registerPeerKanbanInstanceActiveIncomingConnectionsReader(null);
 		await peerKanbanInstanceIngressServerManager?.close();
 		peerKanbanInstanceIngressServerManager = null;
 		await activatedInterWorkUnitRelationLedgerLiveCapture.deactivate();
@@ -2793,6 +2798,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	);
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement(
 		peerKanbanInstanceIngressServerManager.disconnectLiveConnectionsNoLongerPermittedByTheirGrant,
+	);
+	registerPeerKanbanInstanceActiveIncomingConnectionsReader(
+		peerKanbanInstanceIngressServerManager.getActiveIncomingConnections,
 	);
 	// 对端入口是可选能力：它起不来（设置损坏、地址未就绪等）只意味着其他实例暂时访问不了本实例，
 	// 绝不能让本机看板的启动失败。
