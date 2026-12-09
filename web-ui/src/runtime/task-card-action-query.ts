@@ -64,6 +64,8 @@ import type {
 	RuntimeTaskCardActionReadTaskCardWithBoardColumnResponse,
 	RuntimeTaskCardActionRestoreFromDoneRequest,
 	RuntimeTaskCardActionRestoreFromDoneResponse,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipRequest,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipResponse,
 	RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 	RuntimeTaskCardActionSetTaskPinboardPinStateResponse,
 	RuntimeTaskCardActionStartAgentSessionRequest,
@@ -242,6 +244,13 @@ export async function setTaskPinboardPinStateOfTaskCardInWorkspace(
 	request: RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 ): Promise<RuntimeTaskCardActionSetTaskPinboardPinStateResponse> {
 	return await getRuntimeTrpcClient(workspaceId).taskCardAction.setTaskPinboardPinStateOfTaskCard.mutate(request);
+}
+
+export async function setTaskInitiativeMembershipOfTaskCardInWorkspace(
+	workspaceId: string,
+	request: RuntimeTaskCardActionSetTaskInitiativeMembershipRequest,
+): Promise<RuntimeTaskCardActionSetTaskInitiativeMembershipResponse> {
+	return await getRuntimeTrpcClient(workspaceId).taskCardAction.setTaskInitiativeMembershipOfTaskCard.mutate(request);
 }
 
 export function transferNeverStartedBacklogTaskToProjectInWorkspace(

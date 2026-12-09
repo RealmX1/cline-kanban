@@ -1,3 +1,5 @@
+import type { RuntimeBoardData, TaskPinboardPinRevisitWithinMs } from "./api-contract";
+
 /**
  * Task Pinboard（置顶板）的纯状态函数，前后端共用。所有项目的浏览器卡片动作统一经
  * `taskCardAction.setTaskPinboardPinStateOfTaskCard` 在 runtime 的 board 锁内对最新 board 改写。
@@ -20,6 +22,7 @@ export interface TaskPinboardPinnableTaskCard {
 	id: string;
 	pinnedToTaskPinboardAt?: number;
 	taskPinboardPinReason?: string;
+	taskPinboardPinRevisitWithinMs?: TaskPinboardPinRevisitWithinMs;
 }
 
 interface TaskPinboardPinnableBoard<TTaskCard extends TaskPinboardPinnableTaskCard> {
@@ -77,6 +80,17 @@ function withTaskPinboardPinReason<TTaskCard extends TaskPinboardPinnableTaskCar
 	return { ...card, taskPinboardPinReason: trimmedPinReason };
 }
 
+function withTaskPinboardPinRevisitWithinMs<TTaskCard extends TaskPinboardPinnableTaskCard>(
+	card: TTaskCard,
+	revisitWithinMs: TaskPinboardPinRevisitWithinMs | null,
+): TTaskCard {
+	if (revisitWithinMs === null) {
+		const { taskPinboardPinRevisitWithinMs: _dropped, ...withoutRevisit } = card;
+		return withoutRevisit as TTaskCard;
+	}
+	return { ...card, taskPinboardPinRevisitWithinMs: revisitWithinMs };
+}
+
 /**
  * 置顶一个任务。已置顶时**保留原有的 `pinnedToTaskPinboardAt`**（不重排到最前），只更新原因——
  * 「编辑原因」不该顺带改变置顶板里的位置。
@@ -87,17 +101,26 @@ export function pinTaskToTaskPinboard<
 >(
 	board: TBoard,
 	taskId: string,
-	options: { pinReason?: string | null; pinnedAt?: number } = {},
+	options: {
+		pinReason?: string | null;
+		pinnedAt?: number;
+		revisitWithinMs?: TaskPinboardPinRevisitWithinMs | null;
+	} = {},
 ): { board: TBoard; updated: boolean } {
 	const pinnedAt = options.pinnedAt ?? Date.now();
 	return mapPinnedTaskCard<TTaskCard, TBoard>(board, taskId, (card) => {
-		const nextCard = withTaskPinboardPinReason(
+		const nextCardWithReason = withTaskPinboardPinReason(
 			{ ...card, pinnedToTaskPinboardAt: card.pinnedToTaskPinboardAt ?? pinnedAt },
 			options.pinReason,
 		);
-		// 置顶时刻与原因都没变 ⇒ 原样返回，让调用方据 updated=false 跳过落盘。
+		const nextCard =
+			options.revisitWithinMs === undefined
+				? nextCardWithReason
+				: withTaskPinboardPinRevisitWithinMs(nextCardWithReason, options.revisitWithinMs);
+		// 置顶时刻、原因与 revisit 周期都没变 ⇒ 原样返回，让调用方据 updated=false 跳过落盘。
 		return nextCard.pinnedToTaskPinboardAt === card.pinnedToTaskPinboardAt &&
-			nextCard.taskPinboardPinReason === card.taskPinboardPinReason
+			nextCard.taskPinboardPinReason === card.taskPinboardPinReason &&
+			nextCard.taskPinboardPinRevisitWithinMs === card.taskPinboardPinRevisitWithinMs
 			? card
 			: nextCard;
 	});
@@ -109,12 +132,17 @@ export function unpinTaskFromTaskPinboard<
 	TBoard extends TaskPinboardPinnableBoard<TTaskCard>,
 >(board: TBoard, taskId: string): { board: TBoard; updated: boolean } {
 	return mapPinnedTaskCard<TTaskCard, TBoard>(board, taskId, (card) => {
-		if (!isPinnedToTaskPinboard(card) && card.taskPinboardPinReason === undefined) {
+		if (
+			!isPinnedToTaskPinboard(card) &&
+			card.taskPinboardPinReason === undefined &&
+			card.taskPinboardPinRevisitWithinMs === undefined
+		) {
 			return card;
 		}
 		const {
 			pinnedToTaskPinboardAt: _droppedPinnedAt,
 			taskPinboardPinReason: _droppedPinReason,
+			taskPinboardPinRevisitWithinMs: _droppedRevisitWithinMs,
 			...unpinnedCard
 		} = card;
 		return unpinnedCard as TTaskCard;
@@ -132,4 +160,61 @@ export function setTaskPinboardPinReason<
 		}
 		return withTaskPinboardPinReason(card, pinReason);
 	});
+}
+
+export interface TaskPinboardPinRevisitState {
+	lastAttentionAt: number;
+	revisitDueAt: number;
+	isDue: boolean;
+}
+
+export function resolveTaskPinboardPinRevisitState(
+	card: Pick<TaskPinboardPinnableTaskCard, "pinnedToTaskPinboardAt" | "taskPinboardPinRevisitWithinMs">,
+	lastOpenedByUserAt: number | null,
+	nowMs: number,
+): TaskPinboardPinRevisitState | null {
+	if (card.pinnedToTaskPinboardAt === undefined || card.taskPinboardPinRevisitWithinMs === undefined) return null;
+	const lastAttentionAt = Math.max(card.pinnedToTaskPinboardAt, lastOpenedByUserAt ?? 0);
+	const revisitDueAt = lastAttentionAt + card.taskPinboardPinRevisitWithinMs;
+	return { lastAttentionAt, revisitDueAt, isDue: nowMs >= revisitDueAt };
+}
+
+export function preservePersistedTaskPinboardRevisitAgainstIncomingBoardSnapshot(
+	persistedBoard: RuntimeBoardData,
+	incomingBoard: RuntimeBoardData,
+): RuntimeBoardData {
+	const persistedCards = new Map(
+		persistedBoard.columns.flatMap((column) => column.cards.map((card) => [card.id, card] as const)),
+	);
+	return {
+		...incomingBoard,
+		columns: incomingBoard.columns.map((column) => ({
+			...column,
+			cards: column.cards.map((card) => {
+				const persisted = persistedCards.get(card.id);
+				if (!persisted || persisted.createdAt !== card.createdAt) return card;
+				if (
+					persisted.pinnedToTaskPinboardAt === card.pinnedToTaskPinboardAt &&
+					persisted.taskPinboardPinReason === card.taskPinboardPinReason &&
+					persisted.taskPinboardPinRevisitWithinMs === card.taskPinboardPinRevisitWithinMs
+				)
+					return card;
+				if (persisted.pinnedToTaskPinboardAt === undefined) {
+					const {
+						pinnedToTaskPinboardAt: _pinnedAt,
+						taskPinboardPinReason: _pinReason,
+						taskPinboardPinRevisitWithinMs: _revisitWithinMs,
+						...withoutPin
+					} = card;
+					return withoutPin;
+				}
+				return {
+					...card,
+					pinnedToTaskPinboardAt: persisted.pinnedToTaskPinboardAt,
+					taskPinboardPinReason: persisted.taskPinboardPinReason,
+					taskPinboardPinRevisitWithinMs: persisted.taskPinboardPinRevisitWithinMs,
+				};
+			}),
+		})),
+	};
 }

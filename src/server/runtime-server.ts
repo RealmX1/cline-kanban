@@ -130,6 +130,7 @@ import {
 	validateSession,
 } from "../security/passcode-manager";
 import { observePendingUserDecisionAnswerDeliveryStateChanges } from "../state/agent-raised-pending-user-decision-store";
+import { initiativeStore } from "../state/initiative-store";
 import { observeManagedTaskPromptDeliveryChanges } from "../state/managed-task-prompt-delivery-coordinator";
 import { recordProgrammaticReviewExplicitUserStopObservations } from "../state/programmatic-review-explicit-user-stop-observations";
 import { readWorkspacePromptLibrarySnapshot } from "../state/prompt-library-store";
@@ -1822,6 +1823,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			workspaceApi,
 			broadcastRuntimeWorkspaceStateUpdated: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
 			broadcastRuntimeProjectsUpdated: deps.runtimeStateHub.broadcastRuntimeProjectsUpdated,
+			findInitiativeById: initiativeStore.readById,
 			findTaskSessionSummaryLiveInRuntimeProcessMemory: findRuntimeSessionSummary,
 			listTaskSessionSummariesLiveInRuntimeProcessMemory: listProjectRuntimeSessionSummaries,
 			taskCardActionPerTaskCommandSerializer,

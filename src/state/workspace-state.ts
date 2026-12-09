@@ -29,12 +29,14 @@ import {
 } from "../core/session-activity";
 import { getTaskColumnId, moveTaskToColumn } from "../core/task-board-mutations";
 import { preserveRuntimeOwnedTaskClosureState } from "../core/task-closure-protected-board-state";
+import { preservePersistedTaskInitiativeMembershipAgainstIncomingBoardSnapshot } from "../core/task-initiative-membership";
 import {
 	preserveRuntimeOwnedMainSessionBindings,
 	projectTaskConversationSessionsForMainSessionBinding,
 } from "../core/task-main-conversation-session-binding";
 import { preserveTaskNameVersionsAgainstIncomingBoardSnapshot } from "../core/task-name-version";
 import { preservePersistedTaskPeerInstanceOwnershipTransferAgainstIncomingBoardSnapshot } from "../core/task-peer-instance-ownership-transfer-board-snapshot-guard";
+import { preservePersistedTaskPinboardRevisitAgainstIncomingBoardSnapshot } from "../core/task-pinboard-pinning";
 import { preservePersistedTaskShelvingAgainstIncomingBoardSnapshot } from "../core/task-shelving-state";
 import { preservePersistedTaskStickerEntriesAgainstIncomingBoardSnapshot } from "../core/task-sticker-entry-mutation";
 import {
@@ -54,6 +56,7 @@ import {
 	readDuplicateProjectConsolidationStatus,
 	resolveConsolidatedWorkspaceId,
 } from "./duplicate-project-consolidation-status";
+import { initiativeStore } from "./initiative-store";
 import { createParsedPersistedJsonFileReadCache } from "./parsed-persisted-json-file-read-cache";
 
 import { getRuntimeHomePath } from "./runtime-home-path";
@@ -1418,9 +1421,15 @@ export async function saveWorkspaceState(
 		// 跨实例认领状态同理：被围栏的卡整张冻结，字段只由专用卡片动作写入。
 		const incomingBoardWithPersistedTaskShelvingState = preservePersistedTaskShelvingAgainstIncomingBoardSnapshot(
 			persistedBoard,
-			preservePersistedTaskPeerInstanceOwnershipTransferAgainstIncomingBoardSnapshot(
+			preservePersistedTaskInitiativeMembershipAgainstIncomingBoardSnapshot(
 				persistedBoard,
-				parsedPayload.board,
+				preservePersistedTaskPinboardRevisitAgainstIncomingBoardSnapshot(
+					persistedBoard,
+					preservePersistedTaskPeerInstanceOwnershipTransferAgainstIncomingBoardSnapshot(
+						persistedBoard,
+						parsedPayload.board,
+					),
+				),
 			),
 		);
 		const boardWithoutStartedTasksReenteringBacklog =
@@ -1429,6 +1438,7 @@ export async function saveWorkspaceState(
 				incomingBoardWithPersistedTaskShelvingState,
 				sessions,
 			);
+		await assertNewTaskInitiativeMembershipsAreAssignable(persistedBoard, boardWithoutStartedTasksReenteringBacklog);
 		// Post-Deploy Verification 门禁兜底：整板保存不能把受门禁、未结案的卡带进 Done（正常入口走 taskCardAction 的门禁）。
 		const postDeployVerificationDoneEntryGuarded =
 			await revertCardsNewlyEnteringDoneWithoutPostDeployVerificationClosure({
@@ -1475,6 +1485,32 @@ export async function saveWorkspaceState(
 
 		return toWorkspaceStateResponse(context, board, sessions, nextRevision);
 	});
+}
+
+async function assertNewTaskInitiativeMembershipsAreAssignable(
+	persistedBoard: RuntimeBoardData,
+	incomingBoard: RuntimeBoardData,
+): Promise<void> {
+	const persistedCards = new Map(
+		persistedBoard.columns.flatMap((column) => column.cards.map((card) => [card.id, card] as const)),
+	);
+	const initiativeIdsToValidate = new Set<string>();
+	for (const column of incomingBoard.columns) {
+		for (const card of column.cards) {
+			if (!card.taskInitiativeId) continue;
+			const persisted = persistedCards.get(card.id);
+			if (persisted?.createdAt === card.createdAt) continue;
+			initiativeIdsToValidate.add(card.taskInitiativeId);
+		}
+	}
+	if (initiativeIdsToValidate.size === 0) return;
+	const initiatives = await initiativeStore.list();
+	const byId = new Map(initiatives.map((initiative) => [initiative.initiativeId, initiative]));
+	for (const initiativeId of initiativeIdsToValidate) {
+		const initiative = byId.get(initiativeId);
+		if (!initiative) throw new Error(`不能分配不存在的 Initiative：${initiativeId}`);
+		if (initiative.archivedAt !== null) throw new Error(`不能分配已归档的 Initiative：${initiative.title}`);
+	}
 }
 
 export interface RuntimeWorkspaceAtomicMutationResult<T> {

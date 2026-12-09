@@ -27,6 +27,8 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 	onEditTask,
 	onRequestPinToTaskPinboard,
 	onUnpinFromTaskPinboard,
+	initiatives,
+	onSetTaskInitiative,
 	onSetTaskShelvingState,
 	onCancelAutomaticTaskAction,
 	moveToTrashLoadingById,
@@ -49,6 +51,8 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 	| "onEditTask"
 	| "onRequestPinToTaskPinboard"
 	| "onUnpinFromTaskPinboard"
+	| "initiatives"
+	| "onSetTaskInitiative"
 	| "onSetTaskShelvingState"
 	| "onCancelAutomaticTaskAction"
 	| "moveToTrashLoadingById"
@@ -73,6 +77,8 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 							onEditTask,
 							onRequestPinToTaskPinboard,
 							onUnpinFromTaskPinboard,
+							initiatives,
+							onSetTaskInitiative,
 							onSetTaskShelvingState,
 							onCancelAutomaticTaskAction,
 							moveToTrashLoadingById,
@@ -98,6 +104,8 @@ export function useCurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansio
 			onSaveTitle,
 			onStartTask,
 			onUnpinFromTaskPinboard,
+			initiatives,
+			onSetTaskInitiative,
 			onSetTaskShelvingState,
 			resolveTaskWorkspaceAbsoluteDirectoryPath,
 		],

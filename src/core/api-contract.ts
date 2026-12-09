@@ -520,6 +520,50 @@ export const runtimeBindTaskExternalWorkflowRunRequestSchema = z
 	})
 	.strict();
 
+export const TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES = [86_400_000, 259_200_000, 604_800_000] as const;
+export const taskPinboardPinRevisitWithinMsSchema = z.union([
+	z.literal(TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES[0]),
+	z.literal(TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES[1]),
+	z.literal(TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES[2]),
+]);
+export type TaskPinboardPinRevisitWithinMs = z.infer<typeof taskPinboardPinRevisitWithinMsSchema>;
+
+export const runtimeInitiativeSchema = z.object({
+	initiativeId: z.string().uuid(),
+	title: z.string().trim().min(1).max(120),
+	description: z.string().trim().max(4000).nullable(),
+	createdAt: z.number().finite(),
+	updatedAt: z.number().finite(),
+	archivedAt: z.number().finite().nullable(),
+});
+export type RuntimeInitiative = z.infer<typeof runtimeInitiativeSchema>;
+export const runtimeTaskInitiativeSummarySchema = z.object({
+	initiativeId: z.string().uuid(),
+	availability: z.enum(["available", "unavailable"]),
+	title: z.string().nullable(),
+	isArchived: z.boolean().nullable(),
+});
+export type RuntimeTaskInitiativeSummary = z.infer<typeof runtimeTaskInitiativeSummarySchema>;
+export const runtimeInitiativeListResponseSchema = z.object({ initiatives: z.array(runtimeInitiativeSchema) });
+export type RuntimeInitiativeListResponse = z.infer<typeof runtimeInitiativeListResponseSchema>;
+export const runtimeInitiativeCreateRequestSchema = z.object({
+	initiativeId: z.string().uuid().optional(),
+	title: z.string().trim().min(1).max(120),
+	description: z.string().trim().max(4000).nullable().optional(),
+});
+export type RuntimeInitiativeCreateRequest = z.infer<typeof runtimeInitiativeCreateRequestSchema>;
+export const runtimeInitiativeUpdateRequestSchema = z.object({
+	initiativeId: z.string().uuid(),
+	title: z.string().trim().min(1).max(120),
+	description: z.string().trim().max(4000).nullable(),
+});
+export type RuntimeInitiativeUpdateRequest = z.infer<typeof runtimeInitiativeUpdateRequestSchema>;
+export const runtimeInitiativeArchiveRequestSchema = z.object({
+	initiativeId: z.string().uuid(),
+	isArchived: z.boolean(),
+});
+export type RuntimeInitiativeArchiveRequest = z.infer<typeof runtimeInitiativeArchiveRequestSchema>;
+
 export const runtimeBoardCardSchema = z
 	.object({
 		backlogTaskCreationRepositoryBaseline: backlogTaskCreationRepositoryBaselineSchema.optional(),
@@ -571,6 +615,8 @@ export const runtimeBoardCardSchema = z
 		pinnedToTaskPinboardAt: z.number().optional(),
 		// 用户在置顶时填的一句「我为什么盯着它」，可留空（留空时字段不写）。
 		taskPinboardPinReason: z.string().optional(),
+		taskPinboardPinRevisitWithinMs: taskPinboardPinRevisitWithinMsSchema.optional(),
+		taskInitiativeId: z.string().uuid().optional(),
 		agentId: runtimeAgentIdSchema.optional(),
 		// omp 这张卡「下次启动该用哪条通道」。与 startInPlanMode / taskAgentPermissionMode 同为
 		// **建卡时固化**的快照：建卡那一刻把全局默认写死在卡上，之后改全局默认不追溯已有卡片。
@@ -2655,6 +2701,8 @@ export const runtimeCrossProjectTaskSwitcherEntrySchema = runtimeInProgressTaskD
 	// Task Pinboard 置顶态（字段存在即已置顶，同 board 卡片）。
 	pinnedToTaskPinboardAt: z.number().nullable(),
 	taskPinboardPinReason: z.string().nullable(),
+	taskPinboardPinRevisitWithinMs: taskPinboardPinRevisitWithinMsSchema.nullable().optional(),
+	taskInitiative: runtimeTaskInitiativeSummarySchema.nullable().optional(),
 	// Cache warm 倒计时的两个输入（见 estimateMainAgentConversationPromptCacheWarmthForTaskOutsideAgentTurn）：
 	// 主对话最后一次发请求的时刻，以及当前 agent 进程的启动时刻（summary.startedAt）——后者用来判定
 	// 「缓存只活在同一进程里」的 agent（Codex / Kimi）在恢复成新进程后旧缓存已失效。加性 optional。
@@ -2948,6 +2996,8 @@ export const runtimeStateStreamSnapshotMessageSchema = z.object({
 	type: z.literal("snapshot"),
 	currentProjectId: z.string().nullable(),
 	projects: z.array(runtimeProjectSummarySchema),
+	initiatives: z.array(runtimeInitiativeSchema).optional(),
+	initiativeSnapshotIsAuthoritative: z.boolean().optional(),
 	workspaceState: runtimeWorkspaceStateResponseSchema.nullable(),
 	workspaceMetadata: runtimeWorkspaceMetadataSchema.nullable(),
 	// 跨全部 workspace 聚合的通知 feed（铃铛/日志用），随首帧快照下发；空时为 []。
@@ -2973,6 +3023,8 @@ export const runtimeStateStreamProjectsMessageSchema = z.object({
 	type: z.literal("projects_updated"),
 	currentProjectId: z.string().nullable(),
 	projects: z.array(runtimeProjectSummarySchema),
+	initiatives: z.array(runtimeInitiativeSchema).optional(),
+	initiativeSnapshotIsAuthoritative: z.boolean().optional(),
 });
 export type RuntimeStateStreamProjectsMessage = z.infer<typeof runtimeStateStreamProjectsMessageSchema>;
 
@@ -3974,6 +4026,8 @@ export const runtimeStateEntityUpdateSchema = z.discriminatedUnion("type", [
 		type: z.literal("projects_patch"),
 		currentProjectId: z.string().nullable(),
 		projects: runtimeEntityCollectionPatchSchema(runtimeProjectBaseForStateSyncSchema),
+		initiatives: z.array(runtimeInitiativeSchema).optional(),
+		initiativeSnapshotIsAuthoritative: z.boolean().optional(),
 		projectDetails: z.array(
 			z.object({
 				projectId: z.string(),
@@ -4168,6 +4222,7 @@ export type RuntimeAllProjectsTaskSearchIndexResponse = z.infer<typeof runtimeAl
 export const runtimeRecordTaskOpenedByUserRequestSchema = z.object({
 	workspaceId: z.string().min(1),
 	taskId: z.string().min(1),
+	taskIncarnationCreatedAtEpochMs: z.number().int().nonnegative().optional(),
 });
 export type RuntimeRecordTaskOpenedByUserRequest = z.infer<typeof runtimeRecordTaskOpenedByUserRequestSchema>;
 export const runtimeRecordTaskOpenedByUserResponseSchema = z.object({
@@ -4259,6 +4314,7 @@ export const runtimeTaskCardActionSetTaskPinboardPinStateRequestSchema = z.discr
 		taskId: z.string().min(1),
 		expectedTaskIncarnationCreatedAtEpochMs: z.number().finite().optional(),
 		taskPinboardPinReason: z.string().nullable(),
+		taskPinboardPinRevisitWithinMs: taskPinboardPinRevisitWithinMsSchema.nullable().optional(),
 		boardMutationInitiator: webUiBoardMutationInitiatorSchema.optional(),
 	}),
 	z.object({
@@ -4278,6 +4334,23 @@ export const runtimeTaskCardActionSetTaskPinboardPinStateResponseSchema = z.obje
 });
 export type RuntimeTaskCardActionSetTaskPinboardPinStateResponse = z.infer<
 	typeof runtimeTaskCardActionSetTaskPinboardPinStateResponseSchema
+>;
+
+export const runtimeTaskCardActionSetTaskInitiativeMembershipRequestSchema = z.object({
+	taskId: z.string().min(1),
+	expectedTaskIncarnationCreatedAtEpochMs: z.number().finite(),
+	initiativeId: z.string().uuid().nullable(),
+	boardMutationInitiator: webUiBoardMutationInitiatorSchema.optional(),
+});
+export type RuntimeTaskCardActionSetTaskInitiativeMembershipRequest = z.infer<
+	typeof runtimeTaskCardActionSetTaskInitiativeMembershipRequestSchema
+>;
+export const runtimeTaskCardActionSetTaskInitiativeMembershipResponseSchema = z.object({
+	boardWasSaved: z.boolean(),
+	taskCardSnapshotAfterAction: runtimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummariesSchema,
+});
+export type RuntimeTaskCardActionSetTaskInitiativeMembershipResponse = z.infer<
+	typeof runtimeTaskCardActionSetTaskInitiativeMembershipResponseSchema
 >;
 
 export const runtimeProjectAddPreviewRequestSchema = z.object({ path: z.string().trim().min(1) });

@@ -456,6 +456,8 @@ function formatTaskRecordWithSessionSummary(
 		prompt: task.prompt,
 		column: columnId,
 		taskShelvingState: task.taskShelvingState ?? null,
+		taskInitiativeId: task.taskInitiativeId ?? null,
+		taskPinboardPinRevisitWithinMs: task.taskPinboardPinRevisitWithinMs ?? null,
 		taskClosureSummary: task.taskClosureSummary ?? null,
 		taskClosureOperationProgress: task.taskClosureOperationProgress ?? null,
 		closureOutcome: resolveTaskClosureOutcomeForBoardColumn(columnId, task.taskClosureSummary),

@@ -48,6 +48,7 @@ import {
 	permanentlyDeleteTaskCardsWithFullResourceCleanupThroughRuntime,
 	restoreTaskCardFromDoneIntoReviewResumingAgentSessionThroughRuntime,
 	setTaskCardShelvingStateThroughRuntime,
+	setTaskInitiativeMembershipOfTaskCardThroughRuntime,
 	setTaskPinboardPinStateOfTaskCardThroughRuntime,
 	startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime,
 	updateTaskCardFieldValuesThroughRuntime,
@@ -163,8 +164,13 @@ export interface UseBoardInteractionsResult {
 	handleRequestPinTaskToTaskPinboard: (taskId: string) => void;
 	handleRequestEditTaskPinboardPinReason: (taskId: string) => void;
 	handleCancelTaskPinboardPinReason: () => void;
-	handleConfirmTaskPinboardPinReason: (taskId: string, pinReason: string) => void;
+	handleConfirmTaskPinboardPinReason: (
+		taskId: string,
+		pinReason: string,
+		revisitWithinMs: BoardCard["taskPinboardPinRevisitWithinMs"] | null,
+	) => void;
 	handleUnpinTaskFromTaskPinboard: (taskId: string) => void;
+	handleSetTaskInitiative: (taskId: string, initiativeId: string | null) => void;
 	handleSetTaskShelvingState: (taskId: string, isShelved: boolean) => void;
 	taskPinboardPinReasonRequest: TaskPinboardPinReasonDialogRequest | null;
 	handleAddReviewComments: (taskId: string, text: string) => Promise<void>;
@@ -1436,6 +1442,8 @@ export function useBoardInteractions({
 				taskTitle: selection.card.title,
 				isEditingExistingPin,
 				initialPinReason: selection.card.taskPinboardPinReason ?? "",
+				initialRevisitWithinMs:
+					selection.card.taskPinboardPinRevisitWithinMs ?? (isEditingExistingPin ? null : 259_200_000),
 			});
 		},
 		[currentProjectId],
@@ -1480,14 +1488,35 @@ export function useBoardInteractions({
 	);
 
 	const handleConfirmTaskPinboardPinReason = useCallback(
-		(taskId: string, pinReason: string) => {
+		(taskId: string, pinReason: string, revisitWithinMs: BoardCard["taskPinboardPinRevisitWithinMs"] | null) => {
 			setTaskPinboardPinReasonRequest(null);
 			submitTaskPinboardPinChange(taskId, {
 				taskPinboardPinAction: "pin_task_card_or_update_pin_reason",
 				taskPinboardPinReason: pinReason,
+				taskPinboardPinRevisitWithinMs: revisitWithinMs,
 			});
 		},
 		[submitTaskPinboardPinChange],
+	);
+
+	const handleSetTaskInitiative = useCallback(
+		(taskId: string, initiativeId: string | null) => {
+			if (!currentProjectId) return;
+			const board = latestBoardInteractionStateRef.current.board;
+			const taskCard = findCardSelection(board, taskId)?.card;
+			if (!taskCard) return;
+			void setTaskInitiativeMembershipOfTaskCardThroughRuntime({
+				workspaceId: currentProjectId,
+				taskId,
+				initiativeId,
+				expectedTaskIncarnationCreatedAtEpochMs: taskCard?.createdAt,
+				currentProjectBoardForOptimisticOverlay: board,
+			}).then((result) => {
+				if (result.taskCardActionCommandExecutionOutcome === "command_failed")
+					notifyError(`Could not update task initiative: ${result.commandFailureMessage}`);
+			});
+		},
+		[currentProjectId],
 	);
 
 	const handleUnpinTaskFromTaskPinboard = useCallback(
@@ -1544,6 +1573,7 @@ export function useBoardInteractions({
 		handleCancelTaskPinboardPinReason,
 		handleConfirmTaskPinboardPinReason,
 		handleUnpinTaskFromTaskPinboard,
+		handleSetTaskInitiative,
 		handleSetTaskShelvingState,
 		taskPinboardPinReasonRequest,
 		handleAddReviewComments,

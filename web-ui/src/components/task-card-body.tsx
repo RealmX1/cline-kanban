@@ -84,6 +84,7 @@ import { summarizeQueuedTaskPromptDeliveryCountIndicator } from "@/runtime/queue
 import type {
 	PermanentlyDeletedTaskCardEntry,
 	RuntimeAgentId,
+	RuntimeInitiative,
 	RuntimeTaskConversationSessionActivityObservation,
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
@@ -164,6 +165,8 @@ export interface TaskCardBusinessProps {
 	// Task Pinboard（置顶板）：请求置顶（由上层弹原因对话框，确认后才真正写盘）与直接取消置顶。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
+	initiatives?: readonly RuntimeInitiative[];
+	onSetTaskInitiative?: (taskId: string, initiativeId: string | null) => void;
 	onSetTaskShelvingState?: (taskId: string, isShelved: boolean) => void;
 	isMoveToTrashLoading?: boolean;
 	isMoveToValidationLoading?: boolean;
@@ -292,6 +295,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 		onCancelAutomaticAction,
 		onRequestPinToTaskPinboard,
 		onUnpinFromTaskPinboard,
+		initiatives,
+		onSetTaskInitiative,
 		onSetTaskShelvingState,
 		isMoveToTrashLoading = false,
 		isMoveToValidationLoading = false,
@@ -594,6 +599,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 			activate: () => onRequestPinToTaskPinboard(card.id),
 		};
 	}, [card.id, isPinnedToTaskPinboard, onRequestPinToTaskPinboard, onUnpinFromTaskPinboard]);
+	const availableInitiatives = (initiatives ?? []).filter(
+		(initiative) => initiative.archivedAt === null || initiative.initiativeId === card.taskInitiativeId,
+	);
+	const currentInitiativeIsMissing = Boolean(
+		card.taskInitiativeId &&
+			!(initiatives ?? []).some((initiative) => initiative.initiativeId === card.taskInitiativeId),
+	);
 	const cancelAutomaticActionLabel =
 		!isTrashCard && card.autoReviewEnabled ? getTaskAutoReviewCancelButtonLabel(card.autoReviewMode) : null;
 	// 始终显示任务的 effective agent，按运行期同一套优先级解析：
@@ -1206,6 +1218,29 @@ export const TaskCardBody = memo(function TaskCardBody(
 								}}
 							/>
 						</Tooltip>
+					) : null}
+					{onSetTaskInitiative && (availableInitiatives.length > 0 || currentInitiativeIsMissing) ? (
+						<select
+							aria-label="Task initiative"
+							title="Assign task to initiative"
+							value={card.taskInitiativeId ?? ""}
+							onPointerDown={stopEvent}
+							onMouseDown={stopEvent}
+							onClick={stopEvent}
+							onChange={(event) => onSetTaskInitiative(card.id, event.currentTarget.value || null)}
+							className="h-7 max-w-24 cursor-pointer truncate rounded-md border-none bg-transparent text-[11px] text-text-secondary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent"
+						>
+							<option value="">No initiative</option>
+							{currentInitiativeIsMissing ? (
+								<option value={card.taskInitiativeId}>Unavailable initiative (current)</option>
+							) : null}
+							{availableInitiatives.map((initiative) => (
+								<option key={initiative.initiativeId} value={initiative.initiativeId}>
+									{initiative.title}
+									{initiative.archivedAt !== null ? " · Archived" : ""}
+								</option>
+							))}
+						</select>
 					) : null}
 					{taskPinboardToggle ? (
 						<Tooltip side="bottom" content={taskPinboardToggle.tooltip}>
