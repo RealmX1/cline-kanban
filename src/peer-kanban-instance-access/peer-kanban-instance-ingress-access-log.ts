@@ -93,7 +93,9 @@ export async function flushPeerKanbanInstanceIngressAccessLog(): Promise<void> {
 // 最近的记录，新的在前。坏行（被截断的最后一行、旧格式）跳过。
 export async function readRecentPeerKanbanInstanceIngressAccessLogEntries(options: {
 	limit: number;
+	grantId?: string;
 }): Promise<PeerKanbanInstanceIngressAccessLogEntry[]> {
+	if (options.limit <= 0) return [];
 	const directory = accessLogDirectoryPath();
 	let monthFiles: string[];
 	try {
@@ -103,7 +105,14 @@ export async function readRecentPeerKanbanInstanceIngressAccessLogEntries(option
 	}
 	const entries: PeerKanbanInstanceIngressAccessLogEntry[] = [];
 	for (const monthFile of monthFiles) {
-		const lines = (await readFile(join(directory, monthFile), "utf8")).split("\n").reverse();
+		let fileContent: string;
+		try {
+			fileContent = await readFile(join(directory, monthFile), "utf8");
+		} catch {
+			// 并发按月清理或单文件不可读时跳过该月，避免阻断整个来访日志查看。
+			continue;
+		}
+		const lines = fileContent.split("\n").reverse();
 		for (const line of lines) {
 			if (!line.trim()) continue;
 			let parsedJson: unknown;
@@ -114,9 +123,52 @@ export async function readRecentPeerKanbanInstanceIngressAccessLogEntries(option
 			}
 			const parsed = peerKanbanInstanceIngressAccessLogEntrySchema.safeParse(parsedJson);
 			if (!parsed.success) continue;
+			if (options.grantId && parsed.data.grantId !== options.grantId) continue;
 			entries.push(parsed.data);
 			if (entries.length >= options.limit) return entries;
 		}
 	}
 	return entries;
+}
+
+// 为已签发的各条 grant 独立查找最近一次来访时间戳（与底部日志表的筛选和 limit 截断解耦，所有目标 grant 都命中后立即早停）。
+export async function readLatestPeerKanbanInstanceIngressAccessEpochMsByGrantId(
+	grantIds: readonly string[],
+): Promise<Record<string, number>> {
+	const remaining = new Set(grantIds.filter((grantId) => grantId.length > 0));
+	if (remaining.size === 0) return {};
+	const directory = accessLogDirectoryPath();
+	let monthFiles: string[];
+	try {
+		monthFiles = (await readdir(directory)).filter(isMonthFileName).sort().reverse();
+	} catch {
+		return {};
+	}
+	const latestByGrantId: Record<string, number> = {};
+	for (const monthFile of monthFiles) {
+		let fileContent: string;
+		try {
+			fileContent = await readFile(join(directory, monthFile), "utf8");
+		} catch {
+			// 单个月度文件被并发轮转或权限不可读时跳过，绝不阻断授权列表加载与撤销。
+			continue;
+		}
+		const lines = fileContent.split("\n").reverse();
+		for (const line of lines) {
+			if (!line.trim()) continue;
+			let parsedJson: unknown;
+			try {
+				parsedJson = JSON.parse(line);
+			} catch {
+				continue;
+			}
+			const parsed = peerKanbanInstanceIngressAccessLogEntrySchema.safeParse(parsedJson);
+			if (!parsed.success) continue;
+			if (!remaining.has(parsed.data.grantId)) continue;
+			latestByGrantId[parsed.data.grantId] = parsed.data.recordedAtEpochMs;
+			remaining.delete(parsed.data.grantId);
+			if (remaining.size === 0) return latestByGrantId;
+		}
+	}
+	return latestByGrantId;
 }

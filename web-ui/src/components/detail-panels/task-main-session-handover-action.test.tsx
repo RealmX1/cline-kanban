@@ -5,10 +5,17 @@ import type { RuntimeTaskSessionSummary, TaskMainSessionHandoverPrepareResponse 
 import type { BoardCard } from "@/types";
 import { TaskMainSessionHandoverAction } from "./task-main-session-handover-action";
 
-const requests = vi.hoisted(() => ({ prepare: vi.fn(), request: vi.fn(), cancel: vi.fn(), retry: vi.fn() }));
+const requests = vi.hoisted(() => ({
+	prepare: vi.fn(),
+	request: vi.fn(),
+	status: vi.fn(),
+	cancel: vi.fn(),
+	retry: vi.fn(),
+}));
 vi.mock("@/runtime/task-main-session-handover-query", () => ({
 	prepareTaskMainSessionHandover: requests.prepare,
 	requestTaskMainSessionHandover: requests.request,
+	getTaskMainSessionHandoverStatus: requests.status,
 	cancelTaskMainSessionHandover: requests.cancel,
 	retryTaskMainSessionHandover: requests.retry,
 }));
@@ -70,6 +77,7 @@ describe("主会话交接入口", () => {
 		actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
 		requests.prepare.mockReset().mockResolvedValue(preview);
 		requests.request.mockReset().mockResolvedValue({ record: null });
+		requests.status.mockReset().mockResolvedValue({ record: null });
 		container = document.createElement("div");
 		document.body.appendChild(container);
 		root = createRoot(container);
@@ -606,5 +614,259 @@ describe("主会话交接入口", () => {
 				excludedPlanReferencePaths: ["/project/.plan/only.md"],
 			},
 		});
+	});
+
+	it("交接受理后自动收起并轮询状态直至接任完成才关闭；失败时自动展开报错", async () => {
+		vi.useFakeTimers();
+		try {
+			const baseRecord = {
+				handoverId: "handover-1",
+				status: "waiting_for_sessions_to_stop" as const,
+				sourceTaskConversationSessionId: "task-1",
+				targetTaskConversationSessionId: "codex-new",
+				destination: { kind: "new_codex_session" as const },
+				busySessionHandoverStrategy: "wait_until_ready" as const,
+				reportDeliveryAttempt: 1,
+				errorMessage: null,
+				updatedAt: 1,
+			};
+			requests.request.mockResolvedValueOnce({ record: baseRecord });
+			requests.status
+				.mockResolvedValueOnce({ record: { ...baseRecord, status: "report_delivery_pending" } })
+				.mockResolvedValueOnce({ record: { ...baseRecord, status: "awaiting_user_message" } });
+
+			await click("交接主会话");
+			await click("确认交接");
+
+			const dialog = () => document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			expect(dialog()).not.toBeNull();
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("true");
+			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
+				"等待相关会话停下",
+			);
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+			expect(dialog()).not.toBeNull();
+			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
+				"新主会话正在接任",
+			);
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+			expect(dialog()).toBeNull();
+
+			// 失败时自动展开并展示错误。
+			requests.request.mockResolvedValueOnce({ record: { ...baseRecord, handoverId: "handover-2" } });
+			requests.status.mockResolvedValueOnce({
+				record: {
+					...baseRecord,
+					handoverId: "handover-2",
+					status: "failed",
+					errorMessage: "目标会话启动超时",
+				},
+			});
+			await click("交接主会话");
+			await click("确认交接");
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("true");
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("false");
+			expect(
+				document.body
+					.querySelector('[data-floating-form-submission-bar=""]')
+					?.getAttribute("data-submission-status"),
+			).toBe("failed");
+			expect(document.body.textContent).toContain("目标会话启动超时");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("交接已被后端受理等待停下期间允许用户手动关闭浮窗", async () => {
+		vi.useFakeTimers();
+		try {
+			requests.request.mockResolvedValueOnce({
+				record: {
+					handoverId: "handover-manual-close",
+					status: "waiting_for_sessions_to_stop",
+					sourceTaskConversationSessionId: "task-1",
+					targetTaskConversationSessionId: "codex-new",
+					destination: { kind: "new_codex_session" },
+					busySessionHandoverStrategy: "wait_until_ready",
+					reportDeliveryAttempt: 1,
+					errorMessage: null,
+					updatedAt: 1,
+				},
+			});
+			await click("交接主会话");
+			await click("确认交接");
+			const closeButton = document.body.querySelector<HTMLButtonElement>('button[aria-label="关闭交接主会话"]');
+			expect(closeButton).not.toBeNull();
+			await act(async () => {
+				closeButton?.click();
+			});
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("交接确认进入 failed 后自动轮换 requestId 以便再次提交；网络错误重试则保留同一 requestId", async () => {
+		vi.useFakeTimers();
+		try {
+			await click("交接主会话");
+
+			// 1. 网络传输失败：不轮换 requestId，再次提交沿用原幂等键。
+			requests.request.mockRejectedValueOnce(new Error("网络瞬断"));
+			await click("确认交接");
+			const firstRequestId = requests.request.mock.calls[0]?.[1]?.requestId as string;
+			expect(firstRequestId).toBeTruthy();
+
+			// 2. 服务端返回终态 failed：自动展开报错并轮换 requestId，第三次提交使用新 requestId。
+			requests.request.mockResolvedValueOnce({
+				record: {
+					handoverId: firstRequestId,
+					status: "failed",
+					sourceTaskConversationSessionId: "task-1",
+					targetTaskConversationSessionId: "codex-new",
+					destination: { kind: "new_codex_session" },
+					busySessionHandoverStrategy: "wait_until_ready",
+					reportDeliveryAttempt: 1,
+					errorMessage: "目标启动失败",
+					updatedAt: 2,
+				},
+			});
+			await click("确认交接");
+			expect(requests.request.mock.calls[1]?.[1]?.requestId).toBe(firstRequestId);
+			expect(document.body.textContent).toContain("目标启动失败");
+
+			requests.request.mockResolvedValueOnce({
+				record: {
+					handoverId: "next-ok",
+					status: "completed",
+					sourceTaskConversationSessionId: "task-1",
+					targetTaskConversationSessionId: "codex-new",
+					destination: { kind: "new_codex_session" },
+					busySessionHandoverStrategy: "wait_until_ready",
+					reportDeliveryAttempt: 1,
+					errorMessage: null,
+					updatedAt: 3,
+				},
+			});
+			await click("确认交接");
+			const thirdRequestId = requests.request.mock.calls[2]?.[1]?.requestId as string;
+			expect(thirdRequestId).toBeTruthy();
+			expect(thirdRequestId).not.toBe(firstRequestId);
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("请求在途时实时推送带同一 handoverId 的 taskCard 不得中止轮询或过早关窗", async () => {
+		vi.useFakeTimers();
+		try {
+			let resolveRequest!: (value: { record: Record<string, unknown> }) => void;
+			requests.request.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						resolveRequest = resolve;
+					}),
+			);
+			await click("交接主会话");
+			await act(async () => {
+				button("确认交接").click();
+			});
+			const submittedRequestId = requests.request.mock.calls[0]?.[1]?.requestId as string;
+			expect(submittedRequestId).toBeTruthy();
+
+			const inFlightRecord = {
+				handoverId: submittedRequestId,
+				status: "waiting_for_sessions_to_stop" as const,
+				sourceTaskConversationSessionId: "task-1",
+				targetTaskConversationSessionId: "codex-new",
+				destination: { kind: "new_codex_session" as const },
+				busySessionHandoverStrategy: "wait_until_ready" as const,
+				createdAt: 1,
+				userContextNotes: "",
+				additionalPlanReferencePaths: [],
+				materialDirectoryPath: "/tmp/handover-material",
+				reportDeliveryAttempt: 1,
+				reportDeliveryStartedAt: null,
+				errorMessage: null,
+				updatedAt: 2,
+			};
+
+			// WebSocket 抢在 HTTP 响应前推送了新 handoverId。
+			await act(async () => {
+				root.render(
+					<TaskMainSessionHandoverAction
+						workspaceId="workspace"
+						taskCard={{ ...card, taskMainSessionHandover: inFlightRecord }}
+						mainSessionSummary={source}
+					/>,
+				);
+			});
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).not.toBeNull();
+
+			requests.status.mockResolvedValueOnce({
+				record: { ...inFlightRecord, status: "awaiting_user_message" },
+			});
+			await act(async () => {
+				resolveRequest({ record: inFlightRecord });
+			});
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).not.toBeNull();
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+			expect(requests.status).toHaveBeenCalledTimes(1);
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("轮询返回空记录或不同 handoverId 时标红展开，而不是误判原交接完成", async () => {
+		vi.useFakeTimers();
+		try {
+			const baseRecord = {
+				handoverId: "handover-original",
+				status: "waiting_for_sessions_to_stop" as const,
+				sourceTaskConversationSessionId: "task-1",
+				targetTaskConversationSessionId: "codex-new",
+				destination: { kind: "new_codex_session" as const },
+				busySessionHandoverStrategy: "wait_until_ready" as const,
+				reportDeliveryAttempt: 1,
+				errorMessage: null,
+				updatedAt: 1,
+			};
+			requests.request.mockResolvedValueOnce({ record: baseRecord });
+			requests.status.mockResolvedValueOnce({
+				record: { ...baseRecord, handoverId: "handover-replaced-by-someone-else" },
+			});
+
+			await click("交接主会话");
+			await click("确认交接");
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+
+			const dialog = document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			expect(dialog).not.toBeNull();
+			expect(dialog?.getAttribute("data-collapsed")).toBe("false");
+			expect(
+				document.body
+					.querySelector('[data-floating-form-submission-bar=""]')
+					?.getAttribute("data-submission-status"),
+			).toBe("failed");
+			expect(document.body.textContent).toContain("已被其他操作替换或移除");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

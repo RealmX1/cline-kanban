@@ -353,4 +353,29 @@ describe("TopBar script shortcut onboarding", () => {
 			findButtonByText(container, "Notifications"),
 		);
 	});
+
+	it("renders DeletedTaskHistoryIcon instead of Trash2 on the deleted task history top-bar button", async () => {
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<TopBar
+						openTargetOptions={[]}
+						selectedOpenTargetId="vscode"
+						onSelectOpenTarget={() => {}}
+						onOpenWorkspace={() => {}}
+						canOpenWorkspace={false}
+						isOpeningWorkspace={false}
+						onOpenPermanentlyDeletedTaskHistory={() => {}}
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		const entry = container.querySelector<HTMLButtonElement>(
+			'[data-verification-anchor="permanently-deleted-task-history-top-bar-entry"]',
+		);
+		expect(entry).toBeInstanceOf(HTMLButtonElement);
+		expect(entry?.querySelector("svg")).not.toBeNull();
+		expect(entry?.querySelector("svg.lucide-trash-2")).toBeNull();
+	});
 });

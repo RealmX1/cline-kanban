@@ -330,7 +330,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 									</span>
 								)}
 							{entry.ownedBackgroundWorkWaitingStatus && (
-								<span className="text-status-orange">
+								<span className="text-status-purple">
 									{
 										{
 											background_execution_running: "后台执行中",

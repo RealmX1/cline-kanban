@@ -318,7 +318,7 @@ describe("TaskCardBody 卡体行为", () => {
 		expect(trashButton?.querySelector("svg.animate-spin")).toBeTruthy();
 	});
 
-	it("uses an archive icon for moving review cards to done", async () => {
+	it("uses a check-check icon for moving review cards to done rather than archive or trash", async () => {
 		await act(async () => {
 			root.render(
 				<TooltipProvider>
@@ -331,8 +331,57 @@ describe("TaskCardBody 卡体行为", () => {
 			container,
 			'button[aria-label="结案任务"]',
 		);
-		expect(doneButton?.querySelector("svg.lucide-archive")).toBeTruthy();
+		expect(doneButton?.querySelector("svg.lucide-check-check")).toBeTruthy();
+		expect(doneButton?.querySelector("svg.lucide-archive")).toBeFalsy();
 		expect(doneButton?.querySelector("svg.lucide-trash-2")).toBeFalsy();
+	});
+
+	it("uses folder-open instead of house for inplace workspace mode to avoid colliding with local instance icon", async () => {
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<TaskCardBody
+						renderRole={CARD_ROLE}
+						card={createCard({ worktreeMode: "inplace" })}
+						columnId="trash"
+						workspacePath="/tmp/repo"
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		const modeBadge = container.querySelector('[data-task-workspace-mode-icon="inplace"]');
+		expect(modeBadge?.querySelector("svg.lucide-folder-open")).toBeTruthy();
+		expect(modeBadge?.querySelector("svg.lucide-house")).toBeFalsy();
+	});
+
+	it("uses distinct waiting icons for parked background work (Hourglass) and input-box contention (CirclePause)", async () => {
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<TaskCardBody
+						renderRole={CARD_ROLE}
+						card={createCard()}
+						columnId="in_progress"
+						sessionSummary={createSummary("running", {
+							awaitingDispatchedBackgroundWork: {
+								label: "CI build",
+								sinceMs: Date.now(),
+							},
+							terminalDeliveryContention: {
+								pendingProgrammaticDeliveryCount: 1,
+								inputBoxHasUncommittedText: true,
+								waitingForHumanBecauseAutomaticPreemptionIsUnavailable: true,
+							},
+						})}
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		expect(container.querySelectorAll("svg.lucide-hourglass")).toHaveLength(1);
+		expect(container.querySelectorAll("svg.lucide-circle-pause")).toHaveLength(1);
+		expect(container.querySelectorAll("svg.lucide-timer")).toHaveLength(0);
 	});
 
 	// 双轴重构 Stage 3「computing 脉动」（distinction ①）：agent 回合且最近 5s 内仍在产出 → 状态点按共享细时钟

@@ -7,6 +7,7 @@ import {
 } from "@runtime-contract";
 import { ArrowRightLeft } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { Button } from "@/components/ui/button";
@@ -47,6 +48,25 @@ const handoverStatusLabels = {
 	completed: "主会话交接已完成。",
 };
 
+const HANDOVER_STATUS_POLL_INTERVAL_MS = 1000;
+
+function abortableHandoverDelay(ms: number, signal: AbortSignal): Promise<boolean> {
+	if (signal.aborted) {
+		return Promise.resolve(false);
+	}
+	return new Promise<boolean>((resolve) => {
+		const onAbort = () => {
+			window.clearTimeout(timer);
+			resolve(false);
+		};
+		const timer = window.setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolve(true);
+		}, ms);
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
 export function TaskMainSessionHandoverAction({
 	hostedFormClose,
 	workspaceId,
@@ -82,12 +102,17 @@ export function TaskMainSessionHandoverAction({
 	const [isPreparingNoteImages, setIsPreparingNoteImages] = useState(false);
 	const [planPaths, setPlanPaths] = useState("");
 	const [busy, setBusy] = useState(false);
+	const [handoverAccepted, setHandoverAccepted] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [showWaitChoice, setShowWaitChoice] = useState(false);
+	const submissionProgress = useFloatingFormSubmissionProgress();
+	const clearSubmissionProgress = submissionProgress.clear;
 	const requestId = useRef(createRandomUuidV4WithInsecureContextFallback());
 	const boundTaskIncarnationCreatedAtEpochMs = useRef(taskCard.createdAt);
 	const requestEpoch = useRef(0);
 	const submitRequestInFlightEpoch = useRef<number | null>(null);
+	const activeSubmittedHandoverIdRef = useRef<string | null>(null);
+	const handoverPollAbortControllerRef = useRef<AbortController | null>(null);
 	const record = taskCard.taskMainSessionHandover;
 	const [recoveryAvailability, setRecoveryAvailability] =
 		useState<TaskMainSessionHandoverStatusResponse["recoveryAvailability"]>();
@@ -96,16 +121,33 @@ export function TaskMainSessionHandoverAction({
 	const recoveryRequestInFlightEpoch = useRef<number | null>(null);
 	const [recoveryStatusRequestSequence, setRecoveryStatusRequestSequence] = useState(0);
 	useEffect(() => {
+		return () => {
+			handoverPollAbortControllerRef.current?.abort();
+			handoverPollAbortControllerRef.current = null;
+		};
+	}, []);
+	useEffect(() => {
+		if (
+			activeSubmittedHandoverIdRef.current !== null &&
+			record?.handoverId === activeSubmittedHandoverIdRef.current
+		) {
+			return;
+		}
 		// 新交接或新投递轮次不复用旧恢复凭据，也不接收旧轮次的异步结果。
+		handoverPollAbortControllerRef.current?.abort();
+		handoverPollAbortControllerRef.current = null;
+		activeSubmittedHandoverIdRef.current = null;
 		requestEpoch.current += 1;
 		setOpen(false);
 		setPreview(null);
 		setError(null);
 		setBusy(false);
+		setHandoverAccepted(false);
+		clearSubmissionProgress();
 		setRecoveryAvailability(undefined);
 		setRecoveryConfirmationOpen(false);
 		recoveryRequestId.current = null;
-	}, [workspaceId, taskCard.id, record?.handoverId, record?.reportDeliveryAttempt]);
+	}, [workspaceId, taskCard.id, record?.handoverId, record?.reportDeliveryAttempt, clearSubmissionProgress]);
 	useEffect(() => {
 		setRecoveryAvailability(undefined);
 		if (record?.status !== "failed") {
@@ -230,10 +272,15 @@ export function TaskMainSessionHandoverAction({
 		: [];
 	const targetIsBusy = selectedBlockingSessions.length > 0;
 	async function openPreview() {
+		handoverPollAbortControllerRef.current?.abort();
+		handoverPollAbortControllerRef.current = null;
+		activeSubmittedHandoverIdRef.current = null;
 		boundTaskIncarnationCreatedAtEpochMs.current = taskCard.createdAt;
 		const epoch = ++requestEpoch.current;
 		setOpen(true);
 		setBusy(true);
+		setHandoverAccepted(false);
+		clearSubmissionProgress();
 		setError(null);
 		setPreview(null);
 		setTarget("new_codex_session");
@@ -291,10 +338,64 @@ export function TaskMainSessionHandoverAction({
 			return;
 		}
 		setBusy(true);
+		setHandoverAccepted(false);
 		submitRequestInFlightEpoch.current = epoch;
+		// 后端直接把 requestId 存为 handoverId；在发请求前先登记，避免 WebSocket 先于 HTTP 响应推送新记录时误触发重置。
+		activeSubmittedHandoverIdRef.current = requestId.current;
 		setError(null);
+		handoverPollAbortControllerRef.current?.abort();
+		const pollAbortController = new AbortController();
+		handoverPollAbortControllerRef.current = pollAbortController;
+		submissionProgress.begin({
+			currentStageLabel: "正在提交主会话交接请求…",
+			stages: [
+				{ id: "submit_request", label: "提交交接请求" },
+				{ id: "waiting_for_sessions_to_stop", label: "等待阻塞会话停下" },
+				{
+					id: "report_delivery_pending",
+					label: isCleanSwitchWithoutPrompt ? "切换主会话" : "切换主会话并投递交接材料",
+				},
+			],
+			activeStageId: "submit_request",
+			detailSummary: `任务：${taskCard.title} (${taskCard.id})`,
+			diagnostics: {
+				workspaceId,
+				taskId: taskCard.id,
+				target,
+				targetAgentId: effectiveTargetAgentId,
+				busySessionHandoverStrategy,
+			},
+		});
+		const syncHandoverRecordStage = (latestRecord: NonNullable<TaskMainSessionHandoverStatusResponse["record"]>) => {
+			if (latestRecord.status === "waiting_for_sessions_to_stop") {
+				submissionProgress.advanceStage("waiting_for_sessions_to_stop", {
+					currentStageLabel:
+						latestRecord.busySessionHandoverStrategy === "interrupt_blocking_sessions"
+							? "正在中断阻塞会话，确认退出后自动交接…"
+							: "正在等待相关会话停下，随后自动交接…",
+					detail: latestRecord.errorMessage,
+					diagnostics: {
+						handoverId: latestRecord.handoverId,
+						status: latestRecord.status,
+						busySessionHandoverStrategy: latestRecord.busySessionHandoverStrategy,
+					},
+				});
+				return;
+			}
+			if (latestRecord.status === "report_delivery_pending") {
+				submissionProgress.advanceStage("report_delivery_pending", {
+					currentStageLabel: isCleanSwitchWithoutPrompt ? "正在切换主会话…" : "新主会话正在接任并读取交接材料…",
+					detail: latestRecord.errorMessage,
+					diagnostics: {
+						handoverId: latestRecord.handoverId,
+						status: latestRecord.status,
+						targetSessionId: latestRecord.targetTaskConversationSessionId,
+					},
+				});
+			}
+		};
 		try {
-			await requestTaskMainSessionHandover(workspaceId, {
+			const response = await requestTaskMainSessionHandover(workspaceId, {
 				taskId: taskCard.id,
 				expectedTaskIncarnationCreatedAtEpochMs: boundTaskIncarnationCreatedAtEpochMs.current,
 				expectedMainTaskConversationSessionId: preview.mainTaskConversationSessionId,
@@ -343,12 +444,91 @@ export function TaskMainSessionHandoverAction({
 								: [],
 						}),
 			});
-			if (requestEpoch.current === epoch) setOpen(false);
+			if (requestEpoch.current !== epoch || pollAbortController.signal.aborted) return;
+			const initialRecord = response?.record ?? null;
+			if (
+				!initialRecord ||
+				initialRecord.status === "completed" ||
+				initialRecord.status === "awaiting_user_message"
+			) {
+				submissionProgress.complete({ currentStageLabel: "主会话交接已完成" });
+				clearSubmissionProgress();
+				setOpen(false);
+				return;
+			}
+			if (initialRecord.status === "failed" || initialRecord.status === "cancelled") {
+				requestId.current = createRandomUuidV4WithInsecureContextFallback();
+				const suffix =
+					initialRecord.status === "failed" && initialRecord.reportDeliveryAttempt > 0
+						? "（若主会话已切换，请在 Sessions 面板重试或重新打开交接预览。）"
+						: "";
+				throw new Error(`${initialRecord.errorMessage ?? handoverStatusLabels[initialRecord.status]}${suffix}`);
+			}
+			activeSubmittedHandoverIdRef.current = initialRecord.handoverId;
+			setHandoverAccepted(true);
+			syncHandoverRecordStage(initialRecord);
+			let consecutivePollErrors = 0;
+			while (!pollAbortController.signal.aborted && requestEpoch.current === epoch) {
+				const waited = await abortableHandoverDelay(HANDOVER_STATUS_POLL_INTERVAL_MS, pollAbortController.signal);
+				if (!waited || requestEpoch.current !== epoch) return;
+				let statusResponse: TaskMainSessionHandoverStatusResponse;
+				try {
+					statusResponse = await getTaskMainSessionHandoverStatus(workspaceId, taskCard.id);
+					consecutivePollErrors = 0;
+				} catch (pollError) {
+					consecutivePollErrors += 1;
+					if (consecutivePollErrors >= 3) {
+						throw pollError;
+					}
+					continue;
+				}
+				if (pollAbortController.signal.aborted || requestEpoch.current !== epoch) return;
+				const latestRecord = statusResponse?.record ?? null;
+				if (!latestRecord || latestRecord.handoverId !== initialRecord.handoverId) {
+					requestId.current = createRandomUuidV4WithInsecureContextFallback();
+					throw new Error("当前交接记录已被其他操作替换或移除，请在 Sessions 面板核对最新状态。");
+				}
+				if (latestRecord.status === "completed" || latestRecord.status === "awaiting_user_message") {
+					submissionProgress.complete({
+						currentStageLabel:
+							latestRecord.status === "awaiting_user_message" ? "新主会话已接任" : "主会话交接已完成",
+					});
+					clearSubmissionProgress();
+					setOpen(false);
+					return;
+				}
+				if (latestRecord.status === "failed" || latestRecord.status === "cancelled") {
+					requestId.current = createRandomUuidV4WithInsecureContextFallback();
+					const suffix =
+						latestRecord.status === "failed" && latestRecord.reportDeliveryAttempt > 0
+							? "（若主会话已切换，请在 Sessions 面板重试或重新打开交接预览。）"
+							: "";
+					throw new Error(`${latestRecord.errorMessage ?? handoverStatusLabels[latestRecord.status]}${suffix}`);
+				}
+				syncHandoverRecordStage(latestRecord);
+			}
 		} catch (cause) {
-			if (requestEpoch.current === epoch) setError(cause instanceof Error ? cause.message : String(cause));
+			if (requestEpoch.current === epoch && !pollAbortController.signal.aborted) {
+				const message = cause instanceof Error ? cause.message : String(cause);
+				setError(message);
+				submissionProgress.fail(message, {
+					diagnostics: {
+						workspaceId,
+						taskId: taskCard.id,
+						handoverId: activeSubmittedHandoverIdRef.current,
+					},
+				});
+			}
 		} finally {
+			if (handoverPollAbortControllerRef.current === pollAbortController) {
+				handoverPollAbortControllerRef.current = null;
+			}
+			activeSubmittedHandoverIdRef.current = null;
 			if (submitRequestInFlightEpoch.current === epoch) submitRequestInFlightEpoch.current = null;
-			if (requestEpoch.current === epoch) setBusy(false);
+			if (requestEpoch.current === epoch) {
+				setBusy(false);
+				setHandoverAccepted(false);
+			}
 		}
 	}
 	async function actOnRecord(action: "cancel" | "retry") {
@@ -552,8 +732,19 @@ export function TaskMainSessionHandoverAction({
 			<NonModalFormDialog
 				onKeyDown={handlePrimaryActionKeyDown}
 				open={open}
+				collapseControlLabel="交接主会话"
+				submissionProgress={submissionProgress.progress}
 				onOpenChange={(value) => {
-					if (!busy) setOpen(value);
+					if (!value) {
+						if (busy && !handoverAccepted) return;
+						handoverPollAbortControllerRef.current?.abort();
+						handoverPollAbortControllerRef.current = null;
+						activeSubmittedHandoverIdRef.current = null;
+						clearSubmissionProgress();
+						setOpen(false);
+						return;
+					}
+					setOpen(true);
 				}}
 				contentClassName="max-w-2xl"
 			>

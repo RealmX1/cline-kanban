@@ -857,6 +857,8 @@ import {
 	PeerKanbanInstanceHandshakeRejectedError,
 	pairWithOwningKanbanInstanceUsingPairingCode,
 	probePairedPeerKanbanInstanceEndpointsByNameOrId,
+	recheckPairedPeerKanbanInstanceByNameOrId,
+	renamePairedPeerKanbanInstance,
 	rotateLocalSelfSignedPeerIngressTlsCertificate,
 	updatePairedPeerKanbanInstanceEndpoints,
 } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
@@ -865,10 +867,17 @@ import {
 	disconnectLivePeerTerminalForwardingsForPeer,
 	notifyPairedPeerConfigurationChanged,
 } from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
-import { recordPeerKanbanInstanceIngressAccess } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
+import {
+	peerKanbanInstanceIngressAccessLogEntrySchema,
+	readLatestPeerKanbanInstanceIngressAccessEpochMsByGrantId,
+	readRecentPeerKanbanInstanceIngressAccessLogEntries,
+	recordPeerKanbanInstanceIngressAccess,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import {
 	enforceCurrentGrantsOnLivePeerKanbanInstanceConnections,
+	getActivePeerKanbanInstanceIncomingConnections,
 	getActivePeerKanbanInstanceIngressListener,
+	getLastPeerKanbanInstanceIngressListenerFailure,
 	reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
 import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
@@ -980,6 +989,8 @@ export interface RuntimeTrpcContext {
 	browserViewingPeerKanbanInstanceProjectId?: string | null;
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
+	// 浏览器来源头标记（Origin / Sec-Fetch-Site / Sec-Fetch-Mode）：用于高危本机控制面写操作强制校验页面加载 Nonce。
+	hasBrowserRequestOriginHeaders?: boolean;
 	// 请求发起方的行动者证据（dd2db 1a）：CLI 调用环境声明头；1a.3 起再加页面加载 nonce。
 	kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence;
 	runtimeApi: {
@@ -3532,14 +3543,68 @@ const runtimeApplicationProjectsProcedureRouter = t.router({
 			}),
 });
 
-// 跨实例访问：握手（对端入口上由来访实例调用）与本机管理（只在本机主端口，CLI `kanban instance …`）。
-const describeLocalKanbanInstancePeerAccessOverview = async () => {
-	const overview = await describeLocalKanbanInstanceForPeerAccess();
+// 跨实例访问：握手（对端入口上由来访实例调用）与本机管理（只在本机主端口，Web UI 与 CLI `kanban instance …`）。
+function assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(
+	ctx: RuntimeTrpcContext,
+	requireVerifiedWebUiPageLoadNonce: boolean | undefined,
+): void {
+	if (!ctx.hasBrowserRequestOriginHeaders && requireVerifiedWebUiPageLoadNonce !== true) {
+		return;
+	}
+	const nonceStatus = ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus;
+	if (nonceStatus === "unknown") {
+		throw new TRPCError({
+			code: "PRECONDITION_FAILED",
+			message: KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
+		});
+	}
+	if (
+		nonceStatus !== "verified" ||
+		ctx.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader.cliActorClaimsRequestHeaderStatus !==
+			"absent"
+	) {
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: "高危跨实例管理操作需要已校验的本机页面加载 Nonce。",
+		});
+	}
+}
+
+const buildLocalKanbanInstancePeerAccessOverviewResponse = (
+	overview: Awaited<ReturnType<typeof describeLocalKanbanInstanceForPeerAccess>>,
+) => {
+	const { settingsReadErrorMessage, ...restOverview } = overview;
+	const recordedFailure = getLastPeerKanbanInstanceIngressListenerFailure();
+	const effectiveFailure =
+		recordedFailure ??
+		(settingsReadErrorMessage
+			? {
+					message: `对端入口设置无法读取：${settingsReadErrorMessage}`,
+					occurredAtEpochMs: Date.now(),
+					nextRetryAtEpochMs: null,
+				}
+			: null);
+	const warnings = describePeerKanbanInstanceIngressListenerExposureWarnings(overview.settings.ingressListener);
+	if (settingsReadErrorMessage) {
+		warnings.unshift(
+			`本机对端入口配置文件损坏或不可读（${settingsReadErrorMessage}）；当前仅按停用态展示诊断，请在修复配置文件后重试。`,
+		);
+	}
 	return {
-		...overview,
+		...restOverview,
 		activeIngressListenerInThisRuntimeProcess: getActivePeerKanbanInstanceIngressListener(),
-		warnings: describePeerKanbanInstanceIngressListenerExposureWarnings(overview.settings.ingressListener),
+		ingressListenerLastFailure: effectiveFailure,
+		activeIncomingConnections: getActivePeerKanbanInstanceIncomingConnections(),
+		warnings,
 	};
+};
+
+const describeLocalKanbanInstancePeerAccessOverview = async (options?: {
+	tolerateCorruptSettingsForDiagnostics?: boolean;
+}) => buildLocalKanbanInstancePeerAccessOverviewResponse(await describeLocalKanbanInstanceForPeerAccess(options));
+
+const optionalRequireVerifiedWebUiPageLoadNonceShape = {
+	requireVerifiedWebUiPageLoadNonce: z.boolean().optional(),
 };
 const peerKanbanInstanceGrantIdInputSchema = z.object({ grantId: z.string().min(1) });
 const pairedPeerKanbanInstanceNameOrIdInputSchema = z.object({ instance: z.string().min(1) });
@@ -3565,7 +3630,7 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 		}),
 	getLocalInstanceOverview: localInstanceAdministrationProcedure
 		.output(localKanbanInstancePeerAccessOverviewSchema)
-		.query(describeLocalKanbanInstancePeerAccessOverview),
+		.query(() => describeLocalKanbanInstancePeerAccessOverview({ tolerateCorruptSettingsForDiagnostics: true })),
 	setLocalInstanceDisplayName: localInstanceAdministrationProcedure
 		.input(z.object({ displayName: z.string().min(1).max(80) }))
 		.output(localKanbanInstancePeerAccessOverviewSchema)
@@ -3574,29 +3639,69 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			return await describeLocalKanbanInstancePeerAccessOverview();
 		}),
 	updateLocalInstanceSettings: localInstanceAdministrationProcedure
-		.input(peerKanbanInstanceAccessLocalSettingsUpdateRequestSchema)
+		.input(
+			peerKanbanInstanceAccessLocalSettingsUpdateRequestSchema.extend(
+				optionalRequireVerifiedWebUiPageLoadNonceShape,
+			),
+		)
 		.output(localKanbanInstancePeerAccessOverviewSchema)
-		.mutation(async ({ input }) => {
-			await updatePeerKanbanInstanceAccessLocalSettings(input);
+		.mutation(async ({ ctx, input }) => {
+			const { requireVerifiedWebUiPageLoadNonce, ...settingsPatch } = input;
+			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, requireVerifiedWebUiPageLoadNonce);
+			await updatePeerKanbanInstanceAccessLocalSettings(settingsPatch);
 			// 入口监听立即追上新设置，不需要重启 runtime。
 			await reconcilePeerKanbanInstanceIngressListenerWithPersistedSettings();
 			return await describeLocalKanbanInstancePeerAccessOverview();
 		}),
 	issueGrant: localInstanceAdministrationProcedure
-		.input(peerKanbanInstanceAccessGrantIssueRequestSchema)
+		.input(peerKanbanInstanceAccessGrantIssueRequestSchema.extend(optionalRequireVerifiedWebUiPageLoadNonceShape))
 		.output(peerKanbanInstanceAccessGrantIssueResponseSchema)
-		.mutation(async ({ input }) => await issuePeerKanbanInstanceAccessGrantWithPairingCode(input)),
+		.mutation(async ({ ctx, input }) => {
+			const { requireVerifiedWebUiPageLoadNonce, ...grantInput } = input;
+			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, requireVerifiedWebUiPageLoadNonce);
+			return await issuePeerKanbanInstanceAccessGrantWithPairingCode(grantInput);
+		}),
 	listGrants: localInstanceAdministrationProcedure
-		.output(z.object({ grants: z.array(issuedPeerKanbanInstanceAccessGrantSummarySchema) }))
-		.query(async () => ({ grants: await listIssuedPeerKanbanInstanceAccessGrants() })),
+		.output(
+			z.object({
+				grants: z.array(issuedPeerKanbanInstanceAccessGrantSummarySchema),
+				latestAccessAtEpochMsByGrantId: z.record(z.string(), z.number()).optional(),
+			}),
+		)
+		.query(async () => {
+			const grants = await listIssuedPeerKanbanInstanceAccessGrants();
+			// 辅助「最近来访」时间查找失败时降级为空映射，确保用户随时可查看并撤销现有 Grant。
+			const latestAccessAtEpochMsByGrantId = await readLatestPeerKanbanInstanceIngressAccessEpochMsByGrantId(
+				grants.map((grant) => grant.grantId),
+			).catch(() => ({}));
+			return { grants, latestAccessAtEpochMsByGrantId };
+		}),
+	listIngressAccessLog: localInstanceAdministrationProcedure
+		.input(
+			z
+				.object({
+					limit: z.number().int().min(1).max(500).default(50),
+					grantId: z.string().min(1).optional(),
+				})
+				.optional(),
+		)
+		.output(z.object({ entries: z.array(peerKanbanInstanceIngressAccessLogEntrySchema) }))
+		.query(async ({ input }) => ({
+			entries: await readRecentPeerKanbanInstanceIngressAccessLogEntries({
+				limit: input?.limit ?? 50,
+				grantId: input?.grantId,
+			}),
+		})),
 	setGrantPermissionLevel: localInstanceAdministrationProcedure
 		.input(
 			peerKanbanInstanceGrantIdInputSchema.extend({
 				permissionLevel: peerKanbanInstanceAccessPermissionLevelSchema,
+				...optionalRequireVerifiedWebUiPageLoadNonceShape,
 			}),
 		)
 		.output(z.object({ grant: issuedPeerKanbanInstanceAccessGrantSummarySchema }))
-		.mutation(async ({ input }) => {
+		.mutation(async ({ ctx, input }) => {
+			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, input.requireVerifiedWebUiPageLoadNonce);
 			const grant = await setIssuedPeerKanbanInstanceAccessGrantPermissionLevel(
 				input.grantId,
 				input.permissionLevel,
@@ -3606,7 +3711,7 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			return { grant };
 		}),
 	revokeGrant: localInstanceAdministrationProcedure
-		.input(peerKanbanInstanceGrantIdInputSchema)
+		.input(peerKanbanInstanceGrantIdInputSchema.extend(optionalRequireVerifiedWebUiPageLoadNonceShape))
 		.output(
 			z.object({
 				grant: issuedPeerKanbanInstanceAccessGrantSummarySchema,
@@ -3614,6 +3719,7 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
+			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, input.requireVerifiedWebUiPageLoadNonce);
 			const grant = await revokeIssuedPeerKanbanInstanceAccessGrant(input.grantId);
 			// 撤销立即断开这个 grant 名下已建立的终端连接。
 			await enforceCurrentGrantsOnLivePeerKanbanInstanceConnections();
@@ -3632,9 +3738,13 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			};
 		}),
 	pairWithOwningInstance: localInstanceAdministrationProcedure
-		.input(peerKanbanInstancePairingRequestSchema)
+		.input(peerKanbanInstancePairingRequestSchema.extend(optionalRequireVerifiedWebUiPageLoadNonceShape))
 		.output(peerKanbanInstancePairingResponseSchema)
-		.mutation(async ({ input }) => await pairWithOwningKanbanInstanceUsingPairingCode(input)),
+		.mutation(async ({ ctx, input }) => {
+			const { requireVerifiedWebUiPageLoadNonce, ...pairingInput } = input;
+			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, requireVerifiedWebUiPageLoadNonce);
+			return await pairWithOwningKanbanInstanceUsingPairingCode(pairingInput);
+		}),
 	listPairedPeers: localInstanceAdministrationProcedure
 		.output(z.object({ peers: z.array(pairedPeerKanbanInstanceSummarySchema) }))
 		.query(async () => ({ peers: await listPairedPeerKanbanInstances() })),
@@ -3642,11 +3752,27 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 	listPairedPeersWithLiveStatus: localInstanceAdministrationProcedure
 		.output(listPairedPeerKanbanInstancesWithLiveStatusResponseSchema)
 		.query(async () => ({ peers: await listPairedPeerKanbanInstancesWithLiveStatus() })),
+	setPairedPeerDisplayName: localInstanceAdministrationProcedure
+		.input(
+			pairedPeerKanbanInstanceNameOrIdInputSchema.extend({
+				displayName: z.string().min(1).max(80),
+			}),
+		)
+		.output(z.object({ peer: pairedPeerKanbanInstanceSummarySchema }))
+		.mutation(async ({ input }) => ({
+			peer: await renamePairedPeerKanbanInstance(input.instance, input.displayName),
+		})),
 	// 免重配对管理单对端多端点、热切活跃端点、切 manual/auto_failover 模式或更新固定 TLS 指纹。
 	updatePairedPeerEndpoints: localInstanceAdministrationProcedure
-		.input(updatePairedPeerKanbanInstanceEndpointsRequestSchema)
+		.input(
+			updatePairedPeerKanbanInstanceEndpointsRequestSchema.extend(optionalRequireVerifiedWebUiPageLoadNonceShape),
+		)
 		.output(updatePairedPeerKanbanInstanceEndpointsResponseSchema)
-		.mutation(async ({ input }) => await updatePairedPeerKanbanInstanceEndpoints(input)),
+		.mutation(async ({ ctx, input }) => {
+			const { requireVerifiedWebUiPageLoadNonce, ...endpointUpdateInput } = input;
+			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, requireVerifiedWebUiPageLoadNonce);
+			return await updatePairedPeerKanbanInstanceEndpoints(endpointUpdateInput);
+		}),
 	// 并行探测某对端全部候选端点的可达性、延迟与细粒度故障归因。
 	probePairedPeerEndpoints: localInstanceAdministrationProcedure
 		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
@@ -3654,29 +3780,30 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 		.query(async ({ input }) => await probePairedPeerKanbanInstanceEndpointsByNameOrId(input.instance)),
 	// 轮换本机对端入口自签 TLS 证书并立即热重建监听；返回新指纹供重新分发或更新对端 pin。
 	rotateSelfSignedIngressTlsCertificate: localInstanceAdministrationProcedure
+		.input(z.object(optionalRequireVerifiedWebUiPageLoadNonceShape).optional())
 		.output(
 			z.object({
 				sha256Fingerprint: peerKanbanInstanceTlsCertificateSha256FingerprintSchema,
 				overview: localKanbanInstancePeerAccessOverviewSchema,
 			}),
 		)
-		.mutation(async () => {
+		.mutation(async ({ ctx, input }) => {
+			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, input?.requireVerifiedWebUiPageLoadNonce);
 			const rotated = await rotateLocalSelfSignedPeerIngressTlsCertificate();
 			return {
 				sha256Fingerprint: rotated.sha256Fingerprint,
-				overview: {
-					...rotated.overview,
-					activeIngressListenerInThisRuntimeProcess: getActivePeerKanbanInstanceIngressListener(),
-					warnings: describePeerKanbanInstanceIngressListenerExposureWarnings(
-						rotated.overview.settings.ingressListener,
-					),
-				},
+				overview: buildLocalKanbanInstancePeerAccessOverviewResponse(rotated.overview),
 			};
 		}),
 	checkPairedPeer: localInstanceAdministrationProcedure
 		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
 		.output(pairedPeerKanbanInstanceCheckResponseSchema)
 		.query(async ({ input }) => await checkPairedPeerKanbanInstanceByNameOrId(input.instance)),
+	// 穿透退避强制重检某对端（含 0 项目对端），同时返回即时握手诊断结果。
+	recheckPairedPeer: localInstanceAdministrationProcedure
+		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
+		.output(pairedPeerKanbanInstanceCheckResponseSchema.extend({ recheckTriggeredInRuntime: z.boolean() }))
+		.mutation(async ({ input }) => await recheckPairedPeerKanbanInstanceByNameOrId(input.instance)),
 	// 本机缓存的「上次读到的远端看板」：所属实例离线时浏览器与 CLI 只读展示它的任务。只读本机缓存，不联系所属实例；
 	// 从没读到过（或已因撤权、移除配对删除）时为 null。
 	readLastReadPeerWorkspaceBoard: localInstanceAdministrationProcedure
@@ -3721,9 +3848,10 @@ const runtimeApplicationPeerInstanceAccessProcedureRouter = t.router({
 			),
 		})),
 	removePairedPeer: localInstanceAdministrationProcedure
-		.input(pairedPeerKanbanInstanceNameOrIdInputSchema)
+		.input(pairedPeerKanbanInstanceNameOrIdInputSchema.extend(optionalRequireVerifiedWebUiPageLoadNonceShape))
 		.output(z.object({ removed: z.boolean(), peer: pairedPeerKanbanInstanceSummarySchema }))
-		.mutation(async ({ input }) => {
+		.mutation(async ({ ctx, input }) => {
+			assertVerifiedLocalWebUiPageLoadNonceForSensitiveMutation(ctx, input.requireVerifiedWebUiPageLoadNonce);
 			const { accessToken: _accessToken, ...peer } = await resolvePairedPeerKanbanInstanceByNameOrId(input.instance);
 			const removed = await removePairedPeerKanbanInstance(peer.persistentKanbanInstanceId);
 			clearRuntimePeerKanbanInstanceTracking(peer.persistentKanbanInstanceId);

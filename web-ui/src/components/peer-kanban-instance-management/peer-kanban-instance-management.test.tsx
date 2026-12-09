@@ -1,0 +1,1085 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { IssuedGrantsAndAccessLogPanel } from "@/components/peer-kanban-instance-management/issued-grants-and-access-log-panel";
+import { LocalKanbanInstancePanel } from "@/components/peer-kanban-instance-management/local-kanban-instance-panel";
+import { PairedPeersManagementPanel } from "@/components/peer-kanban-instance-management/paired-peers-management-panel";
+import { PeerPairingWizardDialog } from "@/components/peer-kanban-instance-management/peer-pairing-wizard-dialog";
+import { TopBarPeerKanbanInstanceStatusControl } from "@/components/peer-kanban-instance-management/top-bar-peer-kanban-instance-status-control";
+import { UnavailableProjectRuntimeState } from "@/components/unavailable-project-runtime-state";
+import { usePeerKanbanInstanceAdminData } from "@/hooks/use-peer-kanban-instance-admin-data";
+import {
+	type PeerKanbanInstanceManagementPanelController,
+	usePeerKanbanInstanceManagementPanel,
+} from "@/hooks/use-peer-kanban-instance-management-panel";
+import type { RuntimeProjectSummary } from "@/runtime/types";
+import type {
+	IssuedPeerAccessGrantSummary,
+	LocalInstancePeerAccessOverview,
+	PairedPeerLiveStatus,
+	PeerIngressAccessLogEntry,
+} from "@/utils/peer-kanban-instance-access-presentation";
+
+const adminQueryMocks = vi.hoisted(() => ({
+	fetchLocalInstancePeerAccessOverview: vi.fn(),
+	setLocalInstanceDisplayName: vi.fn(),
+	updateLocalInstancePeerAccessSettings: vi.fn(),
+	rotateLocalSelfSignedIngressTlsCertificate: vi.fn(),
+	fetchPairedPeersWithLiveStatus: vi.fn(),
+	setPairedPeerDisplayName: vi.fn(),
+	recheckPairedPeer: vi.fn(),
+	checkPairedPeer: vi.fn(),
+	probePairedPeerEndpoints: vi.fn(),
+	updatePairedPeerEndpoints: vi.fn(),
+	pairWithOwningPeerInstance: vi.fn(),
+	removePairedPeer: vi.fn(),
+	fetchIssuedPeerAccessGrants: vi.fn(),
+	fetchIssuedPeerAccessGrantsWithMetadata: vi.fn(),
+	issuePeerAccessGrant: vi.fn(),
+	setIssuedPeerAccessGrantPermissionLevel: vi.fn(),
+	revokeIssuedPeerAccessGrant: vi.fn(),
+	fetchPeerIngressAccessLog: vi.fn(),
+}));
+
+const clipboardFallbackMock = vi.hoisted(() => ({
+	writeTextToSystemClipboardWithInsecureContextFallback: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("@/runtime/peer-kanban-instance-admin-query", () => adminQueryMocks);
+vi.mock("@/utils/write-text-to-system-clipboard-with-insecure-context-fallback", () => clipboardFallbackMock);
+vi.mock("@/runtime/peer-kanban-instance-last-read-board-query", () => ({
+	fetchLastReadPeerKanbanInstanceWorkspaceBoard: vi.fn().mockResolvedValue(null),
+}));
+
+function encodeBase64UrlUtf8(input: string): string {
+	const bytes = new TextEncoder().encode(input);
+	let binary = "";
+	for (const byte of bytes) {
+		binary += String.fromCharCode(byte);
+	}
+	return btoa(binary).replace(/\+/gu, "-").replace(/\//gu, "_").replace(/=+$/u, "");
+}
+
+function makeOverview(overrides: Partial<LocalInstancePeerAccessOverview> = {}): LocalInstancePeerAccessOverview {
+	return {
+		identity: {
+			persistentKanbanInstanceId: "local1111111",
+			displayName: "M2-Max MBP",
+			createdAtEpochMs: 1_700_000_000_000,
+		},
+		settings: {
+			acceptsNewTasksFromPeerInstances: false,
+			releasesTasksToPeerInstances: false,
+			ingressListener: { host: "127.0.0.1", port: 3611, tls: { mode: "self_signed" } },
+		},
+		peerProtocolVersion: 1,
+		kanbanRuntimeCodeVersion: "0.1.68",
+		activeIngressListenerInThisRuntimeProcess: { host: "127.0.0.1", port: 3611, tls: { mode: "self_signed" } },
+		activeIngressTlsCertificateSha256Fingerprint: "aa".repeat(32),
+		configuredIngressTlsCertificateSha256Fingerprint: "aa".repeat(32),
+		ingressListenerLastFailure: null,
+		activeIncomingConnections: {
+			stateStreamCount: 1,
+			terminalCount: 2,
+			materialStreamCount: 3,
+			byGrantId: {
+				"grant-1": { stateStreamCount: 1, terminalCount: 2, materialStreamCount: 3 },
+			},
+		},
+		runtimeMainHost: "127.0.0.1",
+		runtimeMainPort: 3484,
+		storageDirectoryPath: "/Users/test/.cline/kanban/peer-kanban-instance-access",
+		isUsingDefaultHomeStorageRoot: true,
+		warnings: [],
+		...overrides,
+	};
+}
+
+function makePeerLiveStatus(overrides: Partial<PairedPeerLiveStatus> = {}): PairedPeerLiveStatus {
+	return {
+		peer: {
+			persistentKanbanInstanceId: "peer22222222",
+			displayName: "客厅 Mac mini",
+			ingressBaseUrl: "http://100.96.53.77:3611",
+			ingressEndpoints: [
+				{
+					id: "primary",
+					label: "Tailscale 直连",
+					baseUrl: "http://100.96.53.77:3611",
+					kind: "tailnet_direct",
+				},
+			],
+			activeIngressEndpointId: "primary",
+			endpointSelectionMode: "auto_failover",
+			tlsCertificateSha256Fingerprint: null,
+			grantId: "remote-grant-1",
+			addedAtEpochMs: 1_700_000_000_000,
+		},
+		reachabilityStatus: "reachable",
+		reachabilityFailureReasonCode: null,
+		reachabilityMessage: null,
+		lastSuccessfulReadAtEpochMs: 1_700_000_001_000,
+		activeIngressEndpointId: "primary",
+		activeIngressEndpointLabel: "Tailscale 直连",
+		activeIngressEndpointBaseUrl: "http://100.96.53.77:3611",
+		transportSecurityMode: "plaintext_http",
+		activeStateTransport: "state_stream_ws",
+		grantedPermissionLevel: "read",
+		acceptsNewTasksFromPeerInstances: true,
+		releasesTasksToPeerInstances: false,
+		peerProtocolVersionCompatible: true,
+		lastObservedRoundTripLatencyMs: 24,
+		lastObservedOwningDisplayName: "M4-mini-Official",
+		...overrides,
+	};
+}
+
+function makeGrant(overrides: Partial<IssuedPeerAccessGrantSummary> = {}): IssuedPeerAccessGrantSummary {
+	return {
+		grantId: "grant-1",
+		accessorDisplayNameDeclaredAtIssue: "ws-a 办公机",
+		boundAccessorPersistentKanbanInstanceId: "peer22222222",
+		boundAccessorDisplayName: "ws-a",
+		permissionLevel: "read",
+		issuedAtEpochMs: 1_700_000_000_000,
+		revokedAtEpochMs: null,
+		...overrides,
+	};
+}
+
+function setNativeInputValue(input: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+	const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+	const descriptor = Object.getOwnPropertyDescriptor(prototype, "value");
+	descriptor?.set?.call(input, value);
+	input.dispatchEvent(new Event("input", { bubbles: true }));
+	input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function setNativeSelectValue(select: HTMLSelectElement, value: string): void {
+	const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+	descriptor?.set?.call(select, value);
+	select.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+describe("83e8f 跨实例连接状态、配对与 Grant 管理 Web UI 组件", () => {
+	let container: HTMLDivElement;
+	let root: Root;
+
+	beforeEach(() => {
+		(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+		vi.clearAllMocks();
+		adminQueryMocks.fetchLocalInstancePeerAccessOverview.mockResolvedValue(makeOverview());
+		adminQueryMocks.fetchPairedPeersWithLiveStatus.mockResolvedValue([makePeerLiveStatus()]);
+		adminQueryMocks.fetchIssuedPeerAccessGrants.mockResolvedValue([makeGrant()]);
+		adminQueryMocks.fetchIssuedPeerAccessGrantsWithMetadata.mockResolvedValue({
+			grants: [makeGrant()],
+			latestAccessAtEpochMsByGrantId: { "grant-1": 1_700_000_005_000 },
+		});
+		adminQueryMocks.fetchPeerIngressAccessLog.mockResolvedValue([] satisfies PeerIngressAccessLogEntry[]);
+		clipboardFallbackMock.writeTextToSystemClipboardWithInsecureContextFallback.mockResolvedValue(undefined);
+		container = document.createElement("div");
+		document.body.appendChild(container);
+		root = createRoot(container);
+	});
+
+	afterEach(() => {
+		act(() => {
+			root.unmount();
+		});
+		container.remove();
+	});
+
+	it("顶栏状态指示器收起态零请求、不触发本机身份读取；展开 Popover 后按需加载并可打开管理台", async () => {
+		const controllerRef: { current: PeerKanbanInstanceManagementPanelController | null } = { current: null };
+		function Harness() {
+			const controller = usePeerKanbanInstanceManagementPanel([]);
+			controllerRef.current = controller;
+			return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />;
+		}
+
+		await act(async () => {
+			root.render(<Harness />);
+		});
+
+		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).not.toHaveBeenCalled();
+		const trigger = container.querySelector(
+			'[data-testid="top-bar-peer-instance-status-trigger"]',
+		) as HTMLButtonElement | null;
+		expect(trigger).not.toBeNull();
+		expect(trigger?.textContent).toContain("互联");
+
+		await act(async () => {
+			trigger?.click();
+		});
+		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).toHaveBeenCalledTimes(1);
+
+		const openButton = document.body.querySelector(
+			'[data-testid="popover-open-peer-management-button"]',
+		) as HTMLButtonElement | null;
+		expect(openButton).not.toBeNull();
+		await act(async () => {
+			openButton?.click();
+		});
+		expect(controllerRef.current?.isOpen).toBe(true);
+	});
+
+	it("本机面板区分本机监听失败诊断与对端活跃来访统计（含 6b908 二进制材料流）", async () => {
+		const overview = makeOverview({
+			activeIngressListenerInThisRuntimeProcess: null,
+			ingressListenerLastFailure: {
+				message: "listen EADDRINUSE: address already in use 127.0.0.1:3611",
+				occurredAtEpochMs: 1_700_000_005_000,
+				nextRetryAtEpochMs: 1_700_000_015_000,
+			},
+		});
+
+		await act(async () => {
+			root.render(
+				<LocalKanbanInstancePanel overview={overview} onOverviewUpdated={vi.fn()} onOpenPairingWizard={vi.fn()} />,
+			);
+		});
+
+		const failureAlert = container.querySelector('[data-testid="ingress-listener-failure-alert"]');
+		expect(failureAlert?.textContent).toContain("EADDRINUSE");
+		const incomingSummary = container.querySelector('[data-testid="active-incoming-connections-summary"]');
+		expect(incomingSummary?.textContent).toContain("状态流 WS");
+		expect(incomingSummary?.textContent).toContain("任务终端");
+		expect(incomingSummary?.textContent).toContain("二进制材料流");
+		expect(incomingSummary?.textContent).toContain("3");
+	});
+
+	it("Peers 面板展示远端自报名只读提示（3b），明文对端改为 https:// 时自动露出固定 TLS 指纹输入框（3d）", async () => {
+		const peerStatus = makePeerLiveStatus();
+		adminQueryMocks.updatePairedPeerEndpoints.mockResolvedValue({ peer: peerStatus.peer, handshake: null });
+		const refreshAll = vi.fn().mockResolvedValue(undefined);
+
+		await act(async () => {
+			root.render(
+				<PairedPeersManagementPanel
+					peers={[peerStatus]}
+					grants={[]}
+					focusTarget={null}
+					onRefreshAll={refreshAll}
+					onOpenPairingWizard={vi.fn()}
+					onNavigateToGrantsTab={vi.fn()}
+				/>,
+			);
+		});
+
+		const selfNameHint = container.querySelector('[data-testid="peer-remote-self-name-hint-peer22222222"]');
+		expect(selfNameHint?.textContent).toContain("M4-mini-Official");
+
+		// 展开端点与 TLS 编辑器
+		const editBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("端点与 TLS"),
+		);
+		expect(editBtn).toBeDefined();
+		await act(async () => {
+			editBtn?.click();
+		});
+
+		// 明文 HTTP 初始不展示指纹输入框
+		expect(container.querySelector('[data-testid="peer-tls-fingerprint-section-peer22222222"]')).toBeNull();
+
+		// 将端点改为 https://，自动露出固定 TLS 指纹输入框（Decision 3d）
+		const urlInput = container.querySelector('input[aria-label="端点 1 地址"]') as HTMLInputElement | null;
+		expect(urlInput).not.toBeNull();
+		await act(async () => {
+			if (urlInput) setNativeInputValue(urlInput, "https://100.96.53.77:3611");
+		});
+
+		const tlsSection = container.querySelector('[data-testid="peer-tls-fingerprint-section-peer22222222"]');
+		expect(tlsSection).not.toBeNull();
+		expect(tlsSection?.textContent).toContain("明文 → Pinned TLS 原地升级");
+
+		const fpInput = container.querySelector(
+			'input[aria-label="固定 TLS 证书 SHA-256 指纹"]',
+		) as HTMLInputElement | null;
+		const fingerprint = "cd".repeat(32);
+		await act(async () => {
+			if (fpInput) setNativeInputValue(fpInput, fingerprint);
+		});
+
+		const saveBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("保存端点配置"),
+		);
+		await act(async () => {
+			saveBtn?.click();
+		});
+
+		expect(adminQueryMocks.updatePairedPeerEndpoints).toHaveBeenCalledWith(
+			expect.objectContaining({
+				instance: "peer22222222",
+				tlsCertificateSha256Fingerprint: fingerprint,
+			}),
+		);
+	});
+
+	it("Grants 面板：升级至 act_as_user 强制二次确认与风险勾选，撤销展示活跃材料流数并显示警告横幅", async () => {
+		const grant = makeGrant();
+		const overview = makeOverview();
+		adminQueryMocks.setIssuedPeerAccessGrantPermissionLevel.mockResolvedValue({
+			...grant,
+			permissionLevel: "act_as_user",
+		});
+		adminQueryMocks.revokeIssuedPeerAccessGrant.mockResolvedValue({
+			grant: { ...grant, revokedAtEpochMs: Date.now() },
+			warnings: ["有 1 个任务已迁到对方、但对方还没确认激活。"],
+		});
+		const refreshAll = vi.fn().mockResolvedValue(undefined);
+
+		await act(async () => {
+			root.render(
+				<IssuedGrantsAndAccessLogPanel
+					overview={overview}
+					grants={[grant]}
+					latestAccessAtEpochMsByGrantId={{ "grant-1": 1_700_000_005_000 }}
+					peers={[]}
+					accessLogEntries={[]}
+					isAccessLogLoading={false}
+					accessLogErrorMessage={null}
+					accessLogGrantIdFilter={null}
+					onChangeAccessLogGrantIdFilter={vi.fn()}
+					onRefreshAccessLog={vi.fn().mockResolvedValue(undefined)}
+					onOverviewUpdated={vi.fn()}
+					onRefreshAll={refreshAll}
+					onOpenPairingWizard={vi.fn()}
+				/>,
+			);
+		});
+
+		// F8: 即使当前 accessLogEntries 被筛选为空，Grant 卡片仍经 latestAccessAtEpochMsByGrantId 展示最近来访时间
+		expect(container.textContent).not.toContain("最近来访：暂无记录");
+
+		// 实例级开关在独立顶部卡片中
+		expect(container.querySelector('[data-testid="instance-level-peer-policy-switches"]')?.textContent).toContain(
+			"本机实例全局策略",
+		);
+		// 活跃连接统计含材料流
+		expect(container.querySelector('[data-testid="grant-active-connections-grant-1"]')?.textContent).toContain(
+			"材料流 3",
+		);
+
+		// 尝试升至 act_as_user：未勾选风险确认前按钮禁用且不调用 API
+		const select = container.querySelector(
+			'select[aria-label="调整 ws-a 办公机 的权限档位"]',
+		) as HTMLSelectElement | null;
+		expect(select).not.toBeNull();
+		await act(async () => {
+			if (select) setNativeSelectValue(select, "act_as_user");
+		});
+		expect(adminQueryMocks.setIssuedPeerAccessGrantPermissionLevel).not.toHaveBeenCalled();
+
+		const confirmUpgradeBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("确认升级为视同本人"),
+		) as HTMLButtonElement | undefined;
+		expect(confirmUpgradeBtn?.disabled).toBe(true);
+
+		const ackCheckbox = Array.from(document.body.querySelectorAll('input[type="checkbox"]')).find((el) =>
+			el.parentElement?.textContent?.includes("我确认信任该设备"),
+		) as HTMLInputElement | undefined;
+		await act(async () => {
+			ackCheckbox?.click();
+		});
+		expect(confirmUpgradeBtn?.disabled).toBe(false);
+
+		await act(async () => {
+			confirmUpgradeBtn?.click();
+		});
+		expect(adminQueryMocks.setIssuedPeerAccessGrantPermissionLevel).toHaveBeenCalledWith({
+			grantId: "grant-1",
+			permissionLevel: "act_as_user",
+		});
+
+		// 点击撤销授权 → 弹出二次确认（含活跃材料流计数）→ 确认后展示 warnings 横幅
+		const revokeBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("撤销授权"),
+		);
+		await act(async () => {
+			revokeBtn?.click();
+		});
+		expect(document.body.textContent).toContain("二进制材料流 3");
+
+		const confirmRevokeBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("确认即时撤销"),
+		);
+		await act(async () => {
+			confirmRevokeBtn?.click();
+		});
+		expect(adminQueryMocks.revokeIssuedPeerAccessGrant).toHaveBeenCalledWith("grant-1");
+		expect(container.querySelector('[data-testid="grant-revoke-warnings-banner"]')?.textContent).toContain(
+			"有 1 个任务已迁到对方",
+		);
+	});
+
+	it("配对向导来访方流程：本地非敏感预览、内置指纹前置拦截 http:// 明文降级、成功后可快捷添加备用端点", async () => {
+		const pinnedFp = "ef".repeat(32);
+		const pairingCode = encodeBase64UrlUtf8(
+			JSON.stringify({
+				pairingCodeVersion: 1,
+				owningPersistentKanbanInstanceId: "peer99999999",
+				owningDisplayName: "ws-a 主力机",
+				grantId: "grant-wsa-1",
+				accessToken: "z".repeat(48),
+				tlsCertificateSha256Fingerprint: pinnedFp,
+			}),
+		);
+		const pairedPeerSummary = {
+			persistentKanbanInstanceId: "peer99999999",
+			displayName: "ws-a 主力机",
+			ingressBaseUrl: "https://127.0.0.1:13611",
+			ingressEndpoints: [
+				{
+					id: "primary",
+					label: "本地转发隧道",
+					baseUrl: "https://127.0.0.1:13611",
+					kind: "local_tunnel" as const,
+				},
+			],
+			activeIngressEndpointId: "primary",
+			endpointSelectionMode: "auto_failover" as const,
+			tlsCertificateSha256Fingerprint: pinnedFp,
+			grantId: "grant-wsa-1",
+			addedAtEpochMs: Date.now(),
+		};
+		adminQueryMocks.pairWithOwningPeerInstance.mockResolvedValue({
+			peer: pairedPeerSummary,
+			handshake: {
+				owningPersistentKanbanInstanceId: "peer99999999",
+				owningDisplayName: "ws-a 主力机",
+				owningPeerProtocolVersion: 1,
+				owningKanbanRuntimeCodeVersion: "0.1.68",
+				grantId: "grant-wsa-1",
+				grantedPermissionLevel: "operate",
+				acceptsNewTasksFromPeerInstances: true,
+				releasesTasksToPeerInstances: false,
+			},
+		});
+		adminQueryMocks.updatePairedPeerEndpoints.mockResolvedValue({
+			peer: {
+				...pairedPeerSummary,
+				ingressEndpoints: [
+					...pairedPeerSummary.ingressEndpoints,
+					{
+						id: "tailnet",
+						label: "Tailscale 直连",
+						baseUrl: "https://100.96.53.77:3611",
+						kind: "tailnet_direct" as const,
+					},
+				],
+			},
+			handshake: null,
+		});
+
+		await act(async () => {
+			root.render(
+				<PeerPairingWizardDialog
+					open
+					initialRole="pair"
+					localOverview={makeOverview()}
+					onOpenChange={vi.fn()}
+					onOverviewUpdated={vi.fn()}
+					onCompleted={vi.fn().mockResolvedValue(undefined)}
+				/>,
+			);
+		});
+
+		const textarea = document.body.querySelector('textarea[aria-label="一次性配对码"]') as HTMLTextAreaElement | null;
+		expect(textarea).not.toBeNull();
+		await act(async () => {
+			if (textarea) setNativeInputValue(textarea, pairingCode);
+		});
+		expect(document.body.querySelector('[data-testid="pairing-code-local-preview"]')?.textContent).toContain(
+			"ws-a 主力机",
+		);
+
+		const nextBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("下一步：填写入口地址"),
+		);
+		await act(async () => {
+			nextBtn?.click();
+		});
+
+		// 填 http:// 时被前置拦截
+		const urlInput = document.body.querySelector('input[aria-label="主入口地址"]') as HTMLInputElement | null;
+		await act(async () => {
+			if (urlInput) setNativeInputValue(urlInput, "http://127.0.0.1:13611");
+		});
+		expect(document.body.querySelector('[data-testid="pairing-wizard-https-required-warning"]')).not.toBeNull();
+
+		// 改为 https://127.0.0.1:13611 并提交
+		await act(async () => {
+			if (urlInput) setNativeInputValue(urlInput, "https://127.0.0.1:13611");
+		});
+		const submitBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("握手并完成配对"),
+		);
+		await act(async () => {
+			submitBtn?.click();
+		});
+		expect(adminQueryMocks.pairWithOwningPeerInstance).toHaveBeenCalledWith(
+			expect.objectContaining({
+				ingressBaseUrl: "https://127.0.0.1:13611",
+				endpointKind: "local_tunnel",
+			}),
+		);
+
+		// Step 3 成功页支持直接补录备用端点
+		const openBackupBtn = document.body.querySelector(
+			'[data-testid="pairing-wizard-open-backup-endpoint-button"]',
+		) as HTMLButtonElement | null;
+		expect(openBackupBtn).not.toBeNull();
+		await act(async () => {
+			openBackupBtn?.click();
+		});
+		const backupUrlInput = document.body.querySelector('input[aria-label="备用端点地址"]') as HTMLInputElement | null;
+		await act(async () => {
+			if (backupUrlInput) setNativeInputValue(backupUrlInput, "https://100.96.53.77:3611");
+		});
+		const addBackupBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("握手校验并添加备用端点"),
+		);
+		await act(async () => {
+			addBackupBtn?.click();
+		});
+		expect(adminQueryMocks.updatePairedPeerEndpoints).toHaveBeenCalledWith(
+			expect.objectContaining({
+				instance: "peer99999999",
+				ingressEndpoints: expect.arrayContaining([
+					expect.objectContaining({ baseUrl: "https://100.96.53.77:3611", kind: "tailnet_direct" }),
+				]),
+			}),
+		);
+	});
+
+	it("项目不可用说明页：撤权态按钮文案为「重新配对 / 管理连接」，点击直达目标设备", async () => {
+		const onOpenPeerManagement = vi.fn();
+		const revokedPeerProject = {
+			id: "peer22222222~proj-1",
+			name: "proj-1",
+			path: "/remote/proj-1",
+			availability: { status: "unavailable", reason: "owning_peer_kanban_instance_access_denied" },
+			taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+			inProgressTaskDetails: [],
+			crossProjectTaskSwitcherEntries: [],
+			owningPeerKanbanInstance: {
+				persistentKanbanInstanceId: "peer22222222",
+				displayName: "M4-mini",
+				grantId: "grant-x",
+				reachabilityStatus: "access_denied",
+				lastSuccessfulReadAtEpochMs: null,
+				grantedPermissionLevel: null,
+				acceptsNewTasksFromPeerInstances: null,
+				releasesTasksToPeerInstances: null,
+				peerProtocolVersionCompatible: null,
+				reachabilityFailureReasonCode: "access_token_rejected",
+			},
+		} as unknown as RuntimeProjectSummary;
+
+		await act(async () => {
+			root.render(
+				<UnavailableProjectRuntimeState
+					project={revokedPeerProject}
+					onRecheck={vi.fn()}
+					onOpenPeerKanbanInstanceManagement={onOpenPeerManagement}
+				/>,
+			);
+		});
+
+		const btn = container.querySelector(
+			'[data-testid="unavailable-peer-project-open-management-button"]',
+		) as HTMLButtonElement | null;
+		expect(btn?.textContent).toContain("重新配对 / 管理连接");
+		await act(async () => {
+			btn?.click();
+		});
+		expect(onOpenPeerManagement).toHaveBeenCalledWith("peer22222222", {
+			expandEndpoints: false,
+			highlightReason: "access_denied",
+		});
+	});
+
+	it("F3 & F5 & F9: 横幅展开的端点编辑器可正常收起；未改首选时省略 activeIngressEndpointId；清空指纹露出降级勾选，明文加 pin 阻断保存", async () => {
+		const pinnedFp = "aa".repeat(32);
+		const pinnedPeer = makePeerLiveStatus({
+			peer: {
+				...makePeerLiveStatus().peer,
+				ingressBaseUrl: "https://127.0.0.1:13611",
+				ingressEndpoints: [
+					{ id: "primary", label: "主隧道", baseUrl: "https://127.0.0.1:13611", kind: "local_tunnel" },
+					{ id: "backup", label: "Tailscale", baseUrl: "https://100.96.53.77:3611", kind: "tailnet_direct" },
+				],
+				activeIngressEndpointId: "primary",
+				tlsCertificateSha256Fingerprint: pinnedFp,
+			},
+			activeIngressEndpointId: "backup",
+			transportSecurityMode: "tls_pinned_cert",
+		});
+		adminQueryMocks.updatePairedPeerEndpoints.mockResolvedValue({ peer: pinnedPeer.peer, handshake: null });
+
+		const focusTarget = { peerId: "peer22222222", expandEndpoints: true, highlightReason: "disconnected" as const };
+		await act(async () => {
+			root.render(
+				<PairedPeersManagementPanel
+					peers={[pinnedPeer]}
+					grants={[]}
+					focusTarget={focusTarget}
+					onRefreshAll={vi.fn().mockResolvedValue(undefined)}
+					onOpenPairingWizard={vi.fn()}
+					onNavigateToGrantsTab={vi.fn()}
+				/>,
+			);
+		});
+
+		// F3: focusTarget.expandEndpoints 初始已展开编辑器，点击「收起编辑」应能正常关闭而不被 useEffect 重新弹开
+		expect(container.querySelector('[data-testid="peer-tls-fingerprint-section-peer22222222"]')).not.toBeNull();
+		const collapseBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("收起编辑"),
+		);
+		expect(collapseBtn).toBeDefined();
+		await act(async () => {
+			collapseBtn?.click();
+		});
+		expect(container.querySelector('[data-testid="peer-tls-fingerprint-section-peer22222222"]')).toBeNull();
+
+		// 重新展开，检验 F5（未改首选无线电按钮时保存省略 activeIngressEndpointId）和 F9（清空指纹露出降级勾选）
+		const expandBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("端点与 TLS"),
+		);
+		await act(async () => {
+			expandBtn?.click();
+		});
+
+		const saveBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("保存端点配置"),
+		);
+		await act(async () => {
+			saveBtn?.click();
+		});
+		const savedPayload = adminQueryMocks.updatePairedPeerEndpoints.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+		expect(savedPayload).toBeDefined();
+		expect("activeIngressEndpointId" in savedPayload).toBe(false);
+
+		// 重新展开并清空固定指纹输入框 → 必须立刻露出降级确认勾选框（F9）
+		const expandBtn2 = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("端点与 TLS"),
+		);
+		await act(async () => {
+			expandBtn2?.click();
+		});
+		const fpInput = container.querySelector(
+			'input[aria-label="固定 TLS 证书 SHA-256 指纹"]',
+		) as HTMLInputElement | null;
+		await act(async () => {
+			if (fpInput) setNativeInputValue(fpInput, "");
+		});
+		expect(container.textContent).toContain("我已知晓：该对端原本已固定端到端 TLS 证书指纹");
+
+		// 切到未固定明文 + HTTPS 混合场景：填了新指纹但仍有 http:// 端点时给出清晰阻断提示，不调 API（F9）
+		const mixedUnpinnedPeer = makePeerLiveStatus({
+			peer: {
+				...makePeerLiveStatus().peer,
+				ingressEndpoints: [
+					{ id: "p1", label: "HTTPS 端点", baseUrl: "https://100.96.53.77:3611", kind: "tailnet_direct" },
+					{ id: "p2", label: "HTTP 端点", baseUrl: "http://192.168.1.2:3611", kind: "direct_network" },
+				],
+				activeIngressEndpointId: "p1",
+				tlsCertificateSha256Fingerprint: null,
+			},
+		});
+		adminQueryMocks.updatePairedPeerEndpoints.mockClear();
+		await act(async () => {
+			root.render(
+				<PairedPeersManagementPanel
+					peers={[mixedUnpinnedPeer]}
+					grants={[]}
+					focusTarget={{ peerId: "peer22222222", expandEndpoints: true }}
+					onRefreshAll={vi.fn().mockResolvedValue(undefined)}
+					onOpenPairingWizard={vi.fn()}
+					onNavigateToGrantsTab={vi.fn()}
+				/>,
+			);
+		});
+		const mixedFpInput = container.querySelector(
+			'input[aria-label="固定 TLS 证书 SHA-256 指纹"]',
+		) as HTMLInputElement | null;
+		await act(async () => {
+			if (mixedFpInput) setNativeInputValue(mixedFpInput, "bb".repeat(32));
+		});
+		const saveMixedBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("保存端点配置"),
+		);
+		await act(async () => {
+			saveMixedBtn?.click();
+		});
+		expect(adminQueryMocks.updatePairedPeerEndpoints).not.toHaveBeenCalled();
+		expect(container.textContent).toContain("启用固定端到端 TLS 指纹时，所有候选端点都必须使用 https:// 地址");
+	});
+
+	it("F6 & F15: 本机面板只改端口时省略 tls 以保留并发 TLS 配置；复制走安全降级工具", async () => {
+		const overview = makeOverview();
+		adminQueryMocks.updateLocalInstancePeerAccessSettings.mockResolvedValue(overview);
+		await act(async () => {
+			root.render(
+				<LocalKanbanInstancePanel overview={overview} onOverviewUpdated={vi.fn()} onOpenPairingWizard={vi.fn()} />,
+			);
+		});
+
+		// F15: 点击复制实例 ID 走 writeTextToSystemClipboardWithInsecureContextFallback
+		const copyIdBtn = container.querySelector('button[aria-label="复制本机持久实例 ID"]') as HTMLButtonElement | null;
+		expect(copyIdBtn).not.toBeNull();
+		await act(async () => {
+			copyIdBtn?.click();
+		});
+		expect(clipboardFallbackMock.writeTextToSystemClipboardWithInsecureContextFallback).toHaveBeenCalledWith(
+			"local1111111",
+		);
+
+		// F6: 仅修改端口不改 TLS 模式 → patch.ingressListener 省略 tls 字段
+		const portInput = container.querySelector('input[type="number"]') as HTMLInputElement | null;
+		expect(portInput).not.toBeNull();
+		await act(async () => {
+			if (portInput) setNativeInputValue(portInput, "3622");
+		});
+		const saveBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("保存入口配置"),
+		);
+		expect(saveBtn).toBeDefined();
+		await act(async () => {
+			saveBtn?.click();
+		});
+		expect(adminQueryMocks.updateLocalInstancePeerAccessSettings).toHaveBeenCalledWith({
+			ingressListener: { host: "127.0.0.1", port: 3622 },
+		});
+	});
+
+	it("F6 & F7 & F13: 配对向导保留 custom_files TLS、重复配对显示覆盖提示、签发在途锁定角色切换", async () => {
+		// F6: 向导签发方 Step 1 在 custom_files 监听失败时改端口，省略 tls 不覆写自定义证书
+		const customFilesOverview = makeOverview({
+			settings: {
+				acceptsNewTasksFromPeerInstances: false,
+				releasesTasksToPeerInstances: false,
+				ingressListener: {
+					host: "127.0.0.1",
+					port: 3611,
+					tls: { mode: "custom_files", certFilePath: "/etc/ssl/c.crt", keyFilePath: "/etc/ssl/c.key" },
+				},
+			},
+			activeIngressListenerInThisRuntimeProcess: null,
+		});
+		adminQueryMocks.updateLocalInstancePeerAccessSettings.mockResolvedValue(
+			makeOverview({
+				...customFilesOverview,
+				activeIngressListenerInThisRuntimeProcess: customFilesOverview.settings.ingressListener,
+			}),
+		);
+		await act(async () => {
+			root.render(
+				<PeerPairingWizardDialog
+					open
+					initialRole="issue"
+					localOverview={customFilesOverview}
+					existingPeers={[makePeerLiveStatus()]}
+					onOpenChange={vi.fn()}
+					onOverviewUpdated={vi.fn()}
+					onCompleted={vi.fn().mockResolvedValue(undefined)}
+				/>,
+			);
+		});
+		const inlinePortInput = document.body.querySelector('input[type="number"]') as HTMLInputElement | null;
+		await act(async () => {
+			if (inlinePortInput) setNativeInputValue(inlinePortInput, "3699");
+		});
+		const enableBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("立即开启入口并继续"),
+		);
+		expect(enableBtn).toBeDefined();
+		await act(async () => {
+			enableBtn?.click();
+		});
+		expect(adminQueryMocks.updateLocalInstancePeerAccessSettings).toHaveBeenCalledWith({
+			ingressListener: { host: "127.0.0.1", port: 3699 },
+		});
+
+		// F13: 切换到「连接其他设备（来访方）」并粘贴已配对 peer22222222 的配对码 → 显示覆盖替换提醒
+		const pairRoleBtn = document.body.querySelector(
+			'[data-testid="pairing-wizard-role-pair"]',
+		) as HTMLButtonElement | null;
+		expect(pairRoleBtn).not.toBeNull();
+		await act(async () => {
+			pairRoleBtn?.click();
+		});
+		const dupCode = encodeBase64UrlUtf8(
+			JSON.stringify({
+				pairingCodeVersion: 1,
+				owningPersistentKanbanInstanceId: "peer22222222",
+				owningDisplayName: "客厅 Mac mini",
+				grantId: "grant-new-2",
+				accessToken: "y".repeat(48),
+			}),
+		);
+		const textarea = document.body.querySelector('textarea[aria-label="一次性配对码"]') as HTMLTextAreaElement | null;
+		await act(async () => {
+			if (textarea) setNativeInputValue(textarea, dupCode);
+		});
+		expect(
+			document.body.querySelector('[data-testid="pairing-wizard-replace-existing-peer-warning"]')?.textContent,
+		).toContain("客厅 Mac mini");
+
+		// F7: 切回签发方，在 issuePeerAccessGrant 在途期间禁用角色切换按钮
+		let resolveIssue!: (value: unknown) => void;
+		adminQueryMocks.issuePeerAccessGrant.mockReturnValue(
+			new Promise((resolve) => {
+				resolveIssue = resolve;
+			}),
+		);
+		await act(async () => {
+			root.render(
+				<PeerPairingWizardDialog
+					open={false}
+					initialRole="issue"
+					localOverview={makeOverview()}
+					existingPeers={[]}
+					onOpenChange={vi.fn()}
+					onOverviewUpdated={vi.fn()}
+					onCompleted={vi.fn().mockResolvedValue(undefined)}
+				/>,
+			);
+		});
+		await act(async () => {
+			root.render(
+				<PeerPairingWizardDialog
+					open
+					initialRole="issue"
+					localOverview={makeOverview()}
+					existingPeers={[]}
+					onOpenChange={vi.fn()}
+					onOverviewUpdated={vi.fn()}
+					onCompleted={vi.fn().mockResolvedValue(undefined)}
+				/>,
+			);
+		});
+		const step1NextBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("下一步：命名与定权"),
+		);
+		await act(async () => {
+			step1NextBtn?.click();
+		});
+		const nameInput = document.body.querySelector('input[aria-label="来访设备备注名"]') as HTMLInputElement | null;
+		expect(nameInput).not.toBeNull();
+		await act(async () => {
+			if (nameInput) setNativeInputValue(nameInput, "新设备");
+		});
+		const generateBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("签发一次性配对码"),
+		);
+		expect(generateBtn).toBeDefined();
+		await act(async () => {
+			generateBtn?.click();
+		});
+		const pairRoleBtnWhileIssuing = document.body.querySelector(
+			'[data-testid="pairing-wizard-role-pair"]',
+		) as HTMLButtonElement | null;
+		expect(pairRoleBtnWhileIssuing).not.toBeNull();
+		expect(pairRoleBtnWhileIssuing?.disabled).toBe(true);
+		await act(async () => {
+			resolveIssue({
+				grant: makeGrant(),
+				pairingCode: "dummy-code",
+				tlsCertificateSha256Fingerprint: null,
+			});
+		});
+	});
+
+	it("F12: 切换日志筛选只局部拉取 accessLog，不重载 overview/peers/grants，再次打开面板不重复拉取日志", async () => {
+		function HookHarness({
+			enabled,
+			includeAccessLog,
+			grantFilter,
+		}: {
+			enabled: boolean;
+			includeAccessLog: boolean;
+			grantFilter: string | null;
+		}) {
+			usePeerKanbanInstanceAdminData({
+				enabled,
+				includeAccessLog,
+				accessLogGrantIdFilter: grantFilter,
+			});
+			return null;
+		}
+
+		// 1. 首次在 Grants 页签打开（enabled=true, includeAccessLog=true）：各接口恰好拉取 1 次
+		await act(async () => {
+			root.render(<HookHarness enabled includeAccessLog grantFilter={null} />);
+		});
+		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).toHaveBeenCalledTimes(1);
+		expect(adminQueryMocks.fetchPairedPeersWithLiveStatus).toHaveBeenCalledTimes(1);
+		expect(adminQueryMocks.fetchIssuedPeerAccessGrantsWithMetadata).toHaveBeenCalledTimes(1);
+		expect(adminQueryMocks.fetchPeerIngressAccessLog).toHaveBeenCalledTimes(1);
+
+		// 2. 切换 grant 筛选：只多拉 1 次 accessLog，overview/peers/grants 次数保持为 1
+		await act(async () => {
+			root.render(<HookHarness enabled includeAccessLog grantFilter="grant-1" />);
+		});
+		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).toHaveBeenCalledTimes(1);
+		expect(adminQueryMocks.fetchPairedPeersWithLiveStatus).toHaveBeenCalledTimes(1);
+		expect(adminQueryMocks.fetchIssuedPeerAccessGrantsWithMetadata).toHaveBeenCalledTimes(1);
+		expect(adminQueryMocks.fetchPeerIngressAccessLog).toHaveBeenCalledTimes(2);
+
+		// 3. 关闭后再次打开面板：accessLog 只再拉 1 次（总计 3 次，非重复 4 次）
+		await act(async () => {
+			root.render(<HookHarness enabled={false} includeAccessLog grantFilter="grant-1" />);
+		});
+		await act(async () => {
+			root.render(<HookHarness enabled includeAccessLog grantFilter="grant-1" />);
+		});
+		expect(adminQueryMocks.fetchLocalInstancePeerAccessOverview).toHaveBeenCalledTimes(2);
+		expect(adminQueryMocks.fetchPeerIngressAccessLog).toHaveBeenCalledTimes(3);
+
+		// 4. FR6: 再次打开且整页刷新尚在途期间切换筛选，仅对新筛选发 1 次日志请求，刷新收尾不再补发第二次
+		let resolvePendingOverview!: (value: LocalInstancePeerAccessOverview) => void;
+		adminQueryMocks.fetchLocalInstancePeerAccessOverview.mockReturnValueOnce(
+			new Promise<LocalInstancePeerAccessOverview>((resolve) => {
+				resolvePendingOverview = resolve;
+			}),
+		);
+		await act(async () => {
+			root.render(<HookHarness enabled={false} includeAccessLog grantFilter={null} />);
+		});
+		await act(async () => {
+			root.render(<HookHarness enabled includeAccessLog grantFilter={null} />);
+		});
+		await act(async () => {
+			root.render(<HookHarness enabled includeAccessLog grantFilter="grant-2" />);
+		});
+		expect(adminQueryMocks.fetchPeerIngressAccessLog).toHaveBeenCalledTimes(4);
+		await act(async () => {
+			resolvePendingOverview(makeOverview());
+		});
+		expect(adminQueryMocks.fetchPeerIngressAccessLog).toHaveBeenCalledTimes(4);
+	});
+
+	it("FR3 & FR5: 开启入口在途取消向导重开不锁死按钮；顶栏弹窗空列表打开后收到新设备推流立即展示", async () => {
+		// FR3: 开启入口请求在途期间取消关闭向导，重开后按钮与角色切换恢复可用
+		let resolveEnable!: (value: LocalInstancePeerAccessOverview) => void;
+		adminQueryMocks.updateLocalInstancePeerAccessSettings.mockReturnValueOnce(
+			new Promise<LocalInstancePeerAccessOverview>((resolve) => {
+				resolveEnable = resolve;
+			}),
+		);
+		const closedOverview = makeOverview({
+			settings: {
+				acceptsNewTasksFromPeerInstances: false,
+				releasesTasksToPeerInstances: false,
+				ingressListener: null,
+			},
+			activeIngressListenerInThisRuntimeProcess: null,
+		});
+		const onOpenChange = vi.fn();
+		await act(async () => {
+			root.render(
+				<PeerPairingWizardDialog
+					open
+					initialRole="issue"
+					localOverview={closedOverview}
+					onOpenChange={onOpenChange}
+					onOverviewUpdated={vi.fn()}
+					onCompleted={vi.fn().mockResolvedValue(undefined)}
+				/>,
+			);
+		});
+		const enableBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+			btn.textContent?.includes("立即开启入口并继续"),
+		);
+		await act(async () => {
+			enableBtn?.click();
+		});
+		const cancelBtn = Array.from(document.body.querySelectorAll("button")).find(
+			(btn) => btn.textContent?.trim() === "取消",
+		);
+		await act(async () => {
+			cancelBtn?.click();
+		});
+		expect(onOpenChange).toHaveBeenCalledWith(false);
+		await act(async () => {
+			root.render(
+				<PeerPairingWizardDialog
+					open={false}
+					initialRole="issue"
+					localOverview={closedOverview}
+					onOpenChange={onOpenChange}
+					onOverviewUpdated={vi.fn()}
+					onCompleted={vi.fn().mockResolvedValue(undefined)}
+				/>,
+			);
+		});
+		await act(async () => {
+			root.render(
+				<PeerPairingWizardDialog
+					open
+					initialRole="issue"
+					localOverview={closedOverview}
+					onOpenChange={onOpenChange}
+					onOverviewUpdated={vi.fn()}
+					onCompleted={vi.fn().mockResolvedValue(undefined)}
+				/>,
+			);
+		});
+		const rolePairAfterReopen = document.body.querySelector(
+			'[data-testid="pairing-wizard-role-pair"]',
+		) as HTMLButtonElement | null;
+		expect(rolePairAfterReopen?.disabled).toBe(false);
+		await act(async () => {
+			resolveEnable(makeOverview());
+		});
+
+		// FR5: 顶栏弹窗初始拉到空列表（lastRefreshedAtEpochMs !== null），随后 projects 推流新增对端设备，弹窗立即展示该设备
+		adminQueryMocks.fetchPairedPeersWithLiveStatus.mockResolvedValueOnce([]);
+		function PopoverHarness({ projects }: { projects: RuntimeProjectSummary[] }) {
+			const controller = usePeerKanbanInstanceManagementPanel(projects);
+			return <TopBarPeerKanbanInstanceStatusControl controller={controller} isMobile={false} />;
+		}
+		await act(async () => {
+			root.render(<PopoverHarness projects={[]} />);
+		});
+		const trigger = container.querySelector(
+			'[data-testid="top-bar-peer-instance-status-trigger"]',
+		) as HTMLButtonElement | null;
+		await act(async () => {
+			trigger?.click();
+		});
+		expect(document.body.textContent).toContain("尚未配对其他设备");
+
+		const newlyStreamedProject = {
+			id: "peer77777777~proj-new",
+			name: "proj-new",
+			path: "/remote/proj-new",
+			availability: { status: "available" },
+			taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+			inProgressTaskDetails: [],
+			crossProjectTaskSwitcherEntries: [],
+			owningPeerKanbanInstance: {
+				persistentKanbanInstanceId: "peer77777777",
+				displayName: "新配对的 M4 Studio",
+				grantId: "grant-new-77",
+				reachabilityStatus: "reachable",
+				lastSuccessfulReadAtEpochMs: Date.now(),
+				grantedPermissionLevel: "operate",
+				acceptsNewTasksFromPeerInstances: true,
+				releasesTasksToPeerInstances: false,
+				peerProtocolVersionCompatible: true,
+				reachabilityFailureReasonCode: null,
+				activeIngressEndpointId: "primary",
+				activeIngressEndpointLabel: "Tailscale 直连",
+				activeIngressEndpointBaseUrl: "https://100.96.53.88:3611",
+				transportSecurityMode: "tls_pinned_cert",
+				activeStateTransport: "state_stream_ws",
+			},
+		} as unknown as RuntimeProjectSummary;
+		await act(async () => {
+			root.render(<PopoverHarness projects={[newlyStreamedProject]} />);
+		});
+		expect(document.body.textContent).toContain("新配对的 M4 Studio");
+	});
+});

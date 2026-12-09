@@ -1,4 +1,7 @@
-import { taskEditorCreationSubmissionRequestSchema } from "@runtime-task-editor-creation-submission-contract";
+import {
+	type TaskEditorCreationSubmissionStatus,
+	taskEditorCreationSubmissionRequestSchema,
+} from "@runtime-task-editor-creation-submission-contract";
 import { z } from "zod";
 import {
 	readTaskEditorCreationSubmissionStatus,
@@ -16,6 +19,21 @@ const pendingSubmissionSchema = z.object({
 	keepEditorOpenAfterBatchCompletion: z.boolean().default(false),
 });
 export type PendingTaskEditorCreationSubmission = z.infer<typeof pendingSubmissionSchema>;
+
+export interface ConfirmTaskEditorCreationCardPersistenceOptions {
+	onStatusUpdate?: (status: TaskEditorCreationSubmissionStatus) => void;
+	onCardPersisted?: (status: TaskEditorCreationSubmissionStatus) => void;
+	waitForRelationsCompletion?: boolean;
+}
+
+const POST_PERSISTENCE_RELATIONS_STALLED_PHASES = new Set<TaskEditorCreationSubmissionStatus["phase"]>([
+	"identity_conflict",
+	"stopped",
+	"waiting_for_dependency",
+	"waiting_for_authorization",
+	"waiting_for_evidence",
+]);
+
 export function taskEditorPendingCreationStorageKey(sourceWorkspaceId: string) {
 	const ownerId = sessionStorage.getItem("reference-relation-modeling-browser-tab-identity") ?? "default";
 	return `task-editor-pending-creation-submission:${sourceWorkspaceId}:${ownerId}`;
@@ -31,24 +49,65 @@ export function clearConfirmedPendingTaskEditorCreationSubmission(key: string, s
 	if (readPendingTaskEditorCreationSubmission(key)?.request.submissionId === submissionId)
 		localStorage.removeItem(key);
 }
-export async function confirmTaskEditorCreationCardPersistence(pending: PendingTaskEditorCreationSubmission) {
-	let lastFailure = "尚未确认任务保存，原输入与提交身份已保留。";
-	// 先查原请求；请求未受理时才重投冻结输入，同一 ID 在服务端幂等处理。
+export async function confirmTaskEditorCreationCardPersistence(
+	pending: PendingTaskEditorCreationSubmission,
+	options?: ConfirmTaskEditorCreationCardPersistenceOptions,
+): Promise<TaskEditorCreationSubmissionStatus> {
+	const defaultFailureMessage = "尚未确认任务保存，原输入与提交身份已保留。";
+	let lastFailure = defaultFailureMessage;
+	let cardPersistedReported = false;
+	const persistedCardStatusRef: { current: TaskEditorCreationSubmissionStatus | null } = { current: null };
+	const reportStatus = (status: TaskEditorCreationSubmissionStatus) => {
+		options?.onStatusUpdate?.(status);
+		if (status.cardPersisted) {
+			persistedCardStatusRef.current = status;
+			if (!cardPersistedReported) {
+				cardPersistedReported = true;
+				options?.onCardPersisted?.(status);
+			}
+		}
+	};
+	// 先查原请求；请求未受理时才重投冻结输入，同一 ID 在服务端幂等处理。卡片一旦落盘则绝不再重投创建。
 	for (let requestAttempt = 0; requestAttempt < 3; requestAttempt++) {
 		try {
 			let status = await readTaskEditorCreationSubmissionStatus(pending.workspaceId, pending.request.submissionId);
-			if (!status) status = await submitTaskEditorCreation(pending.workspaceId, pending.request);
+			if (!status && !cardPersistedReported) {
+				status = await submitTaskEditorCreation(pending.workspaceId, pending.request);
+			}
 			for (let poll = 0; poll < 40; poll++) {
-				if (status?.cardPersisted) return status;
-				if (status?.phase === "identity_conflict" || status?.phase === "stopped")
-					throw new Error(status.lastError ?? "提交已停止。");
-				if (status?.phase === "waiting_for_dependency") throw new Error(status.lastError ?? lastFailure);
+				if (status) {
+					reportStatus(status);
+					if (status.cardPersisted) {
+						if (!options?.waitForRelationsCompletion || status.relationsCompleted) {
+							return status;
+						}
+						if (POST_PERSISTENCE_RELATIONS_STALLED_PHASES.has(status.phase)) {
+							return status;
+						}
+					} else {
+						if (status.phase === "identity_conflict" || status.phase === "stopped") {
+							throw new Error(status.lastError ?? "提交已停止。");
+						}
+						if (status.phase === "waiting_for_dependency") {
+							throw new Error(status.lastError ?? lastFailure);
+						}
+					}
+				}
 				await new Promise((resolve) => setTimeout(resolve, 250));
 				status = await readTaskEditorCreationSubmissionStatus(pending.workspaceId, pending.request.submissionId);
 			}
 		} catch (error) {
 			lastFailure = error instanceof Error ? error.message : String(error);
 		}
+	}
+	const persistedCardStatus = persistedCardStatusRef.current;
+	if (persistedCardStatus !== null) {
+		return {
+			...persistedCardStatus,
+			lastError:
+				persistedCardStatus.lastError ??
+				(lastFailure !== defaultFailureMessage ? lastFailure : "等待关联关系落盘超时，后台将继续处理。"),
+		};
 	}
 	throw new Error(`尚未确认保存，已保留原请求供核验：${lastFailure}`);
 }

@@ -84,7 +84,14 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-function render(column: BoardColumnId = "validation") {
+function render(
+	column: BoardColumnId = "validation",
+	overrides?: {
+		isSubmittingClosure?: boolean;
+		isRequestingTaskComment?: boolean;
+		submissionErrorMessage?: string | null;
+	},
+) {
 	const board = createInitialBoardData();
 	const card = {
 		id: "task-1",
@@ -112,7 +119,9 @@ function render(column: BoardColumnId = "validation") {
 						onActivateTaskCardOpeningTaskDetail: vi.fn(),
 						defaultAgentId: null,
 					}}
-					isSubmittingClosure={false}
+					isSubmittingClosure={overrides?.isSubmittingClosure ?? false}
+					isRequestingTaskComment={overrides?.isRequestingTaskComment ?? false}
+					submissionErrorMessage={overrides?.submissionErrorMessage ?? null}
 					onCancel={cancel}
 					onConfirmClosureRequestsBySelectedTaskId={confirm}
 				/>
@@ -245,5 +254,26 @@ describe("结案前核对", () => {
 		expect(document.body.textContent).toContain("验证脚本仍在运行");
 		expect(confirm).not.toHaveBeenCalled();
 		expect(document.querySelector("select")).toBeNull();
+	});
+
+	it("非提交忙碌态不触发自动收起，仅真实提交结案触发自动收起且失败时保留红色进度条", () => {
+		verification.isVerificationWriteInFlight = true;
+		render("validation", { isRequestingTaskComment: true, isSubmittingClosure: false });
+		const dialog = () => document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+		expect(dialog()?.getAttribute("data-collapsed")).toBe("false");
+		expect(document.body.querySelector('[data-floating-form-submission-bar=""]')).toBeNull();
+
+		verification.isVerificationWriteInFlight = false;
+		render("validation", { isSubmittingClosure: true, submissionErrorMessage: null });
+		expect(dialog()?.getAttribute("data-collapsed")).toBe("true");
+		expect(
+			document.body.querySelector('[data-floating-form-submission-bar=""]')?.getAttribute("data-submission-status"),
+		).toBe("running");
+
+		render("validation", { isSubmittingClosure: false, submissionErrorMessage: "移入 Done 失败" });
+		expect(dialog()?.getAttribute("data-collapsed")).toBe("false");
+		expect(
+			document.body.querySelector('[data-floating-form-submission-bar=""]')?.getAttribute("data-submission-status"),
+		).toBe("failed");
 	});
 });

@@ -9,16 +9,17 @@ import {
 } from "@runtime-session-activity";
 import {
 	AlertTriangle,
+	CirclePause,
 	Files,
 	FileText,
 	GitCompareArrows,
-	Hourglass,
 	List,
 	ListOrdered,
 	Maximize2,
 	MessageSquare,
 	Minimize2,
 	Monitor,
+	SquareTerminal,
 	X,
 } from "lucide-react";
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from "react";
@@ -129,6 +130,7 @@ import {
 	shouldHandOffKeyboardFocusToAgentEntryNow,
 } from "@/utils/keyboard-focus-handoff-to-agent-entry";
 import { matchesMobileViewportNow } from "@/utils/mobile-viewport-breakpoint";
+import { isSafePeerGrantIdFormat } from "@/utils/peer-kanban-instance-access-presentation";
 import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 import { useUnmount, useWindowEvent } from "@/utils/react-use";
 import { resolveTaskAgentSessionLaunchHistoryEvidence } from "@/utils/task-agent-session-launch-history-evidence";
@@ -371,7 +373,7 @@ function TerminalDeliveryContentionBanner({
 	}
 	return (
 		<div className="mb-1 flex items-start gap-2 rounded-md border border-status-orange/30 bg-status-orange/10 px-2 py-1.5 text-xs text-status-orange">
-			<Hourglass size={13} className="mt-0.5 shrink-0" />
+			<CirclePause size={13} className="mt-0.5 shrink-0" />
 			<div className="min-w-0 flex-1">
 				<div className="font-medium">{notice.headline}</div>
 				<div className="mt-0.5 text-text-secondary">{notice.detail}</div>
@@ -485,7 +487,7 @@ const MOBILE_DEFAULT_TABS: { id: MobileTab; label: string; icon: React.ReactElem
 	{ id: "sessions", label: "Sessions", icon: <List size={14} /> },
 	{ id: "visualizations", label: "可视化", icon: <Monitor size={14} /> },
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
-	{ id: "commands", label: "Commands", icon: <FileText size={14} /> },
+	{ id: "commands", label: "Commands", icon: <SquareTerminal size={14} /> },
 	{ id: "queue", label: "Queue", icon: <ListOrdered size={14} /> },
 ];
 
@@ -498,7 +500,7 @@ type DetailUtilityTab = "prompts" | "commands" | "queue";
 
 const DETAIL_UTILITY_TABS: { id: DetailUtilityTab; label: string; icon: React.ReactElement }[] = [
 	{ id: "prompts", label: "Prompts", icon: <FileText size={14} /> },
-	{ id: "commands", label: "Commands", icon: <FileText size={14} /> },
+	{ id: "commands", label: "Commands", icon: <SquareTerminal size={14} /> },
 	{ id: "queue", label: "Queue", icon: <ListOrdered size={14} /> },
 ];
 
@@ -817,6 +819,7 @@ export function CardDetailView({
 	owningPeerKanbanInstance = null,
 	isPeerInstanceTemporarilyDisconnected = false,
 	onForceRecheckPeerConnection,
+	onOpenPeerKanbanInstanceManagement,
 }: {
 	taskLookupWorkbenchContent?: React.ReactNode;
 	isFocusViewTaskListSidebarHidden?: boolean;
@@ -925,6 +928,13 @@ export function CardDetailView({
 	owningPeerKanbanInstance?: RuntimeProjectSummary["owningPeerKanbanInstance"] | null;
 	isPeerInstanceTemporarilyDisconnected?: boolean;
 	onForceRecheckPeerConnection?: () => void;
+	onOpenPeerKanbanInstanceManagement?: (
+		peerId: string,
+		options?: {
+			expandEndpoints?: boolean;
+			highlightReason?: "permission_upgrade" | "disconnected" | "access_denied" | null;
+		},
+	) => void;
 }): React.ReactElement {
 	const isMobile = useIsMobile();
 	// 统一任务视图的宿主（App 提供；单测里独立挂载时没有，左栏留空）。
@@ -1271,7 +1281,9 @@ export function CardDetailView({
 	const scrollPeerTranscriptReaderByMouseWheelLines = useCallback((lineDelta: number) => {
 		peerTranscriptReaderScrollContainerRef.current?.scrollBy({ top: lineDelta * 20, behavior: "instant" });
 	}, []);
-	const peerGrantIdForUpgradeCommand = owningPeerKanbanInstance?.grantId ?? "<grantId>";
+	const peerGrantIdForUpgradeCommand = isSafePeerGrantIdFormat(owningPeerKanbanInstance?.grantId)
+		? owningPeerKanbanInstance.grantId
+		: "<grantId>";
 	const peerPermissionModeNoticeText =
 		owningPeerKanbanInstance && isPeerInstanceTerminalAccessWithheld
 			? owningPeerKanbanInstance.grantedPermissionLevel === "read"
@@ -1882,6 +1894,23 @@ export function CardDetailView({
 			turnProjection={conversationSessionTurnProjection.projection}
 			isReadOnly={isPeerInstanceWriteDisabled}
 			readOnlyNotice={isPeerInstanceWriteDisabled ? peerPermissionModeNoticeText : null}
+			readOnlyNoticeAction={
+				isPeerInstanceWriteDisabled && owningPeerKanbanInstance && onOpenPeerKanbanInstanceManagement ? (
+					<Button
+						size="sm"
+						variant="default"
+						data-testid="peer-readonly-notice-open-management-button"
+						onClick={() =>
+							onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
+								expandEndpoints: isPeerInstanceTemporarilyDisconnected,
+								highlightReason: isPeerInstanceTemporarilyDisconnected ? "disconnected" : "permission_upgrade",
+							})
+						}
+					>
+						管理连接与权限
+					</Button>
+				) : null
+			}
 		/>
 	) : isPeerTranscriptDocumentReaderDefaultMode ? (
 		<div
@@ -1895,11 +1924,30 @@ export function CardDetailView({
 					className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-2 text-xs text-text-secondary"
 				>
 					<span className="min-w-0 flex-1">{peerPermissionModeNoticeText}</span>
-					{isPeerInstanceTemporarilyDisconnected && onForceRecheckPeerConnection ? (
-						<Button size="sm" variant="default" onClick={onForceRecheckPeerConnection}>
-							立即重试
-						</Button>
-					) : null}
+					<div className="flex shrink-0 items-center gap-1.5">
+						{isPeerInstanceTemporarilyDisconnected && onForceRecheckPeerConnection ? (
+							<Button size="sm" variant="default" onClick={onForceRecheckPeerConnection}>
+								立即重试
+							</Button>
+						) : null}
+						{owningPeerKanbanInstance && onOpenPeerKanbanInstanceManagement ? (
+							<Button
+								size="sm"
+								variant="default"
+								data-testid="peer-permission-notice-open-management-button"
+								onClick={() =>
+									onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
+										expandEndpoints: isPeerInstanceTemporarilyDisconnected,
+										highlightReason: isPeerInstanceTemporarilyDisconnected
+											? "disconnected"
+											: "permission_upgrade",
+									})
+								}
+							>
+								管理连接与权限
+							</Button>
+						) : null}
+					</div>
 				</div>
 			) : null}
 			<TaskConversationTranscriptDocumentReaderPanel

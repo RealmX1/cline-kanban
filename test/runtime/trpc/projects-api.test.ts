@@ -2,8 +2,22 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system";
+
+// 保留真实 SQLite 互斥与 fsync，只把锁数据库绑定到测试隔离目录，不触碰真实 userInfo().homedir。
+vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
+	const actual = await importOriginal<typeof LockedFileSystemModule>();
+	const guardedTestDirectory = process.env.TMPDIR;
+	if (!guardedTestDirectory) throw new Error("必须通过 guarded runner 提供独占测试目录。");
+	return {
+		...actual,
+		lockedFileSystem: await actual.LockedFileSystem.forIsolatedTestDirectory(`${guardedTestDirectory}/..`),
+	};
+});
+
 import type { RuntimeProjectTaskCounts } from "../../../src/core/api-contract";
 import { type CreateProjectsApiDependencies, createProjectsApi } from "../../../src/trpc/projects-api";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import { KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE } from "../../utilities/task-mutation-intent-for-test-fixture";
 
 function createTestCwd(): string {
@@ -360,6 +374,77 @@ describe("addProject", () => {
 		expect(resolveSpy).toHaveBeenCalledWith("my-new-proj", testCwd);
 		// Crucially, it must NOT have been called with the active project path:
 		expect(resolveSpy).not.toHaveBeenCalledWith("my-new-proj", activeProjectPath);
+	});
+
+	it("waits for broadcastRuntimeProjectsUpdated to finish before resolving addProject", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture({
+			fixtureRootDirectoryNamePrefix: "projects-api-await-broadcast",
+		});
+		const previousHome = process.env.HOME;
+		const previousLedgerRoot = process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT;
+		process.env.HOME = fixture.isolatedHomeDirectoryPath;
+		process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT = join(
+			fixture.isolatedHomeDirectoryPath,
+			"ledger",
+		);
+		try {
+			const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "broadcast-await-repo" });
+			writeFileSync(join(repo.repositoryPath, "README.md"), "# test\n");
+			repo.commitAllRepositoryFilesAtDate({
+				message: "initial",
+				authorAndCommitterIsoDate: "2026-12-09T00:00:00Z",
+			});
+
+			let resolveBroadcast!: () => void;
+			let markBroadcastCalled!: () => void;
+			const broadcastCalledPromise = new Promise<void>((resolve) => {
+				markBroadcastCalled = resolve;
+			});
+			const deps = createDefaultDeps(fixture.fixtureRootDirectoryPath);
+			(deps.hasGitRepository as ReturnType<typeof vi.fn>).mockReturnValue(true);
+			deps.broadcastRuntimeProjectsUpdated = vi.fn(
+				() =>
+					new Promise<void>((resolve) => {
+						markBroadcastCalled();
+						resolveBroadcast = resolve;
+					}),
+			);
+
+			const api = createProjectsApi(deps);
+			let addResolved = false;
+			const addPromise = api
+				.addProject(
+					null,
+					{ path: repo.repositoryPath },
+					{
+						...KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+						webUiPageLoadRequestOriginNonceVerificationStatus: "verified",
+					},
+				)
+				.then((result) => {
+					addResolved = true;
+					return result;
+				});
+
+			const firstEvent = await Promise.race([
+				broadcastCalledPromise.then(() => ({ kind: "broadcast" as const })),
+				addPromise.then((result) => ({ kind: "resolved_before_broadcast" as const, result })),
+			]);
+			expect(firstEvent).toEqual({ kind: "broadcast" });
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(addResolved).toBe(false);
+
+			resolveBroadcast();
+			const result = await addPromise;
+			expect(result.ok).toBe(true);
+			expect(deps.broadcastRuntimeProjectsUpdated).toHaveBeenCalledTimes(1);
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			if (previousLedgerRoot === undefined) delete process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT;
+			else process.env.KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT = previousLedgerRoot;
+			fixture.cleanup();
+		}
 	});
 });
 

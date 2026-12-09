@@ -39,6 +39,8 @@ function ViewingSystemHomePage(props: ComponentProps<typeof ProductionViewingSys
 const isMobileViewportForTest = vi.hoisted(() => ({ value: false }));
 vi.mock("@/hooks/use-is-mobile", () => ({ useIsMobile: () => isMobileViewportForTest.value }));
 vi.mock("@/runtime/local-kanban-instance-identity-query", () => ({
+	getCachedLocalKanbanInstanceIdentity: () => null,
+	subscribeLocalKanbanInstanceIdentity: () => () => {},
 	readLocalKanbanInstanceIdentity: vi.fn(async () => ({
 		persistentKanbanInstanceId: "wsbwsbwsbwsb",
 		displayName: "ws-b",

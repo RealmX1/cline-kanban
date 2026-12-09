@@ -4,9 +4,10 @@ import {
 	resolveLastEffectiveAgentConversationActivityObservation,
 } from "@runtime-agent-conversation-activity-observation";
 import { resolveSessionFacets } from "@runtime-session-activity";
-import { FileText, MessageCircleQuestion, MessagesSquare, Plus } from "lucide-react";
+import { FileText, History, MessageCircleQuestion, MessagesSquare, Plus, Users } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getAgentVisual } from "@/components/agent-visual";
 import { ConversationSessionNameEditor } from "@/components/conversation-session-name-editor";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { TruncatedIdentifierChipWithCopyOnClick } from "@/components/shared/truncated-identifier-chip-with-copy-on-click";
@@ -19,18 +20,52 @@ import { buildProjectTaskDeepLinkUrl } from "@/hooks/app-utils";
 import { useSharedCoarseClockTimestampMs } from "@/hooks/use-shared-coarse-clock";
 import type { RuntimeAgentDefinition, RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import {
+	clearActiveTaskConversationSessionsPanelIdentityIfMatching,
 	openSideSessionCreationWorkbench,
 	refreshSideSessionCreationWorkbenchContext,
+	setActiveTaskConversationSessionsPanelIdentity,
 } from "@/state/side-session-creation-workbench-store";
 import { LocalStorageKey, readLocalStorageItem, writeLocalStorageItem } from "@/storage/local-storage-store";
 import type { BoardCard } from "@/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
+import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "./cross-project-recently-active-task-switcher-host-context";
 import { IndependentTaskCreationAction } from "./independent-task-creation-action";
 import { TaskMainSessionHandoverAction } from "./task-main-session-handover-action";
 
 type TaskOriginalPromptCard = Pick<BoardCard, "title" | "prompt" | "images" | "createdAt">;
 
 type NewTaskConversationSessionContextSource = "started_from_scratch" | "forked_from_main_current_turn";
+
+function formatConversationSessionAgentLabel(agentId: RuntimeAgentId | null | undefined): string | null {
+	if (!agentId) {
+		return null;
+	}
+	return agentId === "cline" ? "Cline（已退役）" : (getRuntimeAgentCatalogEntry(agentId)?.label ?? agentId);
+}
+
+function resolveSideConversationSessionRolePresentation(
+	metadata: NonNullable<RuntimeTaskSessionSummary["taskConversationSessionMetadata"]>,
+): { label: string; icon: ReactNode } {
+	if (
+		metadata.taskConversationSessionHasHeldMainResponsibility ||
+		metadata.taskConversationSessionRoleAtCreation === "main"
+	) {
+		return {
+			label: "前主会话",
+			icon: <History size={13} className="shrink-0 text-text-secondary" />,
+		};
+	}
+	if (metadata.taskConversationSessionRole === "task_collaborator") {
+		return {
+			label: "协作会话",
+			icon: <Users size={13} className="shrink-0 text-status-blue" />,
+		};
+	}
+	return {
+		label: "By the way",
+		icon: <MessageCircleQuestion size={13} className="shrink-0 text-status-purple" />,
+	};
+}
 
 interface CreateTaskConversationSessionRequest {
 	agentId: RuntimeAgentId;
@@ -195,6 +230,11 @@ export function TaskConversationSessionsPanel({
 	) => Promise<{ ok: boolean; message?: string }>;
 }): React.ReactElement {
 	const elapsedNowMs = useSharedCoarseClockTimestampMs();
+	const switcherHost = useCrossProjectRecentlyActiveTaskSwitcherHostContext();
+	const currentProjectDisplayName = useMemo(
+		() => (workspaceId ? switcherHost?.projects.find((project) => project.id === workspaceId)?.name : undefined),
+		[switcherHost?.projects, workspaceId],
+	);
 	const [isOriginalPromptDialogOpen, setIsOriginalPromptDialogOpen] = useState(false);
 	const panelMounted = useRef(true);
 	const displayedTaskIdentity = JSON.stringify([
@@ -205,15 +245,23 @@ export function TaskConversationSessionsPanel({
 	const displayedTaskIdentityRef = useRef(displayedTaskIdentity);
 	displayedTaskIdentityRef.current = displayedTaskIdentity;
 	useEffect(() => {
+		if (!workspaceId || !taskCard) return;
+		setActiveTaskConversationSessionsPanelIdentity(displayedTaskIdentity);
+		return () => {
+			clearActiveTaskConversationSessionsPanelIdentityIfMatching(displayedTaskIdentity);
+		};
+	}, [workspaceId, taskCard, displayedTaskIdentity]);
+	useEffect(() => {
 		if (workspaceId && taskCard)
 			refreshSideSessionCreationWorkbenchContext({
 				workspaceId,
+				...(currentProjectDisplayName ? { projectName: currentProjectDisplayName } : {}),
 				task: taskCard,
 				mainSessionSummary,
 				taskSessions,
 				agentId: effectiveAgentId,
 			});
-	}, [workspaceId, taskCard, mainSessionSummary, taskSessions, effectiveAgentId]);
+	}, [workspaceId, currentProjectDisplayName, taskCard, mainSessionSummary, taskSessions, effectiveAgentId]);
 	useEffect(
 		() => () => {
 			panelMounted.current = false;
@@ -280,6 +328,7 @@ export function TaskConversationSessionsPanel({
 						if (!workspaceId || !taskCard) return;
 						openSideSessionCreationWorkbench({
 							workspaceId,
+							...(currentProjectDisplayName ? { projectName: currentProjectDisplayName } : {}),
 							task: taskCard,
 							mainSessionSummary,
 							agentId: effectiveAgentId,
@@ -321,43 +370,66 @@ export function TaskConversationSessionsPanel({
 					    故两者作为兄弟元素放进同一个 relative 容器，前者绝对定位到右下角。 */}
 				{/* 底色挂在容器上而不是 button 上：id 条是 button 的兄弟节点（见下），底色留在 button 上
 					    会让同一张卡片视觉上裂成两半。 */}
-				<div
-					className={cn(
-						"relative mb-1 rounded-md hover:bg-surface-3",
-						selectedTaskConversationSessionId === mainSessionSummary.taskId && "bg-surface-3",
-					)}
-				>
-					<button
-						type="button"
-						className="w-full rounded-md px-2 pb-1 pt-2 text-left"
-						data-task-conversation-session-id={mainSessionSummary.taskId}
-						aria-current={selectedTaskConversationSessionId === mainSessionSummary.taskId ? "true" : undefined}
-						onClick={() => selectSession(mainSessionSummary)}
-					>
-						<div className="flex items-center gap-2">
-							<span className="text-xs font-medium text-text-primary">
-								{mainSessionSummary.taskConversationSessionMetadata?.conversationSessionName || "Main session"}
-							</span>
-							<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 text-[11px] text-text-tertiary">
-								<TaskConversationSessionActivityTimeBadge summary={mainSessionSummary} nowMs={elapsedNowMs} />
-								<span>{getSessionStatusLabel(mainSessionSummary)}</span>
-							</span>
+				{(() => {
+					// 历史主会话缺少 agentId 时不回退到项目默认 effectiveAgentId，避免把当前默认配置伪装成历史会话身份。
+					const mainSessionAgentId = mainSessionSummary.agentId;
+					const mainAgentVisual = getAgentVisual(mainSessionAgentId);
+					const MainAgentIcon = mainAgentVisual.Icon;
+					const mainAgentLabel = formatConversationSessionAgentLabel(mainSessionAgentId);
+					return (
+						<div
+							className={cn(
+								"relative mb-1 rounded-md hover:bg-surface-3",
+								selectedTaskConversationSessionId === mainSessionSummary.taskId && "bg-surface-3",
+							)}
+						>
+							<button
+								type="button"
+								className="w-full rounded-md px-2 pb-1 pt-2 text-left"
+								data-task-conversation-session-id={mainSessionSummary.taskId}
+								aria-current={
+									selectedTaskConversationSessionId === mainSessionSummary.taskId ? "true" : undefined
+								}
+								onClick={() => selectSession(mainSessionSummary)}
+							>
+								<div className="flex flex-wrap items-center gap-2">
+									<span className="text-xs font-medium text-text-primary">
+										{mainSessionSummary.taskConversationSessionMetadata?.conversationSessionName ||
+											"Main session"}
+									</span>
+									{mainAgentLabel ? (
+										<span className="inline-flex items-center gap-1 text-[11px] text-text-tertiary">
+											<MainAgentIcon size={11} className={cn("shrink-0", mainAgentVisual.className)} />
+											<span>{mainAgentLabel}</span>
+										</span>
+									) : null}
+									<span className="ml-auto inline-flex shrink-0 items-center gap-1.5 text-[11px] text-text-tertiary">
+										<TaskConversationSessionActivityTimeBadge
+											summary={mainSessionSummary}
+											nowMs={elapsedNowMs}
+										/>
+										<span>{getSessionStatusLabel(mainSessionSummary)}</span>
+									</span>
+								</div>
+								<p className="mt-1 line-clamp-2 pr-9 text-xs text-text-secondary">
+									{mainSessionUserMessagePreview}
+								</p>
+							</button>
+							<TaskConversationSessionIdentifierChips
+								summary={mainSessionSummary}
+								taskConversationSessionId={mainSessionSummary.taskId}
+							/>
+							<Button
+								variant="ghost"
+								size="sm"
+								icon={<FileText size={14} />}
+								onClick={() => setIsOriginalPromptDialogOpen(true)}
+								aria-label="View the original prompt for this task"
+								className={cn("absolute bottom-1 right-1", MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
+							/>
 						</div>
-						<p className="mt-1 line-clamp-2 pr-9 text-xs text-text-secondary">{mainSessionUserMessagePreview}</p>
-					</button>
-					<TaskConversationSessionIdentifierChips
-						summary={mainSessionSummary}
-						taskConversationSessionId={mainSessionSummary.taskId}
-					/>
-					<Button
-						variant="ghost"
-						size="sm"
-						icon={<FileText size={14} />}
-						onClick={() => setIsOriginalPromptDialogOpen(true)}
-						aria-label="View the original prompt for this task"
-						className={cn("absolute bottom-1 right-1", MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
-					/>
-				</div>
+					);
+				})()}
 				<TaskOriginalPromptDialog
 					open={isOriginalPromptDialogOpen}
 					card={mainSessionOriginalPromptCard}
@@ -376,6 +448,10 @@ export function TaskConversationSessionsPanel({
 						handoffObservation !== null &&
 						(readUserHandoffObservedAtMsBySessionId[summary.taskId] ?? 0) < handoffObservation.observedAtMs &&
 						selectedTaskConversationSessionId !== summary.taskId;
+					const rolePresentation = resolveSideConversationSessionRolePresentation(metadata);
+					const sideAgentVisual = getAgentVisual(summary.agentId);
+					const SideAgentIcon = sideAgentVisual.Icon;
+					const sideAgentLabel = formatConversationSessionAgentLabel(summary.agentId) ?? "未知 Agent";
 					return (
 						// id 复制芯片是 button，不能嵌进这个整行可点的 button 里（嵌套 button 是无效 HTML），
 						// 故与它并列放进同一个容器；底色同样挂在容器上，保持一张卡片的观感。
@@ -399,17 +475,11 @@ export function TaskConversationSessionsPanel({
 											{metadata.conversationSessionName}
 										</span>
 									)}
-									<MessageCircleQuestion size={13} className="text-status-purple" />
-									<span className="text-xs font-medium text-text-primary">
-										{metadata.taskConversationSessionHasHeldMainResponsibility ||
-										metadata.taskConversationSessionRoleAtCreation === "main"
-											? "前主会话"
-											: metadata.taskConversationSessionRole === "task_collaborator"
-												? "协作会话"
-												: "By the way"}
-									</span>
-									<span className="text-[11px] text-text-tertiary">
-										{getRuntimeAgentCatalogEntry(summary.agentId ?? "codex")?.label ?? summary.agentId}
+									{rolePresentation.icon}
+									<span className="text-xs font-medium text-text-primary">{rolePresentation.label}</span>
+									<span className="inline-flex items-center gap-1 text-[11px] text-text-tertiary">
+										<SideAgentIcon size={11} className={cn("shrink-0", sideAgentVisual.className)} />
+										<span>{sideAgentLabel}</span>
 									</span>
 									{hasUnreadCompletion ? (
 										<span role="img" className="h-2 w-2 rounded-full bg-accent" aria-label="Unread answer" />

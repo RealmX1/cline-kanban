@@ -1,5 +1,6 @@
 import { parseAdditionalAgentStartupArguments } from "@runtime-parse-additional-agent-startup-arguments";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogDescription, DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -41,17 +42,46 @@ function AgentSessionRestartWithAdditionalStartupArgumentsDialogForm({
 	const [errorMessage, setErrorMessage] = useState<string | null>(null);
 	const [isSubmitting, setIsSubmitting] = useState(false);
 	const submissionInProgressRef = useRef(false);
+	const submissionProgress = useFloatingFormSubmissionProgress();
+	const clearSubmissionProgress = submissionProgress.clear;
+	useEffect(() => {
+		if (!open) {
+			clearSubmissionProgress();
+		}
+	}, [open, clearSubmissionProgress]);
 	const submitRestartWithAdditionalStartupArguments = async () => {
 		if (submissionInProgressRef.current || disabled) return;
 		setErrorMessage(null);
+		let arguments_: string[];
 		try {
-			const arguments_ = parseAdditionalAgentStartupArguments(argumentText);
-			submissionInProgressRef.current = true;
-			setIsSubmitting(true);
-			await onRestartAgentSession(arguments_);
-			onOpenChange(false);
+			arguments_ = parseAdditionalAgentStartupArguments(argumentText);
 		} catch (error) {
 			setErrorMessage(error instanceof Error ? error.message : String(error));
+			return;
+		}
+		submissionInProgressRef.current = true;
+		setIsSubmitting(true);
+		submissionProgress.begin({
+			currentStageLabel: "正在停止当前会话并带参数重启…",
+			stages: [
+				{ id: "parsing_args", label: "校验附加启动参数" },
+				{ id: "restarting_session", label: "停止当前会话并带参数重启" },
+			],
+			activeStageId: "restarting_session",
+			detailSummary: arguments_.length > 0 ? `附加参数：${arguments_.join(" ")}` : "使用当前设置重启",
+			diagnostics: { agentId, argumentCount: arguments_.length },
+		});
+		try {
+			await onRestartAgentSession(arguments_);
+			submissionProgress.complete({ currentStageLabel: "会话已重启" });
+			clearSubmissionProgress();
+			onOpenChange(false);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			setErrorMessage(message);
+			submissionProgress.fail(message, {
+				diagnostics: { agentId, argumentCount: arguments_.length },
+			});
 		} finally {
 			submissionInProgressRef.current = false;
 			setIsSubmitting(false);
@@ -64,6 +94,7 @@ function AgentSessionRestartWithAdditionalStartupArgumentsDialogForm({
 	return (
 		<Dialog
 			open={open}
+			submissionProgress={submissionProgress.progress}
 			onOpenChange={(nextOpen) => {
 				if (!submissionInProgressRef.current) onOpenChange(nextOpen);
 			}}
