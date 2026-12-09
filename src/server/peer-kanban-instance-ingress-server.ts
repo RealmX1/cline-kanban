@@ -10,6 +10,8 @@ import {
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
 	type PeerKanbanInstanceAccessorPrincipal,
 	type PeerKanbanInstanceAccessPermissionLevel,
+	type PeerKanbanInstanceActiveIncomingConnectionCounts,
+	type PeerKanbanInstanceActiveIncomingConnectionsOverview,
 	type PeerKanbanInstanceIngressListenerSettings,
 } from "../core/peer-kanban-instance-access-contract";
 import { PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_PROTOCOL_VERSION } from "../core/peer-kanban-instance-ingress-procedure-classification";
@@ -25,7 +27,10 @@ import {
 	findIssuedPeerKanbanInstanceAccessGrantById,
 } from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
 import { recordPeerKanbanInstanceIngressAccess } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
-import { recordActivePeerKanbanInstanceIngressListener } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import {
+	recordActivePeerKanbanInstanceIngressListener,
+	recordPeerKanbanInstanceIngressListenerFailure,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
 import {
 	type LoadedPeerKanbanInstanceIngressTlsMaterial,
 	loadConfiguredPeerIngressTlsMaterial,
@@ -83,6 +88,8 @@ export interface PeerKanbanInstanceIngressServerManager {
 	reconcileWithPersistedSettings: () => Promise<PeerKanbanInstanceIngressListenerSettings | null>;
 	// grant 被撤销或降档后调用：立即断开那些 grant 已不再允许的长连接（终端）。不调用也会被定时复核发现。
 	disconnectLiveConnectionsNoLongerPermittedByTheirGrant: () => Promise<void>;
+	// 实时统计当前活跃的来访状态流、任务终端与二进制材料流连接数（按总计与 grantId 聚合）。
+	getActiveIncomingConnections: () => PeerKanbanInstanceActiveIncomingConnectionsOverview;
 	close: () => Promise<void>;
 }
 
@@ -685,6 +692,12 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 	const scheduleListenRetry = (reasonMessage: string, listener: PeerKanbanInstanceIngressListenerSettings): void => {
 		// 入口起不来（端口被占、地址还没就绪、证书暂不可读）不能拖垮本机看板：告警后继续，并按退避间隔自动重试——
 		// 开机时网络地址晚于 runtime 就绪是常态，而这台机器可能没有人能上去手动重试。
+		const now = Date.now();
+		recordPeerKanbanInstanceIngressListenerFailure({
+			message: reasonMessage,
+			occurredAtEpochMs: now,
+			nextRetryAtEpochMs: now + listenRetryDelayMs,
+		});
 		deps.warn(
 			`对端入口未能在 ${listener.host}:${listener.port} 监听，其他实例暂时无法访问本实例，${Math.round(
 				listenRetryDelayMs / 1000,
@@ -698,10 +711,45 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		listenRetryDelayMs = Math.min(listenRetryDelayMs * 2, LISTEN_RETRY_MAXIMUM_DELAY_MS);
 	};
 
+	const getActiveIncomingConnections = (): PeerKanbanInstanceActiveIncomingConnectionsOverview => {
+		const byGrantId: Record<string, PeerKanbanInstanceActiveIncomingConnectionCounts> = {};
+		const ensureGrantEntry = (grantId: string): PeerKanbanInstanceActiveIncomingConnectionCounts => {
+			const existing = byGrantId[grantId];
+			if (existing) return existing;
+			const created: PeerKanbanInstanceActiveIncomingConnectionCounts = {
+				stateStreamCount: 0,
+				terminalCount: 0,
+				materialStreamCount: 0,
+			};
+			byGrantId[grantId] = created;
+			return created;
+		};
+		let stateStreamCount = 0;
+		for (const [grantId, sockets] of liveStateStreamSocketsByGrantId) {
+			if (sockets.size === 0) continue;
+			stateStreamCount += sockets.size;
+			ensureGrantEntry(grantId).stateStreamCount = sockets.size;
+		}
+		let terminalCount = 0;
+		for (const [grantId, sockets] of liveTerminalSocketsByGrantId) {
+			if (sockets.size === 0) continue;
+			terminalCount += sockets.size;
+			ensureGrantEntry(grantId).terminalCount = sockets.size;
+		}
+		let materialStreamCount = 0;
+		for (const [grantId, streams] of liveMaterialStreamsByGrantId) {
+			if (streams.size === 0) continue;
+			materialStreamCount += streams.size;
+			ensureGrantEntry(grantId).materialStreamCount = streams.size;
+		}
+		return { stateStreamCount, terminalCount, materialStreamCount, byGrantId };
+	};
+
 	const reconcile = async (): Promise<PeerKanbanInstanceIngressListenerSettings | null> => {
 		cancelListenRetry();
 		let wanted: PeerKanbanInstanceIngressListenerSettings | null = null;
 		let nextPolicySignature: string | null = null;
+		let settingsReadErrorMessage: string | null = null;
 		if (!closed) {
 			try {
 				const localSettings = await readPeerKanbanInstanceAccessLocalSettings();
@@ -709,7 +757,8 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				nextPolicySignature = `${localSettings.acceptsNewTasksFromPeerInstances}:${localSettings.releasesTasksToPeerInstances}`;
 			} catch (error) {
 				// 设置文件读不出来或内容不合法：按「不开入口」处理并告警。入口是可选能力，不能让它拖垮本机看板的启动。
-				deps.warn(`对端入口设置无法读取，入口保持关闭：${error instanceof Error ? error.message : String(error)}`);
+				settingsReadErrorMessage = error instanceof Error ? error.message : String(error);
+				deps.warn(`对端入口设置无法读取，入口保持关闭：${settingsReadErrorMessage}`);
 			}
 		}
 		let wantedTlsMaterial: LoadedPeerKanbanInstanceIngressTlsMaterial | null = null;
@@ -735,6 +784,17 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				wantedTlsFingerprint,
 			)
 		) {
+			if (!wanted) {
+				recordPeerKanbanInstanceIngressListenerFailure(
+					settingsReadErrorMessage
+						? {
+								message: `对端入口设置无法读取：${settingsReadErrorMessage}`,
+								occurredAtEpochMs: Date.now(),
+								nextRetryAtEpochMs: null,
+							}
+						: null,
+				);
+			}
 			if (nextPolicySignature !== null) {
 				const policyChanged =
 					lastObservedLocalPeerAccessPolicySignature !== null &&
@@ -750,7 +810,18 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			lastObservedLocalPeerAccessPolicySignature = nextPolicySignature;
 		}
 		await stopActive();
-		if (!wanted) return null;
+		if (!wanted) {
+			recordPeerKanbanInstanceIngressListenerFailure(
+				settingsReadErrorMessage
+					? {
+							message: `对端入口设置无法读取：${settingsReadErrorMessage}`,
+							occurredAtEpochMs: Date.now(),
+							nextRetryAtEpochMs: null,
+						}
+					: null,
+			);
+			return null;
+		}
 		const connectedSockets = new Set<Socket>();
 		const server: Server = wantedTlsMaterial
 			? createHttpsServer(
@@ -886,12 +957,14 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 	return {
 		reconcileWithPersistedSettings: () => enqueue(reconcile),
 		disconnectLiveConnectionsNoLongerPermittedByTheirGrant,
+		getActiveIncomingConnections,
 		close: () =>
 			enqueue(async () => {
 				closed = true;
 				cancelListenRetry();
 				if (liveConnectionGrantRecheckTimer) clearInterval(liveConnectionGrantRecheckTimer);
 				liveConnectionGrantRecheckTimer = null;
+				recordPeerKanbanInstanceIngressListenerFailure(null);
 				await stopActive();
 			}),
 	};

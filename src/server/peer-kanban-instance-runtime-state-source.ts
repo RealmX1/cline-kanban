@@ -29,6 +29,7 @@ import {
 	clearRuntimePeerKanbanInstanceTracking,
 	getPeerKanbanInstanceConfigurationGeneration,
 	getRuntimeActiveIngressEndpointIdForPeer,
+	recordLastObservedOwningDisplayNameForPeer,
 	recordRuntimePeerKanbanInstanceLiveObservation,
 	setRuntimeActiveIngressEndpointIdForPeer,
 } from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
@@ -141,7 +142,7 @@ function toProjectSummaries(
 			: resolvePeerKanbanInstanceTransportSecurityMode(activeBaseUrl, record?.tlsCertificateSha256Fingerprint);
 	const owningPeerKanbanInstance = {
 		persistentKanbanInstanceId: catalog.peer.persistentKanbanInstanceId,
-		displayName: catalog.peer.displayName,
+		displayName: record?.displayName ?? catalog.peer.displayName,
 		grantId: catalog.peer.grantId,
 		reachabilityStatus: catalog.reachability.status,
 		lastSuccessfulReadAtEpochMs: catalog.lastSuccessfulReadAtEpochMs,
@@ -471,6 +472,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 						primaryRecoveryConsecutiveSuccessesByPeerAndEndpoint.delete(counterKey);
 						continue;
 					}
+					recordLastObservedOwningDisplayNameForPeer(peerId, handshake.owningDisplayName);
 					lastObservedLatencyMsByPeerId.set(peerId, Math.max(0, Date.now() - startedAt));
 					const successes = (primaryRecoveryConsecutiveSuccessesByPeerAndEndpoint.get(counterKey) ?? 0) + 1;
 					primaryRecoveryConsecutiveSuccessesByPeerAndEndpoint.set(counterKey, successes);
@@ -540,6 +542,7 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 						return "stale_configuration";
 					}
 					if (handshake.owningPersistentKanbanInstanceId !== latestRecord.persistentKanbanInstanceId) continue;
+					recordLastObservedOwningDisplayNameForPeer(peerId, handshake.owningDisplayName);
 					lastObservedLatencyMsByPeerId.set(peerId, Math.max(0, Date.now() - startedAt));
 					setRuntimeActiveIngressEndpointIdForPeer(
 						peerId,
@@ -1114,6 +1117,13 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		pairedPeerRecordByPeerId.clear();
 		for (const record of records) {
 			pairedPeerRecordByPeerId.set(record.persistentKanbanInstanceId, record);
+			const existingCatalog = catalogByPeerId.get(record.persistentKanbanInstanceId);
+			if (existingCatalog) {
+				catalogByPeerId.set(record.persistentKanbanInstanceId, {
+					...existingCatalog,
+					peer: summarizePairedPeerRecord(record),
+				});
+			}
 		}
 		for (const peerId of [...catalogByPeerId.keys()]) {
 			if (pairedPeerIdsInOrder.includes(peerId)) continue;

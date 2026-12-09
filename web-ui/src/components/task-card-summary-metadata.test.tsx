@@ -10,6 +10,8 @@ import { getTaskWorkspaceInfo, setTaskWorkspaceInfo, toTaskWorkspaceSnapshot } f
 import type { ReviewTaskWorkspaceSnapshot } from "@/types";
 
 vi.mock("@/runtime/local-kanban-instance-identity-query", () => ({
+	getCachedLocalKanbanInstanceIdentity: () => null,
+	subscribeLocalKanbanInstanceIdentity: () => () => {},
 	readLocalKanbanInstanceIdentity: vi.fn(async () => ({
 		persistentKanbanInstanceId: "wsbwsbwsbwsb",
 		displayName: "ws-b",
