@@ -66,6 +66,7 @@ import {
 import { persistHandedToHarnessSystemPromptSnapshot } from "../state/workspace-state";
 import { buildKanbanTaskAgentSessionWorkUnitIdentityEnvironment } from "../terminal/kanban-task-agent-session-work-unit-identity-environment";
 import { PreLaunchGateRejectedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
+import { ensureTaskScratchDirectory } from "../workspace/task-scratch-directory";
 import {
 	AcpClientConnectionRuntime,
 	type AcpConnectionClosedDetail,
@@ -629,6 +630,12 @@ export class AcpTaskSessionService {
 			if (!isCurrentLaunch()) {
 				restorePreviousStartRequest();
 				return this.getSummary(request.taskId) ?? cloneAcpSummary(entry.summary);
+			}
+			if (this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment) {
+				await ensureTaskScratchDirectory({
+					workspaceId: this.kanbanWorkspaceIdentityForTaskAgentSessionEnvironment.workspaceId,
+					taskId: request.workspaceTaskId ?? request.taskId,
+				}).catch(() => undefined);
 			}
 			const connection = await this.connectionRuntime.startTaskConnection({
 				beforeAgentProcessLaunch: request.beforeAgentProcessLaunch

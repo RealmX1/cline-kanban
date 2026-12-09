@@ -1,4 +1,5 @@
 import { resolveKanbanCommandParts } from "../core/kanban-command";
+import { KANBAN_TASK_SCRATCH_DIR_ENV, resolveTaskScratchDirectoryPath } from "../workspace/task-scratch-directory";
 import { KANBAN_HOOK_TASK_ID_ENV, KANBAN_HOOK_WORKSPACE_ID_ENV } from "./hook-runtime-context";
 
 // 卡片 agent 会话的「工作单元身份」环境变量（dd2db §R3 R3.3 1a：三种 transport 注入 KANBAN_*）。
@@ -23,6 +24,10 @@ export function buildKanbanTaskAgentSessionWorkUnitIdentityEnvironment(input: {
 		KANBAN_TASK_CONVERSATION_SESSION_ID: input.kanbanTaskConversationSessionId,
 		KANBAN_PROJECT_PATH: input.workspaceRepositoryPath,
 		CLINE_KANBAN_PROJECT_PATH: input.workspaceRepositoryPath,
+		[KANBAN_TASK_SCRATCH_DIR_ENV]: resolveTaskScratchDirectoryPath({
+			workspaceId: input.workspaceId,
+			taskId: input.workspaceTaskId,
+		}),
 		[KANBAN_HOOK_TASK_ID_ENV]: input.kanbanTaskConversationSessionId,
 		[KANBAN_HOOK_WORKSPACE_ID_ENV]: input.workspaceId,
 	};
@@ -41,6 +46,7 @@ export const KANBAN_RUNTIME_INHERITED_WORK_UNIT_IDENTITY_ENVIRONMENT_VARIABLE_NA
 	"KANBAN_TASK_CONVERSATION_SESSION_ID",
 	"KANBAN_PROJECT_PATH",
 	"CLINE_KANBAN_PROJECT_PATH",
+	KANBAN_TASK_SCRATCH_DIR_ENV,
 	KANBAN_HOOK_TASK_ID_ENV,
 	KANBAN_HOOK_WORKSPACE_ID_ENV,
 	"CLAUDE_CODE_SESSION_ID",

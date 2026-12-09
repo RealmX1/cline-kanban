@@ -59,6 +59,7 @@ import {
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
 import { getTaskIncidentEventArchive } from "../task-incident-event-archive/task-incident-event-archive";
 import { mergeTransferredTaskCommitIntegrationProvenance } from "../workspace/task-commit-integration-provenance";
+import { migrateTaskScratchDirectoryBetweenWorkspaces } from "../workspace/task-scratch-directory";
 import type { ActiveRuntimeSessionShutdownResult } from "./active-runtime-session-shutdown";
 import { projectStoppedRuntimeSessionForSafePersistence } from "./safely-stopped-runtime-session-persistence";
 
@@ -300,6 +301,12 @@ async function mergeAuxiliaryState(receipt: Receipt) {
 	}
 	// 跨设备迁移落盘的任务 Canonical Plan Store 按 workspaceId 分桶：随任务幂等复制到目标项目，避免合并后失联。
 	await migrateTaskCanonicalPlanStoreBetweenWorkspaces({
+		sourceWorkspaceId: receipt.sourceWorkspaceId,
+		targetWorkspaceId: receipt.targetWorkspaceId,
+		tasks: receipt.tasks,
+	});
+	// 任务受管暂存区（KANBAN_TASK_SCRATCH_DIR）按 workspaceId 分桶：幂等复制到目标项目。
+	await migrateTaskScratchDirectoryBetweenWorkspaces({
 		sourceWorkspaceId: receipt.sourceWorkspaceId,
 		targetWorkspaceId: receipt.targetWorkspaceId,
 		tasks: receipt.tasks,

@@ -626,7 +626,11 @@ import {
 	peerTaskClaimCopyAsIndependentTaskRequestSchema,
 	peerTaskClaimCopyAsIndependentTaskResponseSchema,
 	peerTaskClaimDiscardResponseSchema,
+	peerTaskClaimExportTaskCapsuleRequestSchema,
+	peerTaskClaimExportTaskCapsuleResponseSchema,
 	peerTaskClaimIdOnlyRequestSchema,
+	peerTaskClaimImportOfflineCapsuleRequestWithExactlyOneTargetSchema,
+	peerTaskClaimImportOfflineCapsuleResponseSchema,
 	peerTaskClaimListClaimableSourceTasksRequestSchema,
 	peerTaskClaimListClaimableSourceTasksResponseSchema,
 	peerTaskClaimPreviewRequestSchema,
@@ -638,6 +642,8 @@ import {
 	peerTaskClaimStatusResponseSchema,
 	peerTaskClaimStopCopyReconciliationRequestSchema,
 	peerTaskClaimStopCopyReconciliationResponseSchema,
+	peerTaskClaimSyncTerminalStatesToSourcesRequestSchema,
+	peerTaskClaimSyncTerminalStatesToSourcesResponseSchema,
 } from "../core/peer-task-claim-local-contract";
 import {
 	peerTaskReleaseAcknowledgeResponseSchema,
@@ -649,10 +655,14 @@ import {
 	peerTaskReleaseMaterialBlobReadResponseSchema,
 	peerTaskReleasePreviewRequestSchema,
 	peerTaskReleasePreviewResponseSchema,
+	peerTaskReleaseReconcileOfflineCapsuleTakeoverRequestSchema,
+	peerTaskReleaseReconcileOfflineCapsuleTakeoverResponseSchema,
 	peerTaskReleaseRequestResponseSchema,
 	peerTaskReleaseRequestSchema,
 	peerTaskReleaseStatusRequestSchema,
 	peerTaskReleaseStatusResponseSchema,
+	peerTaskReleaseSyncClaimedTaskTerminalStateRequestSchema,
+	peerTaskReleaseSyncClaimedTaskTerminalStateResponseSchema,
 } from "../core/peer-task-claim-protocol-contract";
 import {
 	type ListPermanentlyDeletedTaskCardsRequest,
@@ -4254,6 +4264,22 @@ const runtimeApplicationTaskPeerReleaseProcedureRouter = t.router({
 			const { origin, service } = requirePeerTaskReleaseContext(ctx);
 			return await service.cancelFromClaimingInstance(ctx.workspaceScope, origin, input.claimId);
 		}),
+	// 离线冷导入（Task Capsule v1）重连合龙（D1 推荐方案）：只由来访实例的 runtime 作业直接调用。
+	reconcileOfflineCapsuleTakeover: workspaceProcedure
+		.input(peerTaskReleaseReconcileOfflineCapsuleTakeoverRequestSchema)
+		.output(peerTaskReleaseReconcileOfflineCapsuleTakeoverResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.reconcileOfflineCapsuleTakeover(ctx.workspaceScope, origin, input);
+		}),
+	// B→A 墓碑终态同步（D3 推荐方案）：只由来访实例的 runtime 作业直接调用。
+	syncClaimedTaskTerminalState: workspaceProcedure
+		.input(peerTaskReleaseSyncClaimedTaskTerminalStateRequestSchema)
+		.output(peerTaskReleaseSyncClaimedTaskTerminalStateResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.syncClaimedTaskTerminalState(ctx.workspaceScope, origin, input);
+		}),
 	// 所属用户在本机取消进行中的迁出（commit 之前）。不在对端分类表里，来访实例调用一律被拒。
 	cancelAsOwningUser: workspaceProcedure
 		.input(peerTaskReleaseClaimIdRequestSchema)
@@ -4375,6 +4401,39 @@ const runtimeApplicationPeerTaskClaimProcedureRouter = t.router({
 		.output(peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema)
 		.query(
 			async ({ ctx, input }) => await ctx.peerTaskClaimApi.readSourceRelationNeighborhoodSnapshot(input.claimId),
+		),
+	// 任务级一致性快照导出（Task Capsule v1）：仅限本机调用，对来访实例默认 FORBIDDEN。
+	exportTaskCapsule: localPeerTaskClaimProcedure
+		.input(peerTaskClaimExportTaskCapsuleRequestSchema)
+		.output(peerTaskClaimExportTaskCapsuleResponseSchema)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi.exportTaskCapsule(input).catch(rethrowPeerTaskClaimRequestError),
+		),
+	// 突然断连高保真服务端冷导入（策略 A）：仅限本机调用，对来访实例默认 FORBIDDEN。
+	importOfflineCapsule: localPeerTaskClaimProcedure
+		.input(peerTaskClaimImportOfflineCapsuleRequestWithExactlyOneTargetSchema)
+		.output(peerTaskClaimImportOfflineCapsuleResponseSchema)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi
+					.importOfflineCapsule(
+						input,
+						await resolvePeerTaskClaimInitiator(ctx, input.boardMutationInitiatorOfClaimedTaskCards),
+						{
+							registerTargetProject: (request) =>
+								ctx.projectsApi.addProject(null, request, ctx.kanbanRequestOriginActorEvidence),
+						},
+					)
+					.catch(rethrowPeerTaskClaimRequestError),
+		),
+	// 批量将本机已结案/已删除认领卡的终态追补同步给来源实例（根治存量 Review 幽灵卡）。
+	syncTerminalStatesToSources: localPeerTaskClaimProcedure
+		.input(peerTaskClaimSyncTerminalStatesToSourcesRequestSchema)
+		.output(peerTaskClaimSyncTerminalStatesToSourcesResponseSchema)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi.syncTerminalStatesToSources(input).catch(rethrowPeerTaskClaimRequestError),
 		),
 });
 

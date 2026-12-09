@@ -1,5 +1,6 @@
 import type { RuntimeBoardCard } from "../core/api-contract";
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "../core/peer-task-claim-contract";
+import { resolveTaskPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import type { TaskMutationIntentWithResolvedActor } from "./workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { loadWorkspaceBoardById, mutateWorkspaceState } from "./workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "./workspace-task-execution-fence-registries";
@@ -29,6 +30,9 @@ export interface TaskPeerInstanceOwnershipTransferCardWrite {
 	// 可选：写入前卡片上的角色也必须是这个（同一 claimId 在迁出与认领两侧角色不同，复制卡转认领时要确认仍是复制卡）。
 	expectedRoleBeforeWrite?: RuntimeTaskPeerInstanceOwnershipTransfer["role"];
 	nextTransfer: RuntimeTaskPeerInstanceOwnershipTransfer | undefined;
+	// 可选（D3 推荐方案）：将已迁出墓碑卡（role=releasing_to_peer_instance, phase=released）原子移入 trash 列，
+	// 消除旧机上的 Review 幽灵卡，同时严守 I4 不触碰原工作树或 refs。
+	moveReleasedTombstoneToTrash?: boolean;
 	intent: TaskMutationIntentWithResolvedActor;
 }
 
@@ -36,11 +40,9 @@ function isLoosening(
 	before: RuntimeTaskPeerInstanceOwnershipTransfer | undefined,
 	after: RuntimeTaskPeerInstanceOwnershipTransfer | undefined,
 ): boolean {
-	if (!before) return false;
-	if (!after) return true;
 	return (
-		(after.role === "claimed_from_peer_instance" && after.phase === "active") ||
-		after.role === "copied_from_peer_instance_without_release_evidence"
+		resolveTaskPeerInstanceOwnershipTransferExecutionBlock(before) !== null &&
+		resolveTaskPeerInstanceOwnershipTransferExecutionBlock(after) === null
 	);
 }
 
@@ -57,7 +59,12 @@ export async function writeTaskCardPeerInstanceOwnershipTransfer(
 	try {
 		const response = await mutateWorkspaceState<RuntimeBoardCard>(write.workspacePath, write.intent, (state) => {
 			let written: RuntimeBoardCard | null = null;
-			const columns = state.board.columns.map((column) => {
+			let sourceColumnId: string | null = null;
+			const shouldMoveReleasedTombstoneToTrash =
+				write.moveReleasedTombstoneToTrash === true &&
+				write.nextTransfer?.role === "releasing_to_peer_instance" &&
+				write.nextTransfer.phase === "released";
+			const updatedColumns = state.board.columns.map((column) => {
 				const index = column.cards.findIndex((card) => card.id === write.taskId);
 				if (index < 0) return column;
 				const card = column.cards[index] as RuntimeBoardCard;
@@ -73,13 +80,24 @@ export async function writeTaskCardPeerInstanceOwnershipTransfer(
 					);
 				const { taskPeerInstanceOwnershipTransfer: _previous, ...rest } = card;
 				written = write.nextTransfer ? { ...rest, taskPeerInstanceOwnershipTransfer: write.nextTransfer } : rest;
+				sourceColumnId = column.id;
+				if (shouldMoveReleasedTombstoneToTrash && column.id !== "trash") {
+					return { ...column, cards: column.cards.filter((_, cardIndex) => cardIndex !== index) };
+				}
 				const cards = [...column.cards];
 				cards[index] = written;
 				return { ...column, cards };
 			});
 			if (!written)
 				throw new TaskPeerInstanceOwnershipTransferCardWriteConflictError("任务不在看板上，未写入跨实例认领状态。");
-			return { board: { ...state.board, columns }, value: written };
+			const writtenCard: RuntimeBoardCard = written;
+			const columns =
+				shouldMoveReleasedTombstoneToTrash && sourceColumnId !== "trash"
+					? updatedColumns.map((column) =>
+							column.id === "trash" ? { ...column, cards: [writtenCard, ...column.cards] } : column,
+						)
+					: updatedColumns;
+			return { board: { ...state.board, columns }, value: writtenCard };
 		});
 		if (loosening) registry.setTaskPeerInstanceOwnershipTransfer(write.taskId, write.nextTransfer);
 		return response.value;
