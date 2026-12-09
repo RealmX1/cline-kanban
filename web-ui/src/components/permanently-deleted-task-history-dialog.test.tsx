@@ -84,6 +84,12 @@ describe("已删除 Task 弹窗", () => {
 		const writeText = vi.fn().mockResolvedValue(undefined);
 		Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
 		await mount();
+		const dialogTitle = document.querySelector('[role="dialog"] h2');
+		expect(dialogTitle?.textContent).toContain("已删除 Task");
+		const dialogTitleSvgs = Array.from(dialogTitle?.querySelectorAll("svg") ?? []);
+		expect(dialogTitleSvgs).toHaveLength(1);
+		expect(dialogTitleSvgs[0]?.getAttribute("class") ?? "").not.toContain("lucide-");
+		expect(document.querySelector('[role="dialog"] svg.lucide-trash-2')).toBeNull();
 		expect(
 			document.querySelector('[data-task-card-render-role="permanently_deleted_task_history_card"]'),
 		).toBeTruthy();

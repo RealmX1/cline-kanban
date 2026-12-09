@@ -14,9 +14,10 @@
 
 - 实现位于 `test/utilities/host-test-resource-concurrency-gate.ts`，由 `run-test-projects-with-invoking-repository-mutation-canary.ts` 与 `scripts/run-resource-gated-command.ts` 接入。
 - **跨实例共享锁根**：POSIX 默认 `/tmp/cline-kanban-host-test-gate-<uid>/`（可用 `KANBAN_TEST_RESOURCE_GATE_DIR` 覆盖），确保同一物理机上不同 `$HOME` / `$TMPDIR` 的多 Kanban 实例（生产、`dev:full`、dogfood）与全部 worktree 共享同一物理资源闸门。
-- **三类资源池**：
-  - `heavy-test`（默认容量 `1`，`KANBAN_TEST_HEAVY_SLOT_LIMIT`）：全量 `precommit-safe`、`runtime-integration*`、全量 `web:test` 与宽扇出运行；独占持有期间向子进程注入 `KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE=1`。
-  - `light-test`（默认容量 `3`，`KANBAN_TEST_LIGHT_SLOT_LIMIT`）：显式指定 ≤ 12 个测试文件的定向运行及小范围 `check:task`。
+- **四类资源池**：
+  - `heavy-test`（默认容量 `1`，`KANBAN_TEST_HEAVY_SLOT_LIMIT`）：根全量套件（`check:full` / `test:full`）、`runtime-integration-serial`、含串行清单的调用及宽范围根集成测试；独占持有期间向子进程注入 `KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE=1`。
+  - `medium-test`（默认容量 `1`，`KANBAN_TEST_MEDIUM_SLOT_LIMIT`）：`web:test:full`、`web:test related`、> 12 文件的 `web:test`、纯 `precommit-safe` 关联/目录/批量/全单测（含 `npm run test:precommit` 与 `check:task` 的受影响单测）及 > 12 文件的显式非串行隔离并行集成测试（`--project runtime-integration-parallel` 或 `check:task` 选中的非串行集成集）；不注入 `KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE`（保守 `maxWorkers: 2`），彻底消除 25+ 分钟根全量或主干列车对并行任务卡 `web:test` 与 `check:task` 的队头阻塞。
+  - `light-test`（默认容量 `3`，`KANBAN_TEST_LIGHT_SLOT_LIMIT`）：显式指定 ≤ 12 个非串行测试文件的定向运行及小范围并行集成测试。
   - `typecheck`（默认容量 `2`，`KANBAN_TEST_TYPECHECK_SLOT_LIMIT`）：根与 `web-ui` 的 `tsc --noEmit`。
 - **关键保护**：FIFO 票据排队、死 PID + 进程启动时间签名自动回收、排队超 2 秒向 `stderr` 打印持有者状态、隔离测试子进程自动注入 `KANBAN_TEST_RESOURCE_GATE=off` 防自锁、支持 `KANBAN_TEST_LOW_PRIORITY=1` 降低后台测试优先级。
 - **隔离增量 `tsc` 缓存**：`scripts/run-resource-gated-command.ts` 为 `typecheck` / `web:typecheck` 自动附加 `--incremental --tsBuildInfoFile ~/.cline/kanban-test-ephemeral/tsc-cache/<worktreeSha1>/<project>.tsbuildinfo`（位于工作树外，不触发 mutation canary）。
@@ -34,7 +35,7 @@
 - 实现位于 `scripts/run-affected-checks.ts` 与 `test/affected-integration-test-mapping.ts`：
   - 基于 `git merge-base` + 未提交/未跟踪文件计算变更集；
   - 读取 `web-ui/tsconfig.json` 的 `@runtime-*` 映射表推导前端影响面：纯后端改动自动跳过 `web:typecheck` 与 `web:test`；
-  - 根项目运行 `vitest related --project precommit-safe` + 领域映射的集成测试子集（单卡默认上限 20 文件，超出清单在汇总中提示）；
+  - 根项目先以 TypeScript AST 运行时反向依赖图（过滤 `import type`/`export type`，并识别 `vitest.config.ts` 全局 `setupFiles` 触发项与已删测试路径）估算 `precommit-safe` 扇出：未超预算（默认 60 文件，支持 `test/mainline-test-train-policy.json` `tier1MaxAffectedPrecommitFiles`、`KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES` 或 `--max-precommit-files`，`0` 表示不设上限）时走 `vitest related --project precommit-safe`；命中高扇出或全局 `setupFiles` 超预算时，按「直接改动实存测试（永不截断）→ 非枢纽聚焦依赖（阻断未改动高扇出枢纽穿透）→ 枢纽直接单测 → 其余传递依赖」收敛至预算上限并在汇总中明示溢出数；同时运行领域映射的集成测试子集（默认上限 20 文件，不含串行文件时走 `light-test`/`medium-test`）；`web:test related` 保持精确关联执行（jsdom 全量仅 ~50s 且已隔离于 `medium-test`，Phase 2 `fa3ea` 进一步通过 `web-ui` 子树 OID 收据复用提速）；
   - 比对 `test/mainline-test-train-policy.json` 输出 `highBlastRadiusMatches` 与 `platformSpecificMatches`。
 - 配套慢测试分析工具：`npm run test:profile:slow`（`scripts/profile-vitest-slow-files.ts`）。
 
@@ -61,7 +62,7 @@
 Phase 2 在本仓落地集中测试列车与 Monitor AI，并在验收后将 `test/mainline-test-train-policy.json` 置为 `"enabled": true`：
 
 1. **主干形态与双水位**：允许多张通过 Tier 1 + RVF 的任务直落本地 `main`，列车按 `(osPlatform, cpuArch, nodeVersion)` 维护独立水位 `last_green_<platform>_sha`（本地部署按当前平台水位核验，不另设集成分支）；
-2. **共享验证收据池**：在主机隔离目录（或本机受控共享缓存）按 `(treeOid, suiteScope, runtimeEnvironmentKey)` 留存已验证收据，供 `base-branch-sync` 与 `local-redeployment-validation.ts` 复核并 0 秒复用；
+2. **共享验证收据池与断点增量全量账本**：在主机隔离目录（或本机受控共享缓存）按 `(treeOid, suiteScope, runtimeEnvironmentKey)` 与 `web-ui` / `packages/desktop` 子树 OID 留存已验证收据，供 `base-branch-sync` 与 `local-redeployment-validation.ts` 复核并 0 秒复用；并针对修复循环提供分片/文件级断点增量补测账本，避免修 1 个测试就重跑整套 795 文件；
 3. **集中测试列车**：复用通用 `task command-execution` 与独立只读 worktree，单飞合批推进 `main` 全量验证（包含 `runtime-integration`、`precommit-safe` 与按子树 OID 判定的 `web:test`）；
 4. **Monitor AI 归因与选项 A 自修边界**：
    - 先做 2/2 确定性排抖与跨文件污染告警（防把串扰假红误归因）；

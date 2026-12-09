@@ -8,18 +8,25 @@ import { Spinner } from "@/components/ui/spinner";
 import type { OpenTargetId, OpenTargetOption } from "@/utils/open-targets";
 
 function OpenTargetIcon({ option }: { option: OpenTargetOption }): React.ReactElement {
+	const escapedSrc = option.iconSrc.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+	const maskImage = `url("${escapedSrc}")`;
 	return (
-		<img
-			src={option.iconSrc}
-			alt=""
-			aria-hidden
+		<span
+			aria-hidden="true"
+			data-open-target-icon={option.id}
+			className={cn("inline-block shrink-0", option.iconClassName ?? "text-current")}
 			style={{
 				width: 14,
 				height: 14,
-				display: "block",
-				objectFit: "contain",
-				filter: "brightness(0) invert(1)",
-				opacity: 0.9,
+				backgroundColor: "currentColor",
+				maskImage,
+				WebkitMaskImage: maskImage,
+				maskRepeat: "no-repeat",
+				WebkitMaskRepeat: "no-repeat",
+				maskPosition: "center",
+				WebkitMaskPosition: "center",
+				maskSize: "contain",
+				WebkitMaskSize: "contain",
 			}}
 		/>
 	);
