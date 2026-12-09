@@ -3,7 +3,7 @@ import { expect, type Page, test, type WebSocketRoute } from "@playwright/test";
 test.use({ hasTouch: true });
 const upLabel = "向上滚动，长按加速";
 const downLabel = "向下滚动，长按加速";
-async function openIsolatedMobileFocusView(page: Page, width: number) {
+async function openIsolatedMobileFocusView(page: Page, width: number, agentId = "codex") {
 	await page.setViewportSize({ width, height: 812 });
 	await page.route("**/api/**", (route) => route.abort());
 	const ioSockets = new Map<string, WebSocketRoute>();
@@ -28,13 +28,13 @@ async function openIsolatedMobileFocusView(page: Page, width: number) {
 			);
 		}
 	});
-	await page.route("**/isolated-mobile-focus-view-controls", (route) =>
+	await page.route("**/isolated-mobile-focus-view-controls*", (route) =>
 		route.fulfill({
 			contentType: "text/html",
 			body: "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body></body></html>",
 		}),
 	);
-	await page.goto("/isolated-mobile-focus-view-controls");
+	await page.goto(`/isolated-mobile-focus-view-controls?agentId=${encodeURIComponent(agentId)}`);
 	await page.addScriptTag({
 		type: "module",
 		content: `import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true;`,
@@ -48,7 +48,7 @@ async function openIsolatedMobileFocusView(page: Page, width: number) {
 	return { ioSockets, receivedInputs, receivedInputTimes };
 }
 
-for (const width of [320, 375, 390, 768]) {
+for (const width of [320, 360, 375, 390, 768]) {
 	test(`${width}px 三个区域独立展开且滚轮始终可达`, async ({ page }) => {
 		const errors: string[] = [];
 		page.on("pageerror", (error) => errors.push(error.message));
@@ -73,20 +73,103 @@ for (const width of [320, 375, 390, 768]) {
 		await expect(page.getByRole("button", { name: "Commands", exact: true })).toBeVisible();
 		const measurements = await page.evaluate(() => {
 			const screen = document.querySelector(".kb-terminal-container")!.getBoundingClientRect();
+			const actionGroup = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [data-terminal-virtual-key-group='action']")!
+				.getBoundingClientRect();
+			const directionalGroup = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [data-terminal-virtual-key-group='directional']")!
+				.getBoundingClientRect();
+			const submitGroup = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [data-terminal-virtual-key-group='submit']")!
+				.getBoundingClientRect();
 			const wheel = document
 				.querySelector("[data-terminal-virtual-key-input-bar] [aria-label='滚轮滚动']")!
+				.getBoundingClientRect();
+			const collapseButton = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [aria-label='收起下方按键栏']")!
+				.getBoundingClientRect();
+			const arrowUp = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [aria-label='Arrow up']")!
+				.getBoundingClientRect();
+			const arrowDown = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [aria-label='Arrow down']")!
+				.getBoundingClientRect();
+			const arrowLeft = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [aria-label='Arrow left']")!
+				.getBoundingClientRect();
+			const arrowRight = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [aria-label='Arrow right']")!
 				.getBoundingClientRect();
 			return {
 				documentWidth: document.documentElement.scrollWidth,
 				screenHeight: screen.height,
 				wheelRight: wheel.right,
+				collapseLeft: collapseButton.left,
+				collapseRight: collapseButton.right,
+				heights: [
+					actionGroup.height,
+					directionalGroup.height,
+					submitGroup.height,
+					wheel.height,
+					collapseButton.height,
+				],
+				tops: [actionGroup.top, directionalGroup.top, submitGroup.top, wheel.top, collapseButton.top],
+				verticalArrowGap: arrowDown.top - arrowUp.bottom,
+				leftDownGap: arrowDown.left - arrowLeft.right,
+				downRightGap: arrowRight.left - arrowDown.right,
 			};
 		});
 		expect(measurements.documentWidth).toBeLessThanOrEqual(width);
 		expect(measurements.screenHeight).toBeGreaterThan(40);
 		expect(measurements.wheelRight).toBeLessThanOrEqual(width);
+		expect(measurements.collapseLeft).toBeGreaterThanOrEqual(measurements.wheelRight - 0.5);
+		expect(measurements.collapseRight).toBeLessThanOrEqual(width);
+		for (const groupHeight of measurements.heights) {
+			expect(Math.abs(groupHeight - 74)).toBeLessThanOrEqual(1);
+		}
+		for (const groupTop of measurements.tops) {
+			expect(Math.abs(groupTop - measurements.tops[0]!)).toBeLessThanOrEqual(1);
+		}
+		expect(measurements.verticalArrowGap).toBeGreaterThanOrEqual(1);
+		expect(measurements.verticalArrowGap).toBeLessThanOrEqual(3);
+		expect(Math.abs(measurements.leftDownGap - measurements.downRightGap)).toBeLessThanOrEqual(1);
+		expect(Math.abs(measurements.verticalArrowGap - measurements.leftDownGap)).toBeLessThanOrEqual(1);
 		expect(errors).toEqual([]);
 		await page.screenshot({ path: test.info().outputPath(`mobile-independent-controls-${width}.png`) });
+	});
+}
+
+for (const width of [320, 360]) {
+	test(`antigravity ${width}px 虚拟按键栏双键提交列（即发 + Enter）等高零溢出且即发投递 Alt+M`, async ({ page }) => {
+		const fixture = await openIsolatedMobileFocusView(page, width, "antigravity");
+		await page.getByRole("button", { name: "展开下方按键栏", exact: true }).tap();
+		const steerButton = page.getByRole("button", {
+			name: "立即发送给 Agent（不等待当前回复结束，Alt+M）",
+			exact: true,
+		});
+		await expect(steerButton).toBeVisible();
+		const geometry = await page.evaluate(() => {
+			const submitGroup = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [data-terminal-virtual-key-group='submit']")!
+				.getBoundingClientRect();
+			const collapseButton = document
+				.querySelector("[data-terminal-virtual-key-input-bar] [aria-label='收起下方按键栏']")!
+				.getBoundingClientRect();
+			return {
+				documentWidth: document.documentElement.scrollWidth,
+				submitHeight: submitGroup.height,
+				collapseHeight: collapseButton.height,
+				collapseRight: collapseButton.right,
+			};
+		});
+		expect(geometry.documentWidth).toBeLessThanOrEqual(width);
+		expect(geometry.collapseRight).toBeLessThanOrEqual(width);
+		expect(Math.abs(geometry.submitHeight - 74)).toBeLessThanOrEqual(1);
+		expect(Math.abs(geometry.collapseHeight - 74)).toBeLessThanOrEqual(1);
+
+		fixture.receivedInputs.length = 0;
+		await steerButton.tap();
+		await expect.poll(() => fixture.receivedInputs).toEqual(["\u001bm"]);
 	});
 }
 

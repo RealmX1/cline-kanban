@@ -10,7 +10,7 @@ export const KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME 
 	"x-kanban-cli-invocation-environment-actor-claims";
 
 // 只收白名单变量：卡片会话注入的 KANBAN_*，以及各 harness 向工具子进程暴露的原生会话 id
-// （阶段 0 探针：Claude、Codex、Cursor 暴露；Kimi、omp 不暴露，按 Y-EVENT-15 降级）。
+// （阶段 0 探针：Claude、Codex、Cursor、Antigravity 暴露；Kimi、omp 不暴露，按 Y-EVENT-15 降级）。
 export const KANBAN_CLI_INVOCATION_ENVIRONMENT_VARIABLE_NAMES_CLAIMED_FOR_ACTOR_RESOLUTION = [
 	"KANBAN_TASK_ID",
 	"KANBAN_HOOK_WORKSPACE_ID",
@@ -20,6 +20,7 @@ export const KANBAN_CLI_INVOCATION_ENVIRONMENT_VARIABLE_NAMES_CLAIMED_FOR_ACTOR_
 	"CODEX_THREAD_ID",
 	"CODEX_TOOL_CALL_ID",
 	"CURSOR_CONVERSATION_ID",
+	"ANTIGRAVITY_CONVERSATION_ID",
 ] as const;
 export type KanbanCliInvocationEnvironmentVariableNameClaimedForActorResolution =
 	(typeof KANBAN_CLI_INVOCATION_ENVIRONMENT_VARIABLE_NAMES_CLAIMED_FOR_ACTOR_RESOLUTION)[number];
@@ -29,6 +30,7 @@ export const NATIVE_CONVERSATION_SESSION_ID_ENVIRONMENT_VARIABLE_NAME_TO_CONVERS
 	CLAUDE_CODE_SESSION_ID: "claude",
 	CODEX_THREAD_ID: "codex",
 	CURSOR_CONVERSATION_ID: "cursor",
+	ANTIGRAVITY_CONVERSATION_ID: "antigravity",
 } as const satisfies Partial<Record<KanbanCliInvocationEnvironmentVariableNameClaimedForActorResolution, string>>;
 
 const MAX_CLAIMED_ENVIRONMENT_VARIABLE_VALUE_LENGTH = 1024;

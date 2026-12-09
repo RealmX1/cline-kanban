@@ -522,7 +522,7 @@ describe("useTaskSpotlightSearchController", () => {
 		expect(get().results.map((result) => result.document.taskId)).toEqual(["task-alpha"]);
 	});
 
-	it("主会话交接后，Direct 排序和显示只取新主活动，不混入原主或 peer", () => {
+	it("主会话交接后，Direct 排序和显示综合归属该卡的新主与前主活动，但仍拒绝未声明归属的会话", () => {
 		const board = createBoard();
 		board.columns[0]!.cards[0]!.mainTaskConversationSessionId = "new-main";
 		const { get } = renderController(
@@ -549,7 +549,7 @@ describe("useTaskSpotlightSearchController", () => {
 		act(() => get().open());
 		act(() => get().setQuery("Alpha"));
 		const alpha = get().results.find((result) => result.document.taskId === "task-alpha")!;
-		expect(get().resolveResultRowDisplayContext(alpha.document).agentConversationProgressAtEpochMs).toBe(200);
+		expect(get().resolveResultRowDisplayContext(alpha.document).agentConversationProgressAtEpochMs).toBe(900);
 	});
 
 	it("ranks other-project rows by their projected agent activity and shows it on the row", () => {
@@ -668,5 +668,55 @@ describe("useTaskSpotlightSearchController", () => {
 
 		rerender(baseProps({ currentProjectId: "proj-c" }));
 		expect(get().isOpen).toBe(false);
+	});
+
+	it("aggregates peer and by_the_way session progress into current-project Spotlight ordering and display context", () => {
+		const { get } = renderController(
+			baseProps({
+				taskSessionSummariesByTaskId: {
+					"task-alpha": sessionSummaryWithAgentConversationProgress("task-alpha", 300),
+					"task-beta": sessionSummaryWithAgentConversationProgress("task-beta", 100),
+					"peer-for-beta": {
+						...sessionSummaryWithAgentConversationProgress("peer-for-beta", 500),
+						taskConversationSessionMetadata: {
+							workspaceTaskId: "task-beta",
+							taskConversationSessionRole: "task_collaborator",
+							taskConversationSessionContextSource: "started_from_scratch",
+							parentTaskConversationSessionId: null,
+							mainSessionOriginTurnNumber: null,
+							mainSessionOriginUserMessagePreview: null,
+							latestUserMessagePreview: "Peer progress",
+						},
+					},
+					"btw-for-review": {
+						...sessionSummaryWithAgentConversationProgress("btw-for-review", 700),
+						taskConversationSessionMetadata: {
+							workspaceTaskId: "task-review",
+							taskConversationSessionRole: "by_the_way",
+							taskConversationSessionContextSource: "started_from_scratch",
+							parentTaskConversationSessionId: null,
+							mainSessionOriginTurnNumber: null,
+							mainSessionOriginUserMessagePreview: null,
+							latestUserMessagePreview: "Side question",
+						},
+					},
+				},
+			}),
+		);
+		act(() => get().open());
+		act(() => get().setQuery("shared"));
+		expect(
+			get()
+				.results.slice(0, 3)
+				.map((result) => result.document.taskId),
+		).toEqual(["task-review", "task-beta", "task-alpha"]);
+		const reviewResult = get().results.find((result) => result.document.taskId === "task-review");
+		const betaResult = get().results.find((result) => result.document.taskId === "task-beta");
+		expect(
+			reviewResult && get().resolveResultRowDisplayContext(reviewResult.document).agentConversationProgressAtEpochMs,
+		).toBe(700);
+		expect(
+			betaResult && get().resolveResultRowDisplayContext(betaResult.document).agentConversationProgressAtEpochMs,
+		).toBe(500);
 	});
 });

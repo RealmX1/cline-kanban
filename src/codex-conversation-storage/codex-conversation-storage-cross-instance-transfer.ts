@@ -16,14 +16,15 @@
 // 探针结论（2026-11-28，codex-cli 0.172.0）：rollout 与数据库行在 B 的 home 里时，`codex -C <B 工作树> resume <id>`
 // 可以续接，不要求转录里记录的 cwd 与执行目录一致，所以导入后不需要 thread/fork 到新路径。
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync, lstatSync } from "node:fs";
-import { copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, open, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import { withCodexAppServerRequestConnection } from "../codex-native-session-protocol/codex-app-server-request-connection";
 import { lockedFileSystem } from "../fs/locked-file-system";
+import { copyFilePreferringClone } from "../peer-kanban-instance-access/peer-task-native-conversation/portable-file-set-archive";
 import { assertCodexStorageWritablePathInsideHome } from "./codex-conversation-storage-home";
 import {
 	assertDatabasePathsAreNotSharedLinks,
@@ -34,6 +35,7 @@ import {
 	migrationDatabaseNames,
 	readNativeThreadRow,
 	resolveConversationRowSelectionId,
+	selectConversationTableRows,
 	transferConversationDatabases,
 	verifyCopiedNativeConversation,
 	withConversationFamilyLocks,
@@ -75,18 +77,61 @@ export class CodexCrossInstanceDatabaseSchemaMismatchError extends Error {}
 // 本机受管目录里已有同 ID 的对话，而它不是本归属（本次认领）写下的：例如任务曾从本机迁出，本机还留着旧副本。
 export class CodexCrossInstanceConversationAlreadyPresentError extends Error {}
 
+export interface CodexCrossInstanceConversationDivergenceDetail {
+	nativeSessionId: string;
+	reason:
+		| "target_transcript_missing_with_db_traces"
+		| "target_transcript_longer_than_incoming"
+		| "target_transcript_bytes_diverged"
+		| "target_has_extra_family_members"
+		| "target_has_extra_history_turns"
+		| "target_has_extra_database_state"
+		| "target_rollout_path_outside_home";
+	detail: string;
+}
+
+// 往返或重复认领时检测到目标机已有同 UUID 对话，且并非传入版本的严格前缀（存在真实内容分叉或孤立残留）。
+// 继承 CodexCrossInstanceConversationAlreadyPresentError，确保旧调用方的 instanceof 捕获向后兼容。
+export class CodexCrossInstanceConversationDivergedError extends CodexCrossInstanceConversationAlreadyPresentError {
+	constructor(
+		message: string,
+		readonly divergences: readonly CodexCrossInstanceConversationDivergenceDetail[],
+	) {
+		super(message);
+		this.name = "CodexCrossInstanceConversationDivergedError";
+	}
+}
+
 const importOwnerKeySchema = z.string().min(1).max(512);
 const IMPORT_OWNERSHIP_MARKER_DIRECTORY_NAME = "kanban-peer-task-claim-imports";
+const FAST_FORWARD_BACKUP_DIRECTORY_NAME = "kanban-peer-task-claim-ff-backups";
 const importOwnershipMarkerSchema = z.object({
 	schemaVersion: z.literal(1),
 	importOwnerKey: importOwnerKeySchema,
 	rootNativeSessionId: nativeIdSchema,
 	familyNativeSessionIds: z.array(nativeIdSchema).min(1).max(1000),
-	stage: z.enum(["importing", "imported"]),
+	stage: z.enum(["importing", "fast_forwarding", "imported"]),
+	fastForwardBackupDirectoryPath: z.string().optional(),
 	createdAt: z.number(),
 	updatedAt: z.number(),
 });
 type CodexCrossInstanceImportOwnershipMarker = z.infer<typeof importOwnershipMarkerSchema>;
+
+const fastForwardBackupManifestSchema = z.object({
+	schemaVersion: z.literal(1),
+	rootNativeSessionId: nativeIdSchema,
+	databaseNames: z.array(z.string()),
+	rollouts: z.array(
+		z.object({
+			nativeSessionId: nativeIdSchema,
+			originalTargetTranscriptPath: z.string(),
+			backupFileName: z.string(),
+		}),
+	),
+	extraTargetHistorySegmentIds: z.array(nativeIdSchema).optional(),
+	previousOwnershipMarker: importOwnershipMarkerSchema.nullable().optional(),
+});
+type FastForwardBackupManifest = z.infer<typeof fastForwardBackupManifestSchema>;
 
 function toPosixRelativePath(path: string) {
 	return path.split(sep).join("/");
@@ -541,7 +586,10 @@ async function removeFamilyResidueFromTargetHome(
 	targetHome: string,
 	members: readonly StagedConversationFamilyMember[],
 	writerLockGuard: CodexNativeConversationFamilyWriterLockGuard,
+	extraTranscriptPathsToRemove: readonly string[] = [],
+	extraHistorySegmentIdsToRemove: readonly string[] = [],
 ) {
+	const extraHistoryIds = [...new Set(extraHistorySegmentIdsToRemove)];
 	for (const name of migrationDatabaseNames) {
 		const path = join(targetHome, name);
 		if (!(await pathExists(path))) continue;
@@ -560,6 +608,11 @@ async function removeFamilyResidueFromTargetHome(
 							name,
 							conversationRowSelectionIdOf(name, member),
 						);
+					if (name === "thread_history_1.sqlite") {
+						for (const extraSegmentId of extraHistoryIds) {
+							deleted += deleteConversationRowsFromDatabase(database, name, extraSegmentId);
+						}
+					}
 					if (!deleted) break;
 					if (pass >= 8) throw new Error(`撤回 ${name} 里本次导入的行没有收敛，保留现场。`);
 				}
@@ -569,11 +622,14 @@ async function removeFamilyResidueFromTargetHome(
 			database.close();
 		}
 	}
-	for (const member of members) {
+	const transcriptPaths = [
+		...new Set([...members.map((member) => member.targetTranscriptPath), ...extraTranscriptPathsToRemove]),
+	];
+	for (const transcriptPath of transcriptPaths) {
 		writerLockGuard.assertWriterLocksStillValid();
-		await assertCodexStorageWritablePathInsideHome(targetHome, member.targetTranscriptPath);
-		await rm(member.targetTranscriptPath, { force: true });
-		const directory = dirname(member.targetTranscriptPath);
+		await assertCodexStorageWritablePathInsideHome(targetHome, transcriptPath);
+		await rm(transcriptPath, { force: true });
+		const directory = dirname(transcriptPath);
 		let entries: string[];
 		try {
 			entries = await readdir(directory);
@@ -581,7 +637,7 @@ async function removeFamilyResidueFromTargetHome(
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
 			throw error;
 		}
-		const pendingPrefix = `${basename(member.targetTranscriptPath)}.`;
+		const pendingPrefix = `${basename(transcriptPath)}.`;
 		for (const entry of entries) {
 			if (!entry.startsWith(pendingPrefix) || !entry.endsWith(".pending-write")) continue;
 			const pendingPath = join(directory, entry);
@@ -591,6 +647,633 @@ async function removeFamilyResidueFromTargetHome(
 	}
 	const remaining = await listFamilyTracesInTargetHome(targetHome, members);
 	if (remaining.length) throw new Error(`撤回后本机仍有这段 Codex 对话的残留（${remaining.join("、")}），保留现场。`);
+}
+
+type FilePrefixComparisonResult = "identical" | "strict_prefix" | "longer" | "diverged";
+
+async function compareFilePrefixBytes(
+	targetPath: string,
+	incomingPath: string,
+	incomingMaxByteLength?: number,
+): Promise<FilePrefixComparisonResult> {
+	const targetHandle = await open(targetPath, "r");
+	const incomingHandle = await open(incomingPath, "r");
+	try {
+		const targetSize = (await targetHandle.stat()).size;
+		const incomingFileSize = (await incomingHandle.stat()).size;
+		const incomingSize =
+			incomingMaxByteLength !== undefined ? Math.min(incomingMaxByteLength, incomingFileSize) : incomingFileSize;
+		if (targetSize > incomingSize) return "longer";
+		const left = Buffer.alloc(64 * 1024);
+		const right = Buffer.alloc(left.length);
+		let position = 0;
+		while (position < targetSize) {
+			const toRead = Math.min(left.length, targetSize - position);
+			const leftRead = await targetHandle.read(left, 0, toRead, position);
+			if (leftRead.bytesRead === 0) break;
+			const rightRead = await incomingHandle.read(right, 0, leftRead.bytesRead, position);
+			if (
+				rightRead.bytesRead !== leftRead.bytesRead ||
+				!left.subarray(0, leftRead.bytesRead).equals(right.subarray(0, rightRead.bytesRead))
+			) {
+				return "diverged";
+			}
+			position += leftRead.bytesRead;
+		}
+		return targetSize === incomingSize ? "identical" : "strict_prefix";
+	} finally {
+		await targetHandle.close();
+		await incomingHandle.close();
+	}
+}
+
+function serializeCodexDatabaseRowForComparison(row: Record<string, unknown>): string {
+	const sortedKeys = Object.keys(row).sort();
+	const normalized: Record<string, unknown> = {};
+	for (const key of sortedKeys) {
+		const value = row[key];
+		normalized[key] = Buffer.isBuffer(value) ? { __hex: value.toString("hex") } : value;
+	}
+	return JSON.stringify(normalized);
+}
+
+function listNonMetadataTableNames(database: Database.Database): string[] {
+	return (
+		database
+			.prepare(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('sqlite_sequence', '_sqlx_migrations')",
+			)
+			.all() as { name: string }[]
+	).map((table) => table.name);
+}
+
+interface CodexFamilyPrefixInspectionResult {
+	relationship: "identical" | "strict_prefix" | "diverged";
+	divergences: CodexCrossInstanceConversationDivergenceDetail[];
+	existingTargetTranscriptPathBySessionId: Map<string, string>;
+	extraTargetHistorySegmentIds: string[];
+}
+
+/**
+ * 确定性判定本机受管目录中的既有 Codex 会话族与传入暂存版本的前缀关系：
+ * - identical：全部成员 rollout、分页历史、队列及目标状态均与传入版本完全一致；
+ * - strict_prefix：本机每个既有成员均为传入版本的严格前缀（支持分页翻段与传入版本多出新子成员/轮次/项/队列），
+ *   且无本机独有子分叉、反向父边、历史项、排队消息或目标记录；
+ * - diverged：本机更长、字节分叉、多出子线程或外部父边、多出历史轮次/项/队列/目标状态，或存在孤立残留。
+ */
+async function inspectCodexFamilyPrefixRelationship(
+	stagingHome: string,
+	targetHome: string,
+	members: readonly StagedConversationFamilyMember[],
+): Promise<CodexFamilyPrefixInspectionResult> {
+	const divergences: CodexCrossInstanceConversationDivergenceDetail[] = [];
+	const existingTargetTranscriptPathBySessionId = new Map<string, string>();
+	const extraTargetHistorySegmentIds = new Set<string>();
+	const memberIdSet = new Set(members.map((member) => member.nativeSessionId));
+	const statePath = join(targetHome, "state_5.sqlite");
+	const stagingStatePath = join(stagingHome, "state_5.sqlite");
+
+	// 1. 检查目标库是否在 thread_spawn_edges 中存在传入家族里没有的本地子线程或外部父线程边。
+	if (await pathExists(statePath)) {
+		const targetState = new Database(statePath, { readonly: true, fileMustExist: true });
+		const stagingState = (await pathExists(stagingStatePath))
+			? new Database(stagingStatePath, { readonly: true, fileMustExist: true })
+			: null;
+		try {
+			const hasSpawnEdges = Boolean(
+				targetState
+					.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_spawn_edges'")
+					.get(),
+			);
+			if (hasSpawnEdges) {
+				const stagingHasSpawnEdges = Boolean(
+					stagingState
+						?.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_spawn_edges'")
+						.get(),
+				);
+				const stagingParentEdges = new Set<string>();
+				if (stagingState && stagingHasSpawnEdges) {
+					const selectStagingParents = stagingState.prepare(
+						"SELECT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id = ?",
+					);
+					for (const member of members) {
+						for (const edge of selectStagingParents.all(member.nativeSessionId) as {
+							parent_thread_id: string;
+						}[]) {
+							stagingParentEdges.add(`${edge.parent_thread_id}\u0000${member.nativeSessionId}`);
+						}
+					}
+				}
+				const selectChildren = targetState.prepare(
+					"SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = ?",
+				);
+				const selectParents = targetState.prepare(
+					"SELECT parent_thread_id FROM thread_spawn_edges WHERE child_thread_id = ?",
+				);
+				for (const member of members) {
+					const children = selectChildren.all(member.nativeSessionId) as { child_thread_id: string }[];
+					for (const child of children) {
+						if (!memberIdSet.has(child.child_thread_id)) {
+							divergences.push({
+								nativeSessionId: member.nativeSessionId,
+								reason: "target_has_extra_family_members",
+								detail: `本机在会话 ${member.nativeSessionId} 下派生了传入版本不存在的子会话 ${child.child_thread_id}。`,
+							});
+						}
+					}
+					const parents = selectParents.all(member.nativeSessionId) as { parent_thread_id: string }[];
+					for (const parent of parents) {
+						if (
+							!memberIdSet.has(parent.parent_thread_id) &&
+							!stagingParentEdges.has(`${parent.parent_thread_id}\u0000${member.nativeSessionId}`)
+						) {
+							divergences.push({
+								nativeSessionId: member.nativeSessionId,
+								reason: "target_has_extra_family_members",
+								detail: `本机会话 ${member.nativeSessionId} 挂接在传入版本不存在的父会话 ${parent.parent_thread_id} 下。`,
+							});
+						}
+					}
+				}
+			}
+		} finally {
+			stagingState?.close();
+			targetState.close();
+		}
+	}
+
+	// 2. 逐成员检查 threads 行、rollout 文件字节前缀（含分页翻段）与各附属库全表状态子集关系。
+	let hasStrictPrefix = false;
+	for (const member of members) {
+		let recordedRolloutPath: string | null = null;
+		if (await pathExists(statePath)) {
+			const targetState = new Database(statePath, { readonly: true, fileMustExist: true });
+			try {
+				const row = targetState
+					.prepare("SELECT rollout_path FROM threads WHERE id = ?")
+					.get(member.nativeSessionId) as { rollout_path?: unknown } | undefined;
+				if (typeof row?.rollout_path === "string" && row.rollout_path.trim()) {
+					recordedRolloutPath = row.rollout_path;
+				}
+			} finally {
+				targetState.close();
+			}
+		}
+		if (!recordedRolloutPath) {
+			const memberTraces = await listFamilyTracesInTargetHome(targetHome, [member]);
+			if (memberTraces.length === 0) {
+				// 传入版本中新增的子成员在目标机尚无任何痕迹：视为合法的空前缀。
+				hasStrictPrefix = true;
+				continue;
+			}
+			divergences.push({
+				nativeSessionId: member.nativeSessionId,
+				reason: "target_transcript_missing_with_db_traces",
+				detail: `本机存在孤立残留（${memberTraces.join("、")}），但缺少对应的 threads 记录。`,
+			});
+			continue;
+		}
+		try {
+			assertTranscriptInsideCodexHome(targetHome, recordedRolloutPath);
+			await assertCodexStorageWritablePathInsideHome(targetHome, recordedRolloutPath);
+		} catch (error) {
+			divergences.push({
+				nativeSessionId: member.nativeSessionId,
+				reason: "target_rollout_path_outside_home",
+				detail: `本机 threads 记录的 rollout 路径不在受管目录内：${describeError(error)}`,
+			});
+			continue;
+		}
+		if (!(await pathExists(recordedRolloutPath))) {
+			divergences.push({
+				nativeSessionId: member.nativeSessionId,
+				reason: "target_transcript_missing_with_db_traces",
+				detail: `本机 threads 指向的 rollout 文件不存在：${recordedRolloutPath}`,
+			});
+			continue;
+		}
+		existingTargetTranscriptPathBySessionId.set(member.nativeSessionId, recordedRolloutPath);
+
+		// 读取目标机自己的分页分段 ID：远端长会话可能发生分页翻段（targetSegmentId !== incomingSegmentId）。
+		let targetHistorySegmentId = member.historyRolloutSegmentId;
+		try {
+			const targetLineage = await readCodexPaginatedHistoryLineage(
+				targetHome,
+				recordedRolloutPath,
+				member.nativeSessionId,
+			);
+			targetHistorySegmentId = targetLineage[0].rolloutSegmentId;
+		} catch (error) {
+			divergences.push({
+				nativeSessionId: member.nativeSessionId,
+				reason: "target_transcript_bytes_diverged",
+				detail: `无法解析本机会话 ${member.nativeSessionId} 的 rollout 分页元数据：${describeError(error)}`,
+			});
+			continue;
+		}
+
+		if (targetHistorySegmentId === member.historyRolloutSegmentId) {
+			const prefixComparison = await compareFilePrefixBytes(recordedRolloutPath, member.stagingTranscriptPath);
+			if (prefixComparison === "longer") {
+				divergences.push({
+					nativeSessionId: member.nativeSessionId,
+					reason: "target_transcript_longer_than_incoming",
+					detail: `本机会话 ${member.nativeSessionId} 的 rollout 字节长度大于传入版本。`,
+				});
+				continue;
+			}
+			if (prefixComparison === "diverged") {
+				divergences.push({
+					nativeSessionId: member.nativeSessionId,
+					reason: "target_transcript_bytes_diverged",
+					detail: `本机会话 ${member.nativeSessionId} 的 rollout 内容与传入版本发生分叉。`,
+				});
+				continue;
+			}
+			if (prefixComparison === "strict_prefix") {
+				hasStrictPrefix = true;
+			}
+		} else {
+			// 分页翻段：目标机的当前分段必须是传入 lineage 的某个祖先分片，且字节为该祖先分片的前缀。
+			const ancestorSegment = member.lineage
+				.slice(1)
+				.find((segment) => segment.rolloutSegmentId === targetHistorySegmentId);
+			if (!ancestorSegment) {
+				divergences.push({
+					nativeSessionId: member.nativeSessionId,
+					reason: "target_transcript_bytes_diverged",
+					detail: `本机会话 ${member.nativeSessionId} 的分页分段（${targetHistorySegmentId}）不在传入版本的 lineage 中。`,
+				});
+				continue;
+			}
+			const ancestorComparison = await compareFilePrefixBytes(
+				recordedRolloutPath,
+				ancestorSegment.transcriptPath,
+				ancestorSegment.byteLength,
+			);
+			if (ancestorComparison === "longer") {
+				divergences.push({
+					nativeSessionId: member.nativeSessionId,
+					reason: "target_transcript_longer_than_incoming",
+					detail: `本机会话 ${member.nativeSessionId} 在旧分片 ${targetHistorySegmentId} 上的字节长度超过传入版本继承的前缀边界。`,
+				});
+				continue;
+			}
+			if (ancestorComparison === "diverged") {
+				divergences.push({
+					nativeSessionId: member.nativeSessionId,
+					reason: "target_transcript_bytes_diverged",
+					detail: `本机会话 ${member.nativeSessionId} 的旧分片 ${targetHistorySegmentId} 内容与传入版本继承的祖先前缀发生分叉。`,
+				});
+				continue;
+			}
+			extraTargetHistorySegmentIds.add(targetHistorySegmentId);
+			hasStrictPrefix = true;
+		}
+		if (resolve(recordedRolloutPath) !== resolve(member.targetTranscriptPath)) {
+			hasStrictPrefix = true;
+		}
+
+		// 检查全部非 state_5 附属库（thread_history_1、queue_1、goals_1）的所有非元数据表：
+		// 确保目标机没有任何传入版本不存在的 thread_turns、thread_items、queued_items、goals 等状态。
+		for (const dbName of migrationDatabaseNames) {
+			if (dbName === "state_5.sqlite") continue;
+			const targetDbPath = join(targetHome, dbName);
+			const stagingDbPath = join(stagingHome, dbName);
+			const targetDbExists = await pathExists(targetDbPath);
+			const stagingDbExists = await pathExists(stagingDbPath);
+			if (!targetDbExists && !stagingDbExists) continue;
+			const targetDb = targetDbExists ? new Database(targetDbPath, { readonly: true, fileMustExist: true }) : null;
+			const stagingDb = stagingDbExists
+				? new Database(stagingDbPath, { readonly: true, fileMustExist: true })
+				: null;
+			try {
+				const targetSelectionId = resolveConversationRowSelectionId(
+					dbName,
+					member.nativeSessionId,
+					targetHistorySegmentId,
+				);
+				const stagingSelectionId =
+					dbName === "thread_history_1.sqlite" ? targetHistorySegmentId : member.nativeSessionId;
+				const tableNames = new Set<string>([
+					...(targetDb ? listNonMetadataTableNames(targetDb) : []),
+					...(stagingDb ? listNonMetadataTableNames(stagingDb) : []),
+				]);
+				for (const tableName of tableNames) {
+					// queue_1.sqlite 的 queued_thread_revisions 是由触发器按本机自增修订号维护的缓存表，
+					// 真实语义由 queued_items 表达；跳过本机自增修订号表，避免跨机修订号不同导致误报。
+					if (dbName === "queue_1.sqlite" && tableName === "queued_thread_revisions") continue;
+					const targetRows = targetDb
+						? (selectConversationTableRows(targetDb, dbName, tableName, targetSelectionId)?.rows ?? [])
+						: [];
+					const stagingRows = stagingDb
+						? (selectConversationTableRows(stagingDb, dbName, tableName, stagingSelectionId)?.rows ?? [])
+						: [];
+
+					if (dbName === "thread_history_1.sqlite" && tableName === "thread_history_projection_state") {
+						if (targetRows.length === 0) {
+							if (stagingRows.length > 0) hasStrictPrefix = true;
+							continue;
+						}
+						if (stagingRows.length === 0) {
+							divergences.push({
+								nativeSessionId: member.nativeSessionId,
+								reason: "target_has_extra_database_state",
+								detail: `本机 ${dbName}/${tableName} 存在传入版本缺失的投影状态记录。`,
+							});
+							continue;
+						}
+						const targetStateRow = targetRows[0] as Record<string, unknown>;
+						const stagingStateRow = stagingRows[0] as Record<string, unknown>;
+						const targetOrdinal =
+							typeof targetStateRow.next_rollout_ordinal === "number"
+								? targetStateRow.next_rollout_ordinal
+								: null;
+						const stagingOrdinal =
+							typeof stagingStateRow.next_rollout_ordinal === "number"
+								? stagingStateRow.next_rollout_ordinal
+								: null;
+						const targetOffset =
+							typeof targetStateRow.next_rollout_byte_offset === "number"
+								? targetStateRow.next_rollout_byte_offset
+								: null;
+						const stagingOffset =
+							typeof stagingStateRow.next_rollout_byte_offset === "number"
+								? stagingStateRow.next_rollout_byte_offset
+								: null;
+						if (
+							(targetOrdinal !== null && stagingOrdinal !== null && targetOrdinal > stagingOrdinal) ||
+							(targetOffset !== null && stagingOffset !== null && targetOffset > stagingOffset)
+						) {
+							divergences.push({
+								nativeSessionId: member.nativeSessionId,
+								reason: "target_has_extra_database_state",
+								detail: `本机 ${dbName}/${tableName} 投影水位领先于传入版本。`,
+							});
+						} else if (
+							(targetOrdinal !== null && stagingOrdinal !== null && targetOrdinal < stagingOrdinal) ||
+							(targetOffset !== null && stagingOffset !== null && targetOffset < stagingOffset)
+						) {
+							hasStrictPrefix = true;
+						}
+						continue;
+					}
+
+					const stagingRowCounts = new Map<string, number>();
+					for (const row of stagingRows) {
+						const key = serializeCodexDatabaseRowForComparison(row);
+						stagingRowCounts.set(key, (stagingRowCounts.get(key) ?? 0) + 1);
+					}
+					let extraTargetRowCount = 0;
+					const extraTurnIds: string[] = [];
+					for (const row of targetRows) {
+						const key = serializeCodexDatabaseRowForComparison(row);
+						const remaining = stagingRowCounts.get(key) ?? 0;
+						if (remaining > 0) {
+							stagingRowCounts.set(key, remaining - 1);
+						} else {
+							extraTargetRowCount += 1;
+							if (dbName === "thread_history_1.sqlite" && tableName === "thread_turns") {
+								extraTurnIds.push(String(row.turn_id ?? ""));
+							}
+						}
+					}
+					if (extraTargetRowCount > 0) {
+						if (dbName === "thread_history_1.sqlite" && tableName === "thread_turns") {
+							divergences.push({
+								nativeSessionId: member.nativeSessionId,
+								reason: "target_has_extra_history_turns",
+								detail: `本机 thread_history_1 含有传入版本不存在的轮次（${extraTurnIds.join("、")}）。`,
+							});
+						} else {
+							divergences.push({
+								nativeSessionId: member.nativeSessionId,
+								reason: "target_has_extra_database_state",
+								detail: `本机 ${dbName}/${tableName} 含有传入版本不存在的本地状态（共 ${extraTargetRowCount} 条）。`,
+							});
+						}
+					} else if (stagingRows.length > targetRows.length) {
+						hasStrictPrefix = true;
+					}
+				}
+			} finally {
+				stagingDb?.close();
+				targetDb?.close();
+			}
+		}
+	}
+
+	if (divergences.length > 0) {
+		return {
+			relationship: "diverged",
+			divergences,
+			existingTargetTranscriptPathBySessionId,
+			extraTargetHistorySegmentIds: [...extraTargetHistorySegmentIds],
+		};
+	}
+	return {
+		relationship: hasStrictPrefix ? "strict_prefix" : "identical",
+		divergences: [],
+		existingTargetTranscriptPathBySessionId,
+		extraTargetHistorySegmentIds: [...extraTargetHistorySegmentIds],
+	};
+}
+
+function fastForwardBackupDirectoryPathFor(
+	targetHome: string,
+	importOwnerKey: string,
+	rootNativeSessionId: string,
+): string {
+	const ownerHash = createHash("sha256").update(importOwnerKey).digest("hex").slice(0, 16);
+	return join(targetHome, FAST_FORWARD_BACKUP_DIRECTORY_NAME, `${ownerHash}-${rootNativeSessionId}`);
+}
+
+async function createFastForwardBackupOfTargetFamily(input: {
+	targetHome: string;
+	backupDirectoryPath: string;
+	rootNativeSessionId: string;
+	members: readonly StagedConversationFamilyMember[];
+	existingTargetTranscriptPathBySessionId: ReadonlyMap<string, string>;
+	extraTargetHistorySegmentIds: readonly string[];
+	previousOwnershipMarker: CodexCrossInstanceImportOwnershipMarker | null;
+	writerLockGuard: CodexNativeConversationFamilyWriterLockGuard;
+}): Promise<FastForwardBackupManifest> {
+	input.writerLockGuard.assertWriterLocksStillValid();
+	await assertCodexStorageWritablePathInsideHome(input.targetHome, input.backupDirectoryPath);
+	await rm(input.backupDirectoryPath, { recursive: true, force: true });
+	await mkdir(input.backupDirectoryPath, { recursive: true, mode: 0o700 });
+	const backedUpDatabaseNames: string[] = [];
+	const extraHistoryIds = [...new Set(input.extraTargetHistorySegmentIds)];
+	for (const name of migrationDatabaseNames) {
+		const targetDbPath = join(input.targetHome, name);
+		if (!(await pathExists(targetDbPath))) continue;
+		input.writerLockGuard.assertWriterLocksStillValid();
+		const targetDb = new Database(targetDbPath, { readonly: true, fileMustExist: true });
+		const backupDbPath = join(input.backupDirectoryPath, name);
+		const backupDb = new Database(backupDbPath);
+		try {
+			const tables = targetDb
+				.prepare(
+					"SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name != 'sqlite_sequence' AND sql IS NOT NULL",
+				)
+				.all() as { name: string; sql: string }[];
+			const virtualTables = tables.filter((table) => /^CREATE\s+VIRTUAL\s+TABLE\b/iu.test(table.sql.trim()));
+			const regularTables = tables.filter((table) => !/^CREATE\s+VIRTUAL\s+TABLE\b/iu.test(table.sql.trim()));
+			backupDb.pragma("foreign_keys = OFF");
+			backupDb.transaction(() => {
+				for (const table of virtualTables) backupDb.exec(table.sql);
+				// 虚拟表（如 FTS5）会自动创建 shadow tables，建普通表前跳过已存在的 shadow table 避免重定义报错。
+				const alreadyCreatedTables = new Set(
+					(
+						backupDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]
+					).map((entry) => entry.name),
+				);
+				for (const table of regularTables) {
+					if (alreadyCreatedTables.has(table.name)) continue;
+					backupDb.exec(table.sql);
+				}
+				const seenRowKeysByTable = new Map<string, Set<string>>();
+				for (const table of regularTables) {
+					if (table.name === "_sqlx_migrations" || alreadyCreatedTables.has(table.name)) continue;
+					const seen = seenRowKeysByTable.get(table.name) ?? new Set<string>();
+					seenRowKeysByTable.set(table.name, seen);
+					const selectionIds = [
+						...new Set([
+							...input.members.map((member) => conversationRowSelectionIdOf(name, member)),
+							...(name === "thread_history_1.sqlite" ? extraHistoryIds : []),
+						]),
+					];
+					for (const selectionId of selectionIds) {
+						const selection = selectConversationTableRows(targetDb, name, table.name, selectionId);
+						if (!selection) continue;
+						for (const row of selection.rows) {
+							const rowKey = JSON.stringify(row, (_k, value) =>
+								Buffer.isBuffer(value) ? value.toString("hex") : value,
+							);
+							if (seen.has(rowKey)) continue;
+							seen.add(rowKey);
+							const keys = Object.keys(row);
+							backupDb
+								.prepare(
+									`INSERT INTO ${selection.identifier} (${keys.map(quoteSqliteIdentifier).join(",")}) VALUES (${keys.map(() => "?").join(",")})`,
+								)
+								.run(...keys.map((column) => row[column]));
+						}
+					}
+				}
+			})();
+			backedUpDatabaseNames.push(name);
+		} finally {
+			backupDb.close();
+			targetDb.close();
+		}
+	}
+	const rollouts: FastForwardBackupManifest["rollouts"] = [];
+	for (const [nativeSessionId, originalPath] of input.existingTargetTranscriptPathBySessionId.entries()) {
+		input.writerLockGuard.assertWriterLocksStillValid();
+		const backupFileName = `${nativeSessionId}.jsonl.bak`;
+		await copyFilePreferringClone(originalPath, join(input.backupDirectoryPath, backupFileName));
+		rollouts.push({
+			nativeSessionId,
+			originalTargetTranscriptPath: originalPath,
+			backupFileName,
+		});
+	}
+	const manifest = fastForwardBackupManifestSchema.parse({
+		schemaVersion: 1,
+		rootNativeSessionId: input.rootNativeSessionId,
+		databaseNames: backedUpDatabaseNames,
+		rollouts,
+		...(extraHistoryIds.length > 0 ? { extraTargetHistorySegmentIds: extraHistoryIds } : {}),
+		previousOwnershipMarker: input.previousOwnershipMarker,
+	});
+	await lockedFileSystem.writeJsonFileAtomic(join(input.backupDirectoryPath, "manifest.json"), manifest, {
+		lock: null,
+		durable: true,
+		fileMode: 0o600,
+	});
+	return manifest;
+}
+
+async function restoreTargetFamilyFromFastForwardBackup(input: {
+	targetHome: string;
+	backupDirectoryPath: string;
+	members: readonly StagedConversationFamilyMember[];
+	writerLockGuard: CodexNativeConversationFamilyWriterLockGuard;
+}): Promise<FastForwardBackupManifest> {
+	const manifestPath = join(input.backupDirectoryPath, "manifest.json");
+	const manifest = fastForwardBackupManifestSchema.parse(JSON.parse(await readFile(manifestPath, "utf8")));
+	const extraOriginalPaths = manifest.rollouts.map((entry) => entry.originalTargetTranscriptPath);
+	await removeFamilyResidueFromTargetHome(
+		input.targetHome,
+		input.members,
+		input.writerLockGuard,
+		extraOriginalPaths,
+		manifest.extraTargetHistorySegmentIds ?? [],
+	);
+	for (const name of manifest.databaseNames) {
+		const backupDbPath = join(input.backupDirectoryPath, name);
+		const targetDbPath = join(input.targetHome, name);
+		if (!(await pathExists(backupDbPath)) || !(await pathExists(targetDbPath))) continue;
+		input.writerLockGuard.assertWriterLocksStillValid();
+		const backupDb = new Database(backupDbPath, { readonly: true, fileMustExist: true });
+		const targetDb = new Database(targetDbPath, { fileMustExist: true });
+		try {
+			const tables = backupDb
+				.prepare(
+					"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('sqlite_sequence', '_sqlx_migrations')",
+				)
+				.all() as { name: string }[];
+			const orderedTables =
+				name === "queue_1.sqlite"
+					? [...tables].sort(
+							(left, right) =>
+								Number(left.name === "queued_thread_revisions") -
+								Number(right.name === "queued_thread_revisions"),
+						)
+					: tables;
+			targetDb.transaction(() => {
+				targetDb.pragma("defer_foreign_keys = ON");
+				for (const table of orderedTables) {
+					const identifier = quoteSqliteIdentifier(table.name);
+					const rows = backupDb.prepare(`SELECT * FROM ${identifier}`).all() as Record<string, unknown>[];
+					if (name === "queue_1.sqlite" && table.name === "queued_thread_revisions") {
+						for (const row of rows) {
+							if (typeof row.thread_id === "string" && row.thread_id) {
+								targetDb
+									.prepare(
+										`INSERT INTO ${identifier} ("thread_id") VALUES (?) ON CONFLICT("thread_id") DO NOTHING`,
+									)
+									.run(row.thread_id);
+							}
+						}
+						continue;
+					}
+					for (const row of rows) {
+						const keys = Object.keys(row);
+						targetDb
+							.prepare(
+								`INSERT OR REPLACE INTO ${identifier} (${keys.map(quoteSqliteIdentifier).join(",")}) VALUES (${keys.map(() => "?").join(",")})`,
+							)
+							.run(...keys.map((column) => row[column]));
+					}
+				}
+				input.writerLockGuard.assertWriterLocksStillValid();
+			})();
+		} finally {
+			backupDb.close();
+			targetDb.close();
+		}
+	}
+	for (const rollout of manifest.rollouts) {
+		input.writerLockGuard.assertWriterLocksStillValid();
+		await assertCodexStorageWritablePathInsideHome(input.targetHome, rollout.originalTargetTranscriptPath);
+		await mkdir(dirname(rollout.originalTargetTranscriptPath), { recursive: true, mode: 0o700 });
+		const pendingPath = `${rollout.originalTargetTranscriptPath}.${randomUUID()}.pending-write`;
+		await copyFilePreferringClone(join(input.backupDirectoryPath, rollout.backupFileName), pendingPath);
+		await rename(pendingPath, rollout.originalTargetTranscriptPath);
+	}
+	return manifest;
 }
 
 async function copyStagedFamilyIntoTargetHome(input: {
@@ -715,30 +1398,122 @@ export async function importCodexConversationFamilyFromStagingHome(input: {
 			await verifyImportedFamily(binary, stagingHome, targetHome, members, writerLockGuard);
 			return { rootTranscriptPath: root.targetTranscriptPath, alreadyImported: true };
 		}
-		if (ownedMarker) {
+		let fastForwardBackupDir: string | null = null;
+		let extraTargetTranscriptPathsToRemove: string[] = [];
+		let extraTargetHistorySegmentIdsToRemove: string[] = [];
+		if (ownedMarker?.stage === "fast_forwarding") {
+			// 上一轮快进合并中途中断：若备份与清单完整，优先基于该备份重试快进（失败仍可无损回滚到备份）。
+			if (
+				ownedMarker.fastForwardBackupDirectoryPath &&
+				(await pathExists(ownedMarker.fastForwardBackupDirectoryPath))
+			) {
+				fastForwardBackupDir = ownedMarker.fastForwardBackupDirectoryPath;
+				const manifestRaw = await readFile(join(fastForwardBackupDir, "manifest.json"), "utf8").catch(() => null);
+				if (!manifestRaw) {
+					throw new Error("这段 Codex 对话上一次快进合并中断且备份清单缺失，保留现场。");
+				}
+				let parsedJson: unknown;
+				try {
+					parsedJson = JSON.parse(manifestRaw);
+				} catch {
+					throw new Error("这段 Codex 对话上一次快进合并的备份清单已损坏，保留现场。");
+				}
+				const parsedManifest = fastForwardBackupManifestSchema.safeParse(parsedJson);
+				if (!parsedManifest.success) {
+					throw new Error("这段 Codex 对话上一次快进合并的备份清单格式不合法，保留现场。");
+				}
+				extraTargetTranscriptPathsToRemove = parsedManifest.data.rollouts.map(
+					(entry) => entry.originalTargetTranscriptPath,
+				);
+				extraTargetHistorySegmentIdsToRemove = parsedManifest.data.extraTargetHistorySegmentIds ?? [];
+				await removeFamilyResidueFromTargetHome(
+					targetHome,
+					members,
+					writerLockGuard,
+					extraTargetTranscriptPathsToRemove,
+					extraTargetHistorySegmentIdsToRemove,
+				);
+			} else {
+				throw new Error("这段 Codex 对话上一次快进合并中断且备份已缺失，保留现场。");
+			}
+		} else if (ownedMarker) {
 			// 上一轮中断在「导入中」：残留都是本归属写下的，先撤回再从头导入。
 			await removeFamilyResidueFromTargetHome(targetHome, members, writerLockGuard);
 		} else {
-			const traces = await listFamilyTracesInTargetHome(targetHome, members);
-			if (traces.length)
+			// 关键崩溃窗口防线：若另一次认领的快进合并在删旧写新之间崩溃，此时 traces 可能为空，
+			// 但目标机原有对话的唯一副本就在 marker.fastForwardBackupDirectoryPath 中；绝不能放行新认领覆盖该 marker。
+			if (marker?.stage === "fast_forwarding") {
 				throw new CodexCrossInstanceConversationAlreadyPresentError(
-					marker?.stage === "importing"
-						? `本机有另一次认领导入中断后留下的这段 Codex 对话（${traces.join("、")}），暂不覆盖。`
-						: `本机已有这段 Codex 对话的另一份副本（${traces.join("、")}），暂不覆盖。`,
+					`本机有另一次认领（${marker.importOwnerKey}）的 Codex 快进合并中途中断，原有对话备份仍保留在受管目录中，暂不覆盖。`,
 				);
-			// 没有任何痕迹时，别的归属留下的标记只是过期记录（那次导入已撤回，或对话已不在本机），由本次接管。
+			}
+			const traces = await listFamilyTracesInTargetHome(targetHome, members);
+			if (traces.length) {
+				if (marker?.stage === "importing") {
+					throw new CodexCrossInstanceConversationAlreadyPresentError(
+						`本机有另一次认领导入中断后留下的这段 Codex 对话（${traces.join("、")}），暂不覆盖。`,
+					);
+				}
+				const prefixInspection = await inspectCodexFamilyPrefixRelationship(stagingHome, targetHome, members);
+				if (prefixInspection.relationship === "diverged") {
+					throw new CodexCrossInstanceConversationDivergedError(
+						`本机已有这段 Codex 对话的另一份副本（${traces.join("、")}），且与传入版本存在分叉，暂不覆盖：${prefixInspection.divergences.map((item) => item.detail).join("；")}`,
+						prefixInspection.divergences,
+					);
+				}
+				if (
+					prefixInspection.relationship === "identical" &&
+					(await isFamilyFullyPresentInTargetHome(targetHome, members))
+				) {
+					try {
+						await verifyImportedFamily(binary, stagingHome, targetHome, members, writerLockGuard);
+						return { rootTranscriptPath: root.targetTranscriptPath, alreadyImported: true };
+					} catch {
+						// 若 DB 轮次与 rollout 不同步，降级为带备份的安全快进合并。
+					}
+				}
+				// 严格前缀（或 rollout 一致但路径/元数据需刷新）：先原子备份旧状态，再快进替换并核验，失败自动回滚。
+				fastForwardBackupDir = fastForwardBackupDirectoryPathFor(
+					targetHome,
+					importOwnerKey,
+					descriptor.rootNativeSessionId,
+				);
+				extraTargetTranscriptPathsToRemove = [...prefixInspection.existingTargetTranscriptPathBySessionId.values()];
+				extraTargetHistorySegmentIdsToRemove = prefixInspection.extraTargetHistorySegmentIds;
+				await createFastForwardBackupOfTargetFamily({
+					targetHome,
+					backupDirectoryPath: fastForwardBackupDir,
+					rootNativeSessionId: descriptor.rootNativeSessionId,
+					members,
+					existingTargetTranscriptPathBySessionId: prefixInspection.existingTargetTranscriptPathBySessionId,
+					extraTargetHistorySegmentIds: extraTargetHistorySegmentIdsToRemove,
+					previousOwnershipMarker: marker,
+					writerLockGuard,
+				});
+			}
+			// 没有任何痕迹且非未完成的快进备份时，别的归属留下的导入标记只是过期记录，由本次接管。
 		}
 		const importingMarker: CodexCrossInstanceImportOwnershipMarker = {
 			schemaVersion: 1,
 			importOwnerKey,
 			rootNativeSessionId: descriptor.rootNativeSessionId,
 			familyNativeSessionIds: family,
-			stage: "importing",
+			stage: fastForwardBackupDir ? "fast_forwarding" : "importing",
+			...(fastForwardBackupDir ? { fastForwardBackupDirectoryPath: fastForwardBackupDir } : {}),
 			createdAt: ownedMarker?.createdAt ?? Date.now(),
 			updatedAt: Date.now(),
 		};
 		await writeImportOwnershipMarker(targetHome, importingMarker, writerLockGuard);
 		try {
+			if (fastForwardBackupDir) {
+				await removeFamilyResidueFromTargetHome(
+					targetHome,
+					members,
+					writerLockGuard,
+					extraTargetTranscriptPathsToRemove,
+					extraTargetHistorySegmentIdsToRemove,
+				);
+			}
 			await copyStagedFamilyIntoTargetHome({
 				stagingHome,
 				targetHome,
@@ -747,19 +1522,57 @@ export async function importCodexConversationFamilyFromStagingHome(input: {
 				writerLockGuard,
 			});
 			await verifyImportedFamily(binary, stagingHome, targetHome, members, writerLockGuard);
-			await writeImportOwnershipMarker(
-				targetHome,
-				{ ...importingMarker, stage: "imported", updatedAt: Date.now() },
-				writerLockGuard,
-			);
-		} catch (error) {
-			await withdrawFailedFamilyImport({
-				targetHome,
+			const completedMarker: CodexCrossInstanceImportOwnershipMarker = {
+				schemaVersion: 1,
+				importOwnerKey,
 				rootNativeSessionId: descriptor.rootNativeSessionId,
-				members,
-				writerLockGuard,
-				failure: error,
-			});
+				familyNativeSessionIds: family,
+				stage: "imported",
+				createdAt: importingMarker.createdAt,
+				updatedAt: Date.now(),
+			};
+			await writeImportOwnershipMarker(targetHome, completedMarker, writerLockGuard);
+			if (fastForwardBackupDir) {
+				await rm(fastForwardBackupDir, { recursive: true, force: true }).catch(() => undefined);
+			}
+		} catch (error) {
+			if (fastForwardBackupDir) {
+				try {
+					const restoredManifest = await restoreTargetFamilyFromFastForwardBackup({
+						targetHome,
+						backupDirectoryPath: fastForwardBackupDir,
+						members,
+						writerLockGuard,
+					});
+					const markerToRestore =
+						restoredManifest.previousOwnershipMarker !== undefined
+							? restoredManifest.previousOwnershipMarker
+							: marker && marker.importOwnerKey !== importOwnerKey
+								? marker
+								: null;
+					// 先恢复或移除归属标记，确认磁盘不再处于 fast_forwarding 后再删除备份目录，
+					// 避免两步之间崩溃留下指向已删除备份的悬空 fast_forwarding 标记。
+					if (markerToRestore) {
+						await writeImportOwnershipMarker(targetHome, markerToRestore, writerLockGuard);
+					} else {
+						await removeImportOwnershipMarker(targetHome, descriptor.rootNativeSessionId, writerLockGuard);
+					}
+					await rm(fastForwardBackupDir, { recursive: true, force: true }).catch(() => undefined);
+				} catch (restoreError) {
+					throw new Error(
+						`${describeError(error)}；快进合并失败后从备份回滚未完成（${describeError(restoreError)}），备份与归属标记已保留。`,
+						{ cause: error },
+					);
+				}
+			} else {
+				await withdrawFailedFamilyImport({
+					targetHome,
+					rootNativeSessionId: descriptor.rootNativeSessionId,
+					members,
+					writerLockGuard,
+					failure: error,
+				});
+			}
 			throw error;
 		}
 		return { rootTranscriptPath: root.targetTranscriptPath, alreadyImported: false };

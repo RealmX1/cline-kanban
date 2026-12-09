@@ -1,12 +1,20 @@
+import { availableParallelism } from "node:os";
 import { isAgent } from "std-env";
 import { defineConfig } from "vitest/config";
 import { AgentReporter } from "vitest/node";
 
 import { resolveTestOutputMode } from "./test/output-mode/test-output-mode.js";
 import { createCompactVitestReporter } from "./test/output-mode/vitest-compact-reporter.js";
+import { RUNTIME_INTEGRATION_SERIAL_FILES } from "./test/runtime-integration-serial-files";
+import { HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR } from "./test/utilities/host-test-resource-concurrency-gate";
 import LoadSensitiveSoftDeadlineExceededEndOfRunSummaryReporter from "./test/vitest-reporter-load-sensitive-soft-deadline-exceeded-end-of-run-summary";
 
 process.env.NODE_ENV = "production";
+
+const hostLogicalCpuCount = availableParallelism();
+const holdsExclusiveHeavyTestSlot = process.env[HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR] === "1";
+const precommitSafeMaxWorkers = holdsExclusiveHeavyTestSlot && hostLogicalCpuCount >= 8 ? 4 : 2;
+const runtimeIntegrationParallelMaxWorkers = holdsExclusiveHeavyTestSlot && hostLogicalCpuCount >= 6 ? 3 : 2;
 
 const outputMode = resolveTestOutputMode(process.env);
 const defaultReporter = outputMode === undefined && isAgent ? "agent" : "default";
@@ -32,9 +40,9 @@ export default defineConfig({
 		globals: true,
 		environment: "node",
 		pool: "forks",
-		// 两个 test projects 仍共享宿主 CPU；无界 worker 会让带硬超时的
-		// server/CLI 测试因调度饥饿产生假失败。保留文件并行，但把全局并发钳为常数。
-		maxWorkers: 2,
+		// 各 project 仍共享宿主 CPU；无界 worker 会让带硬超时的 server/CLI 测试因调度饥饿产生假失败。
+		// 当外层宿主并发闸门确认独占 heavy-test 槽位且机器核数充足时适度放大 worker，否则保守钳在 2。
+		maxWorkers: precommitSafeMaxWorkers,
 		// `packages/**` excluded: those workspaces have their own vitest
 		// configs and runtime shapes (e.g. Electron) and are run explicitly by
 		// CI. New workspaces under `packages/` MUST get matching install/test
@@ -60,17 +68,29 @@ export default defineConfig({
 					sequence: { groupOrder: 0 },
 					include: ["test/**/*.test.ts"],
 					exclude: [...repositoryWorkspaceExclusionPatterns, ...runtimeIntegrationTestFilePatterns],
+					maxWorkers: precommitSafeMaxWorkers,
 				},
 			},
 			{
 				extends: true,
 				test: {
-					name: "runtime-integration",
+					name: "runtime-integration-parallel",
 					sequence: { groupOrder: 1 },
 					include: ["test/**/*.integration.test.ts"],
+					exclude: [...repositoryWorkspaceExclusionPatterns, ...RUNTIME_INTEGRATION_SERIAL_FILES],
+					// 独立 temp dir + 随机端口的隔离集成测试支持受控文件并行，缩短单次全量耗时。
+					fileParallelism: true,
+					maxWorkers: runtimeIntegrationParallelMaxWorkers,
+				},
+			},
+			{
+				extends: true,
+				test: {
+					name: "runtime-integration-serial",
+					sequence: { groupOrder: 2 },
+					include: [...RUNTIME_INTEGRATION_SERIAL_FILES],
 					exclude: repositoryWorkspaceExclusionPatterns,
-					// 真实 server/CLI/WebSocket 会在文件内再派生多个进程；跨文件并发会让
-					// 启停超时退化为宿主调度测试，因此串行运行。
+					// tmux、PTY host、Playwright、打包态运行时与墙钟/RSS 绊线测试严格串行，避免互相干扰。
 					fileParallelism: false,
 					maxWorkers: 1,
 				},

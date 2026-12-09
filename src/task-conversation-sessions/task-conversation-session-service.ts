@@ -282,7 +282,9 @@ function resolveCreatorSessionId(
 					? claimed.CLAUDE_CODE_SESSION_ID
 					: summary.agentId === "cursor"
 						? claimed.CURSOR_CONVERSATION_ID
-						: undefined;
+						: summary.agentId === "antigravity"
+							? claimed.ANTIGRAVITY_CONVERSATION_ID
+							: undefined;
 		if (claimedNativeId && claimedNativeId !== summary.agentNativeConversationSessionIdentity?.nativeSessionId)
 			throw new Error("调用会话原生身份已变化。");
 		return sessionId;
@@ -658,13 +660,19 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 		if (!claimed) return;
 		launchesInFlight.add(record.progress.requestId);
 		let result: RuntimeTaskSessionStartResponse;
+		let beforeLaunchError: unknown = null;
 		try {
 			await assertCreationEligible(scope, record);
 			result = await deps.startSession(
 				scope,
 				record.launchRequest,
 				async () => {
-					await assertCreationEligible(scope, record);
+					try {
+						await assertCreationEligible(scope, record);
+					} catch (error) {
+						beforeLaunchError = error;
+						throw error;
+					}
 					// 这条标记先于原生启动持久化：标记存在后只补证，绝不把未知启动再做一次。
 					await operations.update(scope, (store) => {
 						const current = store.creations.find(
@@ -680,6 +688,7 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 				},
 			);
 		} catch (error) {
+			beforeLaunchError ??= error;
 			result = { ok: false, summary: null, error: String(error) };
 		} finally {
 			launchesInFlight.delete(record.progress.requestId);
@@ -688,9 +697,18 @@ export function createTaskConversationSessionService(deps: TaskConversationSessi
 			const current = store.creations.find((entry) => entry.progress.requestId === record.progress.requestId);
 			if (!current) return;
 			const launchedSummary = result.ok ? result.summary : null;
-			if (launchedSummary && resolveSessionFacets(launchedSummary).liveness === "failed") {
+			if (beforeLaunchError instanceof TaskConversationSessionExecutionProhibitedError) {
+				current.progress.status = "execution_prohibited";
+				current.progress.notice = beforeLaunchError.message;
+			} else if (beforeLaunchError instanceof TaskConversationSessionContextSourceChangedError) {
+				current.progress.status = "failed";
+				current.progress.notice = beforeLaunchError.message;
+			} else if (launchedSummary && resolveSessionFacets(launchedSummary).liveness === "failed") {
 				current.progress.status = "failed";
 				current.progress.notice = launchedSummary.warningMessage ?? result.error ?? "会话启动失败。";
+			} else if (!result.ok && !current.processLaunchMayHaveStarted && result.nonRetryableLaunchPreparationFailure) {
+				current.progress.status = "failed";
+				current.progress.notice = result.error ?? "会话启动失败。";
 			} else {
 				current.progress.status =
 					result.ok && launchedSummary

@@ -64,6 +64,7 @@ import {
 	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	resolveSessionFacets,
 } from "../core/session-activity";
+import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import {
 	projectConversationSessionMetadataForMainSessionBinding,
 	resolveMainTaskConversationSessionId,
@@ -614,7 +615,11 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		inspectNativeTurnExecutionBeforeReviewReclamation: async (workspaceId, taskId) =>
 			(await deps.workspaceRegistry
 				.getTerminalManagerForWorkspace(workspaceId)
-				?.inspectCodexNativeTurnBeforeReviewSessionReclamation(taskId)) ?? "allow_reclamation",
+				?.inspectNativeExecutionBeforeReviewSessionReclamation(taskId)) ?? "allow_reclamation",
+		isSessionStillEligibleForScheduledReclamationSynchronously: (workspaceId, record) =>
+			deps.workspaceRegistry
+				.getTerminalManagerForWorkspace(workspaceId)
+				?.isSessionStillEligibleForScheduledReclamationSynchronously(record) ?? true,
 		reclaimAgentSession: createTransportAwareAgentSessionReclamationExecutor({
 			getTerminalManager: (workspaceId) => deps.workspaceRegistry.getTerminalManagerForWorkspace(workspaceId),
 			getAcpTaskSessionService: (workspaceId) => acpTaskSessionServiceByWorkspaceId.get(workspaceId) ?? null,
@@ -1909,8 +1914,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 						candidate.previousWorkspaceRepositoryPaths?.includes(originalProjectPath))
 				);
 			});
-			if (matches.length > 1)
-				throw new TRPCError({ code: "CONFLICT", message: "任务身份不唯一，未执行旧创建提交。" });
+			if (matches.length > 1) throw new TaskIncarnationIdentityConflictError("任务身份不唯一，未执行旧创建提交。");
 			const identity = matches[0];
 			return identity
 				? {

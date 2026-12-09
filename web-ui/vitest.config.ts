@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
@@ -11,6 +12,7 @@ import { createCompactVitestReporter } from "../test/output-mode/vitest-compact-
 const require = createRequire(import.meta.url);
 const rootPkg = JSON.parse(readFileSync(resolve(__dirname, "../package.json"), "utf-8")) as { version: string };
 const outputMode = resolveTestOutputMode(process.env);
+const webVitestMaxWorkers = process.env.KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE === "1" && availableParallelism() >= 8 ? 4 : 2;
 
 export default defineConfig({
 	plugins: [react()],
@@ -160,6 +162,7 @@ export default defineConfig({
 	test: {
 		server: { deps: { inline: ["@orama/plugin-embeddings"] } },
 		environment: "jsdom",
+		maxWorkers: webVitestMaxWorkers,
 		include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
 		passWithNoTests: true,
 		setupFiles: ["./vitest.setup.ts"],

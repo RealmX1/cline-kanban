@@ -1,0 +1,718 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { expandLegacyRuntimeIntegrationProjectArguments } from "../git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary";
+import {
+	acquireHostTestResourceSlot,
+	classifyVitestResourcePool,
+	evaluateFullTestSuiteExecutionGuard,
+	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
+	HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR,
+	HOST_TEST_RESOURCE_GATE_ENV_VAR,
+	HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR,
+	isVitestWatchMode,
+} from "./host-test-resource-concurrency-gate";
+import { createTempDir } from "./temp-dir";
+
+describe("host-test-resource-concurrency-gate", () => {
+	const tempDirs: Array<ReturnType<typeof createTempDir>> = [];
+
+	afterEach(() => {
+		while (tempDirs.length > 0) {
+			tempDirs.pop()?.cleanup();
+		}
+	});
+
+	function createIsolatedGateRoot(): string {
+		const dir = createTempDir("kanban-test-resource-gate-");
+		tempDirs.push(dir);
+		return dir.path;
+	}
+
+	it("classifyVitestResourcePool 准确区分重型套件、串行集成测试与定向轻量测试", () => {
+		expect(classifyVitestResourcePool(["run"])).toBe("heavy-test");
+		expect(classifyVitestResourcePool(["run", "--project", "precommit-safe"])).toBe("heavy-test");
+		expect(classifyVitestResourcePool(["run", "--project", "runtime-integration-parallel"])).toBe("heavy-test");
+		expect(
+			classifyVitestResourcePool([
+				"run",
+				"--project",
+				"precommit-safe",
+				"test/utilities/host-test-resource-concurrency-gate.test.ts",
+			]),
+		).toBe("light-test");
+		expect(classifyVitestResourcePool(["run", "--reporter", "verbose", "src/a.test.tsx", "src/b.test.ts"])).toBe(
+			"light-test",
+		);
+		// 串行清单里的单个集成测试（含仅传文件名）不得进入并发 light-test 池
+		expect(
+			classifyVitestResourcePool([
+				"run",
+				"--project",
+				"runtime-integration-serial",
+				"test/runtime/deployment/verification-script-runner.integration.test.ts",
+			]),
+		).toBe("heavy-test");
+		expect(classifyVitestResourcePool(["run", "verification-script-runner.integration.test.ts"])).toBe("heavy-test");
+		const thirteenFiles = Array.from({ length: 13 }, (_, index) => `test/file-${index}.test.ts`);
+		expect(classifyVitestResourcePool(["run", ...thirteenFiles])).toBe("heavy-test");
+		expect(classifyVitestResourcePool(["related", "--run", "src/core/api-contract.ts"])).toBe("heavy-test");
+	});
+
+	it("isVitestWatchMode 与 Vitest 4 语义一致（含 run --watch 与无 TTY 裸 vitest）", () => {
+		expect(isVitestWatchMode([], { isTty: true, env: {} })).toBe(true);
+		expect(isVitestWatchMode([], { isTty: false, env: {} })).toBe(false);
+		expect(isVitestWatchMode([], { isTty: true, env: { CI: "true" } })).toBe(false);
+		expect(isVitestWatchMode(["watch"], { isTty: false, env: {} })).toBe(true);
+		expect(isVitestWatchMode(["run", "--watch"], { isTty: false, env: {} })).toBe(true);
+		expect(isVitestWatchMode(["--watch"], { isTty: false, env: {} })).toBe(true);
+		expect(isVitestWatchMode(["related", "src/core/api-contract.ts"], { isTty: true, env: {} })).toBe(true);
+		expect(isVitestWatchMode(["related", "src/core/api-contract.ts"], { isTty: false, env: {} })).toBe(false);
+		expect(isVitestWatchMode(["run"], { isTty: true, env: {} })).toBe(false);
+		expect(isVitestWatchMode(["--run"], { isTty: true, env: {} })).toBe(false);
+		expect(isVitestWatchMode(["related", "--run", "src/core/api-contract.ts"], { isTty: true, env: {} })).toBe(false);
+		expect(isVitestWatchMode(["list", "--project", "precommit-safe"], { isTty: true, env: {} })).toBe(false);
+	});
+
+	it("evaluateFullTestSuiteExecutionGuard 拦截审核席与看板任务 Agent 误跑全量重型套件，并准确放行定向/显式全量/CI/部署验证", () => {
+		// 1. 简化 RVF 审核席：所有无文件过滤套件一律拦截（含 precommit-safe 与显式 KANBAN_ALLOW_FULL_TEST_SUITE=1）
+		const rvfEnv = {
+			[HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]: "1",
+			[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1",
+		};
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "precommit-safe"],
+				env: rvfEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "rvf_reviewer_unfiltered_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run"],
+				env: rvfEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "rvf_reviewer_unfiltered_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "check-command",
+				args: [],
+				env: rvfEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "rvf_reviewer_unfiltered_suite" });
+		// 审核席运行单文件或 related 定向测试应放行
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "precommit-safe", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["related", "--run", "src/core/api-contract.ts"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run", "src/components/board-card.test.tsx"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["list", "--project", "precommit-safe"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+
+		// 2. 看板任务 Agent 会话：默认拦截 check、全量 test、未过滤集成测试与全量 web:test
+		const taskAgentEnv = { KANBAN_TASK_ID: "6c6b5" };
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "check-command",
+				args: [],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "precommit-safe", "--project", "runtime-integration-parallel"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "runtime-integration-serial"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "-t", "some pattern without file path"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+
+		// 看板任务 Agent 放行 precommit-safe 轻量单测、定向文件、显式全量标记、CI 与本地部署验证
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "precommit-safe"],
+				env: taskAgentEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project=precommit-safe"],
+				env: taskAgentEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "runtime-integration-serial", "test/integration/foo.integration.test.ts"],
+				env: taskAgentEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "check-command",
+				args: [],
+				env: { ...taskAgentEnv, [HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1" },
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "runtime-integration-parallel"],
+				env: { ...taskAgentEnv, [HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR]: "deploy-exec-1" },
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--project", "runtime-integration-parallel"],
+				env: { ...taskAgentEnv, CI: "true" },
+			}).allowed,
+		).toBe(true);
+
+		// Vitest 4 kebab-case 与额外带值选项不得被误判成文件过滤参数，宽泛目录、混合宽泛路径、watch 模式、run --version 与 -t -v 亦不得绕过拦截
+		for (const unfilteredArgs of [
+			["run", "--maxConcurrency", "1"],
+			["run", "--max-concurrency", "1"],
+			["run", "--max-workers", "2"],
+			["run", "--test-name-pattern", "foo"],
+			["run", "--reporters", "verbose"],
+			["run", "--outputFile.json", "/tmp/report.json"],
+			["run", "--test-timeout", "60000"],
+			["run", "--changed", "HEAD~1"],
+			["run", "-t", "-v"],
+			["run", "--version"],
+			["run", "--watch", "true"],
+			["run", "--watch", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+			["run", "."],
+			["run", "./"],
+			["run", "test"],
+			["run", "test/"],
+			["run", "test", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+			["watch"],
+			["watch", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+			["run", "--watch"],
+		]) {
+			expect(
+				evaluateFullTestSuiteExecutionGuard({
+					target: "root-vitest",
+					args: unfilteredArgs,
+					env: rvfEnv,
+				}),
+			).toMatchObject({ allowed: false, reason: "rvf_reviewer_unfiltered_suite" });
+			expect(
+				evaluateFullTestSuiteExecutionGuard({
+					target: "root-vitest",
+					args: unfilteredArgs,
+					env: taskAgentEnv,
+				}),
+			).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		}
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run", "src"],
+				env: taskAgentEnv,
+			}),
+		).toMatchObject({ allowed: false, reason: "kanban_task_agent_unfiltered_heavy_suite" });
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "test/utilities/"],
+				env: taskAgentEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["--version"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["run", "--help"],
+				env: rvfEnv,
+			}).allowed,
+		).toBe(true);
+		// 普通人工终端仍可使用 watch 模式
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "root-vitest",
+				args: ["watch", "test/utilities/host-test-resource-concurrency-gate.test.ts"],
+				env: {},
+			}).allowed,
+		).toBe(true);
+
+		// 3. 普通人工终端（无 KANBAN_TASK_ID / KANBAN_RVF_REVIEWER_SESSION）：完整放行
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "check-command",
+				args: [],
+				env: {},
+			}).allowed,
+		).toBe(true);
+		expect(
+			evaluateFullTestSuiteExecutionGuard({
+				target: "web-vitest",
+				args: ["run"],
+				env: {},
+			}).allowed,
+		).toBe(true);
+	});
+
+	it("CLI 入口在被护栏拦截时直接返回退出码 2（不进入 biome/tsc/vitest 或闸门排队）", () => {
+		const repoRoot = resolve(process.cwd());
+		const gatedRunnerScript = join(repoRoot, "scripts", "run-resource-gated-command.ts");
+		const canaryScript = join(
+			repoRoot,
+			"test",
+			"git-repository-mutation-safety",
+			"run-test-projects-with-invoking-repository-mutation-canary.ts",
+		);
+		const minimalEnv: NodeJS.ProcessEnv = {
+			PATH: process.env.PATH,
+			HOME: process.env.HOME,
+		};
+
+		const blockedCheckInTask = spawnSync(process.execPath, ["--import", "tsx", gatedRunnerScript, "check"], {
+			cwd: repoRoot,
+			env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+			encoding: "utf8",
+		});
+		expect(blockedCheckInTask.status).toBe(2);
+		expect(blockedCheckInTask.stderr).toContain("npm run check:task");
+		expect(blockedCheckInTask.stderr).toContain("npm run check:full");
+
+		const blockedCheckFullInRvf = spawnSync(process.execPath, ["--import", "tsx", gatedRunnerScript, "check:full"], {
+			cwd: repoRoot,
+			env: { ...minimalEnv, [HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]: "1" },
+			encoding: "utf8",
+		});
+		expect(blockedCheckFullInRvf.status).toBe(2);
+		expect(blockedCheckFullInRvf.stderr).toContain("KANBAN_RVF_REVIEWER_SESSION=1");
+
+		const blockedWebTestInTask = spawnSync(process.execPath, ["--import", "tsx", gatedRunnerScript, "web:test"], {
+			cwd: repoRoot,
+			env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+			encoding: "utf8",
+		});
+		expect(blockedWebTestInTask.status).toBe(2);
+		expect(blockedWebTestInTask.stderr).toContain("npm run web:test:full");
+
+		const blockedWebTestFullInRvf = spawnSync(
+			process.execPath,
+			["--import", "tsx", gatedRunnerScript, "web:test:full"],
+			{
+				cwd: repoRoot,
+				env: { ...minimalEnv, [HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]: "1" },
+				encoding: "utf8",
+			},
+		);
+		expect(blockedWebTestFullInRvf.status).toBe(2);
+		expect(blockedWebTestFullInRvf.stderr).toContain("KANBAN_RVF_REVIEWER_SESSION=1");
+
+		const blockedWebTestWatchInTask = spawnSync(
+			process.execPath,
+			["--import", "tsx", gatedRunnerScript, "web:test:watch"],
+			{
+				cwd: repoRoot,
+				env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+				encoding: "utf8",
+			},
+		);
+		expect(blockedWebTestWatchInTask.status).toBe(2);
+		expect(blockedWebTestWatchInTask.stderr).toContain("npm run web:test:full");
+
+		const blockedTestFullInRvf = spawnSync(process.execPath, ["--import", "tsx", gatedRunnerScript, "test:full"], {
+			cwd: repoRoot,
+			env: { ...minimalEnv, [HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR]: "1" },
+			encoding: "utf8",
+		});
+		expect(blockedTestFullInRvf.status).toBe(2);
+		expect(blockedTestFullInRvf.stderr).toContain("KANBAN_RVF_REVIEWER_SESSION=1");
+
+		const blockedCanaryWatchInTask = spawnSync(
+			process.execPath,
+			["--import", "tsx", canaryScript, "--", "vitest", "run", "--watch", "--project", "runtime-integration"],
+			{
+				cwd: repoRoot,
+				env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+				encoding: "utf8",
+			},
+		);
+		expect(blockedCanaryWatchInTask.status).toBe(2);
+		expect(blockedCanaryWatchInTask.stderr).toContain("npm run test:full");
+
+		const blockedCanaryInTask = spawnSync(
+			process.execPath,
+			["--import", "tsx", canaryScript, "--", "vitest", "run", "--project", "runtime-integration"],
+			{
+				cwd: repoRoot,
+				env: { ...minimalEnv, KANBAN_TASK_ID: "6c6b5" },
+				encoding: "utf8",
+			},
+		);
+		expect(blockedCanaryInTask.status).toBe(2);
+		expect(blockedCanaryInTask.stderr).toContain("npm run test:full");
+	}, 60_000);
+
+	it("expandLegacyRuntimeIntegrationProjectArguments 向下兼容展开旧 project 名称", () => {
+		expect(
+			expandLegacyRuntimeIntegrationProjectArguments([
+				"run",
+				"--project",
+				"runtime-integration",
+				"test/runtime/deployment/verification-script-runner.integration.test.ts",
+			]),
+		).toEqual([
+			"run",
+			"--project",
+			"runtime-integration-parallel",
+			"--project",
+			"runtime-integration-serial",
+			"test/runtime/deployment/verification-script-runner.integration.test.ts",
+		]);
+		expect(expandLegacyRuntimeIntegrationProjectArguments(["run", "--project=runtime-integration"])).toEqual([
+			"run",
+			"--project=runtime-integration-parallel",
+			"--project=runtime-integration-serial",
+		]);
+		expect(expandLegacyRuntimeIntegrationProjectArguments(["run", "-p=runtime-integration"])).toEqual([
+			"run",
+			"--project=runtime-integration-parallel",
+			"--project=runtime-integration-serial",
+		]);
+		expect(expandLegacyRuntimeIntegrationProjectArguments(["run", "-p", "runtime-integration"])).toEqual([
+			"run",
+			"--project",
+			"runtime-integration-parallel",
+			"--project",
+			"runtime-integration-serial",
+		]);
+		expect(expandLegacyRuntimeIntegrationProjectArguments(["run", "--project", "precommit-safe"])).toEqual([
+			"run",
+			"--project",
+			"precommit-safe",
+		]);
+	});
+
+	it("heavy-test(1) 严格互斥并按双等待者 FIFO 顺序依次获得槽位，等待超时打印持有者提示", async () => {
+		const gateRoot = createIsolatedGateRoot();
+		const stderrLines: string[] = [];
+		const acquiredOrder: string[] = [];
+
+		const first = await acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "first-heavy",
+			gateRootDirectoryPath: gateRoot,
+			worktreePath: "/tmp/wt-alpha",
+			forceEnable: true,
+			pollIntervalMs: 30,
+		});
+		expect(first.bypassed).toBe(false);
+		expect(first.slotIndex).toBe(0);
+		acquiredOrder.push("first");
+
+		const secondPromise = acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "second-heavy",
+			gateRootDirectoryPath: gateRoot,
+			worktreePath: "/tmp/wt-beta",
+			forceEnable: true,
+			pollIntervalMs: 30,
+			waitNoticeDelayMs: 60,
+			stderrWrite: (line) => stderrLines.push(line),
+		}).then((slot) => {
+			acquiredOrder.push("second");
+			return slot;
+		});
+
+		await vi.waitFor(
+			() => {
+				expect(stderrLines.some((line) => line.includes("排队等待 heavy-test") && line.includes("wt-alpha"))).toBe(
+					true,
+				);
+			},
+			{ timeout: 5_000 },
+		);
+
+		// 确保第三个等待者在第二个之后入队，验证真实双等待者 FIFO 顺序
+		await delay(20);
+		const thirdPromise = acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "third-heavy",
+			gateRootDirectoryPath: gateRoot,
+			worktreePath: "/tmp/wt-gamma",
+			forceEnable: true,
+			pollIntervalMs: 30,
+		}).then((slot) => {
+			acquiredOrder.push("third");
+			return slot;
+		});
+
+		const queueDir = join(gateRoot, "heavy-test", "queue");
+		await vi.waitFor(
+			() => {
+				expect(readdirSync(queueDir).filter((name) => name.endsWith(".json")).length).toBe(2);
+			},
+			{ timeout: 5_000 },
+		);
+
+		first.release();
+		const second = await secondPromise;
+		expect(acquiredOrder).toEqual(["first", "second"]);
+		expect(stderrLines.some((line) => line.includes("已获得 heavy-test 槽位"))).toBe(true);
+
+		second.release();
+		const third = await thirdPromise;
+		expect(acquiredOrder).toEqual(["first", "second", "third"]);
+		third.release();
+	});
+
+	it("light-test(3) 与 typecheck(2) 允许并发到容量上限并排队超出者", async () => {
+		const gateRoot = createIsolatedGateRoot();
+
+		const light1 = await acquireHostTestResourceSlot({
+			pool: "light-test",
+			commandLabel: "l1",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 25,
+		});
+		const light2 = await acquireHostTestResourceSlot({
+			pool: "light-test",
+			commandLabel: "l2",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 25,
+		});
+		const light3 = await acquireHostTestResourceSlot({
+			pool: "light-test",
+			commandLabel: "l3",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 25,
+		});
+		expect(new Set([light1.slotIndex, light2.slotIndex, light3.slotIndex]).size).toBe(3);
+
+		let light4Acquired = false;
+		const light4Promise = acquireHostTestResourceSlot({
+			pool: "light-test",
+			commandLabel: "l4",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 25,
+		}).then((slot) => {
+			light4Acquired = true;
+			return slot;
+		});
+
+		await delay(80);
+		expect(light4Acquired).toBe(false);
+
+		light2.release();
+		const light4 = await light4Promise;
+		expect(light4.slotIndex).toBe(light2.slotIndex);
+		light1.release();
+		light3.release();
+		light4.release();
+
+		const tc1 = await acquireHostTestResourceSlot({
+			pool: "typecheck",
+			commandLabel: "tc1",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 25,
+		});
+		const tc2 = await acquireHostTestResourceSlot({
+			pool: "typecheck",
+			commandLabel: "tc2",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 25,
+		});
+		expect(new Set([tc1.slotIndex, tc2.slotIndex]).size).toBe(2);
+		tc1.release();
+		tc2.release();
+	});
+
+	it("自动回收死 PID 孤儿 lease 与残缺目录；但包装 PID 死亡而子进程存活时保持占位，且 release 不误删他人活槽位", async () => {
+		const gateRoot = createIsolatedGateRoot();
+		const staleSlotDir = join(gateRoot, "heavy-test", "slots", "slot-0");
+		mkdirSync(staleSlotDir, { recursive: true });
+		writeFileSync(
+			join(staleSlotDir, "lease.json"),
+			JSON.stringify({
+				leaseToken: "dead-token-1",
+				pid: 99_999_999,
+				processStartedAt: "Mon Jan  1 00:00:00 2020",
+				childPid: null,
+				childProcessStartedAt: null,
+				worktreePath: "/tmp/dead-wt",
+				pool: "heavy-test",
+				commandLabel: "dead-run",
+				acquiredAtIso: "2020-01-01T00:00:00.000Z",
+			}),
+			"utf8",
+		);
+
+		const acquiredAfterDeadLease = await acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "reclaimer",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 25,
+		});
+		expect(acquiredAfterDeadLease.slotIndex).toBe(0);
+		// 模拟外部已改写 leaseToken（归属他人），验证旧句柄 release 不得误删槽位
+		writeFileSync(
+			join(staleSlotDir, "lease.json"),
+			JSON.stringify({
+				leaseToken: "other-live-owner",
+				pid: process.pid,
+				processStartedAt: null,
+				childPid: null,
+				childProcessStartedAt: null,
+				worktreePath: "/tmp/other-owner",
+				pool: "heavy-test",
+				commandLabel: "other",
+				acquiredAtIso: new Date().toISOString(),
+			}),
+			"utf8",
+		);
+		acquiredAfterDeadLease.release();
+		expect(existsSync(staleSlotDir)).toBe(true);
+
+		// 模拟包装 PID 已死亡、但被包装子进程（此处用当前活进程 PID 模拟）仍存活：不得提前回收
+		writeFileSync(
+			join(staleSlotDir, "lease.json"),
+			JSON.stringify({
+				leaseToken: "dead-wrapper-live-child",
+				pid: 99_999_998,
+				processStartedAt: "Mon Jan  1 00:00:00 2020",
+				childPid: process.pid,
+				childProcessStartedAt: null,
+				worktreePath: "/tmp/live-child-wt",
+				pool: "heavy-test",
+				commandLabel: "vitest-live-child",
+				acquiredAtIso: new Date().toISOString(),
+			}),
+			"utf8",
+		);
+		const abortController = new AbortController();
+		const blockedWaiter = acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "blocked-by-live-child",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 25,
+			signal: abortController.signal,
+		});
+		await delay(90);
+		abortController.abort();
+		await expect(blockedWaiter).rejects.toThrow("Aborted");
+
+		// 清理 lease.json 模拟残缺目录并把 mtime 拨回过去，验证能正确回收
+		writeFileSync(join(staleSlotDir, "lease.json"), "not-json", "utf8");
+		const pastDate = new Date(Date.now() - 10_000);
+		utimesSync(staleSlotDir, pastDate, pastDate);
+
+		const acquiredAfterIncompleteSlot = await acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "reclaimer-incomplete",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			incompleteSlotReclaimGraceMs: 1_000,
+			pollIntervalMs: 25,
+		});
+		expect(acquiredAfterIncompleteSlot.slotIndex).toBe(0);
+		acquiredAfterIncompleteSlot.release();
+	});
+
+	it("KANBAN_TEST_RESOURCE_GATE=off 豁免闸门，且排队中收到 AbortSignal 会立即清理票据", async () => {
+		const gateRoot = createIsolatedGateRoot();
+		const holder = await acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "holder",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+		});
+
+		const bypassed = await acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "nested-child",
+			gateRootDirectoryPath: gateRoot,
+			env: { [HOST_TEST_RESOURCE_GATE_ENV_VAR]: "off" },
+		});
+		expect(bypassed.bypassed).toBe(true);
+		expect(bypassed.slotIndex).toBeNull();
+		bypassed.release();
+
+		const abortController = new AbortController();
+		const abortedWait = acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "aborted-waiter",
+			gateRootDirectoryPath: gateRoot,
+			forceEnable: true,
+			pollIntervalMs: 30,
+			signal: abortController.signal,
+		});
+		await delay(60);
+		abortController.abort();
+		await expect(abortedWait).rejects.toThrow("Aborted");
+
+		const queueDir = join(gateRoot, "heavy-test", "queue");
+		expect(existsSync(queueDir)).toBe(true);
+		expect(readdirSync(queueDir).filter((name) => name.endsWith(".json"))).toEqual([]);
+		holder.release();
+	});
+});

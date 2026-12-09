@@ -3,6 +3,7 @@ import {
 	type CrossProjectTaskSwitcherEntryInProject,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
+import { Plus } from "lucide-react";
 import { type ReactElement, type ReactNode, useEffect, useMemo, useRef } from "react";
 import { BacklogTaskCardBatchStartSelectionBar } from "@/components/backlog-task-card-batch-start-selection";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
@@ -191,36 +192,47 @@ export function ViewingSystemPanel({
 			data-viewing-system-grouping-mode={model.groupingMode}
 			data-verification-anchor={crossProjectTaskSwitcherFocusedTaskVisibilityPanelAnchorKey()}
 		>
-			<div className="flex shrink-0 items-center gap-1 px-2 pt-2">
-				{sidebarVisibilityButton}
-				{showsCreateTaskButton && host.onRequestCreateTaskInBoardScope ? (
-					<Button
-						icon={<span className="text-base leading-none">+</span>}
-						aria-label="Create task"
-						className="min-w-0 flex-1"
-						onClick={host.onRequestCreateTaskInBoardScope}
-					>
-						Create task{" "}
-						<span aria-hidden className="text-text-secondary">
-							(c)
-						</span>
-					</Button>
-				) : (
-					<span className="min-w-0 flex-1" />
-				)}
-				<ViewingSystemViewControls model={model} />
-				{onOpenPermanentlyDeletedTaskHistory ? (
-					<Tooltip content="已删除 Task" side="top">
+			<div
+				className="flex shrink-0 flex-wrap items-center gap-1 px-2 pt-2"
+				data-testid="viewing-system-panel-toolbar"
+			>
+				{/* min-w-fit 保留自然宽度，让窄侧栏在装不下「动作组 + 筛选组」时由外层 flex-wrap 稳定折行，避免挤压 Create task。 */}
+				<div className="flex min-w-fit max-w-full flex-1 items-center gap-1">
+					{sidebarVisibilityButton}
+					{showsCreateTaskButton && host.onRequestCreateTaskInBoardScope ? (
 						<Button
-							icon={<DeletedTaskHistoryIcon />}
-							aria-label="已删除 Task"
-							onClick={onOpenPermanentlyDeletedTaskHistory}
-							data-verification-anchor="permanently-deleted-task-history-focus-view-entry"
-						/>
-					</Tooltip>
-				) : null}
+							size="sm"
+							icon={<Plus size={14} className="shrink-0" />}
+							aria-label="Create task"
+							className="min-w-0 flex-1 overflow-hidden whitespace-nowrap"
+							onClick={host.onRequestCreateTaskInBoardScope}
+						>
+							Create task
+							<span aria-hidden className="hidden text-text-secondary sm:inline">
+								(c)
+							</span>
+						</Button>
+					) : (
+						<span className="min-w-0 flex-1" />
+					)}
+					{onOpenPermanentlyDeletedTaskHistory ? (
+						<Tooltip content="已删除 Task" side="top">
+							<Button
+								size="sm"
+								icon={<DeletedTaskHistoryIcon size={16} />}
+								aria-label="已删除 Task"
+								className="shrink-0"
+								onClick={onOpenPermanentlyDeletedTaskHistory}
+								data-verification-anchor="permanently-deleted-task-history-focus-view-entry"
+							/>
+						</Tooltip>
+					) : null}
+				</div>
+				<div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+					<ViewingSystemProjectDeviceFilter model={model} />
+					<ViewingSystemViewControls model={model} />
+				</div>
 			</div>
-			<ViewingSystemProjectDeviceFilter model={model} className="px-2 pt-1.5" />
 			{copySection && fixedTopGroupIds.length === 0 ? (
 				<ViewingSystemSectionBlock
 					{...sharedSectionBlockProps}

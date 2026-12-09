@@ -6,6 +6,7 @@ import {
 	selectLatestAntigravityNativePromptCacheReference,
 } from "./agent-conversation-activity-observation";
 import { mergeWorkPhaseGoalConversationOwnership } from "./agent-current-work-phase-goal";
+import { resolveTaskCardMainSessionNativeConversationDivergence } from "./peer-task-claim-contract";
 import { resolveMainTaskConversationSessionId } from "./task-main-conversation-session-binding";
 
 export { resolveAgentCurrentWorkPhaseGoalForDisplay } from "./agent-current-work-phase-goal";
@@ -33,7 +34,9 @@ import type {
 } from "./api-contract.js";
 
 export {
+	type AggregatedTaskConversationActivityObservation,
 	collectTaskConversationSessionActivityObservations,
+	resolveAggregatedTaskConversationActivityObservation,
 	resolveCurrentAgentProcessUserTurnIdleRetentionStarted,
 	resolveLastAgentConversationPromptCacheReferenceObservation,
 	resolveLastAgentConversationUserHandoffObservation,
@@ -58,6 +61,8 @@ export function isTaskConversationSessionWithoutTaskLifecycleAuthority(
 	return metadata !== undefined && metadata.taskConversationSessionRole !== "main";
 }
 
+const ANTIGRAVITY_CONVERSATION_ID_PATTERN = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+
 // 人工与 agent 创建复用来源身份判据；已有侧会话不限制再次复刻。
 export function resolveTaskConversationSessionMainContextForkSelection(input: {
 	sessionRole?: "by_the_way" | "task_collaborator";
@@ -70,10 +75,10 @@ export function resolveTaskConversationSessionMainContextForkSelection(input: {
 	const sessions = input.existingTaskConversationSessionSummaries;
 	const isTaskCollaborator = input.sessionRole === "task_collaborator";
 	if (isTaskCollaborator) {
-		if (!["claude", "codex", "omp"].includes(input.launchAgentId)) {
+		if (!["claude", "codex", "omp", "antigravity"].includes(input.launchAgentId)) {
 			return { forkRejectionReason: "当前 Agent 不支持复刻主会话，请使用全新上下文。" };
 		}
-		if (input.mainSessionSummary?.startedAt == null) {
+		if (!input.mainSessionSummary || !hasAgentSessionSummaryPriorConversationEvidence(input.mainSessionSummary)) {
 			return { forkRejectionReason: "主会话尚未建立，请使用全新上下文。" };
 		}
 	}
@@ -97,7 +102,8 @@ export function resolveTaskConversationSessionMainContextForkSelection(input: {
 			nativeSessionId.startsWith("-") ||
 			Array.from(nativeSessionId).some(
 				(character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-			)
+			) ||
+			(input.launchAgentId === "antigravity" && !ANTIGRAVITY_CONVERSATION_ID_PATTERN.test(nativeSessionId))
 		) {
 			return { forkRejectionReason: "主会话记录的原生会话 ID 无效，无法安全 fork，请从全新上下文开始。" };
 		}
@@ -787,6 +793,8 @@ export function isTaskCardMainSessionNeverSuccessfullyLaunched(
 	card: Pick<RuntimeBoardCard, "mostRecentlyLaunchedAgentSessionAgentId" | "taskPeerInstanceOwnershipTransfer">,
 	mainSessionSummary: RuntimeTaskSessionSummary | null | undefined,
 ): boolean {
+	// 主会话原生对话存在未解决的分叉时，绝不允许当作“从未启动过”用 Initial Prompt 全新开局。
+	if (resolveTaskCardMainSessionNativeConversationDivergence(card)) return false;
 	if (mainSessionSummary && hasAgentSessionSummaryPriorConversationEvidence(mainSessionSummary)) return false;
 	return (
 		card.mostRecentlyLaunchedAgentSessionAgentId == null ||
@@ -1152,7 +1160,12 @@ export function hasReclaimableAgentSessionRuntime(facets: SessionFacets): boolea
 //   - incarnation 没变但 turnSequence 变了 ⇒ 同一活体内用户又发了一句、agent 已经继续跑过。
 // 任一不匹配即返回 false，调用方必须放弃回收并把记录置 superseded。
 export function isReclamationDeadlineStillCurrentForSession(
-	deadline: { runtimeSessionIncarnationId: string; agentResponseGenerationTurnSequence: number },
+	deadline: {
+		runtimeSessionIncarnationId: string;
+		agentResponseGenerationTurnSequence: number;
+		retentionAnchorKind?: string;
+		retentionAnchorAt?: number;
+	},
 	summary: RuntimeTaskSessionSummary | null | undefined,
 ): boolean {
 	if (summary == null) {
@@ -1161,7 +1174,28 @@ export function isReclamationDeadlineStillCurrentForSession(
 	if (summary.runtimeSessionIncarnationId !== deadline.runtimeSessionIncarnationId) {
 		return false;
 	}
-	return (summary.agentResponseGenerationTurnSequence ?? 0) === deadline.agentResponseGenerationTurnSequence;
+	if ((summary.agentResponseGenerationTurnSequence ?? 0) !== deadline.agentResponseGenerationTurnSequence) {
+		return false;
+	}
+	// 同代同回合下若待命起点已向后重锚（例如 Antigravity 用户回合内携带的原生后台任务结束，
+	// 重新起算完整 1 小时宽限），旧锚点记录不再代表当前有效期限——在线回收与热交接孤儿期限共同失效之。
+	if (
+		deadline.retentionAnchorKind === "agent_response_generation_stopped" &&
+		typeof deadline.retentionAnchorAt === "number"
+	) {
+		const currentIdleRetentionStarted =
+			summary.currentAgentProcessUserTurnIdleRetentionStarted !== undefined
+				? summary.currentAgentProcessUserTurnIdleRetentionStarted
+				: (summary.agentResponseGenerationStopped ?? null);
+		if (
+			currentIdleRetentionStarted &&
+			currentIdleRetentionStarted.turnSequence === (summary.agentResponseGenerationTurnSequence ?? 0) &&
+			currentIdleRetentionStarted.stoppedAt > deadline.retentionAnchorAt
+		) {
+			return false;
+		}
+	}
+	return true;
 }
 
 // ── 展示叠加：把存储基值 liveness 的 "live" 按新鲜度细分为 computing / quiet ──────────────

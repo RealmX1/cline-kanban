@@ -1,15 +1,18 @@
 import {
+	resolveAggregatedTaskConversationActivityObservation,
 	resolveLastAgentConversationUserHandoffObservation,
-	resolveLastEffectiveAgentConversationActivityObservation,
 } from "@runtime-agent-conversation-activity-observation";
-import { Activity, Clock, MessagesSquare } from "lucide-react";
+import { Clock, MessagesSquare } from "lucide-react";
 import { useMemo } from "react";
-import { describeTaskConversationSessionActivityObservations } from "@/components/task-conversation-session-activity-description";
+import {
+	describeSingleTaskConversationSessionTimeMetadata,
+	describeTaskConversationSessionActivityObservations,
+} from "@/components/task-conversation-session-activity-description";
 import { Tooltip } from "@/components/ui/tooltip";
 import type { RuntimeCrossProjectTaskSwitcherEntry, RuntimeInProgressTaskDetail } from "@/runtime/types";
 import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 
-/** 精简行与完整卡同源：创建时间、历史交棒、主对话推进；独立会话只在可聚焦的详情提示中分列。 */
+/** 精简行与完整卡同源：创建时间（仅 card.createdAt）+ 跨会话综合推进时间；各会话独立推进与交棒时间在详情提示中分列。 */
 export function TaskActivityElapsedTimePills({
 	task,
 	nowMs,
@@ -29,7 +32,9 @@ export function TaskActivityElapsedTimePills({
 				RuntimeCrossProjectTaskSwitcherEntry,
 				"turnOwner" | "isParkedAwaitingDispatchedBackgroundWork" | "taskConversationSessionActivityObservations"
 			>
-		>;
+		> & {
+			fallbackMainHandoffSessionId?: string | null;
+		};
 	nowMs: number;
 	revealTooltip?: boolean;
 }): React.ReactElement {
@@ -37,16 +42,26 @@ export function TaskActivityElapsedTimePills({
 		() => `创建于 · ${new Date(task.createdAt).toLocaleString()}`,
 		[task.createdAt],
 	);
-	const handoff =
-		task.turnOwner !== "agent" && !task.isParkedAwaitingDispatchedBackgroundWork
-			? resolveLastAgentConversationUserHandoffObservation(task)
-			: null;
-	const activity = resolveLastEffectiveAgentConversationActivityObservation(task);
-	const description = task.taskConversationSessionActivityObservations
-		? describeTaskConversationSessionActivityObservations(task.taskConversationSessionActivityObservations, nowMs)
-		: activity
-			? `主对话推进 · ${new Date(activity.observedAtMs).toLocaleString()} · ${activity.activityKind} · 证据：${activity.evidenceKind}`
-			: "主对话尚无可信活动时间";
+	const aggregatedActivity = resolveAggregatedTaskConversationActivityObservation(task);
+	const activity = aggregatedActivity?.observation ?? null;
+	const hideFallbackSingleSessionHandoff =
+		task.turnOwner === "agent" || task.isParkedAwaitingDispatchedBackgroundWork === true;
+	const fallbackMainHandoff = hideFallbackSingleSessionHandoff
+		? null
+		: resolveLastAgentConversationUserHandoffObservation(task);
+	const description =
+		task.taskConversationSessionActivityObservations && task.taskConversationSessionActivityObservations.length > 0
+			? describeTaskConversationSessionActivityObservations(
+					task.taskConversationSessionActivityObservations,
+					nowMs,
+					{
+						fallbackMainHandoff,
+						fallbackMainSessionId: task.fallbackMainHandoffSessionId,
+					},
+				)
+			: describeSingleTaskConversationSessionTimeMetadata(task, nowMs, {
+					hideHandoff: hideFallbackSingleSessionHandoff,
+				});
 	return (
 		<span className="inline-flex max-w-full flex-wrap items-center gap-1.5 text-[10px] leading-none text-text-secondary">
 			<Tooltip content={revealTooltip ? taskCreatedAtTooltipContent : undefined}>
@@ -59,16 +74,6 @@ export function TaskActivityElapsedTimePills({
 					{formatCompactElapsedSince(task.createdAt, nowMs)}
 				</span>
 			</Tooltip>
-			{handoff ? (
-				<span
-					className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap"
-					title={`交回用户 · ${new Date(handoff.observedAtMs).toLocaleString()}`}
-					data-agent-response-generation-stopped-pill=""
-				>
-					<Activity size={10} className="shrink-0" />
-					{formatCompactElapsedSince(handoff.observedAtMs, nowMs)}
-				</span>
-			) : null}
 			<Tooltip content={<span className="whitespace-pre-line">{description}</span>}>
 				<span
 					role="group"
@@ -78,11 +83,10 @@ export function TaskActivityElapsedTimePills({
 					title={description}
 					data-task-conversation-session-activity-details=""
 					data-last-conversation-progress-pill={activity ? "" : undefined}
+					data-aggregated-progress-source-role={aggregatedActivity?.sourceRole}
 				>
 					<MessagesSquare size={10} className="shrink-0" />
-					{activity
-						? `${activity.evidenceKind === "terminal_output_heuristic_classification" ? "~" : ""}${formatCompactElapsedSince(activity.observedAtMs, nowMs)}`
-						: "活动未知"}
+					{activity ? formatCompactElapsedSince(activity.observedAtMs, nowMs) : "活动未知"}
 				</span>
 			</Tooltip>
 		</span>
