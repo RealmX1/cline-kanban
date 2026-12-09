@@ -1,4 +1,4 @@
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, Network, RefreshCw } from "lucide-react";
 
 import { PeerKanbanInstanceLastReadBoardView } from "@/components/peer-kanban-instance-last-read-board-view";
 import { Button } from "@/components/ui/button";
@@ -23,6 +23,13 @@ interface UnavailableProjectRuntimeStateProps {
 	project: RuntimeProjectSummary;
 	initialTaskId?: string | null;
 	onRecheck: () => void;
+	onOpenPeerKanbanInstanceManagement?: (
+		peerId: string,
+		options?: {
+			expandEndpoints?: boolean;
+			highlightReason?: "permission_upgrade" | "disconnected" | "access_denied" | null;
+		},
+	) => void;
 }
 
 const PEER_FAILURE_REASON_CODE_LABELS: Record<string, string> = {
@@ -56,12 +63,14 @@ function UnavailablePeerKanbanInstanceProject({
 	reason,
 	initialTaskId,
 	onRecheck,
+	onOpenPeerKanbanInstanceManagement,
 }: {
 	project: RuntimeProjectSummary;
 	owningPeerKanbanInstance: NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]>;
 	reason: RuntimeProjectUnavailableReason;
 	initialTaskId?: string | null;
 	onRecheck: () => void;
+	onOpenPeerKanbanInstanceManagement?: UnavailableProjectRuntimeStateProps["onOpenPeerKanbanInstanceManagement"];
 }): React.ReactElement {
 	const accessWasRevoked = reason === "owning_peer_kanban_instance_access_denied";
 	return (
@@ -79,9 +88,26 @@ function UnavailablePeerKanbanInstanceProject({
 						{`任务和会话都在所属实例上，不受影响。${formatLastSuccessfulReadTime(owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs)}`}
 					</p>
 				</div>
-				<Button variant="primary" icon={<RefreshCw size={16} />} onClick={onRecheck}>
-					Recheck
-				</Button>
+				<div className="flex shrink-0 flex-wrap items-center gap-2">
+					{onOpenPeerKanbanInstanceManagement ? (
+						<Button
+							variant="default"
+							icon={<Network size={15} />}
+							data-testid="unavailable-peer-project-open-management-button"
+							onClick={() =>
+								onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
+									expandEndpoints: !accessWasRevoked,
+									highlightReason: accessWasRevoked ? "access_denied" : "disconnected",
+								})
+							}
+						>
+							{accessWasRevoked ? "重新配对 / 管理连接" : "管理连接与端点"}
+						</Button>
+					) : null}
+					<Button variant="primary" icon={<RefreshCw size={16} />} onClick={onRecheck}>
+						Recheck
+					</Button>
+				</div>
 			</section>
 			{accessWasRevoked ? (
 				<p className="text-sm text-text-secondary">授权已被撤销，本机不再展示这台设备的旧数据。</p>
@@ -100,6 +126,7 @@ export function UnavailableProjectRuntimeState({
 	project,
 	initialTaskId = null,
 	onRecheck,
+	onOpenPeerKanbanInstanceManagement,
 }: UnavailableProjectRuntimeStateProps): React.ReactElement {
 	if (project.availability.status !== "unavailable") {
 		return <></>;
@@ -113,6 +140,7 @@ export function UnavailableProjectRuntimeState({
 				reason={project.availability.reason}
 				initialTaskId={initialTaskId}
 				onRecheck={onRecheck}
+				onOpenPeerKanbanInstanceManagement={onOpenPeerKanbanInstanceManagement}
 			/>
 		);
 	}

@@ -271,6 +271,30 @@ export interface PeerKanbanInstanceAccessorPrincipal {
 
 // ── 本机管理接口（只在本机主端口可用）的请求与响应 ─────────────────────────────────
 
+export const peerKanbanInstanceIngressListenerFailureSchema = z.object({
+	message: z.string(),
+	occurredAtEpochMs: z.number(),
+	nextRetryAtEpochMs: z.number().nullable(),
+});
+export type PeerKanbanInstanceIngressListenerFailure = z.infer<typeof peerKanbanInstanceIngressListenerFailureSchema>;
+
+export const peerKanbanInstanceActiveIncomingConnectionCountsSchema = z.object({
+	stateStreamCount: z.number().int().nonnegative(),
+	terminalCount: z.number().int().nonnegative(),
+	materialStreamCount: z.number().int().nonnegative(),
+});
+export type PeerKanbanInstanceActiveIncomingConnectionCounts = z.infer<
+	typeof peerKanbanInstanceActiveIncomingConnectionCountsSchema
+>;
+
+export const peerKanbanInstanceActiveIncomingConnectionsOverviewSchema =
+	peerKanbanInstanceActiveIncomingConnectionCountsSchema.extend({
+		byGrantId: z.record(z.string(), peerKanbanInstanceActiveIncomingConnectionCountsSchema),
+	});
+export type PeerKanbanInstanceActiveIncomingConnectionsOverview = z.infer<
+	typeof peerKanbanInstanceActiveIncomingConnectionsOverviewSchema
+>;
+
 export const localKanbanInstancePeerAccessOverviewSchema = z.object({
 	identity: persistentKanbanInstanceIdentitySchema,
 	settings: peerKanbanInstanceAccessLocalSettingsSchema,
@@ -286,6 +310,15 @@ export const localKanbanInstancePeerAccessOverviewSchema = z.object({
 	configuredIngressTlsCertificateSha256Fingerprint: peerKanbanInstanceTlsCertificateSha256FingerprintSchema
 		.nullable()
 		.optional(),
+	// 最近一次对端入口监听失败诊断（如端口冲突 EADDRINUSE、证书读取失败等）；监听成功或关闭入口时为 null。
+	ingressListenerLastFailure: peerKanbanInstanceIngressListenerFailureSchema.nullable().optional(),
+	// 本机对端入口当前活跃的来访连接统计（状态流、任务终端与二进制材料流，与撤权/降档即时中断范围一致）。
+	activeIncomingConnections: peerKanbanInstanceActiveIncomingConnectionsOverviewSchema.optional(),
+	// 本 runtime 主控制面监听地址与跨实例存储目录只读提示（辅助排查同机多实例或隔离 HOME）。
+	runtimeMainHost: z.string().optional(),
+	runtimeMainPort: z.number().int().min(1).max(65535).optional(),
+	storageDirectoryPath: z.string().optional(),
+	isUsingDefaultHomeStorageRoot: z.boolean().optional(),
 	// 需要管理员留意的事项（例如入口绑在了没有网络层加密的地址上）。没有则为空数组。
 	warnings: z.array(z.string()),
 });
@@ -422,6 +455,8 @@ export const pairedPeerKanbanInstanceLiveStatusSchema = z.object({
 	releasesTasksToPeerInstances: z.boolean().nullable(),
 	peerProtocolVersionCompatible: z.boolean().nullable(),
 	lastObservedRoundTripLatencyMs: z.number().nonnegative().nullable(),
+	// 最近一次握手观测到的所属实例自报显示名（仅内存运行态，供本地自定义显示名与远端自报名不一致时作只读提示）。
+	lastObservedOwningDisplayName: z.string().nullable().optional(),
 });
 export type PairedPeerKanbanInstanceLiveStatus = z.infer<typeof pairedPeerKanbanInstanceLiveStatusSchema>;
 

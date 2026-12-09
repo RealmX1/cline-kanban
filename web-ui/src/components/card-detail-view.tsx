@@ -128,6 +128,7 @@ import {
 	shouldHandOffKeyboardFocusToAgentEntryNow,
 } from "@/utils/keyboard-focus-handoff-to-agent-entry";
 import { matchesMobileViewportNow } from "@/utils/mobile-viewport-breakpoint";
+import { isSafePeerGrantIdFormat } from "@/utils/peer-kanban-instance-access-presentation";
 import { isTaskCardExecutionWithheldByPeerInstanceOwnershipTransfer } from "@/utils/peer-task-claim-card-presentation";
 import { useUnmount, useWindowEvent } from "@/utils/react-use";
 import { resolveTaskAgentSessionLaunchHistoryEvidence } from "@/utils/task-agent-session-launch-history-evidence";
@@ -816,6 +817,7 @@ export function CardDetailView({
 	owningPeerKanbanInstance = null,
 	isPeerInstanceTemporarilyDisconnected = false,
 	onForceRecheckPeerConnection,
+	onOpenPeerKanbanInstanceManagement,
 }: {
 	taskLookupWorkbenchContent?: React.ReactNode;
 	isFocusViewTaskListSidebarHidden?: boolean;
@@ -924,6 +926,13 @@ export function CardDetailView({
 	owningPeerKanbanInstance?: RuntimeProjectSummary["owningPeerKanbanInstance"] | null;
 	isPeerInstanceTemporarilyDisconnected?: boolean;
 	onForceRecheckPeerConnection?: () => void;
+	onOpenPeerKanbanInstanceManagement?: (
+		peerId: string,
+		options?: {
+			expandEndpoints?: boolean;
+			highlightReason?: "permission_upgrade" | "disconnected" | "access_denied" | null;
+		},
+	) => void;
 }): React.ReactElement {
 	const isMobile = useIsMobile();
 	// 统一任务视图的宿主（App 提供；单测里独立挂载时没有，左栏留空）。
@@ -1269,7 +1278,9 @@ export function CardDetailView({
 	const scrollPeerTranscriptReaderByMouseWheelLines = useCallback((lineDelta: number) => {
 		peerTranscriptReaderScrollContainerRef.current?.scrollBy({ top: lineDelta * 20, behavior: "instant" });
 	}, []);
-	const peerGrantIdForUpgradeCommand = owningPeerKanbanInstance?.grantId ?? "<grantId>";
+	const peerGrantIdForUpgradeCommand = isSafePeerGrantIdFormat(owningPeerKanbanInstance?.grantId)
+		? owningPeerKanbanInstance.grantId
+		: "<grantId>";
 	const peerPermissionModeNoticeText =
 		owningPeerKanbanInstance && isPeerInstanceTerminalAccessWithheld
 			? owningPeerKanbanInstance.grantedPermissionLevel === "read"
@@ -1878,6 +1889,23 @@ export function CardDetailView({
 			turnProjection={conversationSessionTurnProjection.projection}
 			isReadOnly={isPeerInstanceWriteDisabled}
 			readOnlyNotice={isPeerInstanceWriteDisabled ? peerPermissionModeNoticeText : null}
+			readOnlyNoticeAction={
+				isPeerInstanceWriteDisabled && owningPeerKanbanInstance && onOpenPeerKanbanInstanceManagement ? (
+					<Button
+						size="sm"
+						variant="default"
+						data-testid="peer-readonly-notice-open-management-button"
+						onClick={() =>
+							onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
+								expandEndpoints: isPeerInstanceTemporarilyDisconnected,
+								highlightReason: isPeerInstanceTemporarilyDisconnected ? "disconnected" : "permission_upgrade",
+							})
+						}
+					>
+						管理连接与权限
+					</Button>
+				) : null
+			}
 		/>
 	) : isPeerTranscriptDocumentReaderDefaultMode ? (
 		<div
@@ -1891,11 +1919,30 @@ export function CardDetailView({
 					className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-2 px-3 py-2 text-xs text-text-secondary"
 				>
 					<span className="min-w-0 flex-1">{peerPermissionModeNoticeText}</span>
-					{isPeerInstanceTemporarilyDisconnected && onForceRecheckPeerConnection ? (
-						<Button size="sm" variant="default" onClick={onForceRecheckPeerConnection}>
-							立即重试
-						</Button>
-					) : null}
+					<div className="flex shrink-0 items-center gap-1.5">
+						{isPeerInstanceTemporarilyDisconnected && onForceRecheckPeerConnection ? (
+							<Button size="sm" variant="default" onClick={onForceRecheckPeerConnection}>
+								立即重试
+							</Button>
+						) : null}
+						{owningPeerKanbanInstance && onOpenPeerKanbanInstanceManagement ? (
+							<Button
+								size="sm"
+								variant="default"
+								data-testid="peer-permission-notice-open-management-button"
+								onClick={() =>
+									onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
+										expandEndpoints: isPeerInstanceTemporarilyDisconnected,
+										highlightReason: isPeerInstanceTemporarilyDisconnected
+											? "disconnected"
+											: "permission_upgrade",
+									})
+								}
+							>
+								管理连接与权限
+							</Button>
+						) : null}
+					</div>
 				</div>
 			) : null}
 			<TaskConversationTranscriptDocumentReaderPanel
