@@ -48,16 +48,75 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Origin: https://evil.example.com' \
 
 ### 打不开时先排查本机代理软件
 
-设备上开着 Clash 之类的代理软件时，`*.ts.net` 常常连不上，浏览器报 `ERR_CONNECTION_CLOSED`，curl 报 TLS 握手失败。有两个原因：
+设备上开着 Clash / Mihomo / Shadowrocket 之类的代理软件时，`*.ts.net` 常常连不上，浏览器报 `ERR_CONNECTION_CLOSED` / `PR_END_OF_FILE_ERROR`，curl 报 TLS 握手失败。常见原因有三类：
 
 - fake-ip 模式的 DNS 把 `*.ts.net` 解析到 `198.18.x.x`，而不是 tailnet 地址（`100.x.y.z`）。可用 `dscacheutil -q host -a name <machine>.<tailnet>.ts.net` 查看解析结果。
 - 浏览器走系统代理时，请求先进了代理，代理连不上 tailnet。
+- 浏览器自身维护了按主机名列举的代理白名单（例如 Firefox 的 `network.proxy.no_proxies_on` 只放行了旧机器的 `*.ts.net`），新增机器后未加入白名单也会在 TLS 阶段被代理断开。
 
-解决办法：在代理软件里把 `*.ts.net` 和 `100.64.0.0/10` 设为直连，并让它们绕过 fake-ip。只想临时自检时，可以用 `curl --resolve <machine>.<tailnet>.ts.net:<public-port>:<tailnet IP>` 绕开 DNS。
+解决办法：在代理软件里把 `*.ts.net` 和 `100.64.0.0/10` 设为直连并绕过 fake-ip；若浏览器单独配置了直连白名单，一并放行 `.ts.net` 或目标主机名。只想临时自检时，可以用 `curl --noproxy '*' --resolve <machine>.<tailnet>.ts.net:<public-port>:<tailnet IP>` 绕开代理与 DNS。
 
 ### 注意顺序
 
 先部署带 `--additional-trusted-browser-origin` 支持的 kanban，再改启动脚本。旧版本不认识这个选项，会直接启动失败。
+
+## 跨重启与跨重部署（redeploy）保持
+
+让 `<public-port>`（例如 `3485`）在系统重启和日常 `cline-kanban-local-deploy` 之后始终可用，需要同时照顾两层持久化：**`tailscale serve` 规则层**与 **Kanban runtime 启动入口层**。
+
+### 1. 跨 redeploy 保持：`--additional-trusted-browser-origin` 写进 canonical runner
+
+- `tailscale serve` 规则由 `tailscaled` 持久保存（与同机其他端口的 serve 映射如跨实例 `13612` 互不干扰），Kanban 重部署本身不会改动它。
+- `--additional-trusted-browser-origin` 刻意不读环境变量，因此必须固化在机器的持久化启动脚本（canonical service runner，如 `~/.local/share/kanban-local-service/run-cline-kanban-3484`）或 LaunchAgent 的 `ProgramArguments` 中。`cline-kanban-local-deploy` 无论是线上 `handover-restart` 还是离线拉起 `serviceLaunch.command`，都会复用这份入口。
+- **避免 `while` 循环内存缓存陷阱**：如果 shell supervisor 用 `while :; do ... done` 包裹 runtime，已运行中的 `/bin/sh` 会一直在内存里沿用启动时读入的旧命令行，改完脚本后仅跑 `kanban runtime handover-restart`（`exit 75`）并不会带上新增的 `--additional-trusted-browser-origin`。推荐在 `exit 75` 时通过 `exec "$0" "$@"` 从磁盘重新加载脚本，并对 `PATH` 做幂等拼接：
+
+```sh
+#!/bin/sh
+set -eu
+unset TMUX TMUX_PANE KANBAN_OWNED_COMMAND_EXECUTION_NONCE
+service_node=/path/to/node
+service_repository=/path/to/cline-kanban
+service_entrypoint="$service_repository/dist/cli.js"
+trusted_tailscale_origin="https://<machine>.<tailnet>.ts.net:<public-port>"
+service_node_dir="$(dirname "$service_node")"
+case ":${PATH:-}:" in
+    *":$service_node_dir:"*) ;;
+    *) export PATH="$service_node_dir:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}" ;;
+esac
+cd "$service_repository"
+exec >>"$HOME/.local/share/kanban-local-service/runtime-3484.log" 2>&1
+status=0
+"$service_node" "$service_entrypoint" \
+    --host 127.0.0.1 \
+    --port 3484 \
+    --no-open \
+    --skip-shutdown-cleanup \
+    --additional-trusted-browser-origin "$trusted_tailscale_origin" || status=$?
+if [ "$status" -eq 75 ]; then
+    sleep 1
+    exec "$0" "$@"
+fi
+exit "$status"
+```
+
+- **从旧 `while` 循环 supervisor 首次迁移（不中断托管会话）**：
+  1. 先执行 `kanban diagnostics agent-session-pty-hosts --json`，核对 `nonPtyAgentSessionsPreventingContinuity` 与 `pendingHostedSessionSpawnOwnership` 均为空，且所有活跃会话的 `ownership` 均为 `independent_host`（并确认旧 runtime 未设置 `KANBAN_RUNTIME_SHUTDOWN_SIGNAL_DISPOSITION_FOR_HOSTED_AGENT_SESSIONS=terminate`）。
+  2. 更新脚本并备份原件。
+  3. 向旧 runtime PID 发送 `SIGTERM`（不要用 `kanban runtime stop --terminate-hosted-agent-sessions` 或 `kill -9`）。按 `src/core/runtime-shutdown-trigger.ts` 语义，`SIGTERM` 保留全部独立 PTY host 中的会话，并以非 `75` 码退出，促使旧 `while` 循环 supervisor 一并退出。
+  4. 确认旧 runtime 与旧 supervisor 均已退出后，立即在对应 tmux session 启动新版 runner，并再次运行 `kanban diagnostics agent-session-pty-hosts --json` 核对全部托管会话按原 PID 接管完成。
+
+### 2. 跨重启保持：Tailscale 自启 + Kanban 登录自启
+
+只配置 `tailscale serve` 不足以保证重启后立刻可访问：重启后若本机 Kanban runtime 没有自动启动，`tailscale serve` 转发到 `127.0.0.1:<kanban-port>` 会失败。
+
+- **Tailscale 层**：GUI 版 Tailscale 需开启随登录启动；无人值守常驻机使用开源 `tailscaled` LaunchDaemon 时开机即上线，无需登录桌面。`tailscale serve` 规则会自动恢复。
+- **Kanban runtime 层（macOS 两种形态）**：
+  1. **推荐用于使用 `cline-kanban-local-deploy` + tmux runner 的机器**：注册一个用户级 LaunchAgent（`RunAtLoad=true`、`KeepAlive=false`），调用幂等的 `ensure` 脚本——先检查 `127.0.0.1:<kanban-port>` 是否已在监听，未监听时才清除 `TMUX`/`TMUX_PANE` 并用私有 tmux 启动 canonical runner。
+     - 相比早期在 Mac mini 上复用通用 `tmux-resurrect` 快照并另跑独立 `3485` HTTP 反代的旧做法（见 [`tmux-test-isolation-and-private-service-login-restoration.md`](./tmux-test-isolation-and-private-service-login-restoration.md)），这种方式不依赖 `@resurrect-processes ':all:'` 快照回放、避免重放陈旧命令或与私有 socket 冲突，也不再维护会改写 `Origin` 的独立反代进程。
+     - 相比 `KeepAlive=true`，它不会在人工 `kanban runtime stop` 或部署切换期间与部署执行器争抢拉起进程。
+  2. **适用于纯 LaunchAgent 托管、无 tmux runner 的机器**：由用户级 LaunchAgent 直接在 `ProgramArguments` 中固化 `--additional-trusted-browser-origin` 启动 `node dist/cli.js`（可配 `RunAtLoad=true` + `KeepAlive=true`）。采用此形态时，日常重启/部署流程需与 `launchd` 托管方式保持一致，不要再额外起一套 tmux supervisor。
+
+> 历史说明：早期文档中出现的 `http://<tailnet IP>:3485/cline-kanban` 属于 2026-10 迁移至 `tailscale serve` HTTPS 之前的旧反代形态。新接入或维护既有机器时，统一以本页的 HTTPS + `--additional-trusted-browser-origin` 配方为准。
 
 ### 多台机器
 
@@ -89,3 +148,5 @@ curl -s -o /dev/null -w '%{http_code}\n' -H 'Origin: https://evil.example.com' \
 
 - [`cli-environment.md`](./cli-environment.md)：CLI 与 runtime 连接相关的环境变量。
 - [`architecture.md`](./architecture.md)：runtime 与浏览器的职责划分。
+- [`local-redeployment-standard-entry-and-offline-recovery.md`](./local-redeployment-standard-entry-and-offline-recovery.md)：本地标准重部署与 `serviceLaunch` 入口合同。
+- [`tmux-test-isolation-and-private-service-login-restoration.md`](./tmux-test-isolation-and-private-service-login-restoration.md)：早期 Mac mini 的 tmux 登录恢复与旧 3485 反代历史记录。

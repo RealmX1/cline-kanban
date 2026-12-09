@@ -147,6 +147,7 @@ web-ui：
 | `test/README.md` | 测试执行形态、宿主并发闸门、并行拆档与 git 安全契约 |
 | `docs/mainline-test-train-and-resource-gated-testing.md` | 多任务测试资源并发闸门、Tier 1 `check:task`、并行拆档及 Phase 2 基线集中测试列车与 Monitor AI 契约 |
 | `docs/cli-environment.md` | CLI/hook 环境变量 |
+| `docs/remote-access-via-tailscale-serve.md` | 经 Tailscale Serve HTTPS 暴露远程访问、受信 Origin、跨重启/重部署保持、代理分流与 Remote-SSH 深链 |
 | `docs/durable-retention-of-diagnostics-and-task-incidents.md` | 状态、告警与报错的长期留存：stderr 镜像、journal 日分段与三档策略、外部日志轮转、任务告警档案、retention 报告与后续项 |
 | `docs/task-list-git-query-scope-caching-and-resource-verification.md` | 列表 Git 查询范围、身份与归属失效、失败恢复及资源对照 |
 | `docs/codex-conversation-storage-isolation.md` | Codex 独立存储、旧目录绑定、整族停写门禁、历史迁移与回退及 App Recents 待验边界 |
