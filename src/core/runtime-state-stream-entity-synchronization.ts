@@ -96,10 +96,26 @@ export function buildRuntimeStateEntityUpdate(
 			previous.currentProjectId && message.projects.some((project) => project.id === previous.currentProjectId)
 				? previous.currentProjectId
 				: message.currentProjectId;
+		const previousInitiativeSnapshotIsAuthoritative =
+			previous.initiativeSnapshotIsAuthoritative ?? previous.initiatives !== undefined;
+		const initiativeSnapshotIsAuthoritative =
+			message.initiativeSnapshotIsAuthoritative ?? message.initiatives !== undefined;
+		const initiativesChanged =
+			previousInitiativeSnapshotIsAuthoritative !== initiativeSnapshotIsAuthoritative ||
+			(initiativeSnapshotIsAuthoritative &&
+				JSON.stringify(previous.initiatives ?? []) !== JSON.stringify(message.initiatives ?? []));
 		return hasEntityCollectionChanges(projects) ||
 			projectDetails.length > 0 ||
-			previous.currentProjectId !== currentProjectId
-			? { type: "projects_patch", currentProjectId, projects, projectDetails }
+			previous.currentProjectId !== currentProjectId ||
+			initiativesChanged
+			? {
+					type: "projects_patch",
+					currentProjectId,
+					projects,
+					projectDetails,
+					initiativeSnapshotIsAuthoritative,
+					...(message.initiatives ? { initiatives: message.initiatives } : {}),
+				}
 			: null;
 	}
 	if (message.type === "workspace_state_updated") {
@@ -195,7 +211,14 @@ export function applyRuntimeStateEntityUpdate(
 				};
 			},
 		);
-		return { ...previous, currentProjectId: update.currentProjectId, projects };
+		return {
+			...previous,
+			currentProjectId: update.currentProjectId,
+			projects,
+			initiatives: update.initiatives ?? previous.initiatives,
+			initiativeSnapshotIsAuthoritative:
+				update.initiativeSnapshotIsAuthoritative ?? update.initiatives !== undefined,
+		};
 	}
 	if (update.workspaceId !== previous.currentProjectId) throw new Error("状态增量项目归属不匹配");
 	if (update.type === "metadata_patch") {

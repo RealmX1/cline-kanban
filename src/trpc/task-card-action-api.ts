@@ -26,6 +26,7 @@ import type {
 	RuntimeBoardCard,
 	RuntimeBoardColumnId,
 	RuntimeBoardData,
+	RuntimeInitiative,
 	RuntimeTaskCardActionMoveIntoDoneRequest,
 	RuntimeTaskCardActionMoveIntoDoneResponse,
 	RuntimeTaskCardActionPermanentlyDeleteResponse,
@@ -81,6 +82,7 @@ import {
 } from "../core/task-closure-contract";
 import { validateExternalWorkflowRunBindingUpdate } from "../core/task-external-workflow-run-binding";
 import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
+import { setTaskInitiativeMembership } from "../core/task-initiative-membership";
 import {
 	doesConversationSessionBelongToTask,
 	resolveMainTaskConversationSessionId,
@@ -181,6 +183,7 @@ export interface CreateTaskCardActionApiDependencies {
 	workspaceApi: Pick<RuntimeTrpcContext["workspaceApi"], "ensureWorktree" | "deleteWorktree">;
 	broadcastRuntimeWorkspaceStateUpdated: (workspaceId: string, workspacePath: string) => Promise<void> | void;
 	broadcastRuntimeProjectsUpdated: (preferredCurrentProjectId: string | null) => Promise<void> | void;
+	findInitiativeById?: (initiativeId: string) => Promise<RuntimeInitiative | null>;
 	// runtime 内存里三种 transport 合并后的当前会话摘要；该项目从未加载过会话时为 null。
 	findTaskSessionSummaryLiveInRuntimeProcessMemory: (
 		workspaceId: string,
@@ -3552,6 +3555,7 @@ export function createTaskCardActionApi(
 							? unpinTaskFromTaskPinboard(state.board, input.taskId)
 							: pinTaskToTaskPinboard(state.board, input.taskId, {
 									pinReason: input.taskPinboardPinReason,
+									revisitWithinMs: input.taskPinboardPinRevisitWithinMs,
 								});
 					const foundAfterPinning = mutation.updated
 						? findTaskCardWithBoardColumn(mutation.board, input.taskId)
@@ -3582,5 +3586,72 @@ export function createTaskCardActionApi(
 			broadcastWorkspaceStateUpdatedWhenBoardWasSaved(workspaceScope, pinning.saved);
 			return { boardWasSaved: pinning.saved, taskCardSnapshotAfterAction: pinning.value };
 		},
+		setTaskInitiativeMembershipOfTaskCard: async (workspaceScope, input, kanbanRequestOriginActorEvidence) =>
+			await runSeriallyForTaskCards(workspaceScope, [input.taskId], async () => {
+				const membership =
+					await mutateWorkspaceState<RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries>(
+						workspaceScope.workspacePath,
+						await resolveIntent(
+							"set_task_initiative_membership",
+							kanbanRequestOriginActorEvidence,
+							input.boardMutationInitiator,
+							[input.taskId],
+						),
+						async (state) => {
+							const found = findTaskCardWithBoardColumnOrThrowNotFound(
+								state.board,
+								input.taskId,
+								workspaceScope.workspacePath,
+								input.expectedTaskIncarnationCreatedAtEpochMs,
+							);
+							assertTaskCardNotFencedByPeerInstanceOwnershipTransfer(found.taskCard);
+							const mutation = setTaskInitiativeMembership(state.board, input.taskId, input.initiativeId);
+							if (!mutation.updated) {
+								return {
+									board: state.board,
+									save: false,
+									value: buildTaskCardSnapshot(
+										workspaceScope,
+										found,
+										resolveMainTaskConversationSessionSummaryForTaskId(
+											state.board,
+											state.sessions,
+											input.taskId,
+										),
+										state.sessions,
+									),
+								};
+							}
+							if (input.initiativeId !== null) {
+								const initiative = deps.findInitiativeById
+									? await deps.findInitiativeById(input.initiativeId)
+									: null;
+								if (!initiative) throw new TRPCError({ code: "NOT_FOUND", message: "Initiative 不存在" });
+								if (initiative.archivedAt !== null)
+									throw new TRPCError({
+										code: "PRECONDITION_FAILED",
+										message: "请先恢复 Initiative，再分配任务",
+									});
+							}
+							const updatedFound = findTaskCardWithBoardColumn(mutation.board, input.taskId) ?? found;
+							return {
+								board: mutation.board,
+								save: mutation.updated,
+								value: buildTaskCardSnapshot(
+									workspaceScope,
+									updatedFound,
+									resolveMainTaskConversationSessionSummaryForTaskId(
+										state.board,
+										state.sessions,
+										input.taskId,
+									),
+									state.sessions,
+								),
+							};
+						},
+					);
+				broadcastWorkspaceStateUpdatedWhenBoardWasSaved(workspaceScope, membership.saved);
+				return { boardWasSaved: membership.saved, taskCardSnapshotAfterAction: membership.value };
+			}),
 	};
 }

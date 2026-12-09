@@ -216,6 +216,39 @@ describe("useRuntimeStateStream", () => {
 		vi.useRealTimers();
 	});
 
+	it("缺字段项目增量保留 Initiative 缓存但撤销权威标记", async () => {
+		const onSnapshot = vi.fn();
+		act(() => root.render(<RuntimeStateStreamHarness onSnapshot={onSnapshot} />));
+		const socket = MockRuntimeStateWebSocket.instances[0];
+		if (!socket) throw new Error("Expected runtime stream socket");
+		act(() => socket.triggerOpen());
+		await act(async () => {
+			socket.triggerMessage({
+				...emptyRuntimeSnapshot,
+				snapshot: { ...emptyRuntimeSnapshot.snapshot, initiatives: [] },
+			});
+		});
+		expect(onSnapshot.mock.lastCall?.[0].hasAuthoritativeInitiativeSnapshot).toBe(true);
+		await act(async () => {
+			socket.triggerMessage({
+				type: "state_delta_v2",
+				runtimeGenerationId: emptyRuntimeSnapshot.runtimeGenerationId,
+				workspaceId: null,
+				previousSequenceNumber: 1,
+				sequenceNumber: 2,
+				update: {
+					type: "projects_patch",
+					currentProjectId: null,
+					projects: { upserts: [], removedKeys: [] },
+					projectDetails: [],
+					initiativeSnapshotIsAuthoritative: false,
+				},
+			});
+		});
+		expect(onSnapshot.mock.lastCall?.[0].initiatives).toEqual([]);
+		expect(onSnapshot.mock.lastCall?.[0].hasAuthoritativeInitiativeSnapshot).toBe(false);
+	});
+
 	it("全局系统概况旁路更新控件，连接恢复状态与原 WebSocket 一致", async () => {
 		let workbenchRenderCount = 0;
 		let latestStatus: ReturnType<typeof useRuntimeSystemLoadAndRuntimeStatus> | undefined;

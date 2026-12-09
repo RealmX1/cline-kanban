@@ -141,6 +141,8 @@ export interface BoardCard {
 	// Task Pinboard（置顶板）：**字段存在即已置顶**，值同时就是置顶板内的排序键（倒序）。
 	// 同样受 normalizeCard 白名单约束——见下方 ompAgentSessionTransport 那段注释。
 	pinnedToTaskPinboardAt?: number;
+	taskPinboardPinRevisitWithinMs?: RuntimeBoardCard["taskPinboardPinRevisitWithinMs"];
+	taskInitiativeId?: string;
 	taskClosureSummary?: TaskClosureRecord;
 	taskClosureOperationProgress?: TaskClosureOperationProgress;
 	taskShelvingState?: { isShelved: boolean; lastChangedAt: number };

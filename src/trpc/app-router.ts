@@ -87,6 +87,11 @@ import type {
 	RuntimeHookIngestResponse,
 	RuntimeIngestExploratoryFindingCandidateRequest,
 	RuntimeIngestExploratoryFindingCandidateResponse,
+	RuntimeInitiative,
+	RuntimeInitiativeArchiveRequest,
+	RuntimeInitiativeCreateRequest,
+	RuntimeInitiativeListResponse,
+	RuntimeInitiativeUpdateRequest,
 	RuntimeKanbanCliTaskBoardMutationRequest,
 	RuntimeKanbanCliTaskBoardMutationResponse,
 	RuntimeListAgentRaisedPendingUserDecisionsRequest,
@@ -160,6 +165,8 @@ import type {
 	RuntimeTaskCardActionRestoreFromDoneResponse,
 	RuntimeTaskCardActionResumeMainAgentSessionRequest,
 	RuntimeTaskCardActionResumeMainAgentSessionResponse,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipRequest,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipResponse,
 	RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 	RuntimeTaskCardActionSetTaskPinboardPinStateResponse,
 	RuntimeTaskCardActionStartAgentSessionRequest,
@@ -345,6 +352,11 @@ import {
 	runtimeHookIngestResponseSchema,
 	runtimeIngestExploratoryFindingCandidateRequestSchema,
 	runtimeIngestExploratoryFindingCandidateResponseSchema,
+	runtimeInitiativeArchiveRequestSchema,
+	runtimeInitiativeCreateRequestSchema,
+	runtimeInitiativeListResponseSchema,
+	runtimeInitiativeSchema,
+	runtimeInitiativeUpdateRequestSchema,
 	runtimeKanbanCliTaskBoardMutationRequestSchema,
 	runtimeKanbanCliTaskBoardMutationResponseSchema,
 	runtimeListAgentRaisedPendingUserDecisionsRequestSchema,
@@ -430,6 +442,8 @@ import {
 	runtimeTaskCardActionResumeMainAgentSessionResponseSchema,
 	runtimeTaskCardActionSetShelvingStateRequestSchema,
 	runtimeTaskCardActionSetShelvingStateResponseSchema,
+	runtimeTaskCardActionSetTaskInitiativeMembershipRequestSchema,
+	runtimeTaskCardActionSetTaskInitiativeMembershipResponseSchema,
 	runtimeTaskCardActionSetTaskPinboardPinStateRequestSchema,
 	runtimeTaskCardActionSetTaskPinboardPinStateResponseSchema,
 	runtimeTaskCardActionStartAgentSessionRequestSchema,
@@ -1489,8 +1503,17 @@ export interface RuntimeTrpcContext {
 			input: RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
 		) => Promise<RuntimeTaskCardActionSetTaskPinboardPinStateResponse>;
+		setTaskInitiativeMembershipOfTaskCard: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskCardActionSetTaskInitiativeMembershipRequest,
+			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+		) => Promise<RuntimeTaskCardActionSetTaskInitiativeMembershipResponse>;
 	};
 	projectsApi: {
+		listInitiatives: () => Promise<RuntimeInitiativeListResponse>;
+		createInitiative: (input: RuntimeInitiativeCreateRequest) => Promise<RuntimeInitiative>;
+		updateInitiative: (input: RuntimeInitiativeUpdateRequest) => Promise<RuntimeInitiative>;
+		setInitiativeArchived: (input: RuntimeInitiativeArchiveRequest) => Promise<RuntimeInitiative>;
 		getAllProjectsTaskGroupQuerySnapshot: (
 			input: RuntimeAllProjectsTaskGroupQueryRequest,
 		) => Promise<RuntimeAllProjectsTaskGroupQuerySnapshot>;
@@ -3442,9 +3465,38 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 				ctx.kanbanRequestOriginActorEvidence,
 			);
 		}),
+	setTaskInitiativeMembershipOfTaskCard: workspaceProcedure
+		.input(runtimeTaskCardActionSetTaskInitiativeMembershipRequestSchema)
+		.output(
+			runtimeTaskCardActionSetTaskInitiativeMembershipResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
+		.mutation(({ ctx, input }) =>
+			ctx.taskCardActionApi.setTaskInitiativeMembershipOfTaskCard(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			),
+		),
 });
 
 const runtimeApplicationProjectsProcedureRouter = t.router({
+	listInitiatives: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.output(runtimeInitiativeListResponseSchema)
+		.query(({ ctx }) => ctx.projectsApi.listInitiatives()),
+	createInitiative: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeCreateRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.createInitiative(input)),
+	updateInitiative: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeUpdateRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.updateInitiative(input)),
+	setInitiativeArchived: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeArchiveRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.setInitiativeArchived(input)),
 	previewDuplicateConsolidation: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(duplicateProjectConsolidationPreviewRequestSchema)
 		.output(duplicateProjectConsolidationPreviewSchema)

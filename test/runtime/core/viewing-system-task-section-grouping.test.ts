@@ -405,3 +405,79 @@ describe("取景：范围、排除集与时间窗", () => {
 		expect([...resolveViewingSystemEffectiveExcludedWorkspaceIds(["ws-a"], ["ws-a"])]).toEqual([]);
 	});
 });
+
+describe("Pinned 的 revisit 与 Initiative 分组", () => {
+	const initiativeA = "11111111-1111-4111-8111-111111111111";
+	const initiativeB = "22222222-2222-4222-8222-222222222222";
+	const summary = (initiativeId: string, title: string) => ({
+		initiativeId,
+		availability: "available" as const,
+		title,
+		isArchived: false,
+	});
+
+	it("到期任务不消失并优先，Initiative 按最早到期排序，打开后重新计时", () => {
+		const sections = group("action_grouping", [
+			inProject(
+				"ws-a",
+				makeEntry("due-later", {
+					pinnedToTaskPinboardAt: NOW_MS - 10 * DAY_MS,
+					taskPinboardPinRevisitWithinMs: 259_200_000,
+					lastOpenedByUserAt: NOW_MS - 5 * DAY_MS,
+					taskInitiative: summary(initiativeA, "Alpha"),
+				}),
+			),
+			inProject(
+				"ws-a",
+				makeEntry("due-earlier", {
+					pinnedToTaskPinboardAt: NOW_MS - 10 * DAY_MS,
+					taskPinboardPinRevisitWithinMs: 259_200_000,
+					lastOpenedByUserAt: NOW_MS - 8 * DAY_MS,
+					taskInitiative: summary(initiativeB, "Beta"),
+				}),
+			),
+			inProject(
+				"ws-b",
+				makeEntry("fresh", {
+					pinnedToTaskPinboardAt: NOW_MS - DAY_MS,
+					taskPinboardPinRevisitWithinMs: 259_200_000,
+					lastOpenedByUserAt: NOW_MS - 2 * DAY_MS,
+					taskInitiative: summary(initiativeA, "Alpha"),
+				}),
+			),
+		]);
+		expect(keysOf(sections, "pinned")).toEqual(["ws-a:due-earlier", "ws-a:due-later", "ws-b:fresh"]);
+		const groups = findViewingSystemSection(sections, "pinned")?.entryGroups;
+		expect(groups?.map((group) => [group.title, group.dueEntryCount])).toEqual([
+			["Beta", 1],
+			["Alpha", 1],
+		]);
+		const fresh = groups?.[1]?.entries.find(({ entry }) => entry.taskId === "fresh");
+		expect(fresh?.taskPinboardPinRevisitState).toMatchObject({
+			lastAttentionAt: NOW_MS - DAY_MS,
+			isDue: false,
+		});
+	});
+
+	it("旧置顶保持永久关注；无归属与不可用 Initiative 不混为一组", () => {
+		const sections = group("task_stage_grouping", [
+			inProject("ws-a", makeEntry("legacy", { pinnedToTaskPinboardAt: 1 })),
+			inProject(
+				"ws-a",
+				makeEntry("unknown", {
+					pinnedToTaskPinboardAt: 2,
+					taskInitiative: {
+						initiativeId: initiativeA,
+						availability: "unavailable",
+						title: null,
+						isArchived: null,
+					},
+				}),
+			),
+		]);
+		const pinned = findViewingSystemSection(sections, "pinned");
+		expect(pinned?.entries[0]?.taskPinboardPinRevisitState).toBeNull();
+		expect(pinned?.entryGroups?.map((group) => group.id)).toEqual([`initiative:${initiativeA}`, "no_initiative"]);
+		expect(pinned?.entryGroups?.[0]?.title).toContain("Unavailable initiative");
+	});
+});

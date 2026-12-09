@@ -317,6 +317,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					? preferredCurrentProjectId
 					: local.currentProjectId,
 				projects: [...local.projects, ...peerProjects],
+				initiatives: local.initiatives,
 			};
 		};
 		return operation ? operation.measureAsynchronousStage("projects_payload_build", build) : build();
@@ -1176,6 +1177,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				type: "projects_updated",
 				currentProjectId: payload.currentProjectId,
 				projects: payload.projects,
+				initiatives: payload.initiatives,
 			} satisfies RuntimeStateStreamProjectsMessage;
 			const serializedPayload = operation ? operation.serializePayload(message) : JSON.stringify(message);
 			if (startSequenceNumberOfThisProjectsBroadcast < highestStartSequenceNumberOfCompletedProjectsBroadcast) {
@@ -1950,6 +1952,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				type: "snapshot",
 				currentProjectId: projectsPayload.currentProjectId,
 				projects: projectsPayload.projects,
+				initiatives: projectsPayload.initiatives,
 				workspaceState,
 				workspaceMetadata: null,
 				notificationLog,
@@ -2292,6 +2295,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					let projectsPayload: {
 						currentProjectId: string | null;
 						projects: RuntimeStateStreamProjectsMessage["projects"];
+						initiatives?: RuntimeStateStreamProjectsMessage["initiatives"];
 					};
 					const workspaceChangeSerialAtSnapshotStart =
 						workspaceChangeSerialById.get(workspace.projectId ?? "") ?? 0;
@@ -2335,6 +2339,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						type: "snapshot",
 						currentProjectId: projectsPayload.currentProjectId,
 						projects: projectsPayload.projects,
+						initiatives: projectsPayload.initiatives,
 						workspaceState,
 						workspaceMetadata,
 						notificationLog,
