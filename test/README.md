@@ -14,10 +14,11 @@
 
 为防止多 worktree / 同机多 Kanban 实例并发全量测试把宿主压至高负载假红，根测试、`web:test` 与 `typecheck`/`web:typecheck` 默认接入宿主机共享并发闸门（`test/utilities/host-test-resource-concurrency-gate.ts`，POSIX 锁根 `/tmp/cline-kanban-host-test-gate-<uid>/`）：
 
-- `heavy-test`（默认容量 `1`，`KANBAN_TEST_HEAVY_SLOT_LIMIT`）：全量套件与无文件过滤的 Vitest 运行；
-- `light-test`（默认容量 `3`，`KANBAN_TEST_LIGHT_SLOT_LIMIT`）：显式传入 ≤ 12 个测试文件的定向运行；
+- `heavy-test`（默认容量 `1`，`KANBAN_TEST_HEAVY_SLOT_LIMIT`）：全量根测试套件（`check:full` / `test:full`）、`runtime-integration-serial` 与未限定/宽范围集成测试；独占持有期间设置 `KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE=1`；
+- `medium-test`（默认容量 `1`，`KANBAN_TEST_MEDIUM_SLOT_LIMIT`）：`web:test:full`、`web:test related`、> 12 文件的 `web:test`、纯 `precommit-safe` 关联/目录/批量/全单测（`npm run test:precommit`、`check:task` 单测）以及 > 12 文件的显式非串行隔离并行集成测试（`--project runtime-integration-parallel` 或 `check:task` 选中的非串行集成集）；以保守 `maxWorkers: 2` 运行，彻底避免被 25+ 分钟的根全量/列车队头阻塞；
+- `light-test`（默认容量 `3`，`KANBAN_TEST_LIGHT_SLOT_LIMIT`）：显式传入 ≤ 12 个非串行测试文件的定向运行；
 - `typecheck`（默认容量 `2`，`KANBAN_TEST_TYPECHECK_SLOT_LIMIT`）：`tsc --noEmit`（自动启用工作树外增量缓存 `~/.cline/kanban-test-ephemeral/tsc-cache/`）。
-- 环境变量：`KANBAN_TEST_RESOURCE_GATE=off` 跳过闸门（CI 与隔离测试子进程默认豁免）、`KANBAN_TEST_RESOURCE_GATE_DIR` 覆盖锁根、`KANBAN_TEST_LOW_PRIORITY=1` 降低后台测试优先级、`KANBAN_TSC_INCREMENTAL=off` 关闭增量缓存。
+- 环境变量：`KANBAN_TEST_RESOURCE_GATE=off` 跳过闸门（CI 与隔离测试子进程默认豁免）、`KANBAN_TEST_RESOURCE_GATE_DIR` 覆盖锁根、`KANBAN_TEST_LOW_PRIORITY=1` 降低后台测试优先级、`KANBAN_TSC_INCREMENTAL=off` 关闭增量缓存、`KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES` 覆盖 `check:task` 的 `precommit-safe` 单测扇出上限（默认 `60`，`0` 为不设上限）。
 
 日常单卡开发与 RVF 前检优先使用受影响检查（Tier 1），避免重复全量回归与无关的 `web:test`：
 

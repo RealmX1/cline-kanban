@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join, normalize, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, normalize, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import ts from "typescript";
@@ -21,11 +21,24 @@ export interface MainlineTestTrainPolicy {
 	schemaVersion: number;
 	enabled: boolean;
 	tier1Command?: string;
+	tier1MaxAffectedPrecommitFiles?: number;
 	fullValidationCommand?: string;
 	fullSuiteBaselineMinutes?: number;
 	supportedTrainPlatforms?: string[];
 	highBlastRadiusPathGlobs: string[];
 	platformSpecificPathGlobs?: string[];
+}
+
+export const DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES = 60;
+export const CHECK_TASK_MAX_PRECOMMIT_FILES_ENV_VAR = "KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES";
+
+export type PrecommitSafeExecutionMode = "skip" | "related" | "budgeted-explicit";
+
+export interface BudgetedPrecommitTestSelection {
+	mode: PrecommitSafeExecutionMode;
+	selectedFiles: string[];
+	truncatedOverflowFiles: string[];
+	totalAffectedCount: number;
 }
 
 export interface WebUiSharedRuntimeDependencyGraph {
@@ -44,6 +57,11 @@ export interface AffectedChecksPlan {
 	webRelatedInputFiles: string[];
 	rootRelatedInputFiles: string[];
 	explicitPrecommitTestFiles: string[];
+	precommitTestMode: PrecommitSafeExecutionMode;
+	selectedPrecommitTestFiles: string[];
+	truncatedPrecommitOverflowFiles: string[];
+	totalAffectedPrecommitCount: number;
+	maxPrecommitFiles: number;
 	selectedIntegrationTestFiles: string[];
 	truncatedIntegrationOverflowFiles: string[];
 	highBlastRadiusMatches: string[];
@@ -147,12 +165,414 @@ function resolveLocalImportTarget(
 	];
 	for (const candidateAbsolutePath of candidateAbsolutePaths) {
 		if (!existsSync(candidateAbsolutePath)) continue;
+		try {
+			if (!statSync(candidateAbsolutePath).isFile()) continue;
+		} catch {
+			continue;
+		}
 		const rel = normalizeRepoRelativePath(relative(repositoryRootPath, candidateAbsolutePath));
-		if (!rel.startsWith("..") && (rel.startsWith("src/") || rel.startsWith("test/"))) {
+		if (!rel.startsWith("..") && (rel.startsWith("src/") || rel.startsWith("scripts/") || rel.startsWith("test/"))) {
 			return rel;
 		}
 	}
 	return null;
+}
+
+const PRECOMMIT_SAFE_TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+const INTEGRATION_TEST_FILE_PATTERN = /\.integration\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+// vitest.config.ts 的全局 setupFiles 会被 Vitest 4 并入 forceRerunTriggers：只有直接改动它们本身时 vitest related 才会命中全套单测（其传递依赖不会触发全局重跑）。
+export const ROOT_GLOBAL_PRECOMMIT_RERUN_TRIGGER_FILES: readonly string[] = [
+	"test/vitest-setup-diagnostic-event-journal-isolation.ts",
+];
+
+export interface RootReverseImportIndex {
+	reverseDependenciesByTarget: Map<string, string[]>;
+	existingPrecommitTestFiles: Set<string>;
+}
+
+export function isPrecommitSafeTestFile(repoRelativePath: string): boolean {
+	const normalized = normalizeRepoRelativePath(repoRelativePath);
+	return (
+		normalized.startsWith("test/") &&
+		PRECOMMIT_SAFE_TEST_FILE_PATTERN.test(normalized) &&
+		!INTEGRATION_TEST_FILE_PATTERN.test(normalized)
+	);
+}
+
+/**
+ * 基于 TypeScript AST 仅收集运行时本地依赖（跳过 `import type` / `export type` / 全类型命名导入），
+ * 与 Vitest 4 `vitest related` 仅追踪运行时转换依赖的行为对齐，避免纯类型边引发虚假扇出或挤占预算。
+ */
+export function collectRuntimeLocalImportSpecifiers(filePath: string, sourceText: string): string[] {
+	const sourceFile = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, false);
+	const specifiers = new Set<string>();
+
+	const visit = (node: ts.Node): void => {
+		if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+			const clause = node.importClause;
+			let isTypeOnly = false;
+			if (clause) {
+				if (clause.isTypeOnly) {
+					isTypeOnly = true;
+				} else if (!clause.name && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+					if (
+						clause.namedBindings.elements.length > 0 &&
+						clause.namedBindings.elements.every((element) => element.isTypeOnly)
+					) {
+						isTypeOnly = true;
+					}
+				}
+			}
+			if (!isTypeOnly && node.moduleSpecifier.text.startsWith(".")) {
+				specifiers.add(node.moduleSpecifier.text);
+			}
+			return;
+		}
+
+		if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+			let isTypeOnly = node.isTypeOnly;
+			if (!isTypeOnly && node.exportClause && ts.isNamedExports(node.exportClause)) {
+				if (
+					node.exportClause.elements.length > 0 &&
+					node.exportClause.elements.every((element) => element.isTypeOnly)
+				) {
+					isTypeOnly = true;
+				}
+			}
+			if (!isTypeOnly && node.moduleSpecifier.text.startsWith(".")) {
+				specifiers.add(node.moduleSpecifier.text);
+			}
+			return;
+		}
+
+		if (
+			ts.isImportEqualsDeclaration(node) &&
+			!node.isTypeOnly &&
+			ts.isExternalModuleReference(node.moduleReference) &&
+			ts.isStringLiteral(node.moduleReference.expression) &&
+			node.moduleReference.expression.text.startsWith(".")
+		) {
+			specifiers.add(node.moduleReference.expression.text);
+			return;
+		}
+
+		if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+			const firstArg = node.arguments[0];
+			if (
+				firstArg &&
+				(ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg)) &&
+				firstArg.text.startsWith(".")
+			) {
+				const expr = node.expression;
+				if (
+					expr.kind === ts.SyntaxKind.ImportKeyword ||
+					(ts.isIdentifier(expr) && expr.text === "require") ||
+					(ts.isPropertyAccessExpression(expr) &&
+						ts.isIdentifier(expr.expression) &&
+						expr.expression.text === "vi" &&
+						(expr.name.text === "mock" ||
+							expr.name.text === "doMock" ||
+							expr.name.text === "importActual" ||
+							expr.name.text === "importMock"))
+				) {
+					specifiers.add(firstArg.text);
+				}
+			}
+		}
+
+		ts.forEachChild(node, visit);
+	};
+
+	visit(sourceFile);
+	return [...specifiers];
+}
+
+function extractDomainAffinityTokens(repoRelativePath: string): string[] {
+	const normalized = normalizeRepoRelativePath(repoRelativePath);
+	const stem = basename(normalized)
+		.replace(/\.(?:integration\.)?(?:test|spec)\.[cm]?[jt]sx?$/i, "")
+		.replace(/\.[cm]?[jt]sx?$/i, "")
+		.replace(/-contract$/i, "");
+	const dirParts = dirname(normalized)
+		.split("/")
+		.filter(
+			(segment) => segment && segment !== "." && segment !== "src" && segment !== "test" && segment !== "runtime",
+		);
+	const tokens = new Set<string>();
+	if (stem.length >= 4) tokens.add(stem.toLowerCase());
+	for (const segment of dirParts) {
+		if (segment.length >= 4) tokens.add(segment.toLowerCase());
+	}
+	return [...tokens];
+}
+
+function computeDomainAffinityScore(testFilePath: string, changedAffinityTokens: ReadonlySet<string>): number {
+	if (changedAffinityTokens.size === 0) return 0;
+	const lower = testFilePath.toLowerCase();
+	let score = 0;
+	for (const token of changedAffinityTokens) {
+		if (lower.includes(token)) {
+			score += token.length;
+		}
+	}
+	return score;
+}
+
+/**
+ * 构建根仓（src / scripts / test）的运行时反向本地依赖索引（target -> importers[] + 磁盘实存 precommit-safe 单测集合），
+ * 用于在 check:task 启动 Vitest 前准确判定 precommit-safe 扇出并在超预算时做优先级收敛。
+ */
+export function buildRootReverseImportIndex(repositoryRootPath: string): RootReverseImportIndex {
+	const reverseSetMap = new Map<string, Set<string>>();
+	const existingPrecommitTestFiles = new Set<string>();
+	const sourceDirectories = ["src", "scripts", "test"]
+		.map((dir) => join(repositoryRootPath, dir))
+		.filter((dir) => existsSync(dir));
+
+	const walk = (directoryPath: string): void => {
+		for (const entry of readdirSync(directoryPath, { withFileTypes: true })) {
+			const entryPath = join(directoryPath, entry.name);
+			if (entry.isDirectory()) {
+				if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
+				walk(entryPath);
+			} else if (entry.isFile() && /\.(?:[cm]?[jt]sx?)$/u.test(entry.name)) {
+				const repoRelFile = normalizeRepoRelativePath(relative(repositoryRootPath, entryPath));
+				if (isPrecommitSafeTestFile(repoRelFile)) {
+					existingPrecommitTestFiles.add(repoRelFile);
+				}
+				const sourceText = readFileSync(entryPath, "utf8");
+				for (const specifier of collectRuntimeLocalImportSpecifiers(repoRelFile, sourceText)) {
+					const target = resolveLocalImportTarget(repoRelFile, specifier, repositoryRootPath);
+					if (!target) continue;
+					let importers = reverseSetMap.get(target);
+					if (!importers) {
+						importers = new Set<string>();
+						reverseSetMap.set(target, importers);
+					}
+					importers.add(repoRelFile);
+				}
+			}
+		}
+	};
+
+	for (const directoryPath of sourceDirectories) {
+		walk(directoryPath);
+	}
+
+	const reverseDependenciesByTarget = new Map<string, string[]>();
+	for (const [target, importers] of reverseSetMap.entries()) {
+		reverseDependenciesByTarget.set(target, [...importers].sort());
+	}
+	return { reverseDependenciesByTarget, existingPrecommitTestFiles };
+}
+
+export function buildRootReverseImportGraph(repositoryRootPath: string): Map<string, string[]> {
+	return buildRootReverseImportIndex(repositoryRootPath).reverseDependenciesByTarget;
+}
+
+export function selectBudgetedPrecommitSafeTestFiles(options: {
+	rootRelatedInputFiles: readonly string[];
+	explicitPrecommitTestFiles: readonly string[];
+	highBlastRadiusMatches: readonly string[];
+	highBlastRadiusPathGlobs?: readonly string[];
+	reverseDependenciesByTarget: ReadonlyMap<string, readonly string[]>;
+	existingPrecommitTestFiles?: ReadonlySet<string>;
+	globalRerunTriggerFiles?: readonly string[];
+	maxSelectedFiles: number;
+}): BudgetedPrecommitTestSelection {
+	const rootInputs = [...new Set(options.rootRelatedInputFiles.map(normalizeRepoRelativePath).filter(Boolean))].sort();
+	const explicitTests = [
+		...new Set(options.explicitPrecommitTestFiles.map(normalizeRepoRelativePath).filter(Boolean)),
+	].sort();
+	if (rootInputs.length === 0 && explicitTests.length === 0) {
+		return { mode: "skip", selectedFiles: [], truncatedOverflowFiles: [], totalAffectedCount: 0 };
+	}
+	if (options.maxSelectedFiles <= 0) {
+		return { mode: "related", selectedFiles: [], truncatedOverflowFiles: [], totalAffectedCount: 0 };
+	}
+
+	const existingTestSet = options.existingPrecommitTestFiles;
+	const isLivePrecommitTest = (file: string): boolean =>
+		isPrecommitSafeTestFile(file) && (existingTestSet === undefined || existingTestSet.has(file));
+
+	const allSeeds = [...new Set([...rootInputs, ...explicitTests])];
+	const fullDistanceByFile = new Map<string, number>();
+	const fullQueue: string[] = [];
+	for (const seed of allSeeds) {
+		// 已删除的测试路径不再作为活跃测试种子，避免虚高受影响计数或吞噬 Priority 0 预算。
+		if (isPrecommitSafeTestFile(seed) && !isLivePrecommitTest(seed)) {
+			continue;
+		}
+		fullDistanceByFile.set(seed, 0);
+		fullQueue.push(seed);
+	}
+	for (let queueIndex = 0; queueIndex < fullQueue.length; queueIndex++) {
+		const current = fullQueue[queueIndex];
+		if (!current) continue;
+		const currentDistance = fullDistanceByFile.get(current) ?? 0;
+		for (const importer of options.reverseDependenciesByTarget.get(current) ?? []) {
+			if (!fullDistanceByFile.has(importer)) {
+				fullDistanceByFile.set(importer, currentDistance + 1);
+				fullQueue.push(importer);
+			}
+		}
+	}
+
+	// 若本次直接改动命中 vitest.config.ts 的全局 setupFiles，Vitest 会将其视为 forceRerunTriggers 并重跑全部 precommit-safe 单测；
+	// 仅匹配直接改动种子（与 Vitest forceRerunTriggers 语义一致，避免修改 setupFiles 的普通依赖时误把 6 个相关测试放大到 60 个），
+	// 并显式展开实存单测集合，防止直接改 setupFiles 因静态导入数为 0 绕过 60 文件扇出上限。
+	const globalTriggerSet = new Set(
+		(options.globalRerunTriggerFiles ?? ROOT_GLOBAL_PRECOMMIT_RERUN_TRIGGER_FILES).map(normalizeRepoRelativePath),
+	);
+	let hitGlobalRerunTrigger = false;
+	for (const seed of allSeeds) {
+		if (globalTriggerSet.has(seed)) {
+			hitGlobalRerunTrigger = true;
+			break;
+		}
+	}
+	if (hitGlobalRerunTrigger && existingTestSet) {
+		for (const liveTestFile of existingTestSet) {
+			if (!fullDistanceByFile.has(liveTestFile)) {
+				fullDistanceByFile.set(liveTestFile, Number.MAX_SAFE_INTEGER);
+			}
+		}
+	}
+
+	const fullAffectedTests = [...fullDistanceByFile.entries()]
+		.filter(([file]) => isLivePrecommitTest(file))
+		.map(([file, distance]) => ({ file, distance }));
+
+	if (fullAffectedTests.length <= options.maxSelectedFiles) {
+		return {
+			mode: "related",
+			selectedFiles: fullAffectedTests.map((entry) => entry.file).sort(),
+			truncatedOverflowFiles: [],
+			totalAffectedCount: fullAffectedTests.length,
+		};
+	}
+
+	// 扇出超过 Tier 1 预算：按「直接改动测试 → 非高扇出聚焦依赖 → 高扇出文件直接单测 → 其余传递依赖」分层选满预算。
+	const hubSet = new Set(options.highBlastRadiusMatches.map(normalizeRepoRelativePath));
+	const highBlastRadiusGlobs = options.highBlastRadiusPathGlobs ?? [];
+	const isHighBlastRadiusHub = (file: string): boolean =>
+		hubSet.has(file) || highBlastRadiusGlobs.some((glob) => globMatchesRelativePath(glob, file));
+
+	const changedAffinityTokens = new Set<string>();
+	for (const seed of allSeeds) {
+		if (isPrecommitSafeTestFile(seed) && !isLivePrecommitTest(seed)) continue;
+		for (const token of extractDomainAffinityTokens(seed)) {
+			changedAffinityTokens.add(token);
+		}
+	}
+
+	const selectedSet = new Set<string>();
+	const selectedFiles: string[] = [];
+	const pushSelected = (file: string): void => {
+		if (selectedSet.has(file)) return;
+		selectedSet.add(file);
+		selectedFiles.push(file);
+	};
+
+	// Priority 0（永不截断）：本次直接改动/新增的实存 precommit 单测 + 规则显式命中的实存单测。
+	const priorityZeroTests = [
+		...new Set([...rootInputs.filter(isLivePrecommitTest), ...explicitTests.filter(isLivePrecommitTest)]),
+	].sort();
+	for (const file of priorityZeroTests) {
+		pushSelected(file);
+	}
+	const effectiveBudget = Math.max(selectedFiles.length, options.maxSelectedFiles);
+
+	const compareByHopThenAffinity = (
+		left: { file: string; distance: number },
+		right: { file: string; distance: number },
+	): number => {
+		if (left.distance !== right.distance) return left.distance - right.distance;
+		const affinityDiff =
+			computeDomainAffinityScore(right.file, changedAffinityTokens) -
+			computeDomainAffinityScore(left.file, changedAffinityTokens);
+		if (affinityDiff !== 0) return affinityDiff;
+		return left.file.localeCompare(right.file);
+	};
+
+	// Priority 1：从非高扇出改动文件出发的聚焦 BFS，遇到中心枢纽节点（含未改动但命中 highBlastRadiusPathGlobs，或直接被导入数 >= 预算）停止向外扩散。
+	const focusedDistanceByFile = new Map<string, number>();
+	const focusedQueue: string[] = [];
+	for (const seed of rootInputs) {
+		if (isPrecommitSafeTestFile(seed) || isHighBlastRadiusHub(seed)) continue;
+		const directImporterCount = options.reverseDependenciesByTarget.get(seed)?.length ?? 0;
+		focusedDistanceByFile.set(seed, 0);
+		if (directImporterCount < options.maxSelectedFiles) {
+			focusedQueue.push(seed);
+		}
+	}
+	for (let queueIndex = 0; queueIndex < focusedQueue.length; queueIndex++) {
+		const current = focusedQueue[queueIndex];
+		if (!current) continue;
+		const currentDistance = focusedDistanceByFile.get(current) ?? 0;
+		for (const importer of options.reverseDependenciesByTarget.get(current) ?? []) {
+			if (focusedDistanceByFile.has(importer)) continue;
+			focusedDistanceByFile.set(importer, currentDistance + 1);
+			const isHubBarrier =
+				isHighBlastRadiusHub(importer) ||
+				(options.reverseDependenciesByTarget.get(importer)?.length ?? 0) >= options.maxSelectedFiles;
+			if (!isHubBarrier && !isPrecommitSafeTestFile(importer)) {
+				focusedQueue.push(importer);
+			}
+		}
+	}
+	const priorityOneTests = [...focusedDistanceByFile.entries()]
+		.filter(([file]) => isLivePrecommitTest(file) && !selectedSet.has(file))
+		.map(([file, distance]) => ({ file, distance }))
+		.sort(compareByHopThenAffinity);
+	for (const entry of priorityOneTests) {
+		if (selectedFiles.length >= effectiveBudget) break;
+		pushSelected(entry.file);
+	}
+
+	// Priority 2：高扇出/被跳过扩展的改动源码文件的直接（hop=1）单测，优先同领域/同名 stem。
+	if (selectedFiles.length < effectiveBudget) {
+		const directHubTests = new Set<string>();
+		for (const seed of rootInputs) {
+			if (isPrecommitSafeTestFile(seed)) continue;
+			for (const importer of options.reverseDependenciesByTarget.get(seed) ?? []) {
+				if (isLivePrecommitTest(importer) && !selectedSet.has(importer)) {
+					directHubTests.add(importer);
+				}
+			}
+		}
+		const priorityTwoTests = [...directHubTests]
+			.map((file) => ({ file, distance: 1 }))
+			.sort(compareByHopThenAffinity);
+		for (const entry of priorityTwoTests) {
+			if (selectedFiles.length >= effectiveBudget) break;
+			pushSelected(entry.file);
+		}
+	}
+
+	// Priority 3：其余完整受影响集合按 hop 距离与领域亲和度补齐至预算上限。
+	if (selectedFiles.length < effectiveBudget) {
+		const remainingTests = fullAffectedTests
+			.filter((entry) => !selectedSet.has(entry.file))
+			.sort(compareByHopThenAffinity);
+		for (const entry of remainingTests) {
+			if (selectedFiles.length >= effectiveBudget) break;
+			pushSelected(entry.file);
+		}
+	}
+
+	const truncatedOverflowFiles = fullAffectedTests
+		.map((entry) => entry.file)
+		.filter((file) => !selectedSet.has(file))
+		.sort();
+
+	return {
+		mode: "budgeted-explicit",
+		selectedFiles,
+		truncatedOverflowFiles,
+		totalAffectedCount: fullAffectedTests.length,
+	};
 }
 
 function collectDirectRelativeRootImportsFromWebUiSrc(repositoryRootPath: string): string[] {
@@ -245,13 +665,42 @@ export function resolveWebUiSharedRuntimeDependencyGraph(
 	};
 }
 
+export function resolveMaxAffectedPrecommitFiles(options: {
+	cliMaxPrecommitFiles?: number | null;
+	env?: NodeJS.ProcessEnv;
+	policy?: MainlineTestTrainPolicy | null;
+}): number {
+	if (
+		typeof options.cliMaxPrecommitFiles === "number" &&
+		Number.isInteger(options.cliMaxPrecommitFiles) &&
+		options.cliMaxPrecommitFiles >= 0
+	) {
+		return options.cliMaxPrecommitFiles;
+	}
+	const rawEnv = (options.env ?? process.env)[CHECK_TASK_MAX_PRECOMMIT_FILES_ENV_VAR]?.trim();
+	if (rawEnv !== undefined && rawEnv.length > 0 && /^\d+$/u.test(rawEnv)) {
+		const parsed = Number.parseInt(rawEnv, 10);
+		if (Number.isSafeInteger(parsed) && parsed >= 0) {
+			return parsed;
+		}
+	}
+	const policyCap = options.policy?.tier1MaxAffectedPrecommitFiles;
+	if (typeof policyCap === "number" && Number.isInteger(policyCap) && policyCap >= 0) {
+		return policyCap;
+	}
+	return DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES;
+}
+
 export function analyzeAffectedChecksPlan(options: {
 	changedFiles: readonly string[];
 	webUiSharedRuntimePaths?: readonly string[];
 	webUiSharedRuntimeDependencyGraph?: WebUiSharedRuntimeDependencyGraph;
+	rootReverseDependenciesByTarget?: ReadonlyMap<string, readonly string[]>;
+	existingPrecommitTestFiles?: ReadonlySet<string>;
 	policy: MainlineTestTrainPolicy | null;
 	allIntegrationTestFiles: readonly string[];
 	maxIntegrationFiles?: number;
+	maxPrecommitFiles?: number;
 }): AffectedChecksPlan {
 	const changedFiles = [...new Set(options.changedFiles.map(normalizeRepoRelativePath).filter(Boolean))].sort();
 
@@ -337,6 +786,28 @@ export function analyzeAffectedChecksPlan(options: {
 		maxSelectedFiles: options.maxIntegrationFiles ?? DEFAULT_MAX_AFFECTED_INTEGRATION_FILES,
 	});
 
+	const explicitPrecommitTestFiles = [...explicitPrecommitTestSet].sort();
+	const effectiveMaxPrecommitFiles = resolveMaxAffectedPrecommitFiles({
+		cliMaxPrecommitFiles: options.maxPrecommitFiles,
+		env: {},
+		policy: options.policy,
+	});
+
+	const precommitSelection: BudgetedPrecommitTestSelection =
+		rootRelatedInputFiles.length === 0 && explicitPrecommitTestFiles.length === 0
+			? { mode: "skip", selectedFiles: [], truncatedOverflowFiles: [], totalAffectedCount: 0 }
+			: options.rootReverseDependenciesByTarget
+				? selectBudgetedPrecommitSafeTestFiles({
+						rootRelatedInputFiles,
+						explicitPrecommitTestFiles,
+						highBlastRadiusMatches,
+						highBlastRadiusPathGlobs: highBlastRadiusGlobs,
+						reverseDependenciesByTarget: options.rootReverseDependenciesByTarget,
+						existingPrecommitTestFiles: options.existingPrecommitTestFiles,
+						maxSelectedFiles: effectiveMaxPrecommitFiles,
+					})
+				: { mode: "related", selectedFiles: [], truncatedOverflowFiles: [], totalAffectedCount: 0 };
+
 	return {
 		changedFiles,
 		runWebTypecheck,
@@ -344,7 +815,12 @@ export function analyzeAffectedChecksPlan(options: {
 		webTestMode,
 		webRelatedInputFiles: [...webRelatedInputSet].sort(),
 		rootRelatedInputFiles,
-		explicitPrecommitTestFiles: [...explicitPrecommitTestSet].sort(),
+		explicitPrecommitTestFiles,
+		precommitTestMode: precommitSelection.mode,
+		selectedPrecommitTestFiles: precommitSelection.selectedFiles,
+		truncatedPrecommitOverflowFiles: precommitSelection.truncatedOverflowFiles,
+		totalAffectedPrecommitCount: precommitSelection.totalAffectedCount,
+		maxPrecommitFiles: effectiveMaxPrecommitFiles,
 		selectedIntegrationTestFiles: integrationSelection.selectedFiles,
 		truncatedIntegrationOverflowFiles: integrationSelection.truncatedOverflowFiles,
 		highBlastRadiusMatches,
@@ -515,10 +991,12 @@ function parseCliOptions(argv: readonly string[]): {
 	mode: "check" | "tests-only";
 	baseRef: string | null;
 	jsonPlanOnly: boolean;
+	maxPrecommitFiles: number | null;
 } {
 	let mode: "check" | "tests-only" = "check";
 	let baseRef: string | null = null;
 	let jsonPlanOnly = false;
+	let maxPrecommitFiles: number | null = null;
 	for (let index = 0; index < argv.length; index++) {
 		const arg = argv[index] ?? "";
 		if (arg === "--tests-only") {
@@ -530,9 +1008,24 @@ function parseCliOptions(argv: readonly string[]): {
 			index += 1;
 		} else if (arg.startsWith("--base=")) {
 			baseRef = arg.slice("--base=".length);
+		} else if (arg === "--max-precommit-files") {
+			const rawValue = argv[index + 1];
+			const parsed = rawValue && /^\d+$/u.test(rawValue) ? Number.parseInt(rawValue, 10) : Number.NaN;
+			if (!Number.isSafeInteger(parsed) || parsed < 0) {
+				throw new Error(`--max-precommit-files 必须是非负安全整数，收到：${String(rawValue ?? "")}`);
+			}
+			maxPrecommitFiles = parsed;
+			index += 1;
+		} else if (arg.startsWith("--max-precommit-files=")) {
+			const rawValue = arg.slice("--max-precommit-files=".length);
+			const parsed = /^\d+$/u.test(rawValue) ? Number.parseInt(rawValue, 10) : Number.NaN;
+			if (!Number.isSafeInteger(parsed) || parsed < 0) {
+				throw new Error(`--max-precommit-files 必须是非负安全整数，收到：${rawValue}`);
+			}
+			maxPrecommitFiles = parsed;
 		}
 	}
-	return { mode, baseRef, jsonPlanOnly };
+	return { mode, baseRef, jsonPlanOnly, maxPrecommitFiles };
 }
 
 async function main(): Promise<void> {
@@ -545,12 +1038,29 @@ async function main(): Promise<void> {
 	const policy = readMainlineTestTrainPolicy(repositoryRootPath);
 	const allIntegrationTestFiles = collectIntegrationTestFiles(repositoryRootPath);
 	const changedFiles = resolveChangedFilesInWorktree(repositoryRootPath, cli.baseRef);
+	const effectiveMaxPrecommitFiles = resolveMaxAffectedPrecommitFiles({
+		cliMaxPrecommitFiles: cli.maxPrecommitFiles,
+		policy,
+	});
+	const needsRootReverseGraph =
+		effectiveMaxPrecommitFiles > 0 &&
+		changedFiles.some(
+			(file) =>
+				(file.startsWith("src/") ||
+					file.startsWith("scripts/") ||
+					(file.startsWith("test/") && !file.endsWith(".integration.test.ts"))) &&
+				/\.(?:[cm]?[jt]sx?|mjs|cjs|json)$/u.test(file),
+		);
+	const rootReverseImportIndex = needsRootReverseGraph ? buildRootReverseImportIndex(repositoryRootPath) : undefined;
 
 	const plan = analyzeAffectedChecksPlan({
 		changedFiles,
 		webUiSharedRuntimeDependencyGraph,
+		rootReverseDependenciesByTarget: rootReverseImportIndex?.reverseDependenciesByTarget,
+		existingPrecommitTestFiles: rootReverseImportIndex?.existingPrecommitTestFiles,
 		policy,
 		allIntegrationTestFiles,
+		maxPrecommitFiles: effectiveMaxPrecommitFiles,
 	});
 
 	if (cli.jsonPlanOnly) {
@@ -646,9 +1156,51 @@ async function main(): Promise<void> {
 		...new Set([...existingRootRelatedFiles, ...existingExplicitPrecommitTests]),
 	].sort();
 
+	const existingSelectedPrecommitTests = plan.selectedPrecommitTestFiles.filter((file) =>
+		existsSync(join(repositoryRootPath, file)),
+	);
+
 	if (allPassed) {
-		if (combinedPrecommitRelatedInputs.length > 0) {
-			// `vitest related` 仍由外层分类器保守走 heavy-test，防止高扇出单文件与全量套件互相踩踏。
+		if (plan.precommitTestMode === "budgeted-explicit") {
+			if (existingSelectedPrecommitTests.length > 0) {
+				// 高扇出改动命中 Tier 1 预算上限：仅跑优先级最高的受影响单测（由 medium-test / light-test 承接，不与 heavy-test 队头互堵）。
+				allPassed =
+					(await runStep(
+						stepResults,
+						`precommit-safe (budgeted: ${existingSelectedPrecommitTests.length}/${plan.totalAffectedPrecommitCount} affected files)`,
+						async () => ({
+							exitCode: await runSubprocess({
+								command: process.execPath,
+								args: [
+									"--import",
+									"tsx",
+									canaryScript,
+									"--",
+									"vitest",
+									"run",
+									"--project",
+									"precommit-safe",
+									...existingSelectedPrecommitTests,
+								],
+								cwd: repositoryRootPath,
+							}),
+							detail:
+								plan.truncatedPrecommitOverflowFiles.length > 0
+									? `${plan.truncatedPrecommitOverflowFiles.length} files deferred to full suite/train`
+									: undefined,
+						}),
+					)) && allPassed;
+			} else {
+				// 预算模式下已无可执行实存单测时直接跳过，绝不跌回无上限 vitest related 绕过扇出上限。
+				stepResults.push({
+					name: "precommit-safe (budgeted)",
+					status: "skipped",
+					durationMs: 0,
+					detail: "no existing precommit-safe test files selected",
+				});
+			}
+		} else if (combinedPrecommitRelatedInputs.length > 0) {
+			// `vitest related --project precommit-safe` 归入 medium-test，避免被 25+ 分钟全量/串行集成队头阻塞。
 			allPassed =
 				(await runStep(
 					stepResults,
@@ -689,10 +1241,13 @@ async function main(): Promise<void> {
 	if (allPassed) {
 		if (existingSelectedIntegrationTests.length > 0) {
 			const hasSerialFile = existingSelectedIntegrationTests.some((file) => SERIAL_INTEGRATION_FILE_SET.has(file));
-			const mustUseHeavyPool =
-				plan.highBlastRadiusMatches.length > 0 || existingSelectedIntegrationTests.length > 12 || hasSerialFile;
+			const integrationPool = hasSerialFile
+				? "heavy-test"
+				: existingSelectedIntegrationTests.length <= 12
+					? "light-test"
+					: "medium-test";
 			const childEnv: NodeJS.ProcessEnv = { ...process.env };
-			childEnv[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR] = mustUseHeavyPool ? "heavy-test" : "light-test";
+			childEnv[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR] = integrationPool;
 			allPassed =
 				(await runStep(
 					stepResults,
@@ -793,6 +1348,11 @@ async function main(): Promise<void> {
 		const sec = (step.durationMs / 1000).toFixed(1);
 		const suffix = step.detail ? ` (${step.detail})` : "";
 		process.stdout.write(`  - [${icon}] ${step.name} (${sec}s)${suffix}\n`);
+	}
+	if (plan.truncatedPrecommitOverflowFiles.length > 0) {
+		process.stdout.write(
+			`  - 未在 Tier 1 覆盖的额外 precommit-safe 单测（${plan.truncatedPrecommitOverflowFiles.length} 个，命中高扇出预算上限 ${plan.maxPrecommitFiles}，交全量/列车覆盖；需补跑关键溢出项可用 npm run test:guarded -- --project precommit-safe <溢出测试文件...>，整套补齐可用 ${CHECK_TASK_MAX_PRECOMMIT_FILES_ENV_VAR}=0 或 npm run test:precommit）：${plan.truncatedPrecommitOverflowFiles.slice(0, 5).join(", ")}${plan.truncatedPrecommitOverflowFiles.length > 5 ? " ..." : ""}\n`,
+		);
 	}
 	if (plan.truncatedIntegrationOverflowFiles.length > 0) {
 		process.stdout.write(

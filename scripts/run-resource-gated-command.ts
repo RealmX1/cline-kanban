@@ -298,7 +298,7 @@ function resolveCommandPlan(
 				? ["related", ...(extraArgs.includes("--run") ? extraArgs.slice(1) : ["--run", ...extraArgs.slice(1)])]
 				: ["run", ...extraArgs];
 	return {
-		pool: explicitPool ?? classifyVitestResourcePool(vitestArgs),
+		pool: explicitPool ?? classifyVitestResourcePool(vitestArgs, { target: "web-vitest" }),
 		command: resolveBinaryExecutable([webBinDir, rootBinDir], "vitest"),
 		args: vitestArgs,
 		cwd: webUiDir,

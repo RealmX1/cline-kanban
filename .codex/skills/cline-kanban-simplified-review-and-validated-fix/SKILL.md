@@ -46,7 +46,7 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 - Codex 沙箱里出现的 EPERM、SQLite 锁等失败，先在沙箱外复现再下判定。
 - **谁来做**：主 agent 自己做，或按组派 subagent。核实用的 subagent 要同时拿到审核原文和整合稿。并行修改时先划清文件归属，不让两个 subagent 改同一个文件。
 - 每条成立项要么有修复，要么写明不修的理由。核实中发现的新问题一并处理，在汇报里单列。
-- **测试**：修复附测试；先跑 `npm run check:task`（受影响的单测、领域集成测试与按需 `web:typecheck`/`web:test`，纯后端改动自动跳过前端）。收尾覆盖按 `test/mainline-test-train-policy.json` 决定：若集中测试列车已启用（`enabled: true`）且经 `base-branch-sync` 5 维适用情形决策点判定适合上列车，则以 `npm run check:task` 交付、由基线集中列车合批覆盖全量重型回归；列车未启用前或命中高扇出路径时，在宿主测试资源并发闸门保护下显式补跑全套（`npm run check:full`，受前端影响时补 `npm run web:typecheck`、`npm run web:test:full`）。guarded 测试运行期间不改工作区。
+- **测试**：修复附测试；统一先跑 `npm run check:task`（含 biome、增量 typecheck、按需 `web:typecheck`/`web:test`、高扇出预算收敛的 `precommit-safe` 单测与领域集成测试，纯后端改动自动跳过前端），并对所有本次修复点补齐定向回归测试。**不要在普通低风险卡（`highBlastRadius=0`）的 RVF 收尾阶段自动补跑 25+ 分钟的 `npm run check:full`**——Phase 1 过渡期内普通卡以 `check:task` + 定向测试收尾交付，跨卡全量回归集中到部署前或清空列车统一消化；若 `highBlastRadius=0` 但 `check:task` 汇总报告存在被预算截断的 `precommit-safe` 溢出单测（例如改动了未列入高扇出清单的共享模块），优先仅针对未覆盖的关键溢出文件跑 `npm run test:guarded -- --project precommit-safe <溢出测试文件...>`（避免重跑已通过的前 60 个及无关单测），仅当溢出跨多子系统且人工筛文件不现实时再退回走 `medium-test` 的 `npm run test:precommit`，不必动用 25+ 分钟的 `check:full`。Phase 2 列车启用（`test/mainline-test-train-policy.json` 的 `enabled: true`）且经 5 维决策适合上列车时，同样以 `check:task` 交付、由基线集中列车合批覆盖全量。**仅当**用户当次明确要求全量、本任务本身属于部署/清空列车回归、或命中高扇出核心基础设施路径且尚无集中列车覆盖时，才在宿主并发闸门保护下显式运行 `npm run check:full`（仅受前端大面影响时可单独补跑走 `medium-test` 的 `npm run web:test:full`，不必陪跑根全量）。guarded 测试运行期间不改工作区。
 - **上报**：只把涉及范围、取舍、偏离原需求的问题带回给用户（用户原话「在有必要性的情况下，Elevate 给我」），其余自行决定。
 
 ## 5. 修复复审
