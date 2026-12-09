@@ -100,7 +100,12 @@ async function startIsolatedInstance(): Promise<IsolatedInstance> {
 	const environment = fixture.createIsolatedChildProcessEnvironment();
 	// 测试进程自己可能就跑在一个 Kanban 任务会话里：任何指向那台常驻 runtime 或它的会话的变量都不能带进隔离实例。
 	for (const key of Object.keys(environment)) {
-		if (/^(KANBAN_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_)/u.test(key))
+		if (key.startsWith("CLINE_KANBAN_TEST_PTY_LIFETIME_")) continue;
+		if (
+			/^(KANBAN_|CLINE_KANBAN_|ANTIGRAVITY_|ANTHROPIC_|OPENAI_|CLAUDE_|CODEX_|CURSOR_|GEMINI_|GOOGLE_|KIMI_)/u.test(
+				key,
+			)
+		)
 			delete environment[key];
 	}
 	Object.assign(environment, {
