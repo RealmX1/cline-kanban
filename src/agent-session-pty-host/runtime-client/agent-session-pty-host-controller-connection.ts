@@ -56,6 +56,8 @@ interface PendingControllerRequest {
 
 export class AgentSessionPtyHostControllerConnection {
 	private readonly pendingRequestsByRequestId = new Map<string, PendingControllerRequest>();
+	private socketDataEventProgressToken = 0;
+	private lastSocketDataEventAtMonotonicMilliseconds: number | null = null;
 	private closed = false;
 	private closeReason: "controller_superseded" | "connection_closed" = "connection_closed";
 
@@ -109,12 +111,16 @@ export class AgentSessionPtyHostControllerConnection {
 			});
 			connectingSocket.once("error", onConnectError);
 		});
+		const connectCompletedAtOrAfterDeadline = Date.now() >= connectionAndHandshakeDeadlineAtEpochMs;
 		const decoder = new AgentSessionPtyHostWireFrameDecoder();
 		// 握手完成前到达的后续帧（极少见）先攒着，连接对象建好后按序交付。
 		const framesArrivedAfterHello: ReturnType<AgentSessionPtyHostWireFrameDecoder["push"]> = [];
 		const hostHello = await new Promise<HostHelloAcknowledgedMessage>((resolve, reject) => {
 			let settled = false;
-			// 与连接阶段共用同一截止时间。hello 已在缓冲里时，同样先让出一次 I/O。
+			let handshakeDataEventProgressToken = 0;
+			let lastHandshakeDataEventAtMonotonicMilliseconds: number | null = null;
+			// 与连接阶段共用同一截止时间。hello 已在缓冲里、分片到达、或建连本身刚跨过阻塞截止期时，
+			// 先让出 I/O 并允许有界排空；正常未超期建连的剩余握手预算仍不重置。
 			const cancelHelloDeadline = scheduleAgentSessionPtyHostResponseDeadlineAfterPendingSocketIo(
 				Math.max(1, connectionAndHandshakeDeadlineAtEpochMs - Date.now()),
 				() => {
@@ -128,6 +134,13 @@ export class AgentSessionPtyHostControllerConnection {
 						),
 					);
 				},
+				{
+					readSocketIoProgress: () => ({
+						progressToken: handshakeDataEventProgressToken,
+						lastProgressAtMonotonicMilliseconds: lastHandshakeDataEventAtMonotonicMilliseconds,
+					}),
+					initialPostDeadlineIoProgressPending: connectCompletedAtOrAfterDeadline,
+				},
 			);
 			const finishHandshake = (settle: () => void) => {
 				if (settled) return;
@@ -137,6 +150,8 @@ export class AgentSessionPtyHostControllerConnection {
 			};
 			let helloReceived = false;
 			const onHandshakeData = (chunk: Buffer) => {
+				handshakeDataEventProgressToken += 1;
+				lastHandshakeDataEventAtMonotonicMilliseconds = performance.now();
 				let frames: ReturnType<AgentSessionPtyHostWireFrameDecoder["push"]>;
 				try {
 					frames = decoder.push(chunk);
@@ -338,6 +353,12 @@ export class AgentSessionPtyHostControllerConnection {
 						),
 					);
 				},
+				{
+					readSocketIoProgress: () => ({
+						progressToken: this.socketDataEventProgressToken,
+						lastProgressAtMonotonicMilliseconds: this.lastSocketDataEventAtMonotonicMilliseconds,
+					}),
+				},
 			);
 			this.pendingRequestsByRequestId.set(requestId, { resolve, reject, cancelResponseDeadline });
 			this.sendControlMessage(request);
@@ -362,6 +383,8 @@ export class AgentSessionPtyHostControllerConnection {
 			}
 		};
 		this.socket.on("data", (chunk: Buffer) => {
+			this.socketDataEventProgressToken += 1;
+			this.lastSocketDataEventAtMonotonicMilliseconds = performance.now();
 			try {
 				dispatchFrames(decoder.push(chunk));
 			} catch {

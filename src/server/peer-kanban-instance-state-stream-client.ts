@@ -9,6 +9,7 @@ import type {
 import {
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
+	type PeerKanbanInstanceReachabilityFailureReasonCode,
 } from "../core/peer-kanban-instance-access-contract";
 import type { PeerKanbanInstanceOwningAdvertisedAccess } from "../core/peer-kanban-instance-project-catalog-contract";
 import {
@@ -22,9 +23,20 @@ import {
 } from "../core/peer-kanban-instance-state-stream-contract";
 import { qualifyBareWorkspaceIdsFromOwningKanbanInstance } from "../core/peer-kanban-instance-workspace-id-json-rewriting";
 import { applyRuntimeStateEntityUpdate } from "../core/runtime-state-stream-entity-synchronization";
-import type { PairedPeerKanbanInstanceRecordWithAccessToken } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
+import {
+	buildOutboundEndpointFromPairedPeerRecord,
+	type PairedPeerKanbanInstanceRecordWithAccessToken,
+} from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { notePeerKanbanInstanceAccessTokenRejected } from "../peer-kanban-instance-access/peer-kanban-instance-access-token-rejection-observation";
-import { buildPeerKanbanInstanceIngressAuthorizationHeaderValue } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import {
+	buildPeerKanbanInstanceIngressAuthorizationHeaderValue,
+	classifyPeerKanbanInstanceIngressRequestFailure,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
+import {
+	buildPeerKanbanInstanceStateStreamWebSocketOptions,
+	PeerKanbanInstanceInsecureDowngradeRejectedError,
+	PeerKanbanInstanceTlsCertificateMismatchError,
+} from "../peer-kanban-instance-access/peer-kanban-instance-ingress-tls-transport";
 import { qualifyProjectSummariesFromOwningKanbanInstance } from "../peer-kanban-instance-access/peer-kanban-instance-project-catalog";
 
 // 来访实例的对端状态流客户端：为每个已配对实例维护一条长连接 WebSocket（/api/peer-state/ws），
@@ -71,8 +83,14 @@ export interface PeerKanbanInstanceStateStreamClientCallbacks {
 	) => void;
 	onAccessDenied: (peerId: string, message: string) => void;
 	onProtocolMismatch: (peerId: string, message: string) => void;
+	onTlsCertificateMismatch?: (peerId: string, message: string) => void;
 	onStreamUnsupported: (peerId: string) => void;
-	onDisconnected: (peerId: string, reason: string, wasConnected: boolean) => void;
+	onDisconnected: (
+		peerId: string,
+		reason: string,
+		wasConnected: boolean,
+		failureReasonCode?: PeerKanbanInstanceReachabilityFailureReasonCode,
+	) => void;
 }
 
 export interface PeerKanbanInstanceStateStreamClientManager {
@@ -96,11 +114,14 @@ interface CachedPeerWorkspaceState {
 
 interface PeerStreamConnectionState {
 	record: PairedPeerKanbanInstanceRecordWithAccessToken;
+	connectedEndpointId: string | null;
+	connectedBaseUrl: string | null;
 	socket: WebSocket | null;
 	connected: boolean;
 	unsupportedUntilEpochMs: number;
 	accessDenied: boolean;
 	protocolMismatch: boolean;
+	tlsMismatch: boolean;
 	reconnectDelayMs: number | null;
 	reconnectTimer: NodeJS.Timeout | null;
 	pingTimer: NodeJS.Timeout | null;
@@ -228,7 +249,7 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 
 	const scheduleReconnect = (state: PeerStreamConnectionState): void => {
 		if (closed || !active) return;
-		if (state.accessDenied || state.protocolMismatch) return;
+		if (state.accessDenied || state.protocolMismatch || state.tlsMismatch) return;
 		if (state.unsupportedUntilEpochMs > now()) return;
 		if (state.reconnectTimer) return;
 		const isPeerWatched = hasWatchedWorkspaceForPeer(state.record.persistentKanbanInstanceId);
@@ -262,6 +283,7 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 			state.unsupportedUntilEpochMs = 0;
 			state.accessDenied = false;
 			state.protocolMismatch = false;
+			state.tlsMismatch = false;
 			callbacks.onConnected(peerId, message.owningInstanceAdvertisedAccess);
 			syncSubscriptionsOnSocket(state, true);
 			return;
@@ -385,33 +407,53 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 	const ensureConnected = (state: PeerStreamConnectionState): void => {
 		if (closed || !active) return;
 		if (state.socket) return;
-		if (state.accessDenied || state.protocolMismatch) return;
+		if (state.accessDenied || state.protocolMismatch || state.tlsMismatch) return;
 		if (state.unsupportedUntilEpochMs > now()) return;
 		const peerId = state.record.persistentKanbanInstanceId;
+		const effectiveEndpoint = buildOutboundEndpointFromPairedPeerRecord(state.record);
 		let wsUrl: string;
 		try {
-			wsUrl = toPeerStateStreamWebSocketUrl(state.record.ingressBaseUrl);
+			wsUrl = toPeerStateStreamWebSocketUrl(effectiveEndpoint.ingressBaseUrl);
 		} catch {
 			return;
 		}
 		const headers: Record<string, string> = {
-			authorization: buildPeerKanbanInstanceIngressAuthorizationHeaderValue(state.record.accessToken),
+			authorization: buildPeerKanbanInstanceIngressAuthorizationHeaderValue(effectiveEndpoint.accessToken),
 			[PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME]: String(
 				PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 			),
 		};
-		const socket = options.createWebSocket
-			? options.createWebSocket(wsUrl, headers)
-			: new WebSocket(wsUrl, {
-					headers,
-					handshakeTimeout: STATE_STREAM_HANDSHAKE_TIMEOUT_MS,
-					perMessageDeflate: true,
-				});
+		let socket: WebSocket;
+		try {
+			socket = options.createWebSocket
+				? options.createWebSocket(wsUrl, headers)
+				: new WebSocket(
+						wsUrl,
+						buildPeerKanbanInstanceStateStreamWebSocketOptions({
+							wsUrl,
+							headers,
+							handshakeTimeoutMs: STATE_STREAM_HANDSHAKE_TIMEOUT_MS,
+							tlsCertificateSha256Fingerprint: effectiveEndpoint.tlsCertificateSha256Fingerprint,
+						}),
+					);
+		} catch (error) {
+			if (
+				error instanceof PeerKanbanInstanceTlsCertificateMismatchError ||
+				error instanceof PeerKanbanInstanceInsecureDowngradeRejectedError
+			) {
+				state.tlsMismatch = true;
+				callbacks.onTlsCertificateMismatch?.(peerId, error.message);
+			}
+			return;
+		}
+		state.connectedEndpointId = effectiveEndpoint.endpointId;
+		state.connectedBaseUrl = effectiveEndpoint.ingressBaseUrl;
 		state.socket = socket;
 		state.connected = false;
 		state.missedPongCount = 0;
 
 		let handledUnexpectedHttpStatus = false;
+		let lastSocketError: Error | null = null;
 
 		socket.on("open", () => {
 			if (state.socket !== socket) return;
@@ -477,17 +519,33 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 			scheduleReconnect(state);
 		});
 
-		socket.on("error", () => {
-			// 由 close 统一收尾；注册监听器避免未捕获 error 事件导致进程崩溃。
+		socket.on("error", (error) => {
+			if (state.socket !== socket) return;
+			lastSocketError = error instanceof Error ? error : new Error(String(error));
 		});
 
 		socket.on("close", (_code, reasonBuffer) => {
 			if (state.socket !== socket) return;
 			const wasConnected = state.connected;
+			const disconnectedBaseUrl = state.connectedBaseUrl ?? effectiveEndpoint.ingressBaseUrl;
 			teardownSocket(state);
 			if (handledUnexpectedHttpStatus || closed || !active) return;
-			const reason = reasonBuffer.toString("utf8").trim() || "与所属实例的状态流连接中断。";
-			callbacks.onDisconnected(peerId, reason, wasConnected);
+			if (
+				lastSocketError instanceof PeerKanbanInstanceTlsCertificateMismatchError ||
+				lastSocketError instanceof PeerKanbanInstanceInsecureDowngradeRejectedError
+			) {
+				state.tlsMismatch = true;
+				callbacks.onTlsCertificateMismatch?.(peerId, lastSocketError.message);
+				return;
+			}
+			const classifiedError = lastSocketError
+				? classifyPeerKanbanInstanceIngressRequestFailure(lastSocketError, {
+						ingressBaseUrl: disconnectedBaseUrl,
+					})
+				: null;
+			const reason =
+				reasonBuffer.toString("utf8").trim() || classifiedError?.message || "与所属实例的状态流连接中断。";
+			callbacks.onDisconnected(peerId, reason, wasConnected, classifiedError?.reasonCode);
 			scheduleReconnect(state);
 		});
 	};
@@ -529,11 +587,14 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 				if (!existing) {
 					const created: PeerStreamConnectionState = {
 						record,
+						connectedEndpointId: null,
+						connectedBaseUrl: null,
 						socket: null,
 						connected: false,
 						unsupportedUntilEpochMs: 0,
 						accessDenied: false,
 						protocolMismatch: false,
+						tlsMismatch: false,
 						reconnectDelayMs: null,
 						reconnectTimer: null,
 						pingTimer: null,
@@ -546,8 +607,11 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 					if (active) ensureConnected(created);
 					continue;
 				}
+				const nextEffectiveEndpoint = buildOutboundEndpointFromPairedPeerRecord(record);
+				const previousBaseUrl = existing.connectedBaseUrl ?? existing.record.ingressBaseUrl;
 				const credentialsOrEndpointChanged =
-					existing.record.ingressBaseUrl !== record.ingressBaseUrl ||
+					previousBaseUrl !== nextEffectiveEndpoint.ingressBaseUrl ||
+					existing.record.tlsCertificateSha256Fingerprint !== record.tlsCertificateSha256Fingerprint ||
 					existing.record.accessToken !== record.accessToken ||
 					existing.record.grantId !== record.grantId;
 				existing.record = record;
@@ -557,6 +621,7 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 					existing.unsupportedUntilEpochMs = 0;
 					existing.accessDenied = false;
 					existing.protocolMismatch = false;
+					existing.tlsMismatch = false;
 					existing.reconnectDelayMs = null;
 					existing.workspaceStateByBareId.clear();
 					if (active) ensureConnected(existing);
@@ -637,8 +702,21 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 			state.unsupportedUntilEpochMs = 0;
 			state.accessDenied = false;
 			state.protocolMismatch = false;
+			state.tlsMismatch = false;
 			state.reconnectDelayMs = null;
-			if (!state.connected) {
+			const nextEffectiveEndpoint = buildOutboundEndpointFromPairedPeerRecord(state.record);
+			const endpointChanged =
+				state.connectedBaseUrl !== null && state.connectedBaseUrl !== nextEffectiveEndpoint.ingressBaseUrl;
+			// 若 syncPairedPeers 刚刚已经朝目标端点发起了建连（CONNECTING），不要立刻拆掉它触发双重跨洋握手。
+			const alreadyConnectingToTargetEndpoint =
+				!state.connected &&
+				state.socket !== null &&
+				state.socket.readyState === WebSocket.CONNECTING &&
+				state.connectedBaseUrl === nextEffectiveEndpoint.ingressBaseUrl;
+			if (alreadyConnectingToTargetEndpoint) {
+				return;
+			}
+			if (!state.connected || endpointChanged) {
 				clearTimers(state);
 				teardownSocket(state);
 				if (active) ensureConnected(state);

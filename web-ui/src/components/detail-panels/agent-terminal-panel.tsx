@@ -102,8 +102,11 @@ interface AgentTerminalSessionControls {
 	retryConnection?: () => void;
 }
 
+export type PendingMainSessionHandoverEmptyTerminalState = "in_progress" | "failed";
+
 export interface AgentTerminalPanelProps {
 	taskId: string;
+	taskIncarnationCreatedAtEpochMs?: number | null;
 	workspaceId: string | null;
 	terminalEnabled?: boolean;
 	disableTerminalInput?: boolean;
@@ -142,6 +145,7 @@ export interface AgentTerminalPanelProps {
 	// 没了」的旧解释。占位 summary + 空终端时：never_launched → 「还没启动」+ 启动（带原 prompt）；
 	// launch_history_unknown → 如实说不知道，把「启动」与「续跑」都摆出来；launched_before → 旧解释 + 续跑。
 	taskAgentSessionLaunchHistoryEvidence?: TaskAgentSessionLaunchHistoryEvidence;
+	pendingMainSessionHandoverTargetState?: PendingMainSessionHandoverEmptyTerminalState | null;
 	onStartTaskAgentSessionWithTaskPrompt?: () => void;
 	panelBackgroundColor?: string;
 	terminalBackgroundColor?: string;
@@ -244,6 +248,7 @@ type EmptyTerminalSessionCause =
 				RuntimeTaskSessionSummary["agentSessionRuntimeReclamationOutcome"]
 			>["reclamationTrigger"];
 	  }
+	| { kind: "agent_session_awaiting_main_session_handover"; state: PendingMainSessionHandoverEmptyTerminalState }
 	| { kind: "agent_session_never_launched" }
 	| { kind: "agent_session_not_running_with_unknown_launch_history" }
 	| { kind: "agent_session_ended_with_previous_runtime" };
@@ -253,20 +258,29 @@ export function classifyEmptyTerminalSessionCause({
 	startRequestInFlightPhase,
 	taskAgentSessionLaunchHistoryEvidence,
 	automaticStaleSessionResumePhase = null,
+	pendingMainSessionHandoverTargetState = null,
 }: {
 	summary: RuntimeTaskSessionSummary | null;
 	startRequestInFlightPhase: TaskAgentSessionStartRequestInFlightPhase | null;
 	taskAgentSessionLaunchHistoryEvidence: TaskAgentSessionLaunchHistoryEvidence | undefined;
 	automaticStaleSessionResumePhase?: StaleAgentTerminalSessionAutomaticResumePhase | null;
+	pendingMainSessionHandoverTargetState?: PendingMainSessionHandoverEmptyTerminalState | null;
 }): EmptyTerminalSessionCause {
 	if (startRequestInFlightPhase !== null) {
 		return { kind: "agent_session_start_request_in_flight", phase: startRequestInFlightPhase };
 	}
-	if (automaticStaleSessionResumePhase !== null) {
-		return { kind: "agent_session_automatic_resume_in_flight" };
-	}
 	if (summary && resolveSessionFacets(summary).liveness === "failed") {
 		return { kind: "agent_session_failed_to_start" };
+	}
+	const hasLaunchedAgentProcess = summary !== null && (summary.startedAt !== null || summary.pid !== null);
+	if (pendingMainSessionHandoverTargetState != null && !hasLaunchedAgentProcess) {
+		return {
+			kind: "agent_session_awaiting_main_session_handover",
+			state: pendingMainSessionHandoverTargetState,
+		};
+	}
+	if (automaticStaleSessionResumePhase !== null) {
+		return { kind: "agent_session_automatic_resume_in_flight" };
 	}
 	const reclamationOutcome = summary?.agentSessionRuntimeReclamationOutcome;
 	if (reclamationOutcome) {
@@ -315,6 +329,16 @@ function describeEmptyTerminalSessionCause(cause: EmptyTerminalSessionCause): {
 						: "This session was reclaimed after sitting idle past its retention window.",
 				detail: "Its conversation is still on disk. Restarting resumes it in the same worktree.",
 			};
+		case "agent_session_awaiting_main_session_handover":
+			return cause.state === "failed"
+				? {
+						headline: "主会话交接暂未完成。",
+						detail: "接任会话尚未启动。请在会话面板查看交接状态并重试交接。",
+					}
+				: {
+						headline: "正在等待主会话交接启动新会话…",
+						detail: "接任会话启动完成后会自动显示在这里，无需手动重启。",
+					};
 		case "agent_session_never_launched":
 			return {
 				headline: "This task's agent session hasn't started.",
@@ -363,9 +387,11 @@ function AgentTerminalEmptySessionRecoveryNotice({
 	const { headline, detail } = describeEmptyTerminalSessionCause(cause);
 	const icon =
 		cause.kind === "agent_session_start_request_in_flight" ||
-		cause.kind === "agent_session_automatic_resume_in_flight" ? (
+		cause.kind === "agent_session_automatic_resume_in_flight" ||
+		(cause.kind === "agent_session_awaiting_main_session_handover" && cause.state === "in_progress") ? (
 			<Spinner size={18} />
-		) : cause.kind === "agent_session_failed_to_start" ? (
+		) : cause.kind === "agent_session_failed_to_start" ||
+			(cause.kind === "agent_session_awaiting_main_session_handover" && cause.state === "failed") ? (
 			<AlertTriangle size={18} className="text-status-red" />
 		) : (
 			<Unplug size={18} className="text-text-secondary" />
@@ -380,10 +406,11 @@ function AgentTerminalEmptySessionRecoveryNotice({
 	const offersResumeOfPreviousConversation =
 		cause.kind !== "agent_session_start_request_in_flight" &&
 		cause.kind !== "agent_session_automatic_resume_in_flight" &&
+		cause.kind !== "agent_session_awaiting_main_session_handover" &&
 		cause.kind !== "agent_session_never_launched" &&
 		canRefresh;
 	return (
-		<div className="flex max-w-md flex-col items-center gap-3 rounded-md border border-border-subtle bg-surface-2 p-5 text-center">
+		<div className="flex max-w-md select-none flex-col items-center gap-3 rounded-md border border-border-subtle bg-surface-2 p-5 text-center">
 			{icon}
 			<div className="text-[13px] font-medium text-text-primary">{headline}</div>
 			<div className="text-[12px] leading-relaxed text-text-secondary">{detail}</div>
@@ -791,6 +818,7 @@ function TerminalSearchBar({
 
 function AgentTerminalPanelLayout({
 	taskId,
+	taskIncarnationCreatedAtEpochMs = null,
 	workspaceId,
 	summary,
 	onSummary: _onSummary,
@@ -820,6 +848,7 @@ function AgentTerminalPanelLayout({
 	minimalHeaderTitle = "Terminal",
 	minimalHeaderSubtitle = null,
 	taskAgentSessionLaunchHistoryEvidence,
+	pendingMainSessionHandoverTargetState = null,
 	onStartTaskAgentSessionWithTaskPrompt,
 	panelBackgroundColor = "var(--color-surface-1)",
 	terminalBackgroundColor = "var(--color-surface-1)",
@@ -898,19 +927,32 @@ function AgentTerminalPanelLayout({
 		}, 1_000);
 		return () => window.clearInterval(timer);
 	}, [isRefreshing, taskId, workspaceId]);
+	const isAwaitingInitialMainSessionHandoverLaunch =
+		pendingMainSessionHandoverTargetState != null &&
+		!(summary !== null && (summary.startedAt !== null || summary.pid !== null));
 	const canRefresh =
 		showRefreshButton &&
 		!isRuntimeAgentSessionSummaryRenderedAsConversationPanel(summary) &&
 		startRequestInFlightPhase === null &&
-		!isAutomaticStaleSessionResumeInProgress;
+		!isAutomaticStaleSessionResumeInProgress &&
+		!isAwaitingInitialMainSessionHandoverLaunch;
 	const showCompactHeader = !showSessionToolbar;
 	const isMobile = useIsMobile();
 	const [isTranscriptReaderOpen, setIsTranscriptReaderOpen] = useState(false);
-	const transcriptReaderIdentity = JSON.stringify([workspaceId, taskId]);
+	const transcriptReaderIdentity = JSON.stringify([workspaceId, taskId, taskIncarnationCreatedAtEpochMs ?? null]);
 	const [openedTranscriptReaderIdentity, setOpenedTranscriptReaderIdentity] = useState<string | null>(null);
+	const previousTranscriptReaderIdentityRef = useRef(transcriptReaderIdentity);
 	useEffect(() => {
-		if (isTranscriptReaderOpen) setOpenedTranscriptReaderIdentity(transcriptReaderIdentity);
-	}, [isTranscriptReaderOpen, transcriptReaderIdentity]);
+		if (previousTranscriptReaderIdentityRef.current !== transcriptReaderIdentity) {
+			previousTranscriptReaderIdentityRef.current = transcriptReaderIdentity;
+			if (!isTranscriptReaderOpen) {
+				setOpenedTranscriptReaderIdentity(null);
+			}
+		}
+		if (isTranscriptReaderOpen && isVisible) {
+			setOpenedTranscriptReaderIdentity(transcriptReaderIdentity);
+		}
+	}, [isTranscriptReaderOpen, isVisible, transcriptReaderIdentity]);
 	useImperativeHandle(
 		shortcutInputFocusHandleRef,
 		() => ({
@@ -956,8 +998,15 @@ function AgentTerminalPanelLayout({
 				startRequestInFlightPhase,
 				taskAgentSessionLaunchHistoryEvidence,
 				automaticStaleSessionResumePhase,
+				pendingMainSessionHandoverTargetState,
 			}),
-		[summary, startRequestInFlightPhase, taskAgentSessionLaunchHistoryEvidence, automaticStaleSessionResumePhase],
+		[
+			summary,
+			startRequestInFlightPhase,
+			taskAgentSessionLaunchHistoryEvidence,
+			automaticStaleSessionResumePhase,
+			pendingMainSessionHandoverTargetState,
+		],
 	);
 	const statusLabel = useMemo(() => describeState(summary), [summary]);
 	const statusTagStyle = useMemo(() => getStateTagStyle(summary), [summary]);
@@ -1394,7 +1443,7 @@ function AgentTerminalPanelLayout({
 						{isSyntheticShellSession ? (
 							<TerminalScrollbackTranscriptReaderPanel
 								taskId={taskId}
-								isVisible={isTranscriptReaderOpen}
+								isVisible={isVisible && isTranscriptReaderOpen}
 								scrollContainerRef={readerScrollContainerRef}
 							/>
 						) : (
@@ -1403,6 +1452,7 @@ function AgentTerminalPanelLayout({
 								workspaceId={workspaceId}
 								workspaceTaskId={summary?.taskConversationSessionMetadata?.workspaceTaskId ?? taskId}
 								taskConversationSessionId={taskId}
+								taskIncarnationCreatedAtEpochMs={taskIncarnationCreatedAtEpochMs}
 								nativeTranscriptBindingKey={JSON.stringify([
 									summary?.agentId,
 									summary?.workspacePath,
@@ -1410,7 +1460,7 @@ function AgentTerminalPanelLayout({
 									summary?.agentNativeConversationSessionIdentity?.nativeSessionId,
 									summary?.agentNativeConversationSessionIdentity?.transcriptPath,
 								])}
-								isVisible={isTranscriptReaderOpen}
+								isVisible={isVisible && isTranscriptReaderOpen}
 								scrollContainerRef={readerScrollContainerRef}
 							/>
 						)}
@@ -1467,6 +1517,7 @@ function AgentTerminalPanelLayout({
 			{showVirtualKeyInputBar && lowerKeysExpanded ? (
 				<TerminalVirtualKeyInputBar
 					taskId={taskId}
+					agentId={summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId ?? null}
 					terminalInputTargetIdentity={JSON.stringify([
 						workspaceId,
 						taskId,

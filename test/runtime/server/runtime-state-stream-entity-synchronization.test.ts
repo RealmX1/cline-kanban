@@ -100,4 +100,63 @@ describe("状态流实体增量", () => {
 		})!;
 		expect(() => applyRuntimeStateEntityUpdate({ ...previous, workspaceState: null }, update)).toThrow();
 	});
+	it("Initiative 变化在项目条目不变时也产生并应用增量", () => {
+		const previous = baseline();
+		const initiative = {
+			initiativeId: "11111111-1111-4111-8111-111111111111",
+			title: "Alpha",
+			description: null,
+			createdAt: 1,
+			updatedAt: 1,
+			archivedAt: null,
+		};
+		const update = buildRuntimeStateEntityUpdate(previous, {
+			type: "projects_updated",
+			currentProjectId: "workspace",
+			projects: previous.projects,
+			initiatives: [initiative],
+		});
+		expect(update).toMatchObject({ type: "projects_patch", initiatives: [initiative] });
+		if (!update) throw new Error("Expected projects_patch");
+		expect(applyRuntimeStateEntityUpdate(previous, update).initiatives).toEqual([initiative]);
+		expect(
+			buildRuntimeStateEntityUpdate(previous, {
+				type: "projects_updated",
+				currentProjectId: "workspace",
+				projects: previous.projects,
+			}),
+		).toBeNull();
+	});
+	it("Initiative 缺字段与权威空列表的恢复不会被去重", () => {
+		const previous = { ...baseline(), initiatives: [] };
+		const missing = buildRuntimeStateEntityUpdate(previous, {
+			type: "projects_updated",
+			currentProjectId: "workspace",
+			projects: previous.projects,
+		});
+		expect(missing).toMatchObject({ type: "projects_patch", initiativeSnapshotIsAuthoritative: false });
+		if (!missing || missing.type !== "projects_patch") throw new Error("Expected projects_patch");
+		const missingBaseline = applyRuntimeStateEntityUpdate(previous, missing);
+		expect(missingBaseline.initiatives).toEqual([]);
+		expect(
+			buildRuntimeStateEntityUpdate(previous, {
+				type: "projects_updated",
+				currentProjectId: "workspace",
+				projects: previous.projects,
+				initiatives: [],
+				initiativeSnapshotIsAuthoritative: false,
+			}),
+		).toMatchObject({ type: "projects_patch", initiativeSnapshotIsAuthoritative: false });
+		const restored = buildRuntimeStateEntityUpdate(missingBaseline, {
+			type: "projects_updated",
+			currentProjectId: "workspace",
+			projects: previous.projects,
+			initiatives: [],
+		});
+		expect(restored).toMatchObject({
+			type: "projects_patch",
+			initiatives: [],
+			initiativeSnapshotIsAuthoritative: true,
+		});
+	});
 });

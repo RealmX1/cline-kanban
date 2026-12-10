@@ -1,9 +1,9 @@
-import { Trash2 } from "lucide-react";
 import { useCallback, useState } from "react";
 import { TaskCardBody } from "@/components/task-card-body";
 import { TaskCardBodyVisualDensityProvider } from "@/components/task-card-body-visual-density-context";
 import { TaskOriginalPromptDialog } from "@/components/task-original-prompt-dialog";
 import { Button } from "@/components/ui/button";
+import { DeletedTaskHistoryIcon } from "@/components/ui/deleted-task-history-icon";
 import { Dialog, DialogBody, DialogHeader } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -82,7 +82,7 @@ export function PermanentlyDeletedTaskHistoryDialog({
 				contentClassName="max-w-3xl!"
 				contentAriaDescribedBy="permanently-deleted-task-history-description"
 			>
-				<DialogHeader title="已删除 Task" icon={<Trash2 size={16} />} />
+				<DialogHeader title="已删除 Task" icon={<DeletedTaskHistoryIcon size={16} />} />
 				<DialogBody className="flex min-h-0 flex-col gap-3">
 					<p id="permanently-deleted-task-history-description" className="m-0 text-xs text-text-secondary">
 						这里只查永久删除记录；Done / Trash 卡片仍属于看板，请使用普通搜索。

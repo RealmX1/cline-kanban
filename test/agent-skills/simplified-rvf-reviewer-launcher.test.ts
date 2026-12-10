@@ -39,7 +39,7 @@ const args = process.argv.slice(2);
 const controlDirectory = process.env.RVF_STUB_CONTROL_DIRECTORY;
 const scenarioPath = join(controlDirectory, name + ".scenario");
 const scenario = existsSync(scenarioPath) ? readFileSync(scenarioPath, "utf8").trim() : "ok";
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(KANBAN|CLINE_KANBAN|CLAUDE|CODEX|CURSOR)/.test(key)));
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(KANBAN|CLINE_KANBAN|CLAUDE|CODEX|CURSOR|ANTIGRAVITY)/.test(key)));
 appendFileSync(join(controlDirectory, name + ".calls.jsonl"), JSON.stringify({ args, cwd: process.cwd(), env }) + "\\n");
 const valueAfter = (flag) => { const index = args.indexOf(flag); return index >= 0 ? args[index + 1] : null; };
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
@@ -193,6 +193,7 @@ function createLauncherHarness(fixture: IsolatedGitTestWorkspaceFixture): Launch
 		CODEX_HOME: codexHomePath,
 		[KEPT_RUNTIME_CLI_PATH_VARIABLE]: "/opt/kanban/bound-cli",
 		CLAUDE_CODE_OAUTH_TOKEN: "login-token-kept",
+		KANBAN_ALLOW_FULL_TEST_SUITE: "1",
 	});
 
 	return {
@@ -317,6 +318,8 @@ describe("简化 RVF 审核席位启动器", () => {
 		for (const call of [codexCall, agyCall, claudeCall]) {
 			expect(call?.cwd).toBe(harness.worktreePath);
 			for (const name of IDENTITY_VARIABLES_REVIEWERS_MUST_NOT_INHERIT) expect(call?.env[name]).toBeUndefined();
+			expect(call?.env.KANBAN_ALLOW_FULL_TEST_SUITE).toBeUndefined();
+			expect(call?.env.KANBAN_RVF_REVIEWER_SESSION).toBe("1");
 			expect(call?.env[KEPT_RUNTIME_CLI_PATH_VARIABLE]).toBe("/opt/kanban/bound-cli");
 			expect(call?.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("login-token-kept");
 		}

@@ -1,6 +1,7 @@
 import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import { AlertTriangle, Check, ClipboardCheck, Eye, Radio } from "lucide-react";
-import { type ReactElement, type ReactNode, useMemo, useState } from "react";
+import { type ReactElement, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import {
@@ -343,6 +344,50 @@ export function PostDeployVerificationUncheckedItemsClosureReasonDialogForm({
 	);
 	const areAllTaskEntriesSelected = selectedTaskEntries.length === taskEntries.length;
 
+	const submissionProgress = useFloatingFormSubmissionProgress();
+	const wasSubmittingRef = useRef(false);
+	useEffect(() => {
+		if (!open) {
+			wasSubmittingRef.current = false;
+			submissionProgress.clear();
+			return;
+		}
+		if (isSubmittingClosure) {
+			if (!wasSubmittingRef.current) {
+				wasSubmittingRef.current = true;
+				submissionProgress.begin({
+					currentStageLabel: isBatchSelection
+						? `正在提交 ${selectedTaskEntries.length} 个任务的结案…`
+						: "正在提交结案并移入 Done…",
+					stages: [{ id: "moving_to_done", label: "提交结案并移入 Done" }],
+					activeStageId: "moving_to_done",
+					detailSummary: selectedTaskEntries.map((entry) => entry.taskTitle).join("、") || null,
+					diagnostics: { taskIds: selectedTaskEntries.map((entry) => entry.taskId) },
+				});
+			}
+			return;
+		}
+		if (wasSubmittingRef.current) {
+			wasSubmittingRef.current = false;
+			if (submissionErrorMessage) {
+				submissionProgress.fail(submissionErrorMessage, {
+					diagnostics: { taskIds: selectedTaskEntries.map((entry) => entry.taskId) },
+				});
+			} else {
+				submissionProgress.clear();
+			}
+		}
+	}, [
+		open,
+		isSubmittingClosure,
+		submissionErrorMessage,
+		isBatchSelection,
+		selectedTaskEntries,
+		submissionProgress.begin,
+		submissionProgress.fail,
+		submissionProgress.clear,
+	]);
+
 	const confirmClosure = (): void => {
 		if (!validation.isReadyToConfirmClosure || isSubmittingClosure) {
 			return;
@@ -360,6 +405,8 @@ export function PostDeployVerificationUncheckedItemsClosureReasonDialogForm({
 		<Dialog
 			onKeyDown={handlePrimaryActionKeyDown}
 			open={open}
+			collapseControlLabel={dialogTitle}
+			submissionProgress={submissionProgress.progress}
 			onOpenChange={(open) => {
 				// 提交进行中忽略关闭，避免半途中断逐个移列。
 				if (!open && !isSubmittingClosure) {

@@ -4,7 +4,7 @@
 
 ## 环境
 
-- 清理会话身份类变量，清单与仓库两份真源对齐，测试逐项校验：`src/terminal/kanban-task-agent-session-work-unit-identity-environment.ts` 的擦除清单（含 `CLINE_KANBAN_*`、`KANBAN_PROJECT_PATH`、`KANBAN_HOOK_*`），以及 `src/core/kanban-cli-invocation-environment-actor-claims.ts` 的 CLI 行动者声明清单（含 `CODEX_TOOL_CALL_ID`、`CURSOR_CONVERSATION_ID`）。另清 `CLAUDECODE`、Claude Code 的会话、子会话与任务列表变量、Codex 沙箱标记、`TMUX`/`TMUX_PANE`、`GIT_DIR` 等仓库定位变量。
+- 清理会话身份类变量，清单与仓库两份真源对齐，测试逐项校验：`src/terminal/kanban-task-agent-session-work-unit-identity-environment.ts` 的擦除清单（含 `CLINE_KANBAN_*`、`KANBAN_PROJECT_PATH`、`KANBAN_HOOK_*`），以及 `src/core/kanban-cli-invocation-environment-actor-claims.ts` 的 CLI 行动者声明清单（含 `CODEX_TOOL_CALL_ID`、`CURSOR_CONVERSATION_ID`）。另清 `CLAUDECODE`、Claude Code 的会话、子会话与任务列表变量、Codex 沙箱标记、`TMUX`/`TMUX_PANE`、`GIT_DIR` 等仓库定位变量，并剥离 `KANBAN_ALLOW_FULL_TEST_SUITE`、强制注入 `KANBAN_RVF_REVIEWER_SESSION=1`（确保宿主机测试护栏拦截审核席误跑全量套件）。
 - 保留 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH`、`KANBAN_RUNTIME_HOST`/`PORT`、`CODEX_HOME` 与各家登录、provider 配置。3b762 一并清掉 CLI 路径后，两席把「找不到 CLI」误报成了缺陷。审核者查 Kanban 时用 `--project-path` 指定项目。
 - 每次调用前后各算一次工作树指纹：HEAD、status、暂存区与工作区相对 HEAD 的完整 diff（`--full-index`，避免共享对象库增长让缩写 OID 变长而误报）、未跟踪文件内容（软链取链接目标）。前后不同就在席位表里标出，它不区分改动来自审核者还是其他进程，也不覆盖 ignored 路径（例如软链到主仓库的 `dist`）和工作树外的写入。
 
@@ -43,4 +43,4 @@
 
 ## 脚本不可用时
 
-按上面的命令手工启动：prompt 和输出文件放工作树外，stdin 接 `/dev/null`，stdout、stderr 分开保存，并自行记录会话 ID、实测模型、耗时和续接次数。汇报里说明本轮没有用脚本，以及原因。
+按上面的命令手工启动：先在子环境中清除上述会话身份变量与 `KANBAN_ALLOW_FULL_TEST_SUITE`，并显式设置 `KANBAN_RVF_REVIEWER_SESSION=1`（确保手工审核席同样受全量重型测试护栏约束）；prompt 和输出文件放工作树外，stdin 接 `/dev/null`，stdout、stderr 分开保存，并自行记录会话 ID、实测模型、耗时和续接次数。汇报里说明本轮没有用脚本，以及原因。

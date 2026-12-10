@@ -124,6 +124,9 @@ export function describeMainSessionContinuation(
 		{ role: "claimed_from_peer_instance" | "copied_from_peer_instance_without_release_evidence" }
 	>,
 ): string | null {
+	if (transfer.mainSessionNativeConversationDivergence) {
+		return "主会话原生对话与本机副本存在分叉（待人工或 Agent 处置）";
+	}
 	return transfer.mainSessionContinuation ? MAIN_SESSION_CONTINUATION_LABEL[transfer.mainSessionContinuation] : null;
 }
 

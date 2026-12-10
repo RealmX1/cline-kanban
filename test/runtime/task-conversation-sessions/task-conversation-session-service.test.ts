@@ -1153,4 +1153,139 @@ describe("Agent 侧会话创建与回报", () => {
 		expect(cursors).toEqual([null, "stale-cursor", null]);
 		expect(f.enqueueReport).toHaveBeenCalledTimes(1);
 	});
+
+	it("核验 Antigravity 的 ANTIGRAVITY_CONVERSATION_ID 调用者身份，并允许热/冷态 Antigravity 主会话复刻", async () => {
+		const f = await fixture();
+		const mainUuid = "4a5195bb-824b-49ab-bd9b-bb67d0429d72";
+		f.state.sessions["host-task"] = summary("host-task", {
+			agentId: "antigravity",
+			startedAt: null,
+			pid: null,
+			liveness: "exited",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: mainUuid,
+				transcriptPath: null,
+				observedAt: 1,
+			},
+		});
+		const antigravityActor = (claimedConversationId: string): KanbanRequestOriginActorEvidence => ({
+			decodedCliActorClaimsRequestHeader: {
+				cliActorClaimsRequestHeaderStatus: "present",
+				claims: {
+					claimedEnvironmentVariableValuesByName: {
+						KANBAN_TASK_ID: "host-task",
+						KANBAN_TASK_CONVERSATION_SESSION_ID: "host-task",
+						ANTIGRAVITY_CONVERSATION_ID: claimedConversationId,
+					},
+					invokingKanbanCliCodeVersion: "test",
+					invokingProcessWorkingDirectory: "/repo",
+				},
+			},
+		});
+
+		const mismatched = await f.service.create(
+			scope,
+			request({ idempotencyKey: "agy-mismatch", contextSource: "creator" }),
+			antigravityActor("99999999-8888-4777-8666-555555555555"),
+		);
+		expect(mismatched).toMatchObject({ ok: false, creation: null, summary: null, error: "调用会话原生身份已变化。" });
+
+		const previewed = await f.service.preview(
+			scope,
+			request({ idempotencyKey: "agy-preview", contextSource: "current_main" }),
+			human,
+		);
+		expect(previewed.ok).toBe(true);
+		expect(previewed.resolvedSettings?.effectiveAgentId.value).toBe("antigravity");
+
+		const created = await f.service.create(
+			scope,
+			request({ idempotencyKey: "agy-creator-fork", contextSource: "creator" }),
+			antigravityActor(mainUuid),
+		);
+		expect(created.ok).toBe(true);
+		expect(f.startSession).toHaveBeenCalledTimes(1);
+		const launchRequest = f.startSession.mock.calls[0]?.[1];
+		expect(launchRequest?.agentId).toBe("antigravity");
+		expect(launchRequest?.taskConversationSessionMetadata?.taskConversationSessionContextSource).toBe(
+			"forked_from_conversation_session",
+		);
+		expect(launchRequest?.taskConversationSessionMetadata?.contextSourceNativeSessionIdentity).toMatchObject({
+			sourceAgentId: "antigravity",
+			nativeSessionId: mainUuid,
+		});
+	});
+
+	it("不可重试的准备失败（如旧版 agy 缺少 session/fork）直接落为 failed，不留在 reserved 重试", async () => {
+		const f = await fixture();
+		const mainUuid = "4a5195bb-824b-49ab-bd9b-bb67d0429d72";
+		f.state.sessions["host-task"] = summary("host-task", {
+			agentId: "antigravity",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: mainUuid,
+				transcriptPath: null,
+				observedAt: 1,
+			},
+		});
+		f.startSession.mockResolvedValueOnce({
+			ok: false,
+			summary: null,
+			error: "当前安装的 Antigravity (agy) 不支持原生 ACP session/fork，无法复刻会话。请升级 agy 或改用全新上下文。",
+			nonRetryableLaunchPreparationFailure: true,
+		});
+
+		const created = await f.service.create(
+			scope,
+			request({ idempotencyKey: "agy-old-cli", contextSource: "current_main" }),
+			human,
+		);
+		expect(created.creation?.status).toBe("failed");
+		expect(created.creation?.notice).toContain("不支持原生 ACP session/fork");
+		expect(f.startSession).toHaveBeenCalledTimes(1);
+
+		f.advance(20_000);
+		await f.service.reconcile(scope);
+		expect(f.startSession).toHaveBeenCalledTimes(1);
+	});
+
+	it("beforeLaunch 门控拦截到来源切换时直接落为 failed，拦截到 Stop 时落为 execution_prohibited", async () => {
+		const f = await fixture();
+		const mainUuid = "4a5195bb-824b-49ab-bd9b-bb67d0429d72";
+		f.state.sessions["host-task"] = summary("host-task", {
+			agentId: "antigravity",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: mainUuid,
+				transcriptPath: null,
+				observedAt: 1,
+			},
+		});
+		f.startSession.mockImplementationOnce(async (_scope, _startRequest, beforeLaunch) => {
+			f.state.sessions["host-task"] = summary("host-task", {
+				agentId: "antigravity",
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: "99999999-8888-4777-8666-555555555555",
+					transcriptPath: null,
+					observedAt: 2,
+				},
+			});
+			try {
+				await beforeLaunch();
+			} catch (error) {
+				return { ok: false, summary: null, error: error instanceof Error ? error.message : String(error) };
+			}
+			return { ok: true, summary: null };
+		});
+
+		const changed = await f.service.create(
+			scope,
+			request({ idempotencyKey: "agy-source-changed-before-launch", contextSource: "current_main" }),
+			human,
+		);
+		expect(changed.creation?.status).toBe("failed");
+		expect(changed.creation?.notice).toContain("上下文来源身份或当前主绑定已变化");
+	});
 });

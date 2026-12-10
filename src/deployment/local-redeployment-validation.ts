@@ -196,6 +196,7 @@ async function runFullRuntimeValidationPreparer(
 				PATH: [...new Set((process.env.PATH ?? "").split(delimiter))].join(delimiter),
 				KANBAN_RUNTIME_RELEASE_LAUNCHER_PATH: undefined,
 				KANBAN_PREVIOUS_RELEASE_WEB_ROOT: undefined,
+				KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID: frozen.request.executionId,
 				KANBAN_LOCAL_DEPLOYMENT_STAGE_ATTEMPT_NUMBER: undefined,
 				KANBAN_COMMAND_EXECUTION_EXIT_CONFIRMATION_FILE: undefined,
 			},

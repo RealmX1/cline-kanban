@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
+import { cpSync, mkdirSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimePostDeployVerificationChecklistItem } from "../../../src/core/api-contract";
 import { getPostDeployVerificationStatePath } from "../../../src/deployment/post-deploy-verification-state";
 import {
@@ -12,6 +13,8 @@ import {
 	verificationExecutionAttemptDirectory,
 } from "../../../src/deployment/verification-execution-attempt-store";
 import { observeVerificationExecutionAttempt } from "../../../src/deployment/verification-execution-recovery";
+import { LockedFileSystem } from "../../../src/fs/locked-file-system";
+import { prepareDarwinProcessOriginalParentGenerationProbe } from "../../../src/task-command-execution/darwin-process-original-parent-generation-probe";
 import {
 	hasSameProcessGeneration,
 	readProcessIdentity,
@@ -28,10 +31,43 @@ import { createTempDir } from "../../utilities/temp-dir";
 import { seedIsolatedVerificationExecutionTask } from "./verification-execution-isolated-runtime-fixture";
 
 const childProcesses = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
+let precompiledProbeSandbox: ReturnType<typeof createTempDir> | null = null;
+let precompiledProbeDirectoryPath: string | null = null;
 let sandbox: ReturnType<typeof createTempDir>;
+beforeAll(async () => {
+	if (process.platform !== "darwin") return;
+	precompiledProbeSandbox = createTempDir("pdv-runtime-restart-probe-cache-");
+	const savedHome = process.env.HOME;
+	const savedUserProfile = process.env.USERPROFILE;
+	process.env.HOME = precompiledProbeSandbox.path;
+	process.env.USERPROFILE = precompiledProbeSandbox.path;
+	try {
+		const fileSystem = await LockedFileSystem.forIsolatedTestDirectory(precompiledProbeSandbox.path);
+		const probePath =
+			(await prepareDarwinProcessOriginalParentGenerationProbe(fileSystem)) ??
+			(await prepareDarwinProcessOriginalParentGenerationProbe(fileSystem));
+		if (!probePath) throw new Error("Darwin 原生探针隔离预编译失败");
+		precompiledProbeDirectoryPath = dirname(dirname(probePath));
+	} finally {
+		if (savedHome === undefined) delete process.env.HOME;
+		else process.env.HOME = savedHome;
+		if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = savedUserProfile;
+	}
+}, 45_000);
+afterAll(() => {
+	precompiledProbeSandbox?.cleanup();
+	precompiledProbeSandbox = null;
+	precompiledProbeDirectoryPath = null;
+});
 beforeEach(() => {
 	sandbox = createTempDir("pdv-runtime-restart-");
 	for (const key of ["HOME", "USERPROFILE", "CODEX_HOME", "CODEX_SQLITE_HOME"]) vi.stubEnv(key, sandbox.path);
+	if (precompiledProbeDirectoryPath) {
+		const targetProbesRoot = join(sandbox.path, ".cline", "kanban", "darwin-owned-process-native-probes");
+		mkdirSync(dirname(targetProbesRoot), { recursive: true });
+		cpSync(precompiledProbeDirectoryPath, targetProbesRoot, { recursive: true });
+	}
 });
 afterEach(async () => {
 	await childProcesses.sigkillEveryStillRunningChildProcessAndWaitForExit();
@@ -115,12 +151,17 @@ const exitDeadline = {
 	softDeadlineMsExpectedOnUncontendedHost: 5000,
 	hardDeadlineMsOnlyExplainedByRealHangOrRegression: 30_000,
 };
-
-function runtimeHostRunSource(fixture: Awaited<ReturnType<typeof seedIsolatedVerificationExecutionTask>>) {
+function runtimeHostRunSource(
+	fixture: Awaited<ReturnType<typeof seedIsolatedVerificationExecutionTask>>,
+	startGatePath?: string,
+) {
 	const moduleUrl = pathToFileURL(join(process.cwd(), "src/trpc/deployment-api.ts")).href;
-	return `import {createDeploymentApi} from ${JSON.stringify(moduleUrl)};
+	return `import {existsSync} from 'node:fs';
+import {setTimeout as delay} from 'node:timers/promises';
+import {createDeploymentApi} from ${JSON.stringify(moduleUrl)};
 console.log('ISOLATED_RUNTIME_MODULES_LOADED');
 const api=createDeploymentApi({loadBoardTasksForWorkspace:async()=>[{taskId:${JSON.stringify(fixture.taskId)},columnId:'validation',taskIncarnationCreatedAtEpochMs:123}],loadTaskAgentResponsePreview:async()=>null});
+${startGatePath ? `while(!existsSync(${JSON.stringify(startGatePath)}))await delay(20);` : ""}
 console.log(JSON.stringify(await api.runPostDeployVerificationItem(${JSON.stringify(fixture.scope)},${JSON.stringify(fixture.request)})));`;
 }
 function headlessRecoverySource() {
@@ -145,7 +186,7 @@ async function waitForIsolatedRuntimeHostModulesLoaded(
 	);
 }
 
-describe("独立监督跨 runtime 进程恢复", { timeout: 120_000 }, () => {
+describe("独立监督跨 runtime 进程恢复", { timeout: 360_000 }, () => {
 	it("原 runtime 退出后继续原执行，新的无浏览器 runtime 严格 passed 且不重派", async (context) => {
 		const invocationsPath = join(sandbox.path, "script-invocations.txt");
 		const releasePath = join(sandbox.path, "script-release.marker");
@@ -231,30 +272,72 @@ describe("独立监督跨 runtime 进程恢复", { timeout: 120_000 }, () => {
 		expect(await readFile(invocationsPath, "utf8")).toBe("once\n");
 	});
 
-	it("两个真实 runtime 竞争只受理一个 attempt、只执行一次脚本", async (context) => {
+	it("两个真实 runtime 同屏障竞争只受理一个 attempt、只执行一次脚本", async (context) => {
 		const invocationsPath = join(sandbox.path, "competing-script-invocations.txt");
+		const startGatePath = join(sandbox.path, "competing-runtime-start.marker");
+		const releasePath = join(sandbox.path, "competing-script-release.marker");
 		const fixture = await seedIsolatedVerificationExecutionTask({
-			timeoutMs: 3000,
-			scriptBody: `require('node:fs').appendFileSync(${JSON.stringify(invocationsPath)},'once\\n');setTimeout(()=>process.exit(0),500)`,
+			timeoutMs: 60_000,
+			scriptBody: `const fs=require('node:fs');fs.appendFileSync(${JSON.stringify(invocationsPath)},'once\\n');const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(releasePath)})){clearInterval(timer);process.exit(0)}},20)`,
 		});
-		const first = spawnIsolatedRuntimeHost(runtimeHostRunSource(fixture));
-		const second = spawnIsolatedRuntimeHost(runtimeHostRunSource(fixture));
-		for (const host of [first, second]) {
-			await waitForIsolatedRuntimeHostModulesLoaded(context, host);
-			await waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline(context, host.child, exitDeadline);
-		}
-		expect(first.child.exitCode, first.output()).toBe(0);
-		expect(second.child.exitCode, second.output()).toBe(0);
-		expect([first.output(), second.output()].filter((output) => output.includes('"ok":true'))).toHaveLength(1);
+		const first = spawnIsolatedRuntimeHost(runtimeHostRunSource(fixture, startGatePath));
+		const second = spawnIsolatedRuntimeHost(runtimeHostRunSource(fixture, startGatePath));
+		await waitForIsolatedRuntimeHostModulesLoaded(context, first);
+		await waitForIsolatedRuntimeHostModulesLoaded(context, second);
+		await writeFile(startGatePath, "start");
+		await vi.waitFor(
+			() => {
+				expect(
+					[first, second].some(
+						(host) => host.output().includes('"ok":false') && host.output().includes("验证项正在运行中"),
+					),
+				).toBe(true);
+			},
+			{ timeout: 30_000 },
+		);
+		const rejected = [first, second].find(
+			(host) => host.output().includes('"ok":false') && host.output().includes("验证项正在运行中"),
+		);
+		const accepted = rejected === first ? second : first;
+		if (!rejected) throw new Error("缺少运行中拒绝响应");
+		await waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline(context, rejected.child, exitDeadline);
+		expect(rejected.child.exitCode, rejected.output()).toBe(0);
+		await vi.waitFor(async () => expect(await readFile(invocationsPath, "utf8")).toBe("once\n"), {
+			timeout: 30_000,
+		});
+		await writeFile(releasePath, "release");
+		await waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline(context, accepted.child, exitDeadline);
+		expect(accepted.child.exitCode, accepted.output()).toBe(0);
+		expect(accepted.output()).toContain('"ok":true');
+		const state = JSON.parse(await readFile(getPostDeployVerificationStatePath(), "utf8"));
+		expect(state.deploymentGroups[0].tasks[0].checklist[0].run.status).toBe("passed");
+		const attempts = await listVerificationExecutionAttempts();
+		expect(attempts).toHaveLength(1);
+		const attempt = attempts[0];
+		if (!attempt) throw new Error("缺少竞争受理的 attempt");
+		await vi.waitFor(
+			async () => {
+				const progress = JSON.parse(
+					await readFile(
+						join(
+							verificationExecutionAttemptDirectory(attempt.verificationExecutionAttemptId),
+							`supervisor-progress-${attempt.verificationExecutionAttemptId}.json`,
+						),
+						"utf8",
+					),
+				);
+				expect(progress.status).toBe("exited");
+			},
+			{ timeout: 30_000 },
+		);
 		expect(await readFile(invocationsPath, "utf8")).toBe("once\n");
-		expect(await listVerificationExecutionAttempts()).toHaveLength(1);
 	});
 	it("监督者硬退出后补查原生标记，终止未登记后代且不把缺少回执冒充成功", async (context) => {
 		const descendantPidPath = join(sandbox.path, "owner-crash-descendant-pid.txt");
 		const descendantWritesPath = join(sandbox.path, "owner-crash-descendant-writes.txt");
 		const descendantSource = `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(descendantPidPath)},String(process.pid));process.on('SIGTERM',()=>{});setInterval(()=>fs.appendFileSync(${JSON.stringify(descendantWritesPath)},'x'),20)`;
 		const fixture = await seedIsolatedVerificationExecutionTask({
-			timeoutMs: 5000,
+			timeoutMs: 15_000,
 			scriptBody: `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendantSource)}],{detached:true,stdio:'ignore'}).unref();setInterval(()=>{},1000)`,
 		});
 		const host = spawnIsolatedRuntimeHost(runtimeHostRunSource(fixture));

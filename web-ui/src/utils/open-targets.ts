@@ -1,10 +1,12 @@
 import cursorIcon from "@/assets/open-targets/cursor.svg";
+import fileManagerIcon from "@/assets/open-targets/file-manager.svg";
 import finderIcon from "@/assets/open-targets/finder.svg";
 import ghosttyIcon from "@/assets/open-targets/ghostty.svg";
 import intellijIdeaIcon from "@/assets/open-targets/intellijidea.svg";
 import iterm2Icon from "@/assets/open-targets/iterm2.svg";
 import terminalIcon from "@/assets/open-targets/terminal.svg";
 import vscodeIcon from "@/assets/open-targets/vscode.svg";
+import vscodeInsidersIcon from "@/assets/open-targets/vscode-insiders.svg";
 import warpIcon from "@/assets/open-targets/warp.svg";
 import windsurfIcon from "@/assets/open-targets/windsurf.svg";
 import xcodeIcon from "@/assets/open-targets/xcode.svg";
@@ -30,6 +32,7 @@ export interface OpenTargetOption {
 	id: OpenTargetId;
 	label: string;
 	iconSrc: string;
+	iconClassName?: string;
 }
 
 const DEFAULT_OPEN_TARGET: OpenTargetOption = {
@@ -43,7 +46,8 @@ const OPEN_TARGET_OPTIONS: readonly OpenTargetOption[] = [
 	{
 		id: "vscode-insiders",
 		label: "VS Code Insiders",
-		iconSrc: vscodeIcon,
+		iconSrc: vscodeInsidersIcon,
+		iconClassName: "text-status-cyan",
 	},
 	{
 		id: "cursor",
@@ -156,6 +160,13 @@ function getOpenTargetLabel(targetId: OpenTargetId, platform: OpenTargetPlatform
 	return option?.label ?? DEFAULT_OPEN_TARGET.label;
 }
 
+function getOpenTargetIconSrc(targetId: OpenTargetId, platform: OpenTargetPlatform, fallbackIconSrc: string): string {
+	if (targetId === "finder" && platform !== "mac") {
+		return fileManagerIcon;
+	}
+	return fallbackIconSrc;
+}
+
 function isOpenTargetSupported(targetId: OpenTargetId, platform: OpenTargetPlatform): boolean {
 	return OPEN_TARGET_IDS_BY_PLATFORM[platform].includes(targetId);
 }
@@ -256,6 +267,7 @@ export function getOpenTargetOptions(platform: OpenTargetPlatform): readonly Ope
 		return {
 			...option,
 			label: getOpenTargetLabel(targetId, platform),
+			iconSrc: getOpenTargetIconSrc(targetId, platform, option.iconSrc),
 		};
 	});
 }
@@ -267,6 +279,7 @@ export function getOpenTargetOption(targetId: OpenTargetId, platform: OpenTarget
 	return {
 		...option,
 		label: getOpenTargetLabel(resolvedTargetId, platform),
+		iconSrc: getOpenTargetIconSrc(resolvedTargetId, platform, option.iconSrc),
 	};
 }
 

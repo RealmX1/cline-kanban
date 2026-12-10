@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DeleteTaskDialog } from "@/components/delete-task-dialog";
 import { TaskCardBody, type TaskCardBodyRenderRole } from "@/components/task-card-body";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type { RuntimeInitiative } from "@/runtime/types";
 import type { BoardCard } from "@/types";
 import { queryTaskCardElementIncludingPortalledActionToolbars } from "../../tests/task-card-action-toolbar-dom-test-queries";
 
@@ -43,6 +44,8 @@ function renderCardBody(props: {
 	card?: BoardCard;
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
+	initiatives?: readonly RuntimeInitiative[];
+	onSetTaskInitiative?: (taskId: string, initiativeId: string | null) => void;
 	onClick?: () => void;
 }): HTMLDivElement {
 	const { card = createCard(), renderRole = FULLY_INTERACTIVE_RENDER_ROLE, ...rest } = props;
@@ -329,5 +332,47 @@ describe("TaskCardBody 的渲染角色", () => {
 		expect(
 			queryTaskCardElementIncludingPortalledActionToolbars(host, '[aria-label="Unpin task from pinboard"]'),
 		).toBeNull();
+	});
+
+	it("无法解析的 Initiative 归属仍可清除，已归档选项带标识", () => {
+		const onSetTaskInitiative = vi.fn();
+		const host = renderCardBody({
+			card: createCard({ taskInitiativeId: "11111111-1111-4111-8111-111111111111" }),
+			initiatives: [],
+			onSetTaskInitiative,
+		});
+		const select = queryTaskCardElementIncludingPortalledActionToolbars<HTMLSelectElement>(
+			host,
+			'[aria-label="Task initiative"]',
+		);
+		expect(select).not.toBeNull();
+		expect(select?.textContent).toContain("Unavailable initiative (current)");
+		act(() => {
+			if (select) {
+				select.value = "";
+				select.dispatchEvent(new Event("change", { bubbles: true }));
+			}
+		});
+		expect(onSetTaskInitiative).toHaveBeenCalledWith("task-1", null);
+
+		const archived = renderCardBody({
+			card: createCard({ taskInitiativeId: "11111111-1111-4111-8111-111111111111" }),
+			initiatives: [
+				{
+					initiativeId: "11111111-1111-4111-8111-111111111111",
+					title: "Alpha",
+					description: null,
+					createdAt: 1,
+					updatedAt: 1,
+					archivedAt: 2,
+				},
+			],
+			onSetTaskInitiative: vi.fn(),
+		});
+		const archivedSelect = queryTaskCardElementIncludingPortalledActionToolbars<HTMLSelectElement>(
+			archived,
+			'[aria-label="Task initiative"]',
+		);
+		expect(archivedSelect?.textContent).toContain("Alpha · Archived");
 	});
 });

@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import type { TRPCClient } from "@trpc/client";
 import type { Command } from "commander";
 import {
@@ -419,6 +420,117 @@ export function registerTaskPeerClaimCommands(task: Command, deps: TaskPeerClaim
 						.createClient(workspaceId)
 						.taskPeerRelease.cancelAsOwningUser.mutate({ claimId: options.claimId });
 					return { ok: response.outcome === "aborted", ...response };
+				}),
+		);
+
+	task
+		.command("claim-import-capsule")
+		.description(
+			"面向源机突然彻底断连的高保真离线冷导入（策略 A）：校验并解包 Task Capsule v1，直接还原原 Stage、工作树、Plan、原生会话绑定与暂存区；强制写入续接保护且绝不自动启动 Agent，后台等待源机重连合龙。",
+		)
+		.requiredOption("--capsule-path <path>", "本地 Task Capsule v1 目录或单文件归档路径。")
+		.option("--expected-manifest-sha256 <sha>", "可选的外层 manifestSha256 校验值。")
+		.option("--claim-id <uuid>", "可选的幂等认领 ID。")
+		.option("--target-project-path <path>", "目标本机项目路径；省略时按当前目录解析。")
+		.option("--no-reconcile", "关闭后台源设备重连合龙监听（默认开启）。")
+		.option("--keep-source-permission-mode", "保留来源卡更宽的权限档位（需同时附授权参数）。", false)
+		.option("--authorization-user-quote <text>", "保留更宽权限档位的用户授权原话。")
+		.option("--authorization-source-reference <text>", "保留更宽权限档位的授权来源引用。")
+		.option("--project-registration-user-quote <text>", "随导入显式登记未登记本地仓库的用户授权原话。")
+		.option("--project-registration-source-reference <text>", "随导入显式登记未登记本地仓库的授权来源引用。")
+		.action(
+			async (options: {
+				capsulePath: string;
+				expectedManifestSha256?: string;
+				claimId?: string;
+				targetProjectPath?: string;
+				reconcile?: boolean;
+				keepSourcePermissionMode?: boolean;
+				authorizationUserQuote?: string;
+				authorizationSourceReference?: string;
+				projectRegistrationUserQuote?: string;
+				projectRegistrationSourceReference?: string;
+			}) =>
+				await deps.run(async () => {
+					const client = deps.createClient(null);
+					const hasPermissionAuth =
+						Boolean(options.authorizationUserQuote?.trim()) &&
+						Boolean(options.authorizationSourceReference?.trim());
+					if (options.keepSourcePermissionMode && !hasPermissionAuth) {
+						throw new Error(
+							"--keep-source-permission-mode 须同时提供 --authorization-user-quote 与 --authorization-source-reference。",
+						);
+					}
+					const hasRegAuth =
+						Boolean(options.projectRegistrationUserQuote?.trim()) &&
+						Boolean(options.projectRegistrationSourceReference?.trim());
+					let targetFields: PeerTaskClaimStartTargetFields;
+					try {
+						targetFields = { targetWorkspaceId: await deps.resolveWorkspace(options.targetProjectPath) };
+					} catch (resolveError) {
+						if (!options.targetProjectPath) throw resolveError;
+						const registration = await client.projects.previewAdd
+							.query({ path: resolveProjectInputPath(options.targetProjectPath, process.cwd()) })
+							.catch(() => null);
+						if (!registration) throw resolveError;
+						if (registration.registeredWorkspaceId) {
+							targetFields = { targetWorkspaceId: registration.registeredWorkspaceId };
+						} else if (hasRegAuth) {
+							targetFields = {
+								targetProjectRegistration: {
+									kind: "register_local_repository",
+									repositoryPath: registration.path,
+									previewFingerprint: registration.previewFingerprint,
+								},
+								targetProjectRegistrationAuthorization: {
+									userQuote: options.projectRegistrationUserQuote as string,
+									sourceReference: options.projectRegistrationSourceReference as string,
+								},
+							};
+						} else {
+							throw new Error(
+								`目标仓库 ${registration.path} 尚未在本机登记；请先显式登记或同时提供 --project-registration-user-quote 与 --project-registration-source-reference。`,
+							);
+						}
+					}
+					const response = await client.peerTaskClaim.importOfflineCapsule.mutate({
+						capsulePath: resolve(options.capsulePath),
+						...(options.expectedManifestSha256 ? { expectedManifestSha256: options.expectedManifestSha256 } : {}),
+						...(options.claimId ? { claimId: options.claimId } : {}),
+						...targetFields,
+						keepSourceAgentPermissionMode: options.keepSourcePermissionMode === true,
+						...(hasPermissionAuth
+							? {
+									agentPermissionModeAuthorization: {
+										userQuote: options.authorizationUserQuote as string,
+										sourceReference: options.authorizationSourceReference as string,
+									},
+								}
+							: {}),
+						enableSourceReconciliation: options.reconcile !== false,
+					});
+					return { ok: true, ...response };
+				}),
+		);
+
+	task
+		.command("claim-sync-tombstones")
+		.description(
+			"将本机已移入 Done 或已永久删除的跨实例认领卡终态批量追补同步给来源实例，消除旧设备上的 Review 幽灵卡。",
+		)
+		.option("--claim-id <uuid>", "只同步指定的认领 ID（可重复传入）。", collect, [])
+		.option("--from-instance <name-or-id>", "只同步发往指定来源实例的记录。")
+		.action(
+			async (options: { claimId: string[]; fromInstance?: string }) =>
+				await deps.run(async () => {
+					const sourcePeerInstanceId = options.fromInstance
+						? await resolvePairedPeerInstanceId(deps, options.fromInstance)
+						: undefined;
+					const response = await deps.createClient(null).peerTaskClaim.syncTerminalStatesToSources.mutate({
+						...(options.claimId.length > 0 ? { claimIds: options.claimId } : {}),
+						...(sourcePeerInstanceId ? { sourcePeerInstanceId } : {}),
+					});
+					return { ok: true, ...response };
 				}),
 		);
 }

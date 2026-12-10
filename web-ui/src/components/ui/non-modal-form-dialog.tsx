@@ -1,10 +1,27 @@
 import { Children, type ComponentProps, isValidElement } from "react";
-import { NonModalFloatingFormWindow } from "@/components/non-modal-floating-form-window";
+import {
+	NonModalFloatingFormWindow,
+	type NonModalFloatingFormWindowProps,
+} from "@/components/non-modal-floating-form-window";
 import { cn } from "@/components/ui/cn";
 import { Dialog, DialogHeader } from "@/components/ui/dialog";
 
+export type NonModalFormDialogProps = ComponentProps<typeof Dialog> &
+	Pick<
+		NonModalFloatingFormWindowProps,
+		"submissionProgress" | "ownershipLabel" | "collapseControlLabel" | "verificationAnchor"
+	>;
+
 /** 填写表单保留既有正文、底栏和展开尺寸，只共用窗口交互。 */
-export function NonModalFormDialog({ children, contentClassName, ...props }: ComponentProps<typeof Dialog>) {
+export function NonModalFormDialog({
+	children,
+	contentClassName,
+	submissionProgress,
+	ownershipLabel,
+	collapseControlLabel,
+	verificationAnchor,
+	...props
+}: NonModalFormDialogProps) {
 	const contents = Children.toArray(children);
 	const header = contents.find(
 		(child) => isValidElement<ComponentProps<typeof DialogHeader>>(child) && child.type === DialogHeader,
@@ -20,6 +37,10 @@ export function NonModalFormDialog({ children, contentClassName, ...props }: Com
 			{...props}
 			title={header.props.title}
 			headerActions={header.props.children}
+			submissionProgress={submissionProgress}
+			ownershipLabel={ownershipLabel}
+			collapseControlLabel={collapseControlLabel}
+			verificationAnchor={verificationAnchor}
 			maximumExpandedViewportHeightRatio={0.85}
 			expandedWidth="90vw"
 			contentClassName={cn(

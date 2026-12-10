@@ -27,6 +27,7 @@ export type StaleAgentTerminalSessionAutomaticResumeIneligibleReason =
 	| "session_rendered_as_conversation_panel"
 	| "agent_session_process_still_live_or_starting"
 	| "agent_session_failed_to_start"
+	| "agent_session_awaiting_main_session_handover_launch"
 	| "agent_conversation_never_established_in_native_store"
 	| "agent_session_exited_with_terminal_mirror_retained_without_kanban_reclamation";
 
@@ -80,6 +81,14 @@ export function decideStaleAgentTerminalSessionAutomaticResumeEligibility({
 	}
 	if (liveness === "failed") {
 		return { kind: "ineligible", reason: "agent_session_failed_to_start" };
+	}
+	// 主会话交接已水合未启动的目标摘要（带 agentId 但尚未首次 spawn）：不得在 200ms 后按旧对话静默 `--continue` 续跑。
+	if (
+		summary.taskConversationSessionMetadata?.taskAutomationSuspendedForMainSessionHandover === true &&
+		summary.startedAt === null &&
+		summary.pid === null
+	) {
+		return { kind: "ineligible", reason: "agent_session_awaiting_main_session_handover_launch" };
 	}
 	// 服务端已核对过「这段对话从未在 agent 的会话存储里建立」：续跑注定被拒，出路在终端面板上由人选。
 	if (

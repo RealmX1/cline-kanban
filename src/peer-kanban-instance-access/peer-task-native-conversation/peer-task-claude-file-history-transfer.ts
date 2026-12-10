@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { z } from "zod";
+import type { PeerTaskPortableArchiveCompressionEncoding } from "../../core/peer-task-claim-protocol-contract";
 import {
 	extractPortableFileSetArchive,
 	listRegularFilesUnderDirectory,
@@ -87,6 +88,8 @@ export async function exportPeerTaskClaudeFileHistoryArchive(input: {
 	sessions: ReadonlyArray<{ nativeSessionId: string; transcriptFilePaths: readonly string[] }>;
 	outputPath: string;
 	maximumBytes: number;
+	archiveFormatVersion?: 1 | 2;
+	compressionEncoding?: PeerTaskPortableArchiveCompressionEncoding;
 }): Promise<{ byteLength: number; nativeSessionIds: string[]; fileCount: number } | null> {
 	const root = claudeFileHistoryRootDirectoryPath();
 	const files: Array<{ relativePath: string; sourcePath: string }> = [];
@@ -122,6 +125,8 @@ export async function exportPeerTaskClaudeFileHistoryArchive(input: {
 		outputPath: input.outputPath,
 		metadata: claudeFileHistoryArchiveMetadataSchema.parse({ schemaVersion: 1, nativeSessionIds: included }),
 		files,
+		archiveFormatVersion: input.archiveFormatVersion,
+		compressionEncoding: input.compressionEncoding,
 	});
 	return { byteLength: written.byteLength, nativeSessionIds: included, fileCount: files.length };
 }
@@ -144,6 +149,7 @@ export async function importPeerTaskClaudeFileHistoryArchive(input: {
 		targetRootDirectoryPath: claudeFileHistoryRootDirectoryPath(),
 		selectRelativePath: (relativePath) => input.allowedNativeSessionIds.has(sessionIdOf(relativePath)),
 		existingFileWithDifferentContent: "skip",
+		maximumTotalExtractedBytes: MAXIMUM_PEER_TASK_CLAUDE_FILE_HISTORY_BYTES,
 	});
 	return {
 		writtenFileCount: extracted.writtenRelativePaths.length,

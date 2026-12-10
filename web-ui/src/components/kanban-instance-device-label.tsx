@@ -2,7 +2,11 @@ import { House, MonitorSmartphone } from "lucide-react";
 import { createContext, type ReactElement, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
 
 import { cn } from "@/components/ui/cn";
-import { readLocalKanbanInstanceIdentity } from "@/runtime/local-kanban-instance-identity-query";
+import {
+	getCachedLocalKanbanInstanceIdentity,
+	readLocalKanbanInstanceIdentity,
+	subscribeLocalKanbanInstanceIdentity,
+} from "@/runtime/local-kanban-instance-identity-query";
 import type { RuntimeProjectSummary } from "@/runtime/types";
 import {
 	buildOwningKanbanInstanceDeviceByWorkspaceIdForTaskLabels,
@@ -70,20 +74,32 @@ function deviceLabelRelevantSignature(projects: readonly RuntimeProjectSummary[]
 }
 
 // 本机的显示名。只在列表里有其他设备的项目时才去读（读身份会在没有身份时生成一份，不为不用跨实例的人做这件事）；
-// 读不到时随 retryKey 变化重读。
+// 同时订阅本机身份缓存更新，用户在管理面板里修改本机显示名后立即刷新徽标，无需整页刷新。
 export function useLocalKanbanInstanceDisplayName(enabled: boolean, retryKey?: unknown): string | null {
-	const [localKanbanInstanceDisplayName, setLocalKanbanInstanceDisplayName] = useState<string | null>(null);
+	const [localKanbanInstanceDisplayName, setLocalKanbanInstanceDisplayName] = useState<string | null>(() =>
+		enabled ? (getCachedLocalKanbanInstanceIdentity()?.displayName ?? null) : null,
+	);
 	useEffect(() => {
-		if (!enabled || localKanbanInstanceDisplayName !== null) return;
-		let isCurrent = true;
-		void readLocalKanbanInstanceIdentity().then((identity) => {
-			if (isCurrent && identity) setLocalKanbanInstanceDisplayName(identity.displayName);
+		if (!enabled) return;
+		const cached = getCachedLocalKanbanInstanceIdentity();
+		if (cached) {
+			setLocalKanbanInstanceDisplayName(cached.displayName);
+		}
+		const unsubscribe = subscribeLocalKanbanInstanceIdentity((identity) => {
+			setLocalKanbanInstanceDisplayName(identity?.displayName ?? null);
 		});
+		let isCurrent = true;
+		if (!cached) {
+			void readLocalKanbanInstanceIdentity().then((identity) => {
+				if (isCurrent && identity) setLocalKanbanInstanceDisplayName(identity.displayName);
+			});
+		}
 		return () => {
 			isCurrent = false;
+			unsubscribe();
 		};
-	}, [enabled, localKanbanInstanceDisplayName, retryKey]);
-	return localKanbanInstanceDisplayName;
+	}, [enabled, retryKey]);
+	return enabled ? localKanbanInstanceDisplayName : null;
 }
 
 export function KanbanInstanceDeviceLabelProvider({

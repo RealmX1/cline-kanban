@@ -26,6 +26,7 @@ import {
 	getThisRuntimeProcessInstanceId,
 	readRuntimeProcessInstanceLiveness,
 } from "../state/runtime-process-instance-heartbeat-registry";
+import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
 import { readOnlyTaskCommandExecutionRecoveryEvidenceObservation } from "./read-only-task-command-execution-recovery-evidence-observation";
 import {
 	assertTaskCommandContinuationNoticeStillEligible,
@@ -455,9 +456,25 @@ export function createTaskCommandExecutionService(deps: TaskCommandExecutionDepe
 					};
 				});
 				try {
-					await (deps.launch ?? launchOwnedCommandSupervisor)(current, async () => {
-						await assertOwnership(current);
-					});
+					if (deps.launch) {
+						await deps.launch(current, async () => {
+							await assertOwnership(current);
+						});
+					} else {
+						const scratchDirectoryPath = await ensureTaskScratchDirectory({
+							workspaceId: current.workspaceId,
+							taskId: current.taskId,
+						}).catch(() => null);
+						await launchOwnedCommandSupervisor(
+							current,
+							async () => {
+								await assertOwnership(current);
+							},
+							scratchDirectoryPath
+								? { environment: { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } }
+								: undefined,
+						);
+					}
 				} catch (error) {
 					await update(record.workspaceId, record.executionId, (value) =>
 						value.launchNonce === current.launchNonce && value.revokedAtEpochMs === null

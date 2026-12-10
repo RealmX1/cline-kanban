@@ -33,6 +33,8 @@ import {
 	useNonModalFloatingFormWindowHost,
 } from "@/components/non-modal-floating-form-window-host-provider";
 import { NotificationCenter } from "@/components/notification-center";
+import { PeerKanbanInstanceManagementDialog } from "@/components/peer-kanban-instance-management/peer-kanban-instance-management-dialog";
+import { TopBarPeerKanbanInstanceStatusControl } from "@/components/peer-kanban-instance-management/top-bar-peer-kanban-instance-status-control";
 import { PeerTaskClaimDialogHostProvider } from "@/components/peer-task-claim/peer-task-claim-dialog-host";
 import { PermanentlyDeletedTaskHistoryDialog } from "@/components/permanently-deleted-task-history-dialog";
 import { PostDeployVerificationController } from "@/components/post-deploy-verification/post-deploy-verification-controller";
@@ -90,6 +92,7 @@ import { useExplorationThreadGraph } from "@/hooks/use-exploration-thread-graph"
 import { useExploratoryFindings } from "@/hooks/use-exploratory-findings";
 import { useGitActions } from "@/hooks/use-git-actions";
 import { useHomeSidebarAgentPanel } from "@/hooks/use-home-sidebar-agent-panel";
+import { useInitiatives } from "@/hooks/use-initiatives";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useLocalPersistentKanbanInstanceId } from "@/hooks/use-local-persistent-kanban-instance-id";
 import { useMobileFocusViewCollapsibleControls } from "@/hooks/use-mobile-focus-view-collapsible-controls";
@@ -97,6 +100,7 @@ import { useNotificationCenter } from "@/hooks/use-notification-center";
 import { useNotificationTaskFocus } from "@/hooks/use-notification-task-focus";
 import { useNotificationTaskFocusRouting } from "@/hooks/use-notification-task-focus-routing";
 import { useOpenWorkspace } from "@/hooks/use-open-workspace";
+import { usePeerKanbanInstanceManagementPanel } from "@/hooks/use-peer-kanban-instance-management-panel";
 import { usePostDeployVerificationControllerInputsForBoardOrSingleProjectScope } from "@/hooks/use-post-deploy-verification-controller-inputs-for-board-or-single-project-scope";
 import { usePostDeployVerificationEntryNavigation } from "@/hooks/use-post-deploy-verification-entry-navigation";
 import { usePostDeployVerificationForBoardOrSingleProjectScope } from "@/hooks/use-post-deploy-verification-for-board-or-single-project-scope";
@@ -127,6 +131,7 @@ import { LayoutCustomizationsProvider } from "@/resize/layout-customizations";
 import { ResizableBottomPane } from "@/resize/resizable-bottom-pane";
 import { useProjectNavigationLayout } from "@/resize/use-project-navigation-layout";
 import { useSidebarVisibilityLayout } from "@/resize/use-sidebar-visibility-layout";
+import { recordTaskOpenedByUserOnRuntime } from "@/runtime/cross-project-recently-active-task-switcher-query";
 import { KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE } from "@/runtime/kanban-runtime-hot-restart-websocket-close";
 import {
 	getTaskAgentNavbarHint,
@@ -135,6 +140,7 @@ import {
 	selectTaskChatMessagesForTask,
 } from "@/runtime/native-agent";
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
+import { purgeTaskConversationHistoryClientCacheForPeerInstance } from "@/runtime/task-conversation-history-client-cache";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type { RuntimeTaskSessionSummary } from "@/runtime/types";
 import { useRuntimeProjectConfig } from "@/runtime/use-runtime-project-config";
@@ -244,6 +250,8 @@ export default function App(): ReactElement {
 	const {
 		currentProjectId,
 		projects,
+		initiatives: streamedInitiatives,
+		hasAuthoritativeInitiativeSnapshot,
 		workspaceState: streamedWorkspaceState,
 		workspaceMetadata,
 		latestTaskChatMessage,
@@ -311,6 +319,29 @@ export default function App(): ReactElement {
 		isCurrentPeerProjectTemporarilyDisconnected && currentProjectId !== null && streamedWorkspaceState !== null;
 	const isCurrentProjectBlockingUnavailable =
 		isCurrentProjectRuntimeUnavailable && !shouldRetainHydratedPeerProjectInPlace;
+	// 跨实例撤权或取消配对时立即清空浏览器 L1 内存中的会话历史缓存，防止残留展示。
+	const previousPairedPeerIdsRef = useRef<Set<string>>(new Set());
+	useEffect(() => {
+		const activePeerIds = new Set<string>();
+		for (const project of projects) {
+			const peerId = project.owningPeerKanbanInstance?.persistentKanbanInstanceId;
+			if (!peerId) continue;
+			if (
+				project.availability.status === "unavailable" &&
+				project.availability.reason === "owning_peer_kanban_instance_access_denied"
+			) {
+				purgeTaskConversationHistoryClientCacheForPeerInstance(peerId);
+			} else {
+				activePeerIds.add(peerId);
+			}
+		}
+		for (const prevPeerId of previousPairedPeerIdsRef.current) {
+			if (!activePeerIds.has(prevPeerId)) {
+				purgeTaskConversationHistoryClientCacheForPeerInstance(prevPeerId);
+			}
+		}
+		previousPairedPeerIdsRef.current = activePeerIds;
+	}, [projects]);
 	// 跨实例统一看板：当前项目在另一个已配对实例上。它的看板由所属实例保存，本页不做整板保存；
 	// 只在本机有意义的功能据此关闭；终端、打开编辑器等按各自所属的项目 ID 判断，不读这个值。
 	const currentProjectBelongsToAnotherKanbanInstance = Boolean(currentProjectSummary?.owningPeerKanbanInstance);
@@ -655,11 +686,6 @@ export default function App(): ReactElement {
 	});
 	cancelVisitedTaskHistoryNavigationRef.current = visitedTaskNavigation.cancelNavigation;
 	const selectedCardTaskId = selectedCard?.card.id ?? null;
-	useRecordTaskOpenedByUserOnRuntime({
-		workspaceId: projectRuntimeWorkspaceId,
-		openedTaskId: selectedCardTaskId,
-		isCurrentProjectBoardSettled,
-	});
 	// Spotlight 全局任务搜索（mod+k 呼出的纯结果列表弹层）。跨项目结果剔除：当前项目（实时 board 流更新鲜）
 	// 与不可用项目（读盘/连接不可靠）。
 	const crossProjectTaskSearchExcludeProjectIds = useMemo(() => {
@@ -724,6 +750,7 @@ export default function App(): ReactElement {
 		openTaskInProjectInPlace: handleOpenTaskInProject,
 	});
 	const dailyWorkProgressStatistics = useDailyWorkProgressStatistics();
+	const peerKanbanInstanceManagement = usePeerKanbanInstanceManagementPanel(projects);
 	useNotificationTaskFocus({ openTaskInProjectInPlace: handleOpenTaskInProject });
 
 	useEffect(() => {
@@ -930,6 +957,24 @@ export default function App(): ReactElement {
 		onTaskCardsCreatedInOtherProject: handleTaskCardsCreatedInOtherProject,
 		openTaskInOtherProjectAfterStart: handleOpenTaskAgentStartupDetail,
 	});
+
+	useRecordTaskOpenedByUserOnRuntime({
+		workspaceId: projectRuntimeWorkspaceId,
+		openedTaskId: selectedCardTaskId,
+		isCurrentProjectBoardSettled,
+	});
+	useEffect(
+		() =>
+			floatingFormWindowHost?.subscribeToRevealedTaskEditors((ownership) => {
+				if (!ownership.workspaceId || !ownership.taskId) return;
+				void recordTaskOpenedByUserOnRuntime(
+					ownership.workspaceId,
+					ownership.taskId,
+					ownership.taskIncarnationCreatedAtEpochMs,
+				).catch(() => undefined);
+			}),
+		[floatingFormWindowHost],
+	);
 
 	const [postDeployVerificationFollowUpTaskCreationDraftSeed, setPostDeployVerificationFollowUpTaskCreationDraftSeed] =
 		useState<PostDeployVerificationFollowUpTaskCreationDraftSeed | null>(null);
@@ -1348,6 +1393,11 @@ export default function App(): ReactElement {
 			onOpenTaskInProject: handleOpenTaskInProject,
 		});
 
+	const initiativeModel = useInitiatives({
+		projects,
+		initiativeSnapshot: streamedInitiatives,
+		initiativeSnapshotIsAuthoritative: hasAuthoritativeInitiativeSnapshot,
+	});
 	const {
 		handleStartTask,
 		handleStartAllBacklogTasks,
@@ -1379,6 +1429,7 @@ export default function App(): ReactElement {
 		handleCancelTaskPinboardPinReason,
 		handleConfirmTaskPinboardPinReason,
 		handleUnpinTaskFromTaskPinboard,
+		handleSetTaskInitiative,
 		handleSetTaskShelvingState,
 		taskPinboardPinReasonRequest,
 		handleAddReviewComments,
@@ -1483,6 +1534,8 @@ export default function App(): ReactElement {
 		onEditTask: handleOpenEditTask,
 		onRequestPinToTaskPinboard: handleRequestPinTaskToTaskPinboard,
 		onUnpinFromTaskPinboard: handleUnpinTaskFromTaskPinboard,
+		initiatives: initiativeModel.initiatives,
+		onSetTaskInitiative: handleSetTaskInitiative,
 		onSetTaskShelvingState: handleSetTaskShelvingState,
 		moveToTrashLoadingById,
 		moveToReviewLoadingById,
@@ -1707,6 +1760,9 @@ export default function App(): ReactElement {
 		[handleNavigateToProjectBoard, setSelectedBoardOrSingleProjectScope],
 	);
 	const otherProjectTaskCardActionHandlers = useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher({
+		projects,
+		initiativeSnapshot: streamedInitiatives,
+		initiativeSnapshotIsAuthoritative: hasAuthoritativeInitiativeSnapshot,
 		onRequestEditBacklogTaskCardInOtherProject: handleOpenEditTaskCardInOtherProject,
 		onOpenTaskInProject: handleOpenTaskInProject,
 		onNavigateToProjectBoard: navigateToProjectBoardForVerification,
@@ -1814,6 +1870,11 @@ export default function App(): ReactElement {
 			onEditTask: isCurrentPeerProjectWriteDisabled ? undefined : handleOpenEditTask,
 			onRequestPinToTaskPinboard: isCurrentPeerProjectWriteDisabled ? undefined : handleRequestPinTaskToTaskPinboard,
 			onUnpinFromTaskPinboard: isCurrentPeerProjectWriteDisabled ? undefined : handleUnpinTaskFromTaskPinboard,
+			initiatives: initiativeModel.initiatives,
+			onSetTaskInitiative:
+				currentProjectBelongsToAnotherKanbanInstance || isCurrentPeerProjectWriteDisabled
+					? undefined
+					: handleSetTaskInitiative,
 			onSetTaskShelvingState: isCurrentPeerProjectWriteDisabled ? undefined : handleSetTaskShelvingState,
 			onCancelAutomaticTaskAction: isCurrentPeerProjectWriteDisabled ? undefined : handleCancelAutomaticTaskAction,
 			moveToTrashLoadingById,
@@ -2164,6 +2225,12 @@ export default function App(): ReactElement {
 							}
 							postDeployVerificationPendingCount={postDeployVerificationPendingCount}
 							onOpenPostDeployVerification={handleOpenPostDeployVerification}
+							peerInstanceStatusControl={
+								<TopBarPeerKanbanInstanceStatusControl
+									controller={peerKanbanInstanceManagement}
+									isMobile={isMobile}
+								/>
+							}
 							bugReportTriggerButton={
 								<BugReportTriggerButton
 									projects={projects}
@@ -2191,8 +2258,13 @@ export default function App(): ReactElement {
 						>
 							<div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
 								<span>
-									与「{currentUnavailableProject.owningPeerKanbanInstance.displayName}
-									」的连接暂时中断，已保留当前画面（暂不可写入），正在自动重连…
+									{currentUnavailableProject.owningPeerKanbanInstance.reachabilityFailureReasonCode ===
+									"local_tunnel_port_not_listening"
+										? `访问「${currentUnavailableProject.owningPeerKanbanInstance.displayName}」的本机转发端口未监听（本地隧道未启动），已保留当前画面（暂不可写入），正在自动重连…`
+										: currentUnavailableProject.owningPeerKanbanInstance.reachabilityFailureReasonCode ===
+												"tunnel_upstream_unreachable"
+											? `访问「${currentUnavailableProject.owningPeerKanbanInstance.displayName}」的本机隧道已监听，但远端所属实例不可达，已保留当前画面（暂不可写入），正在自动重连…`
+											: `与「${currentUnavailableProject.owningPeerKanbanInstance.displayName}」的连接暂时中断，已保留当前画面（暂不可写入），正在自动重连…`}
 								</span>
 								{currentUnavailableProject.owningPeerKanbanInstance.lastSuccessfulReadAtEpochMs ? (
 									<span className="text-text-secondary">
@@ -2203,9 +2275,28 @@ export default function App(): ReactElement {
 									</span>
 								) : null}
 							</div>
-							<Button size="sm" variant="default" onClick={recheckProjectAvailability}>
-								立即重试
-							</Button>
+							<div className="flex shrink-0 items-center gap-1.5">
+								<Button
+									size="sm"
+									variant="default"
+									data-testid="peer-temporary-disconnect-open-management-button"
+									onClick={() => {
+										const peerId =
+											currentUnavailableProject.owningPeerKanbanInstance?.persistentKanbanInstanceId;
+										if (peerId) {
+											peerKanbanInstanceManagement.openPeerDetails(peerId, {
+												expandEndpoints: true,
+												highlightReason: "disconnected",
+											});
+										}
+									}}
+								>
+									管理连接与端点
+								</Button>
+								<Button size="sm" variant="default" onClick={recheckProjectAvailability}>
+									立即重试
+								</Button>
+							</div>
 						</div>
 					) : null}
 					<div className="relative flex flex-1 min-h-0 min-w-0 overflow-hidden">
@@ -2266,7 +2357,14 @@ export default function App(): ReactElement {
 							) : isCurrentProjectBlockingUnavailable && currentUnavailableProject ? (
 								<UnavailableProjectRuntimeState
 									project={currentUnavailableProject}
+									initialTaskId={
+										selectedTaskId ??
+										(typeof window !== "undefined"
+											? new URLSearchParams(window.location.search).get("task")
+											: null)
+									}
 									onRecheck={recheckProjectAvailability}
+									onOpenPeerKanbanInstanceManagement={peerKanbanInstanceManagement.openPeerDetails}
 								/>
 							) : (
 								<div className="flex flex-1 flex-col min-h-0 min-w-0">
@@ -2396,6 +2494,7 @@ export default function App(): ReactElement {
 									owningPeerKanbanInstance={currentProjectSummary?.owningPeerKanbanInstance ?? null}
 									isPeerInstanceTemporarilyDisconnected={isCurrentPeerProjectTemporarilyDisconnected}
 									onForceRecheckPeerConnection={recheckProjectAvailability}
+									onOpenPeerKanbanInstanceManagement={peerKanbanInstanceManagement.openPeerDetails}
 									isTaskChangesSidebarOpen={isTaskChangesSidebarOpen}
 									onCreateTaskConversationSession={async (input) =>
 										await createTaskConversationSession({
@@ -2422,6 +2521,8 @@ export default function App(): ReactElement {
 									onCancelAutomaticTaskAction={handleCancelAutomaticTaskAction}
 									onRequestPinToTaskPinboard={handleRequestPinTaskToTaskPinboard}
 									onUnpinFromTaskPinboard={handleUnpinTaskFromTaskPinboard}
+									initiatives={initiativeModel.initiatives}
+									onSetTaskInitiative={handleSetTaskInitiative}
 									onSetTaskShelvingState={handleSetTaskShelvingState}
 									onAddReviewComments={(taskId: string, text: string) => {
 										void handleAddReviewComments(taskId, text);
@@ -2482,7 +2583,9 @@ export default function App(): ReactElement {
 						refreshRuntimeProjectConfig();
 						refreshSettingsRuntimeProjectConfig();
 					}}
+					onOpenPeerKanbanInstanceManagement={() => peerKanbanInstanceManagement.openManagementDialog()}
 				/>
+				<PeerKanbanInstanceManagementDialog controller={peerKanbanInstanceManagement} />
 				<DebugDialog
 					open={isDebugDialogOpen}
 					onOpenChange={handleDebugDialogOpenChange}

@@ -41,12 +41,13 @@ for (const width of [375, 390, 768]) {
 		await expect(card).toBeVisible();
 		for (const selector of [
 			"[data-agent-badge]",
-			"[data-agent-response-generation-stopped-pill]",
+			"[data-task-created-at-pill]",
 			"[data-last-conversation-progress-pill]",
 			"[data-task-directory]",
 			"[data-task-pinboard-pinned-marker]",
 		])
 			await expect(card.locator(selector)).toBeVisible();
+		await expect(card.locator("[data-agent-response-generation-stopped-pill]")).toHaveCount(0);
 		await expect(card).not.toHaveAttribute("data-task-id");
 		await expect(card).not.toHaveAttribute("data-verification-anchor");
 		const measurements = await page.evaluate(() => {

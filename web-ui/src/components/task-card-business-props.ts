@@ -57,6 +57,8 @@ export interface TaskCardActionHandlerBundle {
 	onEditTask?: (card: BoardCard) => void;
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
+	initiatives?: TaskCardBusinessProps["initiatives"];
+	onSetTaskInitiative?: TaskCardBusinessProps["onSetTaskInitiative"];
 	onSetTaskShelvingState?: (taskId: string, isShelved: boolean) => void;
 	resolveTaskWorkspaceAbsoluteDirectoryPath?: TaskCardBusinessProps["resolveTaskWorkspaceAbsoluteDirectoryPath"];
 	moveToTrashLoadingById?: Record<string, boolean>;
@@ -135,6 +137,8 @@ export function buildTaskCardBusinessProps({
 		onOpenTaskEditor: isBacklog && !isWithheldByPeerTransfer ? handlers.onEditTask : undefined,
 		onRequestPinToTaskPinboard: isWithheldByPeerTransfer ? undefined : handlers.onRequestPinToTaskPinboard,
 		onUnpinFromTaskPinboard: isWithheldByPeerTransfer ? undefined : handlers.onUnpinFromTaskPinboard,
+		initiatives: handlers.initiatives,
+		onSetTaskInitiative: isWithheldByPeerTransfer ? undefined : handlers.onSetTaskInitiative,
 		onSetTaskShelvingState: isWithheldByPeerTransfer ? undefined : handlers.onSetTaskShelvingState,
 		isMoveToTrashLoading: isArchivableIntoDone ? (handlers.moveToTrashLoadingById?.[card.id] ?? false) : false,
 		isMoveToValidationLoading: isReview ? (handlers.moveToValidationLoadingById?.[card.id] ?? false) : false,

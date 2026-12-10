@@ -24,6 +24,7 @@ import {
 	loadPersistedWorkspaceStateById,
 	removeWorkspaceIndexEntry,
 } from "../state/workspace-state";
+import { removeWorkspaceTaskScratchDirectory } from "../workspace/task-scratch-directory";
 import { deleteTaskWorktree, getTaskWorkspacePathInfo } from "../workspace/task-worktree";
 import type { ActiveRuntimeSessionShutdownResult } from "./active-runtime-session-shutdown";
 import { persistSafelyStoppedRuntimeSessionsByWorkspaceId } from "./safely-stopped-runtime-session-persistence";
@@ -619,6 +620,12 @@ export function createConfirmedProjectPermanentDeletionService(
 					message: `Project index was deleted, but the staged workspace state directory was retained. ${message}`,
 					path: stagedState.stagingWorkspaceStateDirectoryPath,
 				});
+			}
+
+			try {
+				await removeWorkspaceTaskScratchDirectory(input.projectId);
+			} catch {
+				// 收尾清理，best-effort。
 			}
 
 			try {

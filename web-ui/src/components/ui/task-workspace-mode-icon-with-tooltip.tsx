@@ -1,4 +1,4 @@
-import { GitBranch, Home } from "lucide-react";
+import { FolderOpen, GitBranch } from "lucide-react";
 import { Tooltip } from "@/components/ui/tooltip";
 import type { RuntimeTaskWorktreeMode } from "@/runtime/types";
 
@@ -6,7 +6,7 @@ import type { RuntimeTaskWorktreeMode } from "@/runtime/types";
 export function TaskWorkspaceModeIconWithTooltip({ worktreeMode }: { worktreeMode?: RuntimeTaskWorktreeMode | null }) {
 	const isInplace = worktreeMode === "inplace";
 	const label = isInplace ? "inplace" : "worktree";
-	const Icon = isInplace ? Home : GitBranch;
+	const Icon = isInplace ? FolderOpen : GitBranch;
 	return (
 		<Tooltip side="bottom" content={label} delayDuration={0}>
 			<span

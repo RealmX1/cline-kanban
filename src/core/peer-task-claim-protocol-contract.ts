@@ -4,7 +4,10 @@ import {
 	peerInstanceTaskIncarnationReferenceSchema,
 	peerTaskClaimIdSchema,
 	peerTaskReleaseBusyStrategySchema,
+	taskPeerClaimedTaskTerminalKindSchema,
+	taskReleasingToPeerInstanceClaimedTaskTerminalStateSchema,
 } from "./peer-task-claim-contract";
+import { taskClosureOutcomeSchema } from "./task-closure-contract";
 
 // 跨实例认领的对端协议（A 侧 `taskPeerRelease.*`）：只由来访实例 B 的 runtime 认领作业直接调用
 //（作用域 peer_runtime_direct，聚合方永不转发）。全部输入都带 claimId，B 在第一次发送之前就把它落盘，
@@ -15,6 +18,12 @@ const sha256Schema = z.string().regex(/^[0-9a-f]{64}$/u);
 
 export const MAXIMUM_PEER_TASK_RELEASE_BATCH_SIZE = 200;
 export const MAXIMUM_PEER_TASK_RELEASE_MATERIAL_BLOB_CHUNK_BYTES = 2 * 1024 * 1024;
+export const PEER_TASK_RELEASE_BINARY_MATERIAL_STREAM_PATH_PREFIX = "/api/peer-task-release/material/";
+
+export const peerTaskPortableArchiveCompressionEncodingSchema = z.enum(["identity", "gzip", "zstd"]);
+export type PeerTaskPortableArchiveCompressionEncoding = z.infer<
+	typeof peerTaskPortableArchiveCompressionEncodingSchema
+>;
 
 // ── 预检 ─────────────────────────────────────────────────────────────────────
 
@@ -82,10 +91,12 @@ export const peerTaskReleasePreviewRequestSchema = z
 	.strict();
 export type PeerTaskReleasePreviewRequest = z.infer<typeof peerTaskReleasePreviewRequestSchema>;
 
-// 迁出方式：带工作树的完整迁移，或没有工作树的卡只迁卡片（从未启动、也没有会话的卡；到认领方再建工作树）。
-// 新增于协议之后的取值：认领方只在所属实例的预检声明支持时才在请求里带 card_only（请求是 strict 的，旧版所属实例
-// 不认识这个字段）；不带时所属实例按 git_worktree 处理，没有工作树的卡照旧报阻塞项。
-export const peerTaskReleaseTransferModeSchema = z.enum(["git_worktree", "card_only"]);
+// 迁出方式：
+// - git_worktree：带工作树的完整迁移
+// - card_only：没有工作树的活跃卡只迁卡片（从未启动、也没有会话的卡；到认领方再建工作树）
+// - done_read_only_archive：已结案（Done）卡极轻只读归档，不建工作树也不校验 baseRef
+// 新增取值均须先由所属实例预检声明支持后才在请求里携带（请求是 strict 的，旧版所属实例不认识）。
+export const peerTaskReleaseTransferModeSchema = z.enum(["git_worktree", "card_only", "done_read_only_archive"]);
 export type PeerTaskReleaseTransferMode = z.infer<typeof peerTaskReleaseTransferModeSchema>;
 
 export const peerTaskReleasePreviewTaskSchema = z.object({
@@ -124,6 +135,18 @@ export const peerTaskReleasePreviewResponseSchema = z.object({
 	cardOnlyTransferSupported: z.boolean().optional(),
 	// 所属实例支持按批共享 bundle（旧版不带）：认领方据此决定请求条目里能不能带 batchId。
 	batchedReleaseSupported: z.boolean().optional(),
+	// 所属实例支持通过二进制 HTTP Range 流读取材料（旧版不带；不带时回退 readMaterialBlob）。
+	binaryMaterialStreamSupported: z.boolean().optional(),
+	// 所属实例支持 v2 单遍压缩文件集归档与同原生 UUID 自然键去重（旧版不带）。
+	compressedPortableArchiveSupported: z.boolean().optional(),
+	// 所属实例支持随迁 Claude ~/.claude/plans/ 与 Canonical Plan Store 快照（旧版不带）。
+	claudePlansSideStoreSupported: z.boolean().optional(),
+	// 所属实例支持已结案 Done 卡极轻只读归档迁移（旧版不带）。
+	doneReadOnlyArchiveTransferSupported: z.boolean().optional(),
+	// 所属实例支持离线冷导入（Task Capsule v1）后的重连合龙（reconcileOfflineCapsuleTakeover，旧版不带）。
+	offlineCapsuleReconciliationSupported: z.boolean().optional(),
+	// 所属实例支持接收认领方终态（Done / 永久删除）同步回写旧卡墓碑（syncClaimedTaskTerminalState，旧版不带）。
+	terminalStateSyncSupported: z.boolean().optional(),
 	// 来源上的 agent CLI 版本（读不到为 null；旧版本不带）。
 	sourceNativeAgentCliVersions: z.object({ codex: z.string().nullable() }).optional(),
 });
@@ -161,6 +184,8 @@ export const peerTaskReleaseMaterialBlobSchema = z.object({
 	kind: peerTaskReleaseMaterialBlobKindSchema,
 	// 同一 kind 下的区分（例如会话 ID）。
 	label: z.string().max(200).optional(),
+	// 多条看板会话指向同一 (agentId, nativeSessionId) 原生对话时，单一归档 blob 服务的全部会话 ID（仅在认领方声明支持时携带）。
+	sharedLabels: z.array(z.string().max(200)).min(2).max(200).optional(),
 });
 export type PeerTaskReleaseMaterialBlob = z.infer<typeof peerTaskReleaseMaterialBlobSchema>;
 
@@ -226,6 +251,14 @@ export const peerTaskReleaseRequestItemSchema = z
 		// 同一批认领（一次发起的多张卡）：所属实例冻结时为整批打一个共享的 bundle，共享历史只传一次。
 		// 只在所属实例预检声明 batchedReleaseSupported 时才带（请求是 strict 的）。
 		batchId: z.string().uuid().optional(),
+		// 认领方接受的 v2 可移植文件集压缩编码列表；只在所属实例预检声明 compressedPortableArchiveSupported 时才带。
+		acceptedPortableArchiveEncodings: z
+			.array(peerTaskPortableArchiveCompressionEncodingSchema)
+			.min(1)
+			.max(4)
+			.optional(),
+		// 认领方支持按 (agentId, nativeSessionId) 共享单份原生会话归档；只在所属实例预检声明 compressedPortableArchiveSupported 时才带。
+		sharedNativeConversationArchiveSupported: z.boolean().optional(),
 	})
 	.strict();
 export type PeerTaskReleaseRequestItem = z.infer<typeof peerTaskReleaseRequestItemSchema>;
@@ -311,3 +344,69 @@ export const peerTaskReleaseCancelResponseSchema = z.object({
 	status: peerTaskReleaseStatusSchema,
 });
 export type PeerTaskReleaseCancelResponse = z.infer<typeof peerTaskReleaseCancelResponseSchema>;
+
+// ── 离线冷导入（Task Capsule v1）重连合龙（D1 推荐方案）────────────────────────────────────
+// 源设备失联期间 B 通过离线胶囊导入后，待 A 重新上线时 B 调用此接口核验：
+// 若 A 自胶囊捕获以来卡片/工作树/附属存储均未改动，A 原子写入 released 墓碑并围栏旧卡；
+// 若 A 已改动或已被他端认领，A 不动旧卡并返回 diverged，由 B 显式标出分叉。
+export const peerTaskReleaseReconcileOfflineCapsuleTakeoverRequestSchema = z
+	.object({
+		claimId: peerTaskClaimIdSchema,
+		capsuleId: z.string().uuid(),
+		sourceTask: peerInstanceTaskIncarnationReferenceSchema,
+		claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema,
+		expectedSourceBoardColumnId: runtimeBoardColumnIdSchema,
+		expectedSourceCardUpdatedAtEpochMs: z.number().int().nonnegative(),
+		expectedSourceGitTrees: z
+			.object({
+				headCommit: gitObjectIdSchema,
+				indexTree: gitObjectIdSchema,
+				worktreeTree: gitObjectIdSchema,
+			})
+			.strict()
+			.nullable(),
+		expectedSourceSideStoreFingerprints: z.record(z.string(), sha256Schema).optional(),
+	})
+	.strict();
+export type PeerTaskReleaseReconcileOfflineCapsuleTakeoverRequest = z.infer<
+	typeof peerTaskReleaseReconcileOfflineCapsuleTakeoverRequestSchema
+>;
+
+export const peerTaskReleaseReconcileOfflineCapsuleTakeoverResponseSchema = z.object({
+	outcome: z.enum(["released", "diverged", "not_found", "rejected"]),
+	divergenceReason: z.string().nullable(),
+	message: z.string().nullable(),
+	status: peerTaskReleaseStatusSchema.nullable(),
+});
+export type PeerTaskReleaseReconcileOfflineCapsuleTakeoverResponse = z.infer<
+	typeof peerTaskReleaseReconcileOfflineCapsuleTakeoverResponseSchema
+>;
+
+// ── B→A 墓碑终态同步（D3 推荐方案）──────────────────────────────────────────────────────
+// B 上的已认领卡移入 Done 或永久删除后，通知 A 将对应的 released 墓碑卡写入 claimedTaskTerminalState
+// 并把底层列移入 trash（消除 Review 幽灵卡），同时严守 I4 保留 A 上原工作树与 refs 直到人工永久删除。
+export const peerTaskReleaseSyncClaimedTaskTerminalStateRequestSchema = z
+	.object({
+		claimId: peerTaskClaimIdSchema,
+		sourceTask: peerInstanceTaskIncarnationReferenceSchema,
+		claimedTaskOnPeerInstance: peerInstanceTaskIncarnationReferenceSchema,
+		terminalKind: taskPeerClaimedTaskTerminalKindSchema,
+		observedAtEpochMs: z.number().int().nonnegative(),
+		closureOutcome: taskClosureOutcomeSchema.nullable().optional(),
+		closureReason: z.string().nullable().optional(),
+		closedAtEpochMs: z.number().int().nonnegative().nullable().optional(),
+	})
+	.strict();
+export type PeerTaskReleaseSyncClaimedTaskTerminalStateRequest = z.infer<
+	typeof peerTaskReleaseSyncClaimedTaskTerminalStateRequestSchema
+>;
+
+export const peerTaskReleaseSyncClaimedTaskTerminalStateResponseSchema = z.object({
+	outcome: z.enum(["synced", "already_synced", "not_found", "rejected"]),
+	message: z.string().nullable(),
+	movedSourceTombstoneToDone: z.boolean(),
+	claimedTaskTerminalState: taskReleasingToPeerInstanceClaimedTaskTerminalStateSchema.nullable(),
+});
+export type PeerTaskReleaseSyncClaimedTaskTerminalStateResponse = z.infer<
+	typeof peerTaskReleaseSyncClaimedTaskTerminalStateResponseSchema
+>;

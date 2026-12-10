@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { TaskCardBody } from "@/components/task-card-body";
 import { buildTaskCardBusinessProps } from "@/components/task-card-business-props";
+import { selectPreferredTaskConversationSessionActivityObservations } from "@/components/task-conversation-session-activity-description";
 import { Spinner } from "@/components/ui/spinner";
 import { useDocumentVisibility } from "@/hooks/use-document-visibility";
 import { useQualifiedTaskCardSnapshotForRelatedPreview } from "@/hooks/use-qualified-task-card-snapshot-for-related-preview";
@@ -48,6 +49,7 @@ export function RelatedTaskPreviewFullTaskCard({
 			broadcastEntry?.turnOwner,
 			broadcastEntry?.liveness,
 			broadcastEntry?.userTurnKind,
+			broadcastEntry?.taskConversationSessionActivityObservations,
 			completedCommandCount,
 		]),
 	);
@@ -160,6 +162,11 @@ export function RelatedTaskPreviewFullTaskCard({
 								snapshot.taskSessionSummaryLiveInRuntimeProcessMemory ??
 								snapshot.taskSessionSummaryPersistedInWorkspaceSessionsFile ??
 								undefined,
+							taskConversationSessionActivityObservations:
+								selectPreferredTaskConversationSessionActivityObservations(
+									snapshot.taskConversationSessionActivityObservations,
+									broadcastEntry?.taskConversationSessionActivityObservations,
+								),
 							handlers:
 								host?.otherProjectTaskCardActionHandlers?.buildTaskCardActionHandlerBundleForOtherProjectTaskCard(
 									{

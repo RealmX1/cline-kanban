@@ -148,6 +148,35 @@ describe("decideStaleAgentTerminalSessionAutomaticResumeEligibility", () => {
 		).toEqual({ kind: "ineligible", reason: "agent_session_failed_to_start" });
 	});
 
+	it("主会话交接尚未首次启动的目标摘要（已水合 agentId 但 startedAt/pid 均为 null）→ 不触发静默自动续跑", () => {
+		expect(
+			decideStaleAgentTerminalSessionAutomaticResumeEligibility({
+				summary: buildExitedUserTurnSummary({
+					state: "idle",
+					turnOwner: null,
+					liveness: "none",
+					userTurnKind: null,
+					agentId: "antigravity",
+					pid: null,
+					startedAt: null,
+					runtimeSessionIncarnationId: undefined,
+					taskConversationSessionMetadata: {
+						workspaceTaskId: "task-a",
+						taskConversationSessionRole: "main",
+						taskConversationSessionRoleAtCreation: "task_collaborator",
+						taskConversationSessionContextSource: "started_from_scratch",
+						taskAutomationSuspendedForMainSessionHandover: true,
+						parentTaskConversationSessionId: null,
+						mainSessionOriginTurnNumber: null,
+						mainSessionOriginUserMessagePreview: null,
+						latestUserMessagePreview: "读取交接材料并汇报现状",
+					},
+				}),
+				latestRestoreSnapshotTrustedAsEvidenceOfServerTerminalMirrorLoss: true,
+			}),
+		).toEqual({ kind: "ineligible", reason: "agent_session_awaiting_main_session_handover_launch" });
+	});
+
 	it("进程还活着（pid 非空）或正在启动 → 不续", () => {
 		expect(
 			decideStaleAgentTerminalSessionAutomaticResumeEligibility({

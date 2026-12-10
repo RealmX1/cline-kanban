@@ -63,7 +63,9 @@ import {
 import { readCodexDraftStashOperationStatus } from "../terminal/codex-draft-stash-operation";
 import { exitCodexNativeConversationPlanMode } from "../terminal/codex-native-conversation-plan-mode-exit";
 import { readCreationAgentDefaultModel } from "../terminal/creation-agent-default-model";
+import { NonRetryableAgentSessionLaunchPreparationError } from "../terminal/non-retryable-agent-session-launch-preparation-error";
 import { PtyAgentProcessConfirmedNotSpawnedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
+import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
 // Coordinates the runtime-side TRPC handlers used by the browser.
 // This is the main backend entrypoint for sessions, settings, git, and
 // workspace actions, but detailed Cline, terminal, and config behavior
@@ -90,7 +92,11 @@ import {
 	probePersistedAgentTranscriptModelIdentityForAgentNativeConversationSession,
 	supportsPersistedAgentTranscriptLastConversationModelProbe,
 } from "../agent-session-history/persisted-agent-transcript-last-conversation-model-probe";
-import { loadTaskConversationHistoryPage } from "../agent-session-history/task-conversation-history-page";
+import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
+import {
+	loadTaskConversationHistoryMessageBodies,
+	loadTaskConversationHistoryPage,
+} from "../agent-session-history/task-conversation-history-page";
 import type { RuntimeConfigState } from "../config/runtime-config";
 import { updateGlobalRuntimeConfig, updateRuntimeConfig } from "../config/runtime-config";
 import {
@@ -166,12 +172,15 @@ import { buildRuntimeQueuedTaskPromptDeliveryProjection } from "../core/queued-t
 import {
 	hasAgentSessionSummaryPriorConversationEvidence,
 	type InactivityReclaimedTaskSessionProgrammaticWakeOutcome,
+	isNeverStartedPlaceholderWithoutRuntimeIdentity,
 	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	isSessionInActiveTurn,
 	isTaskConversationSessionWithoutTaskLifecycleAuthority,
 	isTaskMainSessionHandoverSuspendingAutomaticActions,
+	isUnownedNeverStartedTerminalPlaceholderSummary,
 	type ProgrammaticMessageDeliveryWakeSessionEligibilityMode,
 	resolveInactivityReclaimedAgentSessionWakeEligibility,
+	resolvePreferredTaskSessionSummary,
 	resolveSessionFacets,
 	resolveTaskConversationSessionMainContextForkSelection,
 } from "../core/session-activity";
@@ -1001,10 +1010,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				),
 				(state) => {
 					const card = findWorkspaceBoardCard(state.board, input.taskId);
-					const session =
-						acp.getSummary(input.taskConversationSessionId) ??
-						terminal.getSummary(input.taskConversationSessionId) ??
-						state.sessions[input.taskConversationSessionId];
+					const session = resolvePreferredTaskSessionSummary(
+						acp.getSummary(input.taskConversationSessionId),
+						terminal.getSummary(input.taskConversationSessionId),
+						state.sessions[input.taskConversationSessionId],
+					);
 					const metadata = session?.taskConversationSessionMetadata;
 					if (
 						!card ||
@@ -1020,14 +1030,34 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						conversationSessionNameVersion: input.expectedNameVersion + 1,
 						conversationSessionNameSource: source,
 					};
-					const summary = acp.applyTaskConversationSessionMetadata(
+					const updatedPersistedSummary: RuntimeTaskSessionSummary = {
+						...session,
+						taskConversationSessionMetadata: nextMetadata,
+					};
+					const appliedAcp = acp.applyTaskConversationSessionMetadata(
 						input.taskConversationSessionId,
 						nextMetadata,
-					) ??
-						terminal.applyTaskConversationSessionMetadata(input.taskConversationSessionId, nextMetadata) ?? {
-							...session,
-							taskConversationSessionMetadata: nextMetadata,
-						};
+					);
+					let appliedTerminal: RuntimeTaskSessionSummary | null = null;
+					if (!appliedAcp) {
+						const existingTerminalSummary = terminal.getSummary(input.taskConversationSessionId);
+						if (
+							existingTerminalSummary &&
+							!terminal.hasLiveTaskSession(input.taskConversationSessionId) &&
+							isNeverStartedPlaceholderWithoutRuntimeIdentity(existingTerminalSummary) &&
+							!isNeverStartedPlaceholderWithoutRuntimeIdentity(updatedPersistedSummary) &&
+							updatedPersistedSummary.sessionTransport !== "acp_stdio_subprocess"
+						) {
+							terminal.hydrateFromRecord({ [updatedPersistedSummary.taskId]: updatedPersistedSummary });
+						}
+						appliedTerminal = terminal.applyTaskConversationSessionMetadata(
+							input.taskConversationSessionId,
+							nextMetadata,
+						);
+					}
+					const summary =
+						resolvePreferredTaskSessionSummary(appliedAcp, appliedTerminal, updatedPersistedSummary) ??
+						updatedPersistedSummary;
 					return { board: state.board, sessions: { ...state.sessions, [session.taskId]: summary }, value: true };
 				},
 			);
@@ -1061,6 +1091,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				...(typeof terminal.listSummaries === "function" ? terminal.listSummaries() : []),
 				...acp.listSummaries(),
 			]) {
+				const existing = sessions[summary.taskId];
+				if (
+					isNeverStartedPlaceholderWithoutRuntimeIdentity(summary) &&
+					existing &&
+					!isNeverStartedPlaceholderWithoutRuntimeIdentity(existing)
+				) {
+					continue;
+				}
 				const card = findWorkspaceBoardCard(
 					state.board,
 					summary.taskConversationSessionMetadata?.workspaceTaskId ?? summary.taskId,
@@ -1212,7 +1250,8 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				notice: "正在分页核对创建时原生来源历史，未投递尚未证明归属的声明。",
 			};
 		},
-		readHistory: (scope, request) => runtimeApi.getTaskConversationHistoryPage(scope, request),
+		readHistory: (scope, request) =>
+			runtimeApi.getTaskConversationHistoryPage(scope, request, { skipHistoryCacheWriteThrough: true }),
 		enqueueReport: (scope, request) =>
 			runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(scope, request, {
 				decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
@@ -1239,7 +1278,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 		},
 	});
 	const taskFileDownloads = createTaskFileDownloadService((scope, input) =>
-		runtimeApi.getTaskConversationHistoryPage(scope, input),
+		runtimeApi.getTaskConversationHistoryPage(scope, input, { skipHistoryCacheWriteThrough: true }),
 	);
 	// 程序化消息（空闲投递队列与即时 task message 共用）唤醒不在跑的会话。判据分两层：
 	//   - 会话层：纯谓词 resolveInactivityReclaimedAgentSessionWakeEligibility。默认只认「被看板空闲回收、
@@ -1258,10 +1297,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			const acp = await deps.getScopedAcpTaskSessionService(workspaceScope);
 			const terminal = await deps.getScopedTerminalManager(workspaceScope);
 			return (
-				acp.getSummary(taskId) ??
-				terminal.getSummary(taskId) ??
-				(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[taskId] ??
-				null
+				resolvePreferredTaskSessionSummary(
+					acp.getSummary(taskId),
+					terminal.getSummary(taskId),
+					(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[taskId],
+				) ?? null
 			);
 		};
 		const resolveTaskLevelIneligibility = async (
@@ -1734,10 +1774,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					const targetId = directCard.mainTaskConversationSessionId;
 					const acp = await deps.getScopedAcpTaskSessionService(workspaceScope);
 					const manager = await deps.getScopedTerminalManager(workspaceScope);
-					const primary =
-						acp.getSummary(targetId) ??
-						manager.getSummary(targetId) ??
-						(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[targetId];
+					const primary = resolvePreferredTaskSessionSummary(
+						acp.getSummary(targetId),
+						manager.getSummary(targetId),
+						(await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[targetId],
+					);
 					if (!primary) return { ok: false, summary: null, error: "当前主会话记录缺失，无法恢复。" };
 					const resumed = await buildTaskConversationSessionDurableResumeRequest(workspaceScope, primary);
 					if (!resumed) return { ok: false, summary: null, error: "当前主会话无法恢复。" };
@@ -1779,13 +1820,21 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						deps.getScopedTerminalManager(workspaceScope),
 						deps.getScopedAcpTaskSessionService(workspaceScope),
 					]);
-					const existingTargetSummary =
-						acpForOwnership?.getSummary?.(body.taskId) ??
-						terminalForOwnership?.getSummary?.(body.taskId) ??
-						persistedForOwnership.sessions[body.taskId];
+					const ownershipCandidates = [
+						acpForOwnership?.getSummary?.(body.taskId),
+						terminalForOwnership?.getSummary?.(body.taskId),
+						persistedForOwnership.sessions[body.taskId],
+					].filter((candidate): candidate is RuntimeTaskSessionSummary => candidate != null);
+					const nonUnownedOwnershipCandidates = ownershipCandidates.filter(
+						(candidate) => !isUnownedNeverStartedTerminalPlaceholderSummary(candidate),
+					);
+					const effectiveOwnershipCandidates =
+						nonUnownedOwnershipCandidates.length > 0 ? nonUnownedOwnershipCandidates : ownershipCandidates;
 					if (
-						(existingTargetSummary && !doesConversationSessionBelongToTask(existingTargetSummary, hostTaskId)) ||
-						(startAuthorization?.kind === "explicit_resume" && !existingTargetSummary)
+						effectiveOwnershipCandidates.some(
+							(candidate) => !doesConversationSessionBelongToTask(candidate, hostTaskId),
+						) ||
+						(startAuthorization?.kind === "explicit_resume" && effectiveOwnershipCandidates.length === 0)
 					)
 						return {
 							ok: false,
@@ -2221,10 +2270,15 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					!taskConversationSessionMetadata.creationRequestId
 				) {
 					const persisted = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
-					const previousMetadata = (terminalManager.getSummary(body.taskId) ?? persisted.sessions[body.taskId])
-						?.taskConversationSessionMetadata;
+					const previousMetadata = resolvePreferredTaskSessionSummary(
+						terminalManager.getSummary(body.taskId),
+						persisted.sessions[body.taskId],
+					)?.taskConversationSessionMetadata;
 					const originMainId = owningCard ? resolveMainTaskConversationSessionId(owningCard) : workspaceTaskId;
-					const originMain = terminalManager.getSummary(originMainId) ?? persisted.sessions[originMainId];
+					const originMain = resolvePreferredTaskSessionSummary(
+						terminalManager.getSummary(originMainId),
+						persisted.sessions[originMainId],
+					);
 					taskConversationSessionMetadata = {
 						...taskConversationSessionMetadata,
 						sideSessionCreatedAt: previousMetadata?.sideSessionCreatedAt ?? Date.now(),
@@ -2351,14 +2405,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 								terminalManager.getSummary(currentMainSessionId);
 							if (
 								!latestCard ||
-								(!taskConversationSessionMetadata?.contextSourceTaskConversationSessionId &&
+								((!taskConversationSessionMetadata?.contextSourceTaskConversationSessionId ||
+									taskConversationSessionMetadata.contextSourceSelectionAtCreation === "current_main") &&
 									resolveMainTaskConversationSessionId(latestCard) !== currentMainSessionId) ||
 								latestSummary?.agentId !== effectiveAgentId ||
 								latestSummary.agentNativeConversationSessionIdentity?.sourceAgentId !== effectiveAgentId ||
 								latestSummary?.agentNativeConversationSessionIdentity?.nativeSessionId !==
 									expectedSourceNativeSessionId
 							) {
-								throw new Error("主会话在创建期间已变化，请刷新后重新创建协作会话。");
+								throw new NonRetryableAgentSessionLaunchPreparationError(
+									"主会话在创建期间已变化，请刷新后重新创建协作会话。",
+								);
 							}
 						};
 					}
@@ -2464,10 +2521,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 									workspaceId: workspaceScope.workspaceId,
 									card,
 									binding,
-									target:
-										acp.getSummary(body.taskId) ??
-										terminalManager.getSummary(body.taskId) ??
+									target: resolvePreferredTaskSessionSummary(
+										acp.getSummary(body.taskId),
+										terminalManager.getSummary(body.taskId),
 										latest.sessions[body.taskId],
+									),
 								});
 							}
 						: undefined;
@@ -2482,8 +2540,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						!hydratedTerminalTaskSessionSummary?.agentNativeConversationSessionIdentity
 							? (await loadPersistedWorkspaceStateById(workspaceScope.workspaceId)).sessions[body.taskId]
 							: undefined;
-					const persistedTaskSessionSummaryForProgressRestoration =
-						hydratedTerminalTaskSessionSummary ?? persistedMainSessionHandoverSummary;
+					const persistedTaskSessionSummaryForProgressRestoration = resolvePreferredTaskSessionSummary(
+						hydratedTerminalTaskSessionSummary,
+						persistedMainSessionHandoverSummary,
+					);
 					const previousNativeIdentity =
 						acpTaskSessionService.getSummary(body.taskId)?.agentNativeConversationSessionIdentity ??
 						hydratedTerminalTaskSessionSummary?.agentNativeConversationSessionIdentity ??
@@ -2776,6 +2836,9 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					...(error instanceof PtyAgentProcessConfirmedNotSpawnedError
 						? { agentProcessConfirmedNotSpawned: true }
 						: {}),
+					...(error instanceof NonRetryableAgentSessionLaunchPreparationError
+						? { nonRetryableLaunchPreparationFailure: true }
+						: {}),
 				};
 			}
 		},
@@ -2794,7 +2857,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						: undefined;
 				await assertAutomaticResumeNotExplicitlyStopped?.();
 				const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
-				const currentSummary = terminalManager.getSummary(body.taskId);
+				const persistedStateForRefresh = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+				const currentSummary =
+					resolvePreferredTaskSessionSummary(
+						terminalManager.getSummary(body.taskId),
+						persistedStateForRefresh.sessions[body.taskId],
+					) ?? null;
 				// 这里刻意**不**在解析卡片之前就以「没有活体 summary」或「summary.agentId 为 null」拒绝。
 				//
 				// 「重启终端会话」正是给「会话已经不在了」准备的按钮：下游的 terminalManager.refreshTaskTerminal
@@ -2837,6 +2905,20 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 						ok: false,
 						summary: null,
 						error: "Backlog 必须通过 taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress 核对启动资格并保留启动记录。",
+					};
+				}
+				const handover = card.taskMainSessionHandover;
+				if (
+					handover &&
+					handover.targetTaskConversationSessionId === body.taskId &&
+					["waiting_for_sessions_to_stop", "report_delivery_pending", "failed"].includes(handover.status) &&
+					currentSummary?.startedAt == null &&
+					currentSummary?.pid == null
+				) {
+					return {
+						ok: false,
+						summary: null,
+						error: "主会话交接目标尚未完成首次启动，请在会话面板等待或重试交接，不能直接续跑。",
 					};
 				}
 				const pendingBacklogStart = await readBacklogTaskStartReadinessOperation(
@@ -3211,13 +3293,14 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			let decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
 			const taskId = input.taskId?.trim();
 			let transcriptRecoveryNotice: string | null = null;
+			const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
+			let currentCard:
+				| Awaited<ReturnType<typeof loadWorkspaceBoardById>>["columns"][number]["cards"][number]
+				| undefined;
 			if (taskId) {
-				const manager = await deps.getScopedTerminalManager(workspaceScope);
-				const currentSummary = manager.getSummary(taskId);
+				const currentSummary = terminalManager.getSummary(taskId);
 				const currentBoard = await loadWorkspaceBoardById(workspaceScope.workspaceId);
-				const currentCard = currentBoard.columns
-					.flatMap((column) => column.cards)
-					.find((card) => card.id === taskId);
+				currentCard = currentBoard.columns.flatMap((column) => column.cards).find((card) => card.id === taskId);
 				const initialization = currentCard?.taskAgentSessionInitialization;
 				const identity = currentSummary?.agentNativeConversationSessionIdentity;
 				const sessionId =
@@ -3241,39 +3324,39 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					transcriptRecoveryNotice = "暂时无法确认旧对话归属，旧问答记录尚未恢复。";
 				}
 			}
-			const reconciliationManager = await deps.getScopedTerminalManager(workspaceScope);
 			const reconciliationAcpService = decisions.some(
 				(decision) => decision.sessionTransport === "acp_stdio_subprocess",
 			)
 				? await deps.getScopedAcpTaskSessionService(workspaceScope)
 				: null;
+			let reconciledAnyAnsweredDecision = false;
 			for (const decision of decisions) {
 				if (
 					(!taskId || decision.taskId === taskId) &&
 					decision.status === "answered" &&
 					!decision.answerHandledConfirmation &&
 					decision.answerDeliveryState !== "delivered"
-				)
+				) {
+					reconciledAnyAnsweredDecision = true;
 					await reconcileAgentRaisedPendingUserDecisionAnswerDelivery({
 						workspaceId: workspaceScope.workspaceId,
 						decisionId: decision.decisionId,
-						getSummary: (id) => reconciliationAcpService?.getSummary(id) ?? reconciliationManager.getSummary(id),
+						getSummary: (id) => reconciliationAcpService?.getSummary(id) ?? terminalManager.getSummary(id),
 					});
+				}
 			}
-			decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
+			if (reconciledAnyAnsweredDecision) {
+				decisions = await readAgentRaisedPendingUserDecisions(workspaceScope.workspaceId);
+			}
 			const alreadyHasOpenDecisionForTask =
 				taskId !== undefined &&
 				decisions.some((decision) => decision.taskId === taskId && isOpenAgentRaisedPendingUserDecision(decision));
-			if (taskId && !alreadyHasOpenDecisionForTask) {
+			if (taskId && !alreadyHasOpenDecisionForTask && currentCard) {
 				// 历史补录只在用户打开一个具体任务时触发。Claude 只查该 worktree 可直接寻址的目录；
 				// Codex 只接受卡片已知的精确 session id，绝不为此跑全盘 rollout 内容扫描。
-				const board = await loadWorkspaceBoardById(workspaceScope.workspaceId);
-				const card = board.columns.flatMap((column) => column.cards).find((candidate) => candidate.id === taskId);
-				if (card) {
-					const terminalManager = await deps.getScopedTerminalManager(workspaceScope);
-					const scopedRuntimeConfig = await deps.loadScopedRuntimeConfig(workspaceScope);
-					const agentId =
-						terminalManager.getSummary(taskId)?.agentId ?? card.agentId ?? scopedRuntimeConfig.selectedAgentId;
+				const knownAgentId = terminalManager.getSummary(taskId)?.agentId ?? currentCard.agentId;
+				const agentId = knownAgentId ?? (await deps.loadScopedRuntimeConfig(workspaceScope)).selectedAgentId;
+				if (agentId === "claude") {
 					let taskCwd: string | null = null;
 					try {
 						taskCwd = isHomeAgentSessionId(taskId)
@@ -3281,23 +3364,22 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							: await resolveTaskCwd({
 									cwd: workspaceScope.workspacePath,
 									taskId,
-									baseRef: card.baseRef,
+									baseRef: currentCard.baseRef,
 									ensure: false,
-									worktreeMode: card.worktreeMode,
+									worktreeMode: currentCard.worktreeMode,
 								});
 					} catch {
 						// Worktree 已不存在时不为了 salvage 重建它；这是只读、按需的保守恢复。
 					}
-					const knownSessionInitialization = card.taskAgentSessionInitialization;
-					const salvaged =
-						agentId === "claude" && taskCwd
-							? await salvageLatestUnansweredClaudeUserQuestionForTask({
-									workspacePath: taskCwd,
-									...(knownSessionInitialization?.sourceAgentId === "claude"
-										? { knownSessionId: knownSessionInitialization.sourceSessionId }
-										: {}),
-								})
-							: null;
+					const knownSessionInitialization = currentCard.taskAgentSessionInitialization;
+					const salvaged = taskCwd
+						? await salvageLatestUnansweredClaudeUserQuestionForTask({
+								workspacePath: taskCwd,
+								...(knownSessionInitialization?.sourceAgentId === "claude"
+									? { knownSessionId: knownSessionInitialization.sourceSessionId }
+									: {}),
+							})
+						: null;
 					if (salvaged) {
 						const summary = terminalManager.getSummary(taskId);
 						await recordAgentRaisedPendingUserDecision(workspaceScope.workspaceId, {
@@ -4136,7 +4218,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				};
 			}
 		},
-		getTaskConversationHistoryPage: async (workspaceScope, input) => {
+		getTaskConversationHistoryPage: async (workspaceScope, input, options) => {
 			// 仅从持久快照读取，历史查询不取得 terminal manager。
 			const readSnapshot = async () => {
 				const state = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
@@ -4148,6 +4230,25 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				}).sessionsWithoutSummariesOwnedByOtherWorkspaces;
 				const card = findWorkspaceBoardCard(state.board, input.workspaceTaskId);
 				return { card, sessions, summary: sessions[input.taskConversationSessionId] };
+			};
+			const historyRequestOrderWatermark = getTaskConversationHistoryCacheStore().allocateRequestOrderWatermark();
+			const recordLocalHistoryPageToCache = (
+				card: ReturnType<typeof findWorkspaceBoardCard>,
+				page: Awaited<ReturnType<typeof loadTaskConversationHistoryPage>>,
+			) => {
+				if (options?.skipHistoryCacheWriteThrough || page.availability === "unavailable") return;
+				getTaskConversationHistoryCacheStore().mergeHistoryPage(
+					{
+						workspaceId: workspaceScope.workspaceId,
+						workspaceTaskId: input.workspaceTaskId,
+						taskConversationSessionId: input.taskConversationSessionId,
+						taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
+					},
+					input,
+					page,
+					0,
+					historyRequestOrderWatermark,
+				);
 			};
 			const initial = await readSnapshot();
 			const retainedMessages =
@@ -4166,19 +4267,32 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				retainedMessages,
 				nativeHistoryScope: workspaceScope,
 			});
-			if (!page.nativeHistoryLookup) return page;
+			if (!page.nativeHistoryLookup) {
+				recordLocalHistoryPageToCache(initial.card, page);
+				return page;
+			}
 			const current = await readSnapshot();
 			const superseded =
 				nativeHistoryOwnershipFingerprint(initial.card, initial.summary, initial.sessions) !==
 				nativeHistoryOwnershipFingerprint(current.card, current.summary, current.sessions);
-			if (!superseded) return page;
+			if (!superseded) {
+				recordLocalHistoryPageToCache(initial.card, page);
+				return page;
+			}
 			// 读取期间补写身份或更换任务代次时，只以新快照及权威绑定回应。
 			if (
 				initial.card?.createdAt === current.card?.createdAt &&
 				!input.cursor &&
 				current.summary?.agentNativeConversationSessionIdentity
-			)
-				return loadTaskConversationHistoryPage({ request: input, card: current.card, sessions: current.sessions });
+			) {
+				const retryPage = await loadTaskConversationHistoryPage({
+					request: input,
+					card: current.card,
+					sessions: current.sessions,
+				});
+				recordLocalHistoryPageToCache(current.card, retryPage);
+				return retryPage;
+			}
 			return {
 				availability: "unavailable",
 				messages: [],
@@ -4186,6 +4300,36 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 				unavailabilityReason: "snapshot_invalid",
 				notice: "原生会话归属在读取期间发生变化，请刷新后重试。",
 			};
+		},
+		getTaskConversationHistoryMessageBodies: async (workspaceScope, input) => {
+			const state = await loadPersistedWorkspaceStateById(workspaceScope.workspaceId);
+			const sessions = removeTaskSessionSummariesOwnedByOtherWorkspaces({
+				workspaceId: workspaceScope.workspaceId,
+				workspaceRepositoryPath: workspaceScope.workspacePath,
+				taskWorktreesHomePath: getTaskWorktreesHomePath(),
+				sessions: state.sessions,
+			}).sessionsWithoutSummariesOwnedByOtherWorkspaces;
+			const card = findWorkspaceBoardCard(state.board, input.workspaceTaskId);
+			const response = await loadTaskConversationHistoryMessageBodies({
+				request: input,
+				card,
+				sessions,
+				nativeHistoryScope: workspaceScope,
+			});
+			if (response.availability !== "unavailable") {
+				getTaskConversationHistoryCacheStore().mergeMessageBodies(
+					{
+						workspaceId: workspaceScope.workspaceId,
+						workspaceTaskId: input.workspaceTaskId,
+						taskConversationSessionId: input.taskConversationSessionId,
+						taskIncarnationCreatedAtEpochMs: card?.createdAt ?? null,
+					},
+					input,
+					response,
+					0,
+				);
+			}
+			return response;
 		},
 		getTaskChatMessages: async (workspaceScope, input) => {
 			try {
@@ -4344,8 +4488,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					deps.getScopedTerminalManager(workspaceScope),
 				]);
 				const getCurrentTaskSessionSummary = (sessionId: string) =>
-					acpService.getSummary?.(sessionId) ?? terminalManager.getSummary?.(sessionId) ?? null;
-				const summary = getCurrentTaskSessionSummary(resolvedSessionId) ?? state.sessions[resolvedSessionId];
+					resolvePreferredTaskSessionSummary(
+						acpService.getSummary?.(sessionId),
+						terminalManager.getSummary?.(sessionId),
+						state.sessions[sessionId],
+					) ?? null;
+				const summary = getCurrentTaskSessionSummary(resolvedSessionId);
 				const addressesConversationSessionDirectly = input.taskId === resolvedSessionId;
 				// 真人 home 面板没有卡片，也允许首条消息沿既有路径启动会话；自动投递仍必须有真实宿主卡片。
 				const addressesWorkspaceHomeAgent =
@@ -5042,6 +5190,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							...(body.worktreeMode ? { worktreeMode: body.worktreeMode } : {}),
 						})
 					: workspaceScope.workspacePath;
+				const scratchDirectoryPath = body.workspaceTaskId
+					? await ensureTaskScratchDirectory({
+							workspaceId: workspaceScope.workspaceId,
+							taskId: body.workspaceTaskId,
+						}).catch(() => null)
+					: null;
 				const summary = await terminalManager.startShellSession({
 					taskId: body.taskId,
 					cwd: shellCwd,
@@ -5049,6 +5203,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					rows: body.rows,
 					binary: shell.binary,
 					args: shell.args,
+					...(scratchDirectoryPath ? { env: { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } } : {}),
 				});
 				return {
 					ok: true,

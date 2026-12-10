@@ -6,6 +6,7 @@ import { collectTaskConversationSessionActivityObservations } from "@runtime-age
 import { buildCrossProjectTaskSwitcherEntryKey } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import {
 	deriveSessionRecentEffectiveActivityDisplayLiveness,
+	doesConversationSessionBelongToTask,
 	isNeverStartedPlaceholderTaskSessionSummary,
 	isParkedAwaitingDispatchedBackgroundWork,
 	resolveSessionFacets,
@@ -17,6 +18,8 @@ import {
 	Archive,
 	ArchiveRestore,
 	Check,
+	CheckCheck,
+	CirclePause,
 	ClipboardCheck,
 	Copy,
 	Eye,
@@ -83,6 +86,7 @@ import { summarizeQueuedTaskPromptDeliveryCountIndicator } from "@/runtime/queue
 import type {
 	PermanentlyDeletedTaskCardEntry,
 	RuntimeAgentId,
+	RuntimeInitiative,
 	RuntimeTaskConversationSessionActivityObservation,
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
@@ -163,6 +167,8 @@ export interface TaskCardBusinessProps {
 	// Task Pinboard（置顶板）：请求置顶（由上层弹原因对话框，确认后才真正写盘）与直接取消置顶。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
+	initiatives?: readonly RuntimeInitiative[];
+	onSetTaskInitiative?: (taskId: string, initiativeId: string | null) => void;
 	onSetTaskShelvingState?: (taskId: string, isShelved: boolean) => void;
 	isMoveToTrashLoading?: boolean;
 	isMoveToValidationLoading?: boolean;
@@ -291,6 +297,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 		onCancelAutomaticAction,
 		onRequestPinToTaskPinboard,
 		onUnpinFromTaskPinboard,
+		initiatives,
+		onSetTaskInitiative,
 		onSetTaskShelvingState,
 		isMoveToTrashLoading = false,
 		isMoveToValidationLoading = false,
@@ -593,6 +601,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 			activate: () => onRequestPinToTaskPinboard(card.id),
 		};
 	}, [card.id, isPinnedToTaskPinboard, onRequestPinToTaskPinboard, onUnpinFromTaskPinboard]);
+	const availableInitiatives = (initiatives ?? []).filter(
+		(initiative) => initiative.archivedAt === null || initiative.initiativeId === card.taskInitiativeId,
+	);
+	const currentInitiativeIsMissing = Boolean(
+		card.taskInitiativeId &&
+			!(initiatives ?? []).some((initiative) => initiative.initiativeId === card.taskInitiativeId),
+	);
 	const cancelAutomaticActionLabel =
 		!isTrashCard && card.autoReviewEnabled ? getTaskAutoReviewCancelButtonLabel(card.autoReviewMode) : null;
 	// 始终显示任务的 effective agent，按运行期同一套优先级解析：
@@ -711,14 +726,17 @@ export const TaskCardBody = memo(function TaskCardBody(
 			</span>
 		</Tooltip>
 	) : null;
+	const ownedMainSessionSummaryForTimePills =
+		sessionSummary && doesConversationSessionBelongToTask(sessionSummary, card.id) ? sessionSummary : undefined;
 	const elapsedTimePills = (
 		<>
 			<TaskActivityElapsedTimePills
 				task={{
-					...sessionSummary,
+					...ownedMainSessionSummaryForTimePills,
 					createdAt: card.createdAt,
 					turnOwner: sessionFacets?.turnOwner,
 					isParkedAwaitingDispatchedBackgroundWork: isParkedAwaitingBackgroundWork,
+					fallbackMainHandoffSessionId: ownedMainSessionSummaryForTimePills?.taskId ?? null,
 					taskConversationSessionActivityObservations: sessionActivityObservations,
 				}}
 				nowMs={elapsedNowMs}
@@ -830,7 +848,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 						machineWaitingBadgeSizeClassName,
 					)}
 				>
-					<Hourglass size={machineWaitingBadgeIconSize} className="shrink-0" />
+					<CirclePause size={machineWaitingBadgeIconSize} className="shrink-0" />
 					<span className="truncate">{terminalDeliveryContentionNotice.headline}</span>
 				</span>
 			),
@@ -1039,116 +1057,120 @@ export const TaskCardBody = memo(function TaskCardBody(
 						sessionSummary={sessionSummary}
 					/>
 				)}
-				{crossProjectTaskSwitcherRowElements?.summaryMetadata ?? (
-					<TaskCardSummaryMetadata
-						workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
-						projectName={
-							isCrossProjectTaskSwitcherRowCopy
-								? crossProjectTaskSwitcherRowElements?.projectName
-								: workspacePath?.replace(/\/+$/, "").split("/").pop()
-						}
-						task={card}
-						snapshot={reviewWorkspaceSnapshot}
-						showGitMetadata={!historicalContext && showDirectoryRow}
-						timePills={
-							<>
-								{crossProjectTaskSwitcherRowElements?.promptCacheWarmthPill}
-								{elapsedTimePills}
-								{resourceUsagePill}
-								{pinnedMarkerOrTaskPinboardStageLabel}
-							</>
-						}
-					/>
-				)}
-				<div
-					className={cn(
-						isCompactRowInFocusViewLeftColumn ? "flex items-start gap-1.5" : "flex items-start gap-2 pt-0.5",
-					)}
-					style={isCompactRowInFocusViewLeftColumn ? undefined : { minHeight: 24 }}
-				>
-					{isBacklogBatchStartSelectable ? (
-						<BacklogTaskCardBatchStartSelectionCheckbox
-							taskCardKey={backlogBatchStartSelectionKey ?? ""}
-							taskCardTitle={card.title}
-							className={isCompactRowInFocusViewLeftColumn ? "mt-[3px]" : undefined}
+				<div className={cn(!usesInFlowActionToolbar && "min-w-0 [@media(hover:none),(pointer:coarse)]:pr-11")}>
+					{crossProjectTaskSwitcherRowElements?.summaryMetadata ?? (
+						<TaskCardSummaryMetadata
+							workspaceId={taskWorkspaceId ?? taskCommentsWorkspaceId ?? null}
+							projectName={
+								isCrossProjectTaskSwitcherRowCopy
+									? crossProjectTaskSwitcherRowElements?.projectName
+									: workspacePath?.replace(/\/+$/, "").split("/").pop()
+							}
+							task={card}
+							snapshot={reviewWorkspaceSnapshot}
+							showGitMetadata={!historicalContext && showDirectoryRow}
+							timePills={
+								<>
+									{crossProjectTaskSwitcherRowElements?.promptCacheWarmthPill}
+									{elapsedTimePills}
+									{resourceUsagePill}
+									{pinnedMarkerOrTaskPinboardStageLabel}
+								</>
+							}
 						/>
-					) : null}
-					{!isCrossProjectTaskSwitcherRowCopy && statusMarker ? (
-						<div className={cn("inline-flex items-center", isCompactRowInFocusViewLeftColumn && "mt-[3px]")}>
-							{statusMarker}
-						</div>
-					) : null}
-					{agentBadge ? <span className="mt-[3px] inline-flex shrink-0">{agentBadge}</span> : null}
-					<div className={cn("relative min-w-0 flex-1", showTitleEditButton && "group/title")}>
-						{isEditingTitle ? (
-							// 标题语义上仍是单串；改 textarea 只为长标题视觉 wraparound + 随内容自增高
-							// （原生 field-sizing:content，目标运行环境是现代 Chrome）。Enter 仍保存、Esc 仍取消。
-							<textarea
-								data-mobile-focus-view-idle-collapse-suspension=""
-								ref={titleInputRef}
-								value={draftTitle}
-								rows={1}
-								onChange={(event) => setDraftTitle(event.currentTarget.value)}
-								onBlur={submitTitle}
-								onKeyDown={handleTitleKeyDown}
-								onMouseDown={(event) => {
-									event.stopPropagation();
-								}}
-								className="w-full resize-none rounded-md border border-border-focus bg-surface-2 px-2 py-1 text-sm font-medium text-text-primary focus:outline-none [field-sizing:content]"
-							/>
-						) : (
-							<>
-								<p
-									data-task-card-title=""
-									role={isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow ? "button" : undefined}
-									tabIndex={isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow ? 0 : undefined}
-									onKeyDown={
-										isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow
-											? (event) => {
-													if (event.key === "Enter" || event.key === " ") {
-														event.preventDefault();
-														onClick?.(card);
-													}
-												}
-											: undefined
-									}
-									className={cn(
-										"line-clamp-3 m-0 font-medium",
-										isCompactRowInFocusViewLeftColumn ? "text-[13px] leading-snug" : "text-sm",
-										isTrashCard && "line-through text-text-tertiary",
-										isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow &&
-											"rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
-									)}
-								>
-									{displayTitle}
-								</p>
-							</>
+					)}
+					<div
+						className={cn(
+							isCompactRowInFocusViewLeftColumn ? "flex items-start gap-1.5" : "flex items-start gap-2 pt-0.5",
 						)}
-						{showTitleEditButton &&
-						!isCompactRowInFocusViewLeftColumn &&
-						!isMobileDetailHeaderCopy &&
-						!isRelatedTaskPreviewCopy ? (
-							<TaskCardTitleRowHoverActions>
-								<Tooltip side="bottom" content={onOpenTaskEditor ? "Edit task" : "Edit title"}>
-									<Button
-										icon={<Pencil size={12} />}
-										variant="ghost"
-										size="xs"
-										aria-label="Edit task title"
-										onMouseDown={stopEvent}
-										onClick={(event) => {
-											stopEvent(event);
-											if (onOpenTaskEditor) {
-												onOpenTaskEditor(card);
-												return;
-											}
-											setDraftTitle(card.title);
-											setIsEditingTitle(true);
-										}}
-									/>
-								</Tooltip>
-							</TaskCardTitleRowHoverActions>
+						style={isCompactRowInFocusViewLeftColumn ? undefined : { minHeight: 24 }}
+					>
+						{isBacklogBatchStartSelectable ? (
+							<BacklogTaskCardBatchStartSelectionCheckbox
+								taskCardKey={backlogBatchStartSelectionKey ?? ""}
+								taskCardTitle={card.title}
+								className={isCompactRowInFocusViewLeftColumn ? "mt-[3px]" : undefined}
+							/>
 						) : null}
+						{!isCrossProjectTaskSwitcherRowCopy && statusMarker ? (
+							<div className={cn("inline-flex items-center", isCompactRowInFocusViewLeftColumn && "mt-[3px]")}>
+								{statusMarker}
+							</div>
+						) : null}
+						{agentBadge ? <span className="mt-[3px] inline-flex shrink-0">{agentBadge}</span> : null}
+						<div className={cn("relative min-w-0 flex-1", showTitleEditButton && "group/title")}>
+							{isEditingTitle ? (
+								// 标题语义上仍是单串；改 textarea 只为长标题视觉 wraparound + 随内容自增高
+								// （原生 field-sizing:content，目标运行环境是现代 Chrome）。Enter 仍保存、Esc 仍取消。
+								<textarea
+									data-mobile-focus-view-idle-collapse-suspension=""
+									ref={titleInputRef}
+									value={draftTitle}
+									rows={1}
+									onChange={(event) => setDraftTitle(event.currentTarget.value)}
+									onBlur={submitTitle}
+									onKeyDown={handleTitleKeyDown}
+									onMouseDown={(event) => {
+										event.stopPropagation();
+									}}
+									className="w-full resize-none rounded-md border border-border-focus bg-surface-2 px-2 py-1 text-sm font-medium text-text-primary focus:outline-none [field-sizing:content]"
+								/>
+							) : (
+								<>
+									<p
+										data-task-card-title=""
+										role={
+											isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow ? "button" : undefined
+										}
+										tabIndex={isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow ? 0 : undefined}
+										onKeyDown={
+											isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow
+												? (event) => {
+														if (event.key === "Enter" || event.key === " ") {
+															event.preventDefault();
+															onClick?.(card);
+														}
+													}
+												: undefined
+										}
+										className={cn(
+											"line-clamp-3 m-0 font-medium",
+											isCompactRowInFocusViewLeftColumn ? "text-[13px] leading-snug" : "text-sm",
+											isTrashCard && "line-through text-text-tertiary",
+											isTitleKeyboardEntryOpeningTaskFromCrossProjectTaskSwitcherRow &&
+												"rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
+										)}
+									>
+										{displayTitle}
+									</p>
+								</>
+							)}
+							{showTitleEditButton &&
+							!isCompactRowInFocusViewLeftColumn &&
+							!isMobileDetailHeaderCopy &&
+							!isRelatedTaskPreviewCopy ? (
+								<TaskCardTitleRowHoverActions>
+									<Tooltip side="bottom" content={onOpenTaskEditor ? "Edit task" : "Edit title"}>
+										<Button
+											icon={<Pencil size={12} />}
+											variant="ghost"
+											size="xs"
+											aria-label="Edit task title"
+											onMouseDown={stopEvent}
+											onClick={(event) => {
+												stopEvent(event);
+												if (onOpenTaskEditor) {
+													onOpenTaskEditor(card);
+													return;
+												}
+												setDraftTitle(card.title);
+												setIsEditingTitle(true);
+											}}
+										/>
+									</Tooltip>
+								</TaskCardTitleRowHoverActions>
+							) : null}
+						</div>
 					</div>
 				</div>
 				<TaskCardActionToolbar
@@ -1198,6 +1220,29 @@ export const TaskCardBody = memo(function TaskCardBody(
 								}}
 							/>
 						</Tooltip>
+					) : null}
+					{onSetTaskInitiative && (availableInitiatives.length > 0 || currentInitiativeIsMissing) ? (
+						<select
+							aria-label="Task initiative"
+							title="Assign task to initiative"
+							value={card.taskInitiativeId ?? ""}
+							onPointerDown={stopEvent}
+							onMouseDown={stopEvent}
+							onClick={stopEvent}
+							onChange={(event) => onSetTaskInitiative(card.id, event.currentTarget.value || null)}
+							className="h-7 max-w-24 cursor-pointer truncate rounded-md border-none bg-transparent text-[11px] text-text-secondary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent"
+						>
+							<option value="">No initiative</option>
+							{currentInitiativeIsMissing ? (
+								<option value={card.taskInitiativeId}>Unavailable initiative (current)</option>
+							) : null}
+							{availableInitiatives.map((initiative) => (
+								<option key={initiative.initiativeId} value={initiative.initiativeId}>
+									{initiative.title}
+									{initiative.archivedAt !== null ? " · Archived" : ""}
+								</option>
+							))}
+						</select>
 					) : null}
 					{taskPinboardToggle ? (
 						<Tooltip side="bottom" content={taskPinboardToggle.tooltip}>
@@ -1377,7 +1422,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 							onOpenChange={(open) =>
 								setOpenedQuickActionMenu((current) => (open ? "done" : current === "done" ? null : current))
 							}
-							icon={isMoveToTrashLoading ? <Spinner size={12} /> : <Archive size={12} />}
+							icon={isMoveToTrashLoading ? <Spinner size={12} /> : <CheckCheck size={12} />}
 							touchAdditionalActionTrigger="long_press_primary_button"
 							variant="status-green"
 							primaryLabel="结案"
@@ -1391,7 +1436,7 @@ export const TaskCardBody = memo(function TaskCardBody(
 							}}
 						/>
 					) : null}
-					{columnId === "trash" && !card.taskShelvingState?.isShelved ? (
+					{columnId === "trash" && !card.taskShelvingState?.isShelved && Boolean(onRestoreFromTrash) ? (
 						<Tooltip
 							side="bottom"
 							content={

@@ -6,6 +6,7 @@ import type {
 } from "../core/api-contract";
 import type { AgentOutputSubstanceMemory } from "./agent-output-substance";
 import type { AgentOutputTransitionDetector, AgentOutputTransitionInspectionPredicate } from "./agent-session-adapters";
+import type { AntigravityNativeBackgroundWorkObservation } from "./antigravity-terminal-status";
 import type { KanbanAssignedCursorAgentChatFirstPromptPersistenceWatch } from "./cursor-agent-chat-launch-identity-orchestration";
 import type { OutputReactionEngine, OutputReactionSessionState } from "./output-reactions";
 import type { TerminalInputBoxOccupancyTrackerState } from "./terminal-input-box-occupancy";
@@ -150,12 +151,18 @@ export interface ActiveProcessState {
 	antigravityNativeConversationObserved?: boolean;
 	// Records the most recent OSC title terminal state reported by agy (e.g. initializing, idle, working).
 	antigravityLastTerminalState?: string | null;
+	// Records the most recent native background work counts reported by agy's title callback
+	// (running tasks, running subagents, pending queued inputs). Drives idle_stall gating and
+	// pre-reclamation / handover-orphan deferral without forging activity or handoff timestamps.
+	antigravityNativeBackgroundWorkObservation?: AntigravityNativeBackgroundWorkObservation | null;
 	antigravityStartupContext?: {
 		workspaceId?: string;
 		homeDirectory: string;
 		composerReady: boolean;
 		awaitingInitialConversation: boolean;
 		seededConversationId?: string | null;
+		seededConversationPurpose?: "initialization" | "fork";
+		seededStartInPlanMode?: boolean;
 		seededStartupPromptDispatched?: boolean;
 	};
 	// 「kanban 分配 id 的全新开局，首轮有没有落进 cursor 的 chat store」看门狗（只有 Cursor 会创建）。

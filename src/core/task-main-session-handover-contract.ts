@@ -57,6 +57,143 @@ export function isTaskMainSessionHandoverExistingTarget(
 ): destination is Extract<TaskMainSessionHandoverDestination, { taskConversationSessionId: string }> {
 	return destination.kind === "existing_codex_session" || destination.kind === "existing_agent_session";
 }
+export const taskMainSessionHandoverPromptModeSchema = z.enum(["send_handover_report", "clean_switch_without_prompt"]);
+export type TaskMainSessionHandoverPromptMode = z.infer<typeof taskMainSessionHandoverPromptModeSchema>;
+
+export const taskMainSessionHandoverMaterialSelectionSchema = z.object({
+	includeTaskPrompt: z.boolean().default(true),
+	includeCurrentWorkPhaseGoal: z.boolean().default(true),
+	includePlanReferences: z.boolean().default(true),
+	excludedPlanReferencePaths: z.array(z.string().min(1)).optional(),
+	includeEmbeddedPlanReferences: z.boolean().default(true),
+	includeTranscriptReferences: z.boolean().default(true),
+	includeLastAgentMessage: z.boolean().default(true),
+	includeWorkspaceGitState: z.boolean().default(true),
+	includeUserIntentContext: z.boolean().default(true),
+	includeMissingMaterialDescriptions: z.boolean().default(true),
+});
+export type TaskMainSessionHandoverMaterialSelection = z.infer<typeof taskMainSessionHandoverMaterialSelectionSchema>;
+
+export interface NormalizedTaskMainSessionHandoverMaterialSelection {
+	includeTaskPrompt: boolean;
+	includeCurrentWorkPhaseGoal: boolean;
+	includePlanReferences: boolean;
+	excludedPlanReferencePaths: string[];
+	includeEmbeddedPlanReferences: boolean;
+	includeTranscriptReferences: boolean;
+	includeLastAgentMessage: boolean;
+	includeWorkspaceGitState: boolean;
+	includeUserIntentContext: boolean;
+	includeMissingMaterialDescriptions: boolean;
+}
+
+export const HANDOVER_MATERIAL_FILE_PATH_PLACEHOLDER = "{{HANDOVER_MD_PATH}}";
+
+export const DEFAULT_TASK_MAIN_SESSION_HANDOVER_MATERIAL_SELECTION: NormalizedTaskMainSessionHandoverMaterialSelection =
+	{
+		includeTaskPrompt: true,
+		includeCurrentWorkPhaseGoal: true,
+		includePlanReferences: true,
+		excludedPlanReferencePaths: [],
+		includeEmbeddedPlanReferences: true,
+		includeTranscriptReferences: true,
+		includeLastAgentMessage: true,
+		includeWorkspaceGitState: true,
+		includeUserIntentContext: true,
+		includeMissingMaterialDescriptions: true,
+	};
+
+export function isTaskMainSessionHandoverCleanSwitchWithoutPrompt(input: {
+	handoverPromptMode?: TaskMainSessionHandoverPromptMode;
+}): boolean {
+	return input.handoverPromptMode === "clean_switch_without_prompt";
+}
+
+export function normalizeTaskMainSessionHandoverCustomReportPromptBody(body: string): string {
+	return body.replaceAll("\r\n", "\n").replaceAll("\r", "\n").trimEnd();
+}
+
+export function normalizeTaskMainSessionHandoverMaterialSelection(
+	selection?: Partial<TaskMainSessionHandoverMaterialSelection> | null,
+): NormalizedTaskMainSessionHandoverMaterialSelection {
+	const excludedPlanReferencePaths = Array.from(
+		new Set((selection?.excludedPlanReferencePaths ?? []).map((entry) => entry.trim()).filter(Boolean)),
+	);
+	return {
+		includeTaskPrompt: selection?.includeTaskPrompt ?? true,
+		includeCurrentWorkPhaseGoal: selection?.includeCurrentWorkPhaseGoal ?? true,
+		includePlanReferences: selection?.includePlanReferences ?? true,
+		excludedPlanReferencePaths,
+		includeEmbeddedPlanReferences: selection?.includeEmbeddedPlanReferences ?? true,
+		includeTranscriptReferences: selection?.includeTranscriptReferences ?? true,
+		includeLastAgentMessage: selection?.includeLastAgentMessage ?? true,
+		includeWorkspaceGitState: selection?.includeWorkspaceGitState ?? true,
+		includeUserIntentContext: selection?.includeUserIntentContext ?? true,
+		includeMissingMaterialDescriptions: selection?.includeMissingMaterialDescriptions ?? true,
+	};
+}
+
+export function isTaskMainSessionHandoverMaterialSelectionDefault(
+	selection?: Partial<TaskMainSessionHandoverMaterialSelection> | null,
+): boolean {
+	const normalized = normalizeTaskMainSessionHandoverMaterialSelection(selection);
+	return (
+		normalized.includeTaskPrompt &&
+		normalized.includeCurrentWorkPhaseGoal &&
+		normalized.includePlanReferences &&
+		normalized.excludedPlanReferencePaths.length === 0 &&
+		normalized.includeEmbeddedPlanReferences &&
+		normalized.includeTranscriptReferences &&
+		normalized.includeLastAgentMessage &&
+		normalized.includeWorkspaceGitState &&
+		normalized.includeUserIntentContext &&
+		normalized.includeMissingMaterialDescriptions
+	);
+}
+
+export function buildDefaultTaskMainSessionHandoverReportPromptBody(
+	selection?: Partial<TaskMainSessionHandoverMaterialSelection> | null,
+): string {
+	const normalized = normalizeTaskMainSessionHandoverMaterialSelection(selection);
+	const primaryParts: string[] = [];
+	if (normalized.includeTaskPrompt) {
+		primaryParts.push("任务需求", "用户约束");
+	}
+	if (normalized.includePlanReferences || normalized.includeEmbeddedPlanReferences) {
+		primaryParts.push("计划引用");
+	}
+	if (normalized.includeLastAgentMessage) {
+		primaryParts.push("前任最后一条消息");
+	}
+	const supplementalParts: string[] = [];
+	if (normalized.includeTranscriptReferences) {
+		supplementalParts.push("transcript");
+	}
+	if (normalized.includeWorkspaceGitState) {
+		supplementalParts.push("当前工作区");
+	}
+	const supplementalClause =
+		supplementalParts.length > 0
+			? `需要补充证据时按需读取${supplementalParts[0] === "transcript" ? ` ${supplementalParts.join(" 与")}` : supplementalParts.join("与")}`
+			: "";
+	const readingGuidanceLine =
+		primaryParts.length > 0 && supplementalClause
+			? `读取其中的${primaryParts.join("、")}；${supplementalClause}。`
+			: primaryParts.length > 0
+				? `读取其中的${primaryParts.join("、")}。`
+				: supplementalClause
+					? `${supplementalClause}。`
+					: null;
+	return [
+		"你现在接任本任务的 Main Session。此前作为协作会话的职责限制已被本次明确交接取代。",
+		`先读取持久交接材料：${HANDOVER_MATERIAL_FILE_PATH_PLACEHOLDER}。`,
+		...(readingGuidanceLine ? [readingGuidanceLine] : []),
+		"此次只做只读梳理，不编辑文件、不提交、不部署、不自动运行 RVF，也不自行继续实施。",
+		"用简体中文汇报三部分：计划总览、已经实现、有待进行。区分有证据的事实、未完成事项与未知项，不把前任声称完成当作已验证。",
+		"汇报之后等待用户下一条消息。交接不是重新授权旧计划的实施，也不表示用户批准了任何未确认的计划。",
+	].join("\n");
+}
+
 export function isTaskMainSessionHandoverNativeForkRequested(destination: TaskMainSessionHandoverDestination): boolean {
 	return (
 		!isTaskMainSessionHandoverExistingTarget(destination) &&
@@ -219,6 +356,12 @@ export const taskMainSessionHandoverRecordSchema = z.object({
 	updatedAt: z.number(),
 	userContextNotes: z.string(),
 	additionalPlanReferencePaths: z.array(z.string()),
+	// 省略时向后兼容旧行为，等价于 send_handover_report。
+	handoverPromptMode: taskMainSessionHandoverPromptModeSchema.optional(),
+	materialSelection: taskMainSessionHandoverMaterialSelectionSchema.optional(),
+	customReportPromptBody: z.string().optional(),
+	includeCodexPlanPrefix: z.boolean().optional(),
+	startNewTargetInPlanMode: z.boolean().optional(),
 	materialDirectoryPath: z.string().nullable(),
 	errorMessage: z.string().nullable(),
 	// 在产生任何投递副作用之前持久化；崩溃后的不确定投递不自动重放。
@@ -270,6 +413,12 @@ export const taskMainSessionHandoverRequestSchema = z.object({
 	requestId: z.string().uuid(),
 	destination: taskMainSessionHandoverDestinationSchema,
 	busySessionHandoverStrategy: taskMainSessionHandoverBusySessionStrategySchema.optional(),
+	// 省略时向后兼容既有调用方，按 send_handover_report 处理。
+	handoverPromptMode: taskMainSessionHandoverPromptModeSchema.optional(),
+	materialSelection: taskMainSessionHandoverMaterialSelectionSchema.optional(),
+	customReportPromptBody: z.string().optional(),
+	includeCodexPlanPrefix: z.boolean().optional(),
+	startNewTargetInPlanMode: z.boolean().optional(),
 	userContextNotes: z.string().default(""),
 	additionalPlanReferencePaths: z.array(z.string().min(1)).default([]),
 });

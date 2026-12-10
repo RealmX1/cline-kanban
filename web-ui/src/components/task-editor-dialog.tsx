@@ -26,6 +26,10 @@ import {
 } from "@/components/creation-workbench-startup-settings";
 import { ReferenceRelationModelingEditor } from "@/components/detail-panels/reference-relation-modeling-editor";
 import { DiscardTaskCreateConfirmDialog } from "@/components/discard-task-create-confirm-dialog";
+import {
+	type FloatingFormSubmissionStageSeed,
+	useFloatingFormSubmissionProgress,
+} from "@/components/floating-form-submission-progress";
 import { NonModalFloatingFormWindow } from "@/components/non-modal-floating-form-window";
 import type { PostDeployVerificationFollowUpTaskCreationDraftSeed } from "@/components/post-deploy-verification/post-deploy-verification-follow-up-task-creation-draft";
 import { taskEditorProjectAssignmentAutomaticAnalysisSwitchAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
@@ -116,6 +120,24 @@ import {
 	overlayLiveTaskCreationTargetAvailability,
 	resolveSelectedTaskCreationTargetUnavailableReason,
 } from "@/utils/task-creation-target-selectable-projects";
+
+function resolveSelectedTargetProjectDisplayName(
+	projectField: TaskCreationTargetProjectField | undefined,
+	targetWorkspaceId: string | null,
+	fallbackWorkspaceId: string | null,
+): string | null {
+	if (projectField?.taskCreationTargetProjectFieldPresentation === "target_project_selectable_in_board_scope") {
+		const matched = projectField.selectableProjects.find((project) => project.workspaceId === targetWorkspaceId);
+		if (matched?.projectName) {
+			return matched.projectName;
+		}
+	} else if (projectField?.taskCreationTargetProjectFieldPresentation === "target_project_shown_read_only") {
+		if (!targetWorkspaceId || !projectField.workspaceId || projectField.workspaceId === targetWorkspaceId) {
+			return projectField.projectName;
+		}
+	}
+	return targetWorkspaceId ?? fallbackWorkspaceId ?? null;
+}
 
 const AUTO_REVIEW_MODE_OPTIONS: Array<{ value: TaskAutoReviewMode; label: string }> = [
 	{ value: "commit", label: "Make commit" },
@@ -440,7 +462,7 @@ export function TaskEditorDialogForm({
 	// 把已提交或已丢弃的文本重新写回父层。关闭后本地草稿已由上面的开关同步拉平，这里不再上抛。
 	useDebouncedEffect(
 		() => {
-			if (!open) {
+			if (!open || submissionInFlightRef.current) {
 				return;
 			}
 			propagatePromptDraft(promptDraft);
@@ -661,6 +683,11 @@ export function TaskEditorDialogForm({
 		taskEditorMode === "create"
 			? overlayLiveTaskCreationTargetAvailability(projectFieldWithSelection, liveTaskCreationTargetAvailability)
 			: projectFieldWithSelection;
+	const selectedTargetProjectDisplayName = resolveSelectedTargetProjectDisplayName(
+		effectiveProjectField,
+		targetWorkspaceId,
+		editorSessionWorkspaceId,
+	);
 	// 所选建卡目标在另一台设备上、而那台设备此刻不能受理（读不到、只读、关着「接收新任务」）：只拦这个目标，
 	// 原因显示在目标字段下与提交按钮旁，改选别的项目即解除。编辑已有卡不走这条判断。
 	const selectedTaskCreationTargetUnavailableReason =
@@ -743,6 +770,8 @@ export function TaskEditorDialogForm({
 					postDeployVerificationFollowUpTaskCreationDraftSeed.initializationId));
 	const [isRelationAwareCreationInFlight, setIsRelationAwareCreationInFlight] = useState(false);
 	const [taskEditorOperationStatusText, setTaskEditorOperationStatusText] = useState<string | null>(null);
+	const submissionProgress = useFloatingFormSubmissionProgress();
+	const clearSubmissionProgress = submissionProgress.clear;
 	useEffect(() => {
 		editorDialogGenerationRef.current = Symbol("task-editor-generation");
 		submissionOperationTokenRef.current = null;
@@ -750,7 +779,8 @@ export function TaskEditorDialogForm({
 		setIsRelationAwareCreationInFlight(false);
 		setIsTaskEditorPersisting(false);
 		setTaskEditorOperationStatusText(null);
-	}, [open, editorSessionWorkspaceId, editingTaskId]);
+		clearSubmissionProgress();
+	}, [open, editorSessionWorkspaceId, editingTaskId, clearSubmissionProgress]);
 	const [relationAwareCreationError, setRelationAwareCreationError] = useState<string | null>(null);
 	const lastCreationGestureRef = useRef<{ event: TriggeringExplicitUserGestureEvent; observedAt: number } | null>(
 		null,
@@ -881,9 +911,11 @@ export function TaskEditorDialogForm({
 		keepOpenOverride: boolean | undefined;
 		inputSnapshot: string;
 		operationToken: symbol;
-	}): Promise<boolean> => {
+		isBatchItem: boolean;
+		onCardCreatedOnOwningPeer?: () => void;
+	}): Promise<"completed" | "card_created_but_failed" | "aborted"> => {
 		const qualifiedWorkspaceId = targetWorkspaceId;
-		if (!qualifiedWorkspaceId) return false;
+		if (!qualifiedWorkspaceId) return "aborted";
 		if (!input.promptOverride && relationModeling.hasChanges) {
 			throw new Error("在其他设备的项目里建卡时暂不能同时记录任务关系：请先移除关系草稿，建卡后在所属设备上补记。");
 		}
@@ -902,13 +934,19 @@ export function TaskEditorDialogForm({
 			},
 		});
 		const collected = fields as NewTaskFieldsForOwningPeerKanbanInstanceCreation | null;
-		if (!prepared || !collected) return false;
+		if (!prepared || !collected) return "aborted";
 		if (collected.fieldsNotTransferableToOwningInstance.length > 0) {
 			throw new Error(
 				`这些设置所属设备收不下，请先清除再提交：${collected.fieldsNotTransferableToOwningInstance.join("、")}。`,
 			);
 		}
 		setTaskEditorOperationStatusText("正在交给所属设备建卡…");
+		if (!input.isBatchItem) {
+			submissionProgress.advanceStage("peer_create", {
+				currentStageLabel: "正在交给所属设备建卡…",
+				diagnostics: { targetWorkspaceId: qualifiedWorkspaceId },
+			});
+		}
 		setIsTaskEditorPersisting(true);
 		const requested = {
 			title: collected.title,
@@ -946,6 +984,9 @@ export function TaskEditorDialogForm({
 			);
 		}
 		const createdTaskId = response.taskId;
+		// 对端卡片已落盘并清除了本条幂等键：批量创建必须立刻推进持久化剩余列表，
+		// 否则在随后的启动 RPC 在途期间刷新恢复会以新幂等键重复创建同一张卡。
+		input.onCardCreatedOnOwningPeer?.();
 		// 所属实例受理时给出的提醒（例如那台设备上没有所选的 agent、已有相似任务）原样告诉用户。
 		for (const warning of response.warnings ?? []) {
 			const message =
@@ -960,28 +1001,47 @@ export function TaskEditorDialogForm({
 		// 不让表单停在可再次提交的状态（再提交就是另一张卡）。编辑器中途被关掉也照常启动——用户点的是「创建并启动」。
 		let createdAt = response.taskIncarnationCreatedAtEpochMs ?? response.createdBacklogTaskCard?.createdAt ?? null;
 		let started = false;
+		let peerStartFailureMessage: string | null = null;
 		if (input.action !== "create") {
+			if (!input.isBatchItem) {
+				submissionProgress.advanceStage("starting_agent", {
+					currentStageLabel: "正在所属设备启动任务…",
+					diagnostics: { createdTaskId, targetWorkspaceId: qualifiedWorkspaceId },
+				});
+			}
 			try {
 				createdAt = await startCreatedTaskAgentSession(qualifiedWorkspaceId, createdTaskId, createdAt ?? undefined);
 				started = true;
 			} catch (startFailure) {
+				peerStartFailureMessage = `任务 ${createdTaskId} 已在所属设备上建好，但没有启动：${startFailure instanceof Error ? startFailure.message : String(startFailure)} 可以在看板上直接启动这张卡，不要再提交一次。`;
 				showAppToast({
 					intent: "danger",
-					message: `任务 ${createdTaskId} 已在所属设备上建好，但没有启动：${startFailure instanceof Error ? startFailure.message : String(startFailure)} 可以在看板上直接启动这张卡，不要再提交一次。`,
+					message: peerStartFailureMessage,
 				});
 			}
 		}
-		if (submissionOperationTokenRef.current !== input.operationToken) return true;
+		if (submissionOperationTokenRef.current !== input.operationToken) return "completed";
 		if (latestSubmissionInputRef.current !== input.inputSnapshot) {
-			setRelationAwareCreationError("任务已在所属设备上建好，后来填写的内容已保留；再次提交将创建另一张任务。");
-			return false;
+			const message = "任务已在所属设备上建好，后来填写的内容已保留；再次提交将创建另一张任务。";
+			setRelationAwareCreationError(message);
+			submissionProgress.fail(message, {
+				currentStageLabel: "任务已建好（输入有变更）",
+				diagnostics: { createdTaskId, targetWorkspaceId: qualifiedWorkspaceId },
+			});
+			return "card_created_but_failed";
 		}
 		const keepOpen = input.keepOpenOverride ?? createMore;
+		if (!input.isBatchItem) {
+			submissionProgress.complete({
+				currentStageLabel: peerStartFailureMessage ? "任务已建好（启动失败，已在看板提示）" : "任务已创建",
+			});
+			submissionProgress.clear();
+		}
 		if (!input.promptOverride) resetForCreateMore();
 		if (!keepOpen) onOpenChange(false);
 		if (input.action === "start_and_open" && started && createdAt !== null)
 			onOpenCreatedTaskWithRelations?.(qualifiedWorkspaceId, createdTaskId, createdAt);
-		return true;
+		return "completed";
 	};
 
 	const submitSingleTask = async (
@@ -990,6 +1050,8 @@ export function TaskEditorDialogForm({
 		keepOpenOverride?: boolean,
 		batchPromptsAfterCurrentCard?: string[],
 		acceptedBatchGestureCharacteristics?: WebUiUserDecisionClientCharacteristics,
+		batchProgress?: { index: number; total: number },
+		onBatchItemCardPersisted?: () => void,
 	) => {
 		if (
 			attachmentPreparationPendingRef.current ||
@@ -1055,16 +1117,73 @@ export function TaskEditorDialogForm({
 		setRelationAwareCreationError(null);
 		const isCreationInProjectOfAnotherKanbanInstance =
 			taskEditorMode === "create" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(targetWorkspaceId);
-		setTaskEditorOperationStatusText(
-			isCreationInProjectOfAnotherKanbanInstance
-				? "正在交给所属设备建卡…"
-				: automaticProjectAssignmentAnalysisEnabledForThisSubmission
-					? "正在分析项目归属…"
-					: "正在保存任务…",
-		);
+		const pendingStorageKey = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId ?? targetWorkspaceId);
+		const priorPending =
+			!isCreationInProjectOfAnotherKanbanInstance && taskEditorMode === "create"
+				? readPendingTaskEditorCreationSubmission(pendingStorageKey)
+				: null;
+		const initialStatusLabel = isCreationInProjectOfAnotherKanbanInstance
+			? "正在交给所属设备建卡…"
+			: !priorPending && automaticProjectAssignmentAnalysisEnabledForThisSubmission
+				? "正在分析项目归属…"
+				: taskEditorMode === "edit"
+					? "正在保存任务更改…"
+					: "正在保存任务…";
+		setTaskEditorOperationStatusText(initialStatusLabel);
+		const hasRelationWorkForSingleSubmission = !promptOverride && relationModeling.hasChanges;
+		let submissionOutcome: "pending" | "completed" | "failed" = "pending";
+		if (batchProgress) {
+			submissionProgress.update({
+				currentStageLabel: `正在创建第 ${batchProgress.index + 1}/${batchProgress.total} 个任务…`,
+				progressPercent: Math.min(
+					95,
+					Math.max(8, Math.round(((batchProgress.index + 0.3) / batchProgress.total) * 100)),
+				),
+				mergeDiagnostics: {
+					batchIndex: batchProgress.index + 1,
+					batchTotal: batchProgress.total,
+					targetWorkspaceId,
+				},
+			});
+		} else {
+			const stages: FloatingFormSubmissionStageSeed[] = isCreationInProjectOfAnotherKanbanInstance
+				? [
+						{ id: "peer_create", label: "交给所属设备建卡" },
+						...(action !== "create" ? [{ id: "starting_agent", label: "在所属设备启动任务" }] : []),
+					]
+				: taskEditorMode === "create"
+					? [
+							...(!priorPending && automaticProjectAssignmentAnalysisEnabledForThisSubmission
+								? [{ id: "project_assignment", label: "分析项目归属" }]
+								: []),
+							{ id: "saving_card", label: "保存任务卡" },
+							...(hasRelationWorkForSingleSubmission ? [{ id: "saving_relations", label: "保存任务关系" }] : []),
+						]
+					: [
+							...(automaticProjectAssignmentAnalysisEnabledForThisSubmission
+								? [{ id: "project_assignment", label: "分析项目归属" }]
+								: []),
+							{ id: "saving_card", label: "保存任务更改" },
+							...(relationModeling.hasChanges ? [{ id: "saving_relations", label: "保存任务关系" }] : []),
+							...(action !== "create" ? [{ id: "starting_agent", label: "启动任务会话" }] : []),
+						];
+			submissionProgress.begin({
+				currentStageLabel: initialStatusLabel,
+				activeStageId: stages[0]?.id,
+				stages,
+				autoCollapseOnStart: !(keepOpenOverride ?? createMore),
+				detailSummary: selectedTargetProjectDisplayName ? `目标项目：${selectedTargetProjectDisplayName}` : null,
+				diagnostics: {
+					mode: taskEditorMode,
+					action,
+					targetWorkspaceId,
+					baseRef: branchRef,
+				},
+			});
+		}
 		try {
 			if (isCreationInProjectOfAnotherKanbanInstance) {
-				return await submitNewTaskToOwningPeerKanbanInstance({
+				const peerOutcome = await submitNewTaskToOwningPeerKanbanInstance({
 					action,
 					submittingPrompt,
 					submittingTitle,
@@ -1072,11 +1191,19 @@ export function TaskEditorDialogForm({
 					keepOpenOverride,
 					inputSnapshot,
 					operationToken,
+					isBatchItem: Boolean(batchProgress),
+					onCardCreatedOnOwningPeer: onBatchItemCardPersisted,
 				});
+				if (peerOutcome === "completed") {
+					submissionOutcome = "completed";
+					return "completed" as const;
+				}
+				if (peerOutcome === "card_created_but_failed") {
+					submissionOutcome = "failed";
+					return "card_created_but_failed" as const;
+				}
+				return "failed" as const;
 			}
-			const pendingStorageKey = taskEditorPendingCreationStorageKey(editorSessionWorkspaceId ?? targetWorkspaceId);
-			const priorPending =
-				taskEditorMode === "create" ? readPendingTaskEditorCreationSubmission(pendingStorageKey) : null;
 			const assignment = priorPending
 				? { workspaceId: priorPending.workspaceId, baseRef: priorPending.request.newTaskCard.baseRef }
 				: automaticProjectAssignmentAnalysisEnabledForThisSubmission
@@ -1095,6 +1222,12 @@ export function TaskEditorDialogForm({
 					: { workspaceId: targetWorkspaceId, baseRef: branchRef };
 			if (!assignment) return false;
 			setTaskEditorOperationStatusText("正在保存任务…");
+			if (!batchProgress) {
+				submissionProgress.advanceStage("saving_card", {
+					currentStageLabel: taskEditorMode === "edit" ? "正在保存任务更改…" : "正在保存任务卡…",
+					diagnostics: { workspaceId: assignment.workspaceId, baseRef: assignment.baseRef },
+				});
+			}
 			if (taskEditorMode === "create" && !priorPending)
 				await ensureOneRuntimeAllocatedTaskIdReadyForTaskEditorSubmission(assignment.workspaceId);
 			if (attachmentPreparationPendingRef.current || latestSubmissionInputRef.current !== inputSnapshot)
@@ -1152,40 +1285,143 @@ export function TaskEditorDialogForm({
 					};
 					savePendingTaskEditorCreationSubmission(pendingStorageKey, pending);
 				}
-				pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef.current.add(pending.request.submissionId);
-				const confirmedTaskCreationSubmissionStatus = await confirmTaskEditorCreationCardPersistence(pending);
-				clearConfirmedPendingTaskEditorCreationSubmission(pendingStorageKey, pending.request.submissionId);
-				onTaskCreationCardPersisted?.(
-					pending.workspaceId,
-					pending.request.newTaskCard,
-					pending.request.suggestNameAfterCreation === true,
+				const activePending = pending;
+				pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef.current.add(activePending.request.submissionId);
+				let cardPersistedHandled = false;
+				const handleCardPersistedOnce = () => {
+					if (cardPersistedHandled) return;
+					cardPersistedHandled = true;
+					clearConfirmedPendingTaskEditorCreationSubmission(pendingStorageKey, activePending.request.submissionId);
+					onTaskCreationCardPersisted?.(
+						activePending.workspaceId,
+						activePending.request.newTaskCard,
+						activePending.request.suggestNameAfterCreation === true,
+					);
+				};
+				const confirmedTaskCreationSubmissionStatus = await confirmTaskEditorCreationCardPersistence(
+					activePending,
+					{
+						waitForRelationsCompletion: true,
+						onCardPersisted: handleCardPersistedOnce,
+						onStatusUpdate: (status) => {
+							if (batchProgress || submissionOperationTokenRef.current !== operationToken) return;
+							if (status.phase === "saving_relations") {
+								setTaskEditorOperationStatusText("正在保存任务关系…");
+								submissionProgress.advanceStage("saving_relations", {
+									currentStageLabel: "正在保存任务关系…",
+									addStageLabelIfMissing: "保存任务关系",
+									detail: status.lastError ?? status.recoveryCondition,
+									diagnostics: {
+										submissionId: status.submissionId,
+										taskId: status.taskId,
+										phase: status.phase,
+										cardPersisted: status.cardPersisted,
+										relationsCompleted: status.relationsCompleted,
+									},
+								});
+							} else if (status.phase === "saving_card") {
+								submissionProgress.update({
+									currentStageLabel: "正在保存任务卡…",
+									mergeDiagnostics: {
+										submissionId: status.submissionId,
+										taskId: status.taskId,
+										phase: status.phase,
+									},
+								});
+							} else {
+								submissionProgress.update({
+									detailSummary: status.lastError ?? status.recoveryCondition ?? undefined,
+									mergeDiagnostics: {
+										submissionId: status.submissionId,
+										taskId: status.taskId,
+										phase: status.phase,
+										cardPersisted: status.cardPersisted,
+										relationsCompleted: status.relationsCompleted,
+										lastError: status.lastError,
+										recoveryCondition: status.recoveryCondition,
+									},
+								});
+							}
+						},
+					},
 				);
+				handleCardPersistedOnce();
 				if (automaticProjectAssignmentAnalysisEnabledForThisSubmission && !priorPending)
 					rememberTaskProjectAssignmentAnalysisAccepted(
-						pending.workspaceId,
-						pending.request.newTaskCard.id,
+						activePending.workspaceId,
+						activePending.request.newTaskCard.id,
 						submittingTitle,
 						submittingPrompt,
 					);
-				if (submissionOperationTokenRef.current !== operationToken) return true;
-				if (
-					!isSubmittedInputStillCurrent() ||
-					(priorPending &&
-						(priorPending.editorDraftWasExplicitlyDiscarded ||
-							priorPending.editorInputSnapshot !== inputSnapshot))
-				) {
-					setRelationAwareCreationError("原创建请求已确认保存，后来填写的内容已保留；再次提交将创建独立新任务。");
+				if (submissionOperationTokenRef.current !== operationToken) {
+					submissionOutcome = "completed";
+					return true;
+				}
+				const submittedInputStillCurrent =
+					isSubmittedInputStillCurrent() &&
+					!(
+						priorPending &&
+						(priorPending.editorDraftWasExplicitlyDiscarded || priorPending.editorInputSnapshot !== inputSnapshot)
+					);
+				if (!confirmedTaskCreationSubmissionStatus.relationsCompleted) {
+					const reason =
+						confirmedTaskCreationSubmissionStatus.lastError ??
+						confirmedTaskCreationSubmissionStatus.recoveryCondition ??
+						"关联关系尚未完成保存。";
+					const message = `任务卡 ${activePending.request.newTaskCard.id} 已保存，但关联关系尚未完成：${reason} 请勿重复提交；可在任务详情中查看或由后台继续恢复。`;
+					submissionOutcome = "failed";
+					setRelationAwareCreationError(message);
+					notifyError(message);
+					submissionProgress.fail(message, {
+						stageId: "saving_relations",
+						currentStageLabel: "关联关系尚未完成",
+						diagnostics: {
+							submissionId: activePending.request.submissionId,
+							taskId: activePending.request.newTaskCard.id,
+							phase: confirmedTaskCreationSubmissionStatus.phase,
+							cardPersisted: true,
+							relationsCompleted: false,
+							lastError: confirmedTaskCreationSubmissionStatus.lastError,
+							recoveryCondition: confirmedTaskCreationSubmissionStatus.recoveryCondition,
+						},
+					});
+					// 卡片已落盘：若用户未再修改输入则清空原草稿，杜绝再次点击提交产生第二张卡。
+					if (!promptOverride && submittedInputStillCurrent) {
+						relationModeling.discard();
+						resetForCreateMore();
+					}
 					return false;
 				}
+				if (!submittedInputStillCurrent) {
+					const message = "原创建请求已确认保存，后来填写的内容已保留；再次提交将创建独立新任务。";
+					submissionOutcome = "failed";
+					setRelationAwareCreationError(message);
+					submissionProgress.fail(message, {
+						currentStageLabel: "任务已保存（输入有变更）",
+						diagnostics: {
+							submissionId: activePending.request.submissionId,
+							taskId: activePending.request.newTaskCard.id,
+						},
+					});
+					return false;
+				}
+				submissionOutcome = "completed";
+				if (!batchProgress) {
+					submissionProgress.complete({ currentStageLabel: "任务已创建" });
+					submissionProgress.clear();
+				}
 				if (!promptOverride) relationModeling.discard();
-				const keepOpen = pending.keepEditorOpenAfterPersistence;
+				const keepOpen = activePending.keepEditorOpenAfterPersistence;
 				if (!promptOverride) resetForCreateMore();
 				if (!keepOpen) onOpenChange(false);
-				if (pending.openTaskAfterPersistence && confirmedTaskCreationSubmissionStatus.phase !== "identity_conflict")
+				if (
+					activePending.openTaskAfterPersistence &&
+					confirmedTaskCreationSubmissionStatus.phase !== "identity_conflict"
+				)
 					onOpenCreatedTaskWithRelations?.(
-						pending.workspaceId,
-						pending.request.newTaskCard.id,
-						pending.request.newTaskCard.createdAt,
+						activePending.workspaceId,
+						activePending.request.newTaskCard.id,
+						activePending.request.newTaskCard.createdAt,
 					);
 				return true;
 			}
@@ -1210,6 +1446,11 @@ export function TaskEditorDialogForm({
 			if (!isSubmittedInputStillCurrent())
 				throw new Error("提交期间输入又有更改，新的草稿已保留，请核对后再次保存。");
 			if (relationModeling.hasChanges && characteristics) {
+				setTaskEditorOperationStatusText("正在保存任务关系…");
+				submissionProgress.advanceStage("saving_relations", {
+					currentStageLabel: "正在保存任务关系…",
+					diagnostics: { taskId, workspaceId: assignment.workspaceId },
+				});
 				await relationModeling.applyToTask(taskId, characteristics, assignment.workspaceId);
 				// 保存只消费本次关系草稿；随后出现的真实输入仍按原快照保护。
 				acceptedRelationSavedInputSnapshot = JSON.stringify({
@@ -1229,10 +1470,17 @@ export function TaskEditorDialogForm({
 					submittingPrompt,
 				);
 			if (action !== "create") {
+				submissionProgress.advanceStage("starting_agent", {
+					currentStageLabel: "正在启动任务会话…",
+					diagnostics: { taskId, workspaceId: assignment.workspaceId },
+				});
 				const createdAt = await startCreatedTaskAgentSession(assignment.workspaceId, taskId);
 				if (action === "start_and_open")
 					onOpenCreatedTaskWithRelations?.(assignment.workspaceId, taskId, createdAt);
 			}
+			submissionOutcome = "completed";
+			submissionProgress.complete({ currentStageLabel: "任务更改已保存" });
+			submissionProgress.clear();
 			relationModeling.discard();
 			if (!isSubmittedInputStillCurrent()) return true;
 			if (!keepOpenOverride) onOpenChange(false);
@@ -1241,8 +1489,17 @@ export function TaskEditorDialogForm({
 		} catch (failure) {
 			const message = failure instanceof Error ? failure.message : String(failure);
 			if (submissionOperationTokenRef.current === operationToken) {
+				submissionOutcome = "failed";
 				setRelationAwareCreationError(message);
 				notifyError(message);
+				submissionProgress.fail(message, {
+					diagnostics: {
+						mode: taskEditorMode,
+						action,
+						targetWorkspaceId,
+						...(batchProgress ? { batchIndex: batchProgress.index + 1, batchTotal: batchProgress.total } : {}),
+					},
+				});
 			}
 			return false;
 		} finally {
@@ -1252,6 +1509,9 @@ export function TaskEditorDialogForm({
 				setIsRelationAwareCreationInFlight(false);
 				setIsTaskEditorPersisting(false);
 				setTaskEditorOperationStatusText(null);
+				if (submissionOutcome === "pending") {
+					submissionProgress.clear();
+				}
 			}
 		}
 	};
@@ -1343,6 +1603,31 @@ export function TaskEditorDialogForm({
 		const reconcile = async () => {
 			if (reading || submissionInFlightRef.current) return;
 			reading = true;
+			let lockedSubmissionForReconcile = false;
+			let reconcileProgressStarted = false;
+			const acquireReconcileSubmissionLock = (stageLabel: string, stageId: "saving_card" | "saving_relations") => {
+				if (!lockedSubmissionForReconcile) {
+					lockedSubmissionForReconcile = true;
+					submissionInFlightRef.current = true;
+					setIsRelationAwareCreationInFlight(true);
+					setIsTaskEditorPersisting(true);
+				}
+				setTaskEditorOperationStatusText(stageLabel);
+				if (!reconcileProgressStarted) {
+					reconcileProgressStarted = true;
+					submissionProgress.begin({
+						currentStageLabel: stageLabel,
+						stages: [
+							{ id: "saving_card", label: "核验任务卡保存" },
+							{ id: "saving_relations", label: "等待关联关系落盘" },
+						],
+						activeStageId: stageId,
+						autoCollapseOnStart: false,
+					});
+				} else {
+					submissionProgress.advanceStage(stageId, { currentStageLabel: stageLabel });
+				}
+			};
 			try {
 				const pending = readPendingTaskEditorCreationSubmission(key);
 				if (!pending) return;
@@ -1359,23 +1644,92 @@ export function TaskEditorDialogForm({
 					pendingSubmissionConnectionWasUnavailableRef.current = false;
 					pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef.current.delete(pending.request.submissionId);
 				}
+				let cardPersistedHandled = false;
+				const handleReconciledCardPersistedOnce = () => {
+					if (cardPersistedHandled) return;
+					cardPersistedHandled = true;
+					clearConfirmedPendingTaskEditorCreationSubmission(key, pending.request.submissionId);
+					onTaskCreationCardPersisted?.(pending.workspaceId, pending.request.newTaskCard, false);
+				};
 				if (
 					!status &&
 					!pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef.current.has(pending.request.submissionId)
 				) {
 					pendingSubmissionIdsAttemptedInCurrentRecoveryRoundRef.current.add(pending.request.submissionId);
-					status = await confirmTaskEditorCreationCardPersistence(pending);
+					acquireReconcileSubmissionLock("正在核验原创建请求…", "saving_card");
+					status = await confirmTaskEditorCreationCardPersistence(pending, {
+						waitForRelationsCompletion: true,
+						onCardPersisted: handleReconciledCardPersistedOnce,
+						onStatusUpdate: (nextStatus) => {
+							if (cancelled || editorDialogGenerationRef.current !== generation) return;
+							if (nextStatus.phase === "saving_relations") {
+								setTaskEditorOperationStatusText("正在保存任务关系…");
+								submissionProgress.advanceStage("saving_relations", {
+									currentStageLabel: "正在保存任务关系…",
+									detail: nextStatus.lastError ?? nextStatus.recoveryCondition,
+								});
+							}
+						},
+					});
+				} else if (
+					status?.cardPersisted &&
+					!status.relationsCompleted &&
+					(status.phase === "saving_relations" || status.phase === "saving_card")
+				) {
+					// 卡片已落盘但关系仍在写入（含刚写完卡、phase 尚未翻到 saving_relations 的瞬态窗口）：
+					// 先锁住编辑器防重复建卡，再清本地 pending 键并等关系完成。
+					acquireReconcileSubmissionLock("正在等待任务关系落盘…", "saving_relations");
+					handleReconciledCardPersistedOnce();
+					status = await confirmTaskEditorCreationCardPersistence(pending, {
+						waitForRelationsCompletion: true,
+						onStatusUpdate: (nextStatus) => {
+							if (cancelled || editorDialogGenerationRef.current !== generation) return;
+							if (nextStatus.phase === "saving_relations") {
+								submissionProgress.advanceStage("saving_relations", {
+									currentStageLabel: "正在保存任务关系…",
+									detail: nextStatus.lastError ?? nextStatus.recoveryCondition,
+								});
+							}
+						},
+					});
 				}
 				if (
 					cancelled ||
-					submissionInFlightRef.current ||
+					(submissionInFlightRef.current && !lockedSubmissionForReconcile) ||
 					editorDialogGenerationRef.current !== generation ||
 					!status?.cardPersisted
 				)
 					return;
-				clearConfirmedPendingTaskEditorCreationSubmission(key, pending.request.submissionId);
-				onTaskCreationCardPersisted?.(pending.workspaceId, pending.request.newTaskCard, false);
+				handleReconciledCardPersistedOnce();
 				if (pending.editorDraftWasExplicitlyDiscarded) return;
+				if (!status.relationsCompleted) {
+					const reason = status.lastError ?? status.recoveryCondition ?? "关联关系尚未完成保存。";
+					const message = `原创建请求的任务卡 ${pending.request.newTaskCard.id} 已保存，但关联关系尚未完成：${reason} 请勿重复提交；可在任务详情中查看或由后台继续恢复。`;
+					setRelationAwareCreationError(message);
+					if (reconcileProgressStarted) {
+						submissionProgress.fail(message, {
+							stageId: "saving_relations",
+							currentStageLabel: "关联关系尚未完成",
+							diagnostics: {
+								submissionId: pending.request.submissionId,
+								taskId: pending.request.newTaskCard.id,
+								phase: status.phase,
+							},
+						});
+					}
+					if (
+						latestSubmissionInputRef.current === inputAtRead &&
+						pending.editorInputSnapshot === inputAtRead &&
+						!pending.batchPromptsAfterCurrentCard
+					) {
+						relationModeling.discard();
+						resetForCreateMore();
+					}
+					return;
+				}
+				if (reconcileProgressStarted) {
+					submissionProgress.clear();
+				}
 				if (latestSubmissionInputRef.current !== inputAtRead || pending.editorInputSnapshot !== inputAtRead) {
 					setRelationAwareCreationError("原创建请求已确认保存，后来填写的内容已保留；再次提交将创建独立新任务。");
 					return;
@@ -1408,11 +1762,21 @@ export function TaskEditorDialogForm({
 						pending.request.newTaskCard.createdAt,
 					);
 			} catch (error) {
-				if (!cancelled)
-					setRelationAwareCreationError(
-						`正在核验原创建请求，输入已保留：${error instanceof Error ? error.message : String(error)}`,
-					);
+				if (!cancelled) {
+					const message = `正在核验原创建请求，输入已保留：${error instanceof Error ? error.message : String(error)}`;
+					setRelationAwareCreationError(message);
+					if (reconcileProgressStarted) {
+						submissionProgress.fail(message);
+					}
+				}
 			} finally {
+				if (lockedSubmissionForReconcile && editorDialogGenerationRef.current === generation) {
+					submissionInFlightRef.current = false;
+					setIsRelationAwareCreationInFlight(false);
+					setIsTaskEditorPersisting(false);
+					setTaskEditorOperationStatusText(null);
+					submissionProgress.clearIfRunning();
+				}
 				reading = false;
 			}
 		};
@@ -1497,25 +1861,70 @@ export function TaskEditorDialogForm({
 					}),
 				);
 			saveRemainingBatch(prompts);
+			if (prompts.length > 0) {
+				submissionProgress.begin({
+					currentStageLabel: `正在创建第 1/${prompts.length} 个任务…`,
+					progressPercent: 8,
+					autoCollapseOnStart: !createMore,
+					detailSummary: selectedTargetProjectDisplayName
+						? `目标项目：${selectedTargetProjectDisplayName} · 共 ${prompts.length} 个任务`
+						: `共 ${prompts.length} 个任务`,
+					diagnostics: {
+						mode: "multi",
+						action,
+						total: prompts.length,
+						targetWorkspaceId,
+					},
+				});
+			}
 			for (let index = 0; index < prompts.length; index++) {
-				const saved = await submitSingleTask(
+				const remainingAfterCurrent = prompts.slice(index + 1);
+				let batchItemAlreadyPersisted = false;
+				const result = await submitSingleTask(
 					action,
 					prompts[index],
 					true,
-					prompts.slice(index + 1),
+					remainingAfterCurrent,
 					batchGestureCharacteristics,
+					{ index, total: prompts.length },
+					() => {
+						batchItemAlreadyPersisted = true;
+						if (remainingAfterCurrent.length > 0) {
+							saveRemainingBatch(remainingAfterCurrent);
+						} else {
+							localStorage.removeItem(batchStorageKey);
+						}
+					},
 				);
 				if (editorDialogGenerationRef.current !== generation) return;
-				if (!saved) {
+				if (
+					result === "card_created_but_failed" ||
+					(batchItemAlreadyPersisted && result !== true && result !== "completed")
+				) {
+					if (remainingAfterCurrent.length > 0) {
+						saveRemainingBatch(remainingAfterCurrent);
+						setTaskPrompts(remainingAfterCurrent);
+					} else {
+						localStorage.removeItem(batchStorageKey);
+						setTaskPrompts([""]);
+					}
+					submissionProgress.clearIfRunning();
+					return;
+				}
+				if (result !== true && result !== "completed") {
+					submissionProgress.clearIfRunning();
 					setTaskPrompts(prompts.slice(index));
 					return;
 				}
-				saveRemainingBatch(prompts.slice(index + 1));
+				saveRemainingBatch(remainingAfterCurrent);
 			}
 			localStorage.removeItem(batchStorageKey);
+			submissionProgress.complete({ currentStageLabel: `已完成 ${prompts.length} 个任务创建` });
+			submissionProgress.clear();
 			if (createMore) resetForCreateMore();
 			else onOpenChange(false);
 		} finally {
+			submissionProgress.clearIfRunning();
 			batchSubmissionInFlightRef.current = false;
 		}
 	};
@@ -1968,7 +2377,12 @@ export function TaskEditorDialogForm({
 			<NonModalFloatingFormWindow
 				verificationAnchor="task-editor-floating-window"
 				collapseControlLabel="任务编辑器"
-				ownershipLabel={[editorSessionWorkspaceId, editingTaskId].filter(Boolean).join(" / ")}
+				ownershipLabel={
+					taskEditorMode === "edit"
+						? [selectedTargetProjectDisplayName, editingTaskId].filter(Boolean).join(" / ") || undefined
+						: (selectedTargetProjectDisplayName ?? undefined)
+				}
+				submissionProgress={submissionProgress.progress}
 				open={open}
 				onOpenChange={handleDialogOpenChange}
 				title={dialogTitle}
@@ -2013,7 +2427,7 @@ export function TaskEditorDialogForm({
 											{
 												key: "project",
 												label: "所属项目",
-												summary: targetWorkspaceId ?? "未选择",
+												summary: selectedTargetProjectDisplayName ?? "未选择",
 												content: effectiveProjectField ? (
 													<TaskCreationTargetProjectFieldControl
 														taskCreationTargetProjectField={effectiveProjectField}
@@ -2104,7 +2518,11 @@ export function TaskEditorDialogForm({
 													key={`task-prompt-composer-${editorSessionWorkspaceId}-${editingTaskId}-${composerResetKey}`}
 													value={promptDraft}
 													onValueChange={setPromptDraft}
-													onValueBlur={() => propagatePromptDraft(promptDraft)}
+													onValueBlur={() => {
+														if (!submissionInFlightRef.current) {
+															propagatePromptDraft(promptDraft);
+														}
+													}}
 													images={images}
 													onImagesChange={onImagesChange}
 													allowFileAttachments
@@ -2418,12 +2836,7 @@ export function TaskEditorDialogForm({
 											variant="primary"
 											size="sm"
 											onClick={handleCreateAndStartAll}
-											disabled={
-												validTaskCount === 0 ||
-												!branchRef ||
-												Boolean(codexReasoningEffortValidationError) ||
-												Boolean(selectedTaskCreationTargetUnavailableReason)
-											}
+											disabled={primaryActionDisabled}
 										>
 											<span className="inline-flex items-center">
 												Start {validTaskCount} {taskCountLabel}

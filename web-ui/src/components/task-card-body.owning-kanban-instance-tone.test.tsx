@@ -8,6 +8,8 @@ import type { RuntimeProjectSummary } from "@/runtime/types";
 import type { BoardCard } from "@/types";
 
 vi.mock("@/runtime/local-kanban-instance-identity-query", () => ({
+	getCachedLocalKanbanInstanceIdentity: () => null,
+	subscribeLocalKanbanInstanceIdentity: () => () => {},
 	readLocalKanbanInstanceIdentity: vi.fn(async () => ({
 		persistentKanbanInstanceId: "wsbwsbwsbwsb",
 		displayName: "ws-b",

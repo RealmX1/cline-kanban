@@ -752,3 +752,61 @@ export function applyMostRecentlyLaunchedAgentSessionAgentIdToTask(
 	});
 	return updated ? { board: { ...board, columns }, updated: true } : { board, updated: false };
 }
+
+export interface RuntimeApplyAutomaticTaskNameBackfillTitleResult {
+	board: RuntimeBoardData;
+	task: RuntimeBoardCard | null;
+	updated: boolean;
+}
+
+// 后台自动命名回填专用窄更新：只改写标题、名称版本号与 updatedAt，绝不经过用户编辑入口
+// `updateTask`——后者会把 `codexConfigurationPermissionSelectionSource` 等字段改写为 `"task_local"`。
+// 对缺失 `taskDescriptionLastUpdatedAt` 的旧卡固化改名前的 `updatedAt` 作为回落排序键，
+// 防止仅自动改名就把旧卡顶到 Backlog 排序最前面。
+export function applyAutomaticTaskNameBackfillTitle(
+	board: RuntimeBoardData,
+	taskId: string,
+	suggestedTitle: string,
+	now: number = Date.now(),
+): RuntimeApplyAutomaticTaskNameBackfillTitleResult {
+	const normalizedTaskId = taskId.trim();
+	if (!normalizedTaskId) {
+		return { board, task: null, updated: false };
+	}
+	let updatedTask: RuntimeBoardCard | null = null;
+	let matchedTask: RuntimeBoardCard | null = null;
+	const columns = board.columns.map((column) => {
+		let columnUpdated = false;
+		const cards = column.cards.map((card) => {
+			if (card.id !== normalizedTaskId) {
+				return card;
+			}
+			matchedTask = card;
+			const nextTitle = resolveTaskTitle(suggestedTitle, card.prompt);
+			if (nextTitle === card.title) {
+				return card;
+			}
+			columnUpdated = true;
+			const nextTask: RuntimeBoardCard = {
+				...card,
+				title: nextTitle,
+				taskNameVersion: (card.taskNameVersion ?? 0) + 1,
+				updatedAt: now,
+				...(card.taskDescriptionLastUpdatedAt === undefined
+					? { taskDescriptionLastUpdatedAt: resolveTaskDescriptionLastUpdatedAt(card) }
+					: {}),
+			};
+			updatedTask = nextTask;
+			return nextTask;
+		});
+		return columnUpdated ? { ...column, cards } : column;
+	});
+	if (!updatedTask) {
+		return { board, task: matchedTask, updated: false };
+	}
+	return {
+		board: { ...board, columns },
+		task: updatedTask,
+		updated: true,
+	};
+}

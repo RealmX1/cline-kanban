@@ -4,8 +4,55 @@
 
 | 文件后缀 | Vitest project | 执行约定 |
 | --- | --- | --- |
-| `*.test.ts` | `precommit-safe` | 普通测试；允许在每个测试独占的临时目录中读写，也允许通过统一 fixture 使用真实 Git。最多两个 workers。 |
-| `*.integration.test.ts` | `runtime-integration` | 真实 server、CLI、WebSocket、PTY 或需要完整进程生命周期的测试。单 worker 串行。 |
+| `*.test.ts` | `precommit-safe` | 普通测试；允许在每个测试独占的临时目录中读写，也允许通过统一 fixture 使用真实 Git。独占 `heavy-test` 槽位且 ≥ 8 核时最多 4 workers，否则 2 workers。 |
+| `*.integration.test.ts`（默认） | `runtime-integration-parallel` | 独立 temp dir + 随机端口的隔离集成测试。`fileParallelism: true`，独占 `heavy-test` 槽位且 ≥ 6 核时最多 3 workers，否则 2 workers。 |
+| `*.integration.test.ts`（显式清单） | `runtime-integration-serial` | `test/runtime-integration-serial-files.ts` 清单（tmux、真实 PTY host、Playwright、打包态运行时、canary 与墙钟/RSS 绊线）。单 worker 严格串行。 |
+
+> **向下兼容**：`--project runtime-integration` 由 canary runner 自动展开为 `--project runtime-integration-parallel --project runtime-integration-serial`，既有命令与单文件调用方式完全不变。
+
+## 宿主测试资源并发闸门与受影响检查（Tier 1）
+
+为防止多 worktree / 同机多 Kanban 实例并发全量测试把宿主压至高负载假红，根测试、`web:test` 与 `typecheck`/`web:typecheck` 默认接入宿主机共享并发闸门（`test/utilities/host-test-resource-concurrency-gate.ts`，POSIX 锁根 `/tmp/cline-kanban-host-test-gate-<uid>/`）：
+
+- `heavy-test`（默认容量 `1`，`KANBAN_TEST_HEAVY_SLOT_LIMIT`）：全量根测试套件（`check:full` / `test:full`）、`runtime-integration-serial` 与未限定/宽范围集成测试；独占持有期间设置 `KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE=1`；
+- `medium-test`（默认容量 `1`，`KANBAN_TEST_MEDIUM_SLOT_LIMIT`）：`web:test:full`、`web:test related`、> 12 文件的 `web:test`、纯 `precommit-safe` 关联/目录/批量/全单测（`npm run test:precommit`、`check:task` 单测）以及 > 12 文件的显式非串行隔离并行集成测试（`--project runtime-integration-parallel` 或 `check:task` 选中的非串行集成集）；以保守 `maxWorkers: 2` 运行，彻底避免被 25+ 分钟的根全量/列车队头阻塞；
+- `light-test`（默认容量 `3`，`KANBAN_TEST_LIGHT_SLOT_LIMIT`）：显式传入 ≤ 12 个非串行测试文件的定向运行；
+- `typecheck`（默认容量 `2`，`KANBAN_TEST_TYPECHECK_SLOT_LIMIT`）：`tsc --noEmit`（自动启用工作树外增量缓存 `~/.cline/kanban-test-ephemeral/tsc-cache/`）。
+- 环境变量：`KANBAN_TEST_RESOURCE_GATE=off` 跳过闸门（CI 与隔离测试子进程默认豁免）、`KANBAN_TEST_RESOURCE_GATE_DIR` 覆盖锁根、`KANBAN_TEST_LOW_PRIORITY=1` 降低后台测试优先级、`KANBAN_TSC_INCREMENTAL=off` 关闭增量缓存、`KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES` 覆盖 `check:task` 的 `precommit-safe` 单测扇出上限（默认 `60`，`0` 为不设上限）。
+
+日常单卡开发与 RVF 前检优先使用受影响检查（Tier 1），避免重复全量回归与无关的 `web:test`：
+
+```bash
+npm run check:task                # biome + 增量 typecheck + 按需 web:typecheck/web:test + 受影响根单测与领域集成测试
+npm run test:affected             # 仅跑受影响测试部分（含 --base <ref> / --json-plan）
+npm run check:full                # 显式全量检查（biome + typecheck + 根全套测试）
+npm run test:full                 # 显式全量根测试（支持透传 -- --project runtime-integration-parallel 等参数）
+npm run web:test:full             # 显式全量前端测试
+npm run test:integration:parallel # 仅跑可并行集成测试档（看板 Agent 需带 KANBAN_ALLOW_FULL_TEST_SUITE=1 或经 test:full）
+npm run test:integration:serial   # 仅跑串行集成测试档（看板 Agent 需带 KANBAN_ALLOW_FULL_TEST_SUITE=1 或经 test:full）
+npm run test:profile:slow         # 输出慢测试 Top 20 榜单
+```
+
+**全量重型测试可达性护栏**：为防止看板任务 Agent 或简化 RVF 审核席习惯性误跑全量重型回归：
+- 简化 RVF 审核席启动器自动注入 `KANBAN_RVF_REVIEWER_SESSION=1` 并剥离 `KANBAN_ALLOW_FULL_TEST_SUITE`，所有无文件过滤的全量套件一律硬拦截（仅允许定向单文件与 `vitest related`）。
+- 看板任务 Agent 会话（存在 `KANBAN_TASK_ID` / `CLINE_KANBAN_TASK_ID` 且非 CI、非本机部署 `KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID`）默认拦截无文件过滤的 `npm run check`、`npm test`、`npm run test:integration*` 与 `npm run web:test`，引导改用 `npm run check:task` / `npm run test:affected` / `npm run test:precommit` 或显式 `npm run check:full` / `npm run test:full` / `npm run web:test:full`（或 `KANBAN_ALLOW_FULL_TEST_SUITE=1`）。普通人工终端与 CI 不受影响。
+
+完整架构与 Phase 2 集中测试列车契约见 [docs/mainline-test-train-and-resource-gated-testing.md](../docs/mainline-test-train-and-resource-gated-testing.md)。
+
+## 测试输出模式
+
+看板任务 Agent 会话自动使用紧凑输出。普通终端与 CI 沿用工具默认值，显式设置 `KANBAN_TEST_OUTPUT` 可覆盖自动选择。
+
+```bash
+KANBAN_TEST_OUTPUT=compact npm run check
+KANBAN_TEST_OUTPUT=compact npm run test:guarded -- --project precommit-safe <file>
+KANBAN_TEST_OUTPUT=compact npm run web:test -- <file> -t '<用例名>'
+KANBAN_TEST_OUTPUT=full npm run web:test -- <file>
+```
+
+紧凑模式在 Vitest 保留最终计数、失败用例 stdout/stderr、错误与堆栈，并显示根测试软档告警及 GitHub Actions 注解。整轮出现未处理错误时，会补发 Vitest 已捕获的相关文件日志。错误缺少文件归属时，会补发未完成文件及无归属的日志。Biome 显示 error 和检查摘要。根测试继续经过静态策略与宿主仓 canary。`full` 恢复 Vitest 默认 reporter 与用例日志，并显示 Biome 的 warning/info。命令行 `--reporter` 会按 Vitest 自身规则替换配置里的 reporter 列表。
+
+排查通过用例日志时，直接设置 `KANBAN_TEST_OUTPUT=full` 可同时恢复默认 reporter 和日志输出。单独传 `--reporter` 或 `--silent=false` 只会覆盖对应一项配置。
 
 ## Git 测试必须使用统一 fixture
 

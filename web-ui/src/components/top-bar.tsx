@@ -18,7 +18,6 @@ import {
 	Plus,
 	Settings,
 	Terminal,
-	Trash2,
 } from "lucide-react";
 import { useState } from "react";
 import { ConnectionRetryIndicator, type ConnectionRetrySessionView } from "@/components/connection-retry-indicator";
@@ -40,6 +39,7 @@ import {
 } from "@/components/top-bar-project-switcher/top-bar-project-switcher";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
+import { DeletedTaskHistoryIcon } from "@/components/ui/deleted-task-history-icon";
 import { Spinner } from "@/components/ui/spinner";
 import { TaskRetainedCommittedLineChangeIndicator } from "@/components/ui/task-retained-committed-line-change-indicator";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -296,6 +296,7 @@ export function TopBar({
 	bugReportTriggerButton,
 	dailyWorkProgressSummaryControl,
 	notificationCenter,
+	peerInstanceStatusControl,
 	postDeployVerificationPendingCount,
 	onOpenPostDeployVerification,
 }: {
@@ -361,6 +362,8 @@ export function TopBar({
 	dailyWorkProgressSummaryControl?: React.ReactNode;
 	// 全局通知铃铛（跨 repo）：由 App.tsx 渲染 <NotificationCenter/> 后作为 slot 传入，始终可见。
 	notificationCenter?: React.ReactNode;
+	// 跨实例互联状态指示器 + 快捷状态 Popover（方案 B）：未展开前仅消费既有 projects 推流。
+	peerInstanceStatusControl?: React.ReactNode;
 	// null/undefined 表示尚未加载或没有部署记录；number（含 0）保留当前及历史部署的唯一入口。
 	postDeployVerificationPendingCount?: number | null;
 	onOpenPostDeployVerification?: () => void;
@@ -688,6 +691,7 @@ export function TopBar({
 
 					{/* 图标和计数共用常驻边界，当前或历史部署均可从此展开面板。 */}
 					<RuntimeSystemLoadAndRuntimeStatus isMobile={isMobile} />
+					{peerInstanceStatusControl}
 					{onOpenPostDeployVerification && postDeployVerificationPendingCount != null ? (
 						<Tooltip
 							side="bottom"
@@ -707,7 +711,7 @@ export function TopBar({
 								className={cn("ml-0.5 shrink-0 gap-1!", isMobile && MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME)}
 							>
 								{postDeployVerificationPendingCount > 0 ? (
-									<span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-status-orange px-1 text-[11px] font-semibold text-black">
+									<span className="inline-flex min-w-[18px] items-center justify-center rounded-full bg-status-orange px-1 text-[11px] font-semibold text-status-orange-fg">
 										{postDeployVerificationPendingCount}
 									</span>
 								) : null}
@@ -783,7 +787,7 @@ export function TopBar({
 							<Button
 								variant="ghost"
 								size="sm"
-								icon={<Trash2 size={16} />}
+								icon={<DeletedTaskHistoryIcon size={16} />}
 								aria-label="查看已删除 Task"
 								onClick={onOpenPermanentlyDeletedTaskHistory}
 								data-verification-anchor="permanently-deleted-task-history-top-bar-entry"

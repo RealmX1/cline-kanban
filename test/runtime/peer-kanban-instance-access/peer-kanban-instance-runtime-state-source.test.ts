@@ -255,10 +255,12 @@ describe("聚合方状态源", () => {
 			source.listPeerProjectSummaries().map((project) => [project.id, project.owningPeerKanbanInstance]),
 		);
 		expect(owners["aaaaaaaaaaaa~proj"]).toMatchObject({
+			grantId: "grant-aaaaaaaaaaaa",
 			grantedPermissionLevel: "operate",
 			acceptsNewTasksFromPeerInstances: false,
 		});
 		expect(owners["cccccccccccc~proj"]).toMatchObject({
+			grantId: "grant-cccccccccccc",
 			grantedPermissionLevel: null,
 			acceptsNewTasksFromPeerInstances: null,
 		});

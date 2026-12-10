@@ -171,6 +171,11 @@ curl -sS 'http://127.0.0.1:3484/api/trpc/runtime.getConfig' | jq '.result.data.d
 
 Confirm the listener PID from `lsof` appears under tmux session `cline-kanban` or `cline-kanban-*`. If it is in another tmux session, or not in tmux, treat the listener as foreign even when the command is `kanban`.
 
+If this machine exposes Kanban over Tailscale Serve (see `docs/remote-access-via-tailscale-serve.md`):
+
+- Confirm the canonical runner (not an ad-hoc shell invocation) includes `--additional-trusted-browser-origin https://<machine>.<tailnet>.ts.net:<public-port>` and uses `exec "$0" "$@"` on exit 75 so script updates take effect across `handover-restart`.
+- After restart, verify `ps -ww -o command -p <listener-pid>` retains `--additional-trusted-browser-origin`, `tailscale serve status` still lists the HTTPS mapping, and `curl --noproxy '*'` returns `200` for the trusted `Origin` and `403` for an untrusted `Origin`.
+
 If `claude` exists in the user's shell but not in `detectedCommands`, inspect the runtime process PATH and relaunch with the user's tool directories included.
 
 For agent hooks:

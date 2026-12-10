@@ -896,6 +896,8 @@ describe("normalizeBoardData 的白名单铁律（水合后的 board 会被整�
 		taskCommentEntries: [{ taskCommentEntryId: "comment-1", commentText: "note", createdAt: 10, updatedAt: 11 }],
 		pinnedToTaskPinboardAt: 1_700_000_000_000,
 		taskPinboardPinReason: "watch this",
+		taskPinboardPinRevisitWithinMs: 259_200_000,
+		taskInitiativeId: "019a0000-0000-7000-8000-000000000000",
 		agentId: "claude",
 		ompAgentSessionTransport: "acp_stdio_subprocess",
 		taskConversationMode: "exploratory",

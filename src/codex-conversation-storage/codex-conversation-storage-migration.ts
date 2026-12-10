@@ -127,6 +127,18 @@ function serializeSqliteRow(row: SqliteRow) {
 	return JSON.stringify(row, (_key, value) => (Buffer.isBuffer(value) ? value.toString("hex") : value));
 }
 
+function isQueueThreadRevisionsTable(databaseName: string, tableName: string): boolean {
+	return databaseName === "queue_1.sqlite" && tableName === "queued_thread_revisions";
+}
+
+// queue_1.sqlite 的 queued_thread_revisions.revision 是本机全局 AUTOINCREMENT 单调计数器，
+// 跨机/跨库天然不同；比较与迁移时以 thread_id 为逻辑身份，不要求原样复制来源的整数 revision。
+function serializeSqliteRowForHistoryComparison(databaseName: string, tableName: string, row: SqliteRow) {
+	if (!isQueueThreadRevisionsTable(databaseName, tableName)) return serializeSqliteRow(row);
+	const { revision: _machineLocalRevision, ...logicalColumns } = row;
+	return serializeSqliteRow(logicalColumns);
+}
+
 async function writeMigrationRecord(
 	path: string,
 	record: MigrationRecord,
@@ -201,7 +213,7 @@ export function assertTranscriptInsideCodexHome(home: string, path: string) {
 	return child;
 }
 
-function selectConversationTableRows(
+export function selectConversationTableRows(
 	source: Database.Database,
 	databaseName: string,
 	tableName: string,
@@ -340,8 +352,16 @@ async function assertUnboundTargetHasNoIndependentHistory(record: MigrationRecor
 				const backedUpRows = backup
 					? (selectConversationTableRows(backup, name, table.name, historyId)?.rows ?? [])
 					: [];
-				const allowedRows = new Set([...originalRows, ...backedUpRows].map(serializeSqliteRow));
-				if (selection.rows.some((row) => !allowedRows.has(serializeSqliteRow(row))))
+				const allowedRows = new Set(
+					[...originalRows, ...backedUpRows].map((row) =>
+						serializeSqliteRowForHistoryComparison(name, table.name, row),
+					),
+				);
+				if (
+					selection.rows.some(
+						(row) => !allowedRows.has(serializeSqliteRowForHistoryComparison(name, table.name, row)),
+					)
+				)
 					throw new Error("目标数据库含有来源和迁移快照没有的历史，拒绝覆盖重试。");
 			}
 		} finally {
@@ -379,8 +399,14 @@ async function assertCopiedHistoryMatchesSource(record: MigrationRecord) {
 				if (!original) continue;
 				const copied = selectConversationTableRows(target, name, table.name, historyId);
 				if (
-					JSON.stringify(original.rows.map(serializeSqliteRow).sort()) !==
-					JSON.stringify(copied?.rows.map(serializeSqliteRow).sort())
+					JSON.stringify(
+						original.rows.map((row) => serializeSqliteRowForHistoryComparison(name, table.name, row)).sort(),
+					) !==
+					JSON.stringify(
+						(copied?.rows ?? [])
+							.map((row) => serializeSqliteRowForHistoryComparison(name, table.name, row))
+							.sort(),
+					)
 				)
 					throw new Error("原生归档交接期间数据库历史有变化，未切换绑定；请停止全部写入后重试。");
 			}
@@ -482,13 +508,53 @@ export async function transferConversationDatabases(input: {
 								| SqliteRow
 								| undefined)
 						: undefined;
-				for (const table of tables) {
+				// queue_1.sqlite 中 queued_items 的 AFTER INSERT/DELETE 触发器会自动写入 queued_thread_revisions；
+				// 将 queued_thread_revisions 排在最后处理，并在 replaceExisting 时先收敛删除本会话行，避免触发器补写冲突。
+				const orderedTables =
+					name === "queue_1.sqlite"
+						? [...tables].sort(
+								(left, right) =>
+									Number(isQueueThreadRevisionsTable(name, left.name)) -
+									Number(isQueueThreadRevisionsTable(name, right.name)),
+							)
+						: tables;
+				if (input.replaceExisting && name === "queue_1.sqlite") {
+					for (let pass = 0; ; pass++) {
+						const deleted = deleteConversationRowsFromDatabase(target, name, historyId);
+						if (!deleted) break;
+						if (pass >= 8) throw new Error(`清理 ${name} 旧会话行未收敛。`);
+					}
+				}
+				for (const table of orderedTables) {
 					if (table.name === "_sqlx_migrations" && targetMigrations.length) continue;
 					const selection = selectConversationTableRows(source, name, table.name, historyId);
 					if (!selection) continue;
 					const { identifier, predicate, parameters, columns, rows } = selection;
-					if (input.replaceExisting && predicate)
+					if (input.replaceExisting && predicate && name !== "queue_1.sqlite")
 						target.prepare(`DELETE FROM ${identifier}${predicate}`).run(...parameters);
+					if (isQueueThreadRevisionsTable(name, table.name)) {
+						// 不复制来源机器的 AUTOINCREMENT revision 主键（会与目标机其他线程撞主键，或与
+						// queued_items_revision_after_insert 触发器写入的本机 revision 撞 thread_id UNIQUE 约束）。
+						// 只按 thread_id 在目标库分配/递增本机 revision。
+						for (const original of rows) {
+							const threadId = original.thread_id;
+							if (typeof threadId !== "string" || !threadId) continue;
+							if (input.replaceExisting) {
+								target
+									.prepare(
+										`INSERT INTO ${identifier} ("thread_id") VALUES (?) ON CONFLICT("thread_id") DO UPDATE SET "revision" = (SELECT COALESCE(MAX("revision"), 0) + 1 FROM ${identifier})`,
+									)
+									.run(threadId);
+							} else {
+								target
+									.prepare(
+										`INSERT INTO ${identifier} ("thread_id") VALUES (?) ON CONFLICT("thread_id") DO NOTHING`,
+									)
+									.run(threadId);
+							}
+						}
+						continue;
+					}
 					for (const original of rows) {
 						const row = { ...original };
 						if (table.name === "threads") {

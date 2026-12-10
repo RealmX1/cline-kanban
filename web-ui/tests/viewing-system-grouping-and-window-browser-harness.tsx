@@ -23,6 +23,13 @@ if (presetGroupingMode === "task_stage_grouping" || presetGroupingMode === "acti
 }
 const initialScope: SelectedBoardOrSingleProjectScope =
 	query.get("scope") === "single" ? "single_project_scope" : "board_scope_all_projects";
+const includesInitiative = query.get("initiative") === "1";
+const pinnedInitiative = {
+	initiativeId: "11111111-1111-4111-8111-111111111111",
+	availability: "available" as const,
+	title: "Attention initiative",
+	isArchived: false,
+};
 
 const now = Date.now();
 const minute = 60_000;
@@ -62,9 +69,21 @@ const projectAEntries = [
 		taskDescriptionLastUpdatedAt: now - 5 * minute,
 	}),
 	entry("a-review", { taskDescriptionLastUpdatedAt: now - 60 * minute }),
-	entry("a-pinned", { taskDescriptionLastUpdatedAt: now - 120 * minute, pinnedToTaskPinboardAt: now - day }),
+	entry("a-pinned", {
+		taskDescriptionLastUpdatedAt: now - 120 * minute,
+		pinnedToTaskPinboardAt: now - day,
+		...(includesInitiative
+			? { taskInitiative: pinnedInitiative, taskPinboardPinRevisitWithinMs: 259_200_000, lastOpenedByUserAt: now }
+			: {}),
+	}),
 	entry("a-backlog", { columnId: "backlog", taskDescriptionLastUpdatedAt: now - 180 * minute }),
-	entry("a-pinned-old", { taskDescriptionLastUpdatedAt: now - 60 * day, pinnedToTaskPinboardAt: now - 50 * day }),
+	entry("a-pinned-old", {
+		taskDescriptionLastUpdatedAt: now - 60 * day,
+		pinnedToTaskPinboardAt: now - 50 * day,
+		...(includesInitiative
+			? { taskInitiative: pinnedInitiative, taskPinboardPinRevisitWithinMs: 259_200_000 }
+			: {}),
+	}),
 	entry("a-shelved-old", {
 		taskDescriptionLastUpdatedAt: now - 40 * day,
 		taskShelvingState: { isShelved: true, lastChangedAt: now - 40 * day },

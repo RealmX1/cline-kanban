@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/detail-panels/task-conversation-transcript-document-reader-panel";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { resetTaskConversationHistoryClientCacheForTests } from "@/runtime/task-conversation-history-client-cache";
 import type { RuntimeTaskConversationHistoryPageResponse } from "@/runtime/types";
 import {
 	resetUserInterfacePreferencesSharedAcrossBrowserOriginsStoreForTests,
@@ -10,8 +11,17 @@ import {
 	USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET,
 } from "@/runtime/user-interface-preferences-shared-across-browser-origins-store";
 
-const { fetchPage, saveConfig } = vi.hoisted(() => ({ fetchPage: vi.fn(), saveConfig: vi.fn() }));
-vi.mock("@/runtime/task-conversation-history-query", () => ({ fetchTaskConversationHistoryPage: fetchPage }));
+const { fetchPage, fetchBodies, readCached, saveConfig } = vi.hoisted(() => ({
+	fetchPage: vi.fn(),
+	fetchBodies: vi.fn(),
+	readCached: vi.fn(),
+	saveConfig: vi.fn(),
+}));
+vi.mock("@/runtime/task-conversation-history-query", () => ({
+	fetchTaskConversationHistoryPage: fetchPage,
+	fetchTaskConversationHistoryMessageBodies: fetchBodies,
+	readCachedTaskConversationHistory: readCached,
+}));
 vi.mock("@/runtime/runtime-config-query", () => ({
 	fetchRuntimeConfig: async () => ({
 		userInterfacePreferencesSharedAcrossBrowserOrigins:
@@ -19,21 +29,37 @@ vi.mock("@/runtime/runtime-config-query", () => ({
 	}),
 	saveRuntimeConfig: saveConfig,
 }));
+const deferredToolLocator = { messageId: "tool", segmentThreadId: null, byteOffset: 300, subIndex: 0 };
 const snapshot: RuntimeTaskConversationHistoryPageResponse = {
 	availability: "available",
 	nextCursor: "older",
 	notice: null,
+	snapshotHeadCursor: "head-cursor-1",
+	detailLevel: "skeleton",
+	deltaMode: "full_page",
 	messages: [
 		{ id: "user", role: "user", content: "用户提问", createdAt: 1 },
 		{ id: "assistant", role: "assistant", content: "回答正文", createdAt: 2 },
-		{ id: "tool", role: "tool", content: "工具的完整输出", meta: { toolName: "exec_command" }, createdAt: 3 },
+		{
+			id: "tool",
+			role: "tool",
+			content: "",
+			meta: {
+				toolName: "exec_command",
+				toolRole: "combined",
+				toolKind: "execute",
+				contentSummary: "npm run test",
+				deferredBody: { byteLength: 1024, locator: deferredToolLocator },
+			},
+			createdAt: 3,
+		},
 		{ id: "reasoning", role: "reasoning", content: "已经持久化的可读推理", createdAt: 4 },
 		{ id: "system", role: "system", content: "系统记录", createdAt: 5 },
 	],
 };
 const actEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
 
-describe("原生会话转录文档", () => {
+describe("原生会话转录文档（二阶分组、按需正文与缓存）", () => {
 	let root: Root;
 	let container: HTMLDivElement;
 	let previousActEnvironment: boolean | undefined;
@@ -61,18 +87,20 @@ describe("原生会话转录文档", () => {
 		expect(button, label).toBeDefined();
 		act(() => button?.click());
 	}
-	function visibleRoles() {
-		return [...container.querySelectorAll<HTMLElement>("[data-history-message-role]")]
-			.filter((element) => !element.hidden)
-			.map((element) => element.dataset.historyMessageRole);
-	}
 	beforeEach(async () => {
 		previousActEnvironment = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
 		actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
 		container = document.createElement("div");
 		document.body.append(container);
 		root = createRoot(container);
+		resetTaskConversationHistoryClientCacheForTests();
 		fetchPage.mockReset().mockResolvedValue(snapshot);
+		fetchBodies.mockReset().mockResolvedValue({
+			availability: "available",
+			bodies: [{ messageId: "tool", content: "工具的完整输出" }],
+			notice: null,
+		});
+		readCached.mockReset().mockResolvedValue(null);
 		resetUserInterfacePreferencesSharedAcrossBrowserOriginsStoreForTests();
 		saveConfig.mockReset().mockImplementation(async (_workspace, input) => ({
 			userInterfacePreferencesSharedAcrossBrowserOrigins: {
@@ -86,6 +114,7 @@ describe("原生会话转录文档", () => {
 		act(() => root.unmount());
 		vi.useRealTimers();
 		container.remove();
+		resetTaskConversationHistoryClientCacheForTests();
 		resetUserInterfacePreferencesSharedAcrossBrowserOriginsStoreForTests();
 		actEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
 	});
@@ -97,66 +126,106 @@ describe("原生会话转录文档", () => {
 		expect(container.textContent).toContain("隔离网络错误");
 		expect(container.textContent).not.toContain("尚无已持久化");
 	});
-	it("默认全部记录，工具与可读推理逐条折叠；三级可见度保存并保留展开状态", async () => {
+	it("将次要项二阶打包折叠：展开一级过程组不发正文请求，展开二级单项才按需拉取正文", async () => {
 		await render();
-		expect(fetchPage).toHaveBeenCalledWith("project", {
-			workspaceTaskId: "host-task",
-			taskConversationSessionId: "side-session",
-			cursor: null,
-			transcriptReadConsistency: "stable_snapshot",
-		});
-		expect(visibleRoles()).toEqual(["user", "assistant", "tool", "reasoning", "system"]);
+		expect(fetchPage).toHaveBeenCalledWith(
+			"project",
+			{
+				workspaceTaskId: "host-task",
+				taskConversationSessionId: "side-session",
+				cursor: null,
+				transcriptReadConsistency: "stable_snapshot",
+				detailLevel: "skeleton",
+				primaryMessageLimit: 20,
+			},
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
+		);
+		// Level 1 shows primary messages + 1 collapsed activity group ("3 步过程 · 1 段推理 · 1 条命令 · 1 条状态")
+		expect(container.textContent).toContain("用户提问");
+		expect(container.textContent).toContain("回答正文");
+		expect(container.textContent).toContain("3 步过程");
+		expect(container.textContent).not.toContain("exec_command");
 		expect(container.textContent).not.toContain("工具的完整输出");
 		expect(container.textContent).not.toContain("已经持久化的可读推理");
-		click("exec_command");
-		click("可读推理");
+
+		// Expand Level 1 activity group -> ZERO body network requests!
+		click("3 步过程");
+		expect(fetchBodies).not.toHaveBeenCalled();
+		expect(container.textContent).toContain("exec_command");
+		expect(container.textContent).toContain("可读推理");
+		expect(container.textContent).not.toContain("工具的完整输出");
+
+		// Expand Level 2 deferred tool -> triggers O(1) fetchBodies
+		await act(async () => {
+			const btn = [...container.querySelectorAll("button")].find((el) => el.textContent?.includes("exec_command"));
+			btn?.click();
+		});
+		expect(fetchBodies).toHaveBeenCalledTimes(1);
 		expect(container.textContent).toContain("工具的完整输出");
+
+		// Expand Level 2 inline reasoning
+		click("可读推理");
 		expect(container.textContent).toContain("已经持久化的可读推理");
+
+		// Visibility switching works and persists preference
 		const select = container.querySelector("select")!;
-		for (const [value, roles] of [
-			["conversation_only", ["user", "assistant"]],
-			["conversation_and_tools", ["user", "assistant", "tool"]],
-			["all_records", ["user", "assistant", "tool", "reasoning", "system"]],
-		] as const) {
-			await act(async () => {
-				select.value = value;
-				select.dispatchEvent(new Event("change", { bubbles: true }));
-			});
-			expect(visibleRoles()).toEqual(roles);
-		}
+		await act(async () => {
+			select.value = "conversation_only";
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(container.querySelector("[data-activity-group-key]")).toBeNull();
+		await act(async () => {
+			select.value = "all_records";
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+		});
 		expect(saveConfig).toHaveBeenLastCalledWith(null, {
 			userInterfacePreferencesSharedAcrossBrowserOrigins: {
 				taskConversationTranscriptDocumentVisibility: "all_records",
 			},
 		});
-		expect(container.querySelector('[data-history-message-id="tool"] button')?.getAttribute("aria-expanded")).toBe(
-			"true",
-		);
 	});
-	it("搜索只筛选已加载记录，切回终端再返回保持快照、筛选、展开和阅读位置", async () => {
+	it("搜索命中折叠组内项时自动展开并支持手动收起，切回终端再返回触发静默增量同步并保持状态与滚动位置", async () => {
 		await render();
-		click("exec_command");
 		const input = container.querySelector("input")!;
 		act(() => {
-			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "工具");
+			Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "npm run test");
 			input.dispatchEvent(new Event("input", { bubbles: true }));
 		});
-		expect(visibleRoles()).toEqual(["tool"]);
+		expect(container.textContent).toContain("命中 1");
+		expect(container.textContent).toContain("exec_command");
+		// Manually collapsing a search-matched group must collapse it cleanly
+		click("3 步过程");
+		expect(container.textContent).not.toContain("exec_command");
+		// Re-expanding works again
+		click("3 步过程");
+		expect(container.textContent).toContain("exec_command");
+
 		const scroller = readerScrollRef.current!;
 		act(() => {
 			scroller.scrollTop = 321;
 			scroller.dispatchEvent(new Event("scroll"));
 		});
+		fetchPage.mockResolvedValueOnce({
+			availability: "available",
+			messages: [],
+			nextCursor: null,
+			notice: null,
+			snapshotHeadCursor: "head-cursor-1",
+			deltaMode: "unchanged",
+			detailLevel: "skeleton",
+		});
 		await render(false);
 		await render(true);
-		expect(fetchPage).toHaveBeenCalledTimes(1);
-		expect(input.value).toBe("工具");
-		expect(scroller.scrollTop).toBe(321);
-		expect(container.querySelector('[data-history-message-id="tool"] button')?.getAttribute("aria-expanded")).toBe(
-			"true",
+		expect(fetchPage).toHaveBeenCalledTimes(2);
+		expect(fetchPage).toHaveBeenLastCalledWith(
+			"project",
+			expect.objectContaining({ afterSnapshotCursor: "head-cursor-1" }),
+			expect.objectContaining({ signal: expect.any(AbortSignal) }),
 		);
+		expect(input.value).toBe("npm run test");
+		expect(scroller.scrollTop).toBe(321);
 	});
-	it("加载早页按增加的高度保持阅读锚点，显式刷新换快照并定位末尾", async () => {
+	it("加载早页按增加的高度保持阅读锚点，显式刷新增量推进后等返回才滚到新底部", async () => {
 		await render();
 		const scroller = readerScrollRef.current!;
 		let height = 1000;
@@ -187,14 +256,68 @@ describe("原生会话转录文档", () => {
 		);
 		expect(scroller.scrollTop).toBe(1100);
 		expect(container.textContent).toContain("更早记录");
-		fetchPage.mockResolvedValueOnce({
-			...snapshot,
-			messages: [{ id: "newest", role: "assistant", content: "新快照正文", createdAt: 6 }],
+		let resolveRefresh: (page: RuntimeTaskConversationHistoryPageResponse) => void = () => {};
+		fetchPage.mockReturnValueOnce(
+			new Promise<RuntimeTaskConversationHistoryPageResponse>((resolve) => {
+				resolveRefresh = resolve;
+			}),
+		);
+		act(() => click("刷新到最新"));
+		// Refresh is still in flight; height grows once new message arrives
+		height = 2200;
+		await act(async () =>
+			resolveRefresh({
+				availability: "available",
+				messages: [{ id: "newest", role: "assistant", content: "增量新正文", createdAt: 6 }],
+				nextCursor: null,
+				notice: null,
+				snapshotHeadCursor: "head-cursor-2",
+				deltaMode: "incremental_append",
+				detailLevel: "skeleton",
+			}),
+		);
+		expect(container.textContent).toContain("更早记录");
+		expect(container.textContent).toContain("增量新正文");
+		expect(scroller.scrollTop).toBe(2200);
+	});
+	it("离线缓存模式点击未下载延迟正文时展示中性提示而不发起网络请求或红框报错", async () => {
+		readCached.mockResolvedValueOnce({
+			workspaceId: "project",
+			workspaceTaskId: "host-task",
+			taskIncarnationCreatedAtEpochMs: null,
+			taskConversationSessionId: "side-session",
+			capturedAtEpochMs: 1000,
+			lastSyncedAtEpochMs: 1000,
+			completeness: "skeleton_only",
+			totalDeferredItemCount: 1,
+			cachedDeferredBodyCount: 0,
+			estimatedRemainingBodyBytes: 1024,
+			snapshotHeadCursor: "head-cursor-1",
+			nextCursor: null,
+			availability: "available",
+			notice: null,
+			messages: snapshot.messages,
 		});
-		await act(async () => click("刷新到最新"));
-		expect(container.querySelector('[data-history-message-id="older"]')).toBeNull();
-		expect(container.textContent).toContain("新快照正文");
-		expect(scroller.scrollTop).toBe(1600);
+		await act(async () =>
+			root.render(
+				<TooltipProvider>
+					<TaskConversationTranscriptDocumentReaderPanel
+						workspaceId="project"
+						workspaceTaskId="host-task"
+						taskConversationSessionId="side-session"
+						offlineOnly
+					/>
+				</TooltipProvider>,
+			),
+		);
+		click("3 步过程");
+		await act(async () => {
+			const btn = [...container.querySelectorAll("button")].find((el) => el.textContent?.includes("exec_command"));
+			btn?.click();
+		});
+		expect(fetchBodies).not.toHaveBeenCalled();
+		expect(container.textContent).toContain("离线缓存模式：此条完整内容");
+		expect(container.querySelector(".border-status-red\\/30")).toBeNull();
 	});
 	it("首次等待绑定不消耗定位末尾意图，自动补读成功后显示最新记录", async () => {
 		fetchPage.mockResolvedValueOnce({

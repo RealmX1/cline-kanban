@@ -7,6 +7,8 @@ import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-acti
 import type { IndependentTaskCreationDraft, IndependentTaskCreationDraftEdit } from "@/runtime/types";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 
+export type IndependentTaskCreationStep = "saving_draft" | "generating_prompt" | "verifying_source" | "creating_task";
+
 type EditableDraftFields = Omit<IndependentTaskCreationDraftEdit, "requestId" | "expectedRevision">;
 const editableFields = (draft: IndependentTaskCreationDraft): EditableDraftFields => ({
 	userTaskDescription: draft.userTaskDescription,
@@ -29,6 +31,7 @@ export function useIndependentTaskCreation(
 	const [open, setOpen] = useState(false);
 	const [draft, setDraft] = useState<IndependentTaskCreationDraft | null>(null);
 	const [busy, setBusy] = useState(false);
+	const [creationStep, setCreationStep] = useState<IndependentTaskCreationStep | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const current = useRef(draft);
 	const edits = useRef(0);
@@ -185,12 +188,14 @@ export function useIndependentTaskCreation(
 	}, [open, draft, busy]);
 	async function create(allowIncompleteContext: boolean) {
 		setBusy(true);
+		setCreationStep("saving_draft");
 		setError(null);
 		try {
 			await persistEdits();
 			let value = current.current;
 			if (!value) return;
 			if (!value.initialPromptWasEditedByUser && value.generatedFromDescription !== value.userTaskDescription) {
+				setCreationStep("generating_prompt");
 				const version = edits.current;
 				const generated = await client.generate.mutate({ requestId: value.requestId, allowIncompleteContext });
 				accept(generated, version);
@@ -199,6 +204,7 @@ export function useIndependentTaskCreation(
 				if (!value || value.errorMessage) return;
 			}
 			if (expectedTaskIncarnationCreatedAtEpochMs !== undefined) {
+				setCreationStep("verifying_source");
 				const found = await readTaskCardWithBoardColumnInWorkspace(
 					workspaceId,
 					sourceTaskId,
@@ -210,6 +216,7 @@ export function useIndependentTaskCreation(
 				)
 					throw new Error("原任务身份已变化，填写内容已保留，未创建独立任务。");
 			}
+			setCreationStep("creating_task");
 			// 10d58：只由用户点「创建」或提交快捷键触发——标为用户手势，创始来源据此记为「人工」。
 			const result = await client.create.mutate({
 				requestId: value.requestId,
@@ -219,6 +226,7 @@ export function useIndependentTaskCreation(
 		} catch (cause) {
 			setError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
+			setCreationStep(null);
 			setBusy(false);
 		}
 	}
@@ -230,5 +238,5 @@ export function useIndependentTaskCreation(
 			/* 保留窗口和未保存的输入。 */
 		}
 	}
-	return { open, draft, busy, error, begin, edit, generate, create, close };
+	return { open, draft, busy, creationStep, error, begin, edit, generate, create, close };
 }

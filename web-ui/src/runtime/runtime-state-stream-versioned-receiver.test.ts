@@ -163,4 +163,28 @@ describe("状态流 v2 有界恢复", () => {
 		expect(receiver.receive(legacy)).toBe(legacy);
 		receiver.dispose();
 	});
+
+	it("缺字段的项目增量保留缓存内容但显式标记非权威", () => {
+		const receiver = new RuntimeStateStreamVersionedReceiver(vi.fn(), vi.fn());
+		receiver.receive({
+			...snapshot,
+			snapshot: { ...snapshot.snapshot, initiatives: [] },
+		});
+		const output = receiver.receive({
+			...delta,
+			update: {
+				type: "projects_patch" as const,
+				currentProjectId: null,
+				projects: { upserts: [], removedKeys: [] },
+				projectDetails: [],
+				initiativeSnapshotIsAuthoritative: false,
+			},
+		});
+		expect(output).toMatchObject({
+			type: "projects_updated",
+			initiatives: [],
+			initiativeSnapshotIsAuthoritative: false,
+		});
+		receiver.dispose();
+	});
 });

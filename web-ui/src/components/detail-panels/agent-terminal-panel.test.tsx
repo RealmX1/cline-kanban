@@ -925,6 +925,50 @@ describe("AgentTerminalPanel", () => {
 		expect(container.textContent).toContain("machine restart or a local redeploy");
 		const refreshButton = container.querySelector<HTMLButtonElement>('[aria-label="Restart agent session"]');
 		expect(refreshButton?.disabled).toBe(false);
+		const emptyNotice = [...container.querySelectorAll("div")].find(
+			(element) =>
+				element.className.includes("max-w-md") &&
+				element.textContent?.includes("This session is no longer running."),
+		);
+		expect(emptyNotice?.className).toContain("select-none");
+	});
+
+	it("从未启动的主会话交接目标（含预填原生复刻身份）不误报随上个 runtime 结束，且居中与工具栏重启按钮均禁用", () => {
+		mockHasRenderedAnyTerminalContent.mockReturnValue(false);
+		act(() => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-conversation-session-target"
+						workspaceId="workspace-1"
+						summary={createBlankInterruptedSummary({
+							taskId: "task-conversation-session-target",
+							agentId: "antigravity",
+							workspacePath: "/repo/worktree",
+							agentNativeConversationSessionIdentity: {
+								sourceAgentId: "antigravity",
+								nativeSessionId: "prepared-fork-native-id",
+								transcriptPath: "/tmp/forked.jsonl",
+								observedAt: 1,
+							},
+						})}
+						taskAgentSessionLaunchHistoryEvidence="launched_before"
+						pendingMainSessionHandoverTargetState="failed"
+						showSessionToolbar={false}
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		expect(container.textContent).toContain("主会话交接暂未完成。");
+		expect(container.textContent).not.toContain("取消本次交接");
+		expect(container.textContent).not.toContain("It most likely ended with the previous runtime");
+		const restartButtons = [...container.querySelectorAll("button")].filter((button) =>
+			button.textContent?.includes("Restart terminal session"),
+		);
+		expect(restartButtons).toHaveLength(0);
+		const toolbarRestartButton = container.querySelector<HTMLButtonElement>('[aria-label="Restart agent session"]');
+		expect(toolbarRestartButton?.disabled).toBe(true);
 	});
 
 	it("空态里的重启按钮真的会发起重启", () => {

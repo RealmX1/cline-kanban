@@ -1,5 +1,6 @@
 import { GitBranch } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { Button } from "@/components/ui/button";
@@ -57,7 +58,86 @@ export function IndependentTaskCreationAction({
 		expectedTaskIncarnationCreatedAtEpochMs,
 	);
 	const promptInputIdPrefix = useId();
-	const { draft, busy } = creation;
+	const { draft, busy, creationStep } = creation;
+	const submissionProgress = useFloatingFormSubmissionProgress();
+	const clearSubmissionProgress = submissionProgress.clear;
+	const advanceSubmissionStage = submissionProgress.advanceStage;
+	const failSubmissionProgress = submissionProgress.fail;
+	const creationProgressActiveRef = useRef(false);
+	useEffect(() => {
+		if (!creation.open) {
+			creationProgressActiveRef.current = false;
+			clearSubmissionProgress();
+		}
+	}, [creation.open, clearSubmissionProgress]);
+	useEffect(() => {
+		if (!creationStep) {
+			return;
+		}
+		const stepLabel =
+			creationStep === "saving_draft"
+				? "正在保存独立任务草稿…"
+				: creationStep === "generating_prompt"
+					? "正在根据说明生成提示词…"
+					: creationStep === "verifying_source"
+						? "正在核验来源任务身份…"
+						: "正在创建独立任务…";
+		if (!creationProgressActiveRef.current) {
+			creationProgressActiveRef.current = true;
+			submissionProgress.begin({
+				currentStageLabel: stepLabel,
+				stages: [
+					{ id: "saving_draft", label: "保存独立任务草稿" },
+					{ id: "generating_prompt", label: "整理任务提示词" },
+					{ id: "verifying_source", label: "核验来源任务身份" },
+					{ id: "creating_task", label: "创建独立任务" },
+				],
+				activeStageId: creationStep,
+				detailSummary: draft?.title ? `任务：${draft.title}` : null,
+				diagnostics: { workspaceId, sourceTaskId, sourceSessionId, requestId: draft?.requestId },
+			});
+			return;
+		}
+		advanceSubmissionStage(creationStep, {
+			currentStageLabel: stepLabel,
+			diagnostics: { step: creationStep, requestId: draft?.requestId },
+		});
+	}, [
+		creationStep,
+		draft?.requestId,
+		draft?.title,
+		workspaceId,
+		sourceTaskId,
+		sourceSessionId,
+		advanceSubmissionStage,
+		submissionProgress.begin,
+	]);
+	useEffect(() => {
+		if (!creationProgressActiveRef.current || creationStep !== null) {
+			return;
+		}
+		creationProgressActiveRef.current = false;
+		const errorMessage = creation.error || draft?.errorMessage;
+		if (errorMessage) {
+			failSubmissionProgress(errorMessage, {
+				diagnostics: { workspaceId, sourceTaskId, sourceSessionId, requestId: draft?.requestId },
+			});
+			return;
+		}
+		// 创建成功后自动清除进度条并由浮窗自动展开，方便用户直接看到新任务链接。
+		clearSubmissionProgress();
+	}, [
+		creationStep,
+		creation.error,
+		draft?.createdTaskId,
+		draft?.errorMessage,
+		draft?.requestId,
+		workspaceId,
+		sourceTaskId,
+		sourceSessionId,
+		clearSubmissionProgress,
+		failSubmissionProgress,
+	]);
 	const [allowIncompleteContext, setAllowIncompleteContext] = useState(false);
 	const [isPreparingDescriptionImages, setIsPreparingDescriptionImages] = useState(false);
 	const [isPreparingInitialPromptImages, setIsPreparingInitialPromptImages] = useState(false);
@@ -162,6 +242,8 @@ export function IndependentTaskCreationAction({
 			<NonModalFormDialog
 				onKeyDown={handlePrimaryActionKeyDown}
 				open={creation.open}
+				collapseControlLabel="分出独立任务"
+				submissionProgress={submissionProgress.progress}
 				onOpenChange={(value) => {
 					if (!value && !busy) void creation.close();
 				}}

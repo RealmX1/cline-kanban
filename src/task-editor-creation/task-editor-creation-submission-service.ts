@@ -12,6 +12,7 @@ import {
 	type TaskEditorCreationSubmissionRequest,
 	taskEditorCreationSubmissionRequestSchema,
 } from "../core/task-editor-creation-submission-contract";
+import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import type { WebUiUserDecisionClientCharacteristics } from "../core/work-unit-relation-assertion-write-api-contract";
 import type {
@@ -76,6 +77,7 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 	const runtimeInstanceId = randomUUID();
 	const executing = new Map<string, Promise<void>>();
 	const completedSubmissionIds = new Set<string>();
+	const confirmedRealIdentityConflictSubmissionIds = new Set<string>();
 	const reportedUnreadableRecords = new Set<string>();
 	const lastPublishedProgressBySubmissionId = new Map<string, string>();
 	const persistRecord = async (record: TaskEditorCreationSubmissionRecord) => {
@@ -109,10 +111,7 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 			(identity.permanentlyRemoved ||
 				identity.taskIncarnationCreatedAtEpochMs !== record.status.taskIncarnationCreatedAtEpochMs)
 		)
-			throw new TRPCError({
-				code: "CONFLICT",
-				message: "原任务已删除或同 ID 身份已变化，创建提交不会重建或覆盖它。",
-			});
+			throw new TaskIncarnationIdentityConflictError("原任务已删除或同 ID 身份已变化，创建提交不会重建或覆盖它。");
 		const workspaceId = identity?.workspaceId ?? record.status.workspaceId;
 		const scope = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
 		if (!scope) throw new Error("目标项目暂不可用，等待项目恢复。");
@@ -120,9 +119,9 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 		const column = state.board.columns.find((entry) => entry.cards.some((card) => card.id === record.status.taskId));
 		const card = column?.cards.find((entry) => entry.id === record.status.taskId);
 		if (card && card.createdAt !== record.status.taskIncarnationCreatedAtEpochMs)
-			throw new TRPCError({ code: "CONFLICT", message: "同 ID 任务身份已变化，未执行旧提交。" });
+			throw new TaskIncarnationIdentityConflictError("同 ID 任务身份已变化，未执行旧提交。");
 		if (!card && (record.status.cardPersisted || identity))
-			throw new TRPCError({ code: "CONFLICT", message: "原任务已不在看板，创建提交不会复活它。" });
+			throw new TaskIncarnationIdentityConflictError("原任务已不在看板，创建提交不会复活它。");
 		const liveSession = card ? deps.findSession?.(workspaceId, resolveMainTaskConversationSessionId(card)) : null;
 		const session = liveSession ?? (card ? state.sessions[resolveMainTaskConversationSessionId(card)] : undefined);
 		return {
@@ -214,6 +213,12 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 				)
 			: null;
 		if (readiness) {
+			if (
+				readiness.agentProcessLaunchMayHaveBegunAtEpochMs === null &&
+				["start_failed", "invalidated", "stopped"].includes(readiness.review.phase)
+			) {
+				record.agentProcessLaunchMayHaveBegun = false;
+			}
 			record.status.startCompleted = readiness.review.phase === "started";
 			return record.status.startCompleted;
 		}
@@ -227,7 +232,72 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 			record.status.startCompleted = true;
 			return true;
 		}
+		record.status.startCompleted = false;
 		return false;
+	};
+	// 仅针对历史误标 identity_conflict 的只读判定：不修改对象、不写盘，绝不把仍在 waiting_for_evidence 等待首条提示词回执的新建提交判为完成。
+	const isStaleFalseIdentityConflictReadyToComplete = async (record: TaskEditorCreationSubmissionRecord) => {
+		if (
+			record.status.phase !== "identity_conflict" ||
+			!record.status.cardPersisted ||
+			!record.status.relationsCompleted ||
+			confirmedRealIdentityConflictSubmissionIds.has(record.status.submissionId)
+		)
+			return false;
+		try {
+			const current = await observation(record);
+			if (!current.card) return false;
+			if (!record.status.startRequested || record.status.startCompleted) return true;
+			const readiness = await readBacklogTaskStartReadinessOperation(
+				current.scope.workspaceId,
+				current.card.id,
+				current.card.createdAt,
+			);
+			if (readiness) {
+				if (readiness.review.phase === "started") return true;
+				// 仅允许旧 bug 留下的 invalidated（启动准备期编辑导致复核失效、随后用户另行成功启动）走卡片启动事实兜底；
+				// waiting_for_evidence / reviewing 仍须等首发回执，绝不提前判完成。
+				if (readiness.review.phase !== "invalidated") return false;
+			}
+			return Boolean(
+				current.card.mostRecentlyLaunchedAgentSessionAgentId ||
+					(current.liveSession?.pid != null &&
+						resolveSessionFacets(current.liveSession).liveness === "live" &&
+						current.liveSession.startedAt != null &&
+						current.liveSession.startedAt >= record.request.newTaskCard.createdAt),
+			);
+		} catch (error) {
+			// 仅当错误来自明确不可逆的永久删除或同 ID 换世时才缓存跳过；迁移瞬间的旧看板查无此卡竞态不永久缓存。
+			if (
+				error instanceof TaskIncarnationIdentityConflictError &&
+				error.message !== "原任务已不在看板，创建提交不会复活它。"
+			) {
+				confirmedRealIdentityConflictSubmissionIds.add(record.status.submissionId);
+			}
+			// 真实身份冲突或项目暂不可用时保留原终态记录，绝不误清。
+			return false;
+		}
+	};
+	const reconcileStaleFalseIdentityConflictRecord = async (record: TaskEditorCreationSubmissionRecord) => {
+		if (closed || !(await isStaleFalseIdentityConflictReadyToComplete(record))) return record;
+		return await withTaskEditorCreationSubmissionLock(
+			record.status.workspaceId,
+			record.status.submissionId,
+			async () => {
+				const latest = await readTaskEditorCreationSubmission(
+					record.status.workspaceId,
+					record.status.submissionId,
+				);
+				if (closed || !latest || !(await isStaleFalseIdentityConflictReadyToComplete(latest)))
+					return latest ?? record;
+				if (latest.status.startRequested) latest.status.startCompleted = true;
+				latest.status.phase = "completed";
+				latest.status.lastError = null;
+				latest.status.recoveryCondition = null;
+				await persistRecord(latest);
+				return latest;
+			},
+		);
 	};
 	const runRound = async (workspaceId: string, submissionId: string, force = false) =>
 		withTaskEditorCreationSubmissionLock(workspaceId, submissionId, async () => {
@@ -396,14 +466,27 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 							closeStartIntentWithoutRemainingWork();
 							break;
 						}
-						if (readinessPhase === "start_failed") record.agentProcessLaunchMayHaveBegun = false;
+						const isReadinessConfirmedNotSpawned =
+							readinessAfterStart !== null &&
+							readinessAfterStart.agentProcessLaunchMayHaveBegunAtEpochMs === null &&
+							["start_failed", "invalidated", "stopped"].includes(readinessAfterStart.review.phase);
+						if (readinessPhase === "start_failed" || isReadinessConfirmedNotSpawned)
+							record.agentProcessLaunchMayHaveBegun = false;
 						if (
 							!["agent_session_started", "agent_session_already_in_agent_turn_so_start_was_skipped"].includes(
 								result.agentSessionStartOutcome,
 							) ||
 							(readinessPhase && readinessPhase !== "started")
-						)
+						) {
+							if (readinessPhase === "stopped") {
+								await assertEligible(record);
+							} else {
+								// 若 startAgent / 门禁期间发生了真实删除或换世，即使内部把错误折成字符串返回，
+								// 立刻复检 observation(record) 抛出 TaskIncarnationIdentityConflictError 进入终态。
+								await observation(record);
+							}
 							throw new Error(result.agentSessionStartFailureMessage ?? "Agent 启动尚未完成。");
+						}
 						record.status.startCompleted = true;
 					}
 					record.status.phase = "completed";
@@ -411,16 +494,35 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 					record.status.recoveryCondition = null;
 					break;
 				} catch (error) {
-					record.status.lastError = messageOf(error);
-					record.failureHistory.push({ occurredAtEpochMs: Date.now(), message: messageOf(error) });
-					if (error instanceof TRPCError && error.code === "CONFLICT") record.status.phase = "identity_conflict";
+					let effectiveError: unknown = error;
+					if (
+						!(effectiveError instanceof TaskIncarnationIdentityConflictError) &&
+						record.status.phase !== "stopped" &&
+						record.status.cardPersisted
+					) {
+						// 若步骤执行期间（如 startAgent 读卡前）卡片已被删除或换世而抛出 NOT_FOUND 等普通错误，
+						// 立刻经 observation(record) 复检身份，避免在末次尝试后停留在 waiting_for_dependency。
+						try {
+							await observation(record);
+						} catch (observationError) {
+							if (observationError instanceof TaskIncarnationIdentityConflictError) {
+								effectiveError = observationError;
+							}
+						}
+					}
+					record.status.lastError = messageOf(effectiveError);
+					record.failureHistory.push({ occurredAtEpochMs: Date.now(), message: messageOf(effectiveError) });
+					if (effectiveError instanceof TaskIncarnationIdentityConflictError)
+						record.status.phase = "identity_conflict";
 					else if (record.status.phase !== "stopped")
 						record.status.phase = record.agentProcessLaunchMayHaveBegun
 							? "waiting_for_evidence"
 							: "waiting_for_dependency";
-					record.status.recoveryCondition = record.agentProcessLaunchMayHaveBegun
-						? "等待原启动的持久证据，禁止重复发送 Initial Prompt。"
-						: "项目、任务资格、账本或启动依赖变化，或运行时重启后，自动开始下一轮，最多三次。";
+					record.status.recoveryCondition = terminalPhases.has(record.status.phase)
+						? null
+						: record.agentProcessLaunchMayHaveBegun
+							? "等待原启动的持久证据，禁止重复发送 Initial Prompt。"
+							: "项目、任务资格、账本或启动依赖变化，或运行时重启后，自动开始下一轮，最多三次。";
 					await persistRecord(record);
 					if (terminalPhases.has(record.status.phase) || record.agentProcessLaunchMayHaveBegun) break;
 				}
@@ -503,6 +605,18 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 	};
 	const sweep = async () => {
 		for (const record of await readIncompleteRecords()) {
+			if (record.status.phase === "identity_conflict") {
+				if (!confirmedRealIdentityConflictSubmissionIds.has(record.status.submissionId)) {
+					try {
+						await reconcileStaleFalseIdentityConflictRecord(record);
+					} catch (error) {
+						deps.warn(
+							`历史创建提交冲突记录补证失败 ${record.status.workspaceId}:${record.status.submissionId}: ${messageOf(error)}`,
+						);
+					}
+				}
+				continue;
+			}
 			if (!terminalPhases.has(record.status.phase)) enqueue(record.status.workspaceId, record.status.submissionId);
 		}
 	};
@@ -517,8 +631,16 @@ export function createTaskEditorCreationSubmissionService(deps: TaskEditorCreati
 			const result = [];
 			for (const record of await readIncompleteRecords()) {
 				if (
+					record.status.phase === "completed" ||
 					record.status.taskId !== input.taskId ||
 					record.status.taskIncarnationCreatedAtEpochMs !== input.taskIncarnationCreatedAtEpochMs
+				)
+					continue;
+				// listForTask 是向只读对端开放的查询 procedure：严禁在查询中写盘或发广播。
+				// 命中可自愈的历史误标 identity_conflict 时仅在读取投影里过滤，实际落盘收敛由后台 sweep 负责。
+				if (
+					record.status.phase === "identity_conflict" &&
+					(await isStaleFalseIdentityConflictReadyToComplete(record))
 				)
 					continue;
 				const location = await deps.resolveIdentity(record.status.workspaceId, record.request.newTaskCard);

@@ -13,6 +13,17 @@ const listPendingUserDecisionsQueryMock = vi.hoisted(() => vi.fn());
 const answerPendingUserDecisionMutateMock = vi.hoisted(() => vi.fn());
 const dismissPendingUserDecisionMutateMock = vi.hoisted(() => vi.fn());
 const savePendingUserDecisionDraftMutateMock = vi.hoisted(() => vi.fn());
+const toastErrorSpy = vi.hoisted(() => vi.fn());
+
+vi.mock("sonner", async () => {
+	const actual = await vi.importActual<typeof import("sonner")>("sonner");
+	return {
+		...actual,
+		toast: Object.assign(actual.toast, {
+			error: toastErrorSpy,
+		}),
+	};
+});
 
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({
@@ -76,6 +87,9 @@ function PendingUserDecisionHookHarness(props: {
 	workspaceId: string;
 	taskId: string;
 	runtimeSessionLatestHookActivity: RuntimeTaskHookActivity | null;
+	runtimeSessionPromptSubmissionAcceptance?: Parameters<
+		typeof useAgentRaisedPendingUserDecision
+	>[0]["runtimeSessionPromptSubmissionAcceptance"];
 }) {
 	const result = useAgentRaisedPendingUserDecision(props);
 	latestPendingUserDecisionHookResult = result;
@@ -142,6 +156,8 @@ afterEach(async () => {
 	answerPendingUserDecisionMutateMock.mockReset();
 	dismissPendingUserDecisionMutateMock.mockReset();
 	savePendingUserDecisionDraftMutateMock.mockReset();
+	toastErrorSpy.mockReset();
+	vi.useRealTimers();
 	localStorage.clear();
 	latestPendingUserDecisionHookResult = null;
 });
@@ -531,5 +547,459 @@ describe("useAgentRaisedPendingUserDecision 实时会话绑定", () => {
 		});
 		expect(answered).toBe(false);
 		expect(container.textContent).toBe("none");
+		expect(toastErrorSpy).toHaveBeenCalledWith("is answered", expect.objectContaining({ id: "error:is answered" }));
+	});
+
+	it("高频相同语义对象新引用与 verification.checkedAtMs 变化不触发重复请求，且带独立请求上下文与 signal", async () => {
+		listPendingUserDecisionsQueryMock.mockResolvedValue({ decisions: [] });
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		const makeHookActivity = (): RuntimeTaskHookActivity => ({
+			activityText: "Running tool",
+			toolName: "Bash",
+			toolInputSummary: "npm test",
+			finalMessage: null,
+			hookEventName: "PreToolUse",
+			notificationType: null,
+			source: "codex",
+		});
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={makeHookActivity()}
+					runtimeSessionPromptSubmissionAcceptance={{
+						status: "pending",
+						attemptedAtMs: 1000,
+						runtimeSessionIncarnationId: "inc-1",
+						verification: {
+							checkedAtMs: 1001,
+							nextCheckAtMs: 2000,
+							consecutiveUnchangedCheckCount: 1,
+							reason: "scanning_native_transcript",
+						},
+					}}
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenLastCalledWith(
+			{ taskId: "task-1" },
+			expect.objectContaining({
+				signal: expect.any(AbortSignal),
+				context: { sendAsIndependentHttpRequest: true },
+			}),
+		);
+
+		// 多次 task_sessions_updated 重推新对象引用和 verification.checkedAtMs：不应再发新请求。
+		for (let i = 0; i < 5; i++) {
+			await act(async () => {
+				root?.render(
+					<PendingUserDecisionHookHarness
+						workspaceId="workspace-1"
+						taskId="task-1"
+						runtimeSessionLatestHookActivity={makeHookActivity()}
+						runtimeSessionPromptSubmissionAcceptance={{
+							status: "pending",
+							attemptedAtMs: 1000,
+							runtimeSessionIncarnationId: "inc-1",
+							verification: {
+								checkedAtMs: 2000 + i * 150,
+								nextCheckAtMs: 3000 + i * 150,
+								consecutiveUnchangedCheckCount: 2 + i,
+								reason: "scanning_native_transcript",
+							},
+						}}
+					/>,
+				);
+			});
+		}
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("在途请求期间的多次真实 hook 变更合并为单飞 + 至多一次尾部同步", async () => {
+		let resolveFirst!: (value: { decisions: RuntimeAgentRaisedPendingUserDecision[] }) => void;
+		listPendingUserDecisionsQueryMock
+			.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						resolveFirst = resolve;
+					}),
+			)
+			.mockResolvedValue({ decisions: [createDecisionForTask("task-1")] });
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+
+		for (let step = 1; step <= 4; step++) {
+			await act(async () => {
+				root?.render(
+					<PendingUserDecisionHookHarness
+						workspaceId="workspace-1"
+						taskId="task-1"
+						runtimeSessionLatestHookActivity={{
+							activityText: `step-${step}`,
+							toolName: "Bash",
+							toolInputSummary: null,
+							finalMessage: null,
+							hookEventName: "PreToolUse",
+							notificationType: null,
+							source: "codex",
+						}}
+					/>,
+				);
+			});
+		}
+		// 单飞保护：首请求尚未结束时不并发发新请求。
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+
+		await act(async () => {
+			resolveFirst({ decisions: [] });
+		});
+		// 结束后最多补查一次尾部同步。
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toBe("task-1:question-1");
+	});
+
+	it("组件卸载或切换任务时立即 abort 在途请求，且迟到的超时错误绝不弹 toast", async () => {
+		let rejectFirst!: (error: Error) => void;
+		let capturedSignal: AbortSignal | undefined;
+		listPendingUserDecisionsQueryMock.mockImplementationOnce(
+			(_input: { taskId: string }, options?: { signal?: AbortSignal }) => {
+				capturedSignal = options?.signal;
+				return new Promise((_resolve, reject) => {
+					rejectFirst = reject;
+				});
+			},
+		);
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="kimqcvgglqm5~cline-kanban"
+					taskId="4f207"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		expect(capturedSignal?.aborted).toBe(false);
+
+		await act(async () => {
+			root?.unmount();
+		});
+		root = null;
+		expect(capturedSignal?.aborted).toBe(true);
+
+		await act(async () => {
+			rejectFirst(new Error("所属实例「M4 MM」在 20 秒内没有应答。"));
+		});
+		expect(toastErrorSpy).not.toHaveBeenCalled();
+	});
+
+	it("被动后台刷新超时不弹全局 toast 并进入退避；提问类高优 hook 可穿透退避立即重查", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-08T00:00:00Z"));
+		listPendingUserDecisionsQueryMock
+			.mockRejectedValueOnce(new Error("所属实例「M4 MM」在 20 秒内没有应答。"))
+			.mockResolvedValueOnce({ decisions: [createDecisionForTask("task-1")] });
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="kimqcvgglqm5~cline-kanban"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+		expect(toastErrorSpy).not.toHaveBeenCalled();
+
+		// 退避期内的普通 hook 变更不再立即重发。
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="kimqcvgglqm5~cline-kanban"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={{
+						activityText: "ordinary bash",
+						toolName: "Bash",
+						toolInputSummary: null,
+						finalMessage: null,
+						hookEventName: "PreToolUse",
+						notificationType: null,
+						source: "codex",
+					}}
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+
+		// 提问类高优 hook 穿透退避立即拉取。
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="kimqcvgglqm5~cline-kanban"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={{
+						activityText: "Waiting for answer",
+						toolName: "AskUserQuestion",
+						toolInputSummary: null,
+						finalMessage: null,
+						hookEventName: "PreToolUse",
+						notificationType: null,
+						source: "claude",
+					}}
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toBe("task-1:question-1");
+	});
+
+	it("被动刷新超时后按有界退避自动恢复拉取（最多 3 次），不会在 Agent 停等时永远空白", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-08T00:00:00Z"));
+		listPendingUserDecisionsQueryMock
+			.mockRejectedValueOnce(new Error("所属实例「M4 MM」在 20 秒内没有应答。"))
+			.mockResolvedValueOnce({ decisions: [createDecisionForTask("task-1")] });
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="kimqcvgglqm5~cline-kanban"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(1);
+		expect(container.textContent).toBe("none");
+
+		// 即使没有新 hook，15 秒退避到期后自动恢复并渲染待答问题。
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(15_000);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(2);
+		expect(container.textContent).toBe("task-1:question-1");
+		expect(toastErrorSpy).not.toHaveBeenCalled();
+
+		// 持续失败时最多自动恢复 3 次（共 1 + 3 = 4 次），不无限轮询。
+		listPendingUserDecisionsQueryMock.mockReset();
+		listPendingUserDecisionsQueryMock.mockRejectedValue(new Error("持续超时"));
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="kimqcvgglqm5~cline-kanban"
+					taskId="task-2"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(300_000);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(4);
+		expect(toastErrorSpy).not.toHaveBeenCalled();
+	});
+
+	it("已保存答案的自动送达核验定时器穿透 15 秒被动退避，不被普通刷新失败吞掉", async () => {
+		vi.useFakeTimers();
+		const now = new Date("2026-12-08T00:00:00Z").getTime();
+		vi.setSystemTime(now);
+		const unconfirmedDecision: RuntimeAgentRaisedPendingUserDecision = {
+			...createDecisionForTask("task-1"),
+			answerDeliveryState: "delivery_unconfirmed",
+			recordedAnswerQuestionAnswers: [
+				{ decisionQuestionId: "question-0", selectedOptionIds: ["option-a"], freeformText: null },
+			],
+			answerDeliveryNextReconciliationAt: now + 5_000,
+		};
+		listPendingUserDecisionsQueryMock
+			.mockResolvedValueOnce({ decisions: [unconfirmedDecision] })
+			.mockRejectedValueOnce(new Error("普通 hook 刷新瞬时超时"))
+			.mockResolvedValueOnce({ decisions: [] });
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		expect(container.textContent).toBe("task-1:question-1");
+
+		// 1 秒后普通 hook 触发一次被动失败并写入 15 秒退避。
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(1_000);
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={{
+						activityText: "bash",
+						toolName: "Bash",
+						toolInputSummary: null,
+						finalMessage: null,
+						hookEventName: "PreToolUse",
+						notificationType: null,
+						source: "codex",
+					}}
+				/>,
+			);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(2);
+
+		// 第 5 秒时送达核验定时器必须穿透退避立即重查并清掉已送达问题。
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(4_000);
+		});
+		expect(listPendingUserDecisionsQueryMock).toHaveBeenCalledTimes(3);
+		expect(container.textContent).toBe("none");
+	});
+
+	it("dismiss 成功后中止并作废取消前在途查询，迟到回包不能把已取消问题重新显示", async () => {
+		let resolveStaleQuery!: (value: { decisions: RuntimeAgentRaisedPendingUserDecision[] }) => void;
+		let capturedStaleSignal: AbortSignal | undefined;
+		listPendingUserDecisionsQueryMock
+			.mockResolvedValueOnce({ decisions: [createDecisionForTask("task-1")] })
+			.mockImplementationOnce((_input: { taskId: string }, options?: { signal?: AbortSignal }) => {
+				capturedStaleSignal = options?.signal;
+				return new Promise((resolve) => {
+					resolveStaleQuery = resolve;
+				});
+			});
+		dismissPendingUserDecisionMutateMock.mockResolvedValueOnce({ ok: true });
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		expect(container.textContent).toBe("task-1:question-1");
+
+		// 触发一次仍在途的被动查询。
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-1"
+					runtimeSessionLatestHookActivity={{
+						activityText: "tool",
+						toolName: "Bash",
+						toolInputSummary: null,
+						finalMessage: null,
+						hookEventName: "PreToolUse",
+						notificationType: null,
+						source: "codex",
+					}}
+				/>,
+			);
+		});
+		expect(capturedStaleSignal?.aborted).toBe(false);
+
+		// 用户点击取消并成功。
+		await act(async () => {
+			const dismissed = await latestPendingUserDecisionHookResult?.dismiss();
+			expect(dismissed).toBe(true);
+		});
+		expect(capturedStaleSignal?.aborted).toBe(true);
+		expect(container.textContent).toBe("none");
+
+		// 取消前的查询此时迟到返回旧问题：绝不能重新把问题塞回面板。
+		await act(async () => {
+			resolveStaleQuery({ decisions: [createDecisionForTask("task-1")] });
+		});
+		expect(container.textContent).toBe("none");
+	});
+
+	it("任务 A 发起 dismiss 后立刻切到任务 B，任务 A 的迟到成功回执不会作废任务 B 的在途查询", async () => {
+		let resolveDismissTaskA!: (value: { ok: boolean }) => void;
+		let resolveTaskBQuery!: (value: { decisions: RuntimeAgentRaisedPendingUserDecision[] }) => void;
+		listPendingUserDecisionsQueryMock.mockImplementation(({ taskId }: { taskId: string }) => {
+			if (taskId === "task-a") {
+				return Promise.resolve({ decisions: [createDecisionForTask("task-a")] });
+			}
+			return new Promise((resolve) => {
+				resolveTaskBQuery = resolve;
+			});
+		});
+		dismissPendingUserDecisionMutateMock.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveDismissTaskA = resolve;
+				}),
+		);
+		container = document.body.appendChild(document.createElement("div"));
+		root = createRoot(container);
+
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-a"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		expect(container.textContent).toBe("task-a:question-1");
+
+		let dismissPromise: Promise<boolean> | undefined;
+		act(() => {
+			dismissPromise = latestPendingUserDecisionHookResult?.dismiss();
+		});
+
+		// 在任务 A 的 dismiss 尚未返回前切到同项目的任务 B。
+		await act(async () => {
+			root?.render(
+				<PendingUserDecisionHookHarness
+					workspaceId="workspace-1"
+					taskId="task-b"
+					runtimeSessionLatestHookActivity={null}
+				/>,
+			);
+		});
+		expect(container.textContent).toBe("none");
+
+		// 任务 A 的 dismiss 此时成功返回：绝不能递增共用序号作废任务 B 的在途查询。
+		await act(async () => {
+			resolveDismissTaskA({ ok: true });
+			await dismissPromise;
+		});
+
+		// 任务 B 的有效响应随后到达，必须正常渲染任务 B 的待答问题。
+		await act(async () => {
+			resolveTaskBQuery({ decisions: [createDecisionForTask("task-b")] });
+		});
+		expect(container.textContent).toBe("task-b:question-1");
 	});
 });

@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { copyFile, link, mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, open, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../peer-kanban-instance-access-json-document-store";
+import { copyFilePreferringClone } from "../peer-task-native-conversation/portable-file-set-archive";
 
 // 冻结时生成的迁出材料（Git bundle、卡片快照、会话摘要……），按 sha256 内容寻址存放在每个 claim 自己的目录里。
 // 认领方按 sha 分块读取；只有发起这次认领的 grant 能读（由服务层核对）。claim 中止或认领方确认之后删除。
@@ -75,7 +76,7 @@ export async function linkPeerTaskReleaseMaterialFileIntoClaim(
 	try {
 		await link(sharedPath, temporaryPath);
 	} catch {
-		await copyFile(sharedPath, temporaryPath);
+		await copyFilePreferringClone(sharedPath, temporaryPath);
 	}
 	await rename(temporaryPath, targetPath);
 }
@@ -134,6 +135,22 @@ export async function readPeerTaskReleaseMaterialChunk(input: {
 		return { data: data.subarray(0, bytesRead), totalByteLength };
 	} finally {
 		await handle.close();
+	}
+}
+
+export async function resolvePeerTaskReleaseMaterialBlobFileInfo(input: {
+	claimId: string;
+	sha256: string;
+}): Promise<{ filePath: string; byteLength: number } | null> {
+	if (!CLAIM_ID_PATTERN.test(input.claimId) || !SHA256_PATTERN.test(input.sha256)) return null;
+	const filePath = join(materialDirectoryOf(input.claimId), input.sha256);
+	try {
+		const fileStat = await stat(filePath);
+		if (!fileStat.isFile()) return null;
+		return { filePath, byteLength: fileStat.size };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
 	}
 }
 

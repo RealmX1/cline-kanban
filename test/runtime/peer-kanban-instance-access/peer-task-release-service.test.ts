@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import type * as NodeOs from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { RuntimeBoardCard } from "../../../src/core/api-contract";
+import { encodeClaudeProjectDirectoryName } from "../../../src/agent-session-history/bounded-agent-transcript-reader";
+import type { RuntimeBoardCard, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import type { PeerTaskReleaseStatus } from "../../../src/core/peer-task-claim-protocol-contract";
 import type { PeerKanbanInstanceRequestOrigin } from "../../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import type { TaskContinuationOnOtherKanbanInstanceAfterPeerTaskRelease } from "../../../src/inter-work-unit-relation-ledger/task-continued-on-other-kanban-instance-after-peer-task-release-event-recording";
@@ -51,6 +52,7 @@ async function scenario(
 		seedTransfer?: RuntimeBoardCard["taskPeerInstanceOwnershipTransfer"];
 		withoutWorktree?: boolean;
 		cardOverrides?: Partial<RuntimeBoardCard>;
+		maximumTransferBytes?: number;
 	} = {},
 ) {
 	const fixture = createIsolatedGitTestWorkspaceFixture();
@@ -126,6 +128,7 @@ async function scenario(
 				continuationRecordings.push({ input, onRecorded });
 			},
 			...(options.leaseDurationMs ? { leaseDurationMs: options.leaseDurationMs } : {}),
+			...(options.maximumTransferBytes ? { maximumTransferBytes: options.maximumTransferBytes } : {}),
 		});
 	const service = createService();
 	const sourceTask = { workspaceId: scope.workspaceId, taskId, taskIncarnationCreatedAtEpochMs: createdAt };
@@ -158,7 +161,9 @@ async function scenario(
 		continuationRecordings,
 		sourceTask,
 		worktreePath,
+		repository,
 		repositoryPath: repository.repositoryPath,
+		isolatedHomeDirectoryPath: fixture.isolatedHomeDirectoryPath,
 		readCard,
 		waitForPhase,
 		evidenceOf,
@@ -578,5 +583,238 @@ describe("所属实例的迁出服务", { timeout: 60_000 }, () => {
 		});
 		expect(committed.outcome).toBe("aborted");
 		await service.close();
+	});
+
+	it("共同提交预检在 partial clone / promisor 配置下仅采纳本地已有 commit，不触发远端 fetch，且全 card_only 短路跳过", async () => {
+		const withWt = await scenario();
+		const head = withWt.repository.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		const tree = withWt.repository.runGit(["rev-parse", "HEAD^{tree}"]).stdout.trim();
+		// 配置指向夹具目录内非 git 空目录的 promisor partial clone，证明 GIT_NO_LAZY_FETCH=1 阻止缺失 SHA 触发远端拉取
+		const brokenPromisorPath = join(withWt.repositoryPath, "..", "broken-promisor-dir");
+		await mkdir(brokenPromisorPath, { recursive: true });
+		withWt.repository.runGit(["config", "extensions.partialClone", "origin"]);
+		withWt.repository.runGit(["remote", "add", "origin", brokenPromisorPath]);
+		withWt.repository.runGit(["config", "remote.origin.promisor", "true"]);
+		withWt.repository.runGit(["config", "remote.origin.partialclonefilter", "blob:none"]);
+		try {
+			const preview = await withWt.service.preview(withWt.scope, {
+				taskIds: [withWt.sourceTask.taskId],
+				prerequisiteHaveCommits: ["0".repeat(head.length), head, tree],
+			});
+			expect(preview.repository.recognizedPrerequisiteHaveCommits).toEqual([head]);
+			expect(preview.binaryMaterialStreamSupported).toBe(true);
+			expect(preview.compressedPortableArchiveSupported).toBe(true);
+			expect(preview.claudePlansSideStoreSupported).toBe(true);
+		} finally {
+			await withWt.service.close();
+		}
+
+		// 全 card_only 批次短路跳过 Git have 探测
+		const cardOnly = await scenario({ withoutWorktree: true });
+		const cardOnlyHead = cardOnly.repository.runGit(["rev-parse", "HEAD"]).stdout.trim();
+		try {
+			const preview = await cardOnly.service.preview(cardOnly.scope, {
+				taskIds: [cardOnly.sourceTask.taskId],
+				prerequisiteHaveCommits: [cardOnlyHead, "0".repeat(cardOnlyHead.length)],
+			});
+			expect(preview.tasks[0]).toMatchObject({ transferMode: "card_only", blockers: [] });
+			expect(preview.repository.recognizedPrerequisiteHaveCommits).toEqual([]);
+		} finally {
+			await cardOnly.service.close();
+		}
+	});
+
+	it("F9e：冻结之后修改引用的外部 ~/.claude/plans 文件时，commit 停写复核必须识别变化并中止迁出", async () => {
+		const s = await scenario();
+		try {
+			const claudeConfigDir = join(s.isolatedHomeDirectoryPath, ".claude");
+			const claudePlansDir = join(claudeConfigDir, "plans");
+			vi.stubEnv("CLAUDE_CONFIG_DIR", claudeConfigDir);
+			await mkdir(claudePlansDir, { recursive: true });
+			const externalPlanPath = join(claudePlansDir, "frozen-plan-check.md");
+			await writeFile(externalPlanPath, "# Plan Version Before Freeze\n");
+
+			const wt = await ensureTaskWorktreeIfDoesntExist({
+				cwd: s.repositoryPath,
+				taskId: s.sourceTask.taskId,
+				baseRef: "main",
+			});
+			if (!wt.ok) throw new Error(wt.error);
+			const nativeSessionId = randomUUID();
+			const projectDir = join(
+				claudeConfigDir,
+				"projects",
+				encodeClaudeProjectDirectoryName(await realpath(wt.path)),
+			);
+			await mkdir(projectDir, { recursive: true });
+			const transcriptPath = join(projectDir, `${nativeSessionId}.jsonl`);
+			await writeFile(
+				transcriptPath,
+				`${JSON.stringify({
+					type: "assistant",
+					message: {
+						content: [{ type: "tool_use", name: "ExitPlanMode", input: { file_path: externalPlanPath } }],
+					},
+				})}\n`,
+			);
+			await mutateWorkspaceState(
+				s.repositoryPath,
+				buildTaskMutationIntentForKanbanRuntimeSystemComponent("test_seed_plan_session", "test"),
+				(state) => ({
+					board: state.board,
+					sessions: {
+						...state.sessions,
+						[s.sourceTask.taskId]: {
+							taskId: s.sourceTask.taskId,
+							state: "awaiting_review",
+							mode: null,
+							agentId: "claude",
+							workspacePath: wt.path,
+							pid: null,
+							startedAt: 1,
+							updatedAt: 2,
+							lastOutputAt: 2,
+							reviewReason: "exit",
+							exitCode: 0,
+							lastHookAt: 2,
+							latestHookActivity: null,
+							turnOwner: "user",
+							liveness: "exited",
+							userTurnKind: "review",
+							agentNativeConversationSessionIdentity: {
+								sourceAgentId: "claude",
+								nativeSessionId,
+								transcriptPath,
+								observedAt: 2,
+							},
+						} as RuntimeTaskSessionSummary,
+					},
+					value: undefined,
+				}),
+			);
+
+			const claimId = randomUUID();
+			await s.service.request(s.scope, originOf("grant-1"), {
+				items: [
+					{
+						claimId,
+						sourceTask: s.sourceTask,
+						busyStrategy: "interrupt",
+						acceptedPortableArchiveEncodings: ["gzip", "identity"],
+					},
+				],
+				prerequisiteHaveCommits: [],
+			});
+			const frozen = await s.waitForPhase("grant-1", claimId, "frozen");
+			expect(frozen.manifest?.blobs.some((b) => b.label === "task_plans_and_claude_plans")).toBe(true);
+
+			// 冻结后修改外部 ~/.claude/plans 文件 → commit 必须识别并中止，不能拿旧版本落定迁出
+			await writeFile(externalPlanPath, "# Plan Modified After Freeze!\n");
+			const committed = await s.service.commit(s.scope, originOf("grant-1"), {
+				claimId,
+				readbackEvidence: s.evidenceOf(frozen),
+				claimedTaskOnPeerInstance: {
+					workspaceId: "ws-b",
+					taskId: s.sourceTask.taskId,
+					taskIncarnationCreatedAtEpochMs: 99,
+				},
+			});
+			expect(committed.outcome).toBe("aborted");
+			expect(committed.message).toContain("任务 Plan 文件");
+		} finally {
+			await s.service.close();
+		}
+	});
+
+	it("FR5：接近传输预算上限时，未改动的多份 Plan 在冻结与提交复核使用同一剩余预算，不会误判为冻结后修改", async () => {
+		// 用紧贴 bundle + 单份 plan 的传输预算（排除第二份 plan），验证未改动时 commit 仍正常通过
+		const s = await scenario({ maximumTransferBytes: 35_000 });
+		try {
+			const claudeConfigDir = join(s.isolatedHomeDirectoryPath, ".claude");
+			const claudePlansDir = join(claudeConfigDir, "plans");
+			vi.stubEnv("CLAUDE_CONFIG_DIR", claudeConfigDir);
+			await mkdir(claudePlansDir, { recursive: true });
+			const plan1Path = join(claudePlansDir, "budget-plan-1.md");
+			const plan2Path = join(claudePlansDir, "budget-plan-2.md");
+			await writeFile(plan1Path, `# Plan One\n${"a".repeat(20_000)}\n`);
+			await writeFile(plan2Path, `# Plan Two\n${"b".repeat(20_000)}\n`);
+
+			const nativeSessionId = randomUUID();
+			const projectDir = join(
+				claudeConfigDir,
+				"projects",
+				encodeClaudeProjectDirectoryName(await realpath(s.worktreePath)),
+			);
+			await mkdir(projectDir, { recursive: true });
+			const transcriptPath = join(projectDir, `${nativeSessionId}.jsonl`);
+			await writeFile(
+				transcriptPath,
+				`${JSON.stringify({
+					type: "assistant",
+					message: { content: `计划 \`${plan1Path}\` 与 \`${plan2Path}\`` },
+				})}\n`,
+			);
+			await mutateWorkspaceState(
+				s.scope.workspacePath,
+				buildTaskMutationIntentForKanbanRuntimeSystemComponent("peer_task_release_fr5_test", "test"),
+				(current) => ({
+					board: current.board,
+					sessions: {
+						...current.sessions,
+						[s.sourceTask.taskId]: {
+							taskId: s.sourceTask.taskId,
+							workspacePath: s.worktreePath,
+							agentId: "claude",
+							state: "awaiting_review",
+							pid: null,
+							startedAt: 1,
+							updatedAt: 2,
+							lastOutputAt: 2,
+							reviewReason: "exit",
+							exitCode: 0,
+							lastHookAt: 2,
+							latestHookActivity: null,
+							turnOwner: "user",
+							liveness: "exited",
+							userTurnKind: "review",
+							agentNativeConversationSessionIdentity: {
+								sourceAgentId: "claude",
+								nativeSessionId,
+								transcriptPath,
+								observedAt: 2,
+							},
+						} as RuntimeTaskSessionSummary,
+					},
+					value: undefined,
+				}),
+			);
+
+			const claimId = randomUUID();
+			await s.service.request(s.scope, originOf("grant-1"), {
+				items: [
+					{
+						claimId,
+						sourceTask: s.sourceTask,
+						busyStrategy: "interrupt",
+						acceptedPortableArchiveEncodings: ["gzip", "identity"],
+					},
+				],
+				prerequisiteHaveCommits: [],
+			});
+			const frozen = await s.waitForPhase("grant-1", claimId, "frozen");
+			expect(frozen.manifest?.blobs.some((b) => b.label === "task_plans_and_claude_plans")).toBe(true);
+			const committed = await s.service.commit(s.scope, originOf("grant-1"), {
+				claimId,
+				readbackEvidence: s.evidenceOf(frozen),
+				claimedTaskOnPeerInstance: {
+					workspaceId: "ws-b",
+					taskId: s.sourceTask.taskId,
+					taskIncarnationCreatedAtEpochMs: 99,
+				},
+			});
+			expect(committed.outcome).toBe("released");
+		} finally {
+			await s.service.close();
+		}
 	});
 });

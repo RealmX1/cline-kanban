@@ -24,7 +24,8 @@ export type TaskCardActionCommandKind =
 	| "restore_task_card_from_done_into_review_resuming_agent_session"
 	| "permanently_delete_task_card_with_full_resource_cleanup"
 	| "update_task_card_field_values"
-	| "set_task_pinboard_pin_state_of_task_card";
+	| "set_task_pinboard_pin_state_of_task_card"
+	| "set_task_initiative_membership_of_task_card";
 
 type StoreListener = () => void;
 

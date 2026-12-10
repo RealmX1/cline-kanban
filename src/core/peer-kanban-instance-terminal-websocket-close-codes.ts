@@ -8,13 +8,16 @@ export const PEER_TERMINAL_WS_CLOSE_CODE_FORBIDDEN = 4403;
 export const PEER_TERMINAL_WS_CLOSE_CODE_NOT_FOUND = 4404;
 export const PEER_TERMINAL_WS_CLOSE_CODE_PROTOCOL_MISMATCH = 4426;
 export const PEER_TERMINAL_WS_CLOSE_CODE_PEER_UNREACHABLE = 4502;
+// 端到端 TLS 证书 SHA-256 指纹与已配对记录不匹配：属于安全/配置错误，绝不静默重连。
+export const PEER_TERMINAL_WS_CLOSE_CODE_TLS_MISMATCH = 4504;
 
 export function isPeerTerminalWebSocketPermanentRejectionCloseCode(closeCode: number): boolean {
 	return (
 		closeCode === PEER_TERMINAL_WS_CLOSE_CODE_UNAUTHORIZED ||
 		closeCode === PEER_TERMINAL_WS_CLOSE_CODE_FORBIDDEN ||
 		closeCode === PEER_TERMINAL_WS_CLOSE_CODE_NOT_FOUND ||
-		closeCode === PEER_TERMINAL_WS_CLOSE_CODE_PROTOCOL_MISMATCH
+		closeCode === PEER_TERMINAL_WS_CLOSE_CODE_PROTOCOL_MISMATCH ||
+		closeCode === PEER_TERMINAL_WS_CLOSE_CODE_TLS_MISMATCH
 	);
 }
 
@@ -38,6 +41,9 @@ export function describePeerTerminalWebSocketCloseCode(closeCode: number, server
 	}
 	if (closeCode === PEER_TERMINAL_WS_CLOSE_CODE_PEER_UNREACHABLE) {
 		return trimmedReason || "所属实例暂不可达，已保留当前画面，等待恢复后自动重连。";
+	}
+	if (closeCode === PEER_TERMINAL_WS_CLOSE_CODE_TLS_MISMATCH) {
+		return trimmedReason || "所属实例的 TLS 证书指纹与已配对记录不匹配，已阻断连接；请核对证书或重新配对。";
 	}
 	return null;
 }

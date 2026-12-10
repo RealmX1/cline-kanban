@@ -1,4 +1,4 @@
-import type { RuntimeAgentId } from "./api-contract";
+import type { RuntimeAgentId, RuntimeTaskInitiativeSummary } from "./api-contract";
 import type { CodingAgentPromptCacheRetentionMeasuredLowerBound } from "./coding-agent-prompt-cache-retention-measured-ttl-lower-bounds";
 import {
 	assignCrossProjectTaskSwitcherSections,
@@ -17,6 +17,7 @@ import {
 	partitionCrossProjectTaskSwitcherEntriesShownOnlyAsMovedOutToPeerInstance,
 	sortEntriesByTimeOrderedSectionOrdering,
 } from "./cross-project-recently-active-task-switcher-section-assignment";
+import { resolveTaskPinboardPinRevisitState, type TaskPinboardPinRevisitState } from "./task-pinboard-pinning";
 
 // 统一任务视图（Viewing System）：所有任务列表共用一条管线，两个维度互相正交（docs/viewing-system-scope-grouping-and-activity-window.md）。
 //
@@ -89,9 +90,18 @@ export type ViewingSystemSectionId =
 	| "peer_moved_out";
 
 export interface ViewingSystemSectionEntry extends CrossProjectTaskSwitcherEntryInProject {
+	taskPinboardPinRevisitState?: TaskPinboardPinRevisitState | null;
 	// 条目事实：主对话缓存估计仍热、阶段符合资格（In progress / Review）、且不处在搁置 / 已迁出 / 自动恢复等待 /
 	// 所属后台工作等待时附带；行上的倒计时药丸只读它。
 	promptCacheWarmthEstimate?: CrossProjectTaskSwitcherPromptCacheWarmthEstimate;
+}
+
+export interface ViewingSystemSectionEntryGroup {
+	id: string;
+	title: string;
+	initiative: RuntimeTaskInitiativeSummary | null;
+	entries: readonly ViewingSystemSectionEntry[];
+	dueEntryCount: number;
 }
 
 export interface ViewingSystemSection {
@@ -99,6 +109,7 @@ export interface ViewingSystemSection {
 	// main_exclusive：主分区，任一条目至多落在一个主分区；copy_of_main_rows：只有 Pinned，是主分区行的副本。
 	membership: "main_exclusive" | "copy_of_main_rows";
 	entries: readonly ViewingSystemSectionEntry[];
+	entryGroups?: readonly ViewingSystemSectionEntryGroup[];
 }
 
 // 排除集只在真的还剩可见成员时生效：筛选不能把范围内的成员全部藏起来（新登记、新配对的成员默认可见，
@@ -249,17 +260,104 @@ function groupEntriesByTaskStage(input: GroupViewingSystemEntriesInput): Viewing
 	];
 }
 
+function comparePinnedEntriesByAttention(left: ViewingSystemSectionEntry, right: ViewingSystemSectionEntry): number {
+	const leftDue = left.taskPinboardPinRevisitState?.isDue === true;
+	const rightDue = right.taskPinboardPinRevisitState?.isDue === true;
+	if (leftDue !== rightDue) return leftDue ? -1 : 1;
+	if (leftDue && rightDue) {
+		const leftDueAt = left.taskPinboardPinRevisitState?.revisitDueAt ?? Number.POSITIVE_INFINITY;
+		const rightDueAt = right.taskPinboardPinRevisitState?.revisitDueAt ?? Number.POSITIVE_INFINITY;
+		if (leftDueAt !== rightDueAt) return leftDueAt - rightDueAt;
+	}
+	return compareCrossProjectTaskSwitcherPinnedEntriesByPinnedAtDescendingThenStableKey(left, right);
+}
+
+function buildPinnedEntryGroups(entries: readonly ViewingSystemSectionEntry[]): ViewingSystemSectionEntryGroup[] {
+	const groupsById = new Map<string, ViewingSystemSectionEntryGroup>();
+	for (const entry of entries) {
+		const initiative = entry.entry.taskInitiative ?? null;
+		const id = initiative ? `initiative:${initiative.initiativeId}` : "no_initiative";
+		const existing = groupsById.get(id);
+		if (existing) {
+			existing.entries = [...existing.entries, entry];
+			existing.dueEntryCount += entry.taskPinboardPinRevisitState?.isDue ? 1 : 0;
+			continue;
+		}
+		groupsById.set(id, {
+			id,
+			title: initiative
+				? initiative.availability === "available"
+					? `${initiative.title ?? "Untitled initiative"}${initiative.isArchived ? " · Archived" : ""}`
+					: `Unavailable initiative · ${initiative.initiativeId.slice(0, 8)}`
+				: "No initiative",
+			initiative,
+			entries: [entry],
+			dueEntryCount: entry.taskPinboardPinRevisitState?.isDue ? 1 : 0,
+		});
+	}
+	const groups = [...groupsById.values()];
+	for (const group of groups) group.entries = [...group.entries].sort(comparePinnedEntriesByAttention);
+	return groups.sort((left, right) => {
+		const leftHasDue = left.dueEntryCount > 0;
+		const rightHasDue = right.dueEntryCount > 0;
+		if (leftHasDue !== rightHasDue) return leftHasDue ? -1 : 1;
+		if (leftHasDue && rightHasDue) {
+			const leftEarliestDueAt = Math.min(
+				...left.entries.map((entry) => entry.taskPinboardPinRevisitState?.revisitDueAt ?? Number.POSITIVE_INFINITY),
+			);
+			const rightEarliestDueAt = Math.min(
+				...right.entries.map(
+					(entry) => entry.taskPinboardPinRevisitState?.revisitDueAt ?? Number.POSITIVE_INFINITY,
+				),
+			);
+			if (leftEarliestDueAt !== rightEarliestDueAt) return leftEarliestDueAt - rightEarliestDueAt;
+		}
+		const leftLatestPinnedAt = Math.max(...left.entries.map((entry) => entry.entry.pinnedToTaskPinboardAt ?? 0));
+		const rightLatestPinnedAt = Math.max(...right.entries.map((entry) => entry.entry.pinnedToTaskPinboardAt ?? 0));
+		return rightLatestPinnedAt - leftLatestPinnedAt || left.id.localeCompare(right.id);
+	});
+}
+
 // 分组：只做分区与区内排序，输出有序分区列表（含空分区；是否在空时隐藏由呈现声明决定）。
 // 每个分区的条目都按同一条目事实附上缓存估计（见 ViewingSystemSectionEntry.promptCacheWarmthEstimate）。
 export function groupViewingSystemEntries(input: GroupViewingSystemEntriesInput): ViewingSystemSection[] {
 	const sections =
 		input.groupingMode === "task_stage_grouping" ? groupEntriesByTaskStage(input) : groupEntriesByAction(input);
-	return sections.map((section) => ({
-		...section,
-		entries: section.entries.map((entryInProject) =>
-			attachPromptCacheWarmthEstimateWhenEligible(entryInProject, section.id, input),
-		),
-	}));
+	return sections.map((section) => {
+		const entriesWithAttention = section.entries.map((entryInProject) => ({
+			...entryInProject,
+			taskPinboardPinRevisitState: resolveTaskPinboardPinRevisitState(
+				{
+					pinnedToTaskPinboardAt: entryInProject.entry.pinnedToTaskPinboardAt ?? undefined,
+					taskPinboardPinRevisitWithinMs: entryInProject.entry.taskPinboardPinRevisitWithinMs ?? undefined,
+				},
+				entryInProject.entry.lastOpenedByUserAt,
+				input.nowMs,
+			),
+		}));
+		if (section.id !== "pinned") {
+			return {
+				...section,
+				entries: entriesWithAttention.map((entryInProject) =>
+					attachPromptCacheWarmthEstimateWhenEligible(entryInProject, section.id, input),
+				),
+			};
+		}
+		const entryGroups = buildPinnedEntryGroups(entriesWithAttention);
+		const entries = entryGroups.flatMap((group) => group.entries);
+		return {
+			...section,
+			entries: entries.map((entryInProject) =>
+				attachPromptCacheWarmthEstimateWhenEligible(entryInProject, section.id, input),
+			),
+			entryGroups: entryGroups.map((group) => ({
+				...group,
+				entries: group.entries.map((entryInProject) =>
+					attachPromptCacheWarmthEstimateWhenEligible(entryInProject, section.id, input),
+				),
+			})),
+		};
+	});
 }
 
 export function findViewingSystemSection(

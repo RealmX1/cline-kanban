@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import {
 	isPeerTaskClaimRecordStillMoving,
 	PEER_TASK_CLAIM_PHASE_LABEL,
@@ -17,7 +18,8 @@ import {
 	resolveAutomaticPeerTaskClaimTargetSelection,
 } from "@/components/peer-task-claim/peer-task-claim-target-project-field";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
+import { DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
+import { NonModalFormDialog as Dialog } from "@/components/ui/non-modal-form-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import {
 	listClaimableSourceTasksOfPeerProject,
@@ -64,6 +66,18 @@ export function ClaimProjectToThisInstanceDialog({
 	const [notStartedMessages, setNotStartedMessages] = useState<string[]>([]);
 	// 发起失败（例如登记或克隆目标项目失败）留在表单里说明，不像预检失败那样替换整个表单：用户要能改目标再试。
 	const [startError, setStartError] = useState<string | null>(null);
+	const {
+		progress: submissionProgress,
+		begin: beginSubmissionProgress,
+		update: updateSubmissionProgress,
+		complete: completeSubmissionProgress,
+		fail: failSubmissionProgress,
+		clear: clearSubmissionProgress,
+	} = useFloatingFormSubmissionProgress();
+	const notStartedCountRef = useRef(0);
+	notStartedCountRef.current = notStartedMessages.length;
+	const onCloseRef = useRef(onClose);
+	onCloseRef.current = onClose;
 
 	useEffect(() => {
 		if (!sourcePeerInstanceId || !sourceWorkspaceId || claimIds) return;
@@ -124,7 +138,69 @@ export function ClaimProjectToThisInstanceDialog({
 		const poll = async () => {
 			const next = await readPeerTaskClaimRecords(claimIds).catch(() => null);
 			if (cancelled) return;
-			if (next) setRecords(next);
+			if (next) {
+				setRecords(next);
+				const total = claimIds.length;
+				const stillMoving = next.filter(isPeerTaskClaimRecordStillMoving);
+				const activeCount = next.filter((record) => record.phase === "active").length;
+				const attentionRecords = next.filter(
+					(record) =>
+						record.phase === "failed" ||
+						record.phase === "discarded" ||
+						record.phase === "copied_as_independent_task" ||
+						Boolean(record.lastError) ||
+						Boolean(record.sessionImport?.nativeConversationDivergences?.length),
+				);
+				const firstMoving = stillMoving[0];
+				if (firstMoving) {
+					const doneCount = next.length - stillMoving.length;
+					updateSubmissionProgress({
+						currentStageLabel: `整项目认领中（${doneCount}/${total}）：${PEER_TASK_CLAIM_PHASE_LABEL[firstMoving.phase]}`,
+						progressPercent: Math.min(95, Math.max(10, Math.round(((doneCount + 0.35) / total) * 100))),
+						mergeDiagnostics: {
+							total,
+							doneCount,
+							movingCount: stillMoving.length,
+							currentPhase: firstMoving.phase,
+						},
+					});
+				} else if (next.length < total) {
+					const missingCount = total - next.length;
+					failSubmissionProgress(
+						`整项目认领状态不完整：有 ${missingCount} 项认领记录未能读回，请展开核对各卡状态。`,
+						{
+							currentStageLabel: "部分认领记录缺失",
+							diagnostics: {
+								total,
+								returnedCount: next.length,
+								missingCount,
+								activeCount,
+								attentionCount: attentionRecords.length,
+								notStartedCount: notStartedCountRef.current,
+							},
+						},
+					);
+				} else {
+					if (attentionRecords.length === 0 && notStartedCountRef.current === 0 && activeCount === total) {
+						completeSubmissionProgress({ currentStageLabel: `整项目认领完成（${activeCount}/${total}）` });
+						clearSubmissionProgress();
+						onCloseRef.current();
+						return;
+					}
+					failSubmissionProgress(
+						`整项目认领已结束：${activeCount}/${total} 已激活，${attentionRecords.length + notStartedCountRef.current} 项需关注。`,
+						{
+							currentStageLabel: "整项目认领存在失败或提醒",
+							diagnostics: {
+								total,
+								activeCount,
+								attentionCount: attentionRecords.length,
+								notStartedCount: notStartedCountRef.current,
+							},
+						},
+					);
+				}
+			}
 			if (!next || next.some(isPeerTaskClaimRecordStillMoving)) timer = setTimeout(poll, POLL_INTERVAL_MS);
 		};
 		void poll();
@@ -132,7 +208,13 @@ export function ClaimProjectToThisInstanceDialog({
 			cancelled = true;
 			if (timer) clearTimeout(timer);
 		};
-	}, [claimIds]);
+	}, [
+		claimIds,
+		updateSubmissionProgress,
+		completeSubmissionProgress,
+		clearSubmissionProgress,
+		failSubmissionProgress,
+	]);
 
 	const startable = (preview?.source.tasks ?? []).filter(
 		(task) => task.found && task.taskIncarnationCreatedAtEpochMs !== null && task.blockers.length === 0,
@@ -156,6 +238,15 @@ export function ClaimProjectToThisInstanceDialog({
 		setIsStarting(true);
 		setStartError(null);
 		setNotStartedMessages([]);
+		const isClone = targetSelection.kind === "clone_repository";
+		beginSubmissionProgress({
+			currentStageLabel: isClone
+				? `正在克隆目标仓库并发起 ${startable.length} 张卡的认领…`
+				: `正在发起 ${startable.length} 张卡的认领…`,
+			progressPercent: 8,
+			detailSummary: `来源项目：${remoteProjectId} · ${startable.length} 张卡`,
+			diagnostics: { remoteProjectId, taskCount: startable.length, targetKind: targetSelection.kind, busyStrategy },
+		});
 		try {
 			const response = await startPeerTaskClaimFromExplicitUserGesture({
 				sourcePeerInstanceId,
@@ -168,20 +259,44 @@ export function ClaimProjectToThisInstanceDialog({
 					startable.map((task) => [task.taskId, task.taskIncarnationCreatedAtEpochMs as number]),
 				),
 			});
-			setNotStartedMessages(
-				response.notStarted.map((entry) => `${entry.taskId}：${describePeerTaskClaimNotStartedEntry(entry)}`),
+			const nextNotStartedMessages = response.notStarted.map(
+				(entry) => `${entry.taskId}：${describePeerTaskClaimNotStartedEntry(entry)}`,
 			);
+			setNotStartedMessages(nextNotStartedMessages);
+			notStartedCountRef.current = nextNotStartedMessages.length;
 			// 一张都没受理时留在表单、说明原因：切进进度视图只会是一个空列表，也回不到表单。
-			if (response.claims.length) setClaimIds(response.claims.map((claim) => claim.claimId));
+			if (response.claims.length) {
+				setClaimIds(response.claims.map((claim) => claim.claimId));
+				updateSubmissionProgress({
+					currentStageLabel: `已受理 ${response.claims.length} 张卡，等待迁移完成…`,
+					progressPercent: 15,
+					mergeDiagnostics: { claimCount: response.claims.length, notStartedCount: nextNotStartedMessages.length },
+				});
+			} else {
+				failSubmissionProgress(nextNotStartedMessages[0] ?? "没有任务进入认领流程。", {
+					diagnostics: { remoteProjectId, notStartedCount: nextNotStartedMessages.length },
+				});
+			}
 		} catch (caught) {
-			setStartError(caught instanceof Error ? caught.message : String(caught));
+			const message = caught instanceof Error ? caught.message : String(caught);
+			setStartError(message);
+			failSubmissionProgress(message, { diagnostics: { remoteProjectId } });
 		} finally {
 			setIsStarting(false);
 		}
 	};
 
 	return (
-		<Dialog open onOpenChange={(open) => !open && onClose()} contentClassName="max-w-2xl">
+		<Dialog
+			open
+			onOpenChange={(open) => {
+				if (!open && !isStarting) onClose();
+			}}
+			collapseControlLabel="认领项目"
+			ownershipLabel={remoteProjectId}
+			submissionProgress={submissionProgress}
+			contentClassName="max-w-2xl"
+		>
 			<DialogHeader title={claimIds ? "整项目认领进度" : "认领整个项目到本机"} />
 			<DialogBody>
 				{!remote ? (
@@ -284,7 +399,9 @@ export function ClaimProjectToThisInstanceDialog({
 					<Button onClick={onClose}>关闭（认领在后台继续）</Button>
 				) : (
 					<>
-						<Button onClick={onClose}>取消</Button>
+						<Button disabled={isStarting} onClick={onClose}>
+							取消
+						</Button>
 						<Button
 							variant="primary"
 							disabled={

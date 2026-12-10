@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { TRPCError } from "@trpc/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AcpClientConnectionRuntime } from "../../src/acp-client-session/acp-client-connection-runtime";
 import { AcpTaskSessionService } from "../../src/acp-client-session/acp-task-session-service";
@@ -14,6 +15,7 @@ import {
 	type TaskEditorCreationSubmissionRequest,
 	taskEditorCreationSubmissionRequestSchema,
 } from "../../src/core/task-editor-creation-submission-contract";
+import { TaskIncarnationIdentityConflictError } from "../../src/core/task-incarnation-identity-conflict-error";
 import type { KanbanRequestOriginActorEvidence } from "../../src/inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { buildInterWorkUnitRelationWorkUnitKey } from "../../src/inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
 import * as liveRelationProjection from "../../src/inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
@@ -29,6 +31,7 @@ import {
 	readTaskEditorCreationAgentStartupProgressByTaskId,
 	readTaskEditorCreationSubmission,
 	recordTaskEditorCreationExplicitStop,
+	writeTaskEditorCreationSubmission,
 } from "../../src/task-editor-creation/task-editor-creation-submission-store";
 import { persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart } from "../../src/trpc/web-ui-new-backlog-task-card-persistence-before-agent-session-start-api";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
@@ -1088,5 +1091,514 @@ describe("编辑器持久创建提交", { timeout: 30000 }, () => {
 		expect(actualProcessLaunch).toHaveBeenCalledOnce();
 		expect(test.start).toHaveBeenCalledTimes(2);
 		expect((await successor.getStatus(test.source, request))?.phase).toBe("completed");
+	});
+
+	it("startAgent 抛出非身份 TRPCError(CONFLICT) 时进入 waiting_for_dependency 并自动重试，不误判 identity_conflict", async () => {
+		const test = await scenario();
+		const request = test.request("cnfl1", false);
+		test.start.mockRejectedValueOnce(
+			new TRPCError({ code: "CONFLICT", message: "启动准备期间任务已编辑，等待重新核验当前启动资格。" }),
+		);
+		await test.service.submit(test.source, request, evidence);
+		await test.service.settle();
+		expect(test.start).toHaveBeenCalledTimes(2);
+		expect((await test.service.getStatus(test.source, request))?.phase).toBe("completed");
+	});
+
+	it("已标记可能启动后门禁确认未 spawn 并落盘 invalidated 或 stopped 时，清除双记录标记且不卡死在 waiting_for_evidence", async () => {
+		const test = await scenario();
+		const invalidatedRequest = test.request("inv01", false);
+		const originalStart = test.start.getMockImplementation();
+		if (!originalStart) throw new Error("缺少默认启动实现");
+		const invalidatedOperationId = randomUUID();
+		test.start
+			.mockImplementationOnce(async (scope, card, _record, beforeLaunch) => {
+				await beforeLaunch();
+				const now = Date.now();
+				await writeBacklogTaskStartReadinessOperation({
+					schemaVersion: 1,
+					workspaceId: scope.workspaceId,
+					workspacePath: scope.workspacePath,
+					taskId: card.id,
+					taskIncarnationCreatedAtEpochMs: card.createdAt,
+					acceptedAtEpochMs: now,
+					startRequested: true,
+					acceptedStartRequest: {
+						taskId: card.id,
+						expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+					},
+					acceptedRequestOriginEvidence: evidence,
+					review: {
+						operationId: invalidatedOperationId,
+						phase: "invalidated",
+						summary: "启动准备期间任务已编辑，等待重新核验当前启动资格。",
+						updatedAtEpochMs: now,
+					},
+					reports: [],
+					completedReadOnlyRoundCount: 0,
+					readOnlyEvidence: [],
+					lastDependencyFingerprint: null,
+					sameDependencyAttemptCount: 0,
+					nextAttemptAtEpochMs: 0,
+					agentProcessLaunchMayHaveBegunAtEpochMs: null,
+					launchingSessionSnapshot: null,
+					initialPromptSha256: null,
+					appliedRevisionTaskFingerprint: null,
+					failureHistory: [],
+					previousWorkspaceIds: [],
+					conditionOverrides: [],
+				});
+				return {
+					agentSessionStartOutcome: "agent_session_start_failed",
+					agentSessionStartFailureMessage: "启动准备期间任务已编辑，等待重新核验当前启动资格。",
+					ensuredTaskWorktreeWarningMessage: null,
+					startedAgentSessionSummary: null,
+					boardColumnIdOfTaskCardBeforeAction: "backlog",
+					taskCardWasMovedIntoInProgressColumnByThisAction: true,
+					taskCardSnapshotAfterAction: {
+						taskCard: card,
+						boardColumnIdContainingTaskCard: "in_progress",
+						taskSessionSummaryLiveInRuntimeProcessMemory: null,
+						taskSessionSummaryPersistedInWorkspaceSessionsFile: null,
+					},
+				};
+			})
+			.mockImplementationOnce(async (scope, card, record, beforeLaunch) => {
+				const result = await originalStart(scope, card, record, beforeLaunch);
+				const now = Date.now();
+				await writeBacklogTaskStartReadinessOperation({
+					schemaVersion: 1,
+					workspaceId: scope.workspaceId,
+					workspacePath: scope.workspacePath,
+					taskId: card.id,
+					taskIncarnationCreatedAtEpochMs: card.createdAt,
+					acceptedAtEpochMs: now,
+					startRequested: false,
+					acceptedStartRequest: {
+						taskId: card.id,
+						expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+					},
+					acceptedRequestOriginEvidence: evidence,
+					review: {
+						operationId: invalidatedOperationId,
+						phase: "started",
+						summary: "重试后已成功启动。",
+						updatedAtEpochMs: now,
+					},
+					reports: [],
+					completedReadOnlyRoundCount: 0,
+					readOnlyEvidence: [],
+					lastDependencyFingerprint: null,
+					sameDependencyAttemptCount: 0,
+					nextAttemptAtEpochMs: 0,
+					agentProcessLaunchMayHaveBegunAtEpochMs: now,
+					launchingSessionSnapshot: null,
+					initialPromptSha256: null,
+					appliedRevisionTaskFingerprint: null,
+					failureHistory: [],
+					previousWorkspaceIds: [],
+					conditionOverrides: [],
+				});
+				return result;
+			});
+		await test.service.submit(test.source, invalidatedRequest, evidence);
+		await test.service.settle();
+		expect(test.start).toHaveBeenCalledTimes(2);
+		expect((await test.service.getStatus(test.source, invalidatedRequest))?.phase).toBe("completed");
+
+		const stoppedRequest = test.request("stp01", false);
+		test.start.mockImplementationOnce(async (scope, card, _record, beforeLaunch) => {
+			await beforeLaunch();
+			await recordTaskEditorCreationExplicitStop(scope.workspaceId, card.id, card.createdAt);
+			const now = Date.now();
+			await writeBacklogTaskStartReadinessOperation({
+				schemaVersion: 1,
+				workspaceId: scope.workspaceId,
+				workspacePath: scope.workspacePath,
+				taskId: card.id,
+				taskIncarnationCreatedAtEpochMs: card.createdAt,
+				acceptedAtEpochMs: now,
+				startRequested: false,
+				acceptedStartRequest: {
+					taskId: card.id,
+					expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+				},
+				acceptedRequestOriginEvidence: evidence,
+				review: {
+					operationId: randomUUID(),
+					phase: "stopped",
+					summary: "用户已 Stop，原启动意图已撤销。",
+					updatedAtEpochMs: now,
+				},
+				reports: [],
+				completedReadOnlyRoundCount: 0,
+				readOnlyEvidence: [],
+				lastDependencyFingerprint: null,
+				sameDependencyAttemptCount: 0,
+				nextAttemptAtEpochMs: 0,
+				agentProcessLaunchMayHaveBegunAtEpochMs: null,
+				launchingSessionSnapshot: null,
+				initialPromptSha256: null,
+				appliedRevisionTaskFingerprint: null,
+				failureHistory: [],
+				previousWorkspaceIds: [],
+				conditionOverrides: [],
+			});
+			return {
+				agentSessionStartOutcome: "agent_session_start_failed",
+				agentSessionStartFailureMessage: "用户已 Stop，原启动意图已撤销。",
+				ensuredTaskWorktreeWarningMessage: null,
+				startedAgentSessionSummary: null,
+				boardColumnIdOfTaskCardBeforeAction: "backlog",
+				taskCardWasMovedIntoInProgressColumnByThisAction: true,
+				taskCardSnapshotAfterAction: {
+					taskCard: card,
+					boardColumnIdContainingTaskCard: "in_progress",
+					taskSessionSummaryLiveInRuntimeProcessMemory: null,
+					taskSessionSummaryPersistedInWorkspaceSessionsFile: null,
+				},
+			};
+		});
+		await test.service.submit(test.source, stoppedRequest, evidence);
+		await test.service.settle();
+		const stoppedRecord = await readTaskEditorCreationSubmission(
+			test.source.workspaceId,
+			stoppedRequest.submissionId,
+		);
+		expect(stoppedRecord?.agentProcessLaunchMayHaveBegun).toBe(false);
+		expect(stoppedRecord?.status.phase).toBe("stopped");
+	});
+
+	it("startAgent 返回失败字符串期间若卡片已删除或同 ID 换世，立即复检并进入终态 identity_conflict", async () => {
+		const test = await scenario();
+		const request = test.request("reinc", false);
+		test.start.mockImplementationOnce(async (scope, card) => {
+			await test.mutateCard(scope, card.id, { createdAt: card.createdAt + 10, title: "新一世同 ID 卡片" });
+			return {
+				agentSessionStartOutcome: "agent_session_start_failed",
+				agentSessionStartFailureMessage: "任务身份已变化，旧开启操作不再执行。",
+				ensuredTaskWorktreeWarningMessage: null,
+				startedAgentSessionSummary: null,
+				boardColumnIdOfTaskCardBeforeAction: "backlog",
+				taskCardWasMovedIntoInProgressColumnByThisAction: false,
+				taskCardSnapshotAfterAction: {
+					taskCard: card,
+					boardColumnIdContainingTaskCard: "backlog",
+					taskSessionSummaryLiveInRuntimeProcessMemory: null,
+					taskSessionSummaryPersistedInWorkspaceSessionsFile: null,
+				},
+			};
+		});
+		await test.service.submit(test.source, request, evidence);
+		await test.service.settle();
+		expect(test.start).toHaveBeenCalledTimes(1);
+		expect((await test.service.getStatus(test.source, request))?.phase).toBe("identity_conflict");
+	});
+
+	it("startAgent 因卡片刚被删除而直接抛 NOT_FOUND 时，catch 补检身份并立刻转入终态 identity_conflict", async () => {
+		const test = await scenario();
+		const request = test.request("del01", false);
+		test.start.mockImplementationOnce(async (scope, card) => {
+			await mutateWorkspaceState(scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((column) => ({
+						...column,
+						cards: column.cards.filter((entry) => entry.id !== card.id),
+					})),
+				},
+				value: null,
+			}));
+			throw new TRPCError({ code: "NOT_FOUND", message: `Task "${card.id}" was not found.` });
+		});
+		await test.service.submit(test.source, request, evidence);
+		await test.service.settle();
+		expect(test.start).toHaveBeenCalledTimes(1);
+		expect((await test.service.getStatus(test.source, request))?.phase).toBe("identity_conflict");
+	});
+
+	it("resolveIdentity 命中多候选身份冲突（TaskIncarnationIdentityConflictError）时立刻进入终态 identity_conflict", async () => {
+		const test = await scenario();
+		const request = test.request("mult1", false);
+		const originalResolve = test.resolveIdentity.getMockImplementation();
+		if (!originalResolve) throw new Error("缺少默认身份解析");
+		let failWithMultiCandidate = false;
+		test.resolveIdentity.mockImplementation(async (workspaceId, card) => {
+			if (failWithMultiCandidate) {
+				throw new TaskIncarnationIdentityConflictError("任务身份不唯一，未执行旧创建提交。");
+			}
+			return originalResolve(workspaceId, card);
+		});
+		test.start.mockImplementationOnce(async () => {
+			failWithMultiCandidate = true;
+			throw new Error("启动依赖变化");
+		});
+		await test.service.submit(test.source, request, evidence);
+		await test.service.settle();
+		expect(test.start).toHaveBeenCalledTimes(1);
+		const multiConflictStatus = await test.service.getStatus(test.source, request);
+		expect(multiConflictStatus?.phase).toBe("identity_conflict");
+		expect(multiConflictStatus?.recoveryCondition).toBeNull();
+	});
+
+	it("终态 stopped 与 identity_conflict 不写入矛盾的自动重试 recoveryCondition", async () => {
+		const test = await scenario();
+		const request = test.request("term1", false);
+		test.start.mockImplementationOnce(async (scope, card) => {
+			await recordTaskEditorCreationExplicitStop(scope.workspaceId, card.id, card.createdAt);
+			throw new Error("启动被用户终止");
+		});
+		await test.service.submit(test.source, request, evidence);
+		await test.service.settle();
+		const stoppedStatus = await test.service.getStatus(test.source, request);
+		expect(stoppedStatus?.phase).toBe("stopped");
+		expect(stoppedStatus?.recoveryCondition).toBeNull();
+	});
+
+	it("历史误标 identity_conflict 在同代次卡片仍存在且已有启动证据（含 readiness=invalidated 但卡片已启动）时自动收敛为 completed，真实换世保留终态", async () => {
+		const test = await scenario();
+		const staleRequest = test.request("stle1", false);
+		test.start.mockRejectedValue(new Error("模拟启动准备期冲突"));
+		await test.service.submit(test.source, staleRequest, evidence);
+		await test.service.settle();
+		test.start.mockClear();
+		const persisted = await readTaskEditorCreationSubmission(test.source.workspaceId, staleRequest.submissionId);
+		if (!persisted) throw new Error("缺少已保存记录");
+		// 写入历史 invalidated 的 readiness，但卡片自身已有 mostRecentlyLaunchedAgentSessionAgentId 启动事实
+		const now = Date.now();
+		await writeBacklogTaskStartReadinessOperation({
+			schemaVersion: 1,
+			workspaceId: test.source.workspaceId,
+			workspacePath: test.source.workspacePath,
+			taskId: staleRequest.newTaskCard.id,
+			taskIncarnationCreatedAtEpochMs: staleRequest.newTaskCard.createdAt,
+			acceptedAtEpochMs: now,
+			startRequested: false,
+			acceptedStartRequest: {
+				taskId: staleRequest.newTaskCard.id,
+				expectedTaskIncarnationCreatedAtEpochMs: staleRequest.newTaskCard.createdAt,
+			},
+			acceptedRequestOriginEvidence: evidence,
+			review: {
+				operationId: randomUUID(),
+				phase: "invalidated",
+				summary: "启动准备期间任务已编辑，等待重新核验当前启动资格。",
+				updatedAtEpochMs: now,
+			},
+			reports: [],
+			completedReadOnlyRoundCount: 0,
+			readOnlyEvidence: [],
+			lastDependencyFingerprint: null,
+			sameDependencyAttemptCount: 0,
+			nextAttemptAtEpochMs: 0,
+			agentProcessLaunchMayHaveBegunAtEpochMs: null,
+			launchingSessionSnapshot: null,
+			initialPromptSha256: null,
+			appliedRevisionTaskFingerprint: null,
+			failureHistory: [],
+			previousWorkspaceIds: [],
+			conditionOverrides: [],
+		});
+		await test.mutateCard(test.source, staleRequest.newTaskCard.id, {
+			mostRecentlyLaunchedAgentSessionAgentId: "antigravity",
+		});
+		await writeTaskEditorCreationSubmission({
+			...persisted,
+			status: {
+				...persisted.status,
+				startRequested: true,
+				startCompleted: false,
+				phase: "identity_conflict",
+				lastError: "启动准备期间任务已编辑，等待重新核验当前启动资格。",
+				recoveryCondition: "项目、任务资格、账本或启动依赖变化，或运行时重启后，自动开始下一轮，最多三次。",
+			},
+		});
+
+		const restarted = test.makeService();
+		// 冷启动首次 listForTask 不返回已完成记录（即使 completedSubmissionIds 缓存尚未预热）
+		const alreadyDoneRequest = test.request("done1", false);
+		alreadyDoneRequest.startAgentAfterCreation = false;
+		await test.service.submit(test.source, alreadyDoneRequest, evidence);
+		await test.service.settle();
+		expect(
+			await restarted.listForTask(test.source, {
+				taskId: alreadyDoneRequest.newTaskCard.id,
+				taskIncarnationCreatedAtEpochMs: alreadyDoneRequest.newTaskCard.createdAt,
+			}),
+		).toEqual([]);
+
+		// listForTask 属于只读查询：对历史误标记录仅在投影中过滤，不写盘、不改状态。
+		const listed = await restarted.listForTask(test.source, {
+			taskId: staleRequest.newTaskCard.id,
+			taskIncarnationCreatedAtEpochMs: staleRequest.newTaskCard.createdAt,
+		});
+		expect(listed).toEqual([]);
+		expect((await restarted.getStatus(test.source, staleRequest))?.phase).toBe("identity_conflict");
+		// 实际持久化收敛由后台 sweep 负责。
+		await restarted.sweep();
+		await restarted.settle();
+		const reconciled = await restarted.getStatus(test.source, staleRequest);
+		expect(reconciled?.phase).toBe("completed");
+		expect(reconciled?.startCompleted).toBe(true);
+		expect(reconciled?.lastError).toBeNull();
+		expect(reconciled?.recoveryCondition).toBeNull();
+		expect(test.start).not.toHaveBeenCalled();
+
+		// 迁移瞬间的旧位置读数（原看板已移除、目标看板稍后可见）不得被永久缓存为不可逆冲突
+		const migratingRequest = test.request("migr1", false);
+		migratingRequest.startAgentAfterCreation = false;
+		await test.service.submit(test.source, migratingRequest, evidence);
+		await test.service.settle();
+		const migratingPersisted = await readTaskEditorCreationSubmission(
+			test.source.workspaceId,
+			migratingRequest.submissionId,
+		);
+		if (!migratingPersisted) throw new Error("缺少迁移测试记录");
+		await writeTaskEditorCreationSubmission({
+			...migratingPersisted,
+			status: {
+				...migratingPersisted.status,
+				phase: "identity_conflict",
+				lastError: "旧误标记录",
+				recoveryCondition: null,
+			},
+		});
+		// 模拟瞬间旧看板查无此卡（移走中）
+		await mutateWorkspaceState(test.source.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) => ({
+					...column,
+					cards: column.cards.filter((entry) => entry.id !== migratingRequest.newTaskCard.id),
+				})),
+			},
+			value: null,
+		}));
+		const migratedService = test.makeService();
+		await migratedService.sweep();
+		await migratedService.settle();
+		expect((await migratedService.getStatus(test.source, migratingRequest))?.phase).toBe("identity_conflict");
+		// 卡片出现在目标项目后，后续 sweep 仍可正常补证并收敛为 completed
+		await mutateWorkspaceState(test.target.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) => ({
+					...column,
+					cards: column.id === "backlog" ? [...column.cards, migratingRequest.newTaskCard] : column.cards,
+				})),
+			},
+			value: null,
+		}));
+		await migratedService.sweep();
+		await migratedService.settle();
+		expect((await migratedService.getStatus(test.source, migratingRequest))?.phase).toBe("completed");
+
+		// 真实换世的 identity_conflict 记录不会被误清，且再次 sweep 不重复触发无效读盘
+		const realConflictRequest = test.request("real1", false);
+		realConflictRequest.startAgentAfterCreation = false;
+		await test.service.submit(test.source, realConflictRequest, evidence);
+		await test.service.settle();
+		const realPersisted = await readTaskEditorCreationSubmission(
+			test.source.workspaceId,
+			realConflictRequest.submissionId,
+		);
+		if (!realPersisted) throw new Error("缺少真实冲突测试记录");
+		await test.mutateCard(test.source, realConflictRequest.newTaskCard.id, {
+			createdAt: realConflictRequest.newTaskCard.createdAt + 999,
+		});
+		await writeTaskEditorCreationSubmission({
+			...realPersisted,
+			status: {
+				...realPersisted.status,
+				phase: "identity_conflict",
+				lastError: "同 ID 任务身份已变化，未执行旧提交。",
+				recoveryCondition: null,
+			},
+		});
+		const restartedAfterRealConflict = test.makeService();
+		await restartedAfterRealConflict.sweep();
+		await restartedAfterRealConflict.settle();
+		expect((await restartedAfterRealConflict.getStatus(test.source, realConflictRequest))?.phase).toBe(
+			"identity_conflict",
+		);
+		test.resolveIdentity.mockClear();
+		await restartedAfterRealConflict.sweep();
+		await restartedAfterRealConflict.settle();
+		expect(test.resolveIdentity).not.toHaveBeenCalled();
+	});
+
+	it("当前创建提交的 readiness 处于 waiting_for_evidence（等待 Initial Prompt 接受回执）时，即使卡片已有启动标记也不得误判 completed", async () => {
+		const test = await scenario();
+		const request = test.request("wfev1", false);
+		test.start.mockImplementationOnce(async (scope, card, _record, beforeLaunch) => {
+			await beforeLaunch();
+			await test.mutateCard(scope, card.id, {
+				mostRecentlyLaunchedAgentSessionAgentId: "antigravity",
+			});
+			const now = Date.now();
+			await writeBacklogTaskStartReadinessOperation({
+				schemaVersion: 1,
+				workspaceId: scope.workspaceId,
+				workspacePath: scope.workspacePath,
+				taskId: card.id,
+				taskIncarnationCreatedAtEpochMs: card.createdAt,
+				acceptedAtEpochMs: now,
+				startRequested: true,
+				acceptedStartRequest: {
+					taskId: card.id,
+					expectedTaskIncarnationCreatedAtEpochMs: card.createdAt,
+				},
+				acceptedRequestOriginEvidence: evidence,
+				review: {
+					operationId: randomUUID(),
+					phase: "waiting_for_evidence",
+					summary: "等待核验原会话是否已接受 Initial Prompt。",
+					updatedAtEpochMs: now,
+				},
+				reports: [],
+				completedReadOnlyRoundCount: 0,
+				readOnlyEvidence: [],
+				lastDependencyFingerprint: null,
+				sameDependencyAttemptCount: 0,
+				nextAttemptAtEpochMs: 0,
+				agentProcessLaunchMayHaveBegunAtEpochMs: now,
+				launchingSessionSnapshot: null,
+				initialPromptSha256: null,
+				appliedRevisionTaskFingerprint: null,
+				failureHistory: [],
+				previousWorkspaceIds: [],
+				conditionOverrides: [],
+			});
+			return {
+				agentSessionStartOutcome: "agent_session_started",
+				agentSessionStartFailureMessage: null,
+				ensuredTaskWorktreeWarningMessage: null,
+				startedAgentSessionSummary: null,
+				boardColumnIdOfTaskCardBeforeAction: "backlog",
+				taskCardWasMovedIntoInProgressColumnByThisAction: true,
+				taskCardSnapshotAfterAction: {
+					taskCard: { ...card, mostRecentlyLaunchedAgentSessionAgentId: "antigravity" },
+					boardColumnIdContainingTaskCard: "in_progress",
+					taskSessionSummaryLiveInRuntimeProcessMemory: null,
+					taskSessionSummaryPersistedInWorkspaceSessionsFile: null,
+				},
+			};
+		});
+		await test.service.submit(test.source, request, evidence);
+		await test.service.settle();
+		expect((await test.service.getStatus(test.source, request))?.phase).toBe("waiting_for_evidence");
+
+		const restarted = test.makeService();
+		await restarted.sweep();
+		await restarted.settle();
+		const statusAfterSweep = await restarted.getStatus(test.source, request);
+		expect(statusAfterSweep?.phase).toBe("waiting_for_evidence");
+		expect(statusAfterSweep?.startCompleted).toBe(false);
+		expect(
+			await restarted.listForTask(test.source, {
+				taskId: request.newTaskCard.id,
+				taskIncarnationCreatedAtEpochMs: request.newTaskCard.createdAt,
+			}),
+		).toHaveLength(1);
 	});
 });

@@ -166,11 +166,16 @@ describe("卡片创建时间药丸", () => {
 });
 
 describe("卡片头部时长药丸", () => {
-	it("主活动未知时仍可聚焦查看 peer、By the way 和前主的独立来源", () => {
-		const activity = {
+	it("主活动未知而 peer / former_main 有可信活动时，药丸展示综合推进时间且 Tooltip 分列各会话独立来源", () => {
+		const peerActivity = {
 			observedAtMs: NOW - TWO_HOURS_MS,
 			evidenceKind: "persisted_agent_transcript",
 			activityKind: "tool_activity",
+		} as const;
+		const formerMainActivity = {
+			observedAtMs: NOW - THREE_DAYS_MS,
+			evidenceKind: "persisted_agent_transcript",
+			activityKind: "agent_output",
 		} as const;
 		const host = renderCard(createSummary({ lastConversationProgressObservation: null }), [
 			{
@@ -183,7 +188,7 @@ describe("卡片头部时长药丸", () => {
 				sessionId: "peer",
 				role: "task_collaborator",
 				agentId: "codex",
-				lastEffectiveAgentConversationActivityObservation: activity,
+				lastEffectiveAgentConversationActivityObservation: peerActivity,
 			},
 			{
 				sessionId: "side",
@@ -195,17 +200,19 @@ describe("卡片头部时长药丸", () => {
 				sessionId: "previous",
 				role: "former_main",
 				agentId: "claude",
-				lastEffectiveAgentConversationActivityObservation: activity,
+				lastEffectiveAgentConversationActivityObservation: formerMainActivity,
 			},
 		]);
 		const trigger = host.querySelector<HTMLElement>("[data-task-conversation-session-activity-details]");
 		expect(trigger?.tabIndex).toBe(0);
-		expect(trigger?.textContent).toContain("活动未知");
+		expect(trigger?.textContent).toContain("2h");
+		expect(progressPill(host)?.getAttribute("data-aggregated-progress-source-role")).toBe("task_collaborator");
+		expect(trigger?.title).toContain("综合推进 · 2h");
+		expect(trigger?.title).toContain("来自协作会话（peer）");
 		expect(trigger?.title).toContain("协作会话（peer）");
 		expect(trigger?.title).toContain("侧问会话（By the way）");
 		expect(trigger?.title).toContain("前主对话");
 		expect(trigger?.title).toContain("工具活动 · 证据：persisted_agent_transcript");
-		expect(progressPill(host)).toBeNull();
 	});
 
 	it("提交尚未获得原生接受证明时明确显示待确认", () => {
@@ -235,7 +242,7 @@ describe("卡片头部时长药丸", () => {
 		expect(host.querySelector('[role="status"]')).toBeNull();
 	});
 
-	it("恢复后药丸读取历史交棒与统一活动，进程待命起点不能刷新它们", () => {
+	it("恢复后药丸读取统一活动、不默认渲染交棒药丸，并在 Tooltip 保留历史交棒，进程待命起点不能刷新它们", () => {
 		const host = renderCard(
 			createSummary({
 				lastAgentConversationUserHandoffObservation: {
@@ -256,12 +263,13 @@ describe("卡片头部时长药丸", () => {
 				lastConversationProgressObservation: null,
 			}),
 		);
-		expect(stoppedPill(host)?.textContent).toBe("2h");
+		expect(stoppedPill(host)).toBeNull();
 		expect(progressPill(host)?.textContent).toBe("3d");
+		expect(progressPill(host)?.title).toContain("交回用户 · 2h");
 		expect(host.querySelector("[data-task-created-at-pill]")?.textContent).toBe("1m");
 	});
 
-	it("两颗药丸各读各的字段：Stopped 读停止事件、Progress 读推进观测", () => {
+	it("卡片默认不渲染交棒药丸，Progress 读推进观测并在详情中保留交棒时间", () => {
 		const host = renderCard(
 			createSummary({
 				lastAgentConversationUserHandoffObservation: {
@@ -276,14 +284,15 @@ describe("卡片头部时长药丸", () => {
 			}),
 		);
 
-		expect(stoppedPill(host)?.textContent).toContain("2h");
+		expect(stoppedPill(host)).toBeNull();
 		expect(progressPill(host)?.textContent).toContain("3d");
+		expect(progressPill(host)?.title).toContain("交回用户 · 2h");
 	});
 
 	// 根因回归，也是整套改动要守的那一条：会话被重开时 lastSubstantiveOutputAt 会被重播刷成「刚刚」，
-	// 但两颗药丸都不读它。上面的 createSummary 已经把它和 lastOutputAt 都设成 NOW——若哪天有人把
-	// 药丸改回去读实质戳，这两条断言会立刻红。
-	it("实质戳被刷成「刚刚」也绝不影响两颗药丸（它们不读那个量）", () => {
+	// 但药丸与详情都不读它。上面的 createSummary 已经把它和 lastOutputAt 都设成 NOW——若哪天有人把
+	// 药丸改回去读实质戳，这条断言会立刻红。
+	it("实质戳被刷成「刚刚」也绝不影响推进药丸与交棒详情（它们不读那个量）", () => {
 		const host = renderCard(
 			createSummary({
 				lastOutputAt: NOW,
@@ -300,8 +309,9 @@ describe("卡片头部时长药丸", () => {
 			}),
 		);
 
-		expect(stoppedPill(host)?.textContent).not.toContain("now");
+		expect(stoppedPill(host)).toBeNull();
 		expect(progressPill(host)?.textContent).not.toContain("now");
+		expect(progressPill(host)?.title).toContain("交回用户 · 2h");
 	});
 
 	it("TUI 刮取分类器不再构成可信活动，保留可访问的未知入口", () => {
@@ -353,7 +363,7 @@ describe("卡片头部时长药丸", () => {
 		expect(stoppedPill(host)).toBeNull();
 		expect(progressPill(host)).not.toBeNull();
 	});
-	it("Stop 误判被服务端纠偏后隐藏交棒药丸，保留原来的推进时间", () => {
+	it("Stop 误判被服务端纠偏后清除交棒详情，保留原来的推进时间", () => {
 		const stopped = createSummary({
 			agentId: "codex",
 			turnOwner: "user",
@@ -370,7 +380,9 @@ describe("卡片头部时长药丸", () => {
 				evidenceKind: "persisted_agent_transcript",
 			},
 		});
-		expect(stoppedPill(renderCard(stopped))).not.toBeNull();
+		const beforeCorrection = renderCard(stopped);
+		expect(stoppedPill(beforeCorrection)).toBeNull();
+		expect(progressPill(beforeCorrection)?.title).toContain("交回用户 · 3m");
 		const corrected = renderCard({
 			...stopped,
 			state: "running",
@@ -381,9 +393,10 @@ describe("卡片头部时长药丸", () => {
 		});
 		expect(stoppedPill(corrected)).toBeNull();
 		expect(progressPill(corrected)?.textContent).toContain("2m");
+		expect(progressPill(corrected)?.title).not.toContain("交回用户");
 	});
 
-	it("推进观测为 null ⇒ Progress 药丸隐藏，且绝不回退去读实质戳", () => {
+	it("推进观测为 null ⇒ Progress 药丸显示未知且绝不回退去读实质戳，详情仍保留交棒时间", () => {
 		const host = renderCard(
 			createSummary({
 				lastSubstantiveOutputAt: NOW - TWO_HOURS_MS,
@@ -397,7 +410,10 @@ describe("卡片头部时长药丸", () => {
 		);
 
 		expect(progressPill(host)).toBeNull();
-		expect(stoppedPill(host)).not.toBeNull();
+		expect(stoppedPill(host)).toBeNull();
+		const details = host.querySelector<HTMLElement>("[data-task-conversation-session-activity-details]");
+		expect(details?.textContent).toContain("活动未知");
+		expect(details?.title).toContain("交回用户 · 2h");
 	});
 
 	it("两个字段都缺（旧盘数据 / 无会话）⇒ 两颗药丸都隐藏，卡片照常渲染", () => {

@@ -5,6 +5,12 @@ import { encodeClaudeProjectDirectoryName } from "../../../src/agent-session-his
 import { resolveAgentWorkProgressEntriesForDisplay } from "../../../src/core/agent-work-progress";
 import type { RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import {
+	peerTaskClaimMainSessionContinuationSchema,
+	taskClaimedFromPeerInstanceStateSchema,
+} from "../../../src/core/peer-task-claim-contract";
+import { isTaskCardMainSessionNeverSuccessfullyLaunched } from "../../../src/core/session-activity";
+import { resolveTaskPeerInstanceOwnershipTransferExecutionBlock } from "../../../src/core/task-peer-instance-ownership-transfer-execution-gate";
+import {
 	collectPeerTaskMainSessionFallbackHandoverMaterial,
 	truncatePeerTaskFallbackHandoverText,
 } from "../../../src/peer-kanban-instance-access/peer-task-native-conversation/peer-task-main-session-fallback-handover-material";
@@ -411,6 +417,61 @@ describe("会话摘要改写成本机形态", () => {
 		expect(
 			result.sessions[sideSessionId]?.taskConversationSessionMetadata?.defaultReportTargetTaskConversationSessionId,
 		).toBe("task-b");
+	});
+
+	it("F6：主会话 Codex 发生真实分叉时标记为 diverged_requires_resolution 并保留结构化分叉摘要，绝不静默降级为 fresh_session", () => {
+		const divergence = {
+			taskConversationSessionId: "task-a",
+			agentId: "codex",
+			nativeSessionId: "11111111-1111-4111-8111-111111111111",
+			isMainSession: true,
+			summaryMessage: "本机已有分叉副本",
+			divergences: [
+				{
+					nativeSessionId: "11111111-1111-4111-8111-111111111111",
+					reason: "target_transcript_bytes_diverged",
+					detail: "rollout 内容分叉",
+				},
+			],
+		};
+		const result = build({
+			importedNativeConversations: [importedSide],
+			nativeConversationDivergencesBySessionId: new Map([["task-a", divergence]]),
+		});
+		// FR4：保持 v1 mainSessionContinuation 三元枚举不变，通过结构化 nativeConversationDivergences 与卡片字段表达分叉
+		expect(peerTaskClaimMainSessionContinuationSchema.safeParse(result.mainSessionContinuation).success).toBe(true);
+		expect(result.freshMainSessionHandover).toBeNull();
+		expect(result.nativeConversationDivergences).toEqual([divergence]);
+		expect(result.notices.map((notice) => notice.code)).toContain("codex_native_conversation_diverged");
+		expect(result.notices.map((notice) => notice.code)).not.toContain("main_session_starts_fresh");
+
+		const divergedTransfer = taskClaimedFromPeerInstanceStateSchema.parse({
+			role: "claimed_from_peer_instance",
+			claimId: "22222222-2222-4222-8222-222222222222",
+			sourcePeerInstance: { persistentKanbanInstanceId: "aaaaaaaaaaaa", displayName: "A" },
+			sourceTask: { workspaceId: "ws-a", taskId: "task-a", taskIncarnationCreatedAtEpochMs: 1 },
+			phase: "active",
+			claimInitiator: { initiatorKind: "web_ui_user" },
+			lastChangedAtEpochMs: 2,
+			mainSessionNativeConversationDivergence: {
+				agentId: divergence.agentId,
+				nativeSessionId: divergence.nativeSessionId,
+				summaryMessage: divergence.summaryMessage,
+			},
+		});
+		// FR3：无论卡片是否有历史启动记录，存在未解决分叉时都不得判为「从未启动」，且统一执行围栏必须阻断启动/续接
+		expect(
+			isTaskCardMainSessionNeverSuccessfullyLaunched(
+				{
+					mostRecentlyLaunchedAgentSessionAgentId: undefined,
+					taskPeerInstanceOwnershipTransfer: divergedTransfer,
+				},
+				undefined,
+			),
+		).toBe(false);
+		expect(resolveTaskPeerInstanceOwnershipTransferExecutionBlock(divergedTransfer)?.reasonCode).toBe(
+			"task_main_session_native_conversation_diverged",
+		);
 	});
 
 	it("来源交接过主会话：当前主会话原生续接时绑定到它，否则不绑定、交接前的主会话也不迁", () => {

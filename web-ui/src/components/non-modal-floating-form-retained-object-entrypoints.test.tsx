@@ -38,6 +38,7 @@ function ObjectFormEntrypoint({ formKind }: { formKind: "置顶原因" | "Findin
 						taskIncarnationCreatedAtEpochMs: 100,
 						isEditingExistingPin: false,
 						initialPinReason: "",
+						initialRevisitWithinMs: 259_200_000,
 					});
 				}}
 			>

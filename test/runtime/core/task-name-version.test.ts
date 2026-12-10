@@ -47,4 +47,18 @@ describe("任务名称版本保护", () => {
 			preserveTaskNameVersionsAgainstIncomingBoardSnapshot(original, incoming).columns[0]?.cards[0]?.taskNameVersion,
 		).toBeUndefined();
 	});
+	it("前后 taskNameVersion 均为 undefined 且标题未变时保持缺键，不物化 0", () => {
+		const original = board();
+		const incoming = board();
+		const persistedCard = original.columns[0]?.cards[0];
+		const incomingCard = incoming.columns[0]?.cards[0];
+		if (!persistedCard || !incomingCard) throw new Error("缺少测试卡片");
+		delete persistedCard.taskNameVersion;
+		delete incomingCard.taskNameVersion;
+		const merged = preserveTaskNameVersionsAgainstIncomingBoardSnapshot(original, incoming);
+		const mergedCard = merged.columns[0]?.cards[0];
+		expect(mergedCard).toBe(incomingCard);
+		expect(mergedCard?.taskNameVersion).toBeUndefined();
+		expect(mergedCard ? "taskNameVersion" in mergedCard : true).toBe(false);
+	});
 });

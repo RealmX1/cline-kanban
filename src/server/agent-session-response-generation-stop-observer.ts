@@ -89,7 +89,9 @@ function isSameRetentionIdentity(a: RuntimeTaskSessionSummary, b: RuntimeTaskSes
 	return (
 		a.runtimeSessionIncarnationId === b.runtimeSessionIncarnationId &&
 		(a.agentResponseGenerationTurnSequence ?? 0) === (b.agentResponseGenerationTurnSequence ?? 0) &&
-		isParkedAwaitingDispatchedBackgroundWork(a) === isParkedAwaitingDispatchedBackgroundWork(b)
+		isParkedAwaitingDispatchedBackgroundWork(a) === isParkedAwaitingDispatchedBackgroundWork(b) &&
+		resolveCurrentAgentProcessUserTurnIdleRetentionStarted(a)?.stoppedAt ===
+			resolveCurrentAgentProcessUserTurnIdleRetentionStarted(b)?.stoppedAt
 	);
 }
 

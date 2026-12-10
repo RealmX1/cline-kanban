@@ -19,7 +19,10 @@ import {
 	logAgentSessionRetentionInfo,
 	logAgentSessionRetentionWarning,
 } from "../diagnostics/agent-session-retention-logger";
-import { markAgentRaisedPendingUserDecisionsReclaimed } from "../state/agent-raised-pending-user-decision-store";
+import {
+	markAgentRaisedPendingUserDecisionsReclaimed,
+	unmarkAgentRaisedPendingUserDecisionsReclaimedForAbortedAttempt,
+} from "../state/agent-raised-pending-user-decision-store";
 import {
 	isLiveAgentSessionReclamationState,
 	type PersistedAgentSessionReclamationDeadlineRecord,
@@ -30,10 +33,13 @@ import {
 } from "../state/agent-session-reclamation-deadline-store";
 import { hasSessionOwnedBackgroundAgentExecutionRequiringRetention } from "../state/session-owned-background-agent-executions";
 import { isAgentSessionRetentionDeadlineBearing } from "./agent-session-response-generation-stop-observer";
+import { AgentSessionReclamationAbortedBeforeTerminationError } from "./transport-aware-agent-session-reclamation";
 
 // tick 间隔：小时级的宽限期下，60 秒的判定粒度绰绰有余，而扫描成本（每 workspace 读一个小 JSON）
 // 可以忽略。刻意不做成可配置——粒度不是产品决策。
 export const AGENT_SESSION_RECLAMATION_SWEEP_INTERVAL_MS = 60_000;
+// 持续推迟回收时每条记录的 info 日志节流窗口，避免 60 秒 sweep 持续刷屏。
+const NATIVE_TURN_RECHECK_DEFERRED_LOG_INTERVAL_MS = 15 * 60_000;
 
 // 回收失败后的指数退避：4s 起步、逐次翻倍、30 分钟封顶。封顶是为了让「宿主机层面卡住的僵尸进程」
 // 保持低频重试而不是永久刷日志。
@@ -88,6 +94,12 @@ export interface CreateAgentSessionInactivityReclamationSchedulerOptions {
 		workspaceId: string,
 		taskId: string,
 	) => Promise<"allow_reclamation" | "defer_reclamation">;
+	// 同步终检：在写 reclaiming / 标待答 / 真正终止前的同一事件循环 tick 复核会话是否仍可回收，
+	// 阻断原生核验与实际强杀之间的异步 TOCTOU 竞态。
+	isSessionStillEligibleForScheduledReclamationSynchronously?: (
+		workspaceId: string,
+		record: PersistedAgentSessionReclamationDeadlineRecord,
+	) => boolean;
 	now?: () => number;
 	sweepIntervalMs?: number;
 	readAllDeadlineRecords?: typeof readAllAgentSessionReclamationDeadlineRecords;
@@ -96,6 +108,7 @@ export interface CreateAgentSessionInactivityReclamationSchedulerOptions {
 	updateReclamationProgress?: typeof updateAgentSessionReclamationProgress;
 	supersedeRetentionDeadlines?: typeof supersedeAgentSessionRetentionDeadlinesForTask;
 	markPendingUserDecisionsReclaimed?: typeof markAgentRaisedPendingUserDecisionsReclaimed;
+	unmarkPendingUserDecisionsReclaimed?: typeof unmarkAgentRaisedPendingUserDecisionsReclaimedForAbortedAttempt;
 	onReclamationOutcome?: (input: {
 		workspaceId: string;
 		record: PersistedAgentSessionReclamationDeadlineRecord;
@@ -127,10 +140,13 @@ export function createAgentSessionInactivityReclamationScheduler(
 		options.supersedeRetentionDeadlines ?? supersedeAgentSessionRetentionDeadlinesForTask;
 	const markPendingUserDecisionsReclaimed =
 		options.markPendingUserDecisionsReclaimed ?? markAgentRaisedPendingUserDecisionsReclaimed;
+	const unmarkPendingUserDecisionsReclaimed =
+		options.unmarkPendingUserDecisionsReclaimed ?? unmarkAgentRaisedPendingUserDecisionsReclaimedForAbortedAttempt;
 
 	let sweepTimer: NodeJS.Timeout | null = null;
 	// 单次扫描可能跨越多个 await（读账本、执行回收），必须防止 tick 重入把同一条记录回收两次。
 	let inFlightSweep: Promise<AgentSessionReclamationSweepResult> | null = null;
+	const nativeTurnRecheckDeferredLastLoggedAtByRecordKey = new Map<string, number>();
 
 	const supersedeStaleRecord = async (
 		workspaceId: string,
@@ -223,9 +239,84 @@ export function createAgentSessionInactivityReclamationScheduler(
 		if (
 			!isReclamationDeadlineStillCurrentForSession(record, refreshedSummary) ||
 			!refreshedSummary ||
-			!isAgentSessionRetentionDeadlineBearing(refreshedSummary)
+			!isAgentSessionRetentionDeadlineBearing(refreshedSummary) ||
+			options.isSessionStillEligibleForScheduledReclamationSynchronously?.(workspaceId, record) === false
 		)
 			return;
+		const revertOrSupersedeRecordForAbortedAttempt = async (
+			reason: string,
+			undoPendingUserDecisionMarking: boolean,
+		): Promise<void> => {
+			if (undoPendingUserDecisionMarking) {
+				try {
+					await unmarkPendingUserDecisionsReclaimed(workspaceId, record.taskId, nowMs, now());
+				} catch (error) {
+					logAgentSessionRetentionWarning(
+						`pending-user-decision-reclaim-unmarking-failed workspaceId=${workspaceId} taskId=${record.taskId} reason=${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}
+			const latestSummary = options.getTaskSessionSummary(workspaceId, record.taskId);
+			const sameIncarnationAndTurn =
+				latestSummary !== null &&
+				latestSummary.runtimeSessionIncarnationId === record.runtimeSessionIncarnationId &&
+				(latestSummary.agentResponseGenerationTurnSequence ?? 0) === record.agentResponseGenerationTurnSequence;
+			const currentIdleRetentionStarted =
+				latestSummary === null
+					? null
+					: latestSummary.currentAgentProcessUserTurnIdleRetentionStarted !== undefined
+						? latestSummary.currentAgentProcessUserTurnIdleRetentionStarted
+						: (latestSummary.agentResponseGenerationStopped ?? null);
+			const reanchoredSameTurn =
+				sameIncarnationAndTurn &&
+				record.retentionAnchorKind === "agent_response_generation_stopped" &&
+				currentIdleRetentionStarted !== null &&
+				currentIdleRetentionStarted.turnSequence === record.agentResponseGenerationTurnSequence &&
+				currentIdleRetentionStarted.stoppedAt > record.retentionAnchorAt;
+			const stale =
+				!isReclamationDeadlineStillCurrentForSession(record, latestSummary) ||
+				!latestSummary ||
+				!isAgentSessionRetentionDeadlineBearing(latestSummary);
+			if (stale && !reanchoredSameTurn) {
+				// 仅作废本条旧 recordId，绝不按 taskId 全量 supersede，避免误伤异步窗口期间已落盘的新回合期限。
+				result.supersededStaleCount += 1;
+				logAgentSessionRetentionInfo(
+					`stale-deadline-superseded workspaceId=${workspaceId} taskId=${record.taskId} recordId=${record.recordId} reason=${reason}`,
+				);
+				await updateReclamationProgress(workspaceId, record.recordId, {
+					reclamationState: "superseded",
+					updatedAt: now(),
+					nextReclaimRetryAt: null,
+					lastReclaimFailureReason: null,
+				});
+			} else {
+				await updateReclamationProgress(workspaceId, record.recordId, {
+					reclamationState: "grace_running",
+					updatedAt: now(),
+					nextReclaimRetryAt: null,
+					lastReclaimFailureReason: null,
+				});
+				logAgentSessionRetentionInfo(
+					`reclaim-aborted-session-became-active workspaceId=${workspaceId} taskId=${record.taskId} recordId=${record.recordId} reason=${reason}`,
+				);
+			}
+		};
+		const abortBeforeTerminationIfNoLongerEligible = async (
+			reason: string,
+			undoPendingUserDecisionMarking: boolean,
+		): Promise<boolean> => {
+			const latestSummary = options.getTaskSessionSummary(workspaceId, record.taskId);
+			const stale =
+				!isReclamationDeadlineStillCurrentForSession(record, latestSummary) ||
+				!latestSummary ||
+				!isAgentSessionRetentionDeadlineBearing(latestSummary);
+			const deferredSynchronously =
+				!stale &&
+				options.isSessionStillEligibleForScheduledReclamationSynchronously?.(workspaceId, record) === false;
+			if (!stale && !deferredSynchronously) return false;
+			await revertOrSupersedeRecordForAbortedAttempt(reason, undoPendingUserDecisionMarking);
+			return true;
+		};
 		// 本次是第几次尝试。**必须在写账本之前算好**：账本实现可能返回同一个记录对象，
 		// 事后再读 record.reclamationAttemptCount 会把已经自增过的值又加一次，退避时长直接翻倍。
 		const attemptCount = record.reclamationAttemptCount + 1;
@@ -235,11 +326,26 @@ export function createAgentSessionInactivityReclamationScheduler(
 			updatedAt: nowMs,
 			incrementAttemptCount: true,
 		});
+		if (await abortBeforeTerminationIfNoLongerEligible("changed-during-reclaiming-write", false)) {
+			return;
+		}
 		await markPendingUserDecisionsAsReclaimed(workspaceId, record.taskId, nowMs);
+		if (await abortBeforeTerminationIfNoLongerEligible("changed-before-reclaim-execution", true)) {
+			return;
+		}
 		let outcome: RuntimeAgentSessionReclamationOutcome;
 		try {
-			outcome = await options.reclaimAgentSession({ workspaceId, record, summary, attemptedAt: nowMs });
+			outcome = await options.reclaimAgentSession({
+				workspaceId,
+				record,
+				summary: options.getTaskSessionSummary(workspaceId, record.taskId) ?? refreshedSummary ?? summary,
+				attemptedAt: nowMs,
+			});
 		} catch (error) {
+			if (error instanceof AgentSessionReclamationAbortedBeforeTerminationError) {
+				await revertOrSupersedeRecordForAbortedAttempt("executor-synchronous-recheck", true);
+				return;
+			}
 			const failureReason = error instanceof Error ? error.message : String(error);
 			const nextReclaimRetryAt = now() + computeReclaimRetryBackoffMs(attemptCount);
 			await updateReclamationProgress(workspaceId, record.recordId, {
@@ -386,11 +492,21 @@ export function createAgentSessionInactivityReclamationScheduler(
 						continue;
 					}
 					if (eligibility === "defer_reclamation") {
-						logAgentSessionRetentionInfo(
-							`native-turn-recheck-deferred workspaceId=${workspaceId} taskId=${record.taskId} recordId=${record.recordId}`,
-						);
+						const recordLogKey = `${workspaceId}::${record.recordId}`;
+						const deferredNowMs = now();
+						const lastDeferredLoggedAt = nativeTurnRecheckDeferredLastLoggedAtByRecordKey.get(recordLogKey);
+						if (
+							lastDeferredLoggedAt === undefined ||
+							deferredNowMs - lastDeferredLoggedAt >= NATIVE_TURN_RECHECK_DEFERRED_LOG_INTERVAL_MS
+						) {
+							nativeTurnRecheckDeferredLastLoggedAtByRecordKey.set(recordLogKey, deferredNowMs);
+							logAgentSessionRetentionInfo(
+								`native-turn-recheck-deferred workspaceId=${workspaceId} taskId=${record.taskId} recordId=${record.recordId}`,
+							);
+						}
 						continue;
 					}
+					nativeTurnRecheckDeferredLastLoggedAtByRecordKey.delete(`${workspaceId}::${record.recordId}`);
 					await reclaimOneRecord(workspaceId, record, refreshed, result, now());
 				} else await reclaimOneRecord(workspaceId, record, currentSummary, result, nowMs);
 			}

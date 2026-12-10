@@ -13,6 +13,7 @@ import {
 	type BacklogTaskStartReadinessReview,
 	backlogTaskStartReadinessDecisionSchema,
 } from "../core/backlog-task-start-readiness-contract";
+import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import {
 	readAuxiliaryAiPurposeConfiguration,
@@ -43,6 +44,7 @@ import {
 	collectBacklogTaskStartReadinessEvidence,
 	collectRelatedBacklogTaskWorkSummaries,
 	fingerprintBacklogTaskStartReadinessInput,
+	fingerprintBacklogTaskUnconditionedDirectStartInput,
 	fingerprintRelatedBacklogTaskWorkSummaries,
 	readBacklogTaskRepositoryState,
 	readRestrictedBacklogTaskReadinessEvidence,
@@ -176,7 +178,7 @@ export async function assertBacklogTaskStartOperationEligible(
 	columnId: string,
 ) {
 	if (card.id !== record.taskId || card.createdAt !== record.taskIncarnationCreatedAtEpochMs)
-		throw new TRPCError({ code: "CONFLICT", message: "任务身份已变化，旧开启操作不再执行。" });
+		throw new TaskIncarnationIdentityConflictError("任务身份已变化，旧开启操作不再执行。");
 	const stops = await Promise.all(
 		[...new Set([record.workspaceId, ...record.previousWorkspaceIds])].map((workspaceId) =>
 			readTaskEditorCreationExplicitStop(workspaceId, card.id, card.createdAt),
@@ -329,7 +331,8 @@ export async function prepareBacklogTaskStartReadiness(input: {
 		(record.startRequestedByTaskEditorCreationSubmission ||
 			record.acceptedAtEpochMs - card.createdAt < BACKLOG_TASK_START_READINESS_RECENT_TASK_MAXIMUM_AGE_MS)
 	) {
-		record.unconditionedStartWithoutReadinessReviewTaskFingerprint = fingerprintBacklogTaskStartReadinessInput(card);
+		record.unconditionedStartWithoutReadinessReviewTaskFingerprint =
+			fingerprintBacklogTaskUnconditionedDirectStartInput(card);
 		record.review.phase = "ready";
 		record.review.summary = "已受理直接启动，正在准备原会话。";
 		record.nextAttemptAtEpochMs = 0;
@@ -409,7 +412,16 @@ export async function prepareBacklogTaskStartReadiness(input: {
 			return { record, report: priorReport, canStart: false };
 		}
 		if (!dependenciesUnchanged) {
-			if (priorReport) record.review.operationId = randomUUID();
+			if (priorReport) {
+				record.review.operationId = randomUUID();
+				// 依赖或指纹变化已旋转 operationId，旧的显式条件覆盖不再适用于新复核，避免恢复器重放旧 ID 陷入冲突死循环。
+				if (record.acceptedStartRequest.overrideUnmetBacklogTaskStartConditions) {
+					record.acceptedStartRequest = {
+						...record.acceptedStartRequest,
+						overrideUnmetBacklogTaskStartConditions: undefined,
+					};
+				}
+			}
 			record.completedReadOnlyRoundCount = 0;
 			record.readOnlyEvidence = [];
 			record.sameDependencyAttemptCount = 0;
@@ -510,8 +522,14 @@ export async function prepareBacklogTaskStartReadiness(input: {
 				])
 		)
 			record.reports.push(report);
+		const requestedConditionOverrideForCurrentAssessment =
+			requestedConditionOverride &&
+			(!request.resumeBacklogTaskStartReadinessOperationId ||
+				requestedConditionOverride.operationId === record.review.operationId)
+				? requestedConditionOverride
+				: undefined;
 		const override =
-			requestedConditionOverride ??
+			requestedConditionOverrideForCurrentAssessment ??
 			(hasExplicitStartConditions
 				? record.conditionOverrides
 						.filter(
@@ -528,7 +546,7 @@ export async function prepareBacklogTaskStartReadiness(input: {
 					message: "只能显式覆盖当前复核中尚未满足的条件；其他门禁继续有效。",
 				});
 			if (
-				requestedConditionOverride &&
+				requestedConditionOverrideForCurrentAssessment &&
 				!record.conditionOverrides.some(
 					(entry) => entry.operationId === override.operationId && entry.reason === override.reason,
 				)
@@ -581,7 +599,7 @@ export function assertBacklogTaskStartInputStillCurrent(
 	if (record.unconditionedStartWithoutReadinessReviewTaskFingerprint) {
 		if (
 			record.unconditionedStartWithoutReadinessReviewTaskFingerprint !==
-			fingerprintBacklogTaskStartReadinessInput(card)
+			fingerprintBacklogTaskUnconditionedDirectStartInput(card)
 		)
 			throw new TRPCError({ code: "CONFLICT", message: "启动准备期间任务已编辑，等待重新核验当前启动资格。" });
 		return null;

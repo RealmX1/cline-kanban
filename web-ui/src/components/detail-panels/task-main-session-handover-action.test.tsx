@@ -5,10 +5,17 @@ import type { RuntimeTaskSessionSummary, TaskMainSessionHandoverPrepareResponse 
 import type { BoardCard } from "@/types";
 import { TaskMainSessionHandoverAction } from "./task-main-session-handover-action";
 
-const requests = vi.hoisted(() => ({ prepare: vi.fn(), request: vi.fn(), cancel: vi.fn(), retry: vi.fn() }));
+const requests = vi.hoisted(() => ({
+	prepare: vi.fn(),
+	request: vi.fn(),
+	status: vi.fn(),
+	cancel: vi.fn(),
+	retry: vi.fn(),
+}));
 vi.mock("@/runtime/task-main-session-handover-query", () => ({
 	prepareTaskMainSessionHandover: requests.prepare,
 	requestTaskMainSessionHandover: requests.request,
+	getTaskMainSessionHandoverStatus: requests.status,
 	cancelTaskMainSessionHandover: requests.cancel,
 	retryTaskMainSessionHandover: requests.retry,
 }));
@@ -70,6 +77,7 @@ describe("主会话交接入口", () => {
 		actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
 		requests.prepare.mockReset().mockResolvedValue(preview);
 		requests.request.mockReset().mockResolvedValue({ record: null });
+		requests.status.mockReset().mockResolvedValue({ record: null });
 		container = document.createElement("div");
 		document.body.appendChild(container);
 		root = createRoot(container);
@@ -321,5 +329,544 @@ describe("主会话交接入口", () => {
 			kind: "new_codex_session",
 			contextInheritanceMode: "fork_complete_native_conversation",
 		});
+	});
+
+	it("选择已有会话默认无额外提示词切换，隐藏材料与高级区，可切回发送交接汇报", async () => {
+		requests.prepare.mockResolvedValueOnce({
+			...preview,
+			existingPeerCandidates: [
+				{
+					agentId: "codex",
+					taskConversationSessionId: "codex-peer",
+					displayName: "Codex 辅线",
+					available: true,
+					unavailableReason: null,
+				},
+			],
+		});
+		await click("交接主会话");
+		const targetSelect = document.querySelector('select[aria-label="接收会话"]') as HTMLSelectElement;
+		await act(async () => {
+			targetSelect.value = "codex-peer";
+			targetSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		const modeSelect = document.querySelector('select[aria-label="交接方式"]') as HTMLSelectElement;
+		expect(modeSelect.value).toBe("clean_switch_without_prompt");
+		expect(document.querySelector('textarea[aria-label="补充计划路径"]')).toBeNull();
+		expect(document.querySelector('textarea[aria-label="交接提示词正文"]')).toBeNull();
+		expect(document.body.textContent).toContain("不生成交接材料，不发送任何额外提示词");
+
+		await click("确认交接");
+		expect(requests.request.mock.calls[0]?.[1]).toMatchObject({
+			destination: {
+				kind: "existing_agent_session",
+				agentId: "codex",
+				taskConversationSessionId: "codex-peer",
+			},
+			handoverPromptMode: "clean_switch_without_prompt",
+			userContextNotes: "",
+			additionalPlanReferencePaths: [],
+		});
+		expect(requests.request.mock.calls[0]?.[1].materialSelection).toBeUndefined();
+		expect(requests.request.mock.calls[0]?.[1].customReportPromptBody).toBeUndefined();
+
+		requests.prepare.mockResolvedValueOnce({
+			...preview,
+			existingPeerCandidates: [
+				{
+					agentId: "codex",
+					taskConversationSessionId: "codex-peer",
+					displayName: "Codex 辅线",
+					available: true,
+					unavailableReason: null,
+				},
+			],
+		});
+		await click("交接主会话");
+		const targetSelectAgain = document.querySelector('select[aria-label="接收会话"]') as HTMLSelectElement;
+		await act(async () => {
+			targetSelectAgain.value = "codex-peer";
+			targetSelectAgain.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		const modeSelectAgain = document.querySelector('select[aria-label="交接方式"]') as HTMLSelectElement;
+		await act(async () => {
+			modeSelectAgain.value = "send_handover_report";
+			modeSelectAgain.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(document.querySelector('textarea[aria-label="补充计划路径"]')).not.toBeNull();
+		expect(document.querySelector('textarea[aria-label="交接提示词正文"]')).not.toBeNull();
+		await click("确认交接");
+		expect(requests.request.mock.calls[1]?.[1]).toMatchObject({
+			handoverPromptMode: "send_handover_report",
+		});
+	});
+
+	it("普通交接支持折叠高级区勾选材料与单条计划、编辑提示词及切换 Codex /plan 前缀", async () => {
+		requests.prepare.mockResolvedValueOnce({
+			...preview,
+			material: {
+				...preview.material,
+				planReferences: [
+					{ absolutePath: "/project/.plan/keep.md", approvalStatus: "approved", evidenceDescription: "ok" },
+					{ absolutePath: "/project/.plan/drop.md", approvalStatus: "unconfirmed", evidenceDescription: "draft" },
+				],
+			},
+		});
+		await click("交接主会话");
+		const advancedDetails = Array.from(document.querySelectorAll("details")).find((element) =>
+			element.textContent?.includes("自定义交接内容与提示词（可选）"),
+		) as HTMLDetailsElement;
+		expect(advancedDetails.open).toBe(false);
+
+		const findCheckboxByLabel = (labelText: string) => {
+			const label = Array.from(advancedDetails.querySelectorAll("label")).find((element) =>
+				element.textContent?.includes(labelText),
+			);
+			return label?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+		};
+		const promptTextarea = document.querySelector('textarea[aria-label="交接提示词正文"]') as HTMLTextAreaElement;
+		expect(promptTextarea.value).toContain("transcript");
+		expect(promptTextarea.value).toContain("{{HANDOVER_MD_PATH}}");
+
+		await act(async () => {
+			findCheckboxByLabel("原会话 Transcript 引用").click();
+			findCheckboxByLabel("/project/.plan/drop.md").click();
+			findCheckboxByLabel("交接提示词附带 /plan 前缀").click();
+		});
+		expect(promptTextarea.value).not.toContain("transcript");
+		expect(advancedDetails.textContent).toContain("已自定义");
+
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(promptTextarea, "   ");
+			promptTextarea.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		expect(button("确认交接").disabled).toBe(true);
+		expect(document.body.textContent).toContain("交接提示词正文不能为空。");
+
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+				promptTextarea,
+				"请读取 {{HANDOVER_MD_PATH}} 并直接检查测试。",
+			);
+			promptTextarea.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		expect(button("确认交接").disabled).toBe(false);
+		expect(button("恢复默认提示词")).toBeTruthy();
+
+		await click("确认交接");
+		expect(requests.request.mock.calls[0]?.[1]).toMatchObject({
+			materialSelection: {
+				includeTranscriptReferences: false,
+				excludedPlanReferencePaths: ["/project/.plan/drop.md"],
+			},
+			customReportPromptBody: "请读取 {{HANDOVER_MD_PATH}} 并直接检查测试。",
+			includeCodexPlanPrefix: false,
+		});
+	});
+
+	it("普通交接新建非 Codex 目标支持关闭 Plan Mode 启动，且取消计划引用时禁用补充计划路径", async () => {
+		requests.prepare.mockResolvedValueOnce({
+			...preview,
+			targetAgentCapabilities: [
+				{
+					agentId: "claude",
+					label: "Claude Code",
+					installationStatus: "installed",
+					completeNativeConversationForkAvailability: {
+						available: false,
+						unavailableReason: "跨 Agent",
+					},
+				},
+			],
+		});
+		await click("交接主会话");
+		const targetAgent = document.querySelector('select[aria-label="目标 Agent"]') as HTMLSelectElement;
+		await act(async () => {
+			targetAgent.value = "claude";
+			targetAgent.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		const advancedDetails = Array.from(document.querySelectorAll("details")).find((element) =>
+			element.textContent?.includes("自定义交接内容与提示词（可选）"),
+		) as HTMLDetailsElement;
+		const findCheckboxByLabel = (labelText: string) => {
+			const label = Array.from(advancedDetails.querySelectorAll("label")).find((element) =>
+				element.textContent?.includes(labelText),
+			);
+			return label?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+		};
+		const planPathsInput = document.querySelector('textarea[aria-label="补充计划路径"]') as HTMLTextAreaElement;
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+				planPathsInput,
+				"/project/.plan/extra.md",
+			);
+			planPathsInput.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		await act(async () => {
+			findCheckboxByLabel("计划引用").click();
+			findCheckboxByLabel("以 Plan Mode 启动新主会话").click();
+		});
+		expect(planPathsInput.disabled).toBe(true);
+		await click("确认交接");
+		expect(requests.request.mock.calls[0]?.[1]).toMatchObject({
+			destination: { kind: "new_agent_session", agentId: "claude" },
+			materialSelection: { includePlanReferences: false, includeEmbeddedPlanReferences: true },
+			startNewTargetInPlanMode: false,
+			additionalPlanReferencePaths: [],
+		});
+	});
+
+	it("在两个已有会话之间切换时重置为无提示词模式，且空白自定义提示词在折叠区收起后仍可见报错", async () => {
+		requests.prepare.mockResolvedValueOnce({
+			...preview,
+			existingPeerCandidates: [
+				{
+					agentId: "codex",
+					taskConversationSessionId: "peer-a",
+					displayName: "会话 A",
+					available: true,
+					unavailableReason: null,
+				},
+				{
+					agentId: "claude",
+					taskConversationSessionId: "peer-b",
+					displayName: "会话 B",
+					available: true,
+					unavailableReason: null,
+				},
+			],
+		});
+		await click("交接主会话");
+		const targetSelect = document.querySelector('select[aria-label="接收会话"]') as HTMLSelectElement;
+		await act(async () => {
+			targetSelect.value = "peer-a";
+			targetSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		const modeSelect = document.querySelector('select[aria-label="交接方式"]') as HTMLSelectElement;
+		await act(async () => {
+			modeSelect.value = "send_handover_report";
+			modeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect(modeSelect.value).toBe("send_handover_report");
+
+		// 清空自定义提示词后切到另一个已有会话再切回发送模式，验证：1) 切会话重置为 clean；2) 切回发送模式时即使高级区折叠，空提示词报错依然外露可见。
+		const promptTextarea = document.querySelector('textarea[aria-label="交接提示词正文"]') as HTMLTextAreaElement;
+		await act(async () => {
+			Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(promptTextarea, "  ");
+			promptTextarea.dispatchEvent(new Event("input", { bubbles: true }));
+		});
+		await act(async () => {
+			targetSelect.value = "peer-b";
+			targetSelect.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		expect((document.querySelector('select[aria-label="交接方式"]') as HTMLSelectElement).value).toBe(
+			"clean_switch_without_prompt",
+		);
+		expect(button("确认交接").disabled).toBe(false);
+
+		await act(async () => {
+			const modeSelectForB = document.querySelector('select[aria-label="交接方式"]') as HTMLSelectElement;
+			modeSelectForB.value = "send_handover_report";
+			modeSelectForB.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		const advancedDetails = Array.from(document.querySelectorAll("details")).find((element) =>
+			element.textContent?.includes("自定义交接内容与提示词（可选）"),
+		) as HTMLDetailsElement;
+		expect(advancedDetails.open).toBe(false);
+		expect(button("确认交接").disabled).toBe(true);
+		const visibleAlertsOutsideDetails = Array.from(document.querySelectorAll('[role="alert"]')).filter(
+			(element) => !advancedDetails.contains(element),
+		);
+		expect(visibleAlertsOutsideDetails.map((element) => element.textContent).join("\n")).toContain(
+			"交接提示词正文不能为空。",
+		);
+	});
+
+	it("逐条取消全部已发现计划后，预览与提示词同步反馈，但提交仍保留总开关以免误排除等待期新计划", async () => {
+		requests.prepare.mockResolvedValueOnce({
+			...preview,
+			material: {
+				...preview.material,
+				planReferences: [
+					{ absolutePath: "/project/.plan/only.md", approvalStatus: "approved", evidenceDescription: "ok" },
+				],
+			},
+		});
+		await click("交接主会话");
+		const advancedDetails = Array.from(document.querySelectorAll("details")).find((element) =>
+			element.textContent?.includes("自定义交接内容与提示词（可选）"),
+		) as HTMLDetailsElement;
+		const planCheckbox = Array.from(advancedDetails.querySelectorAll("label"))
+			.find((element) => element.textContent?.includes("/project/.plan/only.md"))
+			?.querySelector('input[type="checkbox"]') as HTMLInputElement;
+		await act(async () => {
+			planCheckbox.click();
+		});
+		const promptTextarea = document.querySelector('textarea[aria-label="交接提示词正文"]') as HTMLTextAreaElement;
+		expect(promptTextarea.value).not.toContain("计划引用");
+		expect(document.body.textContent).toContain("/project/.plan/only.md");
+		expect(document.body.textContent).toContain("（已排除）");
+		await click("确认交接");
+		expect(requests.request.mock.calls[0]?.[1]).toMatchObject({
+			materialSelection: {
+				includePlanReferences: true,
+				includeEmbeddedPlanReferences: true,
+				excludedPlanReferencePaths: ["/project/.plan/only.md"],
+			},
+		});
+	});
+
+	it("交接受理后自动收起并轮询状态直至接任完成才关闭；失败时自动展开报错", async () => {
+		vi.useFakeTimers();
+		try {
+			const baseRecord = {
+				handoverId: "handover-1",
+				status: "waiting_for_sessions_to_stop" as const,
+				sourceTaskConversationSessionId: "task-1",
+				targetTaskConversationSessionId: "codex-new",
+				destination: { kind: "new_codex_session" as const },
+				busySessionHandoverStrategy: "wait_until_ready" as const,
+				reportDeliveryAttempt: 1,
+				errorMessage: null,
+				updatedAt: 1,
+			};
+			requests.request.mockResolvedValueOnce({ record: baseRecord });
+			requests.status
+				.mockResolvedValueOnce({ record: { ...baseRecord, status: "report_delivery_pending" } })
+				.mockResolvedValueOnce({ record: { ...baseRecord, status: "awaiting_user_message" } });
+
+			await click("交接主会话");
+			await click("确认交接");
+
+			const dialog = () => document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			expect(dialog()).not.toBeNull();
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("true");
+			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
+				"等待相关会话停下",
+			);
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+			expect(dialog()).not.toBeNull();
+			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
+				"新主会话正在接任",
+			);
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+			expect(dialog()).toBeNull();
+
+			// 失败时自动展开并展示错误。
+			requests.request.mockResolvedValueOnce({ record: { ...baseRecord, handoverId: "handover-2" } });
+			requests.status.mockResolvedValueOnce({
+				record: {
+					...baseRecord,
+					handoverId: "handover-2",
+					status: "failed",
+					errorMessage: "目标会话启动超时",
+				},
+			});
+			await click("交接主会话");
+			await click("确认交接");
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("true");
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+			expect(dialog()?.getAttribute("data-collapsed")).toBe("false");
+			expect(
+				document.body
+					.querySelector('[data-floating-form-submission-bar=""]')
+					?.getAttribute("data-submission-status"),
+			).toBe("failed");
+			expect(document.body.textContent).toContain("目标会话启动超时");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("交接已被后端受理等待停下期间允许用户手动关闭浮窗", async () => {
+		vi.useFakeTimers();
+		try {
+			requests.request.mockResolvedValueOnce({
+				record: {
+					handoverId: "handover-manual-close",
+					status: "waiting_for_sessions_to_stop",
+					sourceTaskConversationSessionId: "task-1",
+					targetTaskConversationSessionId: "codex-new",
+					destination: { kind: "new_codex_session" },
+					busySessionHandoverStrategy: "wait_until_ready",
+					reportDeliveryAttempt: 1,
+					errorMessage: null,
+					updatedAt: 1,
+				},
+			});
+			await click("交接主会话");
+			await click("确认交接");
+			const closeButton = document.body.querySelector<HTMLButtonElement>('button[aria-label="关闭交接主会话"]');
+			expect(closeButton).not.toBeNull();
+			await act(async () => {
+				closeButton?.click();
+			});
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("交接确认进入 failed 后自动轮换 requestId 以便再次提交；网络错误重试则保留同一 requestId", async () => {
+		vi.useFakeTimers();
+		try {
+			await click("交接主会话");
+
+			// 1. 网络传输失败：不轮换 requestId，再次提交沿用原幂等键。
+			requests.request.mockRejectedValueOnce(new Error("网络瞬断"));
+			await click("确认交接");
+			const firstRequestId = requests.request.mock.calls[0]?.[1]?.requestId as string;
+			expect(firstRequestId).toBeTruthy();
+
+			// 2. 服务端返回终态 failed：自动展开报错并轮换 requestId，第三次提交使用新 requestId。
+			requests.request.mockResolvedValueOnce({
+				record: {
+					handoverId: firstRequestId,
+					status: "failed",
+					sourceTaskConversationSessionId: "task-1",
+					targetTaskConversationSessionId: "codex-new",
+					destination: { kind: "new_codex_session" },
+					busySessionHandoverStrategy: "wait_until_ready",
+					reportDeliveryAttempt: 1,
+					errorMessage: "目标启动失败",
+					updatedAt: 2,
+				},
+			});
+			await click("确认交接");
+			expect(requests.request.mock.calls[1]?.[1]?.requestId).toBe(firstRequestId);
+			expect(document.body.textContent).toContain("目标启动失败");
+
+			requests.request.mockResolvedValueOnce({
+				record: {
+					handoverId: "next-ok",
+					status: "completed",
+					sourceTaskConversationSessionId: "task-1",
+					targetTaskConversationSessionId: "codex-new",
+					destination: { kind: "new_codex_session" },
+					busySessionHandoverStrategy: "wait_until_ready",
+					reportDeliveryAttempt: 1,
+					errorMessage: null,
+					updatedAt: 3,
+				},
+			});
+			await click("确认交接");
+			const thirdRequestId = requests.request.mock.calls[2]?.[1]?.requestId as string;
+			expect(thirdRequestId).toBeTruthy();
+			expect(thirdRequestId).not.toBe(firstRequestId);
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("请求在途时实时推送带同一 handoverId 的 taskCard 不得中止轮询或过早关窗", async () => {
+		vi.useFakeTimers();
+		try {
+			let resolveRequest!: (value: { record: Record<string, unknown> }) => void;
+			requests.request.mockImplementationOnce(
+				() =>
+					new Promise((resolve) => {
+						resolveRequest = resolve;
+					}),
+			);
+			await click("交接主会话");
+			await act(async () => {
+				button("确认交接").click();
+			});
+			const submittedRequestId = requests.request.mock.calls[0]?.[1]?.requestId as string;
+			expect(submittedRequestId).toBeTruthy();
+
+			const inFlightRecord = {
+				handoverId: submittedRequestId,
+				status: "waiting_for_sessions_to_stop" as const,
+				sourceTaskConversationSessionId: "task-1",
+				targetTaskConversationSessionId: "codex-new",
+				destination: { kind: "new_codex_session" as const },
+				busySessionHandoverStrategy: "wait_until_ready" as const,
+				createdAt: 1,
+				userContextNotes: "",
+				additionalPlanReferencePaths: [],
+				materialDirectoryPath: "/tmp/handover-material",
+				reportDeliveryAttempt: 1,
+				reportDeliveryStartedAt: null,
+				errorMessage: null,
+				updatedAt: 2,
+			};
+
+			// WebSocket 抢在 HTTP 响应前推送了新 handoverId。
+			await act(async () => {
+				root.render(
+					<TaskMainSessionHandoverAction
+						workspaceId="workspace"
+						taskCard={{ ...card, taskMainSessionHandover: inFlightRecord }}
+						mainSessionSummary={source}
+					/>,
+				);
+			});
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).not.toBeNull();
+
+			requests.status.mockResolvedValueOnce({
+				record: { ...inFlightRecord, status: "awaiting_user_message" },
+			});
+			await act(async () => {
+				resolveRequest({ record: inFlightRecord });
+			});
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).not.toBeNull();
+
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+			expect(requests.status).toHaveBeenCalledTimes(1);
+			expect(document.body.querySelector('[data-non-modal-floating-form-window=""]')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("轮询返回空记录或不同 handoverId 时标红展开，而不是误判原交接完成", async () => {
+		vi.useFakeTimers();
+		try {
+			const baseRecord = {
+				handoverId: "handover-original",
+				status: "waiting_for_sessions_to_stop" as const,
+				sourceTaskConversationSessionId: "task-1",
+				targetTaskConversationSessionId: "codex-new",
+				destination: { kind: "new_codex_session" as const },
+				busySessionHandoverStrategy: "wait_until_ready" as const,
+				reportDeliveryAttempt: 1,
+				errorMessage: null,
+				updatedAt: 1,
+			};
+			requests.request.mockResolvedValueOnce({ record: baseRecord });
+			requests.status.mockResolvedValueOnce({
+				record: { ...baseRecord, handoverId: "handover-replaced-by-someone-else" },
+			});
+
+			await click("交接主会话");
+			await click("确认交接");
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(1100);
+			});
+
+			const dialog = document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			expect(dialog).not.toBeNull();
+			expect(dialog?.getAttribute("data-collapsed")).toBe("false");
+			expect(
+				document.body
+					.querySelector('[data-floating-form-submission-bar=""]')
+					?.getAttribute("data-submission-status"),
+			).toBe("failed");
+			expect(document.body.textContent).toContain("已被其他操作替换或移除");
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

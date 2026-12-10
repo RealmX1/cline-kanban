@@ -20,6 +20,7 @@ export function useRecordTaskOpenedByUserOnRuntime({
 	const lastRecordedTaskOpenedByUserKeyRef = useRef<string | null>(null);
 	useEffect(() => {
 		if (!workspaceId || !openedTaskId || !isCurrentProjectBoardSettled) {
+			lastRecordedTaskOpenedByUserKeyRef.current = null;
 			return;
 		}
 		const taskOpenedByUserKey = `${workspaceId}:${openedTaskId}`;

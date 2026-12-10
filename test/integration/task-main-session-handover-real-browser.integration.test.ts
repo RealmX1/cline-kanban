@@ -27,6 +27,12 @@ it.skipIf(!packagedCliPath).each([
 		mainAgentId: "claude",
 		destinationKind: "existing_codex_session",
 		targetAgentId: "codex",
+		handoverAction: "clean_ready",
+	},
+	{
+		mainAgentId: "claude",
+		destinationKind: "existing_codex_session",
+		targetAgentId: "codex",
 		handoverAction: "ready",
 	},
 	{ mainAgentId: "codex", destinationKind: "new_codex_session", targetAgentId: "codex", handoverAction: "ready" },
@@ -336,7 +342,7 @@ setInterval(() => {}, 1000);
 					metadata: { source: targetAgentId, hookEventName: "Stop" },
 				});
 			}
-			if (handoverAction !== "ready") {
+			if (handoverAction === "wait" || handoverAction === "force") {
 				for (const id of [taskId, existingPeerId])
 					await scoped.hooks.ingest.mutate({
 						taskId: id,
@@ -365,12 +371,46 @@ setInterval(() => {}, 1000);
 			writeFileSync(join(evidenceDirectory, "sessions-before-handover.html"), await page.content());
 			await page.getByRole("button", { name: "交接主会话", exact: true }).click();
 			await expect.poll(() => page.getByLabel("接收会话").inputValue()).toBe("new_codex_session");
-			if (isExistingTarget) await page.getByLabel("接收会话").selectOption(existingPeerId);
-			else await page.getByLabel("目标 Agent").selectOption(targetAgentId);
-			await page.getByLabel("补充交接说明").fill("真实浏览器交接验收：只读报告后等待用户。");
+			if (isExistingTarget) {
+				await page.getByLabel("接收会话").selectOption(existingPeerId);
+				await expect.poll(() => page.getByLabel("交接方式").inputValue()).toBe("clean_switch_without_prompt");
+				if (handoverAction !== "clean_ready") {
+					await page.getByLabel("交接方式").selectOption("send_handover_report");
+				}
+			} else {
+				await page.getByLabel("目标 Agent").selectOption(targetAgentId);
+			}
+			if (handoverAction !== "clean_ready") {
+				await page.getByLabel("补充交接说明").fill("真实浏览器交接验收：只读报告后等待用户。");
+			}
 			await page.screenshot({ path: join(evidenceDirectory, "handover-material-preview.png") });
 			await page.getByRole("button", { name: "确认交接", exact: true }).click();
-			if (handoverAction !== "ready") {
+			if (handoverAction === "clean_ready") {
+				await expect
+					.poll(
+						async () => (await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record?.status,
+						{ timeout: 30_000 },
+					)
+					.toBe("completed");
+				const cleanRecord = (await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record;
+				assert(cleanRecord);
+				expect(cleanRecord.handoverPromptMode).toBe("clean_switch_without_prompt");
+				expect(cleanRecord.materialDirectoryPath).toBeNull();
+				expect(cleanRecord.targetSessionStartupCompletedAt).toEqual(expect.any(Number));
+				expect(cleanRecord.targetTaskConversationSessionId).toBe(existingPeerId);
+				expect(existsSync(join(repository.repositoryPath, `input-${existingPeerId}.txt`))).toBe(false);
+				expect(readFileSync(join(repository.repositoryPath, `launch-${existingPeerId}.json`), "utf8")).toBe(
+					existingPeerLaunch,
+				);
+				const stateAfterClean = await scoped.workspace.getState.query();
+				const cardAfterClean = stateAfterClean.board.columns
+					.flatMap((column) => column.cards)
+					.find((entry) => entry.id === taskId);
+				expect(cardAfterClean?.mainTaskConversationSessionId).toBe(existingPeerId);
+				expect(pageErrors).toEqual([]);
+				return;
+			}
+			if (handoverAction === "wait" || handoverAction === "force") {
 				for (const name of ["暂不交接", "等待两者都停下后自动交接", "中断并强制交接"])
 					await expect.poll(() => page.getByRole("button", { name, exact: true }).count()).toBe(1);
 				await expect.poll(() => page.getByText("正在生成：Agent 回合尚未结束。", { exact: true }).count()).toBe(2);
@@ -395,6 +435,7 @@ setInterval(() => {}, 1000);
 				expect((await scoped.runtime.getTaskMainSessionHandoverStatus.query({ taskId })).record).toBeNull();
 				await page.getByRole("button", { name: "交接主会话", exact: true }).click();
 				await page.getByLabel("接收会话").selectOption(existingPeerId);
+				await page.getByLabel("交接方式").selectOption("send_handover_report");
 				await page.getByRole("button", { name: "确认交接", exact: true }).click();
 				await page
 					.getByRole("button", {

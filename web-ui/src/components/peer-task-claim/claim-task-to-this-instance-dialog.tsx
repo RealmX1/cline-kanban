@@ -1,6 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
-import { PeerTaskClaimProgressView } from "@/components/peer-task-claim/peer-task-claim-progress-view";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
+import {
+	isPeerTaskClaimRecordStillMoving,
+	PEER_TASK_CLAIM_PHASE_LABEL,
+	PeerTaskClaimProgressView,
+} from "@/components/peer-task-claim/peer-task-claim-progress-view";
 import {
 	buildPeerTaskClaimTargetPreviewFields,
 	buildPeerTaskClaimTargetStartFields,
@@ -14,10 +19,12 @@ import {
 	resolveAutomaticPeerTaskClaimTargetSelection,
 } from "@/components/peer-task-claim/peer-task-claim-target-project-field";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
+import { DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
+import { NonModalFormDialog as Dialog } from "@/components/ui/non-modal-form-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import {
 	type PeerTaskClaimPreviewResponse,
+	type PeerTaskClaimRecord,
 	previewPeerTaskClaim,
 	startPeerTaskClaimFromExplicitUserGesture,
 } from "@/runtime/peer-task-claim-query";
@@ -79,6 +86,24 @@ export function ClaimTaskToThisInstanceDialog({
 	const [claimId, setClaimId] = useState<string | null>(null);
 	const [startMessage, setStartMessage] = useState<string | null>(null);
 	const [isStarting, setIsStarting] = useState(false);
+	const initiatedClaimInThisDialogRef = useRef(false);
+	const onOpenChangeRef = useRef(onOpenChange);
+	onOpenChangeRef.current = onOpenChange;
+	const {
+		progress: submissionProgress,
+		begin: beginSubmissionProgress,
+		advanceStage: advanceSubmissionStage,
+		update: updateSubmissionProgress,
+		complete: completeSubmissionProgress,
+		fail: failSubmissionProgress,
+		clear: clearSubmissionProgress,
+	} = useFloatingFormSubmissionProgress();
+	useEffect(() => {
+		if (!open) {
+			initiatedClaimInThisDialogRef.current = false;
+			clearSubmissionProgress();
+		}
+	}, [open, clearSubmissionProgress]);
 	// 只自动预选一次：用户清空选择后不再替他选回去。
 	const hasAutoSelectedTargetRef = useRef(false);
 	const host = useCrossProjectRecentlyActiveTaskSwitcherHostContext();
@@ -150,10 +175,117 @@ export function ClaimTaskToThisInstanceDialog({
 		(project) => !project.owningPeerKanbanInstance && !candidateWorkspaceIds.has(project.id),
 	);
 
+	const handleClaimRecordChange = useCallback(
+		(record: PeerTaskClaimRecord | null) => {
+			if (!record || !initiatedClaimInThisDialogRef.current) {
+				return;
+			}
+			const phaseLabel = PEER_TASK_CLAIM_PHASE_LABEL[record.phase];
+			if (record.phase === "active") {
+				const hasDivergence = Boolean(record.sessionImport?.nativeConversationDivergences?.length);
+				if (hasDivergence || record.lastError) {
+					failSubmissionProgress(
+						record.lastError?.message ?? "认领已激活，但原生会话存在分叉或提醒，请展开查看详情。",
+						{
+							currentStageLabel: phaseLabel,
+							diagnostics: { claimId: record.claimId, phase: record.phase, taskId },
+						},
+					);
+					return;
+				}
+				completeSubmissionProgress({ currentStageLabel: phaseLabel });
+				clearSubmissionProgress();
+				onOpenChangeRef.current(false);
+				return;
+			}
+			if (record.phase === "failed" || record.phase === "discarded") {
+				failSubmissionProgress(record.lastError?.message ?? phaseLabel, {
+					currentStageLabel: phaseLabel,
+					diagnostics: { claimId: record.claimId, phase: record.phase, taskId },
+				});
+				return;
+			}
+			if (record.phase === "copied_as_independent_task") {
+				if (isPeerTaskClaimRecordStillMoving(record)) {
+					updateSubmissionProgress({
+						currentStageLabel: phaseLabel,
+						detailSummary: record.copyReconciliation?.message ?? null,
+						mergeDiagnostics: {
+							claimId: record.claimId,
+							phase: record.phase,
+							reconciliationState: record.copyReconciliation?.state ?? null,
+						},
+					});
+					return;
+				}
+				const reconciliationState = record.copyReconciliation?.state ?? null;
+				if (reconciliationState === "diverged" || reconciliationState === "stopped" || record.lastError) {
+					failSubmissionProgress(
+						record.lastError?.message ??
+							record.copyReconciliation?.message ??
+							(reconciliationState === "diverged" ? "与来源任务对账分叉，请展开查看详情。" : phaseLabel),
+						{
+							currentStageLabel: phaseLabel,
+							diagnostics: {
+								claimId: record.claimId,
+								phase: record.phase,
+								reconciliationState,
+							},
+						},
+					);
+					return;
+				}
+				completeSubmissionProgress({
+					currentStageLabel: phaseLabel,
+					detailSummary: record.copyReconciliation?.message ?? null,
+					diagnostics: {
+						claimId: record.claimId,
+						phase: record.phase,
+						reconciliationState,
+					},
+				});
+				return;
+			}
+			advanceSubmissionStage(record.phase, {
+				currentStageLabel: phaseLabel,
+				detail: record.sourceWaitingFor ?? record.lastError?.message ?? null,
+				addStageLabelIfMissing: phaseLabel,
+				diagnostics: {
+					claimId: record.claimId,
+					phase: record.phase,
+					reservedTargetTaskId: record.reservedTargetTaskId,
+				},
+			});
+		},
+		[
+			advanceSubmissionStage,
+			clearSubmissionProgress,
+			completeSubmissionProgress,
+			failSubmissionProgress,
+			taskId,
+			updateSubmissionProgress,
+		],
+	);
+
 	const start = async () => {
 		if (!remote || !targetSelection || !isPeerTaskClaimTargetSelectionComplete(targetSelection)) return;
 		setIsStarting(true);
 		setStartMessage(null);
+		initiatedClaimInThisDialogRef.current = true;
+		const isClone = targetSelection.kind === "clone_repository";
+		beginSubmissionProgress({
+			currentStageLabel: isClone ? "正在克隆目标仓库并发起认领…" : "正在向来源发起认领…",
+			stages: [
+				{ id: "preparing", label: isClone ? "克隆目标仓库并发起认领" : "向来源发起认领" },
+				{ id: "awaiting_source_freeze", label: PEER_TASK_CLAIM_PHASE_LABEL.awaiting_source_freeze },
+				{ id: "material_fetched", label: PEER_TASK_CLAIM_PHASE_LABEL.material_fetched },
+				{ id: "materialized", label: PEER_TASK_CLAIM_PHASE_LABEL.materialized },
+				{ id: "commit_sent", label: PEER_TASK_CLAIM_PHASE_LABEL.commit_sent },
+			],
+			activeStageId: "preparing",
+			detailSummary: `来源：${remoteProjectId} · 任务 ${taskId}`,
+			diagnostics: { remoteProjectId, taskId, targetKind: targetSelection.kind, busyStrategy },
+		});
 		try {
 			const response = await startPeerTaskClaimFromExplicitUserGesture({
 				sourcePeerInstanceId: remote.persistentKanbanInstanceId,
@@ -181,26 +313,47 @@ export function ClaimTaskToThisInstanceDialog({
 			});
 			const claim = response.claims[0];
 			const notStarted = response.notStarted[0];
-			if (claim) setClaimId(claim.claimId);
-			else
-				setStartMessage(
-					notStarted ? describePeerTaskClaimNotStartedEntry(notStarted) : "来源上的这张卡当前不能迁出。",
-				);
+			if (claim) {
+				setClaimId(claim.claimId);
+				updateSubmissionProgress({
+					mergeDiagnostics: { claimId: claim.claimId },
+				});
+			} else {
+				initiatedClaimInThisDialogRef.current = false;
+				const message = notStarted
+					? describePeerTaskClaimNotStartedEntry(notStarted)
+					: "来源上的这张卡当前不能迁出。";
+				setStartMessage(message);
+				failSubmissionProgress(message, { diagnostics: { remoteProjectId, taskId } });
+			}
 		} catch (error) {
-			setStartMessage(error instanceof Error ? error.message : String(error));
+			initiatedClaimInThisDialogRef.current = false;
+			const message = error instanceof Error ? error.message : String(error);
+			setStartMessage(message);
+			failSubmissionProgress(message, { diagnostics: { remoteProjectId, taskId } });
 		} finally {
 			setIsStarting(false);
 		}
 	};
 
 	return (
-		<Dialog open={open} onOpenChange={onOpenChange} contentClassName="max-w-xl">
+		<Dialog
+			open={open}
+			onOpenChange={(nextOpen) => {
+				if (!nextOpen && isStarting) return;
+				onOpenChange(nextOpen);
+			}}
+			collapseControlLabel="认领任务"
+			ownershipLabel={`${remoteProjectId} / ${taskId}`}
+			submissionProgress={submissionProgress}
+			contentClassName="max-w-xl"
+		>
 			<DialogHeader title={claimId ? "认领进度" : "认领到本机"} />
 			<DialogBody>
 				{!remote ? (
 					<p className="text-[13px] text-text-secondary">这不是另一台实例上的项目。</p>
 				) : claimId ? (
-					<PeerTaskClaimProgressView claimId={claimId} />
+					<PeerTaskClaimProgressView claimId={claimId} onRecordChange={handleClaimRecordChange} />
 				) : previewError ? (
 					<p className="text-[13px] text-status-orange">预检失败：{previewError}</p>
 				) : !preview ? (
@@ -328,7 +481,9 @@ export function ClaimTaskToThisInstanceDialog({
 					<Button onClick={() => onOpenChange(false)}>关闭（认领在后台继续）</Button>
 				) : (
 					<>
-						<Button onClick={() => onOpenChange(false)}>取消</Button>
+						<Button disabled={isStarting} onClick={() => onOpenChange(false)}>
+							取消
+						</Button>
 						<Button variant="primary" disabled={!canStart} onClick={() => void start()}>
 							{isStarting
 								? targetSelection?.kind === "clone_repository"

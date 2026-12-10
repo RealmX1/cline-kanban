@@ -1,6 +1,6 @@
 import {
+	resolveAggregatedTaskConversationActivityObservation,
 	resolveLastAgentConversationPromptCacheReferenceObservation,
-	resolveLastEffectiveAgentConversationActivityObservation,
 } from "./agent-conversation-activity-observation";
 import type { RuntimeAgentId, RuntimeCrossProjectTaskSwitcherEntry, RuntimeInProgressTaskDetail } from "./api-contract";
 import {
@@ -524,13 +524,14 @@ export function resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(
 		RuntimeCrossProjectTaskSwitcherEntry,
 		| "lastConversationProgressObservation"
 		| "lastEffectiveAgentConversationActivityObservation"
+		| "taskConversationSessionActivityObservations"
 		| "lastOpenedByUserAt"
 		| "taskDescriptionLastUpdatedAt"
 		| "taskPeerInstanceOwnershipTransfer"
 	>,
 ): number {
 	return Math.max(
-		resolveLastEffectiveAgentConversationActivityObservation(entry)?.observedAtMs ?? 0,
+		resolveAggregatedTaskConversationActivityObservation(entry)?.observation.observedAtMs ?? 0,
 		entry.lastOpenedByUserAt ?? 0,
 		entry.taskDescriptionLastUpdatedAt,
 		isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry)
@@ -552,6 +553,7 @@ export function isTaskCardWithinCrossProjectTaskSwitcherActivityScope(
 		| "agentResponseGenerationStopped"
 		| "lastConversationProgressObservation"
 		| "lastEffectiveAgentConversationActivityObservation"
+		| "taskConversationSessionActivityObservations"
 		| "lastAgentConversationUserHandoffObservation"
 		| "lastOpenedByUserAt"
 		| "taskDescriptionLastUpdatedAt"
@@ -576,13 +578,14 @@ export function isTaskCardWithinCrossProjectTaskSwitcherActivityScope(
 }
 
 // 「按时间排」的分组（Recent，以及统一视图 Stage 分组的各阶段）共用的排序键：
-// - Recently touched：max(对话推进, 我最后打开, Description 编辑)；
-// - Conversation progress：只看对话推进，没有记录的为 -∞（排在末尾，再按 Description 更新时间倒序）。
+// - Recently touched：max(综合对话推进, 我最后打开, Description 编辑)；
+// - Conversation progress：看归属该卡的全部会话综合对话推进，没有记录的为 -∞（排在末尾，再按 Description 更新时间倒序）。
 export function resolveTimeOrderedSectionOrderingKeyAt(
 	entry: Pick<
 		RuntimeCrossProjectTaskSwitcherEntry,
 		| "lastConversationProgressObservation"
 		| "lastEffectiveAgentConversationActivityObservation"
+		| "taskConversationSessionActivityObservations"
 		| "lastOpenedByUserAt"
 		| "taskDescriptionLastUpdatedAt"
 		| "taskPeerInstanceOwnershipTransfer"
@@ -590,7 +593,8 @@ export function resolveTimeOrderedSectionOrderingKeyAt(
 	orderingMode: CrossProjectTaskSwitcherRemainingSectionOrderingMode,
 ): number {
 	return orderingMode === "most_recent_conversation_progress_only"
-		? (resolveLastEffectiveAgentConversationActivityObservation(entry)?.observedAtMs ?? Number.NEGATIVE_INFINITY)
+		? (resolveAggregatedTaskConversationActivityObservation(entry)?.observation.observedAtMs ??
+				Number.NEGATIVE_INFINITY)
 		: resolveMostRecentlyTouchedAtForCrossProjectTaskSwitcherEntry(entry);
 }
 

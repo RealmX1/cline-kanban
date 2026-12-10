@@ -4,6 +4,15 @@
     "noEmit": true,
     "types": ["node", "vitest/globals"]
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "vitest.config.ts", "scripts/codex-conversation-protocol-comparison.ts", "scripts/codex-acp-owned-app-server-bridge.ts"],
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "vitest.config.ts",
+    "scripts/codex-conversation-protocol-comparison.ts",
+    "scripts/codex-acp-owned-app-server-bridge.ts",
+    "scripts/run-resource-gated-command.ts",
+    "scripts/run-affected-checks.ts",
+    "scripts/profile-vitest-slow-files.ts"
+  ],
   "exclude": ["dist", "node_modules"]
 }

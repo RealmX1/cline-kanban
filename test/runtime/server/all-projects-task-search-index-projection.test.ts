@@ -120,21 +120,44 @@ describe("projectAllProjectsTaskSearchIndex", () => {
 		}
 	});
 
-	it("卡片搜索活动只取交接后的当前主会话，不取卡片原会话或 peer", () => {
+	it("卡片搜索活动综合归属该卡的主会话、前主、peer 与 By the way，并继续拒绝未归属或归属他卡的会话", () => {
+		const response = projectAllProjectsTaskSearchIndex([
+			{
+				projectId: "project",
+				projectName: "项目",
+				workspaceTaskIdByConversationSessionId: new Map([
+					["new-main", "card"],
+					["owned-peer", "card"],
+					["owned-btw", "card"],
+					["other-card-peer", "other-card"],
+					["corrupted-peer", null],
+				]),
+				board: makeBoard({ review: [makeCard({ id: "card", mainTaskConversationSessionId: "new-main" })] }),
+				agentConversationProgressObservedAtByTaskId: new Map([
+					["card", 300],
+					["new-main", 100],
+					["owned-peer", 500],
+					["owned-btw", 600],
+					["unowned-peer", 900],
+					["other-card-peer", 950],
+					["corrupted-peer", 999],
+				]),
+			},
+		]);
+		expect(response.projects[0]?.tasks[0]?.agentConversationProgressObservedAt).toBe(600);
+	});
+
+	it("交接后新主尚无活动时，搜索索引仍保留归属该卡的前主（legacy card.id）推进时间", () => {
 		const response = projectAllProjectsTaskSearchIndex([
 			{
 				projectId: "project",
 				projectName: "项目",
 				workspaceTaskIdByConversationSessionId: new Map([["new-main", "card"]]),
 				board: makeBoard({ review: [makeCard({ id: "card", mainTaskConversationSessionId: "new-main" })] }),
-				agentConversationProgressObservedAtByTaskId: new Map([
-					["card", 300],
-					["new-main", 100],
-					["peer", 500],
-				]),
+				agentConversationProgressObservedAtByTaskId: new Map([["card", 300]]),
 			},
 		]);
-		expect(response.projects[0]?.tasks[0]?.agentConversationProgressObservedAt).toBe(100);
+		expect(response.projects[0]?.tasks[0]?.agentConversationProgressObservedAt).toBe(300);
 	});
 
 	it("flattens tasks across projects, preserving project identity and column ownership", () => {

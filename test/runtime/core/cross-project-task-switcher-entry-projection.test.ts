@@ -261,6 +261,7 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 				role: "main",
 				agentId: null,
 				lastEffectiveAgentConversationActivityObservation: null,
+				lastAgentConversationUserHandoffObservation: null,
 			},
 		]);
 	});
@@ -316,6 +317,53 @@ describe("collectCrossProjectTaskSwitcherEntriesFromBoard", () => {
 			["peer", "task_collaborator"],
 			["side", "by_the_way"],
 		]);
+	});
+
+	it("主会话超过 7 天窗、但 peer 或 By the way 在窗内有推进时仍进入广播取景，同时主字段保持主会话独立值", () => {
+		const activity = (observedAtMs: number) =>
+			({ observedAtMs, evidenceKind: "persisted_agent_transcript", activityKind: "agent_output" }) as const;
+		const metadata = (workspaceTaskId: string, role: "by_the_way" | "task_collaborator") => ({
+			workspaceTaskId,
+			taskConversationSessionRole: role,
+			taskConversationSessionContextSource: "started_from_scratch" as const,
+			parentTaskConversationSessionId: null,
+			mainSessionOriginTurnNumber: null,
+			mainSessionOriginUserMessagePreview: null,
+			latestUserMessagePreview: null,
+		});
+		const oldTime = NOW_MS - 20 * DAY_MS;
+		const recentTime = NOW_MS - 60_000;
+		const entries = collect(
+			makeBoard({
+				review: [
+					makeCard("peer-active", { taskDescriptionLastUpdatedAt: oldTime }),
+					makeCard("btw-active", { taskDescriptionLastUpdatedAt: oldTime }),
+					makeCard("truly-stale", { taskDescriptionLastUpdatedAt: oldTime }),
+				],
+			}),
+			new Map([
+				["peer-active", makeFacts({ lastEffectiveAgentConversationActivityObservation: activity(oldTime) })],
+				[
+					"peer-1",
+					makeFacts({
+						taskConversationSessionMetadata: metadata("peer-active", "task_collaborator"),
+						lastEffectiveAgentConversationActivityObservation: activity(recentTime),
+					}),
+				],
+				["btw-active", makeFacts({ lastEffectiveAgentConversationActivityObservation: activity(oldTime) })],
+				[
+					"btw-1",
+					makeFacts({
+						taskConversationSessionMetadata: metadata("btw-active", "by_the_way"),
+						lastEffectiveAgentConversationActivityObservation: activity(recentTime),
+					}),
+				],
+				["truly-stale", makeFacts({ lastEffectiveAgentConversationActivityObservation: activity(oldTime) })],
+			]),
+		);
+		expect(entries.map((entry) => entry.taskId)).toEqual(["peer-active", "btw-active"]);
+		expect(entries[0]?.lastEffectiveAgentConversationActivityObservation?.observedAtMs).toBe(oldTime);
+		expect(entries[1]?.lastEffectiveAgentConversationActivityObservation?.observedAtMs).toBe(oldTime);
 	});
 
 	it("Backlog 与其他阶段一样排除时间窗外的旧卡", () => {

@@ -1267,6 +1267,49 @@ describe("TaskEditorDialog interactions", () => {
 			);
 		});
 
+		it("批量启动：第一张卡在所属设备建好后、启动 RPC 返回前即刻推进持久化剩余批次，防止刷新重复建卡", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			let resolveFirstStart!: (
+				value: Awaited<
+					ReturnType<typeof taskCardActionCommands.startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime>
+				>,
+			) => void;
+			vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockResolvedValueOnce({ ok: true, taskId: "rem-early-1", taskIncarnationCreatedAtEpochMs: 11 })
+				.mockResolvedValueOnce({ ok: true, taskId: "rem-early-2", taskIncarnationCreatedAtEpochMs: 12 });
+			vi.spyOn(taskCardActionCommands, "startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime")
+				.mockReturnValueOnce(
+					new Promise((resolve) => {
+						resolveFirstStart = resolve;
+					}),
+				)
+				.mockResolvedValueOnce(startResult("agent_session_started"));
+
+			const props = remotePropsWithPerCardPrompts();
+			props.prompt = "- 第一张\n- 第二张";
+			props.onCreateAndStartMultiple = vi.fn(() => []);
+			await render(props);
+			await act(async () => resolveDraftRead(null));
+			await act(async () => findButtonByText("Split into 2 tasks")?.click());
+			await act(async () => {
+				findButtonByText("Start 2 tasks")?.click();
+				await Promise.resolve();
+			});
+
+			// 此时第一张卡已建成但启动 RPC 仍在途：localStorage 剩余批次必须只剩「第二张」。
+			const batchKey = `${creationBrowserRecovery.taskEditorPendingCreationStorageKey(REMOTE_PROJECT)}:remaining-batch-prompts`;
+			const persistedDuringStart = JSON.parse(localStorage.getItem(batchKey) ?? "null") as {
+				prompts: string[];
+			} | null;
+			expect(persistedDuringStart?.prompts).toEqual(["第二张"]);
+
+			await act(async () => {
+				resolveFirstStart(startResult("agent_session_started"));
+				await Promise.resolve();
+			});
+			expect(localStorage.getItem(batchKey)).toBeNull();
+		});
+
 		it("所选远端目标不能受理时只拦它：说明原因、禁止提交；一键改到本机同仓库项目后照常建卡", async () => {
 			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
 			const createOnOwner = vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance");
@@ -2111,6 +2154,333 @@ describe("TaskEditorDialog interactions", () => {
 		expect(reloadedProps.onOpenChange).not.toHaveBeenCalled();
 		expect(reloadedProps.onImagesChange).not.toHaveBeenCalled();
 		expect(creationBrowserRecovery.readPendingTaskEditorCreationSubmission(key)).toBeNull();
+	});
+
+	it("标题首行右侧同行实时显示当前所选所属项目的可读名称，并在切换项目后立即更新", async () => {
+		localStorage.clear();
+		vi.spyOn(relationModelingQueries, "readRelationModelingEditorDraft").mockResolvedValue(null);
+		vi.spyOn(relationModelingQueries, "persistRelationModelingEditorDraft").mockResolvedValue({ saved: true });
+
+		function SelectableProjectHarness() {
+			const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>("ws-alpha");
+			return (
+				<TaskEditorDialog
+					{...makeProps({
+						workspaceId: selectedWorkspaceId,
+						editorSessionWorkspaceId: "ws-alpha",
+						taskCreationTargetProjectField: {
+							taskCreationTargetProjectFieldPresentation: "target_project_selectable_in_board_scope",
+							selectableProjects: [
+								{ workspaceId: "ws-alpha", projectName: "Alpha 项目" },
+								{ workspaceId: "ws-beta", projectName: "Beta 项目" },
+							],
+							selectedTargetWorkspaceId: selectedWorkspaceId,
+							onSelectTargetWorkspaceId: setSelectedWorkspaceId,
+						},
+					})}
+				/>
+			);
+		}
+
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<SelectableProjectHarness />
+				</TooltipProvider>,
+			);
+		});
+		// 等 TaskPromptComposer 首帧 rAF 自动聚焦完成，避免聚焦正文框时触发 Radix Popover 的 onFocusOutside。
+		await act(async () => {
+			await new Promise<void>((resolve) => {
+				window.requestAnimationFrame(() => resolve());
+			});
+		});
+
+		const titleEl = document.body.querySelector("h2");
+		const ownershipEl = document.body.querySelector('[data-floating-form-ownership-label=""]');
+		expect(titleEl?.textContent).toBe("创建任务");
+		expect(titleEl?.parentElement).toBe(ownershipEl?.parentElement);
+		expect(ownershipEl?.textContent).toBe("Alpha 项目");
+
+		// 打开所属项目下拉并切到 Beta 项目
+		const projectField = document.body.querySelector<HTMLElement>(
+			'[data-testid="task-creation-target-project-field"]',
+		);
+		const projectTrigger = projectField?.querySelector<HTMLButtonElement>("button");
+		expect(projectTrigger).not.toBeNull();
+		await act(async () => {
+			projectTrigger?.click();
+		});
+		const betaOption = Array.from(document.body.querySelectorAll('[role="option"], button')).find((element) =>
+			element.textContent?.includes("Beta 项目"),
+		) as HTMLElement | undefined;
+		expect(betaOption).toBeDefined();
+		await act(async () => {
+			betaOption?.click();
+		});
+
+		expect(document.body.querySelector('[data-floating-form-ownership-label=""]')?.textContent).toBe("Beta 项目");
+	});
+
+	it("方案 A：提交时自动收起，含关系时等待 cardPersisted 与 relationsCompleted 达成后关闭（不阻塞于 Agent 启动）", async () => {
+		vi.useFakeTimers();
+		try {
+			vi.spyOn(relationModelingQueries, "readRelationModelingEditorDraft").mockResolvedValue(null);
+			vi.spyOn(relationModelingQueries, "persistRelationModelingEditorDraft").mockResolvedValue({ saved: true });
+			const statusQueue: TaskEditorCreationSubmissionStatus[] = [];
+			let submittedRequest: TaskEditorCreationSubmissionRequest | null = null;
+			vi.spyOn(creationQueries, "submitTaskEditorCreation").mockImplementationOnce(async (workspaceId, request) => {
+				submittedRequest = request;
+				const initial: TaskEditorCreationSubmissionStatus = {
+					...creationStatus(request, workspaceId),
+					cardPersisted: true,
+					relationsCompleted: false,
+					phase: "saving_relations",
+					lastError: null,
+					recoveryCondition: null,
+				};
+				statusQueue.push({
+					...initial,
+					cardPersisted: true,
+					relationsCompleted: true,
+					startRequested: true,
+					startCompleted: false,
+					phase: "starting_agent",
+				});
+				return initial;
+			});
+			let readCallsForThisSubmission = 0;
+			vi.spyOn(creationQueries, "readTaskEditorCreationSubmissionStatus").mockImplementation(
+				async (_workspaceId, submissionId) => {
+					if (!submittedRequest || submissionId !== submittedRequest.submissionId) return null;
+					readCallsForThisSubmission += 1;
+					return statusQueue.shift() ?? null;
+				},
+			);
+
+			const onOpenChange = vi.fn();
+			const onTaskCreationCardPersisted = vi.fn();
+			const onOpenCreatedTaskWithRelations = vi.fn();
+			const props = makeProps({
+				prompt: "带关联关系的启动任务",
+				onCreate: vi.fn(() => "abcde"),
+				onOpenChange,
+				onTaskCreationCardPersisted,
+				onOpenCreatedTaskWithRelations,
+				onCreateStartAndOpen: vi.fn(),
+			});
+			await render(props);
+
+			await dispatchDocumentKeyDown({ key: "Enter", code: "Enter", altKey: true, shiftKey: true });
+
+			const dialog = document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			// 提交期间自动收起，卡片已落盘即刻回调并清理 pending 键，但关系未落盘前不关闭窗口。
+			expect(dialog?.getAttribute("data-collapsed")).toBe("true");
+			expect(onTaskCreationCardPersisted).toHaveBeenCalledTimes(1);
+			expect(
+				creationBrowserRecovery.readPendingTaskEditorCreationSubmission(
+					creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1"),
+				),
+			).toBeNull();
+			expect(onOpenChange).not.toHaveBeenCalledWith(false);
+			expect(document.body.querySelector('[data-floating-form-submission-stage-label=""]')?.textContent).toContain(
+				"正在保存任务关系",
+			);
+
+			// 轮询到 relationsCompleted === true（即使后端仍在 starting_agent）立即关闭窗口并打开详情。
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(300);
+			});
+			expect(readCallsForThisSubmission).toBe(1);
+			expect(document.body.querySelector('[role="alert"]')?.textContent ?? null).toBeNull();
+			expect(onOpenChange).toHaveBeenCalledWith(false);
+			expect(onOpenCreatedTaskWithRelations).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("卡片已保存但关联关系进入阻滞态时：自动展开报错、不关闭，且清空原草稿防止重复建卡", async () => {
+		vi.spyOn(relationModelingQueries, "readRelationModelingEditorDraft").mockResolvedValue(null);
+		vi.spyOn(relationModelingQueries, "persistRelationModelingEditorDraft").mockResolvedValue({ saved: true });
+		vi.spyOn(creationQueries, "submitTaskEditorCreation").mockImplementationOnce(async (workspaceId, request) => ({
+			...creationStatus(request, workspaceId),
+			cardPersisted: true,
+			relationsCompleted: false,
+			phase: "waiting_for_dependency",
+			lastError: "关系账本暂时不可写",
+			recoveryCondition: "等待账本恢复",
+		}));
+
+		const onOpenChange = vi.fn();
+		const onTaskCreationCardPersisted = vi.fn();
+		function ControlledPromptHarness() {
+			const [prompt, setPrompt] = useState("关系受阻任务");
+			return (
+				<TaskEditorDialog
+					{...makeProps({
+						prompt,
+						onPromptChange: setPrompt,
+						onCreate: vi.fn(() => "abcde"),
+						onOpenChange,
+						onTaskCreationCardPersisted,
+					})}
+				/>
+			);
+		}
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<ControlledPromptHarness />
+				</TooltipProvider>,
+			);
+		});
+
+		await act(async () => {
+			findButtonByText("创建任务")?.click();
+		});
+
+		const dialog = document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+		expect(onTaskCreationCardPersisted).toHaveBeenCalledTimes(1);
+		expect(onOpenChange).not.toHaveBeenCalledWith(false);
+		expect(dialog?.getAttribute("data-collapsed")).toBe("false");
+		expect(
+			document.body.querySelector('[data-floating-form-submission-bar=""]')?.getAttribute("data-submission-status"),
+		).toBe("failed");
+		expect(document.body.textContent).toContain("关联关系尚未完成");
+		expect(document.body.textContent).toContain("请勿重复提交");
+		// 原草稿已清空，无法再次点击提交创建第二张卡。
+		expect(getPromptTextarea().value).toBe("");
+		expect(findButtonByText("创建任务")?.disabled).toBe(true);
+	});
+
+	it("断线恢复期间在 cardPersisted 且 phase=saving_card/saving_relations 等待关系完成时锁住提交并正常完成", async () => {
+		localStorage.clear();
+		vi.useFakeTimers();
+		try {
+			vi.spyOn(relationModelingQueries, "readRelationModelingEditorDraft").mockResolvedValue(null);
+			vi.spyOn(relationModelingQueries, "persistRelationModelingEditorDraft").mockResolvedValue({ saved: true });
+			// 先走一次真实提交并让首次确认失败，以在 localStorage 留下完全符合 schema 与 inputSnapshot 的待恢复提交。
+			vi.spyOn(creationBrowserRecovery, "confirmTaskEditorCreationCardPersistence").mockRejectedValueOnce(
+				new Error("首轮断线"),
+			);
+			const initialProps = makeProps({
+				prompt: "恢复中任务正文",
+				onCreate: vi.fn(() => "rec01"),
+			});
+			await render(initialProps);
+			await act(async () => {
+				findButtonByText("创建任务")?.click();
+			});
+			const pendingKey = creationBrowserRecovery.taskEditorPendingCreationStorageKey("project-1");
+			const savedPending = creationBrowserRecovery.readPendingTaskEditorCreationSubmission(pendingKey);
+			expect(savedPending).not.toBeNull();
+			if (!savedPending) throw new Error("缺少待恢复提交");
+
+			// 卸载后模拟页面刷新重挂载：前 2 次查状态（reconcile 首次 + confirm 首次）返回 cardPersisted=true、relationsCompleted=false、phase="saving_card" 瞬态窗口，第 3 次返回 relationsCompleted=true。
+			await act(async () => {
+				root.unmount();
+			});
+			root = createRoot(container);
+
+			let pollCount = 0;
+			vi.spyOn(creationQueries, "readTaskEditorCreationSubmissionStatus").mockImplementation(
+				async (workspaceId, submissionId) => {
+					if (submissionId !== savedPending.request.submissionId) return null;
+					pollCount += 1;
+					if (pollCount <= 2) {
+						return {
+							...creationStatus(savedPending.request, workspaceId),
+							cardPersisted: true,
+							relationsCompleted: false,
+							phase: "saving_card",
+						};
+					}
+					return {
+						...creationStatus(savedPending.request, workspaceId),
+						cardPersisted: true,
+						relationsCompleted: true,
+						phase: "completed",
+					};
+				},
+			);
+
+			const onCreate = vi.fn(() => "dup-should-not-happen");
+			const onOpenChange = vi.fn();
+			const onTaskCreationCardPersisted = vi.fn();
+			await render(
+				makeProps({
+					prompt: "恢复中任务正文",
+					onCreate,
+					onOpenChange,
+					onTaskCreationCardPersisted,
+				}),
+			);
+
+			// 恢复等待关系完成期间：已通知卡落盘并清理 pending 键，但提交按钮锁定、不能重复建卡。
+			expect(onTaskCreationCardPersisted).toHaveBeenCalledTimes(1);
+			expect(creationBrowserRecovery.readPendingTaskEditorCreationSubmission(pendingKey)).toBeNull();
+			expect(findButtonByText("创建任务")?.disabled).toBe(true);
+			await act(async () => {
+				findButtonByText("创建任务")?.click();
+			});
+			expect(onCreate).not.toHaveBeenCalled();
+
+			// 下一拍轮询返回 relationsCompleted=true 后正常关闭。
+			await act(async () => {
+				await vi.advanceTimersByTimeAsync(300);
+			});
+			expect(pollCount).toBe(3);
+			expect(onOpenChange).toHaveBeenCalledWith(false);
+		} finally {
+			localStorage.clear();
+			vi.useRealTimers();
+		}
+	});
+
+	it("批量创建（Multi 模式）命中前置关系草稿守卫时自动清理 running 进度并保持表单展开", async () => {
+		localStorage.clear();
+		try {
+			vi.spyOn(relationModelingQueries, "readRelationModelingEditorDraft").mockResolvedValue(null);
+			vi.spyOn(relationModelingQueries, "persistRelationModelingEditorDraft").mockResolvedValue({ saved: true });
+			await render(
+				makeProps({
+					prompt: "- 批量第一条\n- 批量第二条",
+					onCreateMultiple: vi.fn(() => []),
+				}),
+			);
+
+			// 在单任务模式打开关系表单并留下未提交草稿，再切到 Multi 模式提交。
+			const relationToggle = Array.from(document.body.querySelectorAll("button")).find((button) =>
+				button.textContent?.includes("任务关系"),
+			);
+			if (relationToggle) {
+				await act(async () => {
+					relationToggle.click();
+				});
+			}
+			const addRelationButton = Array.from(document.body.querySelectorAll("button")).find((button) =>
+				button.textContent?.includes("添加引用关系"),
+			);
+			if (addRelationButton) {
+				await act(async () => {
+					addRelationButton.click();
+				});
+			}
+
+			await act(async () => {
+				findButtonByText("Split into 2 tasks")?.click();
+			});
+			await act(async () => {
+				findButtonByText("Create 2 tasks")?.click();
+			});
+
+			const dialog = document.body.querySelector<HTMLElement>('[data-non-modal-floating-form-window=""]');
+			expect(dialog?.getAttribute("data-collapsed")).toBe("false");
+			expect(document.body.querySelector('[data-floating-form-submission-bar=""]')).toBeNull();
+		} finally {
+			localStorage.clear();
+		}
 	});
 });
 

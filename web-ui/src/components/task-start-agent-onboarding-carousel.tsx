@@ -2,6 +2,7 @@ import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import { getRuntimeAgentCatalogEntry } from "@runtime-agent-catalog";
 import { Check } from "lucide-react";
 import { type ReactElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getAgentVisual } from "@/components/agent-visual";
 import { cn } from "@/components/ui/cn";
 import type { RuntimeAgentDefinition, RuntimeAgentId } from "@/runtime/types";
 
@@ -440,61 +441,65 @@ export function TaskStartAgentOnboardingCarousel({
 
 			{currentSlide.kind === "agent-selection" ? (
 				<div className="space-y-2">
-					{onboardingAgents.map((agent) => (
-						<div
-							key={agent.id}
-							className={cn(
-								"rounded-md border bg-surface-1 p-3",
-								activeAgentId === agent.id ? "border-accent" : "border-border",
-							)}
-						>
+					{onboardingAgents.map((agent) => {
+						const { Icon: AgentIcon, className: agentIconClassName } = getAgentVisual(agent.id);
+						return (
 							<div
-								role="button"
-								tabIndex={0}
-								onClick={() => handleAgentSelect(agent.id)}
-								onKeyDown={(event) => {
-									if (event.key === "Enter" || event.key === " ") {
-										event.preventDefault();
-										handleAgentSelect(agent.id);
-									}
-								}}
-								className="flex cursor-pointer items-center justify-between gap-3"
+								key={agent.id}
+								className={cn(
+									"rounded-md border bg-surface-1 p-3",
+									activeAgentId === agent.id ? "border-accent" : "border-border",
+								)}
 							>
-								<span className="flex items-center gap-2">
-									<RadixCheckbox.Root
-										checked={activeAgentId === agent.id}
-										onCheckedChange={(checked) => {
-											if (checked === true) {
-												handleAgentSelect(agent.id);
-											}
-										}}
-										className="flex h-4 w-4 cursor-pointer items-center justify-center rounded border border-border-bright bg-surface-2 data-[state=checked]:bg-accent data-[state=checked]:border-accent"
-									>
-										<RadixCheckbox.Indicator>
-											<Check size={12} className="text-white" />
-										</RadixCheckbox.Indicator>
-									</RadixCheckbox.Root>
-									<span className="text-[13px] text-text-primary">{agent.label}</span>
-								</span>
-							</div>
-							<p className="mt-2 mb-0 text-[12px] text-text-secondary">
-								{resolveInstallInstructions(agent.id)}
-								{agent.installUrl ? (
-									<>
-										{" "}
-										<a
-											href={agent.installUrl}
-											target="_blank"
-											rel="noreferrer"
-											className="text-accent hover:underline"
+								<div
+									role="button"
+									tabIndex={0}
+									onClick={() => handleAgentSelect(agent.id)}
+									onKeyDown={(event) => {
+										if (event.key === "Enter" || event.key === " ") {
+											event.preventDefault();
+											handleAgentSelect(agent.id);
+										}
+									}}
+									className="flex cursor-pointer items-center justify-between gap-3"
+								>
+									<span className="flex items-center gap-2">
+										<RadixCheckbox.Root
+											checked={activeAgentId === agent.id}
+											onCheckedChange={(checked) => {
+												if (checked === true) {
+													handleAgentSelect(agent.id);
+												}
+											}}
+											className="flex h-4 w-4 cursor-pointer items-center justify-center rounded border border-border-bright bg-surface-2 data-[state=checked]:bg-accent data-[state=checked]:border-accent"
 										>
-											{getInstallLinkLabel(agent.id)}
-										</a>
-									</>
-								) : null}
-							</p>
-						</div>
-					))}
+											<RadixCheckbox.Indicator>
+												<Check size={12} className="text-white" />
+											</RadixCheckbox.Indicator>
+										</RadixCheckbox.Root>
+										<AgentIcon size={15} className={cn("shrink-0", agentIconClassName)} />
+										<span className="text-[13px] text-text-primary">{agent.label}</span>
+									</span>
+								</div>
+								<p className="mt-2 mb-0 text-[12px] text-text-secondary">
+									{resolveInstallInstructions(agent.id)}
+									{agent.installUrl ? (
+										<>
+											{" "}
+											<a
+												href={agent.installUrl}
+												target="_blank"
+												rel="noreferrer"
+												className="text-accent hover:underline"
+											>
+												{getInstallLinkLabel(agent.id)}
+											</a>
+										</>
+									) : null}
+								</p>
+							</div>
+						);
+					})}
 					{selectionError ? (
 						<div className="rounded-md border border-status-red/30 bg-status-red/5 p-2 text-[12px] text-text-primary">
 							{selectionError}

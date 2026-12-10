@@ -57,6 +57,27 @@ describe("open-targets", () => {
 	it("falls back to default command when target is unsupported on windows", () => {
 		expect(buildOpenCommand("iterm2", "C:\\Users\\dev\\my repo", "windows")).toBe('code "C:\\Users\\dev\\my repo"');
 	});
+
+	it("gives every open target a non-empty icon and distinguishes VS Code Insiders from VS Code", () => {
+		const macOptions = getOpenTargetOptions("mac");
+		for (const option of macOptions) {
+			expect(option.iconSrc.length, `${option.id} has iconSrc`).toBeGreaterThan(0);
+		}
+		const vscode = getOpenTargetOption("vscode", "mac");
+		const insiders = getOpenTargetOption("vscode-insiders", "mac");
+		expect(insiders.iconSrc).not.toBe(vscode.iconSrc);
+		expect(insiders.iconClassName).toBe("text-status-cyan");
+		expect(vscode.iconClassName).toBeUndefined();
+
+		const macFinder = getOpenTargetOption("finder", "mac");
+		const windowsExplorer = getOpenTargetOption("finder", "windows");
+		const linuxManager = getOpenTargetOption("finder", "linux");
+		expect(macFinder.label).toBe("Finder");
+		expect(windowsExplorer.label).toBe("File Explorer");
+		expect(linuxManager.label).toBe("File Manager");
+		expect(windowsExplorer.iconSrc).not.toBe(macFinder.iconSrc);
+		expect(linuxManager.iconSrc).toBe(windowsExplorer.iconSrc);
+	});
 });
 
 describe("Remote-SSH deep links (browser on another device)", () => {

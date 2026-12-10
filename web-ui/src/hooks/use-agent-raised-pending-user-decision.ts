@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { notifyError } from "@/components/app-toaster";
 import { discardBrowserAnswerDraftsForTaskExceptPendingDecision } from "@/hooks/use-agent-raised-pending-user-decision-answer-draft";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
@@ -8,8 +9,56 @@ import type {
 	RuntimeTaskHookActivity,
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
+import { isAbortError } from "@/utils/is-abort-error";
 
 export type PendingUserDecisionQuestionAnswerDraft = RuntimePendingUserDecisionQuestionAnswerDraft;
+
+const PASSIVE_REFRESH_RECOVERY_DELAYS_MS = [15_000, 30_000, 60_000] as const;
+
+function buildPassiveRefreshTriggerKey(
+	latestHookActivity: RuntimeTaskHookActivity | null,
+	promptSubmissionAcceptance: RuntimeTaskSessionSummary["agentConversationPromptSubmissionAcceptance"] | undefined,
+): string {
+	return JSON.stringify([
+		latestHookActivity
+			? [
+					latestHookActivity.hookEventName ?? null,
+					latestHookActivity.toolName ?? null,
+					latestHookActivity.notificationType ?? null,
+					latestHookActivity.source ?? null,
+					latestHookActivity.activityText ?? null,
+					latestHookActivity.toolInputSummary ?? null,
+					latestHookActivity.finalMessage ?? null,
+				]
+			: null,
+		promptSubmissionAcceptance
+			? [
+					promptSubmissionAcceptance.status,
+					promptSubmissionAcceptance.submissionId ?? null,
+					promptSubmissionAcceptance.eventId ?? null,
+					promptSubmissionAcceptance.attemptedAtMs,
+					promptSubmissionAcceptance.confirmedAtMs ?? null,
+				]
+			: null,
+	]);
+}
+
+function isHighPriorityPendingDecisionHookActivity(latestHookActivity: RuntimeTaskHookActivity | null): boolean {
+	if (!latestHookActivity) return false;
+	const hookEventName = latestHookActivity.hookEventName?.toLowerCase() ?? "";
+	const toolName = latestHookActivity.toolName?.toLowerCase() ?? "";
+	const notificationType = latestHookActivity.notificationType?.toLowerCase() ?? "";
+	return (
+		toolName === "askuserquestion" ||
+		toolName === "request_user_input" ||
+		toolName.includes("ask_user") ||
+		hookEventName === "permissionrequest" ||
+		hookEventName.includes("permission") ||
+		notificationType.includes("permission") ||
+		notificationType.includes("question") ||
+		notificationType.includes("input")
+	);
+}
 
 export function useAgentRaisedPendingUserDecision(input: {
 	workspaceId: string | null;
@@ -18,9 +67,23 @@ export function useAgentRaisedPendingUserDecision(input: {
 	runtimeSessionPromptSubmissionAcceptance?: RuntimeTaskSessionSummary["agentConversationPromptSubmissionAcceptance"];
 }) {
 	const queryIdentity = `${input.workspaceId ?? ""}\u0000${input.taskId}`;
+	const isMountedRef = useRef(true);
 	const latestQueryIdentityRef = useRef(queryIdentity);
 	latestQueryIdentityRef.current = queryIdentity;
+	const latestHookActivityRef = useRef(input.runtimeSessionLatestHookActivity);
+	latestHookActivityRef.current = input.runtimeSessionLatestHookActivity;
 	const refreshRequestSequenceRef = useRef(0);
+	const inFlightRequestRef = useRef<{ queryIdentity: string; controller: AbortController } | null>(null);
+	const pendingPassiveRefreshRef = useRef<{ queryIdentity: string; bypassBackoff: boolean } | null>(null);
+	const passiveFailureBackoffRef = useRef<{ queryIdentity: string; untilMs: number } | null>(null);
+	const passiveConsecutiveFailureCountRef = useRef(0);
+	const passiveRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const clearPassiveRecoveryTimer = useCallback(() => {
+		if (passiveRecoveryTimerRef.current !== null) {
+			clearTimeout(passiveRecoveryTimerRef.current);
+			passiveRecoveryTimerRef.current = null;
+		}
+	}, []);
 	const [decisionResult, setDecisionResult] = useState<{
 		queryIdentity: string;
 		decision: RuntimeAgentRaisedPendingUserDecision | null;
@@ -32,63 +95,219 @@ export function useAgentRaisedPendingUserDecision(input: {
 	const transcriptRecoveryNotice =
 		decisionResult.queryIdentity === queryIdentity ? (decisionResult.transcriptRecoveryNotice ?? null) : null;
 
-	const refresh = useCallback(async () => {
-		const refreshRequestSequence = refreshRequestSequenceRef.current + 1;
-		refreshRequestSequenceRef.current = refreshRequestSequence;
-		if (!input.workspaceId) {
-			setDecisionResult({ queryIdentity, decision: null });
-			setIsLoading(false);
-			return;
-		}
-		setIsLoading(true);
-		try {
-			const response = await getRuntimeTrpcClient(
-				input.workspaceId,
-			).runtime.listAgentRaisedPendingUserDecisions.query({
-				taskId: input.taskId,
-			});
-			if (
-				latestQueryIdentityRef.current === queryIdentity &&
-				refreshRequestSequenceRef.current === refreshRequestSequence
-			) {
-				const pendingDecision = response.decisions.find((candidate) => candidate.taskId === input.taskId) ?? null;
-				discardBrowserAnswerDraftsForTaskExceptPendingDecision(
-					input.workspaceId,
-					input.taskId,
-					pendingDecision?.recordedAnswerQuestionAnswers === null ? pendingDecision.decisionId : null,
-				);
-				setDecisionResult({
-					queryIdentity,
-					decision: pendingDecision,
-					transcriptRecoveryNotice: response.transcriptRecoveryNotice ?? null,
-				});
+	const passiveRefreshTriggerKey = useMemo(
+		() =>
+			buildPassiveRefreshTriggerKey(
+				input.runtimeSessionLatestHookActivity,
+				input.runtimeSessionPromptSubmissionAcceptance,
+			),
+		[input.runtimeSessionLatestHookActivity, input.runtimeSessionPromptSubmissionAcceptance],
+	);
+
+	useEffect(() => {
+		isMountedRef.current = true;
+		return () => {
+			isMountedRef.current = false;
+			clearPassiveRecoveryTimer();
+			passiveConsecutiveFailureCountRef.current = 0;
+			inFlightRequestRef.current?.controller.abort();
+			inFlightRequestRef.current = null;
+			pendingPassiveRefreshRef.current = null;
+			refreshRequestSequenceRef.current += 1;
+		};
+	}, [clearPassiveRecoveryTimer]);
+
+	useEffect(() => {
+		return () => {
+			clearPassiveRecoveryTimer();
+			passiveConsecutiveFailureCountRef.current = 0;
+			if (inFlightRequestRef.current?.queryIdentity === queryIdentity) {
+				inFlightRequestRef.current.controller.abort();
+				inFlightRequestRef.current = null;
 			}
-		} catch (error) {
-			if (latestQueryIdentityRef.current === queryIdentity) {
-				toast.error(error instanceof Error ? error.message : String(error));
+			if (pendingPassiveRefreshRef.current?.queryIdentity === queryIdentity) {
+				pendingPassiveRefreshRef.current = null;
 			}
-		} finally {
-			if (
-				latestQueryIdentityRef.current === queryIdentity &&
-				refreshRequestSequenceRef.current === refreshRequestSequence
-			) {
+			if (passiveFailureBackoffRef.current?.queryIdentity === queryIdentity) {
+				passiveFailureBackoffRef.current = null;
+			}
+			refreshRequestSequenceRef.current += 1;
+		};
+	}, [clearPassiveRecoveryTimer, queryIdentity]);
+
+	const runRefresh = useCallback(
+		async (options: {
+			mode: "passive" | "explicit";
+			force?: boolean;
+			bypassBackoff?: boolean;
+			notifyOnError?: boolean;
+		}) => {
+			if (!isMountedRef.current || latestQueryIdentityRef.current !== queryIdentity) {
+				return;
+			}
+			if (!input.workspaceId) {
+				clearPassiveRecoveryTimer();
+				passiveConsecutiveFailureCountRef.current = 0;
+				inFlightRequestRef.current?.controller.abort();
+				inFlightRequestRef.current = null;
+				pendingPassiveRefreshRef.current = null;
+				passiveFailureBackoffRef.current = null;
+				refreshRequestSequenceRef.current += 1;
+				setDecisionResult({ queryIdentity, decision: null });
 				setIsLoading(false);
+				return;
 			}
-		}
-	}, [input.taskId, input.workspaceId, queryIdentity]);
+			if (options.mode === "passive" && !options.force) {
+				if (
+					!options.bypassBackoff &&
+					passiveFailureBackoffRef.current?.queryIdentity === queryIdentity &&
+					Date.now() < passiveFailureBackoffRef.current.untilMs
+				) {
+					return;
+				}
+				if (inFlightRequestRef.current?.queryIdentity === queryIdentity) {
+					const existingBypassBackoff =
+						pendingPassiveRefreshRef.current?.queryIdentity === queryIdentity &&
+						pendingPassiveRefreshRef.current.bypassBackoff;
+					pendingPassiveRefreshRef.current = {
+						queryIdentity,
+						bypassBackoff: existingBypassBackoff || Boolean(options.bypassBackoff),
+					};
+					return;
+				}
+			}
+			if (options.force) {
+				clearPassiveRecoveryTimer();
+				passiveConsecutiveFailureCountRef.current = 0;
+				if (pendingPassiveRefreshRef.current?.queryIdentity === queryIdentity) {
+					pendingPassiveRefreshRef.current = null;
+				}
+				if (passiveFailureBackoffRef.current?.queryIdentity === queryIdentity) {
+					passiveFailureBackoffRef.current = null;
+				}
+				inFlightRequestRef.current?.controller.abort();
+				inFlightRequestRef.current = null;
+			}
+
+			const controller = new AbortController();
+			inFlightRequestRef.current = { queryIdentity, controller };
+			const refreshRequestSequence = refreshRequestSequenceRef.current + 1;
+			refreshRequestSequenceRef.current = refreshRequestSequence;
+			const isCurrentRequest = () =>
+				isMountedRef.current &&
+				!controller.signal.aborted &&
+				latestQueryIdentityRef.current === queryIdentity &&
+				refreshRequestSequenceRef.current === refreshRequestSequence;
+			let succeeded = false;
+			setIsLoading(true);
+			try {
+				const response = await getRuntimeTrpcClient(
+					input.workspaceId,
+				).runtime.listAgentRaisedPendingUserDecisions.query(
+					{
+						taskId: input.taskId,
+					},
+					{
+						signal: controller.signal,
+						context: { sendAsIndependentHttpRequest: true },
+					},
+				);
+				if (isCurrentRequest()) {
+					succeeded = true;
+					clearPassiveRecoveryTimer();
+					passiveConsecutiveFailureCountRef.current = 0;
+					if (passiveFailureBackoffRef.current?.queryIdentity === queryIdentity) {
+						passiveFailureBackoffRef.current = null;
+					}
+					const pendingDecision =
+						response.decisions.find((candidate) => candidate.taskId === input.taskId) ?? null;
+					discardBrowserAnswerDraftsForTaskExceptPendingDecision(
+						input.workspaceId,
+						input.taskId,
+						pendingDecision?.recordedAnswerQuestionAnswers === null ? pendingDecision.decisionId : null,
+					);
+					setDecisionResult({
+						queryIdentity,
+						decision: pendingDecision,
+						transcriptRecoveryNotice: response.transcriptRecoveryNotice ?? null,
+					});
+				}
+			} catch (error) {
+				if (isCurrentRequest() && !isAbortError(error)) {
+					if (options.mode === "passive") {
+						const failureIndex = passiveConsecutiveFailureCountRef.current;
+						passiveConsecutiveFailureCountRef.current = failureIndex + 1;
+						const backoffDelayMs =
+							PASSIVE_REFRESH_RECOVERY_DELAYS_MS[
+								Math.min(failureIndex, PASSIVE_REFRESH_RECOVERY_DELAYS_MS.length - 1)
+							] ?? 60_000;
+						passiveFailureBackoffRef.current = {
+							queryIdentity,
+							untilMs: Date.now() + backoffDelayMs,
+						};
+						// 有界自动恢复：避免单次瞬时超时导致 Agent 停在待答问题上却永远不补查，同时上限 3 次杜绝无限轮询。
+						if (failureIndex < PASSIVE_REFRESH_RECOVERY_DELAYS_MS.length) {
+							clearPassiveRecoveryTimer();
+							passiveRecoveryTimerRef.current = setTimeout(() => {
+								passiveRecoveryTimerRef.current = null;
+								void runRefresh({ mode: "passive", bypassBackoff: true });
+							}, backoffDelayMs);
+						}
+					} else if (options.notifyOnError) {
+						notifyError(error instanceof Error ? error.message : String(error));
+					}
+				}
+			} finally {
+				if (inFlightRequestRef.current?.controller === controller) {
+					inFlightRequestRef.current = null;
+				}
+				if (
+					isMountedRef.current &&
+					latestQueryIdentityRef.current === queryIdentity &&
+					refreshRequestSequenceRef.current === refreshRequestSequence
+				) {
+					setIsLoading(false);
+				}
+				if (
+					isMountedRef.current &&
+					!controller.signal.aborted &&
+					latestQueryIdentityRef.current === queryIdentity &&
+					inFlightRequestRef.current === null
+				) {
+					const pending = pendingPassiveRefreshRef.current;
+					if (pending?.queryIdentity === queryIdentity) {
+						pendingPassiveRefreshRef.current = null;
+						if (succeeded || pending.bypassBackoff) {
+							void runRefresh({ mode: "passive", bypassBackoff: pending.bypassBackoff });
+						}
+					}
+				}
+			}
+		},
+		[clearPassiveRecoveryTimer, input.taskId, input.workspaceId, queryIdentity],
+	);
+
+	const refresh = useCallback(() => runRefresh({ mode: "explicit", force: true, notifyOnError: true }), [runRefresh]);
+
+	const refreshAfterExplicitMutation = useCallback(
+		() => runRefresh({ mode: "explicit", force: true, notifyOnError: false }),
+		[runRefresh],
+	);
 
 	useEffect(() => {
 		// Hook ingest 先把 durable decision 落盘，再经 applyHookActivity 发出 task_sessions_updated。
-		// latestHookActivity 是当前会话已有的、事件驱动且有界的实时信号；它不会像 workspace/Git
-		// metadata version 那样漏掉纯会话更新，也无需引入轮询。
-		void refresh();
-	}, [refresh, input.runtimeSessionLatestHookActivity, input.runtimeSessionPromptSubmissionAcceptance]);
+		// 这里基于语义指纹触发被动同步，避免每次 task_sessions_updated JSON.parse 生成新引用引发请求风暴。
+		void runRefresh({
+			mode: "passive",
+			bypassBackoff: isHighPriorityPendingDecisionHookActivity(latestHookActivityRef.current),
+		});
+	}, [runRefresh, passiveRefreshTriggerKey]);
 
 	useEffect(() => {
 		if (!decision?.recordedAnswerQuestionAnswers || typeof decision.answerDeliveryNextReconciliationAt !== "number")
 			return;
 		const timer = setTimeout(
-			() => void refresh(),
+			() => void runRefresh({ mode: "passive", bypassBackoff: true }),
 			Math.max(1000, decision.answerDeliveryNextReconciliationAt - Date.now()),
 		);
 		return () => clearTimeout(timer);
@@ -96,7 +315,7 @@ export function useAgentRaisedPendingUserDecision(input: {
 		decision?.decisionId,
 		decision?.answerDeliveryNextReconciliationAt,
 		decision?.recordedAnswerQuestionAnswers,
-		refresh,
+		runRefresh,
 	]);
 
 	const answer = useCallback(
@@ -124,19 +343,19 @@ export function useAgentRaisedPendingUserDecision(input: {
 					// 不自动重试：面板会回显已保存的答案与未送达原因，并提供「重试投递」。
 					toast.warning("答案已保存，送达待确认，可在问题面板重新核验。");
 				}
-				await refresh();
+				await refreshAfterExplicitMutation();
 				return true;
 			} catch (error) {
-				toast.error(error instanceof Error ? error.message : String(error));
+				notifyError(error instanceof Error ? error.message : String(error));
 				// 失败多半是面板手里的记录已不是最新（例如同一问题在终端里已答完）：重新拉取，让面板如实反映账本，
 				// 而不是停在一个再怎么点都不会成功的旧状态上。
-				await refresh();
+				await refreshAfterExplicitMutation();
 				return false;
 			} finally {
 				setIsSubmitting(false);
 			}
 		},
-		[decision, input.workspaceId, refresh],
+		[decision, input.workspaceId, refreshAfterExplicitMutation],
 	);
 
 	const reconcileDelivery = useCallback(async () => {
@@ -149,15 +368,15 @@ export function useAgentRaisedPendingUserDecision(input: {
 			if (!response.ok) throw new Error(response.error ?? "无法核验答案送达");
 			if (response.delivered) toast.success("已核实答案送达。");
 			else toast.info("暂未取得送达证据，已保留答案与核验进度。");
-			await refresh();
+			await refreshAfterExplicitMutation();
 			return true;
 		} catch (error) {
-			toast.error(error instanceof Error ? error.message : String(error));
+			notifyError(error instanceof Error ? error.message : String(error));
 			return false;
 		} finally {
 			setIsSubmitting(false);
 		}
-	}, [input.workspaceId, decision, isSubmitting, refresh]);
+	}, [input.workspaceId, decision, isSubmitting, refreshAfterExplicitMutation]);
 	const confirmHandled = useCallback(async () => {
 		if (!input.workspaceId || !decision || isSubmitting) return false;
 		setIsSubmitting(true);
@@ -167,16 +386,16 @@ export function useAgentRaisedPendingUserDecision(input: {
 			).runtime.confirmAgentRaisedPendingUserDecisionAnswerHandled.mutate({ decisionId: decision.decisionId });
 			if (!response.ok) throw new Error(response.error ?? "无法确认问题已处理");
 			toast.success("已记录你在终端确认处理，可在问答记录中回看。");
-			await refresh();
+			await refreshAfterExplicitMutation();
 			return true;
 		} catch (error) {
-			toast.error(error instanceof Error ? error.message : String(error));
-			await refresh();
+			notifyError(error instanceof Error ? error.message : String(error));
+			await refreshAfterExplicitMutation();
 			return false;
 		} finally {
 			setIsSubmitting(false);
 		}
-	}, [input.workspaceId, decision, isSubmitting, refresh]);
+	}, [input.workspaceId, decision, isSubmitting, refreshAfterExplicitMutation]);
 
 	const dismiss = useCallback(async () => {
 		if (!input.workspaceId || !decision) {
@@ -192,16 +411,34 @@ export function useAgentRaisedPendingUserDecision(input: {
 			if (!response.ok) {
 				throw new Error(response.error ?? "无法取消待答问题");
 			}
-			setDecisionResult({ queryIdentity, decision: null });
+			// 仅当当前仍停留在发起取消的同一任务/项目时，才作废本任务的在途查询与清空面板；
+			// 避免取消请求在切换至其他任务后才回包时误伤新任务的请求序号与恢复定时器。
+			if (isMountedRef.current && latestQueryIdentityRef.current === queryIdentity) {
+				clearPassiveRecoveryTimer();
+				if (inFlightRequestRef.current?.queryIdentity === queryIdentity) {
+					inFlightRequestRef.current.controller.abort();
+					inFlightRequestRef.current = null;
+				}
+				if (pendingPassiveRefreshRef.current?.queryIdentity === queryIdentity) {
+					pendingPassiveRefreshRef.current = null;
+				}
+				refreshRequestSequenceRef.current += 1;
+				setIsLoading(false);
+				setDecisionResult({ queryIdentity, decision: null });
+			}
 			return true;
 		} catch (error) {
-			toast.error(error instanceof Error ? error.message : String(error));
-			await refresh();
+			notifyError(error instanceof Error ? error.message : String(error));
+			if (isMountedRef.current && latestQueryIdentityRef.current === queryIdentity) {
+				await refreshAfterExplicitMutation();
+			}
 			return false;
 		} finally {
-			setIsSubmitting(false);
+			if (isMountedRef.current) {
+				setIsSubmitting(false);
+			}
 		}
-	}, [decision, input.workspaceId, queryIdentity, refresh]);
+	}, [clearPassiveRecoveryTimer, decision, input.workspaceId, queryIdentity, refreshAfterExplicitMutation]);
 
 	return {
 		decision,

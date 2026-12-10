@@ -14,6 +14,7 @@ import {
 	readAutomaticAgentFailureContinuations,
 } from "../state/automatic-agent-failure-continuation-store";
 import { hasSessionOwnedBackgroundAgentExecutionRequiringRetention } from "../state/session-owned-background-agent-executions";
+import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
 import {
 	type AutomaticFailureContinuationAttemptResult,
 	claudeAutomaticFailureContinuationMayStartWrite,
@@ -163,11 +164,14 @@ import {
 import {
 	applySessionFacets,
 	canObserveCompletedAgentTurnForCurrentUnacceptedPromptSubmission,
+	deriveAgentResponseGenerationStopSignalConfidence,
 	deriveSessionFacetsFromLegacyState,
 	isAgentOutputQuiet as evaluateAgentOutputQuiet,
 	hasRestorationContinuationGuardOutlivedItsMaximumArmedDuration,
 	isAwaitingUserReviewTurn,
+	isNeverStartedPlaceholderWithoutRuntimeIdentity,
 	isParkedAwaitingDispatchedBackgroundWork,
+	isReclamationDeadlineStillCurrentForSession,
 	isRestorationContinuationGuardArmed,
 	isRestorationContinuationGuardDeclaredArmedIgnoringMaximumArmedDuration,
 	isSessionInActiveTurn,
@@ -185,6 +189,10 @@ import {
 } from "../core/task-peer-instance-ownership-transfer-execution-gate";
 import { parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId } from "../core/user-shell-terminal-session-task-id";
 import {
+	logAgentSessionRetentionInfo,
+	logAgentSessionRetentionWarning,
+} from "../diagnostics/agent-session-retention-logger";
+import {
 	recordTaskSessionAutoRestartDecision,
 	recordTaskSessionStartRequestFoldedIntoRunningSession,
 	type TaskSessionStartOrigin,
@@ -192,6 +200,13 @@ import {
 import { appendDiagnosticEventToRotatingJsonlJournal } from "../diagnostics/rotating-jsonl-diagnostic-event-journal";
 import { reportSuppressedFailure } from "../diagnostics/suppressed-failure-reporter";
 import { logTuiFreezeError, logTuiFreezeWarning } from "../diagnostics/tui-freeze-logger";
+import {
+	isProcessAlive,
+	trySnapshotDescendantPids,
+	trySnapshotShellToolCommandDescendantPids,
+} from "../server/agent-session-descendant-process-inspection";
+import { isAgentSessionRetentionDeadlineBearing } from "../server/agent-session-response-generation-stop-observer";
+import type { PersistedAgentSessionReclamationDeadlineRecord } from "../state/agent-session-reclamation-deadline-store";
 import {
 	beginManagedTaskPromptDelivery,
 	type ManagedTaskPromptDeliveryHandle,
@@ -227,7 +242,10 @@ import {
 import { readAntigravityStartupPromptEvidence } from "./antigravity-startup-prompt-evidence";
 import {
 	type AntigravityTerminalStatus,
+	hasActiveAntigravityNativeBackgroundWork,
+	isAntigravityActiveProcessEligibleForIdleStallAutoReview,
 	isAntigravityConversationId,
+	isAntigravityTerminalStateActiveExecution,
 	readAntigravityTerminalStatus,
 } from "./antigravity-terminal-status";
 import { hasAntigravityWorkspaceTrustPrompt } from "./antigravity-workspace-trust";
@@ -320,7 +338,10 @@ import {
 	type OutputReactionEngine,
 } from "./output-reactions";
 import { ensureNetworkInterruptionResumeInstructionsFile } from "./output-reactions/network-interruption-continuation-instructions";
-import { PtyAgentProcessConfirmedNotSpawnedError } from "./pty-agent-process-confirmed-not-spawned-error";
+import {
+	PreLaunchGateRejectedError,
+	PtyAgentProcessConfirmedNotSpawnedError,
+} from "./pty-agent-process-confirmed-not-spawned-error";
 import { type PtyExitEvent, PtySession } from "./pty-session";
 import { reduceSessionTransition, type SessionTransitionEvent } from "./session-state-machine";
 import type { StashTaskTerminalInputBoxIntoPromptLibraryRequest } from "./stash-task-terminal-input-box-into-prompt-library";
@@ -379,6 +400,7 @@ import {
 	buildTerminalSessionAdoptionRecord,
 	type ParsedTerminalSessionAdoptionRecord,
 	parseTerminalSessionAdoptionRecord,
+	readAntigravityNativeBackgroundWorkObservationFromCarriedFields,
 	readRecentlyAppliedHookEventDeliveryIdempotencyKeysFromCarriedFields,
 } from "./terminal-session-adoption-record-for-runtime-restart";
 import {
@@ -402,6 +424,10 @@ const MAX_WORKSPACE_TRUST_BUFFER_CHARS = 16_384;
 const TERMINAL_SESSION_ADOPTION_RECORD_PUBLICATION_DEBOUNCE_MS = 250;
 // EXPERIMENT_NODE: 接管后的 resize nudge 两步之间的间隔；TUI 需要看到一次真实的尺寸变化才会整屏重绘。
 const POST_ADOPTION_RESIZE_NUDGE_RESTORE_DELAY_MS = 150;
+// Antigravity 原生后台保活诊断节流窗口：首次推迟立即可观测，此后按 15 分钟节流记录，避免 60 秒 sweep 刷屏。
+const ANTIGRAVITY_BACKGROUND_RECLAMATION_DEFERRAL_LOG_INTERVAL_MS = 15 * 60_000;
+const ANTIGRAVITY_STALE_BACKGROUND_TASK_WARNING_MIN_WAIT_MS = 60 * 60_000;
+const ANTIGRAVITY_STALE_BACKGROUND_TASK_WARNING_MIN_QUIET_MS = 15 * 60_000;
 // 同一事件的两次送达之间最多隔着多少条别的已应用 hook：CLI 重试在秒级，spool 重放发生在 runtime 回来之后、
 // 期间 agent 被串行的同步 hook 卡住发不出几条新事件。
 const MAX_RECENTLY_APPLIED_HOOK_EVENT_DELIVERY_IDEMPOTENCY_KEYS = 32;
@@ -840,6 +866,13 @@ interface SessionEntry {
 	// stop / forceStop 都会在自己的空守卫处早退，于是「用户按了停止、机器照样把会话拉起来」。
 	// 每个取消点推进这个代际，在途的自动重启拿到闸门后复查代际不符即自行放弃。
 	autoRestartCancellationGeneration: number;
+	// Antigravity 复刻/播种会话若在首条延迟消息尚未写入 PTY 前即崩溃，暂存待续投正文供本次自动重启携带。
+	pendingAntigravitySeededStartupPromptForAutoRestart: {
+		conversationId: string;
+		purpose: "initialization" | "fork";
+		promptText: string;
+		startInPlanMode: boolean;
+	} | null;
 	// 盯梢：续跑因对话被 harness 后台会话占着、不能安全收回而被拒后，等它能安全收回时自动再续一次
 	// （见 harness-background-session-reclaim-watch-after-unsafe-resume-refusal.ts）。
 	harnessBackgroundSessionReclaimWatchState: HarnessBackgroundSessionReclaimWatchState<StartTaskSessionRequest>;
@@ -883,6 +916,7 @@ export interface StartTaskSessionRequest {
 	taskAgentSessionInitialization?: AgentAdapterLaunchInput["taskAgentSessionInitialization"];
 	taskConversationSessionContextForkSourceNativeSessionId?: string;
 	taskConversationSessionMainContextForkSourceCodexHomeDirectoryPath?: string;
+	antigravityCarryForwardUndispatchedSeededStartupPrompt?: AgentAdapterLaunchInput["antigravityCarryForwardUndispatchedSeededStartupPrompt"];
 	revalidateTaskConversationSessionMainContextForkSource?: () => Promise<void>;
 	revalidateExistingMainSessionHandoverTargetBeforeLaunch?: () => Promise<void>;
 	beforeAgentProcessLaunch?: (
@@ -1491,6 +1525,12 @@ export interface TerminalSessionManagerOptions {
 		kanbanTaskConversationSessionId: string,
 		readCurrentSessionSummary: () => RuntimeTaskSessionSummary | null,
 	) => Promise<void>;
+	// 当本轮 spawn 前刚落盘的预分配/播种原生身份在真正 spawn 前被并发 Stop 取消时，回滚盘上记录。
+	rollbackUnspawnedKanbanAssignedAgentNativeConversationSessionIdentityImmediately?: (
+		kanbanTaskConversationSessionId: string,
+		expectedAssignedNativeSessionId: string,
+		readCurrentSessionSummary: () => RuntimeTaskSessionSummary | null,
+	) => Promise<void>;
 	// 按 id 续跑 Claude 前，核对对话是不是正被 Claude Code 自己的后台会话守护进程占着（`/background` 之后），
 	// 空闲就 `claude stop` 收回，回合中就拒绝。由 workspace registry 注入 CLI 实现；缺省不核对（行为与修复前相同）。
 	claudeCodeBackgroundSessionDaemonClient?: ClaudeCodeBackgroundSessionDaemonClient;
@@ -1500,6 +1540,8 @@ export interface TerminalSessionManagerOptions {
 	// 跨实例认领的执行围栏（同步读，见 task-peer-instance-ownership-transfer-execution-gate.ts）。由 workspace registry
 	// 注入；缺省不围栏。进程启动闸与 PTY 写入漏斗都读它：围栏中的任务不启动进程、不接受新输入。
 	readTaskExecutionFence?: (workspaceTaskId: string) => TaskPeerInstanceOwnershipTransferExecutionBlock | null;
+	// 回收推迟诊断的可选后代进程只读探针（仅用于结构化日志与疑似陈旧后台计数告警，绝不驱动强杀）。
+	readDescendantPidsForRetentionDiagnostics?: (pid: number) => Promise<number[] | null>;
 }
 
 // 写进任务 PTY 的字节分三类，只有第三类受执行围栏约束：
@@ -1664,6 +1706,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 	private readonly claudeCodeUserInterruptionProbeListeners = new Set<(summary: RuntimeTaskSessionSummary) => void>();
 	private readonly claudeCodeUserInterruptionProbeTimersByTaskId = new Map<string, ReturnType<typeof setTimeout>[]>();
 	private readonly terminalProcessesWithStopRequested = new WeakSet<ActiveProcessState>();
+	private readonly antigravityBackgroundReclamationDeferralLastLoggedAtByActiveProcess = new WeakMap<
+		ActiveProcessState,
+		number
+	>();
 	private codexReviewMisclassificationPersistenceHandler: CodexReviewMisclassificationPersistenceHandler | null = null;
 	private readonly stallThresholdMs = readStallThresholdMs();
 	private stallScanInterval: NodeJS.Timeout | null = null;
@@ -5221,6 +5267,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				pendingAutoRestartBackoffTimer: null,
 				pendingAutoRestart: null,
 				autoRestartCancellationGeneration: 0,
+				pendingAntigravitySeededStartupPromptForAutoRestart: null,
 				harnessBackgroundSessionReclaimWatchState: createIdleHarnessBackgroundSessionReclaimWatchState(),
 				lastStallLoggedAt: null,
 			});
@@ -5428,6 +5475,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 											status.nativeSessionId === undefined
 												? previousStatus?.nativeSessionId
 												: status.nativeSessionId,
+										backgroundWork: status.backgroundWork ?? previousStatus?.backgroundWork ?? null,
 									};
 									antigravityCatchUp.sawConversation ||= typeof status.nativeSessionId === "string";
 									return true;
@@ -5555,6 +5603,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 									? "idle"
 									: "working"
 								: null),
+						antigravityNativeBackgroundWorkObservation:
+							readAntigravityNativeBackgroundWorkObservationFromCarriedFields(carriedFields),
 						antigravityStartupContext: carriedFields?.antigravityStartupContext && {
 							...carriedFields.antigravityStartupContext,
 						},
@@ -6246,17 +6296,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 	}
 
-	// 全新开局 / 建卡播种时，在 spawn 前把这条会话的原生身份定下来并落盘。返回值只在全新开局时有：
-	// 要交给 adapter 以 `--resume <新 id> <prompt>` 开局的 id。续跑（按 id 或 cwd-latest）不碰身份。
-	private async establishKanbanAssignedAgentNativeConversationSessionIdentityBeforeLaunch(
-		entry: SessionEntry,
-		request: StartTaskSessionRequest,
-	): Promise<string | undefined> {
+	// 全新开局 / 建卡播种时，先纯计算要预分配/沿用的原生会话身份，绝不在 `beforeAgentProcessLaunch`
+	// 门禁与取消检查通过前写入内存、广播前端或落盘 `sessions.json`；真正落盘推迟到紧贴 spawn 之前执行，
+	// 从根源避免门禁拒绝或并发 Stop 在未 spawn 时残留虚假既往对话记录。
+	private preparePendingKanbanAssignedAgentNativeConversationSessionIdentity(request: StartTaskSessionRequest): {
+		nativeSessionIdForFreshStart: string | undefined;
+		identityToEstablishBeforeSpawn: RuntimeAgentNativeConversationSessionIdentity;
+	} | null {
 		if (
 			!isAgentNativeConversationSessionIdAssignedByKanbanBeforeLaunch(request.agentId) ||
 			isPriorAgentConversationResumptionRequested(request)
 		) {
-			return undefined;
+			return null;
 		}
 		const seededChatId =
 			request.taskAgentSessionInitialization?.sourceAgentId === request.agentId
@@ -6265,10 +6316,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 每次全新开局（含崩溃后从原始 prompt 重跑的 auto-restart）都换新 id，与 Claude「新会话新 id」同义；
 		// 播种则沿用种子 id——源对话已被物化进本会话的执行工作目录。
 		const nativeSessionId = seededChatId ?? assignCursorAgentChatIdBeforeLaunch();
-		await this.establishAgentNativeConversationSessionIdentityAndPersistImmediately(
-			entry,
-			request,
-			buildKanbanEstablishedAgentNativeConversationSessionIdentity({
+		return {
+			nativeSessionIdForFreshStart: seededChatId === null ? nativeSessionId : undefined,
+			identityToEstablishBeforeSpawn: buildKanbanEstablishedAgentNativeConversationSessionIdentity({
 				agentId: request.agentId,
 				nativeSessionId,
 				observedAt: now(),
@@ -6277,8 +6327,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 						? "kanban_assigned_before_agent_launch"
 						: "task_agent_session_initialization_seed_materialized_into_working_directory",
 			}),
-		);
-		return seededChatId === null ? nativeSessionId : undefined;
+		};
 	}
 
 	private async establishAgentNativeConversationSessionIdentityAndPersistImmediately(
@@ -6666,6 +6715,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (doesTaskSessionStartOriginCountAsHumanInterventionClearingAutoRestartCircuitBreak(taskSessionStartOrigin)) {
 			this.clearAutoRestartCircuitBreakStateOnHumanInitiatedStart(entry);
 		}
+		const previousRestartRequest = entry.restartRequest;
 		entry.restartRequest = {
 			kind: "task",
 			request: {
@@ -6729,6 +6779,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			);
 		}
 
+		const stoppedPriorActiveProcess = Boolean(entry.active);
 		if (entry.active) {
 			stopWorkspaceTrustTimers(entry.active);
 			clearStartupReadinessTimer(entry.active);
@@ -6792,7 +6843,38 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const runtimeSessionIncarnationId = randomUUID();
 		const codexConversationStorageHomeDirectoryPath =
 			request.agentId === "codex" ? request.env?.CODEX_HOME : undefined;
-		let kanbanAssignedAgentNativeConversationSessionIdForFreshStart: string | undefined;
+		let pendingKanbanAssignedNativeIdentity: ReturnType<
+			TerminalSessionManager["preparePendingKanbanAssignedAgentNativeConversationSessionIdentity"]
+		> = null;
+		const committedKanbanAssignedNativeIdentityRef: {
+			current: {
+				previousAgentId: RuntimeAgentId | null;
+				previousNativeConversationSessionIdentity: RuntimeAgentNativeConversationSessionIdentity | null | undefined;
+				assignedNativeSessionId: string;
+			} | null;
+		} = { current: null };
+		const invokeBeforeAgentProcessLaunch = async (handedStartupPromptText: string) => {
+			if (!request.beforeAgentProcessLaunch) return;
+			try {
+				await request.beforeAgentProcessLaunch(
+					{
+						...cloneSummary(entry.summary),
+						agentId: request.agentId,
+						runtimeSessionIncarnationId,
+						workspacePath: request.cwd,
+					},
+					{ startupPromptTextAsHandedToAgent: handedStartupPromptText },
+				);
+			} catch (error) {
+				if (error instanceof PreLaunchGateRejectedError) {
+					throw error;
+				}
+				throw new PreLaunchGateRejectedError(error instanceof Error ? error.message : String(error), {
+					cause: error,
+				});
+			}
+			throwIfTaskSessionStartWasCancelled();
+		};
 		try {
 			await materializeTaskAgentSessionForExecutionWorkingDirectory({
 				initialization:
@@ -6804,9 +6886,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 				homeDirectoryPath: process.platform === "win32" ? request.env?.USERPROFILE : request.env?.HOME,
 			});
 			throwIfTaskSessionStartWasCancelled();
-			kanbanAssignedAgentNativeConversationSessionIdForFreshStart =
-				await this.establishKanbanAssignedAgentNativeConversationSessionIdentityBeforeLaunch(entry, request);
+			pendingKanbanAssignedNativeIdentity =
+				this.preparePendingKanbanAssignedAgentNativeConversationSessionIdentity(request);
 			throwIfTaskSessionStartWasCancelled();
+			if (
+				!isPriorAgentConversationResumptionRequested(request) &&
+				resumeAddressing.kind !== "addressed_by_observed_agent_native_session_id"
+			) {
+				await request.revalidateTaskConversationSessionMainContextForkSource?.();
+				throwIfTaskSessionStartWasCancelled();
+			}
 			launch = await prepareAgentLaunch({
 				priorTaskSessionSummary: entry.summary,
 				taskId: request.taskId,
@@ -6831,6 +6920,22 @@ export class TerminalSessionManager implements TerminalSessionService {
 				taskAgentSessionInitialization: request.taskAgentSessionInitialization,
 				taskConversationSessionContextForkSourceNativeSessionId:
 					request.taskConversationSessionContextForkSourceNativeSessionId,
+				isLaunchCancelled: isTaskSessionStartCancelled,
+				beforeAntigravityNativeForkSideEffect: async (handedStartupPromptText) => {
+					throwIfTaskSessionStartWasCancelled();
+					await request.revalidateExistingMainSessionHandoverTargetBeforeLaunch?.();
+					throwIfTaskSessionStartWasCancelled();
+					if (
+						!isPriorAgentConversationResumptionRequested(request) &&
+						resumeAddressing.kind !== "addressed_by_observed_agent_native_session_id"
+					) {
+						await request.revalidateTaskConversationSessionMainContextForkSource?.();
+						throwIfTaskSessionStartWasCancelled();
+					}
+					await invokeBeforeAgentProcessLaunch(handedStartupPromptText);
+				},
+				antigravityCarryForwardUndispatchedSeededStartupPrompt:
+					request.antigravityCarryForwardUndispatchedSeededStartupPrompt,
 				// 按-id 重启寻址。刻意**不**经 materializeTaskAgentSessionForExecutionWorkingDirectory：
 				// 那个函数是给「从别人的历史会话播种一张新卡」用的，源转录不存在时会 throw；而这里的转录
 				// 本来就在这个 cwd 里，让它把一次刷新变成硬失败没有任何道理。
@@ -6838,7 +6943,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 					resumeAddressing.kind === "addressed_by_observed_agent_native_session_id"
 						? resumeAddressing.taskAgentSessionInitialization
 						: undefined,
-				kanbanAssignedAgentNativeConversationSessionIdForFreshStart,
+				kanbanAssignedAgentNativeConversationSessionIdForFreshStart:
+					pendingKanbanAssignedNativeIdentity?.nativeSessionIdForFreshStart,
 				readOnlyQuestionSession:
 					taskConversationSessionMetadataForLaunch?.taskConversationSessionRole === "by_the_way",
 				forkLatestWorkingDirectorySession:
@@ -6867,9 +6973,21 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 		} catch (error) {
 			if (isTaskSessionStartCancelled()) {
+				entry.restartRequest = previousRestartRequest;
 				terminalStateMirror.dispose();
 				await launch?.cleanup?.();
 				return cloneSummary(entry.summary);
+			}
+			if (error instanceof PreLaunchGateRejectedError) {
+				await launch?.cleanup?.();
+				entry.restartRequest = previousRestartRequest;
+				this.installPreLaunchGateRejectionTerminalStateMirror({
+					entry,
+					terminalStateMirror,
+					rejectionMessage: error.message,
+					stoppedPriorActiveProcess,
+				});
+				throw error;
 			}
 			const prepareFailureMessage = error instanceof Error ? error.message : String(error);
 			this.installFailureExplainingTerminalStateMirrorAndMarkTaskSessionFailed(
@@ -6893,6 +7011,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			error: null,
 			session: null,
 		});
+		const scratchDirectoryPath = request.workspaceId
+			? await ensureTaskScratchDirectory({
+					workspaceId: request.workspaceId,
+					taskId: request.workspaceTaskId ?? request.taskId,
+				}).catch(() => null)
+			: null;
 		const taskContextEnv = {
 			...(process.env.KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH
 				? { KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH: process.env.KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH }
@@ -6905,6 +7029,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			KANBAN_TASK_CONVERSATION_SESSION_ID: request.taskId,
 			KANBAN_PROJECT_PATH: request.projectPath ?? request.cwd,
 			CLINE_KANBAN_PROJECT_PATH: request.projectPath ?? request.cwd,
+			...(scratchDirectoryPath ? { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } : {}),
 		};
 		const env = buildTerminalEnvironment({ forceColor: true }, request.env, launch.env, taskContextEnv);
 		env.KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID = runtimeSessionIncarnationId;
@@ -7064,20 +7189,29 @@ export class TerminalSessionManager implements TerminalSessionService {
 			throwIfTaskSessionStartWasCancelled();
 			const handedStartupPromptText =
 				launch.deferredStartupPromptText ?? launch.startupPromptTextAsHandedToAgent ?? request.prompt;
-			const beforeAgentProcessLaunch = request.beforeAgentProcessLaunch
-				? async () => {
-						await request.beforeAgentProcessLaunch?.(
-							{
-								...cloneSummary(entry.summary),
-								agentId: request.agentId,
-								runtimeSessionIncarnationId,
-								workspacePath: request.cwd,
-							},
-							{ startupPromptTextAsHandedToAgent: handedStartupPromptText },
-						);
-						throwIfTaskSessionStartWasCancelled();
-					}
-				: undefined;
+			const beforeAgentProcessLaunch =
+				request.beforeAgentProcessLaunch || pendingKanbanAssignedNativeIdentity
+					? async () => {
+							await invokeBeforeAgentProcessLaunch(handedStartupPromptText);
+							throwIfTaskSessionStartWasCancelled();
+							if (pendingKanbanAssignedNativeIdentity) {
+								// 仅在调用方门禁与取消检查均通过后、真正 spawn 之前写入内存、广播并落盘预分配/播种身份。
+								committedKanbanAssignedNativeIdentityRef.current = {
+									previousAgentId: entry.summary.agentId,
+									previousNativeConversationSessionIdentity:
+										entry.summary.agentNativeConversationSessionIdentity,
+									assignedNativeSessionId:
+										pendingKanbanAssignedNativeIdentity.identityToEstablishBeforeSpawn.nativeSessionId,
+								};
+								await this.establishAgentNativeConversationSessionIdentityAndPersistImmediately(
+									entry,
+									request,
+									pendingKanbanAssignedNativeIdentity.identityToEstablishBeforeSpawn,
+								);
+							}
+							throwIfTaskSessionStartWasCancelled();
+						}
+					: undefined;
 			if (!hostedTerminalPtyProcessSpawner) await beforeAgentProcessLaunch?.();
 			throwIfTaskSessionStartWasCancelled();
 			// host 模式下 spawn 是异步的：await 期间到达的输出与退出由上面的装载前缓存兜住（preActiveOutputChunks /
@@ -7128,6 +7262,63 @@ export class TerminalSessionManager implements TerminalSessionService {
 					// Best effort: cleanup failure is non-critical.
 				});
 			}
+			if (isTaskSessionStartCancelled()) {
+				if (managedArgumentStartupRegistration) {
+					this.managedArgumentStartupDeliveryByTaskId.delete(request.taskId);
+					settleManagedTaskPromptDeliveryWithoutBlocking(managedArgumentStartupRegistration.handle, {
+						status: "delivery_failed",
+						reason: "cancelled_before_delivery",
+					});
+				}
+				entry.restartRequest = previousRestartRequest;
+				if (committedKanbanAssignedNativeIdentityRef.current) {
+					const rollbackSnapshot = committedKanbanAssignedNativeIdentityRef.current;
+					const rolledBackSummary = updateSummary(entry, {
+						agentId: rollbackSnapshot.previousAgentId,
+						agentNativeConversationSessionIdentity: rollbackSnapshot.previousNativeConversationSessionIdentity,
+						...(armsRestorationContinuationGuard ? { restorationContinuationGuardState: "inactive" } : {}),
+					});
+					for (const listener of entry.listeners.values()) {
+						listener.onState?.(cloneSummary(rolledBackSummary));
+					}
+					this.emitSummary(rolledBackSummary);
+					await this.rollbackUnspawnedKanbanAssignedAgentNativeConversationSessionIdentityAfterPreSpawnCancellation(
+						request.taskId,
+						rollbackSnapshot.assignedNativeSessionId,
+					);
+				} else if (
+					armsRestorationContinuationGuard &&
+					entry.summary.restorationContinuationGuardState ===
+						"restoring_agent_conversation_without_starting_new_turn"
+				) {
+					const disarmedSummary = updateSummary(entry, {
+						restorationContinuationGuardState: "inactive",
+					});
+					this.emitSummary(disarmedSummary);
+				}
+				terminalStateMirror.dispose();
+				return cloneSummary(entry.summary);
+			}
+			// 调用方 `beforeAgentProcessLaunch` 门禁主动拦截且 100% 确认未 spawn：
+			// 不套用 `Failed to launch "<bin>":` 前缀，不将未起过的会话标成 failed/error，
+			// 还原未获准的 restartRequest，仍装载非空镜像防止前端空镜像自动续跑环。
+			if (error instanceof PreLaunchGateRejectedError) {
+				if (managedArgumentStartupRegistration) {
+					this.managedArgumentStartupDeliveryByTaskId.delete(request.taskId);
+					settleManagedTaskPromptDeliveryWithoutBlocking(managedArgumentStartupRegistration.handle, {
+						status: "delivery_failed",
+						reason: "cancelled_before_delivery",
+					});
+				}
+				entry.restartRequest = previousRestartRequest;
+				this.installPreLaunchGateRejectionTerminalStateMirror({
+					entry,
+					terminalStateMirror,
+					rejectionMessage: error.message,
+					stoppedPriorActiveProcess,
+				});
+				throw error;
+			}
 			// 把失败原因写进这份新镜像并**装载**它，而不是 dispose 掉。
 			//
 			// 此前这里 dispose 掉新镜像、又不回填 entry.terminalStateMirror（它在换代块里已被置空），
@@ -7143,10 +7334,6 @@ export class TerminalSessionManager implements TerminalSessionService {
 					status: "delivery_failed",
 					reason: "no_active_terminal_session",
 				});
-			}
-			if (isTaskSessionStartCancelled()) {
-				terminalStateMirror.dispose();
-				return cloneSummary(entry.summary);
 			}
 			this.installFailureExplainingTerminalStateMirrorAndMarkTaskSessionFailed(
 				entry,
@@ -7253,6 +7440,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			terminalSessionIncarnationToken: randomUUID(),
 			terminalSessionIncarnationSpawnedAtEpochMs: session.hostedTerminalPtySessionSpawnedAtEpochMs ?? now(),
 			antigravityLastTerminalState: request.agentId === "antigravity" ? null : undefined,
+			antigravityNativeBackgroundWorkObservation: request.agentId === "antigravity" ? null : undefined,
 			antigravityStartupContext:
 				request.agentId === "antigravity"
 					? {
@@ -7263,15 +7451,24 @@ export class TerminalSessionManager implements TerminalSessionService {
 								launch.startupPromptTextAsHandedToAgent || launch.deferredStartupPromptText,
 							),
 							...(launch.antigravitySeededConversationId
-								? { seededConversationId: launch.antigravitySeededConversationId }
+								? {
+										seededConversationId: launch.antigravitySeededConversationId,
+										...(launch.antigravitySeededConversationPurpose
+											? { seededConversationPurpose: launch.antigravitySeededConversationPurpose }
+											: {}),
+										seededStartInPlanMode: Boolean(
+											request.startInPlanMode ||
+												request.antigravityCarryForwardUndispatchedSeededStartupPrompt?.startInPlanMode,
+										),
+									}
 								: {}),
 						}
 					: undefined,
 			kanbanAssignedCursorAgentChatFirstPromptPersistenceWatch:
-				kanbanAssignedAgentNativeConversationSessionIdForFreshStart === undefined
+				pendingKanbanAssignedNativeIdentity?.nativeSessionIdForFreshStart === undefined
 					? null
 					: {
-							nativeSessionId: kanbanAssignedAgentNativeConversationSessionIdForFreshStart,
+							nativeSessionId: pendingKanbanAssignedNativeIdentity.nativeSessionIdForFreshStart,
 							workingDirectoryPath: request.cwd,
 							environmentOverrides: pickCursorAgentChatStoreEnvironmentOverrides(request.env),
 							watchStartedAtEpochMs: now(),
@@ -7308,6 +7505,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// shouldAutoRestart 之前。闩残留为 true ⇒ 刷新后新会话的第一次崩溃被静默吞掉一次自愈。
 		// 闩的语义是「这一次退出别自动重启」，它属于上一条命，装载新代时理应归零。
 		entry.suppressAutoRestartOnExit = false;
+		entry.pendingAntigravitySeededStartupPromptForAutoRestart = null;
 		hasInstalledActiveForThisSpawn = true;
 		this.setTerminalStateMirror(entry, terminalStateMirror);
 		entry.lastStallLoggedAt = null;
@@ -7389,6 +7587,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 			(request.agentId === "antigravity" && !launch.resumesPriorAgentConversation) ||
 			(request.agentId === "codex" &&
 				hasExplicitCodexRemoteConnectionForRestart(request.additionalAgentStartupArgumentsForThisRestart ?? []));
+		const stampedAntigravityForkedIdentity =
+			request.agentId === "antigravity" && launch.antigravityForkedChildConversationId
+				? {
+						sourceAgentId: "antigravity" as const,
+						nativeSessionId: launch.antigravityForkedChildConversationId,
+						transcriptPath: buildAntigravityNativeTranscriptPath(
+							active.antigravityStartupContext?.homeDirectory ?? getAntigravityUserHomeDirectoryPath(),
+							launch.antigravityForkedChildConversationId,
+						),
+						observedAt: startedAt,
+					}
+				: null;
 		updateSummary(entry, {
 			...buildTerminalFacetPatch(entry.summary, startsWithoutSendingNewPrompt ? "awaiting_review" : "running", {
 				reviewReason: startsWithoutSendingNewPrompt ? startWithoutPromptReviewReason : null,
@@ -7410,6 +7620,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 						taskConversationSessionMetadataForLaunch &&
 						taskConversationSessionMetadataForLaunch.taskConversationSessionRole !== "main")) &&
 				canAgentResumeByRecordedNativeConversationSessionId(request.agentId) &&
+				!stampedAntigravityForkedIdentity &&
 				(!entry.summary.agentNativeConversationSessionIdentity || clearsRecordedNativeConversationIdentityForLaunch)
 					? {
 							runtimeSessionIncarnationId,
@@ -7437,7 +7648,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 			agentId: request.agentId,
 			workspacePath: request.cwd,
 			pid: session.pid,
-			...(clearsRecordedNativeConversationIdentityForLaunch ? { agentNativeConversationSessionIdentity: null } : {}),
+			...(stampedAntigravityForkedIdentity
+				? { agentNativeConversationSessionIdentity: stampedAntigravityForkedIdentity }
+				: clearsRecordedNativeConversationIdentityForLaunch
+					? { agentNativeConversationSessionIdentity: null }
+					: {}),
 			startedAt,
 			// 新活体从「没有需要提示的情况」开始；看门狗 / 退出核对会按本代的事实重新写。
 			agentNativeConversationPersistenceObservation: null,
@@ -7791,10 +8006,52 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const previousIdentity = before.agentNativeConversationSessionIdentity;
 		const previousNativeSessionId = previousIdentity?.nativeSessionId ?? null;
 		const wasReadyForTaskChatInput = this.isAntigravityActiveProcessReadyForInteractiveInput(active);
-		if (status.terminalState !== active.antigravityLastTerminalState) {
+		const wasUserTurnBeforeStatus = resolveSessionFacets(before).turnOwner === "user";
+		const terminalStateChanged = status.terminalState !== active.antigravityLastTerminalState;
+		if (terminalStateChanged) {
 			active.antigravityLastTerminalState = status.terminalState;
 			this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
 		}
+		let backgroundWorkClearedAtMs: number | null = null;
+		if (status.backgroundWork !== null) {
+			const previousObservation = active.antigravityNativeBackgroundWorkObservation ?? null;
+			const observedAtMs = now();
+			const countsChanged =
+				previousObservation === null ||
+				previousObservation.runningTaskCount !== status.backgroundWork.runningTaskCount ||
+				previousObservation.runningSubagentCount !== status.backgroundWork.runningSubagentCount ||
+				previousObservation.pendingInputCount !== status.backgroundWork.pendingInputCount;
+			const isActiveNow = hasActiveAntigravityNativeBackgroundWork(status.backgroundWork);
+			const wasActiveBefore = hasActiveAntigravityNativeBackgroundWork(previousObservation);
+			if (wasActiveBefore && !isActiveNow) {
+				backgroundWorkClearedAtMs = observedAtMs;
+			}
+			active.antigravityNativeBackgroundWorkObservation = {
+				...status.backgroundWork,
+				observedAtMs,
+				lastChangedAtMs:
+					countsChanged || terminalStateChanged
+						? observedAtMs
+						: (previousObservation?.lastChangedAtMs ?? previousObservation?.observedAtMs ?? observedAtMs),
+				activeSinceMs: isActiveNow
+					? wasActiveBefore && previousObservation?.activeSinceMs != null
+						? previousObservation.activeSinceMs
+						: observedAtMs
+					: null,
+			};
+			if (countsChanged) {
+				this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
+			}
+		}
+		const startup = active.antigravityStartupContext;
+		const emptyComposerReady =
+			status.nativeSessionId === null &&
+			status.event?.type === "agent.terminal-status-user-turn" &&
+			status.event.reviewReason === "hook";
+		const seededConversationId = startup?.seededConversationId ?? null;
+		const isFailedSeededConversationOpen = Boolean(
+			seededConversationId && emptyComposerReady && !active.antigravityNativeConversationObserved,
+		);
 		if (status.nativeSessionId) {
 			if (!active.antigravityNativeConversationObserved) {
 				active.antigravityNativeConversationObserved = true;
@@ -7831,29 +8088,33 @@ export class TerminalSessionManager implements TerminalSessionService {
 					buildTerminalNativeConversationIdentityForAsynchronousWriteValidation(entry.summary);
 				pendingReceipt.attachedToFirstObservedAntigravityConversation = true;
 			}
-		} else if (status.nativeSessionId === null && previousIdentity?.sourceAgentId === "antigravity") {
+		} else if (
+			status.nativeSessionId === null &&
+			previousIdentity?.sourceAgentId === "antigravity" &&
+			!(isFailedSeededConversationOpen && startup?.seededConversationPurpose === "fork")
+		) {
 			// /new and a failed native resume can both return to an empty composer.
+			// 复刻子会话刚落盘但本次 PTY 首次打开失败回落空输入框时，保留已落盘的子 ID，以便后续按原子 ID 重试续接。
 			updateSummary(entry, { agentNativeConversationSessionIdentity: null });
 		}
-		const startup = active.antigravityStartupContext;
-		const emptyComposerReady =
-			status.nativeSessionId === null &&
-			status.event?.type === "agent.terminal-status-user-turn" &&
-			status.event.reviewReason === "hook";
-		const seededConversationId = startup?.seededConversationId ?? null;
 		// 带历史种子起步时绝不把回落到空输入框的 idle - 视为就绪，防止把新任务正文发进空白会话。
 		const seededComposerReady = Boolean(
-			seededConversationId && status.nativeSessionId === seededConversationId && status.terminalState === "idle",
+			seededConversationId &&
+				status.nativeSessionId === seededConversationId &&
+				status.terminalState === "idle" &&
+				!hasActiveAntigravityNativeBackgroundWork(status.backgroundWork),
 		);
 		if (startup && status.event) {
-			if (seededConversationId && emptyComposerReady && !active.antigravityNativeConversationObserved) {
+			if (isFailedSeededConversationOpen) {
 				active.deferredStartupPromptText = null;
 				startup.awaitingInitialConversation = false;
 				startup.composerReady = false;
 				this.scheduleTerminalSessionAdoptionRecordPublication(before.taskId);
 				updateSummary(entry, {
 					warningMessage:
-						"无法打开选定的 Antigravity 历史会话，已停止自动投递新任务提示词以避免在空白对话中运行。",
+						startup.seededConversationPurpose === "fork"
+							? "无法打开复刻后的 Antigravity 子会话，已停止自动投递新会话提示词以避免在空白对话中运行。"
+							: "无法打开选定的 Antigravity 历史会话，已停止自动投递新任务提示词以避免在空白对话中运行。",
 				});
 			} else {
 				const composerReady = seededConversationId
@@ -7879,6 +8140,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 				status.event.reviewReason === "attention"
 					? active.deferredStartupPromptText
 					: null;
+			const suppressManualReviewBounceFromPassiveIdleBackgroundWork =
+				status.terminalState === "idle" &&
+				status.event.type === "hook.to_in_progress" &&
+				hasActiveAntigravityNativeBackgroundWork(status.backgroundWork) &&
+				entry.summary.reviewReason === "manual_review";
 			if (
 				startup?.composerReady &&
 				startup.awaitingInitialConversation &&
@@ -7886,12 +8152,31 @@ export class TerminalSessionManager implements TerminalSessionService {
 			) {
 				// A fresh empty composer (or newly opened seeded session) is a launch signal while the initial prompt is on its way.
 				this.applySessionEvent(entry, { type: "hook.to_in_progress" });
-			} else {
+			} else if (!suppressManualReviewBounceFromPassiveIdleBackgroundWork) {
 				this.applySessionEvent(entry, status.event, undefined, fromCatchUp);
 			}
 			if (startupPromptWaitingForAuthentication !== null)
 				active.deferredStartupPromptText = startupPromptWaitingForAuthentication;
 			this.scheduleAntigravityDeferredStartupPrompt(entry, active);
+		}
+		// 若会话在 permission / reviewing / error / manual_review 等用户回合中携带原生后台任务等待，
+		// 当后台任务归零后仍停留在用户回合，重新锚定本代进程待命起点，保证从后台全部完成后才起算完整 1 小时宽限
+		// （不修改 lastEffectiveAgentConversationActivityObservation 与 lastAgentConversationUserHandoffObservation）。
+		if (
+			backgroundWorkClearedAtMs !== null &&
+			wasUserTurnBeforeStatus &&
+			resolveSessionFacets(entry.summary).turnOwner === "user" &&
+			!isParkedAwaitingDispatchedBackgroundWork(entry.summary)
+		) {
+			updateSummary(entry, {
+				currentAgentProcessUserTurnIdleRetentionStarted: {
+					stoppedAt: backgroundWorkClearedAtMs,
+					signalConfidence:
+						entry.summary.currentAgentProcessUserTurnIdleRetentionStarted?.signalConfidence ??
+						deriveAgentResponseGenerationStopSignalConfidence(entry.summary),
+					turnSequence: entry.summary.agentResponseGenerationTurnSequence ?? 0,
+				},
+			});
 		}
 		const isReadyForTaskChatInput = this.isAntigravityActiveProcessReadyForInteractiveInput(active);
 		if (!fromCatchUp && !wasReadyForTaskChatInput && isReadyForTaskChatInput && active.taskChatInputDeliveryTimer) {
@@ -8092,13 +8377,40 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 本代活了多久——熔断器判「健康启动 vs 秒退」的唯一依据，必须在 currentActive 被置空之前算出来。
 		const previousIncarnationLifetimeMs = now() - currentActive.terminalSessionIncarnationSpawnedAtEpochMs;
 		const isEligibleForAutoRestart = this.isTaskSessionEligibleForAutoRestart(currentEntry);
+		const undispatchedAntigravitySeededStartup =
+			summary.agentId === "antigravity" &&
+			currentActive.antigravityStartupContext?.seededConversationId &&
+			currentActive.antigravityStartupContext.seededStartupPromptDispatched !== true &&
+			currentActive.deferredStartupPromptText !== null &&
+			!currentActive.session.wasInterrupted()
+				? {
+						conversationId: currentActive.antigravityStartupContext.seededConversationId,
+						purpose: currentActive.antigravityStartupContext.seededConversationPurpose ?? "initialization",
+						promptText: currentActive.deferredStartupPromptText,
+						startInPlanMode: Boolean(
+							currentActive.antigravityStartupContext.seededStartInPlanMode ??
+								(currentEntry.restartRequest?.kind === "task"
+									? currentEntry.restartRequest.request.startInPlanMode
+									: false),
+						),
+					}
+				: null;
+		currentEntry.pendingAntigravitySeededStartupPromptForAutoRestart = isEligibleForAutoRestart
+			? undispatchedAntigravitySeededStartup
+			: null;
+		const summaryAtExit =
+			undispatchedAntigravitySeededStartup && !isEligibleForAutoRestart
+				? updateSummary(currentEntry, {
+						warningMessage: "Antigravity 会话在就绪前退出，首条消息尚未投递；请重启会话后继续发送。",
+					})
+				: summary;
 
 		for (const taskListener of currentEntry.listeners.values()) {
-			taskListener.onState?.(cloneSummary(summary));
+			taskListener.onState?.(cloneSummary(summaryAtExit));
 			taskListener.onExit?.(event.exitCode);
 		}
 		currentEntry.active = null;
-		this.emitSummary(summary);
+		this.emitSummary(summaryAtExit);
 		// 进程退出即结束任何「连接重试」状态，避免顶栏 / 看板把已死的 session 仍标为重连中。
 		this.applyConnectionRetryState(taskId, null);
 		// 对称清 park：parked 主 agent 的 PTY 若真的退出（崩溃 / 用户 kill），清掉残留 sidecar，避免一个已死
@@ -8614,6 +8926,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.active.inputBoxOccupancyTracker,
 			data,
 			entry.active.lastUserInputAt,
+			entry.summary.agentId === "antigravity" ? { additionalSubmissionEscapeSequences: ["\u001bm"] } : undefined,
 		);
 		if (editorBridge && inputObservation.externalEditorShortcutObserved)
 			reserveCodexDraftEditorInvocation(editorBridge, { origin: "manual", invocationId: randomUUID() });
@@ -9735,6 +10048,25 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return { summaryBeforeRead, observation };
 	}
 
+	async inspectNativeExecutionBeforeReviewSessionReclamation(
+		taskId: string,
+	): Promise<"allow_reclamation" | "defer_reclamation"> {
+		const workspaceId = this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId;
+		if (workspaceId && (await hasSessionOwnedBackgroundAgentExecutionRequiringRetention({ workspaceId, taskId }))) {
+			return "defer_reclamation";
+		}
+		const entry = this.entries.get(taskId);
+		if (!entry?.active) return "allow_reclamation";
+		switch (entry.summary.agentId) {
+			case "codex":
+				return await this.inspectCodexNativeTurnForActiveEntry(taskId, entry);
+			case "antigravity":
+				return await this.inspectAntigravityNativeExecutionForActiveEntry(taskId, entry);
+			default:
+				return "allow_reclamation";
+		}
+	}
+
 	async inspectCodexNativeTurnBeforeReviewSessionReclamation(
 		taskId: string,
 	): Promise<"allow_reclamation" | "defer_reclamation"> {
@@ -9743,7 +10075,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return "defer_reclamation";
 		}
 		const entry = this.entries.get(taskId);
-		if (!entry?.active || !isCodexReviewMisclassificationNativeReconciliationCandidate(entry.summary))
+		if (!entry?.active) return "allow_reclamation";
+		return await this.inspectCodexNativeTurnForActiveEntry(taskId, entry);
+	}
+
+	private async inspectCodexNativeTurnForActiveEntry(
+		taskId: string,
+		entry: SessionEntry,
+	): Promise<"allow_reclamation" | "defer_reclamation"> {
+		if (!entry.active || !isCodexReviewMisclassificationNativeReconciliationCandidate(entry.summary))
 			return "allow_reclamation";
 		const result = await this.readCurrentCodexNativeTurnExecution(entry);
 		if (!result) return "defer_reclamation";
@@ -9760,6 +10100,166 @@ export class TerminalSessionManager implements TerminalSessionService {
 				);
 			}
 			return "defer_reclamation";
+		}
+		return "allow_reclamation";
+	}
+
+	isSessionStillEligibleForScheduledReclamationSynchronously(
+		record: Pick<
+			PersistedAgentSessionReclamationDeadlineRecord,
+			| "taskId"
+			| "runtimeSessionIncarnationId"
+			| "agentResponseGenerationTurnSequence"
+			| "retentionAnchorKind"
+			| "retentionAnchorAt"
+		>,
+	): boolean {
+		const entry = this.entries.get(record.taskId);
+		if (!entry) return true;
+		if (!isReclamationDeadlineStillCurrentForSession(record, entry.summary)) return false;
+		if (!isAgentSessionRetentionDeadlineBearing(entry.summary)) return false;
+		const active = entry.active;
+		if (!active) return true;
+		if (entry.summary.agentId === "antigravity") {
+			if (
+				isAntigravityTerminalStateActiveExecution(active.antigravityLastTerminalState) ||
+				hasActiveAntigravityNativeBackgroundWork(active.antigravityNativeBackgroundWorkObservation)
+			) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private async readLiveDescendantPidsForAntigravityRetentionDiagnostics(
+		entry: SessionEntry,
+		active: ActiveProcessState,
+		scope: "all_descendants" | "shell_tool_commands_only" = "all_descendants",
+	): Promise<number[] | null> {
+		const pid = entry.summary.pid ?? active.session.pid;
+		if (typeof pid !== "number" || pid <= 0) return null;
+		try {
+			const readDescendants =
+				this.terminalSessionManagerOptions.readDescendantPidsForRetentionDiagnostics ??
+				(async (rootPid: number) =>
+					isProcessAlive(rootPid)
+						? scope === "shell_tool_commands_only"
+							? await trySnapshotShellToolCommandDescendantPids(rootPid)
+							: await trySnapshotDescendantPids(rootPid)
+						: null);
+			return await readDescendants(pid);
+		} catch {
+			return null;
+		}
+	}
+
+	private async maybeEmitAntigravityBackgroundWorkRetentionDiagnostic(
+		taskId: string,
+		entry: SessionEntry,
+		options: {
+			reason: "reclamation_deferred" | "background_wait_health_check" | "legacy_title_protocol_live_descendants";
+			precomputedLiveDescendantProcessCount?: number | null;
+		},
+	): Promise<void> {
+		const active = entry.active;
+		if (!active) return;
+		const nowMs = now();
+		const lastLoggedAt = this.antigravityBackgroundReclamationDeferralLastLoggedAtByActiveProcess.get(active);
+		if (
+			lastLoggedAt !== undefined &&
+			nowMs - lastLoggedAt < ANTIGRAVITY_BACKGROUND_RECLAMATION_DEFERRAL_LOG_INTERVAL_MS
+		) {
+			return;
+		}
+		const terminalState = active.antigravityLastTerminalState ?? null;
+		const backgroundWork = active.antigravityNativeBackgroundWorkObservation ?? null;
+		const isActiveExecutionState = isAntigravityTerminalStateActiveExecution(terminalState);
+		const backgroundWaitElapsedMs =
+			backgroundWork?.activeSinceMs != null ? Math.max(0, nowMs - backgroundWork.activeSinceMs) : null;
+		const lastChangedAtMs = backgroundWork?.lastChangedAtMs ?? backgroundWork?.observedAtMs ?? null;
+		const observationQuietMs = lastChangedAtMs != null ? Math.max(0, nowMs - lastChangedAtMs) : null;
+		// 正常处于 agent 回合健康检查时，仅在达到可疑陈旧窗口后再采集进程树并告警，避免无谓的周期 ps 开销。
+		if (
+			options.reason === "background_wait_health_check" &&
+			(isActiveExecutionState ||
+				backgroundWork === null ||
+				backgroundWork.runningTaskCount <= 0 ||
+				backgroundWork.runningSubagentCount > 0 ||
+				backgroundWork.pendingInputCount > 0 ||
+				backgroundWaitElapsedMs === null ||
+				backgroundWaitElapsedMs < ANTIGRAVITY_STALE_BACKGROUND_TASK_WARNING_MIN_WAIT_MS ||
+				observationQuietMs === null ||
+				observationQuietMs < ANTIGRAVITY_STALE_BACKGROUND_TASK_WARNING_MIN_QUIET_MS)
+		) {
+			return;
+		}
+		this.antigravityBackgroundReclamationDeferralLastLoggedAtByActiveProcess.set(active, nowMs);
+		const liveDescendantProcessCount =
+			options.precomputedLiveDescendantProcessCount !== undefined
+				? options.precomputedLiveDescendantProcessCount
+				: ((await this.readLiveDescendantPidsForAntigravityRetentionDiagnostics(entry, active))?.length ?? null);
+		const suspectedStaleBackgroundTaskCount =
+			!isActiveExecutionState &&
+			backgroundWork !== null &&
+			backgroundWork.runningTaskCount > 0 &&
+			backgroundWork.runningSubagentCount === 0 &&
+			backgroundWork.pendingInputCount === 0 &&
+			liveDescendantProcessCount === 0 &&
+			backgroundWaitElapsedMs !== null &&
+			backgroundWaitElapsedMs >= ANTIGRAVITY_STALE_BACKGROUND_TASK_WARNING_MIN_WAIT_MS &&
+			observationQuietMs !== null &&
+			observationQuietMs >= ANTIGRAVITY_STALE_BACKGROUND_TASK_WARNING_MIN_QUIET_MS;
+		if (options.reason === "background_wait_health_check" && !suspectedStaleBackgroundTaskCount) {
+			return;
+		}
+		const workspaceId = this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId ?? "(none)";
+		const diagnosticLine =
+			`antigravity-native-execution-deferred workspaceId=${workspaceId} taskId=${taskId} reason=${options.reason} ` +
+			`terminalState=${terminalState ?? "(none)"} runningTaskCount=${backgroundWork?.runningTaskCount ?? 0} ` +
+			`runningSubagentCount=${backgroundWork?.runningSubagentCount ?? 0} ` +
+			`pendingInputCount=${backgroundWork?.pendingInputCount ?? 0} ` +
+			`backgroundWaitElapsedMs=${backgroundWaitElapsedMs ?? "none"} ` +
+			`liveDescendantProcessCount=${liveDescendantProcessCount ?? "unknown"}` +
+			(suspectedStaleBackgroundTaskCount ? " suspected_stale_background_task_count=true" : "");
+		if (suspectedStaleBackgroundTaskCount) {
+			logAgentSessionRetentionWarning(diagnosticLine);
+		} else {
+			logAgentSessionRetentionInfo(diagnosticLine);
+		}
+	}
+
+	private async inspectAntigravityNativeExecutionForActiveEntry(
+		taskId: string,
+		entry: SessionEntry,
+	): Promise<"allow_reclamation" | "defer_reclamation"> {
+		const active = entry.active;
+		if (!active) return "allow_reclamation";
+		const terminalState = active.antigravityLastTerminalState ?? null;
+		const backgroundWork = active.antigravityNativeBackgroundWorkObservation ?? null;
+		const isActiveExecutionState = isAntigravityTerminalStateActiveExecution(terminalState);
+		const hasActiveBackgroundWork = hasActiveAntigravityNativeBackgroundWork(backgroundWork);
+		if (isActiveExecutionState || hasActiveBackgroundWork) {
+			await this.maybeEmitAntigravityBackgroundWorkRetentionDiagnostic(taskId, entry, {
+				reason: "reclamation_deferred",
+			});
+			return "defer_reclamation";
+		}
+		// 热重启接管升级前启动的旧版 4 段标题 Antigravity 进程（backgroundWork === null）：
+		// 无法通过标题获取 task_count，改用只读 shell 工具命令后代探针兜底——仅识别独立 pgid 的 shell 工具命令
+		// （排除同 pgid 的常驻 MCP server 与 harness helper），避免既误杀存量 run_command 又卡死含 MCP 的空闲会话。
+		if (backgroundWork === null) {
+			const shellToolDescendants = await this.readLiveDescendantPidsForAntigravityRetentionDiagnostics(
+				entry,
+				active,
+				"shell_tool_commands_only",
+			);
+			if (shellToolDescendants !== null && shellToolDescendants.length > 0) {
+				await this.maybeEmitAntigravityBackgroundWorkRetentionDiagnostic(taskId, entry, {
+					reason: "legacy_title_protocol_live_descendants",
+					precomputedLiveDescendantProcessCount: shellToolDescendants.length,
+				});
+				return "defer_reclamation";
+			}
 		}
 		return "allow_reclamation";
 	}
@@ -11282,6 +11782,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 	): RuntimeTaskSessionSummary | null {
 		const entry = this.entries.get(taskId);
 		if (!entry) return null;
+		// 绝不把归属元数据单独贴到未水合的 `ensureEntry` 空白壳上：那会造出无 agentId/原生身份却带归属的半残壳，
+		// 进而遮蔽磁盘真实记录或导致改名落盘被占位守卫丢弃。调用方应先 hydrate 完整记录或直接更新磁盘记录。
+		if (entry.active === null && isNeverStartedPlaceholderWithoutRuntimeIdentity(entry.summary)) return null;
 		if (JSON.stringify(entry.summary.taskConversationSessionMetadata) === JSON.stringify(metadata))
 			return cloneSummary(entry.summary);
 		// 名称回填不改变恢复身份，不能取消正在等待原生身份的启动。
@@ -11870,7 +12373,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			let orphanReclamationEligibleAt = input.readHostedSessionOrphanReclamationEligibleAtEpochMs(entry.summary);
 			if (orphanReclamationEligibleAt !== null) {
 				try {
-					const eligibility = await this.inspectCodexNativeTurnBeforeReviewSessionReclamation(taskId);
+					const eligibility = await this.inspectNativeExecutionBeforeReviewSessionReclamation(taskId);
 					// 原生补证可能纠正误判、换代或推进回合；必须重新核对同一条 live 账本。
 					orphanReclamationEligibleAt =
 						eligibility === "allow_reclamation"
@@ -12084,6 +12587,18 @@ export class TerminalSessionManager implements TerminalSessionService {
 				// Skip raw shell sessions; the stall probe is scoped to agent TUIs.
 				continue;
 			}
+			// Antigravity 正在等待原生后台任务/子代理时跳过 [tui-freeze] stall-detected 误报，
+			// 同时复用卡顿扫描周期执行节流的疑似陈旧后台计数健康检查（主路径 idle + bg>0 不会进回收扫描器）。
+			if (
+				entry.summary.agentId === "antigravity" &&
+				hasActiveAntigravityNativeBackgroundWork(entry.active.antigravityNativeBackgroundWorkObservation)
+			) {
+				await this.maybeEmitAntigravityBackgroundWorkRetentionDiagnostic(taskId, entry, {
+					reason: "background_wait_health_check",
+				});
+				entry.lastStallLoggedAt = null;
+				continue;
+			}
 			// idle-live 自愈：完工却不退出、turnOwner 卡在 agent 的会话，距最近实质产出超阈值 + 确停在交互提示符 →
 			// 主动 transitionToReview 翻入 user 回合（现有客户端 effect 随即把卡物理搬进 Review）。必须先于下方
 			// lastOutputAt 基线的 log 逻辑——光标重绘让 lastOutputAt 恒新鲜，log 分支会在 elapsed<阈值处提前 continue，
@@ -12144,6 +12659,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (result.observation.nativeTurnStatus === "failed" || result.observation.threadStatus === "systemError")
 				return false;
 		}
+		if (entry.summary.agentId === "antigravity") {
+			// Antigravity 在 working / tool_use 或等待原生后台任务/子代理期间输入框仍允许排队输入；
+			// 只有明确处于 idle 且无在途后台工作时才允许 idle_stall 兜底。
+			if (
+				!entry.active ||
+				!isAntigravityActiveProcessEligibleForIdleStallAutoReview({
+					terminalState: entry.active.antigravityLastTerminalState,
+					backgroundWork: entry.active.antigravityNativeBackgroundWorkObservation,
+				})
+			) {
+				return false;
+			}
+		}
 		let readiness: TaskChatInputDeliveryReadiness;
 		try {
 			readiness = await this.resolveInteractivePromptReadiness(entry);
@@ -12161,6 +12689,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 			current !== entry ||
 			!current.active ||
 			resolveSessionFacets(current.summary).turnOwner !== "agent" ||
+			(current.summary.agentId === "antigravity" &&
+				!isAntigravityActiveProcessEligibleForIdleStallAutoReview({
+					terminalState: current.active.antigravityLastTerminalState,
+					backgroundWork: current.active.antigravityNativeBackgroundWorkObservation,
+				})) ||
 			buildCodexNativeAgentTurnExecutionSemanticGuard(current.summary) !==
 				buildCodexNativeAgentTurnExecutionSemanticGuard(summaryBeforeRead) ||
 			(resolveLastEffectiveAgentConversationActivityObservation(current.summary)?.observedAtMs ??
@@ -12226,6 +12759,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			pendingAutoRestartBackoffTimer: null,
 			pendingAutoRestart: null,
 			autoRestartCancellationGeneration: 0,
+			pendingAntigravitySeededStartupPromptForAutoRestart: null,
 			harnessBackgroundSessionReclaimWatchState: createIdleHarnessBackgroundSessionReclaimWatchState(),
 			lastStallLoggedAt: null,
 		};
@@ -12277,6 +12811,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 	// 在拿到闸门后自行放弃。后者不能靠计时器解决——首次退避是 0ms，那一次压根没有计时器。
 	private cancelPendingAutoRestart(entry: SessionEntry): void {
 		entry.autoRestartCancellationGeneration += 1;
+		entry.pendingAntigravitySeededStartupPromptForAutoRestart = null;
 		if (entry.pendingAutoRestartBackoffTimer === null) {
 			return;
 		}
@@ -12327,6 +12862,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		});
 
 		if (decision.kind === "circuit_broken") {
+			entry.pendingAntigravitySeededStartupPromptForAutoRestart = null;
 			logTuiFreezeError(
 				`[tui-freeze] auto-restart-circuit-broken taskId=${entry.summary.taskId} agentId=${entry.summary.agentId ?? "(none)"} reason=${decision.circuitBreakReason} consecutiveFastExits=${decision.nextConsecutiveFailedFastExitAutoRestartCount} perTaskRestartsThisHour=${entry.recentAutoRestartTimestampsWithinRollingHour.length}`,
 			);
@@ -12411,6 +12947,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 						requestForRestart.prompt = "";
 						requestForRestart.images = undefined;
 						requestForRestart.startInPlanMode = undefined;
+						requestForRestart.antigravityCarryForwardUndispatchedSeededStartupPrompt = undefined;
+						const pendingSeededStartup = entry.pendingAntigravitySeededStartupPromptForAutoRestart;
+						if (
+							pendingSeededStartup &&
+							entry.summary.agentNativeConversationSessionIdentity?.sourceAgentId === "antigravity" &&
+							entry.summary.agentNativeConversationSessionIdentity.nativeSessionId ===
+								pendingSeededStartup.conversationId
+						) {
+							requestForRestart.antigravityCarryForwardUndispatchedSeededStartupPrompt = pendingSeededStartup;
+						}
 						requestForRestart.priorAgentConversationResumption ??= createPriorAgentConversationResumption(
 							"automatic_restart_after_agent_process_exit",
 						);
@@ -12516,6 +13062,112 @@ export class TerminalSessionManager implements TerminalSessionService {
 	//
 	// 抽成一处是因为**每一条**启动失败路径都必须这样收尾。历史上只有 spawn 那一条做了，
 	// 准备阶段（工作目录物化 / adapter 准备）抛出时既漏装载又漏 dispose，环照转不误。
+	private async rollbackUnspawnedKanbanAssignedAgentNativeConversationSessionIdentityAfterPreSpawnCancellation(
+		taskId: string,
+		expectedAssignedNativeSessionId: string,
+	): Promise<void> {
+		const rollback =
+			this.terminalSessionManagerOptions
+				.rollbackUnspawnedKanbanAssignedAgentNativeConversationSessionIdentityImmediately;
+		if (!rollback) {
+			return;
+		}
+		try {
+			await rollback(taskId, expectedAssignedNativeSessionId, () => {
+				const currentEntry = this.entries.get(taskId);
+				return currentEntry ? cloneSummary(currentEntry.summary) : null;
+			});
+		} catch (error) {
+			logTuiFreezeWarning(
+				`[tui-freeze] agent-native-identity-rollback-after-prespawn-cancel-failed taskId=${taskId} error=${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+
+	private installPreLaunchGateRejectionTerminalStateMirror(input: {
+		entry: SessionEntry;
+		terminalStateMirror: TerminalStateMirror;
+		rejectionMessage: string;
+		stoppedPriorActiveProcess: boolean;
+	}): void {
+		const { entry, terminalStateMirror, rejectionMessage, stoppedPriorActiveProcess } = input;
+		const rejectionBanner = Buffer.from(`\r\n[kanban] ${rejectionMessage}\r\n`, "utf8");
+		terminalStateMirror.applyOutput(rejectionBanner);
+		this.setTerminalStateMirror(entry, terminalStateMirror);
+		const targetAgentId = entry.summary.agentId;
+		const priorFacets = resolveSessionFacets(entry.summary);
+		let summaryPatch: Partial<RuntimeTaskSessionSummary>;
+		if (stoppedPriorActiveProcess) {
+			const keepUserTurnAfterPriorProcessStopped =
+				priorFacets.turnOwner === "user" && entry.summary.reviewReason !== "error";
+			const targetReviewReason = keepUserTurnAfterPriorProcessStopped ? entry.summary.reviewReason : null;
+			// 保留 user 回合时直接写完整三元组、保留原有 userTurnKind（含 question/plan_review/permission 模态待答），
+			// 绝不经 buildTerminalFacetPatch("awaiting_review") 重算冲写。
+			summaryPatch = {
+				...(keepUserTurnAfterPriorProcessStopped
+					? {
+							turnOwner: "user" as const,
+							liveness: "exited" as const,
+							userTurnKind: priorFacets.userTurnKind,
+						}
+					: buildTerminalFacetPatch(entry.summary, "idle", {
+							reviewReason: null,
+							pid: null,
+							agentId: targetAgentId,
+						})),
+				pid: null,
+				reviewReason: targetReviewReason,
+				restorationContinuationGuardState: "inactive",
+			};
+		} else if (entry.summary.startedAt === null) {
+			summaryPatch = {
+				...buildTerminalFacetPatch(entry.summary, "idle", {
+					reviewReason: null,
+					pid: null,
+					agentId: targetAgentId,
+				}),
+				pid: null,
+				reviewReason: null,
+				restorationContinuationGuardState: "inactive",
+			};
+		} else {
+			const preserveNonLiveUserTurn = priorFacets.turnOwner === "user" && entry.summary.reviewReason !== "error";
+			const targetReviewReason = preserveNonLiveUserTurn ? entry.summary.reviewReason : null;
+			if (LIVENESS_VALUES_CLAIMING_RUNNING_AGENT_PROCESS.includes(priorFacets.liveness)) {
+				summaryPatch = {
+					...(preserveNonLiveUserTurn
+						? {
+								turnOwner: "user" as const,
+								liveness: "exited" as const,
+								userTurnKind: priorFacets.userTurnKind,
+							}
+						: buildTerminalFacetPatch(entry.summary, "idle", {
+								reviewReason: null,
+								pid: null,
+								agentId: targetAgentId,
+							})),
+					pid: null,
+					reviewReason: targetReviewReason,
+					restorationContinuationGuardState: "inactive",
+				};
+			} else {
+				summaryPatch = {
+					turnOwner: priorFacets.turnOwner,
+					liveness: priorFacets.liveness,
+					userTurnKind: priorFacets.userTurnKind,
+					pid: null,
+					restorationContinuationGuardState: "inactive",
+				};
+			}
+		}
+		const summary = updateSummary(entry, summaryPatch);
+		for (const listener of entry.listeners.values()) {
+			listener.onOutput?.(rejectionBanner);
+			listener.onState?.(cloneSummary(summary));
+		}
+		this.emitSummary(summary);
+	}
+
 	private installFailureExplainingTerminalStateMirrorAndMarkTaskSessionFailed(
 		entry: SessionEntry,
 		request: StartTaskSessionRequest,

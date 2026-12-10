@@ -114,6 +114,8 @@ function expectedFormattedTaskRecord(column: string) {
 		prompt: "prompt",
 		column,
 		taskShelvingState: null,
+		taskInitiativeId: null,
+		taskPinboardPinRevisitWithinMs: null,
 		baseRef: "main",
 		startInPlanMode: false,
 		taskAgentPermissionMode: "bypass_all_permission_prompts",

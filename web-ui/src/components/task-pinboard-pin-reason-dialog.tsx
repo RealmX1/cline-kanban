@@ -11,7 +11,9 @@ import {
 	useFormPrimaryActionSubmitKeyboardShortcut,
 } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
+import type { TaskPinboardPinRevisitWithinMs } from "@/runtime/types";
 import { setTaskPinboardPinStateOfTaskCardThroughRuntime } from "@/state/task-card-action-commands-for-any-workspace";
+import { TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES } from "../../../src/core/api-contract";
 
 /**
  * 置顶任务时（以及事后编辑时）填「我为什么盯着它」的小对话框。
@@ -27,6 +29,7 @@ export interface TaskPinboardPinReasonDialogRequest {
 	/** 已置顶的卡走「编辑原因」语义（确认按钮显示 Save，且不改变置顶时间/排序）。 */
 	isEditingExistingPin: boolean;
 	initialPinReason: string;
+	initialRevisitWithinMs: TaskPinboardPinRevisitWithinMs | null;
 }
 
 function TaskPinboardPinReasonDialogForm({
@@ -36,7 +39,7 @@ function TaskPinboardPinReasonDialogForm({
 }: {
 	request: TaskPinboardPinReasonDialogRequest | null;
 	onCancel: () => void;
-	onConfirm: (taskId: string, pinReason: string) => void;
+	onConfirm: (taskId: string, pinReason: string, revisitWithinMs: TaskPinboardPinRevisitWithinMs | null) => void;
 }): ReactElement | null {
 	const hostedSession = useNonModalFloatingFormWindowSession();
 	const [boundIncarnation, setBoundIncarnation] = useState(request?.taskIncarnationCreatedAtEpochMs);
@@ -62,6 +65,9 @@ function TaskPinboardPinReasonDialogForm({
 		};
 	}, [request, hostedSession, boundIncarnation, identityReadAttempt]);
 	const [draftPinReason, setDraftPinReason] = useState("");
+	const [draftRevisitWithinMs, setDraftRevisitWithinMs] = useState<TaskPinboardPinRevisitWithinMs | null>(
+		TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES[1],
+	);
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const requestedTaskId = request?.taskId ?? null;
 
@@ -71,7 +77,8 @@ function TaskPinboardPinReasonDialogForm({
 			return;
 		}
 		setDraftPinReason(request?.initialPinReason ?? "");
-	}, [requestedTaskId, request?.initialPinReason]);
+		setDraftRevisitWithinMs(request ? request.initialRevisitWithinMs : TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES[1]);
+	}, [requestedTaskId, request?.initialPinReason, request?.initialRevisitWithinMs]);
 
 	useEffect(() => {
 		if (requestedTaskId == null) {
@@ -102,6 +109,7 @@ function TaskPinboardPinReasonDialogForm({
 					taskPinboardPinChange: {
 						taskPinboardPinAction: "pin_task_card_or_update_pin_reason",
 						taskPinboardPinReason: draftPinReason.trim(),
+						taskPinboardPinRevisitWithinMs: draftRevisitWithinMs,
 					},
 				});
 				if (result.taskCardActionCommandExecutionOutcome !== "command_completed_by_runtime")
@@ -111,7 +119,7 @@ function TaskPinboardPinReasonDialogForm({
 							: "该任务另有操作在执行，请稍后重试。",
 					);
 				onCancel();
-			} else onConfirm(request.taskId, draftPinReason.trim());
+			} else onConfirm(request.taskId, draftPinReason.trim(), draftRevisitWithinMs);
 		} catch (failure) {
 			setError(failure instanceof Error ? failure.message : String(failure));
 		} finally {
@@ -148,7 +156,7 @@ function TaskPinboardPinReasonDialogForm({
 				)}
 				<p className="m-0 line-clamp-2 text-sm font-medium text-text-primary">{request.taskTitle}</p>
 				<label className="flex flex-col gap-1 text-xs text-text-secondary">
-					Why are you keeping an eye on this task? (optional)
+					Why does this need attention, or what is the next step? (optional)
 					<textarea
 						ref={textareaRef}
 						value={draftPinReason}
@@ -157,6 +165,25 @@ function TaskPinboardPinReasonDialogForm({
 						placeholder="e.g. blocked on review feedback"
 						className="w-full resize-none rounded-md border border-border-bright bg-surface-2 px-2 py-1.5 text-sm text-text-primary focus:border-border-focus focus:outline-none"
 					/>
+				</label>
+				<label className="flex flex-col gap-1 text-xs text-text-secondary">
+					Revisit if not opened
+					<select
+						value={draftRevisitWithinMs === null ? "never" : String(draftRevisitWithinMs)}
+						onChange={(event) =>
+							setDraftRevisitWithinMs(
+								event.currentTarget.value === "never"
+									? null
+									: (Number(event.currentTarget.value) as TaskPinboardPinRevisitWithinMs),
+							)
+						}
+						className="w-full rounded-md border border-border-bright bg-surface-2 px-2 py-1.5 text-sm text-text-primary focus:border-border-focus focus:outline-none"
+					>
+						<option value={TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES[0]}>Every day</option>
+						<option value={TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES[1]}>Every 3 days</option>
+						<option value={TASK_PINBOARD_PIN_REVISIT_WITHIN_MS_VALUES[2]}>Every 7 days</option>
+						<option value="never">Keep pinned without reminders</option>
+					</select>
 				</label>
 			</DialogBody>
 			<DialogFooter>

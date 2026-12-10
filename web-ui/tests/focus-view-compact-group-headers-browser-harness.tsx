@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import { DesktopSidebarVisibilityButton } from "../src/components/desktop-sidebar-visibility-button";
 import { ViewingSystemPanel } from "../src/components/detail-panels/viewing-system-panel";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { ViewingSystemHomePage } from "../src/components/viewing-system-home-page";
@@ -20,6 +21,8 @@ const { selectedScope } = presetViewingSystemViewPreferencesOfIsolatedBrowserHar
 	selectedScope: isCurrentProjectScope ? "single_project_scope" : "board_scope_all_projects",
 });
 const usesGroupBoundaryFixtures = browserHarnessQueryParameters.has("group-boundary-fixtures");
+const usesFullToolbarControls = browserHarnessQueryParameters.has("toolbar-controls");
+const initialPanelWidth = Number(browserHarnessQueryParameters.get("panel-width") ?? "320");
 const board = createInitialBoardData();
 for (const column of board.columns) {
 	column.cards = Array.from(
@@ -92,7 +95,7 @@ const project: RuntimeProjectSummary = {
 };
 
 function Harness() {
-	const [panelWidth, setPanelWidth] = useState(320);
+	const [panelWidth, setPanelWidth] = useState(initialPanelWidth);
 	const [actionResult, setActionResult] = useState("");
 	const [countIncrement, setCountIncrement] = useState(0);
 	const projects = useMemo(
@@ -107,6 +110,19 @@ function Harness() {
 						.map((entry, index) => ({ ...entry, taskId: `additional-${index}` })),
 				],
 			},
+			...(usesFullToolbarControls
+				? [
+						{
+							id: "isolated-focus-second",
+							name: "第二隔离项目",
+							path: "/isolated/focus-view-headers-second",
+							availability: { status: "available" as const },
+							taskCounts: { backlog: 1, in_progress: 0, review: 0, validation: 0, trash: 0 },
+							inProgressTaskDetails: [],
+							crossProjectTaskSwitcherEntries: [],
+						},
+					]
+				: []),
 		],
 		[countIncrement],
 	);
@@ -136,6 +152,7 @@ function Harness() {
 		onRequestPinCurrentProjectTaskToTaskPinboard: () => {},
 		onUnpinCurrentProjectTaskFromTaskPinboard: () => {},
 		onEditCurrentProjectTaskPinboardPinReason: () => {},
+		...(usesFullToolbarControls ? { onRequestCreateTaskInBoardScope: () => setActionResult("新建任务") } : {}),
 	};
 	return (
 		<TooltipProvider>
@@ -165,7 +182,24 @@ function Harness() {
 							style={{ width: panelWidth, maxWidth: "100%" }}
 							data-isolated-compact-header-panel=""
 						>
-							<ViewingSystemPanel host={host} currentProjectTaskCards={currentProjectTaskCards} defaultAgentId="codex" />
+							<ViewingSystemPanel
+								host={host}
+								currentProjectTaskCards={currentProjectTaskCards}
+								defaultAgentId="codex"
+								sidebarVisibilityButton={
+									usesFullToolbarControls ? (
+										<DesktopSidebarVisibilityButton
+											side="left"
+											label="任务列表"
+											isHidden={false}
+											onToggle={() => {}}
+										/>
+									) : undefined
+								}
+								onOpenPermanentlyDeletedTaskHistory={
+									usesFullToolbarControls ? () => setActionResult("已删除历史") : undefined
+								}
+							/>
 						</div>
 						<div className="min-w-0 flex-1 rounded-md border border-border p-4 text-sm text-text-secondary [@media(max-width:768px)]:hidden">
 							任务工作台 · {isCurrentProjectScope ? "当前项目 · Stage" : "All projects · Action"}

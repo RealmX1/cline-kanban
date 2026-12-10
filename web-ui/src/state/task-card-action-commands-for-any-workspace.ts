@@ -9,6 +9,7 @@ import {
 	readTaskCardWithBoardColumnInWorkspace,
 	restoreTaskCardFromDoneIntoReviewResumingAgentSessionInWorkspace,
 	setTaskCardShelvingStateInWorkspace,
+	setTaskInitiativeMembershipOfTaskCardInWorkspace,
 	setTaskPinboardPinStateOfTaskCardInWorkspace,
 	startTaskCardAgentSessionMovingItIntoInProgressInWorkspace,
 	transferNeverStartedBacklogTaskToProjectInWorkspace,
@@ -24,10 +25,12 @@ import type {
 	RuntimeTaskCardActionPermanentlyDeleteResponse,
 	RuntimeTaskCardActionRestoreFromDoneResponse,
 	RuntimeTaskCardActionSetShelvingStateResponse,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipResponse,
 	RuntimeTaskCardActionSetTaskPinboardPinStateResponse,
 	RuntimeTaskCardActionStartAgentSessionResponse,
 	RuntimeTaskCardActionUpdateFieldValuesResponse,
 	RuntimeTaskCardFieldValuePatch,
+	TaskPinboardPinRevisitWithinMs,
 } from "@/runtime/types";
 import { readEffectiveUserInterfacePreferenceValue } from "@/runtime/user-interface-preferences-shared-across-browser-origins-store";
 import { findCardSelection } from "@/state/board-state";
@@ -45,6 +48,7 @@ import {
 import type { BoardCard, BoardColumnId, BoardData } from "@/types";
 import type { TaskCommentToAppendWhenMovingIntoDone } from "@/types/task-card-move-into-done-request";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
+import { setTaskInitiativeMembership } from "../../../src/core/task-initiative-membership";
 
 // 每个用户交互卡片动作在浏览器侧的唯一入口，主看板、Focus View（This project）、跨项目切换面板（All projects）共用。
 // 差别只在调用方给不给 `currentProjectBoardForOptimisticOverlay`：
@@ -457,7 +461,11 @@ export async function setTaskPinboardPinStateOfTaskCardThroughRuntime(input: {
 	taskId: string;
 	expectedTaskIncarnationCreatedAtEpochMs?: number;
 	taskPinboardPinChange:
-		| { taskPinboardPinAction: "pin_task_card_or_update_pin_reason"; taskPinboardPinReason: string | null }
+		| {
+				taskPinboardPinAction: "pin_task_card_or_update_pin_reason";
+				taskPinboardPinReason: string | null;
+				taskPinboardPinRevisitWithinMs?: TaskPinboardPinRevisitWithinMs | null;
+		  }
 		| { taskPinboardPinAction: "unpin_task_card" };
 	currentProjectBoardForOptimisticOverlay?: BoardData;
 	boardMutationInitiator?: WebUiBoardMutationInitiator;
@@ -472,8 +480,9 @@ export async function setTaskPinboardPinStateOfTaskCardThroughRuntime(input: {
 						? unpinTaskFromTaskPinboard(board, input.taskId)
 						: pinTaskToTaskPinboard(board, input.taskId, {
 								pinReason: taskPinboardPinChange.taskPinboardPinReason,
+								revisitWithinMs: taskPinboardPinChange.taskPinboardPinRevisitWithinMs,
 							}),
-				["pinnedToTaskPinboardAt", "taskPinboardPinReason"],
+				["pinnedToTaskPinboardAt", "taskPinboardPinReason", "taskPinboardPinRevisitWithinMs"],
 			)
 		: null;
 	const boardMutationInitiator = input.boardMutationInitiator ?? "web_ui_user_gesture";
@@ -509,9 +518,49 @@ export async function setTaskPinboardPinStateOfTaskCardThroughRuntime(input: {
 								? { expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs }
 								: {}),
 							taskPinboardPinReason: taskPinboardPinChange.taskPinboardPinReason,
+							taskPinboardPinRevisitWithinMs: taskPinboardPinChange.taskPinboardPinRevisitWithinMs,
 							boardMutationInitiator,
 						},
 			),
+		readTaskCardSnapshotsAfterAction: (response) => [response.taskCardSnapshotAfterAction],
+	});
+}
+
+export async function setTaskInitiativeMembershipOfTaskCardThroughRuntime(input: {
+	workspaceId: string;
+	taskId: string;
+	initiativeId: string | null;
+	expectedTaskIncarnationCreatedAtEpochMs: number;
+	currentProjectBoardForOptimisticOverlay?: BoardData;
+}): Promise<TaskCardActionCommandExecutionResult<RuntimeTaskCardActionSetTaskInitiativeMembershipResponse>> {
+	const patch = input.currentProjectBoardForOptimisticOverlay
+		? buildTaskCardFieldPatchProducedByBoardTransformation(
+				input.currentProjectBoardForOptimisticOverlay,
+				input.taskId,
+				(board) => setTaskInitiativeMembership(board, input.taskId, input.initiativeId),
+				["taskInitiativeId"],
+			)
+		: null;
+	return await executeTaskCardActionCommand({
+		workspaceId: input.workspaceId,
+		taskIds: [input.taskId],
+		commandKind: "set_task_initiative_membership_of_task_card",
+		expectedBoardEffectByTaskId: expectedBoardEffectsForSingleTaskCard(
+			input.taskId,
+			patch
+				? {
+						pendingTaskCardCommandExpectedBoardEffectKind: "task_card_fields_patched",
+						taskCardFieldPatch: patch,
+					}
+				: null,
+		),
+		sendCommand: () =>
+			setTaskInitiativeMembershipOfTaskCardInWorkspace(input.workspaceId, {
+				taskId: input.taskId,
+				initiativeId: input.initiativeId,
+				expectedTaskIncarnationCreatedAtEpochMs: input.expectedTaskIncarnationCreatedAtEpochMs,
+				boardMutationInitiator: "web_ui_user_gesture",
+			}),
 		readTaskCardSnapshotsAfterAction: (response) => [response.taskCardSnapshotAfterAction],
 	});
 }

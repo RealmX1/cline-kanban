@@ -24,6 +24,7 @@ import {
 } from "@/runtime/runtime-state-stream-versioned-receiver";
 import type {
 	RuntimeExploratoryFindingEntry,
+	RuntimeInitiative,
 	RuntimeNotificationFeedEntry,
 	RuntimeProjectSummary,
 	RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
@@ -186,6 +187,8 @@ function resolveWorkspaceMetadataProbeScopeOfThisBrowserTabForWorkspace(
 export interface UseRuntimeStateStreamResult {
 	currentProjectId: string | null;
 	projects: RuntimeProjectSummary[];
+	initiatives: RuntimeInitiative[] | undefined;
+	hasAuthoritativeInitiativeSnapshot: boolean;
 	workspaceState: RuntimeWorkspaceStateResponse | null;
 	workspaceMetadata: RuntimeWorkspaceMetadata | null;
 	latestTaskChatMessage: RuntimeStateStreamTaskChatMessage | null;
@@ -220,6 +223,8 @@ interface RuntimeStateStreamStore {
 	requestedWorkspaceId: string | null;
 	currentProjectId: string | null;
 	projects: RuntimeProjectSummary[];
+	initiatives: RuntimeInitiative[] | undefined;
+	hasAuthoritativeInitiativeSnapshot: boolean;
 	workspaceState: RuntimeWorkspaceStateResponse | null;
 	workspaceMetadata: RuntimeWorkspaceMetadata | null;
 	latestTaskChatMessage: RuntimeStateStreamTaskChatMessage | null;
@@ -270,6 +275,8 @@ function createInitialRuntimeStateStreamStore(requestedWorkspaceId: string | nul
 		requestedWorkspaceId,
 		currentProjectId: requestedWorkspaceId,
 		projects: [],
+		initiatives: undefined,
+		hasAuthoritativeInitiativeSnapshot: false,
 		workspaceState: null,
 		workspaceMetadata: null,
 		latestTaskChatMessage: null,
@@ -384,6 +391,9 @@ function runtimeStateStreamReducer(
 			requestedWorkspaceId: state.requestedWorkspaceId,
 			currentProjectId: action.payload.currentProjectId,
 			projects: action.payload.projects,
+			initiatives: action.payload.initiatives ?? state.initiatives,
+			hasAuthoritativeInitiativeSnapshot:
+				action.payload.initiativeSnapshotIsAuthoritative ?? action.payload.initiatives !== undefined,
 			workspaceState: nextWorkspaceState,
 			workspaceMetadata: action.payload.workspaceMetadata,
 			latestTaskChatMessage: null,
@@ -417,6 +427,9 @@ function runtimeStateStreamReducer(
 			...state,
 			currentProjectId: action.nextProjectId,
 			projects: action.payload.projects,
+			initiatives: action.payload.initiatives ?? state.initiatives,
+			hasAuthoritativeInitiativeSnapshot:
+				action.payload.initiativeSnapshotIsAuthoritative ?? action.payload.initiatives !== undefined,
 			workspaceState: didProjectChange ? null : state.workspaceState,
 			workspaceMetadata: didProjectChange ? null : state.workspaceMetadata,
 			latestTaskChatMessage: didProjectChange ? null : state.latestTaskChatMessage,
@@ -1080,6 +1093,8 @@ export function useRuntimeStateStream(
 	return {
 		currentProjectId: state.currentProjectId,
 		projects: state.projects,
+		initiatives: state.initiatives,
+		hasAuthoritativeInitiativeSnapshot: state.hasAuthoritativeInitiativeSnapshot,
 		workspaceState: state.workspaceState,
 		workspaceMetadata: state.workspaceMetadata,
 		latestTaskChatMessage: state.latestTaskChatMessage,

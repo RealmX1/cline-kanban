@@ -6,7 +6,13 @@ const scrollRootSelector = "[data-task-card-column-scroll-container]";
 export async function openIsolatedFocusViewCompactGroupHeadersBrowserHarness(
 	page: Page,
 	scope: "current" | "all",
-	options: { view?: "focus" | "board"; usesGroupBoundaryFixtures?: boolean; usesPinnedFixtures?: boolean } = {},
+	options: {
+		view?: "focus" | "board";
+		usesGroupBoundaryFixtures?: boolean;
+		usesPinnedFixtures?: boolean;
+		usesFullToolbarControls?: boolean;
+		panelWidthPx?: number;
+	} = {},
 ) {
 	const pageErrors: string[] = [];
 	page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -24,6 +30,9 @@ export async function openIsolatedFocusViewCompactGroupHeadersBrowserHarness(
 	const browserHarnessQueryParameters = new URLSearchParams({ scope, view: options.view ?? "focus" });
 	if (options.usesGroupBoundaryFixtures) browserHarnessQueryParameters.set("group-boundary-fixtures", "true");
 	if (options.usesPinnedFixtures) browserHarnessQueryParameters.set("pinned-fixtures", "true");
+	if (options.usesFullToolbarControls) browserHarnessQueryParameters.set("toolbar-controls", "true");
+	if (options.panelWidthPx !== undefined)
+		browserHarnessQueryParameters.set("panel-width", String(options.panelWidthPx));
 	await page.goto(`/isolated-compact-focus-headers?${browserHarnessQueryParameters}`);
 	await page.addScriptTag({
 		type: "module",

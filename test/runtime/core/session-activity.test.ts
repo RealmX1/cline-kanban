@@ -7,10 +7,13 @@ import {
 	isAgentActivelyProducingOutput,
 	isAgentOutputQuiet,
 	isAgentOutputWithinActiveWindow,
+	isNeverStartedPlaceholderWithoutRuntimeIdentity,
 	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	isTaskCardMainSessionNeverSuccessfullyLaunched,
+	isUnownedNeverStartedTerminalPlaceholderSummary,
 	nonPtySessionWouldEndWhenRuntimeExits,
 	resolveInactivityReclaimedAgentSessionWakeEligibility,
+	resolvePreferredTaskSessionSummary,
 	type SessionFacets,
 	VALIDATION_KEEP_WHILE_AGENT_OUTPUT_QUIET_MS,
 } from "../../../src/core/session-activity";
@@ -388,5 +391,98 @@ describe("isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch（731ea
 		["不是主会话", claimedCard(), imported({ taskId: "task-conversation-session-x" })],
 	])("%s → false", (_label, card, summary) => {
 		expect(isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch(card, summary)).toBe(false);
+	});
+});
+
+describe("isUnownedNeverStartedTerminalPlaceholderSummary 与 resolvePreferredTaskSessionSummary", () => {
+	const barePlaceholder = (overrides: Partial<RuntimeTaskSessionSummary> = {}) =>
+		makeSummary({
+			taskId: "task-conversation-session-target",
+			state: "idle",
+			agentId: null,
+			workspacePath: null,
+			pid: null,
+			startedAt: null,
+			lastOutputAt: null,
+			lastHookAt: null,
+			exitCode: null,
+			latestTurnCheckpoint: null,
+			...overrides,
+		});
+
+	it("裸 ensureEntry 占位（含显式 null 身份/代际）返回 true；携带归属元数据、原生身份、运行代际或 agentId 时返回 false", () => {
+		expect(isUnownedNeverStartedTerminalPlaceholderSummary(barePlaceholder())).toBe(true);
+		expect(
+			isUnownedNeverStartedTerminalPlaceholderSummary(
+				barePlaceholder({
+					runtimeSessionIncarnationId: null,
+					agentNativeConversationSessionIdentity: null,
+				}),
+			),
+		).toBe(true);
+		const metadataStampedPlaceholder = barePlaceholder({
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "other-task",
+				taskConversationSessionRole: "main",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		});
+		expect(isUnownedNeverStartedTerminalPlaceholderSummary(metadataStampedPlaceholder)).toBe(false);
+		expect(isNeverStartedPlaceholderWithoutRuntimeIdentity(metadataStampedPlaceholder)).toBe(true);
+		expect(
+			isUnownedNeverStartedTerminalPlaceholderSummary(
+				barePlaceholder({
+					agentNativeConversationSessionIdentity: {
+						sourceAgentId: "antigravity",
+						nativeSessionId: "native-1",
+						transcriptPath: null,
+						observedAt: 1,
+					},
+				}),
+			),
+		).toBe(false);
+		expect(
+			isUnownedNeverStartedTerminalPlaceholderSummary(barePlaceholder({ runtimeSessionIncarnationId: "inc-1" })),
+		).toBe(false);
+		expect(isUnownedNeverStartedTerminalPlaceholderSummary(barePlaceholder({ agentId: "antigravity" }))).toBe(false);
+	});
+
+	it("优先返回非空白壳的持久化记录（即使内存占位被贴过元数据）；全为空白壳时优先带元数据壳再回退首个非空候选", () => {
+		const placeholder = barePlaceholder();
+		const metadataStampedPlaceholder = barePlaceholder({
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "other-task",
+				taskConversationSessionRole: "main",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		});
+		const persisted = barePlaceholder({
+			agentId: "antigravity",
+			workspacePath: "/repo/worktree",
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "host-task",
+				taskConversationSessionRole: "main",
+				taskConversationSessionContextSource: "started_from_scratch",
+				parentTaskConversationSessionId: null,
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		});
+		expect(resolvePreferredTaskSessionSummary(null, placeholder, persisted)).toBe(persisted);
+		expect(resolvePreferredTaskSessionSummary(null, metadataStampedPlaceholder, persisted)).toBe(persisted);
+		expect(resolvePreferredTaskSessionSummary(placeholder, metadataStampedPlaceholder, undefined)).toBe(
+			metadataStampedPlaceholder,
+		);
+		expect(resolvePreferredTaskSessionSummary(null, placeholder, undefined)).toBe(placeholder);
+		expect(resolvePreferredTaskSessionSummary(null, undefined)).toBeUndefined();
 	});
 });

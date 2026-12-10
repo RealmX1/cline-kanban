@@ -131,4 +131,65 @@ describe("同 harness fork 的固定材料与独立子身份", () => {
 			}
 		},
 	);
+
+	it("OMP 原生复刻透传并持久化 startInPlanMode=false（含恢复复刻）", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		try {
+			const directory = join(fixture.isolatedHomeDirectoryPath, "omp-plan-mode-false-fork");
+			await mkdir(directory, { recursive: true });
+			const sourcePath = join(directory, "source.jsonl");
+			const childPath = join(directory, "child.jsonl");
+			const recoveredPath = join(directory, "recovered.jsonl");
+			const message = {
+				type: "message",
+				id: "entry-1",
+				message: { role: "assistant", content: [{ type: "text", text: "OMP 原生正文" }] },
+			};
+			await writeFile(sourcePath, `${JSON.stringify(message)}\n`);
+			const createIndependentFork = vi.fn(
+				async (forkInput: { frozenTranscriptPath: string; startInPlanMode?: boolean }) => {
+					const targetPath = createIndependentFork.mock.calls.length === 1 ? childPath : recoveredPath;
+					await writeFile(targetPath, await readFile(forkInput.frozenTranscriptPath));
+					return {
+						nativeSessionId:
+							createIndependentFork.mock.calls.length === 1 ? "omp-child-1" : "omp-child-recovered",
+						transcriptPath: targetPath,
+					};
+				},
+			);
+			const receiptFilePath = join(directory, "preparation.json");
+			await prepareTaskMainSessionHandoverTranscriptNativeFork(
+				{
+					handoverId: "handover-omp-no-plan",
+					sourceTaskConversationSessionId: "source",
+					sourceAgentId: "omp",
+					sourceNativeSessionId: "source-native",
+					sourceTranscriptPath: sourcePath,
+					workingDirectoryPath: directory,
+					receiptFilePath,
+					startInPlanMode: false,
+				},
+				{ createIndependentFork },
+			);
+			expect(createIndependentFork.mock.calls[0]?.[0].startInPlanMode).toBe(false);
+			expect(JSON.parse(await readFile(receiptFilePath, "utf8")).startInPlanMode).toBe(false);
+
+			await prepareTaskMainSessionHandoverTranscriptNativeFork(
+				{
+					handoverId: "handover-omp-no-plan",
+					sourceTaskConversationSessionId: "source",
+					sourceAgentId: "omp",
+					sourceNativeSessionId: "omp-child-1",
+					sourceTranscriptPath: childPath,
+					workingDirectoryPath: directory,
+					receiptFilePath: join(directory, "recovery.json"),
+					frozenReceiptFilePath: receiptFilePath,
+				},
+				{ createIndependentFork },
+			);
+			expect(createIndependentFork.mock.calls[1]?.[0].startInPlanMode).toBe(false);
+		} finally {
+			fixture.cleanup();
+		}
+	});
 });

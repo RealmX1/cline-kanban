@@ -197,9 +197,10 @@ export function recordEffectiveAgentConversationActivityPatch(
 }
 
 type TaskConversationActivitySummary = CompatibleAgentConversationActivitySummary &
-	Pick<RuntimeTaskSessionSummary, "taskId" | "agentId" | "taskConversationSessionMetadata">;
+	Pick<RuntimeTaskSessionSummary, "taskId" | "agentId" | "taskConversationSessionMetadata"> &
+	Partial<Pick<RuntimeTaskSessionSummary, "lastAgentConversationUserHandoffObservation">>;
 
-// 各会话独立记录；主绑定只决定谁用于主药丸和默认排序，不做所有活动的 max。
+// 各会话独立记录各自的活动与交棒时间；任务级展示与排序经下方综合纯函数跨会话聚合，绝不互写污染。
 export function collectTaskConversationSessionActivityObservations(
 	card: {
 		id: string;
@@ -220,18 +221,21 @@ export function collectTaskConversationSessionActivityObservations(
 				? "main"
 				: summary.taskId === card.id ||
 						summary.taskId === card.taskMainSessionHandover?.sourceTaskConversationSessionId ||
+						metadata?.taskConversationSessionHasHeldMainResponsibility === true ||
 						metadata?.taskConversationSessionRoleAtCreation === "main" ||
 						metadata?.taskConversationSessionRole === "main"
 					? "former_main"
 					: metadata?.taskConversationSessionRole === "by_the_way"
 						? "by_the_way"
 						: "task_collaborator";
+		const handoffObservation = resolveLastAgentConversationUserHandoffObservation(summary);
 		observations.set(summary.taskId, {
 			sessionId: summary.taskId,
 			role,
 			agentId: summary.agentId,
 			lastEffectiveAgentConversationActivityObservation:
 				resolveLastEffectiveAgentConversationActivityObservation(summary),
+			lastAgentConversationUserHandoffObservation: handoffObservation,
 		});
 	}
 	if (!observations.has(mainSessionId)) {
@@ -240,6 +244,7 @@ export function collectTaskConversationSessionActivityObservations(
 			role: "main",
 			agentId: null,
 			lastEffectiveAgentConversationActivityObservation: null,
+			lastAgentConversationUserHandoffObservation: null,
 		});
 	}
 	return [...observations.values()].sort((left, right) => {
@@ -247,4 +252,94 @@ export function collectTaskConversationSessionActivityObservations(
 		if (right.role === "main") return 1;
 		return left.sessionId.localeCompare(right.sessionId);
 	});
+}
+
+export interface AggregatedTaskConversationActivityObservation {
+	observation: RuntimeLastEffectiveAgentConversationActivityObservation;
+	sourceSessionId: string | null;
+	sourceRole: RuntimeTaskConversationSessionActivityObservation["role"];
+	sourceAgentId: RuntimeTaskConversationSessionActivityObservation["agentId"];
+}
+
+// 综合归属同一任务卡的全部对话会话（main / task_collaborator / by_the_way / former_main）的可信推进时间，
+// 供任务卡 Time Pill、Viewing System 排序/时间窗、CLI 跨项目查询与 Spotlight 共享；
+// 当调用方尚未提供会话列表（例如旧远端 peer 实例条目或仅传主会话字段的单测）时安全回退到主会话观测。
+export function resolveAggregatedTaskConversationActivityObservation(
+	input:
+		| (CompatibleAgentConversationActivitySummary & {
+				taskConversationSessionActivityObservations?: readonly RuntimeTaskConversationSessionActivityObservation[];
+		  })
+		| null
+		| undefined,
+): AggregatedTaskConversationActivityObservation | null {
+	if (!input) return null;
+	const sessionObservations = input.taskConversationSessionActivityObservations;
+	if (sessionObservations && sessionObservations.length > 0) {
+		let best: AggregatedTaskConversationActivityObservation | null = null;
+		for (const item of sessionObservations) {
+			const observation = item.lastEffectiveAgentConversationActivityObservation;
+			if (!isTrustedEffectiveAgentConversationActivityObservation(observation)) continue;
+			if (!best) {
+				best = {
+					observation,
+					sourceSessionId: item.sessionId,
+					sourceRole: item.role,
+					sourceAgentId: item.agentId,
+				};
+				continue;
+			}
+			if (observation.observedAtMs !== best.observation.observedAtMs) {
+				if (observation.observedAtMs > best.observation.observedAtMs) {
+					best = {
+						observation,
+						sourceSessionId: item.sessionId,
+						sourceRole: item.role,
+						sourceAgentId: item.agentId,
+					};
+				}
+				continue;
+			}
+			const incomingConfidence = EFFECTIVE_ACTIVITY_EVIDENCE_CONFIDENCE[observation.evidenceKind];
+			const bestConfidence = EFFECTIVE_ACTIVITY_EVIDENCE_CONFIDENCE[best.observation.evidenceKind];
+			if (incomingConfidence !== bestConfidence) {
+				if (incomingConfidence > bestConfidence) {
+					best = {
+						observation,
+						sourceSessionId: item.sessionId,
+						sourceRole: item.role,
+						sourceAgentId: item.agentId,
+					};
+				}
+				continue;
+			}
+			if (item.role !== best.sourceRole && (item.role === "main" || best.sourceRole === "main")) {
+				if (item.role === "main") {
+					best = {
+						observation,
+						sourceSessionId: item.sessionId,
+						sourceRole: item.role,
+						sourceAgentId: item.agentId,
+					};
+				}
+				continue;
+			}
+			if (best.sourceSessionId !== null && item.sessionId.localeCompare(best.sourceSessionId) < 0) {
+				best = {
+					observation,
+					sourceSessionId: item.sessionId,
+					sourceRole: item.role,
+					sourceAgentId: item.agentId,
+				};
+			}
+		}
+		return best;
+	}
+	const fallbackObservation = resolveLastEffectiveAgentConversationActivityObservation(input);
+	if (!fallbackObservation) return null;
+	return {
+		observation: fallbackObservation,
+		sourceSessionId: null,
+		sourceRole: "main",
+		sourceAgentId: null,
+	};
 }

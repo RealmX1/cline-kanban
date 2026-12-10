@@ -11,7 +11,8 @@ import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "./peer-task-claim
 export type TaskPeerInstanceOwnershipTransferExecutionBlockReasonCode =
 	| "task_releasing_to_peer_instance"
 	| "task_moved_out_to_peer_instance"
-	| "task_awaiting_release_from_source_peer_instance";
+	| "task_awaiting_release_from_source_peer_instance"
+	| "task_main_session_native_conversation_diverged";
 
 export interface TaskPeerInstanceOwnershipTransferExecutionBlock {
 	reasonCode: TaskPeerInstanceOwnershipTransferExecutionBlockReasonCode;
@@ -34,12 +35,18 @@ export function resolveTaskPeerInstanceOwnershipTransferExecutionBlock(
 			message: `任务正在迁到「${peerName}」，迁出期间不接受输入、不启动会话。需要继续在本机做时，先取消迁出。`,
 		};
 	}
-	if (transfer.role === "copied_from_peer_instance_without_release_evidence") return null;
-	if (transfer.phase === "awaiting_source_release")
+	if (transfer.role === "claimed_from_peer_instance" && transfer.phase === "awaiting_source_release")
 		return {
 			reasonCode: "task_awaiting_release_from_source_peer_instance",
 			message: `任务从「${transfer.sourcePeerInstance.displayName}」认领而来，还在等来源确认迁出，确认之前不能执行。`,
 		};
+	if (transfer.mainSessionNativeConversationDivergence) {
+		const divergence = transfer.mainSessionNativeConversationDivergence;
+		return {
+			reasonCode: "task_main_session_native_conversation_diverged",
+			message: `主会话原生对话（${divergence.agentId}:${divergence.nativeSessionId}）与本机同 UUID 副本存在真实分叉，已保留现场并禁止自动启动或续接：${divergence.summaryMessage}`,
+		};
+	}
 	return null;
 }
 

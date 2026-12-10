@@ -133,9 +133,16 @@ const TASK_SESSION_STREAM_BATCH_MS = 150;
 // EXPERIMENT_NODE: summary flush 触发的 projects_updated 合并窗口（1 秒）
 const PROJECTS_BROADCAST_COALESCING_WINDOW_AFTER_TASK_SESSION_SUMMARY_FLUSH_MS = 1_000;
 
+export { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 export { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
+
 // 启动入口只懒加载本模块，顺带从这里取远端状态源的构造函数。
-export { createPeerKanbanInstanceRuntimeStateSource } from "./peer-kanban-instance-runtime-state-source";
+import {
+	registerPairedPeerConfigurationChangedNotifier,
+	registerPeerKanbanInstanceForceRecheckHandler,
+} from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
+import { createPeerKanbanInstanceRuntimeStateSource } from "./peer-kanban-instance-runtime-state-source";
+export { createPeerKanbanInstanceRuntimeStateSource };
 
 export interface CreateRuntimeStateHubDependencies {
 	// undefined 使用常驻刻度；null 仅用于隔离的开销对照，不新增运行时设置或推流字段。
@@ -272,6 +279,16 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			? createRuntimeStateBroadcastCostRecorder()
 			: deps.runtimeStateBroadcastCostRecorder;
 	const peerKanbanInstanceRuntimeStateSource = deps.peerKanbanInstanceRuntimeStateSource ?? null;
+	if (peerKanbanInstanceRuntimeStateSource) {
+		const recheckPeer = async (peerId: string | null): Promise<boolean> => {
+			if (peerKanbanInstanceRuntimeStateSource.forceRecheckPeer) {
+				return await peerKanbanInstanceRuntimeStateSource.forceRecheckPeer(peerId);
+			}
+			return await peerKanbanInstanceRuntimeStateSource.refreshProjectCatalogs();
+		};
+		registerPairedPeerConfigurationChangedNotifier(recheckPeer);
+		registerPeerKanbanInstanceForceRecheckHandler(recheckPeer);
+	}
 	const isPeerKanbanInstanceWorkspaceId = (workspaceId: string | null | undefined): workspaceId is string =>
 		typeof workspaceId === "string" && looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
 	const requirePeerKanbanInstanceRuntimeStateSource = (): PeerKanbanInstanceRuntimeStateSource => {
@@ -300,6 +317,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					? preferredCurrentProjectId
 					: local.currentProjectId,
 				projects: [...local.projects, ...peerProjects],
+				initiatives: local.initiatives,
 			};
 		};
 		return operation ? operation.measureAsynchronousStage("projects_payload_build", build) : build();
@@ -1159,6 +1177,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				type: "projects_updated",
 				currentProjectId: payload.currentProjectId,
 				projects: payload.projects,
+				initiatives: payload.initiatives,
 			} satisfies RuntimeStateStreamProjectsMessage;
 			const serializedPayload = operation ? operation.serializePayload(message) : JSON.stringify(message);
 			if (startSequenceNumberOfThisProjectsBroadcast < highestStartSequenceNumberOfCompletedProjectsBroadcast) {
@@ -1933,6 +1952,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				type: "snapshot",
 				currentProjectId: projectsPayload.currentProjectId,
 				projects: projectsPayload.projects,
+				initiatives: projectsPayload.initiatives,
 				workspaceState,
 				workspaceMetadata: null,
 				notificationLog,
@@ -2275,6 +2295,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					let projectsPayload: {
 						currentProjectId: string | null;
 						projects: RuntimeStateStreamProjectsMessage["projects"];
+						initiatives?: RuntimeStateStreamProjectsMessage["initiatives"];
 					};
 					const workspaceChangeSerialAtSnapshotStart =
 						workspaceChangeSerialById.get(workspace.projectId ?? "") ?? 0;
@@ -2318,6 +2339,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						type: "snapshot",
 						currentProjectId: projectsPayload.currentProjectId,
 						projects: projectsPayload.projects,
+						initiatives: projectsPayload.initiatives,
 						workspaceState,
 						workspaceMetadata,
 						notificationLog,
@@ -2800,6 +2822,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		close: async () => {
 			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
 			peerKanbanInstanceStatePollTimer = null;
+			if (peerKanbanInstanceRuntimeStateSource) {
+				registerPairedPeerConfigurationChangedNotifier(null);
+				registerPeerKanbanInstanceForceRecheckHandler(null);
+			}
 			peerKanbanInstanceRuntimeStateSource?.close?.();
 			for (const peerClient of [...peerStateStreamClients]) {
 				cleanupPeerStateStreamClient(peerClient);

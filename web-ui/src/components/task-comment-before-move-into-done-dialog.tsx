@@ -1,5 +1,6 @@
 import type { TaskClosureRequest } from "@runtime-task-closure-contract";
 import { useEffect, useRef, useState } from "react";
+import { useFloatingFormSubmissionProgress } from "@/components/floating-form-submission-progress";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
 import { useNonModalFloatingFormWindowHost } from "@/components/non-modal-floating-form-window-host-provider";
 import { RetainedTaskClosureFormSession } from "@/components/retained-task-closure-form-session";
@@ -34,6 +35,8 @@ export function TaskCommentBeforeMoveIntoDoneDialogForm({
 	const [draft, setDraft] = useState(createTaskClosureFormDraft);
 	const [localError, setLocalError] = useState<string | null>(null);
 	const [resolvingIdentity, setResolvingIdentity] = useState(false);
+	const submissionProgress = useFloatingFormSubmissionProgress();
+	const clearSubmissionProgress = submissionProgress.clear;
 	const requestId = request?.taskCommentEntryId;
 	const savedCommentText = request?.commentText ?? "";
 	useEffect(() => {
@@ -43,21 +46,42 @@ export function TaskCommentBeforeMoveIntoDoneDialogForm({
 			selectedArtifactPathsText: request?.closure?.selectedArtifactRelativePaths.join("\n") ?? "",
 		});
 		setLocalError(null);
-	}, [requestId, savedCommentText, request?.closure]);
+		clearSubmissionProgress();
+	}, [requestId, savedCommentText, request?.closure, clearSubmissionProgress]);
 	const submitting = request?.phase === "submitting" || resolvingIdentity;
 	const submitClosure = async () => {
 		if (!request || submitting || !draft.outcome) return;
+		setLocalError(null);
 		setResolvingIdentity(true);
+		submissionProgress.begin({
+			currentStageLabel: "正在核验任务身份与结案内容…",
+			stages: [
+				{ id: "preparing_closure", label: "核验任务身份与结案内容" },
+				{ id: "moving_to_done", label: "提交结案并移入 Done" },
+			],
+			activeStageId: "preparing_closure",
+			detailSummary: request.taskTitle,
+			diagnostics: { workspaceId: request.workspaceId, taskId: request.taskId, outcome: draft.outcome },
+		});
 		try {
 			const details = await resolveTaskClosureFormDetails(draft, request.workspaceId);
+			submissionProgress.advanceStage("moving_to_done", {
+				currentStageLabel: "正在提交结案并移入 Done…",
+			});
 			await onSubmit(commentText, {
 				closureRequestId: request.closureRequestId,
 				expectedTaskUpdatedAtEpochMs: request.expectedTaskUpdatedAtEpochMs,
 				details,
 				selectedArtifactRelativePaths: nonemptyClosureFormLines(draft.selectedArtifactPathsText),
 			});
+			submissionProgress.complete({ currentStageLabel: "结案提交完成" });
+			clearSubmissionProgress();
 		} catch (error) {
-			setLocalError(error instanceof Error ? error.message : String(error));
+			const message = error instanceof Error ? error.message : String(error);
+			setLocalError(message);
+			submissionProgress.fail(message, {
+				diagnostics: { workspaceId: request.workspaceId, taskId: request.taskId },
+			});
 		} finally {
 			setResolvingIdentity(false);
 		}
@@ -69,6 +93,8 @@ export function TaskCommentBeforeMoveIntoDoneDialogForm({
 	return (
 		<Dialog
 			onKeyDown={handlePrimaryActionKeyDown}
+			collapseControlLabel="结案任务"
+			submissionProgress={submissionProgress.progress}
 			onOpenAutoFocus={(event) => {
 				event.preventDefault();
 				textareaRef.current?.focus();

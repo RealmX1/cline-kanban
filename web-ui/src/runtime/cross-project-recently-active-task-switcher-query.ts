@@ -16,8 +16,13 @@ import type {
 export async function recordTaskOpenedByUserOnRuntime(
 	workspaceId: string,
 	taskId: string,
+	taskIncarnationCreatedAtEpochMs?: number,
 ): Promise<RuntimeRecordTaskOpenedByUserResponse> {
-	return await getRuntimeTrpcClient(workspaceId).projects.recordTaskOpenedByUser.mutate({ workspaceId, taskId });
+	return await getRuntimeTrpcClient(workspaceId).projects.recordTaskOpenedByUser.mutate({
+		workspaceId,
+		taskId,
+		taskIncarnationCreatedAtEpochMs,
+	});
 }
 
 export async function fetchCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon(

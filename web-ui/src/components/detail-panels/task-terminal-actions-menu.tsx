@@ -43,7 +43,7 @@ export function TaskTerminalActionsMenu({
 				<button
 					type="button"
 					aria-label="任务操作"
-					className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-md border border-border-bright bg-surface-2/80 px-2 text-xs text-text-primary hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent active:bg-surface-2 data-[state=open]:bg-surface-2 max-[769px]:h-11 max-[769px]:w-11 max-[769px]:px-0"
+					className="inline-flex h-8 shrink-0 select-none items-center justify-center gap-1.5 rounded-md border border-border-bright bg-surface-2/80 px-2 text-xs text-text-primary hover:bg-surface-2 focus-visible:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent active:bg-surface-2 data-[state=open]:bg-surface-2 max-[769px]:h-11 max-[769px]:w-11 max-[769px]:px-0"
 				>
 					<ListChecks size={16} />
 					<span className="max-[769px]:hidden">任务操作</span>

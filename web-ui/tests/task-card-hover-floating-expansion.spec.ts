@@ -677,21 +677,28 @@ for (const viewportWidth of [360, 390]) {
 				const expectCollapsedToolbarAndUnobscuredTitle = async (cardIndex: number) => {
 					const card = rows.nth(cardIndex);
 					const cardToolbar = await taskCardActionToolbar(card);
-					await expect(cardToolbar).toHaveCSS("position", "fixed");
+					await expect(cardToolbar).toHaveCSS("position", "absolute");
 					await expect(cardToolbar).toHaveCSS("visibility", "visible");
 					await expect(cardToolbar).toHaveAttribute("data-task-card-action-toolbar-disclosure-state", "collapsed");
 					await expect(cardToolbar.getByRole("button")).toHaveCount(1);
 					await expect(cardToolbar.locator("[data-task-card-action-toolbar-expanded-actions]")).toBeHidden();
-					await expectTouchableAction(
-						cardToolbar.getByRole("button", { name: "显示任务操作", exact: true }),
-						`悬浮任务 ${cardIndex} 的触屏入口`,
-					);
+					const disclosureButton = cardToolbar.getByRole("button", { name: "显示任务操作", exact: true });
+					await expectTouchableAction(disclosureButton, `悬浮任务 ${cardIndex} 的触屏入口`);
+					const disclosureBounds = (await disclosureButton.boundingBox())!;
 					const title = card.locator("[data-task-card-title]");
 					await expect(title).toHaveText(`悬浮任务 ${cardIndex}`);
+					const titleBounds = (await title.boundingBox())!;
+					expect(titleBounds.x + titleBounds.width).toBeLessThanOrEqual(disclosureBounds.x + 1);
+					const metadataRow = card
+						.locator("[data-task-card-secondary-metadata-row], [data-task-card-compact-metadata-row]")
+						.first();
+					await expect(metadataRow).toBeVisible();
+					const metadataBounds = (await metadataRow.boundingBox())!;
+					expect(metadataBounds.x + metadataBounds.width).toBeLessThanOrEqual(disclosureBounds.x + 1);
 					await expect
 						.poll(() =>
 							title.evaluate((element) => {
-								// 采样实际文字矩形，不能用段落容器可见性代替文字未被 Portal 遮挡。
+								// 采样实际文字矩形，不能用段落容器可见性代替文字未被操作按钮遮挡。
 								const textRange = document.createRange();
 								textRange.selectNodeContents(element);
 								const textRects = [...textRange.getClientRects()].filter(
@@ -732,6 +739,7 @@ for (const viewportWidth of [360, 390]) {
 						await toolbar.getByRole("button", { name: "显示任务操作", exact: true }).tap();
 					}
 					await expect(toolbar).toHaveAttribute("data-task-card-action-toolbar-disclosure-state", "expanded");
+					await expect(toolbar).toHaveCSS("position", "fixed");
 					// 固定展开的行另有「收起成精简行」开关，与九个任务动作同列。
 					await expect(expandedActions.getByRole("button")).toHaveCount(actionNames.length + 1);
 					await expect(
@@ -803,6 +811,35 @@ for (const viewportWidth of [360, 390]) {
 				await page.screenshot({
 					path: test.info().outputPath(`${host}-${viewportWidth}px-complete-review-actions.png`),
 				});
+				expect(pageErrors).toEqual([]);
+			});
+
+			test(`${host}：触屏滚动时 ... 零延迟随卡移动、被吸顶 rail 遮挡时不穿透、展开后滚动自动收起`, async ({
+				page,
+			}) => {
+				const { scrollContainer, rows, pageErrors } = await mountHoverExpansionHarness(page, host, 0, false, true, [
+					"hover-0",
+				]);
+				const firstToolbar = await taskCardActionToolbar(rows.first());
+				await firstToolbar.getByRole("button", { name: "显示任务操作", exact: true }).tap();
+				await expect(firstToolbar).toHaveAttribute("data-task-card-action-toolbar-disclosure-state", "expanded");
+				await expect(firstToolbar).toHaveCSS("position", "fixed");
+
+				// 滚动列表：展开的触屏操作条立即自动收起，并回落卡片内原位定位；吸顶分组 rail 出现且不被下方卡片 ... 穿透。
+				await scrollContainer.evaluate((element) => {
+					element.scrollTop = 320;
+				});
+				await expect(firstToolbar).toHaveAttribute("data-task-card-action-toolbar-disclosure-state", "collapsed");
+				await expect(firstToolbar).toHaveCSS("position", "absolute");
+
+				const topRail = page.locator('.kb-stage-header-rail[data-edge="top"]').first();
+				await expect(topRail).toBeVisible();
+				const hitBelongsToRail = await topRail.evaluate((railElement) => {
+					const rect = railElement.getBoundingClientRect();
+					const hit = document.elementFromPoint(rect.right - 20, rect.top + rect.height / 2);
+					return rect.height > 0 && hit !== null && railElement.contains(hit);
+				});
+				expect(hitBelongsToRail).toBe(true);
 				expect(pageErrors).toEqual([]);
 			});
 		}

@@ -6,6 +6,17 @@ import { AgentRaisedUserDecisionHistoryPanel } from "@/components/detail-panels/
 import type { RuntimeAgentRaisedUserDecisionHistoryEntry } from "@/runtime/types";
 
 const listUserDecisionHistoryQueryMock = vi.hoisted(() => vi.fn());
+const toastErrorSpy = vi.hoisted(() => vi.fn());
+
+vi.mock("sonner", async () => {
+	const actual = await vi.importActual<typeof import("sonner")>("sonner");
+	return {
+		...actual,
+		toast: Object.assign(actual.toast, {
+			error: toastErrorSpy,
+		}),
+	};
+});
 
 vi.mock("@/runtime/trpc-client", () => ({
 	getRuntimeTrpcClient: () => ({
@@ -69,6 +80,7 @@ afterEach(() => {
 	root = null;
 	container = null;
 	listUserDecisionHistoryQueryMock.mockReset();
+	toastErrorSpy.mockReset();
 });
 
 async function renderHistoryPanel() {
@@ -114,7 +126,13 @@ describe("AgentRaisedUserDecisionHistoryPanel", () => {
 		expect(listUserDecisionHistoryQueryMock).toHaveBeenCalledTimes(1);
 		await act(async () => finishOldQuery({ historyEntries: [answeredInAgentTerminalEntry] }));
 		await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="展开问答记录"]')!.click());
-		expect(listUserDecisionHistoryQueryMock).toHaveBeenLastCalledWith({ taskId: "task-2" });
+		expect(listUserDecisionHistoryQueryMock).toHaveBeenLastCalledWith(
+			{ taskId: "task-2" },
+			expect.objectContaining({
+				signal: expect.any(AbortSignal),
+				context: { sendAsIndependentHttpRequest: true },
+			}),
+		);
 		expect(document.querySelector('[role="dialog"]')?.textContent).toContain("还没有已了结");
 		expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("交付终态");
 	});
@@ -126,7 +144,13 @@ describe("AgentRaisedUserDecisionHistoryPanel", () => {
 		await act(async () => {
 			host.querySelector<HTMLButtonElement>('button[aria-label="展开问答记录"]')?.click();
 		});
-		expect(listUserDecisionHistoryQueryMock).toHaveBeenCalledWith({ taskId: "task-1" });
+		expect(listUserDecisionHistoryQueryMock).toHaveBeenCalledWith(
+			{ taskId: "task-1" },
+			expect.objectContaining({
+				signal: expect.any(AbortSignal),
+				context: { sendAsIndependentHttpRequest: true },
+			}),
+		);
 		expect(host.textContent).toContain("这个任务里还没有已了结的 agent 提问");
 	});
 
@@ -224,5 +248,30 @@ describe("AgentRaisedUserDecisionHistoryPanel", () => {
 		expect(host.textContent).toContain("提问于");
 		expect(host.textContent).not.toContain("作答于");
 		expect(host.textContent).not.toContain("等了");
+	});
+
+	it("展开后组件卸载立即 abort 在途请求，且迟到的超时错误绝不弹 toast", async () => {
+		let rejectQuery!: (error: Error) => void;
+		let capturedSignal: AbortSignal | undefined;
+		listUserDecisionHistoryQueryMock.mockImplementationOnce(
+			(_input: { taskId: string }, options?: { signal?: AbortSignal }) => {
+				capturedSignal = options?.signal;
+				return new Promise((_resolve, reject) => {
+					rejectQuery = reject;
+				});
+			},
+		);
+		const host = await renderHistoryPanel();
+		await act(async () => {
+			host.querySelector<HTMLButtonElement>('button[aria-label="展开问答记录"]')?.click();
+		});
+		expect(capturedSignal?.aborted).toBe(false);
+		act(() => root?.unmount());
+		root = null;
+		expect(capturedSignal?.aborted).toBe(true);
+		await act(async () => {
+			rejectQuery(new Error("所属实例「M4 MM」在 20 秒内没有应答。"));
+		});
+		expect(toastErrorSpy).not.toHaveBeenCalled();
 	});
 });

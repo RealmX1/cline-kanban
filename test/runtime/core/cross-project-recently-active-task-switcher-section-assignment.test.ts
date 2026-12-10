@@ -1379,3 +1379,143 @@ describe("已有激活接续卡的来源卡：普通分组只显示接续卡，�
 		).toHaveLength(2);
 	});
 });
+
+describe("跨会话综合推进时间参与排序与时间窗，不影响 Cache warm 与 Running 主会话边界", () => {
+	const obs = (observedAtMs: number) => ({
+		observedAtMs,
+		evidenceKind: "persisted_agent_transcript" as const,
+		activityKind: "agent_output" as const,
+	});
+
+	it("Conversation progress 与 Recently touched 均综合 main / peer / by_the_way / former_main 推进时间排序", () => {
+		const entriesInProjects = [
+			inProject(
+				"alpha",
+				makeEntry("main-only", {
+					...USER_REVIEW_EXITED,
+					taskDescriptionLastUpdatedAt: NOW_MS - 10 * MINUTE_MS,
+					lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 5 * MINUTE_MS),
+					taskConversationSessionActivityObservations: [
+						{
+							sessionId: "main-only",
+							role: "main",
+							agentId: "codex",
+							lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 5 * MINUTE_MS),
+						},
+					],
+				}),
+			),
+			inProject(
+				"alpha",
+				makeEntry("peer-newer", {
+					...USER_REVIEW_EXITED,
+					taskDescriptionLastUpdatedAt: NOW_MS - 10 * MINUTE_MS,
+					lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 9 * MINUTE_MS),
+					taskConversationSessionActivityObservations: [
+						{
+							sessionId: "peer-newer",
+							role: "main",
+							agentId: "codex",
+							lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 9 * MINUTE_MS),
+						},
+						{
+							sessionId: "peer-session-1",
+							role: "task_collaborator",
+							agentId: "claude",
+							lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 2 * MINUTE_MS),
+						},
+					],
+				}),
+			),
+			inProject(
+				"alpha",
+				makeEntry("btw-newest", {
+					...USER_REVIEW_EXITED,
+					taskDescriptionLastUpdatedAt: NOW_MS - 10 * MINUTE_MS,
+					lastEffectiveAgentConversationActivityObservation: null,
+					taskConversationSessionActivityObservations: [
+						{
+							sessionId: "btw-newest",
+							role: "main",
+							agentId: "codex",
+							lastEffectiveAgentConversationActivityObservation: null,
+						},
+						{
+							sessionId: "btw-session-1",
+							role: "by_the_way",
+							agentId: "claude",
+							lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - MINUTE_MS),
+						},
+					],
+				}),
+			),
+			inProject(
+				"alpha",
+				makeEntry("former-main-newer", {
+					...USER_REVIEW_EXITED,
+					taskDescriptionLastUpdatedAt: NOW_MS - 10 * MINUTE_MS,
+					lastEffectiveAgentConversationActivityObservation: null,
+					taskConversationSessionActivityObservations: [
+						{
+							sessionId: "new-main",
+							role: "main",
+							agentId: "codex",
+							lastEffectiveAgentConversationActivityObservation: null,
+						},
+						{
+							sessionId: "former-main-newer",
+							role: "former_main",
+							agentId: "claude",
+							lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 3 * MINUTE_MS),
+						},
+					],
+				}),
+			),
+		];
+
+		const byProgress = assign(entriesInProjects, {
+			mode: "most_recent_conversation_progress_only",
+		});
+		expect(remainingTaskIds(byProgress)).toEqual(["btw-newest", "peer-newer", "former-main-newer", "main-only"]);
+
+		const byTouched = assign(entriesInProjects, {
+			mode: "most_recently_touched_by_conversation_progress_or_user_open_or_description_edit",
+		});
+		expect(remainingTaskIds(byTouched)).toEqual(["btw-newest", "peer-newer", "former-main-newer", "main-only"]);
+	});
+
+	it("侧会话刚刚有推进不会把主会话已冷的卡片推入 Cache warm 或 Running", () => {
+		const sections = assign([
+			inProject(
+				"alpha",
+				makeEntry("side-fresh-main-cold", {
+					...USER_REVIEW_EXITED,
+					columnId: "review",
+					taskDescriptionLastUpdatedAt: NOW_MS - 2 * DAY_MS,
+					lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 2 * DAY_MS),
+					lastAgentConversationPromptCacheReferenceObservation: {
+						observedAtMs: NOW_MS - 2 * DAY_MS,
+						evidenceKind: "main_agent_conversation_request_processing_cache_reference_estimate",
+					},
+					taskConversationSessionActivityObservations: [
+						{
+							sessionId: "side-fresh-main-cold",
+							role: "main",
+							agentId: "claude",
+							lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 2 * DAY_MS),
+						},
+						{
+							sessionId: "peer-hot",
+							role: "task_collaborator",
+							agentId: "claude",
+							lastEffectiveAgentConversationActivityObservation: obs(NOW_MS - 5_000),
+						},
+					],
+				}),
+			),
+		]);
+		expect(sections.runningEntries).toEqual([]);
+		expect(sections.promptCacheWarmAwaitingUserEntries).toEqual([]);
+		expect(remainingTaskIds(sections)).toEqual(["side-fresh-main-cold"]);
+	});
+});

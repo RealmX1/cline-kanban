@@ -7,7 +7,6 @@ import type {
 import { doesTaskConversationSessionBelongToCardByDeclaredOwnership } from "../core/in-progress-task-detail-projection";
 import { isTaskCardMovedOutToPeerInstance } from "../core/peer-task-claim-contract";
 import { isNeverStartedPlaceholderTaskSessionSummary } from "../core/session-activity";
-import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
 import type { WorkspaceAgentConversationProgressAndOwnershipSnapshot } from "../state/workspace-agent-conversation-progress-observed-at-reader";
 
 /** 每个注册项目的原始输入：projectId + 展示名 + 已加载的 board（加载失败为 null，将被跳过）+ 各任务的对话推进时刻。 */
@@ -114,6 +113,23 @@ export function projectAllProjectsTaskSearchIndex(
 		if (!project.board) {
 			continue;
 		}
+		// 综合归属同一张卡的全部合法对话会话（main / task_collaborator / by_the_way / former_main）的最大推进时间：
+		// - declaredOwner === null（metadata 存在但缺合法 workspaceTaskId）→ 拒绝归属；
+		// - declaredOwner === undefined（无 metadata 的 legacy 会话）→ 仅归属 card.id === sessionId；
+		// - typeof declaredOwner === "string" → 归属 card.id === declaredOwner。
+		const maxConversationProgressObservedAtByCardId = new Map<string, number>();
+		for (const [sessionId, observedAtMs] of project.agentConversationProgressObservedAtByTaskId.entries()) {
+			const declaredOwner = project.workspaceTaskIdByConversationSessionId?.get(sessionId);
+			if (declaredOwner === null) continue;
+			const owningCardId = declaredOwner ?? sessionId;
+			if (!doesTaskConversationSessionBelongToCardByDeclaredOwnership(owningCardId, sessionId, declaredOwner)) {
+				continue;
+			}
+			const previousMax = maxConversationProgressObservedAtByCardId.get(owningCardId);
+			if (previousMax === undefined || observedAtMs > previousMax) {
+				maxConversationProgressObservedAtByCardId.set(owningCardId, observedAtMs);
+			}
+		}
 		const tasks: RuntimeAllProjectsTaskSearchIndexResponse["projects"][number]["tasks"] = [];
 		for (const column of project.board.columns) {
 			for (const card of column.cards) {
@@ -128,15 +144,7 @@ export function projectAllProjectsTaskSearchIndex(
 					updatedAt: card.updatedAt,
 					agentId: card.agentId ?? null,
 					mostRecentlyLaunchedAgentSessionAgentId: card.mostRecentlyLaunchedAgentSessionAgentId ?? null,
-					agentConversationProgressObservedAt: doesTaskConversationSessionBelongToCardByDeclaredOwnership(
-						card.id,
-						resolveMainTaskConversationSessionId(card),
-						project.workspaceTaskIdByConversationSessionId?.get(resolveMainTaskConversationSessionId(card)),
-					)
-						? (project.agentConversationProgressObservedAtByTaskId.get(
-								resolveMainTaskConversationSessionId(card),
-							) ?? null)
-						: null,
+					agentConversationProgressObservedAt: maxConversationProgressObservedAtByCardId.get(card.id) ?? null,
 				});
 			}
 		}

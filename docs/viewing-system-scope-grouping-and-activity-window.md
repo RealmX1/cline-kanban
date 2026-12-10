@@ -50,12 +50,20 @@
 
 两种分组共用的规则：
 
-- **Pinned 是副本分区**（`membership: "copy_of_main_rows"`），不独占；任务同时出现在它的主分区里。点 Pinned 行打开任务，并把主分区里那一行滚进视野、脉冲高亮。
+- **Pinned 是副本分区**（`membership: "copy_of_main_rows"`），不独占；任务同时出现在它的主分区里。点 Pinned 行打开任务，并把主分区里那一行滚进视野、脉冲高亮。Pinned 内按 Initiative 分组，组头显示成员与 revisit 到期数；扁平显示顺序仍是导航、定位和顺序锁的唯一事实。
+- **Initiative 是跨 project 的单父结构容器**，不是可执行 Task：卡片可选 `taskInitiativeId`，无独立 Stage、会话或 worktree。runtime 级 registry 支持创建、改名、目标描述、归档 / 恢复；归档保留归属且不能接新分配。首版只组织 Pinned，不给 Initiative 独立置顶或向成员继承关注；其他实例只读所属 runtime 给出的摘要。
 - **Shelved 独占**，优先于原 Stage 与 Pinned；保留真实 Stage（`docs/task-shelving-state-and-display-groups.md`）。
 - **已迁出**（`peer_moved_out`）是独立的独占分区，排在 Shelved 之后，默认收起，空时隐藏。「接续卡已激活时，来源卡按已迁出处理」的判据（`collectActivePeerClaimSuccessorsBySupersededSourceTaskIncarnationKey`）在 core，两种分组共用。这个分区里的行都按只读墓碑显示与打开（不显示运行与未读角标、不给置顶），包括卡上还没写 released 的推断来源卡：行点击、Alt+↑/↓ 与移入 Validation 后的邻项接续都经 `openViewingSystemRowAsFocusedTask` 以 `read_only_task_detail` 意图打开详情；不带意图的入口（访问历史、搜索）由打开入口查 App 算出的「只以已迁出出现」代次集合，同样打开只读详情，不按整板上的 Backlog 卡开编辑器。
 - Action 分组包装原有的 `assignCrossProjectTaskSwitcherSections`，各分区语义不变（`docs/context-cross-project-recently-active-task-switcher.md`）。
 
 分组是一份**独立**状态：切范围不改分组，也不按范围分别记忆。持久化方式与范围相同，sessionStorage 每个标签页一份，localStorage 只作新标签页的默认值（`use-per-browser-tab-persisted-preference.ts`）。部署后首次的初值从当时的范围一次性推出（All → Action，单项目 → Stage），推导顺序：本标签页 session 的分组 → 本标签页 session 的范围 → localStorage → 新标签页默认范围（`use-viewing-system-view-preferences.ts`）。
+
+## Initiative 与 revisit
+
+- Initiative 元数据在 runtime 级 `initiatives.json`，任务归属在卡片上随项目迁移；永久删除卡片不会留下需要另清的成员引用。归属变更走 `taskCardAction.setTaskInitiativeMembershipOfTaskCard`，带 incarnation，旧整板快照不能抹掉 runtime 最新归属。
+- 新置顶默认 3 天 revisit，可选 1 / 7 天或永久关注；旧置顶缺少 `taskPinboardPinRevisitWithinMs`，保持永久关注。`max(置顶时刻, lastOpenedByUserAt)` 是本轮关注起点，实际打开任务重新计时，hover 和 agent 活动不算。
+- revisit 到期只提高可见性：Pinned 行与所属 Initiative 显示到期信息并优先排序，**不自动清除、不自动搁置、不改 Stage、未读或任务内容时间**。它不是硬 deadline 或系统通知。
+- Initiative 组按最早到期排序，组内到期任务优先；无归属任务在 `No initiative`，解析不到的归属明确标为 unavailable，不混入无归属。
 
 ## 时间窗与排序
 
@@ -74,7 +82,7 @@
 ## 分区展开、顺序锁与导航
 
 - 展开态按分区 ID 统一持久化（`kanban.viewing-system-section-expanded-overrides.v1`），首页列与 Focus View 竖排共用；旧的 Pinned / Running / Shelved 展开键一次性迁移过来。缺省见分区呈现声明（Running、Done、Shelved、已迁出默认收起）。
-- **显示顺序锁**：按住 Option 连续切换、或指针停在列表内时，按时间排序的分区冻结显示顺序：新条目追加到末尾，失效的立即移除；松开 Option、指针离开、失焦、页面隐藏或视图参数变化后恢复实时排序。锁的配置键用范围身份（不是成员列表），成员上下线不解锁。范围身份优先取可见同源组的分组键；可见成员只剩当前项目时，再看不剔除不可用项目的分组（同源组另一台设备掉线不算换范围），两边都只有它自己时才是 `project:<id>`。
+- **显示顺序锁**：按住 Option 连续切换、或指针停在列表内时，按时间排序的分区以及 Pinned 的 Initiative / revisit 动态顺序冻结：新条目追加到末尾的 `New during lock` 临时组，失效的立即移除；松开 Option、指针离开、失焦、页面隐藏或视图参数变化后恢复实时分组与排序。锁定期间组归属也冻结，扁平导航与实际渲染共用同一顺序。松开 Option、指针离开、失焦、页面隐藏或视图参数变化后恢复实时排序。锁的配置键用范围身份（不是成员列表），成员上下线不解锁。范围身份优先取可见同源组的分组键；可见成员只剩当前项目时，再看不剔除不可用项目的分组（同源组另一台设备掉线不算换范围），两边都只有它自己时才是 `project:<id>`。
 - **相邻任务热键** `Option/Alt + ↑/↓` 按可见分区的显示顺序循环（`use-viewing-system-focus-view-adjacent-task-keyboard-navigation.ts`），两种范围、两种分组同一条规则；Backlog 行打开编辑器，不参与。
 - **移入 Validation 后**：焦点接到它在**同一分区**的邻项（下一项，没有就上一项），Stage 分组是同阶段，Action 分组是同分区（`use-viewing-system-same-section-neighbor-focus-navigation-after-validation-move.ts`）；不接管时焦点留在原任务上。
 

@@ -57,7 +57,7 @@ export interface NativeTranscriptReadHandle {
 	close(): Promise<void>;
 	hashPrefix?(endByteOffset: number): Promise<string>;
 	streamingRangeReads?: boolean;
-	scanPrefix?(endByteOffset: number, inspectChunk: (chunk: Uint8Array) => void): Promise<void>;
+	scanPrefix?(endByteOffset: number, inspectChunk: (chunk: Uint8Array) => unknown): Promise<void>;
 }
 export interface CodexTranscriptReadSource extends NativeTranscriptReadHandle {
 	/** 始终是原生存储路径，私有快照不能参与会话身份或续跑。 */
@@ -360,21 +360,26 @@ export function createCodexTranscriptReadSourceCache(options: { maximumCachedDec
 						)
 							throw new CodexTranscriptSourceChangedError();
 					};
-					const streamPrefix = async (end: number, onChunk: (chunk: Uint8Array, position: number) => void) => {
+					const streamPrefix = async (end: number, onChunk: (chunk: Uint8Array, position: number) => unknown) => {
 						await assertUnchanged();
 						await withDecodeSlot(async () => {
 							metrics.streamReadCount += 1;
 							let position = 0;
+							let stoppedEarly = false;
 							for await (const chunk of readCodexDecodedTranscriptChunks(
 								sourceHandle,
 								nativePath,
 								metadata.size,
 							)) {
-								onChunk(chunk.subarray(0, Math.max(0, end - position)), position);
+								const keepGoing = onChunk(chunk.subarray(0, Math.max(0, end - position)), position);
 								position += chunk.length;
+								if (keepGoing === false) {
+									stoppedEarly = true;
+									break;
+								}
 								if (position >= end) break;
 							}
-							if (position < end) throw new CodexTranscriptSourceChangedError();
+							if (!stoppedEarly && position < end) throw new CodexTranscriptSourceChangedError();
 						});
 						await assertUnchanged();
 					};

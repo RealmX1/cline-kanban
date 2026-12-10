@@ -2,7 +2,7 @@ import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeBoardCard, RuntimeTaskNameSuggestionResponse } from "../../src/core/api-contract";
-import { updateTask } from "../../src/core/task-board-mutations";
+import { resolveTaskDescriptionLastUpdatedAt, updateTask } from "../../src/core/task-board-mutations";
 import {
 	loadPersistedWorkspaceStateById,
 	loadWorkspaceContext,
@@ -114,5 +114,75 @@ describe("运行时持久任务命名", () => {
 		});
 		expect((await f.readCard())?.title).toBe("[FIX]自动名称");
 		expect(naming).toHaveBeenCalledOnce();
+	});
+	it("自动命名回填只改标题与版本，保留 Codex 权限选型来源且不把旧卡顶到 Backlog 顶部", async () => {
+		const f = await scenario();
+		const oldCardWithoutDescriptionTimestamp: RuntimeBoardCard = {
+			...f.card,
+			id: "old01",
+			agentId: "codex",
+			taskAgentPermissionMode: "bypass_all_permission_prompts",
+			codexConfigurationPermissionSelectionSource: "profile",
+			createdAt: 100,
+			updatedAt: 200,
+		};
+		const newCardWithDescriptionTimestamp: RuntimeBoardCard = {
+			...f.card,
+			id: "new01",
+			agentId: "antigravity",
+			taskAgentPermissionMode: "bypass_all_permission_prompts",
+			createdAt: 300,
+			updatedAt: 300,
+			taskDescriptionLastUpdatedAt: 300,
+		};
+		const sameTitleCard: RuntimeBoardCard = {
+			...f.card,
+			id: "same1",
+			title: "[FIX]自动名称",
+			createdAt: 400,
+			updatedAt: 400,
+			taskDescriptionLastUpdatedAt: 400,
+		};
+		await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+			board: {
+				...state.board,
+				columns: state.board.columns.map((column) =>
+					column.id === "backlog"
+						? {
+								...column,
+								cards: [newCardWithDescriptionTimestamp, oldCardWithoutDescriptionTimestamp, sameTitleCard],
+							}
+						: column,
+				),
+			},
+			value: undefined,
+		}));
+		vi.spyOn(suggestions, "suggestTaskNamesFromTaskDescription").mockResolvedValue(suggested);
+		await requestAutomaticTaskNameBackfill(f.scope, oldCardWithoutDescriptionTimestamp);
+		await requestAutomaticTaskNameBackfill(f.scope, newCardWithDescriptionTimestamp);
+		await requestAutomaticTaskNameBackfill(f.scope, sameTitleCard);
+		await reconcileAutomaticTaskNameBackfills();
+
+		const readById = async (id: string) =>
+			(await loadPersistedWorkspaceStateById(f.scope.workspaceId)).board.columns
+				.flatMap((column) => column.cards)
+				.find((entry) => entry.id === id);
+
+		await vi.waitFor(async () => {
+			expect((await readById("old01"))?.title).toBe("[FIX]自动名称");
+			expect((await readById("new01"))?.title).toBe("[FIX]自动名称");
+		});
+		const updatedOld = await readById("old01");
+		const updatedNew = await readById("new01");
+		const untouchedSame = await readById("same1");
+		expect(updatedOld?.codexConfigurationPermissionSelectionSource).toBe("profile");
+		expect(updatedOld?.taskNameVersion).toBe(1);
+		expect(updatedOld?.taskDescriptionLastUpdatedAt).toBe(200);
+		expect(updatedOld ? resolveTaskDescriptionLastUpdatedAt(updatedOld) : null).toBe(200);
+		expect(updatedNew?.codexConfigurationPermissionSelectionSource).toBeUndefined();
+		expect(updatedNew?.taskNameVersion).toBe(1);
+		expect(updatedNew?.taskDescriptionLastUpdatedAt).toBe(300);
+		expect(untouchedSame?.taskNameVersion).toBeUndefined();
+		expect(untouchedSame?.updatedAt).toBe(400);
 	});
 });

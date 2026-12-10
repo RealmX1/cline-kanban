@@ -4,6 +4,12 @@ import type {
 	RuntimeTaskConversationSessionRenameRequest,
 } from "@/runtime/types";
 
+export async function lookupTaskConversationSessionCreation(
+	workspaceId: string,
+	request: RuntimeTaskConversationSessionCreateRequest,
+) {
+	return getRuntimeTrpcClient(workspaceId).runtime.lookupTaskConversationSessionCreation.query(request);
+}
 export async function submitOrRecoverTaskConversationSessionCreation(
 	workspaceId: string,
 	request: RuntimeTaskConversationSessionCreateRequest,

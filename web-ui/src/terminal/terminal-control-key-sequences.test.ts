@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
+	resolveHarnessSpecificControlKeyDefinition,
+	TERMINAL_ALT_M_SEQUENCE,
 	TERMINAL_CONTROL_KEY_DEFINITIONS_BY_ID,
 	TERMINAL_VIRTUAL_KEY_BAR_ACTION_KEY_IDS,
 	TERMINAL_VIRTUAL_KEY_BAR_DIRECTIONAL_CLUSTER_ROWS,
@@ -85,5 +87,19 @@ describe("terminal control key sequences", () => {
 			expect(definition.label.length).toBeGreaterThan(0);
 			expect(definition.accessibleDescription.length).toBeGreaterThan(0);
 		}
+	});
+
+	it("maps harness-specific single-purpose actions by agentId without exposing raw shortcuts on unrelated harnesses", () => {
+		const antigravitySteer = resolveHarnessSpecificControlKeyDefinition("antigravity", "steer_immediately");
+		expect(antigravitySteer).not.toBeNull();
+		expect(antigravitySteer?.label).toBe("即发");
+		expect(antigravitySteer?.inputSequences).toEqual([TERMINAL_ALT_M_SEQUENCE]);
+		expect(TERMINAL_ALT_M_SEQUENCE).toBe("\u001bm");
+		expect(antigravitySteer?.supportsAutoRepeatOnLongPress).toBe(false);
+		expect(antigravitySteer?.isDestructive).toBe(false);
+
+		expect(resolveHarnessSpecificControlKeyDefinition("codex", "steer_immediately")).toBeNull();
+		expect(resolveHarnessSpecificControlKeyDefinition("claude", "steer_immediately")).toBeNull();
+		expect(resolveHarnessSpecificControlKeyDefinition(null, "steer_immediately")).toBeNull();
 	});
 });

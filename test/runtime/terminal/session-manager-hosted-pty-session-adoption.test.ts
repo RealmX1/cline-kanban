@@ -865,7 +865,7 @@ describe("TerminalSessionManager planned handover restart", () => {
 			});
 			const inspect = vi.spyOn(
 				previousRuntime.previousRuntimeManager,
-				"inspectCodexNativeTurnBeforeReviewSessionReclamation",
+				"inspectNativeExecutionBeforeReviewSessionReclamation",
 			);
 			if (eligibility === "failed") inspect.mockRejectedValue(new Error("原生状态暂时不可读"));
 			else inspect.mockResolvedValue(eligibility);
@@ -1084,6 +1084,88 @@ describe("TerminalSessionManager planned handover restart", () => {
 			}
 		},
 	);
+
+	it("clears orphanReclamationEligibleAt on handover detach and carries Antigravity native background work observation across restart", async () => {
+		const taskId = "agy-handover-bg-work";
+		const pid = 4548;
+		const previous = await startHostedTaskSessionInPreviousRuntime({
+			taskId,
+			pid,
+			prompt: "",
+			agentId: "antigravity",
+		});
+		const manager = new TerminalSessionManager();
+		try {
+			const incarnation = previous.previousRuntimeManager.getSummary(taskId)?.runtimeSessionIncarnationId;
+			const convId = "cccccccc-3333-4333-8333-cccccccccccc";
+			// 模态 permission + 后台任务运行中：虽然处于 user turn（账本返回非空期限），detach 前核验必须把孤儿期限清为 null
+			previous.emitOutput(`\u001b]0;kanban-agy ${incarnation} permission ${convId} bg=1,0,0\u0007`);
+			expect(previous.previousRuntimeManager.getSummary(taskId)?.userTurnKind).toBe("permission");
+
+			await previous.previousRuntimeManager.detachHostedPtySessionsForRuntimeHandover({
+				readHostedSessionOrphanReclamationEligibleAtEpochMs: () => 1_796_751_781_500,
+			});
+			expect(previous.handle.publishedHostedSessionOrphanReclamationEligibleAtEpochMsList.at(-1)).toBeNull();
+
+			// 新 runtime 接管后仍保留后台任务观察态，继续推迟回收；收到 bg=0,0,0 后放行
+			const { candidate, emitLiveOutput } = createFakeAdoptionCandidate({
+				taskId,
+				pid,
+				terminalSessionAdoptionRecord: previous.readLatestPublishedAdoptionRecord(),
+				catchUpOutputTexts: [],
+			});
+			manager.hydrateFromRecord({}, new Set([taskId]));
+			const [outcome] = await manager.adoptHostedTerminalPtySessionsAfterRuntimeRestart([candidate]);
+			expect(outcome?.adoptionOutcome).toBe("adopted_running_session");
+			expect(await manager.inspectNativeExecutionBeforeReviewSessionReclamation(taskId)).toBe("defer_reclamation");
+
+			emitLiveOutput(`\u001b]0;kanban-agy ${incarnation} idle ${convId} bg=0,0,0\u0007`);
+			expect(manager.getSummary(taskId)?.userTurnKind).toBe("review");
+			expect(await manager.inspectNativeExecutionBeforeReviewSessionReclamation(taskId)).toBe("allow_reclamation");
+		} finally {
+			previous.previousRuntimeManager.dispose();
+			manager.dispose();
+		}
+	});
+
+	it("replays Antigravity background work transitions during adoption catch-up (bg=1 -> stays agent, bg=0 -> allows review & reclamation)", async () => {
+		const taskId = "agy-catchup-bg-work";
+		const pid = 4549;
+		const previous = await startHostedTaskSessionInPreviousRuntime({
+			taskId,
+			pid,
+			prompt: "",
+			agentId: "antigravity",
+		});
+		const manager = new TerminalSessionManager();
+		try {
+			const incarnation = previous.previousRuntimeManager.getSummary(taskId)?.runtimeSessionIncarnationId;
+			const convId = "dddddddd-4444-4444-8444-dddddddddddd";
+			previous.emitOutput(`\u001b]0;kanban-agy ${incarnation} working ${convId} bg=1,0,0\u0007`);
+			await previous.previousRuntimeManager.detachHostedPtySessionsForRuntimeHandover({
+				readHostedSessionOrphanReclamationEligibleAtEpochMs: () => null,
+			});
+			const { candidate, emitLiveOutput } = createFakeAdoptionCandidate({
+				taskId,
+				pid,
+				terminalSessionAdoptionRecord: previous.readLatestPublishedAdoptionRecord(),
+				catchUpOutputTexts: [`\u001b]0;kanban-agy ${incarnation} idle ${convId} bg=1,0,0\u0007`],
+			});
+			manager.hydrateFromRecord({}, new Set([taskId]));
+			const [outcome] = await manager.adoptHostedTerminalPtySessionsAfterRuntimeRestart([candidate]);
+			expect(outcome?.adoptionOutcome).toBe("adopted_running_session");
+			expect(manager.getSummary(taskId)?.turnOwner).toBe("agent");
+			expect(await manager.inspectNativeExecutionBeforeReviewSessionReclamation(taskId)).toBe("defer_reclamation");
+
+			emitLiveOutput(`\u001b]0;kanban-agy ${incarnation} idle ${convId} bg=0,0,0\u0007`);
+			expect(manager.getSummary(taskId)?.turnOwner).toBe("user");
+			expect(manager.getSummary(taskId)?.userTurnKind).toBe("review");
+			expect(await manager.inspectNativeExecutionBeforeReviewSessionReclamation(taskId)).toBe("allow_reclamation");
+		} finally {
+			previous.previousRuntimeManager.dispose();
+			manager.dispose();
+		}
+	});
 
 	it("adopts from the checkpoint: restores the screen, resumes output from the checkpoint offset and does not nudge a redraw", async () => {
 		const { previousRuntime, checkpoint } = await detachAfterOutput({ taskId: "task-handover-adopt", pid: 9292 });

@@ -105,36 +105,51 @@ export async function readTaskLastOpenedByUserAtByTaskId(
 	return await loadCachedTaskLastOpenedByUserRecords(workspaceId);
 }
 
+async function writeTaskLastOpenedByUserRecord(
+	workspaceId: string,
+	taskId: string,
+	openedAt: number,
+): Promise<boolean> {
+	await assertWorkspaceBackgroundStateWritesAreAllowed(workspaceId);
+	const records = await loadCachedTaskLastOpenedByUserRecords(workspaceId);
+	const previousOpenedAt = records.get(taskId);
+	if (previousOpenedAt !== undefined && previousOpenedAt >= openedAt) {
+		return false;
+	}
+	const nextRecords = new Map(records);
+	nextRecords.set(taskId, openedAt);
+	const cappedRecords =
+		nextRecords.size <= MAX_TASK_LAST_OPENED_BY_USER_RECORDS_PER_WORKSPACE
+			? nextRecords
+			: new Map(
+					[...nextRecords.entries()]
+						.sort((left, right) => right[1] - left[1])
+						.slice(0, MAX_TASK_LAST_OPENED_BY_USER_RECORDS_PER_WORKSPACE),
+				);
+	await lockedFileSystem.writeJsonFileAtomic(
+		getTaskLastOpenedByUserRecordPath(workspaceId),
+		Object.fromEntries(cappedRecords),
+		{ lock: null },
+	);
+	cachedRecordsByWorkspaceId.set(workspaceId, cappedRecords);
+	return true;
+}
+
 // 返回 true = 记录有变化（调用方据此决定是否广播）。时钟回拨时只前进不后退。
 export async function recordTaskLastOpenedByUser(
 	workspaceId: string,
 	taskId: string,
 	openedAt: number,
 ): Promise<boolean> {
-	return await enqueueWrite(workspaceId, async () => {
-		const records = await loadCachedTaskLastOpenedByUserRecords(workspaceId);
-		const previousOpenedAt = records.get(taskId);
-		if (previousOpenedAt !== undefined && previousOpenedAt >= openedAt) {
-			return false;
-		}
-		const nextRecords = new Map(records);
-		nextRecords.set(taskId, openedAt);
-		const cappedRecords =
-			nextRecords.size <= MAX_TASK_LAST_OPENED_BY_USER_RECORDS_PER_WORKSPACE
-				? nextRecords
-				: new Map(
-						[...nextRecords.entries()]
-							.sort((left, right) => right[1] - left[1])
-							.slice(0, MAX_TASK_LAST_OPENED_BY_USER_RECORDS_PER_WORKSPACE),
-					);
-		await lockedFileSystem.writeJsonFileAtomic(
-			getTaskLastOpenedByUserRecordPath(workspaceId),
-			Object.fromEntries(cappedRecords),
-			{ lock: null },
-		);
-		cachedRecordsByWorkspaceId.set(workspaceId, cappedRecords);
-		return true;
-	});
+	return await enqueueWrite(workspaceId, () => writeTaskLastOpenedByUserRecord(workspaceId, taskId, openedAt));
+}
+
+export async function recordTaskLastOpenedByUserWithinPausedWrites(
+	workspaceId: string,
+	taskId: string,
+	openedAt: number,
+): Promise<boolean> {
+	return await writeTaskLastOpenedByUserRecord(workspaceId, taskId, openedAt);
 }
 
 // 测试与 workspace 删除用：丢掉内存缓存，下次从盘重读。

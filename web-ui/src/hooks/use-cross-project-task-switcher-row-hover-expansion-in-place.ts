@@ -124,6 +124,7 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 				) &&
 				document.activeElement === focusedInteraction.element &&
 				(focusedInteraction.element.matches(":focus-visible") ||
+					focusedInteraction.element.matches("select") ||
 					focusedInteraction.element.closest(
 						"[role='dialog'], [role='alertdialog'], [role='menu'], [role='listbox']",
 					)),

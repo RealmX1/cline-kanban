@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TerminalVirtualKeyInputBar } from "@/components/detail-panels/terminal-virtual-key-input-bar";
 import {
+	TERMINAL_ALT_M_SEQUENCE,
 	TERMINAL_ARROW_DOWN_SEQUENCE,
 	TERMINAL_ESCAPE_SEQUENCE,
 	TERMINAL_INTERRUPT_AND_CLEAR_INPUT_LINE_SEQUENCE,
@@ -399,5 +400,26 @@ describe("TerminalVirtualKeyInputBar", () => {
 		expect(
 			document.documentElement.style.getPropertyValue("--kb-terminal-virtual-key-bar-viewport-bottom-inset"),
 		).toBe(`${BAR_HEIGHT_PX + contentBelowBarHeightPx}px`);
+	});
+
+	it("renders the semantic steer_immediately key paired with Enter for antigravity and sends Alt+M once without auto-repeat", () => {
+		act(() => {
+			root.render(<TerminalVirtualKeyInputBar taskId={TASK_ID} agentId="antigravity" />);
+		});
+		const steerButton = findKeyCap(container, "立即发送给 Agent（不等待当前回复结束，Alt+M）");
+		expect(steerButton.textContent).toBe("即发");
+		const submitGroup = container.querySelector('[data-terminal-virtual-key-group="submit"]');
+		expect(submitGroup?.querySelectorAll("button").length).toBe(2);
+
+		pressAndRelease(steerButton, 3_000);
+		expect(sentSequences).toEqual([TERMINAL_ALT_M_SEQUENCE]);
+
+		act(() => {
+			root.render(<TerminalVirtualKeyInputBar taskId={TASK_ID} agentId="codex" />);
+		});
+		expect(container.querySelector('button[aria-label*="Alt+M"]')).toBeNull();
+		expect(
+			container.querySelector('[data-terminal-virtual-key-group="submit"]')?.querySelectorAll("button").length,
+		).toBe(1);
 	});
 });

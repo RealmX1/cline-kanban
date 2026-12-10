@@ -1,37 +1,73 @@
-import { useLayoutEffect, useRef } from "react";
-import { AgentConversationChatMessageItem } from "@/components/detail-panels/agent-conversation-chat-message-item";
+import { Download, RotateCcw, X } from "lucide-react";
+import { useCallback, useLayoutEffect, useRef } from "react";
+import { formatCompactByteLength } from "@/components/detail-panels/agent-conversation-chat-message-item";
+import { AgentConversationTimeline } from "@/components/detail-panels/agent-conversation-timeline";
 import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
 import { useTaskConversationHistory } from "@/hooks/use-task-conversation-history";
+import type { RuntimeTaskConversationHistoryBodyLocator } from "@/runtime/types";
 
 export function ReadOnlyTaskConversationHistoryPanel({
 	workspaceId,
 	workspaceTaskId,
 	taskConversationSessionId,
+	taskIncarnationCreatedAtEpochMs,
 	onRestoreTask,
 }: {
 	workspaceId: string | null;
 	workspaceTaskId: string;
 	taskConversationSessionId: string;
+	taskIncarnationCreatedAtEpochMs?: number | null;
 	onRestoreTask?: () => void;
 }) {
-	const history = useTaskConversationHistory({ workspaceId, workspaceTaskId, taskConversationSessionId });
+	const history = useTaskConversationHistory({
+		workspaceId,
+		workspaceTaskId,
+		taskConversationSessionId,
+		taskIncarnationCreatedAtEpochMs,
+		detailLevel: "skeleton",
+		primaryMessageLimit: 20,
+	});
+	const handleLoadDeferredBodies = useCallback(
+		(locators: readonly RuntimeTaskConversationHistoryBodyLocator[]) => {
+			void history.loadMessageBodies(locators);
+		},
+		[history.loadMessageBodies],
+	);
 	const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 	const olderPageScrollHeightRef = useRef<number | null>(null);
 	const initiallyScrolledIdentityRef = useRef<string | null>(null);
+
 	useLayoutEffect(() => {
 		if (history.error || !history.page) olderPageScrollHeightRef.current = null;
 	}, [history.error, history.page]);
+
 	useLayoutEffect(() => {
 		const container = scrollContainerRef.current;
 		if (!container || !history.page) return;
-		if (olderPageScrollHeightRef.current !== null) {
+		if (olderPageScrollHeightRef.current !== null && !history.isLoading && !history.isRefreshing) {
 			container.scrollTop += container.scrollHeight - olderPageScrollHeightRef.current;
 			olderPageScrollHeightRef.current = null;
-		} else if (initiallyScrolledIdentityRef.current !== history.identity) {
+		} else if (
+			initiallyScrolledIdentityRef.current !== history.identity &&
+			!history.isLoading &&
+			!history.isRefreshing
+		) {
 			container.scrollTop = container.scrollHeight;
 			initiallyScrolledIdentityRef.current = history.identity;
 		}
-	}, [history.identity, history.page]);
+	}, [history.identity, history.isLoading, history.isRefreshing, history.page]);
+
+	const isOfflineCacheMode = history.cacheFallbackMode === "offline_cache";
+	const isDownloadingOfflineCache =
+		history.offlineDownloadState.status === "fetching_skeleton" ||
+		history.offlineDownloadState.status === "fetching_bodies";
+	const canDownloadOfflineCache =
+		!isOfflineCacheMode &&
+		!isDownloadingOfflineCache &&
+		Boolean(history.page && history.page.availability !== "unavailable") &&
+		!history.deferredSummary.isFullyCached;
+
 	return (
 		<section
 			aria-label="会话历史"
@@ -41,31 +77,73 @@ export function ReadOnlyTaskConversationHistoryPanel({
 			<div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2 text-xs text-text-secondary">
 				<span className="font-medium text-text-primary">会话历史</span>
 				<span>Done · 只读</span>
-				<Button
-					size="sm"
-					variant="ghost"
-					className="ml-auto"
-					disabled={history.isLoading}
-					onClick={() => {
-						initiallyScrolledIdentityRef.current = null;
-						void history.refresh();
-					}}
-				>
-					刷新历史
-				</Button>
-				{onRestoreTask ? (
-					<Button size="sm" variant="ghost" onClick={onRestoreTask}>
-						恢复任务
-					</Button>
+				{history.isRefreshing && !history.isLoading ? (
+					<span className="inline-flex items-center gap-1">
+						<Spinner size={11} />
+						后台同步中…
+					</span>
+				) : history.deferredSummary.isFullyCached ? (
+					<span>已完整离线缓存</span>
 				) : null}
-			</div>
-			<div ref={scrollContainerRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
-				<p className="text-xs text-text-secondary">任务已完成。恢复任务后可继续对话。</p>
-				{history.page?.nextCursor ? (
+				<div className="ml-auto flex flex-wrap items-center gap-1.5">
+					{canDownloadOfflineCache ? (
+						<Button
+							size="sm"
+							variant="ghost"
+							icon={<Download size={13} />}
+							onClick={() => {
+								void history.downloadFullOfflineCache();
+							}}
+						>
+							{history.deferredSummary.estimatedRemainingBytes > 0
+								? `下载离线缓存（约 ${formatCompactByteLength(history.deferredSummary.estimatedRemainingBytes)}）`
+								: "下载离线缓存"}
+						</Button>
+					) : null}
+					{isDownloadingOfflineCache ? (
+						<span className="inline-flex items-center gap-1 rounded border border-border bg-surface-1 px-2 py-0.5">
+							<Spinner size={11} />
+							<span>
+								{history.offlineDownloadState.status === "fetching_skeleton"
+									? "补齐历史页…"
+									: `${history.offlineDownloadState.completedBodies}/${history.offlineDownloadState.totalBodies}`}
+							</span>
+							<button
+								type="button"
+								aria-label="取消离线下载"
+								onClick={history.cancelOfflineDownload}
+								className="rounded p-0.5 hover:bg-surface-2"
+							>
+								<X size={12} />
+							</button>
+						</span>
+					) : null}
 					<Button
 						size="sm"
 						variant="ghost"
-						disabled={history.isLoading}
+						icon={<RotateCcw size={13} />}
+						disabled={history.isLoading || history.isRefreshing}
+						onClick={() => {
+							initiallyScrolledIdentityRef.current = null;
+							void history.refresh();
+						}}
+					>
+						刷新历史
+					</Button>
+					{onRestoreTask ? (
+						<Button size="sm" variant="ghost" onClick={onRestoreTask}>
+							恢复任务
+						</Button>
+					) : null}
+				</div>
+			</div>
+			<div ref={scrollContainerRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
+				<p className="text-xs text-text-secondary">任务已完成。恢复任务后可继续对话。</p>
+				{history.page?.nextCursor && !isOfflineCacheMode ? (
+					<Button
+						size="sm"
+						variant="ghost"
+						disabled={history.isLoading || history.isRefreshing}
 						onClick={() => {
 							olderPageScrollHeightRef.current = scrollContainerRef.current?.scrollHeight ?? null;
 							void history.loadOlder();
@@ -89,20 +167,16 @@ export function ReadOnlyTaskConversationHistoryPanel({
 				!history.page.nextCursor ? (
 					<p className="text-sm text-text-secondary">这条会话尚无聊天记录。</p>
 				) : null}
-				{history.page?.messages.map((message) => (
-					<div key={message.id} data-history-message-role={message.role} className="min-w-0">
-						{message.role === "tool" ? (
-							<details className="rounded-md border border-border px-2 py-1 text-sm text-text-secondary">
-								<summary className="cursor-pointer">{message.meta?.toolName ?? "工具记录"}</summary>
-								<pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap break-words text-xs text-text-primary">
-									{message.content}
-								</pre>
-							</details>
-						) : (
-							<AgentConversationChatMessageItem message={message} />
-						)}
-					</div>
-				))}
+				{history.page && history.page.messages.length > 0 ? (
+					<AgentConversationTimeline
+						messages={history.page.messages}
+						reasoningLabel="可读推理"
+						onLoadDeferredBodies={handleLoadDeferredBodies}
+						loadingBodyMessageIds={history.loadingBodyMessageIds}
+						bodyErrorByMessageId={history.bodyErrorByMessageId}
+						isOfflineCacheMode={isOfflineCacheMode}
+					/>
+				) : null}
 			</div>
 		</section>
 	);

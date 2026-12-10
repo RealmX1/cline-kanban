@@ -39,6 +39,8 @@ function ViewingSystemHomePage(props: ComponentProps<typeof ProductionViewingSys
 const isMobileViewportForTest = vi.hoisted(() => ({ value: false }));
 vi.mock("@/hooks/use-is-mobile", () => ({ useIsMobile: () => isMobileViewportForTest.value }));
 vi.mock("@/runtime/local-kanban-instance-identity-query", () => ({
+	getCachedLocalKanbanInstanceIdentity: () => null,
+	subscribeLocalKanbanInstanceIdentity: () => () => {},
 	readLocalKanbanInstanceIdentity: vi.fn(async () => ({
 		persistentKanbanInstanceId: "wsbwsbwsbwsb",
 		displayName: "ws-b",
@@ -399,14 +401,17 @@ describe("ViewingSystemHomePage", () => {
 		expect(host.onOpenTaskInProject).toHaveBeenCalledTimes(1);
 	});
 
-	it("页头：All projects、项目数 · live · 等你处理，Create task 走 Board Scope 建卡", () => {
+	it("页头：不重复渲染 h1 项目名，摘要与筛选/Create task 同处一个工具栏，Create task 走 Board Scope 建卡", () => {
 		const host = makeHost();
 		renderBoard(host);
 
-		expect(container.querySelector("h1")?.textContent).toBe("All projects");
-		expect(container.querySelector('[data-testid="board-scope-all-projects-home-page-summary"]')?.textContent).toBe(
+		expect(container.querySelector("h1")).toBeNull();
+		const header = container.querySelector("header")!;
+		expect(header.querySelector('[data-testid="board-scope-all-projects-home-page-summary"]')?.textContent).toBe(
 			"2 projects · 1 live · 2 awaiting you",
 		);
+		expect(header.querySelector('[data-testid="viewing-system-project-device-filter"]')).not.toBeNull();
+		expect(header.querySelector('[data-testid="viewing-system-view-controls"]')).not.toBeNull();
 		act(() =>
 			queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
 				container,
@@ -416,7 +421,7 @@ describe("ViewingSystemHomePage", () => {
 		expect(host.onRequestCreateTaskInBoardScope).toHaveBeenCalledTimes(1);
 	});
 
-	it("移动端放不下多列：回落竖排的切换面板，页头不重复 Create task", () => {
+	it("移动端放不下多列：回落竖排的切换面板，不渲染冗余页头层且不重复 Create task", () => {
 		isMobileViewportForTest.value = true;
 		renderBoard(makeHost());
 
@@ -427,6 +432,9 @@ describe("ViewingSystemHomePage", () => {
 			"remaining",
 			"shelved",
 		]);
+		expect(container.querySelector("header")).toBeNull();
+		expect(container.querySelector("h1")).toBeNull();
+		expect(container.querySelector('[data-testid="board-scope-all-projects-home-page-summary"]')).toBeNull();
 		expect(
 			container.querySelector('[data-testid="cross-project-recently-active-task-switcher-panel"]'),
 		).not.toBeNull();

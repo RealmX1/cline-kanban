@@ -286,10 +286,13 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 				const reader = page.getByRole("region", { name: "会话转录文档" });
 				await reader.locator('[data-history-message-role="assistant"]').first().waitFor();
 				expect(await reader.textContent()).toContain(`终端画面之外的历史 ${summary.taskId}`);
-				expect(
-					await reader.getByRole("button", { name: "exec_command", exact: true }).getAttribute("aria-expanded"),
-				).toBe("false");
-				await reader.getByRole("button", { name: "exec_command", exact: true }).click();
+				// 二阶分组：先展开一级过程组（包含 exec_command 与 reasoning），再展开二级工具项
+				const activityGroupButton = reader.locator("[data-activity-group-key] button").first();
+				expect(await activityGroupButton.getAttribute("aria-expanded")).toBe("false");
+				await activityGroupButton.click();
+				const toolButton = reader.locator('[data-history-message-role="tool"] button').first();
+				expect(await toolButton.getAttribute("aria-expanded")).toBe("false");
+				await toolButton.click();
 				expect(await reader.textContent()).toContain("工具完整正文");
 				const nativePath = summary.agentNativeConversationSessionIdentity.transcriptPath;
 				if (index === 0) {
@@ -313,13 +316,14 @@ it.skipIf(process.env.KANBAN_RUN_NATIVE_TRANSCRIPT_DOCUMENT_BROWSER_CHECK !== "1
 					element.scrollTop = 200;
 					element.dispatchEvent(new Event("scroll"));
 				});
+				// 按每页 20 条主对话分页：首次加载 22 条（20 主对话 + 2 次要项），加载更早页累计到 42 条
 				await reader.getByRole("button", { name: "加载更早记录", exact: true }).click();
 				await page.waitForFunction(() =>
 					(globalThis as unknown as NativeTranscriptReaderBrowserGlobal).document
 						.querySelector("[data-task-conversation-transcript-document-reader]")
-						?.textContent?.includes("已加载 142 条"),
+						?.textContent?.includes("已加载 42 条"),
 				);
-				expect(await reader.textContent()).toContain(`终端画面之外的历史 ${summary.taskId} 0`);
+				expect(await reader.textContent()).toContain(`终端画面之外的历史 ${summary.taskId} 100`);
 				expect(await reader.textContent()).not.toContain("追加后刷新才出现");
 				await scroller.evaluate((element) => {
 					element.scrollTop = 350;

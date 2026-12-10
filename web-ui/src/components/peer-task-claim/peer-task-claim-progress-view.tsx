@@ -73,8 +73,17 @@ export function usePeerTaskClaimRecord(claimId: string | null): {
 
 const COPY_CONFIRM_LABEL = "复制为本机的独立任务";
 
-export function PeerTaskClaimProgressView({ claimId }: { claimId: string }): React.ReactElement {
+export function PeerTaskClaimProgressView({
+	claimId,
+	onRecordChange,
+}: {
+	claimId: string;
+	onRecordChange?: (record: PeerTaskClaimRecord | null) => void;
+}): React.ReactElement {
 	const { record, loaded, refresh } = usePeerTaskClaimRecord(claimId);
+	useEffect(() => {
+		onRecordChange?.(record);
+	}, [record, onRecordChange]);
 	const [isDiscardConfirmOpen, setIsDiscardConfirmOpen] = useState(false);
 	const [isCopyConfirmOpen, setIsCopyConfirmOpen] = useState(false);
 	if (!record && loaded)
@@ -116,16 +125,30 @@ export function PeerTaskClaimProgressView({ claimId }: { claimId: string }): Rea
 					<>
 						<dt>主会话</dt>
 						<dd>
-							{record.sessionImport.mainSessionContinuation === "native_resume"
-								? "按原生对话续接"
-								: record.sessionImport.mainSessionContinuation === "fresh_session"
-									? "全新会话（原生对话没能迁过来）"
-									: "来源没有会话"}
+							{record.sessionImport.nativeConversationDivergences?.some((item) => item.isMainSession)
+								? "原生对话存在分叉，保留现场等待人工或 Agent 处置"
+								: record.sessionImport.mainSessionContinuation === "native_resume"
+									? "按原生对话续接"
+									: record.sessionImport.mainSessionContinuation === "fresh_session"
+										? "全新会话（原生对话没能迁过来）"
+										: "来源没有会话"}
 						</dd>
 					</>
 				) : null}
 			</dl>
 			{record.outcome ? <p className="text-text-primary">{record.outcome.message}</p> : null}
+			{record.sessionImport?.nativeConversationDivergences?.length ? (
+				<div className="rounded border border-status-orange/30 bg-status-orange/10 px-2.5 py-2 text-[12px] text-status-orange">
+					<div className="font-medium">原生对话分叉摘要（保留现场，未静默降级为全新空白会话）</div>
+					<ul className="mt-1 list-disc space-y-0.5 pl-4">
+						{record.sessionImport.nativeConversationDivergences.map((item) => (
+							<li key={`${item.taskConversationSessionId}:${item.nativeSessionId}`}>
+								<span className="font-mono">{item.nativeSessionId}</span>：{item.summaryMessage}
+							</li>
+						))}
+					</ul>
+				</div>
+			) : null}
 			{record.copyReconciliation ? (
 				<p className="text-text-secondary">
 					与来源的对账：

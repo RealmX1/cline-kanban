@@ -2483,7 +2483,7 @@ describe("CardDetailView", () => {
 		const renderPeer = async (
 			grantedPermissionLevel: "read" | "operate" | "act_as_user" | null,
 			summary: RuntimeTaskSessionSummary = ptySummary,
-			options?: { disconnected?: boolean },
+			options?: { disconnected?: boolean; grantId?: string },
 		) => {
 			await act(async () => {
 				root.render(
@@ -2498,6 +2498,7 @@ describe("CardDetailView", () => {
 								owningPeerKanbanInstance={{
 									persistentKanbanInstanceId: "kimqcvgglqm5",
 									displayName: "M4 MM",
+									...(options?.grantId !== undefined ? { grantId: options.grantId } : {}),
 									reachabilityStatus: options?.disconnected ? "unreachable" : "reachable",
 									lastSuccessfulReadAtEpochMs: 1000,
 									grantedPermissionLevel,
@@ -2520,22 +2521,31 @@ describe("CardDetailView", () => {
 			});
 		};
 
-		// read 档位：直接渲染文档阅读器 + 权限与升级命令提示，绝不挂载 AgentTerminalPanel。
+		// read 档位：直接渲染文档阅读器 + 明确单向方向与真实 grantId 升级命令，绝不挂载 AgentTerminalPanel。
 		mockAgentTerminalPanel.mockClear();
 		mockTaskConversationTranscriptDocumentReaderPanel.mockClear();
-		await renderPeer("read");
+		await renderPeer("read", ptySummary, { grantId: "b482e55e-8f97-4e86-9921-a2463ff995de" });
 		expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).not.toBeNull();
-		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain("只读（read）");
-		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain(
-			"--permission act_as_user",
-		);
+		const readNotice = container.querySelector("[data-peer-permission-mode-notice]")?.textContent ?? "";
+		expect(readNotice).toContain("授给本机的连接档位");
+		expect(readNotice).toContain("只读（read）");
+		expect(readNotice).toContain("--grant-id b482e55e-8f97-4e86-9921-a2463ff995de --permission act_as_user");
 		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
+
+		// 缺失 grantId 时安全回退为 <grantId> 占位符。
+		await renderPeer("read");
+		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain(
+			"--grant-id <grantId> --permission act_as_user",
+		);
 
 		// operate 档位：同样默认文档阅读模式，不建立终端连接。
 		mockAgentTerminalPanel.mockClear();
-		await renderPeer("operate");
+		await renderPeer("operate", ptySummary, { grantId: "b482e55e-8f97-4e86-9921-a2463ff995de" });
 		expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).not.toBeNull();
-		expect(container.querySelector("[data-peer-permission-mode-notice]")?.textContent).toContain("操作（operate）");
+		const operateNotice = container.querySelector("[data-peer-permission-mode-notice]")?.textContent ?? "";
+		expect(operateNotice).toContain("授给本机的连接档位");
+		expect(operateNotice).toContain("操作（operate）");
+		expect(operateNotice).toContain("--grant-id b482e55e-8f97-4e86-9921-a2463ff995de --permission act_as_user");
 		expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
 
 		// 权限升至 act_as_user 后自动切回实时终端面板。
@@ -2574,5 +2584,74 @@ describe("CardDetailView", () => {
 				disableTerminalInput: true,
 			}),
 		);
+	});
+
+	it("renders distinct icons for Prompts (FileText) and Commands (SquareTerminal) tabs and CirclePause on contention banner", async () => {
+		const card = createCard("task-tabs");
+		const columns: BoardColumn[] = [
+			{ id: "backlog", title: "Backlog", cards: [] },
+			{ id: "in_progress", title: "In Progress", cards: [card] },
+			{ id: "review", title: "Review", cards: [] },
+			{ id: "validation", title: "Validation", cards: [] },
+			{ id: "trash", title: "Done", cards: [] },
+		];
+		const summary = createSessionSummary("task-tabs", {
+			terminalDeliveryContention: {
+				pendingProgrammaticDeliveryCount: 1,
+				inputBoxHasUncommittedText: true,
+				waitingForHumanBecauseAutomaticPreemptionIsUnavailable: true,
+			},
+		});
+
+		try {
+			mockUseIsMobile.mockReturnValue(true);
+			await act(async () => {
+				root.render(
+					<CardDetailView
+						selection={{ card, column: columns[1]!, allColumns: columns }}
+						currentProjectId="workspace-1"
+						selectedAgentId="codex"
+						sessionSummary={summary}
+						taskSessions={{ "task-tabs": summary }}
+						onSessionSummary={() => {}}
+						onMoveToTrash={() => {}}
+						bottomTerminalOpen={true}
+						bottomTerminalTaskId="task-tabs"
+						bottomTerminalSummary={summary}
+						onBottomTerminalClose={() => {}}
+					/>,
+				);
+			});
+
+			expect(container.querySelector("svg.lucide-circle-pause")).not.toBeNull();
+			expect(container.querySelector("svg.lucide-hourglass")).toBeNull();
+			expect(container.querySelector("svg.lucide-timer")).toBeNull();
+
+			const mobileTabButtons = Array.from(container.querySelectorAll("[data-mobile-focus-view-detail-tabs] button"));
+			const mobilePromptsTab = mobileTabButtons.find((button) => button.textContent?.trim() === "Prompts");
+			const mobileCommandsTab = mobileTabButtons.find((button) => button.textContent?.trim() === "Commands");
+			expect(mobilePromptsTab).toBeInstanceOf(HTMLButtonElement);
+			expect(mobileCommandsTab).toBeInstanceOf(HTMLButtonElement);
+			expect(mobilePromptsTab?.querySelector("svg.lucide-file-text")).not.toBeNull();
+			expect(mobileCommandsTab?.querySelector("svg.lucide-square-terminal")).not.toBeNull();
+			expect(mobileCommandsTab?.querySelector("svg.lucide-file-text")).toBeNull();
+
+			await act(async () => {
+				(mobilePromptsTab as HTMLButtonElement).click();
+			});
+
+			const utilityTabButtons = Array.from(
+				container.querySelectorAll('[data-testid="prompt-library-panel"] button[role="tab"]'),
+			);
+			const utilityPromptsTab = utilityTabButtons.find((button) => button.textContent?.trim() === "Prompts");
+			const utilityCommandsTab = utilityTabButtons.find((button) => button.textContent?.trim() === "Commands");
+			expect(utilityPromptsTab).toBeInstanceOf(HTMLButtonElement);
+			expect(utilityCommandsTab).toBeInstanceOf(HTMLButtonElement);
+			expect(utilityPromptsTab?.querySelector("svg.lucide-file-text")).not.toBeNull();
+			expect(utilityCommandsTab?.querySelector("svg.lucide-square-terminal")).not.toBeNull();
+			expect(utilityCommandsTab?.querySelector("svg.lucide-file-text")).toBeNull();
+		} finally {
+			mockUseIsMobile.mockReturnValue(false);
+		}
 	});
 });

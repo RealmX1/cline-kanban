@@ -34,6 +34,7 @@ import {
 	runtimeAgentSessionTransportSchema,
 	runtimeBoardCardSchema,
 	runtimeExternalWorkflowRunBindingSchema,
+	runtimeInitiativeSchema,
 	runtimeTaskAgentPermissionModeSchema,
 	runtimeTaskAgentSessionInitializationSchema,
 	runtimeTaskConversationModeSchema,
@@ -42,6 +43,7 @@ import {
 	taskClosureOperationProgressSchema,
 	taskClosureRecordSchema,
 	taskMainSessionHandoverRecordSchema,
+	taskPinboardPinRevisitWithinMsSchema,
 } from "../../../src/core/api-contract";
 
 export interface TaskDraft {
@@ -271,6 +273,8 @@ export const BOARD_CARD_FIELDS_CARRIED_THROUGH_NORMALIZATION_ON_HYDRATION = {
 	taskStickerEntries: true,
 	taskStickerDeletedEntryIds: true,
 	pinnedToTaskPinboardAt: true,
+	taskPinboardPinRevisitWithinMs: true,
+	taskInitiativeId: true,
 	taskShelvingState: true,
 	taskPeerInstanceOwnershipTransfer: true,
 	taskClosureSummary: true,
@@ -382,6 +386,14 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 		typeof card.taskPinboardPinReason === "string" && card.taskPinboardPinReason.trim()
 			? card.taskPinboardPinReason
 			: undefined;
+	const parsedTaskPinboardPinRevisitWithinMs = taskPinboardPinRevisitWithinMsSchema.safeParse(
+		card.taskPinboardPinRevisitWithinMs,
+	);
+	const taskPinboardPinRevisitWithinMs = parsedTaskPinboardPinRevisitWithinMs.success
+		? parsedTaskPinboardPinRevisitWithinMs.data
+		: undefined;
+	const parsedTaskInitiativeId = runtimeInitiativeSchema.shape.initiativeId.safeParse(card.taskInitiativeId);
+	const taskInitiativeId = parsedTaskInitiativeId.success ? parsedTaskInitiativeId.data : undefined;
 	// 会话模式声明（蓝图 §A.1）：与 ompAgentSessionTransport 同款白名单保留——漏掉它会在下一次
 	// saveState 时把盘上已声明的模式抹回 operational 缺省。老卡片没有该字段 ⇒ undefined = operational。
 	const parsedTaskConversationMode = runtimeTaskConversationModeSchema.safeParse(card.taskConversationMode);
@@ -495,6 +507,8 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 				}
 			: {}),
 		...(taskPinboardPinReason !== undefined ? { taskPinboardPinReason } : {}),
+		...(taskPinboardPinRevisitWithinMs !== undefined ? { taskPinboardPinRevisitWithinMs } : {}),
+		...(taskInitiativeId !== undefined ? { taskInitiativeId } : {}),
 		baseRef,
 		...(typeof card.agentId === "string" && card.agentId ? { agentId: card.agentId as RuntimeAgentId } : {}),
 		...(ompAgentSessionTransport !== undefined ? { ompAgentSessionTransport } : {}),

@@ -8,6 +8,8 @@ export type OtherProjectTaskCardSnapshotLoadState =
 	| {
 			otherProjectTaskCardSnapshotLoadStatus: "loaded";
 			taskCardSnapshot: RuntimeTaskCardSnapshotWithBoardColumnAndTaskSessionSummaries;
+			/** 本份快照是否为当前 `entryRefreshKey` 已最新读回；缓存旧副本或重读失败留存时为 `false`。 */
+			isCurrentForEntryRefreshKey: boolean;
 	  }
 	| { otherProjectTaskCardSnapshotLoadStatus: "task_card_not_found" }
 	| { otherProjectTaskCardSnapshotLoadStatus: "failed"; failureMessage: string };
@@ -70,7 +72,11 @@ export function useTaskCardSnapshotOfOtherProjectForCrossProjectTaskSwitcherRowE
 	const [loadState, setLoadState] = useState<OtherProjectTaskCardSnapshotLoadState>(() => {
 		const lastLoadedTaskCardSnapshot = lastLoadedOtherProjectTaskCardSnapshotByWorkspaceAndTaskId.get(cacheKey);
 		return lastLoadedTaskCardSnapshot
-			? { otherProjectTaskCardSnapshotLoadStatus: "loaded", taskCardSnapshot: lastLoadedTaskCardSnapshot }
+			? {
+					otherProjectTaskCardSnapshotLoadStatus: "loaded",
+					taskCardSnapshot: lastLoadedTaskCardSnapshot,
+					isCurrentForEntryRefreshKey: false,
+				}
 			: { otherProjectTaskCardSnapshotLoadStatus: "loading" };
 	});
 	const hasLoadedOnceRef = useRef(false);
@@ -79,8 +85,14 @@ export function useTaskCardSnapshotOfOtherProjectForCrossProjectTaskSwitcherRowE
 		if (!isRowExpanded) {
 			return;
 		}
-		// entryRefreshKey 只用来触发重读。
+		// entryRefreshKey 变化时，先将现有快照标为待刷新（不闪成 loading），避免旧快照盖过新广播。
 		void entryRefreshKey;
+		setLoadState((previousLoadState) =>
+			previousLoadState.otherProjectTaskCardSnapshotLoadStatus === "loaded" &&
+			previousLoadState.isCurrentForEntryRefreshKey
+				? { ...previousLoadState, isCurrentForEntryRefreshKey: false }
+				: previousLoadState,
+		);
 		let isSuperseded = false;
 		const readTaskCardSnapshot = (): void => {
 			readTaskCardWithBoardColumnInWorkspace(workspaceId, taskId).then(
@@ -95,6 +107,7 @@ export function useTaskCardSnapshotOfOtherProjectForCrossProjectTaskSwitcherRowE
 						setLoadState({
 							otherProjectTaskCardSnapshotLoadStatus: "loaded",
 							taskCardSnapshot: response.taskCardSnapshot,
+							isCurrentForEntryRefreshKey: true,
 						});
 						return;
 					}
