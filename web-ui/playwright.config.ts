@@ -1,6 +1,12 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
+import { evaluateWebE2eSandboxGuard } from "./scripts/run-web-e2e.mjs";
+
+const sandboxGuard = evaluateWebE2eSandboxGuard(process.env);
+if (!sandboxGuard.allowed) {
+	throw new Error(sandboxGuard.message ?? "[web-e2e-guard] 已拦截沙箱内真实浏览器 E2E 执行。");
+}
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 

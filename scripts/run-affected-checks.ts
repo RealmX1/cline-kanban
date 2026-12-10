@@ -105,6 +105,10 @@ const NON_SRC_EXPLICIT_PRECOMMIT_TEST_RULES: ReadonlyArray<{
 			"test/scripts/run-affected-checks.test.ts",
 		],
 	},
+	{
+		pathGlobs: ["web-ui/scripts/run-web-e2e.mjs", "web-ui/scripts/run-web-e2e.d.mts", "web-ui/playwright.config.ts"],
+		testFiles: ["test/scripts/web-e2e-sandbox-guard.test.ts"],
+	},
 ];
 
 function normalizeRepoRelativePath(rawPath: string): string {

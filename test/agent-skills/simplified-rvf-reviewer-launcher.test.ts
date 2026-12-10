@@ -302,6 +302,9 @@ describe("简化 RVF 审核席位启动器", () => {
 			"-s",
 		]);
 		expect(codexCall?.args).toContain("workspace-write");
+		expect(codexCall?.args.at(-1)).toContain("运行环境说明");
+		expect(codexCall?.args.at(-1)).toContain("npm --prefix web-ui run e2e");
+		expect(codexCall?.args.at(-1)).toContain("--single-process");
 		const [agyCall] = harness.readCalls("agy");
 		expect(agyCall?.args).toEqual(expect.arrayContaining(["--model", "gemini-4-neon-xhigh", "--mode", "plan"]));
 		expect(agyCall?.args.at(-1)).toContain("运行环境说明");
@@ -444,6 +447,9 @@ describe("简化 RVF 审核席位启动器", () => {
 		expect(resumeCall?.args.slice(0, 2)).toEqual(["exec", "resume"]);
 		expect(resumeCall?.args).toEqual(expect.arrayContaining(['sandbox_mode="workspace-write"', "codex-thread-1"]));
 		expect(resumeCall?.args.at(-1)).toContain("中断原因：退出为零但没有报告");
+		expect(resumeCall?.args.at(-1)).toContain("运行环境说明");
+		expect(resumeCall?.args.at(-1)).toContain("npm --prefix web-ui run e2e");
+		expect(resumeCall?.args.at(-2)).toBe("codex-thread-1");
 		expect(harness.readMeta("codex").invocations.map((entry) => entry.kind)).toEqual(["launch", "resume"]);
 
 		harness.setScenario("agy", "ok");
