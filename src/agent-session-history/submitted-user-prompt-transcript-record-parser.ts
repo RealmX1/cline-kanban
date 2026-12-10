@@ -34,6 +34,70 @@ export function isCodexTextBlockEligibleForUserPromptEvidence(text: string): boo
 	);
 }
 
+export interface ParsedKimiWireMainUserMessage {
+	messageId: string;
+	observedAtMs: number;
+	text: string;
+	hasNativeMediaWithUrl: boolean;
+}
+
+/** Kimi 2.x wire 1.5 主会话真人输入的纯解析；零文件系统依赖，供实时接受核验与历史统计共用。 */
+export function parseKimiWireMainUserMessageRecord(
+	record: Record<string, unknown>,
+): ParsedKimiWireMainUserMessage | null {
+	if (
+		record.type !== "context.append_message" ||
+		record.agentId !== "main" ||
+		record.synthetic === true ||
+		record.isCompactSummary === true
+	)
+		return null;
+	const message = readTranscriptRecord(record.message);
+	if (
+		message?.role !== "user" ||
+		message.isCompactSummary === true ||
+		readTranscriptRecord(message.origin)?.kind !== "user" ||
+		typeof message.id !== "string" ||
+		!message.id ||
+		!Array.isArray(message.content) ||
+		typeof record.time !== "number" ||
+		!Number.isFinite(record.time)
+	)
+		return null;
+	const userParts = message.content.map(readTranscriptRecord).filter((part) => {
+		const metadata = readTranscriptRecord(part?.meta);
+		return part && metadata?.source !== "user prompt submit hook";
+	});
+	const text = userParts
+		.filter((part) => part?.type === "text" && typeof part.text === "string")
+		.map((part) => part?.text as string)
+		.join("\n");
+	const hasNativeMediaWithUrl = userParts.some((part) => {
+		let mediaUrlPayload: Record<string, unknown> | null;
+		switch (part?.type) {
+			case "image_url":
+				mediaUrlPayload = readTranscriptRecord(part.imageUrl);
+				break;
+			case "audio_url":
+				mediaUrlPayload = readTranscriptRecord(part.audioUrl);
+				break;
+			case "video_url":
+				mediaUrlPayload = readTranscriptRecord(part.videoUrl);
+				break;
+			default:
+				return false;
+		}
+		return typeof mediaUrlPayload?.url === "string" && mediaUrlPayload.url.trim().length > 0;
+	});
+	if (!text.trim() && !hasNativeMediaWithUrl) return null;
+	return {
+		messageId: message.id,
+		observedAtMs: record.time,
+		text,
+		hasNativeMediaWithUrl,
+	};
+}
+
 /** 真实输入也可以只有图片或文档；此判据不把附件正文伪造成 draft-usage 的用户文字。 */
 export function isAcceptedNativeUserInputWithOnlyAttachments(
 	sourceAgentId: string,
@@ -48,6 +112,10 @@ export function isAcceptedNativeUserInputWithOnlyAttachments(
 		readTranscriptRecord(record.origin)?.kind === "task-notification"
 	)
 		return false;
+	if (sourceAgentId === "kimi") {
+		const parsed = parseKimiWireMainUserMessageRecord(record);
+		return Boolean(parsed && !parsed.text.trim() && parsed.hasNativeMediaWithUrl);
+	}
 	const message = readTranscriptRecord(record.message);
 	if (readTextBlocks(message?.content).trimStart().startsWith("<task-notification>")) return false;
 	if (sourceAgentId === "claude") {
@@ -103,6 +171,14 @@ export function extractSubmittedUserPromptFromTranscriptRecord(
 		if (record.source !== "USER_EXPLICIT" || record.type !== "USER_INPUT" || typeof record.content !== "string")
 			return null;
 		text = unwrapAntigravityUserInputContent(record.content);
+	} else if (sourceAgentId === "kimi") {
+		const parsed = parseKimiWireMainUserMessageRecord(record);
+		if (!parsed || !parsed.text.trim() || parsed.text.trimStart().startsWith("<task-notification>")) return null;
+		return {
+			text: parsed.text,
+			submittedAtEpochMs: parsed.observedAtMs,
+			messageId: parsed.messageId,
+		};
 	} else {
 		if (record.isCompactSummary === true || record.promptSource === "system") return null;
 		const message = readTranscriptRecord(record.message) ?? record;

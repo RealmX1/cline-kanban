@@ -17,10 +17,21 @@ const WINDOW_LABELS: Record<DailyWorkProgressTokenUsageWindow, string> = {
 	"6h": "近 6 小时",
 	"1h": "近 1 小时",
 };
-const CODING_PLAN_HARNESS_BY_PROVIDER: Record<string, string> = { anthropic: "Claude Code", openai: "Codex" };
+const CODING_PLAN_HARNESS_BY_PROVIDER: Record<string, string> = {
+	anthropic: "Claude Code",
+	openai: "Codex",
+	antigravity: "Antigravity",
+	"kimi-code": "Kimi Code",
+};
 
-function describeProvider(provider: RuntimeDailyWorkProgressTokenUsageProviderBreakdown): string {
-	const harness = CODING_PLAN_HARNESS_BY_PROVIDER[provider.providerId];
+export function describeDailyWorkProgressTokenUsageProvider(
+	provider: RuntimeDailyWorkProgressTokenUsageProviderBreakdown,
+): string {
+	const harness = provider.providerId.startsWith("omp:")
+		? "oh-my-pi"
+		: provider.providerId.startsWith("kimi-custom:")
+			? "Kimi 自定义"
+			: CODING_PLAN_HARNESS_BY_PROVIDER[provider.providerId];
 	return [
 		provider.providerDisplayName,
 		harness ? `（${harness}${provider.planLabel ? ` · ${provider.planLabel} 套餐` : ""}）` : provider.planLabel,
@@ -121,7 +132,7 @@ export function DailyWorkProgressTokenUsageSection({
 							key={`${provider.providerId}:${provider.planLabel}`}
 							className="flex min-w-0 items-center gap-2 text-[11px] text-text-secondary"
 						>
-							<span className="min-w-0 truncate">{describeProvider(provider)}</span>
+							<span className="min-w-0 truncate">{describeDailyWorkProgressTokenUsageProvider(provider)}</span>
 							<span className="ml-auto shrink-0 font-mono tabular-nums">
 								{formatDailyWorkProgressTokenCount(provider.totalTokens)}
 							</span>
@@ -142,7 +153,8 @@ export function DailyWorkProgressTokenUsageSection({
 				onSelectMeasure={tokenUsage.selectHeatmapMeasure}
 			/>
 			<p className="text-[10px] text-text-secondary">
-				{priceNote}。只统计看板任务的主会话与侧会话（含 Claude subagents），不含 Kanban 后台维护作业。
+				{priceNote}。只统计看板任务的主会话与侧会话（含 Claude / Antigravity / Kimi 子代理），不含 Kanban
+				后台维护作业。
 			</p>
 			{tokenUsage.error ? (
 				<p role="status" className="text-[11px] text-text-secondary">
