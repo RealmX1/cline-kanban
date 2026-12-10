@@ -14,10 +14,11 @@
 - 额度、登录、认证失败记为 `unavailable`，只对 CLI 自己报的错误与 stderr 判断；报告正文与 agy 被拒命令的文字里出现额度、401 等词都不算。
 - 席位表的耗时是各次调用运行时长之和，不含中断到续接之间的空闲。用量或费用缺了某次调用时显示「≥」，全部未知显示 unknown，不记作 0。
 - 启动器在子进程结束前退出时，`resume` 从已落盘的输出补回会话 ID，以当前工作树补算那次调用的结束指纹，并把它记为中断。
+- `node "$L" seats [--json]` 只读列出各席默认/补位模型、本机禁用、PATH 可达性与按席位+模型隔离的临时不可用缓存状态。本机长期不用的席位可写入 `~/.local/share/cline-kanban/rvf-reviewer-preferences.json`（可用 `KANBAN_RVF_REVIEWER_PREFERENCES_PATH` 覆盖）的 `disabledSeats`（对象或字符串数组）；命中禁用时 `launch` 直接落盘 `unavailable` 且不写临时缓存，传 `--force-recheck-seat` 可临时复探。
 
 ## Codex · GPT-6.2 Sol · xhigh
 
-- 启动：`codex exec -m gpt-6.2-sol -c model_reasoning_effort="xhigh" -c project_doc_max_bytes=65536 --json -o <last-message> -s workspace-write -C <工作树> <prompt>`。
+- 启动：`codex exec -m gpt-6.2-sol -c model_reasoning_effort="xhigh" -c project_doc_max_bytes=65536 --json -o <last-message> -s workspace-write -C <工作树> <prompt>`。传 `--profile backup` 时切换为异构补位模型 `gpt-6.2-astra · high`；也可传 `--model` / `--effort` 显式覆盖，`resume` 会沿用 `meta.json` 记录的实配模型与 effort。
 - 本仓库的 AGENTS.md 超过 Codex 默认的 32 KiB 项目说明预算，不加 `project_doc_max_bytes` 会被截断（事件流里出现一条 `type: "error"` 的 item，只是警告）。
 - `--json` 事件：`thread.started.thread_id` 是会话 ID，`turn.completed.usage` 给 token（`input_tokens` 含缓存），`-o` 文件是最后一条消息。顶层 `type: "error"`（例如流式重连）只记为警告，`turn.failed` 才算失败。事件里没有模型，实测模型与 effort 读该会话 rollout（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`）的 `turn_context`。
 - 续接：`codex exec resume -m … -c … -c sandbox_mode="workspace-write" --json -o <file> <id> <消息>`。`resume` 不接受 `-s`。
@@ -25,7 +26,7 @@
 
 ## Antigravity · Gemini 4 Neon · xhigh
 
-- 启动：`agy --model gemini-4-neon-xhigh --effort xhigh --mode plan --settings <会话设置> --output-format stream-json -p <prompt>`。模型名已含 effort，传别的 `--effort` 会直接报错。
+- 启动：`agy --model gemini-4-neon-xhigh --effort xhigh --mode plan --settings <会话设置> --output-format stream-json -p <prompt>`。模型名已含 effort，传别的 `--effort` 会直接报错；通过 `--model` 覆写且省略 `--effort` 时自动对齐尾部 effort，若显式 `--effort` 与模型尾缀冲突则在启动前拒绝。
 - 无头模式不能弹授权：未放行的读文件或命令会被自动拒绝，回合随即以空回复结束，`result.status` 仍是 `SUCCESS`，`result.denied_actions` 列出被拒的权限。过去 Neon 首发几乎必败，主要就是这个原因。脚本把被拒的具体命令写进中断原因；有被拒记录时，已有的半段回复不算交付。
 - 会话设置（`--settings`，只对本次会话生效、不落盘）：`trustedWorkspaces` 为用户设置里的列表加上本工作树；`permissions.allow` 放读文件、列目录、搜索类工具（各带 `(*)`、`(**)` 形式）和一组命令。命令规则写成 `command(<程序与子命令>)`，按词前缀匹配，不支持 `*` 通配；`&&` 与管道里每一段都放行时整条命令可以运行。
 - 这组命令只表达只读意图，**不是强制边界**：`git diff/log/show --output=<file>` 仍能写文件，`permissions.deny` 不生效，`--sandbox` 会因 `(**)` 规则报错。控制手段是 plan 模式、prompt 约束和工作树指纹。会执行任意程序或会挂起的命令（`rg --pre`、`git grep -O`、`tail -f`、`sed`、`find`）不放行；测试命令会执行候选工作树里的代码，也不放行，agy 席只做静态审核。
