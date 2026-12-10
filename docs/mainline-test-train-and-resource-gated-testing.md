@@ -57,15 +57,27 @@
 - 本仓在 `test/mainline-test-train-policy.json` 声明机器可读策略（Phase 1 阶段 `"enabled": false`，待 Phase 2 列车上线后切换为 `"enabled": true`）；
 - 全局 `base-branch-sync` skill 在 `references/mainline-test-train-applicability-decision.md` 定义 5 维适用情形决策矩阵（基础设施与授权前提、改动影响面与隔离度、并发吞吐与成本收益、可归因性与耦合风险、分支拓扑与平台覆盖匹配度），供 Agent 在锁外构造 `--validation-plan` 时决定 `defer_heavy_to_train` 或 `inline_full_before_handback`。
 
-## 3. Phase 2 架构契约（独立后续任务）
+## 3. Phase 2：共享验证收据池、断点增量账本、基线集中测试列车与 Monitor AI（已落地启用）
 
-Phase 2 在本仓落地集中测试列车与 Monitor AI，并在验收后将 `test/mainline-test-train-policy.json` 置为 `"enabled": true`：
+Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `"enabled": true`：
 
-1. **主干形态与双水位**：允许多张通过 Tier 1 + RVF 的任务直落本地 `main`，列车按 `(osPlatform, cpuArch, nodeVersion)` 维护独立水位 `last_green_<platform>_sha`（本地部署按当前平台水位核验，不另设集成分支）；
-2. **共享验证收据池与断点增量全量账本**：在主机隔离目录（或本机受控共享缓存）按 `(treeOid, suiteScope, runtimeEnvironmentKey)` 与 `web-ui` / `packages/desktop` 子树 OID 留存已验证收据，供 `base-branch-sync` 与 `local-redeployment-validation.ts` 复核并 0 秒复用；并针对修复循环提供分片/文件级断点增量补测账本，避免修 1 个测试就重跑整套 795 文件；
-3. **集中测试列车**：复用通用 `task command-execution` 与独立只读 worktree，单飞合批推进 `main` 全量验证（包含 `runtime-integration`、`precommit-safe` 与按子树 OID 判定的 `web:test`）；
-4. **Monitor AI 归因与选项 A 自修边界**：
-   - 先做 2/2 确定性排抖与跨文件污染告警（防把串扰假红误归因）；
-   - 结合 `task-commit-integration-provenance`、跨机 `Kanban-Origin-*` commit trailer 与 `git bisect` 定位首坏提交与责任任务；
-   - **选项 A**：浅层确定性冲突（类型/格式/导入/跨卡小合并冲突/测试 fixture 冲突，或原卡已 `Done` / 跨机已迁出围栏）由 Monitor AI 在独立修复 worktree 自修并复验；涉及活跃原卡的深层业务回归经 `kanban task message` 回派原 task；
-5. **多机 / 多 Kanban 实例边界**：每台物理机各自运行本地并发闸门与本机列车（互不跨机抢锁）；跨机合入通过 commit trailer 保留原 `instanceId / taskId` 以支持跨机归因，异构 OS 平台路径由 `platformSpecificPathGlobs` 路由到对应平台验证或 CI 兜底。
+1. **共享验证收据池与子树 OID 0 秒复用（`src/validation-cache/shared-validation-receipt-store.ts`）**：
+   - 默认落盘 `~/.cline/kanban-test-ephemeral/shared-validation-receipts/`（支持 `KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR` 覆盖），按 `<environmentKeySha256>/<suiteScope>/<targetFingerprintSha256>/<receiptId>.json` 无锁内容寻址；
+   - 环境指纹按套件依赖作用域（`root` / `web` / `desktop`）绑定 `osPlatform`、`cpuArch`、`nodeVersion`、`nodeModulesAbi` 及所属子项目 `package-lock.json` 与 `node_modules/.package-lock.json` SHA-256（未装 `packages/desktop/node_modules` 的本地部署验证检出仍可 0 秒复用根与 `web-ui` 收据）；
+   - `full-tree` 绑定与 `local-redeployment` 字节级一致的 `treeOid` + `contentManifestSha256`（用于 `typecheck`、`web:typecheck`、`lint`、`root-tests`）；`web-ui-subtree` 专为 `web:test` 服务，绑定 `web-ui` 树 OID、由 `web-ui/vitest.config.ts` 解析的真实运行时 `@runtime-*` 与跨目录相对导入传递依赖（零 `typescript` 依赖、排除纯类型 `@runtime-trpc`）以及共享包装脚本/配置摘要（改动任一共享运行时契约或门禁脚本立即失活，纯后端改动则 0 秒复用 `web:test`）；
+   - 查验严格 fail-closed：校验 schema、`gitCommonDirectory`、环境指纹、目标树/子树指纹与 `stdout`/`stderr` 日志 SHA-256，同键存在更新的失败结论时拒绝回退复用旧 `passed`；
+   - `.codex/skills/cline-kanban-local-deploy/scripts/prepare-source-validation-with-evidence-reuse.mjs` 与 `src/deployment/local-redeployment-preparation.ts` 已原生支持发现、密码学校验并 0 秒复用列车产出的 `cline-kanban-shared-validation-receipt`（整树与 `web-ui-subtree`）。
+2. **修复循环断点增量全量补测账本（`src/validation-cache/incremental-full-suite-ledger.ts`、`scripts/run-incremental-full-check.ts`）**：
+   - 入口：`npm run check:full:incremental` / `npm run test:full:incremental`（支持 `--ledger <id>`、`--reset`、`--dry-run`）；
+   - 逐 project 通过 Vitest JSON reporter 落盘文件级通过/失败记录（fail-closed：报告缺失文件不推定通过）；
+   - 修复循环中优先快败重跑上轮失败文件，再按「纯测试文件改动仅重跑改动测试 / 源码改动走运行时 AST 反向图 + 领域集成映射精确失活 / 全局测试配置与环境变化保守整套重置」收敛重跑范围，`web:test` 命中 `web-ui-subtree` 收据 0 秒跳过；
+   - 诚实区分 `direct-full-tree`（仅 0 结转直通时签发共享收据）与 `incremental-composite`（复合证明口径，不冒充单树直通收据）。
+3. **单飞基线集中测试列车与分平台水位（`src/mainline-test-train/`、`scripts/run-mainline-test-train.ts`）**：
+   - 入口：`npm run train:run` / `npm run train:status` / `npm run train:triage`（独立 producer，可直接运行或交由通用 `task command-execution` 托管，不在 Kanban 运行时内置调度器）；
+   - 进程级单飞锁防同仓同平台并发起多趟列车；在独立只读 detached worktree（`~/.cline/kanban-test-ephemeral/mainline-test-train/<repoKey>/worktrees/<platformKey>`）合批验证 `main`，不污染主工作区及任何任务 worktree；
+   - 按 `platformKey` 独立落盘水位槽位文件（`watermarks-<baseRef>/<platformKey>.json`，防跨平台 RMW 覆盖，仅全部必跑阶段通过时推进 `last_green_<platform>_sha`，失败绝不推进），同提交再次运行 0 秒返回 `already_green`；失败时在释放单飞锁前完成排抖与归因，防并发列车改写隔离 worktree；列车跑根全量走 `heavy-test(1)` 期间，并行任务卡的 `web:test` 与 `check:task` 继续在 `medium-test(1)` / `light-test(3)` 顺畅执行。
+4. **Monitor AI 2/2 排抖、多源归因与选项 A 处置（`src/mainline-test-train/mainline-failure-triage-and-attribution.ts`、`.codex/skills/cline-kanban-mainline-test-monitor/SKILL.md`）**：
+   - 隔离复跑失败文件 2 次：`0/2` 判定疑似抖动/跨文件污染（若位于 `runtime-integration-parallel` 给出迁入 `test/runtime-integration-serial-files.ts` 建议，禁止错怪无辜提交）、`1/2` 判定偶发抖动、`2/2` 进入隔离 worktree `git bisect` 二分定位 `firstBadCommitSha`；
+   - 责任归因按「跨机 `Kanban-Origin-*` commit trailer → 本机 `task-commit-integration-provenance.json`（先精确 SHA 再 `stablePatchId`）→ `commit_only`」依次解析；
+   - **选项 A 处置路由**：浅层确定性故障（类型/格式/导入/小测试 fixture 漂移）或责任原卡已 `Done`/跨机迁出围栏/无本机活跃卡 → `auto_fix_in_isolated_worktree`；本机活跃非 `Stop` 原卡的深层业务回归 → 生成幂等 `kanban task message --deliver-when-agent-idle` 回派负载；显式 `Stop` 卡、远端跨机深层回归或跨文件污染/抖动 → `escalate_to_user`。
+5. **多机 / 多 Kanban 实例边界**：每台物理机各自运行本地并发闸门与本机列车；跨机合入通过 `Kanban-Origin-*` trailer 保留来源 `instanceId / workspaceId / taskId`，异构 OS 平台路径由 `platformSpecificPathGlobs` 路由到对应平台验证或 CI 兜底。

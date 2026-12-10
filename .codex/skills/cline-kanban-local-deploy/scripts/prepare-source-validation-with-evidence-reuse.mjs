@@ -10,13 +10,15 @@ import {
 	lstat,
 	mkdir,
 	open,
+	readdir,
 	readFile,
 	readlink,
 	realpath,
 	rename,
+	stat,
 	unlink,
 } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { uptime } from "node:os";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -623,6 +625,1011 @@ function extractStaticallyBoundLegacyNpmCommands(runner, phase) {
 	]);
 }
 
+function serializeCanonicalSharedReceiptJson(value) {
+	if (Array.isArray(value)) return `[${value.map(serializeCanonicalSharedReceiptJson).join(",")}]`;
+	if (value && typeof value === "object") {
+		const entries = Object.entries(value)
+			.filter(([, entryValue]) => entryValue !== undefined)
+			.sort(([left], [right]) => left.localeCompare(right));
+		return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${serializeCanonicalSharedReceiptJson(entryValue)}`).join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+const SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES = [
+	"package.json",
+	"package-lock.json",
+	"tsconfig.base.json",
+	"biome.json",
+	"scripts/run-resource-gated-command.ts",
+	"test/utilities/host-test-resource-concurrency-gate.ts",
+	"test/output-mode/test-output-mode.ts",
+	"test/output-mode/vitest-compact-reporter.ts",
+	"web-ui/package.json",
+	"web-ui/package-lock.json",
+	"web-ui/tsconfig.json",
+	"web-ui/vite.config.ts",
+	"web-ui/vitest.config.ts",
+	"web-ui/vitest.setup.ts",
+	"web-ui/scripts/run-web-test.mjs",
+];
+
+const SHARED_RECEIPT_REGEX_PREFIX_KEYWORDS = new Set([
+	"return",
+	"case",
+	"throw",
+	"typeof",
+	"void",
+	"delete",
+	"in",
+	"of",
+	"instanceof",
+	"new",
+	"yield",
+	"await",
+	"else",
+	"do",
+]);
+const SHARED_RECEIPT_CONTROL_REGEX_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+const SHARED_RECEIPT_CONTROL_BLOCK_PAREN_KEYWORDS = new Set(["if", "while", "for", "with", "switch", "catch"]);
+const SHARED_RECEIPT_DIRECT_BLOCK_KEYWORDS = new Set(["else", "try", "finally", "do", "catch", "static"]);
+const SHARED_RECEIPT_EXPRESSION_PREFIX_PUNCTUATORS = new Set([
+	"(",
+	"[",
+	",",
+	"=",
+	"!",
+	"?",
+	":",
+	"&",
+	"|",
+	"^",
+	"~",
+	"+",
+	"-",
+	"*",
+	"/",
+	"%",
+	"<",
+	">",
+	"=>",
+	";",
+	"{",
+	"${",
+	"...",
+]);
+
+function createSharedReceiptRegexDivisionContextTracker() {
+	let lastTokenKind = "start";
+	let lastTokenText = "";
+	let lastIdentPrecededByDot = false;
+	let lastAsyncWasStatementStart = false;
+	let lastClosedParenAllowsRegex = false;
+	let lastClosedParenStartsBlock = false;
+	let lastClosedBraceAllowsRegex = false;
+	let lastColonStartsBlock = false;
+	let pendingDeclBlock = false;
+	let pendingColonStartsBlock = false;
+	const parenStack = [];
+	const braceStack = [];
+	const templateSavedFrames = [];
+
+	const isCurrentPositionStatementStart = () =>
+		lastTokenKind === "start" ||
+		(lastTokenKind === "punct" &&
+			(lastTokenText === ";" ||
+				(lastTokenText === "{" && (braceStack[braceStack.length - 1]?.isStatementBlock ?? true)))) ||
+		(lastTokenKind === "close_brace" && lastClosedBraceAllowsRegex) ||
+		(lastTokenKind === "close_paren" && lastClosedParenAllowsRegex) ||
+		(lastTokenKind === "ident" &&
+			!lastIdentPrecededByDot &&
+			(lastTokenText === "export" ||
+				lastTokenText === "default" ||
+				(lastTokenText === "async" && lastAsyncWasStatementStart) ||
+				lastTokenText === "else" ||
+				lastTokenText === "do"));
+
+	return {
+		canStartRegex(sourceText, slashIndex) {
+			if (
+				slashIndex > 0 &&
+				sourceText[slashIndex - 1] === "<" &&
+				/^\/(?:>|[A-Za-z_$][A-Za-z0-9_$.:-]*>)/u.test(sourceText.slice(slashIndex))
+			) {
+				return false;
+			}
+			if (lastTokenKind === "start") return true;
+			if (lastTokenKind === "punct") return SHARED_RECEIPT_EXPRESSION_PREFIX_PUNCTUATORS.has(lastTokenText);
+			if (lastTokenKind === "ident") {
+				return !lastIdentPrecededByDot && SHARED_RECEIPT_REGEX_PREFIX_KEYWORDS.has(lastTokenText);
+			}
+			if (lastTokenKind === "close_paren") return lastClosedParenAllowsRegex;
+			if (lastTokenKind === "close_brace") return lastClosedBraceAllowsRegex;
+			return false;
+		},
+		onIdentifier(word) {
+			const precededByDot = lastTokenKind === "punct" && (lastTokenText === "." || lastTokenText === "?.");
+			if (!precededByDot) {
+				if (word === "async") {
+					lastAsyncWasStatementStart = isCurrentPositionStatementStart();
+				} else if (word === "function" || word === "class") {
+					pendingDeclBlock = isCurrentPositionStatementStart();
+					lastAsyncWasStatementStart = false;
+				} else {
+					lastAsyncWasStatementStart = false;
+					if (word === "case") {
+						pendingColonStartsBlock = true;
+					} else if (
+						word === "default" &&
+						!(lastTokenKind === "ident" && !lastIdentPrecededByDot && lastTokenText === "export")
+					) {
+						pendingColonStartsBlock = true;
+					}
+				}
+			} else {
+				lastAsyncWasStatementStart = false;
+			}
+			lastIdentPrecededByDot = precededByDot;
+			lastTokenKind = "ident";
+			lastTokenText = word;
+		},
+		onLiteral() {
+			lastIdentPrecededByDot = false;
+			lastAsyncWasStatementStart = false;
+			pendingDeclBlock = false;
+			lastTokenKind = "literal";
+			lastTokenText = "";
+		},
+		onPunctuator(punct) {
+			if (punct === ":") {
+				lastColonStartsBlock = pendingColonStartsBlock;
+				pendingColonStartsBlock = false;
+			} else if (punct === ";" || punct === "?") {
+				pendingColonStartsBlock = false;
+				lastColonStartsBlock = false;
+				pendingDeclBlock = false;
+			} else if (punct === "=" || punct === "=>") {
+				pendingDeclBlock = false;
+			}
+			lastIdentPrecededByDot = false;
+			lastAsyncWasStatementStart = false;
+			lastTokenKind = "punct";
+			lastTokenText = punct;
+		},
+		onOpenParen() {
+			const isControlRegex =
+				lastTokenKind === "ident" &&
+				!lastIdentPrecededByDot &&
+				SHARED_RECEIPT_CONTROL_REGEX_PAREN_KEYWORDS.has(lastTokenText);
+			const isControlBlock =
+				(lastTokenKind === "ident" &&
+					!lastIdentPrecededByDot &&
+					SHARED_RECEIPT_CONTROL_BLOCK_PAREN_KEYWORDS.has(lastTokenText)) ||
+				pendingDeclBlock;
+			pendingDeclBlock = false;
+			lastAsyncWasStatementStart = false;
+			parenStack.push({ allowsRegexAfterClose: isControlRegex, startsBlockAfterClose: isControlBlock });
+			lastIdentPrecededByDot = false;
+			lastTokenKind = "punct";
+			lastTokenText = "(";
+		},
+		onCloseParen() {
+			const top = parenStack.pop();
+			lastClosedParenAllowsRegex = top?.allowsRegexAfterClose ?? false;
+			lastClosedParenStartsBlock = top?.startsBlockAfterClose ?? false;
+			lastIdentPrecededByDot = false;
+			lastAsyncWasStatementStart = false;
+			lastTokenKind = "close_paren";
+			lastTokenText = ")";
+		},
+		onOpenBrace() {
+			let isStatementBlock = false;
+			if (pendingDeclBlock) {
+				isStatementBlock = true;
+				pendingDeclBlock = false;
+			} else if (lastTokenKind === "start") {
+				isStatementBlock = true;
+			} else if (lastTokenKind === "punct") {
+				if (lastTokenText === ";" || lastTokenText === "=>") {
+					isStatementBlock = true;
+				} else if (lastTokenText === ":") {
+					isStatementBlock = lastColonStartsBlock;
+				} else if (lastTokenText === "{") {
+					isStatementBlock = braceStack[braceStack.length - 1]?.isStatementBlock ?? true;
+				} else {
+					isStatementBlock = false;
+				}
+			} else if (lastTokenKind === "close_brace") {
+				isStatementBlock = lastClosedBraceAllowsRegex;
+			} else if (lastTokenKind === "close_paren") {
+				isStatementBlock = lastClosedParenStartsBlock;
+			} else if (lastTokenKind === "ident") {
+				isStatementBlock = !lastIdentPrecededByDot && SHARED_RECEIPT_DIRECT_BLOCK_KEYWORDS.has(lastTokenText);
+			}
+			pendingColonStartsBlock = false;
+			lastColonStartsBlock = false;
+			lastAsyncWasStatementStart = false;
+			braceStack.push({ isStatementBlock });
+			lastIdentPrecededByDot = false;
+			lastTokenKind = "punct";
+			lastTokenText = "{";
+		},
+		onCloseBrace() {
+			const top = braceStack.pop();
+			lastClosedBraceAllowsRegex = top?.isStatementBlock ?? false;
+			pendingDeclBlock = false;
+			pendingColonStartsBlock = false;
+			lastColonStartsBlock = false;
+			lastIdentPrecededByDot = false;
+			lastAsyncWasStatementStart = false;
+			lastTokenKind = "close_brace";
+			lastTokenText = "}";
+		},
+		onCloseBracket() {
+			lastIdentPrecededByDot = false;
+			lastAsyncWasStatementStart = false;
+			lastTokenKind = "close_bracket";
+			lastTokenText = "]";
+		},
+		onTemplateInterpolationOpen() {
+			templateSavedFrames.push({
+				parenLen: parenStack.length,
+				braceLen: braceStack.length,
+				pendingDeclBlock,
+				pendingColonStartsBlock,
+				lastAsyncWasStatementStart,
+			});
+			pendingDeclBlock = false;
+			pendingColonStartsBlock = false;
+			lastColonStartsBlock = false;
+			lastIdentPrecededByDot = false;
+			lastAsyncWasStatementStart = false;
+			lastTokenKind = "punct";
+			lastTokenText = "${";
+		},
+		onTemplateInterpolationClose() {
+			const saved = templateSavedFrames.pop();
+			if (saved) {
+				parenStack.length = Math.min(parenStack.length, saved.parenLen);
+				braceStack.length = Math.min(braceStack.length, saved.braceLen);
+				pendingDeclBlock = saved.pendingDeclBlock;
+				pendingColonStartsBlock = saved.pendingColonStartsBlock;
+				lastAsyncWasStatementStart = saved.lastAsyncWasStatementStart;
+			}
+		},
+	};
+}
+
+function scanSharedReceiptRegexLiteralEndIndex(sourceText, slashIndex) {
+	const length = sourceText.length;
+	let cur = slashIndex + 1;
+	let inCharClass = false;
+	while (cur < length) {
+		const c = sourceText[cur];
+		if (c === "\n" || c === "\r") return -1;
+		if (c === "\\" && cur + 1 < length) {
+			cur += 2;
+			continue;
+		}
+		if (c === "[") {
+			inCharClass = true;
+			cur += 1;
+			continue;
+		}
+		if (c === "]" && inCharClass) {
+			inCharClass = false;
+			cur += 1;
+			continue;
+		}
+		if (c === "/" && !inCharClass) {
+			cur += 1;
+			while (cur < length && /[a-z]/iu.test(sourceText[cur] ?? "")) cur += 1;
+			return cur;
+		}
+		cur += 1;
+	}
+	return -1;
+}
+
+function stripSharedReceiptCommentsPreservingStrings(sourceText) {
+	let output = "";
+	let index = 0;
+	const length = sourceText.length;
+	const templateExprBraceDepthStack = [];
+	const tracker = createSharedReceiptRegexDivisionContextTracker();
+
+	const copyTemplateTextUntilInterpolationOrClose = () => {
+		while (index < length) {
+			const cur = sourceText[index];
+			if (cur === "\\" && index + 1 < length) {
+				output += cur + (sourceText[index + 1] ?? "");
+				index += 2;
+				continue;
+			}
+			if (cur === "$" && sourceText[index + 1] === "{") {
+				output += "${";
+				templateExprBraceDepthStack.push(0);
+				tracker.onTemplateInterpolationOpen();
+				index += 2;
+				return;
+			}
+			output += cur;
+			index += 1;
+			if (cur === "`") {
+				tracker.onLiteral();
+				return;
+			}
+		}
+	};
+
+	while (index < length) {
+		const ch = sourceText[index];
+		const next = sourceText[index + 1];
+		if (ch === '"' || ch === "'") {
+			const quote = ch;
+			output += ch;
+			index += 1;
+			while (index < length) {
+				const cur = sourceText[index];
+				output += cur;
+				index += 1;
+				if (cur === "\\" && index < length) {
+					output += sourceText[index];
+					index += 1;
+					continue;
+				}
+				if (cur === quote) break;
+			}
+			tracker.onLiteral();
+			continue;
+		}
+		if (ch === "`") {
+			output += "`";
+			index += 1;
+			copyTemplateTextUntilInterpolationOrClose();
+			continue;
+		}
+		if (ch === "/" && next === "/") {
+			index += 2;
+			while (index < length && sourceText[index] !== "\n") index += 1;
+			continue;
+		}
+		if (ch === "/" && next === "*") {
+			output += " ";
+			index += 2;
+			while (index < length && !(sourceText[index] === "*" && sourceText[index + 1] === "/")) {
+				if (sourceText[index] === "\n") output += "\n";
+				index += 1;
+			}
+			index += 2;
+			continue;
+		}
+		if (ch === "/" && tracker.canStartRegex(sourceText, index)) {
+			const regexEnd = scanSharedReceiptRegexLiteralEndIndex(sourceText, index);
+			if (regexEnd > index) {
+				output += sourceText.slice(index, regexEnd);
+				index = regexEnd;
+				tracker.onLiteral();
+				continue;
+			}
+		}
+		if (/\s/u.test(ch ?? "")) {
+			output += ch;
+			index += 1;
+			continue;
+		}
+		if (isSharedReceiptIdentifierChar(ch)) {
+			const wordStart = index;
+			while (index < length && isSharedReceiptIdentifierChar(sourceText[index])) index += 1;
+			const word = sourceText.slice(wordStart, index);
+			output += word;
+			tracker.onIdentifier(word);
+			continue;
+		}
+		if (ch === "{") {
+			if (templateExprBraceDepthStack.length > 0) {
+				const topIdx = templateExprBraceDepthStack.length - 1;
+				templateExprBraceDepthStack[topIdx] = (templateExprBraceDepthStack[topIdx] ?? 0) + 1;
+			}
+			tracker.onOpenBrace();
+			output += "{";
+			index += 1;
+			continue;
+		}
+		if (ch === "}") {
+			if (templateExprBraceDepthStack.length > 0) {
+				const topIdx = templateExprBraceDepthStack.length - 1;
+				const currentDepth = templateExprBraceDepthStack[topIdx] ?? 0;
+				if (currentDepth === 0) {
+					templateExprBraceDepthStack.pop();
+					tracker.onTemplateInterpolationClose();
+					output += "}";
+					index += 1;
+					copyTemplateTextUntilInterpolationOrClose();
+					continue;
+				}
+				templateExprBraceDepthStack[topIdx] = currentDepth - 1;
+			}
+			tracker.onCloseBrace();
+			output += "}";
+			index += 1;
+			continue;
+		}
+		if (ch === "(") {
+			tracker.onOpenParen();
+			output += "(";
+			index += 1;
+			continue;
+		}
+		if (ch === ")") {
+			tracker.onCloseParen();
+			output += ")";
+			index += 1;
+			continue;
+		}
+		if (ch === "]") {
+			tracker.onCloseBracket();
+			output += "]";
+			index += 1;
+			continue;
+		}
+		if (ch === "." && next === "." && sourceText[index + 2] === ".") {
+			tracker.onPunctuator("...");
+			output += "...";
+			index += 3;
+			continue;
+		}
+		if (
+			(ch === "=" && next === ">") ||
+			(ch === "+" && next === "+") ||
+			(ch === "-" && next === "-") ||
+			(ch === "?" && next === ".")
+		) {
+			const two = `${ch}${next}`;
+			tracker.onPunctuator(two);
+			output += two;
+			index += 2;
+			continue;
+		}
+		tracker.onPunctuator(ch ?? "");
+		output += ch;
+		index += 1;
+	}
+	return output;
+}
+
+function isNamedBindingsAllTypeOnlyForSharedReceipt(bindingsBody) {
+	const parts = bindingsBody
+		.split(",")
+		.map((item) => item.trim())
+		.filter(Boolean);
+	return parts.length > 0 && parts.every((item) => /^type\s+/u.test(item));
+}
+
+function isSharedReceiptIdentifierChar(ch) {
+	return ch !== undefined && /[A-Za-z0-9_$]/u.test(ch);
+}
+
+function scanSharedReceiptDynamicImportCalls(strippedSource) {
+	const specifiers = new Set();
+	let hasUnresolvableDynamicImport = false;
+	const length = strippedSource.length;
+	let index = 0;
+
+	const skipWhitespace = (pos) => {
+		let cur = pos;
+		while (cur < length && /\s/u.test(strippedSource[cur] ?? "")) cur += 1;
+		return cur;
+	};
+
+	const readPreviousWord = (pos) => {
+		let cur = pos - 1;
+		while (cur >= 0 && /\s/u.test(strippedSource[cur] ?? "")) cur -= 1;
+		if (cur >= 0 && strippedSource[cur] === ".") return { word: "", precededByDot: true };
+		const end = cur + 1;
+		while (cur >= 0 && isSharedReceiptIdentifierChar(strippedSource[cur])) cur -= 1;
+		return { word: strippedSource.slice(cur + 1, end), precededByDot: false };
+	};
+
+	const templateExpressionBraceDepthStack = [];
+	const tracker = createSharedReceiptRegexDivisionContextTracker();
+	const advanceTemplateTextUntilInterpolationOrClose = () => {
+		while (index < length) {
+			const cur = strippedSource[index];
+			if (cur === "\\" && index + 1 < length) {
+				index += 2;
+				continue;
+			}
+			if (cur === "$" && strippedSource[index + 1] === "{") {
+				templateExpressionBraceDepthStack.push(0);
+				tracker.onTemplateInterpolationOpen();
+				index += 2;
+				return;
+			}
+			index += 1;
+			if (cur === "`") {
+				tracker.onLiteral();
+				return;
+			}
+		}
+	};
+
+	while (index < length) {
+		const ch = strippedSource[index];
+		const next = strippedSource[index + 1];
+		if (ch === '"' || ch === "'") {
+			const quote = ch;
+			index += 1;
+			while (index < length) {
+				const cur = strippedSource[index];
+				index += 1;
+				if (cur === "\\" && index < length) {
+					index += 1;
+					continue;
+				}
+				if (cur === quote) break;
+			}
+			tracker.onLiteral();
+			continue;
+		}
+		if (ch === "`") {
+			index += 1;
+			advanceTemplateTextUntilInterpolationOrClose();
+			continue;
+		}
+		if (ch === "/" && tracker.canStartRegex(strippedSource, index)) {
+			const regexEnd = scanSharedReceiptRegexLiteralEndIndex(strippedSource, index);
+			if (regexEnd > index) {
+				index = regexEnd;
+				tracker.onLiteral();
+				continue;
+			}
+		}
+		if (/\s/u.test(ch ?? "")) {
+			index += 1;
+			continue;
+		}
+		if (ch === "{") {
+			if (templateExpressionBraceDepthStack.length > 0) {
+				const topIdx = templateExpressionBraceDepthStack.length - 1;
+				templateExpressionBraceDepthStack[topIdx] = (templateExpressionBraceDepthStack[topIdx] ?? 0) + 1;
+			}
+			tracker.onOpenBrace();
+			index += 1;
+			continue;
+		}
+		if (ch === "}") {
+			if (templateExpressionBraceDepthStack.length > 0) {
+				const topIdx = templateExpressionBraceDepthStack.length - 1;
+				const currentDepth = templateExpressionBraceDepthStack[topIdx] ?? 0;
+				if (currentDepth === 0) {
+					templateExpressionBraceDepthStack.pop();
+					tracker.onTemplateInterpolationClose();
+					index += 1;
+					advanceTemplateTextUntilInterpolationOrClose();
+					continue;
+				}
+				templateExpressionBraceDepthStack[topIdx] = currentDepth - 1;
+			}
+			tracker.onCloseBrace();
+			index += 1;
+			continue;
+		}
+		if (ch === "(") {
+			tracker.onOpenParen();
+			index += 1;
+			continue;
+		}
+		if (ch === ")") {
+			tracker.onCloseParen();
+			index += 1;
+			continue;
+		}
+		if (ch === "]") {
+			tracker.onCloseBracket();
+			index += 1;
+			continue;
+		}
+		if (ch === "." && next === "." && strippedSource[index + 2] === ".") {
+			tracker.onPunctuator("...");
+			index += 3;
+			continue;
+		}
+		if (
+			(ch === "=" && next === ">") ||
+			(ch === "+" && next === "+") ||
+			(ch === "-" && next === "-") ||
+			(ch === "?" && next === ".")
+		) {
+			tracker.onPunctuator(`${ch}${next}`);
+			index += 2;
+			continue;
+		}
+		if (!isSharedReceiptIdentifierChar(ch)) {
+			tracker.onPunctuator(ch ?? "");
+			index += 1;
+			continue;
+		}
+		const wordStart = index;
+		while (index < length && isSharedReceiptIdentifierChar(strippedSource[index])) index += 1;
+		const word = strippedSource.slice(wordStart, index);
+		tracker.onIdentifier(word);
+
+		let isTargetCall = false;
+		let callOpenParenIndex = -1;
+		let matchedViMethodName = null;
+		if (word === "import" || word === "require") {
+			const prev = readPreviousWord(wordStart);
+			if (!prev.precededByDot && prev.word !== "typeof" && prev.word !== "function") {
+				const afterWs = skipWhitespace(index);
+				if (strippedSource[afterWs] === "(") {
+					isTargetCall = true;
+					callOpenParenIndex = afterWs;
+				}
+			}
+		} else if (word === "vi") {
+			const prev = readPreviousWord(wordStart);
+			if (!prev.precededByDot) {
+				const dotPos = skipWhitespace(index);
+				if (strippedSource[dotPos] === ".") {
+					const methodStart = skipWhitespace(dotPos + 1);
+					let methodEnd = methodStart;
+					while (methodEnd < length && isSharedReceiptIdentifierChar(strippedSource[methodEnd])) methodEnd += 1;
+					const methodName = strippedSource.slice(methodStart, methodEnd);
+					if (
+						methodName === "mock" ||
+						methodName === "doMock" ||
+						methodName === "importActual" ||
+						methodName === "importMock"
+					) {
+						let afterMethod = skipWhitespace(methodEnd);
+						if (strippedSource[afterMethod] === "<") {
+							let depth = 0;
+							while (afterMethod < length) {
+								const c = strippedSource[afterMethod];
+								if (c === '"' || c === "'" || c === "`") {
+									const q = c;
+									afterMethod += 1;
+									while (afterMethod < length) {
+										const sc = strippedSource[afterMethod];
+										afterMethod += 1;
+										if (sc === "\\" && afterMethod < length) {
+											afterMethod += 1;
+											continue;
+										}
+										if (sc === q) break;
+									}
+									continue;
+								}
+								if (c === "<") depth += 1;
+								else if (c === ">") {
+									depth -= 1;
+									if (depth === 0) {
+										afterMethod += 1;
+										break;
+									}
+								}
+								afterMethod += 1;
+							}
+							afterMethod = skipWhitespace(afterMethod);
+						}
+						if (strippedSource[afterMethod] === "(") {
+							isTargetCall = true;
+							callOpenParenIndex = afterMethod;
+							matchedViMethodName = methodName;
+							index = afterMethod;
+						}
+					}
+				}
+			}
+		}
+
+		if (!isTargetCall || callOpenParenIndex === -1) continue;
+		if (matchedViMethodName) {
+			tracker.onPunctuator(".");
+			tracker.onIdentifier(matchedViMethodName);
+		}
+		tracker.onOpenParen();
+
+		const argStart = skipWhitespace(callOpenParenIndex + 1);
+		const argQuote = strippedSource[argStart];
+		if (argQuote === '"' || argQuote === "'" || argQuote === "`") {
+			let cur = argStart + 1;
+			let rawLiteral = "";
+			let hasInterpolationOrComplexEscape = false;
+			let closed = false;
+			while (cur < length) {
+				const c = strippedSource[cur];
+				if (c === "\\" && cur + 1 < length) {
+					const nextEsc = strippedSource[cur + 1] ?? "";
+					if (nextEsc === "x" || nextEsc === "u" || /[0-7]/u.test(nextEsc)) {
+						hasInterpolationOrComplexEscape = true;
+					}
+					rawLiteral += nextEsc;
+					cur += 2;
+					continue;
+				}
+				if (argQuote === "`" && c === "$" && strippedSource[cur + 1] === "{") {
+					hasInterpolationOrComplexEscape = true;
+				}
+				if (c === argQuote) {
+					closed = true;
+					cur += 1;
+					break;
+				}
+				rawLiteral += c;
+				cur += 1;
+			}
+			const afterLiteral = skipWhitespace(cur);
+			const isPureFirstArg = closed && (strippedSource[afterLiteral] === ")" || strippedSource[afterLiteral] === ",");
+			if (isPureFirstArg && !hasInterpolationOrComplexEscape) {
+				if (rawLiteral.startsWith(".")) specifiers.add(rawLiteral);
+			} else {
+				hasUnresolvableDynamicImport = true;
+			}
+			tracker.onLiteral();
+			index = cur;
+		} else {
+			hasUnresolvableDynamicImport = true;
+			index = callOpenParenIndex + 1;
+		}
+	}
+
+	return { specifiers: [...specifiers].sort(), hasUnresolvableDynamicImport };
+}
+
+function analyzeRelativeImportSpecifiersForSubtreeVerification(sourceText) {
+	const stripped = stripSharedReceiptCommentsPreservingStrings(sourceText);
+	const specifiers = new Set();
+	for (const match of stripped.matchAll(/(?:^|[;\n])\s*import\s+["'](\.[^"'\n]+)["']/gu)) {
+		if (match[1]) specifiers.add(match[1]);
+	}
+	for (const match of stripped.matchAll(
+		/(?:^|[;\n])\s*(import|export)\s+([^;'"`]+?)\s+from\s+["'](\.[^"'\n]+)["']/gu,
+	)) {
+		const clause = (match[2] ?? "").trim();
+		const target = match[3];
+		if (!target) continue;
+		if (/^type(?:\s+\{|\s+\*|\s+[A-Za-z_$])/u.test(clause)) continue;
+		const namedOnlyMatch = /^\{\s*([\s\S]*?)\s*\}$/u.exec(clause);
+		if (namedOnlyMatch && isNamedBindingsAllTypeOnlyForSharedReceipt(namedOnlyMatch[1] ?? "")) continue;
+		specifiers.add(target);
+	}
+	const dynamicScan = scanSharedReceiptDynamicImportCalls(stripped);
+	for (const spec of dynamicScan.specifiers) specifiers.add(spec);
+	return {
+		specifiers: [...specifiers].sort(),
+		hasUnresolvableDynamicImport: dynamicScan.hasUnresolvableDynamicImport,
+	};
+}
+
+async function resolveSubtreeExternalImportTarget(sourceCheckoutPath, fromRepoRelativePath, specifier) {
+	if (!specifier.startsWith(".")) return null;
+	const baseDirectory = dirname(join(sourceCheckoutPath, fromRepoRelativePath));
+	const strippedJs = specifier.replace(/\.[cm]?js$/u, "");
+	const candidates = [
+		resolve(baseDirectory, specifier),
+		resolve(baseDirectory, `${strippedJs}.ts`),
+		resolve(baseDirectory, `${strippedJs}.tsx`),
+		resolve(baseDirectory, `${strippedJs}.mts`),
+		resolve(baseDirectory, `${strippedJs}.js`),
+		resolve(baseDirectory, `${strippedJs}.mjs`),
+		resolve(baseDirectory, strippedJs, "index.ts"),
+		resolve(baseDirectory, strippedJs, "index.tsx"),
+		resolve(baseDirectory, strippedJs, "index.js"),
+	];
+	for (const candidate of candidates) {
+		try {
+			const info = await stat(candidate);
+			if (!info.isFile()) continue;
+			const rel = relative(sourceCheckoutPath, candidate).replaceAll("\\", "/");
+			if (!rel.startsWith("..")) return rel;
+		} catch {
+			// 继续尝试其他扩展名
+		}
+	}
+	return null;
+}
+
+async function computeCandidateWebUiSubtreeTargetFingerprint(sourceCheckoutPath, commit) {
+	const subtreeTreeOid = runReadOnlyGitCommand(sourceCheckoutPath, ["rev-parse", "--verify", `${commit}:web-ui`]).trim();
+	assert(OBJECT_ID_PATTERN.test(subtreeTreeOid), "无法解析候选 web-ui 子树 OID");
+
+	const directExternalEntries = new Set();
+	const vitestConfigPath = join(sourceCheckoutPath, "web-ui", "vitest.config.ts");
+	const vitestConfigText = await readFile(vitestConfigPath, "utf8").catch(() => null);
+	if (vitestConfigText !== null) {
+		const strippedConfig = stripSharedReceiptCommentsPreservingStrings(vitestConfigText);
+		for (const match of strippedConfig.matchAll(/resolve\s*\(\s*__dirname\s*,\s*["'](\.\.[^"']+)["']\s*,?\s*\)/gu)) {
+			const rawTarget = match[1];
+			if (!rawTarget) continue;
+			const resolvedRel = normalize(join("web-ui", rawTarget)).split(sep).join("/").replace(/^\.\//u, "");
+			if (!resolvedRel.startsWith("..") && !resolvedRel.startsWith("web-ui/")) {
+				try {
+					if ((await stat(join(sourceCheckoutPath, resolvedRel))).isFile()) {
+						directExternalEntries.add(resolvedRel);
+					}
+				} catch {
+					// 忽略不存在的路径映射
+				}
+			}
+		}
+	} else {
+		const tsconfigPath = join(sourceCheckoutPath, "web-ui", "tsconfig.json");
+		const tsconfigText = await readFile(tsconfigPath, "utf8").catch(() => null);
+		if (tsconfigText) {
+			try {
+				const stripped = stripSharedReceiptCommentsPreservingStrings(tsconfigText).replace(/,\s*([}\]])/gu, "$1");
+				const parsed = JSON.parse(stripped);
+				const pathsRecord = parsed?.compilerOptions?.paths || {};
+				for (const targets of Object.values(pathsRecord)) {
+					if (!Array.isArray(targets)) continue;
+					for (const target of targets) {
+						if (typeof target !== "string" || !target.startsWith("../")) continue;
+						const resolvedRel = normalize(join("web-ui", target)).split(sep).join("/").replace(/^\.\//u, "");
+						if (!resolvedRel.startsWith("..") && !resolvedRel.startsWith("web-ui/")) {
+							try {
+								if ((await stat(join(sourceCheckoutPath, resolvedRel))).isFile()) {
+									directExternalEntries.add(resolvedRel);
+								}
+							} catch {
+								// 忽略不存在的路径映射
+							}
+						}
+					}
+				}
+			} catch {
+				// 解析失败时继续扫描源码相对导入
+			}
+		}
+	}
+
+	// 将共享配置与门禁包装脚本作为遍历起点，确保其传递依赖（如 test/runtime-integration-serial-files.ts）一并纳入子树指纹
+	for (const configFile of SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES) {
+		try {
+			if ((await stat(join(sourceCheckoutPath, configFile))).isFile()) {
+				directExternalEntries.add(configFile);
+			}
+		} catch {
+			// 不存在的配置文件忽略
+		}
+	}
+
+	const walkWebUi = async (dirPath) => {
+		let entries;
+		try {
+			entries = await readdir(dirPath, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
+			const fullPath = join(dirPath, entry.name);
+			if (entry.isDirectory()) {
+				await walkWebUi(fullPath);
+			} else if (entry.isFile() && /\.[cm]?[jt]sx?$/u.test(entry.name)) {
+				const relFromRepo = relative(sourceCheckoutPath, fullPath).replaceAll("\\", "/");
+				const text = await readFile(fullPath, "utf8");
+				const analysis = analyzeRelativeImportSpecifiersForSubtreeVerification(text);
+				assert(!analysis.hasUnresolvableDynamicImport, `检测到无法静态解析的动态导入（${relFromRepo}），停用子树复用`);
+				for (const specifier of analysis.specifiers) {
+					if (!specifier.startsWith("..")) continue;
+					const target = await resolveSubtreeExternalImportTarget(sourceCheckoutPath, relFromRepo, specifier);
+					if (target && !target.startsWith("web-ui/")) directExternalEntries.add(target);
+				}
+			}
+		}
+	};
+	await walkWebUi(join(sourceCheckoutPath, "web-ui"));
+
+	const transitiveExternalFiles = new Set();
+	const stack = [...directExternalEntries];
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (!current || transitiveExternalFiles.has(current)) continue;
+		transitiveExternalFiles.add(current);
+		if (!/\.[cm]?[jt]sx?$/u.test(current)) continue;
+		const fullPath = join(sourceCheckoutPath, current);
+		let isFile = false;
+		try {
+			isFile = (await stat(fullPath)).isFile();
+		} catch {
+			continue;
+		}
+		if (!isFile) continue;
+		const text = await readFile(fullPath, "utf8");
+		const analysis = analyzeRelativeImportSpecifiersForSubtreeVerification(text);
+		assert(!analysis.hasUnresolvableDynamicImport, `检测到共享外部依赖含动态导入（${current}），停用子树复用`);
+		for (const specifier of analysis.specifiers) {
+			const target = await resolveSubtreeExternalImportTarget(sourceCheckoutPath, current, specifier);
+			if (target && !target.startsWith("web-ui/") && !transitiveExternalFiles.has(target)) {
+				stack.push(target);
+			}
+		}
+	}
+
+	const depEntries = [];
+	for (const depPath of [...transitiveExternalFiles].sort()) {
+		const fullPath = join(sourceCheckoutPath, depPath);
+		const info = await lstat(fullPath);
+		const contents = info.isSymbolicLink() ? Buffer.from(await readlink(fullPath)) : await readFile(fullPath);
+		depEntries.push({
+			path: depPath,
+			sha256: sha256(contents),
+			executable: !info.isSymbolicLink() && Boolean(info.mode & 0o111),
+		});
+	}
+	const sharedDependencyFilesDigestSha256 = sha256(serializeCanonicalSharedReceiptJson(depEntries));
+	const targetFingerprintSha256 = sha256(
+		serializeCanonicalSharedReceiptJson({
+			subtreeScope: "web-ui-subtree",
+			subtreeTreeOid,
+			sharedDependencyFilesDigestSha256,
+		}),
+	);
+	return { subtreeTreeOid, sharedDependencyFilesDigestSha256, targetFingerprintSha256 };
+}
+
+function doesSharedReceiptArgvMatchSuiteScope(argv, suiteScope) {
+	if (!stringArray(argv) || argv.length < 3) return false;
+	let argOffset = -1;
+	if (basename(argv[0]) === "npm") {
+		argOffset = 1;
+	} else if (basename(argv[0]) === "node" && /npm(?:-cli)?(?:\.[cm]?js)?$/u.test(basename(argv[1] || ""))) {
+		argOffset = 2;
+	}
+	if (argOffset === -1) return false;
+	const rest = argv.slice(argOffset);
+	if (suiteScope === "desktop:typecheck" || suiteScope === "desktop:test") {
+		if (rest.length !== 4 || rest[0] !== "--prefix" || rest[1] !== "packages/desktop" || rest[2] !== "run") {
+			return false;
+		}
+		return suiteScope === "desktop:typecheck" ? rest[3] === "typecheck" : rest[3] === "test";
+	}
+	if (rest.length !== 2 || rest[0] !== "run") return false;
+	const scriptName = rest[1];
+	switch (suiteScope) {
+		case "typecheck":
+			return scriptName === "typecheck";
+		case "web:typecheck":
+			return scriptName === "web:typecheck";
+		case "lint":
+			return scriptName === "lint";
+		case "web:test":
+			return scriptName === "web:test" || scriptName === "web:test:full";
+		case "root-tests":
+			return scriptName === "test" || scriptName === "test:full";
+		case "check:full":
+			return scriptName === "check" || scriptName === "check:full";
+		default:
+			return false;
+	}
+}
+
+function mapSharedValidationReceiptSuiteScopeToCommandKeys(suiteScope, sourceCheckoutPath) {
+	switch (suiteScope) {
+		case "typecheck":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "typecheck"], sourceCheckoutPath)];
+		case "web:typecheck":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "web:typecheck"], sourceCheckoutPath)];
+		case "lint":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "lint"], sourceCheckoutPath)];
+		case "web:test":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "web:test"], sourceCheckoutPath)];
+		case "root-tests":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "test"], sourceCheckoutPath)];
+		case "check:full":
+			return [
+				createSourceValidationCommandIdentityKey(["npm", "run", "check"], sourceCheckoutPath),
+				createSourceValidationCommandIdentityKey(["npm", "run", "typecheck"], sourceCheckoutPath),
+				createSourceValidationCommandIdentityKey(["npm", "run", "lint"], sourceCheckoutPath),
+				createSourceValidationCommandIdentityKey(["npm", "run", "test"], sourceCheckoutPath),
+			];
+		default:
+			return [];
+	}
+}
+
 async function readReferencedSourceValidationChecks(
 	sourceCheckoutPath,
 	gitCommonDirectory,
@@ -1182,6 +2189,310 @@ async function readReferencedSourceValidationChecks(
 			));
 	}
 
+	function computeExpectedSharedReceiptEnvironmentKeySha256(envObj, expectedDependencyScope) {
+		const payload = {
+			osPlatform: envObj.osPlatform,
+			cpuArch: envObj.cpuArch,
+			nodeVersion: envObj.nodeVersion,
+			nodeModulesAbi: envObj.nodeModulesAbi,
+			dependencyScope: expectedDependencyScope,
+			rootLockfileSha256: envObj.rootLockfileSha256 ?? null,
+			installedRootDependencyMetadataSha256: envObj.installedRootDependencyMetadataSha256 ?? null,
+		};
+		if (expectedDependencyScope === "web") {
+			payload.webLockfileSha256 = envObj.webLockfileSha256 ?? null;
+			payload.installedWebDependencyMetadataSha256 = envObj.installedWebDependencyMetadataSha256 ?? null;
+		} else if (expectedDependencyScope === "desktop") {
+			payload.desktopLockfileSha256 = envObj.desktopLockfileSha256 ?? null;
+			payload.installedDesktopDependencyMetadataSha256 = envObj.installedDesktopDependencyMetadataSha256 ?? null;
+		}
+		return sha256(serializeCanonicalSharedReceiptJson(payload));
+	}
+
+	function compareSharedReceiptRecency(left, right) {
+		const leftConcluded = Date.parse(left.concludedAtIso || "");
+		const rightConcluded = Date.parse(right.concludedAtIso || "");
+		const leftTime = Number.isFinite(leftConcluded) ? leftConcluded : 0;
+		const rightTime = Number.isFinite(rightConcluded) ? rightConcluded : 0;
+		if (leftTime !== rightTime) return leftTime - rightTime;
+		const leftFailed = left.status === "failed" || (Number.isInteger(left.exitCode) && left.exitCode !== 0);
+		const rightFailed = right.status === "failed" || (Number.isInteger(right.exitCode) && right.exitCode !== 0);
+		if (leftFailed !== rightFailed) return leftFailed ? 1 : -1;
+		const leftStarted = Date.parse(left.startedAtIso || "");
+		const rightStarted = Date.parse(right.startedAtIso || "");
+		const leftStartMs = Number.isFinite(leftStarted) ? leftStarted : 0;
+		const rightStartMs = Number.isFinite(rightStarted) ? rightStarted : 0;
+		if (leftStartMs !== rightStartMs) return leftStartMs - rightStartMs;
+		return String(left.receiptId || "").localeCompare(String(right.receiptId || ""));
+	}
+
+	async function readSharedValidationReceipt(receiptPath) {
+		const resolvedReceiptPath = await realpath(receiptPath);
+		const receipt = await readBoundedJsonEvidenceFile(resolvedReceiptPath);
+		assert(
+			receipt.kind === "cline-kanban-shared-validation-receipt" &&
+				receipt.schemaVersion === 1 &&
+				typeof receipt.receiptId === "string" &&
+				receipt.receiptId.length > 0 &&
+				typeof receipt.startedAtIso === "string" &&
+				Number.isFinite(Date.parse(receipt.startedAtIso)) &&
+				typeof receipt.concludedAtIso === "string" &&
+				Number.isFinite(Date.parse(receipt.concludedAtIso)),
+			"共享验证收据版本、类型或时间戳不合法",
+		);
+		assert(
+			doesSharedReceiptArgvMatchSuiteScope(receipt.argv, receipt.suiteScope) &&
+				receipt.commandIdentityKey ===
+					serializeCanonicalSharedReceiptJson(receipt.argv.map((s) => s.trim()).filter(Boolean)),
+			"共享验证收据命令 argv 与声明的 suiteScope 不匹配",
+		);
+		const receiptGitCommonDir = await realpath(receipt.gitCommonDirectory).catch(() =>
+			resolve(receipt.gitCommonDirectory || "/"),
+		);
+		const currentGitCommonDir = await realpath(gitCommonDirectory).catch(() => resolve(gitCommonDirectory));
+		assert(receiptGitCommonDir === currentGitCommonDir, "共享验证收据不属于当前仓库");
+
+		const env = receipt.environment;
+		assert(env && typeof env === "object", "共享验证收据缺少 environment 声明");
+		const expectedDependencyScope =
+			receipt.suiteScope === "web:test" || receipt.suiteScope === "web:typecheck"
+				? "web"
+				: receipt.suiteScope === "desktop:test" || receipt.suiteScope === "desktop:typecheck"
+					? "desktop"
+					: "root";
+		assert(
+			SHA256_PATTERN.test(env.environmentKeySha256 || "") &&
+				env.dependencyScope === expectedDependencyScope &&
+				env.environmentKeySha256 === computeExpectedSharedReceiptEnvironmentKeySha256(env, expectedDependencyScope),
+			"共享验证收据 environmentKeySha256 缺失、作用域不匹配或自校验失败",
+		);
+		assert(
+			receipt.subtreeFingerprint &&
+				typeof receipt.subtreeFingerprint === "object" &&
+				receipt.subtreeFingerprint.subtreeScope === receipt.subtreeScope &&
+				SHA256_PATTERN.test(receipt.subtreeFingerprint.targetFingerprintSha256 || ""),
+			"共享验证收据 subtreeFingerprint 结构不合法",
+		);
+
+		const isWebSuite = expectedDependencyScope === "web";
+		const isDesktopSuite = expectedDependencyScope === "desktop";
+		const environmentCompatible =
+			env.osPlatform === currentEnvironment.platform &&
+			env.cpuArch === currentEnvironment.architecture &&
+			typeof env.nodeVersion === "string" &&
+			env.nodeVersion.replace(/^v/u, "") === currentEnvironment.nodeVersion &&
+			env.nodeModulesAbi === currentEnvironment.nodeModulesAbi &&
+			(env.rootLockfileSha256 ?? null) === (currentEnvironment.lockfiles["."] ?? null) &&
+			(env.installedRootDependencyMetadataSha256 ?? null) ===
+				(currentEnvironment.installedDependencyMetadata["."] ?? null) &&
+			(!isWebSuite ||
+				((env.webLockfileSha256 ?? null) === (currentEnvironment.lockfiles["web-ui"] ?? null) &&
+					(env.installedWebDependencyMetadataSha256 ?? null) ===
+						(currentEnvironment.installedDependencyMetadata["web-ui"] ?? null))) &&
+			(!isDesktopSuite ||
+				((env.desktopLockfileSha256 ?? null) === (currentEnvironment.lockfiles["packages/desktop"] ?? null) &&
+					(env.installedDesktopDependencyMetadataSha256 ?? null) ===
+						(currentEnvironment.installedDependencyMetadata["packages/desktop"] ?? null)));
+
+		if (receipt.subtreeScope === "full-tree") {
+			const expectedFullTreeTargetFp = sha256(
+				serializeCanonicalSharedReceiptJson({
+					subtreeScope: "full-tree",
+					treeOid,
+					contentManifestSha256,
+				}),
+			);
+			if (receipt.treeOid !== treeOid || receipt.contentManifestSha256 !== contentManifestSha256) return;
+			assert(
+				receipt.subtreeFingerprint.treeOid === treeOid &&
+					receipt.subtreeFingerprint.contentManifestSha256 === contentManifestSha256 &&
+					receipt.subtreeFingerprint.targetFingerprintSha256 === expectedFullTreeTargetFp,
+				"共享验证收据 full-tree targetFingerprintSha256 自校验失败",
+			);
+		} else if (receipt.subtreeScope === "web-ui-subtree") {
+			assert(receipt.suiteScope === "web:test", "web-ui-subtree 收据仅允许复用 web:test");
+			const headCommit = runReadOnlyGitCommand(sourceCheckoutPath, ["rev-parse", "--verify", "HEAD^{commit}"]).trim();
+			const candidateSubtree = await computeCandidateWebUiSubtreeTargetFingerprint(sourceCheckoutPath, headCommit);
+			if (
+				receipt.subtreeFingerprint.subtreeTreeOid !== candidateSubtree.subtreeTreeOid ||
+				receipt.subtreeFingerprint.targetFingerprintSha256 !== candidateSubtree.targetFingerprintSha256
+			) {
+				return;
+			}
+		} else {
+			return;
+		}
+
+		let effectiveStatus =
+			receipt.status === "passed" && receipt.exitCode === 0
+				? "passed"
+				: receipt.status === "failed" || (Number.isInteger(receipt.exitCode) && receipt.exitCode !== 0)
+					? "failed"
+					: "unproven";
+
+		const receiptDir = dirname(resolvedReceiptPath);
+		const receiptSha256 = await computeEvidenceFileSha256Once(resolvedReceiptPath);
+		const proofFiles = [await verifyAndSnapshotEvidenceFile(resolvedReceiptPath, receiptSha256, receiptDir)];
+		if (effectiveStatus === "passed") {
+			assert(
+				isPathInsideDirectory(receiptDir, await realpath(receipt.stdoutPath)) &&
+					isPathInsideDirectory(receiptDir, await realpath(receipt.stderrPath)),
+				"共享验证收据日志路径越出收据目录",
+			);
+			proofFiles.push(
+				await verifyAndSnapshotEvidenceFile(receipt.stdoutPath, receipt.stdoutSha256, receiptDir),
+				await verifyAndSnapshotEvidenceFile(receipt.stderrPath, receipt.stderrSha256, receiptDir),
+			);
+		} else if (effectiveStatus === "failed") {
+			// 失败收据即使日志已被删仍必须透传 failed 结论，防止删除失败日志洗白前序旧 passed 报告
+			for (const [logPath, logSha] of [
+				[receipt.stdoutPath, receipt.stdoutSha256],
+				[receipt.stderrPath, receipt.stderrSha256],
+			]) {
+				try {
+					const resolvedLog = await realpath(logPath);
+					if (isPathInsideDirectory(receiptDir, resolvedLog)) {
+						proofFiles.push(await verifyAndSnapshotEvidenceFile(resolvedLog, logSha, receiptDir));
+					}
+				} catch {
+					// 缺日志不抹除失败结论
+				}
+			}
+		}
+		const commandKeys = [
+			...new Set([
+				...mapSharedValidationReceiptSuiteScopeToCommandKeys(receipt.suiteScope, sourceCheckoutPath),
+				...(stringArray(receipt.argv)
+					? [createSourceValidationCommandIdentityKey(receipt.argv, sourceCheckoutPath)]
+					: []),
+			]),
+		];
+		if (commandKeys.length === 0) return;
+
+		// 同桶防屏蔽检查：严格校验同一 gitCommonDirectory、同一作用域与桶键，
+		// 对同桶内损坏的共享收据（例如时间戳或 JSON 损坏）同样按 fail-closed 阻断沿用旧 passed！
+		let supersededByNewerFailureReason = null;
+		if (effectiveStatus === "passed") {
+			const isReceiptBucketDir = SHA256_PATTERN.test(basename(receiptDir));
+			const siblingEntries = await readdir(receiptDir, { withFileTypes: true }).catch(() => []);
+			let foundCorruptedSibling = false;
+			let foundAnyFailedSibling = false;
+			for (const sibling of siblingEntries) {
+				if ((!sibling.isFile() && !sibling.isSymbolicLink()) || !sibling.name.endsWith(".json")) continue;
+				const siblingPath = join(receiptDir, sibling.name);
+				if ((await realpath(siblingPath).catch(() => siblingPath)) === resolvedReceiptPath) continue;
+				let siblingReceipt;
+				try {
+					siblingReceipt = await readBoundedJsonEvidenceFile(siblingPath);
+				} catch {
+					if (isReceiptBucketDir) {
+						foundCorruptedSibling = true;
+						supersededByNewerFailureReason ??= `同验证桶存在无法解析的损坏收据：${sibling.name}`;
+					}
+					continue;
+				}
+				const siblingGitCommonDir =
+					siblingReceipt !== null &&
+					typeof siblingReceipt === "object" &&
+					!Array.isArray(siblingReceipt) &&
+					typeof siblingReceipt.gitCommonDirectory === "string" &&
+					siblingReceipt.gitCommonDirectory.length > 0
+						? await realpath(siblingReceipt.gitCommonDirectory).catch(() =>
+								resolve(siblingReceipt.gitCommonDirectory),
+							)
+						: null;
+				const siblingGitCommonDirMatches = siblingGitCommonDir === currentGitCommonDir;
+				// 桶目录路径不含仓库身份，若同桶收据明确声明了另一仓库的 gitCommonDirectory，必须跳过以免跨仓误伤
+				if (siblingGitCommonDir && !siblingGitCommonDirMatches) continue;
+
+				const siblingFailed =
+					siblingReceipt !== null &&
+					typeof siblingReceipt === "object" &&
+					(siblingReceipt.status === "failed" ||
+						(Number.isInteger(siblingReceipt.exitCode) && siblingReceipt.exitCode !== 0));
+				if (
+					!siblingReceipt ||
+					typeof siblingReceipt !== "object" ||
+					Array.isArray(siblingReceipt) ||
+					siblingReceipt.kind !== "cline-kanban-shared-validation-receipt"
+				) {
+					if (isReceiptBucketDir || siblingReceipt?.suiteScope === receipt.suiteScope) {
+						foundCorruptedSibling = true;
+						if (siblingFailed) foundAnyFailedSibling = true;
+						supersededByNewerFailureReason ??= `同验证桶存在缺少合法 kind 的损坏收据：${sibling.name}`;
+					}
+					continue;
+				}
+
+				const siblingHasValidTimestamps =
+					typeof siblingReceipt.startedAtIso === "string" &&
+					Number.isFinite(Date.parse(siblingReceipt.startedAtIso)) &&
+					typeof siblingReceipt.concludedAtIso === "string" &&
+					Number.isFinite(Date.parse(siblingReceipt.concludedAtIso));
+				const siblingHasValidPassedConclusion =
+					siblingReceipt.status === "passed" && siblingReceipt.exitCode === 0;
+				const siblingHasValidFailedConclusion =
+					siblingReceipt.status === "failed" &&
+					Number.isInteger(siblingReceipt.exitCode) &&
+					siblingReceipt.exitCode !== 0;
+				const siblingHasValidConclusion = siblingHasValidPassedConclusion || siblingHasValidFailedConclusion;
+				const siblingMatchesThisBucket =
+					siblingGitCommonDirMatches &&
+					siblingReceipt.schemaVersion === 1 &&
+					siblingReceipt.suiteScope === receipt.suiteScope &&
+					siblingReceipt.subtreeScope === receipt.subtreeScope &&
+					doesSharedReceiptArgvMatchSuiteScope(siblingReceipt.argv, siblingReceipt.suiteScope) &&
+					siblingReceipt.subtreeFingerprint?.targetFingerprintSha256 ===
+						receipt.subtreeFingerprint.targetFingerprintSha256 &&
+					siblingReceipt.environment?.dependencyScope === expectedDependencyScope &&
+					siblingReceipt.environment?.environmentKeySha256 === receipt.environment.environmentKeySha256 &&
+					siblingReceipt.environment?.environmentKeySha256 ===
+						computeExpectedSharedReceiptEnvironmentKeySha256(
+							siblingReceipt.environment,
+							expectedDependencyScope,
+						);
+
+				if (!siblingHasValidTimestamps || !siblingHasValidConclusion || !siblingMatchesThisBucket) {
+					// 若位于同一目标指纹桶内且字段/时间戳/结论损坏（如 status/exitCode 为 null 或缺 kind/gitCommonDirectory），
+					// 按 fail-closed 阻断旧 passed（且若同桶内存在任意失败记录则直接判 failed）
+					if (isReceiptBucketDir || siblingReceipt.suiteScope === receipt.suiteScope) {
+						foundCorruptedSibling = true;
+						if (siblingFailed) foundAnyFailedSibling = true;
+						supersededByNewerFailureReason ??= `同验证桶存在损坏的共享收据（时间戳、结论或结构非法）：${sibling.name}`;
+					}
+					continue;
+				}
+				if (siblingFailed) {
+					foundAnyFailedSibling = true;
+					if (compareSharedReceiptRecency(siblingReceipt, receipt) >= 0) {
+						effectiveStatus = "failed";
+						supersededByNewerFailureReason = `同验证桶存在更新的失败收据：${sibling.name}`;
+						break;
+					}
+				}
+			}
+			if (effectiveStatus === "passed" && foundCorruptedSibling) {
+				effectiveStatus = foundAnyFailedSibling ? "failed" : "unproven";
+			}
+		}
+
+		sourceValidationCheckResults.push({
+			commandKeys,
+			argv: receipt.argv,
+			coverage: [receipt.suiteScope, receipt.subtreeScope],
+			taskId: null,
+			evidencePath: resolvedReceiptPath,
+			evidenceSha256: receiptSha256,
+			proofFiles,
+			environmentCompatible,
+			status: effectiveStatus,
+			sourceFormat: "cline-kanban-shared-validation-receipt",
+			startedAt: receipt.startedAtIso,
+			concludedAt: receipt.concludedAtIso,
+			...(supersededByNewerFailureReason ? { ineligibleReason: supersededByNewerFailureReason } : {}),
+		});
+	}
+
 	const consumedPaths = new Set();
 	for (const evidencePath of new Set(sourceValidationEvidenceFilePaths.map((path) => resolve(path)))) {
 		try {
@@ -1204,6 +2515,13 @@ async function readReferencedSourceValidationChecks(
 				if (consumedPaths.has(directory)) continue;
 				consumedPaths.add(directory);
 				await readNativeRvfValidation(directory);
+			} else if (filename.endsWith(".json")) {
+				const peek = await readBoundedJsonEvidenceFile(evidencePath);
+				if (peek?.kind === "cline-kanban-shared-validation-receipt") {
+					await readSharedValidationReceipt(evidencePath);
+				} else {
+					throw new Error("不支持的源码验证原件入口；等待本次候选补验");
+				}
 			} else {
 				throw new Error("不支持的源码验证原件入口；等待本次候选补验");
 			}

@@ -26,8 +26,13 @@
 npm run check:task                # biome + 增量 typecheck + 按需 web:typecheck/web:test + 受影响根单测与领域集成测试
 npm run test:affected             # 仅跑受影响测试部分（含 --base <ref> / --json-plan）
 npm run check:full                # 显式全量检查（biome + typecheck + 根全套测试）
+npm run check:full:incremental    # 断点增量全量检查（修复循环优先复测失败项与精确失活集，web:test 命中子树收据 0s 复用）
 npm run test:full                 # 显式全量根测试（支持透传 -- --project runtime-integration-parallel 等参数）
+npm run test:full:incremental     # 仅根测试断点增量补测（跳过静态与 web）
 npm run web:test:full             # 显式全量前端测试
+npm run train:run                 # 单飞运行基线集中测试列车，推进当前平台 last_green_<platform>_sha 并签发可被本地部署 0s 复用的共享收据
+npm run train:status              # 只读查询各平台水位与最近一趟列车结果
+npm run train:triage              # 对失败列车执行 2/2 隔离排抖、二分归因与选项 A 处置路由
 npm run test:integration:parallel # 仅跑可并行集成测试档（看板 Agent 需带 KANBAN_ALLOW_FULL_TEST_SUITE=1 或经 test:full）
 npm run test:integration:serial   # 仅跑串行集成测试档（看板 Agent 需带 KANBAN_ALLOW_FULL_TEST_SUITE=1 或经 test:full）
 npm run test:profile:slow         # 输出慢测试 Top 20 榜单
@@ -35,9 +40,9 @@ npm run test:profile:slow         # 输出慢测试 Top 20 榜单
 
 **全量重型测试可达性护栏**：为防止看板任务 Agent 或简化 RVF 审核席习惯性误跑全量重型回归：
 - 简化 RVF 审核席启动器自动注入 `KANBAN_RVF_REVIEWER_SESSION=1` 并剥离 `KANBAN_ALLOW_FULL_TEST_SUITE`，所有无文件过滤的全量套件一律硬拦截（仅允许定向单文件与 `vitest related`）。
-- 看板任务 Agent 会话（存在 `KANBAN_TASK_ID` / `CLINE_KANBAN_TASK_ID` 且非 CI、非本机部署 `KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID`）默认拦截无文件过滤的 `npm run check`、`npm test`、`npm run test:integration*` 与 `npm run web:test`，引导改用 `npm run check:task` / `npm run test:affected` / `npm run test:precommit` 或显式 `npm run check:full` / `npm run test:full` / `npm run web:test:full`（或 `KANBAN_ALLOW_FULL_TEST_SUITE=1`）。普通人工终端与 CI 不受影响。
+- 看板任务 Agent 会话（存在 `KANBAN_TASK_ID` / `CLINE_KANBAN_TASK_ID` 且非 CI、非本机部署 `KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID`）默认拦截无文件过滤的 `npm run check`、`npm test`、`npm run test:integration*` 与 `npm run web:test`，引导改用 `npm run check:task` / `npm run test:affected` / `npm run test:precommit` 或显式 `npm run check:full` / `npm run check:full:incremental` / `npm run test:full` / `npm run web:test:full`（或 `KANBAN_ALLOW_FULL_TEST_SUITE=1`）。普通人工终端与 CI 不受影响。
 
-完整架构与 Phase 2 集中测试列车契约见 [docs/mainline-test-train-and-resource-gated-testing.md](../docs/mainline-test-train-and-resource-gated-testing.md)。
+完整架构与基线集中测试列车 / Monitor AI 契约见 [docs/mainline-test-train-and-resource-gated-testing.md](../docs/mainline-test-train-and-resource-gated-testing.md) 及 `.codex/skills/cline-kanban-mainline-test-monitor/SKILL.md`。
 
 ## 测试输出模式
 
