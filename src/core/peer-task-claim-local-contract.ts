@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { runtimeBoardColumnIdSchema } from "./api-contract";
 import { agentConversationSessionIdentityKeySchema } from "./inter-work-unit-relation-ledger-event-contract";
 import { webUiBoardMutationInitiatorSchema } from "./kanban-web-ui-page-load-request-origin-nonce";
 import { persistentKanbanInstanceIdSchema } from "./peer-kanban-instance-access-contract";
@@ -9,6 +10,7 @@ import {
 	peerTaskClaimInitiatorSchema,
 	peerTaskClaimMainSessionContinuationSchema,
 	peerTaskReleaseBusyStrategySchema,
+	taskPeerClaimedTaskTerminalKindSchema,
 } from "./peer-task-claim-contract";
 import {
 	peerTaskClaimReadbackEvidenceSchema,
@@ -19,6 +21,12 @@ import {
 	peerTaskReleaseRecordPhaseSchema,
 	peerTaskReleaseTransferModeSchema,
 } from "./peer-task-claim-protocol-contract";
+import {
+	taskCapsuleCarrierFormatSchema,
+	taskCapsuleTimestampsSchema,
+	taskCapsuleV1ManifestSchema,
+} from "./task-capsule-contract";
+import { taskClosureOutcomeSchema } from "./task-closure-contract";
 import { taskCreationOriginSchema } from "./task-creation-origin-contract";
 import { getRelationNeighborhoodSummaryResponseSchema } from "./work-unit-relation-read-api-contract";
 
@@ -171,6 +179,41 @@ export const peerTaskClaimNativeConversationDivergenceSchema = z.object({
 });
 export type PeerTaskClaimNativeConversationDivergence = z.infer<typeof peerTaskClaimNativeConversationDivergenceSchema>;
 
+export const peerTaskClaimOfflineCapsuleReconciliationContextSchema = z
+	.object({
+		capsuleId: z.string().uuid(),
+		capturedAtEpochMs: z.number().int().nonnegative(),
+		expectedSourceBoardColumnId: runtimeBoardColumnIdSchema,
+		expectedSourceCardUpdatedAtEpochMs: z.number().int().nonnegative(),
+		expectedSourceGitTrees: z
+			.object({
+				headCommit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u),
+				indexTree: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u),
+				worktreeTree: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u),
+			})
+			.nullable(),
+		expectedSourceSideStoreFingerprints: z.record(z.string(), z.string().regex(/^[0-9a-f]{64}$/u)).default({}),
+	})
+	.strip();
+export type PeerTaskClaimOfflineCapsuleReconciliationContext = z.infer<
+	typeof peerTaskClaimOfflineCapsuleReconciliationContextSchema
+>;
+
+export const peerTaskClaimTerminalStateSyncSchema = z
+	.object({
+		state: z.enum(["pending", "synced", "unsupported_by_source", "stopped"]),
+		terminalKind: taskPeerClaimedTaskTerminalKindSchema,
+		observedAtEpochMs: z.number().int().nonnegative(),
+		closureOutcome: taskClosureOutcomeSchema.nullable().default(null),
+		closureReason: z.string().nullable().default(null),
+		closedAtEpochMs: z.number().int().nonnegative().nullable().default(null),
+		lastAttemptAtEpochMs: z.number().int().nonnegative().nullable().default(null),
+		syncedAtEpochMs: z.number().int().nonnegative().nullable().default(null),
+		message: z.string().nullable().default(null),
+	})
+	.strip();
+export type PeerTaskClaimTerminalStateSync = z.infer<typeof peerTaskClaimTerminalStateSyncSchema>;
+
 export const peerTaskClaimRecordSchema = z.object({
 	schemaVersion: z.literal(1),
 	claimId: peerTaskClaimIdSchema,
@@ -264,6 +307,12 @@ export const peerTaskClaimRecordSchema = z.object({
 	// M9：来源关系快照里另一端也认领到本机的断言型关系已经处理完（导入、本机已有、或确定导不了）的时刻。
 	// 为 null 的由后续激活与 runtime 启动恢复再处理（按幂等键去重）。
 	sourceAssertedRelationImportSettledAtEpochMs: z.number().int().nonnegative().nullable().default(null),
+	// 离线冷导入（Task Capsule v1）的重连合龙基线；普通在线认领为 null。
+	offlineCapsuleReconciliationContext: peerTaskClaimOfflineCapsuleReconciliationContextSchema.nullable().default(null),
+	// 从胶囊保留的来源时间元数据快照（含 originalTaskCreatedAtEpochMs，兼容 80e3d）。
+	capsuleTimestampsSnapshot: taskCapsuleTimestampsSchema.nullable().default(null),
+	// B 上卡片进入 Done 或永久删除后同步回 A 侧墓碑的持久队列状态。
+	terminalStateSync: peerTaskClaimTerminalStateSyncSchema.nullable().default(null),
 });
 export type PeerTaskClaimRecord = z.infer<typeof peerTaskClaimRecordSchema>;
 
@@ -438,10 +487,14 @@ export const peerTaskClaimCopyAsIndependentTaskResponseSchema = z.object({
 	message: z.string(),
 	record: peerTaskClaimRecordSchema.nullable(),
 });
-// 整项目认领：列出来源项目里可以认领的卡（Backlog、In Progress、Review、Validation；Done、搁置、迁移中与已迁出的不算）。
+// 整项目认领：列出来源项目里可以认领的卡（默认 Backlog、In Progress、Review、Validation；includeDoneTasks=true 时纳入已结案卡做只读归档）。
 // 能不能迁出还要看预检的阻塞项，这里只按列与卡片状态初筛。
 export const peerTaskClaimListClaimableSourceTasksRequestSchema = z
-	.object({ sourcePeerInstanceId: persistentKanbanInstanceIdSchema, sourceWorkspaceId: z.string().min(1) })
+	.object({
+		sourcePeerInstanceId: persistentKanbanInstanceIdSchema,
+		sourceWorkspaceId: z.string().min(1),
+		includeDoneTasks: z.boolean().optional(),
+	})
 	.strict();
 export const peerTaskClaimListClaimableSourceTasksResponseSchema = z.object({
 	tasks: z.array(z.object({ taskId: z.string(), title: z.string().nullable(), boardColumnId: z.string() })),
@@ -478,3 +531,108 @@ export const peerTaskClaimDiscardResponseSchema = z.object({
 	message: z.string(),
 	record: peerTaskClaimRecordSchema.nullable(),
 });
+
+// ── 本机 Task Capsule v1 导出、离线冷导入（策略 A）与墓碑终态补同步 ───────────────────────
+
+export const peerTaskClaimExportTaskCapsuleRequestSchema = z
+	.object({
+		workspaceId: z.string().min(1),
+		taskId: z.string().min(1),
+		outputPath: z.string().min(1),
+		carrierFormat: taskCapsuleCarrierFormatSchema.default("directory"),
+		prerequisiteHaveCommits: z
+			.array(z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u))
+			.max(200)
+			.default([]),
+		allowDoneArchive: z.boolean().default(true),
+	})
+	.strict();
+export type PeerTaskClaimExportTaskCapsuleRequest = z.infer<typeof peerTaskClaimExportTaskCapsuleRequestSchema>;
+
+export const peerTaskClaimExportTaskCapsuleResponseSchema = z.object({
+	outputPath: z.string(),
+	carrierFormat: taskCapsuleCarrierFormatSchema,
+	manifestSha256: z.string().regex(/^[0-9a-f]{64}$/u),
+	manifest: taskCapsuleV1ManifestSchema,
+});
+export type PeerTaskClaimExportTaskCapsuleResponse = z.infer<typeof peerTaskClaimExportTaskCapsuleResponseSchema>;
+
+export const peerTaskClaimImportOfflineCapsuleRequestSchema = z
+	.object({
+		capsulePath: z.string().min(1),
+		expectedManifestSha256: z
+			.string()
+			.regex(/^[0-9a-f]{64}$/u)
+			.optional(),
+		claimId: peerTaskClaimIdSchema.optional(),
+		targetWorkspaceId: z.string().min(1).optional(),
+		targetProjectRegistration: peerTaskClaimTargetProjectRegistrationSchema.optional(),
+		targetProjectRegistrationAuthorization: z
+			.object({ userQuote: z.string().trim().min(1), sourceReference: z.string().trim().min(1) })
+			.optional(),
+		keepSourceAgentPermissionMode: z.boolean().default(false),
+		agentPermissionModeAuthorization: z
+			.object({ userQuote: z.string().trim().min(1), sourceReference: z.string().trim().min(1) })
+			.optional(),
+		// 策略 A 默认 true：导入后允许立即手动继续，并在后台挂载 sourceReconciliation 待源机重连自动合龙。
+		enableSourceReconciliation: z.boolean().default(true),
+		// 默认校验来源与目标仓库的 origin URL 一致（两端均配置 origin 时）；显式传入 true 才允许导入不同 origin 的仓库。
+		allowDifferentTargetRepository: z.boolean().optional(),
+		boardMutationInitiatorOfClaimedTaskCards: webUiBoardMutationInitiatorSchema.optional(),
+	})
+	.strict();
+export type PeerTaskClaimImportOfflineCapsuleRequest = z.infer<typeof peerTaskClaimImportOfflineCapsuleRequestSchema>;
+
+export const peerTaskClaimImportOfflineCapsuleRequestWithExactlyOneTargetSchema =
+	peerTaskClaimImportOfflineCapsuleRequestSchema.refine(
+		(input) => Boolean(input.targetWorkspaceId) !== Boolean(input.targetProjectRegistration),
+		{ message: "targetWorkspaceId 与 targetProjectRegistration 必须恰好给一个。" },
+	);
+
+export const peerTaskClaimImportOfflineCapsuleResponseSchema = z.object({
+	reusedExistingImport: z.boolean(),
+	claimId: peerTaskClaimIdSchema,
+	capsuleId: z.string().uuid(),
+	manifestSha256: z.string().regex(/^[0-9a-f]{64}$/u),
+	targetWorkspaceId: z.string(),
+	targetTaskId: z.string(),
+	targetTaskIncarnationCreatedAtEpochMs: z.number().int().nonnegative(),
+	restoredBoardColumnId: runtimeBoardColumnIdSchema,
+	mainSessionContinuation: peerTaskClaimMainSessionContinuationSchema.nullable(),
+	nativeConversationDivergences: z.array(peerTaskClaimNativeConversationDivergenceSchema),
+	notices: z.array(peerTaskReleaseNoticeSchema),
+	record: peerTaskClaimRecordSchema,
+});
+export type PeerTaskClaimImportOfflineCapsuleResponse = z.infer<typeof peerTaskClaimImportOfflineCapsuleResponseSchema>;
+
+export const peerTaskClaimSyncTerminalStatesToSourcesRequestSchema = z
+	.object({
+		claimIds: z.array(peerTaskClaimIdSchema).max(200).optional(),
+		sourcePeerInstanceId: persistentKanbanInstanceIdSchema.optional(),
+	})
+	.strict();
+export type PeerTaskClaimSyncTerminalStatesToSourcesRequest = z.infer<
+	typeof peerTaskClaimSyncTerminalStatesToSourcesRequestSchema
+>;
+
+export const peerTaskClaimSyncTerminalStatesToSourcesResponseSchema = z.object({
+	results: z.array(
+		z.object({
+			claimId: peerTaskClaimIdSchema,
+			targetTaskId: z.string(),
+			sourcePeerInstanceId: persistentKanbanInstanceIdSchema,
+			outcome: z.enum([
+				"synced",
+				"already_synced",
+				"unsupported_by_source",
+				"deferred_unreachable",
+				"not_found",
+				"rejected",
+			]),
+			message: z.string(),
+		}),
+	),
+});
+export type PeerTaskClaimSyncTerminalStatesToSourcesResponse = z.infer<
+	typeof peerTaskClaimSyncTerminalStatesToSourcesResponseSchema
+>;

@@ -24,7 +24,9 @@ import Database from "better-sqlite3";
 import { z } from "zod";
 import { withCodexAppServerRequestConnection } from "../codex-native-session-protocol/codex-app-server-request-connection";
 import { lockedFileSystem } from "../fs/locked-file-system";
+import { HARNESS_NATIVE_CONVERSATION_DIVERGED_ERROR_BRAND } from "../peer-kanban-instance-access/harness-portability/harness-portability-errors";
 import { copyFilePreferringClone } from "../peer-kanban-instance-access/peer-task-native-conversation/portable-file-set-archive";
+import { createConsistentCollapsedSqliteSnapshot } from "../peer-kanban-instance-access/task-capsule/sqlite-consistent-snapshot";
 import { assertCodexStorageWritablePathInsideHome } from "./codex-conversation-storage-home";
 import {
 	assertDatabasePathsAreNotSharedLinks,
@@ -91,8 +93,12 @@ export interface CodexCrossInstanceConversationDivergenceDetail {
 }
 
 // 往返或重复认领时检测到目标机已有同 UUID 对话，且并非传入版本的严格前缀（存在真实内容分叉或孤立残留）。
-// 继承 CodexCrossInstanceConversationAlreadyPresentError，确保旧调用方的 instanceof 捕获向后兼容。
+// 继承 CodexCrossInstanceConversationAlreadyPresentError，确保旧调用方的 instanceof 捕获向后兼容，
+// 同时携带 HARNESS_NATIVE_CONVERSATION_DIVERGED_ERROR_BRAND，统一归入 HarnessNativeConversationDivergedError。
 export class CodexCrossInstanceConversationDivergedError extends CodexCrossInstanceConversationAlreadyPresentError {
+	readonly [HARNESS_NATIVE_CONVERSATION_DIVERGED_ERROR_BRAND] = true as const;
+	readonly agentId = "codex" as const;
+
 	constructor(
 		message: string,
 		readonly divergences: readonly CodexCrossInstanceConversationDivergenceDetail[],
@@ -238,6 +244,103 @@ export async function exportStoppedCodexConversationFamilyIntoStagingHome(input:
 		}),
 		stagingRelativeFilePaths,
 	};
+}
+
+/**
+ * 在线一致性快照模式（面向 Task Capsule v1 非冻结快照 / 外部增量备份）：
+ * 先通过只读 SQLite Online Backup API 将源 home 各库拷贝到隔离暂存目录（绝不向源库写 WAL checkpoint、
+ * 绝不抢占活进程的 writer lock），再按会话族抽取该族的库行、rollout 与分页读取依赖到 stagingHome 并折叠 WAL。
+ */
+export async function exportConsistentCodexConversationFamilySnapshotIntoStagingHome(input: {
+	sourceHomeDirectoryPath: string;
+	nativeSessionId: string;
+	stagingHomeDirectoryPath: string;
+	scratchDirectoryPath: string;
+	createConsistentSqliteSnapshot?: typeof createConsistentCollapsedSqliteSnapshot;
+}): Promise<{ descriptor: CodexCrossInstanceConversationFamilyDescriptor; stagingRelativeFilePaths: string[] }> {
+	nativeIdSchema.parse(input.nativeSessionId);
+	const sourceHome = resolve(input.sourceHomeDirectoryPath);
+	const sourceHomeReal = await realpath(sourceHome);
+	await assertDatabasePathsAreNotSharedLinks(sourceHome);
+	await rm(input.stagingHomeDirectoryPath, { recursive: true, force: true });
+	await mkdir(input.stagingHomeDirectoryPath, { recursive: true, mode: 0o700 });
+	const stagingHome = await realpath(input.stagingHomeDirectoryPath);
+
+	const readonlySnapshotHome = join(input.scratchDirectoryPath, `codex-readonly-snapshot-${randomUUID()}`);
+	await mkdir(readonlySnapshotHome, { recursive: true, mode: 0o700 });
+	const snapshotSqlite = input.createConsistentSqliteSnapshot ?? createConsistentCollapsedSqliteSnapshot;
+	const noopReadOnlyGuard: CodexNativeConversationFamilyWriterLockGuard = {
+		assertWriterLocksStillValid: () => undefined,
+	};
+
+	try {
+		for (const name of migrationDatabaseNames) {
+			const sourceDbPath = join(sourceHome, name);
+			if (!(await pathExists(sourceDbPath))) {
+				if (name === "state_5.sqlite") {
+					throw new Error("Codex 会话主库 state_5.sqlite 不存在，无法导出一致快照。");
+				}
+				continue;
+			}
+			await snapshotSqlite({
+				sourceDbPath,
+				stagingDbPath: join(readonlySnapshotHome, name),
+				allowedSourceRootDirectoryPath: sourceHomeReal,
+			});
+		}
+
+		const family = listNativeConversationFamily(readonlySnapshotHome, input.nativeSessionId);
+		const members: CodexCrossInstanceConversationFamilyDescriptor["members"] = [];
+		for (const member of family) {
+			const row = readNativeThreadRow(readonlySnapshotHome, member);
+			const sourceTranscriptPath = String(row.rollout_path);
+			const child = assertTranscriptInsideCodexHome(sourceHome, sourceTranscriptPath);
+			assertTranscriptInsideCodexHome(sourceHomeReal, await realpath(sourceTranscriptPath));
+			const relativeTranscriptPath = stagingRelativeTranscriptPathSchema.parse(
+				toPosixRelativePath(child).replace(/^archived_sessions(?=\/)/u, "sessions"),
+			);
+			const stagingTranscriptPath = join(stagingHome, ...relativeTranscriptPath.split("/"));
+			await mkdir(dirname(stagingTranscriptPath), { recursive: true, mode: 0o700 });
+			const lineage = await readCodexPaginatedHistoryLineage(sourceHome, sourceTranscriptPath, member);
+			await transferConversationDatabases({
+				sourceHome: readonlySnapshotHome,
+				targetHome: stagingHome,
+				historyRolloutSegmentId: lineage[0].rolloutSegmentId,
+				nativeSessionId: member,
+				targetTranscriptPath: stagingTranscriptPath,
+				backupDirectoryPath: join(input.scratchDirectoryPath, "export-snapshot-backup", member),
+				replaceExisting: false,
+				writerLockGuard: noopReadOnlyGuard,
+			});
+			await copyCodexPaginatedHistoryReadDependencies({
+				sourceHome,
+				targetHome: stagingHome,
+				lineage,
+				ownedNativeSessionIds: family,
+				writerLockGuard: noopReadOnlyGuard,
+			});
+			await copyFile(sourceTranscriptPath, stagingTranscriptPath, constants.COPYFILE_EXCL);
+			members.push({ nativeSessionId: member, relativeTranscriptPath });
+		}
+
+		const stagingRelativeFilePaths: string[] = [];
+		for (const name of migrationDatabaseNames) {
+			const databasePath = join(stagingHome, name);
+			if (!(await pathExists(databasePath))) continue;
+			collapseStagingDatabaseIntoSingleFile(databasePath);
+			stagingRelativeFilePaths.push(name);
+		}
+		return {
+			descriptor: codexCrossInstanceConversationFamilyDescriptorSchema.parse({
+				schemaVersion: 1,
+				rootNativeSessionId: input.nativeSessionId,
+				members,
+			}),
+			stagingRelativeFilePaths,
+		};
+	} finally {
+		await rm(readonlySnapshotHome, { recursive: true, force: true }).catch(() => undefined);
+	}
 }
 
 // 只收暂存 home 里属于会话材料的文件：rollout、分页读取依赖，以及各库主文件。原生回读时 Codex 自己生成的日志库等不带。

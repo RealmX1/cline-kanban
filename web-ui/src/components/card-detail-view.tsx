@@ -1,5 +1,6 @@
 import { isRuntimeAgentSessionSummaryRenderedAsConversationPanel } from "@runtime-agent-catalog";
 import { resolveAgentSessionTransportForLaunch } from "@runtime-agent-session-transport-selection";
+import { isTaskCardMovedOutToPeerInstance } from "@runtime-contract";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import {
 	resolveMainTaskConversationSessionId,
@@ -111,6 +112,7 @@ import type {
 	RuntimeAgentSessionTransport,
 	RuntimeConfigResponse,
 	RuntimeExploratoryFindingEntry,
+	RuntimeInitiative,
 	RuntimeProjectSummary,
 	RuntimeTaskChatMessage,
 	RuntimeTaskSessionMode,
@@ -770,6 +772,8 @@ export function CardDetailView({
 	onCancelAutomaticTaskAction,
 	onRequestPinToTaskPinboard,
 	onUnpinFromTaskPinboard,
+	initiatives,
+	onSetTaskInitiative,
 	onSetTaskShelvingState,
 	agentCommitTaskLoadingById,
 	agentOpenPrTaskLoadingById,
@@ -860,6 +864,8 @@ export function CardDetailView({
 	// Task Pinboard：Focus View 主卡上的置顶 / 取消置顶与搁置。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
+	initiatives?: readonly RuntimeInitiative[];
+	onSetTaskInitiative?: (taskId: string, initiativeId: string | null) => void;
 	onSetTaskShelvingState?: (taskId: string, isShelved: boolean) => void;
 	agentCommitTaskLoadingById?: Record<string, boolean>;
 	agentOpenPrTaskLoadingById?: Record<string, boolean>;
@@ -944,7 +950,8 @@ export function CardDetailView({
 		foregroundView?.target?.workspaceId === currentProjectId &&
 		foregroundView.target.taskId === selection.card.id &&
 		foregroundView.target.taskIncarnationCreatedAtEpochMs === selection.card.createdAt;
-	const isDoneTaskReadOnly = selection.column.id === "trash";
+	const isMovedOutTaskReadOnly = isTaskCardMovedOutToPeerInstance(selection.card);
+	const isDoneTaskReadOnly = selection.column.id === "trash" || isMovedOutTaskReadOnly;
 	// 失败关闭：远端项目只有在明确拿到 act_as_user 权限档位时才开放实时交互终端；
 	// read、operate 或权限档位未知（null）均默认走文档阅读模式，绝不在临时断连时卸载文档面板去盲连终端。
 	const isPeerInstanceReadOnlyGrant =
@@ -1645,9 +1652,11 @@ export function CardDetailView({
 					if (isTaskExecutionWriteDisabled || !onCreateTaskConversationSession)
 						return {
 							ok: false,
-							message: isDoneTaskReadOnly
-								? "请先恢复任务，再创建会话。"
-								: "当前为只读或暂断连状态，不能创建会话。",
+							message: isMovedOutTaskReadOnly
+								? "任务已迁到另一台设备，本机仅支持只读查看。"
+								: isDoneTaskReadOnly
+									? "请先恢复任务，再创建会话。"
+									: "当前为只读或暂断连状态，不能创建会话。",
 						};
 					const result = await onCreateTaskConversationSession({
 						agentId,
@@ -2282,6 +2291,11 @@ export function CardDetailView({
 										onUnpinFromTaskPinboard: isPeerInstanceWriteDisabled
 											? undefined
 											: onUnpinFromTaskPinboard,
+										initiatives,
+										onSetTaskInitiative:
+											owningPeerKanbanInstance !== null || isPeerInstanceWriteDisabled
+												? undefined
+												: onSetTaskInitiative,
 										onSetTaskShelvingState: isPeerInstanceWriteDisabled ? undefined : onSetTaskShelvingState,
 										resolveTaskWorkspaceAbsoluteDirectoryPath,
 										moveToTrashLoadingById: moveToTrashLoadingById ?? {

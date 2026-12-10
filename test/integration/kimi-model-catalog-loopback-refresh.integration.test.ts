@@ -341,9 +341,23 @@ describe("Kimi loopback 官方目录刷新协议", { timeout: 60_000 }, () => {
 
 	it.each(["request-timeout", "startup-timeout"])("%s 后也回收服务", async (mode) => {
 		const fixture = await createKimiServerFixture(mode);
-		await expect(loadRefreshedKimiManagedModelCatalog({ ...fixture.options, timeoutMs: 2_000 })).rejects.toThrow(
-			"超时",
-		);
+		// 总预算还包含锁与进程冷启动；两个等待都收口后再判错，避免后台拒绝与清理并发。
+		const [readiness, result] = await Promise.allSettled([
+			vi.waitFor(async () => await access(fixture.processRecordPath), { timeout: 20_000 }),
+			observeDefaultModelRequest({ ...fixture.options, timeoutMs: 15_000 }),
+		]);
+		if (result.status === "rejected") throw result.reason;
+		expect(result.value).toEqual({ error: expect.stringContaining("超时") });
+		if (readiness.status === "rejected") throw readiness.reason;
+		if (mode === "request-timeout") {
+			const requests = (await readFile(join(fixture.directory, "requests.jsonl"), "utf8"))
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			expect(requests).toEqual([{ method: "POST", path: "/api/v1/providers:refresh_oauth" }]);
+		} else {
+			await expect(access(join(fixture.directory, "requests.jsonl"))).rejects.toThrow();
+		}
 		await assertServiceWasReclaimed(fixture.processRecordPath);
 	});
 });

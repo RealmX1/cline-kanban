@@ -2,7 +2,16 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RuntimeBoardData, RuntimeProjectTaskCounts } from "../../../src/core/api-contract";
 import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system";
+import { readTaskLastOpenedByUserAtByTaskId } from "../../../src/state/task-last-opened-by-user-record-store";
+import { loadWorkspaceContext, saveWorkspaceState } from "../../../src/state/workspace-state";
+import { type CreateProjectsApiDependencies, createProjectsApi } from "../../../src/trpc/projects-api";
+import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import {
+	KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE,
+	TASK_MUTATION_INTENT_FOR_TEST_FIXTURE,
+} from "../../utilities/task-mutation-intent-for-test-fixture";
 
 // 保留真实 SQLite 互斥与 fsync，只把锁数据库绑定到测试隔离目录，不触碰真实 userInfo().homedir。
 vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
@@ -14,11 +23,6 @@ vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
 		lockedFileSystem: await actual.LockedFileSystem.forIsolatedTestDirectory(`${guardedTestDirectory}/..`),
 	};
 });
-
-import type { RuntimeProjectTaskCounts } from "../../../src/core/api-contract";
-import { type CreateProjectsApiDependencies, createProjectsApi } from "../../../src/trpc/projects-api";
-import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
-import { KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_WITHOUT_CLI_ACTOR_CLAIMS_HEADER_FOR_TEST_FIXTURE } from "../../utilities/task-mutation-intent-for-test-fixture";
 
 function createTestCwd(): string {
 	const base = join(tmpdir(), `kanban-test-dir-list-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
@@ -471,5 +475,70 @@ describe("listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon", () 
 			workspaceIds: ["cline-kanban"],
 			omitsEntriesWithinBroadcastActivityScope: true,
 		});
+	});
+});
+
+describe("recordTaskOpenedByUser", () => {
+	it("带 incarnation 时只记录当前同号卡片", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const previousHome = process.env.HOME;
+		process.env.HOME = fixture.isolatedHomeDirectoryPath;
+		try {
+			const repositoryPath = join(fixture.ownedIntegrationProjectsDirectoryPath, "project");
+			mkdirSync(repositoryPath, { recursive: true });
+			fixture.createNonBareRepositoryAtOwnedPath({ repositoryPath, initialBranchName: "main" });
+			const workspace = await loadWorkspaceContext(repositoryPath);
+			const board: RuntimeBoardData = {
+				columns: [
+					{
+						id: "backlog",
+						title: "Backlog",
+						cards: [
+							{
+								id: "same-id",
+								title: "Current incarnation",
+								prompt: "Prompt",
+								startInPlanMode: false,
+								baseRef: "main",
+								createdAt: 100,
+								updatedAt: 100,
+							},
+						],
+					},
+					{ id: "in_progress", title: "In Progress", cards: [] },
+					{ id: "review", title: "Review", cards: [] },
+					{ id: "validation", title: "Validation", cards: [] },
+					{ id: "trash", title: "Done", cards: [] },
+				],
+			};
+			await saveWorkspaceState(repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, { board, sessions: {} });
+			const api = createProjectsApi({ ...createDefaultDeps(repositoryPath), now: () => 12_345 });
+			await expect(
+				api.recordTaskOpenedByUser({
+					workspaceId: workspace.workspaceId,
+					taskId: "same-id",
+					taskIncarnationCreatedAtEpochMs: 99,
+				}),
+			).resolves.toEqual({ recorded: false });
+			expect(
+				(await readTaskLastOpenedByUserAtByTaskId(workspace.workspaceId, { requireCompleteRead: true })).size,
+			).toBe(0);
+			await expect(
+				api.recordTaskOpenedByUser({
+					workspaceId: workspace.workspaceId,
+					taskId: "same-id",
+					taskIncarnationCreatedAtEpochMs: 100,
+				}),
+			).resolves.toEqual({ recorded: true });
+			expect(
+				(await readTaskLastOpenedByUserAtByTaskId(workspace.workspaceId, { requireCompleteRead: true })).get(
+					"same-id",
+				),
+			).toBe(12_345);
+		} finally {
+			if (previousHome === undefined) delete process.env.HOME;
+			else process.env.HOME = previousHome;
+			fixture.cleanup();
+		}
 	});
 });

@@ -92,6 +92,7 @@ import { useExplorationThreadGraph } from "@/hooks/use-exploration-thread-graph"
 import { useExploratoryFindings } from "@/hooks/use-exploratory-findings";
 import { useGitActions } from "@/hooks/use-git-actions";
 import { useHomeSidebarAgentPanel } from "@/hooks/use-home-sidebar-agent-panel";
+import { useInitiatives } from "@/hooks/use-initiatives";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useLocalPersistentKanbanInstanceId } from "@/hooks/use-local-persistent-kanban-instance-id";
 import { useMobileFocusViewCollapsibleControls } from "@/hooks/use-mobile-focus-view-collapsible-controls";
@@ -130,6 +131,7 @@ import { LayoutCustomizationsProvider } from "@/resize/layout-customizations";
 import { ResizableBottomPane } from "@/resize/resizable-bottom-pane";
 import { useProjectNavigationLayout } from "@/resize/use-project-navigation-layout";
 import { useSidebarVisibilityLayout } from "@/resize/use-sidebar-visibility-layout";
+import { recordTaskOpenedByUserOnRuntime } from "@/runtime/cross-project-recently-active-task-switcher-query";
 import { KANBAN_RUNTIME_HOT_RESTART_RECONNECTING_MESSAGE } from "@/runtime/kanban-runtime-hot-restart-websocket-close";
 import {
 	getTaskAgentNavbarHint,
@@ -248,6 +250,8 @@ export default function App(): ReactElement {
 	const {
 		currentProjectId,
 		projects,
+		initiatives: streamedInitiatives,
+		hasAuthoritativeInitiativeSnapshot,
 		workspaceState: streamedWorkspaceState,
 		workspaceMetadata,
 		latestTaskChatMessage,
@@ -682,11 +686,6 @@ export default function App(): ReactElement {
 	});
 	cancelVisitedTaskHistoryNavigationRef.current = visitedTaskNavigation.cancelNavigation;
 	const selectedCardTaskId = selectedCard?.card.id ?? null;
-	useRecordTaskOpenedByUserOnRuntime({
-		workspaceId: projectRuntimeWorkspaceId,
-		openedTaskId: selectedCardTaskId,
-		isCurrentProjectBoardSettled,
-	});
 	// Spotlight 全局任务搜索（mod+k 呼出的纯结果列表弹层）。跨项目结果剔除：当前项目（实时 board 流更新鲜）
 	// 与不可用项目（读盘/连接不可靠）。
 	const crossProjectTaskSearchExcludeProjectIds = useMemo(() => {
@@ -958,6 +957,24 @@ export default function App(): ReactElement {
 		onTaskCardsCreatedInOtherProject: handleTaskCardsCreatedInOtherProject,
 		openTaskInOtherProjectAfterStart: handleOpenTaskAgentStartupDetail,
 	});
+
+	useRecordTaskOpenedByUserOnRuntime({
+		workspaceId: projectRuntimeWorkspaceId,
+		openedTaskId: selectedCardTaskId,
+		isCurrentProjectBoardSettled,
+	});
+	useEffect(
+		() =>
+			floatingFormWindowHost?.subscribeToRevealedTaskEditors((ownership) => {
+				if (!ownership.workspaceId || !ownership.taskId) return;
+				void recordTaskOpenedByUserOnRuntime(
+					ownership.workspaceId,
+					ownership.taskId,
+					ownership.taskIncarnationCreatedAtEpochMs,
+				).catch(() => undefined);
+			}),
+		[floatingFormWindowHost],
+	);
 
 	const [postDeployVerificationFollowUpTaskCreationDraftSeed, setPostDeployVerificationFollowUpTaskCreationDraftSeed] =
 		useState<PostDeployVerificationFollowUpTaskCreationDraftSeed | null>(null);
@@ -1376,6 +1393,11 @@ export default function App(): ReactElement {
 			onOpenTaskInProject: handleOpenTaskInProject,
 		});
 
+	const initiativeModel = useInitiatives({
+		projects,
+		initiativeSnapshot: streamedInitiatives,
+		initiativeSnapshotIsAuthoritative: hasAuthoritativeInitiativeSnapshot,
+	});
 	const {
 		handleStartTask,
 		handleStartAllBacklogTasks,
@@ -1407,6 +1429,7 @@ export default function App(): ReactElement {
 		handleCancelTaskPinboardPinReason,
 		handleConfirmTaskPinboardPinReason,
 		handleUnpinTaskFromTaskPinboard,
+		handleSetTaskInitiative,
 		handleSetTaskShelvingState,
 		taskPinboardPinReasonRequest,
 		handleAddReviewComments,
@@ -1511,6 +1534,8 @@ export default function App(): ReactElement {
 		onEditTask: handleOpenEditTask,
 		onRequestPinToTaskPinboard: handleRequestPinTaskToTaskPinboard,
 		onUnpinFromTaskPinboard: handleUnpinTaskFromTaskPinboard,
+		initiatives: initiativeModel.initiatives,
+		onSetTaskInitiative: handleSetTaskInitiative,
 		onSetTaskShelvingState: handleSetTaskShelvingState,
 		moveToTrashLoadingById,
 		moveToReviewLoadingById,
@@ -1735,6 +1760,9 @@ export default function App(): ReactElement {
 		[handleNavigateToProjectBoard, setSelectedBoardOrSingleProjectScope],
 	);
 	const otherProjectTaskCardActionHandlers = useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher({
+		projects,
+		initiativeSnapshot: streamedInitiatives,
+		initiativeSnapshotIsAuthoritative: hasAuthoritativeInitiativeSnapshot,
 		onRequestEditBacklogTaskCardInOtherProject: handleOpenEditTaskCardInOtherProject,
 		onOpenTaskInProject: handleOpenTaskInProject,
 		onNavigateToProjectBoard: navigateToProjectBoardForVerification,
@@ -1842,6 +1870,11 @@ export default function App(): ReactElement {
 			onEditTask: isCurrentPeerProjectWriteDisabled ? undefined : handleOpenEditTask,
 			onRequestPinToTaskPinboard: isCurrentPeerProjectWriteDisabled ? undefined : handleRequestPinTaskToTaskPinboard,
 			onUnpinFromTaskPinboard: isCurrentPeerProjectWriteDisabled ? undefined : handleUnpinTaskFromTaskPinboard,
+			initiatives: initiativeModel.initiatives,
+			onSetTaskInitiative:
+				currentProjectBelongsToAnotherKanbanInstance || isCurrentPeerProjectWriteDisabled
+					? undefined
+					: handleSetTaskInitiative,
 			onSetTaskShelvingState: isCurrentPeerProjectWriteDisabled ? undefined : handleSetTaskShelvingState,
 			onCancelAutomaticTaskAction: isCurrentPeerProjectWriteDisabled ? undefined : handleCancelAutomaticTaskAction,
 			moveToTrashLoadingById,
@@ -2488,6 +2521,8 @@ export default function App(): ReactElement {
 									onCancelAutomaticTaskAction={handleCancelAutomaticTaskAction}
 									onRequestPinToTaskPinboard={handleRequestPinTaskToTaskPinboard}
 									onUnpinFromTaskPinboard={handleUnpinTaskFromTaskPinboard}
+									initiatives={initiativeModel.initiatives}
+									onSetTaskInitiative={handleSetTaskInitiative}
 									onSetTaskShelvingState={handleSetTaskShelvingState}
 									onAddReviewComments={(taskId: string, text: string) => {
 										void handleAddReviewComments(taskId, text);

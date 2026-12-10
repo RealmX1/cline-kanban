@@ -87,6 +87,11 @@ import type {
 	RuntimeHookIngestResponse,
 	RuntimeIngestExploratoryFindingCandidateRequest,
 	RuntimeIngestExploratoryFindingCandidateResponse,
+	RuntimeInitiative,
+	RuntimeInitiativeArchiveRequest,
+	RuntimeInitiativeCreateRequest,
+	RuntimeInitiativeListResponse,
+	RuntimeInitiativeUpdateRequest,
 	RuntimeKanbanCliTaskBoardMutationRequest,
 	RuntimeKanbanCliTaskBoardMutationResponse,
 	RuntimeListAgentRaisedPendingUserDecisionsRequest,
@@ -160,6 +165,8 @@ import type {
 	RuntimeTaskCardActionRestoreFromDoneResponse,
 	RuntimeTaskCardActionResumeMainAgentSessionRequest,
 	RuntimeTaskCardActionResumeMainAgentSessionResponse,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipRequest,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipResponse,
 	RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 	RuntimeTaskCardActionSetTaskPinboardPinStateResponse,
 	RuntimeTaskCardActionStartAgentSessionRequest,
@@ -345,6 +352,11 @@ import {
 	runtimeHookIngestResponseSchema,
 	runtimeIngestExploratoryFindingCandidateRequestSchema,
 	runtimeIngestExploratoryFindingCandidateResponseSchema,
+	runtimeInitiativeArchiveRequestSchema,
+	runtimeInitiativeCreateRequestSchema,
+	runtimeInitiativeListResponseSchema,
+	runtimeInitiativeSchema,
+	runtimeInitiativeUpdateRequestSchema,
 	runtimeKanbanCliTaskBoardMutationRequestSchema,
 	runtimeKanbanCliTaskBoardMutationResponseSchema,
 	runtimeListAgentRaisedPendingUserDecisionsRequestSchema,
@@ -430,6 +442,8 @@ import {
 	runtimeTaskCardActionResumeMainAgentSessionResponseSchema,
 	runtimeTaskCardActionSetShelvingStateRequestSchema,
 	runtimeTaskCardActionSetShelvingStateResponseSchema,
+	runtimeTaskCardActionSetTaskInitiativeMembershipRequestSchema,
+	runtimeTaskCardActionSetTaskInitiativeMembershipResponseSchema,
 	runtimeTaskCardActionSetTaskPinboardPinStateRequestSchema,
 	runtimeTaskCardActionSetTaskPinboardPinStateResponseSchema,
 	runtimeTaskCardActionStartAgentSessionRequestSchema,
@@ -626,7 +640,11 @@ import {
 	peerTaskClaimCopyAsIndependentTaskRequestSchema,
 	peerTaskClaimCopyAsIndependentTaskResponseSchema,
 	peerTaskClaimDiscardResponseSchema,
+	peerTaskClaimExportTaskCapsuleRequestSchema,
+	peerTaskClaimExportTaskCapsuleResponseSchema,
 	peerTaskClaimIdOnlyRequestSchema,
+	peerTaskClaimImportOfflineCapsuleRequestWithExactlyOneTargetSchema,
+	peerTaskClaimImportOfflineCapsuleResponseSchema,
 	peerTaskClaimListClaimableSourceTasksRequestSchema,
 	peerTaskClaimListClaimableSourceTasksResponseSchema,
 	peerTaskClaimPreviewRequestSchema,
@@ -638,6 +656,8 @@ import {
 	peerTaskClaimStatusResponseSchema,
 	peerTaskClaimStopCopyReconciliationRequestSchema,
 	peerTaskClaimStopCopyReconciliationResponseSchema,
+	peerTaskClaimSyncTerminalStatesToSourcesRequestSchema,
+	peerTaskClaimSyncTerminalStatesToSourcesResponseSchema,
 } from "../core/peer-task-claim-local-contract";
 import {
 	peerTaskReleaseAcknowledgeResponseSchema,
@@ -649,10 +669,14 @@ import {
 	peerTaskReleaseMaterialBlobReadResponseSchema,
 	peerTaskReleasePreviewRequestSchema,
 	peerTaskReleasePreviewResponseSchema,
+	peerTaskReleaseReconcileOfflineCapsuleTakeoverRequestSchema,
+	peerTaskReleaseReconcileOfflineCapsuleTakeoverResponseSchema,
 	peerTaskReleaseRequestResponseSchema,
 	peerTaskReleaseRequestSchema,
 	peerTaskReleaseStatusRequestSchema,
 	peerTaskReleaseStatusResponseSchema,
+	peerTaskReleaseSyncClaimedTaskTerminalStateRequestSchema,
+	peerTaskReleaseSyncClaimedTaskTerminalStateResponseSchema,
 } from "../core/peer-task-claim-protocol-contract";
 import {
 	type ListPermanentlyDeletedTaskCardsRequest,
@@ -979,7 +1003,7 @@ export interface RuntimeTrpcContext {
 	browserViewingPeerKanbanInstanceProjectId?: string | null;
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
-	// 浏览器来源头标记（Origin / Sec-Fetch-Site / Sec-Fetch-Mode）：用于高危本机控制面写操作强制校验页面加载 Nonce。
+	// 浏览器来源头标记（Origin / Sec-Fetch-Site / Sec-Fetch-Dest / Sec-Fetch-User / Referer / 非默认 cors 的 Sec-Fetch-Mode）：用于高危本机控制面写操作强制校验页面加载 Nonce。
 	hasBrowserRequestOriginHeaders?: boolean;
 	// 请求发起方的行动者证据（dd2db 1a）：CLI 调用环境声明头；1a.3 起再加页面加载 nonce。
 	kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence;
@@ -1479,8 +1503,17 @@ export interface RuntimeTrpcContext {
 			input: RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
 		) => Promise<RuntimeTaskCardActionSetTaskPinboardPinStateResponse>;
+		setTaskInitiativeMembershipOfTaskCard: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskCardActionSetTaskInitiativeMembershipRequest,
+			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+		) => Promise<RuntimeTaskCardActionSetTaskInitiativeMembershipResponse>;
 	};
 	projectsApi: {
+		listInitiatives: () => Promise<RuntimeInitiativeListResponse>;
+		createInitiative: (input: RuntimeInitiativeCreateRequest) => Promise<RuntimeInitiative>;
+		updateInitiative: (input: RuntimeInitiativeUpdateRequest) => Promise<RuntimeInitiative>;
+		setInitiativeArchived: (input: RuntimeInitiativeArchiveRequest) => Promise<RuntimeInitiative>;
 		getAllProjectsTaskGroupQuerySnapshot: (
 			input: RuntimeAllProjectsTaskGroupQueryRequest,
 		) => Promise<RuntimeAllProjectsTaskGroupQuerySnapshot>;
@@ -3432,9 +3465,38 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 				ctx.kanbanRequestOriginActorEvidence,
 			);
 		}),
+	setTaskInitiativeMembershipOfTaskCard: workspaceProcedure
+		.input(runtimeTaskCardActionSetTaskInitiativeMembershipRequestSchema)
+		.output(
+			runtimeTaskCardActionSetTaskInitiativeMembershipResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
+		.mutation(({ ctx, input }) =>
+			ctx.taskCardActionApi.setTaskInitiativeMembershipOfTaskCard(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			),
+		),
 });
 
 const runtimeApplicationProjectsProcedureRouter = t.router({
+	listInitiatives: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.output(runtimeInitiativeListResponseSchema)
+		.query(({ ctx }) => ctx.projectsApi.listInitiatives()),
+	createInitiative: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeCreateRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.createInitiative(input)),
+	updateInitiative: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeUpdateRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.updateInitiative(input)),
+	setInitiativeArchived: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeArchiveRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.setInitiativeArchived(input)),
 	previewDuplicateConsolidation: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(duplicateProjectConsolidationPreviewRequestSchema)
 		.output(duplicateProjectConsolidationPreviewSchema)
@@ -4254,6 +4316,22 @@ const runtimeApplicationTaskPeerReleaseProcedureRouter = t.router({
 			const { origin, service } = requirePeerTaskReleaseContext(ctx);
 			return await service.cancelFromClaimingInstance(ctx.workspaceScope, origin, input.claimId);
 		}),
+	// 离线冷导入（Task Capsule v1）重连合龙（D1 推荐方案）：只由来访实例的 runtime 作业直接调用。
+	reconcileOfflineCapsuleTakeover: workspaceProcedure
+		.input(peerTaskReleaseReconcileOfflineCapsuleTakeoverRequestSchema)
+		.output(peerTaskReleaseReconcileOfflineCapsuleTakeoverResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.reconcileOfflineCapsuleTakeover(ctx.workspaceScope, origin, input);
+		}),
+	// B→A 墓碑终态同步（D3 推荐方案）：只由来访实例的 runtime 作业直接调用。
+	syncClaimedTaskTerminalState: workspaceProcedure
+		.input(peerTaskReleaseSyncClaimedTaskTerminalStateRequestSchema)
+		.output(peerTaskReleaseSyncClaimedTaskTerminalStateResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			const { origin, service } = requirePeerTaskReleaseContext(ctx);
+			return await service.syncClaimedTaskTerminalState(ctx.workspaceScope, origin, input);
+		}),
 	// 所属用户在本机取消进行中的迁出（commit 之前）。不在对端分类表里，来访实例调用一律被拒。
 	cancelAsOwningUser: workspaceProcedure
 		.input(peerTaskReleaseClaimIdRequestSchema)
@@ -4375,6 +4453,39 @@ const runtimeApplicationPeerTaskClaimProcedureRouter = t.router({
 		.output(peerTaskClaimSourceRelationNeighborhoodSnapshotResponseSchema)
 		.query(
 			async ({ ctx, input }) => await ctx.peerTaskClaimApi.readSourceRelationNeighborhoodSnapshot(input.claimId),
+		),
+	// 任务级一致性快照导出（Task Capsule v1）：仅限本机调用，对来访实例默认 FORBIDDEN。
+	exportTaskCapsule: localPeerTaskClaimProcedure
+		.input(peerTaskClaimExportTaskCapsuleRequestSchema)
+		.output(peerTaskClaimExportTaskCapsuleResponseSchema)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi.exportTaskCapsule(input).catch(rethrowPeerTaskClaimRequestError),
+		),
+	// 突然断连高保真服务端冷导入（策略 A）：仅限本机调用，对来访实例默认 FORBIDDEN。
+	importOfflineCapsule: localPeerTaskClaimProcedure
+		.input(peerTaskClaimImportOfflineCapsuleRequestWithExactlyOneTargetSchema)
+		.output(peerTaskClaimImportOfflineCapsuleResponseSchema)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi
+					.importOfflineCapsule(
+						input,
+						await resolvePeerTaskClaimInitiator(ctx, input.boardMutationInitiatorOfClaimedTaskCards),
+						{
+							registerTargetProject: (request) =>
+								ctx.projectsApi.addProject(null, request, ctx.kanbanRequestOriginActorEvidence),
+						},
+					)
+					.catch(rethrowPeerTaskClaimRequestError),
+		),
+	// 批量将本机已结案/已删除认领卡的终态追补同步给来源实例（根治存量 Review 幽灵卡）。
+	syncTerminalStatesToSources: localPeerTaskClaimProcedure
+		.input(peerTaskClaimSyncTerminalStatesToSourcesRequestSchema)
+		.output(peerTaskClaimSyncTerminalStatesToSourcesResponseSchema)
+		.mutation(
+			async ({ ctx, input }) =>
+				await ctx.peerTaskClaimApi.syncTerminalStatesToSources(input).catch(rethrowPeerTaskClaimRequestError),
 		),
 });
 

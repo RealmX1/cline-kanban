@@ -1,4 +1,4 @@
-import { act, useState } from "react";
+import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-form";
@@ -126,8 +126,10 @@ describe("常驻填写浮窗", () => {
 				</NonModalFloatingFormWindow>
 			);
 		}
+		const revealed: Array<{ workspaceIdsUsedByTaskIncarnation?: readonly string[] }> = [];
 		function App() {
 			const host = useNonModalFloatingFormWindowHost();
+			useEffect(() => host?.subscribeToRevealedTaskEditors((ownership) => revealed.push(ownership)), [host]);
 			return (
 				<>
 					<button
@@ -190,6 +192,18 @@ describe("常驻填写浮窗", () => {
 		expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(2);
 		expect(document.querySelector('textarea[aria-label="原窗口"]')).toBe(original);
 		expect(original?.value).toBe("未保存正文");
+		expect(revealed.at(-1)).toMatchObject({
+			workspaceId: "project-b",
+			taskId: "task",
+			taskIncarnationCreatedAtEpochMs: 100,
+			workspaceIdsUsedByTaskIncarnation: ["project-a", "project-b"],
+		});
+		await act(async () => buttons[0]?.click());
+		expect(revealed.at(-1)).toMatchObject({
+			workspaceId: "project-a",
+			taskId: "task",
+			taskIncarnationCreatedAtEpochMs: 100,
+		});
 		const dialogs = [...document.querySelectorAll<HTMLElement>('[role="dialog"]')];
 		expect(dialogs.find((dialog) => dialog.textContent?.includes("原窗口"))?.getAttribute("data-collapsed")).not.toBe(
 			"true",

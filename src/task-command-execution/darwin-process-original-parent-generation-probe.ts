@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, mkdir, rename, rm } from "node:fs/promises";
+import { access, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { lockedFileSystem } from "../fs/locked-file-system";
+import { type LockedFileSystem, lockedFileSystem } from "../fs/locked-file-system";
 import { getRuntimeHomePath } from "../state/workspace-state";
 
 const executeFile = promisify(execFile);
@@ -82,7 +82,9 @@ int main(int argc,char **argv) {
 
 `;
 
-export async function prepareDarwinProcessOriginalParentGenerationProbe(): Promise<string | null> {
+export async function prepareDarwinProcessOriginalParentGenerationProbe(
+	fileSystem: LockedFileSystem = lockedFileSystem,
+): Promise<string | null> {
 	if (process.platform !== "darwin") return null;
 	const fingerprint = createHash("sha256").update(darwinProcessOriginalParentGenerationProbeSource).digest("hex");
 	const directory = join(getRuntimeHomePath(), "darwin-owned-process-native-probes", fingerprint);
@@ -90,15 +92,14 @@ export async function prepareDarwinProcessOriginalParentGenerationProbe(): Promi
 	const executablePath = join(directory, "darwin-owned-process-native-probe");
 	const stagingExecutablePath = `${executablePath}.${randomUUID()}.pending`;
 	try {
-		await mkdir(directory, { recursive: true });
-		return await lockedFileSystem.withLock({ path: executablePath, type: "file" }, async () => {
+		return await fileSystem.withLock({ path: executablePath, type: "file" }, async () => {
 			try {
 				await access(executablePath);
 				return executablePath;
 			} catch {
 				/* 首次编译缓存。 */
 			}
-			await lockedFileSystem.writeTextFileAtomic(sourcePath, darwinProcessOriginalParentGenerationProbeSource, {
+			await fileSystem.writeTextFileAtomic(sourcePath, darwinProcessOriginalParentGenerationProbeSource, {
 				durable: true,
 			});
 			await executeFile("/usr/bin/cc", ["-O2", sourcePath, "-o", stagingExecutablePath], { timeout: 15_000 });

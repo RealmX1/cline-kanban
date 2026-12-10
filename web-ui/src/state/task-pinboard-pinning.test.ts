@@ -1,6 +1,8 @@
 import {
 	isPinnedToTaskPinboard,
 	pinTaskToTaskPinboard,
+	preservePersistedTaskPinboardRevisitAgainstIncomingBoardSnapshot,
+	resolveTaskPinboardPinRevisitState,
 	setTaskPinboardPinReason,
 	unpinTaskFromTaskPinboard,
 } from "@runtime-task-pinboard-pinning";
@@ -99,5 +101,61 @@ describe("task pinboard pinning", () => {
 	it("returns the same board reference when nothing changed", () => {
 		const board = createBoard();
 		expect(unpinTaskFromTaskPinboard(board, "review-task").board).toBe(board);
+	});
+
+	it("tracks revisit from the latest pin or open, keeps overdue tasks pinned, and clears policy on unpin", () => {
+		const pinned = pinTaskToTaskPinboard(createBoard(), "review-task", {
+			pinnedAt: 5_000,
+			revisitWithinMs: 259_200_000,
+		});
+		const card = pinned.board.columns[2]?.cards[0];
+		expect(card).toBeDefined();
+		if (!card) return;
+		expect(resolveTaskPinboardPinRevisitState(card, 6_000, 6_000)).toEqual({
+			lastAttentionAt: 6_000,
+			revisitDueAt: 259_206_000,
+			isDue: false,
+		});
+		expect(resolveTaskPinboardPinRevisitState(card, 6_000, 259_206_000)?.isDue).toBe(true);
+		expect(card.pinnedToTaskPinboardAt).toBe(5_000);
+		const unpinned = unpinTaskFromTaskPinboard(pinned.board, "review-task").board.columns[2]?.cards[0];
+		expect(unpinned).not.toHaveProperty("taskPinboardPinRevisitWithinMs");
+	});
+
+	it("leaves legacy pins without a revisit policy", () => {
+		const pinned = pinTaskToTaskPinboard(createBoard(), "review-task", { pinnedAt: 5_000 });
+		const card = pinned.board.columns[2]?.cards[0];
+		expect(card).toBeDefined();
+		if (!card) return;
+		expect(resolveTaskPinboardPinRevisitState(card, null, Number.MAX_SAFE_INTEGER)).toBeNull();
+	});
+
+	it("旧整板快照只服从运行时最新置顶状态，不污染同号新卡", () => {
+		const persisted = pinTaskToTaskPinboard(createBoard(), "review-task", {
+			pinnedAt: 5_000,
+			pinReason: "watch",
+			revisitWithinMs: 259_200_000,
+		}).board;
+		const staleUnpinned = unpinTaskFromTaskPinboard(persisted, "review-task").board;
+		const restored = preservePersistedTaskPinboardRevisitAgainstIncomingBoardSnapshot(persisted, staleUnpinned)
+			.columns[2]?.cards[0];
+		expect(restored).toMatchObject({
+			pinnedToTaskPinboardAt: 5_000,
+			taskPinboardPinReason: "watch",
+			taskPinboardPinRevisitWithinMs: 259_200_000,
+		});
+		const persistedAfterUnpin = unpinTaskFromTaskPinboard(persisted, "review-task").board;
+		const notRevived = preservePersistedTaskPinboardRevisitAgainstIncomingBoardSnapshot(
+			persistedAfterUnpin,
+			persisted,
+		).columns[2]?.cards[0];
+		expect(notRevived).not.toHaveProperty("pinnedToTaskPinboardAt");
+		expect(notRevived).not.toHaveProperty("taskPinboardPinReason");
+		expect(notRevived).not.toHaveProperty("taskPinboardPinRevisitWithinMs");
+		const recreated = createBoard();
+		recreated.columns[2]!.cards[0] = createCard("review-task", { createdAt: 2_000 });
+		expect(
+			preservePersistedTaskPinboardRevisitAgainstIncomingBoardSnapshot(persisted, recreated).columns[2]?.cards[0],
+		).not.toHaveProperty("taskPinboardPinRevisitWithinMs");
 	});
 });

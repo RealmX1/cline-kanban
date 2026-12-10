@@ -131,6 +131,7 @@ import {
 	validateSession,
 } from "../security/passcode-manager";
 import { observePendingUserDecisionAnswerDeliveryStateChanges } from "../state/agent-raised-pending-user-decision-store";
+import { initiativeStore } from "../state/initiative-store";
 import { observeManagedTaskPromptDeliveryChanges } from "../state/managed-task-prompt-delivery-coordinator";
 import { recordProgrammaticReviewExplicitUserStopObservations } from "../state/programmatic-review-explicit-user-stop-observations";
 import { readWorkspacePromptLibrarySnapshot } from "../state/prompt-library-store";
@@ -215,6 +216,7 @@ import { reconcilePendingUserDecisionAnswerDeliveriesForWorkspace } from "./agen
 import { createAgentSessionInactivityReclamationScheduler } from "./agent-session-inactivity-reclamation-scheduler";
 import { getRuntimeAssetCacheControl, getWebUiDir, normalizeRequestPath, readAsset } from "./assets";
 import { plannedHandoverInterruptionDecision } from "./authorized-unretainable-session-handover";
+import { hasBrowserRequestOriginHeaders } from "./browser-request-origin-headers";
 import { createCrossProjectTaskWorktreeGitMetadataCache } from "./cross-project-task-worktree-git-metadata-cache";
 import { createDuplicateProjectConsolidationService } from "./duplicate-project-consolidation";
 import { loadHostedSessionOrphanReclamationEligibleAtReaderForWorkspace } from "./hosted-agent-session-orphan-reclamation-deadline-at-runtime-detach";
@@ -1760,6 +1762,43 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		// 来源上已生效、两端都认领到本机的断言型关系经认领导入写入方路径（确认矩阵 M29）重建。
 		importSourceEffectiveReferenceRelationAtPeerTaskClaim: (input) =>
 			workUnitRelationAssertionWriteApi.importSourceEffectiveReferenceRelationAtPeerTaskClaim(input),
+		// 导出 Task Capsule v1 时复用本机交接材料、关系邻域与创始来源读取器。
+		collectTaskMainSessionHandoverMaterial,
+		readSourceTaskRelationNeighborhood: async (task) =>
+			await createWorkUnitRelationReadApi({
+				readRecordedInterWorkUnitRelationProjection:
+					readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
+				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+				readLatestNotificationSummaryTextOfTaskCard:
+					readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
+				readKanbanInstanceIdentitiesForRelationPresentation,
+			}).getRelationNeighborhoodSummary({
+				workUnit: {
+					workUnitSelectorKind: "kanban_board_card_by_qualified_reference",
+					kanbanBoardCard: { workUnitType: "kanban_board_card", ...task },
+				},
+			}),
+		readSourceTaskCreationOrigin: async (task) => {
+			const workspacePath =
+				(await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(task.workspaceId))?.repoPath ??
+				deps.workspaceRegistry.getWorkspacePathById(task.workspaceId);
+			if (!workspacePath) return null;
+			const result = await createWorkUnitRelationReadApi({
+				readRecordedInterWorkUnitRelationProjection:
+					readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
+				getWorkspacePathById: deps.workspaceRegistry.getWorkspacePathById,
+				readLatestNotificationSummaryTextOfTaskCard:
+					readLatestNotificationSummaryTextOfTaskCardFromNotificationLifecycleArchive,
+				readKanbanInstanceIdentitiesForRelationPresentation,
+			}).getTaskCreationOrigin(
+				{ workspaceId: task.workspaceId, workspacePath },
+				{
+					taskId: task.taskId,
+					taskIncarnationCreatedAtEpochMs: task.taskIncarnationCreatedAtEpochMs,
+				},
+			);
+			return result.taskCreationOrigin;
+		},
 	});
 	const taskMainSessionHandoverApi = createTaskMainSessionHandoverCoordinator({
 		getAcpTaskSessionService: getScopedAcpTaskSessionService,
@@ -1823,6 +1862,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			workspaceApi,
 			broadcastRuntimeWorkspaceStateUpdated: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
 			broadcastRuntimeProjectsUpdated: deps.runtimeStateHub.broadcastRuntimeProjectsUpdated,
+			findInitiativeById: initiativeStore.readById,
 			findTaskSessionSummaryLiveInRuntimeProcessMemory: findRuntimeSessionSummary,
 			listTaskSessionSummariesLiveInRuntimeProcessMemory: listProjectRuntimeSessionSummaries,
 			taskCardActionPerTaskCommandSerializer,
@@ -1836,6 +1876,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				finalizePostDeployVerificationClosureAfterTaskCardMovedIntoDone,
 				revokePostDeployVerificationDoneEntryAuthorizationAfterMoveIntoDoneFailed,
 			},
+			// 跨实例认领而来的卡在本机移入 Done 或永久删除时，异步同步终态给来源实例 A（D3 推荐方案）。
+			onClaimedTaskCardReachedTerminalState: (event) =>
+				peerTaskClaimApi.notifyClaimedTaskReachedTerminalState(event),
 		});
 
 	const backlogTaskStartReadinessRecovery = createBacklogTaskStartReadinessRecovery({
@@ -2064,9 +2107,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
 			peerKanbanInstanceAccessorPrincipal,
-			hasBrowserRequestOriginHeaders: Boolean(
-				req.headers.origin || req.headers["sec-fetch-site"] || req.headers["sec-fetch-mode"],
-			),
+			hasBrowserRequestOriginHeaders: hasBrowserRequestOriginHeaders(req.headers),
 			// 来访实例的页面 nonce 与 CLI 声明头指向它自己的本地状态，在本机解析会误归到撞号的卡：一律不采信。
 			kanbanRequestOriginActorEvidence: peerKanbanInstanceAccessorPrincipal
 				? {

@@ -65,6 +65,7 @@ import { exitCodexNativeConversationPlanMode } from "../terminal/codex-native-co
 import { readCreationAgentDefaultModel } from "../terminal/creation-agent-default-model";
 import { NonRetryableAgentSessionLaunchPreparationError } from "../terminal/non-retryable-agent-session-launch-preparation-error";
 import { PtyAgentProcessConfirmedNotSpawnedError } from "../terminal/pty-agent-process-confirmed-not-spawned-error";
+import { ensureTaskScratchDirectory, KANBAN_TASK_SCRATCH_DIR_ENV } from "../workspace/task-scratch-directory";
 // Coordinates the runtime-side TRPC handlers used by the browser.
 // This is the main backend entrypoint for sessions, settings, git, and
 // workspace actions, but detailed Cline, terminal, and config behavior
@@ -5186,6 +5187,12 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 							...(body.worktreeMode ? { worktreeMode: body.worktreeMode } : {}),
 						})
 					: workspaceScope.workspacePath;
+				const scratchDirectoryPath = body.workspaceTaskId
+					? await ensureTaskScratchDirectory({
+							workspaceId: workspaceScope.workspaceId,
+							taskId: body.workspaceTaskId,
+						}).catch(() => null)
+					: null;
 				const summary = await terminalManager.startShellSession({
 					taskId: body.taskId,
 					cwd: shellCwd,
@@ -5193,6 +5200,7 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					rows: body.rows,
 					binary: shell.binary,
 					args: shell.args,
+					...(scratchDirectoryPath ? { env: { [KANBAN_TASK_SCRATCH_DIR_ENV]: scratchDirectoryPath } } : {}),
 				});
 				return {
 					ok: true,

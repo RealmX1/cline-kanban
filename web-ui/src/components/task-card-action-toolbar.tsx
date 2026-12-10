@@ -8,7 +8,7 @@ import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-po
 import { useMedia } from "@/utils/react-use";
 
 const TASK_CARD_ACTION_TOOLBAR_KEYBOARD_ENTRY_SELECTOR =
-	"button:not(:disabled):not([data-task-card-touch-actions-disclosure]), [tabindex='0']";
+	"button:not(:disabled):not([data-task-card-touch-actions-disclosure]), select:not(:disabled), [tabindex='0']";
 const TASK_CARD_ACTION_TOOLBAR_OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"]';
 const OVERFLOW_CLIPPING_VALUES = new Set(["auto", "scroll", "hidden", "clip"]);
 

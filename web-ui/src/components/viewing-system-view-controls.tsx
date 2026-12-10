@@ -6,6 +6,7 @@ import type {
 } from "@runtime-viewing-system-task-section-grouping";
 import { LayoutList } from "lucide-react";
 import type { ReactElement } from "react";
+import { InitiativeManagerDialog } from "@/components/initiative-manager-dialog";
 import { viewingSystemViewControlsAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
@@ -103,89 +104,92 @@ export function ViewingSystemViewControls({
 	} = model;
 	const triggerSummary = `${GROUPING_MODE_LABELS[groupingMode].shortText} · ${ACTIVITY_WINDOW_LABELS[activityWindow].shortText}`;
 	return (
-		<Popover.Root>
-			<Popover.Trigger asChild>
-				<button
-					type="button"
-					aria-label={`View: ${GROUPING_MODE_LABELS[groupingMode].text} grouping, ${ACTIVITY_WINDOW_LABELS[activityWindow].text}`}
-					data-testid="viewing-system-view-controls"
-					data-verification-anchor={viewingSystemViewControlsAnchorKey()}
-					data-viewing-system-grouping-mode={groupingMode}
-					data-viewing-system-activity-window={activityWindow}
-					className={cn(
-						"inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border-bright bg-surface-2 px-2 text-xs text-text-primary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent",
-						className,
-					)}
-				>
-					{extendedActivityHorizonLoadState === "loading" ? (
-						<Spinner size={12} />
-					) : (
-						<LayoutList size={13} aria-hidden />
-					)}
-					<span className="whitespace-nowrap">{triggerSummary}</span>
-				</button>
-			</Popover.Trigger>
-			<Popover.Portal>
-				<Popover.Content
-					align="end"
-					sideOffset={5}
-					collisionPadding={8}
-					aria-label="View options"
-					data-mobile-focus-view-idle-collapse-suspension=""
-					className="z-50 flex w-72 max-w-[calc(100vw-2rem)] flex-col gap-3 rounded-lg border border-border bg-surface-2 p-3 text-xs text-text-primary"
-				>
-					<SegmentedChoice
-						label="分组"
-						value={groupingMode}
-						onChange={setGroupingMode}
-						options={(["task_stage_grouping", "action_grouping"] as const).map((value) => ({
-							value,
-							text: GROUPING_MODE_LABELS[value].text,
-							title: GROUPING_MODE_LABELS[value].title,
-						}))}
-					/>
-					<div className="flex flex-col gap-1">
+		<span className="inline-flex shrink-0 flex-wrap items-center gap-1">
+			<Popover.Root>
+				<Popover.Trigger asChild>
+					<button
+						type="button"
+						aria-label={`View: ${GROUPING_MODE_LABELS[groupingMode].text} grouping, ${ACTIVITY_WINDOW_LABELS[activityWindow].text}`}
+						data-testid="viewing-system-view-controls"
+						data-verification-anchor={viewingSystemViewControlsAnchorKey()}
+						data-viewing-system-grouping-mode={groupingMode}
+						data-viewing-system-activity-window={activityWindow}
+						className={cn(
+							"inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border-bright bg-surface-2 px-2 text-xs text-text-primary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent",
+							className,
+						)}
+					>
+						{extendedActivityHorizonLoadState === "loading" ? (
+							<Spinner size={12} />
+						) : (
+							<LayoutList size={13} aria-hidden />
+						)}
+						<span className="whitespace-nowrap">{triggerSummary}</span>
+					</button>
+				</Popover.Trigger>
+				<Popover.Portal>
+					<Popover.Content
+						align="end"
+						sideOffset={5}
+						collisionPadding={8}
+						aria-label="View options"
+						data-mobile-focus-view-idle-collapse-suspension=""
+						className="z-50 flex w-72 max-w-[calc(100vw-2rem)] flex-col gap-3 rounded-lg border border-border bg-surface-2 p-3 text-xs text-text-primary"
+					>
 						<SegmentedChoice
-							label="时间窗（置顶、搁置、运行中与正在启动的任务不受限）"
-							value={activityWindow}
-							onChange={setActivityWindow}
-							options={(["last_7_days", "last_30_days", "all_time"] as const).map((value) => ({
+							label="分组"
+							value={groupingMode}
+							onChange={setGroupingMode}
+							options={(["task_stage_grouping", "action_grouping"] as const).map((value) => ({
 								value,
-								text: ACTIVITY_WINDOW_LABELS[value].text,
+								text: GROUPING_MODE_LABELS[value].text,
+								title: GROUPING_MODE_LABELS[value].title,
 							}))}
 						/>
-						{extendedActivityHorizonLoadState === "loading" ? (
-							<span role="status" className="inline-flex items-center gap-1.5 text-text-secondary">
-								<Spinner size={12} />
-								正在读取更早的任务…
-							</span>
-						) : extendedActivityHorizonLoadState === "failed" ? (
-							<button
-								type="button"
-								onClick={retryExtendedActivityHorizonFetch}
-								className="self-start cursor-pointer rounded-md border-none bg-transparent px-0 py-0.5 text-status-orange hover:underline"
-							>
-								读取更早的任务失败 · Retry
-							</button>
-						) : null}
-					</div>
-					<SegmentedChoice
-						label="排序（阶段与 Recent）"
-						value={timeOrderedSectionOrderingMode}
-						onChange={setTimeOrderedSectionOrderingMode}
-						options={(
-							[
-								"most_recent_conversation_progress_only",
-								"most_recently_touched_by_conversation_progress_or_user_open_or_description_edit",
-							] as const
-						).map((value) => ({
-							value,
-							text: ORDERING_MODE_LABELS[value].text,
-							title: ORDERING_MODE_LABELS[value].title,
-						}))}
-					/>
-				</Popover.Content>
-			</Popover.Portal>
-		</Popover.Root>
+						<div className="flex flex-col gap-1">
+							<SegmentedChoice
+								label="时间窗（置顶、搁置、运行中与正在启动的任务不受限）"
+								value={activityWindow}
+								onChange={setActivityWindow}
+								options={(["last_7_days", "last_30_days", "all_time"] as const).map((value) => ({
+									value,
+									text: ACTIVITY_WINDOW_LABELS[value].text,
+								}))}
+							/>
+							{extendedActivityHorizonLoadState === "loading" ? (
+								<span role="status" className="inline-flex items-center gap-1.5 text-text-secondary">
+									<Spinner size={12} />
+									正在读取更早的任务…
+								</span>
+							) : extendedActivityHorizonLoadState === "failed" ? (
+								<button
+									type="button"
+									onClick={retryExtendedActivityHorizonFetch}
+									className="self-start cursor-pointer rounded-md border-none bg-transparent px-0 py-0.5 text-status-orange hover:underline"
+								>
+									读取更早的任务失败 · Retry
+								</button>
+							) : null}
+						</div>
+						<SegmentedChoice
+							label="排序（阶段与 Recent）"
+							value={timeOrderedSectionOrderingMode}
+							onChange={setTimeOrderedSectionOrderingMode}
+							options={(
+								[
+									"most_recent_conversation_progress_only",
+									"most_recently_touched_by_conversation_progress_or_user_open_or_description_edit",
+								] as const
+							).map((value) => ({
+								value,
+								text: ORDERING_MODE_LABELS[value].text,
+								title: ORDERING_MODE_LABELS[value].title,
+							}))}
+						/>
+					</Popover.Content>
+				</Popover.Portal>
+			</Popover.Root>
+			<InitiativeManagerDialog />
+		</span>
 	);
 }

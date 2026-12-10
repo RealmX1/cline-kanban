@@ -9,6 +9,7 @@ import {
 	describeAutomaticAgentFailureContinuation,
 	isAutomaticAgentFailureContinuationWaiting,
 } from "@runtime-session-activity";
+import { resolveTaskPinboardPinRevisitState } from "@runtime-task-pinboard-pinning";
 import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { Pin, PinOff } from "lucide-react";
 import { type ReactElement, type ReactNode, type RefObject, useCallback, useLayoutEffect, useRef } from "react";
@@ -44,18 +45,29 @@ import { useCallbackRefHandingOffInListExpansionToggleKeyboardFocusWhenElementIs
 import { useLocalPersistentKanbanInstanceId } from "@/hooks/use-local-persistent-kanban-instance-id";
 import { useSharedFineClockTimestampMs } from "@/hooks/use-shared-fine-clock";
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "@/runtime/types";
+import { formatCompactElapsedSince } from "@/utils/format-compact-elapsed";
 import { describePeerInstanceReleaseDestination } from "@/utils/peer-task-claim-card-presentation";
 
-// 已迁出的墓碑卡在「已迁出」分区里：精简行上写明去向，免得和本机还在做的卡混在一起。
+// 已迁出的墓碑卡在「已迁出」分区里：精简行上写明去向及已同步的终态，免得和本机还在做的卡混在一起。
 function CrossProjectTaskSwitcherMovedOutToPeerInstanceNotice({
 	transfer,
 }: {
 	transfer: Extract<RuntimeTaskPeerInstanceOwnershipTransfer, { role: "releasing_to_peer_instance" }>;
 }): ReactElement {
 	const localInstanceId = useLocalPersistentKanbanInstanceId();
+	const terminalKind = transfer.claimedTaskTerminalState?.terminalKind;
+	const terminalSuffix =
+		terminalKind === "done" ? " · 已完成" : terminalKind === "permanently_deleted" ? " · 已删除" : "";
+	const title =
+		terminalKind === "done"
+			? "只读的已迁出卡，迁移后的任务已在对方实例结案（Done）。"
+			: terminalKind === "permanently_deleted"
+				? "只读的已迁出卡，迁移后的任务已在对方实例永久删除。"
+				: "只读的已迁出卡，迁移后的卡在对方实例上继续。";
 	return (
-		<span className="shrink-0 text-text-secondary" title="只读的已迁出卡，迁移后的卡在对方实例上继续。">
+		<span className="shrink-0 text-text-secondary" title={title}>
 			已迁到{describePeerInstanceReleaseDestination(transfer, localInstanceId)}
+			{terminalSuffix}
 		</span>
 	);
 }
@@ -132,6 +144,23 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	const isPinned = entry.pinnedToTaskPinboardAt !== null;
 	// 副本行（Pinned）：不挂验证锚点（锚点在主行）、显示置顶理由与编辑入口。
 	const isCopyOfMainRow = VIEWING_SYSTEM_SECTION_PRESENTATION[sectionId].rowsAreCopiesOfMainRows;
+	const revisitState = isCopyOfMainRow
+		? resolveTaskPinboardPinRevisitState(
+				{
+					pinnedToTaskPinboardAt: entry.pinnedToTaskPinboardAt ?? undefined,
+					taskPinboardPinRevisitWithinMs: entry.taskPinboardPinRevisitWithinMs ?? undefined,
+				},
+				entry.lastOpenedByUserAt,
+				nowMs,
+			)
+		: null;
+	const revisitLastAttentionText = revisitState
+		? formatCompactElapsedSince(revisitState.lastAttentionAt, nowMs) === "now"
+			? entry.lastOpenedByUserAt !== null && entry.lastOpenedByUserAt >= (entry.pinnedToTaskPinboardAt ?? 0)
+				? "刚刚打开"
+				: "刚刚置顶"
+			: `${formatCompactElapsedSince(revisitState.lastAttentionAt, nowMs)}未打开`
+		: null;
 	// 多选发起：可启动的 Backlog 行左侧有复选框，按住 Shift / ⌘ / Ctrl 点行也是勾选（不打开编辑器）。
 	const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId);
 	const batchStartSelectionStateOfRow = useBacklogTaskCardBatchStartSelectionStateOfCard(entryKey);
@@ -334,6 +363,18 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 								acceptance={entry.agentConversationPromptSubmissionAcceptance}
 							/>
 						</div>
+						{revisitState ? (
+							<span
+								className={cn(
+									"pointer-events-auto relative truncate text-[11px] cursor-default",
+									revisitState.isDue ? "text-status-orange" : "text-text-secondary",
+								)}
+								title={`上次关注：${new Date(revisitState.lastAttentionAt).toLocaleString()}\nRevisit 到期：${new Date(revisitState.revisitDueAt).toLocaleString()}`}
+							>
+								{revisitState.isDue ? "需 revisit · " : ""}
+								{revisitLastAttentionText}
+							</span>
+						) : null}
 						{isCopyOfMainRow && entry.taskPinboardPinReason ? (
 							<span
 								className="pointer-events-none relative truncate text-[11px] text-text-secondary"

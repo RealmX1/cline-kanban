@@ -160,6 +160,8 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"taskPeerRelease.commit": peerRuntimeDirect("operate"),
 	"taskPeerRelease.acknowledge": peerRuntimeDirect("operate"),
 	"taskPeerRelease.cancel": peerRuntimeDirect("operate"),
+	"taskPeerRelease.reconcileOfflineCapsuleTakeover": peerRuntimeDirect("operate"),
+	"taskPeerRelease.syncClaimedTaskTerminalState": peerRuntimeDirect("operate"),
 };
 
 export function resolvePeerKanbanInstanceIngressProcedureClassification(

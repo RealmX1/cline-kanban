@@ -64,6 +64,8 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 	onEditTask: (card: BoardCard) => void;
 	onRequestPinToTaskPinboard: (taskId: string) => void;
 	onUnpinFromTaskPinboard: (taskId: string) => void;
+	initiatives?: TaskCardActionHandlerBundle["initiatives"];
+	onSetTaskInitiative?: TaskCardActionHandlerBundle["onSetTaskInitiative"];
 	onSetTaskShelvingState?: (taskId: string, isShelved: boolean) => void;
 	moveToTrashLoadingById: Record<string, boolean>;
 	moveToReviewLoadingById: Record<string, boolean>;
@@ -91,6 +93,8 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 		onEditTask,
 		onRequestPinToTaskPinboard,
 		onUnpinFromTaskPinboard,
+		initiatives,
+		onSetTaskInitiative,
 		onSetTaskShelvingState,
 		moveToTrashLoadingById,
 		moveToReviewLoadingById,
@@ -176,6 +180,8 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 					onEditTask,
 					onRequestPinToTaskPinboard,
 					onUnpinFromTaskPinboard,
+					initiatives,
+					onSetTaskInitiative,
 					onSetTaskShelvingState,
 					moveToTrashLoadingById,
 					moveToReviewLoadingById,
@@ -188,6 +194,8 @@ export function usePostDeployVerificationControllerInputsForBoardOrSingleProject
 			boardSourceKind,
 			currentProjectTaskSessions,
 			currentProjectWorkspacePath,
+			initiatives,
+			onSetTaskInitiative,
 			defaultAgentIdOfCurrentProject,
 			handleCardSelect,
 			moveToReviewLoadingById,

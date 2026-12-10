@@ -108,6 +108,7 @@ const KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_KANBAN_CLI_WITHOUT_TASK_ENVIRONM
 	};
 
 describe("taskCardAction commands through the runtime procedure", () => {
+	const initiativeId = "11111111-1111-4111-8111-111111111111";
 	afterEach(() => {
 		registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
 	});
@@ -175,6 +176,14 @@ describe("taskCardAction commands through the runtime procedure", () => {
 				},
 				broadcastRuntimeWorkspaceStateUpdated,
 				broadcastRuntimeProjectsUpdated,
+				findInitiativeById: async () => ({
+					initiativeId,
+					title: "Cross-project attention",
+					description: null,
+					createdAt: 1,
+					updatedAt: 1,
+					archivedAt: null,
+				}),
 				findTaskSessionSummaryLiveInRuntimeProcessMemory: () => null,
 				taskCardActionPerTaskCommandSerializer: createTaskCardActionPerTaskCommandSerializer(),
 			});
@@ -235,6 +244,13 @@ describe("taskCardAction commands through the runtime procedure", () => {
 				taskPinboardPinAction: "pin_task_card_or_update_pin_reason",
 				taskId: "rev01",
 				taskPinboardPinReason: "watch it",
+				taskPinboardPinRevisitWithinMs: 259_200_000,
+				boardMutationInitiator: "web_ui_user_gesture",
+			});
+			await webUiPageCaller.taskCardAction.setTaskInitiativeMembershipOfTaskCard({
+				taskId: "rev01",
+				initiativeId,
+				expectedTaskIncarnationCreatedAtEpochMs: 3_000,
 				boardMutationInitiator: "web_ui_user_gesture",
 			});
 			await expect(
@@ -261,7 +277,11 @@ describe("taskCardAction commands through the runtime procedure", () => {
 			expect(readBack).toMatchObject({
 				taskCardLookupOutcome: "task_card_found_on_workspace_board",
 				taskCardSnapshot: {
-					taskCard: { title: "renamed by the CLI", taskPinboardPinReason: "watch it" },
+					taskCard: {
+						title: "renamed by the CLI",
+						taskPinboardPinReason: "watch it",
+						taskInitiativeId: initiativeId,
+					},
 					boardColumnIdContainingTaskCard: "validation",
 				},
 			});
@@ -342,6 +362,12 @@ describe("taskCardAction commands through the runtime procedure", () => {
 						"rev01",
 						"task_card_field_value_changed",
 						"web_ui_task_card_action_pin_to_task_pinboard",
+						webUserGestureActor,
+					],
+					[
+						"rev01",
+						"task_card_field_value_changed",
+						"web_ui_task_card_action_set_initiative_membership",
 						webUserGestureActor,
 					],
 					[

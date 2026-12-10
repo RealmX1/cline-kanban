@@ -1487,7 +1487,12 @@ describe("ViewingSystemPanel", () => {
 		act(() => root.render(<ViewingSystemPanel host={makeHost()} />));
 		for (const sectionName of ["pinned", "running", "prompt-cache-warm", "remaining"]) {
 			const firstRow = section(sectionName).querySelector<HTMLElement>("[data-cross-project-task-switcher-task-id]");
-			expect(firstRow?.matches(":first-child"), `${sectionName} 首行紧挨 header`).toBe(true);
+			if (sectionName === "pinned") {
+				expect(firstRow?.parentElement?.matches("[data-viewing-system-initiative-row-group]")).toBe(true);
+				expect(firstRow?.previousElementSibling?.textContent).toContain("No initiative");
+			} else {
+				expect(firstRow?.matches(":first-child"), `${sectionName} 首行紧挨 header`).toBe(true);
+			}
 			expect(firstRow?.classList.contains("first:mt-4"), `${sectionName} 首行上外边距`).toBe(false);
 		}
 	});
