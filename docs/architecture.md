@@ -197,7 +197,7 @@ Components in `web-ui/src/components/` are mostly rendering and composition. Goo
 
 ### Task card handler chains（当前项目 / 其他项目）
 
-`TaskCardBody` 按「项目／Git／时间摘要 → Agent 与标题 → 独立状态提示 → 阶段目标 → 当前行动与详情」呈现。摘要固定为两行三列：项目／base 关系／Dirty，时间／部署覆盖／已提交 Diff。有行数统计时，中间列优先从卡宽的相同比例起点对齐；窄卡和长统计可让项目列收窄，空统计释放宽度。Dirty 文件数使用 `Files` 图标并保留读屏文字；同一行的格子等高，格内内容垂直居中。窄宽只允许单元格内部换行，项目名优先读取现有项目上下文的正式显示名，按最多 20 个可见字符截断并保留完整 Tooltip 和无障碍名称。摘要由 `task-card-summary-metadata.tsx` 和 `task-activity-elapsed-time-pills.tsx` 统一实现；跨项目缩略行、悬浮展开与固定展开复用 `cross-project-task-switcher-row-summary-metadata.tsx` 的同一条目数据，完整卡片仍按需加载并复用实例。接受待确认、排队和恢复提示不得回流到摘要。
+`TaskCardBody` 按「项目与归属／Git／时间摘要 → Agent 与标题 → 独立状态提示 → 阶段目标 → 当前行动与详情」呈现（标题后置以保证精简行 hover 展开、标题扩展为多行时上方元信息零抖动）。摘要由单层 CSS Grid 承载：顶行全宽归属条（`col-span-3`，左侧项目图标与名称、右侧跨设备归属徽标 `max-w-[52%]` 截断，避免与项目名在首列抢占溢出）；下方为固定三列遥测区（`34fr | 28fr | 38fr`）：第一列时间药丸（有第二遥测行时 `row-span-2` 纵跨两行；无 Git 元数据的 Backlog 卡 `col-span-3` 占满第二行），第二列为 base 关系／部署覆盖，第三列为 Dirty／已提交 Diff。开启 Git 元数据时即使 Dirty 与已提交 Diff 两项均为空，第三列仍保留固定轨宽，确保同列卡片的第二列纵向对齐不向右漂移；第二遥测行两项皆空时仅折叠该行而不改变三列比例。Dirty 文件数使用 `Files` 图标并保留读屏文字；同行格子等高且格内内容垂直居中。窄宽只允许单元格内部换行，项目名优先读取现有项目上下文的正式显示名，按最多 20 个可见字符截断并保留完整 Tooltip 和无障碍名称。摘要由 `task-card-summary-metadata.tsx` 和 `task-activity-elapsed-time-pills.tsx` 统一实现；跨项目缩略行、悬浮展开与固定展开复用 `cross-project-task-switcher-row-summary-metadata.tsx` 的同一条目数据，完整卡片仍按需加载并复用实例。接受待确认、排队和恢复提示不得回流到摘要。
 
 卡壳不预留附着区，PDV 与关联导航在桌面经 Portal 脱离列裁切，贴着卡面右侧排列，接近浏览器右沿时翻到左侧；React 归属与 `aria-owns` 保留在原卡。桌面按悬停、键盘聚焦或附加面板打开显示，触屏操作移入卡底并保持至少 44px 命中区。Prompt 与结案主按钮用 `long_press_primary_button` 显式启用附加菜单（500ms、移动超过 8px 取消），终端重启保留独立菜单入口；新触摸手势在捕获阶段清除缩略行上一轮释放点击的抑制状态。
 

@@ -15,6 +15,7 @@ async function measureTaskCardSummaryMetadataCellGeometry(summary: Locator) {
 				.map((child) => child.getBoundingClientRect())
 				.filter((child) => child.width > 0 && child.height > 0);
 			return {
+				cell: element.getAttribute("data-task-card-summary-cell") ?? "",
 				x: rect.x,
 				y: rect.y,
 				width: rect.width,
@@ -29,6 +30,12 @@ async function measureTaskCardSummaryMetadataCellGeometry(summary: Locator) {
 			};
 		}),
 	);
+}
+
+function cellByName(cells: Awaited<ReturnType<typeof measureTaskCardSummaryMetadataCellGeometry>>, name: string) {
+	const found = cells.find((cell) => cell.cell === name);
+	expect(found, `missing cell ${name}`).toBeDefined();
+	return found!;
 }
 
 for (const cardWidth of [200, 240, 320, 480]) {
@@ -47,9 +54,12 @@ for (const cardWidth of [200, 240, 320, 480]) {
 		for (const [index, host] of hosts.entries()) {
 			const summary = page.locator(`[data-layout-host="${host}"] [data-task-card-secondary-metadata-row]:visible`);
 			const after = await measureTaskCardSummaryMetadataCellGeometry(summary);
-			if (cardWidth >= 320) expect(Math.abs(after[1].x - before[index][1].x)).toBeLessThan(1);
-			else expect(after[1].width).toBeGreaterThan((await visibleBox(summary)).width * 0.25);
-			expect(Math.abs(after[4].x - after[1].x)).toBeLessThan(1);
+			const beforeBase = cellByName(before[index], "base_relation");
+			const afterBase = cellByName(after, "base_relation");
+			const afterDeploy = cellByName(after, "deployment_coverage");
+			expect(Math.abs(afterBase.x - beforeBase.x)).toBeLessThan(1);
+			expect(afterBase.width).toBeGreaterThan((await visibleBox(summary)).width * 0.24);
+			expect(Math.abs(afterDeploy.x - afterBase.x)).toBeLessThan(1);
 			const dirty = summary.locator('[data-task-card-summary-cell="dirty"]');
 			await expect(dirty.locator("svg.lucide-files")).toBeVisible();
 			await expect(dirty).toContainText("123 files");
@@ -57,9 +67,10 @@ for (const cardWidth of [200, 240, 320, 480]) {
 			for (const cell of after) expect(cell.scrollWidth).toBeLessThanOrEqual(cell.clientWidth + 1);
 		}
 	});
-	test(`${cardWidth}px 卡宽：列宽随内容分配，空统计不占一整列`, async ({ page }) => {
+	test(`${cardWidth}px 卡宽：第三列两项皆空时仍维持固定三列轨宽，第二列不向右漂移`, async ({ page }) => {
 		await page.setViewportSize({ width: 1600, height: 1100 });
-		const populatedProjectWidths: number[] = [];
+		const populatedCol2Lefts: number[] = [];
+		const populatedCol3Widths: number[] = [];
 		for (const zeroStatistics of [false, true]) {
 			await mountCardMetadataHarness(page, `${zeroStatistics ? "zeroStatistics&" : ""}cardWidth=${cardWidth}`);
 			for (const [index, host] of ["all-projects", "focused-copy", "standard-board"].entries()) {
@@ -72,12 +83,22 @@ for (const cardWidth of [200, 240, 320, 480]) {
 					if (cell.contentCenterY !== null)
 						expect(Math.abs(cell.contentCenterY - cell.y - cell.height / 2)).toBeLessThan(1);
 				}
+				const baseRelation = cellByName(cells, "base_relation");
+				const deploymentCoverage = cellByName(cells, "deployment_coverage");
+				const dirty = cellByName(cells, "dirty");
+				const committed = cellByName(cells, "committed_diff");
 				if (zeroStatistics) {
-					expect(cells[2].width).toBeLessThan(1);
-					expect(cells[0].width).toBeGreaterThan(populatedProjectWidths[index] + 20);
+					expect(Math.abs(baseRelation.x - populatedCol2Lefts[index])).toBeLessThan(1);
+					expect(Math.abs(deploymentCoverage.x - populatedCol2Lefts[index])).toBeLessThan(1);
+					expect(dirty.width).toBeGreaterThan(0);
+					expect(Math.abs(dirty.width - populatedCol3Widths[index])).toBeLessThan(1);
+					expect(Math.abs(committed.width - populatedCol3Widths[index])).toBeLessThan(1);
 				} else {
-					populatedProjectWidths.push(cells[0].width);
-					for (const cell of cells.slice(0, 3)) expect(cell.width).toBeGreaterThan(0);
+					populatedCol2Lefts.push(baseRelation.x);
+					populatedCol3Widths.push(dirty.width);
+					for (const cell of [cellByName(cells, "time"), baseRelation, dirty]) {
+						expect(cell.width).toBeGreaterThan(0);
+					}
 				}
 			}
 			await page.screenshot({
@@ -86,7 +107,7 @@ for (const cardWidth of [200, 240, 320, 480]) {
 		}
 	});
 
-	test(`${cardWidth}px 卡宽：大数字完整保留，摘要只在六个单元格内部换行`, async ({ page }) => {
+	test(`${cardWidth}px 卡宽：大数字完整保留，归属首行与固定三列遥测区零溢出`, async ({ page }) => {
 		await page.setViewportSize({ width: 1280, height: 1100 });
 		const errors = await mountCardMetadataHarness(page, `longMetadata&largeStatistics&cardWidth=${cardWidth}`);
 		const summary = page.locator('[data-layout-host="all-projects"] [data-task-card-secondary-metadata-row]:visible');
@@ -95,18 +116,30 @@ for (const cardWidth of [200, 240, 320, 480]) {
 		await expect(summary.getByRole("button", { name: "已提交 +123456789 −987654321", exact: true })).toBeVisible();
 		const cells = await measureTaskCardSummaryMetadataCellGeometry(summary);
 		expect(cells).toHaveLength(6);
-		for (let index = 0; index < 3; index++) {
-			expect(Math.abs(cells[index].x - cells[index + 3].x)).toBeLessThan(1);
-			expect(Math.abs(cells[index].y - cells[0].y)).toBeLessThan(1);
-			expect(Math.abs(cells[index + 3].y - cells[3].y)).toBeLessThan(1);
-			expect(Math.abs(cells[index].height - cells[0].height)).toBeLessThan(1);
-			expect(Math.abs(cells[index + 3].height - cells[3].height)).toBeLessThan(1);
-		}
+		const projectCell = cellByName(cells, "project");
+		const timeCell = cellByName(cells, "time");
+		const baseCell = cellByName(cells, "base_relation");
+		const dirtyCell = cellByName(cells, "dirty");
+		const deployCell = cellByName(cells, "deployment_coverage");
+		const committedCell = cellByName(cells, "committed_diff");
+		// 顶行全宽归属在遥测两行之上，时间列纵跨两行，中右两列纵向严格对齐。
+		expect(projectCell.y + projectCell.height).toBeLessThanOrEqual(timeCell.y + 1);
+		expect(Math.abs(baseCell.x - deployCell.x)).toBeLessThan(1);
+		expect(Math.abs(dirtyCell.x - committedCell.x)).toBeLessThan(1);
+		expect(Math.abs(baseCell.y - dirtyCell.y)).toBeLessThan(1);
+		expect(Math.abs(baseCell.height - dirtyCell.height)).toBeLessThan(1);
+		expect(Math.abs(deployCell.y - committedCell.y)).toBeLessThan(1);
+		expect(Math.abs(deployCell.height - committedCell.height)).toBeLessThan(1);
+		expect(Math.abs(timeCell.y - baseCell.y)).toBeLessThan(1);
+		expect(Math.abs(timeCell.y + timeCell.height - (deployCell.y + deployCell.height))).toBeLessThan(1);
 		for (const cell of cells) {
 			expect(cell.scrollWidth).toBeLessThanOrEqual(cell.clientWidth + 1);
 			if (cell.contentCenterY !== null)
 				expect(Math.abs(cell.contentCenterY - cell.y - cell.height / 2)).toBeLessThan(1);
 		}
+		const summaryBox = await visibleBox(summary);
+		expect(await summary.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+		expect(dirtyCell.x + dirtyCell.width).toBeLessThanOrEqual(summaryBox.x + summaryBox.width + 1);
 		await page.screenshot({ path: test.info().outputPath(`summary-grid-large-statistics-${cardWidth}.png`) });
 		const project = summary.locator("[data-task-card-project-metadata-group]");
 		for (const host of ["all-projects", "focused-copy", "standard-board"]) {
@@ -123,6 +156,154 @@ for (const cardWidth of [200, 240, 320, 480]) {
 		expect(errors).toEqual([]);
 	});
 }
+
+for (const cardWidth of [200, 240, 260, 310]) {
+	for (const deviceMode of ["local", "peer_offline"] as const) {
+		test(`${cardWidth}px 卡宽（${deviceMode}）：长项目名与归属设备徽标在全宽首行各司其职且零溢出`, async ({
+			page,
+		}) => {
+			await page.setViewportSize({ width: 1400, height: 1100 });
+			const errors = await mountCardMetadataHarness(
+				page,
+				`longMetadata&deviceMode=${deviceMode}&cardWidth=${cardWidth}`,
+			);
+			for (const host of ["all-projects", "focused-copy", "standard-board"]) {
+				const summary = page.locator(
+					`[data-layout-host="${host}"] [data-task-card-secondary-metadata-row]:visible`,
+				);
+				const identityRow = summary.locator("[data-task-card-identity-row]");
+				const projectCell = summary.locator('[data-task-card-summary-cell="project"]');
+				const deviceChip = identityRow.locator("[data-owning-kanban-instance-device]");
+				await expect(deviceChip).toBeVisible();
+				await expect(deviceChip).toHaveCSS("pointer-events", "auto");
+				expect(await deviceChip.getAttribute("title")).toBeTruthy();
+				expect(await projectCell.locator("[data-owning-kanban-instance-device]").count()).toBe(0);
+				const summaryBox = await visibleBox(summary);
+				const identityBox = await visibleBox(identityRow);
+				const projectBox = await visibleBox(projectCell);
+				const chipBox = await visibleBox(deviceChip);
+				expect(await summary.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(
+					1,
+				);
+				expect(
+					await identityRow.evaluate((element) => element.scrollWidth - element.clientWidth),
+				).toBeLessThanOrEqual(1);
+				expect(
+					await deviceChip.evaluate((element) => element.scrollWidth - element.clientWidth),
+				).toBeLessThanOrEqual(1);
+				if (deviceMode === "peer_offline") {
+					const statusSpan = deviceChip.locator("[data-owning-kanban-instance-device-status]");
+					await expect(statusSpan).toHaveText(" · 离线");
+					const statusBox = await visibleBox(statusSpan);
+					expect(statusBox.width).toBeGreaterThan(15);
+					expect(statusBox.x + statusBox.width).toBeLessThanOrEqual(chipBox.x + chipBox.width + 1);
+				}
+				expect(projectBox.width).toBeGreaterThan(20);
+				expect(projectBox.x + projectBox.width).toBeLessThanOrEqual(chipBox.x + 1);
+				expect(chipBox.x + chipBox.width).toBeLessThanOrEqual(identityBox.x + identityBox.width + 1);
+				expect(identityBox.x + identityBox.width).toBeLessThanOrEqual(summaryBox.x + summaryBox.width + 1);
+			}
+			expect(errors).toEqual([]);
+		});
+	}
+}
+
+test("260px 窄卡带远端离线设备徽标：精简行 → hover 展开 → 固定展开零抖动且完整保留离线后缀", async ({ page }) => {
+	await page.setViewportSize({ width: 1280, height: 1100 });
+	const errors = await mountCardMetadataHarness(page, "longMetadata&deviceMode=peer_offline&cardWidth=260");
+	const row = page.locator('[data-layout-host="all-projects"] [data-cross-project-task-switcher-task-id]');
+	const title = row.locator("[data-cross-project-task-switcher-row-title]:visible, [data-task-card-title]:visible");
+	const selectors = [
+		"[data-task-card-identity-row]",
+		"[data-owning-kanban-instance-device]",
+		'[data-task-card-summary-cell="project"]',
+		'[data-task-card-summary-cell="time"]',
+		'[data-task-card-summary-cell="base_relation"]',
+		'[data-task-card-summary-cell="dirty"]',
+		'[data-task-card-summary-cell="deployment_coverage"]',
+		'[data-task-card-summary-cell="committed_diff"]',
+	];
+	const initialTitle = await visibleBox(title);
+	const initialBoxes = await Promise.all(selectors.map((selector) => visibleBox(row.locator(`${selector}:visible`))));
+
+	await row.hover({ position: { x: 45, y: 14 } });
+	await expect(row).toHaveAttribute(
+		"data-cross-project-task-switcher-row-in-place-expansion-state",
+		"expanded_in_place_by_hover",
+	);
+	const hoveredTitle = await visibleBox(title);
+	expect(Math.abs(hoveredTitle.x - initialTitle.x)).toBeLessThanOrEqual(1);
+	expect(Math.abs(hoveredTitle.y - initialTitle.y)).toBeLessThanOrEqual(1);
+	for (let index = 0; index < selectors.length; index++) {
+		const after = await visibleBox(row.locator(`${selectors[index]}:visible`));
+		for (const dimension of ["x", "y", "width", "height"] as const) {
+			expect(Math.abs(after[dimension] - initialBoxes[index][dimension])).toBeLessThanOrEqual(1);
+		}
+	}
+
+	await (await taskCardActionToolbar(row)).getByRole("button", { name: "Keep expanded in list", exact: true }).click();
+	await page.mouse.move(1275, 5);
+	await expect(row).toHaveAttribute(
+		"data-cross-project-task-switcher-row-in-place-expansion-state",
+		"kept_expanded_in_list",
+	);
+	for (let index = 0; index < selectors.length; index++) {
+		const after = await visibleBox(row.locator(`${selectors[index]}:visible`));
+		for (const dimension of ["x", "y", "width", "height"] as const) {
+			expect(Math.abs(after[dimension] - initialBoxes[index][dimension])).toBeLessThanOrEqual(1);
+		}
+	}
+	expect(errors).toEqual([]);
+});
+
+test.describe("触屏窄卡跨设备徽标", () => {
+	test.use({ hasTouch: true, viewport: { width: 390, height: 1000 } });
+	test("260px 触屏精简卡叠加右侧操作预留后仍完整显示离线状态且零溢出", async ({ page }) => {
+		const errors = await mountCardMetadataHarness(page, "longMetadata&deviceMode=peer_offline&cardWidth=260");
+		const summary = page.locator('[data-layout-host="all-projects"] [data-task-card-secondary-metadata-row]:visible');
+		const deviceChip = summary.locator("[data-owning-kanban-instance-device]");
+		const statusSpan = deviceChip.locator("[data-owning-kanban-instance-device-status]");
+		await expect(statusSpan).toHaveText(" · 离线");
+		const chipBox = await visibleBox(deviceChip);
+		const statusBox = await visibleBox(statusSpan);
+		expect(statusBox.width).toBeGreaterThan(15);
+		expect(statusBox.x + statusBox.width).toBeLessThanOrEqual(chipBox.x + chipBox.width + 1);
+		expect(await summary.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+		expect(errors).toEqual([]);
+	});
+});
+
+test("310px 卡宽：单遥测行折叠不留空行高度且保持第二列对齐；Backlog 时间单元格铺满整行", async ({ page }) => {
+	await page.setViewportSize({ width: 1400, height: 1100 });
+	await mountCardMetadataHarness(page, "zeroStatistics&cardWidth=310");
+	const twoRowSummary = page.locator(
+		'[data-layout-host="all-projects"] [data-task-card-secondary-metadata-row]:visible',
+	);
+	const twoRowSummaryBox = await visibleBox(twoRowSummary);
+	const twoRowBaseBox = await visibleBox(twoRowSummary.locator('[data-task-card-summary-cell="base_relation"]'));
+
+	await mountCardMetadataHarness(page, "zeroStatistics&noKnownCommits&cardWidth=310");
+	const singleRowSummary = page.locator(
+		'[data-layout-host="all-projects"] [data-task-card-secondary-metadata-row]:visible',
+	);
+	const singleRowSummaryBox = await visibleBox(singleRowSummary);
+	const singleRowBaseBox = await visibleBox(singleRowSummary.locator('[data-task-card-summary-cell="base_relation"]'));
+	await expect(singleRowSummary.locator('[data-task-card-summary-cell="deployment_coverage"]')).toBeHidden();
+	await expect(singleRowSummary.locator('[data-task-card-summary-cell="committed_diff"]')).toBeHidden();
+	expect(Math.abs(singleRowBaseBox.x - twoRowBaseBox.x)).toBeLessThan(1);
+	expect(singleRowSummaryBox.height).toBeLessThan(twoRowSummaryBox.height - 4);
+
+	await mountCardMetadataHarness(page, "backlog&cardWidth=310");
+	const backlogSummary = page.locator(
+		'[data-layout-host="all-projects"] [data-task-card-secondary-metadata-row]:visible',
+	);
+	const backlogSummaryBox = await visibleBox(backlogSummary);
+	const backlogTimeBox = await visibleBox(backlogSummary.locator('[data-task-card-summary-cell="time"]'));
+	expect(Math.abs(backlogTimeBox.width - backlogSummaryBox.width)).toBeLessThan(1);
+	for (const cell of ["base_relation", "dirty", "deployment_coverage", "committed_diff"]) {
+		await expect(backlogSummary.locator(`[data-task-card-summary-cell="${cell}"]`)).toBeHidden();
+	}
+});
 
 for (const cardWidth of [200, 240]) {
 	test(`${cardWidth}px 卡宽：手动压缩缓存药丸在时间单元格内换行`, async ({ page }) => {

@@ -88,7 +88,7 @@ export function CrossProjectTaskSwitcherRowPromptCacheWarmthPill({
 			promptCacheWarmthEstimate.mainAgentConversationContextTokenCountAfterCompactionReportedByHarness;
 		return (
 			<span
-				className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-surface-4 px-1 text-[10px] leading-4 text-text-secondary"
+				className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-0.5 rounded-sm bg-surface-4 px-1 text-[10px] leading-4 text-text-secondary [overflow-wrap:anywhere]"
 				title={describeManualCompactionReplacedMainConversation(promptCacheWarmthEstimate)}
 			>
 				<Minimize2 size={10} className="shrink-0" />
@@ -102,7 +102,7 @@ export function CrossProjectTaskSwitcherRowPromptCacheWarmthPill({
 	return (
 		<span
 			className={cn(
-				"inline-flex shrink-0 items-center gap-0.5 rounded-sm px-1 text-[10px] leading-4",
+				"inline-flex min-w-0 max-w-full flex-wrap items-center gap-0.5 rounded-sm px-1 text-[10px] leading-4 [overflow-wrap:anywhere]",
 				promptCacheWarmthRemainingMs < PROMPT_CACHE_WARMTH_EXPIRY_WARNING_THRESHOLD_MS
 					? "bg-status-gold/15 text-status-gold"
 					: "bg-accent/15 text-accent",
