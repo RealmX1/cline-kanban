@@ -45,12 +45,15 @@ const valueAfter = (flag) => { const index = args.indexOf(flag); return index >=
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 if (name === "codex") {
 	const threadId = args[1] === "resume" ? args.at(-2) : "codex-thread-1";
+	const requestedModel = valueAfter("-m") ?? "gpt-6.2-sol";
+	const effortConfig = args.find((entry, index) => index > 0 && args[index - 1] === "-c" && entry.startsWith("model_reasoning_effort="));
+	const requestedEffort = effortConfig?.match(/model_reasoning_effort="([^"]+)"/)?.[1] ?? "xhigh";
 	out({ type: "thread.started", thread_id: threadId });
 	const now = new Date();
 	const pad = (value) => String(value).padStart(2, "0");
 	const directory = join(process.env.CODEX_HOME, "sessions", String(now.getFullYear()), pad(now.getMonth() + 1), pad(now.getDate()));
 	mkdirSync(directory, { recursive: true });
-	writeFileSync(join(directory, "rollout-2026-12-01T00-00-00-" + threadId + ".jsonl"), JSON.stringify({ type: "turn_context", payload: { model: "gpt-6.2-sol", effort: "xhigh" } }) + "\\n");
+	writeFileSync(join(directory, "rollout-2026-12-01T00-00-00-" + threadId + ".jsonl"), JSON.stringify({ type: "turn_context", payload: { model: requestedModel, effort: requestedEffort } }) + "\\n");
 	if (scenario === "transient-error") out({ type: "error", message: "Reconnecting... 1/5 (rate limit)" });
 	const message = scenario === "short-401" ? "未发现问题。已核对 401 Unauthorized 与 quota 处理。" : "事件流里的最后一条消息";
 	if (scenario === "auth-failed") {
@@ -84,6 +87,7 @@ if (name === "codex") {
 		writeFileSync("source.txt", original);
 	}
 	const quota = scenario === "quota";
+	const requestedModel = valueAfter("--model") ?? "claude-opus-5-5";
 	out({
 		type: "result",
 		subtype: "success",
@@ -92,7 +96,7 @@ if (name === "codex") {
 		session_id: sessionId,
 		total_cost_usd: quota ? 0 : 1.25,
 		usage: { input_tokens: 10, cache_creation_input_tokens: 90, cache_read_input_tokens: 900, output_tokens: 40 },
-		modelUsage: quota ? {} : { "claude-opus-5-5": { costUSD: 1.25 } },
+		modelUsage: quota ? {} : { [requestedModel]: { costUSD: 1.25 } },
 	});
 	if (quota) process.exitCode = 1;
 }
@@ -107,6 +111,9 @@ interface RecordedHarnessCall {
 interface SeatMeta {
 	seat: string;
 	seatName: string;
+	requestedProfile?: string;
+	requestedModel: string;
+	requestedEffort: string;
 	status: string;
 	statusReason: string | null;
 	nativeSessionId: string | null;
@@ -191,6 +198,8 @@ function createLauncherHarness(fixture: IsolatedGitTestWorkspaceFixture): Launch
 		PATH: `${binDirectoryPath}${delimiter}${process.env.PATH ?? ""}`,
 		RVF_STUB_CONTROL_DIRECTORY: controlDirectoryPath,
 		CODEX_HOME: codexHomePath,
+		KANBAN_RVF_REVIEWER_PREFERENCES_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-preferences.json"),
+		KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-cache.json"),
 		[KEPT_RUNTIME_CLI_PATH_VARIABLE]: "/opt/kanban/bound-cli",
 		CLAUDE_CODE_OAUTH_TOKEN: "login-token-kept",
 		KANBAN_ALLOW_FULL_TEST_SUITE: "1",
@@ -535,6 +544,154 @@ describe("简化 RVF 审核席位启动器", () => {
 		const single = readSummary(harness, ["--min-delivered", "1"]);
 		expect(single.json).toMatchObject({ delivered: 1, degraded: false });
 		expect(single.markdown).not.toContain("降级");
+	}, 60_000);
+
+	it("支持 --profile backup 异构补位与 --model/--effort 覆盖，resume 保留实配模型且 seats 输出各席状态", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		onTestFinished(() => fixture.cleanup());
+		const harness = createLauncherHarness(fixture);
+
+		// 1. Codex backup profile 中断后续接，launcher 与 resume 都保持 gpt-6.2-astra · high
+		harness.setScenario("codex", "empty");
+		const backupLaunch = launchSeat(harness, "codex", ["--profile", "backup", "--seat-name", "codex-astra"]);
+		expect(backupLaunch.status).toBe(1);
+		const [firstBackupCall] = harness.readCalls("codex");
+		expect(firstBackupCall?.args).toEqual(
+			expect.arrayContaining(["-m", "gpt-6.2-astra", 'model_reasoning_effort="high"']),
+		);
+		expect(harness.readMeta("codex-astra")).toMatchObject({
+			requestedProfile: "backup",
+			requestedModel: "gpt-6.2-astra",
+			requestedEffort: "high",
+			observedModels: ["gpt-6.2-astra (high)"],
+			status: "interrupted",
+		});
+
+		const seatDir = join(harness.roundDirectoryPath, "seats", "codex-astra");
+		const resumeDryRun = harness.runLauncher(["resume", "--seat-dir", seatDir, "--dry-run"]);
+		expect(resumeDryRun.status).toBe(0);
+		expect((JSON.parse(resumeDryRun.stdout) as { args: string[] }).args).toEqual(
+			expect.arrayContaining(["-m", "gpt-6.2-astra", 'model_reasoning_effort="high"']),
+		);
+
+		harness.setScenario("codex", "ok");
+		const backupResume = harness.runLauncher(["resume", "--seat-dir", seatDir]);
+		expect(backupResume.status).toBe(0);
+		const secondBackupCall = harness.readCalls("codex").at(-1);
+		expect(secondBackupCall?.args).toEqual(
+			expect.arrayContaining(["exec", "resume", "-m", "gpt-6.2-astra", 'model_reasoning_effort="high"']),
+		);
+		expect(harness.readMeta("codex-astra")).toMatchObject({
+			status: "delivered",
+			requestedModel: "gpt-6.2-astra",
+			requestedEffort: "high",
+			observedModels: ["gpt-6.2-astra (high)"],
+		});
+
+		// 2. 显式 --model / --effort 覆盖（含 agy 模型尾缀自动对齐 effort）与非法 profile 校验
+		const agyOverrideDryRun = launchSeat(harness, "agy", ["--model", "gemini-4-neon-high", "--dry-run"]);
+		expect(agyOverrideDryRun.status).toBe(0);
+		expect((JSON.parse(agyOverrideDryRun.stdout) as { args: string[] }).args).toEqual(
+			expect.arrayContaining(["--model", "gemini-4-neon-high", "--effort", "high"]),
+		);
+
+		const codexOverrideDryRun = launchSeat(harness, "codex", [
+			"--model",
+			"gpt-6.2-astra",
+			"--effort",
+			"medium",
+			"--dry-run",
+		]);
+		expect(codexOverrideDryRun.status).toBe(0);
+		expect((JSON.parse(codexOverrideDryRun.stdout) as { args: string[] }).args).toEqual(
+			expect.arrayContaining(["-m", "gpt-6.2-astra", 'model_reasoning_effort="medium"']),
+		);
+
+		const unsupportedBackup = launchSeat(harness, "agy", ["--profile", "backup", "--dry-run"]);
+		expect(unsupportedBackup.status).toBe(2);
+		expect(unsupportedBackup.stderr).toContain("agy 席未定义 backup profile");
+
+		const invalidProfile = launchSeat(harness, "codex", ["--profile", "custom", "--dry-run"]);
+		expect(invalidProfile.status).toBe(2);
+		expect(invalidProfile.stderr).toContain("--profile 只能是 default、backup");
+
+		// agy 显式 --effort 与模型尾缀冲突，及原型属性名 --seat constructor 均须在启动前以退出码 2 拒绝
+		const agyDefaultConflict = launchSeat(harness, "agy", ["--effort", "high", "--dry-run"]);
+		expect(agyDefaultConflict.status).toBe(2);
+		expect(agyDefaultConflict.stderr).toContain("冲突");
+
+		const agyExplicitConflict = launchSeat(harness, "agy", [
+			"--model",
+			"gemini-4-neon-high",
+			"--effort",
+			"xhigh",
+			"--dry-run",
+		]);
+		expect(agyExplicitConflict.status).toBe(2);
+		expect(agyExplicitConflict.stderr).toContain("冲突");
+
+		const protoSeat = launchSeat(harness, "constructor", ["--dry-run"]);
+		expect(protoSeat.status).toBe(2);
+		expect(protoSeat.stderr).toContain("--seat 只能是 codex、agy、claude");
+		expect(existsSync(join(harness.roundDirectoryPath, "seats", "constructor"))).toBe(false);
+
+		// 3. seats 只读查询输出默认与补位配置（含 PATH 缺 CLI 时的 missing_cli 判定）
+		const seatsJsonRun = harness.runLauncher(["seats", "--json"]);
+		expect(seatsJsonRun.status).toBe(0);
+		const seatsReport = JSON.parse(seatsJsonRun.stdout) as {
+			seats: {
+				seat: string;
+				defaultModel: string;
+				backupModel: string | null;
+				backupEffort: string | null;
+				availability: string;
+				backupAvailability: string | null;
+			}[];
+		};
+		expect(seatsReport.seats).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					seat: "codex",
+					defaultModel: "gpt-6.2-sol",
+					backupModel: "gpt-6.2-astra",
+					backupEffort: "high",
+					availability: "available",
+					backupAvailability: "available",
+				}),
+				expect.objectContaining({
+					seat: "agy",
+					backupModel: null,
+					availability: "available",
+					backupAvailability: null,
+				}),
+				expect.objectContaining({
+					seat: "claude",
+					backupModel: null,
+					availability: "available",
+					backupAvailability: null,
+				}),
+			]),
+		);
+		const seatsMarkdownRun = harness.runLauncher(["seats"]);
+		expect(seatsMarkdownRun.status).toBe(0);
+		expect(seatsMarkdownRun.stdout).toContain("gpt-6.2-astra · high");
+		expect(seatsMarkdownRun.stdout).toContain("当前可用提供方：codex、agy、claude（3 家）。");
+
+		const emptyPathEnv = fixture.createIsolatedChildProcessEnvironment({
+			PATH: "",
+			KANBAN_RVF_REVIEWER_PREFERENCES_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-preferences.json"),
+			KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH: join(fixture.fixtureRootDirectoryPath, "unused-rvf-cache.json"),
+		});
+		const missingCliSeats = spawnSync(process.execPath, [launcherScriptPath, "seats", "--json"], {
+			env: emptyPathEnv,
+			encoding: "utf8",
+		});
+		expect(missingCliSeats.status).toBe(0);
+		const parsedMissingCli = JSON.parse(missingCliSeats.stdout) as {
+			seats: { seat: string; availability: string; backupAvailability: string | null; reason: string | null }[];
+		};
+		expect(parsedMissingCli.seats.every((entry) => entry.availability === "missing_cli")).toBe(true);
+		expect(parsedMissingCli.seats.find((entry) => entry.seat === "codex")?.backupAvailability).toBe("missing_cli");
 	}, 60_000);
 
 	it("快照把未提交与未跟踪改动写成不挂 ref 的提交，不动真实 index；修复快照只含快照之后的改动", () => {
