@@ -1,0 +1,658 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+	prepareIsolatedTrainWorktree,
+	runMainlineTestTrain,
+} from "../../../src/mainline-test-train/mainline-test-train-runner";
+import {
+	acquireMainlineTestTrainLock,
+	readMainlineTrainWatermarks,
+	reapOrphanTrainStageProcessGroupIfAlive,
+	recordActiveTrainStageProcessGroupSync,
+	resolveMainlineTestTrainRepoStateDirectory,
+	writePlatformMainlineTrainWatermark,
+} from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+import {
+	computeValidationRuntimeEnvironment,
+	recordSharedValidationReceipt,
+	resolveGitCommonDirectory,
+} from "../../../src/validation-cache/shared-validation-receipt-store";
+import {
+	createIsolatedGitTestWorkspaceFixture,
+	type IsolatedGitTestWorkspaceFixture,
+} from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+
+const PREPARER_SCRIPT_PATH = resolve(
+	process.cwd(),
+	".codex/skills/cline-kanban-local-deploy/scripts/prepare-source-validation-with-evidence-reuse.mjs",
+);
+
+describe("mainline-test-train-runner & local-redeployment receipt reuse", () => {
+	const activeFixtures: IsolatedGitTestWorkspaceFixture[] = [];
+
+	afterEach(() => {
+		while (activeFixtures.length > 0) activeFixtures.pop()?.cleanup();
+	});
+
+	function createTrainRepoFixture() {
+		const fixture = createIsolatedGitTestWorkspaceFixture({ fixtureRootDirectoryNamePrefix: "mainline-test-train" });
+		activeFixtures.push(fixture);
+		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "repo" });
+		const root = repo.repositoryPath;
+		mkdirSync(join(root, "src", "core"), { recursive: true });
+		mkdirSync(join(root, "src", "server"), { recursive: true });
+		mkdirSync(join(root, "web-ui", "src"), { recursive: true });
+
+		writeFileSync(join(root, ".gitignore"), "node_modules\n");
+		writeFileSync(join(root, "package.json"), JSON.stringify({ name: "train-mini", version: "1.0.0" }));
+		writeFileSync(join(root, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {} }));
+		writeFileSync(join(root, "web-ui", "package.json"), JSON.stringify({ name: "web-mini", version: "1.0.0" }));
+		writeFileSync(join(root, "web-ui", "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {} }));
+		writeFileSync(
+			join(root, "web-ui", "vitest.config.ts"),
+			'import { resolve } from "node:path";\nexport default { resolve: { alias: { "@runtime-contract": resolve(__dirname, "../src/core/api-contract.ts") } } };\n',
+		);
+		writeFileSync(join(root, "src", "core", "api-contract.ts"), 'export const CONTRACT_VERSION = "v1";\n');
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 1;\n");
+		writeFileSync(
+			join(root, "web-ui", "src", "index.ts"),
+			'import { CONTRACT_VERSION } from "@runtime-contract";\nexport const ui = CONTRACT_VERSION;\n',
+		);
+		const commit1 = repo.commitAllRepositoryFilesAtDate({
+			message: "initial main commit",
+			authorAndCommitterIsoDate: "2026-12-10T01:00:00Z",
+		});
+		return {
+			fixture,
+			repo,
+			root,
+			commit1,
+			stateRoot: join(fixture.fixtureRootDirectoryPath, "train-state"),
+			receiptRoot: join(fixture.fixtureRootDirectoryPath, "receipt-store"),
+		};
+	}
+
+	function runPreparerInspect(
+		fixture: IsolatedGitTestWorkspaceFixture,
+		root: string,
+		commit: string,
+		planPath: string,
+		evidencePaths: string[],
+		outputName: string,
+	): Array<{ name: string; decision: string }> {
+		const outputDir = join(fixture.fixtureRootDirectoryPath, outputName);
+		execFileSync(
+			process.execPath,
+			[
+				PREPARER_SCRIPT_PATH,
+				"--source-checkout-path",
+				root,
+				"--candidate-source-commit",
+				commit,
+				"--runtime-home-directory",
+				fixture.isolatedHomeDirectoryPath,
+				"--output-directory",
+				outputDir,
+				"--validation-plan",
+				planPath,
+				"--inspect-only",
+				...evidencePaths.flatMap((p) => ["--source-validation-evidence-file-path", p]),
+			],
+			{ env: fixture.createIsolatedChildProcessEnvironment() },
+		);
+		const report = JSON.parse(
+			readFileSync(join(outputDir, "source-validation-evidence-reuse-report.json"), "utf8"),
+		) as {
+			sourceValidationCheckResults: Array<{ name: string; decision: string }>;
+		};
+		return report.sourceValidationCheckResults;
+	}
+
+	it("多提交合批推进水位、同提交 0 秒短路、纯后端新提交 0 秒复用 web:test 且失败时不推进水位", async () => {
+		const { repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const executedStages: string[] = [];
+
+		const run1 = await runMainlineTestTrain({
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async (input) => {
+				executedStages.push(input.stage);
+				return { exitCode: 0, stdout: `${input.stage} ok\n`, stderr: "", durationMs: 20 };
+			},
+		});
+		expect(run1.outcome).toBe("passed");
+		if (run1.outcome !== "passed") return;
+		expect(run1.watermarks.watermarksByPlatform[run1.runRecord.platformKey]?.lastGreenCommitSha).toBe(commit1);
+		expect(executedStages).toHaveLength(5);
+
+		// 同提交再次运行 → already_green
+		executedStages.length = 0;
+		const run2 = await runMainlineTestTrain({
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async (input) => {
+				executedStages.push(input.stage);
+				return { exitCode: 0, stdout: "", stderr: "", durationMs: 1 };
+			},
+		});
+		expect(run2.outcome).toBe("already_green");
+		expect(executedStages).toEqual([]);
+
+		// 连续 2 个纯后端提交合批 → web:test 0s 复用，web:typecheck 重跑
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 2;\n");
+		const commit2 = repo.commitAllRepositoryFilesAtDate({
+			message: "backend 2",
+			authorAndCommitterIsoDate: "2026-12-10T01:05:00Z",
+		});
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 3;\n");
+		const commit3 = repo.commitAllRepositoryFilesAtDate({
+			message: "backend 3",
+			authorAndCommitterIsoDate: "2026-12-10T01:10:00Z",
+		});
+		const run3 = await runMainlineTestTrain({
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async (input) => {
+				executedStages.push(input.stage);
+				return { exitCode: 0, stdout: `${input.stage} ok\n`, stderr: "", durationMs: 20 };
+			},
+		});
+		expect(run3.outcome).toBe("passed");
+		if (run3.outcome !== "passed") return;
+		expect(run3.runRecord.batchedCommitShas).toEqual([commit2, commit3]);
+		expect(executedStages).toEqual(["typecheck", "web:typecheck", "lint", "root-tests"]);
+		expect(run3.runRecord.stages.find((s) => s.stage === "web:test")?.status).toBe("reused");
+
+		// 失败提交保持水位停留在 commit3
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 4;\n");
+		repo.commitAllRepositoryFilesAtDate({ message: "broken 4", authorAndCommitterIsoDate: "2026-12-10T01:15:00Z" });
+		const run4 = await runMainlineTestTrain({
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async (input) =>
+				input.stage === "root-tests"
+					? {
+							exitCode: 1,
+							stdout: "",
+							stderr: "AssertionError\n",
+							durationMs: 20,
+							failingTestFiles: ["test/runtime/server/service.test.ts"],
+						}
+					: { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 10 },
+		});
+		expect(run4.outcome).toBe("failed");
+		const wm = await readMainlineTrainWatermarks({
+			gitCommonDirectory: resolveGitCommonDirectory(root),
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+		});
+		if (run4.outcome === "failed") {
+			expect(wm?.watermarksByPlatform[run4.runRecord.platformKey]?.lastGreenCommitSha).toBe(commit3);
+		}
+	});
+
+	it("单飞锁互斥 + local-deploy preparer 端到端校验整树/子树复用、同桶更新失败阻断、缺日志失败与篡改拒绝", async () => {
+		const { fixture, repo, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const gitCommonDirectory = resolveGitCommonDirectory(root);
+		const runtimeEnv = computeValidationRuntimeEnvironment(root);
+
+		const heldLock = await acquireMainlineTestTrainLock({
+			gitCommonDirectory,
+			platformKey: runtimeEnv.platformKey,
+			runId: "holder-1",
+			stateRootDirectory: stateRoot,
+		});
+		expect(heldLock.acquired).toBe(true);
+		expect(
+			(
+				await runMainlineTestTrain({
+					repositoryPath: root,
+					baseRef: "main",
+					stateRootDirectory: stateRoot,
+					receiptStoreRootDirectory: receiptRoot,
+				})
+			).outcome,
+		).toBe("already_running");
+		if (heldLock.acquired) await heldLock.release();
+
+		const trainRun = await runMainlineTestTrain({
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async (input) => ({
+				exitCode: 0,
+				stdout: `${input.stage} passed\n`,
+				stderr: "",
+				durationMs: 10,
+			}),
+		});
+		expect(trainRun.outcome).toBe("passed");
+		if (trainRun.outcome !== "passed") return;
+
+		const npmCli = join(resolve(process.execPath, ".."), "npm");
+		const fullPlanPath = join(fixture.fixtureRootDirectoryPath, "full-plan.json");
+		writeFileSync(
+			fullPlanPath,
+			JSON.stringify({
+				schemaVersion: 1,
+				commands: [
+					{ name: "runtime-typecheck", argv: [npmCli, "run", "typecheck"] },
+					{ name: "web-typecheck", argv: [npmCli, "run", "web:typecheck"] },
+					{ name: "runtime-tests", argv: [npmCli, "run", "test"] },
+					{ name: "web-tests", argv: [npmCli, "run", "web:test"] },
+					{ name: "source-lint", argv: [npmCli, "run", "lint"] },
+				],
+			}),
+		);
+		const evidencePaths = Object.values(trainRun.runRecord.receiptPaths);
+
+		// 1. commit1 全部 5 项 0 秒复用
+		const res1 = runPreparerInspect(fixture, root, commit1, fullPlanPath, evidencePaths, "out-commit1");
+		expect(res1.map((r) => r.decision)).toEqual(Array(5).fill("reused_source_evidence"));
+
+		// 2. 纯后端提交（且存在多余 desktop 依赖）仅复用 web-tests，不误复用 web-typecheck/runtime-tests
+		mkdirSync(join(root, "packages", "desktop", "node_modules"), { recursive: true });
+		writeFileSync(join(root, "packages", "desktop", "node_modules", ".package-lock.json"), '{"desktopExtra":true}');
+		writeFileSync(join(root, "src", "server", "service.ts"), "export const SERVICE = 99;\n");
+		const backendCommit = repo.commitAllRepositoryFilesAtDate({
+			message: "backend only",
+			authorAndCommitterIsoDate: "2026-12-10T01:18:00Z",
+		});
+		const resBackend = new Map(
+			runPreparerInspect(fixture, root, backendCommit, fullPlanPath, evidencePaths, "out-backend").map((r) => [
+				r.name,
+				r.decision,
+			]),
+		);
+		expect(resBackend.get("web-tests")).toBe("reused_source_evidence");
+		expect(resBackend.get("web-typecheck")).not.toBe("reused_source_evidence");
+		expect(resBackend.get("runtime-tests")).not.toBe("reused_source_evidence");
+		unlinkSync(join(root, "packages", "desktop", "node_modules", ".package-lock.json"));
+
+		// 3. 同桶追加更新失败收据（相对当前墙钟时间）→ 即便只传旧 passed 路径也阻断复用
+		const futureStartMs = Date.now() + 60_000;
+		await recordSharedValidationReceipt({
+			storeRootDirectory: receiptRoot,
+			repositoryPath: root,
+			commitRef: backendCommit,
+			subtreeScope: "web-ui-subtree",
+			suiteScope: "web:test",
+			argv: ["npm", "run", "web:test:full"],
+			status: "failed",
+			exitCode: 1,
+			stdoutContent: "regressed\n",
+			stderrContent: "err\n",
+			startedAtIso: new Date(futureStartMs).toISOString(),
+			concludedAtIso: new Date(futureStartMs + 5_000).toISOString(),
+			producerKind: "mainline-test-train",
+			producerRunId: "fail-override",
+		});
+		const resAfterFail = runPreparerInspect(
+			fixture,
+			root,
+			backendCommit,
+			fullPlanPath,
+			evidencePaths,
+			"out-after-fail",
+		);
+		expect(resAfterFail.find((r) => r.name === "web-tests")?.decision).not.toBe("reused_source_evidence");
+
+		// 4. 修改共享 src/core/api-contract.ts → 全部失活
+		writeFileSync(join(root, "src", "core", "api-contract.ts"), 'export const CONTRACT_VERSION = "v2";\n');
+		const contractCommit = repo.commitAllRepositoryFilesAtDate({
+			message: "change shared contract",
+			authorAndCommitterIsoDate: "2026-12-10T01:20:00Z",
+		});
+		const resContract = runPreparerInspect(
+			fixture,
+			root,
+			contractCommit,
+			fullPlanPath,
+			evidencePaths,
+			"out-contract",
+		);
+		expect(resContract.every((r) => r.decision !== "reused_source_evidence")).toBe(true);
+
+		// 5. 无日志失败覆盖旧 passed + 同桶损坏收据阻断回退中间 passed + 伪造收据拒绝
+		const lintPlanPath = join(fixture.fixtureRootDirectoryPath, "lint-plan.json");
+		writeFileSync(
+			lintPlanPath,
+			JSON.stringify({ schemaVersion: 1, commands: [{ name: "source-lint", argv: [npmCli, "run", "lint"] }] }),
+		);
+		const earlyFail = await recordSharedValidationReceipt({
+			storeRootDirectory: receiptRoot,
+			repositoryPath: root,
+			commitRef: contractCommit,
+			subtreeScope: "full-tree",
+			suiteScope: "lint",
+			argv: ["npm", "run", "lint"],
+			status: "failed",
+			exitCode: 1,
+			stdoutContent: "fail\n",
+			stderrContent: "err\n",
+			startedAtIso: "2026-12-10T01:21:00.000Z",
+			concludedAtIso: "2026-12-10T01:21:05.000Z",
+			producerKind: "mainline-test-train",
+		});
+		unlinkSync(earlyFail.receipt.stdoutPath);
+		const midPass = await recordSharedValidationReceipt({
+			storeRootDirectory: receiptRoot,
+			repositoryPath: root,
+			commitRef: contractCommit,
+			subtreeScope: "full-tree",
+			suiteScope: "lint",
+			argv: ["npm", "run", "lint"],
+			status: "passed",
+			exitCode: 0,
+			stdoutContent: "ok\n",
+			stderrContent: "",
+			startedAtIso: "2026-12-10T01:22:00.000Z",
+			concludedAtIso: "2026-12-10T01:22:05.000Z",
+			producerKind: "mainline-test-train",
+		});
+		const newestCorrupt = await recordSharedValidationReceipt({
+			storeRootDirectory: receiptRoot,
+			repositoryPath: root,
+			commitRef: contractCommit,
+			subtreeScope: "full-tree",
+			suiteScope: "lint",
+			argv: ["npm", "run", "lint"],
+			status: "failed",
+			exitCode: 1,
+			stdoutContent: "fail2\n",
+			stderrContent: "err2\n",
+			startedAtIso: "2026-12-10T01:23:00.000Z",
+			concludedAtIso: "2026-12-10T01:23:05.000Z",
+			producerKind: "mainline-test-train",
+		});
+		const corruptObj = JSON.parse(readFileSync(newestCorrupt.receiptPath, "utf8")) as Record<string, unknown>;
+		corruptObj.status = null;
+		corruptObj.exitCode = null;
+		writeFileSync(newestCorrupt.receiptPath, JSON.stringify(corruptObj, null, 2));
+		expect(
+			runPreparerInspect(
+				fixture,
+				root,
+				contractCommit,
+				lintPlanPath,
+				[midPass.receiptPath],
+				"out-corrupt-sibling",
+			)[0]?.decision,
+		).toBe("quality_validation_failed");
+
+		const forgedPath = join(fixture.fixtureRootDirectoryPath, "forged.json");
+		const forgedObj = JSON.parse(readFileSync(midPass.receiptPath, "utf8")) as Record<string, unknown>;
+		forgedObj.subtreeFingerprint = {
+			...(forgedObj.subtreeFingerprint as Record<string, unknown>),
+			targetFingerprintSha256: "e".repeat(64),
+		};
+		writeFileSync(forgedPath, JSON.stringify(forgedObj, null, 2));
+		expect(
+			runPreparerInspect(fixture, root, contractCommit, lintPlanPath, [forgedPath], "out-forged")[0]?.decision,
+		).toBe("missing_check");
+	});
+
+	it("子集不推进水位、锁内回调持锁、分平台与分支名防碰撞、软链自愈、环境漂移拦截、孤儿进程组二次核验与子树回退整树", async () => {
+		const { fixture, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const gitCommonDirectory = resolveGitCommonDirectory(root);
+
+		// 1. 子集阶段通过绝不推进水位
+		expect(
+			(
+				await runMainlineTestTrain({
+					repositoryPath: root,
+					baseRef: "main",
+					stages: ["lint"],
+					stateRootDirectory: stateRoot,
+					receiptStoreRootDirectory: receiptRoot,
+					stageExecutor: async () => ({ exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 5 }),
+				})
+			).outcome,
+		).toBe("passed");
+		expect(
+			(await readMainlineTrainWatermarks({ gitCommonDirectory, baseRef: "main", stateRootDirectory: stateRoot }))
+				?.watermarksByPlatform,
+		).toEqual({});
+
+		// 2. onFailureInsideLock 持有单飞锁
+		let lockHeld = false;
+		const failedRun = await runMainlineTestTrain({
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async (input) =>
+				input.stage === "typecheck"
+					? { exitCode: 1, stdout: "", stderr: "TS2304", durationMs: 5 }
+					: { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 5 },
+			onFailureInsideLock: async ({ runRecord }) => {
+				const probe = await acquireMainlineTestTrainLock({
+					gitCommonDirectory,
+					platformKey: runRecord.platformKey,
+					runId: "probe",
+					stateRootDirectory: stateRoot,
+				});
+				lockHeld = !probe.acquired;
+				if (probe.acquired) await probe.release();
+				return "/tmp/mock-triage.json";
+			},
+		});
+		expect(failedRun.outcome).toBe("failed");
+		expect(lockHeld).toBe(true);
+
+		// 3. 多平台水位并发写 + release/next 与 release_next 分支名无碰撞
+		const d = "a".repeat(64);
+		const writeWm = (baseRef: string, platformKey: string, runId: string) =>
+			writePlatformMainlineTrainWatermark({
+				gitCommonDirectory,
+				baseRef,
+				platformKey,
+				watermark: {
+					platformKey,
+					osPlatform: platformKey.split("-")[0] ?? "darwin",
+					cpuArch: "arm64",
+					nodeVersion: "v22.23.4",
+					environmentKeySha256: d,
+					lastGreenCommitSha: commit1,
+					lastGreenTreeOid: commit1,
+					lastGreenContentManifestSha256: d,
+					verifiedAtIso: "2026-12-10T02:00:00.000Z",
+					trainRunId: runId,
+					receiptPaths: {},
+				},
+				latestRunId: runId,
+				updatedAtIso: "2026-12-10T02:00:00.000Z",
+				stateRootDirectory: stateRoot,
+			});
+		await Promise.all([
+			writeWm("main", "darwin-arm64-node22", "r-mac"),
+			writeWm("main", "linux-x64-node22", "r-linux"),
+			writeWm("release/next", "darwin-arm64-node22", "r-slash"),
+			writeWm("release_next", "darwin-arm64-node22", "r-underscore"),
+		]);
+		const mainWm = await readMainlineTrainWatermarks({
+			gitCommonDirectory,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+		});
+		expect(mainWm?.watermarksByPlatform["darwin-arm64-node22"]?.trainRunId).toBe("r-mac");
+		expect(mainWm?.watermarksByPlatform["linux-x64-node22"]?.trainRunId).toBe("r-linux");
+		expect(
+			(
+				await readMainlineTrainWatermarks({
+					gitCommonDirectory,
+					baseRef: "release/next",
+					stateRootDirectory: stateRoot,
+				})
+			)?.watermarksByPlatform["darwin-arm64-node22"]?.trainRunId,
+		).toBe("r-slash");
+		expect(
+			(
+				await readMainlineTrainWatermarks({
+					gitCommonDirectory,
+					baseRef: "release_next",
+					stateRootDirectory: stateRoot,
+				})
+			)?.watermarksByPlatform["darwin-arm64-node22"]?.trainRunId,
+		).toBe("r-underscore");
+
+		// 4. 悬空 node_modules 软链自愈 + A->B->A 往返依赖漂移 fail-closed
+		mkdirSync(join(root, "node_modules"), { recursive: true });
+		writeFileSync(join(root, "node_modules", ".package-lock.json"), JSON.stringify({ env: "A" }));
+		const healWt = join(fixture.fixtureRootDirectoryPath, "heal-wt");
+		prepareIsolatedTrainWorktree({
+			sourceRepositoryPath: root,
+			gitCommonDirectory,
+			worktreePath: healWt,
+			targetCommitSha: commit1,
+		});
+		unlinkSync(join(healWt, "node_modules"));
+		symlinkSync(join(fixture.fixtureRootDirectoryPath, "gone-nm"), join(healWt, "node_modules"), "dir");
+		prepareIsolatedTrainWorktree({
+			sourceRepositoryPath: root,
+			gitCommonDirectory,
+			worktreePath: healWt,
+			targetCommitSha: commit1,
+		});
+		expect(existsSync(join(healWt, "node_modules", ".package-lock.json"))).toBe(true);
+
+		const bounceState = join(fixture.fixtureRootDirectoryPath, "bounce-state");
+		let tcCalls = 0;
+		const bounceRun = await runMainlineTestTrain({
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: bounceState,
+			receiptStoreRootDirectory: join(fixture.fixtureRootDirectoryPath, "bounce-receipts"),
+			stageExecutor: async (input) => {
+				if (input.stage === "typecheck" && ++tcCalls === 1) {
+					writeFileSync(join(root, "node_modules", ".package-lock.json"), JSON.stringify({ env: "B" }));
+				} else if (input.stage === "lint") {
+					writeFileSync(join(root, "node_modules", ".package-lock.json"), JSON.stringify({ env: "A" }));
+				}
+				return { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 5 };
+			},
+		});
+		expect(bounceRun.outcome).toBe("failed");
+
+		// 5. 孤儿进程组回收在升级 SIGKILL 前二次核验 leader 启动时间
+		const platformKey = "darwin-arm64-node22";
+		recordActiveTrainStageProcessGroupSync({
+			gitCommonDirectory,
+			platformKey,
+			runId: "orphan-1",
+			pgid: process.pid,
+			pid: process.pid,
+			stateRootDirectory: stateRoot,
+		});
+		const locksDir = join(
+			resolveMainlineTestTrainRepoStateDirectory({ gitCommonDirectory, stateRootDirectory: stateRoot }),
+			"locks",
+		);
+		const activeFile = join(locksDir, readdirSync(locksDir).find((n) => n.endsWith(".active-stage.json")) ?? "");
+		const origStart = "Thu Dec 10 08:00:00 2026";
+		const resetActiveMarker = () =>
+			writeFileSync(
+				activeFile,
+				JSON.stringify({
+					pgid: 424242,
+					pid: 424242,
+					processStartedAt: origStart,
+					runId: "o",
+					recordedAtIso: "2026-12-10T08:00:01.000Z",
+				}),
+			);
+
+		// 5a: SIGTERM 后 PID 被复用 → 不发 SIGKILL，清理并返回 true
+		resetActiveMarker();
+		const sigsReuse: NodeJS.Signals[] = [];
+		let reads = 0;
+		expect(
+			await reapOrphanTrainStageProcessGroupIfAlive({
+				gitCommonDirectory,
+				platformKey,
+				stateRootDirectory: stateRoot,
+				testHooks: {
+					isProcessGroupAlive: () => true,
+					readProcessStartedAt: () => (++reads === 1 ? origStart : "Thu Dec 10 08:00:05 2026"),
+					sendSignalToProcessGroup: (_pgid, sig) => sigsReuse.push(sig),
+					waitTimeoutMs: 10,
+					pollIntervalMs: 5,
+				},
+			}),
+		).toBe(true);
+		expect(sigsReuse).toEqual(["SIGTERM"]);
+
+		// 5b: SIGTERM 后无法核验启动时间 → fail-closed 不发 SIGKILL，返回 false
+		resetActiveMarker();
+		const sigsUnverified: NodeJS.Signals[] = [];
+		reads = 0;
+		expect(
+			await reapOrphanTrainStageProcessGroupIfAlive({
+				gitCommonDirectory,
+				platformKey,
+				stateRootDirectory: stateRoot,
+				testHooks: {
+					isProcessGroupAlive: () => true,
+					readProcessStartedAt: () => (++reads === 1 ? origStart : null),
+					sendSignalToProcessGroup: (_pgid, sig) => sigsUnverified.push(sig),
+					waitTimeoutMs: 10,
+					pollIntervalMs: 5,
+				},
+			}),
+		).toBe(false);
+		expect(sigsUnverified).toEqual(["SIGTERM"]);
+
+		// 5c: 仍匹配 → 升级 SIGKILL 后组退出返回 true
+		const sigsKill: NodeJS.Signals[] = [];
+		let alive = true;
+		expect(
+			await reapOrphanTrainStageProcessGroupIfAlive({
+				gitCommonDirectory,
+				platformKey,
+				stateRootDirectory: stateRoot,
+				testHooks: {
+					isProcessGroupAlive: () => alive,
+					readProcessStartedAt: () => origStart,
+					sendSignalToProcessGroup: (_pgid, sig) => {
+						sigsKill.push(sig);
+						if (sig === "SIGKILL") alive = false;
+					},
+					waitTimeoutMs: 10,
+					pollIntervalMs: 5,
+				},
+			}),
+		).toBe(true);
+		expect(sigsKill).toEqual(["SIGTERM", "SIGKILL"]);
+
+		// 6. web-ui 引入清单外跨包引用时，已通过的 web:test 自动回退签发 full-tree 收据
+		const fb = createTrainRepoFixture();
+		writeFileSync(
+			join(fb.root, "web-ui", "src", "index.ts"),
+			'import { SERVICE } from "../../src/server/service";\nexport const x = SERVICE;\n',
+		);
+		fb.repo.commitAllRepositoryFilesAtDate({
+			message: "uncovered web-ui import",
+			authorAndCommitterIsoDate: "2026-12-10T02:10:00Z",
+		});
+		const fbRun = await runMainlineTestTrain({
+			repositoryPath: fb.root,
+			baseRef: "main",
+			stateRootDirectory: fb.stateRoot,
+			receiptStoreRootDirectory: fb.receiptRoot,
+			stageExecutor: async () => ({ exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 5 }),
+		});
+		expect(fbRun.outcome).toBe("passed");
+		if (fbRun.outcome === "passed") expect(fbRun.runRecord.receiptPaths["web:test"]).toBeTruthy();
+	});
+});

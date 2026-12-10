@@ -10,13 +10,15 @@ import {
 	lstat,
 	mkdir,
 	open,
+	readdir,
 	readFile,
 	readlink,
 	realpath,
 	rename,
+	stat,
 	unlink,
 } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { uptime } from "node:os";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -623,6 +625,194 @@ function extractStaticallyBoundLegacyNpmCommands(runner, phase) {
 	]);
 }
 
+function serializeCanonicalSharedReceiptJson(value) {
+	if (Array.isArray(value)) return `[${value.map(serializeCanonicalSharedReceiptJson).join(",")}]`;
+	if (value && typeof value === "object") {
+		const entries = Object.entries(value)
+			.filter(([, entryValue]) => entryValue !== undefined)
+			.sort(([left], [right]) => left.localeCompare(right));
+		return `{${entries.map(([key, entryValue]) => `${JSON.stringify(key)}:${serializeCanonicalSharedReceiptJson(entryValue)}`).join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+const SHARED_RECEIPT_WEB_UI_TREE_DIRS = ["src/core", "test/output-mode"];
+
+const SHARED_RECEIPT_WEB_UI_SOURCE_FILES = [
+	"src/agent-conversation/agent-conversation-timeline-grouping.ts",
+	"src/agent-conversation/agent-conversation-tool-call-display.ts",
+	"src/conversation-tree/conversation-turn-projection.ts",
+	"src/config/shortcut-utils.ts",
+	"src/workspace/task-worktree-path.ts",
+	"src/codex-conversation-storage/codex-native-configuration-override-toml-value.ts",
+];
+
+const SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES = [
+	"package.json",
+	"package-lock.json",
+	"tsconfig.base.json",
+	"biome.json",
+	"scripts/run-resource-gated-command.ts",
+	"test/utilities/host-test-resource-concurrency-gate.ts",
+	"test/runtime-integration-serial-files.ts",
+];
+
+const SHARED_RECEIPT_EXTERNAL_IMPORT_PATTERN =
+	/(?:from|import|require|resolve\s*\([^)]*,)\s*[(\s]*["'](\.\.(?:\/[^"'\s]+)+)["']/gu;
+
+async function assertAllWebUiCrossProjectReferencesCovered(sourceCheckoutPath, coveredFiles) {
+	const repoRoot = await realpath(sourceCheckoutPath);
+	const coveredPrefixes = ["web-ui/", ...SHARED_RECEIPT_WEB_UI_TREE_DIRS.map((dir) => `${dir}/`)];
+	const filesToScan = [];
+	for (const configFile of ["vitest.config.ts", "vite.config.ts"]) {
+		const abs = join(repoRoot, "web-ui", configFile);
+		try {
+			if ((await stat(abs)).isFile()) filesToScan.push(abs);
+		} catch {
+			// 忽略不存在的配置
+		}
+	}
+	const walk = async (dirPath) => {
+		let entries;
+		try {
+			entries = await readdir(dirPath, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
+			const full = join(dirPath, entry.name);
+			if (entry.isDirectory()) await walk(full);
+			else if (entry.isFile() && /\.[cm]?[jt]sx?$/u.test(entry.name)) filesToScan.push(full);
+		}
+	};
+	await walk(join(repoRoot, "web-ui", "src"));
+
+	for (const filePath of filesToScan) {
+		const content = await readFile(filePath, "utf8");
+		for (const match of content.matchAll(SHARED_RECEIPT_EXTERNAL_IMPORT_PATTERN)) {
+			const specifier = match[1];
+			if (!specifier) continue;
+			const rel = relative(repoRoot, resolve(dirname(filePath), specifier)).replaceAll("\\", "/");
+			assert(rel && !rel.startsWith("..") && !isAbsolute(rel), `web-ui 引用了仓库外路径（${specifier}），停用子树复用`);
+			const candidates = [rel, `${rel}.ts`, `${rel}.tsx`, rel.replace(/\.js$/u, ".ts")];
+			const covered = candidates.some(
+				(candidate) =>
+					coveredPrefixes.some((prefix) => candidate.startsWith(prefix)) || coveredFiles.has(candidate),
+			);
+			assert(covered, `web-ui 引入了覆盖清单外的跨包依赖（${rel}），按 fail-closed 停用子树复用`);
+		}
+	}
+}
+
+async function computeCandidateWebUiSubtreeTargetFingerprint(sourceCheckoutPath, commit) {
+	const subtreeTreeOid = runReadOnlyGitCommand(sourceCheckoutPath, [
+		"rev-parse",
+		"--verify",
+		`${commit}:web-ui`,
+	]).trim();
+	assert(OBJECT_ID_PATTERN.test(subtreeTreeOid), "无法解析 web-ui 子树 Git tree OID");
+
+	const explicitFiles = [...new Set([...SHARED_RECEIPT_WEB_UI_SOURCE_FILES, ...SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES])].sort();
+	await assertAllWebUiCrossProjectReferencesCovered(sourceCheckoutPath, new Set(explicitFiles));
+
+	const treeEntries = [...SHARED_RECEIPT_WEB_UI_TREE_DIRS].sort().map((dir) => {
+		try {
+			return { dir, treeOid: runReadOnlyGitCommand(sourceCheckoutPath, ["rev-parse", "--verify", `${commit}:${dir}`]).trim() };
+		} catch {
+			return { dir, treeOid: null };
+		}
+	});
+	const fileEntries = [];
+	for (const relPath of explicitFiles) {
+		const fullPath = join(sourceCheckoutPath, relPath);
+		let info;
+		try {
+			info = await lstat(fullPath);
+		} catch {
+			continue;
+		}
+		const contents = info.isSymbolicLink() ? Buffer.from(await readlink(fullPath)) : await readFile(fullPath);
+		fileEntries.push({
+			path: relPath,
+			sha256: sha256(contents),
+			executable: !info.isSymbolicLink() && Boolean(info.mode & 0o111),
+		});
+	}
+
+	const sharedDependencyFilesDigestSha256 = sha256(
+		serializeCanonicalSharedReceiptJson({ dirs: treeEntries, files: fileEntries }),
+	);
+	const targetFingerprintSha256 = sha256(
+		serializeCanonicalSharedReceiptJson({
+			subtreeScope: "web-ui-subtree",
+			subtreeTreeOid,
+			sharedDependencyFilesDigestSha256,
+		}),
+	);
+	return { subtreeTreeOid, sharedDependencyFilesDigestSha256, targetFingerprintSha256 };
+}
+
+function doesSharedReceiptArgvMatchSuiteScope(argv, suiteScope) {
+	if (!stringArray(argv) || argv.length < 3) return false;
+	let argOffset = -1;
+	if (basename(argv[0]) === "npm") {
+		argOffset = 1;
+	} else if (basename(argv[0]) === "node" && /npm(?:-cli)?(?:\.[cm]?js)?$/u.test(basename(argv[1] || ""))) {
+		argOffset = 2;
+	}
+	if (argOffset === -1) return false;
+	const rest = argv.slice(argOffset);
+	if (suiteScope === "desktop:typecheck" || suiteScope === "desktop:test") {
+		if (rest.length !== 4 || rest[0] !== "--prefix" || rest[1] !== "packages/desktop" || rest[2] !== "run") {
+			return false;
+		}
+		return suiteScope === "desktop:typecheck" ? rest[3] === "typecheck" : rest[3] === "test";
+	}
+	if (rest.length !== 2 || rest[0] !== "run") return false;
+	const scriptName = rest[1];
+	switch (suiteScope) {
+		case "typecheck":
+			return scriptName === "typecheck";
+		case "web:typecheck":
+			return scriptName === "web:typecheck";
+		case "lint":
+			return scriptName === "lint";
+		case "web:test":
+			return scriptName === "web:test" || scriptName === "web:test:full";
+		case "root-tests":
+			return scriptName === "test" || scriptName === "test:full";
+		case "check:full":
+			return scriptName === "check" || scriptName === "check:full";
+		default:
+			return false;
+	}
+}
+
+function mapSharedValidationReceiptSuiteScopeToCommandKeys(suiteScope, sourceCheckoutPath) {
+	switch (suiteScope) {
+		case "typecheck":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "typecheck"], sourceCheckoutPath)];
+		case "web:typecheck":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "web:typecheck"], sourceCheckoutPath)];
+		case "lint":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "lint"], sourceCheckoutPath)];
+		case "web:test":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "web:test"], sourceCheckoutPath)];
+		case "root-tests":
+			return [createSourceValidationCommandIdentityKey(["npm", "run", "test"], sourceCheckoutPath)];
+		case "check:full":
+			return [
+				createSourceValidationCommandIdentityKey(["npm", "run", "check"], sourceCheckoutPath),
+				createSourceValidationCommandIdentityKey(["npm", "run", "typecheck"], sourceCheckoutPath),
+				createSourceValidationCommandIdentityKey(["npm", "run", "lint"], sourceCheckoutPath),
+				createSourceValidationCommandIdentityKey(["npm", "run", "test"], sourceCheckoutPath),
+			];
+		default:
+			return [];
+	}
+}
+
 async function readReferencedSourceValidationChecks(
 	sourceCheckoutPath,
 	gitCommonDirectory,
@@ -1182,6 +1372,278 @@ async function readReferencedSourceValidationChecks(
 			));
 	}
 
+	function computeExpectedSharedReceiptEnvironmentKeySha256(envObj, expectedDependencyScope) {
+		const payload = {
+			osPlatform: envObj.osPlatform,
+			cpuArch: envObj.cpuArch,
+			nodeVersion: envObj.nodeVersion,
+			nodeModulesAbi: envObj.nodeModulesAbi,
+			dependencyScope: expectedDependencyScope,
+			rootLockfileSha256: envObj.rootLockfileSha256 ?? null,
+			installedRootDependencyMetadataSha256: envObj.installedRootDependencyMetadataSha256 ?? null,
+		};
+		if (expectedDependencyScope === "web") {
+			payload.webLockfileSha256 = envObj.webLockfileSha256 ?? null;
+			payload.installedWebDependencyMetadataSha256 = envObj.installedWebDependencyMetadataSha256 ?? null;
+		} else if (expectedDependencyScope === "desktop") {
+			payload.desktopLockfileSha256 = envObj.desktopLockfileSha256 ?? null;
+			payload.installedDesktopDependencyMetadataSha256 = envObj.installedDesktopDependencyMetadataSha256 ?? null;
+		}
+		return sha256(serializeCanonicalSharedReceiptJson(payload));
+	}
+
+	function compareSharedReceiptRecency(left, right) {
+		const leftConcluded = Date.parse(left.concludedAtIso || "");
+		const rightConcluded = Date.parse(right.concludedAtIso || "");
+		const leftTime = Number.isFinite(leftConcluded) ? leftConcluded : 0;
+		const rightTime = Number.isFinite(rightConcluded) ? rightConcluded : 0;
+		if (leftTime !== rightTime) return leftTime - rightTime;
+		const leftFailed = left.status === "failed" || (Number.isInteger(left.exitCode) && left.exitCode !== 0);
+		const rightFailed = right.status === "failed" || (Number.isInteger(right.exitCode) && right.exitCode !== 0);
+		if (leftFailed !== rightFailed) return leftFailed ? 1 : -1;
+		const leftStarted = Date.parse(left.startedAtIso || "");
+		const rightStarted = Date.parse(right.startedAtIso || "");
+		const leftStartMs = Number.isFinite(leftStarted) ? leftStarted : 0;
+		const rightStartMs = Number.isFinite(rightStarted) ? rightStarted : 0;
+		if (leftStartMs !== rightStartMs) return leftStartMs - rightStartMs;
+		return String(left.receiptId || "").localeCompare(String(right.receiptId || ""));
+	}
+
+	async function readSharedValidationReceipt(receiptPath) {
+		const resolvedReceiptPath = await realpath(receiptPath);
+		const receipt = await readBoundedJsonEvidenceFile(resolvedReceiptPath);
+		assert(
+			receipt.kind === "cline-kanban-shared-validation-receipt" &&
+				receipt.schemaVersion === 1 &&
+				typeof receipt.receiptId === "string" &&
+				receipt.receiptId.length > 0 &&
+				typeof receipt.startedAtIso === "string" &&
+				Number.isFinite(Date.parse(receipt.startedAtIso)) &&
+				typeof receipt.concludedAtIso === "string" &&
+				Number.isFinite(Date.parse(receipt.concludedAtIso)),
+			"共享验证收据版本、类型或时间戳不合法",
+		);
+		assert(
+			doesSharedReceiptArgvMatchSuiteScope(receipt.argv, receipt.suiteScope) &&
+				receipt.commandIdentityKey ===
+					serializeCanonicalSharedReceiptJson(receipt.argv.map((s) => s.trim()).filter(Boolean)),
+			"共享验证收据命令 argv 与声明的 suiteScope 不匹配",
+		);
+		const receiptGitCommonDir = await realpath(receipt.gitCommonDirectory).catch(() =>
+			resolve(receipt.gitCommonDirectory || "/"),
+		);
+		const currentGitCommonDir = await realpath(gitCommonDirectory).catch(() => resolve(gitCommonDirectory));
+		assert(receiptGitCommonDir === currentGitCommonDir, "共享验证收据不属于当前仓库");
+
+		const env = receipt.environment;
+		assert(env && typeof env === "object", "共享验证收据缺少 environment 声明");
+		const expectedDependencyScope =
+			receipt.suiteScope === "web:test" || receipt.suiteScope === "web:typecheck"
+				? "web"
+				: receipt.suiteScope === "desktop:test" || receipt.suiteScope === "desktop:typecheck"
+					? "desktop"
+					: "root";
+		assert(
+			SHA256_PATTERN.test(env.environmentKeySha256 || "") &&
+				env.dependencyScope === expectedDependencyScope &&
+				env.environmentKeySha256 === computeExpectedSharedReceiptEnvironmentKeySha256(env, expectedDependencyScope),
+			"共享验证收据 environmentKeySha256 缺失、作用域不匹配或自校验失败",
+		);
+		assert(
+			receipt.subtreeFingerprint &&
+				typeof receipt.subtreeFingerprint === "object" &&
+				receipt.subtreeFingerprint.subtreeScope === receipt.subtreeScope &&
+				SHA256_PATTERN.test(receipt.subtreeFingerprint.targetFingerprintSha256 || ""),
+			"共享验证收据 subtreeFingerprint 结构不合法",
+		);
+
+		const isWebSuite = expectedDependencyScope === "web";
+		const isDesktopSuite = expectedDependencyScope === "desktop";
+		const environmentCompatible =
+			env.osPlatform === currentEnvironment.platform &&
+			env.cpuArch === currentEnvironment.architecture &&
+			typeof env.nodeVersion === "string" &&
+			env.nodeVersion.replace(/^v/u, "") === currentEnvironment.nodeVersion &&
+			env.nodeModulesAbi === currentEnvironment.nodeModulesAbi &&
+			(env.rootLockfileSha256 ?? null) === (currentEnvironment.lockfiles["."] ?? null) &&
+			(env.installedRootDependencyMetadataSha256 ?? null) ===
+				(currentEnvironment.installedDependencyMetadata["."] ?? null) &&
+			(!isWebSuite ||
+				((env.webLockfileSha256 ?? null) === (currentEnvironment.lockfiles["web-ui"] ?? null) &&
+					(env.installedWebDependencyMetadataSha256 ?? null) ===
+						(currentEnvironment.installedDependencyMetadata["web-ui"] ?? null))) &&
+			(!isDesktopSuite ||
+				((env.desktopLockfileSha256 ?? null) === (currentEnvironment.lockfiles["packages/desktop"] ?? null) &&
+					(env.installedDesktopDependencyMetadataSha256 ?? null) ===
+						(currentEnvironment.installedDependencyMetadata["packages/desktop"] ?? null)));
+
+		if (receipt.subtreeScope === "full-tree") {
+			const expectedFullTreeTargetFp = sha256(
+				serializeCanonicalSharedReceiptJson({
+					subtreeScope: "full-tree",
+					treeOid,
+					contentManifestSha256,
+				}),
+			);
+			if (receipt.treeOid !== treeOid || receipt.contentManifestSha256 !== contentManifestSha256) return;
+			assert(
+				receipt.subtreeFingerprint.treeOid === treeOid &&
+					receipt.subtreeFingerprint.contentManifestSha256 === contentManifestSha256 &&
+					receipt.subtreeFingerprint.targetFingerprintSha256 === expectedFullTreeTargetFp,
+				"共享验证收据 full-tree targetFingerprintSha256 自校验失败",
+			);
+		} else if (receipt.subtreeScope === "web-ui-subtree") {
+			assert(receipt.suiteScope === "web:test", "web-ui-subtree 收据仅允许复用 web:test");
+			const headCommit = runReadOnlyGitCommand(sourceCheckoutPath, ["rev-parse", "--verify", "HEAD^{commit}"]).trim();
+			const candidateSubtree = await computeCandidateWebUiSubtreeTargetFingerprint(sourceCheckoutPath, headCommit);
+			if (
+				receipt.subtreeFingerprint.subtreeTreeOid !== candidateSubtree.subtreeTreeOid ||
+				receipt.subtreeFingerprint.targetFingerprintSha256 !== candidateSubtree.targetFingerprintSha256
+			) {
+				return;
+			}
+		} else {
+			return;
+		}
+
+		let effectiveStatus =
+			receipt.status === "passed" && receipt.exitCode === 0
+				? "passed"
+				: receipt.status === "failed" || (Number.isInteger(receipt.exitCode) && receipt.exitCode !== 0)
+					? "failed"
+					: "unproven";
+
+		const receiptDir = dirname(resolvedReceiptPath);
+		const receiptSha256 = await computeEvidenceFileSha256Once(resolvedReceiptPath);
+		const proofFiles = [await verifyAndSnapshotEvidenceFile(resolvedReceiptPath, receiptSha256, receiptDir)];
+		if (effectiveStatus === "passed") {
+			assert(
+				isPathInsideDirectory(receiptDir, await realpath(receipt.stdoutPath)) &&
+					isPathInsideDirectory(receiptDir, await realpath(receipt.stderrPath)),
+				"共享验证收据日志路径越出收据目录",
+			);
+			proofFiles.push(
+				await verifyAndSnapshotEvidenceFile(receipt.stdoutPath, receipt.stdoutSha256, receiptDir),
+				await verifyAndSnapshotEvidenceFile(receipt.stderrPath, receipt.stderrSha256, receiptDir),
+			);
+		} else if (effectiveStatus === "failed") {
+			// 失败收据即使日志已被删仍必须透传 failed 结论，防止删除失败日志洗白前序旧 passed 报告
+			for (const [logPath, logSha] of [
+				[receipt.stdoutPath, receipt.stdoutSha256],
+				[receipt.stderrPath, receipt.stderrSha256],
+			]) {
+				try {
+					const resolvedLog = await realpath(logPath);
+					if (isPathInsideDirectory(receiptDir, resolvedLog)) {
+						proofFiles.push(await verifyAndSnapshotEvidenceFile(resolvedLog, logSha, receiptDir));
+					}
+				} catch {
+					// 缺日志不抹除失败结论
+				}
+			}
+		}
+		const commandKeys = [
+			...new Set([
+				...mapSharedValidationReceiptSuiteScopeToCommandKeys(receipt.suiteScope, sourceCheckoutPath),
+				...(stringArray(receipt.argv)
+					? [createSourceValidationCommandIdentityKey(receipt.argv, sourceCheckoutPath)]
+					: []),
+			]),
+		];
+		if (commandKeys.length === 0) return;
+
+		// 同仓库同桶防屏蔽检查（桶目录按 repoHash 隔离）：同桶内存在更新失败或损坏收据时 fail-closed 阻断旧 passed
+		let supersededByNewerFailureReason = null;
+		if (effectiveStatus === "passed") {
+			const isReceiptBucketDir = SHA256_PATTERN.test(basename(receiptDir));
+			const siblingEntries = await readdir(receiptDir, { withFileTypes: true }).catch(() => []);
+			let foundCorruptedSibling = false;
+			let foundAnyFailedSibling = false;
+			for (const sibling of siblingEntries) {
+				if ((!sibling.isFile() && !sibling.isSymbolicLink()) || !sibling.name.endsWith(".json")) continue;
+				const siblingPath = join(receiptDir, sibling.name);
+				if ((await realpath(siblingPath).catch(() => siblingPath)) === resolvedReceiptPath) continue;
+				let siblingReceipt;
+				try {
+					siblingReceipt = await readBoundedJsonEvidenceFile(siblingPath);
+				} catch {
+					if (isReceiptBucketDir) {
+						foundCorruptedSibling = true;
+						supersededByNewerFailureReason ??= `同验证桶存在无法解析的损坏收据：${sibling.name}`;
+					}
+					continue;
+				}
+				const isObj = siblingReceipt !== null && typeof siblingReceipt === "object" && !Array.isArray(siblingReceipt);
+				const siblingGitDir =
+					isObj && typeof siblingReceipt.gitCommonDirectory === "string" && siblingReceipt.gitCommonDirectory.length > 0
+						? await realpath(siblingReceipt.gitCommonDirectory).catch(() => resolve(siblingReceipt.gitCommonDirectory))
+						: null;
+				if (siblingGitDir && siblingGitDir !== currentGitCommonDir) continue;
+
+				const siblingFailed =
+					isObj &&
+					(siblingReceipt.status === "failed" ||
+						(Number.isInteger(siblingReceipt.exitCode) && siblingReceipt.exitCode !== 0));
+				const siblingValid =
+					isObj &&
+					siblingReceipt.kind === "cline-kanban-shared-validation-receipt" &&
+					siblingReceipt.schemaVersion === 1 &&
+					siblingGitDir === currentGitCommonDir &&
+					typeof siblingReceipt.startedAtIso === "string" &&
+					Number.isFinite(Date.parse(siblingReceipt.startedAtIso)) &&
+					typeof siblingReceipt.concludedAtIso === "string" &&
+					Number.isFinite(Date.parse(siblingReceipt.concludedAtIso)) &&
+					((siblingReceipt.status === "passed" && siblingReceipt.exitCode === 0) ||
+						(siblingReceipt.status === "failed" && Number.isInteger(siblingReceipt.exitCode) && siblingReceipt.exitCode !== 0)) &&
+					siblingReceipt.suiteScope === receipt.suiteScope &&
+					siblingReceipt.subtreeScope === receipt.subtreeScope &&
+					doesSharedReceiptArgvMatchSuiteScope(siblingReceipt.argv, siblingReceipt.suiteScope) &&
+					siblingReceipt.subtreeFingerprint?.targetFingerprintSha256 ===
+						receipt.subtreeFingerprint.targetFingerprintSha256 &&
+					siblingReceipt.environment?.dependencyScope === expectedDependencyScope &&
+					siblingReceipt.environment?.environmentKeySha256 === receipt.environment.environmentKeySha256 &&
+					siblingReceipt.environment?.environmentKeySha256 ===
+						computeExpectedSharedReceiptEnvironmentKeySha256(siblingReceipt.environment, expectedDependencyScope);
+
+				if (!siblingValid) {
+					if (isReceiptBucketDir || (isObj && siblingReceipt.suiteScope === receipt.suiteScope)) {
+						foundCorruptedSibling = true;
+						if (siblingFailed) foundAnyFailedSibling = true;
+						supersededByNewerFailureReason ??= `同验证桶存在损坏的共享收据：${sibling.name}`;
+					}
+					continue;
+				}
+				if (siblingFailed) {
+					foundAnyFailedSibling = true;
+					if (compareSharedReceiptRecency(siblingReceipt, receipt) >= 0) {
+						effectiveStatus = "failed";
+						supersededByNewerFailureReason = `同验证桶存在更新的失败收据：${sibling.name}`;
+						break;
+					}
+				}
+			}
+			if (effectiveStatus === "passed" && foundCorruptedSibling) {
+				effectiveStatus = foundAnyFailedSibling ? "failed" : "unproven";
+			}
+		}
+
+		sourceValidationCheckResults.push({
+			commandKeys,
+			argv: receipt.argv,
+			coverage: [receipt.suiteScope, receipt.subtreeScope],
+			taskId: null,
+			evidencePath: resolvedReceiptPath,
+			evidenceSha256: receiptSha256,
+			proofFiles,
+			environmentCompatible,
+			status: effectiveStatus,
+			sourceFormat: "cline-kanban-shared-validation-receipt",
+			startedAt: receipt.startedAtIso,
+			concludedAt: receipt.concludedAtIso,
+			...(supersededByNewerFailureReason ? { ineligibleReason: supersededByNewerFailureReason } : {}),
+		});
+	}
+
 	const consumedPaths = new Set();
 	for (const evidencePath of new Set(sourceValidationEvidenceFilePaths.map((path) => resolve(path)))) {
 		try {
@@ -1204,6 +1666,13 @@ async function readReferencedSourceValidationChecks(
 				if (consumedPaths.has(directory)) continue;
 				consumedPaths.add(directory);
 				await readNativeRvfValidation(directory);
+			} else if (filename.endsWith(".json")) {
+				const peek = await readBoundedJsonEvidenceFile(evidencePath);
+				if (peek?.kind === "cline-kanban-shared-validation-receipt") {
+					await readSharedValidationReceipt(evidencePath);
+				} else {
+					throw new Error("不支持的源码验证原件入口；等待本次候选补验");
+				}
 			} else {
 				throw new Error("不支持的源码验证原件入口；等待本次候选补验");
 			}
