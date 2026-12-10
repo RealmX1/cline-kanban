@@ -1,16 +1,15 @@
-import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
-import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
-import Database from "better-sqlite3";
+import { join, relative, resolve } from "node:path";
 import { z } from "zod";
 import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
+import { acquireSqliteKernelLock } from "./sqlite-kernel-lock";
+import { runReadOnlyGit, writeJsonAtomically } from "./validation-cache-io";
 
 export const INCREMENTAL_LEDGER_SCHEMA_VERSION = 1 as const;
 export const INCREMENTAL_LEDGER_STORE_DIR_ENV_VAR = "KANBAN_INCREMENTAL_FULL_SUITE_LEDGER_DIR";
-const activeInProcessLedgerLockDatabasePaths = new Set<string>();
 
 export const DEFAULT_FULL_PROJECT_INVALIDATION_GLOBS: readonly string[] = [
 	"package.json",
@@ -31,6 +30,12 @@ export const incrementalTestProjectSchema = z.enum([
 	"runtime-integration-serial",
 ]);
 export type IncrementalTestProject = z.infer<typeof incrementalTestProjectSchema>;
+
+const ALL_INCREMENTAL_PROJECTS: readonly IncrementalTestProject[] = [
+	"precommit-safe",
+	"runtime-integration-parallel",
+	"runtime-integration-serial",
+];
 
 export const incrementalTestFileRecordSchema = z.strictObject({
 	testFile: z.string().min(1),
@@ -108,30 +113,12 @@ function normalizeRepoRelativePath(rawPath: string): string {
 	return rawPath.replaceAll("\\", "/").replace(/^\.\//u, "");
 }
 
-function createCleanGitEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-	const sourceEnv = env ?? process.env;
-	const clean: NodeJS.ProcessEnv = {};
-	for (const [key, value] of Object.entries(sourceEnv)) {
-		if (!key.toUpperCase().startsWith("GIT_")) {
-			clean[key] = value;
-		}
-	}
-	clean.GIT_OPTIONAL_LOCKS = "0";
-	clean.GIT_CONFIG_NOSYSTEM = "1";
-	clean.GIT_TERMINAL_PROMPT = "0";
-	return clean;
-}
-
-function runReadOnlyGit(repositoryPath: string, args: readonly string[], env?: NodeJS.ProcessEnv): string {
-	return execFileSync(
-		"git",
-		["--no-optional-locks", "-c", "core.hooksPath=/dev/null", "-C", repositoryPath, ...args],
-		{
-			encoding: "utf8",
-			maxBuffer: 32 * 1024 * 1024,
-			env: createCleanGitEnv(env),
-		},
-	);
+function createEmptyProjectFilesMap(): Record<IncrementalTestProject, string[]> {
+	return {
+		"precommit-safe": [],
+		"runtime-integration-parallel": [],
+		"runtime-integration-serial": [],
+	};
 }
 
 export function resolveIncrementalLedgerFilePath(options: {
@@ -160,8 +147,9 @@ export function captureIncrementalCandidateSnapshot(
 ): IncrementalCandidateSnapshot {
 	const commitSha = runReadOnlyGit(repositoryPath, ["rev-parse", "--verify", "HEAD^{commit}"], env).trim();
 	const treeOid = runReadOnlyGit(repositoryPath, ["rev-parse", "--verify", "HEAD^{tree}"], env).trim();
-	const statusRaw = runReadOnlyGit(repositoryPath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], env);
-	const tokens = statusRaw.split("\0").filter(Boolean);
+	const tokens = runReadOnlyGit(repositoryPath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], env)
+		.split("\0")
+		.filter(Boolean);
 	const dirtyPaths = new Set<string>();
 	for (let index = 0; index < tokens.length; index++) {
 		const token = tokens[index];
@@ -186,35 +174,22 @@ export function captureIncrementalCandidateSnapshot(
 			continue;
 		}
 		const stat = lstatSync(absPath);
-		if (stat.isSymbolicLink()) {
-			dirtyFileHashesByPath[relPath] = `SYMLINK:${sha256Hex(readlinkSync(absPath))}`;
-		} else if (stat.isFile()) {
-			dirtyFileHashesByPath[relPath] = `FILE:${sha256Hex(readFileSync(absPath))}:${stat.mode & 0o111 ? "X" : "-"}`;
-		} else {
-			dirtyFileHashesByPath[relPath] = "OTHER";
-		}
+		dirtyFileHashesByPath[relPath] = stat.isSymbolicLink()
+			? `SYMLINK:${sha256Hex(readlinkSync(absPath))}`
+			: stat.isFile()
+				? `FILE:${sha256Hex(readFileSync(absPath))}:${stat.mode & 0o111 ? "X" : "-"}`
+				: "OTHER";
 	}
-
-	const isClean = Object.keys(dirtyFileHashesByPath).length === 0;
-	const worktreeFingerprintSha256 = sha256Hex(
-		JSON.stringify({
-			treeOid,
-			dirtyFileHashesByPath,
-		}),
-	);
 
 	return {
 		commitSha,
 		treeOid,
-		isClean,
+		isClean: Object.keys(dirtyFileHashesByPath).length === 0,
 		dirtyFileHashesByPath,
-		worktreeFingerprintSha256,
+		worktreeFingerprintSha256: sha256Hex(JSON.stringify({ treeOid, dirtyFileHashesByPath })),
 	};
 }
 
-/**
- * 计算两个候选快照之间实际变化的文件集合（覆盖提交间差异 + 工作区未提交改动增删改）。
- */
 export function computeChangedFilesBetweenIncrementalSnapshots(options: {
 	repositoryPath: string;
 	previousCommitSha: string | null;
@@ -223,7 +198,6 @@ export function computeChangedFilesBetweenIncrementalSnapshots(options: {
 	env?: NodeJS.ProcessEnv;
 }): string[] {
 	const changed = new Set<string>();
-
 	if (options.previousCommitSha && options.previousCommitSha !== options.currentSnapshot.commitSha) {
 		const committedDiff = runReadOnlyGit(
 			options.repositoryPath,
@@ -235,7 +209,6 @@ export function computeChangedFilesBetweenIncrementalSnapshots(options: {
 			if (trimmed) changed.add(trimmed);
 		}
 	}
-
 	const allDirtyKeys = new Set([
 		...Object.keys(options.previousDirtyFileHashesByPath),
 		...Object.keys(options.currentSnapshot.dirtyFileHashesByPath),
@@ -245,7 +218,6 @@ export function computeChangedFilesBetweenIncrementalSnapshots(options: {
 			changed.add(normalizeRepoRelativePath(key));
 		}
 	}
-
 	return [...changed].sort();
 }
 
@@ -265,11 +237,6 @@ export function planIncrementalFullSuiteResume(options: {
 	affectedIntegrationSelector: (changedFiles: readonly string[]) => readonly string[];
 	fullProjectInvalidationGlobs?: readonly string[];
 }): IncrementalFullSuiteResumePlan {
-	const projects: IncrementalTestProject[] = [
-		"precommit-safe",
-		"runtime-integration-parallel",
-		"runtime-integration-serial",
-	];
 	const normalizedByProject: Record<IncrementalTestProject, string[]> = {
 		"precommit-safe": [
 			...new Set(options.currentAllTestFilesByProject["precommit-safe"].map(normalizeRepoRelativePath)),
@@ -284,35 +251,22 @@ export function planIncrementalFullSuiteResume(options: {
 		].sort(),
 	};
 	const projectByLiveFile = new Map<string, IncrementalTestProject>();
-	for (const project of projects) {
-		for (const file of normalizedByProject[project]) {
-			projectByLiveFile.set(file, project);
-		}
+	for (const project of ALL_INCREMENTAL_PROJECTS) {
+		for (const file of normalizedByProject[project]) projectByLiveFile.set(file, project);
 	}
 	const totalLiveFiles = projectByLiveFile.size;
 
 	const buildFullPlan = (
 		mode: "full-initial" | "full-invalidated-by-config",
 		invalidationReason: string | null,
-		preserveFailedPriorityFromPreviousLedger = false,
+		preserveFailedPriority = false,
 	): IncrementalFullSuiteResumePlan => {
-		const priorityFailedFilesByProject: Record<IncrementalTestProject, string[]> = {
-			"precommit-safe": [],
-			"runtime-integration-parallel": [],
-			"runtime-integration-serial": [],
-		};
-		const remainingFilesToRunByProject: Record<IncrementalTestProject, string[]> = {
-			"precommit-safe": [],
-			"runtime-integration-parallel": [],
-			"runtime-integration-serial": [],
-		};
-		for (const project of projects) {
+		const priorityFailedFilesByProject = createEmptyProjectFilesMap();
+		const remainingFilesToRunByProject = createEmptyProjectFilesMap();
+		for (const project of ALL_INCREMENTAL_PROJECTS) {
 			for (const file of normalizedByProject[project]) {
-				const prevRecord = preserveFailedPriorityFromPreviousLedger
-					? options.previousLedger?.fileRecordsByPath[file]
-					: undefined;
-				// 即使测试文件因修改 serial 清单在 parallel <-> serial 间迁移，只要上轮曾失败仍保持快败优先级
-				if (prevRecord && prevRecord.status === "failed") {
+				const prevRecord = preserveFailedPriority ? options.previousLedger?.fileRecordsByPath[file] : undefined;
+				if (prevRecord?.status === "failed") {
 					priorityFailedFilesByProject[project].push(file);
 				} else {
 					remainingFilesToRunByProject[project].push(file);
@@ -361,8 +315,6 @@ export function planIncrementalFullSuiteResume(options: {
 		invalidationGlobs.some((glob) => globMatchesRelativePath(glob, file)),
 	);
 	if (globalInvalidationHits.length > 0) {
-		// 命中全局配置失活时仍重跑全部文件（0 结转，coverageMode=direct-full-tree），
-		// 但把上轮同工作树已失败文件放进 priorityFailedFilesByProject，确保快败早于全量 web:test！
 		return buildFullPlan(
 			"full-invalidated-by-config",
 			`改动命中全局测试配置/基建（${globalInvalidationHits.slice(0, 3).join(", ")}），保守重置全量`,
@@ -372,33 +324,24 @@ export function planIncrementalFullSuiteResume(options: {
 
 	const priorityFailedSet = new Set<string>();
 	const invalidatedOrPendingSet = new Set<string>();
-
 	for (const [liveFile, currentProject] of projectByLiveFile.entries()) {
 		const record = options.previousLedger.fileRecordsByPath[liveFile];
-		if (!record || record.project !== currentProject) {
-			invalidatedOrPendingSet.add(liveFile);
-		} else if (record.status === "failed") {
-			priorityFailedSet.add(liveFile);
-		}
+		if (!record || record.project !== currentProject) invalidatedOrPendingSet.add(liveFile);
+		else if (record.status === "failed") priorityFailedSet.add(liveFile);
 	}
 
-	// 1. 直接改动的测试文件必须重跑
 	const nonTestDiffFiles: string[] = [];
 	for (const changedFile of diffFiles) {
 		if (isStandaloneTestFile(changedFile)) {
-			if (projectByLiveFile.has(changedFile)) {
-				invalidatedOrPendingSet.add(changedFile);
-			}
+			if (projectByLiveFile.has(changedFile)) invalidatedOrPendingSet.add(changedFile);
 		} else {
 			nonTestDiffFiles.push(changedFile);
 		}
 	}
 
-	// 2. 源码或共享测试 helper 改动：逐文件通过运行时反向依赖图 + 领域集成映射精确失活（未知影响面 fail-closed）
 	if (nonTestDiffFiles.length > 0) {
-		let shouldConservativelyInvalidateAllPrecommit = false;
-		let shouldConservativelyInvalidateAllIntegration = false;
-
+		let invalidateAllPrecommit = false;
+		let invalidateAllIntegration = false;
 		for (const seed of nonTestDiffFiles) {
 			const visited = new Set<string>([seed]);
 			const queue: string[] = [seed];
@@ -414,92 +357,62 @@ export function planIncrementalFullSuiteResume(options: {
 				}
 			}
 
-			let matchedAnyTestFromGraphForSeed = false;
-			let matchedIntegrationFromGraphForSeed = false;
-			for (const reachedFile of visited) {
-				if (projectByLiveFile.has(reachedFile)) {
-					invalidatedOrPendingSet.add(reachedFile);
-					matchedAnyTestFromGraphForSeed = true;
-					if (projectByLiveFile.get(reachedFile) !== "precommit-safe") {
-						matchedIntegrationFromGraphForSeed = true;
-					}
-				}
+			let matchedAnyFromGraph = false;
+			let matchedIntegrationFromGraph = false;
+			for (const reached of visited) {
+				if (!projectByLiveFile.has(reached)) continue;
+				invalidatedOrPendingSet.add(reached);
+				matchedAnyFromGraph = true;
+				if (projectByLiveFile.get(reached) !== "precommit-safe") matchedIntegrationFromGraph = true;
 			}
 
-			const mappedIntegrationForSeed = options
+			const mappedIntegration = options
 				.affectedIntegrationSelector([seed])
 				.map(normalizeRepoRelativePath)
 				.filter((file) => projectByLiveFile.has(file));
-			for (const integrationFile of mappedIntegrationForSeed) {
-				invalidatedOrPendingSet.add(integrationFile);
-			}
+			for (const file of mappedIntegration) invalidatedOrPendingSet.add(file);
 
-			const isSensitiveCoreOrHelperSeed =
+			const isSensitiveCoreSeed =
 				seed.startsWith("src/core/") ||
 				seed.startsWith("src/state/") ||
 				seed.startsWith("src/server/") ||
 				seed.startsWith("src/trpc/") ||
 				seed.startsWith("test/utilities/");
-			const hasIntegrationHitForSeed = mappedIntegrationForSeed.length > 0 || matchedIntegrationFromGraphForSeed;
-
-			if (isSensitiveCoreOrHelperSeed && !hasIntegrationHitForSeed) {
-				shouldConservativelyInvalidateAllIntegration = true;
+			if (isSensitiveCoreSeed && mappedIntegration.length === 0 && !matchedIntegrationFromGraph) {
+				invalidateAllIntegration = true;
 			}
-			// 仅纯 Markdown 文档豁免保守回退；.codex/**/*.mjs、scripts/** 等未知影响面文件若无图/映射命中，对全部测试集 fail-closed 失活
 			const isMarkdownDocOnly = seed.endsWith(".md") && !seed.startsWith("src/") && !seed.startsWith("test/");
-			if (!isMarkdownDocOnly && !matchedAnyTestFromGraphForSeed && mappedIntegrationForSeed.length === 0) {
-				shouldConservativelyInvalidateAllPrecommit = true;
-				shouldConservativelyInvalidateAllIntegration = true;
+			if (!isMarkdownDocOnly && !matchedAnyFromGraph && mappedIntegration.length === 0) {
+				invalidateAllPrecommit = true;
+				invalidateAllIntegration = true;
 			}
 		}
 
-		if (shouldConservativelyInvalidateAllIntegration) {
-			for (const file of normalizedByProject["runtime-integration-parallel"]) {
-				invalidatedOrPendingSet.add(file);
-			}
-			for (const file of normalizedByProject["runtime-integration-serial"]) {
-				invalidatedOrPendingSet.add(file);
-			}
+		if (invalidateAllIntegration) {
+			for (const file of normalizedByProject["runtime-integration-parallel"]) invalidatedOrPendingSet.add(file);
+			for (const file of normalizedByProject["runtime-integration-serial"]) invalidatedOrPendingSet.add(file);
 		}
-		if (shouldConservativelyInvalidateAllPrecommit) {
-			for (const file of normalizedByProject["precommit-safe"]) {
-				invalidatedOrPendingSet.add(file);
-			}
+		if (invalidateAllPrecommit) {
+			for (const file of normalizedByProject["precommit-safe"]) invalidatedOrPendingSet.add(file);
 		}
 	}
 
-	const priorityFailedFilesByProject: Record<IncrementalTestProject, string[]> = {
-		"precommit-safe": [],
-		"runtime-integration-parallel": [],
-		"runtime-integration-serial": [],
-	};
-	const remainingFilesToRunByProject: Record<IncrementalTestProject, string[]> = {
-		"precommit-safe": [],
-		"runtime-integration-parallel": [],
-		"runtime-integration-serial": [],
-	};
+	const priorityFailedFilesByProject = createEmptyProjectFilesMap();
+	const remainingFilesToRunByProject = createEmptyProjectFilesMap();
 	const carriedOverPassedFiles: string[] = [];
 
-	for (const project of projects) {
+	for (const project of ALL_INCREMENTAL_PROJECTS) {
 		for (const liveFile of normalizedByProject[project]) {
-			if (priorityFailedSet.has(liveFile)) {
-				priorityFailedFilesByProject[project].push(liveFile);
-			} else if (invalidatedOrPendingSet.has(liveFile)) {
-				remainingFilesToRunByProject[project].push(liveFile);
-			} else {
-				carriedOverPassedFiles.push(liveFile);
-			}
+			if (priorityFailedSet.has(liveFile)) priorityFailedFilesByProject[project].push(liveFile);
+			else if (invalidatedOrPendingSet.has(liveFile)) remainingFilesToRunByProject[project].push(liveFile);
+			else carriedOverPassedFiles.push(liveFile);
 		}
 	}
 
-	const totalFilesToExecute =
-		priorityFailedFilesByProject["precommit-safe"].length +
-		priorityFailedFilesByProject["runtime-integration-parallel"].length +
-		priorityFailedFilesByProject["runtime-integration-serial"].length +
-		remainingFilesToRunByProject["precommit-safe"].length +
-		remainingFilesToRunByProject["runtime-integration-parallel"].length +
-		remainingFilesToRunByProject["runtime-integration-serial"].length;
-
+	const totalFilesToExecute = ALL_INCREMENTAL_PROJECTS.reduce(
+		(sum, p) => sum + priorityFailedFilesByProject[p].length + remainingFilesToRunByProject[p].length,
+		0,
+	);
 	const coverageMode: "direct-full-tree" | "incremental-composite" =
 		carriedOverPassedFiles.length === 0 ? "direct-full-tree" : "incremental-composite";
 
@@ -515,7 +428,6 @@ export function planIncrementalFullSuiteResume(options: {
 			totalLiveFiles,
 		};
 	}
-
 	return {
 		mode: "incremental-resume",
 		invalidationReason:
@@ -536,39 +448,28 @@ export function parseVitestJsonTestFileResults(
 	repositoryPath: string,
 ): ParsedVitestTestFileResult[] {
 	const parsed = JSON.parse(vitestJsonText) as {
-		testResults?: Array<{
-			name?: string;
-			status?: string;
-			startTime?: number;
-			endTime?: number;
-		}>;
+		testResults?: Array<{ name?: string; status?: string; startTime?: number; endTime?: number }>;
 	};
 	if (!Array.isArray(parsed.testResults)) {
 		throw new Error("Vitest JSON 报告缺少 testResults 数组");
 	}
-	const results: ParsedVitestTestFileResult[] = [];
 	const resolvedRepo = existsSync(repositoryPath) ? realpathSync(repositoryPath) : resolve(repositoryPath);
 	const rawResolvedRepo = resolve(repositoryPath);
+	const results: ParsedVitestTestFileResult[] = [];
 	for (const entry of parsed.testResults) {
 		if (typeof entry.name !== "string" || !entry.name) continue;
 		const canonicalEntryPath = existsSync(entry.name) ? realpathSync(entry.name) : resolve(entry.name);
-		let relPath: string;
-		if (canonicalEntryPath.startsWith(`${resolvedRepo}/`) || canonicalEntryPath === resolvedRepo) {
-			relPath = normalizeRepoRelativePath(relative(resolvedRepo, canonicalEntryPath));
-		} else if (entry.name.startsWith(`${rawResolvedRepo}/`) || entry.name === rawResolvedRepo) {
-			relPath = normalizeRepoRelativePath(relative(rawResolvedRepo, entry.name));
-		} else {
-			relPath = normalizeRepoRelativePath(entry.name);
-		}
+		const relPath =
+			canonicalEntryPath.startsWith(`${resolvedRepo}/`) || canonicalEntryPath === resolvedRepo
+				? normalizeRepoRelativePath(relative(resolvedRepo, canonicalEntryPath))
+				: entry.name.startsWith(`${rawResolvedRepo}/`) || entry.name === rawResolvedRepo
+					? normalizeRepoRelativePath(relative(rawResolvedRepo, entry.name))
+					: normalizeRepoRelativePath(entry.name);
 		const durationMs =
 			typeof entry.startTime === "number" && typeof entry.endTime === "number" && entry.endTime >= entry.startTime
 				? entry.endTime - entry.startTime
 				: 0;
-		results.push({
-			testFile: relPath,
-			status: entry.status === "passed" ? "passed" : "failed",
-			durationMs,
-		});
+		results.push({ testFile: relPath, status: entry.status === "passed" ? "passed" : "failed", durationMs });
 	}
 	return results;
 }
@@ -576,8 +477,7 @@ export function parseVitestJsonTestFileResults(
 export async function readIncrementalFullSuiteLedger(ledgerPath: string): Promise<IncrementalFullSuiteLedger | null> {
 	if (!existsSync(ledgerPath)) return null;
 	try {
-		const raw = await readFile(ledgerPath, "utf8");
-		const parsed = incrementalFullSuiteLedgerSchema.safeParse(JSON.parse(raw));
+		const parsed = incrementalFullSuiteLedgerSchema.safeParse(JSON.parse(await readFile(ledgerPath, "utf8")));
 		return parsed.success ? parsed.data : null;
 	} catch {
 		return null;
@@ -588,98 +488,21 @@ export async function writeIncrementalFullSuiteLedger(
 	ledgerPath: string,
 	ledger: IncrementalFullSuiteLedger,
 ): Promise<void> {
-	const validated = incrementalFullSuiteLedgerSchema.parse(ledger);
-	await mkdir(dirname(ledgerPath), { recursive: true });
-	const tempPath = `${ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
-	const handle = await open(tempPath, "wx", 0o600);
-	try {
-		await handle.writeFile(`${JSON.stringify(validated, null, 2)}\n`);
-		await handle.sync();
-	} finally {
-		await handle.close();
-	}
-	await rename(tempPath, ledgerPath);
-	await chmod(ledgerPath, 0o600);
+	await writeJsonAtomically(ledgerPath, incrementalFullSuiteLedgerSchema.parse(ledger));
 }
 
 export async function resetIncrementalFullSuiteLedger(ledgerPath: string): Promise<void> {
 	await rm(ledgerPath, { force: true });
 }
 
-function isLedgerSqliteContentionError(error: unknown): boolean {
-	if (!error || typeof error !== "object") return false;
-	const code = (error as { code?: unknown }).code;
-	return (
-		typeof code === "string" &&
-		(code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || code.startsWith("SQLITE_BUSY_"))
-	);
-}
-
-/**
- * 基于操作系统内核文件锁（SQLite BEGIN IMMEDIATE）串行化同一断点账本的 reset、读取、规划与每次落盘，
- * 防止两个并发增量全量进程互相覆盖断点进度或抹除失败记录。
- */
 export async function acquireIncrementalFullSuiteLedgerLock(
 	ledgerPath: string,
 ): Promise<{ acquired: true; release: () => Promise<void> } | { acquired: false; lockDatabasePath: string }> {
-	const canonicalLedgerPath = resolve(ledgerPath);
-	const lockDatabasePath = `${canonicalLedgerPath}.lock.sqlite`;
-	await mkdir(dirname(lockDatabasePath), { recursive: true });
-
-	if (activeInProcessLedgerLockDatabasePaths.has(lockDatabasePath)) {
-		return { acquired: false, lockDatabasePath };
-	}
-
-	activeInProcessLedgerLockDatabasePaths.add(lockDatabasePath);
-	let database: Database.Database | null = null;
-	try {
-		database = new Database(lockDatabasePath, { timeout: 0 });
-		database.pragma("busy_timeout = 0");
-		database.exec("BEGIN IMMEDIATE");
-	} catch (error) {
-		if (database) {
-			try {
-				if (database.inTransaction) database.exec("ROLLBACK");
-			} catch {
-				// 忽略未开事务回滚错误
-			}
-			try {
-				database.close();
-			} catch {
-				// 忽略关闭错误
-			}
-		}
-		activeInProcessLedgerLockDatabasePaths.delete(lockDatabasePath);
-		if (isLedgerSqliteContentionError(error)) {
-			return { acquired: false, lockDatabasePath };
-		}
-		throw error;
-	}
-
-	let released = false;
-	return {
-		acquired: true,
-		release: async () => {
-			if (released) return;
-			released = true;
-			try {
-				if (database?.inTransaction) database.exec("ROLLBACK");
-			} catch {
-				// 忽略回滚错误
-			}
-			try {
-				database?.close();
-			} finally {
-				activeInProcessLedgerLockDatabasePaths.delete(lockDatabasePath);
-			}
-		},
-	};
+	return acquireSqliteKernelLock(`${resolve(ledgerPath)}.lock.sqlite`);
 }
 
 /**
- * 在推进候选基准并运行任何测试批次之前，清除本轮已失活的 passed 记录与已删除文件记录，
- * 确保快败早退后绝不会在下一轮把失活 passed 洗白结转；同时保留存活文件的既有 failed 标记，
- * 使跨 project 的失败文件在静态检查失败或前序批次快败后仍保持优先复测顺序。
+ * 清除本轮已失活的 passed 记录与已删除文件记录，保留存活文件的既有 failed 标记以维持快败优先级。
  */
 export function evictInvalidatedFilesBeforeIncrementalRound(options: {
 	ledger: IncrementalFullSuiteLedger;
@@ -689,33 +512,21 @@ export function evictInvalidatedFilesBeforeIncrementalRound(options: {
 	observedAtIso: string;
 }): IncrementalFullSuiteLedger {
 	const liveSet = new Set(options.allLiveTestFiles.map(normalizeRepoRelativePath));
-	const nextRecords: Record<string, IncrementalTestFileRecord> = {};
 	const pendingSet = new Set<string>();
-	const projects: IncrementalTestProject[] = [
-		"precommit-safe",
-		"runtime-integration-parallel",
-		"runtime-integration-serial",
-	];
-	for (const project of projects) {
-		for (const file of options.plan.priorityFailedFilesByProject[project]) {
+	for (const project of ALL_INCREMENTAL_PROJECTS) {
+		for (const file of options.plan.priorityFailedFilesByProject[project])
 			pendingSet.add(normalizeRepoRelativePath(file));
-		}
-		for (const file of options.plan.remainingFilesToRunByProject[project]) {
+		for (const file of options.plan.remainingFilesToRunByProject[project])
 			pendingSet.add(normalizeRepoRelativePath(file));
-		}
 	}
 
+	const nextRecords: Record<string, IncrementalTestFileRecord> = {};
 	for (const [filePath, record] of Object.entries(options.ledger.fileRecordsByPath)) {
 		const normalized = normalizeRepoRelativePath(filePath);
-		if (!liveSet.has(normalized)) {
-			continue;
-		}
-		if (pendingSet.has(normalized) && record.status === "passed") {
-			continue;
-		}
+		if (!liveSet.has(normalized)) continue;
+		if (pendingSet.has(normalized) && record.status === "passed") continue;
 		nextRecords[normalized] = record;
 	}
-
 	return {
 		...options.ledger,
 		updatedAtIso: options.observedAtIso,
@@ -728,11 +539,7 @@ export function evictInvalidatedFilesBeforeIncrementalRound(options: {
 }
 
 /**
- * 将单批 Vitest 运行结果以严格 fail-closed 语义写入账本：
- * - 区分「JSON 中明确标为 failed 的文件」「JSON 缺失的预期文件」与「批次级异常（canary/crash/非零无明示失败）」；
- * - 若 batchInvalidated=true，或进程非零退出且（存在 JSON 缺项 或 没有任何明确的测试文件失败），
- *   说明无法确认批次级验证有效（worker 崩溃、canary 失败或运行截断），整批所有预期文件一律标为 failed，绝不结转部分通过；
- * - 仅在所有预期文件均有完整 JSON 报告且无批次级失效时，才保留本批明确 passed 的文件记录。
+ * 严格 fail-closed 写回单批 Vitest 结果：batchInvalidated=true 或非零退出且存在缺项/无明确失败文件时整批标红。
  */
 export function applyIncrementalBatchOutcomeToLedger(options: {
 	ledger: IncrementalFullSuiteLedger;
@@ -751,13 +558,9 @@ export function applyIncrementalBatchOutcomeToLedger(options: {
 	let missingCount = 0;
 
 	for (const rawFile of options.expectedFiles) {
-		const file = normalizeRepoRelativePath(rawFile);
-		const item = byFile.get(file);
-		if (!item) {
-			missingCount += 1;
-		} else if (item.status === "failed") {
-			explicitlyFailedCount += 1;
-		}
+		const item = byFile.get(normalizeRepoRelativePath(rawFile));
+		if (!item) missingCount += 1;
+		else if (item.status === "failed") explicitlyFailedCount += 1;
 	}
 
 	const invalidateEntireBatch =
@@ -768,9 +571,7 @@ export function applyIncrementalBatchOutcomeToLedger(options: {
 		const file = normalizeRepoRelativePath(rawFile);
 		const item = byFile.get(file);
 		const fileFailed = invalidateEntireBatch || !item || item.status === "failed";
-		if (fileFailed) {
-			failedFiles.add(file);
-		}
+		if (fileFailed) failedFiles.add(file);
 		nextRecords[file] = {
 			testFile: file,
 			project: options.project,
@@ -784,11 +585,7 @@ export function applyIncrementalBatchOutcomeToLedger(options: {
 	}
 
 	return {
-		ledger: {
-			...options.ledger,
-			updatedAtIso: options.observedAtIso,
-			fileRecordsByPath: nextRecords,
-		},
+		ledger: { ...options.ledger, updatedAtIso: options.observedAtIso, fileRecordsByPath: nextRecords },
 		failedFiles: [...failedFiles].sort(),
 	};
 }

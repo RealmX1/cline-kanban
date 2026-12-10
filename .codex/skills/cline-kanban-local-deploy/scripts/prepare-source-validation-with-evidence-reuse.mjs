@@ -636,6 +636,17 @@ function serializeCanonicalSharedReceiptJson(value) {
 	return JSON.stringify(value);
 }
 
+const SHARED_RECEIPT_WEB_UI_TREE_DIRS = ["src/core", "test/output-mode"];
+
+const SHARED_RECEIPT_WEB_UI_SOURCE_FILES = [
+	"src/agent-conversation/agent-conversation-timeline-grouping.ts",
+	"src/agent-conversation/agent-conversation-tool-call-display.ts",
+	"src/conversation-tree/conversation-turn-projection.ts",
+	"src/config/shortcut-utils.ts",
+	"src/workspace/task-worktree-path.ts",
+	"src/codex-conversation-storage/codex-native-configuration-override-toml-value.ts",
+];
+
 const SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES = [
 	"package.json",
 	"package-lock.json",
@@ -643,859 +654,25 @@ const SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES = [
 	"biome.json",
 	"scripts/run-resource-gated-command.ts",
 	"test/utilities/host-test-resource-concurrency-gate.ts",
-	"test/output-mode/test-output-mode.ts",
-	"test/output-mode/vitest-compact-reporter.ts",
-	"web-ui/package.json",
-	"web-ui/package-lock.json",
-	"web-ui/tsconfig.json",
-	"web-ui/vite.config.ts",
-	"web-ui/vitest.config.ts",
-	"web-ui/vitest.setup.ts",
-	"web-ui/scripts/run-web-test.mjs",
+	"test/runtime-integration-serial-files.ts",
 ];
 
-const SHARED_RECEIPT_REGEX_PREFIX_KEYWORDS = new Set([
-	"return",
-	"case",
-	"throw",
-	"typeof",
-	"void",
-	"delete",
-	"in",
-	"of",
-	"instanceof",
-	"new",
-	"yield",
-	"await",
-	"else",
-	"do",
-]);
-const SHARED_RECEIPT_CONTROL_REGEX_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
-const SHARED_RECEIPT_CONTROL_BLOCK_PAREN_KEYWORDS = new Set(["if", "while", "for", "with", "switch", "catch"]);
-const SHARED_RECEIPT_DIRECT_BLOCK_KEYWORDS = new Set(["else", "try", "finally", "do", "catch", "static"]);
-const SHARED_RECEIPT_EXPRESSION_PREFIX_PUNCTUATORS = new Set([
-	"(",
-	"[",
-	",",
-	"=",
-	"!",
-	"?",
-	":",
-	"&",
-	"|",
-	"^",
-	"~",
-	"+",
-	"-",
-	"*",
-	"/",
-	"%",
-	"<",
-	">",
-	"=>",
-	";",
-	"{",
-	"${",
-	"...",
-]);
+const SHARED_RECEIPT_EXTERNAL_IMPORT_PATTERN =
+	/(?:from|import|require|resolve\s*\([^)]*,)\s*[(\s]*["'](\.\.(?:\/[^"'\s]+)+)["']/gu;
 
-function createSharedReceiptRegexDivisionContextTracker() {
-	let lastTokenKind = "start";
-	let lastTokenText = "";
-	let lastIdentPrecededByDot = false;
-	let lastAsyncWasStatementStart = false;
-	let lastClosedParenAllowsRegex = false;
-	let lastClosedParenStartsBlock = false;
-	let lastClosedBraceAllowsRegex = false;
-	let lastColonStartsBlock = false;
-	let pendingDeclBlock = false;
-	let pendingColonStartsBlock = false;
-	const parenStack = [];
-	const braceStack = [];
-	const templateSavedFrames = [];
-
-	const isCurrentPositionStatementStart = () =>
-		lastTokenKind === "start" ||
-		(lastTokenKind === "punct" &&
-			(lastTokenText === ";" ||
-				(lastTokenText === "{" && (braceStack[braceStack.length - 1]?.isStatementBlock ?? true)))) ||
-		(lastTokenKind === "close_brace" && lastClosedBraceAllowsRegex) ||
-		(lastTokenKind === "close_paren" && lastClosedParenAllowsRegex) ||
-		(lastTokenKind === "ident" &&
-			!lastIdentPrecededByDot &&
-			(lastTokenText === "export" ||
-				lastTokenText === "default" ||
-				(lastTokenText === "async" && lastAsyncWasStatementStart) ||
-				lastTokenText === "else" ||
-				lastTokenText === "do"));
-
-	return {
-		canStartRegex(sourceText, slashIndex) {
-			if (
-				slashIndex > 0 &&
-				sourceText[slashIndex - 1] === "<" &&
-				/^\/(?:>|[A-Za-z_$][A-Za-z0-9_$.:-]*>)/u.test(sourceText.slice(slashIndex))
-			) {
-				return false;
-			}
-			if (lastTokenKind === "start") return true;
-			if (lastTokenKind === "punct") return SHARED_RECEIPT_EXPRESSION_PREFIX_PUNCTUATORS.has(lastTokenText);
-			if (lastTokenKind === "ident") {
-				return !lastIdentPrecededByDot && SHARED_RECEIPT_REGEX_PREFIX_KEYWORDS.has(lastTokenText);
-			}
-			if (lastTokenKind === "close_paren") return lastClosedParenAllowsRegex;
-			if (lastTokenKind === "close_brace") return lastClosedBraceAllowsRegex;
-			return false;
-		},
-		onIdentifier(word) {
-			const precededByDot = lastTokenKind === "punct" && (lastTokenText === "." || lastTokenText === "?.");
-			if (!precededByDot) {
-				if (word === "async") {
-					lastAsyncWasStatementStart = isCurrentPositionStatementStart();
-				} else if (word === "function" || word === "class") {
-					pendingDeclBlock = isCurrentPositionStatementStart();
-					lastAsyncWasStatementStart = false;
-				} else {
-					lastAsyncWasStatementStart = false;
-					if (word === "case") {
-						pendingColonStartsBlock = true;
-					} else if (
-						word === "default" &&
-						!(lastTokenKind === "ident" && !lastIdentPrecededByDot && lastTokenText === "export")
-					) {
-						pendingColonStartsBlock = true;
-					}
-				}
-			} else {
-				lastAsyncWasStatementStart = false;
-			}
-			lastIdentPrecededByDot = precededByDot;
-			lastTokenKind = "ident";
-			lastTokenText = word;
-		},
-		onLiteral() {
-			lastIdentPrecededByDot = false;
-			lastAsyncWasStatementStart = false;
-			pendingDeclBlock = false;
-			lastTokenKind = "literal";
-			lastTokenText = "";
-		},
-		onPunctuator(punct) {
-			if (punct === ":") {
-				lastColonStartsBlock = pendingColonStartsBlock;
-				pendingColonStartsBlock = false;
-			} else if (punct === ";" || punct === "?") {
-				pendingColonStartsBlock = false;
-				lastColonStartsBlock = false;
-				pendingDeclBlock = false;
-			} else if (punct === "=" || punct === "=>") {
-				pendingDeclBlock = false;
-			}
-			lastIdentPrecededByDot = false;
-			lastAsyncWasStatementStart = false;
-			lastTokenKind = "punct";
-			lastTokenText = punct;
-		},
-		onOpenParen() {
-			const isControlRegex =
-				lastTokenKind === "ident" &&
-				!lastIdentPrecededByDot &&
-				SHARED_RECEIPT_CONTROL_REGEX_PAREN_KEYWORDS.has(lastTokenText);
-			const isControlBlock =
-				(lastTokenKind === "ident" &&
-					!lastIdentPrecededByDot &&
-					SHARED_RECEIPT_CONTROL_BLOCK_PAREN_KEYWORDS.has(lastTokenText)) ||
-				pendingDeclBlock;
-			pendingDeclBlock = false;
-			lastAsyncWasStatementStart = false;
-			parenStack.push({ allowsRegexAfterClose: isControlRegex, startsBlockAfterClose: isControlBlock });
-			lastIdentPrecededByDot = false;
-			lastTokenKind = "punct";
-			lastTokenText = "(";
-		},
-		onCloseParen() {
-			const top = parenStack.pop();
-			lastClosedParenAllowsRegex = top?.allowsRegexAfterClose ?? false;
-			lastClosedParenStartsBlock = top?.startsBlockAfterClose ?? false;
-			lastIdentPrecededByDot = false;
-			lastAsyncWasStatementStart = false;
-			lastTokenKind = "close_paren";
-			lastTokenText = ")";
-		},
-		onOpenBrace() {
-			let isStatementBlock = false;
-			if (pendingDeclBlock) {
-				isStatementBlock = true;
-				pendingDeclBlock = false;
-			} else if (lastTokenKind === "start") {
-				isStatementBlock = true;
-			} else if (lastTokenKind === "punct") {
-				if (lastTokenText === ";" || lastTokenText === "=>") {
-					isStatementBlock = true;
-				} else if (lastTokenText === ":") {
-					isStatementBlock = lastColonStartsBlock;
-				} else if (lastTokenText === "{") {
-					isStatementBlock = braceStack[braceStack.length - 1]?.isStatementBlock ?? true;
-				} else {
-					isStatementBlock = false;
-				}
-			} else if (lastTokenKind === "close_brace") {
-				isStatementBlock = lastClosedBraceAllowsRegex;
-			} else if (lastTokenKind === "close_paren") {
-				isStatementBlock = lastClosedParenStartsBlock;
-			} else if (lastTokenKind === "ident") {
-				isStatementBlock = !lastIdentPrecededByDot && SHARED_RECEIPT_DIRECT_BLOCK_KEYWORDS.has(lastTokenText);
-			}
-			pendingColonStartsBlock = false;
-			lastColonStartsBlock = false;
-			lastAsyncWasStatementStart = false;
-			braceStack.push({ isStatementBlock });
-			lastIdentPrecededByDot = false;
-			lastTokenKind = "punct";
-			lastTokenText = "{";
-		},
-		onCloseBrace() {
-			const top = braceStack.pop();
-			lastClosedBraceAllowsRegex = top?.isStatementBlock ?? false;
-			pendingDeclBlock = false;
-			pendingColonStartsBlock = false;
-			lastColonStartsBlock = false;
-			lastIdentPrecededByDot = false;
-			lastAsyncWasStatementStart = false;
-			lastTokenKind = "close_brace";
-			lastTokenText = "}";
-		},
-		onCloseBracket() {
-			lastIdentPrecededByDot = false;
-			lastAsyncWasStatementStart = false;
-			lastTokenKind = "close_bracket";
-			lastTokenText = "]";
-		},
-		onTemplateInterpolationOpen() {
-			templateSavedFrames.push({
-				parenLen: parenStack.length,
-				braceLen: braceStack.length,
-				pendingDeclBlock,
-				pendingColonStartsBlock,
-				lastAsyncWasStatementStart,
-			});
-			pendingDeclBlock = false;
-			pendingColonStartsBlock = false;
-			lastColonStartsBlock = false;
-			lastIdentPrecededByDot = false;
-			lastAsyncWasStatementStart = false;
-			lastTokenKind = "punct";
-			lastTokenText = "${";
-		},
-		onTemplateInterpolationClose() {
-			const saved = templateSavedFrames.pop();
-			if (saved) {
-				parenStack.length = Math.min(parenStack.length, saved.parenLen);
-				braceStack.length = Math.min(braceStack.length, saved.braceLen);
-				pendingDeclBlock = saved.pendingDeclBlock;
-				pendingColonStartsBlock = saved.pendingColonStartsBlock;
-				lastAsyncWasStatementStart = saved.lastAsyncWasStatementStart;
-			}
-		},
-	};
-}
-
-function scanSharedReceiptRegexLiteralEndIndex(sourceText, slashIndex) {
-	const length = sourceText.length;
-	let cur = slashIndex + 1;
-	let inCharClass = false;
-	while (cur < length) {
-		const c = sourceText[cur];
-		if (c === "\n" || c === "\r") return -1;
-		if (c === "\\" && cur + 1 < length) {
-			cur += 2;
-			continue;
-		}
-		if (c === "[") {
-			inCharClass = true;
-			cur += 1;
-			continue;
-		}
-		if (c === "]" && inCharClass) {
-			inCharClass = false;
-			cur += 1;
-			continue;
-		}
-		if (c === "/" && !inCharClass) {
-			cur += 1;
-			while (cur < length && /[a-z]/iu.test(sourceText[cur] ?? "")) cur += 1;
-			return cur;
-		}
-		cur += 1;
-	}
-	return -1;
-}
-
-function stripSharedReceiptCommentsPreservingStrings(sourceText) {
-	let output = "";
-	let index = 0;
-	const length = sourceText.length;
-	const templateExprBraceDepthStack = [];
-	const tracker = createSharedReceiptRegexDivisionContextTracker();
-
-	const copyTemplateTextUntilInterpolationOrClose = () => {
-		while (index < length) {
-			const cur = sourceText[index];
-			if (cur === "\\" && index + 1 < length) {
-				output += cur + (sourceText[index + 1] ?? "");
-				index += 2;
-				continue;
-			}
-			if (cur === "$" && sourceText[index + 1] === "{") {
-				output += "${";
-				templateExprBraceDepthStack.push(0);
-				tracker.onTemplateInterpolationOpen();
-				index += 2;
-				return;
-			}
-			output += cur;
-			index += 1;
-			if (cur === "`") {
-				tracker.onLiteral();
-				return;
-			}
-		}
-	};
-
-	while (index < length) {
-		const ch = sourceText[index];
-		const next = sourceText[index + 1];
-		if (ch === '"' || ch === "'") {
-			const quote = ch;
-			output += ch;
-			index += 1;
-			while (index < length) {
-				const cur = sourceText[index];
-				output += cur;
-				index += 1;
-				if (cur === "\\" && index < length) {
-					output += sourceText[index];
-					index += 1;
-					continue;
-				}
-				if (cur === quote) break;
-			}
-			tracker.onLiteral();
-			continue;
-		}
-		if (ch === "`") {
-			output += "`";
-			index += 1;
-			copyTemplateTextUntilInterpolationOrClose();
-			continue;
-		}
-		if (ch === "/" && next === "/") {
-			index += 2;
-			while (index < length && sourceText[index] !== "\n") index += 1;
-			continue;
-		}
-		if (ch === "/" && next === "*") {
-			output += " ";
-			index += 2;
-			while (index < length && !(sourceText[index] === "*" && sourceText[index + 1] === "/")) {
-				if (sourceText[index] === "\n") output += "\n";
-				index += 1;
-			}
-			index += 2;
-			continue;
-		}
-		if (ch === "/" && tracker.canStartRegex(sourceText, index)) {
-			const regexEnd = scanSharedReceiptRegexLiteralEndIndex(sourceText, index);
-			if (regexEnd > index) {
-				output += sourceText.slice(index, regexEnd);
-				index = regexEnd;
-				tracker.onLiteral();
-				continue;
-			}
-		}
-		if (/\s/u.test(ch ?? "")) {
-			output += ch;
-			index += 1;
-			continue;
-		}
-		if (isSharedReceiptIdentifierChar(ch)) {
-			const wordStart = index;
-			while (index < length && isSharedReceiptIdentifierChar(sourceText[index])) index += 1;
-			const word = sourceText.slice(wordStart, index);
-			output += word;
-			tracker.onIdentifier(word);
-			continue;
-		}
-		if (ch === "{") {
-			if (templateExprBraceDepthStack.length > 0) {
-				const topIdx = templateExprBraceDepthStack.length - 1;
-				templateExprBraceDepthStack[topIdx] = (templateExprBraceDepthStack[topIdx] ?? 0) + 1;
-			}
-			tracker.onOpenBrace();
-			output += "{";
-			index += 1;
-			continue;
-		}
-		if (ch === "}") {
-			if (templateExprBraceDepthStack.length > 0) {
-				const topIdx = templateExprBraceDepthStack.length - 1;
-				const currentDepth = templateExprBraceDepthStack[topIdx] ?? 0;
-				if (currentDepth === 0) {
-					templateExprBraceDepthStack.pop();
-					tracker.onTemplateInterpolationClose();
-					output += "}";
-					index += 1;
-					copyTemplateTextUntilInterpolationOrClose();
-					continue;
-				}
-				templateExprBraceDepthStack[topIdx] = currentDepth - 1;
-			}
-			tracker.onCloseBrace();
-			output += "}";
-			index += 1;
-			continue;
-		}
-		if (ch === "(") {
-			tracker.onOpenParen();
-			output += "(";
-			index += 1;
-			continue;
-		}
-		if (ch === ")") {
-			tracker.onCloseParen();
-			output += ")";
-			index += 1;
-			continue;
-		}
-		if (ch === "]") {
-			tracker.onCloseBracket();
-			output += "]";
-			index += 1;
-			continue;
-		}
-		if (ch === "." && next === "." && sourceText[index + 2] === ".") {
-			tracker.onPunctuator("...");
-			output += "...";
-			index += 3;
-			continue;
-		}
-		if (
-			(ch === "=" && next === ">") ||
-			(ch === "+" && next === "+") ||
-			(ch === "-" && next === "-") ||
-			(ch === "?" && next === ".")
-		) {
-			const two = `${ch}${next}`;
-			tracker.onPunctuator(two);
-			output += two;
-			index += 2;
-			continue;
-		}
-		tracker.onPunctuator(ch ?? "");
-		output += ch;
-		index += 1;
-	}
-	return output;
-}
-
-function isNamedBindingsAllTypeOnlyForSharedReceipt(bindingsBody) {
-	const parts = bindingsBody
-		.split(",")
-		.map((item) => item.trim())
-		.filter(Boolean);
-	return parts.length > 0 && parts.every((item) => /^type\s+/u.test(item));
-}
-
-function isSharedReceiptIdentifierChar(ch) {
-	return ch !== undefined && /[A-Za-z0-9_$]/u.test(ch);
-}
-
-function scanSharedReceiptDynamicImportCalls(strippedSource) {
-	const specifiers = new Set();
-	let hasUnresolvableDynamicImport = false;
-	const length = strippedSource.length;
-	let index = 0;
-
-	const skipWhitespace = (pos) => {
-		let cur = pos;
-		while (cur < length && /\s/u.test(strippedSource[cur] ?? "")) cur += 1;
-		return cur;
-	};
-
-	const readPreviousWord = (pos) => {
-		let cur = pos - 1;
-		while (cur >= 0 && /\s/u.test(strippedSource[cur] ?? "")) cur -= 1;
-		if (cur >= 0 && strippedSource[cur] === ".") return { word: "", precededByDot: true };
-		const end = cur + 1;
-		while (cur >= 0 && isSharedReceiptIdentifierChar(strippedSource[cur])) cur -= 1;
-		return { word: strippedSource.slice(cur + 1, end), precededByDot: false };
-	};
-
-	const templateExpressionBraceDepthStack = [];
-	const tracker = createSharedReceiptRegexDivisionContextTracker();
-	const advanceTemplateTextUntilInterpolationOrClose = () => {
-		while (index < length) {
-			const cur = strippedSource[index];
-			if (cur === "\\" && index + 1 < length) {
-				index += 2;
-				continue;
-			}
-			if (cur === "$" && strippedSource[index + 1] === "{") {
-				templateExpressionBraceDepthStack.push(0);
-				tracker.onTemplateInterpolationOpen();
-				index += 2;
-				return;
-			}
-			index += 1;
-			if (cur === "`") {
-				tracker.onLiteral();
-				return;
-			}
-		}
-	};
-
-	while (index < length) {
-		const ch = strippedSource[index];
-		const next = strippedSource[index + 1];
-		if (ch === '"' || ch === "'") {
-			const quote = ch;
-			index += 1;
-			while (index < length) {
-				const cur = strippedSource[index];
-				index += 1;
-				if (cur === "\\" && index < length) {
-					index += 1;
-					continue;
-				}
-				if (cur === quote) break;
-			}
-			tracker.onLiteral();
-			continue;
-		}
-		if (ch === "`") {
-			index += 1;
-			advanceTemplateTextUntilInterpolationOrClose();
-			continue;
-		}
-		if (ch === "/" && tracker.canStartRegex(strippedSource, index)) {
-			const regexEnd = scanSharedReceiptRegexLiteralEndIndex(strippedSource, index);
-			if (regexEnd > index) {
-				index = regexEnd;
-				tracker.onLiteral();
-				continue;
-			}
-		}
-		if (/\s/u.test(ch ?? "")) {
-			index += 1;
-			continue;
-		}
-		if (ch === "{") {
-			if (templateExpressionBraceDepthStack.length > 0) {
-				const topIdx = templateExpressionBraceDepthStack.length - 1;
-				templateExpressionBraceDepthStack[topIdx] = (templateExpressionBraceDepthStack[topIdx] ?? 0) + 1;
-			}
-			tracker.onOpenBrace();
-			index += 1;
-			continue;
-		}
-		if (ch === "}") {
-			if (templateExpressionBraceDepthStack.length > 0) {
-				const topIdx = templateExpressionBraceDepthStack.length - 1;
-				const currentDepth = templateExpressionBraceDepthStack[topIdx] ?? 0;
-				if (currentDepth === 0) {
-					templateExpressionBraceDepthStack.pop();
-					tracker.onTemplateInterpolationClose();
-					index += 1;
-					advanceTemplateTextUntilInterpolationOrClose();
-					continue;
-				}
-				templateExpressionBraceDepthStack[topIdx] = currentDepth - 1;
-			}
-			tracker.onCloseBrace();
-			index += 1;
-			continue;
-		}
-		if (ch === "(") {
-			tracker.onOpenParen();
-			index += 1;
-			continue;
-		}
-		if (ch === ")") {
-			tracker.onCloseParen();
-			index += 1;
-			continue;
-		}
-		if (ch === "]") {
-			tracker.onCloseBracket();
-			index += 1;
-			continue;
-		}
-		if (ch === "." && next === "." && strippedSource[index + 2] === ".") {
-			tracker.onPunctuator("...");
-			index += 3;
-			continue;
-		}
-		if (
-			(ch === "=" && next === ">") ||
-			(ch === "+" && next === "+") ||
-			(ch === "-" && next === "-") ||
-			(ch === "?" && next === ".")
-		) {
-			tracker.onPunctuator(`${ch}${next}`);
-			index += 2;
-			continue;
-		}
-		if (!isSharedReceiptIdentifierChar(ch)) {
-			tracker.onPunctuator(ch ?? "");
-			index += 1;
-			continue;
-		}
-		const wordStart = index;
-		while (index < length && isSharedReceiptIdentifierChar(strippedSource[index])) index += 1;
-		const word = strippedSource.slice(wordStart, index);
-		tracker.onIdentifier(word);
-
-		let isTargetCall = false;
-		let callOpenParenIndex = -1;
-		let matchedViMethodName = null;
-		if (word === "import" || word === "require") {
-			const prev = readPreviousWord(wordStart);
-			if (!prev.precededByDot && prev.word !== "typeof" && prev.word !== "function") {
-				const afterWs = skipWhitespace(index);
-				if (strippedSource[afterWs] === "(") {
-					isTargetCall = true;
-					callOpenParenIndex = afterWs;
-				}
-			}
-		} else if (word === "vi") {
-			const prev = readPreviousWord(wordStart);
-			if (!prev.precededByDot) {
-				const dotPos = skipWhitespace(index);
-				if (strippedSource[dotPos] === ".") {
-					const methodStart = skipWhitespace(dotPos + 1);
-					let methodEnd = methodStart;
-					while (methodEnd < length && isSharedReceiptIdentifierChar(strippedSource[methodEnd])) methodEnd += 1;
-					const methodName = strippedSource.slice(methodStart, methodEnd);
-					if (
-						methodName === "mock" ||
-						methodName === "doMock" ||
-						methodName === "importActual" ||
-						methodName === "importMock"
-					) {
-						let afterMethod = skipWhitespace(methodEnd);
-						if (strippedSource[afterMethod] === "<") {
-							let depth = 0;
-							while (afterMethod < length) {
-								const c = strippedSource[afterMethod];
-								if (c === '"' || c === "'" || c === "`") {
-									const q = c;
-									afterMethod += 1;
-									while (afterMethod < length) {
-										const sc = strippedSource[afterMethod];
-										afterMethod += 1;
-										if (sc === "\\" && afterMethod < length) {
-											afterMethod += 1;
-											continue;
-										}
-										if (sc === q) break;
-									}
-									continue;
-								}
-								if (c === "<") depth += 1;
-								else if (c === ">") {
-									depth -= 1;
-									if (depth === 0) {
-										afterMethod += 1;
-										break;
-									}
-								}
-								afterMethod += 1;
-							}
-							afterMethod = skipWhitespace(afterMethod);
-						}
-						if (strippedSource[afterMethod] === "(") {
-							isTargetCall = true;
-							callOpenParenIndex = afterMethod;
-							matchedViMethodName = methodName;
-							index = afterMethod;
-						}
-					}
-				}
-			}
-		}
-
-		if (!isTargetCall || callOpenParenIndex === -1) continue;
-		if (matchedViMethodName) {
-			tracker.onPunctuator(".");
-			tracker.onIdentifier(matchedViMethodName);
-		}
-		tracker.onOpenParen();
-
-		const argStart = skipWhitespace(callOpenParenIndex + 1);
-		const argQuote = strippedSource[argStart];
-		if (argQuote === '"' || argQuote === "'" || argQuote === "`") {
-			let cur = argStart + 1;
-			let rawLiteral = "";
-			let hasInterpolationOrComplexEscape = false;
-			let closed = false;
-			while (cur < length) {
-				const c = strippedSource[cur];
-				if (c === "\\" && cur + 1 < length) {
-					const nextEsc = strippedSource[cur + 1] ?? "";
-					if (nextEsc === "x" || nextEsc === "u" || /[0-7]/u.test(nextEsc)) {
-						hasInterpolationOrComplexEscape = true;
-					}
-					rawLiteral += nextEsc;
-					cur += 2;
-					continue;
-				}
-				if (argQuote === "`" && c === "$" && strippedSource[cur + 1] === "{") {
-					hasInterpolationOrComplexEscape = true;
-				}
-				if (c === argQuote) {
-					closed = true;
-					cur += 1;
-					break;
-				}
-				rawLiteral += c;
-				cur += 1;
-			}
-			const afterLiteral = skipWhitespace(cur);
-			const isPureFirstArg = closed && (strippedSource[afterLiteral] === ")" || strippedSource[afterLiteral] === ",");
-			if (isPureFirstArg && !hasInterpolationOrComplexEscape) {
-				if (rawLiteral.startsWith(".")) specifiers.add(rawLiteral);
-			} else {
-				hasUnresolvableDynamicImport = true;
-			}
-			tracker.onLiteral();
-			index = cur;
-		} else {
-			hasUnresolvableDynamicImport = true;
-			index = callOpenParenIndex + 1;
-		}
-	}
-
-	return { specifiers: [...specifiers].sort(), hasUnresolvableDynamicImport };
-}
-
-function analyzeRelativeImportSpecifiersForSubtreeVerification(sourceText) {
-	const stripped = stripSharedReceiptCommentsPreservingStrings(sourceText);
-	const specifiers = new Set();
-	for (const match of stripped.matchAll(/(?:^|[;\n])\s*import\s+["'](\.[^"'\n]+)["']/gu)) {
-		if (match[1]) specifiers.add(match[1]);
-	}
-	for (const match of stripped.matchAll(
-		/(?:^|[;\n])\s*(import|export)\s+([^;'"`]+?)\s+from\s+["'](\.[^"'\n]+)["']/gu,
-	)) {
-		const clause = (match[2] ?? "").trim();
-		const target = match[3];
-		if (!target) continue;
-		if (/^type(?:\s+\{|\s+\*|\s+[A-Za-z_$])/u.test(clause)) continue;
-		const namedOnlyMatch = /^\{\s*([\s\S]*?)\s*\}$/u.exec(clause);
-		if (namedOnlyMatch && isNamedBindingsAllTypeOnlyForSharedReceipt(namedOnlyMatch[1] ?? "")) continue;
-		specifiers.add(target);
-	}
-	const dynamicScan = scanSharedReceiptDynamicImportCalls(stripped);
-	for (const spec of dynamicScan.specifiers) specifiers.add(spec);
-	return {
-		specifiers: [...specifiers].sort(),
-		hasUnresolvableDynamicImport: dynamicScan.hasUnresolvableDynamicImport,
-	};
-}
-
-async function resolveSubtreeExternalImportTarget(sourceCheckoutPath, fromRepoRelativePath, specifier) {
-	if (!specifier.startsWith(".")) return null;
-	const baseDirectory = dirname(join(sourceCheckoutPath, fromRepoRelativePath));
-	const strippedJs = specifier.replace(/\.[cm]?js$/u, "");
-	const candidates = [
-		resolve(baseDirectory, specifier),
-		resolve(baseDirectory, `${strippedJs}.ts`),
-		resolve(baseDirectory, `${strippedJs}.tsx`),
-		resolve(baseDirectory, `${strippedJs}.mts`),
-		resolve(baseDirectory, `${strippedJs}.js`),
-		resolve(baseDirectory, `${strippedJs}.mjs`),
-		resolve(baseDirectory, strippedJs, "index.ts"),
-		resolve(baseDirectory, strippedJs, "index.tsx"),
-		resolve(baseDirectory, strippedJs, "index.js"),
-	];
-	for (const candidate of candidates) {
+async function assertAllWebUiCrossProjectReferencesCovered(sourceCheckoutPath, coveredFiles) {
+	const repoRoot = await realpath(sourceCheckoutPath);
+	const coveredPrefixes = ["web-ui/", ...SHARED_RECEIPT_WEB_UI_TREE_DIRS.map((dir) => `${dir}/`)];
+	const filesToScan = [];
+	for (const configFile of ["vitest.config.ts", "vite.config.ts"]) {
+		const abs = join(repoRoot, "web-ui", configFile);
 		try {
-			const info = await stat(candidate);
-			if (!info.isFile()) continue;
-			const rel = relative(sourceCheckoutPath, candidate).replaceAll("\\", "/");
-			if (!rel.startsWith("..")) return rel;
+			if ((await stat(abs)).isFile()) filesToScan.push(abs);
 		} catch {
-			// 继续尝试其他扩展名
+			// 忽略不存在的配置
 		}
 	}
-	return null;
-}
-
-async function computeCandidateWebUiSubtreeTargetFingerprint(sourceCheckoutPath, commit) {
-	const subtreeTreeOid = runReadOnlyGitCommand(sourceCheckoutPath, ["rev-parse", "--verify", `${commit}:web-ui`]).trim();
-	assert(OBJECT_ID_PATTERN.test(subtreeTreeOid), "无法解析候选 web-ui 子树 OID");
-
-	const directExternalEntries = new Set();
-	const vitestConfigPath = join(sourceCheckoutPath, "web-ui", "vitest.config.ts");
-	const vitestConfigText = await readFile(vitestConfigPath, "utf8").catch(() => null);
-	if (vitestConfigText !== null) {
-		const strippedConfig = stripSharedReceiptCommentsPreservingStrings(vitestConfigText);
-		for (const match of strippedConfig.matchAll(/resolve\s*\(\s*__dirname\s*,\s*["'](\.\.[^"']+)["']\s*,?\s*\)/gu)) {
-			const rawTarget = match[1];
-			if (!rawTarget) continue;
-			const resolvedRel = normalize(join("web-ui", rawTarget)).split(sep).join("/").replace(/^\.\//u, "");
-			if (!resolvedRel.startsWith("..") && !resolvedRel.startsWith("web-ui/")) {
-				try {
-					if ((await stat(join(sourceCheckoutPath, resolvedRel))).isFile()) {
-						directExternalEntries.add(resolvedRel);
-					}
-				} catch {
-					// 忽略不存在的路径映射
-				}
-			}
-		}
-	} else {
-		const tsconfigPath = join(sourceCheckoutPath, "web-ui", "tsconfig.json");
-		const tsconfigText = await readFile(tsconfigPath, "utf8").catch(() => null);
-		if (tsconfigText) {
-			try {
-				const stripped = stripSharedReceiptCommentsPreservingStrings(tsconfigText).replace(/,\s*([}\]])/gu, "$1");
-				const parsed = JSON.parse(stripped);
-				const pathsRecord = parsed?.compilerOptions?.paths || {};
-				for (const targets of Object.values(pathsRecord)) {
-					if (!Array.isArray(targets)) continue;
-					for (const target of targets) {
-						if (typeof target !== "string" || !target.startsWith("../")) continue;
-						const resolvedRel = normalize(join("web-ui", target)).split(sep).join("/").replace(/^\.\//u, "");
-						if (!resolvedRel.startsWith("..") && !resolvedRel.startsWith("web-ui/")) {
-							try {
-								if ((await stat(join(sourceCheckoutPath, resolvedRel))).isFile()) {
-									directExternalEntries.add(resolvedRel);
-								}
-							} catch {
-								// 忽略不存在的路径映射
-							}
-						}
-					}
-				}
-			} catch {
-				// 解析失败时继续扫描源码相对导入
-			}
-		}
-	}
-
-	// 将共享配置与门禁包装脚本作为遍历起点，确保其传递依赖（如 test/runtime-integration-serial-files.ts）一并纳入子树指纹
-	for (const configFile of SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES) {
-		try {
-			if ((await stat(join(sourceCheckoutPath, configFile))).isFile()) {
-				directExternalEntries.add(configFile);
-			}
-		} catch {
-			// 不存在的配置文件忽略
-		}
-	}
-
-	const walkWebUi = async (dirPath) => {
+	const walk = async (dirPath) => {
 		let entries;
 		try {
 			entries = await readdir(dirPath, { withFileTypes: true });
@@ -1504,62 +681,68 @@ async function computeCandidateWebUiSubtreeTargetFingerprint(sourceCheckoutPath,
 		}
 		for (const entry of entries) {
 			if (entry.name === "node_modules" || entry.name === "dist" || entry.name === ".git") continue;
-			const fullPath = join(dirPath, entry.name);
-			if (entry.isDirectory()) {
-				await walkWebUi(fullPath);
-			} else if (entry.isFile() && /\.[cm]?[jt]sx?$/u.test(entry.name)) {
-				const relFromRepo = relative(sourceCheckoutPath, fullPath).replaceAll("\\", "/");
-				const text = await readFile(fullPath, "utf8");
-				const analysis = analyzeRelativeImportSpecifiersForSubtreeVerification(text);
-				assert(!analysis.hasUnresolvableDynamicImport, `检测到无法静态解析的动态导入（${relFromRepo}），停用子树复用`);
-				for (const specifier of analysis.specifiers) {
-					if (!specifier.startsWith("..")) continue;
-					const target = await resolveSubtreeExternalImportTarget(sourceCheckoutPath, relFromRepo, specifier);
-					if (target && !target.startsWith("web-ui/")) directExternalEntries.add(target);
-				}
-			}
+			const full = join(dirPath, entry.name);
+			if (entry.isDirectory()) await walk(full);
+			else if (entry.isFile() && /\.[cm]?[jt]sx?$/u.test(entry.name)) filesToScan.push(full);
 		}
 	};
-	await walkWebUi(join(sourceCheckoutPath, "web-ui"));
+	await walk(join(repoRoot, "web-ui", "src"));
 
-	const transitiveExternalFiles = new Set();
-	const stack = [...directExternalEntries];
-	while (stack.length > 0) {
-		const current = stack.pop();
-		if (!current || transitiveExternalFiles.has(current)) continue;
-		transitiveExternalFiles.add(current);
-		if (!/\.[cm]?[jt]sx?$/u.test(current)) continue;
-		const fullPath = join(sourceCheckoutPath, current);
-		let isFile = false;
+	for (const filePath of filesToScan) {
+		const content = await readFile(filePath, "utf8");
+		for (const match of content.matchAll(SHARED_RECEIPT_EXTERNAL_IMPORT_PATTERN)) {
+			const specifier = match[1];
+			if (!specifier) continue;
+			const rel = relative(repoRoot, resolve(dirname(filePath), specifier)).replaceAll("\\", "/");
+			assert(rel && !rel.startsWith("..") && !isAbsolute(rel), `web-ui 引用了仓库外路径（${specifier}），停用子树复用`);
+			const candidates = [rel, `${rel}.ts`, `${rel}.tsx`, rel.replace(/\.js$/u, ".ts")];
+			const covered = candidates.some(
+				(candidate) =>
+					coveredPrefixes.some((prefix) => candidate.startsWith(prefix)) || coveredFiles.has(candidate),
+			);
+			assert(covered, `web-ui 引入了覆盖清单外的跨包依赖（${rel}），按 fail-closed 停用子树复用`);
+		}
+	}
+}
+
+async function computeCandidateWebUiSubtreeTargetFingerprint(sourceCheckoutPath, commit) {
+	const subtreeTreeOid = runReadOnlyGitCommand(sourceCheckoutPath, [
+		"rev-parse",
+		"--verify",
+		`${commit}:web-ui`,
+	]).trim();
+	assert(OBJECT_ID_PATTERN.test(subtreeTreeOid), "无法解析 web-ui 子树 Git tree OID");
+
+	const explicitFiles = [...new Set([...SHARED_RECEIPT_WEB_UI_SOURCE_FILES, ...SHARED_RECEIPT_WEB_UI_CONFIG_TRIGGER_FILES])].sort();
+	await assertAllWebUiCrossProjectReferencesCovered(sourceCheckoutPath, new Set(explicitFiles));
+
+	const treeEntries = [...SHARED_RECEIPT_WEB_UI_TREE_DIRS].sort().map((dir) => {
 		try {
-			isFile = (await stat(fullPath)).isFile();
+			return { dir, treeOid: runReadOnlyGitCommand(sourceCheckoutPath, ["rev-parse", "--verify", `${commit}:${dir}`]).trim() };
+		} catch {
+			return { dir, treeOid: null };
+		}
+	});
+	const fileEntries = [];
+	for (const relPath of explicitFiles) {
+		const fullPath = join(sourceCheckoutPath, relPath);
+		let info;
+		try {
+			info = await lstat(fullPath);
 		} catch {
 			continue;
 		}
-		if (!isFile) continue;
-		const text = await readFile(fullPath, "utf8");
-		const analysis = analyzeRelativeImportSpecifiersForSubtreeVerification(text);
-		assert(!analysis.hasUnresolvableDynamicImport, `检测到共享外部依赖含动态导入（${current}），停用子树复用`);
-		for (const specifier of analysis.specifiers) {
-			const target = await resolveSubtreeExternalImportTarget(sourceCheckoutPath, current, specifier);
-			if (target && !target.startsWith("web-ui/") && !transitiveExternalFiles.has(target)) {
-				stack.push(target);
-			}
-		}
-	}
-
-	const depEntries = [];
-	for (const depPath of [...transitiveExternalFiles].sort()) {
-		const fullPath = join(sourceCheckoutPath, depPath);
-		const info = await lstat(fullPath);
 		const contents = info.isSymbolicLink() ? Buffer.from(await readlink(fullPath)) : await readFile(fullPath);
-		depEntries.push({
-			path: depPath,
+		fileEntries.push({
+			path: relPath,
 			sha256: sha256(contents),
 			executable: !info.isSymbolicLink() && Boolean(info.mode & 0o111),
 		});
 	}
-	const sharedDependencyFilesDigestSha256 = sha256(serializeCanonicalSharedReceiptJson(depEntries));
+
+	const sharedDependencyFilesDigestSha256 = sha256(
+		serializeCanonicalSharedReceiptJson({ dirs: treeEntries, files: fileEntries }),
+	);
 	const targetFingerprintSha256 = sha256(
 		serializeCanonicalSharedReceiptJson({
 			subtreeScope: "web-ui-subtree",
@@ -2369,8 +1552,7 @@ async function readReferencedSourceValidationChecks(
 		];
 		if (commandKeys.length === 0) return;
 
-		// 同桶防屏蔽检查：严格校验同一 gitCommonDirectory、同一作用域与桶键，
-		// 对同桶内损坏的共享收据（例如时间戳或 JSON 损坏）同样按 fail-closed 阻断沿用旧 passed！
+		// 同仓库同桶防屏蔽检查（桶目录按 repoHash 隔离）：同桶内存在更新失败或损坏收据时 fail-closed 阻断旧 passed
 		let supersededByNewerFailureReason = null;
 		if (effectiveStatus === "passed") {
 			const isReceiptBucketDir = SHA256_PATTERN.test(basename(receiptDir));
@@ -2391,54 +1573,28 @@ async function readReferencedSourceValidationChecks(
 					}
 					continue;
 				}
-				const siblingGitCommonDir =
-					siblingReceipt !== null &&
-					typeof siblingReceipt === "object" &&
-					!Array.isArray(siblingReceipt) &&
-					typeof siblingReceipt.gitCommonDirectory === "string" &&
-					siblingReceipt.gitCommonDirectory.length > 0
-						? await realpath(siblingReceipt.gitCommonDirectory).catch(() =>
-								resolve(siblingReceipt.gitCommonDirectory),
-							)
+				const isObj = siblingReceipt !== null && typeof siblingReceipt === "object" && !Array.isArray(siblingReceipt);
+				const siblingGitDir =
+					isObj && typeof siblingReceipt.gitCommonDirectory === "string" && siblingReceipt.gitCommonDirectory.length > 0
+						? await realpath(siblingReceipt.gitCommonDirectory).catch(() => resolve(siblingReceipt.gitCommonDirectory))
 						: null;
-				const siblingGitCommonDirMatches = siblingGitCommonDir === currentGitCommonDir;
-				// 桶目录路径不含仓库身份，若同桶收据明确声明了另一仓库的 gitCommonDirectory，必须跳过以免跨仓误伤
-				if (siblingGitCommonDir && !siblingGitCommonDirMatches) continue;
+				if (siblingGitDir && siblingGitDir !== currentGitCommonDir) continue;
 
 				const siblingFailed =
-					siblingReceipt !== null &&
-					typeof siblingReceipt === "object" &&
+					isObj &&
 					(siblingReceipt.status === "failed" ||
 						(Number.isInteger(siblingReceipt.exitCode) && siblingReceipt.exitCode !== 0));
-				if (
-					!siblingReceipt ||
-					typeof siblingReceipt !== "object" ||
-					Array.isArray(siblingReceipt) ||
-					siblingReceipt.kind !== "cline-kanban-shared-validation-receipt"
-				) {
-					if (isReceiptBucketDir || siblingReceipt?.suiteScope === receipt.suiteScope) {
-						foundCorruptedSibling = true;
-						if (siblingFailed) foundAnyFailedSibling = true;
-						supersededByNewerFailureReason ??= `同验证桶存在缺少合法 kind 的损坏收据：${sibling.name}`;
-					}
-					continue;
-				}
-
-				const siblingHasValidTimestamps =
+				const siblingValid =
+					isObj &&
+					siblingReceipt.kind === "cline-kanban-shared-validation-receipt" &&
+					siblingReceipt.schemaVersion === 1 &&
+					siblingGitDir === currentGitCommonDir &&
 					typeof siblingReceipt.startedAtIso === "string" &&
 					Number.isFinite(Date.parse(siblingReceipt.startedAtIso)) &&
 					typeof siblingReceipt.concludedAtIso === "string" &&
-					Number.isFinite(Date.parse(siblingReceipt.concludedAtIso));
-				const siblingHasValidPassedConclusion =
-					siblingReceipt.status === "passed" && siblingReceipt.exitCode === 0;
-				const siblingHasValidFailedConclusion =
-					siblingReceipt.status === "failed" &&
-					Number.isInteger(siblingReceipt.exitCode) &&
-					siblingReceipt.exitCode !== 0;
-				const siblingHasValidConclusion = siblingHasValidPassedConclusion || siblingHasValidFailedConclusion;
-				const siblingMatchesThisBucket =
-					siblingGitCommonDirMatches &&
-					siblingReceipt.schemaVersion === 1 &&
+					Number.isFinite(Date.parse(siblingReceipt.concludedAtIso)) &&
+					((siblingReceipt.status === "passed" && siblingReceipt.exitCode === 0) ||
+						(siblingReceipt.status === "failed" && Number.isInteger(siblingReceipt.exitCode) && siblingReceipt.exitCode !== 0)) &&
 					siblingReceipt.suiteScope === receipt.suiteScope &&
 					siblingReceipt.subtreeScope === receipt.subtreeScope &&
 					doesSharedReceiptArgvMatchSuiteScope(siblingReceipt.argv, siblingReceipt.suiteScope) &&
@@ -2447,18 +1603,13 @@ async function readReferencedSourceValidationChecks(
 					siblingReceipt.environment?.dependencyScope === expectedDependencyScope &&
 					siblingReceipt.environment?.environmentKeySha256 === receipt.environment.environmentKeySha256 &&
 					siblingReceipt.environment?.environmentKeySha256 ===
-						computeExpectedSharedReceiptEnvironmentKeySha256(
-							siblingReceipt.environment,
-							expectedDependencyScope,
-						);
+						computeExpectedSharedReceiptEnvironmentKeySha256(siblingReceipt.environment, expectedDependencyScope);
 
-				if (!siblingHasValidTimestamps || !siblingHasValidConclusion || !siblingMatchesThisBucket) {
-					// 若位于同一目标指纹桶内且字段/时间戳/结论损坏（如 status/exitCode 为 null 或缺 kind/gitCommonDirectory），
-					// 按 fail-closed 阻断旧 passed（且若同桶内存在任意失败记录则直接判 failed）
-					if (isReceiptBucketDir || siblingReceipt.suiteScope === receipt.suiteScope) {
+				if (!siblingValid) {
+					if (isReceiptBucketDir || (isObj && siblingReceipt.suiteScope === receipt.suiteScope)) {
 						foundCorruptedSibling = true;
 						if (siblingFailed) foundAnyFailedSibling = true;
-						supersededByNewerFailureReason ??= `同验证桶存在损坏的共享收据（时间戳、结论或结构非法）：${sibling.name}`;
+						supersededByNewerFailureReason ??= `同验证桶存在损坏的共享收据：${sibling.name}`;
 					}
 					continue;
 				}
