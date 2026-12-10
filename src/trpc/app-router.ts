@@ -1003,7 +1003,7 @@ export interface RuntimeTrpcContext {
 	browserViewingPeerKanbanInstanceProjectId?: string | null;
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
-	// 浏览器来源头标记（Origin / Sec-Fetch-Site / Sec-Fetch-Mode）：用于高危本机控制面写操作强制校验页面加载 Nonce。
+	// 浏览器来源头标记（Origin / Sec-Fetch-Site / Sec-Fetch-Dest / Sec-Fetch-User / Referer / 非默认 cors 的 Sec-Fetch-Mode）：用于高危本机控制面写操作强制校验页面加载 Nonce。
 	hasBrowserRequestOriginHeaders?: boolean;
 	// 请求发起方的行动者证据（dd2db 1a）：CLI 调用环境声明头；1a.3 起再加页面加载 nonce。
 	kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence;

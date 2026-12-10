@@ -216,6 +216,7 @@ import { reconcilePendingUserDecisionAnswerDeliveriesForWorkspace } from "./agen
 import { createAgentSessionInactivityReclamationScheduler } from "./agent-session-inactivity-reclamation-scheduler";
 import { getRuntimeAssetCacheControl, getWebUiDir, normalizeRequestPath, readAsset } from "./assets";
 import { plannedHandoverInterruptionDecision } from "./authorized-unretainable-session-handover";
+import { hasBrowserRequestOriginHeaders } from "./browser-request-origin-headers";
 import { createCrossProjectTaskWorktreeGitMetadataCache } from "./cross-project-task-worktree-git-metadata-cache";
 import { createDuplicateProjectConsolidationService } from "./duplicate-project-consolidation";
 import { loadHostedSessionOrphanReclamationEligibleAtReaderForWorkspace } from "./hosted-agent-session-orphan-reclamation-deadline-at-runtime-detach";
@@ -2106,9 +2107,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
 			peerKanbanInstanceAccessorPrincipal,
-			hasBrowserRequestOriginHeaders: Boolean(
-				req.headers.origin || req.headers["sec-fetch-site"] || req.headers["sec-fetch-mode"],
-			),
+			hasBrowserRequestOriginHeaders: hasBrowserRequestOriginHeaders(req.headers),
 			// 来访实例的页面 nonce 与 CLI 声明头指向它自己的本地状态，在本机解析会误归到撞号的卡：一律不采信。
 			kanbanRequestOriginActorEvidence: peerKanbanInstanceAccessorPrincipal
 				? {

@@ -13,7 +13,7 @@
 
 ## 部署后验证与工作流边界
 
-- 任务实现完成后、宣告完成或进入 review 前跑简化 RVF，以本机 main 上的 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md` 为准（任务工作树里的副本可能是旧版）。默认三席并行，至少交付两席；跳过条件与用户指定范围按 skill 处理。
+- 任务实现完成后、宣告完成或进入 review 前跑简化 RVF，以本机 main 上的 `.codex/skills/cline-kanban-simplified-review-and-validated-fix/SKILL.md` 为准（任务工作树里的副本可能是旧版）。优先异构多席并行，至少交付两席；补位、修复复审与跳过条件按 skill 处理。
 - 任务实现收尾 / 宣告完成 / 进入 review 前，必须调用 `cline-kanban-post-deploy-verification-authoring`，只注册真实实例才能验证的断言；行为变化时幂等 reconcile。
 - 本地部署的持久阶段与复盘由独立 producer 配合通用 `task command-execution` 承接，不另建调度器；授权、候选绑定、幂等登记和独立发现合同见 `docs/local-deployment-execution-and-retrospective.md`。
 - Kanban 仅提供通用任务、会话、等待与重启恢复；不编排 RVF 分界、自动 rewind、Land 再投递或阶段资格。人工 rewind、checkpoint、原生 fork 与前缀核验继续保留。
