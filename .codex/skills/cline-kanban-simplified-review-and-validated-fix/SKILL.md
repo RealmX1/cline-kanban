@@ -27,7 +27,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 - 先用 `node "$L" seats` 查看可用提供方，并行派出全部可用提供方（`codex` / `agy` / `claude`，主 agent 自审不计席）；有席禁用或不可用但其余已满两家不同提供方时直接交付，不再用同提供方顶替。可用提供方不足两家且需 Codex 补位时，改用 `--seat codex --profile backup --seat-name codex-astra`（GPT-6.2 Astra · high）。
 - 各席用同一份 prompt（文末模板），各自后台启动：
   `node "$L" launch --seat <codex|agy|claude> --worktree <工作树> --round-dir "$R" --prompt-file "$R/material/prompt.md"`，`claude` 席另加 `--claude-permission-mode <本任务权限档>`（可直接用 `task get-current-task` 的 `taskAgentPermissionMode`）。
-- 脚本固定模型与参数，清理会话身份并注入 `KANBAN_RVF_REVIEWER_SESSION=1`（拦截审核席跑全量测试），记录会话、用量与工作树指纹，报告写入 `$R/seats/<席位>/report.md`；细节与手工兜底见 [审核者 harness 说明](references/reviewer-harnesses.md)。
+- 脚本固定模型与参数，清理会话身份并注入 `KANBAN_RVF_REVIEWER_SESSION=1`（拦截审核席跑全量测试及真实浏览器 E2E），记录会话、用量与工作树指纹，报告写入 `$R/seats/<席位>/report.md`；细节与手工兜底见 [审核者 harness 说明](references/reviewer-harnesses.md)。
 - 审核者只报告、不改工作树、不对运行中 Kanban 做写操作；可跑局部命令与测试（临时文件放仓库外），遵守 AGENTS.md。
 - 不设执行时限，靠后台完成通知等待，不 sleep 轮询；只能轮询时间隔不短于 5 分钟。
 - 某席 `interrupted`：先用 `node "$L" resume --seat-dir "$R/seats/<席位>"` 续接原会话；确认无法续接后再用 `--seat-name <席位>-2` 重派。
@@ -43,7 +43,7 @@ description: 任务实现收尾时运行简化 RVF。优先并行派异构独立
 ## 4. 核实并修复
 
 - **先核实再修**：逐条复现、读代码，或先写一个会失败的测试，判定成立、部分成立或不成立。不成立的写明依据。
-- Codex 沙箱里出现的 EPERM、SQLite 锁等失败，先在沙箱外复现再下判定。
+- Codex 沙箱里出现的 EPERM、SQLite 锁等失败，先在沙箱外复现再下判定；审核者因沙箱限制记入「未检查部分」的真浏览器 / E2E 核验项，按改动风险由主 agent 在沙箱外补跑或说明取舍。
 - **谁来做**：主 agent 自己做，或按组派 subagent。核实用的 subagent 要同时拿到审核原文和整合稿。并行修改时先划清文件归属，不让两个 subagent 改同一个文件。
 - 每条成立项要么有修复，要么写明不修的理由（含复杂度与收益权衡，不必为极罕见低收益边角叠补丁）。核实中发现的新问题一并处理，在汇报里单列。
 - **测试**：修复附测试；统一先跑 `npm run check:task`（含 biome、增量 typecheck、按需 `web:typecheck`/`web:test`、高扇出预算收敛的 `precommit-safe` 单测与领域集成测试，纯后端改动自动跳过前端），并对所有本次修复点补齐定向回归测试。**不要在普通低风险卡（`highBlastRadius=0`）的 RVF 收尾阶段自动补跑 25+ 分钟的 `npm run check:full`**——Phase 1 过渡期内普通卡以 `check:task` + 定向测试收尾交付，跨卡全量回归集中到部署前或清空列车统一消化；若 `highBlastRadius=0` 但 `check:task` 汇总报告存在被预算截断的 `precommit-safe` 溢出单测（例如改动了未列入高扇出清单的共享模块），优先仅针对未覆盖的关键溢出文件跑 `npm run test:guarded -- --project precommit-safe <溢出测试文件...>`（避免重跑已通过的前 60 个及无关单测），仅当溢出跨多子系统且人工筛文件不现实时再退回走 `medium-test` 的 `npm run test:precommit`，不必动用 25+ 分钟的 `check:full`。Phase 2 列车启用（`test/mainline-test-train-policy.json` 的 `enabled: true`）且经 5 维决策适合上列车时，同样以 `check:task` 交付、由基线集中列车合批覆盖全量。**仅当**用户当次明确要求全量、本任务本身属于部署/清空列车回归、或命中高扇出核心基础设施路径且尚无集中列车覆盖时，才在宿主并发闸门保护下显式运行 `npm run check:full`（仅受前端大面影响时可单独补跑走 `medium-test` 的 `npm run web:test:full`，不必陪跑根全量）。guarded 测试运行期间不改工作区。

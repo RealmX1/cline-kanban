@@ -134,6 +134,11 @@ export const ANTIGRAVITY_ALLOWED_COMMANDS = [
 	"uniq",
 ];
 
+// 运行环境限制附在 codex 席的 prompt 与续接消息末尾，避免审核者在 workspace-write 沙箱内尝试启动真实浏览器
+// （macOS Seatbelt 会阻断 LaunchServices / MachPortRendezvousServer，导致 Chrome/Playwright 崩溃弹窗并浪费轮次）。它不涉及审核内容。
+const CODEX_ENVIRONMENT_NOTE =
+	"（运行环境说明：当前会话运行在 Codex workspace-write 沙箱内，默认禁止监听本地端口，且 macOS Seatbelt 会阻断 Chrome / Playwright / WebKit / chrome-headless-shell 所需的 Mach 与 LaunchServices 注册；尝试启动真实浏览器会在启动或退出阶段崩溃（即便加 --single-process 绕过部分启动失败，退出仍会触发 SIGTRAP），并可能触发宿主机「意外退出」弹窗。请勿在审核过程中启动任何真实浏览器，包括 `npm --prefix web-ui run e2e`、`playwright test`、`chromium.launch` / `webkit.launch` 及会拉起真实浏览器的根 `test/integration/` 用例；前端与界面核验请使用静态代码检查、typecheck 及 jsdom 单测（如单文件 `npm run web:test -- <路径>`），确需真实浏览器验证的项请写入报告的「未检查部分」交由沙箱外主 agent 执行。）";
+
 // 运行环境限制附在 agy 席的 prompt 与续接消息末尾，免得模型用了未放行的命令后整席中断。它不涉及审核内容。
 const ANTIGRAVITY_ENVIRONMENT_NOTE = `（运行环境说明：这是无头会话，不能弹出授权。读文件、列目录、搜索可以直接用工具；命令只放行 ${ANTIGRAVITY_ALLOWED_COMMANDS.join("、")}，可以用 && 或管道组合。其他命令会被自动拒绝并直接结束本次运行；查看文件片段请用读文件工具。）`;
 
@@ -280,9 +285,13 @@ export function buildSeatInvocation({
 			"-o",
 			lastMessagePath,
 		];
+		const promptWithNote = `${body}\n\n${CODEX_ENVIRONMENT_NOTE}`;
 		return kind === "launch"
-			? { command: "codex", args: ["exec", ...shared, "-s", "workspace-write", "-C", worktreePath, body] }
-			: { command: "codex", args: ["exec", "resume", ...shared, "-c", 'sandbox_mode="workspace-write"', sessionId, body] };
+			? { command: "codex", args: ["exec", ...shared, "-s", "workspace-write", "-C", worktreePath, promptWithNote] }
+			: {
+					command: "codex",
+					args: ["exec", "resume", ...shared, "-c", 'sandbox_mode="workspace-write"', sessionId, promptWithNote],
+				};
 	}
 	if (seat === "agy") {
 		const shared = [

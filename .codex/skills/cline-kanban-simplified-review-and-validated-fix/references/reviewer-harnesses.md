@@ -4,7 +4,7 @@
 
 ## 环境
 
-- 清理会话身份类变量，清单与仓库两份真源对齐，测试逐项校验：`src/terminal/kanban-task-agent-session-work-unit-identity-environment.ts` 的擦除清单（含 `CLINE_KANBAN_*`、`KANBAN_PROJECT_PATH`、`KANBAN_HOOK_*`），以及 `src/core/kanban-cli-invocation-environment-actor-claims.ts` 的 CLI 行动者声明清单（含 `CODEX_TOOL_CALL_ID`、`CURSOR_CONVERSATION_ID`）。另清 `CLAUDECODE`、Claude Code 的会话、子会话与任务列表变量、Codex 沙箱标记、`TMUX`/`TMUX_PANE`、`GIT_DIR` 等仓库定位变量，并剥离 `KANBAN_ALLOW_FULL_TEST_SUITE`、强制注入 `KANBAN_RVF_REVIEWER_SESSION=1`（确保宿主机测试护栏拦截审核席误跑全量套件）。
+- 清理会话身份类变量，清单与仓库两份真源对齐，测试逐项校验：`src/terminal/kanban-task-agent-session-work-unit-identity-environment.ts` 的擦除清单（含 `CLINE_KANBAN_*`、`KANBAN_PROJECT_PATH`、`KANBAN_HOOK_*`），以及 `src/core/kanban-cli-invocation-environment-actor-claims.ts` 的 CLI 行动者声明清单（含 `CODEX_TOOL_CALL_ID`、`CURSOR_CONVERSATION_ID`）。另清 `CLAUDECODE`、Claude Code 的会话、子会话与任务列表变量、Codex 沙箱标记、`TMUX`/`TMUX_PANE`、`GIT_DIR` 等仓库定位变量，并剥离 `KANBAN_ALLOW_FULL_TEST_SUITE`、强制注入 `KANBAN_RVF_REVIEWER_SESSION=1`（确保宿主机测试护栏拦截审核席误跑全量套件与真实浏览器 E2E）。
 - 保留 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH`、`KANBAN_RUNTIME_HOST`/`PORT`、`CODEX_HOME` 与各家登录、provider 配置。3b762 一并清掉 CLI 路径后，两席把「找不到 CLI」误报成了缺陷。审核者查 Kanban 时用 `--project-path` 指定项目。
 - 每次调用前后各算一次工作树指纹：HEAD、status、暂存区与工作区相对 HEAD 的完整 diff（`--full-index`，避免共享对象库增长让缩写 OID 变长而误报）、未跟踪文件内容（软链取链接目标）。前后不同就在席位表里标出，它不区分改动来自审核者还是其他进程，也不覆盖 ignored 路径（例如软链到主仓库的 `dist`）和工作树外的写入。
 
@@ -22,7 +22,7 @@
 - 本仓库的 AGENTS.md 超过 Codex 默认的 32 KiB 项目说明预算，不加 `project_doc_max_bytes` 会被截断（事件流里出现一条 `type: "error"` 的 item，只是警告）。
 - `--json` 事件：`thread.started.thread_id` 是会话 ID，`turn.completed.usage` 给 token（`input_tokens` 含缓存），`-o` 文件是最后一条消息。顶层 `type: "error"`（例如流式重连）只记为警告，`turn.failed` 才算失败。事件里没有模型，实测模型与 effort 读该会话 rollout（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`）的 `turn_context`。
 - 续接：`codex exec resume -m … -c … -c sandbox_mode="workspace-write" --json -o <file> <id> <消息>`。`resume` 不接受 `-s`。
-- workspace-write 沙箱无网络，写仓库外目录与 SQLite 锁可能报 EPERM。审核者据此报的缺陷，主 agent 要先在沙箱外复现。
+- workspace-write 沙箱无网络且在 macOS Seatbelt 下阻断 Chromium / WebKit 所需的 Mach 端口与 LaunchServices 注册（`MachPortRendezvousServer`、`HIServices._RegisterApplication`），写仓库外目录、SQLite 锁与本地端口监听可能报 EPERM，启动 Chrome / Playwright / `chrome-headless-shell` 会在启动或退出阶段触发 `SIGABRT`/`SIGTRAP`（即便加 `--single-process` 绕过部分启动失败，退出仍会 `SIGTRAP`）并在宿主机弹出「意外退出」窗口。脚本在 codex 席的 prompt 与续接消息末尾附一段运行环境说明，明确禁止在沙箱内启动真实浏览器（含 `npm --prefix web-ui run e2e`、`playwright test`、`chromium.launch` / `webkit.launch` 及拉起真实浏览器的 `test/integration/` 用例；不涉及审核内容）；审核者据此报的 EPERM 等沙箱失败或记入「未检查部分」的真浏览器核验项，由主 agent 在沙箱外复现与补跑。
 
 ## Antigravity · Gemini 4 Neon · xhigh
 
@@ -44,4 +44,4 @@
 
 ## 脚本不可用时
 
-按上面的命令手工启动：先在子环境中清除上述会话身份变量与 `KANBAN_ALLOW_FULL_TEST_SUITE`，并显式设置 `KANBAN_RVF_REVIEWER_SESSION=1`（确保手工审核席同样受全量重型测试护栏约束）；prompt 和输出文件放工作树外，stdin 接 `/dev/null`，stdout、stderr 分开保存，并自行记录会话 ID、实测模型、耗时和续接次数。汇报里说明本轮没有用脚本，以及原因。
+按上面的命令手工启动：先在子环境中清除上述会话身份变量与 `KANBAN_ALLOW_FULL_TEST_SUITE`，并显式设置 `KANBAN_RVF_REVIEWER_SESSION=1`（确保手工审核席同样受全量重型测试与真实浏览器 E2E 护栏约束）；手工启动或续接 Codex 席时，同样在 prompt / 续接消息末尾附带「workspace-write 沙箱禁止启动 Chrome / Playwright / WebKit / `chrome-headless-shell`、`npm --prefix web-ui run e2e` 及拉起真实浏览器的 `test/integration/` 用例，需真浏览器验证项记入未检查部分」的运行环境说明；prompt 和输出文件放工作树外，stdin 接 `/dev/null`，stdout、stderr 分开保存，并自行记录会话 ID、实测模型、耗时和续接次数。汇报里说明本轮没有用脚本，以及原因。
