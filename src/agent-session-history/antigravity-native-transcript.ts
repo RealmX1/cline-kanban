@@ -93,6 +93,31 @@ export function isCanonicalAntigravityNativeTranscriptPath(filePath: string, con
 	return basename(geminiDirectory) === ".gemini";
 }
 
+const ANTIGRAVITY_CREATED_SUBAGENT_CONVERSATION_ID_PATTERN =
+	/^(?:(?:Created|Completed) At:[^\r\n]*\r?\n)*Created the following subagent:\r?\n\{[\s\S]{0,1024}?"conversationId"\s*:\s*"([^"]+)"/u;
+
+export function deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
+	filePath: string,
+	conversationId: string,
+): string | null {
+	if (!isCanonicalAntigravityNativeTranscriptPath(filePath, conversationId)) return null;
+	// <home>/.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl
+	return dirname(dirname(dirname(dirname(dirname(dirname(dirname(filePath)))))));
+}
+
+export function extractAntigravityCreatedSubagentConversationIds(record: Record<string, unknown>): string[] {
+	if (
+		record.source !== "MODEL" ||
+		record.type !== "GENERIC" ||
+		record.status !== "DONE" ||
+		typeof record.content !== "string"
+	)
+		return [];
+	const match = ANTIGRAVITY_CREATED_SUBAGENT_CONVERSATION_ID_PATTERN.exec(record.content);
+	const candidate = match?.[1]?.trim();
+	return candidate && isAntigravityConversationId(candidate) ? [candidate] : [];
+}
+
 async function resolveVerifiedExistingTranscriptCandidate(
 	candidatePath: string,
 	conversationId: string,

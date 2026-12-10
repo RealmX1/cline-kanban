@@ -522,4 +522,382 @@ describe.each([false, true])("人工 prompt 统计的原生证据，缓存=%s", 
 			await rm(directory, { recursive: true, force: true });
 		}
 	});
+	it("Kimi wire 1.5：只计主会话真人文本与纯媒体输入，排除非 user origin、子代理与 hook 附带块", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "work-progress-kimi-prompts-"));
+		try {
+			const transcriptPath = join(directory, "wire.jsonl");
+			const baseAt = Date.parse("2026-12-10T01:00:00Z");
+			const kimiMessage = (
+				id: string,
+				time: number,
+				content: unknown[],
+				overrides: { agentId?: string; originKind?: string } = {},
+			) => ({
+				type: "context.append_message",
+				agentId: overrides.agentId ?? "main",
+				time,
+				message: {
+					id,
+					role: "user",
+					origin: { kind: overrides.originKind ?? "user" },
+					content,
+				},
+			});
+			await writeFile(
+				transcriptPath,
+				transcriptJsonLines([
+					{ type: "metadata", protocol_version: "1.5" },
+					kimiMessage("m_human", baseAt, [
+						{ type: "text", text: "修复今日进展统计" },
+						{ type: "text", text: "hook 附加说明", meta: { source: "user prompt submit hook" } },
+					]),
+					kimiMessage("m_image_only", baseAt + 1_000, [
+						{ type: "image_url", imageUrl: { url: "file:///tmp/screenshot.png" } },
+						{ type: "text", text: "hook 附加说明", meta: { source: "user prompt submit hook" } },
+					]),
+					kimiMessage("m_injection", baseAt + 2_000, [{ type: "text", text: "系统注入" }], {
+						originKind: "injection",
+					}),
+					kimiMessage("m_skill", baseAt + 3_000, [{ type: "text", text: "技能加载" }], {
+						originKind: "skill_activation",
+					}),
+					kimiMessage("m_task", baseAt + 4_000, [{ type: "text", text: "任务指令" }], {
+						originKind: "task",
+					}),
+					kimiMessage("m_subagent", baseAt + 5_000, [{ type: "text", text: "子代理输入" }], {
+						agentId: "sub-1",
+					}),
+				]),
+			);
+			const result = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath,
+				nativeSessionId: "kimi-session-1",
+				sourceAgentId: "kimi",
+				cursor: createEmptyTaskUserPromptStatisticsCursor(),
+				programmaticSubmissionReceipts: [],
+			});
+			expect(result.warning).toBeNull();
+			expect(result.cursor.complete).toBe(true);
+			expect(result.cursor.parserVersion).toBeGreaterThanOrEqual(2);
+			expect(result.submissions.map((submission) => submission.submittedAtEpochMs)).toEqual([
+				baseAt,
+				baseAt + 1_000,
+			]);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+	it("Kimi 旧游标（parserVersion=0 且停在 EOF 带缺时间告警）升级后自动重置回填并清除告警", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "work-progress-kimi-cursor-upgrade-"));
+		try {
+			const transcriptPath = join(directory, "wire.jsonl");
+			const baseAt = Date.parse("2026-12-10T02:00:00Z");
+			const content = transcriptJsonLines([
+				{ type: "metadata", protocol_version: "1.5" },
+				{
+					type: "context.append_message",
+					agentId: "main",
+					time: baseAt,
+					message: {
+						id: "m_backfill",
+						role: "user",
+						origin: { kind: "user" },
+						content: [{ type: "text", text: "历史真人输入" }],
+					},
+				},
+			]);
+			await writeFile(transcriptPath, content);
+			const initial = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath,
+				nativeSessionId: "kimi-legacy",
+				sourceAgentId: "kimi",
+				cursor: createEmptyTaskUserPromptStatisticsCursor(),
+				programmaticSubmissionReceipts: [],
+			});
+			const legacyStuckCursor = taskUserPromptStatisticsCursorSchema.parse({
+				nextByteOffset: Buffer.byteLength(content),
+				fileIdentity: initial.cursor.fileIdentity,
+				rejectedDescendantSession: false,
+				complete: false,
+				firstPromptAtEpochMs: null,
+				sourceIntegrityWarning: "部分人工输入缺少可确认的提交时间",
+				pendingCodexRepresentation: null,
+			});
+			expect(legacyStuckCursor.parserVersion).toBe(0);
+			const upgraded = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath,
+				nativeSessionId: "kimi-legacy",
+				sourceAgentId: "kimi",
+				cursor: legacyStuckCursor,
+				programmaticSubmissionReceipts: [],
+			});
+			expect(upgraded.warning).toBeNull();
+			expect(upgraded.cursor.complete).toBe(true);
+			expect(upgraded.cursor.sourceIntegrityWarning).toBeNull();
+			expect(upgraded.cursor.parserVersion).toBeGreaterThanOrEqual(2);
+			expect(upgraded.submissions).toHaveLength(1);
+			expect(upgraded.submissions[0]?.submittedAtEpochMs).toBe(baseAt);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+	it("Antigravity（created_at）与 Kimi（time）都能命中程序化投递回执 ±5 秒窗口，保留同文后续真人输入", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "work-progress-receipt-ag-kimi-"));
+		try {
+			const promptText = "继续执行验证";
+			const promptSha256 = createHash("sha256").update(promptText).digest("hex");
+			const baseAt = Date.parse("2026-12-10T03:00:00.000Z");
+
+			const antigravityPath = join(directory, "transcript_full.jsonl");
+			await writeFile(
+				antigravityPath,
+				transcriptJsonLines([
+					{
+						step_index: 1,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						created_at: new Date(baseAt).toISOString(),
+						content: `<USER_REQUEST>\n${promptText}\n</USER_REQUEST>`,
+					},
+					{
+						step_index: 5,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						created_at: new Date(baseAt + 60_000).toISOString(),
+						content: `<USER_REQUEST>\n${promptText}\n</USER_REQUEST>`,
+					},
+				]),
+			);
+			const agResult = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath: antigravityPath,
+				nativeSessionId: "ag-session-1",
+				sourceAgentId: "antigravity",
+				cursor: createEmptyTaskUserPromptStatisticsCursor(),
+				programmaticSubmissionReceipts: [{ promptSha256, confirmedAtEpochMs: baseAt + 1_100 }],
+			});
+			expect(agResult.warning).toBeNull();
+			expect(agResult.submissions).toHaveLength(1);
+			expect(agResult.submissions[0]?.submittedAtEpochMs).toBe(baseAt + 60_000);
+
+			const kimiPath = join(directory, "wire.jsonl");
+			await writeFile(
+				kimiPath,
+				transcriptJsonLines([
+					{ type: "metadata", protocol_version: "1.5" },
+					{
+						type: "context.append_message",
+						agentId: "main",
+						time: baseAt + 346,
+						message: {
+							id: "m_prog",
+							role: "user",
+							origin: { kind: "user" },
+							content: [{ type: "text", text: promptText }],
+						},
+					},
+					{
+						type: "context.append_message",
+						agentId: "main",
+						time: baseAt + 60_000,
+						message: {
+							id: "m_human",
+							role: "user",
+							origin: { kind: "user" },
+							content: [{ type: "text", text: promptText }],
+						},
+					},
+				]),
+			);
+			const kimiResult = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath: kimiPath,
+				nativeSessionId: "kimi-session-2",
+				sourceAgentId: "kimi",
+				cursor: createEmptyTaskUserPromptStatisticsCursor(),
+				programmaticSubmissionReceipts: [{ promptSha256, confirmedAtEpochMs: baseAt }],
+			});
+			expect(kimiResult.warning).toBeNull();
+			expect(kimiResult.submissions).toHaveLength(1);
+			expect(kimiResult.submissions[0]?.submittedAtEpochMs).toBe(baseAt + 60_000);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+	it("Kimi 单行超过 256 KiB（内联图片）时不卡死游标，长行与后续短输入均正常计数", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "work-progress-kimi-long-line-"));
+		try {
+			const transcriptPath = join(directory, "wire.jsonl");
+			const baseAt = Date.parse("2026-12-10T04:00:00Z");
+			await writeFile(
+				transcriptPath,
+				transcriptJsonLines([
+					{ type: "metadata", protocol_version: "1.5" },
+					{
+						type: "context.append_message",
+						agentId: "main",
+						time: baseAt,
+						message: {
+							id: "m_large_img",
+							role: "user",
+							origin: { kind: "user" },
+							content: [
+								{
+									type: "image_url",
+									imageUrl: { url: `data:image/png;base64,${"A".repeat(300 * 1024)}` },
+								},
+							],
+						},
+					},
+					{
+						type: "context.append_message",
+						agentId: "main",
+						time: baseAt + 1_000,
+						message: {
+							id: "m_after_large",
+							role: "user",
+							origin: { kind: "user" },
+							content: [{ type: "text", text: "图片之后的真人提问" }],
+						},
+					},
+				]),
+			);
+			let cursor = createEmptyTaskUserPromptStatisticsCursor();
+			const submissions = [];
+			for (let round = 0; round < 5 && !cursor.complete; round += 1) {
+				const result = await readTaskUserPromptStatisticsTranscriptIncrement({
+					transcriptPath,
+					nativeSessionId: "kimi-long-line",
+					sourceAgentId: "kimi",
+					cursor,
+					programmaticSubmissionReceipts: [],
+				});
+				expect(result.warning).toBeNull();
+				submissions.push(...result.submissions);
+				cursor = result.cursor;
+			}
+			expect(cursor.complete).toBe(true);
+			expect(submissions.map((submission) => submission.submittedAtEpochMs)).toEqual([baseAt, baseAt + 1_000]);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+	it("Antigravity 旧 EOF 游标（parserVersion=0）升级重扫后返回命中回执的 retractedSubmissionIds", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "work-progress-ag-retract-"));
+		try {
+			const transcriptPath = join(directory, "transcript_full.jsonl");
+			const baseAt = Date.parse("2026-12-10T05:00:00.000Z");
+			const automatedText = "自动投递的旧记录";
+			const automatedRecord = {
+				step_index: 1,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				created_at: new Date(baseAt).toISOString(),
+				content: `<USER_REQUEST>\n${automatedText}\n</USER_REQUEST>`,
+			};
+			const humanRecord = {
+				step_index: 2,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				created_at: new Date(baseAt + 60_000).toISOString(),
+				content: "<USER_REQUEST>\n真正的用户输入\n</USER_REQUEST>",
+			};
+			const content = transcriptJsonLines([automatedRecord, humanRecord]);
+			await writeFile(transcriptPath, content);
+			const initial = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath,
+				nativeSessionId: "ag-legacy",
+				sourceAgentId: "antigravity",
+				cursor: createEmptyTaskUserPromptStatisticsCursor(),
+				programmaticSubmissionReceipts: [],
+			});
+			const legacyCursor = taskUserPromptStatisticsCursorSchema.parse({
+				nextByteOffset: Buffer.byteLength(content),
+				fileIdentity: initial.cursor.fileIdentity,
+				rejectedDescendantSession: false,
+				complete: true,
+				firstPromptAtEpochMs: baseAt,
+				sourceIntegrityWarning: null,
+				pendingCodexRepresentation: null,
+			});
+			expect(legacyCursor.parserVersion).toBe(0);
+			const upgraded = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath,
+				nativeSessionId: "ag-legacy",
+				sourceAgentId: "antigravity",
+				cursor: legacyCursor,
+				programmaticSubmissionReceipts: [
+					{
+						promptSha256: createHash("sha256").update(automatedText).digest("hex"),
+						confirmedAtEpochMs: baseAt + 900,
+					},
+				],
+			});
+			expect(upgraded.warning).toBeNull();
+			expect(upgraded.cursor.parserVersion).toBeGreaterThanOrEqual(2);
+			expect(upgraded.submissions).toHaveLength(1);
+			expect(upgraded.submissions[0]?.submittedAtEpochMs).toBe(baseAt + 60_000);
+			const expectedRetractedId = `antigravity:${createHash("sha256").update(JSON.stringify(automatedRecord)).digest("hex")}`;
+			expect(upgraded.retractedSubmissionIds).toEqual([expectedRetractedId]);
+			// 未送达的排队回执（不在 confirmedDeliveredProgrammaticSubmissionReceipts）不得触发撤回已落盘事实。
+			const pendingOnly = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath,
+				nativeSessionId: "ag-legacy",
+				sourceAgentId: "antigravity",
+				cursor: legacyCursor,
+				programmaticSubmissionReceipts: [
+					{
+						promptSha256: createHash("sha256").update(automatedText).digest("hex"),
+						confirmedAtEpochMs: baseAt + 900,
+					},
+				],
+				confirmedDeliveredProgrammaticSubmissionReceipts: [],
+			});
+			expect(pendingOnly.retractedSubmissionIds).toBeUndefined();
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+	it("末尾存在未换行的超 256 KiB 长行时返回瞬态告警避免 200ms 空转，补齐换行后正常消费", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "work-progress-unterminated-long-line-"));
+		try {
+			const transcriptPath = join(directory, "wire.jsonl");
+			const baseAt = Date.parse("2026-12-10T06:00:00Z");
+			const longRecord = JSON.stringify({
+				type: "context.append_message",
+				agentId: "main",
+				time: baseAt,
+				message: {
+					id: "m_unterminated",
+					role: "user",
+					origin: { kind: "user" },
+					content: [{ type: "image_url", imageUrl: { url: `data:image/png;base64,${"B".repeat(300 * 1024)}` } }],
+				},
+			});
+			// 刻意不写结尾换行符。
+			await writeFile(transcriptPath, longRecord);
+			const pending = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath,
+				nativeSessionId: "kimi-unterminated",
+				sourceAgentId: "kimi",
+				cursor: createEmptyTaskUserPromptStatisticsCursor(),
+				programmaticSubmissionReceipts: [],
+			});
+			expect(pending.warning).toBe("转录末尾存在未换行长行，等待写入完成");
+			expect(pending.cursor.sourceIntegrityWarning).toBeNull();
+			expect(pending.cursor.complete).toBe(false);
+			await appendFile(transcriptPath, "\n");
+			const completed = await readTaskUserPromptStatisticsTranscriptIncrement({
+				transcriptPath,
+				nativeSessionId: "kimi-unterminated",
+				sourceAgentId: "kimi",
+				cursor: pending.cursor,
+				programmaticSubmissionReceipts: [],
+			});
+			expect(completed.warning).toBeNull();
+			expect(completed.cursor.complete).toBe(true);
+			expect(completed.submissions).toHaveLength(1);
+			expect(completed.submissions[0]?.submittedAtEpochMs).toBe(baseAt);
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
 });

@@ -31,6 +31,7 @@ const MAXIMUM_CACHED_WORK_DATES_PER_CALENDAR = 64_000;
 const RECENT_PART_SPAN_MS = 48 * 3_600_000;
 const HISTORY_SPLIT_ALIGNMENT_MS = 6 * 3_600_000;
 const UNSUPPORTED_AGENT_DISPLAY_NAMES: Record<string, string> = {
+	antigravity: "Antigravity",
 	kimi: "Kimi",
 	cursor: "Cursor",
 	omp: "oh-my-pi",

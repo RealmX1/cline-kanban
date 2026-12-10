@@ -50,6 +50,24 @@ function addBreakdown(
 	target.unpricedTokens += source.unpricedTokens;
 }
 
+function resolveRollingWindowProviderDisplayName(
+	providerId: string,
+	providerDisplayNames: ReadonlyMap<string, string>,
+): string {
+	const direct = providerDisplayNames.get(providerId);
+	if (direct) return direct;
+	if (providerId === "antigravity") return providerDisplayNames.get("google") ?? "Google";
+	if (providerId === "kimi-code") return providerDisplayNames.get("moonshot") ?? "Moonshot";
+	if (providerId === "kimi-custom") return "Kimi 自定义";
+	if (providerId.startsWith("kimi-custom:")) return providerId.slice("kimi-custom:".length);
+	if (providerId === "omp") return "oh-my-pi";
+	if (providerId.startsWith("omp:")) {
+		const innerProviderId = providerId.slice(4);
+		return providerDisplayNames.get(innerProviderId) ?? innerProviderId;
+	}
+	return providerId;
+}
+
 /** 滚动窗口在浏览器端从分钟桶求和；anchor 取运行时生成时刻加本地经过时间，不读设备时钟。 */
 export function summarizeDailyWorkProgressTokenUsageWindow(
 	summary: RuntimeDailyWorkProgressTokenUsageSummary,
@@ -77,7 +95,7 @@ export function summarizeDailyWorkProgressTokenUsageWindow(
 			provider = {
 				...createEmptyBreakdown(),
 				providerId: bucket.providerId,
-				providerDisplayName: providerDisplayNames.get(bucket.providerId) ?? bucket.providerId,
+				providerDisplayName: resolveRollingWindowProviderDisplayName(bucket.providerId, providerDisplayNames),
 				planLabel: bucket.planLabel,
 			};
 			providers.set(key, provider);
