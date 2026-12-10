@@ -5,7 +5,7 @@
 //   snapshot --worktree <dir> --round-dir <dir> --label <review|fix|…> --from <commit>
 //   launch   --seat <codex|agy|claude> --worktree <dir> --round-dir <dir> --prompt-file <file>
 //            [--seat-name <name>] [--profile <default|backup>] [--model <model>] [--effort <effort>]
-//            [--claude-permission-mode <mode>] [--force-recheck-seat] [--dry-run]
+//            [--claude-permission-mode <mode>] [--recheck-justification <text>] [--force-recheck-seat] [--dry-run]
 //   resume   --seat-dir <dir> [--message-file <file>] [--dry-run]
 //   summary  --round-dir <dir> [--min-delivered <n>] [--json]
 //   seats    [--json]
@@ -34,7 +34,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const META_SCHEMA_VERSION = 1;
@@ -955,6 +955,58 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 	return classified.status === "delivered" ? 0 : 1;
 }
 
+const FIX_REVIEW_ROUND_DIR_PATTERN = /^fix-review(?:[-_].+)?$/i;
+
+function roundDirectoryHasDeliveredSeat(roundDirectoryPath) {
+	const seatsDir = join(roundDirectoryPath, "seats");
+	if (!existsSync(seatsDir)) return false;
+	try {
+		for (const entry of readdirSync(seatsDir, { withFileTypes: true })) {
+			if (!entry.isDirectory()) continue;
+			const metaPath = join(seatsDir, entry.name, "meta.json");
+			if (!existsSync(metaPath)) continue;
+			try {
+				if (JSON.parse(readFileSync(metaPath, "utf8"))?.status === "delivered") return true;
+			} catch {
+				// 忽略损坏的 meta.json。
+			}
+		}
+	} catch {
+		return false;
+	}
+	return false;
+}
+
+export function findPriorDeliveredFixReviewRounds(roundDirectoryPath) {
+	const resolvedRound = resolve(roundDirectoryPath);
+	const currentName = basename(resolvedRound);
+	const ancestors = [];
+	let cursor = dirname(resolvedRound);
+	while (cursor && cursor !== dirname(cursor)) {
+		if (FIX_REVIEW_ROUND_DIR_PATTERN.test(basename(cursor))) ancestors.push(cursor);
+		cursor = dirname(cursor);
+	}
+	if (!FIX_REVIEW_ROUND_DIR_PATTERN.test(currentName) && ancestors.length === 0) return [];
+
+	const prior = new Set();
+	for (const ancestor of ancestors) {
+		if (roundDirectoryHasDeliveredSeat(ancestor)) prior.add(basename(ancestor));
+	}
+	const parentDir = dirname(resolvedRound);
+	if (FIX_REVIEW_ROUND_DIR_PATTERN.test(currentName) && existsSync(parentDir)) {
+		try {
+			for (const entry of readdirSync(parentDir, { withFileTypes: true })) {
+				if (!entry.isDirectory() || !FIX_REVIEW_ROUND_DIR_PATTERN.test(entry.name)) continue;
+				const candidate = join(parentDir, entry.name);
+				if (roundDirectoryHasDeliveredSeat(candidate)) prior.add(entry.name);
+			}
+		} catch {
+			// 忽略父目录不可读。
+		}
+	}
+	return [...prior].sort();
+}
+
 async function runLaunch(options) {
 	const seat = requireOption(options, "seat");
 	const selectedProfile = resolveSeatProfileSelection(seat, {
@@ -964,6 +1016,17 @@ async function runLaunch(options) {
 	});
 	const worktreePath = realpathSync(resolve(requireOption(options, "worktree")));
 	const roundDirectoryPath = resolve(requireOption(options, "round-dir"));
+	const recheckJustification =
+		typeof options["recheck-justification"] === "string" ? options["recheck-justification"].trim() : null;
+	if (options["recheck-justification"] !== undefined && !recheckJustification) {
+		throw new Error("--recheck-justification 不能为空");
+	}
+	const priorDeliveredFixReviews = findPriorDeliveredFixReviewRounds(roundDirectoryPath);
+	if (priorDeliveredFixReviews.length > 0 && !recheckJustification) {
+		throw new Error(
+			`检测到已有已交付的修复复审（${priorDeliveredFixReviews.join("、")}）。追加复查前请先回答元问题：该复查是否值得？上一轮是否产出了足够有价值的有效发现？确认值得时请传入 --recheck-justification "<简要依据>"。`,
+		);
+	}
 	const promptText = readFileSync(resolve(requireOption(options, "prompt-file")), "utf8");
 	const seatName = options["seat-name"] ?? seat;
 	if (!/^[a-z0-9-]+$/.test(seatName)) throw new Error("--seat-name 只能用小写字母、数字和连字符");
@@ -988,6 +1051,7 @@ async function runLaunch(options) {
 		usageIsCumulativeAcrossInvocations: seat === "agy",
 		worktree: worktreePath,
 		claudePermissionMode,
+		...(recheckJustification ? { recheckJustification } : {}),
 		removedEnvironmentKeys: removedKeys,
 		status: "running",
 		statusReason: null,
@@ -1007,7 +1071,9 @@ async function runLaunch(options) {
 			model: meta.requestedModel,
 			effort: meta.requestedEffort,
 		});
-		process.stdout.write(`${JSON.stringify({ command, args, cwd: worktreePath, removedEnvironmentKeys: removedKeys }, null, "\t")}\n`);
+		process.stdout.write(
+			`${JSON.stringify({ command, args, cwd: worktreePath, removedEnvironmentKeys: removedKeys, ...(recheckJustification ? { recheckJustification } : {}) }, null, "\t")}\n`,
+		);
 		return 0;
 	}
 	mkdirSync(seatDirectoryPath, { recursive: true });
@@ -1367,7 +1433,18 @@ function requireOption(options, name) {
 const SUBCOMMAND_OPTIONS = {
 	snapshot: { values: ["worktree", "round-dir", "label", "from"], flags: [] },
 	launch: {
-		values: ["seat", "worktree", "round-dir", "prompt-file", "seat-name", "profile", "model", "effort", "claude-permission-mode"],
+		values: [
+			"seat",
+			"worktree",
+			"round-dir",
+			"prompt-file",
+			"seat-name",
+			"profile",
+			"model",
+			"effort",
+			"claude-permission-mode",
+			"recheck-justification",
+		],
 		flags: ["dry-run", "force-recheck-seat"],
 	},
 	resume: { values: ["seat-dir", "message-file"], flags: ["dry-run"] },

@@ -33,7 +33,8 @@
 npm run dev:full         # 首选：运行时 watch + Vite 同开，自动挑空闲端口
 npm run web:dev          # 仅 Vite（4173，/api 代理到 3484）——改 UI 用这个地址才有 HMR
 npm run check:task       # 首选日常验证：biome + 增量 typecheck + 按需 web + 受影响测试（Tier 1）
-npm run check:full       # 显式全量检查（biome + typecheck + 根全套测试，经宿主并发闸门串行；看板 Agent 会话默认拦截裸 check/test）
+npm run check:full       # 显式全量检查（biome + typecheck + 根全套测试；修复循环优先 check:full:incremental 断点补测；看板 Agent 默认拦截裸 check/test）
+npm run train:run        # 单飞基线集中测试列车（推进 last_green_<platform>_sha 并签发可被 local-deploy 0s 复用的收据；失败归因见 train:triage 与 cline-kanban-mainline-test-monitor skill）
 npm run web:typecheck    # web-ui 是独立 tsconfig，根 typecheck 覆盖不到——涉及前端/共享契约时必跑
 npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打包态（非源码态）行为
 ```

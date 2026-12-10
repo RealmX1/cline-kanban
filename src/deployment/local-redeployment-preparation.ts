@@ -19,6 +19,7 @@ import {
 	loadPersistedWorkspaceStateById,
 } from "../state/workspace-state";
 import { createTaskConversationSessionOperationStore } from "../task-conversation-sessions/task-conversation-session-operation-store";
+import { discoverReusableSharedValidationReceiptPathsForCandidate } from "../validation-cache/shared-validation-receipt-store";
 import { localRedeploymentRevocationSchema } from "./local-deployment-execution-contract";
 import { localDeploymentNativeProcessIdentitySchema } from "./local-deployment-process-identity";
 
@@ -550,22 +551,33 @@ export async function createBoundLocalRedeploymentSourceValidationArguments(
 			if (await isBoundPredecessorSourceValidationReportPath(path)) boundPreviousReportPaths.push(path);
 		}
 	}
+	const candidateCheckoutPath = join(directory, "candidate-source-checkout");
+	const discoveredSharedReceiptPaths = existsSync(join(candidateCheckoutPath, ".git"))
+		? await discoverReusableSharedValidationReceiptPathsForCandidate({
+				repositoryPath: candidateCheckoutPath,
+				commitRef: frozen.request.candidateSourceCommit,
+			}).catch(() => [])
+		: [];
+	const combinedEvidencePaths = [
+		...new Set([
+			...(frozen.request.sourceValidationEvidenceFilePaths ?? []).filter(
+				(path) => basename(resolve(path)) !== deploymentSourceValidationReportFilename,
+			),
+			...boundPreviousReportPaths,
+			...discoveredSharedReceiptPaths,
+		]),
+	];
 	return [
 		join(directory, LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME),
 		"--source-checkout-path",
-		join(directory, "candidate-source-checkout"),
+		candidateCheckoutPath,
 		"--candidate-source-commit",
 		frozen.request.candidateSourceCommit,
 		"--runtime-home-directory",
 		frozen.request.runtimeIdentity.runtimeHomeDirectoryPath,
 		"--output-directory",
 		outputDirectory,
-		...[
-			...(frozen.request.sourceValidationEvidenceFilePaths ?? []).filter(
-				(path) => basename(resolve(path)) !== deploymentSourceValidationReportFilename,
-			),
-			...boundPreviousReportPaths,
-		].flatMap((path) => ["--source-validation-evidence-file-path", path]),
+		...combinedEvidencePaths.flatMap((path) => ["--source-validation-evidence-file-path", path]),
 	];
 }
 

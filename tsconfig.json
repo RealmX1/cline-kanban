@@ -12,7 +12,9 @@
     "scripts/codex-acp-owned-app-server-bridge.ts",
     "scripts/run-resource-gated-command.ts",
     "scripts/run-affected-checks.ts",
-    "scripts/profile-vitest-slow-files.ts"
+    "scripts/profile-vitest-slow-files.ts",
+    "scripts/run-incremental-full-check.ts",
+    "scripts/run-mainline-test-train.ts"
   ],
   "exclude": ["dist", "node_modules"]
 }
