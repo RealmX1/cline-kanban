@@ -215,7 +215,14 @@ export class RuntimeStateStreamVersionedReceiver {
 			this.sequenceNumber = message.sequenceNumber;
 			const update = message.update;
 			if (update.type === "projects_patch")
-				return { type: "projects_updated", currentProjectId: next.currentProjectId, projects: next.projects };
+				return {
+					type: "projects_updated",
+					currentProjectId: next.currentProjectId,
+					projects: next.projects,
+					initiatives: next.initiatives,
+					initiativeSnapshotIsAuthoritative:
+						update.initiativeSnapshotIsAuthoritative ?? update.initiatives !== undefined,
+				};
 			if (update.type === "metadata_patch")
 				return {
 					type: "workspace_metadata_updated",

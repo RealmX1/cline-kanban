@@ -108,6 +108,7 @@ function useCrossProjectTaskPinboardPinning(host: CrossProjectRecentlyActiveTask
 				taskIncarnationCreatedAtEpochMs,
 				isEditingExistingPin: false,
 				initialPinReason: "",
+				initialRevisitWithinMs: 259_200_000,
 			});
 		},
 		[],
@@ -153,6 +154,7 @@ function useCrossProjectTaskPinboardPinning(host: CrossProjectRecentlyActiveTask
 				taskIncarnationCreatedAtEpochMs: entry.createdAt,
 				isEditingExistingPin: true,
 				initialPinReason: entry.taskPinboardPinReason ?? "",
+				initialRevisitWithinMs: entry.taskPinboardPinRevisitWithinMs ?? null,
 			});
 		},
 		[host],
@@ -162,7 +164,7 @@ function useCrossProjectTaskPinboardPinning(host: CrossProjectRecentlyActiveTask
 		<TaskPinboardPinReasonDialog
 			request={otherProjectPinReasonDialogRequest}
 			onCancel={() => setOtherProjectPinReasonDialogRequest(null)}
-			onConfirm={(taskId, pinReason) => {
+			onConfirm={(taskId, pinReason, revisitWithinMs) => {
 				const workspaceId = otherProjectPinReasonDialogRequest?.workspaceId;
 				setOtherProjectPinReasonDialogRequest(null);
 				if (!workspaceId) {
@@ -171,6 +173,7 @@ function useCrossProjectTaskPinboardPinning(host: CrossProjectRecentlyActiveTask
 				submitOtherProjectPinStateChange(workspaceId, taskId, {
 					taskPinboardPinAction: "pin_task_card_or_update_pin_reason",
 					taskPinboardPinReason: pinReason,
+					taskPinboardPinRevisitWithinMs: revisitWithinMs,
 				});
 			}}
 		/>

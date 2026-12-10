@@ -27,7 +27,7 @@ _Avoid_: dashboard, global view, left column scope toggle
 _Avoid_: card（它不是 board 卡片，没有 prompt / 动作按钮）
 
 **Pinned（置顶区）**：
-各项目 Task Pinboard 的汇总，只有一种 pin（不另设「面板专用 pin」）。**允许**与下面三区重复；点击后打开任务，并把它在下方区里的那一行滚进视野、脉冲高亮。可折叠（默认展开；展开态与其他分区一起按分区 ID 存在 `kanban.viewing-system-section-expanded-overrides.v1`，旧键 `kanban.cross-project-task-switcher-pinned-section-collapsed.v1` 一次性迁移）。置顶 / 取消置顶 / 改原因一律走 `taskCardAction.setTaskPinboardPinStateOfTaskCard`：当前项目的卡由宿主弹原因对话框、带 overlay；其他项目的卡由面板弹同一个对话框、不带 overlay（结果随广播回来）。
+各项目 Task Pinboard 的汇总，只有一种 pin（不另设「面板专用 pin」）。**允许**与下面三区重复；点击后打开任务，并把它在下方区里的那一行滚进视野、脉冲高亮。Pinned 内按跨 project Initiative 分组并汇总 revisit 到期数； Initiative 是单父结构容器，不继承置顶给成员，也不是另一种 Stage。新置顶默认 3 天 revisit（可改 1 / 7 天或永久），到期保留并优先，不自动清除。可折叠（默认展开；展开态与其他分区一起按分区 ID 存在 `kanban.viewing-system-section-expanded-overrides.v1`，旧键 `kanban.cross-project-task-switcher-pinned-section-collapsed.v1` 一次性迁移）。置顶 / 取消置顶 / 改原因和 revisit 一律走 `taskCardAction.setTaskPinboardPinStateOfTaskCard`：当前项目的卡由宿主弹原因对话框、带 overlay；其他项目的卡由面板弹同一个对话框、不带 overlay（结果随广播回来）。
 
 **Running（运行区）**：
 `turnOwner === "agent"` 且（`liveness === "live"`，或已 park 在等自己派发的后台工作）。重连和自动恢复等待使用独立的等待自动恢复组。Running 还展示共享编辑器中已确认保存且请求启动的任务，字段为 `taskEditorCreationAgentStartupProgress`：按项目、任务 ID、创建时间核对身份，准备状态不修改 session facet。真实会话出现后优先展示会话状态。

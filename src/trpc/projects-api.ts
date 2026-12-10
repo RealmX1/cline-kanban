@@ -1,5 +1,6 @@
 import { readdir, stat } from "node:fs/promises";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { TRPCError } from "@trpc/server";
 import pLimit from "p-limit";
 import type {
 	RuntimeAllProjectsTaskGroupQueryRequest,
@@ -10,6 +11,7 @@ import type {
 	RuntimeCrossProjectTaskSwitcherEntry,
 	RuntimeCrossProjectTaskWorktreeGitMetadata,
 	RuntimeDirectoryListResponse,
+	RuntimeInitiative,
 	RuntimeProjectAddResponse,
 	RuntimeProjectSummary,
 	RuntimeProjectTaskCounts,
@@ -47,10 +49,16 @@ import {
 	assertWorkspaceHasNotBeenConsolidated,
 	duplicateProjectConsolidationDirectory,
 } from "../state/duplicate-project-consolidation-status";
+import { InitiativeIdConflictError, InitiativeNotFoundError, initiativeStore } from "../state/initiative-store";
 import { projectVisualIdentityStore } from "../state/project-visual-identity-store";
-import { recordTaskLastOpenedByUser } from "../state/task-last-opened-by-user-record-store";
+import {
+	recordTaskLastOpenedByUser,
+	recordTaskLastOpenedByUserWithinPausedWrites,
+	withTaskLastOpenedByUserRecordWritesPaused,
+} from "../state/task-last-opened-by-user-record-store";
 import { loadWorkspaceAgentConversationProgressAndOwnershipSnapshot } from "../state/workspace-agent-conversation-progress-observed-at-reader";
 import {
+	getWorkspaceDirectoryLockRequest,
 	listWorkspaceIndexEntries,
 	loadWorkspaceBoardById,
 	loadWorkspaceContext,
@@ -90,6 +98,7 @@ export interface CreateProjectsApiDependencies {
 	buildProjectsPayload: (preferredCurrentProjectId: string | null) => Promise<{
 		currentProjectId: string | null;
 		projects: RuntimeProjectSummary[];
+		initiatives?: RuntimeInitiative[];
 	}>;
 	pickDirectoryPathFromSystemDialog: () => string | null;
 	serverCwd: string;
@@ -126,6 +135,16 @@ const WORKSPACE_BOARD_LOAD_CONCURRENCY_LIMIT = 8;
 
 const workspaceBoardLoadConcurrencyLimiter = pLimit(WORKSPACE_BOARD_LOAD_CONCURRENCY_LIMIT);
 
+async function withInitiativeErrorMapping<T>(operation: () => Promise<T>): Promise<T> {
+	try {
+		return await operation();
+	} catch (error) {
+		if (error instanceof InitiativeNotFoundError) throw new TRPCError({ code: "NOT_FOUND", message: error.message });
+		if (error instanceof InitiativeIdConflictError) throw new TRPCError({ code: "CONFLICT", message: error.message });
+		throw error;
+	}
+}
+
 export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeTrpcContext["projectsApi"] {
 	const filesystemRoot = resolve(deps.serverCwd, "/");
 	const consolidation = deps.duplicateProjectConsolidationService;
@@ -142,6 +161,22 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 	});
 
 	return {
+		listInitiatives: async () => ({ initiatives: await initiativeStore.list() }),
+		createInitiative: async (input) => {
+			const initiative = await withInitiativeErrorMapping(() => initiativeStore.create(input));
+			void deps.broadcastRuntimeProjectsUpdated(null);
+			return initiative;
+		},
+		updateInitiative: async (input) => {
+			const initiative = await withInitiativeErrorMapping(() => initiativeStore.update(input));
+			void deps.broadcastRuntimeProjectsUpdated(null);
+			return initiative;
+		},
+		setInitiativeArchived: async (input) => {
+			const initiative = await withInitiativeErrorMapping(() => initiativeStore.setArchived(input));
+			void deps.broadcastRuntimeProjectsUpdated(null);
+			return initiative;
+		},
 		previewDuplicateProjectConsolidation: consolidation.preview,
 		consolidateDuplicateProject: async (input, evidence) => {
 			// 合并会改写任务归属：任一侧还有未结束的跨实例迁出或认领时不合并。
@@ -496,12 +531,32 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 			if (!isRegisteredWorkspace) {
 				return { recorded: false };
 			}
-			const recorded = await recordTaskLastOpenedByUser(input.workspaceId, input.taskId, (deps.now ?? Date.now)());
-			if (recorded) {
-				// 「我最后打开」进 projects_updated 的跨项目切换面板条目；其他标签页 / origin 据此重排。
-				void deps.broadcastRuntimeProjectsUpdated(null);
-			}
-			return { recorded };
+			const record = async (write: () => Promise<boolean>): Promise<RuntimeRecordTaskOpenedByUserResponse> => {
+				const recorded = await write();
+				if (recorded) {
+					// 「我最后打开」进 projects_updated 的跨项目切换面板条目；其他标签页 / origin 据此重排。
+					void deps.broadcastRuntimeProjectsUpdated(null);
+				}
+				return { recorded };
+			};
+			if (input.taskIncarnationCreatedAtEpochMs === undefined)
+				return record(() => recordTaskLastOpenedByUser(input.workspaceId, input.taskId, (deps.now ?? Date.now)()));
+			return await withTaskLastOpenedByUserRecordWritesPaused([input.workspaceId], async () =>
+				lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(input.workspaceId), async () => {
+					const board = await loadWorkspaceBoardById(input.workspaceId);
+					const card = board.columns
+						.flatMap((column) => column.cards)
+						.find((candidate) => candidate.id === input.taskId);
+					if (card?.createdAt !== input.taskIncarnationCreatedAtEpochMs) return { recorded: false };
+					return record(() =>
+						recordTaskLastOpenedByUserWithinPausedWrites(
+							input.workspaceId,
+							input.taskId,
+							(deps.now ?? Date.now)(),
+						),
+					);
+				}),
+			);
 		},
 		listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon: async (
 			input?: RuntimeCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizonRequest,

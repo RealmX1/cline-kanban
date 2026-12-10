@@ -67,7 +67,7 @@ function ViewingSystemHomePageHeader({
 				</span>
 				<ViewingSystemProjectDeviceFilter model={model} />
 			</div>
-			<div className="ml-auto flex shrink-0 items-center gap-1.5">
+			<div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5">
 				<ViewingSystemViewControls model={model} />
 				{/* 建卡：对话框带目标项目字段（Task Creation Target Project），默认上下文项目，不切项目。 */}
 				{host.onRequestCreateTaskInBoardScope ? (

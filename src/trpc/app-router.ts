@@ -87,6 +87,11 @@ import type {
 	RuntimeHookIngestResponse,
 	RuntimeIngestExploratoryFindingCandidateRequest,
 	RuntimeIngestExploratoryFindingCandidateResponse,
+	RuntimeInitiative,
+	RuntimeInitiativeArchiveRequest,
+	RuntimeInitiativeCreateRequest,
+	RuntimeInitiativeListResponse,
+	RuntimeInitiativeUpdateRequest,
 	RuntimeKanbanCliTaskBoardMutationRequest,
 	RuntimeKanbanCliTaskBoardMutationResponse,
 	RuntimeListAgentRaisedPendingUserDecisionsRequest,
@@ -160,6 +165,8 @@ import type {
 	RuntimeTaskCardActionRestoreFromDoneResponse,
 	RuntimeTaskCardActionResumeMainAgentSessionRequest,
 	RuntimeTaskCardActionResumeMainAgentSessionResponse,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipRequest,
+	RuntimeTaskCardActionSetTaskInitiativeMembershipResponse,
 	RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 	RuntimeTaskCardActionSetTaskPinboardPinStateResponse,
 	RuntimeTaskCardActionStartAgentSessionRequest,
@@ -345,6 +352,11 @@ import {
 	runtimeHookIngestResponseSchema,
 	runtimeIngestExploratoryFindingCandidateRequestSchema,
 	runtimeIngestExploratoryFindingCandidateResponseSchema,
+	runtimeInitiativeArchiveRequestSchema,
+	runtimeInitiativeCreateRequestSchema,
+	runtimeInitiativeListResponseSchema,
+	runtimeInitiativeSchema,
+	runtimeInitiativeUpdateRequestSchema,
 	runtimeKanbanCliTaskBoardMutationRequestSchema,
 	runtimeKanbanCliTaskBoardMutationResponseSchema,
 	runtimeListAgentRaisedPendingUserDecisionsRequestSchema,
@@ -430,6 +442,8 @@ import {
 	runtimeTaskCardActionResumeMainAgentSessionResponseSchema,
 	runtimeTaskCardActionSetShelvingStateRequestSchema,
 	runtimeTaskCardActionSetShelvingStateResponseSchema,
+	runtimeTaskCardActionSetTaskInitiativeMembershipRequestSchema,
+	runtimeTaskCardActionSetTaskInitiativeMembershipResponseSchema,
 	runtimeTaskCardActionSetTaskPinboardPinStateRequestSchema,
 	runtimeTaskCardActionSetTaskPinboardPinStateResponseSchema,
 	runtimeTaskCardActionStartAgentSessionRequestSchema,
@@ -989,7 +1003,7 @@ export interface RuntimeTrpcContext {
 	browserViewingPeerKanbanInstanceProjectId?: string | null;
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
-	// 浏览器来源头标记（Origin / Sec-Fetch-Site / Sec-Fetch-Mode）：用于高危本机控制面写操作强制校验页面加载 Nonce。
+	// 浏览器来源头标记（Origin / Sec-Fetch-Site / Sec-Fetch-Dest / Sec-Fetch-User / Referer / 非默认 cors 的 Sec-Fetch-Mode）：用于高危本机控制面写操作强制校验页面加载 Nonce。
 	hasBrowserRequestOriginHeaders?: boolean;
 	// 请求发起方的行动者证据（dd2db 1a）：CLI 调用环境声明头；1a.3 起再加页面加载 nonce。
 	kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence;
@@ -1489,8 +1503,17 @@ export interface RuntimeTrpcContext {
 			input: RuntimeTaskCardActionSetTaskPinboardPinStateRequest,
 			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
 		) => Promise<RuntimeTaskCardActionSetTaskPinboardPinStateResponse>;
+		setTaskInitiativeMembershipOfTaskCard: (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: RuntimeTaskCardActionSetTaskInitiativeMembershipRequest,
+			kanbanRequestOriginActorEvidence: KanbanRequestOriginActorEvidence,
+		) => Promise<RuntimeTaskCardActionSetTaskInitiativeMembershipResponse>;
 	};
 	projectsApi: {
+		listInitiatives: () => Promise<RuntimeInitiativeListResponse>;
+		createInitiative: (input: RuntimeInitiativeCreateRequest) => Promise<RuntimeInitiative>;
+		updateInitiative: (input: RuntimeInitiativeUpdateRequest) => Promise<RuntimeInitiative>;
+		setInitiativeArchived: (input: RuntimeInitiativeArchiveRequest) => Promise<RuntimeInitiative>;
 		getAllProjectsTaskGroupQuerySnapshot: (
 			input: RuntimeAllProjectsTaskGroupQueryRequest,
 		) => Promise<RuntimeAllProjectsTaskGroupQuerySnapshot>;
@@ -3442,9 +3465,38 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 				ctx.kanbanRequestOriginActorEvidence,
 			);
 		}),
+	setTaskInitiativeMembershipOfTaskCard: workspaceProcedure
+		.input(runtimeTaskCardActionSetTaskInitiativeMembershipRequestSchema)
+		.output(
+			runtimeTaskCardActionSetTaskInitiativeMembershipResponseSchema.transform(
+				projectTaskSessionLaunchDetailsForLocalBrowserAction,
+			),
+		)
+		.mutation(({ ctx, input }) =>
+			ctx.taskCardActionApi.setTaskInitiativeMembershipOfTaskCard(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			),
+		),
 });
 
 const runtimeApplicationProjectsProcedureRouter = t.router({
+	listInitiatives: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.output(runtimeInitiativeListResponseSchema)
+		.query(({ ctx }) => ctx.projectsApi.listInitiatives()),
+	createInitiative: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeCreateRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.createInitiative(input)),
+	updateInitiative: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeUpdateRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.updateInitiative(input)),
+	setInitiativeArchived: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
+		.input(runtimeInitiativeArchiveRequestSchema)
+		.output(runtimeInitiativeSchema)
+		.mutation(({ ctx, input }) => ctx.projectsApi.setInitiativeArchived(input)),
 	previewDuplicateConsolidation: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(duplicateProjectConsolidationPreviewRequestSchema)
 		.output(duplicateProjectConsolidationPreviewSchema)

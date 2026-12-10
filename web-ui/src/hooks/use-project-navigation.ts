@@ -55,6 +55,8 @@ export interface UseProjectNavigationResult {
 	pendingNativeGitInitPath: string | null;
 	currentProjectId: string | null;
 	projects: ReturnType<typeof useRuntimeStateStream>["projects"];
+	initiatives: ReturnType<typeof useRuntimeStateStream>["initiatives"];
+	hasAuthoritativeInitiativeSnapshot: ReturnType<typeof useRuntimeStateStream>["hasAuthoritativeInitiativeSnapshot"];
 	workspaceState: ReturnType<typeof useRuntimeStateStream>["workspaceState"];
 	workspaceMetadata: ReturnType<typeof useRuntimeStateStream>["workspaceMetadata"];
 	latestTaskChatMessage: ReturnType<typeof useRuntimeStateStream>["latestTaskChatMessage"];
@@ -113,6 +115,8 @@ export function useProjectNavigation({
 	const {
 		currentProjectId,
 		projects,
+		initiatives,
+		hasAuthoritativeInitiativeSnapshot,
 		workspaceState,
 		workspaceMetadata,
 		latestTaskChatMessage,
@@ -476,6 +480,8 @@ export function useProjectNavigation({
 		pendingNativeGitInitPath: pendingGitInitPath,
 		currentProjectId,
 		projects,
+		initiatives,
+		hasAuthoritativeInitiativeSnapshot,
 		workspaceState,
 		workspaceMetadata,
 		latestTaskChatMessage,

@@ -1249,6 +1249,9 @@ describe("prepareAgentLaunch hook strategies", () => {
 					},
 				});
 				expect(spawnRequests[0].args).toContain(parentNativeSessionId);
+				// 首次 fork 启动在 prepareAgentLaunch 前后各复验一次来源，避免过期来源触发准备副作用或竞态 spawn。
+				expect(revalidateForkSource).toHaveBeenCalledTimes(2);
+				revalidateForkSource.mockClear();
 				manager.applyAgentNativeConversationSessionIdentity("crashed-fork-child", {
 					sourceAgentId: agentId,
 					nativeSessionId: childNativeSessionId,
@@ -1275,7 +1278,7 @@ describe("prepareAgentLaunch hook strategies", () => {
 				restarted.onData(Buffer.from("model: fixture\r\n› "));
 				await vi.advanceTimersByTimeAsync(5_000);
 				expect(handles[1].write).not.toHaveBeenCalled();
-				expect(revalidateForkSource).toHaveBeenCalledTimes(1);
+				expect(revalidateForkSource).not.toHaveBeenCalled();
 			} finally {
 				manager.markInterruptedAndStopAll();
 				manager.dispose();
