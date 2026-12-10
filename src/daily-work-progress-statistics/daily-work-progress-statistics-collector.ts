@@ -5,6 +5,7 @@ import {
 	resolveVerifiedAntigravityNativeTranscriptPath,
 } from "../agent-session-history/antigravity-native-transcript";
 import { readTranscriptRecord } from "../agent-session-history/bounded-agent-transcript-reader";
+import { resolveExactKimiMainWirePath } from "../agent-session-history/kimi-native-transcript";
 import type { RuntimeDailyWorkProgressSummary } from "../core/api-contract";
 import type { CommittedInterWorkUnitRelationLedgerEvent } from "../core/inter-work-unit-relation-ledger-event-contract";
 import {
@@ -30,6 +31,7 @@ import {
 } from "./programmatic-prompt-receipt-workspace-read-cache";
 import {
 	createEmptyTaskUserPromptStatisticsCursor,
+	isTaskUserPromptStatisticsCursorParserOutdated,
 	readTaskUserPromptStatisticsTranscriptIncrement,
 } from "./task-user-prompt-statistics-transcript-reader";
 
@@ -39,6 +41,10 @@ export interface DailyWorkProgressCollectionResult {
 	hasPendingHistoricalReads: boolean;
 	/** 最近一次发现轮次里仍是活会话的来源；token 采集用它优先读取。 */
 	activeSourceIdentityKeys?: string[];
+	/** 本轮发现的缺少可核验原生转录且暂不支持逐请求 token 统计的代理（如 ACP 型 omp、Cursor 等）。 */
+	unsupportedTokenUsageAgentIdsByWorkspaceId?: Record<string, string[]>;
+	/** 升级重扫期间因命中程序化回执而撤回的历史误计事实数。 */
+	retractedFactCount?: number;
 }
 export type DailyWorkProgressCollector = (
 	state: DailyWorkProgressStatisticsStore,
@@ -133,6 +139,8 @@ export function applyCommittedLedgerEventToDailyWorkProgressStatistics(
 	return eventId;
 }
 
+const TOKEN_USAGE_SUPPORTED_TRANSCRIPT_AGENT_IDS = new Set(["claude", "codex", "antigravity", "kimi", "omp"]);
+
 /** 账本按全局序号追赶；转录按字节偏移追赶，后台每批主动让出事件循环。 */
 export function createDailyWorkProgressStatisticsCollector(
 	options: { now?: () => number } = {},
@@ -164,10 +172,14 @@ export function createDailyWorkProgressStatisticsCollector(
 	let lastWorkspaceDiscoveryAt = -Infinity;
 	let sourceRoundRobinOffset = 0;
 	let activeIdentityKeys = new Set<string>();
+	let unsupportedTokenUsageAgentIdsByWorkspaceId: Record<string, string[]> = {};
 	const temporarilyUnreadableSourceKeys = new Set<string>();
+	// 记住已由确认送达回执撤回的程序化提交，避免跨项目复用同一原生转录时另一来源把它重新写成真人输入。
+	const retractedProgrammaticEventIds = new Set<string>();
 	return async (state) => {
 		const programmaticReceiptsByWorkspace = new Map<string, Awaited<ReturnType<typeof readWorkspaceReceipts>>>();
 		const liveFactEventIds: string[] = [];
+		let retractedFactCount = 0;
 		let hasPendingHistoricalReads = false;
 		if (now() - lastWorkspaceDiscoveryAt >= 10_000) {
 			const entries = await measureDailyWorkProgressAsynchronousStage("project_discovery", () =>
@@ -175,8 +187,10 @@ export function createDailyWorkProgressStatisticsCollector(
 			);
 			projects = entries.map((entry) => ({ workspaceId: entry.workspaceId, projectName: basename(entry.repoPath) }));
 			activeIdentityKeys = new Set();
+			const nextUnsupportedTokenUsageAgentIdsByWorkspaceId: Record<string, string[]> = {};
 			for (const entry of entries) {
 				const warnings: string[] = [];
+				const unsupportedTokenUsageAgents = new Set<string>();
 				state.workspacePromptSourceInventoryDiscoveryCompleted[entry.workspaceId] = false;
 				try {
 					const [board, summaries, injections] = await Promise.all([
@@ -225,9 +239,18 @@ export function createDailyWorkProgressStatisticsCollector(
 								? await resolveVerifiedAntigravityNativeTranscriptPath({
 										conversationId: identity.nativeSessionId,
 									})
-								: identity?.transcriptPath;
+								: identity?.sourceAgentId === "kimi" && !identity.transcriptPath
+									? await resolveExactKimiMainWirePath({ summary }).catch(() => null)
+									: identity?.transcriptPath;
 						if (!identity || !resolvedTranscriptPath) {
 							warnings.push("部分已启动任务缺少可确认的原生转录");
+							const candidateAgentId = identity?.sourceAgentId ?? summary.agentId;
+							if (
+								candidateAgentId &&
+								(summary.sessionTransport === "acp_stdio_subprocess" ||
+									!TOKEN_USAGE_SUPPORTED_TRANSCRIPT_AGENT_IDS.has(candidateAgentId))
+							)
+								unsupportedTokenUsageAgents.add(candidateAgentId);
 							continue;
 						}
 						const key = JSON.stringify([entry.workspaceId, identity.sourceAgentId, identity.nativeSessionId]);
@@ -255,8 +278,13 @@ export function createDailyWorkProgressStatisticsCollector(
 					warnings.push("部分项目的任务历史暂时不可读");
 				}
 				state.workspaceWarnings[entry.workspaceId] = [...new Set(warnings)];
+				if (unsupportedTokenUsageAgents.size > 0)
+					nextUnsupportedTokenUsageAgentIdsByWorkspaceId[entry.workspaceId] = [
+						...unsupportedTokenUsageAgents,
+					].sort();
 				await setImmediate();
 			}
+			unsupportedTokenUsageAgentIdsByWorkspaceId = nextUnsupportedTokenUsageAgentIdsByWorkspaceId;
 			lastWorkspaceDiscoveryAt = now();
 		}
 		try {
@@ -287,12 +315,17 @@ export function createDailyWorkProgressStatisticsCollector(
 				];
 		}
 		const allKeys = Object.keys(state.nativeSourcesByIdentityKey);
-		const incomplete = allKeys.filter(
-			(key) =>
-				!state.transcriptCursorsByIdentityKey[key]?.complete &&
-				!state.transcriptCursorsByIdentityKey[key]?.rejectedDescendantSession &&
-				!temporarilyUnreadableSourceKeys.has(key),
-		);
+		const incomplete = allKeys.filter((key) => {
+			const source = state.nativeSourcesByIdentityKey[key];
+			const cursor = state.transcriptCursorsByIdentityKey[key];
+			return (
+				(!cursor?.complete ||
+					(source !== undefined &&
+						isTaskUserPromptStatisticsCursorParserOutdated(source.sourceAgentId, cursor))) &&
+				!cursor?.rejectedDescendantSession &&
+				!temporarilyUnreadableSourceKeys.has(key)
+			);
+		});
 		const rotated = allKeys.length
 			? [...allKeys.slice(sourceRoundRobinOffset), ...allKeys.slice(0, sourceRoundRobinOffset)]
 			: [];
@@ -342,6 +375,14 @@ export function createDailyWorkProgressStatisticsCollector(
 							source.kanbanConversationSessionId ?? source.taskId,
 						) ?? emptyReceiptTimeIndex)
 					: undefined;
+			const confirmedDeliveredProgrammaticReceiptTimeIndex =
+				receiptIndexEnabled && workspaceReceipts && !Array.isArray(workspaceReceipts)
+					? (receiptReadCache.findConfirmedDelivered(
+							workspaceReceipts,
+							source.taskId,
+							source.kanbanConversationSessionId ?? source.taskId,
+						) ?? emptyReceiptTimeIndex)
+					: undefined;
 			const programmaticSubmissionReceipts =
 				workspaceReceipts && !Array.isArray(workspaceReceipts)
 					? receiptReadCache.findReceipts(
@@ -363,12 +404,36 @@ export function createDailyWorkProgressStatisticsCollector(
 								promptSha256: receipt.prompt_sha256,
 								confirmedAtEpochMs: Date.parse(receipt.terminal_delivery_status_updated_at),
 							}));
+			const confirmedDeliveredProgrammaticSubmissionReceipts =
+				workspaceReceipts && !Array.isArray(workspaceReceipts)
+					? receiptReadCache.findConfirmedDeliveredReceipts(
+							workspaceReceipts,
+							source.taskId,
+							source.kanbanConversationSessionId ?? source.taskId,
+						)
+					: (Array.isArray(workspaceReceipts) ? workspaceReceipts : [])
+							.filter(
+								(receipt) =>
+									receipt.task_id === source.taskId &&
+									doesTaskMessageInjectionRecordMatchRequestedConversationSession(
+										receipt,
+										source.kanbanConversationSessionId ?? source.taskId,
+									) &&
+									(receipt.terminal_delivery_status === "delivered_and_submit_confirmed" ||
+										receipt.terminal_delivery_status === "delivered_queued_behind_active_agent_turn"),
+							)
+							.map((receipt) => ({
+								promptSha256: receipt.prompt_sha256,
+								confirmedAtEpochMs: Date.parse(receipt.terminal_delivery_status_updated_at),
+							}));
 			const result = await measureDailyWorkProgressAsynchronousStage("transcript_increment", () =>
 				readTaskUserPromptStatisticsTranscriptIncrement({
 					...source,
 					cursor: state.transcriptCursorsByIdentityKey[key] ?? createEmptyTaskUserPromptStatisticsCursor(),
 					programmaticSubmissionReceipts,
 					programmaticReceiptTimeIndex,
+					confirmedDeliveredProgrammaticSubmissionReceipts,
+					confirmedDeliveredProgrammaticReceiptTimeIndex,
 					codexHistoryReadCache,
 				}),
 			);
@@ -380,6 +445,14 @@ export function createDailyWorkProgressStatisticsCollector(
 				complete: (!result.warning || excludedDescendantSession) && result.cursor.complete,
 			};
 			if (!result.warning && !result.cursor.complete && !excludedDescendantSession) hasPendingHistoricalReads = true;
+			for (const retractedSubmissionId of result.retractedSubmissionIds ?? []) {
+				const retractedEventId = `prompt:${retractedSubmissionId}`;
+				retractedProgrammaticEventIds.add(retractedEventId);
+				if (retractedEventId in state.factsByEventId) {
+					delete state.factsByEventId[retractedEventId];
+					retractedFactCount += 1;
+				}
+			}
 			const effectiveTaskIncarnationCreatedAtEpochMs =
 				source.sourceAgentId === "antigravity"
 					? alignEpochMsFloorToAntigravitySecondPrecision(source.taskIncarnationCreatedAtEpochMs)
@@ -388,7 +461,7 @@ export function createDailyWorkProgressStatisticsCollector(
 				// 显式复用外部会话时，建卡以前的转录属于先前工作，不能记到新任务。
 				if (submission.submittedAtEpochMs < effectiveTaskIncarnationCreatedAtEpochMs) continue;
 				const eventId = `prompt:${submission.submissionId}`;
-				if (state.factsByEventId[eventId]) continue;
+				if (retractedProgrammaticEventIds.has(eventId) || state.factsByEventId[eventId]) continue;
 				state.factsByEventId[eventId] = {
 					// 事实只写持久契约字段；来源扩展字段会在下轮校验被剥离，导致迟到的清理写入。
 					...(canonicalRecordPersistenceEnabled
@@ -407,12 +480,26 @@ export function createDailyWorkProgressStatisticsCollector(
 			}
 			await setImmediate();
 		}
-		if (allKeys.some((key) => !state.transcriptCursorsByIdentityKey[key])) hasPendingHistoricalReads = true;
+		if (
+			allKeys.some((key) => {
+				if (temporarilyUnreadableSourceKeys.has(key)) return false;
+				const source = state.nativeSourcesByIdentityKey[key];
+				const cursor = state.transcriptCursorsByIdentityKey[key];
+				if (cursor?.rejectedDescendantSession) return false;
+				return (
+					!cursor ||
+					(source !== undefined && isTaskUserPromptStatisticsCursorParserOutdated(source.sourceAgentId, cursor))
+				);
+			})
+		)
+			hasPendingHistoricalReads = true;
 		return {
 			projects,
 			liveFactEventIds,
 			hasPendingHistoricalReads,
 			activeSourceIdentityKeys: [...activeIdentityKeys],
+			unsupportedTokenUsageAgentIdsByWorkspaceId,
+			...(retractedFactCount > 0 ? { retractedFactCount } : {}),
 		};
 	};
 }

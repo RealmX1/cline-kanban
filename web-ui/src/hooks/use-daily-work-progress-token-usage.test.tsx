@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { describeDailyWorkProgressTokenUsageProvider } from "@/components/daily-work-progress-token-usage";
 import { summarizeDailyWorkProgressTokenUsageWindow } from "@/hooks/use-daily-work-progress-token-usage";
 import type { RuntimeDailyWorkProgressTokenUsageSummary } from "@/runtime/types";
 
@@ -80,5 +81,44 @@ describe("token 滚动窗口", () => {
 		expect(summarizeDailyWorkProgressTokenUsageWindow(fixture(), "1h", anchor + 30 * 60_000).total.totalTokens).toBe(
 			4,
 		);
+	});
+	it("滚动窗口把 antigravity、kimi-code 与 omp:* 映射到与今日一致的 Provider 显示名", () => {
+		const summary: RuntimeDailyWorkProgressTokenUsageSummary = {
+			...fixture(),
+			priceSnapshot: {
+				asOfDate: "2026-12-10",
+				sources: [
+					{ providerId: "anthropic", displayName: "Anthropic", sourceUrl: "https://example.invalid/a" },
+					{ providerId: "openai", displayName: "OpenAI", sourceUrl: "https://example.invalid/o" },
+					{ providerId: "google", displayName: "Google", sourceUrl: "https://example.invalid/g" },
+					{ providerId: "moonshot", displayName: "Moonshot", sourceUrl: "https://example.invalid/m" },
+				],
+			},
+			recentMinuteBuckets: [
+				bucket(10, "antigravity", 300, 0.3),
+				bucket(8, "kimi-code", 200, 0.2),
+				bucket(6, "omp:openai", 100, 0.1),
+				bucket(5, "kimi-custom:openrouter", 80, 0),
+				bucket(4, "kimi-custom", 60, 0),
+				bucket(3, "omp", 50, 0),
+			],
+		};
+		const lastHour = summarizeDailyWorkProgressTokenUsageWindow(summary, "1h", generatedAt);
+		expect(lastHour.providers.map((provider) => [provider.providerId, provider.providerDisplayName])).toEqual([
+			["antigravity", "Google"],
+			["kimi-code", "Moonshot"],
+			["omp:openai", "OpenAI"],
+			["kimi-custom:openrouter", "openrouter"],
+			["kimi-custom", "Kimi 自定义"],
+			["omp", "oh-my-pi"],
+		]);
+		expect(lastHour.providers.map((provider) => describeDailyWorkProgressTokenUsageProvider(provider))).toEqual([
+			"Google（Antigravity）",
+			"Moonshot（Kimi Code）",
+			"OpenAI（oh-my-pi）",
+			"openrouter（Kimi 自定义）",
+			"Kimi 自定义",
+			"oh-my-pi",
+		]);
 	});
 });
