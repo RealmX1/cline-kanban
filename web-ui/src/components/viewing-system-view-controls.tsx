@@ -115,14 +115,14 @@ export function ViewingSystemViewControls({
 						data-viewing-system-grouping-mode={groupingMode}
 						data-viewing-system-activity-window={activityWindow}
 						className={cn(
-							"inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border-bright bg-surface-2 px-2 text-xs text-text-primary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent",
+							"inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border-bright bg-surface-2 px-1.5 text-[11px] text-text-primary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent",
 							className,
 						)}
 					>
 						{extendedActivityHorizonLoadState === "loading" ? (
-							<Spinner size={12} />
+							<Spinner size={11} />
 						) : (
-							<LayoutList size={13} aria-hidden />
+							<LayoutList size={12} aria-hidden />
 						)}
 						<span className="whitespace-nowrap">{triggerSummary}</span>
 					</button>

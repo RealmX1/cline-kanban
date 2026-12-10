@@ -188,10 +188,10 @@ test("Pinned 固定在列表上方且内部限高滚动，重复任务只有真�
 		'.kb-stage-header-rail[data-edge="top"] [data-focus-view-group-header-rail-entry="pinned"]',
 	);
 	await expect(collapsedPinned).toBeVisible();
-	expect((await collapsedPinned.boundingBox())!.height).toBe(26);
+	expect((await collapsedPinned.boundingBox())!.height).toBe(22);
 	await expect(collapsedPinned.locator("[data-cross-project-task-switcher-task-id]")).toHaveCount(0);
 	const running = page.getByTestId("cross-project-task-switcher-section-running");
-	expect((await running.boundingBox())!.height).toBe(30);
+	expect((await running.boundingBox())!.height).toBe(24);
 	await expect(running.locator(":scope > div")).toHaveCount(1);
 });
 
@@ -225,27 +225,65 @@ test("分组标题跳到上方 rail 下沿，吸顶与行内箭头共用折叠�
 	await expect(page.locator(anchorSelector)).toHaveCount(1);
 });
 
-test("搜索命中的分组外任务固定保留完整卡片与操作，滚动不遮挡当前归属", async ({ page }) => {
+test("搜索命中的分组外任务默认缩略、标题紧凑，支持 hover 悬浮展开与手动展开收起且不挤压列表", async ({ page }) => {
 	await searchAndOpen(page, "分组外目标任务");
 	const fallback = page.locator("[data-cross-project-focused-task-outside-sections]");
+	const fallbackHeader = fallback.locator("section[aria-label='当前聚焦任务'] > div").first();
+	const fallbackRow = fallback.locator(rowSelector);
 	await expect(fallback).toContainText("分组外目标任务");
 	await expect(fallback).toContainText("project-a");
-	const initialBounds = await fallback.boundingBox();
+	expect((await fallbackHeader.boundingBox())!.height).toBe(22);
+	await expect(fallbackRow).toHaveAttribute(
+		"data-cross-project-task-switcher-row-in-place-expansion-state",
+		"compact_row",
+	);
+	await expect(fallback.getByTestId("cross-project-task-switcher-full-task-card")).toHaveCount(0);
+	await expect(fallback).not.toContainText("仅在展开后展示完整简介");
+	const initialBounds = (await fallback.boundingBox())!;
+	const scrollBoundsBeforeHover = (await page.locator(scrollContainerSelector).boundingBox())!;
 	await setPanelScroll(page, "end");
 	await expect(fallback).toBeVisible();
 	expect(await fallback.boundingBox()).toEqual(initialBounds);
 	await expect(page.locator(stickySelector)).toHaveCount(0);
-	await fallback.hover();
-	await (await taskCardActionToolbar(fallback))
+
+	// hover 悬浮展开覆盖下方列表，不改变下方滚动区几何，且完整卡片动作可用。
+	await fallbackRow.hover();
+	await expect(fallbackRow).toHaveAttribute(
+		"data-cross-project-task-switcher-row-in-place-expansion-state",
+		"expanded_in_place_by_hover",
+	);
+	const floatingCard = fallbackRow.locator("[data-cross-project-task-switcher-hover-floating-card]");
+	await expect(floatingCard).toBeVisible();
+	expect((await page.locator(scrollContainerSelector).boundingBox())!.y).toBe(scrollBoundsBeforeHover.y);
+	await (await taskCardActionToolbar(fallbackRow))
 		.getByRole("button", { name: "Move task to validation", exact: true })
 		.click();
 	await expect(page.getByLabel("动作结果")).toHaveText("validation:project-a:outside");
-	await (await taskCardActionToolbar(fallback))
+	await (await taskCardActionToolbar(fallbackRow))
 		.getByRole("button", { name: "View original prompt", exact: true })
 		.click();
 	await expect(page.getByRole("dialog")).toContainText("原始任务需求：分组外目标任务");
 	await page.keyboard.press("Escape");
+	await expect(page.getByRole("dialog")).toHaveCount(0);
 	await expect(fallback).toBeVisible();
+
+	// 手动固定展开高度大于缩略态，点击收起回到缩略态。
+	await (await taskCardActionToolbar(fallbackRow))
+		.getByRole("button", { name: "Keep expanded in list", exact: true })
+		.click();
+	await expect(fallbackRow).toHaveAttribute(
+		"data-cross-project-task-switcher-row-in-place-expansion-state",
+		"kept_expanded_in_list",
+	);
+	const expandedBounds = (await fallback.boundingBox())!;
+	expect(expandedBounds.height).toBeGreaterThan(initialBounds.height);
+	await (await taskCardActionToolbar(fallbackRow))
+		.getByRole("button", { name: "Collapse to compact row", exact: true })
+		.click();
+	await expect(fallbackRow).toHaveAttribute(
+		"data-cross-project-task-switcher-row-in-place-expansion-state",
+		"compact_row",
+	);
 	await expect(page.locator(anchorSelector)).toHaveCount(1);
 });
 
@@ -437,20 +475,30 @@ test("跨项目同号任务搜索在途只显示目标占位，取消可回原�
 	await searchAndOpen(page, "分组外目标任务");
 	await searchAndOpen(page, "跨项目同号目标任务", true);
 	await expect(page.locator("[data-cross-project-focused-task-outside-sections]")).toContainText("正在加载目标任务");
-	await expect(
-		page.locator('[data-task-card-render-role="focused_task_card_copy_in_cross_project_task_switcher"]'),
-	).toHaveCount(0);
+	await expect(page.locator("[data-cross-project-focused-task-outside-sections]")).not.toContainText("分组外目标任务");
+	await expect(page.locator(`[data-cross-project-focused-task-outside-sections] ${rowSelector}`)).toHaveCount(0);
 	await page.getByRole("button", { name: "取消跨项目跳转", exact: true }).click();
 	await expect(page.locator("[data-cross-project-focused-task-outside-sections]")).toContainText("分组外目标任务");
 	await searchAndOpen(page, "跨项目同号目标任务", true);
 	await page.getByRole("button", { name: "完成跨项目加载", exact: true }).click();
 	const target = page.locator("[data-cross-project-focused-task-outside-sections]");
+	const targetRow = target.locator(rowSelector);
 	await expect(target).toContainText("跨项目同号目标任务");
 	await expect(target).toContainText("project-b");
 	await expect(target).toContainText("已结案");
 	await expect(target).not.toContainText("分组外目标任务");
-	await target.hover();
-	await (await taskCardActionToolbar(target)).getByRole("button", { name: "重新打开已结案任务", exact: true }).click();
+	await expect(targetRow).toHaveAttribute(
+		"data-cross-project-task-switcher-row-in-place-expansion-state",
+		"compact_row",
+	);
+	await targetRow.hover();
+	await expect(targetRow).toHaveAttribute(
+		"data-cross-project-task-switcher-row-in-place-expansion-state",
+		"expanded_in_place_by_hover",
+	);
+	await (await taskCardActionToolbar(targetRow))
+		.getByRole("button", { name: "重新打开已结案任务", exact: true })
+		.click();
 	await expect(page.getByLabel("动作结果")).toHaveText("restore:project-b:outside");
 	await expect(page.locator(anchorSelector)).toHaveCount(1);
 });

@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InitiativeManagerDialog } from "@/components/initiative-manager-dialog";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeInitiative } from "@/runtime/types";
 
 const model = vi.hoisted(() => ({
@@ -45,11 +46,15 @@ describe("InitiativeManagerDialog", () => {
 		model.createInitiative.mockReset().mockResolvedValue(initiative);
 		model.updateInitiative.mockReset().mockResolvedValue(initiative);
 		model.setInitiativeArchived.mockReset().mockResolvedValue(initiative);
-		act(() => root.render(<InitiativeManagerDialog />));
+		act(() =>
+			root.render(
+				<TooltipProvider>
+					<InitiativeManagerDialog />
+				</TooltipProvider>,
+			),
+		);
 		act(() => {
-			[...container.querySelectorAll("button")]
-				.find((button) => button.textContent?.includes("Manage initiatives"))
-				?.click();
+			container.querySelector<HTMLButtonElement>('button[aria-label="Manage initiatives"]')?.click();
 		});
 	});
 
@@ -80,7 +85,13 @@ describe("InitiativeManagerDialog", () => {
 
 	it("编辑与归档已有 Initiative", async () => {
 		model.initiatives = [initiative];
-		act(() => root.render(<InitiativeManagerDialog />));
+		act(() =>
+			root.render(
+				<TooltipProvider>
+					<InitiativeManagerDialog />
+				</TooltipProvider>,
+			),
+		);
 		act(() => {
 			[...document.querySelectorAll("button")].find((button) => button.textContent === "Edit")?.click();
 		});

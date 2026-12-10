@@ -32,6 +32,7 @@ import {
 	createDailyWorkProgressWorkDaySettingsStore,
 	type DailyWorkProgressWorkDaySettingsStore,
 } from "./daily-work-progress-work-day-settings-store";
+import { isTaskUserPromptStatisticsCursorParserOutdated } from "./task-user-prompt-statistics-transcript-reader";
 
 export interface DailyWorkProgressStatisticsService {
 	getSummary(request: RuntimeDailyWorkProgressRequest): Promise<RuntimeDailyWorkProgressSummary>;
@@ -61,9 +62,12 @@ function buildCoverage(
 		const sourceInventoryDiscovered = state.workspacePromptSourceInventoryDiscoveryCompleted[workspaceId] === true;
 		const incomplete =
 			sources.length === 0 ||
-			sources.some(([key]) => {
+			sources.some(([key, source]) => {
 				const cursor = state.transcriptCursorsByIdentityKey[key];
-				return !cursor?.rejectedDescendantSession && !cursor?.complete;
+				return (
+					!cursor?.rejectedDescendantSession &&
+					(!cursor?.complete || isTaskUserPromptStatisticsCursorParserOutdated(source.sourceAgentId, cursor))
+				);
 			});
 		const captureStartedAt = state.ledgerCaughtUp
 			? (state.workspaceCaptureStartedAtEpochMs[workspaceId] ?? null)
@@ -95,6 +99,7 @@ function statisticsSignature(state: DailyWorkProgressStatisticsStore): string {
 			source.workspaceId,
 			state.transcriptCursorsByIdentityKey[key]?.complete ?? false,
 			state.transcriptCursorsByIdentityKey[key]?.rejectedDescendantSession ?? false,
+			state.transcriptCursorsByIdentityKey[key]?.parserVersion ?? 0,
 		]),
 	]);
 }
@@ -135,6 +140,7 @@ export function createDailyWorkProgressStatisticsService(deps: {
 	let tokenUsageBackfillPending = false;
 	let tokenRefreshInFlight: Promise<void> | null = null;
 	let activeSourceIdentityKeys: string[] = [];
+	let unsupportedTokenUsageAgentIdsByWorkspaceId: Record<string, string[]> = {};
 	let workDayStartMinuteOfDay = DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY;
 	let workDaySettingsProblem: string | null = null;
 	let state = createEmptyDailyWorkProgressStatisticsStore(now());
@@ -228,7 +234,12 @@ export function createDailyWorkProgressStatisticsService(deps: {
 						projects = collected.projects;
 						hasPendingHistoricalReads = collected.hasPendingHistoricalReads;
 						activeSourceIdentityKeys = collected.activeSourceIdentityKeys ?? activeSourceIdentityKeys;
-						const changed = before !== statisticsSignature(current) || projectSetChanged;
+						unsupportedTokenUsageAgentIdsByWorkspaceId =
+							collected.unsupportedTokenUsageAgentIdsByWorkspaceId ?? unsupportedTokenUsageAgentIdsByWorkspaceId;
+						const changed =
+							before !== statisticsSignature(current) ||
+							projectSetChanged ||
+							(collected.retractedFactCount ?? 0) > 0;
 						if (changed) current.revision++;
 						state = current;
 						if (changed) summaryCache.clear();
@@ -304,6 +315,7 @@ export function createDailyWorkProgressStatisticsService(deps: {
 			.refresh({
 				sourcesByIdentityKey: state.nativeSourcesByIdentityKey,
 				activeIdentityKeys: activeSourceIdentityKeys,
+				unsupportedAgentIdsByWorkspaceId: unsupportedTokenUsageAgentIdsByWorkspaceId,
 			})
 			.then((pending) => {
 				tokenUsageBackfillPending = pending;

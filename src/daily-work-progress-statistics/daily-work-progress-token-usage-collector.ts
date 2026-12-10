@@ -1,7 +1,12 @@
 import { readdir, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { resolveClaudeSubagentTranscriptDirectoryPath } from "../agent-session-history/agent-conversation-model-token-usage-incremental-reader";
+import {
+	alignEpochMsFloorToAntigravitySecondPrecision,
+	deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath,
+	resolveVerifiedAntigravityNativeTranscriptPath,
+} from "../agent-session-history/antigravity-native-transcript";
 import { codexTranscriptNativeStorageRoot } from "../agent-session-history/codex-transcript-read-source";
 import {
 	countDailyWorkProgressCollectionCost,
@@ -28,14 +33,26 @@ const MAXIMUM_ROTATED_SOURCES_PER_ROUND = 8;
 const MAXIMUM_PRIORITIZED_INCOMPLETE_SOURCES_PER_ROUND = 4;
 const CODEX_SEGMENT_DISCOVERY_INTERVAL_MS = 10 * 60_000;
 const PRUNE_INTERVAL_MS = 6 * 3_600_000;
+const MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE = 64;
 const SUPPORTED_AGENT_IDS: ReadonlySet<string> = new Set<DailyWorkProgressTokenUsageTranscriptAgentId>([
 	"claude",
 	"codex",
+	"antigravity",
+	"kimi",
+	"omp",
 ]);
+
+function isSupportedTokenUsageSource(source: DailyWorkProgressNativeSource): boolean {
+	if (!SUPPORTED_AGENT_IDS.has(source.sourceAgentId)) return false;
+	if (source.transcriptPath.endsWith(".jsonl")) return true;
+	return source.sourceAgentId === "codex" && source.transcriptPath.endsWith(".jsonl.zst");
+}
 
 export interface DailyWorkProgressTokenUsageSourceInventory {
 	sourcesByIdentityKey: Readonly<Record<string, DailyWorkProgressNativeSource>>;
 	activeIdentityKeys: readonly string[];
+	/** 发现阶段即确认无可用逐请求转录的代理（例如 ACP 型 omp、Cursor 等），用于覆盖提示。 */
+	unsupportedAgentIdsByWorkspaceId?: Readonly<Record<string, readonly string[]>>;
 }
 
 export interface DailyWorkProgressTokenUsageCollectionResult {
@@ -109,6 +126,72 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			fileListsByIdentityKey.set(identityKey, { signature, discoveredAtEpochMs: now(), filePaths });
 			return filePaths;
 		}
+		if (source.sourceAgentId === "antigravity") {
+			const filePaths = [mainPath];
+			const homeDirectoryPath = deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
+				mainPath,
+				source.nativeSessionId,
+			);
+			if (!homeDirectoryPath) return filePaths;
+			const visitedConversationIds = new Set<string>([source.nativeSessionId.toLowerCase()]);
+			const seenFilePaths = new Set<string>(filePaths);
+			for (
+				let index = 0;
+				index < filePaths.length && filePaths.length < MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE;
+				index++
+			) {
+				const cursor = readCursor(deps.database.readCursorJson(filePaths[index] as string));
+				for (const childId of cursor.discoveredAntigravitySubagentIds) {
+					if (filePaths.length >= MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE) break;
+					const normalizedChildId = childId.toLowerCase();
+					if (visitedConversationIds.has(normalizedChildId)) continue;
+					visitedConversationIds.add(normalizedChildId);
+					const childPath = await resolveVerifiedAntigravityNativeTranscriptPath({
+						conversationId: childId,
+						homeDirectoryPath,
+					});
+					if (!childPath) continue;
+					const resolvedChildPath = resolve(childPath);
+					if (seenFilePaths.has(resolvedChildPath)) continue;
+					seenFilePaths.add(resolvedChildPath);
+					filePaths.push(resolvedChildPath);
+				}
+			}
+			return filePaths;
+		}
+		if (source.sourceAgentId === "kimi") {
+			if (
+				basename(mainPath) === "wire.jsonl" &&
+				basename(dirname(mainPath)) === "main" &&
+				basename(dirname(dirname(mainPath))) === "agents"
+			) {
+				const agentsDirectory = dirname(dirname(mainPath));
+				const directoryStats = await stat(agentsDirectory).catch(() => null);
+				const signature = directoryStats ? `${mainPath}:${directoryStats.ino}:${directoryStats.mtimeMs}` : mainPath;
+				if (cached?.signature === signature) return cached.filePaths;
+				const filePaths = [mainPath];
+				let anySubagentMissingWire = false;
+				if (directoryStats?.isDirectory()) {
+					// 读取失败直接抛出，避免瞬时错误把空列表缓存成「没有子代理」。
+					const entries = await readdir(agentsDirectory, { withFileTypes: true });
+					for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+						if (!entry.isDirectory() || entry.name === "main") continue;
+						const candidate = resolve(join(agentsDirectory, entry.name, "wire.jsonl"));
+						const candidateStats = await stat(candidate).catch(() => null);
+						if (candidateStats?.isFile()) {
+							if (!filePaths.includes(candidate)) filePaths.push(candidate);
+						} else {
+							anySubagentMissingWire = true;
+						}
+					}
+				}
+				if (!anySubagentMissingWire)
+					fileListsByIdentityKey.set(identityKey, { signature, discoveredAtEpochMs: now(), filePaths });
+				return filePaths;
+			}
+			return [mainPath];
+		}
+		if (source.sourceAgentId === "omp") return [mainPath];
 		// Codex 续接时来源清单的转录路径换到新分段：路径变化或超过列举间隔就重新列举全部分段。
 		if (cached?.signature === mainPath && now() - cached.discoveredAtEpochMs < CODEX_SEGMENT_DISCOVERY_INTERVAL_MS)
 			return cached.filePaths;
@@ -136,18 +219,25 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			unreadableSourceCountByWorkspaceId: new Map(),
 			missingSourceCountByWorkspaceId: new Map(),
 		};
+		for (const [workspaceId, agentIds] of Object.entries(inventory.unsupportedAgentIdsByWorkspaceId ?? {})) {
+			if (agentIds.length === 0) continue;
+			const unsupported = result.unsupportedAgentIdsByWorkspaceId.get(workspaceId) ?? new Set<string>();
+			for (const agentId of agentIds) unsupported.add(agentId);
+			result.unsupportedAgentIdsByWorkspaceId.set(workspaceId, unsupported);
+		}
 		const allKeys = Object.keys(inventory.sourcesByIdentityKey).sort();
 		for (const key of allKeys) {
 			const source = inventory.sourcesByIdentityKey[key];
-			if (source && !SUPPORTED_AGENT_IDS.has(source.sourceAgentId)) {
+			if (source && !isSupportedTokenUsageSource(source)) {
 				const unsupported = result.unsupportedAgentIdsByWorkspaceId.get(source.workspaceId) ?? new Set<string>();
 				unsupported.add(source.sourceAgentId);
 				result.unsupportedAgentIdsByWorkspaceId.set(source.workspaceId, unsupported);
 			}
 		}
-		const supportedKeys = allKeys.filter((key) =>
-			SUPPORTED_AGENT_IDS.has(inventory.sourcesByIdentityKey[key]?.sourceAgentId ?? ""),
-		);
+		const supportedKeys = allKeys.filter((key) => {
+			const source = inventory.sourcesByIdentityKey[key];
+			return source !== undefined && isSupportedTokenUsageSource(source);
+		});
 		const supportedKeySet = new Set(supportedKeys);
 		const incompleteKeys = supportedKeys.filter(
 			(key) => !completeIdentityKeys.has(key) && !problemsByIdentityKey.has(key),
@@ -168,23 +258,40 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 			const source = inventory.sourcesByIdentityKey[key];
 			if (!source) continue;
 			const sourceAgentId = source.sourceAgentId as DailyWorkProgressTokenUsageTranscriptAgentId;
+			const effectiveTaskCreatedAtEpochMs =
+				sourceAgentId === "antigravity"
+					? alignEpochMsFloorToAntigravitySecondPrecision(source.taskIncarnationCreatedAtEpochMs)
+					: source.taskIncarnationCreatedAtEpochMs;
+			const antigravityHomeDirectoryPath =
+				sourceAgentId === "antigravity"
+					? deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
+							resolve(source.transcriptPath),
+							source.nativeSessionId,
+						)
+					: null;
 			let sourceComplete = true;
 			let problem: SourceProblem | null = null;
 			try {
-				for (const [fileIndex, filePath] of (await listSourceFiles(key, source)).entries()) {
+				const filePaths = [...(await listSourceFiles(key, source))];
+				const seenFilePaths = new Set(filePaths);
+				const seenAntigravityConversationIds = new Set<string>([source.nativeSessionId.toLowerCase()]);
+				for (let fileIndex = 0; fileIndex < filePaths.length; fileIndex++) {
+					const filePath = filePaths[fileIndex] as string;
 					if (remainingBytes <= 0) {
 						sourceComplete = false;
 						break;
 					}
 					const expectedCursorJson = deps.database.readCursorJson(filePath);
+					const previousCursor = readCursor(expectedCursorJson);
 					const read = await measureDailyWorkProgressAsynchronousStage("token_usage_transcript_read", () =>
 						readDailyWorkProgressTokenUsageTranscriptFileIncrement({
 							sourceAgentId,
 							filePath,
 							nativeSessionId: source.nativeSessionId,
-							cursor: readCursor(expectedCursorJson),
+							cursor: previousCursor,
 							maximumBytes: Math.min(remainingBytes, MAXIMUM_TRANSCRIPT_BYTES_PER_FILE_PER_ROUND),
-							notBeforeEpochMs: Math.max(source.taskIncarnationCreatedAtEpochMs, retentionStartEpochMs),
+							notBeforeEpochMs: Math.max(effectiveTaskCreatedAtEpochMs, retentionStartEpochMs),
+							subagentNotBeforeEpochMs: effectiveTaskCreatedAtEpochMs,
 							readWindowBytes: deps.readWindowBytes,
 						}),
 					);
@@ -202,25 +309,58 @@ export function createDailyWorkProgressTokenUsageCollector(deps: {
 						});
 					else oversizedLinesSkippedByFilePath.delete(filePath);
 					const nextCursorJson = JSON.stringify(read.cursor);
-					if (nextCursorJson === expectedCursorJson && read.requests.length === 0) continue;
-					const committed = await measureDailyWorkProgressAsynchronousStage("token_usage_database_write", () =>
-						deps.database.commitFileIncrement({
-							sourceFilePath: filePath,
-							expectedCursorJson,
-							nextCursorJson,
-							workspaceId: source.workspaceId,
-							requests: read.requests,
-							nowEpochMs: now(),
-						}),
-					);
-					result.insertedRequestCount += committed.insertedRequestCount;
-					if (committed.earliestInsertedOccurredAtEpochMs !== null)
-						result.earliestInsertedOccurredAtEpochMs = Math.min(
-							result.earliestInsertedOccurredAtEpochMs ?? committed.earliestInsertedOccurredAtEpochMs,
-							committed.earliestInsertedOccurredAtEpochMs,
+					if (nextCursorJson !== expectedCursorJson || read.requests.length > 0) {
+						const committed = await measureDailyWorkProgressAsynchronousStage("token_usage_database_write", () =>
+							deps.database.commitFileIncrement({
+								sourceFilePath: filePath,
+								expectedCursorJson,
+								nextCursorJson,
+								workspaceId: source.workspaceId,
+								requests: read.requests,
+								nowEpochMs: now(),
+							}),
 						);
-					countDailyWorkProgressCollectionCost("token_usage_requests_inserted", committed.insertedRequestCount);
-					countDailyWorkProgressCollectionCost("token_usage_requests_duplicated", committed.duplicateRequestCount);
+						result.insertedRequestCount += committed.insertedRequestCount;
+						if (committed.earliestInsertedOccurredAtEpochMs !== null)
+							result.earliestInsertedOccurredAtEpochMs = Math.min(
+								result.earliestInsertedOccurredAtEpochMs ?? committed.earliestInsertedOccurredAtEpochMs,
+								committed.earliestInsertedOccurredAtEpochMs,
+							);
+						countDailyWorkProgressCollectionCost("token_usage_requests_inserted", committed.insertedRequestCount);
+						countDailyWorkProgressCollectionCost(
+							"token_usage_requests_duplicated",
+							committed.duplicateRequestCount,
+						);
+					}
+					if (
+						sourceAgentId === "antigravity" &&
+						antigravityHomeDirectoryPath &&
+						read.cursor.discoveredAntigravitySubagentIds.length >
+							previousCursor.discoveredAntigravitySubagentIds.length
+					) {
+						const previouslyDiscovered = new Set(
+							previousCursor.discoveredAntigravitySubagentIds.map((id) => id.toLowerCase()),
+						);
+						for (const childId of read.cursor.discoveredAntigravitySubagentIds) {
+							if (filePaths.length >= MAXIMUM_ANTIGRAVITY_FILES_PER_SOURCE) break;
+							const normalizedChildId = childId.toLowerCase();
+							if (
+								previouslyDiscovered.has(normalizedChildId) ||
+								seenAntigravityConversationIds.has(normalizedChildId)
+							)
+								continue;
+							seenAntigravityConversationIds.add(normalizedChildId);
+							const childPath = await resolveVerifiedAntigravityNativeTranscriptPath({
+								conversationId: childId,
+								homeDirectoryPath: antigravityHomeDirectoryPath,
+							});
+							if (!childPath) continue;
+							const resolvedChildPath = resolve(childPath);
+							if (seenFilePaths.has(resolvedChildPath)) continue;
+							seenFilePaths.add(resolvedChildPath);
+							filePaths.push(resolvedChildPath);
+						}
+					}
 					await setImmediate();
 				}
 			} catch {

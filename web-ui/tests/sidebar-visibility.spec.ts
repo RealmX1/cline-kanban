@@ -221,8 +221,7 @@ for (const [width, height] of [
 				await hideLeft.evaluate((button) => {
 					const header = button.parentElement!;
 					return (
-						header.firstElementChild === button &&
-						header.children[1]?.getAttribute("aria-label") === "Create task"
+						header.firstElementChild === button && header.children[1]?.getAttribute("aria-label") === "新任务"
 					);
 				}),
 			).toBe(true);

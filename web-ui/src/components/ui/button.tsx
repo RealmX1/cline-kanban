@@ -11,7 +11,7 @@ export type ButtonVariant =
 	| "status-gold"
 	| "status-green"
 	| "status-cyan";
-export type ButtonSize = "xs" | "sm" | "md";
+export type ButtonSize = "xs" | "compact" | "sm" | "md";
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 	variant?: ButtonVariant;
@@ -40,6 +40,7 @@ const variantStyles: Record<ButtonVariant, string> = {
 
 const sizeStyles: Record<ButtonSize, string> = {
 	xs: "h-5 px-1 text-[11px] gap-1",
+	compact: "h-6 px-1.5 text-[11px] gap-1",
 	sm: "h-7 px-2 text-xs gap-1.5",
 	md: "h-8 px-3 text-[13px] gap-2",
 };

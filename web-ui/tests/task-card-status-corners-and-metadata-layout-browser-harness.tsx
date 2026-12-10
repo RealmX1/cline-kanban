@@ -3,12 +3,15 @@ import { createRoot } from "react-dom/client";
 import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { CrossProjectRecentlyActiveTaskSwitcherTaskRow } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-task-row";
 import { CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard } from "../src/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
+import { KanbanInstanceDeviceLabelProvider } from "../src/components/kanban-instance-device-label";
 import { TaskCardBody } from "../src/components/task-card-body";
 import { TaskCardBodyVisualDensityProvider } from "../src/components/task-card-body-visual-density-context";
 import { TooltipProvider } from "../src/components/ui/tooltip";
 import { useCrossProjectTaskSwitcherRowHoverExpansionInPlace } from "../src/hooks/use-cross-project-task-switcher-row-hover-expansion-in-place";
+import { updateCachedLocalKanbanInstanceIdentity } from "../src/runtime/local-kanban-instance-identity-query";
 import type {
 	RuntimeCrossProjectTaskSwitcherEntry,
+	RuntimeProjectSummary,
 	RuntimeTaskSessionSummary,
 	RuntimeTaskWorktreeMode,
 } from "../src/runtime/types";
@@ -27,8 +30,48 @@ const promptCacheWarmthEstimate = layoutParameters.has("compactedContext") ? {
  mainAgentConversationContextTokenCountAfterCompactionReportedByHarness: 200000,
 } : undefined;
 const usesZeroStatistics = layoutParameters.has("zeroStatistics");
-const hasLongMetadata = new URLSearchParams(location.search).has("longMetadata");
+const hasNoKnownTaskCommits = layoutParameters.has("noKnownCommits");
+const isBacklogTask = layoutParameters.has("backlog");
+const deviceMode = layoutParameters.get("deviceMode"); // "local" | "peer_offline" | null
+const hasLongMetadata = layoutParameters.has("longMetadata");
 const projectName = hasLongMetadata ? "很长的项目名称-project-with-a-long-name-and-repository-context" : "测试项目";
+const activeWorkspaceId = deviceMode === "peer_offline" ? "peer12345678~project-a" : "project-a";
+if (deviceMode) {
+	updateCachedLocalKanbanInstanceIdentity({
+		persistentKanbanInstanceId: "local1234567",
+		displayName: "M2-Max MBP",
+	});
+}
+const harnessProjects: RuntimeProjectSummary[] = deviceMode
+	? [
+			{
+				id: "project-a",
+				name: projectName,
+				path: "/isolated/project-a",
+				availability: { status: "available" },
+				taskCounts: { backlog: 0, in_progress: 1, review: 0, validation: 0, trash: 0 },
+				inProgressTaskDetails: [],
+				crossProjectTaskSwitcherEntries: [],
+				gitRemoteOriginUrl: "https://github.com/example/project-a",
+			},
+			{
+				id: "peer12345678~project-a",
+				name: projectName,
+				path: "/isolated/project-a",
+				availability: { status: "available" },
+				taskCounts: { backlog: 0, in_progress: 1, review: 0, validation: 0, trash: 0 },
+				inProgressTaskDetails: [],
+				crossProjectTaskSwitcherEntries: [],
+				gitRemoteOriginUrl: "https://github.com/example/project-a",
+				owningPeerKanbanInstance: {
+					persistentKanbanInstanceId: "peer12345678",
+					displayName: "Linux-GPU-Box",
+					reachabilityStatus: "unreachable",
+					lastSuccessfulReadAtEpochMs: nowMs - 600_000,
+				},
+			},
+		]
+	: [];
 setTaskWorkspaceSnapshot({
 	taskId: "layout-task",
 	path: "/isolated/project-a/task-worktree",
@@ -45,9 +88,11 @@ setTaskWorkspaceSnapshot({
 	taskCommitIntegrationTrackingStatus: "complete",
 	taskRetainedCommittedLineChangeSummary: { status: "complete", commitCount: 10, additions: usesZeroStatistics ? 0 : usesLargeStatistics ? 123456789 : 15, deletions: usesZeroStatistics ? 0 : usesLargeStatistics ? 987654321 : 4, historyVersion: "isolated-statistics", unavailableReason: null },
 	taskCommitCoverageInCurrentDeployment: {
-		coverageStatus: "some_known_task_commits_in_current_deployment",
-		knownTaskCommitCount: 5,
-		matchedTaskCommitCountInCurrentDeployment: 2,
+		coverageStatus: hasNoKnownTaskCommits
+			? "no_known_task_commits"
+			: "some_known_task_commits_in_current_deployment",
+		knownTaskCommitCount: hasNoKnownTaskCommits ? 0 : 5,
+		matchedTaskCommitCountInCurrentDeployment: hasNoKnownTaskCommits ? 0 : 2,
 		currentDeploymentId: "initial-deployment",
 		currentDeployedSourceCommit: "abcdef1234567890",
 		currentDeploymentRecordedAtIso: "2026-10-23T09:00:00.000Z",
@@ -105,13 +150,14 @@ function Harness() {
 			source: "codex",
 		},
 	};
+	const taskColumnId = isBacklogTask ? ("backlog" as const) : ("in_progress" as const);
 	const entry: RuntimeCrossProjectTaskSwitcherEntry = {
 		taskId: card.id,
 		title: card.title,
 		agentId: "codex",
 		baseRef: "main",
 		worktreeMode,
-		columnId: "in_progress",
+		columnId: taskColumnId,
 		turnOwner: isRunning ? "agent" : "user",
 		liveness: "live",
 		userTurnKind: isRunning ? null : "review",
@@ -127,8 +173,10 @@ function Harness() {
 		lastConversationProgressObservation: null,
 		agentConversationPromptSubmissionAcceptance: summary.agentConversationPromptSubmissionAcceptance,
 	};
-	const entryInProject = { workspaceId: "project-a", projectName, entry };
-	const board: BoardData = { columns: [{ id: "in_progress", title: "In Progress", cards: [card] }] };
+	const entryInProject = { workspaceId: activeWorkspaceId, projectName, entry };
+	const board: BoardData = {
+		columns: [{ id: taskColumnId, title: isBacklogTask ? "Backlog" : "In Progress", cards: [card] }],
+	};
 	const expansionState = isKeptExpanded
 		? "kept_expanded_in_list"
 		: hover.rowExpandedInPlaceByHover
@@ -137,148 +185,178 @@ function Harness() {
 	const openTask = () => setOpenedCount((count) => count + 1);
 	const toggleKeptExpanded = () => {
 		hover.cancelPendingHoverIntent();
-		if (isKeptExpanded) hover.suppressHoverExpansionUntilPointerLeavesRow("project-a:layout-task");
+		if (isKeptExpanded) hover.suppressHoverExpansionUntilPointerLeavesRow(`${activeWorkspaceId}:layout-task`);
 		else hover.forgetHoverExpansionOfRowNowKeptExpandedInList();
 		setIsKeptExpanded((value) => !value);
 	};
 	return (
 		<TooltipProvider>
-			<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
-				value={{
-					projects: [],
-					currentProjectId: "project-a",
-					isBoardScopeAllProjectsSelected: false,
-					focusedTaskInProject: null,
-					notificationLogByWorkspaceId: hasUnread
-						? {
-								"project-a": [
-									{
-										id: "unread",
-										workspaceId: "project-a",
-										taskId: card.id,
-										repoName: "测试项目",
-										taskTitle: card.title,
-										userTurnKind: "review",
-										triggeredAt: nowMs,
-										visitedAt: null,
-										isDone: false,
-									},
-								],
-							}
-						: {},
-					onOpenTaskInProject: openTask,
-					onRequestPinCurrentProjectTaskToTaskPinboard: () => {},
-					onUnpinCurrentProjectTaskFromTaskPinboard: () => {},
-					onEditCurrentProjectTaskPinboardPinReason: () => {},
-				}}
-			>
-				<div className="min-h-screen bg-surface-0 p-6 text-text-primary">
-					<div className="mb-8 flex flex-wrap gap-4">
-						<button type="button" onClick={() => setIsRunning((value) => !value)}>
-							切换运行状态
-						</button>
-						<button type="button" onClick={() => setHasUnread((value) => !value)}>
-							切换未读状态
-						</button>
-						<button
-							type="button"
-							onClick={() => setWorktreeMode((value) => (value === "branch" ? "inplace" : "branch"))}
-						>
-							切换工作区类型
-						</button>
-						<button type="button" onClick={() => setIsSnapshotUnavailable((value) => !value)}>
-							切换快照可用性
-						</button>
-						<output aria-label="打开任务次数">{openedCount}</output>
-						<button type="button" onClick={() => {
-							const previous = getTaskWorkspaceSnapshot("layout-task");
-							if (previous) setTaskWorkspaceSnapshot({ ...previous, changedFiles: 123, additions: 2300, deletions: 45, commitsAheadOfBaseRef: 29, commitsBehindBaseRef: 9 });
-						}}>切换统计密度</button>
-						<button type="button" onClick={() => {
-							const previous = getTaskWorkspaceSnapshot("layout-task");
-							if (previous?.taskCommitCoverageInCurrentDeployment) setTaskWorkspaceSnapshot({
-								...previous, taskCommitCoverageInCurrentDeployment: {
-									...previous.taskCommitCoverageInCurrentDeployment,
-									coverageStatus: "no_known_task_commits_in_current_deployment",
-									matchedTaskCommitCountInCurrentDeployment: 0,
-									currentDeploymentId: "rollback-deployment",
-									coverageVersion: "rollback-coverage",
-								},
-							});
-						}}>模拟部署回滚</button>
-					</div>
-					<div className="flex flex-wrap items-start gap-8">
-						<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="all-projects">
-							<h2 className="mb-6">All Projects</h2>
-							<div ref={panelRef} className="relative p-2" {...hover.panelPointerHandlers}>
-								<CrossProjectRecentlyActiveTaskSwitcherTaskRow
-									entryInProject={entryInProject}
-									sectionId="remaining"
- promptCacheWarmthEstimate={promptCacheWarmthEstimate}
-									isFocused={false}
-									isUnreadHandoff={hasUnread}
-									nowMs={nowMs}
-									showsProjectName
-									currentProjectId="project-a"
-									inPlaceExpansionState={expansionState}
-									onOpen={openTask}
-									onTogglePinnedToTaskPinboard={() => {}}
-									onKeepExpandedInListAsFullTaskCard={toggleKeptExpanded}
-									rowHoverExpansionTriggerProps={hover.buildRowHoverExpansionTriggerProps(
-										{ entryKey: "project-a:layout-task", sectionId: "remaining" },
-										isKeptExpanded ? "kept_expanded_in_list" : "compact_row",
-									)}
-									fullTaskCard={
-										<CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard
-											entryInProject={entryInProject}
-											currentProjectId={isSnapshotUnavailable ? null : "project-a"}
-											currentProjectTaskCards={{
-												currentProjectDisplayedBoard: board,
-												currentProjectTaskSessions: { [card.id]: summary },
-												currentProjectWorkspacePath: "/isolated/project-a",
-												currentProjectTaskCardActionHandlers: {},
-											}}
-											otherProjectWorkspacePath="/isolated/project-a"
-											defaultAgentId="codex"
-											buildTaskCardActionHandlerBundleForOtherProjectTaskCard={() => ({})}
-											rowContext={{
-												projectName,
- promptCacheWarmthEstimate,
-												nowMs,
-												inListExpansionState: isKeptExpanded
-													? "kept_expanded_in_list"
-													: "collapsed_to_compact_row",
-												onToggleInListExpansion: toggleKeptExpanded,
-												isPresentedAsHoveredFromFirstFrame: Boolean(
-													hover.rowExpandedInPlaceByHover?.isPointerOverRow,
-												),
-												onActivateRow: openTask,
-											}}
-										/>
-									}
+			<KanbanInstanceDeviceLabelProvider projects={harnessProjects}>
+				<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
+					value={{
+						projects: harnessProjects,
+						currentProjectId: activeWorkspaceId,
+						isBoardScopeAllProjectsSelected: false,
+						focusedTaskInProject: null,
+						notificationLogByWorkspaceId: hasUnread
+							? {
+									[activeWorkspaceId]: [
+										{
+											id: "unread",
+											workspaceId: activeWorkspaceId,
+											taskId: card.id,
+											repoName: "测试项目",
+											taskTitle: card.title,
+											userTurnKind: "review",
+											triggeredAt: nowMs,
+											visitedAt: null,
+											isDone: false,
+										},
+									],
+								}
+							: {},
+						onOpenTaskInProject: openTask,
+						onRequestPinCurrentProjectTaskToTaskPinboard: () => {},
+						onUnpinCurrentProjectTaskFromTaskPinboard: () => {},
+						onEditCurrentProjectTaskPinboardPinReason: () => {},
+					}}
+				>
+					<div className="min-h-screen bg-surface-0 p-6 text-text-primary">
+						<div className="mb-8 flex flex-wrap gap-4">
+							<button type="button" onClick={() => setIsRunning((value) => !value)}>
+								切换运行状态
+							</button>
+							<button type="button" onClick={() => setHasUnread((value) => !value)}>
+								切换未读状态
+							</button>
+							<button
+								type="button"
+								onClick={() => setWorktreeMode((value) => (value === "branch" ? "inplace" : "branch"))}
+							>
+								切换工作区类型
+							</button>
+							<button type="button" onClick={() => setIsSnapshotUnavailable((value) => !value)}>
+								切换快照可用性
+							</button>
+							<output aria-label="打开任务次数">{openedCount}</output>
+							<button
+								type="button"
+								onClick={() => {
+									const previous = getTaskWorkspaceSnapshot("layout-task");
+									if (previous)
+										setTaskWorkspaceSnapshot({
+											...previous,
+											changedFiles: 123,
+											additions: 2300,
+											deletions: 45,
+											commitsAheadOfBaseRef: 29,
+											commitsBehindBaseRef: 9,
+										});
+								}}
+							>
+								切换统计密度
+							</button>
+							<button
+								type="button"
+								onClick={() => {
+									const previous = getTaskWorkspaceSnapshot("layout-task");
+									if (previous?.taskCommitCoverageInCurrentDeployment)
+										setTaskWorkspaceSnapshot({
+											...previous,
+											taskCommitCoverageInCurrentDeployment: {
+												...previous.taskCommitCoverageInCurrentDeployment,
+												coverageStatus: "no_known_task_commits_in_current_deployment",
+												matchedTaskCommitCountInCurrentDeployment: 0,
+												currentDeploymentId: "rollback-deployment",
+												coverageVersion: "rollback-coverage",
+											},
+										});
+								}}
+							>
+								模拟部署回滚
+							</button>
+						</div>
+						<div className="flex flex-wrap items-start gap-8">
+							<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="all-projects">
+								<h2 className="mb-6">All Projects</h2>
+								<div ref={panelRef} className="relative p-2" {...hover.panelPointerHandlers}>
+									<CrossProjectRecentlyActiveTaskSwitcherTaskRow
+										entryInProject={entryInProject}
+										sectionId="remaining"
+										promptCacheWarmthEstimate={promptCacheWarmthEstimate}
+										isFocused={false}
+										isUnreadHandoff={hasUnread}
+										nowMs={nowMs}
+										showsProjectName
+										currentProjectId={activeWorkspaceId}
+										inPlaceExpansionState={expansionState}
+										onOpen={openTask}
+										onTogglePinnedToTaskPinboard={() => {}}
+										onKeepExpandedInListAsFullTaskCard={toggleKeptExpanded}
+										rowHoverExpansionTriggerProps={hover.buildRowHoverExpansionTriggerProps(
+											{ entryKey: `${activeWorkspaceId}:layout-task`, sectionId: "remaining" },
+											isKeptExpanded ? "kept_expanded_in_list" : "compact_row",
+										)}
+										fullTaskCard={
+											<CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard
+												entryInProject={entryInProject}
+												currentProjectId={isSnapshotUnavailable ? null : activeWorkspaceId}
+												currentProjectTaskCards={{
+													currentProjectDisplayedBoard: board,
+													currentProjectTaskSessions: { [card.id]: summary },
+													currentProjectWorkspacePath: "/isolated/project-a",
+													currentProjectTaskCardActionHandlers: {},
+												}}
+												otherProjectWorkspacePath="/isolated/project-a"
+												defaultAgentId="codex"
+												buildTaskCardActionHandlerBundleForOtherProjectTaskCard={() => ({})}
+												rowContext={{
+													projectName,
+													promptCacheWarmthEstimate,
+													nowMs,
+													inListExpansionState: isKeptExpanded
+														? "kept_expanded_in_list"
+														: "collapsed_to_compact_row",
+													onToggleInListExpansion: toggleKeptExpanded,
+													isPresentedAsHoveredFromFirstFrame: Boolean(
+														hover.rowExpandedInPlaceByHover?.isPointerOverRow,
+													),
+													onActivateRow: openTask,
+												}}
+											/>
+										}
+									/>
+								</div>
+							</section>
+							<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="focused-copy">
+								<h2 className="mb-6">Focus View 焦点副本</h2>
+								<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
+									<TaskCardBody
+										card={card}
+										columnId={taskColumnId}
+										sessionSummary={summary}
+										taskCardWorkspaceIdForCrossProjectGitMetadataPolling={activeWorkspaceId}
+										workspacePath={`/isolated/${projectName}`}
+										renderRole="focused_task_card_copy_in_cross_project_task_switcher"
+									/>
+								</TaskCardBodyVisualDensityProvider>
+							</section>
+							<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="standard-board">
+								<h2 className="mb-6">标准卡片</h2>
+								<TaskCardBody
+									card={card}
+									taskCardWorkspaceIdForCrossProjectGitMetadataPolling={activeWorkspaceId}
+									workspacePath={`/isolated/${projectName}`}
+									columnId={taskColumnId}
+									sessionSummary={summary}
+									renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
+									onClick={openTask}
 								/>
-							</div>
-						</section>
-						<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="focused-copy">
-							<h2 className="mb-6">Focus View 焦点副本</h2>
-							<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
-								<TaskCardBody card={card} columnId="in_progress" sessionSummary={summary} workspacePath={`/isolated/${projectName}`} renderRole="focused_task_card_copy_in_cross_project_task_switcher" />
-							</TaskCardBodyVisualDensityProvider>
-						</section>
-						<section style={{ width: cardWidth, maxWidth: "100%" }} data-layout-host="standard-board">
-							<h2 className="mb-6">标准卡片</h2>
-							<TaskCardBody
-								card={card}
-								workspacePath={`/isolated/${projectName}`}
-								columnId="in_progress"
-								sessionSummary={summary}
-								renderRole="task_card_copy_in_post_deploy_verification_panel_entry"
-								onClick={openTask}
-							/>
-						</section>
+							</section>
+						</div>
 					</div>
-				</div>
-			</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+				</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+			</KanbanInstanceDeviceLabelProvider>
 		</TooltipProvider>
 	);
 }

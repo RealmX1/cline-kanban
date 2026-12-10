@@ -24,7 +24,10 @@ const old = now - 60 * 86_400_000;
 function taskCard(id: string, title: string): BoardCard {
 	return { id, title, prompt: `原始任务需求：${title}`, baseRef: "main", agentId: "codex", startInPlanMode: false, createdAt: old, updatedAt: old };
 }
-const outsideTask = taskCard("outside", "分组外目标任务");
+const outsideTask: BoardCard = {
+	...taskCard("outside", "分组外目标任务"),
+	taskDescription: "用于验证分组外当前聚焦任务默认缩略、仅在展开后展示完整简介并占据更大高度。",
+};
 const otherProjectTask = taskCard("outside", "跨项目同号目标任务");
 const recentCards = Array.from({ length: 40 }, (_, index) =>
 	taskCard(

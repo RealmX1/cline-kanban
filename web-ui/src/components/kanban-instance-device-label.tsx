@@ -186,11 +186,21 @@ export function KanbanInstanceDeviceChip({
 	const content = (
 		<>
 			{device.kind === "local" ? (
-				<House size={iconSize} aria-hidden />
+				<House size={iconSize} className="shrink-0" aria-hidden />
 			) : (
-				<MonitorSmartphone size={iconSize} aria-hidden />
+				<MonitorSmartphone size={iconSize} className="shrink-0" aria-hidden />
 			)}
-			<span className="max-w-[9rem] overflow-hidden text-ellipsis whitespace-nowrap">{text}</span>
+			{device.kind === "peer" && peerStatus ? (
+				<span className="inline-flex min-w-0 max-w-[9rem] items-center">
+					<span className="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap">{device.displayName}</span>
+					<span data-owning-kanban-instance-device-status="" className="shrink-0 whitespace-nowrap">
+						{" · "}
+						{peerStatus}
+					</span>
+				</span>
+			) : (
+				<span className="min-w-0 max-w-[9rem] overflow-hidden text-ellipsis whitespace-nowrap">{text}</span>
+			)}
 		</>
 	);
 	const sharedClassName = cn(

@@ -105,6 +105,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	fullTaskCard,
 	focusedTaskScrollAnchorKey,
 	isFocusedTaskStickyCopy = false,
+	isOutsideSectionsFocusedTaskCopy = false,
 	focusedTaskSourcePositionReturnAction,
 	onKeepExpandedInListAsFullTaskCard,
 	rowHoverExpansionTriggerProps,
@@ -114,7 +115,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	onEditTaskPinboardPinReason,
 }: {
 	entryInProject: CrossProjectTaskSwitcherEntryInProject;
-	sectionId: ViewingSystemSectionId;
+	sectionId?: ViewingSystemSectionId;
 	isFocused: boolean;
 	isUnreadHandoff: boolean;
 	nowMs: number;
@@ -127,6 +128,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	fullTaskCard?: ReactNode;
 	focusedTaskScrollAnchorKey?: string;
 	isFocusedTaskStickyCopy?: boolean;
+	isOutsideSectionsFocusedTaskCopy?: boolean;
 	focusedTaskSourcePositionReturnAction?: ReactNode;
 	onKeepExpandedInListAsFullTaskCard?: () => void;
 	rowHoverExpansionTriggerProps?: CrossProjectTaskSwitcherRowHoverExpansionTriggerProps;
@@ -143,7 +145,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	);
 	const isPinned = entry.pinnedToTaskPinboardAt !== null;
 	// 副本行（Pinned）：不挂验证锚点（锚点在主行）、显示置顶理由与编辑入口。
-	const isCopyOfMainRow = VIEWING_SYSTEM_SECTION_PRESENTATION[sectionId].rowsAreCopiesOfMainRows;
+	const isCopyOfMainRow = sectionId ? VIEWING_SYSTEM_SECTION_PRESENTATION[sectionId].rowsAreCopiesOfMainRows : false;
 	const revisitState = isCopyOfMainRow
 		? resolveTaskPinboardPinRevisitState(
 				{
@@ -165,7 +167,8 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId);
 	const batchStartSelectionStateOfRow = useBacklogTaskCardBatchStartSelectionStateOfCard(entryKey);
 	const toggleBacklogTaskCardBatchStartSelection = useToggleBacklogTaskCardBatchStartSelection();
-	const isBatchStartSelectable = !isFocusedTaskStickyCopy && batchStartSelectionStateOfRow.isSelectable;
+	const isBatchStartSelectable =
+		!isFocusedTaskStickyCopy && !isOutsideSectionsFocusedTaskCopy && batchStartSelectionStateOfRow.isSelectable;
 	const movedOutTransfer =
 		isCrossProjectTaskSwitcherEntryMovedOutToPeerInstance(entry) &&
 		entry.taskPeerInstanceOwnershipTransfer?.role === "releasing_to_peer_instance"
@@ -174,14 +177,15 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 	// 「已迁出」分区里的行都按只读墓碑显示：包括由接续卡推断、说不出去向而保持原样的来源卡。
 	const isShownAsMovedOutToPeerInstance = movedOutTransfer !== null || sectionId === "peer_moved_out";
 	const rowContainerAttributes = {
-		"data-cross-project-task-switcher-section": sectionId,
+		"data-cross-project-task-switcher-section": isOutsideSectionsFocusedTaskCopy ? undefined : sectionId,
 		"data-cross-project-task-switcher-workspace-id": workspaceId,
-		"data-cross-project-task-switcher-task-id": entry.taskId,
-		"data-cross-project-focused-task-scroll-anchor": isFocusedTaskStickyCopy ? undefined : focusedTaskScrollAnchorKey,
+		"data-cross-project-task-switcher-task-id": isOutsideSectionsFocusedTaskCopy ? undefined : entry.taskId,
+		"data-cross-project-focused-task-scroll-anchor":
+			isFocusedTaskStickyCopy || isOutsideSectionsFocusedTaskCopy ? undefined : focusedTaskScrollAnchorKey,
 		"data-cross-project-task-switcher-row-in-place-expansion-state": inPlaceExpansionState,
 		// Pinned 行不挂锚点：Pinned 点击后要跳到的正是下方区里的这一行。
 		"data-verification-anchor":
-			isCopyOfMainRow || isFocusedTaskStickyCopy
+			isCopyOfMainRow || isFocusedTaskStickyCopy || isOutsideSectionsFocusedTaskCopy
 				? undefined
 				: crossProjectTaskSwitcherSectionRowAnchorKey(workspaceId, entry.taskId),
 	};
@@ -194,6 +198,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 		useCrossProjectTaskSwitcherHoverFloatingCardViewportPosition({
 			isFloatingCardVisible: isHoverFloatingCardVisible,
 			hostingScrollContainerRef: hoverExpansionScrollContainerRef,
+			allowUpwardShift: !isOutsideSectionsFocusedTaskCopy,
 		});
 	const compactRowPlaceholderRef = useRef<HTMLDivElement | null>(null);
 	useLayoutEffect(() => {
@@ -207,15 +212,15 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 			) &&
 			activeElement.matches(":focus-visible")
 		) {
-			const targetSelector = activeElement.hasAttribute(
-				"data-cross-project-task-switcher-full-task-card-in-list-expansion-state",
-			)
-				? '[data-testid="cross-project-task-switcher-full-task-card-in-list-expansion-toggle-button"]'
-				: "[data-task-card-title], [data-cross-project-task-switcher-full-task-card-unavailable-fallback-open-task-keyboard-entry]";
+			const targetSelector =
+				isOutsideSectionsFocusedTaskCopy ||
+				activeElement.hasAttribute("data-cross-project-task-switcher-full-task-card-in-list-expansion-state")
+					? '[data-testid="cross-project-task-switcher-full-task-card-in-list-expansion-toggle-button"]'
+					: "[data-task-card-title][tabindex], [data-cross-project-task-switcher-full-task-card-unavailable-fallback-open-task-keyboard-entry]";
 			const fullCard = fullTaskCardContentElementRef.current;
 			if (fullCard) focusTaskCardKeyboardEntryIncludingPortalledActionToolbars(fullCard, targetSelector);
 		}
-	}, [isHoverExpandedCardVisible, fullTaskCardContentElementRef]);
+	}, [isHoverExpandedCardVisible, isOutsideSectionsFocusedTaskCopy, fullTaskCardContentElementRef]);
 	// 键盘按展开开关切换形态时，旧形态（连同它的开关）整块卸载：把焦点交给新形态下同一坐标的开关，不落到 body。
 	const compactRowElementRefHandingOffToggleKeyboardFocus =
 		useCallbackRefHandingOffInListExpansionToggleKeyboardFocusWhenElementIsRemoved();
@@ -289,8 +294,17 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRow({
 							type="button"
 							data-cross-project-task-switcher-compact-row-open-task=""
 							aria-current={isFocused ? "true" : undefined}
-							className="absolute inset-0 cursor-pointer rounded-md focus-visible:outline-2 focus-visible:outline-accent"
-							aria-label={`${isFocusedTaskStickyCopy ? "返回当前任务所在位置" : "打开任务"}：${entry.title}`}
+							className={cn(
+								"absolute inset-0 rounded-md focus-visible:outline-2 focus-visible:outline-accent",
+								isOutsideSectionsFocusedTaskCopy ? "cursor-default" : "cursor-pointer",
+							)}
+							aria-label={`${
+								isFocusedTaskStickyCopy
+									? "返回当前任务所在位置"
+									: isOutsideSectionsFocusedTaskCopy
+										? "当前聚焦任务"
+										: "打开任务"
+							}：${entry.title}`}
 						/>
 						{isBatchStartSelectable ? (
 							<BacklogTaskCardBatchStartSelectionCheckbox

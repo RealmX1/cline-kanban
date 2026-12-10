@@ -85,9 +85,9 @@ it("共享行模型让紧凑项换行，焦点项独占整行，副本预算由�
 		]);
 		expect(container.querySelectorAll('[data-presentation="compact"]')).toHaveLength(5);
 		const rail = container.querySelector<HTMLElement>('[data-testid="stage-header-rail"]')!;
-		expect(rail.style.getPropertyValue("--kb-focused-card-rail-maximum-height")).toBe("208px");
+		expect(rail.style.getPropertyValue("--kb-focused-card-rail-maximum-height")).toBe("204px");
 		act(() => renderRails(60));
-		expect(rail.style.getPropertyValue("--kb-focused-card-rail-maximum-height")).toBe("68px");
+		expect(rail.style.getPropertyValue("--kb-focused-card-rail-maximum-height")).toBe("64px");
 	} finally {
 		act(() => root.unmount());
 		container.remove();

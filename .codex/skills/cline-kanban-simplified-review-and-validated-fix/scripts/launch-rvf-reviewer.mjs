@@ -4,16 +4,20 @@
 //
 //   snapshot --worktree <dir> --round-dir <dir> --label <review|fix|…> --from <commit>
 //   launch   --seat <codex|agy|claude> --worktree <dir> --round-dir <dir> --prompt-file <file>
-//            [--seat-name <name>] [--claude-permission-mode <mode>] [--force-recheck-seat] [--dry-run]
+//            [--seat-name <name>] [--profile <default|backup>] [--model <model>] [--effort <effort>]
+//            [--claude-permission-mode <mode>] [--force-recheck-seat] [--dry-run]
 //   resume   --seat-dir <dir> [--message-file <file>] [--dry-run]
 //   summary  --round-dir <dir> [--min-delivered <n>] [--json]
+//   seats    [--json]
 //
 // launch 和 resume 前台等待审核者自然结束，不设执行时限。主 agent 把各席放到后台并行运行，并等待完成通知。
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+	accessSync,
 	closeSync,
+	constants as fsConstants,
 	copyFileSync,
 	existsSync,
 	lstatSync,
@@ -30,7 +34,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const META_SCHEMA_VERSION = 1;
@@ -38,6 +42,7 @@ const SEAT_AVAILABILITY_CACHE_SCHEMA_VERSION = 1;
 const DEFAULT_SEAT_UNAVAILABLE_TTL_MS = 30 * 60 * 1000;
 const SEAT_AVAILABILITY_CACHE_PATH_ENV_VAR = "KANBAN_RVF_SEAT_AVAILABILITY_CACHE_PATH";
 const SEAT_UNAVAILABLE_TTL_MS_ENV_VAR = "KANBAN_RVF_SEAT_UNAVAILABLE_TTL_MS";
+const REVIEWER_PREFERENCES_PATH_ENV_VAR = "KANBAN_RVF_REVIEWER_PREFERENCES_PATH";
 const SEAT_AVAILABILITY_LOCK_STALE_MS = 5_000;
 const SEAT_PROFILE_ENVIRONMENT_KEYS = {
 	claude: [
@@ -57,6 +62,39 @@ export const SEAT_PROFILES = {
 	agy: { harness: "Antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" },
 	claude: { harness: "Claude Code", model: "claude-opus-5-5", effort: "high" },
 };
+
+// 可用提供方不足、不得不由同提供方补位时使用的异构模型配置。
+export const BACKUP_SEAT_PROFILES = {
+	codex: { harness: "Codex", model: "gpt-6.2-astra", effort: "high" },
+};
+
+const ANTIGRAVITY_MODEL_EFFORT_SUFFIX_PATTERN = /-(none|low|medium|high|xhigh|max)$/;
+
+export function resolveSeatProfileSelection(seat, { profile = "default", model, effort } = {}) {
+	if (!Object.hasOwn(SEAT_PROFILES, seat)) throw new Error(`--seat 只能是 ${Object.keys(SEAT_PROFILES).join("、")}`);
+	if (profile !== "default" && profile !== "backup") throw new Error("--profile 只能是 default、backup");
+	const base =
+		profile === "backup" ? (Object.hasOwn(BACKUP_SEAT_PROFILES, seat) ? BACKUP_SEAT_PROFILES[seat] : null) : SEAT_PROFILES[seat];
+	if (!base) throw new Error(`${seat} 席未定义 backup profile`);
+	const trimmedModel = model === undefined ? undefined : model.trim();
+	if (trimmedModel !== undefined && trimmedModel.length === 0) throw new Error("--model 不能为空");
+	const trimmedEffort = effort === undefined ? undefined : effort.trim();
+	if (trimmedEffort !== undefined && trimmedEffort.length === 0) throw new Error("--effort 不能为空");
+	const resolvedModel = trimmedModel ?? base.model;
+	let resolvedEffort = trimmedEffort;
+	if (seat === "agy") {
+		const modelEffortSuffix = ANTIGRAVITY_MODEL_EFFORT_SUFFIX_PATTERN.exec(resolvedModel)?.[1];
+		if (resolvedEffort !== undefined && modelEffortSuffix && resolvedEffort !== modelEffortSuffix) {
+			throw new Error(
+				`agy 模型 ${resolvedModel} 已含 effort=${modelEffortSuffix}，与 --effort ${resolvedEffort} 冲突；请调整 --model 或省略 --effort`,
+			);
+		}
+		if (resolvedEffort === undefined) resolvedEffort = modelEffortSuffix ?? base.effort;
+	} else if (resolvedEffort === undefined) {
+		resolvedEffort = base.effort;
+	}
+	return { harness: base.harness, profile, model: resolvedModel, effort: resolvedEffort };
+}
 
 // Codex 默认只加载 AGENTS.md 的前 32 KiB，本仓库的 AGENTS.md 超出这个预算。
 const CODEX_PROJECT_DOC_MAX_BYTES = 65536;
@@ -213,15 +251,29 @@ function asPositionalText(text) {
 	return text.startsWith("-") ? `\n${text}` : text;
 }
 
-export function buildSeatInvocation({ seat, kind, worktreePath, text, sessionId, lastMessagePath, agySettingsPath, claudePermissionMode }) {
+export function buildSeatInvocation({
+	seat,
+	kind,
+	worktreePath,
+	text,
+	sessionId,
+	lastMessagePath,
+	agySettingsPath,
+	claudePermissionMode,
+	model,
+	effort,
+}) {
+	if (!Object.hasOwn(SEAT_PROFILES, seat)) throw new Error(`未知席位：${seat}`);
 	const profile = SEAT_PROFILES[seat];
+	const resolvedModel = model ?? profile.model;
+	const resolvedEffort = effort ?? profile.effort;
 	const body = asPositionalText(text);
 	if (seat === "codex") {
 		const shared = [
 			"-m",
-			profile.model,
+			resolvedModel,
 			"-c",
-			`model_reasoning_effort="${profile.effort}"`,
+			`model_reasoning_effort="${resolvedEffort}"`,
 			"-c",
 			`project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
 			"--json",
@@ -233,7 +285,16 @@ export function buildSeatInvocation({ seat, kind, worktreePath, text, sessionId,
 			: { command: "codex", args: ["exec", "resume", ...shared, "-c", 'sandbox_mode="workspace-write"', sessionId, body] };
 	}
 	if (seat === "agy") {
-		const shared = ["--model", profile.model, "--effort", profile.effort, "--mode", "plan", "--settings", agySettingsPath];
+		const shared = [
+			"--model",
+			resolvedModel,
+			"--effort",
+			resolvedEffort,
+			"--mode",
+			"plan",
+			"--settings",
+			agySettingsPath,
+		];
 		const session = kind === "launch" ? [] : ["--conversation", sessionId];
 		return {
 			command: "agy",
@@ -248,9 +309,9 @@ export function buildSeatInvocation({ seat, kind, worktreePath, text, sessionId,
 				"-p",
 				...session,
 				"--model",
-				profile.model,
+				resolvedModel,
 				"--effort",
-				profile.effort,
+				resolvedEffort,
 				"--permission-mode",
 				claudePermissionMode,
 				"--output-format",
@@ -562,6 +623,42 @@ function readMeta(seatDirectoryPath) {
 	return JSON.parse(readFileSync(join(seatDirectoryPath, "meta.json"), "utf8"));
 }
 
+export function resolveReviewerPreferencesPath(environment) {
+	const explicitPath = environment?.[REVIEWER_PREFERENCES_PATH_ENV_VAR]?.trim();
+	if (explicitPath) return explicitPath;
+	return join(environment?.HOME || homedir(), ".local", "share", "cline-kanban", "rvf-reviewer-preferences.json");
+}
+
+export function readReviewerPreferences(environment) {
+	const path = resolveReviewerPreferencesPath(environment);
+	const disabledSeats = Object.create(null);
+	if (!existsSync(path)) return { path, disabledSeats };
+	try {
+		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		const rawDisabled = parsed?.disabledSeats;
+		if (Array.isArray(rawDisabled)) {
+			for (const entry of rawDisabled) {
+				if (typeof entry === "string" && entry.trim()) disabledSeats[entry.trim()] = null;
+			}
+		} else if (rawDisabled && typeof rawDisabled === "object") {
+			for (const [rawSeat, value] of Object.entries(rawDisabled)) {
+				const seat = rawSeat.trim();
+				if (!seat || value === false || value === null || value === undefined || Array.isArray(value)) continue;
+				if (typeof value === "string") {
+					disabledSeats[seat] = value.trim() || null;
+				} else if (value === true) {
+					disabledSeats[seat] = null;
+				} else if (typeof value === "object" && value.disabled !== false) {
+					disabledSeats[seat] = typeof value.reason === "string" && value.reason.trim() ? value.reason.trim() : null;
+				}
+			}
+		}
+	} catch {
+		// 本机偏好文件解析失败时按空处理，不阻塞审核。
+	}
+	return { path, disabledSeats };
+}
+
 export function resolveSeatAvailabilityCachePath(environment) {
 	const explicitPath = environment?.[SEAT_AVAILABILITY_CACHE_PATH_ENV_VAR]?.trim();
 	if (explicitPath) return explicitPath;
@@ -591,9 +688,10 @@ function readSeatAvailabilityCacheDocument(cachePath) {
 	return { schemaVersion: SEAT_AVAILABILITY_CACHE_SCHEMA_VERSION, entries: {} };
 }
 
-export function resolveSeatAvailabilityCacheKey(seat, environment) {
+export function resolveSeatAvailabilityCacheKey(seat, environment, model = SEAT_PROFILES[seat]?.model) {
 	const keys = SEAT_PROFILE_ENVIRONMENT_KEYS[seat] ?? ["HOME"];
 	const hash = createHash("sha256");
+	hash.update(`model=${model ?? ""}\0`);
 	for (const key of keys) {
 		const value = environment?.[key] ?? "";
 		hash.update(`${key}=${value}\0`);
@@ -662,12 +760,17 @@ function writeSeatAvailabilityCacheDocument(cachePath, document) {
 	}
 }
 
-export function readActiveSeatUnavailableCacheEntry(seat, environment, nowMs = Date.now()) {
+export function readActiveSeatUnavailableCacheEntry(
+	seat,
+	environment,
+	nowMs = Date.now(),
+	model = SEAT_PROFILES[seat]?.model,
+) {
 	const ttlMs = resolveSeatUnavailableTtlMs(environment);
 	if (ttlMs <= 0) return null;
 	const cachePath = resolveSeatAvailabilityCachePath(environment);
 	const document = readSeatAvailabilityCacheDocument(cachePath);
-	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment);
+	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment, model);
 	const entry = document.entries[cacheKey];
 	if (!entry || typeof entry.expiresAtIso !== "string") return null;
 	const expiresAtMs = Date.parse(entry.expiresAtIso);
@@ -675,15 +778,22 @@ export function readActiveSeatUnavailableCacheEntry(seat, environment, nowMs = D
 	return entry;
 }
 
-export function recordSeatUnavailableCacheEntry(seat, reason, environment, nowMs = Date.now()) {
+export function recordSeatUnavailableCacheEntry(
+	seat,
+	reason,
+	environment,
+	nowMs = Date.now(),
+	model = SEAT_PROFILES[seat]?.model,
+) {
 	const ttlMs = resolveSeatUnavailableTtlMs(environment);
 	if (ttlMs <= 0) return null;
 	const cachePath = resolveSeatAvailabilityCachePath(environment);
-	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment);
+	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment, model);
 	return withSeatAvailabilityCacheLock(cachePath, () => {
 		const document = readSeatAvailabilityCacheDocument(cachePath);
 		const entry = {
 			seat,
+			model: model ?? null,
 			cacheKey,
 			reason: String(reason ?? "unavailable").slice(0, 300),
 			recordedAtIso: new Date(nowMs).toISOString(),
@@ -695,10 +805,10 @@ export function recordSeatUnavailableCacheEntry(seat, reason, environment, nowMs
 	});
 }
 
-export function clearSeatUnavailableCacheEntry(seat, environment) {
+export function clearSeatUnavailableCacheEntry(seat, environment, model = SEAT_PROFILES[seat]?.model) {
 	const cachePath = resolveSeatAvailabilityCachePath(environment);
 	if (!existsSync(cachePath)) return;
-	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment);
+	const cacheKey = resolveSeatAvailabilityCacheKey(seat, environment, model);
 	withSeatAvailabilityCacheLock(cachePath, () => {
 		const document = readSeatAvailabilityCacheDocument(cachePath);
 		if (!(cacheKey in document.entries)) return;
@@ -748,6 +858,8 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 		lastMessagePath,
 		agySettingsPath: join(seatDirectoryPath, "agy-settings.json"),
 		claudePermissionMode: meta.claudePermissionMode,
+		model: meta.requestedModel,
+		effort: meta.requestedEffort,
 	});
 	const record = {
 		kind,
@@ -830,9 +942,9 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 	writeMeta(seatDirectoryPath, meta);
 	try {
 		if (classified.status === "delivered") {
-			clearSeatUnavailableCacheEntry(meta.seat, environment);
+			clearSeatUnavailableCacheEntry(meta.seat, environment, meta.requestedModel);
 		} else if (classified.status === "unavailable") {
-			recordSeatUnavailableCacheEntry(meta.seat, classified.reason, environment);
+			recordSeatUnavailableCacheEntry(meta.seat, classified.reason, environment, Date.now(), meta.requestedModel);
 		}
 	} catch {
 		// 可选缓存更新失败不影响席位结果与主流程。
@@ -845,7 +957,11 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 
 async function runLaunch(options) {
 	const seat = requireOption(options, "seat");
-	if (!SEAT_PROFILES[seat]) throw new Error(`--seat 只能是 ${Object.keys(SEAT_PROFILES).join("、")}`);
+	const selectedProfile = resolveSeatProfileSelection(seat, {
+		profile: options.profile ?? "default",
+		model: options.model,
+		effort: options.effort,
+	});
 	const worktreePath = realpathSync(resolve(requireOption(options, "worktree")));
 	const roundDirectoryPath = resolve(requireOption(options, "round-dir"));
 	const promptText = readFileSync(resolve(requireOption(options, "prompt-file")), "utf8");
@@ -862,9 +978,10 @@ async function runLaunch(options) {
 		schemaVersion: META_SCHEMA_VERSION,
 		seatName,
 		seat,
-		harness: SEAT_PROFILES[seat].harness,
-		requestedModel: SEAT_PROFILES[seat].model,
-		requestedEffort: SEAT_PROFILES[seat].effort,
+		harness: selectedProfile.harness,
+		requestedProfile: selectedProfile.profile,
+		requestedModel: selectedProfile.model,
+		requestedEffort: selectedProfile.effort,
 		observedModels: null,
 		nativeSessionId: seat === "claude" ? randomUUID() : null,
 		// agy 续接后 result.usage 累计了同一会话的前序调用，汇总时取最后一次，不再相加。
@@ -887,6 +1004,8 @@ async function runLaunch(options) {
 			lastMessagePath: join(seatDirectoryPath, "invocation-1.last-message.md"),
 			agySettingsPath: join(seatDirectoryPath, "agy-settings.json"),
 			claudePermissionMode,
+			model: meta.requestedModel,
+			effort: meta.requestedEffort,
 		});
 		process.stdout.write(`${JSON.stringify({ command, args, cwd: worktreePath, removedEnvironmentKeys: removedKeys }, null, "\t")}\n`);
 		return 0;
@@ -894,7 +1013,32 @@ async function runLaunch(options) {
 	mkdirSync(seatDirectoryPath, { recursive: true });
 	writeFileSync(join(seatDirectoryPath, "prompt.md"), promptText);
 	if (!options["force-recheck-seat"]) {
-		const cachedUnavailable = readActiveSeatUnavailableCacheEntry(seat, environment);
+		const preferences = readReviewerPreferences(environment);
+		if (Object.hasOwn(preferences.disabledSeats, seat)) {
+			const disabledReason = preferences.disabledSeats[seat];
+			meta.nativeSessionId = null;
+			meta.status = "unavailable";
+			meta.statusReason = `本机配置已禁用 ${seat} 席${disabledReason ? `：${disabledReason}` : ""}（可用 --force-recheck-seat 复探）`;
+			meta.disabledByPreferences = { path: preferences.path, reason: disabledReason };
+			writeMeta(seatDirectoryPath, meta);
+			process.stdout.write(
+				`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: null, worktreeChangedDuringRun: false, disabledByPreferences: true }, null, "\t")}\n`,
+			);
+			return 1;
+		}
+	}
+	if (!isCommandAvailableOnPath(seat, environment)) {
+		meta.nativeSessionId = null;
+		meta.status = "unavailable";
+		meta.statusReason = `PATH 中未找到 ${seat} 命令`;
+		writeMeta(seatDirectoryPath, meta);
+		process.stdout.write(
+			`${JSON.stringify({ seat: meta.seatName, status: meta.status, statusReason: meta.statusReason, nativeSessionId: meta.nativeSessionId, observedModels: meta.observedModels, report: null, worktreeChangedDuringRun: false, missingCli: true }, null, "\t")}\n`,
+		);
+		return 1;
+	}
+	if (!options["force-recheck-seat"]) {
+		const cachedUnavailable = readActiveSeatUnavailableCacheEntry(seat, environment, Date.now(), meta.requestedModel);
 		if (cachedUnavailable) {
 			// 未实际启动子进程时清空预生成的原生会话 ID，避免 summary 显示虚构 ID 或被 resume 误用。
 			meta.nativeSessionId = null;
@@ -966,6 +1110,8 @@ async function runResume(options) {
 			lastMessagePath: join(seatDirectoryPath, `invocation-${meta.invocations.length + 1}.last-message.md`),
 			agySettingsPath: join(seatDirectoryPath, "agy-settings.json"),
 			claudePermissionMode: meta.claudePermissionMode,
+			model: meta.requestedModel,
+			effort: meta.requestedEffort,
 		});
 		process.stdout.write(`${JSON.stringify({ command, args, cwd: meta.worktree }, null, "\t")}\n`);
 		return 0;
@@ -1083,6 +1229,135 @@ function runSummary(options) {
 	return 0;
 }
 
+function isCommandAvailableOnPath(command, environment) {
+	const pathValue = environment?.PATH ?? "";
+	if (!pathValue) return false;
+	for (const directory of pathValue.split(delimiter)) {
+		if (!directory) continue;
+		const candidate = join(directory, command);
+		try {
+			const stats = statSync(candidate);
+			if (!stats.isFile()) continue;
+			accessSync(candidate, fsConstants.X_OK);
+			return true;
+		} catch {
+			// 继续检查后续 PATH 目录。
+		}
+	}
+	return false;
+}
+
+export function summarizeSeats(environment, { nowMs = Date.now() } = {}) {
+	const preferences = readReviewerPreferences(environment);
+	const cachePath = resolveSeatAvailabilityCachePath(environment);
+	const seats = Object.entries(SEAT_PROFILES).map(([seat, profile]) => {
+		const backup = Object.hasOwn(BACKUP_SEAT_PROFILES, seat) ? BACKUP_SEAT_PROFILES[seat] : null;
+		const isDisabled = Object.hasOwn(preferences.disabledSeats, seat);
+		const disabledReason = isDisabled ? preferences.disabledSeats[seat] : null;
+		const cliAvailable = isDisabled ? true : isCommandAvailableOnPath(seat, environment);
+		const cachedUnavailable =
+			isDisabled || !cliAvailable
+				? null
+				: readActiveSeatUnavailableCacheEntry(seat, environment, nowMs, profile.model);
+		const backupCachedUnavailable =
+			!backup || isDisabled || !cliAvailable
+				? null
+				: readActiveSeatUnavailableCacheEntry(seat, environment, nowMs, backup.model);
+		const availability = isDisabled
+			? "disabled"
+			: !cliAvailable
+				? "missing_cli"
+				: cachedUnavailable
+					? "cached_unavailable"
+					: "available";
+		const backupAvailability = !backup
+			? null
+			: isDisabled
+				? "disabled"
+				: !cliAvailable
+					? "missing_cli"
+					: backupCachedUnavailable
+						? "cached_unavailable"
+						: "available";
+		const reason = isDisabled
+			? disabledReason
+			: !cliAvailable
+				? `PATH 中未找到 ${seat} 命令`
+				: (cachedUnavailable?.reason ?? null);
+		const backupReason = !backup
+			? null
+			: isDisabled
+				? disabledReason
+				: !cliAvailable
+					? `PATH 中未找到 ${seat} 命令`
+					: (backupCachedUnavailable?.reason ?? null);
+		return {
+			seat,
+			harness: profile.harness,
+			defaultModel: profile.model,
+			defaultEffort: profile.effort,
+			backupModel: backup?.model ?? null,
+			backupEffort: backup?.effort ?? null,
+			availability,
+			backupAvailability,
+			reason,
+			cacheExpiresAtIso: cachedUnavailable?.expiresAtIso ?? null,
+			backupReason,
+			backupCacheExpiresAtIso: backupCachedUnavailable?.expiresAtIso ?? null,
+		};
+	});
+	return { preferencesPath: preferences.path, cachePath, seats };
+}
+
+export function renderSeatsMarkdown(report) {
+	const lines = [
+		"| 席位 | harness | 默认模型 · effort | 补位模型 · effort | 状态 | 说明 |",
+		"| --- | --- | --- | --- | --- | --- |",
+	];
+	for (const seat of report.seats) {
+		const backupBase = seat.backupModel ? `${seat.backupModel} · ${seat.backupEffort}` : "—";
+		const backupSuffix =
+			seat.backupModel && seat.backupAvailability && seat.backupAvailability !== seat.availability
+				? seat.backupAvailability === "available"
+					? "（可用）"
+					: seat.backupAvailability === "cached_unavailable"
+						? `（临时不可用至 ${seat.backupCacheExpiresAtIso}）`
+						: ""
+				: "";
+		const backup = `${backupBase}${backupSuffix}`;
+		const statusLabel =
+			seat.availability === "available"
+				? "可用"
+				: seat.availability === "disabled"
+					? "本机已禁用"
+					: seat.availability === "missing_cli"
+						? "未安装/不可达"
+						: `临时不可用（至 ${seat.cacheExpiresAtIso}）`;
+		const reasonParts = [];
+		if (seat.reason) reasonParts.push(seat.reason);
+		if (seat.backupAvailability === "cached_unavailable" && seat.backupReason) {
+			reasonParts.push(`补位：${seat.backupReason}`);
+		}
+		const reason =
+			reasonParts.length > 0 ? reasonParts.join("；").replaceAll("\n", " ").replaceAll("|", "\\|") : "—";
+		lines.push(
+			`| ${seat.seat} | ${seat.harness} | ${seat.defaultModel} · ${seat.defaultEffort} | ${backup} | ${statusLabel} | ${reason} |`,
+		);
+	}
+	const availableSeats = report.seats
+		.filter((seat) => seat.availability === "available" || seat.backupAvailability === "available")
+		.map((seat) => (seat.availability === "available" ? seat.seat : `${seat.seat}（仅补位）`));
+	lines.push("", `当前可用提供方：${availableSeats.length > 0 ? availableSeats.join("、") : "无"}（${availableSeats.length} 家）。`);
+	return `${lines.join("\n")}\n`;
+}
+
+function runSeats(options) {
+	const { environment } = buildReviewerEnvironment(process.env);
+	const report = summarizeSeats(environment);
+	process.stdout.write(options.json ? `${JSON.stringify(report, null, "\t")}\n` : renderSeatsMarkdown(report));
+	return 0;
+}
+
 function requireOption(options, name) {
 	const value = options[name];
 	if (typeof value !== "string" || value.length === 0) throw new Error(`缺少 --${name}`);
@@ -1092,17 +1367,18 @@ function requireOption(options, name) {
 const SUBCOMMAND_OPTIONS = {
 	snapshot: { values: ["worktree", "round-dir", "label", "from"], flags: [] },
 	launch: {
-		values: ["seat", "worktree", "round-dir", "prompt-file", "seat-name", "claude-permission-mode"],
+		values: ["seat", "worktree", "round-dir", "prompt-file", "seat-name", "profile", "model", "effort", "claude-permission-mode"],
 		flags: ["dry-run", "force-recheck-seat"],
 	},
 	resume: { values: ["seat-dir", "message-file"], flags: ["dry-run"] },
 	summary: { values: ["round-dir", "min-delivered"], flags: ["json"] },
+	seats: { values: [], flags: ["json"] },
 };
 
 export function parseArguments(argv) {
 	const [subcommand, ...rest] = argv;
 	const spec = SUBCOMMAND_OPTIONS[subcommand];
-	if (!spec) throw new Error("用法：launch-rvf-reviewer.mjs <snapshot|launch|resume|summary> …（见文件开头）");
+	if (!spec) throw new Error("用法：launch-rvf-reviewer.mjs <snapshot|launch|resume|summary|seats> …（见文件开头）");
 	const options = {};
 	for (let index = 0; index < rest.length; index += 1) {
 		const token = rest[index];
@@ -1126,6 +1402,7 @@ async function main() {
 	if (subcommand === "snapshot") return runSnapshot(options);
 	if (subcommand === "launch") return runLaunch(options);
 	if (subcommand === "resume") return runResume(options);
+	if (subcommand === "seats") return runSeats(options);
 	return runSummary(options);
 }
 

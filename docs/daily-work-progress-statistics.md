@@ -30,7 +30,7 @@
 
 Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column。统计读取这一真实事件；恢复、初始化基线和永久删除不会被当成新的完成。进入 Done 不等于部署后验证通过。
 
-人工 prompt 复用 submitted-user-prompt-transcript-record-parser.ts。统计额外排除已知程序化注入、自动通知、子代理记录、上下文注入，并对 Codex 双表示及 fork 继承记录去重。同一正文在不同时间的真实提交分别计数。无法确认时间、身份、格式或历史覆盖时，显示已确认记录及覆盖提示。
+人工 prompt 复用 `submitted-user-prompt-transcript-record-parser.ts`（涵盖 Claude、Codex、Antigravity、Kimi wire 1.5 主会话与 OMP）。Kimi 只认 `context.append_message` + `agentId === "main"` + `message.origin.kind === "user"`，排除 `injection`、`skill_activation`、`task` 及 `user prompt submit hook` 附带块；程序化投递回执的 ±5 秒窗口同时识别 `timestamp`、`createdAt`、`created_at`（Antigravity）与 `time`（Kimi）。来源发现时若 Antigravity 或 Kimi 会话摘要尚未落盘 `transcriptPath`，分别兜底核验规范路径。统计额外排除已知程序化注入、自动通知、子代理记录、上下文注入，并对 Codex 双表示及 fork 继承记录去重。同一正文在不同时间的真实提交分别计数。无法确认时间、身份、格式或历史覆盖时，显示已确认记录及覆盖提示。
 
 ## 历史与里程碑
 
@@ -46,23 +46,26 @@ Done 的 canonical 列 id 沿用 trash，对应 task_card_moved_to_trash_column�
 
 展开区的 token 区块显示总量及三项分解：Input（未缓存输入加 cache write）、Cache read、Output（含 reasoning）。可在「今日 / 近 24 小时 / 近 6 小时 / 近 1 小时」之间切换，滚动窗口只作用于 token 区块。今日下方给出近 7 个完整工作日的日均作参照，不做里程碑或庆祝。顶栏在宽屏追加今日 token 总量，title 给出等效费用。
 
-**范围**：只统计已进入来源清单的看板任务会话，即主会话与侧会话，Claude Code 另含其 subagents。Kanban 后台维护作业（如探索作业）不计入。
+**范围**：只统计已进入来源清单的看板任务会话，即主会话与侧会话，并纳入 Claude Code、Antigravity 与 Kimi 的子代理转录。Kanban 后台维护作业（如探索作业）不计入。
 
 | agent | 读取 | 去重键 |
 | --- | --- | --- |
 | Claude Code | assistant 记录的 `message.usage`（含 `cache_creation` 5m/1h 细分、`speed`、`inference_geo`）；主转录与 `<转录去掉 .jsonl>/subagents/agent-*.jsonl` | `claude:<message.id>`：同一 message 的多个内容块行、subagent 与 fork 复制只计一次 |
 | Codex | `event_msg/token_count` 的 `last_token_usage`；模型取同一分段此前最近的 `turn_context` 或 `thread_settings_applied`，套餐取事件的 `rate_limits.plan_type`。`service_tier` 为 fast/priority 按快速档，缺失或 default 为标准档，ultrafast、flex 等原样保留并标为未定价。`model_provider_id` 不是 openai 时单独成组，不套用 OpenAI 价目 | `codex:` 加 `[total_token_usage, last_token_usage]`：重复推送的事件只计一次；`info: null` 跳过 |
+| Antigravity | `transcript_full.jsonl` 中 `MODEL/PLANNER_RESPONSE`（`DONE`/`CANCELED`/`ERROR`）与 `SYSTEM/CHECKPOINT`（`DONE`）的 `input_tokens` / `cache_read_tokens` / `output_tokens`；`CHECKPOINT` 缺 `model` 时沿用同文件游标最近模型。仅从 `status === "DONE"` 且正文头部锚定 `Created the following subagent:` 的 `GENERIC` 记录在 `>= notBeforeEpochMs` 后增量发现子代理 `transcript_full.jsonl`（BFS 防环、上限 64 文件）。归入独立 `providerId: "antigravity"`（UI 显示 `Google（Antigravity）`），按模型分别查 Google 或 Anthropic 价目 | `antigravity:` 加 `[type, step_index, occurredAtEpochMs, modelId, input, cacheRead, output]`：fork 副本自然去重，rewind 复用 `step_index` 后的新请求保留 |
+| Kimi | wire 1.5 `usage.record`（`usageScope` 为 `turn` 或 `session` 压缩）的 `inputOther` / `inputCacheCreation` / `inputCacheRead` / `output`；主会话与同目录 `agents/<id>/wire.jsonl` 子代理一并采集。官方 `kimi-code/*` 归入 `providerId: "kimi-code"`（UI 显示 `Moonshot（Kimi Code）`），具名 `-highspeed` 拆出 `fast` 档；非 `kimi-code/` 自定义 provider 加 `kimi-custom:` 命名空间隔离（不套用官方价目） | `kimi:` 加 `[time, agentId, usageScope, rawModel, inputOther, cacheWrite, cacheRead, output]` |
+| oh-my-pi（PTY JSONL） | `type === "message"` 且 `message.role === "assistant"` 的 `message.usage`（`input` / `cacheWrite` / `cacheRead` / `output` / `reasoningTokens`）；归入 `providerId: "omp:<provider>"`（空 provider 为 `"omp"`），UI 显示 `<Provider>（oh-my-pi）` | `omp:` 加 `[record.id, timestamp, providerId, modelId, ...tokens]`（避免会话内短 ID 跨会话撞号并保持 fork 去重） |
 
 Codex 读取同一原生会话的全部物理分段（含 `.jsonl.zst`），每段先按续跑同一判据核对 `session_meta`：必须是该原生会话的用户主会话，记忆整理、审查、subagent 与内部线程不计。分段整段读完，不按 history_base 的 `end_byte_offset` 截断：续接分段与分叉尾部里的请求都真实发生。
 
-Codex 去重键不含会话 id，是有意的取舍：fork 若复制了父会话的 token_count，复制品与原件同键，只计一次。代价是两个不同会话的首个请求若五项计数完全相同会被当成一次。首个请求的 total 等于 last，输入、缓存、输出与 reasoning 同时相同的概率极低。读取 cursor 按物理文件路径记；同一原生会话若被两个项目的来源引用，归属取决于先读到的一方。早于任务建卡时间（复用外部会话的先前工作、fork 复制的父会话内容）或超出保留期的记录不计。Kimi、Cursor、ACP 型 omp 以及缺少可核验逐请求用量的来源只给覆盖提示，不计 token。PTY 型 omp 的 transcript 用量格式未经本机样本核验，v1 同样只给覆盖提示。
+Codex 去重键不含会话 id，是有意的取舍：fork 若复制了父会话的 token_count，复制品与原件同键，只计一次。代价是两个不同会话的首个请求若五项计数完全相同会被当成一次。首个请求的 total 等于 last，输入、缓存、输出与 reasoning 同时相同的概率极低。读取 cursor 按物理文件路径记；同一原生会话若被两个项目的来源引用，归属取决于先读到的一方。早于任务建卡时间（复用外部会话的先前工作、fork 复制的父会话内容；Antigravity 按 `created_at` 秒级精度向下对齐）或超出保留期的记录不计。Cursor（不打开其 `store.db` sqlite，导出 `.jsonl` 无逐请求用量）、ACP 型 omp（无原生 `.jsonl` 转录）以及缺少可核验逐请求用量的来源继续只给覆盖提示，不计 token。
 
 **等效 API 价格**是 tokens × 内置价目快照，不是账单：Coding Plan 不按 token 计费，原生转录里也没有美元数。Claude Code 自己的 cost 同样是本地按标价估算，只经 statusline / OTel 暴露。规则如下：
 
-- 价目在 `daily-work-progress-token-usage-pricing.ts`，按具体模型 id 记录每类 token 的 $/MTok，并附 as-of 日期与官方页面地址（Anthropic pricing、OpenAI API pricing）。日期带后缀的快照 id 与同型号同价。`opus`、`latest` 这类会随上游漂移的别名不进价目。
+- 价目在 `daily-work-progress-token-usage-pricing.ts`，按具体模型 id 记录每类 token 的 $/MTok，并附 as-of 日期与官方页面地址（Anthropic pricing、OpenAI API pricing、Google Gemini API pricing、Moonshot Kimi pricing）。日期带后缀的快照 id 与 Antigravity 推理档后缀（`-(?:tiered-)?(?:minimal|low|medium|high|xhigh|max)`）按同型号同价。`opus`、`latest`、`kimi-for-coding`、`gemini-pro-orchestrator*` 这类会随上游漂移的别名不进价目。
 - 档位规则：
-  - fast：Anthropic 页面只列出 input/output，缓存类按同一倍率推算；OpenAI 直接取 Fast 档。
-  - 长 prompt：Haiku 5.5 超过 100K，OpenAI 超过 272K。
+  - fast：Anthropic 页面只列出 input/output，缓存类按同一倍率推算；OpenAI 直接取 Fast 档；Moonshot `k3.1-pro-highspeed` 取官方 2x 高速档（cache read 仍为 `$0.20`）。
+  - 长 prompt：Haiku 5.5 超过 100K，OpenAI 超过 272K；Google Gemini 4 与 Moonshot Kimi 全上下文统一定价（无长 prompt 加价）。
   - US-only inference：`inference_geo` 不是 global 时按 1.1 倍。
   - 缺少写入时长细分的 cache write 按较短的一档计价。
 - 未收录的模型照常统计 token，费用不计入，并在覆盖提示中列出模型 id；此时显示的费用是下界。
