@@ -16,6 +16,12 @@ const unavailableReasonDescriptions: Record<string, string> = {
 	current_deployment_changed_during_inspection: "核对期间部署版本发生变化，正在等待下一次刷新。",
 };
 
+export function shouldDisplayTaskCommitCoverageInCurrentDeployment(
+	coverage?: RuntimeTaskCommitCoverageInCurrentDeployment,
+): boolean {
+	return coverage?.coverageStatus !== "no_known_task_commits";
+}
+
 export function TaskCommitCoverageInCurrentDeploymentIndicator({
 	coverage,
 	allowLineWrapping = false,
@@ -38,7 +44,7 @@ export function TaskCommitCoverageInCurrentDeploymentIndicator({
 		},
 		[],
 	);
-	if (coverage?.coverageStatus === "no_known_task_commits") return null;
+	if (!shouldDisplayTaskCommitCoverageInCurrentDeployment(coverage)) return null;
 	const unknown = !coverage || coverage.coverageStatus === "unknown";
 	const countText = unknown
 		? "?"

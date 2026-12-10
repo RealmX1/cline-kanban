@@ -56,7 +56,7 @@ it.skipIf(!packagedCliPath)(
 			await page.goto(`${origin}/${workspaceId}`);
 			await (await configurationLoaded).finished();
 			await page.evaluate("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())))");
-			await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+			await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 			const editor = page.locator('[data-verification-anchor="task-editor-floating-window"]');
 			const prompt = editor.getByRole("textbox", { name: "任务正文", exact: true });
 			await prompt.fill("上传前正文");

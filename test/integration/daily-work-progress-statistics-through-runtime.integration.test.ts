@@ -325,3 +325,565 @@ it("隔离 HTTP、真实移列账本与原生转录贯通，重复流转及重�
 		fixture.cleanup();
 	}
 });
+
+it(
+	"隔离 HOME 下 Antigravity 与 Kimi（含无 transcriptPath 兜底解析）贯通人工 prompt、Token 与重启不重计",
+	{ timeout: 60_000 },
+	async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+		try {
+			const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "daily-work-progress-ag-kimi" });
+			const start = Math.floor(Date.now() / 1000) * 1000;
+			const agSessionId = "12345678-1234-4123-8123-123456789abc";
+			const agSubagentId = "87654321-4321-4321-8321-cba987654321";
+			const agTranscriptPath = join(
+				fixture.isolatedHomeDirectoryPath,
+				".gemini",
+				"antigravity-cli",
+				"brain",
+				agSessionId,
+				".system_generated",
+				"logs",
+				"transcript_full.jsonl",
+			);
+			const agSubagentPath = join(
+				fixture.isolatedHomeDirectoryPath,
+				".gemini",
+				"antigravity-cli",
+				"brain",
+				agSubagentId,
+				".system_generated",
+				"logs",
+				"transcript_full.jsonl",
+			);
+			await mkdir(
+				join(
+					fixture.isolatedHomeDirectoryPath,
+					".gemini",
+					"antigravity-cli",
+					"brain",
+					agSessionId,
+					".system_generated",
+					"logs",
+				),
+				{ recursive: true },
+			);
+			await mkdir(
+				join(
+					fixture.isolatedHomeDirectoryPath,
+					".gemini",
+					"antigravity-cli",
+					"brain",
+					agSubagentId,
+					".system_generated",
+					"logs",
+				),
+				{ recursive: true },
+			);
+			const agProgrammaticPrompt = "自动投递的后台结果";
+			await writeFile(
+				agTranscriptPath,
+				`${[
+					{
+						step_index: 0,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						created_at: new Date(start - 3_000).toISOString(),
+						content: "<USER_REQUEST>\n真人输入一\n</USER_REQUEST>",
+					},
+					{
+						step_index: 1,
+						source: "USER_EXPLICIT",
+						type: "USER_INPUT",
+						created_at: new Date(start - 2_000).toISOString(),
+						content: `<USER_REQUEST>\n${agProgrammaticPrompt}\n</USER_REQUEST>`,
+					},
+					{
+						step_index: 2,
+						source: "MODEL",
+						type: "PLANNER_RESPONSE",
+						status: "DONE",
+						created_at: new Date(start - 1_000).toISOString(),
+						model: "gemini-4-neon-high",
+						input_tokens: 1_000,
+						cache_read_tokens: 2_000,
+						output_tokens: 100,
+					},
+					{
+						step_index: 3,
+						source: "MODEL",
+						type: "GENERIC",
+						status: "DONE",
+						created_at: new Date(start - 1_000).toISOString(),
+						content: `Created the following subagent:\n{\n  "conversationId": "${agSubagentId}"\n}`,
+					},
+				]
+					.map((entry) => JSON.stringify(entry))
+					.join("\n")}\n`,
+			);
+			await writeFile(
+				agSubagentPath,
+				`${JSON.stringify({
+					step_index: 0,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					created_at: new Date(start - 1_000).toISOString(),
+					model: "gemini-4-hydrogen-low",
+					input_tokens: 500,
+					cache_read_tokens: 0,
+					output_tokens: 50,
+				})}\n`,
+			);
+
+			// Kimi：故意不在 session summary 里写 transcriptPath，验证 collector 经 resolveExactKimiMainWirePath 兜底。
+			const kimiSessionId = "kimi-fallback-session";
+			const kimiCodeHome = join(fixture.isolatedHomeDirectoryPath, ".cline", "kanban", "hooks", "kimi", "code-home");
+			const kimiSessionDir = join(kimiCodeHome, "sessions", "proj-hash", kimiSessionId);
+			await mkdir(join(kimiSessionDir, "agents", "main"), { recursive: true });
+			await writeFile(
+				join(kimiCodeHome, "session_index.jsonl"),
+				`${JSON.stringify({ sessionId: kimiSessionId, workDir: repository.repositoryPath, sessionDir: kimiSessionDir })}\n`,
+			);
+			await writeFile(
+				join(kimiSessionDir, "state.json"),
+				JSON.stringify({ version: 2, id: kimiSessionId, cwd: repository.repositoryPath }),
+			);
+			await writeFile(
+				join(kimiSessionDir, "agents", "main", "wire.jsonl"),
+				`${[
+					{ type: "metadata", protocol_version: "1.5" },
+					{
+						type: "context.append_message",
+						agentId: "main",
+						time: start - 2_000,
+						message: {
+							id: "km-1",
+							role: "user",
+							origin: { kind: "user" },
+							content: [{ type: "text", text: "Kimi 真人输入" }],
+						},
+					},
+					{
+						type: "usage.record",
+						agentId: "main",
+						usageScope: "turn",
+						model: "kimi-code/k3.1-pro",
+						time: start - 1_000,
+						usage: { inputOther: 600, inputCacheRead: 400, inputCacheCreation: 0, output: 100 },
+					},
+				]
+					.map((entry) => JSON.stringify(entry))
+					.join("\n")}\n`,
+			);
+
+			const agCard = {
+				id: "ag111",
+				title: "Antigravity 任务",
+				prompt: "ag",
+				createdAt: start - 10_000,
+				updatedAt: start,
+				baseRef: "main",
+				startInPlanMode: false,
+			};
+			const kimiCard = {
+				id: "km222",
+				title: "Kimi 任务",
+				prompt: "kimi",
+				createdAt: start - 10_000,
+				updatedAt: start,
+				baseRef: "main",
+				startInPlanMode: false,
+			};
+			await saveWorkspaceState(repository.repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: {
+					columns: [
+						{ id: "backlog", title: "Backlog", cards: [] },
+						{ id: "in_progress", title: "In Progress", cards: [agCard, kimiCard] },
+						{ id: "review", title: "Review", cards: [] },
+						{ id: "validation", title: "Validation", cards: [] },
+						{ id: "trash", title: "Done", cards: [] },
+					],
+				},
+				sessions: {
+					[agCard.id]: runtimeTaskSessionSummarySchema.parse({
+						taskId: agCard.id,
+						workspacePath: repository.repositoryPath,
+						state: "idle",
+						turnOwner: null,
+						liveness: "none",
+						userTurnKind: null,
+						agentId: "antigravity",
+						pid: null,
+						startedAt: start,
+						updatedAt: start,
+						lastOutputAt: null,
+						reviewReason: null,
+						exitCode: null,
+						agentNativeConversationSessionIdentity: {
+							sourceAgentId: "antigravity",
+							nativeSessionId: agSessionId,
+							transcriptPath: agTranscriptPath,
+							observedAt: start,
+						},
+					}),
+					[kimiCard.id]: runtimeTaskSessionSummarySchema.parse({
+						taskId: kimiCard.id,
+						workspacePath: repository.repositoryPath,
+						state: "idle",
+						turnOwner: null,
+						liveness: "none",
+						userTurnKind: null,
+						agentId: "kimi",
+						pid: null,
+						startedAt: start,
+						updatedAt: start,
+						lastOutputAt: null,
+						reviewReason: null,
+						exitCode: null,
+						agentNativeConversationSessionIdentity: {
+							sourceAgentId: "kimi",
+							nativeSessionId: kimiSessionId,
+							transcriptPath: null,
+							observedAt: start,
+						},
+					}),
+				},
+			});
+			const workspace = await loadWorkspaceContext(repository.repositoryPath);
+			const ledgerPath = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspace.workspaceId));
+			await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({
+				records: [
+					{
+						...createPendingTaskMessageInjectionRecord({
+							taskId: agCard.id,
+							source: "automated-test",
+							idempotencyKey: "ag-prog-1",
+							promptSha256: createHash("sha256").update(agProgrammaticPrompt).digest("hex"),
+							nowIso: new Date(start - 1_500).toISOString(),
+						}),
+						terminal_delivery_status: "delivered_and_submit_confirmed" as const,
+					},
+				],
+				result: null,
+			}));
+			const capture = activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture();
+			await capture.eagerBoardStateBaselineEstablishmentForEveryIndexedWorkspaceCompletion;
+			const storageFilePath = join(
+				fixture.isolatedHomeDirectoryPath,
+				"daily-work-progress-statistics",
+				"statistics.json",
+			);
+			const createService = () =>
+				createDailyWorkProgressStatisticsService({
+					storageFilePath,
+					collect: createDailyWorkProgressStatisticsCollector(),
+					warn: () => {},
+				});
+			let service = createService();
+			try {
+				const request = {
+					workspaceId: workspace.workspaceId,
+					dateKey: formatDailyWorkProgressWorkDate(
+						start,
+						"UTC",
+						DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY,
+					),
+					timeZone: "UTC",
+				};
+				const summary = await service.getSummary(request);
+				// Antigravity 排除程序化回执后 1 条 + Kimi 兜底解析 1 条 = 2 条人工 prompt。
+				expect(summary.metrics.map((metric) => metric.value)).toEqual([0, 0, 2]);
+				const tokens = await service.getTokenUsageSummary(request);
+				expect(tokens.status).toBe("ready");
+				// Antigravity 主(3100) + 子(550) + Kimi 主(1100) = 4750 tokens, 3 requests。
+				expect(tokens.today).toMatchObject({ totalTokens: 4_750, requestCount: 3 });
+				expect(tokens.today.estimatedCostUsd).toBeGreaterThan(0);
+				expect(
+					tokens.todayByProvider
+						.map((provider) => [provider.providerId, provider.providerDisplayName])
+						.sort((left, right) => left[0].localeCompare(right[0])),
+				).toEqual([
+					["antigravity", "Google"],
+					["kimi-code", "Moonshot"],
+				]);
+				expect(tokens.coverage.warnings).toEqual([]);
+				await service.close();
+				service = createService();
+				const restartedTokens = await service.getTokenUsageSummary(request);
+				expect(restartedTokens.today).toMatchObject({ totalTokens: 4_750, requestCount: 3 });
+			} finally {
+				await service.close();
+				await capture.deactivate();
+				registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
+			}
+		} finally {
+			vi.unstubAllEnvs();
+			fixture.cleanup();
+		}
+	},
+);
+
+it(
+	"RVF 回归：缺失旧 Kimi 转录不锁死 200ms 回填、已落盘 Antigravity 程序化事实升级撤回、ACP 型 OMP 现身 Token 覆盖提示",
+	{ timeout: 60_000 },
+	async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		vi.stubEnv("HOME", fixture.isolatedHomeDirectoryPath);
+		try {
+			const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "daily-work-progress-rvf-reg" });
+			const start = Math.floor(Date.now() / 1000) * 1000;
+			const agSessionId = "22222222-3333-4444-8555-666666666666";
+			const agTranscriptPath = join(
+				fixture.isolatedHomeDirectoryPath,
+				".gemini",
+				"antigravity-cli",
+				"brain",
+				agSessionId,
+				".system_generated",
+				"logs",
+				"transcript_full.jsonl",
+			);
+			await mkdir(
+				join(
+					fixture.isolatedHomeDirectoryPath,
+					".gemini",
+					"antigravity-cli",
+					"brain",
+					agSessionId,
+					".system_generated",
+					"logs",
+				),
+				{ recursive: true },
+			);
+			const automatedPrompt = "升级前曾误计的程序化投递";
+			const automatedRecord = {
+				step_index: 1,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				created_at: new Date(start - 2_000).toISOString(),
+				content: `<USER_REQUEST>\n${automatedPrompt}\n</USER_REQUEST>`,
+			};
+			const humanRecord = {
+				step_index: 2,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				created_at: new Date(start - 1_000).toISOString(),
+				content: "<USER_REQUEST>\n保留的真人输入\n</USER_REQUEST>",
+			};
+			const agTranscriptContent = `${[automatedRecord, humanRecord].map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+			await writeFile(agTranscriptPath, agTranscriptContent);
+
+			const agCard = {
+				id: "ag900",
+				title: "Antigravity 历史纠偏",
+				prompt: "ag",
+				createdAt: start - 10_000,
+				updatedAt: start,
+				baseRef: "main",
+				startInPlanMode: false,
+			};
+			const acpOmpCard = {
+				id: "om901",
+				title: "ACP 型 OMP 会话",
+				prompt: "omp",
+				createdAt: start - 10_000,
+				updatedAt: start,
+				baseRef: "main",
+				startInPlanMode: false,
+			};
+			await saveWorkspaceState(repository.repositoryPath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, {
+				board: {
+					columns: [
+						{ id: "backlog", title: "Backlog", cards: [] },
+						{ id: "in_progress", title: "In Progress", cards: [agCard, acpOmpCard] },
+						{ id: "review", title: "Review", cards: [] },
+						{ id: "validation", title: "Validation", cards: [] },
+						{ id: "trash", title: "Done", cards: [] },
+					],
+				},
+				sessions: {
+					[agCard.id]: runtimeTaskSessionSummarySchema.parse({
+						taskId: agCard.id,
+						workspacePath: repository.repositoryPath,
+						state: "idle",
+						turnOwner: null,
+						liveness: "none",
+						userTurnKind: null,
+						agentId: "antigravity",
+						pid: null,
+						startedAt: start,
+						updatedAt: start,
+						lastOutputAt: null,
+						reviewReason: null,
+						exitCode: null,
+						agentNativeConversationSessionIdentity: {
+							sourceAgentId: "antigravity",
+							nativeSessionId: agSessionId,
+							transcriptPath: agTranscriptPath,
+							observedAt: start,
+						},
+					}),
+					[acpOmpCard.id]: runtimeTaskSessionSummarySchema.parse({
+						taskId: acpOmpCard.id,
+						workspacePath: repository.repositoryPath,
+						state: "idle",
+						turnOwner: null,
+						liveness: "none",
+						userTurnKind: null,
+						agentId: "omp",
+						sessionTransport: "acp_stdio_subprocess",
+						pid: null,
+						startedAt: start,
+						updatedAt: start,
+						lastOutputAt: null,
+						reviewReason: null,
+						exitCode: null,
+						agentNativeConversationSessionIdentity: {
+							sourceAgentId: "omp",
+							nativeSessionId: "omp-acp-session-1",
+							transcriptPath: null,
+							observedAt: start,
+						},
+					}),
+				},
+			});
+			const workspace = await loadWorkspaceContext(repository.repositoryPath);
+			const ledgerPath = getTaskMessageInjectionLedgerPath(getWorkspaceDirectoryPath(workspace.workspaceId));
+			await withTaskMessageInjectionLedgerLock(ledgerPath, async () => ({
+				records: [
+					{
+						...createPendingTaskMessageInjectionRecord({
+							taskId: agCard.id,
+							source: "automated-test",
+							idempotencyKey: "ag-old-prog",
+							promptSha256: createHash("sha256").update(automatedPrompt).digest("hex"),
+							nowIso: new Date(start - 1_500).toISOString(),
+						}),
+						terminal_delivery_status: "delivered_and_submit_confirmed" as const,
+					},
+				],
+				result: null,
+			}));
+
+			// 预置旧版统计文件：含已误计的 Antigravity 程序化事实、旧 EOF 游标（parserVersion=0）以及缺失转录的旧 Kimi 游标。
+			const wrongEventId = `prompt:antigravity:${createHash("sha256").update(JSON.stringify(automatedRecord)).digest("hex")}`;
+			const humanEventId = `prompt:antigravity:${createHash("sha256").update(JSON.stringify(humanRecord)).digest("hex")}`;
+			const state = createEmptyDailyWorkProgressStatisticsStore(start);
+			const agSourceKey = JSON.stringify([workspace.workspaceId, "antigravity", agSessionId]);
+			const missingKimiKey = JSON.stringify([workspace.workspaceId, "kimi", "missing-kimi-session"]);
+			state.nativeSourcesByIdentityKey[agSourceKey] = {
+				workspaceId: workspace.workspaceId,
+				taskId: agCard.id,
+				taskIncarnationCreatedAtEpochMs: agCard.createdAt,
+				taskTitle: agCard.title,
+				sourceAgentId: "antigravity",
+				nativeSessionId: agSessionId,
+				transcriptPath: agTranscriptPath,
+				kanbanConversationSessionId: agCard.id,
+			};
+			state.nativeSourcesByIdentityKey[missingKimiKey] = {
+				workspaceId: workspace.workspaceId,
+				taskId: "gone-kimi",
+				taskIncarnationCreatedAtEpochMs: agCard.createdAt,
+				taskTitle: "缺失转录的 Kimi 卡",
+				sourceAgentId: "kimi",
+				nativeSessionId: "missing-kimi-session",
+				transcriptPath: join(fixture.isolatedHomeDirectoryPath, "missing-wire.jsonl"),
+				kanbanConversationSessionId: "gone-kimi",
+			};
+			state.transcriptCursorsByIdentityKey[agSourceKey] = {
+				nextByteOffset: Buffer.byteLength(agTranscriptContent),
+				fileIdentity: "legacy-dev:legacy-ino",
+				rejectedDescendantSession: false,
+				complete: true,
+				firstPromptAtEpochMs: start - 2_000,
+				sourceIntegrityWarning: null,
+				pendingCodexRepresentation: null,
+				parserVersion: 0,
+				codexHistorySegmentCursorsByTranscriptPath: {},
+				codexHistoryConfirmedSubmissionIds: [],
+			};
+			state.transcriptCursorsByIdentityKey[missingKimiKey] = {
+				nextByteOffset: 1024,
+				fileIdentity: "missing:1",
+				rejectedDescendantSession: false,
+				complete: false,
+				firstPromptAtEpochMs: null,
+				sourceIntegrityWarning: "部分人工输入缺少可确认的提交时间",
+				pendingCodexRepresentation: null,
+				parserVersion: 0,
+				codexHistorySegmentCursorsByTranscriptPath: {},
+				codexHistoryConfirmedSubmissionIds: [],
+			};
+			state.factsByEventId[wrongEventId] = {
+				workspaceId: workspace.workspaceId,
+				taskId: agCard.id,
+				taskIncarnationCreatedAtEpochMs: agCard.createdAt,
+				taskTitle: agCard.title,
+				eventId: wrongEventId,
+				metric: "human_prompt",
+				occurredAtEpochMs: start - 2_000,
+			};
+			state.factsByEventId[humanEventId] = {
+				workspaceId: workspace.workspaceId,
+				taskId: agCard.id,
+				taskIncarnationCreatedAtEpochMs: agCard.createdAt,
+				taskTitle: agCard.title,
+				eventId: humanEventId,
+				metric: "human_prompt",
+				occurredAtEpochMs: start - 1_000,
+			};
+			const storageFilePath = join(
+				fixture.isolatedHomeDirectoryPath,
+				"daily-work-progress-statistics",
+				"statistics.json",
+			);
+			await mkdir(join(fixture.isolatedHomeDirectoryPath, "daily-work-progress-statistics"), { recursive: true });
+			await writeFile(storageFilePath, JSON.stringify(state));
+
+			const collector = createDailyWorkProgressStatisticsCollector();
+			const collected = await collector(state);
+			// 1. 缺失的旧 Kimi 来源被标记为 temporarilyUnreadable 后，不再锁死 hasPendingHistoricalReads。
+			expect(collected.hasPendingHistoricalReads).toBe(false);
+			// 2. 曾误计的 Antigravity 程序化事实被精准撤回，真人输入事实保留。
+			expect(state.factsByEventId[wrongEventId]).toBeUndefined();
+			expect(state.factsByEventId[humanEventId]).toBeDefined();
+			expect(collected.retractedFactCount).toBe(1);
+			// 3. ACP 型 OMP（transcriptPath: null）进入 Token 覆盖提示的未支持列表。
+			expect(collected.unsupportedTokenUsageAgentIdsByWorkspaceId?.[workspace.workspaceId]).toEqual(["omp"]);
+
+			// 通过完整 service 核实 Token 摘要的覆盖提示里出现 oh-my-pi。
+			const capture = activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture();
+			await capture.eagerBoardStateBaselineEstablishmentForEveryIndexedWorkspaceCompletion;
+			const service = createDailyWorkProgressStatisticsService({
+				storageFilePath,
+				collect: createDailyWorkProgressStatisticsCollector(),
+				warn: () => {},
+			});
+			try {
+				const request = {
+					workspaceId: workspace.workspaceId,
+					dateKey: formatDailyWorkProgressWorkDate(
+						start,
+						"UTC",
+						DAILY_WORK_PROGRESS_DEFAULT_WORK_DAY_START_MINUTE_OF_DAY,
+					),
+					timeZone: "UTC",
+				};
+				const summary = await service.getSummary(request);
+				expect(summary.metrics.map((metric) => metric.value)).toEqual([0, 0, 1]);
+				const tokens = await service.getTokenUsageSummary(request);
+				expect(tokens.coverage.warnings.some((warning) => warning.includes("oh-my-pi"))).toBe(true);
+			} finally {
+				await service.close();
+				await capture.deactivate();
+				registerWorkspaceBoardPersistenceFunnelTaskMutationEventCapture(null);
+			}
+		} finally {
+			vi.unstubAllEnvs();
+			fixture.cleanup();
+		}
+	},
+);

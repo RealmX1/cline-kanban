@@ -4,6 +4,7 @@ import { hostNonModalFloatingForm } from "@/components/host-non-modal-floating-f
 import { Button } from "@/components/ui/button";
 import { DialogBody, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NonModalFormDialog as Dialog } from "@/components/ui/non-modal-form-dialog";
+import { Tooltip } from "@/components/ui/tooltip";
 import { useInitiatives } from "@/hooks/use-initiatives";
 import { createRandomUuidV4WithInsecureContextFallback } from "@/utils/create-random-uuid-v4-with-insecure-context-fallback";
 
@@ -175,13 +176,16 @@ export function InitiativeManagerDialog(): ReactElement {
 	const [isOpen, setIsOpen] = useState(false);
 	return (
 		<>
-			<button
-				type="button"
-				onClick={() => setIsOpen(true)}
-				className="inline-flex cursor-pointer items-center gap-1.5 self-start rounded-md border border-border bg-surface-2 px-2 py-1 text-[11px] text-text-secondary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent"
-			>
-				<Layers3 size={12} /> Manage initiatives
-			</button>
+			<Tooltip content="Manage initiatives" side="top">
+				<button
+					type="button"
+					onClick={() => setIsOpen(true)}
+					aria-label="Manage initiatives"
+					className="inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border-bright bg-surface-2 text-text-secondary hover:bg-surface-3 hover:text-text-primary focus-visible:outline-2 focus-visible:outline-accent"
+				>
+					<Layers3 size={12} />
+				</button>
+			</Tooltip>
 			<HostedInitiativeManagerDialog isOpen={isOpen} onCancel={() => setIsOpen(false)} />
 		</>
 	);

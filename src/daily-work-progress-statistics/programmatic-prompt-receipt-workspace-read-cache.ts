@@ -12,38 +12,69 @@ const receiptTargetKey = (taskId: string, conversationSessionId: string) =>
 // EXPERIMENT_NODE: 用自然窗口验证缓存容量与重建成本的权衡，始终保留身份和历史边界复验。
 const MAXIMUM_CACHED_WORKSPACES = 32;
 const MAXIMUM_CACHED_RECEIPTS = 262_144;
+function isConfirmedDeliveredReceipt(record: TaskMessageInjectionRecord): boolean {
+	return (
+		record.terminal_delivery_status === "delivered_and_submit_confirmed" ||
+		record.terminal_delivery_status === "delivered_queued_behind_active_agent_turn"
+	);
+}
+
 interface ProgrammaticPromptReceiptWorkspaceSnapshot {
 	receiptCount: number;
 	receiptsByTaskAndTargetSession: Map<string, ProgrammaticPromptSubmissionReceipt[]>;
 	byTaskAndTargetSession: Map<string, ProgrammaticPromptReceiptTimeIndex>;
+	confirmedDeliveredReceiptsByTaskAndTargetSession: Map<string, ProgrammaticPromptSubmissionReceipt[]>;
+	confirmedDeliveredByTaskAndTargetSession: Map<string, ProgrammaticPromptReceiptTimeIndex>;
 }
 export function groupProgrammaticPromptReceiptsByTaskAndTargetSession(
 	records: readonly TaskMessageInjectionRecord[],
 	createTimeIndexes = true,
 ): ProgrammaticPromptReceiptWorkspaceSnapshot {
-	const grouped = measureDailyWorkProgressSynchronousStage("receipt_target_grouping", () => {
-		const grouped = new Map<string, { promptSha256: string; confirmedAtEpochMs: number }[]>();
-		for (const record of records) {
-			if (record.terminal_delivery_status === "delivery_failed") continue;
-			const key = receiptTargetKey(record.task_id, record.attempt_id ?? record.task_id);
-			let receipts = grouped.get(key);
-			if (!receipts) {
-				receipts = [];
-				grouped.set(key, receipts);
+	const { grouped, confirmedDeliveredGrouped } = measureDailyWorkProgressSynchronousStage(
+		"receipt_target_grouping",
+		() => {
+			const grouped = new Map<string, { promptSha256: string; confirmedAtEpochMs: number }[]>();
+			const confirmedDeliveredGrouped = new Map<string, { promptSha256: string; confirmedAtEpochMs: number }[]>();
+			for (const record of records) {
+				if (record.terminal_delivery_status === "delivery_failed") continue;
+				const key = receiptTargetKey(record.task_id, record.attempt_id ?? record.task_id);
+				const receipt = {
+					promptSha256: record.prompt_sha256,
+					confirmedAtEpochMs: Date.parse(record.terminal_delivery_status_updated_at),
+				};
+				let receipts = grouped.get(key);
+				if (!receipts) {
+					receipts = [];
+					grouped.set(key, receipts);
+				}
+				receipts.push(receipt);
+				if (isConfirmedDeliveredReceipt(record)) {
+					let confirmedReceipts = confirmedDeliveredGrouped.get(key);
+					if (!confirmedReceipts) {
+						confirmedReceipts = [];
+						confirmedDeliveredGrouped.set(key, confirmedReceipts);
+					}
+					confirmedReceipts.push(receipt);
+				}
 			}
-			receipts.push({
-				promptSha256: record.prompt_sha256,
-				confirmedAtEpochMs: Date.parse(record.terminal_delivery_status_updated_at),
-			});
-		}
-		return grouped;
-	});
+			return { grouped, confirmedDeliveredGrouped };
+		},
+	);
 	return {
 		receiptCount: records.length,
 		receiptsByTaskAndTargetSession: grouped,
 		byTaskAndTargetSession: new Map(
 			createTimeIndexes
 				? [...grouped].map(([key, receipts]) => [key, createProgrammaticPromptReceiptTimeIndex(receipts)])
+				: [],
+		),
+		confirmedDeliveredReceiptsByTaskAndTargetSession: confirmedDeliveredGrouped,
+		confirmedDeliveredByTaskAndTargetSession: new Map(
+			createTimeIndexes
+				? [...confirmedDeliveredGrouped].map(([key, receipts]) => [
+						key,
+						createProgrammaticPromptReceiptTimeIndex(receipts),
+					])
 				: [],
 		),
 	};
@@ -85,6 +116,24 @@ export function createProgrammaticPromptReceiptWorkspaceReadCache(options: { cre
 			conversationSessionId: string,
 		) {
 			return snapshot.receiptsByTaskAndTargetSession.get(receiptTargetKey(taskId, conversationSessionId)) ?? [];
+		},
+		findConfirmedDelivered(
+			snapshot: ProgrammaticPromptReceiptWorkspaceSnapshot,
+			taskId: string,
+			conversationSessionId: string,
+		) {
+			return snapshot.confirmedDeliveredByTaskAndTargetSession.get(receiptTargetKey(taskId, conversationSessionId));
+		},
+		findConfirmedDeliveredReceipts(
+			snapshot: ProgrammaticPromptReceiptWorkspaceSnapshot,
+			taskId: string,
+			conversationSessionId: string,
+		) {
+			return (
+				snapshot.confirmedDeliveredReceiptsByTaskAndTargetSession.get(
+					receiptTargetKey(taskId, conversationSessionId),
+				) ?? []
+			);
 		},
 	};
 }

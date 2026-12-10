@@ -470,7 +470,7 @@ for (const action of ["创建任务", "创建并启动"] as const) {
 			await creationConfirmationAllowed;
 			await route.fallback();
 		});
-		await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+		await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 		const dialog = page
 			.getByRole("dialog")
 			.filter({ has: page.getByRole("button", { name: "关闭任务编辑器", exact: true }) });
@@ -483,7 +483,7 @@ for (const action of ["创建任务", "创建并启动"] as const) {
 		releaseCreationConfirmation();
 		await expect(dialog).toHaveCount(0);
 		expect(fixture.requests.filter((request) => request.procedure === "taskEditorCreation.submit")).toHaveLength(1);
-		await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+		await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 		await expect(dialog).toHaveCount(1);
 		await expect(dialog.getByRole("textbox", { name: "任务正文", exact: true })).toHaveValue("");
 		await dialog.getByRole("button", { name: "关闭任务编辑器", exact: true }).click();
@@ -494,7 +494,7 @@ for (const action of ["创建任务", "创建并启动"] as const) {
 
 test("连续创建保留空白浮窗，关闭开关后再次创建正常关闭", async ({ page }) => {
 	const fixture = await openRealApp(page);
-	await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+	await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 	const dialog = page
 		.getByRole("dialog")
 		.filter({ has: page.getByRole("button", { name: "关闭任务编辑器", exact: true }) });
@@ -520,7 +520,7 @@ for (const kind of ["create", "edit"] as const) {
 			page,
 		}) => {
 			const fixture = await openRealApp(page);
-			if (kind === "create") await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+			if (kind === "create") await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 			else await page.locator('[data-cross-project-task-switcher-task-id="editor-navigation-task"]').first().click();
 			const dialog = page
 				.getByRole("dialog")

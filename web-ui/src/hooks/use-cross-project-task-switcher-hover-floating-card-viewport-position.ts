@@ -17,9 +17,11 @@ interface FloatingCardViewportPosition {
 export function useCrossProjectTaskSwitcherHoverFloatingCardViewportPosition({
 	isFloatingCardVisible,
 	hostingScrollContainerRef,
+	allowUpwardShift = true,
 }: {
 	isFloatingCardVisible: boolean;
 	hostingScrollContainerRef?: RefObject<HTMLElement | null>;
+	allowUpwardShift?: boolean;
 }) {
 	const rowElementRef = useRef<HTMLDivElement | null>(null);
 	const fullTaskCardContentElementRef = useRef<HTMLDivElement | null>(null);
@@ -49,8 +51,9 @@ export function useCrossProjectTaskSwitcherHoverFloatingCardViewportPosition({
 				else if (headerRail.dataset.edge === "bottom")
 					viewportBottomPx = Math.min(viewportBottomPx, headerRailRect.top);
 			}
-			const maximumHeightPx = Math.max(0, viewportBottomPx - viewportTopPx);
 			const rowTopPx = rowElement.getBoundingClientRect().top;
+			if (!allowUpwardShift) viewportTopPx = Math.max(viewportTopPx, rowTopPx);
+			const maximumHeightPx = Math.max(0, viewportBottomPx - viewportTopPx);
 			const naturalFloatingCardHeightPx =
 				fullTaskCardContentElement.getBoundingClientRect().height + FLOATING_CARD_BOTTOM_RING_RESERVE_PX;
 			const visibleFloatingCardHeightPx = Math.min(naturalFloatingCardHeightPx, maximumHeightPx);
@@ -103,7 +106,7 @@ export function useCrossProjectTaskSwitcherHoverFloatingCardViewportPosition({
 			window.removeEventListener("scroll", updateFloatingCardViewportPosition, true);
 			window.removeEventListener("resize", updateFloatingCardViewportPosition);
 		};
-	}, [isFloatingCardVisible, hostingScrollContainerRef]);
+	}, [isFloatingCardVisible, hostingScrollContainerRef, allowUpwardShift]);
 
 	const floatingCardViewportStyle: CSSProperties | undefined = isFloatingCardVisible
 		? {

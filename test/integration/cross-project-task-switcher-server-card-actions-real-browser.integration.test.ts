@@ -1498,7 +1498,7 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 			expect(editorFieldPatch).toEqual({ prompt: "仅保存修改的 prompt" });
 			expect(page.url()).toContain(`task=${focusId}`);
 			recordCheck("跨项目 expanded compact Pencil 中心命中编辑器；只保存改过字段并保留并发改名");
-			await page.getByRole("button", { name: "Create task", exact: true }).click();
+			await page.getByRole("button", { name: "新任务", exact: true }).click();
 			await createOtherProjectTaskViaDialog("面板按钮往另一个项目建卡");
 			recordCheck("面板顶部 Create task 入口");
 			await page.getByRole("button", { name: "Back to board", exact: true }).click();
@@ -1509,7 +1509,7 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 				'[data-testid="board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board"]';
 			const boardScopeHomePage = page.locator(boardScopeHomePageSelector);
 			await boardScopeHomePage.waitFor();
-			await boardScopeHomePage.getByRole("button", { name: "Create task", exact: true }).click();
+			await boardScopeHomePage.getByRole("button", { name: "新任务", exact: true }).click();
 			await createOtherProjectTaskViaDialog("首页按钮往另一个项目建卡");
 			recordCheck("All projects 首页页头 Create task 入口");
 			const homePageSectionColumnSelector = (sectionTestIdSuffix: string) =>
@@ -2024,7 +2024,7 @@ export default { ...baseConfiguration, optimizeDeps: { entries: [${JSON.stringif
 						await editDialog.getByLabel("Task name", { exact: true }).fill("");
 						await editDialog.getByRole("button", { name: "Save and start", exact: true }).click();
 					} else {
-						await page.getByRole("button", { name: "Create task", exact: true }).click();
+						await page.getByRole("button", { name: "新任务", exact: true }).click();
 						const createDialog = page.getByRole("dialog").filter({ hasText: "New task" });
 						if (entry === "跨项目单卡") {
 							await createDialog

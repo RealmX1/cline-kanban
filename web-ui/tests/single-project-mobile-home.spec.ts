@@ -96,11 +96,11 @@ test.describe("单项目手机首页", () => {
 			await expect(page.getByRole("button", { name: "展开 Done", exact: true }).first()).toBeAttached();
 			await expect(page.getByRole("button", { name: "展开 Shelved", exact: true }).first()).toBeAttached();
 			await expect(page.locator(row("trash", "trash-0"))).toHaveCount(0);
-			// 手机首页不渲染冗余页头（项目名与计数摘要），工具栏内 Create task 与 View 控件等高对齐。
+			// 手机首页不渲染冗余页头（项目名与计数摘要），工具栏内 新任务 与 View 控件等高对齐。
 			await expect(page.locator(`${stackedPanel} > header`)).toHaveCount(0);
 			await expect(page.locator("h1")).toHaveCount(0);
 			await expect(page.getByTestId("board-scope-all-projects-home-page-summary")).toHaveCount(0);
-			const createTaskBox = (await page.getByRole("button", { name: "Create task", exact: true }).boundingBox())!;
+			const createTaskBox = (await page.getByRole("button", { name: "新任务", exact: true }).boundingBox())!;
 			const viewControlsBox = (await page.getByTestId("viewing-system-view-controls").boundingBox())!;
 			expect(Math.abs(createTaskBox.height - viewControlsBox.height)).toBeLessThanOrEqual(1);
 			// 行是精简行：卡片动作保持收起态、简介不铺开。
@@ -163,7 +163,7 @@ test.describe("单项目手机首页", () => {
 		await page.evaluate(() => window.singleProjectMobileHomeBrowserFixture.showEmptyBoard());
 		await expect(page.locator("[data-cross-project-task-switcher-task-id]")).toHaveCount(0);
 		await expect(page.getByTestId("cross-project-task-switcher-section-backlog")).toContainText("No tasks.");
-		await page.getByRole("button", { name: "Create task", exact: true }).tap();
+		await page.getByRole("button", { name: "新任务", exact: true }).tap();
 		await expect(page.locator("[data-browser-last-action]")).toHaveText("新建任务");
 		expect(pageErrors).toEqual([]);
 	});

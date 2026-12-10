@@ -21,6 +21,7 @@ import { TaskCardBody, type TaskCardBodyCrossProjectTaskSwitcherRowElements } fr
 import { TaskCardBodyVisualDensityProvider } from "@/components/task-card-body-visual-density-context";
 import { buildTaskCardBusinessProps, type TaskCardActionHandlerBundle } from "@/components/task-card-business-props";
 import { selectPreferredTaskConversationSessionActivityObservations } from "@/components/task-conversation-session-activity-description";
+import { cn } from "@/components/ui/cn";
 import { Spinner } from "@/components/ui/spinner";
 import { useCallbackRefHandingOffInListExpansionToggleKeyboardFocusWhenElementIsRemoved } from "@/hooks/use-cross-project-task-switcher-row-in-list-expansion-toggle-keyboard-focus-handoff";
 import type { TaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher } from "@/hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher";
@@ -60,8 +61,8 @@ export interface CrossProjectTaskSwitcherFullTaskCardRowContext {
 	onToggleInListExpansion: () => void;
 	// hover 展开且指针还在这一行上：卡体第一帧就以 hover 态呈现（见 TaskCardBodyCrossProjectTaskSwitcherRowElements）。
 	isPresentedAsHoveredFromFirstFrame: boolean;
-	// 与点这一行的精简行同一个函数：卡体任何非按钮位置的单击都调它，不走卡体自己的列级单击语义。
-	onActivateRow: () => void;
+	// 与点这一行的精简行同一个函数：卡体任何非按钮位置的单击都调它，不走卡体自己的列级单击语义；缺省表示被动聚焦副本。
+	onActivateRow?: () => void;
 	focusedTaskSourcePositionReturnAction?: ReactNode;
 }
 
@@ -73,6 +74,7 @@ function buildTaskCardBodyCrossProjectTaskSwitcherRowElements(
 	return {
 		projectName: rowContext.projectName,
 		isKeptExpandedInList: rowContext.inListExpansionState === "kept_expanded_in_list",
+		isPassiveRowWithoutActivation: rowContext.onActivateRow === undefined,
 		agentStartupProgressStatusNotice: (
 			<CrossProjectTaskSwitcherAgentStartupProgressStatusNotice entryInProject={entryInProject} />
 		),
@@ -131,17 +133,25 @@ function ExpandedTaskCardUnavailableFallback({
 		},
 		[fallbackElementRefHandingOffToggleKeyboardFocus],
 	);
+	const hasRowActivation = rowContext.onActivateRow !== undefined;
 	return (
 		<div
 			ref={attachFallbackElement}
 			data-cross-project-task-switcher-full-task-card-unavailable-fallback=""
-			className="group/fallback relative cursor-pointer rounded-md px-2 py-1.5 hover:bg-surface-3"
-			onClick={(event) => {
-				if ((event.target as HTMLElement | null)?.closest("button")) {
-					return;
-				}
-				rowContext.onActivateRow();
-			}}
+			className={cn(
+				"group/fallback relative rounded-md px-2 py-1.5 hover:bg-surface-3",
+				hasRowActivation ? "cursor-pointer" : "cursor-default",
+			)}
+			onClick={
+				hasRowActivation
+					? (event) => {
+							if ((event.target as HTMLElement | null)?.closest("button")) {
+								return;
+							}
+							rowContext.onActivateRow?.();
+						}
+					: undefined
+			}
 		>
 			<div className="min-w-0 [@media(hover:none),(pointer:coarse)]:pr-11">
 				<CrossProjectTaskSwitcherRowSummaryMetadata
@@ -154,16 +164,25 @@ function ExpandedTaskCardUnavailableFallback({
 				/>
 				{/* 块级包一层不改首行几何；单击仍由外层统一处理（这一层不是 <button>，closest("button") 不拦）。 */}
 				<div
-					role="button"
-					tabIndex={0}
-					data-cross-project-task-switcher-full-task-card-unavailable-fallback-open-task-keyboard-entry=""
-					className="rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
-					onKeyDown={(event) => {
-						if (event.key === "Enter" || event.key === " ") {
-							event.preventDefault();
-							rowContext.onActivateRow();
-						}
-					}}
+					role={hasRowActivation ? "button" : undefined}
+					tabIndex={hasRowActivation ? 0 : undefined}
+					data-cross-project-task-switcher-full-task-card-unavailable-fallback-open-task-keyboard-entry={
+						hasRowActivation ? "" : undefined
+					}
+					className={cn(
+						hasRowActivation &&
+							"rounded-sm focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
+					)}
+					onKeyDown={
+						hasRowActivation
+							? (event) => {
+									if (event.key === "Enter" || event.key === " ") {
+										event.preventDefault();
+										rowContext.onActivateRow?.();
+									}
+								}
+							: undefined
+					}
 				>
 					<CrossProjectTaskSwitcherRowAgentAndTitle
 						agentId={entryInProject.entry.agentId}

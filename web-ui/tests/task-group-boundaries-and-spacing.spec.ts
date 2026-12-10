@@ -109,11 +109,11 @@ for (const scope of ["current", "all"] as const) {
 							});
 						expect(toolbarMetrics.buttons.length).toBeGreaterThan(0);
 						for (const button of toolbarMetrics.buttons) {
-							expect(button.height, button.label).toBeGreaterThanOrEqual(27);
-							expect(button.height, button.label).toBeLessThanOrEqual(29);
+							expect(button.height, button.label).toBeGreaterThanOrEqual(23);
+							expect(button.height, button.label).toBeLessThanOrEqual(25);
 							expect(button.right, button.label).toBeLessThanOrEqual(toolbarMetrics.barRight + 1);
-							if (button.label === "Create task") {
-								expect(button.scrollWidth, "Create task 文本不得溢出按钮盒").toBeLessThanOrEqual(
+							if (button.label === "新任务") {
+								expect(button.scrollWidth, "新任务 文本不得溢出按钮盒").toBeLessThanOrEqual(
 									button.clientWidth + 1,
 								);
 							}
@@ -141,7 +141,7 @@ for (const scope of ["current", "all"] as const) {
 						expect((await scrollRoot.boundingBox())!.y - pinnedBounds.y - pinnedBounds.height).toBe(4);
 						await expect(
 							page.locator('[data-focus-view-group-header][data-presentation="standard"]').first(),
-						).toHaveCSS("font-size", view === "focus" ? "13px" : "14px");
+						).toHaveCSS("font-size", "12px");
 					} else {
 						const gaps = await page
 							.locator(
@@ -197,7 +197,7 @@ for (const scenario of [
 			});
 			const toolbar = page.locator('[data-testid="viewing-system-panel-toolbar"]');
 			await expect(toolbar).toBeVisible();
-			await expect(toolbar.getByRole("button", { name: "Create task", exact: true })).toBeVisible();
+			await expect(toolbar.getByRole("button", { name: "新任务", exact: true })).toBeVisible();
 			await expect(toolbar.getByTestId("viewing-system-project-device-filter")).toBeVisible();
 			await expect(toolbar.getByTestId("viewing-system-view-controls")).toBeVisible();
 			if (scenario.view === "focus") {
@@ -223,12 +223,12 @@ for (const scenario of [
 			});
 			expect(metrics.buttons.length).toBeGreaterThanOrEqual(scenario.view === "focus" ? 5 : 3);
 			for (const button of metrics.buttons) {
-				expect(button.height, button.label).toBeGreaterThanOrEqual(27);
-				expect(button.height, button.label).toBeLessThanOrEqual(29);
+				expect(button.height, button.label).toBeGreaterThanOrEqual(23);
+				expect(button.height, button.label).toBeLessThanOrEqual(25);
 				expect(button.left, button.label).toBeGreaterThanOrEqual(metrics.barLeft - 1);
 				expect(button.right, button.label).toBeLessThanOrEqual(metrics.barRight + 1);
-				if (button.label === "Create task") {
-					expect(button.scrollWidth, "Create task 文本不得溢出按钮盒").toBeLessThanOrEqual(button.clientWidth + 1);
+				if (button.label === "新任务") {
+					expect(button.scrollWidth, "新任务 文本不得溢出按钮盒").toBeLessThanOrEqual(button.clientWidth + 1);
 				}
 			}
 			for (let index = 0; index < metrics.buttons.length; index++) {

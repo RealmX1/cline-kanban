@@ -21,11 +21,11 @@ export const STAGE_RAIL_GAP_PX = 4;
  * 阈值须逐条计入，否则多条堆叠后累计误差会让「首个未钉卡头」落进不透明 rail 之后被遮住（RVF-002 遮挡类 bug）。
  */
 export const STAGE_SECTION_BORDER_PX = 2;
-/** 焦点卡副本外层只保留 pb-2（8px）；悬浮按钮不参与卡体与 rail 的测量。 */
-export const STAGE_RAIL_FOCUSED_CARD_PADDING_PX = 8;
+/** 焦点卡副本外层只保留 pb-1（4px）；悬浮按钮不参与卡体与 rail 的测量。 */
+export const STAGE_RAIL_FOCUSED_CARD_PADDING_PX = 4;
 
-/** 桌面视口外标题：24px 槽高、至少 96px 宽，触屏保留普通标题。 */
-export const FOCUS_VIEW_COMPACT_GROUP_HEADER_HEIGHT_PX = 24;
+/** 桌面视口外标题：20px 槽高、至少 96px 宽，触屏保留普通标题。 */
+export const FOCUS_VIEW_COMPACT_GROUP_HEADER_HEIGHT_PX = 20;
 export const FOCUS_VIEW_COMPACT_GROUP_HEADER_MINIMUM_WIDTH_PX = 96;
 export const FOCUS_VIEW_COMPACT_GROUP_HEADERS_MEDIA_QUERY = "(hover: hover) and (pointer: fine)";
 /** 当前项目本体卡与 All projects 行都算一张任务卡；副本不带这些身份。 */
@@ -264,7 +264,7 @@ function isFocusViewHeaderOnlySection(section: FocusViewGroupSectionGeometry): b
 
 /**
  * 桌面紧凑模式下，仍在文档流中的折叠标题不能进入钉住轨道。
- * 已经滚出视口的折叠标题会先进入 compactGroupIds，并按 24px 多列计算。
+ * 已经滚出视口的折叠标题会先进入 compactGroupIds，并按 20px 多列计算。
  */
 function isInFlowHeaderOnlySection(
 	section: FocusViewGroupSectionGeometry,

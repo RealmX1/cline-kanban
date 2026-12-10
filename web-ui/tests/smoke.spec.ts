@@ -1,10 +1,10 @@
 import { expect, type Page, test } from "@playwright/test";
 
 // 需要一个开发态 runtime（经 Vite 代理 /api）：本文件不拦截请求，切勿让 KANBAN_RUNTIME_PORT 指向在用的实例。
-// 首页是统一任务视图：单项目范围的新标签页默认按 Stage 分组，Create task 在页头，任务以行呈现。
+// 首页是统一任务视图：单项目范围的新标签页默认按 Stage 分组，新任务在页头，任务以行呈现。
 
 async function createTaskFromHomePage(page: Page, title: string) {
-	await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+	await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 	const prompt = page.getByPlaceholder("Describe the task");
 	await prompt.fill(title);
 	await prompt.press("Control+Enter");
@@ -30,7 +30,7 @@ test("renders kanban top bar and stage sections", async ({ page }) => {
 	}
 	await expect(page.getByText("In Progress", { exact: true }).first()).toBeVisible();
 	await expect(page.getByText("Done", { exact: true }).first()).toBeVisible();
-	await expect(page.getByRole("button", { name: "Create task", exact: true }).first()).toBeVisible();
+	await expect(page.getByRole("button", { name: "新任务", exact: true }).first()).toBeVisible();
 });
 
 test("creating and opening a backlog task shows the inline editor", async ({ page }) => {

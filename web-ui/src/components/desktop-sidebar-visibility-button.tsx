@@ -8,11 +8,13 @@ export function DesktopSidebarVisibilityButton({
 	side,
 	label,
 	isHidden,
+	compact = false,
 	onToggle,
 }: {
 	side: "left" | "right" | "bottom";
 	label: string;
 	isHidden: boolean;
+	compact?: boolean;
 	onToggle: () => void;
 }) {
 	const actionLabel = `${isHidden ? "显示" : "隐藏"}${label}`;
@@ -24,7 +26,7 @@ export function DesktopSidebarVisibilityButton({
 	return (
 		<Tooltip side="bottom" content={`${actionLabel} (${shortcut})`}>
 			<Button
-				size="sm"
+				size={compact && !isHidden ? "compact" : "sm"}
 				variant={isHidden ? "default" : "ghost"}
 				onClick={(event) => {
 					const ownerDocument = event.currentTarget.ownerDocument;
@@ -54,10 +56,10 @@ export function DesktopSidebarVisibilityButton({
 							: "Control+Alt+B"
 				}
 				data-verification-anchor={`desktop-${controlSide}-sidebar-visibility-control`}
-				icon={<Icon size={14} className="shrink-0" />}
+				icon={<Icon size={compact && !isHidden ? 13 : 14} className="shrink-0" />}
 				className={cn(
 					"group shrink-0",
-					isHidden ? "absolute top-2 z-20 h-8 gap-0! px-2 shadow-sm" : "h-7 w-7 px-0!",
+					isHidden ? "absolute top-2 z-20 h-8 gap-0! px-2 shadow-sm" : compact ? "h-6 w-6 px-0!" : "h-7 w-7 px-0!",
 					isHidden && (side === "left" ? "left-2" : "right-2"),
 				)}
 			>
