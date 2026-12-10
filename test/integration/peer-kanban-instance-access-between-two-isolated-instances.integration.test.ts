@@ -9,6 +9,15 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import {
+	collectKanbanCliInvocationEnvironmentActorClaims,
+	encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue,
+	KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME,
+} from "../../src/core/kanban-cli-invocation-environment-actor-claims";
+import {
+	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME,
+	KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
+} from "../../src/core/kanban-web-ui-page-load-request-origin-nonce";
+import {
 	decodePeerKanbanInstancePairingCode,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
@@ -204,52 +213,6 @@ async function issueWebUiPageLoadNonce(runtimePort: number): Promise<string> {
 	return issued.result.data.kanbanWebUiPageLoadIssuedRequestOriginNonce;
 }
 
-async function adminCli(
-	instance: IsolatedInstance,
-	procedure: string,
-	input: Record<string, unknown> = {},
-): Promise<CliResult> {
-	const response = await fetch(`http://127.0.0.1:${instance.runtimePort}/api/trpc/peerInstanceAccess.${procedure}`, {
-		method: "POST",
-		headers: {
-			"content-type": "application/json",
-			"x-kanban-web-ui-page-load-request-origin-nonce": await issueWebUiPageLoadNonce(instance.runtimePort),
-		},
-		body: JSON.stringify({ ...input, requireVerifiedWebUiPageLoadNonce: true }),
-	});
-	const payload = (await response.json()) as {
-		result?: { data?: Record<string, unknown> };
-		error?: { message?: string };
-	};
-	if (payload.result?.data) return { exitCode: 0, json: { ok: true, ...payload.result.data } };
-	return { exitCode: 1, json: { ok: false, error: payload.error?.message ?? `HTTP ${response.status}` } };
-}
-
-async function updateInstanceSettings(instance: IsolatedInstance, input: Record<string, unknown>): Promise<CliResult> {
-	return await adminCli(instance, "updateLocalInstanceSettings", input);
-}
-
-async function issueInstanceGrant(
-	instance: IsolatedInstance,
-	accessorDisplayName: string,
-	permissionLevel: "read" | "operate",
-): Promise<CliResult> {
-	return await adminCli(instance, "issueGrant", { accessorDisplayName, permissionLevel });
-}
-
-async function pairWithInstance(
-	instance: IsolatedInstance,
-	ingressBaseUrl: string,
-	pairingCode: string,
-	endpoint?: { id: string; label: string },
-): Promise<CliResult> {
-	return await adminCli(instance, "pairWithOwningInstance", {
-		ingressBaseUrl,
-		pairingCode,
-		...(endpoint ? { endpointId: endpoint.id, endpointLabel: endpoint.label } : {}),
-	});
-}
-
 // 任务号由各自实例随机分配，靠撞号得不到同号的两张卡：经界面的整板保存（与用户拖拽落盘同一入口）
 // 在本机的同名项目里放一张指定 ID 的卡。
 async function seedLocalBacklogCardWithChosenTaskId(instance: IsolatedInstance, taskId: string, title: string) {
@@ -363,19 +326,173 @@ describe(
 
 			// ── 所属实例开入口、签发只读 grant；来访实例用配对码配对 ─────────────────────────
 			const ingressPort = await findFreeLoopbackPort();
-			const settings = await updateInstanceSettings(owning, {
-				ingressListener: { host: "127.0.0.1", port: ingressPort },
-				acceptsNewTasksFromPeerInstances: true,
-			});
+			const settings = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(ingressPort),
+				"--accepts-new-tasks",
+				"true",
+			);
+			expect(settings.exitCode, JSON.stringify(settings.json)).toBe(0);
 			expect(settings.json.activeIngressListenerInThisRuntimeProcess).toEqual({
 				host: "127.0.0.1",
 				port: ingressPort,
 			});
-			const issued = await issueInstanceGrant(owning, "来访实例", "read");
+
+			// ── 83e8f B5 回归：真实 runtime 上浏览器来源必须经页面加载 Nonce 强校验，CLI 放行绝不削弱浏览器防护 ──
+			const owningOrigin = `http://127.0.0.1:${owning.runtimePort}`;
+			const owningSettingsEndpoint = `${owningOrigin}/api/trpc/peerInstanceAccess.updateLocalInstanceSettings`;
+			const NONCE_GUARD_ERROR_FRAGMENT = "高危跨实例管理操作需要已校验的本机页面加载 Nonce";
+			const postSettingsRaw = async (
+				headers: Record<string, string>,
+				body: Record<string, unknown>,
+			): Promise<{ status: number; text: string }> => {
+				const response = await fetch(owningSettingsEndpoint, {
+					method: "POST",
+					headers: { "content-type": "application/json", ...headers },
+					body: JSON.stringify(body),
+				});
+				return { status: response.status, text: await response.text() };
+			};
+			const browserWithoutNonce = await postSettingsRaw(
+				{ origin: owningOrigin, "sec-fetch-site": "same-origin", "sec-fetch-dest": "empty" },
+				{ acceptsNewTasksFromPeerInstances: false },
+			);
+			expect(browserWithoutNonce.status, browserWithoutNonce.text).toBe(403);
+			expect(browserWithoutNonce.text).toContain(NONCE_GUARD_ERROR_FRAGMENT);
+			const secFetchSiteWithoutNonce = await postSettingsRaw(
+				{ "sec-fetch-site": "same-origin" },
+				{ acceptsNewTasksFromPeerInstances: false },
+			);
+			expect(secFetchSiteWithoutNonce.status, secFetchSiteWithoutNonce.text).toBe(403);
+			expect(secFetchSiteWithoutNonce.text).toContain(NONCE_GUARD_ERROR_FRAGMENT);
+			const refererWithoutNonce = await postSettingsRaw(
+				{ referer: `${owningOrigin}/` },
+				{ acceptsNewTasksFromPeerInstances: false },
+			);
+			expect(refererWithoutNonce.status, refererWithoutNonce.text).toBe(403);
+			expect(refererWithoutNonce.text).toContain(NONCE_GUARD_ERROR_FRAGMENT);
+			const explicitFlagWithoutNonce = await postSettingsRaw(
+				{},
+				{ acceptsNewTasksFromPeerInstances: false, requireVerifiedWebUiPageLoadNonce: true },
+			);
+			expect(explicitFlagWithoutNonce.status, explicitFlagWithoutNonce.text).toBe(403);
+			expect(explicitFlagWithoutNonce.text).toContain(NONCE_GUARD_ERROR_FRAGMENT);
+			const unknownNonceBrowser = await postSettingsRaw(
+				{
+					origin: owningOrigin,
+					"sec-fetch-site": "same-origin",
+					[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]: "never-issued-nonce-2b803",
+				},
+				{ acceptsNewTasksFromPeerInstances: false, requireVerifiedWebUiPageLoadNonce: true },
+			);
+			expect(unknownNonceBrowser.status, unknownNonceBrowser.text).toBe(412);
+			expect(unknownNonceBrowser.text).toContain(
+				KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
+			);
+			const verifiedOwningNonce = await issueWebUiPageLoadNonce(owning.runtimePort);
+			const spoofedCliHeader = encodeKanbanCliInvocationEnvironmentActorClaimsRequestHeaderValue(
+				collectKanbanCliInvocationEnvironmentActorClaims({
+					environment: {
+						KANBAN_TASK_ID: "2b803",
+						KANBAN_HOOK_WORKSPACE_ID: SHARED_PROJECT_DIRECTORY_NAME,
+						KANBAN_TASK_CONVERSATION_SESSION_ID: "2b803",
+					},
+					invokingKanbanCliCodeVersion: "test-version",
+					invokingProcessWorkingDirectory: null,
+				}),
+			);
+			// 省略 requireVerifiedWebUiPageLoadNonce：真实浏览器攻击者企图伪造 CLI（无 Nonce 或带合法 Nonce）均必拒 403
+			const browserSpoofingCliNoNonceNoFlag = await postSettingsRaw(
+				{
+					origin: owningOrigin,
+					"sec-fetch-site": "same-origin",
+					"sec-fetch-dest": "empty",
+					[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME]: spoofedCliHeader,
+				},
+				{ acceptsNewTasksFromPeerInstances: false },
+			);
+			expect(browserSpoofingCliNoNonceNoFlag.status, browserSpoofingCliNoNonceNoFlag.text).toBe(403);
+			expect(browserSpoofingCliNoNonceNoFlag.text).toContain(NONCE_GUARD_ERROR_FRAGMENT);
+			const browserSpoofingCliWithNonceNoFlag = await postSettingsRaw(
+				{
+					origin: owningOrigin,
+					"sec-fetch-site": "same-origin",
+					"sec-fetch-dest": "empty",
+					[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]: verifiedOwningNonce,
+					[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME]: spoofedCliHeader,
+				},
+				{ acceptsNewTasksFromPeerInstances: false },
+			);
+			expect(browserSpoofingCliWithNonceNoFlag.status, browserSpoofingCliWithNonceNoFlag.text).toBe(403);
+			expect(browserSpoofingCliWithNonceNoFlag.text).toContain(NONCE_GUARD_ERROR_FRAGMENT);
+			const browserSpoofingCliWithNonceAndFlag = await postSettingsRaw(
+				{
+					origin: owningOrigin,
+					"sec-fetch-site": "same-origin",
+					"sec-fetch-dest": "empty",
+					[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]: verifiedOwningNonce,
+					[KANBAN_CLI_INVOCATION_ENVIRONMENT_ACTOR_CLAIMS_REQUEST_HEADER_NAME]: spoofedCliHeader,
+				},
+				{ acceptsNewTasksFromPeerInstances: false, requireVerifiedWebUiPageLoadNonce: true },
+			);
+			expect(browserSpoofingCliWithNonceAndFlag.status, browserSpoofingCliWithNonceAndFlag.text).toBe(403);
+			expect(browserSpoofingCliWithNonceAndFlag.text).toContain(NONCE_GUARD_ERROR_FRAGMENT);
+			// 确认上述全部被拒请求均未产生任何持久状态副作用
+			const overviewAfterRejectedBrowserCalls = (await owning.cli("instance", "show")).json as {
+				settings: { acceptsNewTasksFromPeerInstances: boolean };
+			};
+			expect(overviewAfterRejectedBrowserCalls.settings.acceptsNewTasksFromPeerInstances).toBe(true);
+			// 合法 Nonce 浏览器写入：实际把 acceptsNewTasksFromPeerInstances 从 true 翻为 false 并回读确认落盘，再恢复为 true
+			const verifiedBrowserHeaders = {
+				origin: owningOrigin,
+				"sec-fetch-site": "same-origin",
+				"sec-fetch-dest": "empty",
+				referer: `${owningOrigin}/`,
+				[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]: verifiedOwningNonce,
+			};
+			const validBrowserToggleOff = await postSettingsRaw(verifiedBrowserHeaders, {
+				acceptsNewTasksFromPeerInstances: false,
+				requireVerifiedWebUiPageLoadNonce: true,
+			});
+			expect(validBrowserToggleOff.status, validBrowserToggleOff.text).toBe(200);
+			expect(validBrowserToggleOff.text).toContain('"acceptsNewTasksFromPeerInstances":false');
+			const overviewAfterBrowserToggleOff = (await owning.cli("instance", "show")).json as {
+				settings: { acceptsNewTasksFromPeerInstances: boolean };
+			};
+			expect(overviewAfterBrowserToggleOff.settings.acceptsNewTasksFromPeerInstances).toBe(false);
+			const validBrowserRestoreOn = await postSettingsRaw(verifiedBrowserHeaders, {
+				acceptsNewTasksFromPeerInstances: true,
+				requireVerifiedWebUiPageLoadNonce: true,
+			});
+			expect(validBrowserRestoreOn.status, validBrowserRestoreOn.text).toBe(200);
+			expect(validBrowserRestoreOn.text).toContain('"acceptsNewTasksFromPeerInstances":true');
+			const overviewAfterBrowserRestoreOn = (await owning.cli("instance", "show")).json as {
+				settings: { acceptsNewTasksFromPeerInstances: boolean };
+			};
+			expect(overviewAfterBrowserRestoreOn.settings.acceptsNewTasksFromPeerInstances).toBe(true);
+
+			const issued = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"来访实例",
+				"--permission",
+				"read",
+			);
+			expect(issued.exitCode, JSON.stringify(issued.json)).toBe(0);
 			const grantId = (issued.json.grant as { grantId: string }).grantId;
-			const paired = await pairWithInstance(
-				accessor,
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
 				`http://127.0.0.1:${ingressPort}`,
+				"--pairing-code",
 				String(issued.json.pairingCode),
 			);
 			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
@@ -384,9 +501,13 @@ describe(
 			const remoteTarget = ["--instance", owningInstanceId, "--project", SHARED_PROJECT_DIRECTORY_NAME];
 
 			// 配对码不能在签发它的实例上使用。
-			const selfPair = await pairWithInstance(
-				owning,
+			const selfPair = await owning.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
 				`http://127.0.0.1:${ingressPort}`,
+				"--pairing-code",
 				String(issued.json.pairingCode),
 			);
 			expect(selfPair.json.ok).toBe(false);
@@ -422,7 +543,16 @@ describe(
 			);
 			expect(refused.json.ok).toBe(false);
 			expect(String(refused.json.error)).toContain("operate");
-			await adminCli(owning, "setGrantPermissionLevel", { grantId, permissionLevel: "operate" });
+			const upgradedGrant = await owning.cli(
+				"instance",
+				"grant",
+				"set-permission",
+				"--grant-id",
+				grantId,
+				"--permission",
+				"operate",
+			);
+			expect(upgradedGrant.exitCode, JSON.stringify(upgradedGrant.json)).toBe(0);
 			const updated = await accessor.cli(
 				"task",
 				"update",
@@ -540,7 +670,8 @@ describe(
 					(task) => task.title === "界面在所属实例建的卡",
 				),
 			).toHaveLength(1);
-			await updateInstanceSettings(owning, { acceptsNewTasksFromPeerInstances: false });
+			const switchedOffAcceptsNewTasks = await owning.cli("instance", "settings", "--accepts-new-tasks", "false");
+			expect(switchedOffAcceptsNewTasks.exitCode, JSON.stringify(switchedOffAcceptsNewTasks.json)).toBe(0);
 			const advertisedAfterSwitchOff = (await accessor.cli("instance", "projects"))
 				.json as unknown as AdvertisedCatalog;
 			expect(
@@ -680,7 +811,8 @@ describe(
 			expect(catalogWhileReachable.instances[0]?.reachability.status).toBe("reachable");
 			expect(catalogWhileReachable.instances[0]?.projects).toHaveLength(1);
 
-			await adminCli(owning, "revokeGrant", { grantId });
+			const revokedGrant = await owning.cli("instance", "grant", "revoke", "--grant-id", grantId);
+			expect(revokedGrant.exitCode, JSON.stringify(revokedGrant.json)).toBe(0);
 			// 撤权后活跃的 /api/peer-state/ws 连接必须被所属实例主动断开。
 			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
 				testContext,
@@ -748,14 +880,38 @@ describe(
 
 			// ── 所属实例开入口；来访实例经「会丢回执的代理」配对，operate 档 ──────────────────────
 			const owningIngressPort = await findFreeLoopbackPort();
-			await updateInstanceSettings(owning, {
-				ingressListener: { host: "127.0.0.1", port: owningIngressPort },
-				acceptsNewTasksFromPeerInstances: true,
-			});
+			const owningSettings = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(owningIngressPort),
+				"--accepts-new-tasks",
+				"true",
+			);
+			expect(owningSettings.exitCode, JSON.stringify(owningSettings.json)).toBe(0);
 			const proxy = await startReceiptDroppingProxy(`http://127.0.0.1:${owningIngressPort}`);
-			const forwardGrant = await issueInstanceGrant(owning, "来访实例", "operate");
+			const forwardGrant = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"来访实例",
+				"--permission",
+				"operate",
+			);
+			expect(forwardGrant.exitCode, JSON.stringify(forwardGrant.json)).toBe(0);
 			const forwardGrantId = (forwardGrant.json.grant as { grantId: string }).grantId;
-			const paired = await pairWithInstance(accessor, proxy.url, String(forwardGrant.json.pairingCode));
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
+				proxy.url,
+				"--pairing-code",
+				String(forwardGrant.json.pairingCode),
+			);
 			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
 			const owningInstanceId = (paired.json.peer as { persistentKanbanInstanceId: string })
 				.persistentKanbanInstanceId;
@@ -954,13 +1110,32 @@ describe(
 
 			// ── 单向撤权：撤掉所属实例给来访实例的 grant，反方向不受影响 ──────────────────────────
 			const accessorIngressPort = await findFreeLoopbackPort();
-			await updateInstanceSettings(accessor, {
-				ingressListener: { host: "127.0.0.1", port: accessorIngressPort },
-			});
-			const reverseGrant = await issueInstanceGrant(accessor, "所属实例", "read");
-			const reversePaired = await pairWithInstance(
-				owning,
+			const accessorSettings = await accessor.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(accessorIngressPort),
+			);
+			expect(accessorSettings.exitCode, JSON.stringify(accessorSettings.json)).toBe(0);
+			const reverseGrant = await accessor.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"所属实例",
+				"--permission",
+				"read",
+			);
+			expect(reverseGrant.exitCode, JSON.stringify(reverseGrant.json)).toBe(0);
+			const reversePaired = await owning.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
 				`http://127.0.0.1:${accessorIngressPort}`,
+				"--pairing-code",
 				String(reverseGrant.json.pairingCode),
 			);
 			expect(reversePaired.json.ok, JSON.stringify(reversePaired.json)).toBe(true);
@@ -973,7 +1148,8 @@ describe(
 				JSON.stringify(reverseListBefore.json),
 			).toEqual([accessorOwnTaskId, owningTaskId].sort());
 
-			await adminCli(owning, "revokeGrant", { grantId: forwardGrantId });
+			const revokedForward = await owning.cli("instance", "grant", "revoke", "--grant-id", forwardGrantId);
+			expect(revokedForward.exitCode, JSON.stringify(revokedForward.json)).toBe(0);
 			expect((await accessor.cli("task", "list", ...remoteTarget)).json.ok).toBe(false);
 			const reverseListAfter = await owning.cli("task", "list", ...reverseTarget);
 			expect((reverseListAfter.json as TaskListing).tasks.map((task) => task.id).sort()).toEqual(
@@ -1011,14 +1187,34 @@ describe(
 			).createdAt;
 
 			const owningIngressPort = await findFreeLoopbackPort();
-			await updateInstanceSettings(owning, {
-				ingressListener: { host: "127.0.0.1", port: owningIngressPort },
-				acceptsNewTasksFromPeerInstances: true,
-			});
-			const grant = await issueInstanceGrant(owning, "来访实例", "operate");
-			const paired = await pairWithInstance(
-				accessor,
+			const owningSettings = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(owningIngressPort),
+				"--accepts-new-tasks",
+				"true",
+			);
+			expect(owningSettings.exitCode, JSON.stringify(owningSettings.json)).toBe(0);
+			const grant = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"来访实例",
+				"--permission",
+				"operate",
+			);
+			expect(grant.exitCode, JSON.stringify(grant.json)).toBe(0);
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
 				`http://127.0.0.1:${owningIngressPort}`,
+				"--pairing-code",
 				String(grant.json.pairingCode),
 			);
 			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
@@ -1258,17 +1454,40 @@ describe(
 
 			// 配对 accessor -> owning（只读 read 档即可完成全部会话文档阅读与 O(1) 正文读取）
 			const ingressPort = await findFreeLoopbackPort();
-			const settings = await updateInstanceSettings(owning, {
-				ingressListener: { host: "127.0.0.1", port: ingressPort },
-			});
+			const settings = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(ingressPort),
+			);
+			expect(settings.exitCode, JSON.stringify(settings.json)).toBe(0);
 			expect(settings.json.activeIngressListenerInThisRuntimeProcess).toEqual({
 				host: "127.0.0.1",
 				port: ingressPort,
 			});
-			const issuedGrant = await issueInstanceGrant(owning, "访问方", "read");
+			const issuedGrant = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"访问方",
+				"--permission",
+				"read",
+			);
+			expect(issuedGrant.exitCode, JSON.stringify(issuedGrant.json)).toBe(0);
 			const grantId = String((issuedGrant.json.grant as { grantId: string }).grantId);
 			const pairingCode = String(issuedGrant.json.pairingCode);
-			const paired = await pairWithInstance(accessor, `http://127.0.0.1:${ingressPort}`, pairingCode);
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
+				`http://127.0.0.1:${ingressPort}`,
+				"--pairing-code",
+				pairingCode,
+			);
 			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
 			const owningInstanceId = (paired.json.peer as { persistentKanbanInstanceId: string })
 				.persistentKanbanInstanceId;
@@ -1402,7 +1621,33 @@ describe(
 			});
 			expect(bodies2Res.status).toBe(200);
 
-			// 5. 停掉所属实例 -> 访问方仍可离线完整读取 L2 缓存（含两段已补齐正文）
+			// 5. 先签发并验证一个真实页面加载 Nonce（把默认值 false 翻为 true 并回读确认生效），随后停掉所属实例 -> 访问方仍可离线完整读取 L2 缓存（含两段已补齐正文）
+			const owningOriginBeforeRestart = `http://127.0.0.1:${owning.runtimePort}`;
+			const nonceIssuedBeforeOwningRestart = await issueWebUiPageLoadNonce(owning.runtimePort);
+			const validBeforeRestartRes = await fetch(
+				`${owningOriginBeforeRestart}/api/trpc/peerInstanceAccess.updateLocalInstanceSettings`,
+				{
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						origin: owningOriginBeforeRestart,
+						"sec-fetch-site": "same-origin",
+						"sec-fetch-dest": "empty",
+						[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]: nonceIssuedBeforeOwningRestart,
+					},
+					body: JSON.stringify({
+						acceptsNewTasksFromPeerInstances: true,
+						requireVerifiedWebUiPageLoadNonce: true,
+					}),
+				},
+			);
+			const validBeforeRestartText = await validBeforeRestartRes.text();
+			expect(validBeforeRestartRes.status, validBeforeRestartText).toBe(200);
+			const overviewBeforeRestart = (await owning.cli("instance", "show")).json as {
+				settings: { acceptsNewTasksFromPeerInstances: boolean };
+			};
+			expect(overviewBeforeRestart.settings.acceptsNewTasksFromPeerInstances).toBe(true);
+
 			await owning.stopRuntimeTerminatingHostedSessions();
 			const listInput = encodeURIComponent(JSON.stringify({ workspaceId: qualifiedWorkspaceId }));
 			const listedCache = (
@@ -1442,9 +1687,36 @@ describe(
 			expect(cachedOffline?.messages.some((m) => m.content.includes("SENTINEL_ONE"))).toBe(true);
 			expect(cachedOffline?.messages.some((m) => m.content.includes("SENTINEL_TWO"))).toBe(true);
 
-			// 6. 重启所属实例并撤销 grant -> 访问方收到 401 后立即清空该对端的全部会话历史缓存
+			// 6. 重启所属实例：上一代签发过的真实页面加载 Nonce 必须立即失效（412 PRECONDITION_FAILED 且不改写设置），随后撤销 grant 清空缓存
 			await owning.restartRuntime();
-			await adminCli(owning, "revokeGrant", { grantId });
+			const expiredAfterRestartRes = await fetch(
+				`${owningOriginBeforeRestart}/api/trpc/peerInstanceAccess.updateLocalInstanceSettings`,
+				{
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						origin: owningOriginBeforeRestart,
+						"sec-fetch-site": "same-origin",
+						"sec-fetch-dest": "empty",
+						[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME]: nonceIssuedBeforeOwningRestart,
+					},
+					body: JSON.stringify({
+						acceptsNewTasksFromPeerInstances: false,
+						requireVerifiedWebUiPageLoadNonce: true,
+					}),
+				},
+			);
+			const expiredAfterRestartText = await expiredAfterRestartRes.text();
+			expect(expiredAfterRestartRes.status, expiredAfterRestartText).toBe(412);
+			expect(expiredAfterRestartText).toContain(
+				KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_UNKNOWN_REACQUIRE_AND_RETRY_ERROR_MESSAGE,
+			);
+			const overviewAfterExpiredNonce = (await owning.cli("instance", "show")).json as {
+				settings: { acceptsNewTasksFromPeerInstances: boolean };
+			};
+			expect(overviewAfterExpiredNonce.settings.acceptsNewTasksFromPeerInstances).toBe(true);
+			const revokedHistoryGrant = await owning.cli("instance", "grant", "revoke", "--grant-id", grantId);
+			expect(revokedHistoryGrant.exitCode, JSON.stringify(revokedHistoryGrant.json)).toBe(0);
 			const afterRevokeFetch = await fetch(
 				`${accessorBase}/runtime.getTaskConversationHistoryPage?input=${pageInput1}`,
 				{
@@ -1473,14 +1745,17 @@ describe(
 			const owningIngressPort = await findFreeLoopbackPort();
 
 			// 所属实例启用自签端到端 TLS 对端入口
-			const setTls = await updateInstanceSettings(owning, {
-				ingressListener: {
-					host: "127.0.0.1",
-					port: owningIngressPort,
-					tls: { mode: "self_signed" },
-				},
-			});
-			expect(setTls.exitCode).toBe(0);
+			const setTls = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(owningIngressPort),
+				"--ingress-tls",
+				"self-signed",
+			);
+			expect(setTls.exitCode, JSON.stringify(setTls.json)).toBe(0);
 			const owningOverview = (await owning.cli("instance", "show")).json as {
 				activeIngressTlsCertificateSha256Fingerprint: string | null;
 				warnings: string[];
@@ -1489,10 +1764,15 @@ describe(
 			expect(owningOverview.warnings).toEqual([]);
 
 			// F-03 回归：只改 --ingress-host / --ingress-port 而省略 --ingress-tls 时，必须保留既有自签 TLS 不得静默降级明文。
-			const keepTlsOnPortUpdate = await updateInstanceSettings(owning, {
-				ingressListener: { host: "127.0.0.1", port: owningIngressPort },
-			});
-			expect(keepTlsOnPortUpdate.exitCode).toBe(0);
+			const keepTlsOnPortUpdate = await owning.cli(
+				"instance",
+				"settings",
+				"--ingress-host",
+				"127.0.0.1",
+				"--ingress-port",
+				String(owningIngressPort),
+			);
+			expect(keepTlsOnPortUpdate.exitCode, JSON.stringify(keepTlsOnPortUpdate.json)).toBe(0);
 			const owningOverviewAfterKeepTls = (await owning.cli("instance", "show")).json as {
 				activeIngressTlsCertificateSha256Fingerprint: string | null;
 			};
@@ -1501,8 +1781,16 @@ describe(
 			);
 
 			// 签发配对码，验证自动携带证书指纹
-			const issued = await issueInstanceGrant(owning, "M2-TLS", "operate");
-			expect(issued.exitCode).toBe(0);
+			const issued = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"M2-TLS",
+				"--permission",
+				"operate",
+			);
+			expect(issued.exitCode, JSON.stringify(issued.json)).toBe(0);
 			const pairingCode = String(issued.json.pairingCode);
 			const decodedPairing = decodePeerKanbanInstancePairingCode(pairingCode);
 			expect(decodedPairing.tlsCertificateSha256Fingerprint).toBe(
@@ -1525,11 +1813,20 @@ describe(
 			const tunnelPort = (tunnelServer.address() as { port: number }).port;
 
 			// 来访实例经模拟中转隧道完成 HTTPS Pinned TLS 配对
-			const paired = await pairWithInstance(accessor, `https://127.0.0.1:${tunnelPort}`, pairingCode, {
-				id: "zorocloud-tunnel",
-				label: "ZoroCloud 隧道",
-			});
-			expect(paired.exitCode).toBe(0);
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
+				`https://127.0.0.1:${tunnelPort}`,
+				"--pairing-code",
+				pairingCode,
+				"--endpoint-id",
+				"zorocloud-tunnel",
+				"--label",
+				"ZoroCloud 隧道",
+			);
+			expect(paired.exitCode, JSON.stringify(paired.json)).toBe(0);
 			const owningInstanceId = decodedPairing.owningPersistentKanbanInstanceId;
 
 			// 经加密隧道访问远端项目，核验中转抓包完全不含明文令牌与项目目录名
@@ -1541,21 +1838,21 @@ describe(
 			expect(rawRelayText).not.toContain(SHARED_PROJECT_DIRECTORY_NAME);
 
 			// 免重配对新增第二个备用端点（直连），并并行探测双端点
-			const initialPeer = paired.json.peer as { ingressEndpoints?: Array<Record<string, unknown>> };
-			if (!initialPeer.ingressEndpoints) throw new Error("配对响应缺少候选端点");
-			const addedBackup = await adminCli(accessor, "updatePairedPeerEndpoints", {
-				instance: owningInstanceId,
-				ingressEndpoints: [
-					...initialPeer.ingressEndpoints,
-					{
-						id: "direct-fallback",
-						label: "直连备用",
-						baseUrl: `https://127.0.0.1:${owningIngressPort}`,
-						kind: "local_tunnel",
-					},
-				],
-			});
-			expect(addedBackup.exitCode).toBe(0);
+			const addedBackup = await accessor.cli(
+				"instance",
+				"peer",
+				"endpoints",
+				"add",
+				"--instance",
+				owningInstanceId,
+				"--id",
+				"direct-fallback",
+				"--label",
+				"直连备用",
+				"--url",
+				`https://127.0.0.1:${owningIngressPort}`,
+			);
+			expect(addedBackup.exitCode, JSON.stringify(addedBackup.json)).toBe(0);
 			const probedBoth = (
 				await accessor.cli("instance", "peer", "endpoints", "probe", "--instance", owningInstanceId)
 			).json as {
@@ -1567,10 +1864,17 @@ describe(
 
 			// 停掉本地中转隧道：manual 锁定时 check 明确报告 local_tunnel_port_not_listening
 			await new Promise<void>((resolveClose) => tunnelServer.close(() => resolveClose()));
-			await adminCli(accessor, "updatePairedPeerEndpoints", {
-				instance: owningInstanceId,
-				endpointSelectionMode: "manual",
-			});
+			const setManualMode = await accessor.cli(
+				"instance",
+				"peer",
+				"endpoints",
+				"set-mode",
+				"--instance",
+				owningInstanceId,
+				"--mode",
+				"manual",
+			);
+			expect(setManualMode.exitCode, JSON.stringify(setManualMode.json)).toBe(0);
 			const checkTunnelDown = (await accessor.cli("instance", "peer", "check", "--instance", owningInstanceId))
 				.json as {
 				check: { reachable: boolean; failureReasonCode?: string };
@@ -1579,11 +1883,17 @@ describe(
 			expect(checkTunnelDown.check.failureReasonCode).toBe("local_tunnel_port_not_listening");
 
 			// 免重配对热切换到直连备用端点，立即恢复可读
-			const switchedToBackup = await adminCli(accessor, "updatePairedPeerEndpoints", {
-				instance: owningInstanceId,
-				activeIngressEndpointId: "direct-fallback",
-			});
-			expect(switchedToBackup.exitCode).toBe(0);
+			const switchedToBackup = await accessor.cli(
+				"instance",
+				"peer",
+				"endpoints",
+				"use",
+				"--instance",
+				owningInstanceId,
+				"--endpoint",
+				"direct-fallback",
+			);
+			expect(switchedToBackup.exitCode, JSON.stringify(switchedToBackup.json)).toBe(0);
 			const checkAfterSwitch = (await accessor.cli("instance", "peer", "check", "--instance", owningInstanceId))
 				.json as {
 				check: { reachable: boolean; activeEndpointId?: string; transportSecurityMode?: string };
@@ -1593,9 +1903,9 @@ describe(
 			expect(checkAfterSwitch.check.transportSecurityMode).toBe("tls_pinned_cert");
 
 			// 所属实例主动轮换自签 TLS 证书：来访实例旧指纹立即拦截并报 tls_certificate_mismatch
-			const rotated = (await adminCli(owning, "rotateSelfSignedIngressTlsCertificate")).json as {
-				sha256Fingerprint: string;
-			};
+			const rotatedResult = await owning.cli("instance", "tls", "rotate");
+			expect(rotatedResult.exitCode, JSON.stringify(rotatedResult.json)).toBe(0);
+			const rotated = rotatedResult.json as { sha256Fingerprint: string };
 			expect(rotated.sha256Fingerprint).toMatch(/^[0-9a-f]{64}$/u);
 			expect(rotated.sha256Fingerprint).not.toBe(owningOverview.activeIngressTlsCertificateSha256Fingerprint);
 			const checkAfterRotate = (await accessor.cli("instance", "peer", "check", "--instance", owningInstanceId))
@@ -1606,17 +1916,31 @@ describe(
 			expect(checkAfterRotate.check.failureReasonCode).toBe("tls_certificate_mismatch");
 
 			// 来访实例免重配对更新固定指纹后立刻恢复
-			const updatedFingerprint = await adminCli(accessor, "updatePairedPeerEndpoints", {
-				instance: owningInstanceId,
-				tlsCertificateSha256Fingerprint: rotated.sha256Fingerprint,
-			});
-			expect(updatedFingerprint.exitCode).toBe(0);
+			const updatedFingerprint = await accessor.cli(
+				"instance",
+				"peer",
+				"set-url",
+				"--instance",
+				owningInstanceId,
+				"--url",
+				`https://127.0.0.1:${owningIngressPort}`,
+				"--tls-fingerprint",
+				rotated.sha256Fingerprint,
+			);
+			expect(updatedFingerprint.exitCode, JSON.stringify(updatedFingerprint.json)).toBe(0);
 			const checkRecovered = (await accessor.cli("instance", "peer", "check", "--instance", owningInstanceId))
 				.json as {
 				check: { reachable: boolean; transportSecurityMode?: string };
 			};
 			expect(checkRecovered.check.reachable).toBe(true);
 			expect(checkRecovered.check.transportSecurityMode).toBe("tls_pinned_cert");
+
+			// 来访实例通过真实 CLI 移除配对对端（覆盖第 8 个高危写 procedure removePairedPeer）
+			const removedPeer = await accessor.cli("instance", "peer", "remove", "--instance", owningInstanceId);
+			expect(removedPeer.exitCode, JSON.stringify(removedPeer.json)).toBe(0);
+			expect(removedPeer.json.removed).toBe(true);
+			const peersAfterRemove = (await accessor.cli("instance", "peer", "list")).json as { peers: unknown[] };
+			expect(peersAfterRemove.peers).toEqual([]);
 
 			await Promise.all([
 				owning.stopRuntimeTerminatingHostedSessions(),
