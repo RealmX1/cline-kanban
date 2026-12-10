@@ -176,7 +176,7 @@ it.skipIf(!packagedCliPath)(
 				return editor().getByRole("combobox", { name: "待保存关系及方向", exact: true }).last();
 			};
 			await page.goto(`${origin}/${sourceId}`);
-			await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+			await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 			await taskDialog().getByRole("textbox", { name: "任务名称（可选）", exact: true }).fill("创建方向验收");
 			await taskDialog().getByRole("textbox", { name: "任务正文", exact: true }).fill("创建带方向的任务关系");
 			const creatingSelection = await addPending("same1", sourceId);

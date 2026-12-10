@@ -401,7 +401,7 @@ describe("ViewingSystemHomePage", () => {
 		expect(host.onOpenTaskInProject).toHaveBeenCalledTimes(1);
 	});
 
-	it("页头：不重复渲染 h1 项目名，摘要与筛选/Create task 同处一个工具栏，Create task 走 Board Scope 建卡", () => {
+	it("页头：不重复渲染 h1 项目名，摘要与筛选/新任务 同处一个工具栏，新任务 走 Board Scope 建卡", () => {
 		const host = makeHost();
 		renderBoard(host);
 
@@ -415,13 +415,13 @@ describe("ViewingSystemHomePage", () => {
 		act(() =>
 			queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
 				container,
-				'button[aria-label="Create task"]',
+				'button[aria-label="新任务"]',
 			)?.click(),
 		);
 		expect(host.onRequestCreateTaskInBoardScope).toHaveBeenCalledTimes(1);
 	});
 
-	it("移动端放不下多列：回落竖排的切换面板，不渲染冗余页头层且不重复 Create task", () => {
+	it("移动端放不下多列：回落竖排的切换面板，不渲染冗余页头层且不重复 新任务", () => {
 		isMobileViewportForTest.value = true;
 		renderBoard(makeHost());
 
@@ -443,7 +443,7 @@ describe("ViewingSystemHomePage", () => {
 				'[data-testid="board-scope-all-projects-home-page-cross-project-task-switcher-section-columns-board"]',
 			),
 		).toBeNull();
-		expect(container.querySelectorAll('button[aria-label="Create task"]')).toHaveLength(1);
+		expect(container.querySelectorAll('button[aria-label="新任务"]')).toHaveLength(1);
 	});
 
 	it("各列滚动位置互不影响，卸载（进 Focus View）再挂载（Back）后还原", () => {

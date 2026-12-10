@@ -179,14 +179,14 @@ export function ViewingSystemProjectDeviceFilter({
 					<button
 						type="button"
 						aria-label="Filter tasks by project and device"
-						className="inline-flex h-7 min-w-0 cursor-pointer items-center gap-1 rounded-md border border-border-bright bg-surface-2 px-2 text-xs text-text-primary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent"
+						className="inline-flex h-6 min-w-0 cursor-pointer items-center gap-1 rounded-md border border-border-bright bg-surface-2 px-1.5 text-[11px] text-text-primary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent"
 					>
 						<span className="truncate">
 							{hiddenOptionCount === 0
 								? "Projects: All"
 								: describeFilteredProjectCount(options, countVisibleMembers)}
 						</span>
-						<ChevronDown size={12} aria-hidden className="shrink-0" />
+						<ChevronDown size={11} aria-hidden className="shrink-0" />
 					</button>
 				</Popover.Trigger>
 				<Popover.Portal>

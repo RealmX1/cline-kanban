@@ -220,7 +220,7 @@ describe("useStageHeaderPinLayout", () => {
 		sectionRects = {
 			a: { top: -200, bottom: -150, height: 50 },
 			b: { top: -100, bottom: 380, height: 480 },
-			c: { top: 400, bottom: 470, height: 70 },
+			c: { top: 418, bottom: 470, height: 52 },
 			d: { top: 520, bottom: 560, height: 40 },
 			e: { top: 600, bottom: 640, height: 40 },
 		};
@@ -235,7 +235,7 @@ describe("useStageHeaderPinLayout", () => {
 				}),
 			);
 		});
-		// 500px 视口扣除五个 34px 标题、8px padding 和一张任务卡预留。分类不随副本限高来回变。
+		// 500px 视口扣除五个 28px 标题、4px padding 和一张任务卡预留。分类不随副本限高来回变。
 		expect(readTop()).toBe("a,b");
 		expect(readBottom()).toBe("d,e");
 		await dispatchScroll();
@@ -322,7 +322,7 @@ describe("useStageHeaderPinLayout", () => {
 		);
 		await act(async () => container.querySelector("button")!.click());
 		const scrollRoot = container.querySelector<HTMLElement>('[data-testid="root"]')!;
-		expect(scrollRoot.scrollTop).toBe(864);
+		expect(scrollRoot.scrollTop).toBe(880);
 		scrollRoot.scrollTop += userScrollDelta;
 		for (const rect of Object.values(sectionRects)) {
 			rect.top -= scrollRoot.scrollTop;
@@ -337,13 +337,13 @@ describe("useStageHeaderPinLayout", () => {
 				}),
 			),
 		);
-		// 未测到副本时按 60px 源行落在 864。测到 400px 后按首卡高度收紧副本；用户已滚动则保持原位置。
+		// 未测到副本时按 60px 源行落在 880。测到 400px 后按首卡高度收紧副本；用户已滚动则保持原位置。
 		if (userScrollDelta === 0) {
-			expect(scrollRoot.scrollTop).not.toBe(864);
+			expect(scrollRoot.scrollTop).not.toBe(880);
 			const firstCardTop = 1000 - scrollRoot.scrollTop + STAGE_HEADER_HEIGHT_PX + STAGE_SECTION_BORDER_PX;
 			expect(firstCardTop + firstCardHeight).toBeLessThanOrEqual(rootRect.height);
 		} else {
-			expect(scrollRoot.scrollTop).toBe(894);
+			expect(scrollRoot.scrollTop).toBe(910);
 		}
 	});
 
@@ -522,7 +522,7 @@ describe("useStageHeaderPinLayout", () => {
 						d: { top: 550, bottom: 590, height: 40 },
 						e: { top: 610, bottom: 650, height: 40 },
 					};
-		focusedCardRect = edge === "top" ? { top: 60, bottom: 140, height: 80 } : { top: 400, bottom: 480, height: 80 };
+		focusedCardRect = edge === "top" ? { top: 48, bottom: 128, height: 80 } : { top: 400, bottom: 480, height: 80 };
 		await renderHarness("hidden");
 		expect(container.querySelector('[data-testid="focused-edge"]')?.textContent).toBe(
 			edge === "top" ? "pinTop" : "pinBottom",
@@ -560,7 +560,7 @@ describe("useStageHeaderPinLayout", () => {
 	});
 
 	it("adds the focused card height to the top threshold so the boundary header is not swallowed", async () => {
-		// 顶部 rail 包括两个 34px 标题、8px 底部 padding 与 80px 焦点副本，总高 152px。
+		// 顶部 rail 包括两个 28px 标题、4px 底部 padding 与 80px 焦点副本，总高 136px（含间距阈值 140px）。
 		const scrolledPast: Record<string, Rect> = {
 			a: { top: -100, bottom: -60, height: 40 },
 			b: { top: -50, bottom: 250, height: 300 },
@@ -569,13 +569,13 @@ describe("useStageHeaderPinLayout", () => {
 		};
 		focusedCardRect = { top: -50, bottom: 30, height: 80 };
 
-		// 卡头在 144px，落在包含焦点卡的 rail（0..152）内，必须钉住以免被遮住。
-		sectionRects = { ...scrolledPast, c: { top: 144, bottom: 444, height: 300 } };
+		// 卡头在 132px，落在包含焦点卡的 rail（0..140）内，必须钉住以免被遮住。
+		sectionRects = { ...scrolledPast, c: { top: 132, bottom: 432, height: 300 } };
 		await renderHarness("pinTop");
 		expect(readTop()).toBe("a,b,c");
 
-		// 卡头在 180px 已越过 rail，保持行内；两组边界证明焦点卡高度仍计入阈值。
-		sectionRects = { ...scrolledPast, c: { top: 180, bottom: 480, height: 300 } };
+		// 卡头在 160px 已越过 rail，保持行内；两组边界证明焦点卡高度仍计入阈值。
+		sectionRects = { ...scrolledPast, c: { top: 160, bottom: 460, height: 300 } };
 		await dispatchScroll();
 		expect(readTop()).toBe("a,b");
 	});

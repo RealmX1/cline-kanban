@@ -146,7 +146,7 @@ function ViewingSystemSectionFrame({
 					style={isSectionColumnCollapsed ? undefined : { height: BOARD_TASK_GROUP_HEADER_HEIGHT_PX }}
 					className={cn(
 						"kb-task-group-header flex",
-						isSectionColumnCollapsed ? "min-h-0 flex-1" : "shrink-0 items-center gap-2 px-2",
+						isSectionColumnCollapsed ? "min-h-0 flex-1" : "shrink-0 items-center gap-1.5 px-1.5",
 					)}
 				>
 					{header}
@@ -233,7 +233,7 @@ function ViewingSystemHomePageColumnHeader({
 }): ReactElement {
 	const titleAndCount = (
 		<>
-			<span className="truncate text-sm font-semibold text-text-primary">{title}</span>
+			<span className="truncate text-[13px] font-semibold text-text-primary">{title}</span>
 			<span className="text-xs text-text-tertiary">{count}</span>
 		</>
 	);
@@ -258,12 +258,12 @@ function ViewingSystemHomePageColumnHeader({
 				aria-label={`${isExpanded ? "Collapse" : "Expand"} ${title}`}
 				className={cn(
 					"flex min-w-0 flex-1 cursor-pointer rounded-md border-none bg-transparent text-left text-inherit hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent",
-					isExpanded ? "h-8 items-center gap-2" : "min-h-0 flex-col items-center gap-2 py-3",
+					isExpanded ? "h-6 items-center gap-1.5" : "min-h-0 flex-col items-center gap-2 py-3",
 				)}
 			>
 				{isExpanded ? (
 					<>
-						<ChevronDown size={14} aria-hidden className="shrink-0" />
+						<ChevronDown size={12} aria-hidden className="shrink-0" />
 						<span className="inline-flex shrink-0" aria-hidden>
 							{icon}
 						</span>
@@ -273,7 +273,7 @@ function ViewingSystemHomePageColumnHeader({
 					<>
 						<UnfoldHorizontal size={14} aria-hidden className="shrink-0 text-text-secondary" />
 						<span className="text-xs text-text-tertiary">{count}</span>
-						<span className="text-sm font-semibold text-text-primary whitespace-nowrap [writing-mode:vertical-rl]">
+						<span className="text-[13px] font-semibold text-text-primary whitespace-nowrap [writing-mode:vertical-rl]">
 							{title}
 						</span>
 					</>
@@ -388,10 +388,10 @@ function ViewingSystemRecentSectionFilterPopover({
 						aria-label={`Recent 筛选，${activeRecentConditionCount} 项生效`}
 						className={cn(
 							"inline-flex items-center gap-1 rounded-sm text-xs text-text-secondary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent",
-							headerPresentation === "compact" ? "h-5 w-5 justify-center" : "h-6 px-1",
+							headerPresentation === "compact" ? "h-[18px] w-[18px] justify-center" : "h-5 px-1",
 						)}
 					>
-						<SlidersHorizontal size={14} />
+						<SlidersHorizontal size={headerPresentation === "compact" ? 11 : 12} />
 						{headerPresentation !== "compact" ? (
 							<span className="tabular-nums">{activeRecentConditionCount}</span>
 						) : null}

@@ -137,7 +137,7 @@ it.skipIf(process.env.KANBAN_RUN_PROJECT_VISUAL_IDENTITY_PACKAGED_BROWSER_CHECK 
 				.poll(
 					async () => {
 						if (await taskDialog.count()) return true;
-						await first.getByRole("button", { name: "Create task", exact: true }).click();
+						await first.getByRole("button", { name: "新任务", exact: true }).click();
 						return false;
 					},
 					{ timeout: 15000 },
@@ -355,7 +355,7 @@ it.skipIf(process.env.KANBAN_RUN_PROJECT_VISUAL_IDENTITY_PACKAGED_BROWSER_CHECK 
 				await editor.getByRole("button", { name: "取消", exact: true }).click();
 			}
 			checks.push("全项目视图用 Enter、Space、ArrowDown 打开项目菜单并键盘进入编辑器，始终保留 All projects 范围");
-			await first.getByRole("button", { name: "Create task", exact: true }).click();
+			await first.getByRole("button", { name: "新任务", exact: true }).click();
 			const selectableProjectControl = taskDialog
 				.locator('[data-testid="task-creation-target-project-field"]')
 				.getByRole("button");

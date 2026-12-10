@@ -103,7 +103,7 @@ export async function runReferenceRelationModelingRealBrowserCheck(input: {
 	recordCheck("手机宽度可切换列表与关系图，页面无横向溢出");
 	await page.setViewportSize({ width: 1600, height: 1000 });
 	await page.goto(`${webUiOrigin}/${workspaceId}`);
-	await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+	await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 	const dialog = page.getByRole("dialog", { name: "创建任务", exact: true });
 	await dialog.getByRole("textbox", { name: "任务正文", exact: true }).fill("浏览器验证：创建时关联任务");
 	await dialog.getByLabel("任务名称（可选）", { exact: true }).fill("[TEST]创建关系验收");
@@ -138,7 +138,7 @@ export async function runReferenceRelationModelingRealBrowserCheck(input: {
 	);
 	await page.screenshot({ path: join(evidenceOutputDirectory, "creation-relation-write-recovery.png") });
 	await page.reload();
-	await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+	await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 	await observeUntil(
 		async () =>
 			(await dialog.getByRole("textbox", { name: "任务正文", exact: true }).inputValue()).includes("创建时关联任务"),
@@ -156,7 +156,7 @@ export async function runReferenceRelationModelingRealBrowserCheck(input: {
 		join(evidenceOutputDirectory, "relation-modeling-created-task.json"),
 		JSON.stringify({ taskId: created.id, cardCountBefore: originalCount, cardCountAfter: cards.length }),
 	);
-	await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+	await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 	await dialog.getByRole("textbox", { name: "任务正文", exact: true }).fill("浏览器验证：先保存关系再启动");
 	await dialog.getByLabel("任务名称（可选）", { exact: true }).fill("[TEST]创建关系后启动验收");
 	await addReference(input.chainStartId, "浏览器验证：启动顺序");

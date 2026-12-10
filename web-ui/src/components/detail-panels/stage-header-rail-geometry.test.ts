@@ -43,7 +43,7 @@ describe("紧凑分组标题的共享几何", () => {
 			targetSectionViewportTop: 500,
 			railLayout: input,
 		});
-		expect(reservedHeight).toBe((compactHeadersEnabled ? 26 : 30) + STAGE_RAIL_GAP_PX);
+		expect(reservedHeight).toBe((compactHeadersEnabled ? 22 : 24) + STAGE_RAIL_GAP_PX);
 	});
 
 	it("收起的 Pinned 与滚出视口的分组共用一行及同一高度", () => {
@@ -72,7 +72,7 @@ describe("紧凑分组标题的共享几何", () => {
 				compactGroupIds: layout.compactGroupIds,
 				columnCount: layout.columnCount,
 			}),
-		).toBe(26);
+		).toBe(22);
 	});
 	it.each(["pinTop", "pinBottom"] as const)("收起的 Pinned 不改变首分组焦点副本的归属：%s", (focusedCardPinState) => {
 		const layout = computeStageHeaderPinLayoutGeometry({
@@ -112,7 +112,7 @@ describe("紧凑分组标题的共享几何", () => {
 			focusedCardHeight: 80,
 		});
 		expect(rows.map(({ groupIds }) => groupIds)).toEqual([["a", "b"], ["c"], ["d"], ["e"], ["f"]]);
-		expect(rows.map(({ height }) => height)).toEqual([26, 26, 30, 114, 26]);
+		expect(rows.map(({ height }) => height)).toEqual([22, 22, 24, 106, 22]);
 	});
 
 	it.each([2, 3])("四个视口外分组在 %s 列时，标题总高至少减少一半", (columnCount) => {
@@ -122,7 +122,7 @@ describe("紧凑分组标题的共享几何", () => {
 			columnCount,
 		});
 		const height = rows.reduce((sum, row) => sum + row.height + 4, -4);
-		expect(height).toBeLessThanOrEqual((4 * 34 + 3 * 4) / 2);
+		expect(height).toBeLessThanOrEqual((4 * 28 + 3 * 4) / 2);
 	});
 
 	it("分组名称是否压缩只看分组范围，与焦点卡位置无关", () => {
@@ -155,7 +155,7 @@ describe("紧凑分组标题的共享几何", () => {
 	});
 
 	it("视口内的连续折叠标题不会按标准行距锁步进顶轨", () => {
-		const sections = placeCollapsedSections([30, 30, 30, 500, 30, 30], 36);
+		const sections = placeCollapsedSections([24, 24, 24, 500, 24, 24], 30);
 		const layout = computeStageHeaderPinLayoutGeometry({
 			sections,
 			viewportTop: 0,
@@ -177,7 +177,7 @@ describe("紧凑分组标题的共享几何", () => {
 	});
 
 	it("六个折叠分组轻微下滚后，视口内标题不会全部钉死", () => {
-		const sections = placeCollapsedSections([30, 30, 30, 30, 30, 30], 40);
+		const sections = placeCollapsedSections([24, 24, 24, 24, 24, 24], 34);
 		const layout = computeStageHeaderPinLayoutGeometry({
 			sections,
 			viewportTop: 0,
@@ -320,15 +320,15 @@ describe("副本限高在首卡放不进剩余空间时保留内部滚动", () =
 		const viewportHeight = 420;
 		const headerRailHeight = viewportHeight - 34;
 		const roomAfterHeaders = viewportHeight - headerRailHeight - STAGE_RAIL_FOCUSED_CARD_PADDING_PX;
-		expect(roomAfterHeaders).toBe(26);
-		expect(computeFocusedCardRailContentMaximumHeight(viewportHeight, headerRailHeight, 0)).toBe(26);
-		expect(computeFocusedCardRailContentMaximumHeight(viewportHeight, headerRailHeight, 120)).toBe(26);
-		expect(computeFocusedCardRailContentMaximumHeight(viewportHeight, headerRailHeight, 26)).toBe(0);
+		expect(roomAfterHeaders).toBe(30);
+		expect(computeFocusedCardRailContentMaximumHeight(viewportHeight, headerRailHeight, 0)).toBe(30);
+		expect(computeFocusedCardRailContentMaximumHeight(viewportHeight, headerRailHeight, 120)).toBe(30);
+		expect(computeFocusedCardRailContentMaximumHeight(viewportHeight, headerRailHeight, 30)).toBe(0);
 	});
 
 	it("首卡能放进剩余空间时仍完整扣除", () => {
-		expect(computeFocusedCardRailContentMaximumHeight(500, 204, 200)).toBe(88);
-		expect(computeFocusedCardRailContentMaximumHeight(500, 204, 0)).toBe(288);
+		expect(computeFocusedCardRailContentMaximumHeight(500, 204, 200)).toBe(92);
+		expect(computeFocusedCardRailContentMaximumHeight(500, 204, 0)).toBe(292);
 	});
 });
 
@@ -438,15 +438,15 @@ describe("跳转落点与分类使用同一张首卡", () => {
 });
 
 /** 一个普通 rail 条目占的纵向空间；测试内独立重算，避免与实现共用同一处笔误。 */
-const PLAIN_ENTRY_STRIDE = 28 + 2 + 4;
+const PLAIN_ENTRY_STRIDE = 22 + 2 + 4;
 
 describe("stage header rail geometry constants", () => {
 	// 守卫断言：这些数值同时被渲染方、分类方、滚动落点计算消费，漂移必须是一次**有意的**测试改动。
 	it("pins the shared rail entry box constants", () => {
-		expect(STAGE_HEADER_HEIGHT_PX).toBe(28);
+		expect(STAGE_HEADER_HEIGHT_PX).toBe(22);
 		expect(STAGE_SECTION_BORDER_PX).toBe(2);
 		expect(STAGE_RAIL_GAP_PX).toBe(4);
-		expect(STAGE_RAIL_FOCUSED_CARD_PADDING_PX).toBe(8);
+		expect(STAGE_RAIL_FOCUSED_CARD_PADDING_PX).toBe(4);
 	});
 });
 
@@ -468,7 +468,7 @@ describe("computeTopRailHeightAboveStageJumpTarget", () => {
 	});
 
 	it("reserves the focused card clone when the focused card would pin to the top after the jump", () => {
-		// 焦点卡远在目标 section 之上（−400）：即使加上 R=68 也仍在视口上沿之上 → 钉顶 → 有克隆。
+		// 焦点卡远在目标 section 之上（−400）：即使加上 R=56 也仍在视口上沿之上 → 钉顶 → 有克隆。
 		expect(
 			computeTopRailHeightAboveStageJumpTarget({
 				...baseInput,
@@ -476,11 +476,11 @@ describe("computeTopRailHeightAboveStageJumpTarget", () => {
 				focusedCardViewportTop: -400,
 				focusedCardHeight: 92,
 			}),
-		).toBe(68 + STAGE_RAIL_FOCUSED_CARD_PADDING_PX + 92);
+		).toBe(56 + STAGE_RAIL_FOCUSED_CARD_PADDING_PX + 92);
 	});
 
 	it("焦点卡跳转后仍在视口内但被标题 rail 遮住时，也预留完整副本", () => {
-		// 偏移 −50：无副本时落在 26px，位于普通标题 rail 内，分类器仍会补出焦点副本。
+		// 偏移 −50：无副本时落在 6px，位于普通标题 rail 内，分类器仍会补出焦点副本。
 		expect(
 			computeTopRailHeightAboveStageJumpTarget({
 				...baseInput,
@@ -488,19 +488,19 @@ describe("computeTopRailHeightAboveStageJumpTarget", () => {
 				focusedCardViewportTop: -50,
 				focusedCardHeight: 92,
 			}),
-		).toBe(68 + STAGE_RAIL_FOCUSED_CARD_PADDING_PX + 92);
+		).toBe(56 + STAGE_RAIL_FOCUSED_CARD_PADDING_PX + 92);
 	});
 
 	it("takes the safe (larger) side at the exact boundary", () => {
-		// −68 + 68 = 0，判据取闭区间 → 按有克隆预留：宁可 rail 下方多留空隙，也不把目标塞回 rail 之后。
+		// −56 + 56 = 0，判据取闭区间 → 按有克隆预留：宁可 rail 下方多留空隙，也不把目标塞回 rail 之后。
 		expect(
 			computeTopRailHeightAboveStageJumpTarget({
 				...baseInput,
 				focusedStageIndex: 0,
-				focusedCardViewportTop: -68,
+				focusedCardViewportTop: -56,
 				focusedCardHeight: 92,
 			}),
-		).toBe(68 + STAGE_RAIL_FOCUSED_CARD_PADDING_PX + 92);
+		).toBe(56 + STAGE_RAIL_FOCUSED_CARD_PADDING_PX + 92);
 	});
 
 	it("ignores the focused stage when it sits at or below the target, or is missing", () => {
@@ -512,7 +512,7 @@ describe("computeTopRailHeightAboveStageJumpTarget", () => {
 					focusedCardViewportTop: -400,
 					focusedCardHeight: 92,
 				}),
-			).toBe(68);
+			).toBe(56);
 		}
 	});
 });
@@ -529,15 +529,15 @@ describe("computeScrollTopForJumpingToStageBelowTopRail", () => {
 	};
 
 	it("parks the target section top at the bottom edge of the top rail, not at the scrollport top edge", () => {
-		// 目标 section 在视口内 600px 处；要把它挪到 rootTop + 68 → 需再向下滚 524。
-		// 旧的 scrollIntoView({block:"start"}) 等价于滚 600，多出的 68 正是被 rail 盖住的那截。
-		expect(computeScrollTopForJumpingToStageBelowTopRail(baseInput)).toBe(300 + 600 - 68);
+		// 目标 section 在视口内 600px 处；要把它挪到 rootTop + 56 → 需再向下滚 544。
+		// 旧的 scrollIntoView({block:"start"}) 等价于滚 600，多出的 56 正是被 rail 盖住的那截。
+		expect(computeScrollTopForJumpingToStageBelowTopRail(baseInput)).toBe(300 + 600 - 56);
 	});
 
 	it("向下取整：分段上沿在小数像素上时，目标只会停在 rail 下沿或略低，不会越过钉顶阈值", () => {
-		// 精确落点 300 + 600.625 − 68 = 832.625；浏览器若吸附到 833，目标上沿会进入 rail 0.375px。
+		// 精确落点 300 + 600.625 − 56 = 844.625；浏览器若吸附到 845，目标上沿会进入 rail 0.375px。
 		expect(computeScrollTopForJumpingToStageBelowTopRail({ ...baseInput, targetSectionViewportTop: 700.625 })).toBe(
-			832,
+			844,
 		);
 	});
 
@@ -552,14 +552,14 @@ describe("computeScrollTopForJumpingToStageBelowTopRail", () => {
 	});
 
 	it("scrolls upward when the target sits above the current viewport", () => {
-		// 目标 section 在视口上沿之上 300px；要把它挪到 rootTop + 68 → 需向上滚 368。
+		// 目标 section 在视口上沿之上 300px；要把它挪到 rootTop + 56 → 需向上滚 356。
 		expect(
 			computeScrollTopForJumpingToStageBelowTopRail({
 				...baseInput,
 				currentScrollTop: 1000,
 				targetSectionViewportTop: -200,
 			}),
-		).toBe(1000 - 368);
+		).toBe(1000 - 356);
 	});
 
 	it("shifts the landing point down by the focused card clone when one is reserved", () => {
@@ -570,7 +570,7 @@ describe("computeScrollTopForJumpingToStageBelowTopRail", () => {
 				focusedCardViewportTop: -400,
 				focusedCardHeight: 92,
 			}),
-		).toBe(300 + 600 - (68 + STAGE_RAIL_FOCUSED_CARD_PADDING_PX + 92));
+		).toBe(300 + 600 - (56 + STAGE_RAIL_FOCUSED_CARD_PADDING_PX + 92));
 	});
 });
 

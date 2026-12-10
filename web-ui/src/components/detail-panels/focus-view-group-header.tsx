@@ -54,7 +54,7 @@ export function FocusViewGroupHeader({
 		<div
 			data-focus-view-group-header=""
 			data-presentation={presentation}
-			className="kb-task-group-header flex min-w-0 shrink-0 items-center gap-1 pr-1 text-[13px] text-text-primary"
+			className="kb-task-group-header flex min-w-0 shrink-0 items-center gap-1 pr-1 text-xs text-text-primary"
 			style={{ height: isCompact ? FOCUS_VIEW_COMPACT_GROUP_HEADER_HEIGHT_PX : STAGE_HEADER_HEIGHT_PX }}
 		>
 			{onToggleExpanded ? (
@@ -62,13 +62,13 @@ export function FocusViewGroupHeader({
 					<span className="inline-flex h-full shrink-0" tabIndex={isExpansionDisabled ? 0 : undefined}>
 						<button
 							type="button"
-							className={`${HEADER_BUTTON_CLASS_NAME} ${isCompact ? "w-6" : "w-7"}`}
+							className={`${HEADER_BUTTON_CLASS_NAME} ${isCompact ? "w-5" : "w-6"}`}
 							onClick={onToggleExpanded}
 							disabled={isExpansionDisabled}
 							aria-expanded={isExpanded}
 							aria-label={`${isExpanded ? "收起" : "展开"} ${title}`}
 						>
-							{isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+							{isExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
 						</button>
 					</span>
 				</Tooltip>
@@ -85,7 +85,7 @@ export function FocusViewGroupHeader({
 						{label}
 					</button>
 				) : (
-					<span className="flex min-w-0 flex-1 items-center gap-2" tabIndex={0}>
+					<span className="flex min-w-0 flex-1 items-center gap-1.5" tabIndex={0}>
 						{label}
 					</span>
 				)}
