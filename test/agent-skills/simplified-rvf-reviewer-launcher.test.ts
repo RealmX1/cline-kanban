@@ -759,6 +759,53 @@ describe("简化 RVF 审核席位启动器", () => {
 		expect(harness.repository.runGit(["status", "--porcelain"]).stdout).toBe("");
 	}, 60_000);
 
+	it("追加第二轮修复复审时要求先回答元问题并传 --recheck-justification，首轮或失败补派不阻断", () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		onTestFinished(() => fixture.cleanup());
+		const harness = createLauncherHarness(fixture);
+		const firstFixDir = join(harness.roundDirectoryPath, "fix-review");
+		const secondFixDir = join(harness.roundDirectoryPath, "fix-review-2");
+		const nestedFixDir = join(firstFixDir, "fix-review");
+		const launchInDir = (roundDir: string, seat: string, extraArgs: string[] = []) =>
+			harness.runLauncher([
+				"launch",
+				"--seat",
+				seat,
+				"--worktree",
+				harness.worktreePath,
+				"--round-dir",
+				roundDir,
+				"--prompt-file",
+				harness.promptFilePath,
+				...extraArgs,
+			]);
+
+		// 首轮失败时同目录改派另一席不受阻断
+		harness.setScenario("agy", "denied");
+		expect(launchInDir(firstFixDir, "agy").status).toBe(1);
+		expect(launchInDir(firstFixDir, "codex").status).toBe(0);
+
+		// 已有已交付 fix-review 后再起第二轮或嵌套复审 → 缺 --recheck-justification 以退出码 2 拦截并提示元问题
+		const blockedSecond = launchInDir(secondFixDir, "agy", ["--dry-run"]);
+		expect(blockedSecond.status).toBe(2);
+		expect(blockedSecond.stderr).toContain("该复查是否值得");
+		expect(blockedSecond.stderr).toContain("--recheck-justification");
+
+		const blockedNested = launchInDir(nestedFixDir, "agy", ["--dry-run"]);
+		expect(blockedNested.status).toBe(2);
+		expect(blockedNested.stderr).toContain("该复查是否值得");
+
+		// 明确给出元问题依据后放行并在 meta.json 中留痕
+		harness.setScenario("agy", "ok");
+		const justification = "上一轮发现 P1 锁竞态并重写 200 行并发锁实现，需定向复查新锁边界";
+		const allowedSecond = launchInDir(secondFixDir, "agy", ["--recheck-justification", justification]);
+		expect(allowedSecond.status).toBe(0);
+		const secondMeta = JSON.parse(readFileSync(join(secondFixDir, "seats", "agy", "meta.json"), "utf8")) as {
+			recheckJustification?: string;
+		};
+		expect(secondMeta.recheckJustification).toBe(justification);
+	}, 60_000);
+
 	it("被其他模块导入时不执行子命令，argv[1] 不是存在的文件也不报错", () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		onTestFinished(() => fixture.cleanup());
