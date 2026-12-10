@@ -32,6 +32,8 @@ function stripNonExecutionMetadataFromBoardCard(card: RuntimeBoardCard) {
 		externalWorkflowRunBinding: _externalWorkflowRunBinding,
 		pinnedToTaskPinboardAt: _pinnedAt,
 		taskPinboardPinReason: _pinReason,
+		taskPinboardPinRevisitWithinMs: _revisitWithinMs,
+		taskInitiativeId: _initiativeId,
 		taskStickerEntries: _stickers,
 		taskStickerDeletedEntryIds: _deletedStickers,
 		updatedAt: _updatedAt,

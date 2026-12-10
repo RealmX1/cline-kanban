@@ -21,6 +21,7 @@ import type { TaskMutationIntentWithResolvedActor } from "../state/workspace-boa
 export type TaskCardActionTaskMutationIntentSubject =
 	| "apply_task_sticker_entry_mutation"
 	| "set_task_card_shelving_state"
+	| "set_task_initiative_membership"
 	| "start_agent_session_moving_task_card_into_in_progress"
 	| "move_task_card_into_review_handing_agent_turn_to_user"
 	| "move_task_card_between_non_trash_columns_without_session_side_effects"
@@ -35,6 +36,7 @@ export type TaskCardActionTaskMutationIntentSubject =
 const KANBAN_CLI_TASK_MUTATION_INTENT_KIND_BY_TASK_CARD_ACTION_SUBJECT = {
 	apply_task_sticker_entry_mutation: "kanban_cli_task_card_action_apply_task_sticker_entry_mutation",
 	set_task_card_shelving_state: "kanban_cli_task_card_action_set_shelving_state",
+	set_task_initiative_membership: "kanban_cli_task_card_action_set_initiative_membership",
 	start_agent_session_moving_task_card_into_in_progress: "kanban_cli_task_start_move_to_in_progress",
 	move_task_card_into_review_handing_agent_turn_to_user: "kanban_cli_task_card_action_move_into_review",
 	move_task_card_between_non_trash_columns_without_session_side_effects:
@@ -52,6 +54,7 @@ const KANBAN_CLI_TASK_MUTATION_INTENT_KIND_BY_TASK_CARD_ACTION_SUBJECT = {
 const WEB_UI_TASK_MUTATION_INTENT_KIND_BY_TASK_CARD_ACTION_SUBJECT = {
 	apply_task_sticker_entry_mutation: "web_ui_task_card_action_apply_task_sticker_entry_mutation",
 	set_task_card_shelving_state: "web_ui_task_card_action_set_shelving_state",
+	set_task_initiative_membership: "web_ui_task_card_action_set_initiative_membership",
 	start_agent_session_moving_task_card_into_in_progress:
 		"web_ui_task_card_action_start_agent_session_moving_into_in_progress",
 	move_task_card_into_review_handing_agent_turn_to_user:

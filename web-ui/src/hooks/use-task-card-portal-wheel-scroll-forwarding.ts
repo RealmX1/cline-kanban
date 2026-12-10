@@ -53,7 +53,11 @@ function findTaskCardScrollOwner(source: HTMLElement | null, deltaY: number): HT
 	const visited = new Set<HTMLElement>();
 	for (let element = source; element && !visited.has(element); ) {
 		visited.add(element);
-		if (element.matches(".kb-board-card-shell, [data-cross-project-task-switcher-task-id]"))
+		if (
+			element.matches(
+				".kb-board-card-shell, [data-cross-project-task-switcher-task-id], [data-cross-project-task-switcher-row-in-place-expansion-state]",
+			)
+		)
 			outermostTaskCardOriginIndex = taskCardSourceAncestors.length;
 		taskCardSourceAncestors.push(element);
 		if (

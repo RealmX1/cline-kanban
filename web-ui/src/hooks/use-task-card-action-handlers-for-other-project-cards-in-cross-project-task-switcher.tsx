@@ -1,6 +1,7 @@
 import { type ReactElement, useCallback, useRef, useState } from "react";
 import { notifyError, showAppToast } from "@/components/app-toaster";
 import { DeleteTaskDialog } from "@/components/delete-task-dialog";
+import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import {
 	doesPostDeployVerificationDoneEntryGateRequireClosureReasonsForTask,
 	isMoveIntoDoneFailureMessageRejectedByPostDeployVerificationDoneEntryGate,
@@ -10,6 +11,7 @@ import { SkipValidationConfirmDialog } from "@/components/skip-validation-confir
 import type { TaskCardActionHandlerBundle } from "@/components/task-card-business-props";
 import { TaskCommentBeforeMoveIntoDoneDialog } from "@/components/task-comment-before-move-into-done-dialog";
 import { TaskPinboardPinReasonDialog } from "@/components/task-pinboard-pin-reason-dialog";
+import { type UseInitiativesOptions, useInitiatives } from "@/hooks/use-initiatives";
 import { useTaskCommentBeforeMoveIntoDone } from "@/hooks/use-task-comment-before-move-into-done";
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
@@ -27,6 +29,7 @@ import {
 	permanentlyDeleteTaskCardsWithFullResourceCleanupThroughRuntime,
 	restoreTaskCardFromDoneIntoReviewResumingAgentSessionThroughRuntime,
 	setTaskCardShelvingStateThroughRuntime,
+	setTaskInitiativeMembershipOfTaskCardThroughRuntime,
 	setTaskPinboardPinStateOfTaskCardThroughRuntime,
 	startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime,
 	updateTaskCardFieldValuesThroughRuntime,
@@ -35,6 +38,7 @@ import type { TaskCardActionCommandKind } from "@/stores/task-card-action-comman
 import { resolveAgentTerminalGeometryForTaskSessionSpawn } from "@/terminal/agent-terminal-geometry-for-task-session-spawn";
 import type { BoardCard, BoardColumnId } from "@/types";
 import type { TaskCommentToAppendWhenMovingIntoDone } from "@/types/task-card-move-into-done-request";
+import { parseRemoteProjectId } from "@/utils/peer-task-claim-card-presentation";
 
 /**
  * All projects 面板里**其他项目**的卡片动作。与当前项目（use-board-interactions）调的是同一组 `taskCardAction.*`
@@ -80,12 +84,18 @@ export interface TaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwi
 export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher({
 	onRequestPinTaskCardInOtherProjectToTaskPinboard,
 	onUnpinTaskCardInOtherProjectFromTaskPinboard,
+	projects,
+	initiativeSnapshot,
+	initiativeSnapshotIsAuthoritative,
 	onRequestEditBacklogTaskCardInOtherProject,
 	onOpenTaskInProject,
 	onNavigateToProjectBoard,
 }: {
 	onRequestPinTaskCardInOtherProjectToTaskPinboard?: (workspaceId: string, taskCard: BoardCard) => void;
 	onUnpinTaskCardInOtherProjectFromTaskPinboard?: (workspaceId: string, taskId: string) => void;
+	projects?: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["projects"];
+	initiativeSnapshot?: UseInitiativesOptions["initiativeSnapshot"];
+	initiativeSnapshotIsAuthoritative?: UseInitiativesOptions["initiativeSnapshotIsAuthoritative"];
 	onRequestEditBacklogTaskCardInOtherProject?: (workspaceId: string, taskCard: BoardCard) => void;
 	onOpenTaskInProject?: (
 		workspaceId: string,
@@ -95,6 +105,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 	onNavigateToProjectBoard?: (workspaceId: string) => Promise<void>;
 }): TaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher {
 	const [pendingPinReason, setPendingPinReason] = useState<{ workspaceId: string; taskCard: BoardCard } | null>(null);
+	const { initiatives } = useInitiatives({ projects, initiativeSnapshot, initiativeSnapshotIsAuthoritative });
 	const taskCommentBeforeMoveIntoDone = useTaskCommentBeforeMoveIntoDone();
 	const {
 		open: openTaskComment,
@@ -377,6 +388,17 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 				onRequestPinTaskCardInOtherProjectToTaskPinboard
 					? onRequestPinTaskCardInOtherProjectToTaskPinboard(workspaceId, taskCard)
 					: setPendingPinReason({ workspaceId, taskCard }),
+			initiatives,
+			onSetTaskInitiative: parseRemoteProjectId(workspaceId)
+				? undefined
+				: (taskId, initiativeId) => {
+						void setTaskInitiativeMembershipOfTaskCardThroughRuntime({
+							workspaceId,
+							taskId,
+							initiativeId,
+							expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+						}).then((result) => reportTaskCardActionCommandFailure("更新 Initiative", result));
+					},
 			onSetTaskShelvingState: (taskId, isShelved) => {
 				void setTaskCardShelvingStateThroughRuntime({
 					workspaceId,
@@ -419,6 +441,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 			onRequestEditBacklogTaskCardInOtherProject,
 			onRequestPinTaskCardInOtherProjectToTaskPinboard,
 			onUnpinTaskCardInOtherProjectFromTaskPinboard,
+			initiatives,
 		],
 	);
 
@@ -597,12 +620,15 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 								taskId: pendingPinReason.taskCard.id,
 								taskTitle: pendingPinReason.taskCard.title,
 								initialPinReason: pendingPinReason.taskCard.taskPinboardPinReason ?? "",
+								initialRevisitWithinMs:
+									pendingPinReason.taskCard.taskPinboardPinRevisitWithinMs ??
+									(pendingPinReason.taskCard.pinnedToTaskPinboardAt != null ? null : 259_200_000),
 								isEditingExistingPin: pendingPinReason.taskCard.pinnedToTaskPinboardAt != null,
 							}
 						: null
 				}
 				onCancel={() => setPendingPinReason(null)}
-				onConfirm={(_taskId, reason) => {
+				onConfirm={(_taskId, reason, revisitWithinMs) => {
 					if (!pendingPinReason) return;
 					const { workspaceId, taskCard } = pendingPinReason;
 					setPendingPinReason(null);
@@ -613,6 +639,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 						taskPinboardPinChange: {
 							taskPinboardPinAction: "pin_task_card_or_update_pin_reason",
 							taskPinboardPinReason: reason || null,
+							taskPinboardPinRevisitWithinMs: revisitWithinMs,
 						},
 					}).then((result) => reportTaskCardActionCommandFailure("更新置顶状态", result));
 				}}

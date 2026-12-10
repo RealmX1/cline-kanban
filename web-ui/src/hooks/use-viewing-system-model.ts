@@ -13,6 +13,7 @@ import {
 	type ViewingSystemActivityWindow,
 	type ViewingSystemGroupingMode,
 	type ViewingSystemSection,
+	type ViewingSystemSectionEntryGroup,
 	type ViewingSystemSectionId,
 	type ViewingSystemTimeOrderedSectionOrderingMode,
 } from "@runtime-viewing-system-task-section-grouping";
@@ -234,10 +235,14 @@ function resolveSingleProjectScopeIdentityGroupKey(
 interface ViewingSystemDisplayOrderLock {
 	configurationKey: string;
 	entryKeysInDisplayOrderBySectionId: Partial<Record<ViewingSystemSectionId, readonly string[]>>;
+	entryGroupIdsInDisplayOrderBySectionId?: Partial<Record<ViewingSystemSectionId, readonly string[]>>;
+	entryGroupIdByEntryKey?: Readonly<Record<string, string>>;
+	entryGroupPresentationById?: Readonly<Record<string, ViewingSystemSectionEntryGroup>>;
 }
 
-// 按时间排序的分区（Stage 各阶段与 Action 的 Recent）才受顺序锁约束；语义排序的分区（Running、Cache warm 等）照常。
+// 时间排序分区与 Pinned 的 Initiative / revisit 动态排序都受顺序锁约束。
 const TIME_ORDERED_SECTION_IDS: ReadonlySet<ViewingSystemSectionId> = new Set([
+	"pinned",
 	"remaining",
 	"backlog",
 	"in_progress",
@@ -265,7 +270,48 @@ export function applyViewingSystemDisplayOrderLock(
 		const rank = ({ workspaceId, entry }: CrossProjectTaskSwitcherEntryInProject) =>
 			rankByEntryKey.get(buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId)) ?? rankByEntryKey.size;
 		// 稳定排序：锁之后才出现的条目都排在末尾，彼此保持实时顺序。
-		return { ...section, entries: [...section.entries].sort((left, right) => rank(left) - rank(right)) };
+		const entries = [...section.entries].sort((left, right) => rank(left) - rank(right));
+		if (!section.entryGroups) return { ...section, entries };
+		const currentGroupsById = new Map(section.entryGroups.map((group) => [group.id, group]));
+		const lockedGroupIds = lock.entryGroupIdsInDisplayOrderBySectionId?.[section.id] ?? [];
+		const lockedGroups = lockedGroupIds.flatMap((groupId) => {
+			const group = currentGroupsById.get(groupId) ?? lock.entryGroupPresentationById?.[groupId];
+			if (!group) return [];
+			const groupEntries = entries.filter(
+				(entryInProject) =>
+					lock.entryGroupIdByEntryKey?.[
+						buildCrossProjectTaskSwitcherEntryKey(entryInProject.workspaceId, entryInProject.entry.taskId)
+					] === groupId,
+			);
+			return groupEntries.length > 0
+				? [
+						{
+							...group,
+							entries: groupEntries,
+							dueEntryCount: groupEntries.filter((entry) => entry.taskPinboardPinRevisitState?.isDue).length,
+						},
+					]
+				: [];
+		});
+		const newEntries = entries.filter((entryInProject) => {
+			const key = buildCrossProjectTaskSwitcherEntryKey(entryInProject.workspaceId, entryInProject.entry.taskId);
+			return lock.entryGroupIdByEntryKey?.[key] === undefined;
+		});
+		const entryGroups = [
+			...lockedGroups,
+			...(newEntries.length > 0
+				? [
+						{
+							id: "new_during_display_order_lock",
+							title: "New during lock",
+							initiative: null,
+							entries: newEntries,
+							dueEntryCount: newEntries.filter((entry) => entry.taskPinboardPinRevisitState?.isDue).length,
+						},
+					]
+				: []),
+		];
+		return { ...section, entries: entryGroups.flatMap((group) => group.entries), entryGroups };
 	});
 }
 
@@ -605,6 +651,26 @@ export function useViewingSystemModel({
 				latestSectionsRef.current
 					.filter((section) => TIME_ORDERED_SECTION_IDS.has(section.id))
 					.map((section) => [section.id, entryKeysOf(section)]),
+			),
+			entryGroupIdsInDisplayOrderBySectionId: Object.fromEntries(
+				latestSectionsRef.current
+					.filter((section) => section.entryGroups)
+					.map((section) => [section.id, section.entryGroups?.map((group) => group.id) ?? []]),
+			),
+			entryGroupIdByEntryKey: Object.fromEntries(
+				latestSectionsRef.current.flatMap((section) =>
+					(section.entryGroups ?? []).flatMap((group) =>
+						group.entries.map((entryInProject) => [
+							buildCrossProjectTaskSwitcherEntryKey(entryInProject.workspaceId, entryInProject.entry.taskId),
+							group.id,
+						]),
+					),
+				),
+			),
+			entryGroupPresentationById: Object.fromEntries(
+				latestSectionsRef.current.flatMap((section) =>
+					(section.entryGroups ?? []).map((group) => [group.id, { ...group, entries: [] }]),
+				),
 			),
 		}),
 		[displayOrderConfigurationKey],

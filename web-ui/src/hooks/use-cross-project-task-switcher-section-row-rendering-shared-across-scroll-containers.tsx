@@ -4,7 +4,7 @@ import {
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import type { ViewingSystemSectionEntry, ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { CornerUpLeft } from "lucide-react";
-import { type ReactElement, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactElement, type ReactNode, type RefObject, useCallback, useEffect, useMemo, useState } from "react";
 import { notifyError } from "@/components/app-toaster";
 import type { CrossProjectTaskSwitcherFullTaskCardInListExpansionState } from "@/components/detail-panels/cross-project-recently-active-task-switcher-full-task-card-in-list-expansion-toggle-button";
 import type { CrossProjectRecentlyActiveTaskSwitcherHostContextValue } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
@@ -62,6 +62,12 @@ export interface CrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScrollCo
 		focusedTaskScrollAnchorKey?: string,
 		onRevealFocusedTaskScrollAnchor?: () => void,
 	) => ReactElement;
+	renderOutsideSectionsFocusedTaskRow: (
+		entryInProject: ViewingSystemSectionEntry,
+		rowHoverExpansionOfHostingContainer: CrossProjectTaskSwitcherRowHoverExpansionOfHostingScrollContainer,
+		hoverFloatingViewportContainerRef: RefObject<HTMLElement | null>,
+	) => ReactElement;
+	isEntryKeptExpandedInList: (entryKey: string) => boolean;
 	// 分区块报告此刻渲染了几行：git 元数据轮询只查已渲染的行。
 	// 分区卸载时报 null 撤回。
 	reportRenderedRowCountOfSection: (sectionId: ViewingSystemSectionId, renderedRowCount: number | null) => void;
@@ -108,6 +114,7 @@ function useCrossProjectTaskPinboardPinning(host: CrossProjectRecentlyActiveTask
 				taskIncarnationCreatedAtEpochMs,
 				isEditingExistingPin: false,
 				initialPinReason: "",
+				initialRevisitWithinMs: 259_200_000,
 			});
 		},
 		[],
@@ -153,6 +160,7 @@ function useCrossProjectTaskPinboardPinning(host: CrossProjectRecentlyActiveTask
 				taskIncarnationCreatedAtEpochMs: entry.createdAt,
 				isEditingExistingPin: true,
 				initialPinReason: entry.taskPinboardPinReason ?? "",
+				initialRevisitWithinMs: entry.taskPinboardPinRevisitWithinMs ?? null,
 			});
 		},
 		[host],
@@ -162,7 +170,7 @@ function useCrossProjectTaskPinboardPinning(host: CrossProjectRecentlyActiveTask
 		<TaskPinboardPinReasonDialog
 			request={otherProjectPinReasonDialogRequest}
 			onCancel={() => setOtherProjectPinReasonDialogRequest(null)}
-			onConfirm={(taskId, pinReason) => {
+			onConfirm={(taskId, pinReason, revisitWithinMs) => {
 				const workspaceId = otherProjectPinReasonDialogRequest?.workspaceId;
 				setOtherProjectPinReasonDialogRequest(null);
 				if (!workspaceId) {
@@ -171,6 +179,7 @@ function useCrossProjectTaskPinboardPinning(host: CrossProjectRecentlyActiveTask
 				submitOtherProjectPinStateChange(workspaceId, taskId, {
 					taskPinboardPinAction: "pin_task_card_or_update_pin_reason",
 					taskPinboardPinReason: pinReason,
+					taskPinboardPinRevisitWithinMs: revisitWithinMs,
 				});
 			}}
 		/>
@@ -423,7 +432,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 	// hover 展开与固定展开同一张完整卡片，带上这一行的行级信息、激活与展开开关。
 	const renderFullTaskCard = (
 		entryInProject: ViewingSystemSectionEntry,
-		sectionId: ViewingSystemSectionId,
+		sectionId: ViewingSystemSectionId | undefined,
 		inListExpansionState: CrossProjectTaskSwitcherFullTaskCardInListExpansionState,
 		isPresentedAsHoveredFromFirstFrame: boolean,
 		rowHoverExpansionOfHostingScrollContainer: CrossProjectTaskSwitcherRowHoverExpansionOfHostingScrollContainer,
@@ -443,7 +452,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 				}
 				rowContext={{
 					sectionId,
-					projectName: showsProjectName ? entryInProject.projectName : null,
+					projectName: sectionId && showsProjectName ? entryInProject.projectName : null,
 					promptCacheWarmthEstimate: entryInProject.promptCacheWarmthEstimate,
 					nowMs,
 					inListExpansionState,
@@ -453,7 +462,9 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 							: keepEntryExpandedInListAsFullTaskCard(entryKey, rowHoverExpansionOfHostingScrollContainer),
 					onActivateRow:
 						onRevealFocusedTaskScrollAnchor ??
-						(() => activateRow(entryInProject, sectionId, rowHoverExpansionOfHostingScrollContainer)),
+						(sectionId
+							? () => activateRow(entryInProject, sectionId, rowHoverExpansionOfHostingScrollContainer)
+							: undefined),
 					focusedTaskSourcePositionReturnAction,
 					isPresentedAsHoveredFromFirstFrame,
 				}}
@@ -552,9 +563,76 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 		);
 	};
 
+	const renderOutsideSectionsFocusedTaskRow = (
+		entryInProject: ViewingSystemSectionEntry,
+		rowHoverExpansionOfHostingContainer: CrossProjectTaskSwitcherRowHoverExpansionOfHostingScrollContainer,
+		hoverFloatingViewportContainerRef: RefObject<HTMLElement | null>,
+	): ReactElement => {
+		const { rowExpandedInPlaceByHover, rowWithPendingHoverIntent, buildRowHoverExpansionTriggerProps } =
+			rowHoverExpansionOfHostingContainer;
+		const { workspaceId, entry } = entryInProject;
+		const entryKey = buildCrossProjectTaskSwitcherEntryKey(workspaceId, entry.taskId);
+		const rowIdentity = { entryKey, sectionId: "outside_sections_focused_task" as const };
+		const isKeptExpandedInListAsFullTaskCardByUser = entryKeysKeptExpandedInListAsFullTaskCardByUser.has(entryKey);
+		const isExpandedInPlaceByHover =
+			!isKeptExpandedInListAsFullTaskCardByUser &&
+			isSameCrossProjectTaskSwitcherRow(rowExpandedInPlaceByHover?.rowIdentity ?? null, rowIdentity);
+		const hasPendingHoverIntent =
+			!isKeptExpandedInListAsFullTaskCardByUser &&
+			isSameCrossProjectTaskSwitcherRow(rowWithPendingHoverIntent, rowIdentity);
+		return (
+			<CrossProjectRecentlyActiveTaskSwitcherTaskRow
+				key={`outside_sections_focused_task:${entryKey}`}
+				entryInProject={entryInProject}
+				isOutsideSectionsFocusedTaskCopy
+				isFocused
+				isUnreadHandoff={unreadHandoffEntryKeys.has(entryKey)}
+				nowMs={nowMs}
+				promptCacheWarmthEstimate={entryInProject.promptCacheWarmthEstimate}
+				showsProjectName={false}
+				currentProjectId={host.currentProjectId}
+				inPlaceExpansionState={
+					isKeptExpandedInListAsFullTaskCardByUser
+						? "kept_expanded_in_list"
+						: isExpandedInPlaceByHover
+							? "expanded_in_place_by_hover"
+							: "compact_row"
+				}
+				fullTaskCard={
+					isKeptExpandedInListAsFullTaskCardByUser || isExpandedInPlaceByHover || hasPendingHoverIntent
+						? renderFullTaskCard(
+								entryInProject,
+								undefined,
+								isKeptExpandedInListAsFullTaskCardByUser ? "kept_expanded_in_list" : "collapsed_to_compact_row",
+								isExpandedInPlaceByHover && rowExpandedInPlaceByHover?.isPointerOverRow === true,
+								rowHoverExpansionOfHostingContainer,
+							)
+						: undefined
+				}
+				onKeepExpandedInListAsFullTaskCard={() =>
+					keepEntryExpandedInListAsFullTaskCard(entryKey, rowHoverExpansionOfHostingContainer)
+				}
+				rowHoverExpansionTriggerProps={buildRowHoverExpansionTriggerProps(
+					rowIdentity,
+					isKeptExpandedInListAsFullTaskCardByUser ? "kept_expanded_in_list" : "compact_row",
+				)}
+				hoverExpansionScrollContainerRef={hoverFloatingViewportContainerRef}
+				onOpen={() => {}}
+				onTogglePinnedToTaskPinboard={() => togglePinnedToTaskPinboard(entryInProject)}
+			/>
+		);
+	};
+
+	const isEntryKeptExpandedInList = useCallback(
+		(entryKey: string) => entryKeysKeptExpandedInListAsFullTaskCardByUser.has(entryKey),
+		[entryKeysKeptExpandedInListAsFullTaskCardByUser],
+	);
+
 	return {
 		model,
 		renderCrossProjectTaskSwitcherSectionRow,
+		renderOutsideSectionsFocusedTaskRow,
+		isEntryKeptExpandedInList,
 		reportRenderedRowCountOfSection,
 		pinReasonDialogAndOtherProjectConfirmationDialogs: (
 			<>

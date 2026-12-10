@@ -7,7 +7,7 @@
 // 价目按具体模型 id 记录，不收录 `opus`、`latest` 之类会随上游漂移的别名；未收录的模型照常统计 token，费用标为未定价。
 // 价格改动时更新快照与 asOfDate：费用在读取时计算，新价目对已有用量回溯生效。
 
-export const DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE = "2026-11-28";
+export const DAILY_WORK_PROGRESS_TOKEN_USAGE_PRICE_SNAPSHOT_AS_OF_DATE = "2026-12-10";
 
 /** 一档价格，单位 USD / 百万 token。 */
 interface TokenPriceTier {
@@ -31,7 +31,7 @@ interface ProviderPriceSnapshot {
 	displayName: string;
 	sourceUrl: string;
 	/** 超出这个 prompt 长度时套用 LongPrompt 档。 */
-	longPromptThreshold: "over_100k" | "over_272k";
+	longPromptThreshold: "none" | "over_100k" | "over_272k";
 	modelsById: Record<string, ModelPrice>;
 }
 
@@ -155,8 +155,47 @@ const OPENAI_PRICES: ProviderPriceSnapshot = {
 	},
 };
 
+// 数值取自 https://ai.google.dev/gemini-api/docs/pricing （2026-12-10 读取；Gemini 4 全 1M 上下文统一定价、隐式缓存）。
+// 页面未单独收取缓存写入附加费，short/long cache write 按普通输入价计。
+const GOOGLE_PRICES: ProviderPriceSnapshot = {
+	providerId: "google",
+	displayName: "Google",
+	sourceUrl: "https://ai.google.dev/gemini-api/docs/pricing",
+	longPromptThreshold: "none",
+	modelsById: {
+		"gemini-4-hydrogen": { standard: tier(1.5, 1.5, 1.5, 0.075, 7.5) },
+		"gemini-4-neon": { standard: tier(3, 3, 3, 0.15, 15) },
+		"gemini-4-carbon": { standard: tier(4, 4, 4, 0.2, 20) },
+		"gemini-4-argon": { standard: tier(4, 4, 4, 0.2, 20) },
+	},
+};
+
+// 数值取自 https://platform.kimi.com/docs/pricing/chat （2026-12-10 读取；全上下文统一定价）。
+// 列依次为 Input / 5m write / 1h write / Cache read / Output；高速档（-highspeed）为官方 2x 标价，cache read 仍为 $0.20。
+// 浮动别名 kimi-for-coding / kimi-for-coding-highspeed 刻意不收录，照常计 token 并标为未定价。
+const MOONSHOT_PRICES: ProviderPriceSnapshot = {
+	providerId: "moonshot",
+	displayName: "Moonshot",
+	sourceUrl: "https://platform.kimi.com/docs/pricing/chat",
+	longPromptThreshold: "none",
+	modelsById: {
+		"kimi-k3.1-pro": {
+			standard: tier(2, 2, 4, 0.2, 10),
+			fast: tier(4, 4, 8, 0.2, 20),
+		},
+		"kimi-k3": { standard: tier(3, 3, 6, 0.3, 15) },
+	},
+};
+
+const ANTIGRAVITY_EFFORT_SUFFIX_PATTERN = /-(?:tiered-)?(?:minimal|low|medium|high|xhigh|max)$/u;
+const MOONSHOT_MODEL_ID_ALIASES: Record<string, string> = {
+	"k3.1-pro": "kimi-k3.1-pro",
+	k3: "kimi-k3",
+	"k3-256k": "kimi-k3",
+};
+
 const PRICE_SNAPSHOTS: ReadonlyMap<string, ProviderPriceSnapshot> = new Map(
-	[ANTHROPIC_PRICES, OPENAI_PRICES].map((snapshot) => [snapshot.providerId, snapshot]),
+	[ANTHROPIC_PRICES, OPENAI_PRICES, GOOGLE_PRICES, MOONSHOT_PRICES].map((snapshot) => [snapshot.providerId, snapshot]),
 );
 
 export function readDailyWorkProgressTokenUsagePriceSources(): Array<{
@@ -172,6 +211,15 @@ export function readDailyWorkProgressTokenUsagePriceSources(): Array<{
 }
 
 export function readDailyWorkProgressTokenUsageProviderDisplayName(providerId: string): string {
+	if (providerId === "antigravity") return GOOGLE_PRICES.displayName;
+	if (providerId === "kimi-code") return MOONSHOT_PRICES.displayName;
+	if (providerId === "kimi-custom") return "Kimi 自定义";
+	if (providerId.startsWith("kimi-custom:")) return providerId.slice("kimi-custom:".length);
+	if (providerId === "omp") return "oh-my-pi";
+	if (providerId.startsWith("omp:")) {
+		const innerProviderId = providerId.slice(4);
+		return PRICE_SNAPSHOTS.get(innerProviderId)?.displayName ?? innerProviderId;
+	}
 	return PRICE_SNAPSHOTS.get(providerId)?.displayName ?? providerId;
 }
 
@@ -193,23 +241,43 @@ export interface DailyWorkProgressTokenUsagePricedQuantity {
 export function estimateDailyWorkProgressTokenUsageCostUsd(
 	quantity: DailyWorkProgressTokenUsagePricedQuantity,
 ): number | null {
-	const snapshot = PRICE_SNAPSHOTS.get(quantity.providerId);
-	if (!snapshot) return null;
+	let effectiveProviderId = quantity.providerId;
 	let modelId = quantity.modelId;
 	let fast = quantity.speed === "fast";
+	if (effectiveProviderId === "antigravity") {
+		modelId = modelId.replace(ANTIGRAVITY_EFFORT_SUFFIX_PATTERN, "");
+		if (modelId.startsWith("gemini-")) effectiveProviderId = "google";
+		else if (modelId.startsWith("claude-")) effectiveProviderId = "anthropic";
+		else return null;
+	} else if (effectiveProviderId === "kimi-code") {
+		effectiveProviderId = "moonshot";
+	} else if (effectiveProviderId.startsWith("omp:")) {
+		effectiveProviderId = effectiveProviderId.slice(4);
+	}
+	const snapshot = PRICE_SNAPSHOTS.get(effectiveProviderId);
+	if (!snapshot) return null;
 	if (modelId.endsWith("-fast")) {
 		modelId = modelId.slice(0, -5);
 		fast = true;
+	} else if (effectiveProviderId === "moonshot" && modelId.endsWith("-highspeed")) {
+		const baseModel = modelId.slice(0, -"-highspeed".length);
+		if (baseModel && !baseModel.startsWith("kimi-for-coding")) {
+			modelId = baseModel;
+			fast = true;
+		}
 	}
 	// 价目只收录标准档与快速档；ultrafast、flex 等其他档位标为未定价，不按标准档低估。
 	if (!fast && quantity.speed !== "standard") return null;
+	if (effectiveProviderId === "moonshot") modelId = MOONSHOT_MODEL_ID_ALIASES[modelId] ?? modelId;
 	// 带日期后缀的快照 id（如 claude-haiku-4-5-20251001）与同一型号同价。
 	const price = snapshot.modelsById[modelId] ?? snapshot.modelsById[modelId.replace(/-\d{8}$/u, "")];
 	if (!price) return null;
 	const longPrompt =
 		snapshot.longPromptThreshold === "over_100k"
 			? quantity.promptSizeClass !== "up_to_100k"
-			: quantity.promptSizeClass === "over_272k";
+			: snapshot.longPromptThreshold === "over_272k"
+				? quantity.promptSizeClass === "over_272k"
+				: false;
 	// 有长 prompt 分档的型号，快速档也必须有对应分档，否则宁可标为未定价。
 	const selected = fast
 		? longPrompt && price.standardLongPrompt

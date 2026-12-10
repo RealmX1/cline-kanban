@@ -4,6 +4,7 @@ import type {
 	RuntimeBoardColumnId,
 	RuntimeBoardData,
 	RuntimeCrossProjectTaskSwitcherEntry,
+	RuntimeInitiative,
 	RuntimeOwnedBackgroundWorkWaitingStatus,
 	RuntimeTaskSessionSummary,
 	TaskCommandExecutionRecord,
@@ -37,7 +38,9 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 	columnId: RuntimeBoardColumnId,
 	sessionFacts: TaskSessionFactsForCrossProjectTaskViews | undefined,
 	lastOpenedByUserAt: number | null,
+	initiativesById: ReadonlyMap<string, RuntimeInitiative> | undefined,
 ): RuntimeCrossProjectTaskSwitcherEntry {
+	const initiative = card.taskInitiativeId ? initiativesById?.get(card.taskInitiativeId) : undefined;
 	return {
 		...buildTaskActivityDetailFromBoardCardAndTaskSessionFacts(card, sessionFacts),
 		columnId,
@@ -49,6 +52,15 @@ function buildCrossProjectTaskSwitcherEntryFromBoardCard(
 		lastOpenedByUserAt,
 		pinnedToTaskPinboardAt: card.pinnedToTaskPinboardAt ?? null,
 		taskPinboardPinReason: card.taskPinboardPinReason ?? null,
+		taskPinboardPinRevisitWithinMs: card.taskPinboardPinRevisitWithinMs ?? null,
+		taskInitiative: card.taskInitiativeId
+			? {
+					initiativeId: card.taskInitiativeId,
+					availability: initiative ? "available" : "unavailable",
+					title: initiative?.title ?? null,
+					isArchived: initiative ? initiative.archivedAt !== null : null,
+				}
+			: null,
 		lastMainAgentConversationModelRequestDispatchObservation:
 			sessionFacts?.lastMainAgentConversationModelRequestDispatchObservation ?? null,
 		agentProcessStartedAt: sessionFacts?.agentProcessStartedAt ?? null,
@@ -111,6 +123,7 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 	board: RuntimeBoardData;
 	sessionFactsByTaskId: ReadonlyMap<string, TaskSessionFactsForCrossProjectTaskViews>;
 	lastOpenedByUserAtByTaskId: ReadonlyMap<string, number>;
+	initiativesById?: ReadonlyMap<string, RuntimeInitiative>;
 	nowMs: number;
 	// null 表示不按时间截取（统一视图选「全部」时按需查询、或浏览器侧投影远端成员整板后再由客户端取景）。
 	activityHorizonMs: number | null;
@@ -149,6 +162,7 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoard(input: {
 				column.id,
 				mainSessionFacts,
 				input.lastOpenedByUserAtByTaskId.get(card.id) ?? null,
+				input.initiativesById,
 			);
 			const sessionActivityFacts = sessionActivityFactsByOwningCardId.get(card.id) ?? [];
 			const startupProgress = input.taskEditorCreationAgentStartupProgressByTaskId?.get(card.id);
@@ -227,9 +241,11 @@ export function collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummari
 		includesCardsMovedOutToPeerInstance: true,
 	});
 	for (const entry of entries) {
-		const ownedBackgroundWorkWaitingStatus = sameIncarnationDirectoryEntryByTaskId.get(
-			entry.taskId,
-		)?.ownedBackgroundWorkWaitingStatus;
+		const directoryEntry = sameIncarnationDirectoryEntryByTaskId.get(entry.taskId);
+		if (entry.taskInitiative && entry.taskInitiative.initiativeId === directoryEntry?.taskInitiative?.initiativeId) {
+			entry.taskInitiative = directoryEntry.taskInitiative;
+		}
+		const ownedBackgroundWorkWaitingStatus = directoryEntry?.ownedBackgroundWorkWaitingStatus;
 		// 服务端同口径：Done 卡不算在等待所属后台工作；整板里更新的会话摘要已不是「agent 持有回合且 park 着」时
 		// （已恢复运行、或已交还回合），目录里的旧等待状态不再成立。条目里没有能区分「哪一轮 park」的字段（停止
 		// 边沿 agentResponseGenerationStopped 已退役、写摘要时删除），目录刷新之前又换了一轮 park 的，最多沿用

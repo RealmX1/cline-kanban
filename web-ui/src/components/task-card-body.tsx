@@ -86,6 +86,7 @@ import { summarizeQueuedTaskPromptDeliveryCountIndicator } from "@/runtime/queue
 import type {
 	PermanentlyDeletedTaskCardEntry,
 	RuntimeAgentId,
+	RuntimeInitiative,
 	RuntimeTaskConversationSessionActivityObservation,
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
@@ -166,6 +167,8 @@ export interface TaskCardBusinessProps {
 	// Task Pinboard（置顶板）：请求置顶（由上层弹原因对话框，确认后才真正写盘）与直接取消置顶。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
+	initiatives?: readonly RuntimeInitiative[];
+	onSetTaskInitiative?: (taskId: string, initiativeId: string | null) => void;
 	onSetTaskShelvingState?: (taskId: string, isShelved: boolean) => void;
 	isMoveToTrashLoading?: boolean;
 	isMoveToValidationLoading?: boolean;
@@ -221,6 +224,8 @@ export interface TaskCardBodyCrossProjectTaskSwitcherRowElements {
 	 * 光标下，卡体要等指针再动一下才收到 mouseenter——否则精简行上刚看到的展开开关会在换成卡片的那一刻消失。
 	 */
 	isPresentedAsHoveredFromFirstFrame: boolean;
+	/** 分组外「当前聚焦任务」展开副本：单击卡体无导航动作，不展示手型指针、假标题按钮或 Backlog 批量勾选框。 */
+	isPassiveRowWithoutActivation?: boolean;
 }
 
 /**
@@ -294,6 +299,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 		onCancelAutomaticAction,
 		onRequestPinToTaskPinboard,
 		onUnpinFromTaskPinboard,
+		initiatives,
+		onSetTaskInitiative,
 		onSetTaskShelvingState,
 		isMoveToTrashLoading = false,
 		isMoveToValidationLoading = false,
@@ -355,9 +362,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 	// All projects 切换面板的行副本：单击必须与点精简行同一结果（见 TaskCardBodyRenderRole），Done 卡也能点开。
 	const usesInFlowActionToolbar = isMobileDetailHeaderCopy || isRelatedTaskPreviewCopy;
 	const isCrossProjectTaskSwitcherRowCopy = renderRole === "expanded_card_copy_in_cross_project_task_switcher_row";
+	const crossProjectTaskSwitcherRowElements = isCrossProjectTaskSwitcherRowCopy
+		? crossProjectTaskSwitcherRowElementsMergedIntoCardCopy
+		: null;
+	const isPassiveRowWithoutActivation = crossProjectTaskSwitcherRowElements?.isPassiveRowWithoutActivation === true;
 	// 多选发起：统一任务视图里展开成整卡的 Backlog 行与它的精简行共用同一选择，键 = (workspaceId, taskId)。
 	const backlogBatchStartSelectionKey =
-		isCrossProjectTaskSwitcherRowCopy && taskWorkspaceId
+		isCrossProjectTaskSwitcherRowCopy && !isPassiveRowWithoutActivation && taskWorkspaceId
 			? buildCrossProjectTaskSwitcherEntryKey(taskWorkspaceId, card.id)
 			: null;
 	const backlogBatchStartSelectionStateOfCard = useBacklogTaskCardBatchStartSelectionStateOfCard(
@@ -368,9 +379,6 @@ export const TaskCardBody = memo(function TaskCardBody(
 		backlogBatchStartSelectionKey !== null &&
 		columnId === "backlog" &&
 		backlogBatchStartSelectionStateOfCard.isSelectable;
-	const crossProjectTaskSwitcherRowElements = isCrossProjectTaskSwitcherRowCopy
-		? crossProjectTaskSwitcherRowElementsMergedIntoCardCopy
-		: null;
 	const isCardInteractive = !isPassiveFocusedTaskCardCopy;
 	// 切换面板的行副本：「点卡体 = 打开任务」只挂在卡壳的 onClick 上，键盘够不到（精简行有主按钮，展开后没有）。
 	// 标题兼作打开任务的键盘入口（Enter / Space，与点卡体同一个 onClick）；标题里没有别的可交互元素，不形成交互元素
@@ -596,6 +604,13 @@ export const TaskCardBody = memo(function TaskCardBody(
 			activate: () => onRequestPinToTaskPinboard(card.id),
 		};
 	}, [card.id, isPinnedToTaskPinboard, onRequestPinToTaskPinboard, onUnpinFromTaskPinboard]);
+	const availableInitiatives = (initiatives ?? []).filter(
+		(initiative) => initiative.archivedAt === null || initiative.initiativeId === card.taskInitiativeId,
+	);
+	const currentInitiativeIsMissing = Boolean(
+		card.taskInitiativeId &&
+			!(initiatives ?? []).some((initiative) => initiative.initiativeId === card.taskInitiativeId),
+	);
 	const cancelAutomaticActionLabel =
 		!isTrashCard && card.autoReviewEnabled ? getTaskAutoReviewCancelButtonLabel(card.autoReviewMode) : null;
 	// 始终显示任务的 effective agent，按运行期同一套优先级解析：
@@ -986,8 +1001,11 @@ export const TaskCardBody = memo(function TaskCardBody(
 						}
 			}
 			style={{
-				// 展开行 / PDV 面板条目等单击进详情 → pointer；左栏当前任务只读镜像与手机详情头什么都不做 → default。
-				cursor: isPassiveFocusedTaskCardCopy || isMobileDetailHeaderCopy ? "default" : "pointer",
+				// 展开行 / PDV 面板条目等单击进详情 → pointer；左栏当前任务只读镜像、分组外被动副本与手机详情头什么都不做 → default。
+				cursor:
+					isPassiveFocusedTaskCardCopy || isMobileDetailHeaderCopy || isPassiveRowWithoutActivation
+						? "default"
+						: "pointer",
 			}}
 			onPointerEnter={(event) => {
 				if (event.pointerType !== "mouse" || !event.currentTarget.contains(event.target as Node)) return;
@@ -1016,7 +1034,8 @@ export const TaskCardBody = memo(function TaskCardBody(
 										: "bg-surface-2/35 ring-1 ring-inset ring-border-bright/65",
 
 								historicalSnapshot && "pr-14 sm:pr-10",
-								isCardInteractive && "cursor-pointer hover:bg-surface-3",
+								isCardInteractive &&
+									(isPassiveRowWithoutActivation ? "hover:bg-surface-3" : "cursor-pointer hover:bg-surface-3"),
 								isHoverPresentationShown && isCardInteractive && "bg-surface-3",
 							)
 						: cn(
@@ -1208,6 +1227,29 @@ export const TaskCardBody = memo(function TaskCardBody(
 								}}
 							/>
 						</Tooltip>
+					) : null}
+					{onSetTaskInitiative && (availableInitiatives.length > 0 || currentInitiativeIsMissing) ? (
+						<select
+							aria-label="Task initiative"
+							title="Assign task to initiative"
+							value={card.taskInitiativeId ?? ""}
+							onPointerDown={stopEvent}
+							onMouseDown={stopEvent}
+							onClick={stopEvent}
+							onChange={(event) => onSetTaskInitiative(card.id, event.currentTarget.value || null)}
+							className="h-7 max-w-24 cursor-pointer truncate rounded-md border-none bg-transparent text-[11px] text-text-secondary hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-accent"
+						>
+							<option value="">No initiative</option>
+							{currentInitiativeIsMissing ? (
+								<option value={card.taskInitiativeId}>Unavailable initiative (current)</option>
+							) : null}
+							{availableInitiatives.map((initiative) => (
+								<option key={initiative.initiativeId} value={initiative.initiativeId}>
+									{initiative.title}
+									{initiative.archivedAt !== null ? " · Archived" : ""}
+								</option>
+							))}
+						</select>
 					) : null}
 					{taskPinboardToggle ? (
 						<Tooltip side="bottom" content={taskPinboardToggle.tooltip}>

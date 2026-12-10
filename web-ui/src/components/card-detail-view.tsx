@@ -112,6 +112,7 @@ import type {
 	RuntimeAgentSessionTransport,
 	RuntimeConfigResponse,
 	RuntimeExploratoryFindingEntry,
+	RuntimeInitiative,
 	RuntimeProjectSummary,
 	RuntimeTaskChatMessage,
 	RuntimeTaskSessionMode,
@@ -771,6 +772,8 @@ export function CardDetailView({
 	onCancelAutomaticTaskAction,
 	onRequestPinToTaskPinboard,
 	onUnpinFromTaskPinboard,
+	initiatives,
+	onSetTaskInitiative,
 	onSetTaskShelvingState,
 	agentCommitTaskLoadingById,
 	agentOpenPrTaskLoadingById,
@@ -861,6 +864,8 @@ export function CardDetailView({
 	// Task Pinboard：Focus View 主卡上的置顶 / 取消置顶与搁置。
 	onRequestPinToTaskPinboard?: (taskId: string) => void;
 	onUnpinFromTaskPinboard?: (taskId: string) => void;
+	initiatives?: readonly RuntimeInitiative[];
+	onSetTaskInitiative?: (taskId: string, initiativeId: string | null) => void;
 	onSetTaskShelvingState?: (taskId: string, isShelved: boolean) => void;
 	agentCommitTaskLoadingById?: Record<string, boolean>;
 	agentOpenPrTaskLoadingById?: Record<string, boolean>;
@@ -2167,6 +2172,7 @@ export function CardDetailView({
 				side="left"
 				label="任务列表"
 				isHidden={false}
+				compact
 				onToggle={onToggleFocusViewTaskListSidebar}
 			/>
 		) : undefined;
@@ -2286,6 +2292,11 @@ export function CardDetailView({
 										onUnpinFromTaskPinboard: isPeerInstanceWriteDisabled
 											? undefined
 											: onUnpinFromTaskPinboard,
+										initiatives,
+										onSetTaskInitiative:
+											owningPeerKanbanInstance !== null || isPeerInstanceWriteDisabled
+												? undefined
+												: onSetTaskInitiative,
 										onSetTaskShelvingState: isPeerInstanceWriteDisabled ? undefined : onSetTaskShelvingState,
 										resolveTaskWorkspaceAbsoluteDirectoryPath,
 										moveToTrashLoadingById: moveToTrashLoadingById ?? {

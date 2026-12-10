@@ -10,6 +10,7 @@ import type {
 	RuntimeBoardCard,
 	RuntimeBoardData,
 	RuntimeCrossProjectTaskSwitcherEntry,
+	RuntimeInitiative,
 	RuntimeInProgressTaskDetail,
 	RuntimeProjectAvailability,
 	RuntimeProjectSummary,
@@ -42,6 +43,7 @@ import {
 	type PersistedAgentSessionReclamationDeadlineRecord,
 	readAgentSessionReclamationDeadlineRecords,
 } from "../state/agent-session-reclamation-deadline-store";
+import { initiativeStore } from "../state/initiative-store";
 import { createParsedPersistedJsonFileReadCache } from "../state/parsed-persisted-json-file-read-cache";
 import { projectVisualIdentityStore } from "../state/project-visual-identity-store";
 import { resolveRegisteredWorkspaceInvocationContext } from "../state/registered-workspace-invocation-context";
@@ -288,14 +290,17 @@ export interface WorkspaceRegistry {
 	buildProjectsPayload: (preferredCurrentProjectId: string | null) => Promise<{
 		currentProjectId: string | null;
 		projects: RuntimeProjectSummary[];
+		initiatives?: RuntimeInitiative[];
 	}>;
 	buildProjectsPayloadWithTtlCachedRuntimeProjectAvailability: (preferredCurrentProjectId: string | null) => Promise<{
 		currentProjectId: string | null;
 		projects: RuntimeProjectSummary[];
+		initiatives?: RuntimeInitiative[];
 	}>;
 	buildProjectsPayloadUsingCachedRuntimeProjectAvailability: (preferredCurrentProjectId: string | null) => Promise<{
 		currentProjectId: string | null;
 		projects: RuntimeProjectSummary[];
+		initiatives?: RuntimeInitiative[];
 	}>;
 	resolveWorkspaceForStream: (requestedWorkspaceId: string | null) => Promise<ResolvedWorkspaceStreamTarget>;
 	// 统一任务视图的 30 天 / 全部时间窗：按给定时间窗（null 为全部）现算本机项目的条目，不进广播。
@@ -605,6 +610,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		requireCompleteRead = false,
 	): Promise<{
 		board: RuntimeBoardData;
+		initiativesById: ReadonlyMap<string, RuntimeInitiative>;
 		terminalManagerSessionsByTaskId: RuntimeWorkspaceStateResponse["sessions"] | null;
 		sessionFactsByTaskId: Map<string, TaskSessionFactsForCrossProjectTaskViews>;
 		lastOpenedByUserAtByTaskId: ReadonlyMap<string, number>;
@@ -658,6 +664,10 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 			: [];
 		return {
 			board,
+			initiativesById: new Map(
+				// registry 不可读只损失标题解析；卡片自己的 initiativeId 仍在，投影为 unavailable，不能连累全部任务条目。
+				(await initiativeStore.list().catch(() => [])).map((initiative) => [initiative.initiativeId, initiative]),
+			),
 			executionsById: new Map(executions.map((record) => [record.executionId, record])),
 			terminalManagerSessionsByTaskId,
 			sessionFactsByTaskId,
@@ -683,6 +693,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		try {
 			const {
 				board,
+				initiativesById,
 				terminalManagerSessionsByTaskId,
 				sessionFactsByTaskId,
 				lastOpenedByUserAtByTaskId,
@@ -704,6 +715,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 				),
 				crossProjectTaskSwitcherEntries: collectCrossProjectTaskSwitcherEntriesFromBoard({
 					board,
+					initiativesById,
 					sessionFactsByTaskId,
 					lastOpenedByUserAtByTaskId,
 					taskEditorCreationAgentStartupProgressByTaskId,
@@ -742,6 +754,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 				try {
 					const {
 						board,
+						initiativesById,
 						sessionFactsByTaskId,
 						lastOpenedByUserAtByTaskId,
 						taskEditorCreationAgentStartupProgressByTaskId,
@@ -751,6 +764,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 						workspaceId: project.workspaceId,
 						crossProjectTaskSwitcherEntries: collectCrossProjectTaskSwitcherEntriesFromBoard({
 							board,
+							initiativesById,
 							sessionFactsByTaskId,
 							lastOpenedByUserAtByTaskId,
 							taskEditorCreationAgentStartupProgressByTaskId,
@@ -906,6 +920,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 		return {
 			currentProjectId: resolvedCurrentProjectId,
 			projects: projectSummaries,
+			initiatives: await initiativeStore.list().catch(() => undefined),
 		};
 	};
 

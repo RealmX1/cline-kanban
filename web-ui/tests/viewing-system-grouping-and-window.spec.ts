@@ -38,7 +38,11 @@ interface ExtendedActivityHorizonRequest {
 
 async function openViewingSystem(
 	page: Page,
-	{ scope, grouping }: { scope: "all" | "single"; grouping: "action_grouping" | "task_stage_grouping" },
+	{
+		scope,
+		grouping,
+		initiative = false,
+	}: { scope: "all" | "single"; grouping: "action_grouping" | "task_stage_grouping"; initiative?: boolean },
 ) {
 	const pageErrors: string[] = [];
 	const extendedActivityHorizonRequests: ExtendedActivityHorizonRequest[] = [];
@@ -52,6 +56,9 @@ async function openViewingSystem(
 			route,
 			request.isBatch,
 			request.calls.map(({ procedure, input }) => {
+				if (procedure === "projects.listInitiatives") {
+					return { result: { data: { initiatives: [] } } };
+				}
 				if (procedure !== "projects.listCrossProjectTaskSwitcherEntriesWithinExtendedActivityHorizon") {
 					return { result: { data: { tasks: [] } } };
 				}
@@ -88,7 +95,9 @@ async function openViewingSystem(
 			body: "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body></body></html>",
 		}),
 	);
-	await page.goto(`/isolated-viewing-system-grouping-and-window?scope=${scope}&grouping=${grouping}`);
+	await page.goto(
+		`/isolated-viewing-system-grouping-and-window?scope=${scope}&grouping=${grouping}&initiative=${initiative ? "1" : "0"}`,
+	);
 	await page.addScriptTag({
 		type: "module",
 		content:
@@ -232,5 +241,26 @@ test("项目筛选作用于全部分区与两种分组，不允许隐藏最后�
 
 	await page.getByRole("button", { name: "切换项目范围", exact: true }).click();
 	await expect(projectDeviceFilter(page)).toHaveCount(0);
+	expect(pageErrors).toEqual([]);
+});
+
+test("Initiative 分组保留到期任务并在窄屏显示组头与 revisit 状态", async ({ page }) => {
+	const { pageErrors } = await openViewingSystem(page, {
+		scope: "all",
+		grouping: "action_grouping",
+		initiative: true,
+	});
+	const group = page.locator(
+		'[data-viewing-system-initiative-row-group="initiative:11111111-1111-4111-8111-111111111111"]',
+	);
+	await expect(group).toBeVisible();
+	await expect(group).toContainText("Attention initiative");
+	await expect(group).toContainText("需 revisit 1");
+	await expect.poll(() => rowTaskIds(page, "pinned")).toEqual(["a-pinned-old", "a-pinned"]);
+	await expect(group).toContainText("需 revisit ·");
+	await page.setViewportSize({ width: 390, height: 844 });
+	await expect(group).toBeVisible();
+	await expect.poll(() => rowTaskIds(page, "pinned")).toEqual(["a-pinned-old", "a-pinned"]);
+	await page.screenshot({ path: test.info().outputPath("mobile-initiative-revisit.png") });
 	expect(pageErrors).toEqual([]);
 });

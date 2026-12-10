@@ -56,8 +56,8 @@ function ViewingSystemHomePageHeader({
 		0,
 	);
 	return (
-		<header className="flex shrink-0 flex-wrap items-center gap-2 px-3 py-2">
-			<div className="flex min-w-0 flex-wrap items-center gap-2">
+		<header className="flex shrink-0 flex-wrap items-center gap-1.5 px-2 py-1">
+			<div className="flex min-w-0 flex-wrap items-center gap-1.5">
 				{leadingHeaderAccessory}
 				<span
 					className="truncate text-xs text-text-tertiary"
@@ -67,19 +67,19 @@ function ViewingSystemHomePageHeader({
 				</span>
 				<ViewingSystemProjectDeviceFilter model={model} />
 			</div>
-			<div className="ml-auto flex shrink-0 items-center gap-1.5">
+			<div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1">
 				<ViewingSystemViewControls model={model} />
 				{/* 建卡：对话框带目标项目字段（Task Creation Target Project），默认上下文项目，不切项目。 */}
 				{host.onRequestCreateTaskInBoardScope ? (
 					<Button
-						icon={<Plus size={14} className="shrink-0" />}
-						aria-label="Create task"
-						size="sm"
+						icon={<Plus size={12} className="shrink-0" />}
+						aria-label="新任务"
+						size="compact"
 						className="shrink-0 whitespace-nowrap"
 						onClick={host.onRequestCreateTaskInBoardScope}
 					>
-						<span className="inline-flex items-center gap-1.5">
-							<span>Create task</span>
+						<span className="inline-flex items-center gap-1">
+							<span>新任务</span>
 							<span aria-hidden className="text-text-secondary">
 								(c)
 							</span>
@@ -155,7 +155,7 @@ export function ViewingSystemHomePage({
 	if (isMobile) {
 		return (
 			<div
-				className="flex flex-1 min-h-0 min-w-0 flex-col bg-surface-0 [&_[data-focus-view-group-header]]:text-sm"
+				className="flex flex-1 min-h-0 min-w-0 flex-col bg-surface-0 [&_[data-focus-view-group-header]]:text-xs"
 				data-testid="board-scope-all-projects-home-page-stacked-panel-on-mobile"
 			>
 				<ViewingSystemPanel

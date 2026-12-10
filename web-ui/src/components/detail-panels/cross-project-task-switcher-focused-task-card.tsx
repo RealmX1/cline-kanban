@@ -1,59 +1,53 @@
-import type { CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
-import { TaskCardBody } from "@/components/task-card-body";
-import { TaskCardBodyVisualDensityProvider } from "@/components/task-card-body-visual-density-context";
-import { buildTaskCardBusinessProps } from "@/components/task-card-business-props";
+import type { ReactNode } from "react";
+import { FOCUS_VIEW_TASK_GROUP_HEADER_HEIGHT_PX } from "@/components/task-group-header-geometry";
+import { cn } from "@/components/ui/cn";
 import { ColumnIndicator } from "@/components/ui/column-indicator";
 import { resolveBoardColumnTitle } from "@/data/board-data";
-import type { RuntimeAgentId } from "@/runtime/types";
 import type { CardSelection } from "@/types";
 
-/** 分组外保底卡使用实时完整卡体；组内 Sticky 复用列表行。 */
+/** 分组外聚焦任务保底壳体：与列表行 / 组内 Sticky 统一走默认缩略行，支持悬浮展开与手动展开收起。 */
 export function CrossProjectTaskSwitcherFocusedTaskCard({
 	selection,
 	projectName,
-	currentProjectTaskCards,
-	defaultAgentId,
+	focusedTaskRow,
+	isKeptExpandedInList = false,
 }: {
 	selection: CardSelection | null;
 	projectName: string;
-	currentProjectTaskCards: CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion | null;
-	defaultAgentId: RuntimeAgentId | null;
+	focusedTaskRow: ReactNode | null;
+	isKeptExpandedInList?: boolean;
 }) {
 	return (
 		<section
-			className="flex min-w-0 shrink-0 flex-col rounded-lg border border-border bg-surface-1"
+			className={cn(
+				"flex min-w-0 flex-col rounded-sm border border-border bg-surface-1",
+				isKeptExpandedInList ? "min-h-0 max-h-full" : "shrink-0",
+			)}
 			aria-label="当前聚焦任务"
 		>
-			<div className="flex min-h-9 items-center gap-2 px-2 text-xs text-text-secondary">
+			<div
+				style={{ height: FOCUS_VIEW_TASK_GROUP_HEADER_HEIGHT_PX }}
+				className="flex shrink-0 items-center gap-1.5 border-b border-border/70 bg-surface-2/40 px-1.5 text-[11px] text-text-secondary"
+			>
 				<span className="shrink-0 font-semibold text-text-primary">当前聚焦任务</span>
 				<span className="min-w-0 truncate" title={projectName}>
 					{projectName}
 				</span>
 				{selection ? (
 					<span className="ml-auto inline-flex shrink-0 items-center gap-1">
-						<ColumnIndicator columnId={selection.column.id} size={12} />
+						<ColumnIndicator columnId={selection.column.id} size={11} />
 						{resolveBoardColumnTitle(selection.column.id)}
 					</span>
 				) : null}
 			</div>
-			<div className="min-w-0 px-0.5 pb-1.5">
-				{selection && currentProjectTaskCards ? (
-					<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
-						<TaskCardBody
-							{...buildTaskCardBusinessProps({
-								card: selection.card,
-								columnId: selection.column.id,
-								taskSessions: currentProjectTaskCards.currentProjectTaskSessions,
-								handlers: currentProjectTaskCards.currentProjectTaskCardActionHandlers,
-								selected: true,
-								workspacePath: currentProjectTaskCards.currentProjectWorkspacePath,
-								defaultAgentId,
-							})}
-							renderRole="focused_task_card_copy_in_cross_project_task_switcher"
-						/>
-					</TaskCardBodyVisualDensityProvider>
-				) : (
-					<div role="status" className="px-2 py-2 text-xs text-text-secondary">
+			<div
+				className={cn(
+					"min-w-0 px-0.5 py-0.5",
+					isKeptExpandedInList && "min-h-0 overflow-y-auto overscroll-contain",
+				)}
+			>
+				{focusedTaskRow ?? (
+					<div role="status" className="px-2 py-1.5 text-xs text-text-secondary">
 						正在加载目标任务…
 					</div>
 				)}

@@ -55,6 +55,7 @@ interface HostedNonModalFloatingFormWindow extends NonModalFloatingFormOpenReque
 	revealSequence: number;
 	collapseSequence: number;
 	initialCascadeOffsetPx: number;
+	revealedTaskOwnership?: NonModalFloatingFormOwnershipSnapshot;
 }
 
 export interface NonModalFloatingFormWindowHost {
@@ -97,7 +98,8 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 	const reportWindowRevealed = useCallback((instanceId: symbol) => {
 		const entry = windowsRef.current.find((candidate) => candidate.instanceId === instanceId);
 		if (entry?.formKind === "task-editor" && entry.ownership.taskId)
-			for (const listener of taskEditorRevealListeners.current) listener(entry.ownership);
+			for (const listener of taskEditorRevealListeners.current)
+				listener(entry.revealedTaskOwnership ?? entry.ownership);
 	}, []);
 	const collapseTaskEditorWindowsExcept = useCallback((identity?: NonModalFloatingFormOwnershipSnapshot) => {
 		windowsRef.current = windowsRef.current.map((entry) => {
@@ -117,7 +119,22 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 		if (!match) return false;
 		windowsRef.current = windowsRef.current.map((entry) => {
 			if (entry.formKind !== "task-editor" || !entry.ownership.taskId) return entry;
-			if (entry.instanceId === match.instanceId) return { ...entry, revealSequence: entry.revealSequence + 1 };
+			if (entry.instanceId === match.instanceId) {
+				return {
+					...entry,
+					revealSequence: entry.revealSequence + 1,
+					revealedTaskOwnership: {
+						...match.ownership,
+						workspaceId: identity.workspaceId,
+						taskIncarnationCreatedAtEpochMs: identity.taskIncarnationCreatedAtEpochMs,
+						workspaceIdsUsedByTaskIncarnation: identity.workspaceIdsUsedByTaskIncarnation,
+					},
+					ownership: {
+						...entry.ownership,
+						workspaceIdsUsedByTaskIncarnation: identity.workspaceIdsUsedByTaskIncarnation,
+					},
+				};
+			}
 			return { ...entry, collapseSequence: entry.collapseSequence + 1 };
 		});
 		setWindows(windowsRef.current);
@@ -155,6 +172,7 @@ export function NonModalFloatingFormWindowHostProvider({ children }: { children:
 					? {
 							...entry,
 							revealSequence: entry.revealSequence + 1,
+							revealedTaskOwnership: undefined,
 							onClosed: request.onClosed,
 							revealDetail: request.revealDetail,
 						}

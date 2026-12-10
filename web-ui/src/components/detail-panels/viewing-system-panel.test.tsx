@@ -864,23 +864,199 @@ describe("ViewingSystemPanel", () => {
 		expect(container.querySelector("[data-cross-project-focused-task-outside-sections]")).toBeNull();
 	});
 
-	it("搜索命中的未置顶 Done 即使完全不在广播里，也从完整 board 展示焦点卡，且不伪造分组成员", () => {
+	it("搜索命中的未置顶 Done 即使完全不在广播里，也默认以缩略行展示并在 hover / 手动展开后保留完整卡体动作", async () => {
+		vi.useFakeTimers();
 		const host = makeHost({ focusedTaskInProject: { workspaceId: "project-a", taskId: "outside" } });
 		const taskCards = renderFocusedTask("outside", "trash", host);
-		const fallback = container.querySelector("[data-cross-project-focused-task-outside-sections]");
-		expect(fallback?.textContent).toContain("完整焦点卡 outside");
-		expect(fallback?.textContent).toContain("已结案");
-		expect(fallback?.querySelector("[data-task-id]")).toBeNull();
+		const fallback = container.querySelector<HTMLElement>("[data-cross-project-focused-task-outside-sections]")!;
+		expect(fallback.textContent).toContain("完整焦点卡 outside");
+		expect(fallback.textContent).toContain("已结案");
+		expect(fallback.querySelector("[data-task-id]")).toBeNull();
+		expect(fallback.querySelector("[data-cross-project-task-switcher-task-id]")).toBeNull();
+		expect(fallback.querySelector('[data-testid="cross-project-task-switcher-full-task-card"]')).toBeNull();
+		const fallbackRow = fallback.querySelector<HTMLElement>(
+			"[data-cross-project-task-switcher-row-in-place-expansion-state]",
+		)!;
+		expect(fallbackRow.dataset.crossProjectTaskSwitcherRowInPlaceExpansionState).toBe("compact_row");
 		expect(
 			container.querySelectorAll('[data-cross-project-focused-task-scroll-anchor="project-a:outside"]'),
 		).toHaveLength(1);
 		expect(rowTaskIds(section("remaining"))).not.toContain("outside");
+
+		await hoverRowUntilExpandedInPlace(fallbackRow);
+		expect(fallbackRow.dataset.crossProjectTaskSwitcherRowInPlaceExpansionState).toBe("expanded_in_place_by_hover");
+		expect(fallback.querySelector('[data-testid="cross-project-task-switcher-full-task-card"]')).not.toBeNull();
 		const restore = queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
 			fallback,
 			'button[aria-label="重新打开已结案任务"]',
 		);
 		act(() => restore?.click());
 		expect(taskCards.currentProjectTaskCardActionHandlers.onRestoreFromTrashTask).toHaveBeenCalledWith("outside");
+
+		// 手动切换固定展开与收起，并核验外层去掉 shrink-0、主列表保留最小高度及展开卡被动语义。
+		const fullCardShell = fallback.querySelector<HTMLElement>(".kb-board-card-shell")!;
+		expect(fullCardShell.style.cursor).toBe("default");
+		expect(fullCardShell.querySelector("[data-task-card-title]")?.getAttribute("role")).toBeNull();
+		const keepExpandedButton = queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
+			fallback,
+			'button[aria-label="Keep expanded in list"]',
+		);
+		expect(keepExpandedButton).not.toBeNull();
+		act(() => keepExpandedButton?.click());
+		expect(fallbackRow.dataset.crossProjectTaskSwitcherRowInPlaceExpansionState).toBe("kept_expanded_in_list");
+		expect(fallback.classList.contains("shrink-0")).toBe(false);
+		expect(fallback.classList.contains("max-h-[25%]")).toBe(true);
+		const scrollWrapper = container.querySelector<HTMLElement>(
+			"[data-task-card-column-scroll-container]",
+		)?.parentElement;
+		expect(scrollWrapper?.classList.contains("min-h-0")).toBe(true);
+		expect(scrollWrapper?.classList.contains("min-h-24")).toBe(false);
+		const collapseButton = queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
+			fallback,
+			'button[aria-label="Collapse to compact row"]',
+		);
+		expect(collapseButton).not.toBeNull();
+		act(() => collapseButton?.click());
+		expect(fallbackRow.dataset.crossProjectTaskSwitcherRowInPlaceExpansionState).toBe("compact_row");
+		expect(fallback.classList.contains("shrink-0")).toBe(true);
+	});
+
+	it("分组外当前聚焦任务：悬浮展开不向上盖住标题栏、支持缓存倒计时药丸、操作栏转发滚轮、触屏停冒泡点按可收起", async () => {
+		vi.useFakeTimers();
+		const host = makeHost({
+			projects: [makeProject("project-a", []), makeProject("project-b", [makeEntry("other-review")])],
+			focusedTaskInProject: { workspaceId: "project-a", taskId: "warm-outside" },
+		});
+		const currentProjectTaskCards: CurrentProjectTaskCardsForCrossProjectTaskSwitcherRowExpansion = {
+			currentProjectDisplayedBoard: {
+				columns: [
+					{
+						id: "review",
+						title: "Review",
+						cards: [
+							{
+								id: "warm-outside",
+								title: "分组外热缓存任务",
+								prompt: "测试缓存倒计时与浮层向下展开",
+								baseRef: "main",
+								agentId: "claude",
+								startInPlanMode: false,
+								createdAt: NOW_MS - 60 * DAY_MS,
+								updatedAt: NOW_MS - 60 * DAY_MS,
+							},
+						],
+					},
+				],
+			},
+			currentProjectTaskSessions: {
+				"warm-outside": {
+					taskId: "warm-outside",
+					state: "awaiting_review",
+					agentId: "claude",
+					workspacePath: "/repos/project-a",
+					pid: null,
+					startedAt: NOW_MS - 10 * 60_000,
+					updatedAt: NOW_MS - 5 * 60_000,
+					lastOutputAt: NOW_MS - 5 * 60_000,
+					reviewReason: null,
+					exitCode: 0,
+					lastHookAt: null,
+					latestHookActivity: null,
+					turnOwner: "user",
+					liveness: "exited",
+					userTurnKind: "review",
+					lastMainAgentConversationModelRequestDispatchObservation: {
+						observedAtMs: NOW_MS - 5 * 60_000,
+						evidenceKind: "post_tool_use_hook_event",
+					},
+				},
+			},
+			currentProjectTaskCardActionHandlers: {},
+			currentProjectWorkspacePath: "/repos/project-a",
+		};
+		act(() => root.render(<ViewingSystemPanel host={host} currentProjectTaskCards={currentProjectTaskCards} />));
+		const panelRoot = container.querySelector<HTMLElement>("[data-cross-project-focused-task-visibility-panel]")!;
+		const fallback = container.querySelector<HTMLElement>("[data-cross-project-focused-task-outside-sections]")!;
+		const fallbackRow = fallback.querySelector<HTMLElement>(
+			"[data-cross-project-task-switcher-row-in-place-expansion-state]",
+		)!;
+		// RVF-4: 热缓存倒计时药丸正常展示。
+		expect(fallback.textContent).toMatch(/5\dm|4\dm/);
+
+		// RVF-6: 缩略行浮动操作栏可把滚轮事件转发到下方主列表滚动容器。
+		const listScrollContainer = container.querySelector<HTMLElement>("[data-task-card-column-scroll-container]")!;
+		listScrollContainer.style.overflowY = "auto";
+		Object.defineProperties(listScrollContainer, {
+			clientHeight: { configurable: true, value: 200 },
+			scrollHeight: { configurable: true, value: 800 },
+		});
+		listScrollContainer.scrollTop = 0;
+		const pinButton = queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
+			fallbackRow,
+			'button[aria-label="Pin to Pinboard"]',
+		)!;
+		expect(pinButton).not.toBeNull();
+		act(() => {
+			pinButton.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 60 }));
+		});
+		expect(listScrollContainer.scrollTop).toBe(60);
+
+		// RVF-2: 完整卡高于行下剩余空间时，浮层保持 top=0px、不向上盖住「当前聚焦任务」标题与顶部工具栏，改为卡内滚动。
+		Object.defineProperty(panelRoot, "clientHeight", { configurable: true, value: 400 });
+		vi.spyOn(panelRoot, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 400));
+		vi.spyOn(fallbackRow, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 120, 310, 48));
+		await hoverRowUntilExpandedInPlace(fallbackRow);
+		const floatingCard = fallbackRow.querySelector<HTMLElement>(
+			"[data-cross-project-task-switcher-hover-floating-card]",
+		)!;
+		const floatingContent = floatingCard.firstElementChild as HTMLElement;
+		vi.spyOn(floatingContent, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 120, 310, 450));
+		act(() => {
+			window.dispatchEvent(new Event("resize"));
+		});
+		expect(floatingCard.style.top).toBe("0px");
+		expect(floatingCard.style.maxHeight).toBe("280px");
+		expect(floatingCard.classList.contains("overflow-y-auto")).toBe(true);
+
+		// RVF-5 & FR-3: Portal 内连续两次按下不误关浮层；另一张卡按钮 stopPropagation 后捕获兜底仍收起。
+		const expandedToggleInPortal = queryTaskCardElementIncludingPortalledActionToolbars<HTMLButtonElement>(
+			fallbackRow,
+			'button[aria-label="Keep expanded in list"]',
+		)!;
+		expect(expandedToggleInPortal).not.toBeNull();
+		await act(async () => {
+			expandedToggleInPortal.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+			expandedToggleInPortal.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+			vi.advanceTimersByTime(0);
+		});
+		expect(fallbackRow.dataset.crossProjectTaskSwitcherRowInPlaceExpansionState).toBe("expanded_in_place_by_hover");
+
+		const outsideStopPropagationButton = document.createElement("button");
+		outsideStopPropagationButton.addEventListener("pointerdown", (event) => event.stopPropagation());
+		listScrollContainer.appendChild(outsideStopPropagationButton);
+		await act(async () => {
+			outsideStopPropagationButton.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+			vi.advanceTimersByTime(0);
+		});
+		expect(fallbackRow.dataset.crossProjectTaskSwitcherRowInPlaceExpansionState).toBe("compact_row");
+
+		// FR-2: 键盘聚焦分组外缩略行后悬浮展开，焦点交接至展开卡的动作栏开关而不是落空。
+		const compactRowButton = fallbackRow.querySelector<HTMLButtonElement>(
+			"[data-cross-project-task-switcher-compact-row-open-task]",
+		)!;
+		const matchesSpy = vi
+			.spyOn(compactRowButton, "matches")
+			.mockImplementation((selector) =>
+				selector === ":focus-visible" ? true : Element.prototype.matches.call(compactRowButton, selector),
+			);
+		compactRowButton.focus();
+		await hoverRowUntilExpandedInPlace(fallbackRow);
+		matchesSpy.mockRestore();
+		expect(
+			document.activeElement?.getAttribute("data-testid") ===
+				"cross-project-task-switcher-full-task-card-in-list-expansion-toggle-button" ||
+				document.activeElement?.hasAttribute("data-task-card-action-toolbar-placeholder"),
+		).toBe(true);
 	});
 
 	it.each([
@@ -1062,7 +1238,7 @@ describe("ViewingSystemPanel", () => {
 			assertCollapsedPreferencesAndUniqueTarget();
 			expect(
 				container.querySelector(
-					'[data-task-card-render-role="focused_task_card_copy_in_cross_project_task_switcher"]',
+					"[data-cross-project-focused-task-outside-sections] [data-cross-project-task-switcher-row-in-place-expansion-state]",
 				),
 			).toBeNull();
 
@@ -1072,7 +1248,7 @@ describe("ViewingSystemPanel", () => {
 			expect(queryTargetAnchor()?.textContent).not.toContain("旧项目同号完整卡");
 			expect(
 				container.querySelector(
-					'[data-task-card-render-role="focused_task_card_copy_in_cross_project_task_switcher"]',
+					"[data-cross-project-focused-task-outside-sections] [data-cross-project-task-switcher-row-in-place-expansion-state]",
 				),
 			).toBeNull();
 
@@ -1487,7 +1663,12 @@ describe("ViewingSystemPanel", () => {
 		act(() => root.render(<ViewingSystemPanel host={makeHost()} />));
 		for (const sectionName of ["pinned", "running", "prompt-cache-warm", "remaining"]) {
 			const firstRow = section(sectionName).querySelector<HTMLElement>("[data-cross-project-task-switcher-task-id]");
-			expect(firstRow?.matches(":first-child"), `${sectionName} 首行紧挨 header`).toBe(true);
+			if (sectionName === "pinned") {
+				expect(firstRow?.parentElement?.matches("[data-viewing-system-initiative-row-group]")).toBe(true);
+				expect(firstRow?.previousElementSibling?.textContent).toContain("No initiative");
+			} else {
+				expect(firstRow?.matches(":first-child"), `${sectionName} 首行紧挨 header`).toBe(true);
+			}
 			expect(firstRow?.classList.contains("first:mt-4"), `${sectionName} 首行上外边距`).toBe(false);
 		}
 	});
@@ -2801,7 +2982,7 @@ describe("ViewingSystemPanel", () => {
 		});
 
 		it.each([true, false])(
-			"头部工具栏：侧栏按钮 → Create task → 已删除 Task → Projects 筛选 → View 控件，固定在滚动区外、位于所有分区之前（All projects=%s）",
+			"头部工具栏：侧栏按钮 → 新任务 → 已删除 Task → Projects 筛选 → View 控件，固定在滚动区外、位于所有分区之前（All projects=%s）",
 			(isBoardScopeAllProjectsSelected) => {
 				const host = makeHost({
 					isBoardScopeAllProjectsSelected,
@@ -2819,6 +3000,7 @@ describe("ViewingSystemPanel", () => {
 									side="left"
 									label="任务列表"
 									isHidden={false}
+									compact
 									onToggle={() => {}}
 								/>
 							}
@@ -2826,7 +3008,7 @@ describe("ViewingSystemPanel", () => {
 					),
 				);
 				const toolbar = container.querySelector<HTMLElement>('[data-testid="viewing-system-panel-toolbar"]')!;
-				const createButton = toolbar.querySelector<HTMLButtonElement>('button[aria-label="Create task"]')!;
+				const createButton = toolbar.querySelector<HTMLButtonElement>('button[aria-label="新任务"]')!;
 				const hideButton = toolbar.querySelector('[aria-label="隐藏任务列表"]');
 				const projectFilter = toolbar.querySelector('[data-testid="viewing-system-project-device-filter"]');
 				const viewControls = toolbar.querySelector('[data-testid="viewing-system-view-controls"]');
@@ -2835,11 +3017,11 @@ describe("ViewingSystemPanel", () => {
 				expect(hideButton).not.toBeNull();
 				expect(viewControls).not.toBeNull();
 				expect(historyButton).not.toBeNull();
-				expect(createButton.className).toContain("h-7");
-				expect(historyButton?.className).toContain("h-7");
+				expect(createButton.className).toContain("h-6");
+				expect(historyButton?.className).toContain("h-6");
 				expect(historyButton?.className).toContain("shrink-0");
-				expect(historyIcon?.getAttribute("width")).toBe("16");
-				expect(historyIcon?.getAttribute("height")).toBe("16");
+				expect(historyIcon?.getAttribute("width")).toBe("14");
+				expect(historyIcon?.getAttribute("height")).toBe("14");
 				if (isBoardScopeAllProjectsSelected) expect(projectFilter).not.toBeNull();
 				const follows = (earlier: Element | null, later: Element | null) =>
 					Boolean(earlier && later && earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING);
@@ -2859,7 +3041,7 @@ describe("ViewingSystemPanel", () => {
 				expect(onOpenPermanentlyDeletedTaskHistory).toHaveBeenCalledTimes(1);
 
 				act(() => root.render(<ViewingSystemPanel host={host} showsCreateTaskButton={false} />));
-				expect(container.querySelector('button[aria-label="Create task"]')).toBeNull();
+				expect(container.querySelector('button[aria-label="新任务"]')).toBeNull();
 			},
 		);
 

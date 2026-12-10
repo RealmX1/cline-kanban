@@ -1,6 +1,6 @@
 ---
 name: cline-kanban-simplified-review-and-validated-fix
-description: 任务实现收尾时运行简化 RVF。默认并行派三位独立审核者（Codex Sol、Antigravity Neon、Claude Opus），至少交付两席；主 agent 逐条核实并修复，修复 diff 再由一席定向复审。用于宣告完成或进入 review 之前，跳过纯调查、只出方案和 trivial 改动。
+description: 任务实现收尾时运行简化 RVF。优先并行派异构独立审核者（至少交付两席）；主 agent 逐条核实并修复，修复 diff 再由一席（默认 Antigravity）定向复审。用于宣告完成或进入 review 之前，跳过纯调查、只出方案和 trivial 改动。
 ---
 
 # 简化 RVF：独立审核 → 核实并修复 → 修复复审
@@ -9,14 +9,14 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 
 ## 何时用
 
-- 任务的实现完成后，在宣告完成、进入 review、注册部署后验证之前。修复改变了可观察行为、而部署后验证已注册时，按 `cline-kanban-post-deploy-verification-authoring` 的 reconcile 模式更新。
-- 已在进行的任务：下一次实现收尾时用。已经收尾但还没交给用户验收的工作，补跑一轮。
+- 任务实现完成后、宣告完成 / 进入 review / 注册 PDV 前运行；修复改变了可观察行为且已注册 PDV 时，按 `cline-kanban-post-deploy-verification-authoring` 做 reconcile。
+- 进行中任务在下一次实现收尾时用；已收尾但未交用户验收的补跑一轮。
 - 跳过：纯调查、只出方案、纯文档或 trivial 改动（一两行且无行为变化）。跳过时在汇报里用一句话说明原因。
 - 用户当次另有指定（审核者、模型、effort、范围、时限、是否跑）时，以用户的说法为准。
 
 ## 1. 快照与材料
 
-- 先过 **Tier 1 受影响检查**（`npm run check:task`；或纯受影响范围的定向单测与类型检查）再打快照、派审核者；**不要与审核并行跑全量 `npm run check`**，避免多席审核期间抢占宿主 CPU 或中途掐断白烧时间。快照之后到审核结束前不改工作树。
+- 先过 **Tier 1 受影响检查**（`npm run check:task`）再打快照与派审，不与审核并行跑全量检查；快照后至审核结束不改工作树。
 - 快照：`node "$L" snapshot --worktree <工作树> --round-dir "$R" --label review --from <起点>`。它把当前工作状态（含未提交、未跟踪的改动）写成一个不挂 ref 的提交，记入 `$R/material/review-snapshot.json`。
 - 起点：首轮用 `git merge-base <baseRef> HEAD`；之后每轮用上一轮 review 快照的 `snapshotCommit`，上一轮的修复就在本轮审核范围内。两轮之间同步过 base 时改用 merge-base；上一轮快照提交已被回收时改用那份快照 JSON 里的 `head`。这两种起点看不到对上一轮未提交改动的回退，prompt 里要附上一轮的快照提交或 `review.patch` 供参照。
 - 需求材料只给原文：本任务 Initial Prompt（`task get-current-task` 读出后存成文件）、上一轮之后用户的答复与要求（摘原文）、用户批准的方案（只给路径，不重写）。没有的就不放。
@@ -24,14 +24,14 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 
 ## 2. 派审核者
 
-- 默认三席：`codex`（GPT-6.2 Sol · xhigh）、`agy`（Gemini 4 Neon · xhigh）、`claude`（Opus 5.5 · high）。主 agent 自审不计席。
-- 三席用同一份 prompt（文末模板），在同一轮各自作为后台任务启动：
+- 先用 `node "$L" seats` 查看可用提供方，并行派出全部可用提供方（`codex` / `agy` / `claude`，主 agent 自审不计席）；有席禁用或不可用但其余已满两家不同提供方时直接交付，不再用同提供方顶替。可用提供方不足两家且需 Codex 补位时，改用 `--seat codex --profile backup --seat-name codex-astra`（GPT-6.2 Astra · high）。
+- 各席用同一份 prompt（文末模板），各自后台启动：
   `node "$L" launch --seat <codex|agy|claude> --worktree <工作树> --round-dir "$R" --prompt-file "$R/material/prompt.md"`，`claude` 席另加 `--claude-permission-mode <本任务权限档>`（可直接用 `task get-current-task` 的 `taskAgentPermissionMode`）。
-- 脚本固定模型、effort 和各 harness 的参数，只清理会话身份变量并注入 `KANBAN_RVF_REVIEWER_SESSION=1`（宿主机测试护栏据此硬拦截审核席误跑全量套件，仅放行局部/单文件测试），记录原生会话 ID、实测模型、耗时、token、费用和运行前后的工作树指纹，报告写到 `$R/seats/<席位>/report.md`。harness 细节与手工兜底见 [审核者 harness 说明](references/reviewer-harnesses.md)。
-- 审核者只报告，不改源码、不暂存、不提交（用户原话「不要求完全只读，但是修改工作确实不是他们负责的」）；可以跑命令与测试，临时文件放仓库外；不对正在运行的 Kanban 实例做写操作；遵守 AGENTS.md。
-- 不设执行时限。靠后台任务的完成通知等待，不 sleep 轮询；只能轮询时，间隔不短于 5 分钟。
-- 某席 `interrupted`：先用 `node "$L" resume --seat-dir "$R/seats/<席位>"` 续接原会话。确认无法续接后，再用 `--seat-name <席位>-2` 另派一席。
-- 某席 `unavailable`（额度、登录或模型权限）：启动器会自动写入本机短 TTL 不可用缓存（默认 30 分钟，可用 `--force-recheck-seat` 强制复探；成功交付自动清除）。同一窗口内不再重复拉起该席，换一个新上下文席位顶替（可以是同 harness 的另一席）。
+- 脚本固定模型与参数，清理会话身份并注入 `KANBAN_RVF_REVIEWER_SESSION=1`（拦截审核席跑全量测试），记录会话、用量与工作树指纹，报告写入 `$R/seats/<席位>/report.md`；细节与手工兜底见 [审核者 harness 说明](references/reviewer-harnesses.md)。
+- 审核者只报告、不改工作树、不对运行中 Kanban 做写操作；可跑局部命令与测试（临时文件放仓库外），遵守 AGENTS.md。
+- 不设执行时限，靠后台完成通知等待，不 sleep 轮询；只能轮询时间隔不短于 5 分钟。
+- 某席 `interrupted`：先用 `node "$L" resume --seat-dir "$R/seats/<席位>"` 续接原会话；确认无法续接后再用 `--seat-name <席位>-2` 重派。
+- 某席 `unavailable`（本机禁用、未安装、额度/登录失败）：临时失败按席位+模型写入短 TTL 缓存（默认 30 分钟，`--force-recheck-seat` 可复探，交付自清）；同窗口内不重复拉起，已交付不足两席时按本节补位规则补足。
 - 交付不足两席是降级轮次，补足至少两席才能收尾。
 - 席位表：`node "$L" summary --round-dir "$R"`。「工作树变化」一栏有标记时，查明改动来源并在汇报里说明。
 
@@ -45,15 +45,15 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 - **先核实再修**：逐条复现、读代码，或先写一个会失败的测试，判定成立、部分成立或不成立。不成立的写明依据。
 - Codex 沙箱里出现的 EPERM、SQLite 锁等失败，先在沙箱外复现再下判定。
 - **谁来做**：主 agent 自己做，或按组派 subagent。核实用的 subagent 要同时拿到审核原文和整合稿。并行修改时先划清文件归属，不让两个 subagent 改同一个文件。
-- 每条成立项要么有修复，要么写明不修的理由。核实中发现的新问题一并处理，在汇报里单列。
+- 每条成立项要么有修复，要么写明不修的理由（含复杂度与收益权衡，不必为极罕见低收益边角叠补丁）。核实中发现的新问题一并处理，在汇报里单列。
 - **测试**：修复附测试；统一先跑 `npm run check:task`（含 biome、增量 typecheck、按需 `web:typecheck`/`web:test`、高扇出预算收敛的 `precommit-safe` 单测与领域集成测试，纯后端改动自动跳过前端），并对所有本次修复点补齐定向回归测试。**不要在普通低风险卡（`highBlastRadius=0`）的 RVF 收尾阶段自动补跑 25+ 分钟的 `npm run check:full`**——Phase 1 过渡期内普通卡以 `check:task` + 定向测试收尾交付，跨卡全量回归集中到部署前或清空列车统一消化；若 `highBlastRadius=0` 但 `check:task` 汇总报告存在被预算截断的 `precommit-safe` 溢出单测（例如改动了未列入高扇出清单的共享模块），优先仅针对未覆盖的关键溢出文件跑 `npm run test:guarded -- --project precommit-safe <溢出测试文件...>`（避免重跑已通过的前 60 个及无关单测），仅当溢出跨多子系统且人工筛文件不现实时再退回走 `medium-test` 的 `npm run test:precommit`，不必动用 25+ 分钟的 `check:full`。Phase 2 列车启用（`test/mainline-test-train-policy.json` 的 `enabled: true`）且经 5 维决策适合上列车时，同样以 `check:task` 交付、由基线集中列车合批覆盖全量。**仅当**用户当次明确要求全量、本任务本身属于部署/清空列车回归、或命中高扇出核心基础设施路径且尚无集中列车覆盖时，才在宿主并发闸门保护下显式运行 `npm run check:full`（仅受前端大面影响时可单独补跑走 `medium-test` 的 `npm run web:test:full`，不必陪跑根全量）。guarded 测试运行期间不改工作区。
 - **上报**：只把涉及范围、取舍、偏离原需求的问题带回给用户（用户原话「在有必要性的情况下，Elevate 给我」），其余自行决定。
 
 ## 5. 修复复审
 
 - 修复与测试完成后、提交之前，打修复快照：`node "$L" snapshot --worktree <工作树> --round-dir "$R" --label fix --from <review 快照的 snapshotCommit>`。`changedPaths` 为空就跳过本步。
-- 派一席只审修复 diff：默认 `codex`，不可用时用 `claude`，`--round-dir "$R/fix-review"`（与主审分开计数，席位表用 `--min-delivered 1`）。材料同第 1 步，审核对象换成修复快照的 diff；不给整合稿和核实结论。
-- 复审的发现照第 3、4 步处理。只复审这一层，复审之后的改动由下一轮审核覆盖。这一步不询问用户。
+- 派一席只审修复 diff：默认 `agy`，不可用时依次用可用 `claude` 或 `codex --profile backup`（仅动态可验的并发/安全修复可按需改用或加派 `codex`）。用 `--round-dir "$R/fix-review"`（`--min-delivered 1`）；材料同第 1 步，不给整合稿、核实结论或引导语，仅当主审存在按既有契约/方案保留不改的项时，可附纯事实清单（条目与对应位置）。
+- 复审发现照第 3、4 步处理。只复审这一层，不再为追「无发现」连续套娃复审；复审后改动由测试与后续轮次覆盖。不询问用户。
 
 ## 6. 收尾、汇报与归档
 
@@ -79,4 +79,4 @@ description: 任务实现收尾时运行简化 RVF。默认并行派三位独立
 报告请用中文，按严重程度排序；每条写明位置（文件与行号）、问题是什么、在什么情况下会出错或造成什么后果。最后说明你实际检查了哪些部分、哪些没有检查。
 ```
 
-没有的需求材料就删掉对应行。修复复审时，在审核对象一行后补一句「这是对上一次审核之后修复改动的复审；`<fromCommit>` 之前的改动已另行审核过，需要时可以参照」。
+没有的需求材料就删掉对应行。修复复审时，在审核对象一行后补一句「这是对上一次审核之后修复改动的复审；`<fromCommit>` 之前的改动已另行审核过，需要时可以参照」；若有保留项纯事实清单，按普通材料列一行路径。
