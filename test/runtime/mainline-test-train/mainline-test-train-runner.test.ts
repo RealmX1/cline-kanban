@@ -333,6 +333,8 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", () => 
 		unlinkSync(join(root, "packages", "desktop", "node_modules", ".package-lock.json"));
 
 		// 3c. 同验证桶追加更新的 failed 收据后，即使显式只传旧 passed 收据路径，preparer 也必须 fail-closed 拒绝复用！
+		// 使用相对当前墙钟的未来时间戳，确保严格晚于上一趟真实 runMainlineTestTrain 签发的时间戳，不随墙钟漂移。
+		const newerFailStartedMs = Date.now() + 60_000;
 		await recordSharedValidationReceipt({
 			storeRootDirectory: receiptRoot,
 			repositoryPath: root,
@@ -344,8 +346,8 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", () => 
 			exitCode: 1,
 			stdoutContent: "web test regressed\n",
 			stderrContent: "AssertionError\n",
-			startedAtIso: "2026-12-10T01:19:00.000Z",
-			concludedAtIso: "2026-12-10T01:19:05.000Z",
+			startedAtIso: new Date(newerFailStartedMs).toISOString(),
+			concludedAtIso: new Date(newerFailStartedMs + 5_000).toISOString(),
 			producerKind: "mainline-test-train",
 			producerRunId: "train-fail-override",
 		});
