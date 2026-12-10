@@ -41,6 +41,7 @@ export function FocusViewCrossProjectTaskOpenInTransitShell({
 				side="left"
 				label="任务列表"
 				isHidden={false}
+				compact
 				onToggle={onToggleFocusViewTaskListSidebar}
 			/>
 		) : undefined;

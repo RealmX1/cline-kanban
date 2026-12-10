@@ -1,8 +1,12 @@
 import {
 	buildCrossProjectTaskSwitcherEntryKey,
 	type CrossProjectTaskSwitcherEntryInProject,
+	estimateMainAgentConversationPromptCacheWarmthForTaskOutsideAgentTurn,
+	isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser,
+	isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection,
 } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
-import type { ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
+import { collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries } from "@runtime-cross-project-task-switcher-entry-projection";
+import type { ViewingSystemSectionEntry, ViewingSystemSectionId } from "@runtime-viewing-system-task-section-grouping";
 import { Plus } from "lucide-react";
 import { type ReactElement, type ReactNode, useEffect, useMemo, useRef } from "react";
 import { BacklogTaskCardBatchStartSelectionBar } from "@/components/backlog-task-card-batch-start-selection";
@@ -18,6 +22,7 @@ import {
 } from "@/components/detail-panels/viewing-system-section-block";
 import { crossProjectTaskSwitcherFocusedTaskVisibilityPanelAnchorKey } from "@/components/post-deploy-verification/verification-anchor-registry";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
 import { DeletedTaskHistoryIcon } from "@/components/ui/deleted-task-history-icon";
 import { Tooltip } from "@/components/ui/tooltip";
 import { ViewingSystemProjectDeviceFilter } from "@/components/viewing-system-project-device-filter";
@@ -60,6 +65,8 @@ export function ViewingSystemPanel({
 	const {
 		model,
 		renderCrossProjectTaskSwitcherSectionRow,
+		renderOutsideSectionsFocusedTaskRow,
+		isEntryKeptExpandedInList,
 		reportRenderedRowCountOfSection,
 		pinReasonDialogAndOtherProjectConfirmationDialogs,
 	} = useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScrollContainers({
@@ -68,9 +75,11 @@ export function ViewingSystemPanel({
 		defaultAgentId,
 		sectionBlockPresentation: "stacked_section_in_focus_view_left_column_panel",
 	});
+	const panelRootContainerRef = useRef<HTMLDivElement | null>(null);
 	const panelScrollContainerRef = useRef<HTMLDivElement | null>(null);
 	const pinnedScrollContainerRef = useRef<HTMLDivElement | null>(null);
 	const focusedTaskStickyScrollContainerRef = useRef<HTMLDivElement | null>(null);
+	const outsideSectionsFocusedTaskContainerRef = useRef<HTMLDivElement | null>(null);
 	const rowHoverExpansionOfPinnedScrollContainer = useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 		panelScrollContainerRef: pinnedScrollContainerRef,
 	});
@@ -79,6 +88,9 @@ export function ViewingSystemPanel({
 	});
 	const rowHoverExpansionOfFocusedTaskStickyScrollContainer = useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 		panelScrollContainerRef: focusedTaskStickyScrollContainerRef,
+	});
+	const rowHoverExpansionOfOutsideSectionsFocusedTask = useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
+		panelScrollContainerRef: outsideSectionsFocusedTaskContainerRef,
 	});
 	const focusedTaskVisibility = useCrossProjectTaskSwitcherFocusedTaskVisibility({
 		host,
@@ -109,6 +121,61 @@ export function ViewingSystemPanel({
 		focusedTaskSourceSection,
 		focusedTaskEntryKey,
 	);
+	const outsideSectionsFocusedTaskEntryInProject = useMemo<ViewingSystemSectionEntry | null>(() => {
+		if (
+			!focusedTaskEntryKey ||
+			focusedTaskSourceSection !== null ||
+			!focusedTaskSelection ||
+			!currentProjectTaskCards ||
+			!focusedTaskVisibility.focusedTaskInProject
+		) {
+			return null;
+		}
+		const workspaceId = focusedTaskVisibility.focusedTaskInProject.workspaceId;
+		const projectSummary = host.projects.find((project) => project.id === workspaceId);
+		const [entry] = collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries({
+			board: {
+				columns: [
+					{
+						id: focusedTaskSelection.column.id,
+						title: focusedTaskSelection.column.title,
+						cards: [focusedTaskSelection.card],
+					},
+				],
+			},
+			sessionSummariesByTaskId: currentProjectTaskCards.currentProjectTaskSessions,
+			directoryEntriesOfSameProject: projectSummary?.crossProjectTaskSwitcherEntries ?? [],
+			nowMs: model.nowMs,
+		});
+		if (!entry) return null;
+		const promptCacheWarmthEstimate =
+			isTaskCardBoardColumnEligibleForPromptCacheWarmAwaitingUserSection(entry.columnId) &&
+			!isCrossProjectTaskSwitcherEntryHeldOutsidePromptCacheWarmAwaitingUser(entry)
+				? estimateMainAgentConversationPromptCacheWarmthForTaskOutsideAgentTurn(entry, model.nowMs)
+				: undefined;
+		return {
+			workspaceId,
+			projectName: projectSummary?.name ?? "",
+			entry,
+			...(promptCacheWarmthEstimate ? { promptCacheWarmthEstimate } : {}),
+		};
+	}, [
+		focusedTaskEntryKey,
+		focusedTaskSourceSection,
+		focusedTaskSelection,
+		currentProjectTaskCards,
+		focusedTaskVisibility.focusedTaskInProject,
+		host.projects,
+		model.nowMs,
+	]);
+	const isOutsideSectionsFocusedTaskKeptExpandedInList =
+		focusedTaskEntryKey !== null &&
+		focusedTaskSourceSection === null &&
+		outsideSectionsFocusedTaskEntryInProject !== null &&
+		isEntryKeptExpandedInList(focusedTaskEntryKey);
+	const isOutsideSectionsFocusedTaskHoverExpanded =
+		!isOutsideSectionsFocusedTaskKeptExpandedInList &&
+		rowHoverExpansionOfOutsideSectionsFocusedTask.rowExpandedInPlaceByHover !== null;
 
 	const focusedTaskScrollAnchorKeyOfRow = (
 		entryInProject: CrossProjectTaskSwitcherEntryInProject,
@@ -172,11 +239,17 @@ export function ViewingSystemPanel({
 	useEffect(() => {
 		collapseFocusedTaskStickyHoverExpansion();
 	}, [focusedTaskEntryKey, headerPinLayout.focusedCardRailEdge, collapseFocusedTaskStickyHoverExpansion]);
+	const { collapseRowExpandedInPlaceByHover: collapseOutsideSectionsFocusedTaskHoverExpansion } =
+		rowHoverExpansionOfOutsideSectionsFocusedTask;
+	useEffect(() => {
+		collapseOutsideSectionsFocusedTaskHoverExpansion();
+	}, [focusedTaskEntryKey, focusedTaskSourceSection, collapseOutsideSectionsFocusedTaskHoverExpansion]);
 	// 指针停在列表里时冻结按时间排序分区的显示顺序（新条目追加末尾，失效的立即移除）；离开即恢复实时排序。
 	const { beginDisplayOrderLock, endDisplayOrderLock } = model;
 	useEffect(() => () => endDisplayOrderLock("pointer_within_list"), [endDisplayOrderLock]);
 	return (
 		<div
+			ref={panelRootContainerRef}
 			onPointerEnter={() => {
 				beginDisplayOrderLock("pointer_within_list");
 				rowHoverExpansionOfPanelScrollContainer.panelPointerHandlers.onPointerEnter();
@@ -193,21 +266,21 @@ export function ViewingSystemPanel({
 			data-verification-anchor={crossProjectTaskSwitcherFocusedTaskVisibilityPanelAnchorKey()}
 		>
 			<div
-				className="flex shrink-0 flex-wrap items-center gap-1 px-2 pt-2"
+				className="flex shrink-0 flex-wrap items-center gap-1 px-1.5 pt-1"
 				data-testid="viewing-system-panel-toolbar"
 			>
-				{/* min-w-fit 保留自然宽度，让窄侧栏在装不下「动作组 + 筛选组」时由外层 flex-wrap 稳定折行，避免挤压 Create task。 */}
+				{/* min-w-fit 保留自然宽度，让窄侧栏在装不下「动作组 + 筛选组」时由外层 flex-wrap 稳定折行，避免挤压 新任务。 */}
 				<div className="flex min-w-fit max-w-full flex-1 items-center gap-1">
 					{sidebarVisibilityButton}
 					{showsCreateTaskButton && host.onRequestCreateTaskInBoardScope ? (
 						<Button
-							size="sm"
-							icon={<Plus size={14} className="shrink-0" />}
-							aria-label="Create task"
+							size="compact"
+							icon={<Plus size={12} className="shrink-0" />}
+							aria-label="新任务"
 							className="min-w-0 flex-1 overflow-hidden whitespace-nowrap"
 							onClick={host.onRequestCreateTaskInBoardScope}
 						>
-							Create task
+							新任务
 							<span aria-hidden className="hidden text-text-secondary sm:inline">
 								(c)
 							</span>
@@ -218,10 +291,10 @@ export function ViewingSystemPanel({
 					{onOpenPermanentlyDeletedTaskHistory ? (
 						<Tooltip content="已删除 Task" side="top">
 							<Button
-								size="sm"
-								icon={<DeletedTaskHistoryIcon size={16} />}
+								size="compact"
+								icon={<DeletedTaskHistoryIcon size={14} />}
 								aria-label="已删除 Task"
-								className="shrink-0"
+								className="w-6 shrink-0 px-0!"
 								onClick={onOpenPermanentlyDeletedTaskHistory}
 								data-verification-anchor="permanently-deleted-task-history-focus-view-entry"
 							/>
@@ -259,15 +332,37 @@ export function ViewingSystemPanel({
 			) : null}
 			{focusedTaskEntryKey && focusedTaskSourceSection === null ? (
 				<div
-					className="mx-0.5 mt-1 shrink-0"
+					ref={outsideSectionsFocusedTaskContainerRef}
+					onPointerEnter={rowHoverExpansionOfOutsideSectionsFocusedTask.panelPointerHandlers.onPointerEnter}
+					onPointerLeave={rowHoverExpansionOfOutsideSectionsFocusedTask.panelPointerHandlers.onPointerLeave}
+					onPointerDownCapture={
+						rowHoverExpansionOfOutsideSectionsFocusedTask.panelPointerHandlers.onPointerDownCapture
+					}
+					className={cn(
+						"mx-0.5 mt-1",
+						isOutsideSectionsFocusedTaskHoverExpanded && "relative z-20",
+						isOutsideSectionsFocusedTaskKeptExpandedInList
+							? copySection && fixedTopGroupIds.length === 0
+								? "flex min-h-0 max-h-[25%] flex-col"
+								: "flex min-h-0 max-h-[45%] flex-col"
+							: "shrink-0",
+					)}
 					data-cross-project-focused-task-outside-sections=""
 					data-cross-project-focused-task-scroll-anchor={focusedTaskEntryKey}
 				>
 					<CrossProjectTaskSwitcherFocusedTaskCard
 						selection={focusedTaskSelection}
 						projectName={focusedTaskProjectName}
-						currentProjectTaskCards={currentProjectTaskCards}
-						defaultAgentId={defaultAgentId}
+						focusedTaskRow={
+							outsideSectionsFocusedTaskEntryInProject
+								? renderOutsideSectionsFocusedTaskRow(
+										outsideSectionsFocusedTaskEntryInProject,
+										rowHoverExpansionOfOutsideSectionsFocusedTask,
+										panelRootContainerRef,
+									)
+								: null
+						}
+						isKeptExpandedInList={isOutsideSectionsFocusedTaskKeptExpandedInList}
 					/>
 				</div>
 			) : null}
@@ -347,7 +442,7 @@ export function ViewingSystemPanel({
 									showsFocusedCard && focusedTaskEntryInProject && focusedTaskSourceSection ? (
 										<div
 											ref={focusedTaskStickyScrollContainerRef}
-											className="max-h-[var(--kb-focused-card-rail-maximum-height)] overflow-y-auto overscroll-contain px-0.5 pb-2"
+											className="max-h-[var(--kb-focused-card-rail-maximum-height)] overflow-y-auto overscroll-contain px-0.5 pb-1"
 											data-cross-project-focused-task-sticky-edge={edge === "pinTop" ? "top" : "bottom"}
 											onPointerEnter={
 												rowHoverExpansionOfFocusedTaskStickyScrollContainer.panelPointerHandlers

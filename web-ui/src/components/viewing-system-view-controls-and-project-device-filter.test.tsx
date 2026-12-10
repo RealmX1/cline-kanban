@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { ViewingSystemProjectDeviceFilter } from "@/components/viewing-system-project-device-filter";
 import { ViewingSystemViewControls } from "@/components/viewing-system-view-controls";
 import type { ViewingSystemModel, ViewingSystemProjectDeviceFilterOption } from "@/hooks/use-viewing-system-model";
@@ -81,7 +82,13 @@ describe("View 控件与项目 / 设备筛选", () => {
 				setActivityWindow,
 				setTimeOrderedSectionOrderingMode,
 			});
-			act(() => root.render(<ViewingSystemViewControls model={model} />));
+			act(() =>
+				root.render(
+					<TooltipProvider>
+						<ViewingSystemViewControls model={model} />
+					</TooltipProvider>,
+				),
+			);
 			const trigger = container.querySelector<HTMLButtonElement>('[data-testid="viewing-system-view-controls"]');
 			expect(trigger?.getAttribute("aria-label")).toBe("View: Stage grouping, 7 天");
 			expect(trigger?.getAttribute("data-verification-anchor")).toBe("viewing-system-view-controls");
@@ -106,11 +113,23 @@ describe("View 控件与项目 / 设备筛选", () => {
 				extendedActivityHorizonLoadState: "loading",
 				retryExtendedActivityHorizonFetch,
 			});
-			act(() => root.render(<ViewingSystemViewControls model={model} />));
+			act(() =>
+				root.render(
+					<TooltipProvider>
+						<ViewingSystemViewControls model={model} />
+					</TooltipProvider>,
+				),
+			);
 			click(container.querySelector('[data-testid="viewing-system-view-controls"]'));
 			expect(document.querySelector('[role="status"]')?.textContent).toContain("正在读取更早的任务");
 			model = { ...model, extendedActivityHorizonLoadState: "failed" };
-			act(() => root.render(<ViewingSystemViewControls model={model} />));
+			act(() =>
+				root.render(
+					<TooltipProvider>
+						<ViewingSystemViewControls model={model} />
+					</TooltipProvider>,
+				),
+			);
 			const retry = [...document.querySelectorAll("button")].find((button) => button.textContent?.includes("Retry"));
 			click(retry);
 			expect(retryExtendedActivityHorizonFetch).toHaveBeenCalledTimes(1);

@@ -238,7 +238,7 @@ export default { ...base, optimizeDeps: { entries: [${JSON.stringify(join(source
 				await page.goto(`${webOrigin}/${alphaId}`);
 				await (await projectConfigLoaded).finished();
 				await page.evaluate("new Promise(resolve => requestAnimationFrame(resolve))");
-				await page.getByRole("button", { name: "Create task", exact: true }).click();
+				await page.getByRole("button", { name: "新任务", exact: true }).click();
 				const dialog = page.getByRole("dialog").filter({ hasText: "New task" });
 				if (scenario.scope === "board_scope_all_projects") {
 					await dialog.getByTestId("task-creation-target-project-field").getByRole("button").click();

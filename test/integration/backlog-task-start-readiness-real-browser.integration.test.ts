@@ -123,7 +123,7 @@ it.skipIf(!packagedCliPath)(
 			await page.goto(`${h.origin}/${workspaceId}`);
 			await (await configurationLoaded).finished();
 			await page.evaluate("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))");
-			await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+			await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 			let editor = page
 				.getByRole("dialog")
 				.filter({ has: page.getByRole("button", { name: "关闭任务编辑器", exact: true }) });

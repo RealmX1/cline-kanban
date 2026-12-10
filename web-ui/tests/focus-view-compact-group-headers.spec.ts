@@ -38,10 +38,10 @@ async function expectRowsMatchRenderedGeometry(page: Page) {
 					errors.push("单标题行未铺满可用宽度");
 			}
 			for (const header of rail.querySelectorAll<HTMLElement>("[data-focus-view-group-header]")) {
-				const expectedHeight = header.dataset.presentation === "compact" ? 24 : 28;
+				const expectedHeight = header.dataset.presentation === "compact" ? 20 : 22;
 				if (header.dataset.presentation === "compact" && header.parentElement!.getBoundingClientRect().width < 96)
 					errors.push("紧凑项宽度小于 96px");
-				if (getComputedStyle(header).fontSize !== "13px") errors.push("标题字号不符");
+				if (getComputedStyle(header).fontSize !== "12px") errors.push("标题字号不符");
 				if (header.getBoundingClientRect().height !== expectedHeight) errors.push("标题高度不符");
 			}
 			for (const [index, row] of rows.entries()) {
@@ -164,7 +164,7 @@ for (const scope of ["current", "all"] as const) {
 					(await bottomRail.boundingBox())!.height -
 					((await focusedCopy.count()) > 0 ? (await focusedCopy.boundingBox())!.height : 0);
 				expect(count).toBeGreaterThanOrEqual(4);
-				expect(headersHeight).toBeLessThanOrEqual((count * 34 + (count - 1) * 4) / 2);
+				expect(headersHeight).toBeLessThanOrEqual((count * 28 + (count - 1) * 4) / 2);
 				await expectRowsMatchRenderedGeometry(page);
 			}
 			for (const fraction of [0.05, 0.15, 0.3, 0.5, 0.75, 1, 0.6, 0.2, 0]) {

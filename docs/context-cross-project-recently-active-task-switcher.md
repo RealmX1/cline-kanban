@@ -110,12 +110,12 @@ _Avoid_: hot tasks, urgent
 快照只补广播取景范围**之外**的旧任务：落在取景范围内却不在广播里的快照条目已失效（取消置顶 / 已删除），不补回；扩展期间随面板 30 秒 tick 重新拉取快照，范围外任务的变化在一个 tick 内收敛。
 
 **Focused Task Visibility（当前聚焦任务留存与 Sticky）**：
-- Focus View 的当前任务不以分区取景为存在条件：Spotlight 可以打开未置顶 Done、时间窗外、或被 Recent 时间窗或阶段筛选排除的任务。这时在创建按钮下方临时显示「当前聚焦任务」完整紧凑卡；任务进入正常分组后移除临时区，不改四组归属、计数或排序。
-- 当前任务以 `(workspaceId, taskId)` 定位，完整卡读已水合的当前项目 board、推流 session 与共享 `buildTaskCardBusinessProps`；跨项目在途只显示目标占位，不复用旧项目同号卡。手机详情顶部卡片继续使用独立的移动端角色。
+- Focus View 的当前任务不以分区取景为存在条件：Spotlight 可以打开未置顶 Done、时间窗外、或被 Recent 时间窗或阶段筛选排除的任务。这时在创建按钮下方临时显示带紧凑标题栏（`22px`）的「当前聚焦任务」保底区；与列表行和组内 Sticky 统一走同一套行渲染器，**默认处于缩略模式**，支持 hover（触屏长按）向下悬浮展开完整卡片（边界取面板根容器、不挤压下方列表）以及手动展开/收起（手动展开时限高 `max-h-[45%]` 并内部滚动）；任务进入正常分组后移除临时区，不改分组归属、计数或排序。
+- 当前任务以 `(workspaceId, taskId)` 定位，分组外保底行的条目经 `collectCrossProjectTaskSwitcherEntriesFromBoardAndSessionSummaries` 由已水合的当前项目 board、推流 session 与同项目目录条目实时投影，展开卡复用共享 `buildTaskCardBusinessProps`；跨项目在途只显示目标占位，不复用旧项目同号卡。手机详情顶部卡片继续使用独立的移动端角色。
 - 主分组行优先于 Pinned 副本作为唯一定位源；Running / Cache warm / Recent 收起、仅在 Pinned 的任务被折叠或截断时仍保留这一行，用户的持久化收起偏好不变。分组内沿用精简行 / hover 展开的交互。
 - 复用 `useSelectedCardPinState` 的实时几何判定：完整可见时不显示副本，上下前沿触边即在对应边缘显示 Sticky 行。源行只改 `visibility`、保留几何；副本不带 canonical `data-task-id`、验证锚点或定位锚点。
-- Sticky 与源行复用共享行渲染器和固定展开记录：默认精简，任一处手动展开 / 收起都同步；项目归属沿用行内元数据，不另加「当前聚焦任务 / 项目 / 阶段」标题栏。两处 hover 独立且不写固定展开记录；源行继续悬浮展开，Sticky 在自身限高区域内展开并滚动，离开吸附边沿后清除临时 hover。
-- 「返回当前任务所在位置」入口在行动作区；卡体单击及 Enter / Space 也只返回源位置，卡片动作与 Portal 弹窗不触发导航。键盘返回要等 React 提交使源行从 `visibility:hidden` 恢复可见后再交接焦点；换了任务或用户已移走焦点时取消接力。分组外保底卡、手机顶部卡片保持原展示。
+- Sticky、分组外保底行与源行复用共享行渲染器和固定展开记录：默认精简，任一处手动展开 / 收起都同步；组内 Sticky 的项目归属沿用行内元数据，不另加「当前聚焦任务 / 项目 / 阶段」标题栏。各容器 hover 独立且不写固定展开记录；源行与分组外保底行悬浮展开，组内 Sticky 在自身限高区域内展开并滚动，离开吸附边沿或切换任务/分组后清除临时 hover。
+- 「返回当前任务所在位置」入口在组内 Sticky 行动作区；卡体单击及 Enter / Space 也只返回源位置，卡片动作与 Portal 弹窗不触发导航。键盘返回要等 React 提交使源行从 `visibility:hidden` 恢复可见后再交接焦点；换了任务或用户已移走焦点时取消接力。分组外保底行单击主区被动不触发重复导航，手机顶部卡片保持原展示。
 - 明确切换任务后定位新任务；同一任务跨过渡壳重挂载时恢复原滚动位置。临时区与组内定位源切换时重新绑定测量。没有聚焦任务的 All projects 首页不增加焦点区或 Sticky。
 - 当前聚焦任务移入 Validation 时，按操作前**同一分区**的显示顺序选择下一项，末尾选上一项，单项保留当前焦点（Stage 分组是同阶段，Action 分组如 Cache warm 是同分区；Backlog 行不作目标）；跨项目沿用统一打开入口。普通卡片与 Sticky 副本共用此规则。仅服务端确认移入 Validation 后接续，失败、候选退出分区或用户已切走时不自动导航；焦点任务不在任何主分区里时不接管，焦点留在原任务（`use-viewing-system-same-section-neighbor-focus-navigation-after-validation-move.ts`）。
 

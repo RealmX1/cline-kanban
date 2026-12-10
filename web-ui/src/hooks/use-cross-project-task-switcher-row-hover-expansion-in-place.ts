@@ -22,7 +22,7 @@ const CROSS_PROJECT_TASK_SWITCHER_ROW_TOUCH_LONG_PRESS_MOVEMENT_TOLERANCE_PX = 8
 /** 面板里的一行：同一个任务在 Pinned 与下方区各有一行，hover 展开只展开指针下的那一行。 */
 export interface CrossProjectTaskSwitcherRowIdentity {
 	entryKey: string;
-	sectionId: ViewingSystemSectionId;
+	sectionId: ViewingSystemSectionId | "outside_sections_focused_task";
 }
 
 export function isSameCrossProjectTaskSwitcherRow(
@@ -111,9 +111,9 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 	// 按任务记（Pinned 与下方区同一个任务一起收起）。
 	const entryKeyWithHoverExpansionSuppressedUntilPointerLeavesRowRef = useRef<string | null>(null);
 	const lastObservedPointerClientPositionRef = useRef<{ clientX: number; clientY: number } | null>(null);
-	// 最近一次沿面板 React 子树传播的 pointerdown 原生事件（含卡上弹出、DOM 挂在 body 下的 portal 弹窗）。
-	// 「面板外按下」按事件对象身份对照它，不留滞后的布尔标记。
-	const lastPointerDownNativeEventDispatchedThroughPanelReactTreeRef = useRef<Event | null>(null);
+	// 沿面板 React 子树传播的 pointerdown 原生事件（含卡上弹出、DOM 挂在 body 下的 portal 弹窗）。
+	// 用 WeakSet 按事件对象身份记录，避免多指连续按下时后一次事件覆盖前一次归属。
+	const pointerDownNativeEventsDispatchedThroughPanelReactTreeRef = useRef<WeakSet<Event>>(new WeakSet());
 	const isExpandedRowRetainedByKeyboardFocusOrPopup = useCallback(() => {
 		const focusedInteraction = focusedInteractionInsideRowRef.current;
 		return Boolean(
@@ -397,7 +397,7 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 			scheduleExpandedRowPointerExitCollapse();
 		},
 		onPointerDownCapture: (event: ReactPointerEvent<HTMLElement>) => {
-			lastPointerDownNativeEventDispatchedThroughPanelReactTreeRef.current = event.nativeEvent;
+			pointerDownNativeEventsDispatchedThroughPanelReactTreeRef.current.add(event.nativeEvent);
 		},
 	};
 
@@ -422,20 +422,42 @@ export function useCrossProjectTaskSwitcherRowHoverExpansionInPlace({
 		// DOM 挂在 body 下、不在面板 DOM 里，只看 DOM 包含关系会把在弹窗里的每次按下都当成面板外，收起这一行、
 		// 连卡体带弹窗一起卸载（原始 prompt 弹窗一点就关、Copy 的 click 落空）。
 		// 必须挂 bubble 阶段：面板的 onPointerDownCapture 由 React 挂在 root / portal 容器上的监听派发，晚于 document 的 capture。
-		const collapseOnPointerDownOutsidePanel = (event: PointerEvent) => {
+		let isDisposed = false;
+		const handledPointerDownEvents = new WeakSet<Event>();
+		const pendingFallbackTimeoutIds = new Set<number>();
+		const handlePointerDownOutsidePanel = (event: PointerEvent) => {
 			if (
-				event === lastPointerDownNativeEventDispatchedThroughPanelReactTreeRef.current ||
+				pointerDownNativeEventsDispatchedThroughPanelReactTreeRef.current.has(event) ||
 				panelScrollContainerRef.current?.contains(event.target as Node)
 			) {
 				return;
 			}
 			collapseRowExpandedInPlaceByHover();
 		};
+		const collapseOnPointerDownOutsidePanelBubble = (event: PointerEvent) => {
+			handledPointerDownEvents.add(event);
+			handlePointerDownOutsidePanel(event);
+		};
+		// 捕获阶段宏任务兜底：其他卡片上的触屏「显示任务操作」按钮会 stopPropagation 阻断冒泡到达 document；
+		// 必须等整次原生 pointerdown 的全部捕获与冒泡监听器跑完再判（微任务在真实 Chrome 中会插在 document 与 body/root 捕获之间，误判 Portal 动作）。
+		const collapseOnPointerDownOutsidePanelCapture = (event: PointerEvent) => {
+			const timeoutId = window.setTimeout(() => {
+				pendingFallbackTimeoutIds.delete(timeoutId);
+				if (isDisposed || handledPointerDownEvents.has(event)) return;
+				handlePointerDownOutsidePanel(event);
+			}, 0);
+			pendingFallbackTimeoutIds.add(timeoutId);
+		};
 		document.addEventListener("keydown", collapseOnEscapeOutsideDialog);
-		document.addEventListener("pointerdown", collapseOnPointerDownOutsidePanel);
+		document.addEventListener("pointerdown", collapseOnPointerDownOutsidePanelCapture, true);
+		document.addEventListener("pointerdown", collapseOnPointerDownOutsidePanelBubble);
 		return () => {
+			isDisposed = true;
+			for (const timeoutId of pendingFallbackTimeoutIds) window.clearTimeout(timeoutId);
+			pendingFallbackTimeoutIds.clear();
 			document.removeEventListener("keydown", collapseOnEscapeOutsideDialog);
-			document.removeEventListener("pointerdown", collapseOnPointerDownOutsidePanel);
+			document.removeEventListener("pointerdown", collapseOnPointerDownOutsidePanelCapture, true);
+			document.removeEventListener("pointerdown", collapseOnPointerDownOutsidePanelBubble);
 		};
 	}, [
 		collapseRowExpandedInPlaceByHover,
