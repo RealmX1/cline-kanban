@@ -95,7 +95,7 @@ for (const width of [320, 390, 1440]) {
 	}
 }
 
-for (const width of [320, 360, 390, 768, 960]) {
+for (const width of [320, 360, 390, 599, 600, 768, 960]) {
 	test(`${width}px 紧凑信息入口、浮层与任务操作不压缩终端`, async ({ page }) => {
 		const connections = await openWorkbench(page, width, 812, "compact&column=review");
 		const beforeConnections = connections();
@@ -107,13 +107,32 @@ for (const width of [320, 360, 390, 768, 960]) {
 		if (width <= 768) expect(before.height).toBeGreaterThan(600);
 		const questionTrigger = page.getByRole("button", { name: "展开问答记录", exact: true });
 		const stop = page.getByRole("button", { name: "停止当前会话", exact: true });
+		const restart = toolbar.getByRole("button", { name: "Restart agent session", exact: true });
+		if (width >= 600) {
+			await expect(restart).toBeVisible();
+		} else {
+			await expect(restart).toBeHidden();
+		}
 		if (width <= 768) {
-			for (const target of [questionTrigger, stop, page.getByRole("button", { name: "终端工具与更多信息" })]) {
+			const targets = [questionTrigger, stop, page.getByRole("button", { name: "终端工具与更多信息" })];
+			if (width >= 600) targets.push(restart);
+			for (const target of targets) {
 				const box = (await target.boundingBox())!;
 				expect(box.width).toBeGreaterThanOrEqual(44);
 				expect(box.height).toBeGreaterThanOrEqual(44);
 			}
 		}
+		// 核对「…」弹层内的重启按钮在 <600px 可见、>=600px 隐藏（无 1px 空档，也不重复出现）。
+		await page.getByRole("button", { name: "终端工具与更多信息", exact: true }).click();
+		const toolsPopover = page.getByRole("dialog", { name: "终端工具与更多信息", exact: true });
+		const popoverRestart = toolsPopover.getByRole("button", { name: "Restart agent session", exact: true });
+		if (width < 600) {
+			await expect(popoverRestart).toBeVisible();
+		} else {
+			await expect(popoverRestart).toBeHidden();
+		}
+		await page.keyboard.press("Escape");
+		await expect(toolsPopover).toHaveCount(0);
 		let historyReads = 0;
 		await page.route("**/api/trpc/runtime.listAgentRaisedUserDecisionHistoryForTask*", (route) => {
 			historyReads++;

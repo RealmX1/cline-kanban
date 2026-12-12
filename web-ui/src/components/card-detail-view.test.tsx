@@ -53,6 +53,7 @@ const {
 			terminalBackgroundColor?: string;
 			isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView?: boolean;
 			headerInformationContent?: ReactNode;
+			isRestartHotkeyEnabled?: boolean;
 		}): ReactNode => null,
 	),
 	mockAgentConversationChatPanel: vi.fn((..._args: unknown[]) => null),
@@ -2650,6 +2651,63 @@ describe("CardDetailView", () => {
 			expect(utilityPromptsTab?.querySelector("svg.lucide-file-text")).not.toBeNull();
 			expect(utilityCommandsTab?.querySelector("svg.lucide-square-terminal")).not.toBeNull();
 			expect(utilityCommandsTab?.querySelector("svg.lucide-file-text")).toBeNull();
+		} finally {
+			mockUseIsMobile.mockReturnValue(false);
+		}
+	});
+
+	it("passes isRestartHotkeyEnabled to AgentTerminalPanel and disables it when taskLookupWorkbenchContent or mobile non-chat tab covers the terminal", async () => {
+		const mainSummary = createSessionSummary("task-1", { agentId: "codex" });
+		const renderDetail = async ({
+			isMobile = false,
+			showTaskLookup = false,
+		}: {
+			isMobile?: boolean;
+			showTaskLookup?: boolean;
+		} = {}) => {
+			mockUseIsMobile.mockReturnValue(isMobile);
+			await act(async () => {
+				root.render(
+					<CardDetailView
+						selection={createSelection()}
+						currentProjectId="workspace-1"
+						isTaskChangesSidebarOpen
+						selectedAgentId="codex"
+						sessionSummary={mainSummary}
+						taskSessions={{ "task-1": mainSummary }}
+						onSessionSummary={() => {}}
+						onMoveToTrash={() => {}}
+						onSendReviewComments={() => {}}
+						bottomTerminalOpen={false}
+						bottomTerminalTaskId={null}
+						bottomTerminalSummary={null}
+						onBottomTerminalClose={() => {}}
+						taskLookupWorkbenchContent={
+							showTaskLookup ? <section data-testid="task-lookup-replacement">查卡工作台</section> : undefined
+						}
+					/>,
+				);
+			});
+		};
+
+		try {
+			await renderDetail();
+			expect(getLastMockFirstArg<AgentTerminalPanelProps>(mockAgentTerminalPanel)).toMatchObject({
+				taskId: "task-1",
+				isRestartHotkeyEnabled: true,
+			});
+
+			await renderDetail({ showTaskLookup: true });
+			expect(getLastMockFirstArg<AgentTerminalPanelProps>(mockAgentTerminalPanel)).toMatchObject({
+				taskId: "task-1",
+				isRestartHotkeyEnabled: false,
+			});
+
+			await renderDetail({ isMobile: true });
+			expect(getLastMockFirstArg<AgentTerminalPanelProps>(mockAgentTerminalPanel)).toMatchObject({
+				taskId: "task-1",
+				isRestartHotkeyEnabled: true,
+			});
 		} finally {
 			mockUseIsMobile.mockReturnValue(false);
 		}
