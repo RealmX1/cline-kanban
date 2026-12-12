@@ -1,16 +1,26 @@
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { TRPCClient } from "@trpc/client";
 import type { Command } from "commander";
+import { z } from "zod";
 import {
 	AGENT_WORK_DELEGATION_SELECTION_CAVEAT,
 	SAME_TASK_COLLABORATION_SESSION_CREATION_GUIDANCE,
 } from "../core/agent-work-delegation-selection-guidance";
 import {
+	independentTaskContextInheritanceSchema,
+	independentTaskWorktreeSourceSchema,
+	type RuntimeAgentId,
+	type RuntimeTaskAgentPermissionMode,
 	type RuntimeTaskConversationSessionGetResponse,
+	type RuntimeTaskTerminalAgentModelOverrideSettings,
 	type RuntimeWorkspaceStateResponse,
+	runtimeAgentIdSchema,
+	runtimeTaskAgentPermissionModeSchema,
 	runtimeTaskConversationSessionCreateRequestSchema,
 	runtimeTaskConversationSessionRenameRequestSchema,
 	runtimeTaskConversationSessionReportRequestSchema,
+	runtimeTerminalAgentModelSelectionAgentIdSchema,
 } from "../core/api-contract";
 import { assertCreationPlanModeWasExplicitlySelected } from "../core/creation-startup-settings";
 import type { RuntimeAppRouter } from "../trpc/app-router";
@@ -45,6 +55,319 @@ interface TaskConversationSessionCommandOptions {
 	creatorSessionId?: string;
 	expectedNativeSessionId?: string;
 	nameVersion?: string;
+	requestId?: string;
+	contextInheritance?: string;
+	worktreeSource?: string;
+	description?: string;
+	descriptionFile?: string;
+	title?: string;
+	prompt?: string;
+	promptFile?: string;
+	agentId?: string;
+	codexReasoningEffort?: string;
+	modelProviderId?: string;
+	generationSource?: string;
+	generateDraft?: boolean;
+	allowIncompleteContext?: boolean;
+	prepareOnly?: boolean;
+}
+
+function deriveDeterministicRequestUuidFromIdempotencyKey(
+	workspaceId: string,
+	taskId: string,
+	sessionId: string,
+	idempotencyKey: string,
+): string {
+	const hashHex = createHash("sha256")
+		.update(JSON.stringify(["split_to_independent_task", workspaceId, taskId, sessionId, idempotencyKey]))
+		.digest("hex");
+	const variantNibble = (8 + (Number.parseInt(hashHex.slice(16, 17), 16) % 4)).toString(16);
+	return `${hashHex.slice(0, 8)}-${hashHex.slice(8, 12)}-4${hashHex.slice(13, 16)}-${variantNibble}${hashHex.slice(17, 20)}-${hashHex.slice(20, 32)}`;
+}
+
+async function readOptionalTextOrFileOption(input: {
+	inlineValue?: string;
+	filePath?: string;
+	inlineFlagName: string;
+	fileFlagName: string;
+}): Promise<string | undefined> {
+	if (input.inlineValue !== undefined && input.filePath !== undefined) {
+		throw new Error(`${input.inlineFlagName} 与 ${input.fileFlagName} 不能同时使用。`);
+	}
+	if (input.filePath !== undefined) {
+		return await readFile(input.filePath, "utf8");
+	}
+	return input.inlineValue;
+}
+
+function parseOptionalSplitPlanMode(planMode: boolean | string | undefined): boolean | undefined {
+	if (planMode === undefined) return undefined;
+	if (![true, "true", "false"].includes(planMode)) {
+		throw new Error("--start-in-plan-mode 只接受 true 或 false。");
+	}
+	return planMode !== "false";
+}
+
+async function splitConversationSessionToIndependentTask(
+	options: TaskConversationSessionCommandOptions,
+	deps: TaskConversationSessionCommandDependencies,
+): Promise<Record<string, unknown>> {
+	const taskId = options.taskId?.trim();
+	const sessionId = options.sessionId?.trim();
+	if (!taskId || !sessionId) throw new Error("需要 --task-id（或 KANBAN_TASK_ID）与 --session-id。");
+	if (options.requestId !== undefined && options.idempotencyKey !== undefined) {
+		throw new Error("--request-id 与 --idempotency-key 不能同时使用。");
+	}
+	const startInPlanMode = parseOptionalSplitPlanMode(options.startInPlanMode);
+	if (!options.prepareOnly) {
+		assertCreationPlanModeWasExplicitlySelected(startInPlanMode);
+	}
+	const explicitDescription = await readOptionalTextOrFileOption({
+		inlineValue: options.description,
+		filePath: options.descriptionFile,
+		inlineFlagName: "--description",
+		fileFlagName: "--description-file",
+	});
+	const explicitPrompt = await readOptionalTextOrFileOption({
+		inlineValue: options.prompt,
+		filePath: options.promptFile,
+		inlineFlagName: "--prompt",
+		fileFlagName: "--prompt-file",
+	});
+	const explicitContextInheritance =
+		options.contextInheritance !== undefined
+			? independentTaskContextInheritanceSchema.parse(options.contextInheritance)
+			: undefined;
+	const explicitWorktreeSource =
+		options.worktreeSource !== undefined
+			? independentTaskWorktreeSourceSchema.parse(options.worktreeSource)
+			: undefined;
+	const explicitAgentId: RuntimeAgentId | undefined =
+		options.agentId !== undefined ? runtimeAgentIdSchema.parse(options.agentId) : undefined;
+	const explicitPermissionMode: RuntimeTaskAgentPermissionMode | undefined =
+		options.taskAgentPermissionMode !== undefined
+			? runtimeTaskAgentPermissionModeSchema.parse(options.taskAgentPermissionMode)
+			: undefined;
+	const explicitGenerationSource =
+		options.generationSource !== undefined
+			? z.enum(["kanban_model_provider", "source_agent_fork"]).parse(options.generationSource)
+			: undefined;
+	if (options.title !== undefined && options.title.length > 80) {
+		throw new Error("--title 长度不能超过 80 个字符。");
+	}
+	const workspaceId = await deps.resolveWorkspace(options.projectPath);
+	const requestId = options.requestId
+		? z.string().uuid().parse(options.requestId.trim())
+		: options.idempotencyKey?.trim()
+			? deriveDeterministicRequestUuidFromIdempotencyKey(
+					workspaceId,
+					taskId,
+					sessionId,
+					options.idempotencyKey.trim(),
+				)
+			: randomUUID();
+	const client = deps.createClient(workspaceId);
+	let draft = await client.independentTaskCreation.prepare.mutate({
+		requestId,
+		sourceTaskId: taskId,
+		sourceTaskConversationSessionId: sessionId,
+	});
+	const formatCreatedSplitResult = (createdDraft: typeof draft, alreadyCreated = false): Record<string, unknown> => {
+		const expectsImmediateStart = createdDraft.worktreeSource !== "local_main_after_source_task_landed";
+		const startError = createdDraft.errorMessage || null;
+		const sessionStarted = expectsImmediateStart ? startError === null : false;
+		if (startError) {
+			process.exitCode = 1;
+			return {
+				ok: false,
+				status: "created_with_start_failure",
+				requestId: createdDraft.requestId,
+				taskCreated: true,
+				...(alreadyCreated ? { alreadyCreated: true } : {}),
+				sessionStarted: false,
+				createdTaskId: createdDraft.createdTaskId,
+				title: createdDraft.title,
+				contextInheritance: createdDraft.contextInheritance,
+				worktreeSource: createdDraft.worktreeSource,
+				error: startError,
+				startError,
+				next_action: `独立任务卡 ${createdDraft.createdTaskId} 已创建并保留，但首次启动失败：${startError}。请排查后使用 task start --task-id ${createdDraft.createdTaskId} 启动，不要更换幂等键重复创建。`,
+				draft: createdDraft,
+			};
+		}
+		return {
+			ok: true,
+			status: createdDraft.status,
+			requestId: createdDraft.requestId,
+			taskCreated: Boolean(createdDraft.createdTaskId),
+			...(alreadyCreated ? { alreadyCreated: true } : {}),
+			sessionStarted,
+			startError: null,
+			createdTaskId: createdDraft.createdTaskId,
+			title: createdDraft.title,
+			contextInheritance: createdDraft.contextInheritance,
+			worktreeSource: createdDraft.worktreeSource,
+			draft: createdDraft,
+		};
+	};
+	if (draft.status === "created") {
+		return formatCreatedSplitResult(draft, true);
+	}
+	if (draft.status === "generating") {
+		process.exitCode = 1;
+		return {
+			ok: false,
+			status: draft.status,
+			requestId: draft.requestId,
+			taskCreated: false,
+			createdTaskId: null,
+			error: "同一草稿正在由另一请求生成中，未修改或创建任务；请稍后使用同一 --request-id 或 --idempotency-key 重试。",
+			next_action: "等待当前草稿生成完成后，使用同一 --request-id 或 --idempotency-key 重试。",
+			draft,
+		};
+	}
+	const nextContextInheritance = explicitContextInheritance ?? draft.contextInheritance;
+	const switchingToForkWithoutExplicitAgent =
+		nextContextInheritance === "fork_source_conversation" &&
+		explicitAgentId === undefined &&
+		draft.agentId !== undefined;
+	const nextAgentId =
+		explicitAgentId !== undefined ? explicitAgentId : switchingToForkWithoutExplicitAgent ? undefined : draft.agentId;
+	let terminalAgentModelOverrideSettings: RuntimeTaskTerminalAgentModelOverrideSettings | null | undefined =
+		switchingToForkWithoutExplicitAgent ? undefined : draft.terminalAgentModelOverrideSettings;
+	if (options.model !== undefined) {
+		const trimmedModelId = options.model.trim();
+		if (!trimmedModelId) {
+			terminalAgentModelOverrideSettings = null;
+		} else {
+			let modelAgentId: RuntimeAgentId | undefined = nextAgentId;
+			if (!modelAgentId) {
+				const detail = await client.runtime.getTaskConversationSession.query({
+					taskId,
+					taskConversationSessionId: sessionId,
+				});
+				modelAgentId = detail.summary?.agentId ?? undefined;
+			}
+			const parsedModelAgent = runtimeTerminalAgentModelSelectionAgentIdSchema.safeParse(modelAgentId);
+			if (!parsedModelAgent.success) {
+				throw new Error(
+					`所选 Agent（${modelAgentId ?? "未知"}）不支持 --model 覆盖；支持模型选择的 Agent 为 claude、codex、cursor、kimi、omp。`,
+				);
+			}
+			terminalAgentModelOverrideSettings = {
+				agentId: parsedModelAgent.data,
+				modelId: trimmedModelId,
+			};
+		}
+	}
+	const nextWorktreeSource = explicitWorktreeSource ?? draft.worktreeSource;
+	const nextDescription = explicitDescription ?? draft.userTaskDescription;
+	const nextTitle = options.title ?? draft.title;
+	const nextPrompt = explicitPrompt ?? draft.initialPrompt;
+	const nextStartInPlanMode = startInPlanMode ?? draft.startInPlanMode;
+	const nextPermissionMode = explicitPermissionMode ?? draft.taskAgentPermissionMode;
+	const nextCodexReasoningEffort =
+		options.codexReasoningEffort !== undefined
+			? options.codexReasoningEffort.trim() || null
+			: switchingToForkWithoutExplicitAgent
+				? undefined
+				: draft.codexReasoningEffortOverride;
+	const nextModelProviderId =
+		options.modelProviderId !== undefined ? options.modelProviderId.trim() || undefined : draft.modelProviderId;
+	const nextGenerationSource = explicitGenerationSource ?? draft.generationSource;
+	const hasAnyEdit =
+		explicitDescription !== undefined ||
+		options.title !== undefined ||
+		explicitPrompt !== undefined ||
+		explicitContextInheritance !== undefined ||
+		switchingToForkWithoutExplicitAgent ||
+		explicitWorktreeSource !== undefined ||
+		explicitAgentId !== undefined ||
+		options.model !== undefined ||
+		options.codexReasoningEffort !== undefined ||
+		startInPlanMode !== undefined ||
+		explicitPermissionMode !== undefined ||
+		options.modelProviderId !== undefined ||
+		explicitGenerationSource !== undefined;
+	if (hasAnyEdit) {
+		draft = await client.independentTaskCreation.saveDraft.mutate({
+			requestId: draft.requestId,
+			expectedRevision: draft.revision,
+			userTaskDescription: nextDescription,
+			title: nextTitle,
+			initialPrompt: nextPrompt,
+			titleWasEditedByUser: options.title !== undefined ? nextTitle.trim().length > 0 : draft.titleWasEditedByUser,
+			initialPromptWasEditedByUser:
+				explicitPrompt !== undefined ? nextPrompt.trim().length > 0 : draft.initialPromptWasEditedByUser,
+			contextInheritance: nextContextInheritance,
+			worktreeSource: nextWorktreeSource,
+			modelProviderId: nextModelProviderId,
+			generationSource: nextGenerationSource,
+			agentId: nextAgentId,
+			terminalAgentModelOverrideSettings,
+			codexReasoningEffortOverride: nextCodexReasoningEffort,
+			startInPlanMode: nextStartInPlanMode,
+			taskAgentPermissionMode: nextPermissionMode,
+		});
+	}
+	if (draft.status === "waiting_for_source_turn") {
+		return {
+			ok: true,
+			status: draft.status,
+			requestId: draft.requestId,
+			taskCreated: false,
+			createdTaskId: null,
+			draft,
+			next_action:
+				"来源会话仍在回答中；已保存本次传入的草稿参数且未中断该会话。待其回合结束后，使用同一 --request-id 或 --idempotency-key 重试。",
+		};
+	}
+	if (options.generateDraft) {
+		draft = await client.independentTaskCreation.generate.mutate({
+			requestId: draft.requestId,
+			allowIncompleteContext: Boolean(options.allowIncompleteContext),
+		});
+		if (draft.status === "generating") {
+			process.exitCode = 1;
+			return {
+				ok: false,
+				status: draft.status,
+				requestId: draft.requestId,
+				taskCreated: false,
+				createdTaskId: null,
+				error: "同一草稿正在由另一请求生成中，未创建任务；请稍后使用同一 --request-id 或 --idempotency-key 重试。",
+				next_action: "等待当前草稿生成完成后，使用同一 --request-id 或 --idempotency-key 重试。",
+				draft,
+			};
+		}
+		if (draft.errorMessage) {
+			process.exitCode = 1;
+			return {
+				ok: false,
+				status: draft.status,
+				requestId: draft.requestId,
+				taskCreated: false,
+				createdTaskId: null,
+				error: draft.errorMessage,
+				draft,
+			};
+		}
+	}
+	if (options.prepareOnly) {
+		return {
+			ok: true,
+			status: draft.status,
+			requestId: draft.requestId,
+			preparedOnly: true,
+			taskCreated: false,
+			createdTaskId: null,
+			draft,
+		};
+	}
+	draft = await client.independentTaskCreation.create.mutate({
+		requestId: draft.requestId,
+	});
+	return formatCreatedSplitResult(draft, false);
 }
 
 async function readMessage(options: TaskConversationSessionCommandOptions): Promise<string> {
@@ -455,5 +778,55 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						}),
 					)),
 			})),
+		);
+	scoped(
+		sessions
+			.command("split-to-independent-task")
+			.description("从同任务 Peer / By the way 侧会话分出独立任务（默认完整继承来源会话）。"),
+	)
+		.requiredOption("--session-id <id>", "来源侧会话 ID（task_collaborator 或 by_the_way）。")
+		.option("--request-id <uuid>", "已有分出草稿的 UUID；与 --idempotency-key 互斥。")
+		.option("--idempotency-key <key>", "稳定幂等键（确定性派生草稿 UUID，重试不重复建卡）。")
+		.option("--start-in-plan-mode [value]", "实际创建时必须显式选择 true 或 false；--prepare-only 时可省略。")
+		.option(
+			"--context-inheritance <mode>",
+			"fork_source_conversation（默认，完整继承）或 fresh_conversation（全新上下文）。",
+		)
+		.option(
+			"--worktree-source <mode>",
+			"local_main_immediately（默认）| local_main_after_source_task_landed | copy_source_git_working_state_immediately。",
+		)
+		.option("--description <text>", "本次分出说明（可选；写入新任务简介并用于自动命名）。")
+		.option("--description-file <path>", "从 UTF-8 文件读取本次分出说明。")
+		.option("--title <text>", "任务标题（可选，最多 80 字；留空自动推导并异步 AI 回填）。")
+		.option("--prompt <text>", "Initial Prompt（完整继承时可留空；全新上下文时必填，除非启用 --generate-draft）。")
+		.option("--prompt-file <path>", "从 UTF-8 文件读取 Initial Prompt。")
+		.option("--agent-id <id>", "仅全新上下文模式可覆盖 Agent。")
+		.option("--model <id>", "单次模型覆盖（支持 claude / codex / cursor / kimi / omp）。")
+		.option("--task-agent-permission-mode <mode>", "单次权限档位。")
+		.option("--codex-reasoning-effort <effort>", "Codex 推理强度覆盖。")
+		.option("--model-provider-id <id>", "AI 草稿整理的模型 Provider ID。")
+		.option("--generation-source <source>", "kanban_model_provider（默认）或 source_agent_fork。")
+		.option("--generate-draft", "显式按需调用模型整理草稿（默认不自动发起付费请求）。")
+		.option("--allow-incomplete-context", "存在来源缺口提示时，允许根据现有材料生成草稿。")
+		.option("--prepare-only", "仅固定来源材料与原生种子并返回草稿快照，不创建或启动任务。")
+		.action((options: TaskConversationSessionCommandOptions) =>
+			deps.run(() => splitConversationSessionToIndependentTask(options, deps)),
+		);
+	scoped(sessions.command("list-independent-tasks").description("查询从任务或指定侧会话已分出的独立任务列表。"))
+		.option("--session-id <id>", "按来源侧会话 ID 过滤。")
+		.action((options: TaskConversationSessionCommandOptions) =>
+			deps.run(async () => {
+				if (!options.taskId) throw new Error("需要 --task-id 或 KANBAN_TASK_ID。");
+				return {
+					ok: true,
+					...(await deps
+						.createClient(await deps.resolveWorkspace(options.projectPath))
+						.independentTaskCreation.list.query({
+							sourceTaskId: options.taskId,
+							sourceTaskConversationSessionId: options.sessionId,
+						})),
+				};
+			}),
 		);
 }

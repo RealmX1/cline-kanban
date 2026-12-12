@@ -1021,7 +1021,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 });
 
 describe("Antigravity 历史会话初始化与主会话交接支持", () => {
-	it("契约与补丁解析仅放行 resume_existing_session，禁用 fork_existing_session", () => {
+	it("契约与补丁解析同时放行 resume_existing_session 与 fork_existing_session", () => {
 		expect(
 			runtimeTaskAgentSessionInitializationSchema.safeParse({
 				sourceAgentId: "antigravity",
@@ -1029,22 +1029,23 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 				sourceSessionReuseMode: "resume_existing_session",
 			}).success,
 		).toBe(true);
-		const forkAttempt = runtimeTaskAgentSessionInitializationSchema.safeParse({
-			sourceAgentId: "antigravity",
-			sourceSessionId: SEED_CONVERSATION_ID,
-			sourceSessionReuseMode: "fork_existing_session",
-		});
-		expect(forkAttempt.success).toBe(false);
+		expect(
+			runtimeTaskAgentSessionInitializationSchema.safeParse({
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+			}).success,
+		).toBe(true);
 		expect(
 			buildTaskAgentSessionInitialization({
 				agentId: "antigravity",
 				sourceSessionId: SEED_CONVERSATION_ID,
-				sourceSessionReuseMode: "resume_existing_session",
+				sourceSessionReuseMode: "fork_existing_session",
 			}),
 		).toEqual({
 			sourceAgentId: "antigravity",
 			sourceSessionId: SEED_CONVERSATION_ID,
-			sourceSessionReuseMode: "resume_existing_session",
+			sourceSessionReuseMode: "fork_existing_session",
 			sourceSessionWorkingDirectoryPath: undefined,
 		});
 	});
@@ -1689,6 +1690,8 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 			"22222222-3333-4444-8555-666666666663",
 			"22222222-3333-4444-8555-666666666664",
 			"22222222-3333-4444-8555-666666666665",
+			"22222222-3333-4444-8555-666666666666",
+			"22222222-3333-4444-8555-666666666667",
 		];
 		writeFileSync(
 			fakeAgyPath,
@@ -2033,5 +2036,47 @@ rl.on("close", () => process.exit(0));
 		const summaryAfterFailedOpen = manager.getSummary("peer-open-fallback");
 		expect(summaryAfterFailedOpen?.warningMessage).toContain("无法打开复刻后的 Antigravity 子会话");
 		expect(summaryAfterFailedOpen?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[4]);
+
+		// 4e. 独立任务经 taskAgentSessionInitialization (fork_existing_session) 在空 prompt 与非空 prompt 下均调用原生 session/fork
+		const initializedForkEmptyLaunch = await prepareAgentLaunch({
+			taskId: "independent-agy-empty",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "",
+			startInPlanMode: false,
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+			},
+			runtimeSessionIncarnationId: "inc-independent-empty",
+		});
+		expect(initializedForkEmptyLaunch.antigravityForkedChildConversationId).toBe(FORKED_CHILD_IDS[5]);
+		expect(initializedForkEmptyLaunch.antigravitySeededConversationPurpose).toBe("fork");
+		expect(initializedForkEmptyLaunch.resumesPriorAgentConversation).toBe(true);
+		expect(initializedForkEmptyLaunch.args).toContain("--conversation");
+		expect(initializedForkEmptyLaunch.args).toContain(FORKED_CHILD_IDS[5]);
+		expect(initializedForkEmptyLaunch.deferredStartupPromptText).toBeUndefined();
+
+		const initializedForkWithPromptLaunch = await prepareAgentLaunch({
+			taskId: "independent-agy-prompt",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "继续独立任务实现",
+			startInPlanMode: true,
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+			},
+			runtimeSessionIncarnationId: "inc-independent-prompt",
+		});
+		expect(initializedForkWithPromptLaunch.antigravityForkedChildConversationId).toBe(FORKED_CHILD_IDS[6]);
+		expect(initializedForkWithPromptLaunch.args).toContain("--mode=plan");
+		expect(initializedForkWithPromptLaunch.deferredStartupPromptText).toContain("继续独立任务实现");
 	}, 25_000);
 });

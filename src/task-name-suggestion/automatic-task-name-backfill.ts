@@ -33,6 +33,10 @@ const completedOperations = new Set<string>();
 const limitNamingRequests = pLimit(3);
 const recordsDirectory = () => join(getRuntimeHomePath(), "automatic-task-name-backfills");
 
+function resolveAutomaticTaskNameBackfillBasisText(card: Pick<RuntimeBoardCard, "prompt" | "taskDescription">): string {
+	return card.prompt.trim() || card.taskDescription?.trim() || "";
+}
+
 async function reconcileBackfill(
 	path: string,
 	broadcast?: (workspaceId: string, workspacePath: string) => void | Promise<void>,
@@ -59,7 +63,7 @@ async function reconcileBackfill(
 			!card ||
 			card.createdAt !== record.taskIncarnationCreatedAtEpochMs ||
 			card.title !== record.originalTitle ||
-			card.prompt !== record.basisText ||
+			(resolveAutomaticTaskNameBackfillBasisText(card) !== record.basisText && card.prompt !== record.basisText) ||
 			(card.taskNameVersion ?? 0) !== record.nameVersion
 		) {
 			record.status = "completed";
@@ -120,7 +124,8 @@ async function reconcileBackfill(
 					!card ||
 					card.createdAt !== record.taskIncarnationCreatedAtEpochMs ||
 					card.title !== record.originalTitle ||
-					card.prompt !== record.basisText ||
+					(resolveAutomaticTaskNameBackfillBasisText(card) !== record.basisText &&
+						card.prompt !== record.basisText) ||
 					(card.taskNameVersion ?? 0) !== record.nameVersion
 				)
 					return { board: state.board, value: false, save: false };
@@ -139,16 +144,11 @@ async function reconcileBackfill(
 }
 
 export async function requestAutomaticTaskNameBackfill(scope: RuntimeTrpcWorkspaceScope, card: RuntimeBoardCard) {
+	const basisText = resolveAutomaticTaskNameBackfillBasisText(card);
+	if (!basisText) return;
 	const identity = createHash("sha256")
 		.update(
-			JSON.stringify([
-				scope.workspaceId,
-				card.id,
-				card.createdAt,
-				card.taskNameVersion ?? 0,
-				card.title,
-				card.prompt,
-			]),
+			JSON.stringify([scope.workspaceId, card.id, card.createdAt, card.taskNameVersion ?? 0, card.title, basisText]),
 		)
 		.digest("hex");
 	const path = join(recordsDirectory(), `${identity}.json`);
@@ -167,7 +167,7 @@ export async function requestAutomaticTaskNameBackfill(scope: RuntimeTrpcWorkspa
 				taskId: card.id,
 				taskIncarnationCreatedAtEpochMs: card.createdAt,
 				originalTitle: card.title,
-				basisText: card.prompt,
+				basisText,
 				nameVersion: card.taskNameVersion ?? 0,
 				status: "ready",
 			},
