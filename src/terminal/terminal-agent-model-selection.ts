@@ -1,3 +1,4 @@
+import { resolvePreferredCodexBinary } from "../codex-conversation-storage/resolve-preferred-codex-binary";
 import {
 	isKanbanCursorAgentGrokModelId,
 	isKanbanCursorAgentModelId,
@@ -472,8 +473,13 @@ export async function getTerminalAgentModelSelectionOptions(
 		}
 	}
 	if (agentId === "codex") {
+		const codexBinary = await resolvePreferredCodexBinary({
+			binary: TERMINAL_AGENT_MODEL_CATALOG_PROBE_CONTRACTS.codex.binary,
+		});
 		const outcome = await runAgentCliCapabilityProbe({
 			...TERMINAL_AGENT_MODEL_CATALOG_PROBE_CONTRACTS.codex,
+			probeId: `${TERMINAL_AGENT_MODEL_CATALOG_PROBE_CONTRACTS.codex.probeId}:${codexBinary}`,
+			binary: codexBinary,
 			parseStdout: buildCodexModelSelectionOptionsFromCatalogStdout,
 		});
 		if (!outcome.ok) return buildFallbackResponse(agentId, outcome.warning);

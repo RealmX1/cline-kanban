@@ -12,6 +12,7 @@ import { readCodexConversationTurns } from "../codex-native-session-protocol/cod
 import {
 	assertCodexStorageWritablePathInsideHome,
 	getCodexConversationMigrationRecordPath,
+	isManagedCodexConversationStorageHome,
 	prepareManagedCodexConversationStorageHome,
 	withCodexConversationStorageOperationLock,
 } from "./codex-conversation-storage-home";
@@ -19,7 +20,6 @@ import {
 	type CodexNativeConversationFamilyWriterLockGuard,
 	withStoppedCodexNativeConversationFamilyWriterLocks,
 } from "./codex-native-thread-writer-lock";
-
 import {
 	assertCodexNativeTurnsCoverCapturedPaginatedHistory,
 	assertCodexReadDependencyCanBecomeOwnedConversation,
@@ -30,6 +30,7 @@ import {
 	readCodexPaginatedHistoryLineage,
 	retireCodexReadDependencyAfterOwnedConversationCopy,
 } from "./codex-paginated-history-lineage";
+import { resolvePreferredCodexBinary } from "./resolve-preferred-codex-binary";
 
 const runExecutable = promisify(execFile);
 const nativeIdSchema = z.string().uuid();
@@ -650,13 +651,31 @@ export async function verifyCopiedNativeConversation(
 	record: Pick<MigrationRecord, "nativeSessionId" | "sourceHomeDirectoryPath" | "targetTranscriptPath">,
 	writerLockGuard: CodexNativeConversationFamilyWriterLockGuard,
 	expectedHome = record.sourceHomeDirectoryPath,
+	options?: { resolvePreferredBinary?: boolean },
 ) {
 	writerLockGuard.assertWriterLocksStillValid();
+	// 入口一次性固定同一个二进制，保证核验的 expectedHome 与 home 两端始终由同版本 app-server 读取。
+	const managedHomeForBinaryResolution = isManagedCodexConversationStorageHome(home)
+		? home
+		: isManagedCodexConversationStorageHome(expectedHome)
+			? expectedHome
+			: undefined;
+	const effectiveBinary =
+		options?.resolvePreferredBinary === false
+			? binary
+			: await resolvePreferredCodexBinary({
+					binary,
+					environment: managedHomeForBinaryResolution
+						? { ...process.env, CODEX_HOME: managedHomeForBinaryResolution }
+						: process.env,
+					cwd: managedHomeForBinaryResolution ?? expectedHome,
+				});
 	const connectionArguments = (storageHome: string) => ({
-		binary,
+		binary: effectiveBinary,
 		workingDirectory: storageHome,
 		codexConversationStorageHomeDirectoryPath: storageHome,
 		argumentsBeforeSubcommand: ["--disable", "memories", "--disable", "background_paginated_rollout_migration"],
+		resolvePreferredBinary: false,
 	});
 	const expectedLineage = await readCodexPaginatedHistoryLineage(
 		expectedHome,
@@ -700,6 +719,8 @@ async function changeNativeConversationArchiveState(
 			workingDirectory: home,
 			codexConversationStorageHomeDirectoryPath: home,
 			argumentsBeforeSubcommand: ["--disable", "memories", "--disable", "background_paginated_rollout_migration"],
+			// 迁移与回退已由 assertSupportedNativeCodexVersion 核验此 binary，绝不悄悄切换至未经校验的新版本。
+			resolvePreferredBinary: false,
 		},
 		async (port) => {
 			for (const nativeSessionId of nativeSessionIds) {
@@ -906,7 +927,9 @@ export async function migrateStoppedCodexConversationStorage(input: StoppedCodex
 						);
 					}
 					for (const item of copied)
-						await verifyCopiedNativeConversation(binary, targetHome, item, writerLockGuard);
+						await verifyCopiedNativeConversation(binary, targetHome, item, writerLockGuard, undefined, {
+							resolvePreferredBinary: false,
+						});
 					await input.assertSessionStillStopped();
 				}
 			});
@@ -934,7 +957,9 @@ export async function migrateStoppedCodexConversationStorage(input: StoppedCodex
 						const item = await readCodexConversationStorageMigrationRecord(sourceHome, member);
 						if (!item) throw new Error("迁移记录丢失，未切换绑定。");
 						await assertCopiedHistoryMatchesSource(item);
-						await verifyCopiedNativeConversation(binary, targetHome, item, writerLockGuard);
+						await verifyCopiedNativeConversation(binary, targetHome, item, writerLockGuard, undefined, {
+							resolvePreferredBinary: false,
+						});
 						finalized.push(item);
 					}
 					// 原生归档自行取得写锁；重取内核锁并确认没有遗漏历史后，以 root 最后写入提交整族绑定。
@@ -1149,6 +1174,7 @@ export async function rollbackStoppedCodexConversationStorage(input: StoppedCode
 								},
 								writerLockGuard,
 								item.targetHomeDirectoryPath,
+								{ resolvePreferredBinary: false },
 							);
 						}
 						for (const item of [...verifiedRecords].sort(

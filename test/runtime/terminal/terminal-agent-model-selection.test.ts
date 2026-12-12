@@ -118,6 +118,26 @@ describe("terminal agent model selection", () => {
 		});
 	});
 
+	it("Codex 0.177.3 目录结构下保留原生默认 gpt-6.2-sol 与最新代次 gpt-6.3-astra", () => {
+		const stdout = JSON.stringify({
+			models: [
+				{ slug: "gpt-6.2-sol", display_name: "GPT-6.2-Sol", visibility: "list", priority: 1 },
+				{ slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", visibility: "list", priority: 2 },
+				{ slug: "gpt-6.2-astra", display_name: "GPT-6.2-Astra", visibility: "list", priority: 3 },
+				{ slug: "gpt-5.6-sol", display_name: "GPT-5.6-Sol", visibility: "list", priority: 4 },
+				{ slug: "gpt-5.5", display_name: "GPT-5.5", visibility: "list", priority: 5 },
+				{ slug: "codex-auto-review", display_name: "Codex Auto Review", visibility: "hide", priority: 0 },
+			],
+		});
+		expect(buildCodexModelSelectionOptionsFromCatalogStdout(stdout)).toEqual({
+			defaultModelId: "gpt-6.2-sol",
+			options: [
+				{ modelId: "gpt-6.2-sol", label: "GPT-6.2-Sol", modelSelectionGroup: "latest_tracking_alias" },
+				{ modelId: "gpt-6.3-astra", label: "GPT-6.3-Astra", modelSelectionGroup: "latest_tracking_alias" },
+			],
+		});
+	});
+
 	it("excludes hidden Codex catalog models from coding agent model options", () => {
 		const options = parseCodexModelCatalog(
 			JSON.stringify({

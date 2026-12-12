@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import {
+	isDefaultCodexBinaryRequest,
+	resolvePreferredCodexBinary,
+} from "../codex-conversation-storage/resolve-preferred-codex-binary";
 import { codexNativeSessionControlEndpointSchema } from "../core/codex-native-session-control-endpoint-contract";
 import { getRuntimeHomePath } from "../state/runtime-home-path";
 import { hasCodexStartupArgumentsRequiringNativeCliParsing } from "../terminal/codex-additional-startup-arguments-for-restart";
@@ -150,12 +154,15 @@ export async function prepareCodexNativeSessionControlHostLaunch(input: {
 		throw new Error(
 			"当前 Codex 无法为受管宿主提供 untrusted 默认审批策略，已拒绝启动，避免新 thread 继承更宽松的全局权限。",
 		);
-	if (
-		process.platform === "win32" ||
-		!inspected.managesOwnHost ||
-		!(await supportsCodexUnixControlHost(input.binary, input.environment))
-	)
-		return null;
+	if (process.platform === "win32" || !inspected.managesOwnHost) return null;
+	const resolvedBinary = isDefaultCodexBinaryRequest(input.binary)
+		? await resolvePreferredCodexBinary({
+				binary: input.binary,
+				environment: input.environment,
+				cwd: input.workingDirectoryPath,
+			})
+		: input.binary;
+	if (!(await supportsCodexUnixControlHost(resolvedBinary, input.environment))) return null;
 	const remoteConversationLaunchPlan = prepareCodexRemoteConversationLaunchPlan(
 		input.arguments,
 		input.workingDirectoryPath,
@@ -203,7 +210,7 @@ export async function prepareCodexNativeSessionControlHostLaunch(input: {
 		const specification: CodexNativeSessionControlHostLaunchSpecification = {
 			schemaVersion: 1,
 			endpoint,
-			codexBinary: input.binary,
+			codexBinary: resolvedBinary,
 			codexTuiArguments: [...input.arguments],
 			appServerRootArguments:
 				remoteConversationLaunchPlan?.appServerRootArguments ?? inspected.appServerRootArguments,

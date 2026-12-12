@@ -6,6 +6,7 @@ import { pathToFileURL } from "node:url";
 import { probeClaudeConversationPlanModeStateBeforeResume } from "../agent-session-history/persisted-agent-transcript-plan-mode-still-open-probe";
 import { resolveManagedCodexNativeConfigurationArguments } from "../codex-conversation-storage/codex-conversation-storage-home";
 import { formatCodexConfigurationOverrideTomlValue } from "../codex-conversation-storage/codex-native-configuration-override-toml-value";
+import { resolvePreferredCodexBinary } from "../codex-conversation-storage/resolve-preferred-codex-binary";
 import { CLINE_AGENT_RETIRED_EXECUTION_ERROR, isKanbanCursorAgentModelId } from "../core/agent-catalog";
 import type { SessionSystemPromptSnapshot } from "../core/agent-system-prompt-contract";
 import { systemPromptHarnessSchema } from "../core/agent-system-prompt-contract";
@@ -1552,7 +1553,19 @@ const codexAdapter: AgentSessionAdapter = {
 				`model_reasoning_effort=${formatCodexConfigurationOverrideTomlValue(selectedReasoningEffort)}`,
 			);
 		const env: Record<string, string | undefined> = {};
-		const binary = input.binary;
+		const codexEnvironment: NodeJS.ProcessEnv = {
+			...process.env,
+			...input.env,
+			...(input.codexConversationStorageHomeDirectoryPath
+				? { CODEX_HOME: input.codexConversationStorageHomeDirectoryPath }
+				: {}),
+		};
+		const resolvedBinary = await resolvePreferredCodexBinary({
+			binary: input.binary ?? "codex",
+			environment: codexEnvironment,
+			cwd: input.cwd,
+		});
+		const binary = input.binary === undefined && resolvedBinary === "codex" ? undefined : resolvedBinary;
 		let deferredStartupPromptText: string | undefined;
 
 		if (!hasCodexConfigOverride(codexArgs, "check_for_update_on_startup")) {
@@ -1674,27 +1687,13 @@ const codexAdapter: AgentSessionAdapter = {
 				input.additionalAgentStartupArgumentsForThisRestart ?? [],
 			),
 		);
-		await applyCodexSystemPromptOptions(
-			codexArgs,
-			input.systemPromptPlan,
-			{
-				...process.env,
-				...input.env,
-				...(input.codexConversationStorageHomeDirectoryPath
-					? { CODEX_HOME: input.codexConversationStorageHomeDirectoryPath }
-					: {}),
-			},
-			input.cwd,
-		);
+		await applyCodexSystemPromptOptions(codexArgs, input.systemPromptPlan, codexEnvironment, input.cwd);
 		const hooks = resolveHookContext(input);
 		let codexAutomaticCompactionPhaseHooksConfigured = false;
 		if (hooks) {
 			codexAutomaticCompactionPhaseHooksConfigured = configureCodexHooks(
 				codexArgs,
-				await supportsVerifiedCodexAutomaticCompactionPhaseHooks(binary ?? "codex", {
-					...process.env,
-					...input.env,
-				}),
+				await supportsVerifiedCodexAutomaticCompactionPhaseHooks(resolvedBinary, codexEnvironment),
 			);
 			Object.assign(
 				env,
