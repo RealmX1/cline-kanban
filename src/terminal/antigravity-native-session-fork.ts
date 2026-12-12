@@ -19,20 +19,6 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 1_500;
 const CANCELLATION_POLL_INTERVAL_MS = 150;
 const MAX_CAPTURED_STDERR_CHARS = 4_096;
 
-const ANTIGRAVITY_HOST_SESSION_ENVIRONMENT_VARIABLE_NAMES_TO_SCRUB = [
-	"ANTIGRAVITY_AGENT",
-	"ANTIGRAVITY_AGENTAPI_EXE",
-	"ANTIGRAVITY_APP_DATA_DIR",
-	"ANTIGRAVITY_CONVERSATION_ID",
-	"ANTIGRAVITY_CSRF_TOKEN",
-	"ANTIGRAVITY_LS_ADDRESS",
-	"ANTIGRAVITY_LS_VERSION",
-	"ANTIGRAVITY_PROJECT_ID",
-	"ANTIGRAVITY_ROOT_CONVERSATION_ID",
-	"ANTIGRAVITY_SOURCE_METADATA",
-	"ANTIGRAVITY_TRAJECTORY_ID",
-] as const;
-
 export interface ForkAntigravityNativeConversationSessionInput {
 	binary?: string;
 	sourceNativeSessionId: string;
@@ -41,7 +27,8 @@ export interface ForkAntigravityNativeConversationSessionInput {
 	env?: Record<string, string | undefined>;
 	timeoutMs?: number;
 	shutdownGraceMs?: number;
-	// 在 `initialize` 能力核验通过后、真正发出会写盘的 `session/fork` 之前执行（校验资格并持久化启动已开始标记）。
+	// 在 `initialize` 能力核验通过后、真正发出会写盘的 `session/fork` 之前执行（核验资格/Stop 状态；
+	// 主会话 Backlog 复核在此阶段仅做只读复核，正式 spawn 提交边界再落盘启动标记）。
 	beforeNativeForkSideEffect?: () => Promise<void>;
 	isCancelled?: () => boolean;
 }
@@ -82,11 +69,8 @@ export function buildIsolatedAntigravityAcpForkEnvironment(
 	for (const key of KANBAN_RUNTIME_INHERITED_WORK_UNIT_IDENTITY_ENVIRONMENT_VARIABLE_NAMES_TO_SCRUB_AT_START) {
 		delete merged[key];
 	}
-	for (const key of ANTIGRAVITY_HOST_SESSION_ENVIRONMENT_VARIABLE_NAMES_TO_SCRUB) {
-		delete merged[key];
-	}
 	for (const key of Object.keys(merged)) {
-		if (key.startsWith("KANBAN_") || key.startsWith("CLINE_KANBAN_") || key.startsWith("ANTIGRAVITY_")) {
+		if (key.startsWith("ANTIGRAVITY_") || key.startsWith("KANBAN_") || key.startsWith("CLINE_KANBAN_")) {
 			delete merged[key];
 		}
 	}

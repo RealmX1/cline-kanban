@@ -19,22 +19,23 @@ export const taskMainSessionHandoverExistingPeerAgentIdSchema = z.enum([
 	"kimi",
 	"omp",
 ]);
-const contextInheritanceModeSchema = z.enum([
+export const taskMainSessionHandoverContextInheritanceModeSchema = z.enum([
 	"fresh_context_with_handover_material",
 	"fork_complete_native_conversation",
 ]);
+export type TaskMainSessionHandoverContextInheritanceMode = z.infer<
+	typeof taskMainSessionHandoverContextInheritanceModeSchema
+>;
 
 export const taskMainSessionHandoverDestinationSchema = z.discriminatedUnion("kind", [
 	z.object({
 		kind: z.literal("new_agent_session"),
 		agentId: taskMainSessionHandoverAgentIdSchema,
-		contextInheritanceMode: contextInheritanceModeSchema.optional(),
+		contextInheritanceMode: taskMainSessionHandoverContextInheritanceModeSchema.optional(),
 	}),
 	z.object({
 		kind: z.literal("new_codex_session"),
-		contextInheritanceMode: z
-			.enum(["fresh_context_with_handover_material", "fork_complete_native_conversation"])
-			.optional(),
+		contextInheritanceMode: taskMainSessionHandoverContextInheritanceModeSchema.optional(),
 	}),
 	z.object({ kind: z.literal("existing_codex_session"), taskConversationSessionId: z.string().min(1) }),
 	z.object({
@@ -362,6 +363,7 @@ export const taskMainSessionHandoverRecordSchema = z.object({
 	customReportPromptBody: z.string().optional(),
 	includeCodexPlanPrefix: z.boolean().optional(),
 	startNewTargetInPlanMode: z.boolean().optional(),
+	modelId: z.string().trim().min(1).optional(),
 	materialDirectoryPath: z.string().nullable(),
 	errorMessage: z.string().nullable(),
 	// 在产生任何投递副作用之前持久化；崩溃后的不确定投递不自动重放。
@@ -406,6 +408,18 @@ export const taskMainSessionHandoverRecordSchema = z.object({
 export type TaskMainSessionHandoverRecord = z.infer<typeof taskMainSessionHandoverRecordSchema>;
 
 export const taskMainSessionHandoverPrepareRequestSchema = z.object({ taskId: z.string().min(1) });
+export const taskMainSessionHandoverCancelRequestSchema = z.object({
+	taskId: z.string().min(1),
+	expectedHandoverId: z.string().min(1).optional(),
+});
+export type TaskMainSessionHandoverCancelRequest = z.infer<typeof taskMainSessionHandoverCancelRequestSchema>;
+export const taskMainSessionHandoverRetryRequestSchema = z.object({
+	taskId: z.string().min(1),
+	expectedHandoverId: z.string().min(1).optional(),
+	// CLI 与跨实例护栏：设为 true 时拒绝重试包含 interrupt_blocking_sessions 的失败交接。
+	forbidInterruptBlockingSessions: z.boolean().optional(),
+});
+export type TaskMainSessionHandoverRetryRequest = z.infer<typeof taskMainSessionHandoverRetryRequestSchema>;
 export const taskMainSessionHandoverRequestSchema = z.object({
 	taskId: z.string().min(1),
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().optional(),
@@ -419,6 +433,7 @@ export const taskMainSessionHandoverRequestSchema = z.object({
 	customReportPromptBody: z.string().optional(),
 	includeCodexPlanPrefix: z.boolean().optional(),
 	startNewTargetInPlanMode: z.boolean().optional(),
+	modelId: z.string().trim().min(1).optional(),
 	userContextNotes: z.string().default(""),
 	additionalPlanReferencePaths: z.array(z.string().min(1)).default([]),
 });
@@ -476,6 +491,7 @@ export const taskMainSessionHandoverPrepareResponseSchema = z.object({
 				agentId: taskMainSessionHandoverAgentIdSchema,
 				label: z.string(),
 				installationStatus: z.enum(["installed", "not_installed", "unknown"]),
+				supportsModelOverride: z.boolean().optional(),
 				completeNativeConversationForkAvailability: z.object({
 					available: z.boolean(),
 					unavailableReason: z.string().nullable(),

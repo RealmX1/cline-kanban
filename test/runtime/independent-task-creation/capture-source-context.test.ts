@@ -182,6 +182,252 @@ describe("独立任务上下文的固定来源身份", () => {
 		expect(context.warnings.join("\n")).toContain("原生身份");
 	});
 
+	it("Antigravity 整秒精度 created_at 在与侧会话创建时间同秒时不会把首条侧会话消息误丢出 after", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const artifactDirectory = join(fixture.fixtureRootDirectoryPath, "captured-agy-context");
+		mkdirSync(artifactDirectory);
+		const parentTranscriptPath = join(fixture.fixtureRootDirectoryPath, "agy-main-transcript.jsonl");
+		const sideTranscriptPath = join(fixture.fixtureRootDirectoryPath, "agy-side-transcript.jsonl");
+		const createdAtMs = Date.parse("2026-01-01T00:00:01.450Z");
+		const mainRecord = {
+			step_index: 1,
+			source: "USER_EXPLICIT",
+			type: "USER_INPUT",
+			created_at: "2026-01-01T00:00:00.000Z",
+			content: "<USER_REQUEST>\n主会话前置需求\n</USER_REQUEST>",
+		};
+		const sideRecord = {
+			step_index: 2,
+			source: "USER_EXPLICIT",
+			type: "USER_INPUT",
+			created_at: "2026-01-01T00:00:01.000Z",
+			content: "<USER_REQUEST>\n同秒内发出的侧会话首条消息\n</USER_REQUEST>",
+		};
+		writeFileSync(parentTranscriptPath, `${JSON.stringify(mainRecord)}\n`, "utf8");
+		writeFileSync(sideTranscriptPath, `${JSON.stringify(mainRecord)}\n${JSON.stringify(sideRecord)}\n`, "utf8");
+
+		const baseSummary = {
+			turnOwner: "user" as const,
+			liveness: "live" as const,
+			userTurnKind: "review" as const,
+			agentId: "antigravity" as const,
+			workspacePath: fixture.fixtureRootDirectoryPath,
+			pid: null,
+			startedAt: createdAtMs,
+			updatedAt: createdAtMs + 500,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+		};
+		const parent = runtimeTaskSessionSummarySchema.parse({
+			...baseSummary,
+			taskId: "main",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: "11111111-2222-4333-8444-555555555555",
+				transcriptPath: parentTranscriptPath,
+				observedAt: createdAtMs,
+			},
+		});
+		const source = runtimeTaskSessionSummarySchema.parse({
+			...baseSummary,
+			taskId: "peer-agy",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: "22222222-3333-4444-8555-666666666666",
+				transcriptPath: sideTranscriptPath,
+				observedAt: createdAtMs,
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "main",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "forked_from_main_current_turn",
+				parentTaskConversationSessionId: "main",
+				mainSessionOriginTurnNumber: 1,
+				mainSessionOriginUserMessagePreview: "主会话前置需求",
+				latestUserMessagePreview: "同秒内发出的侧会话首条消息",
+				sideSessionCreatedAt: createdAtMs,
+				sideSessionOriginMainNativeSessionId: "11111111-2222-4333-8444-555555555555",
+				sideSessionOriginMainAgentId: "antigravity",
+				sideSessionOriginMainTranscriptPath: parentTranscriptPath,
+			},
+		});
+		const context = await captureIndependentTaskSourceContext({ source, parent, artifactDirectory });
+		expect(context.before.map((message) => message.text)).toEqual(["主会话前置需求"]);
+		expect(context.after.map((message) => message.text)).toEqual(["同秒内发出的侧会话首条消息"]);
+		expect(context.warnings).toEqual([]);
+	});
+
+	it("Antigravity 同秒边界同时排除分叉前继承消息重复进入 after 与分叉后同秒父消息泄漏进 before", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const artifactDirectory = join(fixture.fixtureRootDirectoryPath, "captured-agy-same-second");
+		mkdirSync(artifactDirectory);
+		const parentTranscriptPath = join(fixture.fixtureRootDirectoryPath, "agy-parent-same-sec.jsonl");
+		const sideTranscriptPath = join(fixture.fixtureRootDirectoryPath, "agy-side-same-sec.jsonl");
+		const createdAtMs = Date.parse("2026-01-01T00:00:01.450Z");
+		const earlierMain = {
+			step_index: 1,
+			source: "USER_EXPLICIT",
+			type: "USER_INPUT",
+			created_at: "2026-01-01T00:00:00.000Z",
+			content: "<USER_REQUEST>\n早一秒的主会话消息\n</USER_REQUEST>",
+		};
+		const sameSecondInheritedMain = {
+			step_index: 2,
+			source: "USER_EXPLICIT",
+			type: "USER_INPUT",
+			created_at: "2026-01-01T00:00:01.000Z",
+			content: "<USER_REQUEST>\n同秒分叉前的主会话继承消息\n</USER_REQUEST>",
+		};
+		const sameSecondPostForkMain = {
+			step_index: 3,
+			source: "USER_EXPLICIT",
+			type: "USER_INPUT",
+			created_at: "2026-01-01T00:00:01.000Z",
+			content: "<USER_REQUEST>\n同秒分叉后的主会话新消息\n</USER_REQUEST>",
+		};
+		const sameSecondSideFirst = {
+			step_index: 3,
+			source: "USER_EXPLICIT",
+			type: "USER_INPUT",
+			created_at: "2026-01-01T00:00:01.000Z",
+			content: "<USER_REQUEST>\n同秒侧会话自身新消息\n</USER_REQUEST>",
+		};
+		writeFileSync(
+			parentTranscriptPath,
+			`${[earlierMain, sameSecondInheritedMain, sameSecondPostForkMain].map((r) => JSON.stringify(r)).join("\n")}\n`,
+			"utf8",
+		);
+		writeFileSync(
+			sideTranscriptPath,
+			`${[earlierMain, sameSecondInheritedMain, sameSecondSideFirst].map((r) => JSON.stringify(r)).join("\n")}\n`,
+			"utf8",
+		);
+
+		const baseSummary = {
+			turnOwner: "user" as const,
+			liveness: "live" as const,
+			userTurnKind: "review" as const,
+			agentId: "antigravity" as const,
+			workspacePath: fixture.fixtureRootDirectoryPath,
+			pid: null,
+			startedAt: createdAtMs,
+			updatedAt: createdAtMs + 500,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+		};
+		const parent = runtimeTaskSessionSummarySchema.parse({
+			...baseSummary,
+			taskId: "main",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: "11111111-2222-4333-8444-555555555555",
+				transcriptPath: parentTranscriptPath,
+				observedAt: createdAtMs,
+			},
+		});
+		const source = runtimeTaskSessionSummarySchema.parse({
+			...baseSummary,
+			taskId: "peer-agy",
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: "22222222-3333-4444-8555-666666666666",
+				transcriptPath: sideTranscriptPath,
+				observedAt: createdAtMs,
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "main",
+				taskConversationSessionRole: "task_collaborator",
+				taskConversationSessionContextSource: "forked_from_main_current_turn",
+				parentTaskConversationSessionId: "main",
+				mainSessionOriginTurnNumber: 1,
+				mainSessionOriginUserMessagePreview: "早一秒的主会话消息",
+				latestUserMessagePreview: "同秒侧会话自身新消息",
+				sideSessionCreatedAt: createdAtMs,
+				sideSessionOriginMainNativeSessionId: "11111111-2222-4333-8444-555555555555",
+				sideSessionOriginMainAgentId: "antigravity",
+				sideSessionOriginMainTranscriptPath: parentTranscriptPath,
+			},
+		});
+		const context = await captureIndependentTaskSourceContext({ source, parent, artifactDirectory });
+		expect(context.before.map((message) => message.text)).toEqual([
+			"早一秒的主会话消息",
+			"同秒分叉前的主会话继承消息",
+		]);
+		expect(context.after.map((message) => message.text)).toEqual(["同秒侧会话自身新消息"]);
+		expect(context.warnings).toEqual([]);
+
+		// 侧会话尚无自身新消息时，不应把同秒继承的父消息算进 after，且应保留缺失告警
+		const emptySideTranscriptPath = join(fixture.fixtureRootDirectoryPath, "agy-side-empty-after.jsonl");
+		writeFileSync(
+			emptySideTranscriptPath,
+			`${[earlierMain, sameSecondInheritedMain].map((r) => JSON.stringify(r)).join("\n")}\n`,
+			"utf8",
+		);
+		const emptyAfterContext = await captureIndependentTaskSourceContext({
+			source: {
+				...source,
+				agentNativeConversationSessionIdentity: {
+					sourceAgentId: "antigravity",
+					nativeSessionId: "22222222-3333-4444-8555-666666666666",
+					transcriptPath: emptySideTranscriptPath,
+					observedAt: createdAtMs,
+				},
+			},
+			parent,
+			artifactDirectory,
+		});
+		expect(emptyAfterContext.before.map((message) => message.text)).toEqual([
+			"早一秒的主会话消息",
+			"同秒分叉前的主会话继承消息",
+		]);
+		expect(emptyAfterContext.after).toEqual([]);
+		expect(emptyAfterContext.warnings.join("\n")).toContain("未找到可证明属于侧会话起点之后的用户正文");
+	});
+
+	it("非 Antigravity 分叉侧会话在精确同毫秒边界 submittedAt === createdAt 的继承消息归入 before 而不双丢", async () => {
+		const fixture = createSourceContextFixture();
+		const exactBoundaryMs = 150;
+		const writeCodexUser = (path: string, items: Array<{ text: string; timestamp: number }>) =>
+			writeFileSync(
+				path,
+				`${items
+					.map((item) =>
+						JSON.stringify({
+							type: "response_item",
+							timestamp: item.timestamp,
+							payload: { type: "message", role: "user", content: [{ type: "input_text", text: item.text }] },
+						}),
+					)
+					.join("\n")}\n`,
+				"utf8",
+			);
+		writeCodexUser(fixture.parentIdentity.transcriptPath, [
+			{ text: "更早主消息", timestamp: 50 },
+			{ text: "同毫秒继承主消息", timestamp: exactBoundaryMs },
+		]);
+		writeCodexUser(fixture.source.agentNativeConversationSessionIdentity.transcriptPath, [
+			{ text: "更早主消息", timestamp: 50 },
+			{ text: "同毫秒继承主消息", timestamp: exactBoundaryMs },
+			{ text: "侧会话新消息", timestamp: 200 },
+		]);
+		const context = await captureIndependentTaskSourceContext({
+			...fixture,
+			source: {
+				...fixture.source,
+				taskConversationSessionMetadata: {
+					...fixture.source.taskConversationSessionMetadata,
+					taskConversationSessionContextSource: "forked_from_main_current_turn" as const,
+					sideSessionCreatedAt: exactBoundaryMs,
+				},
+			},
+		});
+		expect(context.before.map((message) => message.text)).toEqual(["更早主消息", "同毫秒继承主消息"]);
+		expect(context.after.map((message) => message.text)).toEqual(["侧会话新消息"]);
+		expect(context.warnings).toEqual([]);
+	});
+
 	it("0 轮复刻的 Antigravity 侧会话无 transcript_full.jsonl 但有 .db 时，捕获父会话前段且快照校验正确", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const artifactDirectory = join(fixture.fixtureRootDirectoryPath, "captured-agy-context");

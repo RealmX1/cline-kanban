@@ -65,6 +65,7 @@ export interface IndependentTaskCreationActionProps {
 	workspaceId: string;
 	sourceTaskId: string;
 	sourceSessionId: string;
+	sourceAgentId?: RuntimeAgentId | null;
 	sourceTaskTitle?: string;
 	sourceSessionSummary?: RuntimeTaskSessionSummary;
 	sourceTaskPermissionMode?: RuntimeTaskAgentPermissionMode;
@@ -78,12 +79,14 @@ export function IndependentTaskCreationAction({
 	workspaceId,
 	sourceTaskId,
 	sourceSessionId,
+	sourceAgentId,
 	sourceTaskTitle,
 	sourceSessionSummary,
 	sourceTaskPermissionMode,
 	agents,
 	defaultAgentId,
 }: IndependentTaskCreationActionProps) {
+	const effectiveSourceAgentId = sourceAgentId ?? sourceSessionSummary?.agentId ?? null;
 	const sourceIdentity = JSON.stringify([
 		workspaceId,
 		sourceTaskId,
@@ -320,6 +323,7 @@ export function IndependentTaskCreationAction({
 					workspaceId={workspaceId}
 					sourceTaskId={sourceTaskId}
 					sourceSessionId={sourceSessionId}
+					sourceAgentId={sourceAgentId}
 					sourceTaskTitle={sourceTaskTitle}
 					sourceSessionSummary={sourceSessionSummary}
 					sourceTaskPermissionMode={sourceTaskPermissionMode}
@@ -545,6 +549,10 @@ export function IndependentTaskCreationAction({
 															<p className="text-xs text-text-secondary">
 																完整继承会带入历史对话与上下文；Task Name 与 Initial Prompt
 																均可留空直接启动。
+																{effectiveSourceAgentId === "antigravity" &&
+																effectiveContextInheritance === "fork_source_conversation"
+																	? " Google Antigravity 原生分叉首轮通常不复用父会话 Prompt Cache（第二轮起恢复正常缓存）。"
+																	: ""}
 															</p>
 														)}
 													</div>

@@ -1,4 +1,5 @@
 import { formatTaskIncarnationKeyInUnifiedBoard } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { FolderOpen } from "lucide-react";
 import type { ReactElement } from "react";
@@ -142,7 +143,7 @@ import {
 import { readTaskCardWithBoardColumnInWorkspace } from "@/runtime/task-card-action-query";
 import { purgeTaskConversationHistoryClientCacheForPeerInstance } from "@/runtime/task-conversation-history-client-cache";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
-import type { RuntimeTaskSessionSummary } from "@/runtime/types";
+import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types";
 import { useRuntimeProjectConfig } from "@/runtime/use-runtime-project-config";
 import type { StreamedTaskSessionSummariesApplier } from "@/runtime/use-runtime-state-stream";
 import { useTerminalConnectionReady } from "@/runtime/use-terminal-connection-ready";
@@ -312,6 +313,7 @@ export default function App(): ReactElement {
 		currentProjectSummary?.owningPeerKanbanInstance !== undefined &&
 		(currentProjectSummary.owningPeerKanbanInstance.grantedPermissionLevel === "read" ||
 			currentProjectSummary.owningPeerKanbanInstance.grantedPermissionLevel == null ||
+			currentProjectSummary.owningPeerKanbanInstance.peerProtocolVersionCompatible === false ||
 			isCurrentPeerProjectTemporarilyDisconnected);
 	// 已水合的远端项目遇到临时断连（非 401 撤权）时原地保留当前看板与 Focus View，不清空 selectedTaskId / ?task=，
 	// 避免对端几秒抖动把用户甩回 Projects Kanban View。
@@ -355,6 +357,15 @@ export default function App(): ReactElement {
 		isLoading: isRuntimeProjectConfigLoading,
 		refresh: refreshRuntimeProjectConfig,
 	} = useRuntimeProjectConfig(projectRuntimeWorkspaceId);
+	// 当前项目的默认 Agent：远端项目（含 currentProjectSummary 瞬态缺失但项目 ID 已带对端前缀时）
+	// 只取所属设备通告的 defaultAgentId（未知为 null，绝不拿本机默认顶替），
+	// 本机项目仍用本机 runtimeProjectConfig.selectedAgentId。
+	const isCurrentProjectRemoteByIdentity =
+		currentProjectBelongsToAnotherKanbanInstance ||
+		(currentProjectId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId));
+	const currentProjectDefaultAgentId: RuntimeAgentId | null = isCurrentProjectRemoteByIdentity
+		? (currentProjectSummary?.owningPeerKanbanInstance?.defaultAgentId ?? null)
+		: (runtimeProjectConfig?.selectedAgentId ?? null);
 	// Exploratory findings（M2）：workspace 级集合的单一真相——初始 getFindings 查询 +
 	// exploratory_findings_updated 推送归并；findings 浏览器 / map 面板切片 / 「存为 finding」
 	// 查重共用这一份（不重连快照代数做断连窗口的重拉对齐信号）。
@@ -1521,7 +1532,7 @@ export default function App(): ReactElement {
 		setSelectedTaskId,
 		handleCardSelect,
 		handleOpenTaskInProject,
-		defaultAgentIdOfCurrentProject: runtimeProjectConfig?.selectedAgentId ?? null,
+		defaultAgentIdOfCurrentProject: currentProjectDefaultAgentId,
 		resolveTaskWorkspaceAbsoluteDirectoryPath,
 		onStartTask: handleStartTaskFromBoard,
 		onMoveToTrashTask: handleMoveReviewCardToTrash,
@@ -1788,7 +1799,7 @@ export default function App(): ReactElement {
 		board,
 		currentProjectId,
 		currentProjectName: currentProjectSummary?.name ?? null,
-		currentProjectDefaultAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
+		currentProjectDefaultAgentId,
 		// 会话摘要只作为「搜索之后叠加」的展示/过滤/排序素材传入。**绝不能进 documents**——
 		// 它每 tick 换引用，会把语义索引反复重建（见 controller 里叠加层那一段）。
 		taskSessionSummariesByTaskId: sessions,
@@ -1881,6 +1892,7 @@ export default function App(): ReactElement {
 			moveToReviewLoadingById,
 		});
 	// 统一任务视图各呈现面的宿主数据与动作。
+	// defaultAgentId 传本机默认 Agent 供本机项目卡片兜底；远端项目卡片在展开组件里按所属设备的 defaultAgentId 独立解析。
 	const {
 		crossProjectRecentlyActiveTaskSwitcherHost,
 		isFocusViewCrossProjectTaskOpenInTransit,
@@ -2483,7 +2495,7 @@ export default function App(): ReactElement {
 									taskIdsOnBoard={taskIdsOnBoard}
 									workspacePath={workspacePath}
 									resolveTaskWorkspaceAbsoluteDirectoryPath={resolveTaskWorkspaceAbsoluteDirectoryPath}
-									selectedAgentId={runtimeProjectConfig?.selectedAgentId ?? null}
+									selectedAgentId={currentProjectDefaultAgentId}
 									runtimeConfig={runtimeProjectConfig ?? null}
 									sessionSummary={detailSession}
 									taskSessions={sessions}
@@ -2718,6 +2730,7 @@ export default function App(): ReactElement {
 				/>
 				<DeleteTaskDialog
 					task={deleteTaskTarget}
+					owningPeerInstanceDisplayName={currentProjectSummary?.owningPeerKanbanInstance?.displayName ?? null}
 					onCancel={handleCancelDeleteTask}
 					onConfirm={handleConfirmDeleteTask}
 				/>
@@ -2791,7 +2804,7 @@ export default function App(): ReactElement {
 								onRestoreFromTrashTask: handleRestoreTaskFromTrash,
 							},
 							onActivateTaskCardOpeningTaskDetail: (card) => handleCardSelect(card.id),
-							defaultAgentId: runtimeProjectConfig?.selectedAgentId ?? null,
+							defaultAgentId: currentProjectDefaultAgentId,
 						}}
 						onSelectTask={() =>
 							setSelectedTaskId(

@@ -37,6 +37,8 @@ function taskCreationTargetAvailabilitySignature(projects: readonly RuntimeProje
 							owner.peerProtocolVersionCompatible ?? null,
 							owner.grantedPermissionLevel ?? null,
 							owner.acceptsNewTasksFromPeerInstances ?? null,
+							owner.defaultAgentId ?? null,
+							owner.installedAgentIds ?? null,
 						]
 					: null,
 			];

@@ -16,9 +16,9 @@
 - 启动器在子进程结束前退出时，`resume` 从已落盘的输出补回会话 ID，以当前工作树补算那次调用的结束指纹，并把它记为中断。
 - `node "$L" seats [--json]` 只读列出各席默认/补位模型、本机禁用、PATH 可达性与按席位+模型隔离的临时不可用缓存状态。本机长期不用的席位可写入 `~/.local/share/cline-kanban/rvf-reviewer-preferences.json`（可用 `KANBAN_RVF_REVIEWER_PREFERENCES_PATH` 覆盖）的 `disabledSeats`（对象或字符串数组）；命中禁用时 `launch` 直接落盘 `unavailable` 且不写临时缓存，传 `--force-recheck-seat` 可临时复探。
 
-## Codex · GPT-6.2 Sol · xhigh
+## Codex · 默认模型（跟随 CLI / `~/.codex/config.toml` 配置）
 
-- 启动：`codex exec -m gpt-6.2-sol -c model_reasoning_effort="xhigh" -c project_doc_max_bytes=65536 --json -o <last-message> -s workspace-write -C <工作树> <prompt>`。传 `--profile backup` 时切换为异构补位模型 `gpt-6.2-astra · high`；也可传 `--model` / `--effort` 显式覆盖，`resume` 会沿用 `meta.json` 记录的实配模型与 effort。
+- 启动：`codex exec -c project_doc_max_bytes=65536 --json -o <last-message> -s workspace-write -C <工作树> <prompt>`。默认不写死 `-m` 与 `model_reasoning_effort`，直接沿用本机 Codex 默认配置（例如 `~/.codex/config.toml` 中的 `gpt-6.3-astra`），并优先选用版本高于 `PATH` 的受管二进制 `~/.codex/packages/app-server-daemon/current/bin/codex`。传 `--profile backup` 时切换为异构补位模型 `gpt-6.2-astra · high`；也可传 `--model` / `--effort` 显式覆盖，`resume` 会沿用 `meta.json` 记录的实配模型与 effort。
 - 本仓库的 AGENTS.md 超过 Codex 默认的 32 KiB 项目说明预算，不加 `project_doc_max_bytes` 会被截断（事件流里出现一条 `type: "error"` 的 item，只是警告）。
 - `--json` 事件：`thread.started.thread_id` 是会话 ID，`turn.completed.usage` 给 token（`input_tokens` 含缓存），`-o` 文件是最后一条消息。顶层 `type: "error"`（例如流式重连）只记为警告，`turn.failed` 才算失败。事件里没有模型，实测模型与 effort 读该会话 rollout（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<id>.jsonl`）的 `turn_context`。
 - 续接：`codex exec resume -m … -c … -c sandbox_mode="workspace-write" --json -o <file> <id> <消息>`。`resume` 不接受 `-s`。

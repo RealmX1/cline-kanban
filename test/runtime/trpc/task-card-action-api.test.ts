@@ -33,14 +33,26 @@ import type { TaskClosureOperation } from "../../../src/task-closure/task-closur
 import * as ProcessSupervisor from "../../../src/task-command-execution/task-command-execution-supervisor";
 
 // 本组验证既有卡片动作；开启复核的真实持久化与恢复另有隔离回归。
-vi.mock("../../../src/backlog-task-start-readiness/backlog-task-start-readiness-service", () => ({
-	prepareBacklogTaskStartReadiness: async () => ({ canStart: true, record: null, report: null }),
+const readinessMocks = vi.hoisted(() => ({
+	prepareBacklogTaskStartReadiness: vi.fn<
+		(...args: unknown[]) => Promise<{ canStart: boolean; record: Record<string, unknown> | null; report: null }>
+	>(async () => ({ canStart: true, record: null, report: null })),
 	assertBacklogTaskReadinessReportStillCurrent: vi.fn(),
-	observeBacklogTaskInitialLaunchReceipt: () => false,
+	assertBacklogTaskStartInputStillCurrent: vi.fn(),
+	assertBacklogTaskStartNotStoppedAtLaunchBoundary: vi.fn(),
+	observeBacklogTaskInitialLaunchReceipt: vi.fn(() => false),
+	writeBacklogTaskStartReadinessOperation: vi.fn(),
+}));
+vi.mock("../../../src/backlog-task-start-readiness/backlog-task-start-readiness-service", () => ({
+	prepareBacklogTaskStartReadiness: readinessMocks.prepareBacklogTaskStartReadiness,
+	assertBacklogTaskReadinessReportStillCurrent: readinessMocks.assertBacklogTaskReadinessReportStillCurrent,
+	assertBacklogTaskStartInputStillCurrent: readinessMocks.assertBacklogTaskStartInputStillCurrent,
+	assertBacklogTaskStartNotStoppedAtLaunchBoundary: readinessMocks.assertBacklogTaskStartNotStoppedAtLaunchBoundary,
+	observeBacklogTaskInitialLaunchReceipt: readinessMocks.observeBacklogTaskInitialLaunchReceipt,
 }));
 vi.mock("../../../src/backlog-task-start-readiness/backlog-task-start-readiness-operation-store", () => ({
 	readBacklogTaskStartReadinessOperation: async () => null,
-	writeBacklogTaskStartReadinessOperation: vi.fn(),
+	writeBacklogTaskStartReadinessOperation: readinessMocks.writeBacklogTaskStartReadinessOperation,
 }));
 
 // taskCardAction.* 的单元测试：board 持久化漏斗换成内存假实现（照样执行 mutate 回调、尊重 save:false），
@@ -547,13 +559,22 @@ function createApiForTest(
 	const liveTaskSessionSummaryByTaskId = new Map<string, RuntimeTaskSessionSummary>();
 	const startTaskSessionRequests: RuntimeTaskSessionStartRequest[] = [];
 	const runtimeApi = {
-		startTaskSession: vi.fn(async (_scope: unknown, request: RuntimeTaskSessionStartRequest) => {
-			harness.callOrder.push(`startTaskSession:${request.taskId}`);
-			startTaskSessionRequests.push(request);
-			const summary = createSummary(request.taskId, { state: "running", reviewReason: null });
-			liveTaskSessionSummaryByTaskId.set(request.taskId, summary);
-			return { ok: true, summary } as { ok: boolean; summary: RuntimeTaskSessionSummary | null; error?: string };
-		}),
+		startTaskSession: vi.fn(
+			async (
+				_scope: unknown,
+				request: RuntimeTaskSessionStartRequest,
+				_beforeAgentProcessLaunch?: (
+					launchingSummary: RuntimeTaskSessionSummary,
+					launchContext?: { startupPromptTextAsHandedToAgent?: string; beforeNativeForkPreparation?: boolean },
+				) => Promise<void>,
+			) => {
+				harness.callOrder.push(`startTaskSession:${request.taskId}`);
+				startTaskSessionRequests.push(request);
+				const summary = createSummary(request.taskId, { state: "running", reviewReason: null });
+				liveTaskSessionSummaryByTaskId.set(request.taskId, summary);
+				return { ok: true, summary } as { ok: boolean; summary: RuntimeTaskSessionSummary | null; error?: string };
+			},
+		),
 		stopTaskSession: vi.fn(async (_scope: unknown, request: { taskId: string }) => {
 			harness.callOrder.push(`stopTaskSession:${request.taskId}`);
 			return { ok: true, summary: null };
@@ -1006,6 +1027,86 @@ describe("taskCardAction.startTaskCardAgentSessionMovingItIntoInProgress", () =>
 		expect(response.agentSessionStartOutcome).toBe("agent_session_already_in_agent_turn_so_start_was_skipped");
 		expect(runtimeApi.startTaskSession).not.toHaveBeenCalled();
 		expect(workspaceApi.ensureWorktree).not.toHaveBeenCalled();
+	});
+
+	it("Antigravity 原生 fork 前置复核只做只读校验，不提前落盘 launching/agentProcessLaunchMayHaveBegunAtEpochMs，fork 期取消不会卡进 waiting_for_evidence", async () => {
+		seedWorkspace(createBoard({ backlog: [createCard("task-agy-fork")] }));
+		const readinessRecord = {
+			workspaceId: WORKSPACE_SCOPE.workspaceId,
+			workspacePath: WORKSPACE_SCOPE.workspacePath,
+			taskId: "task-agy-fork",
+			taskIncarnationCreatedAtEpochMs: 1,
+			previousWorkspaceIds: [],
+			acceptedAtEpochMs: 1,
+			startRequested: true,
+			launchingSessionSnapshot: null,
+			initialPromptSha256: null,
+			handedInitialPromptSha256: null,
+			agentProcessLaunchMayHaveBegunAtEpochMs: null as number | null,
+			agentProcessLaunchConfirmedAtEpochMs: undefined as number | undefined,
+			review: {
+				operationId: "op-agy-fork",
+				phase: "ready_to_start" as string,
+				summary: "已就绪",
+			},
+		};
+		readinessMocks.prepareBacklogTaskStartReadiness.mockResolvedValueOnce({
+			canStart: true,
+			record: readinessRecord,
+			report: null,
+		});
+		readinessMocks.assertBacklogTaskStartInputStillCurrent.mockClear();
+		readinessMocks.assertBacklogTaskStartNotStoppedAtLaunchBoundary.mockClear();
+		readinessMocks.assertBacklogTaskReadinessReportStillCurrent.mockClear();
+		readinessMocks.writeBacklogTaskStartReadinessOperation.mockClear();
+
+		const { api, runtimeApi } = createApiForTest();
+		const innerBeforeAgentProcessLaunch = vi.fn(async () => undefined);
+		runtimeApi.startTaskSession.mockImplementationOnce(async (_scope, _input, beforeAgentProcessLaunch) => {
+			await beforeAgentProcessLaunch?.(
+				createSummary("task-agy-fork", {
+					agentId: "antigravity",
+					workspacePath: "/tmp/worktrees/task-agy-fork",
+					pid: null,
+					startedAt: null,
+				}),
+				{
+					startupPromptTextAsHandedToAgent: "prompt of task-agy-fork",
+					beforeNativeForkPreparation: true,
+				},
+			);
+			// 在 fork 准备期尚未写入 launching / agentProcessLaunchMayHaveBegunAtEpochMs，也未触发创建提交的 inner 门禁
+			expect(readinessRecord.review.phase).toBe("ready_to_start");
+			expect(readinessRecord.agentProcessLaunchMayHaveBegunAtEpochMs).toBeNull();
+			expect(innerBeforeAgentProcessLaunch).not.toHaveBeenCalled();
+			expect(readinessMocks.writeBacklogTaskStartReadinessOperation).not.toHaveBeenCalled();
+			expect(readinessMocks.assertBacklogTaskStartInputStillCurrent).toHaveBeenCalledTimes(1);
+			expect(readinessMocks.assertBacklogTaskStartNotStoppedAtLaunchBoundary).toHaveBeenCalledTimes(1);
+			// 模拟在 session/fork 执行期间被显式 Stop 取消（后续复核将 phase 收敛到 stopped）
+			readinessMocks.assertBacklogTaskReadinessReportStillCurrent.mockImplementationOnce(async () => {
+				readinessRecord.review.phase = "stopped";
+				readinessRecord.startRequested = false;
+				throw new Error("用户已 Stop，原启动意图已撤销。");
+			});
+			return {
+				ok: false,
+				summary: createSummary("task-agy-fork", { pid: null, startedAt: null }),
+				error: "用户已停止待启动的会话。",
+			};
+		});
+
+		const response = await api.startTaskCardAgentSessionMovingItIntoInProgress(
+			WORKSPACE_SCOPE,
+			{ taskId: "task-agy-fork" },
+			KANBAN_REQUEST_ORIGIN_ACTOR_EVIDENCE_FROM_WEB_UI_PAGE,
+			innerBeforeAgentProcessLaunch,
+		);
+
+		expect(response.agentSessionStartOutcome).toBe("agent_session_start_failed");
+		expect(readinessRecord.agentProcessLaunchMayHaveBegunAtEpochMs).toBeNull();
+		expect(readinessRecord.review.phase).toBe("stopped");
+		expect(readinessRecord.startRequested).toBe(false);
+		expect(innerBeforeAgentProcessLaunch).not.toHaveBeenCalled();
 	});
 
 	it("只收 backlog / in_progress 的卡；卡不存在时 NOT_FOUND 文案与迁移前 CLI 一致", async () => {

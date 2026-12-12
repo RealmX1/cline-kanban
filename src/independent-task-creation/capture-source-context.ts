@@ -9,7 +9,30 @@ import {
 } from "../agent-session-history/antigravity-native-transcript";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import { isExplicitFreshTaskConversationSessionContext } from "../core/task-conversation-session-context-source";
-import { readIndependentTaskCreationTranscript } from "./conversation-context";
+import {
+	type IndependentTaskCreationContextMessage,
+	readIndependentTaskCreationTranscript,
+} from "./conversation-context";
+
+function isSameInheritedTranscriptMessage(
+	parentMessage: IndependentTaskCreationContextMessage,
+	sourceMessage: IndependentTaskCreationContextMessage,
+): boolean {
+	if (
+		parentMessage.role !== sourceMessage.role ||
+		parentMessage.submittedAt !== sourceMessage.submittedAt ||
+		parentMessage.nativeMessageId !== sourceMessage.nativeMessageId
+	) {
+		return false;
+	}
+	if (parentMessage.role === "tool_reference") {
+		return (
+			parentMessage.text.replace(parentMessage.reference, "") ===
+			sourceMessage.text.replace(sourceMessage.reference, "")
+		);
+	}
+	return parentMessage.text === sourceMessage.text;
+}
 
 const SOURCE_TRANSCRIPT_SNAPSHOT_FILENAME = "source-transcript.jsonl";
 const SOURCE_TRANSCRIPT_ABSENT_MARKER_FILENAME = "source-transcript-absent.json";
@@ -174,13 +197,60 @@ export async function captureIndependentTaskSourceContext(input: {
 		originAgentId ??
 		input.parent?.agentNativeConversationSessionIdentity?.sourceAgentId ??
 		sourceIdentity.sourceAgentId;
-	let before: Awaited<ReturnType<typeof readIndependentTaskCreationTranscript>> = [];
+	const isForkedSideSession =
+		metadata?.taskConversationSessionContextSource === "forked_from_main_current_turn" ||
+		metadata?.taskConversationSessionContextSource === "forked_from_conversation_session";
+	const afterLowerBound =
+		createdAt !== null && sourceIdentity.sourceAgentId === "antigravity"
+			? alignEpochMsFloorToAntigravitySecondPrecision(createdAt)
+			: createdAt;
+	const parentBeforeStrictUpperBound =
+		createdAt !== null && parentAgent === "antigravity"
+			? alignEpochMsFloorToAntigravitySecondPrecision(createdAt)
+			: createdAt;
+	let parentMessages: IndependentTaskCreationContextMessage[] | null = null;
+	let inheritedCommonPrefixLength = 0;
+	let before: IndependentTaskCreationContextMessage[] = [];
 	if (parentPath && parentPath !== sourceIdentity.transcriptPath && createdAt !== null) {
 		try {
 			const parentSnapshot = join(input.artifactDirectory, "origin-conversation-transcript.jsonl");
 			await copyStableTranscript(parentPath, parentSnapshot);
-			const parentMessages = await readIndependentTaskCreationTranscript(parentSnapshot, parentAgent);
-			before = parentMessages.filter((message) => message.submittedAt !== null && message.submittedAt < createdAt);
+			parentMessages = await readIndependentTaskCreationTranscript(parentSnapshot, parentAgent);
+			if (isForkedSideSession && afterLowerBound !== null) {
+				while (
+					inheritedCommonPrefixLength < parentMessages.length &&
+					inheritedCommonPrefixLength < allSourceMessages.length
+				) {
+					const parentMessage = parentMessages[inheritedCommonPrefixLength];
+					const sourceMessage = allSourceMessages[inheritedCommonPrefixLength];
+					if (
+						!parentMessage ||
+						!sourceMessage ||
+						(sourceMessage.submittedAt !== null && sourceMessage.submittedAt > afterLowerBound) ||
+						!isSameInheritedTranscriptMessage(parentMessage, sourceMessage)
+					) {
+						break;
+					}
+					inheritedCommonPrefixLength += 1;
+				}
+			}
+			before = parentMessages.filter((message, index) => {
+				if (message.submittedAt === null || parentBeforeStrictUpperBound === null) return false;
+				if (message.submittedAt < parentBeforeStrictUpperBound) return true;
+				// 边界时刻（含 Antigravity 整秒同秒与非 Antigravity 精确同毫秒）仅将已与分叉子转录核对为
+				// 共同继承前缀的记录计入 before，既不把分叉后同秒父消息泄漏进 before，也不把边界继承消息双丢。
+				return message.submittedAt === parentBeforeStrictUpperBound && index < inheritedCommonPrefixLength;
+			});
+			if (
+				!isForkedSideSession &&
+				parentAgent === "antigravity" &&
+				parentBeforeStrictUpperBound !== null &&
+				parentMessages.some((message) => message.submittedAt === parentBeforeStrictUpperBound)
+			) {
+				warnings.push(
+					"Antigravity 转录时间仅精确到整秒，来源会话在侧会话创建同秒内的记录未计入起点前历史，请核对。",
+				);
+			}
 			if (parentMessages.some((message) => message.submittedAt === null))
 				warnings.push("部分来源会话消息缺少时间，未冒充已证明的起点前历史。");
 		} catch (error) {
@@ -189,48 +259,28 @@ export async function captureIndependentTaskSourceContext(input: {
 			);
 		}
 	} else if (!explicitlyFresh) warnings.push("无法定位侧会话起点之前的主会话原文；请核对缺失材料。");
-	const sourceAfterCutoff =
-		createdAt !== null && sourceIdentity.sourceAgentId === "antigravity"
-			? alignEpochMsFloorToAntigravitySecondPrecision(createdAt)
-			: createdAt;
-	const rawAfter =
-		(metadata?.taskConversationSessionContextSource === "forked_from_main_current_turn" ||
-			metadata?.taskConversationSessionContextSource === "forked_from_conversation_session") &&
-		sourceAfterCutoff !== null
+	const after =
+		isForkedSideSession && afterLowerBound !== null
 			? allSourceMessages.filter(
-					(message) => message.submittedAt === null || message.submittedAt >= sourceAfterCutoff,
+					(message, index) =>
+						index >= inheritedCommonPrefixLength &&
+						(message.submittedAt === null || message.submittedAt >= afterLowerBound),
 				)
 			: allSourceMessages;
-	// Antigravity 的 created_at 仅精确到整秒：若父会话消息与分叉发生在同一秒，
-	// 向下对齐后的边界秒会把已纳入 before 的上游消息重复匹配进 after；按 1:1 抵消该边界秒的上游消息。
-	let after = rawAfter;
+	const parentPrefixDivergedBeforeBoundary =
+		parentMessages !== null &&
+		afterLowerBound !== null &&
+		inheritedCommonPrefixLength < parentMessages.length &&
+		parentMessages[inheritedCommonPrefixLength]?.submittedAt !== null &&
+		(parentMessages[inheritedCommonPrefixLength]?.submittedAt ?? afterLowerBound) < afterLowerBound;
 	if (
+		isForkedSideSession &&
 		sourceIdentity.sourceAgentId === "antigravity" &&
-		createdAt !== null &&
-		sourceAfterCutoff !== null &&
-		sourceAfterCutoff < createdAt &&
-		before.length > 0
+		afterLowerBound !== null &&
+		(parentMessages === null || parentPrefixDivergedBeforeBoundary) &&
+		after.some((message) => message.submittedAt === afterLowerBound)
 	) {
-		const boundaryKey = (message: (typeof before)[number]) =>
-			`${message.role}\0${
-				message.role === "tool_reference" ? message.text.replace(message.reference, "") : message.text
-			}`;
-		const boundaryCounts = new Map<string, number>();
-		for (const message of before) {
-			if (message.submittedAt !== sourceAfterCutoff) continue;
-			const key = boundaryKey(message);
-			boundaryCounts.set(key, (boundaryCounts.get(key) ?? 0) + 1);
-		}
-		if (boundaryCounts.size > 0) {
-			after = rawAfter.filter((message) => {
-				if (message.submittedAt !== sourceAfterCutoff) return true;
-				const key = boundaryKey(message);
-				const remaining = boundaryCounts.get(key) ?? 0;
-				if (remaining <= 0) return true;
-				boundaryCounts.set(key, remaining - 1);
-				return false;
-			});
-		}
+		warnings.push("Antigravity 转录时间仅精确到整秒，且无法对照来源会话前缀，同秒边界消息归属请核对。");
 	}
 	if (!after.some((message) => message.role === "user")) {
 		warnings.push(

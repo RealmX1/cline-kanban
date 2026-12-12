@@ -302,138 +302,176 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 			taskCard: BoardCard;
 			boardColumnIdContainingTaskCard: BoardColumnId;
 			taskCardActionCommandKindInFlight: TaskCardActionCommandKind | null;
-		}): TaskCardActionHandlerBundle => ({
-			resolveTaskWorkspaceAbsoluteDirectoryPath: async (card) =>
-				(
-					await fetchTaskWorkspaceInfoForWorkspace(workspaceId, {
-						taskId: card.id,
-						baseRef: card.baseRef,
-						worktreeMode: card.worktreeMode,
-					})
-				).path,
-			onStartTask: (taskId) => {
-				void startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime({
-					workspaceId,
-					taskId,
-					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
-				}).then((result) => {
-					reportTaskCardActionCommandFailure("start the task", result);
-					// 与当前项目的启动同口径：runtime 受理了但没起成会话（含「已有对话，拒绝全新开局」）时把原因报出来。
-					if (
-						result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime" &&
-						(result.response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
-							result.response.agentSessionStartOutcome === "agent_session_start_failed" ||
-							result.response.agentSessionStartOutcome ===
-								"agent_session_has_prior_conversation_so_fresh_start_was_refused")
-					)
-						notifyError(result.response.agentSessionStartFailureMessage ?? "Could not start task session.");
-				});
-			},
-			onMoveToTrashTask: () => openTaskComment(workspaceId, taskCard),
-			onMoveToValidationTask: (taskId) => {
-				void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
-					workspaceId,
-					taskId,
-					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					targetBoardColumnId: "validation",
-				}).then((result) => reportTaskCardActionCommandFailure("move the task to Validation", result));
-			},
-			onMoveToReviewTask: (taskId) => {
-				// Validation → Review 是撤回验证这一步（纯看板重新归类）；In Progress → Review 是交还回合。
-				if (boardColumnIdContainingTaskCard === "validation") {
-					void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
-						workspaceId,
-						taskId,
-						expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-						targetBoardColumnId: "review",
-					}).then((result) => reportTaskCardActionCommandFailure("move the task back to Review", result));
-					return;
-				}
-				void moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime({
-					workspaceId,
-					taskId,
-					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-				}).then((result) => reportTaskCardActionCommandFailure("move the task to Review", result));
-			},
-			onRestoreFromTrashTask: (taskId) => {
-				void restoreTaskCardFromDoneIntoReviewResumingAgentSessionThroughRuntime({
-					workspaceId,
-					taskId,
-					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					agentTerminalGeometryForTaskSessionSpawn: resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
-				}).then((result) => reportTaskCardActionCommandFailure("重新打开已结案任务", result));
-			},
-			onDeleteTask: () => setPendingDeleteConfirmation({ workspaceId, taskCard }),
-			onCancelAutomaticTaskAction: (taskId) => {
-				void updateTaskCardFieldValuesThroughRuntime({
-					workspaceId,
-					taskId,
-					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					taskCardFieldValuePatch: { autoReviewEnabled: false },
-				}).then((result) => reportTaskCardActionCommandFailure("cancel the automatic action", result));
-			},
-			onSaveTitle: (taskId, title) => {
-				void updateTaskCardFieldValuesThroughRuntime({
-					workspaceId,
-					taskId,
-					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-					taskCardFieldValuePatch: { title: title.trim() === "" ? null : title },
-				}).then((result) => reportTaskCardActionCommandFailure("rename the task", result));
-			},
-			onEditTask: onRequestEditBacklogTaskCardInOtherProject
-				? (card) => onRequestEditBacklogTaskCardInOtherProject(workspaceId, card)
-				: undefined,
-			onRequestPinToTaskPinboard: () =>
-				onRequestPinTaskCardInOtherProjectToTaskPinboard
-					? onRequestPinTaskCardInOtherProjectToTaskPinboard(workspaceId, taskCard)
-					: setPendingPinReason({ workspaceId, taskCard }),
-			initiatives,
-			onSetTaskInitiative: parseRemoteProjectId(workspaceId)
-				? undefined
-				: (taskId, initiativeId) => {
-						void setTaskInitiativeMembershipOfTaskCardThroughRuntime({
-							workspaceId,
-							taskId,
-							initiativeId,
-							expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-						}).then((result) => reportTaskCardActionCommandFailure("更新 Initiative", result));
-					},
-			onSetTaskShelvingState: (taskId, isShelved) => {
-				void setTaskCardShelvingStateThroughRuntime({
-					workspaceId,
-					taskId,
-					isShelved,
-					expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-				}).then((result) => reportTaskCardActionCommandFailure("更新搁置状态", result));
-			},
-			onUnpinFromTaskPinboard: (taskId) =>
-				onUnpinTaskCardInOtherProjectFromTaskPinboard
-					? onUnpinTaskCardInOtherProjectFromTaskPinboard(workspaceId, taskId)
-					: void setTaskPinboardPinStateOfTaskCardThroughRuntime({
-							workspaceId,
-							taskId,
-							expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
-							taskPinboardPinChange: { taskPinboardPinAction: "unpin_task_card" },
-						}).then((result) => reportTaskCardActionCommandFailure("更新置顶状态", result)),
-			moveToTrashLoadingById: {
-				[taskCard.id]:
-					taskCardActionCommandKindInFlight === "move_task_card_into_done_stopping_sessions_and_deleting_worktree",
-			},
-			moveToValidationLoadingById: {
-				[taskCard.id]:
-					taskCardActionCommandKindInFlight ===
-					"move_task_card_between_non_trash_columns_without_session_side_effects",
-			},
-			// In Progress 卡交还回合、Validation 卡撤回验证（无会话副作用的移列）都由「移到 Review」按钮发起；
-			// 卡体按所在列只取其一，这里两种在途都算。
-			moveToReviewLoadingById: {
-				[taskCard.id]:
-					taskCardActionCommandKindInFlight === "move_task_card_into_review_by_handing_turn_to_user" ||
-					taskCardActionCommandKindInFlight ===
+		}): TaskCardActionHandlerBundle => {
+			const isRemoteWorkspace = Boolean(parseRemoteProjectId(workspaceId));
+			const projectForWorkspace = projects?.find((project) => project.id === workspaceId);
+			const owningPeer = projectForWorkspace?.owningPeerKanbanInstance;
+			const isPeerProjectWriteDisabled =
+				isRemoteWorkspace &&
+				(!owningPeer ||
+					owningPeer.reachabilityStatus !== "reachable" ||
+					owningPeer.grantedPermissionLevel === "read" ||
+					owningPeer.grantedPermissionLevel == null ||
+					owningPeer.peerProtocolVersionCompatible === false);
+			return {
+				resolveTaskWorkspaceAbsoluteDirectoryPath: async (card) =>
+					(
+						await fetchTaskWorkspaceInfoForWorkspace(workspaceId, {
+							taskId: card.id,
+							baseRef: card.baseRef,
+							worktreeMode: card.worktreeMode,
+						})
+					).path,
+				onStartTask: isPeerProjectWriteDisabled
+					? undefined
+					: (taskId) => {
+							void startTaskCardAgentSessionMovingItIntoInProgressThroughRuntime({
+								workspaceId,
+								taskId,
+								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+								agentTerminalGeometryForTaskSessionSpawn:
+									resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
+							}).then((result) => {
+								reportTaskCardActionCommandFailure("start the task", result);
+								// 与当前项目的启动同口径：runtime 受理了但没起成会话（含「已有对话，拒绝全新开局」）时把原因报出来。
+								if (
+									result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime" &&
+									(result.response.agentSessionStartOutcome === "task_worktree_ensure_failed" ||
+										result.response.agentSessionStartOutcome === "agent_session_start_failed" ||
+										result.response.agentSessionStartOutcome ===
+											"agent_session_has_prior_conversation_so_fresh_start_was_refused")
+								)
+									notifyError(
+										result.response.agentSessionStartFailureMessage ?? "Could not start task session.",
+									);
+							});
+						},
+				onMoveToTrashTask: isPeerProjectWriteDisabled ? undefined : () => openTaskComment(workspaceId, taskCard),
+				onMoveToValidationTask: isPeerProjectWriteDisabled
+					? undefined
+					: (taskId) => {
+							void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
+								workspaceId,
+								taskId,
+								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+								targetBoardColumnId: "validation",
+							}).then((result) => reportTaskCardActionCommandFailure("move the task to Validation", result));
+						},
+				onMoveToReviewTask: isPeerProjectWriteDisabled
+					? undefined
+					: (taskId) => {
+							// Validation → Review 是撤回验证这一步（纯看板重新归类）；In Progress → Review 是交还回合。
+							if (boardColumnIdContainingTaskCard === "validation") {
+								void moveTaskCardBetweenNonTrashColumnsThroughRuntime({
+									workspaceId,
+									taskId,
+									expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+									targetBoardColumnId: "review",
+								}).then((result) => reportTaskCardActionCommandFailure("move the task back to Review", result));
+								return;
+							}
+							void moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime({
+								workspaceId,
+								taskId,
+								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+							}).then((result) => reportTaskCardActionCommandFailure("move the task to Review", result));
+						},
+				onRestoreFromTrashTask: isPeerProjectWriteDisabled
+					? undefined
+					: (taskId) => {
+							void restoreTaskCardFromDoneIntoReviewResumingAgentSessionThroughRuntime({
+								workspaceId,
+								taskId,
+								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+								agentTerminalGeometryForTaskSessionSpawn:
+									resolveAgentTerminalGeometryForTaskSessionSpawn(taskId),
+							}).then((result) => reportTaskCardActionCommandFailure("重新打开已结案任务", result));
+						},
+				onDeleteTask: isPeerProjectWriteDisabled
+					? undefined
+					: () => setPendingDeleteConfirmation({ workspaceId, taskCard }),
+				onCancelAutomaticTaskAction: isPeerProjectWriteDisabled
+					? undefined
+					: (taskId) => {
+							void updateTaskCardFieldValuesThroughRuntime({
+								workspaceId,
+								taskId,
+								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+								taskCardFieldValuePatch: { autoReviewEnabled: false },
+							}).then((result) => reportTaskCardActionCommandFailure("cancel the automatic action", result));
+						},
+				onSaveTitle: isPeerProjectWriteDisabled
+					? undefined
+					: (taskId, title) => {
+							void updateTaskCardFieldValuesThroughRuntime({
+								workspaceId,
+								taskId,
+								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+								taskCardFieldValuePatch: { title: title.trim() === "" ? null : title },
+							}).then((result) => reportTaskCardActionCommandFailure("rename the task", result));
+						},
+				onEditTask:
+					isPeerProjectWriteDisabled || !onRequestEditBacklogTaskCardInOtherProject
+						? undefined
+						: (card) => onRequestEditBacklogTaskCardInOtherProject(workspaceId, card),
+				onRequestPinToTaskPinboard: isPeerProjectWriteDisabled
+					? undefined
+					: () =>
+							onRequestPinTaskCardInOtherProjectToTaskPinboard
+								? onRequestPinTaskCardInOtherProjectToTaskPinboard(workspaceId, taskCard)
+								: setPendingPinReason({ workspaceId, taskCard }),
+				initiatives,
+				onSetTaskInitiative: isRemoteWorkspace
+					? undefined
+					: (taskId, initiativeId) => {
+							void setTaskInitiativeMembershipOfTaskCardThroughRuntime({
+								workspaceId,
+								taskId,
+								initiativeId,
+								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+							}).then((result) => reportTaskCardActionCommandFailure("更新 Initiative", result));
+						},
+				onSetTaskShelvingState: isPeerProjectWriteDisabled
+					? undefined
+					: (taskId, isShelved) => {
+							void setTaskCardShelvingStateThroughRuntime({
+								workspaceId,
+								taskId,
+								isShelved,
+								expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+							}).then((result) => reportTaskCardActionCommandFailure("更新搁置状态", result));
+						},
+				onUnpinFromTaskPinboard: isPeerProjectWriteDisabled
+					? undefined
+					: (taskId) =>
+							onUnpinTaskCardInOtherProjectFromTaskPinboard
+								? onUnpinTaskCardInOtherProjectFromTaskPinboard(workspaceId, taskId)
+								: void setTaskPinboardPinStateOfTaskCardThroughRuntime({
+										workspaceId,
+										taskId,
+										expectedTaskIncarnationCreatedAtEpochMs: taskCard.createdAt,
+										taskPinboardPinChange: { taskPinboardPinAction: "unpin_task_card" },
+									}).then((result) => reportTaskCardActionCommandFailure("更新置顶状态", result)),
+				moveToTrashLoadingById: {
+					[taskCard.id]:
+						taskCardActionCommandKindInFlight ===
+						"move_task_card_into_done_stopping_sessions_and_deleting_worktree",
+				},
+				moveToValidationLoadingById: {
+					[taskCard.id]:
+						taskCardActionCommandKindInFlight ===
 						"move_task_card_between_non_trash_columns_without_session_side_effects",
-			},
-		}),
+				},
+				// In Progress 卡交还回合、Validation 卡撤回验证（无会话副作用的移列）都由「移到 Review」按钮发起；
+				// 卡体按所在列只取其一，这里两种在途都算。
+				moveToReviewLoadingById: {
+					[taskCard.id]:
+						taskCardActionCommandKindInFlight === "move_task_card_into_review_by_handing_turn_to_user" ||
+						taskCardActionCommandKindInFlight ===
+							"move_task_card_between_non_trash_columns_without_session_side_effects",
+				},
+			};
+		},
 		[
 			openTaskComment,
 			moveTaskCardInOtherProjectIntoDone,
@@ -442,6 +480,7 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 			onRequestPinTaskCardInOtherProjectToTaskPinboard,
 			onUnpinTaskCardInOtherProjectFromTaskPinboard,
 			initiatives,
+			projects,
 		],
 	);
 
@@ -573,6 +612,12 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 
 			<DeleteTaskDialog
 				task={pendingDeleteConfirmation?.taskCard ?? null}
+				owningPeerInstanceDisplayName={
+					pendingDeleteConfirmation
+						? (projects?.find((project) => project.id === pendingDeleteConfirmation.workspaceId)
+								?.owningPeerKanbanInstance?.displayName ?? null)
+						: null
+				}
 				onCancel={() => setPendingDeleteConfirmation(null)}
 				onConfirm={() => {
 					const confirmation = pendingDeleteConfirmation;
@@ -590,7 +635,20 @@ export function useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskS
 							selectedTaskIds: [confirmation.taskCard.id],
 						},
 						taskIdsExpectedToBeDeleted: [confirmation.taskCard.id],
-					}).then((result) => reportTaskCardActionCommandFailure("delete the task", result));
+					}).then((result) => {
+						reportTaskCardActionCommandFailure("delete the task", result);
+						if (result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime") {
+							for (const deleted of result.response.permanentlyDeletedTaskCards) {
+								const worktreeError = deleted.taskWorktreeDeletionResult.taskWorktreeDeletionErrorMessage;
+								if (worktreeError) {
+									showAppToast({
+										intent: "warning",
+										message: `任务已从看板删除，但工作树清理失败：${worktreeError}`,
+									});
+								}
+							}
+						}
+					});
 				}}
 			/>
 			<SkipValidationConfirmDialog
