@@ -4,10 +4,12 @@ import { z } from "zod";
 
 import {
 	buildCodexConversationStorageEnvironment,
+	isManagedCodexConversationStorageHome,
 	resolveManagedCodexNativeConfigurationArguments,
 	resolveMigratedCodexConversationHome,
 	withCodexConversationStorageOperationLock,
 } from "../codex-conversation-storage/codex-conversation-storage-home";
+import { resolvePreferredCodexBinary } from "../codex-conversation-storage/resolve-preferred-codex-binary";
 
 import { createCodexAppServerLfDelimitedUtf8ResponseDecoder } from "./codex-app-server-lf-delimited-utf8-response-decoder";
 import type { CodexAppServerRequestPort } from "./codex-native-conversation-history";
@@ -28,6 +30,7 @@ export async function withCodexAppServerRequestConnection<T>(
 		codexSqliteHomeDirectoryPath?: string;
 		codexConversationStorageNativeSessionId?: string;
 		experimentalApi?: boolean;
+		resolvePreferredBinary?: boolean;
 	},
 	operation: (connection: CodexAppServerRequestPort) => Promise<T>,
 ): Promise<T> {
@@ -49,14 +52,29 @@ export async function withCodexAppServerRequestConnection<T>(
 		);
 	// 这是本次操作自己的 stdio 子进程，不连接或停止共享 daemon。它只读取/分支原生历史，绝不 turn/start。
 	const sqliteHome = input.codexSqliteHomeDirectoryPath ?? home;
+	const callerEnvironment = input.environment ?? process.env;
 	const environment = {
-		...(input.environment ?? process.env),
+		...callerEnvironment,
 		...(home ? buildCodexConversationStorageEnvironment(home) : {}),
 		...(sqliteHome ? { CODEX_SQLITE_HOME: sqliteHome } : {}),
 	};
-	const binary = input.binary ?? "codex";
 	const explicitArguments = input.argumentsBeforeSubcommand ?? [];
 	const nativeConfigurationArguments = await resolveManagedCodexNativeConfigurationArguments(home, explicitArguments);
+	// 非受管目录（如跨实例传输的临时 stagingHome）不含 packages/app-server-daemon；
+	// 解析二进制时保持调用方原环境，避免同一核验内左右两端落到不同版本。
+	const binaryResolutionEnvironment =
+		home && isManagedCodexConversationStorageHome(home)
+			? { ...callerEnvironment, CODEX_HOME: home }
+			: callerEnvironment;
+	const requestedBinary = input.binary ?? "codex";
+	const binary =
+		input.resolvePreferredBinary === false
+			? requestedBinary
+			: await resolvePreferredCodexBinary({
+					binary: requestedBinary,
+					environment: binaryResolutionEnvironment,
+					cwd: input.workingDirectory,
+				});
 	const nativeLaunchArguments = [
 		...nativeConfigurationArguments.slice(0, -2),
 		...explicitArguments,
