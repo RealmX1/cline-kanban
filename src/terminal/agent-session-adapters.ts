@@ -1902,6 +1902,11 @@ const antigravityAdapter: AgentSessionAdapter = {
 		if (initialization && !isAntigravityConversationId(initialization.sourceSessionId)) {
 			throw new Error("Antigravity session initialization requires a valid conversation ID.");
 		}
+		const effectiveForkSourceNativeSessionId =
+			forkSourceNativeSessionId ??
+			(initialization?.sourceSessionReuseMode === "fork_existing_session"
+				? initialization.sourceSessionId
+				: undefined);
 		const mergedArguments = validateAndMergeAntigravityStartupArguments({
 			defaultArguments: input.args,
 			additionalArguments,
@@ -1991,11 +1996,6 @@ const antigravityAdapter: AgentSessionAdapter = {
 			};
 		}
 		const prompt = prependTaskSessionGuidanceToPrompt(input).trim();
-		const effectiveForkSourceNativeSessionId =
-			forkSourceNativeSessionId ??
-			(initialization?.sourceSessionReuseMode === "fork_existing_session"
-				? initialization.sourceSessionId
-				: undefined);
 		if (effectiveForkSourceNativeSessionId) {
 			const forked = await forkAntigravityNativeConversationSession({
 				binary: input.binary,

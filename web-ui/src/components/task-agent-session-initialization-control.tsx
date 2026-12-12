@@ -1,6 +1,6 @@
 import * as Popover from "@radix-ui/react-popover";
 import { GitFork, History, LoaderCircle, RefreshCw, Search } from "lucide-react";
-import { type ReactElement, useCallback, useEffect, useId, useState } from "react";
+import { type KeyboardEvent, type ReactElement, useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -44,8 +44,18 @@ export function TaskAgentSessionInitializationControl({
 }): ReactElement | null {
 	const effectiveAgentId = agentId ?? defaultAgentId;
 	const initializableAgentId = isSessionInitializableAgentId(effectiveAgentId) ? effectiveAgentId : null;
+	const supportsFork = initializableAgentId !== "cursor";
 	const sessionIdInputId = useId();
+	const reuseBehaviorLabelId = useId();
 	const [sessionIdInputValue, setSessionIdInputValue] = useState(value?.sourceSessionId ?? "");
+	const [selectedReuseMode, setSelectedReuseMode] = useState<RuntimeTaskAgentSessionInitializationReuseMode>(
+		value?.sourceSessionReuseMode ?? "resume_existing_session",
+	);
+	const previousValueRef = useRef<RuntimeTaskAgentSessionInitialization | undefined>(value);
+	const previousEffectiveAgentIdRef = useRef<RuntimeAgentId | null | undefined>(effectiveAgentId);
+	const clearingViaInputRef = useRef(false);
+	const resumeRadioRef = useRef<HTMLButtonElement | null>(null);
+	const forkRadioRef = useRef<HTMLButtonElement | null>(null);
 	const [showValidationError, setShowValidationError] = useState(false);
 	const [isSessionBrowserOpen, setIsSessionBrowserOpen] = useState(false);
 	const [sessionSearchScope, setSessionSearchScope] =
@@ -63,12 +73,45 @@ export function TaskAgentSessionInitializationControl({
 	}, [value?.sourceSessionId]);
 
 	useEffect(() => {
+		const previousValue = previousValueRef.current;
+		previousValueRef.current = value;
+		if (value?.sourceSessionReuseMode) {
+			clearingViaInputRef.current = false;
+			setSelectedReuseMode(value.sourceSessionReuseMode);
+			return;
+		}
+		if (previousValue !== undefined && value === undefined) {
+			if (clearingViaInputRef.current) {
+				clearingViaInputRef.current = false;
+				return;
+			}
+			setSelectedReuseMode("resume_existing_session");
+		}
+	}, [value]);
+
+	useEffect(() => {
+		const previousAgentId = previousEffectiveAgentIdRef.current;
+		previousEffectiveAgentIdRef.current = effectiveAgentId;
+		if (previousAgentId !== effectiveAgentId) {
+			clearingViaInputRef.current = false;
+			setSelectedReuseMode(
+				value && value.sourceAgentId === effectiveAgentId
+					? value.sourceSessionReuseMode
+					: "resume_existing_session",
+			);
+		}
 		if (value && value.sourceAgentId !== effectiveAgentId) {
 			onChange(undefined);
 			setSessionIdInputValue("");
 			setShowValidationError(false);
 		}
 	}, [effectiveAgentId, onChange, value]);
+
+	useEffect(() => {
+		if (!supportsFork && selectedReuseMode !== "resume_existing_session") {
+			setSelectedReuseMode("resume_existing_session");
+		}
+	}, [selectedReuseMode, supportsFork]);
 
 	const loadAvailableSessions = useCallback(
 		async ({
@@ -124,6 +167,10 @@ export function TaskAgentSessionInitializationControl({
 		return null;
 	}
 
+	const effectiveReuseMode: RuntimeTaskAgentSessionInitializationReuseMode = supportsFork
+		? (value?.sourceSessionReuseMode ?? selectedReuseMode)
+		: "resume_existing_session";
+
 	const commitSessionId = (
 		sourceSessionId: string,
 		sourceSessionWorkingDirectoryPath?: string,
@@ -133,7 +180,7 @@ export function TaskAgentSessionInitializationControl({
 		onChange({
 			sourceAgentId: initializableAgentId,
 			sourceSessionId,
-			sourceSessionReuseMode: value?.sourceSessionReuseMode ?? "resume_existing_session",
+			sourceSessionReuseMode: effectiveReuseMode,
 			...(sourceSessionWorkingDirectoryPath ? { sourceSessionWorkingDirectoryPath } : {}),
 			...(codexConversationStorageHomeDirectoryPath ? { codexConversationStorageHomeDirectoryPath } : {}),
 		});
@@ -144,10 +191,14 @@ export function TaskAgentSessionInitializationControl({
 		setSessionIdInputValue(nextRawValue);
 		const sourceSessionId = nextRawValue.trim();
 		if (!sourceSessionId) {
+			if (value !== undefined) {
+				clearingViaInputRef.current = true;
+			}
 			onChange(undefined);
 			setShowValidationError(false);
 			return;
 		}
+		clearingViaInputRef.current = false;
 		if (!SESSION_UUID_PATTERN.test(sourceSessionId)) {
 			return;
 		}
@@ -155,11 +206,50 @@ export function TaskAgentSessionInitializationControl({
 	};
 
 	const updateReuseMode = (sourceSessionReuseMode: RuntimeTaskAgentSessionInitializationReuseMode): void => {
+		if (sourceSessionReuseMode === "fork_existing_session" && !supportsFork) {
+			return;
+		}
+		setSelectedReuseMode(sourceSessionReuseMode);
 		if (!value) {
 			return;
 		}
 		onChange({ ...value, sourceSessionReuseMode });
 	};
+
+	const handleReuseModeKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
+		if (
+			event.key !== "ArrowLeft" &&
+			event.key !== "ArrowRight" &&
+			event.key !== "ArrowUp" &&
+			event.key !== "ArrowDown"
+		) {
+			return;
+		}
+		event.preventDefault();
+		if (!supportsFork) {
+			return;
+		}
+		const nextMode: RuntimeTaskAgentSessionInitializationReuseMode =
+			effectiveReuseMode === "resume_existing_session" ? "fork_existing_session" : "resume_existing_session";
+		updateReuseMode(nextMode);
+		const targetRef = nextMode === "resume_existing_session" ? resumeRadioRef : forkRadioRef;
+		targetRef.current?.focus();
+	};
+
+	const reuseModeHelpText =
+		initializableAgentId === "cursor"
+			? "Cursor resumes the original chat; Kanban copies its local chat store into the task workspace and leaves the source chat untouched. Native forking is unavailable for Cursor."
+			: initializableAgentId === "antigravity"
+				? effectiveReuseMode === "fork_existing_session"
+					? "Google Antigravity creates an independent branch via ACP session/fork, leaving the source conversation untouched. Turn 1 typically does not reuse the parent session's prompt cache (normal caching resumes from turn 2)."
+					: 'Google Antigravity resumes the selected conversation directly via --conversation, appending to the original session. Choose "Fork into a new session" above to branch without modifying the source conversation.'
+				: initializableAgentId === "claude"
+					? effectiveReuseMode === "fork_existing_session"
+						? "Claude forks the selected session into a new independent session; Kanban links its transcript into the task workspace without modifying the source session."
+						: 'Claude resumes the selected session directly; Kanban links its transcript into the task workspace. Choose "Fork into a new session" above to keep the source session independent.'
+					: effectiveReuseMode === "fork_existing_session"
+						? "Codex forks the selected session into a new independent session, leaving the source session untouched."
+						: 'Codex resumes the original session directly. Choose "Fork into a new session" above to branch while keeping the source session independent.';
 
 	const hasInvalidSessionId =
 		sessionIdInputValue.trim().length > 0 && !SESSION_UUID_PATTERN.test(sessionIdInputValue.trim());
@@ -170,8 +260,8 @@ export function TaskAgentSessionInitializationControl({
 				<History size={14} className="text-text-secondary" />
 				Initialize agent session
 			</div>
-			<div className="flex items-start gap-2 max-sm:flex-col">
-				<div className="min-w-0 flex-1">
+			<div className="space-y-2.5">
+				<div className="min-w-0">
 					<label htmlFor={sessionIdInputId} className="mb-1 block text-[11px] text-text-secondary">
 						Session ID <span className="text-text-tertiary">(optional)</span>
 					</label>
@@ -320,33 +410,96 @@ export function TaskAgentSessionInitializationControl({
 						<p className="mt-1 text-[11px] text-status-red">Enter a complete session UUID.</p>
 					) : null}
 				</div>
-				<div className="w-48 max-sm:w-full">
-					<span className="mb-1 block text-[11px] text-text-secondary">Reuse behavior</span>
-					<NativeSelect
-						size="sm"
-						value={value?.sourceSessionReuseMode ?? "resume_existing_session"}
-						disabled={!value || initializableAgentId === "cursor"}
-						onChange={(event) =>
-							updateReuseMode(event.currentTarget.value as RuntimeTaskAgentSessionInitializationReuseMode)
-						}
-						className="w-full"
+				<div>
+					<span id={reuseBehaviorLabelId} className="mb-1 block text-[11px] text-text-secondary">
+						Reuse behavior
+					</span>
+					<div
+						role="radiogroup"
+						aria-labelledby={reuseBehaviorLabelId}
+						className="grid grid-cols-2 gap-2 max-sm:grid-cols-1"
 					>
-						<option value="resume_existing_session">Resume existing session</option>
-						{initializableAgentId !== "cursor" ? (
-							<option value="fork_existing_session">Fork into a new session</option>
-						) : null}
-					</NativeSelect>
+						<button
+							ref={resumeRadioRef}
+							type="button"
+							role="radio"
+							aria-checked={effectiveReuseMode === "resume_existing_session"}
+							tabIndex={effectiveReuseMode === "resume_existing_session" ? 0 : -1}
+							onClick={() => updateReuseMode("resume_existing_session")}
+							onKeyDown={handleReuseModeKeyDown}
+							className={`flex items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-focus ${
+								effectiveReuseMode === "resume_existing_session"
+									? "border-accent bg-accent/10 text-text-primary"
+									: "border-border bg-surface-1 text-text-secondary hover:border-border-bright hover:text-text-primary"
+							}`}
+						>
+							<span
+								aria-hidden="true"
+								className={`mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border ${
+									effectiveReuseMode === "resume_existing_session" ? "border-accent" : "border-border-bright"
+								}`}
+							>
+								{effectiveReuseMode === "resume_existing_session" ? (
+									<span className="size-1.5 rounded-full bg-accent" />
+								) : null}
+							</span>
+							<span className="min-w-0 flex-1">
+								<span className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium leading-4">
+									<span>Resume existing session</span>
+									<span className="rounded bg-surface-3 px-1 py-0.5 text-[10px] font-normal text-text-secondary">
+										Default
+									</span>
+								</span>
+								<span className="mt-0.5 block text-[11px] leading-4 text-text-secondary">
+									{initializableAgentId === "cursor"
+										? "Copies local chat store into workspace"
+										: "Continues the original session directly"}
+								</span>
+							</span>
+						</button>
+						<button
+							ref={forkRadioRef}
+							type="button"
+							role="radio"
+							aria-checked={effectiveReuseMode === "fork_existing_session"}
+							tabIndex={supportsFork && effectiveReuseMode === "fork_existing_session" ? 0 : -1}
+							disabled={!supportsFork}
+							onClick={() => updateReuseMode("fork_existing_session")}
+							onKeyDown={handleReuseModeKeyDown}
+							className={`flex items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-focus ${
+								!supportsFork
+									? "cursor-not-allowed border-border bg-surface-1/60 text-text-tertiary opacity-65"
+									: effectiveReuseMode === "fork_existing_session"
+										? "border-accent bg-accent/10 text-text-primary"
+										: "border-border bg-surface-1 text-text-secondary hover:border-border-bright hover:text-text-primary"
+							}`}
+						>
+							<span
+								aria-hidden="true"
+								className={`mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border ${
+									effectiveReuseMode === "fork_existing_session" ? "border-accent" : "border-border-bright"
+								}`}
+							>
+								{effectiveReuseMode === "fork_existing_session" ? (
+									<span className="size-1.5 rounded-full bg-accent" />
+								) : null}
+							</span>
+							<span className="min-w-0 flex-1">
+								<span className="flex flex-wrap items-center gap-1 text-[12px] font-medium leading-4">
+									<GitFork size={12} className="shrink-0" />
+									<span>Fork into a new session</span>
+								</span>
+								<span className="mt-0.5 block text-[11px] leading-4 text-text-secondary">
+									{!supportsFork ? "Unavailable for Cursor" : "Branches into an independent session"}
+								</span>
+							</span>
+						</button>
+					</div>
 				</div>
 			</div>
 			<p className="mt-2 flex items-start gap-1.5 text-[11px] leading-4 text-text-secondary">
 				<GitFork size={13} className="mt-0.5 shrink-0" />
-				{initializableAgentId === "cursor"
-					? "Cursor resumes the original chat; Kanban copies its local chat store into the task workspace and leaves the source chat untouched."
-					: initializableAgentId === "antigravity"
-						? "Google Antigravity resumes the selected conversation directly or forks it into a new independent conversation via native ACP session/fork."
-						: initializableAgentId === "claude"
-							? "Claude resumes or forks the selected session; Kanban links its transcript into the task workspace."
-							: "Resume continues the original session. Fork keeps the source session independent."}
+				<span>{reuseModeHelpText}</span>
 			</p>
 		</div>
 	);

@@ -18,9 +18,17 @@ import {
 } from "../codex-native-session-protocol/codex-native-conversation-history";
 import type { RuntimeTaskAgentSessionInitialization, RuntimeTaskSessionSummary } from "../core/api-contract";
 import { forkAntigravityNativeConversationSession } from "../terminal/antigravity-native-session-fork";
+export interface FreezeIndependentTaskConversationSeedOptions {
+	antigravityBinary?: string;
+	antigravityHomeDirectoryPath?: string;
+	forkAntigravitySession?: typeof forkAntigravityNativeConversationSession;
+}
 
 /** 只复制原生历史，不发起模型回合；后续新任务再从这个不可变种子 fork。 */
-export async function freezeIndependentTaskConversationSeed(summary: RuntimeTaskSessionSummary): Promise<{
+export async function freezeIndependentTaskConversationSeed(
+	summary: RuntimeTaskSessionSummary,
+	options?: FreezeIndependentTaskConversationSeedOptions,
+): Promise<{
 	seed: RuntimeTaskAgentSessionInitialization | null;
 	unavailableReason: string | null;
 }> {
@@ -99,19 +107,24 @@ export async function freezeIndependentTaskConversationSeed(summary: RuntimeTask
 		};
 	}
 	if (identity.sourceAgentId === "antigravity") {
-		const homeDirectoryPath = identity.transcriptPath
-			? (deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
-					identity.transcriptPath,
-					identity.nativeSessionId,
-				) ?? getAntigravityUserHomeDirectoryPath())
-			: getAntigravityUserHomeDirectoryPath();
+		const homeDirectoryPath =
+			options?.antigravityHomeDirectoryPath ??
+			(identity.transcriptPath
+				? deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
+						identity.transcriptPath,
+						identity.nativeSessionId,
+					)
+				: null) ??
+			getAntigravityUserHomeDirectoryPath();
+		const forkAntigravity = options?.forkAntigravitySession ?? forkAntigravityNativeConversationSession;
 		try {
-			const forked = await forkAntigravityNativeConversationSession({
+			const forked = await forkAntigravity({
+				...(options?.antigravityBinary !== undefined ? { binary: options.antigravityBinary } : {}),
 				sourceNativeSessionId: identity.nativeSessionId,
 				cwd: summary.workspacePath,
 				homeDirectoryPath,
 			});
-			if (forked.childNativeSessionId === identity.nativeSessionId) {
+			if (forked.childNativeSessionId.toLowerCase() === identity.nativeSessionId.toLowerCase()) {
 				return { seed: null, unavailableReason: "原生分支没有取得独立身份。" };
 			}
 			return {
