@@ -96,11 +96,17 @@ export function projectIndependentTaskCreationTranscript(
 		const payload = readTranscriptRecord(record.payload) ?? record;
 		const message = readTranscriptRecord(payload.message) ?? payload;
 		const reference = `${referencePrefix}:${sourceLineNumbers?.[index] ?? index + 1}`;
-		const rawTime = record.timestamp ?? record.createdAt;
+		const rawTime = record.timestamp ?? record.createdAt ?? record.created_at;
 		const timestamp =
 			typeof rawTime === "number" ? rawTime : typeof rawTime === "string" ? Date.parse(rawTime) : Number.NaN;
 		const nativeMessageId =
-			typeof record.uuid === "string" ? record.uuid : typeof payload.id === "string" ? payload.id : null;
+			typeof record.uuid === "string"
+				? record.uuid
+				: typeof payload.id === "string"
+					? payload.id
+					: agentId === "antigravity" && typeof record.step_index === "number"
+						? String(record.step_index)
+						: null;
 		const append = (role: IndependentTaskCreationContextMessage["role"], text: string) => {
 			if (!text.trim()) return;
 			const previous = messages.at(-1);
@@ -124,6 +130,41 @@ export function projectIndependentTaskCreationTranscript(
 			});
 			lastEnvelopeKind = String(record.type ?? "");
 		};
+		if (agentId === "antigravity") {
+			if (record.source === "USER_EXPLICIT" && record.type === "USER_INPUT") {
+				const user = extractSubmittedUserPromptFromTranscriptRecord("antigravity", record);
+				if (user) append("user", user.text);
+				continue;
+			}
+			if (record.source === "MODEL" && record.type === "PLANNER_RESPONSE") {
+				if (typeof record.content === "string" && record.content.trim()) {
+					append("assistant", record.content);
+				}
+				if (Array.isArray(record.tool_calls)) {
+					for (const rawCall of record.tool_calls) {
+						const call = readTranscriptRecord(rawCall);
+						if (!call) continue;
+						const toolName = typeof call.name === "string" && call.name.trim() ? call.name : "";
+						if (toolName === "ask_question") {
+							const rawArgs = call.args ?? call.arguments ?? call.input;
+							append("assistant", JSON.stringify(parseObject(rawArgs) ?? {}));
+						} else {
+							append("tool_reference", `工具调用 ${toolName}；原文引用 ${reference}`);
+						}
+					}
+				}
+				continue;
+			}
+			if (record.source === "MODEL" && record.type === "GENERIC") {
+				const hasContent = typeof record.content === "string" && record.content.trim().length > 0;
+				const hasError = typeof record.error === "string" && record.error.trim().length > 0;
+				if (hasContent || hasError) {
+					append("tool_reference", `工具结果原文引用 ${reference}`);
+				}
+				continue;
+			}
+			continue;
+		}
 		const user = extractSubmittedUserPromptFromTranscriptRecord(agentId, record);
 		if (user) append("user", user.text);
 		if (message.role === "assistant" || (record.type === "event_msg" && payload.type === "agent_message")) {

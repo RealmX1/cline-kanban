@@ -995,12 +995,6 @@ function resolveTaskAgentSessionInitialization(
 		) {
 			throw new Error("Cursor Agent does not support forking existing sessions.");
 		}
-		if (
-			explicitInitialization.sourceAgentId === "antigravity" &&
-			explicitInitialization.sourceSessionReuseMode === "fork_existing_session"
-		) {
-			throw new Error("Google Antigravity does not support forking existing sessions.");
-		}
 		return explicitInitialization;
 	}
 	const legacyParentSessionId = normalizeParentSessionId(input.parentSessionId);
@@ -1908,6 +1902,11 @@ const antigravityAdapter: AgentSessionAdapter = {
 		if (initialization && !isAntigravityConversationId(initialization.sourceSessionId)) {
 			throw new Error("Antigravity session initialization requires a valid conversation ID.");
 		}
+		const effectiveForkSourceNativeSessionId =
+			forkSourceNativeSessionId ??
+			(initialization?.sourceSessionReuseMode === "fork_existing_session"
+				? initialization.sourceSessionId
+				: undefined);
 		const mergedArguments = validateAndMergeAntigravityStartupArguments({
 			defaultArguments: input.args,
 			additionalArguments,
@@ -1967,7 +1966,8 @@ const antigravityAdapter: AgentSessionAdapter = {
 			managedTitleSetting,
 		});
 		const managedPrefixArgs = ["--settings", JSON.stringify(settings)];
-		if (mode === "plan" && !mergedArguments.hasExplicitMode) managedPrefixArgs.push("--mode=plan");
+		const injectedPlanModeFlag = mode === "plan" && !mergedArguments.hasExplicitMode;
+		if (injectedPlanModeFlag) managedPrefixArgs.push("--mode=plan");
 		if (
 			permissionMode === "bypass_all_permission_prompts" &&
 			mergedArguments.explicitDangerouslySkipPermissionsState === null
@@ -1997,10 +1997,10 @@ const antigravityAdapter: AgentSessionAdapter = {
 			};
 		}
 		const prompt = prependTaskSessionGuidanceToPrompt(input).trim();
-		if (forkSourceNativeSessionId) {
+		if (effectiveForkSourceNativeSessionId) {
 			const forked = await forkAntigravityNativeConversationSession({
 				binary: input.binary,
-				sourceNativeSessionId: forkSourceNativeSessionId,
+				sourceNativeSessionId: effectiveForkSourceNativeSessionId,
 				cwd: input.cwd,
 				homeDirectoryPath: homeDirectory,
 				env: input.env,
@@ -2075,7 +2075,20 @@ const antigravityAdapter: AgentSessionAdapter = {
 			};
 		}
 		// Keep argv under OS command-line limits, including quoting overhead on Windows.
-		if (Buffer.byteLength(prompt, "utf8") > 12 * 1024) {
+		// Additionally, `agy --mode=plan --prompt-interactive=<PROMPT>` bypasses the interactive TUI
+		// slash-command parser and never expands `/plan` (`<PLAN>` protocol injection) on turn 0,
+		// even when the prompt itself starts with `/plan `. Deliver plan-mode startup prompts via
+		// deferred TUI bracketed paste so `agy` expands `/plan` natively.
+		const effectiveAgentMode =
+			mergedArguments.explicitModeValue !== null
+				? mergedArguments.explicitModeValue.trim().toLowerCase()
+				: injectedPlanModeFlag
+					? "plan"
+					: typeof settings.agentMode === "string"
+						? settings.agentMode.trim().toLowerCase()
+						: "";
+		const isEffectivePlanMode = effectiveAgentMode === "plan";
+		if (prompt && (isEffectivePlanMode || Buffer.byteLength(prompt, "utf8") > 12 * 1024)) {
 			return {
 				args: baseArgs,
 				env: {},

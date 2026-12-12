@@ -59,12 +59,14 @@ export function readAntigravityStartupPromptEvidence(input: {
 		if (!metadata.isFile() || Math.ceil(metadata.birthtimeMs) < input.processSpawnedAtMs) return false;
 		const database = new Database(path, { readonly: true, fileMustExist: true, timeout: 0 });
 		try {
+			// Expanded `/plan` slash-command protocol (`<PLAN>`) adds ~4 KiB even to short prompts;
+			// keep a generous bounded overhead ceiling so valid turn-0 records are never filtered out.
 			const step = database
 				.prepare(
 					"SELECT step_payload FROM steps WHERE idx = 0 AND step_type = 14 AND status = 3 AND step_format = 0 AND length(step_payload) <= ?",
 				)
 				.pluck()
-				.get(Buffer.byteLength(input.expectedPrompt, "utf8") * 3 + 8 * 1024);
+				.get(Buffer.byteLength(input.expectedPrompt, "utf8") * 3 + 16 * 1024);
 			if (!Buffer.isBuffer(step)) return false;
 			const userInput = readUniqueLengthDelimitedField(step, 19);
 			if (!userInput) return false;

@@ -1,5 +1,45 @@
 import { z } from "zod";
+import { getRuntimeLaunchSupportedAgentCatalog } from "./agent-catalog";
 import { PERSISTENT_KANBAN_INSTANCE_ID_PATTERN } from "./peer-kanban-instance-qualified-workspace-id";
+import { type RuntimeAgentId, runtimeAgentIdSchema } from "./runtime-agent-id-schema";
+
+const PEER_ADVERTISED_LAUNCH_SUPPORTED_AGENT_ID_SET = new Set<RuntimeAgentId>(
+	getRuntimeLaunchSupportedAgentCatalog().map((entry) => entry.id),
+);
+
+// 跨实例协议 v1 的向前兼容 Agent ID 解析：只接受当前可启动目录内的 Agent ID（排除已退役的 cline、
+// 未开放启动的 gemini / opencode，以及较新所属实例新增的未知 Agent ID）。来访方不能因此整包拒绝握手或
+// 丢弃状态流帧——非可启动/未知默认 Agent 降级为 null，非可启动/未知已安装项过滤忽略。
+export const peerAdvertisedDefaultAgentIdWireSchema = z
+	.string()
+	.nullable()
+	.transform((value): RuntimeAgentId | null => {
+		if (value === null) return null;
+		const parsed = runtimeAgentIdSchema.safeParse(value);
+		return parsed.success && PEER_ADVERTISED_LAUNCH_SUPPORTED_AGENT_ID_SET.has(parsed.data) ? parsed.data : null;
+	})
+	.optional();
+
+export const peerAdvertisedInstalledAgentIdsWireSchema = z
+	.array(z.string())
+	.transform((values): RuntimeAgentId[] => {
+		const seen = new Set<RuntimeAgentId>();
+		const filtered: RuntimeAgentId[] = [];
+		for (const value of values) {
+			const parsed = runtimeAgentIdSchema.safeParse(value);
+			if (
+				!parsed.success ||
+				!PEER_ADVERTISED_LAUNCH_SUPPORTED_AGENT_ID_SET.has(parsed.data) ||
+				seen.has(parsed.data)
+			) {
+				continue;
+			}
+			seen.add(parsed.data);
+			filtered.push(parsed.data);
+		}
+		return filtered;
+	})
+	.optional();
 
 // 跨实例访问（peer instance access）的契约。术语：
 // - 所属实例（owning instance）：任务与会话所在、保存权威状态并执行写操作的实例。
@@ -252,6 +292,9 @@ export const peerKanbanInstanceIngressHandshakeResponseSchema = z.object({
 	acceptsNewTasksFromPeerInstances: z.boolean(),
 	// 不认识跨实例认领的所属实例不会报这个字段，也不会受理认领。
 	releasesTasksToPeerInstances: z.boolean().default(false),
+	// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（可选且对未知 Agent ID 向前兼容）。
+	defaultAgentId: peerAdvertisedDefaultAgentIdWireSchema,
+	installedAgentIds: peerAdvertisedInstalledAgentIdsWireSchema,
 });
 export type PeerKanbanInstanceIngressHandshakeResponse = z.infer<
 	typeof peerKanbanInstanceIngressHandshakeResponseSchema

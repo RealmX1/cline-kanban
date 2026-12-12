@@ -389,6 +389,7 @@ function clearUnspawnedBacklogStartLaunchEvidence(operation: BacklogTaskStartRea
 	operation.agentProcessLaunchMayHaveBegunAtEpochMs = null;
 	operation.agentProcessLaunchConfirmedAtEpochMs = undefined;
 	operation.launchingSessionSnapshot = null;
+	operation.launchedWithoutInitialPrompt = undefined;
 	operation.initialPromptSha256 = null;
 	operation.handedInitialPromptSha256 = null;
 }
@@ -619,7 +620,7 @@ export function createTaskCardActionApi(
 		failureMessageFallback: string,
 		beforeAgentProcessLaunch?: (
 			launchingSummary: RuntimeTaskSessionSummary,
-			launchContext?: { startupPromptTextAsHandedToAgent?: string },
+			launchContext?: { startupPromptTextAsHandedToAgent?: string; beforeNativeForkPreparation?: boolean },
 		) => Promise<void>,
 		backlogTaskStartReadinessOperationId?: string,
 		startAuthorization?: Parameters<RuntimeTrpcContext["runtimeApi"]["startTaskSession"]>[4],
@@ -1831,8 +1832,13 @@ export function createTaskCardActionApi(
 									: "start_failed";
 						if (acceptedInitialPrompt) readinessOperation.startRequested = false;
 						readinessOperation.review.summary = acceptedInitialPrompt
-							? "已核对原启动和 Initial Prompt 接受事实。"
-							: (outcome.agentSessionStartFailureMessage ?? "等待核验原会话是否已接受 Initial Prompt。");
+							? readinessOperation.launchedWithoutInitialPrompt
+								? "已核对原会话启动事实（无 Initial Prompt）。"
+								: "已核对原启动和 Initial Prompt 接受事实。"
+							: (outcome.agentSessionStartFailureMessage ??
+								(readinessOperation.launchedWithoutInitialPrompt
+									? "等待核验原会话启动事实。"
+									: "等待核验原会话是否已接受 Initial Prompt。"));
 						await writeBacklogTaskStartReadinessOperation(readinessOperation);
 						await publishStartOperationReview(foundAfterMovement.taskCard, readinessOperation);
 					}
@@ -1905,12 +1911,54 @@ export function createTaskCardActionApi(
 									throw new Error("实际启动目录已变化，原复核不再授权启动。");
 								await revalidateReadiness(latest.taskCard, latest.boardColumnId, ensured.path);
 								if (!readinessOperation) throw new Error("启动操作不存在。");
+								if (launchContext?.beforeNativeForkPreparation) {
+									// Antigravity 原生 session/fork 前仅做只读资格与 Stop 复核，
+									// 绝不提前写入 launching 或 agentProcessLaunchMayHaveBegunAtEpochMs，
+									// 防止 fork 期间取消/崩溃使卡片卡死在 waiting_for_evidence。
+									try {
+										const latestCardBeforeFork =
+											await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
+												workspaceScope,
+												input.taskId,
+												initialFound.taskCard.createdAt,
+											);
+										assertBacklogTaskStartInputStillCurrent(
+											readinessOperation,
+											latestCardBeforeFork.taskCard,
+											latestCardBeforeFork.boardColumnId,
+										);
+										assertBacklogTaskStartNotStoppedAtLaunchBoundary(readinessOperation);
+									} catch (error) {
+										try {
+											const afterForkPreCheckFailure =
+												await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
+													workspaceScope,
+													input.taskId,
+													initialFound.taskCard.createdAt,
+												);
+											await revalidateReadiness(
+												afterForkPreCheckFailure.taskCard,
+												afterForkPreCheckFailure.boardColumnId,
+											);
+										} catch {
+											/* 补证保留具体的 Stop 或失效状态。 */
+										}
+										await writeBacklogTaskStartReadinessOperation(readinessOperation);
+										throw error;
+									}
+									return;
+								}
 								readinessOperation.review.phase = "launching";
 								readinessOperation.launchingSessionSnapshot = launchingSummary;
-								readinessOperation.initialPromptSha256 = submittedPromptSha256(
-									buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? "",
-								);
-								const handedStartupPromptText = launchContext?.startupPromptTextAsHandedToAgent?.trim();
+								const rawInitialPromptText = (
+									buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? ""
+								).trim();
+								const handedStartupPromptText = launchContext?.startupPromptTextAsHandedToAgent?.trim() ?? "";
+								readinessOperation.launchedWithoutInitialPrompt =
+									!rawInitialPromptText && !handedStartupPromptText;
+								readinessOperation.initialPromptSha256 = rawInitialPromptText
+									? submittedPromptSha256(rawInitialPromptText)
+									: null;
 								readinessOperation.handedInitialPromptSha256 = handedStartupPromptText
 									? submittedPromptSha256(handedStartupPromptText)
 									: null;
@@ -1962,12 +2010,33 @@ export function createTaskCardActionApi(
 									throw error;
 								}
 							}
-						: beforeAgentProcessLaunch,
+						: beforeAgentProcessLaunch
+							? async (_launchingSummary, launchContext) => {
+									if (launchContext?.beforeNativeForkPreparation) return;
+									await beforeAgentProcessLaunch();
+								}
+							: undefined,
 					readinessOperation?.review.operationId,
 				);
 				if (!started.ok) {
 					if (readinessOperation && started.agentProcessConfirmedNotSpawned) {
 						clearUnspawnedBacklogStartLaunchEvidence(readinessOperation);
+					}
+					if (
+						readinessOperation &&
+						!["stopped", "invalidated"].includes(readinessOperation.review.phase) &&
+						readinessOperation.agentProcessLaunchMayHaveBegunAtEpochMs === null
+					) {
+						try {
+							const afterStartFailure = await readTaskCardWithPersistedSessionSummaryOutsideBoardLock(
+								workspaceScope,
+								input.taskId,
+								initialFound.taskCard.createdAt,
+							);
+							await revalidateReadiness(afterStartFailure.taskCard, afterStartFailure.boardColumnId);
+						} catch {
+							/* 补证保留具体的 Stop 或失效状态。 */
+						}
 					}
 					return await buildResponse({
 						agentSessionStartOutcome: "agent_session_start_failed",

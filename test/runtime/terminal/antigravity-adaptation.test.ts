@@ -52,6 +52,7 @@ import {
 	validateAndMergeAntigravityStartupArguments,
 } from "../../../src/terminal/antigravity-additional-startup-arguments";
 import { hasAntigravityWorkspaceTrustPrompt } from "../../../src/terminal/antigravity-workspace-trust";
+import { PtyAgentProcessConfirmedNotSpawnedError } from "../../../src/terminal/pty-agent-process-confirmed-not-spawned-error";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import type {
 	HostedTerminalPtyProcessSpawnRequest,
@@ -1021,7 +1022,7 @@ describe("Antigravity 实时就绪门控与空框首条投递确认竞态", () =
 });
 
 describe("Antigravity 历史会话初始化与主会话交接支持", () => {
-	it("契约与补丁解析仅放行 resume_existing_session，禁用 fork_existing_session", () => {
+	it("契约与补丁解析同时放行 Antigravity 的 resume_existing_session 与 fork_existing_session，仍禁用 Cursor fork", () => {
 		expect(
 			runtimeTaskAgentSessionInitializationSchema.safeParse({
 				sourceAgentId: "antigravity",
@@ -1029,22 +1030,30 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 				sourceSessionReuseMode: "resume_existing_session",
 			}).success,
 		).toBe(true);
-		const forkAttempt = runtimeTaskAgentSessionInitializationSchema.safeParse({
-			sourceAgentId: "antigravity",
-			sourceSessionId: SEED_CONVERSATION_ID,
-			sourceSessionReuseMode: "fork_existing_session",
-		});
-		expect(forkAttempt.success).toBe(false);
+		expect(
+			runtimeTaskAgentSessionInitializationSchema.safeParse({
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+			}).success,
+		).toBe(true);
+		expect(
+			runtimeTaskAgentSessionInitializationSchema.safeParse({
+				sourceAgentId: "cursor",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+			}).success,
+		).toBe(false);
 		expect(
 			buildTaskAgentSessionInitialization({
 				agentId: "antigravity",
 				sourceSessionId: SEED_CONVERSATION_ID,
-				sourceSessionReuseMode: "resume_existing_session",
+				sourceSessionReuseMode: "fork_existing_session",
 			}),
 		).toEqual({
 			sourceAgentId: "antigravity",
 			sourceSessionId: SEED_CONVERSATION_ID,
-			sourceSessionReuseMode: "resume_existing_session",
+			sourceSessionReuseMode: "fork_existing_session",
 			sourceSessionWorkingDirectoryPath: undefined,
 		});
 	});
@@ -1689,6 +1698,8 @@ describe("Antigravity 历史会话初始化与主会话交接支持", () => {
 			"22222222-3333-4444-8555-666666666663",
 			"22222222-3333-4444-8555-666666666664",
 			"22222222-3333-4444-8555-666666666665",
+			"22222222-3333-4444-8555-666666666666",
+			"22222222-3333-4444-8555-666666666667",
 		];
 		writeFileSync(
 			fakeAgyPath,
@@ -2033,5 +2044,317 @@ rl.on("close", () => process.exit(0));
 		const summaryAfterFailedOpen = manager.getSummary("peer-open-fallback");
 		expect(summaryAfterFailedOpen?.warningMessage).toContain("无法打开复刻后的 Antigravity 子会话");
 		expect(summaryAfterFailedOpen?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[4]);
+
+		// 4e. 独立任务经 taskAgentSessionInitialization (fork_existing_session) 在空 prompt 与非空 prompt 下均调用原生 session/fork
+		const initializedForkEmptyLaunch = await prepareAgentLaunch({
+			taskId: "independent-agy-empty",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "",
+			startInPlanMode: false,
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+			},
+			runtimeSessionIncarnationId: "inc-independent-empty",
+		});
+		expect(initializedForkEmptyLaunch.antigravityForkedChildConversationId).toBe(FORKED_CHILD_IDS[5]);
+		expect(initializedForkEmptyLaunch.antigravitySeededConversationPurpose).toBe("fork");
+		expect(initializedForkEmptyLaunch.resumesPriorAgentConversation).toBe(true);
+		expect(initializedForkEmptyLaunch.args).toContain("--conversation");
+		expect(initializedForkEmptyLaunch.args).toContain(FORKED_CHILD_IDS[5]);
+		expect(initializedForkEmptyLaunch.deferredStartupPromptText).toBeUndefined();
+
+		const initializedForkWithPromptLaunch = await prepareAgentLaunch({
+			taskId: "independent-agy-prompt",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: repoDir,
+			prompt: "继续独立任务实现",
+			startInPlanMode: true,
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+			},
+			runtimeSessionIncarnationId: "inc-independent-prompt",
+		});
+		expect(initializedForkWithPromptLaunch.antigravityForkedChildConversationId).toBe(FORKED_CHILD_IDS[6]);
+		expect(initializedForkWithPromptLaunch.args).toContain("--mode=plan");
+		expect(initializedForkWithPromptLaunch.deferredStartupPromptText).toContain("继续独立任务实现");
 	}, 25_000);
+
+	it("支持新建 Task 通过 taskAgentSessionInitialization(fork_existing_session) 跨 worktree 原生分叉、重启不二次 fork 及失败未 spawn 回传", async (context) => {
+		const home = createIsolatedHome();
+		const sourceRepoDir = join(home, "source-worktree");
+		const targetWorktreeDir = join(home, "target-worktree");
+		const convDbDir = join(home, ".gemini", "antigravity-cli", "conversations");
+		mkdirSync(sourceRepoDir, { recursive: true });
+		mkdirSync(targetWorktreeDir, { recursive: true });
+		mkdirSync(convDbDir, { recursive: true });
+		writeFileSync(join(convDbDir, `${SEED_CONVERSATION_ID}.db`), "source-db", "utf8");
+
+		const forkLogPath = join(home, "task-init-fork-log.json");
+		writeFileSync(forkLogPath, "[]", "utf8");
+		const FORKED_CHILD_IDS = ["33333333-4444-4555-8666-777777777771", "33333333-4444-4555-8666-777777777772"];
+		const fakeAgyPath = join(home, "fake-agy-task-init-fork");
+		writeFileSync(
+			fakeAgyPath,
+			`#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+const logPath = ${JSON.stringify(forkLogPath)};
+const convDir = ${JSON.stringify(convDbDir)};
+const childIds = ${JSON.stringify(FORKED_CHILD_IDS)};
+const failMode = process.env.FAKE_AGY_FAIL_FORK === "1";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+rl.on("line", (line) => {
+	if (!line.trim()) return;
+	const req = JSON.parse(line);
+	if (req.method === "initialize") {
+		send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {}, close: {} } } } });
+	} else if (req.method === "session/fork") {
+		const entries = JSON.parse(fs.readFileSync(logPath, "utf8"));
+		entries.push({ sessionId: req.params.sessionId, cwd: req.params.cwd });
+		fs.writeFileSync(logPath, JSON.stringify(entries), "utf8");
+		if (failMode) {
+			send({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "simulated fork failure" } });
+			return;
+		}
+		const nextId = childIds[entries.length - 1] ?? childIds[childIds.length - 1];
+		fs.writeFileSync(path.join(convDir, nextId + ".db"), "child-db-" + entries.length, "utf8");
+		send({ jsonrpc: "2.0", id: req.id, result: { sessionId: nextId } });
+	} else if (req.method === "session/close") {
+		send({ jsonrpc: "2.0", id: req.id, result: {} });
+	}
+});
+rl.on("close", () => process.exit(0));
+`,
+			"utf8",
+		);
+		chmodSync(fakeAgyPath, 0o755);
+		const readForkLog = () =>
+			JSON.parse(readFileSync(forkLogPath, "utf8")) as Array<{ sessionId: string; cwd: string }>;
+
+		// 1. prepareAgentLaunch 跨 worktree fork
+		const prepared = await prepareAgentLaunch({
+			taskId: "new-task-fork",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: targetWorktreeDir,
+			prompt: "在独立分支继续实现",
+			startInPlanMode: true,
+			env: { HOME: home },
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+				sourceSessionWorkingDirectoryPath: sourceRepoDir,
+			},
+			runtimeSessionIncarnationId: "inc-new-task-fork",
+		});
+		expect(readForkLog()).toEqual([{ sessionId: SEED_CONVERSATION_ID, cwd: targetWorktreeDir }]);
+		expect(prepared.antigravityForkedChildConversationId).toBe(FORKED_CHILD_IDS[0]);
+		expect(prepared.antigravitySeededConversationId).toBe(FORKED_CHILD_IDS[0]);
+		expect(prepared.antigravitySeededConversationPurpose).toBe("fork");
+		expect(prepared.resumesPriorAgentConversation).toBe(true);
+		expect(prepared.args).toContain("--conversation");
+		expect(prepared.args).toContain(FORKED_CHILD_IDS[0]);
+		expect(prepared.args).toContain("--mode=plan");
+		expect(prepared.deferredStartupPromptText).toContain("在独立分支继续实现");
+
+		// 2. TerminalSessionManager 首次启动盖章子 ID，后续重启直接续接子 ID 不二次 fork
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+		const launchCallContexts: Array<{ beforeNativeForkPreparation?: boolean }> = [];
+		const startedSummary = await manager.startTaskSession({
+			taskId: "task-init-fork-live",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: targetWorktreeDir,
+			prompt: "从选定历史分叉开新卡",
+			startInPlanMode: true,
+			env: { HOME: home },
+			beforeAgentProcessLaunch: async (_summary, launchContext) => {
+				launchCallContexts.push({ beforeNativeForkPreparation: launchContext?.beforeNativeForkPreparation });
+			},
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+				sourceSessionWorkingDirectoryPath: sourceRepoDir,
+			},
+		});
+		expect(launchCallContexts).toEqual([
+			{ beforeNativeForkPreparation: true },
+			{ beforeNativeForkPreparation: undefined },
+		]);
+		expect(readForkLog()).toHaveLength(2);
+		expect(startedSummary.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[1]);
+		const firstProc = spawned[0];
+		expect(firstProc.request.args).toContain("--conversation");
+		expect(firstProc.request.args).toContain(FORKED_CHILD_IDS[1]);
+		const inc1 = startedSummary.runtimeSessionIncarnationId ?? "";
+		firstProc.emitOutput(`\u001b]0;kanban-agy ${inc1} idle ${FORKED_CHILD_IDS[1]}\u0007`);
+		await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+			context,
+			{
+				waitedForDescription: "等待新卡 Antigravity fork 首发提示词写入 PTY",
+				softDeadlineMsExpectedOnUncontendedHost: 2_000,
+				hardDeadlineMsOnlyExplainedByRealHangOrRegression: 10_000,
+			},
+			() => {
+				if (firstProc.writes.some((w) => w.includes("\r"))) return true;
+				if (firstProc.writes.length > 0) firstProc.emitOutput("echo");
+				return false;
+			},
+		);
+		expect(firstProc.writes.join("")).toContain("从选定历史分叉开新卡");
+		firstProc.emitExit(0);
+
+		const resumedSummary = await manager.startTaskSession({
+			taskId: "task-init-fork-live",
+			agentId: "antigravity",
+			binary: fakeAgyPath,
+			args: [],
+			cwd: targetWorktreeDir,
+			prompt: "重启不重投",
+			env: { HOME: home },
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "fork_existing_session",
+				sourceSessionWorkingDirectoryPath: sourceRepoDir,
+			},
+		});
+		expect(readForkLog()).toHaveLength(2);
+		expect(resumedSummary.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[1]);
+		expect(spawned[1]?.request.args).toContain("--conversation");
+		expect(spawned[1]?.request.args).toContain(FORKED_CHILD_IDS[1]);
+
+		// 3. beforeAgentProcessLaunch 放行后若 session/fork 在 PTY spawn 前失败，抛出 PtyAgentProcessConfirmedNotSpawnedError
+		const beforeLaunch = vi.fn(async () => undefined);
+		await expect(
+			manager.startTaskSession({
+				taskId: "task-init-fork-error",
+				agentId: "antigravity",
+				binary: fakeAgyPath,
+				args: [],
+				cwd: targetWorktreeDir,
+				prompt: "fork 失败不卡住启动复核",
+				env: { HOME: home, FAKE_AGY_FAIL_FORK: "1" },
+				beforeAgentProcessLaunch: beforeLaunch,
+				taskAgentSessionInitialization: {
+					sourceAgentId: "antigravity",
+					sourceSessionId: SEED_CONVERSATION_ID,
+					sourceSessionReuseMode: "fork_existing_session",
+				},
+			}),
+		).rejects.toBeInstanceOf(PtyAgentProcessConfirmedNotSpawnedError);
+		expect(beforeLaunch).toHaveBeenCalledTimes(1);
+		expect(spawned).toHaveLength(2);
+	}, 25_000);
+
+	it("Antigravity Plan Mode 转录前置 /plan 时，实时确认与基线补证均将 promptSubmissionAcceptance 置为 accepted", async () => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+
+		const waitForWrite = async (proc: (typeof spawned)[number]) => {
+			for (let i = 0; i < 60; i++) {
+				if (proc.writes.some((w) => w.includes("\r"))) return;
+				if (proc.writes.length > 0) proc.emitOutput("echo");
+				await new Promise((resolve) => setTimeout(resolve, 30));
+			}
+		};
+
+		// 1. 实时确认路径：原文不含 /plan ，转录记录 `/plan <原文>`
+		await manager.startTaskSession({
+			taskId: "agy-plan-live-acceptance",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const procLive = spawned[0];
+		const incLive = manager.getSummary("agy-plan-live-acceptance")?.runtimeSessionIncarnationId ?? "";
+		const outcomesLive: Array<{ status: string; reason: string | null }> = [];
+		manager.submitTaskChatInputWhenReady("agy-plan-live-acceptance", "实时 Plan 模式跟进消息", {
+			idempotencyKey: "k-plan-live",
+			onDeliveryOutcome: (outcome) => outcomesLive.push(outcome),
+		});
+		procLive.emitOutput(`\u001b]0;kanban-agy ${incLive} idle -\u0007`);
+		await waitForWrite(procLive);
+		expect(manager.getSummary("agy-plan-live-acceptance")?.agentConversationPromptSubmissionAcceptance?.status).toBe(
+			"pending",
+		);
+		procLive.emitOutput(`\u001b]0;kanban-agy ${incLive} working ${NEW_CONVERSATION_ID}\u0007`);
+		manager.confirmAcceptedAgentConversationInput("agy-plan-live-acceptance", {
+			observedAtMs: Date.now(),
+			eventId: `antigravity:${NEW_CONVERSATION_ID}:plan-live-0`,
+			nativeSessionId: NEW_CONVERSATION_ID,
+			runtimeSessionIncarnationId: incLive,
+			submittedPromptText: "/plan 实时 Plan 模式跟进消息",
+		});
+		expect(outcomesLive).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(manager.getSummary("agy-plan-live-acceptance")?.agentConversationPromptSubmissionAcceptance?.status).toBe(
+			"accepted",
+		);
+
+		// 2. 基线补证路径：原文已含 `/plan `，转录双前缀 `/plan /plan <正文>`
+		await manager.startTaskSession({
+			taskId: "agy-plan-baseline-acceptance",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const procBase = spawned[1];
+		const incBase = manager.getSummary("agy-plan-baseline-acceptance")?.runtimeSessionIncarnationId ?? "";
+		const outcomesBase: Array<{ status: string; reason: string | null }> = [];
+		manager.submitTaskChatInputWhenReady("agy-plan-baseline-acceptance", "/plan 已有前缀的基线消息", {
+			idempotencyKey: "k-plan-base",
+			onDeliveryOutcome: (outcome) => outcomesBase.push(outcome),
+		});
+		procBase.emitOutput(`\u001b]0;kanban-agy ${incBase} idle -\u0007`);
+		await waitForWrite(procBase);
+		expect(
+			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
+		).toBe("pending");
+		procBase.emitOutput(`\u001b]0;kanban-agy ${incBase} working ${SEED_CONVERSATION_ID}\u0007`);
+		manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(
+			"agy-plan-baseline-acceptance",
+			{
+				runtimeSessionIncarnationId: incBase,
+				nativeSessionId: SEED_CONVERSATION_ID,
+				baselineCoversWholeIncarnation: true,
+				acceptedUserInputs: [
+					{
+						eventId: `antigravity:${SEED_CONVERSATION_ID}:plan-base-0`,
+						observedAtMs: Date.now(),
+						submittedPromptText: "/plan /plan 已有前缀的基线消息",
+					},
+				],
+			},
+		);
+		expect(outcomesBase).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(
+			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
+		).toBe("accepted");
+	});
 });

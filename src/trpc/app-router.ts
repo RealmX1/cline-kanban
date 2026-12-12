@@ -751,18 +751,22 @@ import {
 	taskLookupConversationSchema,
 } from "../core/task-lookup-conversation-contract";
 import type {
+	TaskMainSessionHandoverCancelRequest,
 	TaskMainSessionHandoverPrepareResponse,
 	TaskMainSessionHandoverRecord,
 	TaskMainSessionHandoverRecoverWithNewCodexSessionRequest,
 	TaskMainSessionHandoverRequest,
+	TaskMainSessionHandoverRetryRequest,
 	TaskMainSessionHandoverStatusResponse,
 } from "../core/task-main-session-handover-contract";
 import {
+	taskMainSessionHandoverCancelRequestSchema,
 	taskMainSessionHandoverPrepareRequestSchema,
 	taskMainSessionHandoverPrepareResponseSchema,
 	taskMainSessionHandoverRecoverWithNewAgentSessionRequestSchema,
 	taskMainSessionHandoverRecoverWithNewCodexSessionRequestSchema,
 	taskMainSessionHandoverRequestSchema,
+	taskMainSessionHandoverRetryRequestSchema,
 	taskMainSessionHandoverStatusResponseSchema,
 } from "../core/task-main-session-handover-contract";
 import { taskRvfHistoryRequestSchema, taskRvfHistoryResponseSchema } from "../core/task-rvf-history-contract";
@@ -990,11 +994,13 @@ export interface RuntimeTrpcContext {
 		) => Promise<TaskMainSessionHandoverStatusResponse>;
 		cancel: (
 			scope: RuntimeTrpcWorkspaceScope,
-			input: { taskId: string },
+			input: TaskMainSessionHandoverCancelRequest,
+			evidence?: KanbanRequestOriginActorEvidence,
 		) => Promise<{ record: TaskMainSessionHandoverRecord | null }>;
 		retry: (
 			scope: RuntimeTrpcWorkspaceScope,
-			input: { taskId: string },
+			input: TaskMainSessionHandoverRetryRequest,
+			evidence?: KanbanRequestOriginActorEvidence,
 		) => Promise<{ record: TaskMainSessionHandoverRecord | null }>;
 	};
 	requestedWorkspaceId: string | null;
@@ -1100,7 +1106,7 @@ export interface RuntimeTrpcContext {
 			input: RuntimeTaskSessionStartRequest,
 			beforeAgentProcessLaunch?: (
 				launchingSummary: RuntimeTaskSessionSummary,
-				launchContext?: { startupPromptTextAsHandedToAgent?: string },
+				launchContext?: { startupPromptTextAsHandedToAgent?: string; beforeNativeForkPreparation?: boolean },
 			) => Promise<void>,
 			backlogTaskStartReadinessOperationId?: string,
 			startAuthorization?: TaskSessionStartAuthorization,
@@ -1738,7 +1744,15 @@ function extractPeerTaskClaimSubjectsFromRawInput(rawInput: unknown): { taskIds:
 	const taskIds = new Set<string>();
 	const claimIds = new Set<string>();
 	if (typeof rawInput !== "object" || rawInput === null) return { taskIds: [], claimIds: [] };
-	const record = rawInput as { claimId?: unknown; claimIds?: unknown; items?: unknown };
+	const record = rawInput as {
+		claimId?: unknown;
+		claimIds?: unknown;
+		items?: unknown;
+		permanentlyDeletedTaskCardSelection?: {
+			permanentlyDeletedTaskCardSelectionKind?: unknown;
+			selectedTaskIds?: unknown;
+		};
+	};
 	if (typeof record.claimId === "string") claimIds.add(record.claimId);
 	if (Array.isArray(record.claimIds))
 		for (const claimId of record.claimIds) if (typeof claimId === "string") claimIds.add(claimId);
@@ -1749,6 +1763,15 @@ function extractPeerTaskClaimSubjectsFromRawInput(rawInput: unknown): { taskIds:
 			if (typeof candidate.claimId === "string") claimIds.add(candidate.claimId);
 			if (typeof candidate.sourceTask?.taskId === "string") taskIds.add(candidate.sourceTask.taskId);
 		}
+	if (
+		record.permanentlyDeletedTaskCardSelection?.permanentlyDeletedTaskCardSelectionKind ===
+			"task_cards_selected_by_task_id" &&
+		Array.isArray(record.permanentlyDeletedTaskCardSelection.selectedTaskIds)
+	) {
+		for (const selectedTaskId of record.permanentlyDeletedTaskCardSelection.selectedTaskIds) {
+			if (typeof selectedTaskId === "string") taskIds.add(selectedTaskId);
+		}
+	}
 	return { taskIds: [...taskIds].slice(0, 200), claimIds: [...claimIds].slice(0, 200) };
 }
 
@@ -1801,8 +1824,11 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 			resultData: unknown = null,
 		) => {
 			if (type !== "mutation" || path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH) return;
-			const taskId = readTaskIdField(rawInput) ?? readTaskIdField(resultData);
 			const { taskIds, claimIds } = extractPeerTaskClaimSubjectsFromRawInput(rawInput);
+			const taskId =
+				readTaskIdField(rawInput) ??
+				readTaskIdField(resultData) ??
+				(taskIds.length === 1 ? (taskIds[0] ?? null) : null);
 			recordPeerKanbanInstanceIngressAccess({
 				...(taskIds.length ? { taskIds } : {}),
 				...(claimIds.length ? { claimIds } : {}),
@@ -2378,7 +2404,44 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.request(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence);
+			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			let effectiveInput = input;
+			if (peerOrigin) {
+				// 跨实例 operate 边界：禁止覆盖默认只读汇报提示词、禁止传入所属主机文件路径、
+				// 禁止强杀活跃会话，且附带给接任 Agent 的补充上下文备注必须标明跨设备来源。
+				if (input.customReportPromptBody !== undefined) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例主会话交接不允许覆盖默认只读汇报提示词（customReportPromptBody）。",
+					});
+				}
+				if (input.additionalPlanReferencePaths.length > 0) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例主会话交接不允许指定所属主机文件路径（additionalPlanReferencePaths）。",
+					});
+				}
+				if (input.busySessionHandoverStrategy === "interrupt_blocking_sessions") {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例主会话交接不允许强制中断活跃会话（interrupt_blocking_sessions）。",
+					});
+				}
+				const trimmedUserContextNotes = input.userContextNotes.trim();
+				effectiveInput = {
+					...input,
+					busySessionHandoverStrategy: "wait_until_ready",
+					// userContextNotes 写入 HANDOVER.md 供接任 Agent 阅读，不是终端斜杠命令，必须无条件前置来源设备行。
+					userContextNotes: trimmedUserContextNotes
+						? `${buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(peerOrigin).originLine}\n\n${input.userContextNotes}`
+						: "",
+				};
+			}
+			return ctx.taskMainSessionHandoverApi.request(
+				ctx.workspaceScope,
+				effectiveInput,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
 		}),
 	getTaskMainSessionHandoverStatus: workspaceProcedure
 		.input(taskMainSessionHandoverPrepareRequestSchema)
@@ -2388,18 +2451,23 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			return ctx.taskMainSessionHandoverApi.getStatus(ctx.workspaceScope, input);
 		}),
 	cancelTaskMainSessionHandover: workspaceProcedure
-		.input(taskMainSessionHandoverPrepareRequestSchema)
+		.input(taskMainSessionHandoverCancelRequestSchema)
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.cancel(ctx.workspaceScope, input);
+			return ctx.taskMainSessionHandoverApi.cancel(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence);
 		}),
 	retryTaskMainSessionHandover: workspaceProcedure
-		.input(taskMainSessionHandoverPrepareRequestSchema)
+		.input(taskMainSessionHandoverRetryRequestSchema)
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.retry(ctx.workspaceScope, input);
+			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			return ctx.taskMainSessionHandoverApi.retry(
+				ctx.workspaceScope,
+				peerOrigin ? { ...input, forbidInterruptBlockingSessions: true } : input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
 		}),
 	recoverTaskMainSessionHandoverWithNewAgentSession: workspaceProcedure
 		.input(taskMainSessionHandoverRecoverWithNewAgentSessionRequestSchema)
@@ -3401,6 +3469,33 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 			),
 		)
 		.mutation(async ({ ctx, input }) => {
+			if (ctx.peerKanbanInstanceAccessorPrincipal) {
+				if (
+					input.permanentlyDeletedTaskCardSelection.permanentlyDeletedTaskCardSelectionKind !==
+					"task_cards_selected_by_task_id"
+				) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例不支持清空整列；请按具体任务 ID 删除单张卡，或在所属设备上执行整列清空。",
+					});
+				}
+				if (input.permanentlyDeletedTaskCardSelection.selectedTaskIds.length !== 1) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例每次仅允许永久删除单张任务卡，不支持批量或整列删除。",
+					});
+				}
+				const expectedById = input.expectedTaskIncarnationCreatedAtEpochMsByTaskId ?? {};
+				const missingIncarnationTaskIds = input.permanentlyDeletedTaskCardSelection.selectedTaskIds.filter(
+					(taskId) => typeof expectedById[taskId] !== "number" || !Number.isFinite(expectedById[taskId]),
+				);
+				if (missingIncarnationTaskIds.length > 0) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: `跨实例永久删除必须为每张卡提供创建代次核对（缺少：${missingIncarnationTaskIds.join("、")}）。`,
+					});
+				}
+			}
 			return await ctx.taskCardActionApi.permanentlyDeleteTaskCardsWithFullResourceCleanup(
 				ctx.workspaceScope,
 				input,
