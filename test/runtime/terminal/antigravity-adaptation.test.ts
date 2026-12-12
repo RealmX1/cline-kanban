@@ -45,13 +45,18 @@ import { queryTaskMainSessionHandoverReportAcceptance } from "../../../src/serve
 import { captureTaskMainSessionHandoverReportNativeIdentity } from "../../../src/state/capture-task-main-session-handover-report-native-identity";
 import { buildTaskMutationIntentForKanbanRuntimeSystemComponent } from "../../../src/state/workspace-board-persistence-funnel-task-mutation-event-capture-port";
 import { loadWorkspaceState, mutateWorkspaceState } from "../../../src/state/workspace-state";
-import { prepareAgentLaunch } from "../../../src/terminal/agent-session-adapters";
+import {
+	ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY,
+	prepareAgentLaunch,
+	resolveAntigravityAutoCompactOverrideEnv,
+} from "../../../src/terminal/agent-session-adapters";
 import { materializeTaskAgentSessionForExecutionWorkingDirectory } from "../../../src/terminal/agent-session-materialization";
 import {
 	hasExplicitAntigravityConversationSelectionForRestart,
 	validateAndMergeAntigravityStartupArguments,
 } from "../../../src/terminal/antigravity-additional-startup-arguments";
 import { hasAntigravityWorkspaceTrustPrompt } from "../../../src/terminal/antigravity-workspace-trust";
+import { buildTerminalEnvironment } from "../../../src/terminal/kanban-pty-child-process-terminal-environment";
 import { PtyAgentProcessConfirmedNotSpawnedError } from "../../../src/terminal/pty-agent-process-confirmed-not-spawned-error";
 import { TerminalSessionManager } from "../../../src/terminal/session-manager";
 import type {
@@ -2087,6 +2092,261 @@ rl.on("close", () => process.exit(0));
 		expect(initializedForkWithPromptLaunch.args).toContain("--mode=plan");
 		expect(initializedForkWithPromptLaunch.deferredStartupPromptText).toContain("继续独立任务实现");
 	}, 25_000);
+
+	it("按四层优先级注入或清除 AGY_CLI_AUTO_COMPACT_OVERRIDE，并覆盖新开/续跑/大提示词/重启分支", async () => {
+		createIsolatedHome();
+		const cwd = mkdtempSync(join(tmpdir(), "kanban-agy-compact-env-"));
+		tempDirs.push(cwd);
+
+		// 1. 优先级纯函数全矩阵 + buildTerminalEnvironment 清除验证
+		// 1a. request.env 显式指定胜过显式配置和宿主环境变量
+		expect(
+			resolveAntigravityAutoCompactOverrideEnv({
+				requestEnv: { [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "750K" },
+				processEnv: { [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "900K" },
+				policy: { value: "500K", explicitlyConfigured: true },
+			}),
+		).toEqual({ [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "750K" });
+
+		// 1b. request.env 显式传入 undefined 时，同样清除宿主环境变量
+		const clearedByRequest = resolveAntigravityAutoCompactOverrideEnv({
+			requestEnv: { [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: undefined },
+			processEnv: { [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "900K" },
+			policy: { value: "500K", explicitlyConfigured: true },
+		});
+		expect(clearedByRequest).toEqual({ [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: undefined });
+
+		// 1c. config.json 显式配置字符串胜过宿主环境变量
+		expect(
+			resolveAntigravityAutoCompactOverrideEnv({
+				processEnv: { [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "900K" },
+				policy: { value: "500K", explicitlyConfigured: true },
+			}),
+		).toEqual({ [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "500K" });
+
+		// 1d. config.json 显式配置 null 产出 undefined，经 buildTerminalEnvironment 彻底删除宿主继承值
+		const explicitNullLaunchEnv = resolveAntigravityAutoCompactOverrideEnv({
+			processEnv: { [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "900K" },
+			policy: { value: null, explicitlyConfigured: true },
+		});
+		expect(explicitNullLaunchEnv).toEqual({ [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: undefined });
+		const prevEnvVal = process.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY];
+		process.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY] = "900K";
+		try {
+			const mergedEnv = buildTerminalEnvironment({ forceColor: true }, undefined, explicitNullLaunchEnv);
+			expect(Object.hasOwn(mergedEnv, ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY)).toBe(false);
+		} finally {
+			if (prevEnvVal === undefined) {
+				delete process.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY];
+			} else {
+				process.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY] = prevEnvVal;
+			}
+		}
+
+		// 1e. Windows 大小写不敏感环境变量键：显式 null 与覆写均须清掉小写变体键，防止残留给 agy
+		expect(
+			resolveAntigravityAutoCompactOverrideEnv({
+				processEnv: { agy_cli_auto_compact_override: "700K" },
+				policy: { value: null, explicitlyConfigured: true },
+				platform: "win32",
+			}),
+		).toEqual({
+			agy_cli_auto_compact_override: undefined,
+			[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: undefined,
+		});
+		expect(
+			resolveAntigravityAutoCompactOverrideEnv({
+				processEnv: { agy_cli_auto_compact_override: "700K" },
+				policy: { value: "500K", explicitlyConfigured: true },
+				platform: "win32",
+			}),
+		).toEqual({
+			agy_cli_auto_compact_override: undefined,
+			[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "500K",
+		});
+
+		// 1f. config.json 未显式配置时：非空宿主环境变量优先保留；空值/缺席则回落默认值 600K
+		expect(
+			resolveAntigravityAutoCompactOverrideEnv({
+				processEnv: { [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "700K" },
+				policy: { value: "600K", explicitlyConfigured: false },
+			}),
+		).toEqual({});
+		expect(
+			resolveAntigravityAutoCompactOverrideEnv({
+				processEnv: { [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "   " },
+				policy: { value: "600K", explicitlyConfigured: false },
+			}),
+		).toEqual({ [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "600K" });
+		expect(
+			resolveAntigravityAutoCompactOverrideEnv({
+				processEnv: {},
+				policy: { value: "600K", explicitlyConfigured: false },
+			}),
+		).toEqual({ [ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]: "600K" });
+
+		// 2. prepareAgentLaunch 各分支统一携带 AGY_CLI_AUTO_COMPACT_OVERRIDE
+		const policy = { value: "550K", explicitlyConfigured: true };
+		const freshLaunch = await prepareAgentLaunch({
+			taskId: "agy-env-fresh",
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: "hello",
+			antigravityAutoCompactOverridePolicy: policy,
+		});
+		expect(freshLaunch.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("550K");
+
+		const explicitSelectionLaunch = await prepareAgentLaunch({
+			taskId: "agy-env-explicit-selection",
+			agentId: "antigravity",
+			args: [],
+			additionalAgentStartupArgumentsForThisRestart: ["--conversation", SEED_CONVERSATION_ID],
+			cwd,
+			prompt: "",
+			antigravityAutoCompactOverridePolicy: policy,
+		});
+		expect(explicitSelectionLaunch.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("550K");
+
+		const carryForwardLaunch = await prepareAgentLaunch({
+			taskId: "agy-env-carry-forward",
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: "",
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			antigravityCarryForwardUndispatchedSeededStartupPrompt: {
+				conversationId: SEED_CONVERSATION_ID,
+				purpose: "fork",
+				promptText: "carried prompt",
+				startInPlanMode: false,
+			},
+			antigravityAutoCompactOverridePolicy: policy,
+		});
+		expect(carryForwardLaunch.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("550K");
+
+		const resumeLaunch = await prepareAgentLaunch({
+			taskId: "agy-env-resume",
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: "",
+			priorAgentConversationResumption: createPriorAgentConversationResumption(
+				"user_requested_agent_session_restart",
+			),
+			observedAgentNativeConversationSessionResumeAddressing: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			antigravityAutoCompactOverridePolicy: policy,
+		});
+		expect(resumeLaunch.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("550K");
+
+		const largePromptLaunch = await prepareAgentLaunch({
+			taskId: "agy-env-large",
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: "x".repeat(13 * 1024),
+			antigravityAutoCompactOverridePolicy: policy,
+		});
+		expect(largePromptLaunch.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("550K");
+
+		const initLaunch = await prepareAgentLaunch({
+			taskId: "agy-env-init",
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: "seed prompt",
+			taskAgentSessionInitialization: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: SEED_CONVERSATION_ID,
+				sourceSessionReuseMode: "resume_existing_session",
+			},
+			antigravityAutoCompactOverridePolicy: policy,
+		});
+		expect(initLaunch.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("550K");
+
+		// 3. TerminalSessionManager 每次启动与同会话重启均动态读取策略；
+		// 显式 null 在 process.env 有值时能真实清除；策略读取失败时不得先杀掉仍在运行的旧 PTY
+		let activePolicy: { value: string | null; explicitlyConfigured: boolean } = {
+			value: "600K",
+			explicitlyConfigured: true,
+		};
+		let shouldFailPolicyRead = false;
+		const { spawner, spawned } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: spawner,
+			readAntigravityAutoCompactOverridePolicy: async () => {
+				if (shouldFailPolicyRead) {
+					throw new Error("模拟全局配置读取失败");
+				}
+				return activePolicy;
+			},
+		});
+		managersToDispose.push(manager);
+
+		const savedEnvBeforeManager = process.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY];
+		process.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY] = "900K";
+		try {
+			await manager.startTaskSession({
+				taskId: "agy-mgr-1",
+				agentId: "antigravity",
+				binary: "agy",
+				args: [],
+				cwd,
+				prompt: "first",
+			});
+			expect(spawned[0]?.request.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY]).toBe("600K");
+			const incarnation1 = manager.getSummary("agy-mgr-1")?.runtimeSessionIncarnationId;
+			spawned[0]?.emitOutput(`\u001b]0;kanban-agy ${incarnation1} idle ${SEED_CONVERSATION_ID}\u0007`);
+
+			// refreshTaskTerminal 重启同一会话时若配置读取失败，必须保留正在运行的旧 PTY（stopped === false）
+			shouldFailPolicyRead = true;
+			await expect(
+				manager.refreshTaskTerminal({
+					taskId: "agy-mgr-1",
+					agentId: "antigravity",
+					binary: "agy",
+					args: [],
+					cwd,
+					prompt: "",
+				}),
+			).rejects.toThrow("模拟全局配置读取失败");
+			expect(spawned[0]?.stopped).toBe(false);
+			expect(spawned).toHaveLength(1);
+
+			// 恢复配置读取并切换为显式 null 后经 refreshTaskTerminal 重启同一会话，须真正清除 process.env 中的 900K
+			shouldFailPolicyRead = false;
+			activePolicy = { value: null, explicitlyConfigured: true };
+			await manager.refreshTaskTerminal({
+				taskId: "agy-mgr-1",
+				agentId: "antigravity",
+				binary: "agy",
+				args: [],
+				cwd,
+				prompt: "",
+			});
+			expect(spawned[0]?.stopped).toBe(true);
+			expect(Object.hasOwn(spawned[1]?.request.env ?? {}, ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY)).toBe(
+				false,
+			);
+		} finally {
+			if (savedEnvBeforeManager === undefined) {
+				delete process.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY];
+			} else {
+				process.env[ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY] = savedEnvBeforeManager;
+			}
+		}
+	});
 
 	it("支持新建 Task 通过 taskAgentSessionInitialization(fork_existing_session) 跨 worktree 原生分叉、重启不二次 fork 及失败未 spawn 回传", async (context) => {
 		const home = createIsolatedHome();

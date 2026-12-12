@@ -56,6 +56,12 @@ import {
 	readExplicitAntigravityConversationSelection,
 	validateAndMergeAntigravityStartupArguments,
 } from "./antigravity-additional-startup-arguments";
+import {
+	ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY,
+	type AntigravityAutoCompactOverridePolicy,
+	readAmbientAntigravityAutoCompactOverrideEnvValue,
+	resolveAntigravityAutoCompactOverrideEnv,
+} from "./antigravity-auto-compact-override-env";
 import { forkAntigravityNativeConversationSession } from "./antigravity-native-session-fork";
 import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
 import { resolveAntigravityWorktreeTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
@@ -92,6 +98,13 @@ import { stripAnsi } from "./output-utils";
 import type { SessionTransitionEvent } from "./session-state-machine";
 import { prepareTaskPromptWithImages } from "./task-image-prompt";
 import { resolveCursorLaunchDefaultModelId } from "./terminal-agent-model-selection";
+
+export {
+	ANTIGRAVITY_CLI_AUTO_COMPACT_OVERRIDE_ENV_KEY,
+	type AntigravityAutoCompactOverridePolicy,
+	readAmbientAntigravityAutoCompactOverrideEnvValue,
+	resolveAntigravityAutoCompactOverrideEnv,
+};
 
 export interface AgentAdapterLaunchInput {
 	priorTaskSessionSummary?: RuntimeTaskSessionSummary;
@@ -161,6 +174,7 @@ export interface AgentAdapterLaunchInput {
 		promptText: string;
 		startInPlanMode: boolean;
 	};
+	antigravityAutoCompactOverridePolicy?: AntigravityAutoCompactOverridePolicy;
 	codexConversationStorageHomeDirectoryPath?: string;
 	terminalAgentModelOverrideSettings?: RuntimeTaskTerminalAgentModelOverrideSettings;
 }
@@ -1973,16 +1987,20 @@ const antigravityAdapter: AgentSessionAdapter = {
 			mergedArguments.explicitDangerouslySkipPermissionsState === null
 		)
 			managedPrefixArgs.push("--dangerously-skip-permissions");
+		const antigravityLaunchEnv = resolveAntigravityAutoCompactOverrideEnv({
+			requestEnv: input.env,
+			policy: input.antigravityAutoCompactOverridePolicy,
+		});
 		const baseArgs = [...managedPrefixArgs, ...mergedArguments.passthroughArgs];
 		if (explicitAdditionalSelection) {
-			return { args: baseArgs, env: {}, resumesPriorAgentConversation: true };
+			return { args: baseArgs, env: antigravityLaunchEnv, resumesPriorAgentConversation: true };
 		}
 		if (resumeId) {
 			const resumedArgs = appendAntigravityManagedArgumentsBeforeDoubleDash(baseArgs, ["--conversation", resumeId]);
 			if (carryForwardSeededStartup) {
 				return {
 					args: resumedArgs,
-					env: {},
+					env: antigravityLaunchEnv,
 					deferredStartupPromptText: carryForwardSeededStartup.promptText,
 					startupPromptTextAsHandedToAgent: carryForwardSeededStartup.promptText,
 					resumesPriorAgentConversation: true,
@@ -1992,7 +2010,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 			}
 			return {
 				args: resumedArgs,
-				env: {},
+				env: antigravityLaunchEnv,
 				resumesPriorAgentConversation: true,
 			};
 		}
@@ -2016,7 +2034,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 			if (!mergedArguments.hasExplicitInteractivePrompt && prompt) {
 				return {
 					args: forkedArgs,
-					env: {},
+					env: antigravityLaunchEnv,
 					deferredStartupPromptText: prompt,
 					startupPromptTextAsHandedToAgent: prompt,
 					resumesPriorAgentConversation: true,
@@ -2027,7 +2045,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 			}
 			return {
 				args: forkedArgs,
-				env: {},
+				env: antigravityLaunchEnv,
 				startupPromptTextAsHandedToAgent: mergedArguments.hasExplicitInteractivePrompt
 					? (mergedArguments.explicitInteractivePromptText ?? "")
 					: "",
@@ -2045,7 +2063,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 			if (!mergedArguments.hasExplicitInteractivePrompt && prompt) {
 				return {
 					args: seededArgs,
-					env: {},
+					env: antigravityLaunchEnv,
 					deferredStartupPromptText: prompt,
 					startupPromptTextAsHandedToAgent: prompt,
 					resumesPriorAgentConversation: true,
@@ -2055,7 +2073,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 			}
 			return {
 				args: seededArgs,
-				env: {},
+				env: antigravityLaunchEnv,
 				startupPromptTextAsHandedToAgent: mergedArguments.hasExplicitInteractivePrompt
 					? (mergedArguments.explicitInteractivePromptText ?? "")
 					: "",
@@ -2067,7 +2085,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 		if (mergedArguments.hasExplicitInteractivePrompt) {
 			return {
 				args: baseArgs,
-				env: {},
+				env: antigravityLaunchEnv,
 				startupPromptTextAsHandedToAgent: mergedArguments.explicitInteractivePromptText ?? "",
 				...(mergedArguments.hasExplicitConversationSelectionInMerged
 					? { resumesPriorAgentConversation: true }
@@ -2091,7 +2109,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 		if (prompt && (isEffectivePlanMode || Buffer.byteLength(prompt, "utf8") > 12 * 1024)) {
 			return {
 				args: baseArgs,
-				env: {},
+				env: antigravityLaunchEnv,
 				deferredStartupPromptText: prompt,
 				startupPromptTextAsHandedToAgent: prompt,
 				...(mergedArguments.hasExplicitConversationSelectionInMerged
@@ -2104,7 +2122,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 			: baseArgs;
 		return {
 			args: finalArgs,
-			env: {},
+			env: antigravityLaunchEnv,
 			startupPromptTextAsHandedToAgent: prompt,
 			...(mergedArguments.hasExplicitConversationSelectionInMerged ? { resumesPriorAgentConversation: true } : {}),
 		};

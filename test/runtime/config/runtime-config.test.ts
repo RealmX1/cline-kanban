@@ -7,11 +7,15 @@ import {
 	loadGlobalRuntimeConfig,
 	loadRuntimeConfig,
 	pickBestInstalledAgentIdFromDetected,
+	readAntigravityAutoCompactOverrideSetting,
 	saveRuntimeConfig,
 	updateGlobalRuntimeConfig,
 	updateRuntimeConfig,
 } from "../../../src/config/runtime-config";
-import { runtimeConfigSaveRequestSchema } from "../../../src/core/api-contract";
+import {
+	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	runtimeConfigSaveRequestSchema,
+} from "../../../src/core/api-contract";
 import { createTempDir } from "../../utilities/temp-dir";
 
 function withTemporaryEnv<T>(
@@ -1012,4 +1016,134 @@ describe.sequential("会话待命保留时间的全局配置", () => {
 			isolatedHome.cleanup();
 		}
 	});
+});
+
+describe.sequential("Antigravity 自动压缩阈值的全局配置", () => {
+	it("缺省返回 600K 且标记未显式配置；保存时归一化并跨项目/全局更新保留；支持显式 null 禁用", async () => {
+		const isolatedHome = createTempDir("kanban-agy-compact-config-home-");
+		try {
+			const directory = join(isolatedHome.path, ".cline", "kanban");
+			mkdirSync(directory, { recursive: true });
+			const configPath = join(directory, "config.json");
+			writeFileSync(configPath, JSON.stringify({ selectedAgentId: "antigravity" }));
+			await withTemporaryEnv({ home: isolatedHome.path }, async () => {
+				const initial = await loadRuntimeConfig(join(isolatedHome.path, "project-alpha"));
+				expect(initial.antigravityAutoCompactOverride).toBe(DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE);
+				expect(initial.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(false);
+				expect(await readAntigravityAutoCompactOverrideSetting()).toEqual({
+					value: DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+					explicitlyConfigured: false,
+				});
+
+				// 更新无关字段时，不得把未显式配置的键误写到磁盘
+				await updateRuntimeConfig(join(isolatedHome.path, "project-alpha"), {
+					notificationSoundEnabled: false,
+				});
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).not.toHaveProperty("antigravityAutoCompactOverride");
+				expect((await loadGlobalRuntimeConfig()).antigravityAutoCompactOverrideExplicitlyConfigured).toBe(false);
+
+				// 把未显式配置的 loadRuntimeConfig() 快照原样回传 saveRuntimeConfig，也不得误固化默认 600K
+				const unconfiguredSnapshot = await loadRuntimeConfig(join(isolatedHome.path, "project-alpha"));
+				const savedUnconfigured = await saveRuntimeConfig(
+					join(isolatedHome.path, "project-alpha"),
+					unconfiguredSnapshot,
+				);
+				expect(savedUnconfigured.antigravityAutoCompactOverride).toBe(DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE);
+				expect(savedUnconfigured.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(false);
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).not.toHaveProperty("antigravityAutoCompactOverride");
+
+				// 项目级 .cline/kanban/config.json 即使含无效的全局键，也不得阻断项目配置加载或全局策略读取
+				const projectAlphaConfigDir = join(isolatedHome.path, "project-alpha", ".cline", "kanban");
+				mkdirSync(projectAlphaConfigDir, { recursive: true });
+				writeFileSync(
+					join(projectAlphaConfigDir, "config.json"),
+					JSON.stringify({ antigravityAutoCompactOverride: "broken", shortcuts: [] }),
+				);
+				const loadedWithCorruptProjectGlobalKey = await loadRuntimeConfig(join(isolatedHome.path, "project-alpha"));
+				expect(loadedWithCorruptProjectGlobalKey.antigravityAutoCompactOverride).toBe(
+					DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+				);
+				expect(await readAntigravityAutoCompactOverrideSetting()).toEqual({
+					value: DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+					explicitlyConfigured: false,
+				});
+
+				// 显式写入默认值 "00600k" 应规范化为 "600K" 落盘并标记 explicitlyConfigured=true
+				const pinnedDefault = await updateRuntimeConfig(join(isolatedHome.path, "project-alpha"), {
+					antigravityAutoCompactOverride: "00600k",
+				});
+				expect(pinnedDefault.antigravityAutoCompactOverride).toBe("600K");
+				expect(pinnedDefault.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(true);
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).toHaveProperty(
+					"antigravityAutoCompactOverride",
+					"600K",
+				);
+
+				// 百分比前导零同样对称规范化
+				const percentUpdated = await updateRuntimeConfig(join(isolatedHome.path, "project-alpha"), {
+					antigravityAutoCompactOverride: "0080%",
+				});
+				expect(percentUpdated.antigravityAutoCompactOverride).toBe("80%");
+
+				// 写入自定义简写并跨项目共享
+				await updateRuntimeConfig(join(isolatedHome.path, "project-alpha"), {
+					antigravityAutoCompactOverride: " 0.5m ",
+				});
+				const otherProject = await loadRuntimeConfig(join(isolatedHome.path, "project-beta"));
+				expect(otherProject.antigravityAutoCompactOverride).toBe("0.5M");
+				expect(otherProject.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(true);
+
+				// 显式设置为 null（回退 Antigravity 原生默认）并在后续无关保存与省略全量保存中保留
+				const disabled = await updateGlobalRuntimeConfig(otherProject, {
+					antigravityAutoCompactOverride: null,
+				});
+				expect(disabled.antigravityAutoCompactOverride).toBeNull();
+				expect(disabled.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(true);
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).toHaveProperty("antigravityAutoCompactOverride", null);
+				expect(await readAntigravityAutoCompactOverrideSetting()).toEqual({
+					value: null,
+					explicitlyConfigured: true,
+				});
+
+				const afterUnrelated = await updateGlobalRuntimeConfig(disabled, {
+					readyForReviewNotificationsEnabled: false,
+				});
+				expect(afterUnrelated.antigravityAutoCompactOverride).toBeNull();
+				expect(afterUnrelated.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(true);
+
+				const { antigravityAutoCompactOverride: _omitted, ...legacySave } = afterUnrelated;
+				const saved = await saveRuntimeConfig(join(isolatedHome.path, "project-beta"), legacySave);
+				expect(saved.antigravityAutoCompactOverride).toBeNull();
+				expect(saved.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(true);
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).toHaveProperty("antigravityAutoCompactOverride", null);
+			});
+		} finally {
+			isolatedHome.cleanup();
+		}
+	});
+
+	it.each(["", "   ", "0", "0K", "-500K", "120%", "0%", "4294967296", "3000M", "abc", 600000, true])(
+		"请求与持久配置均拒绝无效 Antigravity 自动压缩阈值 %s",
+		async (value) => {
+			expect(
+				runtimeConfigSaveRequestSchema.safeParse({
+					antigravityAutoCompactOverride: value,
+				}).success,
+			).toBe(false);
+			const isolatedHome = createTempDir("kanban-invalid-agy-compact-config-home-");
+			try {
+				const directory = join(isolatedHome.path, ".cline", "kanban");
+				mkdirSync(directory, { recursive: true });
+				const configPath = join(directory, "config.json");
+				const invalidConfig = JSON.stringify({ antigravityAutoCompactOverride: value });
+				writeFileSync(configPath, invalidConfig);
+				await withTemporaryEnv({ home: isolatedHome.path }, async () => {
+					await expect(loadGlobalRuntimeConfig()).rejects.toThrow("已保留原文件");
+					expect(readFileSync(configPath, "utf8")).toBe(invalidConfig);
+				});
+			} finally {
+				isolatedHome.cleanup();
+			}
+		},
+	);
 });
