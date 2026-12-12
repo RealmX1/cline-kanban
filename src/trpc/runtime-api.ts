@@ -2080,7 +2080,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					revalidateHandoverBeforeLaunch || reopening
 						? async (
 								launchingSummary: RuntimeTaskSessionSummary,
-								launchContext?: { startupPromptTextAsHandedToAgent?: string },
+								launchContext?: {
+									startupPromptTextAsHandedToAgent?: string;
+									beforeNativeForkPreparation?: boolean;
+								},
 							) => {
 								if (reopening) {
 									const latest = await loadWorkspaceBoardById(workspaceScope.workspaceId);

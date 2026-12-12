@@ -260,4 +260,49 @@ describe("分出独立任务的生成上下文", () => {
 		expect(text).not.toContain("大量工具结果正文");
 		expect(projected.some((message) => message.role === "tool_reference")).toBe(true);
 	});
+
+	it("解析 Antigravity transcript_full.jsonl 的 created_at、用户正文、模型回答与工具引用，排除内部思考与原始工具输出", () => {
+		const projected = projectIndependentTaskCreationTranscript("antigravity", [
+			{
+				step_index: 1,
+				source: "USER_EXPLICIT",
+				type: "USER_INPUT",
+				created_at: "2026-01-01T00:00:01.000Z",
+				content: "<USER_REQUEST>\n需要支持 Antigravity 独立任务继承\n</USER_REQUEST>",
+			},
+			{
+				step_index: 2,
+				source: "MODEL",
+				type: "PLANNER_RESPONSE",
+				created_at: "2026-01-01T00:00:02.000Z",
+				thinking: "隐藏的内部推理过程",
+				content: "先检查 native-conversation-seed.ts 并给出方案",
+				tool_calls: [
+					{ id: "tc-1", name: "read_file", args: { Path: "/repo/a.ts" } },
+					{ id: "tc-2", name: "ask_question", args: { questions: [{ question: "默认保留 Resume？" }] } },
+				],
+			},
+			{
+				step_index: 3,
+				source: "MODEL",
+				type: "GENERIC",
+				created_at: "2026-01-01T00:00:03.000Z",
+				content: "很长的原始文件内容不应直接注入草稿正文",
+			},
+		]);
+		expect(projected.map((message) => ({ role: message.role, submittedAt: message.submittedAt }))).toEqual([
+			{ role: "user", submittedAt: Date.parse("2026-01-01T00:00:01.000Z") },
+			{ role: "assistant", submittedAt: Date.parse("2026-01-01T00:00:02.000Z") },
+			{ role: "tool_reference", submittedAt: Date.parse("2026-01-01T00:00:02.000Z") },
+			{ role: "assistant", submittedAt: Date.parse("2026-01-01T00:00:02.000Z") },
+			{ role: "tool_reference", submittedAt: Date.parse("2026-01-01T00:00:03.000Z") },
+		]);
+		const serialized = JSON.stringify(projected);
+		expect(serialized).toContain("需要支持 Antigravity 独立任务继承");
+		expect(serialized).toContain("先检查 native-conversation-seed.ts 并给出方案");
+		expect(serialized).toContain("默认保留 Resume？");
+		expect(serialized).toContain("read_file");
+		expect(serialized).not.toContain("隐藏的内部推理过程");
+		expect(serialized).not.toContain("很长的原始文件内容不应直接注入草稿正文");
+	});
 });

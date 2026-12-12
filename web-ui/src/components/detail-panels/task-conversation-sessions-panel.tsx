@@ -528,6 +528,7 @@ export function TaskConversationSessionsPanel({
 											taskCard?.createdAt ?? mainSessionOriginalPromptCard.createdAt
 										}
 										sourceSessionId={summary.taskId}
+										sourceAgentId={summary.agentId}
 									/>
 								)}
 						</div>

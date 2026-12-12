@@ -18,7 +18,7 @@ import {
 	loadIndependentTaskCreationProviders,
 } from "@/runtime/independent-task-creation-query";
 import type { NotificationProviderProfile } from "@/runtime/notification-intelligence-query";
-import type { IndependentTaskCreationDraft } from "@/runtime/types";
+import type { IndependentTaskCreationDraft, RuntimeAgentId } from "@/runtime/types";
 
 const inputClassName =
 	"w-full rounded-md border border-border bg-surface-2 px-3 py-2 text-sm text-text-primary focus-visible:outline focus-visible:outline-accent";
@@ -29,12 +29,14 @@ export function IndependentTaskCreationAction({
 	workspaceId,
 	sourceTaskId,
 	sourceSessionId,
+	sourceAgentId,
 }: {
 	hostedFormClose?: () => void;
 	expectedTaskIncarnationCreatedAtEpochMs?: number;
 	workspaceId: string;
 	sourceTaskId: string;
 	sourceSessionId: string;
+	sourceAgentId?: RuntimeAgentId | null;
 }) {
 	const sourceIdentity = JSON.stringify([
 		workspaceId,
@@ -215,6 +217,7 @@ export function IndependentTaskCreationAction({
 					workspaceId={workspaceId}
 					sourceTaskId={sourceTaskId}
 					sourceSessionId={sourceSessionId}
+					sourceAgentId={sourceAgentId}
 					expectedTaskIncarnationCreatedAtEpochMs={expectedTaskIncarnationCreatedAtEpochMs}
 					hostedFormClose={close}
 				/>
@@ -320,6 +323,10 @@ export function IndependentTaskCreationAction({
 								) : (
 									<p className="text-xs">
 										完整继承也会带入历史 compaction 和上下文。自动建议使用单独整理的材料。
+										{sourceAgentId === "antigravity" &&
+										draft.contextInheritance === "fork_source_conversation"
+											? " Google Antigravity 原生分叉首轮通常不复用父会话 Prompt Cache（第二轮起恢复正常缓存）。"
+											: ""}
 									</p>
 								)}
 								<label className="block space-y-1">

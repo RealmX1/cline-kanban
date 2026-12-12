@@ -1100,7 +1100,7 @@ export interface RuntimeTrpcContext {
 			input: RuntimeTaskSessionStartRequest,
 			beforeAgentProcessLaunch?: (
 				launchingSummary: RuntimeTaskSessionSummary,
-				launchContext?: { startupPromptTextAsHandedToAgent?: string },
+				launchContext?: { startupPromptTextAsHandedToAgent?: string; beforeNativeForkPreparation?: boolean },
 			) => Promise<void>,
 			backlogTaskStartReadinessOperationId?: string,
 			startAuthorization?: TaskSessionStartAuthorization,
