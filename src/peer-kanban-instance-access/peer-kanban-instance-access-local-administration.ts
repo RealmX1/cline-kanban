@@ -1,5 +1,7 @@
 import { homedir, userInfo } from "node:os";
 import { resolve } from "node:path";
+import { readEffectiveGlobalSelectedAgentIdWithoutWritingConfig } from "../config/runtime-config";
+import { getRuntimeLaunchSupportedAgentCatalog } from "../core/agent-catalog";
 import {
 	decodePeerKanbanInstancePairingCode,
 	encodePeerKanbanInstancePairingCode,
@@ -20,9 +22,12 @@ import {
 	type PeerKanbanInstanceReachabilityFailureReasonCode,
 	type PeerKanbanInstanceTransportSecurityMode,
 	type PersistentKanbanInstanceIdentity,
+	peerKanbanInstanceIngressHandshakeResponseSchema,
 	type UpdatePairedPeerKanbanInstanceEndpointsRequest,
 } from "../core/peer-kanban-instance-access-contract";
+import type { RuntimeAgentId } from "../core/runtime-agent-id-schema";
 import { getKanbanRuntimeHost, getKanbanRuntimePort } from "../core/runtime-endpoint";
+import { detectInstalledCommands } from "../terminal/agent-registry";
 import {
 	bindPeerKanbanInstanceAccessGrantToAccessorInstance,
 	issuePeerKanbanInstanceAccessGrant,
@@ -215,6 +220,77 @@ export async function issuePeerKanbanInstanceAccessGrantWithPairingCode(input: {
 
 export class PeerKanbanInstanceHandshakeRejectedError extends Error {}
 
+const LOCAL_ADVERTISED_AGENT_SETTINGS_CACHE_TTL_MS = 10_000;
+let localAdvertisedAgentSettingsCacheGeneration = 0;
+let cachedLocalAdvertisedAgentSettings: {
+	cacheKey: string;
+	capturedAtEpochMs: number;
+	value: { defaultAgentId: RuntimeAgentId | null; installedAgentIds: RuntimeAgentId[] | undefined };
+} | null = null;
+
+export function invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache(): void {
+	localAdvertisedAgentSettingsCacheGeneration += 1;
+	cachedLocalAdvertisedAgentSettings = null;
+}
+
+// 读取本实例当前全局默认 Agent 与已安装的可启动 Agent 列表，供跨实例握手与状态流对外通告。
+// 只读解析配置，绝不触发首次自动选择写盘；探测命令失败时返回 installedAgentIds: undefined，
+// 避免把探测异常与「合法的 0 个已安装 Agent（[]）」混为一谈，且不缓存失败结果。使用带失效代次守护、
+// 按环境隔离的短 TTL 缓存，避免多对端状态流广播热路径反复读盘和同步扫描 PATH，也防止在途旧读回写覆盖失效后的新配置。
+export async function readLocalKanbanInstanceAdvertisedAgentSettings(options?: {
+	detectInstalledCommands?: () => string[];
+}): Promise<{
+	defaultAgentId: RuntimeAgentId | null;
+	installedAgentIds: RuntimeAgentId[] | undefined;
+}> {
+	const usesCustomCommandDetector = options?.detectInstalledCommands !== undefined;
+	const cacheKey = `${process.env.HOME ?? ""}\0${process.env.USERPROFILE ?? ""}\0${process.env.PATH ?? ""}`;
+	const now = Date.now();
+	if (
+		!usesCustomCommandDetector &&
+		cachedLocalAdvertisedAgentSettings &&
+		cachedLocalAdvertisedAgentSettings.cacheKey === cacheKey &&
+		now - cachedLocalAdvertisedAgentSettings.capturedAtEpochMs < LOCAL_ADVERTISED_AGENT_SETTINGS_CACHE_TTL_MS
+	) {
+		return cachedLocalAdvertisedAgentSettings.value;
+	}
+	const generationAtStart = localAdvertisedAgentSettingsCacheGeneration;
+	let detectedCommands: string[] | null = null;
+	let installedAgentIds: RuntimeAgentId[] | undefined;
+	let commandDetectSucceeded = false;
+	try {
+		detectedCommands = (options?.detectInstalledCommands ?? detectInstalledCommands)();
+		const detectedCommandSet = new Set(detectedCommands);
+		installedAgentIds = getRuntimeLaunchSupportedAgentCatalog()
+			.filter((entry) => detectedCommandSet.has(entry.binary))
+			.map((entry) => entry.id);
+		commandDetectSucceeded = true;
+	} catch {
+		detectedCommands = null;
+		installedAgentIds = undefined;
+	}
+	let defaultAgentId: RuntimeAgentId | null = null;
+	let configReadSucceeded = false;
+	try {
+		defaultAgentId = await readEffectiveGlobalSelectedAgentIdWithoutWritingConfig(
+			commandDetectSucceeded ? detectedCommands : null,
+		);
+		configReadSucceeded = true;
+	} catch {
+		defaultAgentId = null;
+	}
+	const value = { defaultAgentId, installedAgentIds };
+	if (
+		!usesCustomCommandDetector &&
+		generationAtStart === localAdvertisedAgentSettingsCacheGeneration &&
+		configReadSucceeded &&
+		commandDetectSucceeded
+	) {
+		cachedLocalAdvertisedAgentSettings = { cacheKey, capturedAtEpochMs: Date.now(), value };
+	}
+	return value;
+}
+
 export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 	principal: PeerKanbanInstanceAccessorPrincipal,
 	request: PeerKanbanInstanceIngressHandshakeRequest,
@@ -236,6 +312,7 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 	if (bound.outcome === "grant_missing_or_revoked") {
 		throw new PeerKanbanInstanceHandshakeRejectedError("这个 grant 已被撤销。");
 	}
+	const advertisedAgents = await readLocalKanbanInstanceAdvertisedAgentSettings();
 	return {
 		owningPersistentKanbanInstanceId: local.identity.persistentKanbanInstanceId,
 		owningDisplayName: local.identity.displayName,
@@ -245,6 +322,10 @@ export async function answerPeerKanbanInstanceIngressHandshakeAsOwningInstance(
 		grantedPermissionLevel: bound.grant.permissionLevel,
 		acceptsNewTasksFromPeerInstances: local.settings.acceptsNewTasksFromPeerInstances,
 		releasesTasksToPeerInstances: local.settings.releasesTasksToPeerInstances,
+		defaultAgentId: advertisedAgents.defaultAgentId,
+		...(advertisedAgents.installedAgentIds !== undefined
+			? { installedAgentIds: advertisedAgents.installedAgentIds }
+			: {}),
 	};
 }
 
@@ -255,7 +336,7 @@ export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 	options: { requestTimeoutMs?: number } = {},
 ): Promise<PeerKanbanInstanceIngressHandshakeResponse> {
 	const local = await describeLocalKanbanInstanceForPeerAccess();
-	return await createPeerKanbanInstanceIngressTrpcClient(endpoint, {
+	const rawResponse = await createPeerKanbanInstanceIngressTrpcClient(endpoint, {
 		requestTimeoutMs: options.requestTimeoutMs ?? PEER_KANBAN_INSTANCE_INGRESS_PROBE_REQUEST_TIMEOUT_MS,
 	}).peerInstanceAccess.handshakeWithOwningInstance.mutate({
 		accessorPersistentKanbanInstanceId: local.identity.persistentKanbanInstanceId,
@@ -263,6 +344,8 @@ export async function performPeerKanbanInstanceIngressHandshakeAsAccessor(
 		accessorPeerProtocolVersion: local.peerProtocolVersion,
 		accessorKanbanRuntimeCodeVersion: local.kanbanRuntimeCodeVersion,
 	});
+	// 入口边界统一按向前兼容 schema 归一化（未知 Agent ID 降级为 null / 过滤，不流入本机运行时摘要）。
+	return peerKanbanInstanceIngressHandshakeResponseSchema.parse(rawResponse);
 }
 
 export type PeerKanbanInstanceCompatibility = "compatible" | "protocol_version_mismatch";

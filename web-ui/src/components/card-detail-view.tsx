@@ -952,14 +952,18 @@ export function CardDetailView({
 		foregroundView.target.taskIncarnationCreatedAtEpochMs === selection.card.createdAt;
 	const isMovedOutTaskReadOnly = isTaskCardMovedOutToPeerInstance(selection.card);
 	const isDoneTaskReadOnly = selection.column.id === "trash" || isMovedOutTaskReadOnly;
-	// 失败关闭：远端项目只有在明确拿到 act_as_user 权限档位时才开放实时交互终端；
-	// read、operate 或权限档位未知（null）均默认走文档阅读模式，绝不在临时断连时卸载文档面板去盲连终端。
+	// 失败关闭：远端项目只有在明确拿到 act_as_user 权限档位且协议版本兼容时才开放实时交互终端；
+	// read、operate、协议版本不兼容或权限档位未知（null）均默认走文档阅读模式，绝不在临时断连时卸载文档面板去盲连终端。
+	const isPeerInstanceProtocolVersionIncompatible =
+		owningPeerKanbanInstance != null && owningPeerKanbanInstance.peerProtocolVersionCompatible === false;
 	const isPeerInstanceReadOnlyGrant =
 		owningPeerKanbanInstance != null &&
 		(owningPeerKanbanInstance.grantedPermissionLevel === "read" ||
-			owningPeerKanbanInstance.grantedPermissionLevel == null);
+			owningPeerKanbanInstance.grantedPermissionLevel == null ||
+			isPeerInstanceProtocolVersionIncompatible);
 	const isPeerInstanceTerminalAccessWithheld =
-		owningPeerKanbanInstance != null && owningPeerKanbanInstance.grantedPermissionLevel !== "act_as_user";
+		owningPeerKanbanInstance != null &&
+		(owningPeerKanbanInstance.grantedPermissionLevel !== "act_as_user" || isPeerInstanceProtocolVersionIncompatible);
 	const isPeerInstanceWriteDisabled = isPeerInstanceReadOnlyGrant || isPeerInstanceTemporarilyDisconnected;
 	const isTaskExecutionWriteDisabled = isDoneTaskReadOnly || isPeerInstanceWriteDisabled;
 	const peerTranscriptReaderScrollContainerRef = useRef<HTMLElement | null>(null);
@@ -1240,11 +1244,19 @@ export function CardDetailView({
 	// 第 1 级为什么会失效（本 bug 的成因）：硬中断后盘上没有该 task 条目时，前端会用 `createIdleTaskSession`
 	// （web-ui/src/hooks/app-utils.tsx）合成一条 summary，其 `agentId` 恒为 null；那是纯前端合成的对象，服务端
 	// hydrate 时的 agentId 回填够不到它——于是分流只能靠第 2 级往后的卡片字段兜底。
+	// 远端项目未指定卡片级 Agent 且尚未启动会话时，只取所属设备通告的默认 Agent（未知或目录瞬态缺失则为 null），
+	// 绝不把本机默认 Agent 套在远端卡片上。
+	const isCurrentProjectRemoteByIdentity =
+		Boolean(owningPeerKanbanInstance) ||
+		(currentProjectId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId));
+	const focusedCardDefaultAgentId: RuntimeAgentId | null = isCurrentProjectRemoteByIdentity
+		? (owningPeerKanbanInstance?.defaultAgentId ?? null)
+		: selectedAgentId;
 	const effectiveTaskAgentId =
 		sessionSummary?.agentId ??
 		selection.card.mostRecentlyLaunchedAgentSessionAgentId ??
 		selection.card.agentId ??
-		selectedAgentId;
+		focusedCardDefaultAgentId;
 	const effectiveTaskConversationSessionAgentId =
 		activeTaskConversationSessionSummary?.agentId ?? effectiveTaskAgentId;
 	// 没有活会话（新卡、会话已被回收 / 停止）时，面板要按「这张卡下次启动会走哪条通道」预判，
@@ -1291,13 +1303,15 @@ export function CardDetailView({
 		: "<grantId>";
 	const peerPermissionModeNoticeText =
 		owningPeerKanbanInstance && isPeerInstanceTerminalAccessWithheld
-			? owningPeerKanbanInstance.grantedPermissionLevel === "read"
-				? `「${owningPeerKanbanInstance.displayName}」授给本机的连接档位当前为只读（read），已默认以文档阅读模式展示会话记录。如需交互式终端或操作权限，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
-				: owningPeerKanbanInstance.grantedPermissionLevel === "operate"
-					? `「${owningPeerKanbanInstance.displayName}」授给本机的连接档位当前为操作（operate）（未开启交互式终端），已默认以文档阅读模式展示会话记录。如需实时终端，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
-					: isPeerInstanceTemporarilyDisconnected
-						? `与「${owningPeerKanbanInstance.displayName}」的连接暂时中断，已保留文档阅读模式（只读）。`
-						: `暂未确认「${owningPeerKanbanInstance.displayName}」授给本机的交互式终端权限，已默认以文档阅读模式展示会话记录。如需实时终端，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
+			? isPeerInstanceProtocolVersionIncompatible
+				? `与「${owningPeerKanbanInstance.displayName}」的跨实例协议版本不兼容，已按只读模式停用写操作与实时交互终端，并默认以文档阅读模式展示会话记录。请将两台设备升级到兼容版本。`
+				: owningPeerKanbanInstance.grantedPermissionLevel === "read"
+					? `「${owningPeerKanbanInstance.displayName}」授给本机的连接档位当前为只读（read），已默认以文档阅读模式展示会话记录。如需交互式终端或操作权限，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
+					: owningPeerKanbanInstance.grantedPermissionLevel === "operate"
+						? `「${owningPeerKanbanInstance.displayName}」授给本机的连接档位当前为操作（operate）（未开启交互式终端），已默认以文档阅读模式展示会话记录。如需实时终端，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
+						: isPeerInstanceTemporarilyDisconnected
+							? `与「${owningPeerKanbanInstance.displayName}」的连接暂时中断，已保留文档阅读模式（只读）。`
+							: `暂未确认「${owningPeerKanbanInstance.displayName}」授给本机的交互式终端权限，已默认以文档阅读模式展示会话记录。如需实时终端，请在「${owningPeerKanbanInstance.displayName}」执行：kanban instance grant set-permission --grant-id ${peerGrantIdForUpgradeCommand} --permission act_as_user`
 			: isPeerInstanceTemporarilyDisconnected && owningPeerKanbanInstance
 				? `与「${owningPeerKanbanInstance.displayName}」的连接暂时中断，已保留当前画面（只读）。`
 				: null;
@@ -1919,7 +1933,11 @@ export function CardDetailView({
 						onClick={() =>
 							onOpenPeerKanbanInstanceManagement(owningPeerKanbanInstance.persistentKanbanInstanceId, {
 								expandEndpoints: isPeerInstanceTemporarilyDisconnected,
-								highlightReason: isPeerInstanceTemporarilyDisconnected ? "disconnected" : "permission_upgrade",
+								highlightReason: isPeerInstanceTemporarilyDisconnected
+									? "disconnected"
+									: isPeerInstanceProtocolVersionIncompatible
+										? null
+										: "permission_upgrade",
 							})
 						}
 					>
@@ -1956,7 +1974,9 @@ export function CardDetailView({
 										expandEndpoints: isPeerInstanceTemporarilyDisconnected,
 										highlightReason: isPeerInstanceTemporarilyDisconnected
 											? "disconnected"
-											: "permission_upgrade",
+											: isPeerInstanceProtocolVersionIncompatible
+												? null
+												: "permission_upgrade",
 									})
 								}
 							>
@@ -2278,7 +2298,7 @@ export function CardDetailView({
 										undefined,
 									selected: true,
 									workspacePath,
-									defaultAgentId: selectedAgentId,
+									defaultAgentId: focusedCardDefaultAgentId,
 									handlers: {
 										onStartTask: isPeerInstanceWriteDisabled ? undefined : onStartTask,
 										onEditTask: isPeerInstanceWriteDisabled ? undefined : onEditTask,
@@ -2369,7 +2389,10 @@ export function CardDetailView({
 													currentProjectTaskCards={
 														viewingSystemHost.currentProjectTaskCardsForRowExpansion ?? null
 													}
-													defaultAgentId={selectedAgentId}
+													defaultAgentId={
+														viewingSystemHost.defaultAgentId ??
+														(isCurrentProjectRemoteByIdentity ? null : selectedAgentId)
+													}
 													onOpenPermanentlyDeletedTaskHistory={onOpenPermanentlyDeletedTaskHistory}
 												/>
 											</div>

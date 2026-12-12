@@ -17,6 +17,7 @@ import * as taskIdPrefetch from "@/runtime/runtime-allocated-task-id-prefetch-po
 import * as taskCardActionQueries from "@/runtime/task-card-action-query";
 import * as creationQueries from "@/runtime/task-editor-creation-submission-query";
 import type {
+	RuntimeAgentId,
 	RuntimeProjectSummary,
 	TaskEditorCreationSubmissionRequest,
 	TaskEditorCreationSubmissionStatus,
@@ -1455,6 +1456,192 @@ describe("TaskEditorDialog interactions", () => {
 				root.render(<LiveEditor projects={projectSummariesWithM2({ acceptsNewTasksFromPeerInstances: true })} />),
 			);
 			expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		});
+
+		it("本机默认 Antigravity 建远端（WSA 默认 Claude Code）任务时画出 WSA 默认，显式选 Antigravity 正确发出 agentId", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			const createOnOwner = vi
+				.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance")
+				.mockResolvedValue({ ok: true, taskId: "wsa01", taskIncarnationCreatedAtEpochMs: 1234 });
+			const projects: RuntimeProjectSummary[] = [
+				{
+					id: REMOTE_PROJECT,
+					name: "cline-kanban",
+					path: "/wsa/cline-kanban",
+					taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+					inProgressTaskDetails: [],
+					crossProjectTaskSwitcherEntries: [],
+					availability: { status: "available" },
+					owningPeerKanbanInstance: {
+						persistentKanbanInstanceId: "bbbbbbbbbbbb",
+						displayName: "ws-a",
+						reachabilityStatus: "reachable",
+						lastSuccessfulReadAtEpochMs: 1,
+						grantedPermissionLevel: "operate",
+						acceptsNewTasksFromPeerInstances: true,
+						peerProtocolVersionCompatible: true,
+						defaultAgentId: "claude",
+						installedAgentIds: ["claude", "antigravity"],
+					},
+				},
+			];
+			const onCreate = vi.fn((options) => {
+				if (!options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation) return null;
+				options.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation(
+					remoteFields({
+						prompt: "在 WSA 上用 Antigravity 建卡",
+						agentId: latestSelectedAgentId,
+					}),
+				);
+				return TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE;
+			});
+			let latestSelectedAgentId: RuntimeAgentId | undefined;
+			function PeerAgentEditor() {
+				const [selectedAgentId, setSelectedAgentId] = useState<RuntimeAgentId | undefined>(undefined);
+				latestSelectedAgentId = selectedAgentId;
+				return (
+					<TooltipProvider>
+						<TaskCreationTargetLiveAvailabilityProvider projects={projects}>
+							<TaskEditorDialog
+								{...makeProps({
+									prompt: "在 WSA 上用 Antigravity 建卡",
+									workspaceId: REMOTE_PROJECT,
+									defaultAgentId: "antigravity",
+									agentId: selectedAgentId,
+									onAgentIdChange: setSelectedAgentId,
+									onCreate,
+								})}
+							/>
+						</TaskCreationTargetLiveAvailabilityProvider>
+					</TooltipProvider>
+				);
+			}
+			await act(async () => root.render(<PeerAgentEditor />));
+			await act(async () => resolveDraftRead(null));
+
+			// 初始应画出 WSA 默认的 Claude Code，而不是本机默认的 Antigravity。
+			expect(document.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent).toBe(
+				"Claude Code（ws-a 默认）",
+			);
+			// 远端默认 Agent 本身仍可在右侧显式钉选，且可再切回跟随 WSA 默认。
+			const explicitClaudeButton = document.querySelector<HTMLButtonElement>('button[aria-label="Claude Code"]');
+			expect(explicitClaudeButton).not.toBeNull();
+			await act(async () => {
+				explicitClaudeButton?.click();
+			});
+			expect(document.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent).toBe(
+				"Claude Code",
+			);
+			const peerDefaultButton = document.querySelector<HTMLButtonElement>(
+				'button[aria-label="Claude Code (ws-a default agent)"]',
+			);
+			await act(async () => {
+				peerDefaultButton?.click();
+			});
+			expect(document.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent).toBe(
+				"Claude Code（ws-a 默认）",
+			);
+
+			const antigravityButton = document.querySelector<HTMLButtonElement>('button[aria-label="Google Antigravity"]');
+			expect(antigravityButton).not.toBeNull();
+			await act(async () => {
+				antigravityButton?.click();
+			});
+			expect(document.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent).toBe(
+				"Google Antigravity",
+			);
+
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(onCreate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					targetWorkspaceIdOverride: REMOTE_PROJECT,
+					peerOwningInstanceDefaultAgentId: "claude",
+				}),
+			);
+			expect(createOnOwner).toHaveBeenCalledWith(
+				REMOTE_PROJECT,
+				expect.objectContaining({
+					requested: expect.objectContaining({
+						agentId: "antigravity",
+					}),
+				}),
+			);
+		});
+
+		it("远端通告非可启动默认 Agent（gemini）时建卡界面按未知默认展示，并向 onCreate 传入 peerOwningInstanceDefaultAgentId: null", async () => {
+			const { resolveDraftRead } = prepareDeferredRelationDraftRead();
+			vi.spyOn(peerCreationQueries, "createBacklogTaskCardOnOwningPeerKanbanInstance").mockResolvedValue({
+				ok: true,
+				taskId: "wsa02",
+				taskIncarnationCreatedAtEpochMs: 1235,
+			});
+			const onCreate = vi.fn((options) => {
+				if (!options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation) return null;
+				options.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation(
+					remoteFields({
+						prompt: "在 WSA 上建卡",
+						agentId: undefined,
+					}),
+				);
+				return TASK_ID_TO_BE_ASSIGNED_BY_OWNING_PEER_KANBAN_INSTANCE;
+			});
+			const projects: RuntimeProjectSummary[] = [
+				{
+					id: REMOTE_PROJECT,
+					name: "cline-kanban",
+					path: "/wsa/cline-kanban",
+					taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+					inProgressTaskDetails: [],
+					crossProjectTaskSwitcherEntries: [],
+					availability: { status: "available" },
+					owningPeerKanbanInstance: {
+						persistentKanbanInstanceId: "bbbbbbbbbbbb",
+						displayName: "ws-a",
+						reachabilityStatus: "reachable",
+						lastSuccessfulReadAtEpochMs: 1,
+						grantedPermissionLevel: "operate",
+						acceptsNewTasksFromPeerInstances: true,
+						peerProtocolVersionCompatible: true,
+						defaultAgentId: "gemini",
+						installedAgentIds: [],
+					},
+				},
+			];
+			await act(async () =>
+				root.render(
+					<TooltipProvider>
+						<TaskCreationTargetLiveAvailabilityProvider projects={projects}>
+							<TaskEditorDialog
+								{...makeProps({
+									prompt: "在 WSA 上建卡",
+									workspaceId: REMOTE_PROJECT,
+									defaultAgentId: "antigravity",
+									agentId: undefined,
+									onAgentIdChange: vi.fn(),
+									onCreate,
+								})}
+							/>
+						</TaskCreationTargetLiveAvailabilityProvider>
+					</TooltipProvider>,
+				),
+			);
+			await act(async () => resolveDraftRead(null));
+
+			expect(document.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent).toBe(
+				"ws-a 默认（未知具体 Agent）",
+			);
+			const unknownDefaultPill = document.querySelector<HTMLButtonElement>(
+				'button[aria-label="ws-a default agent (unknown)"]',
+			);
+			expect(unknownDefaultPill?.textContent).toBe("ws-a 默认（未知）");
+
+			await act(async () => findButtonByText("创建任务")?.click());
+			expect(onCreate).toHaveBeenCalledWith(
+				expect.objectContaining({
+					targetWorkspaceIdOverride: REMOTE_PROJECT,
+					peerOwningInstanceDefaultAgentId: null,
+				}),
+			);
 		});
 
 		it("批量模式下所选远端目标不能受理时，Create N 与 Start N 都不可用，点了也不提交", async () => {

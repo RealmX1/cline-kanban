@@ -54,6 +54,7 @@ describe("DeleteTaskDialog", () => {
 			root.render(<DeleteTaskDialog task={createTask()} onCancel={onCancel} onConfirm={onConfirm} />);
 		});
 
+		expect(document.body.textContent).toContain('This will permanently delete "Delete me" from the board.');
 		const findButton = (label: string): HTMLButtonElement | undefined =>
 			Array.from(document.body.querySelectorAll("button")).find((button) => button.textContent?.trim() === label);
 
@@ -67,6 +68,36 @@ describe("DeleteTaskDialog", () => {
 			findButton("Delete Task")?.click();
 		});
 
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+	});
+
+	it("删除远端设备任务时在确认框中标明所属设备名称，二次确认后调用 onConfirm", async () => {
+		const onCancel = vi.fn();
+		const onConfirm = vi.fn();
+
+		await act(async () => {
+			root.render(
+				<DeleteTaskDialog
+					task={createTask()}
+					owningPeerInstanceDisplayName="ws-a"
+					onCancel={onCancel}
+					onConfirm={onConfirm}
+				/>,
+			);
+		});
+
+		expect(document.body.textContent).toContain('permanently delete "Delete me" on ws-a');
+		const findButton = (label: string): HTMLButtonElement | undefined =>
+			Array.from(document.body.querySelectorAll("button")).find((button) => button.textContent?.trim() === label);
+
+		await act(async () => {
+			findButton("Continue")?.click();
+		});
+		expect(onConfirm).not.toHaveBeenCalled();
+
+		await act(async () => {
+			findButton("Delete Task")?.click();
+		});
 		expect(onConfirm).toHaveBeenCalledTimes(1);
 	});
 });

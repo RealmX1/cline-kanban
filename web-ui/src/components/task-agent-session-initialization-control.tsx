@@ -100,7 +100,8 @@ export function TaskAgentSessionInitializationControl({
 					: "resume_existing_session",
 			);
 		}
-		if (value && value.sourceAgentId !== effectiveAgentId) {
+		// 仅在有效 Agent 已知且与已有会话初始化不匹配时清理；旧远端未通告默认 Agent（effectiveAgentId 为空）时不误清已保存配置。
+		if (value && effectiveAgentId && value.sourceAgentId !== effectiveAgentId) {
 			onChange(undefined);
 			setSessionIdInputValue("");
 			setShowValidationError(false);
@@ -164,7 +165,29 @@ export function TaskAgentSessionInitializationControl({
 	}, [isSessionBrowserOpen, loadAvailableSessions]);
 
 	if (!initializableAgentId) {
-		return null;
+		if (!value) {
+			return null;
+		}
+		return (
+			<div className="flex flex-col gap-1.5 rounded-md border border-border bg-surface-1 px-2.5 py-2">
+				<div className="flex items-center justify-between gap-2">
+					<span className="text-[11px] text-text-secondary">
+						已保留会话初始化（{value.sourceAgentId} · {value.sourceSessionId}），当前默认 Agent 未知或不支持复用。
+					</span>
+					<button
+						type="button"
+						className="shrink-0 rounded border border-border-bright bg-surface-2 px-2 py-0.5 text-[11px] text-text-primary hover:bg-surface-3"
+						onClick={() => {
+							onChange(undefined);
+							setSessionIdInputValue("");
+							setShowValidationError(false);
+						}}
+					>
+						清除
+					</button>
+				</div>
+			</div>
+		);
 	}
 
 	const effectiveReuseMode: RuntimeTaskAgentSessionInitializationReuseMode = supportsFork

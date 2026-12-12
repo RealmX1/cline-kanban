@@ -1,4 +1,4 @@
-import { act, type ReactElement, useEffect } from "react";
+import { act, type ReactElement, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -19,11 +19,18 @@ vi.mock("@runtime-agent-catalog", () => ({
 		{ id: "codex", label: "Codex", binary: "codex" },
 		{ id: "claude", label: "Claude Code", binary: "claude" },
 		{ id: "cursor", label: "Cursor", binary: "cursor-agent" },
+		{ id: "antigravity", label: "Google Antigravity", binary: "agy" },
 	]),
 	getRuntimeAgentCatalogEntry: vi.fn((agentId: string) =>
 		agentId === "claude"
 			? { id: "claude", label: "Claude Code", installUrl: "https://install.example/claude" }
-			: null,
+			: agentId === "antigravity"
+				? { id: "antigravity", label: "Google Antigravity", installUrl: "https://install.example/antigravity" }
+				: agentId === "gemini"
+					? { id: "gemini", label: "Gemini CLI", installUrl: "https://install.example/gemini" }
+					: agentId === "opencode"
+						? { id: "opencode", label: "OpenCode", installUrl: "https://install.example/opencode" }
+						: null,
 	),
 }));
 
@@ -741,5 +748,262 @@ describe("Codex 模型目录在运行时重连后重验", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe("TaskAgentModelPicker – 跨实例目标的默认 Agent 与显式选择", () => {
+	it("远端已通告默认 Agent 时画出所属设备具体默认 Agent，并允许显式选择本机默认（Antigravity）", async () => {
+		const { TaskAgentModelPicker, useTaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		const onAgentIdChange = vi.fn();
+		function Harness() {
+			const picker = useTaskAgentModelPicker({
+				active: true,
+				workspaceId: "bbbbbbbbbbbb~proj",
+				agentId: undefined,
+				defaultAgentId: "claude",
+				peerInstanceDefaultAgentOwnerDisplayName: "ws-a",
+			});
+			return (
+				<TaskAgentModelPicker
+					agentId={undefined}
+					onAgentIdChange={onAgentIdChange}
+					agentOptions={picker.agentOptions}
+					defaultAgentId="claude"
+					peerInstanceDefaultAgentOwnerDisplayName="ws-a"
+					peerInstanceInstalledAgentIds={["claude", "antigravity"]}
+				/>
+			);
+		}
+		await act(async () => {
+			renderWithTooltipProvider(<Harness />);
+		});
+
+		const summary = container.querySelector('[data-testid="task-agent-picker-selected-summary"]');
+		expect(summary?.textContent).toBe("Claude Code（ws-a 默认）");
+		const peerDefaultButton = findButtonByAriaLabel("Claude Code (ws-a default agent)");
+		expect(peerDefaultButton).not.toBeNull();
+		expect(peerDefaultButton?.getAttribute("aria-pressed")).toBe("true");
+		expect(peerDefaultButton?.textContent).toContain("Claude Code");
+		expect(peerDefaultButton?.textContent).toContain("默认");
+
+		const antigravityButton = findButtonByAriaLabel("Google Antigravity");
+		expect(antigravityButton).not.toBeNull();
+		await act(async () => {
+			antigravityButton?.click();
+		});
+		expect(onAgentIdChange).toHaveBeenCalledWith("antigravity");
+	});
+
+	it("旧远端未通告默认 Agent 时显示中性未知默认，不把本机默认折叠成空值", async () => {
+		const { TaskAgentModelPicker, useTaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		const onAgentIdChange = vi.fn();
+		function Harness() {
+			const picker = useTaskAgentModelPicker({
+				active: true,
+				workspaceId: "bbbbbbbbbbbb~proj",
+				agentId: undefined,
+				defaultAgentId: null,
+				peerInstanceDefaultAgentOwnerDisplayName: "ws-a",
+			});
+			return (
+				<TaskAgentModelPicker
+					agentId={undefined}
+					onAgentIdChange={onAgentIdChange}
+					agentOptions={picker.agentOptions}
+					defaultAgentId={null}
+					peerInstanceDefaultAgentOwnerDisplayName="ws-a"
+				/>
+			);
+		}
+		await act(async () => {
+			renderWithTooltipProvider(<Harness />);
+		});
+
+		const summary = container.querySelector('[data-testid="task-agent-picker-selected-summary"]');
+		expect(summary?.textContent).toBe("ws-a 默认（未知具体 Agent）");
+		const unknownDefaultButton = findButtonByAriaLabel("ws-a default agent (unknown)");
+		expect(unknownDefaultButton).not.toBeNull();
+		expect(unknownDefaultButton?.textContent).toContain("ws-a 默认（未知）");
+
+		const antigravityButton = findButtonByAriaLabel("Google Antigravity");
+		expect(antigravityButton).not.toBeNull();
+		await act(async () => {
+			antigravityButton?.click();
+		});
+		expect(onAgentIdChange).toHaveBeenCalledWith("antigravity");
+	});
+
+	it("远端项目模型列表缓存按所属实例隔离，不串用也不覆写本机缓存", async () => {
+		const { useTaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		seedTaskAgentModelListCache("terminal:claude", {
+			agentId: "claude",
+			defaultModelId: "sonnet",
+			defaultLabel: "Default · Local Sonnet",
+			options: [{ modelId: "local-only-model", label: "Local Only", modelSelectionGroup: "latest_tracking_alias" }],
+			warning: null,
+		});
+		fetchTerminalAgentModelSelectionOptionsMock.mockResolvedValueOnce({
+			agentId: "claude",
+			defaultModelId: "opus",
+			defaultLabel: "Default · Peer Opus",
+			options: [{ modelId: "peer-only-model", label: "Peer Only", modelSelectionGroup: "latest_tracking_alias" }],
+			warning: null,
+		});
+		let latest: UseTaskAgentModelPickerResult | undefined;
+		function Harness() {
+			latest = useTaskAgentModelPicker({
+				active: true,
+				workspaceId: "bbbbbbbbbbbb~proj",
+				agentId: undefined,
+				defaultAgentId: "claude",
+				peerInstanceDefaultAgentOwnerDisplayName: "ws-a",
+			});
+			return null;
+		}
+		await act(async () => {
+			renderWithTooltipProvider(<Harness />);
+		});
+		expect(latest?.terminalAgentModelOptions.map((option) => option.value)).toEqual(["", "peer-only-model"]);
+		// 本机缓存未被远端响应覆写。
+		expect(readTaskAgentModelListCacheRaw("terminal:claude")).toContain("local-only-model");
+		expect(readTaskAgentModelListCacheRaw("peer:bbbbbbbbbbbb:terminal:claude")).toContain("peer-only-model");
+	});
+
+	it("远端默认 Agent 同时保留在具体选项中，支持显式钉选与切回跟随默认", async () => {
+		const { TaskAgentModelPicker, useTaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		const onAgentIdChange = vi.fn();
+		function Harness({ initialAgentId }: { initialAgentId: RuntimeAgentId | undefined }) {
+			const [selectedAgentId, setSelectedAgentId] = useState<RuntimeAgentId | undefined>(initialAgentId);
+			const picker = useTaskAgentModelPicker({
+				active: true,
+				workspaceId: "bbbbbbbbbbbb~proj",
+				agentId: selectedAgentId,
+				defaultAgentId: "claude",
+				peerInstanceDefaultAgentOwnerDisplayName: "ws-a",
+			});
+			return (
+				<TaskAgentModelPicker
+					agentId={selectedAgentId}
+					onAgentIdChange={(next) => {
+						onAgentIdChange(next);
+						setSelectedAgentId(next);
+					}}
+					agentOptions={picker.agentOptions}
+					defaultAgentId="claude"
+					peerInstanceDefaultAgentOwnerDisplayName="ws-a"
+					peerInstanceInstalledAgentIds={["claude", "antigravity"]}
+				/>
+			);
+		}
+		await act(async () => {
+			renderWithTooltipProvider(<Harness initialAgentId={undefined} />);
+		});
+
+		const peerDefaultButton = findButtonByAriaLabel("Claude Code (ws-a default agent)");
+		const explicitClaudeButton = findButtonByAriaLabel("Claude Code");
+		expect(peerDefaultButton).not.toBeNull();
+		expect(explicitClaudeButton).not.toBeNull();
+		expect(peerDefaultButton?.getAttribute("aria-pressed")).toBe("true");
+		expect(explicitClaudeButton?.getAttribute("aria-pressed")).toBe("false");
+		expect(container.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent).toBe(
+			"Claude Code（ws-a 默认）",
+		);
+
+		// 从跟随 WSA 默认显式钉选为 Claude Code。
+		await act(async () => {
+			explicitClaudeButton?.click();
+		});
+		expect(onAgentIdChange).toHaveBeenLastCalledWith("claude");
+		expect(findButtonByAriaLabel("Claude Code (ws-a default agent)")?.getAttribute("aria-pressed")).toBe("false");
+		expect(findButtonByAriaLabel("Claude Code")?.getAttribute("aria-pressed")).toBe("true");
+		expect(container.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent).toBe(
+			"Claude Code",
+		);
+
+		// 从已显式钉选的 Claude Code 切回跟随 WSA 默认。
+		await act(async () => {
+			findButtonByAriaLabel("Claude Code (ws-a default agent)")?.click();
+		});
+		expect(onAgentIdChange).toHaveBeenLastCalledWith(undefined);
+		expect(findButtonByAriaLabel("Claude Code (ws-a default agent)")?.getAttribute("aria-pressed")).toBe("true");
+		expect(findButtonByAriaLabel("Claude Code")?.getAttribute("aria-pressed")).toBe("false");
+		expect(container.querySelector('[data-testid="task-agent-picker-selected-summary"]')?.textContent).toBe(
+			"Claude Code（ws-a 默认）",
+		);
+	});
+
+	it("远端通告非可启动或已退役的默认 Agent 时统一按未知默认渲染，不出现重复默认字样", async () => {
+		const { TaskAgentModelPicker, useTaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		for (const unsupportedDefaultAgentId of ["cline", "gemini", "opencode"] as RuntimeAgentId[]) {
+			function Harness() {
+				const picker = useTaskAgentModelPicker({
+					active: true,
+					workspaceId: "bbbbbbbbbbbb~proj",
+					agentId: undefined,
+					defaultAgentId: unsupportedDefaultAgentId,
+					peerInstanceDefaultAgentOwnerDisplayName: "ws-a",
+				});
+				return (
+					<TaskAgentModelPicker
+						agentId={undefined}
+						onAgentIdChange={() => {}}
+						agentOptions={picker.agentOptions}
+						defaultAgentId={unsupportedDefaultAgentId}
+						peerInstanceDefaultAgentOwnerDisplayName="ws-a"
+					/>
+				);
+			}
+			await act(async () => {
+				renderWithTooltipProvider(<Harness />);
+			});
+
+			const summary = container.querySelector('[data-testid="task-agent-picker-selected-summary"]');
+			expect(summary?.textContent).toBe("ws-a 默认（未知具体 Agent）");
+			const unknownDefaultButton = findButtonByAriaLabel("ws-a default agent (unknown)");
+			expect(unknownDefaultButton).not.toBeNull();
+			expect(unknownDefaultButton?.textContent).toBe("ws-a 默认（未知）");
+			expect(unknownDefaultButton?.textContent).not.toContain("默认 默认");
+			expect(findButtonByAriaLabel("Claude Code")).not.toBeNull();
+		}
+	});
+
+	it("远端已安装列表为空数组 [] 时提示未检测到安装，为 null 时不误提示", async () => {
+		const { TaskAgentModelPicker, useTaskAgentModelPicker } = await import("@/components/task-agent-model-picker");
+		function Harness({ installedAgentIds }: { installedAgentIds: readonly RuntimeAgentId[] | null }) {
+			const picker = useTaskAgentModelPicker({
+				active: true,
+				workspaceId: "bbbbbbbbbbbb~proj",
+				agentId: undefined,
+				defaultAgentId: "claude",
+				peerInstanceDefaultAgentOwnerDisplayName: "ws-a",
+			});
+			return (
+				<TaskAgentModelPicker
+					agentId={undefined}
+					onAgentIdChange={() => {}}
+					agentOptions={picker.agentOptions}
+					defaultAgentId="claude"
+					peerInstanceDefaultAgentOwnerDisplayName="ws-a"
+					peerInstanceInstalledAgentIds={installedAgentIds}
+				/>
+			);
+		}
+		await act(async () => {
+			renderWithTooltipProvider(<Harness installedAgentIds={[]} />);
+		});
+		await act(async () => {
+			findButtonByAriaLabel("Claude Code")?.focus();
+		});
+		expect(document.body.querySelector('[role="tooltip"]')?.textContent).toContain("ws-a 未检测到安装");
+
+		await act(async () => {
+			findButtonByAriaLabel("Claude Code")?.blur();
+			renderWithTooltipProvider(<Harness installedAgentIds={null} />);
+		});
+		await act(async () => {
+			findButtonByAriaLabel("Claude Code")?.focus();
+		});
+		const tooltipTextWhenUnknown = document.body.querySelector('[role="tooltip"]')?.textContent ?? "";
+		expect(tooltipTextWhenUnknown).not.toContain("未检测到安装");
 	});
 });

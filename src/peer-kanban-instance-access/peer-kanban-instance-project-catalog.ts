@@ -208,6 +208,12 @@ export async function readPeerKanbanInstanceProjectCatalog(
 						releasesTasksToPeerInstances: handshakeResponse.releasesTasksToPeerInstances,
 						peerProtocolVersionCompatible:
 							resolvePeerKanbanInstanceCompatibility(handshakeResponse) === "compatible",
+						...(handshakeResponse.defaultAgentId !== undefined
+							? { defaultAgentId: handshakeResponse.defaultAgentId }
+							: {}),
+						...(handshakeResponse.installedAgentIds !== undefined
+							? { installedAgentIds: handshakeResponse.installedAgentIds }
+							: {}),
 					}
 				: null,
 			projects,
