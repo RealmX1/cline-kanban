@@ -207,6 +207,7 @@ describe("Antigravity 原生 ACP session/fork", () => {
 				CLINE_KANBAN_TASK_ID: "host-task",
 				ANTIGRAVITY_CONVERSATION_ID: PARENT_UUID,
 				ANTIGRAVITY_AGENT: "1",
+				ANTIGRAVITY_ROOT_CONVERSATION_ID: PARENT_UUID,
 				ANTIGRAVITY_TRAJECTORY_ID: "traj-1",
 				ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:9999",
 				ANTIGRAVITY_CSRF_TOKEN: "secret-token",
@@ -475,6 +476,8 @@ describe("Antigravity 原生 ACP session/fork", () => {
 			ANTIGRAVITY_CONVERSATION_ID: PARENT_UUID,
 			ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:1234",
 			ANTIGRAVITY_PROJECT_ID: "proj-1",
+			ANTIGRAVITY_ROOT_CONVERSATION_ID: PARENT_UUID,
+			ANTIGRAVITY_FUTURE_SESSION_VAR: "future",
 			PRESERVED_PATH_LIKE: "keep",
 		});
 		expect(env.KANBAN_CUSTOM_VAR).toBeUndefined();
@@ -482,6 +485,8 @@ describe("Antigravity 原生 ACP session/fork", () => {
 		expect(env.ANTIGRAVITY_CONVERSATION_ID).toBeUndefined();
 		expect(env.ANTIGRAVITY_LS_ADDRESS).toBeUndefined();
 		expect(env.ANTIGRAVITY_PROJECT_ID).toBeUndefined();
+		expect(env.ANTIGRAVITY_ROOT_CONVERSATION_ID).toBeUndefined();
+		expect(env.ANTIGRAVITY_FUTURE_SESSION_VAR).toBeUndefined();
 		expect(env.PRESERVED_PATH_LIKE).toBe("keep");
 	});
 });

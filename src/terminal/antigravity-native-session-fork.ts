@@ -28,6 +28,7 @@ const ANTIGRAVITY_HOST_SESSION_ENVIRONMENT_VARIABLE_NAMES_TO_SCRUB = [
 	"ANTIGRAVITY_LS_ADDRESS",
 	"ANTIGRAVITY_LS_VERSION",
 	"ANTIGRAVITY_PROJECT_ID",
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID",
 	"ANTIGRAVITY_SOURCE_METADATA",
 	"ANTIGRAVITY_TRAJECTORY_ID",
 ] as const;
@@ -85,7 +86,7 @@ export function buildIsolatedAntigravityAcpForkEnvironment(
 		delete merged[key];
 	}
 	for (const key of Object.keys(merged)) {
-		if (key.startsWith("KANBAN_") || key.startsWith("CLINE_KANBAN_")) {
+		if (key.startsWith("KANBAN_") || key.startsWith("CLINE_KANBAN_") || key.startsWith("ANTIGRAVITY_")) {
 			delete merged[key];
 		}
 	}
