@@ -1,5 +1,6 @@
 import { resolveAgentSessionTransportPinnedAtTaskCreation } from "./agent-session-transport-selection";
 import type {
+	IndependentTaskCreationProvenance,
 	RuntimeAgentId,
 	RuntimeAgentSessionTransport,
 	RuntimeBoardCard,
@@ -214,6 +215,26 @@ function findTaskLocation(
 	return null;
 }
 
+const LEGACY_PARENT_SESSION_UUID_PATTERN =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
+export function doesTaskCardAllowEmptyPrompt(cardLike: {
+	agentId?: RuntimeAgentId | null | undefined;
+	taskAgentSessionInitialization?: RuntimeTaskAgentSessionInitialization | null | undefined;
+	parentSessionId?: string | null | undefined;
+	independentTaskCreationProvenance?: Pick<IndependentTaskCreationProvenance, "contextInheritance"> | null | undefined;
+}): boolean {
+	const trimmedParentSessionId = cardLike.parentSessionId?.trim();
+	const hasValidLegacyCodexParentSession =
+		Boolean(trimmedParentSessionId && LEGACY_PARENT_SESSION_UUID_PATTERN.test(trimmedParentSessionId)) &&
+		(!cardLike.agentId || cardLike.agentId === "codex");
+	return Boolean(
+		cardLike.taskAgentSessionInitialization ||
+			hasValidLegacyCodexParentSession ||
+			cardLike.independentTaskCreationProvenance?.contextInheritance === "fork_source_conversation",
+	);
+}
+
 export function addTaskToColumn(
 	board: RuntimeBoardData,
 	columnId: RuntimeBoardColumnId,
@@ -222,7 +243,13 @@ export function addTaskToColumn(
 	now: number = Date.now(),
 ): RuntimeCreateTaskResult {
 	const prompt = input.prompt.trim();
-	if (!prompt) {
+	if (
+		!prompt &&
+		!doesTaskCardAllowEmptyPrompt({
+			...input,
+			agentId: input.agentId ?? input.workspaceDefaultAgentIdForNewTasks,
+		})
+	) {
 		throw new Error("Task prompt is required.");
 	}
 	const baseRef = input.baseRef.trim();
@@ -242,12 +269,13 @@ export function addTaskToColumn(
 		agentIdTheNewTaskWillRunWith: input.agentId ?? input.workspaceDefaultAgentIdForNewTasks,
 		globalDefaultSessionTransportForNewTasks: input.ompAgentSessionTransportForNewTasks,
 	});
+	const resolvedTitle = resolveTaskTitle(input.title, prompt || input.taskDescription?.trim() || "") || "独立任务";
 	const task: RuntimeBoardCard = {
 		...(input.codexReasoningEffortOverride
 			? { codexReasoningEffortOverride: input.codexReasoningEffortOverride.trim() }
 			: {}),
 		id: explicitTaskId || createUniqueTaskId(existingIds, randomUuid),
-		title: resolveTaskTitle(input.title, prompt),
+		title: resolvedTitle,
 		...(input.taskDescription?.trim() ? { taskDescription: input.taskDescription.trim() } : {}),
 		...(input.backlogTaskStartReadinessConditionsText?.trim()
 			? { backlogTaskStartReadinessConditionsText: input.backlogTaskStartReadinessConditionsText.trim() }
@@ -551,7 +579,8 @@ export function updateTask(
 	}
 
 	const prompt = input.prompt.trim();
-	if (!prompt) {
+	const baseRef = input.baseRef.trim();
+	if (!baseRef) {
 		return {
 			board,
 			task: null,
@@ -559,8 +588,35 @@ export function updateTask(
 		};
 	}
 
-	const baseRef = input.baseRef.trim();
-	if (!baseRef) {
+	const existingLocation = findTaskLocation(board, normalizedTaskId);
+	if (!existingLocation) {
+		return {
+			board,
+			task: null,
+			updated: false,
+		};
+	}
+	const previewNextParentSessionId =
+		input.parentSessionId === undefined
+			? existingLocation.task.parentSessionId
+			: input.parentSessionId === null
+				? undefined
+				: input.parentSessionId.trim() || undefined;
+	const previewNextTaskAgentSessionInitialization =
+		input.taskAgentSessionInitialization === undefined
+			? existingLocation.task.taskAgentSessionInitialization
+			: (input.taskAgentSessionInitialization ?? undefined);
+	const previewNextAgentId =
+		input.agentId === undefined ? existingLocation.task.agentId : (input.agentId ?? undefined);
+	if (
+		!prompt &&
+		!doesTaskCardAllowEmptyPrompt({
+			agentId: previewNextAgentId,
+			taskAgentSessionInitialization: previewNextTaskAgentSessionInitialization,
+			parentSessionId: previewNextParentSessionId,
+			independentTaskCreationProvenance: existingLocation.task.independentTaskCreationProvenance,
+		})
+	) {
 		return {
 			board,
 			task: null,
@@ -609,6 +665,10 @@ export function updateTask(
 			})
 				? now
 				: resolveTaskDescriptionLastUpdatedAt(card);
+			const nextTaskDescription =
+				input.taskDescription === undefined ? card.taskDescription : input.taskDescription?.trim() || undefined;
+			const nextTitle =
+				resolveTaskTitle(input.title, prompt || nextTaskDescription || "") || card.title || "独立任务";
 			const nextTask: RuntimeBoardCard = {
 				...card,
 				externalWorkflowRunBinding: input.externalWorkflowRunBinding ?? card.externalWorkflowRunBinding,
@@ -622,12 +682,10 @@ export function updateTask(
 						: input.codexReasoningEffortOverride?.trim()
 							? undefined
 							: true,
-				title: resolveTaskTitle(input.title, prompt),
-				taskNameVersion:
-					(card.taskNameVersion ?? 0) + (resolveTaskTitle(input.title, prompt) !== card.title ? 1 : 0),
+				title: nextTitle,
+				taskNameVersion: (card.taskNameVersion ?? 0) + (nextTitle !== card.title ? 1 : 0),
 				prompt,
-				taskDescription:
-					input.taskDescription === undefined ? card.taskDescription : input.taskDescription?.trim() || undefined,
+				taskDescription: nextTaskDescription,
 				backlogTaskStartReadinessConditionsText:
 					input.backlogTaskStartReadinessConditionsText === undefined
 						? card.backlogTaskStartReadinessConditionsText

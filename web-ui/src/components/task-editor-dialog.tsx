@@ -2,6 +2,7 @@ import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
+import { doesTaskCardAllowEmptyPrompt } from "@runtime-task-state";
 import type { WebUiUserDecisionClientCharacteristics } from "@runtime-work-unit-relation-assertion-write-api-contract";
 import {
 	ArrowBigUp,
@@ -270,6 +271,7 @@ function parseListItems(text: string): string[] {
 }
 
 export function TaskEditorDialogForm({
+	editingTaskSnapshot,
 	suspendedTaskEditorTitle,
 	onResumeSuspendedTaskEditor,
 	open,
@@ -656,6 +658,26 @@ export function TaskEditorDialogForm({
 	// 目标是另一台已配对设备上的项目：任务关系与项目归属分析都只在本机有意义（关系记在所属设备的账本里），这里不提供。
 	const targetIsProjectOfAnotherKanbanInstance =
 		targetWorkspaceId !== null && looksLikePeerKanbanInstanceQualifiedWorkspaceId(targetWorkspaceId);
+	const allowsEmptyPrompt = useMemo(
+		() =>
+			!(taskEditorMode === "create" && targetIsProjectOfAnotherKanbanInstance) &&
+			doesTaskCardAllowEmptyPrompt({
+				agentId: agentId ?? defaultAgentId,
+				taskAgentSessionInitialization:
+					taskEditorMode === "create" && targetIsProjectOfAnotherKanbanInstance
+						? undefined
+						: taskAgentSessionInitialization,
+				independentTaskCreationProvenance: editingTaskSnapshot?.independentTaskCreationProvenance,
+			}),
+		[
+			agentId,
+			defaultAgentId,
+			editingTaskSnapshot?.independentTaskCreationProvenance,
+			targetIsProjectOfAnotherKanbanInstance,
+			taskAgentSessionInitialization,
+			taskEditorMode,
+		],
+	);
 	const [codexReasoningEffortValidationError, setCodexReasoningEffortValidationError] = useState<string | null>(null);
 
 	const setSelectedTargetWorkspaceId = (nextWorkspaceId: string) => {
@@ -1073,7 +1095,7 @@ export function TaskEditorDialogForm({
 		}
 		const submittingPrompt = promptOverride ?? promptDraft;
 		const submittingTitle = promptOverride ? "" : taskName;
-		if (!submittingPrompt.trim()) return false;
+		if (!submittingPrompt.trim() && !allowsEmptyPrompt) return false;
 		const inputSnapshot = latestSubmissionInputRef.current;
 		let acceptedAssignmentInputSnapshot = inputSnapshot;
 		let acceptedRelationSavedInputSnapshot: string | null = null;
@@ -1998,7 +2020,7 @@ export function TaskEditorDialogForm({
 		Boolean(selectedTaskCreationTargetUnavailableReason) ||
 		isPreparingAttachments ||
 		!branchRef ||
-		(mode === "multi" ? validTaskCount === 0 : !hasPromptDraftContent) ||
+		(mode === "multi" ? validTaskCount === 0 : !hasPromptDraftContent && !allowsEmptyPrompt) ||
 		Boolean(codexReasoningEffortValidationError) ||
 		isTaskCreationWaitingForRelationDraftHydration ||
 		isRelationAwareCreationInFlight;
