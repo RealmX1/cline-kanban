@@ -1522,6 +1522,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			}
 			if (workspaceScope && workspaceScope.workspaceId === deps.getActiveWorkspaceId()) {
 				deps.setActiveRuntimeConfig(nextRuntimeConfig);
+			} else if (workspaceScope) {
+				// 非活跃项目作用域保存同样会修改全局字段（如 antigravityAutoCompactOverride），
+				// 需保留活跃项目自己的 projectConfigPath 与 shortcuts，同时刷新其余全局字段缓存。
+				const currentActiveRuntimeConfig = deps.getActiveRuntimeConfig?.();
+				if (currentActiveRuntimeConfig) {
+					deps.setActiveRuntimeConfig({
+						...nextRuntimeConfig,
+						projectConfigPath: currentActiveRuntimeConfig.projectConfigPath,
+						shortcuts: currentActiveRuntimeConfig.shortcuts,
+					});
+				}
 			}
 			if (!workspaceScope) {
 				deps.setActiveRuntimeConfig(nextRuntimeConfig);

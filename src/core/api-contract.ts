@@ -4839,10 +4839,77 @@ export type RuntimeAgentSessionPtyHostEnablementPreference = z.infer<
 export const DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES = 60;
 export const runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema = z.number().int().positive();
 
+export const DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE = "600K";
+// Antigravity CLI (`agy`) parses token thresholds within signed 32-bit integer range (rejects 2^32 and above).
+const MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS = 2_147_483_647;
+
+const ANTIGRAVITY_AUTO_COMPACT_TOKEN_COUNT_PATTERN = /^\d+$/;
+const ANTIGRAVITY_AUTO_COMPACT_SHORTHAND_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)([kKmM])$/;
+const ANTIGRAVITY_AUTO_COMPACT_PERCENT_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)%$/;
+
+function stripLeadingZerosFromDecimalLiteral(raw: string): string {
+	const [integerPart = "", fractionalPart] = raw.split(".");
+	const normalizedInteger = integerPart.replace(/^0+(?=\d)/, "") || "0";
+	return fractionalPart !== undefined ? `${normalizedInteger}.${fractionalPart}` : normalizedInteger;
+}
+
+export function normalizeAntigravityAutoCompactOverride(value: string): string | null {
+	const trimmed = value.trim();
+	if (!trimmed) {
+		return null;
+	}
+	if (ANTIGRAVITY_AUTO_COMPACT_TOKEN_COUNT_PATTERN.test(trimmed)) {
+		const parsed = Number(trimmed);
+		return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS
+			? String(parsed)
+			: null;
+	}
+	const shorthandMatch = ANTIGRAVITY_AUTO_COMPACT_SHORTHAND_PATTERN.exec(trimmed);
+	if (shorthandMatch?.[1]) {
+		const rawNumber = trimmed.slice(0, -1);
+		const suffix = shorthandMatch[1].toUpperCase();
+		const numeric = Number(rawNumber);
+		const multiplier = suffix === "M" ? 1_000_000 : 1_000;
+		const resolvedTokens = numeric * multiplier;
+		if (
+			!Number.isFinite(numeric) ||
+			numeric <= 0 ||
+			!Number.isFinite(resolvedTokens) ||
+			resolvedTokens < 1 ||
+			resolvedTokens > MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS
+		) {
+			return null;
+		}
+		return `${stripLeadingZerosFromDecimalLiteral(rawNumber)}${suffix}`;
+	}
+	if (ANTIGRAVITY_AUTO_COMPACT_PERCENT_PATTERN.test(trimmed)) {
+		const rawNumber = trimmed.slice(0, -1);
+		const numeric = Number(rawNumber);
+		if (!Number.isFinite(numeric) || numeric <= 0 || numeric > 100) {
+			return null;
+		}
+		return `${stripLeadingZerosFromDecimalLiteral(rawNumber)}%`;
+	}
+	return null;
+}
+
+export const runtimeAntigravityAutoCompactOverrideSchema = z
+	.string()
+	.transform((value) => value.trim())
+	.refine((value) => normalizeAntigravityAutoCompactOverride(value) !== null, {
+		message:
+			"Must be a positive token count (e.g. 600000), K/M shorthand (e.g. 600K, 0.5M), or percentage (e.g. 80%).",
+	})
+	.transform((value) => normalizeAntigravityAutoCompactOverride(value) as string);
+
 export const runtimeConfigResponseSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
+	// 当全局 config.json 尚未显式配置该键、且宿主进程环境里存在非空 AGY_CLI_AUTO_COMPACT_OVERRIDE 时暴露给界面，
+	// 让设置页展示真实生效值并允许用户直接显式保存以覆盖宿主变量。
+	antigravityAutoCompactOverrideAmbientEnvValue: z.string().nullable().optional(),
 	selectedAgentId: runtimeAgentIdSchema,
 	selectedShortcutLabel: z.string().nullable(),
 	agentAutonomousModeEnabled: z.boolean(),
@@ -4877,6 +4944,7 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
 	selectedAgentId: runtimeAgentIdSchema.optional(),
 	selectedShortcutLabel: z.string().nullable().optional(),
 	agentAutonomousModeEnabled: z.boolean().optional(),
