@@ -276,4 +276,237 @@ describe("部署目标的持久阶段恢复预算", () => {
 		expect(budget?.attempts).toHaveLength(3);
 		expect(budget?.blockingFailure?.classification).toBe("copy_identity_mismatch");
 	});
+
+	it("已撤销且因信号超时中断源码检查的旧执行只为新执行解锁一次，质量失败、未撤销与存活监督进程继续阻断", async () => {
+		const temporary = createTempDir("local-deployment-interrupted-source-validation-");
+		onTestFinished(temporary.cleanup);
+		const root = await realpath(temporary.path);
+		const runtimeHome = join(root, "runtime-home");
+		const published = join(root, "published-distribution");
+		const oldDirectory = join(root, "old-execution");
+		const newDirectory = join(root, "new-execution");
+		const attemptId = "8b273239-f71b-4cba-a7a9-59ad2d01d76c";
+		const attemptDirectory = join(oldDirectory, "standard-command-originals", `source-validation-${attemptId}`);
+		const reportDirectory = join(oldDirectory, "source-validation");
+		const failureDirectory = join(oldDirectory, "stage-failure-originals", "candidate_bootstrap");
+		await Promise.all([
+			mkdir(runtimeHome, { recursive: true }),
+			mkdir(published, { recursive: true }),
+			mkdir(attemptDirectory, { recursive: true }),
+			mkdir(reportDirectory, { recursive: true }),
+			mkdir(failureDirectory, { recursive: true }),
+			mkdir(newDirectory, { recursive: true }),
+		]);
+		const writeJson = (path: string, content: unknown) => writeFile(path, JSON.stringify(content));
+		const executorSource = "// 隔离冻结执行器";
+		const buildFrozen = (executionId: string) => {
+			const request = localRedeploymentRequestSchema.parse({
+				schemaVersion: 1,
+				executionId,
+				workspaceId: "test",
+				taskId: "e9d09",
+				originatingTaskWorktreePath: root,
+				sourceCheckoutPath: root,
+				candidateSourceCommit: "a".repeat(40),
+				deploymentNodeBinaryPath: process.execPath,
+				distributionDirectoryPath: published,
+				runtimeIdentity: { runtimeHomeDirectoryPath: runtimeHome, runtimeHost: "127.0.0.1", runtimePort: 39885 },
+				serviceLaunch: { command: [process.execPath] },
+				authorization: { sourceReference: "test", userRequestQuote: "隔离测试" },
+			});
+			return {
+				request,
+				requestSha256: localRedeploymentSha256(JSON.stringify(request)),
+				executorSha256: localRedeploymentSha256(executorSource),
+				npmCliEntrypointPath: process.execPath,
+				serviceExecutableSha256: "f".repeat(64),
+				owner: null,
+			};
+		};
+		const oldFrozen = buildFrozen("d6540695-feab-4729-9c5c-df2a115dee74");
+		const newFrozen = buildFrozen("e7651706-0fbc-483a-ad6d-ef3b226eff85");
+		await Promise.all([
+			writeFile(join(oldDirectory, "frozen-local-redeployment-executor.mjs"), executorSource),
+			writeFile(join(newDirectory, "frozen-local-redeployment-executor.mjs"), executorSource),
+			writeJson(join(oldDirectory, "frozen-redeployment-request.json"), oldFrozen),
+			writeJson(join(newDirectory, "frozen-redeployment-request.json"), newFrozen),
+		]);
+		const failureOriginalPath = join(failureDirectory, "c5ca1b59-ccf7-4028-9148-e5832cc6e888.json");
+		const reportPath = join(reportDirectory, "source-validation-evidence-reuse-report.json");
+		await Promise.all([
+			writeJson(failureOriginalPath, {
+				stage: "candidate_bootstrap",
+				error: `LocalRedeploymentStandardCommandFailure: 标准部署命令未成功：source-validation；原件 ${attemptDirectory}`,
+				classification: "unclassified_failure",
+				logicalResource: "candidate_bootstrap",
+			}),
+			writeJson(join(attemptDirectory, "result.json"), {
+				requestSha256: oldFrozen.requestSha256,
+				exitCode: 2,
+			}),
+			writeJson(join(attemptDirectory, "stdout.txt"), {
+				ok: false,
+				status: "machine_evidence_pending",
+				reportPath,
+				unresolvedSourceValidationCheckCount: 1,
+			}),
+			writeJson(reportPath, {
+				kind: "local-deployment-source-validation-evidence-reuse",
+				status: "machine_evidence_pending",
+				candidateSourceCommit: oldFrozen.request.candidateSourceCommit,
+				sourceValidationCheckResults: [
+					{ name: "runtime-typecheck", status: "passed" },
+					{
+						name: "release-protocol-integration-tests",
+						checkKey: "aae138fe",
+						launchToken: "52f54810-f6db-4f64-976e-21e6dc071c3f",
+						status: "interrupted",
+						interrupted: true,
+						decision: "machine_evidence_pending",
+						exitCode: null,
+						signal: "SIGKILL",
+						supervisorProcessId: 999_999_999,
+						supervisorProcessStartIdentity: "Sun Dec 13 04:03:45 2026",
+						childProcessId: null,
+						childProcessStartIdentity: null,
+					},
+				],
+			}),
+		]);
+		const oldReserveInput = {
+			binding: oldFrozen.request,
+			stage: "candidate_bootstrap" as const,
+			executionDirectory: oldDirectory,
+			attemptNumber: 1,
+			recoveryEvidenceSha256: null,
+			recoveryEvidenceReady: false,
+		};
+		expect(await reserveLocalDeploymentTargetStageAttempt(oldReserveInput)).toBe(true);
+		await recordLocalDeploymentTargetStageFailure({
+			...oldReserveInput,
+			failure: {
+				classification: "unclassified_failure",
+				logicalResource: "candidate_bootstrap",
+				recoveryCondition: "等待与绑定失败相关的隔离验证或等价证据；旧错误码本身不证明源竞争",
+				originalErrorReference: failureOriginalPath,
+			},
+		});
+
+		// 未撤销旧执行前，新旧执行均不解锁
+		expect(
+			(await observeStandardLocalRedeploymentStageRecoveryEvidence(oldDirectory, "candidate_bootstrap"))
+				.recoveryEvidenceReady,
+		).toBe(false);
+		expect(
+			(await observeStandardLocalRedeploymentStageRecoveryEvidence(newDirectory, "candidate_bootstrap"))
+				.recoveryEvidenceReady,
+		).toBe(false);
+
+		// 撤销旧执行后：若含真实质量失败仍阻断
+		await writeJson(join(oldDirectory, "redeployment-revocation.json"), {
+			executionId: oldFrozen.request.executionId,
+			source: "explicit_redeployment_cancel",
+			revokedAtEpochMs: Date.now(),
+		});
+		await writeJson(reportPath, {
+			kind: "local-deployment-source-validation-evidence-reuse",
+			status: "machine_evidence_pending",
+			candidateSourceCommit: oldFrozen.request.candidateSourceCommit,
+			sourceValidationCheckResults: [
+				{ name: "runtime-typecheck", status: "failed", decision: "quality_validation_failed" },
+				{
+					name: "release-protocol-integration-tests",
+					checkKey: "aae138fe",
+					launchToken: "52f54810-f6db-4f64-976e-21e6dc071c3f",
+					status: "interrupted",
+					interrupted: true,
+					decision: "machine_evidence_pending",
+					exitCode: null,
+					signal: "SIGKILL",
+					supervisorProcessId: 999_999_999,
+					supervisorProcessStartIdentity: "Sun Dec 13 04:03:45 2026",
+				},
+			],
+		});
+		expect(
+			(await observeStandardLocalRedeploymentStageRecoveryEvidence(newDirectory, "candidate_bootstrap"))
+				.recoveryEvidenceReady,
+		).toBe(false);
+
+		// 仅中断检查但监督进程仍存活（无启动身份证明 PID 复用）时仍阻断
+		await writeJson(reportPath, {
+			kind: "local-deployment-source-validation-evidence-reuse",
+			status: "machine_evidence_pending",
+			candidateSourceCommit: oldFrozen.request.candidateSourceCommit,
+			sourceValidationCheckResults: [
+				{ name: "runtime-typecheck", status: "passed" },
+				{
+					name: "release-protocol-integration-tests",
+					checkKey: "aae138fe",
+					launchToken: "52f54810-f6db-4f64-976e-21e6dc071c3f",
+					status: "interrupted",
+					interrupted: true,
+					decision: "machine_evidence_pending",
+					exitCode: null,
+					signal: "SIGKILL",
+					supervisorProcessId: process.pid,
+					supervisorProcessStartIdentity: null,
+				},
+			],
+		});
+		expect(
+			(await observeStandardLocalRedeploymentStageRecoveryEvidence(newDirectory, "candidate_bootstrap"))
+				.recoveryEvidenceReady,
+		).toBe(false);
+
+		// 旧执行已撤销、无质量失败且中断进程已退出：新执行稳定解锁且只可消费一次
+		await writeJson(reportPath, {
+			kind: "local-deployment-source-validation-evidence-reuse",
+			status: "machine_evidence_pending",
+			candidateSourceCommit: oldFrozen.request.candidateSourceCommit,
+			sourceValidationCheckResults: [
+				{ name: "runtime-typecheck", status: "passed" },
+				{
+					name: "release-protocol-integration-tests",
+					checkKey: "aae138fe",
+					launchToken: "52f54810-f6db-4f64-976e-21e6dc071c3f",
+					status: "interrupted",
+					interrupted: true,
+					decision: "machine_evidence_pending",
+					exitCode: null,
+					signal: "SIGKILL",
+					supervisorProcessId: 999_999_999,
+					supervisorProcessStartIdentity: "Sun Dec 13 04:03:45 2026",
+					childProcessId: null,
+					childProcessStartIdentity: null,
+				},
+			],
+		});
+		const evidence = await observeStandardLocalRedeploymentStageRecoveryEvidence(newDirectory, "candidate_bootstrap");
+		expect(evidence.recoveryEvidenceReady).toBe(true);
+		expect(await observeStandardLocalRedeploymentStageRecoveryEvidence(newDirectory, "candidate_bootstrap")).toEqual(
+			evidence,
+		);
+		expect(
+			await reserveLocalDeploymentTargetStageAttempt({
+				binding: newFrozen.request,
+				stage: "candidate_bootstrap",
+				executionDirectory: newDirectory,
+				attemptNumber: 1,
+				recoveryEvidenceSha256: evidence.evidenceSha256,
+				recoveryEvidenceReady: evidence.recoveryEvidenceReady,
+			}),
+		).toBe(true);
+		// 同一份证据不可二次重放
+		expect(
+			await reserveLocalDeploymentTargetStageAttempt({
+				binding: { ...newFrozen.request, executionId: "f8762817-10cd-494b-be7e-f04c337f0096" },
+				stage: "candidate_bootstrap",
+				executionDirectory: join(root, "third-execution"),
+				attemptNumber: 1,
+				recoveryEvidenceSha256: evidence.evidenceSha256,
+				recoveryEvidenceReady: evidence.recoveryEvidenceReady,
+			}),
+		).toBe(false);
+	});
 });

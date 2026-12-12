@@ -1,6 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { access, lstat, mkdir, readdir, readFile, readlink, rm, statfs, symlink, writeFile } from "node:fs/promises";
+import {
+	access,
+	lstat,
+	mkdir,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	rm,
+	statfs,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { setTimeout as waitBetweenSourceStabilitySamples } from "node:timers/promises";
 import { readRegisteredWorkspaceIdsForRawSnapshot, readRegisteredWorkspaceRawSnapshot } from "../state/workspace-state";
@@ -10,6 +22,7 @@ import {
 	LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER,
 	localDeploymentCommandOriginalSchema,
 	localDeploymentExecutionRecordSchema,
+	localRedeploymentRevocationSchema,
 } from "./local-deployment-execution-contract";
 import type {
 	LocalDeploymentBlockingFailure,
@@ -353,20 +366,62 @@ export async function observeInterruptedLocalRedeploymentBackup(
 	}
 }
 
-async function observeSourceValidationDiscoveryBudgetRecovery(
+const sourceValidationCommandFailurePattern =
+	/^(?:Error|LocalRedeploymentStandardCommandFailure): 标准部署命令未成功：source-validation；原件 (.*\/source-validation-[a-f0-9-]{36})$/u;
+const interruptedSourceValidationSignals = new Set(["SIGKILL", "SIGTERM", "SIGINT"]);
+
+function normalizeProcessStartIdentity(value: string): string {
+	return value.trim().replace(/\s+/gu, " ");
+}
+
+async function isRecordedProcessDefinitelyExited(processId: unknown, expectedStartIdentity: unknown): Promise<boolean> {
+	if (processId === null || processId === undefined) return true;
+	if (typeof processId !== "number" || !Number.isInteger(processId) || processId <= 0) return false;
+	try {
+		process.kill(processId, 0);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+	}
+	if (typeof expectedStartIdentity !== "string" || !normalizeProcessStartIdentity(expectedStartIdentity)) return false;
+	try {
+		const observed = await executeLocalRedeploymentFile("ps", ["-p", String(processId), "-o", "lstart="], {
+			timeout: 3_000,
+			maxBuffer: 64 * 1024,
+		});
+		const observedStart = normalizeProcessStartIdentity(observed.stdout);
+		if (!observedStart) return false;
+		return observedStart !== normalizeProcessStartIdentity(expectedStartIdentity);
+	} catch {
+		try {
+			process.kill(processId, 0);
+			return false;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === "ESRCH";
+		}
+	}
+}
+
+async function observeSourceValidationBudgetRecovery(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
 	failure: LocalDeploymentBlockingFailure,
-): Promise<{ sourceValidationPreparerSha256: string } | null> {
+): Promise<
+	| { sourceValidationPreparerSha256: string }
+	| {
+			kind: "closed_interrupted_source_validation";
+			cancelledExecutionId: string;
+			cancelledAttemptSha256: string;
+			interruptedChecks: Array<{ checkKey: string; launchToken: string; signal: string }>;
+	  }
+	| null
+> {
 	try {
 		const originalDirectory = dirname(dirname(dirname(failure.originalErrorReference)));
 		const original = (await readLocalRedeploymentJson(failure.originalErrorReference)) as {
 			stage?: string;
 			error?: string;
 		} | null;
-		const originalAttemptPath = original?.error?.match(
-			/^Error: 标准部署命令未成功：source-validation；原件 (.*\/source-validation-[a-f0-9-]{36})$/u,
-		)?.[1];
+		const originalAttemptPath = original?.error?.match(sourceValidationCommandFailurePattern)?.[1];
 		if (
 			original?.stage !== "candidate_bootstrap" ||
 			!originalAttemptPath ||
@@ -374,31 +429,128 @@ async function observeSourceValidationDiscoveryBudgetRecovery(
 		)
 			return null;
 		const originalFrozen = await readFrozenLocalRedeploymentRequest(originalDirectory);
+		if (
+			JSON.stringify(originalFrozen.request.runtimeIdentity) !== JSON.stringify(frozen.request.runtimeIdentity) ||
+			originalFrozen.request.distributionDirectoryPath !== frozen.request.distributionDirectoryPath
+		)
+			return null;
 		const originalResult = (await readLocalRedeploymentJson(join(originalAttemptPath, "result.json"))) as {
 			requestSha256?: string;
 			exitCode?: number;
 		} | null;
-		const originalOutput = JSON.parse(await readFile(join(originalAttemptPath, "stdout.txt"), "utf8"));
+		const originalOutput = JSON.parse(await readFile(join(originalAttemptPath, "stdout.txt"), "utf8")) as {
+			ok?: unknown;
+			status?: unknown;
+			reason?: unknown;
+			reportPath?: unknown;
+		};
 		if (
 			originalResult?.requestSha256 !== originalFrozen.requestSha256 ||
 			originalResult?.exitCode !== 2 ||
-			originalOutput?.status !== "machine_evidence_pending" ||
-			originalOutput?.reason !== "证据目录发现预算已用完"
+			originalOutput?.status !== "machine_evidence_pending"
 		)
 			return null;
-		if (!frozen.sourceValidationPreparerSha256) return null;
-		const result = await executeLocalRedeploymentFile(
-			frozen.request.deploymentNodeBinaryPath,
-			[
-				...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen)),
-				"--observe-recovery-evidence",
-			],
-			{ timeout: 7_000, maxBuffer: 1024 * 1024 },
+		if (originalOutput.reason === "证据目录发现预算已用完") {
+			if (!frozen.sourceValidationPreparerSha256) return null;
+			const result = await executeLocalRedeploymentFile(
+				frozen.request.deploymentNodeBinaryPath,
+				[
+					...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen)),
+					"--observe-recovery-evidence",
+				],
+				{ timeout: 7_000, maxBuffer: 1024 * 1024 },
+			);
+			if (JSON.parse(result.stdout).sourceValidationDiscoveryCompleted === true)
+				return { sourceValidationPreparerSha256: frozen.sourceValidationPreparerSha256 };
+			return null;
+		}
+		if (
+			originalOutput.ok !== false ||
+			resolve(directory) === resolve(originalDirectory) ||
+			frozen.request.executionId === originalFrozen.request.executionId
+		)
+			return null;
+		const revocation = localRedeploymentRevocationSchema.safeParse(
+			await readLocalRedeploymentJson(join(originalDirectory, "redeployment-revocation.json")),
 		);
-		if (JSON.parse(result.stdout).sourceValidationDiscoveryCompleted === true)
-			return { sourceValidationPreparerSha256: frozen.sourceValidationPreparerSha256 };
+		if (!revocation.success || revocation.data.executionId !== originalFrozen.request.executionId) return null;
+		const expectedReportPath = join(
+			originalDirectory,
+			"source-validation",
+			"source-validation-evidence-reuse-report.json",
+		);
+		if (
+			originalOutput.reportPath !== expectedReportPath ||
+			(await realpath(originalOutput.reportPath)) !== (await realpath(expectedReportPath))
+		)
+			return null;
+		const report = (await readLocalRedeploymentJson(expectedReportPath)) as {
+			kind?: unknown;
+			status?: unknown;
+			candidateSourceCommit?: unknown;
+			sourceValidationCheckResults?: Array<{
+				checkKey?: unknown;
+				launchToken?: unknown;
+				status?: unknown;
+				decision?: unknown;
+				interrupted?: unknown;
+				exitCode?: unknown;
+				signal?: unknown;
+				supervisorProcessId?: unknown;
+				supervisorProcessStartIdentity?: unknown;
+				childProcessId?: unknown;
+				childProcessStartIdentity?: unknown;
+			}>;
+		} | null;
+		if (
+			report?.kind !== "local-deployment-source-validation-evidence-reuse" ||
+			report.status !== "machine_evidence_pending" ||
+			report.candidateSourceCommit !== originalFrozen.request.candidateSourceCommit ||
+			!Array.isArray(report.sourceValidationCheckResults) ||
+			report.sourceValidationCheckResults.length === 0
+		)
+			return null;
+		if (
+			report.sourceValidationCheckResults.some(
+				(entry) => entry.status === "failed" || entry.decision === "quality_validation_failed",
+			)
+		)
+			return null;
+		const unresolved = report.sourceValidationCheckResults.filter((entry) => entry.status !== "passed");
+		if (unresolved.length === 0) return null;
+		const interruptedChecks: Array<{ checkKey: string; launchToken: string; signal: string }> = [];
+		for (const entry of unresolved) {
+			if (
+				entry.status !== "interrupted" ||
+				entry.interrupted !== true ||
+				entry.decision !== "machine_evidence_pending" ||
+				entry.exitCode !== null ||
+				typeof entry.signal !== "string" ||
+				!interruptedSourceValidationSignals.has(entry.signal) ||
+				typeof entry.checkKey !== "string" ||
+				entry.checkKey.length === 0 ||
+				typeof entry.launchToken !== "string" ||
+				entry.launchToken.length === 0
+			)
+				return null;
+			const [supervisorExited, childExited] = await Promise.all([
+				isRecordedProcessDefinitelyExited(entry.supervisorProcessId, entry.supervisorProcessStartIdentity),
+				isRecordedProcessDefinitelyExited(entry.childProcessId, entry.childProcessStartIdentity),
+			]);
+			if (!supervisorExited || !childExited) return null;
+			interruptedChecks.push({ checkKey: entry.checkKey, launchToken: entry.launchToken, signal: entry.signal });
+		}
+		interruptedChecks.sort(
+			(a, b) => a.checkKey.localeCompare(b.checkKey) || a.launchToken.localeCompare(b.launchToken),
+		);
+		return {
+			kind: "closed_interrupted_source_validation",
+			cancelledExecutionId: originalFrozen.request.executionId,
+			cancelledAttemptSha256: localRedeploymentSha256(originalAttemptPath),
+			interruptedChecks,
+		};
 	} catch {
-		/* 缺少原件或候选发现失败时不消费重试资格。 */
+		/* 缺少原件、校验失败或旧中断进程仍存活时不消费重试资格。 */
 	}
 	return null;
 }
@@ -524,7 +676,7 @@ export async function observeLocalRedeploymentBlockingFailureRecovery(
 	if (!proof && failure.classification === "unclassified_failure" && !failure.sourcePath)
 		proof =
 			failure.logicalResource === "candidate_bootstrap"
-				? await observeSourceValidationDiscoveryBudgetRecovery(directory, frozen, failure)
+				? await observeSourceValidationBudgetRecovery(directory, frozen, failure)
 				: await observeBoundProcessNotStarted(directory, failure);
 	if (!proof) {
 		const interrupted = await observeInterruptedLocalRedeploymentBackup(frozen, failure);
