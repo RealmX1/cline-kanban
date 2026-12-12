@@ -1828,6 +1828,17 @@ export function CardDetailView({
 				? "failed"
 				: "in_progress"
 			: null;
+	const visibleMobileTab = foregroundBelongsToThisTask
+		? foregroundView?.target?.viewKind === "task_visualization"
+			? "visualizations"
+			: "sessions"
+		: mobileTab;
+	const isAgentTerminalRestartHotkeyEnabled =
+		!taskLookupWorkbenchContent &&
+		!foregroundView?.target &&
+		!(gitHistoryPanel && !isMobile) &&
+		!(isMobile && visibleMobileTab !== "chat") &&
+		!(!isMobile && isDiffExpanded);
 	const agentSessionContent = isDoneTaskReadOnly ? (
 		<ReadOnlyTaskConversationHistoryPanel
 			key={JSON.stringify([
@@ -2020,6 +2031,7 @@ export function CardDetailView({
 			terminalEnabled={isTaskTerminalEnabled}
 			disableTerminalInput={isTaskExecutionWriteDisabled}
 			isMouseWheelScrollInteractionEnabled={!taskLookupWorkbenchContent && (!isMobile || mobileTab === "chat")}
+			isRestartHotkeyEnabled={isAgentTerminalRestartHotkeyEnabled}
 			agentEntryKeyboardFocusRequestKey={agentEntryKeyboardFocusRequestKey}
 			// Focus View 打开期间组合根注册切卡热键 alt+↑/↓，所以这个终端可以把它放行给 document。
 			isMountedInsideAdjacentTaskCardNavigationHotkeyOwnerView
@@ -2169,11 +2181,6 @@ export function CardDetailView({
 		setMobileTab(tab);
 		if (isDetailUtilityTab(tab)) setDetailUtilityTab(tab);
 	};
-	const visibleMobileTab = foregroundBelongsToThisTask
-		? foregroundView?.target?.viewKind === "task_visualization"
-			? "visualizations"
-			: "sessions"
-		: mobileTab;
 	const mobileVisibleWorkbenchModules: TaskWorkbenchModule[] =
 		visibleMobileTab === "visualizations"
 			? ["task_visualizations"]
