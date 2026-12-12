@@ -217,7 +217,8 @@ export async function queryTaskMainSessionHandoverReportAcceptance(
 	// 历史页已还原 Claude 粘贴包装；终端换行与首尾空白差异按回执判等口径抹平。
 	const accepted = page.messages.find(
 		(message) =>
-			message.role === "user" && areSubmittedPromptTextsEqualForReceiptConfirmation(message.content, input.prompt),
+			message.role === "user" &&
+			areSubmittedPromptTextsEqualForReceiptConfirmation(message.content, input.prompt, { agentId }),
 	);
 	return {
 		...input.probe,

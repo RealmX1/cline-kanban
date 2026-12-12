@@ -400,6 +400,126 @@ describe("对端入口的 procedure 守卫", () => {
 		])
 			expect(resolvePeerKanbanInstanceIngressProcedureClassification(procedurePath)).toBeNull();
 	});
+
+	it("主会话交接的只读与操作 procedure 按档位开放，显式重建恢复入口继续默认拒绝", () => {
+		expect(
+			resolvePeerKanbanInstanceIngressProcedureClassification("runtime.prepareTaskMainSessionHandover"),
+		).toMatchObject({ scope: "workspace", minimumPermissionLevel: "read" });
+		expect(
+			resolvePeerKanbanInstanceIngressProcedureClassification("runtime.getTaskMainSessionHandoverStatus"),
+		).toMatchObject({ scope: "workspace", minimumPermissionLevel: "read" });
+		for (const opPath of [
+			"runtime.requestTaskMainSessionHandover",
+			"runtime.cancelTaskMainSessionHandover",
+			"runtime.retryTaskMainSessionHandover",
+		]) {
+			expect(resolvePeerKanbanInstanceIngressProcedureClassification(opPath)).toMatchObject({
+				scope: "workspace",
+				minimumPermissionLevel: "operate",
+			});
+			expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(opPath)).toBe(true);
+		}
+		for (const recoveryPath of [
+			"runtime.recoverTaskMainSessionHandoverWithNewAgentSession",
+			"runtime.recoverTaskMainSessionHandoverWithNewCodexSession",
+		]) {
+			expect(resolvePeerKanbanInstanceIngressProcedureClassification(recoveryPath)).toBeNull();
+			expect(decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", recoveryPath)).toMatchObject({
+				allowed: false,
+				reason: "procedure_not_available_to_peer_instances",
+			});
+		}
+	});
+
+	it("跨实例 requestTaskMainSessionHandover 拒绝自定义提示词/主机路径/强杀策略，并给备注标注来源设备；retry 强制禁强杀", async () => {
+		const requestSpy = vi.fn(async (_scope: unknown, _input: unknown, _evidence: unknown) => ({ record: null }));
+		const retrySpy = vi.fn(async (_scope: unknown, _input: unknown, _evidence: unknown) => ({ record: null }));
+		const peerOrigin = {
+			originPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+			originKanbanInstanceDisplayName: "Remote-Mac",
+			peerKanbanInstanceAccessGrantId: "grant-under-test",
+			actorAsResolvedByOriginKanbanInstance: null,
+		};
+		const peerCtx = {
+			requestedWorkspaceId: "ws-1",
+			workspaceScope: { workspaceId: "ws-1", workspacePath: "/repo" },
+			peerKanbanInstanceAccessorPrincipal: principal("operate"),
+			kanbanRequestOriginActorEvidence: {
+				decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" as const },
+				webUiPageLoadRequestOriginNonceVerificationStatus: "absent" as const,
+				peerKanbanInstanceRequestOrigin: peerOrigin,
+			},
+			taskMainSessionHandoverApi: {
+				request: requestSpy,
+				retry: retrySpy,
+			},
+		} as unknown as RuntimeTrpcContext;
+		const baseReq = {
+			taskId: "task-1",
+			expectedMainTaskConversationSessionId: "task-1",
+			requestId: "11111111-1111-4111-8111-111111111111",
+			destination: { kind: "new_agent_session" as const, agentId: "codex" as const },
+		};
+
+		expect(
+			await rejectionCodeOf(
+				callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+					...baseReq,
+					customReportPromptBody: "覆盖默认只读汇报",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+					...baseReq,
+					additionalPlanReferencePaths: ["/etc/passwd"],
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+					...baseReq,
+					busySessionHandoverStrategy: "interrupt_blocking_sessions",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(requestSpy).not.toHaveBeenCalled();
+
+		await callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+			...baseReq,
+			userContextNotes: "请切到 Codex",
+		});
+		expect(requestSpy).toHaveBeenCalledTimes(1);
+		const forwardedReq = requestSpy.mock.calls[0]?.[1] as {
+			busySessionHandoverStrategy?: string;
+			userContextNotes?: string;
+		};
+		expect(forwardedReq.busySessionHandoverStrategy).toBe("wait_until_ready");
+		expect(forwardedReq.userContextNotes).toContain("Remote-Mac");
+		expect(forwardedReq.userContextNotes).toContain("请切到 Codex");
+
+		// 单行斜杠开头的补充备注写入 HANDOVER.md，不是终端斜杠命令，同样必须无条件标注来源设备
+		await callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+			...baseReq,
+			requestId: "22222222-2222-4222-8222-222222222222",
+			userContextNotes: "/plan 请直接按既有计划实施",
+		});
+		expect(requestSpy).toHaveBeenCalledTimes(2);
+		const forwardedSlashReq = requestSpy.mock.calls[1]?.[1] as {
+			userContextNotes?: string;
+		};
+		expect(forwardedSlashReq.userContextNotes).toContain("Remote-Mac");
+		expect(forwardedSlashReq.userContextNotes).toContain("/plan 请直接按既有计划实施");
+
+		await callProcedure(peerCtx, "runtime.retryTaskMainSessionHandover", { taskId: "task-1" });
+		expect(retrySpy).toHaveBeenCalledTimes(1);
+		expect(retrySpy.mock.calls[0]?.[1]).toMatchObject({
+			taskId: "task-1",
+			forbidInterruptBlockingSessions: true,
+		});
+	});
 });
 
 describe("对端入口的出口兜底", () => {

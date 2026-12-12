@@ -668,8 +668,16 @@ export class AcpTaskSessionService {
 				permissionMode: request.permissionMode,
 				systemPromptArguments,
 				observedAgentNativeSessionId: observedNativeSessionId,
-				// 续跑重开一律不重放 plan 起步（理由见 StartAcpTaskSessionRequest 的字段注释）。
-				modelId: shouldResumeWithoutResendingPrompt ? undefined : request.modelId,
+				// 续跑重开一律不重放 plan 起步（理由见 StartAcpTaskSessionRequest 的字段注释）；
+				// 新建主会话交接的原生复刻目标虽以 main_session_handover_existing_target_resume 装载已复刻的子原生会话，
+				// 但调用方若显式覆盖了 modelId，必须在首条交接汇报前经 session_set_config_option(model) 应用。
+				modelId:
+					!shouldResumeWithoutResendingPrompt ||
+					(request.priorAgentConversationResumption?.resumptionCause ===
+						"main_session_handover_existing_target_resume" &&
+						!request.revalidateExistingMainSessionHandoverTargetBeforeLaunch)
+						? request.modelId
+						: undefined,
 				startInPlanMode: shouldResumeWithoutResendingPrompt ? false : request.startInPlanMode,
 				priorAgentConversationResumption: request.priorAgentConversationResumption,
 				taskConversationSessionContextForkSourceNativeSessionId: isForkingMainContext

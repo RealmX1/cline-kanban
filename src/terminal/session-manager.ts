@@ -181,7 +181,25 @@ import {
 	type SummaryWriteDomainEventTiming,
 	VALIDATION_KEEP_WHILE_AGENT_OUTPUT_QUIET_MS,
 } from "../core/session-activity";
-import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../core/submitted-prompt-text-receipt-equality";
+import {
+	areSubmittedPromptTextsEqualForReceiptConfirmation,
+	listNormalizedSubmittedPromptTextCandidatesForAgentReceiptMatching,
+} from "../core/submitted-prompt-text-receipt-equality";
+
+function doesNativeSubmittedPromptTextMatchExpectedSha256(
+	nativeSubmittedPromptText: string,
+	expectedSha256: string,
+	options: {
+		agentId?: string | null;
+		normalization?: RuntimeSubmittedPromptTextNormalization;
+	},
+): boolean {
+	const normalization = options.normalization ?? "preserve_internal_whitespace";
+	return listNormalizedSubmittedPromptTextCandidatesForAgentReceiptMatching(nativeSubmittedPromptText, {
+		agentId: options.agentId,
+	}).some((candidateText) => submittedPromptSha256(candidateText, normalization) === expectedSha256);
+}
+
 import type { TaskChatDeliveryWriteValidator } from "../core/task-chat-delivery-write-validation";
 import {
 	TaskExecutionBlockedByPeerInstanceOwnershipTransferError,
@@ -2555,7 +2573,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			const acceptance = activity?.events.find(
 				(event) =>
 					event.activityKind === "accepted_user_input" &&
-					areSubmittedPromptTextsEqualForReceiptConfirmation(event.submittedPromptText, managedEntry.text) &&
+					areSubmittedPromptTextsEqualForReceiptConfirmation(event.submittedPromptText, managedEntry.text, {
+						agentId: entry.summary.agentId,
+					}) &&
 					event.observedAtMs >= managedEntry.enqueuedAt,
 			);
 			if (acceptance) {
@@ -10955,8 +10975,14 @@ export class TerminalSessionManager implements TerminalSessionService {
 			context.source === "harness_submit_hook" &&
 			receipt?.phase === "awaiting_submit_confirmation" &&
 			(context.submittedPromptText !== undefined
-				? submittedPromptSha256(context.submittedPromptText, submittedPromptTextNormalization) ===
-					submittedPromptSha256(receipt.promptText, submittedPromptTextNormalization)
+				? doesNativeSubmittedPromptTextMatchExpectedSha256(
+						context.submittedPromptText,
+						submittedPromptSha256(receipt.promptText, submittedPromptTextNormalization),
+						{
+							agentId: entry.summary.agentId,
+							normalization: submittedPromptTextNormalization,
+						},
+					)
 				: (entry.active?.lastUserInputAt ?? 0) < current.attemptedAtMs)
 		)
 			return cloneSummary(entry.summary);
@@ -11088,7 +11114,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			effectiveFirstSubmitAtMs == null ||
 			accepted.observedAtMs < effectiveFirstSubmitAtMs ||
 			snapshot?.append.status !== "awaiting_user_prompt" ||
-			!areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, deferred.promptText)
+			!areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, deferred.promptText, {
+				agentId: entry.summary.agentId,
+			})
 		)
 			return false;
 		this.deferredSystemPromptByActiveProcess.delete(active);
@@ -11140,11 +11168,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 			managedStartup &&
 			managedStartup.runtimeSessionIncarnationId === input.runtimeSessionIncarnationId &&
 			acceptedUserInputs.some((accepted) =>
-				areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, managedStartup.text),
+				areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, managedStartup.text, {
+					agentId: entry.summary.agentId,
+				}),
 			)
 		) {
 			const startupAcceptance = acceptedUserInputs.find((accepted) =>
-				areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, managedStartup.text),
+				areSubmittedPromptTextsEqualForReceiptConfirmation(accepted.submittedPromptText, managedStartup.text, {
+					agentId: entry.summary.agentId,
+				}),
 			);
 			if (startupAcceptance)
 				this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(
@@ -11194,6 +11226,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 					return areSubmittedPromptTextsEqualForReceiptConfirmation(
 						accepted.submittedPromptText,
 						pendingReceipt.promptText,
+						{ agentId: entry.summary.agentId },
 					);
 				});
 				if (matchingReceiptAcceptance) {
@@ -11228,6 +11261,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			candidate.runtimeSessionIncarnationId !== input.runtimeSessionIncarnationId
 		)
 			return;
+		const expectedPromptSha256 = candidate.submittedPromptSha256;
 		const normalization = candidate.submittedPromptTextNormalization ?? "preserve_internal_whitespace";
 		const matches = acceptedUserInputs.filter(
 			(accepted) =>
@@ -11235,7 +11269,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 				// 前置 hook 可能晚于原生记录登记候选；给几秒余量，但不接受明显更早的同正文旧输入。
 				accepted.observedAtMs >=
 					candidate.attemptedAtMs - ACCEPTED_INPUT_BASELINE_EVIDENCE_PRECEDING_CANDIDATE_TOLERANCE_MS &&
-				submittedPromptSha256(accepted.submittedPromptText, normalization) === candidate.submittedPromptSha256,
+				doesNativeSubmittedPromptTextMatchExpectedSha256(accepted.submittedPromptText, expectedPromptSha256, {
+					agentId: entry.summary.agentId,
+					normalization,
+				}),
 		);
 		// 多条同正文无法分辨哪条对应本候选：保持未知，交给既有的 15 秒提示。
 		const [accepted] = matches;
@@ -11413,14 +11450,23 @@ export class TerminalSessionManager implements TerminalSessionService {
 				candidate.status !== "accepted" &&
 				candidate.submittedPromptSha256 &&
 				(input.submittedPromptText === undefined ||
-					submittedPromptSha256(input.submittedPromptText) !== candidate.submittedPromptSha256)
+					!doesNativeSubmittedPromptTextMatchExpectedSha256(
+						input.submittedPromptText,
+						candidate.submittedPromptSha256,
+						{
+							agentId: entry.summary.agentId,
+							normalization: candidate.submittedPromptTextNormalization ?? "preserve_internal_whitespace",
+						},
+					))
 			);
 
 		const managedStartup = this.managedArgumentStartupDeliveryByTaskId.get(taskId);
 		if (
 			managedStartup &&
 			managedStartup.runtimeSessionIncarnationId === input.runtimeSessionIncarnationId &&
-			areSubmittedPromptTextsEqualForReceiptConfirmation(input.submittedPromptText, managedStartup.text)
+			areSubmittedPromptTextsEqualForReceiptConfirmation(input.submittedPromptText, managedStartup.text, {
+				agentId: entry.summary.agentId,
+			})
 		) {
 			this.rememberAcceptedAgentConversationInputAttributedToKanbanDeliveryReceipt(taskId, input.eventId);
 			this.managedArgumentStartupDeliveryByTaskId.delete(taskId);
@@ -11457,6 +11503,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const nativePromptMatchesReceipt = areSubmittedPromptTextsEqualForReceiptConfirmation(
 			input.submittedPromptText,
 			receipt?.promptText,
+			{ agentId: entry.summary.agentId },
 		);
 		const effectiveReceiptSubmitAtMs =
 			receipt?.firstSubmitCarriageReturnAtEpochMs === undefined

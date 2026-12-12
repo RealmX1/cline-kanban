@@ -84,6 +84,7 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.getTaskPromptDeliveryQueue": read(),
 	"runtime.getTaskIncidentHistory": read(),
 	"runtime.getTaskMainSessionPlan": read(),
+	"runtime.prepareTaskMainSessionHandover": read(),
 	"runtime.getTaskMainSessionHandoverStatus": read(),
 	"runtime.getTaskRvfHistory": read(),
 	"runtime.listAgentRaisedPendingUserDecisions": read(),
@@ -131,6 +132,9 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"runtime.abortTaskChatTurn": operate(),
 	"runtime.cancelTaskChatTurn": operate(),
 	"runtime.exitCodexTaskConversationSessionPlanMode": operate(),
+	"runtime.requestTaskMainSessionHandover": operate(),
+	"runtime.cancelTaskMainSessionHandover": operate(),
+	"runtime.retryTaskMainSessionHandover": operate(),
 	// prompt 库与未保存的编辑草稿是所属用户的工作内容，不属于「只读查看看板」：读它们与改卡片同档。
 	"runtime.getWorkspacePromptLibrary": operate(),
 	"runtime.getWorkspaceTaskEditDrafts": operate(),

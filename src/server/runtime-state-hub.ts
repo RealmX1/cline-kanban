@@ -536,6 +536,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						nativeSessionId: observation.nativeSessionId,
 						acceptedAtMs: observation.observedAtMs,
 						submittedPromptText: observation.submittedPromptText ?? "",
+						agentId: before.agentId,
 						// 只有 Claude 的排队输入（queued_command）以此表示「排在当前回合之后」；其他 agent 语义不同。
 						acceptedNativeAgentTurnIsInProgress:
 							before.agentId === "claude" ? observation.acceptedNativeAgentTurnIsInProgress : undefined,
