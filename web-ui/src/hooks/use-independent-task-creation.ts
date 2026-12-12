@@ -20,6 +20,11 @@ const editableFields = (draft: IndependentTaskCreationDraft): EditableDraftField
 	worktreeSource: draft.worktreeSource,
 	modelProviderId: draft.modelProviderId,
 	generationSource: draft.generationSource,
+	agentId: draft.agentId,
+	terminalAgentModelOverrideSettings: draft.terminalAgentModelOverrideSettings,
+	codexReasoningEffortOverride: draft.codexReasoningEffortOverride,
+	startInPlanMode: draft.startInPlanMode,
+	taskAgentPermissionMode: draft.taskAgentPermissionMode,
 });
 
 export function useIndependentTaskCreation(
@@ -126,8 +131,10 @@ export function useIndependentTaskCreation(
 			if (epoch.current === requestEpoch) setBusy(false);
 		}
 	}
-	async function begin(forceNew = false) {
+	async function begin(forceNew = false, preserveCurrentDraftEdits = false) {
 		const requestEpoch = ++epoch.current;
+		const previousDraft = preserveCurrentDraftEdits ? current.current : null;
+		const previousDescriptionWasEdited = preserveCurrentDraftEdits && descriptionEdit.current > 0;
 		setOpen(true);
 		setBusy(true);
 		setError(null);
@@ -147,7 +154,7 @@ export function useIndependentTaskCreation(
 			const existing = forceNew
 				? null
 				: await client.latestDraft.query({ sourceTaskId, sourceTaskConversationSessionId });
-			const result = existing
+			let result = existing
 				? await client.read.query({ requestId: existing.requestId })
 				: await client.prepare.mutate({
 						sourceTaskId,
@@ -155,16 +162,53 @@ export function useIndependentTaskCreation(
 						requestId: createRandomUuidV4WithInsecureContextFallback(),
 					});
 			if (epoch.current !== requestEpoch) return;
+			if (previousDraft && !existing) {
+				const previousFields = editableFields(previousDraft);
+				const shouldPreferFreshForkMode =
+					!result.forkUnavailableReason && Boolean(previousDraft.forkUnavailableReason);
+				const preservedContextInheritance = result.forkUnavailableReason
+					? "fresh_conversation"
+					: shouldPreferFreshForkMode
+						? "fork_source_conversation"
+						: previousFields.contextInheritance;
+				const preservedAgentId =
+					preservedContextInheritance === "fork_source_conversation" ? undefined : previousFields.agentId;
+				const preservedModelOverride =
+					preservedContextInheritance === "fork_source_conversation" && previousFields.agentId !== undefined
+						? undefined
+						: previousFields.terminalAgentModelOverrideSettings;
+				const preservedReasoningEffort =
+					preservedContextInheritance === "fork_source_conversation" && previousFields.agentId !== undefined
+						? undefined
+						: previousFields.codexReasoningEffortOverride;
+				result = await saveIndependentTaskCreationDraft(workspaceId, {
+					requestId: result.requestId,
+					expectedRevision: result.revision,
+					...previousFields,
+					contextInheritance: preservedContextInheritance,
+					agentId: preservedAgentId,
+					terminalAgentModelOverrideSettings: preservedModelOverride,
+					codexReasoningEffortOverride: preservedReasoningEffort,
+					userTaskDescriptionWasEditedByUser:
+						previousDescriptionWasEdited ||
+						(previousFields.userTaskDescription.trim().length > 0 &&
+							previousFields.userTaskDescription !== previousDraft.suggestedTaskDescription),
+				});
+				if (epoch.current !== requestEpoch) return;
+			}
 			edits.current = 0;
 			savedEdits.current = 0;
 			descriptionEdit.current = 0;
 			replace(result);
-			autoGenerate.current = !existing;
+			autoGenerate.current = !existing && !previousDraft;
 		} catch (cause) {
 			if (epoch.current === requestEpoch) setError(cause instanceof Error ? cause.message : String(cause));
 		} finally {
 			if (epoch.current === requestEpoch) setBusy(false);
 		}
+	}
+	async function recapture() {
+		await begin(true, true);
 	}
 	useEffect(() => {
 		if (!open || !draft || busy) return;
@@ -183,7 +227,7 @@ export function useIndependentTaskCreation(
 		}
 		if (autoGenerate.current && draft.status === "ready") {
 			autoGenerate.current = false;
-			if (!draft.contextWarnings.length) void generate();
+			if (draft.contextInheritance === "fresh_conversation" && !draft.contextWarnings.length) void generate();
 		}
 	}, [open, draft, busy]);
 	async function create(allowIncompleteContext: boolean) {
@@ -194,7 +238,11 @@ export function useIndependentTaskCreation(
 			await persistEdits();
 			let value = current.current;
 			if (!value) return;
-			if (!value.initialPromptWasEditedByUser && value.generatedFromDescription !== value.userTaskDescription) {
+			const shouldRefreshGeneratedPromptBeforeCreate =
+				(value.contextInheritance === "fresh_conversation" || value.initialPrompt.trim().length > 0) &&
+				!value.initialPromptWasEditedByUser &&
+				value.generatedFromDescription !== value.userTaskDescription;
+			if (shouldRefreshGeneratedPromptBeforeCreate) {
 				setCreationStep("generating_prompt");
 				const version = edits.current;
 				const generated = await client.generate.mutate({ requestId: value.requestId, allowIncompleteContext });
@@ -238,5 +286,5 @@ export function useIndependentTaskCreation(
 			/* 保留窗口和未保存的输入。 */
 		}
 	}
-	return { open, draft, busy, creationStep, error, begin, edit, generate, create, close };
+	return { open, draft, busy, creationStep, error, begin, recapture, edit, generate, create, close };
 }

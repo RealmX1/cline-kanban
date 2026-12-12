@@ -279,16 +279,6 @@ export const runtimeTaskAgentSessionInitializationSchema = z
 				message: "Cursor Agent does not support forking existing sessions.",
 			});
 		}
-		if (
-			initialization.sourceAgentId === "antigravity" &&
-			initialization.sourceSessionReuseMode === "fork_existing_session"
-		) {
-			ctx.addIssue({
-				code: z.ZodIssueCode.custom,
-				path: ["sourceSessionReuseMode"],
-				message: "Google Antigravity does not support forking existing sessions.",
-			});
-		}
 	});
 export type RuntimeTaskAgentSessionInitialization = z.infer<typeof runtimeTaskAgentSessionInitializationSchema>;
 export const runtimeTaskTerminalAgentModelOverrideSettingsSchema = z
@@ -681,7 +671,7 @@ export const runtimeBoardCardSchema = z
 				...(clineSettings !== undefined ? { clineSettings } : {}),
 				...(taskCommentEntries !== undefined ? { taskCommentEntries } : {}),
 				...(taskAgentSessionInitialization !== undefined ? { taskAgentSessionInitialization } : {}),
-				title: resolveTaskTitle(card.title, card.prompt),
+				title: resolveTaskTitle(card.title, card.prompt || card.taskDescription?.trim() || ""),
 			};
 		},
 	);

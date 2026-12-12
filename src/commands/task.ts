@@ -53,7 +53,7 @@ import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-messa
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
 import { resolveSessionFacets } from "../core/session-activity";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "../core/task-agent-permission-mode";
-import { resolveTaskDescriptionLastUpdatedAt } from "../core/task-board-mutations";
+import { doesTaskCardAllowEmptyPrompt, resolveTaskDescriptionLastUpdatedAt } from "../core/task-board-mutations";
 import { buildTaskAgentSessionInitialization } from "../core/task-card-field-patch-resolution";
 import {
 	resolveTaskClosureOutcomeForBoardColumn,
@@ -1044,6 +1044,7 @@ function toTaskCreateRequestedSettings(input: TaskCreateCommandInput): TaskCreat
 	return {
 		modelId: input.modelId,
 		title: input.title,
+		taskDescription: input.taskDescription,
 		prompt: input.prompt,
 		baseRef: input.baseRef,
 		startInPlanMode: input.startInPlanMode,
@@ -1056,6 +1057,24 @@ function toTaskCreateRequestedSettings(input: TaskCreateCommandInput): TaskCreat
 		worktreeMode: input.worktreeMode,
 		prepFilePath: input.prepFilePath,
 	};
+}
+
+function assertTaskCreatePromptAllowedForResolvedSettings(
+	input: TaskCreateCommandInput,
+	effectiveAgentId: RuntimeAgentId,
+): void {
+	if (input.prompt.trim()) return;
+	if (
+		!doesTaskCardAllowEmptyPrompt({
+			agentId: effectiveAgentId,
+			taskAgentSessionInitialization: input.taskAgentSessionInitialization,
+			parentSessionId: input.parentSessionId,
+		})
+	) {
+		throw new Error(
+			"task create requires --prompt unless --agent-session-initialization-id (or a valid Codex --parent-session-id UUID) is provided.",
+		);
+	}
 }
 
 /**
@@ -1096,6 +1115,7 @@ async function previewTaskCreate(input: TaskCreateCommandInput): Promise<JsonRec
 		runtimeConfig: await loadRuntimeConfig(workspaceRepoPath),
 		requested: toTaskCreateRequestedSettings(input),
 	});
+	assertTaskCreatePromptAllowedForResolvedSettings(input, effectiveSettings.resolvedSettings.effectiveAgentId.value);
 
 	return {
 		ok: true,
@@ -1139,6 +1159,7 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 		runtimeConfig,
 		requested: toTaskCreateRequestedSettings(input),
 	});
+	assertTaskCreatePromptAllowedForResolvedSettings(input, effectiveSettings.resolvedSettings.effectiveAgentId.value);
 
 	// 指纹校验排在运行时建卡调用之前，失败时不产生业务写入。
 	const expectedFingerprint = (input.expectResolvedSettingsFingerprint ?? "").trim();
@@ -3194,7 +3215,10 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		.option("--description <text>", "独立任务简介：问题、范围与当前方案。")
 		.option("--backlog-task-start-readiness-conditions-text <text>", "适合开启的条件；自然语言声明，空字符串清除。")
 		.option("--model <id>", "单次模型覆盖，缺省采用 Agent 当前默认配置。")
-		.requiredOption("--prompt <text>", "Task prompt text.")
+		.option(
+			"--prompt <text>",
+			"Task prompt text (optional when --agent-session-initialization-id or --parent-session-id is provided).",
+		)
 		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
 		.option("--base-ref <branch>", "Task base branch/ref.")
 		.option("--start-in-plan-mode [value]", "创建必须显式选择 true 或 false；单独旗标表示 true。")
@@ -3235,7 +3259,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				title?: string;
 				description?: string;
 				backlogTaskStartReadinessConditionsText?: string;
-				prompt: string;
+				prompt?: string;
 				projectPath?: string;
 				baseRef?: string;
 				startInPlanMode?: unknown;
@@ -3252,13 +3276,38 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				expectResolvedSettingsFingerprint?: string;
 			}) => {
 				await runTaskCommand(async () => {
+					const taskAgentSessionInitialization =
+						buildTaskAgentSessionInitialization({
+							agentId: parseAgentId(options.agentId),
+							sourceSessionId: options.agentSessionInitializationId?.trim() || undefined,
+							sourceSessionReuseMode: options.agentSessionInitializationMode
+								? runtimeTaskAgentSessionInitializationReuseModeSchema.parse(
+										options.agentSessionInitializationMode,
+									)
+								: undefined,
+						}) ?? undefined;
+					const parentSessionId = options.parentSessionId?.trim() || undefined;
+					const prompt = options.prompt ?? "";
+					const parsedAgentId = parseAgentId(options.agentId) ?? undefined;
+					if (
+						!prompt.trim() &&
+						!doesTaskCardAllowEmptyPrompt({
+							agentId: parsedAgentId,
+							taskAgentSessionInitialization,
+							parentSessionId,
+						})
+					) {
+						throw new Error(
+							"task create requires --prompt unless --agent-session-initialization-id (or a valid Codex --parent-session-id UUID) is provided.",
+						);
+					}
 					const taskCreateCommandInput: TaskCreateCommandInput = {
 						modelId: options.model,
 						cwd: process.cwd(),
 						title: options.title,
 						taskDescription: options.description,
 						backlogTaskStartReadinessConditionsText: options.backlogTaskStartReadinessConditionsText,
-						prompt: options.prompt,
+						prompt,
 						projectPath: options.projectPath,
 						baseRef: options.baseRef,
 						startInPlanMode: parseOptionalBooleanOption(options.startInPlanMode, "--start-in-plan-mode"),
@@ -3266,17 +3315,8 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						autoReviewEnabled: parseOptionalBooleanOption(options.autoReviewEnabled, "--auto-review-enabled"),
 						autoReviewMode: options.autoReviewMode,
 						agentId: parseAgentId(options.agentId) ?? undefined,
-						taskAgentSessionInitialization:
-							buildTaskAgentSessionInitialization({
-								agentId: parseAgentId(options.agentId),
-								sourceSessionId: options.agentSessionInitializationId?.trim() || undefined,
-								sourceSessionReuseMode: options.agentSessionInitializationMode
-									? runtimeTaskAgentSessionInitializationReuseModeSchema.parse(
-											options.agentSessionInitializationMode,
-										)
-									: undefined,
-							}) ?? undefined,
-						parentSessionId: options.parentSessionId?.trim() || undefined,
+						taskAgentSessionInitialization,
+						parentSessionId,
 						worktreeMode: parseWorktreeMode(options.worktreeMode),
 						prepFilePath: options.prepFilePath?.trim() || undefined,
 						expectResolvedSettingsFingerprint: options.expectResolvedSettingsFingerprint?.trim() || undefined,

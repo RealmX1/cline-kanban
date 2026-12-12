@@ -118,6 +118,22 @@ describe("buildTaskAgentSessionInitialization for task update", () => {
 		).toBeNull();
 	});
 
+	it("builds Antigravity fork_existing_session initialization for task create/update", () => {
+		expect(
+			buildTaskAgentSessionInitialization({
+				agentId: "antigravity",
+				sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+				sourceSessionReuseMode: "fork_existing_session",
+				existingTaskAgentId: "antigravity",
+				existing: undefined,
+			}),
+		).toEqual({
+			sourceAgentId: "antigravity",
+			sourceSessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+			sourceSessionReuseMode: "fork_existing_session",
+		});
+	});
+
 	it("rejects switching agents while only changing the old session reuse mode", () => {
 		expect(() =>
 			buildTaskAgentSessionInitialization({

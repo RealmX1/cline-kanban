@@ -1,6 +1,7 @@
 import { isRuntimeAgentLaunchSupported } from "@runtime-agent-catalog";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "@runtime-task-agent-permission-mode";
+import { doesTaskCardAllowEmptyPrompt } from "@runtime-task-state";
 import { deriveTaskTitleFromPrompt, resolveTaskTitle } from "@runtime-task-title";
 import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -1306,8 +1307,18 @@ export function useTaskEditor({
 			if (!editingTaskId || !editTaskWorkspaceId) {
 				return null;
 			}
+			const savedTaskId = editingTaskId;
+			const taskCardTheFormWasSeededFrom =
+				editTaskCardTheFormWasSeededFromRef.current?.id === savedTaskId
+					? editTaskCardTheFormWasSeededFromRef.current
+					: findEditingTaskCardWithBoardColumn(savedTaskId)?.card;
 			const prompt = (options?.promptOverride ?? editTaskPrompt).trim();
-			if (!prompt) {
+			const allowsEmptyPrompt = doesTaskCardAllowEmptyPrompt({
+				agentId: editTaskAgentId ?? taskCreationDefaultAgentId,
+				taskAgentSessionInitialization: editTaskAgentSessionInitialization,
+				independentTaskCreationProvenance: taskCardTheFormWasSeededFrom?.independentTaskCreationProvenance,
+			});
+			if (!prompt && !allowsEmptyPrompt) {
 				return null;
 			}
 			if (!(options?.baseRefOverride || editTaskBranchRef || resolvedDefaultEditTaskBranchRefForEditTarget)) {
@@ -1324,7 +1335,6 @@ export function useTaskEditor({
 			const isEditedTaskCardInOtherProject =
 				editingTaskCardInOtherProjectRef.current !== null &&
 				editingTaskCardInOtherProjectRef.current.workspaceId !== currentProjectId;
-			const savedTaskId = editingTaskId;
 			const submitted: TaskEditorSubmittedTaskCardFieldValues = {
 				taskTitleOverride: options?.taskNameOverride ?? editTaskName,
 				taskDescription: options?.taskDescriptionOverride ?? editTaskDescription,
@@ -1345,10 +1355,6 @@ export function useTaskEditor({
 				terminalAgentModelOverrideSettings: editTaskTerminalAgentModelOverrideSettings,
 				taskAgentSessionInitialization: editTaskAgentSessionInitialization,
 			};
-			const taskCardTheFormWasSeededFrom =
-				editTaskCardTheFormWasSeededFromRef.current?.id === savedTaskId
-					? editTaskCardTheFormWasSeededFromRef.current
-					: findEditingTaskCardWithBoardColumn(savedTaskId)?.card;
 			if (options?.preserveFormUntilCreationConfirmed && taskCardTheFormWasSeededFrom) {
 				setSelectedEditTaskTargetWorkspaceId(targetWorkspaceId);
 				setEditTaskBranchRef(submitted.baseRef);
@@ -1428,7 +1434,13 @@ export function useTaskEditor({
 										title:
 											taskCardFieldValuePatch.title === undefined
 												? (findCardSelection(currentBoard, savedTaskId)?.card.title ?? "")
-												: (taskCardFieldValuePatch.title ?? resolveTaskTitle(undefined, submitted.prompt)),
+												: (taskCardFieldValuePatch.title ??
+													(resolveTaskTitle(
+														undefined,
+														submitted.prompt || submitted.taskDescription?.trim() || "",
+													) ||
+														findCardSelection(currentBoard, savedTaskId)?.card.title ||
+														"独立任务")),
 									}),
 							}),
 				}).then((result) => {
@@ -1436,12 +1448,13 @@ export function useTaskEditor({
 						physicalWorkspaceIdAfterSave = result.response.taskCardSnapshotAfterAction.workspaceId ?? workspaceId;
 						taskCardSnapshotAfterFieldSave = result.response.taskCardSnapshotAfterAction.taskCard;
 						bindPreservedEditorToPersistedTask(taskCardSnapshotAfterFieldSave);
-						if (taskCardFieldValuePatch.title === null) {
+						const backfillBasisText = submitted.prompt || submitted.taskDescription?.trim() || "";
+						if (taskCardFieldValuePatch.title === null && backfillBasisText) {
 							void backfillSuggestedTaskTitleWithRuntimeCompareAndSet(
 								workspaceId,
 								savedTaskId,
-								submitted.prompt,
-								resolveTaskTitle(undefined, submitted.prompt),
+								backfillBasisText,
+								resolveTaskTitle(undefined, backfillBasisText) || taskCardSnapshotAfterFieldSave.title,
 								taskCardSnapshotAfterFieldSave,
 							);
 						}
@@ -1800,7 +1813,12 @@ export function useTaskEditor({
 					: null
 				: taskCreationTargetOtherProjectWorkspaceId;
 			const prompt = (options?.promptOverride ?? newTaskPrompt).trim();
-			if (!prompt) {
+			const allowsEmptyPrompt =
+				!options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation &&
+				doesTaskCardAllowEmptyPrompt({
+					taskAgentSessionInitialization: newTaskAgentSessionInitialization,
+				});
+			if (!prompt && !allowsEmptyPrompt) {
 				return null;
 			}
 			const baseRef =
@@ -1814,7 +1832,8 @@ export function useTaskEditor({
 			}
 			// 留空与省略同义：两者都走「先推导、再异步回填 AI 名字」。
 			const explicitTaskName = (options?.taskNameOverride ?? newTaskName).trim();
-			const title = explicitTaskName || deriveTaskTitleFromPrompt(prompt);
+			const fallbackDescription = (options?.taskDescriptionOverride ?? newTaskDescription).trim();
+			const title = explicitTaskName || deriveTaskTitleFromPrompt(prompt || fallbackDescription) || "独立任务";
 			if (options?.onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation) {
 				// agent 选「所属设备默认」时，会跑哪个 agent 由所属设备按它自己的默认决定，本机默认不算数：
 				// - 若所属设备已明确回报其默认 agent，且模型覆盖恰好属于该 agent，则显式钉住该 agentId 随模型覆盖一起发送，
