@@ -36,14 +36,17 @@ import {
 	getTaskMainSessionHandoverNativeForkAvailability,
 	isTaskMainSessionHandoverAgentSupported,
 	listTaskMainSessionHandoverTargetCapabilities,
+	validateTaskMainSessionHandoverModelOverride,
 } from "../core/task-main-session-handover-agent-capabilities";
 import type {
+	TaskMainSessionHandoverCancelRequest,
 	TaskMainSessionHandoverMaterial,
 	TaskMainSessionHandoverMaterialSelection,
 	TaskMainSessionHandoverPrepareResponse,
 	TaskMainSessionHandoverRecord,
 	TaskMainSessionHandoverRecoverWithNewCodexSessionRequest,
 	TaskMainSessionHandoverRequest,
+	TaskMainSessionHandoverRetryRequest,
 	TaskMainSessionHandoverStatusResponse,
 } from "../core/task-main-session-handover-contract";
 import {
@@ -144,6 +147,8 @@ function buildDurableNewHandoverTargetSummary(input: {
 	const { taskId, card, record, workspacePath, taskAgentPermissionMode, scopedRuntimeConfig, source, nativeFork } =
 		input;
 	const targetAgentId = resolveTaskMainSessionHandoverTargetAgentId(record.destination);
+	const targetModelOverride = validateTaskMainSessionHandoverModelOverride(record.destination, record.modelId);
+	const terminalAgentModelOverrideSettings = targetModelOverride.ok ? targetModelOverride.override : undefined;
 	return runtimeTaskSessionSummarySchema.parse({
 		taskId: record.targetTaskConversationSessionId,
 		state: "idle",
@@ -188,8 +193,13 @@ function buildDurableNewHandoverTargetSummary(input: {
 				...(card.codexReasoningEffortOverride
 					? { codexReasoningEffortOverride: card.codexReasoningEffortOverride }
 					: {}),
+				...(terminalAgentModelOverrideSettings ? { terminalAgentModelOverrideSettings } : {}),
 				...(record.destination.kind === "new_agent_session"
-					? { startInPlanMode: targetAgentId === "codex" ? true : (record.startNewTargetInPlanMode ?? true) }
+					? {
+							startInPlanMode:
+								record.startNewTargetInPlanMode ??
+								(targetAgentId === "codex" ? (record.includeCodexPlanPrefix ?? true) : true),
+						}
 					: {}),
 				sessionTransport:
 					nativeFork && source
@@ -585,12 +595,14 @@ async function persistHandoverMaterial(
 	await lockedFileSystem.writeJsonFileAtomic(join(directory, "handover-material.json"), filteredMaterial, {
 		durable: true,
 	});
+	const targetAgentId = resolveTaskMainSessionHandoverTargetAgentId(record.destination);
+	const targetAgentDescriptor = record.modelId ? `${targetAgentId} / ${record.modelId}` : targetAgentId;
 	const markdownLines: string[] = [
 		`# 主会话交接：${filteredMaterial.taskTitle}`,
 		"",
 		`交接 ID：${record.handoverId}`,
 		`来源：${record.sourceTaskConversationSessionId}（${filteredMaterial.sourceAgentId} ${filteredMaterial.sourceNativeConversationSessionId ?? "原生身份未知"}）`,
-		`接收方：${record.targetTaskConversationSessionId}（${resolveTaskMainSessionHandoverTargetAgentId(record.destination)}）`,
+		`接收方：${record.targetTaskConversationSessionId}（${targetAgentDescriptor}）`,
 	];
 	if (selection.includeTaskPrompt) {
 		markdownLines.push("", "## 原任务需求与用户约束", filteredMaterial.taskPrompt);
@@ -797,8 +809,9 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 		expectedReportDeliveryAttempt?: number,
 		readConfirmedStoppedSessionForPersistence?: () => RuntimeTaskSessionSummary | null,
 		retryAfterVerifiedBacklogLaunch = false,
+		intent: ReturnType<typeof systemIntent> = systemIntent(),
 	) {
-		await mutateWorkspaceState(scope.workspacePath, systemIntent(), (state) => {
+		await mutateWorkspaceState(scope.workspacePath, intent, (state) => {
 			const card = state.board.columns
 				.flatMap((column) => column.cards)
 				.find((candidate) => candidate.id === taskId);
@@ -1575,12 +1588,6 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 								updatedAt: now,
 								automaticRecovery: undefined,
 							};
-					const nextBoard = replaceCard(latest.board, taskId, (entry) => ({
-						...entry,
-						agentId: resolveTaskMainSessionHandoverTargetAgentId(selectedRecord.destination),
-						mainTaskConversationSessionId: selectedRecord.targetTaskConversationSessionId,
-						taskMainSessionHandover: nextRecord,
-					}));
 					const targetSummary =
 						latestExistingTarget ??
 						buildDurableNewHandoverTargetSummary({
@@ -1593,6 +1600,18 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							source,
 							nativeFork,
 						});
+					const nextCardModelOverride =
+						targetSummary.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings
+							?.terminalAgentModelOverrideSettings;
+					const nextBoard = replaceCard(latest.board, taskId, (entry) => ({
+						...entry,
+						agentId: resolveTaskMainSessionHandoverTargetAgentId(selectedRecord.destination),
+						mainTaskConversationSessionId: selectedRecord.targetTaskConversationSessionId,
+						// 同步新主会话模型覆盖到卡片（无覆盖时清除旧主会话遗留的模型覆盖），
+						// 确保后续 Restart、闲置回收自动续跑、task resume 与 Done 重开沿用正确模型。
+						terminalAgentModelOverrideSettings: nextCardModelOverride,
+						taskMainSessionHandover: nextRecord,
+					}));
 					const sourceSummary =
 						resolvePreferredTaskSessionSummary(
 							state.manager.getSummary(source.taskId),
@@ -2468,6 +2487,20 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 								...(current.codexReasoningEffortOverride
 									? { codexReasoningEffortOverride: current.codexReasoningEffortOverride }
 									: {}),
+								...(() => {
+									const fallbackModelOverride = validateTaskMainSessionHandoverModelOverride(
+										!isTaskMainSessionHandoverExistingTarget(record.destination)
+											? record.destination
+											: {
+													kind: "new_agent_session",
+													agentId: resolveTaskMainSessionHandoverTargetAgentId(record.destination),
+												},
+										record.modelId,
+									);
+									return fallbackModelOverride.ok && fallbackModelOverride.override
+										? { terminalAgentModelOverrideSettings: fallbackModelOverride.override }
+										: {};
+								})(),
 								sessionTransport: "pty_terminal",
 							},
 						},
@@ -2477,6 +2510,9 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 							...entry,
 							agentId: resolveTaskMainSessionHandoverTargetAgentId(record.destination),
 							mainTaskConversationSessionId: targetId,
+							terminalAgentModelOverrideSettings:
+								replacement.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings
+									?.terminalAgentModelOverrideSettings,
 							taskMainSessionHandover: {
 								...record,
 								verifiedBacklogLaunchOperationId,
@@ -2591,6 +2627,13 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 			evidence?: KanbanRequestOriginActorEvidence,
 		) => {
 			input = taskMainSessionHandoverRequestSchema.parse(input);
+			const modelOverrideValidation = validateTaskMainSessionHandoverModelOverride(input.destination, input.modelId);
+			if (!modelOverrideValidation.ok) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message: modelOverrideValidation.error,
+				});
+			}
 			const cleanSwitchWithoutPrompt = isTaskMainSessionHandoverCleanSwitchWithoutPrompt(input);
 			if (cleanSwitchWithoutPrompt && !isTaskMainSessionHandoverExistingTarget(input.destination)) {
 				throw new TRPCError({
@@ -2729,6 +2772,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						customReportPromptBody: cleanSwitchWithoutPrompt ? undefined : normalizedCustomReportPromptBody,
 						includeCodexPlanPrefix: cleanSwitchWithoutPrompt ? undefined : input.includeCodexPlanPrefix,
 						startNewTargetInPlanMode: cleanSwitchWithoutPrompt ? undefined : input.startNewTargetInPlanMode,
+						modelId: modelOverrideValidation.override?.modelId,
 						materialDirectoryPath: null,
 						errorMessage: null,
 						reportDeliveryStartedAt: null,
@@ -2756,7 +2800,17 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						.taskMainSessionHandover ?? null,
 			};
 		},
-		retry: async (scope: RuntimeTrpcWorkspaceScope, input: { taskId: string }) => {
+		retry: async (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: TaskMainSessionHandoverRetryRequest,
+			evidence?: KanbanRequestOriginActorEvidence,
+		) => {
+			const intent = evidence
+				? await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
+						taskMutationIntentKind: "runtime_retry_task_main_session_handover",
+						kanbanRequestOriginActorEvidence: evidence,
+					})
+				: systemIntent();
 			await deps.serializer.runTaskCardActionCommandSeriallyForTaskCards(
 				scope.workspaceId,
 				[input.taskId],
@@ -2766,6 +2820,19 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 					const record = card.taskMainSessionHandover;
 					if (!record || record.status !== "failed")
 						throw new TRPCError({ code: "CONFLICT", message: "当前没有可重试的失败交接。" });
+					if (input.expectedHandoverId && record.handoverId !== input.expectedHandoverId) {
+						throw new TRPCError({ code: "CONFLICT", message: "当前交接 ID 已变化，未重试另一笔交接。" });
+					}
+					if (
+						input.forbidInterruptBlockingSessions &&
+						record.busySessionHandoverStrategy === "interrupt_blocking_sessions"
+					) {
+						throw new TRPCError({
+							code: "CONFLICT",
+							message:
+								"该失败交接记录包含强制中断活跃会话策略（interrupt_blocking_sessions），安全护栏禁止自动重试；请在 Web UI 确认或取消后以 wait_until_ready 重新发起。",
+						});
+					}
 					const executionProhibition = await getExecutionProhibitionForRetry(scope, state, card);
 					if (executionProhibition !== null)
 						throw new TRPCError({ code: "CONFLICT", message: executionProhibition });
@@ -2803,6 +2870,7 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						record.reportDeliveryAttempt,
 						undefined,
 						record.automaticRecovery?.classification === "execution_prohibited",
+						intent,
 					);
 				},
 			);
@@ -2814,12 +2882,25 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 						.taskMainSessionHandover ?? null,
 			};
 		},
-		cancel: async (scope: RuntimeTrpcWorkspaceScope, input: { taskId: string }) => {
+		cancel: async (
+			scope: RuntimeTrpcWorkspaceScope,
+			input: TaskMainSessionHandoverCancelRequest,
+			evidence?: KanbanRequestOriginActorEvidence,
+		) => {
+			const intent = evidence
+				? await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
+						taskMutationIntentKind: "runtime_cancel_task_main_session_handover",
+						kanbanRequestOriginActorEvidence: evidence,
+					})
+				: systemIntent();
 			await deps.serializer.runTaskCardActionCommandSeriallyForTaskCards(
 				scope.workspaceId,
 				[input.taskId],
 				async () => {
 					const card = findCard((await loadPersistedWorkspaceStateById(scope.workspaceId)).board, input.taskId);
+					if (input.expectedHandoverId && card.taskMainSessionHandover?.handoverId !== input.expectedHandoverId) {
+						throw new TRPCError({ code: "CONFLICT", message: "当前交接 ID 已变化，未取消另一笔交接。" });
+					}
 					if (
 						card.taskMainSessionHandover &&
 						(card.taskMainSessionHandover.status === "waiting_for_sessions_to_stop" ||
@@ -2827,13 +2908,22 @@ export function createTaskMainSessionHandoverCoordinator(deps: HandoverCoordinat
 								resolveMainTaskConversationSessionId(card) ===
 									card.taskMainSessionHandover.sourceTaskConversationSessionId))
 					)
-						await setRecord(scope, input.taskId, card.taskMainSessionHandover.handoverId, (record) => ({
-							...record,
-							status: "cancelled",
-							automaticRecovery: undefined,
-							errorMessage: null,
-							updatedAt: Date.now(),
-						}));
+						await setRecord(
+							scope,
+							input.taskId,
+							card.taskMainSessionHandover.handoverId,
+							(record) => ({
+								...record,
+								status: "cancelled",
+								automaticRecovery: undefined,
+								errorMessage: null,
+								updatedAt: Date.now(),
+							}),
+							undefined,
+							undefined,
+							false,
+							intent,
+						);
 				},
 			);
 			return {

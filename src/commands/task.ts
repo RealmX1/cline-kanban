@@ -121,6 +121,7 @@ import {
 } from "./task-create-effective-settings-resolution";
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
 import { registerTaskIncidentHistoryCommand } from "./task-incident-history";
+import { registerTaskMainSessionHandoverCommands } from "./task-main-session-handover";
 import { registerTaskPeerClaimCommands } from "./task-peer-claim";
 import { registerTaskRvfHistoryCommand } from "./task-rvf-history";
 import { registerTaskVisualizationCommand } from "./task-visualization";
@@ -2826,6 +2827,11 @@ export function registerTaskCommand(program: Command): void {
 		run: runTaskCommand,
 	});
 	registerTaskConversationSessionCommands(task, {
+		resolveWorkspace: resolveWorkspaceIdForInjectedTaskSubcommands,
+		createClient: createRuntimeTrpcClient,
+		run: runTaskCommand,
+	});
+	registerTaskMainSessionHandoverCommands(task, {
 		resolveWorkspace: resolveWorkspaceIdForInjectedTaskSubcommands,
 		createClient: createRuntimeTrpcClient,
 		run: runTaskCommand,

@@ -1,15 +1,73 @@
-import { getRuntimeAgentCatalogEntry, isRuntimeAgentLaunchSupported } from "./agent-catalog";
-import type { RuntimeTaskSessionSummary } from "./api-contract";
 import {
+	getRuntimeAgentCatalogEntry,
+	isKanbanCursorAgentModelId,
+	isRuntimeAgentLaunchSupported,
+} from "./agent-catalog";
+import type { RuntimeTaskSessionSummary, RuntimeTaskTerminalAgentModelOverrideSettings } from "./api-contract";
+import {
+	isTaskMainSessionHandoverExistingTarget,
+	resolveTaskMainSessionHandoverTargetAgentId,
 	type TaskMainSessionHandoverAgentId,
+	type TaskMainSessionHandoverDestination,
 	taskMainSessionHandoverAgentIdSchema,
 } from "./task-main-session-handover-contract";
+
+export const TASK_MAIN_SESSION_HANDOVER_MODEL_OVERRIDE_SUPPORTED_AGENT_IDS = [
+	"claude",
+	"codex",
+	"cursor",
+	"kimi",
+	"omp",
+] as const;
+
+export type TaskMainSessionHandoverModelOverrideAgentId =
+	(typeof TASK_MAIN_SESSION_HANDOVER_MODEL_OVERRIDE_SUPPORTED_AGENT_IDS)[number];
 
 export function isTaskMainSessionHandoverAgentSupported(agentId: unknown): agentId is TaskMainSessionHandoverAgentId {
 	return (
 		taskMainSessionHandoverAgentIdSchema.safeParse(agentId).success &&
 		isRuntimeAgentLaunchSupported(agentId as TaskMainSessionHandoverAgentId)
 	);
+}
+
+export function isTaskMainSessionHandoverModelOverrideSupported(
+	agentId: TaskMainSessionHandoverAgentId,
+): agentId is TaskMainSessionHandoverModelOverrideAgentId {
+	return (TASK_MAIN_SESSION_HANDOVER_MODEL_OVERRIDE_SUPPORTED_AGENT_IDS as readonly string[]).includes(agentId);
+}
+
+export function validateTaskMainSessionHandoverModelOverride(
+	destination: TaskMainSessionHandoverDestination,
+	modelId: string | undefined,
+): { ok: true; override: RuntimeTaskTerminalAgentModelOverrideSettings | undefined } | { ok: false; error: string } {
+	if (modelId === undefined) return { ok: true, override: undefined };
+	if (isTaskMainSessionHandoverExistingTarget(destination)) {
+		return { ok: false, error: "交接给已有会话时不能覆盖目标模型（--model）。" };
+	}
+	const targetAgentId = resolveTaskMainSessionHandoverTargetAgentId(destination);
+	if (!isTaskMainSessionHandoverModelOverrideSupported(targetAgentId)) {
+		return {
+			ok: false,
+			error: `目标 Agent「${targetAgentId}」不支持在主会话交接时覆盖模型（仅支持 ${TASK_MAIN_SESSION_HANDOVER_MODEL_OVERRIDE_SUPPORTED_AGENT_IDS.join("、")}）。`,
+		};
+	}
+	const trimmed = modelId.trim();
+	if (!trimmed) {
+		return { ok: false, error: "目标模型 ID 不能为空。" };
+	}
+	if (targetAgentId === "cursor" && !isKanbanCursorAgentModelId(trimmed)) {
+		return {
+			ok: false,
+			error: "Cursor 目标模型覆盖必须使用 auto、composer 模型或 grok 模型。",
+		};
+	}
+	return {
+		ok: true,
+		override: {
+			agentId: targetAgentId,
+			modelId: trimmed,
+		},
+	};
 }
 
 export function getTaskMainSessionHandoverNativeForkAvailability(
@@ -37,6 +95,7 @@ export function listTaskMainSessionHandoverTargetCapabilities(source: RuntimeTas
 			agentId,
 			label: getRuntimeAgentCatalogEntry(agentId)?.label ?? agentId,
 			installationStatus: "unknown" as const,
+			supportsModelOverride: isTaskMainSessionHandoverModelOverrideSupported(agentId),
 			completeNativeConversationForkAvailability: getTaskMainSessionHandoverNativeForkAvailability(source, agentId),
 		}));
 }

@@ -2034,4 +2034,95 @@ rl.on("close", () => process.exit(0));
 		expect(summaryAfterFailedOpen?.warningMessage).toContain("无法打开复刻后的 Antigravity 子会话");
 		expect(summaryAfterFailedOpen?.agentNativeConversationSessionIdentity?.nativeSessionId).toBe(FORKED_CHILD_IDS[4]);
 	}, 25_000);
+
+	it("Antigravity Plan Mode 转录前置 /plan 时，实时确认与基线补证均将 promptSubmissionAcceptance 置为 accepted", async () => {
+		const home = createIsolatedHome();
+		const { spawned, spawner } = createFakePtyEnvironment();
+		const manager = new TerminalSessionManager({ hostedTerminalPtyProcessSpawner: spawner });
+		managersToDispose.push(manager);
+
+		const waitForWrite = async (proc: (typeof spawned)[number]) => {
+			for (let i = 0; i < 60; i++) {
+				if (proc.writes.some((w) => w.includes("\r"))) return;
+				if (proc.writes.length > 0) proc.emitOutput("echo");
+				await new Promise((resolve) => setTimeout(resolve, 30));
+			}
+		};
+
+		// 1. 实时确认路径：原文不含 /plan ，转录记录 `/plan <原文>`
+		await manager.startTaskSession({
+			taskId: "agy-plan-live-acceptance",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const procLive = spawned[0];
+		const incLive = manager.getSummary("agy-plan-live-acceptance")?.runtimeSessionIncarnationId ?? "";
+		const outcomesLive: Array<{ status: string; reason: string | null }> = [];
+		manager.submitTaskChatInputWhenReady("agy-plan-live-acceptance", "实时 Plan 模式跟进消息", {
+			idempotencyKey: "k-plan-live",
+			onDeliveryOutcome: (outcome) => outcomesLive.push(outcome),
+		});
+		procLive.emitOutput(`\u001b]0;kanban-agy ${incLive} idle -\u0007`);
+		await waitForWrite(procLive);
+		expect(manager.getSummary("agy-plan-live-acceptance")?.agentConversationPromptSubmissionAcceptance?.status).toBe(
+			"pending",
+		);
+		procLive.emitOutput(`\u001b]0;kanban-agy ${incLive} working ${NEW_CONVERSATION_ID}\u0007`);
+		manager.confirmAcceptedAgentConversationInput("agy-plan-live-acceptance", {
+			observedAtMs: Date.now(),
+			eventId: `antigravity:${NEW_CONVERSATION_ID}:plan-live-0`,
+			nativeSessionId: NEW_CONVERSATION_ID,
+			runtimeSessionIncarnationId: incLive,
+			submittedPromptText: "/plan 实时 Plan 模式跟进消息",
+		});
+		expect(outcomesLive).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(manager.getSummary("agy-plan-live-acceptance")?.agentConversationPromptSubmissionAcceptance?.status).toBe(
+			"accepted",
+		);
+
+		// 2. 基线补证路径：原文已含 `/plan `，转录双前缀 `/plan /plan <正文>`
+		await manager.startTaskSession({
+			taskId: "agy-plan-baseline-acceptance",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: home,
+			prompt: "",
+		});
+		const procBase = spawned[1];
+		const incBase = manager.getSummary("agy-plan-baseline-acceptance")?.runtimeSessionIncarnationId ?? "";
+		const outcomesBase: Array<{ status: string; reason: string | null }> = [];
+		manager.submitTaskChatInputWhenReady("agy-plan-baseline-acceptance", "/plan 已有前缀的基线消息", {
+			idempotencyKey: "k-plan-base",
+			onDeliveryOutcome: (outcome) => outcomesBase.push(outcome),
+		});
+		procBase.emitOutput(`\u001b]0;kanban-agy ${incBase} idle -\u0007`);
+		await waitForWrite(procBase);
+		expect(
+			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
+		).toBe("pending");
+		procBase.emitOutput(`\u001b]0;kanban-agy ${incBase} working ${SEED_CONVERSATION_ID}\u0007`);
+		manager.reconcileAcceptedAgentConversationInputsAlreadyPresentWhenActivityBaselineWasEstablished(
+			"agy-plan-baseline-acceptance",
+			{
+				runtimeSessionIncarnationId: incBase,
+				nativeSessionId: SEED_CONVERSATION_ID,
+				baselineCoversWholeIncarnation: true,
+				acceptedUserInputs: [
+					{
+						eventId: `antigravity:${SEED_CONVERSATION_ID}:plan-base-0`,
+						observedAtMs: Date.now(),
+						submittedPromptText: "/plan /plan 已有前缀的基线消息",
+					},
+				],
+			},
+		);
+		expect(outcomesBase).toEqual([{ status: "delivered_and_submit_confirmed", reason: null }]);
+		expect(
+			manager.getSummary("agy-plan-baseline-acceptance")?.agentConversationPromptSubmissionAcceptance?.status,
+		).toBe("accepted");
+	});
 });

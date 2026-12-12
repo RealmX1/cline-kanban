@@ -17,6 +17,7 @@ export interface LateNativeAcceptanceOfManagedPromptDelivery {
 	nativeSessionId: string;
 	acceptedAtMs: number;
 	submittedPromptText: string;
+	agentId?: string | null;
 }
 
 export function selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance(
@@ -42,7 +43,9 @@ export function selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptan
 			acceptance.acceptedAtMs > attemptedAtMs + confirmationObservationBudgetMs
 		)
 			return false;
-		return areSubmittedPromptTextsEqualForReceiptConfirmation(acceptance.submittedPromptText, entry.text);
+		return areSubmittedPromptTextsEqualForReceiptConfirmation(acceptance.submittedPromptText, entry.text, {
+			agentId: acceptance.agentId,
+		});
 	});
 	return candidates.length === 1 ? (candidates[0] ?? null) : null;
 }

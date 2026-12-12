@@ -751,18 +751,22 @@ import {
 	taskLookupConversationSchema,
 } from "../core/task-lookup-conversation-contract";
 import type {
+	TaskMainSessionHandoverCancelRequest,
 	TaskMainSessionHandoverPrepareResponse,
 	TaskMainSessionHandoverRecord,
 	TaskMainSessionHandoverRecoverWithNewCodexSessionRequest,
 	TaskMainSessionHandoverRequest,
+	TaskMainSessionHandoverRetryRequest,
 	TaskMainSessionHandoverStatusResponse,
 } from "../core/task-main-session-handover-contract";
 import {
+	taskMainSessionHandoverCancelRequestSchema,
 	taskMainSessionHandoverPrepareRequestSchema,
 	taskMainSessionHandoverPrepareResponseSchema,
 	taskMainSessionHandoverRecoverWithNewAgentSessionRequestSchema,
 	taskMainSessionHandoverRecoverWithNewCodexSessionRequestSchema,
 	taskMainSessionHandoverRequestSchema,
+	taskMainSessionHandoverRetryRequestSchema,
 	taskMainSessionHandoverStatusResponseSchema,
 } from "../core/task-main-session-handover-contract";
 import { taskRvfHistoryRequestSchema, taskRvfHistoryResponseSchema } from "../core/task-rvf-history-contract";
@@ -990,11 +994,13 @@ export interface RuntimeTrpcContext {
 		) => Promise<TaskMainSessionHandoverStatusResponse>;
 		cancel: (
 			scope: RuntimeTrpcWorkspaceScope,
-			input: { taskId: string },
+			input: TaskMainSessionHandoverCancelRequest,
+			evidence?: KanbanRequestOriginActorEvidence,
 		) => Promise<{ record: TaskMainSessionHandoverRecord | null }>;
 		retry: (
 			scope: RuntimeTrpcWorkspaceScope,
-			input: { taskId: string },
+			input: TaskMainSessionHandoverRetryRequest,
+			evidence?: KanbanRequestOriginActorEvidence,
 		) => Promise<{ record: TaskMainSessionHandoverRecord | null }>;
 	};
 	requestedWorkspaceId: string | null;
@@ -2378,7 +2384,44 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.request(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence);
+			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			let effectiveInput = input;
+			if (peerOrigin) {
+				// 跨实例 operate 边界：禁止覆盖默认只读汇报提示词、禁止传入所属主机文件路径、
+				// 禁止强杀活跃会话，且附带给接任 Agent 的补充上下文备注必须标明跨设备来源。
+				if (input.customReportPromptBody !== undefined) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例主会话交接不允许覆盖默认只读汇报提示词（customReportPromptBody）。",
+					});
+				}
+				if (input.additionalPlanReferencePaths.length > 0) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例主会话交接不允许指定所属主机文件路径（additionalPlanReferencePaths）。",
+					});
+				}
+				if (input.busySessionHandoverStrategy === "interrupt_blocking_sessions") {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例主会话交接不允许强制中断活跃会话（interrupt_blocking_sessions）。",
+					});
+				}
+				const trimmedUserContextNotes = input.userContextNotes.trim();
+				effectiveInput = {
+					...input,
+					busySessionHandoverStrategy: "wait_until_ready",
+					// userContextNotes 写入 HANDOVER.md 供接任 Agent 阅读，不是终端斜杠命令，必须无条件前置来源设备行。
+					userContextNotes: trimmedUserContextNotes
+						? `${buildPeerKanbanInstanceOriginatedTaskMessageOriginPresentation(peerOrigin).originLine}\n\n${input.userContextNotes}`
+						: "",
+				};
+			}
+			return ctx.taskMainSessionHandoverApi.request(
+				ctx.workspaceScope,
+				effectiveInput,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
 		}),
 	getTaskMainSessionHandoverStatus: workspaceProcedure
 		.input(taskMainSessionHandoverPrepareRequestSchema)
@@ -2388,18 +2431,23 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 			return ctx.taskMainSessionHandoverApi.getStatus(ctx.workspaceScope, input);
 		}),
 	cancelTaskMainSessionHandover: workspaceProcedure
-		.input(taskMainSessionHandoverPrepareRequestSchema)
+		.input(taskMainSessionHandoverCancelRequestSchema)
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.cancel(ctx.workspaceScope, input);
+			return ctx.taskMainSessionHandoverApi.cancel(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence);
 		}),
 	retryTaskMainSessionHandover: workspaceProcedure
-		.input(taskMainSessionHandoverPrepareRequestSchema)
+		.input(taskMainSessionHandoverRetryRequestSchema)
 		.output(taskMainSessionHandoverStatusResponseSchema)
 		.mutation(({ ctx, input }) => {
 			if (!ctx.taskMainSessionHandoverApi) throw new TRPCError({ code: "NOT_IMPLEMENTED" });
-			return ctx.taskMainSessionHandoverApi.retry(ctx.workspaceScope, input);
+			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
+			return ctx.taskMainSessionHandoverApi.retry(
+				ctx.workspaceScope,
+				peerOrigin ? { ...input, forbidInterruptBlockingSessions: true } : input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
 		}),
 	recoverTaskMainSessionHandoverWithNewAgentSession: workspaceProcedure
 		.input(taskMainSessionHandoverRecoverWithNewAgentSessionRequestSchema)

@@ -32,6 +32,11 @@ export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<strin
 	"list",
 	"conversation-session list",
 	"conversation-session get",
+	"main-session-handover prepare",
+	"main-session-handover request",
+	"main-session-handover status",
+	"main-session-handover cancel",
+	"main-session-handover retry",
 	"message",
 	"message-status",
 	"create",
@@ -44,6 +49,7 @@ export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<strin
 
 // 会改变目标卡的子命令；只有它们接受 --expect-task-incarnation。
 const TASK_SUBCOMMANDS_WRITING_TO_ONE_PEER_INSTANCE_TASK: ReadonlySet<string> = new Set([
+	"main-session-handover request",
 	"message",
 	"update",
 	"start",
