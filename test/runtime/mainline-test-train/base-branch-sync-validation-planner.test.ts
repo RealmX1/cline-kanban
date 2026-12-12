@@ -1,0 +1,597 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { parseLaunchdCliArgs } from "../../../scripts/install-mainline-test-train-launchd";
+import { parsePlannerCliArgs } from "../../../scripts/plan-base-branch-sync-validation";
+import { parseTier1ContractGateArgs } from "../../../scripts/run-sync-tier1-with-contract-guards";
+import {
+	type AffectedChecksJsonPlanInput,
+	collectRuntimeLocalImportSpecifiersFromSource,
+	computePolicySha256,
+	deriveStableWorktreeLedgerId,
+	extractWebUiVitestRuntimeAliasPaths,
+	type MainlineTestTrainPolicyFile,
+	mainlineTestTrainPolicyFileSchema,
+	planBaseBranchSyncValidation,
+	resolveLocalImportTarget,
+	resolveWebUiRuntimeSharedDependencyGraph,
+	type TrainProducerReadinessObservation,
+} from "../../../src/mainline-test-train/base-branch-sync-validation-planner";
+import type {
+	MainlineTrainRunRecord,
+	PlatformGreenWatermark,
+} from "../../../src/mainline-test-train/mainline-test-train-watermark-store";
+
+const BASE_COMMIT = "1111111111111111111111111111111111111111";
+const HEAD_COMMIT = "2222222222222222222222222222222222222222";
+const HEAD_COMMIT_2 = "4444444444444444444444444444444444444444";
+const TREE_OID = "3333333333333333333333333333333333333333";
+const SHA256_A = "a".repeat(64);
+const SHA256_B = "b".repeat(64);
+
+const REAL_POLICY_TEXT = readFileSync(resolve(process.cwd(), "test", "mainline-test-train-policy.json"), "utf8");
+const REAL_POLICY: MainlineTestTrainPolicyFile = mainlineTestTrainPolicyFileSchema.parse(JSON.parse(REAL_POLICY_TEXT));
+const REAL_POLICY_SHA = computePolicySha256(REAL_POLICY_TEXT);
+
+const tempDirs: string[] = [];
+afterEach(() => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir) rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+function makeWatermark(overrides: Partial<PlatformGreenWatermark> = {}): PlatformGreenWatermark {
+	return {
+		platformKey: "darwin-arm64-node22",
+		osPlatform: "darwin",
+		cpuArch: "arm64",
+		nodeVersion: "v22.23.4",
+		environmentKeySha256: SHA256_A,
+		lastGreenCommitSha: BASE_COMMIT,
+		lastGreenTreeOid: TREE_OID,
+		lastGreenContentManifestSha256: SHA256_B,
+		verifiedAtIso: "2026-12-13T04:00:00.000Z",
+		trainRunId: "train-green-1",
+		receiptPaths: {},
+		...overrides,
+	};
+}
+
+function makeFailedRun(overrides: Partial<MainlineTrainRunRecord> = {}): MainlineTrainRunRecord {
+	return {
+		schemaVersion: 1,
+		runId: "train-red-1",
+		gitCommonDirectory: "/tmp/repo/.git",
+		baseRef: "main",
+		platformKey: "darwin-arm64-node22",
+		environmentKeySha256: SHA256_A,
+		previousWatermarkCommitSha: BASE_COMMIT,
+		targetCommitSha: "9999999999999999999999999999999999999999",
+		targetTreeOid: TREE_OID,
+		batchedCommitShas: ["9999999999999999999999999999999999999999"],
+		status: "failed",
+		startedAtIso: "2026-12-13T04:30:00.000Z",
+		concludedAtIso: "2026-12-13T04:45:00.000Z",
+		stages: [],
+		failingTestFiles: ["test/runtime/example.test.ts"],
+		receiptPaths: {},
+		triageReportPath: "/tmp/triage.json",
+		...overrides,
+	};
+}
+
+function makeAffectedPlan(overrides: Partial<AffectedChecksJsonPlanInput> = {}): AffectedChecksJsonPlanInput {
+	return {
+		changedFiles: [],
+		runWebTypecheck: false,
+		webSkipReason: "no web-ui or shared runtime contract changes",
+		webTestMode: "skip",
+		webRelatedInputFiles: [],
+		rootRelatedInputFiles: [],
+		explicitPrecommitTestFiles: [],
+		precommitTestMode: "related",
+		selectedPrecommitTestFiles: [],
+		truncatedPrecommitOverflowFiles: [],
+		totalAffectedPrecommitCount: 0,
+		maxPrecommitFiles: 60,
+		selectedIntegrationTestFiles: [],
+		truncatedIntegrationOverflowFiles: [],
+		highBlastRadiusMatches: [],
+		platformSpecificMatches: [],
+		policyEnabled: true,
+		...overrides,
+	};
+}
+
+function makeReadiness(overrides: Partial<TrainProducerReadinessObservation> = {}): TrainProducerReadinessObservation {
+	return {
+		platformKey: "darwin-arm64-node22",
+		osPlatform: "darwin",
+		cpuArch: "arm64",
+		watermark: makeWatermark(),
+		latestRun: null,
+		activeTrainLockPresent: false,
+		launchdAgentLoaded: true,
+		allowBootstrapTrigger: false,
+		allowDeferWhenTrainRed: false,
+		nowMs: Date.parse("2026-12-13T05:00:00.000Z"),
+		...overrides,
+	};
+}
+
+describe("base-branch-sync-validation-planner", () => {
+	it("extractWebUiVitestRuntimeAliasPaths 覆盖多行尾逗号别名且排除纯类型 app-router", () => {
+		const vitestText = readFileSync(resolve(process.cwd(), "web-ui", "vitest.config.ts"), "utf8");
+		const aliases = extractWebUiVitestRuntimeAliasPaths(vitestText);
+		expect(aliases).toContain("src/core/api-contract.ts");
+		expect(aliases).toContain("src/core/task-editor-creation-submission-contract.ts");
+		expect(aliases).toContain("src/core/work-unit-relation-modeling-api-contract.ts");
+		expect(aliases).not.toContain("src/trpc/app-router.ts");
+
+		const graph = resolveWebUiRuntimeSharedDependencyGraph(process.cwd());
+		expect(graph.dependencyToDirectEntries["src/core/api-contract.ts"]).toContain("src/core/api-contract.ts");
+		expect(graph.dependencyToDirectEntries["src/core/task-editor-creation-submission-contract.ts"]).toContain(
+			"src/core/task-editor-creation-submission-contract.ts",
+		);
+		expect(graph.dependencyToDirectEntries["src/trpc/app-router.ts"]).toBeUndefined();
+	});
+
+	it("AST 运行时导入解析过滤 import type / 行内全 type 导入与注释，目录导入解析到 index.ts 不触发 EISDIR", () => {
+		const specifiers = collectRuntimeLocalImportSpecifiersFromSource(
+			"example.ts",
+			[
+				'import type { OnlyType } from "./only-type";',
+				'import { type InlineTypeA, type InlineTypeB } from "./inline-only-type";',
+				'import { type MixedType, realValue } from "./mixed-runtime";',
+				'export type { ReexportedType } from "./reexport-type";',
+				'export { type ReexportedInlineType } from "./reexport-inline-type";',
+				'export { realExport } from "./real-reexport";',
+				'// import { fake } from "./commented-out";',
+			].join("\n"),
+		);
+		expect(specifiers).toEqual(["./mixed-runtime", "./real-reexport"]);
+
+		const tempRoot = mkdtempSync(join(tmpdir(), "planner-dir-import-"));
+		tempDirs.push(tempRoot);
+		mkdirSync(join(tempRoot, "src", "nested"), { recursive: true });
+		writeFileSync(join(tempRoot, "src", "entry.ts"), 'import { x } from "./nested";\n', "utf8");
+		writeFileSync(join(tempRoot, "src", "nested", "index.ts"), "export const x = 1;\n", "utf8");
+		expect(resolveLocalImportTarget("src/entry.ts", "./nested", tempRoot)).toBe("src/nested/index.ts");
+	});
+
+	it("纯无共享依赖后端改动走 defer_heavy_to_train，直接输出 npm argv 并固定 --base 到 fixedBaseCommitSha", () => {
+		const decision = planBaseBranchSyncValidation({
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/commands/task-main-session-handover.ts"],
+				runWebTypecheck: false,
+				webTestMode: "skip",
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: makeReadiness(),
+			webRuntimeDirectEntryPaths: ["src/core/api-contract.ts"],
+			npmExecutablePath: "/opt/node22/bin/npm",
+		});
+
+		expect(decision.route).toBe("defer_heavy_to_train");
+		expect(decision.webTypecheckAffected).toBe(false);
+		expect(decision.webRuntimeAffected).toBe(false);
+		expect(decision.checkTaskEntersHeavyTestPool).toBe(false);
+		expect(decision.validationPlan.commands).toHaveLength(1);
+		expect(decision.validationPlan.commands[0]?.argv).toEqual([
+			"/opt/node22/bin/npm",
+			"run",
+			"check:task",
+			"--",
+			"--base",
+			BASE_COMMIT,
+		]);
+		expect(decision.validationPlan.candidateBinding).toEqual({
+			baseRef: "main",
+			fixedBaseCommitSha: BASE_COMMIT,
+			candidateHeadSha: HEAD_COMMIT,
+			candidateTreeOid: TREE_OID,
+			policySha256: REAL_POLICY_SHA,
+			worktreeDirty: false,
+			dirtyPaths: [],
+		});
+	});
+
+	it("改动 app-router + 非前端契约在缺漏护栏时生成单条原子 sync:tier1-contract-gate，且自定义 tier1Command 准确收敛 coverage", () => {
+		const decision = planBaseBranchSyncValidation({
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/trpc/app-router.ts", "src/core/task-main-session-handover-contract.ts"],
+				runWebTypecheck: true,
+				webTestMode: "related",
+				selectedPrecommitTestFiles: [
+					"test/runtime/peer-kanban-instance-access/peer-kanban-instance-ingress-procedure-guard.test.ts",
+				],
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: makeReadiness({ launchdAgentLoaded: false, allowBootstrapTrigger: true }),
+			webRuntimeDirectEntryPaths: ["src/core/api-contract.ts"],
+			npmExecutablePath: "/opt/node22/bin/npm",
+		});
+
+		expect(decision.route).toBe("defer_heavy_to_train");
+		expect(decision.dimensions.dimension2ChangeRisk.tier).toBe("contract_fast_gate");
+		expect(decision.webTypecheckAffected).toBe(true);
+		expect(decision.webRuntimeAffected).toBe(false);
+		expect(decision.validationPlan.commands).toHaveLength(1);
+		expect(decision.validationPlan.commands[0]).toEqual({
+			name: "tier1-affected-check-with-contract-guards",
+			argv: [
+				"/opt/node22/bin/npm",
+				"run",
+				"sync:tier1-contract-gate",
+				"--",
+				"--base",
+				BASE_COMMIT,
+				"--guard",
+				"test/runtime/commands/task-cli-write-verbs-delegate-to-task-card-action-procedures.test.ts",
+			],
+			coverage: ["lint", "typecheck", "web:typecheck", "affected-tests", "contract-fast-gate-guards"],
+		});
+		expect(decision.recommendedRequiredValidationCoverage).toContain("contract-fast-gate-guards");
+		expect(decision.recommendedPostHandbackAction).toContain('PATH="/opt/node22/bin:$PATH"');
+		expect(decision.recommendedPostHandbackAction).toContain("train:trigger");
+
+		// 两条护栏测试均已在 check:task 覆盖时，第一条命令仍声明 contract-fast-gate-guards 避免授权模板拒收
+		const allCovered = planBaseBranchSyncValidation({
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/trpc/app-router.ts"],
+				runWebTypecheck: true,
+				webTestMode: "related",
+				selectedPrecommitTestFiles: REAL_POLICY.contractFastGateRequiredTests ?? [],
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: makeReadiness(),
+			npmExecutablePath: "/opt/node22/bin/npm",
+		});
+		expect(allCovered.validationPlan.commands).toHaveLength(1);
+		expect(allCovered.validationPlan.commands[0]?.name).toBe("tier1-affected-check");
+		expect(allCovered.validationPlan.commands[0]?.argv).toEqual([
+			"/opt/node22/bin/npm",
+			"run",
+			"check:task",
+			"--",
+			"--base",
+			BASE_COMMIT,
+		]);
+		expect(allCovered.validationPlan.commands[0]?.coverage).toContain("contract-fast-gate-guards");
+
+		// 自定义 tier1Command（如 npm run test:affected）只声明 affected-tests，且拆分护栏命令仅声明 contract-fast-gate-guards
+		const customTier1 = planBaseBranchSyncValidation({
+			policy: { ...REAL_POLICY, tier1Command: "npm run test:affected" },
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/trpc/app-router.ts"],
+				runWebTypecheck: true,
+				webTestMode: "related",
+				selectedPrecommitTestFiles: [
+					"test/runtime/peer-kanban-instance-access/peer-kanban-instance-ingress-procedure-guard.test.ts",
+				],
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: makeReadiness(),
+			npmExecutablePath: "/opt/node22/bin/npm",
+		});
+		expect(customTier1.validationPlan.commands).toEqual([
+			{
+				name: "tier1-affected-check",
+				argv: ["/opt/node22/bin/npm", "run", "test:affected", "--", "--base", BASE_COMMIT],
+				coverage: ["affected-tests"],
+			},
+			{
+				name: "contract-fast-gate-guard-tests",
+				argv: [
+					"/opt/node22/bin/npm",
+					"run",
+					"test:guarded",
+					"--",
+					"--project",
+					"precommit-safe",
+					"test/runtime/commands/task-cli-write-verbs-delegate-to-task-card-action-procedures.test.ts",
+				],
+				coverage: ["contract-fast-gate-guards"],
+			},
+		]);
+		expect(customTier1.warnings.some((warning) => warning.includes("自定义 tier1Command"))).toBe(true);
+		expect(customTier1.warnings.some((warning) => warning.includes("requiredValidationCoverage"))).toBe(true);
+	});
+
+	it("重吸收换 HEAD 后默认工作树账本 ID 保持稳定，且高爆破纯后端自动附 --skip-web", () => {
+		const round1 = planBaseBranchSyncValidation({
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/state/workspace-state.ts", "src/trpc/app-router.ts"],
+				runWebTypecheck: true,
+				webTestMode: "related",
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: true,
+				dirtyPaths: ["scratch.tmp"],
+			},
+			trainReadiness: makeReadiness(),
+			webRuntimeDirectEntryPaths: ["src/core/api-contract.ts"],
+			npmExecutablePath: "/opt/node22/bin/npm",
+			worktreeRootPath: "/tmp/wt-card-1",
+		});
+		const round2 = planBaseBranchSyncValidation({
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/state/workspace-state.ts", "src/trpc/app-router.ts"],
+				runWebTypecheck: true,
+				webTestMode: "related",
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: HEAD_COMMIT_2,
+				candidateHeadSha: HEAD_COMMIT_2,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: makeReadiness(),
+			webRuntimeDirectEntryPaths: ["src/core/api-contract.ts"],
+			npmExecutablePath: "/opt/node22/bin/npm",
+			worktreeRootPath: "/tmp/wt-card-1",
+		});
+
+		const expectedLedger = deriveStableWorktreeLedgerId("main", "/tmp/wt-card-1");
+		expect(round1.route).toBe("inline_full_before_handback");
+		expect(round1.validationPlan.commands[0]?.argv).toEqual([
+			"/opt/node22/bin/npm",
+			"run",
+			"check:full:incremental",
+			"--",
+			"--ledger",
+			expectedLedger,
+			"--skip-web",
+		]);
+		expect(round2.validationPlan.commands[0]?.argv).toEqual(round1.validationPlan.commands[0]?.argv);
+		expect(round1.warnings.some((warning) => warning.includes("未提交/未跟踪路径"))).toBe(true);
+	});
+
+	it("高爆破含前端改动生成不带 --skip-web 的增量命令，且命中串行集成测试时如实报告 heavy-test", () => {
+		const webHbr = planBaseBranchSyncValidation({
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["package-lock.json", "web-ui/src/App.tsx"],
+				runWebTypecheck: true,
+				webTestMode: "full",
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: makeReadiness(),
+			npmExecutablePath: "/opt/node22/bin/npm",
+			ledgerId: "web-hbr",
+		});
+		expect(webHbr.webRuntimeAffected).toBe(true);
+		expect(webHbr.validationPlan.commands[0]?.argv).not.toContain("--skip-web");
+
+		const serialTask = planBaseBranchSyncValidation({
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/deployment/verification-script-runner.ts"],
+				selectedIntegrationTestFiles: [
+					"test/runtime/deployment/verification-script-runner.integration.test.ts",
+					"test/integration/local-deployment-execution.integration.test.ts",
+				],
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: makeReadiness(),
+			npmExecutablePath: "/opt/node22/bin/npm",
+		});
+		expect(serialTask.checkTaskEntersHeavyTestPool).toBe(true);
+		expect(serialTask.matchedSerialIntegrationFiles).toEqual([
+			"test/integration/local-deployment-execution.integration.test.ts",
+			"test/runtime/deployment/verification-script-runner.integration.test.ts",
+		]);
+	});
+
+	it("维度 1 严格 fail-closed：无 Producer（即便水位==main）、同提交最新失败、非法 verifiedAtIso、base 无法解析均回落 inline_full", () => {
+		const commonBase = {
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({ changedFiles: ["src/commands/task.ts"] }),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			npmExecutablePath: "/opt/node22/bin/npm",
+		};
+
+		// 1) 水位恰好等于 main，但无任何 Producer（无 launchd / 无 --allow-bootstrap-trigger）
+		const noProducerAtGreen = planBaseBranchSyncValidation({
+			...commonBase,
+			trainReadiness: makeReadiness({
+				watermark: makeWatermark({ lastGreenCommitSha: BASE_COMMIT }),
+				launchdAgentLoaded: false,
+				activeTrainLockPresent: false,
+				allowBootstrapTrigger: false,
+			}),
+		});
+		expect(noProducerAtGreen.route).toBe("inline_full_before_handback");
+		expect(noProducerAtGreen.dimensions.dimension1TrainOperational.status).toBe("no_producer_configured");
+
+		// 1b) 仅存在一次性活跃列车锁（无 launchd 且无 --allow-bootstrap-trigger）也必须 fail-closed
+		const activeLockOnlyNoProducer = planBaseBranchSyncValidation({
+			...commonBase,
+			trainReadiness: makeReadiness({
+				watermark: makeWatermark({ lastGreenCommitSha: BASE_COMMIT }),
+				launchdAgentLoaded: false,
+				activeTrainLockPresent: true,
+				allowBootstrapTrigger: false,
+			}),
+		});
+		expect(activeLockOnlyNoProducer.route).toBe("inline_full_before_handback");
+		expect(activeLockOnlyNoProducer.dimensions.dimension1TrainOperational.status).toBe("no_producer_configured");
+
+		// 2) 同 commit 曾绿过，但最新一次运行 failed -> 必须判红
+		const sameCommitFailed = planBaseBranchSyncValidation({
+			...commonBase,
+			trainReadiness: makeReadiness({
+				watermark: makeWatermark({ lastGreenCommitSha: BASE_COMMIT }),
+				latestRun: makeFailedRun({ targetCommitSha: BASE_COMMIT }),
+			}),
+		});
+		expect(sameCommitFailed.route).toBe("inline_full_before_handback");
+		expect(sameCommitFailed.dimensions.dimension1TrainOperational.status).toBe("train_red");
+
+		// 3) verifiedAtIso 损坏 -> fail-closed
+		const badTimestamp = planBaseBranchSyncValidation({
+			...commonBase,
+			trainReadiness: makeReadiness({
+				watermark: makeWatermark({ verifiedAtIso: "not-a-timestamp" }),
+			}),
+		});
+		expect(badTimestamp.route).toBe("inline_full_before_handback");
+		expect(badTimestamp.dimensions.dimension1TrainOperational.status).toBe("stale_train_watermark");
+
+		// 4) fixedBaseCommitSha 为 null -> fail-closed
+		const unresolvedBase = planBaseBranchSyncValidation({
+			...commonBase,
+			candidateBinding: {
+				...commonBase.candidateBinding,
+				fixedBaseCommitSha: null,
+			},
+			trainReadiness: makeReadiness(),
+		});
+		expect(unresolvedBase.route).toBe("inline_full_before_handback");
+		expect(unresolvedBase.dimensions.dimension1TrainOperational.status).toBe("candidate_base_unresolved");
+
+		// 5) 列车红灯在 --allow-defer-when-train-red 时允许覆盖
+		const redOverridden = planBaseBranchSyncValidation({
+			...commonBase,
+			trainReadiness: makeReadiness({ latestRun: makeFailedRun(), allowDeferWhenTrainRed: true }),
+		});
+		expect(redOverridden.route).toBe("defer_heavy_to_train");
+	});
+
+	it("维度 5 与 CLI 严格参数校验：跨平台路径回落，未知参数/缺值抛错，--help 正常解析", () => {
+		const platformGap = planBaseBranchSyncValidation({
+			policy: REAL_POLICY,
+			policySha256: REAL_POLICY_SHA,
+			affectedPlan: makeAffectedPlan({
+				changedFiles: ["src/deployment/verification-execution-linux-kernel-containment.ts"],
+			}),
+			candidateBinding: {
+				baseRef: "main",
+				fixedBaseCommitSha: BASE_COMMIT,
+				candidateHeadSha: HEAD_COMMIT,
+				candidateTreeOid: TREE_OID,
+				worktreeDirty: false,
+				dirtyPaths: [],
+			},
+			trainReadiness: makeReadiness(),
+			npmExecutablePath: "/opt/node22/bin/npm",
+		});
+		expect(platformGap.route).toBe("inline_full_before_handback");
+		expect(platformGap.dimensions.dimension5PlatformCoverage.covered).toBe(false);
+
+		expect(parsePlannerCliArgs(["--help"]).help).toBe(true);
+		expect(() => parsePlannerCliArgs(["--base", "release"])).toThrow(/未知或不支持的参数/u);
+		expect(() => parsePlannerCliArgs(["--base-ref"])).toThrow(/缺少必填值/u);
+		expect(() => parsePlannerCliArgs(["--base-ref", "   "])).toThrow(/缺少必填值/u);
+		expect(() => parsePlannerCliArgs(["--write-plan", "  "])).toThrow(/缺少必填值/u);
+		expect(() => parsePlannerCliArgs(["--ledger", " \t "])).toThrow(/缺少必填值/u);
+		expect(() => parsePlannerCliArgs(["--npm-executable", "   "])).toThrow(/缺少必填值/u);
+
+		expect(parseLaunchdCliArgs(["--help"]).help).toBe(true);
+		expect(() => parseLaunchdCliArgs(["render", "--base-ref", "   "])).toThrow(/缺少必填值/u);
+		expect(() => parseLaunchdCliArgs(["render", "--label", "  "])).toThrow(/缺少必填值/u);
+		expect(() => parseLaunchdCliArgs(["render", "--node-executable", "  "])).toThrow(/缺少必填值/u);
+		expect(() => parseLaunchdCliArgs(["render", "--start-interval="])).toThrow(/不能为空/u);
+		expect(() => parseLaunchdCliArgs(["render", "--start-interval", "   "])).toThrow(/缺少必填值/u);
+
+		expect(parseTier1ContractGateArgs(["--help"])).toEqual({
+			help: true,
+			baseRef: "",
+			guardFiles: [],
+		});
+		expect(
+			parseTier1ContractGateArgs([
+				"--base",
+				BASE_COMMIT,
+				"--guard",
+				"test/a.test.ts",
+				"--guard=test/b.test.ts",
+				"--guard",
+				"test/a.test.ts",
+			]),
+		).toEqual({
+			help: false,
+			baseRef: BASE_COMMIT,
+			guardFiles: ["test/a.test.ts", "test/b.test.ts"],
+		});
+		expect(() => parseTier1ContractGateArgs(["--guard", "test/a.test.ts"])).toThrow(/缺少必填参数 --base/u);
+		expect(() => parseTier1ContractGateArgs(["--base", BASE_COMMIT])).toThrow(/至少需要指定一个 --guard/u);
+		expect(() => parseTier1ContractGateArgs(["--base", "   ", "--guard", "test/a.test.ts"])).toThrow(/缺少必填值/u);
+		expect(() => parseTier1ContractGateArgs(["--base=", "--guard", "test/a.test.ts"])).toThrow(/不能为空/u);
+		expect(() => parseTier1ContractGateArgs(["--base", BASE_COMMIT, "--guard", "  "])).toThrow(/缺少必填值/u);
+		expect(() => parseTier1ContractGateArgs(["--base", BASE_COMMIT, "--guard="])).toThrow(/不能为空/u);
+		expect(() => parseTier1ContractGateArgs(["--unknown"])).toThrow(/未知或不支持的参数/u);
+	});
+});
