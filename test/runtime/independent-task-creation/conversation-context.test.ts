@@ -305,4 +305,69 @@ describe("分出独立任务的生成上下文", () => {
 		expect(serialized).not.toContain("隐藏的内部推理过程");
 		expect(serialized).not.toContain("很长的原始文件内容不应直接注入草稿正文");
 	});
+
+	it("解析 Antigravity 的 created_at、USER_INPUT、PLANNER_RESPONSE 与 GENERIC 工具引用", () => {
+		const projected = projectIndependentTaskCreationTranscript(
+			"antigravity",
+			[
+				{
+					step_index: 0,
+					source: "USER_EXPLICIT",
+					type: "USER_INPUT",
+					status: "DONE",
+					created_at: "2026-01-01T00:00:05.000Z",
+					content: "<USER_REQUEST>\n实现分出功能\n</USER_REQUEST>",
+				},
+				{
+					step_index: 1,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					created_at: "2026-01-01T00:00:06.000Z",
+					content: "我先检查相关文件。",
+					tool_calls: [{ id: "tc-1", name: "read_file", args: { Path: "/repo/a.ts" } }],
+				},
+				{
+					step_index: 2,
+					source: "MODEL",
+					type: "GENERIC",
+					status: "DONE",
+					created_at: "2026-01-01T00:00:07.000Z",
+					content: "大量原始文件内容",
+				},
+			],
+			"agy-transcript",
+			[1, 2, 3],
+		);
+		expect(projected).toEqual([
+			{
+				role: "user",
+				text: "实现分出功能",
+				reference: "agy-transcript:1",
+				submittedAt: Date.parse("2026-01-01T00:00:05.000Z"),
+				nativeMessageId: "0",
+			},
+			{
+				role: "assistant",
+				text: "我先检查相关文件。",
+				reference: "agy-transcript:2",
+				submittedAt: Date.parse("2026-01-01T00:00:06.000Z"),
+				nativeMessageId: "1",
+			},
+			{
+				role: "tool_reference",
+				text: "工具调用 read_file；原文引用 agy-transcript:2",
+				reference: "agy-transcript:2",
+				submittedAt: Date.parse("2026-01-01T00:00:06.000Z"),
+				nativeMessageId: "1",
+			},
+			{
+				role: "tool_reference",
+				text: "工具结果原文引用 agy-transcript:3",
+				reference: "agy-transcript:3",
+				submittedAt: Date.parse("2026-01-01T00:00:07.000Z"),
+				nativeMessageId: "2",
+			},
+		]);
+	});
 });

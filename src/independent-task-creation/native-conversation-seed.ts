@@ -18,7 +18,6 @@ import {
 } from "../codex-native-session-protocol/codex-native-conversation-history";
 import type { RuntimeTaskAgentSessionInitialization, RuntimeTaskSessionSummary } from "../core/api-contract";
 import { forkAntigravityNativeConversationSession } from "../terminal/antigravity-native-session-fork";
-
 export interface FreezeIndependentTaskConversationSeedOptions {
 	antigravityBinary?: string;
 	antigravityHomeDirectoryPath?: string;
@@ -118,24 +117,31 @@ export async function freezeIndependentTaskConversationSeed(
 				: null) ??
 			getAntigravityUserHomeDirectoryPath();
 		const forkAntigravity = options?.forkAntigravitySession ?? forkAntigravityNativeConversationSession;
-		const forked = await forkAntigravity({
-			binary: options?.antigravityBinary,
-			sourceNativeSessionId: identity.nativeSessionId,
-			cwd: summary.workspacePath,
-			homeDirectoryPath,
-		});
-		if (forked.childNativeSessionId.toLowerCase() === identity.nativeSessionId.toLowerCase()) {
-			throw new Error("原生分支没有取得独立身份。");
+		try {
+			const forked = await forkAntigravity({
+				...(options?.antigravityBinary !== undefined ? { binary: options.antigravityBinary } : {}),
+				sourceNativeSessionId: identity.nativeSessionId,
+				cwd: summary.workspacePath,
+				homeDirectoryPath,
+			});
+			if (forked.childNativeSessionId.toLowerCase() === identity.nativeSessionId.toLowerCase()) {
+				return { seed: null, unavailableReason: "原生分支没有取得独立身份。" };
+			}
+			return {
+				seed: {
+					sourceAgentId: "antigravity",
+					sourceSessionId: forked.childNativeSessionId,
+					sourceSessionReuseMode: "fork_existing_session",
+					sourceSessionWorkingDirectoryPath: summary.workspacePath,
+				},
+				unavailableReason: null,
+			};
+		} catch (error) {
+			return {
+				seed: null,
+				unavailableReason: error instanceof Error ? error.message : String(error),
+			};
 		}
-		return {
-			seed: {
-				sourceAgentId: "antigravity",
-				sourceSessionId: forked.childNativeSessionId,
-				sourceSessionReuseMode: "fork_existing_session",
-				sourceSessionWorkingDirectoryPath: summary.workspacePath,
-			},
-			unavailableReason: null,
-		};
 	}
 	return { seed: null, unavailableReason: "此 Agent 尚未接入可靠的独立任务历史分叉，请选择全新上下文。" };
 }

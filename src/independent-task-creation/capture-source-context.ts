@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
-import { copyFile, readFile, stat } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { alignEpochMsFloorToAntigravitySecondPrecision } from "../agent-session-history/antigravity-native-transcript";
+import {
+	alignEpochMsFloorToAntigravitySecondPrecision,
+	buildAntigravityConversationDatabasePath,
+	deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath,
+	getAntigravityUserHomeDirectoryPath,
+} from "../agent-session-history/antigravity-native-transcript";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import { isExplicitFreshTaskConversationSessionContext } from "../core/task-conversation-session-context-source";
 import {
@@ -29,6 +34,13 @@ function isSameInheritedTranscriptMessage(
 	return parentMessage.text === sourceMessage.text;
 }
 
+const SOURCE_TRANSCRIPT_SNAPSHOT_FILENAME = "source-transcript.jsonl";
+const SOURCE_TRANSCRIPT_ABSENT_MARKER_FILENAME = "source-transcript-absent.json";
+
+function isNodeErrnoCode(error: unknown, code: string): boolean {
+	return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
+}
+
 async function copyStableTranscript(source: string, target: string) {
 	const before = await stat(source);
 	await copyFile(source, target);
@@ -47,16 +59,62 @@ async function copyStableTranscript(source: string, target: string) {
 	}
 }
 
+async function resolveExistingAntigravityConversationDatabasePath(
+	sourceIdentity: NonNullable<RuntimeTaskSessionSummary["agentNativeConversationSessionIdentity"]>,
+): Promise<string | null> {
+	if (sourceIdentity.sourceAgentId !== "antigravity") return null;
+	const homeDirectoryPath = sourceIdentity.transcriptPath
+		? (deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
+				sourceIdentity.transcriptPath,
+				sourceIdentity.nativeSessionId,
+			) ?? getAntigravityUserHomeDirectoryPath())
+		: getAntigravityUserHomeDirectoryPath();
+	const dbPath = buildAntigravityConversationDatabasePath(homeDirectoryPath, sourceIdentity.nativeSessionId);
+	if (!dbPath) return null;
+	try {
+		const metadata = await stat(dbPath);
+		return metadata.isFile() ? dbPath : null;
+	} catch {
+		return null;
+	}
+}
+
 export async function independentTaskSourceTranscriptStillMatchesSnapshot(
 	source: RuntimeTaskSessionSummary,
 	artifactDirectory: string,
 ) {
-	const path = source.agentNativeConversationSessionIdentity?.transcriptPath;
-	if (!path) return false;
+	const identity = source.agentNativeConversationSessionIdentity;
+	const path = identity?.transcriptPath;
+	if (!identity || !path) return false;
+	const absentMarkerPath = join(artifactDirectory, SOURCE_TRANSCRIPT_ABSENT_MARKER_FILENAME);
+	try {
+		const rawMarker = await readFile(absentMarkerPath, "utf8");
+		const marker = JSON.parse(rawMarker) as {
+			sourceAgentId?: unknown;
+			nativeSessionId?: unknown;
+			transcriptPath?: unknown;
+		};
+		if (
+			marker.sourceAgentId !== identity.sourceAgentId ||
+			marker.nativeSessionId !== identity.nativeSessionId ||
+			marker.transcriptPath !== path
+		) {
+			return false;
+		}
+		try {
+			await stat(path);
+			// 原本尚未落盘的转录现在出现了，说明期间有新对话产生。
+			return false;
+		} catch (error) {
+			return isNodeErrnoCode(error, "ENOENT");
+		}
+	} catch (error) {
+		if (!isNodeErrnoCode(error, "ENOENT")) return false;
+	}
 	try {
 		const [live, snapshot] = await Promise.all([
 			readFile(path),
-			readFile(join(artifactDirectory, "source-transcript.jsonl")),
+			readFile(join(artifactDirectory, SOURCE_TRANSCRIPT_SNAPSHOT_FILENAME)),
 		]);
 		return live.equals(snapshot);
 	} catch {
@@ -77,9 +135,38 @@ export async function captureIndependentTaskSourceContext(input: {
 		);
 	if (!sourceIdentity?.transcriptPath)
 		throw new Error("来源会话没有可读的原生转录，无法自动整理。仍可手动填写任务说明。");
-	const sourceSnapshot = join(input.artifactDirectory, "source-transcript.jsonl");
-	await copyStableTranscript(sourceIdentity.transcriptPath, sourceSnapshot);
-	const allSourceMessages = await readIndependentTaskCreationTranscript(sourceSnapshot, sourceIdentity.sourceAgentId);
+	await mkdir(input.artifactDirectory, { recursive: true });
+	const sourceSnapshot = join(input.artifactDirectory, SOURCE_TRANSCRIPT_SNAPSHOT_FILENAME);
+	const absentMarkerPath = join(input.artifactDirectory, SOURCE_TRANSCRIPT_ABSENT_MARKER_FILENAME);
+	let allSourceMessages: Awaited<ReturnType<typeof readIndependentTaskCreationTranscript>> = [];
+	let sourceTranscriptAbsentBeforeFirstTurn = false;
+	try {
+		await copyStableTranscript(sourceIdentity.transcriptPath, sourceSnapshot);
+		await rm(absentMarkerPath, { force: true });
+		allSourceMessages = await readIndependentTaskCreationTranscript(sourceSnapshot, sourceIdentity.sourceAgentId);
+	} catch (error) {
+		if (isNodeErrnoCode(error, "ENOENT") && sourceIdentity.sourceAgentId === "antigravity") {
+			const databasePath = await resolveExistingAntigravityConversationDatabasePath(sourceIdentity);
+			if (databasePath) {
+				await rm(sourceSnapshot, { force: true });
+				await writeFile(
+					absentMarkerPath,
+					JSON.stringify({
+						sourceAgentId: sourceIdentity.sourceAgentId,
+						nativeSessionId: sourceIdentity.nativeSessionId,
+						transcriptPath: sourceIdentity.transcriptPath,
+						databasePath,
+					}),
+					"utf8",
+				);
+				sourceTranscriptAbsentBeforeFirstTurn = true;
+			} else {
+				throw error;
+			}
+		} else {
+			throw error;
+		}
+	}
 	const metadata = input.source.taskConversationSessionMetadata;
 	const createdAt = metadata?.sideSessionCreatedAt ?? input.source.startedAt;
 	if (!metadata?.sideSessionCreatedAt)
@@ -195,6 +282,12 @@ export async function captureIndependentTaskSourceContext(input: {
 	) {
 		warnings.push("Antigravity 转录时间仅精确到整秒，且无法对照来源会话前缀，同秒边界消息归属请核对。");
 	}
-	if (!after.some((message) => message.role === "user")) warnings.push("未找到可证明属于侧会话起点之后的用户正文。");
+	if (!after.some((message) => message.role === "user")) {
+		warnings.push(
+			sourceTranscriptAbsentBeforeFirstTurn && before.length > 0
+				? "来源侧会话尚未发送新消息，已保留分叉前的上游历史。"
+				: "未找到可证明属于侧会话起点之后的用户正文。",
+		);
+	}
 	return { before, after, warnings };
 }

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isKanbanCursorAgentModelId } from "./cursor-agent-models.js";
 
 export const independentTaskWorktreeSourceSchema = z.enum([
 	"local_main_immediately",
@@ -6,6 +7,42 @@ export const independentTaskWorktreeSourceSchema = z.enum([
 	"copy_source_git_working_state_immediately",
 ]);
 export const independentTaskContextInheritanceSchema = z.enum(["fork_source_conversation", "fresh_conversation"]);
+
+const independentTaskCreationAgentIdSchema = z.enum([
+	"claude",
+	"codex",
+	"gemini",
+	"opencode",
+	"droid",
+	"kiro",
+	"cline",
+	"cursor",
+	"kimi",
+	"omp",
+	"antigravity",
+]);
+const independentTaskCreationPermissionModeSchema = z.enum([
+	"ask_for_every_tool_use",
+	"auto_approve_file_edits_only",
+	"bypass_all_permission_prompts",
+]);
+const independentTaskCreationTerminalAgentModelOverrideSettingsSchema = z
+	.object({
+		agentId: z.enum(["claude", "codex", "cursor", "kimi", "omp"]),
+		modelId: z
+			.string()
+			.transform((value) => value.trim())
+			.pipe(z.string().min(1)),
+	})
+	.superRefine((settings, ctx) => {
+		if (settings.agentId === "cursor" && !isKanbanCursorAgentModelId(settings.modelId)) {
+			ctx.addIssue({
+				code: z.ZodIssueCode.custom,
+				path: ["modelId"],
+				message: "Cursor agent model overrides must use auto, a composer model, or a grok model.",
+			});
+		}
+	});
 
 // 来源是可追溯事实，不自动赋予子任务、覆盖或依赖关系。
 export const independentTaskCreationProvenanceSchema = z.object({
@@ -41,6 +78,13 @@ export const independentTaskCreationDraftEditSchema = z.object({
 	worktreeSource: independentTaskWorktreeSourceSchema,
 	modelProviderId: z.string().optional(),
 	generationSource: z.enum(["kanban_model_provider", "source_agent_fork"]).default("kanban_model_provider"),
+	agentId: independentTaskCreationAgentIdSchema.optional(),
+	terminalAgentModelOverrideSettings: independentTaskCreationTerminalAgentModelOverrideSettingsSchema
+		.nullable()
+		.optional(),
+	codexReasoningEffortOverride: z.string().trim().nullable().optional(),
+	startInPlanMode: z.boolean().optional(),
+	taskAgentPermissionMode: independentTaskCreationPermissionModeSchema.optional(),
 	expectedRevision: z.number().int().nonnegative(),
 });
 
@@ -61,6 +105,13 @@ export const independentTaskCreationDraftSchema = z.object({
 	modelProviderId: z.string().optional(),
 	generationSource: z.enum(["kanban_model_provider", "source_agent_fork"]).default("kanban_model_provider"),
 	sourceAgentGenerationUnavailableReason: z.string().nullable().default(null),
+	agentId: independentTaskCreationAgentIdSchema.optional(),
+	terminalAgentModelOverrideSettings: independentTaskCreationTerminalAgentModelOverrideSettingsSchema
+		.nullable()
+		.optional(),
+	codexReasoningEffortOverride: z.string().trim().nullable().optional(),
+	startInPlanMode: z.boolean().optional(),
+	taskAgentPermissionMode: independentTaskCreationPermissionModeSchema.optional(),
 	generatedFromDescription: z.string().nullable(),
 	contextCapturedAt: z.number().nullable(),
 	contextWarnings: z.array(z.string()),

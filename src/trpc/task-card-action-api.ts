@@ -389,6 +389,7 @@ function clearUnspawnedBacklogStartLaunchEvidence(operation: BacklogTaskStartRea
 	operation.agentProcessLaunchMayHaveBegunAtEpochMs = null;
 	operation.agentProcessLaunchConfirmedAtEpochMs = undefined;
 	operation.launchingSessionSnapshot = null;
+	operation.launchedWithoutInitialPrompt = undefined;
 	operation.initialPromptSha256 = null;
 	operation.handedInitialPromptSha256 = null;
 }
@@ -1831,8 +1832,13 @@ export function createTaskCardActionApi(
 									: "start_failed";
 						if (acceptedInitialPrompt) readinessOperation.startRequested = false;
 						readinessOperation.review.summary = acceptedInitialPrompt
-							? "已核对原启动和 Initial Prompt 接受事实。"
-							: (outcome.agentSessionStartFailureMessage ?? "等待核验原会话是否已接受 Initial Prompt。");
+							? readinessOperation.launchedWithoutInitialPrompt
+								? "已核对原会话启动事实（无 Initial Prompt）。"
+								: "已核对原启动和 Initial Prompt 接受事实。"
+							: (outcome.agentSessionStartFailureMessage ??
+								(readinessOperation.launchedWithoutInitialPrompt
+									? "等待核验原会话启动事实。"
+									: "等待核验原会话是否已接受 Initial Prompt。"));
 						await writeBacklogTaskStartReadinessOperation(readinessOperation);
 						await publishStartOperationReview(foundAfterMovement.taskCard, readinessOperation);
 					}
@@ -1944,10 +1950,15 @@ export function createTaskCardActionApi(
 								}
 								readinessOperation.review.phase = "launching";
 								readinessOperation.launchingSessionSnapshot = launchingSummary;
-								readinessOperation.initialPromptSha256 = submittedPromptSha256(
-									buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? "",
-								);
-								const handedStartupPromptText = launchContext?.startupPromptTextAsHandedToAgent?.trim();
+								const rawInitialPromptText = (
+									buildTaskSessionStartRequestFromBoardCard(foundAfterMovement.taskCard).prompt ?? ""
+								).trim();
+								const handedStartupPromptText = launchContext?.startupPromptTextAsHandedToAgent?.trim() ?? "";
+								readinessOperation.launchedWithoutInitialPrompt =
+									!rawInitialPromptText && !handedStartupPromptText;
+								readinessOperation.initialPromptSha256 = rawInitialPromptText
+									? submittedPromptSha256(rawInitialPromptText)
+									: null;
 								readinessOperation.handedInitialPromptSha256 = handedStartupPromptText
 									? submittedPromptSha256(handedStartupPromptText)
 									: null;

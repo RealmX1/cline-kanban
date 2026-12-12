@@ -7,12 +7,18 @@ import { runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract"
 import { freezeIndependentTaskConversationSeed } from "../../../src/independent-task-creation/native-conversation-seed";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
-const mocked = vi.hoisted(() => ({ request: vi.fn() }));
+const mocked = vi.hoisted(() => ({
+	request: vi.fn(),
+	forkAntigravity: vi.fn(),
+}));
 vi.mock("../../../src/codex-native-session-protocol/codex-app-server-request-connection", () => ({
 	withCodexAppServerRequestConnection: async (
 		_input: unknown,
 		operation: (port: { request: typeof mocked.request }) => Promise<unknown>,
 	) => operation({ request: mocked.request }),
+}));
+vi.mock("../../../src/terminal/antigravity-native-session-fork", () => ({
+	forkAntigravityNativeConversationSession: (...args: unknown[]) => mocked.forkAntigravity(...args),
 }));
 afterEach(() => vi.unstubAllEnvs());
 
@@ -139,6 +145,9 @@ describe("固定独立任务的原生历史", () => {
 	});
 
 	it("Antigravity 经短期 ACP session/fork 冻结不可变种子，不发起模型回合，也不改写来源数据库", async () => {
+		const { forkAntigravityNativeConversationSession: actualForkAntigravity } = await vi.importActual<
+			typeof import("../../../src/terminal/antigravity-native-session-fork")
+		>("../../../src/terminal/antigravity-native-session-fork");
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "agy-source" });
 		const home = fixture.isolatedHomeDirectoryPath;
@@ -217,7 +226,10 @@ rl.on("close", () => process.exit(0));
 			},
 		});
 
-		const result = await freezeIndependentTaskConversationSeed(summary, { antigravityBinary: fakeAgyPath });
+		const result = await freezeIndependentTaskConversationSeed(summary, {
+			antigravityBinary: fakeAgyPath,
+			forkAntigravitySession: actualForkAntigravity,
+		});
 		expect(result.unavailableReason).toBeNull();
 		expect(result.seed).toEqual({
 			sourceAgentId: "antigravity",
@@ -233,5 +245,58 @@ rl.on("close", () => process.exit(0));
 		}>;
 		expect(methods.map((entry) => entry.method)).toEqual(["initialize", "session/fork", "session/close"]);
 		expect(methods[1]?.params).toMatchObject({ sessionId: sourceSessionId, cwd: repo.repositoryPath });
+	});
+
+	it("Antigravity 经原生 ACP session/fork 冻结不可变种子，失败时透传原因", async () => {
+		const sourceNativeId = "11111111-1111-4111-8111-111111111111";
+		const forkedSeedId = "22222222-2222-4222-8222-222222222222";
+		const fakeHome = "/tmp/isolated-agy-home";
+		const transcriptPath = `${fakeHome}/.gemini/antigravity-cli/brain/${sourceNativeId}/.system_generated/logs/transcript_full.jsonl`;
+		mocked.forkAntigravity.mockResolvedValueOnce({
+			childNativeSessionId: forkedSeedId,
+			childTranscriptPath: `${fakeHome}/.gemini/antigravity-cli/brain/${forkedSeedId}/.system_generated/logs/transcript_full.jsonl`,
+		});
+		const summary = runtimeTaskSessionSummarySchema.parse({
+			taskId: "peer-agy",
+			state: "idle",
+			agentId: "antigravity",
+			workspacePath: "/source-agy",
+			pid: null,
+			startedAt: 1,
+			updatedAt: 1,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: sourceNativeId,
+				transcriptPath,
+				observedAt: 1,
+			},
+		});
+		const frozen = await freezeIndependentTaskConversationSeed(summary);
+		expect(frozen).toEqual({
+			seed: {
+				sourceAgentId: "antigravity",
+				sourceSessionId: forkedSeedId,
+				sourceSessionReuseMode: "fork_existing_session",
+				sourceSessionWorkingDirectoryPath: "/source-agy",
+			},
+			unavailableReason: null,
+		});
+		expect(mocked.forkAntigravity).toHaveBeenCalledWith({
+			sourceNativeSessionId: sourceNativeId,
+			cwd: "/source-agy",
+			homeDirectoryPath: fakeHome,
+		});
+
+		mocked.forkAntigravity.mockRejectedValueOnce(new Error("agy acp session/fork 失败"));
+		const failed = await freezeIndependentTaskConversationSeed(summary);
+		expect(failed).toEqual({
+			seed: null,
+			unavailableReason: "agy acp session/fork 失败",
+		});
 	});
 });

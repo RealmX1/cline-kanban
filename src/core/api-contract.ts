@@ -685,7 +685,7 @@ export const runtimeBoardCardSchema = z
 				...(clineSettings !== undefined ? { clineSettings } : {}),
 				...(taskCommentEntries !== undefined ? { taskCommentEntries } : {}),
 				...(taskAgentSessionInitialization !== undefined ? { taskAgentSessionInitialization } : {}),
-				title: resolveTaskTitle(card.title, card.prompt),
+				title: resolveTaskTitle(card.title, card.prompt || card.taskDescription?.trim() || ""),
 			};
 		},
 	);

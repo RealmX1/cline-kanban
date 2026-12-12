@@ -2,7 +2,10 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
-import { captureIndependentTaskSourceContext } from "../../../src/independent-task-creation/capture-source-context";
+import {
+	captureIndependentTaskSourceContext,
+	independentTaskSourceTranscriptStillMatchesSnapshot,
+} from "../../../src/independent-task-creation/capture-source-context";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 function createSourceContextFixture() {
@@ -423,5 +426,221 @@ describe("独立任务上下文的固定来源身份", () => {
 		expect(context.before.map((message) => message.text)).toEqual(["更早主消息", "同毫秒继承主消息"]);
 		expect(context.after.map((message) => message.text)).toEqual(["侧会话新消息"]);
 		expect(context.warnings).toEqual([]);
+	});
+
+	it("0 轮复刻的 Antigravity 侧会话无 transcript_full.jsonl 但有 .db 时，捕获父会话前段且快照校验正确", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const artifactDirectory = join(fixture.fixtureRootDirectoryPath, "captured-agy-context");
+		mkdirSync(artifactDirectory, { recursive: true });
+		const agyRoot = join(fixture.isolatedHomeDirectoryPath, ".gemini", "antigravity-cli");
+		const parentNativeId = "11111111-1111-4111-8111-111111111111";
+		const sideNativeId = "22222222-2222-4222-8222-222222222222";
+		const parentTranscriptPath = join(
+			agyRoot,
+			"brain",
+			parentNativeId,
+			".system_generated",
+			"logs",
+			"transcript_full.jsonl",
+		);
+		const sideTranscriptPath = join(
+			agyRoot,
+			"brain",
+			sideNativeId,
+			".system_generated",
+			"logs",
+			"transcript_full.jsonl",
+		);
+		const sideDbPath = join(agyRoot, "conversations", `${sideNativeId}.db`);
+		mkdirSync(join(agyRoot, "brain", parentNativeId, ".system_generated", "logs"), { recursive: true });
+		mkdirSync(join(agyRoot, "conversations"), { recursive: true });
+		writeFileSync(sideDbPath, "sqlite-placeholder");
+		writeFileSync(
+			parentTranscriptPath,
+			`${[
+				{
+					step_index: 0,
+					source: "USER_EXPLICIT",
+					type: "USER_INPUT",
+					status: "DONE",
+					created_at: "2026-01-01T00:00:05.000Z",
+					content: "<USER_REQUEST>\n主会话任务需求\n</USER_REQUEST>",
+				},
+				{
+					step_index: 1,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					created_at: "2026-01-01T00:00:06.000Z",
+					content: "主会话分析结论",
+				},
+			]
+				.map((record) => JSON.stringify(record))
+				.join("\n")}\n`,
+		);
+		const sideCreatedAt = Date.parse("2026-01-01T00:00:10.500Z");
+		const parentSummary = runtimeTaskSessionSummarySchema.parse({
+			taskId: "main-agy",
+			turnOwner: "user",
+			liveness: "live",
+			userTurnKind: "review",
+			agentId: "antigravity",
+			workspacePath: fixture.fixtureRootDirectoryPath,
+			pid: null,
+			startedAt: Date.parse("2026-01-01T00:00:01.000Z"),
+			updatedAt: sideCreatedAt,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: parentNativeId,
+				transcriptPath: parentTranscriptPath,
+				observedAt: sideCreatedAt,
+			},
+		});
+		const sideSummary = {
+			...parentSummary,
+			taskId: "peer-agy",
+			startedAt: sideCreatedAt,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity" as const,
+				nativeSessionId: sideNativeId,
+				transcriptPath: sideTranscriptPath,
+				observedAt: sideCreatedAt,
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "main-agy",
+				sideSessionCreatedAt: sideCreatedAt,
+				sideSessionOriginMainNativeSessionId: parentNativeId,
+				sideSessionOriginMainAgentId: "antigravity" as const,
+				sideSessionOriginMainTranscriptPath: parentTranscriptPath,
+				taskConversationSessionRole: "task_collaborator" as const,
+				taskConversationSessionContextSource: "forked_from_main_current_turn" as const,
+				parentTaskConversationSessionId: "main-agy",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		};
+
+		const context = await captureIndependentTaskSourceContext({
+			source: sideSummary,
+			parent: parentSummary,
+			artifactDirectory,
+		});
+		expect(context.before.map((message) => [message.role, message.text])).toEqual([
+			["user", "主会话任务需求"],
+			["assistant", "主会话分析结论"],
+		]);
+		expect(context.after).toEqual([]);
+		expect(context.warnings).toEqual(["来源侧会话尚未发送新消息，已保留分叉前的上游历史。"]);
+		expect(await independentTaskSourceTranscriptStillMatchesSnapshot(sideSummary, artifactDirectory)).toBe(true);
+
+		// 期间若产生了新对话转录，快照一致校验必须立刻返回 false。
+		mkdirSync(join(agyRoot, "brain", sideNativeId, ".system_generated", "logs"), { recursive: true });
+		writeFileSync(sideTranscriptPath, '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT"}\n');
+		expect(await independentTaskSourceTranscriptStillMatchesSnapshot(sideSummary, artifactDirectory)).toBe(false);
+	});
+
+	it("Antigravity 分叉同一秒的上游消息只归属 before 不重复进入 after，同秒新增侧会话输入仍保留在 after", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+		const artifactDirectory = join(fixture.fixtureRootDirectoryPath, "captured-agy-boundary-second");
+		mkdirSync(artifactDirectory, { recursive: true });
+		const agyRoot = join(fixture.isolatedHomeDirectoryPath, ".gemini", "antigravity-cli");
+		const parentNativeId = "33333333-3333-4333-8333-333333333333";
+		const sideNativeId = "44444444-4444-4444-8444-444444444444";
+		const parentTranscriptPath = join(
+			agyRoot,
+			"brain",
+			parentNativeId,
+			".system_generated",
+			"logs",
+			"transcript_full.jsonl",
+		);
+		const sideTranscriptPath = join(
+			agyRoot,
+			"brain",
+			sideNativeId,
+			".system_generated",
+			"logs",
+			"transcript_full.jsonl",
+		);
+		mkdirSync(join(agyRoot, "brain", parentNativeId, ".system_generated", "logs"), { recursive: true });
+		mkdirSync(join(agyRoot, "brain", sideNativeId, ".system_generated", "logs"), { recursive: true });
+		const sameSecondParentRecord = {
+			step_index: 0,
+			source: "USER_EXPLICIT",
+			type: "USER_INPUT",
+			status: "DONE",
+			created_at: "2026-01-01T00:00:10.000Z",
+			content: "<USER_REQUEST>\n同秒上游指令\n</USER_REQUEST>",
+		};
+		const sameSecondSideRecord = {
+			step_index: 1,
+			source: "USER_EXPLICIT",
+			type: "USER_INPUT",
+			status: "DONE",
+			created_at: "2026-01-01T00:00:10.000Z",
+			content: "<USER_REQUEST>\n同秒侧会话新输入\n</USER_REQUEST>",
+		};
+		writeFileSync(parentTranscriptPath, `${JSON.stringify(sameSecondParentRecord)}\n`);
+		writeFileSync(
+			sideTranscriptPath,
+			`${[sameSecondParentRecord, sameSecondSideRecord].map((record) => JSON.stringify(record)).join("\n")}\n`,
+		);
+		const sideCreatedAt = Date.parse("2026-01-01T00:00:10.500Z");
+		const parentSummary = runtimeTaskSessionSummarySchema.parse({
+			taskId: "main-agy-boundary",
+			turnOwner: "user",
+			liveness: "live",
+			userTurnKind: "review",
+			agentId: "antigravity",
+			workspacePath: fixture.fixtureRootDirectoryPath,
+			pid: null,
+			startedAt: Date.parse("2026-01-01T00:00:01.000Z"),
+			updatedAt: sideCreatedAt,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity",
+				nativeSessionId: parentNativeId,
+				transcriptPath: parentTranscriptPath,
+				observedAt: sideCreatedAt,
+			},
+		});
+		const sideSummary = {
+			...parentSummary,
+			taskId: "peer-agy-boundary",
+			startedAt: sideCreatedAt,
+			agentNativeConversationSessionIdentity: {
+				sourceAgentId: "antigravity" as const,
+				nativeSessionId: sideNativeId,
+				transcriptPath: sideTranscriptPath,
+				observedAt: sideCreatedAt,
+			},
+			taskConversationSessionMetadata: {
+				workspaceTaskId: "main-agy-boundary",
+				sideSessionCreatedAt: sideCreatedAt,
+				sideSessionOriginMainNativeSessionId: parentNativeId,
+				sideSessionOriginMainAgentId: "antigravity" as const,
+				sideSessionOriginMainTranscriptPath: parentTranscriptPath,
+				taskConversationSessionRole: "task_collaborator" as const,
+				taskConversationSessionContextSource: "forked_from_main_current_turn" as const,
+				parentTaskConversationSessionId: "main-agy-boundary",
+				mainSessionOriginTurnNumber: null,
+				mainSessionOriginUserMessagePreview: null,
+				latestUserMessagePreview: null,
+			},
+		};
+
+		const context = await captureIndependentTaskSourceContext({
+			source: sideSummary,
+			parent: parentSummary,
+			artifactDirectory,
+		});
+		expect(context.before.map((message) => message.text)).toEqual(["同秒上游指令"]);
+		expect(context.after.map((message) => message.text)).toEqual(["同秒侧会话新输入"]);
 	});
 });
