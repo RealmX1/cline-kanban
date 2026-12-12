@@ -239,6 +239,7 @@ import {
 } from "./agent-output-substance";
 import {
 	type AgentAdapterLaunchInput,
+	type AntigravityAutoCompactOverridePolicy,
 	BRACKETED_PASTE_TRAILING_SUBMIT_CARRIAGE_RETURN,
 	type PreparedAgentLaunch,
 	prepareAgentLaunch,
@@ -1527,6 +1528,7 @@ export interface TerminalSessionManagerOptions {
 		connectionEnabled: boolean;
 		capacityEnabled: boolean;
 	}>;
+	readAntigravityAutoCompactOverridePolicy?: () => Promise<AntigravityAutoCompactOverridePolicy>;
 
 	enableManagedTaskPromptDeliveryRecording?: boolean;
 	deliverCodexNativePromptWithoutChangingComposer?: typeof deliverCodexNativePromptWithoutChangingComposer;
@@ -6704,6 +6706,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		arrival: TaskSessionStartRequestArrival,
 		pendingUserDecisionKindBeforeProcessRestart?: RuntimeTaskSessionUserTurnKind | null,
 		isTaskSessionStartStillRequested?: () => boolean,
+		preflightAntigravityAutoCompactOverridePolicy?: AntigravityAutoCompactOverridePolicy,
 	): Promise<RuntimeTaskSessionSummary> {
 		const { taskSessionStartRequestId, taskSessionStartRequestStartedAtIso } = arrival;
 		this.admitTaskProcessLaunch(
@@ -6805,6 +6808,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 
 		const stoppedPriorActiveProcess = Boolean(entry.active);
+		// Antigravity 的自动压缩阈值策略属于只读全局配置，须在停掉旧 PTY 之前完成读取：
+		// 若全局 config.json 损坏，重启应原样失败而不误杀仍在运行的旧会话。
+		const antigravityAutoCompactOverridePolicy =
+			request.agentId === "antigravity"
+				? (preflightAntigravityAutoCompactOverridePolicy ??
+					(await this.terminalSessionManagerOptions.readAntigravityAutoCompactOverridePolicy?.()))
+				: undefined;
+		if (isTaskSessionStartCancelled()) return cloneSummary(entry.summary);
+
 		if (entry.active) {
 			stopWorkspaceTrustTimers(entry.active);
 			clearStartupReadinessTimer(entry.active);
@@ -6945,6 +6957,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				priorAgentConversationResumption: request.priorAgentConversationResumption,
 				taskConversationMode: request.taskConversationMode,
 				env: request.env,
+				antigravityAutoCompactOverridePolicy,
 				codexConversationStorageHomeDirectoryPath:
 					request.agentId === "codex" ? request.env?.CODEX_HOME : undefined,
 				workspaceId: request.workspaceId,
@@ -12194,6 +12207,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 				!forceStopHarnessBackgroundSessionHoldingResumeTargetConfirmedByUser &&
 				(request.additionalAgentStartupArgumentsForThisRestart?.length ?? 0) === 0,
 		);
+		let preflightAntigravityAutoCompactOverridePolicy: AntigravityAutoCompactOverridePolicy | undefined;
 		// 已确认没有旧进程可拆时，完整预检统一由共享启动入口执行一次。
 		if (entryBeforeDestructiveRestart && !canRunOnlySharedResumePreflight) {
 			const recoveryWasCancelled = () => isPendingNativeIdentityRecoveryStillCurrent?.() === false;
@@ -12241,6 +12255,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 					resumeAddressing,
 				);
 			}
+			if (request.agentId === "antigravity") {
+				preflightAntigravityAutoCompactOverridePolicy =
+					await this.terminalSessionManagerOptions.readAntigravityAutoCompactOverridePolicy?.();
+				if (recoveryWasCancelled()) return cloneSummary(entryBeforeDestructiveRestart.summary);
+			}
 		}
 		const summaryBeforeProcessStop = this.entries.get(request.taskId)?.summary;
 		const pendingUserDecisionKindBeforeProcessRestart = summaryBeforeProcessStop
@@ -12255,6 +12274,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			arrival,
 			pendingUserDecisionKindBeforeProcessRestart,
 			isTaskSessionRefreshStillRequested,
+			preflightAntigravityAutoCompactOverridePolicy,
 		);
 		// startTaskSession disposes the old terminal state mirror and creates a fresh one,
 		// so the banner must be written AFTER the new mirror exists. Otherwise late-attach
