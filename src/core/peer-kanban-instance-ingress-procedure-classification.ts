@@ -13,8 +13,8 @@ import {
 //   这样来访实例上的本地客户端（浏览器、CLI）无法绕过本机的持久认领作业直接调所属实例的认领写接口。
 //
 // 永远不进这张表的类别（实例级管理，继续走既有管理渠道）：全局配置写入、部署、runtime 重启/停止、项目登记与删除、
-// 永久删卡、runCommand / shell 终端 / openFile、hook ingest、grant 与对端管理、整板 saveState、
-// git 同步 / 切分支 / 丢弃改动、把任务转移到别的项目。
+// 整列永久删卡（单卡按 ID + 代次核对的永久删除经 operate 档开放）、runCommand / shell 终端 / openFile、hook ingest、
+// grant 与对端管理、整板 saveState、git 同步 / 切分支 / 丢弃改动、把任务转移到别的项目。
 //
 // act_as_user（视同本人）在 agent 自己的交互里替所属用户出手：直接键入任务终端、答复 agent 的提问与工具权限请求。
 // agent 看不到这些操作的来源，分不出是不是用户本人（所属实例仍把它们记进来访记录）。给免确认 agent 发消息
@@ -119,6 +119,8 @@ export const PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_CLASSIFICATIONS: Readonly<
 	"taskCardAction.moveTaskCardIntoDoneStoppingSessionsAndDeletingWorktree": operate(),
 	"taskCardAction.restoreTaskCardFromDoneIntoReviewResumingAgentSession": operate(),
 	"taskCardAction.resumeTaskCardMainAgentSessionWithoutResendingPrompt": operate(),
+	// 单卡永久删除：所属实例路由层对来访请求强制限定「按任务 ID 选中 + 必带创建代次核对」，拒绝整列清空。
+	"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup": operate(),
 
 	// ── 任务操作：会话生命周期、回合控制、答复 agent 的待答问题 ─────────────────────────
 	"runtime.startTaskSession": operate(),

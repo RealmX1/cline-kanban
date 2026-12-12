@@ -151,6 +151,10 @@ function toProjectSummaries(
 			catalog.owningInstanceAdvertisedAccess?.acceptsNewTasksFromPeerInstances ?? null,
 		releasesTasksToPeerInstances: catalog.owningInstanceAdvertisedAccess?.releasesTasksToPeerInstances ?? null,
 		peerProtocolVersionCompatible: catalog.owningInstanceAdvertisedAccess?.peerProtocolVersionCompatible ?? null,
+		defaultAgentId: catalog.owningInstanceAdvertisedAccess?.defaultAgentId ?? null,
+		...(catalog.owningInstanceAdvertisedAccess?.installedAgentIds !== undefined
+			? { installedAgentIds: catalog.owningInstanceAdvertisedAccess.installedAgentIds }
+			: {}),
 		reachabilityFailureReasonCode:
 			catalog.reachability.status === "reachable" ? null : (catalog.reachability.failureReasonCode ?? null),
 		activeIngressEndpointId: matchedEndpoint?.id ?? activeEndpointId,

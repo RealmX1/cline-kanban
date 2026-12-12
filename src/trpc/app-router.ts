@@ -1744,7 +1744,15 @@ function extractPeerTaskClaimSubjectsFromRawInput(rawInput: unknown): { taskIds:
 	const taskIds = new Set<string>();
 	const claimIds = new Set<string>();
 	if (typeof rawInput !== "object" || rawInput === null) return { taskIds: [], claimIds: [] };
-	const record = rawInput as { claimId?: unknown; claimIds?: unknown; items?: unknown };
+	const record = rawInput as {
+		claimId?: unknown;
+		claimIds?: unknown;
+		items?: unknown;
+		permanentlyDeletedTaskCardSelection?: {
+			permanentlyDeletedTaskCardSelectionKind?: unknown;
+			selectedTaskIds?: unknown;
+		};
+	};
 	if (typeof record.claimId === "string") claimIds.add(record.claimId);
 	if (Array.isArray(record.claimIds))
 		for (const claimId of record.claimIds) if (typeof claimId === "string") claimIds.add(claimId);
@@ -1755,6 +1763,15 @@ function extractPeerTaskClaimSubjectsFromRawInput(rawInput: unknown): { taskIds:
 			if (typeof candidate.claimId === "string") claimIds.add(candidate.claimId);
 			if (typeof candidate.sourceTask?.taskId === "string") taskIds.add(candidate.sourceTask.taskId);
 		}
+	if (
+		record.permanentlyDeletedTaskCardSelection?.permanentlyDeletedTaskCardSelectionKind ===
+			"task_cards_selected_by_task_id" &&
+		Array.isArray(record.permanentlyDeletedTaskCardSelection.selectedTaskIds)
+	) {
+		for (const selectedTaskId of record.permanentlyDeletedTaskCardSelection.selectedTaskIds) {
+			if (typeof selectedTaskId === "string") taskIds.add(selectedTaskId);
+		}
+	}
 	return { taskIds: [...taskIds].slice(0, 200), claimIds: [...claimIds].slice(0, 200) };
 }
 
@@ -1807,8 +1824,11 @@ const peerKanbanInstanceIngressGuardedBaseProcedure = t.procedure.use(
 			resultData: unknown = null,
 		) => {
 			if (type !== "mutation" || path === PEER_KANBAN_INSTANCE_INGRESS_HANDSHAKE_PROCEDURE_PATH) return;
-			const taskId = readTaskIdField(rawInput) ?? readTaskIdField(resultData);
 			const { taskIds, claimIds } = extractPeerTaskClaimSubjectsFromRawInput(rawInput);
+			const taskId =
+				readTaskIdField(rawInput) ??
+				readTaskIdField(resultData) ??
+				(taskIds.length === 1 ? (taskIds[0] ?? null) : null);
 			recordPeerKanbanInstanceIngressAccess({
 				...(taskIds.length ? { taskIds } : {}),
 				...(claimIds.length ? { claimIds } : {}),
@@ -3449,6 +3469,33 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 			),
 		)
 		.mutation(async ({ ctx, input }) => {
+			if (ctx.peerKanbanInstanceAccessorPrincipal) {
+				if (
+					input.permanentlyDeletedTaskCardSelection.permanentlyDeletedTaskCardSelectionKind !==
+					"task_cards_selected_by_task_id"
+				) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例不支持清空整列；请按具体任务 ID 删除单张卡，或在所属设备上执行整列清空。",
+					});
+				}
+				if (input.permanentlyDeletedTaskCardSelection.selectedTaskIds.length !== 1) {
+					throw new TRPCError({
+						code: "FORBIDDEN",
+						message: "跨实例每次仅允许永久删除单张任务卡，不支持批量或整列删除。",
+					});
+				}
+				const expectedById = input.expectedTaskIncarnationCreatedAtEpochMsByTaskId ?? {};
+				const missingIncarnationTaskIds = input.permanentlyDeletedTaskCardSelection.selectedTaskIds.filter(
+					(taskId) => typeof expectedById[taskId] !== "number" || !Number.isFinite(expectedById[taskId]),
+				);
+				if (missingIncarnationTaskIds.length > 0) {
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: `跨实例永久删除必须为每张卡提供创建代次核对（缺少：${missingIncarnationTaskIds.join("、")}）。`,
+					});
+				}
+			}
 			return await ctx.taskCardActionApi.permanentlyDeleteTaskCardsWithFullResourceCleanup(
 				ctx.workspaceScope,
 				input,

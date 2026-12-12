@@ -296,6 +296,26 @@ export async function readAgentSessionPtyHostPersistentPreferenceWithoutWritingC
 		?.agentSessionPtyHostEnablementPreference;
 }
 
+// 只读解析全局默认 Agent（不触发首次落盘创建 config.json），供跨实例握手与状态流对外通告。
+// 当命令探测失败（传入 detectedCommands === null）且 config.json 未显式指定可启动的 selectedAgentId 时，
+// 返回 null（未知），不回退二次扫描 PATH 或硬编码默认 Agent。
+export async function readEffectiveGlobalSelectedAgentIdWithoutWritingConfig(
+	detectedCommands?: readonly string[] | null,
+): Promise<RuntimeAgentId | null> {
+	const globalConfig = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	const parsed = runtimeAgentIdSchema.safeParse(globalConfig?.selectedAgentId);
+	if (parsed.success && isRuntimeAgentLaunchSupported(parsed.data)) {
+		return parsed.data;
+	}
+	if (detectedCommands === null) {
+		return null;
+	}
+	return (
+		(detectedCommands ? pickBestInstalledAgentIdFromDetected(detectedCommands) : pickBestInstalledAgentId()) ??
+		DEFAULT_AGENT_ID
+	);
+}
+
 function resolveAgentSessionUserTurnIdleProcessRetentionDurationMinutes(value: unknown): number {
 	return runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.parse(
 		value === undefined ? DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES : value,
