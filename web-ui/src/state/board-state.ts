@@ -310,26 +310,10 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 		clineReasoningEffort?: unknown;
 	};
 	const prompt = typeof card.prompt === "string" ? card.prompt.trim() : "";
-	if (!prompt) {
-		return null;
-	}
 	const baseRef = typeof card.baseRef === "string" ? card.baseRef.trim() : "";
 	if (!baseRef) {
 		return null;
 	}
-	const title = (typeof card.title === "string" ? card.title.trim() : "") || prompt;
-	if (!title) {
-		return null;
-	}
-	const clineSettings = normalizeTaskClineSettings({
-		rawSettings: card.clineSettings,
-		legacyProviderId: card.clineProviderId,
-		legacyModelId: card.clineModelId,
-		legacyReasoningEffort: card.clineReasoningEffort,
-	});
-	const terminalAgentModelOverrideSettings = normalizeTaskTerminalAgentModelOverrideSettings(
-		card.terminalAgentModelOverrideSettings,
-	);
 	const parentSessionId = typeof card.parentSessionId === "string" ? card.parentSessionId.trim() : "";
 	const parsedTaskAgentSessionInitialization = runtimeTaskAgentSessionInitializationSchema.safeParse(
 		card.taskAgentSessionInitialization,
@@ -346,6 +330,39 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 		: parsedLegacyTaskAgentSessionInitialization?.success
 			? parsedLegacyTaskAgentSessionInitialization.data
 			: undefined;
+	const parsedIndependentTaskCreationProvenance = independentTaskCreationProvenanceSchema.safeParse(
+		card.independentTaskCreationProvenance,
+	);
+	const independentTaskCreationProvenance = parsedIndependentTaskCreationProvenance.success
+		? parsedIndependentTaskCreationProvenance.data
+		: undefined;
+	const parsedAgentId = runtimeAgentIdSchema.safeParse(card.agentId);
+	const normalizedCardAgentId = parsedAgentId.success ? parsedAgentId.data : undefined;
+	if (
+		!prompt &&
+		!runtimeTaskState.doesTaskCardAllowEmptyPrompt({
+			agentId: normalizedCardAgentId,
+			taskAgentSessionInitialization,
+			parentSessionId,
+			independentTaskCreationProvenance,
+		})
+	) {
+		return null;
+	}
+	const taskDescription = typeof card.taskDescription === "string" ? card.taskDescription.trim() : "";
+	const title = (typeof card.title === "string" ? card.title.trim() : "") || prompt || taskDescription;
+	if (!title) {
+		return null;
+	}
+	const clineSettings = normalizeTaskClineSettings({
+		rawSettings: card.clineSettings,
+		legacyProviderId: card.clineProviderId,
+		legacyModelId: card.clineModelId,
+		legacyReasoningEffort: card.clineReasoningEffort,
+	});
+	const terminalAgentModelOverrideSettings = normalizeTaskTerminalAgentModelOverrideSettings(
+		card.terminalAgentModelOverrideSettings,
+	);
 
 	const prepFilePath = typeof card.prepFilePath === "string" ? card.prepFilePath.trim() : "";
 	const worktreeMode =
@@ -447,13 +464,7 @@ function normalizeCard(rawCard: unknown, now: number): BoardCard | null {
 			? { taskNameVersion: card.taskNameVersion }
 			: {}),
 		prompt,
-		...(independentTaskCreationProvenanceSchema.safeParse(card.independentTaskCreationProvenance).success
-			? {
-					independentTaskCreationProvenance: independentTaskCreationProvenanceSchema.parse(
-						card.independentTaskCreationProvenance,
-					),
-				}
-			: {}),
+		...(independentTaskCreationProvenance ? { independentTaskCreationProvenance } : {}),
 		startInPlanMode: typeof card.startInPlanMode === "boolean" ? card.startInPlanMode : false,
 		...(taskAgentPermissionMode !== undefined ? { taskAgentPermissionMode } : {}),
 		...(typeof card.codexReasoningEffortOverride === "string" && card.codexReasoningEffortOverride.trim()
@@ -579,7 +590,7 @@ export function addTaskToColumn(
 	runtimeAllocatedTaskId: string,
 ): BoardData {
 	const prompt = draft.prompt.trim();
-	if (!prompt) {
+	if (!prompt && !runtimeTaskState.doesTaskCardAllowEmptyPrompt(draft)) {
 		return board;
 	}
 	return addTaskToColumnWithResult(board, columnId, draft, runtimeAllocatedTaskId).board;
@@ -598,7 +609,7 @@ export function addTaskToColumnWithResult(
 	runtimeAllocatedTaskId: string,
 ): { board: BoardData; task: BoardCard } {
 	const prompt = draft.prompt.trim();
-	if (!prompt) {
+	if (!prompt && !runtimeTaskState.doesTaskCardAllowEmptyPrompt(draft)) {
 		throw new Error("Task prompt is required.");
 	}
 	const trimmedRuntimeAllocatedTaskId = runtimeAllocatedTaskId.trim();
@@ -688,9 +699,6 @@ export function moveTaskToColumn(
 
 export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): { board: BoardData; updated: boolean } {
 	const prompt = draft.prompt.trim();
-	if (!prompt) {
-		return { board, updated: false };
-	}
 	const title = typeof draft.title === "string" ? draft.title.trim() : "";
 	const baseRef = draft.baseRef.trim();
 	if (!baseRef) {
@@ -709,6 +717,21 @@ export function updateTask(board: BoardData, taskId: string, draft: TaskDraft): 
 		let columnUpdated = false;
 		const cards = column.cards.map((card) => {
 			if (card.id !== taskId) {
+				return card;
+			}
+			const nextTaskAgentSessionInitialization = shouldUpdateTaskAgentSessionInitialization
+				? draft.taskAgentSessionInitialization
+				: card.taskAgentSessionInitialization;
+			const nextParentSessionId = shouldUpdateTaskAgentSessionInitialization ? undefined : card.parentSessionId;
+			if (
+				!prompt &&
+				!runtimeTaskState.doesTaskCardAllowEmptyPrompt({
+					agentId: draft.agentId,
+					taskAgentSessionInitialization: nextTaskAgentSessionInitialization,
+					parentSessionId: nextParentSessionId,
+					independentTaskCreationProvenance: card.independentTaskCreationProvenance,
+				})
+			) {
 				return card;
 			}
 			columnUpdated = true;

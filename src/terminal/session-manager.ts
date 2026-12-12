@@ -349,6 +349,7 @@ import {
 	hasKimiWorkspaceTrustAwaitingConfirmation,
 	isKimiWorkspaceTrustNavigationOrConfirmationInput,
 } from "./kimi-readiness";
+import { NonRetryableAgentSessionLaunchPreparationError } from "./non-retryable-agent-session-launch-preparation-error";
 import {
 	getDefaultOutputReactionEngine,
 	type OutputReactionActions,
@@ -939,7 +940,11 @@ export interface StartTaskSessionRequest {
 	revalidateExistingMainSessionHandoverTargetBeforeLaunch?: () => Promise<void>;
 	beforeAgentProcessLaunch?: (
 		launchingSummary: RuntimeTaskSessionSummary,
-		launchContext?: { startupPromptTextAsHandedToAgent?: string },
+		launchContext?: {
+			startupPromptTextAsHandedToAgent?: string;
+			// true 表示位于 Antigravity 原生 ACP session/fork 写盘前的资格复核，尚未进入 PTY spawn 提交边界。
+			beforeNativeForkPreparation?: boolean;
+		},
 	) => Promise<void>;
 	terminalAgentModelOverrideSettings?: AgentAdapterLaunchInput["terminalAgentModelOverrideSettings"];
 }
@@ -6873,7 +6878,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 				assignedNativeSessionId: string;
 			} | null;
 		} = { current: null };
-		const invokeBeforeAgentProcessLaunch = async (handedStartupPromptText: string) => {
+		let antigravityForkSideEffectInvokedPreLaunchGate = false;
+		const invokeBeforeAgentProcessLaunch = async (
+			handedStartupPromptText: string,
+			options?: { beforeNativeForkPreparation?: boolean },
+		) => {
 			if (!request.beforeAgentProcessLaunch) return;
 			try {
 				await request.beforeAgentProcessLaunch(
@@ -6883,7 +6892,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 						runtimeSessionIncarnationId,
 						workspacePath: request.cwd,
 					},
-					{ startupPromptTextAsHandedToAgent: handedStartupPromptText },
+					{
+						startupPromptTextAsHandedToAgent: handedStartupPromptText,
+						...(options?.beforeNativeForkPreparation ? { beforeNativeForkPreparation: true } : {}),
+					},
 				);
 			} catch (error) {
 				if (error instanceof PreLaunchGateRejectedError) {
@@ -6952,7 +6964,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 						await request.revalidateTaskConversationSessionMainContextForkSource?.();
 						throwIfTaskSessionStartWasCancelled();
 					}
-					await invokeBeforeAgentProcessLaunch(handedStartupPromptText);
+					await invokeBeforeAgentProcessLaunch(handedStartupPromptText, {
+						beforeNativeForkPreparation: true,
+					});
+					antigravityForkSideEffectInvokedPreLaunchGate = true;
 				},
 				antigravityCarryForwardUndispatchedSeededStartupPrompt:
 					request.antigravityCarryForwardUndispatchedSeededStartupPrompt,
@@ -7016,6 +7031,15 @@ export class TerminalSessionManager implements TerminalSessionService {
 				terminalStateMirror,
 				prepareFailureMessage,
 			);
+			// 若在 Antigravity 原生 session/fork 前置回调已放行后、准备阶段在真正 spawn PTY 之前失败，
+			// 则明确告知调用方进程未启动，避免上游把未 spawn 的启动尝试卡在 waiting_for_evidence。
+			if (
+				antigravityForkSideEffectInvokedPreLaunchGate &&
+				!(error instanceof PtyAgentProcessConfirmedNotSpawnedError) &&
+				!(error instanceof NonRetryableAgentSessionLaunchPreparationError)
+			) {
+				throw new PtyAgentProcessConfirmedNotSpawnedError(prepareFailureMessage, { cause: error });
+			}
 			throw error;
 		}
 

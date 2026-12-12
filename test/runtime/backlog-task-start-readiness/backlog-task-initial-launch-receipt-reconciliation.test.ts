@@ -766,4 +766,63 @@ describe("observeBacklogTaskInitialLaunchReceipt 多 Harness 补证与哈希对�
 		).toBeGreaterThan(0);
 		expect(await observeBacklogTaskInitialLaunchReceipt(fr5Op, fr5Live)).toBe(true);
 	});
+
+	it("无 Initial Prompt 的会话初始化启动在进程启动确认后直接收敛，不永久停在 waiting_for_evidence", async () => {
+		createIsolatedHome();
+		const op = createOperation({
+			taskId: "empty-init",
+			agentProcessLaunchConfirmedAtEpochMs: undefined,
+			launchingSessionSnapshot: createBaseSummary({
+				taskId: "empty-init",
+				runtimeSessionIncarnationId: "gen-empty",
+				startedAt: null,
+				pid: null,
+			}),
+			initialPromptSha256: null,
+			handedInitialPromptSha256: null,
+			launchedWithoutInitialPrompt: true,
+		});
+		// 未确认启动且无同代 startedAt 时，不误判已启动
+		expect(await observeBacklogTaskInitialLaunchReceipt(op, null)).toBe(false);
+		// 进程启动确认时间戳到达 launchBoundary 后直接收敛
+		op.agentProcessLaunchConfirmedAtEpochMs = DEFAULT_LAUNCH_MS + 100;
+		expect(await observeBacklogTaskInitialLaunchReceipt(op, null)).toBe(true);
+		// 重启恢复场景下，即使没有 agentProcessLaunchConfirmedAtEpochMs，凭同代 startedAt 摘要同样收敛
+		op.agentProcessLaunchConfirmedAtEpochMs = undefined;
+		expect(
+			await observeBacklogTaskInitialLaunchReceipt(
+				op,
+				createBaseSummary({
+					taskId: "empty-init",
+					runtimeSessionIncarnationId: "gen-empty",
+					startedAt: DEFAULT_LAUNCH_MS + 50,
+					pid: 4321,
+				}),
+			),
+		).toBe(true);
+
+		// 空 raw prompt 但存在 handedStartupPromptText（例如附图）时，凭 handedInitialPromptSha256 收敛
+		const handedText = "Attached reference images:\n- /tmp/a.png";
+		const handedSha = submittedPromptSha256(handedText);
+		const handedOnlyOp = createOperation({
+			taskId: "empty-with-image",
+			initialPromptSha256: null,
+			handedInitialPromptSha256: handedSha,
+			launchedWithoutInitialPrompt: false,
+			launchingSessionSnapshot: createBaseSummary({
+				taskId: "empty-with-image",
+				runtimeSessionIncarnationId: "gen-1",
+				agentConversationPromptSubmissionAcceptance: {
+					status: "accepted",
+					attemptedAtMs: DEFAULT_LAUNCH_MS + 10,
+					confirmedAtMs: DEFAULT_LAUNCH_MS + 20,
+					eventId: "ev-img",
+					nativeSessionId: "native-1",
+					runtimeSessionIncarnationId: "gen-1",
+					submittedPromptSha256: handedSha,
+				},
+			}),
+		});
+		expect(await observeBacklogTaskInitialLaunchReceipt(handedOnlyOp, null)).toBe(true);
+	});
 });

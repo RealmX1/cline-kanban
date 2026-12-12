@@ -995,12 +995,6 @@ function resolveTaskAgentSessionInitialization(
 		) {
 			throw new Error("Cursor Agent does not support forking existing sessions.");
 		}
-		if (
-			explicitInitialization.sourceAgentId === "antigravity" &&
-			explicitInitialization.sourceSessionReuseMode === "fork_existing_session"
-		) {
-			throw new Error("Google Antigravity does not support forking existing sessions.");
-		}
 		return explicitInitialization;
 	}
 	const legacyParentSessionId = normalizeParentSessionId(input.parentSessionId);
@@ -1908,6 +1902,11 @@ const antigravityAdapter: AgentSessionAdapter = {
 		if (initialization && !isAntigravityConversationId(initialization.sourceSessionId)) {
 			throw new Error("Antigravity session initialization requires a valid conversation ID.");
 		}
+		const effectiveForkSourceNativeSessionId =
+			forkSourceNativeSessionId ??
+			(initialization?.sourceSessionReuseMode === "fork_existing_session"
+				? initialization.sourceSessionId
+				: undefined);
 		const mergedArguments = validateAndMergeAntigravityStartupArguments({
 			defaultArguments: input.args,
 			additionalArguments,
@@ -1998,10 +1997,10 @@ const antigravityAdapter: AgentSessionAdapter = {
 			};
 		}
 		const prompt = prependTaskSessionGuidanceToPrompt(input).trim();
-		if (forkSourceNativeSessionId) {
+		if (effectiveForkSourceNativeSessionId) {
 			const forked = await forkAntigravityNativeConversationSession({
 				binary: input.binary,
-				sourceNativeSessionId: forkSourceNativeSessionId,
+				sourceNativeSessionId: effectiveForkSourceNativeSessionId,
 				cwd: input.cwd,
 				homeDirectoryPath: homeDirectory,
 				env: input.env,
