@@ -45,9 +45,9 @@ const valueAfter = (flag) => { const index = args.indexOf(flag); return index >=
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 if (name === "codex") {
 	const threadId = args[1] === "resume" ? args.at(-2) : "codex-thread-1";
-	const requestedModel = valueAfter("-m") ?? "gpt-6.2-sol";
+	const requestedModel = valueAfter("-m") ?? "gpt-6.3-astra";
 	const effortConfig = args.find((entry, index) => index > 0 && args[index - 1] === "-c" && entry.startsWith("model_reasoning_effort="));
-	const requestedEffort = effortConfig?.match(/model_reasoning_effort="([^"]+)"/)?.[1] ?? "xhigh";
+	const requestedEffort = effortConfig?.match(/model_reasoning_effort="([^"]+)"/)?.[1] ?? "ultra";
 	out({ type: "thread.started", thread_id: threadId });
 	const now = new Date();
 	const pad = (value) => String(value).padStart(2, "0");
@@ -288,12 +288,8 @@ describe("简化 RVF 审核席位启动器", () => {
 		}
 
 		const [codexCall] = harness.readCalls("codex");
-		expect(codexCall?.args.slice(0, 11)).toEqual([
+		expect(codexCall?.args.slice(0, 7)).toEqual([
 			"exec",
-			"-m",
-			"gpt-6.2-sol",
-			"-c",
-			'model_reasoning_effort="xhigh"',
 			"-c",
 			"project_doc_max_bytes=65536",
 			"--json",
@@ -301,6 +297,7 @@ describe("简化 RVF 审核席位启动器", () => {
 			join(harness.roundDirectoryPath, "seats", "codex", "invocation-1.last-message.md"),
 			"-s",
 		]);
+		expect(codexCall?.args).not.toContain("-m");
 		expect(codexCall?.args).toContain("workspace-write");
 		expect(codexCall?.args.at(-1)).toContain("运行环境说明");
 		expect(codexCall?.args.at(-1)).toContain("npm --prefix web-ui run e2e");
@@ -340,7 +337,7 @@ describe("简化 RVF 审核席位启动器", () => {
 		expect(codexMeta).toMatchObject({
 			status: "delivered",
 			nativeSessionId: "codex-thread-1",
-			observedModels: ["gpt-6.2-sol (xhigh)"],
+			observedModels: ["gpt-6.3-astra (ultra)"],
 			worktreeChangedDuringRun: false,
 		});
 		expect(codexMeta.removedEnvironmentKeys).toEqual(
@@ -658,7 +655,7 @@ describe("简化 RVF 审核席位启动器", () => {
 			expect.arrayContaining([
 				expect.objectContaining({
 					seat: "codex",
-					defaultModel: "gpt-6.2-sol",
+					defaultModel: null,
 					backupModel: "gpt-6.2-astra",
 					backupEffort: "high",
 					availability: "available",
