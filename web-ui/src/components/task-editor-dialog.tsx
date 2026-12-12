@@ -1,6 +1,7 @@
 import * as RadixCheckbox from "@radix-ui/react-checkbox";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as RadixSwitch from "@radix-ui/react-switch";
+import { isRuntimeAgentLaunchSupported } from "@runtime-agent-catalog";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type { WebUiUserDecisionClientCharacteristics } from "@runtime-work-unit-relation-assertion-write-api-contract";
 import {
@@ -688,6 +689,25 @@ export function TaskEditorDialogForm({
 		targetWorkspaceId,
 		editorSessionWorkspaceId,
 	);
+	// 所选建卡目标在另一台设备上时，用所属设备在握手/状态流里通告的默认 Agent 与已安装列表，
+	// 绝不把本机默认 Agent 折叠成「对端默认」，也不拿本机安装状态误灰远端选项。
+	const owningPeerInstanceAgentSettings =
+		targetIsProjectOfAnotherKanbanInstance && targetWorkspaceId
+			? (liveTaskCreationTargetAvailability?.get(targetWorkspaceId)?.owningPeerKanbanInstanceAgentSettings ?? null)
+			: null;
+	const rawPeerDefaultAgentId = owningPeerInstanceAgentSettings?.defaultAgentId ?? null;
+	const normalizedPeerDefaultAgentId =
+		rawPeerDefaultAgentId && isRuntimeAgentLaunchSupported(rawPeerDefaultAgentId) ? rawPeerDefaultAgentId : null;
+	const effectiveDefaultAgentIdForStartupSettings = targetIsProjectOfAnotherKanbanInstance
+		? normalizedPeerDefaultAgentId
+		: defaultAgentId;
+	const effectiveAgentsForStartupSettings = targetIsProjectOfAnotherKanbanInstance ? undefined : agents;
+	const peerInstanceDefaultAgentOwnerDisplayName = targetIsProjectOfAnotherKanbanInstance
+		? (owningPeerInstanceAgentSettings?.owningDisplayName ?? "所属设备")
+		: null;
+	const peerInstanceInstalledAgentIds = targetIsProjectOfAnotherKanbanInstance
+		? (owningPeerInstanceAgentSettings?.installedAgentIds ?? null)
+		: null;
 	// 所选建卡目标在另一台设备上、而那台设备此刻不能受理（读不到、只读、关着「接收新任务」）：只拦这个目标，
 	// 原因显示在目标字段下与提交按钮旁，改选别的项目即解除。编辑已有卡不走这条判断。
 	const selectedTaskCreationTargetUnavailableReason =
@@ -929,6 +949,7 @@ export function TaskEditorDialogForm({
 			backlogTaskStartReadinessConditionsTextOverride: backlogTaskStartReadinessConditionsText,
 			targetWorkspaceIdOverride: qualifiedWorkspaceId,
 			baseRefOverride: branchRef,
+			peerOwningInstanceDefaultAgentId: normalizedPeerDefaultAgentId,
 			onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation: (preparedFields) => {
 				fields = preparedFields;
 			},
@@ -2229,7 +2250,7 @@ export function TaskEditorDialogForm({
 						<CreationWorkbenchContextControl
 							nativeSessionInitialization={{
 								agentId,
-								defaultAgentId,
+								defaultAgentId: effectiveDefaultAgentIdForStartupSettings,
 								workspaceId: targetWorkspaceId,
 								value: taskAgentSessionInitialization,
 								onChange: onTaskAgentSessionInitializationChange,
@@ -2633,8 +2654,10 @@ export function TaskEditorDialogForm({
 											allowAgentSelection={Boolean(onAgentIdChange)}
 											terminalAgentModelOverrideSettings={terminalAgentModelOverrideSettings}
 											onTerminalAgentModelOverrideSettingsChange={onTerminalAgentModelOverrideSettingsChange}
-											agents={agents}
-											defaultAgentId={defaultAgentId}
+											agents={effectiveAgentsForStartupSettings}
+											defaultAgentId={effectiveDefaultAgentIdForStartupSettings}
+											peerInstanceDefaultAgentOwnerDisplayName={peerInstanceDefaultAgentOwnerDisplayName}
+											peerInstanceInstalledAgentIds={peerInstanceInstalledAgentIds}
 											startInPlanMode={startInPlanMode}
 											onStartInPlanModeChange={onStartInPlanModeChange}
 											startInPlanModeDisabled={startInPlanModeDisabled}

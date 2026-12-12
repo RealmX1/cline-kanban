@@ -284,6 +284,7 @@ export function useCrossProjectTaskSwitcherSectionRowRenderingSharedAcrossScroll
 	);
 	const localOtherProjectTaskCardActionHandlers =
 		useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher({
+			projects: host.projects,
 			onRequestPinTaskCardInOtherProjectToTaskPinboard: requestPinTaskCardInOtherProjectFromExpandedTaskCard,
 			onUnpinTaskCardInOtherProjectFromTaskPinboard: unpinTaskCardInOtherProjectFromTaskPinboard,
 			onRequestEditBacklogTaskCardInOtherProject: requestEditBacklogTaskCardInOtherProjectFromExpandedTaskCard,

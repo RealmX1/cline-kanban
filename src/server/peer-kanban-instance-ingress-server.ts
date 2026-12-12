@@ -8,6 +8,7 @@ import {
 	isPeerKanbanInstanceIngressListenerTlsEnabled,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
 	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
+	type PeerKanbanInstanceAccessLocalSettings,
 	type PeerKanbanInstanceAccessorPrincipal,
 	type PeerKanbanInstanceAccessPermissionLevel,
 	type PeerKanbanInstanceActiveIncomingConnectionCounts,
@@ -18,6 +19,7 @@ import { PEER_KANBAN_INSTANCE_INGRESS_PROCEDURE_PATHS_SERVED_REGARDLESS_OF_PROTO
 import type { PeerKanbanInstanceOwningAdvertisedAccess } from "../core/peer-kanban-instance-project-catalog-contract";
 import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../core/peer-kanban-instance-state-stream-contract";
 import { PEER_TASK_RELEASE_BINARY_MATERIAL_STREAM_PATH_PREFIX } from "../core/peer-task-claim-protocol-contract";
+import type { RuntimeAgentId } from "../core/runtime-agent-id-schema";
 import {
 	isWorkspaceHomeUserShellTerminalSessionTaskId,
 	parseTaskCardIdFromTaskCardDetailUserShellTerminalSessionTaskId,
@@ -26,6 +28,7 @@ import {
 	authenticatePeerKanbanInstanceAccessGrantByAccessToken,
 	findIssuedPeerKanbanInstanceAccessGrantById,
 } from "../peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
+import { readLocalKanbanInstanceAdvertisedAgentSettings } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import { recordPeerKanbanInstanceIngressAccess } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-access-log";
 import {
 	recordActivePeerKanbanInstanceIngressListener,
@@ -102,6 +105,21 @@ function normalizeTlsSettingsKey(listener: PeerKanbanInstanceIngressListenerSett
 	if (!listener?.tls || listener.tls.mode === "none") return "none";
 	if (listener.tls.mode === "self_signed") return "self_signed";
 	return `custom_files:${listener.tls.certFilePath}:${listener.tls.keyFilePath}`;
+}
+
+function buildLocalPeerAccessPolicySignature(
+	localSettings: Pick<
+		PeerKanbanInstanceAccessLocalSettings,
+		"acceptsNewTasksFromPeerInstances" | "releasesTasksToPeerInstances"
+	>,
+	advertisedAgents: { defaultAgentId: RuntimeAgentId | null; installedAgentIds: RuntimeAgentId[] | undefined },
+): string {
+	return JSON.stringify([
+		localSettings.acceptsNewTasksFromPeerInstances,
+		localSettings.releasesTasksToPeerInstances,
+		advertisedAgents.defaultAgentId,
+		advertisedAgents.installedAgentIds ?? null,
+	]);
 }
 
 function isSameListener(
@@ -601,8 +619,11 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		stopLiveConnectionGrantRecheckWhenIdle();
 		if (liveStateStreamSocketsByGrantId.size > 0 && deps.onPeerAccessSettingsChanged) {
 			try {
-				const localSettings = await readPeerKanbanInstanceAccessLocalSettings();
-				const nextSignature = `${localSettings.acceptsNewTasksFromPeerInstances}:${localSettings.releasesTasksToPeerInstances}`;
+				const [localSettings, advertisedAgents] = await Promise.all([
+					readPeerKanbanInstanceAccessLocalSettings(),
+					readLocalKanbanInstanceAdvertisedAgentSettings(),
+				]);
+				const nextSignature = buildLocalPeerAccessPolicySignature(localSettings, advertisedAgents);
 				if (
 					lastObservedLocalPeerAccessPolicySignature !== null &&
 					lastObservedLocalPeerAccessPolicySignature !== nextSignature
@@ -654,9 +675,10 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 		grantId: string,
 	): Promise<PeerKanbanInstanceOwningAdvertisedAccess | null> => {
 		try {
-			const [grant, localSettings] = await Promise.all([
+			const [grant, localSettings, advertisedAgents] = await Promise.all([
 				findIssuedPeerKanbanInstanceAccessGrantById(grantId),
 				readPeerKanbanInstanceAccessLocalSettings(),
+				readLocalKanbanInstanceAdvertisedAgentSettings(),
 			]);
 			if (!grant || grant.revokedAtEpochMs !== null) return null;
 			return {
@@ -664,6 +686,10 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 				acceptsNewTasksFromPeerInstances: localSettings.acceptsNewTasksFromPeerInstances,
 				releasesTasksToPeerInstances: localSettings.releasesTasksToPeerInstances,
 				peerProtocolVersionCompatible: true,
+				defaultAgentId: advertisedAgents.defaultAgentId,
+				...(advertisedAgents.installedAgentIds !== undefined
+					? { installedAgentIds: advertisedAgents.installedAgentIds }
+					: {}),
 			};
 		} catch {
 			return null;
@@ -754,7 +780,10 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 			try {
 				const localSettings = await readPeerKanbanInstanceAccessLocalSettings();
 				wanted = localSettings.ingressListener;
-				nextPolicySignature = `${localSettings.acceptsNewTasksFromPeerInstances}:${localSettings.releasesTasksToPeerInstances}`;
+				if (wanted !== null || liveStateStreamSocketsByGrantId.size > 0) {
+					const advertisedAgents = await readLocalKanbanInstanceAdvertisedAgentSettings();
+					nextPolicySignature = buildLocalPeerAccessPolicySignature(localSettings, advertisedAgents);
+				}
 			} catch (error) {
 				// 设置文件读不出来或内容不合法：按「不开入口」处理并告警。入口是可选能力，不能让它拖垮本机看板的启动。
 				settingsReadErrorMessage = error instanceof Error ? error.message : String(error);

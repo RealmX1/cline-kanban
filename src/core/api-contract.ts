@@ -222,23 +222,9 @@ const runtimeTrimmedNonEmptyStringSchema = z
 	.transform((value) => value.trim())
 	.pipe(z.string().min(1));
 
-export const runtimeAgentIdSchema = z.enum([
-	"claude",
-	"codex",
-	"gemini",
-	"opencode",
-	"droid",
-	"kiro",
-	"cline",
-	"cursor",
-	"kimi",
-	// oh-my-pi（CLI 名 omp）。它不是 PTY 终端 agent：Kanban 通过 ACP（Agent Client Protocol,
-	// JSON-RPC over stdio）与 `omp acp` 通话，会话状态由结构化 SessionUpdate 驱动而非刮 TUI。
-	// 见 src/acp-client-session/。
-	"omp",
-	"antigravity",
-]);
-export type RuntimeAgentId = z.infer<typeof runtimeAgentIdSchema>;
+import { type RuntimeAgentId, runtimeAgentIdSchema } from "./runtime-agent-id-schema";
+
+export { type RuntimeAgentId, runtimeAgentIdSchema };
 // 哪些 terminal agent 有「模型选择器」这条通道：Kanban 能探测出它的模型目录、并在启动时把选中的
 // model id 传给 CLI。
 export const runtimeTerminalAgentModelSelectionAgentIdSchema = z.enum(["claude", "codex", "cursor", "kimi", "omp"]);
@@ -2790,6 +2776,9 @@ export const runtimeProjectSummarySchema = z.object({
 			// 是否允许本实例把它的任务认领过来（跨实例认领），与档位独立。
 			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
+			// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时为 null/undefined）。
+			defaultAgentId: runtimeAgentIdSchema.nullable().optional(),
+			installedAgentIds: z.array(runtimeAgentIdSchema).optional(),
 			// 细粒度不可达归因（如区分本机转发隧道端口未监听 vs 远端所属实例不可达 vs TLS 证书不匹配），供界面与 83e8f 展示。
 			reachabilityFailureReasonCode: peerKanbanInstanceReachabilityFailureReasonCodeSchema.nullable().optional(),
 			// 当前活跃端点、多端点数量、传输安全模式与状态流通道类型，供 83e8f 与断连横幅展示及切换。

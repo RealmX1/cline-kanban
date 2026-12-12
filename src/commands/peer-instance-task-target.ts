@@ -40,6 +40,7 @@ export const TASK_SUBCOMMANDS_SUPPORTING_PEER_INSTANCE_TARGET: ReadonlySet<strin
 	"resume",
 	"shelve",
 	"unshelve",
+	"delete",
 ]);
 
 // 会改变目标卡的子命令；只有它们接受 --expect-task-incarnation。
@@ -50,6 +51,7 @@ const TASK_SUBCOMMANDS_WRITING_TO_ONE_PEER_INSTANCE_TASK: ReadonlySet<string> = 
 	"resume",
 	"shelve",
 	"unshelve",
+	"delete",
 ]);
 
 export function resolvePairedPeerKanbanInstanceSummaryByNameOrId(

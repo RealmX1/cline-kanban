@@ -204,6 +204,7 @@ export function useBoardInteractions({
 		board,
 		sessions,
 		selectedTaskId,
+		currentProjectId,
 		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 		postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck,
 		refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection,
@@ -212,6 +213,7 @@ export function useBoardInteractions({
 		board,
 		sessions,
 		selectedTaskId,
+		currentProjectId,
 		captureSameSectionNeighborFocusNavigationAfterValidationMove,
 		postDeployVerificationActiveDeploymentGroupForDoneEntryGatePrecheck,
 		refreshPostDeployVerificationReadModelAfterDoneEntryGateRejection,
@@ -1336,9 +1338,16 @@ export function useBoardInteractions({
 	);
 
 	// 永久删除成功后清掉本地会话摘要（服务端已删 sessions 条目；不等下一次快照，免得详情面板还挂着旧会话）。
+	// 仅在仍处于被删任务所属项目时清理，避免延迟回执到达前已切到另一项目而误清同号任务的会话摘要。
 	const removeTaskSessionSummariesOfPermanentlyDeletedTaskCards = useCallback(
-		(taskIds: readonly string[]) => {
+		(targetWorkspaceId: string, taskIds: readonly string[]) => {
+			if (latestBoardInteractionStateRef.current.currentProjectId !== targetWorkspaceId) {
+				return;
+			}
 			setSessions((currentSessions) => {
+				if (latestBoardInteractionStateRef.current.currentProjectId !== targetWorkspaceId) {
+					return currentSessions;
+				}
 				if (!taskIds.some((taskId) => currentSessions[taskId])) {
 					return currentSessions;
 				}
@@ -1380,10 +1389,14 @@ export function useBoardInteractions({
 			setSelectedTaskId(null);
 			clearTaskWorkspaceInfo(task.id);
 		}
+		const targetWorkspaceId = currentProjectId;
 		// 走 taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup：服务端按固定顺序删卡、清编辑草稿、清排队
 		// prompt、停会话、删 worktree、最后删 checkpoint ref。浏览器叠「已删除」overlay，成功后清掉本地会话摘要。
 		void permanentlyDeleteTaskCardsWithFullResourceCleanupThroughRuntime({
-			workspaceId: currentProjectId,
+			workspaceId: targetWorkspaceId,
+			expectedTaskIncarnationCreatedAtEpochMsByTaskId: {
+				[task.id]: task.createdAt,
+			},
 			permanentlyDeletedTaskCardSelection: {
 				permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
 				selectedTaskIds: [task.id],
@@ -1396,7 +1409,16 @@ export function useBoardInteractions({
 				return;
 			}
 			if (result.taskCardActionCommandExecutionOutcome === "command_completed_by_runtime") {
-				removeTaskSessionSummariesOfPermanentlyDeletedTaskCards([task.id]);
+				removeTaskSessionSummariesOfPermanentlyDeletedTaskCards(targetWorkspaceId, [task.id]);
+				for (const deleted of result.response.permanentlyDeletedTaskCards) {
+					const worktreeError = deleted.taskWorktreeDeletionResult.taskWorktreeDeletionErrorMessage;
+					if (worktreeError) {
+						showAppToast({
+							intent: "warning",
+							message: `任务已从看板删除，但工作树清理失败：${worktreeError}`,
+						});
+					}
+				}
 			}
 		});
 	}, [
