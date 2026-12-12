@@ -43,13 +43,23 @@ function xmlEscape(raw: string): string {
  * 构建 macOS launchd LaunchAgent plist XML：
  * - ProgramArguments 含 --import tsx 与主仓库脚本路径；
  * - WorkingDirectory 固定到主仓库根；
- * - PATH 强制将已验证 Node 22 bin 排在 /opt/homebrew/bin 之前（既防回落系统 Node 24 又保留 tmux 等 Homebrew 工具）；
+ * - PATH 强制将已验证 Node 22 bin 排在 ~/.local/bin 与 /opt/homebrew/bin 之前（既防回落系统 Node 24 又保留 ~/.local/bin 中的 tmux/CLI 与 Homebrew 工具）；
  * - WatchPaths 覆盖 logs/refs/heads/<baseRef>、refs/heads 与 packed-refs；
  * - StartInterval=600 作为周期对账兜底。
  */
 export function renderMainlineTrainLaunchdPlistXml(config: MainlineTrainLaunchdPlistConfig): string {
 	const nodeBinDir = dirname(resolve(config.nodeExecutablePath));
-	const pathEntries = [nodeBinDir, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+	const userLocalBinDir = join(resolve(config.userHome), ".local", "bin");
+	const pathEntries = [
+		nodeBinDir,
+		userLocalBinDir,
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+		"/usr/sbin",
+		"/sbin",
+	];
 	const effectivePath = [...new Set(pathEntries)].join(":");
 	const triggerScriptPath = join(
 		resolve(config.mainRepositoryRoot),

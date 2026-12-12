@@ -635,7 +635,7 @@ describe("mainline-test-train-debounced-trigger", () => {
 		expect(xml).toContain("<string>tsx</string>");
 		expect(xml).toContain("<key>WorkingDirectory</key>");
 		expect(xml).toContain(
-			"<string>/Users/realmx/.local/share/pi-node/node-v22.23.4-darwin-arm64/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
+			"<string>/Users/realmx/.local/share/pi-node/node-v22.23.4-darwin-arm64/bin:/Users/realmx/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
 		);
 		expect(xml).toContain("/Users/realmx/Documents/GitHub/cline-kanban/.git/packed-refs");
 		expect(xml).toContain("<key>StartInterval</key>\n\t<integer>600</integer>");
@@ -1248,6 +1248,9 @@ describe("mainline-test-train-debounced-trigger", () => {
 			nice: 10,
 		});
 
+		expect(xml).toContain(
+			"<string>/Users/realmx/.local/share/pi-node/node-v22.23.4-darwin-arm64/bin:/Users/realmx/.local/bin:/opt/homebrew/bin:",
+		);
 		expect(
 			doesLaunchdPlistMatchTarget(xml, {
 				expectedMainRepositoryRoot: "/Users/realmx/Documents/GitHub/cline-kanban",
