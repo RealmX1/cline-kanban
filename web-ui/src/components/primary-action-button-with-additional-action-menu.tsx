@@ -2,6 +2,7 @@ import * as RadixPopover from "@radix-ui/react-popover";
 import { ChevronDown } from "lucide-react";
 import { type ReactNode, useEffect, useId, useRef } from "react";
 import { Button, type ButtonSize, type ButtonVariant } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useTaskCardPortalWheelScrollForwarding } from "@/hooks/use-task-card-portal-wheel-scroll-forwarding";
 
@@ -10,24 +11,32 @@ export function PrimaryActionButtonWithAdditionalActionMenu({
 	onOpenChange,
 	icon,
 	primaryLabel,
+	primaryTooltipContent,
 	primaryAccessibleLabel,
+	primaryAriaKeyShortcuts,
 	onPrimaryAction,
 	additionalAction,
 	disabled = false,
 	variant = "ghost",
 	size = "xs",
+	buttonClassName,
+	enforceCoarsePointerMinimumTouchTarget = true,
 	touchAdditionalActionTrigger = "separate_menu_button",
 }: {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	icon: ReactNode;
 	primaryLabel: string;
+	primaryTooltipContent?: ReactNode;
 	primaryAccessibleLabel: string;
+	primaryAriaKeyShortcuts?: string;
 	onPrimaryAction: () => void;
 	additionalAction: { label: string; icon?: ReactNode; onSelect: () => void };
 	disabled?: boolean;
 	variant?: ButtonVariant;
 	size?: ButtonSize;
+	buttonClassName?: string;
+	enforceCoarsePointerMinimumTouchTarget?: boolean;
 	touchAdditionalActionTrigger?: "separate_menu_button" | "long_press_primary_button";
 }) {
 	const triggerRef = useRef<HTMLButtonElement>(null);
@@ -84,7 +93,7 @@ export function PrimaryActionButtonWithAdditionalActionMenu({
 	};
 	return (
 		<RadixPopover.Root open={open && !disabled} onOpenChange={onOpenChange} modal={false}>
-			<Tooltip content={primaryLabel} side="top">
+			<Tooltip content={primaryTooltipContent ?? primaryLabel} side="top">
 				<span className="inline-flex" tabIndex={disabled ? 0 : undefined}>
 					<RadixPopover.Anchor asChild>
 						<Button
@@ -93,8 +102,13 @@ export function PrimaryActionButtonWithAdditionalActionMenu({
 							variant={variant}
 							size={size}
 							disabled={disabled}
-							className="[@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11"
+							className={cn(
+								enforceCoarsePointerMinimumTouchTarget &&
+									"[@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11",
+								buttonClassName,
+							)}
 							aria-label={primaryAccessibleLabel}
+							aria-keyshortcuts={primaryAriaKeyShortcuts}
 							aria-haspopup="menu"
 							aria-expanded={open && !disabled}
 							aria-controls={open && !disabled ? menuId : undefined}

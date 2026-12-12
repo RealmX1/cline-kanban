@@ -64,6 +64,12 @@ import {
 	type TaskAgentSessionStartRequestInFlightPhase,
 	useTaskAgentSessionStartRequestInFlightPhase,
 } from "@/stores/task-agent-session-start-request-in-flight-store";
+import {
+	AGENT_TERMINAL_RESTART_ARIA_KEYSHORTCUTS,
+	formatAgentTerminalRestartHotkeyLabel,
+	isAgentTerminalRestartKeyboardEvent,
+	shouldIgnoreAgentTerminalRestartHotkey,
+} from "@/terminal/agent-terminal-restart-hotkey-descriptor";
 import type { TerminalSearchResultState } from "@/terminal/persistent-terminal-manager";
 import { wasCurrentRuntimeSessionIncarnationEndedByKanbanInactivityReclamation } from "@/terminal/stale-agent-terminal-session-automatic-resume-eligibility";
 import type { StaleAgentTerminalSessionAutomaticResumePhase } from "@/terminal/stale-agent-terminal-session-automatic-resume-scheduler";
@@ -153,6 +159,8 @@ export interface AgentTerminalPanelProps {
 	isVisible?: boolean;
 	// 手机页签只隐藏面板；滚轮交互单独禁用，避免触发终端卸载、尺寸清除与用户打开信号。
 	isMouseWheelScrollInteractionEnabled?: boolean;
+	// 允许宿主在终端不可见或被全屏前景层/Git 历史/Task Lookup 遮挡时禁用重启快捷键。
+	isRestartHotkeyEnabled?: boolean;
 	onConnectionReady?: (taskId: string) => void;
 	agentCommand?: string | null;
 	onSendAgentCommand?: () => void;
@@ -441,168 +449,107 @@ function AgentTerminalEmptySessionRecoveryNotice({
 	);
 }
 
-// 工具条上那两个长得很像、语义却天差地别的按钮，成对抽出来共用。
-//
-// 抽出来的**唯一目的**是杜绝漏改：这两个按钮在本文件里要渲染两遍（完整工具栏 / 紧凑头部），历史上就是
-// 同一段 JSX 抄了两份，改一处忘另一处，于是「打开会话工具栏时看到的还是旧行为」。两处的差别只有
-// iconSize 与 variant，行为必须逐字一致，所以差别做成参数、行为只写一遍。
+// 工具条上那两个长得很像、语义却天差地别的按钮，拆成独立组件供三套头部按布局组合。
 //
 // 两个动作的分工：
 // - Resync：只把画面从服务端 mirror 重画一遍，**不碰 agent 进程**。TUI 冻住绝大多数时候坏的是 viewer 这条
 //   通路，不是 agent，所以它排在前面，是「屏幕不动了」的第一顺位解法。
 // - Restart：杀掉 agent 进程再从磁盘 transcript 续跑。它会丢掉当前这一轮（还没落盘），所以在活跃回合里
-//   先弹确认。
-function TerminalViewResyncAndAgentSessionRestartButtons({
-	agentId,
-	workspaceId,
-	taskId,
-	runtimeSessionIncarnationId,
-	captureAgentSessionRestartForFloatingForm,
-	supportsAdditionalStartupArgumentsForRestart,
-	showAgentSessionRestartButton,
-	canRestartAgentSession,
-	isRestartingAgentSession,
+//   先弹确认。Focus View 里它移出「…」更多菜单直接暴露在工具栏上，并共享同一快捷键与确认弹窗生命周期。
+function TerminalViewResyncButton({
 	isResyncingTerminalView,
-	isAgentSessionInActiveTurn,
 	onResyncTerminalView,
-	onRestartAgentSession,
 	iconSize,
 	variant,
 }: {
-	agentId?: string | null;
-	workspaceId: string | null;
-	taskId: string;
-	runtimeSessionIncarnationId?: string | null;
-	captureAgentSessionRestartForFloatingForm?: () => (arguments_: string[]) => Promise<void>;
-	supportsAdditionalStartupArgumentsForRestart: boolean;
-	showAgentSessionRestartButton: boolean;
-	canRestartAgentSession: boolean;
-	isRestartingAgentSession: boolean;
 	isResyncingTerminalView: boolean;
-	isAgentSessionInActiveTurn: boolean;
 	onResyncTerminalView: () => Promise<void>;
-	onRestartAgentSession: (additionalAgentStartupArgumentsForThisRestart?: string[]) => Promise<void>;
 	iconSize: number;
 	variant: "default" | "ghost";
 }): ReactElement {
-	const [restartBoundToOpenedForm, setRestartBoundToOpenedForm] = useState<
-		((arguments_: string[]) => Promise<void>) | null
-	>(null);
-	const [isRestartConfirmOpen, setIsRestartConfirmOpen] = useState(false);
-	const [isAdditionalRestartActionMenuOpen, setIsAdditionalRestartActionMenuOpen] = useState(false);
-	const [isRestartWithArgumentsDialogOpen, setIsRestartWithArgumentsDialogOpen] = useState(false);
-	const [restartWithArgumentsOpeningRequestSequence, setRestartWithArgumentsOpeningRequestSequence] = useState(0);
-	const requestQuickRestart = () => {
-		if (isAgentSessionInActiveTurn) setIsRestartConfirmOpen(true);
-		else void onRestartAgentSession();
-	};
 	return (
-		<>
-			{/* 门控**刻意**与重启按钮不同：resync 不需要看板卡片、不调 tRPC、纯 WebSocket，所以合成 shell
-			    会话（__home_ / __detail_terminal__）同样能用——那边一样会遇到「屏幕冻住」。
-			    showAgentSessionRestartButton 那条排除只适用于「重启 agent 会话」。 */}
-			<Tooltip side="top" content="Resync the terminal view from the server (does not touch the agent process)">
-				<Button
-					icon={isResyncingTerminalView ? <Spinner size={iconSize} /> : <RefreshCw size={iconSize} />}
-					variant={variant}
-					size="sm"
-					onClick={() => {
-						void onResyncTerminalView();
-					}}
-					disabled={isResyncingTerminalView}
-					aria-label="Resync terminal view"
-				/>
-			</Tooltip>
-			{showAgentSessionRestartButton && supportsAdditionalStartupArgumentsForRestart ? (
-				<PrimaryActionButtonWithAdditionalActionMenu
-					open={isAdditionalRestartActionMenuOpen}
-					onOpenChange={setIsAdditionalRestartActionMenuOpen}
-					icon={isRestartingAgentSession ? <Spinner size={iconSize} /> : <RotateCcw size={iconSize} />}
-					variant={variant}
-					size="sm"
-					primaryLabel="快捷重启"
-					primaryAccessibleLabel="Restart agent session"
-					onPrimaryAction={requestQuickRestart}
-					additionalAction={{
-						label: "带参数重启…",
-						onSelect: () => {
-							setRestartWithArgumentsOpeningRequestSequence((sequence) => sequence + 1);
-							setRestartBoundToOpenedForm(
-								() => captureAgentSessionRestartForFloatingForm?.() ?? onRestartAgentSession,
-							);
-							setIsRestartWithArgumentsDialogOpen(true);
-						},
-					}}
-					disabled={!canRestartAgentSession || isRestartingAgentSession}
-				/>
-			) : showAgentSessionRestartButton ? (
-				<Tooltip
-					side="top"
-					content="Restart this agent session — kills the agent process and resumes it from its transcript"
-				>
-					<Button
-						icon={isRestartingAgentSession ? <Spinner size={iconSize} /> : <RotateCcw size={iconSize} />}
-						variant={variant}
-						size="sm"
-						onClick={requestQuickRestart}
-						disabled={!canRestartAgentSession || isRestartingAgentSession}
-						aria-label="Restart agent session"
-					/>
-				</Tooltip>
-			) : null}
-			{isRestartWithArgumentsDialogOpen ? (
-				<AgentSessionRestartWithAdditionalStartupArgumentsDialog
-					agentId={agentId}
-					openingRequestSequence={restartWithArgumentsOpeningRequestSequence}
-					workspaceId={workspaceId}
-					conversationSessionId={taskId}
-					runtimeSessionIncarnationId={runtimeSessionIncarnationId}
-					open
-					onOpenChange={setIsRestartWithArgumentsDialogOpen}
-					isAgentSessionInActiveTurn={isAgentSessionInActiveTurn}
-					onRestartAgentSession={restartBoundToOpenedForm ?? onRestartAgentSession}
-					disabled={!canRestartAgentSession}
-				/>
-			) : null}
-			<AlertDialog
-				open={isRestartConfirmOpen}
-				onOpenChange={(isOpen) => {
-					if (!isOpen) {
-						setIsRestartConfirmOpen(false);
-					}
+		/* 门控**刻意**与重启按钮不同：resync 不需要看板卡片、不调 tRPC、纯 WebSocket，所以合成 shell
+		   会话（__home_ / __detail_terminal__）同样能用——那边一样会遇到「屏幕冻住」。 */
+		<Tooltip side="top" content="Resync the terminal view from the server (does not touch the agent process)">
+			<Button
+				icon={isResyncingTerminalView ? <Spinner size={iconSize} /> : <RefreshCw size={iconSize} />}
+				variant={variant}
+				size="sm"
+				onClick={() => {
+					void onResyncTerminalView();
 				}}
-			>
-				<AlertDialogHeader>
-					<AlertDialogTitle>Restart this agent session?</AlertDialogTitle>
-				</AlertDialogHeader>
-				<AlertDialogBody>
-					<AlertDialogDescription>
-						The agent process will be killed and immediately restarted, resuming the conversation from its on-disk
-						transcript. Whatever it is working on right now is lost — the in-flight turn has not been written to
-						that transcript yet. If the terminal is merely frozen, use “Resync terminal view” instead: it repaints
-						the screen without touching the agent.
-					</AlertDialogDescription>
-				</AlertDialogBody>
-				<AlertDialogFooter>
-					<AlertDialogCancel asChild>
-						<Button variant="default" onClick={() => setIsRestartConfirmOpen(false)}>
-							Cancel
-						</Button>
-					</AlertDialogCancel>
-					<AlertDialogAction asChild>
-						<Button
-							variant="danger"
-							onClick={() => {
-								setIsRestartConfirmOpen(false);
-								void onRestartAgentSession();
-							}}
-						>
-							Restart session
-						</Button>
-					</AlertDialogAction>
-				</AlertDialogFooter>
-			</AlertDialog>
-		</>
+				disabled={isResyncingTerminalView}
+				aria-label="Resync terminal view"
+			/>
+		</Tooltip>
+	);
+}
+
+function AgentSessionRestartButton({
+	supportsAdditionalStartupArgumentsForRestart,
+	canRestartAgentSession,
+	isRestartingAgentSession,
+	onRequestQuickRestart,
+	onOpenRestartWithArguments,
+	iconSize,
+	variant,
+	buttonClassName,
+	enforceCoarsePointerMinimumTouchTarget = true,
+	touchAdditionalActionTrigger = "separate_menu_button",
+}: {
+	supportsAdditionalStartupArgumentsForRestart: boolean;
+	canRestartAgentSession: boolean;
+	isRestartingAgentSession: boolean;
+	onRequestQuickRestart: () => void;
+	onOpenRestartWithArguments: () => void;
+	iconSize: number;
+	variant: "default" | "ghost";
+	buttonClassName?: string;
+	enforceCoarsePointerMinimumTouchTarget?: boolean;
+	touchAdditionalActionTrigger?: "separate_menu_button" | "long_press_primary_button";
+}): ReactElement {
+	const [isAdditionalRestartActionMenuOpen, setIsAdditionalRestartActionMenuOpen] = useState(false);
+	const restartHotkeyLabel = formatAgentTerminalRestartHotkeyLabel();
+	if (supportsAdditionalStartupArgumentsForRestart) {
+		return (
+			<PrimaryActionButtonWithAdditionalActionMenu
+				open={isAdditionalRestartActionMenuOpen}
+				onOpenChange={setIsAdditionalRestartActionMenuOpen}
+				icon={isRestartingAgentSession ? <Spinner size={iconSize} /> : <RotateCcw size={iconSize} />}
+				variant={variant}
+				size="sm"
+				buttonClassName={buttonClassName}
+				enforceCoarsePointerMinimumTouchTarget={enforceCoarsePointerMinimumTouchTarget}
+				primaryLabel="快捷重启"
+				primaryTooltipContent={`快捷重启 (${restartHotkeyLabel})`}
+				primaryAccessibleLabel="Restart agent session"
+				primaryAriaKeyShortcuts={AGENT_TERMINAL_RESTART_ARIA_KEYSHORTCUTS}
+				onPrimaryAction={onRequestQuickRestart}
+				additionalAction={{
+					label: "带参数重启…",
+					onSelect: onOpenRestartWithArguments,
+				}}
+				disabled={!canRestartAgentSession || isRestartingAgentSession}
+				touchAdditionalActionTrigger={touchAdditionalActionTrigger}
+			/>
+		);
+	}
+	return (
+		<Tooltip
+			side="top"
+			content={`Restart this agent session (${restartHotkeyLabel}) — kills the agent process and resumes it from its transcript`}
+		>
+			<Button
+				icon={isRestartingAgentSession ? <Spinner size={iconSize} /> : <RotateCcw size={iconSize} />}
+				variant={variant}
+				size="sm"
+				className={buttonClassName}
+				onClick={onRequestQuickRestart}
+				disabled={!canRestartAgentSession || isRestartingAgentSession}
+				aria-label="Restart agent session"
+				aria-keyshortcuts={AGENT_TERMINAL_RESTART_ARIA_KEYSHORTCUTS}
+			/>
+		</Tooltip>
 	);
 }
 
@@ -854,8 +801,10 @@ function AgentTerminalPanelLayout({
 	terminalBackgroundColor = "var(--color-surface-1)",
 	cursorColor: _cursorColor = "var(--color-text-primary)",
 	isVisible = true,
+	terminalEnabled = true,
 	disableTerminalInput = false,
 	isMouseWheelScrollInteractionEnabled = true,
+	isRestartHotkeyEnabled = true,
 	onConnectionReady: _onConnectionReady,
 	agentCommand,
 	onSendAgentCommand,
@@ -1043,7 +992,81 @@ function AgentTerminalPanelLayout({
 			</span>
 		</Tooltip>
 	) : null;
-	const compactTerminalToolsContent = (
+	const resolvedRestartAgentId =
+		summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId ?? null;
+	const supportsAdditionalStartupArgumentsForRestart =
+		resolvedRestartAgentId === "codex" || resolvedRestartAgentId === "antigravity";
+	const [restartBoundToOpenedForm, setRestartBoundToOpenedForm] = useState<
+		((arguments_: string[]) => Promise<void>) | null
+	>(null);
+	const [isRestartConfirmOpen, setIsRestartConfirmOpen] = useState(false);
+	const restartConfirmReturnFocusElementRef = useRef<HTMLElement | null>(null);
+	const shouldRestoreFocusOnRestartConfirmCloseRef = useRef(false);
+	const [isRestartWithArgumentsDialogOpen, setIsRestartWithArgumentsDialogOpen] = useState(false);
+	const [restartWithArgumentsOpeningRequestSequence, setRestartWithArgumentsOpeningRequestSequence] = useState(0);
+	const restartConfirmSessionIdentity = JSON.stringify([workspaceId, taskId]);
+	const previousRestartConfirmSessionIdentityRef = useRef(restartConfirmSessionIdentity);
+	useEffect(() => {
+		if (previousRestartConfirmSessionIdentityRef.current !== restartConfirmSessionIdentity) {
+			previousRestartConfirmSessionIdentityRef.current = restartConfirmSessionIdentity;
+			shouldRestoreFocusOnRestartConfirmCloseRef.current = false;
+			restartConfirmReturnFocusElementRef.current = null;
+			setIsRestartConfirmOpen(false);
+		}
+	}, [restartConfirmSessionIdentity]);
+	const closeRestartConfirmDialog = useCallback((options: { restoreFocus: boolean }) => {
+		if (!options.restoreFocus) {
+			shouldRestoreFocusOnRestartConfirmCloseRef.current = false;
+			restartConfirmReturnFocusElementRef.current = null;
+		}
+		setIsRestartConfirmOpen(false);
+	}, []);
+	useEffect(() => {
+		if (isRestartConfirmOpen || !shouldRestoreFocusOnRestartConfirmCloseRef.current) return;
+		shouldRestoreFocusOnRestartConfirmCloseRef.current = false;
+		const previousFocusTarget = restartConfirmReturnFocusElementRef.current;
+		restartConfirmReturnFocusElementRef.current = null;
+		if (previousFocusTarget?.isConnected) {
+			previousFocusTarget.focus({ preventScroll: true });
+		}
+	}, [isRestartConfirmOpen]);
+	const requestQuickRestart = useCallback(() => {
+		if (!canRefresh || isRefreshing) return;
+		if (canStop) {
+			restartConfirmReturnFocusElementRef.current =
+				document.activeElement instanceof HTMLElement ? document.activeElement : null;
+			shouldRestoreFocusOnRestartConfirmCloseRef.current = true;
+			setIsRestartConfirmOpen(true);
+		} else {
+			void refreshTerminal();
+		}
+	}, [canRefresh, canStop, isRefreshing, refreshTerminal]);
+	const openRestartWithArgumentsDialog = useCallback(() => {
+		setRestartWithArgumentsOpeningRequestSequence((sequence) => sequence + 1);
+		setRestartBoundToOpenedForm(() => captureAgentSessionRestartForFloatingForm?.() ?? refreshTerminal);
+		setIsRestartWithArgumentsDialogOpen(true);
+	}, [captureAgentSessionRestartForFloatingForm, refreshTerminal]);
+	const isRestartHotkeyActive =
+		isRestartHotkeyEnabled && terminalEnabled && isVisible && showRefreshButton && !disableTerminalInput;
+	useEffect(() => {
+		if (!isRestartHotkeyActive) return;
+		const handleRestartHotkeyKeyDown = (event: globalThis.KeyboardEvent) => {
+			if (!isAgentTerminalRestartKeyboardEvent(event)) return;
+			if (shouldIgnoreAgentTerminalRestartHotkey(event, containerRef.current)) return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			if (!event.repeat) requestQuickRestart();
+		};
+		window.addEventListener("keydown", handleRestartHotkeyKeyDown, true);
+		return () => window.removeEventListener("keydown", handleRestartHotkeyKeyDown, true);
+	}, [containerRef, isRestartHotkeyActive, requestQuickRestart]);
+	const renderCompactTerminalToolsContent = ({
+		includeRestartButton,
+		narrowMobileOnlyRestartButton = false,
+	}: {
+		includeRestartButton: boolean;
+		narrowMobileOnlyRestartButton?: boolean;
+	}) => (
 		<div className="flex flex-wrap items-center gap-1 p-1">
 			{codexPlanModeExitButton}
 			<TerminalTranscriptReaderToggleButton
@@ -1061,26 +1084,31 @@ function AgentTerminalPanelLayout({
 					aria-label="Find in terminal"
 				/>
 			</Tooltip>
-			<TerminalViewResyncAndAgentSessionRestartButtons
-				agentId={summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId ?? null}
-				workspaceId={workspaceId}
-				taskId={taskId}
-				runtimeSessionIncarnationId={summary?.runtimeSessionIncarnationId}
-				captureAgentSessionRestartForFloatingForm={captureAgentSessionRestartForFloatingForm}
-				supportsAdditionalStartupArgumentsForRestart={
-					(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) === "codex" ||
-					(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) === "antigravity"
-				}
-				showAgentSessionRestartButton={showRefreshButton}
-				canRestartAgentSession={canRefresh}
-				isRestartingAgentSession={isRefreshing}
+			<TerminalViewResyncButton
 				isResyncingTerminalView={isResyncingTerminalView}
-				isAgentSessionInActiveTurn={canStop}
 				onResyncTerminalView={resyncTerminalView}
-				onRestartAgentSession={refreshTerminal}
 				iconSize={12}
 				variant="ghost"
 			/>
+			{showRefreshButton && includeRestartButton ? (
+				<div
+					className={
+						narrowMobileOnlyRestartButton
+							? "inline-flex items-center min-[600px]:hidden"
+							: "inline-flex items-center"
+					}
+				>
+					<AgentSessionRestartButton
+						supportsAdditionalStartupArgumentsForRestart={supportsAdditionalStartupArgumentsForRestart}
+						canRestartAgentSession={canRefresh}
+						isRestartingAgentSession={isRefreshing}
+						onRequestQuickRestart={requestQuickRestart}
+						onOpenRestartWithArguments={openRestartWithArgumentsDialog}
+						iconSize={12}
+						variant="ghost"
+					/>
+				</div>
+			) : null}
 			{agentLabel && onSendAgentCommand ? (
 				<Tooltip side="top" content={`Run ${agentLabel}`}>
 					<Button
@@ -1152,10 +1180,35 @@ function AgentTerminalPanelLayout({
 						className="z-50 max-h-[var(--radix-popover-content-available-height)] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-md border border-border-bright bg-surface-1 text-text-primary max-[769px]:[&_button]:min-h-11 max-[769px]:[&_button]:min-w-11"
 					>
 						<div className="hidden max-[359px]:block">{narrowMobileInformationContent}</div>
-						{compactTerminalToolsContent}
+						{renderCompactTerminalToolsContent({
+							includeRestartButton: isMobile,
+							narrowMobileOnlyRestartButton: true,
+						})}
 					</Popover.Content>
 				</Popover.Portal>
 			</Popover.Root>
+			{showRefreshButton ? (
+				<div
+					className={
+						isMobile
+							? "hidden shrink-0 items-center min-[600px]:inline-flex"
+							: "inline-flex shrink-0 items-center"
+					}
+				>
+					<AgentSessionRestartButton
+						supportsAdditionalStartupArgumentsForRestart={supportsAdditionalStartupArgumentsForRestart}
+						canRestartAgentSession={canRefresh}
+						isRestartingAgentSession={isRefreshing}
+						onRequestQuickRestart={requestQuickRestart}
+						onOpenRestartWithArguments={openRestartWithArgumentsDialog}
+						iconSize={14}
+						variant="ghost"
+						buttonClassName="h-7 w-7 px-0! text-text-secondary hover:text-text-primary max-[769px]:h-11 max-[769px]:w-11"
+						enforceCoarsePointerMinimumTouchTarget={false}
+						touchAdditionalActionTrigger="long_press_primary_button"
+					/>
+				</div>
+			) : null}
 			<button
 				type="button"
 				aria-label="停止当前会话"
@@ -1281,30 +1334,25 @@ function AgentTerminalPanelLayout({
 										aria-label="Find in terminal"
 									/>
 								</Tooltip>
-								<TerminalViewResyncAndAgentSessionRestartButtons
-									agentId={
-										summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId ?? null
-									}
-									workspaceId={workspaceId}
-									taskId={taskId}
-									runtimeSessionIncarnationId={summary?.runtimeSessionIncarnationId}
-									captureAgentSessionRestartForFloatingForm={captureAgentSessionRestartForFloatingForm}
-									supportsAdditionalStartupArgumentsForRestart={
-										(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) ===
-											"codex" ||
-										(summary?.agentId ?? summary?.agentNativeConversationSessionIdentity?.sourceAgentId) ===
-											"antigravity"
-									}
-									showAgentSessionRestartButton={showRefreshButton}
-									canRestartAgentSession={canRefresh}
-									isRestartingAgentSession={isRefreshing}
+								<TerminalViewResyncButton
 									isResyncingTerminalView={isResyncingTerminalView}
-									isAgentSessionInActiveTurn={canStop}
 									onResyncTerminalView={resyncTerminalView}
-									onRestartAgentSession={refreshTerminal}
 									iconSize={14}
 									variant="default"
 								/>
+								{showRefreshButton ? (
+									<AgentSessionRestartButton
+										supportsAdditionalStartupArgumentsForRestart={
+											supportsAdditionalStartupArgumentsForRestart
+										}
+										canRestartAgentSession={canRefresh}
+										isRestartingAgentSession={isRefreshing}
+										onRequestQuickRestart={requestQuickRestart}
+										onOpenRestartWithArguments={openRestartWithArgumentsDialog}
+										iconSize={14}
+										variant="default"
+									/>
+								) : null}
 								<AgentSessionTransportSwitchButton
 									workspaceId={workspaceId}
 									taskId={taskId}
@@ -1360,7 +1408,7 @@ function AgentTerminalPanelLayout({
 							) : null}
 						</div>
 						<div style={{ display: "flex", alignItems: "center", gap: 2, marginRight: "-6px" }}>
-							{compactTerminalToolsContent}
+							{renderCompactTerminalToolsContent({ includeRestartButton: true })}
 						</div>
 					</div>
 				) : null}
@@ -1547,6 +1595,61 @@ function AgentTerminalPanelLayout({
 					) : null}
 				</div>
 			) : null}
+			{isRestartWithArgumentsDialogOpen ? (
+				<AgentSessionRestartWithAdditionalStartupArgumentsDialog
+					agentId={resolvedRestartAgentId}
+					openingRequestSequence={restartWithArgumentsOpeningRequestSequence}
+					workspaceId={workspaceId}
+					conversationSessionId={taskId}
+					runtimeSessionIncarnationId={summary?.runtimeSessionIncarnationId}
+					open
+					onOpenChange={setIsRestartWithArgumentsDialogOpen}
+					isAgentSessionInActiveTurn={canStop}
+					onRestartAgentSession={restartBoundToOpenedForm ?? refreshTerminal}
+					disabled={!canRefresh}
+				/>
+			) : null}
+			<AlertDialog
+				open={isRestartConfirmOpen}
+				onOpenChange={(isOpen) => {
+					if (!isOpen) {
+						closeRestartConfirmDialog({ restoreFocus: true });
+					}
+				}}
+				onCloseAutoFocus={(event) => {
+					event.preventDefault();
+				}}
+			>
+				<AlertDialogHeader>
+					<AlertDialogTitle>Restart this agent session?</AlertDialogTitle>
+				</AlertDialogHeader>
+				<AlertDialogBody>
+					<AlertDialogDescription>
+						The agent process will be killed and immediately restarted, resuming the conversation from its on-disk
+						transcript. Whatever it is working on right now is lost — the in-flight turn has not been written to
+						that transcript yet. If the terminal is merely frozen, use “Resync terminal view” instead: it repaints
+						the screen without touching the agent.
+					</AlertDialogDescription>
+				</AlertDialogBody>
+				<AlertDialogFooter>
+					<AlertDialogCancel asChild>
+						<Button variant="default" onClick={() => closeRestartConfirmDialog({ restoreFocus: true })}>
+							Cancel
+						</Button>
+					</AlertDialogCancel>
+					<AlertDialogAction asChild>
+						<Button
+							variant="danger"
+							onClick={() => {
+								closeRestartConfirmDialog({ restoreFocus: false });
+								void refreshTerminal();
+							}}
+						>
+							Restart session
+						</Button>
+					</AlertDialogAction>
+				</AlertDialogFooter>
+			</AlertDialog>
 		</div>
 	);
 }

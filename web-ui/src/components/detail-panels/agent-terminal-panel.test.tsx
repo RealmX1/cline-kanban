@@ -14,6 +14,7 @@ import type {
 	RuntimeTaskSessionSummary,
 } from "@/runtime/types";
 import { beginTaskAgentSessionStartRequestInFlight } from "@/stores/task-agent-session-start-request-in-flight-store";
+import { AGENT_TERMINAL_RESTART_ARIA_KEYSHORTCUTS } from "@/terminal/agent-terminal-restart-hotkey-descriptor";
 import type { StaleAgentTerminalSessionAutomaticResumePhase } from "@/terminal/stale-agent-terminal-session-automatic-resume-scheduler";
 import type { TerminalScrollbackTranscriptLogicalLine } from "@/terminal/terminal-scrollback-transcript-extraction";
 import type { AgentInputShortcutInsertionFocusHandle } from "@/utils/keyboard-focus-handoff-to-agent-entry";
@@ -1607,5 +1608,381 @@ describe("describeState / getStateTagStyle（facet 真相源驱动，行为与 l
 		});
 		expect(describeState(summary)).toBe("Ready for review");
 		expect(getStateTagStyle(summary)).toBe("warning");
+	});
+});
+
+describe("Focus View 独立重启按钮与终端重启快捷键（⌃⌥R / Ctrl+Alt+R）", () => {
+	let container: HTMLDivElement;
+	let root: Root;
+
+	function createRestartHotkeyEvent(overrides: KeyboardEventInit = {}): KeyboardEvent {
+		return new KeyboardEvent("keydown", {
+			key: "r",
+			code: "KeyR",
+			ctrlKey: true,
+			altKey: true,
+			bubbles: true,
+			cancelable: true,
+			...overrides,
+		});
+	}
+
+	beforeEach(() => {
+		container = document.createElement("div");
+		document.body.appendChild(container);
+		root = createRoot(container);
+		mockRefreshTerminal.mockClear();
+		mockResyncTerminalView.mockClear();
+		mockUseIsMobile.mockReturnValue(false);
+		mockHasRenderedAnyTerminalContent.mockReturnValue(true);
+		mockAutomaticStaleSessionResumePhase.mockReturnValue(null);
+		mockIsRefreshing.mockReturnValue(false);
+	});
+
+	afterEach(() => {
+		act(() => {
+			root.unmount();
+		});
+		container.remove();
+	});
+
+	it("Focus View 桌面端将重启按钮移出「…」更多菜单，直接展示在工具栏上且菜单内不重复", async () => {
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-1"
+						workspaceId="workspace-1"
+						summary={{ ...createSummary("codex", "task-1"), state: "idle", pid: null }}
+						showSessionToolbar={false}
+						headerInformationContent={<span>会话信息</span>}
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		const toolbar = container.querySelector<HTMLElement>("[data-focus-view-session-information-toolbar]");
+		expect(toolbar).not.toBeNull();
+		const restartButton = toolbar?.querySelector<HTMLButtonElement>('[aria-label="Restart agent session"]');
+		expect(restartButton).not.toBeNull();
+		expect(restartButton?.getAttribute("aria-keyshortcuts")).toBe(AGENT_TERMINAL_RESTART_ARIA_KEYSHORTCUTS);
+		// Focus View 桌面 32px 工具栏内不附带粗指针 min-h-11，避免宽屏粗指针设备撑破工具栏。
+		expect(restartButton?.className).not.toContain("[@media(pointer:coarse)]:min-h-11");
+
+		// 点击外部重启按钮直接生效（空闲回合无需二次确认）。
+		await act(async () => {
+			restartButton?.click();
+		});
+		expect(mockRefreshTerminal).toHaveBeenCalledTimes(1);
+
+		// 打开「…」更多菜单后，Resync 仍在菜单内，重启按钮不再重复出现在菜单里。
+		await act(async () => {
+			toolbar?.querySelector<HTMLButtonElement>('[aria-label="终端工具与更多信息"]')?.click();
+		});
+		const popover = document.body.querySelector<HTMLElement>('[aria-label="终端工具与更多信息"][role="dialog"]');
+		expect(popover).not.toBeNull();
+		expect(popover?.querySelector('[aria-label="Resync terminal view"]')).not.toBeNull();
+		expect(popover?.querySelector('[aria-label="Restart agent session"]')).toBeNull();
+	});
+
+	it("Focus View 移动端使用互斥无空档断点（min-[600px]:inline-flex 与 min-[600px]:hidden），避免 cn 同时输出 inline-flex 与 hidden", async () => {
+		mockUseIsMobile.mockReturnValue(true);
+		const toolbarHost = document.body.appendChild(document.createElement("div"));
+		try {
+			await act(async () => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId="task-1"
+							workspaceId="workspace-1"
+							summary={{ ...createSummary("codex", "task-1"), state: "idle", pid: null }}
+							showSessionToolbar={false}
+							headerInformationContent={<span>会话信息</span>}
+							mobileHeaderToolbarElement={toolbarHost}
+						/>
+					</TooltipProvider>,
+				);
+			});
+
+			const toolbar = toolbarHost.querySelector<HTMLElement>("[data-focus-view-session-information-toolbar]");
+			const toolbarRestartButton = toolbar?.querySelector<HTMLButtonElement>('[aria-label="Restart agent session"]');
+			expect(toolbarRestartButton).not.toBeNull();
+			const toolbarRestartWrapperClasses =
+				toolbarRestartButton?.parentElement?.parentElement?.className.split(/\s+/) ?? [];
+			expect(toolbarRestartWrapperClasses).toContain("hidden");
+			expect(toolbarRestartWrapperClasses).toContain("min-[600px]:inline-flex");
+			expect(toolbarRestartWrapperClasses).not.toContain("inline-flex");
+
+			await act(async () => {
+				toolbar?.querySelector<HTMLButtonElement>('[aria-label="终端工具与更多信息"]')?.click();
+			});
+			const popover = document.body.querySelector<HTMLElement>('[aria-label="终端工具与更多信息"][role="dialog"]');
+			const popoverRestartButton = popover?.querySelector<HTMLButtonElement>('[aria-label="Restart agent session"]');
+			expect(popoverRestartButton).not.toBeNull();
+			const popoverRestartWrapperClasses =
+				popoverRestartButton?.parentElement?.parentElement?.className.split(/\s+/) ?? [];
+			expect(popoverRestartWrapperClasses).toContain("inline-flex");
+			expect(popoverRestartWrapperClasses).toContain("min-[600px]:hidden");
+			expect(popoverRestartWrapperClasses).not.toContain("hidden");
+		} finally {
+			toolbarHost.remove();
+		}
+	});
+
+	it("快捷键在终端焦点内于捕获阶段拦截（不泄漏到终端），空闲直接重启、活跃弹确认、取消恢复焦点、切卡关确认", async () => {
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-1"
+						workspaceId="workspace-1"
+						summary={{ ...createSummary("codex", "task-1"), state: "idle", pid: null }}
+						showSessionToolbar={false}
+						headerInformationContent={<span>会话信息</span>}
+					/>
+				</TooltipProvider>,
+			);
+		});
+
+		const terminalContainer = container.querySelector<HTMLDivElement>(".kb-terminal-container")!;
+		const xtermTextarea = document.createElement("textarea");
+		xtermTextarea.className = "xterm-helper-textarea";
+		terminalContainer.appendChild(xtermTextarea);
+		xtermTextarea.focus();
+
+		const terminalReceivedKeydown = vi.fn();
+		xtermTextarea.addEventListener("keydown", terminalReceivedKeydown);
+
+		const idleEvent = createRestartHotkeyEvent();
+		await act(async () => {
+			xtermTextarea.dispatchEvent(idleEvent);
+		});
+		expect(idleEvent.defaultPrevented).toBe(true);
+		expect(terminalReceivedKeydown).not.toHaveBeenCalled();
+		expect(mockRefreshTerminal).toHaveBeenCalledTimes(1);
+
+		// repeat 长按继续阻止泄漏到终端，但不再重复触发重启。
+		const repeatEvent = createRestartHotkeyEvent({ repeat: true });
+		await act(async () => {
+			xtermTextarea.dispatchEvent(repeatEvent);
+		});
+		expect(repeatEvent.defaultPrevented).toBe(true);
+		expect(terminalReceivedKeydown).not.toHaveBeenCalled();
+		expect(mockRefreshTerminal).toHaveBeenCalledTimes(1);
+
+		// macOS 按下 ⌃⌥R 时浏览器可能上报 key="®" + code="KeyR"，同样于捕获阶段拦截且生效。
+		const macOptionGlyphEvent = createRestartHotkeyEvent({ key: "®", code: "KeyR" });
+		await act(async () => {
+			xtermTextarea.dispatchEvent(macOptionGlyphEvent);
+		});
+		expect(macOptionGlyphEvent.defaultPrevented).toBe(true);
+		expect(terminalReceivedKeydown).not.toHaveBeenCalled();
+		expect(mockRefreshTerminal).toHaveBeenCalledTimes(2);
+
+		// 活跃回合按快捷键只弹确认弹窗，不直接杀进程；取消后把焦点恢复回原终端输入框。
+		mockRefreshTerminal.mockClear();
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-1"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-1")}
+						showSessionToolbar={false}
+						headerInformationContent={<span>会话信息</span>}
+					/>
+				</TooltipProvider>,
+			);
+		});
+		xtermTextarea.focus();
+		expect(document.activeElement).toBe(xtermTextarea);
+
+		const activeEvent = createRestartHotkeyEvent();
+		await act(async () => {
+			xtermTextarea.dispatchEvent(activeEvent);
+		});
+		expect(activeEvent.defaultPrevented).toBe(true);
+		expect(mockRefreshTerminal).not.toHaveBeenCalled();
+		expect(findPortalButtonByLabel("Restart session")).not.toBeNull();
+
+		// 确认弹窗已打开时再按快捷键被忽略；点 Cancel 后关闭弹窗并恢复终端焦点。
+		const whileModalOpenEvent = createRestartHotkeyEvent();
+		await act(async () => {
+			xtermTextarea.dispatchEvent(whileModalOpenEvent);
+		});
+		expect(mockRefreshTerminal).not.toHaveBeenCalled();
+		await act(async () => {
+			findPortalButtonByLabel("Cancel")?.click();
+		});
+		expect(findPortalButtonByLabel("Restart session")).toBeNull();
+		expect(document.activeElement).toBe(xtermTextarea);
+
+		// 再次弹出确认后切换任务会关闭旧确认框；确认后真正执行重启。
+		await act(async () => {
+			xtermTextarea.dispatchEvent(createRestartHotkeyEvent());
+		});
+		expect(findPortalButtonByLabel("Restart session")).not.toBeNull();
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<AgentTerminalPanel
+						taskId="task-2"
+						workspaceId="workspace-1"
+						summary={createSummary("codex", "task-2")}
+						showSessionToolbar={false}
+						headerInformationContent={<span>会话信息</span>}
+					/>
+				</TooltipProvider>,
+			);
+		});
+		expect(findPortalButtonByLabel("Restart session")).toBeNull();
+
+		await act(async () => {
+			xtermTextarea.dispatchEvent(createRestartHotkeyEvent());
+		});
+		await act(async () => {
+			findPortalButtonByLabel("Restart session")?.click();
+		});
+		expect(mockRefreshTerminal).toHaveBeenCalledTimes(1);
+	});
+
+	it("终端外输入框、只读/未启用/合成 shell、禁用快捷键与重启中状态均安全避让", async () => {
+		const outsideTextarea = document.createElement("textarea");
+		document.body.appendChild(outsideTextarea);
+
+		try {
+			await act(async () => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId="task-1"
+							workspaceId="workspace-1"
+							summary={{ ...createSummary("codex", "task-1"), state: "idle", pid: null }}
+							showSessionToolbar={false}
+							headerInformationContent={<span>会话信息</span>}
+						/>
+					</TooltipProvider>,
+				);
+			});
+
+			// 焦点在终端外 textarea（例如 Diff 评论输入框）时放行，不拦截也不重启。
+			const outsideEvent = createRestartHotkeyEvent();
+			await act(async () => {
+				outsideTextarea.dispatchEvent(outsideEvent);
+			});
+			expect(outsideEvent.defaultPrevented).toBe(false);
+			expect(mockRefreshTerminal).not.toHaveBeenCalled();
+
+			// 重启进行中：继续拦截防泄漏，但不重复发起请求。
+			mockIsRefreshing.mockReturnValue(true);
+			await act(async () => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId="task-1"
+							workspaceId="workspace-1"
+							summary={{ ...createSummary("codex", "task-1"), state: "idle", pid: null }}
+							showSessionToolbar={false}
+							headerInformationContent={<span>会话信息</span>}
+						/>
+					</TooltipProvider>,
+				);
+			});
+			const refreshingEvent = createRestartHotkeyEvent();
+			await act(async () => {
+				document.body.dispatchEvent(refreshingEvent);
+			});
+			expect(refreshingEvent.defaultPrevented).toBe(true);
+			expect(mockRefreshTerminal).not.toHaveBeenCalled();
+			mockIsRefreshing.mockReturnValue(false);
+
+			// disableTerminalInput=true（只读终端）时放行。
+			await act(async () => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId="task-1"
+							workspaceId="workspace-1"
+							summary={{ ...createSummary("codex", "task-1"), state: "idle", pid: null }}
+							showSessionToolbar={false}
+							headerInformationContent={<span>会话信息</span>}
+							disableTerminalInput
+						/>
+					</TooltipProvider>,
+				);
+			});
+			const readOnlyEvent = createRestartHotkeyEvent();
+			await act(async () => {
+				document.body.dispatchEvent(readOnlyEvent);
+			});
+			expect(readOnlyEvent.defaultPrevented).toBe(false);
+			expect(mockRefreshTerminal).not.toHaveBeenCalled();
+
+			// terminalEnabled=false 时放行。
+			await act(async () => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId="task-1"
+							workspaceId="workspace-1"
+							summary={{ ...createSummary("codex", "task-1"), state: "idle", pid: null }}
+							showSessionToolbar={false}
+							headerInformationContent={<span>会话信息</span>}
+							terminalEnabled={false}
+						/>
+					</TooltipProvider>,
+				);
+			});
+			const terminalDisabledEvent = createRestartHotkeyEvent();
+			await act(async () => {
+				document.body.dispatchEvent(terminalDisabledEvent);
+			});
+			expect(terminalDisabledEvent.defaultPrevented).toBe(false);
+			expect(mockRefreshTerminal).not.toHaveBeenCalled();
+
+			// isRestartHotkeyEnabled=false（例如终端被全屏前景层/Git 历史遮挡）时放行。
+			await act(async () => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId="task-1"
+							workspaceId="workspace-1"
+							summary={{ ...createSummary("codex", "task-1"), state: "idle", pid: null }}
+							showSessionToolbar={false}
+							headerInformationContent={<span>会话信息</span>}
+							isRestartHotkeyEnabled={false}
+						/>
+					</TooltipProvider>,
+				);
+			});
+			const disabledEvent = createRestartHotkeyEvent();
+			await act(async () => {
+				document.body.dispatchEvent(disabledEvent);
+			});
+			expect(disabledEvent.defaultPrevented).toBe(false);
+			expect(mockRefreshTerminal).not.toHaveBeenCalled();
+
+			// 合成 shell 终端不响应重启快捷键。
+			await act(async () => {
+				root.render(
+					<TooltipProvider>
+						<AgentTerminalPanel
+							taskId="__detail_terminal__:task-1"
+							workspaceId="workspace-1"
+							summary={{ ...createSummary("codex", "__detail_terminal__:task-1"), state: "idle", pid: null }}
+							showSessionToolbar={false}
+						/>
+					</TooltipProvider>,
+				);
+			});
+			const shellEvent = createRestartHotkeyEvent();
+			await act(async () => {
+				document.body.dispatchEvent(shellEvent);
+			});
+			expect(shellEvent.defaultPrevented).toBe(false);
+			expect(mockRefreshTerminal).not.toHaveBeenCalled();
+		} finally {
+			outsideTextarea.remove();
+		}
 	});
 });
