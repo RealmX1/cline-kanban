@@ -24,7 +24,7 @@ describe("Antigravity Web UI 适配", () => {
 		container.remove();
 	});
 
-	it("TaskAgentSessionInitializationControl 对 Antigravity 渲染历史会话初始化且禁用 Fork", () => {
+	it("TaskAgentSessionInitializationControl 对 Antigravity 渲染历史会话初始化且支持 Resume 与 Fork", () => {
 		const onChange = vi.fn();
 		const onAgentIdChange = vi.fn();
 		const value: RuntimeTaskAgentSessionInitialization = {
@@ -48,9 +48,9 @@ describe("Antigravity Web UI 适配", () => {
 		expect(container.textContent).toContain("Google Antigravity resumes the selected conversation directly");
 		const select = container.querySelector("select");
 		expect(select).not.toBeNull();
-		expect(select?.disabled).toBe(true);
+		expect(select?.disabled).toBe(false);
 		const options = [...(select?.querySelectorAll("option") ?? [])].map((option) => option.value);
-		expect(options).toEqual(["resume_existing_session"]);
+		expect(options).toEqual(["resume_existing_session", "fork_existing_session"]);
 	});
 
 	it("带参数重启弹窗对 Antigravity 显示专属标题与示例占位符", () => {

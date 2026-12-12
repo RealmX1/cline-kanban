@@ -3,6 +3,10 @@ import { dirname, join } from "node:path";
 import { forkSession } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import {
+	deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath,
+	getAntigravityUserHomeDirectoryPath,
+} from "../agent-session-history/antigravity-native-transcript";
+import {
 	inferCodexHomeDirectoryPathFromTranscriptPath,
 	resolveRecordedCodexConversationHome,
 	resolveVerifiedSeparateCodexSqliteHomeForAuxiliaryProcess,
@@ -13,6 +17,7 @@ import {
 	verifyRestoredCodexConversationPrefix,
 } from "../codex-native-session-protocol/codex-native-conversation-history";
 import type { RuntimeTaskAgentSessionInitialization, RuntimeTaskSessionSummary } from "../core/api-contract";
+import { forkAntigravityNativeConversationSession } from "../terminal/antigravity-native-session-fork";
 
 /** 只复制原生历史，不发起模型回合；后续新任务再从这个不可变种子 fork。 */
 export async function freezeIndependentTaskConversationSeed(summary: RuntimeTaskSessionSummary): Promise<{
@@ -92,6 +97,38 @@ export async function freezeIndependentTaskConversationSeed(summary: RuntimeTask
 			},
 			unavailableReason: null,
 		};
+	}
+	if (identity.sourceAgentId === "antigravity") {
+		const homeDirectoryPath = identity.transcriptPath
+			? (deriveAntigravityHomeDirectoryFromCanonicalTranscriptPath(
+					identity.transcriptPath,
+					identity.nativeSessionId,
+				) ?? getAntigravityUserHomeDirectoryPath())
+			: getAntigravityUserHomeDirectoryPath();
+		try {
+			const forked = await forkAntigravityNativeConversationSession({
+				sourceNativeSessionId: identity.nativeSessionId,
+				cwd: summary.workspacePath,
+				homeDirectoryPath,
+			});
+			if (forked.childNativeSessionId === identity.nativeSessionId) {
+				return { seed: null, unavailableReason: "原生分支没有取得独立身份。" };
+			}
+			return {
+				seed: {
+					sourceAgentId: "antigravity",
+					sourceSessionId: forked.childNativeSessionId,
+					sourceSessionReuseMode: "fork_existing_session",
+					sourceSessionWorkingDirectoryPath: summary.workspacePath,
+				},
+				unavailableReason: null,
+			};
+		} catch (error) {
+			return {
+				seed: null,
+				unavailableReason: error instanceof Error ? error.message : String(error),
+			};
+		}
 	}
 	return { seed: null, unavailableReason: "此 Agent 尚未接入可靠的独立任务历史分叉，请选择全新上下文。" };
 }

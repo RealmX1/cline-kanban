@@ -325,14 +325,14 @@ export function TaskAgentSessionInitializationControl({
 					<NativeSelect
 						size="sm"
 						value={value?.sourceSessionReuseMode ?? "resume_existing_session"}
-						disabled={!value || initializableAgentId === "cursor" || initializableAgentId === "antigravity"}
+						disabled={!value || initializableAgentId === "cursor"}
 						onChange={(event) =>
 							updateReuseMode(event.currentTarget.value as RuntimeTaskAgentSessionInitializationReuseMode)
 						}
 						className="w-full"
 					>
 						<option value="resume_existing_session">Resume existing session</option>
-						{initializableAgentId !== "cursor" && initializableAgentId !== "antigravity" ? (
+						{initializableAgentId !== "cursor" ? (
 							<option value="fork_existing_session">Fork into a new session</option>
 						) : null}
 					</NativeSelect>
@@ -343,7 +343,7 @@ export function TaskAgentSessionInitializationControl({
 				{initializableAgentId === "cursor"
 					? "Cursor resumes the original chat; Kanban copies its local chat store into the task workspace and leaves the source chat untouched."
 					: initializableAgentId === "antigravity"
-						? "Google Antigravity resumes the selected conversation directly via --conversation (native forking is not supported)."
+						? "Google Antigravity resumes the selected conversation directly or forks it into a new independent conversation via native ACP session/fork."
 						: initializableAgentId === "claude"
 							? "Claude resumes or forks the selected session; Kanban links its transcript into the task workspace."
 							: "Resume continues the original session. Fork keeps the source session independent."}

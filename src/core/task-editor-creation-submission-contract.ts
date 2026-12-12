@@ -5,6 +5,7 @@ import {
 	runtimeAgentTerminalGeometryForTaskSessionSpawnSchema,
 	runtimeBoardCardSchema,
 } from "./api-contract";
+import { doesTaskCardAllowEmptyPrompt } from "./task-board-mutations";
 import {
 	type WebUiUserDecisionClientCharacteristics,
 	webUiUserDecisionClientCharacteristicsSchema,
@@ -51,7 +52,16 @@ export const taskEditorCreationSubmissionRequestSchema: z.ZodType<TaskEditorCrea
 			createdAt: true,
 			updatedAt: true,
 		})
-		.extend({ id: z.string().regex(/^[a-z0-9]{5}$/), prompt: z.string().trim().min(1), baseRef: z.string().min(1) })
+		.extend({ id: z.string().regex(/^[a-z0-9]{5}$/), prompt: z.string().trim(), baseRef: z.string().min(1) })
+		.superRefine((card, ctx) => {
+			if (!card.prompt && !doesTaskCardAllowEmptyPrompt(card)) {
+				ctx.addIssue({
+					code: z.ZodIssueCode.custom,
+					path: ["prompt"],
+					message: "Task prompt is required.",
+				});
+			}
+		})
 		.transform((card) => runtimeBoardCardSchema.parse(card)),
 	referenceRelationDrafts: z.array(referenceRelationModelingDraftSchema).max(50),
 	relationRevocations: z.array(referenceRelationModelingRevocationSchema).max(50),

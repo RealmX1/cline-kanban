@@ -260,4 +260,69 @@ describe("分出独立任务的生成上下文", () => {
 		expect(text).not.toContain("大量工具结果正文");
 		expect(projected.some((message) => message.role === "tool_reference")).toBe(true);
 	});
+
+	it("解析 Antigravity 的 created_at、USER_INPUT、PLANNER_RESPONSE 与 GENERIC 工具引用", () => {
+		const projected = projectIndependentTaskCreationTranscript(
+			"antigravity",
+			[
+				{
+					step_index: 0,
+					source: "USER_EXPLICIT",
+					type: "USER_INPUT",
+					status: "DONE",
+					created_at: "2026-01-01T00:00:05.000Z",
+					content: "<USER_REQUEST>\n实现分出功能\n</USER_REQUEST>",
+				},
+				{
+					step_index: 1,
+					source: "MODEL",
+					type: "PLANNER_RESPONSE",
+					status: "DONE",
+					created_at: "2026-01-01T00:00:06.000Z",
+					content: "我先检查相关文件。",
+					tool_calls: [{ id: "tc-1", name: "read_file", args: { Path: "/repo/a.ts" } }],
+				},
+				{
+					step_index: 2,
+					source: "MODEL",
+					type: "GENERIC",
+					status: "DONE",
+					created_at: "2026-01-01T00:00:07.000Z",
+					content: "大量原始文件内容",
+				},
+			],
+			"agy-transcript",
+			[1, 2, 3],
+		);
+		expect(projected).toEqual([
+			{
+				role: "user",
+				text: "实现分出功能",
+				reference: "agy-transcript:1",
+				submittedAt: Date.parse("2026-01-01T00:00:05.000Z"),
+				nativeMessageId: null,
+			},
+			{
+				role: "assistant",
+				text: "我先检查相关文件。",
+				reference: "agy-transcript:2",
+				submittedAt: Date.parse("2026-01-01T00:00:06.000Z"),
+				nativeMessageId: null,
+			},
+			{
+				role: "tool_reference",
+				text: "工具调用 read_file；原文引用 agy-transcript:2",
+				reference: "agy-transcript:2",
+				submittedAt: Date.parse("2026-01-01T00:00:06.000Z"),
+				nativeMessageId: null,
+			},
+			{
+				role: "tool_reference",
+				text: "工具结果原文引用 agy-transcript:3",
+				reference: "agy-transcript:3",
+				submittedAt: Date.parse("2026-01-01T00:00:07.000Z"),
+				nativeMessageId: null,
+			},
+		]);
+	});
 });

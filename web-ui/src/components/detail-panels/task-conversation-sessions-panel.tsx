@@ -524,6 +524,11 @@ export function TaskConversationSessionsPanel({
 									<IndependentTaskCreationAction
 										workspaceId={workspaceId}
 										sourceTaskId={workspaceTaskId}
+										sourceTaskTitle={taskCard?.title ?? mainSessionOriginalPromptCard.title}
+										sourceSessionSummary={summary}
+										sourceTaskPermissionMode={taskCard?.taskAgentPermissionMode}
+										agents={agents}
+										defaultAgentId={effectiveAgentId}
 										expectedTaskIncarnationCreatedAtEpochMs={
 											taskCard?.createdAt ?? mainSessionOriginalPromptCard.createdAt
 										}

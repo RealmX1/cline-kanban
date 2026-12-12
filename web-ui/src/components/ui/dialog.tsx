@@ -121,10 +121,12 @@ export function DialogFooter({ children, className }: { children: ReactNode; cla
 export function AlertDialog({
 	open,
 	onOpenChange,
+	onCloseAutoFocus,
 	children,
 }: {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
+	onCloseAutoFocus?: (event: Event) => void;
 	children: ReactNode;
 }): React.ReactElement {
 	return (
@@ -134,7 +136,10 @@ export function AlertDialog({
 					className="fixed inset-0 z-50 bg-black/60 touch-none"
 					style={{ animation: "kb-overlay-show 150ms ease" }}
 				/>
-				<RadixAlertDialog.Content className="kb-dialog-content fixed left-1/2 top-1/2 z-50 flex max-h-[85vh] w-[90vw] max-w-md flex-col rounded-lg border border-[#5A6572] bg-surface-1 shadow-2xl focus:outline-none">
+				<RadixAlertDialog.Content
+					onCloseAutoFocus={onCloseAutoFocus}
+					className="kb-dialog-content fixed left-1/2 top-1/2 z-50 flex max-h-[85vh] w-[90vw] max-w-md flex-col rounded-lg border border-[#5A6572] bg-surface-1 shadow-2xl focus:outline-none"
+				>
 					{children}
 				</RadixAlertDialog.Content>
 			</RadixAlertDialog.Portal>
