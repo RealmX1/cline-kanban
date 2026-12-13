@@ -53,7 +53,11 @@ export function resolveCliHardTimeoutOverrideMs(): number | undefined {
 
 export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv): number {
 	const runtimeCommandIndex = argv.indexOf("runtime");
-	let fallback = isTaskIndexingSupportTriageInvocation(argv) ? 240_000 : DEFAULT_CLI_HARD_TIMEOUT_MS;
+	let fallback = isTaskIndexingSupportTriageInvocation(argv)
+		? 240_000
+		: isClaudeUsageMonitorPollInvocation(argv)
+			? 65_000
+			: DEFAULT_CLI_HARD_TIMEOUT_MS;
 	if (runtimeCommandIndex >= 0 && argv[runtimeCommandIndex + 1] === "handover-restart") {
 		let successorWaitSeconds = DEFAULT_CLI_RUNTIME_HANDOVER_SUCCESSOR_WAIT_SECONDS;
 		for (let index = runtimeCommandIndex + 2; index < argv.length && argv[index] !== "--"; index++) {
@@ -76,13 +80,22 @@ export function resolveCliHardTimeoutMs(argv: readonly string[] = process.argv):
 export function resolveCliTrpcTimeoutMs(argv: readonly string[] = process.argv): number {
 	return parsePositiveIntEnv(
 		"KANBAN_CLI_TRPC_TIMEOUT_MS",
-		isTaskIndexingSupportTriageInvocation(argv) ? 210_000 : DEFAULT_CLI_TRPC_TIMEOUT_MS,
+		isTaskIndexingSupportTriageInvocation(argv)
+			? 210_000
+			: isClaudeUsageMonitorPollInvocation(argv)
+				? 60_000
+				: DEFAULT_CLI_TRPC_TIMEOUT_MS,
 	);
 }
 
 function isTaskIndexingSupportTriageInvocation(argv: readonly string[]): boolean {
 	const index = argv.indexOf("support");
 	return index >= 0 && argv[index + 1] === "triage-incoming-work-item";
+}
+
+function isClaudeUsageMonitorPollInvocation(argv: readonly string[]): boolean {
+	const index = argv.indexOf("claude-usage-monitor");
+	return index >= 0 && argv[index + 1] === "poll";
 }
 
 export function safeErrorMessage(error: unknown): string {

@@ -7,6 +7,7 @@ import { Command, Option } from "commander";
 import ora, { type Ora } from "ora";
 import packageJson from "../package.json" with { type: "json" };
 import { registerBackupCommand } from "./commands/backup";
+import { registerClaudeUsageMonitorCommand } from "./commands/claude-usage-monitor";
 import { registerCodexConversationStorageCommand } from "./commands/codex-conversation-storage";
 import { registerDeploymentCommand } from "./commands/deployment";
 import { registerDiagnosticsCommand } from "./commands/diagnostics";
@@ -974,6 +975,7 @@ function createProgram(invocationArgs: string[]): Command {
 	registerVerificationCommand(program);
 	registerDiagnosticsCommand(program);
 	registerCodexConversationStorageCommand(program);
+	registerClaudeUsageMonitorCommand(program);
 	registerRuntimeCommand(program);
 
 	program

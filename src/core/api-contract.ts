@@ -1,12 +1,13 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
+export * from "./claude-account-usage-monitor-contract";
 
 import { z } from "zod";
 import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";
-
 import {
 	backlogTaskCreationRepositoryBaselineSchema,
 	backlogTaskStartReadinessReviewSchema,
 } from "./backlog-task-start-readiness-contract";
+import { runtimeClaudeAccountUsageMonitorSnapshotSchema } from "./claude-account-usage-monitor-contract";
 
 export * from "./backlog-task-start-readiness-contract";
 
@@ -3985,6 +3986,11 @@ export const runtimeStateStreamSystemLoadAndRuntimeStatusUpdatedMessageSchema = 
 	snapshot: runtimeSystemLoadAndRuntimeStatusSnapshotSchema,
 });
 
+export const runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema = z.object({
+	type: z.literal("claude_account_usage_monitor_updated"),
+	snapshot: runtimeClaudeAccountUsageMonitorSnapshotSchema,
+});
+
 // v2 只给声明支持的连接发送；序号覆盖实体状态，业务通知继续使用既有独立消息。
 function runtimeEntityCollectionPatchSchema<Schema extends z.ZodType>(entity: Schema) {
 	return z.object({
@@ -4074,6 +4080,7 @@ export const runtimeStateStreamMessageSchema = z.discriminatedUnion("type", [
 	}),
 	runtimeStateStreamDailyWorkProgressStatisticsUpdatedMessageSchema,
 	runtimeStateStreamSystemLoadAndRuntimeStatusUpdatedMessageSchema,
+	runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema,
 	taskVisualizationArtifactsUpdatedMessageSchema,
 	taskVisualizationPreviewRequestedMessageSchema,
 	z.object({

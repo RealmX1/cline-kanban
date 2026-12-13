@@ -37,6 +37,7 @@ export interface ConversationTaskSessionSubscriptionSource extends ConversationR
 }
 
 import type {
+	RuntimeClaudeAccountUsageMonitorSnapshot,
 	RuntimeExplorationThreadGraphProjectionView,
 	RuntimeExploratoryFindingEntry,
 	RuntimeLiveTaskResourceUsageSnapshot,
@@ -161,6 +162,10 @@ export interface CreateRuntimeStateHubDependencies {
 
 export interface RuntimeStateHub {
 	broadcastSystemLoadAndRuntimeStatusUpdated: (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot) => void;
+	broadcastClaudeAccountUsageMonitorUpdated?: (snapshot: RuntimeClaudeAccountUsageMonitorSnapshot) => void;
+	registerTaskSessionSummaryObserver?: (
+		listener: (workspaceId: string, summary: RuntimeTaskSessionSummary) => void,
+	) => () => void;
 	broadcastDailyWorkProgressStatisticsUpdated?: (
 		revision: number,
 		changedParts?: Array<"progress" | "token_usage">,
@@ -1404,6 +1409,13 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		} catch {
 			// 档案是观察面：它的异常只影响取证，不影响广播。
 		}
+		for (const observer of taskSessionSummaryObservers) {
+			try {
+				observer(workspaceId, summary);
+			} catch {
+				// 附加观察器不得影响 summary 广播链路。
+			}
+		}
 		const pending =
 			pendingTaskSessionSummariesByWorkspaceId.get(workspaceId) ?? new Map<string, RuntimeTaskSessionSummary>();
 		pending.set(summary.taskId, summary);
@@ -1749,6 +1761,16 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 	};
 
+	const taskSessionSummaryObservers = new Set<(workspaceId: string, summary: RuntimeTaskSessionSummary) => void>();
+	const registerTaskSessionSummaryObserver = (
+		listener: (workspaceId: string, summary: RuntimeTaskSessionSummary) => void,
+	): (() => void) => {
+		taskSessionSummaryObservers.add(listener);
+		return () => {
+			taskSessionSummaryObservers.delete(listener);
+		};
+	};
+
 	// 每个 workspace 最近一次资源快照消息（已序列化）：新客户端连上时补发。
 	const latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId = new Map<string, string>();
 	let latestSerializedSystemLoadAndRuntimeStatusMessage: string | null = null;
@@ -1758,6 +1780,15 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		for (const client of runtimeStateClients) {
 			if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client))
 				sendSerializedRuntimeStateMessage(client, latestSerializedSystemLoadAndRuntimeStatusMessage);
+		}
+	};
+	let latestSerializedClaudeAccountUsageMonitorMessage: string | null = null;
+	const broadcastClaudeAccountUsageMonitorUpdated = (snapshot: RuntimeClaudeAccountUsageMonitorSnapshot): void => {
+		const payload = { type: "claude_account_usage_monitor_updated", snapshot } satisfies RuntimeStateStreamMessage;
+		latestSerializedClaudeAccountUsageMonitorMessage = JSON.stringify(payload);
+		for (const client of runtimeStateClients) {
+			if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client))
+				sendSerializedRuntimeStateMessage(client, latestSerializedClaudeAccountUsageMonitorMessage);
 		}
 	};
 	const broadcastTaskResourceUsageSnapshotsUpdated = (
@@ -2363,6 +2394,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					releaseRuntimeStateClientFromAwaitingInitialSnapshot(client, workspace.projectId);
 					if (latestSerializedSystemLoadAndRuntimeStatusMessage !== null)
 						sendSerializedRuntimeStateMessage(client, latestSerializedSystemLoadAndRuntimeStatusMessage);
+					if (latestSerializedClaudeAccountUsageMonitorMessage !== null)
+						sendSerializedRuntimeStateMessage(client, latestSerializedClaudeAccountUsageMonitorMessage);
 
 					if (client.readyState !== WebSocket.OPEN) {
 						cleanupRuntimeStateClient(client);
@@ -2808,6 +2841,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		broadcastQueuedTaskPromptDeliveriesUpdated,
 		broadcastTaskResourceUsageSnapshotsUpdated,
 		broadcastSystemLoadAndRuntimeStatusUpdated,
+		broadcastClaudeAccountUsageMonitorUpdated,
+		registerTaskSessionSummaryObserver,
 		closeBrowserConnectionsBecauseRuntimeIsRestarting: () => {
 			for (const client of runtimeStateClients) {
 				try {

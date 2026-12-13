@@ -7,6 +7,7 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { queryCurrentRuntimeAgentSessionPtyHostDiagnostics } from "../agent-session-pty-host/runtime-client/agent-session-pty-host-runtime-diagnostics";
+import type { ClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { agentSessionPtyHostDiagnosticsSchema } from "../core/agent-session-pty-host-diagnostics-contract";
 import {
 	getNativeBaseSystemPromptUnsupportedReason,
@@ -553,6 +554,18 @@ import {
 	projectWorkspaceStateForBrowser,
 } from "../core/browser-task-session-summary-projection";
 import {
+	claudeAccountUsageMonitorAcknowledgeAllAnomaliesRequestSchema,
+	claudeAccountUsageMonitorAcknowledgeAllAnomaliesResponseSchema,
+	claudeAccountUsageMonitorAcknowledgeAnomalyRequestSchema,
+	claudeAccountUsageMonitorAcknowledgeAnomalyResponseSchema,
+	claudeAccountUsageMonitorListHistoryRequestSchema,
+	claudeAccountUsageMonitorListHistoryResponseSchema,
+	claudeAccountUsageMonitorPollNowRequestSchema,
+	claudeAccountUsageMonitorPollNowResponseSchema,
+	claudeAccountUsageMonitorSettingsPatchSchema,
+	runtimeClaudeAccountUsageMonitorSnapshotSchema,
+} from "../core/claude-account-usage-monitor-contract";
+import {
 	type RuntimeCodexConversationStorageOperationRequest,
 	type RuntimeCodexConversationStorageOperationResponse,
 	runtimeCodexConversationStorageOperationRequestSchema,
@@ -959,6 +972,10 @@ export interface RuntimeTrpcContext {
 	dailyWorkProgressStatisticsApi?: Pick<
 		DailyWorkProgressStatisticsService,
 		"getSummary" | "getTokenUsageSummary" | "claimCelebrations" | "setWorkDayStart"
+	>;
+	claudeAccountUsageMonitorApi?: Pick<
+		ClaudeAccountUsageMonitorService,
+		"getSnapshot" | "listHistory" | "updateSettings" | "pollNow" | "acknowledgeAnomaly" | "acknowledgeAllAnomalies"
 	>;
 	taskVisualizationArtifactApi?: TaskVisualizationArtifactService;
 	// 跨实例认领：所属实例侧的迁出服务（受理来访实例的认领请求）。
@@ -2093,6 +2110,58 @@ const runtimeApplicationDailyWorkProgressStatisticsProcedureRouter = t.router({
 			if (!ctx.dailyWorkProgressStatisticsApi)
 				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "今日进展统计尚未就绪" });
 			return ctx.dailyWorkProgressStatisticsApi.setWorkDayStart(input);
+		}),
+});
+
+const runtimeApplicationClaudeAccountUsageMonitorProcedureRouter = t.router({
+	getSnapshot: localInstanceAdministrationProcedure
+		.output(runtimeClaudeAccountUsageMonitorSnapshotSchema)
+		.query(({ ctx }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return ctx.claudeAccountUsageMonitorApi.getSnapshot();
+		}),
+	listHistory: localInstanceAdministrationProcedure
+		.input(claudeAccountUsageMonitorListHistoryRequestSchema.optional())
+		.output(claudeAccountUsageMonitorListHistoryResponseSchema)
+		.query(({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return ctx.claudeAccountUsageMonitorApi.listHistory(
+				input ?? { sampleLimit: 50, anomalyLimit: 50, anomalyStatus: "all" },
+			);
+		}),
+	updateSettings: localInstanceAdministrationProcedure
+		.input(claudeAccountUsageMonitorSettingsPatchSchema)
+		.output(runtimeClaudeAccountUsageMonitorSnapshotSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return await ctx.claudeAccountUsageMonitorApi.updateSettings(input);
+		}),
+	pollNow: localInstanceAdministrationProcedure
+		.input(claudeAccountUsageMonitorPollNowRequestSchema.optional())
+		.output(claudeAccountUsageMonitorPollNowResponseSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return await ctx.claudeAccountUsageMonitorApi.pollNow(input ?? {});
+		}),
+	acknowledgeAnomaly: localInstanceAdministrationProcedure
+		.input(claudeAccountUsageMonitorAcknowledgeAnomalyRequestSchema)
+		.output(claudeAccountUsageMonitorAcknowledgeAnomalyResponseSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return ctx.claudeAccountUsageMonitorApi.acknowledgeAnomaly(input);
+		}),
+	acknowledgeAllAnomalies: localInstanceAdministrationProcedure
+		.input(claudeAccountUsageMonitorAcknowledgeAllAnomaliesRequestSchema.optional())
+		.output(claudeAccountUsageMonitorAcknowledgeAllAnomaliesResponseSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.claudeAccountUsageMonitorApi)
+				throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Claude 账号用量监测尚未就绪" });
+			return ctx.claudeAccountUsageMonitorApi.acknowledgeAllAnomalies(input ?? { status: "acknowledged" });
 		}),
 });
 
@@ -4702,6 +4771,7 @@ type RuntimeAppRouterProcedureRecord = {
 	globalMarkdownDraft: typeof runtimeApplicationGlobalMarkdownDraftProcedureRouter;
 	taskCommandExecution: typeof runtimeApplicationTaskCommandExecutionProcedureRouter;
 	dailyWorkProgressStatistics: typeof runtimeApplicationDailyWorkProgressStatisticsProcedureRouter;
+	claudeAccountUsageMonitor: typeof runtimeApplicationClaudeAccountUsageMonitorProcedureRouter;
 	notificationIntelligence: typeof runtimeApplicationNotificationIntelligenceProcedureRouter;
 	support: typeof runtimeApplicationSupportProcedureRouter;
 	taskEditorCreation: TaskEditorCreationRouter;
@@ -4726,6 +4796,7 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	globalMarkdownDraft: runtimeApplicationGlobalMarkdownDraftProcedureRouter,
 	taskCommandExecution: runtimeApplicationTaskCommandExecutionProcedureRouter,
 	dailyWorkProgressStatistics: runtimeApplicationDailyWorkProgressStatisticsProcedureRouter,
+	claudeAccountUsageMonitor: runtimeApplicationClaudeAccountUsageMonitorProcedureRouter,
 	notificationIntelligence: runtimeApplicationNotificationIntelligenceProcedureRouter,
 	support: runtimeApplicationSupportProcedureRouter,
 	taskEditorCreation: taskEditorCreationRouter,

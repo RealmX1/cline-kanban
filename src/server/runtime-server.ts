@@ -15,6 +15,7 @@ import { getTaskConversationHistoryCacheStore } from "../agent-session-history/t
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
 import { transferBacklogTaskStartReadinessIntentAfterMigration } from "../backlog-task-start-readiness/backlog-task-start-readiness-service";
+import { createClaudeAccountUsageMonitorService } from "../claude-account-usage-monitor/claude-account-usage-monitor-service";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentSessionSummaryDrivenByAcpProtocol } from "../core/agent-catalog";
 import type {
 	RuntimeAgentSessionCountsAffectedByRuntimeExit,
@@ -468,6 +469,28 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			deps.runtimeStateHub.broadcastDailyWorkProgressStatisticsUpdated?.(tokenUsageRevision, ["token_usage"]),
 		warn: deps.warn,
 	});
+	const claudeAccountUsageMonitorStorageRoot =
+		process.env.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT?.trim() ||
+		join(getRuntimeHomePath(), "claude-account-usage-monitor");
+	const claudeAccountUsageMonitorService = createClaudeAccountUsageMonitorService({
+		storageDatabasePath: join(claudeAccountUsageMonitorStorageRoot, "monitor-v1.sqlite3"),
+		probeWorkingDirectoryPath: join(claudeAccountUsageMonitorStorageRoot, "probe-cwd"),
+		listKanbanSessionSummaries: () =>
+			Array.from(
+				new Set([
+					...deps.workspaceRegistry.listManagedWorkspaces().map(({ workspaceId }) => workspaceId),
+					...acpTaskSessionServiceByWorkspaceId.keys(),
+				]),
+			).flatMap((workspaceId) =>
+				listProjectRuntimeSessionSummaries(workspaceId).map((summary) => ({ workspaceId, summary })),
+			),
+		onSnapshotUpdated: (snapshot) => deps.runtimeStateHub.broadcastClaudeAccountUsageMonitorUpdated?.(snapshot),
+		warn: deps.warn,
+	});
+	const unregisterClaudeAccountUsageMonitorSessionSummaryObserver =
+		deps.runtimeStateHub.registerTaskSessionSummaryObserver?.((workspaceId, summary) => {
+			claudeAccountUsageMonitorService.observeKanbanSessionSummaries([{ workspaceId, summary }]);
+		});
 	const taskVisualizationArtifactApi = new TaskVisualizationArtifactService({
 		resolveWorkspaceScope: async (workspaceId) => {
 			const workspace = await resolveRegisteredWorkspaceScopeByIdWithoutGitProbe(workspaceId);
@@ -2108,6 +2131,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					: null,
 			taskCommandExecutionApi,
 			dailyWorkProgressStatisticsApi: dailyWorkProgressStatisticsService,
+			claudeAccountUsageMonitorApi: claudeAccountUsageMonitorService,
 			taskIndexingSupportApi,
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
@@ -2760,6 +2784,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskVisualizationArtifactApi.stop(),
 			taskLookupConversationApi.close(),
 			dailyWorkProgressStatisticsService.close(),
+			Promise.resolve().then(() => {
+				unregisterClaudeAccountUsageMonitorSessionSummaryObserver?.();
+				return claudeAccountUsageMonitorService.close();
+			}),
 			taskIndexingSupportApi.close(),
 			taskMainSessionHandoverApi.close(),
 			promptDraftUsageService.close(),
@@ -2891,6 +2919,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	taskWorktreeDiskUsageMeasurementMonitor.start();
 	promptDraftUsageService.startInitialHistoricalBackfill();
 	dailyWorkProgressStatisticsService.start();
+	claudeAccountUsageMonitorService.start();
 
 	return {
 		url,

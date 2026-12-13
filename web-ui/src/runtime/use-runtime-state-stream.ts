@@ -46,6 +46,7 @@ import type {
 	RuntimeWorkspaceStateResponse,
 } from "@/runtime/types";
 import { fetchWorkspaceState } from "@/runtime/workspace-state-query";
+import { observeClaudeAccountUsageMonitorSnapshot } from "@/stores/claude-account-usage-monitor-store";
 import {
 	observeRuntimeSystemLoadAndRuntimeStatusSnapshot,
 	updateRuntimeSystemStatusStreamConnectionState,
@@ -835,6 +836,10 @@ export function useRuntimeStateStream(
 					if (!payload) return;
 					if (payload.type === "system_load_and_runtime_status_updated") {
 						observeRuntimeSystemLoadAndRuntimeStatusSnapshot(payload.snapshot);
+						return;
+					}
+					if (payload.type === "claude_account_usage_monitor_updated") {
+						observeClaudeAccountUsageMonitorSnapshot(payload.snapshot);
 						return;
 					}
 					if (payload.type === "agent_session_pty_host_diagnostics_updated") {
