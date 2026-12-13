@@ -3,6 +3,7 @@ import type { RuntimeConfigState } from "../config/runtime-config";
 import { getRuntimeLaunchSupportedAgentCatalog, RUNTIME_AGENT_CATALOG } from "../core/agent-catalog";
 import {
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 	type RuntimeAgentDefinition,
 	type RuntimeAgentId,
 	type RuntimeConfigResponse,
@@ -114,6 +115,8 @@ export function buildRuntimeConfigResponse(runtimeConfig: RuntimeConfigState): R
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 			runtimeConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes ?? 60,
 		agentSessionPtyHostEnablementPreference: runtimeConfig.agentSessionPtyHostEnablementPreference,
+		agentWorkspaceTrustPolicy:
+			runtimeConfig.agentWorkspaceTrustPolicy ?? DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 		antigravityAutoCompactOverride:
 			runtimeConfig.antigravityAutoCompactOverride === undefined
 				? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE
