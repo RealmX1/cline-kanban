@@ -88,7 +88,10 @@ it("便签经真实路由、文件锁和持久化跨 API 重建恢复，移列�
 		const restored = await restartedCaller.taskCardAction.readTaskCardWithBoardColumn(base);
 		expect(restored.taskCardLookupOutcome).toBe("task_card_found_on_workspace_board");
 		if (restored.taskCardLookupOutcome !== "task_card_found_on_workspace_board") throw new Error("缺失任务");
-		expect(restored.taskCardSnapshot.taskCard.taskStickerEntries?.[0]?.isCollapsed).toBe(true);
+		expect(
+			restored.taskCardSnapshot.taskCard.taskStickerEntries?.find((entry) => entry.taskStickerEntryId === "first")
+				?.isCollapsed,
+		).toBe(true);
 		expect(restored.taskCardSnapshot.taskCard.taskStickerEntries).toHaveLength(2);
 		await restartedCaller.taskCardAction.moveTaskCardBetweenNonTrashColumnsWithoutSessionSideEffects({
 			...base,
