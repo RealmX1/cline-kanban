@@ -7,6 +7,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Command } from "commander";
+import { projectCompactDeploymentAnalyzeOutput } from "../commands/cli-compact-output-projection";
 import { taskCommandExecutionSpecificationSchema } from "../core/task-command-execution-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
@@ -722,8 +723,14 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 	program
 		.command("analyze")
 		.requiredOption("--execution-directory <paths...>")
-		.action(async (options: { executionDirectory: string[] }) => {
-			printResult({ ok: true, ...(await analyzeLocalDeploymentExecutions(options.executionDirectory)) });
+		.option("--verbose", "Print full unfiltered analysis payload.")
+		.action(async (options: { executionDirectory: string[]; verbose?: boolean }) => {
+			printResult(
+				projectCompactDeploymentAnalyzeOutput(
+					{ ok: true, ...(await analyzeLocalDeploymentExecutions(options.executionDirectory)) },
+					{ verbose: options.verbose },
+				),
+			);
 		});
 	program
 		.command("verify-backup")
