@@ -64,7 +64,7 @@ import {
 } from "./antigravity-auto-compact-override-env";
 import { forkAntigravityNativeConversationSession } from "./antigravity-native-session-fork";
 import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
-import { resolveAntigravityWorktreeTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
+import { resolveAntigravityTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
 import {
 	hasExplicitCodexConversationSelectionForRestart,
@@ -80,6 +80,10 @@ import {
 } from "./codex-hook-config";
 import { createHookRuntimeEnv } from "./hook-runtime-context";
 import { isKanbanTaskWorktreeWorkingDirectoryPath } from "./kanban-task-worktree-working-directory-path";
+import {
+	evaluateKanbanWorkspaceTrustDecisionSync,
+	resolveDirectoryOverridePathPreservingSymlinkSemanticsSync,
+} from "./kanban-workspace-trust-policy";
 import { seedKanbanManagedKimiCodeHome } from "./kimi-hook-config";
 import { resolveKimiLaunchDefaultModelId } from "./kimi-latest-managed-stable-model-selection";
 import { hasKimiInteractivePrompt } from "./kimi-readiness";
@@ -177,6 +181,11 @@ export interface AgentAdapterLaunchInput {
 		startInPlanMode: boolean;
 	};
 	antigravityAutoCompactOverridePolicy?: AntigravityAutoCompactOverridePolicy;
+	// 统一 Workspace Trust 策略判定结果（由 session-manager 在启动前计算）；缺省时回退为仅受管 worktree，
+	// 保持对直接调用 prepareAgentLaunch 的既有单测兼容。
+	shouldAutoTrustWorkspaceDirectory?: boolean;
+	// 当适配器参数覆盖实际工作目录（如 Cursor `--workspace`）时，按最终生效目录同步重算信任策略。
+	resolveShouldAutoTrustWorkspaceDirectory?: (effectiveDirectoryPath: string) => boolean;
 	codexConversationStorageHomeDirectoryPath?: string;
 	terminalAgentModelOverrideSettings?: RuntimeTaskTerminalAgentModelOverrideSettings;
 }
@@ -223,6 +232,9 @@ export interface PreparedAgentLaunch {
 	antigravitySeededConversationPurpose?: "initialization" | "fork";
 	// Antigravity 原生复刻在 spawn 前已落盘的独立子会话 ID；供 session-manager 在 spawn 时立即盖章身份。
 	antigravityForkedChildConversationId?: string;
+	// 当启动参数覆盖了实际打开的工作目录（如 Codex `-C`/`--cd`、Cursor `--workspace`）时，回传最终生效目录，
+	// 供 session-manager 以同一目录重新对齐 Workspace Trust 判定。
+	effectiveWorkingDirectoryPath?: string;
 }
 
 interface HookContext {
@@ -254,6 +266,93 @@ function resolveHookContext(input: AgentAdapterLaunchInput): HookContext | null 
 		taskId: input.taskId,
 		workspaceId,
 	};
+}
+
+function resolveShouldAutoTrustWorkspaceDirectory(input: AgentAdapterLaunchInput): boolean {
+	return input.shouldAutoTrustWorkspaceDirectory ?? isKanbanTaskWorktreeWorkingDirectoryPath(input.cwd);
+}
+
+function resolveShouldAutoTrustWorkspaceDirectoryForPath(
+	input: AgentAdapterLaunchInput,
+	effectiveDirectoryPath: string,
+): boolean {
+	if (input.resolveShouldAutoTrustWorkspaceDirectory) {
+		return input.resolveShouldAutoTrustWorkspaceDirectory(effectiveDirectoryPath);
+	}
+	if (effectiveDirectoryPath === input.cwd && input.shouldAutoTrustWorkspaceDirectory !== undefined) {
+		return input.shouldAutoTrustWorkspaceDirectory;
+	}
+	return evaluateKanbanWorkspaceTrustDecisionSync({ cwd: effectiveDirectoryPath }).trusted;
+}
+
+function resolveEffectiveCodexWorkingDirectoryPath(args: readonly string[], fallbackCwd: string): string {
+	let overrideDir: string | null = null;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === "--") {
+			break;
+		}
+		if (arg === "-C" || arg === "--cd") {
+			const nextValue = args[++index];
+			if (nextValue !== undefined && nextValue.trim().length > 0) {
+				overrideDir = nextValue;
+			}
+			continue;
+		}
+		if (arg.startsWith("--cd=")) {
+			const value = arg.slice(5);
+			if (value.trim().length > 0) {
+				overrideDir = value;
+			}
+			continue;
+		}
+		if (arg.startsWith("-C") && arg.length > 2) {
+			const value = arg.slice(2).replace(/^=/u, "");
+			if (value.trim().length > 0) {
+				overrideDir = value;
+			}
+			continue;
+		}
+		if (
+			arg === "-c" ||
+			arg === "--config" ||
+			CODEX_CLI_OPTIONS_WITH_VALUES.has(arg) ||
+			arg === "--remote" ||
+			arg === "--remote-auth-token-env" ||
+			arg === "--local-provider"
+		) {
+			index += 1;
+		}
+	}
+	return overrideDir !== null
+		? resolveDirectoryOverridePathPreservingSymlinkSemanticsSync(fallbackCwd, overrideDir)
+		: fallbackCwd;
+}
+
+function resolveEffectiveCursorWorkspaceDirectoryPath(args: readonly string[], fallbackCwd: string): string {
+	let overrideDir: string | null = null;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === "--") {
+			break;
+		}
+		if (arg === "--workspace") {
+			const nextValue = args[++index];
+			if (nextValue !== undefined && nextValue.trim().length > 0) {
+				overrideDir = nextValue;
+			}
+			continue;
+		}
+		if (arg.startsWith("--workspace=")) {
+			const value = arg.slice("--workspace=".length);
+			if (value.trim().length > 0) {
+				overrideDir = value;
+			}
+		}
+	}
+	return overrideDir !== null
+		? resolveDirectoryOverridePathPreservingSymlinkSemanticsSync(fallbackCwd, overrideDir)
+		: fallbackCwd;
 }
 
 function buildHookCommand(event: RuntimeHookEvent, metadata?: HookCommandMetadata): string {
@@ -1784,6 +1883,7 @@ const codexAdapter: AgentSessionAdapter = {
 		} else if (trimmed) {
 			codexArgs.push(trimmed);
 		}
+		const effectiveWorkingDirectoryPath = resolveEffectiveCodexWorkingDirectoryPath(codexArgs, input.cwd);
 		const resumesSession =
 			continuesWithoutNewPrompt ||
 			(!continuesWithoutNewPrompt &&
@@ -1813,6 +1913,7 @@ const codexAdapter: AgentSessionAdapter = {
 			deferredStartupPromptText,
 			// resume 与 fork 都会把既有会话的 transcript 重播进新 TUI（见 PreparedAgentLaunch 同名字段）。
 			resumesPriorAgentConversation: resumesSession || forksSession,
+			effectiveWorkingDirectoryPath,
 			...resolveAgentOutputTransitionDetectionForAgentId("codex"),
 		};
 	},
@@ -1851,7 +1952,11 @@ const cursorAdapter: AgentSessionAdapter = {
 		let args = setModelCliOption(input.args, explicitModelId ?? (await resolveCursorLaunchDefaultModelId()));
 		const env: Record<string, string | undefined> = {};
 
-		if (!hasCliOption(args, "--workspace")) {
+		const hasExplicitWorkspaceOption = hasCliOption(args, "--workspace");
+		const effectiveWorkingDirectoryPath = hasExplicitWorkspaceOption
+			? resolveEffectiveCursorWorkspaceDirectoryPath(args, input.cwd)
+			: input.cwd;
+		if (!hasExplicitWorkspaceOption) {
 			args.push("--workspace", input.cwd);
 		}
 
@@ -1867,9 +1972,11 @@ const cursorAdapter: AgentSessionAdapter = {
 		}
 
 		// 未信任的 cwd 上，交互模式会先弹 Workspace Trust 对话框，prompt 要等应答后才提交（`--force` 跳不过，
-		// 只有 `--trust` 能）。kanban 从不应答它，于是 8ef28 / aa23d 这类任务的首轮从未落盘，之后每次续跑都撞
-		// `No previous chats found.`。范围与 Claude 自动信任一致：只替 kanban 自己的 task worktree 做主。
-		if (isKanbanTaskWorktreeWorkingDirectoryPath(input.cwd) && !hasCliOption(args, "--trust")) {
+		// 只有 `--trust` 能）。按 Cursor 最终生效的 `--workspace` 目录与统一 Workspace Trust 策略决定是否追加 `--trust`。
+		if (
+			resolveShouldAutoTrustWorkspaceDirectoryForPath(input, effectiveWorkingDirectoryPath) &&
+			!hasCliOption(args, "--trust")
+		) {
 			args.push("--trust");
 		}
 
@@ -1917,6 +2024,7 @@ const cursorAdapter: AgentSessionAdapter = {
 			args,
 			env,
 			resumesPriorAgentConversation,
+			effectiveWorkingDirectoryPath,
 		};
 	},
 };
@@ -2002,9 +2110,10 @@ const antigravityAdapter: AgentSessionAdapter = {
 			(process.platform === "win32"
 				? (input.env?.USERPROFILE ?? process.env.USERPROFILE)
 				: (input.env?.HOME ?? process.env.HOME)) || homedir();
-		const worktreeTrustedWorkspaces = await resolveAntigravityWorktreeTrustedWorkspacesForSession({
+		const worktreeTrustedWorkspaces = await resolveAntigravityTrustedWorkspacesForSession({
 			cwd: input.cwd,
 			homeDirectoryPath: homeDirectory,
+			shouldTrustDirectory: resolveShouldAutoTrustWorkspaceDirectory(input),
 			existingTrustedWorkspaces: collectAntigravityTrustedWorkspacesFromSettingsObjects(
 				mergedArguments.userSettingsObjects,
 			),
@@ -2905,8 +3014,8 @@ const kimiAdapter: AgentSessionAdapter = {
 			// 会话中途自升级会打断托管会话（tui.toml [upgrade] auto_install 默认开）；关掉它。
 			KIMI_CLI_NO_AUTO_UPDATE: "1",
 		};
-		if (isKanbanTaskWorktreeWorkingDirectoryPath(input.cwd) && processEnv.KIMI_CODE_TRUST_WORKSPACE === undefined) {
-			// Kanban 创建的任务工作树沿用源仓库信任；只作用于该进程，不改用户永久信任记录。
+		if (resolveShouldAutoTrustWorkspaceDirectory(input) && processEnv.KIMI_CODE_TRUST_WORKSPACE === undefined) {
+			// 按 Kanban 统一 Workspace Trust 策略声明进程级信任；保留外部显式覆盖，不改用户永久信任记录。
 			env.KIMI_CODE_TRUST_WORKSPACE = "1";
 		}
 

@@ -4881,10 +4881,15 @@ export const runtimeAntigravityAutoCompactOverrideSchema = z
 	})
 	.transform((value) => normalizeAntigravityAutoCompactOverride(value) as string);
 
+export const DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY = "worktrees_and_registered_projects" as const;
+export const runtimeAgentWorkspaceTrustPolicySchema = z.enum(["worktrees_and_registered_projects", "allow_all"]);
+export type RuntimeAgentWorkspaceTrustPolicy = z.infer<typeof runtimeAgentWorkspaceTrustPolicySchema>;
+
 export const runtimeConfigResponseSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+	agentWorkspaceTrustPolicy: runtimeAgentWorkspaceTrustPolicySchema.optional(),
 	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
 	// 当全局 config.json 尚未显式配置该键、且宿主进程环境里存在非空 AGY_CLI_AUTO_COMPACT_OVERRIDE 时暴露给界面，
 	// 让设置页展示真实生效值并允许用户直接显式保存以覆盖宿主变量。
@@ -4923,6 +4928,7 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+	agentWorkspaceTrustPolicy: runtimeAgentWorkspaceTrustPolicySchema.optional(),
 	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
 	selectedAgentId: runtimeAgentIdSchema.optional(),
 	selectedShortcutLabel: z.string().nullable().optional(),

@@ -727,6 +727,59 @@ describe("cursorAdapter", () => {
 			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
 		});
 		expect(userRepositoryLaunch.args).not.toContain("--trust");
+
+		const policyTrustedRepositoryLaunch = await prepareAgentLaunch({
+			taskId: "task-cursor-registered-project-trust",
+			agentId: "cursor",
+			binary: "cursor-agent",
+			args: [],
+			cwd: join(homeDirectoryPath, "Documents", "GitHub", "review-validate-fix"),
+			prompt: "Implement the feature",
+			shouldAutoTrustWorkspaceDirectory: true,
+			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
+		});
+		expect(policyTrustedRepositoryLaunch.args).toContain("--trust");
+
+		const explicitlyUntrustedWorktreeLaunch = await prepareAgentLaunch({
+			taskId: "task-cursor-explicitly-untrusted",
+			agentId: "cursor",
+			binary: "cursor-agent",
+			args: [],
+			cwd: join(homeDirectoryPath, ".cline", "worktrees", "8ef28", "review-validate-fix"),
+			prompt: "Implement the feature",
+			shouldAutoTrustWorkspaceDirectory: false,
+			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
+		});
+		expect(explicitlyUntrustedWorktreeLaunch.args).not.toContain("--trust");
+
+		// 当 args 显式通过 --workspace 覆盖目标目录时，按最终生效目录判定是否追加 --trust，绝不沿用原 cwd 的信任放行外部目录
+		const registeredRepoPath = join(homeDirectoryPath, "Documents", "GitHub", "review-validate-fix");
+		const externalWorkspacePath = join(homeDirectoryPath, "outside-unregistered");
+		const overriddenToUntrustedLaunch = await prepareAgentLaunch({
+			taskId: "task-cursor-workspace-override-untrusted",
+			agentId: "cursor",
+			binary: "cursor-agent",
+			args: ["--workspace", externalWorkspacePath],
+			cwd: registeredRepoPath,
+			prompt: "Implement the feature",
+			shouldAutoTrustWorkspaceDirectory: true,
+			resolveShouldAutoTrustWorkspaceDirectory: (dir) => dir === registeredRepoPath,
+			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
+		});
+		expect(overriddenToUntrustedLaunch.args).not.toContain("--trust");
+
+		const overriddenToTrustedLaunch = await prepareAgentLaunch({
+			taskId: "task-cursor-workspace-override-trusted",
+			agentId: "cursor",
+			binary: "cursor-agent",
+			args: [`--workspace=${externalWorkspacePath}`],
+			cwd: registeredRepoPath,
+			prompt: "Implement the feature",
+			shouldAutoTrustWorkspaceDirectory: true,
+			resolveShouldAutoTrustWorkspaceDirectory: () => true,
+			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
+		});
+		expect(overriddenToTrustedLaunch.args).toContain("--trust");
 	});
 });
 
@@ -2725,22 +2778,34 @@ describe("prepareAgentLaunch hook strategies", () => {
 
 describe("Kimi 原生权限参数与任务权限档位", () => {
 	it.each([
-		{ managed: true, explicitTrust: undefined, expectedTrust: "1" },
-		{ managed: false, explicitTrust: undefined, expectedTrust: undefined },
-		{ managed: true, explicitTrust: "0", expectedTrust: undefined },
-	])("仅任务工作树自动使用原生进程级信任 ($managed / $explicitTrust)", async (testCase) => {
-		const home = setupTempHome();
-		vi.stubEnv("KIMI_CODE_TRUST_WORKSPACE", undefined);
-		const launch = await prepareAgentLaunch({
-			taskId: "kimi-owned-worktree-trust",
-			agentId: "kimi",
-			args: ["--model", "isolated-model"],
-			cwd: testCase.managed ? join(home, ".cline", "worktrees", "isolated-task", "repository") : "/user-project",
-			prompt: "",
-			env: { KIMI_CODE_TRUST_WORKSPACE: testCase.explicitTrust },
-		});
-		expect(launch.env.KIMI_CODE_TRUST_WORKSPACE).toBe(testCase.expectedTrust);
-	});
+		{ managed: true, shouldAutoTrustWorkspaceDirectory: undefined, explicitTrust: undefined, expectedTrust: "1" },
+		{
+			managed: false,
+			shouldAutoTrustWorkspaceDirectory: undefined,
+			explicitTrust: undefined,
+			expectedTrust: undefined,
+		},
+		{ managed: true, shouldAutoTrustWorkspaceDirectory: undefined, explicitTrust: "0", expectedTrust: undefined },
+		{ managed: false, shouldAutoTrustWorkspaceDirectory: true, explicitTrust: undefined, expectedTrust: "1" },
+		{ managed: false, shouldAutoTrustWorkspaceDirectory: true, explicitTrust: "0", expectedTrust: undefined },
+		{ managed: true, shouldAutoTrustWorkspaceDirectory: false, explicitTrust: undefined, expectedTrust: undefined },
+	])(
+		"按统一 Workspace Trust 策略声明 Kimi 进程级信任 ($managed / $shouldAutoTrustWorkspaceDirectory / $explicitTrust)",
+		async (testCase) => {
+			const home = setupTempHome();
+			vi.stubEnv("KIMI_CODE_TRUST_WORKSPACE", undefined);
+			const launch = await prepareAgentLaunch({
+				taskId: "kimi-owned-worktree-trust",
+				agentId: "kimi",
+				args: ["--model", "isolated-model"],
+				cwd: testCase.managed ? join(home, ".cline", "worktrees", "isolated-task", "repository") : "/user-project",
+				prompt: "",
+				shouldAutoTrustWorkspaceDirectory: testCase.shouldAutoTrustWorkspaceDirectory,
+				env: { KIMI_CODE_TRUST_WORKSPACE: testCase.explicitTrust },
+			});
+			expect(launch.env.KIMI_CODE_TRUST_WORKSPACE).toBe(testCase.expectedTrust);
+		},
+	);
 
 	it("catalog 的自主权限参数使用 Never Ask", () => {
 		expect(RUNTIME_AGENT_CATALOG.find(({ id }) => id === "kimi")?.autonomousArgs).toEqual(["--auto"]);

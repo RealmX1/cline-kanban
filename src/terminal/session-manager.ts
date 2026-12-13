@@ -106,6 +106,7 @@ import type {
 	RuntimeAgentSessionReclamationOutcome,
 	RuntimeAgentSessionTransport,
 	RuntimeAgentWorkProgressEntry,
+	RuntimeAgentWorkspaceTrustPolicy,
 	RuntimeLastAgentConversationPromptCacheReferenceObservation,
 	RuntimeLastConversationProgressObservation,
 	RuntimeLastEffectiveAgentConversationActivityObservation,
@@ -130,7 +131,7 @@ import type {
 	TerminalInputBoxStashFidelity,
 	TerminalInputBoxStashOutcome,
 } from "../core/api-contract";
-import { runtimeTaskSessionSummarySchema } from "../core/api-contract";
+import { DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY, runtimeTaskSessionSummarySchema } from "../core/api-contract";
 import {
 	buildCodexNativeAgentTurnExecutionIdentity,
 	buildCodexNativeAgentTurnExecutionSemanticGuard,
@@ -289,6 +290,7 @@ import {
 } from "./claude-readiness";
 import {
 	hasClaudeWorkspaceTrustPrompt,
+	isClaudeOutputPastWorkspaceTrustPrompt,
 	shouldAutoConfirmClaudeWorkspaceTrust,
 	stopWorkspaceTrustTimers,
 	WORKSPACE_TRUST_CONFIRM_DELAY_MS,
@@ -342,7 +344,11 @@ import {
 	type HarnessBackgroundSessionReclaimWatchState,
 } from "./harness-background-session-reclaim-watch-after-unsafe-resume-refusal";
 import { buildTerminalEnvironment } from "./kanban-pty-child-process-terminal-environment";
-import { isKanbanTaskWorktreeWorkingDirectoryPath } from "./kanban-task-worktree-working-directory-path";
+import {
+	evaluateKanbanWorkspaceTrustDecisionSync,
+	type KanbanWorkspaceTrustDecision,
+	loadRegisteredProjectPathsSafely,
+} from "./kanban-workspace-trust-policy";
 import {
 	hasKimiInteractivePrompt,
 	hasKimiStartupPromptReady,
@@ -1529,6 +1535,8 @@ export interface TerminalSessionManagerOptions {
 		capacityEnabled: boolean;
 	}>;
 	readAntigravityAutoCompactOverridePolicy?: () => Promise<AntigravityAutoCompactOverridePolicy>;
+	readAgentWorkspaceTrustPolicy?: () => Promise<RuntimeAgentWorkspaceTrustPolicy>;
+	listRegisteredProjectPaths?: () => Promise<readonly string[]>;
 
 	enableManagedTaskPromptDeliveryRecording?: boolean;
 	deliverCodexNativePromptWithoutChangingComposer?: typeof deliverCodexNativePromptWithoutChangingComposer;
@@ -5587,6 +5595,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			shouldInspectOutputForTransition: outputTransitionDetection.shouldInspectOutputForTransition ?? null,
 			awaitingCodexPromptAfterEnter: carriedFields?.awaitingCodexPromptAfterEnter ?? false,
 			autoConfirmedWorkspaceTrust: carriedFields?.autoConfirmedWorkspaceTrust ?? false,
+			// 热接管严格继承接管记录中已冻结的授权决定，缺省（旧版记录）保守按 false 处理，
+			// 绝不拿 summary.workspacePath 重算（避免 --cd 覆盖到外部目录时被误授权自动回车）。
+			autoConfirmWorkspaceTrustAllowed: carriedFields?.autoConfirmWorkspaceTrustAllowed === true,
 			workspaceTrustConfirmTimer: null,
 			startupReadinessDeadlineAt: carriedFields?.startupReadinessDeadlineAt ?? null,
 			startupReadinessTimer: null,
@@ -6700,6 +6711,33 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return request;
 	}
 
+	private async resolveWorkspaceTrustPreflightForStartRequest(
+		request: Pick<StartTaskSessionRequest, "cwd" | "projectPath">,
+	): Promise<{
+		policy: RuntimeAgentWorkspaceTrustPolicy;
+		registeredProjectPaths: readonly string[];
+		decision: KanbanWorkspaceTrustDecision;
+	}> {
+		const policy =
+			(await this.terminalSessionManagerOptions.readAgentWorkspaceTrustPolicy?.()) ??
+			DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY;
+		const registeredProjectPaths =
+			policy === "allow_all"
+				? []
+				: await loadRegisteredProjectPathsSafely(this.terminalSessionManagerOptions.listRegisteredProjectPaths);
+		const decision = evaluateKanbanWorkspaceTrustDecisionSync({
+			cwd: request.cwd,
+			policy,
+			projectPath: request.projectPath,
+			registeredProjectPaths,
+		});
+		return {
+			policy,
+			registeredProjectPaths,
+			decision,
+		};
+	}
+
 	private async startTaskSessionHoldingPerTaskStartAndCodexStorageExclusivity(
 		request: StartTaskSessionRequest,
 		taskSessionStartOrigin: TaskSessionStartOrigin,
@@ -6707,6 +6745,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 		pendingUserDecisionKindBeforeProcessRestart?: RuntimeTaskSessionUserTurnKind | null,
 		isTaskSessionStartStillRequested?: () => boolean,
 		preflightAntigravityAutoCompactOverridePolicy?: AntigravityAutoCompactOverridePolicy,
+		preflightWorkspaceTrustResolution?: {
+			policy: RuntimeAgentWorkspaceTrustPolicy;
+			registeredProjectPaths: readonly string[];
+			decision: KanbanWorkspaceTrustDecision;
+		},
 	): Promise<RuntimeTaskSessionSummary> {
 		const { taskSessionStartRequestId, taskSessionStartRequestStartedAtIso } = arrival;
 		this.admitTaskProcessLaunch(
@@ -6808,7 +6851,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		}
 
 		const stoppedPriorActiveProcess = Boolean(entry.active);
-		// Antigravity 的自动压缩阈值策略属于只读全局配置，须在停掉旧 PTY 之前完成读取：
+		// Antigravity 的自动压缩阈值策略与跨 Harness 工作区信任策略属于只读全局配置，须在停掉旧 PTY 之前完成读取：
 		// 若全局 config.json 损坏，重启应原样失败而不误杀仍在运行的旧会话。
 		const antigravityAutoCompactOverridePolicy =
 			request.agentId === "antigravity"
@@ -6816,6 +6859,16 @@ export class TerminalSessionManager implements TerminalSessionService {
 					(await this.terminalSessionManagerOptions.readAntigravityAutoCompactOverridePolicy?.()))
 				: undefined;
 		if (isTaskSessionStartCancelled()) return cloneSummary(entry.summary);
+		const workspaceTrustResolution =
+			preflightWorkspaceTrustResolution ?? (await this.resolveWorkspaceTrustPreflightForStartRequest(request));
+		if (isTaskSessionStartCancelled()) return cloneSummary(entry.summary);
+		const evaluateWorkspaceTrustForDirectory = (effectiveDirectoryPath: string): KanbanWorkspaceTrustDecision =>
+			evaluateKanbanWorkspaceTrustDecisionSync({
+				cwd: effectiveDirectoryPath,
+				policy: workspaceTrustResolution.policy,
+				projectPath: request.projectPath,
+				registeredProjectPaths: workspaceTrustResolution.registeredProjectPaths,
+			});
 
 		if (entry.active) {
 			stopWorkspaceTrustTimers(entry.active);
@@ -6958,6 +7011,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 				taskConversationMode: request.taskConversationMode,
 				env: request.env,
 				antigravityAutoCompactOverridePolicy,
+				shouldAutoTrustWorkspaceDirectory: workspaceTrustResolution.decision.trusted,
+				resolveShouldAutoTrustWorkspaceDirectory: (effectiveDirectoryPath) =>
+					evaluateWorkspaceTrustForDirectory(effectiveDirectoryPath).trusted,
 				codexConversationStorageHomeDirectoryPath:
 					request.agentId === "codex" ? request.env?.CODEX_HOME : undefined,
 				workspaceId: request.workspaceId,
@@ -7430,14 +7486,32 @@ export class TerminalSessionManager implements TerminalSessionService {
 			});
 		}
 
+		const effectiveWorkspaceTrustCwd = launch.effectiveWorkingDirectoryPath ?? request.cwd;
+		const effectiveWorkspaceTrustDecision =
+			effectiveWorkspaceTrustCwd === request.cwd
+				? workspaceTrustResolution.decision
+				: evaluateWorkspaceTrustForDirectory(effectiveWorkspaceTrustCwd);
+		const shouldAutoConfirmWorkspaceTrust =
+			shouldAutoConfirmClaudeWorkspaceTrust(
+				request.agentId,
+				effectiveWorkspaceTrustCwd,
+				effectiveWorkspaceTrustDecision.trusted,
+			) ||
+			shouldAutoConfirmCodexWorkspaceTrust(
+				request.agentId,
+				effectiveWorkspaceTrustCwd,
+				effectiveWorkspaceTrustDecision.trusted,
+			) ||
+			(hasCodexLaunchSignature && effectiveWorkspaceTrustDecision.trusted);
 		const active: ActiveProcessState = {
 			session,
 			workspaceTrustBuffer:
-				shouldAutoConfirmClaudeWorkspaceTrust(request.agentId, request.cwd) ||
-				shouldAutoConfirmCodexWorkspaceTrust(request.agentId, request.cwd) ||
+				shouldAutoConfirmWorkspaceTrust ||
+				request.agentId === "codex" ||
 				hasCodexLaunchSignature ||
+				request.agentId === "claude" ||
 				request.agentId === "kimi" ||
-				(request.agentId === "antigravity" && !isKanbanTaskWorktreeWorkingDirectoryPath(request.cwd))
+				(request.agentId === "antigravity" && !effectiveWorkspaceTrustDecision.trusted)
 					? ""
 					: null,
 			cols,
@@ -7458,6 +7532,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			shouldInspectOutputForTransition: launch.shouldInspectOutputForTransition ?? null,
 			awaitingCodexPromptAfterEnter: false,
 			autoConfirmedWorkspaceTrust: false,
+			autoConfirmWorkspaceTrustAllowed: shouldAutoConfirmWorkspaceTrust,
 			workspaceTrustConfirmTimer: null,
 			startupReadinessDeadlineAt:
 				AGENT_IDS_WITH_STARTUP_READINESS_DEADLINE_FALLBACK.has(request.agentId) && launch.deferredStartupPromptText
@@ -7798,8 +7873,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const entry = this.entries.get(taskId);
 		if (entry?.summary.agentId === "kimi") return;
 		if (entry?.summary.agentId === "antigravity") {
-			// Antigravity 的 task worktree 已通过单次 --settings trustedWorkspaces 跳过信任弹窗；
-			// 非 worktree 目录绝不自动确认，但出现信任弹窗时标为 attention 提醒用户操作。
+			// Antigravity 受信任目录已通过单次 --settings trustedWorkspaces 跳过信任弹窗；
+			// 未受信任目录绝不自动确认，但出现信任弹窗时标为 attention 提醒用户操作。
 			if (
 				!active.antigravityNativeConversationObserved &&
 				!active.antigravityStartupContext?.composerReady &&
@@ -7828,6 +7903,21 @@ export class TerminalSessionManager implements TerminalSessionService {
 		const hasClaudePrompt = hasClaudeWorkspaceTrustPrompt(active.workspaceTrustBuffer);
 		const hasCodexPrompt = hasCodexWorkspaceTrustPrompt(active.workspaceTrustBuffer);
 		if (!hasClaudePrompt && !hasCodexPrompt) {
+			// 一旦 Claude / Codex 在无信任弹窗的前提下已进入正常交互界面，立刻撤防自动确认缓冲，
+			// 防止后续正文或用户输入回显里出现信任相关文案时误发回车。
+			// Codex 必须检查当前新输出块 `decodedOutputText`（不能用含已清屏旧 `model: loading` 的累积缓冲）。
+			if (
+				(entry?.summary.agentId === "claude" &&
+					isClaudeOutputPastWorkspaceTrustPrompt(active.workspaceTrustBuffer)) ||
+				(entry?.summary.agentId === "codex" && hasCodexStartupPromptReady(decodedOutputText))
+			) {
+				active.workspaceTrustBuffer = null;
+				active.autoConfirmWorkspaceTrustAllowed = false;
+			}
+			return;
+		}
+		if (active.autoConfirmWorkspaceTrustAllowed !== true) {
+			// 未受信任目录保留 workspaceTrustBuffer 以阻断窄屏折行下的延迟首发误投递，但绝不自动发送回车。
 			return;
 		}
 		active.autoConfirmedWorkspaceTrust = true;
@@ -7874,6 +7964,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 							? hasKimiStartupPromptReady(text, "")
 							: grammar !== null && locateTerminalInputBox(screen, grammar) !== null;
 				if (!ready) return;
+				if (entry.summary.agentId === "codex" || entry.summary.agentId === "claude") {
+					active.workspaceTrustBuffer = null;
+					active.autoConfirmWorkspaceTrustAllowed = false;
+				}
 				this.nativeInputReadyStartupDiagnosticContextByActiveProcess.delete(active);
 				void recordTaskSessionStartDiagnostic({
 					...context,
@@ -7977,6 +8071,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 		}
 
+		const previousWorkspaceTrustBuffer = entry.active.workspaceTrustBuffer;
 		if (entry.active.workspaceTrustBuffer !== null) {
 			this.appendWorkspaceTrustBufferAndArmAutoConfirmationWhenTrustPromptIsVisible(taskId, entry.active, data);
 		}
@@ -7995,7 +8090,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 		// 信号或 deadline 触发重新核验。Kimi 只能在完整镜像显示输入框就绪、信任已完成时首发，
 		// 不能把时间经过或启动横幅当成可以粘贴的证明。
 		if (entry.active.deferredStartupPromptText !== null && data.length > 0) {
-			const claudeBuffer = entry.active.workspaceTrustBuffer ?? "";
+			const claudeBuffer =
+				entry.active.workspaceTrustBuffer ??
+				(previousWorkspaceTrustBuffer !== null ? `${previousWorkspaceTrustBuffer}${data}` : "");
 			const codexReady = entry.summary.agentId === "codex";
 			const claudeReadyBySignal =
 				entry.summary.agentId === "claude" &&
@@ -8754,6 +8851,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			shouldInspectOutputForTransition: null,
 			awaitingCodexPromptAfterEnter: false,
 			autoConfirmedWorkspaceTrust: false,
+			autoConfirmWorkspaceTrustAllowed: false,
 			workspaceTrustConfirmTimer: null,
 			startupReadinessDeadlineAt: null,
 			startupReadinessTimer: null,
@@ -8962,6 +9060,23 @@ export class TerminalSessionManager implements TerminalSessionService {
 			isKimiWorkspaceTrustNavigationOrConfirmationInput(data.toString("utf8"))
 		) {
 			// 信任确认不是替代正文，也不是一条用户消息。等原生横幅和 composer 真正就绪后续发待发正文。
+			entry.active.lastUserInputAt = now();
+			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
+			return cloneSummary(entry.summary);
+		}
+		if (
+			(entry.summary.agentId === "codex" || entry.summary.agentId === "claude") &&
+			typeof entry.active.workspaceTrustBuffer === "string" &&
+			entry.active.workspaceTrustBuffer.length > 0 &&
+			((entry.summary.agentId === "codex" && hasCodexWorkspaceTrustPrompt(entry.active.workspaceTrustBuffer)) ||
+				(entry.summary.agentId === "claude" && hasClaudeWorkspaceTrustPrompt(entry.active.workspaceTrustBuffer))) &&
+			isKimiWorkspaceTrustNavigationOrConfirmationInput(data.toString("utf8"))
+		) {
+			// 人工在未受信任目录确认信任弹窗时保留 deferredStartupPromptText，并在确认回车后清掉旧弹窗文本。
+			const inputText = data.toString("utf8");
+			if (inputText.includes("\r") || inputText.includes("\n")) {
+				entry.active.workspaceTrustBuffer = "";
+			}
 			entry.active.lastUserInputAt = now();
 			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
 			return cloneSummary(entry.summary);
@@ -12208,6 +12323,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 				(request.additionalAgentStartupArgumentsForThisRestart?.length ?? 0) === 0,
 		);
 		let preflightAntigravityAutoCompactOverridePolicy: AntigravityAutoCompactOverridePolicy | undefined;
+		let preflightWorkspaceTrustResolution:
+			| {
+					policy: RuntimeAgentWorkspaceTrustPolicy;
+					registeredProjectPaths: readonly string[];
+					decision: KanbanWorkspaceTrustDecision;
+			  }
+			| undefined;
 		// 已确认没有旧进程可拆时，完整预检统一由共享启动入口执行一次。
 		if (entryBeforeDestructiveRestart && !canRunOnlySharedResumePreflight) {
 			const recoveryWasCancelled = () => isPendingNativeIdentityRecoveryStillCurrent?.() === false;
@@ -12260,6 +12382,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 					await this.terminalSessionManagerOptions.readAntigravityAutoCompactOverridePolicy?.();
 				if (recoveryWasCancelled()) return cloneSummary(entryBeforeDestructiveRestart.summary);
 			}
+			preflightWorkspaceTrustResolution = await this.resolveWorkspaceTrustPreflightForStartRequest(request);
+			if (recoveryWasCancelled()) return cloneSummary(entryBeforeDestructiveRestart.summary);
 		}
 		const summaryBeforeProcessStop = this.entries.get(request.taskId)?.summary;
 		const pendingUserDecisionKindBeforeProcessRestart = summaryBeforeProcessStop
@@ -12275,6 +12399,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 			pendingUserDecisionKindBeforeProcessRestart,
 			isTaskSessionRefreshStillRequested,
 			preflightAntigravityAutoCompactOverridePolicy,
+			preflightWorkspaceTrustResolution,
 		);
 		// startTaskSession disposes the old terminal state mirror and creates a fresh one,
 		// so the banner must be written AFTER the new mirror exists. Otherwise late-attach

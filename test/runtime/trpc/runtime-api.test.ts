@@ -5690,12 +5690,13 @@ describe("createRuntimeApi task prompt delivery queue", () => {
 
 			await api.saveConfig(
 				{ workspaceId: "ws-b", workspacePath: projectBDir },
-				{ antigravityAutoCompactOverride: "500k" },
+				{ antigravityAutoCompactOverride: "500k", agentWorkspaceTrustPolicy: "allow_all" },
 			);
 
 			expect(setActiveRuntimeConfig).toHaveBeenCalledTimes(1);
 			expect(activeConfig.antigravityAutoCompactOverride).toBe("500K");
 			expect(activeConfig.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(true);
+			expect(activeConfig.agentWorkspaceTrustPolicy).toBe("allow_all");
 			expect(activeConfig.projectConfigPath).toBe(join(projectADir, ".cline", "kanban", "config.json"));
 			expect(activeConfig.shortcuts).toEqual(projectAShortcuts);
 		} finally {
