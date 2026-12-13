@@ -1,7 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { access, lstat, mkdir, readdir, readFile, readlink, rm, statfs, symlink, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import {
+	access,
+	lstat,
+	mkdir,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	rm,
+	statfs,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { setTimeout as waitBetweenSourceStabilitySamples } from "node:timers/promises";
 import { readRegisteredWorkspaceIdsForRawSnapshot, readRegisteredWorkspaceRawSnapshot } from "../state/workspace-state";
 import { WORKSPACE_STATE_SNAPSHOT_COMMIT_FILENAME } from "../state/workspace-state-snapshot-storage";
@@ -10,6 +22,7 @@ import {
 	LOCAL_DEPLOYMENT_STAGES_IN_EXECUTION_ORDER,
 	localDeploymentCommandOriginalSchema,
 	localDeploymentExecutionRecordSchema,
+	localRedeploymentRevocationSchema,
 } from "./local-deployment-execution-contract";
 import type {
 	LocalDeploymentBlockingFailure,
@@ -23,6 +36,7 @@ import {
 	createBoundLocalRedeploymentSourceValidationArguments,
 	executeLocalRedeploymentFile,
 	type FrozenLocalRedeploymentRequest,
+	LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME,
 	localRedeploymentSha256,
 	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
@@ -353,52 +367,570 @@ export async function observeInterruptedLocalRedeploymentBackup(
 	}
 }
 
-async function observeSourceValidationDiscoveryBudgetRecovery(
+const sourceValidationCommandFailurePattern =
+	/^(?:Error|LocalRedeploymentStandardCommandFailure): 标准部署命令未成功：source-validation；原件 (.*\/source-validation-[a-f0-9-]{36})$/u;
+const interruptedSourceValidationSignals = new Set(["SIGKILL", "SIGTERM", "SIGINT"]);
+const interruptedSourceValidationExitCodes = new Set([130, 137, 143, -2]);
+const sourceValidationCheckKeySegmentPattern = /^[A-Za-z0-9_-]+$/u;
+const sourceValidationAttemptNumberSegmentPattern = /^[1-9]\d*$/u;
+const sourceValidationStopSkippedReason = "已收到 Stop，不启动后续检查";
+
+interface SourceValidationCheckResultEntry {
+	name?: unknown;
+	checkKey?: unknown;
+	launchToken?: unknown;
+	status?: unknown;
+	decision?: unknown;
+	reason?: unknown;
+	interrupted?: unknown;
+	exitCode?: unknown;
+	signal?: unknown;
+	nativeSupervisionPath?: unknown;
+	supervisorProcessId?: unknown;
+	supervisorProcessStartIdentity?: unknown;
+	childProcessId?: unknown;
+	childProcessStartIdentity?: unknown;
+}
+
+interface SourceValidationNativeSupervisionRecord {
+	launchToken?: unknown;
+	status?: unknown;
+	exitCode?: unknown;
+	signal?: unknown;
+	interrupted?: unknown;
+	spawnError?: unknown;
+	supervisorProcessId?: unknown;
+	supervisorProcessStartIdentity?: unknown;
+	childProcessId?: unknown;
+	childProcessStartIdentity?: unknown;
+	processGroupId?: unknown;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function normalizeProcessStartIdentity(value: string): string {
+	return value.trim().replace(/\s+/gu, " ");
+}
+
+function isNonNullJsonObject(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+async function isRecordedProcessDefinitelyExited(processId: unknown, expectedStartIdentity: unknown): Promise<boolean> {
+	if (!isPositiveInteger(processId)) return false;
+	try {
+		process.kill(processId, 0);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+	}
+	if (typeof expectedStartIdentity !== "string" || !normalizeProcessStartIdentity(expectedStartIdentity)) return false;
+	try {
+		const observed = await executeLocalRedeploymentFile("ps", ["-p", String(processId), "-o", "lstart="], {
+			timeout: 3_000,
+			maxBuffer: 64 * 1024,
+			env: { ...process.env, LC_ALL: "C", LANG: "C" },
+		});
+		const observedStart = normalizeProcessStartIdentity(observed.stdout);
+		if (!observedStart) return false;
+		return observedStart !== normalizeProcessStartIdentity(expectedStartIdentity);
+	} catch {
+		try {
+			process.kill(processId, 0);
+			return false;
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === "ESRCH";
+		}
+	}
+}
+
+async function isOptionalRecordedProcessDefinitelyExited(
+	processId: unknown,
+	expectedStartIdentity: unknown,
+): Promise<boolean> {
+	if (processId === null || processId === undefined) return true;
+	return isRecordedProcessDefinitelyExited(processId, expectedStartIdentity);
+}
+
+function isRecordedProcessGroupDefinitelyExited(processGroupId: unknown): boolean {
+	if (!isPositiveInteger(processGroupId)) return false;
+	try {
+		process.kill(-processGroupId, 0);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ESRCH";
+	}
+}
+
+async function isSourceValidationPreparationOwnerDefinitelyExited(
+	canonicalSourceValidationDir: string,
+): Promise<boolean> {
+	const expectedOwnerPath = join(canonicalSourceValidationDir, "source-validation-preparation-owner.json");
+	let canonicalOwnerPath: string;
+	try {
+		canonicalOwnerPath = await realpath(expectedOwnerPath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+		return false;
+	}
+	if (canonicalOwnerPath !== expectedOwnerPath) return false;
+	const owner = (await readLocalRedeploymentJson(canonicalOwnerPath)) as {
+		processId?: unknown;
+		processStartIdentity?: unknown;
+	} | null;
+	if (!isNonNullJsonObject(owner)) return false;
+	return isRecordedProcessDefinitelyExited(owner.processId, owner.processStartIdentity);
+}
+
+function isCompletedSupervisionAcceptableForRecovery(
+	supervision: SourceValidationNativeSupervisionRecord,
+	allowCompletedPass: boolean,
+): boolean {
+	if (supervision.spawnError !== undefined && supervision.spawnError !== null && supervision.spawnError !== "")
+		return false;
+	const passedExit =
+		allowCompletedPass &&
+		supervision.exitCode === 0 &&
+		(supervision.signal === null || supervision.signal === undefined);
+	const signalInterrupted =
+		supervision.exitCode === null &&
+		typeof supervision.signal === "string" &&
+		interruptedSourceValidationSignals.has(supervision.signal);
+	const exitCodeInterrupted =
+		(supervision.signal === null || supervision.signal === undefined) &&
+		typeof supervision.exitCode === "number" &&
+		interruptedSourceValidationExitCodes.has(supervision.exitCode);
+	return passedExit || signalInterrupted || exitCodeInterrupted;
+}
+
+async function isSourceValidationAttemptDefinitelyExited(
+	attempt: SourceValidationCheckResultEntry,
+	canonicalCommandOriginalsDir: string,
+	options: { requireAttemptSupervisorProcessId: boolean; allowCompletedPass: boolean },
+): Promise<boolean> {
+	if (typeof attempt.checkKey !== "string" || !sourceValidationCheckKeySegmentPattern.test(attempt.checkKey))
+		return false;
+	if (typeof attempt.launchToken !== "string" || attempt.launchToken.length === 0) return false;
+	if (options.requireAttemptSupervisorProcessId) {
+		if (
+			!(await isRecordedProcessDefinitelyExited(attempt.supervisorProcessId, attempt.supervisorProcessStartIdentity))
+		)
+			return false;
+	} else if (attempt.supervisorProcessId !== null && attempt.supervisorProcessId !== undefined) {
+		if (
+			!(await isRecordedProcessDefinitelyExited(attempt.supervisorProcessId, attempt.supervisorProcessStartIdentity))
+		)
+			return false;
+	}
+	if (!(await isOptionalRecordedProcessDefinitelyExited(attempt.childProcessId, attempt.childProcessStartIdentity)))
+		return false;
+	if (typeof attempt.nativeSupervisionPath !== "string" || attempt.nativeSupervisionPath.length === 0) return false;
+	const canonicalSupervisionPath = await realpath(attempt.nativeSupervisionPath);
+	const relativeToOriginals = relative(canonicalCommandOriginalsDir, canonicalSupervisionPath);
+	const pathSegments = relativeToOriginals.split(sep);
+	if (
+		pathSegments.length !== 3 ||
+		pathSegments[0] !== attempt.checkKey ||
+		!sourceValidationAttemptNumberSegmentPattern.test(pathSegments[1]) ||
+		pathSegments[2] !== "native-supervision.json"
+	)
+		return false;
+	const supervision = (await readLocalRedeploymentJson(
+		canonicalSupervisionPath,
+	)) as SourceValidationNativeSupervisionRecord | null;
+	if (!isNonNullJsonObject(supervision) || supervision.launchToken !== attempt.launchToken) return false;
+	if (
+		supervision.status === "completed" &&
+		!isCompletedSupervisionAcceptableForRecovery(supervision, options.allowCompletedPass)
+	)
+		return false;
+	if (
+		!(await isRecordedProcessDefinitelyExited(
+			supervision.supervisorProcessId,
+			supervision.supervisorProcessStartIdentity,
+		))
+	)
+		return false;
+	if (
+		!(await isOptionalRecordedProcessDefinitelyExited(
+			supervision.childProcessId,
+			supervision.childProcessStartIdentity,
+		))
+	)
+		return false;
+	if (supervision.processGroupId !== null && supervision.processGroupId !== undefined) {
+		if (!isRecordedProcessGroupDefinitelyExited(supervision.processGroupId)) return false;
+	}
+	if (supervision.status !== "completed" && supervision.processGroupId !== supervision.supervisorProcessId)
+		return false;
+	return true;
+}
+
+function isPassedSourceValidationCheckResult(entry: SourceValidationCheckResultEntry): boolean {
+	if (entry.status === "failed" || entry.decision === "quality_validation_failed") return false;
+	return entry.status === "passed" || (entry.status === undefined && entry.decision === "reused_source_evidence");
+}
+
+function isStopSkippedSourceValidationCheckResult(entry: SourceValidationCheckResultEntry): boolean {
+	return (
+		entry.status === undefined &&
+		entry.decision === "machine_evidence_pending" &&
+		entry.reason === sourceValidationStopSkippedReason &&
+		entry.supervisorProcessId === undefined &&
+		entry.childProcessId === undefined
+	);
+}
+
+function isInterruptedSourceValidationCheckResult(entry: SourceValidationCheckResultEntry): boolean {
+	if (
+		entry.status !== "interrupted" ||
+		entry.decision !== "machine_evidence_pending" ||
+		typeof entry.checkKey !== "string" ||
+		!sourceValidationCheckKeySegmentPattern.test(entry.checkKey) ||
+		typeof entry.launchToken !== "string" ||
+		entry.launchToken.length === 0
+	)
+		return false;
+	const signalInterrupted =
+		entry.interrupted === true &&
+		entry.exitCode === null &&
+		typeof entry.signal === "string" &&
+		interruptedSourceValidationSignals.has(entry.signal);
+	const exitCodeInterrupted =
+		(entry.signal === null || entry.signal === undefined) &&
+		typeof entry.exitCode === "number" &&
+		interruptedSourceValidationExitCodes.has(entry.exitCode) &&
+		(entry.interrupted === true ||
+			(entry.interrupted === false && (entry.exitCode === 137 || entry.exitCode === 143)));
+	return signalInterrupted || exitCodeInterrupted;
+}
+
+function readSingleCommandFlagValue(command: unknown[], flag: string): string | null {
+	let matchedIndex = -1;
+	for (let index = 2; index < command.length; index += 1) {
+		if (command[index] === flag) {
+			if (matchedIndex !== -1) return null;
+			matchedIndex = index;
+		}
+	}
+	if (matchedIndex === -1 || matchedIndex + 1 >= command.length) return null;
+	const value = command[matchedIndex + 1];
+	return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function isBoundSourceValidationCommandOriginal(
+	originalResult: { requestSha256?: unknown; command?: unknown; cwd?: unknown } | null,
+	originalDirectory: string,
+	canonicalOriginalDirectory: string,
+	originalFrozen: FrozenLocalRedeploymentRequest,
+): boolean {
+	if (originalResult?.requestSha256 !== originalFrozen.requestSha256) return false;
+	if (typeof originalResult.cwd !== "string") return false;
+	const resolvedCwd = resolve(originalResult.cwd);
+	const allowedCwds = new Set([
+		resolve(join(originalDirectory, "candidate-source-checkout")),
+		resolve(join(canonicalOriginalDirectory, "candidate-source-checkout")),
+	]);
+	if (!allowedCwds.has(resolvedCwd)) return false;
+	if (!Array.isArray(originalResult.command) || originalResult.command.length < 4) return false;
+	const command = originalResult.command;
+	if (command[0] !== originalFrozen.request.deploymentNodeBinaryPath || typeof command[1] !== "string") return false;
+	const allowedPreparerPaths = new Set([
+		resolve(join(originalDirectory, LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME)),
+		resolve(join(canonicalOriginalDirectory, LOCAL_REDEPLOYMENT_SOURCE_VALIDATION_PREPARER_FILENAME)),
+	]);
+	if (!allowedPreparerPaths.has(resolve(command[1]))) return false;
+	if (
+		readSingleCommandFlagValue(command, "--candidate-source-commit") !== originalFrozen.request.candidateSourceCommit
+	)
+		return false;
+	const outputDir = readSingleCommandFlagValue(command, "--output-directory");
+	if (!outputDir) return false;
+	const allowedOutputDirs = new Set([
+		resolve(join(originalDirectory, "source-validation")),
+		resolve(join(canonicalOriginalDirectory, "source-validation")),
+	]);
+	return allowedOutputDirs.has(resolve(outputDir));
+}
+
+async function observeSourceValidationBudgetRecovery(
 	directory: string,
 	frozen: FrozenLocalRedeploymentRequest,
 	failure: LocalDeploymentBlockingFailure,
-): Promise<{ sourceValidationPreparerSha256: string } | null> {
+): Promise<
+	| { sourceValidationPreparerSha256: string }
+	| {
+			kind: "closed_interrupted_source_validation";
+			cancelledExecutionId: string;
+			cancelledAttemptDirectoryName: string;
+	  }
+	| null
+> {
 	try {
 		const originalDirectory = dirname(dirname(dirname(failure.originalErrorReference)));
-		const original = (await readLocalRedeploymentJson(failure.originalErrorReference)) as {
+		const canonicalOriginalDirectory = await realpath(originalDirectory);
+		const canonicalFailureOriginalPath = await realpath(failure.originalErrorReference);
+		if (
+			dirname(canonicalFailureOriginalPath) !==
+			join(canonicalOriginalDirectory, "stage-failure-originals", "candidate_bootstrap")
+		)
+			return null;
+		const original = (await readLocalRedeploymentJson(canonicalFailureOriginalPath)) as {
 			stage?: string;
 			error?: string;
 		} | null;
-		const originalAttemptPath = original?.error?.match(
-			/^Error: 标准部署命令未成功：source-validation；原件 (.*\/source-validation-[a-f0-9-]{36})$/u,
-		)?.[1];
+		const originalAttemptPath = original?.error?.match(sourceValidationCommandFailurePattern)?.[1];
+		if (original?.stage !== "candidate_bootstrap" || !originalAttemptPath) return null;
+		const canonicalAttemptPath = await realpath(originalAttemptPath);
+		if (dirname(canonicalAttemptPath) !== join(canonicalOriginalDirectory, "standard-command-originals")) return null;
+		const originalFrozen = await readFrozenLocalRedeploymentRequest(canonicalOriginalDirectory);
 		if (
-			original?.stage !== "candidate_bootstrap" ||
-			!originalAttemptPath ||
-			dirname(originalAttemptPath) !== join(originalDirectory, "standard-command-originals")
+			JSON.stringify(originalFrozen.request.runtimeIdentity) !== JSON.stringify(frozen.request.runtimeIdentity) ||
+			originalFrozen.request.distributionDirectoryPath !== frozen.request.distributionDirectoryPath
 		)
 			return null;
-		const originalFrozen = await readFrozenLocalRedeploymentRequest(originalDirectory);
-		const originalResult = (await readLocalRedeploymentJson(join(originalAttemptPath, "result.json"))) as {
-			requestSha256?: string;
-			exitCode?: number;
+		const [originalResultBytes, originalStdoutBytes] = await Promise.all([
+			readFile(join(canonicalAttemptPath, "result.json")),
+			readFile(join(canonicalAttemptPath, "stdout.txt")),
+		]);
+		const originalResult = JSON.parse(originalResultBytes.toString("utf8")) as {
+			requestSha256?: unknown;
+			command?: unknown;
+			cwd?: unknown;
+			exitCode?: unknown;
 		} | null;
-		const originalOutput = JSON.parse(await readFile(join(originalAttemptPath, "stdout.txt"), "utf8"));
 		if (
-			originalResult?.requestSha256 !== originalFrozen.requestSha256 ||
-			originalResult?.exitCode !== 2 ||
-			originalOutput?.status !== "machine_evidence_pending" ||
-			originalOutput?.reason !== "证据目录发现预算已用完"
+			!isBoundSourceValidationCommandOriginal(
+				originalResult,
+				originalDirectory,
+				canonicalOriginalDirectory,
+				originalFrozen,
+			)
 		)
 			return null;
-		if (!frozen.sourceValidationPreparerSha256) return null;
-		const result = await executeLocalRedeploymentFile(
-			frozen.request.deploymentNodeBinaryPath,
-			[
-				...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen)),
-				"--observe-recovery-evidence",
-			],
-			{ timeout: 7_000, maxBuffer: 1024 * 1024 },
+		const originalStdoutText = originalStdoutBytes.toString("utf8");
+		let originalOutput: {
+			ok?: unknown;
+			status?: unknown;
+			reason?: unknown;
+			reportPath?: unknown;
+			candidateSourceCommit?: unknown;
+			treeOid?: unknown;
+			unresolvedSourceValidationCheckCount?: unknown;
+		} | null = null;
+		if (originalStdoutText.trim().length > 0) {
+			const parsedStdout = JSON.parse(originalStdoutText);
+			if (!isNonNullJsonObject(parsedStdout)) return null;
+			originalOutput = parsedStdout;
+		}
+		if (
+			originalResult?.exitCode === 2 &&
+			originalOutput?.status === "machine_evidence_pending" &&
+			originalOutput.reason === "证据目录发现预算已用完"
+		) {
+			if (!frozen.sourceValidationPreparerSha256) return null;
+			const result = await executeLocalRedeploymentFile(
+				frozen.request.deploymentNodeBinaryPath,
+				[
+					...(await createBoundLocalRedeploymentSourceValidationArguments(directory, frozen)),
+					"--observe-recovery-evidence",
+				],
+				{ timeout: 7_000, maxBuffer: 1024 * 1024 },
+			);
+			if (JSON.parse(result.stdout).sourceValidationDiscoveryCompleted === true)
+				return { sourceValidationPreparerSha256: frozen.sourceValidationPreparerSha256 };
+			return null;
+		}
+		if (
+			(await realpath(directory)) === canonicalOriginalDirectory ||
+			frozen.request.executionId === originalFrozen.request.executionId
+		)
+			return null;
+		const expectedRevocationPath = join(canonicalOriginalDirectory, "redeployment-revocation.json");
+		if ((await realpath(expectedRevocationPath)) !== expectedRevocationPath) return null;
+		const revocation = localRedeploymentRevocationSchema.safeParse(
+			await readLocalRedeploymentJson(expectedRevocationPath),
 		);
-		if (JSON.parse(result.stdout).sourceValidationDiscoveryCompleted === true)
-			return { sourceValidationPreparerSha256: frozen.sourceValidationPreparerSha256 };
+		if (!revocation.success || revocation.data.executionId !== originalFrozen.request.executionId) return null;
+		const canonicalSourceValidationDir = join(canonicalOriginalDirectory, "source-validation");
+		let sourceValidationDirExists = true;
+		try {
+			if ((await realpath(canonicalSourceValidationDir)) !== canonicalSourceValidationDir) return null;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") sourceValidationDirExists = false;
+			else return null;
+		}
+		const canonicalCommandOriginalsDir = join(canonicalSourceValidationDir, "source-validation-command-originals");
+		if (
+			sourceValidationDirExists &&
+			!(await isSourceValidationPreparationOwnerDefinitelyExited(canonicalSourceValidationDir))
+		)
+			return null;
+		const expectedStatePath = join(canonicalSourceValidationDir, "source-validation-execution-state.json");
+		const expectedReportPath = join(canonicalSourceValidationDir, "source-validation-evidence-reuse-report.json");
+		const readExecutionState = async (required: boolean) => {
+			if (!sourceValidationDirExists) return required ? undefined : null;
+			let canonicalStatePath: string;
+			try {
+				canonicalStatePath = await realpath(expectedStatePath);
+			} catch (error) {
+				if (!required && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw error;
+			}
+			if (canonicalStatePath !== expectedStatePath) return undefined;
+			const parsed = (await readLocalRedeploymentJson(canonicalStatePath)) as {
+				schemaVersion?: unknown;
+				attempts?: SourceValidationCheckResultEntry[];
+			} | null;
+			if (!isNonNullJsonObject(parsed) || parsed.schemaVersion !== 1 || !Array.isArray(parsed.attempts))
+				return undefined;
+			return parsed.attempts;
+		};
+		const closedProof = {
+			kind: "closed_interrupted_source_validation" as const,
+			cancelledExecutionId: originalFrozen.request.executionId,
+			cancelledAttemptDirectoryName: basename(canonicalAttemptPath),
+		};
+		if (originalResult?.exitCode === null) {
+			if (originalStdoutText.trim().length > 0) return null;
+			const stateAttempts = await readExecutionState(false);
+			if (stateAttempts === undefined) return null;
+			if (stateAttempts) {
+				for (const attempt of stateAttempts) {
+					if (!isNonNullJsonObject(attempt)) return null;
+					if (attempt.status === "passed") continue;
+					if (attempt.status !== "running" && attempt.status !== "interrupted") return null;
+					if (
+						!(await isSourceValidationAttemptDefinitelyExited(attempt, canonicalCommandOriginalsDir, {
+							requireAttemptSupervisorProcessId: false,
+							allowCompletedPass: attempt.status === "running",
+						}))
+					)
+						return null;
+				}
+			}
+			if (sourceValidationDirExists) {
+				try {
+					const canonicalReportPath = await realpath(expectedReportPath);
+					if (canonicalReportPath !== expectedReportPath) return null;
+					const report = (await readLocalRedeploymentJson(canonicalReportPath)) as {
+						status?: unknown;
+						sourceValidationCheckResults?: SourceValidationCheckResultEntry[];
+					} | null;
+					if (!isNonNullJsonObject(report)) return null;
+					if (
+						report.status === "quality_validation_failed" ||
+						(Array.isArray(report.sourceValidationCheckResults) &&
+							report.sourceValidationCheckResults.some(
+								(entry) =>
+									!isNonNullJsonObject(entry) ||
+									entry.status === "failed" ||
+									entry.decision === "quality_validation_failed",
+							))
+					)
+						return null;
+				} catch (error) {
+					if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+				}
+			}
+			return closedProof;
+		}
+		if (
+			!sourceValidationDirExists ||
+			originalResult?.exitCode !== 2 ||
+			originalOutput?.ok !== false ||
+			originalOutput.status !== "machine_evidence_pending" ||
+			typeof originalOutput.reportPath !== "string" ||
+			(originalOutput.candidateSourceCommit !== undefined &&
+				originalOutput.candidateSourceCommit !== originalFrozen.request.candidateSourceCommit)
+		)
+			return null;
+		if (
+			(await realpath(originalOutput.reportPath)) !== expectedReportPath ||
+			(await realpath(
+				join(originalDirectory, "source-validation", "source-validation-evidence-reuse-report.json"),
+			)) !== expectedReportPath
+		)
+			return null;
+		const stateAttempts = await readExecutionState(true);
+		if (!stateAttempts) return null;
+		for (const attempt of stateAttempts) {
+			if (!isNonNullJsonObject(attempt)) return null;
+			if (attempt.status === "passed") continue;
+			if (attempt.status !== "interrupted") return null;
+			if (
+				!(await isSourceValidationAttemptDefinitelyExited(attempt, canonicalCommandOriginalsDir, {
+					requireAttemptSupervisorProcessId: false,
+					allowCompletedPass: false,
+				}))
+			)
+				return null;
+		}
+		const report = (await readLocalRedeploymentJson(expectedReportPath)) as {
+			kind?: unknown;
+			status?: unknown;
+			candidateSourceCommit?: unknown;
+			treeOid?: unknown;
+			sourceCheckoutPath?: unknown;
+			sourceValidationCheckResults?: SourceValidationCheckResultEntry[];
+		} | null;
+		if (
+			!isNonNullJsonObject(report) ||
+			report.kind !== "local-deployment-source-validation-evidence-reuse" ||
+			report.status !== "machine_evidence_pending" ||
+			report.candidateSourceCommit !== originalFrozen.request.candidateSourceCommit ||
+			(typeof originalOutput.treeOid === "string" && report.treeOid !== originalOutput.treeOid) ||
+			(typeof report.sourceCheckoutPath === "string" &&
+				resolve(report.sourceCheckoutPath) !==
+					resolve(join(canonicalOriginalDirectory, "candidate-source-checkout")) &&
+				resolve(report.sourceCheckoutPath) !== resolve(originalResult.cwd as string)) ||
+			!Array.isArray(report.sourceValidationCheckResults)
+		)
+			return null;
+		if (
+			report.sourceValidationCheckResults.some(
+				(entry) =>
+					!isNonNullJsonObject(entry) ||
+					entry.status === "failed" ||
+					entry.decision === "quality_validation_failed",
+			)
+		)
+			return null;
+		const unresolved = report.sourceValidationCheckResults.filter(
+			(entry) => !isPassedSourceValidationCheckResult(entry),
+		);
+		if (
+			typeof originalOutput.unresolvedSourceValidationCheckCount === "number" &&
+			unresolved.length !== originalOutput.unresolvedSourceValidationCheckCount
+		)
+			return null;
+		if (unresolved.length === 0) {
+			const hasValidationPlan = readSingleCommandFlagValue(originalResult.command as unknown[], "--validation-plan");
+			if (!hasValidationPlan || originalOutput.unresolvedSourceValidationCheckCount !== 0) return null;
+			return closedProof;
+		}
+		for (const entry of unresolved) {
+			if (isStopSkippedSourceValidationCheckResult(entry)) continue;
+			if (!isInterruptedSourceValidationCheckResult(entry)) return null;
+			const matchingStateAttempt = stateAttempts.find(
+				(attempt) =>
+					attempt.checkKey === entry.checkKey &&
+					attempt.launchToken === entry.launchToken &&
+					attempt.status === "interrupted",
+			);
+			if (!matchingStateAttempt) return null;
+			if (
+				!(await isSourceValidationAttemptDefinitelyExited(entry, canonicalCommandOriginalsDir, {
+					requireAttemptSupervisorProcessId: true,
+					allowCompletedPass: false,
+				}))
+			)
+				return null;
+		}
+		return closedProof;
 	} catch {
-		/* 缺少原件或候选发现失败时不消费重试资格。 */
+		/* 缺少原件、校验失败或旧中断进程仍存活时不消费重试资格。 */
 	}
 	return null;
 }
@@ -524,7 +1056,7 @@ export async function observeLocalRedeploymentBlockingFailureRecovery(
 	if (!proof && failure.classification === "unclassified_failure" && !failure.sourcePath)
 		proof =
 			failure.logicalResource === "candidate_bootstrap"
-				? await observeSourceValidationDiscoveryBudgetRecovery(directory, frozen, failure)
+				? await observeSourceValidationBudgetRecovery(directory, frozen, failure)
 				: await observeBoundProcessNotStarted(directory, failure);
 	if (!proof) {
 		const interrupted = await observeInterruptedLocalRedeploymentBackup(frozen, failure);

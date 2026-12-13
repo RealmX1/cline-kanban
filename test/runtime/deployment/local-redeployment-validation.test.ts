@@ -135,7 +135,7 @@ it("将受守卫快验与完整运行时验证分别冻结，拒绝恢复时换�
 	expect(fast.commands[2].argv).toContain("test/runtime/deployment/local-redeployment-incremental-backup.test.ts");
 	expect(fast.commands[2].argv).toContain("test/runtime/deployment/local-redeployment-storage-governance.test.ts");
 	expect(fast.commands[3].argv).toContain("runtime-integration");
-	expect(fast.commands[3].timeoutMs).toBe(1_800_000);
+	expect(fast.commands[3].timeoutMs).toBe(3_600_000);
 	expect(full.commands).toEqual([
 		{
 			name: "runtime-tests",
