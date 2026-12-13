@@ -4,6 +4,7 @@ import { fetchRuntimeConfig, saveRuntimeConfig } from "@/runtime/runtime-config-
 import type {
 	RuntimeAgentId,
 	RuntimeAgentSessionTransport,
+	RuntimeAgentWorkspaceTrustPolicy,
 	RuntimeConfigResponse,
 	RuntimeProjectShortcut,
 } from "@/runtime/types";
@@ -19,6 +20,7 @@ export interface UseRuntimeConfigResult {
 		selectedShortcutLabel?: string | null;
 		agentAutonomousModeEnabled?: boolean;
 		agentSessionPtyHostEnablementPreference?: "enabled" | "disabled";
+		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
 		newTaskStartInPlanModeByDefault?: boolean;
 		ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -95,6 +97,7 @@ export function useRuntimeConfig(
 			selectedShortcutLabel?: string | null;
 			agentAutonomousModeEnabled?: boolean;
 			agentSessionPtyHostEnablementPreference?: "enabled" | "disabled";
+			agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 			antigravityAutoCompactOverride?: string | null;
 			newTaskStartInPlanModeByDefault?: boolean;
 			ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;

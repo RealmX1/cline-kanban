@@ -1,8 +1,8 @@
-// Antigravity 工作区信任弹窗识别与受管 task worktree 的单次会话 trustedWorkspaces 计算。
-// 遵循安全边界：仅对 kanban 自己创建的 task worktree 注入单次 --settings trustedWorkspaces，
-// 绝不改写 ~/.gemini/antigravity-cli/settings.json，也绝不替用户自动确认非 worktree 目录的信任弹窗。
+// Antigravity 工作区信任弹窗识别与单次会话 trustedWorkspaces 计算。
+// 遵循安全边界：仅当统一 Workspace Trust 策略判定当前目录受信任时，通过单次 --settings trustedWorkspaces 放行，
+// 绝不改写 ~/.gemini/antigravity-cli/settings.json，也绝不替用户自动确认未受信任目录的信任弹窗。
 import { readFile, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { buildAntigravityCliStorageRootPath } from "../agent-session-history/antigravity-native-transcript";
 import { isKanbanTaskWorktreeWorkingDirectoryPath } from "./kanban-task-worktree-working-directory-path";
 import { normalizeTerminalText, stripAnsiAndControl } from "./terminal-output-normalization";
@@ -31,18 +31,30 @@ export async function readAntigravityUserTrustedWorkspaces(homeDirectoryPath: st
 	}
 }
 
-export async function resolveAntigravityWorktreeTrustedWorkspacesForSession(input: {
+export async function resolveAntigravityTrustedWorkspacesForSession(input: {
 	cwd: string;
 	homeDirectoryPath: string;
+	shouldTrustDirectory?: boolean;
+	physicalCwd?: string;
 	existingTrustedWorkspaces?: readonly string[];
 }): Promise<string[] | undefined> {
-	if (!isKanbanTaskWorktreeWorkingDirectoryPath(input.cwd)) return undefined;
+	const shouldTrust = input.shouldTrustDirectory ?? isKanbanTaskWorktreeWorkingDirectoryPath(input.cwd);
+	if (!shouldTrust) return undefined;
 	const userTrusted = await readAntigravityUserTrustedWorkspaces(input.homeDirectoryPath);
-	const physicalCwd = await realpath(input.cwd).catch(() => input.cwd);
+	const resolvedCwd = resolve(input.cwd);
+	const physicalCwd = input.physicalCwd ?? (await realpath(input.cwd).catch(() => resolvedCwd));
 	const merged = new Set<string>();
-	for (const candidate of [...userTrusted, ...(input.existingTrustedWorkspaces ?? []), input.cwd, physicalCwd]) {
-		const trimmed = candidate.trim();
-		if (trimmed) merged.add(trimmed);
+	for (const candidate of [
+		...userTrusted,
+		...(input.existingTrustedWorkspaces ?? []),
+		input.cwd,
+		resolvedCwd,
+		physicalCwd,
+	]) {
+		// 保留路径首尾合法空格（POSIX 允许目录名以空格结尾，agy 做严格字节相等匹配）。
+		if (candidate.trim().length > 0) merged.add(candidate);
 	}
 	return [...merged];
 }
+
+export const resolveAntigravityWorktreeTrustedWorkspacesForSession = resolveAntigravityTrustedWorkspacesForSession;

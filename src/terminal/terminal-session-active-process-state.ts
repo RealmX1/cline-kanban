@@ -32,6 +32,9 @@ export interface ActiveProcessState {
 	shouldInspectOutputForTransition: AgentOutputTransitionInspectionPredicate | null;
 	awaitingCodexPromptAfterEnter: boolean;
 	autoConfirmedWorkspaceTrust: boolean;
+	// 本代 PTY 是否获统一 Workspace Trust 策略授权自动回车确认信任弹窗（与「保留 workspaceTrustBuffer 观察」解耦，
+	// 随热重启接管记录携带，避免接管后误按 summary.workspacePath 重算而放行 --cd 外部目录）。
+	autoConfirmWorkspaceTrustAllowed?: boolean;
 	workspaceTrustConfirmTimer: NodeJS.Timeout | null;
 	// TUI 启动 readiness 兜底时刻：在该时间点之前，session-manager 仅在 readiness
 	// predicate（输入框 / 启动横幅）命中时才注入 prompt；之后回退到"任意 output 即触发"，

@@ -4,9 +4,11 @@ import { delimiter, join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 	loadGlobalRuntimeConfig,
 	loadRuntimeConfig,
 	pickBestInstalledAgentIdFromDetected,
+	readAgentWorkspaceTrustPolicy,
 	readAntigravityAutoCompactOverrideSetting,
 	saveRuntimeConfig,
 	updateGlobalRuntimeConfig,
@@ -1146,4 +1148,97 @@ describe.sequential("Antigravity 自动压缩阈值的全局配置", () => {
 			}
 		},
 	);
+});
+
+describe.sequential("跨 Harness 统一 Workspace Trust 策略的全局配置", () => {
+	it("缺省返回 worktrees_and_registered_projects 且不污染磁盘；切换 allow_all 后跨项目与无关更新保留", async () => {
+		const isolatedHome = createTempDir("kanban-workspace-trust-policy-config-home-");
+		try {
+			const directory = join(isolatedHome.path, ".cline", "kanban");
+			mkdirSync(directory, { recursive: true });
+			const configPath = join(directory, "config.json");
+			writeFileSync(configPath, JSON.stringify({ selectedAgentId: "antigravity" }));
+			await withTemporaryEnv({ home: isolatedHome.path }, async () => {
+				const initial = await loadRuntimeConfig(join(isolatedHome.path, "project-alpha"));
+				expect(initial.agentWorkspaceTrustPolicy).toBe(DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY);
+				expect(await readAgentWorkspaceTrustPolicy()).toBe("worktrees_and_registered_projects");
+
+				// 更新无关字段时，不得向磁盘写入默认 agentWorkspaceTrustPolicy
+				await updateRuntimeConfig(join(isolatedHome.path, "project-alpha"), {
+					notificationSoundEnabled: false,
+				});
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).not.toHaveProperty("agentWorkspaceTrustPolicy");
+
+				// 切换为 allow_all 后跨项目生效，且后续无关更新与省略字段的 saveRuntimeConfig 均保留 allow_all
+				const allowAllState = await updateRuntimeConfig(join(isolatedHome.path, "project-alpha"), {
+					agentWorkspaceTrustPolicy: "allow_all",
+				});
+				expect(allowAllState.agentWorkspaceTrustPolicy).toBe("allow_all");
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).toHaveProperty(
+					"agentWorkspaceTrustPolicy",
+					"allow_all",
+				);
+				expect(await readAgentWorkspaceTrustPolicy()).toBe("allow_all");
+
+				const otherProject = await loadRuntimeConfig(join(isolatedHome.path, "project-beta"));
+				expect(otherProject.agentWorkspaceTrustPolicy).toBe("allow_all");
+
+				const afterUnrelated = await updateGlobalRuntimeConfig(otherProject, {
+					readyForReviewNotificationsEnabled: false,
+				});
+				expect(afterUnrelated.agentWorkspaceTrustPolicy).toBe("allow_all");
+
+				const { agentWorkspaceTrustPolicy: _omitted, ...legacySave } = afterUnrelated;
+				const saved = await saveRuntimeConfig(join(isolatedHome.path, "project-beta"), legacySave);
+				expect(saved.agentWorkspaceTrustPolicy).toBe("allow_all");
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).toHaveProperty(
+					"agentWorkspaceTrustPolicy",
+					"allow_all",
+				);
+
+				// 切回默认档并落盘
+				const backToDefault = await updateRuntimeConfig(join(isolatedHome.path, "project-alpha"), {
+					agentWorkspaceTrustPolicy: "worktrees_and_registered_projects",
+				});
+				expect(backToDefault.agentWorkspaceTrustPolicy).toBe("worktrees_and_registered_projects");
+				expect(JSON.parse(readFileSync(configPath, "utf8"))).toHaveProperty(
+					"agentWorkspaceTrustPolicy",
+					"worktrees_and_registered_projects",
+				);
+				expect(await readAgentWorkspaceTrustPolicy()).toBe("worktrees_and_registered_projects");
+			});
+		} finally {
+			isolatedHome.cleanup();
+		}
+	});
+
+	it("请求 schema 拒绝非法策略值，磁盘未知值平滑回退默认值", async () => {
+		expect(runtimeConfigSaveRequestSchema.safeParse({ agentWorkspaceTrustPolicy: "invalid_mode" }).success).toBe(
+			false,
+		);
+		expect(
+			runtimeConfigSaveRequestSchema.safeParse({
+				agentWorkspaceTrustPolicy: "worktrees_and_registered_projects",
+			}).success,
+		).toBe(true);
+		expect(runtimeConfigSaveRequestSchema.safeParse({ agentWorkspaceTrustPolicy: "allow_all" }).success).toBe(true);
+
+		const isolatedHome = createTempDir("kanban-invalid-trust-policy-config-home-");
+		try {
+			const directory = join(isolatedHome.path, ".cline", "kanban");
+			mkdirSync(directory, { recursive: true });
+			writeFileSync(
+				join(directory, "config.json"),
+				JSON.stringify({ selectedAgentId: "codex", agentWorkspaceTrustPolicy: "unknown_future_policy" }),
+			);
+			await withTemporaryEnv({ home: isolatedHome.path }, async () => {
+				expect((await loadGlobalRuntimeConfig()).agentWorkspaceTrustPolicy).toBe(
+					"worktrees_and_registered_projects",
+				);
+				expect(await readAgentWorkspaceTrustPolicy()).toBe("worktrees_and_registered_projects");
+			});
+		} finally {
+			isolatedHome.cleanup();
+		}
+	});
 });

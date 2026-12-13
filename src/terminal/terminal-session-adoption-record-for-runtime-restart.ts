@@ -34,6 +34,7 @@ export const ACTIVE_PROCESS_STATE_FIELD_DISPOSITION_ACROSS_RUNTIME_RESTART = {
 	shouldInspectOutputForTransition: "rederived_on_adoption",
 	awaitingCodexPromptAfterEnter: "carried_in_adoption_record",
 	autoConfirmedWorkspaceTrust: "carried_in_adoption_record",
+	autoConfirmWorkspaceTrustAllowed: "carried_in_adoption_record",
 	workspaceTrustConfirmTimer: "reset_on_adoption",
 	startupReadinessDeadlineAt: "carried_in_adoption_record",
 	// 接管后按携带的 startupReadinessDeadlineAt 重新武装。
@@ -125,6 +126,9 @@ export function captureActiveProcessStateFieldsCarriedInAdoptionRecord(
 		deferredStartupPromptText: active.deferredStartupPromptText,
 		awaitingCodexPromptAfterEnter: active.awaitingCodexPromptAfterEnter,
 		autoConfirmedWorkspaceTrust: active.autoConfirmedWorkspaceTrust,
+		...(active.autoConfirmWorkspaceTrustAllowed !== undefined
+			? { autoConfirmWorkspaceTrustAllowed: active.autoConfirmWorkspaceTrustAllowed }
+			: {}),
 		startupReadinessDeadlineAt: active.startupReadinessDeadlineAt,
 		lastUserInputAt: active.lastUserInputAt,
 		suppressSubstantiveOutputUntilContinues: active.suppressSubstantiveOutputUntilContinues,

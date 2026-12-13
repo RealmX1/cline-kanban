@@ -202,6 +202,14 @@ describe("buildRuntimeConfigResponse", () => {
 				}),
 			);
 			expect(configured.antigravityAutoCompactOverrideAmbientEnvValue).toBeNull();
+			expect(configured.agentWorkspaceTrustPolicy).toBe("worktrees_and_registered_projects");
+
+			const allowAll = buildRuntimeConfigResponse(
+				createRuntimeConfigState({
+					agentWorkspaceTrustPolicy: "allow_all",
+				}),
+			);
+			expect(allowAll.agentWorkspaceTrustPolicy).toBe("allow_all");
 		} finally {
 			if (prev === undefined) delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
 			else process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = prev;
