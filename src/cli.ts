@@ -14,6 +14,7 @@ import { registerExploratoryCommand } from "./commands/exploratory";
 import { registerHooksCommand } from "./commands/hooks";
 import { registerInstanceCommand } from "./commands/instance";
 import { registerProjectCommand } from "./commands/project";
+import { registerQuotaObserverCommand } from "./commands/quota-observer";
 import { registerRuntimeCommand } from "./commands/runtime";
 import { registerSupportCommand } from "./commands/support";
 import { registerTaskCommand } from "./commands/task";
@@ -975,6 +976,7 @@ function createProgram(invocationArgs: string[]): Command {
 	registerDiagnosticsCommand(program);
 	registerCodexConversationStorageCommand(program);
 	registerRuntimeCommand(program);
+	registerQuotaObserverCommand(program);
 
 	program
 		.command("mcp")

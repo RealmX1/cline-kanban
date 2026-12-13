@@ -57,7 +57,8 @@ export function recordTaskAgentConversationModelTokenUsageCumulativeSnapshotToJo
 		cumulativeReasoningOutputTokens: totals.cumulativeReasoningOutputTokens ?? null,
 		modelIds: totals.modelIds ?? [],
 		assistantMessageCount: totals.assistantMessageCount ?? null,
-		codexRateLimitPrimaryUsedPercent: totals.codexRateLimitPrimaryUsedPercent ?? null,
+		// Quota-Blind 防线 L1（f5026）：订阅配额/限流利用率严禁写入 Working Agent 可读的通用任务诊断日志；
+		// Codex rollout 的 rate_limits 改为内存直通独立的 ~/.cline/kanban-quota-control-plane/（0700）。
 		contextWindowSizeTokens: totals.contextWindowSizeTokens ?? null,
 		// 读原生会话记录时因单行超长而整行跳过的行数（> 0 ⇒ 本条累计值是下界）；其余来源为 null。
 		transcriptLinesSkippedForExceedingIncrementalReadBudgetCount:

@@ -92,6 +92,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 - **隐式续跑目录与 Claude `/background`**：cwd-latest 限任务目录（`docs/runbooks/agent-conversation-resume-working-directory-isolation.md`）；Claude `/background`（或误触 ←）搬走会话须经 `claude-code-background-session-ownership-preflight-before-resume.ts` 预检，后台仅 idle+空框才收回（`docs/post-mortems/claude-code-background-session-resume-refusal-2026-10-07.md`）。
 - **诊断只观察与状态域卫生**：stderr 镜像与告警档案（`src/task-incident-event-archive/`）只取证不参与决策（`docs/durable-retention-of-diagnostics-and-task-incidents.md`）；临时实验/转储禁写 `~/.cline/kanban/` 根或 `workspaces/<id>/`，任务内临时产物放 `.gitignore` 路径或 scratch。
 - **环境边界**：终端 agent 检测/启动禁交互 shell（`zsh -i`）；headless 远端不引桌面 folder picker；Node 22 CI 挂起先查活子进程（`.plan/docs/node22-ci-hanging-tests-investigation.md`）。
+- **订阅配额 Quota-Blind 隔离（f5026）**：状态与端口令牌独存 `~/.cline/kanban-quota-control-plane/`（0700/0600），绝不写 `process.env`、通用诊断日志或共享 WS；`subscriptionQuota.*` 分级校验浏览器会话或独立只读令牌，`biome.json` 静禁 Working Agent 路径导入，绝不自动消耗 `ResetCredit` → `docs/subscription-quota-observability-and-quota-blind-isolation.md`。
 - **Exploratory Mode 宿主胶水**：核心图在独立包 `agent-conversation-exploration-thread-graph`，**本仓不重建 store/漏斗/作业**；turn 权威在 `conversation-turn-projection.ts`；findings 写点全落 `exploratory-findings-store.ts`（pending 非资产，reject 物理删）；原生会话身份只认 hook `session_id` 或预分配 UUID（绝不反推路径）；fork 参数启动时快照进 `agentSessionForkReplayLaunchArguments`；维护四道成本闸 + workspace+exploration 联合计账；分身 `AGENT_CONVERSATION_EXPLORATION_WORK_BRANCH_JOB=1` 短路 hook → `docs/exploratory-mode-host-integration.md` & `docs/agent-session-fork-prompt-cache-measurements.md`。
 
 ---
@@ -116,6 +117,7 @@ npm run build && npm run dogfood -- --project <repo> --port auto   # 验证打�
 | `src/codex-native-session-control-host/` / `docs/codex-*.md` | Codex 控制宿主、单次重启参数、隔离存储、配置同步与 plugins |
 | `docs/remote-access-via-tailscale-serve.md` / `docs/terminal-io.md` | Tailscale 远程访问、终端 visibility 协议与 PTY/argv 安全 |
 | `docs/task-list-git-query-scope-caching-and-resource-verification.md` | 列表 Git 查询缓存、失效与资源对照 |
+| `docs/subscription-quota-observability-and-quota-blind-isolation.md` | 订阅配额预测、1.5–2× 抗噪滞回、单主去重、Webhook 与五层 Quota-Blind 隔离 |
 | `docs/post-deploy-verification-script-execution-attempt-supervision.md` | PDV 自动脚本 attempt 监督与无浏览器恢复 |
 | `docs/task-conversation-transcript-document-reader.md` / `docs/automatic-agent-failure-continuation.md` | 文档阅读持久转录、网络/容量自动续跑 |
 | `docs/prompt-library-agent-input-focus-handoff.md` | Prompt/Command 填入聚焦与手机页签交接 |

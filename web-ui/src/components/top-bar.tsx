@@ -31,6 +31,7 @@ import {
 import { RuntimeSystemLoadAndRuntimeStatus } from "@/components/runtime-system-load-and-runtime-status";
 import { MOBILE_MINIMUM_TOUCH_TARGET_CLASS_NAME } from "@/components/shared/mobile-minimum-touch-target";
 import { getRuntimeShortcutIconComponent } from "@/components/shared/runtime-shortcut-icons";
+import { SubscriptionQuotaAdvisoryIndicator } from "@/components/subscription-quota-advisory-indicator";
 import { TaskSpotlightSearchTriggerButton } from "@/components/task-spotlight-search-trigger-button";
 import { formatBoardOrFocusedTaskProjectScopeToggleHotkeyLabel } from "@/components/top-bar-project-switcher/board-or-focused-task-project-scope-toggle-hotkey-descriptor";
 import {
@@ -690,6 +691,7 @@ export function TopBar({
 					) : null}
 
 					{/* 图标和计数共用常驻边界，当前或历史部署均可从此展开面板。 */}
+					<SubscriptionQuotaAdvisoryIndicator isMobile={isMobile} />
 					<RuntimeSystemLoadAndRuntimeStatus isMobile={isMobile} />
 					{peerInstanceStatusControl}
 					{onOpenPostDeployVerification && postDeployVerificationPendingCount != null ? (
