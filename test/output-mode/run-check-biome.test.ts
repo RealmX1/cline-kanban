@@ -38,6 +38,20 @@ it("keeps Biome errors and the exit status when hiding warning diagnostics", () 
 		const formatError = runCheck("compact");
 		expect(formatError.status, formatError.stderr).toBe(1);
 		expect(formatError.stderr).toContain("probe.ts format");
+
+		// 定向目标模式：仅检查指定文件并通过 `--` 传参，未匹配扩展名由 `--no-errors-on-unmatched` 放行
+		const cleanFile = join(directory, "clean.ts");
+		writeFileSync(cleanFile, "export const clean = 1;\n");
+		const scopedClean = spawnSync(
+			process.execPath,
+			["--import", tsxEntrypoint, biomeCheck, "--", "clean.ts", "README.md"],
+			{
+				cwd: directory,
+				encoding: "utf8",
+				env: { HOME: directory, PATH: process.env.PATH, KANBAN_TEST_OUTPUT: "compact" },
+			},
+		);
+		expect(scopedClean.status, scopedClean.stderr).toBe(0);
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}

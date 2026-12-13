@@ -11,6 +11,7 @@ import {
 	readTestOwnedProcessGeneration,
 	reclaimTestOwnedPtyHostLifetime,
 	recoverAbandonedTestPtyHostLifetimes,
+	resolveTestPtyHostLeaseFilePath,
 } from "../utilities/isolated-test-owned-pty-host-lifetime";
 import {
 	type LoadSensitiveDeadlineAnnotatingTestContext,
@@ -132,7 +133,8 @@ async function expectFixtureResourcesReleased(
 		listener.listen(resources.port, "127.0.0.1", resolveListen);
 	});
 	await new Promise<void>((resolveClose) => listener.close(() => resolveClose()));
-	const lease = JSON.parse(readFileSync(resources.leasePath, "utf8")) as { ownerSocketPath: string };
+	const effectiveLeasePath = resolveTestPtyHostLeaseFilePath(resources.leasePath);
+	const lease = JSON.parse(readFileSync(effectiveLeasePath, "utf8")) as { ownerSocketPath: string };
 	await waitForConditionWithinLoadSensitiveTwoTierDeadline(
 		testContext,
 		{
@@ -141,9 +143,10 @@ async function expectFixtureResourcesReleased(
 			hardDeadlineMsOnlyExplainedByRealHangOrRegression: 15_000,
 		},
 		() => {
-			const hostRecordPath = readdirSync(dirname(resources.leasePath)).find((name) => /^host-.*\.json$/.test(name));
+			const currentLeaseDir = dirname(resolveTestPtyHostLeaseFilePath(resources.leasePath));
+			const hostRecordPath = readdirSync(currentLeaseDir).find((name) => /^host-.*\.json$/.test(name));
 			if (!hostRecordPath) return false;
-			const record = JSON.parse(readFileSync(join(dirname(resources.leasePath), hostRecordPath), "utf8")) as {
+			const record = JSON.parse(readFileSync(join(currentLeaseDir, hostRecordPath), "utf8")) as {
 				outcome: string;
 			};
 			return record.outcome === "completed" && !existsSync(lease.ownerSocketPath);

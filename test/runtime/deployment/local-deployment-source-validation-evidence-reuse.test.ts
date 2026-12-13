@@ -110,7 +110,15 @@ function createValidationFixture() {
 					!key.startsWith("GIT_") &&
 					!key.startsWith("BASE_BRANCH_SYNC_") &&
 					!key.startsWith("RVF_INDEPENDENT_") &&
-					!["_", "SHLVL", "PWD", "OLDPWD", "__PYVENV_LAUNCHER__"].includes(key) &&
+					![
+						"_",
+						"SHLVL",
+						"PWD",
+						"OLDPWD",
+						"__PYVENV_LAUNCHER__",
+						"KANBAN_TEST_RESOURCE_PRIORITY",
+						"KANBAN_SHARED_VALIDATION_RECEIPTS",
+					].includes(key) &&
 					(!excludeDeploymentSupervisionVariablesForExplicitBundle ||
 						![
 							"KANBAN_OWNED_COMMAND_EXECUTION_NONCE",

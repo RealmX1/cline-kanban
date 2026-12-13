@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { shouldUseStagedFullRootTests } from "../../scripts/run-resource-gated-command";
 import { expandLegacyRuntimeIntegrationProjectArguments } from "../git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary";
 import {
 	acquireHostTestResourceSlot,
@@ -14,10 +15,12 @@ import {
 	HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
+	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
 	HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR,
 	isVitestWatchMode,
 	resolveExplicitHostTestResourcePoolOverride,
 	resolveHostTestResourcePoolLimit,
+	resolveVitestResourcePriority,
 } from "./host-test-resource-concurrency-gate";
 import { createTempDir } from "./temp-dir";
 
@@ -810,5 +813,144 @@ describe("host-test-resource-concurrency-gate", () => {
 		expect(existsSync(queueDir)).toBe(true);
 		expect(readdirSync(queueDir).filter((name) => name.endsWith(".json"))).toEqual([]);
 		holder.release();
+	});
+
+	it("resolveVitestResourcePriority 为 heavy-test 的 1-3 个显式文件自动赋高优，且带 --outputFile 时不触发三段拆跑", () => {
+		expect(
+			resolveVitestResourcePriority(
+				[
+					"run",
+					"--project",
+					"runtime-integration-serial",
+					"test/integration/standard-local-redeployment-packaged-flow.integration.test.ts",
+					"test/integration/agent-session-pty-host-persistent-preference-packaged-runtime.integration.test.ts",
+				],
+				{ pool: "heavy-test", env: {} },
+			),
+		).toBe("high");
+		// 4 个以上文件或全量套件保持 normal
+		expect(
+			resolveVitestResourcePriority(["run", "--project", "runtime-integration-serial"], {
+				pool: "heavy-test",
+				env: {},
+			}),
+		).toBe("normal");
+		expect(
+			resolveVitestResourcePriority(
+				["run", "a.integration.test.ts", "b.integration.test.ts", "c.integration.test.ts", "d.integration.test.ts"],
+				{ pool: "heavy-test", env: {} },
+			),
+		).toBe("normal");
+		// 显式环境变量覆盖
+		expect(
+			resolveVitestResourcePriority(["run"], {
+				pool: "heavy-test",
+				env: { [HOST_TEST_RESOURCE_PRIORITY_ENV_VAR]: "high" },
+			}),
+		).toBe("high");
+		expect(
+			resolveVitestResourcePriority(["run", "a.integration.test.ts"], {
+				pool: "heavy-test",
+				env: { [HOST_TEST_RESOURCE_PRIORITY_ENV_VAR]: "normal" },
+			}),
+		).toBe("normal");
+
+		// 无参全量走三段拆跑；带 --outputFile 等参数保持单次运行不覆盖报告
+		expect(shouldUseStagedFullRootTests([])).toBe(true);
+		expect(shouldUseStagedFullRootTests(["--reporter=json", "--outputFile=/tmp/out.json"])).toBe(false);
+		expect(shouldUseStagedFullRootTests(["--project", "precommit-safe"])).toBe(false);
+	});
+
+	it("高优先级票据优先于 normal 获槽，但连续插队达到上限后强制放行队首 normal 防饿死", async () => {
+		const gateRoot = createIsolatedGateRoot();
+		const holder = await acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "initial-holder",
+			gateRootDirectoryPath: gateRoot,
+			slotLimit: 1,
+			forceEnable: true,
+			env: {},
+		});
+
+		const acquiredOrder: string[] = [];
+		// normal 先入队
+		const normalPromise = acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "normal-waiter",
+			priority: "normal",
+			maxConsecutiveHighAcquisitions: 2,
+			gateRootDirectoryPath: gateRoot,
+			slotLimit: 1,
+			pollIntervalMs: 25,
+			forceEnable: true,
+			env: {},
+			stderrWrite: () => {},
+		}).then((slot) => {
+			acquiredOrder.push("normal");
+			return slot;
+		});
+		await delay(40);
+
+		// high-1 / high-2 / high-3 随后入队（上限=2：前两次插队成功，第 3 次前必须先放行 normal）
+		const high1Promise = acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "high-1",
+			priority: "high",
+			maxConsecutiveHighAcquisitions: 2,
+			gateRootDirectoryPath: gateRoot,
+			slotLimit: 1,
+			pollIntervalMs: 25,
+			forceEnable: true,
+			env: {},
+			stderrWrite: () => {},
+		}).then((slot) => {
+			acquiredOrder.push("high-1");
+			return slot;
+		});
+		await delay(20);
+		const high2Promise = acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "high-2",
+			priority: "high",
+			maxConsecutiveHighAcquisitions: 2,
+			gateRootDirectoryPath: gateRoot,
+			slotLimit: 1,
+			pollIntervalMs: 25,
+			forceEnable: true,
+			env: {},
+			stderrWrite: () => {},
+		}).then((slot) => {
+			acquiredOrder.push("high-2");
+			return slot;
+		});
+		await delay(20);
+		const high3Promise = acquireHostTestResourceSlot({
+			pool: "heavy-test",
+			commandLabel: "high-3",
+			priority: "high",
+			maxConsecutiveHighAcquisitions: 2,
+			gateRootDirectoryPath: gateRoot,
+			slotLimit: 1,
+			pollIntervalMs: 25,
+			forceEnable: true,
+			env: {},
+			stderrWrite: () => {},
+		}).then((slot) => {
+			acquiredOrder.push("high-3");
+			return slot;
+		});
+		await delay(40);
+
+		holder.release();
+		const s1 = await high1Promise;
+		s1.release();
+		const s2 = await high2Promise;
+		s2.release();
+		const sNormal = await normalPromise;
+		sNormal.release();
+		const s3 = await high3Promise;
+		s3.release();
+
+		expect(acquiredOrder).toEqual(["high-1", "high-2", "normal", "high-3"]);
 	});
 });
