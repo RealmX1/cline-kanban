@@ -105,7 +105,7 @@ function createLocalRedeploymentValidationPlans(
 			sourceCommands.push({
 				name: "release-protocol-integration-tests",
 				argv: [...npm, "test:guarded", "--", "--project", "runtime-integration", ...releaseProtocolTests],
-				timeoutMs: 1_800_000,
+				timeoutMs: hourMs,
 			});
 	} else {
 		sourceCommands.push(fullRuntimeTests);
