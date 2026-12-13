@@ -166,6 +166,84 @@ it("delivers Antigravity startup prompt via deferred PTY paste when explicit --m
 	expect(settingsAskWithInjectedPlanFlag.deferredStartupPromptText).toContain("Plan despite settings.");
 });
 
+it("hoists Antigravity leading /skill commands before workspace guidance and delivers via deferred PTY paste", async () => {
+	const cwd = setupTempHome();
+	const promptWithLeadingSkill = "/base-branch-sync\ncommit and /base-branch-sync";
+	for (const startInPlanMode of [false, true]) {
+		const launch = await prepareAgentLaunch({
+			taskId: `agy-leading-skill-${startInPlanMode ? "plan" : "default"}`,
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: promptWithLeadingSkill,
+			startInPlanMode,
+		});
+		expect(launch.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+		expect(launch.deferredStartupPromptText).toBe(launch.startupPromptTextAsHandedToAgent);
+		expect(launch.startupPromptTextAsHandedToAgent?.startsWith("/base-branch-sync\n# Kanban Task Workspace")).toBe(
+			true,
+		);
+		expect(launch.startupPromptTextAsHandedToAgent?.endsWith(`\n\n# Task\n${promptWithLeadingSkill}`)).toBe(true);
+		// 系统提示快照必须仍标为 awaiting_user_prompt，不能退化为 unrecorded 导致关系注入回执过早落账。
+		expect(launch.sessionSystemPromptSnapshot?.append).toEqual(
+			expect.objectContaining({
+				status: "awaiting_user_prompt",
+				source: "启动用户消息",
+			}),
+		);
+	}
+
+	// 附带参考图片时，`prepareTaskPromptWithImages` 会在正文前拼入 `Attached reference images:`；
+	// 仍须从原始用户正文提取句首 `/skill` 提升至最前端，并走 deferred PTY 粘贴与 awaiting_user_prompt 快照。
+	const launchWithImages = await prepareAgentLaunch({
+		taskId: "agy-leading-skill-with-image",
+		agentId: "antigravity",
+		args: [],
+		cwd,
+		prompt: promptWithLeadingSkill,
+		images: [
+			{
+				id: "img-1",
+				name: "screenshot.png",
+				mimeType: "image/png",
+				data: Buffer.from("fake-png-bytes").toString("base64"),
+			},
+		],
+		startInPlanMode: false,
+	});
+	expect(launchWithImages.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+	expect(launchWithImages.deferredStartupPromptText).toBe(launchWithImages.startupPromptTextAsHandedToAgent);
+	expect(
+		launchWithImages.startupPromptTextAsHandedToAgent?.startsWith("/base-branch-sync\n# Kanban Task Workspace"),
+	).toBe(true);
+	expect(launchWithImages.startupPromptTextAsHandedToAgent).toContain("Attached reference images:");
+	expect(launchWithImages.startupPromptTextAsHandedToAgent?.endsWith(`\n\nTask:\n${promptWithLeadingSkill}`)).toBe(
+		true,
+	);
+	expect(launchWithImages.sessionSystemPromptSnapshot?.append).toEqual(
+		expect.objectContaining({
+			status: "awaiting_user_prompt",
+			source: "启动用户消息",
+		}),
+	);
+
+	// 普通路径或未知单段路径词开头的提示词（非已知 slash command）不提升，默认模式仍走 --prompt-interactive=。
+	for (const nonSlashPrompt of ["/Users/realmx/project fix issue", "/tmp is full, please clean up"]) {
+		const nonSlashLaunch = await prepareAgentLaunch({
+			taskId: "agy-non-slash-prefixed",
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: nonSlashPrompt,
+			startInPlanMode: false,
+		});
+		expect(nonSlashLaunch.deferredStartupPromptText).toBeUndefined();
+		expect(nonSlashLaunch.startupPromptTextAsHandedToAgent?.startsWith("# Kanban Task Workspace")).toBe(true);
+		expect(nonSlashLaunch.startupPromptTextAsHandedToAgent?.endsWith(`\n\n# Task\n${nonSlashPrompt}`)).toBe(true);
+		expect(nonSlashLaunch.args).toContain(`--prompt-interactive=${nonSlashLaunch.startupPromptTextAsHandedToAgent}`);
+	}
+});
+
 it("accepts Antigravity /plan prefix in transcript-based receipt confirmation and late native acceptance only for antigravity", () => {
 	expect(
 		areSubmittedPromptTextsEqualForReceiptConfirmation("/plan Read the repository.", "Read the repository.", {
