@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Command } from "commander";
+import { projectCompactDeploymentAnalyzeOutput } from "../commands/cli-compact-output-projection";
 import { taskCommandExecutionSpecificationSchema } from "../core/task-command-execution-contract";
 import { lockedFileSystem } from "../fs/locked-file-system";
 import {
@@ -722,8 +723,14 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 	program
 		.command("analyze")
 		.requiredOption("--execution-directory <paths...>")
-		.action(async (options: { executionDirectory: string[] }) => {
-			printResult({ ok: true, ...(await analyzeLocalDeploymentExecutions(options.executionDirectory)) });
+		.option("--verbose", "Print full unfiltered analysis payload.")
+		.action(async (options: { executionDirectory: string[]; verbose?: boolean }) => {
+			printResult(
+				projectCompactDeploymentAnalyzeOutput(
+					{ ok: true, ...(await analyzeLocalDeploymentExecutions(options.executionDirectory)) },
+					{ verbose: options.verbose },
+				),
+			);
 		});
 	program
 		.command("verify-backup")
@@ -900,7 +907,19 @@ export function createLocalDeploymentExecutionCommandLineProgram(): Command {
 	return program;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isDirectLocalDeploymentCliEntrypoint(argvPath: string | undefined, moduleUrl: string): boolean {
+	if (!argvPath) return false;
+	const resolvedArgvPath = resolve(argvPath);
+	const modulePath = fileURLToPath(moduleUrl);
+	if (resolvedArgvPath === modulePath) return true;
+	try {
+		return realpathSync(resolvedArgvPath) === realpathSync(modulePath);
+	} catch {
+		return false;
+	}
+}
+
+if (isDirectLocalDeploymentCliEntrypoint(process.argv[1], import.meta.url)) {
 	try {
 		await createLocalDeploymentExecutionCommandLineProgram().parseAsync();
 	} catch (error) {

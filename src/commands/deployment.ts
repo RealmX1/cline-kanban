@@ -39,6 +39,7 @@ import {
 import { logDeploymentDiagnosticWarning } from "../diagnostics/deployment-diagnostics-logger";
 import { resolveProjectInputPath } from "../projects/project-path";
 import { loadWorkspaceBoardById, loadWorkspaceContext, loadWorkspaceContextById } from "../state/workspace-state";
+import { projectCompactDeploymentAnalyzeOutput } from "./cli-compact-output-projection";
 import { recordDeploymentWithTaskDeploymentAttribution } from "./deployment-record-with-task-deployment-attribution";
 import {
 	acknowledgementSetsEqual,
@@ -936,11 +937,17 @@ export function registerDeploymentCommand(program: Command): void {
 		.command("analyze")
 		.description("只读分析绑定的部署执行原件；不启动服务、不重新部署、不写成功记录。")
 		.requiredOption("--execution-directory <paths...>", "一个或多个持久部署执行目录。")
-		.action(async (options: { executionDirectory: string[] }) => {
-			await runDeploymentCommand(async () => ({
-				ok: true,
-				...(await analyzeLocalDeploymentExecutions(options.executionDirectory)),
-			}));
+		.option("--verbose", "输出完整原始分析结构（含 checkpoint 文件清单与 null 占位指标）。")
+		.action(async (options: { executionDirectory: string[]; verbose?: boolean }) => {
+			await runDeploymentCommand(async () =>
+				projectCompactDeploymentAnalyzeOutput(
+					{
+						ok: true,
+						...(await analyzeLocalDeploymentExecutions(options.executionDirectory)),
+					},
+					{ verbose: options.verbose },
+				),
+			);
 		});
 
 	deployment

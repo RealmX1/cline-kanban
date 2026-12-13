@@ -6,10 +6,14 @@ import { resolveTestOutputMode } from "./test-output-mode.js";
 
 const require = createRequire(import.meta.url);
 const biomeEntrypoint = require.resolve("@biomejs/biome/bin/biome");
-const args = ["check", "."];
-if (resolveTestOutputMode(process.env) === "compact") {
-	args.push("--diagnostic-level=error", "--max-diagnostics=none");
-}
+const rawTargets = process.argv.slice(2);
+const explicitTargets = rawTargets[0] === "--" ? rawTargets.slice(1) : rawTargets;
+const compactArgs =
+	resolveTestOutputMode(process.env) === "compact" ? ["--diagnostic-level=error", "--max-diagnostics=none"] : [];
+const args =
+	explicitTargets.length > 0
+		? ["check", "--no-errors-on-unmatched", ...compactArgs, "--", ...explicitTargets]
+		: ["check", ".", ...compactArgs];
 
 const result = spawnSync(process.execPath, [biomeEntrypoint, ...args], { stdio: "inherit" });
 if (result.error) process.stderr.write(`Biome 启动失败：${result.error.message}\n`);

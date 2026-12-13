@@ -428,7 +428,7 @@ export function collectAntigravityTrustedWorkspacesFromSettingsObjects(
 		const trusted = settingsObject.trustedWorkspaces;
 		if (!Array.isArray(trusted)) continue;
 		for (const item of trusted) {
-			if (typeof item === "string" && item.trim().length > 0) collected.add(item.trim());
+			if (typeof item === "string" && item.trim().length > 0) collected.add(item);
 		}
 	}
 	return [...collected];
@@ -449,11 +449,11 @@ export function buildMergedAntigravitySettingsObject(input: {
 		const existingTrusted = merged.trustedWorkspaces;
 		if (Array.isArray(existingTrusted)) {
 			for (const entry of existingTrusted) {
-				if (typeof entry === "string" && entry.trim().length > 0) mergedTrusted.add(entry.trim());
+				if (typeof entry === "string" && entry.trim().length > 0) mergedTrusted.add(entry);
 			}
 		}
 		for (const entry of input.worktreeTrustedWorkspaces) {
-			if (entry.trim().length > 0) mergedTrusted.add(entry.trim());
+			if (entry.trim().length > 0) mergedTrusted.add(entry);
 		}
 		merged.trustedWorkspaces = [...mergedTrusted];
 	}

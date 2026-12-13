@@ -1,9 +1,11 @@
 """只用合成记录验证分析入口，不读取宿主转录或运行记录中的命令。"""
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,8 +27,61 @@ def execution(identity='execution-fixture', command='kanban task get --task-id e
             'command': command, 'exitCode': 0, **changes}
 
 
+_TERMINATING = False
+_ACTIVE_ANALYZER_PROCESS = None
+
+
+def _handle_sigterm(_signum, _frame):
+    global _TERMINATING
+    _TERMINATING = True
+    process = _ACTIVE_ANALYZER_PROCESS
+    if process is None:
+        os._exit(143)
+    if process.poll() is None:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    raise SystemExit(143)
+
+
+def run_analyzer_command(command, timeout=20):
+    global _ACTIVE_ANALYZER_PROCESS
+    if _TERMINATING:
+        os._exit(143)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8')
+    _ACTIVE_ANALYZER_PROCESS = process
+    try:
+        if _TERMINATING:
+            raise SystemExit(143)
+        stdout, stderr = process.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    except BaseException:
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            try:
+                process.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                process.communicate()
+        if _TERMINATING:
+            os._exit(143)
+        raise
+    finally:
+        if _ACTIVE_ANALYZER_PROCESS is process:
+            _ACTIVE_ANALYZER_PROCESS = None
+
+
 class AnalysisFixture(unittest.TestCase):
     def setUp(self):
+        if _TERMINATING:
+            os._exit(143)
         self.directory = tempfile.TemporaryDirectory(prefix='command-analysis-fixture-')
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
@@ -53,9 +108,8 @@ class AnalysisFixture(unittest.TestCase):
 
     def run_analysis(self, expected_status=0):
         write_json(self.manifest_path, self.manifest)
-        result = subprocess.run([sys.executable, '-B', str(ANALYZER), '--input-manifest', str(self.manifest_path),
-                                 '--analysis-artifacts-directory', str(self.output)],
-                                capture_output=True, text=True, encoding='utf-8', timeout=20)
+        result = run_analyzer_command([sys.executable, '-B', str(ANALYZER), '--input-manifest', str(self.manifest_path),
+                                       '--analysis-artifacts-directory', str(self.output)], timeout=20)
         self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
         if expected_status in (0, 3):
             receipt = json.loads(result.stdout)
@@ -566,6 +620,25 @@ class ControlledGoalRecipeTests(AnalysisFixture):
                         recipes['python-exact-character-slice']['costs']['authoredCommandCharacterCount'])
         self.assertEqual(comparisons['measurementScope'], 'controlled_synthetic_fixtures')
 
+    def test_timeout_in_later_scenario_preserves_prior_completed_scenarios(self):
+        sys.path.insert(0, str(ANALYZER.parent))
+        from synthetic_recipe_validation import compare_fixed_recipe_results_and_preparation_costs as comparisons_module
+        self.output.mkdir()
+
+        def fake_run(command, directory, environment, **kwargs):
+            if directory.name == 'python-checked-save-missing_fields':
+                raise subprocess.TimeoutExpired(command, 5)
+            return 0, b'{"id":"synthetic-task","title":"\xe5\x90\x88\xe6\x88\x90\xe4\xbb\xbb\xe5\x8a\xa1"}'
+
+        with patch.object(comparisons_module, 'run_fixed_fixture_command', side_effect=fake_run):
+            comparisons = comparisons_module.compare_fixed_goal_recipes(self.output)
+        self.assertEqual(comparisons['status'], 'execution_failed')
+        snapshot_contract = next(item for item in comparisons['goalContracts'] if item['id'] == 'query-and-preserve-complete-snapshot')
+        recipe = next(item for item in snapshot_contract['recipes'] if item['id'] == 'python-checked-save')
+        self.assertEqual([case['id'] for case in recipe['scenarios']], ['success', 'query_failure', 'invalid_json'])
+        self.assertEqual(recipe['status'], 'execution_failed')
+        self.assertEqual(list(self.output.iterdir()), [])
+
 
 class ExecutionResultReviewTests(AnalysisFixture):
     def setUp(self):
@@ -771,7 +844,7 @@ class AgentInteractionSummaryAndBatchTests(AnalysisFixture):
         command = [sys.executable, '-B', str(ANALYZER), '--analysis-artifacts-directory', str(self.output)]
         for path in paths:
             command.extend(['--input-manifest', str(path)])
-        result = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=30)
+        result = run_analyzer_command(command, timeout=30)
         self.assertEqual(result.returncode, expected_status, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
@@ -818,9 +891,8 @@ class AgentInteractionSummaryAndBatchTests(AnalysisFixture):
         all_failed = self.run_batch([unresolvable_manifest, unresolvable_manifest], 2)
         self.assertEqual(all_failed['status'], 'failed')
         self.assertEqual(all_failed['distinctAnalysisObservationCount'], 0)
-        single = subprocess.run([sys.executable, '-B', str(ANALYZER), '--input-manifest', str(unresolvable_manifest),
-                                 '--analysis-artifacts-directory', str(self.output)],
-                                capture_output=True, text=True, encoding='utf-8', timeout=20)
+        single = run_analyzer_command([sys.executable, '-B', str(ANALYZER), '--input-manifest', str(unresolvable_manifest),
+                                       '--analysis-artifacts-directory', str(self.output)], timeout=20)
         self.assertEqual(single.returncode, 2)
         self.assertEqual(single.stdout, '')
         self.assertEqual(json.loads(single.stderr)['reasonCode'], 'manifest_path_unresolvable')
@@ -952,4 +1024,6 @@ class DiscoveryAndBoundaryTests(AnalysisFixture):
 
 
 if __name__ == '__main__':
+    if hasattr(signal, 'SIGTERM'):
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     unittest.main()

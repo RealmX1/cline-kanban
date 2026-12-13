@@ -1,8 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	symlinkSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+	defaultStageExecutor,
 	prepareIsolatedTrainWorktree,
 	runMainlineTestTrain,
 } from "../../../src/mainline-test-train/mainline-test-train-runner";
@@ -23,6 +33,16 @@ import {
 	createIsolatedGitTestWorkspaceFixture,
 	type IsolatedGitTestWorkspaceFixture,
 } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
+import {
+	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
+	CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR,
+	CANARY_OUTCOME_FILE_ENV_VAR,
+} from "../../git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary";
+import {
+	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
+	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
+	STAGED_FULL_ROOT_TEST_PROJECTS,
+} from "../../utilities/host-test-resource-concurrency-gate";
 
 const PREPARER_SCRIPT_PATH = resolve(
 	process.cwd(),
@@ -654,5 +674,658 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", () => 
 		});
 		expect(fbRun.outcome).toBe("passed");
 		if (fbRun.outcome === "passed") expect(fbRun.runRecord.receiptPaths["web:test"]).toBeTruthy();
+
+		// 7. Astra 6.3 回归：启用 opt-in 环境变量时主线列车不复用普通 root-tests 收据；full-tree 更新失败阻断 web-ui-subtree 旧通过
+		const optInFixture = createTrainRepoFixture();
+		await recordSharedValidationReceipt({
+			storeRootDirectory: optInFixture.receiptRoot,
+			repositoryPath: optInFixture.root,
+			commitRef: optInFixture.commit1,
+			subtreeScope: "full-tree",
+			suiteScope: "root-tests",
+			argv: ["npm", "run", "test"],
+			status: "passed",
+			exitCode: 0,
+			stdoutContent: "ok\n",
+			stderrContent: "",
+			startedAtIso: "2026-12-12T01:00:00.000Z",
+			concludedAtIso: "2026-12-12T01:00:05.000Z",
+			producerKind: "manual-check",
+		});
+		let optInRootExecuted = 0;
+		const optInRun = await runMainlineTestTrain({
+			repositoryPath: optInFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: optInFixture.stateRoot,
+			receiptStoreRootDirectory: optInFixture.receiptRoot,
+			env: { ...process.env, KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY: "/usr/local/bin/codex" },
+			stageExecutor: async () => {
+				optInRootExecuted += 1;
+				return { exitCode: 0, stdout: "ran-opt-in\n", stderr: "", durationMs: 5 };
+			},
+		});
+		expect(optInRun.outcome).toBe("passed");
+		expect(optInRootExecuted).toBe(1);
+
+		await recordSharedValidationReceipt({
+			storeRootDirectory: optInFixture.receiptRoot,
+			repositoryPath: optInFixture.root,
+			commitRef: optInFixture.commit1,
+			subtreeScope: "web-ui-subtree",
+			suiteScope: "web:test",
+			argv: ["npm", "run", "web:test:full"],
+			status: "passed",
+			exitCode: 0,
+			stdoutContent: "ok\n",
+			stderrContent: "",
+			startedAtIso: "2026-12-12T02:00:00.000Z",
+			concludedAtIso: "2026-12-12T02:00:05.000Z",
+			producerKind: "manual-check",
+		});
+		await recordSharedValidationReceipt({
+			storeRootDirectory: optInFixture.receiptRoot,
+			repositoryPath: optInFixture.root,
+			commitRef: optInFixture.commit1,
+			subtreeScope: "full-tree",
+			suiteScope: "web:test",
+			argv: ["npm", "run", "web:test:full"],
+			status: "failed",
+			exitCode: 1,
+			stdoutContent: "",
+			stderrContent: "failed\n",
+			startedAtIso: "2026-12-12T02:05:00.000Z",
+			concludedAtIso: "2026-12-12T02:05:05.000Z",
+			producerKind: "manual-check",
+		});
+		let webExecutedAfterFullFail = 0;
+		const webCrossScopeRun = await runMainlineTestTrain({
+			repositoryPath: optInFixture.root,
+			baseRef: "main",
+			stages: ["web:test"],
+			stateRootDirectory: optInFixture.stateRoot,
+			receiptStoreRootDirectory: optInFixture.receiptRoot,
+			stageExecutor: async () => {
+				webExecutedAfterFullFail += 1;
+				return { exitCode: 0, stdout: "ran-web\n", stderr: "", durationMs: 5 };
+			},
+		});
+		expect(webCrossScopeRun.outcome).toBe("passed");
+		expect(webExecutedAfterFullFail).toBe(1);
+	});
+
+	it("root-tests 默认执行器按三段顺序独立放槽、合并三份 Vitest JSON、逐段登记进程组并校验树 OID/环境未漂移", async () => {
+		const { fixture, root, commit1, stateRoot, receiptRoot } = createTrainRepoFixture();
+		const fakeBinDir = join(fixture.fixtureRootDirectoryPath, "fake-bin");
+		mkdirSync(fakeBinDir, { recursive: true });
+		const invocationsLogPath = join(fixture.fixtureRootDirectoryPath, "npm-invocations.jsonl");
+		const mockBehaviorPath = join(fixture.fixtureRootDirectoryPath, "mock-npm-behavior.json");
+		const mockScriptPath = join(fixture.fixtureRootDirectoryPath, "mock-npm.mjs");
+
+		writeFileSync(
+			mockScriptPath,
+			`import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+const behavior = JSON.parse(readFileSync(${JSON.stringify(mockBehaviorPath)}, "utf8"));
+const projectIdx = args.indexOf("--project");
+const project = projectIdx >= 0 ? args[projectIdx + 1] : null;
+const outputFileArg = args.find((a) => a.startsWith("--outputFile="));
+const outputFile = outputFileArg ? outputFileArg.slice("--outputFile=".length) : null;
+const outcomeFile = process.env[${JSON.stringify(CANARY_OUTCOME_FILE_ENV_VAR)}] ?? null;
+const expectedTreeFp = process.env[${JSON.stringify(CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR)}] ?? null;
+const expectedEnvKey = process.env[${JSON.stringify(CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR)}] ?? null;
+
+appendFileSync(
+	${JSON.stringify(invocationsLogPath)},
+	JSON.stringify({
+		args,
+		project,
+		outputFile,
+		outcomeFile,
+		expectedTreeFp,
+		expectedEnvKey,
+		cwd: process.cwd(),
+		poolOverride: process.env[${JSON.stringify(HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR)}] ?? null,
+		priority: process.env[${JSON.stringify(HOST_TEST_RESOURCE_PRIORITY_ENV_VAR)}] ?? null,
+	}) + "\\n",
+);
+
+const stageRule = project ? (behavior.projects?.[project] ?? {}) : (behavior.other ?? {});
+const exitCode = stageRule.exitCode ?? 0;
+if (stageRule.mutateDirtyFile) {
+	writeFileSync(join(process.cwd(), "drifted-untracked.txt"), "dirty\\n");
+}
+if (stageRule.mutateLockfilePath && stageRule.mutateLockfileContent) {
+	writeFileSync(stageRule.mutateLockfilePath, stageRule.mutateLockfileContent);
+}
+if (outputFile && !stageRule.skipVitestReport) {
+	if (typeof stageRule.rawVitestReport === "string") {
+		writeFileSync(outputFile, stageRule.rawVitestReport);
+	} else {
+		const vitestResults = stageRule.vitestResults ?? [];
+		writeFileSync(
+			outputFile,
+			JSON.stringify({
+				testResults: vitestResults.map((entry) => ({
+					name: join(process.cwd(), entry.file),
+					status: entry.status,
+				})),
+			}),
+		);
+	}
+}
+if (outcomeFile && !stageRule.skipCanaryOutcome) {
+	const outcome = {
+		exitCode,
+		originalChildExitCode: exitCode,
+		originalChildSignal: null,
+		spawnError: false,
+		canaryDrifted: false,
+		postSlotBaselineMatched: expectedTreeFp ? true : null,
+		postExecBaselineMatched: expectedTreeFp ? true : null,
+		...(stageRule.canaryOutcome ?? {}),
+	};
+	writeFileSync(outcomeFile, JSON.stringify(outcome) + "\\n");
+}
+if (stageRule.stdout) process.stdout.write(stageRule.stdout);
+if (stageRule.stderr) process.stderr.write(stageRule.stderr);
+process.exit(exitCode);
+`,
+		);
+		const fakeNpmPosix = join(fakeBinDir, "npm");
+		writeFileSync(fakeNpmPosix, `#!/bin/sh\nexec "${process.execPath}" "${mockScriptPath}" "$@"\n`);
+		chmodSync(fakeNpmPosix, 0o755);
+		writeFileSync(join(fakeBinDir, "npm.cmd"), `@"${process.execPath}" "${mockScriptPath}" %*\r\n`);
+
+		const fakeEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			PATH: `${fakeBinDir}${delimiter}${process.env.PATH ?? ""}`,
+			[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR]: "high",
+		};
+		const readInvocations = () =>
+			existsSync(invocationsLogPath)
+				? readFileSync(invocationsLogPath, "utf8")
+						.trim()
+						.split("\n")
+						.filter(Boolean)
+						.map(
+							(line) =>
+								JSON.parse(line) as {
+									args: string[];
+									project: string | null;
+									outputFile: string | null;
+									outcomeFile: string | null;
+									expectedTreeFp: string | null;
+									expectedEnvKey: string | null;
+									cwd: string;
+									poolOverride: string | null;
+									priority: string | null;
+								},
+						)
+				: [];
+
+		// 1. 直接验证 defaultStageExecutor：三段顺序执行、每段独立报告路径并清理、合并多段 failingTestFiles、进程组严格起止配对
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 1,
+						stdout: "precommit failed\n",
+						vitestResults: [
+							{ file: "test/runtime/a.test.ts", status: "failed" },
+							{ file: "test/runtime/ok.test.ts", status: "passed" },
+						],
+					},
+					"runtime-integration-parallel": {
+						exitCode: 1,
+						stderr: "parallel failed\n",
+						vitestResults: [{ file: "test/runtime/b.integration.test.ts", status: "failed" }],
+					},
+					"runtime-integration-serial": {
+						exitCode: 0,
+						stdout: "serial passed\n",
+						vitestResults: [{ file: "test/runtime/c.integration.test.ts", status: "passed" }],
+					},
+				},
+			}),
+		);
+		const lifecycleEvents: string[] = [];
+		const mergedFailureResult = await defaultStageExecutor({
+			stage: "root-tests",
+			worktreePath: root,
+			argv: ["npm", "run", "test:full"],
+			env: fakeEnv,
+			expectedCommitSha: commit1,
+			onStageProcessStarted: (pid) => {
+				expect(pid).toBeGreaterThan(0);
+				lifecycleEvents.push("start");
+			},
+			onStageProcessExited: () => {
+				lifecycleEvents.push("exit");
+			},
+		});
+		expect(mergedFailureResult.exitCode).toBe(1);
+		expect(mergedFailureResult.failingTestFiles).toEqual([
+			"test/runtime/a.test.ts",
+			"test/runtime/b.integration.test.ts",
+		]);
+		expect(mergedFailureResult.durationMs).toBeGreaterThanOrEqual(0);
+		expect(lifecycleEvents).toEqual(["start", "exit", "start", "exit", "start", "exit"]);
+		const mergedInvocations = readInvocations();
+		expect(mergedInvocations.map((item) => item.project)).toEqual([...STAGED_FULL_ROOT_TEST_PROJECTS]);
+		for (const item of mergedInvocations) {
+			expect(item.args.slice(0, 5)).toEqual(["run", "test:full", "--", "--project", item.project]);
+			expect(item.args).toContain("--reporter=default");
+			expect(item.args).toContain("--reporter=json");
+			expect(item.outputFile).toMatch(new RegExp(`${item.project}\\.json$`));
+			expect(item.outcomeFile).toMatch(new RegExp(`canary-outcome-${item.project}\\.json$`));
+			expect(item.expectedTreeFp).toContain(commit1);
+			expect(item.expectedEnvKey).toMatch(/^[0-9a-f]{64}$/u);
+			expect(item.poolOverride).toBe("heavy-test");
+			expect(item.priority).toBeNull();
+			expect(existsSync(item.outputFile ?? "")).toBe(false);
+			expect(existsSync(item.outcomeFile ?? "")).toBe(false);
+		}
+		expect(new Set(mergedInvocations.map((item) => item.outputFile)).size).toBe(3);
+		expect(existsSync(dirname(mergedInvocations[0]?.outputFile ?? ""))).toBe(false);
+
+		// 2. 三段全部通过：通过 runMainlineTestTrain（不传自定义 stageExecutor）验证全绿签发整树共享收据并推进水位
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": { exitCode: 0, stdout: "seg1 ok\n", vitestResults: [] },
+					"runtime-integration-parallel": { exitCode: 0, stdout: "seg2 ok\n", vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, stdout: "seg3 ok\n", vitestResults: [] },
+				},
+				other: { exitCode: 0, stdout: "stage ok\n" },
+			}),
+		);
+		const greenRun = await runMainlineTestTrain({
+			repositoryPath: root,
+			baseRef: "main",
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			env: fakeEnv,
+		});
+		expect(
+			greenRun.outcome,
+			JSON.stringify(greenRun.outcome === "already_running" ? greenRun : greenRun.runRecord.stages, null, 2),
+		).toBe("passed");
+		if (greenRun.outcome !== "passed") return;
+		expect(greenRun.runRecord.receiptPaths["root-tests"]).toBeTruthy();
+		expect(greenRun.watermarks.watermarksByPlatform[greenRun.runRecord.platformKey]?.lastGreenCommitSha).toBe(
+			commit1,
+		);
+		const rootTestInvocations = readInvocations().filter((item) => item.args[1] === "test:full");
+		expect(rootTestInvocations.map((item) => item.project)).toEqual([...STAGED_FULL_ROOT_TEST_PROJECTS]);
+
+		// 3. 三段期间工作树漂移：第 1 段污染工作树后立即中止第 2/3 段，不签发收据、不推进水位
+		const driftFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": { exitCode: 0, mutateDirtyFile: true, vitestResults: [] },
+					"runtime-integration-parallel": { exitCode: 0, vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, vitestResults: [] },
+				},
+			}),
+		);
+		const driftRun = await runMainlineTestTrain({
+			repositoryPath: driftFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: driftFixture.stateRoot,
+			receiptStoreRootDirectory: driftFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(driftRun.outcome).toBe("failed");
+		if (driftRun.outcome === "failed") {
+			expect(driftRun.runRecord.receiptPaths["root-tests"]).toBeUndefined();
+			expect(driftRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(driftRun.runRecord.stages[0]?.errorSummary).toContain("工作树漂移");
+		}
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe"]);
+
+		// 4. 三段期间 A->B->A 或跨段依赖环境漂移：第 1 段修改 lockfile 立即中止后续分段，并拒绝签发收据
+		const envDriftFixture = createTrainRepoFixture();
+		mkdirSync(join(envDriftFixture.root, "node_modules"), { recursive: true });
+		const lockfilePath = join(envDriftFixture.root, "node_modules", ".package-lock.json");
+		writeFileSync(lockfilePath, JSON.stringify({ env: "A" }));
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 0,
+						mutateLockfilePath: lockfilePath,
+						mutateLockfileContent: JSON.stringify({ env: "B" }),
+						vitestResults: [],
+					},
+					"runtime-integration-parallel": { exitCode: 0, vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, vitestResults: [] },
+				},
+			}),
+		);
+		const envDriftExec = await defaultStageExecutor({
+			stage: "root-tests",
+			worktreePath: envDriftFixture.root,
+			argv: ["npm", "run", "test:full"],
+			env: fakeEnv,
+			expectedCommitSha: envDriftFixture.commit1,
+		});
+		expect(envDriftExec.exitCode).toBe(1);
+		expect(envDriftExec.integrityDrifted).toBe(true);
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe"]);
+
+		// 5. 信号/护栏中止退出码（>=126 或 2）立即中止后续分段，且不向收据池写入 failed 投毒
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": { exitCode: 143, stderr: "SIGTERM\n" },
+					"runtime-integration-parallel": { exitCode: 0 },
+					"runtime-integration-serial": { exitCode: 0 },
+				},
+			}),
+		);
+		const signalFixture = createTrainRepoFixture();
+		const signalRun = await runMainlineTestTrain({
+			repositoryPath: signalFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: signalFixture.stateRoot,
+			receiptStoreRootDirectory: signalFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(signalRun.outcome).toBe("failed");
+		if (signalRun.outcome === "failed") {
+			expect(signalRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(signalRun.runRecord.receiptPaths["root-tests"]).toBeUndefined();
+		}
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe"]);
+
+		// 6. 排队期间 A->B->A 持槽基线核验失败（postSlotBaselineMatched=false）：立即中止后续段、不签收据、不推进水位
+		const slotDriftFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 0,
+						vitestResults: [],
+						canaryOutcome: { postSlotBaselineMatched: false, postExecBaselineMatched: false },
+					},
+					"runtime-integration-parallel": { exitCode: 0, vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, vitestResults: [] },
+				},
+			}),
+		);
+		const slotDriftRun = await runMainlineTestTrain({
+			repositoryPath: slotDriftFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: slotDriftFixture.stateRoot,
+			receiptStoreRootDirectory: slotDriftFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(slotDriftRun.outcome).toBe("failed");
+		if (slotDriftRun.outcome === "failed") {
+			expect(slotDriftRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(slotDriftRun.runRecord.stages[0]?.errorSummary).toContain("持槽基线核验失败");
+		}
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe"]);
+
+		// 7. 分段退出 0 但缺失或损坏 Vitest JSON 报告：fail-closed 拒判绿、不签收据
+		const missingReportFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": { exitCode: 0, skipVitestReport: true },
+					"runtime-integration-parallel": { exitCode: 0, skipVitestReport: true },
+					"runtime-integration-serial": { exitCode: 0, skipVitestReport: true },
+				},
+			}),
+		);
+		const missingReportRun = await runMainlineTestTrain({
+			repositoryPath: missingReportFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: missingReportFixture.stateRoot,
+			receiptStoreRootDirectory: missingReportFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(missingReportRun.outcome).toBe("failed");
+		if (missingReportRun.outcome === "failed") {
+			expect(missingReportRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(missingReportRun.runRecord.stages[0]?.errorSummary).toContain("缺少或无法解析 Vitest JSON 报告");
+		}
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe"]);
+
+		// 8. 前段普通失败（exitCode=1）后第 2 段信号中断（143）：保留中断码 143 与首段失败文件，且绝不写入结论性 failed 收据
+		const mixedAbortFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 1,
+						stdout: "precommit assertion failed\n",
+						vitestResults: [{ file: "test/runtime/a.test.ts", status: "failed" }],
+					},
+					"runtime-integration-parallel": { exitCode: 143, stderr: "SIGTERM\n", skipCanaryOutcome: true },
+					"runtime-integration-serial": { exitCode: 0, vitestResults: [] },
+				},
+			}),
+		);
+		const mixedAbortRun = await runMainlineTestTrain({
+			repositoryPath: mixedAbortFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: mixedAbortFixture.stateRoot,
+			receiptStoreRootDirectory: mixedAbortFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(mixedAbortRun.outcome).toBe("failed");
+		if (mixedAbortRun.outcome === "failed") {
+			expect(mixedAbortRun.runRecord.stages[0]?.exitCode).toBe(143);
+			expect(mixedAbortRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(mixedAbortRun.runRecord.failingTestFiles).toEqual(["test/runtime/a.test.ts"]);
+		}
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe", "runtime-integration-parallel"]);
+
+		// 9. 首段提取失败文件后第 2 段工作树漂移：拒签收据同时保留首段失败文件供归因诊断
+		const driftPreserveFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 1,
+						stdout: "first failed\n",
+						vitestResults: [{ file: "test/runtime/a.test.ts", status: "failed" }],
+					},
+					"runtime-integration-parallel": { exitCode: 0, mutateDirtyFile: true, vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, vitestResults: [] },
+				},
+			}),
+		);
+		const driftPreserveRun = await runMainlineTestTrain({
+			repositoryPath: driftPreserveFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: driftPreserveFixture.stateRoot,
+			receiptStoreRootDirectory: driftPreserveFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(driftPreserveRun.outcome).toBe("failed");
+		if (driftPreserveRun.outcome === "failed") {
+			expect(driftPreserveRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(driftPreserveRun.runRecord.stages[0]?.failingTestFiles).toEqual(["test/runtime/a.test.ts"]);
+			expect(driftPreserveRun.runRecord.failingTestFiles).toEqual(["test/runtime/a.test.ts"]);
+		}
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe", "runtime-integration-parallel"]);
+
+		// 10. 首段无 JSON 失败、后两段成功：errorSummary 聚焦首段失败信息，不被后段成功输出淹没
+		const summaryFocusFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": { exitCode: 1, stdout: "first-segment-init-boom\n", skipVitestReport: true },
+					"runtime-integration-parallel": { exitCode: 0, stdout: "parallel all passed\n", vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, stdout: "serial all passed\n", vitestResults: [] },
+				},
+			}),
+		);
+		const summaryFocusRun = await runMainlineTestTrain({
+			repositoryPath: summaryFocusFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: summaryFocusFixture.stateRoot,
+			receiptStoreRootDirectory: summaryFocusFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(summaryFocusRun.outcome).toBe("failed");
+		if (summaryFocusRun.outcome === "failed") {
+			expect(summaryFocusRun.runRecord.stages[0]?.errorSummary).toContain("[root-tests:precommit-safe]");
+			expect(summaryFocusRun.runRecord.stages[0]?.errorSummary).toContain("first-segment-init-boom");
+		}
+
+		// 11. 外层退出 0 但 Vitest JSON 报告存在顶层失败标记或无名失败条目：root-tests 与 web:test 均 fail-closed 拒判绿、不签收据
+		const sneakyReportFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 0,
+						rawVitestReport: JSON.stringify({
+							success: false,
+							numFailedTests: 1,
+							testResults: [{ status: "failed" }],
+						}),
+					},
+					"runtime-integration-parallel": { exitCode: 0, vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, vitestResults: [] },
+				},
+				other: {
+					exitCode: 0,
+					rawVitestReport: JSON.stringify({
+						success: false,
+						numFailedTests: 1,
+						testResults: [{ status: "failed" }],
+					}),
+				},
+			}),
+		);
+		const sneakyRootRun = await runMainlineTestTrain({
+			repositoryPath: sneakyReportFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: sneakyReportFixture.stateRoot,
+			receiptStoreRootDirectory: sneakyReportFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(sneakyRootRun.outcome).toBe("failed");
+		if (sneakyRootRun.outcome === "failed") {
+			expect(sneakyRootRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(sneakyRootRun.runRecord.stages[0]?.errorSummary).toContain("失败标记或异常条目");
+		}
+		const sneakyWebRun = await runMainlineTestTrain({
+			repositoryPath: sneakyReportFixture.root,
+			baseRef: "main",
+			stages: ["web:test"],
+			stateRootDirectory: sneakyReportFixture.stateRoot,
+			receiptStoreRootDirectory: sneakyReportFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(sneakyWebRun.outcome).toBe("failed");
+		if (sneakyWebRun.outcome === "failed") {
+			expect(sneakyWebRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(sneakyWebRun.runRecord.stages[0]?.errorSummary).toContain("失败标记或异常条目");
+		}
+
+		// 12. 外层 npm 退出 0 但 canary 记录非零退出码：fail-closed 拒判绿、中止后续段、不签收据
+		const canaryConflictFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 0,
+						vitestResults: [],
+						canaryOutcome: { exitCode: 1, originalChildExitCode: 1 },
+					},
+					"runtime-integration-parallel": { exitCode: 0, vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, vitestResults: [] },
+				},
+			}),
+		);
+		const canaryConflictRun = await runMainlineTestTrain({
+			repositoryPath: canaryConflictFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: canaryConflictFixture.stateRoot,
+			receiptStoreRootDirectory: canaryConflictFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(canaryConflictRun.outcome).toBe("failed");
+		if (canaryConflictRun.outcome === "failed") {
+			expect(canaryConflictRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(canaryConflictRun.runRecord.stages[0]?.errorSummary).toContain("canary 记录非零退出");
+		}
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe"]);
+
+		// 13. 进入 canary 前失败（如 test:policy 违规返回 1，未生成 canary 结果文件）：保留真实错误诊断输出
+		const preCanaryFailFixture = createTrainRepoFixture();
+		writeFileSync(invocationsLogPath, "");
+		writeFileSync(
+			mockBehaviorPath,
+			JSON.stringify({
+				projects: {
+					"precommit-safe": {
+						exitCode: 1,
+						stderr: "policy-violation: test/foo.test.ts:42 forbidden git init\n",
+						skipCanaryOutcome: true,
+						skipVitestReport: true,
+					},
+					"runtime-integration-parallel": { exitCode: 0, vitestResults: [] },
+					"runtime-integration-serial": { exitCode: 0, vitestResults: [] },
+				},
+			}),
+		);
+		const preCanaryFailRun = await runMainlineTestTrain({
+			repositoryPath: preCanaryFailFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: preCanaryFailFixture.stateRoot,
+			receiptStoreRootDirectory: preCanaryFailFixture.receiptRoot,
+			env: fakeEnv,
+		});
+		expect(preCanaryFailRun.outcome).toBe("failed");
+		if (preCanaryFailRun.outcome === "failed") {
+			expect(preCanaryFailRun.runRecord.stages[0]?.receiptPath).toBeNull();
+			expect(preCanaryFailRun.runRecord.stages[0]?.errorSummary).toContain(
+				"policy-violation: test/foo.test.ts:42 forbidden git init",
+			);
+		}
+		expect(readInvocations().map((item) => item.project)).toEqual(["precommit-safe"]);
 	});
 });

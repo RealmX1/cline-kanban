@@ -2,12 +2,18 @@ import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { shouldRecordConclusiveReceiptOutcome } from "../../../scripts/run-resource-gated-command";
 import {
 	computeValidationSubtreeFingerprint,
 	discoverReusableSharedValidationReceiptPathsForCandidate,
+	findActiveOptInRootTestEnvironmentVariables,
+	hasExistingReceiptBucketForRepository,
+	hasPackagedDistributionArtifact,
+	isSharedValidationReceiptsEnabled,
 	lookupLatestConclusiveSharedValidationReceipt,
 	lookupLatestPassedSharedValidationReceipt,
 	recordSharedValidationReceipt,
+	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 	UnresolvableSubtreeDependencyError,
 	type ValidationSubtreeScope,
 	type ValidationSuiteScope,
@@ -434,5 +440,166 @@ describe("shared-validation-receipt-store", () => {
 			expect(conclusive?.status).toBe("failed");
 			expect(conclusive?.receiptPath).toBe(newerFailed.receiptPath);
 		}
+	});
+
+	it("B1 收据安全矩阵：opt-in env 与 dist/cli.js fail-closed 门禁、非确定性中断绝不投毒、树漂移拒绝签发", async () => {
+		// 1. fail-closed 白名单：常规看板会话与测试基础设施变量（含 CLINE_KANBAN_* 与部署启动器/增量 tsc 变量）放行；
+		//    所有 opt-in（含测量/soak/software-factory/渲染与超时覆写/未知未来开关）均被拦截
+		expect(
+			findActiveOptInRootTestEnvironmentVariables({
+				CLINE_KANBAN_TASK_ID: "4c4bd",
+				CLINE_KANBAN_ATTEMPT_ID: "4c4bd",
+				CLINE_KANBAN_PROJECT_PATH: "/Users/example/repo",
+				KANBAN_TASK_ID: "4c4bd",
+				KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH: "/usr/local/bin/kanban",
+				KANBAN_RUNTIME_RELEASE_LAUNCHER_PATH: "/usr/local/bin/launcher",
+				KANBAN_PREVIOUS_RELEASE_WEB_ROOT: "/tmp/prev-web",
+				KANBAN_TSC_INCREMENTAL: "1",
+				KANBAN_TSC_INCREMENTAL_CACHE_DIR: "/tmp/tsc-cache",
+				KANBAN_TEST_OUTPUT: "compact",
+				KANBAN_ALLOW_FULL_TEST_SUITE: "1",
+				KANBAN_TEST_RESOURCE_PRIORITY: "high",
+				KANBAN_TEST_RESOURCE_GATE: "on",
+				KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID: "exec-1",
+				[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "on",
+			}),
+		).toEqual([]);
+		expect(
+			findActiveOptInRootTestEnvironmentVariables({
+				KANBAN_CODEX_NATIVE_DIRECTORY_SMOKE_BINARY: "/usr/local/bin/codex",
+				KANBAN_MAIN_SESSION_HANDOVER_PACKAGED_CLI_PATH: "/tmp/dist/cli.js",
+				KANBAN_RUN_CODEX_DRAFT_STASH_REAL_BROWSER_CHECK: "1",
+				KANBAN_SYSTEM_STATUS_BROWSER_VERIFICATION: "1",
+				KANBAN_BROADCAST_COST_MEASUREMENT_EVIDENCE_DIRECTORY: "/tmp/broadcast-evidence",
+				KANBAN_RESOURCE_SOAK_DURATION_MS: "60000",
+				KANBAN_SOFTWARE_FACTORY_SOURCE_DIRECTORY: "/tmp/sf",
+				KANBAN_CLAUDE_CODE_TERMINAL_RENDERING_MODE: "inline",
+				KANBAN_HOOK_INGEST_TIMEOUT_MS: "100",
+				KANBAN_FUTURE_CUSTOM_OPT_IN_SWITCH: "1",
+			}),
+		).toEqual([
+			"KANBAN_BROADCAST_COST_MEASUREMENT_EVIDENCE_DIRECTORY",
+			"KANBAN_CLAUDE_CODE_TERMINAL_RENDERING_MODE",
+			"KANBAN_CODEX_NATIVE_DIRECTORY_SMOKE_BINARY",
+			"KANBAN_FUTURE_CUSTOM_OPT_IN_SWITCH",
+			"KANBAN_HOOK_INGEST_TIMEOUT_MS",
+			"KANBAN_MAIN_SESSION_HANDOVER_PACKAGED_CLI_PATH",
+			"KANBAN_RESOURCE_SOAK_DURATION_MS",
+			"KANBAN_RUN_CODEX_DRAFT_STASH_REAL_BROWSER_CHECK",
+			"KANBAN_SOFTWARE_FACTORY_SOURCE_DIRECTORY",
+			"KANBAN_SYSTEM_STATUS_BROWSER_VERIFICATION",
+		]);
+		expect(isSharedValidationReceiptsEnabled({})).toBe(true);
+		expect(isSharedValidationReceiptsEnabled({ [SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off" })).toBe(false);
+		expect(isSharedValidationReceiptsEnabled({ [SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "0" })).toBe(false);
+
+		// 2. 结论判定：仅确定性质量失败写 failed；typecheck/web:typecheck 允许 tsc 退出码 2 记为 failed；
+		//    信号/执行异常退出码(126..255，含 127/130/134/137/143)/root-tests 护栏(2)/signal/spawnError/漂移/teeWriteFailed 绝不写失败收据
+		expect(shouldRecordConclusiveReceiptOutcome({ exitCode: 0, signal: null, suiteScope: "root-tests" })).toBe(
+			"passed",
+		);
+		expect(shouldRecordConclusiveReceiptOutcome({ exitCode: 1, signal: null, suiteScope: "root-tests" })).toBe(
+			"failed",
+		);
+		expect(shouldRecordConclusiveReceiptOutcome({ exitCode: 2, signal: null, suiteScope: "root-tests" })).toBeNull();
+		expect(shouldRecordConclusiveReceiptOutcome({ exitCode: 2, signal: null, suiteScope: "typecheck" })).toBe(
+			"failed",
+		);
+		expect(shouldRecordConclusiveReceiptOutcome({ exitCode: 2, signal: null, suiteScope: "web:typecheck" })).toBe(
+			"failed",
+		);
+		expect(
+			shouldRecordConclusiveReceiptOutcome({ exitCode: 126, signal: null, suiteScope: "root-tests" }),
+		).toBeNull();
+		expect(shouldRecordConclusiveReceiptOutcome({ exitCode: 127, signal: null, suiteScope: "typecheck" })).toBeNull();
+		expect(shouldRecordConclusiveReceiptOutcome({ exitCode: 130, signal: null, suiteScope: "typecheck" })).toBeNull();
+		expect(
+			shouldRecordConclusiveReceiptOutcome({ exitCode: 137, signal: null, suiteScope: "root-tests" }),
+		).toBeNull();
+		expect(
+			shouldRecordConclusiveReceiptOutcome({ exitCode: 143, signal: null, suiteScope: "root-tests" }),
+		).toBeNull();
+		expect(
+			shouldRecordConclusiveReceiptOutcome({ exitCode: null, signal: "SIGINT", suiteScope: "root-tests" }),
+		).toBeNull();
+		expect(
+			shouldRecordConclusiveReceiptOutcome({
+				exitCode: 1,
+				signal: null,
+				suiteScope: "root-tests",
+				spawnError: true,
+			}),
+		).toBeNull();
+		expect(
+			shouldRecordConclusiveReceiptOutcome({
+				exitCode: 0,
+				signal: null,
+				suiteScope: "root-tests",
+				snapshotDrifted: true,
+			}),
+		).toBeNull();
+		expect(
+			shouldRecordConclusiveReceiptOutcome({
+				exitCode: 1,
+				signal: null,
+				suiteScope: "root-tests",
+				canaryDrifted: true,
+			}),
+		).toBeNull();
+		expect(
+			shouldRecordConclusiveReceiptOutcome({
+				exitCode: 0,
+				signal: null,
+				suiteScope: "root-tests",
+				teeWriteFailed: true,
+			}),
+		).toBeNull();
+
+		// 3. dist/cli.js 检测、快速桶存在探测与 expectedTreeOid 漂移拒绝
+		const { root, storeRoot } = createMiniRepoFixture("b1-safety");
+		expect(hasPackagedDistributionArtifact(root)).toBe(false);
+		mkdirSync(join(root, "dist"), { recursive: true });
+		writeFileSync(join(root, "dist", "cli.js"), "// built\n");
+		expect(hasPackagedDistributionArtifact(root)).toBe(true);
+		unlinkSync(join(root, "dist", "cli.js"));
+
+		expect(
+			hasExistingReceiptBucketForRepository({
+				storeRootDirectory: storeRoot,
+				repositoryPath: root,
+				suiteScope: "typecheck",
+			}),
+		).toBe(false);
+
+		await expect(
+			recordSharedValidationReceipt({
+				storeRootDirectory: storeRoot,
+				repositoryPath: root,
+				subtreeScope: "full-tree",
+				suiteScope: "typecheck",
+				argv: ["npm", "run", "typecheck"],
+				status: "passed",
+				exitCode: 0,
+				stdoutContent: "ok\n",
+				stderrContent: "",
+				startedAtIso: "2026-12-10T04:00:00.000Z",
+				concludedAtIso: "2026-12-10T04:00:02.000Z",
+				producerKind: "manual-check",
+				expectedTreeOid: "0".repeat(40),
+			}),
+		).rejects.toThrow(/发生漂移/u);
+
+		await recordReceipt(storeRoot, root, {
+			subtreeScope: "full-tree",
+			suiteScope: "typecheck",
+			argv: ["npm", "run", "typecheck"],
+		});
+		expect(
+			hasExistingReceiptBucketForRepository({
+				storeRootDirectory: storeRoot,
+				repositoryPath: root,
+				suiteScope: "typecheck",
+			}),
+		).toBe(true);
 	});
 });

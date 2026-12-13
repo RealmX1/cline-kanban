@@ -125,18 +125,42 @@ export class NotificationLifecycleArchive {
 	}
 }
 
+const DEFAULT_ARCHIVE_CLOSERS_SYMBOL = Symbol.for("cline-kanban.default-archive-closers");
+
+function registerDefaultArchiveCloser(closer: () => Promise<void>): void {
+	const holder = globalThis as Record<symbol, Set<() => Promise<void>> | undefined>;
+	let closers = holder[DEFAULT_ARCHIVE_CLOSERS_SYMBOL];
+	if (!closers) {
+		closers = new Set();
+		holder[DEFAULT_ARCHIVE_CLOSERS_SYMBOL] = closers;
+	}
+	closers.add(closer);
+}
+
 let defaultArchive: NotificationLifecycleArchive | undefined;
+const pendingPreviousArchiveCloses = new Set<Promise<void>>();
+
 export function getNotificationLifecycleArchive(): NotificationLifecycleArchive {
 	const directory = getNotificationArchiveDirectory();
 	if (defaultArchive?.directory !== directory) {
 		const previous = defaultArchive;
 		defaultArchive = new NotificationLifecycleArchive(directory);
-		void previous?.close();
+		registerDefaultArchiveCloser(closeDefaultNotificationLifecycleArchive);
+		if (previous) {
+			const closing = previous
+				.close()
+				.catch(() => {})
+				.finally(() => {
+					pendingPreviousArchiveCloses.delete(closing);
+				});
+			pendingPreviousArchiveCloses.add(closing);
+		}
 	}
 	return defaultArchive;
 }
 
 export async function closeDefaultNotificationLifecycleArchive(): Promise<void> {
-	await defaultArchive?.close();
+	const current = defaultArchive;
 	defaultArchive = undefined;
+	await Promise.all([current?.close(), ...pendingPreviousArchiveCloses]);
 }

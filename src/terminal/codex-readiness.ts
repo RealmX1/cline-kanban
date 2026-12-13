@@ -6,6 +6,7 @@
 // agent 是否已回到空闲输入提示符（可以安全注入续跑指令）。
 
 import { stripAnsi } from "./output-utils";
+import { normalizeTerminalText, stripAnsiAndControl } from "./terminal-output-normalization";
 
 // Codex 输入提示符是独立一行上的 `›` 字符。
 export function hasCodexInteractivePrompt(text: string): boolean {
@@ -14,10 +15,15 @@ export function hasCodexInteractivePrompt(text: string): boolean {
 }
 
 // 必须传当前视口：loading 横幅与目录信任菜单也带 ›，不能用历史输出判启动就绪。
+// 窄屏下 "Do you trust the contents of this directory?" 可能被折成多行，因此按归一化后的连续短语匹配
+// （允许换行/空白/ANSI，但不做无界词距匹配，避免恢复会话的历史普通文本误拦延迟首发）。
 export function hasCodexStartupPromptReady(text: string): boolean {
 	const stripped = stripAnsi(text);
+	const normalized = normalizeTerminalText(stripAnsiAndControl(text));
 	return (
 		hasCodexInteractivePrompt(stripped) &&
+		!/do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+directory\b/iu.test(normalized) &&
+		!/›\s*1\.\s*Yes,\s*continue[\s\S]*2\.\s*No,\s*quit/iu.test(stripped) &&
 		!/model:\s+loading\b/iu.test(stripped) &&
 		!/(?:esc to interrupt|tab to queue message|Do you trust the contents)/iu.test(stripped)
 	);

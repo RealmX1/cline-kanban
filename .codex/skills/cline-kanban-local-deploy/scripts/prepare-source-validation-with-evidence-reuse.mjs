@@ -387,6 +387,8 @@ function currentSourceValidationProcessEnvironment() {
 					"__PYVENV_LAUNCHER__",
 					"KANBAN_ALLOW_FULL_TEST_SUITE",
 					"KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID",
+					"KANBAN_TEST_RESOURCE_PRIORITY",
+					"KANBAN_SHARED_VALIDATION_RECEIPTS",
 				].includes(key),
 		),
 	);
@@ -481,6 +483,8 @@ async function isStandardRecordEnvironmentCompatible(record, state, current) {
 const IGNORED_FULL_SUITE_GUARD_ENVIRONMENT_KEYS = new Set([
 	"KANBAN_ALLOW_FULL_TEST_SUITE",
 	"KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID",
+	"KANBAN_TEST_RESOURCE_PRIORITY",
+	"KANBAN_SHARED_VALIDATION_RECEIPTS",
 ]);
 
 function stripIgnoredFullSuiteGuardEnvironmentKeys(environment) {
@@ -1438,11 +1442,11 @@ async function readReferencedSourceValidationChecks(
 		const env = receipt.environment;
 		assert(env && typeof env === "object", "共享验证收据缺少 environment 声明");
 		const expectedDependencyScope =
-			receipt.suiteScope === "web:test" || receipt.suiteScope === "web:typecheck"
-				? "web"
-				: receipt.suiteScope === "desktop:test" || receipt.suiteScope === "desktop:typecheck"
-					? "desktop"
-					: "root";
+			receipt.suiteScope === "desktop:test" || receipt.suiteScope === "desktop:typecheck"
+				? "desktop"
+				: receipt.suiteScope === "lint"
+					? "root"
+					: "web";
 		assert(
 			SHA256_PATTERN.test(env.environmentKeySha256 || "") &&
 				env.dependencyScope === expectedDependencyScope &&
@@ -2122,8 +2126,10 @@ async function superviseSourceValidationCheck() {
 	};
 	await writeJsonFileDurablyWhenChanged(values.record, record);
 	const environment = currentSourceValidationProcessEnvironment();
-	// 部署源码验证监督器显式允许执行冻结计划里的全量验证命令，避免在离线/独立 supervisor 或任务会话下被任务全量护栏误拦。
+	// 部署源码验证监督器显式允许执行冻结计划里的全量验证命令，避免在离线/独立 supervisor 或任务会话下被任务全量护栏误拦；
+	// 同时关闭下游子命令自身的共享收据层，避免与部署编排器双层缓存叠加污染证据归属。
 	environment.KANBAN_ALLOW_FULL_TEST_SUITE = "1";
+	environment.KANBAN_SHARED_VALIDATION_RECEIPTS = "off";
 	if (values["test-pty-lifetime-directory"])
 		environment.CLINE_KANBAN_TEST_PTY_LIFETIME_RECORDS_DIRECTORY = values["test-pty-lifetime-directory"];
 	const child = spawn(argv[0], argv.slice(1), {
@@ -2178,6 +2184,8 @@ async function readSourceValidationEnvironmentIdentity(sourceCheckoutPath) {
 						"KANBAN_BUILD_DISTRIBUTION_OUTPUT_DIRECTORY",
 						"KANBAN_ALLOW_FULL_TEST_SUITE",
 						"KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID",
+						"KANBAN_TEST_RESOURCE_PRIORITY",
+						"KANBAN_SHARED_VALIDATION_RECEIPTS",
 					].includes(key))),
 			),
 		),

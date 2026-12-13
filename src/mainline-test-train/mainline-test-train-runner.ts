@@ -5,17 +5,31 @@ import { rm } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
+	CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR,
+	CANARY_OUTCOME_FILE_ENV_VAR,
+	formatCleanTreeBaselineFingerprint,
+} from "../../test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary";
+import {
 	HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR,
 	HOST_TEST_LOW_PRIORITY_ENV_VAR,
+	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
+	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
+	readCanaryStructuredOutcome,
+	STAGED_FULL_ROOT_TEST_PROJECTS,
 } from "../../test/utilities/host-test-resource-concurrency-gate";
 import { parseVitestJsonTestFileResults } from "../validation-cache/incremental-full-suite-ledger";
 import {
+	type CleanCandidateTreeSnapshot,
 	captureCleanCandidateTreeSnapshot,
 	computeValidationRuntimeEnvironment,
-	lookupLatestPassedSharedValidationReceipt,
+	evaluateSharedValidationReceiptSafetyGate,
+	hasPackagedDistributionArtifact,
+	lookupLatestPassedSharedValidationReceiptAcrossScopes,
 	recordSharedValidationReceipt,
 	resolveDependencyScopeForSuite,
 	resolveGitCommonDirectory,
+	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 	UnresolvableSubtreeDependencyError,
 	type ValidationDependencyScope,
 	type ValidationRuntimeEnvironment,
@@ -46,6 +60,16 @@ export interface MainlineTrainStageExecutionInput {
 	worktreePath: string;
 	argv: readonly string[];
 	env: NodeJS.ProcessEnv;
+	expectedCommitSha?: string;
+	expectedTreeOid?: string;
+	expectedContentManifestSha256?: string;
+	expectedEnvironmentKeySha256?: string;
+	environmentOverrides?: {
+		osPlatform?: string;
+		cpuArch?: string;
+		nodeVersion?: string;
+		nodeModulesAbi?: string;
+	};
 	onStageProcessStarted?: (pid: number) => void;
 	onStageProcessExited?: () => void;
 }
@@ -56,6 +80,10 @@ export interface MainlineTrainStageExecutionOutput {
 	stderr: string;
 	durationMs: number;
 	failingTestFiles?: string[];
+	integrityDrifted?: boolean;
+	integrityDriftReason?: string | null;
+	abortedNonConclusive?: boolean;
+	errorSummary?: string | null;
 }
 
 export type MainlineTrainStageExecutor = (
@@ -177,11 +205,420 @@ export function prepareIsolatedTrainWorktree(options: {
 	ensureValidDependencySymlink(dependencySourceRepo, worktreePath, join("web-ui", "node_modules"));
 }
 
-async function defaultStageExecutor(
+type StrictVitestJsonParseResult =
+	| { ok: true; failingTestFiles: string[]; reportIndicatesFailure: boolean }
+	| { ok: false; reason: string };
+
+function parseVitestJsonReportStrict(jsonReportPath: string, worktreePath: string): StrictVitestJsonParseResult {
+	if (!existsSync(jsonReportPath)) {
+		return { ok: false, reason: "报告文件不存在" };
+	}
+	try {
+		const rawText = readFileSync(jsonReportPath, "utf8");
+		const rawParsed = JSON.parse(rawText) as {
+			success?: unknown;
+			numFailedTests?: unknown;
+			numFailedTestSuites?: unknown;
+			testResults?: unknown;
+		};
+		if (!rawParsed || typeof rawParsed !== "object" || !Array.isArray(rawParsed.testResults)) {
+			return { ok: false, reason: "Vitest JSON 报告缺少 testResults 数组" };
+		}
+		const failingTestFiles = parseVitestJsonTestFileResults(rawText, worktreePath)
+			.filter((item) => item.status === "failed")
+			.map((item) => item.testFile)
+			.sort();
+		const topLevelReportedFailure =
+			rawParsed.success === false ||
+			(typeof rawParsed.numFailedTests === "number" && rawParsed.numFailedTests > 0) ||
+			(typeof rawParsed.numFailedTestSuites === "number" && rawParsed.numFailedTestSuites > 0);
+		const hasMalformedOrUnnamedFailureEntry = rawParsed.testResults.some((entry) => {
+			if (!entry || typeof entry !== "object") return true;
+			const record = entry as { name?: unknown; status?: unknown };
+			const hasValidName = typeof record.name === "string" && record.name.trim().length > 0;
+			if (!hasValidName) return true;
+			return record.status !== "passed";
+		});
+		return {
+			ok: true,
+			failingTestFiles,
+			reportIndicatesFailure:
+				failingTestFiles.length > 0 || topLevelReportedFailure || hasMalformedOrUnnamedFailureEntry,
+		};
+	} catch (error) {
+		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+	}
+}
+
+function signalToExitCode(signal: NodeJS.Signals): number {
+	const signalNum =
+		signal in osConstants.signals ? osConstants.signals[signal as keyof typeof osConstants.signals] : 15;
+	return 128 + signalNum;
+}
+
+function formatFocusedSegmentFailureExcerpt(
+	projectName: string,
+	stdout: string,
+	stderr: string,
+	exitCode: number,
+): string {
+	const tail = (stderr || stdout).trim().split(/\r?\n/u).slice(-5).join("\n") || `exitCode=${exitCode}`;
+	return `[root-tests:${projectName}] ${tail}`;
+}
+
+function spawnStageChildProcess(options: {
+	stage: MainlineTrainStageName;
+	worktreePath: string;
+	argv: readonly string[];
+	env: NodeJS.ProcessEnv;
+	onStageProcessStarted?: (pid: number) => void;
+	onStageProcessExited?: () => void;
+}): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+	const command = options.argv[0];
+	if (!command) {
+		return Promise.reject(new Error(`阶段 ${options.stage} 缺少可执行命令`));
+	}
+	return new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolvePromise, rejectPromise) => {
+		let stdout = "";
+		let stderr = "";
+		const child = spawn(command, options.argv.slice(1), {
+			cwd: options.worktreePath,
+			env: options.env,
+			detached: process.platform !== "win32",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (child.pid && options.onStageProcessStarted) {
+			try {
+				options.onStageProcessStarted(child.pid);
+			} catch (registerError) {
+				try {
+					process.kill(process.platform === "win32" ? child.pid : -child.pid, "SIGKILL");
+				} catch {
+					// 忽略已退出
+				}
+				rejectPromise(registerError);
+				return;
+			}
+		}
+		child.stdout?.on("data", (chunk: Buffer) => {
+			stdout += chunk.toString("utf8");
+		});
+		child.stderr?.on("data", (chunk: Buffer) => {
+			stderr += chunk.toString("utf8");
+		});
+		child.on("error", (error) => {
+			try {
+				options.onStageProcessExited?.();
+			} catch {
+				// 忽略清理异常
+			}
+			rejectPromise(error);
+		});
+		child.on("close", (code, signal) => {
+			try {
+				options.onStageProcessExited?.();
+			} catch {
+				// 忽略清理异常
+			}
+			const signalNum =
+				signal && signal in osConstants.signals
+					? osConstants.signals[signal as keyof typeof osConstants.signals]
+					: 15;
+			resolvePromise({ exitCode: signal ? 128 + signalNum : (code ?? 1), stdout, stderr });
+		});
+	});
+}
+
+function isAbortingSegmentExitCode(exitCode: number): boolean {
+	// 2=全量护栏/参数拦截，126..255=命令不可执行/未找到或信号终止；遇此类退出立即中止后续分段。
+	return exitCode === 2 || exitCode >= 126;
+}
+
+function formatStagedSegmentOutput(projectName: string, content: string): string {
+	if (!content) return "";
+	const normalized = content.endsWith("\n") ? content : `${content}\n`;
+	return `[root-tests:${projectName}]\n${normalized}`;
+}
+
+async function executeStagedRootTestsStage(
 	input: MainlineTrainStageExecutionInput,
 ): Promise<MainlineTrainStageExecutionOutput> {
 	const startedAt = Date.now();
-	const capturesVitestJson = input.stage === "root-tests" || input.stage === "web:test";
+	const jsonReportDir = join(tmpdir(), `cline-kanban-train-vitest-${process.pid}-${randomUUID().slice(0, 8)}`);
+	mkdirSync(jsonReportDir, { recursive: true });
+
+	const expectedCommitRef = input.expectedCommitSha ?? "HEAD";
+	const baselineHasPackagedArtifact = hasPackagedDistributionArtifact(input.worktreePath);
+	const rootTestsDependencyScope = resolveDependencyScopeForSuite("root-tests");
+
+	let baselineSnapshot: CleanCandidateTreeSnapshot | null = null;
+	let baselineTreeOid = input.expectedTreeOid ?? null;
+	let baselineContentManifestSha256 = input.expectedContentManifestSha256 ?? null;
+	let baselineEnvKey = input.expectedEnvironmentKeySha256 ?? null;
+	let canaryExpectedHostEnvKey: string | null = null;
+
+	const verifyIntegrity = (phaseLabel: string): string | null => {
+		try {
+			const snapshot = captureCleanCandidateTreeSnapshot(input.worktreePath, expectedCommitRef, input.env);
+			if (baselineSnapshot === null) baselineSnapshot = snapshot;
+			if (baselineTreeOid === null) baselineTreeOid = snapshot.treeOid;
+			if (baselineContentManifestSha256 === null) baselineContentManifestSha256 = snapshot.contentManifestSha256;
+			if (snapshot.treeOid !== baselineTreeOid || snapshot.contentManifestSha256 !== baselineContentManifestSha256) {
+				return `root-tests 分段 ${phaseLabel} 检测到候选树 OID/内容清单漂移，中止后续分段并拒绝签发共享收据`;
+			}
+		} catch (error) {
+			return `root-tests 分段 ${phaseLabel} 检测到工作树漂移：${error instanceof Error ? error.message : String(error)}`;
+		}
+		if (hasPackagedDistributionArtifact(input.worktreePath) !== baselineHasPackagedArtifact) {
+			return `root-tests 分段 ${phaseLabel} 检测到构建产物 dist/cli.js 状态变化，中止后续分段并拒绝签发共享收据`;
+		}
+		try {
+			const currentEnv = computeValidationRuntimeEnvironment(input.worktreePath, {
+				...input.environmentOverrides,
+				dependencyScope: rootTestsDependencyScope,
+			});
+			if (baselineEnvKey === null) baselineEnvKey = currentEnv.environmentKeySha256;
+			if (currentEnv.environmentKeySha256 !== baselineEnvKey) {
+				return `root-tests 分段 ${phaseLabel} 检测到依赖环境指纹漂移，中止后续分段并拒绝签发共享收据`;
+			}
+			if (canaryExpectedHostEnvKey === null) {
+				canaryExpectedHostEnvKey = input.environmentOverrides
+					? computeValidationRuntimeEnvironment(input.worktreePath, {
+							dependencyScope: rootTestsDependencyScope,
+						}).environmentKeySha256
+					: currentEnv.environmentKeySha256;
+			}
+		} catch (error) {
+			return `root-tests 分段 ${phaseLabel} 无法核验依赖环境指纹：${error instanceof Error ? error.message : String(error)}`;
+		}
+		return null;
+	};
+
+	try {
+		const command = input.argv[0] ?? "npm";
+		let combinedStdout = "";
+		let combinedStderr = "";
+		const mergedFailingFiles = new Set<string>();
+		const failedSegmentSummaries: string[] = [];
+		let firstNonZeroExitCode: number | null = null;
+		let abortingExitCode: number | null = null;
+		let abortedNonConclusive = false;
+		let integrityDriftReason: string | null = null;
+		let completedSegments = 0;
+
+		for (const projectName of STAGED_FULL_ROOT_TEST_PROJECTS) {
+			const beforeDrift = verifyIntegrity(`${projectName}:before`);
+			if (beforeDrift) {
+				integrityDriftReason = beforeDrift;
+				combinedStderr += `${beforeDrift}\n`;
+				break;
+			}
+
+			const segmentJsonReportPath = join(jsonReportDir, `${projectName}.json`);
+			const segmentOutcomePath = join(jsonReportDir, `canary-outcome-${projectName}.json`);
+			const segmentEnv: NodeJS.ProcessEnv = {
+				...input.env,
+				[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR]: "heavy-test",
+				[CANARY_OUTCOME_FILE_ENV_VAR]: segmentOutcomePath,
+			};
+			delete segmentEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+			if (!baselineHasPackagedArtifact && baselineSnapshot && canaryExpectedHostEnvKey) {
+				segmentEnv[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR] =
+					formatCleanTreeBaselineFingerprint(baselineSnapshot);
+				segmentEnv[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR] = canaryExpectedHostEnvKey;
+			} else {
+				delete segmentEnv[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR];
+				delete segmentEnv[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR];
+			}
+
+			const segmentArgv = [
+				command,
+				"run",
+				"test:full",
+				"--",
+				"--project",
+				projectName,
+				"--reporter=default",
+				"--reporter=json",
+				`--outputFile=${segmentJsonReportPath}`,
+			];
+			const segmentResult = await spawnStageChildProcess({
+				stage: input.stage,
+				worktreePath: input.worktreePath,
+				argv: segmentArgv,
+				env: segmentEnv,
+				onStageProcessStarted: input.onStageProcessStarted,
+				onStageProcessExited: input.onStageProcessExited,
+			});
+
+			combinedStdout += formatStagedSegmentOutput(projectName, segmentResult.stdout);
+			combinedStderr += formatStagedSegmentOutput(projectName, segmentResult.stderr);
+
+			const structuredOutcome = readCanaryStructuredOutcome(segmentOutcomePath);
+			const parsedReport = parseVitestJsonReportStrict(segmentJsonReportPath, input.worktreePath);
+			if (parsedReport.ok) {
+				for (const file of parsedReport.failingTestFiles) {
+					mergedFailingFiles.add(file);
+				}
+			}
+
+			const segmentAbortedBySignalOrInfra =
+				isAbortingSegmentExitCode(segmentResult.exitCode) ||
+				structuredOutcome?.spawnError === true ||
+				(structuredOutcome !== null && structuredOutcome.originalChildSignal !== null) ||
+				(structuredOutcome !== null && isAbortingSegmentExitCode(structuredOutcome.exitCode)) ||
+				(structuredOutcome !== null &&
+					structuredOutcome.originalChildExitCode !== null &&
+					isAbortingSegmentExitCode(structuredOutcome.originalChildExitCode));
+
+			if (segmentAbortedBySignalOrInfra) {
+				const resolvedAbortCode = structuredOutcome?.originalChildSignal
+					? signalToExitCode(structuredOutcome.originalChildSignal)
+					: isAbortingSegmentExitCode(segmentResult.exitCode)
+						? segmentResult.exitCode
+						: structuredOutcome && isAbortingSegmentExitCode(structuredOutcome.exitCode)
+							? structuredOutcome.exitCode
+							: structuredOutcome?.originalChildExitCode != null &&
+									isAbortingSegmentExitCode(structuredOutcome.originalChildExitCode)
+								? structuredOutcome.originalChildExitCode
+								: 126;
+				abortingExitCode = resolvedAbortCode;
+				abortedNonConclusive = true;
+				failedSegmentSummaries.push(
+					formatFocusedSegmentFailureExcerpt(
+						projectName,
+						segmentResult.stdout,
+						segmentResult.stderr,
+						resolvedAbortCode,
+					),
+				);
+				break;
+			}
+
+			if (!structuredOutcome) {
+				if (segmentResult.exitCode !== 0) {
+					const excerpt = formatFocusedSegmentFailureExcerpt(
+						projectName,
+						segmentResult.stdout,
+						segmentResult.stderr,
+						segmentResult.exitCode,
+					);
+					integrityDriftReason = `root-tests 分段 ${projectName} 在进入 canary 前失败（exitCode=${segmentResult.exitCode}，未生成 canary 结果文件），中止后续分段并拒绝签发共享收据：${excerpt}`;
+				} else {
+					integrityDriftReason = `root-tests 分段 ${projectName} 退出码为 0 但缺少或损坏 canary 结构化结果文件，中止后续分段并拒绝签发共享收据`;
+				}
+				combinedStderr += `${integrityDriftReason}\n`;
+				break;
+			}
+			if (structuredOutcome.canaryDrifted) {
+				integrityDriftReason = `root-tests 分段 ${projectName} 检测到 invoking repository 漂移（canaryDrifted=true），中止后续分段并拒绝签发共享收据`;
+				combinedStderr += `${integrityDriftReason}\n`;
+				break;
+			}
+			if (
+				!baselineHasPackagedArtifact &&
+				(structuredOutcome.postSlotBaselineMatched !== true || structuredOutcome.postExecBaselineMatched !== true)
+			) {
+				integrityDriftReason = `root-tests 分段 ${projectName} 持槽基线核验失败（postSlot=${String(structuredOutcome.postSlotBaselineMatched)}, postExec=${String(structuredOutcome.postExecBaselineMatched)}），疑似排队或执行期间工作树/依赖环境漂移，中止后续分段并拒绝签发共享收据`;
+				combinedStderr += `${integrityDriftReason}\n`;
+				break;
+			}
+
+			const canaryReportedNonZero =
+				structuredOutcome.exitCode !== 0 ||
+				(structuredOutcome.originalChildExitCode !== null && structuredOutcome.originalChildExitCode !== 0);
+			if (segmentResult.exitCode === 0 && canaryReportedNonZero) {
+				integrityDriftReason = `root-tests 分段 ${projectName} 外层退出码为 0 但 canary 记录非零退出（exitCode=${structuredOutcome.exitCode}, originalChildExitCode=${String(structuredOutcome.originalChildExitCode)}），按 fail-closed 拒绝判绿与签发共享收据`;
+				combinedStderr += `${integrityDriftReason}\n`;
+				break;
+			}
+
+			if (segmentResult.exitCode === 0 && !parsedReport.ok) {
+				integrityDriftReason = `root-tests 分段 ${projectName} 退出码为 0 但缺少或无法解析 Vitest JSON 报告（${parsedReport.reason}），按 fail-closed 拒绝判绿与签发共享收据`;
+				combinedStderr += `${integrityDriftReason}\n`;
+				break;
+			}
+			if (segmentResult.exitCode === 0 && parsedReport.ok && parsedReport.reportIndicatesFailure) {
+				integrityDriftReason = `root-tests 分段 ${projectName} 外层退出码为 0 但 Vitest JSON 报告存在失败标记或异常条目，按 fail-closed 拒绝判绿与签发共享收据`;
+				combinedStderr += `${integrityDriftReason}\n`;
+				break;
+			}
+
+			const segmentFailed =
+				segmentResult.exitCode !== 0 ||
+				canaryReportedNonZero ||
+				(parsedReport.ok && parsedReport.reportIndicatesFailure);
+			if (segmentFailed) {
+				const segmentFailureCode =
+					segmentResult.exitCode !== 0
+						? segmentResult.exitCode
+						: structuredOutcome.exitCode !== 0
+							? structuredOutcome.exitCode
+							: (structuredOutcome.originalChildExitCode ?? 1);
+				if (firstNonZeroExitCode === null) {
+					firstNonZeroExitCode = segmentFailureCode;
+				}
+				failedSegmentSummaries.push(
+					formatFocusedSegmentFailureExcerpt(
+						projectName,
+						segmentResult.stdout,
+						segmentResult.stderr,
+						segmentFailureCode,
+					),
+				);
+			}
+			completedSegments += 1;
+
+			const afterDrift = verifyIntegrity(`${projectName}:after`);
+			if (afterDrift) {
+				integrityDriftReason = afterDrift;
+				combinedStderr += `${afterDrift}\n`;
+				break;
+			}
+		}
+
+		const integrityDrifted = integrityDriftReason !== null;
+		const allSegmentsPassed =
+			!integrityDrifted &&
+			!abortedNonConclusive &&
+			completedSegments === STAGED_FULL_ROOT_TEST_PROJECTS.length &&
+			firstNonZeroExitCode === null &&
+			mergedFailingFiles.size === 0;
+		const finalExitCode = allSegmentsPassed
+			? 0
+			: abortedNonConclusive
+				? (abortingExitCode ?? 143)
+				: integrityDrifted
+					? 1
+					: (firstNonZeroExitCode ?? 1);
+		const errorSummary = allSegmentsPassed
+			? null
+			: (integrityDriftReason ?? (failedSegmentSummaries.length > 0 ? failedSegmentSummaries.join("\n") : null));
+
+		return {
+			exitCode: finalExitCode,
+			stdout: combinedStdout,
+			stderr: combinedStderr,
+			durationMs: Date.now() - startedAt,
+			failingTestFiles: [...mergedFailingFiles].sort(),
+			...(integrityDrifted ? { integrityDrifted: true, integrityDriftReason } : {}),
+			...(abortedNonConclusive ? { abortedNonConclusive: true } : {}),
+			...(errorSummary ? { errorSummary } : {}),
+		};
+	} finally {
+		await rm(jsonReportDir, { recursive: true, force: true });
+	}
+}
+
+export async function defaultStageExecutor(
+	input: MainlineTrainStageExecutionInput,
+): Promise<MainlineTrainStageExecutionOutput> {
+	if (input.stage === "root-tests") {
+		return await executeStagedRootTestsStage(input);
+	}
+
+	const startedAt = Date.now();
+	const capturesVitestJson = input.stage === "web:test";
 	const jsonReportDir = capturesVitestJson
 		? join(tmpdir(), `cline-kanban-train-vitest-${process.pid}-${randomUUID().slice(0, 8)}`)
 		: null;
@@ -194,77 +631,54 @@ async function defaultStageExecutor(
 				? [
 						input.argv[0] ?? "npm",
 						"run",
-						input.stage === "root-tests" ? "test:full" : "web:test:full",
+						"web:test:full",
 						"--",
 						"--reporter=default",
 						"--reporter=json",
 						`--outputFile=${jsonReportPath}`,
 					]
 				: [...input.argv];
-		const command = effectiveArgv[0];
-		if (!command) throw new Error(`阶段 ${input.stage} 缺少可执行命令`);
 
-		const result = await new Promise<{ exitCode: number; stdout: string; stderr: string }>(
-			(resolvePromise, rejectPromise) => {
-				let stdout = "";
-				let stderr = "";
-				const child = spawn(command, effectiveArgv.slice(1), {
-					cwd: input.worktreePath,
-					env: input.env,
-					detached: process.platform !== "win32",
-					stdio: ["ignore", "pipe", "pipe"],
-				});
-				if (child.pid && input.onStageProcessStarted) {
-					try {
-						input.onStageProcessStarted(child.pid);
-					} catch (registerError) {
-						try {
-							process.kill(process.platform === "win32" ? child.pid : -child.pid, "SIGKILL");
-						} catch {
-							// 忽略已退出
-						}
-						rejectPromise(registerError);
-						return;
-					}
-				}
-				child.stdout?.on("data", (chunk: Buffer) => {
-					stdout += chunk.toString("utf8");
-				});
-				child.stderr?.on("data", (chunk: Buffer) => {
-					stderr += chunk.toString("utf8");
-				});
-				child.on("error", (error) => {
-					try {
-						input.onStageProcessExited?.();
-					} catch {
-						// 忽略清理异常
-					}
-					rejectPromise(error);
-				});
-				child.on("close", (code, signal) => {
-					try {
-						input.onStageProcessExited?.();
-					} catch {
-						// 忽略清理异常
-					}
-					const signalNum =
-						signal && signal in osConstants.signals
-							? osConstants.signals[signal as keyof typeof osConstants.signals]
-							: 15;
-					resolvePromise({ exitCode: signal ? 128 + signalNum : (code ?? 1), stdout, stderr });
-				});
-			},
-		);
+		const result = await spawnStageChildProcess({
+			stage: input.stage,
+			worktreePath: input.worktreePath,
+			argv: effectiveArgv,
+			env: input.env,
+			onStageProcessStarted: input.onStageProcessStarted,
+			onStageProcessExited: input.onStageProcessExited,
+		});
 
 		let failingTestFiles: string[] = [];
-		if (jsonReportPath && existsSync(jsonReportPath)) {
-			try {
-				failingTestFiles = parseVitestJsonTestFileResults(readFileSync(jsonReportPath, "utf8"), input.worktreePath)
-					.filter((item) => item.status === "failed")
-					.map((item) => item.testFile)
-					.sort();
-			} catch {
-				// JSON 解析失败时仍以非零退出码标红
+		if (jsonReportPath) {
+			const parsedReport = parseVitestJsonReportStrict(jsonReportPath, input.worktreePath);
+			if (parsedReport.ok) {
+				failingTestFiles = parsedReport.failingTestFiles;
+				if (result.exitCode === 0 && parsedReport.reportIndicatesFailure) {
+					const reason =
+						"web:test 外层退出码为 0 但 Vitest JSON 报告存在失败标记或异常条目，按 fail-closed 拒绝判绿与签发共享收据";
+					return {
+						exitCode: 1,
+						stdout: result.stdout,
+						stderr: `${result.stderr}${result.stderr && !result.stderr.endsWith("\n") ? "\n" : ""}${reason}\n`,
+						durationMs: Date.now() - startedAt,
+						failingTestFiles,
+						integrityDrifted: true,
+						integrityDriftReason: reason,
+						errorSummary: reason,
+					};
+				}
+			} else if (result.exitCode === 0) {
+				const reason = `web:test 退出码为 0 但缺少或无法解析 Vitest JSON 报告（${parsedReport.reason}），按 fail-closed 拒绝判绿与签发共享收据`;
+				return {
+					exitCode: 1,
+					stdout: result.stdout,
+					stderr: `${result.stderr}${result.stderr && !result.stderr.endsWith("\n") ? "\n" : ""}${reason}\n`,
+					durationMs: Date.now() - startedAt,
+					failingTestFiles: [],
+					integrityDrifted: true,
+					integrityDriftReason: reason,
+					errorSummary: reason,
+				};
 			}
 		}
 		return { ...result, durationMs: Date.now() - startedAt, failingTestFiles };
@@ -386,24 +800,34 @@ export async function runMainlineTestTrain(options: {
 			...env,
 			[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1",
 			[HOST_TEST_LOW_PRIORITY_ENV_VAR]: "1",
+			[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
 		};
 
 		for (const def of activeStages) {
 			const stageScope = resolveDependencyScopeForSuite(def.suiteScope);
 			const baselineEnv = baselineEnvByScope[stageScope];
-			const reusedMatch =
+			const receiptSafety = evaluateSharedValidationReceiptSafetyGate({
+				suiteScope: def.suiteScope,
+				repositoryPath: isolatedWorktreePath,
+				env,
+			});
+			const lookupSubtreeScopes: ValidationSubtreeScope[] =
+				def.suiteScope === "web:test" ? ["web-ui-subtree", "full-tree"] : [def.subtreeScope];
+			const reusedAcrossScopes =
+				receiptSafety.allowed &&
 				computeIsolatedEnv(stageScope).environmentKeySha256 === baselineEnv.environmentKeySha256
-					? await lookupLatestPassedSharedValidationReceipt({
+					? await lookupLatestPassedSharedValidationReceiptAcrossScopes({
 							storeRootDirectory: options.receiptStoreRootDirectory,
 							env,
 							repositoryPath: isolatedWorktreePath,
 							commitRef: targetCommitSha,
-							subtreeScope: def.subtreeScope,
+							subtreeScopes: lookupSubtreeScopes,
 							suiteScope: def.suiteScope,
 							precomputedEnvironment: baselineEnv,
 							environmentOverrides: options.environmentOverrides,
 						})
 					: null;
+			const reusedMatch = reusedAcrossScopes?.match ?? null;
 			if (reusedMatch?.receipt.environment.environmentKeySha256 === baselineEnv.environmentKeySha256) {
 				receiptPaths[def.stage] = reusedMatch.receiptPath;
 				stageOutcomes.push({
@@ -427,6 +851,11 @@ export async function runMainlineTestTrain(options: {
 					worktreePath: isolatedWorktreePath,
 					argv: def.argv,
 					env: childEnv,
+					expectedCommitSha: targetCommitSha,
+					expectedTreeOid: candidateSnapshot.treeOid,
+					expectedContentManifestSha256: candidateSnapshot.contentManifestSha256,
+					expectedEnvironmentKeySha256: beforeEnv.environmentKeySha256,
+					environmentOverrides: options.environmentOverrides,
 					onStageProcessStarted: (pid) =>
 						recordActiveTrainStageProcessGroupSync({
 							gitCommonDirectory,
@@ -456,16 +885,20 @@ export async function runMainlineTestTrain(options: {
 				attempt = await runStageOnce();
 			}
 			const { beforeEnv, afterEnv, stageStartedAtIso, stageConcludedAtIso, execOutput } = attempt;
-			if (beforeEnv.environmentKeySha256 !== afterEnv.environmentKeySha256) {
+			if (beforeEnv.environmentKeySha256 !== afterEnv.environmentKeySha256 || execOutput.integrityDrifted) {
 				anyFailed = true;
+				const driftedStageFailingFiles = execOutput.failingTestFiles ?? [];
+				for (const file of driftedStageFailingFiles) failingTestFiles.add(file);
 				stageOutcomes.push({
 					stage: def.stage,
 					status: "failed",
 					durationMs: execOutput.durationMs,
 					exitCode: 1,
 					receiptPath: null,
-					failingTestFiles: [],
-					errorSummary: "阶段执行期间依赖环境持续漂移（node_modules/lockfile 变化），拒绝签发收据与推进水位",
+					failingTestFiles: driftedStageFailingFiles,
+					errorSummary:
+						execOutput.integrityDriftReason ??
+						"阶段执行期间工作树或依赖环境持续漂移（tree OID / node_modules / lockfile 变化），拒绝签发收据与推进水位",
 				});
 				if (options.stopOnFirstFailure !== false) break;
 				continue;
@@ -475,7 +908,17 @@ export async function runMainlineTestTrain(options: {
 			}
 
 			const passed = execOutput.exitCode === 0;
+			const conclusiveOutcomeForReceipt =
+				passed ||
+				(!execOutput.abortedNonConclusive &&
+					execOutput.exitCode < 126 &&
+					(execOutput.exitCode !== 2 || def.suiteScope === "typecheck" || def.suiteScope === "web:typecheck"));
 			let recordedReceiptPath: string | null = null;
+			const postRunReceiptSafety = evaluateSharedValidationReceiptSafetyGate({
+				suiteScope: def.suiteScope,
+				repositoryPath: isolatedWorktreePath,
+				env,
+			});
 			const recordWithScope = async (subtreeScope: ValidationSubtreeScope) =>
 				recordSharedValidationReceipt({
 					storeRootDirectory: options.receiptStoreRootDirectory,
@@ -497,45 +940,47 @@ export async function runMainlineTestTrain(options: {
 					environmentOverrides: options.environmentOverrides,
 				});
 
-			try {
-				const recorded = await recordWithScope(def.subtreeScope);
-				recordedReceiptPath = recorded.receiptPath;
-				receiptPaths[def.stage] = recorded.receiptPath;
-			} catch (receiptError) {
-				if (receiptError instanceof UnresolvableSubtreeDependencyError && def.subtreeScope !== "full-tree") {
-					try {
-						const fallbackRecorded = await recordWithScope("full-tree");
-						recordedReceiptPath = fallbackRecorded.receiptPath;
-						receiptPaths[def.stage] = fallbackRecorded.receiptPath;
-					} catch (fallbackError) {
-						if (passed) {
-							anyFailed = true;
-							stageOutcomes.push({
-								stage: def.stage,
-								status: "failed",
-								durationMs: execOutput.durationMs,
-								exitCode: 1,
-								receiptPath: null,
-								failingTestFiles: [],
-								errorSummary: `回退签发整树收据失败：${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
-							});
-							if (options.stopOnFirstFailure !== false) break;
-							continue;
+			if (conclusiveOutcomeForReceipt && receiptSafety.allowed && postRunReceiptSafety.allowed) {
+				try {
+					const recorded = await recordWithScope(def.subtreeScope);
+					recordedReceiptPath = recorded.receiptPath;
+					receiptPaths[def.stage] = recorded.receiptPath;
+				} catch (receiptError) {
+					if (receiptError instanceof UnresolvableSubtreeDependencyError && def.subtreeScope !== "full-tree") {
+						try {
+							const fallbackRecorded = await recordWithScope("full-tree");
+							recordedReceiptPath = fallbackRecorded.receiptPath;
+							receiptPaths[def.stage] = fallbackRecorded.receiptPath;
+						} catch (fallbackError) {
+							if (passed) {
+								anyFailed = true;
+								stageOutcomes.push({
+									stage: def.stage,
+									status: "failed",
+									durationMs: execOutput.durationMs,
+									exitCode: 1,
+									receiptPath: null,
+									failingTestFiles: [],
+									errorSummary: `回退签发整树收据失败：${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+								});
+								if (options.stopOnFirstFailure !== false) break;
+								continue;
+							}
 						}
+					} else if (passed) {
+						anyFailed = true;
+						stageOutcomes.push({
+							stage: def.stage,
+							status: "failed",
+							durationMs: execOutput.durationMs,
+							exitCode: 1,
+							receiptPath: null,
+							failingTestFiles: [],
+							errorSummary: `阶段通过后工作树或环境不稳定，无法签发收据：${receiptError instanceof Error ? receiptError.message : String(receiptError)}`,
+						});
+						if (options.stopOnFirstFailure !== false) break;
+						continue;
 					}
-				} else if (passed) {
-					anyFailed = true;
-					stageOutcomes.push({
-						stage: def.stage,
-						status: "failed",
-						durationMs: execOutput.durationMs,
-						exitCode: 1,
-						receiptPath: null,
-						failingTestFiles: [],
-						errorSummary: `阶段通过后工作树或环境不稳定，无法签发收据：${receiptError instanceof Error ? receiptError.message : String(receiptError)}`,
-					});
-					if (options.stopOnFirstFailure !== false) break;
-					continue;
 				}
 			}
 
@@ -550,8 +995,9 @@ export async function runMainlineTestTrain(options: {
 				failingTestFiles: stageFailingFiles,
 				errorSummary: passed
 					? null
-					: (execOutput.stderr || execOutput.stdout).trim().split(/\r?\n/u).slice(-5).join("\n") ||
-						`exitCode=${execOutput.exitCode}`,
+					: (execOutput.errorSummary ??
+						((execOutput.stderr || execOutput.stdout).trim().split(/\r?\n/u).slice(-5).join("\n") ||
+							`exitCode=${execOutput.exitCode}`)),
 			});
 			if (!passed) {
 				anyFailed = true;

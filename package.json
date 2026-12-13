@@ -71,7 +71,7 @@
     "check:task": "node --import tsx scripts/run-affected-checks.ts",
     "test:policy": "node --import tsx test/git-repository-mutation-safety/verify-test-git-repository-mutation-safety-policy.ts",
     "test:guarded": "npm run test:policy && node --import tsx test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary.ts -- vitest run",
-    "test": "npm run test:guarded -- --project precommit-safe --project runtime-integration",
+    "test": "node --import tsx scripts/run-resource-gated-command.ts test --",
     "test:full": "node --import tsx scripts/run-resource-gated-command.ts test:full --",
     "test:full:incremental": "node --import tsx scripts/run-incremental-full-check.ts --skip-static --skip-web",
     "test:affected": "node --import tsx scripts/run-affected-checks.ts --tests-only",

@@ -8,6 +8,7 @@ import * as RadixSwitch from "@radix-ui/react-switch";
 import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
 import {
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 	normalizeAntigravityAutoCompactOverride,
 	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
 	runtimeAntigravityAutoCompactOverrideSchema,
@@ -66,6 +67,7 @@ import { openFileOnHost } from "@/runtime/runtime-config-query";
 import type {
 	RuntimeAgentId,
 	RuntimeAgentSessionTransport,
+	RuntimeAgentWorkspaceTrustPolicy,
 	RuntimeConfigResponse,
 	RuntimeProjectShortcut,
 } from "@/runtime/types";
@@ -124,6 +126,14 @@ function normalizeTemplateForComparison(value: string): string {
 const GIT_PROMPT_VARIANT_OPTIONS: Array<{ value: TaskGitAction; label: string }> = [
 	{ value: "commit", label: "Commit" },
 	{ value: "pr", label: "Make PR" },
+];
+
+const WORKSPACE_TRUST_POLICY_OPTIONS: ReadonlyArray<{
+	value: RuntimeAgentWorkspaceTrustPolicy;
+	label: string;
+}> = [
+	{ value: "worktrees_and_registered_projects", label: "Worktrees & registered projects (Default)" },
+	{ value: "allow_all", label: "Allow all directories" },
 ];
 
 export type RuntimeSettingsSection = "shortcuts";
@@ -434,6 +444,9 @@ function RuntimeSettingsDialogForm({
 		agentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 		setAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 	] = useState("60");
+	const [agentWorkspaceTrustPolicy, setAgentWorkspaceTrustPolicy] = useState<RuntimeAgentWorkspaceTrustPolicy>(
+		DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
+	);
 	const [antigravityAutoCompactOverrideDraft, setAntigravityAutoCompactOverrideDraft] = useState<string>(
 		DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
 	);
@@ -536,6 +549,8 @@ function RuntimeSettingsDialogForm({
 	const initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft = String(
 		config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes ?? 60,
 	);
+	const initialAgentWorkspaceTrustPolicy: RuntimeAgentWorkspaceTrustPolicy =
+		config?.agentWorkspaceTrustPolicy ?? DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY;
 	const ambientAntigravityAutoCompactOverrideEnvValue =
 		config?.antigravityAutoCompactOverrideAmbientEnvValue?.trim() || null;
 	const initialAntigravityAutoCompactOverrideDraft =
@@ -583,6 +598,9 @@ function RuntimeSettingsDialogForm({
 			initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft
 		)
 			return true;
+		if (agentWorkspaceTrustPolicy !== initialAgentWorkspaceTrustPolicy) {
+			return true;
+		}
 		if (shouldPersistAntigravityAutoCompactOverride) {
 			return true;
 		}
@@ -636,6 +654,8 @@ function RuntimeSettingsDialogForm({
 	}, [
 		agentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 		initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
+		agentWorkspaceTrustPolicy,
+		initialAgentWorkspaceTrustPolicy,
 		shouldPersistAntigravityAutoCompactOverride,
 		agentSessionPtyHostEnablementPreferenceEnabled,
 		initialAgentSessionPtyHostEnablementPreferenceEnabled,
@@ -678,6 +698,7 @@ function RuntimeSettingsDialogForm({
 		setAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft(
 			String(config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes ?? 60),
 		);
+		setAgentWorkspaceTrustPolicy(config?.agentWorkspaceTrustPolicy ?? DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY);
 		setAntigravityAutoCompactOverrideDraft(
 			config?.antigravityAutoCompactOverrideAmbientEnvValue?.trim() ||
 				(config?.antigravityAutoCompactOverride === null
@@ -704,6 +725,7 @@ function RuntimeSettingsDialogForm({
 		config?.agentAutonomousModeEnabled,
 		config?.agentSessionPtyHostEnablementPreference,
 		config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
+		config?.agentWorkspaceTrustPolicy,
 		config?.antigravityAutoCompactOverride,
 		config?.antigravityAutoCompactOverrideAmbientEnvValue,
 		config?.autoContinueOnConnectionDropEnabled,
@@ -908,6 +930,11 @@ function RuntimeSettingsDialogForm({
 						agentSessionPtyHostEnablementPreference: agentSessionPtyHostEnablementPreferenceEnabled
 							? ("enabled" as const)
 							: ("disabled" as const),
+					}
+				: {}),
+			...(agentWorkspaceTrustPolicy !== initialAgentWorkspaceTrustPolicy
+				? {
+						agentWorkspaceTrustPolicy,
 					}
 				: {}),
 			...(shouldPersistAntigravityAutoCompactOverride
@@ -1126,6 +1153,40 @@ function RuntimeSettingsDialogForm({
 							as a chat panel instead. Either way you can switch an individual session at any time from its
 							toolbar; this only sets the starting point for new tasks.
 						</p>
+						<div
+							className="mt-4 pt-3 border-t border-border/60"
+							data-verification-anchor="agent-workspace-trust-policy"
+						>
+							<div className="flex flex-wrap items-center gap-2">
+								<label htmlFor="agent-workspace-trust-policy-select" className="text-[13px] text-text-primary">
+									Workspace trust policy
+								</label>
+								<NativeSelect
+									id="agent-workspace-trust-policy-select"
+									aria-label="Workspace trust policy"
+									aria-describedby="agent-workspace-trust-policy-description"
+									value={agentWorkspaceTrustPolicy}
+									disabled={controlsDisabled}
+									onChange={(event) =>
+										setAgentWorkspaceTrustPolicy(event.target.value as RuntimeAgentWorkspaceTrustPolicy)
+									}
+								>
+									{WORKSPACE_TRUST_POLICY_OPTIONS.map((option) => (
+										<option key={option.value} value={option.value}>
+											{option.label}
+										</option>
+									))}
+								</NativeSelect>
+							</div>
+							<p
+								id="agent-workspace-trust-policy-description"
+								className="text-text-secondary text-[13px] mt-1.5 mb-0"
+							>
+								Controls which working directories Kanban automatically trusts across agent CLIs (without
+								modifying global agent config files). Default trusts Kanban task worktrees and registered
+								project directories (including subdirectories). Applies to newly started or restarted sessions.
+							</p>
+						</div>
 						<div className="mt-4 pt-3 border-t border-border/60">
 							<div className="flex flex-wrap items-center gap-2">
 								<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">

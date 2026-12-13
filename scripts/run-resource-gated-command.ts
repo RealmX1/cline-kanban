@@ -2,19 +2,49 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
 	accessSync,
+	createWriteStream,
 	existsSync,
 	constants as fsConstants,
 	mkdirSync,
+	mkdtempSync,
 	readFileSync,
 	realpathSync,
 	renameSync,
 	rmSync,
+	type WriteStream,
 	writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+	type CleanCandidateTreeSnapshot,
+	captureCleanCandidateTreeSnapshot,
+	computeValidationRuntimeEnvironment,
+	evaluateSharedValidationReceiptSafetyGate,
+	hasCleanTreeWorkingDirectoryForReceipts,
+	hasExistingReceiptBucketForRepository,
+	hasPackagedDistributionArtifact,
+	isSharedValidationReceiptsEnabled,
+	lookupLatestPassedSharedValidationReceiptAcrossScopes,
+	recordSharedValidationReceipt,
+	resolveDependencyScopeForSuite,
+	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
+	UnresolvableSubtreeDependencyError,
+	type ValidationRuntimeEnvironment,
+	type ValidationSubtreeScope,
+	type ValidationSuiteScope,
+} from "../src/validation-cache/shared-validation-receipt-store";
+
+import {
+	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
+	CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR,
+	CANARY_OUTCOME_FILE_ENV_VAR,
+	captureInvokingRepositoryEvidenceSnapshot,
+	compareInvokingRepositoryEvidenceSnapshots,
+	formatCleanTreeBaselineFingerprint,
+} from "../test/git-repository-mutation-safety/run-test-projects-with-invoking-repository-mutation-canary";
 import {
 	acquireHostTestResourceSlot,
 	classifyVitestResourcePool,
@@ -23,11 +53,16 @@ import {
 	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
+	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
 	type HostTestResourcePool,
 	isProcessAlive,
 	isVitestWatchMode,
+	readCanaryStructuredOutcome,
 	resolveExplicitHostTestResourcePoolOverride,
+	STAGED_FULL_ROOT_TEST_PROJECTS,
 } from "../test/utilities/host-test-resource-concurrency-gate";
+
+export { readCanaryStructuredOutcome, STAGED_FULL_ROOT_TEST_PROJECTS };
 
 type SupportedGatedCommandMode =
 	| "typecheck"
@@ -35,9 +70,323 @@ type SupportedGatedCommandMode =
 	| "web:test"
 	| "web:test:full"
 	| "web:test:watch"
+	| "test"
 	| "check"
 	| "check:full"
 	| "test:full";
+
+export function shouldUseStagedFullRootTests(extraArgs: readonly string[]): boolean {
+	return extraArgs.length === 0;
+}
+
+export function shouldRecordConclusiveReceiptOutcome(options: {
+	exitCode: number | null;
+	signal: NodeJS.Signals | null;
+	suiteScope?: ValidationSuiteScope;
+	spawnError?: boolean;
+	snapshotDrifted?: boolean;
+	canaryDrifted?: boolean;
+	teeWriteFailed?: boolean;
+}): "passed" | "failed" | null {
+	if (options.spawnError || options.snapshotDrifted || options.canaryDrifted || options.teeWriteFailed) {
+		return null;
+	}
+	if (options.signal !== null || options.exitCode === null) {
+		return null;
+	}
+	if (options.exitCode === 0) {
+		return "passed";
+	}
+	// 126/127=命令不可执行/未找到，128+signo(129..255)=被信号/OOM/段错误/Ctrl-C/SIGTERM 终止：
+	// 均非确定性测试或类型检查质量失败，严禁写入 failed 投毒收据池。
+	if (options.exitCode >= 126 && options.exitCode <= 255) {
+		return null;
+	}
+	// tsc --noEmit 在存在类型诊断错误时固定返回退出码 2（ExitStatus.DiagnosticsPresent_OutputsGenerated），
+	// 因此 typecheck / web:typecheck 必须把 exitCode=2 记为确定性 failed；其他套件将 exitCode=2 视为参数/护栏拦截非确定性退出。
+	if (options.exitCode === 2 && options.suiteScope !== "typecheck" && options.suiteScope !== "web:typecheck") {
+		return null;
+	}
+	return "failed";
+}
+
+interface ReceiptBaselineEvidence {
+	snapshot: CleanCandidateTreeSnapshot;
+	environment: ValidationRuntimeEnvironment;
+}
+
+interface ReceiptTeeLogContext {
+	tempDir: string;
+	stdoutPath: string;
+	stderrPath: string;
+	stdoutStream: WriteStream;
+	stderrStream: WriteStream;
+	hasWriteError: () => boolean;
+	closeAndFlush: () => Promise<void>;
+	cleanup: () => void;
+}
+
+function createReceiptTeeLogContext(): ReceiptTeeLogContext {
+	const tempDir = mkdtempSync(join(tmpdir(), "cline-kanban-receipt-logs-"));
+	const stdoutPath = join(tempDir, "stdout.log");
+	const stderrPath = join(tempDir, "stderr.log");
+	const stdoutStream = createWriteStream(stdoutPath, { flags: "a", mode: 0o600 });
+	const stderrStream = createWriteStream(stderrPath, { flags: "a", mode: 0o600 });
+	let closed = false;
+	let writeFailed = false;
+	const markWriteFailed = (): void => {
+		writeFailed = true;
+	};
+	// 运行期常驻 error 监听器：若发生 ENOSPC 或临时目录被清理，降级停用收据签发而非崩掉测试包装进程。
+	stdoutStream.on("error", markWriteFailed);
+	stderrStream.on("error", markWriteFailed);
+	const context: ReceiptTeeLogContext = {
+		tempDir,
+		stdoutPath,
+		stderrPath,
+		stdoutStream,
+		stderrStream,
+		hasWriteError: () => writeFailed,
+		async closeAndFlush() {
+			if (closed) return;
+			closed = true;
+			const closeStream = (stream: WriteStream) =>
+				new Promise<void>((resolveStream) => {
+					if (stream.destroyed || stream.writableFinished || stream.closed) {
+						resolveStream();
+						return;
+					}
+					let settled = false;
+					const settle = () => {
+						if (settled) return;
+						settled = true;
+						resolveStream();
+					};
+					stream.once("finish", settle);
+					stream.once("close", settle);
+					stream.once("error", () => {
+						writeFailed = true;
+						settle();
+					});
+					try {
+						stream.end();
+					} catch {
+						writeFailed = true;
+						settle();
+					}
+				});
+			await Promise.all([closeStream(stdoutStream), closeStream(stderrStream)]);
+		},
+		cleanup() {
+			try {
+				rmSync(tempDir, { recursive: true, force: true });
+			} catch {
+				// 忽略临时日志目录清理失败。
+			}
+		},
+	};
+	return context;
+}
+
+function evaluateSubstepReceiptEligibility(options: {
+	suiteScope: ValidationSuiteScope;
+	repositoryRootPath: string;
+	extraArgs: readonly string[];
+	env: NodeJS.ProcessEnv;
+}): { eligible: boolean; reason: string | null } {
+	if (!isSharedValidationReceiptsEnabled(options.env)) {
+		return { eligible: false, reason: "disabled" };
+	}
+	if (options.extraArgs.length > 0) {
+		return { eligible: false, reason: "filtered_args" };
+	}
+	const safety = evaluateSharedValidationReceiptSafetyGate({
+		suiteScope: options.suiteScope,
+		repositoryPath: options.repositoryRootPath,
+		env: options.env,
+	});
+	if (!safety.allowed) {
+		return { eligible: false, reason: safety.reason };
+	}
+	if (!hasCleanTreeWorkingDirectoryForReceipts(options.repositoryRootPath, options.env)) {
+		return { eligible: false, reason: "dirty_worktree" };
+	}
+	return { eligible: true, reason: null };
+}
+
+function captureCleanReceiptBaseline(
+	repositoryRootPath: string,
+	suiteScope: ValidationSuiteScope,
+	env: NodeJS.ProcessEnv,
+): ReceiptBaselineEvidence | null {
+	try {
+		const snapshot = captureCleanCandidateTreeSnapshot(repositoryRootPath, "HEAD", env);
+		const environment = computeValidationRuntimeEnvironment(repositoryRootPath, {
+			dependencyScope: resolveDependencyScopeForSuite(suiteScope),
+		});
+		return { snapshot, environment };
+	} catch {
+		return null;
+	}
+}
+
+function verifyCleanReceiptBaselineUnchanged(
+	repositoryRootPath: string,
+	suiteScope: ValidationSuiteScope,
+	baseline: ReceiptBaselineEvidence,
+	env: NodeJS.ProcessEnv,
+): boolean {
+	if (suiteScope === "root-tests" && hasPackagedDistributionArtifact(repositoryRootPath)) {
+		return false;
+	}
+	const current = captureCleanReceiptBaseline(repositoryRootPath, suiteScope, env);
+	if (!current) return false;
+	return (
+		current.snapshot.commitSha === baseline.snapshot.commitSha &&
+		current.snapshot.treeOid === baseline.snapshot.treeOid &&
+		current.snapshot.contentManifestSha256 === baseline.snapshot.contentManifestSha256 &&
+		current.environment.environmentKeySha256 === baseline.environment.environmentKeySha256
+	);
+}
+
+export interface CrossScopeConclusiveReceiptCandidate {
+	subtreeScope: ValidationSubtreeScope;
+	status: "passed" | "failed" | "corrupted";
+	concludedAtIso?: string;
+	concludedAtMs?: number;
+	receiptPath: string;
+}
+
+/**
+ * 在多个候选作用域（例如 `web-ui-subtree` 与 `full-tree`）间合并最新确定性收据结论：
+ * 严格按 `Date.parse(concludedAtIso)` 毫秒值降序选最新（对齐单桶排序语义，兼容不同 ISO/时区格式）；
+ * 任一作用域存在 `corrupted` 或同时间戳冲突时按 fail-closed 阻断复用（`failed` / `corrupted` 优先于 `passed`）。
+ */
+export function selectNewestCrossScopeConclusiveReceipt(
+	candidates: readonly CrossScopeConclusiveReceiptCandidate[],
+): CrossScopeConclusiveReceiptCandidate | null {
+	if (candidates.length === 0) return null;
+	const corrupted = candidates.find((candidate) => candidate.status === "corrupted");
+	if (corrupted) return corrupted;
+	const resolveTimestampMs = (candidate: CrossScopeConclusiveReceiptCandidate): number => {
+		if (typeof candidate.concludedAtMs === "number" && Number.isFinite(candidate.concludedAtMs)) {
+			return candidate.concludedAtMs;
+		}
+		if (candidate.concludedAtIso) {
+			const parsed = Date.parse(candidate.concludedAtIso);
+			if (Number.isFinite(parsed)) return parsed;
+		}
+		return 0;
+	};
+	const sorted = [...candidates].sort((left, right) => {
+		const timeCmp = resolveTimestampMs(right) - resolveTimestampMs(left);
+		if (timeCmp !== 0) return timeCmp;
+		if (left.status !== right.status) {
+			return left.status === "failed" ? -1 : 1;
+		}
+		return left.subtreeScope.localeCompare(right.subtreeScope);
+	});
+	return sorted[0] ?? null;
+}
+
+export async function tryReuseSharedValidationReceiptForSubstep(options: {
+	suiteScope: ValidationSuiteScope;
+	repositoryRootPath: string;
+	extraArgs: readonly string[];
+	env: NodeJS.ProcessEnv;
+	precomputedBaseline?: ReceiptBaselineEvidence | null;
+}): Promise<boolean> {
+	const eligibility = evaluateSubstepReceiptEligibility(options);
+	if (!eligibility.eligible) {
+		if (eligibility.reason?.startsWith("opt_in_env:") || eligibility.reason === "packaged_dist_present") {
+			process.stderr.write(
+				`[shared-validation-receipt] 跳过 ${options.suiteScope} 收据复用与签发（${eligibility.reason}）。\n`,
+			);
+		}
+		return false;
+	}
+	if (
+		!hasExistingReceiptBucketForRepository({
+			repositoryPath: options.repositoryRootPath,
+			suiteScope: options.suiteScope,
+			env: options.env,
+		})
+	) {
+		return false;
+	}
+
+	const baseline =
+		options.precomputedBaseline ??
+		captureCleanReceiptBaseline(options.repositoryRootPath, options.suiteScope, options.env);
+	if (!baseline) return false;
+
+	const candidateSubtreeScopes: ValidationSubtreeScope[] =
+		options.suiteScope === "web:test" ? ["web-ui-subtree", "full-tree"] : ["full-tree"];
+	const matched = await lookupLatestPassedSharedValidationReceiptAcrossScopes({
+		repositoryPath: options.repositoryRootPath,
+		subtreeScopes: candidateSubtreeScopes,
+		suiteScope: options.suiteScope,
+		env: options.env,
+		precomputedEnvironment: baseline.environment,
+		precomputedSnapshot: baseline.snapshot,
+	});
+	if (!matched) {
+		return false;
+	}
+	// 异步校验日志哈希与收据文件期间工作树/依赖可能被并发改写：返回复用前必须同步二次核验基线未变（消除 TOCTOU）。
+	if (!verifyCleanReceiptBaselineUnchanged(options.repositoryRootPath, options.suiteScope, baseline, options.env)) {
+		return false;
+	}
+	process.stdout.write(
+		`[shared-validation-receipt] 0s 复用 ${options.suiteScope} (${matched.subtreeScope}) 通过收据：${matched.match.receiptPath}\n`,
+	);
+	return true;
+}
+
+async function recordSubstepSharedValidationReceiptSafely(options: {
+	repositoryRootPath: string;
+	suiteScope: ValidationSuiteScope;
+	preferredSubtreeScope: ValidationSubtreeScope;
+	argv: readonly string[];
+	status: "passed" | "failed";
+	exitCode: number;
+	teeContext: ReceiptTeeLogContext;
+	baseline: ReceiptBaselineEvidence;
+	startedAtIso: string;
+	concludedAtIso: string;
+	env: NodeJS.ProcessEnv;
+}): Promise<void> {
+	const writeWithScope = async (subtreeScope: ValidationSubtreeScope) =>
+		await recordSharedValidationReceipt({
+			repositoryPath: options.repositoryRootPath,
+			env: options.env,
+			subtreeScope,
+			suiteScope: options.suiteScope,
+			argv: options.argv,
+			status: options.status,
+			exitCode: options.exitCode,
+			stdoutSourcePath: options.teeContext.stdoutPath,
+			stderrSourcePath: options.teeContext.stderrPath,
+			startedAtIso: options.startedAtIso,
+			concludedAtIso: options.concludedAtIso,
+			producerKind: "manual-check",
+			expectedEnvironmentKeySha256: options.baseline.environment.environmentKeySha256,
+			expectedCommitSha: options.baseline.snapshot.commitSha,
+			expectedTreeOid: options.baseline.snapshot.treeOid,
+			expectedContentManifestSha256: options.baseline.snapshot.contentManifestSha256,
+		});
+	try {
+		await writeWithScope(options.preferredSubtreeScope);
+	} catch (error) {
+		if (error instanceof UnresolvableSubtreeDependencyError && options.preferredSubtreeScope !== "full-tree") {
+			try {
+				await writeWithScope("full-tree");
+			} catch {
+				// 收据签发失败不掩盖真实命令结果。
+			}
+		}
+	}
+}
 
 const SIGNAL_EXIT_CODES: Partial<Record<NodeJS.Signals, number>> = {
 	SIGINT: 130,
@@ -195,6 +544,7 @@ function resolveBinaryExecutable(candidateDirectories: readonly string[], binary
 function buildChildEnvironment(options: { heavySlotExclusive: boolean; allowFullSuite?: boolean }): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	delete env[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR];
+	delete env[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
 	delete env[HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR];
 	env[HOST_TEST_RESOURCE_GATE_ENV_VAR] = "off";
 	if (options.heavySlotExclusive) {
@@ -316,8 +666,359 @@ function hasExplicitProjectFlag(args: readonly string[]): boolean {
 	);
 }
 
+function spawnCommandWithOptionalReceiptTee(options: {
+	command: string;
+	args: readonly string[];
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+	onSpawn?: (pid: number) => void;
+	teeContext?: ReceiptTeeLogContext | null;
+}): Promise<{ exitCode: number | null; signal: NodeJS.Signals | null; spawnError: boolean }> {
+	if (!options.teeContext) {
+		return spawnInheritedCommand(options)
+			.then((res) => ({ ...res, spawnError: false }))
+			.catch((error: unknown) => {
+				process.stderr.write(`命令启动失败：${error instanceof Error ? error.message : String(error)}\n`);
+				return { exitCode: 1, signal: null, spawnError: true };
+			});
+	}
+	const tee = options.teeContext;
+	return new Promise((resolvePromise) => {
+		let child: ReturnType<typeof spawn>;
+		try {
+			child = spawn(options.command, [...options.args], {
+				cwd: options.cwd,
+				env: options.env,
+				stdio: ["inherit", "pipe", "pipe"],
+				shell: process.platform === "win32" && options.command.toLowerCase().endsWith(".cmd"),
+			});
+		} catch (error: unknown) {
+			process.stderr.write(`命令启动失败：${error instanceof Error ? error.message : String(error)}\n`);
+			resolvePromise({ exitCode: 1, signal: null, spawnError: true });
+			return;
+		}
+		if (child.pid) {
+			options.onSpawn?.(child.pid);
+		}
+		const wireTeeStream = (
+			source: NodeJS.ReadableStream | null,
+			consoleSink: NodeJS.WriteStream,
+			fileSink: WriteStream,
+		): void => {
+			if (!source) return;
+			source.on("data", (chunk: Buffer) => {
+				const consoleReady = consoleSink.write(chunk);
+				let fileReady = true;
+				if (!tee.hasWriteError() && !fileSink.destroyed && !fileSink.writableEnded) {
+					fileReady = fileSink.write(chunk);
+				}
+				if (!consoleReady || !fileReady) {
+					source.pause();
+					let pendingDrains = (consoleReady ? 0 : 1) + (fileReady ? 0 : 1);
+					const onDrain = () => {
+						pendingDrains -= 1;
+						if (pendingDrains <= 0) {
+							source.resume();
+						}
+					};
+					if (!consoleReady) {
+						const onConsoleDone = () => {
+							consoleSink.off("drain", onConsoleDone);
+							consoleSink.off("error", onConsoleDone);
+							consoleSink.off("close", onConsoleDone);
+							onDrain();
+						};
+						consoleSink.once("drain", onConsoleDone);
+						consoleSink.once("error", onConsoleDone);
+						consoleSink.once("close", onConsoleDone);
+					}
+					if (!fileReady) {
+						const onFileDone = () => {
+							fileSink.off("drain", onFileDone);
+							fileSink.off("error", onFileDone);
+							fileSink.off("close", onFileDone);
+							onDrain();
+						};
+						fileSink.once("drain", onFileDone);
+						fileSink.once("error", onFileDone);
+						fileSink.once("close", onFileDone);
+					}
+				}
+			});
+		};
+		wireTeeStream(child.stdout, process.stdout, tee.stdoutStream);
+		wireTeeStream(child.stderr, process.stderr, tee.stderrStream);
+		const signalHandlers = new Map<NodeJS.Signals, () => void>();
+		for (const signal of ["SIGINT", "SIGTERM"] as const) {
+			const handler = () => {
+				if (child.exitCode === null && child.signalCode === null) {
+					child.kill(signal);
+				}
+			};
+			signalHandlers.set(signal, handler);
+			process.on(signal, handler);
+		}
+		const cleanupHandlers = () => {
+			for (const [signal, handler] of signalHandlers) {
+				process.removeListener(signal, handler);
+			}
+		};
+		let settled = false;
+		child.once("error", (error) => {
+			if (settled) return;
+			settled = true;
+			cleanupHandlers();
+			process.stderr.write(`命令启动失败：${error.message}\n`);
+			resolvePromise({ exitCode: 1, signal: null, spawnError: true });
+		});
+		child.once("close", (exitCode, signal) => {
+			if (settled) return;
+			settled = true;
+			cleanupHandlers();
+			resolvePromise({ exitCode, signal, spawnError: false });
+		});
+	});
+}
+
+async function runStagedFullRootTests(options: {
+	repositoryRootPath: string;
+	env: NodeJS.ProcessEnv;
+}): Promise<number> {
+	const eligibility = evaluateSubstepReceiptEligibility({
+		suiteScope: "root-tests",
+		repositoryRootPath: options.repositoryRootPath,
+		extraArgs: [],
+		env: options.env,
+	});
+	const baseline = eligibility.eligible
+		? captureCleanReceiptBaseline(options.repositoryRootPath, "root-tests", options.env)
+		: null;
+	if (
+		await tryReuseSharedValidationReceiptForSubstep({
+			suiteScope: "root-tests",
+			repositoryRootPath: options.repositoryRootPath,
+			extraArgs: [],
+			env: options.env,
+			precomputedBaseline: baseline,
+		})
+	) {
+		return 0;
+	}
+
+	const teeContext = baseline ? createReceiptTeeLogContext() : null;
+	const startedAtIso = new Date().toISOString();
+	let snapshotDrifted = false;
+	let canaryDrifted = false;
+	let allStagesCompleted = false;
+	// 默认非确定性失败态：只有完整跑完所有阶段才会置为 passed，防止 try 内同步异常进入 finally 伪签 passed 收据。
+	let finalCompletion: { exitCode: number | null; signal: NodeJS.Signals | null; spawnError: boolean } = {
+		exitCode: null,
+		signal: null,
+		spawnError: true,
+	};
+
+	try {
+		const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+		const childBaseEnv: NodeJS.ProcessEnv = {
+			...options.env,
+			[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
+		};
+		const policyCompletion = await spawnCommandWithOptionalReceiptTee({
+			command: npmCommand,
+			args: ["run", "test:policy"],
+			cwd: options.repositoryRootPath,
+			env: childBaseEnv,
+			teeContext,
+		});
+		const policyExitCode =
+			policyCompletion.exitCode ?? (policyCompletion.signal ? (SIGNAL_EXIT_CODES[policyCompletion.signal] ?? 1) : 1);
+		if (policyExitCode !== 0 || policyCompletion.spawnError) {
+			finalCompletion = policyCompletion;
+			return policyExitCode;
+		}
+
+		const canaryScript = join(
+			options.repositoryRootPath,
+			"test",
+			"git-repository-mutation-safety",
+			"run-test-projects-with-invoking-repository-mutation-canary.ts",
+		);
+		const wholeRunRepoBaseline = captureInvokingRepositoryEvidenceSnapshot(options.repositoryRootPath);
+		const checkWholeRunRepoUnchanged = (phaseLabel: string): boolean => {
+			let currentRepoSnapshot: ReturnType<typeof captureInvokingRepositoryEvidenceSnapshot> | null = null;
+			try {
+				currentRepoSnapshot = captureInvokingRepositoryEvidenceSnapshot(wholeRunRepoBaseline.invokingWorktreePath);
+			} catch {
+				currentRepoSnapshot = null;
+			}
+			const categories = currentRepoSnapshot
+				? compareInvokingRepositoryEvidenceSnapshots(wholeRunRepoBaseline, currentRepoSnapshot)
+				: ["working-tree-status"];
+			if (categories.length > 0) {
+				canaryDrifted = true;
+				snapshotDrifted = true;
+				process.stderr.write(
+					`检测到分阶段根全量测试期间 invoking repository 跨段漂移（${phaseLabel}）：${categories.join(", ")}。中止后续阶段，拒绝混合不同版本测试结果。\n`,
+				);
+				return false;
+			}
+			return true;
+		};
+
+		// 按三个根 project 分阶段执行并在段间释放 heavy-test 槽位：
+		// 1) 每段保留 heavy-test 独占（precommit-safe 4 worker / integration-parallel 3 worker），不干扰 medium-test；
+		// 2) 段间释放槽位让等待中的 high 优先级短串行/local-deploy 协议冒烟立即插入，消除 30–52 分钟不可打断垄断；
+		// 3) 整轮保留与单次 canary 等价的跨段工作树不变性检查（即便收据关闭或脏工作树也拦截跨段切分支/改树）；
+		// 4) 若启用共享收据，由 canary 在取得 heavy-test 槽位后（执行前）与执行结束后同时校验干净树指纹、依赖环境指纹与无 dist/cli.js
+		//    （闭环防排队期 A→B→A 树/环境漂移），并通过结构化 outcome 文件精确上报 canaryDrifted / spawnError / originalChildSignal。
+		for (const projectName of STAGED_FULL_ROOT_TEST_PROJECTS) {
+			if (!checkWholeRunRepoUnchanged(`${projectName}:before`)) {
+				finalCompletion = { exitCode: 1, signal: null, spawnError: false };
+				return 1;
+			}
+			const stageEnv: NodeJS.ProcessEnv = { ...childBaseEnv };
+			stageEnv[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR] = "heavy-test";
+			delete stageEnv[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+			const outcomeFilePath = teeContext
+				? join(teeContext.tempDir, `canary-outcome-${projectName}-${randomBytes(4).toString("hex")}.json`)
+				: null;
+			if (baseline && outcomeFilePath) {
+				stageEnv[CANARY_OUTCOME_FILE_ENV_VAR] = outcomeFilePath;
+				stageEnv[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR] = formatCleanTreeBaselineFingerprint(
+					baseline.snapshot,
+				);
+				stageEnv[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR] = baseline.environment.environmentKeySha256;
+			}
+			const completion = await spawnCommandWithOptionalReceiptTee({
+				command: process.execPath,
+				args: ["--import", "tsx", canaryScript, "--", "vitest", "run", "--project", projectName],
+				cwd: options.repositoryRootPath,
+				env: stageEnv,
+				teeContext,
+			});
+			let effectiveCompletion = completion;
+			if (baseline && outcomeFilePath) {
+				const structuredOutcome = readCanaryStructuredOutcome(outcomeFilePath);
+				try {
+					rmSync(outcomeFilePath, { force: true });
+				} catch {
+					// 忽略临时 outcome 文件清理失败。
+				}
+				if (!structuredOutcome) {
+					snapshotDrifted = true;
+				} else {
+					if (structuredOutcome.canaryDrifted) {
+						canaryDrifted = true;
+					}
+					if (
+						structuredOutcome.postSlotBaselineMatched !== true ||
+						structuredOutcome.postExecBaselineMatched !== true
+					) {
+						snapshotDrifted = true;
+					}
+					if (structuredOutcome.spawnError || structuredOutcome.originalChildSignal !== null) {
+						effectiveCompletion = {
+							exitCode: structuredOutcome.originalChildExitCode,
+							signal: structuredOutcome.originalChildSignal,
+							spawnError: structuredOutcome.spawnError,
+						};
+					}
+				}
+			}
+			if (!checkWholeRunRepoUnchanged(`${projectName}:after`)) {
+				finalCompletion = { exitCode: 1, signal: null, spawnError: false };
+				return 1;
+			}
+			const exitCode = completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
+			if (exitCode !== 0 || effectiveCompletion.spawnError || effectiveCompletion.signal !== null) {
+				finalCompletion = effectiveCompletion;
+				return exitCode;
+			}
+		}
+		allStagesCompleted = true;
+		finalCompletion = { exitCode: 0, signal: null, spawnError: false };
+		return 0;
+	} finally {
+		if (teeContext) {
+			await teeContext.closeAndFlush();
+		}
+		if (baseline && teeContext) {
+			const environmentUnchanged = (() => {
+				if (hasPackagedDistributionArtifact(options.repositoryRootPath)) return false;
+				try {
+					const currentEnv = computeValidationRuntimeEnvironment(options.repositoryRootPath, {
+						dependencyScope: resolveDependencyScopeForSuite("root-tests"),
+					});
+					return currentEnv.environmentKeySha256 === baseline.environment.environmentKeySha256;
+				} catch {
+					return false;
+				}
+			})();
+			const receiptStatus = shouldRecordConclusiveReceiptOutcome({
+				exitCode: allStagesCompleted || finalCompletion.exitCode !== 0 ? finalCompletion.exitCode : null,
+				signal: finalCompletion.signal,
+				suiteScope: "root-tests",
+				spawnError: finalCompletion.spawnError,
+				snapshotDrifted: snapshotDrifted || !environmentUnchanged,
+				canaryDrifted,
+				teeWriteFailed: teeContext.hasWriteError(),
+			});
+			if (receiptStatus !== null) {
+				await recordSubstepSharedValidationReceiptSafely({
+					repositoryRootPath: options.repositoryRootPath,
+					suiteScope: "root-tests",
+					preferredSubtreeScope: "full-tree",
+					argv: ["npm", "run", "test"],
+					status: receiptStatus,
+					exitCode: finalCompletion.exitCode ?? 0,
+					teeContext,
+					baseline,
+					startedAtIso,
+					concludedAtIso: new Date().toISOString(),
+					env: options.env,
+				});
+			}
+			teeContext.cleanup();
+		}
+	}
+}
+
+async function runRootTestsSubstep(options: {
+	repositoryRootPath: string;
+	extraArgs: readonly string[];
+	env: NodeJS.ProcessEnv;
+}): Promise<number> {
+	if (shouldUseStagedFullRootTests(options.extraArgs)) {
+		return await runStagedFullRootTests({
+			repositoryRootPath: options.repositoryRootPath,
+			env: options.env,
+		});
+	}
+	// 带 --outputFile / --shard / --project / 文件过滤等参数时保持单次调用，防止覆盖 --outputFile（如 train:run）。
+	const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+	const guardedArgs = hasExplicitProjectFlag(options.extraArgs)
+		? ["run", "test:guarded", "--", ...options.extraArgs]
+		: [
+				"run",
+				"test:guarded",
+				"--",
+				"--project",
+				"precommit-safe",
+				"--project",
+				"runtime-integration",
+				...options.extraArgs,
+			];
+	const completion = await spawnInheritedCommand({
+		command: npmCommand,
+		args: guardedArgs,
+		cwd: options.repositoryRootPath,
+		env: options.env,
+	});
+	return completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
+}
+
 async function runOrchestratedFullSuiteMode(
-	mode: "check" | "check:full" | "test:full",
+	mode: "test" | "check" | "check:full" | "test:full",
 	repositoryRootPath: string,
 	extraArgs: readonly string[],
 ): Promise<number> {
@@ -326,23 +1027,34 @@ async function runOrchestratedFullSuiteMode(
 		? { ...process.env, [HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1" }
 		: process.env;
 	const checkHasExtraArgs = (mode === "check" || mode === "check:full") && extraArgs.length > 0;
+	const isTestMode = mode === "test" || mode === "test:full";
 	const guard = evaluateFullTestSuiteExecutionGuard({
-		target: mode === "test:full" || checkHasExtraArgs ? "root-vitest" : "check-command",
-		args:
-			mode === "test:full"
+		target: isTestMode || checkHasExtraArgs ? "root-vitest" : "check-command",
+		args: isTestMode
+			? hasExplicitProjectFlag(extraArgs)
 				? ["run", ...extraArgs]
-				: checkHasExtraArgs
-					? [
-							"run",
-							"--project",
-							"precommit-safe",
-							"--project",
-							"runtime-integration-parallel",
-							"--project",
-							"runtime-integration-serial",
-							...extraArgs,
-						]
-					: [],
+				: [
+						"run",
+						"--project",
+						"precommit-safe",
+						"--project",
+						"runtime-integration-parallel",
+						"--project",
+						"runtime-integration-serial",
+						...extraArgs,
+					]
+			: checkHasExtraArgs
+				? [
+						"run",
+						"--project",
+						"precommit-safe",
+						"--project",
+						"runtime-integration-parallel",
+						"--project",
+						"runtime-integration-serial",
+						...extraArgs,
+					]
+				: [],
 		env: effectiveEnv,
 	});
 	if (!guard.allowed) {
@@ -352,26 +1064,16 @@ async function runOrchestratedFullSuiteMode(
 		return 2;
 	}
 
-	const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
-	if (mode === "test:full") {
-		const npmScript = hasExplicitProjectFlag(extraArgs) ? "test:guarded" : "test";
-		const npmArgs = extraArgs.length > 0 ? ["run", npmScript, "--", ...extraArgs] : ["run", npmScript];
-		const completion = await spawnInheritedCommand({
-			command: npmCommand,
-			args: npmArgs,
-			cwd: repositoryRootPath,
-			env: effectiveEnv,
-		});
-		return completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
+	if (isTestMode) {
+		return await runRootTestsSubstep({ repositoryRootPath, extraArgs, env: effectiveEnv });
 	}
 
-	const testStepArgs = extraArgs.length > 0 ? ["run", "test", "--", ...extraArgs] : ["run", "test"];
-	const steps: Array<{ command: string; args: readonly string[] }> = [
+	const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
+	const staticSteps: Array<{ command: string; args: readonly string[] }> = [
 		{ command: process.execPath, args: ["--import", "tsx", "test/output-mode/run-check-biome.ts"] },
 		{ command: npmCommand, args: ["run", "typecheck"] },
-		{ command: npmCommand, args: testStepArgs },
 	];
-	for (const step of steps) {
+	for (const step of staticSteps) {
 		const completion = await spawnInheritedCommand({
 			command: step.command,
 			args: step.args,
@@ -383,7 +1085,7 @@ async function runOrchestratedFullSuiteMode(
 			return exitCode;
 		}
 	}
-	return 0;
+	return await runRootTestsSubstep({ repositoryRootPath, extraArgs, env: effectiveEnv });
 }
 
 const SUPPORTED_MODES: ReadonlySet<string> = new Set<SupportedGatedCommandMode>([
@@ -392,6 +1094,7 @@ const SUPPORTED_MODES: ReadonlySet<string> = new Set<SupportedGatedCommandMode>(
 	"web:test",
 	"web:test:full",
 	"web:test:watch",
+	"test",
 	"check",
 	"check:full",
 	"test:full",
@@ -401,7 +1104,7 @@ async function main(): Promise<void> {
 	const rawMode = process.argv[2];
 	if (!rawMode || !SUPPORTED_MODES.has(rawMode)) {
 		process.stderr.write(
-			"Usage: node --import tsx scripts/run-resource-gated-command.ts <typecheck|web:typecheck|web:test|web:test:full|web:test:watch|check|check:full|test:full> [-- args...]\n",
+			"Usage: node --import tsx scripts/run-resource-gated-command.ts <typecheck|web:typecheck|web:test|web:test:full|web:test:watch|test|check|check:full|test:full> [-- args...]\n",
 		);
 		process.exitCode = 2;
 		return;
@@ -411,7 +1114,7 @@ async function main(): Promise<void> {
 	const extraArgs = restArgs[0] === "--" ? restArgs.slice(1) : restArgs;
 	const repositoryRootPath = resolveRepositoryRootDirectory();
 
-	if (mode === "check" || mode === "check:full" || mode === "test:full") {
+	if (mode === "test" || mode === "check" || mode === "check:full" || mode === "test:full") {
 		process.exitCode = await runOrchestratedFullSuiteMode(mode, repositoryRootPath, extraArgs);
 		return;
 	}
@@ -434,6 +1137,41 @@ async function main(): Promise<void> {
 			process.exitCode = 2;
 			return;
 		}
+	}
+
+	// 全量护栏永远先于共享收据查表执行；仅无参批处理子步骤（非 watch）尝试 0s 复用与签发共享收据。
+	const receiptSuiteScope: ValidationSuiteScope | null = plan.interactiveWatchMode
+		? null
+		: mode === "typecheck"
+			? "typecheck"
+			: mode === "web:typecheck"
+				? "web:typecheck"
+				: mode === "web:test" || mode === "web:test:full"
+					? "web:test"
+					: null;
+	const receiptPreferredSubtreeScope: ValidationSubtreeScope =
+		receiptSuiteScope === "web:test" ? "web-ui-subtree" : "full-tree";
+	const receiptCanonicalArgv: readonly string[] | null =
+		receiptSuiteScope === "typecheck"
+			? ["npm", "run", "typecheck"]
+			: receiptSuiteScope === "web:typecheck"
+				? ["npm", "run", "web:typecheck"]
+				: receiptSuiteScope === "web:test"
+					? ["npm", "run", "web:test"]
+					: null;
+
+	if (
+		receiptSuiteScope &&
+		(await tryReuseSharedValidationReceiptForSubstep({
+			suiteScope: receiptSuiteScope,
+			repositoryRootPath,
+			extraArgs,
+			env: process.env,
+		}))
+	) {
+		plan.releaseExtraResources();
+		process.exitCode = 0;
+		return;
 	}
 
 	const waitAbortController = new AbortController();
@@ -485,8 +1223,23 @@ async function main(): Promise<void> {
 		removeWaitSignalHandlers();
 	}
 
+	const receiptEligibility = receiptSuiteScope
+		? evaluateSubstepReceiptEligibility({
+				suiteScope: receiptSuiteScope,
+				repositoryRootPath,
+				extraArgs,
+				env: process.env,
+			})
+		: { eligible: false, reason: null };
+	const receiptBaseline =
+		receiptSuiteScope && receiptEligibility.eligible
+			? captureCleanReceiptBaseline(repositoryRootPath, receiptSuiteScope, process.env)
+			: null;
+	const teeContext = receiptBaseline ? createReceiptTeeLogContext() : null;
+	const startedAtIso = new Date().toISOString();
+
 	try {
-		const completion = await spawnInheritedCommand({
+		const completion = await spawnCommandWithOptionalReceiptTee({
 			command: plan.command,
 			args: plan.args,
 			cwd: plan.cwd,
@@ -498,9 +1251,45 @@ async function main(): Promise<void> {
 				slot.updateChildProcess(childPid);
 				plan.onChildSpawn(childPid);
 			},
+			teeContext,
 		});
+		if (teeContext) {
+			await teeContext.closeAndFlush();
+		}
+		if (receiptSuiteScope && receiptCanonicalArgv && receiptBaseline && teeContext) {
+			const unchanged = verifyCleanReceiptBaselineUnchanged(
+				repositoryRootPath,
+				receiptSuiteScope,
+				receiptBaseline,
+				process.env,
+			);
+			const receiptStatus = shouldRecordConclusiveReceiptOutcome({
+				exitCode: completion.exitCode,
+				signal: completion.signal,
+				suiteScope: receiptSuiteScope,
+				spawnError: completion.spawnError,
+				snapshotDrifted: !unchanged,
+				teeWriteFailed: teeContext.hasWriteError(),
+			});
+			if (receiptStatus !== null) {
+				await recordSubstepSharedValidationReceiptSafely({
+					repositoryRootPath,
+					suiteScope: receiptSuiteScope,
+					preferredSubtreeScope: receiptPreferredSubtreeScope,
+					argv: receiptCanonicalArgv,
+					status: receiptStatus,
+					exitCode: completion.exitCode ?? 0,
+					teeContext,
+					baseline: receiptBaseline,
+					startedAtIso,
+					concludedAtIso: new Date().toISOString(),
+					env: process.env,
+				});
+			}
+		}
 		process.exitCode = completion.exitCode ?? (completion.signal ? (SIGNAL_EXIT_CODES[completion.signal] ?? 1) : 1);
 	} finally {
+		teeContext?.cleanup();
 		plan.releaseExtraResources();
 		slot.release();
 	}
