@@ -510,6 +510,7 @@ export const AgentConversationChatPanel = React.forwardRef<
 						isSending={isSending}
 						warningMessage={summary?.warningMessage ?? null}
 						workspaceId={workspaceId}
+						targetAgentId={summary?.agentId ?? null}
 					/>
 				</div>
 			)}

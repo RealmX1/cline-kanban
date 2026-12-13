@@ -1589,6 +1589,7 @@ export function CardDetailView({
 				headerNavigationContent={headerNavigationContent}
 				headerEndActions={headerEndActions}
 				isTaskAgentExecutionDisabled={isTaskExecutionWriteDisabled}
+				targetAgentId={effectiveTaskConversationSessionAgentId}
 				entryKind={detailUtilityTab === "commands" ? "reusable_command" : "draft_prompt"}
 				taskId={selectedTaskConversationSessionId}
 				projectId={promptLibraryProjectId}

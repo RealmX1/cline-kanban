@@ -125,6 +125,8 @@ export interface AgentAdapterLaunchInput {
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
 	cwd: string;
 	prompt: string;
+	/** 附带图片前用户输入的原始正文，用于识别用户在图片附件块之前已前置的 `/<skill>` 令牌。 */
+	rawUserPromptBeforeImagePreparation?: string;
 	images?: RuntimeTaskImage[];
 	startInPlanMode?: boolean;
 	// 「续跑既有对话、不重投 prompt」；缺省 = 全新开局。adapter 只看字段是否存在（续跑机制），
@@ -1112,6 +1114,62 @@ function resolveAgentAppendSystemPrompt(input: AgentAdapterLaunchInput): string 
 	return input.systemPromptPlan?.guidance ?? null;
 }
 
+const ANTIGRAVITY_KNOWN_SINGLE_SEGMENT_SLASH_COMMANDS = new Set([
+	"boost",
+	"browser",
+	"compact",
+	"goal",
+	"learn",
+	"plan",
+	"schedule",
+	"swarm",
+	"teamwork",
+]);
+
+function extractLeadingAntigravitySlashCommandPrefix(prompt: string): string | null {
+	const trimmed = prompt.trimStart();
+	const tokens: string[] = [];
+	let cursor = 0;
+	while (cursor < trimmed.length) {
+		while (cursor < trimmed.length && /\s/.test(trimmed[cursor] ?? "")) {
+			cursor += 1;
+		}
+		if (cursor >= trimmed.length) {
+			break;
+		}
+		const match = /^\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?=\s|$)/.exec(trimmed.slice(cursor));
+		if (!match) {
+			break;
+		}
+		const commandName = match[1] ?? "";
+		if (!commandName.includes("-") && !ANTIGRAVITY_KNOWN_SINGLE_SEGMENT_SLASH_COMMANDS.has(commandName)) {
+			break;
+		}
+		tokens.push(match[0]);
+		cursor += match[0].length;
+	}
+	return tokens.length > 0 ? tokens.join(" ") : null;
+}
+
+function buildAntigravityStartupPromptWithLeadingSlashPreserved(input: AgentAdapterLaunchInput): {
+	prompt: string;
+	startsWithLeadingSlashCommand: boolean;
+} {
+	const basePrompt = prependTaskSessionGuidanceToPrompt(input).trim();
+	const rawUserPrompt = input.rawUserPromptBeforeImagePreparation ?? input.prompt;
+	const leadingSlashPrefix = extractLeadingAntigravitySlashCommandPrefix(rawUserPrompt);
+	if (!leadingSlashPrefix) {
+		return { prompt: basePrompt, startsWithLeadingSlashCommand: false };
+	}
+	// 当 Kanban 在用户首条提示词前拼入了工作区指导（`# Kanban Task Workspace`）或图片附件清单
+	// （`Attached reference images:`），Antigravity CLI 只在整条消息偏移 0 展开 `/skill` / `/command`；
+	// 须将句首连续 `/slash` 令牌提升到整条启动消息最前端，同时在正文区完整保留原提示词与附件信息。
+	const baseAlreadyStartsWithLeadingSlash =
+		extractLeadingAntigravitySlashCommandPrefix(basePrompt) === leadingSlashPrefix;
+	const prompt = baseAlreadyStartsWithLeadingSlash ? basePrompt : `${leadingSlashPrefix}\n${basePrompt}`;
+	return { prompt, startsWithLeadingSlashCommand: true };
+}
+
 function prependTaskSessionGuidanceToPrompt(input: AgentAdapterLaunchInput): string {
 	const guidance = input.systemPromptPlan?.guidance;
 	if (
@@ -2014,7 +2072,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 				resumesPriorAgentConversation: true,
 			};
 		}
-		const prompt = prependTaskSessionGuidanceToPrompt(input).trim();
+		const { prompt, startsWithLeadingSlashCommand } = buildAntigravityStartupPromptWithLeadingSlashPreserved(input);
 		if (effectiveForkSourceNativeSessionId) {
 			const forked = await forkAntigravityNativeConversationSession({
 				binary: input.binary,
@@ -2093,10 +2151,11 @@ const antigravityAdapter: AgentSessionAdapter = {
 			};
 		}
 		// Keep argv under OS command-line limits, including quoting overhead on Windows.
-		// Additionally, `agy --mode=plan --prompt-interactive=<PROMPT>` bypasses the interactive TUI
-		// slash-command parser and never expands `/plan` (`<PLAN>` protocol injection) on turn 0,
-		// even when the prompt itself starts with `/plan `. Deliver plan-mode startup prompts via
-		// deferred TUI bracketed paste so `agy` expands `/plan` natively.
+		// Additionally, `agy --prompt-interactive=<PROMPT>` bypasses the interactive TUI
+		// slash-command parser and never expands leading `/plan` or `/<skill>` on turn 0,
+		// even when the prompt itself starts with `/plan ` or `/<skill>`. Deliver plan-mode
+		// and leading-slash startup prompts via deferred TUI bracketed paste so `agy`
+		// expands them natively.
 		const effectiveAgentMode =
 			mergedArguments.explicitModeValue !== null
 				? mergedArguments.explicitModeValue.trim().toLowerCase()
@@ -2106,7 +2165,10 @@ const antigravityAdapter: AgentSessionAdapter = {
 						? settings.agentMode.trim().toLowerCase()
 						: "";
 		const isEffectivePlanMode = effectiveAgentMode === "plan";
-		if (prompt && (isEffectivePlanMode || Buffer.byteLength(prompt, "utf8") > 12 * 1024)) {
+		if (
+			prompt &&
+			(isEffectivePlanMode || startsWithLeadingSlashCommand || Buffer.byteLength(prompt, "utf8") > 12 * 1024)
+		) {
 			return {
 				args: baseArgs,
 				env: antigravityLaunchEnv,
@@ -3216,20 +3278,34 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 	const preparedAgentLaunch = await ADAPTERS[input.agentId].prepare({
 		...context,
 		prompt: preparedPrompt,
+		rawUserPromptBeforeImagePreparation: input.prompt,
 		systemPromptPlan,
 	});
 	const guidance = systemPromptPlan.guidance;
 	const startupPrefix = guidance ? `${guidance}\n\n# Task\n` : "";
+	const matchesStartupPrefix = (text: string): boolean => {
+		if (!startupPrefix) return false;
+		if (text.startsWith(startupPrefix)) return true;
+		// Antigravity 会把用户句首 `/skill` 提升到工作区指导之前（`<leadingSlash>\n<guidance>\n\n# Task\n...`），
+		// 指导正文仍完整附带在启动用户消息内，必须同样识别为已附带 / awaiting_user_prompt。
+		const leadingSlash = extractLeadingAntigravitySlashCommandPrefix(text);
+		return Boolean(leadingSlash && text.startsWith(`${leadingSlash}\n${startupPrefix}`));
+	};
 	if (
 		guidance &&
 		preparedAgentLaunch.args.some(
-			(text) => text.startsWith(startupPrefix) || text.startsWith(`--prompt-interactive=${startupPrefix}`),
+			(text) =>
+				matchesStartupPrefix(text) ||
+				(text.startsWith("--prompt-interactive=") &&
+					matchesStartupPrefix(text.slice("--prompt-interactive=".length))),
 		)
 	) {
 		recordSystemPromptAppend(systemPromptPlan, "启动用户消息", guidance);
 	}
 	const awaitsDeferredPrompt = Boolean(
-		guidance && preparedAgentLaunch.deferredStartupPromptText?.startsWith(startupPrefix),
+		guidance &&
+			preparedAgentLaunch.deferredStartupPromptText &&
+			matchesStartupPrefix(preparedAgentLaunch.deferredStartupPromptText),
 	);
 	if (awaitsDeferredPrompt && systemPromptPlan.snapshot) {
 		systemPromptPlan.snapshot.append = { status: "awaiting_user_prompt", source: "启动用户消息", text: guidance };
