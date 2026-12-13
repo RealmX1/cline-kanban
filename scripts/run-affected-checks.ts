@@ -26,6 +26,7 @@ export interface MainlineTestTrainPolicy {
 	fullSuiteBaselineMinutes?: number;
 	supportedTrainPlatforms?: string[];
 	highBlastRadiusPathGlobs: string[];
+	contractFastGatePathGlobs?: string[];
 	platformSpecificPathGlobs?: string[];
 }
 
@@ -407,6 +408,7 @@ export function selectBudgetedPrecommitSafeTestFiles(options: {
 	explicitPrecommitTestFiles: readonly string[];
 	highBlastRadiusMatches: readonly string[];
 	highBlastRadiusPathGlobs?: readonly string[];
+	contractFastGatePathGlobs?: readonly string[];
 	reverseDependenciesByTarget: ReadonlyMap<string, readonly string[]>;
 	existingPrecommitTestFiles?: ReadonlySet<string>;
 	globalRerunTriggerFiles?: readonly string[];
@@ -487,8 +489,11 @@ export function selectBudgetedPrecommitSafeTestFiles(options: {
 	// 扇出超过 Tier 1 预算：按「直接改动测试 → 非高扇出聚焦依赖 → 高扇出文件直接单测 → 其余传递依赖」分层选满预算。
 	const hubSet = new Set(options.highBlastRadiusMatches.map(normalizeRepoRelativePath));
 	const highBlastRadiusGlobs = options.highBlastRadiusPathGlobs ?? [];
+	const contractFastGateGlobs = options.contractFastGatePathGlobs ?? [];
 	const isHighBlastRadiusHub = (file: string): boolean =>
-		hubSet.has(file) || highBlastRadiusGlobs.some((glob) => globMatchesRelativePath(glob, file));
+		hubSet.has(file) ||
+		highBlastRadiusGlobs.some((glob) => globMatchesRelativePath(glob, file)) ||
+		contractFastGateGlobs.some((glob) => globMatchesRelativePath(glob, file));
 
 	const changedAffinityTokens = new Set<string>();
 	for (const seed of allSeeds) {
@@ -527,7 +532,7 @@ export function selectBudgetedPrecommitSafeTestFiles(options: {
 		return left.file.localeCompare(right.file);
 	};
 
-	// Priority 1：从非高扇出改动文件出发的聚焦 BFS，遇到中心枢纽节点（含未改动但命中 highBlastRadiusPathGlobs，或直接被导入数 >= 预算）停止向外扩散。
+	// Priority 1：从非高扇出改动文件出发的聚焦 BFS，遇到中心枢纽节点（含未改动但命中 highBlastRadiusPathGlobs / contractFastGatePathGlobs，或直接被导入数 >= 预算）停止向外扩散。
 	const focusedDistanceByFile = new Map<string, number>();
 	const focusedQueue: string[] = [];
 	for (const seed of rootInputs) {
@@ -1570,6 +1575,7 @@ export function analyzeAffectedChecksPlan(options: {
 		: typecheckDependencyToDirectEntries;
 
 	const highBlastRadiusGlobs = options.policy?.highBlastRadiusPathGlobs ?? [];
+	const contractFastGateGlobs = options.policy?.contractFastGatePathGlobs ?? [];
 	const platformSpecificGlobs = options.policy?.platformSpecificPathGlobs ?? [];
 
 	const highBlastRadiusMatches = changedFiles.filter((file) =>
@@ -1683,6 +1689,7 @@ export function analyzeAffectedChecksPlan(options: {
 						explicitPrecommitTestFiles,
 						highBlastRadiusMatches,
 						highBlastRadiusPathGlobs: highBlastRadiusGlobs,
+						contractFastGatePathGlobs: contractFastGateGlobs,
 						reverseDependenciesByTarget: options.rootReverseDependenciesByTarget,
 						existingPrecommitTestFiles: options.existingPrecommitTestFiles,
 						maxSelectedFiles: effectiveMaxPrecommitFiles,

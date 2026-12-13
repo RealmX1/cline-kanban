@@ -20,7 +20,7 @@
   - `light-test`（默认容量 `3`，`KANBAN_TEST_LIGHT_SLOT_LIMIT`）：显式指定 ≤ 12 个非串行测试文件的定向运行及小范围并行集成测试。
   - `typecheck`（默认容量 `2`，`KANBAN_TEST_TYPECHECK_SLOT_LIMIT`）：根与 `web-ui` 的 `tsc --noEmit`。
 - **关键保护**：FIFO 票据排队、结构化高优先级插队（`heavy-test` 内 1–3 个显式串行测试文件自动标为 `priority=high`，配连续 3 次插队后强制放行队首 `normal` 的防饿死计数 `priority-state.json`）、分层退避轮询（`high` 队首维持 `500ms`，`normal`/非队首按 5s→`1000ms`、30s→`2000ms` 退避）、死 PID + 进程启动时间签名自动回收、排队超 2 秒向 `stderr` 打印持有者状态、隔离测试子进程自动注入 `KANBAN_TEST_RESOURCE_GATE=off` 并清理 `KANBAN_TEST_RESOURCE_PRIORITY` 防自锁与泄漏、支持 `KANBAN_TEST_LOW_PRIORITY=1` 降低后台测试优先级。
-- **全量根测试三阶段间歇放槽**：无参全量入口（`npm test`、`test:full`、`check`、`check:full`）在 `extraArgs.length === 0` 时按 `precommit-safe` → `runtime-integration-parallel` → `runtime-integration-serial` 三段顺序执行并在段间释放 `heavy-test` 槽位，既保留每段独占 worker（4/3）且零干扰 `medium-test`，又允许等待中的高优短串行或 `local-deploy` 前台协议冒烟在段间迅速插入；带 `--outputFile` / `--shard` / `--project` 等参数（如 `train:run`）保持单次调用不覆盖报告。
+- **全量根测试三阶段间歇放槽**：无参全量入口（`npm test`、`test:full`、`check`、`check:full`）在 `extraArgs.length === 0` 时按 `precommit-safe` → `runtime-integration-parallel` → `runtime-integration-serial` 三段顺序执行并在段间释放 `heavy-test` 槽位，既保留每段独占 worker（4/3）且零干扰 `medium-test`，又允许等待中的高优短串行或 `local-deploy` 前台协议冒烟在段间迅速插入；主线测试列车（`train:run`）的 `root-tests` 阶段同样按 `STAGED_FULL_ROOT_TEST_PROJECTS` 显式分三段调用 `npm run test:full -- --project <proj> --reporter=default --reporter=json --outputFile=<tmp>/<proj>.json`（每段独立报告、段间释放 `heavy-test` 并校验树 OID 与环境未漂移，三段合并结果后仅全绿才签发整树共享收据）；其他带 `--outputFile` / `--shard` / `--project` 的调用保持单次执行不覆盖报告。
 - **隔离增量 `tsc` 缓存**：`scripts/run-resource-gated-command.ts` 为 `typecheck` / `web:typecheck` 自动附加 `--incremental --tsBuildInfoFile ~/.cline/kanban-test-ephemeral/tsc-cache/<worktreeSha1>/<project>.tsbuildinfo`（位于工作树外，不触发 mutation canary）。
 
 ### 2.2 `runtime-integration` 并行/串行拆档与向下兼容
@@ -91,7 +91,7 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
 
 1. **策略精准分层（`test/mainline-test-train-policy.json`）**：
    - 将日常高频的 `src/core/api-contract.ts`、`src/core/*-contract.ts`、`src/trpc/app-router.ts` 从强制全量的 `highBlastRadiusPathGlobs` 迁至 `contractFastGatePathGlobs`，配套 `contractFastGateRequiredTests`（入站过程守卫 + CLI 写动词守卫，<15s），使交回前强制全量命中率由 ~55% 降至 ~17.5%。
-   - **与 `4c4bd` 合流后的 1 行跟进备忘**：`scripts/run-affected-checks.ts` 在 `4c4bd` 合并前暂保持零冲突不动；合流后需在 `isHighBlastRadiusHub` 中同步读取 `contractFastGatePathGlobs`，为直接导入数 `<60` 的 `src/core/*-contract.ts` 恢复 Priority 1 BFS 枢纽屏障。
+   - **契约枢纽 BFS 屏障同步（已闭环）**：`scripts/run-affected-checks.ts` 的 `isHighBlastRadiusHub` 已同步读取策略的 `contractFastGatePathGlobs`（且不污染强制全量的 `highBlastRadiusMatches`），为直接导入数 `<60` 的 `src/core/*-contract.ts` 等契约文件恢复 Priority 1 BFS 枢纽屏障。
 2. **确定性验证规划器（`npm run sync:plan-validation` / `npm run sync:tier1-contract-gate`）**：
    - 实现位于 `src/mainline-test-train/base-branch-sync-validation-planner.ts`、`scripts/plan-base-branch-sync-validation.ts` 与 `scripts/run-sync-tier1-with-contract-guards.ts`。
    - 须在 `base-branch-sync` **完成吸收与 WIP 边界验证之后（锁外）**调用，输出带 `candidateBinding`（`baseRef`、`fixedBaseCommitSha`、`candidateHeadSha`、`candidateTreeOid`、`policySha256`、`worktreeDirty`）的 `validation-plan.json`；命中 `contract_fast_gate` 且有未覆盖契约护栏单测时通过 `sync:tier1-contract-gate` 原子串联 `check:task --base <fixedBaseCommitSha>` 与护栏单测，防止通用授权模板跳过护栏。
