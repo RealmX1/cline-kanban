@@ -10,7 +10,10 @@ import {
 } from "../../test/utilities/host-test-resource-concurrency-gate";
 import type { RuntimeTaskPeerInstanceOwnershipTransfer } from "../core/peer-task-claim-contract";
 import { resolveTaskPeerInstanceOwnershipTransferExecutionBlock } from "../core/task-peer-instance-ownership-transfer-execution-gate";
-import { resolveGitCommonDirectory } from "../validation-cache/shared-validation-receipt-store";
+import {
+	resolveGitCommonDirectory,
+	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
+} from "../validation-cache/shared-validation-receipt-store";
 import { createCleanGitEnv, runGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
 import {
 	type MainlineTrainRunRecord,
@@ -333,6 +336,7 @@ async function runProcessCollectingOutput(
 const TRAIN_CHILD_ENV: NodeJS.ProcessEnv = {
 	[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1",
 	[HOST_TEST_LOW_PRIORITY_ENV_VAR]: "1",
+	[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
 };
 
 async function defaultIsolatedTestRunner(input: { worktreePath: string; testFile: string }): Promise<ProbeOutcome> {

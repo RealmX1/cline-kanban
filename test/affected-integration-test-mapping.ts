@@ -117,8 +117,21 @@ export const DOMAIN_INTEGRATION_TEST_RULES: readonly DomainIntegrationTestRule[]
 		],
 	},
 	{
-		sourcePrefixes: ["src/task-conversation-sessions/"],
+		sourcePrefixes: [
+			"src/task-conversation-sessions/",
+			"src/server/task-main-session-handover-",
+			"src/server/codex-main-session-handover-native-fork.ts",
+			"test/integration/helpers/task-main-session-handover-coordinator-test-harness.ts",
+		],
 		integrationTestGlobs: ["test/integration/task-main-session-handover-*.integration.test.ts"],
+	},
+	{
+		sourcePrefixes: [
+			"scripts/agent-command-and-inline-script-usage-analysis/",
+			"test/fixtures/agent-command-usage-analysis/",
+			"test/runtime/diagnostics/agent-command-usage-analysis-test-helper.ts",
+		],
+		integrationTestGlobs: ["test/runtime/diagnostics/agent-command-usage-analysis-*.integration.test.ts"],
 	},
 	{
 		sourcePrefixes: ["src/task-indexing-support/"],
@@ -212,6 +225,7 @@ export function selectAffectedIntegrationTests(options: {
 	changedFiles: readonly string[];
 	allIntegrationTestFiles: readonly string[];
 	maxSelectedFiles?: number;
+	deferredSkippedFiles?: ReadonlySet<string>;
 }): {
 	selectedFiles: string[];
 	truncatedOverflowFiles: string[];
@@ -244,20 +258,34 @@ export function selectAffectedIntegrationTests(options: {
 	const directUniqueSorted = [...new Set(directlyModifiedIntegrationFiles)].sort();
 	const directSet = new Set(directUniqueSorted);
 
-	// 映射命中的候选文件优先排并行轻量集成测试，再排串行重型集成测试。
-	const mappedSorted = [...mappedIntegrationCandidates]
-		.filter((file) => !directSet.has(file))
-		.sort((left, right) => {
-			const leftSerial = SERIAL_INTEGRATION_FILE_SET.has(left) ? 1 : 0;
-			const rightSerial = SERIAL_INTEGRATION_FILE_SET.has(right) ? 1 : 0;
-			if (leftSerial !== rightSerial) return leftSerial - rightSerial;
-			return left.localeCompare(right);
-		});
+	// 直接变更与领域映射候选均区分“可执行”与“静态已确证必跳（deferredSkipped）”：
+	// 必跳文件绝不占用可执行上限名额（防止 20 个直接修改的必跳文件把可执行映射测试全部挤入溢出列表）。
+	const deferredSkipped = options.deferredSkippedFiles;
+	const directRunnable = directUniqueSorted.filter((file) => !deferredSkipped?.has(file));
+	const directDeferredSkipped = directUniqueSorted.filter((file) => deferredSkipped?.has(file));
 
-	const orderedAll = [...directUniqueSorted, ...mappedSorted];
-	const effectiveCap = Math.max(maxSelectedFiles, directUniqueSorted.length);
+	const mappedNonDirect = [...mappedIntegrationCandidates].filter((file) => !directSet.has(file));
+	const sortByParallelThenName = (left: string, right: string): number => {
+		const leftSerial = SERIAL_INTEGRATION_FILE_SET.has(left) ? 1 : 0;
+		const rightSerial = SERIAL_INTEGRATION_FILE_SET.has(right) ? 1 : 0;
+		if (leftSerial !== rightSerial) return leftSerial - rightSerial;
+		return left.localeCompare(right);
+	};
+	const mappedRunnable = mappedNonDirect.filter((file) => !deferredSkipped?.has(file)).sort(sortByParallelThenName);
+	const mappedDeferredSkipped = mappedNonDirect
+		.filter((file) => deferredSkipped?.has(file))
+		.sort(sortByParallelThenName);
+
+	const runnableOrdered = [...directRunnable, ...mappedRunnable];
+	const effectiveRunnableCap = Math.max(maxSelectedFiles, directRunnable.length);
+	const selectedRunnable = runnableOrdered.slice(0, effectiveRunnableCap);
+	const overflowRunnable = runnableOrdered.slice(effectiveRunnableCap);
+	const remainingDeferredBudget = Math.max(0, effectiveRunnableCap - selectedRunnable.length);
+	const selectedMappedDeferred = mappedDeferredSkipped.slice(0, remainingDeferredBudget);
+	const overflowMappedDeferred = mappedDeferredSkipped.slice(remainingDeferredBudget);
+
 	return {
-		selectedFiles: orderedAll.slice(0, effectiveCap),
-		truncatedOverflowFiles: orderedAll.slice(effectiveCap),
+		selectedFiles: [...selectedRunnable, ...directDeferredSkipped, ...selectedMappedDeferred],
+		truncatedOverflowFiles: [...overflowRunnable, ...overflowMappedDeferred],
 	};
 }

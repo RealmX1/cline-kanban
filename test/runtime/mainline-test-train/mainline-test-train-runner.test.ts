@@ -654,5 +654,83 @@ describe("mainline-test-train-runner & local-redeployment receipt reuse", () => 
 		});
 		expect(fbRun.outcome).toBe("passed");
 		if (fbRun.outcome === "passed") expect(fbRun.runRecord.receiptPaths["web:test"]).toBeTruthy();
+
+		// 7. Astra 6.3 回归：启用 opt-in 环境变量时主线列车不复用普通 root-tests 收据；full-tree 更新失败阻断 web-ui-subtree 旧通过
+		const optInFixture = createTrainRepoFixture();
+		await recordSharedValidationReceipt({
+			storeRootDirectory: optInFixture.receiptRoot,
+			repositoryPath: optInFixture.root,
+			commitRef: optInFixture.commit1,
+			subtreeScope: "full-tree",
+			suiteScope: "root-tests",
+			argv: ["npm", "run", "test"],
+			status: "passed",
+			exitCode: 0,
+			stdoutContent: "ok\n",
+			stderrContent: "",
+			startedAtIso: "2026-12-12T01:00:00.000Z",
+			concludedAtIso: "2026-12-12T01:00:05.000Z",
+			producerKind: "manual-check",
+		});
+		let optInRootExecuted = 0;
+		const optInRun = await runMainlineTestTrain({
+			repositoryPath: optInFixture.root,
+			baseRef: "main",
+			stages: ["root-tests"],
+			stateRootDirectory: optInFixture.stateRoot,
+			receiptStoreRootDirectory: optInFixture.receiptRoot,
+			env: { ...process.env, KANBAN_CODEX_NATIVE_SESSION_TEST_BINARY: "/usr/local/bin/codex" },
+			stageExecutor: async () => {
+				optInRootExecuted += 1;
+				return { exitCode: 0, stdout: "ran-opt-in\n", stderr: "", durationMs: 5 };
+			},
+		});
+		expect(optInRun.outcome).toBe("passed");
+		expect(optInRootExecuted).toBe(1);
+
+		await recordSharedValidationReceipt({
+			storeRootDirectory: optInFixture.receiptRoot,
+			repositoryPath: optInFixture.root,
+			commitRef: optInFixture.commit1,
+			subtreeScope: "web-ui-subtree",
+			suiteScope: "web:test",
+			argv: ["npm", "run", "web:test:full"],
+			status: "passed",
+			exitCode: 0,
+			stdoutContent: "ok\n",
+			stderrContent: "",
+			startedAtIso: "2026-12-12T02:00:00.000Z",
+			concludedAtIso: "2026-12-12T02:00:05.000Z",
+			producerKind: "manual-check",
+		});
+		await recordSharedValidationReceipt({
+			storeRootDirectory: optInFixture.receiptRoot,
+			repositoryPath: optInFixture.root,
+			commitRef: optInFixture.commit1,
+			subtreeScope: "full-tree",
+			suiteScope: "web:test",
+			argv: ["npm", "run", "web:test:full"],
+			status: "failed",
+			exitCode: 1,
+			stdoutContent: "",
+			stderrContent: "failed\n",
+			startedAtIso: "2026-12-12T02:05:00.000Z",
+			concludedAtIso: "2026-12-12T02:05:05.000Z",
+			producerKind: "manual-check",
+		});
+		let webExecutedAfterFullFail = 0;
+		const webCrossScopeRun = await runMainlineTestTrain({
+			repositoryPath: optInFixture.root,
+			baseRef: "main",
+			stages: ["web:test"],
+			stateRootDirectory: optInFixture.stateRoot,
+			receiptStoreRootDirectory: optInFixture.receiptRoot,
+			stageExecutor: async () => {
+				webExecutedAfterFullFail += 1;
+				return { exitCode: 0, stdout: "ran-web\n", stderr: "", durationMs: 5 };
+			},
+		});
+		expect(webCrossScopeRun.outcome).toBe("passed");
+		expect(webExecutedAfterFullFail).toBe(1);
 	});
 });

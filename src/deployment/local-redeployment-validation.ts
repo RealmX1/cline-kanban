@@ -92,7 +92,7 @@ function createLocalRedeploymentValidationPlans(
 ) {
 	const npm = [frozen.request.deploymentNodeBinaryPath, frozen.npmCliEntrypointPath, "run"];
 	const fullRuntimeTests = runtimeTestsCommand(frozen);
-	const sourceCommands = [
+	const sourceCommands: Array<{ name: string; argv: string[]; timeoutMs?: number }> = [
 		{ name: "runtime-typecheck", argv: [...npm, "typecheck"] },
 		{ name: "web-typecheck", argv: [...npm, "web:typecheck"] },
 	];
@@ -105,6 +105,7 @@ function createLocalRedeploymentValidationPlans(
 			sourceCommands.push({
 				name: "release-protocol-integration-tests",
 				argv: [...npm, "test:guarded", "--", "--project", "runtime-integration", ...releaseProtocolTests],
+				timeoutMs: 1_800_000,
 			});
 	} else {
 		sourceCommands.push(fullRuntimeTests);

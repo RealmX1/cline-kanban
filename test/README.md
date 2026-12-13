@@ -114,7 +114,7 @@ host 的 SIGTERM 与 5 秒 SIGKILL 进程组升级。每轮回收最多 30 秒�
 `test:guarded` 启动和结束时自动补证尚未完成的持久记录，fixture 关停写入也会恢复 owner 补证，重复执行幂等。
 记录缺省放在调用者 HOME 的 `.cline/kanban-test-ephemeral/isolated-test-pty-lifetime-records`（位于生产运行目录 `.cline/kanban` 之外，避免污染部署状态备份）；canary 在隔离 HOME 前绑定
 这个持久根，也可用 `CLINE_KANBAN_TEST_PTY_LIFETIME_RECORDS_DIRECTORY` 指定持久证据目录。
-正常回收保留 host 退出记录及只追加的尝试日志（后续补证不抹去失败），无 host 的寿命目录自动删除。此规则仅由测试环境的 `NODE_OPTIONS` 启用，
+正常回收保留 host 退出记录及只追加的尝试日志（后续补证不抹去失败），已完成的历史寿命目录由启动/收尾恢复无损归档至 `archived-completed/` 移出热扫描集，同时清理已空的 `fixture-root-index/<sha256>/` 目录；无 host 的寿命目录自动删除。此规则仅由测试环境的 `NODE_OPTIONS` 启用，
 生产 PTY 跨 runtime 重启的行为不变。测试侧 owner 重接、回收控制器中断和故障矩阵见
 `isolated-test-owned-pty-host-lifetime.integration.test.ts`。
 

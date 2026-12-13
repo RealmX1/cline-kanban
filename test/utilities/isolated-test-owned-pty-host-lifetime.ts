@@ -9,7 +9,9 @@ import {
 	readdirSync,
 	readFileSync,
 	renameSync,
+	rmdirSync,
 	rmSync,
+	statSync,
 	unlinkSync,
 	watch,
 	writeFileSync,
@@ -99,6 +101,40 @@ export function readTestOwnedProcessGeneration(pid: number): TestOwnedProcessGen
 	return /^[ZX]/.test(match[1]) ? null : { pid, startedAt: match[2] };
 }
 
+function readBatchTestOwnedProcessGenerations(
+	pids: readonly number[],
+): Map<number, TestOwnedProcessGeneration | null> | null {
+	const uniquePids = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+	const resultMap = new Map<number, TestOwnedProcessGeneration | null>();
+	if (uniquePids.length === 0) return resultMap;
+	// 使用 POSIX `ps -e` 一次快照全部活进程，避免 macOS BSD `ps -p` 在含超大 PID 或超长列表时整批失败。
+	const result = spawnSync("ps", ["-e", "-o", "pid=", "-o", "stat=", "-o", "lstart="], {
+		env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C" },
+		encoding: "utf8",
+		timeout: 3_000,
+		maxBuffer: 16 * 1024 * 1024,
+	});
+	if (result.error || result.status !== 0 || !result.stdout.trim()) {
+		return null;
+	}
+	const observedAll = new Map<number, TestOwnedProcessGeneration | null>();
+	for (const rawLine of result.stdout.split(/\r?\n/u)) {
+		const match = /^\s*(\d+)\s+(\S+)\s+(.+?)\s*$/u.exec(rawLine);
+		if (!match?.[1] || !match[2] || !match[3]) continue;
+		const pid = Number.parseInt(match[1], 10);
+		if (!Number.isInteger(pid) || pid <= 0) continue;
+		observedAll.set(pid, /^[ZX]/u.test(match[2]) ? null : { pid, startedAt: match[3] });
+	}
+	// fail-closed 完整性校验：健康快照必包含当前进程自身，防止被截断或受限的 ps 输出误判活进程为已退出。
+	if (!observedAll.has(process.pid)) {
+		return null;
+	}
+	for (const pid of uniquePids) {
+		resultMap.set(pid, observedAll.get(pid) ?? null);
+	}
+	return resultMap;
+}
+
 function processGenerationStillExists(expected: TestOwnedProcessGeneration): boolean {
 	return readTestOwnedProcessGeneration(expected.pid)?.startedAt === expected.startedAt;
 }
@@ -136,9 +172,27 @@ function reaperEnvironment(): NodeJS.ProcessEnv {
 	return { PATH: `${dirname(process.execPath)}:/usr/bin:/bin:/usr/sbin:/sbin` };
 }
 
-// 历史 completed 记录会长期留在寿命根目录。清理某个 fixture 时只打开它自己的索引，
-// 不能把每次普通 Git fixture 清理变成对全部历史 lease 的线性读取。
+// 历史 completed 记录会无损移入 archived-completed/ 归档子目录，保留全部退出记录与尝试日志，同时不阻塞热扫描。
 const FIXTURE_ROOT_LIFETIME_INDEX_DIRECTORY_NAME = "fixture-root-index";
+export const ARCHIVED_COMPLETED_PTY_LIFETIME_DIRECTORY_NAME = "archived-completed";
+const DEFAULT_COMPLETED_LIFETIME_ARCHIVE_GRACE_MS = 60_000;
+
+/**
+ * 解析 PTY 寿命租约文件的当前真实路径：若原路径已被后台无损归档至 `archived-completed/`，自动回退到归档路径。
+ */
+export function resolveTestPtyHostLeaseFilePath(leasePath: string): string {
+	if (existsSync(leasePath)) {
+		return leasePath;
+	}
+	const lifetimeDir = dirname(leasePath);
+	const lifetimeDirName = basename(lifetimeDir);
+	const recordsDirectory = dirname(lifetimeDir);
+	const archivedCandidate = join(
+		resolveArchivedCompletedLifetimeDirectory(recordsDirectory, lifetimeDirName),
+		basename(leasePath),
+	);
+	return existsSync(archivedCandidate) ? archivedCandidate : leasePath;
+}
 
 function isFixtureLifetimeDirectoryName(name: string): boolean {
 	return /^fixture-lifetime-[A-Za-z0-9]+$/.test(name);
@@ -161,10 +215,21 @@ function rememberFixtureLifetimeIndex(
 		throw new Error(`测试 PTY 寿命目录名无法索引: ${lifetimeDirectoryName}`);
 	}
 	const indexDirectory = fixtureRootLifetimeIndexDirectory(recordsDirectory, fixtureRootDirectoryPath);
-	mkdirSync(indexDirectory, { recursive: true, mode: 0o700 });
 	const markerPath = join(indexDirectory, lifetimeDirectoryName);
-	if (existsSync(markerPath)) return;
-	writeFileSync(markerPath, "", { flag: "wx", mode: 0o600 });
+	// 并发清扫进程可能在 mkdirSync 与 writeFileSync 之间 rmdir 空目录；对 ENOENT 做有界重试并对 EEXIST 幂等返回。
+	for (let attempt = 0; attempt < 5; attempt++) {
+		mkdirSync(indexDirectory, { recursive: true, mode: 0o700 });
+		if (existsSync(markerPath)) return;
+		try {
+			writeFileSync(markerPath, "", { flag: "wx", mode: 0o600 });
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST") return;
+			if (code === "ENOENT" && attempt < 4) continue;
+			throw error;
+		}
+	}
 }
 
 function forgetFixtureLifetimeIndex(
@@ -172,12 +237,71 @@ function forgetFixtureLifetimeIndex(
 	fixtureRootDirectoryPath: string,
 	lifetimeDirectoryName: string,
 ): void {
-	const markerPath = join(
-		fixtureRootLifetimeIndexDirectory(recordsDirectory, fixtureRootDirectoryPath),
-		lifetimeDirectoryName,
-	);
-	if (!existsSync(markerPath)) return;
-	unlinkSync(markerPath);
+	const indexDirectory = fixtureRootLifetimeIndexDirectory(recordsDirectory, fixtureRootDirectoryPath);
+	const markerPath = join(indexDirectory, lifetimeDirectoryName);
+	if (existsSync(markerPath)) {
+		try {
+			unlinkSync(markerPath);
+		} catch {
+			// 忽略并发清理。
+		}
+	}
+	try {
+		rmdirSync(indexDirectory);
+	} catch {
+		// 目录非空或已被清理。
+	}
+}
+
+function resolveArchivedCompletedLifetimeDirectory(recordsDirectory: string, lifetimeDirectoryName: string): string {
+	return join(recordsDirectory, ARCHIVED_COMPLETED_PTY_LIFETIME_DIRECTORY_NAME, lifetimeDirectoryName);
+}
+
+function archiveCompletedLifetimeDirectoryLosslessly(
+	recordsDirectory: string,
+	lifetimeDirectoryName: string,
+	fixtureRootDirectoryPath?: string,
+): boolean {
+	const sourceDirectory = join(recordsDirectory, lifetimeDirectoryName);
+	if (!existsSync(sourceDirectory)) return false;
+	const archiveRoot = join(recordsDirectory, ARCHIVED_COMPLETED_PTY_LIFETIME_DIRECTORY_NAME);
+	mkdirSync(archiveRoot, { recursive: true, mode: 0o700 });
+	const destinationDirectory = resolveArchivedCompletedLifetimeDirectory(recordsDirectory, lifetimeDirectoryName);
+	try {
+		if (!existsSync(destinationDirectory)) {
+			renameSync(sourceDirectory, destinationDirectory);
+		} else {
+			renameSync(sourceDirectory, `${destinationDirectory}-${randomUUID().slice(0, 8)}`);
+		}
+	} catch {
+		return false;
+	}
+	if (fixtureRootDirectoryPath) {
+		forgetFixtureLifetimeIndex(recordsDirectory, fixtureRootDirectoryPath, lifetimeDirectoryName);
+	}
+	return true;
+}
+
+function pruneEmptyFixtureRootIndexDirectories(
+	recordsDirectory: string,
+	options: { minArchiveAgeMs: number; nowMs: number },
+): void {
+	const indexRoot = join(recordsDirectory, FIXTURE_ROOT_LIFETIME_INDEX_DIRECTORY_NAME);
+	if (!existsSync(indexRoot)) return;
+	for (const entryName of readdirSync(indexRoot)) {
+		const entryPath = join(indexRoot, entryName);
+		try {
+			if (options.minArchiveAgeMs > 0) {
+				const stats = statSync(entryPath);
+				if (options.nowMs - stats.mtimeMs < options.minArchiveAgeMs) {
+					continue;
+				}
+			}
+			rmdirSync(entryPath);
+		} catch {
+			// 非空、刚创建或非目录，保留。
+		}
+	}
 }
 
 export function createIsolatedTestOwnedPtyHostLifetime(fixtureRootDirectoryPath: string): {
@@ -232,11 +356,11 @@ export function createIsolatedTestOwnedPtyHostLifetime(fixtureRootDirectoryPath:
 			if (readdirSync(lifetimeDirectory).some((name) => name.startsWith("host-") && name.endsWith(".json"))) {
 				try {
 					runOwnedHostReaperSynchronouslyOrThrow(leasePath);
-				} catch (error) {
+				} finally {
 					lease.synchronousCleanupInProgress = false;
 					writeJsonAtomically(leasePath, lease);
-					throw error;
 				}
+				forgetFixtureLifetimeIndex(recordsDirectory, fixtureRootDirectoryPath, basename(lifetimeDirectory));
 			} else {
 				rmSync(lifetimeDirectory, { recursive: true });
 				forgetFixtureLifetimeIndex(recordsDirectory, fixtureRootDirectoryPath, basename(lifetimeDirectory));
@@ -510,34 +634,46 @@ async function inspectAndRequestOwnedHostTermination(
 }
 
 export async function reclaimTestOwnedPtyHostLifetime(leasePath: string): Promise<boolean> {
-	const lease = leaseSchema.parse(JSON.parse(readFileSync(leasePath, "utf8")));
+	let effectiveLeasePath = leasePath;
+	if (!existsSync(effectiveLeasePath)) {
+		const lifetimeDirectoryName = basename(dirname(leasePath));
+		const recordsDirectory = dirname(dirname(leasePath));
+		const archivedLeasePath = join(
+			resolveArchivedCompletedLifetimeDirectory(recordsDirectory, lifetimeDirectoryName),
+			basename(leasePath),
+		);
+		if (existsSync(archivedLeasePath)) {
+			effectiveLeasePath = archivedLeasePath;
+		}
+	}
+	const lease = leaseSchema.parse(JSON.parse(readFileSync(effectiveLeasePath, "utf8")));
 	if (!lease.closed && processGenerationStillExists(lease.owner)) return true;
 	const attemptId = randomUUID();
-	appendReclamationAuditObservation(leasePath, {
+	appendReclamationAuditObservation(effectiveLeasePath, {
 		attemptId,
 		event: "recovery_attempt_started",
 		controllerPid: process.pid,
 		leaseNonce: lease.nonce,
 	});
 	try {
-		writeJsonAtomically(join(dirname(leasePath), "last-recovery-attempt.json"), {
+		writeJsonAtomically(join(dirname(effectiveLeasePath), "last-recovery-attempt.json"), {
 			controller: readTestOwnedProcessGeneration(process.pid),
 			startedAtEpochMs: Date.now(),
 			leaseNonce: lease.nonce,
 		});
 	} catch (error) {
-		appendReclamationAuditObservation(leasePath, {
+		appendReclamationAuditObservation(effectiveLeasePath, {
 			attemptId,
 			event: "controller_generation_unknown",
 			diagnostic: String(error),
 		});
 		throw error;
 	}
-	const hostRecordPaths = readdirSync(dirname(leasePath)).filter((name) => /^host-.*\.json$/.test(name));
+	const hostRecordPaths = readdirSync(dirname(effectiveLeasePath)).filter((name) => /^host-.*\.json$/.test(name));
 	let allCompleted = true;
 	const deadline = Date.now() + 30_000;
 	for (const name of hostRecordPaths) {
-		const recordPath = join(dirname(leasePath), name);
+		const recordPath = join(dirname(effectiveLeasePath), name);
 		const record = hostRecordSchema.parse(JSON.parse(readFileSync(recordPath, "utf8")));
 		if (record.leaseNonce !== lease.nonce) throw new Error(`测试 PTY 归属 nonce 不符: ${recordPath}`);
 		if (record.outcome === "completed") continue;
@@ -568,7 +704,7 @@ export async function reclaimTestOwnedPtyHostLifetime(leasePath: string): Promis
 			} catch (error) {
 				protocolFailureCount++;
 				if (record.diagnostic !== String(error))
-					appendReclamationAuditObservation(leasePath, {
+					appendReclamationAuditObservation(effectiveLeasePath, {
 						attemptId,
 						event: "resource_observation_unknown",
 						hostProcess: record.process,
@@ -585,7 +721,7 @@ export async function reclaimTestOwnedPtyHostLifetime(leasePath: string): Promis
 			allCompleted = false;
 		}
 		writeJsonAtomically(recordPath, record);
-		appendReclamationAuditObservation(leasePath, {
+		appendReclamationAuditObservation(effectiveLeasePath, {
 			attemptId,
 			event: "host_reclamation_finished",
 			hostProcess: record.process,
@@ -605,35 +741,82 @@ export async function reclaimTestOwnedPtyHostLifetime(leasePath: string): Promis
 	return allCompleted;
 }
 
-export async function recoverAbandonedTestPtyHostLifetimes(recordsDirectory: string): Promise<void> {
+export async function recoverAbandonedTestPtyHostLifetimes(
+	recordsDirectory: string,
+	options: { minArchiveAgeMs?: number } = {},
+): Promise<void> {
 	if (!existsSync(recordsDirectory)) return;
+	const minArchiveAgeMs = Math.max(0, options.minArchiveAgeMs ?? DEFAULT_COMPLETED_LIFETIME_ARCHIVE_GRACE_MS);
+	const nowMs = Date.now();
+	const pendingOpenOwnerArchiveCandidates: Array<{
+		name: string;
+		lease: TestPtyLifetimeLease;
+	}> = [];
+
 	for (const name of readdirSync(recordsDirectory)) {
 		if (!name.startsWith("fixture-lifetime-")) continue;
-		const leasePath = join(recordsDirectory, name, "fixture-owner-lease.json");
+		const lifetimeDirectory = join(recordsDirectory, name);
+		const leasePath = join(lifetimeDirectory, "fixture-owner-lease.json");
 		if (!existsSync(leasePath)) continue;
 		try {
-			const records = readdirSync(dirname(leasePath)).filter((entry) => /^host-.*\.json$/.test(entry));
+			const records = readdirSync(lifetimeDirectory).filter((entry) => /^host-.*\.json$/.test(entry));
 			if (records.length === 0) {
 				const lease = leaseSchema.parse(JSON.parse(readFileSync(leasePath, "utf8")));
 				if (!lease.closed && processGenerationStillExists(lease.owner)) continue;
 				if (await reclaimTestOwnedPtyHostLifetime(leasePath)) {
-					rmSync(dirname(leasePath), { recursive: true });
+					rmSync(lifetimeDirectory, { recursive: true });
 					forgetFixtureLifetimeIndex(recordsDirectory, lease.fixtureRootDirectoryPath, name);
 				}
 				continue;
 			}
-			if (
-				records.every(
-					(entry) =>
-						hostRecordSchema.parse(JSON.parse(readFileSync(join(dirname(leasePath), entry), "utf8"))).outcome ===
-						"completed",
-				)
-			)
+			const allRecordsCompleted = records.every(
+				(entry) =>
+					hostRecordSchema.parse(JSON.parse(readFileSync(join(lifetimeDirectory, entry), "utf8"))).outcome ===
+					"completed",
+			);
+			if (allRecordsCompleted) {
+				const lease = leaseSchema.parse(JSON.parse(readFileSync(leasePath, "utf8")));
+				let latestMtimeMs = statSync(leasePath).mtimeMs;
+				for (const entry of records) {
+					const entryMtimeMs = statSync(join(lifetimeDirectory, entry)).mtimeMs;
+					if (entryMtimeMs > latestMtimeMs) latestMtimeMs = entryMtimeMs;
+				}
+				if (minArchiveAgeMs > 0 && nowMs - latestMtimeMs < minArchiveAgeMs) {
+					continue;
+				}
+				if (lease.closed && !lease.synchronousCleanupInProgress) {
+					archiveCompletedLifetimeDirectoryLosslessly(recordsDirectory, name, lease.fixtureRootDirectoryPath);
+				} else {
+					// closed=false 或 synchronousCleanupInProgress=true（含正在执行 finally 复位及旧版遗留目录）均需经批量 ps 确认 owner 已退出再归档，避免与活跃进程竞态 ENOENT。
+					pendingOpenOwnerArchiveCandidates.push({ name, lease });
+				}
 				continue;
+			}
 			if (!(await reclaimTestOwnedPtyHostLifetime(leasePath)))
 				process.stderr.write(`测试 PTY 恢复仍有缺证: ${leasePath}\n`);
 		} catch (error) {
 			process.stderr.write(`测试 PTY 恢复保留 unknown: ${leasePath}: ${String(error)}\n`);
 		}
 	}
+
+	if (pendingOpenOwnerArchiveCandidates.length > 0) {
+		const observedOwners = readBatchTestOwnedProcessGenerations(
+			pendingOpenOwnerArchiveCandidates.map((candidate) => candidate.lease.owner.pid),
+		);
+		if (observedOwners !== null) {
+			for (const candidate of pendingOpenOwnerArchiveCandidates) {
+				const currentGeneration = observedOwners.get(candidate.lease.owner.pid) ?? null;
+				const ownerStillAlive = currentGeneration?.startedAt === candidate.lease.owner.startedAt;
+				if (!ownerStillAlive) {
+					archiveCompletedLifetimeDirectoryLosslessly(
+						recordsDirectory,
+						candidate.name,
+						candidate.lease.fixtureRootDirectoryPath,
+					);
+				}
+			}
+		}
+	}
+
+	pruneEmptyFixtureRootIndexDirectories(recordsDirectory, { minArchiveAgeMs, nowMs });
 }

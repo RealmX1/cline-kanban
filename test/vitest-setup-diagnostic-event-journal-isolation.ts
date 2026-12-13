@@ -2,49 +2,67 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll } from "vitest";
-import { DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR } from "../src/diagnostics/rotating-jsonl-diagnostic-event-journal";
-import { RUNTIME_PROCESS_LOG_ROOT_DIR_ENV_VAR } from "../src/diagnostics/runtime-process-stderr-mirror";
-import { INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT_ENVIRONMENT_VARIABLE_NAME } from "../src/inter-work-unit-relation-ledger/inter-work-unit-relation-ledger-database-worker-client";
-import { closeDefaultNotificationLifecycleArchive } from "../src/notifications/notification-lifecycle-archive";
-import { UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT_ENV_VAR } from "../src/state/unreadable-persisted-json-file-preservation";
-import {
-	closeDefaultTaskIncidentEventArchive,
-	TASK_INCIDENT_EVENT_ARCHIVE_ROOT_ENV_VAR,
-} from "../src/task-incident-event-archive/task-incident-event-archive";
+
+// 零 src/** 静态导入：本 setupFile 会对全仓 800+ 测试文件逐一执行，静态导入运行时模块（zod / api-contract /
+// archive client）会让每个文件白耗 ~460ms–3s 的 setup 开销。所有常量值与 src/** 导出值由单测
+// `test/runtime/vitest-setup-isolation-env-constants.test.ts` 强制恒等断言保护；两个默认 SQLite 档案库在
+// 同步实例化时主动向 globalThis[DEFAULT_ARCHIVE_CLOSERS_SYMBOL] 登记关闭回调，确保零静态导入且零异步竞态。
+export const VITEST_ISOLATION_ENV_VAR_NAMES = {
+	diagnosticEventJournalRootDir: "KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR",
+	notificationArchiveTestRoot: "KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT",
+	interWorkUnitRelationLedgerStorageRoot: "KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
+	taskIncidentEventArchiveRoot: "KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT",
+	runtimeProcessLogRootDir: "KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR",
+	unreadablePersistedStatePreservationRoot: "KANBAN_UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT",
+} as const;
+
+export const DEFAULT_ARCHIVE_CLOSERS_REGISTRY_SYMBOL = Symbol.for("cline-kanban.default-archive-closers");
 
 // 测试进程绝不能往用户真实的 ~/.cline 运行目录写诊断事件。诊断 journal 正是排障时要读的数据，
 // 混进测试产生的伪记录（cwd=/repo 之类的假仓库路径）会直接误导事后分析。
 // 固定路径而非 mkdtemp：journal 自带轮转与保留上限，复用同一目录不会无限增长，也不会在
 // /tmp 下堆出成百上千个空目录。
-process.env[DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR_ENV_VAR] = join(tmpdir(), "kanban-test-diagnostic-event-journals");
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.diagnosticEventJournalRootDir] = join(
+	tmpdir(),
+	"kanban-test-diagnostic-event-journals",
+);
 
 // 永久档案不轮转，每个测试文件独占目录，完成后关闭 worker 再清理。
 const notificationArchiveTestRoot = mkdtempSync(join(tmpdir(), "kanban-notification-archive-test-process-"));
-process.env.KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT = notificationArchiveTestRoot;
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.notificationArchiveTestRoot] = notificationArchiveTestRoot;
 // 关系账本只追加，被测试写进真实 HOME 后不可逆（dd2db §R3 Y-EVENT-3）。每个测试文件独占存储根。
 const interWorkUnitRelationLedgerTestStorageRoot = mkdtempSync(
 	join(tmpdir(), "kanban-inter-work-unit-relation-ledger-test-process-"),
 );
-process.env[INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT_ENVIRONMENT_VARIABLE_NAME] =
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.interWorkUnitRelationLedgerStorageRoot] =
 	interWorkUnitRelationLedgerTestStorageRoot;
 // 任务告警档案与运行时 stderr 镜像同理：每个测试文件独占目录，完成后关闭 worker 再清理。
 const taskIncidentEventArchiveTestRoot = mkdtempSync(
 	join(tmpdir(), "kanban-task-incident-event-archive-test-process-"),
 );
-process.env[TASK_INCIDENT_EVENT_ARCHIVE_ROOT_ENV_VAR] = taskIncidentEventArchiveTestRoot;
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.taskIncidentEventArchiveRoot] = taskIncidentEventArchiveTestRoot;
 const runtimeProcessLogTestRoot = mkdtempSync(join(tmpdir(), "kanban-runtime-process-log-test-process-"));
-process.env[RUNTIME_PROCESS_LOG_ROOT_DIR_ENV_VAR] = runtimeProcessLogTestRoot;
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.runtimeProcessLogRootDir] = runtimeProcessLogTestRoot;
 // 不可读持久文件的另存副本：测试里的损坏文件不能另存进真实 HOME 的运行时数据根。
 const unreadablePersistedStatePreservationTestRoot = mkdtempSync(
 	join(tmpdir(), "kanban-unreadable-persisted-state-preservation-test-process-"),
 );
-process.env[UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT_ENV_VAR] = unreadablePersistedStatePreservationTestRoot;
+process.env[VITEST_ISOLATION_ENV_VAR_NAMES.unreadablePersistedStatePreservationRoot] =
+	unreadablePersistedStatePreservationTestRoot;
+
 afterAll(async () => {
-	await closeDefaultTaskIncidentEventArchive();
+	const holder = globalThis as Record<symbol, Set<() => Promise<void>> | undefined>;
+	const closers = holder[DEFAULT_ARCHIVE_CLOSERS_REGISTRY_SYMBOL];
+	if (closers && closers.size > 0) {
+		const pendingClosers = [...closers];
+		closers.clear();
+		for (const closeArchive of pendingClosers) {
+			await closeArchive();
+		}
+	}
 	rmSync(taskIncidentEventArchiveTestRoot, { recursive: true, force: true });
 	rmSync(runtimeProcessLogTestRoot, { recursive: true, force: true });
 	rmSync(unreadablePersistedStatePreservationTestRoot, { recursive: true, force: true });
-	await closeDefaultNotificationLifecycleArchive();
 	rmSync(notificationArchiveTestRoot, { recursive: true, force: true });
 	rmSync(interWorkUnitRelationLedgerTestStorageRoot, { recursive: true, force: true });
 });

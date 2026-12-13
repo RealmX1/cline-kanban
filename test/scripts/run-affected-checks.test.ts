@@ -1,23 +1,29 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import {
 	analyzeAffectedChecksPlan,
+	analyzeAlwaysSkippedTestFile,
 	buildRootReverseImportIndex,
 	CHECK_TASK_MAX_PRECOMMIT_FILES_ENV_VAR,
 	collectRuntimeLocalImportSpecifiers,
 	DEFAULT_MAX_AFFECTED_PRECOMMIT_FILES,
+	extractWebUiRuntimeAliasPathsFromVitestConfig,
 	extractWebUiSharedRuntimeSourcePaths,
 	type MainlineTestTrainPolicy,
+	resolveBiomeCheckPlan,
 	resolveChangedFilesInWorktree,
 	resolveMaxAffectedPrecommitFiles,
+	resolveWebUiRuntimeOnlyDependencyGraph,
 	resolveWebUiSharedRuntimeDependencyGraph,
 	selectBudgetedPrecommitSafeTestFiles,
 } from "../../scripts/run-affected-checks";
 import { isIncrementalTscDisabled } from "../../scripts/run-resource-gated-command";
 import { globMatchesRelativePath, selectAffectedIntegrationTests } from "../affected-integration-test-mapping";
+import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
 
 const SAMPLE_POLICY: MainlineTestTrainPolicy = {
 	schemaVersion: 1,
@@ -508,5 +514,263 @@ describe("run-affected-checks", () => {
 		expect(setupDepPlan.selectedPrecommitTestFiles).toContain(
 			"test/runtime/diagnostics/runtime-process-stderr-mirror.test.ts",
 		);
+	});
+
+	it("Web 双图分离：纯后端类型传递依赖仅触发 web:typecheck 而跳过 web:test，真实值依赖仍触发 related", () => {
+		const repoRoot = process.cwd();
+		const tsconfigText = readFileSync(resolve(repoRoot, "web-ui", "tsconfig.json"), "utf8");
+		const vitestConfigText = readFileSync(resolve(repoRoot, "web-ui", "vitest.config.ts"), "utf8");
+		const aliases = extractWebUiRuntimeAliasPathsFromVitestConfig(vitestConfigText);
+		expect(aliases).toContain("src/core/api-contract.ts");
+		expect(aliases).toContain("src/core/peer-kanban-instance-terminal-websocket-close-codes.ts");
+		expect(aliases).not.toContain("src/trpc/app-router.ts");
+
+		const typecheckGraph = resolveWebUiSharedRuntimeDependencyGraph(tsconfigText, repoRoot);
+		const runtimeGraph = resolveWebUiRuntimeOnlyDependencyGraph(vitestConfigText, repoRoot);
+		expect(Object.keys(runtimeGraph.dependencyToDirectEntries).length).toBeLessThan(
+			Object.keys(typecheckGraph.dependencyToDirectEntries).length,
+		);
+
+		// 真反例：经 app-router 类型传递进入 tsconfig 图，但 web-ui 运行时不加载
+		for (const backendTypeOnlyFile of [
+			"src/terminal/command-discovery.ts",
+			"src/server/conditional-workspace-changes.ts",
+		]) {
+			const plan = analyzeAffectedChecksPlan({
+				changedFiles: [backendTypeOnlyFile],
+				webUiSharedRuntimeDependencyGraph: typecheckGraph,
+				webUiRuntimeDependencyGraph: runtimeGraph,
+				policy: SAMPLE_POLICY,
+				allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
+			});
+			expect(plan.runWebTypecheck).toBe(true);
+			expect(plan.webTestMode).toBe("skip");
+		}
+
+		// 正例：真实值引用共享契约仍必须触发 related
+		const sharedValuePlan = analyzeAffectedChecksPlan({
+			changedFiles: ["src/core/api-contract.ts"],
+			webUiSharedRuntimeDependencyGraph: typecheckGraph,
+			webUiRuntimeDependencyGraph: runtimeGraph,
+			policy: SAMPLE_POLICY,
+			allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
+		});
+		expect(sharedValuePlan.runWebTypecheck).toBe(true);
+		expect(sharedValuePlan.webTestMode).toBe("related");
+		expect(sharedValuePlan.webRelatedInputFiles).toContain("../src/core/api-contract.ts");
+	});
+
+	it("analyzeAlwaysSkippedTestFile 严格 fail-closed 识别 env-gated/异平台串行测试并在计划阶段分流", () => {
+		const repoRoot = process.cwd();
+		const realFilesToExpectSkipped = [
+			"test/runtime/terminal/codex-native-working-directory-resume.integration.test.ts",
+			"test/integration/codex-native-control-host-packaged-runtime-adoption.integration.test.ts",
+			"test/integration/task-main-session-handover-real-browser.integration.test.ts",
+		];
+		for (const relPath of realFilesToExpectSkipped) {
+			const analysis = analyzeAlwaysSkippedTestFile(relPath, readFileSync(resolve(repoRoot, relPath), "utf8"), {
+				env: {},
+				platform: "darwin",
+			});
+			expect(analysis.alwaysSkipped, relPath).toBe(true);
+			expect(analysis.reasons.length).toBeGreaterThan(0);
+		}
+
+		const linuxContainment =
+			"test/runtime/deployment/verification-execution-linux-kernel-containment.integration.test.ts";
+		const linuxSource = readFileSync(resolve(repoRoot, linuxContainment), "utf8");
+		expect(
+			analyzeAlwaysSkippedTestFile(linuxContainment, linuxSource, { env: {}, platform: "darwin" }).alwaysSkipped,
+		).toBe(true);
+		expect(
+			analyzeAlwaysSkippedTestFile(linuxContainment, linuxSource, { env: {}, platform: "linux" }).alwaysSkipped,
+		).toBe(false);
+
+		// fail-closed：含未门控用例或未知动态 helper 调用时绝不误判跳过
+		const mixedSource = `
+			import { it } from "vitest";
+			it.skipIf(!process.env.KANBAN_FOO)("gated", () => {});
+			it("always runs", () => {});
+		`;
+		expect(
+			analyzeAlwaysSkippedTestFile("mixed.test.ts", mixedSource, { env: {}, platform: "darwin" }).alwaysSkipped,
+		).toBe(false);
+		const dynamicHelperSource = `
+			import { it } from "vitest";
+			registerExtraTests();
+			it.skipIf(!process.env.KANBAN_FOO)("gated", () => {});
+		`;
+		expect(
+			analyzeAlwaysSkippedTestFile("dynamic.test.ts", dynamicHelperSource, { env: {}, platform: "darwin" })
+				.alwaysSkipped,
+		).toBe(false);
+
+		// 计划阶段分流：env-gated 串行文件不挤占可执行文件预算，且清晰输出到 skippedEnvGatedSerialIntegrationTestFiles
+		const serialSkipped = "test/runtime/terminal/codex-native-working-directory-resume.integration.test.ts";
+		const parallelRunnable =
+			"test/integration/terminal-session-start-state-websocket-propagation.integration.test.ts";
+		const plan = analyzeAffectedChecksPlan({
+			changedFiles: ["src/terminal/agent-session-adapters.ts"],
+			policy: SAMPLE_POLICY,
+			allIntegrationTestFiles: [serialSkipped, parallelRunnable],
+			alwaysSkippedIntegrationFiles: new Map([[serialSkipped, ["KANBAN_CODEX_NATIVE_DIRECTORY_SMOKE_BINARY"]]]),
+		});
+		expect(plan.selectedParallelIntegrationTestFiles).toEqual([parallelRunnable]);
+		expect(plan.selectedRunnableSerialIntegrationTestFiles).toEqual([]);
+		expect(plan.skippedEnvGatedSerialIntegrationTestFiles).toEqual([
+			{ file: serialSkipped, reasons: ["KANBAN_CODEX_NATIVE_DIRECTORY_SMOKE_BINARY"] },
+		]);
+
+		// RVF 回归：describe.each 参数遮蔽、变量初始化器调用未知 helper、vi.hoisted 与解构遮蔽均严格 fail-closed
+		const shadowedDescribeEachSource = `
+			import { describe, it } from "vitest";
+			const enabled = false;
+			describe.each([true])("case %s", (enabled) => {
+				it.runIf(enabled)("runs", () => {});
+			});
+		`;
+		expect(
+			analyzeAlwaysSkippedTestFile("shadowed-each.test.ts", shadowedDescribeEachSource, {
+				env: {},
+				platform: "darwin",
+			}).alwaysSkipped,
+		).toBe(false);
+
+		const helperInInitializerSource = `
+			import { it } from "vitest";
+			const registered = registerHiddenTests();
+			it.skipIf(!process.env.KANBAN_FOO)("gated", () => { void registered; });
+		`;
+		expect(
+			analyzeAlwaysSkippedTestFile("helper-init.test.ts", helperInInitializerSource, {
+				env: {},
+				platform: "darwin",
+			}).alwaysSkipped,
+		).toBe(false);
+
+		const hoistedEnvSource = `
+			import { it, vi } from "vitest";
+			vi.hoisted(() => { process.env.KANBAN_FOO = "1"; });
+			it.skipIf(!process.env.KANBAN_FOO)("gated", () => {});
+		`;
+		expect(
+			analyzeAlwaysSkippedTestFile("hoisted.test.ts", hoistedEnvSource, { env: {}, platform: "darwin" })
+				.alwaysSkipped,
+		).toBe(false);
+
+		const destructuredShadowSource = `
+			import { describe, it } from "vitest";
+			const flag = false;
+			describe("outer", () => {
+				const { flag } = { flag: true };
+				it.runIf(flag)("runs", () => {});
+			});
+		`;
+		expect(
+			analyzeAlwaysSkippedTestFile("destructured.test.ts", destructuredShadowSource, {
+				env: {},
+				platform: "darwin",
+			}).alwaysSkipped,
+		).toBe(false);
+
+		// Astra 6.3 回归：worker 注入环境变量（如 VITEST）按 unknown 处理；注册参数里的立即调用（如 register()）按 fail-closed 保留
+		const vitestEnvSource = `
+			import { it } from "vitest";
+			it.runIf(process.env.VITEST === "true")("runs in vitest", () => {});
+		`;
+		expect(
+			analyzeAlwaysSkippedTestFile("vitest-env.test.ts", vitestEnvSource, { env: {}, platform: "darwin" })
+				.alwaysSkipped,
+		).toBe(false);
+
+		const eagerArgCallSource = `
+			import { it } from "vitest";
+			function register() { it("eager", () => {}); return "title"; }
+			it.skipIf(!process.env.KANBAN_OPT_IN)(register(), () => {});
+		`;
+		expect(
+			analyzeAlwaysSkippedTestFile("eager-arg.test.ts", eagerArgCallSource, { env: {}, platform: "darwin" })
+				.alwaysSkipped,
+		).toBe(false);
+
+		// RVF 回归：直接改动的 20 个必跳串行文件不挤占可执行领域映射集成测试的名额
+		const twentyDirectSkipped = RUNTIME_INTEGRATION_SERIAL_FILES.slice(0, 20);
+		const handoverRunnable =
+			"test/integration/task-main-session-handover-coordinator-readiness-and-interrupt.integration.test.ts";
+		const directSkippedPlan = analyzeAffectedChecksPlan({
+			changedFiles: [...twentyDirectSkipped, "src/server/task-main-session-handover-coordinator.ts"],
+			policy: SAMPLE_POLICY,
+			allIntegrationTestFiles: [...twentyDirectSkipped, handoverRunnable],
+			alwaysSkippedIntegrationFiles: new Map(twentyDirectSkipped.map((f) => [f, ["KANBAN_FAKE_OPT_IN"]])),
+		});
+		expect(directSkippedPlan.selectedParallelIntegrationTestFiles).toEqual([handoverRunnable]);
+		expect(directSkippedPlan.selectedRunnableSerialIntegrationTestFiles).toEqual([]);
+		expect(directSkippedPlan.skippedEnvGatedSerialIntegrationTestFiles).toHaveLength(20);
+		expect(directSkippedPlan.truncatedIntegrationOverflowFiles).not.toContain(handoverRunnable);
+
+		// RVF 回归：多段 resolve(__dirname, "..", "src/...") 别名可正常解析
+		const multiSegAliases = extractWebUiRuntimeAliasPathsFromVitestConfig(`
+			import { resolve } from "node:path";
+			export default {
+				resolve: {
+					alias: {
+						"@multi": resolve(__dirname, "..", "src/core/api-contract.ts"),
+					},
+				},
+			};
+		`);
+		expect(multiSegAliases).toEqual(["src/core/api-contract.ts"]);
+	});
+
+	it("resolveBiomeCheckPlan 安全处理 Git 探测降级、全局配置触发、空目标跳过、定向目标与 POSIX 字面反斜杠", () => {
+		const repoRoot = process.cwd();
+		expect(
+			resolveBiomeCheckPlan({
+				changedFiles: ["src/core/api-contract.ts"],
+				changedFilesDetectionDegraded: true,
+				repositoryRootPath: repoRoot,
+			}).mode,
+		).toBe("full");
+
+		expect(
+			resolveBiomeCheckPlan({
+				changedFiles: ["biome.json", "src/core/api-contract.ts"],
+				changedFilesDetectionDegraded: false,
+				repositoryRootPath: repoRoot,
+			}).mode,
+		).toBe("full");
+
+		expect(
+			resolveBiomeCheckPlan({
+				changedFiles: ["docs/architecture.md"],
+				changedFilesDetectionDegraded: false,
+				repositoryRootPath: repoRoot,
+			}).mode,
+		).toBe("skip");
+
+		const scoped = resolveBiomeCheckPlan({
+			changedFiles: ["scripts/run-affected-checks.ts", "docs/architecture.md", "non-existent-deleted.ts"],
+			changedFilesDetectionDegraded: false,
+			repositoryRootPath: repoRoot,
+		});
+		expect(scoped.mode).toBe("scoped");
+		expect(scoped.targets).toEqual(["scripts/run-affected-checks.ts"]);
+
+		if (process.platform !== "win32") {
+			const tempDir = mkdtempSync(join(tmpdir(), "biome-backslash-test-"));
+			try {
+				const literalBackslashFile = "weird\\name.ts";
+				writeFileSync(join(tempDir, literalBackslashFile), "export const ok = 1;\n");
+				const backslashPlan = resolveBiomeCheckPlan({
+					changedFiles: [literalBackslashFile],
+					changedFilesDetectionDegraded: false,
+					repositoryRootPath: tempDir,
+				});
+				expect(backslashPlan.mode).toBe("scoped");
+				expect(backslashPlan.targets).toEqual([literalBackslashFile]);
+			} finally {
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		}
 	});
 });
