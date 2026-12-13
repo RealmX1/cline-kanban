@@ -14,6 +14,17 @@ import {
 import { acquireSqliteKernelLock } from "../validation-cache/sqlite-kernel-lock";
 import { tryRunGit, writeJsonAtomically } from "../validation-cache/validation-cache-io";
 import {
+	type AlertRemediationDispatchPolicy,
+	type AlertRemediationDispatchPolicyInput,
+	alertRemediationDispatchPolicySchema,
+	FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY,
+	readAlertRemediationDispatchPolicyFromRepo,
+} from "./base-branch-sync-validation-planner";
+import {
+	monitorAiTriageAndAttributionReportSchema,
+	type TaskOwnershipExecutionContext,
+} from "./mainline-failure-triage-and-attribution";
+import {
 	type MainlineTrainRunRecord,
 	type PlatformGreenWatermark,
 	readMainlineTrainRunRecord,
@@ -21,8 +32,22 @@ import {
 	resolveMainlineTestTrainRepoStateDirectory,
 } from "./mainline-test-train-watermark-store";
 import {
+	type DispatchMainlineTrainAlertRemediationInput,
+	dispatchMainlineTrainAlertRemediation,
+	isAlertRemediationDispatchTerminal,
+	type KanbanCliCommandRunner,
+	type KanbanCliResolutionResult,
+	MAX_PENDING_DELIVERY_RECHECK_ATTEMPTS,
+	type MainlineTrainAlertRemediationDispatch,
+	mainlineTrainAlertRemediationDispatchSchema,
+	PENDING_MESSAGE_DELIVERY_STATUS,
+	shouldAttemptAlertRemediationDispatch,
+} from "./mainline-train-alert-remediation-dispatcher";
+import {
 	type AutoTriageSummary,
+	createReadOnlyLocalTaskContextResolver,
 	type RunMainlineTestTrainWithAutoTriageOutput,
+	resolveCanonicalKanbanWorkspace,
 	runMainlineTestTrainWithAutoTriage,
 } from "./run-mainline-test-train-with-auto-triage";
 
@@ -74,6 +99,8 @@ export const mainlineTrainAlertRecordSchema = z.strictObject({
 	triageReportPath: z.string().nullable(),
 	remediationAction: z.string().nullable(),
 	remediationReason: z.string().nullable(),
+	remediationDispatch: mainlineTrainAlertRemediationDispatchSchema.optional(),
+	failedRunConcludedAtIso: z.string().min(1).optional(),
 	updatedAtIso: z.string().min(1),
 	resolvedByRunId: z.string().nullable(),
 });
@@ -111,6 +138,7 @@ export interface DebouncedTrainTriggerOptions {
 	reason?: string;
 	workspaceId?: string | null;
 	dryRun?: boolean;
+	alertRemediationDispatchPolicy?: AlertRemediationDispatchPolicyInput;
 	stateRootDirectory?: string;
 	receiptStoreRootDirectory?: string;
 	env?: NodeJS.ProcessEnv;
@@ -126,6 +154,15 @@ export interface DebouncedTrainTriggerOptions {
 			expectedWebEnvKeySha256: string,
 		) => boolean;
 		acquireCoordinatorLock?: (lockDatabasePath: string) => Promise<DebouncedTriggerLockAcquisition>;
+		acquireAlertDispatchLock?: (lockDatabasePath: string) => Promise<DebouncedTriggerLockAcquisition>;
+		readAlertRemediationPolicy?: () => AlertRemediationDispatchPolicy;
+		resolveLocalTaskContext?: (taskId: string) => Promise<TaskOwnershipExecutionContext | null>;
+		writeAlertRecord?: (alertFilePath: string, record: MainlineTrainAlertRecord) => Promise<void>;
+		dispatchAlertRemediation?: (
+			input: DispatchMainlineTrainAlertRemediationInput,
+		) => Promise<MainlineTrainAlertRemediationDispatch>;
+		cliCommandRunner?: KanbanCliCommandRunner;
+		resolveKanbanCli?: () => KanbanCliResolutionResult;
 		executeTrain?: (input: {
 			repositoryPath: string;
 			baseRef: string;
@@ -156,6 +193,7 @@ export interface DebouncedTrainTriggerResult {
 	lastRunId: string | null;
 	alertPath: string | null;
 	triage: AutoTriageSummary | null;
+	remediationDispatch?: MainlineTrainAlertRemediationDispatch | null;
 	stateFilePath: string;
 }
 
@@ -180,6 +218,8 @@ export function resolveDebouncedTriggerPaths(options: {
 	baseRefHash: string;
 	lockDatabasePath: string;
 	stateLockDatabasePath: string;
+	alertStateLockDatabasePath: string;
+	alertDispatchLockDatabasePath: string;
 	ownerSidecarPath: string;
 	stateFilePath: string;
 	alertFilePath: string;
@@ -196,6 +236,8 @@ export function resolveDebouncedTriggerPaths(options: {
 		baseRefHash,
 		lockDatabasePath: join(repoStateDir, `trigger-coordinator-${baseRefHash}.lock.sqlite`),
 		stateLockDatabasePath: join(repoStateDir, `trigger-state-${baseRefHash}.lock.sqlite`),
+		alertStateLockDatabasePath: join(repoStateDir, `alert-state-${baseRefHash}-${safePlatform}.lock.sqlite`),
+		alertDispatchLockDatabasePath: join(repoStateDir, `alert-dispatch-${baseRefHash}-${safePlatform}.lock.sqlite`),
 		ownerSidecarPath: join(repoStateDir, `trigger-coordinator-${baseRefHash}.owner.json`),
 		stateFilePath: join(repoStateDir, `trigger-state-${baseRefHash}.json`),
 		alertFilePath: join(repoStateDir, `latest-alert-${baseRefHash}-${safePlatform}.json`),
@@ -408,7 +450,7 @@ async function mutateTriggerStateAtomically(
 	}
 }
 
-async function readAlertRecord(alertFilePath: string): Promise<MainlineTrainAlertRecord | null> {
+export async function readMainlineTrainAlertRecord(alertFilePath: string): Promise<MainlineTrainAlertRecord | null> {
 	if (!existsSync(alertFilePath)) return null;
 	try {
 		const parsed = mainlineTrainAlertRecordSchema.safeParse(JSON.parse(await readFile(alertFilePath, "utf8")));
@@ -416,6 +458,118 @@ async function readAlertRecord(alertFilePath: string): Promise<MainlineTrainAler
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * 在独立短生命周期 SQLite 内核互斥锁保护下执行 latest-alert 的原子 Read-Modify-Write，
+ * 确保新失败落盘、绿灯解警、train:run 补建告警与派单回执写回之间零 TOCTOU 并发覆写窗口。
+ */
+async function mutateAlertRecordAtomically(
+	alertStateLockDatabasePath: string,
+	alertFilePath: string,
+	updater: (current: MainlineTrainAlertRecord | null) => MainlineTrainAlertRecord | null,
+	writeAlertRecord: (filePath: string, record: MainlineTrainAlertRecord) => Promise<void> = writeJsonAtomically,
+): Promise<{ updated: boolean; record: MainlineTrainAlertRecord | null }> {
+	let acquiredLock: { acquired: true; release: () => Promise<void> } | null = null;
+	for (let attempt = 0; attempt < STATE_LOCK_RETRY_ATTEMPTS; attempt++) {
+		const res = await acquireSqliteKernelLock(alertStateLockDatabasePath);
+		if (res.acquired) {
+			acquiredLock = res;
+			break;
+		}
+		await new Promise<void>((r) => setTimeout(r, STATE_LOCK_RETRY_DELAY_MS));
+	}
+	if (!acquiredLock) {
+		throw new Error(`无法在限定时间内获取 latest-alert 互斥锁：${alertStateLockDatabasePath}`);
+	}
+
+	try {
+		const current = await readMainlineTrainAlertRecord(alertFilePath);
+		const next = updater(current);
+		if (next) {
+			const validated = mainlineTrainAlertRecordSchema.parse(next);
+			await writeAlertRecord(alertFilePath, validated);
+			return { updated: true, record: validated };
+		}
+		return { updated: false, record: current };
+	} finally {
+		await acquiredLock.release().catch(() => {});
+	}
+}
+
+function doesOpenAlertMatchSnapshot(options: {
+	alert: MainlineTrainAlertRecord | null;
+	snapshot: BaseRefCommitSnapshot;
+	environmentKeySha256: string;
+	webEnvironmentKeySha256: string | null | undefined;
+}): boolean {
+	const { alert, snapshot, environmentKeySha256, webEnvironmentKeySha256 } = options;
+	return Boolean(
+		alert &&
+			alert.status === "open" &&
+			alert.targetCommitSha === snapshot.commitSha &&
+			(!alert.targetTreeOid || alert.targetTreeOid === snapshot.treeOid) &&
+			(!alert.environmentKeySha256 || alert.environmentKeySha256 === environmentKeySha256) &&
+			(!alert.webEnvironmentKeySha256 ||
+				!webEnvironmentKeySha256 ||
+				alert.webEnvironmentKeySha256 === webEnvironmentKeySha256),
+	);
+}
+
+function normalizeSortedUniqueTestFiles(files: readonly string[]): string[] {
+	return [...new Set(files.map((item) => item.trim()).filter(Boolean))].sort();
+}
+
+function areStringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+function doesAlertFailureSignatureMatchRun(options: {
+	alert: MainlineTrainAlertRecord;
+	failedRun: MainlineTrainRunRecord;
+	failedRunRemediationAction?: string | null;
+}): boolean {
+	const alertFiles = normalizeSortedUniqueTestFiles(options.alert.failingTestFiles);
+	const runFiles = normalizeSortedUniqueTestFiles(options.failedRun.failingTestFiles);
+	if (!areStringArraysEqual(alertFiles, runFiles)) {
+		return false;
+	}
+	// 当新失败运行已有明确归因动作，而旧告警无归因（null，例如首次 --no-triage）或归因动作不同时，视为新归因不沿用旧终态
+	if (options.failedRunRemediationAction && options.alert.remediationAction !== options.failedRunRemediationAction) {
+		return false;
+	}
+	return true;
+}
+
+async function readValidatedTriageSummaryForRun(runRecord: MainlineTrainRunRecord): Promise<{
+	remediationAction: string | null;
+	remediationReason: string | null;
+}> {
+	if (!runRecord.triageReportPath || !existsSync(runRecord.triageReportPath)) {
+		return { remediationAction: null, remediationReason: null };
+	}
+	try {
+		const parsed = monitorAiTriageAndAttributionReportSchema.safeParse(
+			JSON.parse(await readFile(runRecord.triageReportPath, "utf8")),
+		);
+		if (
+			parsed.success &&
+			parsed.data.runId === runRecord.runId &&
+			parsed.data.targetCommitSha === runRecord.targetCommitSha
+		) {
+			return {
+				remediationAction: parsed.data.remediationAction,
+				remediationReason: parsed.data.remediationReason,
+			};
+		}
+	} catch {
+		// 忽略损坏或不可读的归因报告，交由后续调度器按 fail-closed 处理
+	}
+	return { remediationAction: null, remediationReason: null };
 }
 
 function defaultVerifyWebReceiptEnvironmentMatches(
@@ -603,18 +757,45 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		env,
 	});
 
+	const writeAlertRecord = options.deps?.writeAlertRecord ?? writeJsonAtomically;
 	const resolveStaleOpenAlertIfNeeded = async (
 		alert: MainlineTrainAlertRecord | null,
 		resolvedByRunId: string,
+		greenVerificationContext?: { commitSha: string; verifiedAtIso: string },
 	): Promise<boolean> => {
 		if (options.dryRun || !alert || alert.status !== "open") return false;
-		await writeJsonAtomically(paths.alertFilePath, {
-			...alert,
-			status: "resolved",
-			updatedAtIso: new Date(now()).toISOString(),
-			resolvedByRunId,
-		} satisfies MainlineTrainAlertRecord);
-		return true;
+		const expectedAlertRunId = alert.runId;
+		const expectedAlertCommitSha = alert.targetCommitSha;
+		const mutated = await mutateAlertRecordAtomically(
+			paths.alertStateLockDatabasePath,
+			paths.alertFilePath,
+			(current) => {
+				// 精确核对获得短锁时盘上仍是原先观察到的那条告警，且实时 baseRef 未切到告警所属的新红提交
+				// （不依赖可能存在漂移的跨进程时钟，直接以实时 baseRef 快照判断防无锁三读竞态）
+				if (
+					!current ||
+					current.status !== "open" ||
+					current.runId !== expectedAlertRunId ||
+					current.targetCommitSha !== expectedAlertCommitSha
+				) {
+					return null;
+				}
+				if (greenVerificationContext && current.targetCommitSha !== greenVerificationContext.commitSha) {
+					const liveSnap = readBaseSnapshot();
+					if (liveSnap && liveSnap.commitSha === current.targetCommitSha) {
+						return null;
+					}
+				}
+				return {
+					...current,
+					status: "resolved",
+					updatedAtIso: new Date(now()).toISOString(),
+					resolvedByRunId,
+				} satisfies MainlineTrainAlertRecord;
+			},
+			writeAlertRecord,
+		);
+		return mutated.updated;
 	};
 
 	const readBaseSnapshot =
@@ -652,6 +833,586 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		});
 	const acquireCoordinatorLock =
 		options.deps?.acquireCoordinatorLock ?? ((lockDatabasePath: string) => acquireSqliteKernelLock(lockDatabasePath));
+	const acquireAlertDispatchLock =
+		options.deps?.acquireAlertDispatchLock ??
+		((lockDatabasePath: string) => acquireSqliteKernelLock(lockDatabasePath));
+	const readAlertRemediationPolicy = (): AlertRemediationDispatchPolicy => {
+		if (options.deps?.readAlertRemediationPolicy) {
+			return options.deps.readAlertRemediationPolicy();
+		}
+		if (options.alertRemediationDispatchPolicy) {
+			const parsed = alertRemediationDispatchPolicySchema.safeParse(options.alertRemediationDispatchPolicy);
+			return parsed.success ? parsed.data : { ...FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY };
+		}
+		return readAlertRemediationDispatchPolicyFromRepo(canonicalRepoRoot);
+	};
+	const dispatchAlertRemediation =
+		options.deps?.dispatchAlertRemediation ??
+		((dispatchInput: DispatchMainlineTrainAlertRemediationInput) =>
+			dispatchMainlineTrainAlertRemediation(dispatchInput));
+
+	let cachedReadOnlyTaskContextResolverPromise: Promise<
+		(taskId: string) => Promise<TaskOwnershipExecutionContext | null>
+	> | null = null;
+	// 只要实际走外部真实 CLI（哪怕自定义了 resolveKanbanCli）就默认启用只读资格预检；
+	// 仅当调用方注入 mock cliCommandRunner 且未提供 resolveLocalTaskContext 时才跳过，避免单测触碰宿主机 ~/.cline/kanban/
+	const usesRealCliInProduction = !options.deps?.cliCommandRunner;
+	const resolveLocalTaskContextForDispatch:
+		| ((taskId: string) => Promise<TaskOwnershipExecutionContext | null>)
+		| undefined =
+		options.deps?.resolveLocalTaskContext ??
+		(usesRealCliInProduction
+			? async (taskId: string): Promise<TaskOwnershipExecutionContext | null> => {
+					if (!cachedReadOnlyTaskContextResolverPromise) {
+						cachedReadOnlyTaskContextResolverPromise = resolveCanonicalKanbanWorkspace(
+							canonicalRepoRoot,
+							gitCommonDirectory,
+							options.workspaceId ?? null,
+						).then((resolution) => createReadOnlyLocalTaskContextResolver(resolution));
+					}
+					const resolver = await cachedReadOnlyTaskContextResolverPromise;
+					return resolver(taskId);
+				}
+			: undefined);
+
+	const attemptOpenAlertRemediationDispatchIfEligible = async (params: {
+		expectedRunId: string | null;
+		observedAlert: MainlineTrainAlertRecord | null;
+		latestFailedRun?: MainlineTrainRunRecord | null;
+		snapshot?: BaseRefCommitSnapshot | null;
+		runtimeEnv?: DebouncedTriggerRuntimeEnvironment | null;
+		isFreshFailureRecord: boolean;
+	}): Promise<{ dispatch: MainlineTrainAlertRemediationDispatch | null; alertPath: string | null }> => {
+		const latestRunMatchesSnapshot = Boolean(
+			params.latestFailedRun &&
+				params.latestFailedRun.status === "failed" &&
+				params.snapshot &&
+				params.runtimeEnv &&
+				params.latestFailedRun.targetCommitSha === params.snapshot.commitSha &&
+				params.latestFailedRun.targetTreeOid === params.snapshot.treeOid &&
+				params.latestFailedRun.environmentKeySha256 === params.runtimeEnv.environmentKeySha256,
+		);
+		const observedSnapshotMatches = Boolean(
+			params.observedAlert &&
+				params.snapshot &&
+				params.runtimeEnv &&
+				doesOpenAlertMatchSnapshot({
+					alert: params.observedAlert,
+					snapshot: params.snapshot,
+					environmentKeySha256: params.runtimeEnv.environmentKeySha256,
+					webEnvironmentKeySha256: params.runtimeEnv.webEnvironmentKeySha256,
+				}),
+		);
+
+		// 若同提交再次运行产生不同 runId，检查故障签名（失败文件集合与归因动作）是否变化，防止旧终态吞掉新故障
+		let latestRunTriageSummaryForSameSnapshot: {
+			remediationAction: string | null;
+			remediationReason: string | null;
+		} | null = null;
+		let sameSnapshotDifferentFailure = false;
+		if (
+			observedSnapshotMatches &&
+			params.observedAlert &&
+			latestRunMatchesSnapshot &&
+			params.latestFailedRun &&
+			params.latestFailedRun.runId !== params.observedAlert.runId
+		) {
+			const filesMatch = doesAlertFailureSignatureMatchRun({
+				alert: params.observedAlert,
+				failedRun: params.latestFailedRun,
+			});
+			if (!filesMatch) {
+				sameSnapshotDifferentFailure = true;
+			} else if (
+				params.latestFailedRun.triageReportPath &&
+				params.latestFailedRun.triageReportPath !== params.observedAlert.triageReportPath
+			) {
+				latestRunTriageSummaryForSameSnapshot = await readValidatedTriageSummaryForRun(params.latestFailedRun);
+				if (
+					!doesAlertFailureSignatureMatchRun({
+						alert: params.observedAlert,
+						failedRun: params.latestFailedRun,
+						failedRunRemediationAction: latestRunTriageSummaryForSameSnapshot.remediationAction,
+					})
+				) {
+					sameSnapshotDifferentFailure = true;
+				}
+			}
+		}
+
+		const observedMatchesDirectly = Boolean(
+			params.observedAlert &&
+				params.observedAlert.status === "open" &&
+				!sameSnapshotDifferentFailure &&
+				(observedSnapshotMatches || !params.expectedRunId || params.observedAlert.runId === params.expectedRunId),
+		);
+		const matchingObservedAlert = observedMatchesDirectly ? params.observedAlert : null;
+		const currentDispatch = matchingObservedAlert?.remediationDispatch ?? null;
+		const existingAlertPath = matchingObservedAlert ? paths.alertFilePath : null;
+
+		if (options.dryRun) {
+			return { dispatch: currentDispatch, alertPath: existingAlertPath };
+		}
+
+		// 若尚无匹配本故障的 open 告警（含手动 train:run 首次跑红或同提交出现不同新故障），可从 latestFailedRun 补建/更新告警
+		const canBackfillAlertFromLatestRun = Boolean(!matchingObservedAlert && latestRunMatchesSnapshot);
+
+		if (!matchingObservedAlert && !canBackfillAlertFromLatestRun) {
+			return { dispatch: currentDispatch, alertPath: existingAlertPath };
+		}
+
+		// 告警已处于终态时，零锁零额外 IO <50ms 快速短路
+		if (matchingObservedAlert && isAlertRemediationDispatchTerminal(currentDispatch)) {
+			return { dispatch: currentDispatch, alertPath: paths.alertFilePath };
+		}
+
+		const policy = readAlertRemediationPolicy();
+		const isPolicyEffectiveSkip = !policy.enabled || (!currentDispatch && policy.maxRetryAttempts === 0);
+		const isFreshOrBackfill = params.isFreshFailureRecord || canBackfillAlertFromLatestRun;
+		if (isPolicyEffectiveSkip) {
+			if (!isFreshOrBackfill) {
+				return { dispatch: currentDispatch, alertPath: existingAlertPath };
+			}
+		} else if (!isFreshOrBackfill && matchingObservedAlert) {
+			const decision = shouldAttemptAlertRemediationDispatch(currentDispatch, policy, now());
+			if (!decision.shouldDispatch) {
+				return { dispatch: currentDispatch, alertPath: paths.alertFilePath };
+			}
+		}
+
+		let alertLock: DebouncedTriggerLockAcquisition;
+		try {
+			alertLock = await acquireAlertDispatchLock(paths.alertDispatchLockDatabasePath);
+		} catch {
+			return { dispatch: currentDispatch, alertPath: existingAlertPath };
+		}
+		if (!alertLock.acquired) {
+			const latestWhileBusy = await readMainlineTrainAlertRecord(paths.alertFilePath);
+			return {
+				dispatch: latestWhileBusy?.remediationDispatch ?? currentDispatch,
+				alertPath: latestWhileBusy ? paths.alertFilePath : existingAlertPath,
+			};
+		}
+
+		try {
+			let latestOnDisk = await readMainlineTrainAlertRecord(paths.alertFilePath);
+			let diskMatchesTarget = Boolean(
+				latestOnDisk &&
+					latestOnDisk.status === "open" &&
+					!(
+						sameSnapshotDifferentFailure &&
+						params.latestFailedRun &&
+						latestOnDisk.runId !== params.latestFailedRun.runId
+					) &&
+					((params.snapshot &&
+						params.runtimeEnv &&
+						doesOpenAlertMatchSnapshot({
+							alert: latestOnDisk,
+							snapshot: params.snapshot,
+							environmentKeySha256: params.runtimeEnv.environmentKeySha256,
+							webEnvironmentKeySha256: params.runtimeEnv.webEnvironmentKeySha256,
+						})) ||
+						!params.expectedRunId ||
+						latestOnDisk.runId === params.expectedRunId),
+			);
+
+			// 若磁盘尚无匹配该失败快照/故障的 open 告警，先验证实时快照与水位未前移/未变绿，再经短锁原子补建防回退
+			let backfilledNow = false;
+			if (!diskMatchesTarget && canBackfillAlertFromLatestRun && params.latestFailedRun && params.runtimeEnv) {
+				const failedRun = params.latestFailedRun;
+				const runtimeEnvForBackfill = params.runtimeEnv;
+				const liveSnapshot = readBaseSnapshot();
+				const liveWatermark = await readWatermark(runtimeEnvForBackfill.platformKey);
+				const liveLatestRun = await readLatestRun(runtimeEnvForBackfill.platformKey);
+				const liveAlreadyGreen =
+					liveSnapshot !== null &&
+					liveWatermark !== null &&
+					isWatermarkAlreadyGreenForSnapshot({
+						watermark: liveWatermark,
+						snapshot: liveSnapshot,
+						environmentKeySha256: runtimeEnvForBackfill.environmentKeySha256,
+						webEnvironmentKeySha256: runtimeEnvForBackfill.webEnvironmentKeySha256,
+						verifyWebReceipt,
+					}) &&
+					liveLatestRun?.status !== "failed";
+				const liveStillAtFailedSnapshot =
+					liveSnapshot !== null &&
+					liveSnapshot.commitSha === failedRun.targetCommitSha &&
+					liveSnapshot.treeOid === failedRun.targetTreeOid &&
+					!liveAlreadyGreen &&
+					(!liveLatestRun ||
+						(liveLatestRun.runId === failedRun.runId &&
+							liveLatestRun.status === "failed" &&
+							liveLatestRun.targetCommitSha === failedRun.targetCommitSha));
+
+				if (liveStillAtFailedSnapshot) {
+					const triageMeta =
+						latestRunTriageSummaryForSameSnapshot ?? (await readValidatedTriageSummaryForRun(failedRun));
+					const failedRunConcludedMs = Date.parse(failedRun.concludedAtIso);
+					try {
+						const backfilled = await mutateAlertRecordAtomically(
+							paths.alertStateLockDatabasePath,
+							paths.alertFilePath,
+							(current) => {
+								if (current) {
+									// 同 runId 已在盘上（无论是 open 还是已 resolved），绝不覆盖
+									if (current.runId === failedRun.runId) return null;
+									// 同提交已解警：仅当解警时间晚于或等于本次 failedRun 结束时间时拒绝回退；
+									// 若本次 failedRun 是同提交解警后的新复红运行，允许补建新告警
+									if (current.targetCommitSha === failedRun.targetCommitSha && current.status === "resolved") {
+										const resolvedAtMs = Date.parse(current.updatedAtIso);
+										if (
+											!Number.isFinite(failedRunConcludedMs) ||
+											!Number.isFinite(resolvedAtMs) ||
+											resolvedAtMs >= failedRunConcludedMs
+										) {
+											return null;
+										}
+									}
+									// 盘上已是同快照且同故障签名的 open 告警，沿用既有记录与派单计数
+									if (
+										current.status === "open" &&
+										params.snapshot &&
+										doesOpenAlertMatchSnapshot({
+											alert: current,
+											snapshot: params.snapshot,
+											environmentKeySha256: runtimeEnvForBackfill.environmentKeySha256,
+											webEnvironmentKeySha256: runtimeEnvForBackfill.webEnvironmentKeySha256,
+										}) &&
+										doesAlertFailureSignatureMatchRun({
+											alert: current,
+											failedRun,
+											failedRunRemediationAction: triageMeta.remediationAction,
+										})
+									) {
+										return null;
+									}
+									// 使用不可变的 failedRunConcludedAtIso（绝不用会随对账/补派刷新的 updatedAtIso）防止旧运行覆盖较新提交的告警
+									if (
+										current.targetCommitSha !== failedRun.targetCommitSha &&
+										current.failedRunConcludedAtIso
+									) {
+										const currentFailedMs = Date.parse(current.failedRunConcludedAtIso);
+										if (
+											Number.isFinite(currentFailedMs) &&
+											Number.isFinite(failedRunConcludedMs) &&
+											currentFailedMs > failedRunConcludedMs
+										) {
+											return null;
+										}
+									}
+								}
+								return {
+									schemaVersion: 1,
+									status: "open",
+									baseRef: options.baseRef,
+									platformKey: runtimeEnvForBackfill.platformKey,
+									runId: failedRun.runId,
+									targetCommitSha: failedRun.targetCommitSha,
+									targetTreeOid: failedRun.targetTreeOid,
+									environmentKeySha256: failedRun.environmentKeySha256,
+									webEnvironmentKeySha256: runtimeEnvForBackfill.webEnvironmentKeySha256 ?? null,
+									failingTestFiles: [...failedRun.failingTestFiles],
+									triageReportPath: failedRun.triageReportPath,
+									remediationAction: triageMeta.remediationAction,
+									remediationReason: triageMeta.remediationReason,
+									failedRunConcludedAtIso: failedRun.concludedAtIso,
+									updatedAtIso: new Date(now()).toISOString(),
+									resolvedByRunId: null,
+								} satisfies MainlineTrainAlertRecord;
+							},
+							writeAlertRecord,
+						);
+						latestOnDisk = backfilled.record;
+						backfilledNow = backfilled.updated;
+						diskMatchesTarget = Boolean(
+							latestOnDisk &&
+								latestOnDisk.status === "open" &&
+								params.snapshot &&
+								doesOpenAlertMatchSnapshot({
+									alert: latestOnDisk,
+									snapshot: params.snapshot,
+									environmentKeySha256: runtimeEnvForBackfill.environmentKeySha256,
+									webEnvironmentKeySha256: runtimeEnvForBackfill.webEnvironmentKeySha256,
+								}),
+						);
+					} catch (error) {
+						return {
+							dispatch: {
+								status: "failed",
+								action: triageMeta.remediationAction,
+								idempotencyKey: null,
+								attemptCount: 1,
+								lastAttemptAtIso: new Date(now()).toISOString(),
+								dispatchedAtIso: null,
+								targetTaskId: null,
+								errorSummary: `从失败列车记录补建 latest-alert 持久化失败，已中止自动派单：${
+									error instanceof Error ? error.message : String(error)
+								}`,
+								reason: null,
+								deliveryStatus: null,
+							},
+							alertPath: existingAlertPath,
+						};
+					}
+				}
+			}
+
+			if (!latestOnDisk || !diskMatchesTarget) {
+				// 盘上告警不属于当前目标快照/运行时，绝不张冠李戴返回旧提交的 remediationDispatch
+				return {
+					dispatch: null,
+					alertPath: existingAlertPath,
+				};
+			}
+
+			const targetAlertRunId = latestOnDisk.runId;
+			const latestDispatch = latestOnDisk.remediationDispatch ?? null;
+			if (isAlertRemediationDispatchTerminal(latestDispatch)) {
+				return { dispatch: latestDispatch, alertPath: paths.alertFilePath };
+			}
+			const treatAsFresh = params.isFreshFailureRecord || backfilledNow;
+			const effectiveSkipInsideLock = !policy.enabled || (!latestDispatch && policy.maxRetryAttempts === 0);
+			if (!effectiveSkipInsideLock) {
+				const recheck = shouldAttemptAlertRemediationDispatch(latestDispatch, policy, now());
+				if (!recheck.shouldDispatch) {
+					return { dispatch: latestDispatch, alertPath: paths.alertFilePath };
+				}
+			} else if (!treatAsFresh) {
+				return { dispatch: latestDispatch, alertPath: paths.alertFilePath };
+			}
+
+			if (effectiveSkipInsideLock) {
+				const disabledDispatch: MainlineTrainAlertRemediationDispatch = {
+					status: "skipped_disabled",
+					action: latestOnDisk.remediationAction,
+					idempotencyKey: latestDispatch?.idempotencyKey ?? null,
+					attemptCount: latestDispatch?.attemptCount ?? 0,
+					lastAttemptAtIso: new Date(now()).toISOString(),
+					dispatchedAtIso: null,
+					targetTaskId: latestDispatch?.targetTaskId ?? null,
+					errorSummary: null,
+					reason: !policy.enabled
+						? "alertRemediationDispatch.enabled=false，已按策略跳过自动处置调度"
+						: "alertRemediationDispatch.maxRetryAttempts=0，已按策略跳过自动处置调度",
+					deliveryStatus: null,
+				};
+				try {
+					await mutateAlertRecordAtomically(
+						paths.alertStateLockDatabasePath,
+						paths.alertFilePath,
+						(current) => {
+							if (!current || current.status !== "open" || current.runId !== targetAlertRunId) return null;
+							return {
+								...current,
+								remediationDispatch: disabledDispatch,
+								updatedAtIso: new Date(now()).toISOString(),
+							} satisfies MainlineTrainAlertRecord;
+						},
+						writeAlertRecord,
+					);
+					return { dispatch: disabledDispatch, alertPath: paths.alertFilePath };
+				} catch (error) {
+					return {
+						dispatch: {
+							...disabledDispatch,
+							status: "failed",
+							errorSummary: `写入 skipped_disabled 回执失败：${error instanceof Error ? error.message : String(error)}`,
+							reason: null,
+						},
+						alertPath: paths.alertFilePath,
+					};
+				}
+			}
+
+			// 发起外部 CLI 前先在短锁内预登记租约：
+			// - 普通派单/补派：预登记 attemptCount+1 与 lastAttemptAtIso，若写盘失败 0 次调 CLI 防风暴；
+			// - pending 对账：仅递增 pendingRecheckCount 与 lastAttemptAtIso，绝不消耗失败 attemptCount 或破坏 pending 态。
+			const attemptStartedIso = new Date(now()).toISOString();
+			const isPendingRecheck =
+				latestDispatch?.status === "dispatched" &&
+				latestDispatch.deliveryStatus === PENDING_MESSAGE_DELIVERY_STATUS;
+			const reservedAttemptCount = isPendingRecheck
+				? latestDispatch.attemptCount
+				: (latestDispatch?.attemptCount ?? 0) + 1;
+			const reservedPendingRecheckCount = isPendingRecheck
+				? (latestDispatch.pendingRecheckCount ?? 0) + 1
+				: undefined;
+			const preflightLeaseDispatch: MainlineTrainAlertRemediationDispatch = isPendingRecheck
+				? {
+						...latestDispatch,
+						lastAttemptAtIso: attemptStartedIso,
+						pendingRecheckCount: reservedPendingRecheckCount,
+					}
+				: {
+						status: "failed",
+						action: latestOnDisk.remediationAction,
+						idempotencyKey: latestDispatch?.idempotencyKey ?? null,
+						attemptCount: reservedAttemptCount,
+						lastAttemptAtIso: attemptStartedIso,
+						dispatchedAtIso: null,
+						targetTaskId: latestDispatch?.targetTaskId ?? null,
+						errorSummary: "告警自动处置调度进行中（待回执落盘）",
+						reason: null,
+						deliveryStatus: null,
+					};
+			let leasePersisted = false;
+			try {
+				const leased = await mutateAlertRecordAtomically(
+					paths.alertStateLockDatabasePath,
+					paths.alertFilePath,
+					(current) => {
+						if (!current || current.status !== "open" || current.runId !== targetAlertRunId) return null;
+						return {
+							...current,
+							remediationDispatch: preflightLeaseDispatch,
+							updatedAtIso: attemptStartedIso,
+						} satisfies MainlineTrainAlertRecord;
+					},
+					writeAlertRecord,
+				);
+				leasePersisted = leased.updated;
+			} catch (error) {
+				return {
+					dispatch: isPendingRecheck
+						? {
+								...latestDispatch,
+								reason: `待确认消息对账预写盘失败，保留待确认态待下次重试：${
+									error instanceof Error ? error.message : String(error)
+								}`,
+							}
+						: {
+								status: "failed",
+								action: latestOnDisk.remediationAction,
+								idempotencyKey: latestDispatch?.idempotencyKey ?? null,
+								attemptCount: latestDispatch?.attemptCount ?? 0,
+								lastAttemptAtIso: attemptStartedIso,
+								dispatchedAtIso: null,
+								targetTaskId: latestDispatch?.targetTaskId ?? null,
+								errorSummary: `告警回执预登记写盘失败，已中止外部派单以防重试风暴：${
+									error instanceof Error ? error.message : String(error)
+								}`,
+								reason: null,
+								deliveryStatus: null,
+							},
+					alertPath: paths.alertFilePath,
+				};
+			}
+			if (!leasePersisted) {
+				const latestAfterLeaseSkip = await readMainlineTrainAlertRecord(paths.alertFilePath);
+				return {
+					dispatch: latestAfterLeaseSkip?.remediationDispatch ?? currentDispatch,
+					alertPath: latestAfterLeaseSkip ? paths.alertFilePath : existingAlertPath,
+				};
+			}
+
+			let nextDispatch: MainlineTrainAlertRemediationDispatch;
+			try {
+				nextDispatch = await dispatchAlertRemediation({
+					canonicalRepositoryPath: canonicalRepoRoot,
+					alert: latestOnDisk,
+					policy,
+					env,
+					deps: {
+						now,
+						...(resolveLocalTaskContextForDispatch
+							? { resolveLocalTaskContext: resolveLocalTaskContextForDispatch }
+							: {}),
+						...(options.deps?.cliCommandRunner ? { cliCommandRunner: options.deps.cliCommandRunner } : {}),
+						...(options.deps?.resolveKanbanCli ? { resolveKanbanCli: options.deps.resolveKanbanCli } : {}),
+					},
+				});
+			} catch (error) {
+				const catchNowMs = now();
+				const catchNowIso = new Date(catchNowMs).toISOString();
+				if (isPendingRecheck) {
+					const deadlineMs = latestDispatch.pendingDeliveryDeadlineAtIso
+						? Date.parse(latestDispatch.pendingDeliveryDeadlineAtIso)
+						: NaN;
+					const shouldFinalizePendingTimeout =
+						(Number.isFinite(deadlineMs) && catchNowMs >= deadlineMs) ||
+						(reservedPendingRecheckCount ?? 0) >= MAX_PENDING_DELIVERY_RECHECK_ATTEMPTS;
+					nextDispatch = shouldFinalizePendingTimeout
+						? {
+								...latestDispatch,
+								status: "failed",
+								lastAttemptAtIso: catchNowIso,
+								dispatchedAtIso: null,
+								pendingRecheckCount: reservedPendingRecheckCount,
+								deliveryStatus: "pending_recheck_timeout",
+								errorSummary: `待确认消息对账超时且发生异常，已落定终态：${
+									error instanceof Error ? error.message : String(error)
+								}`,
+								reason: null,
+							}
+						: {
+								...latestDispatch,
+								lastAttemptAtIso: catchNowIso,
+								pendingRecheckCount: reservedPendingRecheckCount,
+								reason: `待确认消息对账抛出异常，保留待确认态待下轮冷却重试：${
+									error instanceof Error ? error.message : String(error)
+								}`,
+							};
+				} else {
+					nextDispatch = {
+						status: "failed",
+						action: latestOnDisk.remediationAction,
+						idempotencyKey: latestDispatch?.idempotencyKey ?? null,
+						attemptCount: reservedAttemptCount,
+						lastAttemptAtIso: catchNowIso,
+						dispatchedAtIso: null,
+						targetTaskId: latestDispatch?.targetTaskId ?? null,
+						errorSummary: `告警处置调度器抛出未预期异常：${error instanceof Error ? error.message : String(error)}`,
+						reason: null,
+						deliveryStatus: null,
+					};
+				}
+			}
+
+			const normalizedNextDispatch: MainlineTrainAlertRemediationDispatch = {
+				...nextDispatch,
+				attemptCount: isPendingRecheck
+					? nextDispatch.attemptCount
+					: Math.max(nextDispatch.attemptCount, reservedAttemptCount),
+				...(reservedPendingRecheckCount !== undefined
+					? { pendingRecheckCount: Math.max(nextDispatch.pendingRecheckCount ?? 0, reservedPendingRecheckCount) }
+					: {}),
+			};
+
+			// 经与新失败落盘/绿灯解警共用的短锁原子校验并回写，零 TOCTOU 覆写窗口；写盘异常绝不静默吞错返成功
+			try {
+				await mutateAlertRecordAtomically(
+					paths.alertStateLockDatabasePath,
+					paths.alertFilePath,
+					(current) => {
+						if (!current || current.status !== "open" || current.runId !== targetAlertRunId) return null;
+						return {
+							...current,
+							remediationDispatch: normalizedNextDispatch,
+							updatedAtIso: new Date(now()).toISOString(),
+						} satisfies MainlineTrainAlertRecord;
+					},
+					writeAlertRecord,
+				);
+				return { dispatch: normalizedNextDispatch, alertPath: paths.alertFilePath };
+			} catch (error) {
+				return {
+					dispatch: {
+						...normalizedNextDispatch,
+						status: "failed",
+						dispatchedAtIso: null,
+						errorSummary: `告警回执写盘持久化失败（原派单状态=${normalizedNextDispatch.status}）：${
+							error instanceof Error ? error.message : String(error)
+						}`,
+						reason: null,
+					},
+					alertPath: paths.alertFilePath,
+				};
+			}
+		} finally {
+			await alertLock.release().catch(() => {});
+		}
+	};
 	const executeTrain =
 		options.deps?.executeTrain ??
 		((input) =>
@@ -702,7 +1463,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 
 	const initialWatermark = await readWatermark(initialRuntimeEnv.platformKey);
 	const initialLatestRun = await readLatestRun(initialRuntimeEnv.platformKey);
-	const initialAlert = await readAlertRecord(paths.alertFilePath);
+	const initialAlert = await readMainlineTrainAlertRecord(paths.alertFilePath);
 
 	if (
 		initialWatermark &&
@@ -715,7 +1476,10 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		}) &&
 		initialLatestRun?.status !== "failed"
 	) {
-		const resolvedStaleAlert = await resolveStaleOpenAlertIfNeeded(initialAlert, initialWatermark.trainRunId);
+		const resolvedStaleAlert = await resolveStaleOpenAlertIfNeeded(initialAlert, initialWatermark.trainRunId, {
+			commitSha: initialWatermark.lastGreenCommitSha,
+			verifiedAtIso: initialWatermark.verifiedAtIso,
+		});
 		return {
 			outcome: "already_green",
 			baseRef: options.baseRef,
@@ -725,6 +1489,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			lastRunId: initialWatermark.trainRunId,
 			alertPath: resolvedStaleAlert ? paths.alertFilePath : null,
 			triage: null,
+			remediationDispatch: null,
 			stateFilePath: paths.stateFilePath,
 		};
 	}
@@ -738,6 +1503,14 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			latestRun: initialLatestRun,
 		});
 		if (failedMatch.matched) {
+			const remediationOutcome = await attemptOpenAlertRemediationDispatchIfEligible({
+				expectedRunId: failedMatch.runId,
+				observedAlert: initialAlert,
+				latestFailedRun: initialLatestRun,
+				snapshot: initialSnapshot,
+				runtimeEnv: initialRuntimeEnv,
+				isFreshFailureRecord: false,
+			});
 			return {
 				outcome: "already_failed_recorded",
 				baseRef: options.baseRef,
@@ -745,8 +1518,9 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				observedBaseSha: initialSnapshot.commitSha,
 				runsExecuted: 0,
 				lastRunId: failedMatch.runId,
-				alertPath: initialAlert ? paths.alertFilePath : null,
+				alertPath: remediationOutcome.alertPath ?? (initialAlert ? paths.alertFilePath : null),
 				triage: null,
+				remediationDispatch: remediationOutcome.dispatch,
 				stateFilePath: paths.stateFilePath,
 			};
 		}
@@ -797,15 +1571,42 @@ export async function runDebouncedMainlineTestTrainTrigger(
 
 	let runsExecuted = 0;
 	let lastRunId: string | null = null;
+	let lastFreshFailedRunId: string | null = null;
 	let lastOutcome: DebouncedTrainTriggerResult["outcome"] = "completed_already_green";
 	let lastTriage: AutoTriageSummary | null = null;
 	let lastAlertPath: string | null = null;
 	let latestObservedBaseSha = initialSnapshot.commitSha;
 
+	const finalizeAfterCoordinatorExit = async (): Promise<MainlineTrainAlertRemediationDispatch | null> => {
+		if (options.dryRun) return null;
+		const shouldDispatchFreshFailure = lastFreshFailedRunId !== null;
+		const shouldHandleAlreadyFailed = lastOutcome === "already_failed_recorded";
+		if (!shouldDispatchFreshFailure && !shouldHandleAlreadyFailed) {
+			return null;
+		}
+		const latestAlertAfterUnlock = await readMainlineTrainAlertRecord(paths.alertFilePath);
+		const currentSnapshot = readBaseSnapshot();
+		const currentEnv = readCurrentRuntimeEnv();
+		const latestRunAfterExit = shouldHandleAlreadyFailed ? await readLatestRun(initialRuntimeEnv.platformKey) : null;
+		const outcome = await attemptOpenAlertRemediationDispatchIfEligible({
+			expectedRunId: shouldDispatchFreshFailure ? lastFreshFailedRunId : lastRunId,
+			observedAlert: latestAlertAfterUnlock,
+			latestFailedRun: latestRunAfterExit,
+			snapshot: currentSnapshot,
+			runtimeEnv: currentEnv,
+			isFreshFailureRecord: shouldDispatchFreshFailure,
+		});
+		if (outcome.alertPath && !lastAlertPath) {
+			lastAlertPath = outcome.alertPath;
+		}
+		return outcome.dispatch;
+	};
+
 	// 外层循环用于关闭窗口 TOCTOU 复检：释放内核锁后若立刻发现新到达的未消费请求，重新抢锁接续
 	for (;;) {
 		const lockResult = await acquireCoordinatorLock(paths.lockDatabasePath);
 		if (!lockResult.acquired) {
+			const remediationDispatch = runsExecuted > 0 ? await finalizeAfterCoordinatorExit() : null;
 			return {
 				outcome: runsExecuted > 0 ? lastOutcome : "coalesced_into_active_coordinator",
 				baseRef: options.baseRef,
@@ -815,6 +1616,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 				lastRunId,
 				alertPath: lastAlertPath,
 				triage: lastTriage,
+				...(runsExecuted > 0 ? { remediationDispatch } : {}),
 				stateFilePath: paths.stateFilePath,
 			};
 		}
@@ -875,7 +1677,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 					const effectiveForceRerun = forceRerunFailed || Boolean(currentTriggerState?.forceRerunRequested);
 					const currentWatermark = await readWatermark(initialRuntimeEnv.platformKey);
 					const currentLatestRun = await readLatestRun(initialRuntimeEnv.platformKey);
-					const currentAlert = await readAlertRecord(paths.alertFilePath);
+					const currentAlert = await readMainlineTrainAlertRecord(paths.alertFilePath);
 
 					if (
 						currentWatermark &&
@@ -888,12 +1690,18 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						}) &&
 						currentLatestRun?.status !== "failed"
 					) {
-						if (await resolveStaleOpenAlertIfNeeded(currentAlert, currentWatermark.trainRunId)) {
+						if (
+							await resolveStaleOpenAlertIfNeeded(currentAlert, currentWatermark.trainRunId, {
+								commitSha: currentWatermark.lastGreenCommitSha,
+								verifiedAtIso: currentWatermark.verifiedAtIso,
+							})
+						) {
 							lastAlertPath = paths.alertFilePath;
 						}
 						trainOutput = null;
 						verifiedWithoutRun = true;
 						verifiedAlreadyGreen = true;
+						lastFreshFailedRunId = null;
 						lastOutcome = "completed_already_green";
 						lastRunId = currentWatermark.trainRunId;
 						break;
@@ -910,6 +1718,8 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						if (failedMatch.matched) {
 							trainOutput = null;
 							verifiedWithoutRun = true;
+							// 后续迭代在更新提交上命中已记录失败时清空旧提交的 lastFreshFailedRunId，防错派过时提交
+							lastFreshFailedRunId = null;
 							lastOutcome = "already_failed_recorded";
 							lastRunId = failedMatch.runId;
 							lastAlertPath = currentAlert ? paths.alertFilePath : lastAlertPath;
@@ -954,6 +1764,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						latestObservedBaseSha = trainResult.runRecord.targetCommitSha;
 						if (trainResult.outcome === "failed") {
 							lastOutcome = "completed_failed";
+							lastFreshFailedRunId = trainResult.runRecord.runId;
 							const alertRecord: MainlineTrainAlertRecord = {
 								schemaVersion: 1,
 								status: "open",
@@ -968,22 +1779,64 @@ export async function runDebouncedMainlineTestTrainTrigger(
 								triageReportPath: trainOutput.triage?.reportPath ?? trainResult.runRecord.triageReportPath,
 								remediationAction: trainOutput.triage?.remediationAction ?? null,
 								remediationReason: trainOutput.triage?.remediationReason ?? null,
+								failedRunConcludedAtIso: trainResult.runRecord.concludedAtIso,
 								updatedAtIso: new Date(now()).toISOString(),
 								resolvedByRunId: null,
 							};
-							await writeJsonAtomically(paths.alertFilePath, alertRecord);
+							await mutateAlertRecordAtomically(
+								paths.alertStateLockDatabasePath,
+								paths.alertFilePath,
+								(current) => {
+									// 若运行器先公布 latestRunId 后并发巡检已为同一 runId 补建告警并完成派单或已被解警，
+									// 保留其既有状态与 remediationDispatch，绝不清空已登记的尝试次数与回执
+									if (current && current.runId === alertRecord.runId) {
+										if (current.status === "resolved") return null;
+										return {
+											...alertRecord,
+											...(current.remediationDispatch
+												? { remediationDispatch: current.remediationDispatch }
+												: {}),
+										} satisfies MainlineTrainAlertRecord;
+									}
+									return alertRecord;
+								},
+								writeAlertRecord,
+							);
 							lastAlertPath = paths.alertFilePath;
 						} else {
 							lastOutcome =
 								trainResult.outcome === "already_green" ? "completed_already_green" : "completed_passed";
-							const prevAlert = await readAlertRecord(paths.alertFilePath);
-							if (prevAlert && prevAlert.status === "open") {
-								await writeJsonAtomically(paths.alertFilePath, {
-									...prevAlert,
-									status: "resolved",
-									updatedAtIso: new Date(now()).toISOString(),
-									resolvedByRunId: trainResult.runRecord.runId,
-								} satisfies MainlineTrainAlertRecord);
+							lastFreshFailedRunId = null;
+							const greenConcludedMs = Date.parse(trainResult.runRecord.concludedAtIso);
+							const resolved = await mutateAlertRecordAtomically(
+								paths.alertStateLockDatabasePath,
+								paths.alertFilePath,
+								(prevAlert) => {
+									if (!prevAlert || prevAlert.status !== "open") return null;
+									// 使用不可变的 failedRunConcludedAtIso（绝不用会随对账刷新的 updatedAtIso）保护晚于本趟绿灯落盘的新红灯
+									if (
+										prevAlert.targetCommitSha !== trainResult.runRecord.targetCommitSha &&
+										prevAlert.failedRunConcludedAtIso
+									) {
+										const prevFailedMs = Date.parse(prevAlert.failedRunConcludedAtIso);
+										if (
+											Number.isFinite(prevFailedMs) &&
+											Number.isFinite(greenConcludedMs) &&
+											prevFailedMs > greenConcludedMs
+										) {
+											return null;
+										}
+									}
+									return {
+										...prevAlert,
+										status: "resolved",
+										updatedAtIso: new Date(now()).toISOString(),
+										resolvedByRunId: trainResult.runRecord.runId,
+									} satisfies MainlineTrainAlertRecord;
+								},
+								writeAlertRecord,
+							);
+							if (resolved.updated) {
 								lastAlertPath = paths.alertFilePath;
 							}
 						}
@@ -1029,7 +1882,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 					const effectiveForceRerunPostRun = forceRerunFailed || Boolean(postRunState?.forceRerunRequested);
 					const postWatermark = await readWatermark(initialRuntimeEnv.platformKey);
 					const postLatestRun = await readLatestRun(initialRuntimeEnv.platformKey);
-					const postAlert = await readAlertRecord(paths.alertFilePath);
+					const postAlert = await readMainlineTrainAlertRecord(paths.alertFilePath);
 					const postAlreadyGreen =
 						postWatermark !== null &&
 						isWatermarkAlreadyGreenForSnapshot({
@@ -1041,21 +1894,34 @@ export async function runDebouncedMainlineTestTrainTrigger(
 						}) &&
 						postLatestRun?.status !== "failed";
 					if (postAlreadyGreen) {
-						if (await resolveStaleOpenAlertIfNeeded(postAlert, postWatermark.trainRunId)) {
+						lastFreshFailedRunId = null;
+						if (
+							await resolveStaleOpenAlertIfNeeded(postAlert, postWatermark.trainRunId, {
+								commitSha: postWatermark.lastGreenCommitSha,
+								verifiedAtIso: postWatermark.verifiedAtIso,
+							})
+						) {
 							lastAlertPath = paths.alertFilePath;
 						}
 					}
-					const postAlreadyFailed =
-						!effectiveForceRerunPostRun &&
-						isSnapshotAlreadyRecordedFailed({
-							snapshot: postRunSnapshot,
-							environmentKeySha256: postRuntimeEnv.environmentKeySha256,
-							webEnvironmentKeySha256: postRuntimeEnv.webEnvironmentKeySha256,
-							alert: postAlert,
-							latestRun: postLatestRun,
-						}).matched;
+					const postFailedMatch = !effectiveForceRerunPostRun
+						? isSnapshotAlreadyRecordedFailed({
+								snapshot: postRunSnapshot,
+								environmentKeySha256: postRuntimeEnv.environmentKeySha256,
+								webEnvironmentKeySha256: postRuntimeEnv.webEnvironmentKeySha256,
+								alert: postAlert,
+								latestRun: postLatestRun,
+							})
+						: { matched: false, runId: null };
+					const postAlreadyFailed = postFailedMatch.matched;
 
 					if (postAlreadyGreen || postAlreadyFailed) {
+						// 无论上一轮是绿灯通过还是旧提交红灯，只要新提交命中已记录失败且不同于本轮新落盘 runId，均切换为 already_failed_recorded
+						if (postAlreadyFailed && postFailedMatch.runId && postFailedMatch.runId !== lastFreshFailedRunId) {
+							lastFreshFailedRunId = null;
+							lastOutcome = "already_failed_recorded";
+							lastRunId = postFailedMatch.runId;
+						}
 						if (postRunState && postRunState.lastConsumedGeneration < postRunState.requestGeneration) {
 							await advanceConsumedGenerationAfterVerifiedNoop({
 								stateLockDatabasePath: paths.stateLockDatabasePath,
@@ -1114,7 +1980,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		const effectiveForceRerunAfterUnlock = forceRerunFailed || Boolean(stateAfterUnlock?.forceRerunRequested);
 		const watermarkAfterUnlock = await readWatermark(initialRuntimeEnv.platformKey);
 		const latestRunAfterUnlock = await readLatestRun(initialRuntimeEnv.platformKey);
-		const alertAfterUnlock = await readAlertRecord(paths.alertFilePath);
+		const alertAfterUnlock = await readMainlineTrainAlertRecord(paths.alertFilePath);
 		const alreadyGreenAfterUnlock =
 			watermarkAfterUnlock !== null &&
 			isWatermarkAlreadyGreenForSnapshot({
@@ -1126,7 +1992,13 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			}) &&
 			latestRunAfterUnlock?.status !== "failed";
 		if (alreadyGreenAfterUnlock) {
-			if (await resolveStaleOpenAlertIfNeeded(alertAfterUnlock, watermarkAfterUnlock.trainRunId)) {
+			lastFreshFailedRunId = null;
+			if (
+				await resolveStaleOpenAlertIfNeeded(alertAfterUnlock, watermarkAfterUnlock.trainRunId, {
+					commitSha: watermarkAfterUnlock.lastGreenCommitSha,
+					verifiedAtIso: watermarkAfterUnlock.verifiedAtIso,
+				})
+			) {
 				lastAlertPath = paths.alertFilePath;
 			}
 			if (hasPendingAfterUnlock && stateAfterUnlock) {
@@ -1140,16 +2012,21 @@ export async function runDebouncedMainlineTestTrainTrigger(
 			}
 			break;
 		}
-		if (
-			!effectiveForceRerunAfterUnlock &&
-			isSnapshotAlreadyRecordedFailed({
-				snapshot: snapshotAfterUnlock,
-				environmentKeySha256: runtimeEnvAfterUnlock.environmentKeySha256,
-				webEnvironmentKeySha256: runtimeEnvAfterUnlock.webEnvironmentKeySha256,
-				alert: alertAfterUnlock,
-				latestRun: latestRunAfterUnlock,
-			}).matched
-		) {
+		const unlockFailedMatch = !effectiveForceRerunAfterUnlock
+			? isSnapshotAlreadyRecordedFailed({
+					snapshot: snapshotAfterUnlock,
+					environmentKeySha256: runtimeEnvAfterUnlock.environmentKeySha256,
+					webEnvironmentKeySha256: runtimeEnvAfterUnlock.webEnvironmentKeySha256,
+					alert: alertAfterUnlock,
+					latestRun: latestRunAfterUnlock,
+				})
+			: { matched: false, runId: null };
+		if (unlockFailedMatch.matched) {
+			if (unlockFailedMatch.runId && unlockFailedMatch.runId !== lastFreshFailedRunId) {
+				lastFreshFailedRunId = null;
+				lastOutcome = "already_failed_recorded";
+				lastRunId = unlockFailedMatch.runId;
+			}
 			if (hasPendingAfterUnlock && stateAfterUnlock) {
 				await advanceConsumedGenerationAfterVerifiedNoop({
 					stateLockDatabasePath: paths.stateLockDatabasePath,
@@ -1174,6 +2051,8 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		}
 	}
 
+	const finalRemediationDispatch = await finalizeAfterCoordinatorExit();
+
 	return {
 		outcome: lastOutcome,
 		baseRef: options.baseRef,
@@ -1183,6 +2062,7 @@ export async function runDebouncedMainlineTestTrainTrigger(
 		lastRunId,
 		alertPath: lastAlertPath,
 		triage: lastTriage,
+		remediationDispatch: finalRemediationDispatch,
 		stateFilePath: paths.stateFilePath,
 	};
 }

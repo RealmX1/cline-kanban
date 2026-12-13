@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { isTaskCardShelved } from "../core/task-shelving-state";
 import {
 	getWorkspacesRootPath,
 	loadWorkspaceBoardById,
@@ -154,7 +155,7 @@ export function createReadOnlyLocalTaskContextResolver(workspaceResolution: Cano
 				return {
 					taskId,
 					columnId: matchedColumnId,
-					isShelved: Boolean(matchedCard.taskShelvingState),
+					isShelved: isTaskCardShelved(matchedCard),
 					hasExplicitUserStop,
 					taskPeerInstanceOwnershipTransfer: matchedCard.taskPeerInstanceOwnershipTransfer,
 				};
@@ -162,7 +163,7 @@ export function createReadOnlyLocalTaskContextResolver(workspaceResolution: Cano
 				return {
 					taskId,
 					columnId: matchedColumnId,
-					isShelved: Boolean(matchedCard.taskShelvingState),
+					isShelved: isTaskCardShelved(matchedCard),
 					hasExplicitUserStop: false,
 					stopCheckUnavailable: true,
 					taskPeerInstanceOwnershipTransfer: matchedCard.taskPeerInstanceOwnershipTransfer,

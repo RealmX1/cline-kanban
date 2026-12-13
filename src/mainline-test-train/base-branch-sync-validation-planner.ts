@@ -13,6 +13,32 @@ import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-
 
 const SERIAL_INTEGRATION_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
 
+export const alertRemediationDispatchPolicySchema = z.object({
+	enabled: z.boolean().default(true),
+	autoStartMonitorFixTask: z.boolean().default(true),
+	monitorFixTaskStartInPlanMode: z.boolean().default(false),
+	maxRetryAttempts: z.number().int().nonnegative().default(3),
+	retryCooldownMinutes: z.number().nonnegative().default(15),
+});
+export type AlertRemediationDispatchPolicy = z.infer<typeof alertRemediationDispatchPolicySchema>;
+export type AlertRemediationDispatchPolicyInput = z.input<typeof alertRemediationDispatchPolicySchema>;
+
+export const DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY: Readonly<AlertRemediationDispatchPolicy> = {
+	enabled: true,
+	autoStartMonitorFixTask: true,
+	monitorFixTaskStartInPlanMode: false,
+	maxRetryAttempts: 3,
+	retryCooldownMinutes: 15,
+};
+
+export const FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY: Readonly<AlertRemediationDispatchPolicy> = {
+	enabled: false,
+	autoStartMonitorFixTask: false,
+	monitorFixTaskStartInPlanMode: false,
+	maxRetryAttempts: 0,
+	retryCooldownMinutes: 15,
+};
+
 export const mainlineTestTrainPolicyFileSchema = z.object({
 	schemaVersion: z.number().int().positive(),
 	enabled: z.boolean(),
@@ -32,8 +58,51 @@ export const mainlineTestTrainPolicyFileSchema = z.object({
 	contractFastGateRequiredTests: z.array(z.string()).optional(),
 	highBlastRadiusPathGlobs: z.array(z.string()).optional(),
 	platformSpecificPathGlobs: z.array(z.string()).optional(),
+	alertRemediationDispatch: alertRemediationDispatchPolicySchema.optional(),
 });
 export type MainlineTestTrainPolicyFile = z.infer<typeof mainlineTestTrainPolicyFileSchema>;
+
+export function resolveAlertRemediationDispatchPolicy(
+	policy?: Pick<MainlineTestTrainPolicyFile, "enabled" | "alertRemediationDispatch"> | null,
+): AlertRemediationDispatchPolicy {
+	if (!policy) {
+		return { ...DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY };
+	}
+	const baseResolved = policy.alertRemediationDispatch
+		? alertRemediationDispatchPolicySchema.safeParse(policy.alertRemediationDispatch)
+		: null;
+	const resolved = baseResolved
+		? baseResolved.success
+			? baseResolved.data
+			: { ...FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY }
+		: { ...DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY };
+	// 顶层主线测试列车总开关关闭时，联动停用自动处置派单
+	if (policy.enabled === false) {
+		return {
+			...resolved,
+			enabled: false,
+		};
+	}
+	return resolved;
+}
+
+export function readAlertRemediationDispatchPolicyFromRepo(repoRoot: string): AlertRemediationDispatchPolicy {
+	const policyPath = join(repoRoot, "test", "mainline-test-train-policy.json");
+	if (!existsSync(policyPath)) {
+		return { ...DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY };
+	}
+	try {
+		const parsed = mainlineTestTrainPolicyFileSchema.safeParse(JSON.parse(readFileSync(policyPath, "utf8")));
+		if (!parsed.success) {
+			// 策略文件存在但 schema 非法时按 fail-closed 停用自动派单，绝不反向开启被关闭的开关
+			return { ...FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY };
+		}
+		return resolveAlertRemediationDispatchPolicy(parsed.data);
+	} catch {
+		// 策略文件存在但 JSON 损坏或读取异常时按 fail-closed 停用自动派单
+		return { ...FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY };
+	}
+}
 
 export interface AffectedChecksJsonPlanInput {
 	changedFiles: readonly string[];
