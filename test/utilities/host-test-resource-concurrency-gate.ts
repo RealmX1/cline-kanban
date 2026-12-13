@@ -78,6 +78,52 @@ export const HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR = "KANBAN_RVF_REVIEWER_SESSI
 export const HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR = "KANBAN_ALLOW_FULL_TEST_SUITE";
 export const HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR = "KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID";
 
+export const STAGED_FULL_ROOT_TEST_PROJECTS = [
+	"precommit-safe",
+	"runtime-integration-parallel",
+	"runtime-integration-serial",
+] as const;
+
+export type StagedFullRootTestProjectName = (typeof STAGED_FULL_ROOT_TEST_PROJECTS)[number];
+
+export interface CanaryStructuredOutcome {
+	exitCode: number;
+	originalChildExitCode: number | null;
+	originalChildSignal: NodeJS.Signals | null;
+	spawnError: boolean;
+	canaryDrifted: boolean;
+	postSlotBaselineMatched: boolean | null;
+	postExecBaselineMatched: boolean | null;
+}
+
+export function readCanaryStructuredOutcome(outcomeFilePath: string): CanaryStructuredOutcome | null {
+	try {
+		if (!existsSync(outcomeFilePath)) return null;
+		const parsed = JSON.parse(readFileSync(outcomeFilePath, "utf8")) as Partial<CanaryStructuredOutcome>;
+		if (
+			typeof parsed.exitCode !== "number" ||
+			typeof parsed.spawnError !== "boolean" ||
+			typeof parsed.canaryDrifted !== "boolean"
+		) {
+			return null;
+		}
+		return {
+			exitCode: parsed.exitCode,
+			originalChildExitCode: typeof parsed.originalChildExitCode === "number" ? parsed.originalChildExitCode : null,
+			originalChildSignal:
+				typeof parsed.originalChildSignal === "string" ? (parsed.originalChildSignal as NodeJS.Signals) : null,
+			spawnError: parsed.spawnError,
+			canaryDrifted: parsed.canaryDrifted,
+			postSlotBaselineMatched:
+				typeof parsed.postSlotBaselineMatched === "boolean" ? parsed.postSlotBaselineMatched : null,
+			postExecBaselineMatched:
+				typeof parsed.postExecBaselineMatched === "boolean" ? parsed.postExecBaselineMatched : null,
+		};
+	} catch {
+		return null;
+	}
+}
+
 export type FullTestSuiteGuardTarget = "root-vitest" | "web-vitest" | "check-command";
 
 export interface FullTestSuiteExecutionGuardResult {

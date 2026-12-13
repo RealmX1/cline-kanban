@@ -60,7 +60,9 @@ describe("任务原文件读取", () => {
 		for (const [name, contents] of files) {
 			const opened = await openTaskRegularFile(root, name);
 			try {
-				expect(await opened.handle.readFile()).toEqual(contents);
+				const actual = await opened.handle.readFile();
+				expect(actual.length, name).toBe(contents.length);
+				expect(actual.equals(contents), name).toBe(true);
 			} finally {
 				await opened.handle.close();
 			}

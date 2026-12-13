@@ -8,6 +8,7 @@ import { RUNTIME_AGENT_CATALOG } from "../../../src/core/agent-catalog";
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { resolveCreationStartupSettings } from "../../../src/core/creation-startup-settings";
 import { selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance } from "../../../src/core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
+import { buildShellCommandLine } from "../../../src/core/shell";
 import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../../../src/core/submitted-prompt-text-receipt-equality";
 import { renderTaskInitialPromptAuthoringAndStartupSettingsGuidance } from "../../../src/core/task-initial-prompt-authoring-and-startup-settings-guidance";
 import type * as TaskSessionStartDiagnosticsModule from "../../../src/diagnostics/task-session-start-diagnostics-logger";
@@ -484,6 +485,7 @@ it("takes Antigravity status and identity from the current PTY and restarts each
 });
 
 function setKanbanProcessContext(): void {
+	vi.stubEnv("KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH", undefined);
 	process.argv = ["node", "/Users/example/repo/dist/cli.js"];
 	process.execArgv = [];
 	Object.defineProperty(process, "execPath", {
@@ -871,7 +873,24 @@ describe("prepareAgentLaunch hook strategies", () => {
 		expect(
 			launch.args[appendPromptIndex + 1].split(renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()),
 		).toHaveLength(2);
-		expect(launch.args[appendPromptIndex + 1]).toContain('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"');
+		expect(launch.args[appendPromptIndex + 1]).toContain(
+			buildShellCommandLine("/usr/local/bin/node", ["/Users/example/repo/dist/cli.js"]),
+		);
+
+		if (process.platform !== "win32") {
+			vi.stubEnv("KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH", "/runtime/bin/kanban");
+			const boundLaunch = await prepareAgentLaunch({
+				taskId: "__home_agent__:workspace-1:claude",
+				agentId: "claude",
+				binary: "claude",
+				args: [],
+				cwd: "/tmp",
+				prompt: "",
+			});
+			const boundAppendPromptIndex = boundLaunch.args.indexOf("--append-system-prompt");
+			expect(boundAppendPromptIndex).toBeGreaterThanOrEqual(0);
+			expect(boundLaunch.args[boundAppendPromptIndex + 1]).toContain('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"');
+		}
 	});
 
 	it("appends Kanban sidebar instructions for home Codex sessions", async () => {
@@ -892,8 +911,25 @@ describe("prepareAgentLaunch hook strategies", () => {
 		expect(
 			JSON.parse(developerInstructions[0]).split(renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()),
 		).toHaveLength(2);
-		expect(JSON.parse(developerInstructions[0])).toContain('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"');
+		expect(JSON.parse(developerInstructions[0])).toContain(
+			buildShellCommandLine("/usr/local/bin/node", ["/Users/example/repo/dist/cli.js"]),
+		);
 		expect(getCodexConfigOverrideValues(launch.args, "check_for_update_on_startup")).toEqual(["false"]);
+
+		if (process.platform !== "win32") {
+			vi.stubEnv("KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH", "/runtime/bin/kanban");
+			const boundLaunch = await prepareAgentLaunch({
+				taskId: "__home_agent__:workspace-1:codex",
+				agentId: "codex",
+				binary: "codex",
+				args: [],
+				cwd: "/tmp",
+				prompt: "",
+			});
+			const boundDeveloperInstructions = getCodexConfigOverrideValues(boundLaunch.args, "developer_instructions");
+			expect(boundDeveloperInstructions).toHaveLength(1);
+			expect(JSON.parse(boundDeveloperInstructions[0])).toContain('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"');
+		}
 	});
 
 	it("disables Codex startup update checks for Kanban-launched sessions", async () => {
