@@ -213,6 +213,42 @@ vi.mock("@/runtime/runtime-config-query", () => ({
 	openFileOnHost: vi.fn(async () => undefined),
 }));
 
+vi.mock("@/runtime/subscription-quota-query", () => ({
+	fetchGatedSubscriptionQuotaForecast: vi.fn(async () => ({
+		generatedAtEpochMs: 1,
+		mode: "gated",
+		anySurfaced: false,
+		highestVisibilityState: "unavailable",
+		accounts: [],
+	})),
+	fetchSubscriptionQuotaDiagnosticsSnapshot: vi.fn(async () => ({
+		generatedAtEpochMs: 1,
+		mode: "diagnostics",
+		anySurfaced: false,
+		highestVisibilityState: "unavailable",
+		accounts: [],
+	})),
+	refreshSubscriptionQuotaNow: vi.fn(async () => ({
+		generatedAtEpochMs: 1,
+		mode: "gated",
+		anySurfaced: false,
+		highestVisibilityState: "unavailable",
+		accounts: [],
+	})),
+	fetchSubscriptionQuotaSettings: vi.fn(async () => ({
+		enabled: true,
+		defaultKOn: 1.75,
+		hysteresisExitDelta: 0.2,
+		minRemainingTopRatio: 0.05,
+		providerOverrides: {},
+	})),
+	saveSubscriptionQuotaSettings: vi.fn(async (settings) => settings),
+	listSubscriptionQuotaNotificationChannels: vi.fn(async () => []),
+	saveSubscriptionQuotaNotificationChannel: vi.fn(async () => ({})),
+	deleteSubscriptionQuotaNotificationChannel: vi.fn(async () => ({ deleted: true })),
+	testSubscriptionQuotaNotificationChannel: vi.fn(async () => ({ ok: true, error: null })),
+}));
+
 vi.mock("@/utils/notification-permission", () => ({
 	getBrowserNotificationPermission: () => "unsupported",
 	requestBrowserNotificationPermission: vi.fn(async () => "unsupported"),

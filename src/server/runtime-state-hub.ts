@@ -161,6 +161,7 @@ export interface CreateRuntimeStateHubDependencies {
 
 export interface RuntimeStateHub {
 	broadcastSystemLoadAndRuntimeStatusUpdated: (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot) => void;
+	broadcastSubscriptionQuotaForecastUpdated?: (revision: number) => void;
 	broadcastDailyWorkProgressStatisticsUpdated?: (
 		revision: number,
 		changedParts?: Array<"progress" | "token_usage">,
@@ -201,6 +202,8 @@ export interface RuntimeStateHub {
 			initialWorkspaceMetadataProbeScope: RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient | null;
 			// 浏览器点击「立即重试」重连时带上：穿透对端目录重试退避，立即重检所属实例。
 			forceRecheckPeerAvailability?: boolean;
+			// R1：为本机浏览器状态流握手下发 HttpOnly SameSite=Strict 会话 Cookie，绑定浏览器人类身份。
+			setCookieHeader?: string;
 		},
 	) => void;
 	// 对端入口（所属实例侧）鉴权通过后的只读状态流升级（/api/peer-state/ws）。
@@ -699,6 +702,14 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const runtimeStateWebSocketServer = new WebSocketServer({
 		noServer: true,
 		perMessageDeflate: RUNTIME_WEBSOCKET_COMPRESSION_OPTIONS,
+	});
+	const runtimeStateUpgradeSetCookieHeaderByRequest = new WeakMap<IncomingMessage, string>();
+	runtimeStateWebSocketServer.on("headers", (headers, request) => {
+		const cookieHeader = runtimeStateUpgradeSetCookieHeaderByRequest.get(request);
+		if (cookieHeader) {
+			headers.push(`Set-Cookie: ${cookieHeader}`);
+			runtimeStateUpgradeSetCookieHeaderByRequest.delete(request);
+		}
 	});
 
 	// ── 所属实例侧：对端只读状态流（/api/peer-state/ws） ──────────────────────────────────────────
@@ -1752,12 +1763,21 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	// 每个 workspace 最近一次资源快照消息（已序列化）：新客户端连上时补发。
 	const latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId = new Map<string, string>();
 	let latestSerializedSystemLoadAndRuntimeStatusMessage: string | null = null;
+	let latestSerializedSubscriptionQuotaForecastMessage: string | null = null;
 	const broadcastSystemLoadAndRuntimeStatusUpdated = (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot): void => {
 		const payload = { type: "system_load_and_runtime_status_updated", snapshot } satisfies RuntimeStateStreamMessage;
 		latestSerializedSystemLoadAndRuntimeStatusMessage = JSON.stringify(payload);
 		for (const client of runtimeStateClients) {
 			if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client))
 				sendSerializedRuntimeStateMessage(client, latestSerializedSystemLoadAndRuntimeStatusMessage);
+		}
+	};
+	const broadcastSubscriptionQuotaForecastUpdated = (revision: number): void => {
+		const payload = { type: "subscription_quota_forecast_updated", revision } satisfies RuntimeStateStreamMessage;
+		latestSerializedSubscriptionQuotaForecastMessage = JSON.stringify(payload);
+		for (const client of runtimeStateClients) {
+			if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client))
+				sendSerializedRuntimeStateMessage(client, latestSerializedSubscriptionQuotaForecastMessage);
 		}
 	};
 	const broadcastTaskResourceUsageSnapshotsUpdated = (
@@ -2363,6 +2383,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					releaseRuntimeStateClientFromAwaitingInitialSnapshot(client, workspace.projectId);
 					if (latestSerializedSystemLoadAndRuntimeStatusMessage !== null)
 						sendSerializedRuntimeStateMessage(client, latestSerializedSystemLoadAndRuntimeStatusMessage);
+					if (latestSerializedSubscriptionQuotaForecastMessage !== null)
+						sendSerializedRuntimeStateMessage(client, latestSerializedSubscriptionQuotaForecastMessage);
 
 					if (client.readyState !== WebSocket.OPEN) {
 						cleanupRuntimeStateClient(client);
@@ -2677,6 +2699,9 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		listTrackedConversationTaskSessionSummaries: collectTrackedConversationSummaries,
 		listTrackedConversationSessionsInterruptedByRuntimeExit,
 		handleUpgrade: (request, socket, head, context) => {
+			if (context.setCookieHeader) {
+				runtimeStateUpgradeSetCookieHeaderByRequest.set(request, context.setCookieHeader);
+			}
 			runtimeStateWebSocketServer.handleUpgrade(request, socket, head, (ws) => {
 				if (new URL(request.url ?? "/", "http://localhost").searchParams.get("stateProtocolVersion") === "2")
 					versionedStateByClient.set(ws, {
@@ -2808,6 +2833,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		broadcastQueuedTaskPromptDeliveriesUpdated,
 		broadcastTaskResourceUsageSnapshotsUpdated,
 		broadcastSystemLoadAndRuntimeStatusUpdated,
+		broadcastSubscriptionQuotaForecastUpdated,
 		closeBrowserConnectionsBecauseRuntimeIsRestarting: () => {
 			for (const client of runtimeStateClients) {
 				try {
