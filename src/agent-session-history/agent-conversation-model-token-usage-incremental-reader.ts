@@ -182,14 +182,28 @@ export function summarizeClaudeTranscriptTokenUsage(
 	return totals;
 }
 
+export interface CodexRolloutRateLimitsObservation {
+	rateLimitsPayload: Record<string, unknown>;
+	observedAtEpochMs: number | null;
+	rolloutPath: string;
+}
+
 export interface CodexRolloutTokenUsageAccumulatorState
 	extends TranscriptLinesSkippedForExceedingIncrementalReadBudgetTally {
 	latestTotals: AgentConversationModelTokenUsageTotals | null;
+	latestRateLimitsPayload: Record<string, unknown> | null;
+	latestRateLimitsObservedAtEpochMs: number | null;
 	modelIds: Set<string>;
 }
 
 export function createCodexRolloutTokenUsageAccumulatorState(): CodexRolloutTokenUsageAccumulatorState {
-	return { latestTotals: null, modelIds: new Set(), transcriptLinesSkippedForExceedingIncrementalReadBudgetCount: 0 };
+	return {
+		latestTotals: null,
+		latestRateLimitsPayload: null,
+		latestRateLimitsObservedAtEpochMs: null,
+		modelIds: new Set(),
+		transcriptLinesSkippedForExceedingIncrementalReadBudgetCount: 0,
+	};
 }
 
 export interface CodexTokenUsageBreakdown {
@@ -233,10 +247,23 @@ export function accumulateCodexRolloutRecordsIntoTokenUsage(
 		if (!totalTokenUsage) {
 			continue;
 		}
-		const primaryRateLimit = asRecord(asRecord(payload.rate_limits)?.primary);
+		const rateLimitsRecord = asRecord(payload.rate_limits);
+		const primaryRateLimit = asRecord(rateLimitsRecord?.primary);
 		const primaryUsedPercent = primaryRateLimit?.used_percent;
 		const contextWindowSize = info?.model_context_window;
 		const breakdown = readCodexTokenUsageBreakdown(totalTokenUsage);
+		if (rateLimitsRecord) {
+			state.latestRateLimitsPayload = rateLimitsRecord;
+			const rawTs = rolloutRecord.timestamp ?? payload.timestamp;
+			if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+				state.latestRateLimitsObservedAtEpochMs =
+					rawTs < 10_000_000_000 ? Math.round(rawTs * 1000) : Math.round(rawTs);
+			} else if (typeof rawTs === "string" && Number.isFinite(Date.parse(rawTs))) {
+				state.latestRateLimitsObservedAtEpochMs = Date.parse(rawTs);
+			} else {
+				state.latestRateLimitsObservedAtEpochMs = null;
+			}
+		}
 		state.latestTotals = {
 			cumulativeInputTokens: breakdown.uncachedInputTokens,
 			cumulativeCacheCreationInputTokens: breakdown.cacheWriteInputTokens,
@@ -359,7 +386,10 @@ export function resolveClaudeSubagentTranscriptDirectoryPath(transcriptPath: str
 // 每个 transcript 文件各自保留读取偏移与累积状态：长寿会话每次只读新增的字节。
 // maxIncrementalReadBytes 只为测试可调（默认沿用依赖包的单次读取预算）。
 export function createAgentConversationModelTokenUsageIncrementalReader(
-	options: { maxIncrementalReadBytes?: number } = {},
+	options: {
+		maxIncrementalReadBytes?: number;
+		onCodexRateLimitsObserved?: (observation: CodexRolloutRateLimitsObservation) => void;
+	} = {},
 ) {
 	const maxIncrementalReadBytes = options.maxIncrementalReadBytes ?? DEFAULT_MAX_INCREMENTAL_READ_BYTES;
 	const claudeFileStates = new Map<
@@ -430,6 +460,7 @@ export function createAgentConversationModelTokenUsageIncrementalReader(
 					fileState.accumulatorState = createCodexRolloutTokenUsageAccumulatorState();
 				}
 				fileState.sourceFileIdentity = sourceFileIdentity;
+				const previousRateLimitsRef = fileState.accumulatorState.latestRateLimitsPayload;
 				await readTranscriptFileIncrementally(
 					rolloutPath,
 					fileState,
@@ -438,6 +469,16 @@ export function createAgentConversationModelTokenUsageIncrementalReader(
 					maxIncrementalReadBytes,
 					source,
 				);
+				if (
+					fileState.accumulatorState.latestRateLimitsPayload &&
+					fileState.accumulatorState.latestRateLimitsPayload !== previousRateLimitsRef
+				) {
+					options.onCodexRateLimitsObserved?.({
+						rateLimitsPayload: fileState.accumulatorState.latestRateLimitsPayload,
+						observedAtEpochMs: fileState.accumulatorState.latestRateLimitsObservedAtEpochMs,
+						rolloutPath: logicalPath,
+					});
+				}
 			} finally {
 				await source.close();
 			}

@@ -7,6 +7,7 @@ import {
 	AGENT_SESSION_PTY_HOST_HOSTED_SESSION_KEY_ENVIRONMENT_VARIABLE_NAME,
 	AGENT_SESSION_PTY_HOST_SOCKET_PATH_ENVIRONMENT_VARIABLE_NAME,
 } from "../agent-session-pty-host/runtime-client/hosted-session-cli-client-requests-to-agent-session-pty-host";
+import { scrubQuotaControlPlaneEnvironmentVariables } from "../core/quota-blind-environment-scrubbing";
 
 export interface TerminalEnvironmentOptions {
 	forceColor: boolean;
@@ -79,5 +80,6 @@ export function buildTerminalEnvironment(
 		delete env.NO_COLOR;
 		delete env.NODE_DISABLE_COLORS;
 	}
-	return env;
+	// Quota-Blind 防线 L2：严禁向 PTY 子进程（Working Agents）暴露任何订阅配额控制面令牌或路径变量。
+	return scrubQuotaControlPlaneEnvironmentVariables(env);
 }

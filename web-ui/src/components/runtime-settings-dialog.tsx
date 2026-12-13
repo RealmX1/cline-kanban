@@ -22,6 +22,7 @@ import {
 	CircleDot,
 	ExternalLink,
 	FolderOpen,
+	Gauge,
 	GitCommit,
 	Network,
 	Palette,
@@ -44,6 +45,7 @@ import {
 	type RuntimeShortcutIconOption,
 	type RuntimeShortcutPickerIconId,
 } from "@/components/shared/runtime-shortcut-icons";
+import { SubscriptionQuotaSettingsSection } from "@/components/subscription-quota-settings-section";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -142,6 +144,7 @@ type SettingsNavId =
 	| "git-prompts"
 	| "notifications"
 	| "task-analysis"
+	| "subscription-quota"
 	| "agent-reliability"
 	| "appearance"
 	| "project";
@@ -155,6 +158,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	{ id: "git-prompts", label: "Git Prompts", icon: <GitCommit size={16} /> },
 	{ id: "notifications", label: "Notifications", icon: <Bell size={16} /> },
 	{ id: "task-analysis", label: "AI 与播报", icon: <Bot size={16} /> },
+	{ id: "subscription-quota", label: "订阅配额", icon: <Gauge size={16} /> },
 	{ id: "agent-reliability", label: "可靠性", icon: <PlugZap size={16} /> },
 	{ id: "appearance", label: "Appearance", icon: <Palette size={16} /> },
 	{ id: "project", label: "Project", icon: <FolderOpen size={16} /> },
@@ -1356,6 +1360,9 @@ function RuntimeSettingsDialogForm({
 
 					<div data-settings-section="task-analysis" />
 					<NotificationIntelligenceSettingsSection draft={notificationSettings} disabled={controlsDisabled} />
+
+					<div data-settings-section="subscription-quota" />
+					<SubscriptionQuotaSettingsSection open={open} disabled={controlsDisabled} />
 
 					{/* ---- 终端 agent 可靠性 ---- */}
 					<div data-settings-section="agent-reliability" />

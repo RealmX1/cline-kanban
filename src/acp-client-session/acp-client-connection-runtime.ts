@@ -14,6 +14,7 @@ import type {
 	RuntimeTaskAgentPermissionMode,
 } from "../core/api-contract";
 import { isPriorAgentConversationResumptionRequested } from "../core/prior-agent-conversation-resumption";
+import { scrubQuotaControlPlaneEnvironmentVariables } from "../core/quota-blind-environment-scrubbing";
 import { isBinaryAvailableOnPath } from "../terminal/command-discovery";
 import { type AcpAgentLaunchDefinition, requireAcpAgentLaunchDefinition } from "./acp-agent-launch-catalog";
 import {
@@ -198,7 +199,8 @@ export class AcpClientConnectionRuntime {
 		this.disposeStartingTaskConnection(input.taskId);
 		const child = spawn(spawnCommand.binary, [...spawnCommand.args, ...(input.systemPromptArguments ?? [])], {
 			cwd: input.cwd,
-			env: { ...process.env, ...input.env, ...spawnCommand.env },
+			// Quota-Blind 防线 L2：严禁向 ACP Working Agent 子进程透传配额控制面环境变量。
+			env: scrubQuotaControlPlaneEnvironmentVariables({ ...process.env, ...input.env, ...spawnCommand.env }),
 			stdio: ["pipe", "pipe", "pipe"],
 			// 独立进程组（POSIX）：agent 自己还会派生子进程（工具执行、语言服务器…），只对直接 child
 			// 发信号会把这些后代留成孤儿。有了独立 pgid 就能像 PTY 侧一样 `process.kill(-pid, …)` 覆盖整棵树。
