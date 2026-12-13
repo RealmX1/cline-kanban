@@ -4918,4 +4918,256 @@ describe.sequential("主会话交接的持久控制与会话身份", () => {
 			expect(f.prepareTranscriptNativeFork).toHaveBeenCalledTimes(1);
 			expect(f.prepareTranscriptNativeFork.mock.calls[0]?.[0].startInPlanMode).toBe(false);
 		}));
+
+	it("支持可选 modelId 透传至目标启动设置与 HANDOVER.md，缺省不覆盖，非法 modelId 报 BAD_REQUEST", async () =>
+		fixture(async (f) => {
+			const coordinator = f.create();
+			const prepared = await coordinator.prepare(f.scope, { taskId: "task-1" });
+			expect(prepared.targetAgentCapabilities?.find((c) => c.agentId === "codex")?.supportsModelOverride).toBe(true);
+			expect(prepared.targetAgentCapabilities?.find((c) => c.agentId === "antigravity")?.supportsModelOverride).toBe(
+				false,
+			);
+
+			await expect(
+				coordinator.request(f.scope, {
+					...request,
+					requestId: "aaaa1111-1111-4111-8111-111111111111",
+					destination: { kind: "new_agent_session", agentId: "antigravity" },
+					modelId: "gemini-4-neon-high",
+				}),
+			).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+			await expect(
+				coordinator.request(f.scope, {
+					...request,
+					requestId: "aaaa2222-2222-4222-8222-222222222222",
+					expectedMainTaskConversationSessionId: "wrong-main-session-id",
+					destination: { kind: "new_agent_session", agentId: "codex" },
+					modelId: "gpt-6.3-astra",
+				}),
+			).rejects.toMatchObject({ code: "CONFLICT" });
+
+			await coordinator.request(
+				f.scope,
+				{
+					...request,
+					requestId: "aaaa3333-3333-4333-8333-333333333333",
+					destination: { kind: "new_agent_session", agentId: "codex" },
+					modelId: "gpt-6.3-astra",
+					startNewTargetInPlanMode: true,
+					includeCodexPlanPrefix: true,
+				},
+				{
+					decodedCliActorClaimsRequestHeader: {
+						cliActorClaimsRequestHeaderStatus: "present",
+						claims: {
+							invokingKanbanCliCodeVersion: "1.0.0",
+							invokingProcessWorkingDirectory: f.scope.workspacePath,
+							claimedEnvironmentVariableValuesByName: {
+								KANBAN_HOOK_WORKSPACE_ID: f.scope.workspaceId,
+								KANBAN_TASK_ID: "task-orchestrator",
+								KANBAN_TASK_CONVERSATION_SESSION_ID: "task-orchestrator",
+							},
+						},
+					},
+					webUiPageLoadRequestOriginNonceVerificationStatus: "absent",
+				},
+			);
+			await coordinator.sweep();
+
+			const status = await coordinator.getStatus(f.scope, { taskId: "task-1" });
+			expect(status.record?.modelId).toBe("gpt-6.3-astra");
+			expect(f.startTaskSession).toHaveBeenCalledTimes(1);
+			expect(f.startTaskSession.mock.calls[0]?.[1]).toMatchObject({
+				agentId: "codex",
+				terminalAgentModelOverrideSettings: {
+					agentId: "codex",
+					modelId: "gpt-6.3-astra",
+				},
+			});
+			// 卡片同步写入新主会话模型覆盖，确保后续 Restart / 闲置回收自动续跑 / task resume 不会丢掉 --model。
+			const switchedCard = (await loadWorkspaceState(f.scope.workspacePath)).board.columns
+				.flatMap((column) => column.cards)
+				.find((card) => card.id === "task-1");
+			expect(switchedCard?.terminalAgentModelOverrideSettings).toEqual({
+				agentId: "codex",
+				modelId: "gpt-6.3-astra",
+			});
+			assert(status.record?.materialDirectoryPath);
+			const markdown = await readFile(join(status.record.materialDirectoryPath, "HANDOVER.md"), "utf8");
+			expect(markdown).toContain("codex / gpt-6.3-astra");
+
+			// 模拟首次交接进入 completed 后，再次交接且不指定 modelId 时，清除卡片上旧主会话遗留的模型覆盖（缺省不覆盖）。
+			const currentMainSessionId = switchedCard?.mainTaskConversationSessionId ?? "task-1";
+			await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((col) => ({
+						...col,
+						cards: col.cards.map((card) =>
+							card.id === "task-1" && card.taskMainSessionHandover
+								? {
+										...card,
+										taskMainSessionHandover: {
+											...card.taskMainSessionHandover,
+											status: "completed" as const,
+										},
+									}
+								: card,
+						),
+					})),
+				},
+				value: null,
+			}));
+			f.live[currentMainSessionId] = mergeSummaryWithFacets(f.live[currentMainSessionId] ?? f.source, {
+				turnOwner: "user",
+				liveness: "exited",
+				userTurnKind: "review",
+			});
+			await coordinator.request(f.scope, {
+				...request,
+				requestId: "aaaa3334-3334-4334-8334-333433343334",
+				expectedMainTaskConversationSessionId: currentMainSessionId,
+				destination: { kind: "new_agent_session", agentId: "claude" },
+			});
+			await coordinator.sweep();
+			const afterDefaultHandoverCard = (await loadWorkspaceState(f.scope.workspacePath)).board.columns
+				.flatMap((column) => column.cards)
+				.find((card) => card.id === "task-1");
+			expect(afterDefaultHandoverCard?.terminalAgentModelOverrideSettings).toBeUndefined();
+			expect(f.startTaskSession.mock.calls[1]?.[1]?.terminalAgentModelOverrideSettings).toBeUndefined();
+		}));
+
+	it("cancel 与 retry 校验 expectedHandoverId，retry 护栏拒绝 interrupt_blocking_sessions 且对 wait_until_ready 允许重试", async () =>
+		fixture(async (f) => {
+			f.live["task-1"] = mergeSummaryWithFacets(f.source, {
+				turnOwner: "agent",
+				liveness: "live",
+				userTurnKind: null,
+			});
+			const coordinator = f.create();
+			const cliEvidence = {
+				decodedCliActorClaimsRequestHeader: {
+					cliActorClaimsRequestHeaderStatus: "present" as const,
+					claims: {
+						invokingKanbanCliCodeVersion: "1.0.0",
+						invokingProcessWorkingDirectory: f.scope.workspacePath,
+						claimedEnvironmentVariableValuesByName: {
+							KANBAN_HOOK_WORKSPACE_ID: f.scope.workspaceId,
+							KANBAN_TASK_ID: "task-orchestrator",
+							KANBAN_TASK_CONVERSATION_SESSION_ID: "task-orchestrator",
+						},
+					},
+				},
+				webUiPageLoadRequestOriginNonceVerificationStatus: "absent" as const,
+			};
+			const handoverId1 = "aaaa4444-4444-4444-8444-444444444444";
+			await coordinator.request(
+				f.scope,
+				{
+					...request,
+					requestId: handoverId1,
+					destination: { kind: "new_agent_session", agentId: "codex" },
+					modelId: "gpt-6.3-astra",
+				},
+				cliEvidence,
+			);
+			// 错误的 expectedHandoverId 必须 fail-closed 报 CONFLICT
+			await expect(
+				coordinator.cancel(f.scope, { taskId: "task-1", expectedHandoverId: "wrong-handover-id" }, cliEvidence),
+			).rejects.toMatchObject({ code: "CONFLICT" });
+			const cancelled = await coordinator.cancel(
+				f.scope,
+				{ taskId: "task-1", expectedHandoverId: handoverId1 },
+				cliEvidence,
+			);
+			expect(cancelled.record?.status).toBe("cancelled");
+
+			// 模拟 Web 发起的 interrupt_blocking_sessions 失败记录：CLI 护栏 forbidInterruptBlockingSessions=true 必须拒绝 retry
+			const handoverId2 = "aaaa5555-5555-4555-8555-555555555555";
+			await coordinator.request(f.scope, {
+				...request,
+				requestId: handoverId2,
+				destination: { kind: "new_agent_session", agentId: "codex" },
+				busySessionHandoverStrategy: "interrupt_blocking_sessions",
+			});
+			await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((col) => ({
+						...col,
+						cards: col.cards.map((card) =>
+							card.id === "task-1" && card.taskMainSessionHandover
+								? {
+										...card,
+										taskMainSessionHandover: {
+											...card.taskMainSessionHandover,
+											status: "failed" as const,
+											errorMessage: "中断超时",
+										},
+									}
+								: card,
+						),
+					})),
+				},
+				value: null,
+			}));
+			await expect(
+				coordinator.retry(
+					f.scope,
+					{ taskId: "task-1", expectedHandoverId: "wrong-handover-id", forbidInterruptBlockingSessions: true },
+					cliEvidence,
+				),
+			).rejects.toMatchObject({ code: "CONFLICT" });
+			await expect(
+				coordinator.retry(
+					f.scope,
+					{ taskId: "task-1", expectedHandoverId: handoverId2, forbidInterruptBlockingSessions: true },
+					cliEvidence,
+				),
+			).rejects.toMatchObject({ code: "CONFLICT" });
+
+			// 取消该强制中断记录后发起 wait_until_ready 交接，失败后可通过 CLI retry（带 expectedHandoverId + forbidInterruptBlockingSessions）恢复
+			await coordinator.cancel(f.scope, { taskId: "task-1", expectedHandoverId: handoverId2 }, cliEvidence);
+			const handoverId3 = "aaaa6666-6666-4666-8666-666666666666";
+			await coordinator.request(
+				f.scope,
+				{
+					...request,
+					requestId: handoverId3,
+					destination: { kind: "new_agent_session", agentId: "codex" },
+					modelId: "gpt-6.3-astra",
+					busySessionHandoverStrategy: "wait_until_ready",
+				},
+				cliEvidence,
+			);
+			await mutateWorkspaceState(f.scope.workspacePath, TASK_MUTATION_INTENT_FOR_TEST_FIXTURE, (state) => ({
+				board: {
+					...state.board,
+					columns: state.board.columns.map((col) => ({
+						...col,
+						cards: col.cards.map((card) =>
+							card.id === "task-1" && card.taskMainSessionHandover
+								? {
+										...card,
+										taskMainSessionHandover: {
+											...card.taskMainSessionHandover,
+											status: "failed" as const,
+											errorMessage: "临时错误",
+										},
+									}
+								: card,
+						),
+					})),
+				},
+				value: null,
+			}));
+			const retried = await coordinator.retry(
+				f.scope,
+				{ taskId: "task-1", expectedHandoverId: handoverId3, forbidInterruptBlockingSessions: true },
+				cliEvidence,
+			);
+			expect(retried.record?.status).toBe("waiting_for_sessions_to_stop");
+			expect(retried.record?.reportDeliveryAttempt).toBe(1);
+		}));
 });

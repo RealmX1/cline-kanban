@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
 import { alignEpochMsFloorToAntigravitySecondPrecision } from "../agent-session-history/antigravity-native-transcript";
+import { resolveRuntimeAgentSessionTransportFromSummary } from "../core/agent-catalog";
 import type {
 	RuntimeAgentConversationPromptSubmissionAcceptance,
 	RuntimeBoardCard,
@@ -693,8 +694,8 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 	const launchTimestamp = record.agentProcessLaunchMayHaveBegunAtEpochMs;
 	const prepared = record.launchingSessionSnapshot;
 	const generation = prepared?.runtimeSessionIncarnationId;
-	const promptSha256 = record.initialPromptSha256;
-	if (launchTimestamp === null || !prepared || !generation || !promptSha256) return false;
+	const promptSha256 = record.initialPromptSha256 ?? record.handedInitialPromptSha256 ?? null;
+	if (launchTimestamp === null || !prepared || !generation) return false;
 
 	const knownSessions = [session, ...additionalSessions].filter(
 		(candidate): candidate is RuntimeTaskSessionSummary => candidate != null,
@@ -702,6 +703,23 @@ export async function observeBacklogTaskInitialLaunchReceipt(
 	const sameGenerationSession = knownSessions.find(
 		(candidate) => candidate.taskId === prepared.taskId && candidate.runtimeSessionIncarnationId === generation,
 	);
+	if (record.launchedWithoutInitialPrompt === true) {
+		if ((record.agentProcessLaunchConfirmedAtEpochMs ?? -Infinity) >= launchTimestamp) return true;
+		if (!sameGenerationSession || sameGenerationSession.startedAt == null) return false;
+		const transport = resolveRuntimeAgentSessionTransportFromSummary(sameGenerationSession);
+		if (transport !== "acp_stdio_subprocess") return true;
+		const nativeIdentity = sameGenerationSession.agentNativeConversationSessionIdentity;
+		return (
+			sameGenerationSession.pid !== null ||
+			Boolean(
+				nativeIdentity &&
+					nativeIdentity.sourceAgentId === sameGenerationSession.agentId &&
+					nativeIdentity.observedAt >= launchTimestamp &&
+					nativeIdentity.observedAt > (prepared.agentNativeConversationSessionIdentity?.observedAt ?? -Infinity),
+			)
+		);
+	}
+	if (!promptSha256) return false;
 	const observed = sameGenerationSession ?? prepared;
 	const persistedLaunchReceiptVerification = prepared.agentConversationPromptSubmissionAcceptance?.verification;
 	const persistedOriginalGenerationEventId = persistedLaunchReceiptVerification?.requiredNativeEventId;

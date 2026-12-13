@@ -1,16 +1,18 @@
 import { act, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
+import { showAppToast } from "@/components/app-toaster";
 import { createPostDeployVerificationTaskReadModelTestFixture } from "@/components/post-deploy-verification/post-deploy-verification-task-read-model-test-fixtures";
 import type { TaskCardActionHandlerBundle } from "@/components/task-card-business-props";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { createInitialBoardData } from "@/data/board-data";
 import { useCrossProjectTaskOpenInProject } from "@/hooks/use-cross-project-task-open-in-project";
 import { useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher } from "@/hooks/use-task-card-action-handlers-for-other-project-cards-in-cross-project-task-switcher";
-import type { RuntimePostDeployVerificationDeploymentGroup } from "@/runtime/types";
+import type { RuntimePostDeployVerificationDeploymentGroup, RuntimeProjectSummary } from "@/runtime/types";
 import {
 	moveTaskCardBetweenNonTrashColumnsThroughRuntime,
 	moveTaskCardIntoReviewByHandingTurnToUserThroughRuntime,
+	permanentlyDeleteTaskCardsWithFullResourceCleanupThroughRuntime,
 } from "@/state/task-card-action-commands-for-any-workspace";
 import type { BoardCard, BoardColumnId } from "@/types";
 
@@ -719,4 +721,160 @@ it("跨项目引导等待真实目标看板落定，局部视图卸载后仍能�
 		host.remove();
 		mocks.verificationState.mockResolvedValue({ deploymentGroups: [], activeDeploymentId: null });
 	}
+});
+
+describe("远端项目卡片写动作门控与永久删除确认", () => {
+	const REMOTE_WORKSPACE_ID = "kimqcvgglqm5~cline-kanban";
+	const WRITE_HANDLER_KEYS = [
+		"onStartTask",
+		"onMoveToTrashTask",
+		"onMoveToValidationTask",
+		"onMoveToReviewTask",
+		"onRestoreFromTrashTask",
+		"onCancelAutomaticTaskAction",
+		"onSaveTitle",
+		"onEditTask",
+		"onRequestPinToTaskPinboard",
+		"onUnpinFromTaskPinboard",
+		"onSetTaskShelvingState",
+		"onDeleteTask",
+	] as const;
+
+	function makeRemoteProject(
+		overrides: Partial<NonNullable<RuntimeProjectSummary["owningPeerKanbanInstance"]>> = {},
+	): RuntimeProjectSummary {
+		return {
+			id: REMOTE_WORKSPACE_ID,
+			name: "cline-kanban",
+			path: "/remote/cline-kanban",
+			availability: { status: "available" },
+			taskCounts: { backlog: 1, in_progress: 0, review: 0, validation: 0, trash: 0 },
+			inProgressTaskDetails: [],
+			crossProjectTaskSwitcherEntries: [],
+			owningPeerKanbanInstance: {
+				persistentKanbanInstanceId: "kimqcvgglqm5",
+				displayName: "WSA Workstation",
+				reachabilityStatus: "reachable",
+				lastSuccessfulReadAtEpochMs: 1000,
+				grantedPermissionLevel: "operate",
+				acceptsNewTasksFromPeerInstances: true,
+				releasesTasksToPeerInstances: true,
+				peerProtocolVersionCompatible: true,
+				...overrides,
+			},
+		};
+	}
+
+	it.each([
+		["read 档位", [makeRemoteProject({ grantedPermissionLevel: "read" })]],
+		["离线不可达", [makeRemoteProject({ reachabilityStatus: "unreachable" })]],
+		["协议版本不兼容", [makeRemoteProject({ peerProtocolVersionCompatible: false })]],
+		["未提供 projects（失败关闭）", undefined],
+	] as const)("%s 时禁用全部 12 项写动作且 onSetTaskInitiative 为 undefined", async (_label, projects) => {
+		const host = document.createElement("div");
+		document.body.append(host);
+		const root = createRoot(host);
+		let bundle: TaskCardActionHandlerBundle | undefined;
+		function Harness() {
+			const controller = useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher({
+				projects: projects as RuntimeProjectSummary[] | undefined,
+				onRequestEditBacklogTaskCardInOtherProject: noop,
+				onRequestPinTaskCardInOtherProjectToTaskPinboard: noop,
+				onUnpinTaskCardInOtherProjectFromTaskPinboard: noop,
+			});
+			bundle = controller.buildTaskCardActionHandlerBundleForOtherProjectTaskCard({
+				workspaceId: REMOTE_WORKSPACE_ID,
+				taskCard: card,
+				boardColumnIdContainingTaskCard: "review",
+				taskCardActionCommandKindInFlight: null,
+			});
+			return null;
+		}
+		try {
+			await act(async () => root.render(<Harness />));
+			for (const key of WRITE_HANDLER_KEYS) {
+				expect(bundle?.[key], `${key} should be undefined`).toBeUndefined();
+			}
+			expect(bundle?.onSetTaskInitiative).toBeUndefined();
+			expect(bundle?.resolveTaskWorkspaceAbsoluteDirectoryPath).toBeTypeOf("function");
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+		}
+	});
+
+	it("operate 档位开放全部 12 项写动作，删卡弹窗展示所属设备名，并在 worktree 清理失败时弹 warning toast", async () => {
+		vi.mocked(showAppToast).mockReset();
+		vi.mocked(permanentlyDeleteTaskCardsWithFullResourceCleanupThroughRuntime)
+			.mockReset()
+			.mockResolvedValue({
+				taskCardActionCommandExecutionOutcome: "command_completed_by_runtime",
+				response: {
+					permanentlyDeletedTaskCards: [
+						{
+							deletedTaskCard: card,
+							boardColumnIdOfDeletedTaskCardBeforeDeletion: "review",
+							taskSessionSummaryPersistedInWorkspaceSessionsFileBeforeDeletion: null,
+							taskWorktreeDeletionResult: {
+								taskWorktreeWasRemoved: false,
+								taskWorktreeDeletionErrorMessage: "permission denied removing worktree",
+							},
+						},
+					],
+				},
+			} as never);
+
+		const host = document.createElement("div");
+		document.body.append(host);
+		const root = createRoot(host);
+		let bundle: TaskCardActionHandlerBundle | undefined;
+		function Harness() {
+			const controller = useTaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher({
+				projects: [makeRemoteProject({ grantedPermissionLevel: "operate" })],
+				onRequestEditBacklogTaskCardInOtherProject: noop,
+				onRequestPinTaskCardInOtherProjectToTaskPinboard: noop,
+				onUnpinTaskCardInOtherProjectFromTaskPinboard: noop,
+			});
+			bundle = controller.buildTaskCardActionHandlerBundleForOtherProjectTaskCard({
+				workspaceId: REMOTE_WORKSPACE_ID,
+				taskCard: card,
+				boardColumnIdContainingTaskCard: "review",
+				taskCardActionCommandKindInFlight: null,
+			});
+			return <TooltipProvider>{controller.otherProjectTaskCardActionConfirmationDialogs}</TooltipProvider>;
+		}
+		try {
+			await act(async () => root.render(<Harness />));
+			for (const key of WRITE_HANDLER_KEYS) {
+				expect(bundle?.[key], `${key} should be defined`).toBeTypeOf("function");
+			}
+			expect(bundle?.onSetTaskInitiative).toBeUndefined();
+
+			await act(async () => bundle?.onDeleteTask?.(card.id));
+			expect(document.body.textContent).toContain("WSA Workstation");
+
+			await act(async () => buttonWithText("Continue").click());
+			await act(async () => buttonWithText("Delete Task").click());
+			expect(permanentlyDeleteTaskCardsWithFullResourceCleanupThroughRuntime).toHaveBeenCalledWith({
+				workspaceId: REMOTE_WORKSPACE_ID,
+				expectedTaskIncarnationCreatedAtEpochMsByTaskId: {
+					[card.id]: card.createdAt,
+				},
+				permanentlyDeletedTaskCardSelection: {
+					permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+					selectedTaskIds: [card.id],
+				},
+				taskIdsExpectedToBeDeleted: [card.id],
+			});
+			expect(showAppToast).toHaveBeenCalledWith(
+				expect.objectContaining({
+					intent: "warning",
+					message: expect.stringContaining("permission denied removing worktree"),
+				}),
+			);
+		} finally {
+			await act(async () => root.unmount());
+			host.remove();
+		}
+	});
 });

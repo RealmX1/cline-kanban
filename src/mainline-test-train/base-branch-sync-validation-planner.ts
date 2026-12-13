@@ -1,0 +1,797 @@
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import ts from "typescript";
+import { z } from "zod";
+import { globMatchesRelativePath } from "../../test/affected-integration-test-mapping";
+import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../../test/runtime-integration-serial-files";
+import {
+	WEB_UI_SHARED_CONFIG_TRIGGER_FILES,
+	WEB_UI_SHARED_SOURCE_FILES,
+} from "../validation-cache/shared-validation-receipt-store";
+import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-test-train-watermark-store";
+
+const SERIAL_INTEGRATION_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
+
+export const mainlineTestTrainPolicyFileSchema = z.object({
+	schemaVersion: z.number().int().positive(),
+	enabled: z.boolean(),
+	phaseNote: z.string().optional(),
+	trainProvider: z.string().optional(),
+	trainRunnerMode: z.string().optional(),
+	trainDebounceSeconds: z.number().nonnegative().optional(),
+	trainMaxDebounceSeconds: z.number().nonnegative().optional(),
+	maxStaleTrainAgeHours: z.number().positive().optional(),
+	tier1Command: z.string().optional(),
+	tier1MaxAffectedPrecommitFiles: z.number().int().positive().optional(),
+	fullValidationCommand: z.string().optional(),
+	incrementalFullValidationCommand: z.string().optional(),
+	fullSuiteBaselineMinutes: z.number().positive().optional(),
+	supportedTrainPlatforms: z.array(z.string()).optional(),
+	contractFastGatePathGlobs: z.array(z.string()).optional(),
+	contractFastGateRequiredTests: z.array(z.string()).optional(),
+	highBlastRadiusPathGlobs: z.array(z.string()).optional(),
+	platformSpecificPathGlobs: z.array(z.string()).optional(),
+});
+export type MainlineTestTrainPolicyFile = z.infer<typeof mainlineTestTrainPolicyFileSchema>;
+
+export interface AffectedChecksJsonPlanInput {
+	changedFiles: readonly string[];
+	runWebTypecheck: boolean;
+	webSkipReason: string | null;
+	webTestMode: "skip" | "related" | "full";
+	webRelatedInputFiles: readonly string[];
+	rootRelatedInputFiles: readonly string[];
+	explicitPrecommitTestFiles: readonly string[];
+	precommitTestMode: "skip" | "related" | "budgeted-explicit";
+	selectedPrecommitTestFiles: readonly string[];
+	truncatedPrecommitOverflowFiles: readonly string[];
+	totalAffectedPrecommitCount: number;
+	maxPrecommitFiles: number;
+	selectedIntegrationTestFiles: readonly string[];
+	truncatedIntegrationOverflowFiles: readonly string[];
+	highBlastRadiusMatches: readonly string[];
+	platformSpecificMatches: readonly string[];
+	policyEnabled: boolean;
+}
+
+export interface ValidationPlanCandidateBinding {
+	baseRef: string;
+	fixedBaseCommitSha: string | null;
+	candidateHeadSha: string | null;
+	candidateTreeOid: string | null;
+	policySha256: string;
+	worktreeDirty: boolean;
+	dirtyPaths: string[];
+}
+
+export interface BaseBranchSyncValidationCommandSpec {
+	name: string;
+	argv: string[];
+	coverage: string[];
+}
+
+export interface BaseBranchSyncValidationPlanDocument {
+	schemaVersion: 1;
+	candidateBinding: ValidationPlanCandidateBinding;
+	commands: BaseBranchSyncValidationCommandSpec[];
+}
+
+export interface TrainProducerReadinessObservation {
+	platformKey: string;
+	osPlatform: string;
+	cpuArch: string;
+	watermark: PlatformGreenWatermark | null;
+	latestRun: MainlineTrainRunRecord | null;
+	activeTrainLockPresent: boolean;
+	launchdAgentLoaded: boolean;
+	allowBootstrapTrigger: boolean;
+	allowDeferWhenTrainRed: boolean;
+	nowMs?: number;
+}
+
+export interface SyncValidationPlanningInput {
+	policy: MainlineTestTrainPolicyFile;
+	policySha256: string;
+	affectedPlan: AffectedChecksJsonPlanInput;
+	candidateBinding: Omit<ValidationPlanCandidateBinding, "policySha256">;
+	trainReadiness: TrainProducerReadinessObservation;
+	webRuntimeDirectEntryPaths?: readonly string[];
+	webRuntimeDependencyGraph?: Readonly<Record<string, readonly string[]>>;
+	npmExecutablePath: string;
+	worktreeRootPath?: string;
+	ledgerId?: string;
+	requireFull?: boolean;
+	highSemanticConflict?: boolean;
+	repairIncremental?: boolean;
+	forceNonIncrementalFull?: boolean;
+}
+
+export type ValidationRoutingRoute = "defer_heavy_to_train" | "inline_full_before_handback";
+
+export interface ValidationDimensionAssessment {
+	dimension1TrainOperational: {
+		ok: boolean;
+		status:
+			| "ready_green"
+			| "ready_bootstrap_pending"
+			| "policy_disabled"
+			| "train_red"
+			| "stale_train_watermark"
+			| "no_producer_configured"
+			| "candidate_base_unresolved";
+		detail: string;
+	};
+	dimension2ChangeRisk: {
+		tier: "standard" | "contract_fast_gate" | "high_blast_radius";
+		highBlastRadiusMatches: string[];
+		contractFastGateMatches: string[];
+	};
+	dimension3SemanticConflictRisk: {
+		highRisk: boolean;
+		detail: string;
+	};
+	dimension4UserProofRequirement: {
+		requireFull: boolean;
+		detail: string;
+	};
+	dimension5PlatformCoverage: {
+		covered: boolean;
+		platformSpecificMatches: string[];
+		currentPlatformId: string;
+		supportedTrainPlatforms: string[];
+		detail: string;
+	};
+}
+
+export interface BaseBranchSyncValidationPlanDecision {
+	route: ValidationRoutingRoute;
+	reasons: string[];
+	warnings: string[];
+	trainBootstrapPending: boolean;
+	webTypecheckAffected: boolean;
+	webRuntimeAffected: boolean;
+	matchedWebRuntimePaths: string[];
+	checkTaskEntersHeavyTestPool: boolean;
+	matchedSerialIntegrationFiles: string[];
+	recommendedRequiredValidationCoverage: string[];
+	recommendedSyncFlags: string[];
+	requiresBaseBranchSyncWs3Flags: boolean;
+	recommendedPostHandbackAction: string | null;
+	dimensions: ValidationDimensionAssessment;
+	validationPlan: BaseBranchSyncValidationPlanDocument;
+}
+
+function normalizeRepoRelativePath(rawPath: string): string {
+	return rawPath.replaceAll("\\", "/").replace(/^\.\//u, "").trim();
+}
+
+export function computePolicySha256(rawText: string): string {
+	return createHash("sha256").update(rawText, "utf8").digest("hex");
+}
+
+function isExistingRegularFile(candidatePath: string): boolean {
+	try {
+		return existsSync(candidatePath) && statSync(candidatePath).isFile();
+	} catch {
+		return false;
+	}
+}
+
+export function resolveLocalImportTarget(
+	fromRepoRelativeFile: string,
+	specifier: string,
+	repositoryRootPath: string,
+): string | null {
+	if (!specifier.startsWith(".")) return null;
+	const baseDir = dirname(join(repositoryRootPath, fromRepoRelativeFile));
+	const rawTarget = resolve(baseDir, specifier);
+	const strippedJs = rawTarget.replace(/\.(?:[cm]?js)$/u, "");
+	const candidates = [
+		rawTarget,
+		`${rawTarget}.ts`,
+		`${rawTarget}.tsx`,
+		`${rawTarget}.mts`,
+		`${rawTarget}.cts`,
+		`${strippedJs}.ts`,
+		`${strippedJs}.tsx`,
+		`${strippedJs}.mts`,
+		`${strippedJs}.cts`,
+		join(rawTarget, "index.ts"),
+		join(rawTarget, "index.tsx"),
+	];
+	for (const candidate of candidates) {
+		if (!isExistingRegularFile(candidate)) continue;
+		const rel = normalizeRepoRelativePath(relative(repositoryRootPath, candidate));
+		if (!rel.startsWith("..") && !rel.startsWith("/")) {
+			return rel;
+		}
+	}
+	return null;
+}
+
+/**
+ * 使用 TypeScript AST 提取非纯类型的本地相对导入/再导出（过滤 import type / export type 以及全为 type 的具名导入）。
+ */
+export function collectRuntimeLocalImportSpecifiersFromSource(sourcePath: string, sourceText: string): string[] {
+	const scriptKind = sourcePath.endsWith(".tsx")
+		? ts.ScriptKind.TSX
+		: sourcePath.endsWith(".jsx")
+			? ts.ScriptKind.JSX
+			: ts.ScriptKind.TS;
+	const sourceFile = ts.createSourceFile(sourcePath, sourceText, ts.ScriptTarget.Latest, false, scriptKind);
+	const specifiers = new Set<string>();
+
+	const visit = (node: ts.Node): void => {
+		if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+			const clause = node.importClause;
+			if (!clause) {
+				// side-effect import: import "./foo"
+				specifiers.add(node.moduleSpecifier.text);
+			} else if (!clause.isTypeOnly) {
+				const hasDefault = Boolean(clause.name);
+				const bindings = clause.namedBindings;
+				const hasRuntimeNamed =
+					!bindings ||
+					ts.isNamespaceImport(bindings) ||
+					(ts.isNamedImports(bindings) && bindings.elements.some((el) => !el.isTypeOnly));
+				if (hasDefault || hasRuntimeNamed) {
+					specifiers.add(node.moduleSpecifier.text);
+				}
+			}
+		} else if (
+			ts.isExportDeclaration(node) &&
+			!node.isTypeOnly &&
+			node.moduleSpecifier &&
+			ts.isStringLiteral(node.moduleSpecifier)
+		) {
+			const clause = node.exportClause;
+			const hasRuntimeExport =
+				!clause ||
+				ts.isNamespaceExport(clause) ||
+				(ts.isNamedExports(clause) && clause.elements.some((el) => !el.isTypeOnly));
+			if (hasRuntimeExport) {
+				specifiers.add(node.moduleSpecifier.text);
+			}
+		} else if (
+			ts.isCallExpression(node) &&
+			node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+			node.arguments.length >= 1 &&
+			node.arguments[0] &&
+			ts.isStringLiteral(node.arguments[0])
+		) {
+			specifiers.add(node.arguments[0].text);
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(sourceFile);
+	return [...specifiers].filter((spec) => spec.startsWith(".")).sort();
+}
+
+/**
+ * 从 web-ui/vitest.config.ts 提取真实运行时值引用别名（支持多行与尾逗号，严格排除仅存在于 web-ui/tsconfig.json 的纯类型 @runtime-trpc）。
+ */
+export function extractWebUiVitestRuntimeAliasPaths(vitestConfigText: string): string[] {
+	const discovered = new Set<string>();
+	const aliasResolveRegex = /resolve\s*\(\s*__dirname\s*,\s*["'](\.\.[^"']+)["']\s*,?\s*\)/gu;
+	for (const match of vitestConfigText.matchAll(aliasResolveRegex)) {
+		const rawRel = match[1];
+		if (!rawRel) continue;
+		const normalized = normalizeRepoRelativePath(rawRel.replace(/^\.\.\//u, ""));
+		if (normalized && !normalized.startsWith("..")) {
+			discovered.add(normalized);
+		}
+	}
+	return [...discovered].sort();
+}
+
+function collectDirectRelativeRootImportsFromWebUiSrc(repositoryRootPath: string): string[] {
+	const webUiSrcDir = join(repositoryRootPath, "web-ui", "src");
+	if (!existsSync(webUiSrcDir)) return [];
+	const discovered = new Set<string>();
+
+	const walk = (directoryPath: string): void => {
+		for (const entry of readdirSync(directoryPath, { withFileTypes: true })) {
+			const entryPath = join(directoryPath, entry.name);
+			if (entry.isDirectory()) {
+				walk(entryPath);
+			} else if (entry.isFile() && /\.(?:[cm]?[jt]sx?)$/u.test(entry.name)) {
+				const sourceText = readFileSync(entryPath, "utf8");
+				if (!sourceText.includes("../")) continue;
+				const repoRelFile = normalizeRepoRelativePath(relative(repositoryRootPath, entryPath));
+				for (const specifier of collectRuntimeLocalImportSpecifiersFromSource(entryPath, sourceText)) {
+					if (!specifier.startsWith("..")) continue;
+					const target = resolveLocalImportTarget(repoRelFile, specifier, repositoryRootPath);
+					if (target && (target.startsWith("src/") || target.startsWith("test/"))) {
+						discovered.add(target);
+					}
+				}
+			}
+		}
+	};
+	walk(webUiSrcDir);
+	return [...discovered].sort();
+}
+
+/**
+ * 构建 web-ui 真实运行时共享依赖图：
+ * 以 web-ui/vitest.config.ts 的 resolve.alias、web-ui/src 运行时相对导入与 WEB_UI_SHARED_SOURCE_FILES 为入口，
+ * 排除纯类型入口（如 src/trpc/app-router.ts），递归追踪非 type-only 的静态依赖。
+ */
+export function resolveWebUiRuntimeSharedDependencyGraph(repositoryRootPath: string): {
+	directEntryPaths: string[];
+	dependencyToDirectEntries: Record<string, string[]>;
+} {
+	const vitestConfigPath = join(repositoryRootPath, "web-ui", "vitest.config.ts");
+	const aliasEntries = existsSync(vitestConfigPath)
+		? extractWebUiVitestRuntimeAliasPaths(readFileSync(vitestConfigPath, "utf8"))
+		: [];
+	const directRelativeEntries = collectDirectRelativeRootImportsFromWebUiSrc(repositoryRootPath);
+	const directEntryPaths = [...new Set([...aliasEntries, ...directRelativeEntries, ...WEB_UI_SHARED_SOURCE_FILES])]
+		.filter((entry) => entry !== "src/trpc/app-router.ts")
+		.sort();
+
+	const dependencyToEntriesSet = new Map<string, Set<string>>();
+	const importsCache = new Map<string, string[]>();
+
+	const getRuntimeImports = (repoRelFile: string): string[] => {
+		const cached = importsCache.get(repoRelFile);
+		if (cached) return cached;
+		const absolutePath = join(repositoryRootPath, repoRelFile);
+		if (!isExistingRegularFile(absolutePath)) {
+			importsCache.set(repoRelFile, []);
+			return [];
+		}
+		const sourceText = readFileSync(absolutePath, "utf8");
+		const targets = new Set<string>();
+		for (const specifier of collectRuntimeLocalImportSpecifiersFromSource(absolutePath, sourceText)) {
+			const target = resolveLocalImportTarget(repoRelFile, specifier, repositoryRootPath);
+			if (target && target !== "src/trpc/app-router.ts") targets.add(target);
+		}
+		const list = [...targets].sort();
+		importsCache.set(repoRelFile, list);
+		return list;
+	};
+
+	for (const entryPath of directEntryPaths) {
+		const visited = new Set<string>();
+		const stack = [entryPath];
+		while (stack.length > 0) {
+			const current = stack.pop();
+			if (!current || visited.has(current)) continue;
+			visited.add(current);
+			let owners = dependencyToEntriesSet.get(current);
+			if (!owners) {
+				owners = new Set<string>();
+				dependencyToEntriesSet.set(current, owners);
+			}
+			owners.add(entryPath);
+			for (const imported of getRuntimeImports(current)) {
+				if (!visited.has(imported)) stack.push(imported);
+			}
+		}
+	}
+
+	const dependencyToDirectEntries: Record<string, string[]> = {};
+	for (const [dep, entries] of [...dependencyToEntriesSet.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+		dependencyToDirectEntries[dep] = [...entries].sort();
+	}
+	return { directEntryPaths, dependencyToDirectEntries };
+}
+
+export function evaluateWebRuntimeAffected(options: {
+	changedFiles: readonly string[];
+	webRuntimeDirectEntryPaths?: readonly string[];
+	webRuntimeDependencyGraph?: Readonly<Record<string, readonly string[]>>;
+}): { webRuntimeAffected: boolean; matchedPaths: string[] } {
+	const configTriggers = new Set<string>(WEB_UI_SHARED_CONFIG_TRIGGER_FILES);
+	const directSet = new Set<string>((options.webRuntimeDirectEntryPaths ?? []).map(normalizeRepoRelativePath));
+	const depGraph = options.webRuntimeDependencyGraph ?? {};
+
+	const matched: string[] = [];
+	for (const rawFile of options.changedFiles) {
+		const file = normalizeRepoRelativePath(rawFile);
+		if (!file || file === "src/trpc/app-router.ts") continue;
+		if (
+			file.startsWith("web-ui/") ||
+			file.startsWith("test/output-mode/") ||
+			configTriggers.has(file) ||
+			directSet.has(file) ||
+			Boolean(depGraph[file]?.length)
+		) {
+			matched.push(file);
+		}
+	}
+	const uniqueMatched = [...new Set(matched)].sort();
+	return {
+		webRuntimeAffected: uniqueMatched.length > 0,
+		matchedPaths: uniqueMatched,
+	};
+}
+
+/**
+ * 账本 ID 必须绑定到稳定工作树路径 + baseRef（绝不绑定易变的 candidateHeadSha），
+ * 确保因 base 漂移重吸收或修复提交后重新规划时，check:full:incremental 能跨提交结转已通过记录。
+ */
+export function deriveStableWorktreeLedgerId(baseRef: string, worktreeRootPath?: string): string {
+	const seed = `${resolve(worktreeRootPath ?? process.cwd())}:${baseRef}`;
+	const digest = createHash("sha256").update(seed, "utf8").digest("hex").slice(0, 12);
+	return `sync-${digest}`;
+}
+
+function parseNpmScriptCommand(rawCommand: string | undefined, fallbackScript: string): string[] {
+	const trimmed = rawCommand?.trim();
+	if (!trimmed) return ["run", fallbackScript];
+	const tokens = trimmed.split(/\s+/u).filter(Boolean);
+	if (tokens[0] === "npm" && tokens.length >= 2) {
+		return tokens.slice(1);
+	}
+	return ["run", fallbackScript];
+}
+
+/**
+ * 纯函数：按 5 维适用性决策矩阵生成确定性 base-branch-sync validation-plan.json 与推荐执行参数。
+ */
+export function planBaseBranchSyncValidation(input: SyncValidationPlanningInput): BaseBranchSyncValidationPlanDecision {
+	const { policy, affectedPlan, trainReadiness } = input;
+	const changedFiles = [...new Set(affectedPlan.changedFiles.map(normalizeRepoRelativePath).filter(Boolean))].sort();
+	const candidateBinding: ValidationPlanCandidateBinding = {
+		...input.candidateBinding,
+		policySha256: input.policySha256,
+	};
+
+	const highBlastRadiusGlobs = policy.highBlastRadiusPathGlobs ?? [];
+	const contractFastGateGlobs = policy.contractFastGatePathGlobs ?? [];
+	const contractFastGateRequiredTests = policy.contractFastGateRequiredTests ?? [];
+	const platformSpecificGlobs = policy.platformSpecificPathGlobs ?? [];
+	const supportedTrainPlatforms = policy.supportedTrainPlatforms ?? [];
+
+	const highBlastRadiusMatches = changedFiles.filter((file) =>
+		highBlastRadiusGlobs.some((glob) => globMatchesRelativePath(glob, file)),
+	);
+	const contractFastGateMatches = changedFiles.filter(
+		(file) =>
+			!highBlastRadiusMatches.includes(file) &&
+			contractFastGateGlobs.some((glob) => globMatchesRelativePath(glob, file)),
+	);
+	const platformSpecificMatches = changedFiles.filter((file) =>
+		platformSpecificGlobs.some((glob) => globMatchesRelativePath(glob, file)),
+	);
+
+	const webTypecheckAffected = affectedPlan.runWebTypecheck;
+	const webRuntimeEval = evaluateWebRuntimeAffected({
+		changedFiles,
+		webRuntimeDirectEntryPaths: input.webRuntimeDirectEntryPaths,
+		webRuntimeDependencyGraph: input.webRuntimeDependencyGraph,
+	});
+	const webRuntimeAffected = webRuntimeEval.webRuntimeAffected;
+
+	const matchedSerialIntegrationFiles = affectedPlan.selectedIntegrationTestFiles
+		.map(normalizeRepoRelativePath)
+		.filter((file) => SERIAL_INTEGRATION_SET.has(file))
+		.sort();
+	const checkTaskEntersHeavyTestPool = matchedSerialIntegrationFiles.length > 0;
+
+	const warnings: string[] = [];
+	if (candidateBinding.worktreeDirty) {
+		warnings.push(
+			`工作树存在 ${candidateBinding.dirtyPaths.length} 个未提交/未跟踪路径；请确认未将临时产物写入 worktree，否则会影响变更面评估与候选绑定。`,
+		);
+	}
+
+	// 维度 1：基线测试列车与 Producer 运转评估（严格 fail-closed）
+	const nowMs = trainReadiness.nowMs ?? Date.now();
+	const maxStaleHours = policy.maxStaleTrainAgeHours ?? 24;
+	const watermark = trainReadiness.watermark;
+	const latestRun = trainReadiness.latestRun;
+	const producerAvailable = trainReadiness.launchdAgentLoaded || trainReadiness.allowBootstrapTrigger;
+
+	let dim1: ValidationDimensionAssessment["dimension1TrainOperational"];
+	let trainBootstrapPending = false;
+
+	if (!policy.enabled) {
+		dim1 = {
+			ok: false,
+			status: "policy_disabled",
+			detail: "test/mainline-test-train-policy.json 中 enabled=false，禁止将全量验证延迟到列车。",
+		};
+	} else if (!candidateBinding.fixedBaseCommitSha) {
+		dim1 = {
+			ok: false,
+			status: "candidate_base_unresolved",
+			detail: `无法解析基准分支 ${candidateBinding.baseRef} 的 commit SHA，fail-closed 回落 inline_full_before_handback。`,
+		};
+	} else if (!producerAvailable) {
+		// 即使当前 main 恰好等于历史绿灯水位或存在一次性运行中的列车锁，本卡落地后会推进 main；若无匹配当前仓库/分支的常驻 launchd 代理或调用方显式触发承诺，新提交将无人执行全量验证
+		dim1 = {
+			ok: false,
+			status: "no_producer_configured",
+			detail: trainReadiness.activeTrainLockPresent
+				? "检测到活跃列车锁但未检测到匹配当前仓库与基准分支的 launchd 代理，且调用方未指定 --allow-bootstrap-trigger（一次性列车不会消费落地后新增提交）；回落 inline_full_before_handback。"
+				: "未检测到匹配当前仓库与基准分支的已加载 launchd 代理，且调用方未指定 --allow-bootstrap-trigger；无法保证本卡落地推进基准分支后有人消费全量验证，回落 inline_full_before_handback。",
+		};
+	} else if (latestRun?.status === "failed" && !trainReadiness.allowDeferWhenTrainRed) {
+		// runner 每次运行都会更新 latestRunIdByPlatform，因此 latestRun.status === "failed" 即表明最新运行未回绿（即便同 commit 存在旧绿水位）
+		dim1 = {
+			ok: false,
+			status: "train_red",
+			detail: `最近一趟列车运行 ${latestRun.runId} 状态为 failed（target=${latestRun.targetCommitSha.slice(0, 9)}），且尚未回绿；默认保守回落 inline_full_before_handback。`,
+		};
+	} else if (!watermark) {
+		trainBootstrapPending = true;
+		dim1 = {
+			ok: true,
+			status: "ready_bootstrap_pending",
+			detail:
+				"当前平台尚无历史绿灯水位，但已确认存在可用触发闭环（已加载 launchd 代理或显式 --allow-bootstrap-trigger）；首次冷启动允许 defer_heavy_to_train，落地后将立即建立首条水位。",
+		};
+		warnings.push("首次冷启动列车尚无前序绿灯基线，若首趟列车红灯则无法自动 git bisect，需人工/常规归因。");
+	} else {
+		const parsedVerifiedAtMs = Date.parse(watermark.verifiedAtIso);
+		const watermarkBehindBase = watermark.lastGreenCommitSha !== candidateBinding.fixedBaseCommitSha;
+		if (!Number.isFinite(parsedVerifiedAtMs)) {
+			dim1 = {
+				ok: false,
+				status: "stale_train_watermark",
+				detail: `当前平台水位 verifiedAtIso=${watermark.verifiedAtIso} 无法解析，按 fail-closed 回落 inline_full_before_handback。`,
+			};
+		} else {
+			const watermarkAgeMs = Math.max(0, nowMs - parsedVerifiedAtMs);
+			const staleExceeded = watermarkAgeMs > maxStaleHours * 3_600_000;
+			if (watermarkBehindBase && staleExceeded) {
+				dim1 = {
+					ok: false,
+					status: "stale_train_watermark",
+					detail: `当前平台绿灯水位 ${watermark.lastGreenCommitSha.slice(0, 9)} 落后于 ${candidateBinding.baseRef}（${candidateBinding.fixedBaseCommitSha.slice(0, 9)}）且距上次成功验证已超过 ${maxStaleHours}h（verifiedAt=${watermark.verifiedAtIso}）；保守回落 inline_full_before_handback，请先运行 npm run train:run 刷新水位。`,
+				};
+			} else {
+				dim1 = {
+					ok: true,
+					status: "ready_green",
+					detail: `平台 ${trainReadiness.platformKey} 列车水位正常（lastGreen=${watermark.lastGreenCommitSha.slice(0, 9)}，verifiedAt=${watermark.verifiedAtIso}）。`,
+				};
+			}
+		}
+	}
+
+	// 维度 2：改动风险分级
+	const dim2: ValidationDimensionAssessment["dimension2ChangeRisk"] =
+		highBlastRadiusMatches.length > 0
+			? { tier: "high_blast_radius", highBlastRadiusMatches, contractFastGateMatches }
+			: contractFastGateMatches.length > 0
+				? { tier: "contract_fast_gate", highBlastRadiusMatches: [], contractFastGateMatches }
+				: { tier: "standard", highBlastRadiusMatches: [], contractFastGateMatches: [] };
+
+	// 维度 3：语义冲突风险
+	const highSemanticConflict = Boolean(input.highSemanticConflict);
+	const dim3: ValidationDimensionAssessment["dimension3SemanticConflictRisk"] = {
+		highRisk: highSemanticConflict,
+		detail: highSemanticConflict
+			? "调用方显式声明本次存在高语义冲突风险（如并发改同一状态机/锁协议），需交回前内联全量验证。"
+			: "未声明高语义冲突风险。",
+	};
+
+	// 维度 4：用户显式全量证明要求
+	const requireFull = Boolean(input.requireFull);
+	const dim4: ValidationDimensionAssessment["dimension4UserProofRequirement"] = {
+		requireFull,
+		detail: requireFull ? "调用方显式要求交回前提供全量通过证明（--require-full）。" : "未要求强制交回前全量证明。",
+	};
+
+	// 维度 5：平台覆盖缺口
+	const currentPlatformId = `${trainReadiness.osPlatform}-${trainReadiness.cpuArch}`;
+	const currentPlatformSupported =
+		supportedTrainPlatforms.length === 0 || supportedTrainPlatforms.includes(currentPlatformId);
+	const platformGapTriggered = platformSpecificMatches.length > 0;
+	const dim5: ValidationDimensionAssessment["dimension5PlatformCoverage"] = platformGapTriggered
+		? {
+				covered: false,
+				platformSpecificMatches,
+				currentPlatformId,
+				supportedTrainPlatforms: [...supportedTrainPlatforms],
+				detail: `改动命中平台特定路径（${platformSpecificMatches.join(", ")}），当前列车平台列表 [${supportedTrainPlatforms.join(", ")}] 无法覆盖跨平台验证，回落 inline_full_before_handback 并声明剩余平台缺口。`,
+			}
+		: !currentPlatformSupported
+			? {
+					covered: false,
+					platformSpecificMatches: [],
+					currentPlatformId,
+					supportedTrainPlatforms: [...supportedTrainPlatforms],
+					detail: `当前宿主平台 ${currentPlatformId} 不在 supportedTrainPlatforms [${supportedTrainPlatforms.join(", ")}] 内，回落 inline_full_before_handback。`,
+				}
+			: {
+					covered: true,
+					platformSpecificMatches: [],
+					currentPlatformId,
+					supportedTrainPlatforms: [...supportedTrainPlatforms],
+					detail: `当前宿主平台 ${currentPlatformId} 受列车覆盖，且未改动平台专属路径。`,
+				};
+
+	const reasons: string[] = [];
+	if (!dim1.ok) reasons.push(`dim1:${dim1.status}:${dim1.detail}`);
+	if (dim2.tier === "high_blast_radius") {
+		reasons.push(`dim2:high_blast_radius:命中高爆破路径 ${highBlastRadiusMatches.join(", ")}`);
+	}
+	if (dim3.highRisk) reasons.push(`dim3:high_semantic_conflict:${dim3.detail}`);
+	if (dim4.requireFull) reasons.push(`dim4:require_full:${dim4.detail}`);
+	if (!dim5.covered) reasons.push(`dim5:platform_gap:${dim5.detail}`);
+
+	const route: ValidationRoutingRoute = reasons.length === 0 ? "defer_heavy_to_train" : "inline_full_before_handback";
+
+	const npmExe = input.npmExecutablePath;
+	const commands: BaseBranchSyncValidationCommandSpec[] = [];
+
+	if (route === "defer_heavy_to_train") {
+		reasons.push(
+			dim2.tier === "contract_fast_gate"
+				? `defer_heavy_to_train:命中 contractFastGatePathGlobs（${contractFastGateMatches.join(", ")}），执行 check:task + 契约护栏单测，重型全量交由单飞防抖列车合批验证。`
+				: "defer_heavy_to_train:5 维条件全部满足，执行轻量受影响检查 check:task，重型全量交由单飞防抖列车合批验证。",
+		);
+
+		const alreadyCoveredPrecommit = new Set<string>(
+			affectedPlan.selectedPrecommitTestFiles.map(normalizeRepoRelativePath),
+		);
+		const missingContractGuards =
+			dim2.tier === "contract_fast_gate"
+				? contractFastGateRequiredTests
+						.map(normalizeRepoRelativePath)
+						.filter((testFile) => !alreadyCoveredPrecommit.has(testFile))
+				: [];
+
+		const tier1NpmArgs = parseNpmScriptCommand(policy.tier1Command, "check:task");
+		const isDefaultTier1CheckTask =
+			tier1NpmArgs.length === 2 && tier1NpmArgs[0] === "run" && tier1NpmArgs[1] === "check:task";
+		const pinnedBaseArg = candidateBinding.fixedBaseCommitSha ?? candidateBinding.baseRef;
+
+		if (missingContractGuards.length > 0 && isDefaultTier1CheckTask) {
+			commands.push({
+				name: "tier1-affected-check-with-contract-guards",
+				argv: [
+					npmExe,
+					"run",
+					"sync:tier1-contract-gate",
+					"--",
+					"--base",
+					pinnedBaseArg,
+					...missingContractGuards.flatMap((file) => ["--guard", file]),
+				],
+				coverage: [
+					"lint",
+					"typecheck",
+					...(webTypecheckAffected ? ["web:typecheck"] : []),
+					"affected-tests",
+					"contract-fast-gate-guards",
+				],
+			});
+		} else {
+			if (!isDefaultTier1CheckTask) {
+				warnings.push(
+					`策略配置了自定义 tier1Command（${policy.tier1Command ?? ""}），仅声明 affected-tests 覆盖，不默认声明 lint/typecheck/web:typecheck。`,
+				);
+			}
+			commands.push({
+				name: "tier1-affected-check",
+				argv: [npmExe, ...tier1NpmArgs, "--", "--base", pinnedBaseArg],
+				coverage: isDefaultTier1CheckTask
+					? [
+							"lint",
+							"typecheck",
+							...(webTypecheckAffected ? ["web:typecheck"] : []),
+							"affected-tests",
+							...(dim2.tier === "contract_fast_gate" && missingContractGuards.length === 0
+								? ["contract-fast-gate-guards"]
+								: []),
+						]
+					: [
+							"affected-tests",
+							...(dim2.tier === "contract_fast_gate" && missingContractGuards.length === 0
+								? ["contract-fast-gate-guards"]
+								: []),
+						],
+			});
+
+			if (missingContractGuards.length > 0) {
+				warnings.push(
+					"自定义 tier1Command 无法与 sync:tier1-contract-gate 原子合并，契约护栏单测已拆分为独立命令 contract-fast-gate-guard-tests；请确保 requiredValidationCoverage 包含 contract-fast-gate-guards。",
+				);
+				commands.push({
+					name: "contract-fast-gate-guard-tests",
+					argv: [npmExe, "run", "test:guarded", "--", "--project", "precommit-safe", ...missingContractGuards],
+					coverage: ["contract-fast-gate-guards"],
+				});
+			}
+		}
+	} else if (input.forceNonIncrementalFull) {
+		const fullNpmArgs = parseNpmScriptCommand(policy.fullValidationCommand, "check:full");
+		commands.push({
+			name: "root-full-check",
+			argv: [npmExe, ...fullNpmArgs],
+			coverage: ["lint", "typecheck", "root-full-tests"],
+		});
+		if (webTypecheckAffected) {
+			commands.push({
+				name: "web-typecheck",
+				argv: [npmExe, "run", "web:typecheck"],
+				coverage: ["web:typecheck"],
+			});
+		}
+		if (webRuntimeAffected) {
+			commands.push({
+				name: "web-test-full",
+				argv: [npmExe, "run", "web:test:full"],
+				coverage: ["web:test:full"],
+			});
+		}
+	} else {
+		// 默认优先使用工作树级稳定账本的断点增量全量检查（漂移重吸收后跨提交结转通过记录，彻底化解快路径活锁）
+		const ledgerId =
+			input.ledgerId?.trim() || deriveStableWorktreeLedgerId(candidateBinding.baseRef, input.worktreeRootPath);
+		const incrementalBaseArgs = parseNpmScriptCommand(
+			policy.incrementalFullValidationCommand,
+			"check:full:incremental",
+		);
+		const incrementalArgs = [...incrementalBaseArgs, "--", "--ledger", ledgerId];
+		if (!webRuntimeAffected) {
+			incrementalArgs.push("--skip-web");
+		}
+		commands.push({
+			name: input.repairIncremental ? "incremental-full-repair-check" : "incremental-full-check",
+			argv: [npmExe, ...incrementalArgs],
+			coverage: [
+				"lint",
+				"typecheck",
+				"web:typecheck",
+				...(webRuntimeAffected ? ["web:test:full"] : []),
+				"root-full-tests-incremental",
+			],
+		});
+	}
+
+	const recommendedRequiredValidationCoverage = [...new Set(commands.flatMap((cmd) => cmd.coverage))];
+
+	const recommendedSyncFlags =
+		route === "inline_full_before_handback"
+			? [
+					"--abort-validation-on-base-drift",
+					"--abort-on-base-drift-max-elapsed-seconds",
+					"600",
+					"--serialize-heavy-handback",
+					"--heavy-handback-wait-timeout-seconds",
+					"60",
+				]
+			: ["--abort-validation-on-base-drift"];
+
+	const npmBinDir = dirname(npmExe);
+	const recommendedPostHandbackAction =
+		route === "defer_heavy_to_train" && !trainReadiness.launchdAgentLoaded
+			? `PATH="${npmBinDir}:$PATH" "${npmExe}" run train:trigger -- --base-ref ${candidateBinding.baseRef} --detached --reason base-branch-sync-handback`
+			: null;
+
+	return {
+		route,
+		reasons,
+		warnings,
+		trainBootstrapPending,
+		webTypecheckAffected,
+		webRuntimeAffected,
+		matchedWebRuntimePaths: webRuntimeEval.matchedPaths,
+		checkTaskEntersHeavyTestPool,
+		matchedSerialIntegrationFiles,
+		recommendedRequiredValidationCoverage,
+		recommendedSyncFlags,
+		requiresBaseBranchSyncWs3Flags: true,
+		recommendedPostHandbackAction,
+		dimensions: {
+			dimension1TrainOperational: dim1,
+			dimension2ChangeRisk: dim2,
+			dimension3SemanticConflictRisk: dim3,
+			dimension4UserProofRequirement: dim4,
+			dimension5PlatformCoverage: dim5,
+		},
+		validationPlan: {
+			schemaVersion: 1,
+			candidateBinding,
+			commands,
+		},
+	};
+}

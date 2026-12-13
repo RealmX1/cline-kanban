@@ -8,6 +8,7 @@ import {
 	CrossProjectRecentlyActiveTaskSwitcherHostContextProvider,
 	type CrossProjectRecentlyActiveTaskSwitcherHostContextValue,
 } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
+import { CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-expanded-task-card";
 import { NonModalFloatingFormWindowHostProvider } from "@/components/non-modal-floating-form-window-host-provider";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { createViewingSystemModelForTests } from "@/hooks/viewing-system-model-test-fixtures";
@@ -149,7 +150,7 @@ vi.mock("@/runtime/use-runtime-workspace-changes", () => ({
 vi.mock("@/stores/workspace-metadata-store", () => ({
 	useTaskWorkspaceStateVersionValue: () => 0,
 	useTaskWorkspaceInfoValue: () => null,
-	useTaskWorkspaceSnapshotValue: () => undefined,
+	useTaskWorkspaceSnapshotValue: () => null,
 }));
 
 vi.mock("@/hooks/use-conversation-session-turn-projection", () => ({
@@ -2484,7 +2485,7 @@ describe("CardDetailView", () => {
 		const renderPeer = async (
 			grantedPermissionLevel: "read" | "operate" | "act_as_user" | null,
 			summary: RuntimeTaskSessionSummary = ptySummary,
-			options?: { disconnected?: boolean; grantId?: string },
+			options?: { disconnected?: boolean; grantId?: string; peerProtocolVersionCompatible?: boolean },
 		) => {
 			await act(async () => {
 				root.render(
@@ -2505,7 +2506,7 @@ describe("CardDetailView", () => {
 									grantedPermissionLevel,
 									acceptsNewTasksFromPeerInstances: false,
 									releasesTasksToPeerInstances: false,
-									peerProtocolVersionCompatible: true,
+									peerProtocolVersionCompatible: options?.peerProtocolVersionCompatible ?? true,
 								}}
 								isPeerInstanceTemporarilyDisconnected={options?.disconnected ?? false}
 								onForceRecheckPeerConnection={() => {}}
@@ -2585,6 +2586,278 @@ describe("CardDetailView", () => {
 				disableTerminalInput: true,
 			}),
 		);
+
+		// 协议版本不兼容：即使授予 act_as_user 或 operate，都必须停用实时终端并退回文档阅读模式，且展示版本不兼容提示而非 set-permission 误导。
+		for (const level of ["act_as_user", "operate"] as const) {
+			mockAgentTerminalPanel.mockClear();
+			await renderPeer(level, ptySummary, {
+				grantId: "b482e55e-8f97-4e86-9921-a2463ff995de",
+				peerProtocolVersionCompatible: false,
+			});
+			expect(container.querySelector('[data-testid="task-conversation-transcript-document-reader"]')).not.toBeNull();
+			expect(mockAgentTerminalPanel).not.toHaveBeenCalled();
+			const incompatibleNotice = container.querySelector("[data-peer-permission-mode-notice]")?.textContent ?? "";
+			expect(incompatibleNotice).toContain("协议版本不兼容");
+			expect(incompatibleNotice).not.toContain("set-permission");
+		}
+
+		// ACP 会话在协议版本不兼容时也应透传版本不兼容只读提示。
+		mockAgentConversationChatPanel.mockClear();
+		await renderPeer("act_as_user", acpSummary, { peerProtocolVersionCompatible: false });
+		expect(mockAgentConversationChatPanel).toHaveBeenCalledWith(
+			expect.objectContaining({
+				isReadOnly: true,
+				readOnlyNotice: expect.stringContaining("协议版本不兼容"),
+			}),
+		);
+	});
+
+	it("远端 Backlog 卡未指定 Agent 且未启动时，Focus View 与展开卡只取所属设备 defaultAgentId（未知则留空），绝不套用本机 selectedAgentId", async () => {
+		const remoteBacklogCard: BoardCard = {
+			...createCard("remote-backlog-1"),
+			agentId: undefined,
+			mostRecentlyLaunchedAgentSessionAgentId: undefined,
+		};
+		const columns: BoardColumn[] = [
+			{ id: "backlog", title: "Backlog", cards: [remoteBacklogCard] },
+			{ id: "in_progress", title: "In Progress", cards: [] },
+			{ id: "review", title: "Review", cards: [] },
+			{ id: "validation", title: "Validation", cards: [] },
+			{ id: "trash", title: "Done", cards: [] },
+		];
+		const idleSummary = createSessionSummary("remote-backlog-1", { agentId: null, state: "idle" });
+
+		// 1. Focus View 手机卡头展开：本机 selectedAgentId="antigravity"，所属设备默认 "claude" → 应展示 Claude Code，不展示 Antigravity。
+		try {
+			mockUseIsMobile.mockReturnValue(true);
+			await act(async () => {
+				root.render(
+					<NonModalFloatingFormWindowHostProvider>
+						<TooltipProvider>
+							<CardDetailView
+								selection={{ card: remoteBacklogCard, column: columns[0]!, allColumns: columns }}
+								currentProjectId="kimqcvgglqm5~cline-kanban"
+								selectedAgentId="antigravity"
+								sessionSummary={idleSummary}
+								taskSessions={{ "remote-backlog-1": idleSummary }}
+								owningPeerKanbanInstance={{
+									persistentKanbanInstanceId: "kimqcvgglqm5",
+									displayName: "ws-a",
+									reachabilityStatus: "reachable",
+									lastSuccessfulReadAtEpochMs: 1000,
+									grantedPermissionLevel: "operate",
+									acceptsNewTasksFromPeerInstances: true,
+									releasesTasksToPeerInstances: true,
+									peerProtocolVersionCompatible: true,
+									defaultAgentId: "claude",
+								}}
+								onSessionSummary={() => {}}
+								onMoveToTrash={() => {}}
+								bottomTerminalOpen={false}
+								bottomTerminalTaskId={null}
+								bottomTerminalSummary={null}
+								onBottomTerminalClose={() => {}}
+							/>
+						</TooltipProvider>
+					</NonModalFloatingFormWindowHostProvider>,
+				);
+			});
+			const expandBtn = container.querySelector<HTMLButtonElement>('button[aria-label="展开任务卡"]');
+			await act(async () => expandBtn?.click());
+			expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Claude Code");
+
+			// 所属设备未通告 defaultAgentId（null）时，应保持中性未知态，不得回退到本机 Antigravity。
+			await act(async () => {
+				root.render(
+					<NonModalFloatingFormWindowHostProvider>
+						<TooltipProvider>
+							<CardDetailView
+								selection={{ card: remoteBacklogCard, column: columns[0]!, allColumns: columns }}
+								currentProjectId="kimqcvgglqm5~cline-kanban"
+								selectedAgentId="antigravity"
+								sessionSummary={idleSummary}
+								taskSessions={{ "remote-backlog-1": idleSummary }}
+								owningPeerKanbanInstance={{
+									persistentKanbanInstanceId: "kimqcvgglqm5",
+									displayName: "ws-a",
+									reachabilityStatus: "reachable",
+									lastSuccessfulReadAtEpochMs: 1000,
+									grantedPermissionLevel: "operate",
+									acceptsNewTasksFromPeerInstances: true,
+									releasesTasksToPeerInstances: true,
+									peerProtocolVersionCompatible: true,
+									defaultAgentId: null,
+								}}
+								onSessionSummary={() => {}}
+								onMoveToTrash={() => {}}
+								bottomTerminalOpen={false}
+								bottomTerminalTaskId={null}
+								bottomTerminalSummary={null}
+								onBottomTerminalClose={() => {}}
+							/>
+						</TooltipProvider>
+					</NonModalFloatingFormWindowHostProvider>,
+				);
+			});
+			expect(container.querySelector("[data-agent-badge]")).toBeNull();
+
+			// currentProjectId 为远端限定 ID 但 owningPeerKanbanInstance 瞬态缺失时，也必须 fail-closed 为 null，不得泄露本机默认 Agent。
+			await act(async () => {
+				root.render(
+					<NonModalFloatingFormWindowHostProvider>
+						<TooltipProvider>
+							<CardDetailView
+								selection={{ card: remoteBacklogCard, column: columns[0]!, allColumns: columns }}
+								currentProjectId="kimqcvgglqm5~cline-kanban"
+								selectedAgentId="antigravity"
+								sessionSummary={idleSummary}
+								taskSessions={{ "remote-backlog-1": idleSummary }}
+								onSessionSummary={() => {}}
+								onMoveToTrash={() => {}}
+								bottomTerminalOpen={false}
+								bottomTerminalTaskId={null}
+								bottomTerminalSummary={null}
+								onBottomTerminalClose={() => {}}
+							/>
+						</TooltipProvider>
+					</NonModalFloatingFormWindowHostProvider>,
+				);
+			});
+			expect(container.querySelector("[data-agent-badge]")).toBeNull();
+		} finally {
+			mockUseIsMobile.mockReturnValue(false);
+		}
+
+		// 2. Viewing System 展开卡：远端当前项目卡与本机当前项目卡按所属项目分别解析默认 Agent。
+		const remoteProject: RuntimeProjectSummary = {
+			id: "kimqcvgglqm5~cline-kanban",
+			name: "cline-kanban",
+			path: "/remote/cline-kanban",
+			availability: { status: "available" },
+			taskCounts: { backlog: 1, in_progress: 0, review: 0, validation: 0, trash: 0 },
+			inProgressTaskDetails: [],
+			crossProjectTaskSwitcherEntries: [],
+			owningPeerKanbanInstance: {
+				persistentKanbanInstanceId: "kimqcvgglqm5",
+				displayName: "ws-a",
+				reachabilityStatus: "reachable",
+				lastSuccessfulReadAtEpochMs: 1000,
+				grantedPermissionLevel: "operate",
+				acceptsNewTasksFromPeerInstances: true,
+				releasesTasksToPeerInstances: true,
+				peerProtocolVersionCompatible: true,
+				defaultAgentId: "claude",
+			},
+		};
+		const remoteUnknownDefaultProject: RuntimeProjectSummary = {
+			...remoteProject,
+			id: "peerunknown1~cline-kanban",
+			owningPeerKanbanInstance: {
+				...remoteProject.owningPeerKanbanInstance!,
+				persistentKanbanInstanceId: "peerunknown1",
+				defaultAgentId: null,
+			},
+		};
+		const localProject: RuntimeProjectSummary = {
+			id: "local-project",
+			name: "local-repo",
+			path: "/local/repo",
+			availability: { status: "available" },
+			taskCounts: { backlog: 1, in_progress: 0, review: 0, validation: 0, trash: 0 },
+			inProgressTaskDetails: [],
+			crossProjectTaskSwitcherEntries: [],
+		};
+		const host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
+			projects: [remoteProject, remoteUnknownDefaultProject, localProject],
+			notificationLogByWorkspaceId: {},
+			currentProjectId: remoteProject.id,
+			isBoardScopeAllProjectsSelected: false,
+			focusedTaskInProject: null,
+			defaultAgentId: "antigravity",
+			onOpenTaskInProject: () => {},
+			onRequestPinCurrentProjectTaskToTaskPinboard: () => {},
+			onUnpinCurrentProjectTaskFromTaskPinboard: () => {},
+			onEditCurrentProjectTaskPinboardPinReason: () => {},
+		};
+		const makeExpandedProps = (workspaceId: string) => ({
+			entryInProject: {
+				workspaceId,
+				projectName: "cline-kanban",
+				entry: {
+					taskId: remoteBacklogCard.id,
+					createdAt: remoteBacklogCard.createdAt,
+					title: remoteBacklogCard.title,
+					columnId: "backlog" as const,
+					agentId: null,
+					lastOutputAt: null,
+					lastSubstantiveOutputAt: null,
+					turnOwner: null,
+					liveness: "none" as const,
+					userTurnKind: null,
+					isParkedAwaitingDispatchedBackgroundWork: false,
+					taskDescriptionLastUpdatedAt: remoteBacklogCard.createdAt,
+					lastOpenedByUserAt: null,
+					pinnedToTaskPinboardAt: null,
+					taskPinboardPinReason: null,
+				},
+			},
+			currentProjectId: workspaceId,
+			currentProjectTaskCards: {
+				currentProjectDisplayedBoard: { columns },
+				currentProjectTaskSessions: {},
+				currentProjectTaskCardActionHandlers: {},
+				currentProjectWorkspacePath: "/repo",
+			},
+			otherProjectWorkspacePath: null,
+			defaultAgentId: "antigravity" as const,
+			buildTaskCardActionHandlerBundleForOtherProjectTaskCard: () => ({}),
+			rowContext: {
+				projectName: null,
+				nowMs: 2000,
+				inListExpansionState: "kept_expanded_in_list" as const,
+				onToggleInListExpansion: () => {},
+				isPresentedAsHoveredFromFirstFrame: false,
+			},
+		});
+
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider value={host}>
+						<CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard
+							{...makeExpandedProps(remoteProject.id)}
+						/>
+					</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+				</TooltipProvider>,
+			);
+		});
+		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Claude Code");
+
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider value={host}>
+						<CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard
+							{...makeExpandedProps(remoteUnknownDefaultProject.id)}
+						/>
+					</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+				</TooltipProvider>,
+			);
+		});
+		expect(container.querySelector("[data-agent-badge]")).toBeNull();
+
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider value={host}>
+						<CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard
+							{...makeExpandedProps(localProject.id)}
+						/>
+					</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+				</TooltipProvider>,
+			);
+		});
+		expect(container.querySelector("[data-agent-badge]")?.getAttribute("aria-label")).toBe("Google Antigravity");
 	});
 
 	it("renders distinct icons for Prompts (FileText) and Commands (SquareTerminal) tabs and CirclePause on contention banner", async () => {

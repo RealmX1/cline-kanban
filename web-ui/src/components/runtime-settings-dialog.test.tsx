@@ -367,6 +367,198 @@ describe("RuntimeSettingsDialog", () => {
 		expect(notificationSettingsMocks.saveSettings).not.toHaveBeenCalled();
 	});
 
+	it("Antigravity 自动压缩阈值默认显示 600K，修改后归一化保存，清空后保存 null，未改动时不写入保存载荷", async () => {
+		await renderSettings();
+		const input = document.querySelector<HTMLInputElement>('input[aria-label="Antigravity auto-compact threshold"]');
+		expect(input?.value).toBe("600K");
+
+		// 仅改动无关设置时，保存载荷不得包含 antigravityAutoCompactOverride
+		await changeInput("会话待命保留时间", "90");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledTimes(1);
+		const firstPayload = (useRuntimeConfigSaveMock.mock.calls as unknown[][])[0]?.[0] as
+			| Record<string, unknown>
+			| undefined;
+		expect(firstPayload).toBeDefined();
+		expect(Object.hasOwn(firstPayload ?? {}, "antigravityAutoCompactOverride")).toBe(false);
+
+		// 修改为 "500k" 时归一化为 "500K" 保存
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{ ...savedClineOauthConfig, antigravityAutoCompactOverride: "600K" }}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("Antigravity auto-compact threshold", "500k");
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				antigravityAutoCompactOverride: "500K",
+			}),
+		);
+
+		// 清空输入保存为 null（恢复 Antigravity CLI 原生默认），且配置为 null 时渲染空串并显示 Reset (600K)
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{ ...savedClineOauthConfig, antigravityAutoCompactOverride: "500K" }}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("Antigravity auto-compact threshold", "   ");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				antigravityAutoCompactOverride: null,
+			}),
+		);
+
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{ ...savedClineOauthConfig, antigravityAutoCompactOverride: null }}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		expect(
+			document.querySelector<HTMLInputElement>('input[aria-label="Antigravity auto-compact threshold"]')?.value,
+		).toBe("");
+		const resetButton = findButtonByText(document.body, "Reset (600K)");
+		expect(resetButton).toBeTruthy();
+		await act(async () => resetButton?.click());
+		expect(
+			document.querySelector<HTMLInputElement>('input[aria-label="Antigravity auto-compact threshold"]')?.value,
+		).toBe("600K");
+	});
+
+	it.each(["0K", "150%", "4294967296", "abc"])(
+		"Antigravity 自动压缩阈值 %s 无效时阻止保存并展示错误提示",
+		async (value) => {
+			await renderSettings();
+			await changeInput("Antigravity auto-compact threshold", value);
+			await act(async () => findButtonByText(document.body, "Save")?.click());
+			expect(document.body.textContent).toContain("Antigravity auto-compact threshold:");
+			expect(useRuntimeConfigSaveMock).not.toHaveBeenCalled();
+		},
+	);
+
+	it("未显式落盘且宿主环境存在 AGY_CLI_AUTO_COMPACT_OVERRIDE 时如实展示宿主值，支持一键 Reset (600K) 落盘覆写，且等价写法不误标脏", async () => {
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						antigravityAutoCompactOverride: "600K",
+						antigravityAutoCompactOverrideAmbientEnvValue: "700K",
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		expect(
+			document.querySelector<HTMLInputElement>('input[aria-label="Antigravity auto-compact threshold"]')?.value,
+		).toBe("700K");
+		expect(document.body.textContent).toContain("AGY_CLI_AUTO_COMPACT_OVERRIDE=700K");
+		const resetButton = findButtonByText(document.body, "Reset (600K)");
+		expect(resetButton).toBeTruthy();
+		await act(async () => resetButton?.click());
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				antigravityAutoCompactOverride: "600K",
+			}),
+		);
+
+		// 已配置 600K 时输入等价的 "600k" 不得误标脏或弹出 Reset 按钮
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						antigravityAutoCompactOverride: "600K",
+						antigravityAutoCompactOverrideAmbientEnvValue: null,
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("Antigravity auto-compact threshold", "600k");
+		expect(findButtonByText(document.body, "Reset (600K)")).toBeNull();
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(true);
+
+		// 宿主环境值与默认值 600K 等价（例如 "600k"）且未落盘时，可通过 Pin in config 固化到 config.json
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						antigravityAutoCompactOverride: "600K",
+						antigravityAutoCompactOverrideAmbientEnvValue: "600k",
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		const pinButton = findButtonByText(document.body, "Pin in config");
+		expect(pinButton).toBeTruthy();
+		await act(async () => pinButton?.click());
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				antigravityAutoCompactOverride: "600K",
+			}),
+		);
+
+		// 宿主环境值非法（如 "invalid-env"）时，未改动 Antigravity 阈值不得阻断其他无关设置的保存
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						antigravityAutoCompactOverride: "600K",
+						antigravityAutoCompactOverrideAmbientEnvValue: "invalid-env",
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		await changeInput("会话待命保留时间", "95");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledTimes(1);
+		const unrelatedPayload = (useRuntimeConfigSaveMock.mock.calls as unknown[][])[0]?.[0] as
+			| Record<string, unknown>
+			| undefined;
+		expect(unrelatedPayload?.agentSessionUserTurnIdleProcessRetentionDurationMinutes).toBe(95);
+		expect(Object.hasOwn(unrelatedPayload ?? {}, "antigravityAutoCompactOverride")).toBe(false);
+	});
+
 	it("语言模型与 TTS 各自选择和添加 Provider，草稿与用途不串组", async () => {
 		await renderSettings();
 		const providerSelect = (category: "语言模型" | "TTS") =>

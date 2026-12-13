@@ -840,10 +840,13 @@ describe("useBoardInteractions", () => {
 			requireSnapshot().handleConfirmDeleteTask();
 		});
 
-		// 永久删除走服务端命令（按 id 只选这一张；停会话、删 worktree、清草稿都在服务端收尾链里）。
+		// 永久删除走服务端命令（按 id 只选这一张并携带创建代次；停会话、删 worktree、清草稿都在服务端收尾链里）。
 		expect(
 			taskCardActionQueryMocks.permanentlyDeleteTaskCardsWithFullResourceCleanupInWorkspace,
 		).toHaveBeenCalledWith("project-1", {
+			expectedTaskIncarnationCreatedAtEpochMsByTaskId: {
+				"task-1": expect.any(Number),
+			},
 			permanentlyDeletedTaskCardSelection: {
 				permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
 				selectedTaskIds: ["task-1"],
@@ -859,6 +862,136 @@ describe("useBoardInteractions", () => {
 				expectedBoardEffect: { pendingTaskCardCommandExpectedBoardEffectKind: "task_card_removed_from_board" },
 			}),
 		]);
+	});
+
+	it("删除在途期间切换到另一项目后，旧删除回执不会清理新项目同号任务的会话摘要", async () => {
+		let resolveDelete!: (value: {
+			permanentlyDeletedTaskCards: Array<{
+				deletedTaskCard: BoardCard;
+				boardColumnIdOfDeletedTaskCardBeforeDeletion: BoardColumnId;
+				taskSessionSummaryPersistedInWorkspaceSessionsFileBeforeDeletion: null;
+				taskWorktreeDeletionResult: {
+					taskWorktreeWasRemoved: boolean;
+					taskWorktreeDeletionErrorMessage: string | null;
+				};
+			}>;
+		}) => void;
+		taskCardActionQueryMocks.permanentlyDeleteTaskCardsWithFullResourceCleanupInWorkspace.mockImplementationOnce(
+			() =>
+				new Promise((resolve) => {
+					resolveDelete = resolve;
+				}),
+		);
+
+		let latestSnapshot: HookSnapshot | null = null;
+		let latestSessions: Record<string, RuntimeTaskSessionSummary> = {};
+		let switchProject!: (nextProjectId: string, nextSessions: Record<string, RuntimeTaskSessionSummary>) => void;
+
+		function ProjectSwitchingDeleteHarness(): ReactElement | null {
+			const [projectId, setProjectId] = useState("peer-a~repo-1");
+			const [board, setBoard] = useState<BoardData>(() => createBoardWithTaskInColumn("shared-id", "review"));
+			const [sessions, setSessions] = useState<Record<string, RuntimeTaskSessionSummary>>(() => ({
+				"shared-id": createRunningSession("shared-id", { pid: 1001 }),
+			}));
+			const [, setSelectedTaskId] = useState<string | null>(null);
+			const [, setIsGitHistoryOpen] = useState(false);
+
+			latestSessions = sessions;
+			switchProject = (nextProjectId, nextSessions) => {
+				setProjectId(nextProjectId);
+				setBoard(createBoardWithTaskInColumn("shared-id", "in_progress"));
+				setSessions(nextSessions);
+			};
+
+			const actions = useBoardInteractions({
+				board,
+				setBoard,
+				sessions,
+				setSessions,
+				selectedCard: null,
+				selectedTaskId: null,
+				currentProjectId: projectId,
+				setSelectedTaskId,
+				setIsGitHistoryOpen,
+				fetchTaskWorkspaceInfo: NOOP_FETCH_WORKSPACE_INFO,
+				sendTaskSessionInput: NOOP_SEND_TASK_INPUT,
+				sendTaskChatMessage: NOOP_SEND_TASK_INPUT,
+				readyForReviewNotificationsEnabled: false,
+				taskGitActionLoadingByTaskId: {},
+				runAutoReviewGitAction: NOOP_RUN_AUTO_REVIEW,
+			});
+
+			useEffect(() => {
+				latestSnapshot = {
+					handleAddReviewComments: actions.handleAddReviewComments,
+					handleSendReviewComments: actions.handleSendReviewComments,
+					handleRestoreTaskFromTrash: actions.handleRestoreTaskFromTrash,
+					handleOpenDeleteTask: actions.handleOpenDeleteTask,
+					handleConfirmDeleteTask: actions.handleConfirmDeleteTask,
+					deleteTaskTarget: actions.deleteTaskTarget,
+					handleStartTask: actions.handleStartTask,
+					handleCardSelect: actions.handleCardSelect,
+					handleMoveReviewCardToTrash: actions.handleMoveReviewCardToTrash,
+					handleMoveCardToValidation: actions.handleMoveCardToValidation,
+					isMoveToDoneConfirmOpen: actions.isMoveToDoneConfirmOpen,
+					confirmMoveToDone: actions.confirmMoveToDone,
+					taskCommentBeforeMoveIntoDone: actions.taskCommentBeforeMoveIntoDone,
+					confirmTaskCommentBeforeMoveIntoDone: actions.confirmTaskCommentBeforeMoveIntoDone,
+					cancelMoveToDone: actions.cancelMoveToDone,
+					handleMoveCardToReview: actions.handleMoveCardToReview,
+					moveToReviewLoadingById: actions.moveToReviewLoadingById,
+					completePostDeployVerificationMoveToDone: actions.completePostDeployVerificationMoveToDone,
+				};
+			}, [actions]);
+
+			return null;
+		}
+
+		await act(async () => {
+			root.render(<ProjectSwitchingDeleteHarness />);
+		});
+
+		await act(async () => {
+			latestSnapshot?.handleOpenDeleteTask("shared-id");
+		});
+		await act(async () => {
+			latestSnapshot?.handleConfirmDeleteTask();
+		});
+
+		expect(
+			taskCardActionQueryMocks.permanentlyDeleteTaskCardsWithFullResourceCleanupInWorkspace,
+		).toHaveBeenCalledWith(
+			"peer-a~repo-1",
+			expect.objectContaining({
+				permanentlyDeletedTaskCardSelection: {
+					permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+					selectedTaskIds: ["shared-id"],
+				},
+			}),
+		);
+
+		// 删除 RPC 仍在途中时，用户切到另一项目，且该项目恰好有同号运行中任务。
+		const projectBSession = createRunningSession("shared-id", { pid: 2002 });
+		await act(async () => {
+			switchProject("local-project-b", { "shared-id": projectBSession });
+		});
+
+		// 旧项目的删除回执到达：不得清掉当前项目 local-project-b 里同号任务的会话摘要。
+		await act(async () => {
+			resolveDelete({
+				permanentlyDeletedTaskCards: [
+					{
+						deletedTaskCard: createTask("shared-id", "Deleted remote task", 1),
+						boardColumnIdOfDeletedTaskCardBeforeDeletion: "review",
+						taskSessionSummaryPersistedInWorkspaceSessionsFileBeforeDeletion: null,
+						taskWorktreeDeletionResult: { taskWorktreeWasRemoved: true, taskWorktreeDeletionErrorMessage: null },
+					},
+				],
+			});
+			await Promise.resolve();
+		});
+
+		expect(latestSessions["shared-id"]).toEqual(projectBSession);
 	});
 
 	it("启动前复核走运行时，等待响应期间不乐观移出 Backlog", async () => {

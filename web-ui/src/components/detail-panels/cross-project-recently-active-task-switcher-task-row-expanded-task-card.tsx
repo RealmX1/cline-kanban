@@ -11,6 +11,7 @@ import {
 	type CrossProjectTaskSwitcherFullTaskCardInListExpansionState,
 	CrossProjectTaskSwitcherFullTaskCardInListExpansionToggleButton,
 } from "@/components/detail-panels/cross-project-recently-active-task-switcher-full-task-card-in-list-expansion-toggle-button";
+import { useCrossProjectRecentlyActiveTaskSwitcherHostContext } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { CrossProjectTaskSwitcherRowPromptCacheWarmthPill } from "@/components/detail-panels/cross-project-recently-active-task-switcher-task-row-prompt-cache-warmth-pill";
 import { CrossProjectTaskSwitcherAgentStartupProgressStatusNotice } from "@/components/detail-panels/cross-project-task-switcher-agent-startup-progress-status-notice";
 import { CrossProjectTaskSwitcherRowAgentAndTitle } from "@/components/detail-panels/cross-project-task-switcher-row-agent-and-title";
@@ -30,7 +31,10 @@ import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "@/runtime/types"
 import { findCardSelection } from "@/state/board-state";
 import { useTaskCardActionCommandKindInFlight } from "@/stores/task-card-action-commands-in-flight-store";
 import type { BoardData } from "@/types";
-import { presentTaskCardWithPeerTaskReleaseKnownFromCrossProjectEntry } from "@/utils/peer-task-claim-card-presentation";
+import {
+	parseRemoteProjectId,
+	presentTaskCardWithPeerTaskReleaseKnownFromCrossProjectEntry,
+} from "@/utils/peer-task-claim-card-presentation";
 
 // hover 展开与固定展开的行共用的卡框几何：零内边距、无边框，描边用 ring（box-shadow，不占布局）。这样卡体的
 // px-2 py-1.5 正好落在精简行 pl-2 py-1.5 的位置上，三态之间标题首行不动。颜色由行按形态给。
@@ -440,6 +444,15 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard({
 	buildTaskCardActionHandlerBundleForOtherProjectTaskCard: TaskCardActionHandlersForOtherProjectCardsInCrossProjectTaskSwitcher["buildTaskCardActionHandlerBundleForOtherProjectTaskCard"];
 	rowContext: CrossProjectTaskSwitcherFullTaskCardRowContext;
 }): ReactElement {
+	// 远端项目卡片未指定 Agent 且尚未启动会话时，只取所属设备通告的默认 Agent（未知则为 null），
+	// 绝不把本机默认 Agent 套在远端项目行上；本机项目仍沿用传入的 defaultAgentId。
+	const viewingSystemHost = useCrossProjectRecentlyActiveTaskSwitcherHostContext();
+	const projectForEntry = viewingSystemHost?.projects.find((project) => project.id === entryInProject.workspaceId);
+	const isRemoteProjectEntry =
+		Boolean(parseRemoteProjectId(entryInProject.workspaceId)) || Boolean(projectForEntry?.owningPeerKanbanInstance);
+	const resolvedDefaultAgentId: RuntimeAgentId | null = isRemoteProjectEntry
+		? (projectForEntry?.owningPeerKanbanInstance?.defaultAgentId ?? null)
+		: defaultAgentId;
 	return (
 		<TaskCardBodyVisualDensityProvider value="compact_row_in_focus_view_left_column">
 			<div className="min-w-0" data-testid="cross-project-task-switcher-full-task-card">
@@ -447,7 +460,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard({
 					<CurrentProjectExpandedTaskCard
 						entryInProject={entryInProject}
 						currentProjectTaskCards={currentProjectTaskCards}
-						defaultAgentId={defaultAgentId}
+						defaultAgentId={resolvedDefaultAgentId}
 						rowContext={rowContext}
 					/>
 				) : (
@@ -455,7 +468,7 @@ export function CrossProjectRecentlyActiveTaskSwitcherTaskRowExpandedTaskCard({
 						entryInProject={entryInProject}
 						currentProjectId={currentProjectId}
 						otherProjectWorkspacePath={otherProjectWorkspacePath}
-						defaultAgentId={defaultAgentId}
+						defaultAgentId={resolvedDefaultAgentId}
 						buildTaskCardActionHandlerBundleForOtherProjectTaskCard={
 							buildTaskCardActionHandlerBundleForOtherProjectTaskCard
 						}

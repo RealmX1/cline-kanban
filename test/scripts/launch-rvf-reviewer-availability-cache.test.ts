@@ -56,7 +56,7 @@ import { join } from "node:path";
 const args = process.argv.slice(2);
 const controlDirectory = process.env.RVF_CACHE_TEST_CONTROL_DIR;
 const valueAfter = (flag) => { const index = args.indexOf(flag); return index >= 0 ? args[index + 1] : null; };
-const model = valueAfter("-m") ?? "gpt-6.2-sol";
+const model = valueAfter("-m") ?? "default";
 const outPath = valueAfter("-o");
 appendFileSync(join(controlDirectory, "codex.calls.jsonl"), JSON.stringify({ model, args }) + "\\n");
 const scenarioPath = join(controlDirectory, "codex." + model + ".scenario");
@@ -420,8 +420,8 @@ describe("launch-rvf-reviewer seat availability cache", () => {
 		) as Record<string, unknown>;
 		expect(arrayDisabledMeta.statusReason).toBe("本机配置已禁用 agy 席（可用 --force-recheck-seat 复探）");
 
-		// 6. Codex 默认模型（gpt-6.2-sol）限额缓存不挡住 --profile backup（gpt-6.2-astra），且 Astra 交付不清除 Sol 缓存
-		writeFileSync(join(controlDir, "codex.gpt-6.2-sol.scenario"), "quota", "utf8");
+		// 6. Codex 默认模型（不显式传 -m）限额缓存不挡住 --profile backup（gpt-6.2-astra），且 Astra 交付不清除默认档缓存
+		writeFileSync(join(controlDir, "codex.default.scenario"), "quota", "utf8");
 		writeFileSync(join(controlDir, "codex.gpt-6.2-astra.scenario"), "ok", "utf8");
 		const roundSolFail = join(fixture.fixtureRootDirectoryPath, "round-sol-fail");
 		const solFail = spawnSync(

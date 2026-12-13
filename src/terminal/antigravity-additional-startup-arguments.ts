@@ -303,6 +303,7 @@ export interface MergedAntigravityStartupArguments {
 	passthroughArgs: string[];
 	userSettingsObjects: Record<string, unknown>[];
 	hasExplicitMode: boolean;
+	explicitModeValue: string | null;
 	explicitDangerouslySkipPermissionsState: "enabled" | "disabled" | null;
 	hasExplicitInteractivePrompt: boolean;
 	explicitInteractivePromptText: string | null;
@@ -389,6 +390,7 @@ export function validateAndMergeAntigravityStartupArguments(input: {
 		.find((segment) => segment.overrideKeys.includes("conversation_selection"));
 	const activeSelection = latestSelectionSegment?.selectsConversation === true ? latestSelectionSegment : null;
 	const candidateSessionId = activeSelection?.optionValue?.trim();
+	const latestModeSegment = [...mergedOptionSegments].reverse().find((segment) => segment.canonicalOption === "mode");
 	const latestBypassSegment = [...mergedOptionSegments]
 		.reverse()
 		.find((segment) => segment.canonicalOption === "--dangerously-skip-permissions");
@@ -402,7 +404,8 @@ export function validateAndMergeAntigravityStartupArguments(input: {
 	return {
 		passthroughArgs,
 		userSettingsObjects,
-		hasExplicitMode: mergedOptionSegments.some((segment) => segment.canonicalOption === "mode"),
+		hasExplicitMode: Boolean(latestModeSegment),
+		explicitModeValue: latestModeSegment?.optionValue?.trim() ?? null,
 		explicitDangerouslySkipPermissionsState: latestBypassSegment
 			? latestBypassSegment.booleanFlagEnabled === false
 				? "disabled"

@@ -1,5 +1,6 @@
 import { TRPCError } from "@trpc/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { maybeFormatPeerInstanceDeleteUnsupportedError } from "../../../src/commands/task";
 import { stripRuntimeOnlyTaskSessionSummaryFieldsDeeply } from "../../../src/core/browser-task-session-summary-projection";
 import type {
 	PeerKanbanInstanceAccessorPrincipal,
@@ -102,7 +103,6 @@ describe("对端入口的 procedure 守卫", () => {
 		"workspace.discardGitChanges",
 		"projects.add",
 		"projects.permanentlyDeleteProjectData",
-		"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup",
 		"taskCardAction.transferNeverStartedBacklogTaskToProject",
 		"hooks.ingest",
 		"peerInstanceAccess.issueGrant",
@@ -125,6 +125,177 @@ describe("对端入口的 procedure 守卫", () => {
 			allowed: false,
 			reason: "procedure_not_available_to_peer_instances",
 		});
+	});
+
+	it("跨实例单卡永久删除在 operate 档开放，但拒绝只读档、拒绝整列清空、强制代次核对并记入来访日志", async () => {
+		const home = createTempDir("kanban-peer-delete-guard-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const permanentlyDeleteMock = vi.fn().mockResolvedValue({ permanentlyDeletedTaskCards: [] });
+		const makeWorkspaceContext = (permissionLevel: PeerKanbanInstanceAccessPermissionLevel): RuntimeTrpcContext =>
+			({
+				requestedWorkspaceId: "ws-1",
+				workspaceScope: { workspaceId: "ws-1", workspacePath: "/fake/repo" },
+				peerKanbanInstanceAccessorPrincipal: principal(permissionLevel),
+				kanbanRequestOriginActorEvidence: {
+					decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+					webUiPageLoadRequestOriginNonceVerificationStatus: "absent",
+				},
+				taskCardActionApi: {
+					permanentlyDeleteTaskCardsWithFullResourceCleanup: permanentlyDeleteMock,
+				},
+			}) as unknown as RuntimeTrpcContext;
+
+		expect(
+			isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(
+				"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup",
+			),
+		).toBe(true);
+
+		// 只读档拒绝。
+		expect(
+			await rejectionCodeOf(
+				callProcedure(
+					makeWorkspaceContext("read"),
+					"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup",
+					{
+						expectedTaskIncarnationCreatedAtEpochMsByTaskId: { "task-1": 1000 },
+						permanentlyDeletedTaskCardSelection: {
+							permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+							selectedTaskIds: ["task-1"],
+						},
+					},
+				),
+			),
+		).toBe("FORBIDDEN");
+
+		// operate 档尝试整列清空被拒。
+		expect(
+			await rejectionCodeOf(
+				callProcedure(
+					makeWorkspaceContext("operate"),
+					"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup",
+					{
+						permanentlyDeletedTaskCardSelection: {
+							permanentlyDeletedTaskCardSelectionKind: "every_task_card_in_board_column",
+							selectedBoardColumnId: "backlog",
+						},
+					},
+				),
+			),
+		).toBe("FORBIDDEN");
+
+		// operate 档按任务 ID 一次删除多张卡被拒（仅开放单卡删除）。
+		expect(
+			await rejectionCodeOf(
+				callProcedure(
+					makeWorkspaceContext("operate"),
+					"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup",
+					{
+						expectedTaskIncarnationCreatedAtEpochMsByTaskId: {
+							"task-1": 1764201600000,
+							"task-2": 1764201600001,
+						},
+						permanentlyDeletedTaskCardSelection: {
+							permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+							selectedTaskIds: ["task-1", "task-2"],
+						},
+					},
+				),
+			),
+		).toBe("FORBIDDEN");
+
+		// 非任务会话 ID（__ 开头）在 selectedTaskIds 中同样被入口基座拦截为 FORBIDDEN。
+		expect(
+			await rejectionCodeOf(
+				callProcedure(
+					makeWorkspaceContext("operate"),
+					"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup",
+					{
+						expectedTaskIncarnationCreatedAtEpochMsByTaskId: { __home_terminal__: 1764201600000 },
+						permanentlyDeletedTaskCardSelection: {
+							permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+							selectedTaskIds: ["__home_terminal__"],
+						},
+					},
+				),
+			),
+		).toBe("FORBIDDEN");
+
+		// operate 档按任务 ID 删除但缺少代次核对被拒。
+		expect(
+			await rejectionCodeOf(
+				callProcedure(
+					makeWorkspaceContext("operate"),
+					"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup",
+					{
+						permanentlyDeletedTaskCardSelection: {
+							permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+							selectedTaskIds: ["task-1"],
+						},
+					},
+				),
+			),
+		).toBe("BAD_REQUEST");
+
+		// operate 档按任务 ID + 代次核对放行并写入来访审计日志（含 taskId 与 taskIds）。
+		await expect(
+			callProcedure(
+				makeWorkspaceContext("operate"),
+				"taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup",
+				{
+					expectedTaskIncarnationCreatedAtEpochMsByTaskId: { "task-1": 1764201600000 },
+					permanentlyDeletedTaskCardSelection: {
+						permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+						selectedTaskIds: ["task-1"],
+					},
+				},
+			),
+		).resolves.toEqual({ permanentlyDeletedTaskCards: [] });
+		expect(permanentlyDeleteMock).toHaveBeenCalledTimes(1);
+
+		await flushPeerKanbanInstanceIngressAccessLog();
+		const entries = await readRecentPeerKanbanInstanceIngressAccessLogEntries({ limit: 10 });
+		const succeededDeleteEntry = entries.find(
+			(entry) =>
+				entry.procedurePath === "taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup" &&
+				entry.outcome === "succeeded",
+		);
+		expect(succeededDeleteEntry).toMatchObject({
+			workspaceId: "ws-1",
+			taskId: "task-1",
+			taskIds: ["task-1"],
+			grantedPermissionLevel: "operate",
+			outcome: "succeeded",
+		});
+
+		// 旧版 v1 所属实例未暴露跨实例删除 procedure 时，CLI 应给出升级所属实例的明确提示；
+		// 权限档位不足等其它 FORBIDDEN 不误判为旧版不兼容。
+		const legacyUnsupported = maybeFormatPeerInstanceDeleteUnsupportedError(
+			Object.assign(new Error("这个操作不对其他实例开放，请在所属实例上执行。"), {
+				data: { code: "FORBIDDEN" },
+			}),
+			"ws-a",
+		);
+		expect(legacyUnsupported?.message).toContain("ws-a");
+		expect(legacyUnsupported?.message).toContain("升级所属实例");
+		expect(
+			maybeFormatPeerInstanceDeleteUnsupportedError(
+				Object.assign(new Error("所属实例授予的权限档位（read）不足以执行这个操作，需要 operate。"), {
+					data: { code: "FORBIDDEN" },
+				}),
+				"ws-a",
+			),
+		).toBeNull();
+		expect(
+			maybeFormatPeerInstanceDeleteUnsupportedError(
+				Object.assign(new Error("这个操作不对其他实例开放，请在所属实例上执行。"), {
+					data: { code: "BAD_REQUEST" },
+				}),
+				"ws-a",
+			),
+		).toBeNull();
+		home.cleanup();
 	});
 
 	it("登记的 procedure 在档位足够时通过守卫（之后才轮到 workspace 与输入校验）", async () => {
@@ -228,6 +399,126 @@ describe("对端入口的 procedure 守卫", () => {
 			"peerTaskClaim.discard",
 		])
 			expect(resolvePeerKanbanInstanceIngressProcedureClassification(procedurePath)).toBeNull();
+	});
+
+	it("主会话交接的只读与操作 procedure 按档位开放，显式重建恢复入口继续默认拒绝", () => {
+		expect(
+			resolvePeerKanbanInstanceIngressProcedureClassification("runtime.prepareTaskMainSessionHandover"),
+		).toMatchObject({ scope: "workspace", minimumPermissionLevel: "read" });
+		expect(
+			resolvePeerKanbanInstanceIngressProcedureClassification("runtime.getTaskMainSessionHandoverStatus"),
+		).toMatchObject({ scope: "workspace", minimumPermissionLevel: "read" });
+		for (const opPath of [
+			"runtime.requestTaskMainSessionHandover",
+			"runtime.cancelTaskMainSessionHandover",
+			"runtime.retryTaskMainSessionHandover",
+		]) {
+			expect(resolvePeerKanbanInstanceIngressProcedureClassification(opPath)).toMatchObject({
+				scope: "workspace",
+				minimumPermissionLevel: "operate",
+			});
+			expect(isPeerKanbanInstanceProcedureForwardedByQualifiedWorkspaceId(opPath)).toBe(true);
+		}
+		for (const recoveryPath of [
+			"runtime.recoverTaskMainSessionHandoverWithNewAgentSession",
+			"runtime.recoverTaskMainSessionHandoverWithNewCodexSession",
+		]) {
+			expect(resolvePeerKanbanInstanceIngressProcedureClassification(recoveryPath)).toBeNull();
+			expect(decidePeerKanbanInstanceIngressProcedureAccess("act_as_user", recoveryPath)).toMatchObject({
+				allowed: false,
+				reason: "procedure_not_available_to_peer_instances",
+			});
+		}
+	});
+
+	it("跨实例 requestTaskMainSessionHandover 拒绝自定义提示词/主机路径/强杀策略，并给备注标注来源设备；retry 强制禁强杀", async () => {
+		const requestSpy = vi.fn(async (_scope: unknown, _input: unknown, _evidence: unknown) => ({ record: null }));
+		const retrySpy = vi.fn(async (_scope: unknown, _input: unknown, _evidence: unknown) => ({ record: null }));
+		const peerOrigin = {
+			originPersistentKanbanInstanceId: "aaaaaaaaaaaa",
+			originKanbanInstanceDisplayName: "Remote-Mac",
+			peerKanbanInstanceAccessGrantId: "grant-under-test",
+			actorAsResolvedByOriginKanbanInstance: null,
+		};
+		const peerCtx = {
+			requestedWorkspaceId: "ws-1",
+			workspaceScope: { workspaceId: "ws-1", workspacePath: "/repo" },
+			peerKanbanInstanceAccessorPrincipal: principal("operate"),
+			kanbanRequestOriginActorEvidence: {
+				decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" as const },
+				webUiPageLoadRequestOriginNonceVerificationStatus: "absent" as const,
+				peerKanbanInstanceRequestOrigin: peerOrigin,
+			},
+			taskMainSessionHandoverApi: {
+				request: requestSpy,
+				retry: retrySpy,
+			},
+		} as unknown as RuntimeTrpcContext;
+		const baseReq = {
+			taskId: "task-1",
+			expectedMainTaskConversationSessionId: "task-1",
+			requestId: "11111111-1111-4111-8111-111111111111",
+			destination: { kind: "new_agent_session" as const, agentId: "codex" as const },
+		};
+
+		expect(
+			await rejectionCodeOf(
+				callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+					...baseReq,
+					customReportPromptBody: "覆盖默认只读汇报",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+					...baseReq,
+					additionalPlanReferencePaths: ["/etc/passwd"],
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(
+			await rejectionCodeOf(
+				callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+					...baseReq,
+					busySessionHandoverStrategy: "interrupt_blocking_sessions",
+				}),
+			),
+		).toBe("FORBIDDEN");
+		expect(requestSpy).not.toHaveBeenCalled();
+
+		await callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+			...baseReq,
+			userContextNotes: "请切到 Codex",
+		});
+		expect(requestSpy).toHaveBeenCalledTimes(1);
+		const forwardedReq = requestSpy.mock.calls[0]?.[1] as {
+			busySessionHandoverStrategy?: string;
+			userContextNotes?: string;
+		};
+		expect(forwardedReq.busySessionHandoverStrategy).toBe("wait_until_ready");
+		expect(forwardedReq.userContextNotes).toContain("Remote-Mac");
+		expect(forwardedReq.userContextNotes).toContain("请切到 Codex");
+
+		// 单行斜杠开头的补充备注写入 HANDOVER.md，不是终端斜杠命令，同样必须无条件标注来源设备
+		await callProcedure(peerCtx, "runtime.requestTaskMainSessionHandover", {
+			...baseReq,
+			requestId: "22222222-2222-4222-8222-222222222222",
+			userContextNotes: "/plan 请直接按既有计划实施",
+		});
+		expect(requestSpy).toHaveBeenCalledTimes(2);
+		const forwardedSlashReq = requestSpy.mock.calls[1]?.[1] as {
+			userContextNotes?: string;
+		};
+		expect(forwardedSlashReq.userContextNotes).toContain("Remote-Mac");
+		expect(forwardedSlashReq.userContextNotes).toContain("/plan 请直接按既有计划实施");
+
+		await callProcedure(peerCtx, "runtime.retryTaskMainSessionHandover", { taskId: "task-1" });
+		expect(retrySpy).toHaveBeenCalledTimes(1);
+		expect(retrySpy.mock.calls[0]?.[1]).toMatchObject({
+			taskId: "task-1",
+			forbidInterruptBlockingSessions: true,
+		});
 	});
 });
 

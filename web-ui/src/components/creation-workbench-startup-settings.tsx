@@ -6,6 +6,10 @@ import { useEffect, useId } from "react";
 import { CodexTaskReasoningEffortSelect } from "@/components/codex-task-reasoning-effort-select";
 import { TaskAgentModelPicker, useTaskAgentModelPicker } from "@/components/task-agent-model-picker";
 import { TaskAgentPermissionModeControl } from "@/components/task-agent-permission-mode-control";
+import {
+	formatSelectedTaskAgentSummaryLabel,
+	resolveLaunchSupportedAgentCatalogEntry,
+} from "@/components/task-agent-selection-summary-label";
 import { TaskAgentSessionInitializationControl } from "@/components/task-agent-session-initialization-control";
 import { type TaskEditorSetting, TaskEditorSettingGroup } from "@/components/task-editor-setting-groups";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -41,9 +45,18 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 		agents: props.agents,
 		selectableAgentIds: props.selectableAgentIds,
 		defaultAgentId: props.defaultAgentId,
+		peerInstanceDefaultAgentOwnerDisplayName: props.peerInstanceDefaultAgentOwnerDisplayName,
 	});
 	const planCheckboxId = useId();
-	const agentId = props.agentId ?? props.defaultAgentId ?? null;
+	const effectiveDefaultAgentId = props.peerInstanceDefaultAgentOwnerDisplayName
+		? (resolveLaunchSupportedAgentCatalogEntry(props.defaultAgentId)?.id ?? null)
+		: (props.defaultAgentId ?? null);
+	const agentId = props.agentId ?? effectiveDefaultAgentId ?? null;
+	const agentSummaryLabel = formatSelectedTaskAgentSummaryLabel({
+		agentId: props.agentId,
+		defaultAgentId: props.defaultAgentId,
+		peerInstanceDefaultAgentOwnerDisplayName: props.peerInstanceDefaultAgentOwnerDisplayName,
+	});
 	const codexReasoningEffortSelection = resolveCodexTaskReasoningEffortSelection({
 		explicitModelId:
 			props.terminalAgentModelOverrideSettings?.agentId === "codex"
@@ -123,7 +136,7 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 						...(props.allowAgentSelection === false
 							? []
 							: [
-									{ key: "agent", label: "Agent", summary: agentId ?? "默认", content: agentSelection },
+									{ key: "agent", label: "Agent", summary: agentSummaryLabel, content: agentSelection },
 									{
 										key: "model",
 										label: "模型与参数",

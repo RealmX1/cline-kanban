@@ -13,6 +13,7 @@ export function isSessionTaskIdOutsideTaskAgentSessions(sessionTaskId: string): 
 const KEY_NAMES_CARRYING_SESSION_OR_TASK_IDS = new Set([
 	"taskId",
 	"taskIds",
+	"selectedTaskIds",
 	"workspaceTaskId",
 	"attemptId",
 	"sessionId",

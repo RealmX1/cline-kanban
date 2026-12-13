@@ -1,5 +1,5 @@
 import type { TaskCreationTargetProjectField } from "@/components/task-creation-target-project-field";
-import type { RuntimeProjectSummary } from "@/runtime/types";
+import type { RuntimeAgentId, RuntimeProjectSummary } from "@/runtime/types";
 import {
 	areProjectsOnTheSameKanbanInstance,
 	describeWhyTaskCreationInProjectOfAnotherKanbanInstanceIsUnavailable,
@@ -12,11 +12,19 @@ import {
 	resolveOwningKanbanInstanceDeviceOfProject,
 } from "@/utils/same-repository-projects-across-kanban-instances";
 
+export interface TaskCreationTargetOwningPeerInstanceAgentSettings {
+	owningDisplayName: string;
+	defaultAgentId: RuntimeAgentId | null;
+	installedAgentIds: RuntimeAgentId[] | null;
+}
+
 export interface TaskCreationTargetAvailability {
 	taskCreationUnavailableReason: string | null;
 	sameRepositoryLocalWorkspaceId: string | null;
 	// 所属设备与它此刻的可达状态：「建在」的设备标识跟着更新，不停在打开时的在线 / 离线（9256f 审核）。
 	owningKanbanInstanceDevice: OwningKanbanInstanceDevice;
+	// 仅其他已配对实例项目有值：所属实例当前通告的默认 Agent 与已安装列表，供建卡与编辑准确绘制。
+	owningPeerKanbanInstanceAgentSettings: TaskCreationTargetOwningPeerInstanceAgentSettings | null;
 }
 
 // 浮窗打开后项目从目录里消失（项目被移除、所属设备解除配对）：仍列出，但拦下，不沿用打开时「能建卡」的判断。
@@ -39,6 +47,13 @@ export function buildTaskCreationTargetAvailabilityByWorkspaceId(
 				? (findUniqueLocalProjectOfSameRepository(availableProjects, project)?.id ?? null)
 				: null,
 			owningKanbanInstanceDevice: resolveOwningKanbanInstanceDeviceOfProject(project),
+			owningPeerKanbanInstanceAgentSettings: project.owningPeerKanbanInstance
+				? {
+						owningDisplayName: project.owningPeerKanbanInstance.displayName,
+						defaultAgentId: project.owningPeerKanbanInstance.defaultAgentId ?? null,
+						installedAgentIds: project.owningPeerKanbanInstance.installedAgentIds ?? null,
+					}
+				: null,
 		});
 	}
 	return availabilityByWorkspaceId;

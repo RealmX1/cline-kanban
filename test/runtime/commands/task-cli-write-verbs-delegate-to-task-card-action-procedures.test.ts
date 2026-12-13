@@ -1,6 +1,11 @@
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	activatePeerInstanceTaskTargetFromCommandOptions,
+	resetActivePeerInstanceTaskTargetForTest,
+} from "../../../src/commands/peer-instance-task-target";
 import { registerTaskCommand } from "../../../src/commands/task";
+import type { PairedPeerKanbanInstanceSummary } from "../../../src/core/peer-kanban-instance-access-contract";
 import { loadWorkspaceContext } from "../../../src/state/workspace-state";
 
 // `kanban task start / done / delete / update` 收编进 runtime 的 taskCardAction.* 之后，CLI 只做参数解析与输出
@@ -76,6 +81,7 @@ vi.mock("@trpc/client", () => ({
 		},
 	}),
 	httpBatchLink: () => ({}),
+	splitLink: () => ({}),
 }));
 
 vi.mock("../../../src/state/workspace-state.js", () => ({
@@ -274,6 +280,71 @@ describe("kanban task 写动词只调 taskCardAction.* 一次", () => {
 			count: 1,
 			worktreeCleanup: [{ taskId: "task-1", removed: true }],
 		});
+	});
+
+	it("task delete --instance：按 --task-id 与 --expect-task-incarnation 转发，拒绝缺代次或整列清空", async () => {
+		const fakePeers = [
+			{ persistentKanbanInstanceId: "bbbbbbbbbbbb", displayName: "ws-a" },
+		] as unknown as PairedPeerKanbanInstanceSummary[];
+		try {
+			await activatePeerInstanceTaskTargetFromCommandOptions({
+				options: { instance: "ws-a", project: "cline-kanban" },
+				taskSubcommandPath: "delete",
+				listPairedPeers: async () => fakePeers,
+			});
+			const missingIncarnation = await runKanbanTaskCommand(["delete", "--task-id", "task-1"]);
+			expect(missingIncarnation.exitCode).toBe(1);
+			expect((missingIncarnation.output as { error?: string }).error).toContain("--expect-task-incarnation");
+			expect(harness.taskCardActionRequests).toHaveLength(0);
+
+			const columnRejected = await runKanbanTaskCommand(["delete", "--column", "backlog"]);
+			expect(columnRejected.exitCode).toBe(1);
+			expect((columnRejected.output as { error?: string }).error).toContain("--column");
+			expect(harness.taskCardActionRequests).toHaveLength(0);
+
+			resetActivePeerInstanceTaskTargetForTest();
+			process.exitCode = undefined;
+			await activatePeerInstanceTaskTargetFromCommandOptions({
+				options: { instance: "ws-a", project: "cline-kanban", expectTaskIncarnation: "1764201600000" },
+				taskSubcommandPath: "delete",
+				listPairedPeers: async () => fakePeers,
+			});
+			harness.responsesByProcedureName.permanentlyDeleteTaskCardsWithFullResourceCleanup = {
+				permanentlyDeletedTaskCards: [
+					{
+						deletedTaskCard: harness.deletedInProgressTaskCard,
+						boardColumnIdOfDeletedTaskCardBeforeDeletion: "in_progress",
+						taskSessionSummaryPersistedInWorkspaceSessionsFileBeforeDeletion: null,
+						taskWorktreeDeletionResult: { taskWorktreeWasRemoved: true, taskWorktreeDeletionErrorMessage: null },
+					},
+				],
+			};
+
+			const deleted = await runKanbanTaskCommand(["delete", "--task-id", "task-1"]);
+			expect(deleted.exitCode).not.toBe(1);
+			expect(harness.taskCardActionRequests).toEqual([
+				{
+					procedureName: "permanentlyDeleteTaskCardsWithFullResourceCleanup",
+					input: {
+						expectedTaskIncarnationCreatedAtEpochMsByTaskId: { "task-1": 1764201600000 },
+						permanentlyDeletedTaskCardSelection: {
+							permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+							selectedTaskIds: ["task-1"],
+						},
+					},
+				},
+			]);
+			expect(deleted.output).toMatchObject({
+				ok: true,
+				workspacePath: "ws-a / cline-kanban",
+				owningInstance: { persistentKanbanInstanceId: "bbbbbbbbbbbb", displayName: "ws-a" },
+				workspaceIdOnOwningInstance: "cline-kanban",
+				qualifiedWorkspaceId: "bbbbbbbbbbbb~cline-kanban",
+				count: 1,
+			});
+		} finally {
+			resetActivePeerInstanceTaskTargetForTest();
+		}
 	});
 
 	it("task delete --column：没有可删的卡时输出不带 worktreeCleanup（与迁移前一致）", async () => {

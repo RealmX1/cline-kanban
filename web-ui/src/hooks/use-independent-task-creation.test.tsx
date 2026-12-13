@@ -147,3 +147,44 @@ it("生成期间可继续编辑，迟到的结果不能抹掉本地输入", asyn
 		}),
 	);
 });
+
+it("完整继承模式留空 Initial Prompt 时直接创建且不自动调用 generate，并透传启动设置", async () => {
+	persisted = {
+		...persisted,
+		contextInheritance: "fork_source_conversation",
+		userTaskDescription: "",
+		title: "",
+		initialPrompt: "",
+		generatedFromDescription: null,
+	};
+	mocked.latest.mockResolvedValue(null);
+	mocked.prepare.mockImplementation(async () => ({ ...persisted }));
+	mocked.create.mockImplementation(async () => ({
+		...persisted,
+		status: "created",
+		title: "独立拆分原因",
+		createdTaskId: "t1234",
+	}));
+	const hook = renderIndependentTaskCreationHook();
+	await act(() => hook.result.current.begin());
+	expect(mocked.generate).not.toHaveBeenCalled();
+
+	act(() =>
+		hook.result.current.edit({
+			userTaskDescription: "独立拆分原因",
+			startInPlanMode: false,
+			taskAgentPermissionMode: "auto_approve_file_edits_only",
+		}),
+	);
+	await act(() => hook.result.current.create(false));
+	expect(mocked.generate).not.toHaveBeenCalled();
+	expect(mocked.save).toHaveBeenCalledWith(
+		expect.objectContaining({
+			userTaskDescription: "独立拆分原因",
+			startInPlanMode: false,
+			taskAgentPermissionMode: "auto_approve_file_edits_only",
+		}),
+	);
+	expect(mocked.create).toHaveBeenCalledTimes(1);
+	expect(hook.result.current.draft?.createdTaskId).toBe("t1234");
+});

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { TRPCError } from "@trpc/server";
 import type { z } from "zod";
 import { loadRuntimeConfig } from "../config/runtime-config";
+import { CLINE_AGENT_RETIRED_EXECUTION_ERROR } from "../core/agent-catalog";
 import type { RuntimeTaskSessionSummary } from "../core/api-contract";
 import { resolveCreationStartupSettings } from "../core/creation-startup-settings";
 import { createGitProcessEnv } from "../core/git-process-env";
@@ -15,6 +16,7 @@ import { resolveSessionFacets } from "../core/session-activity";
 import { addTaskToColumn } from "../core/task-board-mutations";
 import { isExplicitFreshTaskConversationSessionContext } from "../core/task-conversation-session-context-source";
 import { resolveMainTaskConversationSessionId } from "../core/task-main-conversation-session-binding";
+import { resolveTaskTitle } from "../core/task-title";
 import type { KanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-from-request-origin-evidence";
 import { resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
 import { auxiliaryAiSystemPromptDefaults } from "../model-provider-access/auxiliary-ai-system-prompts";
@@ -25,6 +27,10 @@ import {
 	loadWorkspaceBoardById,
 	mutateWorkspaceState,
 } from "../state/workspace-state";
+import {
+	reconcileAutomaticTaskNameBackfills,
+	requestAutomaticTaskNameBackfill,
+} from "../task-name-suggestion/automatic-task-name-backfill";
 import { readStaticallyKnownCreationAgentDefaultModelId } from "../terminal/creation-agent-default-model";
 import type { RuntimeTrpcContext, RuntimeTrpcWorkspaceScope } from "../trpc/app-router";
 import { getGitStdout, runGit } from "../workspace/git-utils";
@@ -89,11 +95,23 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 	return {
 		read: async (scope: RuntimeTrpcWorkspaceScope, input: { requestId: string }) =>
 			await withRecord(scope, input.requestId, async (record) => {
+				let changed = false;
 				if (record.draft.status === "generating" && !generating.has(`${scope.workspaceId}:${input.requestId}`)) {
 					record.draft.status = "ready";
 					record.generationAttemptId = null;
 					record.draft.errorMessage =
 						"上次生成在运行时退出前未完成，未自动重试付费请求。可手动填写或点击更新草稿。";
+					changed = true;
+				}
+				if (
+					record.draft.status === "ready" &&
+					record.draft.forkUnavailableReason &&
+					record.draft.contextInheritance === "fork_source_conversation"
+				) {
+					record.draft.contextInheritance = "fresh_conversation";
+					changed = true;
+				}
+				if (changed) {
 					record.draft.revision++;
 					await writeIndependentTaskCreationDraft(scope.workspaceId, record);
 				}
@@ -116,7 +134,18 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 				) {
 					throw new TRPCError({ code: "CONFLICT", message: "请求 ID 已用于另一来源会话。" });
 				}
-				if (record && record.draft.status !== "waiting_for_source_turn") return record.draft;
+				if (record && record.draft.status !== "waiting_for_source_turn") {
+					if (
+						record.draft.status === "ready" &&
+						record.draft.forkUnavailableReason &&
+						record.draft.contextInheritance === "fork_source_conversation"
+					) {
+						record.draft.contextInheritance = "fresh_conversation";
+						record.draft.revision++;
+						await writeIndependentTaskCreationDraft(scope.workspaceId, record);
+					}
+					return record.draft;
+				}
 				const state = await loadPersistedWorkspaceStateById(scope.workspaceId);
 				const card = state.board.columns
 					.flatMap((column) => column.cards)
@@ -180,6 +209,7 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 					record.draft.errorMessage = "等待期间来源已进入后续回合，未把后续聊天混入原时点。请重新固定当前来源。";
 					record.draft.contextWarnings = [record.draft.errorMessage];
 					record.draft.forkUnavailableReason = record.draft.errorMessage;
+					record.draft.contextInheritance = "fresh_conversation";
 					record.draft.revision++;
 					await writeIndependentTaskCreationDraft(scope.workspaceId, record);
 					return record.draft;
@@ -198,6 +228,7 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 						"来源 Agent 未提供可持久化的回合序号，无法证明等待的是原来这一轮。请在回答结束后重新固定当前来源。";
 					record.draft.contextWarnings = [record.draft.errorMessage];
 					record.draft.forkUnavailableReason = record.draft.errorMessage;
+					record.draft.contextInheritance = "fresh_conversation";
 					record.draft.revision++;
 					await writeIndependentTaskCreationDraft(scope.workspaceId, record);
 					return record.draft;
@@ -272,6 +303,9 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 					record.draft.contextWarnings.push(record.draft.errorMessage);
 					record.draft.forkUnavailableReason = record.draft.errorMessage;
 				}
+				if (record.draft.forkUnavailableReason && record.draft.contextInheritance === "fork_source_conversation") {
+					record.draft.contextInheritance = "fresh_conversation";
+				}
 				record.draft.status = "ready";
 				record.draft.revision++;
 				await writeIndependentTaskCreationDraft(scope.workspaceId, record);
@@ -302,8 +336,17 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 				record.draft = {
 					...record.draft,
 					...fields,
-					// 编辑请求是完整快照；JSON 省略的 provider 表示恢复用途默认绑定。
+					// 编辑请求是完整快照；JSON 省略的可选字段表示恢复默认值。
 					modelProviderId: input.modelProviderId,
+					agentId: input.agentId,
+					terminalAgentModelOverrideSettings: input.terminalAgentModelOverrideSettings,
+					codexReasoningEffortOverride:
+						input.codexReasoningEffortOverride === null
+							? null
+							: input.codexReasoningEffortOverride?.trim() || undefined,
+					startInPlanMode: input.startInPlanMode,
+					taskAgentPermissionMode: input.taskAgentPermissionMode,
+					errorMessage: null,
 					revision: record.draft.revision + 1,
 					status: record.draft.status === "waiting_for_source_turn" ? "waiting_for_source_turn" : "ready",
 				};
@@ -421,10 +464,28 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 		) =>
 			await withRecord(scope, input.requestId, async (record) => {
 				if (record.draft.status === "created") return record.draft;
-				if (!record.draft.title.trim() || !record.draft.initialPrompt.trim())
+				if (record.draft.status === "generating") {
+					throw new TRPCError({
+						code: "PRECONDITION_FAILED",
+						message: "草稿正在生成中，请等待生成完成后再创建独立任务。",
+					});
+				}
+				if (
+					evidence.decodedCliActorClaimsRequestHeader.cliActorClaimsRequestHeaderStatus === "present" &&
+					typeof record.draft.startInPlanMode !== "boolean"
+				) {
 					throw new TRPCError({
 						code: "BAD_REQUEST",
-						message: "任务标题与 Initial Prompt 必填，可自动生成或手动填写。",
+						message: "AI CLI 创建独立任务时必须显式提供 --start-in-plan-mode true 或 false；未创建任何对象。",
+					});
+				}
+				const trimmedPrompt = record.draft.initialPrompt.trim();
+				if (record.draft.contextInheritance === "fresh_conversation" && !trimmedPrompt)
+					throw new TRPCError({
+						code: "BAD_REQUEST",
+						message: record.draft.forkUnavailableReason
+							? `完整继承不可用（${record.draft.forkUnavailableReason}），已回落全新上下文；全新上下文模式下 Initial Prompt 必填，可自动生成或手动填写。`
+							: "全新上下文模式下 Initial Prompt 必填，可自动生成或手动填写。",
 					});
 				if (
 					!record.sourceSummary ||
@@ -441,6 +502,7 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 						message: record.draft.forkUnavailableReason ?? "完整继承不可用，请选择全新上下文。",
 					});
 				if (
+					trimmedPrompt &&
 					!record.draft.initialPromptWasEditedByUser &&
 					record.draft.generatedFromDescription !== record.draft.userTaskDescription
 				)
@@ -497,15 +559,79 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 				if (!existing) {
 					await getGitStdout(["rev-parse", "--verify", "refs/heads/main^{commit}"], scope.workspacePath);
 					const config = await loadRuntimeConfig(scope.workspacePath);
-					const agentId = source.agentId ?? config.selectedAgentId;
+					const sourceAgentId = source.agentId ?? config.selectedAgentId;
+					if (
+						record.draft.contextInheritance === "fork_source_conversation" &&
+						record.draft.agentId &&
+						record.draft.agentId !== sourceAgentId
+					) {
+						throw new TRPCError({
+							code: "BAD_REQUEST",
+							message: "完整继承来源会话时不能切换其他 Agent；如需更换 Agent 请选择全新上下文。",
+						});
+					}
+					const agentId =
+						record.draft.contextInheritance === "fresh_conversation" && record.draft.agentId
+							? record.draft.agentId
+							: sourceAgentId;
+					if (agentId === "cline") {
+						throw new TRPCError({
+							code: "BAD_REQUEST",
+							message: CLINE_AGENT_RETIRED_EXECUTION_ERROR,
+						});
+					}
+					const agentSelectionSource =
+						record.draft.contextInheritance === "fresh_conversation" && record.draft.agentId
+							? ("explicit_request" as const)
+							: source.agentId
+								? ("creator_session_agent" as const)
+								: ("workspace_config_default" as const);
+					const sourceLaunchSettings =
+						source.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings;
+					const explicitStartInPlanMode = typeof record.draft.startInPlanMode === "boolean";
+					const startInPlanMode = explicitStartInPlanMode
+						? Boolean(record.draft.startInPlanMode)
+						: config.newTaskStartInPlanModeByDefault;
+					const taskAgentPermissionMode =
+						record.draft.taskAgentPermissionMode ??
+						sourceLaunchSettings?.taskAgentPermissionMode ??
+						sourceCard.taskAgentPermissionMode;
+					const permissionSelectionSource =
+						record.draft.taskAgentPermissionMode !== undefined
+							? ("explicit_request" as const)
+							: taskAgentPermissionMode !== undefined
+								? ("workspace_config_default" as const)
+								: undefined;
+					const explicitModelOverride = record.draft.terminalAgentModelOverrideSettings;
+					const candidateModelOverride =
+						explicitModelOverride === undefined
+							? sourceLaunchSettings?.terminalAgentModelOverrideSettings
+							: (explicitModelOverride ?? undefined);
 					const terminalAgentModelOverrideSettings =
-						source.taskConversationSessionMetadata?.taskConversationSessionLaunchSettings
-							?.terminalAgentModelOverrideSettings;
-					const modelId =
-						terminalAgentModelOverrideSettings?.agentId === agentId
-							? terminalAgentModelOverrideSettings.modelId
-							: undefined;
+						candidateModelOverride?.agentId === agentId ? candidateModelOverride : undefined;
+					const modelId = terminalAgentModelOverrideSettings?.modelId;
 					const defaultModelId = readStaticallyKnownCreationAgentDefaultModelId(agentId);
+					const codexReasoningEffortOverride =
+						agentId === "codex"
+							? record.draft.codexReasoningEffortOverride === undefined
+								? sourceLaunchSettings?.codexReasoningEffortOverride
+								: record.draft.codexReasoningEffortOverride?.trim() || undefined
+							: undefined;
+					const explicitTitle = record.draft.title.trim();
+					const sourceSessionDisplayName =
+						source.taskConversationSessionMetadata?.conversationSessionName?.trim() || "";
+					const persistedTaskDescription = record.draft.userTaskDescription.trim().slice(0, 4000) || undefined;
+					const immediateTitle =
+						explicitTitle ||
+						resolveTaskTitle("", trimmedPrompt || persistedTaskDescription || "") ||
+						resolveTaskTitle(sourceSessionDisplayName, "") ||
+						resolveTaskTitle(sourceCard.title, "") ||
+						"独立任务";
+					const shouldBackfillAutomaticTaskName =
+						!explicitTitle && Boolean(trimmedPrompt || persistedTaskDescription);
+					if (!explicitTitle) {
+						record.draft.title = immediateTitle;
+					}
 					const resolvedIntent = await resolveTaskMutationIntentFromKanbanRequestOriginActorEvidence({
 						taskMutationIntentKind: "create_independent_task_from_side_conversation",
 						kanbanRequestOriginActorEvidence: evidence,
@@ -514,14 +640,20 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 						resolvedStartupSettings: {
 							...resolveCreationStartupSettings({
 								agentId,
-								agentSelectionSource: source.agentId ? "creator_session_agent" : "workspace_config_default",
-								startInPlanMode: config.newTaskStartInPlanModeByDefault,
-								startInPlanModeSelectionSource: "workspace_config_default",
+								agentSelectionSource,
+								startInPlanMode,
+								startInPlanModeSelectionSource: explicitStartInPlanMode
+									? "explicit_request"
+									: "workspace_config_default",
+								taskAgentPermissionMode,
+								permissionSelectionSource,
 								defaultSessionTransport:
 									agentId === "omp" ? config.ompAgentSessionTransportForNewTasks : undefined,
 								modelId,
 								modelSelectionSource: modelId
-									? "creator_session_model"
+									? explicitModelOverride?.agentId === agentId
+										? "explicit_request"
+										: "creator_session_model"
 									: defaultModelId === null
 										? "unknown"
 										: undefined,
@@ -560,14 +692,13 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 							"backlog",
 							{
 								taskId,
-								title: record.draft.title,
-								taskDescription:
-									record.draft.userTaskDescription.trim().length <= 4000
-										? record.draft.userTaskDescription.trim() || undefined
-										: undefined,
+								title: immediateTitle,
+								taskDescription: persistedTaskDescription,
 								prompt: record.draft.initialPrompt,
 								baseRef: "main",
-								startInPlanMode: config.newTaskStartInPlanModeByDefault,
+								startInPlanMode,
+								taskAgentPermissionMode,
+								codexReasoningEffortOverride,
 								ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
 								workspaceDefaultAgentIdForNewTasks: config.selectedAgentId,
 								agentId,
@@ -596,10 +727,15 @@ export function createIndependentTaskCreationService(deps: IndependentTaskCreati
 						return { board: created.board, value: created.task };
 					});
 					existing = mutation.value;
+					if (shouldBackfillAutomaticTaskName) {
+						await requestAutomaticTaskNameBackfill(scope, existing).catch(() => undefined);
+						void reconcileAutomaticTaskNameBackfills(deps.broadcastState);
+					}
 					await deps.broadcastState?.(scope.workspaceId, scope.workspacePath);
 				}
 				record.draft.createdTaskId = taskId;
 				record.draft.status = "creating";
+				record.draft.errorMessage = null;
 				await writeIndependentTaskCreationDraft(scope.workspaceId, record);
 				try {
 					if (record.draft.worktreeSource !== "local_main_after_source_task_landed") {

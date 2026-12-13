@@ -374,6 +374,7 @@ export interface CreateRuntimeApiDependencies {
 	broadcastTaskChatCleared?: (workspaceId: string, taskId: string) => void;
 	broadcastNotificationLogUpdated?: (workspaceId: string) => Promise<void> | void;
 	broadcastRuntimeWorkspaceStateUpdated?: (workspaceId: string, workspacePath: string) => Promise<void> | void;
+	onGlobalConfigSaved?: () => void;
 	prepareForStateReset?: () => Promise<void>;
 	getUpdateStatus: () => RuntimeUpdateStatusResponse;
 	runUpdateNow: () => Promise<RuntimeRunUpdateResponse>;
@@ -1522,6 +1523,17 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 			}
 			if (workspaceScope && workspaceScope.workspaceId === deps.getActiveWorkspaceId()) {
 				deps.setActiveRuntimeConfig(nextRuntimeConfig);
+			} else if (workspaceScope) {
+				// 非活跃项目作用域保存同样会修改全局字段（如 antigravityAutoCompactOverride），
+				// 需保留活跃项目自己的 projectConfigPath 与 shortcuts，同时刷新其余全局字段缓存。
+				const currentActiveRuntimeConfig = deps.getActiveRuntimeConfig?.();
+				if (currentActiveRuntimeConfig) {
+					deps.setActiveRuntimeConfig({
+						...nextRuntimeConfig,
+						projectConfigPath: currentActiveRuntimeConfig.projectConfigPath,
+						shortcuts: currentActiveRuntimeConfig.shortcuts,
+					});
+				}
 			}
 			if (!workspaceScope) {
 				deps.setActiveRuntimeConfig(nextRuntimeConfig);
@@ -1531,6 +1543,11 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					nextRuntimeConfig.autoContinueOnConnectionDropEnabled,
 					nextRuntimeConfig.codexModelCapacityErrorAutoContinuationEnabled ?? true,
 				);
+			// 只要本次保存显式携带 selectedAgentId 即失效缓存并通知状态流（hub 侧按序列化载荷去重），
+			// 不依赖可能陈旧的 activeRuntimeConfig 内存副本做差值对比。
+			if (parsed.selectedAgentId !== undefined) {
+				deps.onGlobalConfigSaved?.();
+			}
 			return buildConfigResponse(nextRuntimeConfig);
 		},
 		// 阶段目标只允许写调用者所属的当前对话，主卡与旁支对话分别保存。
@@ -2080,7 +2097,10 @@ export function createRuntimeApi(deps: CreateRuntimeApiDependencies): RuntimeTrp
 					revalidateHandoverBeforeLaunch || reopening
 						? async (
 								launchingSummary: RuntimeTaskSessionSummary,
-								launchContext?: { startupPromptTextAsHandedToAgent?: string },
+								launchContext?: {
+									startupPromptTextAsHandedToAgent?: string;
+									beforeNativeForkPreparation?: boolean;
+								},
 							) => {
 								if (reopening) {
 									const latest = await loadWorkspaceBoardById(workspaceScope.workspaceId);

@@ -1,11 +1,20 @@
-import { readdir } from "node:fs/promises";
+import { access, mkdir, readdir, writeFile } from "node:fs/promises";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
-import { join } from "node:path";
+import { type AddressInfo, connect, type Socket } from "node:net";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type WebSocket, WebSocketServer } from "ws";
+import { getRuntimeGlobalConfigPath } from "../../../src/config/runtime-config";
+import {
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION,
+	PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME,
+} from "../../../src/core/peer-kanban-instance-access-contract";
 import { PEER_KANBAN_INSTANCE_STATE_STREAM_PATH } from "../../../src/core/peer-kanban-instance-state-stream-contract";
 import { buildRuntimeStateEntityUpdate } from "../../../src/core/runtime-state-stream-entity-synchronization";
+import {
+	bindPeerKanbanInstanceAccessGrantToAccessorInstance,
+	issuePeerKanbanInstanceAccessGrant,
+} from "../../../src/peer-kanban-instance-access/issued-peer-kanban-instance-access-grant-store";
 import {
 	findPairedPeerKanbanInstanceRecordWithAccessToken,
 	upsertPairedPeerKanbanInstance,
@@ -13,7 +22,9 @@ import {
 import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-access-json-document-store";
 import {
 	checkPairedPeerKanbanInstanceRecord,
+	invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache,
 	performPeerKanbanInstanceIngressHandshakeAsAccessor,
+	readLocalKanbanInstanceAdvertisedAgentSettings,
 } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import {
 	getPeerKanbanInstanceLastReadWorkspaceBoardStore,
@@ -23,6 +34,8 @@ import {
 	readPeerKanbanInstanceProjectCatalog,
 	removePeerKanbanInstanceProjectCatalogSnapshot,
 } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-project-catalog";
+import { updatePeerKanbanInstanceAccessLocalSettings } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
+import { createPeerKanbanInstanceIngressServerManager } from "../../../src/server/peer-kanban-instance-ingress-server";
 import {
 	createPeerKanbanInstanceRuntimeStateSource,
 	PeerKanbanInstanceWorkspaceStateUnavailableError,
@@ -56,7 +69,12 @@ async function startFakeOwningInstance(behavior: {
 	revoked?: boolean;
 	// 看板读取被拒：tRPC 层按档位拒绝（带 tRPC 错误信封的 403），或入口自己拒绝（正文 `{ error: "<说明>" }`）。
 	getStateRejection?: "trpc_forbidden" | "ingress_level_forbidden";
-	advertised?: { grantedPermissionLevel: string; acceptsNewTasksFromPeerInstances: boolean };
+	advertised?: {
+		grantedPermissionLevel: string;
+		acceptsNewTasksFromPeerInstances: boolean;
+		defaultAgentId?: string | null;
+		installedAgentIds?: string[];
+	};
 }) {
 	const requestCountsByPath = new Map<string, number>();
 	const server = createServer((request, response) => {
@@ -1009,4 +1027,198 @@ describe("聚合方状态源", () => {
 			await new Promise<void>((resolve) => wss.close(() => resolve()));
 		}
 	}, 30_000);
+
+	it("握手回报的默认 Agent 与已安装列表透传到项目摘要，旧对端缺省时保持兼容", async () => {
+		const home = createTempDir("kanban-peer-advertised-agents-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		const peerBehavior: Parameters<typeof startFakeOwningInstance>[0] = {
+			hang: false,
+			projectName: "ws-a",
+			advertised: {
+				grantedPermissionLevel: "operate",
+				acceptsNewTasksFromPeerInstances: true,
+				defaultAgentId: "claude",
+				installedAgentIds: ["claude", "antigravity"],
+			},
+		};
+		const peer = await startFakeOwningInstance(peerBehavior);
+		await pair("aaaaaaaaaaaa", "ws-a", peer.url);
+		const source = createPeerKanbanInstanceRuntimeStateSource({
+			timing: { enablePeerStateStreamWebSocket: false },
+		});
+		try {
+			await source.refreshProjectCatalogs();
+			const summary = source.listPeerProjectSummaries()[0];
+			expect(summary?.owningPeerKanbanInstance?.defaultAgentId).toBe("claude");
+			expect(summary?.owningPeerKanbanInstance?.installedAgentIds).toEqual(["claude", "antigravity"]);
+
+			peerBehavior.advertised = {
+				grantedPermissionLevel: "operate",
+				acceptsNewTasksFromPeerInstances: true,
+			};
+			await source.forceRecheckPeer?.("aaaaaaaaaaaa");
+			const legacySummary = source.listPeerProjectSummaries()[0];
+			expect(legacySummary?.owningPeerKanbanInstance?.defaultAgentId).toBeNull();
+			expect(legacySummary?.owningPeerKanbanInstance?.installedAgentIds).toBeUndefined();
+
+			// 较新对端回报未知 Agent ID，或旧配置残留已退役/不可启动 Agent ID（cline / gemini / opencode）时，
+			// 均向前兼容降级，不丢弃整份通告授权与权限档位。
+			peerBehavior.advertised = {
+				grantedPermissionLevel: "operate",
+				acceptsNewTasksFromPeerInstances: true,
+				defaultAgentId: "future_agent_v99",
+				installedAgentIds: ["claude", "future_agent_v99", "cline", "gemini", "opencode", "claude"],
+			};
+			await source.forceRecheckPeer?.("aaaaaaaaaaaa");
+			const futureSummary = source.listPeerProjectSummaries()[0];
+			expect(futureSummary?.owningPeerKanbanInstance?.grantedPermissionLevel).toBe("operate");
+			expect(futureSummary?.owningPeerKanbanInstance?.acceptsNewTasksFromPeerInstances).toBe(true);
+			expect(futureSummary?.owningPeerKanbanInstance?.defaultAgentId).toBeNull();
+			expect(futureSummary?.owningPeerKanbanInstance?.installedAgentIds).toEqual(["claude"]);
+
+			for (const nonLaunchableDefault of ["cline", "gemini", "opencode"]) {
+				peerBehavior.advertised = {
+					grantedPermissionLevel: "operate",
+					acceptsNewTasksFromPeerInstances: true,
+					defaultAgentId: nonLaunchableDefault,
+					installedAgentIds: [],
+				};
+				await source.forceRecheckPeer?.("aaaaaaaaaaaa");
+				const degraded = source.listPeerProjectSummaries()[0];
+				expect(degraded?.owningPeerKanbanInstance?.defaultAgentId).toBeNull();
+				// 合法的空数组 []（对端确实装了 0 个可启动 Agent）与缺省 undefined（探测失败/旧对端）保持区分。
+				expect(degraded?.owningPeerKanbanInstance?.installedAgentIds).toEqual([]);
+			}
+		} finally {
+			source.close?.();
+			home.cleanup();
+		}
+	});
+
+	it("本机对外通告 Agent 设置只读不写盘，命令探测失败返回 undefined（不冒充 []），且入口周期复查能感知外部配置变更", async () => {
+		const home = createTempDir("kanban-peer-advertised-readonly-");
+		vi.stubEnv("HOME", home.path);
+		vi.stubEnv("USERPROFILE", home.path);
+		vi.stubEnv("PATH", "");
+		invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache();
+		const configPath = getRuntimeGlobalConfigPath();
+
+		// 1. 全新 HOME 没有 config.json：只读解析不得写盘；空 PATH 返回 [] 而非 undefined。
+		const freshAdvertised = await readLocalKanbanInstanceAdvertisedAgentSettings();
+		expect(freshAdvertised.installedAgentIds).toEqual([]);
+		expect(freshAdvertised.defaultAgentId).toBe("codex");
+		await expect(access(configPath)).rejects.toThrow();
+
+		// 2. 自定义 detectInstalledCommands 绕过热缓存且不污染全局缓存；
+		// 命令探测抛错且 config.json 未显式配置时，返回 installedAgentIds: undefined 且 defaultAgentId: null（不二次扫描 PATH 或硬编码 codex）。
+		const probeErrorAdvertised = await readLocalKanbanInstanceAdvertisedAgentSettings({
+			detectInstalledCommands: () => {
+				throw new Error("PATH scan failed");
+			},
+		});
+		expect(probeErrorAdvertised).toEqual({
+			defaultAgentId: null,
+			installedAgentIds: undefined,
+		});
+		const recoveredAdvertised = await readLocalKanbanInstanceAdvertisedAgentSettings({
+			detectInstalledCommands: () => ["claude"],
+		});
+		expect(recoveredAdvertised).toEqual({
+			defaultAgentId: "claude",
+			installedAgentIds: ["claude"],
+		});
+		// 未传入自定义探测器时仍命中第 1 步的热缓存，验证自定义探测器既跳过读缓存也不回写污染全局缓存。
+		const stillCachedAdvertised = await readLocalKanbanInstanceAdvertisedAgentSettings();
+		expect(stillCachedAdvertised).toEqual(freshAdvertised);
+
+		// 3. 外部直接编辑 config.json 改变 selectedAgentId（不经 runtime.saveConfig）：
+		// 即使命令探测失败，显式配置的可启动 selectedAgentId 仍应保留；
+		// 缓存失效后，对端入口的周期策略签名复查应触发 onPeerAccessSettingsChanged 推送更新。
+		const freeServer = createServer();
+		await new Promise<void>((resolve) => freeServer.listen(0, "127.0.0.1", resolve));
+		const ingressPort = (freeServer.address() as AddressInfo).port;
+		await new Promise<void>((resolve) => freeServer.close(() => resolve()));
+
+		await mkdir(dirname(configPath), { recursive: true });
+		await writeFile(configPath, JSON.stringify({ selectedAgentId: "claude" }), "utf8");
+		const explicitConfigWithProbeError = await readLocalKanbanInstanceAdvertisedAgentSettings({
+			detectInstalledCommands: () => {
+				throw new Error("PATH scan failed");
+			},
+		});
+		expect(explicitConfigWithProbeError).toEqual({
+			defaultAgentId: "claude",
+			installedAgentIds: undefined,
+		});
+		invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache();
+		await updatePeerKanbanInstanceAccessLocalSettings({ ingressListener: { host: "127.0.0.1", port: ingressPort } });
+
+		let settingsChangedCount = 0;
+		const openSockets: Socket[] = [];
+		const manager = createPeerKanbanInstanceIngressServerManager({
+			acceptAuthenticatedPeerStateStreamWebSocketUpgrade: (_request, socket) => {
+				socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+			},
+			onPeerAccessSettingsChanged: () => {
+				settingsChangedCount += 1;
+			},
+			createTrpcContextForPeerKanbanInstanceAccessor: async () => {
+				throw new Error("unexpected tRPC call");
+			},
+			warn: () => undefined,
+			timing: { liveConnectionGrantRecheckIntervalMs: 60_000, listenRetryInitialDelayMs: 50 },
+		});
+		try {
+			await manager.reconcileWithPersistedSettings();
+			const { grant, accessToken } = await issuePeerKanbanInstanceAccessGrant({
+				accessorDisplayName: "M2",
+				permissionLevel: "read",
+			});
+			await bindPeerKanbanInstanceAccessGrantToAccessorInstance({
+				grantId: grant.grantId,
+				accessorPersistentKanbanInstanceId: "bbbbbbbbbbbb",
+				accessorDisplayName: "M2",
+			});
+			const socket = connect(ingressPort, "127.0.0.1");
+			openSockets.push(socket);
+			await new Promise<void>((resolve, reject) => {
+				socket.once("error", reject);
+				socket.once("connect", () => {
+					socket.write(
+						[
+							`GET ${PEER_KANBAN_INSTANCE_STATE_STREAM_PATH} HTTP/1.1`,
+							`Host: 127.0.0.1:${ingressPort}`,
+							"Upgrade: websocket",
+							"Connection: Upgrade",
+							`Authorization: Bearer ${accessToken}`,
+							`${PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION_REQUEST_HEADER_NAME}: ${PEER_KANBAN_INSTANCE_ACCESS_PROTOCOL_VERSION}`,
+							"\r\n",
+						].join("\r\n"),
+					);
+				});
+				let headerBuffer = "";
+				const onData = (chunk: Buffer) => {
+					headerBuffer += chunk.toString("utf8");
+					if (headerBuffer.includes("\r\n\r\n")) {
+						socket.off("data", onData);
+						expect(headerBuffer).toContain("101");
+						resolve();
+					}
+				};
+				socket.on("data", onData);
+			});
+
+			const countBeforeExternalEdit = settingsChangedCount;
+			await writeFile(configPath, JSON.stringify({ selectedAgentId: "codex" }), "utf8");
+			invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache();
+			await manager.disconnectLiveConnectionsNoLongerPermittedByTheirGrant();
+			expect(settingsChangedCount).toBe(countBeforeExternalEdit + 1);
+		} finally {
+			for (const socket of openSockets) socket.destroy();
+			await manager.close();
+			invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache();
+			home.cleanup();
+		}
+	});
 });

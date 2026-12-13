@@ -74,6 +74,14 @@ describe("kanban task --instance 的目标解析", () => {
 		expect(expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget()).toEqual({});
 	});
 
+	it("delete 接受 --instance 与 --expect-task-incarnation", async () => {
+		await activate("delete", { instance: "ws-b", project: "p", expectTaskIncarnation: "1764201600000" });
+		expect(getActivePeerInstanceTaskTarget()?.qualifiedWorkspaceId).toBe("bbbbbbbbbbbb~p");
+		expect(expectedTaskIncarnationFieldForActivePeerInstanceTaskTarget()).toEqual({
+			expectedTaskIncarnationCreatedAtEpochMs: 1764201600000,
+		});
+	});
+
 	it("不支持 --instance 的子命令被拒绝", async () => {
 		await expect(activate("message-cancel", { instance: "ws-b", project: "p" })).rejects.toThrow(
 			"暂不支持 --instance",

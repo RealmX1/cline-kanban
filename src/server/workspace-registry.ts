@@ -2,7 +2,11 @@ import {
 	prepareCodexNativeSessionControlHostLaunch,
 	restoreCodexNativeSessionControlHostCleanupAfterRuntimeRestart,
 } from "../codex-native-session-control-host/prepare-codex-native-session-control-host-launch";
-import { type RuntimeConfigState, toGlobalRuntimeConfigState } from "../config/runtime-config";
+import {
+	type RuntimeConfigState,
+	readAntigravityAutoCompactOverrideSetting,
+	toGlobalRuntimeConfigState,
+} from "../config/runtime-config";
 import type {
 	RuntimeAgentId,
 	RuntimeAllProjectsTaskGroupQueryRequest,
@@ -486,6 +490,7 @@ export async function createWorkspaceRegistry(deps: CreateWorkspaceRegistryDepen
 						capacityEnabled: config.codexModelCapacityErrorAutoContinuationEnabled ?? true,
 					};
 				},
+				readAntigravityAutoCompactOverridePolicy: async () => await readAntigravityAutoCompactOverrideSetting(),
 				enableManagedCodexConversationStorageForNewSessions: true,
 				prepareCodexNativeSessionControlHostLaunch,
 				restoreCodexNativeSessionControlHostCleanupAfterRuntimeRestart,
