@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import {
+	createReadStream,
+	existsSync,
+	lstatSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	realpathSync,
+	statSync,
+} from "node:fs";
 import { chmod, copyFile, lstat, mkdir, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -9,6 +18,178 @@ import { runReadOnlyGit, tryRunReadOnlyGit, writeFileAtomically } from "./valida
 export const SHARED_VALIDATION_RECEIPT_KIND = "cline-kanban-shared-validation-receipt" as const;
 export const SHARED_VALIDATION_RECEIPT_SCHEMA_VERSION = 1 as const;
 export const SHARED_VALIDATION_RECEIPT_STORE_DIR_ENV_VAR = "KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR";
+export const SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR = "KANBAN_SHARED_VALIDATION_RECEIPTS";
+
+/**
+ * 已知不会改变 root-tests 测试执行集合的 `KANBAN_*` / `CLINE_KANBAN_*` 会话身份、运行时连接、输出格式与测试基础设施环境变量白名单。
+ * 任何不在本白名单中的非空 `KANBAN_*` / `CLINE_KANBAN_*` 变量（如测量、soak、packaged、real-browser、native binary、script path 等 opt-in 开关）
+ * 都会按 fail-closed 触发 `root-tests` 共享收据停用，避免漏检现有或未来新增的测试门控开关。
+ */
+export const BENIGN_ROOT_TEST_KANBAN_ENV_VAR_NAMES = new Set([
+	// Kanban 任务/会话身份与运行时连接变量（由 Kanban 运行时与本地部署启动器注入到任务终端）
+	"CLINE_KANBAN_ATTEMPT_ID",
+	"CLINE_KANBAN_PROJECT_PATH",
+	"CLINE_KANBAN_TASK_ID",
+	"KANBAN_AGENT_NAME",
+	"KANBAN_AGENT_SESSION_PTY_HOST_HOSTED_SESSION_KEY",
+	"KANBAN_AGENT_SESSION_PTY_HOST_SOCKET_PATH",
+	"KANBAN_ATTEMPT_ID",
+	"KANBAN_HOOK_RUNTIME_SESSION_INCARNATION_ID",
+	"KANBAN_HOOK_TASK_ID",
+	"KANBAN_HOOK_WORKSPACE_ID",
+	"KANBAN_PREVIOUS_RELEASE_WEB_ROOT",
+	"KANBAN_PROJECT_PATH",
+	"KANBAN_PTY",
+	"KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH",
+	"KANBAN_RUNTIME_HOST",
+	"KANBAN_RUNTIME_HTTPS",
+	"KANBAN_RUNTIME_PORT",
+	"KANBAN_RUNTIME_RELEASE_LAUNCHER_PATH",
+	"KANBAN_RUNTIME_TLS_CA",
+	"KANBAN_TASK_CONVERSATION_SESSION_ID",
+	"KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY",
+	"KANBAN_TASK_ID",
+	"KANBAN_TASK_SCRATCH_DIR",
+	"KANBAN_VISUALIZATION_PUBLISH_COMMAND_JSON",
+	"KANBAN_WORKSPACE_ID",
+	// 测试基础设施、并发闸门、隔离目录、增量 tsc、输出模式与共享收据控制变量
+	"CLINE_KANBAN_TEST_PTY_LIFETIME_LEASE_PATH",
+	"CLINE_KANBAN_TEST_PTY_LIFETIME_RECORDS_DIRECTORY",
+	"KANBAN_ALLOW_FULL_TEST_SUITE",
+	"KANBAN_CHECK_TASK_MAX_INTEGRATION_FILES",
+	"KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES",
+	"KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR",
+	"KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
+	"KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID",
+	"KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT",
+	"KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR",
+	"KANBAN_RVF_REVIEWER_SESSION",
+	"KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR",
+	"KANBAN_SHARED_VALIDATION_RECEIPTS",
+	"KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT",
+	"KANBAN_TEST_CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT",
+	"KANBAN_TEST_CANARY_EXPECTED_ENVIRONMENT_KEY",
+	"KANBAN_TEST_CANARY_OUTCOME_FILE",
+	"KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE",
+	"KANBAN_TEST_HEAVY_SLOT_LIMIT",
+	"KANBAN_TEST_LIGHT_SLOT_LIMIT",
+	"KANBAN_TEST_LOW_PRIORITY",
+	"KANBAN_TEST_MEDIUM_SLOT_LIMIT",
+	"KANBAN_TEST_OUTPUT",
+	"KANBAN_TEST_RESOURCE_GATE",
+	"KANBAN_TEST_RESOURCE_GATE_DIR",
+	"KANBAN_TEST_RESOURCE_POOL",
+	"KANBAN_TEST_RESOURCE_PRIORITY",
+	"KANBAN_TEST_TYPECHECK_SLOT_LIMIT",
+	"KANBAN_TSC_INCREMENTAL",
+	"KANBAN_TSC_INCREMENTAL_CACHE_DIR",
+	"KANBAN_UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT",
+]);
+
+const NON_KANBAN_OPT_IN_ROOT_TEST_ENV_VAR_NAMES = new Set(["RUN_REAL_CODEX_TESTS", "RUN_PACKAGED_TESTS"]);
+
+export function isSharedValidationReceiptsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	const raw = env[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]?.trim().toLowerCase();
+	if (raw === "off" || raw === "0" || raw === "false") {
+		return false;
+	}
+	return true;
+}
+
+/**
+ * 识别当前进程环境中是否存在会改变 root-tests 执行集合的 opt-in 测试门控开关。
+ * 采用 fail-closed 白名单策略：凡不在已知无害白名单内的非空 `KANBAN_*` / `CLINE_KANBAN_*` 变量均视为可能改变测试集合的门控覆盖，
+ * 立即停用 root-tests 的共享收据读写，防止“未跑实测却复用通过收据”或把特化结果混写进默认收据桶。
+ */
+export function findActiveOptInRootTestEnvironmentVariables(env: NodeJS.ProcessEnv = process.env): string[] {
+	const matched: string[] = [];
+	for (const [key, rawValue] of Object.entries(env)) {
+		if (!rawValue || !rawValue.trim()) continue;
+		if (NON_KANBAN_OPT_IN_ROOT_TEST_ENV_VAR_NAMES.has(key)) {
+			matched.push(key);
+			continue;
+		}
+		if (!key.startsWith("KANBAN_") && !key.startsWith("CLINE_KANBAN_")) continue;
+		if (!BENIGN_ROOT_TEST_KANBAN_ENV_VAR_NAMES.has(key)) {
+			matched.push(key);
+		}
+	}
+	return matched.sort();
+}
+
+export function hasPackagedDistributionArtifact(repositoryPath: string): boolean {
+	return existsSync(join(repositoryPath, "dist", "cli.js"));
+}
+
+const ROOT_TEST_SAFETY_GATED_SUITE_SCOPES = new Set<ValidationSuiteScope>([
+	"root-tests",
+	"precommit-safe",
+	"runtime-integration",
+	"check:full",
+]);
+
+/**
+ * 统一的共享收据环境安全门禁（供普通命令、主线测试列车、增量全量检查共享，确保 fail-closed 语义一致）：
+ * 对含根测试执行的套件，只要存在非白名单 opt-in 环境变量或已存在 `dist/cli.js` 打包产物，一律停用收据复用与签发。
+ */
+export function evaluateSharedValidationReceiptSafetyGate(options: {
+	suiteScope: ValidationSuiteScope;
+	repositoryPath: string;
+	env?: NodeJS.ProcessEnv;
+}): { allowed: boolean; reason: string | null } {
+	const env = options.env ?? process.env;
+	if (ROOT_TEST_SAFETY_GATED_SUITE_SCOPES.has(options.suiteScope)) {
+		const optInVars = findActiveOptInRootTestEnvironmentVariables(env);
+		if (optInVars.length > 0) {
+			return { allowed: false, reason: `opt_in_env:${optInVars.join(",")}` };
+		}
+		if (hasPackagedDistributionArtifact(options.repositoryPath)) {
+			return { allowed: false, reason: "packaged_dist_present" };
+		}
+	}
+	return { allowed: true, reason: null };
+}
+
+export function hasCleanTreeWorkingDirectoryForReceipts(repositoryPath: string, env?: NodeJS.ProcessEnv): boolean {
+	const porcelain = tryRunReadOnlyGit(repositoryPath, ["status", "--porcelain=v1", "--untracked-files=all"], env);
+	return porcelain !== null && porcelain.trim().length === 0;
+}
+
+export function hasExistingReceiptBucketForRepository(options: {
+	storeRootDirectory?: string;
+	env?: NodeJS.ProcessEnv;
+	repositoryPath: string;
+	suiteScope: ValidationSuiteScope;
+	environmentOverrides?: {
+		osPlatform?: string;
+		cpuArch?: string;
+		nodeVersion?: string;
+		nodeModulesAbi?: string;
+	};
+}): boolean {
+	const storeRoot = resolveSharedValidationReceiptStoreRoot({
+		storeRootDirectory: options.storeRootDirectory,
+		env: options.env,
+	});
+	if (!existsSync(storeRoot)) return false;
+	try {
+		const gitCommonDirectory = resolveGitCommonDirectory(options.repositoryPath, options.env);
+		const environment = computeValidationRuntimeEnvironment(options.repositoryPath, {
+			...options.environmentOverrides,
+			dependencyScope: resolveDependencyScopeForSuite(options.suiteScope),
+		});
+		const safeSuite = options.suiteScope.replaceAll(":", "_");
+		const suiteDir = join(
+			storeRoot,
+			computeRepositoryBucketHash(gitCommonDirectory),
+			environment.environmentKeySha256,
+			safeSuite,
+		);
+		return existsSync(suiteDir);
+	} catch {
+		return false;
+	}
+}
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
 const GIT_OBJECT_ID_PATTERN = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
@@ -167,9 +348,11 @@ function serializeCanonicalJson(value: unknown): string {
 }
 
 export function resolveDependencyScopeForSuite(suiteScope: ValidationSuiteScope): ValidationDependencyScope {
-	if (suiteScope === "web:test" || suiteScope === "web:typecheck") return "web";
 	if (suiteScope === "desktop:test" || suiteScope === "desktop:typecheck") return "desktop";
-	return "root";
+	if (suiteScope === "lint") return "root";
+	// 根 tsconfig.json 与根 Vitest 会直接加载 test/**/*.ts（含 ../../web-ui/node_modules/playwright 导入），
+	// 因此 typecheck / root-tests / precommit-safe / runtime-integration / check:full 与 web 套件一样实际消费 root + web 依赖。
+	return "web";
 }
 
 export function resolveSharedValidationReceiptStoreRoot(options?: {
@@ -570,7 +753,13 @@ async function computeRegularFileSha256(filePath: string): Promise<string> {
 	if (!stat.isFile()) {
 		throw new Error(`收据证明文件不是普通文件：${filePath}`);
 	}
-	return sha256Hex(await readFile(filePath));
+	return await new Promise<string>((resolveHash, rejectHash) => {
+		const hash = createHash("sha256");
+		const stream = createReadStream(filePath);
+		stream.on("data", (chunk) => hash.update(chunk));
+		stream.once("error", rejectHash);
+		stream.once("end", () => resolveHash(hash.digest("hex")));
+	});
 }
 
 function isPathInsideRoot(rootDirectory: string, candidatePath: string): boolean {
@@ -597,6 +786,9 @@ export async function recordSharedValidationReceipt(options: {
 	producerKind: "mainline-test-train" | "incremental-ledger" | "manual-check";
 	producerRunId?: string | null;
 	expectedEnvironmentKeySha256?: string;
+	expectedCommitSha?: string;
+	expectedTreeOid?: string;
+	expectedContentManifestSha256?: string;
 	environmentOverrides?: {
 		osPlatform?: string;
 		cpuArch?: string;
@@ -636,6 +828,14 @@ export async function recordSharedValidationReceipt(options: {
 		options.commitRef ?? "HEAD",
 		options.env,
 	);
+	if (
+		(options.expectedCommitSha && commitSha !== options.expectedCommitSha) ||
+		(options.expectedTreeOid && fingerprint.treeOid !== options.expectedTreeOid) ||
+		(options.expectedContentManifestSha256 &&
+			fingerprint.contentManifestSha256 !== options.expectedContentManifestSha256)
+	) {
+		throw new Error("执行期间候选树或内容清单发生漂移，拒绝签发共享验证收据");
+	}
 	const receiptId = `${Date.now()}-${randomUUID().slice(0, 8)}`;
 	const bucketDir = getReceiptBucketDirectory(
 		storeRoot,
@@ -757,7 +957,8 @@ export async function verifySharedValidationReceiptFile(options: {
 
 export type LatestConclusiveSharedValidationReceipt =
 	| { status: "passed"; match: VerifiedSharedValidationReceiptMatch; receiptPath: string }
-	| { status: "failed"; receipt: SharedValidationReceipt; receiptPath: string };
+	| { status: "failed"; receipt: SharedValidationReceipt; receiptPath: string; hasCorruptedNewerRecord?: boolean }
+	| { status: "corrupted"; receiptPath: string; concludedAtMs: number };
 
 /**
  * 查验并返回当前目标（整树或子树）与环境下的最新结论性收据（含 passed 与 failed）。
@@ -917,7 +1118,114 @@ export async function lookupLatestConclusiveSharedValidationReceipt(options: {
 	}
 	const latestFailure = observedRecords.find((record) => record.status === "failed" && record.receipt !== null);
 	if (latestFailure?.receipt) {
-		return { status: "failed", receipt: latestFailure.receipt, receiptPath: latestFailure.receiptPath };
+		return {
+			status: "failed",
+			receipt: latestFailure.receipt,
+			receiptPath: latestFailure.receiptPath,
+			hasCorruptedNewerRecord: true,
+		};
+	}
+	return { status: "corrupted", receiptPath: latest.receiptPath, concludedAtMs: latest.concludedAtMs };
+}
+
+/**
+ * 跨作用域统一查询可复用的最新 passed 共享收据（例如 `web:test` 同时核验 `web-ui-subtree` 与 `full-tree`）：
+ * - 按 `Date.parse(concludedAtIso)` 毫秒值合并所有候选作用域结论；
+ * - 任一候选作用域出现 `corrupted`、`hasCorruptedNewerRecord` 或非 `UnresolvableSubtreeDependencyError` 异常时立即 fail-closed 返回 `null`；
+ * - 同时间戳冲突时 `failed` 严格优先于 `passed`。
+ */
+export async function lookupLatestPassedSharedValidationReceiptAcrossScopes(options: {
+	storeRootDirectory?: string;
+	env?: NodeJS.ProcessEnv;
+	repositoryPath: string;
+	commitRef?: string;
+	subtreeScopes: readonly ValidationSubtreeScope[];
+	suiteScope: ValidationSuiteScope;
+	environmentOverrides?: {
+		osPlatform?: string;
+		cpuArch?: string;
+		nodeVersion?: string;
+		nodeModulesAbi?: string;
+	};
+	precomputedGitCommonDirectory?: string;
+	precomputedEnvironment?: ValidationRuntimeEnvironment;
+	precomputedSnapshot?: CleanCandidateTreeSnapshot;
+}): Promise<{ subtreeScope: ValidationSubtreeScope; match: VerifiedSharedValidationReceiptMatch } | null> {
+	const safety = evaluateSharedValidationReceiptSafetyGate({
+		suiteScope: options.suiteScope,
+		repositoryPath: options.repositoryPath,
+		env: options.env,
+	});
+	if (!safety.allowed) {
+		return null;
+	}
+	const observed: Array<
+		| {
+				subtreeScope: ValidationSubtreeScope;
+				status: "passed";
+				concludedAtMs: number;
+				match: VerifiedSharedValidationReceiptMatch;
+		  }
+		| {
+				subtreeScope: ValidationSubtreeScope;
+				status: "failed";
+				concludedAtMs: number;
+		  }
+	> = [];
+	for (const subtreeScope of options.subtreeScopes) {
+		try {
+			const conclusive = await lookupLatestConclusiveSharedValidationReceipt({
+				storeRootDirectory: options.storeRootDirectory,
+				env: options.env,
+				repositoryPath: options.repositoryPath,
+				commitRef: options.commitRef,
+				subtreeScope,
+				suiteScope: options.suiteScope,
+				environmentOverrides: options.environmentOverrides,
+				precomputedGitCommonDirectory: options.precomputedGitCommonDirectory,
+				precomputedEnvironment: options.precomputedEnvironment,
+				precomputedSnapshot: options.precomputedSnapshot,
+			});
+			if (!conclusive) continue;
+			if (conclusive.status === "corrupted") {
+				return null;
+			}
+			if (conclusive.status === "failed") {
+				if (conclusive.hasCorruptedNewerRecord) {
+					return null;
+				}
+				observed.push({
+					subtreeScope,
+					status: "failed",
+					concludedAtMs: Date.parse(conclusive.receipt.concludedAtIso) || 0,
+				});
+				continue;
+			}
+			observed.push({
+				subtreeScope,
+				status: "passed",
+				concludedAtMs: Date.parse(conclusive.match.receipt.concludedAtIso) || 0,
+				match: conclusive.match,
+			});
+		} catch (error) {
+			if (error instanceof UnresolvableSubtreeDependencyError) {
+				continue;
+			}
+			return null;
+		}
+	}
+	if (observed.length === 0) return null;
+	observed.sort((left, right) => {
+		const timeCmp = right.concludedAtMs - left.concludedAtMs;
+		if (timeCmp !== 0) return timeCmp;
+		if (left.status !== right.status) {
+			return left.status === "failed" ? -1 : 1;
+		}
+		return left.subtreeScope.localeCompare(right.subtreeScope);
+	});
+	const winner = observed[0];
+	if (winner?.status === "passed") {
+		return { subtreeScope: winner.subtreeScope, match: winner.match };
 	}
 	return null;
 }
@@ -988,8 +1296,8 @@ export async function discoverReusableSharedValidationReceiptPathsForCandidate(o
 		{
 			subtreeScope: "full-tree",
 			suiteScope: "typecheck",
-			environment: rootEnv,
-			suiteDir: join(repoStoreRoot, rootEnv.environmentKeySha256, "typecheck"),
+			environment: webEnv,
+			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "typecheck"),
 		},
 		{
 			subtreeScope: "full-tree",
@@ -1006,14 +1314,14 @@ export async function discoverReusableSharedValidationReceiptPathsForCandidate(o
 		{
 			subtreeScope: "full-tree",
 			suiteScope: "root-tests",
-			environment: rootEnv,
-			suiteDir: join(repoStoreRoot, rootEnv.environmentKeySha256, "root-tests"),
+			environment: webEnv,
+			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "root-tests"),
 		},
 		{
 			subtreeScope: "full-tree",
 			suiteScope: "check:full",
-			environment: rootEnv,
-			suiteDir: join(repoStoreRoot, rootEnv.environmentKeySha256, "check_full"),
+			environment: webEnv,
+			suiteDir: join(repoStoreRoot, webEnv.environmentKeySha256, "check_full"),
 		},
 		{
 			subtreeScope: "full-tree",
@@ -1094,7 +1402,7 @@ export async function discoverReusableSharedValidationReceiptPathsForCandidate(o
 			precomputedSnapshot: cleanSnapshot,
 			precomputedFingerprint: fingerprint,
 		});
-		if (conclusive) discovered.add(conclusive.receiptPath);
+		if (conclusive && conclusive.status !== "corrupted") discovered.add(conclusive.receiptPath);
 	}
 	return [...discovered].sort();
 }

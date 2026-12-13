@@ -28,6 +28,8 @@ interface TaskGroupQueryCommandOptions {
 	intervalMs?: number;
 	exitWhenEmpty?: boolean;
 	includeMovedOut?: boolean;
+	summary?: boolean;
+	verbose?: boolean;
 }
 
 interface TaskGroupQueryCommandDependencies {
@@ -40,6 +42,8 @@ interface TaskGroupQueryCommandDependencies {
 		column?: RuntimeBoardColumnId;
 		closureOutcome?: TaskClosureOutcome;
 		includeMovedOut?: boolean;
+		summary?: boolean;
+		verbose?: boolean;
 	}) => Promise<Record<string, unknown>>;
 	runTaskCommand: (handler: () => Promise<Record<string, unknown>>) => Promise<void>;
 }
@@ -95,6 +99,9 @@ function addTaskGroupQueryOptions(command: Command): Command {
 function validateQueryOptions(options: TaskGroupQueryCommandOptions, watch: boolean): void {
 	if (options.allProjects && options.projectPath !== undefined)
 		throw new Error("--all-projects 与 --project-path 互斥");
+	if (options.allProjects && (options.summary || options.verbose))
+		throw new Error("--summary / --verbose 仅用于单项目列表，与 --all-projects 互斥");
+	if (options.summary && options.verbose) throw new Error("--summary 与 --verbose 互斥");
 	if (
 		!options.allProjects &&
 		(watch || options.group !== undefined || options.query !== undefined || options.recentDays !== undefined)
@@ -159,6 +166,11 @@ export function registerAllProjectsTaskGroupQueryCommands(
 	addTaskGroupQueryOptions(task.command("list").description("列出当前项目任务，或按 All Projects 分组查询全项目。"))
 		.option("--project-path <path>", "项目主仓库路径；默认使用当前目录所属项目。")
 		.option("--include-moved-out", "同时显示已迁出到其他设备的只读墓碑卡（默认隐藏）。")
+		.option(
+			"--summary",
+			"单项目紧凑列表模式：省略每张任务的 prompt 与进展历史条目（与 --all-projects / --verbose 互斥）。",
+		)
+		.option("--verbose", "单项目完整输出：不裁剪 null 与冗余扩展结构（与 --all-projects / --summary 互斥）。")
 		.action(async (options: TaskGroupQueryCommandOptions) =>
 			dependencies.runTaskCommand(async () => {
 				validateQueryOptions(options, false);
@@ -168,6 +180,8 @@ export function registerAllProjectsTaskGroupQueryCommands(
 						column: options.column,
 						closureOutcome: options.closureOutcome,
 						...(options.includeMovedOut ? { includeMovedOut: true } : {}),
+						...(options.summary ? { summary: true } : {}),
+						...(options.verbose ? { verbose: true } : {}),
 					});
 				const snapshot = await readCompatibleSnapshot(
 					dependencies,

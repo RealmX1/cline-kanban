@@ -15,14 +15,24 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	type CleanCandidateTreeSnapshot,
+	captureCleanCandidateTreeSnapshot,
+	computeValidationRuntimeEnvironment,
+	hasPackagedDistributionArtifact,
+	resolveDependencyScopeForSuite,
+} from "../../src/validation-cache/shared-validation-receipt-store";
+import {
 	acquireHostTestResourceSlot,
 	classifyVitestResourcePool,
 	evaluateFullTestSuiteExecutionGuard,
 	HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR,
 	HOST_TEST_RESOURCE_GATE_ENV_VAR,
 	HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR,
+	HOST_TEST_RESOURCE_PRIORITY_ENV_VAR,
 	isVitestWatchMode,
 	resolveExplicitHostTestResourcePoolOverride,
+	resolveExplicitHostTestResourcePriority,
+	resolveVitestResourcePriority,
 } from "../utilities/host-test-resource-concurrency-gate";
 import {
 	recoverAbandonedTestPtyHostLifetimes,
@@ -54,12 +64,33 @@ export interface InvokingRepositoryEvidenceSnapshot {
 	workingTreeContentEvidenceSha256: string;
 }
 
+export const CANARY_OUTCOME_FILE_ENV_VAR = "KANBAN_TEST_CANARY_OUTCOME_FILE";
+export const CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT";
+export const CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR = "KANBAN_TEST_CANARY_EXPECTED_ENVIRONMENT_KEY";
+
+export function formatCleanTreeBaselineFingerprint(snapshot: CleanCandidateTreeSnapshot): string {
+	return `${snapshot.commitSha}:${snapshot.treeOid}:${snapshot.contentManifestSha256}`;
+}
+
+export interface CanaryStructuredOutcome {
+	exitCode: number;
+	originalChildExitCode: number | null;
+	originalChildSignal: NodeJS.Signals | null;
+	spawnError: boolean;
+	canaryDrifted: boolean;
+	postSlotBaselineMatched: boolean | null;
+	postExecBaselineMatched: boolean | null;
+}
+
 export interface InvokingRepositoryMutationCanaryRunResult {
 	exitCode: number;
 	originalChildExitCode: number | null;
 	originalChildSignal: NodeJS.Signals | null;
+	spawnError: boolean;
 	mutationCategories: InvokingRepositoryMutationCategory[];
 	diagnosticReportPath: string | null;
+	postSlotBaselineMatched: boolean | null;
+	postExecBaselineMatched: boolean | null;
 }
 
 interface SpawnedCommandCompletion {
@@ -315,6 +346,10 @@ function createIsolatedChildTestEnvironment(
 	delete environmentVariables.TMUX;
 	delete environmentVariables.TMUX_PANE;
 	delete environmentVariables[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR];
+	delete environmentVariables[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR];
+	delete environmentVariables[CANARY_OUTCOME_FILE_ENV_VAR];
+	delete environmentVariables[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR];
+	delete environmentVariables[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR];
 	delete environmentVariables[HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR];
 	return {
 		...environmentVariables,
@@ -451,14 +486,20 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 				exitCode: 2,
 				originalChildExitCode: null,
 				originalChildSignal: null,
+				spawnError: false,
 				mutationCategories: [],
 				diagnosticReportPath: null,
+				postSlotBaselineMatched: null,
+				postExecBaselineMatched: null,
 			};
 		}
 	}
 	const resourcePool =
 		resolveExplicitHostTestResourcePoolOverride(process.env) ??
 		(vitestCommand ? classifyVitestResourcePool(effectiveArguments, { target: "root-vitest" }) : "light-test");
+	const resourcePriority = vitestCommand
+		? resolveVitestResourcePriority(effectiveArguments, { pool: resourcePool, env: process.env })
+		: (resolveExplicitHostTestResourcePriority(process.env) ?? "normal");
 
 	const waitAbortController = new AbortController();
 	let abortedBySignal: NodeJS.Signals | null = null;
@@ -493,6 +534,7 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 		try {
 			resourceSlot = await acquireHostTestResourceSlot({
 				pool: resourcePool,
+				priority: resourcePriority,
 				commandLabel: `${basename(options.command)} ${effectiveArguments.slice(0, 4).join(" ")}`.trim(),
 				worktreePath: options.invokingDirectoryPath,
 				signal: waitAbortController.signal,
@@ -504,8 +546,11 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 					exitCode: SIGNAL_EXIT_CODES[abortedBySignal] ?? 1,
 					originalChildExitCode: null,
 					originalChildSignal: abortedBySignal,
+					spawnError: false,
 					mutationCategories: [],
 					diagnosticReportPath: null,
+					postSlotBaselineMatched: null,
+					postExecBaselineMatched: null,
 				};
 			}
 			throw error;
@@ -513,11 +558,42 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 		removeWaitSignalHandlers();
 	}
 
+	const expectedCleanTreeFingerprint = process.env[CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR]?.trim() || null;
+	const expectedEnvironmentKey = process.env[CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR]?.trim() || null;
+
+	const checkSlotCleanTreeAndEnvironmentBaseline = (worktreePath: string): boolean => {
+		if (!expectedCleanTreeFingerprint) return true;
+		try {
+			if (hasPackagedDistributionArtifact(worktreePath)) {
+				return false;
+			}
+			const snapshot = captureCleanCandidateTreeSnapshot(worktreePath);
+			if (formatCleanTreeBaselineFingerprint(snapshot) !== expectedCleanTreeFingerprint) {
+				return false;
+			}
+			if (expectedEnvironmentKey) {
+				const currentEnv = computeValidationRuntimeEnvironment(worktreePath, {
+					dependencyScope: resolveDependencyScopeForSuite("root-tests"),
+				});
+				if (currentEnv.environmentKeySha256 !== expectedEnvironmentKey) {
+					return false;
+				}
+			}
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
 	try {
 		await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
 		const before = captureInvokingRepositoryEvidenceSnapshot(options.invokingDirectoryPath);
+		const postSlotBaselineMatched: boolean | null = expectedCleanTreeFingerprint
+			? checkSlotCleanTreeAndEnvironmentBaseline(before.invokingWorktreePath)
+			: null;
 		const diagnosticDirectoryPath = mkdtempSync(join(tmpdir(), "cline-kanban-invoking-repository-canary-"));
 		let childCompletion: SpawnedCommandCompletion;
+		let spawnError = false;
 		try {
 			childCompletion = await spawnCommandAndForwardTerminationSignals({
 				command: options.command,
@@ -533,6 +609,7 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 			});
 		} catch (error: unknown) {
 			process.stderr.write(`子测试命令无法启动：${error instanceof Error ? error.message : String(error)}\n`);
+			spawnError = true;
 			childCompletion = { exitCode: 1, signal: null };
 		}
 		await recoverAbandonedTestPtyHostLifetimes(resolveTestPtyLifetimeRecordsDirectory());
@@ -545,6 +622,14 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 		const mutationCategories: InvokingRepositoryMutationCategory[] = after
 			? compareInvokingRepositoryEvidenceSnapshots(before, after)
 			: [...ALL_INVOKING_REPOSITORY_MUTATION_CATEGORIES];
+		let postExecBaselineMatched: boolean | null = null;
+		if (expectedCleanTreeFingerprint) {
+			if (mutationCategories.length > 0 || postSlotBaselineMatched !== true) {
+				postExecBaselineMatched = false;
+			} else {
+				postExecBaselineMatched = checkSlotCleanTreeAndEnvironmentBaseline(before.invokingWorktreePath);
+			}
+		}
 		if (mutationCategories.length > 0) {
 			const diagnosticReportPath = writeMutationDiagnosticReport({
 				diagnosticDirectoryPath,
@@ -557,8 +642,11 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 				exitCode: 1,
 				originalChildExitCode: childCompletion.exitCode,
 				originalChildSignal: childCompletion.signal,
+				spawnError,
 				mutationCategories,
 				diagnosticReportPath,
+				postSlotBaselineMatched,
+				postExecBaselineMatched,
 			};
 		}
 		rmSync(diagnosticDirectoryPath, { recursive: true, force: false });
@@ -567,8 +655,11 @@ export async function runCommandWithInvokingRepositoryMutationCanary(options: {
 				childCompletion.exitCode ?? (childCompletion.signal ? (SIGNAL_EXIT_CODES[childCompletion.signal] ?? 1) : 1),
 			originalChildExitCode: childCompletion.exitCode,
 			originalChildSignal: childCompletion.signal,
+			spawnError,
 			mutationCategories,
 			diagnosticReportPath: null,
+			postSlotBaselineMatched,
+			postExecBaselineMatched,
 		};
 	} finally {
 		resourceSlot.release();
@@ -590,6 +681,23 @@ async function runInvokingRepositoryMutationCanaryCommand(): Promise<void> {
 		command,
 		arguments: commandArguments.slice(1),
 	});
+	const outcomeFilePath = process.env[CANARY_OUTCOME_FILE_ENV_VAR]?.trim();
+	if (outcomeFilePath) {
+		const outcome: CanaryStructuredOutcome = {
+			exitCode: result.exitCode,
+			originalChildExitCode: result.originalChildExitCode,
+			originalChildSignal: result.originalChildSignal,
+			spawnError: result.spawnError,
+			canaryDrifted: result.mutationCategories.length > 0,
+			postSlotBaselineMatched: result.postSlotBaselineMatched,
+			postExecBaselineMatched: result.postExecBaselineMatched,
+		};
+		try {
+			writeFileSync(outcomeFilePath, `${JSON.stringify(outcome)}\n`, { mode: 0o600 });
+		} catch {
+			// 外层收据路径在缺少 outcome 文件时按 fail-closed 拒签。
+		}
+	}
 	if (result.mutationCategories.length > 0) {
 		process.stderr.write(
 			`检测到 invoking repository 漂移：${result.mutationCategories.join(", ")}。未执行自动恢复。\n`,

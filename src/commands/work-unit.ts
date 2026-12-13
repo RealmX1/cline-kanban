@@ -24,6 +24,7 @@ import {
 } from "../core/work-unit-reference-command-line-argument";
 import type { InterWorkUnitRelationAssertionWriteResponse } from "../core/work-unit-relation-assertion-write-api-contract";
 import type { WorkUnitSelectorForRelationRead } from "../core/work-unit-relation-read-api-contract";
+import { projectCompactWorkUnitAssertionJson } from "./cli-compact-output-projection";
 import { createRuntimeTrpcClient, printJson } from "./task";
 
 // dd2db `kanban work-unit`（R3.4）：1b 的读动词，加 2.1 的参照断言写动词。关系账本只在 runtime 内打开，所以全部经
@@ -137,6 +138,7 @@ interface AssertReferenceRelationCommandOptions {
 	strategySelectionRationale?: string;
 	dryRun?: boolean;
 	json?: boolean;
+	verbose?: boolean;
 	[counterpartRoleOptionAttributeName: string]: unknown;
 }
 
@@ -291,6 +293,7 @@ export function registerWorkUnitCommand(program: Command): void {
 		)
 		.option("--dry-run", "Route and validate, print what would be written, write nothing.")
 		.option("--json", "Print the structured response.")
+		.option("--verbose", "With --json, print full unfiltered response including confirmationRoutingDecision.")
 		.action(async (options: AssertReferenceRelationCommandOptions) => {
 			await runWorkUnitCommandPrintingTextOrJson(async () => {
 				const { relationKind, counterpartWorkUnit } =
@@ -308,7 +311,9 @@ export function registerWorkUnitCommand(program: Command): void {
 					dryRunWithoutWritingIntoLedger: options.dryRun === true,
 				});
 				return options.json
-					? { json: { ok: true, ...response } }
+					? {
+							json: projectCompactWorkUnitAssertionJson({ ok: true, ...response }, { verbose: options.verbose }),
+						}
 					: { text: renderRelationAssertionWriteResponseText(response) };
 			});
 		});

@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createIsolatedGitTestWorkspaceFixture } from "../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 import {
+	ARCHIVED_COMPLETED_PTY_LIFETIME_DIRECTORY_NAME,
 	createIsolatedTestOwnedPtyHostLifetime,
 	readTestOwnedProcessGeneration,
 	reclaimTestOwnedPtyHostLifetime,
@@ -181,6 +182,134 @@ describe.skipIf(process.platform === "win32")("测试 PTY 持久所有权门禁"
 		try {
 			await recoverAbandonedTestPtyHostLifetimes(recordsDirectory);
 			expect(existsSync(lifetimeDirectory)).toBe(false);
+		} finally {
+			releaseIsolatedLifetimeRecords(recordsDirectory);
+		}
+	});
+
+	it("已完成的历史寿命目录无损归档至 archived-completed/、保留审计日志，未完成保留热目录并清理空索引", async () => {
+		const recordsDirectory = useIsolatedLifetimeRecords();
+		try {
+			const makeSyntheticHostRecord = (nonce: string, outcome: "completed" | "unknown") => ({
+				leaseNonce: nonce,
+				process: { pid: 2_147_483_645, startedAt: "dead-host-gen" },
+				socketPath: join(recordsDirectory, `absent-${nonce.slice(0, 8)}.sock`),
+				hostBuildIdentity: "test-build",
+				hostProcessInstanceId: null,
+				socketIdentity: null,
+				observedProcesses: [{ pid: 2_147_483_645, startedAt: "dead-host-gen" }],
+				outcome,
+			});
+
+			// 1. 旧版 closed=true 且 synchronousCleanupInProgress=true 的已完成目录 → 无损归档
+			const legacyClosedDir = mkdtempSync(join(recordsDirectory, "fixture-lifetime-"));
+			const legacyClosedNonce = randomUUID();
+			writeFileSync(
+				join(legacyClosedDir, "fixture-owner-lease.json"),
+				JSON.stringify({
+					nonce: legacyClosedNonce,
+					fixtureRootDirectoryPath: join(recordsDirectory, "legacy-closed-fixture"),
+					owner: { pid: 2_147_483_644, startedAt: "dead-owner" },
+					ownerSocketPath: join(recordsDirectory, "legacy-closed.sock"),
+					ownerSocketIdentity: null,
+					closed: true,
+					synchronousCleanupInProgress: true,
+				}),
+			);
+			writeFileSync(
+				join(legacyClosedDir, "host-1.json"),
+				JSON.stringify(makeSyntheticHostRecord(legacyClosedNonce, "completed")),
+			);
+			writeFileSync(join(legacyClosedDir, "reclamation-attempts.jsonl"), '{"event":"kept"}\n');
+
+			// 2. 历史崩溃补证完成（closed=false、死 owner、host completed）→ 批量 ps 核验后无损归档
+			const deadOpenDir = mkdtempSync(join(recordsDirectory, "fixture-lifetime-"));
+			const deadOpenNonce = randomUUID();
+			writeFileSync(
+				join(deadOpenDir, "fixture-owner-lease.json"),
+				JSON.stringify({
+					nonce: deadOpenNonce,
+					fixtureRootDirectoryPath: join(recordsDirectory, "dead-open-fixture"),
+					owner: { pid: 2_147_483_643, startedAt: "dead-owner-2" },
+					ownerSocketPath: join(recordsDirectory, "dead-open.sock"),
+					ownerSocketIdentity: null,
+					closed: false,
+					synchronousCleanupInProgress: false,
+				}),
+			);
+			writeFileSync(
+				join(deadOpenDir, "host-2.json"),
+				JSON.stringify(makeSyntheticHostRecord(deadOpenNonce, "completed")),
+			);
+
+			// 3. 仍有活 owner（当前进程）且 closed=false 的 completed 目录 → 保留在热目录不归档
+			const liveOpenDir = mkdtempSync(join(recordsDirectory, "fixture-lifetime-"));
+			const liveOpenNonce = randomUUID();
+			const selfGen = readTestOwnedProcessGeneration(process.pid);
+			if (!selfGen) throw new Error("当前进程世代不可得");
+			writeFileSync(
+				join(liveOpenDir, "fixture-owner-lease.json"),
+				JSON.stringify({
+					nonce: liveOpenNonce,
+					fixtureRootDirectoryPath: join(recordsDirectory, "live-open-fixture"),
+					owner: selfGen,
+					ownerSocketPath: join(recordsDirectory, "live-open.sock"),
+					ownerSocketIdentity: null,
+					closed: false,
+					synchronousCleanupInProgress: false,
+				}),
+			);
+			writeFileSync(
+				join(liveOpenDir, "host-3.json"),
+				JSON.stringify(makeSyntheticHostRecord(liveOpenNonce, "completed")),
+			);
+
+			// 3b. closed=true 且 synchronousCleanupInProgress=true 但 owner 仍存活（正在执行 finally）→ 保留热目录不抢先移走
+			const liveClosingDir = mkdtempSync(join(recordsDirectory, "fixture-lifetime-"));
+			const liveClosingNonce = randomUUID();
+			writeFileSync(
+				join(liveClosingDir, "fixture-owner-lease.json"),
+				JSON.stringify({
+					nonce: liveClosingNonce,
+					fixtureRootDirectoryPath: join(recordsDirectory, "live-closing-fixture"),
+					owner: selfGen,
+					ownerSocketPath: join(recordsDirectory, "live-closing.sock"),
+					ownerSocketIdentity: null,
+					closed: true,
+					synchronousCleanupInProgress: true,
+				}),
+			);
+			writeFileSync(
+				join(liveClosingDir, "host-4.json"),
+				JSON.stringify(makeSyntheticHostRecord(liveClosingNonce, "completed")),
+			);
+
+			// 4. 空 fixture-root-index/<sha256>/ 目录 → minArchiveAgeMs=0 时自动清理；默认宽限期内刚创建的空目录保留
+			const emptyIndexDir = join(recordsDirectory, "fixture-root-index", "a".repeat(64));
+			mkdirSync(emptyIndexDir, { recursive: true });
+
+			await recoverAbandonedTestPtyHostLifetimes(recordsDirectory, { minArchiveAgeMs: 60_000 });
+			expect(existsSync(emptyIndexDir)).toBe(true);
+
+			await recoverAbandonedTestPtyHostLifetimes(recordsDirectory, { minArchiveAgeMs: 0 });
+
+			const archiveRoot = join(recordsDirectory, ARCHIVED_COMPLETED_PTY_LIFETIME_DIRECTORY_NAME);
+			const archivedClosedDir = join(archiveRoot, legacyClosedDir.split("/").pop() ?? "");
+			const archivedDeadOpenDir = join(archiveRoot, deadOpenDir.split("/").pop() ?? "");
+			expect(existsSync(legacyClosedDir)).toBe(false);
+			expect(existsSync(archivedClosedDir)).toBe(true);
+			expect(readFileSync(join(archivedClosedDir, "reclamation-attempts.jsonl"), "utf8")).toContain(
+				'"event":"kept"',
+			);
+			expect(existsSync(join(archivedClosedDir, "host-1.json"))).toBe(true);
+			// 对已归档 leasePath 的重复幂等回收仍返回 true
+			expect(await reclaimTestOwnedPtyHostLifetime(join(legacyClosedDir, "fixture-owner-lease.json"))).toBe(true);
+
+			expect(existsSync(deadOpenDir)).toBe(false);
+			expect(existsSync(archivedDeadOpenDir)).toBe(true);
+			expect(existsSync(liveOpenDir)).toBe(true);
+			expect(existsSync(liveClosingDir)).toBe(true);
+			expect(existsSync(emptyIndexDir)).toBe(false);
 		} finally {
 			releaseIsolatedLifetimeRecords(recordsDirectory);
 		}

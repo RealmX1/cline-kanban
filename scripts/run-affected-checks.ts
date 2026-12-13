@@ -49,6 +49,29 @@ export interface WebUiSharedRuntimeDependencyGraph {
 	dependencyToDirectEntries: Record<string, string[]>;
 }
 
+export interface AlwaysSkippedTestFileAnalysis {
+	alwaysSkipped: boolean;
+	reasons: string[];
+}
+
+export interface SkippedIntegrationTestFileEntry {
+	file: string;
+	reasons: string[];
+}
+
+export interface ChangedFilesResolutionResult {
+	changedFiles: string[];
+	degraded: boolean;
+}
+
+export interface BiomeCheckPlan {
+	mode: "full" | "scoped" | "skip";
+	targets: string[];
+	reason: string;
+}
+
+export const DEFAULT_MAX_SCOPED_BIOME_FILES = 150;
+
 export interface AffectedChecksPlan {
 	changedFiles: string[];
 	runWebTypecheck: boolean;
@@ -63,6 +86,9 @@ export interface AffectedChecksPlan {
 	totalAffectedPrecommitCount: number;
 	maxPrecommitFiles: number;
 	selectedIntegrationTestFiles: string[];
+	selectedParallelIntegrationTestFiles: string[];
+	selectedRunnableSerialIntegrationTestFiles: string[];
+	skippedEnvGatedSerialIntegrationTestFiles: SkippedIntegrationTestFileEntry[];
 	truncatedIntegrationOverflowFiles: string[];
 	highBlastRadiusMatches: string[];
 	platformSpecificMatches: string[];
@@ -112,7 +138,8 @@ const NON_SRC_EXPLICIT_PRECOMMIT_TEST_RULES: ReadonlyArray<{
 ];
 
 function normalizeRepoRelativePath(rawPath: string): string {
-	return rawPath.replaceAll("\\", "/").replace(/^\.\//u, "");
+	const normalizedSeparators = process.platform === "win32" ? rawPath.replaceAll("\\", "/") : rawPath;
+	return normalizedSeparators.replace(/^\.\//u, "");
 }
 
 function createCleanGitEnvironment(): NodeJS.ProcessEnv {
@@ -609,6 +636,820 @@ function collectDirectRelativeRootImportsFromWebUiSrc(repositoryRootPath: string
 	return [...discovered].sort();
 }
 
+function extractRelativePathFromVitestAliasExpression(expression: ts.Expression): string | null {
+	let current: ts.Expression = expression;
+	while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isSatisfiesExpression(current)) {
+		current = current.expression;
+	}
+	if (ts.isStringLiteral(current) || ts.isNoSubstitutionTemplateLiteral(current)) {
+		return current.text.startsWith("../") ? current.text : null;
+	}
+	if (ts.isCallExpression(current) && current.arguments.length >= 2) {
+		const callee = current.expression;
+		const calleeName = ts.isIdentifier(callee)
+			? callee.text
+			: ts.isPropertyAccessExpression(callee)
+				? callee.name.text
+				: null;
+		if (calleeName === "resolve" || calleeName === "join") {
+			const firstArg = current.arguments[0];
+			if (firstArg && ts.isIdentifier(firstArg) && firstArg.text === "__dirname") {
+				const literalSegments: string[] = [];
+				for (const arg of current.arguments.slice(1)) {
+					if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+						literalSegments.push(arg.text);
+					} else {
+						return null;
+					}
+				}
+				if (literalSegments.length > 0 && (literalSegments[0] === ".." || literalSegments[0]?.startsWith("../"))) {
+					return join(...literalSegments).replaceAll("\\", "/");
+				}
+			}
+		}
+	}
+	return null;
+}
+
+/**
+ * 使用 TypeScript AST 解析 `web-ui/vitest.config.ts` 中 `resolve.alias` 指向根仓 `../src/...`（含多行 `resolve(__dirname, ...)`）
+ * 的运行时共享入口，天然排除仅存在于 `web-ui/tsconfig.json` 的纯类型别名（如 `@runtime-trpc`）。
+ */
+export function extractWebUiRuntimeAliasPathsFromVitestConfig(vitestConfigText: string): string[] {
+	const sourceFile = ts.createSourceFile("web-ui/vitest.config.ts", vitestConfigText, ts.ScriptTarget.Latest, true);
+	const sharedPaths = new Set<string>();
+
+	const recordTarget = (relativeFromWebUi: string | null): void => {
+		if (!relativeFromWebUi || !relativeFromWebUi.startsWith("../")) return;
+		const resolvedRelative = normalize(join("web-ui", relativeFromWebUi)).split(sep).join("/");
+		if (
+			!resolvedRelative.startsWith("..") &&
+			(resolvedRelative.startsWith("src/") ||
+				resolvedRelative.startsWith("test/") ||
+				resolvedRelative.startsWith("scripts/"))
+		) {
+			sharedPaths.add(resolvedRelative);
+		}
+	};
+
+	const getPropertyNameText = (name: ts.PropertyName): string | null => {
+		if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+			return name.text;
+		}
+		return null;
+	};
+
+	const inspectAliasValue = (aliasExpr: ts.Expression): void => {
+		let unwrapped = aliasExpr;
+		while (
+			ts.isParenthesizedExpression(unwrapped) ||
+			ts.isAsExpression(unwrapped) ||
+			ts.isSatisfiesExpression(unwrapped)
+		) {
+			unwrapped = unwrapped.expression;
+		}
+		if (ts.isObjectLiteralExpression(unwrapped)) {
+			for (const prop of unwrapped.properties) {
+				if (ts.isPropertyAssignment(prop)) {
+					recordTarget(extractRelativePathFromVitestAliasExpression(prop.initializer));
+				}
+			}
+			return;
+		}
+		if (ts.isArrayLiteralExpression(unwrapped)) {
+			for (const element of unwrapped.elements) {
+				if (!ts.isObjectLiteralExpression(element)) continue;
+				for (const prop of element.properties) {
+					if (ts.isPropertyAssignment(prop) && getPropertyNameText(prop.name) === "replacement") {
+						recordTarget(extractRelativePathFromVitestAliasExpression(prop.initializer));
+					}
+				}
+			}
+		}
+	};
+
+	const visit = (node: ts.Node): void => {
+		if (
+			ts.isPropertyAssignment(node) &&
+			getPropertyNameText(node.name) === "resolve" &&
+			ts.isObjectLiteralExpression(node.initializer)
+		) {
+			for (const subProp of node.initializer.properties) {
+				if (ts.isPropertyAssignment(subProp) && getPropertyNameText(subProp.name) === "alias") {
+					inspectAliasValue(subProp.initializer);
+				}
+			}
+		}
+		ts.forEachChild(node, visit);
+	};
+
+	visit(sourceFile);
+	return [...sharedPaths].sort();
+}
+
+function collectDirectRelativeRootRuntimeImportsFromWebUi(repositoryRootPath: string): string[] {
+	const discovered = new Set<string>();
+
+	const scanFile = (absoluteFilePath: string): void => {
+		if (!existsSync(absoluteFilePath)) return;
+		const sourceText = readFileSync(absoluteFilePath, "utf8");
+		if (!sourceText.includes("../")) return;
+		const repoRelFile = normalizeRepoRelativePath(relative(repositoryRootPath, absoluteFilePath));
+		for (const specifier of collectRuntimeLocalImportSpecifiers(repoRelFile, sourceText)) {
+			if (!specifier.startsWith("..")) continue;
+			const resolvedTarget = resolveLocalImportTarget(repoRelFile, specifier, repositoryRootPath);
+			if (
+				resolvedTarget &&
+				(resolvedTarget.startsWith("src/") ||
+					resolvedTarget.startsWith("test/") ||
+					resolvedTarget.startsWith("scripts/"))
+			) {
+				discovered.add(resolvedTarget);
+			}
+		}
+	};
+
+	const walk = (directoryPath: string): void => {
+		if (!existsSync(directoryPath)) return;
+		for (const entry of readdirSync(directoryPath, { withFileTypes: true })) {
+			const entryPath = join(directoryPath, entry.name);
+			if (entry.isDirectory()) {
+				walk(entryPath);
+			} else if (entry.isFile() && /\.(?:[cm]?[jt]sx?)$/u.test(entry.name)) {
+				scanFile(entryPath);
+			}
+		}
+	};
+
+	walk(join(repositoryRootPath, "web-ui", "src"));
+	scanFile(join(repositoryRootPath, "web-ui", "vitest.setup.ts"));
+	return [...discovered].sort();
+}
+
+/**
+ * 构建 web-ui 仅包含**运行时依赖边**的共享根仓依赖图（起点为 `web-ui/vitest.config.ts` 的 `resolve.alias`
+ * 与 `web-ui/src/**`、`web-ui/vitest.setup.ts` 的非类型相对导入，沿 AST 运行时边展开）。
+ * 用于精确驱动 `web:test related`，彻底避免经纯类型 `@runtime-trpc` 扇出到数百个纯后端文件。
+ */
+export function resolveWebUiRuntimeOnlyDependencyGraph(
+	webUiVitestConfigText: string,
+	repositoryRootPath: string,
+): WebUiSharedRuntimeDependencyGraph {
+	const aliasEntryPaths = extractWebUiRuntimeAliasPathsFromVitestConfig(webUiVitestConfigText);
+	const relativeDirectEntryPaths = collectDirectRelativeRootRuntimeImportsFromWebUi(repositoryRootPath);
+	const directEntryPaths = [...new Set([...aliasEntryPaths, ...relativeDirectEntryPaths])].sort();
+	const dependencyToEntriesSet = new Map<string, Set<string>>();
+	const importsCache = new Map<string, string[]>();
+
+	const getRuntimeLocalImports = (repoRelativeFilePath: string): string[] => {
+		const cached = importsCache.get(repoRelativeFilePath);
+		if (cached) return cached;
+		const absolutePath = join(repositoryRootPath, repoRelativeFilePath);
+		if (!existsSync(absolutePath)) {
+			importsCache.set(repoRelativeFilePath, []);
+			return [];
+		}
+		const sourceText = readFileSync(absolutePath, "utf8");
+		const resolvedTargets: string[] = [];
+		for (const specifier of collectRuntimeLocalImportSpecifiers(repoRelativeFilePath, sourceText)) {
+			const target = resolveLocalImportTarget(repoRelativeFilePath, specifier, repositoryRootPath);
+			if (target) resolvedTargets.push(target);
+		}
+		importsCache.set(repoRelativeFilePath, resolvedTargets);
+		return resolvedTargets;
+	};
+
+	for (const entryPath of directEntryPaths) {
+		const visited = new Set<string>();
+		const stack = [entryPath];
+		while (stack.length > 0) {
+			const current = stack.pop();
+			if (!current || visited.has(current)) continue;
+			visited.add(current);
+			let owners = dependencyToEntriesSet.get(current);
+			if (!owners) {
+				owners = new Set<string>();
+				dependencyToEntriesSet.set(current, owners);
+			}
+			owners.add(entryPath);
+			for (const importedFile of getRuntimeLocalImports(current)) {
+				if (!visited.has(importedFile)) {
+					stack.push(importedFile);
+				}
+			}
+		}
+	}
+
+	const dependencyToDirectEntries: Record<string, string[]> = {};
+	for (const [depPath, entrySet] of [...dependencyToEntriesSet.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+		dependencyToDirectEntries[depPath] = [...entrySet].sort();
+	}
+	return {
+		directEntryPaths,
+		dependencyToDirectEntries,
+	};
+}
+
+type StaticPrimitiveValue = string | boolean | number | null | undefined;
+type StaticEvalResult = { known: true; value: StaticPrimitiveValue; reasons: string[] } | { known: false };
+
+function mergeUniqueReasons(left: readonly string[], right: readonly string[]): string[] {
+	return [...new Set([...left, ...right])];
+}
+
+function unwrapExpressionForStaticEval(expr: ts.Expression): ts.Expression {
+	let current = expr;
+	while (
+		ts.isParenthesizedExpression(current) ||
+		ts.isAsExpression(current) ||
+		ts.isSatisfiesExpression(current) ||
+		ts.isNonNullExpression(current)
+	) {
+		current = current.expression;
+	}
+	return current;
+}
+
+function readProcessEnvKeyAccess(expr: ts.Expression): string | null {
+	const unwrapped = unwrapExpressionForStaticEval(expr);
+	if (ts.isPropertyAccessExpression(unwrapped)) {
+		const target = unwrapExpressionForStaticEval(unwrapped.expression);
+		if (
+			ts.isPropertyAccessExpression(target) &&
+			ts.isIdentifier(target.expression) &&
+			target.expression.text === "process" &&
+			target.name.text === "env"
+		) {
+			return unwrapped.name.text;
+		}
+	}
+	if (ts.isElementAccessExpression(unwrapped)) {
+		const target = unwrapExpressionForStaticEval(unwrapped.expression);
+		if (
+			ts.isPropertyAccessExpression(target) &&
+			ts.isIdentifier(target.expression) &&
+			target.expression.text === "process" &&
+			target.name.text === "env" &&
+			(ts.isStringLiteral(unwrapped.argumentExpression) ||
+				ts.isNoSubstitutionTemplateLiteral(unwrapped.argumentExpression))
+		) {
+			return unwrapped.argumentExpression.text;
+		}
+	}
+	return null;
+}
+
+// Vitest worker / canary / setupFiles 会在实际测试执行期注入或覆盖以下环境变量；
+// 计划进程（run-affected-checks）中的值不能代表 worker 运行时值，必须按 unknown(fail-closed) 处理。
+const WORKER_MUTATED_ENV_VAR_NAMES = new Set([
+	"VITEST",
+	"VITEST_WORKER_ID",
+	"VITEST_POOL_ID",
+	"VITEST_MODE",
+	"NODE_ENV",
+	"TEST",
+	"HOME",
+	"TMPDIR",
+	"XDG_CONFIG_HOME",
+	"KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE",
+	"KANBAN_DIAGNOSTIC_EVENT_JOURNAL_ROOT_DIR",
+	"KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT",
+	"KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
+	"KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT",
+	"KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR",
+	"KANBAN_UNREADABLE_PERSISTED_STATE_PRESERVATION_ROOT",
+]);
+
+function evaluateStaticSkipConditionExpression(
+	expression: ts.Expression,
+	bindings: ReadonlyMap<string, StaticEvalResult>,
+	env: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+): StaticEvalResult {
+	const expr = unwrapExpressionForStaticEval(expression);
+
+	if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+		return { known: true, value: expr.text, reasons: [] };
+	}
+	if (ts.isNumericLiteral(expr)) {
+		return { known: true, value: Number(expr.text), reasons: [] };
+	}
+	if (expr.kind === ts.SyntaxKind.TrueKeyword) {
+		return { known: true, value: true, reasons: [] };
+	}
+	if (expr.kind === ts.SyntaxKind.FalseKeyword) {
+		return { known: true, value: false, reasons: [] };
+	}
+	if (expr.kind === ts.SyntaxKind.NullKeyword) {
+		return { known: true, value: null, reasons: [] };
+	}
+	if (ts.isIdentifier(expr)) {
+		if (expr.text === "undefined") {
+			return { known: true, value: undefined, reasons: [] };
+		}
+		return bindings.get(expr.text) ?? { known: false };
+	}
+
+	// process.platform
+	if (
+		ts.isPropertyAccessExpression(expr) &&
+		ts.isIdentifier(expr.expression) &&
+		expr.expression.text === "process" &&
+		expr.name.text === "platform"
+	) {
+		return { known: true, value: platform, reasons: [`platform=${platform}`] };
+	}
+
+	// process.env.KEY / process.env["KEY"]
+	const envKey = readProcessEnvKeyAccess(expr);
+	if (envKey !== null) {
+		if (WORKER_MUTATED_ENV_VAR_NAMES.has(envKey)) {
+			return { known: false };
+		}
+		return { known: true, value: env[envKey], reasons: [envKey] };
+	}
+
+	// !expr
+	if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
+		const inner = evaluateStaticSkipConditionExpression(expr.operand, bindings, env, platform);
+		if (!inner.known) return { known: false };
+		return { known: true, value: !inner.value, reasons: inner.reasons };
+	}
+
+	// Boolean(x) / expr.trim() / expr?.trim()
+	if (ts.isCallExpression(expr)) {
+		const callee = unwrapExpressionForStaticEval(expr.expression);
+		if (ts.isIdentifier(callee) && callee.text === "Boolean" && expr.arguments.length === 1 && expr.arguments[0]) {
+			const inner = evaluateStaticSkipConditionExpression(expr.arguments[0], bindings, env, platform);
+			if (!inner.known) return { known: false };
+			return { known: true, value: Boolean(inner.value), reasons: inner.reasons };
+		}
+		if (ts.isPropertyAccessExpression(callee) && callee.name.text === "trim" && expr.arguments.length === 0) {
+			const target = evaluateStaticSkipConditionExpression(callee.expression, bindings, env, platform);
+			if (!target.known) return { known: false };
+			if (target.value === null || target.value === undefined) {
+				if (callee.questionDotToken) {
+					return { known: true, value: undefined, reasons: target.reasons };
+				}
+				return { known: false };
+			}
+			if (typeof target.value === "string") {
+				return { known: true, value: target.value.trim(), reasons: target.reasons };
+			}
+			return { known: false };
+		}
+		return { known: false };
+	}
+
+	if (ts.isBinaryExpression(expr)) {
+		const op = expr.operatorToken.kind;
+		if (op === ts.SyntaxKind.BarBarToken) {
+			const left = evaluateStaticSkipConditionExpression(expr.left, bindings, env, platform);
+			if (!left.known) return { known: false };
+			if (left.value) return left;
+			const right = evaluateStaticSkipConditionExpression(expr.right, bindings, env, platform);
+			if (!right.known) return { known: false };
+			return { known: true, value: right.value, reasons: mergeUniqueReasons(left.reasons, right.reasons) };
+		}
+		if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+			const left = evaluateStaticSkipConditionExpression(expr.left, bindings, env, platform);
+			if (!left.known) return { known: false };
+			if (!left.value) return left;
+			const right = evaluateStaticSkipConditionExpression(expr.right, bindings, env, platform);
+			if (!right.known) return { known: false };
+			return { known: true, value: right.value, reasons: mergeUniqueReasons(left.reasons, right.reasons) };
+		}
+		if (op === ts.SyntaxKind.QuestionQuestionToken) {
+			const left = evaluateStaticSkipConditionExpression(expr.left, bindings, env, platform);
+			if (!left.known) return { known: false };
+			if (left.value !== null && left.value !== undefined) return left;
+			const right = evaluateStaticSkipConditionExpression(expr.right, bindings, env, platform);
+			if (!right.known) return { known: false };
+			return { known: true, value: right.value, reasons: mergeUniqueReasons(left.reasons, right.reasons) };
+		}
+		if (
+			op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+			op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+			op === ts.SyntaxKind.EqualsEqualsToken ||
+			op === ts.SyntaxKind.ExclamationEqualsToken
+		) {
+			const left = evaluateStaticSkipConditionExpression(expr.left, bindings, env, platform);
+			const right = evaluateStaticSkipConditionExpression(expr.right, bindings, env, platform);
+			if (!left.known || !right.known) return { known: false };
+			const reasons = mergeUniqueReasons(left.reasons, right.reasons);
+			if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) {
+				return { known: true, value: left.value === right.value, reasons };
+			}
+			if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+				return { known: true, value: left.value !== right.value, reasons };
+			}
+			const leftNullish = left.value === null || left.value === undefined;
+			const rightNullish = right.value === null || right.value === undefined;
+			if (leftNullish || rightNullish) {
+				const equalNullish = leftNullish && rightNullish;
+				return {
+					known: true,
+					value: op === ts.SyntaxKind.EqualsEqualsToken ? equalNullish : !equalNullish,
+					reasons,
+				};
+			}
+			return { known: false };
+		}
+	}
+
+	return { known: false };
+}
+
+interface ParsedTestRegistrationCall {
+	rootName: "describe" | "it" | "test";
+	modifiers: Array<{ kind: "prop"; name: string } | { kind: "call"; name: string; args: readonly ts.Expression[] }>;
+	outermostArgs: readonly ts.Expression[];
+}
+
+function parseTestRegistrationCall(expression: ts.Expression): ParsedTestRegistrationCall | null {
+	const unwrapped = unwrapExpressionForStaticEval(expression);
+	if (!ts.isCallExpression(unwrapped)) return null;
+
+	const outermostArgs = unwrapped.arguments;
+	const reversedModifiers: ParsedTestRegistrationCall["modifiers"] = [];
+	let current: ts.Expression = unwrapped.expression;
+
+	while (true) {
+		current = unwrapExpressionForStaticEval(current);
+		if (ts.isIdentifier(current)) {
+			if (current.text === "describe" || current.text === "it" || current.text === "test") {
+				return {
+					rootName: current.text,
+					modifiers: reversedModifiers.reverse(),
+					outermostArgs,
+				};
+			}
+			return null;
+		}
+		if (ts.isPropertyAccessExpression(current)) {
+			reversedModifiers.push({ kind: "prop", name: current.name.text });
+			current = current.expression;
+			continue;
+		}
+		if (ts.isCallExpression(current)) {
+			const innerCallee = unwrapExpressionForStaticEval(current.expression);
+			if (ts.isPropertyAccessExpression(innerCallee)) {
+				reversedModifiers.push({ kind: "call", name: innerCallee.name.text, args: current.arguments });
+				current = innerCallee.expression;
+				continue;
+			}
+			return null;
+		}
+		return null;
+	}
+}
+
+const SAFE_VITEST_NON_TEST_CALL_NAMES = new Set(["beforeAll", "afterAll", "beforeEach", "afterEach"]);
+// 不包含 vi.hoisted：其回调在顶层求值期立即执行，可能修改 process.env 或动态注册测试，必须按 fail-closed 保留。
+const SAFE_VI_SETUP_METHODS = new Set(["mock", "doMock", "setConfig", "useFakeTimers", "useRealTimers"]);
+
+const SAFE_VARIABLE_INITIALIZER_CALL_NAMES = new Set([
+	"Boolean",
+	"String",
+	"Number",
+	"resolve",
+	"join",
+	"dirname",
+	"basename",
+	"fileURLToPath",
+	"promisify",
+	"createRequire",
+	"computeIntegrationTestTimeoutMsCoveringRuntimeColdStarts",
+	"createSpawnedChildProcessRegistrySigkilledAfterEachTest",
+]);
+
+const SAFE_PURE_MEMBER_METHOD_NAMES = new Set([
+	"trim",
+	"toLowerCase",
+	"toUpperCase",
+	"startsWith",
+	"endsWith",
+	"includes",
+]);
+
+const SAFE_PURE_ARRAY_TRANSFORM_METHOD_NAMES = new Set(["map", "flatMap", "filter"]);
+
+function isRootedInIdentifier(expr: ts.Expression, identifierName: string): boolean {
+	let current = unwrapExpressionForStaticEval(expr);
+	while (true) {
+		if (ts.isIdentifier(current)) {
+			return current.text === identifierName;
+		}
+		if (ts.isPropertyAccessExpression(current)) {
+			current = unwrapExpressionForStaticEval(current.expression);
+			continue;
+		}
+		if (ts.isCallExpression(current)) {
+			current = unwrapExpressionForStaticEval(current.expression);
+			continue;
+		}
+		return false;
+	}
+}
+
+function isSafePureVariableInitializerCall(call: ts.CallExpression): boolean {
+	if (parseTestRegistrationCall(call) !== null) {
+		return false;
+	}
+	const callee = unwrapExpressionForStaticEval(call.expression);
+	if (ts.isIdentifier(callee)) {
+		return SAFE_VARIABLE_INITIALIZER_CALL_NAMES.has(callee.text);
+	}
+	if (ts.isPropertyAccessExpression(callee)) {
+		if (isRootedInIdentifier(callee.expression, "z")) {
+			return true;
+		}
+		if (SAFE_PURE_MEMBER_METHOD_NAMES.has(callee.name.text)) {
+			return true;
+		}
+		// 对 .map / .flatMap / .filter 允许展开纯参数矩阵，但必须递归审查其回调体内不含非纯调用或 env 改写。
+		if (SAFE_PURE_ARRAY_TRANSFORM_METHOD_NAMES.has(callee.name.text)) {
+			return call.arguments.every((arg) => {
+				const unwrappedArg = unwrapExpressionForStaticEval(arg);
+				if (ts.isArrowFunction(unwrappedArg) || ts.isFunctionExpression(unwrappedArg)) {
+					return !nodeContainsUnsafeVariableInitializerExpression(unwrappedArg.body);
+				}
+				return false;
+			});
+		}
+	}
+	return false;
+}
+
+function collectDeclaredBindingNames(bindingName: ts.BindingName, out: Set<string>): void {
+	if (ts.isIdentifier(bindingName)) {
+		out.add(bindingName.text);
+		return;
+	}
+	for (const element of bindingName.elements) {
+		if (ts.isOmittedExpression(element)) continue;
+		collectDeclaredBindingNames(element.name, out);
+	}
+}
+
+function isSafeNonTestSetupCall(expression: ts.Expression): boolean {
+	const unwrapped = unwrapExpressionForStaticEval(expression);
+	if (!ts.isCallExpression(unwrapped)) return false;
+	const callee = unwrapExpressionForStaticEval(unwrapped.expression);
+	if (ts.isIdentifier(callee)) {
+		return SAFE_VITEST_NON_TEST_CALL_NAMES.has(callee.text);
+	}
+	if (
+		ts.isPropertyAccessExpression(callee) &&
+		ts.isIdentifier(callee.expression) &&
+		callee.expression.text === "vi" &&
+		SAFE_VI_SETUP_METHODS.has(callee.name.text)
+	) {
+		return true;
+	}
+	return false;
+}
+
+function nodeContainsUnsafeVariableInitializerExpression(rootNode: ts.Node): boolean {
+	let foundUnsafe = false;
+	const visit = (node: ts.Node): void => {
+		if (foundUnsafe) return;
+		if (ts.isFunctionLike(node)) return;
+		if (ts.isCallExpression(node)) {
+			if (!isSafePureVariableInitializerCall(node)) {
+				foundUnsafe = true;
+				return;
+			}
+		}
+		if (
+			ts.isBinaryExpression(node) &&
+			node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+			readProcessEnvKeyAccess(node.left) !== null
+		) {
+			foundUnsafe = true;
+			return;
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(rootNode);
+	return foundUnsafe;
+}
+
+/**
+ * 严格 fail-closed 静态分析测试文件是否在当前环境与平台下所有用例必然跳过（env-gated / 异平台串行测试）。
+ * 仅当文件内所有测试注册均可由不可变顶层/外层 `const`、`process.env`、`process.platform` 与 `skipIf`/`runIf`
+ * 静态确证跳过，且不含未知动态注册或未门控用例时返回 `alwaysSkipped: true`。
+ */
+export function analyzeAlwaysSkippedTestFile(
+	filePath: string,
+	sourceText: string,
+	options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform } = {},
+): AlwaysSkippedTestFileAnalysis {
+	const env = options.env ?? process.env;
+	const platform = options.platform ?? process.platform;
+	const sourceFile = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+	const collectedReasons = new Set<string>();
+
+	const analyzeStatements = (
+		statements: readonly ts.Statement[],
+		parentBindings: ReadonlyMap<string, StaticEvalResult>,
+	): { ok: boolean; testCount: number } => {
+		const bindings = new Map(parentBindings);
+		let testCount = 0;
+
+		for (const statement of statements) {
+			if (
+				ts.isImportDeclaration(statement) ||
+				ts.isTypeAliasDeclaration(statement) ||
+				ts.isInterfaceDeclaration(statement) ||
+				ts.isEnumDeclaration(statement) ||
+				ts.isEmptyStatement(statement)
+			) {
+				continue;
+			}
+
+			if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+				if (statement.name) {
+					bindings.delete(statement.name.text);
+				}
+				continue;
+			}
+
+			if (ts.isVariableStatement(statement)) {
+				const isConst = (statement.declarationList.flags & ts.NodeFlags.Const) !== 0;
+				for (const decl of statement.declarationList.declarations) {
+					if (decl.initializer && nodeContainsUnsafeVariableInitializerExpression(decl.initializer)) {
+						return { ok: false, testCount };
+					}
+					const declaredNames = new Set<string>();
+					collectDeclaredBindingNames(decl.name, declaredNames);
+					for (const declaredName of declaredNames) {
+						bindings.delete(declaredName);
+					}
+					if (isConst && ts.isIdentifier(decl.name) && decl.initializer) {
+						const evaluated = evaluateStaticSkipConditionExpression(decl.initializer, bindings, env, platform);
+						if (evaluated.known) {
+							bindings.set(decl.name.text, evaluated);
+						}
+					}
+				}
+				continue;
+			}
+
+			if (ts.isExpressionStatement(statement)) {
+				const parsedCall = parseTestRegistrationCall(statement.expression);
+				if (parsedCall) {
+					// 注册调用的参数（如 it.skipIf(...)(register(), () => {}) 的标题/选项实参或修饰器实参）会在 JS 求值期立即执行；
+					// 若任一非函数实参包含未知函数调用或 env 改写，必须按 fail-closed 保留该文件不可静态跳过。
+					for (const arg of parsedCall.outermostArgs) {
+						if (nodeContainsUnsafeVariableInitializerExpression(arg)) {
+							return { ok: false, testCount };
+						}
+					}
+					for (const modifier of parsedCall.modifiers) {
+						if (modifier.kind === "call") {
+							for (const arg of modifier.args) {
+								if (nodeContainsUnsafeVariableInitializerExpression(arg)) {
+									return { ok: false, testCount };
+								}
+							}
+						}
+					}
+					let staticallySkipped = false;
+					for (const modifier of parsedCall.modifiers) {
+						if (modifier.kind === "prop" && modifier.name === "skip") {
+							staticallySkipped = true;
+							collectedReasons.add("explicit .skip");
+							break;
+						}
+						if (
+							modifier.kind === "call" &&
+							modifier.name === "skipIf" &&
+							modifier.args.length === 1 &&
+							modifier.args[0]
+						) {
+							const cond = evaluateStaticSkipConditionExpression(modifier.args[0], bindings, env, platform);
+							if (cond.known && Boolean(cond.value)) {
+								staticallySkipped = true;
+								for (const reason of cond.reasons.length > 0 ? cond.reasons : ["skipIf(true)"]) {
+									collectedReasons.add(reason);
+								}
+								break;
+							}
+						}
+						if (
+							modifier.kind === "call" &&
+							modifier.name === "runIf" &&
+							modifier.args.length === 1 &&
+							modifier.args[0]
+						) {
+							const cond = evaluateStaticSkipConditionExpression(modifier.args[0], bindings, env, platform);
+							if (cond.known && !cond.value) {
+								staticallySkipped = true;
+								for (const reason of cond.reasons.length > 0 ? cond.reasons : ["runIf(false)"]) {
+									collectedReasons.add(reason);
+								}
+								break;
+							}
+						}
+					}
+
+					if (staticallySkipped) {
+						testCount += 1;
+						continue;
+					}
+
+					if (parsedCall.rootName === "describe") {
+						const callbackArg = [...parsedCall.outermostArgs]
+							.reverse()
+							.find(
+								(arg): arg is ts.ArrowFunction | ts.FunctionExpression =>
+									(ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) && ts.isBlock(arg.body),
+							);
+						if (!callbackArg || !ts.isBlock(callbackArg.body)) {
+							return { ok: false, testCount };
+						}
+						// describe.each / describe 回调参数会遮蔽外层同名绑定，进入子块前必须先移除这些参数名。
+						const callbackBindings = new Map(bindings);
+						for (const param of callbackArg.parameters) {
+							const paramNames = new Set<string>();
+							collectDeclaredBindingNames(param.name, paramNames);
+							for (const paramName of paramNames) {
+								callbackBindings.delete(paramName);
+							}
+						}
+						const nested = analyzeStatements(callbackArg.body.statements, callbackBindings);
+						if (!nested.ok || nested.testCount === 0) {
+							return { ok: false, testCount };
+						}
+						testCount += nested.testCount;
+						continue;
+					}
+
+					return { ok: false, testCount };
+				}
+
+				if (isSafeNonTestSetupCall(statement.expression)) {
+					continue;
+				}
+				return { ok: false, testCount };
+			}
+
+			return { ok: false, testCount };
+		}
+
+		return { ok: true, testCount };
+	};
+
+	const result = analyzeStatements(sourceFile.statements, new Map());
+	if (!result.ok || result.testCount === 0) {
+		return { alwaysSkipped: false, reasons: [] };
+	}
+	return {
+		alwaysSkipped: true,
+		reasons: [...collectedReasons].sort(),
+	};
+}
+
+const BIOME_GLOBAL_CONFIG_TRIGGER_PATHS = new Set(["biome.json", "biome.jsonc", "package.json"]);
+const BIOME_CANDIDATE_FILE_EXTENSION_PATTERN = /\.(?:[cm]?[jt]sx?|jsonc?|css)$/u;
+
+export function resolveBiomeCheckPlan(options: {
+	changedFiles: readonly string[];
+	changedFilesDetectionDegraded: boolean;
+	repositoryRootPath: string;
+	maxScopedFiles?: number;
+}): BiomeCheckPlan {
+	if (options.changedFilesDetectionDegraded) {
+		return { mode: "full", targets: [], reason: "git change detection degraded; falling back to full biome check" };
+	}
+	const maxScopedFiles = options.maxScopedFiles ?? DEFAULT_MAX_SCOPED_BIOME_FILES;
+	const normalized = [...new Set(options.changedFiles.map(normalizeRepoRelativePath).filter(Boolean))].sort();
+	for (const file of normalized) {
+		if (BIOME_GLOBAL_CONFIG_TRIGGER_PATHS.has(file) || file.startsWith("grit/")) {
+			return { mode: "full", targets: [], reason: `global Biome config/plugin changed (${file})` };
+		}
+	}
+	const targets = normalized.filter(
+		(file) => BIOME_CANDIDATE_FILE_EXTENSION_PATTERN.test(file) && existsSync(join(options.repositoryRootPath, file)),
+	);
+	if (targets.length === 0) {
+		return { mode: "skip", targets: [], reason: "no Biome-covered changed files" };
+	}
+	if (targets.length > maxScopedFiles) {
+		return {
+			mode: "full",
+			targets: [],
+			reason: `changed Biome files (${targets.length}) exceed scoped limit (${maxScopedFiles})`,
+		};
+	}
+	return {
+		mode: "scoped",
+		targets,
+		reason: `${targets.length} changed files`,
+	};
+}
+
 export function resolveWebUiSharedRuntimeDependencyGraph(
 	webUiTsconfigJsonText: string,
 	repositoryRootPath: string,
@@ -699,8 +1540,10 @@ export function analyzeAffectedChecksPlan(options: {
 	changedFiles: readonly string[];
 	webUiSharedRuntimePaths?: readonly string[];
 	webUiSharedRuntimeDependencyGraph?: WebUiSharedRuntimeDependencyGraph;
+	webUiRuntimeDependencyGraph?: WebUiSharedRuntimeDependencyGraph;
 	rootReverseDependenciesByTarget?: ReadonlyMap<string, readonly string[]>;
 	existingPrecommitTestFiles?: ReadonlySet<string>;
+	alwaysSkippedIntegrationFiles?: ReadonlyMap<string, readonly string[]>;
 	policy: MainlineTestTrainPolicy | null;
 	allIntegrationTestFiles: readonly string[];
 	maxIntegrationFiles?: number;
@@ -708,16 +1551,23 @@ export function analyzeAffectedChecksPlan(options: {
 }): AffectedChecksPlan {
 	const changedFiles = [...new Set(options.changedFiles.map(normalizeRepoRelativePath).filter(Boolean))].sort();
 
-	const dependencyToDirectEntries: Record<string, string[]> = {};
+	const typecheckDependencyToDirectEntries: Record<string, string[]> = {};
 	if (options.webUiSharedRuntimeDependencyGraph) {
-		Object.assign(dependencyToDirectEntries, options.webUiSharedRuntimeDependencyGraph.dependencyToDirectEntries);
+		Object.assign(
+			typecheckDependencyToDirectEntries,
+			options.webUiSharedRuntimeDependencyGraph.dependencyToDirectEntries,
+		);
 	}
 	for (const directPath of options.webUiSharedRuntimePaths ?? []) {
 		const normalized = normalizeRepoRelativePath(directPath);
-		if (!dependencyToDirectEntries[normalized]) {
-			dependencyToDirectEntries[normalized] = [normalized];
+		if (!typecheckDependencyToDirectEntries[normalized]) {
+			typecheckDependencyToDirectEntries[normalized] = [normalized];
 		}
 	}
+
+	const runtimeDependencyToDirectEntries: Record<string, string[]> = options.webUiRuntimeDependencyGraph
+		? { ...options.webUiRuntimeDependencyGraph.dependencyToDirectEntries }
+		: typecheckDependencyToDirectEntries;
 
 	const highBlastRadiusGlobs = options.policy?.highBlastRadiusPathGlobs ?? [];
 	const platformSpecificGlobs = options.policy?.platformSpecificPathGlobs ?? [];
@@ -736,13 +1586,18 @@ export function analyzeAffectedChecksPlan(options: {
 	const touchedWebUiOtherTsFiles = changedFiles.filter(
 		(file) => file.startsWith("web-ui/") && !file.startsWith("web-ui/src/") && /\.(?:[cm]?[jt]sx?)$/u.test(file),
 	);
-	const touchedSharedRuntimeFiles = changedFiles.filter((file) => Boolean(dependencyToDirectEntries[file]));
+	const touchedTypecheckSharedRuntimeFiles = changedFiles.filter((file) =>
+		Boolean(typecheckDependencyToDirectEntries[file]),
+	);
+	const touchedRuntimeSharedRuntimeFiles = changedFiles.filter((file) =>
+		Boolean(runtimeDependencyToDirectEntries[file]),
+	);
 
 	const runWebTypecheck =
 		touchedWebUiFullTrigger ||
 		touchedWebUiSourceFiles.length > 0 ||
 		touchedWebUiOtherTsFiles.length > 0 ||
-		touchedSharedRuntimeFiles.length > 0;
+		touchedTypecheckSharedRuntimeFiles.length > 0;
 
 	let webTestMode: "skip" | "related" | "full" = "skip";
 	let webSkipReason: string | null = null;
@@ -750,17 +1605,19 @@ export function analyzeAffectedChecksPlan(options: {
 
 	if (touchedWebUiFullTrigger) {
 		webTestMode = "full";
-	} else if (touchedWebUiSourceFiles.length > 0 || touchedSharedRuntimeFiles.length > 0) {
+	} else if (touchedWebUiSourceFiles.length > 0 || touchedRuntimeSharedRuntimeFiles.length > 0) {
 		webTestMode = "related";
 		for (const file of touchedWebUiSourceFiles) {
 			webRelatedInputSet.add(file.slice("web-ui/".length));
 		}
-		for (const file of touchedSharedRuntimeFiles) {
+		for (const file of touchedRuntimeSharedRuntimeFiles) {
 			webRelatedInputSet.add(`../${file}`);
-			for (const directEntry of dependencyToDirectEntries[file] ?? []) {
+			for (const directEntry of runtimeDependencyToDirectEntries[file] ?? []) {
 				webRelatedInputSet.add(`../${directEntry}`);
 			}
 		}
+	} else if (touchedTypecheckSharedRuntimeFiles.length > 0) {
+		webSkipReason = "only type-only web-ui contract dependencies changed (covered by web:typecheck)";
 	} else {
 		webSkipReason = "no web-ui or shared runtime contract changes";
 	}
@@ -784,11 +1641,31 @@ export function analyzeAffectedChecksPlan(options: {
 		}
 	}
 
+	const deferredSkippedFiles = options.alwaysSkippedIntegrationFiles
+		? new Set(options.alwaysSkippedIntegrationFiles.keys())
+		: undefined;
 	const integrationSelection = selectAffectedIntegrationTests({
 		changedFiles,
 		allIntegrationTestFiles: options.allIntegrationTestFiles,
 		maxSelectedFiles: options.maxIntegrationFiles ?? DEFAULT_MAX_AFFECTED_INTEGRATION_FILES,
+		deferredSkippedFiles,
 	});
+
+	const selectedParallelIntegrationTestFiles: string[] = [];
+	const selectedRunnableSerialIntegrationTestFiles: string[] = [];
+	const skippedEnvGatedSerialIntegrationTestFiles: SkippedIntegrationTestFileEntry[] = [];
+	for (const file of integrationSelection.selectedFiles) {
+		if (!SERIAL_INTEGRATION_FILE_SET.has(file)) {
+			selectedParallelIntegrationTestFiles.push(file);
+			continue;
+		}
+		const skipReasons = options.alwaysSkippedIntegrationFiles?.get(file);
+		if (skipReasons !== undefined) {
+			skippedEnvGatedSerialIntegrationTestFiles.push({ file, reasons: [...skipReasons] });
+		} else {
+			selectedRunnableSerialIntegrationTestFiles.push(file);
+		}
+	}
 
 	const explicitPrecommitTestFiles = [...explicitPrecommitTestSet].sort();
 	const effectiveMaxPrecommitFiles = resolveMaxAffectedPrecommitFiles({
@@ -826,6 +1703,9 @@ export function analyzeAffectedChecksPlan(options: {
 		totalAffectedPrecommitCount: precommitSelection.totalAffectedCount,
 		maxPrecommitFiles: effectiveMaxPrecommitFiles,
 		selectedIntegrationTestFiles: integrationSelection.selectedFiles,
+		selectedParallelIntegrationTestFiles,
+		selectedRunnableSerialIntegrationTestFiles,
+		skippedEnvGatedSerialIntegrationTestFiles,
 		truncatedIntegrationOverflowFiles: integrationSelection.truncatedOverflowFiles,
 		highBlastRadiusMatches,
 		platformSpecificMatches,
@@ -885,8 +1765,32 @@ function runGitLines(
 	}
 }
 
-export function resolveChangedFilesInWorktree(repositoryRootPath: string, explicitBaseRef: string | null): string[] {
+function runGitNullSeparatedPaths(
+	repositoryRootPath: string,
+	args: readonly string[],
+): { ok: true; paths: string[] } | { ok: false } {
+	try {
+		const stdout = execFileSync("git", ["-c", "core.quotePath=false", ...args], {
+			cwd: repositoryRootPath,
+			env: createCleanGitEnvironment(),
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		return {
+			ok: true,
+			paths: stdout.split("\0").filter((entry) => entry.length > 0),
+		};
+	} catch {
+		return { ok: false };
+	}
+}
+
+export function resolveChangedFilesInWorktreeWithStatus(
+	repositoryRootPath: string,
+	explicitBaseRef: string | null,
+): ChangedFilesResolutionResult {
 	let mergeBaseCommit: string | null = null;
+	let degraded = false;
 	if (explicitBaseRef) {
 		const lines = runGitLines(repositoryRootPath, ["merge-base", explicitBaseRef, "HEAD"], { required: true });
 		mergeBaseCommit = lines[0] ?? null;
@@ -901,25 +1805,40 @@ export function resolveChangedFilesInWorktree(repositoryRootPath: string, explic
 				break;
 			}
 		}
+		if (!mergeBaseCommit) {
+			degraded = true;
+		}
 	}
 
 	const changedSet = new Set<string>();
+	const gitCommands: string[][] = [];
 	if (mergeBaseCommit) {
-		for (const file of runGitLines(repositoryRootPath, ["diff", "--name-only", mergeBaseCommit, "HEAD"])) {
+		gitCommands.push(["diff", "--name-only", "-z", mergeBaseCommit, "HEAD"]);
+	}
+	gitCommands.push(
+		["diff", "--name-only", "-z"],
+		["diff", "--cached", "--name-only", "-z"],
+		["ls-files", "--others", "--exclude-standard", "-z"],
+	);
+	for (const commandArgs of gitCommands) {
+		const result = runGitNullSeparatedPaths(repositoryRootPath, commandArgs);
+		if (!result.ok) {
+			degraded = true;
+			continue;
+		}
+		for (const file of result.paths) {
 			changedSet.add(normalizeRepoRelativePath(file));
 		}
 	}
-	for (const file of runGitLines(repositoryRootPath, ["diff", "--name-only"])) {
-		changedSet.add(normalizeRepoRelativePath(file));
-	}
-	for (const file of runGitLines(repositoryRootPath, ["diff", "--cached", "--name-only"])) {
-		changedSet.add(normalizeRepoRelativePath(file));
-	}
-	for (const file of runGitLines(repositoryRootPath, ["ls-files", "--others", "--exclude-standard"])) {
-		changedSet.add(normalizeRepoRelativePath(file));
-	}
 	// 保留已删除路径，确保高扇出提示、前端 typecheck 与领域集成测试不会因文件被删而静默漏检。
-	return [...changedSet].sort();
+	return {
+		changedFiles: [...changedSet].sort(),
+		degraded,
+	};
+}
+
+export function resolveChangedFilesInWorktree(repositoryRootPath: string, explicitBaseRef: string | null): string[] {
+	return resolveChangedFilesInWorktreeWithStatus(repositoryRootPath, explicitBaseRef).changedFiles;
 }
 
 interface StepResult {
@@ -1039,9 +1958,14 @@ async function main(): Promise<void> {
 	const webUiSharedRuntimeDependencyGraph = existsSync(webUiTsconfigPath)
 		? resolveWebUiSharedRuntimeDependencyGraph(readFileSync(webUiTsconfigPath, "utf8"), repositoryRootPath)
 		: undefined;
+	const webUiVitestConfigPath = join(repositoryRootPath, "web-ui", "vitest.config.ts");
+	const webUiRuntimeDependencyGraph = existsSync(webUiVitestConfigPath)
+		? resolveWebUiRuntimeOnlyDependencyGraph(readFileSync(webUiVitestConfigPath, "utf8"), repositoryRootPath)
+		: undefined;
 	const policy = readMainlineTestTrainPolicy(repositoryRootPath);
 	const allIntegrationTestFiles = collectIntegrationTestFiles(repositoryRootPath);
-	const changedFiles = resolveChangedFilesInWorktree(repositoryRootPath, cli.baseRef);
+	const changedFilesResolution = resolveChangedFilesInWorktreeWithStatus(repositoryRootPath, cli.baseRef);
+	const changedFiles = changedFilesResolution.changedFiles;
 	const effectiveMaxPrecommitFiles = resolveMaxAffectedPrecommitFiles({
 		cliMaxPrecommitFiles: cli.maxPrecommitFiles,
 		policy,
@@ -1057,11 +1981,34 @@ async function main(): Promise<void> {
 		);
 	const rootReverseImportIndex = needsRootReverseGraph ? buildRootReverseImportIndex(repositoryRootPath) : undefined;
 
+	// 仅对本次改动可能命中的串行集成测试做 fail-closed 静态跳过分析，在计划阶段即可排在可执行测试之后且对 --json-plan 可见。
+	const candidateIntegrationSelection = selectAffectedIntegrationTests({
+		changedFiles,
+		allIntegrationTestFiles,
+		maxSelectedFiles: allIntegrationTestFiles.length,
+	});
+	const alwaysSkippedIntegrationFiles = new Map<string, string[]>();
+	for (const candidateFile of candidateIntegrationSelection.selectedFiles) {
+		if (!SERIAL_INTEGRATION_FILE_SET.has(candidateFile)) continue;
+		const absolutePath = join(repositoryRootPath, candidateFile);
+		if (!existsSync(absolutePath)) continue;
+		try {
+			const analysis = analyzeAlwaysSkippedTestFile(candidateFile, readFileSync(absolutePath, "utf8"));
+			if (analysis.alwaysSkipped) {
+				alwaysSkippedIntegrationFiles.set(candidateFile, analysis.reasons);
+			}
+		} catch {
+			// 解析失败按 fail-closed 保守视为可执行。
+		}
+	}
+
 	const plan = analyzeAffectedChecksPlan({
 		changedFiles,
 		webUiSharedRuntimeDependencyGraph,
+		webUiRuntimeDependencyGraph,
 		rootReverseDependenciesByTarget: rootReverseImportIndex?.reverseDependenciesByTarget,
 		existingPrecommitTestFiles: rootReverseImportIndex?.existingPrecommitTestFiles,
+		alwaysSkippedIntegrationFiles,
 		policy,
 		allIntegrationTestFiles,
 		maxPrecommitFiles: effectiveMaxPrecommitFiles,
@@ -1097,14 +2044,37 @@ async function main(): Promise<void> {
 	let allPassed = true;
 
 	if (cli.mode === "check") {
-		allPassed =
-			(await runStep(stepResults, "biome check", async () => ({
-				exitCode: await runSubprocess({
-					command: process.execPath,
-					args: ["--import", "tsx", "test/output-mode/run-check-biome.ts"],
-					cwd: repositoryRootPath,
-				}),
-			}))) && allPassed;
+		const biomePlan = resolveBiomeCheckPlan({
+			changedFiles: plan.changedFiles,
+			changedFilesDetectionDegraded: changedFilesResolution.degraded,
+			repositoryRootPath,
+		});
+		if (biomePlan.mode === "skip") {
+			stepResults.push({
+				name: "biome check",
+				status: "skipped",
+				durationMs: 0,
+				detail: biomePlan.reason,
+			});
+		} else {
+			const biomeArgs =
+				biomePlan.mode === "scoped"
+					? ["--import", "tsx", "test/output-mode/run-check-biome.ts", "--", ...biomePlan.targets]
+					: ["--import", "tsx", "test/output-mode/run-check-biome.ts"];
+			const biomeLabel =
+				biomePlan.mode === "scoped"
+					? `biome check (scoped: ${biomePlan.targets.length} files)`
+					: "biome check (full)";
+			allPassed =
+				(await runStep(stepResults, biomeLabel, async () => ({
+					exitCode: await runSubprocess({
+						command: process.execPath,
+						args: biomeArgs,
+						cwd: repositoryRootPath,
+					}),
+					detail: biomePlan.mode === "full" ? biomePlan.reason : undefined,
+				}))) && allPassed;
+		}
 
 		if (allPassed) {
 			allPassed =
@@ -1239,53 +2209,97 @@ async function main(): Promise<void> {
 		}
 	}
 
-	const existingSelectedIntegrationTests = plan.selectedIntegrationTestFiles.filter((file) =>
+	const existingParallelIntegrationTests = plan.selectedParallelIntegrationTestFiles.filter((file) =>
 		existsSync(join(repositoryRootPath, file)),
 	);
+	const existingRunnableSerialIntegrationTests = plan.selectedRunnableSerialIntegrationTestFiles.filter((file) =>
+		existsSync(join(repositoryRootPath, file)),
+	);
+	const skippedSerialEntries = plan.skippedEnvGatedSerialIntegrationTestFiles;
 	if (allPassed) {
-		if (existingSelectedIntegrationTests.length > 0) {
-			const hasSerialFile = existingSelectedIntegrationTests.some((file) => SERIAL_INTEGRATION_FILE_SET.has(file));
-			const integrationPool = hasSerialFile
-				? "heavy-test"
-				: existingSelectedIntegrationTests.length <= 12
-					? "light-test"
-					: "medium-test";
-			const childEnv: NodeJS.ProcessEnv = { ...process.env };
-			childEnv[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR] = integrationPool;
-			allPassed =
-				(await runStep(
-					stepResults,
-					`runtime-integration (affected: ${existingSelectedIntegrationTests.length} files)`,
-					async () => ({
-						exitCode: await runSubprocess({
-							command: process.execPath,
-							args: [
-								"--import",
-								"tsx",
-								canaryScript,
-								"--",
-								"vitest",
-								"run",
-								"--project",
-								"runtime-integration",
-								...existingSelectedIntegrationTests,
-							],
-							cwd: repositoryRootPath,
-							env: childEnv,
-						}),
-						detail:
-							plan.truncatedIntegrationOverflowFiles.length > 0
-								? `${plan.truncatedIntegrationOverflowFiles.length} files deferred to full suite`
-								: undefined,
-					}),
-				)) && allPassed;
-		} else {
+		if (
+			existingParallelIntegrationTests.length === 0 &&
+			existingRunnableSerialIntegrationTests.length === 0 &&
+			skippedSerialEntries.length === 0
+		) {
 			stepResults.push({
 				name: "runtime-integration (affected)",
 				status: "skipped",
 				durationMs: 0,
 				detail: "no matching integration tests",
 			});
+		} else {
+			if (existingParallelIntegrationTests.length > 0) {
+				const parallelPool = existingParallelIntegrationTests.length <= 12 ? "light-test" : "medium-test";
+				const parallelEnv: NodeJS.ProcessEnv = { ...process.env };
+				parallelEnv[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR] = parallelPool;
+				allPassed =
+					(await runStep(
+						stepResults,
+						`runtime-integration-parallel (affected: ${existingParallelIntegrationTests.length} files)`,
+						async () => ({
+							exitCode: await runSubprocess({
+								command: process.execPath,
+								args: [
+									"--import",
+									"tsx",
+									canaryScript,
+									"--",
+									"vitest",
+									"run",
+									"--project",
+									"runtime-integration-parallel",
+									...existingParallelIntegrationTests,
+								],
+								cwd: repositoryRootPath,
+								env: parallelEnv,
+							}),
+							detail:
+								plan.truncatedIntegrationOverflowFiles.length > 0
+									? `${plan.truncatedIntegrationOverflowFiles.length} files deferred to full suite`
+									: undefined,
+						}),
+					)) && allPassed;
+			}
+			if (skippedSerialEntries.length > 0) {
+				const preview = skippedSerialEntries
+					.slice(0, 3)
+					.map((entry) => `${basename(entry.file)} [${entry.reasons.join(", ")}]`)
+					.join("; ");
+				stepResults.push({
+					name: `runtime-integration-serial (env-gated: ${skippedSerialEntries.length} files)`,
+					status: "skipped",
+					durationMs: 0,
+					detail: `${preview}${skippedSerialEntries.length > 3 ? " ..." : ""}`,
+				});
+			}
+			if (allPassed && existingRunnableSerialIntegrationTests.length > 0) {
+				const serialEnv: NodeJS.ProcessEnv = { ...process.env };
+				serialEnv[HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR] = "heavy-test";
+				allPassed =
+					(await runStep(
+						stepResults,
+						`runtime-integration-serial (affected: ${existingRunnableSerialIntegrationTests.length} files)`,
+						async () => ({
+							exitCode: await runSubprocess({
+								command: process.execPath,
+								args: [
+									"--import",
+									"tsx",
+									canaryScript,
+									"--",
+									"vitest",
+									"run",
+									"--project",
+									"runtime-integration-serial",
+									...existingRunnableSerialIntegrationTests,
+								],
+								cwd: repositoryRootPath,
+								env: serialEnv,
+							}),
+						}),
+					)) && allPassed;
+			}
 		}
 	}
 
