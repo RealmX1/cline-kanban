@@ -56,7 +56,7 @@
 
 ### 2.6 策略契约与 `base-branch-sync` 5 维适用情形决策点
 
-- 本仓在 `test/mainline-test-train-policy.json` 声明机器可读策略（Phase 1 阶段 `"enabled": false`，待 Phase 2 列车上线后切换为 `"enabled": true`）；
+- 本仓在 `test/mainline-test-train-policy.json` 声明机器可读策略（已随 Phase 2/2.1 正式启用 `"enabled": true`，并包含契约快门、防抖窗口与 `alertRemediationDispatch` 告警自动处置配置）；
 - 全局 `base-branch-sync` skill 在 `references/mainline-test-train-applicability-decision.md` 定义 5 维适用情形决策矩阵（基础设施与授权前提、改动影响面与隔离度、并发吞吐与成本收益、可归因性与耦合风险、分支拓扑与平台覆盖匹配度），供 Agent 在锁外构造 `--validation-plan` 时决定 `defer_heavy_to_train` 或 `inline_full_before_handback`。
 
 ## 3. Phase 2：共享验证收据池、断点增量账本、基线集中测试列车与 Monitor AI（已落地启用）
@@ -79,10 +79,13 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 入口：`npm run train:run` / `npm run train:status` / `npm run train:triage`（独立 producer，可直接运行或交由通用 `task command-execution` 托管，不在 Kanban 运行时内置调度器）；
    - 进程级单飞锁防同仓同平台并发起多趟列车；在独立只读 detached worktree（`~/.cline/kanban-test-ephemeral/mainline-test-train/<repoKey>/worktrees/<platformKey>`）合批验证 `main`，不污染主工作区及任何任务 worktree；
    - 按 `platformKey` 独立落盘水位槽位文件（`watermarks-<baseRef>/<platformKey>.json`，防跨平台 RMW 覆盖，仅全部必跑阶段通过时推进 `last_green_<platform>_sha`，失败绝不推进），同提交再次运行 0 秒返回 `already_green`；失败时在释放单飞锁前完成排抖与归因，防并发列车改写隔离 worktree；列车跑根全量走 `heavy-test(1)` 期间，并行任务卡的 `web:test` 与 `check:task` 继续在 `medium-test(1)` / `light-test(3)` 顺畅执行。
-4. **Monitor AI 2/2 排抖、多源归因与选项 A 处置（`src/mainline-test-train/mainline-failure-triage-and-attribution.ts`、`.codex/skills/cline-kanban-mainline-test-monitor/SKILL.md`）**：
+4. **Monitor AI 2/2 排抖、多源归因、选项 A 自动处置调度与冷却补派（`src/mainline-test-train/mainline-failure-triage-and-attribution.ts`、`src/mainline-test-train/mainline-train-alert-remediation-dispatcher.ts`、`.codex/skills/cline-kanban-mainline-test-monitor/SKILL.md`）**：
    - 隔离复跑失败文件 2 次：`0/2` 判定疑似抖动/跨文件污染（若位于 `runtime-integration-parallel` 给出迁入 `test/runtime-integration-serial-files.ts` 建议，禁止错怪无辜提交）、`1/2` 判定偶发抖动、`2/2` 进入隔离 worktree `git bisect` 二分定位 `firstBadCommitSha`；
    - 责任归因按「跨机 `Kanban-Origin-*` commit trailer → 本机 `task-commit-integration-provenance.json`（先精确 SHA 再 `stablePatchId`）→ `commit_only`」依次解析；
-   - **选项 A 处置路由**：浅层确定性故障（类型/格式/导入/小测试 fixture 漂移）或责任原卡已 `Done`/跨机迁出围栏/无本机活跃卡 → `auto_fix_in_isolated_worktree`；本机活跃非 `Stop` 原卡的深层业务回归 → 生成幂等 `kanban task message --deliver-when-agent-idle` 回派负载；显式 `Stop` 卡、远端跨机深层回归或跨文件污染/抖动 → `escalate_to_user`。
+   - **选项 A 处置路由与外部自动调度**：严格保持外部 local producer 边界（所有写动作仅经 Kanban CLI 调用，不侵入运行时核心、不直写 `~/.cline/kanban/` JSON；派生 CLI 子进程前自动剥离 `KANBAN_TASK_*` 与各 Harness 会话身份环境变量防污染只追加关系账本），CLI 路径按 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH` → 主仓库 `dist/cli.js`（配已验证 Node 22）→ `PATH` 中 `kanban` 依次解析，不可用时 fail-closed 记录 `failed`：
+     - `dispatch_back_to_active_task`：本机活跃非 `Stop` 原卡的深层业务回归，先经只读资格预检实时核验权威 `Stop`/跨机围栏/列状态/搁置态，再经 `kanban task message --source cli --deliver-when-agent-idle --max-wait-for-agent-idle-ms 3600000 --idempotency-key <key>` 幂等回派；严格区分已确认送达（`delivered_*`）、排队待确认（`accepted_pending_submit_confirmation`，按冷却期幂等对账直至终态收敛）与拒绝/失败（`delivery_failed` 或缺失状态 fail-closed）；
+     - `auto_fix_in_isolated_worktree`：浅层确定性故障或原卡已 `Done`/迁出/无活跃卡，先经只读 `kanban task list --include-moved-out` 按失败快照指纹去重（含已迁出对端实例的未结案卡，命中直接返回 `reused_existing` 绝不重复建卡；若上次建卡/启动半途失败滞留在 `backlog`/`in_progress` 且从未成功启动则仅补调 `task start`），未命中时按 `task create --preview` 取 `resolvedSettingsFingerprint` → `task create --expect-resolved-settings-fingerprint` 幂等创建 1 张 Monitor 修复卡，并按策略 `autoStartMonitorFixTask` 决定是否随即调用 `task start` 唤醒；
+     - `escalate_to_user`：显式 `Stop` 卡、搁置/非活跃列卡、跨机远端深层回归、跨文件污染/抖动或状态不可读时，不自动建卡或派修，落盘清晰 `escalated` 升级回执防静默丢失与风暴。
 5. **多机 / 多 Kanban 实例边界**：每台物理机各自运行本地并发闸门与本机列车；跨机合入通过 `Kanban-Origin-*` trailer 保留来源 `instanceId / workspaceId / taskId`，异构 OS 平台路径由 `platformSpecificPathGlobs` 路由到对应平台验证或 CI 兜底。
 
 ## 4. Phase 2.1：契约快门分层、确定性验证规划器与单飞防抖 Producer 闭环
@@ -102,5 +105,5 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - `sync:plan-validation`、`train:run`、`train:triage`、`train:trigger` 启动前统一校验 `engines.node >= 22` 并通过 `new Database(":memory:")` 实探 `better-sqlite3`（不硬编码 ABI 127），错配即以退出码 `2` fail-closed 并提示本机可用 Node 22 路径；`train:status` 只读不阻断并输出 `runtimeCompatibility` 与跨平台水位提示。
 4. **单飞防抖基线测试列车触发器与 `launchd` 运维（`npm run train:trigger` / `npm run train:launchd`）**：
    - `src/mainline-test-train/run-mainline-test-train-with-auto-triage.ts` 抽离共享执行入口，供 CLI 与防抖触发器共用（完整保留 `onFailureInsideLock` 2/2 排抖、provenance 与 fail-closed Stop 核验）。
-   - `src/mainline-test-train/mainline-test-train-debounced-trigger.ts` 复用 `acquireSqliteKernelLock`（`.lock.sqlite` OS 内核锁 + 只读 `.owner.json` 侧车）、入口 `<50ms` 含 `environmentKeySha256` 的 `already_green` 短路、90s 静默 / 300s 封顶防抖、`already_running` 有界退避跟进、`requestGeneration` + 释锁后双重复检防关闭窗口 TOCTOU、以及按 `<baseRefHash>-<platformKey>` 隔离的 `latest-alert` 持久化。
+   - `src/mainline-test-train/mainline-test-train-debounced-trigger.ts` 复用 `acquireSqliteKernelLock`（`.lock.sqlite` OS 内核锁 + 只读 `.owner.json` 侧车）、入口 `<50ms` 含 `environmentKeySha256` 的 `already_green` 短路、90s 静默 / 300s 封顶防抖、`already_running` 有界退避跟进、`requestGeneration` + 释锁后双重复检防关闭窗口 TOCTOU、以及按 `<baseRefHash>-<platformKey>` 隔离的 `latest-alert` 持久化（含向下兼容的可选 `remediationDispatch` 派单回执）。列车失败写入 `open` 告警并在释锁后以独立 `alert-dispatch` 单飞锁执行一次选项 A 幂等自动处置并将回执原子写回 `latest-alert`（失败不影响列车状态落盘）；后续 `launchd` 巡检命中 `already_failed_recorded` 时，对已终态（`dispatched`/`reused_existing`/`escalated`/`skipped_disabled`）告警零锁 `<50ms` 短路，仅对上次 `failed`（如 Kanban 运行时临时离线）且满足 `attemptCount < maxRetryAttempts` 并超过 `retryCooldownMinutes` 冷却期的告警执行一次轻量补派（不重跑昂贵列车），由 `test/mainline-test-train-policy.json` 的 `alertRemediationDispatch` 统一控制；`npm run train:status` 同步输出只读 `latestAlert` 字段便于运维秒级观测。
    - `scripts/install-mainline-test-train-launchd.ts` 提供 `render | install | uninstall | status`，生成含 `--import tsx`、`WorkingDirectory`、Node 22 优先且保留 `/opt/homebrew/bin` 的 `PATH`、`WatchPaths`（含 `packed-refs`）与 `StartInterval=600` 周期对账的 LaunchAgent plist。

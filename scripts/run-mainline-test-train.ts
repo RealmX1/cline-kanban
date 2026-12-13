@@ -5,6 +5,11 @@ import {
 	readPersistedProvenanceSnapshotStrict,
 	triageAndAttributeMainlineFailure,
 } from "../src/mainline-test-train/mainline-failure-triage-and-attribution";
+import {
+	type MainlineTrainAlertRecord,
+	readMainlineTrainAlertRecord,
+	resolveDebouncedTriggerPaths,
+} from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
 import { prepareIsolatedTrainWorktree } from "../src/mainline-test-train/mainline-test-train-runner";
 import {
 	acquireMainlineTestTrainLock,
@@ -14,6 +19,7 @@ import {
 	resolveMainlineTestTrainRepoStateDirectory,
 	writeMainlineTrainRunRecord,
 } from "../src/mainline-test-train/mainline-test-train-watermark-store";
+import type { MainlineTrainAlertRemediationDispatch } from "../src/mainline-test-train/mainline-train-alert-remediation-dispatcher";
 import {
 	formatNativeRuntimeAbiFailureMessage,
 	probeNativeRuntimeAbiCompatibility,
@@ -82,6 +88,42 @@ function parseArgs(argv: readonly string[]): TrainCliArgs {
 	return parsed;
 }
 
+export interface TrainStatusLatestAlertSummary {
+	alertFilePath: string;
+	status: MainlineTrainAlertRecord["status"];
+	runId: string;
+	targetCommitSha: string;
+	failingTestFilesCount: number;
+	failingTestFiles: string[];
+	triageReportPath: string | null;
+	remediationAction: string | null;
+	remediationReason: string | null;
+	remediationDispatch: MainlineTrainAlertRemediationDispatch | null;
+	updatedAtIso: string;
+	resolvedByRunId: string | null;
+}
+
+export function buildTrainStatusLatestAlertSummary(
+	alert: MainlineTrainAlertRecord | null,
+	alertFilePath: string,
+): TrainStatusLatestAlertSummary | null {
+	if (!alert) return null;
+	return {
+		alertFilePath,
+		status: alert.status,
+		runId: alert.runId,
+		targetCommitSha: alert.targetCommitSha,
+		failingTestFilesCount: alert.failingTestFiles.length,
+		failingTestFiles: [...alert.failingTestFiles],
+		triageReportPath: alert.triageReportPath,
+		remediationAction: alert.remediationAction,
+		remediationReason: alert.remediationReason,
+		remediationDispatch: alert.remediationDispatch ?? null,
+		updatedAtIso: alert.updatedAtIso,
+		resolvedByRunId: alert.resolvedByRunId,
+	};
+}
+
 async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
 	if (args.subcommand !== "status" && isRvfReviewerSession(process.env)) {
@@ -110,6 +152,13 @@ async function main(): Promise<void> {
 		const latestRun = latestRunId
 			? await readMainlineTrainRunRecord({ gitCommonDirectory, runId: latestRunId })
 			: null;
+		const triggerPaths = resolveDebouncedTriggerPaths({
+			gitCommonDirectory,
+			baseRef: args.baseRef,
+			platformKey: runtimeEnv.platformKey,
+		});
+		const latestAlertRecord = await readMainlineTrainAlertRecord(triggerPaths.alertFilePath);
+		const latestAlert = buildTrainStatusLatestAlertSummary(latestAlertRecord, triggerPaths.alertFilePath);
 		const otherPlatformKeys = Object.keys(watermarks?.watermarksByPlatform ?? {}).filter(
 			(key) => key !== runtimeEnv.platformKey,
 		);
@@ -127,6 +176,7 @@ async function main(): Promise<void> {
 							}
 						: {}),
 					latestRun,
+					latestAlert,
 				},
 				null,
 				2,
