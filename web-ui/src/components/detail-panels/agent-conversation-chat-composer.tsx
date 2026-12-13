@@ -14,6 +14,7 @@ import {
 	useState,
 } from "react";
 
+import { AntigravityInlineSlashSkillHintBanner } from "@/components/antigravity-inline-slash-skill-hint-banner";
 import {
 	type ActiveAgentConversationComposerToken,
 	type AgentConversationComposerCompletionSuggestion,
@@ -36,7 +37,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useAgentPromptPseudoHtmlBlockInsertion } from "@/hooks/use-agent-prompt-pseudo-html-block-insertion";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
-import type { RuntimeTaskSessionMode } from "@/runtime/types";
+import type { RuntimeAgentId, RuntimeTaskSessionMode } from "@/runtime/types";
 import type { TaskImage } from "@/types";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import {
@@ -70,6 +71,7 @@ export function AgentConversationChatComposer({
 	warningMessage = null,
 	attachmentWarningMessage = null,
 	workspaceId = null,
+	targetAgentId = null,
 }: {
 	taskId: string;
 	// 递增即表示「请把键盘焦点接过去」。key 不变就不重跑，所以不会重复抢焦；
@@ -92,6 +94,7 @@ export function AgentConversationChatComposer({
 	warningMessage?: string | null;
 	attachmentWarningMessage?: string | null;
 	workspaceId?: string | null;
+	targetAgentId?: RuntimeAgentId | null;
 }): ReactElement {
 	const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 	const latestImagesRef = useRef(images);
@@ -582,6 +585,13 @@ export function AgentConversationChatComposer({
 					/>
 				</div>
 			</div>
+			<AntigravityInlineSlashSkillHintBanner
+				targetAgentId={targetAgentId}
+				text={draft}
+				onApplyText={onDraftChange}
+				disabled={!canSend}
+				className="mt-2"
+			/>
 			{warningMessage ? (
 				<div className="mt-2 flex items-start gap-1.5 text-xs text-status-orange" title={warningMessage}>
 					<AlertTriangle size={14} className="mt-0.5 shrink-0" />
