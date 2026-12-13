@@ -26,7 +26,7 @@ Agent 可直接复用 JSON 字段选择及当前任务完整快照配方，并�
 
 改动面为 `synthetic_recipe_validation/compare_fixed_recipe_results_and_preparation_costs.py`、其既有 Python 合成测试及 TS guarded 接线、配方/工具/路线文档。调用者是原分析入口，公开输出继续只包含合成配方和白名单统计；不增加生产私有材料导出。
 
-验证使用 `npm run test:guarded -- --project precommit-safe test/runtime/diagnostics/agent-command-and-inline-script-usage-analysis.test.ts`，以及根 typecheck 和改动 TS 的 Biome。无运行时或 Web 代码变化，不构建共享 dist。新增 HTML 内容时自动核对实际浏览器，无需人工测试。
+验证使用 `npm run test:guarded -- --project runtime-integration-parallel test/runtime/diagnostics/agent-command-usage-analysis-*.integration.test.ts`，以及根 typecheck 和改动 TS 的 Biome。无运行时或 Web 代码变化，不构建共享 dist。新增 HTML 内容时自动核对实际浏览器，无需人工测试。
 
 ## 退出与未知
 

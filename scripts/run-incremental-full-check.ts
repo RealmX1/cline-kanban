@@ -23,9 +23,12 @@ import {
 } from "../src/validation-cache/incremental-full-suite-ledger";
 import {
 	computeValidationRuntimeEnvironment,
-	lookupLatestPassedSharedValidationReceipt,
+	evaluateSharedValidationReceiptSafetyGate,
+	lookupLatestPassedSharedValidationReceiptAcrossScopes,
 	recordSharedValidationReceipt,
+	resolveDependencyScopeForSuite,
 	resolveGitCommonDirectory,
+	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 } from "../src/validation-cache/shared-validation-receipt-store";
 import { selectAffectedIntegrationTests } from "../test/affected-integration-test-mapping";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../test/runtime-integration-serial-files";
@@ -136,6 +139,7 @@ async function runCommandStreaming(
 			cwd,
 			env: {
 				...process.env,
+				[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
 				...envOverrides,
 			},
 			stdio: ["inherit", "pipe", "pipe"],
@@ -248,7 +252,8 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 		}
 
 		const gitCommonDirectory = resolveGitCommonDirectory(repoRoot);
-		const runtimeEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: "root" });
+		const rootDependencyScope = resolveDependencyScopeForSuite("root-tests");
+		const runtimeEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: rootDependencyScope });
 		const currentSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
 		const previousLedger = await readIncrementalFullSuiteLedger(ledgerPath);
 		const allTestFilesByProject = collectAllRootTestFilesByProject(repoRoot);
@@ -399,7 +404,7 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 		): Promise<void> => {
 			const afterBatchSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
 			const afterBatchEnvKeySha256 = computeValidationRuntimeEnvironment(repoRoot, {
-				dependencyScope: "root",
+				dependencyScope: rootDependencyScope,
 			}).environmentKeySha256;
 			// 严格以本轮起始基准 currentSnapshot 与 runtimeEnv 为准（同时比对批前与批后），杜绝批间源码或依赖环境漂移写入旧基准账本
 			const snapshotDriftedFromRoundBaseline =
@@ -464,7 +469,7 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 			if (priorityFiles.length === 0) continue;
 			const beforeBatchSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
 			const beforeBatchEnvKey = computeValidationRuntimeEnvironment(repoRoot, {
-				dependencyScope: "root",
+				dependencyScope: rootDependencyScope,
 			}).environmentKeySha256;
 			const batchResult = await runVitestBatchWithJsonCapture({
 				label: `${project}（优先复测上轮失败 ${priorityFiles.length} 文件）`,
@@ -490,13 +495,13 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 		if (!opts.skipWeb) {
 			let reusedWebReceiptPath: string | null = null;
 			if (currentSnapshot.isClean) {
-				const match = await lookupLatestPassedSharedValidationReceipt({
+				const match = await lookupLatestPassedSharedValidationReceiptAcrossScopes({
 					repositoryPath: repoRoot,
 					commitRef: currentSnapshot.commitSha,
-					subtreeScope: "web-ui-subtree",
+					subtreeScopes: ["web-ui-subtree", "full-tree"],
 					suiteScope: "web:test",
 				});
-				reusedWebReceiptPath = match?.receiptPath ?? null;
+				reusedWebReceiptPath = match?.match.receiptPath ?? null;
 			}
 			if (reusedWebReceiptPath) {
 				process.stdout.write(
@@ -558,7 +563,7 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 			const isFullProject = remainingFiles.length === allTestFilesByProject[project].length;
 			const beforeBatchSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
 			const beforeBatchEnvKey = computeValidationRuntimeEnvironment(repoRoot, {
-				dependencyScope: "root",
+				dependencyScope: rootDependencyScope,
 			}).environmentKeySha256;
 			const batchResult = await runVitestBatchWithJsonCapture({
 				label: `${project}（${isFullProject ? "全量" : "增量"} ${remainingFiles.length} 文件）`,
@@ -585,8 +590,13 @@ export async function runIncrementalFullCheckCli(argv: readonly string[] = proce
 
 		// 仅在前后树与依赖环境均稳定、干净、非空测试集且直通全量（0 结转）时签发标准整树共享收据
 		const afterRootSnapshot = captureIncrementalCandidateSnapshot(repoRoot);
-		const afterRootEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: "root" });
+		const afterRootEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: rootDependencyScope });
+		const rootReceiptSafety = evaluateSharedValidationReceiptSafetyGate({
+			suiteScope: "root-tests",
+			repositoryPath: repoRoot,
+		});
 		const treeAndEnvStableForRoot =
+			rootReceiptSafety.allowed &&
 			currentSnapshot.isClean &&
 			afterRootSnapshot.isClean &&
 			afterRootSnapshot.commitSha === currentSnapshot.commitSha &&

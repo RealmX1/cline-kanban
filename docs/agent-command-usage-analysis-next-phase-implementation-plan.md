@@ -105,7 +105,7 @@ npm run analyze:agent-command-and-inline-script-usage -- \
 
 ## 代码落点与纵向切片
 
-预计落点：`scripts/agent-command-and-inline-script-usage-analysis/`；`package.json` 的单一开发脚本入口；`test/runtime/diagnostics/agent-command-and-inline-script-usage-analysis.test.ts` 及合成fixture；相关文档。Python模块物理名称采用自解释的下划线命名，去掉原型之间按绝对文件路径动态定位的耦合。
+预计落点：`scripts/agent-command-and-inline-script-usage-analysis/`；`package.json` 的单一开发脚本入口；`test/runtime/diagnostics/agent-command-usage-analysis-{manifest-and-parser,goal-and-execution-review,summary-and-boundary}.integration.test.ts`（原单文件已按测试组拆分为 3 个并行集成测试）及合成fixture；相关文档。Python模块物理名称采用自解释的下划线命名，去掉原型之间按绝对文件路径动态定位的耦合。
 
 CI沿用根项目guarded测试；复用 `.github/workflows/test.yml` 现有 Python 3.11设置，确保Ubuntu与macOS都显式具备该开发测试前提。不新增npm workspace或Kanban运行时依赖。
 
@@ -130,7 +130,7 @@ CI沿用根项目guarded测试；复用 `.github/workflows/test.yml` 现有 Pyth
 实施后至少执行：
 
 ```sh
-npm run test:guarded -- --project precommit-safe test/runtime/diagnostics/agent-command-and-inline-script-usage-analysis.test.ts
+npm run test:guarded -- --project runtime-integration-parallel test/runtime/diagnostics/agent-command-usage-analysis-manifest-and-parser.integration.test.ts test/runtime/diagnostics/agent-command-usage-analysis-goal-and-execution-review.integration.test.ts test/runtime/diagnostics/agent-command-usage-analysis-summary-and-boundary.integration.test.ts
 npm run typecheck
 ```
 

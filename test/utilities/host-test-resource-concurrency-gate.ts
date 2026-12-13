@@ -7,6 +7,7 @@ import { basename, join } from "node:path";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
 
 export type HostTestResourcePool = "heavy-test" | "medium-test" | "light-test" | "typecheck";
+export type HostTestResourcePriority = "high" | "normal";
 
 export interface HostTestResourceLeaseRecord {
 	leaseToken: string;
@@ -26,6 +27,11 @@ interface HostTestResourceQueueTicket {
 	worktreePath: string;
 	commandLabel: string;
 	enqueuedAtIso: string;
+	priority?: HostTestResourcePriority;
+}
+
+interface HostTestResourcePriorityState {
+	consecutiveHighAcquisitions: number;
 }
 
 interface ProcessRuntimeObservation {
@@ -37,6 +43,8 @@ interface ProcessRuntimeObservation {
 export interface AcquireHostTestResourceSlotOptions {
 	pool: HostTestResourcePool;
 	commandLabel: string;
+	priority?: HostTestResourcePriority;
+	maxConsecutiveHighAcquisitions?: number;
 	worktreePath?: string;
 	gateRootDirectoryPath?: string;
 	slotLimit?: number;
@@ -64,6 +72,8 @@ export const HOST_TEST_RESOURCE_GATE_DIR_ENV_VAR = "KANBAN_TEST_RESOURCE_GATE_DI
 export const HOST_TEST_HEAVY_SLOT_EXCLUSIVE_ENV_VAR = "KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE";
 export const HOST_TEST_LOW_PRIORITY_ENV_VAR = "KANBAN_TEST_LOW_PRIORITY";
 export const HOST_TEST_RESOURCE_POOL_OVERRIDE_ENV_VAR = "KANBAN_TEST_RESOURCE_POOL";
+export const HOST_TEST_RESOURCE_PRIORITY_ENV_VAR = "KANBAN_TEST_RESOURCE_PRIORITY";
+export const HOST_TEST_PRIORITY_MAX_CONSECUTIVE_HIGH_ACQUISITIONS = 3;
 export const HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR = "KANBAN_RVF_REVIEWER_SESSION";
 export const HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR = "KANBAN_ALLOW_FULL_TEST_SUITE";
 export const HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR = "KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID";
@@ -91,6 +101,11 @@ const POOL_LIMIT_ENV_VARS: Record<HostTestResourcePool, string> = {
 };
 
 const DEFAULT_POLL_INTERVAL_MS = 500;
+const ADAPTIVE_POLL_BACKOFF_TIER1_AFTER_MS = 5_000;
+const ADAPTIVE_POLL_BACKOFF_TIER1_MS = 1_000;
+const ADAPTIVE_POLL_BACKOFF_TIER2_AFTER_MS = 30_000;
+const ADAPTIVE_POLL_BACKOFF_TIER2_MS = 2_000;
+const HIGH_PRIORITY_HEAVY_EXPLICIT_MAX_FILES = 3;
 const DEFAULT_WAIT_NOTICE_DELAY_MS = 2_000;
 const DEFAULT_WAIT_NOTICE_REPEAT_INTERVAL_MS = 30_000;
 const DEFAULT_INCOMPLETE_SLOT_RECLAIM_GRACE_MS = 5_000;
@@ -266,6 +281,41 @@ export function resolveExplicitHostTestResourcePoolOverride(
 		return raw;
 	}
 	return null;
+}
+
+export function resolveExplicitHostTestResourcePriority(
+	env: NodeJS.ProcessEnv = process.env,
+): HostTestResourcePriority | null {
+	const raw = env[HOST_TEST_RESOURCE_PRIORITY_ENV_VAR]?.trim().toLowerCase();
+	if (raw === "high" || raw === "normal") {
+		return raw;
+	}
+	return null;
+}
+
+/**
+ * 结构化判定 Vitest 调用在闸门内的排队优先级：
+ * - 显式 KANBAN_TEST_RESOURCE_PRIORITY 优先；
+ * - 否则在 heavy-test 池内，1–3 个显式测试文件（如 local-deploy 前台 2 文件协议冒烟、单文件串行复测）自动标为 high，
+ *   全量套件与大批量调用保持 normal。
+ */
+export function resolveVitestResourcePriority(
+	args: readonly string[],
+	options: { pool: HostTestResourcePool; env?: NodeJS.ProcessEnv },
+): HostTestResourcePriority {
+	const explicit = resolveExplicitHostTestResourcePriority(options.env ?? process.env);
+	if (explicit !== null) return explicit;
+	if (options.pool !== "heavy-test") return "normal";
+	const parsed = parseVitestArguments(args);
+	if (
+		parsed.subcommand !== "related" &&
+		parsed.positionalArguments.length >= 1 &&
+		parsed.positionalArguments.length <= HIGH_PRIORITY_HEAVY_EXPLICIT_MAX_FILES &&
+		parsed.positionalArguments.every((arg) => TEST_FILE_PATTERN.test(arg))
+	) {
+		return "high";
+	}
+	return "normal";
 }
 
 function matchesSerialIntegrationTestPath(candidatePath: string): boolean {
@@ -847,13 +897,18 @@ function reclaimStaleSlotInsideMutex(
 	}
 }
 
+interface EligibleQueueTicketEntry {
+	name: string;
+	priority: HostTestResourcePriority;
+}
+
 function inspectAndReconcilePoolInsideMutex(options: {
 	slotsDirectoryPath: string;
 	queueDirectoryPath: string;
 	slotLimit: number;
 	incompleteSlotReclaimGraceMs: number;
 }): {
-	eligibleTicketNames: string[];
+	eligibleTickets: EligibleQueueTicketEntry[];
 	freeSlotIndexes: number[];
 	activeHolders: HostTestResourceLeaseRecord[];
 } {
@@ -902,7 +957,7 @@ function inspectAndReconcilePoolInsideMutex(options: {
 		}
 	}
 
-	const eligibleTicketNames: string[] = [];
+	const eligibleTickets: EligibleQueueTicketEntry[] = [];
 	for (const entryName of ticketEntryNames) {
 		const ticketFilePath = join(options.queueDirectoryPath, entryName);
 		const ticket = rawTickets.get(entryName);
@@ -930,10 +985,51 @@ function inspectAndReconcilePoolInsideMutex(options: {
 		if (obs?.stopped) {
 			continue;
 		}
-		eligibleTicketNames.push(entryName);
+		eligibleTickets.push({
+			name: entryName,
+			priority: ticket.priority === "high" ? "high" : "normal",
+		});
 	}
 
-	return { eligibleTicketNames, freeSlotIndexes, activeHolders };
+	return { eligibleTickets, freeSlotIndexes, activeHolders };
+}
+
+function orderQueueTicketsWithStarvationGuard(
+	eligibleTickets: readonly EligibleQueueTicketEntry[],
+	consecutiveHighAcquisitions: number,
+	maxConsecutiveHighAcquisitions: number,
+): string[] {
+	const hasLiveNormal = eligibleTickets.some((ticket) => ticket.priority === "normal");
+	const hasLiveHigh = eligibleTickets.some((ticket) => ticket.priority === "high");
+	if (hasLiveHigh && hasLiveNormal && consecutiveHighAcquisitions < maxConsecutiveHighAcquisitions) {
+		const highNames = eligibleTickets.filter((ticket) => ticket.priority === "high").map((ticket) => ticket.name);
+		const normalNames = eligibleTickets.filter((ticket) => ticket.priority === "normal").map((ticket) => ticket.name);
+		return [...highNames, ...normalNames];
+	}
+	return eligibleTickets.map((ticket) => ticket.name);
+}
+
+function computeNextPollIntervalMs(options: {
+	explicitPollIntervalMs: number | undefined;
+	priority: HostTestResourcePriority;
+	queueIndex: number;
+	waitedMs: number;
+}): number {
+	if (options.explicitPollIntervalMs !== undefined) {
+		return options.explicitPollIntervalMs;
+	}
+	// high 队首保持 500ms，防止旧版 500ms 轮询 worktree 抢占刚释放的槽位；
+	// normal 或非队首等待者随等待时长阶梯退避，显著降低 .gate-mutex 与 ps 争用。
+	if (options.priority === "high" && options.queueIndex <= 0) {
+		return DEFAULT_POLL_INTERVAL_MS;
+	}
+	if (options.waitedMs >= ADAPTIVE_POLL_BACKOFF_TIER2_AFTER_MS) {
+		return ADAPTIVE_POLL_BACKOFF_TIER2_MS;
+	}
+	if (options.waitedMs >= ADAPTIVE_POLL_BACKOFF_TIER1_AFTER_MS) {
+		return ADAPTIVE_POLL_BACKOFF_TIER1_MS;
+	}
+	return DEFAULT_POLL_INTERVAL_MS;
 }
 
 function formatHoldersSummary(holders: readonly HostTestResourceLeaseRecord[]): string {
@@ -994,11 +1090,17 @@ export async function acquireHostTestResourceSlot(
 	}
 
 	const slotLimit = options.slotLimit ?? resolveHostTestResourcePoolLimit(options.pool, env);
-	const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+	const explicitPollIntervalMs = options.pollIntervalMs;
 	const waitNoticeDelayMs = options.waitNoticeDelayMs ?? DEFAULT_WAIT_NOTICE_DELAY_MS;
 	const waitNoticeRepeatIntervalMs = options.waitNoticeRepeatIntervalMs ?? DEFAULT_WAIT_NOTICE_REPEAT_INTERVAL_MS;
 	const incompleteSlotReclaimGraceMs =
 		options.incompleteSlotReclaimGraceMs ?? DEFAULT_INCOMPLETE_SLOT_RECLAIM_GRACE_MS;
+	const myPriority: HostTestResourcePriority =
+		options.priority ?? resolveExplicitHostTestResourcePriority(env) ?? "normal";
+	const maxConsecutiveHighAcquisitions = Math.max(
+		1,
+		options.maxConsecutiveHighAcquisitions ?? HOST_TEST_PRIORITY_MAX_CONSECUTIVE_HIGH_ACQUISITIONS,
+	);
 	const stderrWrite = options.stderrWrite ?? ((text: string) => process.stderr.write(text));
 	const worktreePath = options.worktreePath ?? process.cwd();
 
@@ -1006,6 +1108,7 @@ export async function acquireHostTestResourceSlot(
 	const poolDirectoryPath = join(gateRootDirectoryPath, options.pool);
 	const slotsDirectoryPath = join(poolDirectoryPath, "slots");
 	const queueDirectoryPath = join(poolDirectoryPath, "queue");
+	const priorityStateFilePath = join(poolDirectoryPath, "priority-state.json");
 	ensureDirectoryWithUserPermissions(slotsDirectoryPath);
 	ensureDirectoryWithUserPermissions(queueDirectoryPath);
 
@@ -1022,6 +1125,7 @@ export async function acquireHostTestResourceSlot(
 		worktreePath,
 		commandLabel: options.commandLabel,
 		enqueuedAtIso: new Date(waitStartedAtMs).toISOString(),
+		priority: myPriority,
 	};
 	writeJsonAtomically(ticketFilePath, ticketRecord);
 
@@ -1096,17 +1200,27 @@ export async function acquireHostTestResourceSlot(
 			}
 
 			const pollOutcome = withPoolGateMutex(poolDirectoryPath, () => {
-				const { eligibleTicketNames, freeSlotIndexes, activeHolders } = inspectAndReconcilePoolInsideMutex({
+				const { eligibleTickets, freeSlotIndexes, activeHolders } = inspectAndReconcilePoolInsideMutex({
 					slotsDirectoryPath,
 					queueDirectoryPath,
 					slotLimit,
 					incompleteSlotReclaimGraceMs,
 				});
-				const myQueueIndex = eligibleTicketNames.indexOf(ticketFileName);
-				const eligibleByFifo = myQueueIndex < 0 || myQueueIndex < Math.max(1, freeSlotIndexes.length);
+				const currentPriorityState = readJsonFileOrNull<HostTestResourcePriorityState>(priorityStateFilePath);
+				const consecutiveHighAcquisitions = Math.max(
+					0,
+					Math.floor(currentPriorityState?.consecutiveHighAcquisitions ?? 0),
+				);
+				const orderedTicketNames = orderQueueTicketsWithStarvationGuard(
+					eligibleTickets,
+					consecutiveHighAcquisitions,
+					maxConsecutiveHighAcquisitions,
+				);
+				const myQueueIndex = orderedTicketNames.indexOf(ticketFileName);
+				const eligibleByOrder = myQueueIndex < 0 || myQueueIndex < Math.max(1, freeSlotIndexes.length);
 
 				const chosenSlotIndex = freeSlotIndexes[0];
-				if (chosenSlotIndex !== undefined && eligibleByFifo) {
+				if (chosenSlotIndex !== undefined && eligibleByOrder) {
 					const slotDirectoryPath = join(slotsDirectoryPath, `slot-${chosenSlotIndex}`);
 					const leaseRecord: HostTestResourceLeaseRecord = {
 						leaseToken,
@@ -1126,6 +1240,20 @@ export async function acquireHostTestResourceSlot(
 						rmSync(slotDirectoryPath, { recursive: true, force: true });
 						throw error;
 					}
+					const hasEarlierLiveNormal = eligibleTickets.some(
+						(ticket) => ticket.priority === "normal" && ticket.name < ticketFileName,
+					);
+					const nextConsecutiveHigh =
+						myPriority === "high" && hasEarlierLiveNormal ? consecutiveHighAcquisitions + 1 : 0;
+					if (nextConsecutiveHigh !== consecutiveHighAcquisitions || currentPriorityState === null) {
+						try {
+							writeJsonAtomically(priorityStateFilePath, {
+								consecutiveHighAcquisitions: nextConsecutiveHigh,
+							} satisfies HostTestResourcePriorityState);
+						} catch {
+							// 优先级状态写入失败不阻断已获槽执行。
+						}
+					}
 					removeTicketSafely();
 					return {
 						acquired: true as const,
@@ -1138,7 +1266,7 @@ export async function acquireHostTestResourceSlot(
 				return {
 					acquired: false as const,
 					myQueueIndex,
-					queueLength: eligibleTicketNames.length,
+					queueLength: eligibleTickets.length,
 					activeHolders,
 				};
 			});
@@ -1172,12 +1300,21 @@ export async function acquireHostTestResourceSlot(
 				lastNoticeAtMs = nowMs;
 				const position = pollOutcome.myQueueIndex >= 0 ? pollOutcome.myQueueIndex + 1 : 1;
 				const holders = formatHoldersSummary(pollOutcome.activeHolders);
+				const prioritySuffix = myPriority === "high" ? ", priority=high" : "";
 				stderrWrite(
-					`[test-resource-gate] 排队等待 ${options.pool} 槽位 (limit=${slotLimit}, queue=${position}/${Math.max(position, pollOutcome.queueLength)})；当前持有者: ${holders}\n`,
+					`[test-resource-gate] 排队等待 ${options.pool} 槽位 (limit=${slotLimit}${prioritySuffix}, queue=${position}/${Math.max(position, pollOutcome.queueLength)})；当前持有者: ${holders}\n`,
 				);
 			}
 
-			await sleepMs(pollIntervalMs, options.signal);
+			await sleepMs(
+				computeNextPollIntervalMs({
+					explicitPollIntervalMs,
+					priority: myPriority,
+					queueIndex: pollOutcome.myQueueIndex,
+					waitedMs,
+				}),
+				options.signal,
+			);
 		}
 	} catch (error) {
 		release();

@@ -19,7 +19,8 @@
   - `medium-test`（默认容量 `1`，`KANBAN_TEST_MEDIUM_SLOT_LIMIT`）：`web:test:full`、`web:test related`、> 12 文件的 `web:test`、纯 `precommit-safe` 关联/目录/批量/全单测（含 `npm run test:precommit` 与 `check:task` 的受影响单测）及 > 12 文件的显式非串行隔离并行集成测试（`--project runtime-integration-parallel` 或 `check:task` 选中的非串行集成集）；不注入 `KANBAN_TEST_HEAVY_SLOT_EXCLUSIVE`（保守 `maxWorkers: 2`），彻底消除 25+ 分钟根全量或主干列车对并行任务卡 `web:test` 与 `check:task` 的队头阻塞。
   - `light-test`（默认容量 `3`，`KANBAN_TEST_LIGHT_SLOT_LIMIT`）：显式指定 ≤ 12 个非串行测试文件的定向运行及小范围并行集成测试。
   - `typecheck`（默认容量 `2`，`KANBAN_TEST_TYPECHECK_SLOT_LIMIT`）：根与 `web-ui` 的 `tsc --noEmit`。
-- **关键保护**：FIFO 票据排队、死 PID + 进程启动时间签名自动回收、排队超 2 秒向 `stderr` 打印持有者状态、隔离测试子进程自动注入 `KANBAN_TEST_RESOURCE_GATE=off` 防自锁、支持 `KANBAN_TEST_LOW_PRIORITY=1` 降低后台测试优先级。
+- **关键保护**：FIFO 票据排队、结构化高优先级插队（`heavy-test` 内 1–3 个显式串行测试文件自动标为 `priority=high`，配连续 3 次插队后强制放行队首 `normal` 的防饿死计数 `priority-state.json`）、分层退避轮询（`high` 队首维持 `500ms`，`normal`/非队首按 5s→`1000ms`、30s→`2000ms` 退避）、死 PID + 进程启动时间签名自动回收、排队超 2 秒向 `stderr` 打印持有者状态、隔离测试子进程自动注入 `KANBAN_TEST_RESOURCE_GATE=off` 并清理 `KANBAN_TEST_RESOURCE_PRIORITY` 防自锁与泄漏、支持 `KANBAN_TEST_LOW_PRIORITY=1` 降低后台测试优先级。
+- **全量根测试三阶段间歇放槽**：无参全量入口（`npm test`、`test:full`、`check`、`check:full`）在 `extraArgs.length === 0` 时按 `precommit-safe` → `runtime-integration-parallel` → `runtime-integration-serial` 三段顺序执行并在段间释放 `heavy-test` 槽位，既保留每段独占 worker（4/3）且零干扰 `medium-test`，又允许等待中的高优短串行或 `local-deploy` 前台协议冒烟在段间迅速插入；带 `--outputFile` / `--shard` / `--project` 等参数（如 `train:run`）保持单次调用不覆盖报告。
 - **隔离增量 `tsc` 缓存**：`scripts/run-resource-gated-command.ts` 为 `typecheck` / `web:typecheck` 自动附加 `--incremental --tsBuildInfoFile ~/.cline/kanban-test-ephemeral/tsc-cache/<worktreeSha1>/<project>.tsbuildinfo`（位于工作树外，不触发 mutation canary）。
 
 ### 2.2 `runtime-integration` 并行/串行拆档与向下兼容
@@ -33,9 +34,10 @@
 ### 2.3 受影响检查（Tier 1：`npm run check:task` / `npm run test:affected`）
 
 - 实现位于 `scripts/run-affected-checks.ts` 与 `test/affected-integration-test-mapping.ts`：
-  - 基于 `git merge-base` + 未提交/未跟踪文件计算变更集；
-  - 读取 `web-ui/tsconfig.json` 的 `@runtime-*` 映射表推导前端影响面：纯后端改动自动跳过 `web:typecheck` 与 `web:test`；
-  - 根项目先以 TypeScript AST 运行时反向依赖图（过滤 `import type`/`export type`，并识别 `vitest.config.ts` 全局 `setupFiles` 触发项与已删测试路径）估算 `precommit-safe` 扇出：未超预算（默认 60 文件，支持 `test/mainline-test-train-policy.json` `tier1MaxAffectedPrecommitFiles`、`KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES` 或 `--max-precommit-files`，`0` 表示不设上限）时走 `vitest related --project precommit-safe`；命中高扇出或全局 `setupFiles` 超预算时，按「直接改动实存测试（永不截断）→ 非枢纽聚焦依赖（阻断未改动高扇出枢纽穿透）→ 枢纽直接单测 → 其余传递依赖」收敛至预算上限并在汇总中明示溢出数；同时运行领域映射的集成测试子集（默认上限 20 文件，不含串行文件时走 `light-test`/`medium-test`）；`web:test related` 保持精确关联执行（jsdom 全量仅 ~50s 且已隔离于 `medium-test`，Phase 2 `fa3ea` 进一步通过 `web-ui` 子树 OID 收据复用提速）；
+  - 基于 `git ... -z` 计算变更集并显式区分 Git 探测降级与空变更；正常状态下仅对变更的 Biome 覆盖文件定向执行 `biome check --no-errors-on-unmatched -- <targets>`（无覆盖目标跳过，命中全局配置/Git 降级/超 150 文件自动回退全仓）；
+  - 双轨解析前端依赖图：`web-ui/tsconfig.json` 完整依赖图驱动 `web:typecheck`，而 `web-ui/vitest.config.ts` 的 TypeScript AST 运行时别名 + `web-ui/src`/`vitest.setup.ts` 非类型相对导入图驱动 `web:test related`，彻底消除纯后端文件经纯类型 `@runtime-trpc` 误触 `web:test`；
+  - 根项目先以 TypeScript AST 运行时反向依赖图（过滤 `import type`/`export type`，并识别 `vitest.config.ts` 全局 `setupFiles` 触发项与已删测试路径）估算 `precommit-safe` 扇出：未超预算（默认 60 文件，支持 `test/mainline-test-train-policy.json` `tier1MaxAffectedPrecommitFiles`、`KANBAN_CHECK_TASK_MAX_PRECOMMIT_FILES` 或 `--max-precommit-files`，`0` 表示不设上限）时走 `vitest related --project precommit-safe`；命中高扇出或全局 `setupFiles` 超预算时，按「直接改动实存测试（永不截断）→ 非枢纽聚焦依赖（阻断未改动高扇出枢纽穿透）→ 枢纽直接单测 → 其余传递依赖」收敛至预算上限并在汇总中明示溢出数；领域映射的集成测试在计划阶段按「并行（`runtime-integration-parallel`，走 `light-test`/`medium-test`）与可执行串行（`runtime-integration-serial`）」分开执行，并以严格 fail-closed AST 跳过当前环境/平台下全部用例必跳的 env-gated / 异平台串行测试（不排挤 20 文件上限、不入 `heavy-test`）；`web:test related` 保持精确关联执行；
+  - 全局 `test/vitest-setup-diagnostic-event-journal-isolation.ts` 保持零 `src/**` 静态导入与零动态 `import()`，由两个默认 SQLite 档案库在同步实例化时主动登记进程级 closer，大幅消除 800+ 文件的 `setup` 开销。
   - 比对 `test/mainline-test-train-policy.json` 输出 `highBlastRadiusMatches` 与 `platformSpecificMatches`。
 - 配套慢测试分析工具：`npm run test:profile:slow`（`scripts/profile-vitest-slow-files.ts`）。
 
@@ -66,7 +68,8 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 环境指纹按套件依赖作用域（`root` / `web` / `desktop`）绑定 `osPlatform`、`cpuArch`、`nodeVersion`、`nodeModulesAbi` 及所属子项目 `package-lock.json` 与 `node_modules/.package-lock.json` SHA-256（未装 `packages/desktop/node_modules` 的本地部署验证检出仍可 0 秒复用根与 `web-ui` 收据）；
    - `full-tree` 绑定与 `local-redeployment` 字节级一致的 `treeOid` + `contentManifestSha256`（用于 `typecheck`、`web:typecheck`、`lint`、`root-tests`）；`web-ui-subtree` 专为 `web:test` 服务，绑定 `web-ui` 树 OID、由 `web-ui/vitest.config.ts` 解析的真实运行时 `@runtime-*` 与跨目录相对导入传递依赖（零 `typescript` 依赖、排除纯类型 `@runtime-trpc`）以及共享包装脚本/配置摘要（改动任一共享运行时契约或门禁脚本立即失活，纯后端改动则 0 秒复用 `web:test`）；
    - 查验严格 fail-closed：校验 schema、`gitCommonDirectory`、环境指纹、目标树/子树指纹与 `stdout`/`stderr` 日志 SHA-256，同键存在更新的失败结论时拒绝回退复用旧 `passed`；
-   - `.codex/skills/cline-kanban-local-deploy/scripts/prepare-source-validation-with-evidence-reuse.mjs` 与 `src/deployment/local-redeployment-preparation.ts` 已原生支持发现、密码学校验并 0 秒复用列车产出的 `cline-kanban-shared-validation-receipt`（整树与 `web-ui-subtree`）。
+   - `.codex/skills/cline-kanban-local-deploy/scripts/prepare-source-validation-with-evidence-reuse.mjs` 与 `src/deployment/local-redeployment-preparation.ts` 已原生支持发现、密码学校验并 0 秒复用列车产出的 `cline-kanban-shared-validation-receipt`（整树与 `web-ui-subtree`）；
+   - `scripts/run-resource-gated-command.ts` 为干净工作树下的无参子步骤（`typecheck`、`web:typecheck`、`web:test`/`web:test:full` 与 `test`/`test:full`/`check:full` 的 `root-tests` 子步骤）接入子步骤级安全收据复用与签发（晚于全量护栏；`check:full` 绝不用 `root-tests` 跳过 `biome`/`typecheck`；`root-tests` 遇任一 opt-in 测试开关 env 或 `dist/cli.js` 在场即按 fail-closed 拒绝读写；三阶段每段前后校验树与环境防 ABA；中断/守卫/漂移绝不写 `failed` 投毒；`local-deploy`/`train`/`incremental`/`triage` 派生子进程统一注入 `KANBAN_SHARED_VALIDATION_RECEIPTS=off` 杜绝双层缓存）。
 2. **修复循环断点增量全量补测账本（`src/validation-cache/incremental-full-suite-ledger.ts`、`scripts/run-incremental-full-check.ts`）**：
    - 入口：`npm run check:full:incremental` / `npm run test:full:incremental`（支持 `--ledger <id>`、`--reset`、`--dry-run`）；
    - 逐 project 通过 Vitest JSON reporter 落盘文件级通过/失败记录（fail-closed：报告缺失文件不推定通过）；

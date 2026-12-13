@@ -12,10 +12,12 @@ import { parseVitestJsonTestFileResults } from "../validation-cache/incremental-
 import {
 	captureCleanCandidateTreeSnapshot,
 	computeValidationRuntimeEnvironment,
-	lookupLatestPassedSharedValidationReceipt,
+	evaluateSharedValidationReceiptSafetyGate,
+	lookupLatestPassedSharedValidationReceiptAcrossScopes,
 	recordSharedValidationReceipt,
 	resolveDependencyScopeForSuite,
 	resolveGitCommonDirectory,
+	SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR,
 	UnresolvableSubtreeDependencyError,
 	type ValidationDependencyScope,
 	type ValidationRuntimeEnvironment,
@@ -386,24 +388,34 @@ export async function runMainlineTestTrain(options: {
 			...env,
 			[HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR]: "1",
 			[HOST_TEST_LOW_PRIORITY_ENV_VAR]: "1",
+			[SHARED_VALIDATION_RECEIPTS_MODE_ENV_VAR]: "off",
 		};
 
 		for (const def of activeStages) {
 			const stageScope = resolveDependencyScopeForSuite(def.suiteScope);
 			const baselineEnv = baselineEnvByScope[stageScope];
-			const reusedMatch =
+			const receiptSafety = evaluateSharedValidationReceiptSafetyGate({
+				suiteScope: def.suiteScope,
+				repositoryPath: isolatedWorktreePath,
+				env,
+			});
+			const lookupSubtreeScopes: ValidationSubtreeScope[] =
+				def.suiteScope === "web:test" ? ["web-ui-subtree", "full-tree"] : [def.subtreeScope];
+			const reusedAcrossScopes =
+				receiptSafety.allowed &&
 				computeIsolatedEnv(stageScope).environmentKeySha256 === baselineEnv.environmentKeySha256
-					? await lookupLatestPassedSharedValidationReceipt({
+					? await lookupLatestPassedSharedValidationReceiptAcrossScopes({
 							storeRootDirectory: options.receiptStoreRootDirectory,
 							env,
 							repositoryPath: isolatedWorktreePath,
 							commitRef: targetCommitSha,
-							subtreeScope: def.subtreeScope,
+							subtreeScopes: lookupSubtreeScopes,
 							suiteScope: def.suiteScope,
 							precomputedEnvironment: baselineEnv,
 							environmentOverrides: options.environmentOverrides,
 						})
 					: null;
+			const reusedMatch = reusedAcrossScopes?.match ?? null;
 			if (reusedMatch?.receipt.environment.environmentKeySha256 === baselineEnv.environmentKeySha256) {
 				receiptPaths[def.stage] = reusedMatch.receiptPath;
 				stageOutcomes.push({
@@ -476,6 +488,11 @@ export async function runMainlineTestTrain(options: {
 
 			const passed = execOutput.exitCode === 0;
 			let recordedReceiptPath: string | null = null;
+			const postRunReceiptSafety = evaluateSharedValidationReceiptSafetyGate({
+				suiteScope: def.suiteScope,
+				repositoryPath: isolatedWorktreePath,
+				env,
+			});
 			const recordWithScope = async (subtreeScope: ValidationSubtreeScope) =>
 				recordSharedValidationReceipt({
 					storeRootDirectory: options.receiptStoreRootDirectory,
@@ -497,45 +514,47 @@ export async function runMainlineTestTrain(options: {
 					environmentOverrides: options.environmentOverrides,
 				});
 
-			try {
-				const recorded = await recordWithScope(def.subtreeScope);
-				recordedReceiptPath = recorded.receiptPath;
-				receiptPaths[def.stage] = recorded.receiptPath;
-			} catch (receiptError) {
-				if (receiptError instanceof UnresolvableSubtreeDependencyError && def.subtreeScope !== "full-tree") {
-					try {
-						const fallbackRecorded = await recordWithScope("full-tree");
-						recordedReceiptPath = fallbackRecorded.receiptPath;
-						receiptPaths[def.stage] = fallbackRecorded.receiptPath;
-					} catch (fallbackError) {
-						if (passed) {
-							anyFailed = true;
-							stageOutcomes.push({
-								stage: def.stage,
-								status: "failed",
-								durationMs: execOutput.durationMs,
-								exitCode: 1,
-								receiptPath: null,
-								failingTestFiles: [],
-								errorSummary: `回退签发整树收据失败：${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
-							});
-							if (options.stopOnFirstFailure !== false) break;
-							continue;
+			if (receiptSafety.allowed && postRunReceiptSafety.allowed) {
+				try {
+					const recorded = await recordWithScope(def.subtreeScope);
+					recordedReceiptPath = recorded.receiptPath;
+					receiptPaths[def.stage] = recorded.receiptPath;
+				} catch (receiptError) {
+					if (receiptError instanceof UnresolvableSubtreeDependencyError && def.subtreeScope !== "full-tree") {
+						try {
+							const fallbackRecorded = await recordWithScope("full-tree");
+							recordedReceiptPath = fallbackRecorded.receiptPath;
+							receiptPaths[def.stage] = fallbackRecorded.receiptPath;
+						} catch (fallbackError) {
+							if (passed) {
+								anyFailed = true;
+								stageOutcomes.push({
+									stage: def.stage,
+									status: "failed",
+									durationMs: execOutput.durationMs,
+									exitCode: 1,
+									receiptPath: null,
+									failingTestFiles: [],
+									errorSummary: `回退签发整树收据失败：${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+								});
+								if (options.stopOnFirstFailure !== false) break;
+								continue;
+							}
 						}
+					} else if (passed) {
+						anyFailed = true;
+						stageOutcomes.push({
+							stage: def.stage,
+							status: "failed",
+							durationMs: execOutput.durationMs,
+							exitCode: 1,
+							receiptPath: null,
+							failingTestFiles: [],
+							errorSummary: `阶段通过后工作树或环境不稳定，无法签发收据：${receiptError instanceof Error ? receiptError.message : String(receiptError)}`,
+						});
+						if (options.stopOnFirstFailure !== false) break;
+						continue;
 					}
-				} else if (passed) {
-					anyFailed = true;
-					stageOutcomes.push({
-						stage: def.stage,
-						status: "failed",
-						durationMs: execOutput.durationMs,
-						exitCode: 1,
-						receiptPath: null,
-						failingTestFiles: [],
-						errorSummary: `阶段通过后工作树或环境不稳定，无法签发收据：${receiptError instanceof Error ? receiptError.message : String(receiptError)}`,
-					});
-					if (options.stopOnFirstFailure !== false) break;
-					continue;
 				}
 			}
 
