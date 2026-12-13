@@ -25,7 +25,21 @@ describe("task agent session initialization contract", () => {
 		});
 	});
 
-	it("rejects Cursor forks and malformed session ids", () => {
+	it("accepts Antigravity resume and fork initialization while still rejecting Cursor forks and malformed session ids", () => {
+		expect(
+			runtimeTaskAgentSessionInitializationSchema.safeParse({
+				sourceAgentId: "antigravity",
+				sourceSessionId: "11111111-2222-4333-8444-555555555555",
+				sourceSessionReuseMode: "resume_existing_session",
+			}).success,
+		).toBe(true);
+		expect(
+			runtimeTaskAgentSessionInitializationSchema.safeParse({
+				sourceAgentId: "antigravity",
+				sourceSessionId: "11111111-2222-4333-8444-555555555555",
+				sourceSessionReuseMode: "fork_existing_session",
+			}).success,
+		).toBe(true);
 		expect(
 			runtimeTaskAgentSessionInitializationSchema.safeParse({
 				sourceAgentId: "cursor",

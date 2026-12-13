@@ -1,12 +1,14 @@
 import { hostname, userInfo } from "node:os";
 import type { RuntimeConfigState } from "../config/runtime-config";
 import { getRuntimeLaunchSupportedAgentCatalog, RUNTIME_AGENT_CATALOG } from "../core/agent-catalog";
-import type {
-	RuntimeAgentDefinition,
-	RuntimeAgentId,
-	RuntimeConfigResponse,
-	RuntimeHostRemoteEditorAccessIdentity,
+import {
+	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	type RuntimeAgentDefinition,
+	type RuntimeAgentId,
+	type RuntimeConfigResponse,
+	type RuntimeHostRemoteEditorAccessIdentity,
 } from "../core/api-contract";
+import { readAmbientAntigravityAutoCompactOverrideEnvValue } from "./antigravity-auto-compact-override-env";
 import { isBinaryAvailableOnPath } from "./command-discovery";
 
 export interface ResolvedAgentCommand {
@@ -112,6 +114,13 @@ export function buildRuntimeConfigResponse(runtimeConfig: RuntimeConfigState): R
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 			runtimeConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes ?? 60,
 		agentSessionPtyHostEnablementPreference: runtimeConfig.agentSessionPtyHostEnablementPreference,
+		antigravityAutoCompactOverride:
+			runtimeConfig.antigravityAutoCompactOverride === undefined
+				? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE
+				: runtimeConfig.antigravityAutoCompactOverride,
+		antigravityAutoCompactOverrideAmbientEnvValue: runtimeConfig.antigravityAutoCompactOverrideExplicitlyConfigured
+			? null
+			: readAmbientAntigravityAutoCompactOverrideEnvValue(),
 		newTaskStartInPlanModeByDefault: runtimeConfig.newTaskStartInPlanModeByDefault,
 		ompAgentSessionTransportForNewTasks: runtimeConfig.ompAgentSessionTransportForNewTasks,
 		debugModeEnabled: isRuntimeDebugModeEnabled(),

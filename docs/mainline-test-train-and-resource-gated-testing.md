@@ -84,3 +84,23 @@ Phase 2 已在本仓落地并将 `test/mainline-test-train-policy.json` 置为 `
    - 责任归因按「跨机 `Kanban-Origin-*` commit trailer → 本机 `task-commit-integration-provenance.json`（先精确 SHA 再 `stablePatchId`）→ `commit_only`」依次解析；
    - **选项 A 处置路由**：浅层确定性故障（类型/格式/导入/小测试 fixture 漂移）或责任原卡已 `Done`/跨机迁出围栏/无本机活跃卡 → `auto_fix_in_isolated_worktree`；本机活跃非 `Stop` 原卡的深层业务回归 → 生成幂等 `kanban task message --deliver-when-agent-idle` 回派负载；显式 `Stop` 卡、远端跨机深层回归或跨文件污染/抖动 → `escalate_to_user`。
 5. **多机 / 多 Kanban 实例边界**：每台物理机各自运行本地并发闸门与本机列车；跨机合入通过 `Kanban-Origin-*` trailer 保留来源 `instanceId / workspaceId / taskId`，异构 OS 平台路径由 `platformSpecificPathGlobs` 路由到对应平台验证或 CI 兜底。
+
+## 4. Phase 2.1：契约快门分层、确定性验证规划器与单飞防抖 Producer 闭环
+
+针对多任务并行 `base-branch-sync` 普遍落入 `inline_full_before_handback`、纯后端契约改动陪跑 `web:test:full`、以及无常驻 Producer 导致列车空转的问题，Phase 2.1 补齐以下能力：
+
+1. **策略精准分层（`test/mainline-test-train-policy.json`）**：
+   - 将日常高频的 `src/core/api-contract.ts`、`src/core/*-contract.ts`、`src/trpc/app-router.ts` 从强制全量的 `highBlastRadiusPathGlobs` 迁至 `contractFastGatePathGlobs`，配套 `contractFastGateRequiredTests`（入站过程守卫 + CLI 写动词守卫，<15s），使交回前强制全量命中率由 ~55% 降至 ~17.5%。
+   - **与 `4c4bd` 合流后的 1 行跟进备忘**：`scripts/run-affected-checks.ts` 在 `4c4bd` 合并前暂保持零冲突不动；合流后需在 `isHighBlastRadiusHub` 中同步读取 `contractFastGatePathGlobs`，为直接导入数 `<60` 的 `src/core/*-contract.ts` 恢复 Priority 1 BFS 枢纽屏障。
+2. **确定性验证规划器（`npm run sync:plan-validation` / `npm run sync:tier1-contract-gate`）**：
+   - 实现位于 `src/mainline-test-train/base-branch-sync-validation-planner.ts`、`scripts/plan-base-branch-sync-validation.ts` 与 `scripts/run-sync-tier1-with-contract-guards.ts`。
+   - 须在 `base-branch-sync` **完成吸收与 WIP 边界验证之后（锁外）**调用，输出带 `candidateBinding`（`baseRef`、`fixedBaseCommitSha`、`candidateHeadSha`、`candidateTreeOid`、`policySha256`、`worktreeDirty`）的 `validation-plan.json`；命中 `contract_fast_gate` 且有未覆盖契约护栏单测时通过 `sync:tier1-contract-gate` 原子串联 `check:task --base <fixedBaseCommitSha>` 与护栏单测，防止通用授权模板跳过护栏。
+   - 维度 1 对 Producer 运转采用严格 fail-closed：仅当已加载且目标仓库与 `baseRef` 精确匹配的 `launchd` 代理或调用方显式传 `--allow-bootstrap-trigger` 承诺落地后触发时，才允许 `defer_heavy_to_train`。
+   - 独立拆分 `webTypecheckAffected` 与 `webRuntimeAffected`（基于 `web-ui/vitest.config.ts` 真实运行时值引用别名与相对导入，严格排除纯类型 `@runtime-trpc`），消除纯后端契约卡陪跑 `web:test:full` 与 `check:task` 后重复 `web:typecheck`。
+   - 如实报告 `checkTaskEntersHeavyTestPool` 及命中的 `RUNTIME_INTEGRATION_SERIAL_FILES`；落入 `inline_full_before_handback` 时默认优先推荐带稳定 `--ledger` 的 `npm run check:full:incremental`（纯后端附 `--skip-web`），与 `base-branch-sync` 漂移 Fail-Fast 配合消除快路径活锁。
+3. **原生运行时 ABI 实探护栏（`src/mainline-test-train/native-runtime-abi-guard.ts`）**：
+   - `sync:plan-validation`、`train:run`、`train:triage`、`train:trigger` 启动前统一校验 `engines.node >= 22` 并通过 `new Database(":memory:")` 实探 `better-sqlite3`（不硬编码 ABI 127），错配即以退出码 `2` fail-closed 并提示本机可用 Node 22 路径；`train:status` 只读不阻断并输出 `runtimeCompatibility` 与跨平台水位提示。
+4. **单飞防抖基线测试列车触发器与 `launchd` 运维（`npm run train:trigger` / `npm run train:launchd`）**：
+   - `src/mainline-test-train/run-mainline-test-train-with-auto-triage.ts` 抽离共享执行入口，供 CLI 与防抖触发器共用（完整保留 `onFailureInsideLock` 2/2 排抖、provenance 与 fail-closed Stop 核验）。
+   - `src/mainline-test-train/mainline-test-train-debounced-trigger.ts` 复用 `acquireSqliteKernelLock`（`.lock.sqlite` OS 内核锁 + 只读 `.owner.json` 侧车）、入口 `<50ms` 含 `environmentKeySha256` 的 `already_green` 短路、90s 静默 / 300s 封顶防抖、`already_running` 有界退避跟进、`requestGeneration` + 释锁后双重复检防关闭窗口 TOCTOU、以及按 `<baseRefHash>-<platformKey>` 隔离的 `latest-alert` 持久化。
+   - `scripts/install-mainline-test-train-launchd.ts` 提供 `render | install | uninstall | status`，生成含 `--import tsx`、`WorkingDirectory`、Node 22 优先且保留 `/opt/homebrew/bin` 的 `PATH`、`WatchPaths`（含 `packed-refs`）与 `StartInterval=600` 周期对账的 LaunchAgent plist。

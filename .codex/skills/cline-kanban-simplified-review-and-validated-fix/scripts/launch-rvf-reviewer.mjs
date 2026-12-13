@@ -58,7 +58,7 @@ const SEAT_PROFILE_ENVIRONMENT_KEYS = {
 };
 
 export const SEAT_PROFILES = {
-	codex: { harness: "Codex", model: "gpt-6.2-sol", effort: "xhigh" },
+	codex: { harness: "Codex", model: null, effort: null },
 	agy: { harness: "Antigravity", model: "gemini-4-neon-xhigh", effort: "xhigh" },
 	claude: { harness: "Claude Code", model: "claude-opus-5-5", effort: "high" },
 };
@@ -67,6 +67,90 @@ export const SEAT_PROFILES = {
 export const BACKUP_SEAT_PROFILES = {
 	codex: { harness: "Codex", model: "gpt-6.2-astra", effort: "high" },
 };
+
+function parseCodexCliSemver(versionStdout) {
+	const match = /\b(\d+)\.(\d+)\.(\d+)\b/.exec(versionStdout ?? "");
+	if (!match) return null;
+	return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemverTuples(left, right) {
+	for (let index = 0; index < 3; index += 1) {
+		const diff = (left[index] ?? 0) - (right[index] ?? 0);
+		if (diff !== 0) return diff;
+	}
+	return 0;
+}
+
+function readExecutableSemver(executablePath, environment) {
+	try {
+		const result = spawnSync(executablePath, ["--version"], {
+			env: environment,
+			encoding: "utf8",
+			timeout: 3_000,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (result.status !== 0) return null;
+		return parseCodexCliSemver(`${result.stdout}\n${result.stderr}`);
+	} catch {
+		return null;
+	}
+}
+
+function findCommandOnPath(command, environment) {
+	const pathValue = environment?.PATH ?? "";
+	if (!pathValue) return null;
+	for (const directory of pathValue.split(delimiter)) {
+		if (!directory) continue;
+		const candidate = join(directory, command);
+		try {
+			const stats = statSync(candidate);
+			if (!stats.isFile()) continue;
+			accessSync(candidate, fsConstants.X_OK);
+			return candidate;
+		} catch {
+			// 继续检查后续 PATH 目录。
+		}
+	}
+	return null;
+}
+
+/**
+ * 优先选用规范用户目录下版本严格高于 PATH standalone 的受管 Codex（~/.codex/packages/app-server-daemon/current/bin/codex），
+ * 避免旧 standalone CLI 不支持默认模型（如 gpt-6.3-astra）。
+ */
+export function resolvePreferredCodexCommand(environment) {
+	const home = environment?.HOME?.trim() || homedir();
+	const daemonRoot = join(resolve(home), ".codex", "packages", "app-server-daemon");
+	const daemonCandidate = join(daemonRoot, "current", "bin", "codex");
+	let daemonExecutable = null;
+	try {
+		if (existsSync(daemonCandidate)) {
+			const resolvedRoot = realpathSync(daemonRoot);
+			const resolvedCandidate = realpathSync(daemonCandidate);
+			if (
+				(resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(`${resolvedRoot}/`)) &&
+				statSync(resolvedCandidate).isFile()
+			) {
+				accessSync(resolvedCandidate, fsConstants.X_OK);
+				daemonExecutable = resolvedCandidate;
+			}
+		}
+	} catch {
+		daemonExecutable = null;
+	}
+
+	const pathCodex = findCommandOnPath("codex", environment);
+	if (!daemonExecutable) return pathCodex ? "codex" : null;
+	if (!pathCodex) return daemonExecutable;
+
+	const daemonVersion = readExecutableSemver(daemonExecutable, environment);
+	const pathVersion = readExecutableSemver(pathCodex, environment);
+	if (daemonVersion && (!pathVersion || compareSemverTuples(daemonVersion, pathVersion) > 0)) {
+		return daemonExecutable;
+	}
+	return "codex";
+}
 
 const ANTIGRAVITY_MODEL_EFFORT_SUFFIX_PATTERN = /-(none|low|medium|high|xhigh|max)$/;
 
@@ -267,18 +351,17 @@ export function buildSeatInvocation({
 	claudePermissionMode,
 	model,
 	effort,
+	codexCommand,
 }) {
 	if (!Object.hasOwn(SEAT_PROFILES, seat)) throw new Error(`未知席位：${seat}`);
 	const profile = SEAT_PROFILES[seat];
-	const resolvedModel = model ?? profile.model;
-	const resolvedEffort = effort ?? profile.effort;
+	const resolvedModel = model === undefined ? profile.model : model;
+	const resolvedEffort = effort === undefined ? profile.effort : effort;
 	const body = asPositionalText(text);
 	if (seat === "codex") {
 		const shared = [
-			"-m",
-			resolvedModel,
-			"-c",
-			`model_reasoning_effort="${resolvedEffort}"`,
+			...(resolvedModel ? ["-m", resolvedModel] : []),
+			...(resolvedEffort ? ["-c", `model_reasoning_effort="${resolvedEffort}"`] : []),
 			"-c",
 			`project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
 			"--json",
@@ -286,10 +369,11 @@ export function buildSeatInvocation({
 			lastMessagePath,
 		];
 		const promptWithNote = `${body}\n\n${CODEX_ENVIRONMENT_NOTE}`;
+		const command = codexCommand || "codex";
 		return kind === "launch"
-			? { command: "codex", args: ["exec", ...shared, "-s", "workspace-write", "-C", worktreePath, promptWithNote] }
+			? { command, args: ["exec", ...shared, "-s", "workspace-write", "-C", worktreePath, promptWithNote] }
 			: {
-					command: "codex",
+					command,
 					args: ["exec", "resume", ...shared, "-c", 'sandbox_mode="workspace-write"', sessionId, promptWithNote],
 				};
 	}
@@ -869,6 +953,7 @@ async function runInvocation(seatDirectoryPath, meta, kind, text, environment) {
 		claudePermissionMode: meta.claudePermissionMode,
 		model: meta.requestedModel,
 		effort: meta.requestedEffort,
+		codexCommand: meta.seat === "codex" ? (resolvePreferredCodexCommand(environment) ?? "codex") : undefined,
 	});
 	const record = {
 		kind,
@@ -1079,6 +1164,7 @@ async function runLaunch(options) {
 			claudePermissionMode,
 			model: meta.requestedModel,
 			effort: meta.requestedEffort,
+			codexCommand: seat === "codex" ? (resolvePreferredCodexCommand(environment) ?? "codex") : undefined,
 		});
 		process.stdout.write(
 			`${JSON.stringify({ command, args, cwd: worktreePath, removedEnvironmentKeys: removedKeys, ...(recheckJustification ? { recheckJustification } : {}) }, null, "\t")}\n`,
@@ -1102,7 +1188,9 @@ async function runLaunch(options) {
 			return 1;
 		}
 	}
-	if (!isCommandAvailableOnPath(seat, environment)) {
+	const cliReachable =
+		seat === "codex" ? Boolean(resolvePreferredCodexCommand(environment)) : isCommandAvailableOnPath(seat, environment);
+	if (!cliReachable) {
 		meta.nativeSessionId = null;
 		meta.status = "unavailable";
 		meta.statusReason = `PATH 中未找到 ${seat} 命令`;
@@ -1187,6 +1275,7 @@ async function runResume(options) {
 			claudePermissionMode: meta.claudePermissionMode,
 			model: meta.requestedModel,
 			effort: meta.requestedEffort,
+			codexCommand: meta.seat === "codex" ? (resolvePreferredCodexCommand(environment) ?? "codex") : undefined,
 		});
 		process.stdout.write(`${JSON.stringify({ command, args, cwd: meta.worktree }, null, "\t")}\n`);
 		return 0;
@@ -1244,7 +1333,10 @@ export function summarizeRound(metas, { minDelivered = 2, now = Date.now() } = {
 		return {
 			seatName: meta.seatName,
 			harness: meta.harness,
-			requested: `${meta.requestedModel} · ${meta.requestedEffort}`,
+			requested:
+				meta.requestedModel || meta.requestedEffort
+					? `${meta.requestedModel ?? "default"} · ${meta.requestedEffort ?? "default"}`
+					: "default",
 			observedModels: meta.observedModels,
 			nativeSessionId: meta.nativeSessionId,
 			status: meta.status,
@@ -1329,7 +1421,11 @@ export function summarizeSeats(environment, { nowMs = Date.now() } = {}) {
 		const backup = Object.hasOwn(BACKUP_SEAT_PROFILES, seat) ? BACKUP_SEAT_PROFILES[seat] : null;
 		const isDisabled = Object.hasOwn(preferences.disabledSeats, seat);
 		const disabledReason = isDisabled ? preferences.disabledSeats[seat] : null;
-		const cliAvailable = isDisabled ? true : isCommandAvailableOnPath(seat, environment);
+		const cliAvailable = isDisabled
+			? true
+			: seat === "codex"
+				? Boolean(resolvePreferredCodexCommand(environment))
+				: isCommandAvailableOnPath(seat, environment);
 		const cachedUnavailable =
 			isDisabled || !cliAvailable
 				? null
@@ -1415,9 +1511,11 @@ export function renderSeatsMarkdown(report) {
 		}
 		const reason =
 			reasonParts.length > 0 ? reasonParts.join("；").replaceAll("\n", " ").replaceAll("|", "\\|") : "—";
-		lines.push(
-			`| ${seat.seat} | ${seat.harness} | ${seat.defaultModel} · ${seat.defaultEffort} | ${backup} | ${statusLabel} | ${reason} |`,
-		);
+		const defaultSpec =
+			seat.defaultModel || seat.defaultEffort
+				? `${seat.defaultModel ?? "default"} · ${seat.defaultEffort ?? "default"}`
+				: "default（跟随 CLI 配置）";
+		lines.push(`| ${seat.seat} | ${seat.harness} | ${defaultSpec} | ${backup} | ${statusLabel} | ${reason} |`);
 	}
 	const availableSeats = report.seats
 		.filter((seat) => seat.availability === "available" || seat.backupAvailability === "available")

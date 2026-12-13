@@ -19,6 +19,7 @@ export interface UseRuntimeConfigResult {
 		selectedShortcutLabel?: string | null;
 		agentAutonomousModeEnabled?: boolean;
 		agentSessionPtyHostEnablementPreference?: "enabled" | "disabled";
+		antigravityAutoCompactOverride?: string | null;
 		newTaskStartInPlanModeByDefault?: boolean;
 		ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 		shortcuts?: RuntimeProjectShortcut[];
@@ -94,6 +95,7 @@ export function useRuntimeConfig(
 			selectedShortcutLabel?: string | null;
 			agentAutonomousModeEnabled?: boolean;
 			agentSessionPtyHostEnablementPreference?: "enabled" | "disabled";
+			antigravityAutoCompactOverride?: string | null;
 			newTaskStartInPlanModeByDefault?: boolean;
 			ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 			shortcuts?: RuntimeProjectShortcut[];

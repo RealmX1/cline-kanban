@@ -15,10 +15,12 @@ import type { BoardCard } from "@/types";
 
 export function DeleteTaskDialog({
 	task,
+	owningPeerInstanceDisplayName,
 	onCancel,
 	onConfirm,
 }: {
 	task: BoardCard | null;
+	owningPeerInstanceDisplayName?: string | null;
 	onCancel: () => void;
 	onConfirm: () => void;
 }): ReactElement {
@@ -30,7 +32,9 @@ export function DeleteTaskDialog({
 
 	const title = hasConfirmedIntent ? "Delete task permanently?" : "Delete this task?";
 	const description = task
-		? `This will permanently delete "${task.title}" from the board.`
+		? owningPeerInstanceDisplayName
+			? `This will permanently delete "${task.title}" on ${owningPeerInstanceDisplayName} (including its session and worktree on that device).`
+			: `This will permanently delete "${task.title}" from the board.`
 		: "This task will be deleted.";
 
 	return (

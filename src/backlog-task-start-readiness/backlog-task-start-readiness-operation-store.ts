@@ -48,6 +48,7 @@ const operationSchema = z.object({
 	agentProcessLaunchMayHaveBegunAtEpochMs: z.number().nullable(),
 	agentProcessLaunchConfirmedAtEpochMs: z.number().optional(),
 	launchingSessionSnapshot: runtimeTaskSessionSummarySchema.nullable().default(null),
+	launchedWithoutInitialPrompt: z.boolean().optional(),
 	initialPromptSha256: z.string().nullable().default(null),
 	handedInitialPromptSha256: z.string().nullable().optional(),
 	laterGenerationWithoutStartObserved: z.boolean().optional(),

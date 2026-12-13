@@ -291,7 +291,7 @@ async function startReceiptDroppingProxy(ingressBaseUrl: string) {
 	};
 }
 
-type TaskListing = { tasks: Array<{ id: string; title: string }> };
+type TaskListing = { tasks: Array<{ id: string; title: string; createdAt: number }> };
 
 describe(
 	"跨实例统一看板：两个隔离实例",
@@ -629,6 +629,8 @@ describe(
 				acceptsNewTasksFromPeerInstances: true,
 				releasesTasksToPeerInstances: false,
 				peerProtocolVersionCompatible: true,
+				defaultAgentId: "claude",
+				installedAgentIds: expect.arrayContaining(["claude"]),
 			});
 			const createFromWebUi = async (idempotencyKey: string) =>
 				(
@@ -665,11 +667,36 @@ describe(
 			const retriedWebCreate = await createFromWebUi("web-ui-integration-key-1");
 			expect(retriedWebCreate?.taskId).toBe(firstWebCreate?.taskId);
 			const owningListAfterWebCreate = await owning.cli("task", "list", "--project-path", owning.repositoryPath);
+			const webCreatedCards = (owningListAfterWebCreate.json as TaskListing).tasks.filter(
+				(task) => task.title === "界面在所属实例建的卡",
+			);
+			expect(webCreatedCards).toHaveLength(1);
+			const [webCreatedCard] = webCreatedCards;
+			if (!webCreatedCard) throw new Error("Expected web-created peer task card.");
+			// 跨实例单卡删除（operate 档）：缺代次被拒，带正确代次删除成功并在所属实例移除。
+			const deleteWithoutIncarnation = await accessor.cli(
+				"task",
+				...remoteTarget,
+				"delete",
+				"--task-id",
+				webCreatedCard.id,
+			);
+			expect(deleteWithoutIncarnation.exitCode).not.toBe(0);
+			const deletedPeerCard = await accessor.cli(
+				"task",
+				...remoteTarget,
+				"--expect-task-incarnation",
+				String(webCreatedCard.createdAt),
+				"delete",
+				"--task-id",
+				webCreatedCard.id,
+			);
+			expect(deletedPeerCard.exitCode, JSON.stringify(deletedPeerCard.json)).toBe(0);
+			expect(deletedPeerCard.json).toMatchObject({ ok: true, count: 1 });
+			const owningListAfterPeerDelete = await owning.cli("task", "list", "--project-path", owning.repositoryPath);
 			expect(
-				(owningListAfterWebCreate.json as TaskListing).tasks.filter(
-					(task) => task.title === "界面在所属实例建的卡",
-				),
-			).toHaveLength(1);
+				(owningListAfterPeerDelete.json as TaskListing).tasks.some((task) => task.id === webCreatedCard.id),
+			).toBe(false);
 			const switchedOffAcceptsNewTasks = await owning.cli("instance", "settings", "--accepts-new-tasks", "false");
 			expect(switchedOffAcceptsNewTasks.exitCode, JSON.stringify(switchedOffAcceptsNewTasks.json)).toBe(0);
 			const advertisedAfterSwitchOff = (await accessor.cli("instance", "projects"))
@@ -796,6 +823,41 @@ describe(
 								message.type === "state_snapshot_v2") &&
 							JSON.stringify(message).includes("状态流实时推送标题"),
 					),
+			);
+
+			// 在所属实例通过 runtime.saveConfig 修改全局默认 Agent：必须立即失效通告缓存并经 /api/peer-state/ws
+			// 推送新的 peer_projects_updated（defaultAgentId 更新为 codex），来访侧目录与状态流立即生效。
+			const saveOwningConfigResponse = await fetch(
+				`http://127.0.0.1:${owning.runtimePort}/api/trpc/runtime.saveConfig`,
+				{
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ selectedAgentId: "codex" }),
+				},
+			);
+			expect(saveOwningConfigResponse.ok).toBe(true);
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "所属实例修改默认 Agent 后经 /api/peer-state/ws 推送 peer_projects_updated(codex)",
+					softDeadlineMsExpectedOnUncontendedHost: 5_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 20_000,
+				},
+				() =>
+					directPeerStreamFrames.some(
+						(frame) =>
+							frame.type === "peer_projects_updated" &&
+							(frame.owningInstanceAdvertisedAccess as { defaultAgentId?: unknown } | undefined)
+								?.defaultAgentId === "codex",
+					),
+			);
+			const advertisedAfterDefaultAgentChange = (await accessor.cli("instance", "projects")).json as unknown as {
+				instances: Array<{
+					owningInstanceAdvertisedAccess: { defaultAgentId?: string | null } | null;
+				}>;
+			};
+			expect(advertisedAfterDefaultAgentChange.instances[0]?.owningInstanceAdvertisedAccess?.defaultAgentId).toBe(
+				"codex",
 			);
 			accessorStreamSocket.close();
 

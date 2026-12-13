@@ -1,4 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { runtimeTaskSessionSummarySchema } from "../../../src/core/api-contract";
+import {
+	isTaskMainSessionHandoverModelOverrideSupported,
+	listTaskMainSessionHandoverTargetCapabilities,
+	validateTaskMainSessionHandoverModelOverride,
+} from "../../../src/core/task-main-session-handover-agent-capabilities";
 import {
 	buildDefaultTaskMainSessionHandoverReportPromptBody,
 	HANDOVER_MATERIAL_FILE_PATH_PLACEHOLDER,
@@ -270,5 +276,75 @@ describe("跨 harness 主会话交接契约", () => {
 		expect(filtered.workspaceHeadCommit).toBeNull();
 		expect(filtered.userIntentContext).toBeUndefined();
 		expect(filtered.missingMaterialDescriptions).toEqual(["其他缺口"]);
+	});
+
+	it("可选 modelId 契约与目标能力校验矩阵（支持白名单、Cursor 模型规则与既有 peer 拒绝）", () => {
+		const parsedWithModel = taskMainSessionHandoverRequestSchema.parse({
+			taskId: "task-1",
+			expectedMainTaskConversationSessionId: "task-1",
+			requestId: "33333333-3333-4333-8333-333333333333",
+			destination: { kind: "new_agent_session", agentId: "codex" },
+			modelId: "  gpt-6.3-astra  ",
+		});
+		expect(parsedWithModel.modelId).toBe("gpt-6.3-astra");
+		expect(
+			taskMainSessionHandoverRequestSchema.safeParse({
+				taskId: "task-1",
+				expectedMainTaskConversationSessionId: "task-1",
+				requestId: "33333333-3333-4333-8333-333333333333",
+				destination: { kind: "new_agent_session", agentId: "codex" },
+				modelId: "   ",
+			}).success,
+		).toBe(false);
+
+		expect(
+			validateTaskMainSessionHandoverModelOverride({ kind: "new_agent_session", agentId: "codex" }, undefined),
+		).toEqual({ ok: true, override: undefined });
+		expect(
+			validateTaskMainSessionHandoverModelOverride({ kind: "new_agent_session", agentId: "codex" }, "gpt-6.3-astra"),
+		).toEqual({ ok: true, override: { agentId: "codex", modelId: "gpt-6.3-astra" } });
+		expect(
+			validateTaskMainSessionHandoverModelOverride({ kind: "new_agent_session", agentId: "cursor" }, "composer-1.5"),
+		).toEqual({ ok: true, override: { agentId: "cursor", modelId: "composer-1.5" } });
+		expect(
+			validateTaskMainSessionHandoverModelOverride({ kind: "new_agent_session", agentId: "cursor" }, "gpt-6.3-astra")
+				.ok,
+		).toBe(false);
+		for (const unsupported of ["antigravity", "droid", "kiro"] as const) {
+			expect(isTaskMainSessionHandoverModelOverrideSupported(unsupported)).toBe(false);
+			expect(
+				validateTaskMainSessionHandoverModelOverride(
+					{ kind: "new_agent_session", agentId: unsupported },
+					"any-model",
+				).ok,
+			).toBe(false);
+		}
+		expect(
+			validateTaskMainSessionHandoverModelOverride(
+				{ kind: "existing_agent_session", agentId: "codex", taskConversationSessionId: "peer-1" },
+				"gpt-6.3-astra",
+			).ok,
+		).toBe(false);
+
+		const source = runtimeTaskSessionSummarySchema.parse({
+			taskId: "task-1",
+			state: "awaiting_review",
+			agentId: "claude",
+			workspacePath: "/repo",
+			pid: null,
+			startedAt: null,
+			updatedAt: 1,
+			lastOutputAt: null,
+			reviewReason: null,
+			exitCode: null,
+			lastHookAt: null,
+			latestHookActivity: null,
+			turnOwner: "user",
+			liveness: "exited",
+			userTurnKind: "review",
+		});
+		const capabilities = listTaskMainSessionHandoverTargetCapabilities(source);
+		expect(capabilities.find((entry) => entry.agentId === "codex")?.supportsModelOverride).toBe(true);
+		expect(capabilities.find((entry) => entry.agentId === "antigravity")?.supportsModelOverride).toBe(false);
 	});
 });

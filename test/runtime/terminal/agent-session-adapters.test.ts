@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RUNTIME_AGENT_CATALOG } from "../../../src/core/agent-catalog";
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { resolveCreationStartupSettings } from "../../../src/core/creation-startup-settings";
+import { selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance } from "../../../src/core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
+import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../../../src/core/submitted-prompt-text-receipt-equality";
 import { renderTaskInitialPromptAuthoringAndStartupSettingsGuidance } from "../../../src/core/task-initial-prompt-authoring-and-startup-settings-guidance";
 import type * as TaskSessionStartDiagnosticsModule from "../../../src/diagnostics/task-session-start-diagnostics-logger";
 import { readSystemPromptSettings, saveSystemPromptSetting } from "../../../src/prompts/agent-system-prompt-settings";
@@ -98,12 +100,146 @@ it.each([
 			toolPermission,
 		});
 		expect(launch.args.includes("--dangerously-skip-permissions")).toBe(bypass);
-		expect(launch.args.filter((arg) => arg.startsWith("--prompt-interactive="))).toEqual([
-			`--prompt-interactive=${launch.startupPromptTextAsHandedToAgent}`,
-		]);
+		if (mode === "plan") {
+			// Plan Mode 下禁止走 --prompt-interactive=（agy 不展开 /plan <PLAN>），必须走 deferred TUI bracketed paste。
+			expect(launch.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+			expect(launch.deferredStartupPromptText).toBe(launch.startupPromptTextAsHandedToAgent);
+		} else {
+			expect(launch.args.filter((arg) => arg.startsWith("--prompt-interactive="))).toEqual([
+				`--prompt-interactive=${launch.startupPromptTextAsHandedToAgent}`,
+			]);
+			expect(launch.deferredStartupPromptText).toBeUndefined();
+		}
 		expect(launch.startupPromptTextAsHandedToAgent).toContain("Read the repository.");
 	},
 );
+
+it("delivers Antigravity startup prompt via deferred PTY paste when explicit --mode=plan or settings.agentMode=plan is passed", async () => {
+	const viaExplicitMode = await prepareAgentLaunch({
+		taskId: "agy-explicit-plan",
+		agentId: "antigravity",
+		args: ["--mode=plan"],
+		cwd: setupTempHome(),
+		prompt: "Plan the migration.",
+		startInPlanMode: false,
+	});
+	expect(viaExplicitMode.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+	expect(viaExplicitMode.deferredStartupPromptText).toContain("Plan the migration.");
+
+	const viaExplicitSettings = await prepareAgentLaunch({
+		taskId: "agy-settings-plan",
+		agentId: "antigravity",
+		args: ["--settings", JSON.stringify({ agentMode: "plan" })],
+		cwd: setupTempHome(),
+		prompt: "Plan via settings.",
+		startInPlanMode: false,
+	});
+	expect(viaExplicitSettings.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+	expect(viaExplicitSettings.deferredStartupPromptText).toContain("Plan via settings.");
+
+	const overriddenOutOfPlan = await prepareAgentLaunch({
+		taskId: "agy-override-ask",
+		agentId: "antigravity",
+		args: ["--mode=ask"],
+		cwd: setupTempHome(),
+		prompt: "Quick question.",
+		startInPlanMode: true,
+	});
+	expect(overriddenOutOfPlan.args.filter((arg) => arg.startsWith("--prompt-interactive="))).toEqual([
+		`--prompt-interactive=${overriddenOutOfPlan.startupPromptTextAsHandedToAgent}`,
+	]);
+	expect(overriddenOutOfPlan.deferredStartupPromptText).toBeUndefined();
+
+	// startInPlanMode: true 且未显式传 --mode 时，managedPrefixArgs 会注入 --mode=plan（优先级高于 --settings.agentMode），
+	// 因此即使 --settings 指定了其他 agentMode，仍必须走 deferred PTY 粘贴而非 --prompt-interactive=。
+	const settingsAskWithInjectedPlanFlag = await prepareAgentLaunch({
+		taskId: "agy-injected-plan-over-settings",
+		agentId: "antigravity",
+		args: ["--settings", JSON.stringify({ agentMode: "ask" })],
+		cwd: setupTempHome(),
+		prompt: "Plan despite settings.",
+		startInPlanMode: true,
+	});
+	expect(settingsAskWithInjectedPlanFlag.args).toContain("--mode=plan");
+	expect(settingsAskWithInjectedPlanFlag.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+	expect(settingsAskWithInjectedPlanFlag.deferredStartupPromptText).toContain("Plan despite settings.");
+});
+
+it("accepts Antigravity /plan prefix in transcript-based receipt confirmation and late native acceptance only for antigravity", () => {
+	expect(
+		areSubmittedPromptTextsEqualForReceiptConfirmation("/plan Read the repository.", "Read the repository.", {
+			agentId: "antigravity",
+		}),
+	).toBe(true);
+	expect(
+		areSubmittedPromptTextsEqualForReceiptConfirmation("/plan Read the repository.", "/plan Read the repository.", {
+			agentId: "antigravity",
+		}),
+	).toBe(true);
+	expect(
+		areSubmittedPromptTextsEqualForReceiptConfirmation(
+			"/plan /plan Read the repository.",
+			"/plan Read the repository.",
+			{
+				agentId: "antigravity",
+			},
+		),
+	).toBe(true);
+	expect(
+		areSubmittedPromptTextsEqualForReceiptConfirmation(
+			"/plan /plan Read the repository.",
+			"/plan Read the repository.",
+			{
+				agentId: "claude",
+			},
+		),
+	).toBe(false);
+	expect(
+		areSubmittedPromptTextsEqualForReceiptConfirmation("/plan Read the repository.", "Read the repository.", {
+			agentId: "claude",
+		}),
+	).toBe(false);
+	expect(
+		areSubmittedPromptTextsEqualForReceiptConfirmation("/plan Read the repository.", "Read the repository."),
+	).toBe(false);
+	expect(
+		areSubmittedPromptTextsEqualForReceiptConfirmation("/plan Other prompt.", "Read the repository.", {
+			agentId: "antigravity",
+		}),
+	).toBe(false);
+
+	const selected = selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance(
+		[
+			{
+				queueEntryId: "q-1",
+				text: "KANBAN_MAIN_SESSION_HANDOVER_REPORT:h1:report:0\n读取交接材料",
+				source: "user_chat",
+				deliveryState: "settled_failed",
+				enqueuedAt: 1000,
+				lastAttemptedAt: 1000,
+				managedDelivery: {
+					imageAttachmentCount: 0,
+					targetRuntimeSessionIncarnationId: "inc-1",
+					targetNativeSessionId: "native-1",
+					terminalDeliveryReceipt: {
+						status: "delivery_failed",
+						reason: "runtime_restarted_before_confirmation",
+						settledAt: 1200,
+					},
+				},
+			} as never,
+		],
+		{
+			runtimeSessionIncarnationId: "inc-1",
+			nativeSessionId: "native-1",
+			acceptedAtMs: 1500,
+			submittedPromptText: "/plan KANBAN_MAIN_SESSION_HANDOVER_REPORT:h1:report:0\n读取交接材料",
+			agentId: "antigravity",
+		},
+		60_000,
+	);
+	expect(selected?.queueEntryId).toBe("q-1");
+});
 
 it("keeps oversized Antigravity startup text out of argv for deferred PTY submission", async () => {
 	const prompt = "多行任务正文\n".repeat(10_000);
@@ -138,6 +274,33 @@ it("recognizes only an exact first native Antigravity input from the current pro
 		expect(readAntigravityStartupPromptEvidence({ ...evidence, processSpawnedAtMs: Date.now() + 60_000 })).toBe(
 			false,
 		);
+		// Expanded `/plan` slash-command item (~10 KiB payload) on a short prompt must still be accepted.
+		const encodeVarint = (value: number): Buffer => {
+			const bytes: number[] = [];
+			let remaining = value;
+			while (remaining >= 0x80) {
+				bytes.push((remaining & 0x7f) | 0x80);
+				remaining >>>= 7;
+			}
+			bytes.push(remaining);
+			return Buffer.from(bytes);
+		};
+		const expandedPlanItem = Buffer.from(`<PLAN>${"x".repeat(10 * 1024)}</PLAN>`);
+		const userInputWithExpandedPlan = Buffer.concat([
+			Buffer.from([0x12]),
+			encodeVarint(prompt.length),
+			prompt,
+			Buffer.from([0x1a]),
+			encodeVarint(expandedPlanItem.length),
+			expandedPlanItem,
+		]);
+		const expandedPayload = Buffer.concat([
+			Buffer.from([0x9a, 0x01]),
+			encodeVarint(userInputWithExpandedPlan.length),
+			userInputWithExpandedPlan,
+		]);
+		database.prepare("UPDATE steps SET step_payload = ?").run(expandedPayload);
+		expect(readAntigravityStartupPromptEvidence(evidence)).toBe(true);
 		database.prepare("UPDATE steps SET step_type = 15").run();
 		expect(readAntigravityStartupPromptEvidence(evidence)).toBe(false);
 	} finally {

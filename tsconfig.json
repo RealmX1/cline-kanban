@@ -14,7 +14,11 @@
     "scripts/run-affected-checks.ts",
     "scripts/profile-vitest-slow-files.ts",
     "scripts/run-incremental-full-check.ts",
-    "scripts/run-mainline-test-train.ts"
+    "scripts/run-mainline-test-train.ts",
+    "scripts/plan-base-branch-sync-validation.ts",
+    "scripts/run-sync-tier1-with-contract-guards.ts",
+    "scripts/trigger-mainline-test-train-debounced.ts",
+    "scripts/install-mainline-test-train-launchd.ts"
   ],
   "exclude": ["dist", "node_modules"]
 }

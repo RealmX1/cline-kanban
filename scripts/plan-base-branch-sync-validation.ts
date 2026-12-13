@@ -1,0 +1,379 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import {
+	type AffectedChecksJsonPlanInput,
+	computePolicySha256,
+	mainlineTestTrainPolicyFileSchema,
+	planBaseBranchSyncValidation,
+	resolveWebUiRuntimeSharedDependencyGraph,
+} from "../src/mainline-test-train/base-branch-sync-validation-planner";
+import {
+	hasLiveMainlineTrainOrCoordinatorOwner,
+	isLaunchdMainlineTrainAgentLoaded,
+	resolveCanonicalMainRepositoryRoot,
+} from "../src/mainline-test-train/mainline-test-train-debounced-trigger";
+import {
+	readMainlineTrainRunRecord,
+	readMainlineTrainWatermarks,
+} from "../src/mainline-test-train/mainline-test-train-watermark-store";
+import {
+	formatNativeRuntimeAbiFailureMessage,
+	probeExternalNodeExecutableAbi,
+	probeNativeRuntimeAbiCompatibility,
+	resolveSiblingNpmPath,
+} from "../src/mainline-test-train/native-runtime-abi-guard";
+import {
+	computeValidationRuntimeEnvironment,
+	resolveGitCommonDirectory,
+} from "../src/validation-cache/shared-validation-receipt-store";
+import { writeJsonAtomically } from "../src/validation-cache/validation-cache-io";
+
+interface PlannerCliArgs {
+	help: boolean;
+	baseRef: string;
+	writePlanPath: string | null;
+	ledgerId: string | null;
+	npmExecutablePath: string | null;
+	repairIncremental: boolean;
+	forceNonIncrementalFull: boolean;
+	requireFull: boolean;
+	highSemanticConflict: boolean;
+	allowDeferWhenTrainRed: boolean;
+	allowBootstrapTrigger: boolean;
+	json: boolean;
+}
+
+const USAGE_TEXT =
+	"用法：node --import tsx scripts/plan-base-branch-sync-validation.ts [--base-ref main] [--write-plan <path>] [--ledger <id>] [--npm-executable <path>] [--repair-incremental] [--force-non-incremental-full] [--require-full] [--high-semantic-conflict] [--allow-defer-when-train-red] [--allow-bootstrap-trigger] [--json]\n";
+
+function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
+	const next = argv[index + 1]?.trim();
+	if (!next || next.startsWith("--")) {
+		throw new Error(`参数 ${flagName} 缺少必填值`);
+	}
+	return next;
+}
+
+export function parsePlannerCliArgs(argv: readonly string[]): PlannerCliArgs {
+	const parsed: PlannerCliArgs = {
+		help: false,
+		baseRef: "main",
+		writePlanPath: null,
+		ledgerId: null,
+		npmExecutablePath: null,
+		repairIncremental: false,
+		forceNonIncrementalFull: false,
+		requireFull: false,
+		highSemanticConflict: false,
+		allowDeferWhenTrainRed: false,
+		allowBootstrapTrigger: false,
+		json: false,
+	};
+
+	for (let index = 0; index < argv.length; index++) {
+		const token = argv[index];
+		if (!token) continue;
+		if (token === "--help" || token === "-h") {
+			parsed.help = true;
+		} else if (token === "--base-ref") {
+			parsed.baseRef = requireNextValue(argv, index, "--base-ref");
+			index += 1;
+		} else if (token.startsWith("--base-ref=")) {
+			const val = token.slice("--base-ref=".length).trim();
+			if (!val) throw new Error("参数 --base-ref 不能为空");
+			parsed.baseRef = val;
+		} else if (token === "--write-plan") {
+			parsed.writePlanPath = requireNextValue(argv, index, "--write-plan");
+			index += 1;
+		} else if (token.startsWith("--write-plan=")) {
+			const val = token.slice("--write-plan=".length).trim();
+			if (!val) throw new Error("参数 --write-plan 不能为空");
+			parsed.writePlanPath = val;
+		} else if (token === "--ledger") {
+			parsed.ledgerId = requireNextValue(argv, index, "--ledger");
+			index += 1;
+		} else if (token.startsWith("--ledger=")) {
+			const val = token.slice("--ledger=".length).trim();
+			if (!val) throw new Error("参数 --ledger 不能为空");
+			parsed.ledgerId = val;
+		} else if (token === "--npm-executable") {
+			parsed.npmExecutablePath = requireNextValue(argv, index, "--npm-executable");
+			index += 1;
+		} else if (token.startsWith("--npm-executable=")) {
+			const val = token.slice("--npm-executable=".length).trim();
+			if (!val) throw new Error("参数 --npm-executable 不能为空");
+			parsed.npmExecutablePath = val;
+		} else if (token === "--repair-incremental") {
+			parsed.repairIncremental = true;
+		} else if (token === "--force-non-incremental-full") {
+			parsed.forceNonIncrementalFull = true;
+		} else if (token === "--require-full") {
+			parsed.requireFull = true;
+		} else if (token === "--high-semantic-conflict") {
+			parsed.highSemanticConflict = true;
+		} else if (token === "--allow-defer-when-train-red") {
+			parsed.allowDeferWhenTrainRed = true;
+		} else if (token === "--allow-bootstrap-trigger") {
+			parsed.allowBootstrapTrigger = true;
+		} else if (token === "--json") {
+			parsed.json = true;
+		} else {
+			throw new Error(`未知或不支持的参数：${token}（如需查看用法请传 --help）`);
+		}
+	}
+	return parsed;
+}
+
+function createCleanGitEnv(): NodeJS.ProcessEnv {
+	const cleaned: NodeJS.ProcessEnv = {};
+	for (const [key, value] of Object.entries(process.env)) {
+		if (key.startsWith("GIT_")) continue;
+		cleaned[key] = value;
+	}
+	cleaned.GIT_OPTIONAL_LOCKS = "0";
+	return cleaned;
+}
+
+function runGitCaptureOptional(repoRoot: string, args: readonly string[]): string | null {
+	try {
+		return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
+			cwd: repoRoot,
+			env: createCleanGitEnv(),
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		}).trim();
+	} catch {
+		return null;
+	}
+}
+
+function probeWorktreeDirtyStatusStrict(repoRoot: string): {
+	dirtyEntries: string[];
+	dirtyPaths: string[];
+} {
+	const raw = execFileSync("git", ["-c", "core.quotePath=false", "status", "--porcelain=v1", "-uall"], {
+		cwd: repoRoot,
+		env: createCleanGitEnv(),
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const dirtyEntries = raw
+		.split(/\r?\n/u)
+		.map((line) => line.trimEnd())
+		.filter((line) => line.length > 0)
+		.sort();
+	const dirtyPaths = dirtyEntries
+		.filter((line) => line.length >= 4)
+		.map((line) => line.slice(3).trim())
+		.filter(Boolean)
+		.sort();
+	return { dirtyEntries, dirtyPaths };
+}
+
+interface CandidateSnapshotCapture {
+	fixedBaseCommitSha: string | null;
+	candidateHeadSha: string | null;
+	candidateTreeOid: string | null;
+	dirtyEntries: string[];
+	dirtyPaths: string[];
+	rawPolicyText: string;
+	policySha256: string;
+}
+
+function captureCandidateSnapshot(repoRoot: string, baseRef: string, policyPath: string): CandidateSnapshotCapture {
+	if (!existsSync(policyPath)) {
+		throw new Error(`找不到基线列车策略文件：${policyPath}`);
+	}
+	const rawPolicyText = readFileSync(policyPath, "utf8");
+	const policySha256 = computePolicySha256(rawPolicyText);
+	// 与 mainline-test-train-runner.ts / debounced-trigger.ts 同口径：优先解析本地分支 refs/heads/<baseRef>
+	const fixedBaseCommitSha =
+		runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `refs/heads/${baseRef}^{commit}`]) ??
+		runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", `${baseRef}^{commit}`]);
+	const candidateHeadSha = runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", "HEAD^{commit}"]);
+	const candidateTreeOid = runGitCaptureOptional(repoRoot, ["rev-parse", "--verify", "HEAD^{tree}"]);
+	const { dirtyEntries, dirtyPaths } = probeWorktreeDirtyStatusStrict(repoRoot);
+	return {
+		fixedBaseCommitSha,
+		candidateHeadSha,
+		candidateTreeOid,
+		dirtyEntries,
+		dirtyPaths,
+		rawPolicyText,
+		policySha256,
+	};
+}
+
+function assertCandidateSnapshotsMatch(before: CandidateSnapshotCapture, after: CandidateSnapshotCapture): void {
+	if (
+		before.fixedBaseCommitSha !== after.fixedBaseCommitSha ||
+		before.candidateHeadSha !== after.candidateHeadSha ||
+		before.candidateTreeOid !== after.candidateTreeOid ||
+		before.dirtyEntries.join("\0") !== after.dirtyEntries.join("\0") ||
+		before.policySha256 !== after.policySha256
+	) {
+		throw new Error(
+			"工作树状态、策略文件或基准分支在影响面规划期间发生变更（TOCTOU 漂移），拒绝写出失配的 validation-plan，请在稳定候选上重新执行 sync:plan-validation。",
+		);
+	}
+}
+
+function invokeAffectedChecksJsonPlan(repoRoot: string, baseRef: string): AffectedChecksJsonPlanInput {
+	// 直接使用当前已通过 ABI 护栏的 process.execPath 调起 scripts/run-affected-checks.ts，
+	// 严禁经 npm run 避免横幅污染 stdout JSON，且显式使用真实参数 --base。
+	const scriptPath = join(repoRoot, "scripts", "run-affected-checks.ts");
+	const stdout = execFileSync(process.execPath, ["--import", "tsx", scriptPath, "--json-plan", "--base", baseRef], {
+		cwd: repoRoot,
+		env: createCleanGitEnv(),
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return JSON.parse(stdout) as AffectedChecksJsonPlanInput;
+}
+
+async function main(): Promise<void> {
+	const args = parsePlannerCliArgs(process.argv.slice(2));
+	if (args.help) {
+		process.stdout.write(USAGE_TEXT);
+		return;
+	}
+
+	const abiProbe = probeNativeRuntimeAbiCompatibility();
+	if (!abiProbe.compatible) {
+		process.stderr.write(formatNativeRuntimeAbiFailureMessage("sync:plan-validation", abiProbe));
+		process.exit(2);
+	}
+
+	const repoRoot = resolve(process.cwd());
+	const policyPath = join(repoRoot, "test", "mainline-test-train-policy.json");
+
+	let npmExecutablePath: string;
+	if (args.npmExecutablePath) {
+		const trimmedNpm = args.npmExecutablePath.trim();
+		if (!trimmedNpm.includes("/") && !trimmedNpm.includes("\\")) {
+			throw new Error(
+				`参数 --npm-executable 必须指定显式的绝对或相对路径（包含路径分隔符），不接受裸命令名：${trimmedNpm}`,
+			);
+		}
+		const resolvedNpmPath = resolve(trimmedNpm);
+		if (!existsSync(resolvedNpmPath)) {
+			throw new Error(`指定的 --npm-executable 不存在：${resolvedNpmPath}`);
+		}
+		const siblingNodePath = join(dirname(resolvedNpmPath), process.platform === "win32" ? "node.exe" : "node");
+		if (!existsSync(siblingNodePath)) {
+			throw new Error(`--npm-executable 同目录下未找到配套 Node 可执行文件：${siblingNodePath}`);
+		}
+		const externalAbiProbe = probeExternalNodeExecutableAbi(siblingNodePath, repoRoot);
+		if (!externalAbiProbe.compatible) {
+			process.stderr.write(formatNativeRuntimeAbiFailureMessage("sync:plan-validation", externalAbiProbe));
+			process.exit(2);
+		}
+		npmExecutablePath = resolvedNpmPath;
+	} else {
+		npmExecutablePath =
+			resolveSiblingNpmPath(process.execPath) ||
+			join(dirname(process.execPath), process.platform === "win32" ? "npm.cmd" : "npm");
+	}
+
+	const gitCommonDirectory = resolveGitCommonDirectory(repoRoot);
+	const mainRepositoryRoot = resolveCanonicalMainRepositoryRoot(repoRoot, gitCommonDirectory);
+	const runtimeEnv = computeValidationRuntimeEnvironment(repoRoot, { dependencyScope: "root" });
+
+	// 前后双采候选快照（含策略文件 SHA 与完整 porcelain 行），防止规划期间 HEAD/baseRef/工作树/策略切换导致影响面分析失配
+	const snapshotBefore = captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
+	const affectedPlan = invokeAffectedChecksJsonPlan(repoRoot, snapshotBefore.fixedBaseCommitSha ?? args.baseRef);
+	const webRuntimeGraph = resolveWebUiRuntimeSharedDependencyGraph(repoRoot);
+	const snapshotAfter = captureCandidateSnapshot(repoRoot, args.baseRef, policyPath);
+	assertCandidateSnapshotsMatch(snapshotBefore, snapshotAfter);
+
+	const policy = mainlineTestTrainPolicyFileSchema.parse(JSON.parse(snapshotAfter.rawPolicyText));
+	const policySha256 = snapshotAfter.policySha256;
+
+	const watermarks = await readMainlineTrainWatermarks({
+		gitCommonDirectory,
+		baseRef: args.baseRef,
+	});
+	const watermark = watermarks?.watermarksByPlatform[runtimeEnv.platformKey] ?? null;
+	const latestRunId = watermarks?.latestRunIdByPlatform[runtimeEnv.platformKey] ?? null;
+	const latestRun = latestRunId ? await readMainlineTrainRunRecord({ gitCommonDirectory, runId: latestRunId }) : null;
+
+	const activeTrainLockPresent = hasLiveMainlineTrainOrCoordinatorOwner({
+		gitCommonDirectory,
+		baseRef: args.baseRef,
+		platformKey: runtimeEnv.platformKey,
+	});
+	const launchdAgentLoaded = isLaunchdMainlineTrainAgentLoaded({
+		expectedMainRepositoryRoot: mainRepositoryRoot,
+		expectedBaseRef: args.baseRef,
+	});
+
+	const decision = planBaseBranchSyncValidation({
+		policy,
+		policySha256,
+		affectedPlan,
+		candidateBinding: {
+			baseRef: args.baseRef,
+			fixedBaseCommitSha: snapshotAfter.fixedBaseCommitSha,
+			candidateHeadSha: snapshotAfter.candidateHeadSha,
+			candidateTreeOid: snapshotAfter.candidateTreeOid,
+			worktreeDirty: snapshotAfter.dirtyPaths.length > 0,
+			dirtyPaths: snapshotAfter.dirtyPaths,
+		},
+		trainReadiness: {
+			platformKey: runtimeEnv.platformKey,
+			osPlatform: runtimeEnv.osPlatform,
+			cpuArch: runtimeEnv.cpuArch,
+			watermark,
+			latestRun,
+			activeTrainLockPresent,
+			launchdAgentLoaded,
+			allowBootstrapTrigger: args.allowBootstrapTrigger,
+			allowDeferWhenTrainRed: args.allowDeferWhenTrainRed,
+		},
+		webRuntimeDirectEntryPaths: webRuntimeGraph.directEntryPaths,
+		webRuntimeDependencyGraph: webRuntimeGraph.dependencyToDirectEntries,
+		npmExecutablePath,
+		worktreeRootPath: repoRoot,
+		ledgerId: args.ledgerId ?? undefined,
+		requireFull: args.requireFull,
+		highSemanticConflict: args.highSemanticConflict,
+		repairIncremental: args.repairIncremental,
+		forceNonIncrementalFull: args.forceNonIncrementalFull,
+	});
+
+	if (args.writePlanPath) {
+		await writeJsonAtomically(resolve(args.writePlanPath), decision.validationPlan);
+	}
+
+	if (args.json) {
+		process.stdout.write(`${JSON.stringify(decision, null, 2)}\n`);
+		return;
+	}
+
+	process.stdout.write(
+		`${[
+			`[sync:plan-validation] route=${decision.route} platform=${runtimeEnv.platformKey}`,
+			`  baseRef=${args.baseRef} fixedBase=${snapshotAfter.fixedBaseCommitSha?.slice(0, 9) ?? "null"} candidateTree=${snapshotAfter.candidateTreeOid?.slice(0, 9) ?? "null"} dirty=${snapshotAfter.dirtyPaths.length > 0}`,
+			`  webTypecheckAffected=${decision.webTypecheckAffected} webRuntimeAffected=${decision.webRuntimeAffected} checkTaskEntersHeavyTestPool=${decision.checkTaskEntersHeavyTestPool}`,
+			`  recommendedRequiredValidationCoverage: ${decision.recommendedRequiredValidationCoverage.join(", ")}`,
+			...decision.reasons.map((reason) => `  - ${reason}`),
+			...decision.warnings.map((warning) => `  ! ${warning}`),
+			`  recommendedSyncFlags (WS3): ${decision.recommendedSyncFlags.join(" ")}`,
+			...(decision.recommendedPostHandbackAction
+				? [`  recommendedPostHandbackAction: ${decision.recommendedPostHandbackAction}`]
+				: []),
+			...(args.writePlanPath ? [`  wrotePlan: ${resolve(args.writePlanPath)}`] : []),
+		].join("\n")}\n`,
+	);
+}
+
+const currentFilePath = fileURLToPath(import.meta.url);
+if (process.argv[1] && resolve(process.argv[1]) === resolve(currentFilePath)) {
+	void main().catch((error: unknown) => {
+		process.stderr.write(`[sync:plan-validation] 失败：${error instanceof Error ? error.message : String(error)}\n`);
+		process.exit(1);
+	});
+}

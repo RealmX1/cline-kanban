@@ -5,13 +5,28 @@ export function normalizeSubmittedPromptTextForReceiptEquality(text: string): st
 	return text.replace(/\r\n?/g, "\n").trim();
 }
 
+export function listNormalizedSubmittedPromptTextCandidatesForAgentReceiptMatching(
+	nativeSubmittedPromptText: string,
+	options?: { agentId?: string | null },
+): string[] {
+	const normalizedNative = normalizeSubmittedPromptTextForReceiptEquality(nativeSubmittedPromptText);
+	// Antigravity (`agy --mode=plan`) 在 TUI 交互提交时会自动在转录正文前附加一层 `/plan `
+	// （与 SQLite steps[0] 证据及 backlog 初始启动补证口径一致，不排斥原正文已以 `/plan ` 开头）。
+	if (options?.agentId === "antigravity" && normalizedNative.startsWith("/plan ")) {
+		return [normalizedNative, normalizedNative.slice("/plan ".length)];
+	}
+	return [normalizedNative];
+}
+
 export function areSubmittedPromptTextsEqualForReceiptConfirmation(
 	nativeSubmittedPromptText: string | undefined,
 	receiptPromptText: string | undefined,
+	options?: { agentId?: string | null },
 ): boolean {
 	if (nativeSubmittedPromptText === undefined || receiptPromptText === undefined) return false;
-	return (
-		normalizeSubmittedPromptTextForReceiptEquality(nativeSubmittedPromptText) ===
-		normalizeSubmittedPromptTextForReceiptEquality(receiptPromptText)
-	);
+	const normalizedReceipt = normalizeSubmittedPromptTextForReceiptEquality(receiptPromptText);
+	return listNormalizedSubmittedPromptTextCandidatesForAgentReceiptMatching(
+		nativeSubmittedPromptText,
+		options,
+	).includes(normalizedReceipt);
 }

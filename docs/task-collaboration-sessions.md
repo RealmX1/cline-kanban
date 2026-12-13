@@ -212,7 +212,7 @@ Task、Backlog 编辑、Peer 与 By the way 共用非模态浮窗、名称候选
 
 新建默认全部允许，By the way 另有持续只读角色限制。Peer 和 By the way 的 Plan 偏好独立保存，初始关闭；它们不继承宿主临时模型或 profile。`create` 和 `--preview` 返回 `resolvedSettings` 及来源，分别说明请求权限、Harness 映射、profile 和角色限制。模型选择实际到达 PTY argv 或 ACP `session/set_config_option`，先于首条 prompt；恢复继续使用自身原生身份和快照。
 
-CLI `task create` 与 `task conversation-session create` 必须显式传 `--start-in-plan-mode true|false`；侧会话还支持 `--model`、`--profile`、`--task-agent-permission-mode`、`--transport`、`--name` 和无创建副作用的 `--preview`。`conversation-session rename` 按宿主 incarnation、会话 ID 和名称版本更新主题名，不修改宿主标题。
+CLI `task create`、`task conversation-session create` 与 `task conversation-session split-to-independent-task`（实际创建时）必须显式传 `--start-in-plan-mode true|false`；侧会话还支持 `--model`、`--profile`、`--task-agent-permission-mode`、`--transport`、`--name` 和无创建副作用的 `--preview`。`conversation-session rename` 按宿主 incarnation、会话 ID 和名称版本更新主题名，不修改宿主标题。将侧会话分出独立任务时，Claude、Codex 与 Antigravity 均支持原生历史分叉冻结不可变种子；完整继承来源会话模式下 Task Name 与 Initial Prompt 均可留空（留空标题自动推导并异步 AI 回填，留空 Initial Prompt 直接以继承后的完整历史打开会话），CLI 可用 `task conversation-session split-to-independent-task`（支持 `--idempotency-key` / `--prepare-only`）与 `list-independent-tasks`。
 
 草稿和冻结提交按项目、宿主 incarnation、角色及草稿身份持久保存。请求发送前保存幂等键；刷新或响应丢失先查原创建记录，再在确证未受理时提交相同冻结请求。明确未创建的失败允许修正，未知启动保持原身份。背景导航不改变目标。
 
