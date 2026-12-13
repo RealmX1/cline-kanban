@@ -222,23 +222,9 @@ const runtimeTrimmedNonEmptyStringSchema = z
 	.transform((value) => value.trim())
 	.pipe(z.string().min(1));
 
-export const runtimeAgentIdSchema = z.enum([
-	"claude",
-	"codex",
-	"gemini",
-	"opencode",
-	"droid",
-	"kiro",
-	"cline",
-	"cursor",
-	"kimi",
-	// oh-my-pi（CLI 名 omp）。它不是 PTY 终端 agent：Kanban 通过 ACP（Agent Client Protocol,
-	// JSON-RPC over stdio）与 `omp acp` 通话，会话状态由结构化 SessionUpdate 驱动而非刮 TUI。
-	// 见 src/acp-client-session/。
-	"omp",
-	"antigravity",
-]);
-export type RuntimeAgentId = z.infer<typeof runtimeAgentIdSchema>;
+import { type RuntimeAgentId, runtimeAgentIdSchema } from "./runtime-agent-id-schema";
+
+export { type RuntimeAgentId, runtimeAgentIdSchema };
 // 哪些 terminal agent 有「模型选择器」这条通道：Kanban 能探测出它的模型目录、并在启动时把选中的
 // model id 传给 CLI。
 export const runtimeTerminalAgentModelSelectionAgentIdSchema = z.enum(["claude", "codex", "cursor", "kimi", "omp"]);
@@ -291,16 +277,6 @@ export const runtimeTaskAgentSessionInitializationSchema = z
 				code: z.ZodIssueCode.custom,
 				path: ["sourceSessionReuseMode"],
 				message: "Cursor Agent does not support forking existing sessions.",
-			});
-		}
-		if (
-			initialization.sourceAgentId === "antigravity" &&
-			initialization.sourceSessionReuseMode === "fork_existing_session"
-		) {
-			ctx.addIssue({
-				code: z.ZodIssueCode.custom,
-				path: ["sourceSessionReuseMode"],
-				message: "Google Antigravity does not support forking existing sessions.",
 			});
 		}
 	});
@@ -695,7 +671,7 @@ export const runtimeBoardCardSchema = z
 				...(clineSettings !== undefined ? { clineSettings } : {}),
 				...(taskCommentEntries !== undefined ? { taskCommentEntries } : {}),
 				...(taskAgentSessionInitialization !== undefined ? { taskAgentSessionInitialization } : {}),
-				title: resolveTaskTitle(card.title, card.prompt),
+				title: resolveTaskTitle(card.title, card.prompt || card.taskDescription?.trim() || ""),
 			};
 		},
 	);
@@ -2790,6 +2766,9 @@ export const runtimeProjectSummarySchema = z.object({
 			// 是否允许本实例把它的任务认领过来（跨实例认领），与档位独立。
 			releasesTasksToPeerInstances: z.boolean().nullable().optional(),
 			peerProtocolVersionCompatible: z.boolean().nullable().optional(),
+			// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时为 null/undefined）。
+			defaultAgentId: runtimeAgentIdSchema.nullable().optional(),
+			installedAgentIds: z.array(runtimeAgentIdSchema).optional(),
 			// 细粒度不可达归因（如区分本机转发隧道端口未监听 vs 远端所属实例不可达 vs TLS 证书不匹配），供界面与 83e8f 展示。
 			reachabilityFailureReasonCode: peerKanbanInstanceReachabilityFailureReasonCodeSchema.nullable().optional(),
 			// 当前活跃端点、多端点数量、传输安全模式与状态流通道类型，供 83e8f 与断连横幅展示及切换。
@@ -4839,10 +4818,77 @@ export type RuntimeAgentSessionPtyHostEnablementPreference = z.infer<
 export const DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES = 60;
 export const runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema = z.number().int().positive();
 
+export const DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE = "600K";
+// Antigravity CLI (`agy`) parses token thresholds within signed 32-bit integer range (rejects 2^32 and above).
+const MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS = 2_147_483_647;
+
+const ANTIGRAVITY_AUTO_COMPACT_TOKEN_COUNT_PATTERN = /^\d+$/;
+const ANTIGRAVITY_AUTO_COMPACT_SHORTHAND_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)([kKmM])$/;
+const ANTIGRAVITY_AUTO_COMPACT_PERCENT_PATTERN = /^(?:\d+(?:\.\d+)?|\.\d+)%$/;
+
+function stripLeadingZerosFromDecimalLiteral(raw: string): string {
+	const [integerPart = "", fractionalPart] = raw.split(".");
+	const normalizedInteger = integerPart.replace(/^0+(?=\d)/, "") || "0";
+	return fractionalPart !== undefined ? `${normalizedInteger}.${fractionalPart}` : normalizedInteger;
+}
+
+export function normalizeAntigravityAutoCompactOverride(value: string): string | null {
+	const trimmed = value.trim();
+	if (!trimmed) {
+		return null;
+	}
+	if (ANTIGRAVITY_AUTO_COMPACT_TOKEN_COUNT_PATTERN.test(trimmed)) {
+		const parsed = Number(trimmed);
+		return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS
+			? String(parsed)
+			: null;
+	}
+	const shorthandMatch = ANTIGRAVITY_AUTO_COMPACT_SHORTHAND_PATTERN.exec(trimmed);
+	if (shorthandMatch?.[1]) {
+		const rawNumber = trimmed.slice(0, -1);
+		const suffix = shorthandMatch[1].toUpperCase();
+		const numeric = Number(rawNumber);
+		const multiplier = suffix === "M" ? 1_000_000 : 1_000;
+		const resolvedTokens = numeric * multiplier;
+		if (
+			!Number.isFinite(numeric) ||
+			numeric <= 0 ||
+			!Number.isFinite(resolvedTokens) ||
+			resolvedTokens < 1 ||
+			resolvedTokens > MAX_ANTIGRAVITY_AUTO_COMPACT_TOKENS
+		) {
+			return null;
+		}
+		return `${stripLeadingZerosFromDecimalLiteral(rawNumber)}${suffix}`;
+	}
+	if (ANTIGRAVITY_AUTO_COMPACT_PERCENT_PATTERN.test(trimmed)) {
+		const rawNumber = trimmed.slice(0, -1);
+		const numeric = Number(rawNumber);
+		if (!Number.isFinite(numeric) || numeric <= 0 || numeric > 100) {
+			return null;
+		}
+		return `${stripLeadingZerosFromDecimalLiteral(rawNumber)}%`;
+	}
+	return null;
+}
+
+export const runtimeAntigravityAutoCompactOverrideSchema = z
+	.string()
+	.transform((value) => value.trim())
+	.refine((value) => normalizeAntigravityAutoCompactOverride(value) !== null, {
+		message:
+			"Must be a positive token count (e.g. 600000), K/M shorthand (e.g. 600K, 0.5M), or percentage (e.g. 80%).",
+	})
+	.transform((value) => normalizeAntigravityAutoCompactOverride(value) as string);
+
 export const runtimeConfigResponseSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
+	// 当全局 config.json 尚未显式配置该键、且宿主进程环境里存在非空 AGY_CLI_AUTO_COMPACT_OVERRIDE 时暴露给界面，
+	// 让设置页展示真实生效值并允许用户直接显式保存以覆盖宿主变量。
+	antigravityAutoCompactOverrideAmbientEnvValue: z.string().nullable().optional(),
 	selectedAgentId: runtimeAgentIdSchema,
 	selectedShortcutLabel: z.string().nullable(),
 	agentAutonomousModeEnabled: z.boolean(),
@@ -4877,6 +4923,7 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
 	selectedAgentId: runtimeAgentIdSchema.optional(),
 	selectedShortcutLabel: z.string().nullable().optional(),
 	agentAutonomousModeEnabled: z.boolean().optional(),

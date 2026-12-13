@@ -53,7 +53,7 @@ import { joinTaskMessageDeliveryFailureDetail } from "../core/programmatic-messa
 import { buildKanbanRuntimeUrl, getKanbanRuntimeOrigin, getRuntimeFetch } from "../core/runtime-endpoint";
 import { resolveSessionFacets } from "../core/session-activity";
 import { DEFAULT_TASK_AGENT_PERMISSION_MODE } from "../core/task-agent-permission-mode";
-import { resolveTaskDescriptionLastUpdatedAt } from "../core/task-board-mutations";
+import { doesTaskCardAllowEmptyPrompt, resolveTaskDescriptionLastUpdatedAt } from "../core/task-board-mutations";
 import { buildTaskAgentSessionInitialization } from "../core/task-card-field-patch-resolution";
 import {
 	resolveTaskClosureOutcomeForBoardColumn,
@@ -127,6 +127,7 @@ import {
 } from "./task-create-effective-settings-resolution";
 import { registerTaskExternalWorkflowCommands } from "./task-external-workflow";
 import { registerTaskIncidentHistoryCommand } from "./task-incident-history";
+import { registerTaskMainSessionHandoverCommands } from "./task-main-session-handover";
 import { registerTaskPeerClaimCommands } from "./task-peer-claim";
 import { registerTaskRvfHistoryCommand } from "./task-rvf-history";
 import { registerTaskVisualizationCommand } from "./task-visualization";
@@ -1058,6 +1059,7 @@ function toTaskCreateRequestedSettings(input: TaskCreateCommandInput): TaskCreat
 	return {
 		modelId: input.modelId,
 		title: input.title,
+		taskDescription: input.taskDescription,
 		prompt: input.prompt,
 		baseRef: input.baseRef,
 		startInPlanMode: input.startInPlanMode,
@@ -1070,6 +1072,24 @@ function toTaskCreateRequestedSettings(input: TaskCreateCommandInput): TaskCreat
 		worktreeMode: input.worktreeMode,
 		prepFilePath: input.prepFilePath,
 	};
+}
+
+function assertTaskCreatePromptAllowedForResolvedSettings(
+	input: TaskCreateCommandInput,
+	effectiveAgentId: RuntimeAgentId,
+): void {
+	if (input.prompt.trim()) return;
+	if (
+		!doesTaskCardAllowEmptyPrompt({
+			agentId: effectiveAgentId,
+			taskAgentSessionInitialization: input.taskAgentSessionInitialization,
+			parentSessionId: input.parentSessionId,
+		})
+	) {
+		throw new Error(
+			"task create requires --prompt unless --agent-session-initialization-id (or a valid Codex --parent-session-id UUID) is provided.",
+		);
+	}
 }
 
 /**
@@ -1110,6 +1130,7 @@ async function previewTaskCreate(input: TaskCreateCommandInput): Promise<JsonRec
 		runtimeConfig: await loadRuntimeConfig(workspaceRepoPath),
 		requested: toTaskCreateRequestedSettings(input),
 	});
+	assertTaskCreatePromptAllowedForResolvedSettings(input, effectiveSettings.resolvedSettings.effectiveAgentId.value);
 
 	return {
 		ok: true,
@@ -1153,6 +1174,7 @@ async function createTask(input: TaskCreateCommandInput): Promise<JsonRecord> {
 		runtimeConfig,
 		requested: toTaskCreateRequestedSettings(input),
 	});
+	assertTaskCreatePromptAllowedForResolvedSettings(input, effectiveSettings.resolvedSettings.effectiveAgentId.value);
 
 	// 指纹校验排在运行时建卡调用之前，失败时不产生业务写入。
 	const expectedFingerprint = (input.expectResolvedSettingsFingerprint ?? "").trim();
@@ -1882,6 +1904,22 @@ async function trashTask(input: {
 	};
 }
 
+export function maybeFormatPeerInstanceDeleteUnsupportedError(
+	error: unknown,
+	owningInstanceDisplayName: string,
+): Error | null {
+	const code = (error as { data?: { code?: unknown } | null } | null)?.data?.code;
+	const rawMessage = (error as { message?: unknown } | null)?.message;
+	const message = typeof rawMessage === "string" && rawMessage.trim().length > 0 ? rawMessage : toErrorMessage(error);
+	if (code === "FORBIDDEN" && message.includes("这个操作不对其他实例开放")) {
+		return new Error(
+			`所属实例「${owningInstanceDisplayName}」拒绝了跨实例永久删除（${message}）。该所属实例可能仍在运行不支持跨实例单卡删除的旧版本，请先升级所属实例后再试，或直接在所属实例上执行。`,
+			{ cause: error },
+		);
+	}
+	return null;
+}
+
 async function deleteTaskCommand(input: {
 	cwd: string;
 	taskId?: string;
@@ -1889,29 +1927,70 @@ async function deleteTaskCommand(input: {
 	projectPath?: string;
 }): Promise<JsonRecord> {
 	const target = resolveTaskCommandTarget(input, "task delete");
-	const workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
-	const workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+	const peerInstanceTarget = getActivePeerInstanceTaskTarget();
+	let workspaceRepoPath: string;
+	let workspaceId: string;
+	let expectedTaskIncarnationCreatedAtEpochMsByTaskId: Record<string, number> | undefined;
+	if (peerInstanceTarget) {
+		if (input.projectPath?.trim()) {
+			throw new Error("--project-path 指本机项目，不能与 --instance 一起使用。");
+		}
+		if (target.kind !== "task") {
+			throw new Error("跨实例 kanban task delete 只支持按 --task-id 删单张卡，不支持 --column 整列清空。");
+		}
+		if (peerInstanceTarget.expectedTaskIncarnationCreatedAtEpochMs === null) {
+			throw new Error(
+				"跨实例 kanban task delete 必须提供 --expect-task-incarnation <createdAt> 核对创建代次（见 kanban task get --instance … 输出的 task.createdAt）。",
+			);
+		}
+		workspaceId = peerInstanceTarget.qualifiedWorkspaceId;
+		workspaceRepoPath = peerInstanceTarget.workspaceLabel;
+		expectedTaskIncarnationCreatedAtEpochMsByTaskId = {
+			[target.taskId]: peerInstanceTarget.expectedTaskIncarnationCreatedAtEpochMs,
+		};
+	} else {
+		workspaceRepoPath = await resolveWorkspaceRepoPath(input.projectPath, input.cwd);
+		workspaceId = await resolveRegisteredRuntimeWorkspaceId(workspaceRepoPath);
+	}
 	const runtimeClient = createRuntimeTrpcClient(workspaceId);
 	// 整条收尾链（board 删卡 → 清编辑草稿 → 清排队 prompt → 停会话 → 删 worktree → 最后批删 turn checkpoint ref）
 	// 都在 runtime 的 taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup 里按这个顺序执行。
-	const deleted = await runtimeClient.taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup.mutate({
-		permanentlyDeletedTaskCardSelection:
-			target.kind === "task"
-				? {
-						permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
-						selectedTaskIds: [target.taskId],
-					}
-				: {
-						permanentlyDeletedTaskCardSelectionKind: "every_task_card_in_board_column",
-						selectedBoardColumnId: target.column,
-					},
-	});
+	let deleted: Awaited<
+		ReturnType<typeof runtimeClient.taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup.mutate>
+	>;
+	try {
+		deleted = await runtimeClient.taskCardAction.permanentlyDeleteTaskCardsWithFullResourceCleanup.mutate({
+			...(expectedTaskIncarnationCreatedAtEpochMsByTaskId
+				? { expectedTaskIncarnationCreatedAtEpochMsByTaskId }
+				: {}),
+			permanentlyDeletedTaskCardSelection:
+				target.kind === "task"
+					? {
+							permanentlyDeletedTaskCardSelectionKind: "task_cards_selected_by_task_id",
+							selectedTaskIds: [target.taskId],
+						}
+					: {
+							permanentlyDeletedTaskCardSelectionKind: "every_task_card_in_board_column",
+							selectedBoardColumnId: target.column,
+						},
+		});
+	} catch (error) {
+		if (peerInstanceTarget) {
+			const upgradeHintError = maybeFormatPeerInstanceDeleteUnsupportedError(
+				error,
+				peerInstanceTarget.owningInstance.displayName,
+			);
+			if (upgradeHintError) throw upgradeHintError;
+		}
+		throw error;
+	}
 	const permanentlyDeletedTaskCards = deleted.permanentlyDeletedTaskCards;
 
 	if (permanentlyDeletedTaskCards.length === 0) {
 		return {
 			ok: true,
 			workspacePath: workspaceRepoPath,
+			...describePeerInstanceTargetForOutput(peerInstanceTarget),
 			column: target.kind === "column" ? target.column : null,
 			deletedTasks: [],
 			count: 0,
@@ -1921,6 +2000,7 @@ async function deleteTaskCommand(input: {
 	return {
 		ok: true,
 		workspacePath: workspaceRepoPath,
+		...describePeerInstanceTargetForOutput(peerInstanceTarget),
 		column: target.kind === "column" ? target.column : null,
 		deletedTasks: permanentlyDeletedTaskCards.map(
 			({
@@ -2844,6 +2924,11 @@ export function registerTaskCommand(program: Command): void {
 		createClient: createRuntimeTrpcClient,
 		run: runTaskCommand,
 	});
+	registerTaskMainSessionHandoverCommands(task, {
+		resolveWorkspace: resolveWorkspaceIdForInjectedTaskSubcommands,
+		createClient: createRuntimeTrpcClient,
+		run: runTaskCommand,
+	});
 	registerTaskPeerClaimCommands(task, {
 		resolveWorkspace: async (projectPath) =>
 			resolveRegisteredRuntimeWorkspaceId(await resolveWorkspaceRepoPath(projectPath, process.cwd())),
@@ -3193,7 +3278,10 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 		.option("--description <text>", "独立任务简介：问题、范围与当前方案。")
 		.option("--backlog-task-start-readiness-conditions-text <text>", "适合开启的条件；自然语言声明，空字符串清除。")
 		.option("--model <id>", "单次模型覆盖，缺省采用 Agent 当前默认配置。")
-		.requiredOption("--prompt <text>", "Task prompt text.")
+		.option(
+			"--prompt <text>",
+			"Task prompt text (optional when --agent-session-initialization-id or --parent-session-id is provided).",
+		)
 		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
 		.option("--base-ref <branch>", "Task base branch/ref.")
 		.option("--start-in-plan-mode [value]", "创建必须显式选择 true 或 false；单独旗标表示 true。")
@@ -3235,7 +3323,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				title?: string;
 				description?: string;
 				backlogTaskStartReadinessConditionsText?: string;
-				prompt: string;
+				prompt?: string;
 				projectPath?: string;
 				baseRef?: string;
 				startInPlanMode?: unknown;
@@ -3253,13 +3341,38 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				verbose?: boolean;
 			}) => {
 				await runTaskCommand(async () => {
+					const taskAgentSessionInitialization =
+						buildTaskAgentSessionInitialization({
+							agentId: parseAgentId(options.agentId),
+							sourceSessionId: options.agentSessionInitializationId?.trim() || undefined,
+							sourceSessionReuseMode: options.agentSessionInitializationMode
+								? runtimeTaskAgentSessionInitializationReuseModeSchema.parse(
+										options.agentSessionInitializationMode,
+									)
+								: undefined,
+						}) ?? undefined;
+					const parentSessionId = options.parentSessionId?.trim() || undefined;
+					const prompt = options.prompt ?? "";
+					const parsedAgentId = parseAgentId(options.agentId) ?? undefined;
+					if (
+						!prompt.trim() &&
+						!doesTaskCardAllowEmptyPrompt({
+							agentId: parsedAgentId,
+							taskAgentSessionInitialization,
+							parentSessionId,
+						})
+					) {
+						throw new Error(
+							"task create requires --prompt unless --agent-session-initialization-id (or a valid Codex --parent-session-id UUID) is provided.",
+						);
+					}
 					const taskCreateCommandInput: TaskCreateCommandInput = {
 						modelId: options.model,
 						cwd: process.cwd(),
 						title: options.title,
 						taskDescription: options.description,
 						backlogTaskStartReadinessConditionsText: options.backlogTaskStartReadinessConditionsText,
-						prompt: options.prompt,
+						prompt,
 						projectPath: options.projectPath,
 						baseRef: options.baseRef,
 						startInPlanMode: parseOptionalBooleanOption(options.startInPlanMode, "--start-in-plan-mode"),
@@ -3267,17 +3380,8 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 						autoReviewEnabled: parseOptionalBooleanOption(options.autoReviewEnabled, "--auto-review-enabled"),
 						autoReviewMode: options.autoReviewMode,
 						agentId: parseAgentId(options.agentId) ?? undefined,
-						taskAgentSessionInitialization:
-							buildTaskAgentSessionInitialization({
-								agentId: parseAgentId(options.agentId),
-								sourceSessionId: options.agentSessionInitializationId?.trim() || undefined,
-								sourceSessionReuseMode: options.agentSessionInitializationMode
-									? runtimeTaskAgentSessionInitializationReuseModeSchema.parse(
-											options.agentSessionInitializationMode,
-										)
-									: undefined,
-							}) ?? undefined,
-						parentSessionId: options.parentSessionId?.trim() || undefined,
+						taskAgentSessionInitialization,
+						parentSessionId,
 						worktreeMode: parseWorktreeMode(options.worktreeMode),
 						prepFilePath: options.prepFilePath?.trim() || undefined,
 						expectResolvedSettingsFingerprint: options.expectResolvedSettingsFingerprint?.trim() || undefined,
@@ -3454,14 +3558,19 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 
 	task
 		.command("delete")
-		.description("Permanently delete a task or every task in a column.")
-		.option("--task-id <id>", "Task ID to permanently delete.")
+		.description(
+			"Permanently delete a task or every task in a column. With --instance, only single-card deletion is allowed: requires --task-id and --expect-task-incarnation <createdAt>; --column and --project-path are forbidden.",
+		)
+		.option("--task-id <id>", "Task ID to permanently delete (required with --instance).")
 		.option(
 			"--column <column>",
-			"Column to bulk-delete: backlog | in_progress | review | done. trash is also accepted.",
+			"Column to bulk-delete: backlog | in_progress | review | done. trash is also accepted. Forbidden with --instance.",
 			parseListColumn,
 		)
-		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
+		.option(
+			"--project-path <path>",
+			"Workspace path. Defaults to current directory workspace. Forbidden with --instance (use --project instead).",
+		)
 		.action(async (options: { taskId?: string; column?: ListTaskColumn; projectPath?: string }) => {
 			await runTaskCommand(
 				async () =>

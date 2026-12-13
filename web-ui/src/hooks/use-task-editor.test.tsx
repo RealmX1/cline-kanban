@@ -11,6 +11,7 @@ import { act, useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { TaskCreationTargetLiveAvailabilityProvider } from "@/components/task-creation-target-live-availability";
 import { TaskEditorDialog } from "@/components/task-editor-dialog";
 import { readSavedTaskEditDraft, saveTaskEditDraft } from "@/hooks/task-edit-drafts";
 import { useTaskEditor } from "@/hooks/use-task-editor";
@@ -18,6 +19,7 @@ import { resetTaskEditDraftStoreForTests } from "@/runtime/task-edit-draft-store
 import * as creationQueries from "@/runtime/task-editor-creation-submission-query";
 import type {
 	RuntimeAgentId,
+	RuntimeProjectSummary,
 	RuntimeTaskAgentPermissionMode,
 	RuntimeTaskAgentSessionInitialization,
 	RuntimeTaskConversationMode,
@@ -44,7 +46,14 @@ import {
 	clearAllTaskCardActionCommandsInFlight,
 	tryBeginTaskCardActionCommandInFlight,
 } from "@/stores/task-card-action-commands-in-flight-store";
-import type { BoardCard, BoardData, TaskAutoReviewMode, TaskImage } from "@/types";
+import type {
+	BoardCard,
+	BoardData,
+	NewTaskFieldsForOwningPeerKanbanInstanceCreation,
+	TaskAutoReviewMode,
+	TaskEditorSubmitOptions,
+	TaskImage,
+} from "@/types";
 
 /**
  * 服务端草稿的假替身。
@@ -370,7 +379,7 @@ interface HookSnapshot {
 	editTaskConversationMode: RuntimeTaskConversationMode;
 	isEditTaskStartInPlanModeDisabled: boolean;
 	handleOpenCreateTask: () => void;
-	handleCreateTask: (options?: { keepDialogOpen?: boolean; taskNameOverride?: string }) => string | null;
+	handleCreateTask: (options?: TaskEditorSubmitOptions) => string | null;
 	handleSaveTaskTitle: (taskId: string, title: string) => void;
 	handleCreateTasks: (prompts: string[], options?: { keepDialogOpen?: boolean }) => string[];
 	setNewTaskPrompt: (value: string) => void;
@@ -2864,5 +2873,250 @@ describe("useTaskEditor", () => {
 		});
 
 		expect(onWorktreeModeChange).toHaveBeenCalledWith("branch");
+	});
+
+	it("远端目标跟随对端默认 Agent 并选定匹配模型覆盖时，提交自动钉住 submittedAgentId", async () => {
+		const peerWorkspaceId = "bbbbbbbbbbbb~proj";
+		const projects: RuntimeProjectSummary[] = [
+			{
+				id: peerWorkspaceId,
+				name: "cline-kanban",
+				path: "/wsa/cline-kanban",
+				taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+				inProgressTaskDetails: [],
+				crossProjectTaskSwitcherEntries: [],
+				availability: { status: "available" },
+				owningPeerKanbanInstance: {
+					persistentKanbanInstanceId: "bbbbbbbbbbbb",
+					displayName: "ws-a",
+					reachabilityStatus: "reachable",
+					lastSuccessfulReadAtEpochMs: 1,
+					grantedPermissionLevel: "operate",
+					acceptsNewTasksFromPeerInstances: true,
+					peerProtocolVersionCompatible: true,
+					defaultAgentId: "claude",
+					installedAgentIds: ["claude"],
+				},
+			},
+		];
+		let latestSnapshot: HookSnapshot | null = null;
+		await act(async () => {
+			root.render(
+				<TaskCreationTargetLiveAvailabilityProvider projects={projects}>
+					<HookHarness
+						initialBoard={createBoard()}
+						currentProjectId={peerWorkspaceId}
+						selectedAgentId="antigravity"
+						onSnapshot={(snapshot) => {
+							latestSnapshot = snapshot;
+						}}
+					/>
+				</TaskCreationTargetLiveAvailabilityProvider>,
+			);
+		});
+
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleOpenCreateTask();
+			requireSnapshot(latestSnapshot).setNewTaskPrompt("Pin peer default agent with model override");
+			requireSnapshot(latestSnapshot).setNewTaskTerminalAgentModelOverrideSettings({
+				agentId: "claude",
+				modelId: "opus",
+			});
+		});
+		expect(requireSnapshot(latestSnapshot).newTaskAgentId).toBeUndefined();
+		expect(requireSnapshot(latestSnapshot).newTaskTerminalAgentModelOverrideSettings).toEqual({
+			agentId: "claude",
+			modelId: "opus",
+		});
+
+		let prepared: NewTaskFieldsForOwningPeerKanbanInstanceCreation | null = null;
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleCreateTask({
+				targetWorkspaceIdOverride: peerWorkspaceId,
+				baseRefOverride: "main",
+				onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation: (fields) => {
+					prepared = fields;
+				},
+			});
+		});
+		expect(prepared).toMatchObject({
+			agentId: "claude",
+			modelId: "opus",
+			fieldsNotTransferableToOwningInstance: [],
+		});
+	});
+
+	it("无 TaskCreationTargetLiveAvailabilityProvider 时同一远端目标保留模型覆盖，提交时按 peerOwningInstanceDefaultAgentId 钉住", async () => {
+		const peerWorkspaceId = "bbbbbbbbbbbb~proj";
+		let latestSnapshot: HookSnapshot | null = null;
+		await act(async () => {
+			root.render(
+				<HookHarness
+					initialBoard={createBoard()}
+					currentProjectId={peerWorkspaceId}
+					selectedAgentId="antigravity"
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+		});
+
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleOpenCreateTask();
+			requireSnapshot(latestSnapshot).setNewTaskPrompt("Create on peer without provider");
+			requireSnapshot(latestSnapshot).setNewTaskTerminalAgentModelOverrideSettings({
+				agentId: "claude",
+				modelId: "opus",
+			});
+		});
+		expect(requireSnapshot(latestSnapshot).newTaskTerminalAgentModelOverrideSettings).toEqual({
+			agentId: "claude",
+			modelId: "opus",
+		});
+
+		let prepared: NewTaskFieldsForOwningPeerKanbanInstanceCreation | null = null;
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleCreateTask({
+				targetWorkspaceIdOverride: peerWorkspaceId,
+				baseRefOverride: "main",
+				peerOwningInstanceDefaultAgentId: "claude",
+				onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation: (fields) => {
+					prepared = fields;
+				},
+			});
+		});
+		expect(prepared).toMatchObject({
+			agentId: "claude",
+			modelId: "opus",
+			fieldsNotTransferableToOwningInstance: [],
+		});
+
+		// 无 Provider 情况下切到另一个远端目标项目时，仍应清掉上一个目标残留的模型覆盖。
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleSelectTaskCreationTargetProject("cccccccccccc~proj");
+		});
+		expect(requireSnapshot(latestSnapshot).newTaskTerminalAgentModelOverrideSettings).toBeUndefined();
+	});
+
+	it("跨目标项目切换时自动清理与新目标默认 Agent 不匹配的模型覆盖", async () => {
+		const wsaWorkspaceId = "bbbbbbbbbbbb~proj";
+		const wsbWorkspaceId = "cccccccccccc~proj";
+		const projects: RuntimeProjectSummary[] = [
+			{
+				id: "project-1",
+				name: "cline-kanban",
+				path: "/local/cline-kanban",
+				taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+				inProgressTaskDetails: [],
+				crossProjectTaskSwitcherEntries: [],
+				availability: { status: "available" },
+			},
+			{
+				id: wsaWorkspaceId,
+				name: "cline-kanban",
+				path: "/wsa/cline-kanban",
+				taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+				inProgressTaskDetails: [],
+				crossProjectTaskSwitcherEntries: [],
+				availability: { status: "available" },
+				owningPeerKanbanInstance: {
+					persistentKanbanInstanceId: "bbbbbbbbbbbb",
+					displayName: "ws-a",
+					reachabilityStatus: "reachable",
+					lastSuccessfulReadAtEpochMs: 1,
+					grantedPermissionLevel: "operate",
+					acceptsNewTasksFromPeerInstances: true,
+					peerProtocolVersionCompatible: true,
+					defaultAgentId: "claude",
+					installedAgentIds: ["claude"],
+				},
+			},
+			{
+				id: wsbWorkspaceId,
+				name: "cline-kanban",
+				path: "/wsb/cline-kanban",
+				taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+				inProgressTaskDetails: [],
+				crossProjectTaskSwitcherEntries: [],
+				availability: { status: "available" },
+				owningPeerKanbanInstance: {
+					persistentKanbanInstanceId: "cccccccccccc",
+					displayName: "ws-b",
+					reachabilityStatus: "reachable",
+					lastSuccessfulReadAtEpochMs: 1,
+					grantedPermissionLevel: "operate",
+					acceptsNewTasksFromPeerInstances: true,
+					peerProtocolVersionCompatible: true,
+					defaultAgentId: "codex",
+					installedAgentIds: ["codex"],
+				},
+			},
+		];
+		let latestSnapshot: HookSnapshot | null = null;
+		await act(async () => {
+			root.render(
+				<TaskCreationTargetLiveAvailabilityProvider projects={projects}>
+					<HookHarness
+						initialBoard={createBoard()}
+						currentProjectId="project-1"
+						selectedAgentId="codex"
+						onSnapshot={(snapshot) => {
+							latestSnapshot = snapshot;
+						}}
+					/>
+				</TaskCreationTargetLiveAvailabilityProvider>,
+			);
+		});
+
+		// 本机默认 codex 下选定 codex 模型，切到默认 claude 的远端 WSA 时自动清理。
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleOpenCreateTaskInBoardScope("project-1");
+			requireSnapshot(latestSnapshot).setNewTaskTerminalAgentModelOverrideSettings({
+				agentId: "codex",
+				modelId: "gpt-5.4",
+			});
+		});
+		expect(requireSnapshot(latestSnapshot).newTaskTerminalAgentModelOverrideSettings).toEqual({
+			agentId: "codex",
+			modelId: "gpt-5.4",
+		});
+
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleSelectTaskCreationTargetProject(wsaWorkspaceId);
+		});
+		expect(requireSnapshot(latestSnapshot).newTaskTerminalAgentModelOverrideSettings).toBeUndefined();
+
+		// 在 WSA（默认 claude）下选定 claude 模型，再切到默认 codex 的 WSB 时自动清理。
+		await act(async () => {
+			requireSnapshot(latestSnapshot).setNewTaskTerminalAgentModelOverrideSettings({
+				agentId: "claude",
+				modelId: "opus",
+			});
+		});
+		expect(requireSnapshot(latestSnapshot).newTaskTerminalAgentModelOverrideSettings).toEqual({
+			agentId: "claude",
+			modelId: "opus",
+		});
+
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleSelectTaskCreationTargetProject(wsbWorkspaceId);
+		});
+		expect(requireSnapshot(latestSnapshot).newTaskTerminalAgentModelOverrideSettings).toBeUndefined();
+
+		// 在 WSB（默认 codex）下选定 codex 模型，切回同样默认 codex 的本机项目时保留。
+		await act(async () => {
+			requireSnapshot(latestSnapshot).setNewTaskTerminalAgentModelOverrideSettings({
+				agentId: "codex",
+				modelId: "gpt-5.4",
+			});
+		});
+		await act(async () => {
+			requireSnapshot(latestSnapshot).handleSelectTaskCreationTargetProject("project-1");
+		});
+		expect(requireSnapshot(latestSnapshot).newTaskTerminalAgentModelOverrideSettings).toEqual({
+			agentId: "codex",
+			modelId: "gpt-5.4",
+		});
 	});
 });

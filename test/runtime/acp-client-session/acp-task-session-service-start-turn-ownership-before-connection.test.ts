@@ -464,4 +464,71 @@ describe("ACP 原生身份恢复", () => {
 		expect(originalReceipt.runtimeSessionIncarnationId).toBe(replacement.runtimeSessionIncarnationId);
 		expect(lateConnection.close).toHaveBeenCalledOnce();
 	});
+
+	it("新建主会话交接原生复刻经 ACP 启动时保留显式 modelId，普通续跑与既有 peer 交接保持 undefined", async () => {
+		const { service } = startServiceWithSummaryRecorder();
+		const conn1 = createIdentityTestConnection("forked-native-1");
+		acpClientConnectionRuntimeTestDouble.startTaskConnection.mockResolvedValueOnce(conn1);
+		await service.startTaskSession(
+			buildStartRequest({
+				taskId: "handover-fork-target",
+				prompt: "",
+				modelId: "gpt-6.3-astra",
+				observedAgentNativeConversationSessionIdentity: {
+					sourceAgentId: "omp",
+					nativeSessionId: "forked-native-1",
+					transcriptPath: "/tmp/forked.jsonl",
+					observedAt: 1,
+				},
+				priorAgentConversationResumption: {
+					resumptionCause: "main_session_handover_existing_target_resume",
+				},
+			}),
+		);
+		expect(acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0]).toMatchObject({
+			modelId: "gpt-6.3-astra",
+			startInPlanMode: false,
+		});
+
+		const conn2 = createIdentityTestConnection("resumed-native-2");
+		acpClientConnectionRuntimeTestDouble.startTaskConnection.mockResolvedValueOnce(conn2);
+		await service.startTaskSession(
+			buildStartRequest({
+				taskId: "normal-resume-target",
+				prompt: "",
+				modelId: "stale-card-model",
+				observedAgentNativeConversationSessionIdentity: {
+					sourceAgentId: "omp",
+					nativeSessionId: "resumed-native-2",
+					transcriptPath: "/tmp/resumed.jsonl",
+					observedAt: 1,
+				},
+				priorAgentConversationResumption: {
+					resumptionCause: "user_requested_agent_session_restart",
+				},
+			}),
+		);
+		expect(acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0].modelId).toBeUndefined();
+
+		const conn3 = createIdentityTestConnection("existing-peer-native-3");
+		acpClientConnectionRuntimeTestDouble.startTaskConnection.mockResolvedValueOnce(conn3);
+		await service.startTaskSession(
+			buildStartRequest({
+				taskId: "handover-existing-peer-target",
+				prompt: "",
+				modelId: "stale-card-model",
+				observedAgentNativeConversationSessionIdentity: {
+					sourceAgentId: "omp",
+					nativeSessionId: "existing-peer-native-3",
+					transcriptPath: "/tmp/existing-peer.jsonl",
+					observedAt: 1,
+				},
+				priorAgentConversationResumption: {
+					resumptionCause: "main_session_handover_existing_target_resume",
+				},
+				revalidateExistingMainSessionHandoverTargetBeforeLaunch: async () => {},
+			}),
+		);
+		expect(acpClientConnectionRuntimeTestDouble.startTaskConnection.mock.lastCall?.[0].modelId).toBeUndefined();
+	});
 });

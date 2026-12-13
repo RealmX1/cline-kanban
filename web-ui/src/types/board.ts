@@ -75,6 +75,9 @@ export interface TaskEditorSubmitOptions {
 	onNewTaskFieldsPreparedForOwningPeerKanbanInstanceCreation?: (
 		fields: NewTaskFieldsForOwningPeerKanbanInstanceCreation,
 	) => void;
+	// 所属设备在握手/状态流中回报的默认 Agent；当用户跟随所属设备默认且额外选了该 Agent 的模型覆盖时，
+	// 显式钉住这个 Agent ID 一起发出，避免对端默认漂移导致模型不匹配。
+	peerOwningInstanceDefaultAgentId?: RuntimeAgentId | null;
 	delegateNewTaskCardPersistenceToRuntimeCreationSubmission?: boolean;
 	onTaskPersistenceRequested?: (persistence: Promise<boolean>) => void;
 	targetWorkspaceIdOverride?: string;

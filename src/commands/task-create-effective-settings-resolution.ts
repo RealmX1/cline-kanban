@@ -67,6 +67,7 @@ export interface TaskCreateRequestedSettings {
 	modelId?: string;
 	requestedAgentSessionTransport?: RuntimeAgentSessionTransport;
 	title?: string | undefined;
+	taskDescription?: string | undefined;
 	prompt: string;
 	baseRef?: string | undefined;
 	startInPlanMode?: boolean | undefined;
@@ -259,7 +260,9 @@ export async function resolveTaskCreateEffectiveSettings(
 		workspaceId: { value: input.workspaceId, source: "derived_from_invocation_context" },
 		column: { value: "backlog", source: "built_in_default" },
 		title: {
-			value: resolveTaskTitle(requested.title, requested.prompt),
+			value:
+				resolveTaskTitle(requested.title, requested.prompt.trim() || requested.taskDescription?.trim() || "") ||
+				"独立任务",
 			source: requested.title?.trim() ? "explicit_flag" : "derived_from_prompt",
 		},
 		baseRef: {

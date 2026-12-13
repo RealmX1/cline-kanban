@@ -160,7 +160,7 @@ ${renderAgentWorkDelegationSelectionGuidance()}
 
 按需操作（含可视化发布/预览、侧会话、关系、scratch 目录与紧凑查询选项）：\`${commandReferencePath}\`。
 引用/复用其他任务用 work-unit assert-reference-relation；跨任务交接写入 KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY 或已提交文件；需随迁移保留的大草稿写入 KANBAN_TASK_SCRATCH_DIR（≤64 MiB，禁存凭据）。
-侧会话（task conversation-session create）先 list/get 复用、共享目录先划清文件责任；普通消息/等待/恢复走通用入口，人工 rewind 和 checkpoint 按用户授权使用。`;
+侧会话（task conversation-session create / split-to-independent-task）先 list/get 复用、共享目录先划清文件责任；普通消息/等待/恢复走通用入口，人工 rewind 和 checkpoint 按用户授权使用。`;
 }
 
 export function renderTaskCollaborationSessionResponsibilityGuidance(

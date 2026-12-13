@@ -2,6 +2,8 @@ import { z } from "zod";
 import { runtimeProjectSummarySchema } from "./api-contract";
 import {
 	pairedPeerKanbanInstanceSummarySchema,
+	peerAdvertisedDefaultAgentIdWireSchema,
+	peerAdvertisedInstalledAgentIdsWireSchema,
 	peerKanbanInstanceAccessPermissionLevelSchema,
 	peerKanbanInstanceReachabilityFailureReasonCodeSchema,
 	peerKanbanInstanceTransportSecurityModeSchema,
@@ -33,6 +35,9 @@ export const peerKanbanInstanceOwningAdvertisedAccessSchema = z.object({
 	acceptsNewTasksFromPeerInstances: z.boolean(),
 	releasesTasksToPeerInstances: z.boolean().default(false),
 	peerProtocolVersionCompatible: z.boolean().default(true),
+	// 所属实例当前全局默认 Agent 与已检测安装的可启动 Agent 列表（旧所属实例缺省时按未知处理；未知新 Agent ID 向前兼容降级）。
+	defaultAgentId: peerAdvertisedDefaultAgentIdWireSchema,
+	installedAgentIds: peerAdvertisedInstalledAgentIdsWireSchema,
 });
 export type PeerKanbanInstanceOwningAdvertisedAccess = z.infer<typeof peerKanbanInstanceOwningAdvertisedAccessSchema>;
 

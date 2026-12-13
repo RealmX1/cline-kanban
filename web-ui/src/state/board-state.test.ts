@@ -943,4 +943,64 @@ describe("normalizeBoardData 的白名单铁律（水合后的 board 会被整�
 			});
 		}
 	});
+
+	it("带会话初始化的空 prompt 卡片在归一化、建卡与编辑中不被过滤或拒绝", () => {
+		const init = {
+			sourceAgentId: "antigravity" as const,
+			sourceSessionId: "11111111-2222-4333-8444-555555555555",
+			sourceSessionReuseMode: "fork_existing_session" as const,
+		};
+		const normalized = normalizeBoardData({
+			columns: [
+				{
+					id: "backlog",
+					title: "Backlog",
+					cards: [
+						{
+							id: "empty1",
+							title: "继承历史独立任务",
+							prompt: "",
+							baseRef: "main",
+							startInPlanMode: false,
+							taskAgentSessionInitialization: init,
+							createdAt: 100,
+							updatedAt: 100,
+						},
+					],
+				},
+			],
+		});
+		const hydratedCard = normalized?.columns.find((column) => column.id === "backlog")?.cards[0];
+		expect(hydratedCard).toMatchObject({
+			id: "empty1",
+			title: "继承历史独立任务",
+			prompt: "",
+			taskAgentSessionInitialization: init,
+		});
+
+		const added = addTaskToColumn(
+			createInitialBoardData(),
+			"backlog",
+			{
+				title: "分叉空正文卡",
+				prompt: "",
+				baseRef: "main",
+				startInPlanMode: false,
+				taskAgentSessionInitialization: init,
+			},
+			"empty2",
+		);
+		const createdCard = added.columns.find((column) => column.id === "backlog")?.cards[0];
+		expect(createdCard?.id).toBe("empty2");
+		expect(createdCard?.prompt).toBe("");
+
+		const edited = updateTask(added, "empty2", {
+			title: "改名后的空正文卡",
+			prompt: "",
+			baseRef: "main",
+			startInPlanMode: true,
+		});
+		expect(edited.updated).toBe(true);
+		expect(edited.board.columns.find((column) => column.id === "backlog")?.cards[0]?.title).toBe("改名后的空正文卡");
+	});
 });

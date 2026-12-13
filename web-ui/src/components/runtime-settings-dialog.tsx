@@ -6,7 +6,12 @@ import * as RadixPopover from "@radix-ui/react-popover";
 import * as RadixSelect from "@radix-ui/react-select";
 import * as RadixSwitch from "@radix-ui/react-switch";
 import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
-import { runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema } from "@runtime-contract";
+import {
+	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	normalizeAntigravityAutoCompactOverride,
+	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
+	runtimeAntigravityAutoCompactOverrideSchema,
+} from "@runtime-contract";
 import { areRuntimeProjectShortcutsEqual } from "@runtime-shortcuts";
 import {
 	Bell,
@@ -425,6 +430,10 @@ function RuntimeSettingsDialogForm({
 		agentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 		setAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 	] = useState("60");
+	const [antigravityAutoCompactOverrideDraft, setAntigravityAutoCompactOverrideDraft] = useState<string>(
+		DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	);
+	const [pinAntigravityAutoCompactOverrideToConfig, setPinAntigravityAutoCompactOverrideToConfig] = useState(false);
 	const agentSessionPtyHostDiagnostics = useAgentSessionPtyHostDiagnostics(open, workspaceId);
 	const [newTaskStartInPlanModeByDefault, setNewTaskStartInPlanModeByDefault] = useState(true);
 	// omp 新任务的默认通话通道。严格是「新任务默认值」：建卡时固化到卡上，改它不追溯已有卡片。
@@ -523,6 +532,24 @@ function RuntimeSettingsDialogForm({
 	const initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft = String(
 		config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes ?? 60,
 	);
+	const ambientAntigravityAutoCompactOverrideEnvValue =
+		config?.antigravityAutoCompactOverrideAmbientEnvValue?.trim() || null;
+	const initialAntigravityAutoCompactOverrideDraft =
+		ambientAntigravityAutoCompactOverrideEnvValue ??
+		(config?.antigravityAutoCompactOverride === null
+			? ""
+			: (config?.antigravityAutoCompactOverride ?? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE));
+	const canonicalizeAntigravityAutoCompactDraft = (raw: string): string => {
+		const trimmed = raw.trim();
+		if (!trimmed) return "";
+		return normalizeAntigravityAutoCompactOverride(trimmed) ?? trimmed;
+	};
+	const isAntigravityAutoCompactOverrideDirty =
+		canonicalizeAntigravityAutoCompactDraft(antigravityAutoCompactOverrideDraft) !==
+		canonicalizeAntigravityAutoCompactDraft(initialAntigravityAutoCompactOverrideDraft);
+	const shouldPersistAntigravityAutoCompactOverride =
+		isAntigravityAutoCompactOverrideDirty ||
+		(Boolean(ambientAntigravityAutoCompactOverrideEnvValue) && pinAntigravityAutoCompactOverrideToConfig);
 	const initialNewTaskStartInPlanModeByDefault = config?.newTaskStartInPlanModeByDefault ?? true;
 	const initialOmpAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport =
 		config?.ompAgentSessionTransportForNewTasks ?? "pty_terminal";
@@ -552,6 +579,9 @@ function RuntimeSettingsDialogForm({
 			initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft
 		)
 			return true;
+		if (shouldPersistAntigravityAutoCompactOverride) {
+			return true;
+		}
 		if (agentAutonomousModeEnabled !== initialAgentAutonomousModeEnabled) {
 			return true;
 		}
@@ -602,6 +632,7 @@ function RuntimeSettingsDialogForm({
 	}, [
 		agentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 		initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
+		shouldPersistAntigravityAutoCompactOverride,
 		agentSessionPtyHostEnablementPreferenceEnabled,
 		initialAgentSessionPtyHostEnablementPreferenceEnabled,
 		agentAutonomousModeEnabled,
@@ -643,6 +674,13 @@ function RuntimeSettingsDialogForm({
 		setAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft(
 			String(config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes ?? 60),
 		);
+		setAntigravityAutoCompactOverrideDraft(
+			config?.antigravityAutoCompactOverrideAmbientEnvValue?.trim() ||
+				(config?.antigravityAutoCompactOverride === null
+					? ""
+					: (config?.antigravityAutoCompactOverride ?? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE)),
+		);
+		setPinAntigravityAutoCompactOverrideToConfig(false);
 		setAgentSessionPtyHostEnablementPreferenceEnabled(config?.agentSessionPtyHostEnablementPreference !== "disabled");
 		setNewTaskStartInPlanModeByDefault(config?.newTaskStartInPlanModeByDefault ?? true);
 		setOmpAgentSessionTransportForNewTasks(config?.ompAgentSessionTransportForNewTasks ?? "pty_terminal");
@@ -662,6 +700,8 @@ function RuntimeSettingsDialogForm({
 		config?.agentAutonomousModeEnabled,
 		config?.agentSessionPtyHostEnablementPreference,
 		config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
+		config?.antigravityAutoCompactOverride,
+		config?.antigravityAutoCompactOverrideAmbientEnvValue,
 		config?.autoContinueOnConnectionDropEnabled,
 		config?.codexModelCapacityErrorAutoContinuationEnabled,
 		config?.programmaticDeliveryMayAutoStashAbsentHumanInputBoxEnabled,
@@ -822,6 +862,22 @@ function RuntimeSettingsDialogForm({
 			setSaveError("会话待命保留时间：请输入正整数分钟。");
 			return;
 		}
+		let parsedAntigravityAutoCompactOverride: string | null = null;
+		if (shouldPersistAntigravityAutoCompactOverride) {
+			const trimmedAntigravityAutoCompactOverride = antigravityAutoCompactOverrideDraft.trim();
+			if (trimmedAntigravityAutoCompactOverride.length > 0) {
+				const parsedOverride = runtimeAntigravityAutoCompactOverrideSchema.safeParse(
+					trimmedAntigravityAutoCompactOverride,
+				);
+				if (!parsedOverride.success) {
+					setSaveError(
+						"Antigravity auto-compact threshold: enter a positive token count (e.g. 600000), K/M shorthand (e.g. 600K, 0.5M), percentage (e.g. 80%), or leave blank for Antigravity default.",
+					);
+					return;
+				}
+				parsedAntigravityAutoCompactOverride = parsedOverride.data;
+			}
+		}
 		const selectedAgent = displayedAgents.find((agent) => agent.id === selectedAgentId);
 		if (!selectedAgent || selectedAgent.installed !== true) {
 			setSaveError("Selected agent is not installed. Install it first or choose an installed agent.");
@@ -848,6 +904,11 @@ function RuntimeSettingsDialogForm({
 						agentSessionPtyHostEnablementPreference: agentSessionPtyHostEnablementPreferenceEnabled
 							? ("enabled" as const)
 							: ("disabled" as const),
+					}
+				: {}),
+			...(shouldPersistAntigravityAutoCompactOverride
+				? {
+						antigravityAutoCompactOverride: parsedAntigravityAutoCompactOverride,
 					}
 				: {}),
 			selectedAgentId,
@@ -1061,6 +1122,77 @@ function RuntimeSettingsDialogForm({
 							as a chat panel instead. Either way you can switch an individual session at any time from its
 							toolbar; this only sets the starting point for new tasks.
 						</p>
+						<div className="mt-4 pt-3 border-t border-border/60">
+							<div className="flex flex-wrap items-center gap-2">
+								<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
+									Antigravity auto-compact threshold
+									<input
+										id="antigravity-auto-compact-override-input"
+										type="text"
+										aria-label="Antigravity auto-compact threshold"
+										aria-describedby="antigravity-auto-compact-override-description"
+										placeholder={`e.g. ${DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE} (blank = agy default)`}
+										value={antigravityAutoCompactOverrideDraft}
+										disabled={controlsDisabled}
+										onChange={(event) => setAntigravityAutoCompactOverrideDraft(event.target.value)}
+										className="w-40 rounded-md border border-border bg-surface-2 px-2 py-1 text-[13px] font-mono text-text-primary disabled:opacity-40"
+									/>
+								</label>
+								{ambientAntigravityAutoCompactOverrideEnvValue &&
+								!shouldPersistAntigravityAutoCompactOverride ? (
+									<Button
+										size="sm"
+										variant="ghost"
+										disabled={controlsDisabled}
+										onClick={() => setPinAntigravityAutoCompactOverrideToConfig(true)}
+									>
+										Pin in config
+									</Button>
+								) : null}
+								{canonicalizeAntigravityAutoCompactDraft(antigravityAutoCompactOverrideDraft) !==
+								DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE ? (
+									<Button
+										size="sm"
+										variant="ghost"
+										disabled={controlsDisabled}
+										onClick={() => {
+											setAntigravityAutoCompactOverrideDraft(DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE);
+											setPinAntigravityAutoCompactOverrideToConfig(false);
+										}}
+									>
+										Reset ({DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE})
+									</Button>
+								) : null}
+							</div>
+							{ambientAntigravityAutoCompactOverrideEnvValue ? (
+								<p className="text-text-secondary text-[12px] mt-1.5 mb-0">
+									Currently inherited from host environment{" "}
+									<code className="font-mono text-xs">
+										AGY_CLI_AUTO_COMPACT_OVERRIDE={ambientAntigravityAutoCompactOverrideEnvValue}
+									</code>{" "}
+									(not saved in Kanban config yet).{" "}
+									{pinAntigravityAutoCompactOverrideToConfig
+										? "Ready to pin in Kanban config — click Save to persist."
+										: "Click Pin in config, edit, or reset and save to manage this override in Kanban config."}
+								</p>
+							) : null}
+							<p
+								id="antigravity-auto-compact-override-description"
+								className="text-text-secondary text-[13px] mt-1.5 mb-0"
+							>
+								Sets <code className="font-mono text-xs">AGY_CLI_AUTO_COMPACT_OVERRIDE</code> for Kanban-managed
+								Antigravity sessions (default{" "}
+								<code className="font-mono text-xs">{DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE}</code>). Accepts
+								a token count (<code className="font-mono text-xs">600000</code>),{" "}
+								<code className="font-mono text-xs">K</code>/<code className="font-mono text-xs">M</code>{" "}
+								shorthand (<code className="font-mono text-xs">600K</code>,{" "}
+								<code className="font-mono text-xs">0.5M</code>), or percentage (
+								<code className="font-mono text-xs">80%</code>). Leave blank to use Antigravity&apos;s built-in
+								model default. Applies to the next started or restarted Antigravity session (ignored by{" "}
+								<code className="font-mono text-xs">agy</code> if larger than the active model&apos;s context
+								window).
+							</p>
+						</div>
 					</div>
 
 					<div className="rounded-lg border border-border bg-surface-0 px-4 py-3 mb-4">

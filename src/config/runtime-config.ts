@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { getRuntimeAgentCatalogEntry, isRuntimeAgentLaunchSupported } from "../core/agent-catalog";
 import {
 	DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES,
+	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
 	type RuntimeAgentId,
 	type RuntimeAgentSessionPtyHostEnablementPreference,
 	type RuntimeAgentSessionTransport,
@@ -17,6 +18,7 @@ import {
 	runtimeAgentSessionPtyHostEnablementPreferenceSchema,
 	runtimeAgentSessionTransportSchema,
 	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
+	runtimeAntigravityAutoCompactOverrideSchema,
 } from "../core/api-contract";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
 import { detectInstalledCommands } from "../terminal/agent-registry";
@@ -34,6 +36,7 @@ interface RuntimeGlobalConfigFileShape {
 	agentAutonomousModeEnabled?: boolean;
 	agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+	antigravityAutoCompactOverride?: string | null;
 	newTaskStartInPlanModeByDefault?: boolean;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 	readyForReviewNotificationsEnabled?: boolean;
@@ -64,6 +67,8 @@ export interface RuntimeConfigState {
 	agentAutonomousModeEnabled: boolean;
 	agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+	antigravityAutoCompactOverride?: string | null;
+	antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
 	newTaskStartInPlanModeByDefault: boolean;
 	ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
 	readyForReviewNotificationsEnabled: boolean;
@@ -86,6 +91,7 @@ export interface RuntimeConfigUpdateInput {
 	agentAutonomousModeEnabled?: boolean;
 	agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+	antigravityAutoCompactOverride?: string | null;
 	newTaskStartInPlanModeByDefault?: boolean;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 	readyForReviewNotificationsEnabled?: boolean;
@@ -296,6 +302,26 @@ export async function readAgentSessionPtyHostPersistentPreferenceWithoutWritingC
 		?.agentSessionPtyHostEnablementPreference;
 }
 
+// 只读解析全局默认 Agent（不触发首次落盘创建 config.json），供跨实例握手与状态流对外通告。
+// 当命令探测失败（传入 detectedCommands === null）且 config.json 未显式指定可启动的 selectedAgentId 时，
+// 返回 null（未知），不回退二次扫描 PATH 或硬编码默认 Agent。
+export async function readEffectiveGlobalSelectedAgentIdWithoutWritingConfig(
+	detectedCommands?: readonly string[] | null,
+): Promise<RuntimeAgentId | null> {
+	const globalConfig = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	const parsed = runtimeAgentIdSchema.safeParse(globalConfig?.selectedAgentId);
+	if (parsed.success && isRuntimeAgentLaunchSupported(parsed.data)) {
+		return parsed.data;
+	}
+	if (detectedCommands === null) {
+		return null;
+	}
+	return (
+		(detectedCommands ? pickBestInstalledAgentIdFromDetected(detectedCommands) : pickBestInstalledAgentId()) ??
+		DEFAULT_AGENT_ID
+	);
+}
+
 function resolveAgentSessionUserTurnIdleProcessRetentionDurationMinutes(value: unknown): number {
 	return runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.parse(
 		value === undefined ? DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES : value,
@@ -307,6 +333,26 @@ export async function readAgentSessionUserTurnIdleProcessRetentionDurationMinute
 	return resolveAgentSessionUserTurnIdleProcessRetentionDurationMinutes(
 		config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 	);
+}
+
+export interface ResolvedAntigravityAutoCompactOverrideSetting {
+	value: string | null;
+	explicitlyConfigured: boolean;
+}
+
+function parseAntigravityAutoCompactOverride(value: unknown): string | null {
+	return runtimeAntigravityAutoCompactOverrideSchema.nullable().parse(value);
+}
+
+export async function readAntigravityAutoCompactOverrideSetting(): Promise<ResolvedAntigravityAutoCompactOverrideSetting> {
+	const config = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	const explicitlyConfigured = hasOwnKey(config, "antigravityAutoCompactOverride");
+	return {
+		value: explicitlyConfigured
+			? parseAntigravityAutoCompactOverride(config?.antigravityAutoCompactOverride)
+			: DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+		explicitlyConfigured,
+	};
 }
 
 export function getRuntimeProjectConfigPath(cwd: string): string {
@@ -375,6 +421,10 @@ function toRuntimeConfigState({
 	globalConfig: RuntimeGlobalConfigFileShape | null;
 	projectConfig: RuntimeProjectConfigFileShape | null;
 }): RuntimeConfigState {
+	const antigravityAutoCompactOverrideExplicitlyConfigured = hasOwnKey(globalConfig, "antigravityAutoCompactOverride");
+	const antigravityAutoCompactOverride = antigravityAutoCompactOverrideExplicitlyConfigured
+		? parseAntigravityAutoCompactOverride(globalConfig?.antigravityAutoCompactOverride)
+		: DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE;
 	return {
 		globalConfigPath,
 		projectConfigPath,
@@ -383,6 +433,8 @@ function toRuntimeConfigState({
 				globalConfig?.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			),
 		agentSessionPtyHostEnablementPreference: globalConfig?.agentSessionPtyHostEnablementPreference,
+		antigravityAutoCompactOverride,
+		antigravityAutoCompactOverrideExplicitlyConfigured,
 		selectedAgentId: normalizeAgentId(globalConfig?.selectedAgentId),
 		selectedShortcutLabel: normalizeShortcutLabel(globalConfig?.selectedShortcutLabel),
 		agentAutonomousModeEnabled: normalizeBoolean(
@@ -436,20 +488,25 @@ function toRuntimeConfigState({
 	};
 }
 
-async function readRuntimeConfigFile<T>(configPath: string): Promise<T | null> {
+async function readRuntimeConfigFile<T>(configPath: string, scope: "global" | "project" = "global"): Promise<T | null> {
 	try {
 		const raw = await readFile(configPath, "utf8");
 		const parsed: unknown = JSON.parse(raw);
 		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
 			throw new Error("配置必须为 JSON 对象");
 		}
-		if ("agentSessionUserTurnIdleProcessRetentionDurationMinutes" in parsed) {
-			resolveAgentSessionUserTurnIdleProcessRetentionDurationMinutes(
-				parsed.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
-			);
-		}
-		if ("agentSessionPtyHostEnablementPreference" in parsed) {
-			runtimeAgentSessionPtyHostEnablementPreferenceSchema.parse(parsed.agentSessionPtyHostEnablementPreference);
+		if (scope === "global") {
+			if ("agentSessionUserTurnIdleProcessRetentionDurationMinutes" in parsed) {
+				resolveAgentSessionUserTurnIdleProcessRetentionDurationMinutes(
+					parsed.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
+				);
+			}
+			if ("agentSessionPtyHostEnablementPreference" in parsed) {
+				runtimeAgentSessionPtyHostEnablementPreferenceSchema.parse(parsed.agentSessionPtyHostEnablementPreference);
+			}
+			if ("antigravityAutoCompactOverride" in parsed) {
+				parseAntigravityAutoCompactOverride(parsed.antigravityAutoCompactOverride);
+			}
 		}
 		return parsed as T;
 	} catch (error) {
@@ -469,6 +526,7 @@ async function writeRuntimeGlobalConfigFile(
 		agentAutonomousModeEnabled?: boolean;
 		agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+		antigravityAutoCompactOverride?: string | null;
 		newTaskStartInPlanModeByDefault?: boolean;
 		ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
 		readyForReviewNotificationsEnabled?: boolean;
@@ -565,6 +623,15 @@ async function writeRuntimeGlobalConfigFile(
 	if (agentSessionPtyHostEnablementPreference !== undefined) {
 		payload.agentSessionPtyHostEnablementPreference = runtimeAgentSessionPtyHostEnablementPreferenceSchema.parse(
 			agentSessionPtyHostEnablementPreference,
+		);
+	}
+	if (config.antigravityAutoCompactOverride !== undefined) {
+		payload.antigravityAutoCompactOverride = parseAntigravityAutoCompactOverride(
+			config.antigravityAutoCompactOverride,
+		);
+	} else if (hasOwnKey(existing, "antigravityAutoCompactOverride")) {
+		payload.antigravityAutoCompactOverride = parseAntigravityAutoCompactOverride(
+			existing?.antigravityAutoCompactOverride,
 		);
 	}
 	if (selectedAgentId !== undefined) {
@@ -700,9 +767,9 @@ async function readRuntimeConfigFiles(cwd: string | null): Promise<RuntimeConfig
 	return {
 		globalConfigPath,
 		projectConfigPath,
-		globalConfig: await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(globalConfigPath),
+		globalConfig: await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(globalConfigPath, "global"),
 		projectConfig: projectConfigPath
-			? await readRuntimeConfigFile<RuntimeProjectConfigFileShape>(projectConfigPath)
+			? await readRuntimeConfigFile<RuntimeProjectConfigFileShape>(projectConfigPath, "project")
 			: null,
 	};
 }
@@ -731,6 +798,8 @@ function createRuntimeConfigStateFromValues(input: {
 	agentAutonomousModeEnabled: boolean;
 	agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+	antigravityAutoCompactOverride?: string | null;
+	antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
 	newTaskStartInPlanModeByDefault: boolean;
 	ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
 	readyForReviewNotificationsEnabled: boolean;
@@ -750,6 +819,13 @@ function createRuntimeConfigStateFromValues(input: {
 				input.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			),
 		agentSessionPtyHostEnablementPreference: input.agentSessionPtyHostEnablementPreference,
+		antigravityAutoCompactOverride:
+			input.antigravityAutoCompactOverride === undefined
+				? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE
+				: parseAntigravityAutoCompactOverride(input.antigravityAutoCompactOverride),
+		antigravityAutoCompactOverrideExplicitlyConfigured: Boolean(
+			input.antigravityAutoCompactOverrideExplicitlyConfigured,
+		),
 		globalConfigPath: input.globalConfigPath,
 		projectConfigPath: input.projectConfigPath,
 		selectedAgentId: normalizeAgentId(input.selectedAgentId),
@@ -808,6 +884,8 @@ export function toGlobalRuntimeConfigState(current: RuntimeConfigState): Runtime
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 			current.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 		agentSessionPtyHostEnablementPreference: current.agentSessionPtyHostEnablementPreference,
+		antigravityAutoCompactOverride: current.antigravityAutoCompactOverride,
+		antigravityAutoCompactOverrideExplicitlyConfigured: current.antigravityAutoCompactOverrideExplicitlyConfigured,
 		newTaskStartInPlanModeByDefault: current.newTaskStartInPlanModeByDefault,
 		ompAgentSessionTransportForNewTasks: current.ompAgentSessionTransportForNewTasks,
 		readyForReviewNotificationsEnabled: current.readyForReviewNotificationsEnabled,
@@ -854,6 +932,8 @@ export async function saveRuntimeConfig(
 		agentAutonomousModeEnabled: boolean;
 		agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+		antigravityAutoCompactOverride?: string | null;
+		antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
 		newTaskStartInPlanModeByDefault: boolean;
 		ompAgentSessionTransportForNewTasks: RuntimeAgentSessionTransport;
 		readyForReviewNotificationsEnabled: boolean;
@@ -880,6 +960,22 @@ export async function saveRuntimeConfig(
 		const agentSessionPtyHostEnablementPreference =
 			config.agentSessionPtyHostEnablementPreference ??
 			existingGlobalConfig?.agentSessionPtyHostEnablementPreference;
+		// 若调用方将未显式配置的 loadRuntimeConfig() 快照原样回传（value 仍为默认 600K 且 explicitlyConfigured=false），
+		// 不得顺手把默认值固化到磁盘并压制宿主环境变量；若调用方改了值或显式传入，则正常落盘。
+		const callerExplicitlySuppliedAntigravityAutoCompactOverride =
+			config.antigravityAutoCompactOverride !== undefined &&
+			!(
+				config.antigravityAutoCompactOverrideExplicitlyConfigured === false &&
+				config.antigravityAutoCompactOverride === DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE
+			);
+		const antigravityAutoCompactOverrideExplicitlyConfigured =
+			callerExplicitlySuppliedAntigravityAutoCompactOverride ||
+			hasOwnKey(existingGlobalConfig, "antigravityAutoCompactOverride");
+		const antigravityAutoCompactOverrideToPersist = callerExplicitlySuppliedAntigravityAutoCompactOverride
+			? parseAntigravityAutoCompactOverride(config.antigravityAutoCompactOverride)
+			: hasOwnKey(existingGlobalConfig, "antigravityAutoCompactOverride")
+				? parseAntigravityAutoCompactOverride(existingGlobalConfig?.antigravityAutoCompactOverride)
+				: undefined;
 		const userInterfacePreferencesSharedAcrossBrowserOrigins =
 			config.userInterfacePreferencesSharedAcrossBrowserOrigins ??
 			normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins(
@@ -892,6 +988,7 @@ export async function saveRuntimeConfig(
 			agentAutonomousModeEnabled: config.agentAutonomousModeEnabled,
 			agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			agentSessionPtyHostEnablementPreference,
+			antigravityAutoCompactOverride: antigravityAutoCompactOverrideToPersist,
 			newTaskStartInPlanModeByDefault: config.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
 			readyForReviewNotificationsEnabled: config.readyForReviewNotificationsEnabled,
@@ -914,6 +1011,8 @@ export async function saveRuntimeConfig(
 			agentAutonomousModeEnabled: config.agentAutonomousModeEnabled,
 			agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			agentSessionPtyHostEnablementPreference,
+			antigravityAutoCompactOverride: antigravityAutoCompactOverrideToPersist,
+			antigravityAutoCompactOverrideExplicitlyConfigured,
 			newTaskStartInPlanModeByDefault: config.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
 			readyForReviewNotificationsEnabled: config.readyForReviewNotificationsEnabled,
@@ -938,6 +1037,17 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 		if (projectConfigPath === null && normalizeShortcuts(updates.shortcuts).length > 0) {
 			throw new Error("Cannot save project shortcuts without a selected project.");
 		}
+		const currentAntigravityAutoCompactOverride =
+			current.antigravityAutoCompactOverride === undefined
+				? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE
+				: current.antigravityAutoCompactOverride;
+		const nextAntigravityAutoCompactOverride =
+			updates.antigravityAutoCompactOverride === undefined
+				? currentAntigravityAutoCompactOverride
+				: parseAntigravityAutoCompactOverride(updates.antigravityAutoCompactOverride);
+		const nextAntigravityAutoCompactOverrideExplicitlyConfigured =
+			updates.antigravityAutoCompactOverride !== undefined ||
+			Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured);
 		const nextConfig = {
 			selectedAgentId: updates.selectedAgentId ?? current.selectedAgentId,
 			selectedShortcutLabel:
@@ -950,6 +1060,8 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 				),
 			agentSessionPtyHostEnablementPreference:
 				updates.agentSessionPtyHostEnablementPreference ?? current.agentSessionPtyHostEnablementPreference,
+			antigravityAutoCompactOverride: nextAntigravityAutoCompactOverride,
+			antigravityAutoCompactOverrideExplicitlyConfigured: nextAntigravityAutoCompactOverrideExplicitlyConfigured,
 			newTaskStartInPlanModeByDefault:
 				updates.newTaskStartInPlanModeByDefault ?? current.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks:
@@ -985,6 +1097,9 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes !==
 				current.agentSessionUserTurnIdleProcessRetentionDurationMinutes ||
 			nextConfig.agentSessionPtyHostEnablementPreference !== current.agentSessionPtyHostEnablementPreference ||
+			nextConfig.antigravityAutoCompactOverride !== currentAntigravityAutoCompactOverride ||
+			nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured !==
+				Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured) ||
 			nextConfig.newTaskStartInPlanModeByDefault !== current.newTaskStartInPlanModeByDefault ||
 			nextConfig.ompAgentSessionTransportForNewTasks !== current.ompAgentSessionTransportForNewTasks ||
 			nextConfig.readyForReviewNotificationsEnabled !== current.readyForReviewNotificationsEnabled ||
@@ -1014,6 +1129,9 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 				nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			agentSessionPtyHostEnablementPreference: nextConfig.agentSessionPtyHostEnablementPreference,
+			antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured
+				? nextConfig.antigravityAutoCompactOverride
+				: undefined,
 			newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
 			readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,
@@ -1040,6 +1158,9 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 				nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			agentSessionPtyHostEnablementPreference: nextConfig.agentSessionPtyHostEnablementPreference,
+			antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverride,
+			antigravityAutoCompactOverrideExplicitlyConfigured:
+				nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured,
 			newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
 			readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,
@@ -1063,10 +1184,9 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
  *
  * `callerHeldConfigSnapshot` 只用于取项目侧的信息（`projectConfigPath` / `shortcuts`——它们不在全局
  * config.json 里）。**全局字段一律在锁内从磁盘重读**，不信任调用方那份快照：
- * runtime 缓存的 activeRuntimeConfig 在「另一个非活跃 workspace 经项目作用域路径写过全局字段」之后
- * 不会被刷新（见 runtime-api.ts 的 saveConfig：workspaceId 与活跃项目不符时跳过 setActiveRuntimeConfig），
- * 此时拿快照当底稿就会把那次写入原样revert 回去。界面偏好由**每个浏览器标签页**发起写入，撞上这个
- * 窗口的概率远高于设置对话框里的那些字段，所以这里必须以磁盘为准。
+ * 其他并发请求、外部进程或手动编辑都可能已在磁盘上更新全局字段，直接拿调用方快照当底稿就会把较新的
+ * 写入原样 revert 回去。界面偏好由**每个浏览器标签页**发起写入，撞上并发窗口的概率远高于设置对话框
+ * 里的那些字段，所以这里必须以锁内磁盘为准。
  */
 export async function updateGlobalRuntimeConfig(
 	callerHeldConfigSnapshot: RuntimeConfigState,
@@ -1094,6 +1214,17 @@ export async function updateGlobalRuntimeConfig(
 							globalConfig: globalConfigOnDisk,
 							projectConfig: { shortcuts: callerHeldConfigSnapshot.shortcuts },
 						});
+			const currentAntigravityAutoCompactOverride =
+				current.antigravityAutoCompactOverride === undefined
+					? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE
+					: current.antigravityAutoCompactOverride;
+			const nextAntigravityAutoCompactOverride =
+				updates.antigravityAutoCompactOverride === undefined
+					? currentAntigravityAutoCompactOverride
+					: parseAntigravityAutoCompactOverride(updates.antigravityAutoCompactOverride);
+			const nextAntigravityAutoCompactOverrideExplicitlyConfigured =
+				updates.antigravityAutoCompactOverride !== undefined ||
+				Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured);
 			const nextConfig = {
 				selectedAgentId: updates.selectedAgentId ?? current.selectedAgentId,
 				selectedShortcutLabel:
@@ -1108,6 +1239,8 @@ export async function updateGlobalRuntimeConfig(
 					),
 				agentSessionPtyHostEnablementPreference:
 					updates.agentSessionPtyHostEnablementPreference ?? current.agentSessionPtyHostEnablementPreference,
+				antigravityAutoCompactOverride: nextAntigravityAutoCompactOverride,
+				antigravityAutoCompactOverrideExplicitlyConfigured: nextAntigravityAutoCompactOverrideExplicitlyConfigured,
 				newTaskStartInPlanModeByDefault:
 					updates.newTaskStartInPlanModeByDefault ?? current.newTaskStartInPlanModeByDefault,
 				ompAgentSessionTransportForNewTasks:
@@ -1143,6 +1276,9 @@ export async function updateGlobalRuntimeConfig(
 				nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes !==
 					current.agentSessionUserTurnIdleProcessRetentionDurationMinutes ||
 				nextConfig.agentSessionPtyHostEnablementPreference !== current.agentSessionPtyHostEnablementPreference ||
+				nextConfig.antigravityAutoCompactOverride !== currentAntigravityAutoCompactOverride ||
+				nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured !==
+					Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured) ||
 				nextConfig.newTaskStartInPlanModeByDefault !== current.newTaskStartInPlanModeByDefault ||
 				nextConfig.ompAgentSessionTransportForNewTasks !== current.ompAgentSessionTransportForNewTasks ||
 				nextConfig.readyForReviewNotificationsEnabled !== current.readyForReviewNotificationsEnabled ||
@@ -1172,6 +1308,9 @@ export async function updateGlobalRuntimeConfig(
 				agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 					nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 				agentSessionPtyHostEnablementPreference: nextConfig.agentSessionPtyHostEnablementPreference,
+				antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured
+					? nextConfig.antigravityAutoCompactOverride
+					: undefined,
 				newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 				ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
 				readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,
@@ -1196,6 +1335,9 @@ export async function updateGlobalRuntimeConfig(
 				agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 					nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 				agentSessionPtyHostEnablementPreference: nextConfig.agentSessionPtyHostEnablementPreference,
+				antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverride,
+				antigravityAutoCompactOverrideExplicitlyConfigured:
+					nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured,
 				newTaskStartInPlanModeByDefault: nextConfig.newTaskStartInPlanModeByDefault,
 				ompAgentSessionTransportForNewTasks: nextConfig.ompAgentSessionTransportForNewTasks,
 				readyForReviewNotificationsEnabled: nextConfig.readyForReviewNotificationsEnabled,

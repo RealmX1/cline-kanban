@@ -110,6 +110,7 @@ import { verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue } from ".
 import { recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
+import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import {
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
@@ -1439,6 +1440,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		broadcastTaskChatCleared: deps.runtimeStateHub.broadcastTaskChatCleared,
 		broadcastNotificationLogUpdated: deps.runtimeStateHub.broadcastNotificationLogUpdated,
 		broadcastRuntimeWorkspaceStateUpdated: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
+		onGlobalConfigSaved: () => {
+			invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache();
+			deps.runtimeStateHub.notifyPeerAccessSettingsChanged?.();
+		},
 		prepareForStateReset,
 		getUpdateStatus: deps.getUpdateStatus,
 		runUpdateNow: deps.runUpdateNow,

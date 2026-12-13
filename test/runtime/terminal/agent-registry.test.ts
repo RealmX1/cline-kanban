@@ -181,4 +181,30 @@ describe("buildRuntimeConfigResponse", () => {
 			operatingSystemHostname: "runtime-host",
 		});
 	});
+
+	it("未显式落盘时如实透传宿主 AGY_CLI_AUTO_COMPACT_OVERRIDE，已显式落盘后返回 null", () => {
+		const prev = process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+		process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = "700K";
+		try {
+			const unconfigured = buildRuntimeConfigResponse(
+				createRuntimeConfigState({
+					antigravityAutoCompactOverride: "600K",
+					antigravityAutoCompactOverrideExplicitlyConfigured: false,
+				}),
+			);
+			expect(unconfigured.antigravityAutoCompactOverride).toBe("600K");
+			expect(unconfigured.antigravityAutoCompactOverrideAmbientEnvValue).toBe("700K");
+
+			const configured = buildRuntimeConfigResponse(
+				createRuntimeConfigState({
+					antigravityAutoCompactOverride: "600K",
+					antigravityAutoCompactOverrideExplicitlyConfigured: true,
+				}),
+			);
+			expect(configured.antigravityAutoCompactOverrideAmbientEnvValue).toBeNull();
+		} finally {
+			if (prev === undefined) delete process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE;
+			else process.env.AGY_CLI_AUTO_COMPACT_OVERRIDE = prev;
+		}
+	});
 });

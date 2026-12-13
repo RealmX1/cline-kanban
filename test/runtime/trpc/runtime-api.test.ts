@@ -5640,4 +5640,70 @@ describe("createRuntimeApi task prompt delivery queue", () => {
 		expect(dispatcher.cancelInFlightQueuedPromptDelivery).toHaveBeenCalledWith(scope.workspaceId, "task-1", "q1");
 		expect(cancelled.inFlightDeliveryCancelResult).toBe("already_delivered");
 	});
+
+	it("从非活跃项目作用域保存全局配置时，同步刷新活跃项目的全局缓存且保留活跃项目自己的 shortcuts", async () => {
+		const isolatedHome = mkdtempSync(join(tmpdir(), "kanban-saveconfig-cross-ws-"));
+		const projectADir = join(isolatedHome, "project-a");
+		const projectBDir = join(isolatedHome, "project-b");
+		const globalConfigDir = join(isolatedHome, ".cline", "kanban");
+		mkdirSync(projectADir, { recursive: true });
+		mkdirSync(projectBDir, { recursive: true });
+		mkdirSync(globalConfigDir, { recursive: true });
+		writeFileSync(join(globalConfigDir, "config.json"), JSON.stringify({ selectedAgentId: "antigravity" }));
+		const prevHome = process.env.HOME;
+		const prevUserProfile = process.env.USERPROFILE;
+		process.env.HOME = isolatedHome;
+		process.env.USERPROFILE = isolatedHome;
+		try {
+			const projectAShortcuts = [{ label: "Run A", command: "npm run a" }];
+			let activeConfig: RuntimeConfigState = {
+				...createRuntimeConfigState(),
+				globalConfigPath: join(isolatedHome, ".cline", "kanban", "config.json"),
+				projectConfigPath: join(projectADir, ".cline", "kanban", "config.json"),
+				shortcuts: projectAShortcuts,
+				antigravityAutoCompactOverride: "600K",
+				antigravityAutoCompactOverrideExplicitlyConfigured: false,
+			};
+			const setActiveRuntimeConfig = vi.fn((next: RuntimeConfigState) => {
+				activeConfig = next;
+			});
+			agentRegistryMocks.buildRuntimeConfigResponse.mockImplementation((cfg: RuntimeConfigState) => cfg);
+			const api = createTestRuntimeApi({
+				getActiveWorkspaceId: () => "ws-a",
+				getActiveWorkspacePath: () => projectADir,
+				getActiveRuntimeConfig: () => activeConfig,
+				setActiveRuntimeConfig,
+				loadScopedRuntimeConfig: async () => activeConfig,
+				getScopedTerminalManager: vi.fn(async () => ({
+					reconcileAutomaticFailureContinuationSettings: vi.fn(),
+				})) as never,
+				broadcastRuntimeWorkspaceStateUpdated: vi.fn(),
+				broadcastRuntimeProjectsUpdated: vi.fn(),
+				getTerminalManager: vi.fn() as never,
+				resolveWorkspaceScope: vi.fn() as never,
+				listWorkspaces: vi.fn(async () => []),
+				setActiveWorkspace: vi.fn() as never,
+				openWorkspaceByPath: vi.fn() as never,
+				removeWorkspace: vi.fn() as never,
+				listWorkspaceTaskCards: vi.fn(async () => []),
+			} as never);
+
+			await api.saveConfig(
+				{ workspaceId: "ws-b", workspacePath: projectBDir },
+				{ antigravityAutoCompactOverride: "500k" },
+			);
+
+			expect(setActiveRuntimeConfig).toHaveBeenCalledTimes(1);
+			expect(activeConfig.antigravityAutoCompactOverride).toBe("500K");
+			expect(activeConfig.antigravityAutoCompactOverrideExplicitlyConfigured).toBe(true);
+			expect(activeConfig.projectConfigPath).toBe(join(projectADir, ".cline", "kanban", "config.json"));
+			expect(activeConfig.shortcuts).toEqual(projectAShortcuts);
+		} finally {
+			if (prevHome === undefined) delete process.env.HOME;
+			else process.env.HOME = prevHome;
+			if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+			else process.env.USERPROFILE = prevUserProfile;
+			rmSync(isolatedHome, { recursive: true, force: true });
+		}
+	});
 });
