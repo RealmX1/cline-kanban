@@ -103,6 +103,12 @@ import {
 import { KANBAN_HOOK_TASK_ID_ENV, KANBAN_HOOK_WORKSPACE_ID_ENV } from "../terminal/hook-runtime-context";
 import { MAX_WAIT_FOR_AGENT_IDLE_UPPER_BOUND_MS } from "../trpc/agent-idle-gated-programmatic-task-chat-message-enqueue";
 import type { RuntimeAppRouter } from "../trpc/app-router";
+import {
+	projectCompactProgressMutationOutput,
+	projectCompactTaskCreateOutput,
+	projectCompactTaskGetOutput,
+	projectCompactTaskListOutput,
+} from "./cli-compact-output-projection";
 import { retryCliRuntimeRequestWhileKanbanRuntimeRestarts } from "./cli-runtime-request-retry-while-kanban-runtime-restarts";
 import {
 	type ActivePeerInstanceTaskTarget,
@@ -586,6 +592,8 @@ async function listTasks(input: {
 	column?: ListTaskColumn;
 	closureOutcome?: TaskClosureOutcome;
 	includeMovedOut?: boolean;
+	summary?: boolean;
+	verbose?: boolean;
 }): Promise<JsonRecord> {
 	const workspace = await resolveRuntimeWorkspaceRequestTarget(input.projectPath, input.cwd);
 	const runtimeClient = createRuntimeTrpcClient(workspace.workspaceId);
@@ -628,16 +636,22 @@ async function listTasks(input: {
 		),
 	);
 
-	return {
-		ok: true,
-		workspacePath: workspace.repoPath,
-		...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget),
-		...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
-		...(taskWorkspaceGitStatusesUnavailableReason ? { taskWorkspaceGitStatusesUnavailableReason } : {}),
-		column: input.column ?? null,
-		tasks,
-		count: tasks.length,
-	};
+	return projectCompactTaskListOutput(
+		{
+			ok: true,
+			workspacePath: workspace.repoPath,
+			...describePeerInstanceTargetForOutput(workspace.peerInstanceTarget),
+			...(lastReadBoardFallback ? { lastReadBoardFallback } : {}),
+			...(taskWorkspaceGitStatusesUnavailableReason ? { taskWorkspaceGitStatusesUnavailableReason } : {}),
+			column: input.column ?? null,
+			tasks,
+			count: tasks.length,
+		},
+		{
+			verbose: input.verbose,
+			summary: input.summary,
+		},
+	);
 }
 
 // 「task get」：按 task ID 取回单条任务的只读快照。存在的意义是补上「别的 agent 拿到一个 task ID
@@ -2992,44 +3006,70 @@ export function registerTaskCommand(program: Command): void {
 		.command("get-current-task")
 		.description("按当前会话绑定查询宿主任务；不从 cwd 推测身份，返回结构与 task get 相同。")
 		.option("--include-source-request", "显式读取建卡时记录的来源原文。无可核实记录时返回 null。")
-		.action(async (options: { includeSourceRequest?: boolean }) => {
-			await runTaskCommand(async () => {
-				const taskId = process.env.KANBAN_TASK_ID?.trim();
-				const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
-				const conversationSessionId = process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim();
-				if (!taskId || !projectPath || !conversationSessionId) {
-					throw new Error(
-						"当前调用环境缺少 KANBAN_TASK_ID、KANBAN_PROJECT_PATH 或 KANBAN_TASK_CONVERSATION_SESSION_ID；不会从 cwd 推测。请用 task get --task-id <id> --project-path <主仓库路径> 显式查询。",
+		.option(
+			"--include-prompt-structure",
+			"包含按 Markdown 二级标题拆分的 initialPromptStructure（默认省略以减少重复）。",
+		)
+		.option("--verbose", "输出完整原始字段（不裁剪 null、基线与冗余扩展结构）。")
+		.action(
+			async (options: { includeSourceRequest?: boolean; includePromptStructure?: boolean; verbose?: boolean }) => {
+				await runTaskCommand(async () => {
+					const taskId = process.env.KANBAN_TASK_ID?.trim();
+					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
+					const conversationSessionId = process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim();
+					if (!taskId || !projectPath || !conversationSessionId) {
+						throw new Error(
+							"当前调用环境缺少 KANBAN_TASK_ID、KANBAN_PROJECT_PATH 或 KANBAN_TASK_CONVERSATION_SESSION_ID；不会从 cwd 推测。请用 task get --task-id <id> --project-path <主仓库路径> 显式查询。",
+						);
+					}
+					const workspace = await resolveRuntimeWorkspace(projectPath, process.cwd(), {
+						autoCreateIfMissing: false,
+					});
+					const result = await getTaskFromRuntimeWorkspace(
+						workspace,
+						taskId,
+						conversationSessionId,
+						options.includeSourceRequest,
 					);
-				}
-				const workspace = await resolveRuntimeWorkspace(projectPath, process.cwd(), { autoCreateIfMissing: false });
-				const result = await getTaskFromRuntimeWorkspace(
-					workspace,
-					taskId,
-					conversationSessionId,
-					options.includeSourceRequest,
-				);
-				if (!result)
-					throw new Error(`当前会话绑定的 Task "${taskId}" 不在 ${workspace.repoPath}，请显式查询任务。`);
-				return result;
-			});
-		});
+					if (!result)
+						throw new Error(`当前会话绑定的 Task "${taskId}" 不在 ${workspace.repoPath}，请显式查询任务。`);
+					return projectCompactTaskGetOutput(result, {
+						verbose: options.verbose,
+						includePromptStructure: options.includePromptStructure,
+					});
+				});
+			},
+		);
 
 	task
 		.command("get")
 		.description("Look up a single Kanban task by its task ID, including its task worktree path and state.")
 		.requiredOption("--task-id <id>", "Task ID.")
 		.option("--project-path <path>", "Workspace path. Defaults to current directory workspace.")
-		.action(async (options: { taskId: string; projectPath?: string }) => {
-			await runTaskCommand(
-				async () =>
-					await getTask({
-						cwd: process.cwd(),
-						taskId: options.taskId,
-						projectPath: options.projectPath,
-					}),
-			);
-		});
+		.option("--include-prompt-structure", "Include parsed initialPromptStructure sections (omitted by default).")
+		.option("--verbose", "Print full unfiltered payload without compact projection.")
+		.action(
+			async (options: {
+				taskId: string;
+				projectPath?: string;
+				includePromptStructure?: boolean;
+				verbose?: boolean;
+			}) => {
+				await runTaskCommand(async () =>
+					projectCompactTaskGetOutput(
+						await getTask({
+							cwd: process.cwd(),
+							taskId: options.taskId,
+							projectPath: options.projectPath,
+						}),
+						{
+							verbose: options.verbose,
+							includePromptStructure: options.includePromptStructure,
+						},
+					),
+				);
+			},
+		);
 
 	task
 		.command("record-current-task-progress")
@@ -3048,6 +3088,7 @@ export function registerTaskCommand(program: Command): void {
 			"更新概况时，提供最近一次 task get 返回的 task.updatedAt。",
 			Number,
 		)
+		.option("--verbose", "输出完整原始 summary 对象（默认仅返回紧凑确认摘要）。")
 		.action(
 			async (options: {
 				text: string;
@@ -3060,13 +3101,15 @@ export function registerTaskCommand(program: Command): void {
 				description?: string;
 				implementationStarted?: boolean;
 				expectedTaskUpdatedAt?: number;
+				verbose?: boolean;
 			}) => {
 				await runTaskCommand(async () => {
 					const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
-					if (!projectPath || !process.env.KANBAN_TASK_ID?.trim())
-						throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
+					const taskId = process.env.KANBAN_TASK_ID?.trim();
+					const conversationSessionId = process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim();
+					if (!projectPath || !taskId) throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
 					const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
-					return await createRuntimeTrpcClient(workspaceId).runtime.recordCurrentTaskProgress.mutate({
+					const response = await createRuntimeTrpcClient(workspaceId).runtime.recordCurrentTaskProgress.mutate({
 						progressEntryId: options.progressEntryId ?? randomUUID(),
 						progressText: options.text,
 						progressEntryOutcome: options.outcome,
@@ -3085,22 +3128,36 @@ export function registerTaskCommand(program: Command): void {
 						implementationStarted: options.implementationStarted,
 						expectedTaskCardUpdatedAt: options.expectedTaskUpdatedAt,
 					});
+					return projectCompactProgressMutationOutput(response, {
+						verbose: options.verbose,
+						taskId,
+						conversationSessionId,
+					});
 				});
 			},
 		);
 
 	for (const commandName of ["set-current-work-phase-goal", "clear-current-work-phase-goal"] as const) {
-		const command = task.command(commandName).description("按调用环境身份更新当前对话的阶段目标。");
+		const command = task
+			.command(commandName)
+			.description("按调用环境身份更新当前对话的阶段目标。")
+			.option("--verbose", "输出完整原始 summary 对象（默认仅返回紧凑确认摘要）。");
 		if (commandName === "set-current-work-phase-goal")
 			command.requiredOption("--goal <text>", "阶段目标（最多 160 字）。");
-		command.action(async (options: { goal?: string }) => {
+		command.action(async (options: { goal?: string; verbose?: boolean }) => {
 			await runTaskCommand(async () => {
 				const projectPath = process.env.KANBAN_PROJECT_PATH?.trim();
-				if (!projectPath || !process.env.KANBAN_TASK_ID?.trim())
-					throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
+				const taskId = process.env.KANBAN_TASK_ID?.trim();
+				const conversationSessionId = process.env.KANBAN_TASK_CONVERSATION_SESSION_ID?.trim();
+				if (!projectPath || !taskId) throw new Error("当前调用环境缺少 Task 身份；不会从 cwd 推测。");
 				const workspaceId = await resolveRegisteredRuntimeWorkspaceId(projectPath);
-				return await createRuntimeTrpcClient(workspaceId).runtime.setCurrentWorkPhaseGoal.mutate({
+				const response = await createRuntimeTrpcClient(workspaceId).runtime.setCurrentWorkPhaseGoal.mutate({
 					goal: commandName === "clear-current-work-phase-goal" ? null : (options.goal ?? ""),
+				});
+				return projectCompactProgressMutationOutput(response, {
+					verbose: options.verbose,
+					taskId,
+					conversationSessionId,
 				});
 			});
 		});
@@ -3170,6 +3227,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 			"--idempotency-key <key>",
 			"仅与 --instance 一起使用：这一次建卡意图的稳定键。省略时 CLI 按发起会话、目标项目与建卡内容自动生成，原样重跑同一条命令只会得到同一张卡；要刻意建两张内容相同的卡时给不同的键。",
 		)
+		.option("--verbose", "输出完整原始建卡响应（包含 baseRefProvenance 与全部 null 字段）。")
 		.action(
 			async (options: {
 				idempotencyKey?: string;
@@ -3192,6 +3250,7 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 				prepFilePath?: string;
 				preview?: boolean;
 				expectResolvedSettingsFingerprint?: string;
+				verbose?: boolean;
 			}) => {
 				await runTaskCommand(async () => {
 					const taskCreateCommandInput: TaskCreateCommandInput = {
@@ -3225,17 +3284,25 @@ ${AGENT_WORK_DELEGATION_SELECTION_CAVEAT}`,
 					};
 					const peerInstanceTarget = getActivePeerInstanceTaskTarget();
 					if (peerInstanceTarget) {
-						return await createTaskOnPeerInstance(peerInstanceTarget, taskCreateCommandInput, {
+						const result = await createTaskOnPeerInstance(peerInstanceTarget, taskCreateCommandInput, {
 							idempotencyKey: options.idempotencyKey,
 							preview: options.preview ?? false,
+						});
+						return projectCompactTaskCreateOutput(result, {
+							verbose: options.verbose,
+							isPreview: options.preview,
 						});
 					}
 					if (options.idempotencyKey !== undefined) {
 						throw new Error("--idempotency-key 只用于 --instance 指向其他实例的建卡。");
 					}
-					return options.preview
+					const result = options.preview
 						? await previewTaskCreate(taskCreateCommandInput)
 						: await createTask(taskCreateCommandInput);
+					return projectCompactTaskCreateOutput(result, {
+						verbose: options.verbose,
+						isPreview: options.preview,
+					});
 				});
 			},
 		);

@@ -24,7 +24,7 @@ POSIX 会话已注入 `KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH` 时，直接复
 已安装 `jq` 的环境中，下例读取当前卡片，保存完整证据，再显示少数字段。`&&` 保证查询失败后不继续解析；成功 JSON 与失败退出须分别核对。其他任务改用显式 `task get --task-id <id> --project-path <主仓库>`。
 
 ```sh
-"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH" task get-current-task > task-snapshot.json &&
+"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH" task get-current-task --verbose > task-snapshot.json &&
 jq '{id:.task.id,title:.task.title,column:.task.column,session:.task.session,worktree:.taskWorkspace}' task-snapshot.json
 ```
 
@@ -52,14 +52,15 @@ Peer 的选择依据是独立协作对话、用户可观察和可引导、共享
 
 任务命令不得隐式新增项目。省略 `--project-path` 时优先使用会话绑定的已登记主仓；新增必须先 `project preview-add --path <路径>`，再 `project add --request-file <持久JSON>`，包含规范路径、预览指纹及用户授权原话和来源。不得把工具报错或工作树路径当作新增授权。重复项目保全合并见 `docs/duplicate-project-registration-and-task-preserving-consolidation.md`。
 
-- 查询：本任务用 `task get-current-task`；列表用 `task list --project-path <主仓库> [--column <列>]`；其他已知 ID 用 `task get --task-id <id> --project-path <主仓库>`。跨项目可按 ID 查询，标题不作身份。
-- 核对创建来源时对 `task get-current-task` 显式加 `--include-source-request`。原文缺失时返回 `sourceRequest: null`。创建记录、Markdown 结构和原始 `task.prompt` 分字段返回。
+- 查询：本任务用 `task get-current-task`；列表用 `task list --project-path <主仓库> [--column <列>] [--summary]`（`--summary` / `--verbose` 仅适用于单项目列表，彼此及与 `--all-projects` 互斥；`--summary` 省略 `prompt` 与进展历史，适合日常扫表）；其他已知 ID 用 `task get --task-id <id> --project-path <主仓库>`。跨项目可按 ID 查询，标题不作身份。
+- 紧凑默认输出与 `--verbose`：`task get` / `get-current-task` / 单项目 `list` / `create` / `record-current-task-progress` / `set-current-work-phase-goal` / `clear-current-work-phase-goal` / `work-unit assert-reference-relation --json` / `deployment analyze` 默认返回紧凑 JSON（省略 `null`、重复 `initialPromptStructure`、冗余内部遥测与占位字段）。确需原始完整结构时加 `--verbose`；只需补回结构化分段时给 `task get`/`get-current-task` 加 `--include-prompt-structure`。
+- 核对创建来源时对 `task get-current-task` 显式加 `--include-source-request`（原文缺失时返回 `sourceRequest: null`）。`task.prompt` 与创建来源默认返回；Markdown 结构分段默认省略，需加 `--include-prompt-structure` 或 `--verbose`。
 - 创建：`task create --title "[FIX,UI]具体结果" --prompt "完整需求" --project-path <主仓库> --start-in-plan-mode false [--preview]`。必须显式传 `--start-in-plan-mode true` 或 `--start-in-plan-mode false`，遗漏时不会创建任务；CLI 不读取界面的 Plan 偏好。先读本目录的 `task-authoring-and-startup-settings.md`。preview 不创建任务；实际 resolvedSettings 给出 base ref、Agent、权限、worktree 与 Plan 及来源。权限、模型等仅在确需覆盖时传递；可用 `--expect-resolved-settings-fingerprint` 绑定预览。
 - 编辑/启动/续接：`task update --task-id <id> ...`、`task start --task-id <id>`（只启动从没成功启动过的任务；已有对话的会被拒绝并给出 `next_action`；`--discard-prior-conversation` 仅在 `task resume` 确认接不上且用户同意放弃旧对话时使用）、`task resume --task-id <id>`（同界面 Restart：按记录的原生会话续接主会话，不重投 Initial Prompt、不移列，显式 Stop 仍有效）。名称表达稳定目标；`task rename-current-task --title "新名称" --reason "范围依据"` 仅在核对原始需求后使用。
-- 阶段：`task set-current-work-phase-goal --goal "具体阶段结果"` / `task clear-current-work-phase-goal`。Compaction 不意味着改名或新阶段。
+- 命名与进展：Task 名称推荐 tag 为 `FEAT, FIX, REFACTOR, PERF, TEST, DOCS, BUILD, CI, CHORE, REVERT, RESEARCH, UI, AGENT`（必要时允许具体子系统 tag），正文建议 ≤60 字、总长 ≤80 字；Compaction 或工具操作不意味着改名。真实阶段推进优先用 `task record-current-task-progress --progress-entry-id <稳定幂等身份> --text "..." [--previous-entry-id ... --previous-outcome completed|abandoned --outcome-explanation "..."]`，顺带核对名称与独立 `taskDescription`；旧命令 `task set-current-work-phase-goal --goal "..."` / `task clear-current-work-phase-goal` 继续兼容。
 - 关闭与删除：`task done` 会影响会话和工作树，`task delete` 永久删除；按用户授权和 `--help` 的 ID/列互斥参数执行。独立 PDV 的 Done 门禁继续有效。
 - 消息：`task message`、`task message-status`、`task message-cancel` 使用同一 task-scoped idempotency key。独立回合、后台等待、输入框保护与重启恢复由通用投递机制维护；原生接受与最终执行结果分别报告。回执带 `submission_may_have_started: true` 时表示消息已交给 agent 但未取得接收证据、可能已送达：按 `next_action` 先查目标会话，不要换新 key 重发；`next_action` 会说明这条是否可能被迟到的接收证据更新为送达（附 `late_delivery_confirmation`）。此时 `message-cancel` 报 `delivery_outcome_unconfirmed`。
-- 同任务侧会话：`task conversation-session create/list/get/report --help`。`create` 同样必须显式传 `--start-in-plan-mode true|false`，遗漏时不会创建会话。主会话与可写 peer 可按上述参考选择互补协作线，创建只读 By the way 或可写 task_collaborator；先查已有会话，使用稳定幂等键，默认复刻创建者，也可 current_main/fresh，跨 Agent 用 fresh。创建后继续工作，是否回报自定；report 默认给创建者，`--target-session` 只接受同 Task Agent 会话。定向追问沿用 `task message --attempt-id`。By the way 只在回答末尾声明 kanban-session-report，不调用写工具。
+- 同任务侧会话：`task conversation-session create/list/get/report --help`。`create` 同样必须显式传 `--start-in-plan-mode true|false`，遗漏时不会创建会话。主会话与可写 peer 可按上述参考选择互补协作线，创建只读 By the way 或可写 task_collaborator；先查已有会话，说明创建原因并使用稳定幂等键，默认复刻创建者，也可 current_main/fresh，跨 Agent 用 fresh（不支持的复刻会明确拒绝）。侧会话共用工作目录，创建前须划清文件责任；继承历史只作背景，不代表继续执行旧任务或真人批准。创建后继续主线不必等待，未回报不催收、不自动回灌；report 默认给创建者，`--target-session` 只接受同 Task Agent 会话，定向追问沿用 `task message --attempt-id <会话ID>`。系统回收可自动恢复，显式 Stop、结案、搁置和交接等待继续生效。By the way 只在回答末尾声明 kanban-session-report，不调用写工具。
 - 其他设备上的任务：`instance peer list` / `instance projects` 查已配对实例及其项目；给 `task get|list|message|message-status|create|update|start|shelve|unshelve` 与 `conversation-session list|get` 加 `--instance <设备名或ID> --project <对方的 workspaceId>`（不用 `--project-path`）。任务与会话仍归对方实例，由它执行；权限不足或对方离线会如实报错。跨实例 `task create` 的 `--idempotency-key` 可省略：CLI 按内容自动生成，原样重跑不会重复建卡。发过去的消息正文前会标明来源设备与任务，对方不会把它当作用户批准。跨实例授权默认**单向**（`instance grant issue|set-permission` 只改「本实例 → 来访实例」方向）；查两端对照用 `instance grant status`，同级双向快捷入口为 `instance grant set-bidirectional-permission` 与 `pair-bidirectional`（经 `--peer-ssh` 自动同步两端，不经对端 HTTP 入口改权）。**Agent 执行授权前确认规则**：用户未明确是单向还是双向，或单向时未明确谁向谁授予该档位权限时，必须先向用户再次确认后再执行。机制与边界见 `docs/peer-kanban-instance-access-and-unified-board.md`。
 - 等待：`task park` / `task is-parked` / `task unpark` 支持通用后台作业。人工 rewind、checkpoint、原生 fork 与会话恢复继续保留；Kanban 不自动建立 RVF 分界、rewind 或再投递 Land。
 - 旧历史：`task rvf-history` / `runtime.getTaskRvfHistory` 仅从持久工件读取，不启动 Agent 或生产方。旧完成、拒绝、失败与投递事实独立展示；缺证和当前候选覆盖保持 unknown。结果不是提交、同步或部署授权。
@@ -70,4 +71,4 @@ GitHub 工作优先 `gh issue view <number> --json title,body,comments,labels,st
 
 工作树中的任务命令必须指向主仓库。POSIX 可通过 `dirname "$(git rev-parse --git-common-dir)"` 得到；其他 shell 分步读取。当前任务 ID 以启动身份为准，不能从派生工作树目录重推。
 
-交接文件落在 `KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY` 或已提交文件，不能使用机器重启会清空的临时目录。
+交接文件落在 `KANBAN_TASK_CROSS_TASK_HANDOFF_ARTIFACT_DIRECTORY` 或已提交文件，不能使用机器重启会清空的临时目录；需要随跨设备迁移保留的大草稿或临时分析产物可写入 `KANBAN_TASK_SCRATCH_DIR`（软上限 64 MiB，严禁放入 `.env`、私钥或凭据）。
