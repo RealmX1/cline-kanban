@@ -2882,5 +2882,292 @@ describe("TaskEditorDialog prompt draft ownership", () => {
 		expect(getPromptTextarea().value).toBe("Original body");
 	});
 
+	it("blocks submission until Reuse behavior is chosen after entering a Session ID and unlocks once confirmed", async () => {
+		const sessionUuid = "11111111-2222-4333-8444-555555555555";
+		const onCreate: Props["onCreate"] = vi.fn(() => "task-1");
+		function ControlledEditor() {
+			const [agentId, setAgentId] = useState<RuntimeAgentId | undefined>("antigravity");
+			const [sessionInit, setSessionInit] = useState<Props["taskAgentSessionInitialization"]>(undefined);
+			return (
+				<TaskEditorDialog
+					{...makeProps({
+						prompt: "Continue existing work",
+						agentId,
+						defaultAgentId: "antigravity",
+						onAgentIdChange: setAgentId,
+						taskAgentSessionInitialization: sessionInit,
+						onTaskAgentSessionInitializationChange: setSessionInit,
+						onCreate,
+					})}
+				/>
+			);
+		}
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<ControlledEditor />
+				</TooltipProvider>,
+			);
+		});
+
+		// 展开「会话上下文」设置项（摘要行默认显示「全新会话」）
+		const sessionInitSection = document.body.querySelector<HTMLElement>(
+			'[data-task-editor-setting="session_initialization"]',
+		);
+		expect(sessionInitSection).not.toBeNull();
+		const expandTrigger = sessionInitSection?.querySelector<HTMLButtonElement>("button");
+		if (
+			expandTrigger &&
+			!sessionInitSection?.querySelector('input[placeholder="Leave blank to start a new session"]')
+		) {
+			await act(async () => {
+				expandTrigger.click();
+			});
+		}
+
+		// Session ID 为空时不显示 Reuse behavior 高亮选择框
+		const sessionIdInput = document.body.querySelector<HTMLInputElement>(
+			'input[placeholder="Leave blank to start a new session"]',
+		);
+		expect(sessionIdInput).not.toBeNull();
+		expect(document.body.querySelector('[data-testid="task-session-reuse-behavior-box"]')).toBeNull();
+
+		// 填入有效 UUID 后自动弹出确认弹窗
+		const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+		await act(async () => {
+			if (sessionIdInput) {
+				setter?.call(sessionIdInput, sessionUuid);
+				sessionIdInput.dispatchEvent(new Event("input", { bubbles: true }));
+			}
+		});
+		const dialogCloseButton = document.body.querySelector<HTMLButtonElement>(
+			'[role="dialog"] button[aria-label="Close"]',
+		);
+		expect(dialogCloseButton).not.toBeNull();
+
+		// 关闭弹窗不做选择：主提交按钮被禁用且底部出现明确橙色提示
+		await act(async () => {
+			dialogCloseButton?.click();
+		});
+		expect(findButtonByText("创建任务")?.disabled).toBe(true);
+		expect(
+			document.body.querySelector('[data-testid="task-session-initialization-reuse-mode-pending-footer-reason"]')
+				?.textContent,
+		).toContain("选择 Resume 或 Fork");
+
+		// 在内联橙色高亮框中点选 Fork 后立即解除阻塞并切换为已确认高亮态
+		const forkRadio = [
+			...document.body.querySelectorAll<HTMLButtonElement>(
+				'[data-testid="task-session-reuse-behavior-box"] [role="radio"]',
+			),
+		][1];
+		expect(forkRadio).not.toBeNull();
+
+		// 阻塞期间即使点击「隐藏会话上下文」，该栏目依然保持展开可见，防止提交被禁用却找不到修复入口
+		const hideSessionInitButton = document.body.querySelector<HTMLButtonElement>(
+			'button[aria-label="隐藏会话上下文"]',
+		);
+		if (hideSessionInitButton) {
+			await act(async () => {
+				hideSessionInitButton.click();
+			});
+			expect(
+				document.body.querySelector<HTMLElement>('[data-task-editor-setting="session_initialization"]')?.hidden,
+			).toBe(false);
+		}
+
+		await act(async () => {
+			forkRadio?.click();
+		});
+		expect(findButtonByText("创建任务")?.disabled).toBe(false);
+		expect(
+			document.body.querySelector('[data-testid="task-session-initialization-reuse-mode-pending-footer-reason"]'),
+		).toBeNull();
+		expect(
+			document.body
+				.querySelector('[data-testid="task-session-reuse-behavior-box"]')
+				?.getAttribute("data-reuse-behavior-state"),
+		).toBe("confirmed");
+	});
+
+	it("preserves existing session initialization and blocks saving when an edited Session ID is truncated to 35 chars", async () => {
+		const sessionUuid = "11111111-2222-4333-8444-555555555555";
+		const onSessionInitChange = vi.fn();
+		function ControlledEditDialog() {
+			const [agentId, setAgentId] = useState<RuntimeAgentId | undefined>("claude");
+			const [sessionInit, setSessionInit] = useState<Props["taskAgentSessionInitialization"]>({
+				sourceAgentId: "claude",
+				sourceSessionId: sessionUuid,
+				sourceSessionReuseMode: "resume_existing_session",
+			});
+			return (
+				<TaskEditorDialog
+					{...makeProps({
+						taskEditorMode: "edit",
+						prompt: "Existing backlog prompt",
+						agentId,
+						defaultAgentId: "claude",
+						onAgentIdChange: setAgentId,
+						taskAgentSessionInitialization: sessionInit,
+						onTaskAgentSessionInitializationChange: (next) => {
+							onSessionInitChange(next);
+							setSessionInit(next);
+						},
+					})}
+				/>
+			);
+		}
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<ControlledEditDialog />
+				</TooltipProvider>,
+			);
+		});
+
+		const sessionInitSection = document.body.querySelector<HTMLElement>(
+			'[data-task-editor-setting="session_initialization"]',
+		);
+		const expandTrigger = sessionInitSection?.querySelector<HTMLButtonElement>("button");
+		if (
+			expandTrigger &&
+			!sessionInitSection?.querySelector('input[placeholder="Leave blank to start a new session"]')
+		) {
+			await act(async () => {
+				expandTrigger.click();
+			});
+		}
+
+		const sessionIdInput = document.body.querySelector<HTMLInputElement>(
+			'input[placeholder="Leave blank to start a new session"]',
+		);
+		expect(sessionIdInput?.value).toBe(sessionUuid);
+		expect(findButtonByText("保存更改")?.disabled).toBe(false);
+
+		// 误删最后 1 个字符变成 35 位：绝不清空父层已有绑定，且禁用「保存更改」
+		const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+		await act(async () => {
+			if (sessionIdInput) {
+				setter?.call(sessionIdInput, sessionUuid.slice(0, -1));
+				sessionIdInput.dispatchEvent(new Event("input", { bubbles: true }));
+			}
+		});
+		expect(onSessionInitChange).not.toHaveBeenCalled();
+		expect(findButtonByText("保存更改")?.disabled).toBe(true);
+		expect(
+			document.body.querySelector('[data-testid="task-session-initialization-reuse-mode-pending-footer-reason"]')
+				?.textContent,
+		).toContain("不是完整 UUID");
+
+		// 点击页脚「定位到会话上下文」时应聚焦到 Session ID 输入框，而不是栏目顶部的「收起会话上下文」按钮
+		const locateButton = findButtonByText("定位到会话上下文");
+		expect(locateButton).not.toBeUndefined();
+		await act(async () => {
+			locateButton?.click();
+			await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+		});
+		expect(document.activeElement).toBe(sessionIdInput);
+
+		// 补回最后 1 个字符：直接解除阻塞并恢复可保存
+		await act(async () => {
+			if (sessionIdInput) {
+				setter?.call(sessionIdInput, sessionUuid);
+				sessionIdInput.dispatchEvent(new Event("input", { bubbles: true }));
+			}
+		});
+		expect(onSessionInitChange).not.toHaveBeenCalled();
+		expect(findButtonByText("保存更改")?.disabled).toBe(false);
+	});
+
+	it("aborts in-flight async creation when a pending Session ID is entered before persistence starts", async () => {
+		const sessionUuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+		vi.spyOn(relationModelingQueries, "readRelationModelingEditorDraft").mockResolvedValue(null);
+		vi.spyOn(relationModelingQueries, "persistRelationModelingEditorDraft").mockResolvedValue({ saved: true });
+		vi.spyOn(relationModelingQueries, "readRelationModelingPreview").mockResolvedValue({
+			rootWorkUnitKey: "pending-task-creation",
+			workUnits: [],
+			relations: [],
+			truncated: false,
+			projectedThroughGlobalCommittedEventSequence: 0,
+		});
+		let resolvePrefetch: (() => void) | null = null;
+		vi.mocked(taskIdPrefetch.ensureOneRuntimeAllocatedTaskIdReadyForTaskEditorSubmission).mockImplementationOnce(
+			() =>
+				new Promise<void>((resolve) => {
+					resolvePrefetch = resolve;
+				}),
+		);
+		const onCreate: Props["onCreate"] = vi.fn(() => "task-1");
+		function ControlledCreateDialog() {
+			const [agentId, setAgentId] = useState<RuntimeAgentId | undefined>("antigravity");
+			const [sessionInit, setSessionInit] = useState<Props["taskAgentSessionInitialization"]>(undefined);
+			return (
+				<TaskEditorDialog
+					{...makeProps({
+						prompt: "Async creation task",
+						agentId,
+						defaultAgentId: "antigravity",
+						onAgentIdChange: setAgentId,
+						taskAgentSessionInitialization: sessionInit,
+						onTaskAgentSessionInitializationChange: setSessionInit,
+						onCreate,
+					})}
+				/>
+			);
+		}
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<ControlledCreateDialog />
+				</TooltipProvider>,
+			);
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+
+		const sessionInitSection = document.body.querySelector<HTMLElement>(
+			'[data-task-editor-setting="session_initialization"]',
+		);
+		const expandTrigger = sessionInitSection?.querySelector<HTMLButtonElement>("button");
+		if (
+			expandTrigger &&
+			!sessionInitSection?.querySelector('input[placeholder="Leave blank to start a new session"]')
+		) {
+			await act(async () => {
+				expandTrigger.click();
+			});
+		}
+
+		// 强前置断言：点击前「创建任务」确实可点，点击后异步 ID 预取确实已启动（防假阳性）
+		const createButton = findButtonByText("创建任务");
+		expect(createButton?.disabled).toBe(false);
+		await act(async () => {
+			createButton?.click();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(resolvePrefetch).not.toBeNull();
+
+		const sessionIdInput = document.body.querySelector<HTMLInputElement>(
+			'input[placeholder="Leave blank to start a new session"]',
+		);
+		const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+		await act(async () => {
+			if (sessionIdInput) {
+				setter?.call(sessionIdInput, sessionUuid);
+				sessionIdInput.dispatchEvent(new Event("input", { bubbles: true }));
+			}
+		});
+		expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+
+		// 释放挂起的异步预取：输入快照因待选阻塞键出现而变更，原建卡被中止，不调用 onCreate
+		await act(async () => {
+			resolvePrefetch?.();
+			await Promise.resolve();
+			await Promise.resolve();
+		});
+		expect(onCreate).not.toHaveBeenCalled();
+	});
+
 	// 这两条提示都在解释「下拉框里这个值是怎么来的」。只要下拉框显示的不是那个自动解析出来的值
 });
