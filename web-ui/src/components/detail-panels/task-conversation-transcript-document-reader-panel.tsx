@@ -9,7 +9,10 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { Spinner } from "@/components/ui/spinner";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useSharedMobileFocusViewCollapsibleControls } from "@/hooks/use-mobile-focus-view-collapsible-controls";
-import { useTaskConversationHistory } from "@/hooks/use-task-conversation-history";
+import {
+	type TaskConversationHistoryController,
+	useTaskConversationHistory,
+} from "@/hooks/use-task-conversation-history";
 import {
 	buildTaskConversationHistoryClientCacheKey,
 	getTaskConversationHistoryClientCacheEntry,
@@ -41,6 +44,10 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	offlineBannerTitle,
 	onBackToOfflineBoard,
 	onRetryOnlineConnection,
+	externalHistory,
+	embeddedMode = false,
+	spotlightMessageId = null,
+	scrollToLatestRequestNonce = 0,
 }: {
 	workspaceId: string | null;
 	workspaceTaskId: string;
@@ -53,6 +60,10 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	offlineBannerTitle?: string;
 	onBackToOfflineBoard?: () => void;
 	onRetryOnlineConnection?: () => void;
+	externalHistory?: TaskConversationHistoryController;
+	embeddedMode?: boolean;
+	spotlightMessageId?: string | null;
+	scrollToLatestRequestNonce?: number;
 }) {
 	const cacheKey = workspaceId
 		? buildTaskConversationHistoryClientCacheKey(
@@ -64,7 +75,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 		: null;
 	const initialCacheEntry = cacheKey ? getTaskConversationHistoryClientCacheEntry(cacheKey) : null;
 
-	const history = useTaskConversationHistory({
+	const internalHistory = useTaskConversationHistory({
 		workspaceId,
 		workspaceTaskId,
 		taskConversationSessionId,
@@ -74,7 +85,9 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 		detailLevel: "skeleton",
 		primaryMessageLimit: 20,
 		offlineOnly,
+		enabled: !externalHistory,
 	});
+	const history = externalHistory ?? internalHistory;
 
 	const [visibility, setVisibility] = useTaskConversationTranscriptDocumentVisibilityPreference();
 	const [keepSubstantiveMidTurnInLevel0, setKeepSubstantiveMidTurnInLevel0] =
@@ -143,16 +156,17 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 		isRefreshing: history.isRefreshing,
 		refresh: history.refresh,
 	};
+	const isUsingExternalHistory = Boolean(externalHistory);
 	useEffect(() => {
 		const wasVisible = previousIsVisibleRef.current;
 		previousIsVisibleRef.current = isVisible;
-		if (!wasVisible && isVisible && !offlineOnly) {
+		if (!wasVisible && isVisible && !offlineOnly && !isUsingExternalHistory) {
 			const { isLoading, isRefreshing, refresh } = historyRefreshMetaRef.current;
 			if (!isLoading && !isRefreshing) {
 				void refresh({ backgroundRefresh: true });
 			}
 		}
-	}, [isVisible, offlineOnly]);
+	}, [isUsingExternalHistory, isVisible, offlineOnly]);
 
 	const handleLoadDeferredBodies = useCallback(
 		(locators: readonly RuntimeTaskConversationHistoryBodyLocator[]) => {
@@ -172,6 +186,19 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 			}),
 		[keepSubstantiveMidTurnInLevel0, messages, searchQuery, visibility],
 	);
+
+	const lastHandledScrollToLatestNonceRef = useRef(scrollToLatestRequestNonce);
+	useEffect(() => {
+		if (scrollToLatestRequestNonce !== lastHandledScrollToLatestNonceRef.current) {
+			lastHandledScrollToLatestNonceRef.current = scrollToLatestRequestNonce;
+			scrollToLatestAfterReadRef.current = true;
+			const container = documentScrollContainerRef.current;
+			if (container && isVisible && !history.isLoading && !history.isRefreshing) {
+				container.scrollTop = container.scrollHeight;
+				savedScrollTopRef.current = container.scrollTop;
+			}
+		}
+	}, [history.isLoading, history.isRefreshing, isVisible, scrollToLatestRequestNonce]);
 
 	useLayoutEffect(() => {
 		const container = documentScrollContainerRef.current;
@@ -244,10 +271,13 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 		<section
 			aria-label="会话转录文档"
 			data-task-conversation-transcript-document-reader=""
+			data-embedded-mode={embeddedMode ? "true" : undefined}
 			data-cache-mode={isOfflineCacheMode ? "offline_cache" : "live"}
 			className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface-0 text-text-primary"
 		>
-			{isOfflineCacheMode && (offlineBannerTitle || onBackToOfflineBoard || onRetryOnlineConnection) ? (
+			{!embeddedMode &&
+			isOfflineCacheMode &&
+			(offlineBannerTitle || onBackToOfflineBoard || onRetryOnlineConnection) ? (
 				<div
 					role="status"
 					data-offline-cache-banner=""
@@ -401,7 +431,12 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 						});
 					}
 					if (olderPageAnchorRef.current) olderPageAnchorRef.current.scrollTop = container.scrollTop;
-					setIsScrolledAwayFromLatest(container.scrollHeight - container.scrollTop - container.clientHeight > 40);
+					const scrolledAway = container.scrollHeight - container.scrollTop - container.clientHeight > 40;
+					if (scrolledAway) {
+						// 用户在自动刷新在途期间主动上翻阅读时，立即撤销待执行的滚底标记，不把视口强拉回底部。
+						scrollToLatestAfterReadRef.current = false;
+					}
+					setIsScrolledAwayFromLatest(scrolledAway);
 				}}
 			>
 				<div className="mx-auto max-w-[75ch] space-y-4 px-3 py-4 sm:px-5">
@@ -463,6 +498,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 							loadingBodyMessageIds={history.loadingBodyMessageIds}
 							bodyErrorByMessageId={history.bodyErrorByMessageId}
 							isOfflineCacheMode={isOfflineCacheMode}
+							spotlightMessageId={spotlightMessageId}
 						/>
 					) : null}
 				</div>

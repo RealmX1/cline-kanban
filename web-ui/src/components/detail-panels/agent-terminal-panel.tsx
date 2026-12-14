@@ -20,11 +20,14 @@ import {
 	ArrowDown,
 	ArrowUp,
 	CaseSensitive,
+	Columns2,
 	Command,
 	LogOut,
 	Maximize2,
 	MessageSquare,
 	Minimize2,
+	PanelLeft,
+	PanelTop,
 	Play,
 	RefreshCw,
 	RotateCcw,
@@ -37,7 +40,18 @@ import {
 import type { ChangeEvent, KeyboardEvent, MutableRefObject, ReactElement, ReactNode, Ref } from "react";
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { TaskConversationTranscriptDocumentReaderPanel } from "@/components/detail-panels/task-conversation-transcript-document-reader-panel";
+import type { TaskSessionContextOverviewMetadata } from "@/components/detail-panels/task-session-context-anchor-header";
+import { TaskSessionContextOverviewPanel } from "@/components/detail-panels/task-session-context-overview-panel";
+import {
+	formatTerminalContextSoloHotkeyLabel,
+	formatTerminalContextSplitHotkeyLabel,
+	isTerminalContextSoloToggleKeyboardEvent,
+	isTerminalContextSplitToggleKeyboardEvent,
+	resolveNextViewModeForContextSoloToggle,
+	resolveNextViewModeForSplitToggle,
+	shouldIgnoreTerminalContextSplitHotkey,
+	TERMINAL_CONTEXT_SPLIT_ARIA_KEYSHORTCUTS,
+} from "@/components/detail-panels/terminal-context-split-hotkey";
 import { TerminalMouseWheelScrollButtons } from "@/components/detail-panels/terminal-mouse-wheel-scroll-buttons";
 import { TerminalScrollToLatestButton } from "@/components/detail-panels/terminal-scroll-to-latest-button";
 import { TerminalScrollbackTranscriptReaderPanel } from "@/components/detail-panels/terminal-scrollback-transcript-reader-panel";
@@ -59,6 +73,17 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { useCodexConversationPlanModeExit } from "@/hooks/use-codex-conversation-plan-mode-exit";
 import { useIsMobile } from "@/hooks/use-is-mobile";
 import { useSharedMobileFocusViewCollapsibleControls } from "@/hooks/use-mobile-focus-view-collapsible-controls";
+import { ResizeHandle } from "@/resize/resize-handle";
+import {
+	computeRatioFromSplitPointerPosition,
+	MOBILE_TERMINAL_CONTEXT_COMPACT_RATIO,
+	MOBILE_TERMINAL_CONTEXT_EXPANDED_RATIO,
+	resolveTerminalContextSplitLayout,
+	TERMINAL_CONTEXT_SPLIT_HANDLE_SIZE_PX,
+	type TerminalContextSplitViewMode,
+	useTerminalContextSplitPreferences,
+} from "@/resize/terminal-context-split-layout";
+import { useResizeDrag } from "@/resize/use-resize-drag";
 import type { RuntimeTaskAgentSessionInitialization, RuntimeTaskSessionSummary } from "@/runtime/types";
 import {
 	type TaskAgentSessionStartRequestInFlightPhase,
@@ -170,6 +195,8 @@ export interface AgentTerminalPanelProps {
 	// 只有能拿到卡片的宿主（卡片详情）才传；不传就不显示这条出路。
 	originalTaskPromptForFreshStart?: string | null;
 	onStartFreshAgentSessionWithOriginalTaskPrompt?: () => Promise<void>;
+	// 任务元信息（标题、独立概况、原始 Prompt、侧会话标识），供终端内联对开对照面板顶部任务锚点卡展示。
+	taskOverview?: TaskSessionContextOverviewMetadata | null;
 }
 
 // 读 facet 真相源（turnOwner/liveness），不再读 legacy `state`；标签文案与旧 state 映射逐项等价
@@ -631,6 +658,56 @@ function TerminalTranscriptReaderToggleButton({
 	);
 }
 
+/**
+ * 终端内联三态对开对照一级入口：在 terminal_only ↔ split 间快速切换（context_only 时恢复 split）。
+ * 与宿主级全屏（isExpanded）严格正交，仅在当前 AgentTerminalPanel 边界内展开任务意图与缩略对照。
+ */
+function TerminalContextSplitToggleButton({
+	viewMode,
+	onToggleSplit,
+	iconSize,
+	variant,
+	buttonClassName,
+}: {
+	viewMode: TerminalContextSplitViewMode;
+	onToggleSplit: () => void;
+	iconSize: number;
+	variant: "default" | "ghost";
+	buttonClassName?: string;
+}): ReactElement {
+	const splitShortcutLabel = formatTerminalContextSplitHotkeyLabel();
+	const soloShortcutLabel = formatTerminalContextSoloHotkeyLabel();
+	const isActive = viewMode !== "terminal_only";
+	const ariaLabel =
+		viewMode === "split"
+			? "收起对开对照，返回仅终端"
+			: viewMode === "context_only"
+				? "恢复终端与摘要对开对照"
+				: "展开任务意图与终端对开对照";
+	const tooltipText =
+		viewMode === "split"
+			? `收起对开对照（${splitShortcutLabel}） · 仅看摘要（${soloShortcutLabel}）`
+			: viewMode === "context_only"
+				? `恢复终端与摘要对开对照（${splitShortcutLabel}）`
+				: `展开任务意图缩略与终端对开对照（${splitShortcutLabel}）`;
+
+	return (
+		<Tooltip side="top" content={tooltipText}>
+			<Button
+				icon={<Columns2 size={iconSize} />}
+				variant={isActive ? "primary" : variant}
+				size="sm"
+				onClick={onToggleSplit}
+				aria-label={ariaLabel}
+				aria-pressed={isActive}
+				aria-keyshortcuts={TERMINAL_CONTEXT_SPLIT_ARIA_KEYSHORTCUTS}
+				data-terminal-context-split-toggle=""
+				className={buttonClassName}
+			/>
+		</Tooltip>
+	);
+}
+
 function TerminalSearchBar({
 	isOpen,
 	openRequestKey,
@@ -812,6 +889,7 @@ function AgentTerminalPanelLayout({
 	onToggleExpand,
 	originalTaskPromptForFreshStart = null,
 	onStartFreshAgentSessionWithOriginalTaskPrompt,
+	taskOverview = null,
 	sessionControls,
 }: AgentTerminalPanelProps & { sessionControls: AgentTerminalSessionControls }): ReactElement {
 	const {
@@ -887,30 +965,305 @@ function AgentTerminalPanelLayout({
 		!isAwaitingInitialMainSessionHandoverLaunch;
 	const showCompactHeader = !showSessionToolbar;
 	const isMobile = useIsMobile();
-	const [isTranscriptReaderOpen, setIsTranscriptReaderOpen] = useState(false);
+	const panelRootRef = useRef<HTMLDivElement | null>(null);
+	const splitBodyContainerRef = useRef<HTMLDivElement | null>(null);
+	const splitPreferences = useTerminalContextSplitPreferences();
 	const transcriptReaderIdentity = JSON.stringify([workspaceId, taskId, taskIncarnationCreatedAtEpochMs ?? null]);
+	// 视图模式与激活状态同步绑定当前会话 identity，切卡/切换主侧会话首帧即归位 terminal_only，
+	// 杜绝旧会话 split 态泄漏一帧提前触发新会话 L2 缓存或增量请求。
+	const [syntheticTranscriptReaderOpenRecord, setSyntheticTranscriptReaderOpenRecord] = useState<{
+		identity: string;
+		open: boolean;
+	}>(() => ({ identity: transcriptReaderIdentity, open: false }));
+	const [terminalPaneViewModeRecord, setTerminalPaneViewModeRecord] = useState<{
+		identity: string;
+		mode: TerminalContextSplitViewMode;
+	}>(() => ({ identity: transcriptReaderIdentity, mode: "terminal_only" }));
 	const [openedTranscriptReaderIdentity, setOpenedTranscriptReaderIdentity] = useState<string | null>(null);
+	const previousNonContextOnlyModeRef = useRef<{
+		identity: string;
+		mode: Exclude<TerminalContextSplitViewMode, "context_only">;
+	}>({ identity: transcriptReaderIdentity, mode: "terminal_only" });
+	const [lastTouchedSplitPane, setLastTouchedSplitPane] = useState<"terminal" | "context">("terminal");
+	const [splitContainerSize, setSplitContainerSize] = useState<{ width: number; height: number }>({
+		width: 0,
+		height: 0,
+	});
+	const [dragPreviewRatio, setDragPreviewRatio] = useState<number | null>(null);
+	const { startDrag: startSplitResizeDrag, startTouchDrag: startSplitResizeTouchDrag } = useResizeDrag();
+
+	const isSyntheticTranscriptReaderOpen =
+		syntheticTranscriptReaderOpenRecord.identity === transcriptReaderIdentity
+			? syntheticTranscriptReaderOpenRecord.open
+			: false;
+	const terminalPaneViewMode: TerminalContextSplitViewMode =
+		terminalPaneViewModeRecord.identity === transcriptReaderIdentity
+			? terminalPaneViewModeRecord.mode
+			: "terminal_only";
+
+	const setIsSyntheticTranscriptReaderOpen = useCallback(
+		(next: boolean | ((current: boolean) => boolean)) => {
+			setSyntheticTranscriptReaderOpenRecord((prev) => {
+				const currentOpen = prev.identity === transcriptReaderIdentity ? prev.open : false;
+				const resolved = typeof next === "function" ? next(currentOpen) : next;
+				return { identity: transcriptReaderIdentity, open: resolved };
+			});
+		},
+		[transcriptReaderIdentity],
+	);
+
+	const setTerminalPaneViewMode = useCallback(
+		(
+			next: TerminalContextSplitViewMode | ((current: TerminalContextSplitViewMode) => TerminalContextSplitViewMode),
+		) => {
+			setTerminalPaneViewModeRecord((prev) => {
+				const current = prev.identity === transcriptReaderIdentity ? prev.mode : "terminal_only";
+				const resolved = typeof next === "function" ? next(current) : next;
+				if (current !== "context_only" && resolved === "context_only") {
+					previousNonContextOnlyModeRef.current = { identity: transcriptReaderIdentity, mode: current };
+				} else if (resolved !== "context_only") {
+					previousNonContextOnlyModeRef.current = { identity: transcriptReaderIdentity, mode: resolved };
+				}
+				if (resolved === "split" && current !== "split") {
+					setLastTouchedSplitPane("terminal");
+				}
+				return { identity: transcriptReaderIdentity, mode: resolved };
+			});
+		},
+		[transcriptReaderIdentity],
+	);
+
+	const isTranscriptReaderOpen = isSyntheticShellSession
+		? isSyntheticTranscriptReaderOpen
+		: terminalPaneViewMode !== "terminal_only";
 	const previousTranscriptReaderIdentityRef = useRef(transcriptReaderIdentity);
 	useEffect(() => {
 		if (previousTranscriptReaderIdentityRef.current !== transcriptReaderIdentity) {
 			previousTranscriptReaderIdentityRef.current = transcriptReaderIdentity;
-			if (!isTranscriptReaderOpen) {
-				setOpenedTranscriptReaderIdentity(null);
-			}
+			setSyntheticTranscriptReaderOpenRecord({ identity: transcriptReaderIdentity, open: false });
+			setTerminalPaneViewModeRecord({ identity: transcriptReaderIdentity, mode: "terminal_only" });
+			previousNonContextOnlyModeRef.current = { identity: transcriptReaderIdentity, mode: "terminal_only" };
+			setOpenedTranscriptReaderIdentity(null);
+			setDragPreviewRatio(null);
+			return;
 		}
 		if (isTranscriptReaderOpen && isVisible) {
 			setOpenedTranscriptReaderIdentity(transcriptReaderIdentity);
 		}
 	}, [isTranscriptReaderOpen, isVisible, transcriptReaderIdentity]);
+
+	useEffect(() => {
+		if (isSyntheticShellSession || terminalPaneViewMode !== "split" || !isVisible) {
+			return;
+		}
+		const element = splitBodyContainerRef.current;
+		if (!element) {
+			return;
+		}
+		const updateSize = (width: number, height: number) => {
+			const roundedWidth = Math.round(width);
+			const roundedHeight = Math.round(height);
+			setSplitContainerSize((current) =>
+				current.width === roundedWidth && current.height === roundedHeight
+					? current
+					: { width: roundedWidth, height: roundedHeight },
+			);
+		};
+		const rect = element.getBoundingClientRect();
+		updateSize(rect.width, rect.height);
+		if (typeof ResizeObserver === "undefined") {
+			return;
+		}
+		const observer = new ResizeObserver((entries) => {
+			const entry = entries[0];
+			if (!entry) return;
+			updateSize(entry.contentRect.width, entry.contentRect.height);
+		});
+		observer.observe(element);
+		return () => observer.disconnect();
+	}, [isSyntheticShellSession, isVisible, terminalPaneViewMode]);
+
+	const resolvedSplitLayout = useMemo(
+		() =>
+			resolveTerminalContextSplitLayout({
+				containerWidth: splitContainerSize.width,
+				containerHeight: splitContainerSize.height,
+				isMobile,
+				orientationPreference: splitPreferences.orientationPreference,
+				ratio: splitPreferences.splitRatio,
+			}),
+		[
+			isMobile,
+			splitContainerSize.height,
+			splitContainerSize.width,
+			splitPreferences.orientationPreference,
+			splitPreferences.splitRatio,
+		],
+	);
+
+	const handleToggleSplitOrientation = useCallback(() => {
+		splitPreferences.setOrientationPreference(
+			resolvedSplitLayout.orientation === "left_right" ? "top_bottom" : "left_right",
+		);
+	}, [resolvedSplitLayout.orientation, splitPreferences]);
+
+	const handleToggleTranscriptDocumentReader = useCallback(() => {
+		if (isSyntheticShellSession) {
+			setIsSyntheticTranscriptReaderOpen((current) => !current);
+			return;
+		}
+		if (terminalPaneViewMode === "context_only") {
+			setTerminalPaneViewMode("terminal_only");
+			return;
+		}
+		splitPreferences.setActiveContextLens("full_document");
+		setTerminalPaneViewMode("context_only");
+	}, [isSyntheticShellSession, setTerminalPaneViewMode, splitPreferences, terminalPaneViewMode]);
+
+	const handleSplitResizeHandleMouseDown = useCallback(
+		(event: React.MouseEvent<HTMLDivElement>) => {
+			const element = splitBodyContainerRef.current;
+			if (!element) {
+				return;
+			}
+			const rect = element.getBoundingClientRect();
+			const isHorizontal = resolvedSplitLayout.orientation === "left_right";
+			const containerStartPx = isHorizontal ? rect.left : rect.top;
+			const containerSizePx = isHorizontal ? rect.width : rect.height;
+			const computeNextRatio = (pointerCoordinatePx: number) =>
+				computeRatioFromSplitPointerPosition({
+					pointerCoordinatePx,
+					containerStartPx,
+					containerSizePx,
+					minAllowedRatio: resolvedSplitLayout.minAllowedRatio,
+					maxAllowedRatio: resolvedSplitLayout.maxAllowedRatio,
+				});
+			setDragPreviewRatio(resolvedSplitLayout.clampedRatio);
+			startSplitResizeDrag(event, {
+				axis: isHorizontal ? "x" : "y",
+				cursor: isHorizontal ? "ew-resize" : "ns-resize",
+				onMove: (pointerCoordinatePx) => {
+					setDragPreviewRatio(computeNextRatio(pointerCoordinatePx));
+				},
+				onEnd: (pointerCoordinatePx) => {
+					const finalRatio = computeNextRatio(pointerCoordinatePx);
+					setDragPreviewRatio(null);
+					splitPreferences.setSplitRatio(finalRatio);
+				},
+			});
+		},
+		[
+			resolvedSplitLayout.clampedRatio,
+			resolvedSplitLayout.maxAllowedRatio,
+			resolvedSplitLayout.minAllowedRatio,
+			resolvedSplitLayout.orientation,
+			splitPreferences,
+			startSplitResizeDrag,
+		],
+	);
+
+	const mobileDrawerHeightPreset: "compact" | "expanded" =
+		splitPreferences.splitRatio >= 0.45 ? "expanded" : "compact";
+	const handleToggleMobileDrawerHeightPreset = useCallback(() => {
+		splitPreferences.setSplitRatio(
+			mobileDrawerHeightPreset === "expanded"
+				? MOBILE_TERMINAL_CONTEXT_COMPACT_RATIO
+				: MOBILE_TERMINAL_CONTEXT_EXPANDED_RATIO,
+		);
+	}, [mobileDrawerHeightPreset, splitPreferences]);
+
+	const handleSplitResizeHandleTouchStart = useCallback(
+		(event: React.TouchEvent<HTMLDivElement>) => {
+			const element = splitBodyContainerRef.current;
+			if (!element) {
+				return;
+			}
+			const rect = element.getBoundingClientRect();
+			const isHorizontal = resolvedSplitLayout.orientation === "left_right";
+			const containerStartPx = isHorizontal ? rect.left : rect.top;
+			const containerSizePx = isHorizontal ? rect.width : rect.height;
+			const computeNextRatio = (pointerCoordinatePx: number) =>
+				computeRatioFromSplitPointerPosition({
+					pointerCoordinatePx,
+					containerStartPx,
+					containerSizePx,
+					minAllowedRatio: resolvedSplitLayout.minAllowedRatio,
+					maxAllowedRatio: resolvedSplitLayout.maxAllowedRatio,
+				});
+			setDragPreviewRatio(resolvedSplitLayout.clampedRatio);
+			startSplitResizeTouchDrag(event, {
+				axis: isHorizontal ? "x" : "y",
+				onMove: (pointerCoordinatePx) => {
+					setDragPreviewRatio(computeNextRatio(pointerCoordinatePx));
+				},
+				onEnd: (pointerCoordinatePx) => {
+					const finalRatio = computeNextRatio(pointerCoordinatePx);
+					setDragPreviewRatio(null);
+					splitPreferences.setSplitRatio(finalRatio);
+				},
+				onCancel: () => {
+					setDragPreviewRatio(null);
+				},
+			});
+		},
+		[
+			resolvedSplitLayout.clampedRatio,
+			resolvedSplitLayout.maxAllowedRatio,
+			resolvedSplitLayout.minAllowedRatio,
+			resolvedSplitLayout.orientation,
+			splitPreferences,
+			startSplitResizeTouchDrag,
+		],
+	);
+
+	const handleSplitResizeHandleKeyDown = useCallback(
+		(event: KeyboardEvent<HTMLDivElement>) => {
+			const isHorizontal = resolvedSplitLayout.orientation === "left_right";
+			const decreaseKey = isHorizontal ? "ArrowLeft" : "ArrowUp";
+			const increaseKey = isHorizontal ? "ArrowRight" : "ArrowDown";
+			if (event.key === "Home") {
+				event.preventDefault();
+				splitPreferences.resetSplitRatio();
+				return;
+			}
+			if (event.key === decreaseKey) {
+				event.preventDefault();
+				splitPreferences.setSplitRatio(
+					Math.max(resolvedSplitLayout.minAllowedRatio, resolvedSplitLayout.clampedRatio - 0.04),
+				);
+			} else if (event.key === increaseKey) {
+				event.preventDefault();
+				splitPreferences.setSplitRatio(
+					Math.min(resolvedSplitLayout.maxAllowedRatio, resolvedSplitLayout.clampedRatio + 0.04),
+				);
+			}
+		},
+		[
+			resolvedSplitLayout.clampedRatio,
+			resolvedSplitLayout.maxAllowedRatio,
+			resolvedSplitLayout.minAllowedRatio,
+			resolvedSplitLayout.orientation,
+			splitPreferences,
+		],
+	);
+
 	useImperativeHandle(
 		shortcutInputFocusHandleRef,
 		() => ({
 			focusAgentInputAfterShortcutInsertion: () => {
-				flushSync(() => setIsTranscriptReaderOpen(false));
+				if (isSyntheticShellSession) {
+					flushSync(() => setIsSyntheticTranscriptReaderOpen(false));
+				} else {
+					// 快捷填入 Prompt 时：仅在 context_only（遮挡终端输入）下自动退回 split 露出终端输入；
+					// 若已处于 split 态则直接保持分栏对照不强制关闭。
+					flushSync(() => {
+						setTerminalPaneViewMode((current) => (current === "context_only" ? "split" : current));
+					});
+				}
 				return focusTerminalInputAfterShortcutInsertion();
 			},
 		}),
-		[focusTerminalInputAfterShortcutInsertion],
+		[focusTerminalInputAfterShortcutInsertion, isSyntheticShellSession, setTerminalPaneViewMode],
 	);
 	const showVirtualKeyInputBar = isMobile && !isSyntheticShellSession;
 	const mobileControls = useSharedMobileFocusViewCollapsibleControls();
@@ -918,28 +1271,38 @@ function AgentTerminalPanelLayout({
 	const lowerKeysExpanded = !mobileControls?.isEnabled || mobileControls.lowerVirtualKeyBarExpanded;
 	const readerScrollContainerRef = useRef<HTMLElement | null>(null);
 	const areMouseWheelScrollControlsInteractive = isVisible && isMouseWheelScrollInteractionEnabled;
+	const effectiveMobileScrollTarget: "context" | "terminal" = isSyntheticShellSession
+		? isSyntheticTranscriptReaderOpen
+			? "context"
+			: "terminal"
+		: terminalPaneViewMode === "context_only"
+			? "context"
+			: terminalPaneViewMode === "terminal_only"
+				? "terminal"
+				: lastTouchedSplitPane;
 	const scrollInteractionIdentity = JSON.stringify([
 		workspaceId,
 		taskId,
-		isTranscriptReaderOpen,
+		isSyntheticShellSession ? isSyntheticTranscriptReaderOpen : terminalPaneViewMode,
+		effectiveMobileScrollTarget,
 		areMouseWheelScrollControlsInteractive,
 	]);
 	const scrollByMouseWheelLines = useCallback(
 		(lineDelta: number) => {
 			if (!areMouseWheelScrollControlsInteractive) return;
-			if (isTranscriptReaderOpen) {
+			if (effectiveMobileScrollTarget === "context") {
 				readerScrollContainerRef.current?.scrollBy({ top: lineDelta * 20, behavior: "instant" });
 				return;
 			}
 			getTerminalController(taskId)?.scrollByMouseWheelLines?.(lineDelta);
 		},
-		[areMouseWheelScrollControlsInteractive, isTranscriptReaderOpen, taskId],
+		[areMouseWheelScrollControlsInteractive, effectiveMobileScrollTarget, taskId],
 	);
 	// 终端一片空白且没有任何回合在跑：给出解释与出路，而不是留一块纯白的 div 让用户猜是加载慢还是坏了。
 	// 来历不止一种（正在启动 / 启动失败 / 被回收 / 从没启动过 / 随运行时没了），见 classifyEmptyTerminalSessionCause。
 	// 合成 shell 排除在外：它本来就可能长时间没有输出，且没有「agent 会话」可重启。
 	const showEmptyTerminalRecoveryState =
-		!hasRenderedAnyTerminalContent && !isSyntheticShellSession && !isTranscriptReaderOpen && !canStop;
+		!hasRenderedAnyTerminalContent && !isSyntheticShellSession && terminalPaneViewMode !== "context_only" && !canStop;
 	const emptyTerminalSessionCause = useMemo(
 		() =>
 			classifyEmptyTerminalSessionCause({
@@ -1060,6 +1423,32 @@ function AgentTerminalPanelLayout({
 		window.addEventListener("keydown", handleRestartHotkeyKeyDown, true);
 		return () => window.removeEventListener("keydown", handleRestartHotkeyKeyDown, true);
 	}, [containerRef, isRestartHotkeyActive, requestQuickRestart]);
+	const isContextSplitHotkeyActive = !isSyntheticShellSession && terminalEnabled && isVisible;
+	useEffect(() => {
+		if (!isContextSplitHotkeyActive) return;
+		const handleContextSplitHotkeyKeyDown = (event: globalThis.KeyboardEvent) => {
+			const isSplitToggle = isTerminalContextSplitToggleKeyboardEvent(event);
+			const isSoloToggle = !isSplitToggle && isTerminalContextSoloToggleKeyboardEvent(event);
+			if (!isSplitToggle && !isSoloToggle) return;
+			if (shouldIgnoreTerminalContextSplitHotkey(event, containerRef.current, panelRootRef.current)) return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			if (event.repeat) return;
+			if (isSplitToggle) {
+				setTerminalPaneViewMode((current) => resolveNextViewModeForSplitToggle(current));
+			} else {
+				const previousModeForIdentity =
+					previousNonContextOnlyModeRef.current.identity === transcriptReaderIdentity
+						? previousNonContextOnlyModeRef.current.mode
+						: "terminal_only";
+				setTerminalPaneViewMode((current) =>
+					resolveNextViewModeForContextSoloToggle(current, previousModeForIdentity),
+				);
+			}
+		};
+		window.addEventListener("keydown", handleContextSplitHotkeyKeyDown, true);
+		return () => window.removeEventListener("keydown", handleContextSplitHotkeyKeyDown, true);
+	}, [containerRef, isContextSplitHotkeyActive, setTerminalPaneViewMode, transcriptReaderIdentity]);
 	const renderCompactTerminalToolsContent = ({
 		includeRestartButton,
 		narrowMobileOnlyRestartButton = false,
@@ -1070,8 +1459,8 @@ function AgentTerminalPanelLayout({
 		<div className="flex flex-wrap items-center gap-1 p-1">
 			{codexPlanModeExitButton}
 			<TerminalTranscriptReaderToggleButton
-				isOpen={isTranscriptReaderOpen}
-				onToggle={() => setIsTranscriptReaderOpen((current) => !current)}
+				isOpen={isSyntheticShellSession ? isSyntheticTranscriptReaderOpen : terminalPaneViewMode === "context_only"}
+				onToggle={handleToggleTranscriptDocumentReader}
 				iconSize={12}
 				variant="ghost"
 			/>
@@ -1161,6 +1550,15 @@ function AgentTerminalPanelLayout({
 			className="flex h-8 min-w-0 shrink-0 items-center gap-1 border-b border-border px-2 max-[769px]:h-11 max-[769px]:shrink max-[769px]:border-0 max-[769px]:px-0"
 		>
 			{headerInformationContent}
+			{!isSyntheticShellSession ? (
+				<TerminalContextSplitToggleButton
+					viewMode={terminalPaneViewMode}
+					onToggleSplit={() => setTerminalPaneViewMode((current) => resolveNextViewModeForSplitToggle(current))}
+					iconSize={14}
+					variant="ghost"
+					buttonClassName="h-7 w-7 shrink-0 px-0! max-[769px]:h-11 max-[769px]:w-11"
+				/>
+			) : null}
 			<Popover.Root key={JSON.stringify([workspaceId, taskId])}>
 				<Popover.Trigger asChild>
 					<button
@@ -1251,6 +1649,7 @@ function AgentTerminalPanelLayout({
 	);
 	return (
 		<div
+			ref={panelRootRef}
 			style={{
 				display: "flex",
 				flex: "1 1 0",
@@ -1319,9 +1718,23 @@ function AgentTerminalPanelLayout({
 										</Popover.Portal>
 									</Popover.Root>
 								) : null}
+								{!isSyntheticShellSession ? (
+									<TerminalContextSplitToggleButton
+										viewMode={terminalPaneViewMode}
+										onToggleSplit={() =>
+											setTerminalPaneViewMode((current) => resolveNextViewModeForSplitToggle(current))
+										}
+										iconSize={14}
+										variant="default"
+									/>
+								) : null}
 								<TerminalTranscriptReaderToggleButton
-									isOpen={isTranscriptReaderOpen}
-									onToggle={() => setIsTranscriptReaderOpen((current) => !current)}
+									isOpen={
+										isSyntheticShellSession
+											? isSyntheticTranscriptReaderOpen
+											: terminalPaneViewMode === "context_only"
+									}
+									onToggle={handleToggleTranscriptDocumentReader}
 									iconSize={14}
 									variant="default"
 								/>
@@ -1467,64 +1880,233 @@ function AgentTerminalPanelLayout({
 				</div>
 			) : null}
 			<div
-				style={{
-					position: "relative",
-					flex: "1 1 0",
-					minHeight: 0,
-					overflow: "hidden",
-					padding: "3px 1.5px 3px 3px",
-				}}
-			>
-				<div
-					ref={containerRef}
-					className="kb-terminal-container"
-					style={{ height: "100%", width: "100%", background: terminalBackgroundColor }}
-				/>
-				{isTranscriptReaderOpen ? null : (
-					<TerminalScrollToLatestButton
-						isScrolledAwayFromLatest={isScrolledAwayFromLatest}
-						onScrollToLatest={scrollTerminalToLatest}
-					/>
+				ref={splitBodyContainerRef}
+				data-terminal-pane-view-mode={isSyntheticShellSession ? "synthetic_shell" : terminalPaneViewMode}
+				data-terminal-split-orientation={
+					!isSyntheticShellSession && terminalPaneViewMode === "split"
+						? resolvedSplitLayout.orientation
+						: undefined
+				}
+				className={cn(
+					"relative flex min-h-0 flex-1 overflow-hidden",
+					!isSyntheticShellSession &&
+						terminalPaneViewMode === "split" &&
+						resolvedSplitLayout.orientation === "left_right"
+						? "flex-row"
+						: "flex-col",
 				)}
-				{isTranscriptReaderOpen || openedTranscriptReaderIdentity === transcriptReaderIdentity ? (
-					<div className={cn("absolute inset-0 z-10", isTranscriptReaderOpen ? "flex" : "hidden")}>
-						{isSyntheticShellSession ? (
-							<TerminalScrollbackTranscriptReaderPanel
-								taskId={taskId}
-								isVisible={isVisible && isTranscriptReaderOpen}
-								scrollContainerRef={readerScrollContainerRef}
-							/>
-						) : (
-							<TaskConversationTranscriptDocumentReaderPanel
-								key={transcriptReaderIdentity}
-								workspaceId={workspaceId}
-								workspaceTaskId={summary?.taskConversationSessionMetadata?.workspaceTaskId ?? taskId}
-								taskConversationSessionId={taskId}
-								taskIncarnationCreatedAtEpochMs={taskIncarnationCreatedAtEpochMs}
-								nativeTranscriptBindingKey={JSON.stringify([
-									summary?.agentId,
-									summary?.workspacePath,
-									summary?.agentNativeConversationSessionIdentity?.sourceAgentId,
-									summary?.agentNativeConversationSessionIdentity?.nativeSessionId,
-									summary?.agentNativeConversationSessionIdentity?.transcriptPath,
-								])}
-								isVisible={isVisible && isTranscriptReaderOpen}
-								scrollContainerRef={readerScrollContainerRef}
-							/>
+			>
+				{!isSyntheticShellSession &&
+				(terminalPaneViewMode !== "terminal_only" ||
+					openedTranscriptReaderIdentity === transcriptReaderIdentity) ? (
+					<div
+						data-terminal-context-split-pane=""
+						onPointerDownCapture={() => setLastTouchedSplitPane("context")}
+						className={cn(
+							"min-h-0 min-w-0 overflow-hidden",
+							terminalPaneViewMode === "terminal_only" && "hidden",
+							terminalPaneViewMode === "context_only" && "flex flex-1 flex-col",
+							terminalPaneViewMode === "split" && "flex shrink-0 flex-col",
+							terminalPaneViewMode === "split" &&
+								(resolvedSplitLayout.orientation === "left_right"
+									? "border-r border-border"
+									: "border-b border-border"),
 						)}
-					</div>
-				) : null}
-				{showEmptyTerminalRecoveryState ? (
-					<div className="absolute inset-0 z-10 flex items-center justify-center p-6">
-						<AgentTerminalEmptySessionRecoveryNotice
-							cause={emptyTerminalSessionCause}
-							canRefresh={canRefresh}
-							isRefreshing={isRefreshing}
-							onRefreshTerminal={refreshTerminal}
-							onStartTaskAgentSessionWithTaskPrompt={onStartTaskAgentSessionWithTaskPrompt}
+						style={
+							terminalPaneViewMode === "split"
+								? resolvedSplitLayout.orientation === "left_right"
+									? {
+											width:
+												resolvedSplitLayout.contextSizePx !== null
+													? `${resolvedSplitLayout.contextSizePx}px`
+													: `${Math.round(resolvedSplitLayout.clampedRatio * 100)}%`,
+										}
+									: {
+											height:
+												resolvedSplitLayout.contextSizePx !== null
+													? `${resolvedSplitLayout.contextSizePx}px`
+													: `${Math.round(resolvedSplitLayout.clampedRatio * 100)}%`,
+										}
+								: undefined
+						}
+					>
+						<TaskSessionContextOverviewPanel
+							key={transcriptReaderIdentity}
+							workspaceId={workspaceId}
+							workspaceTaskId={summary?.taskConversationSessionMetadata?.workspaceTaskId ?? taskId}
+							taskConversationSessionId={taskId}
+							taskIncarnationCreatedAtEpochMs={taskIncarnationCreatedAtEpochMs}
+							nativeTranscriptBindingKey={JSON.stringify([
+								summary?.agentId,
+								summary?.workspacePath,
+								summary?.agentNativeConversationSessionIdentity?.sourceAgentId,
+								summary?.agentNativeConversationSessionIdentity?.nativeSessionId,
+								summary?.agentNativeConversationSessionIdentity?.transcriptPath,
+							])}
+							taskOverview={taskOverview}
+							summary={summary}
+							isVisible={isVisible && terminalPaneViewMode !== "terminal_only"}
+							enabled={
+								terminalPaneViewMode !== "terminal_only" ||
+								openedTranscriptReaderIdentity === transcriptReaderIdentity
+							}
+							scrollContainerRef={readerScrollContainerRef}
+							viewMode={terminalPaneViewMode}
+							onViewModeChange={setTerminalPaneViewMode}
+							resolvedSplitOrientation={resolvedSplitLayout.orientation}
+							canUseHorizontalSplit={resolvedSplitLayout.canUseHorizontalSplit}
+							didAutoFallbackToVertical={resolvedSplitLayout.didAutoFallbackToVertical}
+							onToggleSplitOrientation={handleToggleSplitOrientation}
+							mobileDrawerHeightPreset={mobileDrawerHeightPreset}
+							onToggleMobileDrawerHeightPreset={handleToggleMobileDrawerHeightPreset}
+							activeLens={splitPreferences.activeContextLens}
+							onActiveLensChange={splitPreferences.setActiveContextLens}
+							anchorCardCollapsed={splitPreferences.anchorCardCollapsed}
+							onToggleAnchorCardCollapsed={() =>
+								splitPreferences.setAnchorCardCollapsed(!splitPreferences.anchorCardCollapsed)
+							}
+							isCompact={
+								isMobile ||
+								(terminalPaneViewMode === "split" && resolvedSplitLayout.orientation === "top_bottom")
+							}
 						/>
 					</div>
 				) : null}
+
+				{!isSyntheticShellSession && terminalPaneViewMode === "split" ? (
+					<ResizeHandle
+						orientation={resolvedSplitLayout.orientation === "left_right" ? "vertical" : "horizontal"}
+						ariaLabel="调整摘要对照与终端分栏比例"
+						hitArea={isMobile ? 12 : TERMINAL_CONTEXT_SPLIT_HANDLE_SIZE_PX}
+						onMouseDown={handleSplitResizeHandleMouseDown}
+						onTouchStart={handleSplitResizeHandleTouchStart}
+						onDoubleClick={splitPreferences.resetSplitRatio}
+						onKeyDown={handleSplitResizeHandleKeyDown}
+						tabIndex={0}
+						ariaValueNow={Math.round(resolvedSplitLayout.clampedRatio * 100)}
+						ariaValueMin={Math.round(resolvedSplitLayout.minAllowedRatio * 100)}
+						ariaValueMax={Math.round(resolvedSplitLayout.maxAllowedRatio * 100)}
+						ariaValueText={`摘要面板占 ${Math.round(resolvedSplitLayout.clampedRatio * 100)}%`}
+						title="拖拽调整比例（松手生效，双击恢复 42%）"
+					/>
+				) : null}
+
+				{!isSyntheticShellSession && terminalPaneViewMode === "split" && dragPreviewRatio !== null ? (
+					<div
+						aria-hidden
+						data-terminal-split-drag-preview-guide=""
+						className={cn(
+							"pointer-events-none absolute z-30 bg-accent",
+							resolvedSplitLayout.orientation === "left_right" ? "top-0 bottom-0 w-0.5" : "right-0 left-0 h-0.5",
+						)}
+						style={
+							resolvedSplitLayout.orientation === "left_right"
+								? { left: `${dragPreviewRatio * 100}%` }
+								: { top: `${dragPreviewRatio * 100}%` }
+						}
+					/>
+				) : null}
+
+				<div
+					data-terminal-live-split-pane=""
+					onPointerDownCapture={() => setLastTouchedSplitPane("terminal")}
+					className={cn(
+						"relative min-h-0 min-w-0 flex-col overflow-hidden",
+						!isSyntheticShellSession && terminalPaneViewMode === "context_only" ? "hidden" : "flex flex-1",
+					)}
+				>
+					{!isSyntheticShellSession && terminalPaneViewMode === "split" ? (
+						<div
+							data-terminal-split-subpane-header=""
+							className="flex h-6 shrink-0 items-center justify-between gap-1.5 border-b border-border bg-surface-1 px-2 text-[11px] text-text-secondary"
+						>
+							<span className="inline-flex min-w-0 items-center gap-1 font-medium text-text-primary">
+								<TerminalSquare size={11} className="shrink-0 text-text-tertiary" aria-hidden />
+								<span className="truncate">实时终端</span>
+							</span>
+							<div className="flex shrink-0 items-center gap-1">
+								{resolvedSplitLayout.canUseHorizontalSplit && !isMobile ? (
+									<button
+										type="button"
+										onClick={handleToggleSplitOrientation}
+										aria-label={
+											resolvedSplitLayout.orientation === "top_bottom" ? "切换为左右对照" : "切换为上下对照"
+										}
+										title={
+											resolvedSplitLayout.orientation === "top_bottom" ? "切换为左右对照" : "切换为上下对照"
+										}
+										className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-text-secondary hover:bg-surface-2 hover:text-text-primary"
+									>
+										{resolvedSplitLayout.orientation === "top_bottom" ? (
+											<PanelLeft size={12} />
+										) : (
+											<PanelTop size={12} />
+										)}
+									</button>
+								) : null}
+								<button
+									type="button"
+									data-terminal-pane-solo-button=""
+									onClick={() => setTerminalPaneViewMode("terminal_only")}
+									aria-label="在面板内只显示终端"
+									title="在当前面板内只显示实时终端（保留 Focus View 左右栏，非全屏）"
+									className="inline-flex cursor-pointer items-center gap-1 rounded border border-border bg-surface-2/80 px-1.5 py-0 text-[10px] leading-4 text-text-secondary hover:bg-surface-2 hover:text-text-primary"
+								>
+									<Maximize2 size={10} aria-hidden />
+									<span>只显示终端</span>
+								</button>
+							</div>
+						</div>
+					) : null}
+
+					<div
+						style={{
+							position: "relative",
+							flex: "1 1 0",
+							minHeight: 0,
+							overflow: "hidden",
+							padding: "3px 1.5px 3px 3px",
+						}}
+					>
+						<div
+							ref={containerRef}
+							className="kb-terminal-container"
+							style={{ height: "100%", width: "100%", background: terminalBackgroundColor }}
+						/>
+						{(
+							isSyntheticShellSession
+								? isSyntheticTranscriptReaderOpen
+								: terminalPaneViewMode === "context_only"
+						) ? null : (
+							<TerminalScrollToLatestButton
+								isScrolledAwayFromLatest={isScrolledAwayFromLatest}
+								onScrollToLatest={scrollTerminalToLatest}
+							/>
+						)}
+						{isSyntheticShellSession &&
+						(isSyntheticTranscriptReaderOpen || openedTranscriptReaderIdentity === transcriptReaderIdentity) ? (
+							<div className={cn("absolute inset-0 z-10", isSyntheticTranscriptReaderOpen ? "flex" : "hidden")}>
+								<TerminalScrollbackTranscriptReaderPanel
+									taskId={taskId}
+									isVisible={isVisible && isSyntheticTranscriptReaderOpen}
+									scrollContainerRef={readerScrollContainerRef}
+								/>
+							</div>
+						) : null}
+						{showEmptyTerminalRecoveryState ? (
+							<div className="absolute inset-0 z-10 flex items-center justify-center p-6">
+								<AgentTerminalEmptySessionRecoveryNotice
+									cause={emptyTerminalSessionCause}
+									canRefresh={canRefresh}
+									isRefreshing={isRefreshing}
+									onRefreshTerminal={refreshTerminal}
+									onStartTaskAgentSessionWithTaskPrompt={onStartTaskAgentSessionWithTaskPrompt}
+								/>
+							</div>
+						) : null}
+					</div>
+				</div>
+
 				<div
 					className="absolute bottom-[max(0.5rem,env(safe-area-inset-bottom))] right-[max(0.5rem,env(safe-area-inset-right))] z-20 flex flex-col items-end gap-1"
 					data-mobile-terminal-floating-scroll-controls={
@@ -1544,6 +2126,23 @@ function AgentTerminalPanelLayout({
 					) : null}
 					{showVirtualKeyInputBar && !lowerKeysExpanded ? (
 						<>
+							{terminalPaneViewMode === "split" ? (
+								<button
+									type="button"
+									data-mobile-split-scroll-target-toggle=""
+									aria-label={
+										effectiveMobileScrollTarget === "context"
+											? "当前滚轮控制摘要区，点击切换为控制终端"
+											: "当前滚轮控制终端区，点击切换为控制摘要"
+									}
+									onClick={() =>
+										setLastTouchedSplitPane((current) => (current === "context" ? "terminal" : "context"))
+									}
+									className="inline-flex h-8 items-center justify-center rounded-md border border-border-bright bg-surface-2/90 px-2 text-[11px] font-medium text-text-primary hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-accent"
+								>
+									{effectiveMobileScrollTarget === "context" ? "滚摘要" : "滚终端"}
+								</button>
+							) : null}
 							<TerminalMouseWheelScrollButtons
 								interactionIdentity={scrollInteractionIdentity}
 								onScrollByMouseWheelLines={scrollByMouseWheelLines}
@@ -1570,7 +2169,7 @@ function AgentTerminalPanelLayout({
 						workspaceId,
 						taskId,
 						summary?.runtimeSessionIncarnationId ?? summary?.startedAt ?? null,
-						isTranscriptReaderOpen,
+						isSyntheticShellSession ? isSyntheticTranscriptReaderOpen : terminalPaneViewMode === "context_only",
 					])}
 					isTerminalKeyInputInteractive={isVisible && !disableTerminalInput}
 					onScrollByMouseWheelLines={scrollByMouseWheelLines}

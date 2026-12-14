@@ -236,7 +236,24 @@ function createInitialState(
 	identity: string,
 	cacheKey: string | null,
 	offlineOnly: boolean,
+	enabled = true,
 ): TaskConversationHistoryReadState {
+	if (!enabled) {
+		return {
+			identity,
+			snapshotLineageId: 0,
+			page: null,
+			isLoading: false,
+			isRefreshing: false,
+			error: null,
+			cacheSource: "none",
+			cacheFallbackMode: offlineOnly ? "offline_cache" : "live",
+			capturedAtEpochMs: null,
+			lastSyncedAtEpochMs: null,
+			snapshotHeadCursor: null,
+			cachedDeferredBodyCount: 0,
+		};
+	}
 	const cached = cacheKey ? getTaskConversationHistoryClientCacheEntry(cacheKey) : null;
 	if (cached) {
 		return {
@@ -328,8 +345,10 @@ export function useTaskConversationHistory(input: {
 	nativeTranscriptBindingKey?: string;
 	taskIncarnationCreatedAtEpochMs?: number | null;
 	offlineOnly?: boolean;
+	enabled?: boolean;
 }) {
 	const offlineOnly = input.offlineOnly ?? false;
+	const enabled = input.enabled ?? true;
 	const identity = JSON.stringify([
 		input.workspaceId,
 		input.workspaceTaskId,
@@ -365,7 +384,7 @@ export function useTaskConversationHistory(input: {
 	);
 
 	const [state, setState] = useState<TaskConversationHistoryReadState>(() =>
-		createInitialState(identity, cacheKey, offlineOnly),
+		createInitialState(identity, cacheKey, offlineOnly, enabled),
 	);
 	const stateRef = useRef(state);
 	stateRef.current = state;
@@ -722,12 +741,16 @@ export function useTaskConversationHistory(input: {
 
 	// Initial hydration (L1 -> L2 -> SWR upstream incremental sync)
 	useEffect(() => {
-		const initial = createInitialState(identity, cacheKey, offlineOnly);
+		const initial = createInitialState(identity, cacheKey, offlineOnly, enabled);
 		setState(initial);
 		setLoadingBodyMessageIds(new Set());
 		setBodyErrorByMessageId(new Map());
 		setOfflineDownloadState(IDLE_OFFLINE_DOWNLOAD_STATE);
 		inFlightBodyMessageIdsRef.current.clear();
+
+		if (!enabled) {
+			return;
+		}
 
 		let cancelled = false;
 		const l2Abort = new AbortController();
@@ -849,6 +872,7 @@ export function useTaskConversationHistory(input: {
 	}, [
 		abortAllInFlightBodyRequests,
 		cacheKey,
+		enabled,
 		identity,
 		input.taskConversationSessionId,
 		input.taskIncarnationCreatedAtEpochMs,
@@ -860,10 +884,10 @@ export function useTaskConversationHistory(input: {
 		supportsStableSnapshotCursor,
 	]);
 
-	const current = state.identity === identity ? state : createInitialState(identity, cacheKey, offlineOnly);
+	const current = state.identity === identity ? state : createInitialState(identity, cacheKey, offlineOnly, enabled);
 
 	useEffect(() => {
-		if (offlineOnly) return;
+		if (!enabled || offlineOnly) return;
 		if (
 			!current.isLoading &&
 			!current.isRefreshing &&
@@ -873,11 +897,19 @@ export function useTaskConversationHistory(input: {
 			lastAttemptedBindingKeyRef.current !== input.nativeTranscriptBindingKey
 		)
 			void read(null, Boolean(current.page?.messages.length));
-	}, [current.isLoading, current.isRefreshing, current.page, input.nativeTranscriptBindingKey, offlineOnly, read]);
+	}, [
+		current.isLoading,
+		current.isRefreshing,
+		current.page,
+		enabled,
+		input.nativeTranscriptBindingKey,
+		offlineOnly,
+		read,
+	]);
 
 	const nativeHistoryScanRetryRef = useRef({ identity, attempts: 0 });
 	useEffect(() => {
-		if (offlineOnly) return;
+		if (!enabled || offlineOnly) return;
 		if (nativeHistoryScanRetryRef.current.identity !== identity) {
 			nativeHistoryScanRetryRef.current = { identity, attempts: 0 };
 		}
@@ -900,14 +932,14 @@ export function useTaskConversationHistory(input: {
 			void read(pendingRead.cursor, pendingRead.preserveLoadedHistory);
 		}, nativeHistoryScanPollMilliseconds);
 		return () => window.clearTimeout(retry);
-	}, [current.isLoading, current.isRefreshing, current.page, identity, offlineOnly, read]);
+	}, [current.isLoading, current.isRefreshing, current.page, enabled, identity, offlineOnly, read]);
 
 	const cursor = current.page?.nextCursor;
 	const loadOlder = useCallback(async () => {
-		if (cursor && !inFlightRef.current && !offlineOnly) {
+		if (enabled && cursor && !inFlightRef.current && !offlineOnly) {
 			await read(cursor);
 		}
-	}, [cursor, offlineOnly, read]);
+	}, [cursor, enabled, offlineOnly, read]);
 
 	const loadMessageBodies = useCallback(
 		async (locators: readonly RuntimeTaskConversationHistoryBodyLocator[]): Promise<boolean> => {
@@ -1434,6 +1466,9 @@ export function useTaskConversationHistory(input: {
 
 	const refresh = useCallback(
 		(options?: { forceFullReload?: boolean; backgroundRefresh?: boolean }) => {
+			if (!enabled) {
+				return Promise.resolve(false);
+			}
 			nativeHistoryScanRetryRef.current.attempts = 0;
 			const useIncremental =
 				!options?.forceFullReload && supportsStableSnapshotCursor && Boolean(stateRef.current.snapshotHeadCursor);
@@ -1442,7 +1477,7 @@ export function useTaskConversationHistory(input: {
 				backgroundRefresh: options?.backgroundRefresh,
 			});
 		},
-		[read, supportsStableSnapshotCursor],
+		[enabled, read, supportsStableSnapshotCursor],
 	);
 
 	return {
@@ -1458,3 +1493,5 @@ export function useTaskConversationHistory(input: {
 		cancelOfflineDownload,
 	};
 }
+
+export type TaskConversationHistoryController = ReturnType<typeof useTaskConversationHistory>;
