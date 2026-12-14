@@ -11,6 +11,7 @@ import {
 	collectRuntimeLocalImportSpecifiersFromSource,
 	computePolicySha256,
 	DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY,
+	DEFAULT_IDLE_DISPATCH_POLICY,
 	deriveStableWorktreeLedgerId,
 	extractWebUiVitestRuntimeAliasPaths,
 	FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY,
@@ -18,7 +19,9 @@ import {
 	mainlineTestTrainPolicyFileSchema,
 	planBaseBranchSyncValidation,
 	readAlertRemediationDispatchPolicyFromRepo,
+	readIdleDispatchPolicyFromRepo,
 	resolveAlertRemediationDispatchPolicy,
+	resolveIdleDispatchPolicy,
 	resolveLocalImportTarget,
 	resolveWebUiRuntimeSharedDependencyGraph,
 	type TrainProducerReadinessObservation,
@@ -679,5 +682,65 @@ describe("base-branch-sync-validation-planner", () => {
 		expect(readAlertRemediationDispatchPolicyFromRepo(invalidFieldRepoDir)).toEqual(
 			FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY,
 		);
+	});
+
+	it("idleDispatchPolicy 向下兼容旧策略、允许局部覆盖，且在文件损坏/非法时 fail-closed 保持门控开启", () => {
+		const repoPolicyRaw = JSON.parse(
+			readFileSync(resolve(process.cwd(), "test", "mainline-test-train-policy.json"), "utf8"),
+		);
+		const repoPolicy = mainlineTestTrainPolicyFileSchema.parse(repoPolicyRaw);
+		expect(resolveIdleDispatchPolicy(repoPolicy)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+
+		const legacyPolicy = mainlineTestTrainPolicyFileSchema.parse({ schemaVersion: 1, enabled: true });
+		expect(legacyPolicy.idleDispatchPolicy).toBeUndefined();
+		expect(resolveIdleDispatchPolicy(legacyPolicy)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+
+		// 旧策略顶层 enabled=false 且无 idleDispatchPolicy 子块时，绝不能把顶层 enabled 误解成关闭闲时门控
+		const legacyDisabledTopLevelPolicy = mainlineTestTrainPolicyFileSchema.parse({
+			schemaVersion: 1,
+			enabled: false,
+		});
+		expect(resolveIdleDispatchPolicy(legacyDisabledTopLevelPolicy)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+		expect(resolveIdleDispatchPolicy(legacyDisabledTopLevelPolicy).enabled).toBe(true);
+
+		const partialPolicy = mainlineTestTrainPolicyFileSchema.parse({
+			schemaVersion: 1,
+			enabled: true,
+			idleDispatchPolicy: {
+				maxRunningTasks: 1,
+				minCpuIdlePercent: 75,
+				launchdStartIntervalSeconds: 180,
+			},
+		});
+		const resolvedPartial = resolveIdleDispatchPolicy(partialPolicy);
+		expect(resolvedPartial.enabled).toBe(true);
+		expect(resolvedPartial.maxRunningTasks).toBe(1);
+		expect(resolvedPartial.minCpuIdlePercent).toBe(75);
+		expect(resolvedPartial.launchdStartIntervalSeconds).toBe(180);
+		expect(resolvedPartial.maxNormalizedLoad1m).toBe(DEFAULT_IDLE_DISPATCH_POLICY.maxNormalizedLoad1m);
+
+		const emptyDir = mkdtempSync(join(tmpdir(), "idle-policy-missing-"));
+		tempDirs.push(emptyDir);
+		expect(readIdleDispatchPolicyFromRepo(emptyDir)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+
+		const brokenDir = mkdtempSync(join(tmpdir(), "idle-policy-broken-"));
+		tempDirs.push(brokenDir);
+		mkdirSync(join(brokenDir, "test"), { recursive: true });
+		writeFileSync(join(brokenDir, "test", "mainline-test-train-policy.json"), "{broken", "utf8");
+		expect(readIdleDispatchPolicyFromRepo(brokenDir)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+
+		const invalidFieldDir = mkdtempSync(join(tmpdir(), "idle-policy-invalid-"));
+		tempDirs.push(invalidFieldDir);
+		mkdirSync(join(invalidFieldDir, "test"), { recursive: true });
+		writeFileSync(
+			join(invalidFieldDir, "test", "mainline-test-train-policy.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				enabled: true,
+				idleDispatchPolicy: { enabled: false, maxNormalizedLoad1m: -1 },
+			}),
+			"utf8",
+		);
+		expect(readIdleDispatchPolicyFromRepo(invalidFieldDir).enabled).toBe(true);
 	});
 });

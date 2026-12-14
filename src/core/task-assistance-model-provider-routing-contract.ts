@@ -14,6 +14,21 @@ export type TaskAssistanceModelProviderRoutingSettings = z.infer<
 	typeof taskAssistanceModelProviderRoutingSettingsSchema
 >;
 
+export const modelProviderTransportErrorCodeSchema = z.enum([
+	"timeout",
+	"connect_timeout",
+	"headers_timeout",
+	"body_timeout",
+	"socket_closed",
+	"dns_resolution_failed",
+	"connection_refused",
+	"network_unreachable",
+	"tls_handshake_failed",
+	"unexpected_redirect",
+	"invalid_json_response",
+]);
+export type ModelProviderTransportErrorCode = z.infer<typeof modelProviderTransportErrorCodeSchema>;
+
 export const taskAssistanceModelProviderAttemptSchema = z.object({
 	operationId: z.string(),
 	stage: z.string(),
@@ -30,5 +45,6 @@ export const taskAssistanceModelProviderAttemptSchema = z.object({
 	stablePromptPrefixSha256: z.string(),
 	fallbackReason: z.string().optional(),
 	failureReason: z.string().optional(),
+	transportErrorCode: modelProviderTransportErrorCodeSchema.optional(),
 });
 export type TaskAssistanceModelProviderAttempt = z.infer<typeof taskAssistanceModelProviderAttemptSchema>;

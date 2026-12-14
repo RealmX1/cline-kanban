@@ -1,6 +1,7 @@
 import { access, lstat, mkdir, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import type {
+	RuntimeBoardCard,
 	RuntimeTaskWorkspaceInfoResponse,
 	RuntimeTaskWorktreeMode,
 	RuntimeWorktreeDeleteResponse,
@@ -508,6 +509,43 @@ async function pruneEmptyParents(rootPath: string, fromPath: string): Promise<vo
 		} catch {
 			return;
 		}
+	}
+}
+
+/**
+ * 只读判断缺失工作树的 branch 模式任务在首次创建工作树时，是否会从非干净 baseRef 来源物化
+ *（跨实例认领工作态、来源任务工作树快照、或已保存的任务补丁）。
+ * 只要存在任一来源（或读取异常），调用方就不得假设未来工作树等价于干净 baseRef 提交树。
+ */
+export async function hasNonCleanBaseRefWorktreeMaterializationSource(input: {
+	workspaceId: string;
+	card: RuntimeBoardCard;
+}): Promise<boolean> {
+	try {
+		if (
+			input.card.independentTaskCreationProvenance?.worktreeSource === "copy_source_git_working_state_immediately"
+		) {
+			return true;
+		}
+		const peerTaskClaimWorktreeSource = await resolvePeerTaskClaimWorktreeSource({
+			workspaceId: input.workspaceId,
+			card: input.card,
+		});
+		if (peerTaskClaimWorktreeSource) {
+			return true;
+		}
+		const normalizedTaskId = normalizeTaskIdForWorktreePath(input.card.id);
+		try {
+			const entries = await readdir(getTrashedTaskPatchesRootPath());
+			return entries.some((entry) => parseTaskPatchCommit(normalizedTaskId, entry) !== null);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+				return false;
+			}
+			return true;
+		}
+	} catch {
+		return true;
 	}
 }
 

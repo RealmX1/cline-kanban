@@ -76,6 +76,15 @@ export function assertBacklogTaskStartNotStoppedAtLaunchBoundary(record: Backlog
 	}
 }
 
+const READINESS_MODEL_AVAILABILITY_PROBE_TIMEOUT_MS = 5000;
+
+function normalizeReadinessModelProbeAvailability(status: number): string {
+	if (status === 401 || status === 403) return "auth_error";
+	if (status === 429) return "rate_limited";
+	if (status >= 500) return "server_error";
+	return "reachable";
+}
+
 let inFlightReadinessModelAvailability: ReturnType<typeof readReadinessModelAvailability> | undefined;
 function observeReadinessModelAvailabilityFingerprint() {
 	inFlightReadinessModelAvailability ??= readReadinessModelAvailability().finally(() => {
@@ -110,9 +119,9 @@ async function readReadinessModelAvailability() {
 						method: adapterId === "anthropic" || adapterId === "google" ? "GET" : "HEAD",
 						headers,
 						redirect: "error",
-						signal: AbortSignal.timeout(2000),
+						signal: AbortSignal.timeout(READINESS_MODEL_AVAILABILITY_PROBE_TIMEOUT_MS),
 					});
-					availability = `http_${response.status}`;
+					availability = normalizeReadinessModelProbeAvailability(response.status);
 					await response.body?.cancel();
 				} catch {
 					availability = "unreachable";
@@ -360,6 +369,7 @@ export async function prepareBacklogTaskStartReadiness(input: {
 		const evidenceRepositoryPath = collected.executionRepository
 			? collected.executionRepositoryPath
 			: scope.workspacePath;
+		const evidenceRepositoryTreeCommit = collected.plannedExecutionWorktree?.baseCommit ?? undefined;
 		const taskFingerprint = fingerprintBacklogTaskStartReadinessInput(card);
 		const priorReport = record.reports.at(-1);
 		const buildDependencyBaseFingerprint = (assessedTaskFingerprint: string) =>
@@ -368,6 +378,7 @@ export async function prepareBacklogTaskStartReadiness(input: {
 				collected.fingerprint,
 				collected.executionRepositoryPath,
 				collected.executionRepository?.fingerprint,
+				collected.plannedExecutionWorktree,
 				collected.historyCoverage,
 				collected.commitCountSinceCreation,
 				collected.changedRepositoryPaths,
@@ -382,6 +393,7 @@ export async function prepareBacklogTaskStartReadiness(input: {
 				result: await readRestrictedBacklogTaskReadinessEvidence({
 					repositoryPath: evidenceRepositoryPath,
 					projectRepositoryPath: scope.workspacePath,
+					repositoryTreeCommit: evidenceRepositoryTreeCommit,
 					board: input.board,
 					...request,
 				}),
@@ -403,13 +415,27 @@ export async function prepareBacklogTaskStartReadiness(input: {
 		const dependenciesUnchanged =
 			dependencyFingerprint === record.lastDependencyFingerprint &&
 			(hasExplicitStartConditions || priorReport?.decision.conclusion !== "conditions_not_met");
+		const syncReusedStandaloneSummaryForStartRequest = async (willAutoRetry: boolean) => {
+			if (!record.startRequested || !record.review.summary.includes("本次为独立复核，未保存启动意图")) return false;
+			const nextSuffix = willAutoRetry
+				? "；已保存启动意图，将自动重试。"
+				: "；已保存启动意图，同一证据自动重试已达上限，等待仓库、相关任务或辅助 AI 配置／可用性变化后恢复。";
+			record.review.summary = record.review.summary.replace(
+				/；本次为独立复核，未保存启动意图[^。]*。$/u,
+				nextSuffix,
+			);
+			await persist();
+			return true;
+		};
 		if (
 			dependenciesUnchanged &&
 			priorReport?.decision.conclusion === "waiting_for_evidence" &&
 			modelAvailability.cooldownUntilEpochMs > Date.now()
 		) {
 			record.nextAttemptAtEpochMs = modelAvailability.cooldownUntilEpochMs;
-			await writeBacklogTaskStartReadinessOperation(record);
+			if (!(await syncReusedStandaloneSummaryForStartRequest(record.sameDependencyAttemptCount < 3))) {
+				await writeBacklogTaskStartReadinessOperation(record);
+			}
 			return { record, report: priorReport, canStart: false };
 		}
 		if (!dependenciesUnchanged) {
@@ -433,8 +459,10 @@ export async function prepareBacklogTaskStartReadiness(input: {
 			record.sameDependencyAttemptCount >= 3 &&
 			priorReport?.decision.conclusion === "waiting_for_evidence" &&
 			!requestedConditionOverride
-		)
+		) {
+			await syncReusedStandaloneSummaryForStartRequest(false);
 			return { record, report: priorReport, canStart: false };
+		}
 		if (
 			dependenciesUnchanged &&
 			priorReport &&
@@ -466,6 +494,8 @@ export async function prepareBacklogTaskStartReadiness(input: {
 			await writeBacklogTaskStartReadinessOperation(record);
 			decision = await assessBacklogTaskStartReadiness(card, collected, {
 				operationId: record.review.operationId,
+				startRequested: record.startRequested,
+				willAutoRetry: record.startRequested && record.sameDependencyAttemptCount < 3,
 				completedReadOnlyRoundCount: record.completedReadOnlyRoundCount,
 				previousReadOnlyEvidence: record.readOnlyEvidence,
 				readEvidence: async (request) => ({
@@ -473,6 +503,7 @@ export async function prepareBacklogTaskStartReadiness(input: {
 					result: await readRestrictedBacklogTaskReadinessEvidence({
 						repositoryPath: evidenceRepositoryPath,
 						projectRepositoryPath: scope.workspacePath,
+						repositoryTreeCommit: evidenceRepositoryTreeCommit,
 						board: input.board,
 						...request,
 					}),
@@ -633,7 +664,17 @@ export async function assertBacklogTaskReadinessReportStillCurrent(
 		throw new TRPCError({ code: "CONFLICT", message: "复核期间仓库发生变化或状态未知，旧结果失效，等待重新复核。" });
 	const assessedExecutionPath = report.evidence.executionRepositoryPath;
 	const assessedExecutionRepository = report.evidence.executionRepository;
+	const assessedPlannedCleanWorktreeBaseCommit =
+		report.evidence.plannedExecutionWorktree &&
+		typeof report.evidence.plannedExecutionWorktree === "object" &&
+		"mode" in report.evidence.plannedExecutionWorktree &&
+		report.evidence.plannedExecutionWorktree.mode === "clean_worktree_at_base_ref" &&
+		"baseCommit" in report.evidence.plannedExecutionWorktree &&
+		typeof report.evidence.plannedExecutionWorktree.baseCommit === "string"
+			? report.evidence.plannedExecutionWorktree.baseCommit
+			: null;
 	let evidenceRepositoryPath = record.workspacePath;
+	let evidenceRepositoryTreeCommit: string | undefined;
 	if (launchingWorkspacePath !== undefined) {
 		if (assessedExecutionPath !== launchingWorkspacePath)
 			throw new TRPCError({ code: "CONFLICT", message: "实际启动目录与复核目录不一致，等待重新复核。" });
@@ -645,17 +686,25 @@ export async function assertBacklogTaskReadinessReportStillCurrent(
 			? typeof assessedExecutionRepository === "object" &&
 				"fingerprint" in assessedExecutionRepository &&
 				executionRepository.fingerprint === assessedExecutionRepository.fingerprint
-			: executionRepository.currentRepository.gitCommonDirectoryPath ===
-					repository.currentRepository.gitCommonDirectoryPath &&
-				executionRepository.headCommit === repository.currentRepository.commit &&
-				repository.headCommit === repository.currentRepository.commit &&
-				!executionRepository.hasWorkingTreeChanges &&
-				!repository.hasWorkingTreeChanges;
+			: assessedPlannedCleanWorktreeBaseCommit !== null
+				? executionRepository.currentRepository.gitCommonDirectoryPath ===
+						repository.currentRepository.gitCommonDirectoryPath &&
+					executionRepository.headCommit === assessedPlannedCleanWorktreeBaseCommit &&
+					executionRepository.headCommit === repository.currentRepository.commit &&
+					!executionRepository.hasWorkingTreeChanges
+				: executionRepository.currentRepository.gitCommonDirectoryPath ===
+						repository.currentRepository.gitCommonDirectoryPath &&
+					executionRepository.headCommit === repository.currentRepository.commit &&
+					repository.headCommit === repository.currentRepository.commit &&
+					!executionRepository.hasWorkingTreeChanges &&
+					!repository.hasWorkingTreeChanges;
 		if (!matchesAssessedWorktree || !executionRepository.repositoryStateAvailable)
 			throw new TRPCError({ code: "CONFLICT", message: "实际任务工作树的状态未纳入当前复核，等待重新复核。" });
 		evidenceRepositoryPath = launchingWorkspacePath;
 	} else if (typeof assessedExecutionPath === "string" && assessedExecutionRepository) {
 		evidenceRepositoryPath = assessedExecutionPath;
+	} else if (!assessedExecutionRepository && assessedPlannedCleanWorktreeBaseCommit) {
+		evidenceRepositoryTreeCommit = assessedPlannedCleanWorktreeBaseCommit;
 	}
 	const currentState = await loadPersistedWorkspaceStateById(record.workspaceId);
 	if (
@@ -672,6 +721,7 @@ export async function assertBacklogTaskReadinessReportStillCurrent(
 			result: await readRestrictedBacklogTaskReadinessEvidence({
 				repositoryPath: evidenceRepositoryPath,
 				projectRepositoryPath: record.workspacePath,
+				repositoryTreeCommit: evidenceRepositoryTreeCommit,
 				board: currentState.board,
 				...request,
 			}),
