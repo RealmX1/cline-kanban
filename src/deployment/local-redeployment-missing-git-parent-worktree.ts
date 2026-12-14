@@ -182,7 +182,11 @@ async function fingerprintOrdinaryWorktree(
 	let files = 0;
 	let childEntities: unknown;
 	if (metadata.isSymbolicLink()) {
-		content = { symlink: await readlink(path) };
+		// cp 的链接复制经过字符串转换，无法无损往返的目标不能作为可恢复副本。
+		const bytes = await readlink(path, { encoding: "buffer" });
+		const symlink = bytes.toString("utf8");
+		if (!Buffer.from(symlink).equals(bytes)) throw new Error(`失联工作树符号链接目标无法无损保全：${path}`);
+		content = { symlink };
 	} else if (metadata.isDirectory()) {
 		const names = (await readdir(path)).sort();
 		if (names.some((name) => name.includes("\ufffd"))) throw new Error(`工作树文件名编码待证：${path}`);
@@ -239,18 +243,31 @@ export async function preserveWorktreeWithMissingGitParent(
 	const gitParent = await readMissingWorktreeGitParent(path, repoPath);
 	if (!gitParent) throw new Error(`原 Git 父仓已重新出现，重新核验工作树：${path}`);
 	await assertNoWriter();
-	const fingerprintSource = () =>
-		fingerprintOrdinaryWorktree(path, assertMayRead).catch((error: unknown) => {
-			if (error instanceof MissingGitParentWorktreeSourceChanged)
-				Object.assign(error, {
-					verificationCheckKey: JSON.stringify([
-						"bound_missing_git_parent_worktree_source_stability",
-						path,
-						repoPath,
-					]),
-				});
-			throw error;
-		});
+	const verificationCheckKey = JSON.stringify(["bound_missing_git_parent_worktree_source_stability", path, repoPath]);
+	const failSourceCapture = async (cause: unknown): Promise<never> => {
+		if (cause instanceof MissingGitParentWorktreeSourceChanged) throw Object.assign(cause, { verificationCheckKey });
+		const error = cause as NodeJS.ErrnoException | null;
+		// 目录枚举后消失的子项不必按旧名重现。根目录、Git 指针和副本路径缺失仍按原始错误阻断。
+		if (error?.code !== "ENOENT" || !error.path?.startsWith(path + sep) || error.path === join(path, ".git"))
+			throw cause;
+		if (JSON.stringify(await readMissingWorktreeGitParent(path, repoPath)) !== JSON.stringify(gitParent))
+			throw new Error(`失联工作树或 Git 指针已变化：${path}`, { cause });
+		// copyfile 的 ENOENT 也可能来自目标父目录。源仍存在时不把它归为源竞争。
+		if ("dest" in error) {
+			const source = await lstat(error.path).catch((failure: NodeJS.ErrnoException) => {
+				if (failure.code !== "ENOENT") throw failure;
+				return null;
+			});
+			if (source) throw cause;
+		}
+		throw Object.assign(
+			new MissingGitParentWorktreeSourceChanged(`工作树源子项在采集期间消失：${error.path}`, { cause }),
+			{
+				verificationCheckKey,
+			},
+		);
+	};
+	const fingerprintSource = () => fingerprintOrdinaryWorktree(path, assertMayRead).catch(failSourceCapture);
 	const source = await fingerprintSource();
 	if (source.files <= 1) throw new Error(`失联工作树没有可验证的物理工作文件：${path}`);
 	let preservedDirectory: string | null = null;
@@ -264,7 +281,12 @@ export async function preserveWorktreeWithMissingGitParent(
 		snapshotDirectory = join(backupRoot, randomUUID());
 		await mkdir(snapshotDirectory, { mode: 0o700 });
 		preservedDirectory = join(snapshotDirectory, "preserved-working-files");
-		await cp(path, preservedDirectory, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
+		await cp(path, preservedDirectory, {
+			recursive: true,
+			force: false,
+			errorOnExist: true,
+			verbatimSymlinks: true,
+		}).catch(failSourceCapture);
 		preservedCopyContent = (await fingerprintOrdinaryWorktree(preservedDirectory, assertMayRead, true)).content;
 		await using root = await open(backupRoot, constants.O_RDONLY | constants.O_NOFOLLOW);
 		await root.sync();
@@ -277,7 +299,7 @@ export async function preserveWorktreeWithMissingGitParent(
 		JSON.stringify(await readMissingWorktreeGitParent(path, repoPath)) !== JSON.stringify(gitParent)
 	) {
 		throw Object.assign(new MissingGitParentWorktreeSourceChanged(`失联工作树在保全期间变化：${path}`), {
-			verificationCheckKey: JSON.stringify(["bound_missing_git_parent_worktree_source_stability", path, repoPath]),
+			verificationCheckKey,
 		});
 	}
 	if (preservedCopyContent !== null && preservedCopyContent !== source.content)

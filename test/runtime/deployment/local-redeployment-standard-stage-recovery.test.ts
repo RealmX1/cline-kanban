@@ -1,6 +1,7 @@
 import { lstat, mkdir, readFile, realpath, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import * as runtimeEndpoint from "../../../src/core/runtime-endpoint";
 import { fingerprintLocalDeploymentDistribution } from "../../../src/deployment/local-deployment-distribution-manifest";
 import {
 	analyzeLocalDeploymentExecutions,
@@ -12,6 +13,7 @@ import {
 	recordLocalDeploymentTargetStageFailure,
 	reserveLocalDeploymentTargetStageAttempt,
 } from "../../../src/deployment/local-deployment-target-stage-recovery-budget";
+import * as preparation from "../../../src/deployment/local-redeployment-preparation";
 import {
 	canonicalizeLocalRedeploymentRequest,
 	createBoundLocalRedeploymentSourceValidationArguments,
@@ -872,6 +874,19 @@ describe("标准部署当前代际与恢复语义", () => {
 			}),
 		);
 		vi.mocked(queryLocalRedeploymentRuntime).mockRejectedValue(new Error("隔离实例已退出"));
+		const fetch = vi
+			.fn<typeof globalThis.fetch>()
+			.mockRejectedValue(new Error("隔离端口已关闭", { cause: { code: "ECONNREFUSED" } }));
+		const runtimeFetch = vi.spyOn(runtimeEndpoint, "getRuntimeFetch").mockResolvedValue(fetch);
+		const listener = vi.spyOn(preparation, "executeLocalRedeploymentFile").mockRejectedValue({ code: 1 });
+		const processProbe = vi.spyOn(process, "kill").mockImplementation(() => {
+			throw Object.assign(new Error("隔离进程已退出"), { code: "ESRCH" });
+		});
+		onTestFinished(() => {
+			processProbe.mockRestore();
+			listener.mockRestore();
+			runtimeFetch.mockRestore();
+		});
 		const originalPath = join(directory, "standard-command-originals", "handover-restart-original", "intent.json");
 		await mkdir(dirname(originalPath), { recursive: true });
 		const intent = {
@@ -890,10 +905,20 @@ describe("标准部署当前代际与恢复语义", () => {
 		const observe = () => observeStandardLocalRedeploymentStageRecoveryEvidence(directory, stage);
 		await writeFile(originalPath, JSON.stringify({ ...intent, requestSha256: "b".repeat(64) }));
 		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		expect(fetch).not.toHaveBeenCalled();
 		await writeFile(originalPath, JSON.stringify(intent));
+		listener.mockRejectedValueOnce({ code: 2 });
+		expect((await observe()).recoveryEvidenceReady).toBe(false);
+		expect(processProbe).not.toHaveBeenCalled();
 		const recovered = await observe();
 		expect(recovered.recoveryEvidenceReady).toBe(true);
 		expect(await observe()).toEqual(recovered);
+		expect(listener).toHaveBeenCalledWith(
+			"lsof",
+			["-nP", `-iTCP:${request.runtimeIdentity.runtimePort}`, "-sTCP:LISTEN"],
+			expect.anything(),
+		);
+		expect(processProbe).toHaveBeenCalledWith(2_000_000_000, 0);
 	});
 
 	it("重启效果原件尚未接受时，损坏的失联工作树副本阻断接受", async () => {

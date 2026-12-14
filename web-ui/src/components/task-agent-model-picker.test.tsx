@@ -8,6 +8,7 @@ import {
 	useTaskAgentModelPicker,
 } from "@/components/task-agent-model-picker";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { resolveCodexTaskReasoningEffortSelection } from "@/hooks/codex-task-reasoning-effort-selection";
 import type { RuntimeAgentId, RuntimeTaskTerminalAgentModelOverrideSettings } from "@/runtime/types";
 import { notifyTaskVisualizationStreamReconnected } from "@/stores/task-visualization-browser-bridge";
 
@@ -690,6 +691,91 @@ describe("TaskAgentModelPicker – selected model that is no longer listed", () 
 });
 
 describe("Codex 模型目录在运行时重连后重验", () => {
+	it("重连和重试保留本项目已确认的不兼容拦截，新配置或切换项目会重新判定", async () => {
+		const catalog = {
+			agentId: "codex",
+			defaultLabel: "Default",
+			defaultModelId: "native",
+			options: [
+				{
+					modelId: "limited",
+					label: "受限",
+					modelSelectionGroup: "latest_tracking_alias",
+					supportedReasoningEfforts: [{ effort: "low" }],
+				},
+				{ modelId: "native", label: "原生", supportedReasoningEfforts: [{ effort: "high" }] },
+			],
+		};
+		const preview = { configuredModelId: "limited", normalModeReasoningEffort: null, planModeReasoningEffort: "low" };
+		let finishRefresh!: () => void;
+		let finishSecondWorkspace!: () => void;
+		const secondWorkspaceRenders: UseTaskAgentModelPickerResult[] = [];
+		fetchTerminalAgentModelSelectionOptionsMock
+			.mockResolvedValueOnce({ ...catalog, codexStartupPreview: preview })
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					finishRefresh = () => resolve({ ...catalog, options: [], warning: "暂不可用" });
+				}),
+			)
+			.mockResolvedValueOnce(catalog)
+			.mockResolvedValueOnce({ ...catalog, codexStartupPreview: { ...preview, configuredModelId: "native" } })
+			.mockReturnValueOnce(
+				new Promise((resolve) => {
+					finishSecondWorkspace = () => resolve({ ...catalog, options: [], warning: "读取失败" });
+				}),
+			);
+		let picker!: UseTaskAgentModelPickerResult;
+		function Harness({ workspaceId }: { workspaceId: string }) {
+			const current = useTaskAgentModelPicker({
+				active: true,
+				workspaceId,
+				agentId: "codex",
+				includeCodexStartupPreview: true,
+			});
+			picker = current;
+			useEffect(() => {
+				if (workspaceId === "second") secondWorkspaceRenders.push(current);
+			}, [current, workspaceId]);
+			return null;
+		}
+		const validate = (explicitModelId?: string) =>
+			resolveCodexTaskReasoningEffortSelection({
+				explicitModelId,
+				override: "high",
+				catalog: picker.terminalAgentModelCatalog,
+				codexStartupPreview: picker.codexStartupPreview,
+				catalogWarning: picker.terminalAgentModelCatalogWarning,
+				catalogIsLoading: picker.isLoadingTerminalAgentModels,
+				catalogVerifiedInWorkspace: picker.catalogVerifiedInWorkspace,
+				startInPlanMode: false,
+			}).validationError;
+		await act(async () => root.render(<Harness workspaceId="first" />));
+		expect(validate()).toContain("不支持");
+		await act(async () => {
+			notifyTaskVisualizationStreamReconnected("first");
+		});
+		expect(picker.isLoadingTerminalAgentModels).toBe(true);
+		expect(validate()).toContain("不支持");
+		await act(async () => finishRefresh());
+		expect(picker.terminalAgentModelCatalogWarning).toBe("暂不可用");
+		expect(validate()).toContain("不支持");
+		await act(async () => picker.retryTerminalAgentModelCatalog());
+		expect(validate()).toContain("不支持");
+		await act(async () => picker.retryTerminalAgentModelCatalog());
+		expect(validate()).toBeNull();
+		expect(picker.codexStartupPreview?.configuredModelId).toBe("native");
+		await act(async () => root.render(<Harness workspaceId="second" />));
+		expect(secondWorkspaceRenders[0]?.terminalAgentModelCatalog).toBeNull();
+		expect(picker.terminalAgentModelCatalog?.options).toHaveLength(2);
+		expect(picker.catalogVerifiedInWorkspace).toBe(false);
+		expect(picker.codexStartupPreview).toBeUndefined();
+		expect(validate()).toBeNull();
+		expect(validate("limited")).toBeNull();
+		await act(async () => finishSecondWorkspace());
+		expect(picker.terminalAgentModelCatalogWarning).toBe("读取失败");
+		expect(validate("limited")).toBeNull();
+	});
+
 	it("三次重试耗尽后，可视化流重连会再次读取目录", async () => {
 		vi.useFakeTimers();
 		const unavailable = {

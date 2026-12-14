@@ -14,7 +14,7 @@ import {
 //
 // 永远不进这张表的类别（实例级管理，继续走既有管理渠道）：全局配置写入、部署、runtime 重启/停止、项目登记与删除、
 // 整列永久删卡（单卡按 ID + 代次核对的永久删除经 operate 档开放）、runCommand / shell 终端 / openFile、hook ingest、
-// grant 与对端管理、整板 saveState、git 同步 / 切分支 / 丢弃改动、把任务转移到别的项目。
+// grant 与对端管理、整板 saveState、git 同步 / 切分支 / 丢弃改动、把任务转移到别的项目、本机 Claude Code 账号用量监测（claudeAccountUsageMonitor.*）。
 //
 // act_as_user（视同本人）在 agent 自己的交互里替所属用户出手：直接键入任务终端、答复 agent 的提问与工具权限请求。
 // agent 看不到这些操作的来源，分不出是不是用户本人（所属实例仍把它们记进来访记录）。给免确认 agent 发消息

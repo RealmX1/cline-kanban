@@ -95,6 +95,8 @@ const isolatedDevFullTaskIncidentEventArchiveRoot = join(
 
 // 运行时 stderr 镜像：dev 运行时的日志不混进正式目录，也不与正式实例共用同一份保留预算。
 const isolatedDevFullRuntimeProcessLogRoot = join(homedir(), ".cline", "kanban-dev-full-isolated-runtime-process-logs");
+// 本机 Claude 账号用量监测：dev:full 默认关闭且隔离存储目录，避免与正式运行实例争抢同一 SQLite 或在 tsx watch 重载时反复拉起探针。
+const isolatedDevFullClaudeUsageMonitorRoot = join(homedir(), ".cline", "kanban-dev-full-isolated-claude-usage-monitor");
 
 console.log(`\n  Runtime port: ${runtimePort}`);
 console.log(`  Web UI:       http://127.0.0.1:${webUiPort}\n`);
@@ -111,6 +113,10 @@ const env = {
 		process.env.KANBAN_TASK_INCIDENT_EVENT_ARCHIVE_ROOT ?? isolatedDevFullTaskIncidentEventArchiveRoot,
 	KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR:
 		process.env.KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR ?? isolatedDevFullRuntimeProcessLogRoot,
+	KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_DISABLED:
+		process.env.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_DISABLED ?? "1",
+	KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT:
+		process.env.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT ?? isolatedDevFullClaudeUsageMonitorRoot,
 };
 console.log(
 	shouldShareRealInterWorkUnitRelationLedger

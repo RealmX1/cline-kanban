@@ -69,6 +69,7 @@ export function CreationWorkbenchStartupSettings(props: CreationWorkbenchStartup
 		startInPlanMode: props.startInPlanMode,
 		catalogWarning: picker.terminalAgentModelCatalogWarning,
 		catalogIsLoading: picker.isLoadingTerminalAgentModels,
+		catalogVerifiedInWorkspace: picker.catalogVerifiedInWorkspace,
 	});
 	const codexReasoningEffortValidationError =
 		agentId === "codex" && props.onCodexReasoningEffortOverrideChange

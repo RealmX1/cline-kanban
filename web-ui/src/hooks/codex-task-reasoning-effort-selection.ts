@@ -8,6 +8,7 @@ export function resolveCodexTaskReasoningEffortSelection(input: {
 	startInPlanMode: boolean;
 	catalogWarning: string | null;
 	catalogIsLoading?: boolean;
+	catalogVerifiedInWorkspace: boolean;
 }) {
 	const catalog = input.catalog?.agentId === "codex" ? input.catalog : null;
 	const preview = input.codexStartupPreview;
@@ -21,8 +22,12 @@ export function resolveCodexTaskReasoningEffortSelection(input: {
 			? preview.planModeReasoningEffort
 			: (preview.normalModeReasoningEffort ?? (hasRefreshWarning ? undefined : model?.defaultReasoningEffort))
 		: undefined;
-	const canVerify = Boolean(catalog && !hasRefreshWarning && model?.supportedReasoningEfforts !== undefined);
-	const awaitingFirstCatalog = Boolean(input.catalogIsLoading) && !catalog && !hasRefreshWarning;
+	// 同一项目本次已实测的目录在刷新失败时仍可用于校验，跨项目缓存或降级响应不能作为拦截依据。
+	const canVerify = Boolean(
+		catalog && !catalog.warning && input.catalogVerifiedInWorkspace && model?.supportedReasoningEfforts !== undefined,
+	);
+	const awaitingFirstCatalog =
+		Boolean(input.catalogIsLoading) && !input.catalogVerifiedInWorkspace && !hasRefreshWarning;
 	const validationError =
 		canVerify &&
 		(input.explicitModelId || preview) &&

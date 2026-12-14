@@ -99,7 +99,7 @@ fi
 				const reasoning = editor.getByLabel("推理强度", { exact: true });
 				const planMode = editor.getByRole("checkbox", { name: "以 Plan Mode 启动" });
 				const openEditor = async (title: string) => {
-					await page.getByRole("button", { name: "Create task", exact: true }).first().click();
+					await page.getByRole("button", { name: "新任务", exact: true }).first().click();
 					await editor.getByRole("textbox", { name: "任务名称（可选）", exact: true }).fill(title);
 					await editor.getByRole("textbox", { name: "任务正文", exact: true }).fill(title);
 					for (const label of [/^模型与参数/u, /^Plan Mode：/u]) {

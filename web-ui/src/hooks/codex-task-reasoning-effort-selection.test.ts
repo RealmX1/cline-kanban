@@ -19,6 +19,7 @@ const catalog: RuntimeTerminalAgentModelSelectionOptionsResponse = {
 const selection = (overrides: Partial<Parameters<typeof resolveCodexTaskReasoningEffortSelection>[0]> = {}) =>
 	resolveCodexTaskReasoningEffortSelection({
 		catalog,
+		catalogVerifiedInWorkspace: true,
 		codexStartupPreview: {
 			configuredModelId: null,
 			normalModeReasoningEffort: null,
@@ -75,7 +76,12 @@ describe("Codex 任务推理档位", () => {
 	});
 	it("目录读取失败保留选择与恢复提示，不把未知当成不兼容", () => {
 		expect(
-			selection({ catalogWarning: "读取失败", explicitModelId: "limited-model", override: "ultra" }),
+			selection({
+				catalogWarning: "读取失败",
+				catalogVerifiedInWorkspace: false,
+				explicitModelId: "limited-model",
+				override: "ultra",
+			}),
 		).toMatchObject({ validationError: null, recoveryMessage: expect.any(String) });
 		expect(selection({ catalog: null, override: "ultra" }).validationError).toBeNull();
 	});
@@ -87,10 +93,20 @@ describe("Codex 任务推理档位", () => {
 		).toEqual(["high", "max", "ultra", "future"]);
 	});
 	it("首次读取目录不是失败，已有目录的刷新也不放开已确认的不兼容", () => {
-		expect(selection({ catalog: null, catalogIsLoading: true, override: "ultra" })).toMatchObject({
+		expect(
+			selection({ catalog: null, catalogVerifiedInWorkspace: false, catalogIsLoading: true, override: "ultra" }),
+		).toMatchObject({
 			validationError: null,
 			recoveryMessage: null,
 		});
+		expect(
+			selection({
+				catalogVerifiedInWorkspace: false,
+				catalogIsLoading: true,
+				explicitModelId: "limited-model",
+				override: "ultra",
+			}),
+		).toMatchObject({ validationError: null, recoveryMessage: null });
 		expect(
 			selection({ explicitModelId: "limited-model", override: "ultra", catalogIsLoading: true }).validationError,
 		).toContain("不支持");

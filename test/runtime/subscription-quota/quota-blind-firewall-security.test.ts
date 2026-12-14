@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RUNTIME_LAUNCH_SUPPORTED_AGENT_IDS } from "../../../src/core/agent-catalog";
 import {
 	runtimeLiveTaskResourceUsageSnapshotSchema,
+	runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema,
 	runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema,
 	runtimeTaskSessionSummarySchema,
 } from "../../../src/core/api-contract";
@@ -166,6 +167,7 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 		// F02: Shared WS message ONLY carries { type, revision }, zero quota numbers or visibility flags!
 		const wsKeys = Object.keys(runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema.shape).sort();
 		expect(wsKeys).toEqual(["revision", "type"]);
+		expect(Object.keys(runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema.shape)).toEqual(["type"]);
 		expect(
 			runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema.safeParse({
 				type: "subscription_quota_forecast_updated",
@@ -190,12 +192,16 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 			vi.stubEnv(KANBAN_QUOTA_OBSERVER_TOKEN_FILE_ENV_NAME, "/tmp/secret-token-file");
 			vi.stubEnv(KANBAN_QUOTA_CONTROL_PLANE_ROOT_ENV_NAME, tmp.path);
 			vi.stubEnv(KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME, "1");
+			vi.stubEnv("KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_DISABLED", "1");
+			vi.stubEnv("KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT", tmp.path);
 			vi.stubEnv("CUSTOM_QUOTA_FORECAST_PATH", "/tmp/forecast.json");
 
 			const ptyEnv = buildTerminalEnvironment(
 				{ forceColor: true },
 				{ KANBAN_QUOTA_OBSERVER_TOKEN: "forced-override", SAFE_APP_VAR: "ok" },
 			);
+			expect(ptyEnv.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_DISABLED).toBeUndefined();
+			expect(ptyEnv.KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT).toBeUndefined();
 			expect(ptyEnv.KANBAN_QUOTA_OBSERVER_TOKEN).toBeUndefined();
 			expect(ptyEnv.KANBAN_QUOTA_OBSERVER_TOKEN_FILE).toBeUndefined();
 			expect(ptyEnv.KANBAN_QUOTA_CONTROL_PLANE_ROOT).toBeUndefined();
@@ -262,6 +268,12 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 				}),
 			);
 			expect(await rejectionCodeOf(workingAgentCaller.subscriptionQuota.getGatedForecast())).toBe("FORBIDDEN");
+			expect(await rejectionCodeOf(workingAgentCaller.claudeAccountUsageMonitor.getHealth())).toBe("FORBIDDEN");
+			expect(await rejectionCodeOf(workingAgentCaller.claudeAccountUsageMonitor.getSnapshot())).toBe("FORBIDDEN");
+			expect(await rejectionCodeOf(workingAgentCaller.claudeAccountUsageMonitor.pollNow({ force: true }))).toBe(
+				"FORBIDDEN",
+			);
+			expect(await rejectionCodeOf(anonCaller.claudeAccountUsageMonitor.listHistory())).toBe("UNAUTHORIZED");
 
 			// 3. Peer instance with highest act_as_user grant calling subscriptionQuota.* -> FORBIDDEN
 			const peerPrincipal: PeerKanbanInstanceAccessorPrincipal = {
@@ -405,6 +417,15 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 				.allowed,
 		).toBe(false);
 
+		for (const content of [
+			"claude-usage-monitor status",
+			"claudeAccountUsageMonitor.getSnapshot",
+			"KANBAN_CLAUDE_ACCOUNT_USAGE_MONITOR_STORAGE_ROOT",
+			'{"fiveHour":{"utilizationPercent":15}}',
+		]) {
+			expect(scanOutboundWorkingAgentPromptForQuotaLeakage(content).allowed).toBe(false);
+		}
+		expect(scanOutboundWorkingAgentPromptForQuotaLeakage('{"cpu":{"utilizationPercent":15}}').allowed).toBe(true);
 		// R2: Pretty-printed multiline JSON emitted by `kanban quota-observer advisory` MUST be blocked!
 		const multilineAdvisoryJson = JSON.stringify(
 			{

@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, readlink, symlink, unlink, utimes, writeFile 
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { classifyLocalRedeploymentStageFailure } from "../../../src/deployment/local-redeployment-failure-recovery-evidence";
 import {
 	assertNoBoundMissingGitParentWorktreeWriter,
 	preserveWorktreeWithMissingGitParent,
@@ -1039,6 +1040,95 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		await expect(verifyPreservedMissingGitParentWorktreeCopy(target, before, () => {})).rejects.toThrow(
 			"备份身份或内容",
 		);
+	});
+
+	it("失联工作树拒绝无法无损保全的链接目标，也拒绝被非法字节替换的同名副本", async () => {
+		const { worktreePath, repoPath, target } = await createWorktreeWithMissingGitParent();
+		const capture = () =>
+			preserveWorktreeWithMissingGitParent(
+				worktreePath,
+				repoPath,
+				target,
+				true,
+				() => {},
+				async () => {},
+			);
+		const raw = Buffer.from([0x61, 0x80]);
+		const link = join(worktreePath, "raw-link");
+		await symlink(raw.toString("utf8"), link);
+		const snapshot = await capture();
+		if (!snapshot.preservedDirectory) throw new Error("未生成工作树副本");
+		const copyLink = join(snapshot.preservedDirectory, "raw-link");
+		await unlink(copyLink);
+		await symlink(raw, copyLink);
+		await expect(verifyPreservedMissingGitParentWorktreeCopy(target, snapshot, () => {})).rejects.toThrow(
+			"符号链接目标",
+		);
+		await unlink(link);
+		await symlink(raw, link);
+		await expect(capture()).rejects.toThrow("符号链接目标");
+	});
+
+	it("失联工作树在扫描或复制时子项消失，等待整棵源树稳定，不要求同名临时文件重现", async () => {
+		const { worktreePath, repoPath, target } = await createWorktreeWithMissingGitParent();
+		const capture = () =>
+			preserveWorktreeWithMissingGitParent(
+				worktreePath,
+				repoPath,
+				target,
+				true,
+				() => {},
+				async () => {},
+			);
+		const temporary = join(worktreePath, ".editor-backup");
+		const realOpen = vi.mocked(filesystem.open).getMockImplementation();
+		if (!realOpen) throw new Error("缺少真实文件打开函数");
+		onTestFinished(() => {
+			vi.mocked(filesystem.open).mockImplementation(realOpen);
+		});
+		await mkdir(target);
+		const expectContention = async () => {
+			const error = await capture().then(
+				() => null,
+				(cause: unknown) => cause,
+			);
+			expect(error).toMatchObject({ cause: { code: "ENOENT", path: temporary } });
+			const failure = await classifyLocalRedeploymentStageFailure(target, error, "state_preservation");
+			expect(failure.classification).toBe("verification_evidence_pending");
+			expect(readBoundMissingGitParentWorktreeVerificationCheck(failure.logicalResource)).toEqual([
+				"bound_missing_git_parent_worktree_source_stability",
+				worktreePath,
+				repoPath,
+			]);
+		};
+		await writeFile(temporary, "扫描期间消失");
+		vi.mocked(filesystem.open).mockImplementation(async (path, ...args) => {
+			if (path === temporary) await unlink(temporary);
+			return realOpen(path, ...args);
+		});
+		await expectContention();
+		vi.mocked(filesystem.open).mockImplementation(realOpen);
+		await writeFile(temporary, "复制期间消失");
+		vi.mocked(filesystem.cp).mockImplementationOnce(async () => {
+			await unlink(temporary);
+			await filesystem.copyFile(temporary, join(target, "copy"));
+		});
+		await expectContention();
+		const stable = await capture();
+		await verifyPreservedMissingGitParentWorktreeCopy(target, stable, () => {});
+
+		for (const path of [worktreePath, join(worktreePath, ".git"), join(target, "missing")]) {
+			const missing = Object.assign(new Error("缺失路径"), { code: "ENOENT", path });
+			vi.mocked(filesystem.cp).mockRejectedValueOnce(missing);
+			await expect(capture()).rejects.toBe(missing);
+		}
+		const missingDestination = Object.assign(new Error("目标父目录消失"), {
+			code: "ENOENT",
+			path: join(worktreePath, "tracked.txt"),
+			dest: join(target, "missing", "copy"),
+		});
+		vi.mocked(filesystem.cp).mockRejectedValueOnce(missingDestination);
+		await expect(capture()).rejects.toBe(missingDestination);
 	});
 
 	it("缺失父仓的绑定工作树有活动写入证据或源实体变化时保全失败", async () => {

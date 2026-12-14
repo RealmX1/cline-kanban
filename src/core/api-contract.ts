@@ -1,8 +1,8 @@
 export * from "./agent-session-pty-host-diagnostics-contract";
+export * from "./claude-account-usage-monitor-contract";
 
 import { z } from "zod";
 import { sessionSystemPromptSnapshotSchema } from "./agent-system-prompt-contract";
-
 import {
 	backlogTaskCreationRepositoryBaselineSchema,
 	backlogTaskStartReadinessReviewSchema,
@@ -3998,6 +3998,10 @@ export const runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema = z
 export type RuntimeStateStreamSubscriptionQuotaForecastUpdatedMessage = z.infer<
 	typeof runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema
 >;
+export const runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema = z.object({
+	type: z.literal("claude_account_usage_monitor_updated"),
+	// 仅发失效信号，账号用量只能由授权的浏览器单独读取。
+});
 
 // v2 只给声明支持的连接发送；序号覆盖实体状态，业务通知继续使用既有独立消息。
 function runtimeEntityCollectionPatchSchema<Schema extends z.ZodType>(entity: Schema) {
@@ -4089,6 +4093,7 @@ export const runtimeStateStreamMessageSchema = z.discriminatedUnion("type", [
 	runtimeStateStreamDailyWorkProgressStatisticsUpdatedMessageSchema,
 	runtimeStateStreamSystemLoadAndRuntimeStatusUpdatedMessageSchema,
 	runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema,
+	runtimeStateStreamClaudeAccountUsageMonitorUpdatedMessageSchema,
 	taskVisualizationArtifactsUpdatedMessageSchema,
 	taskVisualizationPreviewRequestedMessageSchema,
 	z.object({
