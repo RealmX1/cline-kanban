@@ -495,4 +495,208 @@ describe("mainline-failure-triage-and-attribution (Monitor AI Workstream 4)", ()
 		writeFileSync(badProvPath, JSON.stringify({ tasks: { t1: null } }));
 		expect((await readPersistedProvenanceSnapshotStrict(badProvPath)).status).toBe("corrupted");
 	});
+
+	it("测试文件确定性失败在前序绿基线复核同样失败时保留归因未知并拒绝误归因无辜首提交；新增测试不受误拦截", async () => {
+		const fixture = createIsolatedGitTestWorkspaceFixture({
+			fixtureRootDirectoryNamePrefix: "monitor-ai-baseline-guard",
+		});
+		activeFixtures.push(fixture);
+		const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "repo" });
+		const root = repo.repositoryPath;
+		mkdirSync(join(root, "src"), { recursive: true });
+		mkdirSync(join(root, "test", "runtime"), { recursive: true });
+		writeFileSync(join(root, "package.json"), JSON.stringify({ name: "baseline-guard" }));
+		writeFileSync(join(root, "src", "app.ts"), "export const v = 1;\n");
+		writeFileSync(join(root, "test", "runtime", "existing.test.ts"), "export {};\n");
+		const baseGreen = repo.commitAllRepositoryFilesAtDate({
+			message: "base green",
+			authorAndCommitterIsoDate: "2026-12-10T01:00:00Z",
+		});
+
+		const stateRoot = join(fixture.fixtureRootDirectoryPath, "train-state");
+		const receiptRoot = join(fixture.fixtureRootDirectoryPath, "receipts");
+		const passedRun = await runMainlineTestTrain({
+			repositoryPath: root,
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async () => ({ exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 5 }),
+		});
+		expect(passedRun.outcome).toBe("passed");
+
+		writeFileSync(join(root, "src", "app.ts"), "export const v = 2;\n");
+		const innocentFirst = repo.commitAllRepositoryFilesAtDate({
+			message: "innocent commit 1",
+			authorAndCommitterIsoDate: "2026-12-10T01:05:00Z",
+		});
+		writeFileSync(join(root, "src", "app.ts"), "export const v = 3;\n");
+		writeFileSync(join(root, "test", "runtime", "newly-added.test.ts"), "export {};\n");
+		const secondCommitWithNewTest = repo.commitAllRepositoryFilesAtDate({
+			message: "add new test",
+			authorAndCommitterIsoDate: "2026-12-10T01:10:00Z",
+		});
+
+		const failedRun = await runMainlineTestTrain({
+			repositoryPath: root,
+			stateRootDirectory: stateRoot,
+			receiptStoreRootDirectory: receiptRoot,
+			stageExecutor: async (input) =>
+				input.stage === "root-tests"
+					? {
+							exitCode: 1,
+							stdout: "",
+							stderr: "Error: Test timed out in 15000ms.",
+							durationMs: 10,
+							failingTestFiles: ["test/runtime/existing.test.ts"],
+						}
+					: { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 5 },
+		});
+		expect(failedRun.outcome).toBe("failed");
+		if (failedRun.outcome !== "failed" || !failedRun.isolatedWorktreePath) return;
+
+		// 1) 环境/QoS 节流导致前序绿基线同样失败：必须拦截二分，绝不把 innocentFirst 判为首坏提交
+		const probedCommits: string[] = [];
+		const envBlocked = await triageAndAttributeMainlineFailure({
+			repositoryPath: root,
+			isolatedWorktreePath: failedRun.isolatedWorktreePath,
+			runRecord: failedRun.runRecord,
+			isolatedRunner: async ({ commitSha }) => {
+				if (commitSha) probedCommits.push(commitSha);
+				return { passed: false, errorExcerpt: "Error: Test timed out in 15000ms." };
+			},
+			stateRootDirectory: stateRoot,
+		});
+		expect(probedCommits).toEqual([baseGreen]);
+		expect(envBlocked.report).toMatchObject({
+			firstBadCommitSha: null,
+			bisectSteps: [],
+			attribution: null,
+			failureCategory: "flake_or_cross_file_pollution",
+			remediationAction: "escalate_to_user",
+		});
+		expect(envBlocked.report.remediationReason).toContain(baseGreen.slice(0, 7));
+
+		// 2) 混合场景：A 在基线就报模块缺失，B 仅在目标提交报业务断言失败且责任卡活跃
+		//    → A 被基线排除后不得污染故障分类或混入 B 责任卡的回派内容
+		const mixedReport = await triageAndAttributeMainlineFailure({
+			repositoryPath: root,
+			isolatedWorktreePath: failedRun.isolatedWorktreePath,
+			runRecord: {
+				...failedRun.runRecord,
+				runId: "mixed-env-and-new-test",
+				failingTestFiles: ["test/runtime/existing.test.ts", "test/runtime/newly-added.test.ts"],
+			},
+			provenance: {
+				tasks: {
+					"88abc": {
+						taskId: "88abc",
+						incarnations: [
+							{ observedTaskCommits: [{ commitSha: secondCommitWithNewTest, stablePatchId: null }] },
+						],
+					},
+				},
+			},
+			resolveLocalTaskContext: async (taskId) => ({
+				taskId,
+				columnId: "in_progress",
+				hasExplicitUserStop: false,
+			}),
+			isolatedRunner: async ({ testFile }) => ({
+				passed: false,
+				errorExcerpt:
+					testFile === "test/runtime/existing.test.ts"
+						? "Error: Cannot find module './missing-legacy'"
+						: "AssertionError: business invariant failed",
+			}),
+			stateRootDirectory: stateRoot,
+		});
+		expect(mixedReport.report.firstBadCommitSha).toBe(secondCommitWithNewTest);
+		expect(mixedReport.report.failureCategory).toBe("deep_behavioral_regression");
+		expect(mixedReport.report.remediationAction).toBe("dispatch_back_to_active_task");
+		expect(mixedReport.report.taskMessageDispatchPlan?.taskId).toBe("88abc");
+		expect(mixedReport.report.taskMessageDispatchPlan?.prompt).toContain("test/runtime/newly-added.test.ts");
+		expect(mixedReport.report.taskMessageDispatchPlan?.prompt).not.toContain("test/runtime/existing.test.ts");
+		expect(mixedReport.report.taskMessageDispatchPlan?.prompt).not.toContain("missing-legacy");
+		expect(innocentFirst).not.toBe(secondCommitWithNewTest);
+
+		// 3) 基线复核中任一探针遇到信号/基础设施异常 → 立即 fail-closed，不绕过继续归因后续测试
+		const infraAborted = await triageAndAttributeMainlineFailure({
+			repositoryPath: root,
+			isolatedWorktreePath: failedRun.isolatedWorktreePath,
+			runRecord: {
+				...failedRun.runRecord,
+				runId: "baseline-infra-abort",
+				failingTestFiles: ["test/runtime/existing.test.ts", "test/runtime/newly-added.test.ts"],
+			},
+			isolatedRunner: async ({ testFile, commitSha }) => {
+				if (commitSha === baseGreen && testFile === "test/runtime/existing.test.ts") {
+					return { passed: false, errorExcerpt: "SIGTERM", infraOrSignalFailure: true };
+				}
+				return { passed: false, errorExcerpt: "AssertionError: business invariant failed" };
+			},
+			stateRootDirectory: stateRoot,
+		});
+		expect(infraAborted.report).toMatchObject({
+			firstBadCommitSha: null,
+			attribution: null,
+			remediationAction: "escalate_to_user",
+		});
+
+		// 4) 历史绿水位对象缺失 / 同提交重跑变红 / 冷启动无水位 / 历史分叉非祖先 → 均安全产出 escalate_to_user 报告而不抛错或误归因
+		const divergedWt = repo.createLinkedWorktree({
+			worktreeDirectoryName: "diverged-wt",
+			branchName: "diverged-old-watermark",
+			startPoint: baseGreen,
+		});
+		writeFileSync(join(divergedWt.worktreePath, "src", "app.ts"), "export const v = 999;\n");
+		const divergedNonAncestorWatermark = repo.commitAllRepositoryFilesAtDate({
+			message: "diverged old watermark",
+			authorAndCommitterIsoDate: "2026-12-10T01:02:00Z",
+			workingDirectoryPath: divergedWt.worktreePath,
+		});
+
+		const guardCases = [
+			{
+				runId: "missing-baseline-object",
+				previousWatermarkCommitSha: "deadbeef".repeat(5),
+			},
+			{
+				runId: "same-commit-rerun-red",
+				previousWatermarkCommitSha: secondCommitWithNewTest,
+				batchedCommitShas: [secondCommitWithNewTest],
+			},
+			{
+				runId: "cold-start-no-baseline",
+				previousWatermarkCommitSha: null,
+				batchedCommitShas: [secondCommitWithNewTest],
+			},
+			{
+				runId: "diverged-non-ancestor-baseline",
+				previousWatermarkCommitSha: divergedNonAncestorWatermark,
+				batchedCommitShas: [secondCommitWithNewTest],
+			},
+		];
+		for (const guard of guardCases) {
+			const res = await triageAndAttributeMainlineFailure({
+				repositoryPath: root,
+				isolatedWorktreePath: failedRun.isolatedWorktreePath,
+				runRecord: {
+					...failedRun.runRecord,
+					runId: guard.runId,
+					previousWatermarkCommitSha: guard.previousWatermarkCommitSha,
+					...(guard.batchedCommitShas ? { batchedCommitShas: guard.batchedCommitShas } : {}),
+				},
+				isolatedRunner: async ({ commitSha }) => ({
+					// 模拟分叉旧水位本身可以通过测试，但因不是目标提交祖先仍不可直接将目标提交判为首坏
+					passed: commitSha === divergedNonAncestorWatermark,
+					errorExcerpt: "AssertionError: red",
+				}),
+				stateRootDirectory: stateRoot,
+			});
+			expect(res.report, guard.runId).toMatchObject({
+				firstBadCommitSha: null,
+				attribution: null,
+				remediationAction: "escalate_to_user",
+			});
+		}
+	});
 });

@@ -46,7 +46,10 @@ function xmlEscape(raw: string): string {
  * - WorkingDirectory 固定到主仓库根；
  * - PATH 强制将已验证 Node 22 bin 排在 ~/.local/bin 与 /opt/homebrew/bin 之前（既防回落系统 Node 24 又保留 ~/.local/bin 中的 tmux/CLI 与 Homebrew 工具）；
  * - WatchPaths 覆盖 logs/refs/heads/<baseRef>、refs/heads 与 packed-refs；
- * - StartInterval 默认 300s（每 5 分钟轻量巡检捕获系统空闲窗，入口快速短路零负担）。
+ * - StartInterval 默认 300s（每 5 分钟轻量巡检捕获系统空闲窗，入口快速短路零负担）；
+ * - ProcessType 固定为 Standard 且不启用 LowPriorityIO，仅通过 Nice 温和让出前台交互资源：
+ *   macOS Apple Silicon 下 ProcessType=Background 会对整棵进程树施加 PRIO_DARWIN_BG 并钉死在 E-cores，
+ *   导致类型检查/测试降速 3–10×、进程树 CPU 预算膨胀 3× 以上并诱发大批超时与归因误报。
  */
 export function renderMainlineTrainLaunchdPlistXml(config: MainlineTrainLaunchdPlistConfig): string {
 	const nodeBinDir = dirname(resolve(config.nodeExecutablePath));
@@ -112,10 +115,8 @@ export function renderMainlineTrainLaunchdPlistXml(config: MainlineTrainLaunchdP
 		`\t<integer>${Math.max(60, Math.round(config.startIntervalSeconds))}</integer>`,
 		"\t<key>ThrottleInterval</key>",
 		`\t<integer>${Math.max(5, Math.round(config.throttleIntervalSeconds))}</integer>`,
-		"\t<key>LowPriorityIO</key>",
-		"\t<true/>",
 		"\t<key>ProcessType</key>",
-		"\t<string>Background</string>",
+		"\t<string>Standard</string>",
 		"\t<key>Nice</key>",
 		`\t<integer>${Math.round(config.nice)}</integer>`,
 		"\t<key>StandardOutPath</key>",
