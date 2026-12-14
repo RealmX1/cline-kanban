@@ -16,6 +16,7 @@ import {
 export const USER_INTERFACE_PREFERENCES_SHARED_ACROSS_BROWSER_ORIGINS_WITH_NOTHING_SET: RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins =
 	{
 		taskConversationTranscriptDocumentVisibility: null,
+		taskConversationTranscriptKeepSubstantiveAnalysisInLevel0: null,
 		newPeerSessionStartInPlanMode: null,
 		newByTheWaySessionStartInPlanMode: null,
 		taskProjectAssignmentAutomaticAnalysisEnabled: null,
@@ -75,6 +76,8 @@ export function normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins(
 	return {
 		taskConversationTranscriptDocumentVisibility:
 			parseNullableField("taskConversationTranscriptDocumentVisibility") ?? null,
+		taskConversationTranscriptKeepSubstantiveAnalysisInLevel0:
+			parseNullableField("taskConversationTranscriptKeepSubstantiveAnalysisInLevel0") ?? null,
 		newPeerSessionStartInPlanMode: parseNullableField("newPeerSessionStartInPlanMode") ?? null,
 		newByTheWaySessionStartInPlanMode: parseNullableField("newByTheWaySessionStartInPlanMode") ?? null,
 		taskProjectAssignmentAutomaticAnalysisEnabled:
@@ -105,6 +108,7 @@ export function hasNoUserInterfacePreferenceSharedAcrossBrowserOriginsSet(
 ): boolean {
 	return (
 		preferences.taskConversationTranscriptDocumentVisibility == null &&
+		preferences.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0 == null &&
 		preferences.newPeerSessionStartInPlanMode == null &&
 		preferences.newByTheWaySessionStartInPlanMode == null &&
 		preferences.taskProjectAssignmentAutomaticAnalysisEnabled == null &&
@@ -140,6 +144,8 @@ export function areUserInterfacePreferencesSharedAcrossBrowserOriginsEqual(
 	return (
 		(left.taskConversationTranscriptDocumentVisibility ?? null) ===
 			(right.taskConversationTranscriptDocumentVisibility ?? null) &&
+		(left.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0 ?? null) ===
+			(right.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0 ?? null) &&
 		(left.newPeerSessionStartInPlanMode ?? null) === (right.newPeerSessionStartInPlanMode ?? null) &&
 		(left.newByTheWaySessionStartInPlanMode ?? null) === (right.newByTheWaySessionStartInPlanMode ?? null) &&
 		(left.taskProjectAssignmentAutomaticAnalysisEnabled ?? null) ===
@@ -219,6 +225,10 @@ export function mergeUserInterfacePreferencesSharedAcrossBrowserOriginsUpdate(
 			updates?.taskConversationTranscriptDocumentVisibility === undefined
 				? (current.taskConversationTranscriptDocumentVisibility ?? null)
 				: updates.taskConversationTranscriptDocumentVisibility,
+		taskConversationTranscriptKeepSubstantiveAnalysisInLevel0:
+			updates?.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0 === undefined
+				? (current.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0 ?? null)
+				: updates.taskConversationTranscriptKeepSubstantiveAnalysisInLevel0,
 		newByTheWaySessionStartInPlanMode:
 			updates?.newByTheWaySessionStartInPlanMode === undefined
 				? (current.newByTheWaySessionStartInPlanMode ?? null)

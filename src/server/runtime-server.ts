@@ -11,6 +11,7 @@ import {
 	type AcpTaskSessionService,
 	createAcpTaskSessionService,
 } from "../acp-client-session/acp-task-session-service";
+import { createDeterministicHandoverUserIntentContextProvider } from "../agent-session-history/deterministic-handover-user-intent-context-provider";
 import { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 import { collectTaskMainSessionHandoverMaterial } from "../agent-session-history/task-main-session-handover-material-provider";
 import { createBacklogTaskStartReadinessRecovery } from "../backlog-task-start-readiness/backlog-task-start-readiness-recovery";
@@ -1931,6 +1932,24 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		runCommand: deps.runCommand,
 		warn: deps.warn,
 		broadcastState: deps.runtimeStateHub.broadcastRuntimeWorkspaceStateUpdated,
+		userIntentContextProvider: createDeterministicHandoverUserIntentContextProvider({
+			listProjectSessions: async (workspaceId) => {
+				const persistedSessions = await loadPersistedWorkspaceSessionsById(workspaceId).catch(() => ({}));
+				const merged: Record<string, RuntimeTaskSessionSummary> = { ...persistedSessions };
+				for (const liveSummary of listProjectRuntimeSessionSummaries(workspaceId)) {
+					const persisted = merged[liveSummary.taskId];
+					if (
+						persisted?.agentNativeConversationSessionIdentity &&
+						!liveSummary.agentNativeConversationSessionIdentity &&
+						liveSummary.startedAt === null
+					) {
+						continue;
+					}
+					merged[liveSummary.taskId] = liveSummary;
+				}
+				return merged;
+			},
+		}),
 	});
 	pauseAutomaticMainSessionHandoverForStoppedTask = taskMainSessionHandoverApi.pauseForExplicitStop;
 

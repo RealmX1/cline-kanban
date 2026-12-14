@@ -1,16 +1,13 @@
 import { createHash } from "node:crypto";
 import { open, realpath, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename } from "node:path";
+import { classifyAssistantTier, truncateUtf8ByBytes } from "deterministic-session-context-core/core";
 import { z } from "zod";
 import {
 	classifyAgentConversationToolKind,
 	isPrimaryTimelineMessage,
 } from "../agent-conversation/agent-conversation-timeline-grouping";
 import { getAgentConversationToolCallDisplay } from "../agent-conversation/agent-conversation-tool-call-display";
-import {
-	inferCodexHomeDirectoryPathFromTranscriptPath,
-	resolveMigratedCodexConversationHome,
-} from "../codex-conversation-storage/codex-conversation-storage-home";
 import type {
 	RuntimeBoardCard,
 	RuntimeTaskChatMessage,
@@ -23,16 +20,11 @@ import type {
 	RuntimeTaskConversationHistoryPageResponse,
 	RuntimeTaskSessionSummary,
 } from "../core/api-contract";
-import { resolveSessionFacets } from "../core/session-activity";
 import { doesConversationSessionBelongToTask } from "../core/task-main-conversation-session-binding";
 import { isTranscriptRecordedWorkingDirectoryOfSessionAfterResolve } from "./agent-native-transcript-recorded-working-directory-attribution";
-import {
-	isCanonicalAntigravityNativeTranscriptPath,
-	isValidAntigravityTranscriptRecordShape,
-} from "./antigravity-native-transcript";
+import { isCanonicalAntigravityNativeTranscriptPath } from "./antigravity-native-transcript";
 import { parseTranscriptJsonRecord, readTranscriptRecord } from "./bounded-agent-transcript-reader";
 import { listKnownCodexTranscriptSegmentPaths } from "./codex-native-conversation-transcript-location-for-resume";
-import { readCodexThreadRolloutPath } from "./codex-native-transcript-current-pointer";
 import {
 	codexTranscriptJsonlPath,
 	type NativeTranscriptReadHandle,
@@ -56,12 +48,28 @@ import {
 	nativeTranscriptFilePrefixSnapshotSchema,
 } from "./native-transcript-file-prefix-snapshot";
 import { transcriptMetadataMatchesNativeConversationIdentity } from "./persisted-agent-transcript-last-conversation-progress-probe";
+import {
+	enrichProjectedHistoryPageEntries,
+	type ProjectedHistoryRawLineEntry,
+} from "./session-context-core-transcript-bridge";
 import { extractSubmittedUserPromptFromTranscriptRecord } from "./submitted-user-prompt-transcript-record-parser";
 import { resolveVerifiedAdditionalNativeConversationTranscriptPath } from "./verified-additional-native-conversation-transcript-location";
+import {
+	assertNativeTranscriptIdentity,
+	codexHistoryBaseSchema,
+	codexTranscriptSegmentSearchRoot,
+	pruneTreeStructuredTranscriptJsonlToActiveBranch,
+	readVerifiedCanonicalSessionTranscriptFromSummary,
+	resolveTaskConversationHistorySummaryForCodexStorageBinding,
+} from "./verified-canonical-session-transcript-reader";
+
+export { pruneTreeStructuredTranscriptJsonlToActiveBranch, readVerifiedCanonicalSessionTranscriptFromSummary };
 
 const HISTORY_MESSAGES_PER_PAGE = 100;
 const DEFAULT_SKELETON_PRIMARY_MESSAGES_PER_PAGE = 20;
 const INLINE_SECONDARY_BODY_MAX_BYTES = 256;
+const LEVEL1_NARRATIVE_INLINE_MAX_BYTES = 4096;
+const LEVEL1_NARRATIVE_OVERFLOW_PREVIEW_BYTES = 2048;
 const MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAXIMUM_CONTENT_SUMMARY_CHARS = 140;
 const TRANSCRIPT_READ_CHUNK_BYTES = 64 * 1024;
@@ -102,21 +110,6 @@ const retainedMessagesCursorSchema = z.object({
 	retainedMessagesRevision: z.string(),
 	beforeMessageIndex: z.number().int().nonnegative(),
 });
-const codexHistoryBaseSchema = z.object({
-	thread_id: z.string().min(1),
-	end_byte_offset: z.number().int().positive(),
-	end_ordinal_exclusive: z.number().int().positive(),
-});
-
-function codexTranscriptSegmentSearchRoot(transcriptPath: string): string {
-	let directory = dirname(transcriptPath);
-	while (dirname(directory) !== directory) {
-		if (["sessions", "archived_sessions"].includes(basename(directory))) return directory;
-		directory = dirname(directory);
-	}
-	return dirname(transcriptPath);
-}
-
 function buildUnavailableTaskConversationHistoryPage(
 	notice: string,
 	unavailabilityReason: RuntimeTaskConversationHistoryPageResponse["unavailabilityReason"] = "source_unavailable",
@@ -170,10 +163,32 @@ function applySkeletonDetailLevel(
 	byteOffset: number,
 	subIndex: number,
 ): RuntimeTaskChatMessage {
-	if (isPrimaryTimelineMessage(message)) {
+	if (isPrimaryTimelineMessage(message, { keepSubstantiveMidTurnInLevel0: true })) {
 		return message;
 	}
 	const byteLength = Buffer.byteLength(message.content, "utf8");
+	if (message.role === "assistant" && message.meta?.assistantTier === "mid_turn_narration") {
+		if (byteLength <= LEVEL1_NARRATIVE_INLINE_MAX_BYTES) {
+			return message;
+		}
+		return {
+			...message,
+			content: truncateUtf8ByBytes(message.content, LEVEL1_NARRATIVE_OVERFLOW_PREVIEW_BYTES),
+			meta: {
+				...message.meta,
+				deferredBody: {
+					byteLength,
+					lineCount: countTextLines(message.content),
+					locator: {
+						messageId: message.id,
+						segmentThreadId,
+						byteOffset,
+						subIndex,
+					},
+				},
+			},
+		};
+	}
 	if (byteLength <= INLINE_SECONDARY_BODY_MAX_BYTES) {
 		return message;
 	}
@@ -194,6 +209,62 @@ function applySkeletonDetailLevel(
 			},
 		},
 	};
+}
+
+function isFirstClassDecisionOrPlanToolName(toolName: string | null | undefined): boolean {
+	const normalized = (toolName ?? "")
+		.trim()
+		.toLowerCase()
+		.replace(/[\s_-]+/g, "");
+	return (
+		normalized === "askuserquestion" ||
+		normalized === "requestuserinput" ||
+		normalized === "requestuserinputasync" ||
+		normalized === "askquestion" ||
+		normalized === "exitplanmode"
+	);
+}
+
+interface BackwardScanEntryWithCursorSnapshot extends ProjectedHistoryRawLineEntry {
+	cursorBeforeEntry: {
+		beforeByteOffset: number;
+		branchTrackingEnabled: boolean;
+		expectedAncestorRecordId: string | null;
+		newerEnvelope: { kind: string; fingerprint: string } | null;
+	};
+}
+
+function finalizeProjectedHistoryPageEntries(
+	entriesChronological: readonly ProjectedHistoryRawLineEntry[],
+	agentId: string,
+	detailLevel: "full" | "skeleton",
+	sourceFile?: string,
+): RuntimeTaskChatMessage[] {
+	const clonedEntries: ProjectedHistoryRawLineEntry[] = entriesChronological.map((entry) => ({
+		...entry,
+		messages: entry.messages.map((m) => ({
+			...m,
+			meta: m.meta ? { ...m.meta } : undefined,
+		})),
+	}));
+	enrichProjectedHistoryPageEntries({
+		entries: clonedEntries,
+		agentId,
+		sourceFile,
+	});
+	const result: RuntimeTaskChatMessage[] = [];
+	for (const entry of clonedEntries) {
+		for (let subIndex = 0; subIndex < entry.messages.length; subIndex += 1) {
+			const msg = entry.messages[subIndex];
+			if (!msg) continue;
+			result.push(
+				detailLevel === "skeleton"
+					? applySkeletonDetailLevel(msg, entry.segmentThreadId, entry.byteOffset, subIndex)
+					: msg,
+			);
+		}
+	}
+	return result;
 }
 
 function estimateMessageJsonBytes(message: RuntimeTaskChatMessage): number {
@@ -642,100 +713,6 @@ async function* readCompleteTranscriptLinesBackwards(
 	if (endOffset <= firstRecordEndByteOffset && firstRecordEndByteOffset > 0) yield { text: "", startOffset: 0 };
 }
 
-async function assertNativeTranscriptIdentity(
-	handle: NativeTranscriptReadHandle,
-	summary: RuntimeTaskSessionSummary,
-	expectedNativeSessionId = summary.agentNativeConversationSessionIdentity?.nativeSessionId,
-): Promise<Record<string, unknown> | null> {
-	const originalIdentity = summary.agentNativeConversationSessionIdentity;
-	const identity =
-		originalIdentity && expectedNativeSessionId
-			? { ...originalIdentity, nativeSessionId: expectedNativeSessionId }
-			: originalIdentity;
-	if (!identity) throw new Error("缺少可信原生会话身份，无法读取历史。");
-	// 这两个来源已经逐次通过精确 chat/state/index 归属和原生导出路径核验；导出正文自身没有 session header。
-	if (identity.sourceAgentId === "cursor" || identity.sourceAgentId === "kimi") return null;
-	if (identity.sourceAgentId === "antigravity") {
-		const recordedPath = handle.nativePath ?? identity.transcriptPath;
-		if (!recordedPath) throw new Error("缺少可信原生会话转录路径。");
-		const resolvedPath = await realpath(recordedPath).catch(() => null);
-		if (!resolvedPath || !isCanonicalAntigravityNativeTranscriptPath(resolvedPath, identity.nativeSessionId))
-			throw new Error("原生会话身份与记录归属不匹配。");
-		let headerBuffer = Buffer.alloc(0);
-		let headerPosition = 0;
-		let observedAnyBytes = false;
-		while (headerPosition < MAXIMUM_TRANSCRIPT_PAGE_READ_BYTES) {
-			const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
-			const { bytesRead } = await handle.read(chunk, 0, chunk.length, headerPosition);
-			if (bytesRead === 0) break;
-			observedAnyBytes = true;
-			headerPosition += bytesRead;
-			headerBuffer = Buffer.concat([headerBuffer, chunk.subarray(0, bytesRead)]);
-			let lineStart = 0;
-			for (let index = 0; index < headerBuffer.length; index++) {
-				if (headerBuffer[index] !== 10) continue;
-				const lineText = headerBuffer.subarray(lineStart, index).toString("utf8").trim();
-				lineStart = index + 1;
-				if (!lineText) continue;
-				const record = parseTranscriptJsonRecord(lineText);
-				if (!record || !isValidAntigravityTranscriptRecordShape(record))
-					throw new Error("无法核实这份 Antigravity 记录的原生会话身份格式。");
-				return null;
-			}
-			headerBuffer = headerBuffer.subarray(lineStart);
-			if (headerBuffer.length > MAXIMUM_TRANSCRIPT_RECORD_BYTES) break;
-		}
-		if (!observedAnyBytes) return null;
-		const trailingLine = headerBuffer.toString("utf8").trim();
-		if (trailingLine) {
-			const record = parseTranscriptJsonRecord(trailingLine);
-			if (record && isValidAntigravityTranscriptRecordShape(record)) return null;
-		}
-		throw new Error("无法核实这份 Antigravity 记录的原生会话身份。");
-	}
-	if (identity.sourceAgentId === "codex") {
-		const metadata = await readCodexTranscriptSessionMetadata(handle).catch(() => {
-			throw new Error("无法核实这份记录的完整原生会话身份。");
-		});
-		if (!transcriptMetadataMatchesNativeConversationIdentity(identity, metadata.record))
-			throw new Error("原生会话身份与记录不匹配。");
-		return readTranscriptRecord(metadata.record.payload);
-	}
-	let prefix = Buffer.alloc(0);
-	let position = 0;
-	while (position < MAXIMUM_TRANSCRIPT_PAGE_READ_BYTES) {
-		const chunk = Buffer.alloc(TRANSCRIPT_READ_CHUNK_BYTES);
-		const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-		if (bytesRead === 0) break;
-		position += bytesRead;
-		prefix = Buffer.concat([prefix, chunk.subarray(0, bytesRead)]);
-		let start = 0;
-		for (let index = 0; index < prefix.length; index++) {
-			if (prefix[index] !== 10) continue;
-			const record = parseTranscriptJsonRecord(prefix.subarray(start, index).toString("utf8"));
-			start = index + 1;
-			if (!record) continue;
-			if (!transcriptMetadataMatchesNativeConversationIdentity(identity, record))
-				throw new Error("原生会话身份与记录不匹配。");
-			const payload = readTranscriptRecord(record.payload);
-			if (identity.sourceAgentId === "codex" && record.type === "session_meta") {
-				const source = readTranscriptRecord(payload?.source);
-				if (source?.internal || ["memory_consolidation", "guardian_review"].includes(String(payload?.source)))
-					throw new Error("该记录属于后台作业，不能作为任务会话历史。");
-				return payload;
-			}
-			if (
-				(identity.sourceAgentId === "claude" && record.sessionId === identity.nativeSessionId) ||
-				(identity.sourceAgentId === "omp" && record.type === "session" && record.id === identity.nativeSessionId)
-			)
-				return null;
-		}
-		prefix = prefix.subarray(start);
-		if (prefix.length > MAXIMUM_TRANSCRIPT_RECORD_BYTES) break;
-	}
-	throw new Error("无法核实这份记录的原生会话身份。");
-}
-
 function decodeTaskConversationHistoryCursor(cursor: string | null | undefined): HistoryCursor | null {
 	if (!cursor) return null;
 	try {
@@ -809,76 +786,6 @@ export interface LoadTaskConversationHistoryPageInput {
 	onNativeHistoryResolution?: (resolution: LegacyNativeHistoryResolution) => void;
 	// 交接材料保存已核实的原生分段，不按目录猜选或漏掉 history_base 祖先。
 	onVerifiedTranscriptSegment?: (transcriptPath: string) => void;
-}
-
-async function resolveTaskConversationHistorySummaryForCodexStorageBinding(summary: RuntimeTaskSessionSummary) {
-	const nativeConversationIdentity = summary.agentNativeConversationSessionIdentity;
-	if (
-		nativeConversationIdentity?.sourceAgentId !== "codex" ||
-		summary.agentId !== "codex" ||
-		(resolveSessionFacets(summary).liveness === "live" && nativeConversationIdentity.transcriptPath)
-	)
-		return summary;
-	const recordedCodexConversationStorageHomeDirectoryPath =
-		inferCodexHomeDirectoryPathFromTranscriptPath(nativeConversationIdentity.transcriptPath) ??
-		summary.codexConversationStorageHomeDirectoryPath;
-	if (!recordedCodexConversationStorageHomeDirectoryPath) return summary;
-	const authoritativeCodexConversationStorageHomeDirectoryPath = await resolveMigratedCodexConversationHome(
-		recordedCodexConversationStorageHomeDirectoryPath,
-		nativeConversationIdentity.nativeSessionId,
-	);
-	if (
-		resolve(authoritativeCodexConversationStorageHomeDirectoryPath) ===
-			resolve(recordedCodexConversationStorageHomeDirectoryPath) &&
-		nativeConversationIdentity.transcriptPath
-	)
-		return summary;
-	// 正式迁移或回退后，旧 summary 的路径可以已归档或过期；只读原生当前指针，不启动 agent 或猜选分片。
-	let authoritativeTranscriptPath = readCodexThreadRolloutPath(
-		join(authoritativeCodexConversationStorageHomeDirectoryPath, "state_5.sqlite"),
-		nativeConversationIdentity.nativeSessionId,
-	);
-	if (!authoritativeTranscriptPath) {
-		const candidates = (
-			await listKnownCodexTranscriptSegmentPaths(
-				join(authoritativeCodexConversationStorageHomeDirectoryPath, "sessions"),
-				nativeConversationIdentity.nativeSessionId,
-				{ includeCompressedTranscripts: true },
-			)
-		).filter((path) => !basename(path).includes(`${nativeConversationIdentity.nativeSessionId}_`));
-		if (candidates.length !== 1)
-			throw new Error("原生当前指针暂不可用，且精确身份的历史入口不唯一；等待索引或绑定记录恢复。");
-		authoritativeTranscriptPath = candidates[0];
-	}
-	if (!authoritativeTranscriptPath) throw new Error("缺少可信原生历史入口。");
-	const resolvedSource = await openCodexTranscriptReadSource(
-		authoritativeTranscriptPath,
-		undefined,
-		"history_pagination",
-	);
-	try {
-		authoritativeTranscriptPath = resolvedSource.nativePath;
-	} finally {
-		await resolvedSource.close();
-	}
-	const transcriptPathRelativeToAuthoritativeHome = relative(
-		await realpath(authoritativeCodexConversationStorageHomeDirectoryPath),
-		await realpath(authoritativeTranscriptPath),
-	);
-	if (
-		isAbsolute(transcriptPathRelativeToAuthoritativeHome) ||
-		transcriptPathRelativeToAuthoritativeHome === ".." ||
-		transcriptPathRelativeToAuthoritativeHome.startsWith(`..${sep}`)
-	)
-		throw new Error("原生历史指针超出已绑定存储目录，未读取其他来源。");
-	return {
-		...summary,
-		codexConversationStorageHomeDirectoryPath: authoritativeCodexConversationStorageHomeDirectoryPath,
-		agentNativeConversationSessionIdentity: {
-			...nativeConversationIdentity,
-			transcriptPath: authoritativeTranscriptPath,
-		},
-	};
 }
 
 export async function loadTaskConversationHistoryPage(
@@ -1308,7 +1215,11 @@ async function loadTaskConversationHistoryPageFromSummary(
 								identity.sourceAgentId === "codex"
 									? (await readCodexTranscriptSessionMetadata(handle)).endByteOffset
 									: 0;
-							const appendedRecords: Array<{ startOffset: number; record: Record<string, unknown> }> = [];
+							const appendedRecords: Array<{
+								startOffset: number;
+								rawLine: string;
+								record: Record<string, unknown>;
+							}> = [];
 							let deltaNotice: string | null = null;
 							for await (const line of readCompleteTranscriptLinesForward(
 								handle,
@@ -1331,7 +1242,7 @@ async function loadTaskConversationHistoryPageFromSummary(
 									incrementalIdentityMismatch = true;
 									break;
 								}
-								appendedRecords.push({ startOffset: line.startOffset, record });
+								appendedRecords.push({ startOffset: line.startOffset, rawLine: line.text, record });
 							}
 							if (incrementalIdentityMismatch) {
 								return buildUnavailableTaskConversationHistoryPage(
@@ -1387,10 +1298,8 @@ async function loadTaskConversationHistoryPageFromSummary(
 							if (branchResetRequired) {
 								deltaModeForPageRead = "reset_required";
 							} else {
-								const deltaMessages: RuntimeTaskChatMessage[] = [];
+								const deltaEntries: ProjectedHistoryRawLineEntry[] = [];
 								let prevEnvelope = requestedHeadCursor.tailEnvelope;
-								let accumulatedDeltaBytes = 0;
-								let deltaOversized = false;
 								for (let index = 0; index < appendedRecords.length; index += 1) {
 									if (!selectedFlags[index]) continue;
 									const entry = appendedRecords[index];
@@ -1418,21 +1327,25 @@ async function loadTaskConversationHistoryPageFromSummary(
 										}
 										prevEnvelope = { kind, fingerprint };
 									}
-									const shaped =
-										detailLevel === "skeleton"
-											? projected.map((msg, subIndex) =>
-													applySkeletonDetailLevel(msg, null, entry.startOffset, subIndex),
-												)
-											: projected;
-									for (const msg of shaped) {
-										accumulatedDeltaBytes += estimateMessageJsonBytes(msg);
-										deltaMessages.push(msg);
-									}
-									if (accumulatedDeltaBytes > MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES) {
-										deltaOversized = true;
-										break;
-									}
+									deltaEntries.push({
+										rawLine: entry.rawLine,
+										record: entry.record,
+										segmentThreadId: null,
+										byteOffset: entry.startOffset,
+										messages: projected,
+									});
 								}
+								const deltaMessages = finalizeProjectedHistoryPageEntries(
+									deltaEntries,
+									identity.sourceAgentId,
+									detailLevel,
+									rootNativePath,
+								);
+								let accumulatedDeltaBytes = 0;
+								for (const msg of deltaMessages) {
+									accumulatedDeltaBytes += estimateMessageJsonBytes(msg);
+								}
+								const deltaOversized = accumulatedDeltaBytes > MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES;
 								if (deltaOversized) {
 									deltaModeForPageRead = "reset_required";
 								} else {
@@ -1618,10 +1531,15 @@ async function loadTaskConversationHistoryPageFromSummary(
 		if (!usesStableSnapshot && cursor.segmentRevision !== null && cursor.segmentRevision !== segmentRevision)
 			return buildUnavailableTaskConversationHistoryPage("更早的会话记录已变化，请刷新后重试。");
 		cursor.segmentRevision = segmentRevision;
-		const newestMessagesFirst: RuntimeTaskChatMessage[] = [];
+		const newestEntriesFirst: BackwardScanEntryWithCursorSnapshot[] = [];
+		let collectedRawMessageCount = 0;
 		let notice: string | null = null;
 		let primaryMessageCount = 0;
 		let accumulatedResponseBytes = 0;
+		let backwardSeenToolInTurn = false;
+		let backwardSeenTurnFinalAssistant = false;
+		let backwardImmediatelyFollowedByDecisionTool = false;
+		const backwardFollowingToolNames: string[] = [];
 		let newestTailRecordId: string | null = null;
 		let newestBranchTrackingEnabled = false;
 		let newestTailEnvelope: { kind: string; fingerprint: string } | null = null;
@@ -1700,21 +1618,28 @@ async function loadTaskConversationHistoryPageFromSummary(
 				}
 				cursor.newerEnvelope = envelope;
 			}
-			const shaped =
+			const preliminaryShaped =
 				detailLevel === "skeleton"
-					? projected.map((msg, subIndex) =>
-							applySkeletonDetailLevel(msg, selectedSegmentThreadId, line.startOffset, subIndex),
-						)
+					? projected.map((msg, subIndex) => {
+							if (
+								msg.role === "tool" &&
+								msg.meta?.toolRole !== "result" &&
+								isFirstClassDecisionOrPlanToolName(msg.meta?.toolName)
+							) {
+								return msg;
+							}
+							return applySkeletonDetailLevel(msg, selectedSegmentThreadId, line.startOffset, subIndex);
+						})
 					: projected;
 			if (usePrimaryMessagePagination) {
 				let lineEstimatedBytes = 0;
-				for (const msg of shaped) {
+				for (const msg of preliminaryShaped) {
 					lineEstimatedBytes += estimateMessageJsonBytes(msg);
 				}
-				// 刻意保留的前向推进不变量：每页至少吐出 1 条记录（newestMessagesFirst.length > 0 才截断），
+				// 刻意保留的前向推进不变量：每页至少吐出 1 条记录（newestEntriesFirst.length > 0 才截断），
 				// 避免单条 >4 MiB 主消息导致分页游标无法推进；单记录大小仍由 MAXIMUM_TRANSCRIPT_RECORD_BYTES (8 MiB) 封顶。
 				if (
-					newestMessagesFirst.length > 0 &&
+					newestEntriesFirst.length > 0 &&
 					accumulatedResponseBytes + lineEstimatedBytes > MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES
 				) {
 					cursor.beforeByteOffset = prevBeforeByteOffset;
@@ -1724,38 +1649,87 @@ async function loadTaskConversationHistoryPageFromSummary(
 					break;
 				}
 				accumulatedResponseBytes += lineEstimatedBytes;
-				for (const msg of shaped) {
-					if (isPrimaryTimelineMessage(msg)) {
+				// 倒扫方向为新→旧，按当前回合内已见的后续工具/回复实时估算每条消息是否计入主消息配额，
+				// 避免短过渡句占用 20 条主消息配额，同时将结构化问答/计划调用提前计入配额。
+				for (let msgIdx = preliminaryShaped.length - 1; msgIdx >= 0; msgIdx -= 1) {
+					const msg = preliminaryShaped[msgIdx];
+					if (!msg) continue;
+					if (msg.role === "user") {
+						primaryMessageCount += 1;
+						backwardSeenToolInTurn = false;
+						backwardSeenTurnFinalAssistant = false;
+						backwardImmediatelyFollowedByDecisionTool = false;
+						backwardFollowingToolNames.length = 0;
+					} else if (msg.role === "tool") {
+						if (msg.meta?.toolRole !== "result" && isFirstClassDecisionOrPlanToolName(msg.meta?.toolName)) {
+							primaryMessageCount += 1;
+							backwardImmediatelyFollowedByDecisionTool = true;
+						} else {
+							backwardImmediatelyFollowedByDecisionTool = false;
+						}
+						backwardSeenToolInTurn = true;
+						if (msg.meta?.toolName && backwardFollowingToolNames.length < 16) {
+							backwardFollowingToolNames.push(msg.meta.toolName);
+						}
+					} else if (msg.role === "assistant") {
+						const isCommentary = (msg.meta?.nativeMessagePhase ?? "").toLowerCase() === "commentary";
+						if (!isCommentary) {
+							if (!backwardSeenToolInTurn) {
+								primaryMessageCount += 1;
+								backwardSeenTurnFinalAssistant = true;
+							} else if (backwardSeenTurnFinalAssistant) {
+								const { tier } = classifyAssistantTier(
+									{
+										kind: "assistant_message",
+										text: msg.content,
+										timestampIso: null,
+										sourceSpan: {
+											startLine: 1,
+											endLine: 1,
+											startByteOffset: 0,
+											endByteOffset: 0,
+											sourceLocator: "pagination_precheck",
+										},
+										rawLineNumbers: [1],
+										nativePhase: msg.meta?.nativeMessagePhase ?? null,
+										accompaniedToolNames: [...backwardFollowingToolNames],
+										precedesDecisionTool: backwardImmediatelyFollowedByDecisionTool,
+									},
+									false,
+									true,
+								);
+								if (tier !== "mid_turn_narration") {
+									primaryMessageCount += 1;
+								}
+							} else {
+								primaryMessageCount += 1;
+							}
+						}
+						backwardImmediatelyFollowedByDecisionTool = false;
+					} else if (isPrimaryTimelineMessage(msg)) {
 						primaryMessageCount += 1;
 					}
 				}
 			}
-			newestMessagesFirst.push(...shaped.reverse());
+			newestEntriesFirst.push({
+				rawLine: line.text,
+				record,
+				segmentThreadId: selectedSegmentThreadId,
+				byteOffset: line.startOffset,
+				messages: projected,
+				cursorBeforeEntry: {
+					beforeByteOffset: prevBeforeByteOffset,
+					branchTrackingEnabled: prevBranchTrackingEnabled,
+					expectedAncestorRecordId: prevExpectedAncestorRecordId,
+					newerEnvelope: prevNewerEnvelope,
+				},
+			});
+			collectedRawMessageCount += projected.length;
 			if (usePrimaryMessagePagination) {
 				if (primaryMessageCount >= primaryMessageLimit) break;
-			} else if (newestMessagesFirst.length >= HISTORY_MESSAGES_PER_PAGE) {
+			} else if (collectedRawMessageCount >= HISTORY_MESSAGES_PER_PAGE) {
 				break;
 			}
-		}
-		if (cursor.beforeByteOffset === 0 && cursor.branchTrackingEnabled && cursor.expectedAncestorRecordId !== null)
-			notice = "会话分支的部分祖先记录不可用，已展示可确认的内容。";
-		if (
-			cursor.beforeByteOffset === 0 &&
-			identity.sourceAgentId === "codex" &&
-			segmentMetadata?.history_mode === "paginated" &&
-			segmentMetadata.history_base != null
-		) {
-			const base = codexHistoryBaseSchema.safeParse(segmentMetadata.history_base);
-			const parentSegment =
-				base.success &&
-				(!stableSnapshotFiles || stableSnapshotFiles.some((entry) => entry.segmentThreadId === base.data.thread_id))
-					? await findParentSegment(base.data.thread_id, selectedSegmentNativeSessionId, segmentMetadata)
-					: null;
-			if (base.success && parentSegment && !visitedSegmentPaths.has(parentSegment.path)) {
-				cursor.segmentThreadId = base.data.thread_id;
-				cursor.segmentRevision = null;
-				cursor.beforeByteOffset = base.data.end_byte_offset;
-			} else notice = "更早的会话分段不可用，当前展示的历史尚不完整。";
 		}
 		const latestMetadata = await handle.stat();
 		const latestRootMetadata =
@@ -1807,9 +1781,103 @@ async function loadTaskConversationHistoryPageFromSummary(
 						tailEnvelope: newestTailEnvelope,
 					})
 				: undefined;
+		const entriesChronological = newestEntriesFirst.reverse();
+		const sourceFileForPage = verifiedSnapshotPaths.get(selectedSegmentThreadId) ?? identity.transcriptPath;
+		let shapedMessages = finalizeProjectedHistoryPageEntries(
+			entriesChronological,
+			identity.sourceAgentId,
+			detailLevel,
+			sourceFileForPage,
+		);
+		// 增强后 O(N) 单次计算截断点并复核 4 MiB 响应体积上限与主消息配额（保留至少 1 条记录满足前向推进不变量），
+		// 避免逐条回退引发 O(N²) 重复全页解析。
+		if (usePrimaryMessagePagination && entriesChronological.length > 1) {
+			const entryMessageRanges: Array<{ start: number; end: number }> = [];
+			let msgCursor = 0;
+			for (const entry of entriesChronological) {
+				const count = entry.messages.length;
+				entryMessageRanges.push({ start: msgCursor, end: msgCursor + count });
+				msgCursor += count;
+			}
+			const totalBytes = Buffer.byteLength(JSON.stringify(shapedMessages), "utf8");
+			let totalPrimary = 0;
+			for (const msg of shapedMessages) {
+				if (isPrimaryTimelineMessage(msg, { keepSubstantiveMidTurnInLevel0: true })) {
+					totalPrimary += 1;
+				}
+			}
+			if (totalBytes > MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES || totalPrimary > primaryMessageLimit) {
+				let suffixBytes = 2; // "[]"
+				let suffixPrimary = 0;
+				let keepFromIndex = entriesChronological.length - 1;
+				for (let idx = entriesChronological.length - 1; idx >= 0; idx -= 1) {
+					const range = entryMessageRanges[idx];
+					if (!range) continue;
+					let entryBytes = 0;
+					let entryPrimary = 0;
+					for (let mIdx = range.start; mIdx < range.end; mIdx += 1) {
+						const m = shapedMessages[mIdx];
+						if (!m) continue;
+						entryBytes += Buffer.byteLength(JSON.stringify(m), "utf8") + 1;
+						if (isPrimaryTimelineMessage(m, { keepSubstantiveMidTurnInLevel0: true })) {
+							entryPrimary += 1;
+						}
+					}
+					const isLastRemaining = idx === entriesChronological.length - 1;
+					if (
+						!isLastRemaining &&
+						(suffixBytes + entryBytes > MAXIMUM_SKELETON_PAGE_RESPONSE_BYTES ||
+							suffixPrimary + entryPrimary > primaryMessageLimit)
+					) {
+						break;
+					}
+					suffixBytes += entryBytes;
+					suffixPrimary += entryPrimary;
+					keepFromIndex = idx;
+				}
+				if (keepFromIndex > 0) {
+					const lastDropped = entriesChronological[keepFromIndex - 1];
+					if (lastDropped) {
+						cursor.beforeByteOffset = lastDropped.cursorBeforeEntry.beforeByteOffset;
+						cursor.branchTrackingEnabled = lastDropped.cursorBeforeEntry.branchTrackingEnabled;
+						cursor.expectedAncestorRecordId = lastDropped.cursorBeforeEntry.expectedAncestorRecordId;
+						cursor.newerEnvelope = lastDropped.cursorBeforeEntry.newerEnvelope;
+						cursor.segmentThreadId = selectedSegmentThreadId;
+						cursor.segmentRevision = segmentRevision;
+					}
+					shapedMessages = finalizeProjectedHistoryPageEntries(
+						entriesChronological.slice(keepFromIndex),
+						identity.sourceAgentId,
+						detailLevel,
+						sourceFileForPage,
+					);
+				}
+			}
+		}
+		// 仅在剪枝稳定且真正触及分段头（beforeByteOffset === 0）后才计算祖先/父分段缺失提示，避免残留失实告警。
+		if (cursor.beforeByteOffset === 0 && cursor.branchTrackingEnabled && cursor.expectedAncestorRecordId !== null)
+			notice = "会话分支的部分祖先记录不可用，已展示可确认的内容。";
+		if (
+			cursor.beforeByteOffset === 0 &&
+			identity.sourceAgentId === "codex" &&
+			segmentMetadata?.history_mode === "paginated" &&
+			segmentMetadata.history_base != null
+		) {
+			const base = codexHistoryBaseSchema.safeParse(segmentMetadata.history_base);
+			const parentSegment =
+				base.success &&
+				(!stableSnapshotFiles || stableSnapshotFiles.some((entry) => entry.segmentThreadId === base.data.thread_id))
+					? await findParentSegment(base.data.thread_id, selectedSegmentNativeSessionId, segmentMetadata)
+					: null;
+			if (base.success && parentSegment && !visitedSegmentPaths.has(parentSegment.path)) {
+				cursor.segmentThreadId = base.data.thread_id;
+				cursor.segmentRevision = null;
+				cursor.beforeByteOffset = base.data.end_byte_offset;
+			} else notice = "更早的会话分段不可用，当前展示的历史尚不完整。";
+		}
 		return {
 			availability: notice ? "partially_available" : "available",
-			messages: newestMessagesFirst.reverse(),
+			messages: shapedMessages,
 			nextCursor: cursor.beforeByteOffset > 0 ? encodeTaskConversationHistoryCursor(cursor) : null,
 			notice,
 			...(snapshotHeadCursor ? { snapshotHeadCursor } : {}),

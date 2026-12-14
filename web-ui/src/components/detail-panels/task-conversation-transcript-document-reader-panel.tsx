@@ -16,7 +16,10 @@ import {
 	updateTaskConversationHistoryClientCacheUiState,
 } from "@/runtime/task-conversation-history-client-cache";
 import type { RuntimeTaskConversationHistoryBodyLocator } from "@/runtime/types";
-import { useTaskConversationTranscriptDocumentVisibilityPreference } from "@/runtime/use-user-interface-preferences-shared-across-browser-origins";
+import {
+	useTaskConversationTranscriptDocumentVisibilityPreference,
+	useTaskConversationTranscriptKeepSubstantiveAnalysisInLevel0Preference,
+} from "@/runtime/use-user-interface-preferences-shared-across-browser-origins";
 
 function formatShortTimestamp(epochMs: number | null): string {
 	if (!epochMs) return "";
@@ -74,6 +77,8 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 	});
 
 	const [visibility, setVisibility] = useTaskConversationTranscriptDocumentVisibilityPreference();
+	const [keepSubstantiveMidTurnInLevel0, setKeepSubstantiveMidTurnInLevel0] =
+		useTaskConversationTranscriptKeepSubstantiveAnalysisInLevel0Preference();
 	const [searchQuery, setSearchQuery] = useState("");
 	const [expandedGroupKeys, setExpandedGroupKeys] = useState<ReadonlySet<string>>(
 		() => new Set(initialCacheEntry?.expandedGroupKeys ?? []),
@@ -158,8 +163,14 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 
 	const messages = history.page?.messages ?? [];
 	const timelineSummary = useMemo(
-		() => buildAgentConversationTimelineNodes({ messages, visibility, searchQuery }),
-		[messages, searchQuery, visibility],
+		() =>
+			buildAgentConversationTimelineNodes({
+				messages,
+				visibility,
+				searchQuery,
+				keepSubstantiveMidTurnInLevel0,
+			}),
+		[keepSubstantiveMidTurnInLevel0, messages, searchQuery, visibility],
 	);
 
 	useLayoutEffect(() => {
@@ -285,6 +296,20 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 					<option value="conversation_and_tools">对话与工具</option>
 					<option value="all_records">全部记录</option>
 				</NativeSelect>
+				<Button
+					size={isMobile ? "md" : "sm"}
+					variant="ghost"
+					aria-pressed={!keepSubstantiveMidTurnInLevel0}
+					title={
+						keepSubstantiveMidTurnInLevel0
+							? "当前：实质性分析段落在顶层展示；点击可收进过程组 Level 1"
+							: "当前：实质性分析段落收进过程组 Level 1；点击恢复顶层展示"
+					}
+					onClick={() => setKeepSubstantiveMidTurnInLevel0((current) => !current)}
+					className={cn("shrink-0 text-xs", isMobile && "min-h-11")}
+				>
+					{keepSubstantiveMidTurnInLevel0 ? "实质性分析：顶层" : "实质性分析：过程组"}
+				</Button>
 				<div className="relative flex min-w-32 flex-1 items-center">
 					<Search size={14} aria-hidden className="pointer-events-none absolute left-2 text-text-secondary" />
 					<input
@@ -427,6 +452,7 @@ export function TaskConversationTranscriptDocumentReaderPanel({
 							messages={messages}
 							visibility={visibility}
 							searchQuery={searchQuery}
+							keepSubstantiveMidTurnInLevel0={keepSubstantiveMidTurnInLevel0}
 							precomputedTimeline={timelineSummary}
 							expandedGroupKeys={expandedGroupKeys}
 							onExpandedGroupKeysChange={handleExpandedGroupKeysChange}
