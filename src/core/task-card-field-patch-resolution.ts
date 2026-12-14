@@ -7,8 +7,63 @@ import type {
 	RuntimeTaskCardFieldUpdate,
 	RuntimeTaskCardFieldValuePatch,
 } from "./api-contract";
-import { runtimeTaskAgentSessionInitializationSchema } from "./api-contract";
+import {
+	runtimeTaskAgentSessionInitializationReuseModeSchema,
+	runtimeTaskAgentSessionInitializationSchema,
+} from "./api-contract";
 import type { RuntimeUpdateTaskInput } from "./task-board-mutations";
+
+const AGENT_SESSION_INITIALIZATION_MODE_CLI_ALIASES = new Map<string, RuntimeTaskAgentSessionInitializationReuseMode>([
+	["resume", "resume_existing_session"],
+	["resume_existing_session", "resume_existing_session"],
+	["fork", "fork_existing_session"],
+	["fork_existing_session", "fork_existing_session"],
+]);
+
+export function parseAgentSessionInitializationIdCliOption(
+	value: string | undefined,
+	options: { allowInherit: boolean },
+): string | null | undefined {
+	if (value === undefined) {
+		return undefined;
+	}
+	const trimmed = value.trim();
+	if (trimmed.length === 0) {
+		const inheritHint = options.allowInherit ? ', or pass "inherit" to clear' : "";
+		throw new Error(
+			`--agent-session-initialization-id cannot be empty. Pass a valid session UUID together with --agent-session-initialization-mode${inheritHint}. Nothing was created or updated.`,
+		);
+	}
+	if (options.allowInherit && trimmed === "inherit") {
+		return null;
+	}
+	return trimmed;
+}
+
+export function parseAgentSessionInitializationModeCliOption(
+	value: string | undefined,
+): RuntimeTaskAgentSessionInitializationReuseMode | undefined {
+	if (value === undefined) {
+		return undefined;
+	}
+	const trimmed = value.trim();
+	const aliased = AGENT_SESSION_INITIALIZATION_MODE_CLI_ALIASES.get(trimmed.toLowerCase());
+	if (aliased) {
+		return aliased;
+	}
+	const parsed = runtimeTaskAgentSessionInitializationReuseModeSchema.safeParse(trimmed);
+	if (parsed.success) {
+		return parsed.data;
+	}
+	throw new Error(
+		`Invalid --agent-session-initialization-mode "${value}". Expected one of: resume_existing_session (resume), fork_existing_session (fork).`,
+	);
+}
+
+export function formatMissingAgentSessionInitializationModeError(sourceAgentId?: RuntimeAgentId | null): string {
+	const cursorNote = sourceAgentId === "cursor" ? " Cursor only supports resume_existing_session (resume)." : "";
+	return `Using --agent-session-initialization-id requires explicitly passing --agent-session-initialization-mode (resume_existing_session|fork_existing_session, or CLI aliases resume|fork): use resume_existing_session to bring an external session into Kanban, or fork_existing_session to branch context into a new independent session.${cursorNote} Nothing was created or updated.`;
+}
 
 export function buildTaskAgentSessionInitialization(input: {
 	agentId: RuntimeAgentId | null | undefined;
@@ -40,7 +95,8 @@ export function buildTaskAgentSessionInitialization(input: {
 			"Changing the session reuse mode while switching agents also requires --agent-session-initialization-id.",
 		);
 	}
-	const sourceSessionId = input.sourceSessionId ?? input.existing?.sourceSessionId;
+	const explicitSourceSessionId = typeof input.sourceSessionId === "string" ? input.sourceSessionId.trim() : undefined;
+	const sourceSessionId = explicitSourceSessionId ?? input.existing?.sourceSessionId;
 	const sourceAgentId = input.agentId ?? input.existingTaskAgentId ?? input.existing?.sourceAgentId;
 	if (
 		!sourceSessionId ||
@@ -53,12 +109,25 @@ export function buildTaskAgentSessionInitialization(input: {
 			"Agent session initialization requires --agent-id claude, codex, cursor, or antigravity and a session UUID.",
 		);
 	}
+	if (explicitSourceSessionId !== undefined && input.sourceSessionReuseMode === undefined) {
+		throw new Error(formatMissingAgentSessionInitializationModeError(sourceAgentId));
+	}
+	const resolvedReuseMode = input.sourceSessionReuseMode ?? input.existing?.sourceSessionReuseMode;
+	if (!resolvedReuseMode) {
+		throw new Error(formatMissingAgentSessionInitializationModeError(sourceAgentId));
+	}
+	const retainedExistingSession =
+		input.existing !== undefined &&
+		input.existing.sourceSessionId === sourceSessionId &&
+		input.existing.sourceAgentId === sourceAgentId
+			? input.existing
+			: undefined;
 	return runtimeTaskAgentSessionInitializationSchema.parse({
 		sourceAgentId,
 		sourceSessionId,
-		sourceSessionReuseMode:
-			input.sourceSessionReuseMode ?? input.existing?.sourceSessionReuseMode ?? "resume_existing_session",
-		sourceSessionWorkingDirectoryPath: input.existing?.sourceSessionWorkingDirectoryPath,
+		sourceSessionReuseMode: resolvedReuseMode,
+		sourceSessionWorkingDirectoryPath: retainedExistingSession?.sourceSessionWorkingDirectoryPath,
+		codexConversationStorageHomeDirectoryPath: retainedExistingSession?.codexConversationStorageHomeDirectoryPath,
 	});
 }
 

@@ -1,8 +1,10 @@
 import * as Popover from "@radix-ui/react-popover";
-import { GitFork, History, LoaderCircle, RefreshCw, Search } from "lucide-react";
+import { AlertTriangle, Check, GitFork, History, LoaderCircle, Play, RefreshCw, Search } from "lucide-react";
 import { type KeyboardEvent, type ReactElement, useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { cn } from "@/components/ui/cn";
+import { Dialog, DialogBody, DialogDescription, DialogFooter, DialogHeader } from "@/components/ui/dialog";
 import { NativeSelect } from "@/components/ui/native-select";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
 import type {
@@ -15,10 +17,75 @@ import type {
 
 const SESSION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
+type InitializableSessionAgentId = RuntimeTaskAgentSessionInitialization["sourceAgentId"];
+
+export type TaskAgentSessionInitializationIncompleteReason = "pending_reuse_mode" | "invalid_session_id" | null;
+
+interface PendingSessionInitializationCandidate {
+	sourceAgentId: InitializableSessionAgentId;
+	sourceSessionId: string;
+	sourceSessionWorkingDirectoryPath?: string;
+	codexConversationStorageHomeDirectoryPath?: string;
+	sessionTitle?: string;
+}
+
+type ReuseModeDialogOrigin = "new_session_selection" | "manual_reopen";
+type ReuseModeDialogCloseFocusIntent = "cleared_input" | "confirmed_resume" | "confirmed_fork" | "dismissed";
+
+interface ReuseModeDialogState {
+	open: boolean;
+	origin: ReuseModeDialogOrigin;
+}
+
+const AGENT_DISPLAY_LABELS: Record<InitializableSessionAgentId, string> = {
+	claude: "Claude",
+	codex: "Codex",
+	cursor: "Cursor",
+	antigravity: "Antigravity",
+};
+
 function isSessionInitializableAgentId(
 	agentId: RuntimeAgentId | null | undefined,
-): agentId is RuntimeTaskAgentSessionInitialization["sourceAgentId"] {
+): agentId is InitializableSessionAgentId {
 	return agentId === "claude" || agentId === "codex" || agentId === "cursor" || agentId === "antigravity";
+}
+
+function getHarnessResumeDetail(agentId: InitializableSessionAgentId): string {
+	switch (agentId) {
+		case "cursor":
+			return "Cursor 在新的独立 worktree 启动时会复制本地 chat store 副本（保留同 UUID，源对话不动）；仅在同一工作区或复用旧版软链目录时会直接续写源对话。";
+		case "antigravity":
+			return "Google Antigravity 直接通过 --conversation 续接原对话并追加消息（保留原 ID，会继续写入源对话）。";
+		case "claude":
+			return "Claude 在跨 worktree 时硬链接原转录文件，并以 --resume 直接续接源会话（保留原 ID，会继续写入源会话）。";
+		case "codex":
+			return "Codex 通过原生 thread/resume 直接续接源会话（保留原 ID，会继续写入源会话并沿用新工作目录）。";
+	}
+}
+
+function getHarnessForkDetail(agentId: InitializableSessionAgentId): string {
+	switch (agentId) {
+		case "cursor":
+			return "Cursor 暂不支持原生 Fork（Kanban 尚未接入），请改选左侧 Resume。";
+		case "antigravity":
+			return "Google Antigravity 先经 ACP session/fork 创建独立新对话 ID，再以新会话启动，源对话保持不动（首轮通常不命中父会话 prompt cache，第二轮起恢复正常）。";
+		case "claude":
+			return "Claude 通过 --resume --fork-session 分叉出独立新 session 与新转录文件，源会话内容保持不动。";
+		case "codex":
+			return "Codex 通过原生 thread/fork 创建独立新线程 ID，源会话保持不动（持久化分叉首轮通常不命中父会话 prompt cache）。";
+	}
+}
+
+function getInlineReuseModeHelpText(
+	agentId: InitializableSessionAgentId,
+	mode: RuntimeTaskAgentSessionInitializationReuseMode | null,
+): string {
+	if (mode === null) {
+		return agentId === "cursor"
+			? "已填入 Session ID，但尚未确认复用方式；请先确认 Resume（Cursor 暂不支持 Fork），确认后才会生效。"
+			: "已填入 Session ID，但尚未确认复用方式；请先选择 Resume（纳入外部会话）或 Fork（复刻上下文开新会话），确认后才会生效。";
+	}
+	return mode === "fork_existing_session" ? getHarnessForkDetail(agentId) : getHarnessResumeDetail(agentId);
 }
 
 export function TaskAgentSessionInitializationControl({
@@ -28,6 +95,8 @@ export function TaskAgentSessionInitializationControl({
 	value,
 	onChange,
 	onAgentIdChange,
+	onHasPendingReuseModeSelectionChange,
+	onIncompleteSessionInitializationReasonChange,
 	initialSessionSearchScope = "current_repository",
 	initialSessionSearchQuery = "",
 }: {
@@ -37,6 +106,10 @@ export function TaskAgentSessionInitializationControl({
 	value: RuntimeTaskAgentSessionInitialization | undefined;
 	onChange: (value: RuntimeTaskAgentSessionInitialization | undefined) => void;
 	onAgentIdChange: (value: RuntimeAgentId | undefined) => void;
+	// 用户已填入有效 Session ID 但关闭弹窗尚未选定 Resume/Fork 时通知宿主表单。
+	onHasPendingReuseModeSelectionChange?: (hasPendingSelection: boolean) => void;
+	// 通知宿主表单当前是否存在未完结的会话初始化输入（待选复用方式或半截无效 UUID），用于阻止误提交或静默清除绑定。
+	onIncompleteSessionInitializationReasonChange?: (reason: TaskAgentSessionInitializationIncompleteReason) => void;
 	// 会话浏览器打开时的预设范围 / 关键词。「从既有对话迁入」用它预填 all_local_sessions + 原 prompt 摘要：
 	// 同 prompt 的孤儿对话多半在别的 worktree 里，限定在当前仓库就搜不到。
 	initialSessionSearchScope?: RuntimeAvailableAgentSessionSearchScope;
@@ -48,12 +121,25 @@ export function TaskAgentSessionInitializationControl({
 	const sessionIdInputId = useId();
 	const reuseBehaviorLabelId = useId();
 	const [sessionIdInputValue, setSessionIdInputValue] = useState(value?.sourceSessionId ?? "");
-	const [selectedReuseMode, setSelectedReuseMode] = useState<RuntimeTaskAgentSessionInitializationReuseMode>(
-		value?.sourceSessionReuseMode ?? "resume_existing_session",
+	const [pendingSessionCandidate, setPendingSessionCandidate] = useState<PendingSessionInitializationCandidate | null>(
+		null,
 	);
+	const [reuseModeDialogState, setReuseModeDialogState] = useState<ReuseModeDialogState>({
+		open: false,
+		origin: "new_session_selection",
+	});
 	const previousValueRef = useRef<RuntimeTaskAgentSessionInitialization | undefined>(value);
 	const previousEffectiveAgentIdRef = useRef<RuntimeAgentId | null | undefined>(effectiveAgentId);
-	const clearingViaInputRef = useRef(false);
+	const pendingSessionCandidateRef = useRef<PendingSessionInitializationCandidate | null>(pendingSessionCandidate);
+	pendingSessionCandidateRef.current = pendingSessionCandidate;
+	const isInternalValueClearRef = useRef(false);
+	const openingReuseModeDialogFromBrowserRef = useRef(false);
+	const closeFocusIntentRef = useRef<ReuseModeDialogCloseFocusIntent>("dismissed");
+	const onHasPendingReuseModeSelectionChangeRef = useRef(onHasPendingReuseModeSelectionChange);
+	onHasPendingReuseModeSelectionChangeRef.current = onHasPendingReuseModeSelectionChange;
+	const onIncompleteSessionInitializationReasonChangeRef = useRef(onIncompleteSessionInitializationReasonChange);
+	onIncompleteSessionInitializationReasonChangeRef.current = onIncompleteSessionInitializationReasonChange;
+	const sessionIdInputRef = useRef<HTMLInputElement | null>(null);
 	const resumeRadioRef = useRef<HTMLButtonElement | null>(null);
 	const forkRadioRef = useRef<HTMLButtonElement | null>(null);
 	const [showValidationError, setShowValidationError] = useState(false);
@@ -69,23 +155,24 @@ export function TaskAgentSessionInitializationControl({
 	const [isLoadingMoreSessions, setIsLoadingMoreSessions] = useState(false);
 
 	useEffect(() => {
-		setSessionIdInputValue(value?.sourceSessionId ?? "");
-	}, [value?.sourceSessionId]);
-
-	useEffect(() => {
 		const previousValue = previousValueRef.current;
 		previousValueRef.current = value;
-		if (value?.sourceSessionReuseMode) {
-			clearingViaInputRef.current = false;
-			setSelectedReuseMode(value.sourceSessionReuseMode);
+		if (value !== undefined) {
+			isInternalValueClearRef.current = false;
+			setSessionIdInputValue(value.sourceSessionId);
+			setPendingSessionCandidate(null);
+			setShowValidationError(false);
 			return;
 		}
-		if (previousValue !== undefined && value === undefined) {
-			if (clearingViaInputRef.current) {
-				clearingViaInputRef.current = false;
+		if (previousValue !== undefined) {
+			if (isInternalValueClearRef.current) {
+				isInternalValueClearRef.current = false;
 				return;
 			}
-			setSelectedReuseMode("resume_existing_session");
+			setSessionIdInputValue("");
+			setPendingSessionCandidate(null);
+			setReuseModeDialogState({ open: false, origin: "new_session_selection" });
+			setShowValidationError(false);
 		}
 	}, [value]);
 
@@ -93,26 +180,55 @@ export function TaskAgentSessionInitializationControl({
 		const previousAgentId = previousEffectiveAgentIdRef.current;
 		previousEffectiveAgentIdRef.current = effectiveAgentId;
 		if (previousAgentId !== effectiveAgentId) {
-			clearingViaInputRef.current = false;
-			setSelectedReuseMode(
-				value && value.sourceAgentId === effectiveAgentId
-					? value.sourceSessionReuseMode
-					: "resume_existing_session",
-			);
+			isInternalValueClearRef.current = false;
+			const currentPendingCandidate = pendingSessionCandidateRef.current;
+			if (currentPendingCandidate && currentPendingCandidate.sourceAgentId !== effectiveAgentId) {
+				setPendingSessionCandidate(null);
+				setSessionIdInputValue(value && value.sourceAgentId === effectiveAgentId ? value.sourceSessionId : "");
+				setReuseModeDialogState({ open: false, origin: "new_session_selection" });
+				setShowValidationError(false);
+			}
 		}
 		// 仅在有效 Agent 已知且与已有会话初始化不匹配时清理；旧远端未通告默认 Agent（effectiveAgentId 为空）时不误清已保存配置。
 		if (value && effectiveAgentId && value.sourceAgentId !== effectiveAgentId) {
 			onChange(undefined);
 			setSessionIdInputValue("");
+			setPendingSessionCandidate(null);
+			setReuseModeDialogState({ open: false, origin: "new_session_selection" });
 			setShowValidationError(false);
 		}
 	}, [effectiveAgentId, onChange, value]);
 
+	const trimmedSessionIdInput = sessionIdInputValue.trim();
+	const hasInvalidSessionId = trimmedSessionIdInput.length > 0 && !SESSION_UUID_PATTERN.test(trimmedSessionIdInput);
+	const hasPendingReuseModeSelection =
+		initializableAgentId !== null &&
+		!hasInvalidSessionId &&
+		pendingSessionCandidate !== null &&
+		pendingSessionCandidate.sourceAgentId === initializableAgentId;
+	const incompleteSessionInitializationReason: TaskAgentSessionInitializationIncompleteReason =
+		initializableAgentId === null
+			? null
+			: hasInvalidSessionId
+				? "invalid_session_id"
+				: hasPendingReuseModeSelection
+					? "pending_reuse_mode"
+					: null;
+
 	useEffect(() => {
-		if (!supportsFork && selectedReuseMode !== "resume_existing_session") {
-			setSelectedReuseMode("resume_existing_session");
-		}
-	}, [selectedReuseMode, supportsFork]);
+		onHasPendingReuseModeSelectionChangeRef.current?.(hasPendingReuseModeSelection);
+	}, [hasPendingReuseModeSelection]);
+
+	useEffect(() => {
+		onIncompleteSessionInitializationReasonChangeRef.current?.(incompleteSessionInitializationReason);
+	}, [incompleteSessionInitializationReason]);
+
+	useEffect(() => {
+		return () => {
+			onHasPendingReuseModeSelectionChangeRef.current?.(false);
+			onIncompleteSessionInitializationReasonChangeRef.current?.(null);
+		};
+	}, []);
 
 	const loadAvailableSessions = useCallback(
 		async ({
@@ -180,6 +296,8 @@ export function TaskAgentSessionInitializationControl({
 						onClick={() => {
 							onChange(undefined);
 							setSessionIdInputValue("");
+							setPendingSessionCandidate(null);
+							setReuseModeDialogState({ open: false, origin: "new_session_selection" });
 							setShowValidationError(false);
 						}}
 					>
@@ -190,23 +308,93 @@ export function TaskAgentSessionInitializationControl({
 		);
 	}
 
-	const effectiveReuseMode: RuntimeTaskAgentSessionInitializationReuseMode = supportsFork
-		? (value?.sourceSessionReuseMode ?? selectedReuseMode)
-		: "resume_existing_session";
+	const activePendingCandidate =
+		!hasInvalidSessionId && pendingSessionCandidate && pendingSessionCandidate.sourceAgentId === initializableAgentId
+			? pendingSessionCandidate
+			: null;
+	const hasConfirmedInitialization = Boolean(
+		!hasInvalidSessionId && value && value.sourceAgentId === initializableAgentId && !activePendingCandidate,
+	);
+	const confirmedReuseMode: RuntimeTaskAgentSessionInitializationReuseMode | null = hasConfirmedInitialization
+		? supportsFork
+			? (value?.sourceSessionReuseMode ?? "resume_existing_session")
+			: "resume_existing_session"
+		: null;
+	const activeSessionSummaryForDialog = activePendingCandidate
+		? {
+				sourceSessionId: activePendingCandidate.sourceSessionId,
+				sessionTitle: activePendingCandidate.sessionTitle,
+			}
+		: hasConfirmedInitialization && value
+			? {
+					sourceSessionId: value.sourceSessionId,
+					sessionTitle: undefined,
+				}
+			: null;
+	const shouldShowReuseBehaviorSection =
+		!hasInvalidSessionId && (activePendingCandidate !== null || hasConfirmedInitialization);
+	const reuseBehaviorVisualState: "confirmed" | "pending_selection" = activePendingCandidate
+		? "pending_selection"
+		: "confirmed";
 
-	const commitSessionId = (
-		sourceSessionId: string,
-		sourceSessionWorkingDirectoryPath?: string,
-		codexConversationStorageHomeDirectoryPath?: string,
-	): void => {
-		onAgentIdChange(initializableAgentId);
-		onChange({
-			sourceAgentId: initializableAgentId,
-			sourceSessionId,
-			sourceSessionReuseMode: effectiveReuseMode,
-			...(sourceSessionWorkingDirectoryPath ? { sourceSessionWorkingDirectoryPath } : {}),
-			...(codexConversationStorageHomeDirectoryPath ? { codexConversationStorageHomeDirectoryPath } : {}),
-		});
+	const clearSessionInitializationSelection = (): void => {
+		if (reuseModeDialogState.open) {
+			closeFocusIntentRef.current = "cleared_input";
+		}
+		if (value !== undefined) {
+			isInternalValueClearRef.current = true;
+			onChange(undefined);
+		}
+		setSessionIdInputValue("");
+		setPendingSessionCandidate(null);
+		setReuseModeDialogState({ open: false, origin: "new_session_selection" });
+		setShowValidationError(false);
+	};
+
+	const commitSessionReuseMode = (sourceSessionReuseMode: RuntimeTaskAgentSessionInitializationReuseMode): void => {
+		if (sourceSessionReuseMode === "fork_existing_session" && !supportsFork) {
+			return;
+		}
+		if (reuseModeDialogState.open) {
+			closeFocusIntentRef.current =
+				sourceSessionReuseMode === "fork_existing_session" ? "confirmed_fork" : "confirmed_resume";
+		}
+		if (activePendingCandidate) {
+			isInternalValueClearRef.current = false;
+			onAgentIdChange(initializableAgentId);
+			onChange({
+				sourceAgentId: initializableAgentId,
+				sourceSessionId: activePendingCandidate.sourceSessionId,
+				sourceSessionReuseMode,
+				...(activePendingCandidate.sourceSessionWorkingDirectoryPath
+					? { sourceSessionWorkingDirectoryPath: activePendingCandidate.sourceSessionWorkingDirectoryPath }
+					: {}),
+				...(activePendingCandidate.codexConversationStorageHomeDirectoryPath
+					? {
+							codexConversationStorageHomeDirectoryPath:
+								activePendingCandidate.codexConversationStorageHomeDirectoryPath,
+						}
+					: {}),
+			});
+			setPendingSessionCandidate(null);
+			setReuseModeDialogState({ open: false, origin: "new_session_selection" });
+			setShowValidationError(false);
+			return;
+		}
+		if (value && value.sourceAgentId === initializableAgentId) {
+			onChange({ ...value, sourceSessionReuseMode });
+			setReuseModeDialogState({ open: false, origin: "manual_reopen" });
+		}
+	};
+
+	const promptReuseModeForCandidate = (candidate: PendingSessionInitializationCandidate): void => {
+		closeFocusIntentRef.current = "dismissed";
+		if (value !== undefined) {
+			isInternalValueClearRef.current = true;
+			onChange(undefined);
+		}
+		setPendingSessionCandidate(candidate);
+		setReuseModeDialogState({ open: true, origin: "new_session_selection" });
 		setShowValidationError(false);
 	};
 
@@ -214,29 +402,71 @@ export function TaskAgentSessionInitializationControl({
 		setSessionIdInputValue(nextRawValue);
 		const sourceSessionId = nextRawValue.trim();
 		if (!sourceSessionId) {
-			if (value !== undefined) {
-				clearingViaInputRef.current = true;
-			}
-			onChange(undefined);
-			setShowValidationError(false);
+			clearSessionInitializationSelection();
 			return;
 		}
-		clearingViaInputRef.current = false;
 		if (!SESSION_UUID_PATTERN.test(sourceSessionId)) {
+			// 非空但无效的 UUID（例如编辑已有卡时误删 1 个字符）：不调用 onChange(undefined) 静默破坏原绑定，
+			// 同时收起高亮框并实时上报 invalid_session_id 阻止提交；红色输入框校验提示保持在失焦时展示。
+			setPendingSessionCandidate(null);
+			setReuseModeDialogState({ open: false, origin: "new_session_selection" });
 			return;
 		}
-		commitSessionId(sourceSessionId);
+		setShowValidationError(false);
+		if (
+			value &&
+			value.sourceAgentId === initializableAgentId &&
+			value.sourceSessionId.toLowerCase() === sourceSessionId.toLowerCase()
+		) {
+			return;
+		}
+		if (
+			activePendingCandidate &&
+			activePendingCandidate.sourceSessionId.toLowerCase() === sourceSessionId.toLowerCase()
+		) {
+			return;
+		}
+		promptReuseModeForCandidate({
+			sourceAgentId: initializableAgentId,
+			sourceSessionId,
+		});
 	};
 
-	const updateReuseMode = (sourceSessionReuseMode: RuntimeTaskAgentSessionInitializationReuseMode): void => {
-		if (sourceSessionReuseMode === "fork_existing_session" && !supportsFork) {
+	const handleSelectSessionFromBrowser = (session: RuntimeAvailableAgentSessionSummary): void => {
+		openingReuseModeDialogFromBrowserRef.current = true;
+		setIsSessionBrowserOpen(false);
+		setSessionIdInputValue(session.sourceSessionId);
+		setShowValidationError(false);
+		const isSameConfirmedAgentAndUuid =
+			value !== undefined &&
+			value.sourceAgentId === initializableAgentId &&
+			value.sourceSessionId.toLowerCase() === session.sourceSessionId.toLowerCase();
+		// 浏览器条目缺目录时（例如部分全量索引记录）保留已有同会话来源目录，不把已知路径擦空；
+		// 若提供了新的非空来源目录（例如 Cursor 另一工作树的较新副本），则覆盖为新路径。
+		const nextWorkingDirectoryPath =
+			session.sessionWorkingDirectoryPath ??
+			(isSameConfirmedAgentAndUuid ? value.sourceSessionWorkingDirectoryPath : undefined);
+		const nextCodexStorageHomeDirectoryPath =
+			session.codexConversationStorageHomeDirectoryPath ??
+			(isSameConfirmedAgentAndUuid ? value.codexConversationStorageHomeDirectoryPath : undefined);
+		const isExactSameConfirmedSession =
+			isSameConfirmedAgentAndUuid &&
+			(value.sourceSessionWorkingDirectoryPath ?? undefined) === nextWorkingDirectoryPath &&
+			(value.codexConversationStorageHomeDirectoryPath ?? undefined) === nextCodexStorageHomeDirectoryPath;
+		if (isExactSameConfirmedSession) {
+			closeFocusIntentRef.current = "dismissed";
+			setPendingSessionCandidate(null);
+			setReuseModeDialogState({ open: true, origin: "manual_reopen" });
 			return;
 		}
-		setSelectedReuseMode(sourceSessionReuseMode);
-		if (!value) {
-			return;
-		}
-		onChange({ ...value, sourceSessionReuseMode });
+		// 即使 UUID 相同但来源目录不同（例如 Cursor 不同工作树中的较新副本），也按新候选提交并覆盖最新来源路径。
+		promptReuseModeForCandidate({
+			sourceAgentId: initializableAgentId,
+			sourceSessionId: session.sourceSessionId,
+			sourceSessionWorkingDirectoryPath: nextWorkingDirectoryPath,
+			codexConversationStorageHomeDirectoryPath: nextCodexStorageHomeDirectoryPath,
+			sessionTitle: session.sessionTitle,
+		});
 	};
 
 	const handleReuseModeKeyDown = (event: KeyboardEvent<HTMLButtonElement>): void => {
@@ -250,32 +480,27 @@ export function TaskAgentSessionInitializationControl({
 		}
 		event.preventDefault();
 		if (!supportsFork) {
+			commitSessionReuseMode("resume_existing_session");
+			resumeRadioRef.current?.focus();
 			return;
 		}
-		const nextMode: RuntimeTaskAgentSessionInitializationReuseMode =
-			effectiveReuseMode === "resume_existing_session" ? "fork_existing_session" : "resume_existing_session";
-		updateReuseMode(nextMode);
+		let nextMode: RuntimeTaskAgentSessionInitializationReuseMode;
+		if (confirmedReuseMode === null) {
+			nextMode =
+				event.key === "ArrowRight" || event.key === "ArrowDown"
+					? "fork_existing_session"
+					: "resume_existing_session";
+		} else {
+			nextMode =
+				confirmedReuseMode === "resume_existing_session" ? "fork_existing_session" : "resume_existing_session";
+		}
+		commitSessionReuseMode(nextMode);
 		const targetRef = nextMode === "resume_existing_session" ? resumeRadioRef : forkRadioRef;
 		targetRef.current?.focus();
 	};
 
-	const reuseModeHelpText =
-		initializableAgentId === "cursor"
-			? "Cursor resumes the original chat; Kanban copies its local chat store into the task workspace and leaves the source chat untouched. Native forking is unavailable for Cursor."
-			: initializableAgentId === "antigravity"
-				? effectiveReuseMode === "fork_existing_session"
-					? "Google Antigravity creates an independent branch via ACP session/fork, leaving the source conversation untouched. Turn 1 typically does not reuse the parent session's prompt cache (normal caching resumes from turn 2)."
-					: 'Google Antigravity resumes the selected conversation directly via --conversation, appending to the original session. Choose "Fork into a new session" above to branch without modifying the source conversation.'
-				: initializableAgentId === "claude"
-					? effectiveReuseMode === "fork_existing_session"
-						? "Claude forks the selected session into a new independent session; Kanban links its transcript into the task workspace without modifying the source session."
-						: 'Claude resumes the selected session directly; Kanban links its transcript into the task workspace. Choose "Fork into a new session" above to keep the source session independent.'
-					: effectiveReuseMode === "fork_existing_session"
-						? "Codex forks the selected session into a new independent session, leaving the source session untouched."
-						: 'Codex resumes the original session directly. Choose "Fork into a new session" above to branch while keeping the source session independent.';
-
-	const hasInvalidSessionId =
-		sessionIdInputValue.trim().length > 0 && !SESSION_UUID_PATTERN.test(sessionIdInputValue.trim());
+	const reuseModeHelpText = getInlineReuseModeHelpText(initializableAgentId, confirmedReuseMode);
+	const agentDisplayLabel = AGENT_DISPLAY_LABELS[initializableAgentId];
 
 	return (
 		<div className="rounded-md border border-border bg-surface-2/60 p-2.5">
@@ -290,6 +515,7 @@ export function TaskAgentSessionInitializationControl({
 					</label>
 					<div className="flex min-w-0">
 						<input
+							ref={sessionIdInputRef}
 							id={sessionIdInputId}
 							value={sessionIdInputValue}
 							onChange={(event) => updateSessionId(event.currentTarget.value)}
@@ -314,6 +540,12 @@ export function TaskAgentSessionInitializationControl({
 									side="bottom"
 									align="start"
 									sideOffset={6}
+									onCloseAutoFocus={(event) => {
+										if (openingReuseModeDialogFromBrowserRef.current) {
+											event.preventDefault();
+											openingReuseModeDialogFromBrowserRef.current = false;
+										}
+									}}
 									className="z-50 flex max-h-[min(520px,70vh)] w-[min(560px,calc(100vw-24px))] flex-col overflow-hidden rounded-lg border border-border-bright bg-surface-1 shadow-xl"
 								>
 									<div className="flex items-center gap-2 border-b border-border p-2">
@@ -366,16 +598,8 @@ export function TaskAgentSessionInitializationControl({
 											availableSessions.map((session) => (
 												<button
 													type="button"
-													key={`${session.sourceAgentId}:${session.sourceSessionId}`}
-													onClick={() => {
-														setSessionIdInputValue(session.sourceSessionId);
-														commitSessionId(
-															session.sourceSessionId,
-															session.sessionWorkingDirectoryPath ?? undefined,
-															session.codexConversationStorageHomeDirectoryPath,
-														);
-														setIsSessionBrowserOpen(false);
-													}}
+													key={`${session.sourceAgentId}:${session.sourceSessionId}:${session.sessionWorkingDirectoryPath ?? ""}`}
+													onClick={() => handleSelectSessionFromBrowser(session)}
 													className="block w-full border-b border-border px-3 py-2 text-left last:border-b-0 hover:bg-surface-3 focus:bg-surface-3 focus:outline-none"
 												>
 													<div className="flex items-center justify-between gap-3">
@@ -433,97 +657,325 @@ export function TaskAgentSessionInitializationControl({
 						<p className="mt-1 text-[11px] text-status-red">Enter a complete session UUID.</p>
 					) : null}
 				</div>
-				<div>
-					<span id={reuseBehaviorLabelId} className="mb-1 block text-[11px] text-text-secondary">
-						Reuse behavior
-					</span>
+
+				{shouldShowReuseBehaviorSection ? (
 					<div
-						role="radiogroup"
-						aria-labelledby={reuseBehaviorLabelId}
-						className="grid grid-cols-2 gap-2 max-sm:grid-cols-1"
+						data-testid="task-session-reuse-behavior-box"
+						data-reuse-behavior-state={reuseBehaviorVisualState}
+						className={cn(
+							"rounded-lg border-2 p-3 shadow-sm transition-colors",
+							reuseBehaviorVisualState === "pending_selection"
+								? "border-status-orange/80 bg-status-orange/10 ring-2 ring-status-orange/25"
+								: "border-accent/80 bg-accent/10 ring-2 ring-accent/25",
+						)}
 					>
-						<button
-							ref={resumeRadioRef}
-							type="button"
-							role="radio"
-							aria-checked={effectiveReuseMode === "resume_existing_session"}
-							tabIndex={effectiveReuseMode === "resume_existing_session" ? 0 : -1}
-							onClick={() => updateReuseMode("resume_existing_session")}
-							onKeyDown={handleReuseModeKeyDown}
-							className={`flex items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-focus ${
-								effectiveReuseMode === "resume_existing_session"
-									? "border-accent bg-accent/10 text-text-primary"
-									: "border-border bg-surface-1 text-text-secondary hover:border-border-bright hover:text-text-primary"
-							}`}
-						>
-							<span
-								aria-hidden="true"
-								className={`mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border ${
-									effectiveReuseMode === "resume_existing_session" ? "border-accent" : "border-border-bright"
-								}`}
+						<div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+							<div className="flex flex-wrap items-center gap-1.5">
+								<span id={reuseBehaviorLabelId} className="text-[12px] font-semibold text-text-primary">
+									Reuse behavior
+								</span>
+								{reuseBehaviorVisualState === "pending_selection" ? (
+									<span className="inline-flex items-center gap-1 rounded-full border border-status-orange/50 bg-status-orange/15 px-2 py-0.5 text-[10px] font-medium text-status-orange">
+										<AlertTriangle size={11} />
+										请选择复用方式（未生效）
+									</span>
+								) : (
+									<span className="inline-flex items-center gap-1 rounded-full border border-accent/50 bg-accent/15 px-2 py-0.5 text-[10px] font-medium text-accent">
+										<Check size={11} />
+										{confirmedReuseMode === "fork_existing_session" ? "已选：Fork" : "已选：Resume"}
+									</span>
+								)}
+							</div>
+							<button
+								type="button"
+								onClick={() => {
+									closeFocusIntentRef.current = "dismissed";
+									setReuseModeDialogState({
+										open: true,
+										origin:
+											reuseBehaviorVisualState === "pending_selection"
+												? "new_session_selection"
+												: "manual_reopen",
+									});
+								}}
+								className="rounded border border-border-bright bg-surface-1 px-2 py-0.5 text-[11px] font-medium text-text-primary transition-colors hover:bg-surface-3 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-focus"
 							>
-								{effectiveReuseMode === "resume_existing_session" ? (
-									<span className="size-1.5 rounded-full bg-accent" />
-								) : null}
-							</span>
-							<span className="min-w-0 flex-1">
-								<span className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium leading-4">
-									<span>Resume existing session</span>
-									<span className="rounded bg-surface-3 px-1 py-0.5 text-[10px] font-normal text-text-secondary">
-										Default
+								{reuseBehaviorVisualState === "pending_selection" ? "打开选择弹窗" : "查看对比说明"}
+							</button>
+						</div>
+						<div
+							role="radiogroup"
+							aria-labelledby={reuseBehaviorLabelId}
+							className="grid grid-cols-2 gap-2 max-sm:grid-cols-1"
+						>
+							<button
+								ref={resumeRadioRef}
+								type="button"
+								role="radio"
+								aria-checked={confirmedReuseMode === "resume_existing_session"}
+								tabIndex={confirmedReuseMode === "fork_existing_session" ? -1 : 0}
+								onClick={() => commitSessionReuseMode("resume_existing_session")}
+								onKeyDown={handleReuseModeKeyDown}
+								className={cn(
+									"flex items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-focus",
+									confirmedReuseMode === "resume_existing_session"
+										? "border-accent bg-surface-1 text-text-primary shadow-xs ring-1 ring-accent/40"
+										: "border-border-bright bg-surface-1/85 text-text-secondary hover:border-accent/60 hover:bg-surface-1 hover:text-text-primary",
+								)}
+							>
+								<span
+									aria-hidden="true"
+									className={cn(
+										"mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border",
+										confirmedReuseMode === "resume_existing_session"
+											? "border-accent"
+											: "border-border-bright",
+									)}
+								>
+									{confirmedReuseMode === "resume_existing_session" ? (
+										<span className="size-1.5 rounded-full bg-accent" />
+									) : null}
+								</span>
+								<span className="min-w-0 flex-1">
+									<span className="flex flex-wrap items-center gap-1.5 text-[12px] font-medium leading-4 text-text-primary">
+										<span>Resume existing session</span>
+									</span>
+									<span className="mt-0.5 block text-[11px] leading-4 text-text-secondary">
+										{initializableAgentId === "cursor"
+											? "纳入看板（新独立 worktree 复制副本，同目录/旧软链续写源对话）"
+											: "把看板外部已有会话纳入看板，直接续写源会话"}
 									</span>
 								</span>
-								<span className="mt-0.5 block text-[11px] leading-4 text-text-secondary">
-									{initializableAgentId === "cursor"
-										? "Copies local chat store into workspace"
-										: "Continues the original session directly"}
-								</span>
-							</span>
-						</button>
-						<button
-							ref={forkRadioRef}
-							type="button"
-							role="radio"
-							aria-checked={effectiveReuseMode === "fork_existing_session"}
-							tabIndex={supportsFork && effectiveReuseMode === "fork_existing_session" ? 0 : -1}
-							disabled={!supportsFork}
-							onClick={() => updateReuseMode("fork_existing_session")}
-							onKeyDown={handleReuseModeKeyDown}
-							className={`flex items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-focus ${
-								!supportsFork
-									? "cursor-not-allowed border-border bg-surface-1/60 text-text-tertiary opacity-65"
-									: effectiveReuseMode === "fork_existing_session"
-										? "border-accent bg-accent/10 text-text-primary"
-										: "border-border bg-surface-1 text-text-secondary hover:border-border-bright hover:text-text-primary"
-							}`}
-						>
-							<span
-								aria-hidden="true"
-								className={`mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border ${
-									effectiveReuseMode === "fork_existing_session" ? "border-accent" : "border-border-bright"
-								}`}
+							</button>
+							<button
+								ref={forkRadioRef}
+								type="button"
+								role="radio"
+								aria-checked={confirmedReuseMode === "fork_existing_session"}
+								tabIndex={supportsFork && confirmedReuseMode === "fork_existing_session" ? 0 : -1}
+								disabled={!supportsFork}
+								onClick={() => commitSessionReuseMode("fork_existing_session")}
+								onKeyDown={handleReuseModeKeyDown}
+								className={cn(
+									"flex items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-focus",
+									!supportsFork
+										? "cursor-not-allowed border-border bg-surface-1/50 text-text-tertiary opacity-65"
+										: confirmedReuseMode === "fork_existing_session"
+											? "border-accent bg-surface-1 text-text-primary shadow-xs ring-1 ring-accent/40"
+											: "border-border-bright bg-surface-1/85 text-text-secondary hover:border-accent/60 hover:bg-surface-1 hover:text-text-primary",
+								)}
 							>
-								{effectiveReuseMode === "fork_existing_session" ? (
-									<span className="size-1.5 rounded-full bg-accent" />
-								) : null}
-							</span>
-							<span className="min-w-0 flex-1">
-								<span className="flex flex-wrap items-center gap-1 text-[12px] font-medium leading-4">
-									<GitFork size={12} className="shrink-0" />
-									<span>Fork into a new session</span>
+								<span
+									aria-hidden="true"
+									className={cn(
+										"mt-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full border",
+										confirmedReuseMode === "fork_existing_session" ? "border-accent" : "border-border-bright",
+									)}
+								>
+									{confirmedReuseMode === "fork_existing_session" ? (
+										<span className="size-1.5 rounded-full bg-accent" />
+									) : null}
 								</span>
-								<span className="mt-0.5 block text-[11px] leading-4 text-text-secondary">
-									{!supportsFork ? "Unavailable for Cursor" : "Branches into an independent session"}
+								<span className="min-w-0 flex-1">
+									<span className="flex flex-wrap items-center gap-1 text-[12px] font-medium leading-4">
+										<GitFork size={12} className="shrink-0" />
+										<span>Fork into a new session</span>
+									</span>
+									<span className="mt-0.5 block text-[11px] leading-4 text-text-secondary">
+										{!supportsFork ? "Cursor 暂不支持原生 Fork" : "复刻上下文开出独立新会话，源会话不动"}
+									</span>
 								</span>
-							</span>
+							</button>
+						</div>
+						<p
+							className={cn(
+								"mt-2.5 flex items-start gap-1.5 text-[11px] leading-4",
+								reuseBehaviorVisualState === "pending_selection" ? "text-status-orange" : "text-text-secondary",
+							)}
+						>
+							{reuseBehaviorVisualState === "pending_selection" ? (
+								<AlertTriangle size={13} className="mt-0.5 shrink-0" />
+							) : (
+								<GitFork size={13} className="mt-0.5 shrink-0" />
+							)}
+							<span>{reuseModeHelpText}</span>
+						</p>
+					</div>
+				) : null}
+			</div>
+
+			<Dialog
+				open={reuseModeDialogState.open && activeSessionSummaryForDialog !== null}
+				onOpenChange={(nextOpen) => {
+					if (!nextOpen) {
+						setReuseModeDialogState((current) => ({ ...current, open: false }));
+					}
+				}}
+				onCloseAutoFocus={(event) => {
+					event.preventDefault();
+					const intent = closeFocusIntentRef.current;
+					closeFocusIntentRef.current = "dismissed";
+					if (intent === "cleared_input") {
+						sessionIdInputRef.current?.focus();
+						return;
+					}
+					if (intent === "confirmed_fork" && supportsFork && forkRadioRef.current) {
+						forkRadioRef.current.focus();
+						return;
+					}
+					if (intent === "confirmed_resume" && resumeRadioRef.current) {
+						resumeRadioRef.current.focus();
+						return;
+					}
+					if (confirmedReuseMode === "fork_existing_session" && supportsFork && forkRadioRef.current) {
+						forkRadioRef.current.focus();
+						return;
+					}
+					if (resumeRadioRef.current) {
+						resumeRadioRef.current.focus();
+						return;
+					}
+					sessionIdInputRef.current?.focus();
+				}}
+				onKeyDown={(event) => event.stopPropagation()}
+				contentClassName="max-w-2xl"
+			>
+				<DialogHeader title="选择会话复用方式（Reuse behavior）" icon={<GitFork size={15} />} />
+				<DialogBody className="space-y-3">
+					{activeSessionSummaryForDialog ? (
+						<div className="rounded-md border border-border bg-surface-2 px-3 py-2 text-[12px]">
+							<div className="flex flex-wrap items-center gap-2">
+								<span className="rounded bg-surface-3 px-1.5 py-0.5 text-[11px] font-medium text-text-primary">
+									{agentDisplayLabel}
+								</span>
+								<code className="break-all font-mono text-[11px] text-text-primary">
+									{activeSessionSummaryForDialog.sourceSessionId}
+								</code>
+							</div>
+							{activeSessionSummaryForDialog.sessionTitle ? (
+								<p className="mt-1 truncate text-[11px] text-text-secondary">
+									{activeSessionSummaryForDialog.sessionTitle}
+								</p>
+							) : null}
+						</div>
+					) : null}
+					<DialogDescription className="text-[12px] leading-5 text-text-secondary">
+						当前任务关联了一个既有会话，请明确选择复用方式（系统不会静默默认）：
+					</DialogDescription>
+					<div className="grid grid-cols-2 gap-3 max-sm:grid-cols-1">
+						<button
+							type="button"
+							data-testid="reuse-mode-dialog-choose-resume"
+							onClick={() => commitSessionReuseMode("resume_existing_session")}
+							className={cn(
+								"flex flex-col justify-between gap-3 rounded-lg border-2 p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus",
+								confirmedReuseMode === "resume_existing_session"
+									? "border-accent bg-accent/10"
+									: "border-border-bright bg-surface-2/60 hover:border-accent hover:bg-accent/5",
+							)}
+						>
+							<div className="space-y-2">
+								<div className="flex flex-wrap items-center justify-between gap-1.5">
+									<span className="flex items-center gap-1.5 text-[13px] font-semibold text-text-primary">
+										<Play size={14} className="text-accent" />
+										Resume existing session
+									</span>
+									<span className="rounded-full bg-surface-3 px-2 py-0.5 text-[10px] font-medium text-text-secondary">
+										纳入看板
+									</span>
+								</div>
+								<p className="text-[12px] leading-5 text-text-primary">
+									通常代表着把 <strong>Kanban 外部</strong>的某个既有 session 囊括到 Kanban
+									看板体系中继续执行。
+								</p>
+								<p className="rounded border border-border bg-surface-1/80 px-2.5 py-2 text-[11px] leading-4 text-text-secondary">
+									<strong className="text-text-primary">{agentDisplayLabel} 行为：</strong>
+									{getHarnessResumeDetail(initializableAgentId)}
+								</p>
+							</div>
+							<div className="flex items-center justify-between pt-1 text-[11px] font-medium text-accent">
+								<span>
+									{confirmedReuseMode === "resume_existing_session" ? "当前已选：Resume" : "选择 Resume"}
+								</span>
+								{confirmedReuseMode === "resume_existing_session" ? <Check size={14} /> : null}
+							</div>
+						</button>
+
+						<button
+							type="button"
+							data-testid="reuse-mode-dialog-choose-fork"
+							disabled={!supportsFork}
+							onClick={() => commitSessionReuseMode("fork_existing_session")}
+							className={cn(
+								"flex flex-col justify-between gap-3 rounded-lg border-2 p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus",
+								!supportsFork
+									? "cursor-not-allowed border-border bg-surface-2/40 opacity-65"
+									: confirmedReuseMode === "fork_existing_session"
+										? "border-accent bg-accent/10"
+										: "border-border-bright bg-surface-2/60 hover:border-accent hover:bg-accent/5",
+							)}
+						>
+							<div className="space-y-2">
+								<div className="flex flex-wrap items-center justify-between gap-1.5">
+									<span className="flex items-center gap-1.5 text-[13px] font-semibold text-text-primary">
+										<GitFork size={14} className={supportsFork ? "text-accent" : "text-text-tertiary"} />
+										Fork into a new session
+									</span>
+									<span className="rounded-full bg-surface-3 px-2 py-0.5 text-[10px] font-medium text-text-secondary">
+										{supportsFork ? "复刻开新会话" : "当前不支持"}
+									</span>
+								</div>
+								<p className="text-[12px] leading-5 text-text-primary">
+									代表着把一个已经在 <strong>Kanban 中或其他地方</strong>、希望续接上下文的 task/session
+									复刻出独立新 session，源会话保持不动。
+								</p>
+								<p className="rounded border border-border bg-surface-1/80 px-2.5 py-2 text-[11px] leading-4 text-text-secondary">
+									<strong className="text-text-primary">{agentDisplayLabel} 行为：</strong>
+									{getHarnessForkDetail(initializableAgentId)}
+								</p>
+							</div>
+							<div
+								className={cn(
+									"flex items-center justify-between pt-1 text-[11px] font-medium",
+									supportsFork ? "text-accent" : "text-text-tertiary",
+								)}
+							>
+								<span>
+									{!supportsFork
+										? "Cursor 暂不支持原生 Fork"
+										: confirmedReuseMode === "fork_existing_session"
+											? "当前已选：Fork"
+											: "选择 Fork"}
+								</span>
+								{confirmedReuseMode === "fork_existing_session" ? <Check size={14} /> : null}
+							</div>
 						</button>
 					</div>
-				</div>
-			</div>
-			<p className="mt-2 flex items-start gap-1.5 text-[11px] leading-4 text-text-secondary">
-				<GitFork size={13} className="mt-0.5 shrink-0" />
-				<span>{reuseModeHelpText}</span>
-			</p>
+				</DialogBody>
+				<DialogFooter className="items-center justify-between">
+					{reuseModeDialogState.origin === "new_session_selection" ? (
+						<>
+							<span className="mr-auto text-[11px] text-text-secondary">
+								关闭弹窗后也可在「会话上下文」高亮选择框内完成选择。
+							</span>
+							<Button size="sm" variant="default" onClick={clearSessionInitializationSelection}>
+								清除 Session ID
+							</Button>
+						</>
+					) : (
+						<>
+							<span className="mr-auto text-[11px] text-text-secondary">点击上方卡片可立即切换复用方式。</span>
+							<Button
+								size="sm"
+								variant="default"
+								onClick={() => setReuseModeDialogState((current) => ({ ...current, open: false }))}
+							>
+								保持当前选择
+							</Button>
+						</>
+					)}
+				</DialogFooter>
+			</Dialog>
 		</div>
 	);
 }
