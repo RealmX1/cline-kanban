@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
 	chmod,
 	copyFile,
@@ -32,7 +33,8 @@ import {
 	waitForChildProcessExitWithinLoadSensitiveTwoTierDeadline,
 } from "./runtime-integration-test-spawned-child-process-lifecycle";
 
-describe("标准重部署打包入口全程隔离验收", { timeout: 180_000 }, () => {
+// false 分支（非 root）串联全部 vi.waitFor 合计 510s（含 3×10s 监督者重启与收尾轮询）及多次 esbuild/CLI 调用，外层须闭合覆盖。
+describe("标准重部署打包入口全程隔离验收", { timeout: 600_000 }, () => {
 	const children = createSpawnedChildProcessRegistrySigkilledAfterEachTest();
 	afterEach(() => children.sigkillEveryStillRunningChildProcessAndWaitForExit());
 	it.for([false, true])("隔离部署与分支修复接续=%s", async (repairAfterQualityFailure, testContext) => {
@@ -850,7 +852,9 @@ process.stdout.write(receipt);
 			} catch (captureError) {
 				await writeFile(join(failureEvidenceDirectory, "evidence-capture-error.txt"), String(captureError));
 			}
-			await invoke("cancel-redeployment").catch(() => undefined);
+			if (existsSync(node) && existsSync(executable)) {
+				await invoke("cancel-redeployment").catch(() => undefined);
+			}
 			throw new Error(`标准重部署隔离验收失败，阶段与监督原件：${failureEvidenceDirectory}`, { cause: error });
 		} finally {
 			const runtimeUrl = `http://127.0.0.1:${port}`;

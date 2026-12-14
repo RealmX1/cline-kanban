@@ -1482,4 +1482,82 @@ describe("external webhook notification dispatcher & multi-device peer coordinat
 			tmpAgyAccountEmail.cleanup();
 		}
 	});
+
+	it("disableAutomaticBackgroundPolling=true 跳过自动后台轮询定时器，但仍初始化能力令牌并允许显式 refreshNow", async () => {
+		vi.useFakeTimers();
+		const tmp = createTempDir("kanban-quota-disable-bg-poll-");
+		// 隔离全部供应商本地凭据目录，确保显式 refreshNow 的账号发现不触碰宿主 HOME 或 macOS Keychain。
+		vi.stubEnv("HOME", join(tmp.path, "isolated-home"));
+		vi.stubEnv("CLAUDE_CONFIG_DIR", join(tmp.path, "isolated-claude"));
+		vi.stubEnv("CODEX_HOME", join(tmp.path, "isolated-codex"));
+		vi.stubEnv("KIMI_CODE_HOME", join(tmp.path, "isolated-kimi"));
+		try {
+			const probeCodex = vi.fn(async () => ({
+				providerId: "codex" as const,
+				accountFingerprint: "codex-bg-test",
+				planTierLabel: "pro",
+				sampledAtEpochMs: NOW,
+				sourceKind: "active_rpc" as const,
+				samplingInstanceId: "m2-max",
+				pools: [],
+			}));
+			const probeClaude = vi.fn(async () => ({
+				providerId: "claude" as const,
+				accountFingerprint: "claude-bg-test",
+				planTierLabel: "pro",
+				sampledAtEpochMs: NOW,
+				sourceKind: "active_http" as const,
+				samplingInstanceId: "m2-max",
+				pools: [],
+			}));
+			const probeKimi = vi.fn(async () => ({
+				providerId: "kimi" as const,
+				accountFingerprint: "kimi-bg-test",
+				planTierLabel: null,
+				sampledAtEpochMs: NOW,
+				sourceKind: "active_http" as const,
+				samplingInstanceId: "m2-max",
+				pools: [],
+			}));
+			const probeAntigravity = vi.fn(async () => ({
+				providerId: "antigravity" as const,
+				accountFingerprint: "agy-bg-test",
+				planTierLabel: null,
+				sampledAtEpochMs: NOW,
+				sourceKind: "active_cli" as const,
+				samplingInstanceId: "m2-max",
+				pools: [],
+			}));
+			const storage = new SubscriptionQuotaControlPlaneStorage(tmp.path);
+			const svc = new SubscriptionQuotaForecastService({
+				localInstanceId: "m2-max",
+				localInstanceDisplayName: "M2",
+				storage,
+				probes: { probeCodex, probeClaude, probeKimi, probeAntigravity },
+				initialPollDelayMs: 50,
+				pollIntervalMs: 100,
+				disableAutomaticBackgroundPolling: true,
+				now: () => NOW,
+			});
+			svc.start();
+			expect(existsSync(svc.getObserverTokenFilePath())).toBe(true);
+
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(probeCodex).not.toHaveBeenCalled();
+			expect(probeClaude).not.toHaveBeenCalled();
+			expect(probeKimi).not.toHaveBeenCalled();
+			expect(probeAntigravity).not.toHaveBeenCalled();
+
+			await svc.refreshNow({ forceBypassLeaderElection: true });
+			expect(probeCodex).toHaveBeenCalledTimes(1);
+			expect(probeAntigravity).toHaveBeenCalledTimes(1);
+
+			await svc.stop();
+			expect(existsSync(svc.getObserverTokenFilePath())).toBe(false);
+		} finally {
+			vi.unstubAllEnvs();
+			vi.useRealTimers();
+			tmp.cleanup();
+		}
+	});
 });

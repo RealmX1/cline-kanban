@@ -11,6 +11,7 @@ import {
 import type { PeerKanbanInstanceAccessorPrincipal } from "../../../src/core/peer-kanban-instance-access-contract";
 import {
 	KANBAN_QUOTA_CONTROL_PLANE_ROOT_ENV_NAME,
+	KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME,
 	KANBAN_QUOTA_OBSERVER_TOKEN_ENV_NAME,
 	KANBAN_QUOTA_OBSERVER_TOKEN_FILE_ENV_NAME,
 	scrubQuotaControlPlaneEnvironmentVariables,
@@ -188,6 +189,7 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 			vi.stubEnv(KANBAN_QUOTA_OBSERVER_TOKEN_ENV_NAME, "leaked-token");
 			vi.stubEnv(KANBAN_QUOTA_OBSERVER_TOKEN_FILE_ENV_NAME, "/tmp/secret-token-file");
 			vi.stubEnv(KANBAN_QUOTA_CONTROL_PLANE_ROOT_ENV_NAME, tmp.path);
+			vi.stubEnv(KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME, "1");
 			vi.stubEnv("CUSTOM_QUOTA_FORECAST_PATH", "/tmp/forecast.json");
 
 			const ptyEnv = buildTerminalEnvironment(
@@ -197,6 +199,7 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 			expect(ptyEnv.KANBAN_QUOTA_OBSERVER_TOKEN).toBeUndefined();
 			expect(ptyEnv.KANBAN_QUOTA_OBSERVER_TOKEN_FILE).toBeUndefined();
 			expect(ptyEnv.KANBAN_QUOTA_CONTROL_PLANE_ROOT).toBeUndefined();
+			expect(ptyEnv[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]).toBeUndefined();
 			expect(ptyEnv.CUSTOM_QUOTA_FORECAST_PATH).toBeUndefined();
 			expect(ptyEnv.SAFE_APP_VAR).toBe("ok");
 
@@ -206,6 +209,7 @@ describe("Quota-Blind 5-Layer Firewall & Anti-Leakage Verification (f5026)", () 
 			});
 			expect(acpEnv.KANBAN_QUOTA_OBSERVER_TOKEN).toBeUndefined();
 			expect(acpEnv.KANBAN_QUOTA_OBSERVER_TOKEN_FILE).toBeUndefined();
+			expect(acpEnv[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]).toBeUndefined();
 			expect(acpEnv.OMP_SKIP_SETUP).toBe("1");
 		} finally {
 			tmp.cleanup();

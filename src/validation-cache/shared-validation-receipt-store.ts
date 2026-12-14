@@ -13,6 +13,7 @@ import { chmod, copyFile, lstat, mkdir, readdir, readFile, realpath } from "node
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
+import { KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME } from "../core/quota-blind-environment-scrubbing";
 import { runReadOnlyGit, tryRunReadOnlyGit, writeFileAtomically } from "./validation-cache-io";
 
 export const SHARED_VALIDATION_RECEIPT_KIND = "cline-kanban-shared-validation-receipt" as const;
@@ -62,6 +63,7 @@ export const BENIGN_ROOT_TEST_KANBAN_ENV_VAR_NAMES = new Set([
 	"KANBAN_INTER_WORK_UNIT_RELATION_LEDGER_STORAGE_ROOT",
 	"KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID",
 	"KANBAN_NOTIFICATION_ARCHIVE_TEST_ROOT",
+	KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME,
 	"KANBAN_RUNTIME_PROCESS_LOG_ROOT_DIR",
 	"KANBAN_RVF_REVIEWER_SESSION",
 	"KANBAN_SHARED_VALIDATION_RECEIPT_STORE_DIR",
