@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -11,9 +12,11 @@ import {
 	LocalRedeploymentIdentityMismatch,
 	localRedeploymentRuntimeBaselineSchema,
 	localRedeploymentSha256,
+	readFrozenLocalRedeploymentRequest,
 	readLocalRedeploymentJson,
 	writeLocalRedeploymentJson,
 } from "./local-redeployment-preparation";
+import { verifyLocalRedeploymentBoundMissingGitParentWorktreePreservation } from "./local-redeployment-state-preservation";
 
 const runtimeRestartAcceptanceSchema = z.object({
 	executionId: z.string(),
@@ -183,5 +186,16 @@ export async function preserveLocalRedeploymentRuntimeRestartAcceptance(
 	)
 		throw new LocalRedeploymentIdentityMismatch("重启接受快照与本次冻结候选或运行实例不匹配");
 	// 后续正常回收不覆盖已经核实的历史会话接受原件。
-	if (existing === null) await writeLocalRedeploymentJson(path, acceptance);
+	if (existing !== null) return;
+	if (manifest.schemaVersion === 2 && existsSync(join(directory, "frozen-redeployment-request.json"))) {
+		const frozen = await readFrozenLocalRedeploymentRequest(directory);
+		if (
+			frozen.request.executionId !== manifest.executionId ||
+			frozen.requestSha256 !== manifest.redeploymentRequestSha256
+		)
+			throw new LocalRedeploymentIdentityMismatch("重启接受原件与冻结请求不匹配");
+		if (!frozen.request.versionedRelease)
+			await verifyLocalRedeploymentBoundMissingGitParentWorktreePreservation(directory, frozen);
+	}
+	await writeLocalRedeploymentJson(path, acceptance);
 }

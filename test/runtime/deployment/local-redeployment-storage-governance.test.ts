@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLocalDeploymentExecutionCommandLineProgram } from "../../../src/deployment/local-deployment-execution-command-line";
 import {
-	resolveTargetBackupBaselinesCoordinationLockPath,
 	TARGET_VERIFIED_BACKUP_BASELINES_DIRECTORY_NAME,
 	writeTargetVerifiedBackupBaseline,
 } from "../../../src/deployment/local-redeployment-incremental-backup";
@@ -15,7 +14,6 @@ import {
 	pruneLocalDeploymentExecutions,
 } from "../../../src/deployment/local-redeployment-storage-governance";
 import type * as LockedFileSystemModule from "../../../src/fs/locked-file-system";
-import { lockedFileSystem } from "../../../src/fs/locked-file-system";
 import { createIsolatedGitTestWorkspaceFixture } from "../../git-repository-mutation-safety/isolated-git-test-workspace-fixture";
 
 vi.mock("../../../src/fs/locked-file-system", async (importOriginal) => {
@@ -634,6 +632,20 @@ describe("local-redeployment-storage-governance", () => {
 				mtimeEpochMs: oldMs(6),
 			});
 
+			const pendingBackgroundResultStatusPath = join(
+				inFlight.executionDirectory,
+				"background-validation-status.json",
+			);
+			await writeJson(pendingBackgroundResultStatusPath, {
+				schemaVersion: 1,
+				status: "passed",
+				deploymentExecutionId: inFlight.executionId,
+				candidateSourceCommit: inFlight.commit,
+				childExecutionId: randomUUID(),
+				updatedAtEpochMs: oldMs(6),
+			});
+			await setFileMtime(pendingBackgroundResultStatusPath, oldMs(6));
+
 			// Bare revocation file without business result or finishedOutcome stays in_flight (isolated port target).
 			const revokingInFlight = await createExecutionFixture({
 				executionsRoot,
@@ -714,18 +726,13 @@ describe("local-redeployment-storage-governance", () => {
 				apply: true,
 				nowEpochMs: now,
 			});
-			expect(applied.ok).toBe(true);
-			expect(applied.applied).toBe(true);
-			expect(applied.deletedExecutions.map((item) => item.executionDirectory).sort()).toEqual(
-				[
-					prunableDispatchedSuperseded.executionDirectory,
-					prunableFailed.executionDirectory,
-					prunableOld.executionDirectory,
-				].sort(),
-			);
-			expect(existsSync(prunableOld.executionDirectory)).toBe(false);
-			expect(existsSync(prunableFailed.executionDirectory)).toBe(false);
-			expect(existsSync(prunableDispatchedSuperseded.executionDirectory)).toBe(false);
+			expect(applied.ok).toBe(false);
+			expect(applied.applied).toBe(false);
+			expect(applied.blockedReasons).toContain("跨执行根目录的部署与备份引用覆盖待证，拒绝实际裁剪");
+			expect(applied.deletedExecutions).toEqual([]);
+			expect(existsSync(prunableOld.executionDirectory)).toBe(true);
+			expect(existsSync(prunableFailed.executionDirectory)).toBe(true);
+			expect(existsSync(prunableDispatchedSuperseded.executionDirectory)).toBe(true);
 			expect(existsSync(ownerC.executionDirectory)).toBe(true);
 			expect(existsSync(revokingInFlight.executionDirectory)).toBe(true);
 			expect(existsSync(unknownDir)).toBe(true);
@@ -853,7 +860,6 @@ describe("local-redeployment-storage-governance", () => {
 				keepRecentSucceeded: 1,
 				keepRecentFailed: 0,
 				minAgeHours: 24,
-				apply: true,
 				nowEpochMs: now,
 			});
 			expect(result.ok).toBe(true);
@@ -1003,66 +1009,51 @@ describe("local-redeployment-storage-governance", () => {
 			expect(existsSync(old1.executionDirectory)).toBe(true);
 		});
 
-		it("serializes prune --apply with concurrent writeTargetVerifiedBackupBaseline via coordination lock", async () => {
+		it("跨根目录引用旧备份时，单根目录申请裁剪不能删除拥有者", async () => {
 			const root = await createTempRoot();
-			const executionsRoot = join(root, "executions");
+			const executionsRoot = join(root, "old-executions");
+			const referencingExecutionsRoot = join(root, "new-executions");
 			const runtimeHome = join(root, "runtime-home");
 			const repoDir = join(root, "repo");
-			await mkdir(executionsRoot, { recursive: true });
-			await mkdir(runtimeHome, { recursive: true });
-			await mkdir(repoDir, { recursive: true });
-
+			for (const folder of [executionsRoot, referencingExecutionsRoot, runtimeHome, repoDir])
+				await mkdir(folder, { recursive: true });
 			const now = Date.UTC(2026, 11, 7, 12, 0, 0);
 			const oldOwner = await createExecutionFixture({
 				executionsRoot,
 				runtimeHome,
 				sourceCheckoutPath: repoDir,
-				dirName: "exec-race-owner",
+				dirName: "backup-owner",
 				outcome: "succeeded",
-				mtimeEpochMs: now - 10 * 24 * 3_600_000,
+				mtimeEpochMs: now - 5 * 24 * 3_600_000,
 			});
-			const newest = await createExecutionFixture({
+			await createExecutionFixture({
 				executionsRoot,
 				runtimeHome,
 				sourceCheckoutPath: repoDir,
-				dirName: "exec-race-newest",
+				dirName: "newest-local",
 				outcome: "succeeded",
 				mtimeEpochMs: now - 2 * 24 * 3_600_000,
 			});
-
-			// Hold coordination lock, start prune --apply (waits on lock), write baseline referencing oldOwner, release lock.
-			const coordLock = resolveTargetBackupBaselinesCoordinationLockPath(executionsRoot);
-			const release = await lockedFileSystem.acquireLock({ path: coordLock });
-			const prunePromise = pruneLocalDeploymentExecutions({
-				executionsRoot,
-				keepRecentSucceeded: 1,
-				keepRecentFailed: 0,
-				minAgeHours: 24,
-				apply: true,
-				nowEpochMs: now,
-			});
-			// Write baseline while holding lock (manually write file matching schema to avoid re-entrant deadlock)
-			const baselinesDir = join(executionsRoot, TARGET_VERIFIED_BACKUP_BASELINES_DIRECTORY_NAME);
-			await mkdir(baselinesDir, { recursive: true });
-			await writeJson(join(baselinesDir, "target-1.json"), {
-				schemaVersion: 1,
-				runtimeHomeDirectoryPath: runtimeHome,
-				runtimeHost: "127.0.0.1",
-				runtimePort: 3484,
-				executionId: newest.executionId,
-				executionDirectory: newest.executionDirectory,
+			await createExecutionFixture({
+				executionsRoot: referencingExecutionsRoot,
+				runtimeHome,
+				sourceCheckoutPath: repoDir,
+				dirName: "other-root-referencing-execution",
+				outcome: "succeeded",
 				referencedBackupOwnerDirectories: [oldOwner.executionDirectory],
-				recordedAtEpochMs: now - 2 * 24 * 3_600_000,
 			});
-			await release();
-
-			const result = await prunePromise;
-			expect(result.ok).toBe(true);
-			expect(result.deletedExecutions).toEqual([]);
+			const request = { executionsRoot, keepRecentSucceeded: 1, minAgeHours: 0, nowEpochMs: now };
+			const preview = await pruneLocalDeploymentExecutions(request);
+			expect(preview.prunableExecutions.map((execution) => execution.executionDirectory)).toContain(
+				oldOwner.executionDirectory,
+			);
+			const applied = await pruneLocalDeploymentExecutions({ ...request, apply: true });
+			expect(applied.blockedReasons).toContain("跨执行根目录的部署与备份引用覆盖待证，拒绝实际裁剪");
+			expect(applied.deletedExecutions).toEqual([]);
 			expect(existsSync(oldOwner.executionDirectory)).toBe(true);
 		});
 
-		it("handles fix-review regressions: reverse race baseline refusal, corrupt repair file fail-closed, outer finishedOutcome, and orphaned trash drain", async () => {
+		it("拒绝悬空基线、识别已回退的执行并保留未知隔离目录", async () => {
 			const root = await createTempRoot();
 			const executionsRoot = join(root, "executions");
 			const runtimeHome = join(root, "runtime-home");
@@ -1106,7 +1097,7 @@ describe("local-redeployment-storage-governance", () => {
 				mtimeEpochMs: oldMs(5),
 			});
 
-			// 3. Crash-orphaned .prune-trash-* directory is drained on next --apply!
+			// 仅靠目录名无法证明该目录由本工具创建。
 			const orphanedTrashDir = join(executionsRoot, ".prune-trash-orphaned-1234");
 			await mkdir(join(orphanedTrashDir, "stale-exec"), { recursive: true });
 			await writeFile(join(orphanedTrashDir, "stale-exec", "blob.bin"), "x".repeat(8192), "utf8");
@@ -1119,13 +1110,14 @@ describe("local-redeployment-storage-governance", () => {
 				apply: true,
 				nowEpochMs: now,
 			});
-			expect(cleanedResult.ok).toBe(true);
-			expect(cleanedResult.deletedExecutions.map((item) => item.executionDirectory)).toEqual([
+			expect(cleanedResult.ok).toBe(false);
+			expect(cleanedResult.prunableExecutions.map((execution) => execution.executionDirectory)).toContain(
 				rolledBackNoBusinessResult.executionDirectory,
-			]);
-			expect(existsSync(rolledBackNoBusinessResult.executionDirectory)).toBe(false);
-			expect(existsSync(orphanedTrashDir)).toBe(false);
-			expect(cleanedResult.reclaimedBytes).toBeGreaterThanOrEqual(8192);
+			);
+			expect(cleanedResult.deletedExecutions).toEqual([]);
+			expect(existsSync(rolledBackNoBusinessResult.executionDirectory)).toBe(true);
+			expect(await readFile(join(orphanedTrashDir, "stale-exec", "blob.bin"), "utf8")).toHaveLength(8192);
+			expect(cleanedResult.reclaimedBytes).toBe(0);
 
 			// 4. Corrupt deployment-repair-continuation.json MUST block prune completely so referenced failed originals cannot be deleted!
 			const oldFailed = await createExecutionFixture({
@@ -1166,7 +1158,7 @@ describe("local-redeployment-storage-governance", () => {
 			expect(existsSync(oldFailed.executionDirectory)).toBe(true);
 		});
 
-		it("surgically removes only the deleted execution candidate worktree registration without touching unrelated moved worktrees", async () => {
+		it("裁剪阻断时保留候选工作树登记及其他被移动的工作树登记", async () => {
 			const fixture = createIsolatedGitTestWorkspaceFixture();
 			try {
 				const repo = fixture.createNonBareRepository({ repositoryDirectoryName: "source-repo" });
@@ -1224,15 +1216,12 @@ describe("local-redeployment-storage-governance", () => {
 					apply: true,
 					nowEpochMs: now,
 				});
-				expect(result.ok).toBe(true);
-				expect(result.deletedExecutions.map((item) => item.executionDirectory)).toEqual([
-					oldExec.executionDirectory,
-				]);
-				expect(result.prunedGitWorktreeRepos).toContain(repo.repositoryPath);
+				expect(result.ok).toBe(false);
+				expect(result.deletedExecutions).toEqual([]);
+				expect(result.prunedGitWorktreeRepos).toEqual([]);
 
 				const remainingWorktrees = repo.runGit(["worktree", "list"]).stdout;
-				expect(remainingWorktrees).not.toContain(candidateWorktreePath);
-				// Unrelated temporarily-moved worktree MUST still be registered!
+				expect(remainingWorktrees).toContain(candidateWorktreePath);
 				expect(remainingWorktrees).toContain(unrelatedWorktree);
 				await rename(movedAsidePath, unrelatedWorktree);
 			} finally {

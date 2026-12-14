@@ -11,6 +11,7 @@ import type {
 } from "../core/api-contract";
 import { type AgentCliCapabilityProbeContract, runAgentCliCapabilityProbe } from "./agent-cli-capability-probe-runner";
 import { filterTerminalAgentModelOptionsToLatestProductLineGeneration } from "./agent-model-product-line-latest-generation-filter";
+import { readCodexStartupConfigurationPreview } from "./codex-startup-configuration-preview";
 import {
 	loadRefreshedKimiManagedModelCatalog,
 	selectLatestKimiManagedStableModel,
@@ -429,6 +430,7 @@ function buildFallbackResponse(
 
 export async function getTerminalAgentModelSelectionOptions(
 	agentId: RuntimeTerminalAgentModelSelectionAgentId,
+	codexStartupPreviewWorkingDirectory?: string,
 ): Promise<RuntimeTerminalAgentModelSelectionOptionsResponse> {
 	if (agentId === "omp") {
 		const outcome = await runAgentCliCapabilityProbe({
@@ -476,14 +478,20 @@ export async function getTerminalAgentModelSelectionOptions(
 		const codexBinary = await resolvePreferredCodexBinary({
 			binary: TERMINAL_AGENT_MODEL_CATALOG_PROBE_CONTRACTS.codex.binary,
 		});
-		const outcome = await runAgentCliCapabilityProbe({
-			...TERMINAL_AGENT_MODEL_CATALOG_PROBE_CONTRACTS.codex,
-			probeId: `${TERMINAL_AGENT_MODEL_CATALOG_PROBE_CONTRACTS.codex.probeId}:${codexBinary}`,
-			binary: codexBinary,
-			parseStdout: buildCodexModelSelectionOptionsFromCatalogStdout,
-		});
-		if (!outcome.ok) return buildFallbackResponse(agentId, outcome.warning);
-		return { agentId, defaultLabel: "Default", ...outcome.value };
+		const [outcome, codexStartupPreview] = await Promise.all([
+			runAgentCliCapabilityProbe({
+				...TERMINAL_AGENT_MODEL_CATALOG_PROBE_CONTRACTS.codex,
+				probeId: `${TERMINAL_AGENT_MODEL_CATALOG_PROBE_CONTRACTS.codex.probeId}:${codexBinary}`,
+				binary: codexBinary,
+				parseStdout: buildCodexModelSelectionOptionsFromCatalogStdout,
+			}),
+			codexStartupPreviewWorkingDirectory &&
+				readCodexStartupConfigurationPreview(codexStartupPreviewWorkingDirectory),
+		]);
+		const catalog = outcome.ok
+			? { agentId, defaultLabel: "Default", ...outcome.value }
+			: buildFallbackResponse(agentId, outcome.warning);
+		return codexStartupPreview ? { ...catalog, codexStartupPreview } : catalog;
 	}
 	const { options, warning } = await loadLatestGenerationTerminalAgentModelOptions(agentId);
 	if (warning !== undefined) {

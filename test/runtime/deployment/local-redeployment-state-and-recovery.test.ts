@@ -4,6 +4,13 @@ import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
+	assertNoBoundMissingGitParentWorktreeWriter,
+	preserveWorktreeWithMissingGitParent,
+	readBoundMissingGitParentWorktreeVerificationCheck,
+	readMissingWorktreeGitParent,
+	verifyPreservedMissingGitParentWorktreeCopy,
+} from "../../../src/deployment/local-redeployment-missing-git-parent-worktree";
+import {
 	clearLocalRedeploymentFilesystemEvidenceRequests,
 	observeLocalRedeploymentFilesystemEvidence,
 	readLocalRedeploymentMachineEvidenceRequests,
@@ -78,21 +85,25 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 		};
 		return { request, directory, runtimeHomeDirectoryPath };
 	}
-	it("旧保全让工程复制归档原地保留，不扫描或复制归档正文", async () => {
-		const { request, directory, runtimeHomeDirectoryPath } = await createRuntimeStateBackupFixture("direct_child");
-		const archive = join(runtimeHomeDirectoryPath, "engineering-workspace-replication");
-		await mkdir(archive);
-		await writeFile(join(archive, "history.json"), "历史交接原件");
-		await writeFile(join(runtimeHomeDirectoryPath, "config.json"), "保全必要配置");
-		const inventory = vi.mocked(filesystem.readdir);
-		inventory.mockClear();
-		await backupLocalRedeploymentRuntimeState(request, directory);
-		expect(inventory).not.toHaveBeenCalledWith(archive);
-		expect(await readFile(join(archive, "history.json"), "utf8")).toBe("历史交接原件");
-		expect(await readFile(join(directory, "preserved-runtime-state", "config.json"), "utf8")).toBe("保全必要配置");
-		const receipt = JSON.parse(await readFile(join(directory, "runtime-state-backup-receipt.json"), "utf8"));
-		expect(receipt.preservedInPlaceOrTransientEndpoints).toContain(archive);
-	});
+	it.each(["engineering-workspace-replication", "native-agent-fork-prompt-cache-measurements"])(
+		"旧保全让历史归档 %s 原地保留，不扫描或复制归档正文",
+		async (archiveDirectoryName) => {
+			const { request, directory, runtimeHomeDirectoryPath } = await createRuntimeStateBackupFixture("direct_child");
+			const archive = join(runtimeHomeDirectoryPath, archiveDirectoryName);
+			await mkdir(archive);
+			await writeFile(join(archive, "history.json"), "历史交接原件");
+			await writeFile(join(runtimeHomeDirectoryPath, "config.json"), "保全必要配置");
+			const inventory = vi.mocked(filesystem.readdir);
+			inventory.mockClear();
+			await backupLocalRedeploymentRuntimeState(request, directory);
+			expect(inventory.mock.calls.some(([scannedPath]) => scannedPath === archive)).toBe(false);
+			expect(await readdir(join(directory, "preserved-runtime-state"))).not.toContain(archiveDirectoryName);
+			expect(await readFile(join(archive, "history.json"), "utf8")).toBe("历史交接原件");
+			expect(await readFile(join(directory, "preserved-runtime-state", "config.json"), "utf8")).toBe("保全必要配置");
+			const receipt = JSON.parse(await readFile(join(directory, "runtime-state-backup-receipt.json"), "utf8"));
+			expect(receipt.preservedInPlaceOrTransientEndpoints).toContain(archive);
+		},
+	);
 	it("只保全批准的迁移写集合，复用时验证原件和退场证据", async () => {
 		const { request, runtimeHomeDirectoryPath } = await createRuntimeStateBackupFixture("direct_child");
 		const directory = join(request.sourceCheckoutPath, "scoped-migration");
@@ -976,6 +987,167 @@ describe("重部署局部补证与真实 WIP 保全", () => {
 			"未完成的保全原件摘要不一致，禁止覆盖",
 		);
 	});
+
+	async function createWorktreeWithMissingGitParent() {
+		const fixture = createIsolatedGitTestWorkspaceFixture();
+
+		const repository = fixture.createNonBareRepository({ repositoryDirectoryName: "original-parent" });
+		await writeFile(join(repository.repositoryPath, "tracked.txt"), "源文件");
+		repository.commitAllRepositoryFilesAtDate({
+			message: "保全基线",
+			authorAndCommitterIsoDate: "2026-11-13T00:00:00Z",
+		});
+		const worktree = repository.createLinkedWorktree({
+			worktreeDirectoryName: "bound-worktree",
+			branchName: "bound-worktree",
+		});
+		const { worktreePath } = worktree;
+		await writeFile(join(worktreePath, "tracked.txt"), "修改的工作文件");
+		await writeFile(join(worktreePath, "untracked.bin"), Buffer.from([0, 17, 233]));
+		await symlink("untracked.bin", join(worktreePath, "local-link"));
+		const originalGitPointer = await readFile(join(worktreePath, ".git"));
+		expect(await readMissingWorktreeGitParent(worktreePath, repository.repositoryPath)).toBeNull();
+		const displacedParent = join(fixture.fixtureRootDirectoryPath, "unavailable-parent-copy");
+		onTestFinished(async () => {
+			if (await filesystem.lstat(displacedParent).catch(() => null))
+				await filesystem.rename(displacedParent, repository.repositoryPath);
+			fixture.cleanup();
+		});
+		await filesystem.rename(repository.repositoryPath, displacedParent);
+		return {
+			worktreePath,
+			repoPath: repository.repositoryPath,
+			originalGitPointer,
+			target: join(fixture.fixtureRootDirectoryPath, "preservation-evidence"),
+		};
+	}
+
+	it("父仓消失时按普通文件保全真实 linked worktree，并以同一指纹复核原内容", async () => {
+		const { worktreePath, repoPath, originalGitPointer, target } = await createWorktreeWithMissingGitParent();
+		const allow = async () => undefined;
+		const before = await preserveWorktreeWithMissingGitParent(worktreePath, repoPath, target, true, () => {}, allow);
+		const after = await preserveWorktreeWithMissingGitParent(worktreePath, repoPath, target, false, () => {}, allow);
+		expect(before.sourceFingerprint).toEqual(after.sourceFingerprint);
+		expect(before.missingGitParent).toEqual(after.missingGitParent);
+		const copy = before.preservedDirectory ?? "";
+		expect(await readFile(join(copy, ".git"))).toEqual(originalGitPointer);
+		expect(await readFile(join(worktreePath, ".git"))).toEqual(originalGitPointer);
+		expect(await readFile(join(copy, "untracked.bin"))).toEqual(Buffer.from([0, 17, 233]));
+		expect(await readlink(join(copy, "local-link"))).toBe("untracked.bin");
+		await verifyPreservedMissingGitParentWorktreeCopy(target, before, () => {});
+		await writeFile(join(copy, "tracked.txt"), "副本损坏");
+		await expect(verifyPreservedMissingGitParentWorktreeCopy(target, before, () => {})).rejects.toThrow(
+			"备份身份或内容",
+		);
+	});
+
+	it("缺失父仓的绑定工作树有活动写入证据或源实体变化时保全失败", async () => {
+		const { worktreePath, repoPath, target } = await createWorktreeWithMissingGitParent();
+		const runtimeIdentity = { runtimeHomeDirectoryPath: target, runtimePort: 39884 };
+		const binding = { repoPath, workspaceId: "bound-workspace", recordedProcessIds: [] };
+		const diagnostics = {
+			runtimeIdentity,
+			runtimeProcessId: process.pid,
+			runtimeProcessStatus: "running",
+			runtimeProcessStartTimeText: "隔离诊断进程代际",
+			configurationReadError: null,
+			generations: [],
+			runtimePtySessions: [],
+			nonPtyAgentSessionsPreventingContinuity: [],
+			pendingHostedSessionSpawnOwnership: [],
+		};
+		for (const evidence of [
+			{ runtimePtySessions: [{ workspaceId: binding.workspaceId }] },
+			{
+				generations: [
+					{
+						readiness: "ready",
+						hostStatus: { hostedSessions: [{ workspaceId: binding.workspaceId, exited: false }] },
+					},
+				],
+			},
+			{ generations: [{ readiness: "unknown", hostStatus: null }] },
+		]) {
+			const error = await assertNoBoundMissingGitParentWorktreeWriter(
+				worktreePath,
+				binding,
+				runtimeIdentity,
+				async () => ({ ...diagnostics, ...evidence }),
+			).then(
+				() => null,
+				(error: Error & { verificationCheckKey?: string }) => error,
+			);
+			expect(error?.message).toContain("仍有会话");
+			expect(readBoundMissingGitParentWorktreeVerificationCheck(error?.verificationCheckKey ?? "")).toEqual([
+				"bound_missing_git_parent_worktree_writer",
+				worktreePath,
+				repoPath,
+			]);
+		}
+		await expect(
+			assertNoBoundMissingGitParentWorktreeWriter(worktreePath, binding, runtimeIdentity, async () => {
+				throw new Error("隔离运行时未监听");
+			}),
+		).rejects.toMatchObject({ verificationCheckKey: expect.any(String) });
+		const realCopy = vi.mocked(filesystem.cp).getMockImplementation();
+		if (!realCopy) throw new Error("缺少真实文件复制函数");
+		onTestFinished(() => {
+			vi.mocked(filesystem.cp).mockImplementation(realCopy);
+		});
+		vi.mocked(filesystem.cp).mockImplementationOnce(async (...arguments_) => {
+			await realCopy(...arguments_);
+			const path = join(worktreePath, "tracked.txt");
+			await unlink(path);
+			await writeFile(path, "修改的工作文件");
+		});
+		await expect(
+			preserveWorktreeWithMissingGitParent(
+				worktreePath,
+				repoPath,
+				target,
+				true,
+				() => {},
+				async () => {},
+			),
+		).rejects.toMatchObject({
+			message: expect.stringContaining("在保全期间变化"),
+			verificationCheckKey: JSON.stringify([
+				"bound_missing_git_parent_worktree_source_stability",
+				worktreePath,
+				repoPath,
+			]),
+		});
+		vi.mocked(filesystem.cp).mockImplementationOnce(async (...arguments_) => {
+			await writeFile(join(worktreePath, "tracked.txt"), "复制前一次并发改写");
+			await realCopy(...arguments_);
+		});
+		await expect(
+			preserveWorktreeWithMissingGitParent(
+				worktreePath,
+				repoPath,
+				target,
+				true,
+				() => {},
+				async () => {},
+			),
+		).rejects.toMatchObject({
+			verificationCheckKey: JSON.stringify([
+				"bound_missing_git_parent_worktree_source_stability",
+				worktreePath,
+				repoPath,
+			]),
+		});
+		const retry = await preserveWorktreeWithMissingGitParent(
+			worktreePath,
+			repoPath,
+			target,
+			false,
+			() => {},
+			async () => {},
+		);
+		expect(retry.sourceFingerprint.files).toBeGreaterThan(1);
+	});
+
 	it("文件缺证记录可跨重启观察；仅修改 mtime 不重置语义预算", async () => {
 		const fixture = createIsolatedGitTestWorkspaceFixture();
 		onTestFinished(fixture.cleanup);
