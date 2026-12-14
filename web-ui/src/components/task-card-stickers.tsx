@@ -236,10 +236,15 @@ export function TaskCardStickers({ controller }: { controller: TaskCardStickersC
 										aria-label="便签正文"
 										rows={4}
 										value={editor.stickerText}
-										disabled={isSaving}
+										disabled={isSaving || readOnly}
 										onChange={(event) => controller.setDraftText(event.target.value)}
-										className="w-full resize-y rounded-md border border-border-bright bg-surface-0 p-2 text-sm text-text-primary focus:border-accent focus:outline-none"
+										className="w-full resize-y rounded-md border border-border-bright bg-surface-0 p-2 text-sm text-text-primary focus:border-accent focus:outline-none disabled:opacity-60"
 									/>
+									{readOnly ? (
+										<p className="text-[11px] text-text-secondary">
+											当前为只读状态，暂无法保存；草稿已保留，恢复可写后可继续提交。
+										</p>
+									) : null}
 									{latestEditedEntry && latestEditedEntry.stickerText !== editor.expectedStickerText ? (
 										<div className="space-y-1 text-xs">
 											<p className="whitespace-pre-wrap break-words">
@@ -258,7 +263,7 @@ export function TaskCardStickers({ controller }: { controller: TaskCardStickersC
 									<div className="flex gap-2">
 										<Button
 											size="sm"
-											disabled={isSaving || !editor.stickerText.trim()}
+											disabled={readOnly || isSaving || !editor.stickerText.trim()}
 											onClick={controller.saveDraft}
 											{...FORM_PRIMARY_ACTION_SUBMIT_SHORTCUT_BUTTON_PROPS}
 										>
@@ -276,7 +281,7 @@ export function TaskCardStickers({ controller }: { controller: TaskCardStickersC
 									<Button
 										size="xs"
 										variant="ghost"
-										disabled={isSaving || controller.isLoading}
+										disabled={readOnly || isSaving || controller.isLoading}
 										onClick={() => {
 											const failedMutation = controller.failedMutation;
 											if (!failedMutation) void controller.readLatest();

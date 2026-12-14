@@ -83,6 +83,11 @@ export class NotificationLifecycleArchive {
 			await this.request("panelGroups", notificationArchiveListRequestSchema.parse(input)),
 		);
 	}
+	async unreadPanelTasks(workspaceId?: string): Promise<Array<{ workspaceId: string; taskId: string }>> {
+		return z
+			.array(z.object({ workspaceId: z.string(), taskId: z.string() }))
+			.parse(await this.request("unreadPanelTasks", workspaceId ? { workspaceId } : {}));
+	}
 	async syncTaskPanelStates(workspaceId: string, tasks: { taskId: string; isDone: boolean }[]) {
 		return await this.request("taskStates", { workspaceId, tasks });
 	}

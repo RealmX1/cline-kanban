@@ -1,4 +1,7 @@
-import { formatTaskIncarnationKeyInUnifiedBoard } from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
+import {
+	buildCrossProjectTaskSwitcherEntryKey,
+	formatTaskIncarnationKeyInUnifiedBoard,
+} from "@runtime-cross-project-recently-active-task-switcher-section-assignment";
 import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { resolveMainTaskConversationSessionSummary } from "@runtime-session-activity";
 import { FolderOpen } from "lucide-react";
@@ -264,6 +267,7 @@ export default function App(): ReactElement {
 		queuedTaskPromptDeliveryProjectionsByTaskId: pushedQueuedTaskPromptDeliveryProjectionsByTaskId,
 		streamSnapshotGeneration,
 		notificationLogByWorkspaceId,
+		peerUnreadHandoffTaskIdsByWorkspaceId,
 		streamError,
 		isRuntimeDisconnected,
 		hasReceivedSnapshot,
@@ -739,11 +743,13 @@ export default function App(): ReactElement {
 	) : undefined;
 	// 应用内通知中心（跨 repo 铃铛）。mark/clear 是跨 repo mutation：用 notification 的 workspaceId 起 tRPC 客户端，
 	// input 显式携带同一 workspaceId（服务端 t.procedure 忽略连接 scope，按 input.workspaceId 操作）。
-	const handleMarkTaskNotificationsVisited = useCallback((workspaceId: string, taskId: string) => {
-		void getRuntimeTrpcClient(workspaceId)
+	const handleMarkTaskNotificationsVisited = useCallback((workspaceId: string, taskId: string): Promise<boolean> => {
+		return getRuntimeTrpcClient(workspaceId)
 			.runtime.markTaskNotificationsVisited.mutate({ workspaceId, taskId })
+			.then(() => true)
 			.catch(() => {
-				// 标记已读失败可忽略：下次快照/广播会纠正。
+				// 标记已读失败可忽略：下次快照/广播或重新打开时会重试纠正。
+				return false;
 			});
 	}, []);
 	const handleClearWorkspaceNotifications = useCallback((workspaceId: string) => {
@@ -753,6 +759,147 @@ export default function App(): ReactElement {
 				// 清空失败可忽略：下次快照/广播会纠正。
 			});
 	}, []);
+	// 只读权限 / 临时离线远端任务在当前浏览器会话内的本地临时已读遮罩（不向远端发写请求）：
+	// 记录被遮罩时的最新交棒观察时间戳（entryKey -> dismissedAtHandoffMs）；
+	// 归属端红点熄灭或同一任务产生更新的交棒（latestHandoffAtMs > dismissedAtHandoffMs）时自动解除遮罩。
+	const [locallyDismissedPeerUnreadHandoffAtMsByKey, setLocallyDismissedPeerUnreadHandoffAtMsByKey] = useState<
+		ReadonlyMap<string, number>
+	>(() => new Map());
+	const lastAutoMarkedPeerUnreadHandoffKeysRef = useRef<Set<string>>(new Set());
+	const lastFailedAutoMarkAttemptKeyRef = useRef<string | null>(null);
+	const latestObservedHandoffAtMsByPeerTaskKey = useMemo(() => {
+		const map = new Map<string, number>();
+		for (const project of projects) {
+			if (!project.owningPeerKanbanInstance) continue;
+			for (const entry of project.crossProjectTaskSwitcherEntries ?? []) {
+				const observedAt = entry.lastAgentConversationUserHandoffObservation?.observedAtMs ?? 0;
+				if (observedAt > 0) {
+					map.set(buildCrossProjectTaskSwitcherEntryKey(project.id, entry.taskId), observedAt);
+				}
+			}
+		}
+		if (
+			currentProjectId &&
+			projectIdOwningHydratedBoard === currentProjectId &&
+			currentProjectSummary?.owningPeerKanbanInstance
+		) {
+			// 只采集每张卡片当前主会话的交棒时间，严格排除主会话交接后退居协作会话的旧键误解除遮罩。
+			for (const column of displayedBoard.columns) {
+				for (const card of column.cards) {
+					const mainSummary = resolveMainTaskConversationSessionSummary(card, sessions);
+					const observedAt = mainSummary?.lastAgentConversationUserHandoffObservation?.observedAtMs ?? 0;
+					if (observedAt > 0) {
+						const key = buildCrossProjectTaskSwitcherEntryKey(currentProjectId, card.id);
+						map.set(key, Math.max(map.get(key) ?? 0, observedAt));
+					}
+				}
+			}
+		}
+		return map;
+	}, [projects, currentProjectId, projectIdOwningHydratedBoard, currentProjectSummary, displayedBoard, sessions]);
+	const latestObservedHandoffAtMsByPeerTaskKeyRef = useRef(latestObservedHandoffAtMsByPeerTaskKey);
+	latestObservedHandoffAtMsByPeerTaskKeyRef.current = latestObservedHandoffAtMsByPeerTaskKey;
+	useEffect(() => {
+		const activePeerUnreadKeys = new Set<string>();
+		for (const [workspaceId, taskIds] of Object.entries(peerUnreadHandoffTaskIdsByWorkspaceId)) {
+			for (const taskId of taskIds) {
+				activePeerUnreadKeys.add(buildCrossProjectTaskSwitcherEntryKey(workspaceId, taskId));
+			}
+		}
+		for (const key of [...lastAutoMarkedPeerUnreadHandoffKeysRef.current]) {
+			if (!activePeerUnreadKeys.has(key)) {
+				lastAutoMarkedPeerUnreadHandoffKeysRef.current.delete(key);
+			}
+		}
+		setLocallyDismissedPeerUnreadHandoffAtMsByKey((previous) => {
+			if (previous.size === 0) return previous;
+			let changed = false;
+			const next = new Map<string, number>();
+			for (const [key, dismissedAtMs] of previous) {
+				const latestObservedAtMs = latestObservedHandoffAtMsByPeerTaskKey.get(key) ?? 0;
+				if (activePeerUnreadKeys.has(key) && latestObservedAtMs <= dismissedAtMs) {
+					next.set(key, dismissedAtMs);
+				} else {
+					changed = true;
+				}
+			}
+			return changed ? next : previous;
+		});
+	}, [peerUnreadHandoffTaskIdsByWorkspaceId, latestObservedHandoffAtMsByPeerTaskKey]);
+	const effectivePeerUnreadHandoffTaskIdsByWorkspaceId = useMemo(() => {
+		if (locallyDismissedPeerUnreadHandoffAtMsByKey.size === 0) {
+			return peerUnreadHandoffTaskIdsByWorkspaceId;
+		}
+		const filtered: Record<string, string[]> = {};
+		for (const [workspaceId, taskIds] of Object.entries(peerUnreadHandoffTaskIdsByWorkspaceId)) {
+			const remaining = taskIds.filter((taskId) => {
+				const key = buildCrossProjectTaskSwitcherEntryKey(workspaceId, taskId);
+				const dismissedAtMs = locallyDismissedPeerUnreadHandoffAtMsByKey.get(key);
+				if (dismissedAtMs === undefined) return true;
+				const latestObservedAtMs = latestObservedHandoffAtMsByPeerTaskKey.get(key) ?? 0;
+				return latestObservedAtMs > dismissedAtMs;
+			});
+			if (remaining.length > 0) {
+				filtered[workspaceId] = remaining;
+			}
+		}
+		return filtered;
+	}, [
+		peerUnreadHandoffTaskIdsByWorkspaceId,
+		locallyDismissedPeerUnreadHandoffAtMsByKey,
+		latestObservedHandoffAtMsByPeerTaskKey,
+	]);
+	const openedHydratedPeerTaskId =
+		currentProjectId !== null &&
+		projectIdOwningHydratedBoard === currentProjectId &&
+		pendingCrossProjectTaskOpen === null &&
+		currentProjectSummary?.owningPeerKanbanInstance !== undefined &&
+		selectedCard !== null
+			? selectedCard.card.id
+			: null;
+	// 切离当前任务或重新打开任务时清除上次失败抑制，使再次打开时能正常重试而不因无关会话推流产生写请求风暴。
+	useEffect(() => {
+		lastFailedAutoMarkAttemptKeyRef.current = null;
+	}, [currentProjectId, openedHydratedPeerTaskId]);
+	useEffect(() => {
+		if (!currentProjectId || !openedHydratedPeerTaskId) {
+			return;
+		}
+		const unreadTaskIds = peerUnreadHandoffTaskIdsByWorkspaceId[currentProjectId];
+		if (!unreadTaskIds?.includes(openedHydratedPeerTaskId)) {
+			return;
+		}
+		const entryKey = buildCrossProjectTaskSwitcherEntryKey(currentProjectId, openedHydratedPeerTaskId);
+		if (isCurrentPeerProjectWriteDisabled) {
+			const observedHandoffAtMs = latestObservedHandoffAtMsByPeerTaskKeyRef.current.get(entryKey) ?? 0;
+			setLocallyDismissedPeerUnreadHandoffAtMsByKey((previous) => {
+				if (previous.get(entryKey) === observedHandoffAtMs) return previous;
+				const next = new Map(previous);
+				next.set(entryKey, observedHandoffAtMs);
+				return next;
+			});
+			return;
+		}
+		if (
+			lastAutoMarkedPeerUnreadHandoffKeysRef.current.has(entryKey) ||
+			lastFailedAutoMarkAttemptKeyRef.current === entryKey
+		) {
+			return;
+		}
+		lastAutoMarkedPeerUnreadHandoffKeysRef.current.add(entryKey);
+		void handleMarkTaskNotificationsVisited(currentProjectId, openedHydratedPeerTaskId).then((succeeded) => {
+			if (!succeeded) {
+				lastAutoMarkedPeerUnreadHandoffKeysRef.current.delete(entryKey);
+				lastFailedAutoMarkAttemptKeyRef.current = entryKey;
+			}
+		});
+	}, [
+		currentProjectId,
+		openedHydratedPeerTaskId,
+		peerUnreadHandoffTaskIdsByWorkspaceId,
+		isCurrentPeerProjectWriteDisabled,
+		handleMarkTaskNotificationsVisited,
+	]);
 	const notificationCenter = useNotificationCenter({
 		permanentArchiveEnabled: true,
 		selectedWorkspaceId: currentProjectId,
@@ -1413,6 +1560,7 @@ export default function App(): ReactElement {
 		selectedScope: selectedBoardOrSingleProjectScope,
 		projects,
 		notificationLogByWorkspaceId,
+		peerUnreadHandoffTaskIdsByWorkspaceId: effectivePeerUnreadHandoffTaskIdsByWorkspaceId,
 		currentProjectId,
 		localPersistentKanbanInstanceId,
 		entriesOverridingProjectSummaryByWorkspaceId,
@@ -1937,6 +2085,7 @@ export default function App(): ReactElement {
 		currentProjectTaskCardsForRowExpansion: currentProjectTaskCardsForViewingSystemRowExpansion,
 		projects,
 		notificationLogByWorkspaceId,
+		peerUnreadHandoffTaskIdsByWorkspaceId: effectivePeerUnreadHandoffTaskIdsByWorkspaceId,
 		currentProjectId,
 		isBoardScopeAllProjectsSelected,
 		selectedCardTaskId,

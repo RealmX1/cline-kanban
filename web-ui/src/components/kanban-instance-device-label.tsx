@@ -54,6 +54,19 @@ export function useIsTaskOwnedByAnotherKanbanInstance(workspaceId: string | null
 	return useOwningKanbanInstanceDeviceForTaskLabel(workspaceId)?.kind === "peer";
 }
 
+export function isOwningKanbanInstanceDeviceReadOnlyForCardMutations(
+	device: OwningKanbanInstanceDevice | null,
+): boolean {
+	if (!device || device.kind !== "peer") return false;
+	if (device.reachabilityStatus !== "reachable") return true;
+	if (device.peerProtocolVersionCompatible === false) return true;
+	return device.grantedPermissionLevel === "read" || device.grantedPermissionLevel == null;
+}
+
+export function useIsTaskOwnedByReadOnlyOrDisconnectedPeerInstance(workspaceId: string | null | undefined): boolean {
+	return isOwningKanbanInstanceDeviceReadOnlyForCardMutations(useOwningKanbanInstanceDeviceForTaskLabel(workspaceId));
+}
+
 // projects 每次广播都换引用：只按影响标注的字段重算，免得每张卡跟着每次广播重渲染。上次成功读取时间只在离线时
 // 显示，在线时不进签名（目录每 10 秒读一次，它每次都变）。
 function deviceLabelRelevantSignature(projects: readonly RuntimeProjectSummary[]): string {
@@ -67,6 +80,8 @@ function deviceLabelRelevantSignature(projects: readonly RuntimeProjectSummary[]
 						owner.displayName,
 						owner.reachabilityStatus,
 						owner.reachabilityStatus === "reachable" ? null : owner.lastSuccessfulReadAtEpochMs,
+						owner.grantedPermissionLevel ?? null,
+						owner.peerProtocolVersionCompatible ?? null,
 					]
 				: [project.id];
 		}),

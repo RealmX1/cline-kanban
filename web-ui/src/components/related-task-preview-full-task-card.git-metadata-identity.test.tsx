@@ -2,6 +2,7 @@ import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-w
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CrossProjectRecentlyActiveTaskSwitcherHostContextProvider } from "@/components/detail-panels/cross-project-recently-active-task-switcher-host-context";
 import { RelatedTaskPreviewFullTaskCard } from "@/components/related-task-preview-full-task-card";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { RuntimeCrossProjectTaskWorktreeGitMetadata } from "@/runtime/types";
@@ -206,5 +207,61 @@ describe("完整关联卡片的 Git 元数据身份隔离", () => {
 		await act(async () => root.render(null));
 		await act(async () => finishRead({ tasks: [gitMetadata(1_000)] }));
 		expect(getCrossProjectTaskWorktreeGitMetadataPollObservation("project-a", "same-id")).toBeNull();
+	});
+
+	it("远端关联预览卡使用所属对端的 defaultAgentId，不误套本机默认 Agent", async () => {
+		cardSnapshotError.columnId = "backlog";
+		const remoteWorkspaceId = "m2m2m2m2m2m2~cline-kanban";
+		await act(async () => {
+			root.render(
+				<TooltipProvider>
+					<CrossProjectRecentlyActiveTaskSwitcherHostContextProvider
+						value={{
+							defaultAgentId: "claude",
+							projects: [
+								{
+									id: remoteWorkspaceId,
+									name: "cline-kanban",
+									path: "/remote/cline-kanban",
+									availability: { status: "available" },
+									taskCounts: { backlog: 1, in_progress: 0, review: 0, validation: 0, trash: 0 },
+									inProgressTaskDetails: [],
+									crossProjectTaskSwitcherEntries: [],
+									owningPeerKanbanInstance: {
+										persistentKanbanInstanceId: "m2m2m2m2m2m2",
+										displayName: "M2",
+										reachabilityStatus: "reachable",
+										lastSuccessfulReadAtEpochMs: 1,
+										defaultAgentId: "codex",
+									},
+								},
+							],
+							notificationLogByWorkspaceId: {},
+							currentProjectId: "project-a",
+							isBoardScopeAllProjectsSelected: false,
+							focusedTaskInProject: null,
+							onOpenTaskInProject: vi.fn(),
+							onRequestPinCurrentProjectTaskToTaskPinboard: vi.fn(),
+							onUnpinCurrentProjectTaskFromTaskPinboard: vi.fn(),
+							onEditCurrentProjectTaskPinboardPinReason: vi.fn(),
+						}}
+					>
+						<RelatedTaskPreviewFullTaskCard
+							task={{
+								workUnitType: "kanban_board_card",
+								workspaceId: remoteWorkspaceId,
+								taskId: "same-id",
+								taskIncarnationCreatedAtEpochMs: 1_000,
+							}}
+							workspaceRepositoryPath="/remote/cline-kanban"
+							onOpen={() => {}}
+						/>
+					</CrossProjectRecentlyActiveTaskSwitcherHostContextProvider>
+				</TooltipProvider>,
+			);
+		});
+		const agentBadgeLabel = container.querySelector("[data-agent-badge]")?.getAttribute("aria-label") ?? "";
+		expect(agentBadgeLabel).toContain("Codex");
+		expect(agentBadgeLabel).not.toContain("Claude");
 	});
 });

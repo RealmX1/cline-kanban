@@ -15,6 +15,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 	currentProjectTaskCardsForRowExpansion,
 	projects,
 	notificationLogByWorkspaceId,
+	peerUnreadHandoffTaskIdsByWorkspaceId,
 	currentProjectId,
 	isBoardScopeAllProjectsSelected,
 	selectedCardTaskId,
@@ -33,6 +34,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 	currentProjectTaskCardsForRowExpansion: CrossProjectRecentlyActiveTaskSwitcherHostContextValue["currentProjectTaskCardsForRowExpansion"];
 	projects: RuntimeProjectSummary[];
 	notificationLogByWorkspaceId: Record<string, RuntimeNotificationFeedEntry[]>;
+	peerUnreadHandoffTaskIdsByWorkspaceId?: Record<string, string[]>;
 	currentProjectId: string | null;
 	isBoardScopeAllProjectsSelected: boolean;
 	selectedCardTaskId: string | null;
@@ -57,6 +59,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 			currentProjectTaskCardsForRowExpansion,
 			projects,
 			notificationLogByWorkspaceId,
+			peerUnreadHandoffTaskIdsByWorkspaceId,
 			currentProjectId,
 			isBoardScopeAllProjectsSelected,
 			focusedTaskInProject: pendingCrossProjectTaskOpen
@@ -80,6 +83,7 @@ export function useCrossProjectRecentlyActiveTaskSwitcherHost({
 			currentProjectId,
 			isBoardScopeAllProjectsSelected,
 			notificationLogByWorkspaceId,
+			peerUnreadHandoffTaskIdsByWorkspaceId,
 			onEditCurrentProjectTaskPinboardPinReason,
 			onOpenBacklogTaskEditorInProject,
 			onOpenRelationsVisualizationForTask,
