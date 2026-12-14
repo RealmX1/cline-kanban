@@ -112,6 +112,8 @@ export interface CreateProjectsApiDependencies {
 	readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries: (
 		request: RuntimeReadTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntriesRequest,
 	) => Promise<RuntimeCrossProjectTaskWorktreeGitMetadata[]>;
+	// 用户打开任务时通知运行时延展该任务主会话的空闲待命保留窗口（可选，单测可省略）。
+	onTaskOpenedByUser?: (workspaceId: string, taskId: string, openedAtMs: number) => void;
 	// 测试注入用；缺省 Date.now。
 	now?: () => number;
 }
@@ -524,6 +526,12 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 		recordTaskOpenedByUser: async (
 			input: RuntimeRecordTaskOpenedByUserRequest,
 		): Promise<RuntimeRecordTaskOpenedByUserResponse> => {
+			const openedAtMs = (deps.now ?? Date.now)();
+			// 无代次校验的打开请求立刻同步通知内存会话保护（仅匹配已加载工作区的活会话，未知工作区天然 no-op），
+			// 不等待磁盘索引读取与写队列，避免到期边界打开时被回收调度器抢杀。
+			if (input.taskIncarnationCreatedAtEpochMs === undefined) {
+				deps.onTaskOpenedByUser?.(input.workspaceId, input.taskId, openedAtMs);
+			}
 			// 只认已注册项目：账本按 workspace 目录落盘，未知 id 不该凭空造出一个目录。
 			const isRegisteredWorkspace = (await listWorkspaceIndexEntries()).some(
 				(entry) => entry.workspaceId === input.workspaceId,
@@ -532,6 +540,9 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 				return { recorded: false };
 			}
 			const record = async (write: () => Promise<boolean>): Promise<RuntimeRecordTaskOpenedByUserResponse> => {
+				if (input.taskIncarnationCreatedAtEpochMs !== undefined) {
+					deps.onTaskOpenedByUser?.(input.workspaceId, input.taskId, openedAtMs);
+				}
 				const recorded = await write();
 				if (recorded) {
 					// 「我最后打开」进 projects_updated 的跨项目切换面板条目；其他标签页 / origin 据此重排。
@@ -540,7 +551,7 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 				return { recorded };
 			};
 			if (input.taskIncarnationCreatedAtEpochMs === undefined)
-				return record(() => recordTaskLastOpenedByUser(input.workspaceId, input.taskId, (deps.now ?? Date.now)()));
+				return record(() => recordTaskLastOpenedByUser(input.workspaceId, input.taskId, openedAtMs));
 			return await withTaskLastOpenedByUserRecordWritesPaused([input.workspaceId], async () =>
 				lockedFileSystem.withLock(getWorkspaceDirectoryLockRequest(input.workspaceId), async () => {
 					const board = await loadWorkspaceBoardById(input.workspaceId);
@@ -549,11 +560,7 @@ export function createProjectsApi(deps: CreateProjectsApiDependencies): RuntimeT
 						.find((candidate) => candidate.id === input.taskId);
 					if (card?.createdAt !== input.taskIncarnationCreatedAtEpochMs) return { recorded: false };
 					return record(() =>
-						recordTaskLastOpenedByUserWithinPausedWrites(
-							input.workspaceId,
-							input.taskId,
-							(deps.now ?? Date.now)(),
-						),
+						recordTaskLastOpenedByUserWithinPausedWrites(input.workspaceId, input.taskId, openedAtMs),
 					);
 				}),
 			);

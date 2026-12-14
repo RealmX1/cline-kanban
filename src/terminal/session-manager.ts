@@ -129,6 +129,7 @@ import type {
 	RuntimeTaskTerminalDeliveryContention,
 	RuntimeTaskTurnCheckpoint,
 	RuntimeTerminalInputBoxStashResponse,
+	RuntimeTerminalWsExitReason,
 	TerminalDeliveryFailureReason,
 	TerminalDeliveryStatus,
 	TerminalInputBoxStashFidelity,
@@ -264,6 +265,7 @@ import {
 	validateAndMergeAntigravityStartupArguments,
 } from "./antigravity-additional-startup-arguments";
 import { readAntigravityStartupPromptEvidence } from "./antigravity-startup-prompt-evidence";
+import { readAntigravityTerminalComposerOccupancy } from "./antigravity-terminal-composer-occupancy";
 import {
 	type AntigravityTerminalStatus,
 	hasActiveAntigravityNativeBackgroundWork,
@@ -404,6 +406,7 @@ import {
 } from "./terminal-input-box-occupancy";
 import {
 	CLAUDE_TERMINAL_INPUT_BOX_GRAMMAR,
+	hasNonDimmedTerminalInputBoxContent,
 	locateTerminalInputBox,
 	readTerminalInputBox,
 	type TerminalInputBoxGrammar,
@@ -505,6 +508,10 @@ const TASK_CHAT_INPUT_DELIVERY_MAX_HUMAN_CONTENTION_YIELD_MS = 15_000;
 // 判据对争用分层的两个分支恰好都对：框非空 + 刚敲过 = 人正在打，绝不动他的框；
 // 框非空 + 很久没敲 = 人走开了、留了半句残字在框里，此时自动暂存抢占才是对他有利的处理。
 const HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS = 5 * 60_000;
+// 人类打开任务、切回可见终端或持续打字时，每 60 秒至多推进一次持久化的待命起点，避免逐键触发 summary/账本写入风暴；
+// 节流窗口内的新活动保存在内存 lastUserInputAt / lastUserPresenceAt 中，并在回收前预检与同步门禁中实时生效。
+const USER_ACTIVITY_IDLE_RETENTION_REANCHOR_THROTTLE_MS = 60_000;
+const HUMAN_ACTIVITY_RECLAMATION_DEFERRAL_LOG_INTERVAL_MS = 10 * 60_000;
 // 争用抢占连续被**同一个** outcome 拒绝多少次之后当场收尾（转终态
 // delivery_failed{terminal_input_box_contended_but_unstashable}），而不是继续把让路预算耗满。
 //
@@ -1790,6 +1797,11 @@ export class TerminalSessionManager implements TerminalSessionService {
 	private readonly claudeCodeUserInterruptionProbeListeners = new Set<(summary: RuntimeTaskSessionSummary) => void>();
 	private readonly claudeCodeUserInterruptionProbeTimersByTaskId = new Map<string, ReturnType<typeof setTimeout>[]>();
 	private readonly terminalProcessesWithStopRequested = new WeakSet<ActiveProcessState>();
+	private readonly terminalProcessesStoppedForInactivityReclamation = new WeakSet<ActiveProcessState>();
+	private readonly humanActivityReclamationDeferralLastLoggedAtByActiveProcess = new WeakMap<
+		ActiveProcessState,
+		number
+	>();
 	private readonly antigravityBackgroundReclamationDeferralLastLoggedAtByActiveProcess = new WeakMap<
 		ActiveProcessState,
 		number
@@ -5172,6 +5184,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			return null;
 		}
 		const summary = updateSummary(entry, { agentSessionRuntimeReclamationOutcome: outcome });
+		for (const listener of entry.listeners.values()) {
+			listener.onState?.(cloneSummary(summary));
+		}
 		this.emitSummary(summary);
 		return cloneSummary(summary);
 	}
@@ -5632,6 +5647,20 @@ export class TerminalSessionManager implements TerminalSessionService {
 		detectFreshSubstantiveAgentOutputFromStripped(agentOutputSubstanceMemory, screenTextAfterCatchUp);
 		const outputTransitionDetection =
 			adoptsTaskAgentSession && agentId !== null ? resolveAgentOutputTransitionDetectionForAgentId(agentId) : {};
+		const carriedUncommittedInputTurnSequence =
+			typeof carriedFields?.lastUncommittedInputTurnSequence === "number"
+				? carriedFields.lastUncommittedInputTurnSequence
+				: null;
+		const adoptedInputBoxOccupancyTracker = createTerminalInputBoxOccupancyTrackerState("unknown");
+		if (
+			carriedUncommittedInputTurnSequence !== null &&
+			carriedUncommittedInputTurnSequence === (summaryChoice.summary.agentResponseGenerationTurnSequence ?? 0)
+		) {
+			// 热接管保留旧运行时已确认的本回合未发草稿保护，同时维持 unknown 空基线语义；
+			// 置位非空白标记以便 Claude / Codex / Antigravity 在用户清框后仍可经 3 拍读屏空框自愈。
+			adoptedInputBoxOccupancyTracker.hasUncommittedInputFromInputSideByteTracking = true;
+			adoptedInputBoxOccupancyTracker.compositionHasEverContainedNonWhitespaceCharacterFromInputSideByteTracking = true;
+		}
 		const active: ActiveProcessState = {
 			session: adoptedHandle,
 			workspaceTrustBuffer:
@@ -5664,6 +5693,12 @@ export class TerminalSessionManager implements TerminalSessionService {
 			pendingOutputAnalysisText: "",
 			outputAnalysisFlushTimer: null,
 			lastUserInputAt: carriedFields?.lastUserInputAt ?? null,
+			lastUserPresenceAt: carriedFields?.lastUserPresenceAt ?? null,
+			lastUncommittedInputTurnSequence:
+				carriedUncommittedInputTurnSequence !== null &&
+				carriedUncommittedInputTurnSequence === (summaryChoice.summary.agentResponseGenerationTurnSequence ?? 0)
+					? carriedUncommittedInputTurnSequence
+					: null,
 			agentOutputSubstanceMemory,
 			lastSubstantiveOutputAnalysisAt: null,
 			deferredSubstantiveOutputAnalysisText: "",
@@ -5677,8 +5712,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			submitConfirmGeneration: 0,
 			ptyOutputChunkArrivalSequenceNumber: 0,
 			programmaticDeliveryReceipt: null,
-			// 接管前的输入字节没有重放进账本；必须保留未知态，直到观察到明确提交或清空。
-			inputBoxOccupancyTracker: createTerminalInputBoxOccupancyTrackerState("unknown"),
+			// 接管前的输入字节没有重放进账本；必须保留未知态，直到观察到明确提交或清空（已确认的本回合草稿闩随上文恢复）。
+			inputBoxOccupancyTracker: adoptedInputBoxOccupancyTracker,
 			hasEverLocatedTerminalInputBoxOnScreen: carriedFields?.hasEverLocatedTerminalInputBoxOnScreen ?? false,
 			terminalSessionIncarnationToken: randomUUID(),
 			terminalSessionIncarnationSpawnedAtEpochMs: adoptionCandidate.spawnedAtEpochMs,
@@ -7622,6 +7657,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			pendingOutputAnalysisText: "",
 			outputAnalysisFlushTimer: null,
 			lastUserInputAt: null,
+			lastUserPresenceAt: null,
+			lastUncommittedInputTurnSequence: null,
 			agentOutputSubstanceMemory: createAgentOutputSubstanceMemory(),
 			lastSubstantiveOutputAnalysisAt: null,
 			deferredSubstantiveOutputAnalysisText: "",
@@ -8433,11 +8470,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 			resolveSessionFacets(entry.summary).turnOwner === "user" &&
 			!isParkedAwaitingDispatchedBackgroundWork(entry.summary)
 		) {
+			const previousIdleRetentionStarted = entry.summary.currentAgentProcessUserTurnIdleRetentionStarted ?? null;
 			updateSummary(entry, {
 				currentAgentProcessUserTurnIdleRetentionStarted: {
+					...(previousIdleRetentionStarted ?? {}),
 					stoppedAt: backgroundWorkClearedAtMs,
+					...(previousIdleRetentionStarted
+						? {
+								initialStoppedAt:
+									previousIdleRetentionStarted.initialStoppedAt ?? previousIdleRetentionStarted.stoppedAt,
+							}
+						: {}),
 					signalConfidence:
-						entry.summary.currentAgentProcessUserTurnIdleRetentionStarted?.signalConfidence ??
+						previousIdleRetentionStarted?.signalConfidence ??
 						deriveAgentResponseGenerationStopSignalConfidence(entry.summary),
 					turnSequence: entry.summary.agentResponseGenerationTurnSequence ?? 0,
 				},
@@ -8681,9 +8726,13 @@ export class TerminalSessionManager implements TerminalSessionService {
 					})
 				: summary;
 
+		const exitReason: RuntimeTerminalWsExitReason | undefined =
+			this.terminalProcessesStoppedForInactivityReclamation.has(currentActive)
+				? "inactivity_reclamation"
+				: undefined;
 		for (const taskListener of currentEntry.listeners.values()) {
 			taskListener.onState?.(cloneSummary(summaryAtExit));
-			taskListener.onExit?.(event.exitCode);
+			taskListener.onExit?.(event.exitCode, exitReason ? { reason: exitReason } : undefined);
 		}
 		currentEntry.active = null;
 		this.emitSummary(summaryAtExit);
@@ -8984,6 +9033,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			pendingOutputAnalysisText: "",
 			outputAnalysisFlushTimer: null,
 			lastUserInputAt: null,
+			lastUserPresenceAt: null,
+			lastUncommittedInputTurnSequence: null,
 			agentOutputSubstanceMemory: createAgentOutputSubstanceMemory(),
 			lastSubstantiveOutputAnalysisAt: null,
 			deferredSubstantiveOutputAnalysisText: "",
@@ -9186,7 +9237,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			isKimiWorkspaceTrustNavigationOrConfirmationInput(data.toString("utf8"))
 		) {
 			// 信任确认不是替代正文，也不是一条用户消息。等原生横幅和 composer 真正就绪后续发待发正文。
-			entry.active.lastUserInputAt = now();
+			const inputAtMs = now();
+			entry.active.lastUserInputAt = inputAtMs;
+			entry.active.lastUserPresenceAt = Math.max(entry.active.lastUserPresenceAt ?? 0, inputAtMs);
 			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
 			return cloneSummary(entry.summary);
 		}
@@ -9203,7 +9256,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 			if (inputText.includes("\r") || inputText.includes("\n")) {
 				entry.active.workspaceTrustBuffer = "";
 			}
-			entry.active.lastUserInputAt = now();
+			const inputAtMs = now();
+			entry.active.lastUserInputAt = inputAtMs;
+			entry.active.lastUserPresenceAt = Math.max(entry.active.lastUserPresenceAt ?? 0, inputAtMs);
 			this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", data);
 			return cloneSummary(entry.summary);
 		}
@@ -9215,17 +9270,29 @@ export class TerminalSessionManager implements TerminalSessionService {
 			entry.active,
 			++this.humanTerminalInputMutationSequenceNumber,
 		);
-		// 记录用户手动输入时刻，用于抑制自动续跑注入打断正在打字的用户。
-		entry.active.lastUserInputAt = now();
+		// 记录用户手动输入时刻，用于抑制自动续跑注入打断正在打字的用户及延展空闲保留窗口。
+		const inputAtMs = now();
+		entry.active.lastUserInputAt = inputAtMs;
+		entry.active.lastUserPresenceAt = Math.max(entry.active.lastUserPresenceAt ?? 0, inputAtMs);
 		// 输入侧字节跟踪：维护「框里有没有未提交内容」并给被 TUI 折叠掉的粘贴留原文账本。
 		// 必须在 session.write 之前记：这是纯内存计算，放前面才能保证「字节已进 PTY 但账没记上」
 		// 这个窗口不存在——争用判定与 Ctrl+S 取文都读这本账，漏一段就是把人类内容判丢。
+		const wasInputBoxNonEmptyBefore =
+			entry.active.inputBoxOccupancyTracker.hasUncommittedInputFromInputSideByteTracking;
 		const inputObservation = recordTerminalInputBytesIntoOccupancyTracker(
 			entry.active.inputBoxOccupancyTracker,
 			data,
 			entry.active.lastUserInputAt,
 			entry.summary.agentId === "antigravity" ? { additionalSubmissionEscapeSequences: ["\u001bm"] } : undefined,
 		);
+		if (!entry.active.inputBoxOccupancyTracker.hasUncommittedInputFromInputSideByteTracking) {
+			entry.active.lastUncommittedInputTurnSequence = null;
+		} else if (inputObservation.contentInputObserved || !wasInputBoxNonEmptyBefore) {
+			// 仅当本次输入确实产生了正文/换行/粘贴或首次置位非空时才归属到当前回合；
+			// 导航键/退格/普通转义序列不得把旧回合单键模态确认的残留闩提拔为本回合草稿。
+			entry.active.lastUncommittedInputTurnSequence = entry.summary.agentResponseGenerationTurnSequence ?? 0;
+		}
+		this.reanchorCurrentProcessIdleRetentionForUserActivity(entry, inputAtMs);
 		if (editorBridge && inputObservation.externalEditorShortcutObserved)
 			reserveCodexDraftEditorInvocation(editorBridge, { origin: "manual", invocationId: randomUUID() });
 		// 原始 Enter 只唤醒读取；空输入、菜单确认与换行不创建可见的提交候选。
@@ -9414,6 +9481,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 						confirmedAtMs: Date.now(),
 					});
 					resetTerminalInputBoxOccupancyTrackerComposition(active.inputBoxOccupancyTracker);
+					active.lastUncommittedInputTurnSequence = null;
 				}
 				releaseCodexDraftEditorReservation(bridge, operation.operationId);
 			}
@@ -9551,8 +9619,10 @@ export class TerminalSessionManager implements TerminalSessionService {
 				);
 			},
 		});
-		if (this.entries.get(request.taskId)?.active === active && result.outcome === "stashed_into_prompt_library")
+		if (this.entries.get(request.taskId)?.active === active && result.outcome === "stashed_into_prompt_library") {
 			resetTerminalInputBoxOccupancyTrackerComposition(active.inputBoxOccupancyTracker);
+			active.lastUncommittedInputTurnSequence = null;
+		}
 		this.codexDraftStashRecoveryTaskIds.add(request.taskId);
 		if (result.outcome === "prompt_library_write_failed")
 			this.requestCapturedCodexDraftPromptRecoveryOnce(
@@ -9591,18 +9661,23 @@ export class TerminalSessionManager implements TerminalSessionService {
 	async resolveTaskTerminalInputBoxOccupancy(taskId: string): Promise<TerminalInputBoxOccupancy | null> {
 		const entry = this.entries.get(taskId);
 		const active = entry?.active;
-		if (!entry || !active) {
+		if (!entry || !active || !active.inputBoxOccupancyTracker) {
 			return null;
 		}
 		const boxGrammar = resolveTerminalInputBoxGrammar(entry.summary.agentId);
 		const mirror = entry.terminalStateMirror;
+		const readsDimmedComposer = entry.summary.agentId === "codex" || entry.summary.agentId === "antigravity";
 		const screen =
-			mirror && (boxGrammar || entry.summary.agentId === "codex")
-				? await mirror.getScreenSnapshot({ includeDimmedTextColumnRanges: entry.summary.agentId === "codex" })
+			mirror && (boxGrammar || readsDimmedComposer)
+				? await mirror.getScreenSnapshot({ includeDimmedTextColumnRanges: true })
 				: null;
 		const inputBoxReading = screen && boxGrammar ? readTerminalInputBox(screen, boxGrammar) : null;
-		const codexOccupancy =
-			screen && entry.summary.agentId === "codex" ? readCodexTerminalComposerOccupancy(screen) : "unreadable";
+		const composerOccupancy =
+			screen && entry.summary.agentId === "codex"
+				? readCodexTerminalComposerOccupancy(screen)
+				: screen && entry.summary.agentId === "antigravity"
+					? readAntigravityTerminalComposerOccupancy(screen)
+					: "unreadable";
 		// 读屏要排进镜像的 operationQueue，这段 await 会跨越宏任务边界：期间 PTY 可能退出（exit handler
 		// 把 entry.active 置 null）、或被用户 refresh 换成新 incarnation（startTaskSession 把 active 与
 		// terminalStateMirror 一起换新）。所以在 await 前捕获 active，await 后复查它仍是当前这条命——
@@ -9626,17 +9701,19 @@ export class TerminalSessionManager implements TerminalSessionService {
 			now() - active.lastUserInputAt >= HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS;
 		if (
 			reconcileInputSideOccupancyLatchAgainstConfirmedEmptyScreenReading(active.inputBoxOccupancyTracker, {
-				screenReadingLocatedInputBox: inputBoxReading !== null || codexOccupancy !== "unreadable",
+				screenReadingLocatedInputBox: inputBoxReading !== null || composerOccupancy !== "unreadable",
 				// 判据是**一个字符都没有**，不是 trim 之后为空。读屏侧已经剥掉行尾空白、并丢掉尾部空逻辑行，
 				// 所以再 trim 一次等于把「用户只敲了空格 / 只按了几下 Shift+Enter」也认成空框——而那两种
 				// 情况下输入侧闩是对的（框里确实有他未提交的组合），复位之后程序化投递会把 paste 接在
 				// 那段空白后面一并提交掉。真正空的框读回来就是空串（terminal-input-box-reader 的
 				// 「空框读成空文本」用例钉着这一点，真机探针也复核过 textLength=0）。
 				screenReadingSaysInputBoxIsEmpty:
-					(inputBoxReading !== null && inputBoxReading.text.length === 0) || codexOccupancy === "empty",
+					(inputBoxReading !== null && inputBoxReading.text.length === 0) || composerOccupancy === "empty",
 				humanIsAbsentFromThisTerminal,
+				screenReadingDistinguishesWhitespaceFromEmpty: readsDimmedComposer,
 			})
 		) {
+			active.lastUncommittedInputTurnSequence = null;
 			// 这条日志是这次自愈的唯一痕迹，必须留：它同时说明「之前那些争用判定是闩死造成的」。
 			logTuiFreezeWarning(
 				`[tui-freeze] terminal-input-box-occupancy-latch-reconciled taskId=${taskId} ` +
@@ -9647,11 +9724,20 @@ export class TerminalSessionManager implements TerminalSessionService {
 			trackerState: active.inputBoxOccupancyTracker,
 			inputBoxReading,
 		});
-		if (entry.summary.agentId !== "codex") return occupancy;
-		const screenReadingSaysNonEmpty = codexOccupancy === "unreadable" ? null : codexOccupancy === "nonempty";
+		if (!readsDimmedComposer) {
+			return {
+				...occupancy,
+				screenReadingHasNonDimmedContent:
+					screen && inputBoxReading && boxGrammar
+						? hasNonDimmedTerminalInputBoxContent(screen, inputBoxReading, boxGrammar)
+						: null,
+			};
+		}
+		const screenReadingSaysNonEmpty = composerOccupancy === "unreadable" ? null : composerOccupancy === "nonempty";
 		return {
 			...occupancy,
 			screenReadingSaysNonEmpty,
+			screenReadingHasNonDimmedContent: screenReadingSaysNonEmpty,
 			hasUncommittedInput: occupancy.inputSideByteTrackingSaysNonEmpty || screenReadingSaysNonEmpty === true,
 		};
 	}
@@ -9986,6 +10072,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!this.writeAdmittedTaskTerminalBytes(taskId, entry.active, "new_task_input", TERMINAL_STASH_KEY_SEQUENCE))
 			return false;
 		resetTerminalInputBoxOccupancyTrackerComposition(entry.active.inputBoxOccupancyTracker);
+		entry.active.lastUncommittedInputTurnSequence = null;
 		return true;
 	}
 
@@ -10369,15 +10456,162 @@ export class TerminalSessionManager implements TerminalSessionService {
 		return { summaryBeforeRead, observation };
 	}
 
+	noteUserActivityForIdleRetention(
+		taskId: string,
+		_source: "task_opened" | "terminal_viewer_visible",
+		observedAtMs = now(),
+	): void {
+		const entry = this.entries.get(taskId);
+		const active = entry?.active;
+		if (!entry || !active) return;
+		active.lastUserPresenceAt = Math.max(active.lastUserPresenceAt ?? 0, observedAtMs);
+		this.reanchorCurrentProcessIdleRetentionForUserActivity(entry, active.lastUserPresenceAt);
+	}
+
+	private resolveLatestHumanActivityAt(active: ActiveProcessState): number | null {
+		const lastInputAt = typeof active.lastUserInputAt === "number" ? active.lastUserInputAt : null;
+		const lastPresenceAt = typeof active.lastUserPresenceAt === "number" ? active.lastUserPresenceAt : null;
+		if (lastInputAt === null) return lastPresenceAt;
+		if (lastPresenceAt === null) return lastInputAt;
+		return Math.max(lastInputAt, lastPresenceAt);
+	}
+
+	private hasCurrentTurnUncommittedInputFromInputSideByteTracking(
+		entry: SessionEntry,
+		active: ActiveProcessState,
+	): boolean {
+		return (
+			active.inputBoxOccupancyTracker?.hasUncommittedInputFromInputSideByteTracking === true &&
+			active.lastUncommittedInputTurnSequence === (entry.summary.agentResponseGenerationTurnSequence ?? 0)
+		);
+	}
+
+	// 只推进本代进程的待命保留起点（currentAgentProcessUserTurnIdleRetentionStarted.stoppedAt），
+	// 绝不篡改 lastEffectiveAgentConversationActivityObservation 或 lastAgentConversationUserHandoffObservation。
+	private reanchorCurrentProcessIdleRetentionForUserActivity(
+		entry: SessionEntry,
+		observedAtMs: number,
+		options?: { force?: boolean },
+	): boolean {
+		if (
+			!entry.active ||
+			!isAgentSessionRetentionDeadlineBearing(entry.summary) ||
+			isParkedAwaitingDispatchedBackgroundWork(entry.summary)
+		) {
+			return false;
+		}
+		const currentStarted = resolveCurrentAgentProcessUserTurnIdleRetentionStarted(entry.summary) ?? null;
+		if (currentStarted !== null && observedAtMs <= currentStarted.stoppedAt) {
+			return false;
+		}
+		if (
+			!options?.force &&
+			currentStarted !== null &&
+			observedAtMs - currentStarted.stoppedAt < USER_ACTIVITY_IDLE_RETENTION_REANCHOR_THROTTLE_MS
+		) {
+			return false;
+		}
+		const summary = updateSummary(entry, {
+			currentAgentProcessUserTurnIdleRetentionStarted: {
+				...(currentStarted ?? {}),
+				stoppedAt: observedAtMs,
+				...(currentStarted
+					? { initialStoppedAt: currentStarted.initialStoppedAt ?? currentStarted.stoppedAt }
+					: {}),
+				signalConfidence:
+					currentStarted?.signalConfidence ?? deriveAgentResponseGenerationStopSignalConfidence(entry.summary),
+				turnSequence: entry.summary.agentResponseGenerationTurnSequence ?? 0,
+			},
+		});
+		for (const listener of entry.listeners.values()) {
+			listener.onState?.(cloneSummary(summary));
+		}
+		this.emitSummary(summary);
+		return true;
+	}
+
+	private logHumanActivityReclamationDeferral(
+		taskId: string,
+		entry: SessionEntry,
+		active: ActiveProcessState,
+		eventName: "human-activity-reclamation-deferred" | "human-uncommitted-input-reclamation-deferred",
+		reason: string,
+	): void {
+		const nowMs = now();
+		const lastLoggedAt = this.humanActivityReclamationDeferralLastLoggedAtByActiveProcess.get(active);
+		if (lastLoggedAt !== undefined && nowMs - lastLoggedAt < HUMAN_ACTIVITY_RECLAMATION_DEFERRAL_LOG_INTERVAL_MS) {
+			return;
+		}
+		this.humanActivityReclamationDeferralLastLoggedAtByActiveProcess.set(active, nowMs);
+		logTuiFreezeWarning(
+			`[tui-freeze] ${eventName} taskId=${taskId} agentId=${entry.summary.agentId ?? "unknown"} reason=${reason}`,
+		);
+	}
+
 	async inspectNativeExecutionBeforeReviewSessionReclamation(
 		taskId: string,
+		options?: { mode?: "reclamation_sweep" | "handover_orphan_deadline" },
 	): Promise<"allow_reclamation" | "defer_reclamation"> {
+		const mode = options?.mode ?? "reclamation_sweep";
 		const workspaceId = this.terminalSessionManagerOptions.automaticFailureContinuationWorkspaceId;
 		if (workspaceId && (await hasSessionOwnedBackgroundAgentExecutionRequiringRetention({ workspaceId, taskId }))) {
 			return "defer_reclamation";
 		}
 		const entry = this.entries.get(taskId);
-		if (!entry?.active) return "allow_reclamation";
+		const active = entry?.active;
+		if (!entry || !active) return "allow_reclamation";
+		// 全 PTY agent 共用的人类活动与未发草稿保护（位于 agent 专属分支之前）：
+		// 1) 把节流窗口内尚未刷盘的人类打开/键入重锚立即落进 summary；
+		// 2) 最近 5 分钟内刚敲过键盘绝不在线回收（热交接模式下改为下界钳制，不永久清除孤儿期限）；
+		// 3) 框内仍有未提交草稿绝不回收（Claude / Codex / Antigravity 同步运行读屏空框自愈与非 dim 真草稿识别）。
+		const latestHumanActivityAt = this.resolveLatestHumanActivityAt(active);
+		const currentIdleRetentionStarted = resolveCurrentAgentProcessUserTurnIdleRetentionStarted(entry.summary) ?? null;
+		if (
+			!isParkedAwaitingDispatchedBackgroundWork(entry.summary) &&
+			latestHumanActivityAt !== null &&
+			(currentIdleRetentionStarted === null || latestHumanActivityAt > currentIdleRetentionStarted.stoppedAt)
+		) {
+			if (this.reanchorCurrentProcessIdleRetentionForUserActivity(entry, latestHumanActivityAt, { force: true })) {
+				if (mode === "reclamation_sweep") {
+					this.logHumanActivityReclamationDeferral(
+						taskId,
+						entry,
+						active,
+						"human-activity-reclamation-deferred",
+						"flushed_pending_user_activity_reanchor",
+					);
+					return "defer_reclamation";
+				}
+			}
+		}
+		if (
+			mode === "reclamation_sweep" &&
+			typeof active.lastUserInputAt === "number" &&
+			now() - active.lastUserInputAt < HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS
+		) {
+			this.logHumanActivityReclamationDeferral(
+				taskId,
+				entry,
+				active,
+				"human-activity-reclamation-deferred",
+				"recent_terminal_keyboard_input",
+			);
+			return "defer_reclamation";
+		}
+		const occupancy = await this.resolveTaskTerminalInputBoxOccupancy(taskId);
+		if (entry.active !== active) return "defer_reclamation";
+		const hasCurrentTurnInputSideDraft = this.hasCurrentTurnUncommittedInputFromInputSideByteTracking(entry, active);
+		const hasVerifiedComposerScreenDraft = occupancy?.screenReadingHasNonDimmedContent === true;
+		if (hasCurrentTurnInputSideDraft || hasVerifiedComposerScreenDraft) {
+			this.logHumanActivityReclamationDeferral(
+				taskId,
+				entry,
+				active,
+				"human-uncommitted-input-reclamation-deferred",
+				hasCurrentTurnInputSideDraft ? "input_side_uncommitted_draft" : "screen_verified_uncommitted_draft",
+			);
+			return "defer_reclamation";
+		}
 		switch (entry.summary.agentId) {
 			case "codex":
 				return await this.inspectCodexNativeTurnForActiveEntry(taskId, entry);
@@ -10441,6 +10675,21 @@ export class TerminalSessionManager implements TerminalSessionService {
 		if (!isAgentSessionRetentionDeadlineBearing(entry.summary)) return false;
 		const active = entry.active;
 		if (!active) return true;
+		if (record.retentionAnchorKind === "agent_response_generation_stopped") {
+			const latestHumanActivityAt = this.resolveLatestHumanActivityAt(active);
+			if (latestHumanActivityAt !== null && latestHumanActivityAt > record.retentionAnchorAt) {
+				return false;
+			}
+		}
+		if (
+			typeof active.lastUserInputAt === "number" &&
+			now() - active.lastUserInputAt < HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS
+		) {
+			return false;
+		}
+		if (this.hasCurrentTurnUncommittedInputFromInputSideByteTracking(entry, active)) {
+			return false;
+		}
 		if (entry.summary.agentId === "antigravity") {
 			if (
 				isAntigravityTerminalStateActiveExecution(active.antigravityLastTerminalState) ||
@@ -10745,7 +10994,8 @@ export class TerminalSessionManager implements TerminalSessionService {
 			summary.runtimeSessionIncarnationId &&
 			Number.isFinite(stopObservedAtMs) &&
 			stopObservedAtMs >= (summary.startedAt ?? 0) &&
-			stopObservedAtMs >= (retention.latestCodexStopHookBoundary?.observedAtMs ?? retention.stoppedAt)
+			stopObservedAtMs >=
+				(retention.latestCodexStopHookBoundary?.observedAtMs ?? retention.initialStoppedAt ?? retention.stoppedAt)
 		) {
 			summary = updateSummary(entry, {
 				currentAgentProcessUserTurnIdleRetentionStarted: {
@@ -12578,6 +12828,7 @@ export class TerminalSessionManager implements TerminalSessionService {
 		taskId: string,
 		gracefulTimeoutMs = 2_000,
 		preservesPendingNativeIdentityRecovery = false,
+		options?: { exitReason?: RuntimeTerminalWsExitReason },
 	): Promise<void> {
 		const entry = this.entries.get(taskId);
 		if (!entry) {
@@ -12606,6 +12857,9 @@ export class TerminalSessionManager implements TerminalSessionService {
 		clearSubmitConfirmTimer(active);
 		discardPendingOutputAnalysis(active);
 		this.terminalProcessesWithStopRequested.add(active);
+		if (options?.exitReason === "inactivity_reclamation") {
+			this.terminalProcessesStoppedForInactivityReclamation.add(active);
+		}
 		const interruptedMidWork =
 			entry.restartRequest?.kind !== "shell" &&
 			entry.summary.agentId !== null &&
@@ -13062,13 +13316,45 @@ export class TerminalSessionManager implements TerminalSessionService {
 			}
 			let orphanReclamationEligibleAt = input.readHostedSessionOrphanReclamationEligibleAtEpochMs(entry.summary);
 			if (orphanReclamationEligibleAt !== null) {
+				const initialOrphanReclamationEligibleAt = orphanReclamationEligibleAt;
+				const initialRetentionStarted =
+					resolveCurrentAgentProcessUserTurnIdleRetentionStarted(entry.summary) ?? null;
+				const initialIncarnationId = entry.summary.runtimeSessionIncarnationId;
+				const initialTurnSequence = entry.summary.agentResponseGenerationTurnSequence ?? 0;
 				try {
-					const eligibility = await this.inspectNativeExecutionBeforeReviewSessionReclamation(taskId);
+					const eligibility = await this.inspectNativeExecutionBeforeReviewSessionReclamation(taskId, {
+						mode: "handover_orphan_deadline",
+					});
 					// 原生补证可能纠正误判、换代或推进回合；必须重新核对同一条 live 账本。
-					orphanReclamationEligibleAt =
-						eligibility === "allow_reclamation"
-							? input.readHostedSessionOrphanReclamationEligibleAtEpochMs(entry.summary)
-							: null;
+					if (eligibility !== "allow_reclamation") {
+						orphanReclamationEligibleAt = null;
+					} else {
+						const refreshedEligibleAt = input.readHostedSessionOrphanReclamationEligibleAtEpochMs(entry.summary);
+						if (refreshedEligibleAt !== null) {
+							orphanReclamationEligibleAt = refreshedEligibleAt;
+						} else {
+							const updatedRetentionStarted =
+								resolveCurrentAgentProcessUserTurnIdleRetentionStarted(entry.summary) ?? null;
+							const shiftedBySameTurnReanchor =
+								initialRetentionStarted !== null &&
+								updatedRetentionStarted !== null &&
+								entry.summary.runtimeSessionIncarnationId === initialIncarnationId &&
+								(entry.summary.agentResponseGenerationTurnSequence ?? 0) === initialTurnSequence &&
+								updatedRetentionStarted.stoppedAt > initialRetentionStarted.stoppedAt &&
+								isAgentSessionRetentionDeadlineBearing(entry.summary) &&
+								!isParkedAwaitingDispatchedBackgroundWork(entry.summary);
+							orphanReclamationEligibleAt = shiftedBySameTurnReanchor
+								? initialOrphanReclamationEligibleAt +
+									(updatedRetentionStarted.stoppedAt - initialRetentionStarted.stoppedAt)
+								: null;
+						}
+						if (orphanReclamationEligibleAt !== null && typeof active.lastUserInputAt === "number") {
+							orphanReclamationEligibleAt = Math.max(
+								orphanReclamationEligibleAt,
+								active.lastUserInputAt + HUMAN_PRESENT_AT_TERMINAL_ACTIVE_WINDOW_MS,
+							);
+						}
+					}
 				} catch (error) {
 					orphanReclamationEligibleAt = null;
 					logTuiFreezeWarning(

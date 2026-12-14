@@ -723,3 +723,129 @@ describe("最新全局待命时间先于到期判定", () => {
 		expect((await scheduler.runSweepNow()).reclaimedCount).toBe(1);
 	});
 });
+
+describe("同回合待命起点重锚不触发 sweep 误作废", () => {
+	it("sweep 读到旧快照但 summary 同回合已向后重锚时直接跳过且不调用 supersede", async () => {
+		const harness = createHarness();
+		harness.records = [makeRecord({ retentionAnchorAt: NOW - ONE_HOUR_MS, reclamationEligibleAt: NOW })];
+		harness.summaryByTaskId.set(
+			"task-a",
+			makeDeadlineBearingSummary({
+				currentAgentProcessUserTurnIdleRetentionStarted: {
+					stoppedAt: NOW - 5 * 60_000,
+					signalConfidence: "harness_turn_complete",
+					turnSequence: 1,
+				},
+			}),
+		);
+		const scheduler = createScheduler(harness);
+		const result = await scheduler.runSweepNow();
+		expect(result.reclaimedCount).toBe(0);
+		expect(result.supersededStaleCount).toBe(0);
+		expect(harness.supersededTaskIds).toHaveLength(0);
+		expect(harness.records[0]?.reclamationState).toBe("grace_running");
+	});
+
+	it("pre-reclaim 补证期间同回合重锚待命起点时直接跳过且不作废新期限", async () => {
+		const harness = createHarness();
+		harness.records = [makeRecord({ retentionAnchorAt: NOW - ONE_HOUR_MS, reclamationEligibleAt: NOW })];
+		harness.summaryByTaskId.set("task-a", makeDeadlineBearingSummary());
+		const scheduler = createScheduler(harness, {
+			inspectNativeTurnExecutionBeforeReviewReclamation: async () => {
+				harness.summaryByTaskId.set(
+					"task-a",
+					makeDeadlineBearingSummary({
+						currentAgentProcessUserTurnIdleRetentionStarted: {
+							stoppedAt: NOW - 10_000,
+							signalConfidence: "harness_turn_complete",
+							turnSequence: 1,
+						},
+					}),
+				);
+				return "defer_reclamation";
+			},
+		});
+		const result = await scheduler.runSweepNow();
+		expect(result.reclaimedCount).toBe(0);
+		expect(result.supersededStaleCount).toBe(0);
+		expect(harness.supersededTaskIds).toHaveLength(0);
+		expect(harness.records[0]?.reclamationState).toBe("grace_running");
+	});
+
+	it("同回合重锚写盘曾短暂失败导致磁盘漂移时，sweep 自愈补写新期限并在新期限到期后正常回收", async () => {
+		const harness = createHarness();
+		const reanchoredStoppedAt = NOW - ONE_HOUR_MS - 30_000;
+		harness.records = [
+			makeRecord({
+				retentionAnchorAt: NOW - 2 * ONE_HOUR_MS,
+				reclamationEligibleAt: NOW - ONE_HOUR_MS,
+			}),
+		];
+		harness.summaryByTaskId.set(
+			"task-a",
+			makeDeadlineBearingSummary({
+				currentAgentProcessUserTurnIdleRetentionStarted: {
+					stoppedAt: reanchoredStoppedAt,
+					signalConfidence: "harness_turn_complete",
+					turnSequence: 1,
+				},
+			}),
+		);
+		const recordRetentionDeadline = vi.fn(
+			async (
+				_workspaceId: string,
+				input: { retentionAnchorAt: number; reclamationEligibleAt: number; recordedAt: number },
+			) => {
+				harness.records[0] = {
+					...harness.records[0],
+					retentionAnchorAt: input.retentionAnchorAt,
+					reclamationEligibleAt: input.reclamationEligibleAt,
+					updatedAt: input.recordedAt,
+				};
+				return harness.records[0];
+			},
+		);
+		const scheduler = createAgentSessionInactivityReclamationScheduler({
+			now: () => NOW,
+			readUserTurnIdleProcessRetentionDurationMinutes: async () => 60,
+			getTaskSessionSummary: (_ws, taskId) => harness.summaryByTaskId.get(taskId) ?? null,
+			reclaimAgentSession: async (request) => {
+				harness.reclaimRequests.push(request);
+				return successOutcome(request);
+			},
+			readAllDeadlineRecords: async () => ({ [WORKSPACE_ID]: harness.records }),
+			refreshUserTurnIdleProcessRetentionDeadline: async (_ws, recordId, minutes, nowMs) => {
+				const found = harness.records.find((r) => r.recordId === recordId);
+				if (!found) return null;
+				found.reclamationEligibleAt = found.retentionAnchorAt + minutes * 60_000;
+				found.updatedAt = nowMs;
+				return found;
+			},
+			recordRetentionDeadline: recordRetentionDeadline as never,
+			updateReclamationProgress: async (_ws, recordId, patch) => {
+				const found = harness.records.find((r) => r.recordId === recordId);
+				if (!found) return null;
+				found.reclamationState = patch.reclamationState;
+				return found;
+			},
+			supersedeRetentionDeadlines: async (_ws, taskId) => {
+				harness.supersededTaskIds.push(taskId);
+				return 1;
+			},
+			markPendingUserDecisionsReclaimed: async () => 0,
+			unmarkPendingUserDecisionsReclaimed: async () => 0,
+			hasBackgroundAgentExecutionRequiringRetention: async () => false,
+		});
+
+		// 第一轮 sweep 检测到旧磁盘快照漂移并自愈补写新期限（不误作废、不立即回收旧快照）。
+		const firstSweep = await scheduler.runSweepNow();
+		expect(firstSweep.reclaimedCount).toBe(0);
+		expect(firstSweep.supersededStaleCount).toBe(0);
+		expect(recordRetentionDeadline).toHaveBeenCalledTimes(1);
+		expect(harness.records[0]?.retentionAnchorAt).toBe(reanchoredStoppedAt);
+
+		// 第二轮 sweep 读到补写后的到期记录，正常回收。
+		const secondSweep = await scheduler.runSweepNow();
+		expect(secondSweep.reclaimedCount).toBe(1);
+	});
+});

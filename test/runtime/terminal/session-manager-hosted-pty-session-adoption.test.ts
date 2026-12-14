@@ -876,7 +876,9 @@ describe("TerminalSessionManager planned handover restart", () => {
 			await previousRuntime.previousRuntimeManager.detachHostedPtySessionsForRuntimeHandover({
 				readHostedSessionOrphanReclamationEligibleAtEpochMs: () => 1234,
 			});
-			expect(inspect).toHaveBeenCalledExactlyOnceWith("native-deadline");
+			expect(inspect).toHaveBeenCalledExactlyOnceWith("native-deadline", {
+				mode: "handover_orphan_deadline",
+			});
 			expect(previousRuntime.handle.publishedHostedSessionOrphanReclamationEligibleAtEpochMsList.at(-1)).toBe(
 				eligibility === "allow_reclamation" ? 1234 : null,
 			);

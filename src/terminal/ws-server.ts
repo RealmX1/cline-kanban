@@ -892,10 +892,11 @@ export function createTerminalWebSocketBridge({
 					summary: projectTaskSessionSummaryForBrowser(summary),
 				});
 			},
-			onExit: (code) => {
+			onExit: (code, details) => {
 				sendControlMessage(ws, {
 					type: "exit",
 					code,
+					...(details?.reason ? { reason: details.reason } : {}),
 				});
 			},
 		});
@@ -963,6 +964,7 @@ export function createTerminalWebSocketBridge({
 							type: "restore_begin",
 							...identity,
 							outputDemandProtocolVersion: 1,
+							viewerActivityProtocolVersion: 1,
 							snapshotByteLength: snapshotBytes.byteLength,
 							cols: snapshot?.cols ?? null,
 							rows: snapshot?.rows ?? null,
@@ -997,6 +999,7 @@ export function createTerminalWebSocketBridge({
 					sendControlMessage(ws, {
 						type: "restore",
 						outputDemandProtocolVersion: 1,
+						viewerActivityProtocolVersion: 1,
 						...identity,
 						snapshot: snapshot?.snapshot ?? "",
 						cols: snapshot?.cols ?? null,
@@ -1054,6 +1057,12 @@ export function createTerminalWebSocketBridge({
 						? {}
 						: { restoreRequestSequenceNumber: viewerState.restoreRequestSequenceNumber }),
 				});
+				return;
+			}
+			if (message.type === "declare_viewer_activity") {
+				if (message.activity === "visible") {
+					terminalManager.noteUserActivityForIdleRetention?.(taskId, "terminal_viewer_visible");
+				}
 				return;
 			}
 			if (message.type === "resize") {

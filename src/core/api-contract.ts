@@ -1470,6 +1470,9 @@ export type RuntimeLastAgentConversationUserHandoffObservation = z.infer<
 // 当前进程的待命期限锚点沿用旧停止事件形状；它与用户看到的历史交棒完全独立。
 export const runtimeCurrentAgentProcessUserTurnIdleRetentionStartedSchema =
 	runtimeAgentResponseGenerationStoppedSchema.extend({
+		// 首次进入本回合待命态的原始停止边界。人类活动或后台完成推进 stoppedAt 时保留该字段，
+		// 供 Codex 原生回合纠偏与搁置边界继续以原始 Stop 时刻为准，不被重锚干扰。
+		initialStoppedAt: z.number().optional(),
 		// 独立于待命起点与显示元数据：相同正文的新 Stop 也必须推进纠偏边界，晚送达保留捕获时刻。
 		latestCodexStopHookBoundary: z
 			.object({
@@ -6663,6 +6666,14 @@ export const runtimeTerminalWsRequestRestoreMessageSchema = z.object({
 });
 export type RuntimeTerminalWsRequestRestoreMessage = z.infer<typeof runtimeTerminalWsRequestRestoreMessageSchema>;
 
+export const runtimeTerminalWsDeclareViewerActivityMessageSchema = z.object({
+	type: z.literal("declare_viewer_activity"),
+	activity: z.literal("visible"),
+});
+export type RuntimeTerminalWsDeclareViewerActivityMessage = z.infer<
+	typeof runtimeTerminalWsDeclareViewerActivityMessageSchema
+>;
+
 export const runtimeTerminalWsClientMessageSchema = z.discriminatedUnion("type", [
 	z.object({
 		type: z.literal("restore_progress"),
@@ -6679,6 +6690,7 @@ export const runtimeTerminalWsClientMessageSchema = z.discriminatedUnion("type",
 		knownOutputVersion: z.number().int().optional(),
 		knownStreamGenerationId: z.string().uuid().optional(),
 	}),
+	runtimeTerminalWsDeclareViewerActivityMessageSchema,
 	runtimeTerminalWsResizeMessageSchema,
 	runtimeTerminalWsStopMessageSchema,
 	runtimeTerminalWsOutputAckMessageSchema,
@@ -6699,15 +6711,20 @@ export const runtimeTerminalWsErrorMessageSchema = z.object({
 });
 export type RuntimeTerminalWsErrorMessage = z.infer<typeof runtimeTerminalWsErrorMessageSchema>;
 
+export const runtimeTerminalWsExitReasonSchema = z.enum(["inactivity_reclamation"]);
+export type RuntimeTerminalWsExitReason = z.infer<typeof runtimeTerminalWsExitReasonSchema>;
+
 export const runtimeTerminalWsExitMessageSchema = z.object({
 	type: z.literal("exit"),
 	code: z.number().nullable(),
+	reason: runtimeTerminalWsExitReasonSchema.optional(),
 });
 export type RuntimeTerminalWsExitMessage = z.infer<typeof runtimeTerminalWsExitMessageSchema>;
 
 export const runtimeTerminalWsRestoreMessageSchema = z.object({
 	type: z.literal("restore"),
 	outputDemandProtocolVersion: z.literal(1).optional(),
+	viewerActivityProtocolVersion: z.literal(1).optional(),
 	outputVersion: z.number().int().nonnegative().optional(),
 	streamGenerationId: z.string().uuid().optional(),
 	restoreRequestSequenceNumber: z.number().int().nonnegative().optional(),
@@ -6726,6 +6743,7 @@ const runtimeTerminalWsChunkedRestoreIdentitySchema = z.object({
 export const runtimeTerminalWsRestoreBeginMessageSchema = runtimeTerminalWsChunkedRestoreIdentitySchema.extend({
 	type: z.literal("restore_begin"),
 	outputDemandProtocolVersion: z.literal(1),
+	viewerActivityProtocolVersion: z.literal(1).optional(),
 	snapshotByteLength: z
 		.number()
 		.int()

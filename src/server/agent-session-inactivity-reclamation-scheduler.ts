@@ -27,6 +27,7 @@ import {
 	isLiveAgentSessionReclamationState,
 	type PersistedAgentSessionReclamationDeadlineRecord,
 	readAllAgentSessionReclamationDeadlineRecords,
+	recordAgentSessionRetentionDeadline,
 	refreshAgentSessionUserTurnIdleProcessRetentionDeadline,
 	supersedeAgentSessionRetentionDeadlinesForTask,
 	updateAgentSessionReclamationProgress,
@@ -105,6 +106,7 @@ export interface CreateAgentSessionInactivityReclamationSchedulerOptions {
 	readAllDeadlineRecords?: typeof readAllAgentSessionReclamationDeadlineRecords;
 	readUserTurnIdleProcessRetentionDurationMinutes?: typeof readAgentSessionUserTurnIdleProcessRetentionDurationMinutes;
 	refreshUserTurnIdleProcessRetentionDeadline?: typeof refreshAgentSessionUserTurnIdleProcessRetentionDeadline;
+	recordRetentionDeadline?: typeof recordAgentSessionRetentionDeadline;
 	updateReclamationProgress?: typeof updateAgentSessionReclamationProgress;
 	supersedeRetentionDeadlines?: typeof supersedeAgentSessionRetentionDeadlinesForTask;
 	markPendingUserDecisionsReclaimed?: typeof markAgentRaisedPendingUserDecisionsReclaimed;
@@ -135,6 +137,7 @@ export function createAgentSessionInactivityReclamationScheduler(
 		readAgentSessionUserTurnIdleProcessRetentionDurationMinutes;
 	const refreshUserTurnIdleProcessRetentionDeadline =
 		options.refreshUserTurnIdleProcessRetentionDeadline ?? refreshAgentSessionUserTurnIdleProcessRetentionDeadline;
+	const recordRetentionDeadline = options.recordRetentionDeadline ?? recordAgentSessionRetentionDeadline;
 	const updateReclamationProgress = options.updateReclamationProgress ?? updateAgentSessionReclamationProgress;
 	const supersedeRetentionDeadlines =
 		options.supersedeRetentionDeadlines ?? supersedeAgentSessionRetentionDeadlinesForTask;
@@ -189,6 +192,71 @@ export function createAgentSessionInactivityReclamationScheduler(
 				`pending-user-decision-reclaim-marking-failed workspaceId=${workspaceId} taskId=${taskId} reason=${
 					error instanceof Error ? error.message : String(error)
 				}`,
+			);
+		}
+	};
+
+	const readReanchoredSameTurnStoppedAt = (
+		record: PersistedAgentSessionReclamationDeadlineRecord,
+		latestSummary: RuntimeTaskSessionSummary | null,
+	): number | null => {
+		if (
+			latestSummary === null ||
+			latestSummary.runtimeSessionIncarnationId !== record.runtimeSessionIncarnationId ||
+			(latestSummary.agentResponseGenerationTurnSequence ?? 0) !== record.agentResponseGenerationTurnSequence ||
+			record.retentionAnchorKind !== "agent_response_generation_stopped"
+		) {
+			return null;
+		}
+		const currentIdleRetentionStarted =
+			latestSummary.currentAgentProcessUserTurnIdleRetentionStarted !== undefined
+				? latestSummary.currentAgentProcessUserTurnIdleRetentionStarted
+				: (latestSummary.agentResponseGenerationStopped ?? null);
+		return currentIdleRetentionStarted !== null &&
+			currentIdleRetentionStarted.turnSequence === record.agentResponseGenerationTurnSequence &&
+			currentIdleRetentionStarted.stoppedAt > record.retentionAnchorAt
+			? currentIdleRetentionStarted.stoppedAt
+			: null;
+	};
+
+	const isReanchoredSameTurnRecord = (
+		record: PersistedAgentSessionReclamationDeadlineRecord,
+		latestSummary: RuntimeTaskSessionSummary | null,
+	): boolean => readReanchoredSameTurnStoppedAt(record, latestSummary) !== null;
+
+	// 同回合待命起点已在内存中向后重锚，但磁盘账本仍停在旧锚点（可能是异步写盘在途，也可能是之前写盘
+	// 曾短暂失败）。一旦新重锚起点对应的期限也已逼近/过期或已落后超过 10 秒，由 sweep 自愈补写账本，
+	// 防止一次瞬态写盘失败让调度器永远跳过该进程。
+	const syncReanchoredRecordIfDrifted = async (
+		workspaceId: string,
+		record: PersistedAgentSessionReclamationDeadlineRecord,
+		summary: RuntimeTaskSessionSummary,
+		reanchoredStoppedAt: number,
+		durationMinutes: number | null,
+		nowMs: number,
+	): Promise<void> => {
+		if (durationMinutes === null) return;
+		const reanchoredEligibleAt = reanchoredStoppedAt + durationMinutes * 60_000;
+		const driftedPastInFlightWriteGrace = nowMs - reanchoredStoppedAt >= 10_000;
+		if (!driftedPastInFlightWriteGrace && nowMs < reanchoredEligibleAt) return;
+		try {
+			await recordRetentionDeadline(workspaceId, {
+				taskId: record.taskId,
+				agentId: record.agentId,
+				sessionTransport: record.sessionTransport,
+				runtimeSessionIncarnationId: record.runtimeSessionIncarnationId,
+				agentResponseGenerationTurnSequence: record.agentResponseGenerationTurnSequence,
+				retentionAnchorKind: record.retentionAnchorKind,
+				retentionAnchorAt: reanchoredStoppedAt,
+				responseGenerationStopSignalConfidence:
+					summary.currentAgentProcessUserTurnIdleRetentionStarted?.signalConfidence ??
+					record.responseGenerationStopSignalConfidence,
+				reclamationEligibleAt: reanchoredEligibleAt,
+				recordedAt: nowMs,
+			});
+		} catch (error) {
+			logAgentSessionRetentionWarning(
+				`reanchored-deadline-resync-failed workspaceId=${workspaceId} taskId=${record.taskId} recoveryCondition=next_sweep reason=${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
 	};
@@ -257,22 +325,7 @@ export function createAgentSessionInactivityReclamationScheduler(
 				}
 			}
 			const latestSummary = options.getTaskSessionSummary(workspaceId, record.taskId);
-			const sameIncarnationAndTurn =
-				latestSummary !== null &&
-				latestSummary.runtimeSessionIncarnationId === record.runtimeSessionIncarnationId &&
-				(latestSummary.agentResponseGenerationTurnSequence ?? 0) === record.agentResponseGenerationTurnSequence;
-			const currentIdleRetentionStarted =
-				latestSummary === null
-					? null
-					: latestSummary.currentAgentProcessUserTurnIdleRetentionStarted !== undefined
-						? latestSummary.currentAgentProcessUserTurnIdleRetentionStarted
-						: (latestSummary.agentResponseGenerationStopped ?? null);
-			const reanchoredSameTurn =
-				sameIncarnationAndTurn &&
-				record.retentionAnchorKind === "agent_response_generation_stopped" &&
-				currentIdleRetentionStarted !== null &&
-				currentIdleRetentionStarted.turnSequence === record.agentResponseGenerationTurnSequence &&
-				currentIdleRetentionStarted.stoppedAt > record.retentionAnchorAt;
+			const reanchoredSameTurn = isReanchoredSameTurnRecord(record, latestSummary);
 			const stale =
 				!isReclamationDeadlineStillCurrentForSession(record, latestSummary) ||
 				!latestSummary ||
@@ -453,7 +506,20 @@ export function createAgentSessionInactivityReclamationScheduler(
 
 				const summary = options.getTaskSessionSummary(workspaceId, record.taskId);
 				// 防护一：活体 / 回合序号必须仍然对得上（会话没被重启、也没继续跑过）。
+				// 同代同回合的待命起点重锚会就地刷新同一 recordId；sweep 持有的是更早的快照，绝不能按 taskId 误作废新期限。
 				if (!isReclamationDeadlineStillCurrentForSession(record, summary)) {
+					const reanchoredStoppedAt = readReanchoredSameTurnStoppedAt(record, summary);
+					if (reanchoredStoppedAt !== null && summary && isAgentSessionRetentionDeadlineBearing(summary)) {
+						await syncReanchoredRecordIfDrifted(
+							workspaceId,
+							record,
+							summary,
+							reanchoredStoppedAt,
+							durationMinutes,
+							nowMs,
+						);
+						continue;
+					}
 					result.supersededStaleCount += 1;
 					await supersedeStaleRecord(workspaceId, record, "incarnation-or-turn-sequence-mismatch", nowMs);
 					continue;
@@ -487,6 +553,18 @@ export function createAgentSessionInactivityReclamationScheduler(
 						!refreshed ||
 						!isAgentSessionRetentionDeadlineBearing(refreshed)
 					) {
+						const reanchoredStoppedAt = readReanchoredSameTurnStoppedAt(record, refreshed);
+						if (reanchoredStoppedAt !== null && refreshed && isAgentSessionRetentionDeadlineBearing(refreshed)) {
+							await syncReanchoredRecordIfDrifted(
+								workspaceId,
+								record,
+								refreshed,
+								reanchoredStoppedAt,
+								durationMinutes,
+								now(),
+							);
+							continue;
+						}
 						result.supersededStaleCount += 1;
 						await supersedeStaleRecord(workspaceId, record, "native-turn-recheck-invalidated-deadline", now());
 						continue;
