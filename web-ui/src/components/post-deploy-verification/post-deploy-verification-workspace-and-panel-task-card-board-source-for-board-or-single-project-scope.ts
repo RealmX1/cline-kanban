@@ -1,3 +1,4 @@
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type { SelectedBoardOrSingleProjectScope } from "@/hooks/use-selected-board-or-single-project-scope";
 import type { RuntimeWorkspaceHavingPostDeployVerificationDeploymentGroupsSummary } from "@/runtime/types";
 
@@ -21,29 +22,42 @@ export function resolvePostDeployVerificationWorkspaceIdShownForBoardOrSinglePro
 	explicitEntryNavigationWorkspaceId?: string | null;
 }): string | null {
 	const { currentProjectRuntimeWorkspaceId, workspacesHavingPostDeployVerificationDeploymentGroups } = input;
-	if (
+	// Post-Deploy Verification 仅服务本机项目（对端不转发该端点），远端限定项目 ID 一律归一为 null。
+	const localCurrentProjectRuntimeWorkspaceId =
+		currentProjectRuntimeWorkspaceId !== null &&
+		!looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectRuntimeWorkspaceId)
+			? currentProjectRuntimeWorkspaceId
+			: null;
+	const localExplicitEntryNavigationWorkspaceId =
 		input.explicitEntryNavigationWorkspaceId &&
-		input.availableRegisteredProjectIds.has(input.explicitEntryNavigationWorkspaceId)
+		!looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.explicitEntryNavigationWorkspaceId)
+			? input.explicitEntryNavigationWorkspaceId
+			: null;
+	if (
+		localExplicitEntryNavigationWorkspaceId &&
+		input.availableRegisteredProjectIds.has(localExplicitEntryNavigationWorkspaceId)
 	)
-		return input.explicitEntryNavigationWorkspaceId;
+		return localExplicitEntryNavigationWorkspaceId;
 	if (
 		input.selectedBoardOrSingleProjectScope === "single_project_scope" ||
 		workspacesHavingPostDeployVerificationDeploymentGroups === null
 	) {
-		return currentProjectRuntimeWorkspaceId;
+		return localCurrentProjectRuntimeWorkspaceId;
 	}
 	if (
-		currentProjectRuntimeWorkspaceId !== null &&
+		localCurrentProjectRuntimeWorkspaceId !== null &&
 		workspacesHavingPostDeployVerificationDeploymentGroups.some(
-			(summary) => summary.workspaceId === currentProjectRuntimeWorkspaceId,
+			(summary) => summary.workspaceId === localCurrentProjectRuntimeWorkspaceId,
 		)
 	) {
-		return currentProjectRuntimeWorkspaceId;
+		return localCurrentProjectRuntimeWorkspaceId;
 	}
 	const mostRecentlyDeployedAvailableRegisteredWorkspace = workspacesHavingPostDeployVerificationDeploymentGroups.find(
-		(summary) => input.availableRegisteredProjectIds.has(summary.workspaceId),
+		(summary) =>
+			!looksLikePeerKanbanInstanceQualifiedWorkspaceId(summary.workspaceId) &&
+			input.availableRegisteredProjectIds.has(summary.workspaceId),
 	);
-	return mostRecentlyDeployedAvailableRegisteredWorkspace?.workspaceId ?? currentProjectRuntimeWorkspaceId;
+	return mostRecentlyDeployedAvailableRegisteredWorkspace?.workspaceId ?? localCurrentProjectRuntimeWorkspaceId;
 }
 
 /**

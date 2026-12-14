@@ -104,6 +104,7 @@ export function useWorkspaceSync({
 	streamedWorkspaceState,
 	streamedTaskSessionSummariesApplierRef,
 	hasNoProjects,
+	hasReceivedSnapshot,
 	setBoard,
 	setSessions,
 	setCanPersistWorkspaceState,
@@ -422,7 +423,10 @@ export function useWorkspaceSync({
 	}, [currentProjectId, setCanPersistWorkspaceState]);
 
 	useEffect(() => {
-		if (hasNoProjects) {
+		// 切到阻塞不可用项目时（currentProjectId 被 App 置为 null、已收到首帧且无 workspaceState）必须清空旧项目的
+		// board/sessions/projectIdOwningHydratedBoard，避免旧项目卡片被残留并错误冠名到新项目；
+		// 正常切项目在途期间 currentProjectId 非 null，已水合远端项目临时断连期间 streamedWorkspaceState 非 null，均不受影响。
+		if (hasNoProjects || (hasReceivedSnapshot && currentProjectId === null && streamedWorkspaceState === null)) {
 			applyWorkspaceState(null);
 			return;
 		}
@@ -430,7 +434,7 @@ export function useWorkspaceSync({
 			return;
 		}
 		applyWorkspaceState(streamedWorkspaceState);
-	}, [applyWorkspaceState, hasNoProjects, streamedWorkspaceState]);
+	}, [applyWorkspaceState, currentProjectId, hasNoProjects, hasReceivedSnapshot, streamedWorkspaceState]);
 
 	return {
 		projectIdOwningHydratedBoard,

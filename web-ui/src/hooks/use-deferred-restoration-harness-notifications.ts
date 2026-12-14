@@ -5,6 +5,7 @@
 // additionalContext 捎给 agent。放行入口让用户不必干等那个回合——点一下即把攒下的通知作为一条 prompt
 // 注入并发送，同时解除守卫。
 
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useDocumentVisibility } from "@/hooks/use-document-visibility";
@@ -41,7 +42,10 @@ export function useDeferredRestorationHarnessNotifications({
 	const [isReleaseInFlight, setIsReleaseInFlight] = useState(false);
 	const [releaseFailureMessage, setReleaseFailureMessage] = useState<string | null>(null);
 	const isDocumentVisible = useDocumentVisibility();
-	const isPollingEnabled = isEnabled && isDocumentVisible && workspaceId !== null && taskId !== null;
+	// 恢复期暂存通知账本仅在本机项目可用（对端不转发该端点），远端项目跳过拉取与 15s 轮询。
+	const localWorkspaceId =
+		workspaceId !== null && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId) ? workspaceId : null;
+	const isPollingEnabled = isEnabled && isDocumentVisible && localWorkspaceId !== null && taskId !== null;
 
 	// 横幅上的条数与失败信息必须始终属于当前这张卡。详情视图不按 taskId 重新挂载，所以 A→B 切卡时本
 	// hook 实例是复用的；而下面 `!isPollingEnabled` 那条清空路径在两张卡都 enabled 时根本走不到，于是
@@ -49,7 +53,7 @@ export function useDeferredRestorationHarnessNotifications({
 	// 会照着旧任务的横幅对当前任务误点放行。故给每次请求打上发起时的「世代」，回调落地前先比对。
 	// 用单调自增的世代而不是账本身份本身比对，是为了 A→B→A 也能作废 A 那次早已过期的请求。
 	const currentDeferredNotificationRequestGenerationRef = useRef(0);
-	const deferredNotificationLedgerIdentity = JSON.stringify([workspaceId, taskId]);
+	const deferredNotificationLedgerIdentity = JSON.stringify([localWorkspaceId, taskId]);
 	const [renderedDeferredNotificationLedgerIdentity, setRenderedDeferredNotificationLedgerIdentity] = useState(
 		deferredNotificationLedgerIdentity,
 	);
@@ -70,11 +74,11 @@ export function useDeferredRestorationHarnessNotifications({
 	);
 
 	const refreshDeferredNotifications = useCallback(() => {
-		if (workspaceId === null || taskId === null) {
+		if (localWorkspaceId === null || taskId === null) {
 			return;
 		}
 		const requestGeneration = currentDeferredNotificationRequestGenerationRef.current;
-		void fetchDeferredRestorationHarnessNotifications(workspaceId, taskId)
+		void fetchDeferredRestorationHarnessNotifications(localWorkspaceId, taskId)
 			.then((snapshot) => {
 				if (hasDeferredNotificationRequestBeenSupersededByTaskSwitch(requestGeneration)) {
 					return;
@@ -90,7 +94,7 @@ export function useDeferredRestorationHarnessNotifications({
 				setDeferredNotifications([]);
 				setOverflowedNotificationCount(0);
 			});
-	}, [workspaceId, taskId, hasDeferredNotificationRequestBeenSupersededByTaskSwitch]);
+	}, [localWorkspaceId, taskId, hasDeferredNotificationRequestBeenSupersededByTaskSwitch]);
 
 	// 切任务 / 刚展开时立刻拉一次，不必等第一个轮询周期。
 	useEffect(() => {
@@ -108,13 +112,13 @@ export function useDeferredRestorationHarnessNotifications({
 	);
 
 	const releaseDeferredNotifications = useCallback(() => {
-		if (workspaceId === null || taskId === null || isReleaseInFlight) {
+		if (localWorkspaceId === null || taskId === null || isReleaseInFlight) {
 			return;
 		}
 		const requestGeneration = currentDeferredNotificationRequestGenerationRef.current;
 		setIsReleaseInFlight(true);
 		setReleaseFailureMessage(null);
-		void releaseDeferredRestorationHarnessNotifications(workspaceId, taskId)
+		void releaseDeferredRestorationHarnessNotifications(localWorkspaceId, taskId)
 			.then((response) => {
 				if (hasDeferredNotificationRequestBeenSupersededByTaskSwitch(requestGeneration)) {
 					return;
@@ -139,7 +143,7 @@ export function useDeferredRestorationHarnessNotifications({
 				refreshDeferredNotifications();
 			});
 	}, [
-		workspaceId,
+		localWorkspaceId,
 		taskId,
 		isReleaseInFlight,
 		refreshDeferredNotifications,

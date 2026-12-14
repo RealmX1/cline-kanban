@@ -171,7 +171,7 @@ function HookHarness({
 	onLocalUnsavedBoardChangesDiscardedByRemoteBoardChange,
 	onSnapshot,
 }: {
-	currentProjectId?: string;
+	currentProjectId?: string | null;
 	streamedWorkspaceState: RuntimeWorkspaceStateResponse | null;
 	streamedTaskSessionSummariesApplierRef: StreamedTaskSessionSummariesApplierRef;
 	hasReceivedSnapshot?: boolean;
@@ -922,5 +922,50 @@ describe("useWorkspaceSync", () => {
 		expect(afterSwitch?.projectIdOwningHydratedBoard).toBe("project-b");
 		expect(afterSwitch?.sessions["shared-task"]?.latestHookActivity?.finalMessage).toBe("from project b");
 		expect(afterSwitch?.sessions["b-streamed-task"]?.updatedAt).toBe(5000);
+	});
+
+	it("切入阻塞不可用项目（currentProjectId 为 null 且无 streamedWorkspaceState）时清空旧项目的 board、sessions 与归属标识", async () => {
+		let latestSnapshot: HookSnapshot | null = null;
+		const applierRef = { current: null as StreamedTaskSessionSummariesApplier | null };
+		const onSnapshot = (snapshot: HookSnapshot) => {
+			latestSnapshot = snapshot;
+		};
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					currentProjectId="cline-kanban"
+					hasReceivedSnapshot
+					streamedWorkspaceState={createWorkspaceStateWithSessions("local-task-1", 1, {
+						"local-task-1": createSessionSummary("local-task-1", 2000, "local summary"),
+					})}
+					streamedTaskSessionSummariesApplierRef={applierRef}
+					onSnapshot={onSnapshot}
+				/>,
+			);
+		});
+		const hydrated = latestSnapshot as HookSnapshot | null;
+		expect(hydrated?.projectIdOwningHydratedBoard).toBe("cline-kanban");
+		expect(hydrated?.board.columns.flatMap((column) => column.cards).map((card) => card.id)).toEqual([
+			"local-task-1",
+		]);
+		expect(Object.keys(hydrated?.sessions ?? {})).toEqual(["local-task-1"]);
+
+		// 切入不可用的远端项目：App 将 projectRuntimeWorkspaceId 置为 null，同时 hasReceivedSnapshot 为 true 且无 workspaceState。
+		await act(async () => {
+			root.render(
+				<HookHarness
+					currentProjectId={null}
+					hasReceivedSnapshot
+					streamedWorkspaceState={null}
+					streamedTaskSessionSummariesApplierRef={applierRef}
+					onSnapshot={onSnapshot}
+				/>,
+			);
+		});
+		const afterUnavailable = latestSnapshot as HookSnapshot | null;
+		expect(afterUnavailable?.projectIdOwningHydratedBoard).toBeNull();
+		expect(afterUnavailable?.board.columns.flatMap((column) => column.cards)).toEqual([]);
+		expect(afterUnavailable?.sessions).toEqual({});
 	});
 });
