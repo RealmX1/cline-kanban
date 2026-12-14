@@ -104,6 +104,11 @@ export enum LocalStorageKey {
 	ViewingSystemExcludedWorkspaceIds = "kanban.viewing-system-excluded-workspace-ids.v1",
 	// 各分区展开态的显式覆盖（按分区 ID，不按范围或分组分别记；缺省见 viewing-system-section-presentation）。
 	ViewingSystemSectionExpandedOverrides = "kanban.viewing-system-section-expanded-overrides.v1",
+	// 终端模式内联三态对开对照面板的本机布局与阅读视角偏好（c80f4）；全部纳入重置布局。
+	TerminalContextSplitRatio = "kanban.terminal-context-split-ratio.v1",
+	TerminalContextSplitOrientation = "kanban.terminal-context-split-orientation.v1",
+	TerminalContextAnchorCardCollapsed = "kanban.terminal-context-anchor-card-collapsed.v1",
+	TerminalContextOverviewLens = "kanban.terminal-context-overview-lens.v1",
 }
 
 export const LAYOUT_CUSTOMIZATION_LOCAL_STORAGE_KEYS = [
@@ -129,6 +134,10 @@ export const LAYOUT_CUSTOMIZATION_LOCAL_STORAGE_KEYS = [
 	LocalStorageKey.GitHistoryRefsPanelWidth,
 	LocalStorageKey.GitHistoryCommitsPanelWidth,
 	LocalStorageKey.GitDiffFileTreePanelRatio,
+	LocalStorageKey.TerminalContextSplitRatio,
+	LocalStorageKey.TerminalContextSplitOrientation,
+	LocalStorageKey.TerminalContextAnchorCardCollapsed,
+	LocalStorageKey.TerminalContextOverviewLens,
 ] as const;
 
 function getLocalStorage(): Storage | null {

@@ -54,6 +54,7 @@ import { TaskEditorCreationProgressNotice } from "@/components/detail-panels/tas
 import { TaskFilesPanel } from "@/components/detail-panels/task-files-panel";
 import { TaskMainSessionPlanDownloadButton } from "@/components/detail-panels/task-main-session-plan-download-button";
 import { TaskResourceUsageDetailPanel } from "@/components/detail-panels/task-resource-usage-detail-panel";
+import type { TaskSessionContextOverviewMetadata } from "@/components/detail-panels/task-session-context-anchor-header";
 import { TaskSessionInformationActions } from "@/components/detail-panels/task-session-information-actions";
 import { TaskVisualizationArtifactsPanel } from "@/components/detail-panels/task-visualization-artifacts-panel";
 import { TaskWorkbench } from "@/components/detail-panels/task-workbench";
@@ -1722,6 +1723,32 @@ export function CardDetailView({
 		) : null;
 	const isMainTaskConversationSessionSelected =
 		selectedTaskConversationSessionId === resolveMainTaskConversationSessionId(selection.card);
+	const selectedConversationSessionMeta = activeTaskConversationSessionSummary?.taskConversationSessionMetadata;
+	const taskContextOverviewMetadata = useMemo<TaskSessionContextOverviewMetadata>(
+		() => ({
+			title: selection.card.title,
+			taskDescription: selection.card.taskDescription ?? null,
+			initialPrompt: selection.card.prompt,
+			isSideSession: !isMainTaskConversationSessionSelected,
+			sessionDisplayName:
+				selectedConversationSessionMeta?.conversationSessionName ??
+				(selectedConversationSessionMeta?.taskConversationSessionRole === "by_the_way"
+					? "By the way"
+					: selectedConversationSessionMeta?.taskConversationSessionRole === "task_collaborator"
+						? "Peer"
+						: null),
+			agentId: effectiveTaskConversationSessionAgentId,
+		}),
+		[
+			effectiveTaskConversationSessionAgentId,
+			isMainTaskConversationSessionSelected,
+			selectedConversationSessionMeta?.conversationSessionName,
+			selectedConversationSessionMeta?.taskConversationSessionRole,
+			selection.card.prompt,
+			selection.card.taskDescription,
+			selection.card.title,
+		],
+	);
 	// 探索地图与本会话 Findings 使用现有工作台模块；Done 也展示持久资产，不依赖实时聊天投影。
 	// 「本会话 findings」section（蓝图 §G.2）：复用同一份 workspace 级 findings 集合，只在调用方传了
 	// findings 上下文时出现（exploratoryFindings !== undefined）。旧 session map 面板退役后独立挂在
@@ -2141,6 +2168,7 @@ export function CardDetailView({
 					? () => onStartFreshTaskSessionWithOriginalPrompt(selection.card.id)
 					: undefined
 			}
+			taskOverview={taskContextOverviewMetadata}
 		/>
 	);
 	// 提问它的那个会话活体仍在跑、且仍停在提问回合 ⇒ 终端里此刻显示的就是这道题的交互式选择器。

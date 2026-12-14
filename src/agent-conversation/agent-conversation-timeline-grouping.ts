@@ -813,7 +813,7 @@ function isPlanToolNameInGrouping(toolName: string | null | undefined): boolean 
 	);
 }
 
-function coalesceDecisionAndPlanMessages(messages: readonly RuntimeTaskChatMessage[]): RuntimeTaskChatMessage[] {
+export function coalesceDecisionAndPlanMessages(messages: readonly RuntimeTaskChatMessage[]): RuntimeTaskChatMessage[] {
 	const result: RuntimeTaskChatMessage[] = [];
 	const absorbedToolCallIds = new Set<string>();
 	const seenNonDecisionToolCallIds = new Set<string>();

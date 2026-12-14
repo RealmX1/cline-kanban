@@ -46,6 +46,7 @@ export interface AgentConversationTimelineProps extends DeferredBodyInteractionP
 	onConversationAnchorClick?: (anchorId: string) => void;
 	turnNumberByMessageId?: ReadonlyMap<string, number>;
 	renderPrimaryMessageOverlay?: (message: RuntimeTaskChatMessage, turnNumber: number | undefined) => ReactNode;
+	spotlightMessageId?: string | null;
 	className?: string;
 }
 
@@ -109,6 +110,7 @@ export function AgentConversationTimeline({
 	loadingBodyMessageIds,
 	bodyErrorByMessageId,
 	isOfflineCacheMode = false,
+	spotlightMessageId = null,
 	className,
 }: AgentConversationTimelineProps): ReactElement {
 	const [uncontrolledExpandedGroupKeys, setUncontrolledExpandedGroupKeys] = useState<ReadonlySet<string>>(
@@ -300,13 +302,27 @@ export function AgentConversationTimeline({
 	const renderSecondaryItem = (item: SecondaryTimelineItem): ReactElement => {
 		const isStreamingReasoning =
 			item.kind === "secondary_message" && isAgentChatReasoningMessageStillStreaming(item.message);
+		const secondaryMessageId =
+			item.kind === "secondary_message"
+				? item.message.id
+				: (item.combinedMessage?.id ?? item.callMessage?.id ?? item.resultMessage?.id ?? item.id);
+		const isSpotlightedSecondary = Boolean(
+			spotlightMessageId &&
+				(item.kind === "secondary_message"
+					? item.message.id === spotlightMessageId
+					: item.combinedMessage?.id === spotlightMessageId ||
+						item.callMessage?.id === spotlightMessageId ||
+						item.resultMessage?.id === spotlightMessageId),
+		);
 		const isItemExpanded =
-			expandedItemIds.has(item.id) || (isStreamingReasoning && !manuallyCollapsedStreamingItems.has(item.id));
+			isSpotlightedSecondary ||
+			expandedItemIds.has(item.id) ||
+			(isStreamingReasoning && !manuallyCollapsedStreamingItems.has(item.id));
 
+		let element: ReactElement;
 		if (item.kind === "paired_tool") {
-			return (
+			element = (
 				<ToolStepBlock
-					key={item.id}
 					item={item}
 					expanded={isItemExpanded}
 					onToggleExpanded={() => toggleItem(item.id)}
@@ -316,11 +332,9 @@ export function AgentConversationTimeline({
 					isOfflineCacheMode={isOfflineCacheMode}
 				/>
 			);
-		}
-		if (item.message.role === "assistant") {
-			return (
+		} else if (item.message.role === "assistant") {
+			element = (
 				<ActivityGroupNarrativeBlock
-					key={item.id}
 					message={item.message}
 					matchesSearch={item.matchesSearch}
 					onLoadDeferredBodies={onLoadDeferredBodies}
@@ -329,11 +343,9 @@ export function AgentConversationTimeline({
 					isOfflineCacheMode={isOfflineCacheMode}
 				/>
 			);
-		}
-		if (item.message.role === "reasoning") {
-			return (
+		} else if (item.message.role === "reasoning") {
+			element = (
 				<ReasoningMessageBlock
-					key={item.id}
 					message={item.message}
 					label={reasoningLabel}
 					expanded={isItemExpanded}
@@ -345,19 +357,30 @@ export function AgentConversationTimeline({
 					isOfflineCacheMode={isOfflineCacheMode}
 				/>
 			);
+		} else {
+			element = (
+				<SecondarySystemMessageBlock
+					message={item.message}
+					expanded={isItemExpanded}
+					onToggleExpanded={() => toggleItem(item.id)}
+					matchesSearch={item.matchesSearch}
+					onLoadDeferredBodies={onLoadDeferredBodies}
+					loadingBodyMessageIds={loadingBodyMessageIds}
+					bodyErrorByMessageId={bodyErrorByMessageId}
+					isOfflineCacheMode={isOfflineCacheMode}
+				/>
+			);
 		}
+
 		return (
-			<SecondarySystemMessageBlock
+			<div
 				key={item.id}
-				message={item.message}
-				expanded={isItemExpanded}
-				onToggleExpanded={() => toggleItem(item.id)}
-				matchesSearch={item.matchesSearch}
-				onLoadDeferredBodies={onLoadDeferredBodies}
-				loadingBodyMessageIds={loadingBodyMessageIds}
-				bodyErrorByMessageId={bodyErrorByMessageId}
-				isOfflineCacheMode={isOfflineCacheMode}
-			/>
+				data-history-message-id={secondaryMessageId}
+				data-spotlight-message={isSpotlightedSecondary ? "true" : undefined}
+				className={cn(isSpotlightedSecondary && "rounded-md bg-accent/5 ring-2 ring-accent/70")}
+			>
+				{element}
+			</div>
 		);
 	};
 
@@ -366,6 +389,7 @@ export function AgentConversationTimeline({
 			{timeline.nodes.map((node) => {
 				if (node.kind === "primary_message") {
 					const turnNumber = turnNumberByMessageId?.get(node.message.id);
+					const isSpotlighted = Boolean(spotlightMessageId && node.message.id === spotlightMessageId);
 					return (
 						<div
 							key={node.key}
@@ -373,7 +397,13 @@ export function AgentConversationTimeline({
 							data-history-message-id={node.message.id}
 							data-turn-anchor={turnNumber !== undefined ? `T${turnNumber}` : undefined}
 							data-search-match={node.matchesSearch ? "true" : undefined}
-							className={cn("group relative min-w-0", node.matchesSearch && "rounded-md ring-1 ring-accent/40")}
+							data-spotlight-message={isSpotlighted ? "true" : undefined}
+							className={cn(
+								"group relative min-w-0",
+								isSpotlighted
+									? "rounded-md bg-accent/5 ring-2 ring-accent/70"
+									: node.matchesSearch && "rounded-md ring-1 ring-accent/40",
+							)}
 						>
 							<AgentConversationChatMessageItem
 								message={node.message}
@@ -393,9 +423,11 @@ export function AgentConversationTimeline({
 
 				const hasActiveStreamingActivity = doesGroupHaveActiveStreamingActivity(node);
 				const hasSearchMatch = Boolean(normalizedSearch) && node.counts.searchMatchCount > 0;
+				const hasSpotlightMatch = Boolean(spotlightMessageId && node.memberMessageIds.includes(spotlightMessageId));
 				const autoOpenForStreaming = hasActiveStreamingActivity && !manuallyCollapsedStreamingGroups.has(node.key);
 				const autoOpenForSearch = hasSearchMatch && !manuallyCollapsedSearchGroups.has(node.key);
-				const isGroupExpanded = expandedGroupKeys.has(node.key) || autoOpenForStreaming || autoOpenForSearch;
+				const isGroupExpanded =
+					expandedGroupKeys.has(node.key) || autoOpenForStreaming || autoOpenForSearch || hasSpotlightMatch;
 				const allGroupItemsExpanded =
 					node.items.length > 0 && node.items.every((item) => expandedItemIds.has(item.id));
 				const groupTurnNumber = getGroupTurnNumber(node, turnNumberByMessageId);
