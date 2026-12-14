@@ -13,6 +13,88 @@ import type { MainlineTrainRunRecord, PlatformGreenWatermark } from "./mainline-
 
 const SERIAL_INTEGRATION_SET = new Set<string>(RUNTIME_INTEGRATION_SERIAL_FILES);
 
+export const alertRemediationDispatchPolicySchema = z.object({
+	enabled: z.boolean().default(true),
+	autoStartMonitorFixTask: z.boolean().default(true),
+	monitorFixTaskStartInPlanMode: z.boolean().default(false),
+	maxRetryAttempts: z.number().int().nonnegative().default(3),
+	retryCooldownMinutes: z.number().nonnegative().default(15),
+});
+export type AlertRemediationDispatchPolicy = z.infer<typeof alertRemediationDispatchPolicySchema>;
+export type AlertRemediationDispatchPolicyInput = z.input<typeof alertRemediationDispatchPolicySchema>;
+
+export const DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY: Readonly<AlertRemediationDispatchPolicy> = {
+	enabled: true,
+	autoStartMonitorFixTask: true,
+	monitorFixTaskStartInPlanMode: false,
+	maxRetryAttempts: 3,
+	retryCooldownMinutes: 15,
+};
+
+export const FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY: Readonly<AlertRemediationDispatchPolicy> = {
+	enabled: false,
+	autoStartMonitorFixTask: false,
+	monitorFixTaskStartInPlanMode: false,
+	maxRetryAttempts: 0,
+	retryCooldownMinutes: 15,
+};
+
+export const DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS: readonly string[] = [
+	"docs/**",
+	"*.md",
+	"**/*.md",
+	"LICENSE",
+	"LICENSE*",
+	"CHANGELOG*",
+	".plan/**",
+	"man/**",
+];
+
+export const idleDispatchPolicySchema = z.object({
+	enabled: z.boolean().default(true),
+	maxRunningTasks: z.number().int().nonnegative().default(2),
+	maxNormalizedLoad1m: z.number().positive().default(0.35),
+	maxNormalizedLoad5m: z.number().positive().default(0.4),
+	minCpuIdlePercent: z.number().min(0).max(100).default(65),
+	cpuSampleDurationMs: z.number().int().min(0).max(10_000).default(1500),
+	requireHostTestGateIdle: z.boolean().default(true),
+	skipDocsOnlyDelta: z.boolean().default(true),
+	minFirstParentCommitsForNormalDispatch: z.number().int().positive().default(2),
+	minCodeChangedFilesForNormalDispatch: z.number().int().positive().default(3),
+	minCodeChangedLinesForNormalDispatch: z.number().int().positive().default(40),
+	nonCodePathGlobs: z.array(z.string()).default([...DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS]),
+	urgentBacklogMinCommits: z.number().int().positive().default(8),
+	urgentBacklogMaxNormalizedLoad1m: z.number().positive().default(0.85),
+	launchdStartIntervalSeconds: z.number().int().min(60).default(300),
+});
+export type IdleDispatchPolicy = z.infer<typeof idleDispatchPolicySchema>;
+export type IdleDispatchPolicyInput = z.input<typeof idleDispatchPolicySchema>;
+
+export const DEFAULT_IDLE_DISPATCH_POLICY: Readonly<IdleDispatchPolicy> = {
+	enabled: true,
+	maxRunningTasks: 2,
+	maxNormalizedLoad1m: 0.35,
+	maxNormalizedLoad5m: 0.4,
+	minCpuIdlePercent: 65,
+	cpuSampleDurationMs: 1500,
+	requireHostTestGateIdle: true,
+	skipDocsOnlyDelta: true,
+	minFirstParentCommitsForNormalDispatch: 2,
+	minCodeChangedFilesForNormalDispatch: 3,
+	minCodeChangedLinesForNormalDispatch: 40,
+	nonCodePathGlobs: [...DEFAULT_IDLE_DISPATCH_NON_CODE_PATH_GLOBS],
+	urgentBacklogMinCommits: 8,
+	urgentBacklogMaxNormalizedLoad1m: 0.85,
+	launchdStartIntervalSeconds: 300,
+};
+
+function cloneDefaultIdleDispatchPolicy(): IdleDispatchPolicy {
+	return {
+		...DEFAULT_IDLE_DISPATCH_POLICY,
+		nonCodePathGlobs: [...DEFAULT_IDLE_DISPATCH_POLICY.nonCodePathGlobs],
+	};
+}
+
 export const mainlineTestTrainPolicyFileSchema = z.object({
 	schemaVersion: z.number().int().positive(),
 	enabled: z.boolean(),
@@ -32,8 +114,96 @@ export const mainlineTestTrainPolicyFileSchema = z.object({
 	contractFastGateRequiredTests: z.array(z.string()).optional(),
 	highBlastRadiusPathGlobs: z.array(z.string()).optional(),
 	platformSpecificPathGlobs: z.array(z.string()).optional(),
+	alertRemediationDispatch: alertRemediationDispatchPolicySchema.optional(),
+	idleDispatchPolicy: idleDispatchPolicySchema.optional(),
 });
 export type MainlineTestTrainPolicyFile = z.infer<typeof mainlineTestTrainPolicyFileSchema>;
+
+export function resolveIdleDispatchPolicy(
+	policy?: Pick<MainlineTestTrainPolicyFile, "idleDispatchPolicy"> | IdleDispatchPolicyInput | null,
+): IdleDispatchPolicy {
+	if (!policy || typeof policy !== "object") {
+		return cloneDefaultIdleDispatchPolicy();
+	}
+	// 完整策略文件对象（含 schemaVersion 或 idleDispatchPolicy 键）只能读取其嵌套 idleDispatchPolicy 子块，
+	// 绝不能把顶层 enabled=false 误解析为 idleDispatchPolicy.enabled=false 而关闭闲时门控。
+	const isTopLevelPolicyFile = "schemaVersion" in policy || "idleDispatchPolicy" in policy;
+	const rawNested = isTopLevelPolicyFile
+		? (policy as Pick<MainlineTestTrainPolicyFile, "idleDispatchPolicy">).idleDispatchPolicy
+		: policy;
+	if (!rawNested) {
+		return cloneDefaultIdleDispatchPolicy();
+	}
+	const parsed = idleDispatchPolicySchema.safeParse(rawNested);
+	if (!parsed.success) {
+		// 策略子块非法时按 fail-closed 保持闲时门控开启并回落安全默认阈值，绝不因配置损坏解除忙时保护
+		return cloneDefaultIdleDispatchPolicy();
+	}
+	return {
+		...parsed.data,
+		nonCodePathGlobs: [...parsed.data.nonCodePathGlobs],
+	};
+}
+
+export function readMainlineTestTrainPolicyFromRepo(repoRoot: string): MainlineTestTrainPolicyFile | null {
+	const policyPath = join(repoRoot, "test", "mainline-test-train-policy.json");
+	if (!existsSync(policyPath)) {
+		return null;
+	}
+	try {
+		const parsed = mainlineTestTrainPolicyFileSchema.safeParse(JSON.parse(readFileSync(policyPath, "utf8")));
+		return parsed.success ? parsed.data : null;
+	} catch {
+		return null;
+	}
+}
+
+export function readIdleDispatchPolicyFromRepo(repoRoot: string): IdleDispatchPolicy {
+	const policy = readMainlineTestTrainPolicyFromRepo(repoRoot);
+	return resolveIdleDispatchPolicy(policy);
+}
+
+export function resolveAlertRemediationDispatchPolicy(
+	policy?: Pick<MainlineTestTrainPolicyFile, "enabled" | "alertRemediationDispatch"> | null,
+): AlertRemediationDispatchPolicy {
+	if (!policy) {
+		return { ...DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY };
+	}
+	const baseResolved = policy.alertRemediationDispatch
+		? alertRemediationDispatchPolicySchema.safeParse(policy.alertRemediationDispatch)
+		: null;
+	const resolved = baseResolved
+		? baseResolved.success
+			? baseResolved.data
+			: { ...FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY }
+		: { ...DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY };
+	// 顶层主线测试列车总开关关闭时，联动停用自动处置派单
+	if (policy.enabled === false) {
+		return {
+			...resolved,
+			enabled: false,
+		};
+	}
+	return resolved;
+}
+
+export function readAlertRemediationDispatchPolicyFromRepo(repoRoot: string): AlertRemediationDispatchPolicy {
+	const policyPath = join(repoRoot, "test", "mainline-test-train-policy.json");
+	if (!existsSync(policyPath)) {
+		return { ...DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY };
+	}
+	try {
+		const parsed = mainlineTestTrainPolicyFileSchema.safeParse(JSON.parse(readFileSync(policyPath, "utf8")));
+		if (!parsed.success) {
+			// 策略文件存在但 schema 非法时按 fail-closed 停用自动派单，绝不反向开启被关闭的开关
+			return { ...FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY };
+		}
+		return resolveAlertRemediationDispatchPolicy(parsed.data);
+	} catch {
+		// 策略文件存在但 JSON 损坏或读取异常时按 fail-closed 停用自动派单
+		return { ...FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY };
+	}
+}
 
 export interface AffectedChecksJsonPlanInput {
 	changedFiles: readonly string[];

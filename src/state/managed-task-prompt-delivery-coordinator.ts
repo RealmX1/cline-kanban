@@ -14,6 +14,10 @@ import {
 	getOwnedCommandResultReadinessTimeout,
 } from "../core/codex-native-prompt-delivery-journal";
 import { isManagedTaskPromptDeliveryScheduledAfterAgentTurn } from "../core/managed-task-prompt-delivery";
+import {
+	formatQuotaBlindPromptEgressRejectionMessage,
+	scanOutboundWorkingAgentPromptForQuotaLeakage,
+} from "../core/quota-blind-prompt-egress-firewall";
 import { isRetiredRvfAutomaticQueuedDelivery } from "../core/retired-rvf-automatic-message-history";
 import {
 	getTaskMessageInjectionLedgerPath,
@@ -92,6 +96,16 @@ async function announceManagedDeliveryChange(workspaceId: string, taskId: string
 export async function registerManagedTaskPromptDeliveryBeforeDispatch(
 	input: ManagedTaskPromptDeliveryRegistration,
 ): Promise<{ entry: QueuedTaskPromptDeliveryEntry; newlyRegistered: boolean }> {
+	// Quota-Blind 防线 L4（f5026 + R10）：所有后续程序化/自动化出站投递（含 report、后台命令结果、
+	// 队列调度）在登记进入 Working Agent 投递漏斗前必须经过统一出口扫描；
+	// `human_message` 为人工直输，`session_startup` 的任务初始提示词已在建卡/改卡/启动的 tRPC 入口按调用者真实身份校验
+	// （放行经验证的浏览器人类 GUI 建卡，如配额调研元任务本身；拦截所有非人类/编排器/CLI 泄漏）。
+	if (input.origin.messageType !== "human_message" && input.origin.messageType !== "session_startup") {
+		const egressScan = scanOutboundWorkingAgentPromptForQuotaLeakage(input.text);
+		if (!egressScan.allowed) {
+			throw new Error(formatQuotaBlindPromptEgressRejectionMessage(egressScan.violations));
+		}
+	}
 	const nowEpochMs = Date.now();
 	const deliveryId = input.deliveryRequestId ?? randomUUID();
 	const imageAttachmentCount = input.imageAttachments?.length ?? 0;

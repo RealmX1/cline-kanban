@@ -8,6 +8,7 @@ import { RUNTIME_AGENT_CATALOG } from "../../../src/core/agent-catalog";
 import type { RuntimeAgentId, RuntimeTaskSessionSummary } from "../../../src/core/api-contract";
 import { resolveCreationStartupSettings } from "../../../src/core/creation-startup-settings";
 import { selectUnconfirmedManagedPromptDeliveryProvenByLateNativeAcceptance } from "../../../src/core/late-native-acceptance-of-unconfirmed-managed-prompt-delivery";
+import { buildShellCommandLine } from "../../../src/core/shell";
 import { areSubmittedPromptTextsEqualForReceiptConfirmation } from "../../../src/core/submitted-prompt-text-receipt-equality";
 import { renderTaskInitialPromptAuthoringAndStartupSettingsGuidance } from "../../../src/core/task-initial-prompt-authoring-and-startup-settings-guidance";
 import type * as TaskSessionStartDiagnosticsModule from "../../../src/diagnostics/task-session-start-diagnostics-logger";
@@ -163,6 +164,84 @@ it("delivers Antigravity startup prompt via deferred PTY paste when explicit --m
 	expect(settingsAskWithInjectedPlanFlag.args).toContain("--mode=plan");
 	expect(settingsAskWithInjectedPlanFlag.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
 	expect(settingsAskWithInjectedPlanFlag.deferredStartupPromptText).toContain("Plan despite settings.");
+});
+
+it("hoists Antigravity leading /skill commands before workspace guidance and delivers via deferred PTY paste", async () => {
+	const cwd = setupTempHome();
+	const promptWithLeadingSkill = "/base-branch-sync\ncommit and /base-branch-sync";
+	for (const startInPlanMode of [false, true]) {
+		const launch = await prepareAgentLaunch({
+			taskId: `agy-leading-skill-${startInPlanMode ? "plan" : "default"}`,
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: promptWithLeadingSkill,
+			startInPlanMode,
+		});
+		expect(launch.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+		expect(launch.deferredStartupPromptText).toBe(launch.startupPromptTextAsHandedToAgent);
+		expect(launch.startupPromptTextAsHandedToAgent?.startsWith("/base-branch-sync\n# Kanban Task Workspace")).toBe(
+			true,
+		);
+		expect(launch.startupPromptTextAsHandedToAgent?.endsWith(`\n\n# Task\n${promptWithLeadingSkill}`)).toBe(true);
+		// 系统提示快照必须仍标为 awaiting_user_prompt，不能退化为 unrecorded 导致关系注入回执过早落账。
+		expect(launch.sessionSystemPromptSnapshot?.append).toEqual(
+			expect.objectContaining({
+				status: "awaiting_user_prompt",
+				source: "启动用户消息",
+			}),
+		);
+	}
+
+	// 附带参考图片时，`prepareTaskPromptWithImages` 会在正文前拼入 `Attached reference images:`；
+	// 仍须从原始用户正文提取句首 `/skill` 提升至最前端，并走 deferred PTY 粘贴与 awaiting_user_prompt 快照。
+	const launchWithImages = await prepareAgentLaunch({
+		taskId: "agy-leading-skill-with-image",
+		agentId: "antigravity",
+		args: [],
+		cwd,
+		prompt: promptWithLeadingSkill,
+		images: [
+			{
+				id: "img-1",
+				name: "screenshot.png",
+				mimeType: "image/png",
+				data: Buffer.from("fake-png-bytes").toString("base64"),
+			},
+		],
+		startInPlanMode: false,
+	});
+	expect(launchWithImages.args.some((arg) => arg.startsWith("--prompt-interactive="))).toBe(false);
+	expect(launchWithImages.deferredStartupPromptText).toBe(launchWithImages.startupPromptTextAsHandedToAgent);
+	expect(
+		launchWithImages.startupPromptTextAsHandedToAgent?.startsWith("/base-branch-sync\n# Kanban Task Workspace"),
+	).toBe(true);
+	expect(launchWithImages.startupPromptTextAsHandedToAgent).toContain("Attached reference images:");
+	expect(launchWithImages.startupPromptTextAsHandedToAgent?.endsWith(`\n\nTask:\n${promptWithLeadingSkill}`)).toBe(
+		true,
+	);
+	expect(launchWithImages.sessionSystemPromptSnapshot?.append).toEqual(
+		expect.objectContaining({
+			status: "awaiting_user_prompt",
+			source: "启动用户消息",
+		}),
+	);
+
+	// 普通路径或未知单段路径词开头的提示词（非已知 slash command）不提升，默认模式仍走 --prompt-interactive=。
+	for (const nonSlashPrompt of ["/Users/realmx/project fix issue", "/tmp is full, please clean up"]) {
+		const nonSlashLaunch = await prepareAgentLaunch({
+			taskId: "agy-non-slash-prefixed",
+			agentId: "antigravity",
+			args: [],
+			cwd,
+			prompt: nonSlashPrompt,
+			startInPlanMode: false,
+		});
+		expect(nonSlashLaunch.deferredStartupPromptText).toBeUndefined();
+		expect(nonSlashLaunch.startupPromptTextAsHandedToAgent?.startsWith("# Kanban Task Workspace")).toBe(true);
+		expect(nonSlashLaunch.startupPromptTextAsHandedToAgent?.endsWith(`\n\n# Task\n${nonSlashPrompt}`)).toBe(true);
+		expect(nonSlashLaunch.args).toContain(`--prompt-interactive=${nonSlashLaunch.startupPromptTextAsHandedToAgent}`);
+	}
 });
 
 it("accepts Antigravity /plan prefix in transcript-based receipt confirmation and late native acceptance only for antigravity", () => {
@@ -406,6 +485,7 @@ it("takes Antigravity status and identity from the current PTY and restarts each
 });
 
 function setKanbanProcessContext(): void {
+	vi.stubEnv("KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH", undefined);
 	process.argv = ["node", "/Users/example/repo/dist/cli.js"];
 	process.execArgv = [];
 	Object.defineProperty(process, "execPath", {
@@ -649,6 +729,59 @@ describe("cursorAdapter", () => {
 			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
 		});
 		expect(userRepositoryLaunch.args).not.toContain("--trust");
+
+		const policyTrustedRepositoryLaunch = await prepareAgentLaunch({
+			taskId: "task-cursor-registered-project-trust",
+			agentId: "cursor",
+			binary: "cursor-agent",
+			args: [],
+			cwd: join(homeDirectoryPath, "Documents", "GitHub", "review-validate-fix"),
+			prompt: "Implement the feature",
+			shouldAutoTrustWorkspaceDirectory: true,
+			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
+		});
+		expect(policyTrustedRepositoryLaunch.args).toContain("--trust");
+
+		const explicitlyUntrustedWorktreeLaunch = await prepareAgentLaunch({
+			taskId: "task-cursor-explicitly-untrusted",
+			agentId: "cursor",
+			binary: "cursor-agent",
+			args: [],
+			cwd: join(homeDirectoryPath, ".cline", "worktrees", "8ef28", "review-validate-fix"),
+			prompt: "Implement the feature",
+			shouldAutoTrustWorkspaceDirectory: false,
+			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
+		});
+		expect(explicitlyUntrustedWorktreeLaunch.args).not.toContain("--trust");
+
+		// 当 args 显式通过 --workspace 覆盖目标目录时，按最终生效目录判定是否追加 --trust，绝不沿用原 cwd 的信任放行外部目录
+		const registeredRepoPath = join(homeDirectoryPath, "Documents", "GitHub", "review-validate-fix");
+		const externalWorkspacePath = join(homeDirectoryPath, "outside-unregistered");
+		const overriddenToUntrustedLaunch = await prepareAgentLaunch({
+			taskId: "task-cursor-workspace-override-untrusted",
+			agentId: "cursor",
+			binary: "cursor-agent",
+			args: ["--workspace", externalWorkspacePath],
+			cwd: registeredRepoPath,
+			prompt: "Implement the feature",
+			shouldAutoTrustWorkspaceDirectory: true,
+			resolveShouldAutoTrustWorkspaceDirectory: (dir) => dir === registeredRepoPath,
+			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
+		});
+		expect(overriddenToUntrustedLaunch.args).not.toContain("--trust");
+
+		const overriddenToTrustedLaunch = await prepareAgentLaunch({
+			taskId: "task-cursor-workspace-override-trusted",
+			agentId: "cursor",
+			binary: "cursor-agent",
+			args: [`--workspace=${externalWorkspacePath}`],
+			cwd: registeredRepoPath,
+			prompt: "Implement the feature",
+			shouldAutoTrustWorkspaceDirectory: true,
+			resolveShouldAutoTrustWorkspaceDirectory: () => true,
+			kanbanAssignedAgentNativeConversationSessionIdForFreshStart: KANBAN_ASSIGNED_CURSOR_CHAT_ID,
+		});
+		expect(overriddenToTrustedLaunch.args).toContain("--trust");
 	});
 });
 
@@ -740,7 +873,24 @@ describe("prepareAgentLaunch hook strategies", () => {
 		expect(
 			launch.args[appendPromptIndex + 1].split(renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()),
 		).toHaveLength(2);
-		expect(launch.args[appendPromptIndex + 1]).toContain('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"');
+		expect(launch.args[appendPromptIndex + 1]).toContain(
+			buildShellCommandLine("/usr/local/bin/node", ["/Users/example/repo/dist/cli.js"]),
+		);
+
+		if (process.platform !== "win32") {
+			vi.stubEnv("KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH", "/runtime/bin/kanban");
+			const boundLaunch = await prepareAgentLaunch({
+				taskId: "__home_agent__:workspace-1:claude",
+				agentId: "claude",
+				binary: "claude",
+				args: [],
+				cwd: "/tmp",
+				prompt: "",
+			});
+			const boundAppendPromptIndex = boundLaunch.args.indexOf("--append-system-prompt");
+			expect(boundAppendPromptIndex).toBeGreaterThanOrEqual(0);
+			expect(boundLaunch.args[boundAppendPromptIndex + 1]).toContain('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"');
+		}
 	});
 
 	it("appends Kanban sidebar instructions for home Codex sessions", async () => {
@@ -761,8 +911,25 @@ describe("prepareAgentLaunch hook strategies", () => {
 		expect(
 			JSON.parse(developerInstructions[0]).split(renderTaskInitialPromptAuthoringAndStartupSettingsGuidance()),
 		).toHaveLength(2);
-		expect(JSON.parse(developerInstructions[0])).toContain('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"');
+		expect(JSON.parse(developerInstructions[0])).toContain(
+			buildShellCommandLine("/usr/local/bin/node", ["/Users/example/repo/dist/cli.js"]),
+		);
 		expect(getCodexConfigOverrideValues(launch.args, "check_for_update_on_startup")).toEqual(["false"]);
+
+		if (process.platform !== "win32") {
+			vi.stubEnv("KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH", "/runtime/bin/kanban");
+			const boundLaunch = await prepareAgentLaunch({
+				taskId: "__home_agent__:workspace-1:codex",
+				agentId: "codex",
+				binary: "codex",
+				args: [],
+				cwd: "/tmp",
+				prompt: "",
+			});
+			const boundDeveloperInstructions = getCodexConfigOverrideValues(boundLaunch.args, "developer_instructions");
+			expect(boundDeveloperInstructions).toHaveLength(1);
+			expect(JSON.parse(boundDeveloperInstructions[0])).toContain('"$KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH"');
+		}
 	});
 
 	it("disables Codex startup update checks for Kanban-launched sessions", async () => {
@@ -2647,22 +2814,34 @@ describe("prepareAgentLaunch hook strategies", () => {
 
 describe("Kimi 原生权限参数与任务权限档位", () => {
 	it.each([
-		{ managed: true, explicitTrust: undefined, expectedTrust: "1" },
-		{ managed: false, explicitTrust: undefined, expectedTrust: undefined },
-		{ managed: true, explicitTrust: "0", expectedTrust: undefined },
-	])("仅任务工作树自动使用原生进程级信任 ($managed / $explicitTrust)", async (testCase) => {
-		const home = setupTempHome();
-		vi.stubEnv("KIMI_CODE_TRUST_WORKSPACE", undefined);
-		const launch = await prepareAgentLaunch({
-			taskId: "kimi-owned-worktree-trust",
-			agentId: "kimi",
-			args: ["--model", "isolated-model"],
-			cwd: testCase.managed ? join(home, ".cline", "worktrees", "isolated-task", "repository") : "/user-project",
-			prompt: "",
-			env: { KIMI_CODE_TRUST_WORKSPACE: testCase.explicitTrust },
-		});
-		expect(launch.env.KIMI_CODE_TRUST_WORKSPACE).toBe(testCase.expectedTrust);
-	});
+		{ managed: true, shouldAutoTrustWorkspaceDirectory: undefined, explicitTrust: undefined, expectedTrust: "1" },
+		{
+			managed: false,
+			shouldAutoTrustWorkspaceDirectory: undefined,
+			explicitTrust: undefined,
+			expectedTrust: undefined,
+		},
+		{ managed: true, shouldAutoTrustWorkspaceDirectory: undefined, explicitTrust: "0", expectedTrust: undefined },
+		{ managed: false, shouldAutoTrustWorkspaceDirectory: true, explicitTrust: undefined, expectedTrust: "1" },
+		{ managed: false, shouldAutoTrustWorkspaceDirectory: true, explicitTrust: "0", expectedTrust: undefined },
+		{ managed: true, shouldAutoTrustWorkspaceDirectory: false, explicitTrust: undefined, expectedTrust: undefined },
+	])(
+		"按统一 Workspace Trust 策略声明 Kimi 进程级信任 ($managed / $shouldAutoTrustWorkspaceDirectory / $explicitTrust)",
+		async (testCase) => {
+			const home = setupTempHome();
+			vi.stubEnv("KIMI_CODE_TRUST_WORKSPACE", undefined);
+			const launch = await prepareAgentLaunch({
+				taskId: "kimi-owned-worktree-trust",
+				agentId: "kimi",
+				args: ["--model", "isolated-model"],
+				cwd: testCase.managed ? join(home, ".cline", "worktrees", "isolated-task", "repository") : "/user-project",
+				prompt: "",
+				shouldAutoTrustWorkspaceDirectory: testCase.shouldAutoTrustWorkspaceDirectory,
+				env: { KIMI_CODE_TRUST_WORKSPACE: testCase.explicitTrust },
+			});
+			expect(launch.env.KIMI_CODE_TRUST_WORKSPACE).toBe(testCase.expectedTrust);
+		},
+	);
 
 	it("catalog 的自主权限参数使用 Never Ask", () => {
 		expect(RUNTIME_AGENT_CATALOG.find(({ id }) => id === "kimi")?.autonomousArgs).toEqual(["--auto"]);

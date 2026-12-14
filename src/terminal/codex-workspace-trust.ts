@@ -1,4 +1,5 @@
 import type { RuntimeAgentId } from "../core/api-contract";
+import { isKanbanTaskWorktreeWorkingDirectoryPath } from "./kanban-task-worktree-working-directory-path";
 import { normalizeTerminalText, stripAnsiAndControl } from "./terminal-output-normalization";
 
 const CODEX_WORKSPACE_TRUST_TOKENS = ["do", "you", "trust", "the", "contents", "of", "this", "directory"];
@@ -24,7 +25,13 @@ function hasOrderedTokens(input: string, tokens: readonly string[]): boolean {
 	return true;
 }
 
-export function shouldAutoConfirmCodexWorkspaceTrust(agentId: RuntimeAgentId, cwd: string): boolean {
-	void cwd;
-	return agentId === "codex";
+export function shouldAutoConfirmCodexWorkspaceTrust(
+	agentId: RuntimeAgentId,
+	cwd: string,
+	shouldAutoTrustWorkspaceDirectory?: boolean,
+): boolean {
+	if (agentId !== "codex") {
+		return false;
+	}
+	return shouldAutoTrustWorkspaceDirectory ?? isKanbanTaskWorktreeWorkingDirectoryPath(cwd);
 }

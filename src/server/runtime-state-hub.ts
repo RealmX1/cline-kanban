@@ -41,6 +41,8 @@ import type {
 	RuntimeExploratoryFindingEntry,
 	RuntimeLiveTaskResourceUsageSnapshot,
 	RuntimeNotificationFeedEntry,
+	RuntimeProjectSummary,
+	RuntimeProjectUnavailableReason,
 	RuntimeQueuedTaskPromptDeliveryProjectionsByTaskId,
 	RuntimeStateStreamErrorMessage,
 	RuntimeStateStreamExplorationThreadGraphUpdatedMessage,
@@ -75,7 +77,10 @@ import {
 	sanitizeResponseDataForPeerKanbanInstance,
 } from "../core/peer-kanban-instance-ingress-request-and-response-safeguards";
 import type { PeerKanbanInstanceOwningAdvertisedAccess } from "../core/peer-kanban-instance-project-catalog-contract";
-import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
+import {
+	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
+	parsePeerKanbanInstanceQualifiedWorkspaceId,
+} from "../core/peer-kanban-instance-qualified-workspace-id";
 import {
 	type PeerKanbanInstanceStateStreamServerMessage,
 	peerKanbanInstanceStateStreamClientMessageSchema,
@@ -132,12 +137,81 @@ const TASK_SESSION_STREAM_BATCH_MS = 150;
  */
 // EXPERIMENT_NODE: summary flush 触发的 projects_updated 合并窗口（1 秒）
 const PROJECTS_BROADCAST_COALESCING_WINDOW_AFTER_TASK_SESSION_SUMMARY_FLUSH_MS = 1_000;
+// 远端项目首帧读取的最长阻塞时间：浏览器 v2 首帧恢复预算为 5s + 3×5s = 20s，
+// 服务端控制在 10s 内先下发一致的 unavailable 首帧并保留后台读取，避免超时落入「任务加载失败」。
+const INITIAL_PEER_WORKSPACE_SNAPSHOT_WAIT_MS = 10_000;
+// 最后一个浏览器连接断开后的状态流保活宽限：单标签页切换项目或刷新页面时旧 WS 关闭与新 WS 建立之间有短暂空窗，
+// 延迟 10s 再停用对端 state_stream_ws，避免切项目瞬间拆掉暖长连接而重交数秒冷 TLS 握手税。
+const PEER_KANBAN_INSTANCE_STATE_STREAM_IDLE_DEACTIVATION_GRACE_MS = 10_000;
+
+function synthesizePendingPeerProjectSummary(
+	qualifiedWorkspaceId: string,
+	reason: RuntimeProjectUnavailableReason,
+): RuntimeProjectSummary | null {
+	const parsed = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
+	if (!parsed) return null;
+	return {
+		id: qualifiedWorkspaceId,
+		path: "",
+		name: parsed.workspaceId,
+		taskCounts: { backlog: 0, in_progress: 0, review: 0, validation: 0, trash: 0 },
+		inProgressTaskDetails: [],
+		crossProjectTaskSwitcherEntries: [],
+		availability: { status: "unavailable", reason },
+		owningPeerKanbanInstance: {
+			persistentKanbanInstanceId: parsed.persistentKanbanInstanceId,
+			displayName: parsed.persistentKanbanInstanceId,
+			reachabilityStatus:
+				reason === "owning_peer_kanban_instance_access_denied"
+					? "access_denied"
+					: reason === "owning_peer_kanban_instance_reported_error"
+						? "peer_reported_error"
+						: "unreachable",
+			lastSuccessfulReadAtEpochMs: null,
+			grantedPermissionLevel: null,
+			acceptsNewTasksFromPeerInstances: null,
+			releasesTasksToPeerInstances: null,
+			peerProtocolVersionCompatible: null,
+		},
+	};
+}
+
+function reconcilePeerProjectsForClientAwaitingBaseline(
+	projects: RuntimeStateStreamProjectsMessage["projects"],
+	awaiting: { workspaceId: string; reason: RuntimeProjectUnavailableReason },
+	options: { synthesizeIfMissing?: boolean } = {},
+): RuntimeStateStreamProjectsMessage["projects"] {
+	let found = false;
+	let changed = false;
+	const nextProjects = projects.map((project) => {
+		if (project.id !== awaiting.workspaceId) return project;
+		found = true;
+		// 若目录本身已经给出不可用状态（例如 access_denied / project_path_missing 等更精确原因），直接保留。
+		if (project.availability.status === "unavailable") return project;
+		changed = true;
+		return {
+			...project,
+			availability: {
+				status: "unavailable" as const,
+				reason: awaiting.reason,
+			},
+		};
+	});
+	if (!found && options.synthesizeIfMissing) {
+		const placeholder = synthesizePendingPeerProjectSummary(awaiting.workspaceId, awaiting.reason);
+		if (placeholder) {
+			return [...nextProjects, placeholder];
+		}
+	}
+	return changed ? nextProjects : projects;
+}
 
 export { getTaskConversationHistoryCacheStore } from "../agent-session-history/task-conversation-history-cache-store";
 export { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 
 // 启动入口只懒加载本模块，顺带从这里取远端状态源的构造函数。
 import {
+	getPeerKanbanInstanceConfigurationGeneration,
 	registerPairedPeerConfigurationChangedNotifier,
 	registerPeerKanbanInstanceForceRecheckHandler,
 } from "../peer-kanban-instance-access/peer-kanban-instance-active-endpoint-registry";
@@ -157,10 +231,15 @@ export interface CreateRuntimeStateHubDependencies {
 	>;
 	// 跨实例统一看板：其他已配对实例的项目与看板来源。不注入则没有远端项目（单测与不需要它的调用方）。
 	peerKanbanInstanceRuntimeStateSource?: PeerKanbanInstanceRuntimeStateSource;
+	// 远端项目首帧读取有界等待上限（毫秒），缺省 10_000ms；测试可注入较小值避免真实等待。
+	initialPeerWorkspaceSnapshotWaitMs?: number;
+	// 无浏览器连接时停用对端状态流的宽限（毫秒），缺省 10_000ms；测试可注入较小值。
+	peerStateStreamIdleDeactivationGraceMs?: number;
 }
 
 export interface RuntimeStateHub {
 	broadcastSystemLoadAndRuntimeStatusUpdated: (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot) => void;
+	broadcastSubscriptionQuotaForecastUpdated?: (revision: number) => void;
 	broadcastDailyWorkProgressStatisticsUpdated?: (
 		revision: number,
 		changedParts?: Array<"progress" | "token_usage">,
@@ -201,6 +280,8 @@ export interface RuntimeStateHub {
 			initialWorkspaceMetadataProbeScope: RuntimeWorkspaceMetadataProbeScopeDeclaredByStreamClient | null;
 			// 浏览器点击「立即重试」重连时带上：穿透对端目录重试退避，立即重检所属实例。
 			forceRecheckPeerAvailability?: boolean;
+			// R1：为本机浏览器状态流握手下发 HttpOnly SameSite=Strict 会话 Cookie，绑定浏览器人类身份。
+			setCookieHeader?: string;
 		},
 	) => void;
 	// 对端入口（所属实例侧）鉴权通过后的只读状态流升级（/api/peer-state/ws）。
@@ -279,6 +360,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			? createRuntimeStateBroadcastCostRecorder()
 			: deps.runtimeStateBroadcastCostRecorder;
 	const peerKanbanInstanceRuntimeStateSource = deps.peerKanbanInstanceRuntimeStateSource ?? null;
+	const initialPeerWorkspaceSnapshotWaitMs =
+		deps.initialPeerWorkspaceSnapshotWaitMs ?? INITIAL_PEER_WORKSPACE_SNAPSHOT_WAIT_MS;
+	const peerStateStreamIdleDeactivationGraceMs =
+		deps.peerStateStreamIdleDeactivationGraceMs ?? PEER_KANBAN_INSTANCE_STATE_STREAM_IDLE_DEACTIVATION_GRACE_MS;
 	if (peerKanbanInstanceRuntimeStateSource) {
 		const recheckPeer = async (peerId: string | null): Promise<boolean> => {
 			if (peerKanbanInstanceRuntimeStateSource.forceRecheckPeer) {
@@ -700,6 +785,14 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		noServer: true,
 		perMessageDeflate: RUNTIME_WEBSOCKET_COMPRESSION_OPTIONS,
 	});
+	const runtimeStateUpgradeSetCookieHeaderByRequest = new WeakMap<IncomingMessage, string>();
+	runtimeStateWebSocketServer.on("headers", (headers, request) => {
+		const cookieHeader = runtimeStateUpgradeSetCookieHeaderByRequest.get(request);
+		if (cookieHeader) {
+			headers.push(`Set-Cookie: ${cookieHeader}`);
+			runtimeStateUpgradeSetCookieHeaderByRequest.delete(request);
+		}
+	});
 
 	// ── 所属实例侧：对端只读状态流（/api/peer-state/ws） ──────────────────────────────────────────
 	// 严格只读：不调用 setActiveWorkspace、不挂载 git 元数据监视器、不发本机通知日志、不转推第三台实例的项目。
@@ -1028,110 +1121,148 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		}
 		let sendAttempted = false;
 		try {
+			const awaitingPeerBaseline = peerKanbanInstanceAwaitingBaselineByClient.get(client);
 			const versioned = versionedStateByClient.get(client);
-			if (versioned) {
+			if (versioned || awaitingPeerBaseline) {
 				if (lastParsedSerializedMessage !== serializedPayload) {
 					lastParsedSerializedMessage = serializedPayload;
 					lastParsedMessage = JSON.parse(serializedPayload) as RuntimeStateStreamMessage;
 				}
 				let message = lastParsedMessage!;
-				if (message.type === "workspace_state_updated" && versioned.snapshot?.workspaceState) {
-					const previous = versioned.snapshot.workspaceState;
-					if (message.workspaceState.revision < previous.revision) return { outcome: "deduplicated" };
-					message = {
-						...message,
-						workspaceState: {
-							...message.workspaceState,
-							sessions: Object.fromEntries(
-								Object.entries(message.workspaceState.sessions).map(([id, incoming]) => {
-									const current = previous.sessions[id];
-									const sameGeneration =
-										current?.runtimeSessionIncarnationId === incoming.runtimeSessionIncarnationId &&
-										current?.startedAt === incoming.startedAt;
-									return [
-										id,
-										current && sameGeneration && current.updatedAt > incoming.updatedAt ? current : incoming,
-									];
-								}),
-							),
-						},
-					};
-				}
+				let messageReconciledForAwaitingBaseline = false;
 				if (
-					message.type === "workspace_metadata_updated" &&
-					versioned.snapshot?.workspaceState &&
-					!isPeerKanbanInstanceWorkspaceId(message.workspaceId)
+					awaitingPeerBaseline &&
+					(message.type === "projects_updated" || (message.type === "snapshot" && message.workspaceState === null))
 				) {
-					message = {
-						...message,
-						workspaceMetadata: workspaceMetadataMonitor.readCachedWorkspaceMetadataSnapshot({
-							workspaceId: message.workspaceId,
-							board: versioned.snapshot.workspaceState.board,
-							probeScope:
-								latestWorkspaceMetadataProbeScopeDeclaredByClient.get(client) ??
-								ALL_TRACKED_TASK_WORKTREES_OF_WORKSPACE_METADATA_PROBE_SCOPE,
-						}),
-					};
-				}
-				if (message.type === "notification_log_updated" && versioned.snapshot) {
-					const workspaceId = message.workspaceId;
-					versioned.snapshot = {
-						...versioned.snapshot,
-						notificationLog: [
-							...versioned.snapshot.notificationLog.filter((entry) => entry.workspaceId !== workspaceId),
-							...message.entries,
-						],
-					};
-				}
-				if (message.type === "snapshot") {
-					versioned.snapshot = message;
-					versioned.sourceFingerprintByMessageTypeWhileMissingSnapshot.clear();
-					versioned.sequenceNumber += 1;
-					serializedPayload = JSON.stringify({
-						type: "state_snapshot_v2",
-						runtimeGenerationId,
-						workspaceId: message.currentProjectId,
-						sequenceNumber: versioned.sequenceNumber,
-						snapshot: message,
-					});
-				} else if (
-					[
-						"workspace_state_updated",
-						"task_sessions_updated",
-						"workspace_metadata_updated",
-						"projects_updated",
-					].includes(message.type)
-				) {
-					if (!versioned.snapshot) {
-						const fingerprint = createHash("sha256").update(serializedPayload).digest("hex");
-						if (versioned.sourceFingerprintByMessageTypeWhileMissingSnapshot.get(message.type) === fingerprint)
-							return { outcome: "deduplicated" };
-						versioned.sourceFingerprintByMessageTypeWhileMissingSnapshot.set(message.type, fingerprint);
-						versioned.sequenceNumber += 1;
-						// 首帧失败后只通知来源变化，浏览器据此重开有界恢复，不能应用没有基线的增量。
-						return sendSerializedRuntimeStateMessage(
-							client,
-							JSON.stringify({
-								type: "state_version_v2",
-								runtimeGenerationId,
-								workspaceId: runtimeStateWorkspaceIdByClient.get(client) ?? null,
-								sequenceNumber: versioned.sequenceNumber,
-							}),
+					const isDirectoryStillPending =
+						peerKanbanInstanceRuntimeStateSource?.isPeerProjectDirectoryPending?.(
+							awaitingPeerBaseline.workspaceId,
+						) ?? false;
+					const shouldSynthesizePlaceholderIfMissing =
+						awaitingPeerBaseline.allowSyntheticPlaceholder && isDirectoryStillPending;
+					if (
+						message.type === "projects_updated" &&
+						awaitingPeerBaseline.allowSyntheticPlaceholder &&
+						!isDirectoryStillPending &&
+						!message.projects.some((project) => project.id === awaitingPeerBaseline.workspaceId)
+					) {
+						// 权威目录已到达并确认该远端项目不存在：停止占位并解除基线等待。
+						clearClientAwaitingPeerBaseline(client);
+					} else {
+						const reconciledProjects = reconcilePeerProjectsForClientAwaitingBaseline(
+							message.projects,
+							awaitingPeerBaseline,
+							{ synthesizeIfMissing: shouldSynthesizePlaceholderIfMissing },
 						);
+						if (reconciledProjects !== message.projects) {
+							message = { ...message, projects: reconciledProjects };
+							messageReconciledForAwaitingBaseline = true;
+						}
 					}
-					const update = buildRuntimeStateEntityUpdate(versioned.snapshot, message);
-					if (!update) return { outcome: "deduplicated" };
-					const snapshot = applyRuntimeStateEntityUpdate(versioned.snapshot, update);
-					serializedPayload = JSON.stringify({
-						type: "state_delta_v2",
-						runtimeGenerationId,
-						workspaceId: versioned.snapshot.currentProjectId,
-						previousSequenceNumber: versioned.sequenceNumber,
-						sequenceNumber: versioned.sequenceNumber + 1,
-						update,
-					});
-					versioned.snapshot = snapshot;
-					versioned.sequenceNumber += 1;
+				}
+				if (versioned) {
+					if (message.type === "workspace_state_updated" && versioned.snapshot?.workspaceState) {
+						const previous = versioned.snapshot.workspaceState;
+						if (message.workspaceState.revision < previous.revision) return { outcome: "deduplicated" };
+						message = {
+							...message,
+							workspaceState: {
+								...message.workspaceState,
+								sessions: Object.fromEntries(
+									Object.entries(message.workspaceState.sessions).map(([id, incoming]) => {
+										const current = previous.sessions[id];
+										const sameGeneration =
+											current?.runtimeSessionIncarnationId === incoming.runtimeSessionIncarnationId &&
+											current?.startedAt === incoming.startedAt;
+										return [
+											id,
+											current && sameGeneration && current.updatedAt > incoming.updatedAt
+												? current
+												: incoming,
+										];
+									}),
+								),
+							},
+						};
+					}
+					if (
+						message.type === "workspace_metadata_updated" &&
+						versioned.snapshot?.workspaceState &&
+						!isPeerKanbanInstanceWorkspaceId(message.workspaceId)
+					) {
+						message = {
+							...message,
+							workspaceMetadata: workspaceMetadataMonitor.readCachedWorkspaceMetadataSnapshot({
+								workspaceId: message.workspaceId,
+								board: versioned.snapshot.workspaceState.board,
+								probeScope:
+									latestWorkspaceMetadataProbeScopeDeclaredByClient.get(client) ??
+									ALL_TRACKED_TASK_WORKTREES_OF_WORKSPACE_METADATA_PROBE_SCOPE,
+							}),
+						};
+					}
+					if (message.type === "notification_log_updated" && versioned.snapshot) {
+						const workspaceId = message.workspaceId;
+						versioned.snapshot = {
+							...versioned.snapshot,
+							notificationLog: [
+								...versioned.snapshot.notificationLog.filter((entry) => entry.workspaceId !== workspaceId),
+								...message.entries,
+							],
+						};
+					}
+					if (message.type === "snapshot") {
+						versioned.snapshot = message;
+						versioned.sourceFingerprintByMessageTypeWhileMissingSnapshot.clear();
+						versioned.sequenceNumber += 1;
+						serializedPayload = JSON.stringify({
+							type: "state_snapshot_v2",
+							runtimeGenerationId,
+							workspaceId: message.currentProjectId,
+							sequenceNumber: versioned.sequenceNumber,
+							snapshot: message,
+						});
+					} else if (
+						[
+							"workspace_state_updated",
+							"task_sessions_updated",
+							"workspace_metadata_updated",
+							"projects_updated",
+						].includes(message.type)
+					) {
+						if (!versioned.snapshot) {
+							const fingerprint = createHash("sha256").update(serializedPayload).digest("hex");
+							if (versioned.sourceFingerprintByMessageTypeWhileMissingSnapshot.get(message.type) === fingerprint)
+								return { outcome: "deduplicated" };
+							versioned.sourceFingerprintByMessageTypeWhileMissingSnapshot.set(message.type, fingerprint);
+							versioned.sequenceNumber += 1;
+							// 首帧失败后只通知来源变化，浏览器据此重开有界恢复，不能应用没有基线的增量。
+							return sendSerializedRuntimeStateMessage(
+								client,
+								JSON.stringify({
+									type: "state_version_v2",
+									runtimeGenerationId,
+									workspaceId: runtimeStateWorkspaceIdByClient.get(client) ?? null,
+									sequenceNumber: versioned.sequenceNumber,
+								}),
+							);
+						}
+						const update = buildRuntimeStateEntityUpdate(versioned.snapshot, message);
+						if (!update) return { outcome: "deduplicated" };
+						const snapshot = applyRuntimeStateEntityUpdate(versioned.snapshot, update);
+						serializedPayload = JSON.stringify({
+							type: "state_delta_v2",
+							runtimeGenerationId,
+							workspaceId: versioned.snapshot.currentProjectId,
+							previousSequenceNumber: versioned.sequenceNumber,
+							sequenceNumber: versioned.sequenceNumber + 1,
+							update,
+						});
+						versioned.snapshot = snapshot;
+						versioned.sequenceNumber += 1;
+					}
+				} else if (messageReconciledForAwaitingBaseline) {
+					serializedPayload = JSON.stringify(message);
 				}
 			}
 			const submittedApplicationPayloadBytes = Buffer.byteLength(serializedPayload, "utf8");
@@ -1533,6 +1664,8 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 			}
 		}
 		runtimeStateWorkspaceIdByClient.delete(client);
+		peerKanbanInstanceWorkspaceIdBeingEstablishedByClient.delete(client);
+		clearClientAwaitingPeerBaseline(client);
 		for (const [awaitedWorkspaceId, waiting] of peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId) {
 			if (!waiting.delete(client) || waiting.size > 0) continue;
 			peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(awaitedWorkspaceId);
@@ -1752,12 +1885,21 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	// 每个 workspace 最近一次资源快照消息（已序列化）：新客户端连上时补发。
 	const latestSerializedTaskResourceUsageSnapshotsMessageByWorkspaceId = new Map<string, string>();
 	let latestSerializedSystemLoadAndRuntimeStatusMessage: string | null = null;
+	let latestSerializedSubscriptionQuotaForecastMessage: string | null = null;
 	const broadcastSystemLoadAndRuntimeStatusUpdated = (snapshot: RuntimeSystemLoadAndRuntimeStatusSnapshot): void => {
 		const payload = { type: "system_load_and_runtime_status_updated", snapshot } satisfies RuntimeStateStreamMessage;
 		latestSerializedSystemLoadAndRuntimeStatusMessage = JSON.stringify(payload);
 		for (const client of runtimeStateClients) {
 			if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client))
 				sendSerializedRuntimeStateMessage(client, latestSerializedSystemLoadAndRuntimeStatusMessage);
+		}
+	};
+	const broadcastSubscriptionQuotaForecastUpdated = (revision: number): void => {
+		const payload = { type: "subscription_quota_forecast_updated", revision } satisfies RuntimeStateStreamMessage;
+		latestSerializedSubscriptionQuotaForecastMessage = JSON.stringify(payload);
+		for (const client of runtimeStateClients) {
+			if (!runtimeStateClientsStillAwaitingInitialSnapshotMessage.has(client))
+				sendSerializedRuntimeStateMessage(client, latestSerializedSubscriptionQuotaForecastMessage);
 		}
 	};
 	const broadcastTaskResourceUsageSnapshotsUpdated = (
@@ -1874,17 +2016,122 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const peerKanbanInstanceWorkspaceIdsWithStateReadInFlight = new Set<string>();
 	const lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId = new Map<string, string>();
 	const lastStreamBroadcastPeerWorkspaceRevisionByWorkspaceId = new Map<string, number>();
+	// 记录各远端项目最近一次经由状态流/轮询收到且属于当前配置代次的看板快照，供首帧组装与基线升级窗口做同步对齐。
+	const latestBroadcastPeerWorkspaceStateByWorkspaceId = new Map<
+		string,
+		{ workspaceState: RuntimeWorkspaceStateResponse; configGeneration: number }
+	>();
+	// 追踪远端项目在首帧组装窗口内通过状态流收到的整板或会话摘要推送序号，避免新客户端漏掉首帧组装期间的更新。
+	const peerWorkspaceChangeSerialById = new Map<string, number>();
 	// 在所属实例读不到时打开远端项目的连接：首帧没有看板，所以不进该项目的增量广播名单
 	//（增量需要基线）。所属实例恢复后先给它们发一份带看板的完整快照，再登记进广播名单。
 	const peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId = new Map<string, Set<WebSocket>>();
+	// 与上一映射同步维护：记录每个等待基线客户端对应的远端项目与首帧不可用原因，作为发帧对齐单一真相。
+	const peerKanbanInstanceAwaitingBaselineByClient = new WeakMap<
+		WebSocket,
+		{ workspaceId: string; reason: RuntimeProjectUnavailableReason; allowSyntheticPlaceholder: boolean }
+	>();
+	// 首帧建立期间正在读取的远端项目：提前计入 watched peer workspaces 与活跃状态流需求。
+	const peerKanbanInstanceWorkspaceIdBeingEstablishedByClient = new Map<WebSocket, string>();
+	let peerKanbanInstanceStreamIdleDeactivationTimer: ReturnType<typeof setTimeout> | null = null;
+
+	const registerClientAwaitingPeerBaseline = (
+		client: WebSocket,
+		workspaceId: string,
+		reason: RuntimeProjectUnavailableReason,
+		allowSyntheticPlaceholder = false,
+	): void => {
+		const existing = peerKanbanInstanceAwaitingBaselineByClient.get(client);
+		if (existing && existing.workspaceId !== workspaceId) {
+			const previousWaiting = peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(
+				existing.workspaceId,
+			);
+			previousWaiting?.delete(client);
+			if (previousWaiting?.size === 0) {
+				peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(existing.workspaceId);
+			}
+		}
+		peerKanbanInstanceAwaitingBaselineByClient.set(client, { workspaceId, reason, allowSyntheticPlaceholder });
+		const waiting =
+			peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(workspaceId) ?? new Set<WebSocket>();
+		waiting.add(client);
+		peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.set(workspaceId, waiting);
+	};
+
+	const clearClientAwaitingPeerBaseline = (client: WebSocket): void => {
+		const existing = peerKanbanInstanceAwaitingBaselineByClient.get(client);
+		if (!existing) return;
+		peerKanbanInstanceAwaitingBaselineByClient.delete(client);
+		const waiting = peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(existing.workspaceId);
+		if (!waiting) return;
+		waiting.delete(client);
+		if (waiting.size === 0) {
+			peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(existing.workspaceId);
+		}
+	};
 	peerKanbanInstanceRuntimeStateSource?.setProjectCatalogsChangedListener(() => {
 		void broadcastRuntimeProjectsUpdated(null).catch(() => undefined);
 	});
+	const isPeerWorkspaceCurrentlyAccessDenied = (
+		qualifiedWorkspaceId: string,
+		projectsInPayload?: readonly RuntimeProjectSummary[],
+	): boolean => {
+		const parsed = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
+		const peerId = parsed?.persistentKanbanInstanceId ?? null;
+		const checkList = (list: readonly RuntimeProjectSummary[]) =>
+			list.some(
+				(project) =>
+					(project.id === qualifiedWorkspaceId ||
+						(peerId !== null && project.owningPeerKanbanInstance?.persistentKanbanInstanceId === peerId)) &&
+					(project.owningPeerKanbanInstance?.reachabilityStatus === "access_denied" ||
+						(project.availability.status === "unavailable" &&
+							project.availability.reason === "owning_peer_kanban_instance_access_denied")),
+			);
+		if (projectsInPayload && checkList(projectsInPayload)) return true;
+		return checkList(peerKanbanInstanceRuntimeStateSource?.listPeerProjectSummaries() ?? []);
+	};
+
+	const resolveLatestPeerWorkspaceState = (
+		qualifiedWorkspaceId: string,
+		candidate: RuntimeWorkspaceStateResponse,
+	): RuntimeWorkspaceStateResponse => {
+		let best = candidate;
+		const parsed = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
+		const currentConfigGeneration = parsed
+			? getPeerKanbanInstanceConfigurationGeneration(parsed.persistentKanbanInstanceId)
+			: 0;
+		const cachedBroadcast = latestBroadcastPeerWorkspaceStateByWorkspaceId.get(qualifiedWorkspaceId);
+		if (
+			cachedBroadcast &&
+			cachedBroadcast.configGeneration === currentConfigGeneration &&
+			cachedBroadcast.workspaceState.revision >= best.revision &&
+			cachedBroadcast.workspaceState !== best
+		) {
+			best = cachedBroadcast.workspaceState;
+		}
+		const synced = peerKanbanInstanceRuntimeStateSource?.getSyncedWorkspaceState?.(qualifiedWorkspaceId) ?? null;
+		if (synced && synced.revision >= best.revision && synced !== best) {
+			best = synced;
+		}
+		return best;
+	};
+
 	const broadcastPeerWorkspaceStateToWatchingClients = async (
 		workspaceId: string,
 		workspaceState: RuntimeWorkspaceStateResponse,
 		origin: "peer_stream" | "http_poll",
+		options?: { expectedPeerConfigGeneration?: number },
 	): Promise<void> => {
+		const parsedTarget = parsePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
+		const currentConfigGeneration = parsedTarget
+			? getPeerKanbanInstanceConfigurationGeneration(parsedTarget.persistentKanbanInstanceId)
+			: 0;
+		if (
+			options?.expectedPeerConfigGeneration !== undefined &&
+			options.expectedPeerConfigGeneration !== currentConfigGeneration
+		) {
+			return;
+		}
 		if (origin === "peer_stream") {
 			lastStreamBroadcastPeerWorkspaceRevisionByWorkspaceId.set(workspaceId, workspaceState.revision);
 		} else {
@@ -1893,7 +2140,14 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				return;
 			}
 		}
-		await sendBaselineSnapshotToPeerKanbanInstanceWorkspaceClientsAwaitingIt(workspaceId, workspaceState);
+		latestBroadcastPeerWorkspaceStateByWorkspaceId.set(workspaceId, {
+			workspaceState,
+			configGeneration: currentConfigGeneration,
+		});
+		peerWorkspaceChangeSerialById.set(workspaceId, (peerWorkspaceChangeSerialById.get(workspaceId) ?? 0) + 1);
+		await sendBaselineSnapshotToPeerKanbanInstanceWorkspaceClientsAwaitingIt(workspaceId, workspaceState, {
+			expectedPeerConfigGeneration: options?.expectedPeerConfigGeneration ?? currentConfigGeneration,
+		});
 		const serializedPayload = JSON.stringify({
 			type: "workspace_state_updated",
 			workspaceId,
@@ -1911,8 +2165,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		);
 	});
 	peerKanbanInstanceRuntimeStateSource?.setTaskSessionSummariesUpdatedListener?.((workspaceId, summaries) => {
+		if (summaries.length === 0) return;
+		peerWorkspaceChangeSerialById.set(workspaceId, (peerWorkspaceChangeSerialById.get(workspaceId) ?? 0) + 1);
 		const clients = runtimeStateClientsByWorkspaceId.get(workspaceId);
-		if (!clients || clients.size === 0 || summaries.length === 0) return;
+		if (!clients || clients.size === 0) return;
 		// 增量推送 task_sessions_updated 会改变浏览器当前 sessions，必须失效整板去重指纹，
 		// 否则后续快照回到先前整板指纹时会被误判相同而丢弃。
 		lastPolledPeerKanbanInstanceWorkspaceStateFingerprintByWorkspaceId.delete(workspaceId);
@@ -1931,6 +2187,9 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		for (const workspaceId of peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.keys()) {
 			if (isPeerKanbanInstanceWorkspaceId(workspaceId)) watched.add(workspaceId);
 		}
+		for (const workspaceId of peerKanbanInstanceWorkspaceIdBeingEstablishedByClient.values()) {
+			if (isPeerKanbanInstanceWorkspaceId(workspaceId)) watched.add(workspaceId);
+		}
 		return watched;
 	};
 	const syncWatchedPeerWorkspaceIdsToSource = (): void => {
@@ -1939,22 +2198,52 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	const sendBaselineSnapshotToPeerKanbanInstanceWorkspaceClientsAwaitingIt = async (
 		workspaceId: string,
 		workspaceState: RuntimeWorkspaceStateResponse,
+		options?: { expectedPeerConfigGeneration?: number },
 	): Promise<void> => {
 		const waiting = peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(workspaceId);
 		if (!waiting || waiting.size === 0) return;
 		peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.delete(workspaceId);
+		const parsedTarget = parsePeerKanbanInstanceQualifiedWorkspaceId(workspaceId);
 		const [projectsPayload, notificationLog] = await Promise.all([
 			buildProjectsPayloadForStream(undefined, workspaceId),
 			buildAggregatedNotificationFeed(),
 		]);
+		const isConfigStale =
+			parsedTarget !== null &&
+			options?.expectedPeerConfigGeneration !== undefined &&
+			getPeerKanbanInstanceConfigurationGeneration(parsedTarget.persistentKanbanInstanceId) !==
+				options.expectedPeerConfigGeneration;
+		const isAccessDenied = isPeerWorkspaceCurrentlyAccessDenied(workspaceId, projectsPayload.projects);
+		// 防御撤权与配置变更竞态：若组装期间配置已变更或目录已标明访问被拒，绝不能把旧看板发给等待基线的客户端。
+		if (isConfigStale || isAccessDenied) {
+			for (const client of waiting) {
+				if (client.readyState !== WebSocket.OPEN || !runtimeStateClients.has(client)) continue;
+				const currentAwaiting = peerKanbanInstanceAwaitingBaselineByClient.get(client);
+				if (currentAwaiting && currentAwaiting.workspaceId === workspaceId) {
+					registerClientAwaitingPeerBaseline(
+						client,
+						workspaceId,
+						isAccessDenied ? "owning_peer_kanban_instance_access_denied" : currentAwaiting.reason,
+						currentAwaiting.allowSyntheticPlaceholder,
+					);
+				}
+			}
+			syncWatchedPeerWorkspaceIdsToSource();
+			return;
+		}
+		// 同步对齐组装窗口内到达的更新 revision 或会话摘要，避免客户端在升级后永久停在旧版本。
+		const effectiveWorkspaceState = resolveLatestPeerWorkspaceState(workspaceId, workspaceState);
 		for (const client of waiting) {
-			if (client.readyState !== WebSocket.OPEN || !versionedStateByClient.has(client)) continue;
+			if (client.readyState !== WebSocket.OPEN || !runtimeStateClients.has(client)) continue;
+			if (peerKanbanInstanceAwaitingBaselineByClient.get(client)?.workspaceId === workspaceId) {
+				peerKanbanInstanceAwaitingBaselineByClient.delete(client);
+			}
 			sendRuntimeStateMessage(client, {
 				type: "snapshot",
 				currentProjectId: projectsPayload.currentProjectId,
 				projects: projectsPayload.projects,
 				initiatives: projectsPayload.initiatives,
-				workspaceState,
+				workspaceState: effectiveWorkspaceState,
 				workspaceMetadata: null,
 				notificationLog,
 			} satisfies RuntimeStateStreamSnapshotMessage);
@@ -1982,6 +2271,11 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		for (const workspaceId of lastStreamBroadcastPeerWorkspaceRevisionByWorkspaceId.keys()) {
 			if (!watchedPeerWorkspaceIds.has(workspaceId))
 				lastStreamBroadcastPeerWorkspaceRevisionByWorkspaceId.delete(workspaceId);
+		}
+		for (const workspaceId of latestBroadcastPeerWorkspaceStateByWorkspaceId.keys()) {
+			if (!watchedPeerWorkspaceIds.has(workspaceId)) {
+				latestBroadcastPeerWorkspaceStateByWorkspaceId.delete(workspaceId);
+			}
 		}
 		const allCandidateWorkspaceIds = new Set([
 			...watchedPeerWorkspaceIds,
@@ -2012,10 +2306,29 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 	};
 	const ensurePeerKanbanInstanceStatePollingMatchesConnectedClients = (): void => {
 		if (!peerKanbanInstanceRuntimeStateSource) return;
-		peerKanbanInstanceRuntimeStateSource.setActiveStreamConsumption?.(runtimeStateClients.size > 0);
-		if (runtimeStateClients.size === 0) {
+		const hasActiveBrowserDemand =
+			runtimeStateClients.size > 0 || peerKanbanInstanceWorkspaceIdBeingEstablishedByClient.size > 0;
+		if (hasActiveBrowserDemand) {
+			if (peerKanbanInstanceStreamIdleDeactivationTimer) {
+				clearTimeout(peerKanbanInstanceStreamIdleDeactivationTimer);
+				peerKanbanInstanceStreamIdleDeactivationTimer = null;
+			}
+			peerKanbanInstanceRuntimeStateSource.setActiveStreamConsumption?.(true);
+		} else {
 			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
 			peerKanbanInstanceStatePollTimer = null;
+			if (!peerKanbanInstanceStreamIdleDeactivationTimer) {
+				peerKanbanInstanceStreamIdleDeactivationTimer = setTimeout(() => {
+					peerKanbanInstanceStreamIdleDeactivationTimer = null;
+					if (runtimeStateClients.size === 0 && peerKanbanInstanceWorkspaceIdBeingEstablishedByClient.size === 0) {
+						peerKanbanInstanceRuntimeStateSource.setActiveStreamConsumption?.(false);
+					}
+				}, peerStateStreamIdleDeactivationGraceMs);
+				peerKanbanInstanceStreamIdleDeactivationTimer.unref();
+			}
+			return;
+		}
+		if (runtimeStateClients.size === 0) {
 			return;
 		}
 		if (peerKanbanInstanceStatePollTimer) return;
@@ -2084,10 +2397,17 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				return;
 			}
 			if (clientMessage.data.type === "recheck_peer_project_availability") {
+				const awaitingBaseline = peerKanbanInstanceAwaitingBaselineByClient.get(client) ?? null;
 				const targetWorkspaceId =
-					clientMessage.data.workspaceId ?? runtimeStateWorkspaceIdByClient.get(client) ?? null;
+					clientMessage.data.workspaceId ??
+					runtimeStateWorkspaceIdByClient.get(client) ??
+					awaitingBaseline?.workspaceId ??
+					null;
 				void peerKanbanInstanceRuntimeStateSource
 					?.forceRecheckPeer?.(isPeerKanbanInstanceWorkspaceId(targetWorkspaceId) ? targetWorkspaceId : null)
+					.then(() => {
+						if (runtimeStateClients.size > 0) pollPeerKanbanInstanceStateOnce();
+					})
 					.catch(() => false);
 				return;
 			}
@@ -2102,7 +2422,12 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					return;
 				}
 				const request = clientMessage.data;
-				const workspaceId = runtimeStateWorkspaceIdByClient.get(client);
+				const awaitingBaseline = peerKanbanInstanceAwaitingBaselineByClient.get(client) ?? null;
+				const workspaceId =
+					runtimeStateWorkspaceIdByClient.get(client) ??
+					awaitingBaseline?.workspaceId ??
+					versioned.snapshot.currentProjectId ??
+					null;
 				const observedProjectsSequence = highestStartSequenceNumberOfCompletedProjectsBroadcast;
 				const forceSnapshot =
 					request.type === "request_state_snapshot_v2" ||
@@ -2110,8 +2435,59 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					request.sequenceNumber !== versioned.sequenceNumber;
 				recoveryReadsInFlightByClient.add(client);
 				void (async () => {
-					const projects = await buildProjectsPayloadForStream(undefined, workspaceId ?? null);
+					// 若客户端仍在等待远端基线且状态流已缓存到最新看板，直接走基线补发。
+					if (awaitingBaseline && versioned.snapshot?.workspaceState === null) {
+						const syncedPeerState =
+							peerKanbanInstanceRuntimeStateSource?.getSyncedWorkspaceState?.(awaitingBaseline.workspaceId) ??
+							null;
+						if (syncedPeerState) {
+							await sendBaselineSnapshotToPeerKanbanInstanceWorkspaceClientsAwaitingIt(
+								awaitingBaseline.workspaceId,
+								syncedPeerState,
+							);
+							if (versioned.snapshot?.workspaceState !== null) return;
+						}
+					}
+					const projects = await buildProjectsPayloadForStream(undefined, workspaceId);
 					if (!versionedStateByClient.has(client)) return;
+					// 若客户端曾使用临时占位远端项目，而权威目录现已确认该项目不存在，重新解析有效回退基线，
+					// 避免向浏览器发送「currentProjectId 不在 projects 且 workspaceState 为 null」的非法快照。
+					if (
+						versioned.snapshot?.workspaceState === null &&
+						isPeerKanbanInstanceWorkspaceId(workspaceId) &&
+						!projects.projects.some((project) => project.id === workspaceId) &&
+						!(peerKanbanInstanceRuntimeStateSource?.isPeerProjectDirectoryPending?.(workspaceId) ?? false)
+					) {
+						clearClientAwaitingPeerBaseline(client);
+						const fallbackWorkspace = await deps.workspaceRegistry.resolveWorkspaceForStream(null);
+						if (!versionedStateByClient.has(client)) return;
+						const [fallbackProjects, fallbackWorkspaceState, fallbackNotificationLog] = await Promise.all([
+							buildProjectsPayloadForStream(undefined, fallbackWorkspace.projectId),
+							fallbackWorkspace.status === "available"
+								? buildWorkspacePayloadForStream(
+										undefined,
+										fallbackWorkspace.projectId,
+										fallbackWorkspace.workspacePath,
+									)
+								: Promise.resolve(null),
+							buildAggregatedNotificationFeed(),
+						]);
+						if (!versionedStateByClient.has(client)) return;
+						sendRuntimeStateMessage(client, {
+							type: "snapshot",
+							currentProjectId: fallbackProjects.currentProjectId,
+							projects: fallbackProjects.projects,
+							initiatives: fallbackProjects.initiatives,
+							workspaceState: fallbackWorkspaceState,
+							workspaceMetadata: null,
+							notificationLog: fallbackNotificationLog,
+						} satisfies RuntimeStateStreamSnapshotMessage);
+						reconcileRuntimeStateClientWorkspaceBroadcastSubscription(
+							client,
+							fallbackWorkspace.status === "available" ? fallbackWorkspace.projectId : null,
+						);
+						return;
+					}
 					sendRuntimeStateMessage(
 						client,
 						highestStartSequenceNumberOfCompletedProjectsBroadcast !== observedProjectsSequence &&
@@ -2233,33 +2609,126 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					latestWorkspaceMetadataProbeScopeDeclaredByClient.set(client, initialWorkspaceMetadataProbeScope);
 				}
 				// 远端项目不经本机登记簿解析：登记簿不认识它的 ID，会悄悄回落成另一个本机项目并把它设为当前项目。
-				// 这里先读一次所属实例的看板：读得到就是可用，读不到按原因标成不可用（界面显示离线而不是报错断流）。
+				// 这里先读一次所属实例的看板：读得到就是可用，读不到或超过首帧有界等待上限则先按不可用发一致首帧，
+				// 并保留后台读取——返回后立即推送基线快照自动升级。
 				let peerWorkspaceStateReadForInitialSnapshot: RuntimeStateStreamSnapshotMessage["workspaceState"] = null;
+				let boundedWaitTimedOut = false;
+				let backgroundResolvedStateAfterBoundedWait: RuntimeWorkspaceStateResponse | null = null;
+				let boundedWaitDeliveredBaselineDirectly = false;
+				let initialPeerConfigGenerationAtReadStart: number | null = null;
+				let isInitialPeerReadStillAuthorizedForSnapshot: (() => boolean) | null = null;
 				let workspace: ResolvedWorkspaceStreamTarget;
 				if (isPeerKanbanInstanceWorkspaceId(requestedWorkspaceId)) {
-					if (forceRecheckPeerAvailability) {
-						await peerKanbanInstanceRuntimeStateSource
-							?.forceRecheckPeer?.(requestedWorkspaceId)
-							.catch(() => false);
-					}
-					const catalogRefresh = peerKanbanInstanceRuntimeStateSource?.refreshProjectCatalogs().catch(() => false);
-					// 目录里还没有这个项目（runtime 刚起、第一轮目录还没读完）时才等目录：首帧的项目列表要包含它。
-					// 已知的项目不等——一台挂起的对端会让目录读取一直等到探测超时。
-					if (
-						!peerKanbanInstanceRuntimeStateSource
-							?.listPeerProjectSummaries()
-							.some((project) => project.id === requestedWorkspaceId)
-					)
-						await catalogRefresh;
+					const parsedPeerTarget = parsePeerKanbanInstanceQualifiedWorkspaceId(requestedWorkspaceId);
+					const peerConfigGenerationAtInitialReadStart = parsedPeerTarget
+						? getPeerKanbanInstanceConfigurationGeneration(parsedPeerTarget.persistentKanbanInstanceId)
+						: null;
+					initialPeerConfigGenerationAtReadStart = peerConfigGenerationAtInitialReadStart;
+					const isInitialPeerReadStillAuthorized = (): boolean => {
+						if (!parsedPeerTarget || peerConfigGenerationAtInitialReadStart === null) return true;
+						const peerId = parsedPeerTarget.persistentKanbanInstanceId;
+						if (getPeerKanbanInstanceConfigurationGeneration(peerId) !== peerConfigGenerationAtInitialReadStart) {
+							return false;
+						}
+						return !isPeerWorkspaceCurrentlyAccessDenied(requestedWorkspaceId);
+					};
+					isInitialPeerReadStillAuthorizedForSnapshot = isInitialPeerReadStillAuthorized;
+					peerKanbanInstanceWorkspaceIdBeingEstablishedByClient.set(client, requestedWorkspaceId);
+					ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+					syncWatchedPeerWorkspaceIdsToSource();
+					// 单一首帧总预算：从连接进入起算，统一覆盖 forceRecheckPeer、冷启动目录刷新与看板读取整条前置链路，
+					// 防止慢目录/多备用端点探测把首帧阻塞超过浏览器 20 秒恢复窗口。
+					const initialReadDeadlineEpochMs = Date.now() + initialPeerWorkspaceSnapshotWaitMs;
+					let boundedWaitTimer: ReturnType<typeof setTimeout> | null = null;
 					try {
-						peerWorkspaceStateReadForInitialSnapshot =
-							await requirePeerKanbanInstanceRuntimeStateSource().readWorkspaceState(requestedWorkspaceId);
-						workspace = {
-							status: "available",
-							projectId: requestedWorkspaceId,
-							workspacePath: peerWorkspaceStateReadForInitialSnapshot.repoPath,
-						};
+						const peerInitialReadPromise = (async (): Promise<RuntimeWorkspaceStateResponse> => {
+							if (forceRecheckPeerAvailability) {
+								await peerKanbanInstanceRuntimeStateSource
+									?.forceRecheckPeer?.(requestedWorkspaceId)
+									.catch(() => false);
+							}
+							const catalogRefresh = peerKanbanInstanceRuntimeStateSource
+								?.refreshProjectCatalogs(
+									parsedPeerTarget
+										? { onlyPersistentKanbanInstanceId: parsedPeerTarget.persistentKanbanInstanceId }
+										: undefined,
+								)
+								.catch(() => false);
+							// 目录里还没有这个项目（runtime 刚起、第一轮目录还没读完）时才等目录：首帧的项目列表要包含它。
+							// 仅等待目标对端目录，避免其他无关离线对端阻塞 10 秒。
+							if (
+								!peerKanbanInstanceRuntimeStateSource
+									?.listPeerProjectSummaries()
+									.some((project) => project.id === requestedWorkspaceId)
+							) {
+								await catalogRefresh;
+							}
+							const source = requirePeerKanbanInstanceRuntimeStateSource();
+							const remainingWaitMs = Math.max(100, initialReadDeadlineEpochMs - Date.now());
+							const streamWaitTimeoutMs = Math.min(8_000, Math.max(100, Math.floor(remainingWaitMs * 0.8)));
+							return source.readWorkspaceStatePreferringPeerStateStream
+								? await source.readWorkspaceStatePreferringPeerStateStream(requestedWorkspaceId, {
+										streamWaitTimeoutMs,
+									})
+								: await source.readWorkspaceState(requestedWorkspaceId);
+						})();
+						const raceResult = await Promise.race<
+							{ kind: "resolved"; state: RuntimeWorkspaceStateResponse } | { kind: "timed_out" }
+						>([
+							peerInitialReadPromise.then((state) => ({ kind: "resolved" as const, state })),
+							new Promise<{ kind: "timed_out" }>((resolve) => {
+								boundedWaitTimer = setTimeout(
+									() => resolve({ kind: "timed_out" }),
+									initialPeerWorkspaceSnapshotWaitMs,
+								);
+								boundedWaitTimer.unref();
+							}),
+						]);
+						if (boundedWaitTimer) {
+							clearTimeout(boundedWaitTimer);
+							boundedWaitTimer = null;
+						}
+						if (raceResult.kind === "resolved") {
+							peerWorkspaceStateReadForInitialSnapshot = raceResult.state;
+							workspace = {
+								status: "available",
+								projectId: requestedWorkspaceId,
+								workspacePath: raceResult.state.repoPath,
+							};
+						} else {
+							boundedWaitTimedOut = true;
+							workspace = {
+								status: "unavailable",
+								projectId: requestedWorkspaceId,
+								workspacePath: "",
+								reason: "owning_peer_kanban_instance_unreachable",
+							};
+							void peerInitialReadPromise
+								.then((lateState) => {
+									// 仅当读取发起时的对端配置代次未变且未被撤权时，才允许向等待客户端推送迟到的看板。
+									if (!isInitialPeerReadStillAuthorized()) {
+										return undefined;
+									}
+									backgroundResolvedStateAfterBoundedWait = lateState;
+									if (!boundedWaitDeliveredBaselineDirectly) {
+										return broadcastPeerWorkspaceStateToWatchingClients(
+											requestedWorkspaceId,
+											lateState,
+											"http_poll",
+											peerConfigGenerationAtInitialReadStart !== null
+												? { expectedPeerConfigGeneration: peerConfigGenerationAtInitialReadStart }
+												: undefined,
+										);
+									}
+									return undefined;
+								})
+								.catch(() => undefined);
+						}
 					} catch (error) {
+						if (boundedWaitTimer) {
+							clearTimeout(boundedWaitTimer);
+							boundedWaitTimer = null;
+						}
 						workspace = {
 							status: "unavailable",
 							projectId: requestedWorkspaceId,
@@ -2298,10 +2767,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						projects: RuntimeStateStreamProjectsMessage["projects"];
 						initiatives?: RuntimeStateStreamProjectsMessage["initiatives"];
 					};
-					const workspaceChangeSerialAtSnapshotStart =
-						workspaceChangeSerialById.get(workspace.projectId ?? "") ?? 0;
+					let workspaceChangeSerialAtSnapshotStart = workspaceChangeSerialById.get(workspace.projectId ?? "") ?? 0;
 					let workspaceState: RuntimeStateStreamSnapshotMessage["workspaceState"];
 					let workspaceMetadata: RuntimeStateStreamSnapshotMessage["workspaceMetadata"] = null;
+					let synthesizePlaceholderForPendingPeerDirectory = false;
 					if (workspace.status === "available") {
 						monitorWorkspaceId = workspace.projectId;
 						[projectsPayload, workspaceState] = await Promise.all([
@@ -2313,6 +2782,44 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						projectsPayload = await buildProjectsPayloadForStream(operation, workspace.projectId);
 						workspaceState = null;
 						workspaceMetadata = null;
+						if (workspace.status === "unavailable" && isPeerKanbanInstanceWorkspaceId(workspace.projectId)) {
+							const projectInCatalog = projectsPayload.projects.some(
+								(project) => project.id === workspace.projectId,
+							);
+							const isPeerDirectoryPending =
+								boundedWaitTimedOut ||
+								(peerKanbanInstanceRuntimeStateSource?.isPeerProjectDirectoryPending?.(workspace.projectId) ??
+									false);
+							if (!projectInCatalog && !isPeerDirectoryPending) {
+								// 请求的远端项目在权威目录中确认不存在（或对端已取消配对）：回退到本机项目解析，
+								// 避免发出 currentProjectId 不在 projects 且 workspaceState 为 null 的不可接收快照。
+								workspace = await deps.workspaceRegistry.resolveWorkspaceForStream(null);
+								workspaceChangeSerialAtSnapshotStart =
+									workspaceChangeSerialById.get(workspace.projectId ?? "") ?? 0;
+								if (workspace.status === "available") {
+									monitorWorkspaceId = workspace.projectId;
+									[projectsPayload, workspaceState] = await Promise.all([
+										buildProjectsPayloadForStream(operation, workspace.projectId),
+										buildWorkspacePayloadForStream(operation, workspace.projectId, workspace.workspacePath),
+									]);
+								} else {
+									projectsPayload = await buildProjectsPayloadForStream(operation, workspace.projectId);
+								}
+							} else {
+								synthesizePlaceholderForPendingPeerDirectory = !projectInCatalog && isPeerDirectoryPending;
+								projectsPayload = {
+									...projectsPayload,
+									projects: reconcilePeerProjectsForClientAwaitingBaseline(
+										projectsPayload.projects,
+										{
+											workspaceId: workspace.projectId,
+											reason: workspace.reason,
+										},
+										{ synthesizeIfMissing: synthesizePlaceholderForPendingPeerDirectory },
+									),
+								};
+							}
+						}
 					}
 					// 聚合全部 workspace 的通知 feed，随首帧快照下发（铃铛跨 repo）。独立于当前连接的 workspace scope。
 					const notificationLog = await buildAggregatedNotificationFeed();
@@ -2320,6 +2827,53 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 						snapshotOutcome = "client_closed";
 						cleanupRuntimeStateClient(client);
 						return;
+					}
+					// 通知读取也可能让出事件循环：发首帧前最后一次同步核验授权与配置代次，
+					// 若组装期间发生撤权或端点切换，立刻降级为 unavailable 空板首帧，绝不泄漏旧看板。
+					const peerChangeSerialAtSnapshotCompose = isPeerKanbanInstanceWorkspaceId(workspace.projectId)
+						? (peerWorkspaceChangeSerialById.get(workspace.projectId) ?? 0)
+						: 0;
+					if (
+						workspace.status === "available" &&
+						workspaceState &&
+						isPeerKanbanInstanceWorkspaceId(workspace.projectId)
+					) {
+						const accessDeniedDuringCompose = isPeerWorkspaceCurrentlyAccessDenied(
+							workspace.projectId,
+							projectsPayload.projects,
+						);
+						const configChangedDuringCompose =
+							isInitialPeerReadStillAuthorizedForSnapshot !== null &&
+							!isInitialPeerReadStillAuthorizedForSnapshot();
+						if (accessDeniedDuringCompose || configChangedDuringCompose) {
+							const downgradeReason: RuntimeProjectUnavailableReason = accessDeniedDuringCompose
+								? "owning_peer_kanban_instance_access_denied"
+								: "owning_peer_kanban_instance_unreachable";
+							workspace = {
+								status: "unavailable",
+								projectId: workspace.projectId,
+								workspacePath: "",
+								reason: downgradeReason,
+							};
+							workspaceState = null;
+							monitorWorkspaceId = null;
+							synthesizePlaceholderForPendingPeerDirectory = !projectsPayload.projects.some(
+								(project) => project.id === workspace.projectId,
+							);
+							projectsPayload = {
+								...projectsPayload,
+								projects: reconcilePeerProjectsForClientAwaitingBaseline(
+									projectsPayload.projects,
+									{
+										workspaceId: workspace.projectId,
+										reason: downgradeReason,
+									},
+									{ synthesizeIfMissing: synthesizePlaceholderForPendingPeerDirectory },
+								),
+							};
+						} else {
+							workspaceState = resolveLatestPeerWorkspaceState(workspace.projectId, workspaceState);
+						}
 					}
 					// 通知读取也可能让出事件循环：直到发帧前才读缓存，避免漏掉这段等待期间的 git 更新。
 					// 远端项目的 git 元数据在所属机器上，本机监视器没有也不该去探（它会在本机路径上跑 git）。
@@ -2360,31 +2914,65 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 					else sendSnapshot();
 					snapshotOutcome = "completed";
 					operation?.finish(snapshotOutcome);
+					const awaitingPeerBaselineForInitialSnapshot =
+						!monitorWorkspaceId &&
+						workspace.status === "unavailable" &&
+						isPeerKanbanInstanceWorkspaceId(workspace.projectId)
+							? { workspaceId: workspace.projectId, reason: workspace.reason }
+							: null;
+					if (awaitingPeerBaselineForInitialSnapshot) {
+						// 必须在 releaseRuntimeStateClientFromAwaitingInitialSnapshot 之前登记，
+						// 确保紧随其后的 projects_updated 补发维持该远端项目的 unavailable 一致性。
+						registerClientAwaitingPeerBaseline(
+							client,
+							awaitingPeerBaselineForInitialSnapshot.workspaceId,
+							awaitingPeerBaselineForInitialSnapshot.reason,
+							synthesizePlaceholderForPendingPeerDirectory,
+						);
+					}
 					releaseRuntimeStateClientFromAwaitingInitialSnapshot(client, workspace.projectId);
 					if (latestSerializedSystemLoadAndRuntimeStatusMessage !== null)
 						sendSerializedRuntimeStateMessage(client, latestSerializedSystemLoadAndRuntimeStatusMessage);
+					if (latestSerializedSubscriptionQuotaForecastMessage !== null)
+						sendSerializedRuntimeStateMessage(client, latestSerializedSubscriptionQuotaForecastMessage);
 
 					if (client.readyState !== WebSocket.OPEN) {
 						cleanupRuntimeStateClient(client);
 						return;
 					}
 					reconcileRuntimeStateClientWorkspaceBroadcastSubscription(client, monitorWorkspaceId);
-					if (
-						!monitorWorkspaceId &&
-						workspace.status === "unavailable" &&
-						isPeerKanbanInstanceWorkspaceId(workspace.projectId)
-					) {
-						const waiting =
-							peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.get(workspace.projectId) ??
-							new Set<WebSocket>();
-						waiting.add(client);
-						peerKanbanInstanceWorkspaceClientsAwaitingBaselineByWorkspaceId.set(workspace.projectId, waiting);
+					if (awaitingPeerBaselineForInitialSnapshot) {
 						syncWatchedPeerWorkspaceIdsToSource();
 						ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+						if (boundedWaitTimedOut && backgroundResolvedStateAfterBoundedWait !== null) {
+							boundedWaitDeliveredBaselineDirectly = true;
+							void broadcastPeerWorkspaceStateToWatchingClients(
+								awaitingPeerBaselineForInitialSnapshot.workspaceId,
+								backgroundResolvedStateAfterBoundedWait,
+								"http_poll",
+								initialPeerConfigGenerationAtReadStart !== null
+									? { expectedPeerConfigGeneration: initialPeerConfigGenerationAtReadStart }
+									: undefined,
+							).catch(() => undefined);
+						}
 					}
 					if (monitorWorkspaceId) {
 						if (isPeerKanbanInstanceWorkspaceId(monitorWorkspaceId)) {
 							ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+							if (
+								(peerWorkspaceChangeSerialById.get(monitorWorkspaceId) ?? 0) !==
+								peerChangeSerialAtSnapshotCompose
+							) {
+								const fresherPeerState =
+									peerKanbanInstanceRuntimeStateSource?.getSyncedWorkspaceState?.(monitorWorkspaceId) ?? null;
+								if (fresherPeerState) {
+									sendRuntimeStateMessage(client, {
+										type: "workspace_state_updated",
+										workspaceId: monitorWorkspaceId,
+										workspaceState: fresherPeerState,
+									} satisfies RuntimeStateStreamWorkspaceStateMessage);
+								}
+							}
 						} else if (workspace.status === "available" && workspaceState) {
 							workspaceMetadataSubscriberSequenceNumber += 1;
 							const subscriberId = `runtime-state-stream-client-${workspaceMetadataSubscriberSequenceNumber}`;
@@ -2503,6 +3091,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 				client.close();
 			} finally {
 				initialSnapshotEstablishmentInFlight = false;
+				if (peerKanbanInstanceWorkspaceIdBeingEstablishedByClient.delete(client)) {
+					syncWatchedPeerWorkspaceIdsToSource();
+					ensurePeerKanbanInstanceStatePollingMatchesConnectedClients();
+				}
 			}
 		}
 		// 首帧与补快照分别单飞，首帧后的通知重放不能阻塞已有基线的恢复请求。
@@ -2677,6 +3269,9 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		listTrackedConversationTaskSessionSummaries: collectTrackedConversationSummaries,
 		listTrackedConversationSessionsInterruptedByRuntimeExit,
 		handleUpgrade: (request, socket, head, context) => {
+			if (context.setCookieHeader) {
+				runtimeStateUpgradeSetCookieHeaderByRequest.set(request, context.setCookieHeader);
+			}
 			runtimeStateWebSocketServer.handleUpgrade(request, socket, head, (ws) => {
 				if (new URL(request.url ?? "/", "http://localhost").searchParams.get("stateProtocolVersion") === "2")
 					versionedStateByClient.set(ws, {
@@ -2808,6 +3403,7 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		broadcastQueuedTaskPromptDeliveriesUpdated,
 		broadcastTaskResourceUsageSnapshotsUpdated,
 		broadcastSystemLoadAndRuntimeStatusUpdated,
+		broadcastSubscriptionQuotaForecastUpdated,
 		closeBrowserConnectionsBecauseRuntimeIsRestarting: () => {
 			for (const client of runtimeStateClients) {
 				try {
@@ -2823,6 +3419,10 @@ export function createRuntimeStateHub(deps: CreateRuntimeStateHubDependencies): 
 		close: async () => {
 			if (peerKanbanInstanceStatePollTimer) clearInterval(peerKanbanInstanceStatePollTimer);
 			peerKanbanInstanceStatePollTimer = null;
+			if (peerKanbanInstanceStreamIdleDeactivationTimer) clearTimeout(peerKanbanInstanceStreamIdleDeactivationTimer);
+			peerKanbanInstanceStreamIdleDeactivationTimer = null;
+			peerKanbanInstanceWorkspaceIdBeingEstablishedByClient.clear();
+			peerKanbanInstanceRuntimeStateSource?.setActiveStreamConsumption?.(false);
 			if (peerKanbanInstanceRuntimeStateSource) {
 				registerPairedPeerConfigurationChangedNotifier(null);
 				registerPeerKanbanInstanceForceRecheckHandler(null);

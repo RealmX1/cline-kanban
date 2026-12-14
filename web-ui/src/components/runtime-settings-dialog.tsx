@@ -8,6 +8,7 @@ import * as RadixSwitch from "@radix-ui/react-switch";
 import { getRuntimeAgentCatalogEntry, getRuntimeLaunchSupportedAgentCatalog } from "@runtime-agent-catalog";
 import {
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 	normalizeAntigravityAutoCompactOverride,
 	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
 	runtimeAntigravityAutoCompactOverrideSchema,
@@ -22,6 +23,7 @@ import {
 	CircleDot,
 	ExternalLink,
 	FolderOpen,
+	Gauge,
 	GitCommit,
 	Network,
 	Palette,
@@ -44,6 +46,7 @@ import {
 	type RuntimeShortcutIconOption,
 	type RuntimeShortcutPickerIconId,
 } from "@/components/shared/runtime-shortcut-icons";
+import { SubscriptionQuotaSettingsSection } from "@/components/subscription-quota-settings-section";
 import { TaskPromptComposer } from "@/components/task-prompt-composer";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/components/ui/cn";
@@ -64,6 +67,7 @@ import { openFileOnHost } from "@/runtime/runtime-config-query";
 import type {
 	RuntimeAgentId,
 	RuntimeAgentSessionTransport,
+	RuntimeAgentWorkspaceTrustPolicy,
 	RuntimeConfigResponse,
 	RuntimeProjectShortcut,
 } from "@/runtime/types";
@@ -124,6 +128,14 @@ const GIT_PROMPT_VARIANT_OPTIONS: Array<{ value: TaskGitAction; label: string }>
 	{ value: "pr", label: "Make PR" },
 ];
 
+const WORKSPACE_TRUST_POLICY_OPTIONS: ReadonlyArray<{
+	value: RuntimeAgentWorkspaceTrustPolicy;
+	label: string;
+}> = [
+	{ value: "worktrees_and_registered_projects", label: "Worktrees & registered projects (Default)" },
+	{ value: "allow_all", label: "Allow all directories" },
+];
+
 export type RuntimeSettingsSection = "shortcuts";
 
 const SETTINGS_AGENT_ORDER: readonly RuntimeAgentId[] = [
@@ -142,6 +154,7 @@ type SettingsNavId =
 	| "git-prompts"
 	| "notifications"
 	| "task-analysis"
+	| "subscription-quota"
 	| "agent-reliability"
 	| "appearance"
 	| "project";
@@ -155,6 +168,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
 	{ id: "git-prompts", label: "Git Prompts", icon: <GitCommit size={16} /> },
 	{ id: "notifications", label: "Notifications", icon: <Bell size={16} /> },
 	{ id: "task-analysis", label: "AI 与播报", icon: <Bot size={16} /> },
+	{ id: "subscription-quota", label: "订阅配额", icon: <Gauge size={16} /> },
 	{ id: "agent-reliability", label: "可靠性", icon: <PlugZap size={16} /> },
 	{ id: "appearance", label: "Appearance", icon: <Palette size={16} /> },
 	{ id: "project", label: "Project", icon: <FolderOpen size={16} /> },
@@ -430,6 +444,9 @@ function RuntimeSettingsDialogForm({
 		agentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 		setAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 	] = useState("60");
+	const [agentWorkspaceTrustPolicy, setAgentWorkspaceTrustPolicy] = useState<RuntimeAgentWorkspaceTrustPolicy>(
+		DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
+	);
 	const [antigravityAutoCompactOverrideDraft, setAntigravityAutoCompactOverrideDraft] = useState<string>(
 		DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
 	);
@@ -532,6 +549,8 @@ function RuntimeSettingsDialogForm({
 	const initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft = String(
 		config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes ?? 60,
 	);
+	const initialAgentWorkspaceTrustPolicy: RuntimeAgentWorkspaceTrustPolicy =
+		config?.agentWorkspaceTrustPolicy ?? DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY;
 	const ambientAntigravityAutoCompactOverrideEnvValue =
 		config?.antigravityAutoCompactOverrideAmbientEnvValue?.trim() || null;
 	const initialAntigravityAutoCompactOverrideDraft =
@@ -579,6 +598,9 @@ function RuntimeSettingsDialogForm({
 			initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft
 		)
 			return true;
+		if (agentWorkspaceTrustPolicy !== initialAgentWorkspaceTrustPolicy) {
+			return true;
+		}
 		if (shouldPersistAntigravityAutoCompactOverride) {
 			return true;
 		}
@@ -632,6 +654,8 @@ function RuntimeSettingsDialogForm({
 	}, [
 		agentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
 		initialAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft,
+		agentWorkspaceTrustPolicy,
+		initialAgentWorkspaceTrustPolicy,
 		shouldPersistAntigravityAutoCompactOverride,
 		agentSessionPtyHostEnablementPreferenceEnabled,
 		initialAgentSessionPtyHostEnablementPreferenceEnabled,
@@ -674,6 +698,7 @@ function RuntimeSettingsDialogForm({
 		setAgentSessionUserTurnIdleProcessRetentionDurationMinutesDraft(
 			String(config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes ?? 60),
 		);
+		setAgentWorkspaceTrustPolicy(config?.agentWorkspaceTrustPolicy ?? DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY);
 		setAntigravityAutoCompactOverrideDraft(
 			config?.antigravityAutoCompactOverrideAmbientEnvValue?.trim() ||
 				(config?.antigravityAutoCompactOverride === null
@@ -700,6 +725,7 @@ function RuntimeSettingsDialogForm({
 		config?.agentAutonomousModeEnabled,
 		config?.agentSessionPtyHostEnablementPreference,
 		config?.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
+		config?.agentWorkspaceTrustPolicy,
 		config?.antigravityAutoCompactOverride,
 		config?.antigravityAutoCompactOverrideAmbientEnvValue,
 		config?.autoContinueOnConnectionDropEnabled,
@@ -904,6 +930,11 @@ function RuntimeSettingsDialogForm({
 						agentSessionPtyHostEnablementPreference: agentSessionPtyHostEnablementPreferenceEnabled
 							? ("enabled" as const)
 							: ("disabled" as const),
+					}
+				: {}),
+			...(agentWorkspaceTrustPolicy !== initialAgentWorkspaceTrustPolicy
+				? {
+						agentWorkspaceTrustPolicy,
 					}
 				: {}),
 			...(shouldPersistAntigravityAutoCompactOverride
@@ -1122,6 +1153,40 @@ function RuntimeSettingsDialogForm({
 							as a chat panel instead. Either way you can switch an individual session at any time from its
 							toolbar; this only sets the starting point for new tasks.
 						</p>
+						<div
+							className="mt-4 pt-3 border-t border-border/60"
+							data-verification-anchor="agent-workspace-trust-policy"
+						>
+							<div className="flex flex-wrap items-center gap-2">
+								<label htmlFor="agent-workspace-trust-policy-select" className="text-[13px] text-text-primary">
+									Workspace trust policy
+								</label>
+								<NativeSelect
+									id="agent-workspace-trust-policy-select"
+									aria-label="Workspace trust policy"
+									aria-describedby="agent-workspace-trust-policy-description"
+									value={agentWorkspaceTrustPolicy}
+									disabled={controlsDisabled}
+									onChange={(event) =>
+										setAgentWorkspaceTrustPolicy(event.target.value as RuntimeAgentWorkspaceTrustPolicy)
+									}
+								>
+									{WORKSPACE_TRUST_POLICY_OPTIONS.map((option) => (
+										<option key={option.value} value={option.value}>
+											{option.label}
+										</option>
+									))}
+								</NativeSelect>
+							</div>
+							<p
+								id="agent-workspace-trust-policy-description"
+								className="text-text-secondary text-[13px] mt-1.5 mb-0"
+							>
+								Controls which working directories Kanban automatically trusts across agent CLIs (without
+								modifying global agent config files). Default trusts Kanban task worktrees and registered
+								project directories (including subdirectories). Applies to newly started or restarted sessions.
+							</p>
+						</div>
 						<div className="mt-4 pt-3 border-t border-border/60">
 							<div className="flex flex-wrap items-center gap-2">
 								<label className="flex flex-wrap items-center gap-2 text-[13px] text-text-primary">
@@ -1356,6 +1421,9 @@ function RuntimeSettingsDialogForm({
 
 					<div data-settings-section="task-analysis" />
 					<NotificationIntelligenceSettingsSection draft={notificationSettings} disabled={controlsDisabled} />
+
+					<div data-settings-section="subscription-quota" />
+					<SubscriptionQuotaSettingsSection open={open} disabled={controlsDisabled} />
 
 					{/* ---- 终端 agent 可靠性 ---- */}
 					<div data-settings-section="agent-reliability" />

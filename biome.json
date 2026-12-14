@@ -79,7 +79,7 @@
 			}
 		},
 		{
-			"includes": ["src/commands/**/*.ts"],
+			"includes": ["src/commands/**/*.ts", "!src/commands/quota-observer.ts"],
 			"linter": {
 				"rules": {
 					"style": {
@@ -104,6 +104,73 @@
 										"group": ["**/deployment/post-deploy-verification-state"],
 										"importNamePattern": "(markTaskVerified|consumePendingConfirmationAndMarkVerified|reconcileGroup|reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups)",
 										"message": "dd2db: Post-Deploy Verification completion (verifiedAt) is written only by the runtime; call deployment.markPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDone."
+									},
+									{
+										"group": ["**/subscription-quota", "**/subscription-quota/**"],
+										"message": "Quota-Blind 防线（f5026）：普通 CLI 命令（含 task.ts / diagnostics.ts）严禁导入订阅配额控制面模块。"
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/commands/quota-observer.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["@clinebot/*", "@clinebot/*/**"],
+										"message": "Cline SDK 已退役，禁止重新引入其依赖。"
+									},
+									{
+										"group": ["**/inter-work-unit-relation-ledger/**"],
+										"message": "dd2db: the inter-work-unit relation ledger is opened and written only by the Kanban runtime. CLI commands must go through a runtime tRPC procedure."
+									},
+									{
+										"group": ["**/state/workspace-state"],
+										"importNamePattern": "(mutateWorkspaceState|saveWorkspaceState|savePersistedWorkspaceSessionsById|persistRuntimeAgentNativeConversationSessionIdentityByWorkspaceId)",
+										"message": "dd2db: CLI commands must not write board/sessions files directly; every board write goes through a runtime procedure so the relation ledger records it with the resolved actor."
+									},
+									{
+										"group": ["**/deployment/post-deploy-verification-state"],
+										"importNamePattern": "(markTaskVerified|consumePendingConfirmationAndMarkVerified|reconcileGroup|reconcileKanbanCliCompletionsAuthorizedButLeftInFlightAcrossWorkspaceDeploymentGroups)",
+										"message": "dd2db: Post-Deploy Verification completion (verifiedAt) is written only by the runtime; call deployment.markPostDeployVerificationTaskVerifiedAfterKanbanCliMovedItToDone."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": [
+				"src/prompts/**/*.ts",
+				"src/terminal/agent-session-adapters.ts",
+				"src/terminal/kanban-pty-child-process-terminal-environment.ts",
+				"src/acp-client-session/**/*.ts"
+			],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": ["@clinebot/*", "@clinebot/*/**"],
+										"message": "Cline SDK 已退役，禁止重新引入其依赖。"
+									},
+									{
+										"group": ["**/subscription-quota", "**/subscription-quota/**"],
+										"message": "Quota-Blind 防线（f5026）：Working Agent 提示词、终端/ACP 启动器严禁导入订阅配额控制面模块。"
 									}
 								]
 							}

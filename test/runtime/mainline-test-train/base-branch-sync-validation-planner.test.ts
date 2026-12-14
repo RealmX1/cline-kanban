@@ -10,11 +10,18 @@ import {
 	type AffectedChecksJsonPlanInput,
 	collectRuntimeLocalImportSpecifiersFromSource,
 	computePolicySha256,
+	DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY,
+	DEFAULT_IDLE_DISPATCH_POLICY,
 	deriveStableWorktreeLedgerId,
 	extractWebUiVitestRuntimeAliasPaths,
+	FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY,
 	type MainlineTestTrainPolicyFile,
 	mainlineTestTrainPolicyFileSchema,
 	planBaseBranchSyncValidation,
+	readAlertRemediationDispatchPolicyFromRepo,
+	readIdleDispatchPolicyFromRepo,
+	resolveAlertRemediationDispatchPolicy,
+	resolveIdleDispatchPolicy,
 	resolveLocalImportTarget,
 	resolveWebUiRuntimeSharedDependencyGraph,
 	type TrainProducerReadinessObservation,
@@ -593,5 +600,147 @@ describe("base-branch-sync-validation-planner", () => {
 		expect(() => parseTier1ContractGateArgs(["--base", BASE_COMMIT, "--guard", "  "])).toThrow(/缺少必填值/u);
 		expect(() => parseTier1ContractGateArgs(["--base", BASE_COMMIT, "--guard="])).toThrow(/不能为空/u);
 		expect(() => parseTier1ContractGateArgs(["--unknown"])).toThrow(/未知或不支持的参数/u);
+	});
+
+	it("alertRemediationDispatch 策略块支持完整配置解析、maxRetryAttempts=0、顶层 enabled=false 联动与损坏文件 fail-closed", () => {
+		// 1) 真实仓库策略包含完整 alertRemediationDispatch 配置块
+		expect(REAL_POLICY.alertRemediationDispatch).toEqual({
+			enabled: true,
+			autoStartMonitorFixTask: true,
+			monitorFixTaskStartInPlanMode: false,
+			maxRetryAttempts: 3,
+			retryCooldownMinutes: 15,
+		});
+		expect(resolveAlertRemediationDispatchPolicy(REAL_POLICY)).toEqual(DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY);
+
+		// 2) 旧版无 alertRemediationDispatch 字段的策略向下兼容并回落安全默认值
+		const legacyPolicy = mainlineTestTrainPolicyFileSchema.parse({
+			schemaVersion: 1,
+			enabled: true,
+		});
+		expect(legacyPolicy.alertRemediationDispatch).toBeUndefined();
+		expect(resolveAlertRemediationDispatchPolicy(legacyPolicy)).toEqual(DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY);
+
+		// 3) 仅声明部分字段及 maxRetryAttempts=0 时合法解析，不会反向开启已关闭开关
+		const partialPolicy = mainlineTestTrainPolicyFileSchema.parse({
+			schemaVersion: 1,
+			enabled: true,
+			alertRemediationDispatch: {
+				enabled: false,
+				autoStartMonitorFixTask: false,
+				maxRetryAttempts: 0,
+				retryCooldownMinutes: 30,
+			},
+		});
+		expect(resolveAlertRemediationDispatchPolicy(partialPolicy)).toEqual({
+			enabled: false,
+			autoStartMonitorFixTask: false,
+			monitorFixTaskStartInPlanMode: false,
+			maxRetryAttempts: 0,
+			retryCooldownMinutes: 30,
+		});
+
+		// 4) 策略文件顶层 enabled=false（停用主线测试列车）时联动停用自动处置派单
+		const topLevelDisabledPolicy = mainlineTestTrainPolicyFileSchema.parse({
+			schemaVersion: 1,
+			enabled: false,
+			alertRemediationDispatch: { enabled: true },
+		});
+		expect(resolveAlertRemediationDispatchPolicy(topLevelDisabledPolicy).enabled).toBe(false);
+
+		// 5) 策略文件缺失回落默认；存在但 JSON 损坏或字段非法时必须 fail-closed 停用自动派单，绝不反向开启
+		const emptyRepoDir = mkdtempSync(join(tmpdir(), "policy-missing-test-"));
+		tempDirs.push(emptyRepoDir);
+		expect(readAlertRemediationDispatchPolicyFromRepo(emptyRepoDir)).toEqual(
+			DEFAULT_ALERT_REMEDIATION_DISPATCH_POLICY,
+		);
+
+		const brokenRepoDir = mkdtempSync(join(tmpdir(), "policy-broken-test-"));
+		tempDirs.push(brokenRepoDir);
+		mkdirSync(join(brokenRepoDir, "test"), { recursive: true });
+		writeFileSync(join(brokenRepoDir, "test", "mainline-test-train-policy.json"), "{broken-json", "utf8");
+		expect(readAlertRemediationDispatchPolicyFromRepo(brokenRepoDir)).toEqual(
+			FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY,
+		);
+
+		const invalidFieldRepoDir = mkdtempSync(join(tmpdir(), "policy-invalid-field-test-"));
+		tempDirs.push(invalidFieldRepoDir);
+		mkdirSync(join(invalidFieldRepoDir, "test"), { recursive: true });
+		writeFileSync(
+			join(invalidFieldRepoDir, "test", "mainline-test-train-policy.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				enabled: true,
+				alertRemediationDispatch: {
+					enabled: false,
+					autoStartMonitorFixTask: false,
+					maxRetryAttempts: -1,
+				},
+			}),
+			"utf8",
+		);
+		expect(readAlertRemediationDispatchPolicyFromRepo(invalidFieldRepoDir)).toEqual(
+			FAIL_CLOSED_ALERT_REMEDIATION_DISPATCH_POLICY,
+		);
+	});
+
+	it("idleDispatchPolicy 向下兼容旧策略、允许局部覆盖，且在文件损坏/非法时 fail-closed 保持门控开启", () => {
+		const repoPolicyRaw = JSON.parse(
+			readFileSync(resolve(process.cwd(), "test", "mainline-test-train-policy.json"), "utf8"),
+		);
+		const repoPolicy = mainlineTestTrainPolicyFileSchema.parse(repoPolicyRaw);
+		expect(resolveIdleDispatchPolicy(repoPolicy)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+
+		const legacyPolicy = mainlineTestTrainPolicyFileSchema.parse({ schemaVersion: 1, enabled: true });
+		expect(legacyPolicy.idleDispatchPolicy).toBeUndefined();
+		expect(resolveIdleDispatchPolicy(legacyPolicy)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+
+		// 旧策略顶层 enabled=false 且无 idleDispatchPolicy 子块时，绝不能把顶层 enabled 误解成关闭闲时门控
+		const legacyDisabledTopLevelPolicy = mainlineTestTrainPolicyFileSchema.parse({
+			schemaVersion: 1,
+			enabled: false,
+		});
+		expect(resolveIdleDispatchPolicy(legacyDisabledTopLevelPolicy)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+		expect(resolveIdleDispatchPolicy(legacyDisabledTopLevelPolicy).enabled).toBe(true);
+
+		const partialPolicy = mainlineTestTrainPolicyFileSchema.parse({
+			schemaVersion: 1,
+			enabled: true,
+			idleDispatchPolicy: {
+				maxRunningTasks: 1,
+				minCpuIdlePercent: 75,
+				launchdStartIntervalSeconds: 180,
+			},
+		});
+		const resolvedPartial = resolveIdleDispatchPolicy(partialPolicy);
+		expect(resolvedPartial.enabled).toBe(true);
+		expect(resolvedPartial.maxRunningTasks).toBe(1);
+		expect(resolvedPartial.minCpuIdlePercent).toBe(75);
+		expect(resolvedPartial.launchdStartIntervalSeconds).toBe(180);
+		expect(resolvedPartial.maxNormalizedLoad1m).toBe(DEFAULT_IDLE_DISPATCH_POLICY.maxNormalizedLoad1m);
+
+		const emptyDir = mkdtempSync(join(tmpdir(), "idle-policy-missing-"));
+		tempDirs.push(emptyDir);
+		expect(readIdleDispatchPolicyFromRepo(emptyDir)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+
+		const brokenDir = mkdtempSync(join(tmpdir(), "idle-policy-broken-"));
+		tempDirs.push(brokenDir);
+		mkdirSync(join(brokenDir, "test"), { recursive: true });
+		writeFileSync(join(brokenDir, "test", "mainline-test-train-policy.json"), "{broken", "utf8");
+		expect(readIdleDispatchPolicyFromRepo(brokenDir)).toEqual(DEFAULT_IDLE_DISPATCH_POLICY);
+
+		const invalidFieldDir = mkdtempSync(join(tmpdir(), "idle-policy-invalid-"));
+		tempDirs.push(invalidFieldDir);
+		mkdirSync(join(invalidFieldDir, "test"), { recursive: true });
+		writeFileSync(
+			join(invalidFieldDir, "test", "mainline-test-train-policy.json"),
+			JSON.stringify({
+				schemaVersion: 1,
+				enabled: true,
+				idleDispatchPolicy: { enabled: false, maxNormalizedLoad1m: -1 },
+			}),
+			"utf8",
+		);
+		expect(readIdleDispatchPolicyFromRepo(invalidFieldDir).enabled).toBe(true);
 	});
 });

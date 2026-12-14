@@ -203,6 +203,140 @@ describe("Antigravity 文件夹信任弹窗适配", () => {
 		});
 		const plainSettings = parseSettingsFromLaunchArgs(nonWorktreeLaunch.args);
 		expect(plainSettings.trustedWorkspaces).toBeUndefined();
+
+		// 当统一策略判定受信任（如已注册项目根目录/子目录或 allow_all）时，单次 --settings 注入 trustedWorkspaces 且不改写全局文件
+		const registeredProjectLaunch = await prepareAgentLaunch({
+			taskId: "agy-trust-registered",
+			agentId: "antigravity",
+			args: ["--settings", JSON.stringify({ trustedWorkspaces: ["/from/cli"] })],
+			cwd: nonWorktreeCwd,
+			prompt: "hi",
+			runtimeSessionIncarnationId: "inc-registered",
+			shouldAutoTrustWorkspaceDirectory: true,
+		});
+		const registeredSettings = parseSettingsFromLaunchArgs(registeredProjectLaunch.args);
+		const registeredTrusted = registeredSettings.trustedWorkspaces as string[];
+		expect(registeredTrusted).toContain("/already/trusted");
+		expect(registeredTrusted).toContain("/from/cli");
+		expect(registeredTrusted).toContain(nonWorktreeCwd);
+		expect(registeredTrusted).toContain(realpathSync(nonWorktreeCwd));
+		expect(readFileSync(settingsPath, "utf8")).toBe(originalSettingsJson);
+
+		// 显式传入 shouldAutoTrustWorkspaceDirectory: false 时，即使在 worktree 路径下也不注入
+		const explicitlyUntrustedLaunch = await prepareAgentLaunch({
+			taskId: "agy-trust-explicit-false",
+			agentId: "antigravity",
+			args: [],
+			cwd: worktreeCwd,
+			prompt: "hi",
+			runtimeSessionIncarnationId: "inc-explicit-false",
+			shouldAutoTrustWorkspaceDirectory: false,
+		});
+		expect(parseSettingsFromLaunchArgs(explicitlyUntrustedLaunch.args).trustedWorkspaces).toBeUndefined();
+	});
+
+	it("TerminalSessionManager 默认档信任已注册项目根目录与子目录（inplace / Home Agent），allow_all 档放行外部目录且不改写全局 settings.json", async () => {
+		const home = createIsolatedHome();
+		const settingsPath = join(home, ".gemini", "antigravity-cli", "settings.json");
+		mkdirSync(dirname(settingsPath), { recursive: true });
+		const originalSettingsJson = JSON.stringify({ trustedWorkspaces: ["/user/existing"] }, null, 2);
+		writeFileSync(settingsPath, originalSettingsJson, "utf8");
+
+		const registeredProjectRoot = join(home, "repos", "registered-project");
+		const registeredProjectSubdir = join(registeredProjectRoot, "packages", "core");
+		const externalDir = join(home, "external", "unregistered");
+		mkdirSync(registeredProjectSubdir, { recursive: true });
+		mkdirSync(externalDir, { recursive: true });
+
+		const { spawned, spawner } = createFakePtyEnvironment();
+		let currentPolicy: "worktrees_and_registered_projects" | "allow_all" = "worktrees_and_registered_projects";
+		const manager = new TerminalSessionManager({
+			hostedTerminalPtyProcessSpawner: spawner,
+			readAgentWorkspaceTrustPolicy: async () => currentPolicy,
+			listRegisteredProjectPaths: async () => [registeredProjectRoot],
+		});
+		managersToDispose.push(manager);
+
+		// 1. 已注册项目根目录（inplace / Home Agent）：默认档注入单次 trustedWorkspaces
+		await manager.startTaskSession({
+			taskId: "agy-inplace-root",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: registeredProjectRoot,
+			projectPath: registeredProjectRoot,
+			prompt: "",
+		});
+		const rootTrusted = parseSettingsFromLaunchArgs(spawned[0].request.args).trustedWorkspaces as string[];
+		expect(rootTrusted).toContain("/user/existing");
+		expect(rootTrusted).toContain(registeredProjectRoot);
+		expect(rootTrusted).toContain(realpathSync(registeredProjectRoot));
+
+		// 2. 已注册项目子目录：默认档同样放行
+		await manager.startTaskSession({
+			taskId: "agy-registered-subdir",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: registeredProjectSubdir,
+			prompt: "",
+		});
+		const subdirTrusted = parseSettingsFromLaunchArgs(spawned[1].request.args).trustedWorkspaces as string[];
+		expect(subdirTrusted).toContain(registeredProjectSubdir);
+		expect(subdirTrusted).toContain(realpathSync(registeredProjectSubdir));
+
+		// 3. 未注册外部目录：默认档不注入，遇到弹窗时进入 attention
+		await manager.startTaskSession({
+			taskId: "agy-external-default",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: externalDir,
+			prompt: "",
+		});
+		expect(parseSettingsFromLaunchArgs(spawned[2].request.args).trustedWorkspaces).toBeUndefined();
+		spawned[2].emitOutput(
+			"Do you trust the contents of this project?\r\nAntigravity CLI requires permission.\r\n> Yes, I trust this folder\r\n",
+		);
+		expect(manager.getSummary("agy-external-default")?.reviewReason).toBe("attention");
+
+		// 4. 切换 allow_all 后：未注册外部目录获得单次 trustedWorkspaces 放行
+		currentPolicy = "allow_all";
+		await manager.startTaskSession({
+			taskId: "agy-external-allow-all",
+			agentId: "antigravity",
+			binary: "agy",
+			args: [],
+			cwd: externalDir,
+			prompt: "",
+		});
+		const allowAllTrusted = parseSettingsFromLaunchArgs(spawned[3].request.args).trustedWorkspaces as string[];
+		expect(allowAllTrusted).toContain(externalDir);
+		expect(allowAllTrusted).toContain(realpathSync(externalDir));
+
+		// 全程绝不改写 ~/.gemini/antigravity-cli/settings.json
+		expect(readFileSync(settingsPath, "utf8")).toBe(originalSettingsJson);
+	});
+
+	it("保留路径末尾合法空格，原样写入单次 --settings trustedWorkspaces（不做 trim）", async () => {
+		const home = createIsolatedHome();
+		const registeredRepo = join(home, "repos", "spaced-project");
+		const trailingSpaceSubdir = join(registeredRepo, "apps ");
+		mkdirSync(trailingSpaceSubdir, { recursive: true });
+
+		const launch = await prepareAgentLaunch({
+			taskId: "agy-trailing-space",
+			agentId: "antigravity",
+			args: ["--settings", JSON.stringify({ trustedWorkspaces: ["/custom/with space "] })],
+			cwd: trailingSpaceSubdir,
+			prompt: "hi",
+			runtimeSessionIncarnationId: "inc-space",
+			shouldAutoTrustWorkspaceDirectory: true,
+		});
+		const trusted = parseSettingsFromLaunchArgs(launch.args).trustedWorkspaces as string[];
+		expect(trusted).toContain("/custom/with space ");
+		expect(trusted).toContain(trailingSpaceSubdir);
+		expect(trusted).toContain(realpathSync(trailingSpaceSubdir));
 	});
 
 	it("在非 worktree 目录检测到信任弹窗时将状态标为 attention，且绝不自动发送回车", async () => {

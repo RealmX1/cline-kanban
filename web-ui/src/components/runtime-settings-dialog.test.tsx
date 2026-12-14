@@ -213,6 +213,42 @@ vi.mock("@/runtime/runtime-config-query", () => ({
 	openFileOnHost: vi.fn(async () => undefined),
 }));
 
+vi.mock("@/runtime/subscription-quota-query", () => ({
+	fetchGatedSubscriptionQuotaForecast: vi.fn(async () => ({
+		generatedAtEpochMs: 1,
+		mode: "gated",
+		anySurfaced: false,
+		highestVisibilityState: "unavailable",
+		accounts: [],
+	})),
+	fetchSubscriptionQuotaDiagnosticsSnapshot: vi.fn(async () => ({
+		generatedAtEpochMs: 1,
+		mode: "diagnostics",
+		anySurfaced: false,
+		highestVisibilityState: "unavailable",
+		accounts: [],
+	})),
+	refreshSubscriptionQuotaNow: vi.fn(async () => ({
+		generatedAtEpochMs: 1,
+		mode: "gated",
+		anySurfaced: false,
+		highestVisibilityState: "unavailable",
+		accounts: [],
+	})),
+	fetchSubscriptionQuotaSettings: vi.fn(async () => ({
+		enabled: true,
+		defaultKOn: 1.75,
+		hysteresisExitDelta: 0.2,
+		minRemainingTopRatio: 0.05,
+		providerOverrides: {},
+	})),
+	saveSubscriptionQuotaSettings: vi.fn(async (settings) => settings),
+	listSubscriptionQuotaNotificationChannels: vi.fn(async () => []),
+	saveSubscriptionQuotaNotificationChannel: vi.fn(async () => ({})),
+	deleteSubscriptionQuotaNotificationChannel: vi.fn(async () => ({ deleted: true })),
+	testSubscriptionQuotaNotificationChannel: vi.fn(async () => ({ ok: true, error: null })),
+}));
+
 vi.mock("@/utils/notification-permission", () => ({
 	getBrowserNotificationPermission: () => "unsupported",
 	requestBrowserNotificationPermission: vi.fn(async () => "unsupported"),
@@ -557,6 +593,88 @@ describe("RuntimeSettingsDialog", () => {
 			| undefined;
 		expect(unrelatedPayload?.agentSessionUserTurnIdleProcessRetentionDurationMinutes).toBe(95);
 		expect(Object.hasOwn(unrelatedPayload ?? {}, "antigravityAutoCompactOverride")).toBe(false);
+	});
+
+	it("Workspace trust policy 默认显示 Worktrees & registered projects，未改动时不写入保存载荷，切换后持久化", async () => {
+		await renderSettings();
+		const select = document.querySelector<HTMLSelectElement>('select[aria-label="Workspace trust policy"]');
+		expect(select).toBeTruthy();
+		expect(select?.value).toBe("worktrees_and_registered_projects");
+		expect(Array.from(select?.options ?? []).map((option) => option.textContent)).toEqual([
+			"Worktrees & registered projects (Default)",
+			"Allow all directories",
+		]);
+
+		// 仅改动无关设置时，保存载荷不得包含 agentWorkspaceTrustPolicy
+		await changeInput("会话待命保留时间", "75");
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledTimes(1);
+		const unrelatedPayload = (useRuntimeConfigSaveMock.mock.calls as unknown[][])[0]?.[0] as
+			| Record<string, unknown>
+			| undefined;
+		expect(Object.hasOwn(unrelatedPayload ?? {}, "agentWorkspaceTrustPolicy")).toBe(false);
+
+		// 切换为 allow_all 后可保存
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						agentWorkspaceTrustPolicy: "worktrees_and_registered_projects",
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		const freshSelect = document.querySelector<HTMLSelectElement>('select[aria-label="Workspace trust policy"]');
+		expect(freshSelect?.value).toBe("worktrees_and_registered_projects");
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(true);
+		await act(async () => {
+			if (freshSelect) {
+				freshSelect.value = "allow_all";
+				freshSelect.dispatchEvent(new Event("change", { bubbles: true }));
+			}
+		});
+		expect(findButtonByText(document.body, "Save")?.disabled).toBe(false);
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				agentWorkspaceTrustPolicy: "allow_all",
+			}),
+		);
+
+		// 读取已持久化的 allow_all 并可切回默认档
+		useRuntimeConfigSaveMock.mockClear();
+		await act(async () =>
+			root.render(
+				<RuntimeSettingsDialog
+					open={true}
+					workspaceId="workspace-1"
+					initialConfig={{
+						...savedClineOauthConfig,
+						agentWorkspaceTrustPolicy: "allow_all",
+					}}
+					onOpenChange={() => {}}
+				/>,
+			),
+		);
+		const allowAllSelect = document.querySelector<HTMLSelectElement>('select[aria-label="Workspace trust policy"]');
+		expect(allowAllSelect?.value).toBe("allow_all");
+		await act(async () => {
+			if (allowAllSelect) {
+				allowAllSelect.value = "worktrees_and_registered_projects";
+				allowAllSelect.dispatchEvent(new Event("change", { bubbles: true }));
+			}
+		});
+		await act(async () => findButtonByText(document.body, "Save")?.click());
+		expect(useRuntimeConfigSaveMock).toHaveBeenCalledWith(
+			expect.objectContaining({
+				agentWorkspaceTrustPolicy: "worktrees_and_registered_projects",
+			}),
+		);
 	});
 
 	it("语言模型与 TTS 各自选择和添加 Provider，草稿与用途不串组", async () => {

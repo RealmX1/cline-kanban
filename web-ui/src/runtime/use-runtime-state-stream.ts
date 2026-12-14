@@ -50,6 +50,7 @@ import {
 	observeRuntimeSystemLoadAndRuntimeStatusSnapshot,
 	updateRuntimeSystemStatusStreamConnectionState,
 } from "@/stores/runtime-system-load-and-runtime-status-store";
+import { notifySubscriptionQuotaForecastInvalidated } from "@/stores/subscription-quota-forecast-store";
 import { observeTaskLookupConversationUpdated } from "@/stores/task-lookup-conversation-update-store";
 import {
 	replaceTaskResourceUsageSnapshots,
@@ -815,8 +816,12 @@ export function useRuntimeStateStream(
 					},
 				);
 				// dd2db Y-EVENT-9：每次连上 / 重连都向 runtime 重新签发页面加载 nonce（runtime 重启后旧 nonce 全部失效）。
-				// 签发失败不打断推流；之后带旧 nonce 被拒的请求会由 trpc-client 的重试 link 再重取一次。
-				void reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime().catch(() => {});
+				// R16：nonce 签发落定后再触发一次订阅配额失效通知，消除首屏 snapshot 先于 nonce 到达导致初次查询 401 被吞的竞态。
+				void reacquireKanbanWebUiPageLoadRequestOriginNonceFromRuntime()
+					.then(() => {
+						notifySubscriptionQuotaForecastInvalidated();
+					})
+					.catch(() => {});
 				if (hasOpenedRuntimeStream && shouldCheckServedBuildAssetsOnOpen) {
 					void reloadBrowserIfServedBuildAssetsChanged();
 				}
@@ -835,6 +840,10 @@ export function useRuntimeStateStream(
 					if (!payload) return;
 					if (payload.type === "system_load_and_runtime_status_updated") {
 						observeRuntimeSystemLoadAndRuntimeStatusSnapshot(payload.snapshot);
+						return;
+					}
+					if (payload.type === "subscription_quota_forecast_updated") {
+						notifySubscriptionQuotaForecastInvalidated(payload.revision);
 						return;
 					}
 					if (payload.type === "agent_session_pty_host_diagnostics_updated") {
@@ -861,6 +870,7 @@ export function useRuntimeStateStream(
 						interruptedInitialSnapshotAttempts = 0;
 						observePeerAccessTransitions(payload.projects);
 						observeDailyWorkProgressStatisticsUpdated(true);
+						notifySubscriptionQuotaForecastInvalidated();
 						detachTaskVisualizationStreamSender?.();
 						detachTaskVisualizationStreamSender = attachTaskVisualizationRuntimeStreamSender(
 							payload.currentProjectId,

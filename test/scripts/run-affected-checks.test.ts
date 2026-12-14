@@ -417,6 +417,38 @@ describe("run-affected-checks", () => {
 		expect(planWithDeletedAndUnchangedHub.selectedFiles).not.toContain("test/legacy/deleted-1.test.ts");
 		expect(planWithoutGlobBarrier.selectedFiles[0]).toBe("test/feature/a-hub-1.test.ts");
 
+		// 1b. contractFastGatePathGlobs 同样为直接导入数 < 预算的 src/core/*-contract.ts 恢复 Priority 1 BFS 枢纽屏障，
+		// 且不污染强制全量的 highBlastRadiusMatches。
+		const planWithContractFastGateBarrier = selectBudgetedPrecommitSafeTestFiles({
+			rootRelatedInputFiles: ["src/feature/a.ts"],
+			explicitPrecommitTestFiles: [],
+			highBlastRadiusMatches: [],
+			highBlastRadiusPathGlobs: [],
+			contractFastGatePathGlobs: ["src/core/*-contract.ts"],
+			reverseDependenciesByTarget: reverseGraph,
+			existingPrecommitTestFiles: liveTests,
+			maxSelectedFiles: 3,
+		});
+		expect(planWithContractFastGateBarrier.mode).toBe("budgeted-explicit");
+		expect(planWithContractFastGateBarrier.selectedFiles[0]).toBe("test/other/z-focus.test.ts");
+
+		const analyzedContractHubPlan = analyzeAffectedChecksPlan({
+			changedFiles: ["src/feature/a.ts", "src/core/mid-contract.ts"],
+			rootReverseDependenciesByTarget: reverseGraph,
+			existingPrecommitTestFiles: liveTests,
+			policy: {
+				schemaVersion: 1,
+				enabled: true,
+				tier1MaxAffectedPrecommitFiles: 3,
+				highBlastRadiusPathGlobs: [],
+				contractFastGatePathGlobs: ["src/core/*-contract.ts"],
+			},
+			allIntegrationTestFiles: SAMPLE_INTEGRATION_FILES,
+		});
+		expect(analyzedContractHubPlan.highBlastRadiusMatches).toEqual([]);
+		expect(analyzedContractHubPlan.precommitTestMode).toBe("budgeted-explicit");
+		expect(analyzedContractHubPlan.selectedPrecommitTestFiles[0]).toBe("test/other/z-focus.test.ts");
+
 		// 2. 直接改动全局 setupFiles（即使静态反向导入为 0）展开全部实存单测并按预算截断；
 		// 仅改动被 setupFiles 导入的普通依赖文件时，不触发全局展开（与 Vitest forceRerunTriggers 语义一致）。
 		const setupTriggerPlan = selectBudgetedPrecommitSafeTestFiles({

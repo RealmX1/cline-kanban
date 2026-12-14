@@ -461,3 +461,22 @@ it("取消或断线先移除旧 frame，迟到 grant 与成功回执不重新打
 	expect(container.querySelector("iframe")).toBeNull();
 	expect(failedFrameCounts).toEqual([0, 0, 0]);
 });
+
+it("远端限定项目 ID 跳过可视化清单查询且不声明浏览器上下文", async () => {
+	const peerOutgoing: RuntimeStateStreamClientMessage[] = [];
+	const detachPeerSender = attachTaskVisualizationRuntimeStreamSender("kimqcvgglqm5~lease-your-mac", (message) => {
+		peerOutgoing.push(message);
+	});
+	outgoing.length = 0;
+	try {
+		await act(async () => root.render(<Harness workspaceId="kimqcvgglqm5~lease-your-mac" />));
+		expect(queries.list).not.toHaveBeenCalled();
+		expect(outgoing).toEqual([]);
+		expect(peerOutgoing).toEqual([]);
+		expect(latest.artifacts).toEqual([]);
+		expect(latest.isLoading).toBe(false);
+		expect(latest.error).toBeNull();
+	} finally {
+		detachPeerSender();
+	}
+});

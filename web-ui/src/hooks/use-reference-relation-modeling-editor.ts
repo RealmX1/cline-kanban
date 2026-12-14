@@ -1,3 +1,4 @@
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type { WebUiUserDecisionClientCharacteristics } from "@runtime-work-unit-relation-assertion-write-api-contract";
 import type {
 	ReferenceRelationModelingDraft,
@@ -48,6 +49,11 @@ export function useReferenceRelationModelingEditor(input: {
 	active?: boolean;
 }) {
 	const [ownerId] = useState(browserDraftOwnerId);
+	// 关系建模草稿/预览/建议接口仅服务本机项目（对端不转发），远端项目直接就绪并跳过全部草稿读写与预览查询。
+	const localWorkspaceId =
+		input.workspaceId !== null && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)
+			? input.workspaceId
+			: null;
 	const draftScopeId = `${input.taskId ?? "task-being-created"}:${ownerId}`;
 	const mirrorKey = `reference-relation-modeling:${input.workspaceId}:${draftScopeId}`;
 	const currentScopeRef = useRef(mirrorKey);
@@ -106,6 +112,13 @@ export function useReferenceRelationModelingEditor(input: {
 		setWriteError(null);
 		setError(null);
 		if (!input.workspaceId || input.active === false) return;
+		if (!localWorkspaceId) {
+			setDraft(emptyDraft());
+			setDraftPersistenceError(null);
+			setHydratedScope(mirrorKey);
+			setReady(true);
+			return;
+		}
 		let mirror: ReferenceRelationModelingEditorDraft | null = null;
 		try {
 			const saved = localStorage.getItem(mirrorKey);
@@ -116,7 +129,7 @@ export function useReferenceRelationModelingEditor(input: {
 		} catch {
 			/* 服务端仍可恢复草稿。 */
 		}
-		const workspaceId = input.workspaceId;
+		const workspaceId = localWorkspaceId;
 		let restoredForHydration = mirror;
 		// 重开前先完成已排队的保存与放弃删除，避免旧草稿被恢复并再次自动保存。
 		const persistedDraftAfterQueuedWrites = saveTail.current
@@ -160,6 +173,7 @@ export function useReferenceRelationModelingEditor(input: {
 		};
 	}, [
 		input.workspaceId,
+		localWorkspaceId,
 		input.active,
 		input.taskIncarnationCreatedAtEpochMs,
 		draftScopeId,
@@ -167,7 +181,7 @@ export function useReferenceRelationModelingEditor(input: {
 		draftHydrationRecoverySequence,
 	]);
 	useEffect(() => {
-		if (input.active === false || !input.workspaceId) return;
+		if (input.active === false || !localWorkspaceId) return;
 		const resume = () => {
 			if (!legacyDraftHydrationNeedsRecoveryRef.current) return;
 			draftHydrationRetry.current.attempts = 0;
@@ -186,20 +200,20 @@ export function useReferenceRelationModelingEditor(input: {
 			document.removeEventListener("visibilitychange", resumeWhenVisible);
 			unsubscribe();
 		};
-	}, [input.workspaceId, input.active]);
+	}, [localWorkspaceId, input.active]);
 	const persist = useCallback(
 		(value: ReferenceRelationModelingEditorDraft | null) => {
-			if (!input.workspaceId) return Promise.resolve();
-			const workspaceId = input.workspaceId;
+			if (!localWorkspaceId) return Promise.resolve();
+			const workspaceId = localWorkspaceId;
 			saveTail.current = saveTail.current
 				.catch(() => undefined)
 				.then(() => persistRelationModelingEditorDraft(workspaceId, draftScopeId, value));
 			return saveTail.current;
 		},
-		[input.workspaceId, draftScopeId],
+		[localWorkspaceId, draftScopeId],
 	);
 	useEffect(() => {
-		if (!ready || hydratedScope !== mirrorKey || !canUseExistingDraftForQualifiedRoot) return;
+		if (!localWorkspaceId || !ready || hydratedScope !== mirrorKey || !canUseExistingDraftForQualifiedRoot) return;
 		const persistableDraft =
 			draft.referenceRelationDrafts.length || draft.relationRevocations.length || draft.createdTaskId ? draft : null;
 		if (!persistableDraft && !draftWasEditedInCurrentScope.current) return;
@@ -215,16 +229,16 @@ export function useReferenceRelationModelingEditor(input: {
 			);
 		}, 250);
 		return () => clearTimeout(timeout);
-	}, [draft, ready, mirrorKey, persist, hydratedScope, canUseExistingDraftForQualifiedRoot]);
+	}, [draft, ready, mirrorKey, persist, hydratedScope, canUseExistingDraftForQualifiedRoot, localWorkspaceId]);
 	const shouldOverlayDraftOnPreview =
 		canUseExistingDraftForQualifiedRoot &&
 		(draft.referenceRelationDrafts.length > 0 || draft.relationRevocations.length > 0);
 	const readPreview = useCallback(
 		(signal: AbortSignal) => {
-			if (!input.workspaceId) return Promise.reject(new Error("缺少项目归属。"));
+			if (!localWorkspaceId) return Promise.reject(new Error("缺少项目归属。"));
 			const taskId = input.taskId;
 			return readRelationModelingPreview(
-				input.workspaceId,
+				localWorkspaceId,
 				{
 					workUnit: taskId
 						? input.taskIncarnationCreatedAtEpochMs !== undefined
@@ -232,7 +246,7 @@ export function useReferenceRelationModelingEditor(input: {
 									workUnitSelectorKind: "kanban_board_card_by_qualified_reference",
 									kanbanBoardCard: {
 										workUnitType: "kanban_board_card",
-										workspaceId: input.workspaceId,
+										workspaceId: localWorkspaceId,
 										taskId,
 										taskIncarnationCreatedAtEpochMs: input.taskIncarnationCreatedAtEpochMs,
 									},
@@ -240,7 +254,7 @@ export function useReferenceRelationModelingEditor(input: {
 							: {
 									workUnitSelectorKind: "kanban_board_card_by_bare_task_id",
 									bareTaskId: taskId,
-									workspaceId: input.workspaceId,
+									workspaceId: localWorkspaceId,
 								}
 						: null,
 					draftTaskTitle: input.draftTaskTitle ?? "待创建任务",
@@ -252,7 +266,7 @@ export function useReferenceRelationModelingEditor(input: {
 			);
 		},
 		[
-			input.workspaceId,
+			localWorkspaceId,
 			input.taskId,
 			input.taskIncarnationCreatedAtEpochMs,
 			input.draftTaskTitle,
@@ -265,7 +279,7 @@ export function useReferenceRelationModelingEditor(input: {
 		identity: `${mirrorKey}:${refreshSequence}`,
 		read: readPreview,
 		initialReadDebounceMs: 150,
-		enabled: ready && hydratedScope === mirrorKey && input.workspaceId !== null && input.active !== false,
+		enabled: ready && hydratedScope === mirrorKey && localWorkspaceId !== null && input.active !== false,
 	});
 	useEffect(() => {
 		if (previewRead.value) setPreview(previewRead.value);
@@ -399,7 +413,7 @@ export function useReferenceRelationModelingEditor(input: {
 		suggestionsLoading,
 		suggestionsError,
 		requestSuggestions: async () => {
-			if (!input.workspaceId || suggestionsRequestIdentityRef.current) return;
+			if (!localWorkspaceId || suggestionsRequestIdentityRef.current) return;
 			const requestIdentity = Symbol("relation-suggestion-request");
 			suggestionsRequestIdentityRef.current = requestIdentity;
 			setSuggestionsLoading(true);
@@ -407,12 +421,12 @@ export function useReferenceRelationModelingEditor(input: {
 			setSuggestions(null);
 			try {
 				const taskId = input.taskId;
-				const result = await requestReferenceRelationModelingSuggestions(input.workspaceId, {
+				const result = await requestReferenceRelationModelingSuggestions(localWorkspaceId, {
 					workUnit: taskId
 						? {
 								workUnitSelectorKind: "kanban_board_card_by_bare_task_id",
 								bareTaskId: taskId,
-								workspaceId: input.workspaceId,
+								workspaceId: localWorkspaceId,
 							}
 						: null,
 					draftTaskTitle: input.draftTaskTitle ?? draftRef.current.creationTitle ?? "待创建任务",

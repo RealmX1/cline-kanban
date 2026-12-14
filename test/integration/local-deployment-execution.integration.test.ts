@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildSync } from "esbuild";
@@ -24,7 +24,7 @@ describe("独立部署执行器真实子进程恢复", { timeout: 100_000 }, () 
 		const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 		const ignoredTestResults = join(repositoryRoot, "test-results", "local-deployment-execution");
 		mkdirSync(ignoredTestResults, { recursive: true });
-		const executionDirectory = mkdtempSync(join(ignoredTestResults, "isolated-process-recovery-"));
+		const executionDirectory = realpathSync(mkdtempSync(join(ignoredTestResults, "isolated-process-recovery-")));
 		onTestFinished(() => rmSync(executionDirectory, { recursive: true, force: true }));
 		const executable = join(executionDirectory, "local-deployment-execution.mjs");
 		buildSync({

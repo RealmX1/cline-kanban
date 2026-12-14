@@ -64,7 +64,7 @@ import {
 } from "./antigravity-auto-compact-override-env";
 import { forkAntigravityNativeConversationSession } from "./antigravity-native-session-fork";
 import { ANTIGRAVITY_TITLE_CALLBACK_SCRIPT, isAntigravityConversationId } from "./antigravity-terminal-status";
-import { resolveAntigravityWorktreeTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
+import { resolveAntigravityTrustedWorkspacesForSession } from "./antigravity-workspace-trust";
 import { hasClaudeInteractivePrompt, hasClaudeStartupUiRendered } from "./claude-readiness";
 import {
 	hasExplicitCodexConversationSelectionForRestart,
@@ -80,6 +80,10 @@ import {
 } from "./codex-hook-config";
 import { createHookRuntimeEnv } from "./hook-runtime-context";
 import { isKanbanTaskWorktreeWorkingDirectoryPath } from "./kanban-task-worktree-working-directory-path";
+import {
+	evaluateKanbanWorkspaceTrustDecisionSync,
+	resolveDirectoryOverridePathPreservingSymlinkSemanticsSync,
+} from "./kanban-workspace-trust-policy";
 import { seedKanbanManagedKimiCodeHome } from "./kimi-hook-config";
 import { resolveKimiLaunchDefaultModelId } from "./kimi-latest-managed-stable-model-selection";
 import { hasKimiInteractivePrompt } from "./kimi-readiness";
@@ -125,6 +129,8 @@ export interface AgentAdapterLaunchInput {
 	taskAgentPermissionMode?: RuntimeTaskAgentPermissionMode;
 	cwd: string;
 	prompt: string;
+	/** 附带图片前用户输入的原始正文，用于识别用户在图片附件块之前已前置的 `/<skill>` 令牌。 */
+	rawUserPromptBeforeImagePreparation?: string;
 	images?: RuntimeTaskImage[];
 	startInPlanMode?: boolean;
 	// 「续跑既有对话、不重投 prompt」；缺省 = 全新开局。adapter 只看字段是否存在（续跑机制），
@@ -175,6 +181,11 @@ export interface AgentAdapterLaunchInput {
 		startInPlanMode: boolean;
 	};
 	antigravityAutoCompactOverridePolicy?: AntigravityAutoCompactOverridePolicy;
+	// 统一 Workspace Trust 策略判定结果（由 session-manager 在启动前计算）；缺省时回退为仅受管 worktree，
+	// 保持对直接调用 prepareAgentLaunch 的既有单测兼容。
+	shouldAutoTrustWorkspaceDirectory?: boolean;
+	// 当适配器参数覆盖实际工作目录（如 Cursor `--workspace`）时，按最终生效目录同步重算信任策略。
+	resolveShouldAutoTrustWorkspaceDirectory?: (effectiveDirectoryPath: string) => boolean;
 	codexConversationStorageHomeDirectoryPath?: string;
 	terminalAgentModelOverrideSettings?: RuntimeTaskTerminalAgentModelOverrideSettings;
 }
@@ -221,6 +232,9 @@ export interface PreparedAgentLaunch {
 	antigravitySeededConversationPurpose?: "initialization" | "fork";
 	// Antigravity 原生复刻在 spawn 前已落盘的独立子会话 ID；供 session-manager 在 spawn 时立即盖章身份。
 	antigravityForkedChildConversationId?: string;
+	// 当启动参数覆盖了实际打开的工作目录（如 Codex `-C`/`--cd`、Cursor `--workspace`）时，回传最终生效目录，
+	// 供 session-manager 以同一目录重新对齐 Workspace Trust 判定。
+	effectiveWorkingDirectoryPath?: string;
 }
 
 interface HookContext {
@@ -252,6 +266,93 @@ function resolveHookContext(input: AgentAdapterLaunchInput): HookContext | null 
 		taskId: input.taskId,
 		workspaceId,
 	};
+}
+
+function resolveShouldAutoTrustWorkspaceDirectory(input: AgentAdapterLaunchInput): boolean {
+	return input.shouldAutoTrustWorkspaceDirectory ?? isKanbanTaskWorktreeWorkingDirectoryPath(input.cwd);
+}
+
+function resolveShouldAutoTrustWorkspaceDirectoryForPath(
+	input: AgentAdapterLaunchInput,
+	effectiveDirectoryPath: string,
+): boolean {
+	if (input.resolveShouldAutoTrustWorkspaceDirectory) {
+		return input.resolveShouldAutoTrustWorkspaceDirectory(effectiveDirectoryPath);
+	}
+	if (effectiveDirectoryPath === input.cwd && input.shouldAutoTrustWorkspaceDirectory !== undefined) {
+		return input.shouldAutoTrustWorkspaceDirectory;
+	}
+	return evaluateKanbanWorkspaceTrustDecisionSync({ cwd: effectiveDirectoryPath }).trusted;
+}
+
+function resolveEffectiveCodexWorkingDirectoryPath(args: readonly string[], fallbackCwd: string): string {
+	let overrideDir: string | null = null;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === "--") {
+			break;
+		}
+		if (arg === "-C" || arg === "--cd") {
+			const nextValue = args[++index];
+			if (nextValue !== undefined && nextValue.trim().length > 0) {
+				overrideDir = nextValue;
+			}
+			continue;
+		}
+		if (arg.startsWith("--cd=")) {
+			const value = arg.slice(5);
+			if (value.trim().length > 0) {
+				overrideDir = value;
+			}
+			continue;
+		}
+		if (arg.startsWith("-C") && arg.length > 2) {
+			const value = arg.slice(2).replace(/^=/u, "");
+			if (value.trim().length > 0) {
+				overrideDir = value;
+			}
+			continue;
+		}
+		if (
+			arg === "-c" ||
+			arg === "--config" ||
+			CODEX_CLI_OPTIONS_WITH_VALUES.has(arg) ||
+			arg === "--remote" ||
+			arg === "--remote-auth-token-env" ||
+			arg === "--local-provider"
+		) {
+			index += 1;
+		}
+	}
+	return overrideDir !== null
+		? resolveDirectoryOverridePathPreservingSymlinkSemanticsSync(fallbackCwd, overrideDir)
+		: fallbackCwd;
+}
+
+function resolveEffectiveCursorWorkspaceDirectoryPath(args: readonly string[], fallbackCwd: string): string {
+	let overrideDir: string | null = null;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === "--") {
+			break;
+		}
+		if (arg === "--workspace") {
+			const nextValue = args[++index];
+			if (nextValue !== undefined && nextValue.trim().length > 0) {
+				overrideDir = nextValue;
+			}
+			continue;
+		}
+		if (arg.startsWith("--workspace=")) {
+			const value = arg.slice("--workspace=".length);
+			if (value.trim().length > 0) {
+				overrideDir = value;
+			}
+		}
+	}
+	return overrideDir !== null
+		? resolveDirectoryOverridePathPreservingSymlinkSemanticsSync(fallbackCwd, overrideDir)
+		: fallbackCwd;
 }
 
 function buildHookCommand(event: RuntimeHookEvent, metadata?: HookCommandMetadata): string {
@@ -1112,6 +1213,62 @@ function resolveAgentAppendSystemPrompt(input: AgentAdapterLaunchInput): string 
 	return input.systemPromptPlan?.guidance ?? null;
 }
 
+const ANTIGRAVITY_KNOWN_SINGLE_SEGMENT_SLASH_COMMANDS = new Set([
+	"boost",
+	"browser",
+	"compact",
+	"goal",
+	"learn",
+	"plan",
+	"schedule",
+	"swarm",
+	"teamwork",
+]);
+
+function extractLeadingAntigravitySlashCommandPrefix(prompt: string): string | null {
+	const trimmed = prompt.trimStart();
+	const tokens: string[] = [];
+	let cursor = 0;
+	while (cursor < trimmed.length) {
+		while (cursor < trimmed.length && /\s/.test(trimmed[cursor] ?? "")) {
+			cursor += 1;
+		}
+		if (cursor >= trimmed.length) {
+			break;
+		}
+		const match = /^\/([a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?=\s|$)/.exec(trimmed.slice(cursor));
+		if (!match) {
+			break;
+		}
+		const commandName = match[1] ?? "";
+		if (!commandName.includes("-") && !ANTIGRAVITY_KNOWN_SINGLE_SEGMENT_SLASH_COMMANDS.has(commandName)) {
+			break;
+		}
+		tokens.push(match[0]);
+		cursor += match[0].length;
+	}
+	return tokens.length > 0 ? tokens.join(" ") : null;
+}
+
+function buildAntigravityStartupPromptWithLeadingSlashPreserved(input: AgentAdapterLaunchInput): {
+	prompt: string;
+	startsWithLeadingSlashCommand: boolean;
+} {
+	const basePrompt = prependTaskSessionGuidanceToPrompt(input).trim();
+	const rawUserPrompt = input.rawUserPromptBeforeImagePreparation ?? input.prompt;
+	const leadingSlashPrefix = extractLeadingAntigravitySlashCommandPrefix(rawUserPrompt);
+	if (!leadingSlashPrefix) {
+		return { prompt: basePrompt, startsWithLeadingSlashCommand: false };
+	}
+	// 当 Kanban 在用户首条提示词前拼入了工作区指导（`# Kanban Task Workspace`）或图片附件清单
+	// （`Attached reference images:`），Antigravity CLI 只在整条消息偏移 0 展开 `/skill` / `/command`；
+	// 须将句首连续 `/slash` 令牌提升到整条启动消息最前端，同时在正文区完整保留原提示词与附件信息。
+	const baseAlreadyStartsWithLeadingSlash =
+		extractLeadingAntigravitySlashCommandPrefix(basePrompt) === leadingSlashPrefix;
+	const prompt = baseAlreadyStartsWithLeadingSlash ? basePrompt : `${leadingSlashPrefix}\n${basePrompt}`;
+	return { prompt, startsWithLeadingSlashCommand: true };
+}
+
 function prependTaskSessionGuidanceToPrompt(input: AgentAdapterLaunchInput): string {
 	const guidance = input.systemPromptPlan?.guidance;
 	if (
@@ -1726,6 +1883,7 @@ const codexAdapter: AgentSessionAdapter = {
 		} else if (trimmed) {
 			codexArgs.push(trimmed);
 		}
+		const effectiveWorkingDirectoryPath = resolveEffectiveCodexWorkingDirectoryPath(codexArgs, input.cwd);
 		const resumesSession =
 			continuesWithoutNewPrompt ||
 			(!continuesWithoutNewPrompt &&
@@ -1755,6 +1913,7 @@ const codexAdapter: AgentSessionAdapter = {
 			deferredStartupPromptText,
 			// resume 与 fork 都会把既有会话的 transcript 重播进新 TUI（见 PreparedAgentLaunch 同名字段）。
 			resumesPriorAgentConversation: resumesSession || forksSession,
+			effectiveWorkingDirectoryPath,
 			...resolveAgentOutputTransitionDetectionForAgentId("codex"),
 		};
 	},
@@ -1793,7 +1952,11 @@ const cursorAdapter: AgentSessionAdapter = {
 		let args = setModelCliOption(input.args, explicitModelId ?? (await resolveCursorLaunchDefaultModelId()));
 		const env: Record<string, string | undefined> = {};
 
-		if (!hasCliOption(args, "--workspace")) {
+		const hasExplicitWorkspaceOption = hasCliOption(args, "--workspace");
+		const effectiveWorkingDirectoryPath = hasExplicitWorkspaceOption
+			? resolveEffectiveCursorWorkspaceDirectoryPath(args, input.cwd)
+			: input.cwd;
+		if (!hasExplicitWorkspaceOption) {
 			args.push("--workspace", input.cwd);
 		}
 
@@ -1809,9 +1972,11 @@ const cursorAdapter: AgentSessionAdapter = {
 		}
 
 		// 未信任的 cwd 上，交互模式会先弹 Workspace Trust 对话框，prompt 要等应答后才提交（`--force` 跳不过，
-		// 只有 `--trust` 能）。kanban 从不应答它，于是 8ef28 / aa23d 这类任务的首轮从未落盘，之后每次续跑都撞
-		// `No previous chats found.`。范围与 Claude 自动信任一致：只替 kanban 自己的 task worktree 做主。
-		if (isKanbanTaskWorktreeWorkingDirectoryPath(input.cwd) && !hasCliOption(args, "--trust")) {
+		// 只有 `--trust` 能）。按 Cursor 最终生效的 `--workspace` 目录与统一 Workspace Trust 策略决定是否追加 `--trust`。
+		if (
+			resolveShouldAutoTrustWorkspaceDirectoryForPath(input, effectiveWorkingDirectoryPath) &&
+			!hasCliOption(args, "--trust")
+		) {
 			args.push("--trust");
 		}
 
@@ -1859,6 +2024,7 @@ const cursorAdapter: AgentSessionAdapter = {
 			args,
 			env,
 			resumesPriorAgentConversation,
+			effectiveWorkingDirectoryPath,
 		};
 	},
 };
@@ -1944,9 +2110,10 @@ const antigravityAdapter: AgentSessionAdapter = {
 			(process.platform === "win32"
 				? (input.env?.USERPROFILE ?? process.env.USERPROFILE)
 				: (input.env?.HOME ?? process.env.HOME)) || homedir();
-		const worktreeTrustedWorkspaces = await resolveAntigravityWorktreeTrustedWorkspacesForSession({
+		const worktreeTrustedWorkspaces = await resolveAntigravityTrustedWorkspacesForSession({
 			cwd: input.cwd,
 			homeDirectoryPath: homeDirectory,
+			shouldTrustDirectory: resolveShouldAutoTrustWorkspaceDirectory(input),
 			existingTrustedWorkspaces: collectAntigravityTrustedWorkspacesFromSettingsObjects(
 				mergedArguments.userSettingsObjects,
 			),
@@ -2014,7 +2181,7 @@ const antigravityAdapter: AgentSessionAdapter = {
 				resumesPriorAgentConversation: true,
 			};
 		}
-		const prompt = prependTaskSessionGuidanceToPrompt(input).trim();
+		const { prompt, startsWithLeadingSlashCommand } = buildAntigravityStartupPromptWithLeadingSlashPreserved(input);
 		if (effectiveForkSourceNativeSessionId) {
 			const forked = await forkAntigravityNativeConversationSession({
 				binary: input.binary,
@@ -2093,10 +2260,11 @@ const antigravityAdapter: AgentSessionAdapter = {
 			};
 		}
 		// Keep argv under OS command-line limits, including quoting overhead on Windows.
-		// Additionally, `agy --mode=plan --prompt-interactive=<PROMPT>` bypasses the interactive TUI
-		// slash-command parser and never expands `/plan` (`<PLAN>` protocol injection) on turn 0,
-		// even when the prompt itself starts with `/plan `. Deliver plan-mode startup prompts via
-		// deferred TUI bracketed paste so `agy` expands `/plan` natively.
+		// Additionally, `agy --prompt-interactive=<PROMPT>` bypasses the interactive TUI
+		// slash-command parser and never expands leading `/plan` or `/<skill>` on turn 0,
+		// even when the prompt itself starts with `/plan ` or `/<skill>`. Deliver plan-mode
+		// and leading-slash startup prompts via deferred TUI bracketed paste so `agy`
+		// expands them natively.
 		const effectiveAgentMode =
 			mergedArguments.explicitModeValue !== null
 				? mergedArguments.explicitModeValue.trim().toLowerCase()
@@ -2106,7 +2274,10 @@ const antigravityAdapter: AgentSessionAdapter = {
 						? settings.agentMode.trim().toLowerCase()
 						: "";
 		const isEffectivePlanMode = effectiveAgentMode === "plan";
-		if (prompt && (isEffectivePlanMode || Buffer.byteLength(prompt, "utf8") > 12 * 1024)) {
+		if (
+			prompt &&
+			(isEffectivePlanMode || startsWithLeadingSlashCommand || Buffer.byteLength(prompt, "utf8") > 12 * 1024)
+		) {
 			return {
 				args: baseArgs,
 				env: antigravityLaunchEnv,
@@ -2843,8 +3014,8 @@ const kimiAdapter: AgentSessionAdapter = {
 			// 会话中途自升级会打断托管会话（tui.toml [upgrade] auto_install 默认开）；关掉它。
 			KIMI_CLI_NO_AUTO_UPDATE: "1",
 		};
-		if (isKanbanTaskWorktreeWorkingDirectoryPath(input.cwd) && processEnv.KIMI_CODE_TRUST_WORKSPACE === undefined) {
-			// Kanban 创建的任务工作树沿用源仓库信任；只作用于该进程，不改用户永久信任记录。
+		if (resolveShouldAutoTrustWorkspaceDirectory(input) && processEnv.KIMI_CODE_TRUST_WORKSPACE === undefined) {
+			// 按 Kanban 统一 Workspace Trust 策略声明进程级信任；保留外部显式覆盖，不改用户永久信任记录。
 			env.KIMI_CODE_TRUST_WORKSPACE = "1";
 		}
 
@@ -3216,20 +3387,34 @@ export async function prepareAgentLaunch(input: AgentAdapterLaunchInput): Promis
 	const preparedAgentLaunch = await ADAPTERS[input.agentId].prepare({
 		...context,
 		prompt: preparedPrompt,
+		rawUserPromptBeforeImagePreparation: input.prompt,
 		systemPromptPlan,
 	});
 	const guidance = systemPromptPlan.guidance;
 	const startupPrefix = guidance ? `${guidance}\n\n# Task\n` : "";
+	const matchesStartupPrefix = (text: string): boolean => {
+		if (!startupPrefix) return false;
+		if (text.startsWith(startupPrefix)) return true;
+		// Antigravity 会把用户句首 `/skill` 提升到工作区指导之前（`<leadingSlash>\n<guidance>\n\n# Task\n...`），
+		// 指导正文仍完整附带在启动用户消息内，必须同样识别为已附带 / awaiting_user_prompt。
+		const leadingSlash = extractLeadingAntigravitySlashCommandPrefix(text);
+		return Boolean(leadingSlash && text.startsWith(`${leadingSlash}\n${startupPrefix}`));
+	};
 	if (
 		guidance &&
 		preparedAgentLaunch.args.some(
-			(text) => text.startsWith(startupPrefix) || text.startsWith(`--prompt-interactive=${startupPrefix}`),
+			(text) =>
+				matchesStartupPrefix(text) ||
+				(text.startsWith("--prompt-interactive=") &&
+					matchesStartupPrefix(text.slice("--prompt-interactive=".length))),
 		)
 	) {
 		recordSystemPromptAppend(systemPromptPlan, "启动用户消息", guidance);
 	}
 	const awaitsDeferredPrompt = Boolean(
-		guidance && preparedAgentLaunch.deferredStartupPromptText?.startsWith(startupPrefix),
+		guidance &&
+			preparedAgentLaunch.deferredStartupPromptText &&
+			matchesStartupPrefix(preparedAgentLaunch.deferredStartupPromptText),
 	);
 	if (awaitsDeferredPrompt && systemPromptPlan.snapshot) {
 		systemPromptPlan.snapshot.append = { status: "awaiting_user_prompt", source: "启动用户消息", text: guidance };

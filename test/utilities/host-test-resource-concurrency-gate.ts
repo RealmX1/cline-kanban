@@ -7,7 +7,40 @@ import { basename, join } from "node:path";
 import { RUNTIME_INTEGRATION_SERIAL_FILES } from "../runtime-integration-serial-files";
 
 export type HostTestResourcePool = "heavy-test" | "medium-test" | "light-test" | "typecheck";
+export const ALL_HOST_TEST_RESOURCE_POOLS: readonly HostTestResourcePool[] = [
+	"heavy-test",
+	"medium-test",
+	"light-test",
+	"typecheck",
+];
 export type HostTestResourcePriority = "high" | "normal";
+
+export interface HostTestResourcePoolActivity {
+	pool: HostTestResourcePool;
+	limit: number;
+	activeSlots: number;
+	queuedWaiters: number;
+	activeCommands: string[];
+	queuedCommands: string[];
+}
+
+export interface HostTestResourceGateActivitySnapshot {
+	gateRootDirectory: string;
+	busy: boolean;
+	totalActiveSlots: number;
+	totalQueuedWaiters: number;
+	unreadablePools: HostTestResourcePool[];
+	inspectErrors: string[];
+	pools: Record<HostTestResourcePool, HostTestResourcePoolActivity>;
+}
+
+export interface InspectHostTestResourceGateActivityDeps {
+	isProcessAlive?: (pid: number) => boolean;
+	readProcessStartedAtSignature?: (pid: number) => string | null;
+	observeProcesses?: (
+		pids: readonly number[],
+	) => ReadonlyMap<number, { alive: boolean; stopped?: boolean; startedAt: string | null }>;
+}
 
 export interface HostTestResourceLeaseRecord {
 	leaseToken: string;
@@ -77,6 +110,52 @@ export const HOST_TEST_PRIORITY_MAX_CONSECUTIVE_HIGH_ACQUISITIONS = 3;
 export const HOST_TEST_RVF_REVIEWER_SESSION_ENV_VAR = "KANBAN_RVF_REVIEWER_SESSION";
 export const HOST_TEST_ALLOW_FULL_SUITE_ENV_VAR = "KANBAN_ALLOW_FULL_TEST_SUITE";
 export const HOST_TEST_LOCAL_DEPLOYMENT_EXECUTION_ID_ENV_VAR = "KANBAN_LOCAL_DEPLOYMENT_EXECUTION_ID";
+
+export const STAGED_FULL_ROOT_TEST_PROJECTS = [
+	"precommit-safe",
+	"runtime-integration-parallel",
+	"runtime-integration-serial",
+] as const;
+
+export type StagedFullRootTestProjectName = (typeof STAGED_FULL_ROOT_TEST_PROJECTS)[number];
+
+export interface CanaryStructuredOutcome {
+	exitCode: number;
+	originalChildExitCode: number | null;
+	originalChildSignal: NodeJS.Signals | null;
+	spawnError: boolean;
+	canaryDrifted: boolean;
+	postSlotBaselineMatched: boolean | null;
+	postExecBaselineMatched: boolean | null;
+}
+
+export function readCanaryStructuredOutcome(outcomeFilePath: string): CanaryStructuredOutcome | null {
+	try {
+		if (!existsSync(outcomeFilePath)) return null;
+		const parsed = JSON.parse(readFileSync(outcomeFilePath, "utf8")) as Partial<CanaryStructuredOutcome>;
+		if (
+			typeof parsed.exitCode !== "number" ||
+			typeof parsed.spawnError !== "boolean" ||
+			typeof parsed.canaryDrifted !== "boolean"
+		) {
+			return null;
+		}
+		return {
+			exitCode: parsed.exitCode,
+			originalChildExitCode: typeof parsed.originalChildExitCode === "number" ? parsed.originalChildExitCode : null,
+			originalChildSignal:
+				typeof parsed.originalChildSignal === "string" ? (parsed.originalChildSignal as NodeJS.Signals) : null,
+			spawnError: parsed.spawnError,
+			canaryDrifted: parsed.canaryDrifted,
+			postSlotBaselineMatched:
+				typeof parsed.postSlotBaselineMatched === "boolean" ? parsed.postSlotBaselineMatched : null,
+			postExecBaselineMatched:
+				typeof parsed.postExecBaselineMatched === "boolean" ? parsed.postExecBaselineMatched : null,
+		};
+	} catch {
+		return null;
+	}
+}
 
 export type FullTestSuiteGuardTarget = "root-vitest" | "web-vitest" | "check-command";
 
@@ -1320,4 +1399,257 @@ export async function acquireHostTestResourceSlot(
 		release();
 		throw error;
 	}
+}
+
+function isValidLeaseRecord(raw: unknown): raw is HostTestResourceLeaseRecord {
+	if (!raw || typeof raw !== "object") return false;
+	const candidate = raw as Partial<HostTestResourceLeaseRecord>;
+	return typeof candidate.pid === "number" && Number.isInteger(candidate.pid) && candidate.pid > 0;
+}
+
+function isValidQueueTicket(raw: unknown): raw is HostTestResourceQueueTicket {
+	if (!raw || typeof raw !== "object") return false;
+	const candidate = raw as Partial<HostTestResourceQueueTicket>;
+	return typeof candidate.pid === "number" && Number.isInteger(candidate.pid) && candidate.pid > 0;
+}
+
+function observeProcessesForGateInspection(
+	pids: readonly number[],
+	deps?: InspectHostTestResourceGateActivityDeps,
+): ReadonlyMap<number, ProcessRuntimeObservation> {
+	if (deps?.observeProcesses) {
+		const rawMap = deps.observeProcesses(pids);
+		const normalized = new Map<number, ProcessRuntimeObservation>();
+		for (const [pid, obs] of rawMap.entries()) {
+			normalized.set(pid, {
+				alive: obs.alive,
+				stopped: Boolean(obs.stopped),
+				startedAt: obs.startedAt,
+			});
+		}
+		return normalized;
+	}
+	if (deps?.isProcessAlive || deps?.readProcessStartedAtSignature) {
+		const checkAlive = deps.isProcessAlive ?? isProcessAlive;
+		const readStartedAt = deps.readProcessStartedAtSignature ?? readProcessStartedAtSignature;
+		const normalized = new Map<number, ProcessRuntimeObservation>();
+		for (const pid of new Set(pids)) {
+			if (!Number.isInteger(pid) || pid <= 0) continue;
+			const alive = checkAlive(pid);
+			normalized.set(pid, {
+				alive,
+				stopped: false,
+				startedAt: alive ? readStartedAt(pid) : null,
+			});
+		}
+		return normalized;
+	}
+	const observations = readBatchProcessObservations(pids);
+	// 对当前进程自身补齐启动签名，避免测试或同进程调用传入过期 processStartedAt 时跳过比对。
+	const selfObservation = observations.get(process.pid);
+	if (selfObservation && selfObservation.startedAt === null) {
+		observations.set(process.pid, {
+			...selfObservation,
+			startedAt: readProcessStartedAtSignature(process.pid),
+		});
+	}
+	return observations;
+}
+
+function isInspectProcessLive(
+	pid: number | null | undefined,
+	expectedStartedAt: string | null | undefined,
+	observations: ReadonlyMap<number, ProcessRuntimeObservation>,
+	options?: { excludeStopped?: boolean },
+): boolean {
+	if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+	const observed = observations.get(pid);
+	if (!observed || !observed.alive) return false;
+	if (options?.excludeStopped && observed.stopped) return false;
+	if (expectedStartedAt && observed.startedAt && observed.startedAt !== expectedStartedAt) {
+		return false;
+	}
+	return true;
+}
+
+function isMissingDirectoryError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+type GateInspectionFileReadResult =
+	| { status: "ok"; value: unknown }
+	| { status: "missing" }
+	| { status: "malformed" }
+	| { status: "unreadable"; error: unknown };
+
+function readJsonFileForGateInspection(filePath: string): GateInspectionFileReadResult {
+	let rawText: string;
+	try {
+		rawText = readFileSync(filePath, "utf8");
+	} catch (error) {
+		if (isMissingDirectoryError(error)) {
+			return { status: "missing" };
+		}
+		return { status: "unreadable", error };
+	}
+	try {
+		return { status: "ok", value: JSON.parse(rawText) };
+	} catch {
+		return { status: "malformed" };
+	}
+}
+
+/**
+ * 纯只读扫描宿主机测试资源并发闸门四池的实时占槽与排队活跃度：
+ * - 绝不获取 `.gate-mutex`，绝不创建或修改任何目录/文件；
+ * - 严格按「先 queue 后 slots」扫描（与获槽「先写 lease 再删 queue」相反），彻底消除交接瞬间漏报窗口；
+ * - 结合进程存活、僵尸过滤与启动签名剔除已退出僵尸记录，排队项同步排除 Ctrl-Z 挂起（SIGSTOP）进程；
+ * - 目录或单文件不存在（ENOENT）视为空；目录或单文件遇到非 ENOENT/ENOTDIR 的权限或 I/O 读取失败按 fail-closed 标记 `busy: true`。
+ */
+export function inspectHostTestResourceGateActivity(
+	env: NodeJS.ProcessEnv = process.env,
+	deps?: InspectHostTestResourceGateActivityDeps,
+): HostTestResourceGateActivitySnapshot {
+	const gateRootDirectory = resolveHostTestResourceGateRootDirectory(env);
+	const rawByPool = new Map<
+		HostTestResourcePool,
+		{
+			leases: HostTestResourceLeaseRecord[];
+			tickets: HostTestResourceQueueTicket[];
+		}
+	>();
+	const candidatePids: number[] = [];
+	const unreadablePoolSet = new Set<HostTestResourcePool>();
+	const inspectErrors: string[] = [];
+
+	for (const pool of ALL_HOST_TEST_RESOURCE_POOLS) {
+		const leases: HostTestResourceLeaseRecord[] = [];
+		const tickets: HostTestResourceQueueTicket[] = [];
+		const poolDir = join(gateRootDirectory, pool);
+		const slotsDir = join(poolDir, "slots");
+		const queueDir = join(poolDir, "queue");
+
+		// 1) 先扫 queue 再扫 slots，与 acquire「先落盘 lease.json 再删 queue 票据」逆序，防止获槽瞬间两端双漏。
+		try {
+			for (const entry of readdirSync(queueDir)) {
+				if (!entry.endsWith(".json")) continue;
+				const ticketPath = join(queueDir, entry);
+				const readResult = readJsonFileForGateInspection(ticketPath);
+				if (readResult.status === "unreadable") {
+					unreadablePoolSet.add(pool);
+					inspectErrors.push(
+						`读取 ${pool}/queue/${entry} 失败：${readResult.error instanceof Error ? readResult.error.message : String(readResult.error)}`,
+					);
+					continue;
+				}
+				if (readResult.status !== "ok" || !isValidQueueTicket(readResult.value)) continue;
+				tickets.push(readResult.value);
+				candidatePids.push(readResult.value.pid);
+			}
+		} catch (error) {
+			if (!isMissingDirectoryError(error)) {
+				unreadablePoolSet.add(pool);
+				inspectErrors.push(`读取 ${pool}/queue 失败：${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+
+		// 2) 再扫 slots
+		try {
+			for (const entry of readdirSync(slotsDir)) {
+				if (!entry.startsWith("slot-")) continue;
+				const leasePath = join(slotsDir, entry, "lease.json");
+				const readResult = readJsonFileForGateInspection(leasePath);
+				if (readResult.status === "unreadable") {
+					unreadablePoolSet.add(pool);
+					inspectErrors.push(
+						`读取 ${pool}/slots/${entry}/lease.json 失败：${readResult.error instanceof Error ? readResult.error.message : String(readResult.error)}`,
+					);
+					continue;
+				}
+				if (readResult.status !== "ok" || !isValidLeaseRecord(readResult.value)) continue;
+				leases.push(readResult.value);
+				candidatePids.push(readResult.value.pid);
+				if (
+					readResult.value.childPid &&
+					Number.isInteger(readResult.value.childPid) &&
+					readResult.value.childPid > 0
+				) {
+					candidatePids.push(readResult.value.childPid);
+				}
+			}
+		} catch (error) {
+			if (!isMissingDirectoryError(error)) {
+				unreadablePoolSet.add(pool);
+				inspectErrors.push(`读取 ${pool}/slots 失败：${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+
+		rawByPool.set(pool, { leases, tickets });
+	}
+
+	const observations = observeProcessesForGateInspection(candidatePids, deps);
+	const pools = {} as Record<HostTestResourcePool, HostTestResourcePoolActivity>;
+	let totalActiveSlots = 0;
+	let totalQueuedWaiters = 0;
+
+	for (const pool of ALL_HOST_TEST_RESOURCE_POOLS) {
+		const raw = rawByPool.get(pool) ?? { leases: [], tickets: [] };
+		const activeLeasePids = new Set<number>();
+		const activeCommands: string[] = [];
+		let activeSlots = 0;
+
+		for (const lease of raw.leases) {
+			const live =
+				isInspectProcessLive(lease.pid, lease.processStartedAt, observations) ||
+				isInspectProcessLive(lease.childPid, lease.childProcessStartedAt, observations);
+			if (!live) continue;
+			activeSlots += 1;
+			activeLeasePids.add(lease.pid);
+			if (lease.childPid && Number.isInteger(lease.childPid) && lease.childPid > 0) {
+				activeLeasePids.add(lease.childPid);
+			}
+			if (typeof lease.commandLabel === "string" && lease.commandLabel.trim().length > 0) {
+				activeCommands.push(lease.commandLabel.trim());
+			}
+		}
+
+		const seenQueuedPids = new Set<number>();
+		const queuedCommands: string[] = [];
+		let queuedWaiters = 0;
+
+		for (const ticket of raw.tickets) {
+			if (activeLeasePids.has(ticket.pid) || seenQueuedPids.has(ticket.pid)) continue;
+			if (!isInspectProcessLive(ticket.pid, ticket.processStartedAt, observations, { excludeStopped: true })) {
+				continue;
+			}
+			seenQueuedPids.add(ticket.pid);
+			queuedWaiters += 1;
+			if (typeof ticket.commandLabel === "string" && ticket.commandLabel.trim().length > 0) {
+				queuedCommands.push(ticket.commandLabel.trim());
+			}
+		}
+
+		totalActiveSlots += activeSlots;
+		totalQueuedWaiters += queuedWaiters;
+		pools[pool] = {
+			pool,
+			limit: resolveHostTestResourcePoolLimit(pool, env),
+			activeSlots,
+			queuedWaiters,
+			activeCommands,
+			queuedCommands,
+		};
+	}
+
+	const unreadablePools = [...unreadablePoolSet];
+	return {
+		gateRootDirectory,
+		busy: totalActiveSlots > 0 || totalQueuedWaiters > 0 || unreadablePools.length > 0,
+		totalActiveSlots,
+		totalQueuedWaiters,
+		unreadablePools,
+		inspectErrors,
+		pools,
+	};
 }

@@ -41,7 +41,6 @@ import {
 	CANARY_EXPECTED_CLEAN_TREE_FINGERPRINT_ENV_VAR,
 	CANARY_EXPECTED_ENVIRONMENT_KEY_ENV_VAR,
 	CANARY_OUTCOME_FILE_ENV_VAR,
-	type CanaryStructuredOutcome,
 	captureInvokingRepositoryEvidenceSnapshot,
 	compareInvokingRepositoryEvidenceSnapshots,
 	formatCleanTreeBaselineFingerprint,
@@ -58,8 +57,12 @@ import {
 	type HostTestResourcePool,
 	isProcessAlive,
 	isVitestWatchMode,
+	readCanaryStructuredOutcome,
 	resolveExplicitHostTestResourcePoolOverride,
+	STAGED_FULL_ROOT_TEST_PROJECTS,
 } from "../test/utilities/host-test-resource-concurrency-gate";
+
+export { readCanaryStructuredOutcome, STAGED_FULL_ROOT_TEST_PROJECTS };
 
 type SupportedGatedCommandMode =
 	| "typecheck"
@@ -71,12 +74,6 @@ type SupportedGatedCommandMode =
 	| "check"
 	| "check:full"
 	| "test:full";
-
-export const STAGED_FULL_ROOT_TEST_PROJECTS = [
-	"precommit-safe",
-	"runtime-integration-parallel",
-	"runtime-integration-serial",
-] as const;
 
 export function shouldUseStagedFullRootTests(extraArgs: readonly string[]): boolean {
 	return extraArgs.length === 0;
@@ -189,34 +186,6 @@ function createReceiptTeeLogContext(): ReceiptTeeLogContext {
 		},
 	};
 	return context;
-}
-
-export function readCanaryStructuredOutcome(outcomeFilePath: string): CanaryStructuredOutcome | null {
-	try {
-		if (!existsSync(outcomeFilePath)) return null;
-		const parsed = JSON.parse(readFileSync(outcomeFilePath, "utf8")) as Partial<CanaryStructuredOutcome>;
-		if (
-			typeof parsed.exitCode !== "number" ||
-			typeof parsed.spawnError !== "boolean" ||
-			typeof parsed.canaryDrifted !== "boolean"
-		) {
-			return null;
-		}
-		return {
-			exitCode: parsed.exitCode,
-			originalChildExitCode: typeof parsed.originalChildExitCode === "number" ? parsed.originalChildExitCode : null,
-			originalChildSignal:
-				typeof parsed.originalChildSignal === "string" ? (parsed.originalChildSignal as NodeJS.Signals) : null,
-			spawnError: parsed.spawnError,
-			canaryDrifted: parsed.canaryDrifted,
-			postSlotBaselineMatched:
-				typeof parsed.postSlotBaselineMatched === "boolean" ? parsed.postSlotBaselineMatched : null,
-			postExecBaselineMatched:
-				typeof parsed.postExecBaselineMatched === "boolean" ? parsed.postExecBaselineMatched : null,
-		};
-	} catch {
-		return null;
-	}
 }
 
 function evaluateSubstepReceiptEligibility(options: {

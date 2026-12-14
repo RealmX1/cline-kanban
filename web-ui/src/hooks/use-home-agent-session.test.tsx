@@ -891,4 +891,28 @@ describe("useHomeAgentSession", () => {
 		expect(startTaskSessionMutateMock).toHaveBeenCalledTimes(2);
 		expect(stopTaskSessionMutateMock).not.toHaveBeenCalled();
 	});
+
+	it("does not spawn a home agent session or toast errors for a peer-instance qualified project ID", async () => {
+		let latestSnapshot: HookSnapshot | null = null;
+
+		await act(async () => {
+			root.render(
+				<HookHarness
+					config={createRuntimeConfig()}
+					currentProjectId="kimqcvgglqm5~lease-your-mac"
+					isHomeSidebarAgentSectionCurrentlyVisible
+					onSnapshot={(snapshot) => {
+						latestSnapshot = snapshot;
+					}}
+				/>,
+			);
+			await createFlushPromises();
+		});
+
+		const snapshot = requireSnapshot(latestSnapshot);
+		expect(snapshot.panelMode).toBeNull();
+		expect(snapshot.taskId).toBeNull();
+		expect(startTaskSessionMutateMock).not.toHaveBeenCalled();
+		expect(notifyErrorMock).not.toHaveBeenCalled();
+	});
 });

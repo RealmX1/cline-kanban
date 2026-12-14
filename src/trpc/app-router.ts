@@ -703,7 +703,25 @@ import {
 	type SetProjectVisualIdentityRequest,
 	setProjectVisualIdentityRequestSchema,
 } from "../core/project-visual-identity";
+import {
+	formatQuotaBlindPromptEgressRejectionMessage,
+	scanOutboundWorkingAgentPromptForQuotaLeakage,
+} from "../core/quota-blind-prompt-egress-firewall";
 import type { InactivityReclaimedTaskSessionProgrammaticWakeOutcome } from "../core/session-activity";
+import {
+	type ClaudeStatusLineRateLimitsIngestInput,
+	claudeStatusLineRateLimitsIngestInputSchema,
+	type SubscriptionQuotaForecastSnapshot,
+	type SubscriptionQuotaNotificationChannelInput,
+	type SubscriptionQuotaNotificationChannelRedacted,
+	type SubscriptionQuotaObserverSettings,
+	type SubscriptionQuotaPeerReplicationResponse,
+	subscriptionQuotaForecastSnapshotSchema,
+	subscriptionQuotaNotificationChannelInputSchema,
+	subscriptionQuotaNotificationChannelRedactedSchema,
+	subscriptionQuotaObserverSettingsSchema,
+	subscriptionQuotaPeerReplicationResponseSchema,
+} from "../core/subscription-quota-contract";
 import { taskAssistanceModelProviderRoutingSettingsSchema } from "../core/task-assistance-model-provider-routing-contract";
 import {
 	taskClosureHistoryRequestSchema,
@@ -1009,6 +1027,17 @@ export interface RuntimeTrpcContext {
 	browserViewingPeerKanbanInstanceProjectId?: string | null;
 	// 仅对端入口监听上的请求带这个身份（鉴权通过的来访实例）。本机主端口的请求恒为 undefined / null。
 	peerKanbanInstanceAccessorPrincipal?: PeerKanbanInstanceAccessorPrincipal | null;
+	// Quota-Blind 防线 L3（f5026）：仅当请求携带与运行时内存能力令牌匹配的 x-kanban-quota-observer-token（或 Bearer）时为 true。
+	// 该令牌仅授予门控只读配额投影（subscriptionQuota.getGatedForecast），不授予诊断或写权限。
+	quotaObserverCapabilityTokenAuthorized?: boolean;
+	// F03 + R1：该请求携带的页面加载 nonce 是在「有效浏览器会话 Cookie + 受信任浏览器来源头 + 无 CLI 声明/令牌」条件下签发的。
+	webUiPageLoadRequestOriginNonceBrowserSessionBound?: boolean;
+	// R1：远程口令模式下经验证的 kanban_session Cookie，或本机模式下经 HTML/WS 签发的 HttpOnly 会话 Cookie。
+	hasVerifiedBrowserUiSessionCookie?: boolean;
+	// R1：Origin / Referer 命中受信任本机或显式配置的浏览器 Origin（绝不含 Origin: null 或外站来源）。
+	hasTrustedBrowserOriginForQuotaControlPlane?: boolean;
+	// F03 + R1：请求仅靠内部 CLI bearer token（而非浏览器 session cookie）通过认证时为 true。
+	authenticatedViaInternalCliTokenOnly?: boolean;
 	// 浏览器来源头标记（Origin / Sec-Fetch-Site / Sec-Fetch-Dest / Sec-Fetch-User / Referer / 非默认 cors 的 Sec-Fetch-Mode）：用于高危本机控制面写操作强制校验页面加载 Nonce。
 	hasBrowserRequestOriginHeaders?: boolean;
 	// 请求发起方的行动者证据（dd2db 1a）：CLI 调用环境声明头；1a.3 起再加页面加载 nonce。
@@ -1733,6 +1762,21 @@ export interface RuntimeTrpcContext {
 			input: RuntimeRequestExplorationThreadGraphMaintenanceRequest,
 		) => Promise<RuntimeRequestExplorationThreadGraphMaintenanceResponse>;
 	};
+	subscriptionQuotaApi?: {
+		getGatedForecast: () => SubscriptionQuotaForecastSnapshot;
+		getDiagnosticsSnapshot: () => SubscriptionQuotaForecastSnapshot;
+		refreshNow: (options?: { forceBypassLeaderElection?: boolean }) => Promise<SubscriptionQuotaForecastSnapshot>;
+		getSettings: () => SubscriptionQuotaObserverSettings;
+		saveSettings: (settings: SubscriptionQuotaObserverSettings) => SubscriptionQuotaObserverSettings;
+		listNotificationChannels: () => SubscriptionQuotaNotificationChannelRedacted[];
+		saveNotificationChannel: (
+			input: SubscriptionQuotaNotificationChannelInput,
+		) => SubscriptionQuotaNotificationChannelRedacted;
+		deleteNotificationChannel: (channelId: string) => boolean;
+		testNotificationChannel: (channelId: string) => Promise<{ ok: boolean; error: string | null }>;
+		ingestClaudeStatusLineRateLimits: (input: ClaudeStatusLineRateLimitsIngestInput) => boolean;
+		buildLocalPeerReplicationResponse: () => SubscriptionQuotaPeerReplicationResponse;
+	};
 }
 
 interface RuntimeTrpcContextWithWorkspaceScope extends RuntimeTrpcContext {
@@ -1917,6 +1961,105 @@ const localInstanceAdministrationProcedure = procedureRejectingUnknownWebUiPageL
 		return next();
 	},
 );
+
+function doesRequestCarryWorkingAgentActorClaims(ctx: RuntimeTrpcContext): boolean {
+	const decoded = ctx.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader;
+	if (decoded.cliActorClaimsRequestHeaderStatus !== "present") {
+		return false;
+	}
+	const envValues = decoded.claims.claimedEnvironmentVariableValuesByName;
+	return Boolean(
+		envValues.KANBAN_TASK_ID ||
+			envValues.KANBAN_TASK_CONVERSATION_SESSION_ID ||
+			envValues.CLAUDE_CODE_SESSION_ID ||
+			envValues.CODEX_THREAD_ID ||
+			envValues.CURSOR_CONVERSATION_ID ||
+			envValues.ANTIGRAVITY_CONVERSATION_ID,
+	);
+}
+
+function isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx: RuntimeTrpcContext): boolean {
+	return (
+		!ctx.peerKanbanInstanceAccessorPrincipal &&
+		ctx.kanbanRequestOriginActorEvidence.webUiPageLoadRequestOriginNonceVerificationStatus === "verified" &&
+		ctx.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader.cliActorClaimsRequestHeaderStatus ===
+			"absent" &&
+		ctx.webUiPageLoadRequestOriginNonceBrowserSessionBound === true &&
+		ctx.hasVerifiedBrowserUiSessionCookie === true &&
+		ctx.hasTrustedBrowserOriginForQuotaControlPlane === true &&
+		ctx.hasBrowserRequestOriginHeaders === true &&
+		ctx.authenticatedViaInternalCliTokenOnly !== true &&
+		!doesRequestCarryWorkingAgentActorClaims(ctx)
+	);
+}
+
+// Quota-Blind 防线 L3a（f5026）：门控只读配额投影（仅 subscriptionQuota.getGatedForecast）：
+// 允许 (a) 已验证浏览器会话绑定的 Kanban Web UI 人类操作者，或 (b) 持独立只读能力令牌的授权编排器。
+// 凡携带 Working Agent 身份声明且未持能力令牌一律 FORBIDDEN；普通无浏览器绑定本机客户端一律 UNAUTHORIZED。
+const quotaObserverReadOnlyProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+	const hasVerifiedBrowserSession = isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx);
+	const hasObserverToken = ctx.quotaObserverCapabilityTokenAuthorized === true;
+	if (doesRequestCarryWorkingAgentActorClaims(ctx) && !hasObserverToken) {
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: "Quota-Blind 防线：Working Agent 严禁访问订阅配额控制面接口。",
+		});
+	}
+	if (!hasVerifiedBrowserSession && !hasObserverToken) {
+		throw new TRPCError({
+			code: "UNAUTHORIZED",
+			message: "访问订阅配额只读投影需要已验证的 Kanban Web UI 浏览器会话或独立的配额观测能力令牌。",
+		});
+	}
+	return next();
+});
+
+// Quota-Blind 防线 L3b（f5026）：人类运维管理权限（原始诊断、门槛设置、强制刷新、Webhook 增删改测）：
+// 严格仅限已验证浏览器会话绑定的 Kanban Web UI 人类操作者；只读编排器能力令牌一律 FORBIDDEN，
+// 防止编排器绕过条件显现门槛偷看 suppressed 原始数字或篡改通知通道。
+const quotaHumanOperatorAdminProcedure = localInstanceAdministrationProcedure.use(({ ctx, next }) => {
+	if (doesRequestCarryWorkingAgentActorClaims(ctx)) {
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message: "Quota-Blind 防线：Working Agent 严禁访问订阅配额管理接口。",
+		});
+	}
+	if (isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx)) {
+		return next();
+	}
+	if (ctx.quotaObserverCapabilityTokenAuthorized === true) {
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message:
+				"配额观测能力令牌仅授予门控只读投影（getGatedForecast），原始诊断与配置管理仅限 Kanban Web UI 人类操作者。",
+		});
+	}
+	throw new TRPCError({
+		code: "UNAUTHORIZED",
+		message: "订阅配额诊断与配置管理需要已验证的 Kanban Web UI 浏览器会话。",
+	});
+});
+
+// Quota-Blind 防线 L4（f5026）：阻断编排器/自动化/跨实例来源把订阅配额、速率、倒计时或 ResetCredit 写入
+// Working Agent 的新任务或新消息提示词。仅当调用方为已验证浏览器会话绑定的人类 GUI 输入时放行。
+function assertOutboundWorkingAgentPromptQuotaBlind(
+	ctx: RuntimeTrpcContext,
+	promptText: string | null | undefined,
+): void {
+	if (!promptText) {
+		return;
+	}
+	if (isVerifiedHumanBrowserSessionForQuotaControlPlane(ctx)) {
+		return;
+	}
+	const scanResult = scanOutboundWorkingAgentPromptForQuotaLeakage(promptText);
+	if (!scanResult.allowed) {
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: formatQuotaBlindPromptEgressRejectionMessage(scanResult.violations),
+		});
+	}
+}
 
 const workspaceProcedure = procedureRejectingUnknownWebUiPageLoadRequestOriginNonce.use(({ ctx, next, path }) => {
 	if (!ctx.requestedWorkspaceId && ctx.browserViewingPeerKanbanInstanceProjectId) {
@@ -2496,10 +2639,22 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.output(taskRvfHistoryResponseSchema)
 		.query(({ ctx, input }) => getTaskRvfHistory(ctx.workspaceScope, input)),
 	// Web UI 在 runtime-state-stream 每次连上 / 重连时调用；带着失效 nonce 也能调（它就是重取入口）。
+	// F03 + R1：仅当请求具备有效浏览器会话 Cookie、受信任浏览器来源头、无任何 CLI 声明且非内部 CLI 令牌时，
+	// 才将 nonce 标记为浏览器会话绑定。
 	issueKanbanWebUiPageLoadRequestOriginNonce: peerKanbanInstanceIngressGuardedBaseProcedure
 		.output(kanbanWebUiPageLoadRequestOriginNonceIssueResponseSchema)
-		.mutation(() => ({
-			kanbanWebUiPageLoadIssuedRequestOriginNonce: issueKanbanWebUiPageLoadRequestOriginNonce(),
+		.mutation(({ ctx }) => ({
+			kanbanWebUiPageLoadIssuedRequestOriginNonce: issueKanbanWebUiPageLoadRequestOriginNonce({
+				browserOriginSessionBound:
+					!ctx.peerKanbanInstanceAccessorPrincipal &&
+					ctx.hasVerifiedBrowserUiSessionCookie === true &&
+					ctx.hasTrustedBrowserOriginForQuotaControlPlane === true &&
+					ctx.hasBrowserRequestOriginHeaders === true &&
+					ctx.authenticatedViaInternalCliTokenOnly !== true &&
+					ctx.kanbanRequestOriginActorEvidence.decodedCliActorClaimsRequestHeader
+						.cliActorClaimsRequestHeaderStatus === "absent" &&
+					!doesRequestCarryWorkingAgentActorClaims(ctx),
+			}),
 		})),
 	getAgentSessionPtyHostDiagnostics: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.output(agentSessionPtyHostDiagnosticsSchema)
@@ -2571,6 +2726,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskConversationSessionCreateRequestSchema)
 		.output(runtimeTaskConversationSessionCreateResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.initialMessage);
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			return ctx.runtimeApi.createTaskConversationSession(
 				ctx.workspaceScope,
@@ -2607,13 +2763,19 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 	reportTaskConversationSession: workspaceProcedure
 		.input(runtimeTaskConversationSessionReportRequestSchema)
 		.output(runtimeTaskConversationSessionReportResponseSchema)
-		.mutation(({ ctx, input }) =>
-			ctx.runtimeApi.reportTaskConversationSession(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence),
-		),
+		.mutation(({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.text);
+			return ctx.runtimeApi.reportTaskConversationSession(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
+		}),
 	startTaskSession: workspaceProcedure
 		.input(runtimeTaskSessionStartRequestSchema)
 		.output(runtimeTaskSessionStartResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.prompt);
 			const isExplicitStart =
 				!input.taskSessionStartOriginDeclaredByClient ||
 				input.taskSessionStartOriginDeclaredByClient === "external_entry_point";
@@ -2797,6 +2959,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskChatSendRequestSchema)
 		.output(runtimeTaskChatSendResponseSchema.transform(projectRuntimeTaskSessionActionResponse))
 		.mutation(async ({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.text);
 			const peerOrigin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			let request = input;
 			if (peerOrigin) {
@@ -2832,6 +2995,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(peerKanbanInstanceOriginatedTaskMessageDeliveryRequestSchema)
 		.output(peerKanbanInstanceOriginatedTaskMessageDeliveryResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.text);
 			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例转来的消息。" });
 			return await deliverPeerKanbanInstanceOriginatedTaskMessage(
@@ -2910,6 +3074,9 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeTaskPromptDeliveryQueueMutateRequestSchema)
 		.output(runtimeTaskPromptDeliveryQueueMutateResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			if (input.mutation.kind === "enqueue_prompt_for_delivery_after_current_turn") {
+				assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.mutation.text);
+			}
 			return await ctx.runtimeApi.mutateTaskPromptDeliveryQueue(
 				ctx.workspaceScope,
 				input,
@@ -2920,6 +3087,7 @@ const runtimeApplicationRuntimeProcedureRouter = t.router({
 		.input(runtimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueRequestSchema)
 		.output(runtimeAgentIdleGatedProgrammaticTaskChatMessageEnqueueResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.text);
 			return await ctx.runtimeApi.enqueueAgentIdleGatedProgrammaticTaskChatMessage(
 				ctx.workspaceScope,
 				input,
@@ -3210,6 +3378,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.input(runtimeAddBacklogTaskRequestSchema)
 		.output(runtimeAddBacklogTaskResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.prompt);
 			return await ctx.workspaceApi.addBacklogTask(ctx.workspaceScope, input, ctx.kanbanRequestOriginActorEvidence);
 		}),
 	// 浏览器建卡后、放行 agent 启动前调用：卡片落盘不再依赖 120ms 防抖的整板保存赢下 revision 竞争（cf427）。
@@ -3217,6 +3386,9 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.input(runtimePersistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStartRequestSchema)
 		.output(runtimeWorkspaceStateResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			for (const card of input.newBacklogTaskCardsCreatedFromWebUi) {
+				assertOutboundWorkingAgentPromptQuotaBlind(ctx, card.prompt);
+			}
 			return await ctx.workspaceApi.persistNewBacklogTaskCardsCreatedFromWebUiBeforeAgentSessionStart(
 				ctx.workspaceScope,
 				input,
@@ -3230,6 +3402,7 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.input(peerKanbanInstanceOriginatedBacklogTaskCreationRequestSchema)
 		.output(peerKanbanInstanceOriginatedBacklogTaskCreationResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.requested.prompt);
 			const origin = ctx.kanbanRequestOriginActorEvidence.peerKanbanInstanceRequestOrigin;
 			if (!origin) throw new TRPCError({ code: "BAD_REQUEST", message: "这个入口只受理其他实例转来的建卡请求。" });
 			return await createBacklogTaskCardForPeerKanbanInstance(
@@ -3252,6 +3425,11 @@ const runtimeApplicationWorkspaceProcedureRouter = t.router({
 		.input(runtimeKanbanCliTaskBoardMutationRequestSchema)
 		.output(runtimeKanbanCliTaskBoardMutationResponseSchema)
 		.mutation(async ({ ctx, input }) => {
+			const fields = input.backlogTaskCardFieldValuesResolvedByKanbanCli;
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.prompt);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.title);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.taskDescription);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, fields.backlogTaskStartReadinessConditionsText);
 			return await ctx.workspaceApi.applyKanbanCliTaskBoardMutation(
 				ctx.workspaceScope,
 				input,
@@ -3509,14 +3687,15 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 				projectTaskSessionLaunchDetailsForLocalBrowserAction,
 			),
 		)
-		.mutation(
-			async ({ ctx, input }) =>
-				await ctx.taskCardActionApi.renameCurrentTask(
-					ctx.workspaceScope,
-					input,
-					ctx.kanbanRequestOriginActorEvidence,
-				),
-		),
+		.mutation(async ({ ctx, input }) => {
+			// R11：阻断非人类调用方通过改名将配额或 ResetCredit 信息写入卡片普通文本。
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, input.title);
+			return await ctx.taskCardActionApi.renameCurrentTask(
+				ctx.workspaceScope,
+				input,
+				ctx.kanbanRequestOriginActorEvidence,
+			);
+		}),
 
 	updateTaskCardFieldValues: workspaceProcedure
 		.input(runtimeTaskCardActionUpdateFieldValuesRequestSchema)
@@ -3526,6 +3705,16 @@ const runtimeApplicationTaskCardActionProcedureRouter = t.router({
 			),
 		)
 		.mutation(async ({ ctx, input }) => {
+			// R11：阻断非人类调用方通过更新已有卡片字段将配额/速率/ResetCredit 写入卡片正文或描述。
+			const fieldUpdate = input.taskCardFieldUpdate;
+			const targetFields =
+				fieldUpdate.taskCardFieldUpdateInputKind === "kanban_cli_task_update_command_raw_arguments"
+					? fieldUpdate.kanbanCliTaskCardFieldUpdateRawInput
+					: fieldUpdate.taskCardFieldValuePatch;
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.prompt);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.title);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.taskDescription);
+			assertOutboundWorkingAgentPromptQuotaBlind(ctx, targetFields.backlogTaskStartReadinessConditionsText);
 			return await ctx.taskCardActionApi.updateTaskCardFieldValues(
 				ctx.workspaceScope,
 				input,
@@ -4155,6 +4344,13 @@ const runtimeApplicationWorkUnitProcedureRouter = t.router({
 		.input(relationModelingEditorDraftReadRequestSchema)
 		.output(referenceRelationModelingEditorDraftSchema.nullable())
 		.query(async ({ ctx, input }) => {
+			if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message:
+						"这个功能暂不支持其他设备上的项目（workUnit.readRelationModelingEditorDraft）；请在项目所属的设备上操作。",
+				});
+			}
 			const draft = await ctx.workUnitRelationReadApi.readRelationModelingEditorDraft(input);
 			if (!draft?.createdTaskId || !ctx.taskEditorCreationSubmissionApi) return draft;
 			const migrated = await ctx.taskEditorCreationSubmissionApi.migrateLegacyDraft(input.workspaceId, draft);
@@ -4164,7 +4360,16 @@ const runtimeApplicationWorkUnitProcedureRouter = t.router({
 	saveRelationModelingEditorDraft: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(relationModelingEditorDraftSaveRequestSchema)
 		.output(z.object({ saved: z.boolean() }))
-		.mutation(({ ctx, input }) => ctx.workUnitRelationReadApi.saveRelationModelingEditorDraft(input)),
+		.mutation(({ ctx, input }) => {
+			if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(input.workspaceId)) {
+				throw new TRPCError({
+					code: "BAD_REQUEST",
+					message:
+						"这个功能暂不支持其他设备上的项目（workUnit.saveRelationModelingEditorDraft）；请在项目所属的设备上操作。",
+				});
+			}
+			return ctx.workUnitRelationReadApi.saveRelationModelingEditorDraft(input);
+		}),
 	getRelationModelingPreview: procedureRejectingUnknownWebUiPageLoadRequestOriginNonce
 		.input(relationModelingPreviewRequestSchema)
 		.output(relationModelingPreviewResponseSchema)
@@ -4697,6 +4902,114 @@ const runtimeApplicationTaskConversationHistoryCacheProcedureRouter = t.router({
 		}),
 });
 
+const runtimeApplicationSubscriptionQuotaProcedureRouter = t.router({
+	// 仅本 procedure 对持只读能力令牌的编排器开放（严格门控投影，suppressed 时零数字泄漏）。
+	getGatedForecast: quotaObserverReadOnlyProcedure.output(subscriptionQuotaForecastSnapshotSchema).query(({ ctx }) => {
+		if (!ctx.subscriptionQuotaApi) {
+			throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+		}
+		return ctx.subscriptionQuotaApi.getGatedForecast();
+	}),
+	// 以下全部原始诊断、配置写入与 Webhook 管理严格限定为已验证 Kanban Web UI 人类操作者。
+	getDiagnosticsSnapshot: quotaHumanOperatorAdminProcedure
+		.output(subscriptionQuotaForecastSnapshotSchema)
+		.query(({ ctx }) => {
+			if (!ctx.subscriptionQuotaApi) {
+				throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+			}
+			return ctx.subscriptionQuotaApi.getDiagnosticsSnapshot();
+		}),
+	refreshNow: quotaHumanOperatorAdminProcedure
+		.input(z.object({ forceBypassLeaderElection: z.boolean().optional() }).optional())
+		.output(subscriptionQuotaForecastSnapshotSchema)
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.subscriptionQuotaApi) {
+				throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+			}
+			return await ctx.subscriptionQuotaApi.refreshNow({
+				forceBypassLeaderElection: input?.forceBypassLeaderElection ?? true,
+			});
+		}),
+	getSettings: quotaHumanOperatorAdminProcedure.output(subscriptionQuotaObserverSettingsSchema).query(({ ctx }) => {
+		if (!ctx.subscriptionQuotaApi) {
+			throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+		}
+		return ctx.subscriptionQuotaApi.getSettings();
+	}),
+	saveSettings: quotaHumanOperatorAdminProcedure
+		.input(subscriptionQuotaObserverSettingsSchema)
+		.output(subscriptionQuotaObserverSettingsSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.subscriptionQuotaApi) {
+				throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+			}
+			return ctx.subscriptionQuotaApi.saveSettings(input);
+		}),
+	listNotificationChannels: quotaHumanOperatorAdminProcedure
+		.output(z.array(subscriptionQuotaNotificationChannelRedactedSchema))
+		.query(({ ctx }) => {
+			if (!ctx.subscriptionQuotaApi) {
+				throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+			}
+			return ctx.subscriptionQuotaApi.listNotificationChannels();
+		}),
+	saveNotificationChannel: quotaHumanOperatorAdminProcedure
+		.input(subscriptionQuotaNotificationChannelInputSchema)
+		.output(subscriptionQuotaNotificationChannelRedactedSchema)
+		.mutation(({ ctx, input }) => {
+			if (!ctx.subscriptionQuotaApi) {
+				throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+			}
+			return ctx.subscriptionQuotaApi.saveNotificationChannel(input);
+		}),
+	deleteNotificationChannel: quotaHumanOperatorAdminProcedure
+		.input(z.object({ channelId: z.string().min(1) }))
+		.output(z.object({ deleted: z.boolean() }))
+		.mutation(({ ctx, input }) => {
+			if (!ctx.subscriptionQuotaApi) {
+				throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+			}
+			return { deleted: ctx.subscriptionQuotaApi.deleteNotificationChannel(input.channelId) };
+		}),
+	testNotificationChannel: quotaHumanOperatorAdminProcedure
+		.input(z.object({ channelId: z.string().min(1) }))
+		.output(z.object({ ok: z.boolean(), error: z.string().nullable() }))
+		.mutation(async ({ ctx, input }) => {
+			if (!ctx.subscriptionQuotaApi) {
+				throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+			}
+			return await ctx.subscriptionQuotaApi.testNotificationChannel(input.channelId);
+		}),
+	// 窄写通道：仅供本机 Claude Code statusline 脚本单向写入，绝不回传任何读数据。
+	ingestClaudeStatusLineRateLimits: localInstanceAdministrationProcedure
+		.input(claudeStatusLineRateLimitsIngestInputSchema)
+		.output(z.object({ accepted: z.boolean() }))
+		.mutation(({ ctx, input }) => {
+			if (!ctx.subscriptionQuotaApi) {
+				return { accepted: false };
+			}
+			return { accepted: ctx.subscriptionQuotaApi.ingestClaudeStatusLineRateLimits(input) };
+		}),
+});
+
+const runtimeApplicationSubscriptionQuotaPeerProcedureRouter = t.router({
+	// F01：仅限已配对对端运行时经 peer_runtime_direct 调用，编排器观测令牌绝不可借此读取原始观测！
+	readLocalObservations: peerKanbanInstanceIngressGuardedBaseProcedure
+		.output(subscriptionQuotaPeerReplicationResponseSchema)
+		.query(({ ctx }) => {
+			if (!ctx.peerKanbanInstanceAccessorPrincipal) {
+				throw new TRPCError({
+					code: "FORBIDDEN",
+					message: "跨设备订阅配额同步仅限已配对对端运行时经 peer_runtime_direct 调用。",
+				});
+			}
+			if (!ctx.subscriptionQuotaApi) {
+				throw new TRPCError({ code: "NOT_IMPLEMENTED", message: "订阅配额控制面服务未启用。" });
+			}
+			return ctx.subscriptionQuotaApi.buildLocalPeerReplicationResponse();
+		}),
+});
+
 type RuntimeAppRouterProcedureRecord = {
 	agentSystemPrompt: typeof runtimeApplicationAgentSystemPromptRouter;
 	globalMarkdownDraft: typeof runtimeApplicationGlobalMarkdownDraftProcedureRouter;
@@ -4720,6 +5033,8 @@ type RuntimeAppRouterProcedureRecord = {
 	exploratory: typeof runtimeApplicationExploratoryProcedureRouter;
 	taskPeerRelease: typeof runtimeApplicationTaskPeerReleaseProcedureRouter;
 	peerTaskClaim: typeof runtimeApplicationPeerTaskClaimProcedureRouter;
+	subscriptionQuota: typeof runtimeApplicationSubscriptionQuotaProcedureRouter;
+	subscriptionQuotaPeer: typeof runtimeApplicationSubscriptionQuotaPeerProcedureRouter;
 };
 const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	agentSystemPrompt: runtimeApplicationAgentSystemPromptRouter,
@@ -4747,6 +5062,8 @@ const runtimeAppRouterProcedureRecord: RuntimeAppRouterProcedureRecord = {
 	exploratory: runtimeApplicationExploratoryProcedureRouter,
 	taskPeerRelease: runtimeApplicationTaskPeerReleaseProcedureRouter,
 	peerTaskClaim: runtimeApplicationPeerTaskClaimProcedureRouter,
+	subscriptionQuota: runtimeApplicationSubscriptionQuotaProcedureRouter,
+	subscriptionQuotaPeer: runtimeApplicationSubscriptionQuotaPeerProcedureRouter,
 };
 
 export const runtimeAppRouter: ReturnType<typeof t.router<RuntimeAppRouterProcedureRecord>> = t.router(

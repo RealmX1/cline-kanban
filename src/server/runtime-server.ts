@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
@@ -49,6 +49,7 @@ import { resolveHookReviewLifecyclePromptSubmissionOrdering } from "../core/reco
 import { ensureRuntimeBoundKanbanCliExecutable } from "../core/runtime-bound-kanban-cli-executable";
 import {
 	buildKanbanRuntimeUrl,
+	getKanbanAdditionalTrustedBrowserOrigins,
 	getKanbanRuntimeHost,
 	getKanbanRuntimeOrigin,
 	getKanbanRuntimePort,
@@ -64,6 +65,7 @@ import {
 	isPeerInstanceClaimImportedMainSessionAwaitingFirstLocalLaunch,
 	resolveSessionFacets,
 } from "../core/session-activity";
+import { KANBAN_QUOTA_OBSERVER_CAPABILITY_TOKEN_HEADER_NAME } from "../core/subscription-quota-contract";
 import { TaskIncarnationIdentityConflictError } from "../core/task-incarnation-identity-conflict-error";
 import {
 	projectConversationSessionMetadataForMainSessionBinding,
@@ -106,19 +108,28 @@ import {
 	readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture,
 	runInterWorkUnitRelationLedgerClientOperationOfActiveKanbanRuntimeLiveCapture,
 } from "../inter-work-unit-relation-ledger/kanban-runtime-inter-work-unit-relation-ledger-live-capture-activation";
-import { verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue } from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
+import {
+	isKanbanWebUiPageLoadRequestOriginNonceBrowserSessionBound,
+	verifyKanbanWebUiPageLoadRequestOriginNonceRequestHeaderValue,
+} from "../inter-work-unit-relation-ledger/kanban-web-ui-page-load-request-origin-nonce-registry";
 import { recordTaskCardCreationOnOtherKanbanInstanceConfirmedWithoutBlocking } from "../inter-work-unit-relation-ledger/task-card-creation-on-other-kanban-instance-confirmed-event-recording";
 import { readTaskAssistanceModelProviderRoutingSettings } from "../model-provider-access/kanban-model-provider-settings";
 import { readKanbanInstanceIdentitiesForRelationPresentation } from "../peer-kanban-instance-access/kanban-instance-identities-for-relation-presentation";
+import {
+	buildOutboundEndpointFromPairedPeerRecord,
+	listPairedPeerKanbanInstanceRecordsWithAccessToken,
+} from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
 import {
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
 	registerPeerKanbanInstanceLiveConnectionGrantEnforcement,
 } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-listener-status";
+import { createPeerKanbanInstanceIngressTrpcClient } from "../peer-kanban-instance-access/peer-kanban-instance-ingress-outbound-client";
 import { getPeerKanbanInstanceLastReadWorkspaceBoardStore } from "../peer-kanban-instance-access/peer-kanban-instance-last-read-workspace-board-store";
 import { createPeerTaskClaimService } from "../peer-kanban-instance-access/peer-task-claim/peer-task-claim-service";
 import { createPeerTaskReleaseService } from "../peer-kanban-instance-access/peer-task-release/peer-task-release-service";
+import { readPersistentKanbanInstanceIdentityIfAlreadyCreated } from "../peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import {
 	checkRateLimit,
 	clearRateLimit,
@@ -162,6 +173,7 @@ import {
 	resolveRegisteredWorkspaceScopeByIdWithoutGitProbe,
 } from "../state/workspace-state";
 import { ensureWorkspaceTaskExecutionFenceRegistryInitializedFromBoard } from "../state/workspace-task-execution-fence-registries";
+import { SubscriptionQuotaForecastService } from "../subscription-quota/subscription-quota-forecast-service";
 import { completeTaskClosureAutomaticSideEffect } from "../task-closure/task-closure-automatic-recovery-policy";
 import {
 	readTaskClosureOperation,
@@ -345,6 +357,69 @@ function readWorkspaceIdFromRequest(request: IncomingMessage, requestUrl: URL): 
 
 export async function createRuntimeServer(deps: CreateRuntimeServerDependencies): Promise<RuntimeServer> {
 	const webUiDir = getWebUiDir();
+	// R1：本机无口令模式下的每启动独立 HttpOnly SameSite=Strict 浏览器会话 Cookie，随 index.html 与
+	// /api/runtime/ws 下发；远程口令模式下则强制要求经口令验证签发的 kanban_session Cookie。
+	const localBrowserUiSessionToken = randomBytes(32).toString("hex");
+	const localBrowserUiSessionCookieName = "kanban_local_ui_session";
+	const buildLocalBrowserUiSessionSetCookieHeader = (isTls: boolean): string =>
+		[
+			`${localBrowserUiSessionCookieName}=${localBrowserUiSessionToken}`,
+			"HttpOnly",
+			"SameSite=Strict",
+			"Path=/",
+			...(isTls ? ["Secure"] : []),
+		].join("; ");
+	const hasValidLocalBrowserUiSessionCookie = (cookieHeader: string | undefined): boolean => {
+		if (!cookieHeader) {
+			return false;
+		}
+		for (const part of cookieHeader.split(";")) {
+			const trimmed = part.trim();
+			const eqIdx = trimmed.indexOf("=");
+			if (eqIdx <= 0) {
+				continue;
+			}
+			const name = trimmed.slice(0, eqIdx).trim();
+			if (name !== localBrowserUiSessionCookieName) {
+				continue;
+			}
+			const value = trimmed.slice(eqIdx + 1).trim();
+			const expectedBuf = Buffer.from(localBrowserUiSessionToken, "utf8");
+			const actualBuf = Buffer.from(value, "utf8");
+			if (expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf)) {
+				return true;
+			}
+		}
+		return false;
+	};
+	const isTrustedBrowserOriginForQuotaControlPlane = (req: IncomingMessage): boolean => {
+		const rawOrigin =
+			typeof req.headers.origin === "string" && req.headers.origin.trim().length > 0
+				? req.headers.origin.trim()
+				: typeof req.headers.referer === "string" && req.headers.referer.trim().length > 0
+					? req.headers.referer.trim()
+					: null;
+		if (!rawOrigin || rawOrigin.toLowerCase() === "null") {
+			return false;
+		}
+		try {
+			const parsed = new URL(rawOrigin);
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+				return false;
+			}
+			const host = parsed.hostname.toLowerCase();
+			if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+				return true;
+			}
+			const runtimeOrigin = new URL(getKanbanRuntimeOrigin());
+			if (parsed.origin === runtimeOrigin.origin) {
+				return true;
+			}
+			return getKanbanAdditionalTrustedBrowserOrigins().some((entry) => entry.browserOrigin === parsed.origin);
+		} catch {
+			return false;
+		}
+	};
 	let verificationExecutionRecoveryLifecycle: ReturnType<typeof startVerificationExecutionRecoveryLifecycle> | null =
 		null;
 	// ACP 的接受证据由所属服务持有；启动补证也必须读实际 transport。
@@ -789,12 +864,50 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			);
 		},
 	});
+	// 订阅配额速率预测控制面（f5026）：确定性零 LLM 引擎，独立存储于 ~/.cline/kanban-quota-control-plane/（0700），
+	// 严禁向 Working Agent 暴露；通过 peer_runtime_direct 与已配对实例去重协调。
+	const persistentLocalInstanceIdentity = await readPersistentKanbanInstanceIdentityIfAlreadyCreated().catch(
+		() => null,
+	);
+	const subscriptionQuotaForecastService = new SubscriptionQuotaForecastService({
+		localInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
+		localInstanceDisplayName: persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
+		onGatedForecastRevisionUpdated: (revision) => {
+			deps.runtimeStateHub.broadcastSubscriptionQuotaForecastUpdated?.(revision);
+		},
+		fetchPeerReplications: async () => {
+			const pairedRecords = await listPairedPeerKanbanInstanceRecordsWithAccessToken().catch(() => []);
+			const settled = await Promise.all(
+				pairedRecords.map(async (record) => {
+					try {
+						const outboundEndpoint = buildOutboundEndpointFromPairedPeerRecord(record);
+						return await createPeerKanbanInstanceIngressTrpcClient(outboundEndpoint, {
+							requestTimeoutMs: 5_000,
+						}).subscriptionQuotaPeer.readLocalObservations.query();
+					} catch {
+						return null;
+					}
+				}),
+			);
+			return settled.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+		},
+		warn: deps.warn,
+	});
+
 	// Claude Code / Codex 的模型 token 用量：每 5 分钟增量读 transcript / rollout，写累计快照进 journal。
+	// Codex rollout 里的 rate_limits 通过内存回调直通独立的订阅配额控制面，不再写入通用诊断日志。
 	const taskAgentConversationModelTokenUsageJournalMonitor = createTaskAgentConversationModelTokenUsageJournalMonitor({
 		listSessionSummariesWithWorkspace: () =>
 			listTerminalTaskResourceUsageAttributionSessionSources().flatMap(({ workspaceId, listSummaries }) =>
 				listSummaries().map((summary) => ({ workspaceId, summary })),
 			),
+		onCodexRateLimitsObserved: (observation) => {
+			subscriptionQuotaForecastService.ingestPassiveCodexRolloutRateLimits({
+				rateLimitsPayload: observation.rateLimitsPayload,
+				observedAtEpochMs: observation.observedAtEpochMs,
+				rolloutPath: observation.rolloutPath,
+			});
+		},
 	});
 	// task worktree 的实体磁盘体积：每个活跃 worktree 最多 24 小时量一次。
 	const taskWorktreeDiskUsageMeasurementMonitor = createTaskWorktreeDiskUsageMeasurementMonitor({
@@ -2098,6 +2211,38 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		const workspaceApi = createWorkspaceControlApi();
 		const browserViewingPeerKanbanInstanceProjectHeader =
 			req.headers[BROWSER_VIEWING_PEER_KANBAN_INSTANCE_PROJECT_REQUEST_HEADER_NAME];
+		const quotaObserverTokenHeaderRaw = req.headers[KANBAN_QUOTA_OBSERVER_CAPABILITY_TOKEN_HEADER_NAME];
+		const quotaObserverTokenFromHeader =
+			typeof quotaObserverTokenHeaderRaw === "string"
+				? quotaObserverTokenHeaderRaw
+				: Array.isArray(quotaObserverTokenHeaderRaw)
+					? quotaObserverTokenHeaderRaw[0]
+					: undefined;
+		const quotaObserverTokenFromBearer = extractBearerToken(req.headers.authorization);
+		const quotaObserverCapabilityTokenAuthorized =
+			!peerKanbanInstanceAccessorPrincipal &&
+			(subscriptionQuotaForecastService.validateObserverCapabilityToken(quotaObserverTokenFromHeader) ||
+				subscriptionQuotaForecastService.validateObserverCapabilityToken(quotaObserverTokenFromBearer));
+		const requestPasscodeSessionCookieToken = extractSessionTokenFromCookie(req.headers.cookie);
+		const authenticatedViaBrowserPasscodeSession =
+			requestPasscodeSessionCookieToken !== null && validateSession(requestPasscodeSessionCookieToken);
+		// R1：无论本机还是远程，凡仅携内部 CLI bearer token（且非浏览器会话 Cookie）均判定为 CLI 身份。
+		const authenticatedViaInternalCliTokenOnly =
+			!authenticatedViaBrowserPasscodeSession &&
+			quotaObserverTokenFromBearer !== null &&
+			validateInternalToken(quotaObserverTokenFromBearer);
+		const hasVerifiedBrowserUiSessionCookie =
+			isRemoteMode && isPasscodeEnabled()
+				? authenticatedViaBrowserPasscodeSession
+				: hasValidLocalBrowserUiSessionCookie(req.headers.cookie);
+		const requestHasBrowserOriginHeaders = hasBrowserRequestOriginHeaders(req.headers);
+		const hasTrustedBrowserOriginForQuota =
+			requestHasBrowserOriginHeaders && isTrustedBrowserOriginForQuotaControlPlane(req);
+		const webUiPageLoadRequestOriginNonceBrowserSessionBound =
+			!peerKanbanInstanceAccessorPrincipal &&
+			isKanbanWebUiPageLoadRequestOriginNonceBrowserSessionBound(
+				req.headers[KANBAN_WEB_UI_PAGE_LOAD_REQUEST_ORIGIN_NONCE_REQUEST_HEADER_NAME],
+			);
 		return {
 			requestedWorkspaceId: scope.requestedWorkspaceId,
 			browserViewingPeerKanbanInstanceProjectId:
@@ -2112,7 +2257,12 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskLookupConversationApi,
 			workspaceScope: scope.workspaceScope,
 			peerKanbanInstanceAccessorPrincipal,
-			hasBrowserRequestOriginHeaders: hasBrowserRequestOriginHeaders(req.headers),
+			quotaObserverCapabilityTokenAuthorized,
+			webUiPageLoadRequestOriginNonceBrowserSessionBound,
+			hasVerifiedBrowserUiSessionCookie,
+			hasTrustedBrowserOriginForQuotaControlPlane: hasTrustedBrowserOriginForQuota,
+			authenticatedViaInternalCliTokenOnly,
+			hasBrowserRequestOriginHeaders: requestHasBrowserOriginHeaders,
 			// 来访实例的页面 nonce 与 CLI 声明头指向它自己的本地状态，在本机解析会误归到撞号的卡：一律不采信。
 			kanbanRequestOriginActorEvidence: peerKanbanInstanceAccessorPrincipal
 				? {
@@ -2244,6 +2394,22 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			taskVisualizationArtifactApi,
 			peerTaskReleaseApi,
 			peerTaskClaimApi,
+			subscriptionQuotaApi: {
+				getGatedForecast: () => subscriptionQuotaForecastService.getGatedForecastSnapshot(),
+				getDiagnosticsSnapshot: () => subscriptionQuotaForecastService.getDiagnosticsRawSnapshot(),
+				refreshNow: (options) => subscriptionQuotaForecastService.refreshNow(options),
+				getSettings: () => subscriptionQuotaForecastService.getSettings(),
+				saveSettings: (settings) => subscriptionQuotaForecastService.saveSettings(settings),
+				listNotificationChannels: () => subscriptionQuotaForecastService.listNotificationChannels(),
+				saveNotificationChannel: (input) => subscriptionQuotaForecastService.saveNotificationChannel(input),
+				deleteNotificationChannel: (channelId) =>
+					subscriptionQuotaForecastService.deleteNotificationChannel(channelId),
+				testNotificationChannel: (channelId) => subscriptionQuotaForecastService.testNotificationChannel(channelId),
+				ingestClaudeStatusLineRateLimits: (input) =>
+					subscriptionQuotaForecastService.ingestClaudeStatusLineRateLimits(input),
+				buildLocalPeerReplicationResponse: () =>
+					subscriptionQuotaForecastService.buildLocalPeerReplicationResponse(),
+			},
 		};
 	};
 
@@ -2491,11 +2657,25 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			}
 			if (passcodeActive) {
 				// Check session cookie (browser flow) first, then internal bearer token (CLI flow).
+				// F01：配额观测能力令牌绝不提升为全局认证，仅精确放行只读门控过程 `/api/trpc/subscriptionQuota.getGatedForecast`！
 				const sessionToken = extractSessionTokenFromCookie(req.headers.cookie);
 				const sessionAuth = sessionToken !== null && validateSession(sessionToken);
 				const bearerToken = extractBearerToken(req.headers.authorization);
 				const internalAuth = bearerToken !== null && validateInternalToken(bearerToken);
-				const authenticated = sessionAuth || internalAuth;
+				const quotaObserverHeaderRaw = req.headers[KANBAN_QUOTA_OBSERVER_CAPABILITY_TOKEN_HEADER_NAME];
+				const quotaObserverHeader =
+					typeof quotaObserverHeaderRaw === "string"
+						? quotaObserverHeaderRaw
+						: Array.isArray(quotaObserverHeaderRaw)
+							? quotaObserverHeaderRaw[0]
+							: undefined;
+				const quotaObserverAuth =
+					subscriptionQuotaForecastService.validateObserverCapabilityToken(quotaObserverHeader) ||
+					subscriptionQuotaForecastService.validateObserverCapabilityToken(bearerToken);
+				const isScopedReadOnlyQuotaGatedRequest =
+					req.method === "GET" && pathname === "/api/trpc/subscriptionQuota.getGatedForecast";
+				const authenticated =
+					sessionAuth || internalAuth || (quotaObserverAuth && isScopedReadOnlyQuotaGatedRequest);
 				if (!authenticated) {
 					// Static assets (JS, CSS, images, fonts, icons, manifest) are served
 					// freely even when unauthenticated. They contain no user data and are
@@ -2503,11 +2683,17 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 					// Only API routes are hard-blocked; index.html is served normally so
 					// PasscodeGateProvider in React can intercept before any API calls.
 					if (pathname.startsWith("/api/")) {
-						res.writeHead(401, {
+						res.writeHead(quotaObserverAuth ? 403 : 401, {
 							"Content-Type": "application/json; charset=utf-8",
 							"Cache-Control": "no-store",
 						});
-						res.end(JSON.stringify({ error: "Authentication required." }));
+						res.end(
+							JSON.stringify({
+								error: quotaObserverAuth
+									? "Quota observer capability token is restricted strictly to subscriptionQuota.getGatedForecast."
+									: "Authentication required.",
+							}),
+						);
 						return;
 					}
 					// Fall through — let the normal asset/index.html serving below handle it.
@@ -2580,6 +2766,10 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			res.setHeader("Cache-Control", getRuntimeAssetCacheControl(pathname, asset.contentType));
 			res.setHeader("ETag", etag);
 			res.appendHeader("Vary", "Accept-Encoding");
+			// R1：向加载 Web UI HTML 壳的真实浏览器下发每启动随机 HttpOnly SameSite=Strict 会话 Cookie。
+			if (asset.contentType.startsWith("text/html")) {
+				res.appendHeader("Set-Cookie", buildLocalBrowserUiSessionSetCookieHeader(tlsConfig !== null));
+			}
 			if (
 				req.headers["if-none-match"]
 					?.split(/,\s*/)
@@ -2664,6 +2854,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			requestedWorkspaceId,
 			initialWorkspaceMetadataProbeScope: parseWorkspaceMetadataProbeScopeFromRuntimeStateStreamUrl(requestUrl),
 			forceRecheckPeerAvailability,
+			setCookieHeader: buildLocalBrowserUiSessionSetCookieHeader(tlsConfig !== null),
 		});
 	});
 	// [tui-freeze] 诊断:终端回显链路与所有任务的输入处理共享这个 Node 事件循环,
@@ -2774,6 +2965,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		// 先于会话拆除停止：把此刻仍存活进程的生命周期冲刷成 episode，而不是记成「进程退出」。
 		taskAttributedProcessTreeResourceSampler.stop();
 		stopSystemLoadAndRuntimeStatusSampler?.();
+		await subscriptionQuotaForecastService.stop();
 		taskAgentConversationModelTokenUsageJournalMonitor.stop();
 		taskWorktreeDiskUsageMeasurementMonitor.stop();
 		stopKanbanRuntimeProcessSelfResourceSampleMonitor();
@@ -2888,6 +3080,7 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 		onSnapshot: deps.runtimeStateHub.broadcastSystemLoadAndRuntimeStatusUpdated,
 	});
 	taskAgentConversationModelTokenUsageJournalMonitor.start();
+	subscriptionQuotaForecastService.start();
 	taskWorktreeDiskUsageMeasurementMonitor.start();
 	promptDraftUsageService.startInitialHistoricalBackfill();
 	dailyWorkProgressStatisticsService.start();

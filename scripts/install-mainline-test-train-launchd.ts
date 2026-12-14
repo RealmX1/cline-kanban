@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { readIdleDispatchPolicyFromRepo } from "../src/mainline-test-train/base-branch-sync-validation-planner";
 import {
 	isLaunchdMainlineTrainAgentLoaded,
 	MAINLINE_TRAIN_LAUNCHD_LABEL,
@@ -45,7 +46,7 @@ function xmlEscape(raw: string): string {
  * - WorkingDirectory 固定到主仓库根；
  * - PATH 强制将已验证 Node 22 bin 排在 ~/.local/bin 与 /opt/homebrew/bin 之前（既防回落系统 Node 24 又保留 ~/.local/bin 中的 tmux/CLI 与 Homebrew 工具）；
  * - WatchPaths 覆盖 logs/refs/heads/<baseRef>、refs/heads 与 packed-refs；
- * - StartInterval=600 作为周期对账兜底。
+ * - StartInterval 默认 300s（每 5 分钟轻量巡检捕获系统空闲窗，入口快速短路零负担）。
  */
 export function renderMainlineTrainLaunchdPlistXml(config: MainlineTrainLaunchdPlistConfig): string {
 	const nodeBinDir = dirname(resolve(config.nodeExecutablePath));
@@ -137,11 +138,14 @@ interface LaunchdCliArgs {
 	baseRef: string;
 	label: string;
 	startIntervalSeconds: number;
+	explicitStartInterval: boolean;
 	nodeExecutablePath: string | null;
 }
 
+const DEFAULT_LAUNCHD_START_INTERVAL_SECONDS = 300;
+
 const USAGE_TEXT =
-	"用法：node --import tsx scripts/install-mainline-test-train-launchd.ts <render|install|uninstall|status> [--base-ref main] [--label <id>] [--start-interval 600] [--node-executable <path>]\n";
+	"用法：node --import tsx scripts/install-mainline-test-train-launchd.ts <render|install|uninstall|status> [--base-ref main] [--label <id>] [--start-interval 300] [--node-executable <path>]\n";
 
 function requireNextValue(argv: readonly string[], index: number, flagName: string): string {
 	const next = argv[index + 1]?.trim();
@@ -179,7 +183,8 @@ export function parseLaunchdCliArgs(argv: readonly string[]): LaunchdCliArgs {
 		action,
 		baseRef: "main",
 		label: MAINLINE_TRAIN_LAUNCHD_LABEL,
-		startIntervalSeconds: 600,
+		startIntervalSeconds: DEFAULT_LAUNCHD_START_INTERVAL_SECONDS,
+		explicitStartInterval: false,
 		nodeExecutablePath: null,
 	};
 
@@ -204,9 +209,11 @@ export function parseLaunchdCliArgs(argv: readonly string[]): LaunchdCliArgs {
 			parsed.label = val;
 		} else if (token === "--start-interval") {
 			parsed.startIntervalSeconds = parseStartInterval(requireNextValue(argv, index, "--start-interval"));
+			parsed.explicitStartInterval = true;
 			index += 1;
 		} else if (token.startsWith("--start-interval=")) {
 			parsed.startIntervalSeconds = parseStartInterval(token.slice("--start-interval=".length));
+			parsed.explicitStartInterval = true;
 		} else if (token === "--node-executable") {
 			parsed.nodeExecutablePath = requireNextValue(argv, index, "--node-executable");
 			index += 1;
@@ -287,6 +294,10 @@ async function main(): Promise<void> {
 		process.exit(2);
 	}
 
+	const effectiveStartIntervalSeconds = args.explicitStartInterval
+		? args.startIntervalSeconds
+		: readIdleDispatchPolicyFromRepo(mainRepositoryRoot).launchdStartIntervalSeconds;
+
 	const xml = renderMainlineTrainLaunchdPlistXml({
 		label: args.label,
 		nodeExecutablePath,
@@ -296,7 +307,7 @@ async function main(): Promise<void> {
 		userHome,
 		stdoutLogPath: join(logsDir, "launchd-stdout.log"),
 		stderrLogPath: join(logsDir, "launchd-stderr.log"),
-		startIntervalSeconds: args.startIntervalSeconds,
+		startIntervalSeconds: effectiveStartIntervalSeconds,
 		throttleIntervalSeconds: 15,
 		nice: 10,
 	});
