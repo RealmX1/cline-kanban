@@ -90,6 +90,7 @@ export interface CreateAgentSessionInactivityReclamationSchedulerOptions {
 	getTaskSessionSummary: (workspaceId: string, taskId: string) => RuntimeTaskSessionSummary | null;
 	reclaimAgentSession: AgentSessionReclamationExecutor;
 	hasBackgroundAgentExecutionRequiringRetention?: typeof hasSessionOwnedBackgroundAgentExecutionRequiringRetention;
+	isIdleContextCompactionInFlight?: (workspaceId: string, taskId: string) => boolean;
 	inspectNativeTurnExecutionBeforeReviewReclamation?: (
 		workspaceId: string,
 		taskId: string,
@@ -200,6 +201,12 @@ export function createAgentSessionInactivityReclamationScheduler(
 		result: AgentSessionReclamationSweepResult,
 		nowMs: number,
 	): Promise<void> => {
+		if (options.isIdleContextCompactionInFlight?.(workspaceId, record.taskId)) {
+			logAgentSessionRetentionInfo(
+				`idle-compaction-reclamation-deferred workspaceId=${workspaceId} taskId=${record.taskId}`,
+			);
+			return;
+		}
 		const requiresRetention = await (
 			options.hasBackgroundAgentExecutionRequiringRetention ??
 			hasSessionOwnedBackgroundAgentExecutionRequiringRetention
@@ -312,7 +319,8 @@ export function createAgentSessionInactivityReclamationScheduler(
 				!isAgentSessionRetentionDeadlineBearing(latestSummary);
 			const deferredSynchronously =
 				!stale &&
-				options.isSessionStillEligibleForScheduledReclamationSynchronously?.(workspaceId, record) === false;
+				(options.isIdleContextCompactionInFlight?.(workspaceId, record.taskId) === true ||
+					options.isSessionStillEligibleForScheduledReclamationSynchronously?.(workspaceId, record) === false);
 			if (!stale && !deferredSynchronously) return false;
 			await revertOrSupersedeRecordForAbortedAttempt(reason, undoPendingUserDecisionMarking);
 			return true;
