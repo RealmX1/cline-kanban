@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	describePeerKanbanInstanceIngressListenerExposureWarnings,
 	type PeerKanbanInstanceAccessorPrincipal,
@@ -20,6 +20,10 @@ import {
 	prefixTextWithPeerKanbanInstanceOriginLine,
 } from "../../../src/peer-kanban-instance-access/peer-kanban-instance-originated-task-message-delivery";
 import { isPeerKanbanInstanceIngressRequestProtocolVersionAcceptable } from "../../../src/server/peer-kanban-instance-ingress-server";
+import {
+	readReferenceRelationModelingEditorDraft,
+	saveReferenceRelationModelingEditorDraft,
+} from "../../../src/state/reference-relation-modeling-editor-drafts";
 import { type RuntimeTrpcContext, runtimeAppRouter } from "../../../src/trpc/app-router";
 
 function contextFor(permissionLevel: PeerKanbanInstanceAccessPermissionLevel): RuntimeTrpcContext {
@@ -265,5 +269,58 @@ describe("入口绑定地址的提示", () => {
 			expect(describePeerKanbanInstanceIngressListenerExposureWarnings({ host, port: 3611 }), host).toHaveLength(1);
 		}
 		expect(describePeerKanbanInstanceIngressListenerExposureWarnings(null)).toEqual([]);
+	});
+});
+
+describe("本机草稿读写 procedure 拒绝带实例前缀的远端限定项目 ID", () => {
+	it("workUnit.readRelationModelingEditorDraft 与 saveRelationModelingEditorDraft 拒绝 <peer>~<ws> 且不触碰落盘 API", async () => {
+		const readDraftSpy = vi.fn();
+		const saveDraftSpy = vi.fn();
+		const caller = runtimeAppRouter.createCaller({
+			requestedWorkspaceId: null,
+			workspaceScope: null,
+			peerKanbanInstanceAccessorPrincipal: null,
+			kanbanRequestOriginActorEvidence: {
+				decodedCliActorClaimsRequestHeader: { cliActorClaimsRequestHeaderStatus: "absent" },
+				webUiPageLoadRequestOriginNonceVerificationStatus: "absent",
+			},
+			workUnitRelationReadApi: {
+				readRelationModelingEditorDraft: readDraftSpy,
+				saveRelationModelingEditorDraft: saveDraftSpy,
+			},
+		} as unknown as RuntimeTrpcContext);
+
+		await expect(
+			caller.workUnit.readRelationModelingEditorDraft({
+				workspaceId: "kimqcvgglqm5~lease-your-mac",
+				draftScopeId: "new-task",
+			}),
+		).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+		await expect(
+			caller.workUnit.saveRelationModelingEditorDraft({
+				workspaceId: "kimqcvgglqm5~lease-your-mac",
+				draftScopeId: "new-task",
+				draft: null,
+			}),
+		).rejects.toMatchObject({ code: "BAD_REQUEST" });
+
+		expect(readDraftSpy).not.toHaveBeenCalled();
+		expect(saveDraftSpy).not.toHaveBeenCalled();
+
+		// 底层落盘 helper 本身同样拒绝带实例前缀的远端项目 ID，避免绕过 tRPC 时拼入本机目录。
+		await expect(
+			readReferenceRelationModelingEditorDraft({
+				workspaceId: "kimqcvgglqm5~lease-your-mac",
+				draftScopeId: "new-task",
+			}),
+		).rejects.toThrow(/跨实例项目标识/u);
+		await expect(
+			saveReferenceRelationModelingEditorDraft({
+				workspaceId: "kimqcvgglqm5~lease-your-mac",
+				draftScopeId: "new-task",
+				draft: null,
+			}),
+		).rejects.toThrow(/跨实例项目标识/u);
 	});
 });

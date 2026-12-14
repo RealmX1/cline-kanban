@@ -5,6 +5,7 @@
 
 import { isRuntimeAgentSessionRenderedAsConversationPanel } from "@runtime-agent-catalog";
 import { createHomeAgentSessionId, isHomeAgentSessionIdForWorkspace } from "@runtime-home-agent-session";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "@runtime-peer-kanban-instance-qualified-workspace-id";
 import type { Dispatch, SetStateAction } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -113,6 +114,11 @@ export function useHomeAgentSession({
 	upsertSessionSummary,
 	isHomeSidebarAgentSectionCurrentlyVisible,
 }: UseHomeAgentSessionInput): UseHomeAgentSessionResult {
+	// 纵深防御：侧边栏 Kanban Agent 仅服务本机项目（对端入口拒绝非任务会话），绝不携带远端限定 ID 发起启动。
+	const effectiveCurrentProjectId =
+		currentProjectId !== null && !looksLikePeerKanbanInstanceQualifiedWorkspaceId(currentProjectId)
+			? currentProjectId
+			: null;
 	const latestBaseRefRef = useRef("HEAD");
 	const homeDescriptorByWorkspaceRef = useRef(new Map<string, HomeAgentWorkspaceDescriptor>());
 	const desiredTaskIdByWorkspaceRef = useRef(new Map<string, string>());
@@ -163,7 +169,7 @@ export function useHomeAgentSession({
 	}, [workspaceGit?.currentBranch, workspaceGit?.defaultBranch]);
 
 	const descriptor = useMemo<HomeAgentDescriptor | null>(() => {
-		if (!currentProjectId || !runtimeProjectConfig) {
+		if (!effectiveCurrentProjectId || !runtimeProjectConfig) {
 			return null;
 		}
 
@@ -182,7 +188,7 @@ export function useHomeAgentSession({
 			descriptorKey = buildTerminalDescriptor(runtimeProjectConfig);
 		}
 
-		const existingDescriptor = homeDescriptorByWorkspaceRef.current.get(currentProjectId);
+		const existingDescriptor = homeDescriptorByWorkspaceRef.current.get(effectiveCurrentProjectId);
 		if (
 			existingDescriptor &&
 			existingDescriptor.descriptorKey === descriptorKey &&
@@ -195,8 +201,8 @@ export function useHomeAgentSession({
 			};
 		}
 
-		const taskId = createHomeAgentSessionId(currentProjectId, runtimeProjectConfig.selectedAgentId);
-		homeDescriptorByWorkspaceRef.current.set(currentProjectId, {
+		const taskId = createHomeAgentSessionId(effectiveCurrentProjectId, runtimeProjectConfig.selectedAgentId);
+		homeDescriptorByWorkspaceRef.current.set(effectiveCurrentProjectId, {
 			descriptorKey,
 			panelMode,
 			taskId,
@@ -206,34 +212,34 @@ export function useHomeAgentSession({
 			descriptorKey,
 			taskId,
 		};
-	}, [currentProjectId, runtimeProjectConfig?.effectiveCommand, runtimeProjectConfig?.selectedAgentId]);
+	}, [effectiveCurrentProjectId, runtimeProjectConfig?.effectiveCommand, runtimeProjectConfig?.selectedAgentId]);
 
 	const descriptorTaskId = descriptor?.taskId ?? null;
 	const hasLoadedRuntimeProjectConfig = runtimeProjectConfig !== null;
 
 	useEffect(() => {
-		if (!currentProjectId || !hasLoadedRuntimeProjectConfig) {
+		if (!effectiveCurrentProjectId || !hasLoadedRuntimeProjectConfig) {
 			return;
 		}
 
-		const previousTaskId = desiredTaskIdByWorkspaceRef.current.get(currentProjectId) ?? null;
+		const previousTaskId = desiredTaskIdByWorkspaceRef.current.get(effectiveCurrentProjectId) ?? null;
 
 		if (!descriptorTaskId) {
 			if (!previousTaskId) {
 				return;
 			}
 
-			homeDescriptorByWorkspaceRef.current.delete(currentProjectId);
-			desiredTaskIdByWorkspaceRef.current.delete(currentProjectId);
+			homeDescriptorByWorkspaceRef.current.delete(effectiveCurrentProjectId);
+			desiredTaskIdByWorkspaceRef.current.delete(effectiveCurrentProjectId);
 			startedSessionKeysRef.current.delete(
 				buildHomeAgentSessionKey({
-					workspaceId: currentProjectId,
+					workspaceId: effectiveCurrentProjectId,
 					taskId: previousTaskId,
 				}),
 			);
-			pruneWorkspaceHomeAgentSessions(setSessionSummaries, currentProjectId, null);
+			pruneWorkspaceHomeAgentSessions(setSessionSummaries, effectiveCurrentProjectId, null);
 			void stopHomeAgentSession({
-				workspaceId: currentProjectId,
+				workspaceId: effectiveCurrentProjectId,
 				taskId: previousTaskId,
 			});
 			return;
@@ -243,8 +249,8 @@ export function useHomeAgentSession({
 			return;
 		}
 
-		desiredTaskIdByWorkspaceRef.current.set(currentProjectId, descriptorTaskId);
-		pruneWorkspaceHomeAgentSessions(setSessionSummaries, currentProjectId, descriptorTaskId);
+		desiredTaskIdByWorkspaceRef.current.set(effectiveCurrentProjectId, descriptorTaskId);
+		pruneWorkspaceHomeAgentSessions(setSessionSummaries, effectiveCurrentProjectId, descriptorTaskId);
 
 		if (!previousTaskId) {
 			return;
@@ -252,18 +258,18 @@ export function useHomeAgentSession({
 
 		startedSessionKeysRef.current.delete(
 			buildHomeAgentSessionKey({
-				workspaceId: currentProjectId,
+				workspaceId: effectiveCurrentProjectId,
 				taskId: previousTaskId,
 			}),
 		);
 		void stopHomeAgentSession({
-			workspaceId: currentProjectId,
+			workspaceId: effectiveCurrentProjectId,
 			taskId: previousTaskId,
 		});
-	}, [currentProjectId, descriptorTaskId, hasLoadedRuntimeProjectConfig, setSessionSummaries]);
+	}, [effectiveCurrentProjectId, descriptorTaskId, hasLoadedRuntimeProjectConfig, setSessionSummaries]);
 
 	useEffect(() => {
-		if (!currentProjectId || !descriptor || descriptor.panelMode !== "terminal") {
+		if (!effectiveCurrentProjectId || !descriptor || descriptor.panelMode !== "terminal") {
 			return;
 		}
 
@@ -277,7 +283,7 @@ export function useHomeAgentSession({
 		}
 
 		const session = {
-			workspaceId: currentProjectId,
+			workspaceId: effectiveCurrentProjectId,
 			taskId: descriptor.taskId,
 		} satisfies HomeAgentSessionIdentity;
 		const sessionKey = buildHomeAgentSessionKey(session);
@@ -368,7 +374,7 @@ export function useHomeAgentSession({
 			}
 		})();
 	}, [
-		currentProjectId,
+		effectiveCurrentProjectId,
 		descriptor,
 		isHomeSidebarAgentSectionCurrentlyVisible,
 		sessionSummaries,

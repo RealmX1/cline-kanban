@@ -16,6 +16,7 @@ const queries = vi.hoisted(() => ({
 	readRelationModelingEditorDraft: vi.fn(),
 	persistRelationModelingEditorDraft: vi.fn(),
 	readRelationModelingPreview: vi.fn(),
+	requestReferenceRelationModelingSuggestions: vi.fn(),
 	applyReferenceRelationModelingChangesFromExplicitUserGesture: vi.fn(),
 }));
 vi.mock("@/runtime/work-unit-relation-modeling-query", () => queries);
@@ -562,5 +563,32 @@ describe("关系编辑草稿与失败恢复", () => {
 			await previousTaskSave;
 		});
 		expect(controller.draft.referenceRelationDrafts[0]?.draftId).toBe("next-task-draft");
+	});
+
+	it("F6：远端限定项目 ID 立即就绪且跳过草稿读写、预览与建议查询，避免触发 400 BAD_REQUEST", async () => {
+		queries.readRelationModelingEditorDraft.mockClear();
+		queries.persistRelationModelingEditorDraft.mockClear();
+		queries.readRelationModelingPreview.mockClear();
+		queries.requestReferenceRelationModelingSuggestions.mockClear();
+
+		await act(async () => root.render(<Harness workspaceId="kimqcvgglqm5~lease-your-mac" />));
+		await act(async () => vi.advanceTimersByTimeAsync(500));
+
+		expect(controller.ready).toBe(true);
+		expect(controller.draftPersistenceError).toBeNull();
+		expect(queries.readRelationModelingEditorDraft).not.toHaveBeenCalled();
+		expect(queries.persistRelationModelingEditorDraft).not.toHaveBeenCalled();
+		expect(queries.readRelationModelingPreview).not.toHaveBeenCalled();
+		await act(async () => {
+			await controller.requestSuggestions();
+		});
+		expect(queries.requestReferenceRelationModelingSuggestions).not.toHaveBeenCalled();
+
+		// R5：从远端项目切换回本机项目时，立即恢复本机草稿读取与关系预览。
+		await act(async () => root.render(<Harness workspaceId="project-a" />));
+		await act(async () => vi.advanceTimersByTimeAsync(200));
+		expect(controller.ready).toBe(true);
+		expect(queries.readRelationModelingEditorDraft).toHaveBeenCalledWith("project-a", expect.any(String));
+		expect(queries.readRelationModelingPreview).toHaveBeenCalled();
 	});
 });

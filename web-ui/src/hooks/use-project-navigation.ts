@@ -451,7 +451,7 @@ export function useProjectNavigation({
 	}, [currentProjectId, pendingAddedProjectId, projects]);
 
 	useEffect(() => {
-		if (!hasReceivedSnapshot || !requestedProjectId || !currentProjectId) {
+		if (!hasReceivedSnapshot || !requestedProjectId) {
 			return;
 		}
 		if (pendingAddedProjectId && requestedProjectId === pendingAddedProjectId) {
@@ -461,7 +461,17 @@ export function useProjectNavigation({
 		if (requestedStillExists) {
 			return;
 		}
-		setRequestedProjectId(currentProjectId);
+		// 请求的项目已不在项目列表中（如已删除或取消配对）：优先跟随服务端回退的 currentProjectId；
+		// 若本机无注册项目导致服务端返回 currentProjectId 为 null 但列表中仍有其他远端项目，
+		// 回落到首个存活项目（或清空 requestedProjectId），防止 isProjectSwitching 永久卡在加载界面。
+		const fallbackProjectId = currentProjectId ?? projects[0]?.id ?? null;
+		if (fallbackProjectId === null && typeof window !== "undefined") {
+			const nextUrl = new URL(window.location.href);
+			if (nextUrl.pathname !== "/") {
+				window.history.replaceState(window.history.state, "", `/${nextUrl.search}${nextUrl.hash}`);
+			}
+		}
+		setRequestedProjectId(fallbackProjectId);
 	}, [currentProjectId, hasReceivedSnapshot, pendingAddedProjectId, projects, requestedProjectId]);
 
 	const resetProjectNavigationState = useCallback(() => {

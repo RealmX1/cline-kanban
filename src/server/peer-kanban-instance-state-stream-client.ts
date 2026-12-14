@@ -45,7 +45,8 @@ import { qualifyProjectSummariesFromOwningKanbanInstance } from "../peer-kanban-
 // - 遇到旧版所属实例返回 404 时标记不支持并自动回退 HTTP 轮询（冷却一段时间或手动重检时复探）。
 // - 遇到 401 立即触发本机撤权观察并停止重连；遇到 426 标为协议版本不兼容。
 
-const STATE_STREAM_HANDSHAKE_TIMEOUT_MS = 10_000;
+// 跨洋 / DERP 转发链路冷 TLS 握手实测可达 8.75s，适当放宽 WS 握手超时避免频繁假超时。
+const STATE_STREAM_HANDSHAKE_TIMEOUT_MS = 15_000;
 const STATE_STREAM_CLIENT_PING_INTERVAL_MS = 15_000;
 const STATE_STREAM_CLIENT_MAX_MISSED_PONGS = 2;
 const UNSUPPORTED_404_REPROBE_INTERVAL_MS = 5 * 60_000;
@@ -93,11 +94,22 @@ export interface PeerKanbanInstanceStateStreamClientCallbacks {
 	) => void;
 }
 
+export type PeerWorkspaceSnapshotOverStreamResult =
+	| { status: "snapshot"; workspaceState: RuntimeWorkspaceStateResponse }
+	| { status: "unavailable"; reason: RuntimeProjectUnavailableReason; message: string }
+	| { status: "fallback" };
+
 export interface PeerKanbanInstanceStateStreamClientManager {
 	setActive: (active: boolean) => void;
 	syncPairedPeers: (records: readonly PairedPeerKanbanInstanceRecordWithAccessToken[]) => void;
 	setWatchedWorkspaceIds: (qualifiedWorkspaceIds: ReadonlySet<string>) => void;
 	getSyncedWorkspaceState: (qualifiedWorkspaceId: string) => RuntimeWorkspaceStateResponse | null;
+	// 优先通过已连上的暖状态流 WebSocket 按需拉取某远端项目首帧快照（零冷 TCP/TLS 握手）。
+	// 流未连接、等待超时或中途断连时返回 fallback，由调用方无缝回退 HTTP。
+	requestWorkspaceSnapshotOverStream: (
+		qualifiedWorkspaceId: string,
+		timeoutMs: number,
+	) => Promise<PeerWorkspaceSnapshotOverStreamResult>;
 	isWorkspaceAuthoritativelyHandledByPeerStateStream: (qualifiedWorkspaceId: string) => boolean;
 	isPeerStreamConnected: (peerId: string) => boolean;
 	isPeerStreamUnsupported: (peerId: string) => boolean;
@@ -127,8 +139,13 @@ interface PeerStreamConnectionState {
 	pingTimer: NodeJS.Timeout | null;
 	missedPongCount: number;
 	lastSentSubscribedWorkspaceIdsSignature: string | null;
+	lastSentSubscribedBareWorkspaceIds: Set<string>;
+	// 记录通过 subscribe_workspaces 新增订阅或显式 request_workspace_snapshot 发出后尚未收到回执的 bareId，
+	// 避免首帧建连先 syncSubscriptionsOnSocket 再 requestWorkspaceSnapshotOverStream 时重复发两次整板快照。
+	inFlightSnapshotRequestedBareIds: Set<string>;
 	workspaceStateByBareId: Map<string, CachedPeerWorkspaceState>;
 	unavailableWorkspaceSuppressionUntilByBareId: Map<string, number>;
+	pendingSnapshotWaitersByBareId: Map<string, Set<(result: PeerWorkspaceSnapshotOverStreamResult) => void>>;
 }
 
 function toPeerStateStreamWebSocketUrl(ingressBaseUrl: string): string {
@@ -171,17 +188,49 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 
 	const connectionsByPeerId = new Map<string, PeerStreamConnectionState>();
 	const watchedBareWorkspaceIdsByPeerId = new Map<string, Set<string>>();
+	const ephemeralSnapshotDemandCountByPeerId = new Map<string, Map<string, number>>();
 	let active = false;
 	let closed = false;
 
 	const getWatchedBareWorkspaceIds = (peerId: string): string[] => {
 		const watched = watchedBareWorkspaceIdsByPeerId.get(peerId);
-		return watched ? [...watched].sort() : [];
+		const ephemeral = ephemeralSnapshotDemandCountByPeerId.get(peerId);
+		if (!watched && !ephemeral) return [];
+		if (!ephemeral || ephemeral.size === 0) return watched ? [...watched].sort() : [];
+		const merged = new Set<string>(watched ?? []);
+		for (const bareId of ephemeral.keys()) merged.add(bareId);
+		return [...merged].sort();
 	};
 
 	const hasWatchedWorkspaceForPeer = (peerId: string): boolean => {
 		const watched = watchedBareWorkspaceIdsByPeerId.get(peerId);
-		return watched !== undefined && watched.size > 0;
+		if (watched !== undefined && watched.size > 0) return true;
+		const ephemeral = ephemeralSnapshotDemandCountByPeerId.get(peerId);
+		return ephemeral !== undefined && ephemeral.size > 0;
+	};
+
+	const resolvePendingSnapshotWaiters = (
+		state: PeerStreamConnectionState,
+		bareId: string,
+		result: PeerWorkspaceSnapshotOverStreamResult,
+	): void => {
+		const waiters = state.pendingSnapshotWaitersByBareId.get(bareId);
+		if (!waiters || waiters.size === 0) return;
+		state.pendingSnapshotWaitersByBareId.delete(bareId);
+		for (const resolve of [...waiters]) {
+			resolve(result);
+		}
+	};
+
+	const resolveAllPendingSnapshotWaitersAsFallback = (state: PeerStreamConnectionState): void => {
+		if (state.pendingSnapshotWaitersByBareId.size === 0) return;
+		const entries = [...state.pendingSnapshotWaitersByBareId.values()];
+		state.pendingSnapshotWaitersByBareId.clear();
+		for (const waiters of entries) {
+			for (const resolve of [...waiters]) {
+				resolve({ status: "fallback" });
+			}
+		}
 	};
 
 	const sendClientMessage = (
@@ -201,12 +250,24 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 		const workspaceIds = getWatchedBareWorkspaceIds(state.record.persistentKanbanInstanceId);
 		const signature = JSON.stringify(workspaceIds);
 		if (!force && state.lastSentSubscribedWorkspaceIdsSignature === signature) return;
+		const previousSubscribed = state.lastSentSubscribedBareWorkspaceIds;
+		const nextSubscribed = new Set(workspaceIds);
 		state.lastSentSubscribedWorkspaceIdsSignature = signature;
+		state.lastSentSubscribedBareWorkspaceIds = nextSubscribed;
 		for (const bareId of [...state.workspaceStateByBareId.keys()]) {
-			if (!workspaceIds.includes(bareId)) state.workspaceStateByBareId.delete(bareId);
+			if (!nextSubscribed.has(bareId)) state.workspaceStateByBareId.delete(bareId);
 		}
 		for (const bareId of [...state.unavailableWorkspaceSuppressionUntilByBareId.keys()]) {
-			if (!workspaceIds.includes(bareId)) state.unavailableWorkspaceSuppressionUntilByBareId.delete(bareId);
+			if (!nextSubscribed.has(bareId)) state.unavailableWorkspaceSuppressionUntilByBareId.delete(bareId);
+		}
+		for (const bareId of [...state.inFlightSnapshotRequestedBareIds]) {
+			if (!nextSubscribed.has(bareId)) state.inFlightSnapshotRequestedBareIds.delete(bareId);
+		}
+		for (const bareId of workspaceIds) {
+			// 对端收到 subscribe_workspaces 会为新订阅或尚未建立基线的项目立即推送 peer_workspace_snapshot。
+			if (force || !previousSubscribed.has(bareId) || !state.workspaceStateByBareId.has(bareId)) {
+				state.inFlightSnapshotRequestedBareIds.add(bareId);
+			}
 		}
 		sendClientMessage(state, { type: "subscribe_workspaces", workspaceIds });
 	};
@@ -232,10 +293,13 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 		state.socket = null;
 		state.connected = false;
 		state.lastSentSubscribedWorkspaceIdsSignature = null;
+		state.lastSentSubscribedBareWorkspaceIds.clear();
+		state.inFlightSnapshotRequestedBareIds.clear();
 		// 断连后清空流内缓存：重连收到 peer_stream_hello 之后、新 peer_workspace_snapshot 到达之前，
 		// 不能把断连前的陈旧看板冒充为最新已同步状态。
 		state.workspaceStateByBareId.clear();
 		state.unavailableWorkspaceSuppressionUntilByBareId.clear();
+		resolveAllPendingSnapshotWaitersAsFallback(state);
 		if (!socket) return;
 		socket.removeAllListeners();
 		socket.on("error", () => undefined);
@@ -307,6 +371,7 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 		}
 
 		if (message.type === "peer_workspace_snapshot") {
+			state.inFlightSnapshotRequestedBareIds.delete(message.workspaceId);
 			state.unavailableWorkspaceSuppressionUntilByBareId.delete(message.workspaceId);
 			const qualifiedWorkspaceId = buildPeerKanbanInstanceQualifiedWorkspaceId({
 				persistentKanbanInstanceId: peerId,
@@ -322,6 +387,10 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 				qualifiedWorkspaceState,
 			});
 			callbacks.onWorkspaceStateUpdated(peerId, qualifiedWorkspaceId, qualifiedWorkspaceState);
+			resolvePendingSnapshotWaiters(state, message.workspaceId, {
+				status: "snapshot",
+				workspaceState: qualifiedWorkspaceState,
+			});
 			return;
 		}
 
@@ -385,6 +454,7 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 		}
 
 		if (message.type === "peer_workspace_unavailable") {
+			state.inFlightSnapshotRequestedBareIds.delete(message.workspaceId);
 			state.workspaceStateByBareId.delete(message.workspaceId);
 			const isStructuralProjectUnavailability =
 				message.reason === "project_path_missing" ||
@@ -401,6 +471,11 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 				workspaceId: message.workspaceId,
 			});
 			callbacks.onWorkspaceUnavailable(peerId, qualifiedWorkspaceId, message.reason, message.message);
+			resolvePendingSnapshotWaiters(state, message.workspaceId, {
+				status: "unavailable",
+				reason: message.reason,
+				message: message.message,
+			});
 		}
 	};
 
@@ -600,8 +675,11 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 						pingTimer: null,
 						missedPongCount: 0,
 						lastSentSubscribedWorkspaceIdsSignature: null,
+						lastSentSubscribedBareWorkspaceIds: new Set(),
+						inFlightSnapshotRequestedBareIds: new Set(),
 						workspaceStateByBareId: new Map(),
 						unavailableWorkspaceSuppressionUntilByBareId: new Map(),
+						pendingSnapshotWaitersByBareId: new Map(),
 					};
 					connectionsByPeerId.set(peerId, created);
 					if (active) ensureConnected(created);
@@ -663,6 +741,69 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 			const state = connectionsByPeerId.get(parsed.persistentKanbanInstanceId);
 			if (!state || !state.connected) return null;
 			return state.workspaceStateByBareId.get(parsed.workspaceId)?.qualifiedWorkspaceState ?? null;
+		},
+		requestWorkspaceSnapshotOverStream: (qualifiedWorkspaceId, timeoutMs) => {
+			if (closed || timeoutMs <= 0) return Promise.resolve({ status: "fallback" });
+			const parsed = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
+			if (!parsed) return Promise.resolve({ status: "fallback" });
+			const state = connectionsByPeerId.get(parsed.persistentKanbanInstanceId);
+			if (!state || !state.connected || !state.socket || state.socket.readyState !== WebSocket.OPEN) {
+				return Promise.resolve({ status: "fallback" });
+			}
+			const cached = state.workspaceStateByBareId.get(parsed.workspaceId);
+			if (cached) {
+				return Promise.resolve({ status: "snapshot", workspaceState: cached.qualifiedWorkspaceState });
+			}
+			const peerId = parsed.persistentKanbanInstanceId;
+			const bareId = parsed.workspaceId;
+			return new Promise<PeerWorkspaceSnapshotOverStreamResult>((resolve) => {
+				let settled = false;
+				const peerDemands = ephemeralSnapshotDemandCountByPeerId.get(peerId) ?? new Map<string, number>();
+				peerDemands.set(bareId, (peerDemands.get(bareId) ?? 0) + 1);
+				ephemeralSnapshotDemandCountByPeerId.set(peerId, peerDemands);
+
+				const waiters = state.pendingSnapshotWaitersByBareId.get(bareId) ?? new Set();
+				const finish = (result: PeerWorkspaceSnapshotOverStreamResult) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					const currentWaiters = state.pendingSnapshotWaitersByBareId.get(bareId);
+					currentWaiters?.delete(finish);
+					if (currentWaiters?.size === 0) state.pendingSnapshotWaitersByBareId.delete(bareId);
+					const currentPeerDemands = ephemeralSnapshotDemandCountByPeerId.get(peerId);
+					if (currentPeerDemands) {
+						const remaining = (currentPeerDemands.get(bareId) ?? 1) - 1;
+						if (remaining <= 0) currentPeerDemands.delete(bareId);
+						else currentPeerDemands.set(bareId, remaining);
+						if (currentPeerDemands.size === 0) ephemeralSnapshotDemandCountByPeerId.delete(peerId);
+					}
+					if (!closed && state.connected && connectionsByPeerId.get(peerId) === state) {
+						syncSubscriptionsOnSocket(state);
+					}
+					resolve(result);
+				};
+				waiters.add(finish);
+				state.pendingSnapshotWaitersByBareId.set(bareId, waiters);
+
+				const timer = setTimeout(() => {
+					// 超时时清除在途标记，允许后续显式重试重新发送 request_workspace_snapshot。
+					state.inFlightSnapshotRequestedBareIds.delete(bareId);
+					finish({ status: "fallback" });
+				}, timeoutMs);
+				timer.unref();
+
+				const previousSignature = state.lastSentSubscribedWorkspaceIdsSignature;
+				syncSubscriptionsOnSocket(state);
+				// 仅当订阅集合未变且当前没有已在途的快照请求时（例如此前收过 unavailable 如今重试）才补发一次快照请求，
+				// 避免刚通过 subscribe_workspaces 触发首份快照后又立即重发第二份完整看板。
+				if (
+					state.lastSentSubscribedWorkspaceIdsSignature === previousSignature &&
+					!state.inFlightSnapshotRequestedBareIds.has(bareId)
+				) {
+					state.inFlightSnapshotRequestedBareIds.add(bareId);
+					sendClientMessage(state, { type: "request_workspace_snapshot", workspaceId: bareId });
+				}
+			});
 		},
 		isWorkspaceAuthoritativelyHandledByPeerStateStream: (qualifiedWorkspaceId) => {
 			const parsed = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
@@ -734,6 +875,7 @@ export function createPeerKanbanInstanceStateStreamClientManager(
 			}
 			connectionsByPeerId.clear();
 			watchedBareWorkspaceIdsByPeerId.clear();
+			ephemeralSnapshotDemandCountByPeerId.clear();
 		},
 	};
 }

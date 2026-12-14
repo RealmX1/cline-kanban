@@ -368,9 +368,9 @@ export default function App(): ReactElement {
 		: (runtimeProjectConfig?.selectedAgentId ?? null);
 	// Exploratory findings（M2）：workspace 级集合的单一真相——初始 getFindings 查询 +
 	// exploratory_findings_updated 推送归并；findings 浏览器 / map 面板切片 / 「存为 finding」
-	// 查重共用这一份（不重连快照代数做断连窗口的重拉对齐信号）。
+	// 查重共用这一份（不重连快照代数做断连窗口的重拉对齐信号）。远端项目不转发该端点，传入 null。
 	const exploratoryFindingsData = useExploratoryFindings({
-		workspaceId: projectRuntimeWorkspaceId,
+		workspaceId: isCurrentProjectRemoteByIdentity ? null : projectRuntimeWorkspaceId,
 		refreshKey: streamSnapshotGeneration,
 		pushedFindings: pushedExploratoryFindings,
 	});
@@ -463,54 +463,6 @@ export default function App(): ReactElement {
 		[projectRuntimeWorkspaceId],
 	);
 
-	// 当前 workspace 内正处于连接重试的会话视图（驱动顶栏「重连中」指示器）。
-	// sessions 已按 workspace 范围维护，因此这里天然是 per-tab 范围。
-	const connectionRetrySessions = useMemo<ConnectionRetrySessionView[]>(() => {
-		const titleByTaskId = new Map<string, string>();
-		for (const column of board.columns) {
-			for (const card of column.cards) {
-				titleByTaskId.set(card.id, card.title);
-			}
-		}
-		const views: ConnectionRetrySessionView[] = [];
-		for (const summary of Object.values(sessions)) {
-			const retry = summary.connectionRetry;
-			if (!retry || retry.status !== "retrying") {
-				continue;
-			}
-			views.push({
-				taskId: summary.taskId,
-				taskTitle: titleByTaskId.get(summary.taskId) ?? summary.taskId,
-				retryCount: retry.retryCount,
-				nextAttemptAt: retry.nextAttemptAt,
-				recovery: summary.automaticAgentFailureContinuation,
-			});
-		}
-		return views;
-	}, [board, sessions]);
-
-	const handleContinueConnectionRetrySessions = useCallback(
-		(taskIds: string[]) => {
-			for (const taskId of taskIds) {
-				const episodeId = connectionRetrySessions.find((view) => view.taskId === taskId)?.recovery?.episodeId;
-				if (episodeId) void actOnAutomaticFailureContinuation(taskId, episodeId, "retry_now");
-				else void continueConnectionRetrySessions([taskId]);
-			}
-		},
-		[continueConnectionRetrySessions, actOnAutomaticFailureContinuation, connectionRetrySessions],
-	);
-
-	const handleDismissConnectionRetrySessions = useCallback(
-		(taskIds: string[]) => {
-			for (const taskId of taskIds) {
-				const episodeId = connectionRetrySessions.find((view) => view.taskId === taskId)?.recovery?.episodeId;
-				if (episodeId) void actOnAutomaticFailureContinuation(taskId, episodeId, "cancel");
-				else void dismissConnectionRetrySessions([taskId]);
-			}
-		},
-		[dismissConnectionRetrySessions, actOnAutomaticFailureContinuation, connectionRetrySessions],
-	);
-
 	const {
 		projectIdOwningHydratedBoard,
 		workspacePath,
@@ -537,6 +489,60 @@ export default function App(): ReactElement {
 		onLocalUnsavedBoardChangesDiscardedByRemoteBoardChange:
 			handleLocalUnsavedBoardChangesDiscardedByRemoteBoardChange,
 	});
+	// 本地 board / sessions 此刻是否真正属于当前项目：切项目过渡或停在阻塞不可用项目时为 false，
+	// 凡消费 board + currentProjectId 的逻辑均须核验它，禁止把旧项目的卡片冠名到新项目。
+	const isCurrentProjectBoardHydrated =
+		projectRuntimeWorkspaceId !== null && projectIdOwningHydratedBoard === projectRuntimeWorkspaceId;
+
+	// 当前 workspace 内正处于连接重试的会话视图（驱动顶栏「重连中」指示器）。
+	const connectionRetrySessions = useMemo<ConnectionRetrySessionView[]>(() => {
+		if (!isCurrentProjectBoardHydrated) {
+			return [];
+		}
+		const titleByTaskId = new Map<string, string>();
+		for (const column of board.columns) {
+			for (const card of column.cards) {
+				titleByTaskId.set(card.id, card.title);
+			}
+		}
+		const views: ConnectionRetrySessionView[] = [];
+		for (const summary of Object.values(sessions)) {
+			const retry = summary.connectionRetry;
+			if (!retry || retry.status !== "retrying") {
+				continue;
+			}
+			views.push({
+				taskId: summary.taskId,
+				taskTitle: titleByTaskId.get(summary.taskId) ?? summary.taskId,
+				retryCount: retry.retryCount,
+				nextAttemptAt: retry.nextAttemptAt,
+				recovery: summary.automaticAgentFailureContinuation,
+			});
+		}
+		return views;
+	}, [board, isCurrentProjectBoardHydrated, sessions]);
+
+	const handleContinueConnectionRetrySessions = useCallback(
+		(taskIds: string[]) => {
+			for (const taskId of taskIds) {
+				const episodeId = connectionRetrySessions.find((view) => view.taskId === taskId)?.recovery?.episodeId;
+				if (episodeId) void actOnAutomaticFailureContinuation(taskId, episodeId, "retry_now");
+				else void continueConnectionRetrySessions([taskId]);
+			}
+		},
+		[continueConnectionRetrySessions, actOnAutomaticFailureContinuation, connectionRetrySessions],
+	);
+
+	const handleDismissConnectionRetrySessions = useCallback(
+		(taskIds: string[]) => {
+			for (const taskId of taskIds) {
+				const episodeId = connectionRetrySessions.find((view) => view.taskId === taskId)?.recovery?.episodeId;
+				if (episodeId) void actOnAutomaticFailureContinuation(taskId, episodeId, "cancel");
+				else void dismissConnectionRetrySessions([taskId]);
+			}
+		},
+		[dismissConnectionRetrySessions, actOnAutomaticFailureContinuation, connectionRetrySessions],
+	);
 	// 卡片动作命令（taskCardAction.*）在途期间的显示层，见 pending-task-card-command-board-overlay.ts：看板、Focus View
 	// 与导航读 displayedBoard；会被整板保存的 board 不受影响（否则浏览器抢先保存的乐观结果会让服务端命令误判
 	// 「已完成」而跳过停会话 / 删 worktree）。没有在途命令时二者是同一引用。
@@ -555,8 +561,11 @@ export default function App(): ReactElement {
 	// 的看板，不能存进库里：trash 里的任务还能恢复，把一个会过期的判断固化进用户资产，任务一恢复它
 	// 就开始撒谎。
 	const taskIdsOnBoard = useMemo(
-		() => new Set(board.columns.flatMap((column) => column.cards.map((card) => card.id))),
-		[board],
+		() =>
+			isCurrentProjectBoardHydrated
+				? new Set(board.columns.flatMap((column) => column.cards.map((card) => card.id)))
+				: new Set<string>(),
+		[board, isCurrentProjectBoardHydrated],
 	);
 
 	const isCurrentProjectBoardSettled =
@@ -579,8 +588,9 @@ export default function App(): ReactElement {
 	}, [selectedCard?.card.id]);
 	// exploration thread graph（B.2）：与 findings 不同，它是**按 exploration 分**的——作用域跟着
 	// 当前选中的卡片走，所以必须放在 selectedCard 之后。读图免费（服务端不 fork），重连重拉无成本顾虑。
+	// 远端项目不转发该端点，传入 null 避免 Focus View 持续打 400 BAD_REQUEST。
 	const explorationThreadGraphData = useExplorationThreadGraph({
-		workspaceId: projectRuntimeWorkspaceId,
+		workspaceId: isCurrentProjectRemoteByIdentity ? null : projectRuntimeWorkspaceId,
 		explorationId: selectedCard?.card.id ?? null,
 		refreshKey: streamSnapshotGeneration,
 		pushedUpdate: latestExplorationThreadGraphUpdate,
@@ -697,11 +707,11 @@ export default function App(): ReactElement {
 	});
 	cancelVisitedTaskHistoryNavigationRef.current = visitedTaskNavigation.cancelNavigation;
 	const selectedCardTaskId = selectedCard?.card.id ?? null;
-	// Spotlight 全局任务搜索（mod+k 呼出的纯结果列表弹层）。跨项目结果剔除：当前项目（实时 board 流更新鲜）
-	// 与不可用项目（读盘/连接不可靠）。
+	// Spotlight 全局任务搜索（mod+k 呼出的纯结果列表弹层）。跨项目结果剔除：已水合的当前项目（实时 board 流更新鲜）
+	// 与不可用项目（读盘/连接不可靠）。未水合时不误排除，同时 controller 也不输出旧 board 文档。
 	const crossProjectTaskSearchExcludeProjectIds = useMemo(() => {
 		const excludeProjectIds = new Set<string>();
-		if (currentProjectId) {
+		if (currentProjectId && isCurrentProjectBoardHydrated) {
 			excludeProjectIds.add(currentProjectId);
 		}
 		for (const project of projects) {
@@ -710,7 +720,7 @@ export default function App(): ReactElement {
 			}
 		}
 		return excludeProjectIds;
-	}, [currentProjectId, projects]);
+	}, [currentProjectId, isCurrentProjectBoardHydrated, projects]);
 	const taskLookupWorkbench = useTaskLookupWorkbench({
 		workspaceId: currentProjectId,
 		includeAllProjectsByDefault: isBoardScopeAllProjectsSelected,
@@ -1187,13 +1197,26 @@ export default function App(): ReactElement {
 	// 之后，每切到一个新 workspace 都会为其静默 spawn 一个隐藏进程，懒启动对多项目用户即告失效。
 	// 这里只门控「首次启动」——已启动的会话由 useHomeAgentSession 内部按 workspace+taskId 记住，切走分段、
 	// 折叠侧边栏、进入任务详情、切换项目都不会停止它（侧边栏会话的对话内容零持久化，停掉即不可恢复）。
+	// 切入远端项目时，侧边栏 Kanban Agent 与 Findings 均仅服务本机项目，自动回切至 Projects 并关闭 Findings。
+	useEffect(() => {
+		if (!isCurrentProjectRemoteByIdentity) {
+			return;
+		}
+		if (homeSidebarSection === "agent") {
+			setHomeSidebarSection("projects");
+		}
+		if (isFindingsOpen) {
+			setIsFindingsOpen(false);
+		}
+	}, [homeSidebarSection, isCurrentProjectRemoteByIdentity, isFindingsOpen]);
 	const isHomeSidebarAgentSectionCurrentlyVisible =
+		!isCurrentProjectRemoteByIdentity &&
 		!selectedCard &&
 		!sidebarLayout.isCollapsed &&
 		(isMobile || !sidebarVisibility.isHomeProjectSidebarHidden) &&
 		homeSidebarSection === "agent";
 	const homeSidebarAgentPanel = useHomeSidebarAgentPanel({
-		currentProjectId: projectRuntimeWorkspaceId,
+		currentProjectId: isCurrentProjectRemoteByIdentity ? null : projectRuntimeWorkspaceId,
 		hasNoProjects,
 		runtimeProjectConfig,
 		taskSessions: sessions,
@@ -1785,13 +1808,20 @@ export default function App(): ReactElement {
 	const taskIncarnationKeysSupersededByActivePeerClaimSuccessors = useMemo(
 		() =>
 			collectTaskIncarnationKeysSupersededByActivePeerClaimSuccessorsInProjectCatalog({
-				currentProjectId,
+				currentProjectId: isCurrentProjectBoardHydrated ? currentProjectId : null,
 				currentProjectBoard: board,
 				projects,
 				localPersistentKanbanInstanceId,
 				additionalEntriesInProjects: viewingSystemEntriesInProjects,
 			}),
-		[board, currentProjectId, localPersistentKanbanInstanceId, projects, viewingSystemEntriesInProjects],
+		[
+			board,
+			currentProjectId,
+			isCurrentProjectBoardHydrated,
+			localPersistentKanbanInstanceId,
+			projects,
+			viewingSystemEntriesInProjects,
+		],
 	);
 	taskIncarnationKeysShownOnlyAsMovedOutToPeerInstanceRef.current =
 		taskIncarnationKeysSupersededByActivePeerClaimSuccessors;
@@ -1799,6 +1829,7 @@ export default function App(): ReactElement {
 		board,
 		currentProjectId,
 		currentProjectName: currentProjectSummary?.name ?? null,
+		isCurrentProjectBoardHydrated,
 		currentProjectDefaultAgentId,
 		// 会话摘要只作为「搜索之后叠加」的展示/过滤/排序素材传入。**绝不能进 documents**——
 		// 它每 tick 换引用，会把语义索引反复重建（见 controller 里叠加层那一段）。
@@ -2052,7 +2083,9 @@ export default function App(): ReactElement {
 						permanentlyDeletingProjectId={permanentlyDeletingProjectId}
 						activeSection={homeSidebarSection}
 						onActiveSectionChange={setHomeSidebarSection}
-						canShowAgentSection={!hasNoProjects && projectRuntimeWorkspaceId !== null}
+						canShowAgentSection={
+							!hasNoProjects && projectRuntimeWorkspaceId !== null && !isCurrentProjectRemoteByIdentity
+						}
 						agentSectionContent={homeSidebarAgentPanel}
 						selectedAgentId={settingsRuntimeProjectConfig?.selectedAgentId ?? null}
 						onSelectProject={(projectId) => {
@@ -2202,7 +2235,10 @@ export default function App(): ReactElement {
 							}
 							isGitHistoryOpen={isGitHistoryOpen}
 							onToggleFindings={
-								!isFocusViewChromeShown && !hasNoProjects && !isCurrentProjectRuntimeUnavailable
+								!isFocusViewChromeShown &&
+								!hasNoProjects &&
+								!isCurrentProjectRuntimeUnavailable &&
+								!isCurrentProjectRemoteByIdentity
 									? handleToggleFindings
 									: undefined
 							}
@@ -2397,7 +2433,7 @@ export default function App(): ReactElement {
 												}}
 												isDiscardWorkingChangesPending={isDiscardingHomeWorkingChanges}
 											/>
-										) : isFindingsOpen && currentProjectId ? (
+										) : isFindingsOpen && currentProjectId && !isCurrentProjectRemoteByIdentity ? (
 											<FindingsView
 												workspaceId={currentProjectId}
 												findings={exploratoryFindingsData.findings}

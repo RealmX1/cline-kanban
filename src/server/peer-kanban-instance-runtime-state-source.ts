@@ -96,7 +96,8 @@ export interface PeerKanbanInstanceRuntimeStateSourceTimingOptions {
 
 export interface PeerKanbanInstanceRuntimeStateSource {
 	// 重新读取各已配对实例的项目目录（已连上状态流的对端跳过 HTTP 目录轮询；读不到的对端按退避跳过）。
-	refreshProjectCatalogs: () => Promise<boolean>;
+	// 传入 onlyPersistentKanbanInstanceId 时仅等待目标对端，避免被其他无关离线对端阻塞。
+	refreshProjectCatalogs: (options?: { onlyPersistentKanbanInstanceId?: string }) => Promise<boolean>;
 	setProjectCatalogsChangedListener: (listener: (() => void) | null) => void;
 	setWorkspaceStateUpdatedListener?: (
 		listener: ((qualifiedWorkspaceId: string, workspaceState: RuntimeWorkspaceStateResponse) => void) | null,
@@ -107,12 +108,22 @@ export interface PeerKanbanInstanceRuntimeStateSource {
 	setActiveStreamConsumption?: (active: boolean) => void;
 	setWatchedPeerWorkspaceIds?: (workspaceIds: ReadonlySet<string>) => void;
 	isWorkspaceSyncedByPeerStateStream?: (qualifiedWorkspaceId: string) => boolean;
+	getSyncedWorkspaceState?: (qualifiedWorkspaceId: string) => RuntimeWorkspaceStateResponse | null;
+	// 判断目标远端项目所属对端的权威在线目录是否尚未送达（例如刚完成 WS 握手尚未收到 peer_projects_updated、
+	// 目录读取仍在途或对端当前离线无权威目录）。用于防止把有效远端项目误判为「已删除」而切回本机项目。
+	isPeerProjectDirectoryPending?: (qualifiedWorkspaceId: string) => boolean;
 	// 穿透退避立即重检某个对端（支持传 peerId 或限定项目 ID；传 null 重检全部对端）。
 	forceRecheckPeer?: (peerIdOrQualifiedWorkspaceId: string | null) => Promise<boolean>;
 	// 上次读取到的各实例项目，项目 ID 带实例限定，并标明所属实例与可达性。
 	listPeerProjectSummaries: () => RuntimeProjectSummary[];
 	// 读取一个远端项目当前的看板状态（项目 ID 已换成带限定的）。读不到时抛 PeerKanbanInstanceWorkspaceStateUnavailableError。
 	readWorkspaceState: (qualifiedWorkspaceId: string) => Promise<RuntimeWorkspaceStateResponse>;
+	// 浏览器首帧打开远端项目专用：若所属对端 state_stream_ws 已连通，优先复用暖 WS 按需拉取首帧（零冷 TLS 握手），
+	// 流未连、超时或断连时无缝回退 HTTP readWorkspaceState。
+	readWorkspaceStatePreferringPeerStateStream?: (
+		qualifiedWorkspaceId: string,
+		options?: { streamWaitTimeoutMs?: number },
+	) => Promise<RuntimeWorkspaceStateResponse>;
 	close?: () => void;
 }
 
@@ -179,7 +190,9 @@ function toProjectSummaries(
 }
 
 const DEFAULT_WORKSPACE_STATE_READ_TIMEOUT_MS = 15_000;
-const DEFAULT_HANDSHAKE_PROBE_TIMEOUT_MS = 3_000;
+const DEFAULT_PEER_STATE_STREAM_INITIAL_SNAPSHOT_WAIT_MS = 8_000;
+// 跨洋 / DERP 链路冷 TLS 握手实测 5–8.75s；3s 复核必然误判离线，放宽至 8s。
+const DEFAULT_HANDSHAKE_PROBE_TIMEOUT_MS = 8_000;
 const DEFAULT_CONSECUTIVE_TRANSIENT_FAILURES_BEFORE_UNREACHABLE = 3;
 const DEFAULT_STREAM_DISCONNECT_GRACE_MS = 8_000;
 const DEFAULT_ACTIVE_CATALOG_RETRY_INITIAL_DELAY_MS = 2_000;
@@ -912,7 +925,13 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		} = {},
 	): Promise<boolean> => {
 		const peerId = record.persistentKanbanInstanceId;
-		if (!refreshOptions.forceEvenIfStreamConnected && streamClientManager?.isPeerStreamConnected(peerId)) {
+		// 仅在状态流已连接且已经至少成功拿到过一次该对端目录时跳过 HTTP 目录轮询；
+		// 刚收到 peer_stream_hello 尚未收到首份 peer_projects_updated（或仅有过失败空占位）的窗口不能盲跳过。
+		if (
+			!refreshOptions.forceEvenIfStreamConnected &&
+			streamClientManager?.isPeerStreamConnected(peerId) &&
+			catalogByPeerId.get(peerId)?.lastSuccessfulReadAtEpochMs != null
+		) {
 			return Promise.resolve(false);
 		}
 		if (!refreshOptions.ignoreExistingInFlight) {
@@ -1146,11 +1165,263 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		return records;
 	};
 
+	const readWorkspaceStateViaHttpOrSyncedCache = (
+		qualifiedWorkspaceId: string,
+	): Promise<RuntimeWorkspaceStateResponse> => {
+		const target = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
+		if (target) {
+			const knownCatalog = catalogByPeerId.get(target.persistentKanbanInstanceId);
+			if (knownCatalog && knownCatalog.reachability.status !== "reachable") {
+				return Promise.reject(
+					new PeerKanbanInstanceWorkspaceStateUnavailableError(
+						PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[knownCatalog.reachability.status],
+						knownCatalog.reachability.message,
+					),
+				);
+			}
+			const synced = streamClientManager?.getSyncedWorkspaceState(qualifiedWorkspaceId) ?? null;
+			if (synced) return Promise.resolve(synced);
+		}
+		const configGenerationAtStart = target
+			? getPeerKanbanInstanceConfigurationGeneration(target.persistentKanbanInstanceId)
+			: 0;
+		const inFlight = workspaceStateReadInFlightByWorkspaceId.get(qualifiedWorkspaceId);
+		if (inFlight && inFlight.configGeneration === configGenerationAtStart) return inFlight.promise;
+		let read: Promise<RuntimeWorkspaceStateResponse> | null = null;
+		read = (async () => {
+			const peer = target
+				? await findPairedPeerKanbanInstanceRecordWithAccessToken(target.persistentKanbanInstanceId)
+				: null;
+			if (!target || !peer) {
+				throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+					"owning_peer_kanban_instance_unreachable",
+					"这个项目所属的实例尚未与本实例配对，或配对已被移除。",
+				);
+			}
+			const peerId = target.persistentKanbanInstanceId;
+			const isStaleConfiguration = () =>
+				closed || getPeerKanbanInstanceConfigurationGeneration(peerId) !== configGenerationAtStart;
+			const attachConfigGuard = (endpoint: ReturnType<typeof buildOutboundEndpointFromPairedPeerRecord>) => ({
+				...endpoint,
+				shouldObserveAccessTokenRejection: () => !isStaleConfiguration(),
+			});
+			const outboundEndpoint = attachConfigGuard(buildOutboundEndpointFromPairedPeerRecord(peer));
+			const purgeGenerationAtRequestStart = lastReadWorkspaceBoardStore?.currentPurgeGenerationOfPeer(peerId) ?? 0;
+			const fetchAndCommitWorkspaceStateFromEndpoint = async (
+				endpoint: ReturnType<typeof attachConfigGuard>,
+			): Promise<RuntimeWorkspaceStateResponse> => {
+				const state = await createPeerKanbanInstanceIngressTrpcClient(endpoint, {
+					workspaceId: target.workspaceId,
+					requestTimeoutMs: workspaceStateReadTimeoutMs,
+				}).workspace.getState.query();
+				const qualifiedState = qualifyBareWorkspaceIdsFromOwningKanbanInstance(state, peerId);
+				// 读取期间用户修改了端点/TLS 配置、移除了配对或关闭了状态源：旧端点迟到的响应必须作废，
+				// 绝不能返回给调用方或经由后台广播推送给已切到新配置（甚至已 401 撤权）的新连接。
+				if (isStaleConfiguration()) {
+					const latestCatalog = catalogByPeerId.get(peerId);
+					if (latestCatalog && latestCatalog.reachability.status !== "reachable") {
+						throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+							PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[latestCatalog.reachability.status],
+							latestCatalog.reachability.message,
+						);
+					}
+					throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+						"owning_peer_kanban_instance_unreachable",
+						"所属实例的连接配置已更新，旧端点的迟到看板响应已作废。",
+					);
+				}
+				const catalogAfterRead = catalogByPeerId.get(peerId);
+				if (catalogAfterRead?.reachability.status === "access_denied") {
+					throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+						"owning_peer_kanban_instance_access_denied",
+						catalogAfterRead.reachability.message,
+					);
+				}
+				const syncedFromStream = streamClientManager?.getSyncedWorkspaceState(qualifiedWorkspaceId) ?? null;
+				if (syncedFromStream && syncedFromStream.revision >= qualifiedState.revision) {
+					return syncedFromStream;
+				}
+				consecutiveTransientFailureCountByPeerId.delete(peerId);
+				lastReadWorkspaceBoardStore?.record(qualifiedWorkspaceId, qualifiedState, purgeGenerationAtRequestStart);
+				return qualifiedState;
+			};
+			try {
+				return await fetchAndCommitWorkspaceStateFromEndpoint(outboundEndpoint);
+			} catch (error) {
+				// 内部已明确判定的撤权/不可用异常必须原样透传，绝不能被下面的故障分类器误判为网络故障而把 access_denied 退回 unreachable。
+				if (error instanceof PeerKanbanInstanceWorkspaceStateUnavailableError) {
+					throw error;
+				}
+				const failure = classifyPeerKanbanInstanceIngressRequestFailure(error, {
+					ingressBaseUrl: outboundEndpoint.ingressBaseUrl,
+				});
+				// 若读取期间用户已修改端点/TLS 配置，旧端点的迟到 401/TLS/不可达绝不能污染新端点状态或清除离线缓存！
+				if (isStaleConfiguration()) {
+					throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+						PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind],
+						failure.message,
+					);
+				}
+				if (failure.kind === "access_denied") {
+					markPeerUnreadable(peerId, {
+						kind: "access_denied",
+						reasonCode: failure.reasonCode,
+						message: failure.message,
+						testedEndpointId: outboundEndpoint.endpointId,
+						testedBaseUrl: outboundEndpoint.ingressBaseUrl,
+					});
+				} else if (failure.reasonCode === "tls_certificate_mismatch") {
+					markPeerUnreadable(peerId, {
+						kind: "peer_reported_error",
+						reasonCode: failure.reasonCode,
+						message: failure.message,
+						testedEndpointId: outboundEndpoint.endpointId,
+						testedBaseUrl: outboundEndpoint.ingressBaseUrl,
+					});
+				} else if (failure.kind === "unreachable") {
+					// 大看板读取超时前先做存活复核：
+					// 1) 非本地隧道端口拒绝且该对端 state_stream_ws 仍保持已连接，直接认定对端在线（免去冷 TLS 握手）；
+					// 2) 否则发一次轻量握手复核，避免因单次大看板读取繁忙而把整机翻转为 unreachable。
+					let peerAliveOnHandshake =
+						failure.reasonCode !== "local_tunnel_port_not_listening" &&
+						streamClientManager?.isPeerStreamConnected(peerId) === true;
+					let handshakeDeniedMessage: string | null = null;
+					if (!peerAliveOnHandshake) {
+						try {
+							await performPeerKanbanInstanceIngressHandshakeAsAccessor(outboundEndpoint, {
+								requestTimeoutMs: handshakeProbeTimeoutMs,
+							});
+							peerAliveOnHandshake = true;
+						} catch (handshakeError) {
+							const handshakeFailure = classifyPeerKanbanInstanceIngressRequestFailure(handshakeError, {
+								ingressBaseUrl: outboundEndpoint.ingressBaseUrl,
+							});
+							if (handshakeFailure.kind === "access_denied") {
+								handshakeDeniedMessage = handshakeFailure.message;
+							}
+						}
+					}
+					if (isStaleConfiguration()) {
+						throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+							PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind],
+							failure.message,
+						);
+					}
+					if (handshakeDeniedMessage !== null) {
+						markPeerUnreadable(peerId, {
+							kind: "access_denied",
+							reasonCode: "access_token_rejected",
+							message: handshakeDeniedMessage,
+							testedEndpointId: outboundEndpoint.endpointId,
+							testedBaseUrl: outboundEndpoint.ingressBaseUrl,
+						});
+						throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+							"owning_peer_kanban_instance_access_denied",
+							handshakeDeniedMessage,
+						);
+					}
+					if (peerAliveOnHandshake) {
+						consecutiveTransientFailureCountByPeerId.delete(peerId);
+					} else {
+						const shouldFailoverNow =
+							failure.reasonCode === "local_tunnel_port_not_listening" ||
+							(consecutiveTransientFailureCountByPeerId.get(peerId) ?? 0) + 1 >=
+								consecutiveTransientFailuresBeforeUnreachable;
+						const failoverOutcome: AutoFailoverOutcome = shouldFailoverNow
+							? await tryAutoFailoverToAlternativeEndpoint(peer, outboundEndpoint.endpointId)
+							: "none_available";
+						if (failoverOutcome === "stale_configuration" || isStaleConfiguration()) {
+							throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+								PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind],
+								failure.message,
+							);
+						}
+						if (failoverOutcome === "aborted_by_security_or_revocation") {
+							const latest = catalogByPeerId.get(peerId);
+							const reason =
+								latest && latest.reachability.status !== "reachable"
+									? PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[latest.reachability.status]
+									: PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind];
+							const msg =
+								latest && latest.reachability.status !== "reachable"
+									? latest.reachability.message
+									: failure.message;
+							throw new PeerKanbanInstanceWorkspaceStateUnavailableError(reason, msg);
+						}
+						if (failoverOutcome === "switched") {
+							const nextEndpoint = attachConfigGuard(buildOutboundEndpointFromPairedPeerRecord(peer));
+							try {
+								return await fetchAndCommitWorkspaceStateFromEndpoint(nextEndpoint);
+							} catch (retryError) {
+								if (retryError instanceof PeerKanbanInstanceWorkspaceStateUnavailableError) {
+									throw retryError;
+								}
+								const retryFailure = classifyPeerKanbanInstanceIngressRequestFailure(retryError, {
+									ingressBaseUrl: nextEndpoint.ingressBaseUrl,
+								});
+								if (!isStaleConfiguration()) {
+									if (
+										retryFailure.kind === "access_denied" ||
+										retryFailure.reasonCode === "tls_certificate_mismatch"
+									) {
+										markPeerUnreadable(peerId, {
+											kind: retryFailure.kind,
+											reasonCode: retryFailure.reasonCode,
+											message: retryFailure.message,
+											testedEndpointId: nextEndpoint.endpointId,
+											testedBaseUrl: nextEndpoint.ingressBaseUrl,
+										});
+									} else if (retryFailure.kind === "unreachable") {
+										recordTransientUnreachableFailureWithHysteresis(
+											peerId,
+											retryFailure.message,
+											retryFailure.reasonCode,
+											nextEndpoint.endpointId,
+											nextEndpoint.ingressBaseUrl,
+										);
+									}
+								}
+								throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+									PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[retryFailure.kind],
+									retryFailure.message,
+								);
+							}
+						}
+						recordTransientUnreachableFailureWithHysteresis(
+							peerId,
+							failure.message,
+							failure.reasonCode,
+							outboundEndpoint.endpointId,
+							outboundEndpoint.ingressBaseUrl,
+						);
+					}
+				}
+				throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+					PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind],
+					failure.message,
+				);
+			}
+		})().finally(() => {
+			if (read && workspaceStateReadInFlightByWorkspaceId.get(qualifiedWorkspaceId)?.promise === read) {
+				workspaceStateReadInFlightByWorkspaceId.delete(qualifiedWorkspaceId);
+			}
+		});
+		workspaceStateReadInFlightByWorkspaceId.set(qualifiedWorkspaceId, {
+			configGeneration: configGenerationAtStart,
+			promise: read,
+		});
+		return read;
+	};
+
 	return {
-		refreshProjectCatalogs: async () => {
+		refreshProjectCatalogs: async (refreshOptions) => {
 			const records = await syncPairedPeersList();
 			const changedByRemoval = recomputeAndNotifyIfChanged();
-			const changedByRead = await Promise.all(records.map((record) => refreshCatalogOfOnePeer(record)));
+			const targetPeerId = refreshOptions?.onlyPersistentKanbanInstanceId;
+			const targetRecords = targetPeerId
+				? records.filter((record) => record.persistentKanbanInstanceId === targetPeerId)
+				: records;
+			const changedByRead = await Promise.all(targetRecords.map((record) => refreshCatalogOfOnePeer(record)));
 			return changedByRemoval || changedByRead.some(Boolean);
 		},
 		setProjectCatalogsChangedListener: (listener) => {
@@ -1180,6 +1451,22 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 		},
 		isWorkspaceSyncedByPeerStateStream: (qualifiedWorkspaceId) =>
 			streamClientManager?.isWorkspaceAuthoritativelyHandledByPeerStateStream(qualifiedWorkspaceId) ?? false,
+		getSyncedWorkspaceState: (qualifiedWorkspaceId) =>
+			streamClientManager?.getSyncedWorkspaceState(qualifiedWorkspaceId) ?? null,
+		isPeerProjectDirectoryPending: (qualifiedWorkspaceId) => {
+			const target = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
+			if (!target) return false;
+			const peerId = target.persistentKanbanInstanceId;
+			// 未配对的对端不待定，允许调用方回退到其他可用项目。
+			if (!pairedPeerRecordByPeerId.has(peerId)) return false;
+			const catalog = catalogByPeerId.get(peerId);
+			// 从未成功读取过目录（lastSuccessfulReadAtEpochMs === null，如首轮失败空记录在 WS 刚握手时被标为 reachable）
+			// 同样视为目录待定，不能据此把真实远端项目误判为已删除。
+			if (!catalog || catalog.lastSuccessfulReadAtEpochMs === null) return true;
+			if (catalogReadInFlightByPeerId.has(peerId)) return true;
+			if (catalog.reachability.status !== "reachable" || catalog.projectsAreFromLastSuccessfulRead) return true;
+			return false;
+		},
 		forceRecheckPeer: async (peerIdOrQualifiedWorkspaceId) => {
 			const records = await syncPairedPeersList();
 			// 移除最后一个已配对实例后，立即重新计算并广播清空 projectSummaries。
@@ -1213,233 +1500,51 @@ export function createPeerKanbanInstanceRuntimeStateSource(
 			return changedBySync || results.some(Boolean);
 		},
 		listPeerProjectSummaries: () => projectSummaries,
-		readWorkspaceState: (qualifiedWorkspaceId) => {
+		readWorkspaceState: readWorkspaceStateViaHttpOrSyncedCache,
+		readWorkspaceStatePreferringPeerStateStream: async (qualifiedWorkspaceId, readOptions) => {
 			const target = parsePeerKanbanInstanceQualifiedWorkspaceId(qualifiedWorkspaceId);
-			if (target) {
-				const knownCatalog = catalogByPeerId.get(target.persistentKanbanInstanceId);
+			if (target && streamClientManager?.isPeerStreamConnected(target.persistentKanbanInstanceId)) {
+				const peerId = target.persistentKanbanInstanceId;
+				const configGenerationAtStart = getPeerKanbanInstanceConfigurationGeneration(peerId);
+				const knownCatalog = catalogByPeerId.get(peerId);
 				if (knownCatalog && knownCatalog.reachability.status !== "reachable") {
-					return Promise.reject(
-						new PeerKanbanInstanceWorkspaceStateUnavailableError(
-							PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[knownCatalog.reachability.status],
-							knownCatalog.reachability.message,
-						),
+					throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+						PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[knownCatalog.reachability.status],
+						knownCatalog.reachability.message,
 					);
 				}
-				const synced = streamClientManager?.getSyncedWorkspaceState(qualifiedWorkspaceId) ?? null;
-				if (synced) return Promise.resolve(synced);
-			}
-			const configGenerationAtStart = target
-				? getPeerKanbanInstanceConfigurationGeneration(target.persistentKanbanInstanceId)
-				: 0;
-			const inFlight = workspaceStateReadInFlightByWorkspaceId.get(qualifiedWorkspaceId);
-			if (inFlight && inFlight.configGeneration === configGenerationAtStart) return inFlight.promise;
-			let read: Promise<RuntimeWorkspaceStateResponse> | null = null;
-			read = (async () => {
-				const peer = target
-					? await findPairedPeerKanbanInstanceRecordWithAccessToken(target.persistentKanbanInstanceId)
-					: null;
-				if (!target || !peer) {
+				const streamResult = await streamClientManager.requestWorkspaceSnapshotOverStream(
+					qualifiedWorkspaceId,
+					readOptions?.streamWaitTimeoutMs ?? DEFAULT_PEER_STATE_STREAM_INITIAL_SNAPSHOT_WAIT_MS,
+				);
+				if (closed || getPeerKanbanInstanceConfigurationGeneration(peerId) !== configGenerationAtStart) {
+					const latestCatalog = catalogByPeerId.get(peerId);
+					if (latestCatalog && latestCatalog.reachability.status !== "reachable") {
+						throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
+							PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[latestCatalog.reachability.status],
+							latestCatalog.reachability.message,
+						);
+					}
 					throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
 						"owning_peer_kanban_instance_unreachable",
-						"这个项目所属的实例尚未与本实例配对，或配对已被移除。",
+						"所属实例的连接配置已更新，旧连接的状态流快照已作废。",
 					);
 				}
-				const peerId = target.persistentKanbanInstanceId;
-				const isStaleConfiguration = () =>
-					closed || getPeerKanbanInstanceConfigurationGeneration(peerId) !== configGenerationAtStart;
-				const attachConfigGuard = (endpoint: ReturnType<typeof buildOutboundEndpointFromPairedPeerRecord>) => ({
-					...endpoint,
-					shouldObserveAccessTokenRejection: () => !isStaleConfiguration(),
-				});
-				const outboundEndpoint = attachConfigGuard(buildOutboundEndpointFromPairedPeerRecord(peer));
-				const purgeGenerationAtRequestStart =
-					lastReadWorkspaceBoardStore?.currentPurgeGenerationOfPeer(peerId) ?? 0;
-				const fetchAndCommitWorkspaceStateFromEndpoint = async (
-					endpoint: ReturnType<typeof attachConfigGuard>,
-				): Promise<RuntimeWorkspaceStateResponse> => {
-					const state = await createPeerKanbanInstanceIngressTrpcClient(endpoint, {
-						workspaceId: target.workspaceId,
-						requestTimeoutMs: workspaceStateReadTimeoutMs,
-					}).workspace.getState.query();
-					const qualifiedState = qualifyBareWorkspaceIdsFromOwningKanbanInstance(state, peerId);
-					if (isStaleConfiguration()) {
-						return qualifiedState;
-					}
-					const catalogAfterRead = catalogByPeerId.get(peerId);
-					if (catalogAfterRead?.reachability.status === "access_denied") {
-						throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
-							"owning_peer_kanban_instance_access_denied",
-							catalogAfterRead.reachability.message,
-						);
-					}
-					const syncedFromStream = streamClientManager?.getSyncedWorkspaceState(qualifiedWorkspaceId) ?? null;
-					if (syncedFromStream && syncedFromStream.revision >= qualifiedState.revision) {
-						return syncedFromStream;
-					}
-					consecutiveTransientFailureCountByPeerId.delete(peerId);
-					lastReadWorkspaceBoardStore?.record(qualifiedWorkspaceId, qualifiedState, purgeGenerationAtRequestStart);
-					return qualifiedState;
-				};
-				try {
-					return await fetchAndCommitWorkspaceStateFromEndpoint(outboundEndpoint);
-				} catch (error) {
-					// 内部已明确判定的撤权/不可用异常必须原样透传，绝不能被下面的故障分类器误判为网络故障而把 access_denied 退回 unreachable。
-					if (error instanceof PeerKanbanInstanceWorkspaceStateUnavailableError) {
-						throw error;
-					}
-					const failure = classifyPeerKanbanInstanceIngressRequestFailure(error, {
-						ingressBaseUrl: outboundEndpoint.ingressBaseUrl,
-					});
-					// 若读取期间用户已修改端点/TLS 配置，旧端点的迟到 401/TLS/不可达绝不能污染新端点状态或清除离线缓存！
-					if (isStaleConfiguration()) {
-						throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
-							PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind],
-							failure.message,
-						);
-					}
-					if (failure.kind === "access_denied") {
-						markPeerUnreadable(peerId, {
-							kind: "access_denied",
-							reasonCode: failure.reasonCode,
-							message: failure.message,
-							testedEndpointId: outboundEndpoint.endpointId,
-							testedBaseUrl: outboundEndpoint.ingressBaseUrl,
-						});
-					} else if (failure.reasonCode === "tls_certificate_mismatch") {
-						markPeerUnreadable(peerId, {
-							kind: "peer_reported_error",
-							reasonCode: failure.reasonCode,
-							message: failure.message,
-							testedEndpointId: outboundEndpoint.endpointId,
-							testedBaseUrl: outboundEndpoint.ingressBaseUrl,
-						});
-					} else if (failure.kind === "unreachable") {
-						// 大看板读取超时前先做一次轻量握手复核：若所属实例在线应答，说明只是本次大读繁忙，不翻转为 unreachable。
-						let peerAliveOnHandshake = false;
-						let handshakeDeniedMessage: string | null = null;
-						try {
-							await performPeerKanbanInstanceIngressHandshakeAsAccessor(outboundEndpoint, {
-								requestTimeoutMs: handshakeProbeTimeoutMs,
-							});
-							peerAliveOnHandshake = true;
-						} catch (handshakeError) {
-							const handshakeFailure = classifyPeerKanbanInstanceIngressRequestFailure(handshakeError, {
-								ingressBaseUrl: outboundEndpoint.ingressBaseUrl,
-							});
-							if (handshakeFailure.kind === "access_denied") {
-								handshakeDeniedMessage = handshakeFailure.message;
-							}
-						}
-						if (isStaleConfiguration()) {
-							throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
-								PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind],
-								failure.message,
-							);
-						}
-						if (handshakeDeniedMessage !== null) {
-							markPeerUnreadable(peerId, {
-								kind: "access_denied",
-								reasonCode: "access_token_rejected",
-								message: handshakeDeniedMessage,
-								testedEndpointId: outboundEndpoint.endpointId,
-								testedBaseUrl: outboundEndpoint.ingressBaseUrl,
-							});
-							throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
-								"owning_peer_kanban_instance_access_denied",
-								handshakeDeniedMessage,
-							);
-						}
-						if (peerAliveOnHandshake) {
-							consecutiveTransientFailureCountByPeerId.delete(peerId);
-						} else {
-							const shouldFailoverNow =
-								failure.reasonCode === "local_tunnel_port_not_listening" ||
-								(consecutiveTransientFailureCountByPeerId.get(peerId) ?? 0) + 1 >=
-									consecutiveTransientFailuresBeforeUnreachable;
-							const failoverOutcome: AutoFailoverOutcome = shouldFailoverNow
-								? await tryAutoFailoverToAlternativeEndpoint(peer, outboundEndpoint.endpointId)
-								: "none_available";
-							if (failoverOutcome === "stale_configuration" || isStaleConfiguration()) {
-								throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
-									PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind],
-									failure.message,
-								);
-							}
-							if (failoverOutcome === "aborted_by_security_or_revocation") {
-								const latest = catalogByPeerId.get(peerId);
-								const reason =
-									latest && latest.reachability.status !== "reachable"
-										? PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[latest.reachability.status]
-										: PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind];
-								const msg =
-									latest && latest.reachability.status !== "reachable"
-										? latest.reachability.message
-										: failure.message;
-								throw new PeerKanbanInstanceWorkspaceStateUnavailableError(reason, msg);
-							}
-							if (failoverOutcome === "switched") {
-								const nextEndpoint = attachConfigGuard(buildOutboundEndpointFromPairedPeerRecord(peer));
-								try {
-									return await fetchAndCommitWorkspaceStateFromEndpoint(nextEndpoint);
-								} catch (retryError) {
-									if (retryError instanceof PeerKanbanInstanceWorkspaceStateUnavailableError) {
-										throw retryError;
-									}
-									const retryFailure = classifyPeerKanbanInstanceIngressRequestFailure(retryError, {
-										ingressBaseUrl: nextEndpoint.ingressBaseUrl,
-									});
-									if (!isStaleConfiguration()) {
-										if (
-											retryFailure.kind === "access_denied" ||
-											retryFailure.reasonCode === "tls_certificate_mismatch"
-										) {
-											markPeerUnreadable(peerId, {
-												kind: retryFailure.kind,
-												reasonCode: retryFailure.reasonCode,
-												message: retryFailure.message,
-												testedEndpointId: nextEndpoint.endpointId,
-												testedBaseUrl: nextEndpoint.ingressBaseUrl,
-											});
-										} else if (retryFailure.kind === "unreachable") {
-											recordTransientUnreachableFailureWithHysteresis(
-												peerId,
-												retryFailure.message,
-												retryFailure.reasonCode,
-												nextEndpoint.endpointId,
-												nextEndpoint.ingressBaseUrl,
-											);
-										}
-									}
-									throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
-										PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[retryFailure.kind],
-										retryFailure.message,
-									);
-								}
-							}
-							recordTransientUnreachableFailureWithHysteresis(
-								peerId,
-								failure.message,
-								failure.reasonCode,
-								outboundEndpoint.endpointId,
-								outboundEndpoint.ingressBaseUrl,
-							);
-						}
-					}
+				const catalogAfterStream = catalogByPeerId.get(peerId);
+				if (catalogAfterStream?.reachability.status === "access_denied") {
 					throw new PeerKanbanInstanceWorkspaceStateUnavailableError(
-						PEER_KANBAN_INSTANCE_UNAVAILABLE_REASON_BY_FAILURE_KIND[failure.kind],
-						failure.message,
+						"owning_peer_kanban_instance_access_denied",
+						catalogAfterStream.reachability.message,
 					);
 				}
-			})().finally(() => {
-				if (read && workspaceStateReadInFlightByWorkspaceId.get(qualifiedWorkspaceId)?.promise === read) {
-					workspaceStateReadInFlightByWorkspaceId.delete(qualifiedWorkspaceId);
+				if (streamResult.status === "snapshot") {
+					return streamResult.workspaceState;
 				}
-			});
-			workspaceStateReadInFlightByWorkspaceId.set(qualifiedWorkspaceId, {
-				configGeneration: configGenerationAtStart,
-				promise: read,
-			});
-			return read;
+				if (streamResult.status === "unavailable") {
+					throw new PeerKanbanInstanceWorkspaceStateUnavailableError(streamResult.reason, streamResult.message);
+				}
+			}
+			return await readWorkspaceStateViaHttpOrSyncedCache(qualifiedWorkspaceId);
 		},
 		close: () => {
 			closed = true;
