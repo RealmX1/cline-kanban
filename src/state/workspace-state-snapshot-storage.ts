@@ -15,7 +15,7 @@ export const workspaceStateSnapshotMetaSchema = z.object({
 });
 export type WorkspaceStateSnapshotMeta = z.infer<typeof workspaceStateSnapshotMetaSchema>;
 
-const workspaceStateSnapshotCommitSchema = z
+export const workspaceStateSnapshotCommitSchema = z
 	.object({
 		schemaVersion: z.literal(1),
 		workspaceId: z.string().min(1),

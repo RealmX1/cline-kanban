@@ -84,6 +84,7 @@ import {
 	WORKSPACE_STATE_LEGACY_OBSERVATION_FILENAME,
 	type WorkspaceStateSnapshotCommit,
 	type WorkspaceStateSnapshotMeta,
+	workspaceStateSnapshotCommitSchema,
 	workspaceStateSnapshotMetaSchema,
 	writeWorkspaceStateSnapshotCommitDurably,
 } from "./workspace-state-snapshot-storage";
@@ -1018,6 +1019,75 @@ export async function readRegisteredWorkspaceRawSnapshot(runtimeHome: string, wo
 		if (board !== undefined) runtimeBoardDataSchema.parse(board);
 		workspaceSessionsSchema.parse(sessions);
 	});
+}
+
+export interface ReadOnlyRegisteredWorkspaceBoardAndSessions {
+	kind: "journal" | "projection" | "legacy" | "uninitialized";
+	commitId: string | null;
+	board: RuntimeBoardData | null;
+	sessions: Record<string, RuntimeTaskSessionSummary>;
+}
+
+/**
+ * 纯只读解码已注册工作区的 board 与 sessions（零锁、零写盘、不触发后台投影恢复定时器）。
+ * 底层走 readRegisteredWorkspaceRawSnapshot，自动识别未投影完的 workspace-state-snapshot-commit.json，
+ * 并应用与 loadWorkspaceState 一致的跨项目串写会话归属过滤（纯内存过滤，不写盘）。
+ */
+export async function readRegisteredWorkspaceBoardAndSessionsReadOnly(
+	runtimeHome: string,
+	workspaceId: string,
+): Promise<ReadOnlyRegisteredWorkspaceBoardAndSessions> {
+	const indexPath = getWorkspaceIndexPath(runtimeHome);
+	const index = workspaceIndexFileSchema.parse(JSON.parse(await readFile(indexPath, "utf8")));
+	const indexEntry = index.entries[workspaceId];
+	if (!indexEntry) {
+		throw new Error(`工作区索引中不存在已注册项目：${workspaceId}`);
+	}
+	const snapshot = await readRegisteredWorkspaceRawSnapshot(runtimeHome, workspaceId);
+	if (snapshot.kind === "uninitialized") {
+		return {
+			kind: snapshot.kind,
+			commitId: snapshot.commitId,
+			board: null,
+			sessions: {},
+		};
+	}
+
+	let parsedBoard: RuntimeBoardData | null;
+	let parsedSessions: Record<string, RuntimeTaskSessionSummary>;
+
+	if (snapshot.kind === "journal") {
+		const journalFile = snapshot.files[0];
+		if (!journalFile) {
+			throw new Error(`工作区 ${workspaceId} 的快照提交文件缺失。`);
+		}
+		const commit = workspaceStateSnapshotCommitSchema.parse(JSON.parse(journalFile.bytes.toString("utf8")));
+		parsedBoard = runtimeBoardDataSchema.parse(JSON.parse(commit.boardJsonText));
+		parsedSessions = workspaceSessionsSchema.parse(JSON.parse(commit.sessionsJsonText));
+	} else {
+		const boardFile = snapshot.files.find((file) => file.filename === BOARD_FILENAME);
+		const sessionsFile = snapshot.files.find((file) => file.filename === SESSIONS_FILENAME);
+		if (!sessionsFile) {
+			throw new Error(`工作区 ${workspaceId} 的会话快照文件缺失。`);
+		}
+		parsedBoard = boardFile ? runtimeBoardDataSchema.parse(JSON.parse(boardFile.bytes.toString("utf8"))) : null;
+		parsedSessions = workspaceSessionsSchema.parse(JSON.parse(sessionsFile.bytes.toString("utf8")));
+	}
+
+	const taskWorktreesHomePath = join(dirname(runtimeHome), RUNTIME_WORKTREES_DIR);
+	const ownedSessions = removeTaskSessionSummariesOwnedByOtherWorkspaces({
+		workspaceId,
+		workspaceRepositoryPath: indexEntry.repoPath,
+		taskWorktreesHomePath,
+		sessions: parsedSessions,
+	}).sessionsWithoutSummariesOwnedByOtherWorkspaces;
+
+	return {
+		kind: snapshot.kind,
+		commitId: snapshot.commitId,
+		board: parsedBoard,
+		sessions: ownedSessions,
+	};
 }
 
 export async function removeWorkspaceIndexEntry(workspaceId: string): Promise<boolean> {
