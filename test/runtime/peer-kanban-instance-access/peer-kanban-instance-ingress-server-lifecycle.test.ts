@@ -12,6 +12,8 @@ import { getPeerKanbanInstanceAccessStorageDirectoryPath } from "../../../src/pe
 import { updatePeerKanbanInstanceAccessLocalSettings } from "../../../src/peer-kanban-instance-access/persistent-kanban-instance-identity-store";
 import {
 	createPeerKanbanInstanceIngressServerManager,
+	PEER_KANBAN_INSTANCE_INGRESS_HEADERS_TIMEOUT_MS,
+	PEER_KANBAN_INSTANCE_INGRESS_KEEP_ALIVE_TIMEOUT_MS,
 	type PeerKanbanInstanceIngressServerManager,
 } from "../../../src/server/peer-kanban-instance-ingress-server";
 import {
@@ -412,5 +414,42 @@ describe("对端入口监听的生命周期", () => {
 		// 权限升档也会主动断开，促使来访方重连并立即获得最新权限档位。
 		await setIssuedPeerKanbanInstanceAccessGrantPermissionLevel(readGrant.grant.grantId, "act_as_user");
 		await socketCloses(upgradedRead.socket, "改档后对端状态流断开重连", testContext);
+	});
+
+	it("入口 HTTP/HTTPS 监听配置长 Keep-Alive（≥60s 且小于 headersTimeout）以避免跨洋链路反复冷握手", async () => {
+		expect(PEER_KANBAN_INSTANCE_INGRESS_KEEP_ALIVE_TIMEOUT_MS).toBeGreaterThanOrEqual(60_000);
+		expect(PEER_KANBAN_INSTANCE_INGRESS_KEEP_ALIVE_TIMEOUT_MS).toBeLessThan(
+			PEER_KANBAN_INSTANCE_INGRESS_HEADERS_TIMEOUT_MS,
+		);
+
+		useIsolatedRuntimeHome();
+		const port = await findFreePort();
+		await updatePeerKanbanInstanceAccessLocalSettings({ ingressListener: { host: "127.0.0.1", port } });
+		const { manager } = createManager();
+		await manager.reconcileWithPersistedSettings();
+
+		const socket = connect(port, "127.0.0.1");
+		clientSockets.push(socket);
+		const rawResponseHeaders = await new Promise<string>((resolve, reject) => {
+			socket.once("error", reject);
+			socket.once("connect", () => {
+				socket.write(
+					`GET /api/trpc/projects.list HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+				);
+			});
+			let buffer = "";
+			const onData = (chunk: Buffer) => {
+				buffer += chunk.toString("utf8");
+				const endIndex = buffer.indexOf("\r\n\r\n");
+				if (endIndex >= 0) {
+					socket.off("data", onData);
+					resolve(buffer.slice(0, endIndex));
+				}
+			};
+			socket.on("data", onData);
+		});
+		const keepAliveMatch = /^keep-alive:\s*timeout=(\d+)/im.exec(rawResponseHeaders);
+		expect(keepAliveMatch).not.toBeNull();
+		expect(Number(keepAliveMatch?.[1])).toBe(Math.floor(PEER_KANBAN_INSTANCE_INGRESS_KEEP_ALIVE_TIMEOUT_MS / 1000));
 	});
 });

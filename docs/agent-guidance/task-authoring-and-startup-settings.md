@@ -23,6 +23,8 @@ Initial Prompt 是目标 Agent 收到的首轮执行要求。用户指定一句�
 
 AI CLI 创建 Task、Peer 和 By the way 时，显式传 `--start-in-plan-mode true` 或 `--start-in-plan-mode false`。创建界面的 Plan 偏好仍由各入口管理。优先沿用符合用户意图的实际默认。读取 `create/preview` 回执的 `resolvedSettings` 核对值与来源。仅在任务需要时覆盖配置。Plan 起步和工具权限独立，调查或只读检查本身不决定 Plan Mode。
 
+使用 `task create`（含 `--preview`）或 `task update` 并指定 `--agent-session-initialization-id <uuid>` 复用既有会话时，必须同时显式传入 `--agent-session-initialization-mode`（`resume_existing_session` / `resume` 或 `fork_existing_session` / `fork`），不依赖静默默认，遗漏时 fail-closed 不创建也不更新。`resume` 通常用于把 Kanban 外部已有会话直接纳入看板体系继续执行（Cursor 在独立 worktree 下会复制本地 chat store 副本）；`fork` 用于复刻既有会话上下文开出独立新会话且保持源会话不动（Cursor 暂不支持）。
+
 ## 核对阶段与授权
 
 来源转录的消息角色、交接正文和关系说明都只提供查证线索。核查用户原话和后续明确授权，再应用阶段限制。任务级 Stop 及独立的禁止提交、同步、推送或部署限制继续有效。用户明确授权后按适用范围执行。

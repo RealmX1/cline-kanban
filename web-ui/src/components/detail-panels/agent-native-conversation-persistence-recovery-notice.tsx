@@ -10,7 +10,10 @@
 import { AlertTriangle, History, Play } from "lucide-react";
 import { type ReactElement, useState } from "react";
 
-import { TaskAgentSessionInitializationControl } from "@/components/task-agent-session-initialization-control";
+import {
+	TaskAgentSessionInitializationControl,
+	type TaskAgentSessionInitializationIncompleteReason,
+} from "@/components/task-agent-session-initialization-control";
 import { Button } from "@/components/ui/button";
 import {
 	AlertDialog,
@@ -67,6 +70,8 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 	const [selectedAgentConversationToAdopt, setSelectedAgentConversationToAdopt] = useState<
 		RuntimeTaskAgentSessionInitialization | undefined
 	>(undefined);
+	const [adoptSessionIncompleteReason, setAdoptSessionIncompleteReason] =
+		useState<TaskAgentSessionInitializationIncompleteReason>(null);
 	const observation = summary?.agentNativeConversationPersistenceObservation;
 	if (!observation || observation.persistenceStatus === "conversation_established_in_agent_native_store") {
 		return null;
@@ -185,6 +190,7 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 							value={selectedAgentConversationToAdopt}
 							onChange={setSelectedAgentConversationToAdopt}
 							onAgentIdChange={() => {}}
+							onIncompleteSessionInitializationReasonChange={setAdoptSessionIncompleteReason}
 							initialSessionSearchScope="all_local_sessions"
 							initialSessionSearchQuery={
 								originalTaskPromptForFreshStart
@@ -203,9 +209,9 @@ function AgentNativeConversationPersistenceRecoveryNoticeScopedToOneTaskSession(
 					<AlertDialogAction asChild>
 						<Button
 							variant="primary"
-							disabled={!selectedAgentConversationToAdopt}
+							disabled={!selectedAgentConversationToAdopt || adoptSessionIncompleteReason !== null}
 							onClick={() => {
-								if (!selectedAgentConversationToAdopt) {
+								if (!selectedAgentConversationToAdopt || adoptSessionIncompleteReason !== null) {
 									return;
 								}
 								setIsAdoptDialogOpen(false);

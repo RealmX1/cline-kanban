@@ -53,6 +53,11 @@ import { createTrpcInternalServerErrorDiagnosticLogger } from "./trpc-internal-s
 // - 带 Origin 头的请求一律拒绝：实例间请求由 runtime 发出、不带 Origin，浏览器因此无法跨站冒用令牌。
 // - 只挂 tRPC（以及后续阶段的状态流与终端升级），不提供静态页面，也不接受口令会话 cookie。
 // - 鉴权结果作为来访身份进 tRPC 上下文，由基座中间件按分类表逐 procedure 默认拒绝。
+
+// 对端入口 HTTP/HTTPS 长连接空闲保持时长：Node 默认仅 5 秒，在跨洋/DERP 链路下会导致客户端连接池
+// 每次闲置 5 秒就被对端踢断并重走数秒冷 TLS 握手；延长至 90 秒可让连续操作与轮询持续复用暖套接字。
+export const PEER_KANBAN_INSTANCE_INGRESS_KEEP_ALIVE_TIMEOUT_MS = 90_000;
+export const PEER_KANBAN_INSTANCE_INGRESS_HEADERS_TIMEOUT_MS = 95_000;
 // - 请求里的页面 nonce 与 CLI 声明头不被采信（上下文里合成为 absent）：它们指向来访实例的本地状态，
 //   在本机解析会按撞号的 workspace / task ID 误归到别的卡。
 // 入口从不把请求再转给第三个实例。
@@ -862,6 +867,8 @@ export function createPeerKanbanInstanceIngressServerManager(deps: {
 					requestListener,
 				)
 			: createHttpServer(requestListener);
+		server.keepAliveTimeout = PEER_KANBAN_INSTANCE_INGRESS_KEEP_ALIVE_TIMEOUT_MS;
+		server.headersTimeout = PEER_KANBAN_INSTANCE_INGRESS_HEADERS_TIMEOUT_MS;
 		const trackConnectedSocket = (socket: Socket) => {
 			connectedSockets.add(socket);
 			socket.once("close", () => connectedSockets.delete(socket));

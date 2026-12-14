@@ -111,6 +111,51 @@ describe("resolvePostDeployVerificationWorkspaceIdShownForBoardOrSingleProjectSc
 			).toBe("project-without-deploys");
 		}
 	});
+
+	it("远端限定项目 ID（<peer>~<ws>）在所有范围与回落路径下绝不被选作本机 PDV workspace", () => {
+		const peerWorkspaceId = "kimqcvgglqm5~lease-your-mac";
+		const availableWithPeer = new Set([...ALL_REGISTERED_PROJECTS_AVAILABLE, peerWorkspaceId]);
+
+		// 单项目范围停在远端项目 -> null。
+		expect(
+			resolvePostDeployVerificationWorkspaceIdShownForBoardOrSingleProjectScope({
+				selectedBoardOrSingleProjectScope: "single_project_scope",
+				currentProjectRuntimeWorkspaceId: peerWorkspaceId,
+				workspacesHavingPostDeployVerificationDeploymentGroups: CLINE_KANBAN_THEN_OTHER_DEPLOYED_PROJECT,
+				availableRegisteredProjectIds: availableWithPeer,
+			}),
+		).toBeNull();
+
+		// All projects 列表尚未加载过时也不得返回远端 ID -> null。
+		expect(
+			resolvePostDeployVerificationWorkspaceIdShownForBoardOrSingleProjectScope({
+				selectedBoardOrSingleProjectScope: "board_scope_all_projects",
+				currentProjectRuntimeWorkspaceId: peerWorkspaceId,
+				workspacesHavingPostDeployVerificationDeploymentGroups: null,
+				availableRegisteredProjectIds: availableWithPeer,
+			}),
+		).toBeNull();
+
+		// All projects 无任何本机部署组回落 -> null（不回落到远端项目）。
+		expect(
+			resolvePostDeployVerificationWorkspaceIdShownForBoardOrSingleProjectScope({
+				selectedBoardOrSingleProjectScope: "board_scope_all_projects",
+				currentProjectRuntimeWorkspaceId: peerWorkspaceId,
+				workspacesHavingPostDeployVerificationDeploymentGroups: [],
+				availableRegisteredProjectIds: availableWithPeer,
+			}),
+		).toBeNull();
+
+		// All projects 有本机已部署项目时仍正常选本机最近部署的项目。
+		expect(
+			resolvePostDeployVerificationWorkspaceIdShownForBoardOrSingleProjectScope({
+				selectedBoardOrSingleProjectScope: "board_scope_all_projects",
+				currentProjectRuntimeWorkspaceId: peerWorkspaceId,
+				workspacesHavingPostDeployVerificationDeploymentGroups: CLINE_KANBAN_THEN_OTHER_DEPLOYED_PROJECT,
+				availableRegisteredProjectIds: availableWithPeer,
+			}),
+		).toBe("cline-kanban");
+	});
 });
 
 describe("resolvePostDeployVerificationPanelTaskCardBoardSource", () => {

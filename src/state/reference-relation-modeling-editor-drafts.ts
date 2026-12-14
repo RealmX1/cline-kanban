@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { looksLikePeerKanbanInstanceQualifiedWorkspaceId } from "../core/peer-kanban-instance-qualified-workspace-id";
 import {
 	type ReferenceRelationModelingEditorDraft,
 	referenceRelationModelingEditorDraftSchema,
@@ -10,6 +11,9 @@ import { getWorkspaceDirectoryPath } from "./workspace-state";
 
 const draftsSchema = z.record(z.string(), referenceRelationModelingEditorDraftSchema);
 function draftsPath(workspaceId: string) {
+	if (looksLikePeerKanbanInstanceQualifiedWorkspaceId(workspaceId)) {
+		throw new Error("不能以带实例前缀的跨实例项目标识拼入本机草稿路径。");
+	}
 	return join(getWorkspaceDirectoryPath(workspaceId), "reference-relation-modeling-editor-drafts.json");
 }
 async function readDrafts(workspaceId: string) {

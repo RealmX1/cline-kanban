@@ -165,4 +165,28 @@ describe("useProjectNavigation handleAddProjectSuccess 完成时机", () => {
 		expect(rejectedError).not.toBeNull();
 		expect((rejectedError as Error | null)?.message).toContain("界面切换至新工作区超时");
 	});
+
+	it("F5：本机无注册项目但存在其他远端项目时，请求已消失的远端项目收到 currentProjectId=null 后自动切到存活项目不卡加载", async () => {
+		window.history.replaceState(null, "", "/kimqcvgglqm5~removed-project");
+		streamMockState.currentProjectId = null;
+		streamMockState.projects = [makeProjectSummary("0wooj2qgl094~other-peer-proj", "Other Peer", "/remote/other")];
+		streamMockState.workspaceState = null;
+		streamMockState.hasReceivedSnapshot = true;
+
+		let nav!: UseProjectNavigationResult;
+		function Harness({ tick }: { tick: number }) {
+			nav = useProjectNavigation({
+				onProjectSwitchStart: vi.fn(),
+				onTaskSessionSummaries: vi.fn(),
+			});
+			return <div data-tick={tick} />;
+		}
+
+		await act(async () => {
+			root.render(<Harness tick={0} />);
+		});
+
+		expect(nav.requestedProjectId).toBe("0wooj2qgl094~other-peer-proj");
+		window.history.replaceState(null, "", "/");
+	});
 });

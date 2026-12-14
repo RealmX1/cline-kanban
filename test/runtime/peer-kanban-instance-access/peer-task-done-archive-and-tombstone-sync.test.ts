@@ -213,7 +213,8 @@ async function setupDoneAndTombstoneHarness() {
 	};
 }
 
-describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵卡）", () => {
+// 含真实 Git 工作树创建与 5 次串联 waitFor（每次 20s，合计 100s），外层预算须闭合覆盖全部内部等待与 Git/清理耗时。
+describe("Done 只读归档与 B→A 墓碑终态同步（消除 Review 幽灵卡）", { timeout: 120_000 }, () => {
 	it("Done 只读归档无工作树、不依赖 baseRef、脱敏 archiveDirectory，且 Claude 无工作树只读导入无 ENOENT", async () => {
 		const env = await setupDoneAndTombstoneHarness();
 		const taskId = "don01";

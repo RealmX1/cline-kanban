@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME } from "../../src/core/quota-blind-environment-scrubbing";
 import {
 	type CleanCandidateTreeSnapshot,
 	captureCleanCandidateTreeSnapshot,
@@ -372,6 +373,7 @@ function createIsolatedChildTestEnvironment(
 			isolatedHomeDirectoryPath,
 			"isolated-inter-work-unit-relation-ledger",
 		),
+		[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME]: "1",
 	};
 }
 

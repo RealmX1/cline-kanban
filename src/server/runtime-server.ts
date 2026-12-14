@@ -46,6 +46,7 @@ import {
 	looksLikePeerKanbanInstanceQualifiedWorkspaceId,
 	parsePeerKanbanInstanceQualifiedWorkspaceId,
 } from "../core/peer-kanban-instance-qualified-workspace-id";
+import { KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME } from "../core/quota-blind-environment-scrubbing";
 import { resolveHookReviewLifecyclePromptSubmissionOrdering } from "../core/recoverable-hook-review-lifecycle-event";
 import { ensureRuntimeBoundKanbanCliExecutable } from "../core/runtime-bound-kanban-cli-executable";
 import {
@@ -1184,6 +1185,8 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 	const subscriptionQuotaForecastService = new SubscriptionQuotaForecastService({
 		localInstanceId: persistentLocalInstanceIdentity?.persistentKanbanInstanceId ?? "local-kanban-instance",
 		localInstanceDisplayName: persistentLocalInstanceIdentity?.displayName ?? "本机 Kanban",
+		disableAutomaticBackgroundPolling:
+			process.env[KANBAN_QUOTA_DISABLE_BACKGROUND_POLLING_FOR_TESTS_ENV_NAME] === "1",
 		onGatedForecastRevisionUpdated: (revision) => {
 			deps.runtimeStateHub.broadcastSubscriptionQuotaForecastUpdated?.(revision);
 		},

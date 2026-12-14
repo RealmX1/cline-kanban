@@ -719,4 +719,81 @@ describe("useTaskSpotlightSearchController", () => {
 			betaResult && get().resolveResultRowDisplayContext(betaResult.document).agentConversationProgressAtEpochMs,
 		).toBe(500);
 	});
+
+	it("未水合时不将旧项目的 board 冠名为新当前项目，开启跨项目搜索也不出现重复幻影卡片", () => {
+		const staleLocalBoard = baseProps().board;
+		const realLocalDocuments = buildTaskBoardSearchDocuments(staleLocalBoard, {
+			projectId: "cline-kanban",
+			projectName: "cline-kanban",
+		});
+		crossProjectIndexMock.documents = realLocalDocuments;
+
+		const { get } = renderController(
+			baseProps({
+				// board 仍是旧项目 cline-kanban 的卡片，但 currentProjectId/Name 已切到未水合的对端项目 lease-your-mac。
+				board: staleLocalBoard,
+				currentProjectId: "kimqcvgglqm5~lease-your-mac",
+				currentProjectName: "lease-your-mac",
+				isCurrentProjectBoardHydrated: false,
+				taskSessionSummariesByTaskId: {
+					"task-alpha": sessionSummaryWithAgentConversationProgress("task-alpha", 999),
+				},
+				crossProjectExcludeProjectIds: new Set(["kimqcvgglqm5~lease-your-mac"]),
+			}),
+		);
+
+		act(() => get().open());
+		// 仅搜当前项目时：未水合的旧 board 不得被冠名为 lease-your-mac。
+		expect(get().results).toEqual([]);
+
+		// 开启跨项目搜索：每个既有任务只以真实所属项目 cline-kanban 出现一次，绝不出现 lease-your-mac 幻影卡。
+		act(() => get().setIncludeOtherProjects(true));
+		expect(get().results.every((result) => result.document.projectId === "cline-kanban")).toBe(true);
+		expect(get().results.some((result) => result.document.projectId === "kimqcvgglqm5~lease-your-mac")).toBe(false);
+		expect(get().results).toHaveLength(realLocalDocuments.length);
+		// 未水合时不叠加旧项目的会话覆盖层。
+		const alphaResult = get().results.find((result) => result.document.taskId === "task-alpha");
+		expect(alphaResult).toBeDefined();
+		expect(
+			alphaResult && get().resolveResultRowDisplayContext(alphaResult.document).agentConversationProgressAtEpochMs,
+		).toBeNull();
+	});
+
+	it("F7：未水合且跨项目索引返回当前项目文档时，会话状态筛选将其归为不可观测而非 no_live_session", () => {
+		const crossProjectCurrentDocs = buildTaskBoardSearchDocuments(
+			{
+				columns: [
+					{ id: "backlog", title: "Backlog", cards: [card("task-running", "Running task", "active work")] },
+					{ id: "in_progress", title: "In Progress", cards: [] },
+					{ id: "review", title: "Review", cards: [] },
+					{ id: "validation", title: "Validation", cards: [] },
+					{ id: "trash", title: "Done", cards: [] },
+				],
+			},
+			{ projectId: "proj-b", projectName: "Project B" },
+		);
+		crossProjectIndexMock.documents = crossProjectCurrentDocs;
+
+		const { get } = renderController(
+			baseProps({
+				board: baseProps().board,
+				currentProjectId: "proj-b",
+				currentProjectName: "Project B",
+				isCurrentProjectBoardHydrated: false,
+				crossProjectExcludeProjectIds: new Set(),
+			}),
+		);
+
+		act(() => get().open());
+		act(() => get().setIncludeOtherProjects(true));
+		act(() =>
+			get().setFilterSelection({
+				...get().filterSelection,
+				selectedSessionActivityCategories: new Set(["no_live_session"]),
+			}),
+		);
+
+		expect(get().results).toEqual([]);
+		expect(get().resultCountExcludedBecauseSessionActivityIsNotObservable).toBe(1);
+	});
 });
