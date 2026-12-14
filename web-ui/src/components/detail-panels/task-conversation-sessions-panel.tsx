@@ -497,13 +497,16 @@ export function TaskConversationSessionsPanel({
 											: "尚未发送消息")}
 								</p>
 								<p className="mt-1 text-[11px] text-text-tertiary">
-									{metadata.contextSourceTaskConversationSessionId
-										? `继承自会话 ${metadata.contextSourceTaskConversationSessionId}`
-										: metadata.taskConversationSessionContextSource === "forked_from_main_current_turn"
-											? `Forked from main · ${turnsAgo} turns ago`
-											: metadata.creatorTaskConversationSessionId
-												? `全新上下文 · 创建者 ${metadata.creatorTaskConversationSessionId}`
-												: `Started from scratch · ${turnsAgo} turns ago`}
+									{metadata.taskConversationSessionContextSource === "extracted_from_main_session" ||
+									metadata.taskConversationSessionContextSource === "extracted_from_creator_session"
+										? `提取关键上下文 · 来源 ${metadata.contextSourceTaskConversationSessionId ?? "上游会话"}`
+										: metadata.contextSourceTaskConversationSessionId
+											? `继承自会话 ${metadata.contextSourceTaskConversationSessionId}`
+											: metadata.taskConversationSessionContextSource === "forked_from_main_current_turn"
+												? `Forked from main · ${turnsAgo} turns ago`
+												: metadata.creatorTaskConversationSessionId
+													? `全新上下文 · 创建者 ${metadata.creatorTaskConversationSessionId}`
+													: `Started from scratch · ${turnsAgo} turns ago`}
 								</p>
 							</button>
 							{workspaceId && taskCard && !isTaskAgentExecutionDisabled && (

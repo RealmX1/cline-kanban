@@ -5,6 +5,15 @@ import {
 	readTranscriptRecord,
 } from "../agent-session-history/bounded-agent-transcript-reader";
 import { projectCodexUserQuestionTranscriptLines } from "../agent-session-history/codex-user-question-transcript-recovery";
+import {
+	isAbortedCodexDecisionResultRecord,
+	parseTranscriptToSessionExtractionTrace,
+	toSessionContextCoreHarnessKind,
+} from "../agent-session-history/session-context-core-transcript-bridge";
+import {
+	isZstdCompressedFile,
+	readTranscriptTailMaybeCompressed,
+} from "../agent-session-history/session-progressive-context-bundle";
 import { extractSubmittedUserPromptFromTranscriptRecord } from "../agent-session-history/task-user-prompt-history-for-draft-usage";
 
 export interface IndependentTaskCreationContextMessage {
@@ -31,221 +40,410 @@ function textBlocks(value: unknown): string {
 		.join("\n");
 }
 
-function parseObject(value: unknown): Record<string, unknown> | null {
-	if (typeof value !== "string") return readTranscriptRecord(value);
-	try {
-		return readTranscriptRecord(JSON.parse(value));
-	} catch {
-		return null;
+function recordMetadataAt(
+	agentId: string,
+	record: Record<string, unknown> | undefined,
+	referencePrefix: string,
+	lineNumber: number,
+): { reference: string; submittedAt: number | null; nativeMessageId: string | null } {
+	const payload = (record ? readTranscriptRecord(record.payload) : null) ?? record ?? {};
+	const rawTime = record?.timestamp ?? record?.createdAt ?? record?.created_at;
+	const timestamp =
+		typeof rawTime === "number" ? rawTime : typeof rawTime === "string" ? Date.parse(rawTime) : Number.NaN;
+	const nativeMessageId =
+		typeof record?.uuid === "string"
+			? record.uuid
+			: typeof payload.id === "string"
+				? payload.id
+				: agentId === "antigravity" && typeof record?.step_index === "number"
+					? String(record.step_index)
+					: null;
+	return {
+		reference: `${referencePrefix}:${lineNumber}`,
+		submittedAt: Number.isFinite(timestamp) ? timestamp : null,
+		nativeMessageId,
+	};
+}
+
+function isAbortedOrCancelledDecisionRecord(record: Record<string, unknown> | undefined): boolean {
+	if (!record) return false;
+	if (isAbortedCodexDecisionResultRecord(record)) return true;
+	const payload = readTranscriptRecord(record.payload) ?? record;
+	if (
+		payload.aborted === true ||
+		payload.cancelled === true ||
+		payload.canceled === true ||
+		payload.status === "aborted" ||
+		payload.status === "cancelled" ||
+		payload.status === "canceled"
+	) {
+		return true;
 	}
+	const toolUseResult = readTranscriptRecord(record.toolUseResult);
+	return Boolean(
+		toolUseResult &&
+			(toolUseResult.aborted === true ||
+				toolUseResult.cancelled === true ||
+				toolUseResult.canceled === true ||
+				toolUseResult.status === "aborted" ||
+				toolUseResult.status === "cancelled" ||
+				toolUseResult.status === "canceled"),
+	);
 }
 
-function submittedQuestionAnswers(result: Record<string, unknown> | null) {
-	if (!result || result.aborted === true || result.cancelled === true) return null;
-	const answers = readTranscriptRecord(result.answers);
-	const hasText = (value: unknown) => typeof value === "string" && value.trim().length > 0;
-	return answers &&
-		Object.values(answers).some((value) => {
-			const strings = readTranscriptRecord(value)?.answers;
-			return hasText(value) || (Array.isArray(strings) && strings.some(hasText));
-		})
-		? answers
-		: null;
+function isClaudeValidUserPlanApprovalRecord(record: Record<string, unknown> | undefined): boolean {
+	if (!record) return false;
+	const payload = readTranscriptRecord(record.payload) ?? record;
+	const message = readTranscriptRecord(payload.message) ?? payload;
+	if (record.type !== "user" || message.role !== "user") return false;
+	const blocks = Array.isArray(message.content) ? message.content : [];
+	return blocks.some((block) => {
+		const b = readTranscriptRecord(block);
+		return b?.type === "tool_result" && b.is_error !== true;
+	});
 }
 
-/** 保留真人决定；普通工具输出只保留能回到原始转录的引用。 */
+function formatStructuredDecisionAnswerForIndependentContext(
+	questions: ReadonlyArray<{
+		id: string;
+		questionText: string;
+		selectedOptionLabels: readonly string[];
+		freeTextNote: string | null;
+		rawAnswerText: string | null;
+	}>,
+): string | null {
+	const entries: Record<string, { answers: string[]; user_note?: string }> = {};
+	let hasAnyAnswer = false;
+	for (const q of questions) {
+		const answers = q.selectedOptionLabels.map((s) => s.trim()).filter(Boolean);
+		const note = q.freeTextNote?.trim() || null;
+		if (answers.length === 0 && !note && q.rawAnswerText?.trim()) {
+			answers.push(q.rawAnswerText.trim());
+		}
+		if (answers.length > 0 || note) {
+			hasAnyAnswer = true;
+			entries[q.id || q.questionText] = {
+				answers,
+				...(note ? { user_note: note } : {}),
+			};
+		}
+	}
+	return hasAnyAnswer ? JSON.stringify(entries) : null;
+}
+
+/** 保留真人决定；普通工具输出只保留能回到原始转录的引用（由 deterministic-session-context-core 单源驱动）。 */
 export function projectIndependentTaskCreationTranscript(
 	agentId: string,
 	records: readonly Record<string, unknown>[],
 	referencePrefix = "transcript",
 	sourceLineNumbers?: readonly number[],
 ): IndependentTaskCreationContextMessage[] {
-	const messages: IndependentTaskCreationContextMessage[] = [];
-	const questionCallIds = new Set<string>();
-	const claudePlanApprovalCallIds = new Set<string>();
-	const answeredDecisionCallIds = new Set<string>();
-	const codexQuestionCallIds = new Set(
-		records.flatMap((record) => {
-			const payload = readTranscriptRecord(record.payload);
-			return payload?.type === "function_call" &&
-				payload.name === "request_user_input" &&
-				typeof payload.call_id === "string"
-				? [payload.call_id]
-				: [];
-		}),
-	);
-	const recoveredCodexQuestions = new Map(
-		(agentId === "codex"
-			? projectCodexUserQuestionTranscriptLines(
-					records
-						.filter((record) => {
-							const payload = readTranscriptRecord(record.payload);
-							return (
-								record.type === "session_meta" ||
-								(typeof payload?.call_id === "string" && codexQuestionCallIds.has(payload.call_id))
-							);
-						})
-						.map((record) => JSON.stringify(record)),
-				)
-			: []
-		).map((exchange) => [exchange.callId, exchange]),
-	);
-	let lastEnvelopeKind = "";
-	for (const [index, record] of records.entries()) {
-		if (record.isSidechain === true) continue;
-		const payload = readTranscriptRecord(record.payload) ?? record;
-		const message = readTranscriptRecord(payload.message) ?? payload;
-		const reference = `${referencePrefix}:${sourceLineNumbers?.[index] ?? index + 1}`;
-		const rawTime = record.timestamp ?? record.createdAt ?? record.created_at;
-		const timestamp =
-			typeof rawTime === "number" ? rawTime : typeof rawTime === "string" ? Date.parse(rawTime) : Number.NaN;
-		const nativeMessageId =
-			typeof record.uuid === "string"
-				? record.uuid
-				: typeof payload.id === "string"
-					? payload.id
-					: agentId === "antigravity" && typeof record.step_index === "number"
-						? String(record.step_index)
-						: null;
-		const append = (role: IndependentTaskCreationContextMessage["role"], text: string) => {
-			if (!text.trim()) return;
-			const previous = messages.at(-1);
-			// Codex 同一次消息可同时存在 event_msg 和 response_item；不合并真人重复提交的不同消息。
-			if (
-				agentId === "codex" &&
-				previous?.role === role &&
-				previous.text === text &&
-				lastEnvelopeKind !== record.type &&
-				["event_msg", "response_item"].includes(String(record.type))
-			) {
-				lastEnvelopeKind = String(record.type);
-				return;
-			}
-			messages.push({
-				role,
-				text,
-				reference,
-				submittedAt: Number.isFinite(timestamp) ? timestamp : null,
-				nativeMessageId,
-			});
-			lastEnvelopeKind = String(record.type ?? "");
-		};
-		if (agentId === "antigravity") {
-			if (record.source === "USER_EXPLICIT" && record.type === "USER_INPUT") {
-				const user = extractSubmittedUserPromptFromTranscriptRecord("antigravity", record);
-				if (user) append("user", user.text);
-				continue;
-			}
-			if (record.source === "MODEL" && record.type === "PLANNER_RESPONSE") {
-				if (typeof record.content === "string" && record.content.trim()) {
-					append("assistant", record.content);
-				}
-				if (Array.isArray(record.tool_calls)) {
-					for (const rawCall of record.tool_calls) {
-						const call = readTranscriptRecord(rawCall);
-						if (!call) continue;
-						const toolName = typeof call.name === "string" && call.name.trim() ? call.name : "";
-						if (toolName === "ask_question") {
-							const rawArgs = call.args ?? call.arguments ?? call.input;
-							append("assistant", JSON.stringify(parseObject(rawArgs) ?? {}));
-						} else {
-							append("tool_reference", `工具调用 ${toolName}；原文引用 ${reference}`);
-						}
-					}
-				}
-				continue;
-			}
-			if (record.source === "MODEL" && record.type === "GENERIC") {
-				const hasContent = typeof record.content === "string" && record.content.trim().length > 0;
-				const hasError = typeof record.error === "string" && record.error.trim().length > 0;
-				if (hasContent || hasError) {
-					append("tool_reference", `工具结果原文引用 ${reference}`);
-				}
-				continue;
-			}
-			continue;
-		}
-		const user = extractSubmittedUserPromptFromTranscriptRecord(agentId, record);
-		if (user) append("user", user.text);
-		if (message.role === "assistant" || (record.type === "event_msg" && payload.type === "agent_message")) {
-			append("assistant", textBlocks(message.content ?? payload.message));
-		}
-		const blocks = Array.isArray(message.content) ? message.content : [payload];
-		for (const block of blocks) {
-			const tool = readTranscriptRecord(block);
-			if (!tool) continue;
-			const callId = String(tool.call_id ?? tool.id ?? tool.tool_use_id ?? "");
-			if (["function_call", "tool_use"].includes(String(tool.type))) {
-				if (["request_user_input", "AskUserQuestion"].includes(String(tool.name))) {
-					questionCallIds.add(callId);
-					append("assistant", JSON.stringify(parseObject(tool.arguments ?? tool.input) ?? {}));
-				} else if (
-					agentId === "claude" &&
-					record.type === "assistant" &&
-					tool.type === "tool_use" &&
-					tool.name === "ExitPlanMode" &&
-					callId
-				) {
-					claudePlanApprovalCallIds.add(callId);
-					append("assistant", JSON.stringify(parseObject(tool.input) ?? {}));
-				} else append("tool_reference", `工具调用 ${String(tool.name ?? "")}；原文引用 ${reference}`);
-			}
-			if (["function_call_output", "tool_result"].includes(String(tool.type))) {
-				const result = parseObject(tool.output ?? tool.content);
-				const answers = submittedQuestionAnswers(result);
-				// 沿用 Claude 计划状态探针的判据：已配对的主链 ExitPlanMode 用户回执没有 is_error 才代表批准。
-				if (
-					agentId === "claude" &&
-					record.type === "user" &&
-					message.role === "user" &&
-					tool.type === "tool_result" &&
-					claudePlanApprovalCallIds.has(callId) &&
-					tool.is_error !== true &&
-					!answeredDecisionCallIds.has(callId)
-				) {
-					append("user", textBlocks(tool.content) || "用户已批准计划（Claude ExitPlanMode 成功回执）。");
-					answeredDecisionCallIds.add(callId);
-				} else if (questionCallIds.has(callId) && answers && !answeredDecisionCallIds.has(callId)) {
-					append("user", JSON.stringify(answers));
-					answeredDecisionCallIds.add(callId);
-				} else append("tool_reference", `工具结果原文引用 ${reference}`);
-			}
-		}
-		const userDecision = readTranscriptRecord(record.toolUseResult);
-		const decisionCallId = blocks.flatMap((block) => {
-			const result = readTranscriptRecord(block);
-			return result?.type === "tool_result" && questionCallIds.has(String(result.tool_use_id ?? ""))
-				? [String(result.tool_use_id)]
-				: [];
-		})[0];
-		const decisionAnswers = submittedQuestionAnswers(userDecision);
-		if (decisionCallId && decisionAnswers && !answeredDecisionCallIds.has(decisionCallId)) {
-			append("user", JSON.stringify(decisionAnswers));
-			answeredDecisionCallIds.add(decisionCallId);
-		}
-		if (
-			record.type === "retained_context" &&
-			payload.type === "verified_answer" &&
-			typeof payload.call_id === "string" &&
-			!answeredDecisionCallIds.has(payload.call_id)
-		) {
-			const exchange = recoveredCodexQuestions.get(payload.call_id);
-			if (
-				exchange?.resolution?.resolutionKind === "answered_in_agent_terminal" &&
-				exchange.resolvedAt === timestamp
-			) {
-				append("user", JSON.stringify(exchange.resolution.answersForQuestions));
-				answeredDecisionCallIds.add(payload.call_id);
+	const keptEntries: Array<{ record: Record<string, unknown>; originalLineNumber: number }> = [];
+	for (let index = 0; index < records.length; index += 1) {
+		const record = records[index];
+		if (!record || record.isSidechain === true) continue;
+		keptEntries.push({
+			record,
+			originalLineNumber: sourceLineNumbers?.[index] ?? index + 1,
+		});
+	}
+	if (keptEntries.length === 0) return [];
+
+	// 兼容 Kanban 专有扩展：Codex 重启前写入的 retained_context / verified_answer 真人答案。
+	const recoveredCodexQuestions = new Map<
+		string,
+		ReturnType<typeof projectCodexUserQuestionTranscriptLines>[number]
+	>();
+	if (agentId === "codex") {
+		const codexQuestionCallIds = new Set(
+			keptEntries.flatMap(({ record }) => {
+				const payload = readTranscriptRecord(record.payload);
+				return payload?.type === "function_call" &&
+					payload.name === "request_user_input" &&
+					typeof payload.call_id === "string"
+					? [payload.call_id]
+					: [];
+			}),
+		);
+		if (codexQuestionCallIds.size > 0) {
+			const recovered = projectCodexUserQuestionTranscriptLines(
+				keptEntries
+					.filter(({ record }) => {
+						const payload = readTranscriptRecord(record.payload);
+						return (
+							record.type === "session_meta" ||
+							(typeof payload?.call_id === "string" && codexQuestionCallIds.has(payload.call_id))
+						);
+					})
+					.map(({ record }) => JSON.stringify(record)),
+			);
+			for (const exchange of recovered) {
+				recoveredCodexQuestions.set(exchange.callId, exchange);
 			}
 		}
 	}
-	return messages;
+
+	const harness = toSessionContextCoreHarnessKind(agentId);
+	if (harness) {
+		const jsonlText = keptEntries.map(({ record }) => JSON.stringify(record)).join("\n");
+		const trace = parseTranscriptToSessionExtractionTrace({
+			jsonlText,
+			agentId,
+			sourceFile: `${referencePrefix}.jsonl`,
+			projectionOptions: {
+				redactSecrets: false,
+				keepSubstantiveMidTurnInLevel0: true,
+				hideProgrammaticInjectionsInCondensed: false,
+			},
+		});
+		if (trace) {
+			const projectedWithOrder: Array<{
+				sortLine: number;
+				sortSub: number;
+				message: IndependentTaskCreationContextMessage;
+			}> = [];
+			const answeredDecisionCallIds = new Set<string>();
+			const consumedResultLines = new Set<number>();
+			let seq = 0;
+			const pushAtLine = (
+				keptLineOneBased: number,
+				role: IndependentTaskCreationContextMessage["role"],
+				text: string,
+			) => {
+				if (!text.trim()) return;
+				const entry = keptEntries[keptLineOneBased - 1];
+				if (!entry) return;
+				const meta = recordMetadataAt(agentId, entry.record, referencePrefix, entry.originalLineNumber);
+				seq += 1;
+				projectedWithOrder.push({
+					sortLine: keptLineOneBased,
+					sortSub: seq,
+					message: {
+						role,
+						text,
+						...meta,
+					},
+				});
+			};
+
+			for (const item of trace.canonicalItems) {
+				switch (item.kind) {
+					case "user_prompt": {
+						pushAtLine(item.sourceSpan.startLine, "user", item.text);
+						break;
+					}
+					case "assistant_message": {
+						pushAtLine(item.sourceSpan.startLine, "assistant", item.text);
+						break;
+					}
+					case "structured_user_decision": {
+						pushAtLine(
+							item.sourceSpan.startLine,
+							"assistant",
+							JSON.stringify({
+								questions: item.questions.map((q) => ({
+									id: q.id,
+									header: q.header,
+									question: q.questionText,
+									options: q.options,
+								})),
+							}),
+						);
+						const endEntry = keptEntries[item.sourceSpan.endLine - 1];
+						const isAborted = isAbortedOrCancelledDecisionRecord(endEntry?.record);
+						if (item.resolutionState === "answered" && !isAborted) {
+							const answerText = formatStructuredDecisionAnswerForIndependentContext(item.questions);
+							if (answerText) {
+								pushAtLine(item.sourceSpan.endLine, "user", answerText);
+								if (item.toolCallId) answeredDecisionCallIds.add(item.toolCallId);
+								if (item.sourceSpan.endLine > item.sourceSpan.startLine) {
+									consumedResultLines.add(item.sourceSpan.endLine);
+								}
+							}
+						} else if (
+							item.resolutionState === "user_rejected_without_answering" &&
+							item.followupPromptExcerpt?.trim()
+						) {
+							pushAtLine(item.sourceSpan.endLine, "user", item.followupPromptExcerpt.trim());
+							if (item.sourceSpan.endLine > item.sourceSpan.startLine) {
+								consumedResultLines.add(item.sourceSpan.endLine);
+							}
+						}
+						break;
+					}
+					case "plan_lifecycle_event": {
+						const planBody = item.planText?.trim() ?? "";
+						if (planBody) {
+							pushAtLine(item.sourceSpan.startLine, "assistant", planBody);
+						}
+						const endEntry = keptEntries[item.sourceSpan.endLine - 1];
+						if (
+							item.stage === "approved" &&
+							(agentId !== "claude" || isClaudeValidUserPlanApprovalRecord(endEntry?.record))
+						) {
+							pushAtLine(
+								item.sourceSpan.endLine,
+								"user",
+								item.approvalEvidence?.trim() || "用户已批准计划（Claude ExitPlanMode 成功回执）。",
+							);
+							if (item.toolCallId) answeredDecisionCallIds.add(item.toolCallId);
+							if (item.sourceSpan.endLine > item.sourceSpan.startLine) {
+								consumedResultLines.add(item.sourceSpan.endLine);
+							}
+						} else if (item.stage === "rejected_followup" && item.followupInstructionText?.trim()) {
+							pushAtLine(item.sourceSpan.endLine, "user", item.followupInstructionText.trim());
+							if (item.sourceSpan.endLine > item.sourceSpan.startLine) {
+								consumedResultLines.add(item.sourceSpan.endLine);
+							}
+						}
+						break;
+					}
+					case "tool_rejection_event": {
+						if (item.rejectionText?.trim()) {
+							pushAtLine(
+								item.sourceSpan.endLine,
+								"user",
+								`[拒绝工具 ${item.toolName}] ${item.rejectionText.trim()}`,
+							);
+							if (item.sourceSpan.endLine > item.sourceSpan.startLine) {
+								consumedResultLines.add(item.sourceSpan.endLine);
+							}
+						}
+						break;
+					}
+					case "tool_step": {
+						const callEntry = keptEntries[item.sourceSpan.startLine - 1];
+						if (callEntry) {
+							const callRef = `${referencePrefix}:${callEntry.originalLineNumber}`;
+							pushAtLine(
+								item.sourceSpan.startLine,
+								"tool_reference",
+								`工具调用 ${item.toolName}；原文引用 ${callRef}`,
+							);
+						}
+						const resultLine =
+							item.resultLineNumber ??
+							(item.sourceSpan.endLine > item.sourceSpan.startLine ? item.sourceSpan.endLine : null);
+						if (resultLine && resultLine !== item.sourceSpan.startLine && !consumedResultLines.has(resultLine)) {
+							const resultEntry = keptEntries[resultLine - 1];
+							if (resultEntry) {
+								const resultRef = `${referencePrefix}:${resultEntry.originalLineNumber}`;
+								pushAtLine(resultLine, "tool_reference", `工具结果原文引用 ${resultRef}`);
+								consumedResultLines.add(resultLine);
+							}
+						}
+						break;
+					}
+					default:
+						break;
+				}
+			}
+
+			// 补入未被工具结果记录覆盖的 Codex retained_context / verified_answer 及未配对孤立工具结果引用。
+			for (let idx = 0; idx < keptEntries.length; idx += 1) {
+				const lineOneBased = idx + 1;
+				const entry = keptEntries[idx];
+				if (!entry) continue;
+				const { record, originalLineNumber } = entry;
+				const payload = readTranscriptRecord(record.payload) ?? record;
+				if (
+					agentId === "codex" &&
+					record.type === "retained_context" &&
+					payload.type === "verified_answer" &&
+					typeof payload.call_id === "string" &&
+					!answeredDecisionCallIds.has(payload.call_id)
+				) {
+					const exchange = recoveredCodexQuestions.get(payload.call_id);
+					const meta = recordMetadataAt(agentId, record, referencePrefix, originalLineNumber);
+					if (
+						exchange?.resolution?.resolutionKind === "answered_in_agent_terminal" &&
+						exchange.resolvedAt === meta.submittedAt
+					) {
+						pushAtLine(lineOneBased, "user", JSON.stringify(exchange.resolution.answersForQuestions));
+						answeredDecisionCallIds.add(payload.call_id);
+					}
+					continue;
+				}
+				if (
+					!consumedResultLines.has(lineOneBased) &&
+					agentId === "codex" &&
+					payload.type === "function_call_output"
+				) {
+					const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+					if (!callId || !answeredDecisionCallIds.has(callId)) {
+						pushAtLine(
+							lineOneBased,
+							"tool_reference",
+							`工具结果原文引用 ${referencePrefix}:${originalLineNumber}`,
+						);
+						consumedResultLines.add(lineOneBased);
+					}
+				}
+				if (
+					!consumedResultLines.has(lineOneBased) &&
+					agentId === "antigravity" &&
+					record.source === "MODEL" &&
+					record.type === "GENERIC"
+				) {
+					const hasContent = typeof record.content === "string" && record.content.trim().length > 0;
+					const hasError = typeof record.error === "string" && record.error.trim().length > 0;
+					if (hasContent || hasError) {
+						pushAtLine(
+							lineOneBased,
+							"tool_reference",
+							`工具结果原文引用 ${referencePrefix}:${originalLineNumber}`,
+						);
+						consumedResultLines.add(lineOneBased);
+					}
+				}
+			}
+
+			projectedWithOrder.sort((a, b) => a.sortLine - b.sortLine || a.sortSub - b.sortSub);
+			return projectedWithOrder.map((entry) => entry.message);
+		}
+	}
+
+	// Cursor 等非核心包方言的最小回退投影。
+	const fallbackMessages: IndependentTaskCreationContextMessage[] = [];
+	for (const { record, originalLineNumber } of keptEntries) {
+		const payload = readTranscriptRecord(record.payload) ?? record;
+		const message = readTranscriptRecord(payload.message) ?? payload;
+		const meta = recordMetadataAt(agentId, record, referencePrefix, originalLineNumber);
+		const user = extractSubmittedUserPromptFromTranscriptRecord(agentId, record);
+		if (user?.text.trim()) {
+			fallbackMessages.push({ role: "user", text: user.text, ...meta });
+		}
+		if (message.role === "assistant") {
+			const text = textBlocks(message.content);
+			if (text.trim()) {
+				fallbackMessages.push({ role: "assistant", text, ...meta });
+			}
+		}
+	}
+	return fallbackMessages;
 }
 
 export async function readIndependentTaskCreationTranscript(path: string, agentId: string) {
 	const records: Record<string, unknown>[] = [];
 	const lineNumbers: number[] = [];
 	let lineNumber = 0;
+	if (path.endsWith(".zst") || (await isZstdCompressedFile(path))) {
+		const decoded = await readTranscriptTailMaybeCompressed({
+			filePath: path,
+			maxBytes: Number.MAX_SAFE_INTEGER,
+		});
+		if (decoded?.text) {
+			for (const line of decoded.text.split(/\r?\n/)) {
+				lineNumber += 1;
+				if (!line.trim()) continue;
+				const record = parseTranscriptJsonRecord(line);
+				if (!record) throw new Error("来源转录含不完整或损坏记录，请等当前回答完成后重试。");
+				records.push(record);
+				lineNumbers.push(lineNumber);
+			}
+		}
+		return projectIndependentTaskCreationTranscript(agentId, records, path, lineNumbers);
+	}
 	const reader = createInterface({ input: createReadStream(path), crlfDelay: Number.POSITIVE_INFINITY });
 	for await (const line of reader) {
 		lineNumber++;

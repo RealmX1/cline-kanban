@@ -668,6 +668,7 @@ describe.sequential("runtime-config auto agent selection", () => {
 				expect(reloaded.selectedAgentId).toBe("codex");
 				expect(reloaded.userInterfacePreferencesSharedAcrossBrowserOrigins).toEqual({
 					taskConversationTranscriptDocumentVisibility: null,
+					taskConversationTranscriptKeepSubstantiveAnalysisInLevel0: null,
 					taskProjectAssignmentAutomaticAnalysisEnabled: null,
 					newPeerSessionStartInPlanMode: null,
 					newByTheWaySessionStartInPlanMode: null,

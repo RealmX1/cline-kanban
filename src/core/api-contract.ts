@@ -939,6 +939,8 @@ export const runtimeTaskConversationSessionMetadataSchema = z.object({
 		"started_from_scratch",
 		"forked_from_main_current_turn",
 		"forked_from_conversation_session",
+		"extracted_from_main_session",
+		"extracted_from_creator_session",
 	]),
 	// 新记录分别保存创建者、实际历史来源及默认回报目标，切主或重启不能改写这些事实。
 	creatorTaskConversationSessionId: z.string().optional(),
@@ -946,7 +948,12 @@ export const runtimeTaskConversationSessionMetadataSchema = z.object({
 		.object({ sourceAgentId: z.string(), nativeSessionId: z.string(), transcriptPath: z.string().nullable() })
 		.optional(),
 	contextSourceTaskConversationSessionId: z.string().optional(),
-	contextSourceSelectionAtCreation: z.enum(["creator", "current_main", "fresh"]).optional(),
+	contextSourceSelectionAtCreation: z
+		.enum(["creator", "current_main", "fresh", "extracted_from_main", "extracted_from_creator"])
+		.optional(),
+	extractedContextBundleDirectoryPath: z.string().optional(),
+	extractedContextAsOf: z.number().optional(),
+	extractedContextProfile: z.string().optional(),
 	contextSourceNativeSessionIdentity: z
 		.object({
 			sourceAgentId: z.string(),
@@ -4784,6 +4791,7 @@ export const runtimeUserInterfacePreferencesSharedAcrossBrowserOriginsSchema = z
 		.enum(["conversation_only", "conversation_and_tools", "all_records"])
 		.nullable()
 		.optional(),
+	taskConversationTranscriptKeepSubstantiveAnalysisInLevel0: z.boolean().nullable().optional(),
 	newPeerSessionStartInPlanMode: z.boolean().nullable().optional(),
 	newByTheWaySessionStartInPlanMode: z.boolean().nullable().optional(),
 	// 创建、Backlog 保存和直接启动共享；旧配置缺失或 null 时均默认关闭。
@@ -5582,6 +5590,120 @@ export const runtimeTaskChatStructuredToolCallSchema = z.object({
 });
 export type RuntimeTaskChatStructuredToolCall = z.infer<typeof runtimeTaskChatStructuredToolCallSchema>;
 
+export const runtimeTaskChatMessageAssistantTierSchema = z.enum([
+	"turn_final_response",
+	"pre_decision_context",
+	"mid_turn_substantive_analysis",
+	"mid_turn_narration",
+]);
+export type RuntimeTaskChatMessageAssistantTier = z.infer<typeof runtimeTaskChatMessageAssistantTierSchema>;
+
+export const runtimeTaskChatMessageAuthorshipSchema = z.enum([
+	"human_typed",
+	"human_decision_selection",
+	"human_decision_note",
+	"human_plan_verdict",
+	"human_tool_rejection",
+	"programmatic_injection",
+	"agent_authored",
+	"system_generated",
+]);
+export type RuntimeTaskChatMessageAuthorship = z.infer<typeof runtimeTaskChatMessageAuthorshipSchema>;
+
+export const runtimeTaskChatMessageNoiseFlagSchema = z.object({
+	detector: z.string(),
+	reason: z.string().optional(),
+	matchedMarker: z.string().nullable().optional(),
+	recommendedForRemovalByDefault: z.boolean().optional(),
+});
+export type RuntimeTaskChatMessageNoiseFlag = z.infer<typeof runtimeTaskChatMessageNoiseFlagSchema>;
+
+export const runtimeTaskChatMessageStructuredDecisionOptionSchema = z.object({
+	label: z.string(),
+	description: z.string().nullable().optional(),
+});
+export type RuntimeTaskChatMessageStructuredDecisionOption = z.infer<
+	typeof runtimeTaskChatMessageStructuredDecisionOptionSchema
+>;
+
+export const runtimeTaskChatMessageStructuredDecisionQuestionSchema = z.object({
+	id: z.string(),
+	header: z.string().nullable().optional(),
+	questionText: z.string(),
+	options: z.array(runtimeTaskChatMessageStructuredDecisionOptionSchema).default([]),
+	multiSelect: z.boolean().default(false),
+	selectedOptionLabels: z.array(z.string()).default([]),
+	freeTextNote: z.string().nullable().optional(),
+	rawAnswerText: z.string().nullable().optional(),
+});
+export type RuntimeTaskChatMessageStructuredDecisionQuestion = z.infer<
+	typeof runtimeTaskChatMessageStructuredDecisionQuestionSchema
+>;
+
+export const runtimeTaskChatMessageStructuredDecisionDisplaySchema = z.object({
+	decisionToolName: z.string(),
+	toolCallId: z.string().nullable().optional(),
+	resolutionState: z.enum([
+		"answered",
+		"user_rejected_without_answering",
+		"abandoned_without_recorded_tool_result",
+		"pending_or_no_answer_recorded",
+	]),
+	questions: z.array(runtimeTaskChatMessageStructuredDecisionQuestionSchema),
+	followupPromptExcerpt: z.string().nullable().optional(),
+	pairingRole: z.enum(["complete", "call_only", "answer_only"]).optional(),
+});
+export type RuntimeTaskChatMessageStructuredDecisionDisplay = z.infer<
+	typeof runtimeTaskChatMessageStructuredDecisionDisplaySchema
+>;
+
+export const runtimeTaskChatMessagePlanLifecycleSchema = z.object({
+	stage: z.enum(["proposed", "approved", "rejected", "rejected_followup", "proposed_without_recorded_verdict"]),
+	toolCallId: z.string().nullable().optional(),
+	planText: z.string().nullable().optional(),
+	planFilePath: z.string().nullable().optional(),
+	approvalEvidence: z.string().nullable().optional(),
+	followupInstructionText: z.string().nullable().optional(),
+});
+export type RuntimeTaskChatMessagePlanLifecycle = z.infer<typeof runtimeTaskChatMessagePlanLifecycleSchema>;
+
+export const runtimeTaskChatMessageToolRejectionSchema = z.object({
+	toolName: z.string().nullable().optional(),
+	toolCallId: z.string().nullable().optional(),
+	toolInputSummary: z.string().nullable().optional(),
+	reasonText: z.string().nullable().optional(),
+});
+export type RuntimeTaskChatMessageToolRejection = z.infer<typeof runtimeTaskChatMessageToolRejectionSchema>;
+
+export const runtimeTaskChatMessageIntentChannelSchema = z.enum([
+	"typed_user_prompt",
+	"structured_question_selected_option",
+	"structured_question_free_text_note",
+	"plan_rejection_followup_instruction",
+	"plan_acceptance_sidelong_endorsement",
+	"tool_use_rejection",
+	"agent_posed_decision_question_with_options",
+	"plan_rejection_repudiated_plan_body",
+	"user_maintained_agent_instruction_file_section",
+	"agent_proposed_plan_body_without_recorded_user_verdict",
+	"programmatic_prompt_injection_declared_by_delivery_layer",
+]);
+export type RuntimeTaskChatMessageIntentChannel = z.infer<typeof runtimeTaskChatMessageIntentChannelSchema>;
+
+export const runtimeTaskChatMessageIntentEvidenceSignalSchema = z.object({
+	signalId: z.string(),
+	channel: runtimeTaskChatMessageIntentChannelSchema,
+	channelConfidence: z.enum(["high", "medium", "low"]),
+	isAgentAuthoredChannel: z.boolean(),
+	isPureAcknowledgement: z.boolean(),
+	noiseFlags: z.array(runtimeTaskChatMessageNoiseFlagSchema).optional(),
+	sourceLocator: z.string().nullable().optional(),
+	textPreview: z.string().max(600).nullable().optional(),
+});
+export type RuntimeTaskChatMessageIntentEvidenceSignal = z.infer<
+	typeof runtimeTaskChatMessageIntentEvidenceSignalSchema
+>;
+
 export const runtimeTaskChatMessageSchema = z.object({
 	id: z.string(),
 	role: z.enum(["user", "assistant", "system", "tool", "reasoning", "status"]),
@@ -5617,6 +5739,14 @@ export const runtimeTaskChatMessageSchema = z.object({
 			// 挂在消息上而不是另开一条 UI 通道：决策天然属于会话流的一部分，且刷新/重连后
 			// 能随消息历史一起恢复，不会丢。
 			userDecision: runtimeTaskAgentUserDecisionSchema.nullable().optional(),
+			// 确定性会话核心投影增强字段（向后兼容，供文档阅读器、意图索引及下游对照面板共用）。
+			structuredDecisionDisplay: runtimeTaskChatMessageStructuredDecisionDisplaySchema.nullable().optional(),
+			planLifecycle: runtimeTaskChatMessagePlanLifecycleSchema.nullable().optional(),
+			toolRejection: runtimeTaskChatMessageToolRejectionSchema.nullable().optional(),
+			messageAuthorship: runtimeTaskChatMessageAuthorshipSchema.nullable().optional(),
+			noiseFlags: z.array(runtimeTaskChatMessageNoiseFlagSchema).optional(),
+			assistantTier: runtimeTaskChatMessageAssistantTierSchema.nullable().optional(),
+			intentEvidenceSignals: z.array(runtimeTaskChatMessageIntentEvidenceSignalSchema).optional(),
 		})
 		.nullable()
 		.optional(),
@@ -5889,7 +6019,9 @@ export const runtimeTaskConversationSessionCreateRequestSchema = runtimeCreation
 	expectedTaskIncarnationCreatedAtEpochMs: z.number().optional(),
 	idempotencyKey: z.string().trim().min(1).max(200),
 	sessionRole: z.enum(["by_the_way", "task_collaborator"]),
-	contextSource: z.enum(["creator", "current_main", "fresh"]).default("creator"),
+	contextSource: z
+		.enum(["creator", "current_main", "fresh", "extracted_from_main", "extracted_from_creator"])
+		.default("creator"),
 	contextSourceTaskConversationSessionId: z.string().min(1).optional(),
 	agentId: runtimeAgentIdSchema.optional(),
 	initialMessage: z.string().max(1_000_000).default(""),

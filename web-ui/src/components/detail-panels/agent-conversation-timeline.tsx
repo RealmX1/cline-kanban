@@ -13,6 +13,7 @@ import {
 	isAgentChatToolMessageStillRunning,
 } from "@/components/detail-panels/agent-chat-message-activity-state";
 import {
+	ActivityGroupNarrativeBlock,
 	AgentConversationChatMessageItem,
 	type DeferredBodyInteractionProps,
 	formatCompactByteLength,
@@ -28,6 +29,7 @@ export interface AgentConversationTimelineProps extends DeferredBodyInteractionP
 	messages: readonly RuntimeTaskChatMessage[];
 	visibility?: AgentConversationTimelineVisibility;
 	searchQuery?: string;
+	keepSubstantiveMidTurnInLevel0?: boolean;
 	precomputedTimeline?: BuildAgentConversationTimelineNodesResult;
 	expandedGroupKeys?: ReadonlySet<string>;
 	onExpandedGroupKeysChange?: (next: ReadonlySet<string>) => void;
@@ -90,6 +92,7 @@ export function AgentConversationTimeline({
 	messages,
 	visibility = "all_records",
 	searchQuery = "",
+	keepSubstantiveMidTurnInLevel0 = true,
 	precomputedTimeline,
 	expandedGroupKeys: controlledExpandedGroupKeys,
 	onExpandedGroupKeysChange,
@@ -148,8 +151,16 @@ export function AgentConversationTimeline({
 	);
 
 	const computedTimeline = useMemo(
-		() => (precomputedTimeline ? null : buildAgentConversationTimelineNodes({ messages, visibility, searchQuery })),
-		[messages, precomputedTimeline, searchQuery, visibility],
+		() =>
+			precomputedTimeline
+				? null
+				: buildAgentConversationTimelineNodes({
+						messages,
+						visibility,
+						searchQuery,
+						keepSubstantiveMidTurnInLevel0,
+					}),
+		[keepSubstantiveMidTurnInLevel0, messages, precomputedTimeline, searchQuery, visibility],
 	);
 	const timeline = precomputedTimeline ?? computedTimeline!;
 
@@ -299,6 +310,19 @@ export function AgentConversationTimeline({
 					item={item}
 					expanded={isItemExpanded}
 					onToggleExpanded={() => toggleItem(item.id)}
+					onLoadDeferredBodies={onLoadDeferredBodies}
+					loadingBodyMessageIds={loadingBodyMessageIds}
+					bodyErrorByMessageId={bodyErrorByMessageId}
+					isOfflineCacheMode={isOfflineCacheMode}
+				/>
+			);
+		}
+		if (item.message.role === "assistant") {
+			return (
+				<ActivityGroupNarrativeBlock
+					key={item.id}
+					message={item.message}
+					matchesSearch={item.matchesSearch}
 					onLoadDeferredBodies={onLoadDeferredBodies}
 					loadingBodyMessageIds={loadingBodyMessageIds}
 					bodyErrorByMessageId={bodyErrorByMessageId}

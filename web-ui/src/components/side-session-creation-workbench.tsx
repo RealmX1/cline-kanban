@@ -231,10 +231,32 @@ function SideSessionCreationWorkbenchForm({
 		mainSessionWorkingDirectoryPath: target.mainSessionSummary.workspacePath,
 		existingTaskConversationSessionSummaries: Object.values(target.taskSessions),
 	});
-	const contextSource = forkSelection.forkRejectionReason ? "fresh" : request.contextSource;
-	const effectiveContextSource = contextSource === "fresh" ? "fresh" : "current_main";
+	const mainSourceAgentId =
+		target.mainSessionSummary.agentNativeConversationSessionIdentity?.sourceAgentId ??
+		target.mainSessionSummary.agentId;
+	const extractedContextUnavailableReason =
+		!mainSourceAgentId || !["claude", "codex", "antigravity", "kimi", "omp"].includes(mainSourceAgentId)
+			? "当前主会话 Agent 暂不支持提取关键上下文。"
+			: !target.mainSessionSummary.agentNativeConversationSessionIdentity?.transcriptPath
+				? "主会话尚未落盘可读转录，暂不可提取关键上下文。"
+				: null;
+	const canExtractFromMain = extractedContextUnavailableReason === null;
+	const effectiveContextSource: "fresh" | "current_main" | "extracted_from_main" =
+		request.contextSource === "fresh"
+			? "fresh"
+			: request.contextSource === "extracted_from_main"
+				? canExtractFromMain
+					? "extracted_from_main"
+					: "fresh"
+				: forkSelection.forkRejectionReason
+					? canExtractFromMain
+						? "extracted_from_main"
+						: "fresh"
+					: "current_main";
 	const effectiveContextSourceTaskConversationSessionId =
-		effectiveContextSource === "current_main" ? target.mainSessionSummary.taskId : undefined;
+		effectiveContextSource === "current_main" || effectiveContextSource === "extracted_from_main"
+			? target.mainSessionSummary.taskId
+			: undefined;
 	const agents = target.agents?.filter((agent) => role !== "by_the_way" || isByTheWayCreationAgent(agent.id));
 	const installed = agents?.find((agent) => agent.id === agentId)?.installed !== false;
 	const canUseAgent =
@@ -666,7 +688,12 @@ function SideSessionCreationWorkbenchForm({
 								{
 									key: "session_initialization",
 									label: "会话上下文",
-									summary: contextSource === "fresh" ? "全新上下文" : "复刻当前主会话",
+									summary:
+										effectiveContextSource === "fresh"
+											? "全新上下文"
+											: effectiveContextSource === "extracted_from_main"
+												? "提取主会话关键上下文"
+												: "复刻当前主会话",
 									content: (
 										<CreationWorkbenchContextControl
 											sideSessionContext={{
@@ -675,9 +702,12 @@ function SideSessionCreationWorkbenchForm({
 													update({
 														contextSource: value,
 														contextSourceTaskConversationSessionId:
-															value === "current_main" ? target.mainSessionSummary.taskId : undefined,
+															value === "current_main" || value === "extracted_from_main"
+																? target.mainSessionSummary.taskId
+																: undefined,
 													}),
 												forkRejectionReason: forkSelection.forkRejectionReason,
+												extractedContextUnavailableReason,
 											}}
 										/>
 									),
