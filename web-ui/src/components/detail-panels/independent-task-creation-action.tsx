@@ -461,6 +461,7 @@ export function IndependentTaskCreationAction({
 											id={`${promptInputIdPrefix}-initial-prompt`}
 											aria-label="Initial Prompt"
 											workspaceId={workspaceId}
+											targetAgentId={effectiveAgentId ?? null}
 											minimumTextareaHeight={128}
 											placeholder={
 												effectiveContextInheritance === "fork_source_conversation"

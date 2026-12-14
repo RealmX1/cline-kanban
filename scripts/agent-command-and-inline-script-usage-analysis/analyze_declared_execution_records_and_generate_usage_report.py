@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import sys
 import tempfile
 import traceback
@@ -620,6 +621,8 @@ def analyze_one_declared_manifest(manifest_path, output_directory):
 
 
 def main():
+    if hasattr(signal, 'SIGTERM'):
+        signal.signal(signal.SIGTERM, lambda _signum, _frame: sys.exit(143))
     parser = argparse.ArgumentParser(description='按显式清单离线分析命令与内联脚本；不执行被分析命令。')
     parser.add_argument('--input-manifest', required=True, type=Path, action='append', help='含窗口、来源与覆盖范围的JSON清单；可重复以批量分析')
     parser.add_argument('--analysis-artifacts-directory', required=True, type=Path, help='保存私有证据与聚合报告的持久目录')

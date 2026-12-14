@@ -20,6 +20,7 @@ import { cn } from "@/components/ui/cn";
 import { Tooltip } from "@/components/ui/tooltip";
 import { useFormPrimaryActionSubmitKeyboardShortcut } from "@/hooks/use-form-primary-action-submit-keyboard-shortcut";
 import { type PromptScope, type StoredPrompt, usePromptLibrary } from "@/hooks/use-prompt-library";
+import type { RuntimeAgentId } from "@/runtime/types";
 
 const COLLAPSED_PROMPT_TEXTAREA_VISIBLE_LINE_COUNT = 4;
 
@@ -247,6 +248,7 @@ function useAutosizedPromptTextarea({
 
 function PromptRow({
 	isTaskAgentExecutionDisabled,
+	targetAgentId,
 	prompt,
 	onChangeText,
 	onToggleScope,
@@ -259,6 +261,7 @@ function PromptRow({
 	onConvertToCommand,
 }: {
 	isTaskAgentExecutionDisabled: boolean;
+	targetAgentId?: RuntimeAgentId | null;
 	prompt: StoredPrompt;
 	onChangeText: (id: string, text: string) => void;
 	onToggleScope: (id: string, scope: PromptScope) => void;
@@ -329,6 +332,7 @@ function PromptRow({
 			<TaskPromptComposer
 				textareaRef={textareaRef}
 				value={prompt.text}
+				targetAgentId={targetAgentId}
 				onImagePreparationPendingChange={setIsPreparingPromptImages}
 				onValueChange={(value) => onChangeText(prompt.id, value)}
 				placeholder="Prompt text…"
@@ -560,6 +564,7 @@ function OrphanedPromptsSection({
 
 export function PromptLibraryPanel({
 	isTaskAgentExecutionDisabled = false,
+	targetAgentId = null,
 	taskId,
 	projectId,
 	onFillInput,
@@ -573,6 +578,7 @@ export function PromptLibraryPanel({
 	headerNavigationContent?: ReactNode;
 	headerEndActions?: ReactNode;
 	isTaskAgentExecutionDisabled?: boolean;
+	targetAgentId?: RuntimeAgentId | null;
 	taskId: string;
 	projectId: string;
 	onFillInput: (text: string) => void;
@@ -641,6 +647,7 @@ export function PromptLibraryPanel({
 							) : null}
 							<PromptRow
 								isTaskAgentExecutionDisabled={isTaskAgentExecutionDisabled}
+								targetAgentId={targetAgentId}
 								key={prompt.id}
 								prompt={prompt}
 								onChangeText={updatePromptText}

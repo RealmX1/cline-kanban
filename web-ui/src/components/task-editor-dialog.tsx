@@ -2584,6 +2584,7 @@ export function TaskEditorDialogForm({
 													minimumTextareaHeight={180}
 													autoFocus
 													workspaceId={targetWorkspaceId}
+													targetAgentId={agentId ?? effectiveDefaultAgentIdForStartupSettings ?? null}
 													showAttachImageButton
 													showPseudoHtmlBlockInsertButton
 												/>

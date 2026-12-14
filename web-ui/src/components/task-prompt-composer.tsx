@@ -2,6 +2,7 @@ import { ChevronDown, ChevronUp, ImagePlus, Paperclip } from "lucide-react";
 import type { ChangeEvent, ClipboardEvent, DragEvent, KeyboardEvent, ReactElement, Ref } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { AntigravityInlineSlashSkillHintBanner } from "@/components/antigravity-inline-slash-skill-hint-banner";
 import {
 	applyAgentConversationComposerCompletion,
 	buildMentionInsertText,
@@ -22,6 +23,7 @@ import { cn } from "@/components/ui/cn";
 import { usePersistentAgentPromptImageAttachments } from "@/hooks/use-persistent-agent-prompt-image-attachments";
 import { useTaskPromptAttachmentUploads } from "@/hooks/use-task-prompt-attachment-uploads";
 import { getRuntimeTrpcClient } from "@/runtime/trpc-client";
+import type { RuntimeAgentId } from "@/runtime/types";
 import type { TaskImage } from "@/types";
 import { isKeyboardEventEmittedDuringImeComposition } from "@/utils/keyboard-event-ime-composition-detection";
 import { useDebouncedEffect } from "@/utils/react-use";
@@ -58,6 +60,8 @@ interface TaskPromptComposerProps {
 	manageTextareaHeight?: boolean;
 	showExpandedEditingControl?: boolean;
 	onImagePreparationPendingChange?: (pending: boolean) => void;
+	/** 当前草稿面向的 Agent；仅在 `"antigravity"` 时显示非行首 `/skill` 提示与一键前置。 */
+	targetAgentId?: RuntimeAgentId | null;
 }
 
 export function TaskPromptComposer({
@@ -86,6 +90,7 @@ export function TaskPromptComposer({
 	manageTextareaHeight = true,
 	showExpandedEditingControl = true,
 	onImagePreparationPendingChange,
+	targetAgentId = null,
 }: TaskPromptComposerProps): ReactElement {
 	// 其他设备上的项目：文件附件与持久图片都只存在本机，所属设备上的 agent 读不到它们的路径。
 	// 卡片自带的内联图片（调用方接了 onImagesChange）随卡片一起由所属实例保存，不受影响。
@@ -631,6 +636,13 @@ export function TaskPromptComposer({
 					) : null}
 				</div>
 			) : null}
+			<AntigravityInlineSlashSkillHintBanner
+				targetAgentId={targetAgentId}
+				text={value}
+				onApplyText={onValueChange}
+				disabled={disabled || !enabled}
+			/>
+
 			{isPreparingAttachments ? (
 				<p role="status" className="mt-1 text-xs text-text-secondary">
 					{allowFileAttachments ? "附件正在保存，完成后再提交。" : "图片正在保存，完成后再提交。"}

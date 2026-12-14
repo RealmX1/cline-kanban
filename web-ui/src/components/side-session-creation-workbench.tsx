@@ -587,6 +587,7 @@ function SideSessionCreationWorkbenchForm({
 							key={`side-session-prompt:${draft.draftId}`}
 							id={`${sessionFieldIdPrefix}-creation-workbench-side-session-prompt`}
 							workspaceId={target.workspaceId}
+							targetAgentId={agentId}
 							minimumTextareaHeight={112}
 							placeholder="首条消息可留空，创建后再输入…"
 							value={request.initialMessage}

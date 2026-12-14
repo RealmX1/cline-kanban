@@ -2,12 +2,14 @@
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 FIXTURE_QUERY_DOCUMENT = {'ok': True, 'task': {'id': 'synthetic-task', 'title': '合成任务', 'retainedField': ['完整', '结果']}}
@@ -105,10 +107,17 @@ def controlled_comparison_environment():
                                            for name, path in tools.items() if available[name]}}, tools
 
 
-def run_fixed_fixture_command(command, directory, environment):
+def run_fixed_fixture_command(command, directory, environment, *, active_pgids=None, active_lock=None, abort_event=None):
+    if abort_event is not None and abort_event.is_set():
+        raise subprocess.TimeoutExpired(command, 0)
     process = subprocess.Popen(['/bin/sh', '-c', command], cwd=directory, env=environment,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    if active_pgids is not None and active_lock is not None:
+        with active_lock:
+            active_pgids.add(process.pid)
     try:
+        if abort_event is not None and abort_event.is_set():
+            raise subprocess.TimeoutExpired(command, 0)
         output, _ = process.communicate(timeout=5)
         return process.returncode, output
     except BaseException:
@@ -118,6 +127,10 @@ def run_fixed_fixture_command(command, directory, environment):
             pass
         process.communicate()
         raise
+    finally:
+        if active_pgids is not None and active_lock is not None:
+            with active_lock:
+                active_pgids.discard(process.pid)
 
 
 def configured_recipe_costs(command, prepared_input_character_count=0):
@@ -130,105 +143,112 @@ def configured_recipe_costs(command, prepared_input_character_count=0):
             'costScope': '提供相同既有合成输入后的单次目标配方；共享fixture建设单列，不外推生产收益。'}
 
 
-def compare_first_batch_recipe_scenarios(contracts, root, environment):
+def submit_first_batch_recipe_scenarios(contracts, root, environment, executor, run_command):
+    pending = []
     values = {'array_value': ['完整', {'severity': 0}], 'null_value': None, 'false_value': False,
               'zero_value': 0, 'empty_string': '', 'empty_array': [], 'empty_object': {},
               'literal_shell_code': '$(touch recipe-input-executed); __import__("os").system("false")'}
     invalid_inputs = {'missing_field': '{}', 'invalid_json': '{invalid', 'empty_input': '',
                       'multiple_documents': '{"findings":1}\n{"findings":2}', 'array_root': '[]', 'missing_file': None}
+
+    def run_json_field_case(recipe, scenario):
+        directory = root / f'{recipe["id"]}-{scenario}'
+        directory.mkdir()
+        source = directory / 'result.json'
+        text = json.dumps({'findings': values[scenario]}, ensure_ascii=False) if scenario in values else invalid_inputs[scenario]
+        if text is not None:
+            source.write_text(text, encoding='utf-8')
+        before = source.read_bytes() if source.exists() else None
+        code, output = run_command(recipe['authoredCommand'], directory, environment)
+        try:
+            selected = json.loads(output)
+            output_parsed = True
+        except (ValueError, UnicodeError):
+            selected = None
+            output_parsed = False
+        unchanged = (source.read_bytes() if source.exists() else None) == before
+        not_executed = not (directory / 'recipe-input-executed').exists()
+        satisfied = (code == 0 and output_parsed and json.dumps(selected, sort_keys=True) == json.dumps(values[scenario], sort_keys=True)) if scenario in values else (code != 0 and not output)
+        return {'id': scenario, 'exitWasZero': code == 0, 'sourceFilesUnchanged': unchanged,
+                'inputWasNotExecuted': not_executed, 'contractSatisfied': satisfied and unchanged and not_executed}
+
     for recipe in contracts[2]['recipes']:
         if recipe['unavailableToolKinds']:
             continue
-        for scenario in [*values, *invalid_inputs]:
-            directory = root / f'{recipe["id"]}-{scenario}'
-            directory.mkdir()
-            source = directory / 'result.json'
-            text = json.dumps({'findings': values[scenario]}, ensure_ascii=False) if scenario in values else invalid_inputs[scenario]
-            if text is not None:
-                source.write_text(text, encoding='utf-8')
-            before = source.read_bytes() if source.exists() else None
-            code, output = run_fixed_fixture_command(recipe['authoredCommand'], directory, environment)
-            try:
-                selected = json.loads(output)
-                output_parsed = True
-            except (ValueError, UnicodeError):
-                selected = None
-                output_parsed = False
-            unchanged = (source.read_bytes() if source.exists() else None) == before
-            not_executed = not (directory / 'recipe-input-executed').exists()
-            satisfied = (code == 0 and output_parsed and json.dumps(selected, sort_keys=True) == json.dumps(values[scenario], sort_keys=True)) if scenario in values else (code != 0 and not output)
-            recipe['scenarios'].append({'id': scenario, 'exitWasZero': code == 0, 'sourceFilesUnchanged': unchanged,
-                                        'inputWasNotExecuted': not_executed, 'contractSatisfied': satisfied and unchanged and not_executed})
-        recipe['equivalentUnderContract'] = all(case['contractSatisfied'] for case in recipe['scenarios'])
-        recipe['status'] = 'completed'
+        futures = [executor.submit(run_json_field_case, recipe, scenario) for scenario in [*values, *invalid_inputs]]
+        pending.append((recipe, futures))
 
     query = root / 'bound fixture cli'
     query.write_text(f'#!{sys.executable}\n' + BOUND_TASK_QUERY_SOURCE, encoding='utf-8')
     query.chmod(0o700)
+
+    def run_bound_snapshot_case(recipe, scenario):
+        directory = root / f'{recipe["id"]}-{scenario}'
+        directory.mkdir()
+        if 'preparedScript' in recipe:
+            script = directory / recipe['preparedScript']['fileName']
+            script.write_text(recipe['preparedScript']['source'], encoding='utf-8')
+            script.chmod(0o600)
+        snapshot = directory / 'task-snapshot.json'
+        previous = b'{"oldSnapshot":"keep"}\n'
+        if scenario != 'new_snapshot':
+            snapshot.write_bytes(previous)
+            snapshot.chmod(0o644)
+        target = directory / 'symlink-referent.json'
+        if scenario in ['target_symlink', 'dangling_target_symlink']:
+            snapshot.unlink()
+            if scenario == 'target_symlink':
+                target.write_bytes(previous)
+            snapshot.symlink_to(target)
+        if scenario == 'target_directory':
+            snapshot.unlink()
+            snapshot.mkdir()
+            (snapshot / 'must-retain.json').write_bytes(previous)
+        previous_inode = snapshot.lstat().st_ino if snapshot.is_symlink() or snapshot.exists() else None
+        scenario_environment = {**environment, 'KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH': str(query),
+                                'KANBAN_TASK_ID': 'synthetic-task', 'KANBAN_PROJECT_PATH': '/synthetic project',
+                                'KANBAN_TASK_CONVERSATION_SESSION_ID': 'synthetic-session', 'FIXTURE_QUERY_SCENARIO': scenario}
+        if scenario == 'missing_session':
+            scenario_environment.pop('KANBAN_TASK_CONVERSATION_SESSION_ID')
+        if scenario == 'wrong_session':
+            scenario_environment['KANBAN_TASK_CONVERSATION_SESSION_ID'] = 'unrelated-session'
+        if scenario in ['temporary_creation_failure', 'atomic_replace_failure']:
+            fault_tools = directory / 'fault-injection-tools'
+            fault_tools.mkdir()
+            tool = fault_tools / ('mktemp' if scenario == 'temporary_creation_failure' else 'mv')
+            tool.write_text('#!/bin/sh\nexit 23\n', encoding='utf-8')
+            tool.chmod(0o700)
+            scenario_environment['PATH'] = str(fault_tools) + os.pathsep + environment['PATH']
+        code, output = run_command(recipe['authoredCommand'], directory, scenario_environment)
+        leftovers = any(path != snapshot for path in directory.glob('task-snapshot.*'))
+        mode = f'{snapshot.stat().st_mode & 0o777:o}' if snapshot.is_file() else None
+        if scenario in ['success', 'new_snapshot']:
+            complete = snapshot.read_bytes() == (json.dumps(BOUND_TASK_QUERY_DOCUMENT, ensure_ascii=False) + '\n').encode('utf-8')
+            replaced = previous_inode is None or snapshot.lstat().st_ino != previous_inode
+            satisfied = code == 0 and not output and complete and replaced and mode == '600'
+        else:
+            replaced = False
+            if scenario == 'target_directory':
+                preserved = snapshot.is_dir() and (snapshot / 'must-retain.json').read_bytes() == previous
+            elif scenario in ['target_symlink', 'dangling_target_symlink']:
+                preserved = snapshot.is_symlink() and (target.read_bytes() == previous if target.exists() else scenario == 'dangling_target_symlink')
+            else:
+                preserved = snapshot.read_bytes() == previous and mode == '644'
+            satisfied = code != 0 and not output and preserved and snapshot.lstat().st_ino == previous_inode
+        return {'id': scenario, 'exitWasZero': code == 0, 'snapshotMode': mode,
+                'replacedFileIdentity': replaced, 'temporaryFileLeftBehind': leftovers,
+                'contractSatisfied': satisfied and not leftovers}
+
+    bound_scenarios = ['success', 'new_snapshot', 'query_failure', 'invalid_json', 'missing_fields',
+                       'wrong_task', 'wrong_project', 'missing_session', 'wrong_session', 'multiple_documents',
+                       'target_symlink', 'dangling_target_symlink', 'target_directory', 'temporary_creation_failure',
+                       'atomic_replace_failure', 'query_terminated']
     for recipe in contracts[3]['recipes']:
         if recipe['unavailableToolKinds']:
             continue
-        for scenario in ['success', 'new_snapshot', 'query_failure', 'invalid_json', 'missing_fields',
-                         'wrong_task', 'wrong_project', 'missing_session', 'wrong_session', 'multiple_documents',
-                         'target_symlink', 'dangling_target_symlink', 'target_directory', 'temporary_creation_failure',
-                         'atomic_replace_failure', 'query_terminated']:
-            directory = root / f'{recipe["id"]}-{scenario}'
-            directory.mkdir()
-            if 'preparedScript' in recipe:
-                script = directory / recipe['preparedScript']['fileName']
-                script.write_text(recipe['preparedScript']['source'], encoding='utf-8')
-                script.chmod(0o600)
-            snapshot = directory / 'task-snapshot.json'
-            previous = b'{"oldSnapshot":"keep"}\n'
-            if scenario != 'new_snapshot':
-                snapshot.write_bytes(previous)
-                snapshot.chmod(0o644)
-            target = directory / 'symlink-referent.json'
-            if scenario in ['target_symlink', 'dangling_target_symlink']:
-                snapshot.unlink()
-                if scenario == 'target_symlink':
-                    target.write_bytes(previous)
-                snapshot.symlink_to(target)
-            if scenario == 'target_directory':
-                snapshot.unlink()
-                snapshot.mkdir()
-                (snapshot / 'must-retain.json').write_bytes(previous)
-            previous_inode = snapshot.lstat().st_ino if snapshot.is_symlink() or snapshot.exists() else None
-            scenario_environment = {**environment, 'KANBAN_RUNTIME_BOUND_CLI_EXECUTABLE_PATH': str(query),
-                                    'KANBAN_TASK_ID': 'synthetic-task', 'KANBAN_PROJECT_PATH': '/synthetic project',
-                                    'KANBAN_TASK_CONVERSATION_SESSION_ID': 'synthetic-session', 'FIXTURE_QUERY_SCENARIO': scenario}
-            if scenario == 'missing_session':
-                scenario_environment.pop('KANBAN_TASK_CONVERSATION_SESSION_ID')
-            if scenario == 'wrong_session':
-                scenario_environment['KANBAN_TASK_CONVERSATION_SESSION_ID'] = 'unrelated-session'
-            if scenario in ['temporary_creation_failure', 'atomic_replace_failure']:
-                fault_tools = directory / 'fault-injection-tools'
-                fault_tools.mkdir()
-                tool = fault_tools / ('mktemp' if scenario == 'temporary_creation_failure' else 'mv')
-                tool.write_text('#!/bin/sh\nexit 23\n', encoding='utf-8')
-                tool.chmod(0o700)
-                scenario_environment['PATH'] = str(fault_tools) + os.pathsep + environment['PATH']
-            code, output = run_fixed_fixture_command(recipe['authoredCommand'], directory, scenario_environment)
-            leftovers = any(path != snapshot for path in directory.glob('task-snapshot.*'))
-            mode = f'{snapshot.stat().st_mode & 0o777:o}' if snapshot.is_file() else None
-            if scenario in ['success', 'new_snapshot']:
-                complete = snapshot.read_bytes() == (json.dumps(BOUND_TASK_QUERY_DOCUMENT, ensure_ascii=False) + '\n').encode('utf-8')
-                replaced = previous_inode is None or snapshot.lstat().st_ino != previous_inode
-                satisfied = code == 0 and not output and complete and replaced and mode == '600'
-            else:
-                replaced = False
-                if scenario == 'target_directory':
-                    preserved = snapshot.is_dir() and (snapshot / 'must-retain.json').read_bytes() == previous
-                elif scenario in ['target_symlink', 'dangling_target_symlink']:
-                    preserved = snapshot.is_symlink() and (target.read_bytes() == previous if target.exists() else scenario == 'dangling_target_symlink')
-                else:
-                    preserved = snapshot.read_bytes() == previous and mode == '644'
-                satisfied = code != 0 and not output and preserved and snapshot.lstat().st_ino == previous_inode
-            recipe['scenarios'].append({'id': scenario, 'exitWasZero': code == 0, 'snapshotMode': mode,
-                                        'replacedFileIdentity': replaced, 'temporaryFileLeftBehind': leftovers,
-                                        'contractSatisfied': satisfied and not leftovers})
-        recipe['equivalentUnderContract'] = all(case['contractSatisfied'] for case in recipe['scenarios'])
-        recipe['status'] = 'completed'
+        futures = [executor.submit(run_bound_snapshot_case, recipe, scenario) for scenario in bound_scenarios]
+        pending.append((recipe, futures))
+    return pending
 
 
 def compare_fixed_goal_recipes(artifacts_directory):
@@ -310,52 +330,90 @@ def compare_fixed_goal_recipes(artifacts_directory):
         environment = {'PATH': str(binary_directory), 'HOME': str(root), 'USERPROFILE': str(root),
                        'CODEX_HOME': str(root / 'codex-configuration'), 'CODEX_SQLITE_HOME': str(root / 'codex-storage'),
                        'PYTHONUTF8': '1', 'PYTHONDONTWRITEBYTECODE': '1', 'LC_ALL': 'C'}
+        active_pgids = set()
+        active_lock = threading.Lock()
+        abort_event = threading.Event()
+
+        def terminate_active_process_groups():
+            abort_event.set()
+            with active_lock:
+                pgids = list(active_pgids)
+            for pgid in pgids:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        def run_command(command, directory, scenario_env):
+            return run_fixed_fixture_command(command, directory, scenario_env,
+                                             active_pgids=active_pgids, active_lock=active_lock, abort_event=abort_event)
+
+        def run_snapshot_case(recipe, scenario):
+            directory = root / f'{recipe["id"]}-{scenario}'
+            directory.mkdir()
+            (directory / 'fixture-query.py').write_text(FIXTURE_QUERY_SOURCE, encoding='utf-8')
+            snapshot = directory / 'task-snapshot.json'
+            previous = '{"oldSnapshot":"必须保留"}\n'.encode('utf-8')
+            snapshot.write_bytes(previous)
+            snapshot.chmod(0o600)
+            code, output = run_command(recipe['authoredCommand'].replace('SCENARIO_MODE', scenario), directory, environment)
+            preserved = snapshot.read_bytes() == previous
+            leftovers = any(path.name != 'task-snapshot.json' for path in directory.glob('task-snapshot.*'))
+            try:
+                selected = json.loads(output)
+                saved = json.loads(snapshot.read_bytes())
+            except (ValueError, UnicodeError):
+                selected, saved = None, None
+            mode_preserved = snapshot.stat().st_mode & 0o777 == 0o600
+            satisfied = ((code == 0 and saved == FIXTURE_QUERY_DOCUMENT and selected == {'id': 'synthetic-task', 'title': '合成任务'} and not leftovers) if scenario == 'success' else (code != 0 and preserved and not output and not leftovers)) and mode_preserved
+            return {'id': scenario, 'exitWasZero': code == 0, 'oldSnapshotPreserved': preserved,
+                    'snapshotModePreserved': mode_preserved, 'temporaryFileLeftBehind': leftovers, 'contractSatisfied': satisfied}
+
+        bound_text = '已绑定的旧评审：精确🧪尾部\n'
+
+        def run_unicode_case(recipe, scenario):
+            directory = root / f'{recipe["id"]}-{scenario}'
+            (directory / 'review-evidence-bound').mkdir(parents=True)
+            (directory / 'latest-review').mkdir()
+            if scenario == 'unicode_success':
+                (directory / 'review-evidence-bound/log.txt').write_text(bound_text, encoding='utf-8')
+            (directory / 'latest-review/log.txt').write_text('另一次评审：different\n', encoding='utf-8')
+            before = {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob('*') if path.is_file()}
+            code, output = run_command(recipe['authoredCommand'], directory, environment)
+            after = {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob('*') if path.is_file()}
+            satisfied = (code == 0 and output == bound_text[-4:].encode('utf-8')) if scenario == 'unicode_success' else (code != 0 and not output)
+            return {'id': scenario, 'exitWasZero': code == 0, 'sourceFilesUnchanged': before == after,
+                    'contractSatisfied': satisfied and before == after}
+
+        worker_count = min(8, max(2, os.cpu_count() or 4))
         try:
-            for recipe in contracts[0]['recipes']:
-                if recipe['unavailableToolKinds']:
-                    continue
-                for scenario in ['success', 'query_failure', 'invalid_json', 'missing_fields']:
-                    directory = root / f'{recipe["id"]}-{scenario}'
-                    directory.mkdir()
-                    (directory / 'fixture-query.py').write_text(FIXTURE_QUERY_SOURCE, encoding='utf-8')
-                    snapshot = directory / 'task-snapshot.json'
-                    previous = '{"oldSnapshot":"必须保留"}\n'.encode('utf-8')
-                    snapshot.write_bytes(previous)
-                    snapshot.chmod(0o600)
-                    code, output = run_fixed_fixture_command(recipe['authoredCommand'].replace('SCENARIO_MODE', scenario), directory, environment)
-                    preserved = snapshot.read_bytes() == previous
-                    leftovers = any(path.name != 'task-snapshot.json' for path in directory.glob('task-snapshot.*'))
-                    try:
-                        selected = json.loads(output)
-                        saved = json.loads(snapshot.read_bytes())
-                    except (ValueError, UnicodeError):
-                        selected, saved = None, None
-                    mode_preserved = snapshot.stat().st_mode & 0o777 == 0o600
-                    satisfied = ((code == 0 and saved == FIXTURE_QUERY_DOCUMENT and selected == {'id': 'synthetic-task', 'title': '合成任务'} and not leftovers) if scenario == 'success' else (code != 0 and preserved and not output and not leftovers)) and mode_preserved
-                    recipe['scenarios'].append({'id': scenario, 'exitWasZero': code == 0, 'oldSnapshotPreserved': preserved,
-                                                'snapshotModePreserved': mode_preserved, 'temporaryFileLeftBehind': leftovers, 'contractSatisfied': satisfied})
-                recipe['equivalentUnderContract'] = all(case['contractSatisfied'] for case in recipe['scenarios'])
-                recipe['status'] = 'completed'
-            compare_first_batch_recipe_scenarios(contracts, root, environment)
-            bound_text = '已绑定的旧评审：精确🧪尾部\n'
-            for recipe in contracts[1]['recipes']:
-                if recipe['unavailableToolKinds']:
-                    continue
-                for scenario in ['unicode_success', 'bound_file_missing']:
-                    directory = root / f'{recipe["id"]}-{scenario}'
-                    (directory / 'review-evidence-bound').mkdir(parents=True)
-                    (directory / 'latest-review').mkdir()
-                    if scenario == 'unicode_success':
-                        (directory / 'review-evidence-bound/log.txt').write_text(bound_text, encoding='utf-8')
-                    (directory / 'latest-review/log.txt').write_text('另一次评审：different\n', encoding='utf-8')
-                    before = {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob('*') if path.is_file()}
-                    code, output = run_fixed_fixture_command(recipe['authoredCommand'], directory, environment)
-                    after = {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob('*') if path.is_file()}
-                    satisfied = (code == 0 and output == bound_text[-4:].encode('utf-8')) if scenario == 'unicode_success' else (code != 0 and not output)
-                    recipe['scenarios'].append({'id': scenario, 'exitWasZero': code == 0, 'sourceFilesUnchanged': before == after,
-                                                'contractSatisfied': satisfied and before == after})
-                recipe['equivalentUnderContract'] = all(case['contractSatisfied'] for case in recipe['scenarios'])
-                recipe['status'] = 'completed'
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                pending_recipes = []
+                try:
+                    for recipe in contracts[0]['recipes']:
+                        if recipe['unavailableToolKinds']:
+                            continue
+                        futures = [executor.submit(run_snapshot_case, recipe, scenario)
+                                   for scenario in ['success', 'query_failure', 'invalid_json', 'missing_fields']]
+                        pending_recipes.append((recipe, futures))
+                    pending_recipes.extend(submit_first_batch_recipe_scenarios(contracts, root, environment, executor, run_command))
+                    for recipe in contracts[1]['recipes']:
+                        if recipe['unavailableToolKinds']:
+                            continue
+                        futures = [executor.submit(run_unicode_case, recipe, scenario)
+                                   for scenario in ['unicode_success', 'bound_file_missing']]
+                        pending_recipes.append((recipe, futures))
+                    for recipe, futures in pending_recipes:
+                        for future in futures:
+                            recipe['scenarios'].append(future.result())
+                        recipe['equivalentUnderContract'] = all(case['contractSatisfied'] for case in recipe['scenarios'])
+                        recipe['status'] = 'completed'
+                except BaseException:
+                    terminate_active_process_groups()
+                    for _, futures in pending_recipes:
+                        for future in futures:
+                            future.cancel()
+                    raise
         except (subprocess.TimeoutExpired, OSError):
             result['status'] = 'execution_failed'
             result['failureCategory'] = 'controlled_process_failed_or_timed_out'

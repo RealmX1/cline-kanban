@@ -9,6 +9,7 @@
 import {
 	type AgentConversationModelTokenUsageIncrementalReader,
 	type AgentConversationModelTokenUsageTotals,
+	type CodexRolloutRateLimitsObservation,
 	createAgentConversationModelTokenUsageIncrementalReader,
 } from "../agent-session-history/agent-conversation-model-token-usage-incremental-reader";
 import { codexTranscriptJsonlPath } from "../agent-session-history/codex-transcript-read-source";
@@ -31,6 +32,7 @@ const FIRST_SEEN_TRANSCRIPT_MAXIMUM_AGE_MS = 24 * 60 * 60_000;
 export interface TaskAgentConversationModelTokenUsageJournalMonitorDependencies {
 	listSessionSummariesWithWorkspace: () => Array<{ workspaceId: string; summary: RuntimeTaskSessionSummary }>;
 	reader?: AgentConversationModelTokenUsageIncrementalReader;
+	onCodexRateLimitsObserved?: (observation: CodexRolloutRateLimitsObservation) => void;
 	now?: () => number;
 	appendJournalEvent?: (channel: DiagnosticEventJournalChannel, payload: DiagnosticEventJournalPayload) => void;
 }
@@ -43,7 +45,11 @@ function parseTranscriptFileModifiedAtEpochMs(signature: string): number {
 export function createTaskAgentConversationModelTokenUsageJournalMonitor(
 	deps: TaskAgentConversationModelTokenUsageJournalMonitorDependencies,
 ) {
-	const reader = deps.reader ?? createAgentConversationModelTokenUsageIncrementalReader();
+	const reader =
+		deps.reader ??
+		createAgentConversationModelTokenUsageIncrementalReader({
+			onCodexRateLimitsObserved: deps.onCodexRateLimitsObserved,
+		});
 	const now = deps.now ?? Date.now;
 	const lastRecordedSignatureByTranscriptPath = new Map<string, string>();
 	// 每个 transcript 最近一次读到的累计值（供看板详情面板按卡片汇总；journal 才是完整记录）。

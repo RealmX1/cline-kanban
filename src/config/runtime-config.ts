@@ -8,9 +8,11 @@ import { getRuntimeAgentCatalogEntry, isRuntimeAgentLaunchSupported } from "../c
 import {
 	DEFAULT_AGENT_SESSION_USER_TURN_IDLE_PROCESS_RETENTION_DURATION_MINUTES,
 	DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE,
+	DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
 	type RuntimeAgentId,
 	type RuntimeAgentSessionPtyHostEnablementPreference,
 	type RuntimeAgentSessionTransport,
+	type RuntimeAgentWorkspaceTrustPolicy,
 	type RuntimeProjectShortcut,
 	type RuntimeUserInterfacePreferenceDictionaryEntriesMigratedFromBrowserLocalStorage,
 	type RuntimeUserInterfacePreferencesSharedAcrossBrowserOrigins,
@@ -18,6 +20,7 @@ import {
 	runtimeAgentSessionPtyHostEnablementPreferenceSchema,
 	runtimeAgentSessionTransportSchema,
 	runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema,
+	runtimeAgentWorkspaceTrustPolicySchema,
 	runtimeAntigravityAutoCompactOverrideSchema,
 } from "../core/api-contract";
 import { type LockRequest, lockedFileSystem } from "../fs/locked-file-system";
@@ -30,12 +33,15 @@ import {
 	normalizeUserInterfacePreferencesSharedAcrossBrowserOrigins,
 } from "./user-interface-preferences-shared-across-browser-origins";
 
+export { DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY };
+
 interface RuntimeGlobalConfigFileShape {
 	selectedAgentId?: RuntimeAgentId;
 	selectedShortcutLabel?: string;
 	agentAutonomousModeEnabled?: boolean;
 	agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
 	newTaskStartInPlanModeByDefault?: boolean;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -67,6 +73,7 @@ export interface RuntimeConfigState {
 	agentAutonomousModeEnabled: boolean;
 	agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
 	antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
 	newTaskStartInPlanModeByDefault: boolean;
@@ -91,6 +98,7 @@ export interface RuntimeConfigUpdateInput {
 	agentAutonomousModeEnabled?: boolean;
 	agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
 	newTaskStartInPlanModeByDefault?: boolean;
 	ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -219,6 +227,14 @@ function normalizeAgentSessionTransport(
 	fallback: RuntimeAgentSessionTransport,
 ): RuntimeAgentSessionTransport {
 	const parsed = runtimeAgentSessionTransportSchema.safeParse(transport);
+	return parsed.success ? parsed.data : fallback;
+}
+
+function normalizeAgentWorkspaceTrustPolicy(
+	policy: RuntimeAgentWorkspaceTrustPolicy | string | null | undefined,
+	fallback: RuntimeAgentWorkspaceTrustPolicy = DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY,
+): RuntimeAgentWorkspaceTrustPolicy {
+	const parsed = runtimeAgentWorkspaceTrustPolicySchema.safeParse(policy);
 	return parsed.success ? parsed.data : fallback;
 }
 
@@ -355,6 +371,11 @@ export async function readAntigravityAutoCompactOverrideSetting(): Promise<Resol
 	};
 }
 
+export async function readAgentWorkspaceTrustPolicy(): Promise<RuntimeAgentWorkspaceTrustPolicy> {
+	const config = await readRuntimeConfigFile<RuntimeGlobalConfigFileShape>(getRuntimeGlobalConfigPath());
+	return normalizeAgentWorkspaceTrustPolicy(config?.agentWorkspaceTrustPolicy);
+}
+
 export function getRuntimeProjectConfigPath(cwd: string): string {
 	return join(resolve(cwd), PROJECT_CONFIG_PARENT_DIR, PROJECT_CONFIG_DIR, PROJECT_CONFIG_FILENAME);
 }
@@ -433,6 +454,7 @@ function toRuntimeConfigState({
 				globalConfig?.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			),
 		agentSessionPtyHostEnablementPreference: globalConfig?.agentSessionPtyHostEnablementPreference,
+		agentWorkspaceTrustPolicy: normalizeAgentWorkspaceTrustPolicy(globalConfig?.agentWorkspaceTrustPolicy),
 		antigravityAutoCompactOverride,
 		antigravityAutoCompactOverrideExplicitlyConfigured,
 		selectedAgentId: normalizeAgentId(globalConfig?.selectedAgentId),
@@ -526,6 +548,7 @@ async function writeRuntimeGlobalConfigFile(
 		agentAutonomousModeEnabled?: boolean;
 		agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
 		newTaskStartInPlanModeByDefault?: boolean;
 		ompAgentSessionTransportForNewTasks?: RuntimeAgentSessionTransport;
@@ -624,6 +647,15 @@ async function writeRuntimeGlobalConfigFile(
 		payload.agentSessionPtyHostEnablementPreference = runtimeAgentSessionPtyHostEnablementPreferenceSchema.parse(
 			agentSessionPtyHostEnablementPreference,
 		);
+	}
+	const agentWorkspaceTrustPolicy = normalizeAgentWorkspaceTrustPolicy(
+		config.agentWorkspaceTrustPolicy ?? existing?.agentWorkspaceTrustPolicy,
+	);
+	if (
+		hasOwnKey(existing, "agentWorkspaceTrustPolicy") ||
+		agentWorkspaceTrustPolicy !== DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY
+	) {
+		payload.agentWorkspaceTrustPolicy = agentWorkspaceTrustPolicy;
 	}
 	if (config.antigravityAutoCompactOverride !== undefined) {
 		payload.antigravityAutoCompactOverride = parseAntigravityAutoCompactOverride(
@@ -798,6 +830,7 @@ function createRuntimeConfigStateFromValues(input: {
 	agentAutonomousModeEnabled: boolean;
 	agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+	agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 	antigravityAutoCompactOverride?: string | null;
 	antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
 	newTaskStartInPlanModeByDefault: boolean;
@@ -819,6 +852,7 @@ function createRuntimeConfigStateFromValues(input: {
 				input.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			),
 		agentSessionPtyHostEnablementPreference: input.agentSessionPtyHostEnablementPreference,
+		agentWorkspaceTrustPolicy: normalizeAgentWorkspaceTrustPolicy(input.agentWorkspaceTrustPolicy),
 		antigravityAutoCompactOverride:
 			input.antigravityAutoCompactOverride === undefined
 				? DEFAULT_ANTIGRAVITY_AUTO_COMPACT_OVERRIDE
@@ -884,6 +918,7 @@ export function toGlobalRuntimeConfigState(current: RuntimeConfigState): Runtime
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 			current.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 		agentSessionPtyHostEnablementPreference: current.agentSessionPtyHostEnablementPreference,
+		agentWorkspaceTrustPolicy: current.agentWorkspaceTrustPolicy,
 		antigravityAutoCompactOverride: current.antigravityAutoCompactOverride,
 		antigravityAutoCompactOverrideExplicitlyConfigured: current.antigravityAutoCompactOverrideExplicitlyConfigured,
 		newTaskStartInPlanModeByDefault: current.newTaskStartInPlanModeByDefault,
@@ -932,6 +967,7 @@ export async function saveRuntimeConfig(
 		agentAutonomousModeEnabled: boolean;
 		agentSessionPtyHostEnablementPreference?: RuntimeAgentSessionPtyHostEnablementPreference;
 		agentSessionUserTurnIdleProcessRetentionDurationMinutes?: number;
+		agentWorkspaceTrustPolicy?: RuntimeAgentWorkspaceTrustPolicy;
 		antigravityAutoCompactOverride?: string | null;
 		antigravityAutoCompactOverrideExplicitlyConfigured?: boolean;
 		newTaskStartInPlanModeByDefault: boolean;
@@ -960,6 +996,9 @@ export async function saveRuntimeConfig(
 		const agentSessionPtyHostEnablementPreference =
 			config.agentSessionPtyHostEnablementPreference ??
 			existingGlobalConfig?.agentSessionPtyHostEnablementPreference;
+		const agentWorkspaceTrustPolicy = normalizeAgentWorkspaceTrustPolicy(
+			config.agentWorkspaceTrustPolicy ?? existingGlobalConfig?.agentWorkspaceTrustPolicy,
+		);
 		// 若调用方将未显式配置的 loadRuntimeConfig() 快照原样回传（value 仍为默认 600K 且 explicitlyConfigured=false），
 		// 不得顺手把默认值固化到磁盘并压制宿主环境变量；若调用方改了值或显式传入，则正常落盘。
 		const callerExplicitlySuppliedAntigravityAutoCompactOverride =
@@ -988,6 +1027,7 @@ export async function saveRuntimeConfig(
 			agentAutonomousModeEnabled: config.agentAutonomousModeEnabled,
 			agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			agentSessionPtyHostEnablementPreference,
+			agentWorkspaceTrustPolicy,
 			antigravityAutoCompactOverride: antigravityAutoCompactOverrideToPersist,
 			newTaskStartInPlanModeByDefault: config.newTaskStartInPlanModeByDefault,
 			ompAgentSessionTransportForNewTasks: config.ompAgentSessionTransportForNewTasks,
@@ -1011,6 +1051,7 @@ export async function saveRuntimeConfig(
 			agentAutonomousModeEnabled: config.agentAutonomousModeEnabled,
 			agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			agentSessionPtyHostEnablementPreference,
+			agentWorkspaceTrustPolicy,
 			antigravityAutoCompactOverride: antigravityAutoCompactOverrideToPersist,
 			antigravityAutoCompactOverrideExplicitlyConfigured,
 			newTaskStartInPlanModeByDefault: config.newTaskStartInPlanModeByDefault,
@@ -1060,6 +1101,9 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 				),
 			agentSessionPtyHostEnablementPreference:
 				updates.agentSessionPtyHostEnablementPreference ?? current.agentSessionPtyHostEnablementPreference,
+			agentWorkspaceTrustPolicy: normalizeAgentWorkspaceTrustPolicy(
+				updates.agentWorkspaceTrustPolicy ?? current.agentWorkspaceTrustPolicy,
+			),
 			antigravityAutoCompactOverride: nextAntigravityAutoCompactOverride,
 			antigravityAutoCompactOverrideExplicitlyConfigured: nextAntigravityAutoCompactOverrideExplicitlyConfigured,
 			newTaskStartInPlanModeByDefault:
@@ -1097,6 +1141,8 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes !==
 				current.agentSessionUserTurnIdleProcessRetentionDurationMinutes ||
 			nextConfig.agentSessionPtyHostEnablementPreference !== current.agentSessionPtyHostEnablementPreference ||
+			nextConfig.agentWorkspaceTrustPolicy !==
+				normalizeAgentWorkspaceTrustPolicy(current.agentWorkspaceTrustPolicy) ||
 			nextConfig.antigravityAutoCompactOverride !== currentAntigravityAutoCompactOverride ||
 			nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured !==
 				Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured) ||
@@ -1129,6 +1175,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 				nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			agentSessionPtyHostEnablementPreference: nextConfig.agentSessionPtyHostEnablementPreference,
+			agentWorkspaceTrustPolicy: nextConfig.agentWorkspaceTrustPolicy,
 			antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured
 				? nextConfig.antigravityAutoCompactOverride
 				: undefined,
@@ -1158,6 +1205,7 @@ export async function updateRuntimeConfig(cwd: string, updates: RuntimeConfigUpd
 			agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 				nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 			agentSessionPtyHostEnablementPreference: nextConfig.agentSessionPtyHostEnablementPreference,
+			agentWorkspaceTrustPolicy: nextConfig.agentWorkspaceTrustPolicy,
 			antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverride,
 			antigravityAutoCompactOverrideExplicitlyConfigured:
 				nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured,
@@ -1239,6 +1287,9 @@ export async function updateGlobalRuntimeConfig(
 					),
 				agentSessionPtyHostEnablementPreference:
 					updates.agentSessionPtyHostEnablementPreference ?? current.agentSessionPtyHostEnablementPreference,
+				agentWorkspaceTrustPolicy: normalizeAgentWorkspaceTrustPolicy(
+					updates.agentWorkspaceTrustPolicy ?? current.agentWorkspaceTrustPolicy,
+				),
 				antigravityAutoCompactOverride: nextAntigravityAutoCompactOverride,
 				antigravityAutoCompactOverrideExplicitlyConfigured: nextAntigravityAutoCompactOverrideExplicitlyConfigured,
 				newTaskStartInPlanModeByDefault:
@@ -1276,6 +1327,8 @@ export async function updateGlobalRuntimeConfig(
 				nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes !==
 					current.agentSessionUserTurnIdleProcessRetentionDurationMinutes ||
 				nextConfig.agentSessionPtyHostEnablementPreference !== current.agentSessionPtyHostEnablementPreference ||
+				nextConfig.agentWorkspaceTrustPolicy !==
+					normalizeAgentWorkspaceTrustPolicy(current.agentWorkspaceTrustPolicy) ||
 				nextConfig.antigravityAutoCompactOverride !== currentAntigravityAutoCompactOverride ||
 				nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured !==
 					Boolean(current.antigravityAutoCompactOverrideExplicitlyConfigured) ||
@@ -1308,6 +1361,7 @@ export async function updateGlobalRuntimeConfig(
 				agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 					nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 				agentSessionPtyHostEnablementPreference: nextConfig.agentSessionPtyHostEnablementPreference,
+				agentWorkspaceTrustPolicy: nextConfig.agentWorkspaceTrustPolicy,
 				antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured
 					? nextConfig.antigravityAutoCompactOverride
 					: undefined,
@@ -1335,6 +1389,7 @@ export async function updateGlobalRuntimeConfig(
 				agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 					nextConfig.agentSessionUserTurnIdleProcessRetentionDurationMinutes,
 				agentSessionPtyHostEnablementPreference: nextConfig.agentSessionPtyHostEnablementPreference,
+				agentWorkspaceTrustPolicy: nextConfig.agentWorkspaceTrustPolicy,
 				antigravityAutoCompactOverride: nextConfig.antigravityAutoCompactOverride,
 				antigravityAutoCompactOverrideExplicitlyConfigured:
 					nextConfig.antigravityAutoCompactOverrideExplicitlyConfigured,

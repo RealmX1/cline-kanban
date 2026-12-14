@@ -34,6 +34,7 @@ import {
 	taskVisualizationPreviewRequestedMessageSchema,
 } from "./task-visualization-artifact-contract";
 
+export * from "./subscription-quota-contract";
 export * from "./task-visualization-artifact-contract";
 
 import { codexNativeSessionControlEndpointSchema } from "./codex-native-session-control-endpoint-contract";
@@ -3985,6 +3986,16 @@ export const runtimeStateStreamSystemLoadAndRuntimeStatusUpdatedMessageSchema = 
 	snapshot: runtimeSystemLoadAndRuntimeStatusSnapshotSchema,
 });
 
+export const runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema = z.object({
+	type: z.literal("subscription_quota_forecast_updated"),
+	// Quota-Blind 防线（f5026）：共享 WebSocket 只发无数值失效序号，绝不在通用状态流中携带配额剩余量、
+	// 速率预测、ResetCredit 或显现布尔；Kanban GUI 收到序号后经受控 tRPC 拉取门控投影。
+	revision: z.number().int().nonnegative(),
+});
+export type RuntimeStateStreamSubscriptionQuotaForecastUpdatedMessage = z.infer<
+	typeof runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema
+>;
+
 // v2 只给声明支持的连接发送；序号覆盖实体状态，业务通知继续使用既有独立消息。
 function runtimeEntityCollectionPatchSchema<Schema extends z.ZodType>(entity: Schema) {
 	return z.object({
@@ -4074,6 +4085,7 @@ export const runtimeStateStreamMessageSchema = z.discriminatedUnion("type", [
 	}),
 	runtimeStateStreamDailyWorkProgressStatisticsUpdatedMessageSchema,
 	runtimeStateStreamSystemLoadAndRuntimeStatusUpdatedMessageSchema,
+	runtimeStateStreamSubscriptionQuotaForecastUpdatedMessageSchema,
 	taskVisualizationArtifactsUpdatedMessageSchema,
 	taskVisualizationPreviewRequestedMessageSchema,
 	z.object({
@@ -4881,10 +4893,15 @@ export const runtimeAntigravityAutoCompactOverrideSchema = z
 	})
 	.transform((value) => normalizeAntigravityAutoCompactOverride(value) as string);
 
+export const DEFAULT_RUNTIME_AGENT_WORKSPACE_TRUST_POLICY = "worktrees_and_registered_projects" as const;
+export const runtimeAgentWorkspaceTrustPolicySchema = z.enum(["worktrees_and_registered_projects", "allow_all"]);
+export type RuntimeAgentWorkspaceTrustPolicy = z.infer<typeof runtimeAgentWorkspaceTrustPolicySchema>;
+
 export const runtimeConfigResponseSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+	agentWorkspaceTrustPolicy: runtimeAgentWorkspaceTrustPolicySchema.optional(),
 	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
 	// 当全局 config.json 尚未显式配置该键、且宿主进程环境里存在非空 AGY_CLI_AUTO_COMPACT_OVERRIDE 时暴露给界面，
 	// 让设置页展示真实生效值并允许用户直接显式保存以覆盖宿主变量。
@@ -4923,6 +4940,7 @@ export const runtimeConfigSaveRequestSchema = z.object({
 	agentSessionUserTurnIdleProcessRetentionDurationMinutes:
 		runtimeAgentSessionUserTurnIdleProcessRetentionDurationMinutesSchema.optional(),
 	agentSessionPtyHostEnablementPreference: runtimeAgentSessionPtyHostEnablementPreferenceSchema.optional(),
+	agentWorkspaceTrustPolicy: runtimeAgentWorkspaceTrustPolicySchema.optional(),
 	antigravityAutoCompactOverride: runtimeAntigravityAutoCompactOverrideSchema.nullable().optional(),
 	selectedAgentId: runtimeAgentIdSchema.optional(),
 	selectedShortcutLabel: z.string().nullable().optional(),
