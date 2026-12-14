@@ -106,6 +106,7 @@ import { assembleExplorationThreadGraphSessionRefs } from "../exploration-thread
 import { resolveWorkspaceExplorationThreadGraphStoreRoot } from "../exploration-thread-graph/exploration-thread-graph-store-location";
 import { createIndependentTaskCreationService } from "../independent-task-creation/independent-task-creation-service";
 import { resolveLocalRequestOriginActorForwardedToOwningPeerKanbanInstance } from "../inter-work-unit-relation-ledger/kanban-actor-resolution-lookups-backed-by-workspace-state-files";
+import { buildInterWorkUnitRelationWorkUnitKey } from "../inter-work-unit-relation-ledger/kanban-board-card-identity-projection-from-ledger-events";
 import {
 	activateKanbanRuntimeInterWorkUnitRelationLedgerLiveCapture,
 	appendCommittedEventsIntoLedgerOfActiveKanbanRuntimeLiveCaptureAndWaitForCommit,
@@ -124,6 +125,7 @@ import {
 	listPairedPeerKanbanInstanceRecordsWithAccessToken,
 } from "../peer-kanban-instance-access/paired-peer-kanban-instance-store";
 import { invalidateLocalKanbanInstanceAdvertisedAgentSettingsCache } from "../peer-kanban-instance-access/peer-kanban-instance-access-local-administration";
+import { createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout } from "../peer-kanban-instance-access/peer-kanban-instance-cross-project-worktree-git-metadata-fanout";
 import {
 	registerPeerKanbanInstanceActiveIncomingConnectionsReader,
 	registerPeerKanbanInstanceIngressListenerReconciliation,
@@ -1596,6 +1598,14 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 			new Map((await listWorkspaceIndexEntries()).map((entry) => [entry.workspaceId, entry.repoPath])),
 		loadWorkspaceBoardById,
 	});
+	// 跨实例统一看板 Worktree / Git 遥测扇出：仅服务本机请求（对端入口进来的请求只查本机 cache，绝不二次转发）。
+	const crossProjectTaskWorktreeGitMetadataFanout = createPeerKanbanInstanceCrossProjectWorktreeGitMetadataFanout({
+		readLocalMetadata:
+			crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
+		isPeerKnownUnavailable: (peerId) => deps.runtimeStateHub.isPeerKanbanInstanceKnownUnavailable?.(peerId) ?? false,
+		getPeerConnectionGeneration: (peerId) =>
+			deps.runtimeStateHub.getPeerKanbanInstanceConnectionGeneration?.(peerId) ?? 0,
+	});
 
 	const hookReviewSnapshotReadinessProbesByWorkspaceId = new Map<
 		string,
@@ -2657,8 +2667,9 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 				getAllProjectsTaskGroupQuerySnapshot: deps.workspaceRegistry.getAllProjectsTaskGroupQuerySnapshot,
 				listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon:
 					deps.workspaceRegistry.listCrossProjectTaskSwitcherEntriesForAllProjectsWithinActivityHorizon,
-				readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries:
-					crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
+				readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries: peerKanbanInstanceAccessorPrincipal
+					? crossProjectTaskWorktreeGitMetadataCache.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries
+					: crossProjectTaskWorktreeGitMetadataFanout.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries,
 				onTaskOpenedByUser: (workspaceId, taskId, openedAtMs) => {
 					// 主会话发生交接后，仅给当前权威主会话续期，不给降级为协作会话的原卡 ID 续期。
 					const authoritativeMainSessionIds = new Set<string>();
@@ -3094,6 +3105,86 @@ export async function createRuntimeServer(deps: CreateRuntimeServerDependencies)
 							readLocalPersistentKanbanInstanceId: async () =>
 								(await readKanbanInstanceIdentitiesForRelationPresentation()).localKanbanInstance
 									?.persistentKanbanInstanceId ?? null,
+							resolveLocalKanbanBoardCardPreviewMetadataBatch: async (cardRefs, options) => {
+								const result = new Map<
+									string,
+									{
+										currentWorkspaceId: string;
+										title: string | null;
+										workspaceRepositoryPath: string | null;
+										lastKnownBoardColumnId: string | null;
+										permanentlyRemovedFromBoardAt: number | null;
+										identityKnownToLedger: boolean;
+									}
+								>();
+								await readRecordedInterWorkUnitRelationProjectionOfActiveKanbanRuntimeLiveCapture(
+									async (reader) => {
+										const identities = reader.projectionState.kanbanBoardCardIdentityProjectionState;
+										const uniqueRefs = new Map<string, (typeof cardRefs)[number]>();
+										for (const cardRef of cardRefs) {
+											const rawKey = `${cardRef.workspaceId}\0${cardRef.taskId}\0${cardRef.taskIncarnationCreatedAtEpochMs}`;
+											if (!uniqueRefs.has(rawKey)) uniqueRefs.set(rawKey, cardRef);
+										}
+										const identityByRawKey = new Map<
+											string,
+											ReturnType<typeof identities.projectionsByKanbanBoardCardWorkUnitKey.get>
+										>();
+										const titleHashes: string[] = [];
+										for (const [rawKey, cardRef] of uniqueRefs) {
+											const identity = identities.projectionsByKanbanBoardCardWorkUnitKey.get(
+												buildInterWorkUnitRelationWorkUnitKey(cardRef),
+											);
+											identityByRawKey.set(rawKey, identity);
+											const titleHash = identity?.currentFieldValueSha256ByFieldName.title;
+											if (options.includeDisplayFields && titleHash) titleHashes.push(titleHash);
+										}
+										const [titleValues, registeredWorkspaces] = options.includeDisplayFields
+											? await Promise.all([
+													titleHashes.length > 0
+														? reader.readRetainedTaskCardFieldValuesBySha256([...new Set(titleHashes)])
+														: Promise.resolve(new Map<string, unknown>()),
+													listWorkspaceIndexEntries().catch(() => []),
+												])
+											: [new Map<string, unknown>(), []];
+										const registeredPathByWorkspaceId = new Map(
+											registeredWorkspaces.map((entry) => [entry.workspaceId, entry.repoPath]),
+										);
+										for (const [rawKey, cardRef] of uniqueRefs) {
+											const identity = identityByRawKey.get(rawKey);
+											if (!identity) {
+												result.set(rawKey, {
+													currentWorkspaceId: cardRef.workspaceId,
+													title: null,
+													workspaceRepositoryPath: null,
+													lastKnownBoardColumnId: null,
+													permanentlyRemovedFromBoardAt: null,
+													identityKnownToLedger: false,
+												});
+												continue;
+											}
+											const currentWorkspaceId = identity.currentWorkspaceId ?? cardRef.workspaceId;
+											const titleHash = identity.currentFieldValueSha256ByFieldName.title;
+											const titleValue =
+												options.includeDisplayFields && titleHash ? titleValues.get(titleHash) : null;
+											result.set(rawKey, {
+												currentWorkspaceId,
+												title: typeof titleValue === "string" ? titleValue : null,
+												workspaceRepositoryPath: options.includeDisplayFields
+													? (registeredPathByWorkspaceId.get(currentWorkspaceId) ??
+														identities.workspaceRepositoryPathByWorkspaceIdObservedAtBaseline.get(
+															currentWorkspaceId,
+														) ??
+														null)
+													: null,
+												lastKnownBoardColumnId: identity.lastKnownBoardColumnId,
+												permanentlyRemovedFromBoardAt: identity.permanentlyRemovedFromBoardAt,
+												identityKnownToLedger: true,
+											});
+										}
+									},
+								).catch(() => undefined);
+								return result;
+							},
 							lastReadWorkspaceBoardStore: getPeerKanbanInstanceLastReadWorkspaceBoardStore(),
 							taskConversationHistoryCacheStore: getTaskConversationHistoryCacheStore(),
 						},

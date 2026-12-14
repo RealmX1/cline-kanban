@@ -1,5 +1,6 @@
 import type { KanbanBoardCardWorkUnitQualifiedReference } from "@runtime-inter-work-unit-relation-ledger-event-contract";
 import type { GetDirectlyRelatedTaskPreviewPageResponse } from "@runtime-work-unit-relation-read-api-contract";
+import { TRPCClientError } from "@trpc/client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
 	buildQualifiedTaskPreviewIdentityKey,
@@ -63,13 +64,18 @@ export function useDirectlyRelatedTaskPreviewPages(task: KanbanBoardCardWorkUnit
 			}));
 		} catch (error) {
 			if (sequence !== requestSequence.current) return;
+			const trpcErrorCode =
+				error instanceof TRPCClientError ? (error.data as { code?: unknown } | null | undefined)?.code : null;
+			const isOlderPeerUnsupported = requestedTask.workspaceId.includes("~") && trpcErrorCode === "FORBIDDEN";
 			setState((previous) => ({
 				...previous,
 				isLoading: false,
 				error:
 					error instanceof Error && error.message.includes("RELATED_TASK_PREVIEW_PAGE_EXPIRED")
 						? "关联仍在变化，请稍后刷新。"
-						: `关联读取失败：${error instanceof Error ? error.message : "请重试。"}`,
+						: isOlderPeerUnsupported
+							? "所属设备版本较旧，暂不支持跨设备查看直接关联任务；升级所属设备后即可查看。"
+							: `关联读取失败：${error instanceof Error ? error.message : "请重试。"}`,
 			}));
 		} finally {
 			if (sequence === requestSequence.current) pendingRequest.current = false;

@@ -2009,5 +2009,259 @@ describe(
 				accessor.stopRuntimeTerminatingHostedSessions(),
 			]);
 		});
+
+		it("2dfb8 端到端：跨实例 Worktree/Git 遥测扇出、关联任务预览转发、独立未读交棒红点同步与跨端已读熄灭", async (testContext) => {
+			const [owning, accessor] = await Promise.all([startIsolatedInstance(), startIsolatedInstance()]);
+			const owningIngressPort = await findFreeLoopbackPort();
+			expect(
+				(
+					await owning.cli(
+						"instance",
+						"settings",
+						"--ingress-host",
+						"127.0.0.1",
+						"--ingress-port",
+						String(owningIngressPort),
+						"--accepts-new-tasks",
+						"true",
+					)
+				).exitCode,
+			).toBe(0);
+
+			const grant = await owning.cli(
+				"instance",
+				"grant",
+				"issue",
+				"--accessor-name",
+				"来访端-2dfb8",
+				"--permission",
+				"operate",
+			);
+			expect(grant.exitCode, JSON.stringify(grant.json)).toBe(0);
+			const paired = await accessor.cli(
+				"instance",
+				"peer",
+				"add",
+				"--url",
+				`http://127.0.0.1:${owningIngressPort}`,
+				"--pairing-code",
+				String(grant.json.pairingCode),
+			);
+			expect(paired.json.ok, JSON.stringify(paired.json)).toBe(true);
+			const owningInstanceId = String(
+				(paired.json.peer as { persistentKanbanInstanceId: string }).persistentKanbanInstanceId,
+			);
+			const qualifiedWorkspaceId = `${owningInstanceId}~${SHARED_PROJECT_DIRECTORY_NAME}`;
+
+			// 1) 在所属实例创建并启动任务（创建真实 worktree），写入一个未提交改动用于验证 P1 跨实例 Git 摘要遥测。
+			const createdOwningTask = await owning.cli(
+				"task",
+				"create",
+				"--project-path",
+				owning.repositoryPath,
+				"--title",
+				"远端任务卡元信息验证",
+				"--prompt",
+				"验证远端任务卡元信息",
+				"--start-in-plan-mode",
+				"false",
+				"--agent-id",
+				"claude",
+			);
+			expect(createdOwningTask.json.ok, JSON.stringify(createdOwningTask.json)).toBe(true);
+			const owningTaskId = String((createdOwningTask.json.task as { id: string }).id);
+			const started = await owning.cli(
+				"task",
+				"start",
+				"--project-path",
+				owning.repositoryPath,
+				"--task-id",
+				owningTaskId,
+			);
+			expect(started.json.ok, JSON.stringify(started.json)).toBe(true);
+			const owningTaskDetail = await owning.cli(
+				"task",
+				"get",
+				"--project-path",
+				owning.repositoryPath,
+				"--task-id",
+				owningTaskId,
+			);
+			const owningTaskCreatedAt = Number((owningTaskDetail.json.task as { createdAt: number }).createdAt);
+			const owningWorktreePath = String((owningTaskDetail.json.taskWorkspace as { path: string }).path);
+			await appendFile(join(owningWorktreePath, "initial.txt"), "peer worktree dirty line\n");
+
+			// 2) P1：来访实例调本机 projects.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries，验证跨实例扇出与重写。
+			const accessorTrpcBase = `http://127.0.0.1:${accessor.runtimePort}/api/trpc`;
+			const gitMetaInput = encodeURIComponent(
+				JSON.stringify({ tasks: [{ workspaceId: qualifiedWorkspaceId, taskId: owningTaskId }] }),
+			);
+			const gitMetaRes = (await (
+				await fetch(
+					`${accessorTrpcBase}/projects.readTaskWorktreeGitMetadataForCrossProjectTaskSwitcherEntries?input=${gitMetaInput}`,
+				)
+			).json()) as {
+				result?: {
+					data?: {
+						tasks: Array<{
+							workspaceId: string;
+							taskId: string;
+							availability: string;
+							taskWorkspaceMetadata?: { exists: boolean; changedFiles: number | null };
+						}>;
+					};
+				};
+			};
+			expect(gitMetaRes.result?.data?.tasks).toEqual([
+				expect.objectContaining({
+					workspaceId: qualifiedWorkspaceId,
+					taskId: owningTaskId,
+					availability: "available",
+					taskWorkspaceMetadata: expect.objectContaining({
+						exists: true,
+						changedFiles: 1,
+					}),
+				}),
+			]);
+
+			// 3) P3：来访实例带限定 workspaceId 调 workUnit.getDirectlyRelatedTaskPreviewPage，验证跨实例只读转发。
+			const relatedInput = encodeURIComponent(
+				JSON.stringify({
+					task: {
+						workUnitType: "kanban_board_card",
+						workspaceId: qualifiedWorkspaceId,
+						taskId: owningTaskId,
+						taskIncarnationCreatedAtEpochMs: owningTaskCreatedAt,
+					},
+				}),
+			);
+			const relatedRes = (await (
+				await fetch(`${accessorTrpcBase}/workUnit.getDirectlyRelatedTaskPreviewPage?input=${relatedInput}`, {
+					headers: { "x-kanban-workspace-id": qualifiedWorkspaceId },
+				})
+			).json()) as {
+				result?: {
+					data?: {
+						subjectTask: { workspaceId: string; taskId: string };
+						totalTaskCount: number;
+					};
+				};
+			};
+			expect(relatedRes.result?.data?.subjectTask, JSON.stringify(relatedRes)).toMatchObject({
+				workspaceId: qualifiedWorkspaceId,
+				taskId: owningTaskId,
+			});
+
+			// 4) L1：连接来访端浏览器状态流，验证对端交棒产生未读红点经独立通道到达（不进本机 notificationLog），
+			//    再经来访端调用 runtime.markTaskNotificationsVisited 同步熄灭红点。
+			const accessorStreamMessages: Array<Record<string, unknown>> = [];
+			const accessorWs = new WebSocket(
+				`ws://127.0.0.1:${accessor.runtimePort}/api/runtime/ws?stateProtocolVersion=2&workspaceId=${encodeURIComponent(SHARED_PROJECT_DIRECTORY_NAME)}`,
+			);
+			accessorWs.on("error", () => undefined);
+			streamClients.push(accessorWs);
+			accessorWs.on("message", (raw) => {
+				try {
+					accessorStreamMessages.push(JSON.parse(String(raw)) as Record<string, unknown>);
+				} catch {
+					// ignore
+				}
+			});
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "来访端浏览器收到首帧快照并激活对端状态流",
+					softDeadlineMsExpectedOnUncontendedHost: 8_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 30_000,
+				},
+				() =>
+					accessorStreamMessages.some(
+						(message) => message.type === "snapshot" || message.type === "state_snapshot_v2",
+					),
+			);
+
+			// 在所属实例触发真实 agent 交棒 hook（进入 review），产生未读交棒通知。
+			const owningTrpcBase = `http://127.0.0.1:${owning.runtimePort}/api/trpc`;
+			const hookIngestRes = await fetch(`${owningTrpcBase}/hooks.ingest`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-kanban-workspace-id": SHARED_PROJECT_DIRECTORY_NAME,
+				},
+				body: JSON.stringify({
+					workspaceId: SHARED_PROJECT_DIRECTORY_NAME,
+					taskId: owningTaskId,
+					event: "to_review",
+					metadata: { source: "claude", hookEventName: "Stop", finalMessage: "已完成修改，请审查" },
+				}),
+			});
+			expect(hookIngestRes.ok, await hookIngestRes.text()).toBe(true);
+
+			const readLatestPeerUnreadMap = (): Record<string, string[]> => {
+				for (let index = accessorStreamMessages.length - 1; index >= 0; index -= 1) {
+					const message = accessorStreamMessages[index];
+					if (message?.type === "peer_unread_handoff_tasks_updated") {
+						return (message.peerUnreadHandoffTaskIdsByWorkspaceId as Record<string, string[]>) ?? {};
+					}
+					if (message?.type === "state_snapshot_v2") {
+						const snap = message.snapshot as { peerUnreadHandoffTaskIdsByWorkspaceId?: Record<string, string[]> };
+						if (snap?.peerUnreadHandoffTaskIdsByWorkspaceId) {
+							return snap.peerUnreadHandoffTaskIdsByWorkspaceId;
+						}
+					}
+				}
+				return {};
+			};
+
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "来访端独立通道收到远端任务未读交棒红点",
+					softDeadlineMsExpectedOnUncontendedHost: 10_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 30_000,
+				},
+				() => (readLatestPeerUnreadMap()[qualifiedWorkspaceId] ?? []).includes(owningTaskId),
+			);
+
+			// 严格解耦校验：来访端收到的 notification_log_updated / snapshot.notificationLog 中绝不含远端限定 workspaceId。
+			const hasPollutedLocalNotificationLog = accessorStreamMessages.some((message) => {
+				if (message.type === "notification_log_updated") {
+					return message.workspaceId === qualifiedWorkspaceId;
+				}
+				if (message.type === "state_snapshot_v2") {
+					const entries = (message.snapshot as { notificationLog?: Array<{ workspaceId: string }> })
+						?.notificationLog;
+					return entries?.some((entry) => entry.workspaceId === qualifiedWorkspaceId) ?? false;
+				}
+				return false;
+			});
+			expect(hasPollutedLocalNotificationLog).toBe(false);
+
+			// 来访端经转发层标记远端任务已读（operate 档），验证未读红点同步熄灭。
+			const markVisitedRes = await fetch(`${accessorTrpcBase}/runtime.markTaskNotificationsVisited`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-kanban-workspace-id": qualifiedWorkspaceId,
+				},
+				body: JSON.stringify({ workspaceId: qualifiedWorkspaceId, taskId: owningTaskId }),
+			});
+			expect(markVisitedRes.ok).toBe(true);
+
+			await waitForConditionWithinLoadSensitiveTwoTierDeadline(
+				testContext,
+				{
+					waitedForDescription: "跨端标记已读后远端任务未读交棒红点同步熄灭",
+					softDeadlineMsExpectedOnUncontendedHost: 10_000,
+					hardDeadlineMsOnlyExplainedByRealHangOrRegression: 30_000,
+				},
+				() => !(readLatestPeerUnreadMap()[qualifiedWorkspaceId] ?? []).includes(owningTaskId),
+			);
+
+			await Promise.all([
+				owning.stopRuntimeTerminatingHostedSessions(),
+				accessor.stopRuntimeTerminatingHostedSessions(),
+			]);
+		});
 	},
 );

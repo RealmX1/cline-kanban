@@ -70,6 +70,7 @@ function NotificationProjectionHost({
 		selectedScope: "board_scope_all_projects",
 		projects: host.projects,
 		notificationLogByWorkspaceId: host.notificationLogByWorkspaceId,
+		peerUnreadHandoffTaskIdsByWorkspaceId: host.peerUnreadHandoffTaskIdsByWorkspaceId,
 		currentProjectId: host.currentProjectId,
 	});
 	return (
@@ -133,3 +134,43 @@ it.each([true, false])("使用通知投影 %s：用户接手后移除运行角�
 	expect(container.querySelector('[data-task-card-corner-status-indicator="running"]')).toBeNull();
 	expect(container.querySelector('[data-task-card-corner-status-indicator="unread_handoff"]')).not.toBeNull();
 });
+
+it.each([true, false])(
+	"使用通知投影 %s：远端任务通过独立 peerUnreadHandoffTaskIdsByWorkspaceId 显示和熄灭未读红点，不依赖本机 notificationLog",
+	(usesSectionsModel) => {
+		const remoteWorkspaceId = "aaaaaaaaaaaa~remote-repo";
+		const renderPeer = (peerUnreadTaskIds: string[]) => {
+			const host: CrossProjectRecentlyActiveTaskSwitcherHostContextValue = {
+				projects: [],
+				notificationLogByWorkspaceId: {},
+				peerUnreadHandoffTaskIdsByWorkspaceId:
+					peerUnreadTaskIds.length > 0 ? { [remoteWorkspaceId]: peerUnreadTaskIds } : {},
+				currentProjectId: "project-a",
+				isBoardScopeAllProjectsSelected: true,
+				focusedTaskInProject: null,
+				onOpenTaskInProject: vi.fn(),
+				onRequestPinCurrentProjectTaskToTaskPinboard: vi.fn(),
+				onUnpinCurrentProjectTaskFromTaskPinboard: vi.fn(),
+				onEditCurrentProjectTaskPinboardPinReason: vi.fn(),
+			};
+			act(() =>
+				root.render(
+					<NotificationProjectionHost host={host} usesSectionsModel={usesSectionsModel}>
+						<TaskCardCornerStatusIndicatorsFromRuntimeState
+							taskId="remote-task-1"
+							workspaceId={remoteWorkspaceId}
+							columnId="review"
+							sessionSummary={undefined}
+						/>
+					</NotificationProjectionHost>,
+				),
+			);
+		};
+
+		renderPeer(["remote-task-1"]);
+		expect(container.querySelector('[data-task-card-corner-status-indicator="unread_handoff"]')).not.toBeNull();
+
+		renderPeer([]);
+		expect(container.querySelector('[data-task-card-corner-status-indicator="unread_handoff"]')).toBeNull();
+	},
+);
